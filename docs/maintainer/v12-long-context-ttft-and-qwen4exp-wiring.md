@@ -1377,3 +1377,30 @@ infer_ggml_experts_test 的 e512/k10 真实形态。
 - 结合上一轮的定量结果（σ·routed + shared 对到 0.958/1.869，教科书式 0.879/2.364），以及参考件走的是
   **融合** linear_swiglu 的共享路径、我们容器走**分离** gate/up 的路径，最可疑的是分离路径里
   SharedExpert.coefficients 的通路：共享门控被乘到了路由和上，而共享专家本身没乘系数。
+## 找到缺陷：ggml MoE 的共享专家槽假定 gate|up 融合
+
+`src/ops/moe/ggml/ggml_experts.cu` 的共享槽（`slot == top_k`）写死了融合布局：
+
+```cpp
+const std::uint8_t* gu = expert_base(*shared.gate_up, 0, gate_row);
+const std::uint8_t* up = gu + std::uint64_t(intermediate) * std::uint64_t(gate_row);
+```
+
+第二行假定 up 紧接在 gate 之后。而本容器（与参考件一样）把共享专家绑成两个独立对象
+`moe/shared/gate`（640x2560）与 `moe/shared/up`，于是 up 指针落在 gate 对象之外 640 行处，
+读到的是对象外的内存。
+
+后果与实测一一对应：
+
+- 共享专家的 up 半边是错的，共享乘积错，`moe-product` 模长短 21%、方向 0.88；
+- 读的是对象之外，内容随池布局与上传顺序变化，这正是逐次运行不确定的来源；
+- 参考件不受影响，因为它走融合 `linear_swiglu` 的共享路径，不进这个内核（解释了参考件 1.0000、
+  容器 0.958 的差异）。
+
+修法二选一：
+
+1. `SharedExpert` 增加独立的 up bank（`{gate, up, down, coefficients}`），内核不再做 `gu + I*row`；
+2. 或在打包侧把共享 gate|up 写成一个融合父对象（`[2I, H]`，gate 在前 up 在后）并按 gate_up 绑定。
+
+判据：修完后 `moe_check.py <容器> <dumpdir>` 应从 0.879 变成约 1.0000（参考件现值）。
+
