@@ -1499,3 +1499,10 @@ NINFER_QSA_FORCE_FULL=1 + --kv-dtype bf16 走稠密注意力后仍然如此 ⇒ 
   ⇒ 性能路线要调整：DP4A/BF16-MMA 必须与**行分片的多 CTA grid**（或 persistent kernel / 批处理）一起上，
   否则单换指令只会在同一个 SM 里再快几倍，仍差一个数量级。先做行分片 + 二次 reduce（或原子累加），
   再换 Q8_1×DP4A。
+- **参考件不受这个问题影响（已核实）**：原生专家路径 src/ops/moe/kernels/cuda/launch.cu 用的是
+  ector_gate<<<dim3(kIntermediate/4, tokens*top_k), 128>>>、ector_down<<<dim3(kHidden/4, tokens), kTopK*32>>>
+  —— **按行分片 × (token×route) 的多 CTA grid**，几千个 CTA，占满所有 SM。所以它不存在"1 CTA/token 只占 1 个 SM"
+  的问题。实测也一致：参考件 decode **3.3 tok/s**，本容器 1.3–2.1 tok/s。
+- 结论：只有 **ggml 专家路径**（ops/moe/ggml/ggml_experts.cu，本会话新写的那条）是单 CTA/token。
+  修法即照搬原生路径的 grid 形状：dim3(rows/4, tokens*top_k) 做 gate/up，dim3(hidden/4, tokens) 做 down，
+  乘积缓冲改成 (token, route, row-tile) 分片 + 二次 reduce；DP4A/BF16-MMA 再叠上去。
