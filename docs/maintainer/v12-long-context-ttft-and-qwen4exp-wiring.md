@@ -1355,3 +1355,11 @@ infer_ggml_experts_test 的 e512/k10 真实形态。
   ⇒ 文件把共享专家 down 量化成 Q2_0 是质量损失来源之一，**不是根因**。
 - 下一步（只剩这条）：在参考件上跑同一个 oracle 以验证我的路由约定（moe_any.py 需支持 row-split 读取）。
   若参考件 oracle 能到 0.99，则我容器 0.879 的差额即为真实缺陷；否则先修 oracle。
+- **MoE 约定已被参考件验证，缺陷因此坐实**：同一个 oracle（router→top10→softmax→SwiGLU→down→+sigmoid(score)·shared）
+  在**参考件**上对引擎自己的 moe-product 得 **cos +1.0000**（完全相等）；在**我们的容器**上同一份代码、同一次
+  运行得 **cos +0.8790**，且模长 1.849 vs 复算，短约 21%。
+  ⇒ 差异不在约定、不在权重（专家 0.9973 vs 参考）、不在打包；**引擎在 ggml 专家路径上算出来的东西，与它自己的
+  权重不符**。取证脚本 .temp/kv/moe_check.py <artifact> <dumpdir>。
+- 结合"逐次运行不确定"（同一分片两次不同 token）与"模长短 21%"，最可能的机制是**专家池槽位步长与编码行宽混用**
+  （summary 早已记下 ExpertMatrixDeviceView.code_stride 在流式层是槽位步长而非行宽）：读到的专家行错位 ⇒
+  每次落点随池布局变化 ⇒ 既短又不确定。下一步直接查 ggml_experts.cu 里 code_stride 的用法。
