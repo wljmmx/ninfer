@@ -1491,3 +1491,11 @@ NINFER_QSA_FORCE_FULL=1 + --kv-dtype bf16 走稠密注意力后仍然如此 ⇒ 
   85–97 tok/s 差 ~50×，路线仍是既定的 Q8_1 激活 × 量化权重点积（DP4A）+ prefill 的 K 瓦片解码 + BF16 MMA；
   但先要做一次逐阶段计时（NINFER_SPLIT_TIMING / [host] cpu=… write=… 那两行），确认时间在设备 GEMV、
   host 半边、还是专家上传的同步等待上，再决定先动哪一块。
+- **性能瓶颈已测出：MoE 只有 1 个 CTA/ token ⇒ 只占 1 个 SM**。NINFER_SPLIT_TIMING 给出
+  [host] cpu=0.00ms write=0.34ms (device merge) per token（CPU 半边几乎没活），decode 2.1 tok/s = 476 ms/token，
+  而每 token 只有 2.3 GMAC ⇒ 实际 ~4.8 GMAC/s（≈9.7 GFLOP/s，0.01% 的 4090）。
+  outed_swiglu_kernel 的 grid 是 	okens（解码时 =1），所以整层 MoE（10 专家 × 3 GEMV × 640/2560 行）
+  全压在一个 SM 上；这同时解释了"块大小 128→1024 无收益"——缺少的是 **SM 级并行**，不是块内并行。
+  ⇒ 性能路线要调整：DP4A/BF16-MMA 必须与**行分片的多 CTA grid**（或 persistent kernel / 批处理）一起上，
+  否则单换指令只会在同一个 SM 里再快几倍，仍差一个数量级。先做行分片 + 二次 reduce（或原子累加），
+  再换 Q8_1×DP4A。
