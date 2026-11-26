@@ -1506,3 +1506,7 @@ NINFER_QSA_FORCE_FULL=1 + --kv-dtype bf16 走稠密注意力后仍然如此 ⇒ 
 - 结论：只有 **ggml 专家路径**（ops/moe/ggml/ggml_experts.cu，本会话新写的那条）是单 CTA/token。
   修法即照搬原生路径的 grid 形状：dim3(rows/4, tokens*top_k) 做 gate/up，dim3(hidden/4, tokens) 做 down，
   乘积缓冲改成 (token, route, row-tile) 分片 + 二次 reduce；DP4A/BF16-MMA 再叠上去。
+- **干净基线（同机同参、无并发构建）**：参考件 decode **7.1** / prefill **5.2** tok/s（rena=16439 hit=2154 miss=8393，
+  host cpu 0.00 ms、write 0.27 ms）；本容器 decode **2.0** / prefill **2.8** tok/s。
+  注意本容器权重更小（2–4 bit vs 5 bit），单位字节工作量更低，却慢 3.5× ⇒ 差距**全部来自内核**
+  （ggml 路径 1 CTA/token + 标量 FMA），不是带宽也不是 host 腿。这组数字作为优化前后的对照基线。
