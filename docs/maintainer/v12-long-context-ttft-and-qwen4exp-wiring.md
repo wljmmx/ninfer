@@ -1522,3 +1522,9 @@ NINFER_QSA_FORCE_FULL=1 + --kv-dtype bf16 走稠密注意力后仍然如此 ⇒ 
   原生路径快 3.5× 的真正原因是 ector_gate<<<dim3(kIntermediate/4, ...), 128>>> 里 **32 线程协作一行**
   （ec_dot 每 lane 读连续字节，合并访存）。⇒ 下一步必须**先改行内并行（warp-per-row / lane 分 k）**，
   再谈 CTA 分片；顺序反了就是这次的结果。
+- **warp-per-row 尝试：prefill 提升 2.3×、decode 退化，按纪律回滚。** 把 ow_dot 换成 32 lane 协作
+  （lane 分 group + __shfl 归约）+ 写回只在 lane 0 + 步长改 warp 维：单测 **3/3 绿**、生成 token 序列**完全相同**，
+  prefill **2.8 → 6.4** tok/s（合并访存生效），但 decode **2.0 → 1.4** tok/s。
+  原因：decode 时 tokens=1，全层仍只有 128 个线程可用，lane 分 k 只是把同样的活重新分配，还多了每行 5 次 shuffle；
+  收益只在 prefill（55 个 CTA 并行）上体现。⇒ **warp-per-row 必须与行分片 CTA 一起上**，单独上就是"prefill 变快、
+  decode 变慢"，按"不劣化"原则不回滚就违背纪律。下一次两件合并做（行分片提供 CTA 数，warp-per-row 提供合并访存）。
