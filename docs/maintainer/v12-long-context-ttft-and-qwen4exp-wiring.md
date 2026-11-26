@@ -1618,3 +1618,86 @@ wall 不动"。**所以"把回读做便宜"这条路已经被证明无效**，�
 
 （判定标准不变：单测 3/3、`moe_check.py` **1.0000**、两容器同参同会话交错 A/B、`--max-new 24 × 2` 取稳态；
 参考件与容器必须同步满足，不接受单边提速。）
+
+## 路线 A 已试：免回读分支数值正确、**没有收益**，已回滚（2026-11-27）
+
+按上一节的路线 A 先做了最小改动：在 `split_moe_ffn` 的 split 分支前加一条 O1 分支
+（`ffn.cpp`，形态照抄融合路径 2063-2094 行）——
+
+```cpp
+} else if (skip_layer) {   // skip_layer = !resident && (o1_skip_armed() || force_skip)
+    ensure(ids, top_k, columns, stream, nullptr, device_verdict);   // 不读回 ids
+    // gate/up/down 三个 HOST 掩码合成 addressable（不需要 ids），一次 H2D
+    routed_swiglu(hidden, routed, experts, routes,
+                  {MaskOnes, addressable_device}, MoeEpilogue::AddResidual, residual, arena,
+                  execution, step_miss_device());                    // 丢路由计数进门禁
+}
+```
+
+`ensure()` 仍然要在分支里跑：它发布偏移表并把窗口重定基，跳过的代价在融合路径上已经踩过一次
+（首版与正常路径 48 个 token 差 42 个）。
+
+**入口阻塞（新发现）**：O1 无法在 CLI 上被武装。`context_cache.device_state_slots` 与
+`engine.max_concurrency` 都是 `Scope::Serve`，CLI 的 `default_launch_options` 把
+`device_state_slots` 硬设成 0、并发 1 ⇒ 设备状态镜像恰好 1 个、被活动序列占满
+（`[o1c] device slots occupied=1 capacity=1 free=0`），`reserve_destination()` 失败，
+`o1_arm_skip` 永远不会为真。`--device-state-slots` 在 CLI 是 `unknown argument`，用
+`--config` 写 `device_state_slots` 也不生效（同一入口过滤）。因此加了一个二分开关
+`NINFER_O1_FORCE_SKIP`（**只用于对照，不得留用**）：它让分支在不依赖门禁的情况下跑到。
+
+**测量（同会话交替 A/S/A2/S2，`--max-new 80`，80 token 全序列逐位比对）**：
+
+| | `[fetch]` | `[split-form]` | `[host] cpu` | token | decode |
+|---|---|---|---|---|---|
+| A（正常） | 30.5–36.2 ms | 97 行 | 97 行 | 99.1 ms | 11.0 / 9.8 |
+| S（免回读） | **0**（不打印） | **0** | **0** | 121.2 ms | 10.0 / 10.5 |
+
+- **分支确实跑到了**：`[fetch]` / `[split-form]` / `[host] cpu` 三类行在 S 里全部为 0，
+  即整条 host 半边（打包回读 + CPU 半边 + merge）都被跳过。
+- **数值完全一致**：80 个生成 token 全序列逐位相同，`ctest -R 'ggml|moe|mix|gated'` **18/18**。
+- **但 token 时间没有下降**，`wait` 反而从 2.1 ms 涨到 12.1 ms。
+
+⇒ **上一节把 `[fetch]` 记成"26 ms 的纯浪费"是错的，这里更正**：那 26 ms 里主机是**阻塞在
+页锁内存的 D2H 上等 GPU 追上**，`issue` 量到的其实是 GPU 进度，不是主机开销。删掉回读只是
+把时间还给 GPU，wall 不动。**路线 A（去掉逐层往返）与 CUDA 图捕获因此都不是出路。**
+改动已 `git checkout` 回滚，二进制重建并复验（token 序列与基线一致、18/18）。
+
+## 真正的瓶颈：GPU 侧经 PCIe 读专家权重（已测出）
+
+上一节之后又做了两个直接测量，指向同一个结论：
+
+1. **专家池确实在显存里**：decode 期间 `nvidia-smi` 显存峰值 **23 948 MiB / 24 564 MiB**。
+   面板行 `gpu weights used 3.81 GiB` 只是非专家权重，不包含池。
+2. **但池只装下 39.5%**：`[pool] per-bank layout over 144 bank(s) … 29 154 of 73 728 experts resident`。
+   其余专家以 host-mapped 形态存在（`[experts] host tier slots=… slot_bytes=1048576`），GPU 读它们要走 PCIe。
+3. **PCIe 吞吐实测**：`nvidia-smi dmon -s t` 在 decode 期间 **rxpci 3.2–4.5 GB/s** 持续（预填阶段到 8.6 GB/s）。
+
+与 token 时间对得上：9.5 tok/s = 105 ms/token，每 token 约 1 440 条专家记录、其中 ~60% 走 PCIe
+（约 400–540 MB），按 4 GB/s 算就是 **100–135 ms ⇒ 整个 token 时间**。
+
+这一条同时解释了此前所有负结果，不必再逐条试：
+
+| 观察 | 解释 |
+|---|---|
+| MoE 数学砍 80× → decode 不变 | 限制在搬权重，不在乘加 |
+| hc_mix 微基准只占 ~1% | 同理 |
+| 免回读分支无收益 | PCIe 读仍在关键路径上，主机本来就在等它 |
+| `[fetch]` 的 issue≈653 µs、wait≈0.9 µs | 主机阻塞等 GPU，等待被记在 issue 里 |
+| CUDA 图捕不了 | 即使捕住，省的是派发，不是 PCIe 字节 |
+
+**因此下一步的杠杆只有一个方向：提高每 token 专家字节里"已在显存"的比例，或把 PCIe 读与计算重叠。**
+具体候选（按性价比排序，都还没做）：
+
+- **预测式预取 + 设备侧暂存**：层 N 计算时把层 N+1 的路由专家搬进 VRAM 的 read-ahead 区
+  （`NINFER_PREFETCH` / `pred_ring` / `stage_predicted` 这套机器已在，但
+  `[experts] … (routed=20238 prefetch=0 …)` 说明预算被 routed 挤成 0，需要先给它真实预算）。
+- **按层倾斜的驻留**：路由是逐层分布的，17.5 GB 的池应该按"每层最热的若干专家"分配，
+  而不是全局 LRU（当前 `windows=0`，即没有按层开窗）。
+- **降低每 token 的专家字节**：只对已在显存的专家降比特没有意义；若 2-bit 化能把 44.5 GB 压进 20 GB，
+  命中率可从 39% 抬到接近 100%，这是唯一能一次解决"装不下"的路线。
+
+工具链注意：`H:\TeleAgentWorks\ninfer-4090-port\infer`（指向 `ninfer` 的镜像/链接）在本轮中消失了，
+`.temp\kv\build_all.cmd` 仍指向它 ⇒ 现在必须直接
+`ninja -C H:\TeleAgentWorks\ninfer-4090-port\ninfer\build-win -k 0 -j 12`（vcvars64 之后）。
+唯一失败目标仍是已知的 `tests/runtime/test_resource_manager.cpp`（桩落后），apps 正常产出。
+
