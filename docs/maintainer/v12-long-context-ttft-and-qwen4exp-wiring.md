@@ -1340,3 +1340,8 @@ infer_ggml_experts_test 的 e512/k10 真实形态。
   专家的结果不一致**。设备侧 MoE 单测 11/11 通过、CPU 侧 ggml 只被本容器走过 ⇒ **缺陷在 CPU 半边的单专家数学**
   （src/ops/moe/routed_swiglu/cpu/ggml.cpp、split.cpp），且 CPU 侧偏大（2.35 > 1.85）。
   这也解释了 greedy 下首 token 四次不同：logits 极平时，分片差异直接改变 argmax。
+- **diag-moe.exe 直接报错：diag-moe failed: weight bank exceeds its parent or native matrix domain**（layer 0:
+  experts 512, hidden 2560, intermediate 640）。这条检查正是"专家库的每专家视图是否落在父对象/原生矩阵域内"，
+  它的失败与"两种驻留分片下 moe-product cos 0.758"互相印证：**专家库的几何（slot 步长/每专家行数/父对象形状）
+  与引擎的预期不一致**，运行期按不同分片去取专家时就会取到错位的权重。下一步直接用 diag-moe 做回归门禁
+  （它是唯一显式校验该几何的工具），把 [327680,2560] 扁平父对象与引擎期望的 3 维视图对齐。
