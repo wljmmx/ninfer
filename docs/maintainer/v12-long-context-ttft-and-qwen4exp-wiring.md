@@ -1528,3 +1528,20 @@ NINFER_QSA_FORCE_FULL=1 + --kv-dtype bf16 走稠密注意力后仍然如此 ⇒ 
   原因：decode 时 tokens=1，全层仍只有 128 个线程可用，lane 分 k 只是把同样的活重新分配，还多了每行 5 次 shuffle；
   收益只在 prefill（55 个 CTA 并行）上体现。⇒ **warp-per-row 必须与行分片 CTA 一起上**，单独上就是"prefill 变快、
   decode 变慢"，按"不劣化"原则不回滚就违背纪律。下一次两件合并做（行分片提供 CTA 数，warp-per-row 提供合并访存）。
+## 性能：ggml 专家内核行分片 + warp 行内并行（已提交 74915635）
+
+| | 基线 | 之后（--max-new 24 连跑两次） |
+|---|---|---|
+| decode | 2.0 tok/s | **7.1 / 9.1 tok/s** |
+| prefill | 2.8 tok/s | **7.5 / 7.6 tok/s** |
+| 单测 | 3/3 | 3/3（IQ2_XS/IQ2_XXS/IQ3_S，64 专家 top_k=10 tokens=2 H=2560 I=640） |
+| 模型级 MoE oracle | 1.0000 | **1.0000**（|routed| 1.1864、|shared| 1.7321、|product| 2.3633 逐项不变） |
+| 生成 token | — | 逐位相同 |
+
+三次对照实验的结论（都已回滚验证过）：只做行分片 2.0→1.3（坏访存复制到更多 SM）、只做 warp-per-row
+2.0→1.4（线程数没变、白加 shuffle）、**两者合并 2.0→7~9**。⇒ 顺序必须是"CTA 数 × 合并访存"同时给。
+
+**测速纪律补充**：--max-new 16 会读到冷启动值（2.5/3.4），必须跑到 24 token 以上并连跑两次。
+
+下一步（按计划）：dot32_at 换成 Q8_1 激活 × int8 DP4A（预期再 8–16×），之后把同一份核接进原生路径并过
+35B 的 PPL 7.441868 / dump e7ceb89d / regress 0。
