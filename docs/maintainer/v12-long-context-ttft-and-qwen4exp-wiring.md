@@ -1334,3 +1334,9 @@ infer_ggml_experts_test 的 e512/k10 真实形态。
   ① outed_swiglu/cpu/ggml.cpp 与 split.cpp 的 CPU 半边数学；② 两半相加的 epilogue（系数/掩码）；
   ③ CPU 半边的 int8 路径（NINFER_MOE_CPU_INT8 可 A/B）。
   下一步探针：在 split_moe_ffn 内分别 dump 设备半边与 CPU 半边的输出，与 moe-product 对齐——一次构建定性。
+- **决定性证据（同一容器、两种驻留分片）**：--max-context 512 与 4096 两次运行，专家池仅差 31 个槽
+  （19482 vs 19451），第 0 层 moe-product 却是 **cos 0.758、relerr 0.83**（模长 2.354 vs 1.848）。
+  同一份权重、同一 token，只有"哪些专家由 CPU 半边算"变了，输出就整体变化 ⇒ **CPU 半边与设备半边对同一个
+  专家的结果不一致**。设备侧 MoE 单测 11/11 通过、CPU 侧 ggml 只被本容器走过 ⇒ **缺陷在 CPU 半边的单专家数学**
+  （src/ops/moe/routed_swiglu/cpu/ggml.cpp、split.cpp），且 CPU 侧偏大（2.35 > 1.85）。
+  这也解释了 greedy 下首 token 四次不同：logits 极平时，分片差异直接改变 argmax。
