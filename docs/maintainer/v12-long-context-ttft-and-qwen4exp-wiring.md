@@ -1324,3 +1324,7 @@ cos **0.695**（|routed| 0.997、|shared| 0.982、引擎 1.788），说明差异
 ① 把候选集扩到 512 看残差是否归零（路由约定）；② 直接 dump outed_swiglu 的 exit（专家输出）与
 shared 输出，与 moe-product 对齐（dump 语义）；③ 跑 
 infer_ggml_experts_test 的 e512/k10 真实形态。
+- 反解补充：候选集扩到全部 512 个专家残差仍 0.218（0.244 → 0.218），把 SwiGLU 的激活换到另一半也是 0.249。
+  说明**不是路由权重问题，也不是 gate/up 激活侧问题**，而是"MoE 的输入或 moe-product 的语义"与我的假设不符。
+  下一次不要再用推导，直接在 outed_swiglu 的 exit 与 shared 分支出口各加一个一次性 dump（同 step 命名），
+  与 moe-product 对齐即可一步定性。
