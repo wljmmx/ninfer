@@ -48,6 +48,8 @@ constexpr Encoding kIq4nl{"IQ4_NL", ninfer::QType::GGML_IQ4_NL, 32, 18, ninfer::
 constexpr Encoding kIq2xxs{"IQ2_XXS", ninfer::QType::GGML_IQ2_XXS, 256, 66,
                            ninfer::core::decode_ggml_iq2_xxs};
 constexpr Encoding kQ20{"Q2_0", ninfer::QType::GGML_Q2_0, 64, 18, ninfer::core::decode_ggml_q2_0};
+constexpr Encoding kIq2xs{"IQ2_XS", ninfer::QType::GGML_IQ2_XS, 256, 74,
+                          ninfer::core::decode_ggml_iq2_xs};
 
 const ninfer::test::GgmlFixture* fixture_for(const char* name) {
     for (const auto& fixture : ninfer::test::kGgmlFixtures) {
@@ -94,11 +96,11 @@ struct Case {
     Encoding down;
 };
 
-constexpr int kExperts = 4;
-constexpr int kTopK    = 2;
+constexpr int kExperts = 64;
+constexpr int kTopK    = 10;
 constexpr int kTokens  = 2;
-constexpr int kHidden  = 512;
-constexpr int kInter   = 256;
+constexpr int kHidden  = 2560;
+constexpr int kInter   = 640;
 
 } // namespace
 
@@ -108,6 +110,7 @@ int main() {
     cudaStream_t stream = context.stream;
 
     const Case cases[] = {
+        {"IQ2_XS/IQ2_XS/IQ4_NL", kIq2xs, kIq2xs, kIq4nl},
         {"IQ3_S/IQ3_S/IQ4_NL", kIq3s, kIq3s, kIq4nl},
         {"IQ2_XXS/IQ2_XXS/Q2_0", kIq2xxs, kIq2xxs, kQ20},
     };
