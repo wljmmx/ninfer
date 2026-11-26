@@ -2844,8 +2844,15 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                     // write form would save this fill and is the next step for this path.
                     CUDA_CHECK(cudaMemsetAsync(product.data, 0, product.bytes(), ctx_.stream));
                 }
+                residual_dump("ffn-input-arg", product, 2560, tokens,
+                              static_cast<int>(layer), ctx_.stream);
                 mlp_tail(block, product, ph, next_projection_hints(static_cast<int>(layer)),
                          static_cast<int>(layer), folded);
+                // The tensor the mixer wrote into, dumped by its own name: `moe-product` below reads
+                // `hc_.output`, and whether those are the same bytes is exactly the question a
+                // recomputation from the weights needs answered before it can compare anything.
+                residual_dump("ffn-product-arg", product, 2560, tokens,
+                              static_cast<int>(layer), ctx_.stream);
                 nan_probe("post-mlp", hc ? hc_.input : x, layer);
                 if (trace_stage) {
                     std::fprintf(stderr, "[stage] layer %zu post-mixer end: used %zu\n", layer,
