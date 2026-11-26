@@ -1560,3 +1560,61 @@ NINFER_QSA_FORCE_FULL=1 + --kv-dtype bf16 走稠密注意力后仍然如此 ⇒ 
   （参考件 2154/(2154+8393) ≈ 20%）。900 MB/token 要在 85 tok/s 下等于 76 GB/s，超过 PCIe 4.0 x16 的 ~25 GB/s
   ⇒ **必须靠高命中率（专家常驻 host/device）**，这才是通往 85–97 tok/s 的关键，且这条策略是**两个容器共用**的，
   改一次两边都受益（正是要求的方向）。
+
+## 逐层往返才是瓶颈：专家搬运的假设被实测推翻（2026-11-27）
+
+上一节把"每 token 900 MB 专家流量"列为首要嫌疑。这一节用 `NINFER_SPLIT_TIMING` + `NINFER_STAGE_TIMING`
+把它测掉了，结论要更正：**decode 的时间不在专家搬运上，而在每层一次的主机↔设备往返上**。
+
+测量口径：同一台机、同一参数（`--max-new 80 --greedy --kv-dtype fp8 --max-context 2048`），
+prompt `The capital of France is`，只改环境变量；每组跑两次取稳态。基线（无开关）decode 11.2 tok/s，
+说明**开关本身有 ~2–3 tok/s 的代价**，所有对照都在开关打开的口径下互比。
+
+| 量 | 本容器 v4（IQ3_XXS） | 参考件 e2 |
+|---|---|---|
+| decode（带计时开关） | 15.3 tok/s | 13.9 tok/s |
+| prefill | 17.0 tok/s | 8.6 tok/s |
+| `[stage] round` | host_submit **70.9 ms** / gpu_span **72.6 ms** / wait 1.8 ms | host_submit **113.5 ms** / gpu_span **114.2 ms** / wait 0.8 ms |
+| `[fetch]` | **26 ms/token** | **1.4 ms/token** |
+| `[fetch-split]` | issue **653 µs** / wait **0.9 µs** | issue **32 µs** / wait 0.7 µs |
+| 设备池 | 17 499 MiB，`[pool]` 29 154 / 73 728 专家 | 17 496 MiB，18 000 / 73 728 |
+| `[graph]` | skipped（每层流同步，不能捕获） | skipped（同因） |
+| `[split-form]` | addressable 10.00 of 10.00，`host_routes=0` | 同（10.00 of 10.00，`host_routes=0`） |
+
+结论四条：
+
+1. **专家搬运不是瓶颈。** `[fetch]` 是 `fetch_host_routed()` 的 D2H **回读**（x/residual/ids/coefficients，
+   解码时约 10 KB），不是专家权重；它占 26 ms/token，而 wait 只有 0.9 µs。
+   ⇒ 之前"900 MB/token 必须靠命中率"的推理即便成立，也不是当下这 73 ms 的来源。
+2. **每层一次往返把主机和设备锁成串行。** `host_submit ≈ gpu_span`（70.9 vs 72.6）、wait 极小，
+   说明两边是交替进行的：主机在页锁内存（pageable）的 D2H 上阻塞到 GPU 追上，再派下一层。
+   40 层 × ~0.65 ms 的回读 = 26 ms，正好是 `[fetch]`。
+3. **MoE 数学、hc_mix 都不在关键路径上**（前两节的消融与微基准），与第 2 条一致：
+   砍 GPU 侧的活不会有收益，因为 GPU 在等主机、主机在等 GPU，时间花在往返而不是计算。
+4. **CUDA 图因此无法开启**：`[graph] skipped: layer needs host fetch (… the split path's stream sync
+   is illegal inside a capture)`。40 层 × 数十个内核的派发全部走主线程，没有图可以摊薄。
+
+已试过、**没有收益**（都回滚/不采纳）：
+
+| 尝试 | 结果 |
+|---|---|
+| `NINFER_PREFETCH=1` | `prefetch=0` 仍为 0（routed 吃满 arena），decode 14.6（噪声内） |
+| `NINFER_PREFETCH=1 NINFER_PREFETCH_SLOTS=512 NINFER_EXPERT_HOST_ARENA_MB=26000` | arena 26 512 MiB 拿到、routed 26 000 + read-ahead 432，但 **commit 余量只有 18 337 MiB**，随后 `text/layers/0 prefill columns=2: bad allocation` 退出 ⇒ 宿主区**受 commit 限制**，不是受物理内存限制，撑不到 44.5 GB 全集 |
+| `NINFER_CPU_PATH_POLICY=off` | decode 15.0，仍走 split form、`host_routes=0`、`[fetch]` 26 ms |
+| `NINFER_LAYER_GRAPH=1` | decode 15.3，仍 `[graph] skipped`（同步在捕获之外，但同一层仍有它） |
+| `NINFER_DMA_PACK=0`（4 次独立拷贝，去掉 pack 核） | decode 14.7，`[fetch]` 27 ms ⇒ 打包不是那一项 |
+
+重复踩坑预警：`ffn.cpp:1930-1935` 已记录过一次同向实验——把回读换成 ids-only 后
+"回读 0.070→0.022–0.031 ms/层，但 decode 136.8 对 148.1，省下的时间以 ~85 µs/层的 unaccounted 形式回来了，
+wall 不动"。**所以"把回读做便宜"这条路已经被证明无效**，不要重走。
+
+下一步（二选一，必须选定再动手）：
+
+- **A. 断掉逐层往返**：让专家放置变成设备侧决定（`ffn.cpp:360-365` 的原话：*Removing it needs the host to stop
+  observing — a device-side decision, or a speculative run replayed at the token boundary*）。往返没了，
+  CUDA 图才捕得住，40 层 × 数十次派发才能摊薄。这是唯一能同时解决第 2、4 条的改动。
+- **B. 先量化上界**：在 A 之前用一次 `--no-cuda-graph` + 固定路由的对照，估出"往返消失后"的 token 时间，
+  确认这条路能到 85 附近再投入。否则又是一次大改之后发现只到 30 tok/s。
+
+（判定标准不变：单测 3/3、`moe_check.py` **1.0000**、两容器同参同会话交错 A/B、`--max-new 24 × 2` 取稳态；
+参考件与容器必须同步满足，不接受单边提速。）
