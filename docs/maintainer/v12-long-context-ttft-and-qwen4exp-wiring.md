@@ -1363,3 +1363,11 @@ infer_ggml_experts_test 的 e512/k10 真实形态。
 - 结合"逐次运行不确定"（同一分片两次不同 token）与"模长短 21%"，最可能的机制是**专家池槽位步长与编码行宽混用**
   （summary 早已记下 ExpertMatrixDeviceView.code_stride 在流式层是槽位步长而非行宽）：读到的专家行错位 ⇒
   每次落点随池布局变化 ⇒ 既短又不确定。下一步直接查 ggml_experts.cu 里 code_stride 的用法。
+- **定量定位到"两项系数的权重"**：用同一 oracle，对容器的 moe-product 试了多种合成式：
+  outed + σ·shared（教科书式，参考件上 **1.0000**）→ 容器 **0.879 / |1.849|**；
+  σ·routed + shared（两项系数互换）→ 容器 **0.958 / |1.869|**（引擎 1.849，差 1%）；
+  其余（σ·(routed+shared)、去权重、除 2 等）都 ≤0.70。
+  即：容器的 MoE 输出更像"共享门控乘在路由和上、共享专家不乘系数"。绑定已核对：moe/router ← fn_gate_inp
+  [512,2560]、moe/shared_score ← fn_gate_inp_shexp [2560] → (1,2560)，两个来源都正确。
+  所以要么 epilogue 把两项的系数接反了，要么 dump 的 hc-input 不是本容器真正的 MoE 输入（参考件证明配对本身没问题）。
+  一步可判定：在 split_moe_ffn/launch_routed_swiglu 入口 dump 它的 x，与 step-2 hc-input 比哈希。
