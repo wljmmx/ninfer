@@ -791,6 +791,57 @@ def quantize_q5_row_split(values) -> bytes:
                             "q5_g64_fp16", (rows, width))
 
 
+def override_shared_expert(objs: list, reference: str) -> int:
+    """Replace the shared expert's three matrices with another artifact's higher-precision copy.
+
+    Diagnostic only: the GGUF quantises this block to Q2_0 (down) and Q4_K (gate/up), and the shared
+    term carries about as much of the block output as the routed experts do, so a 2-bit projector
+    there is a candidate explanation for a coherent-looking but wrong model. Taking the same three
+    matrices from the same-model artifact at q5 leaves every other tensor untouched, so the text
+    either recovers (the file's quantisation is the limit) or it does not (the port still has a bug).
+    """
+    import torch
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    import tools.artifact.reader as artifact_reader
+    from tools.artifact.codecs.row_split import dequantize_row_split
+
+    ref = artifact_reader.Artifact(reference)
+    by_id = {o.id: o for o in objs}
+    replaced = 0
+    for layer in range(48):
+        for role in ("gate", "up", "down"):
+            obj = by_id.get(f"text.blk.{layer}.moe/shared/{role}")
+            key = f"text/layers/{layer}/moe/shared/{role}"
+            if obj is None or key not in ref.directory.bindings:
+                continue
+            binding = ref.directory.bindings[key]
+            object_id = binding.get("object") or binding["parts"][0]["object"]
+            source = ref.by_id[object_id]
+            raw = ref.read_range(source.offset, source.bytes)
+            if source.format.startswith(("q4_", "q5_", "q6_", "q8_")):
+                values = dequantize_row_split(raw, source.format, tuple(source.shape)).float().numpy()
+            elif source.format == "bf16":
+                values = (np.frombuffer(raw, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32)
+            else:
+                raise SystemExit(f"{key}: unexpected format {source.format}")
+            values = np.asarray(values, dtype=np.float32).reshape(tuple(source.shape))
+            obj.blob = bf16_round(values.reshape(-1))
+            obj.fmt, obj.layout = "bf16", "contiguous_le_v1"
+            obj.shape = [int(d) for d in source.shape]
+            obj.bytes = len(obj.blob)
+            obj.transpose = False
+            obj.f32_to_bf16 = False
+            obj.f16_to_bf16 = False
+            obj.minus_one = False
+            obj.row_map = None
+            obj.segments = None
+            replaced += 1
+    return replaced
+
+
 def apply_gdn_tiling(objs: list, cfg: dict, layer_types: list) -> None:
     """Put the GDN value-head axis back in the order the engine's kernels index.
 
@@ -965,6 +1016,8 @@ def main() -> int:
     ap.add_argument("--uses-from", default="",
                     help="artifact to copy the uses table from (same model)")
     ap.add_argument("--verify", action="store_true")
+    ap.add_argument("--shared-from", default="",
+                    help="replace the shared expert with another artifact's higher-precision copy")
     args = ap.parse_args()
 
     sources = {}
@@ -987,6 +1040,8 @@ def main() -> int:
     # After the merge, so the a|b control parent is permuted as one 96-row object rather than as two
     # halves that the merge would then copy verbatim.
     apply_gdn_tiling(text_objs, text_cfg, text_cfg.get("layer_types", []))
+    if args.shared_from:
+        print(f"shared expert replaced: {override_shared_expert(text_objs, args.shared_from)} matrices")
     objs = list(text_objs)
     components = {"text": {"config": text_cfg}}
     for flag, comp, arc in (("dflash2", "dflash2", "Qwen3_8DFlash2"),
@@ -1138,6 +1193,9 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+
 
 
 
