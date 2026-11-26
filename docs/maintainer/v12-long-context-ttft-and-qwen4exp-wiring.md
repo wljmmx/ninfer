@@ -1371,3 +1371,9 @@ infer_ggml_experts_test 的 e512/k10 真实形态。
   [512,2560]、moe/shared_score ← fn_gate_inp_shexp [2560] → (1,2560)，两个来源都正确。
   所以要么 epilogue 把两项的系数接反了，要么 dump 的 hc-input 不是本容器真正的 MoE 输入（参考件证明配对本身没问题）。
   一步可判定：在 split_moe_ffn/launch_routed_swiglu 入口 dump 它的 x，与 step-2 hc-input 比哈希。
+- **MoE 入口张量已证明就是 dump 的那一支**：新加的 moe-entry（在 split_moe_ffn 入口）与同一次运行
+  step-10 的 hc-input（第 2 层 MoE 混合输出，dump 被 0/1/2 层覆盖后最后写入者）**SHA256 完全相同**。
+  ⇒ 输入配对无误，"输入取错"分支排除，缺陷就在 MoE 自身的系数处理上。
+- 结合上一轮的定量结果（σ·routed + shared 对到 0.958/1.869，教科书式 0.879/2.364），以及参考件走的是
+  **融合** linear_swiglu 的共享路径、我们容器走**分离** gate/up 的路径，最可疑的是分离路径里
+  SharedExpert.coefficients 的通路：共享门控被乘到了路由和上，而共享专家本身没乘系数。
