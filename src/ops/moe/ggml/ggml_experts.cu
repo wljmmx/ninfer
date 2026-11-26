@@ -93,7 +93,8 @@ __global__ void routed_swiglu_kernel(const __nv_bfloat16* x, int hidden, int int
                                      const float* coefficients, int top_k, int tokens, int experts,
                                      ExpertSubsetKind subset_kind, const std::int32_t* mask,
                                      MoeEpilogue mode, SharedExpert shared, void* out_any,
-                                     int out_fp32, float* scratch) {
+                                     int out_fp32, float* scratch,
+                                     std::size_t scratch_per_token) {
     // The split path's term buffer is FP32 (its Host half writes float), while a resident layer's
     // output is BF16. `out` is typed once here rather than at every store.
     __nv_bfloat16* out_bf16 = static_cast<__nv_bfloat16*>(out_any);
@@ -101,7 +102,11 @@ __global__ void routed_swiglu_kernel(const __nv_bfloat16* x, int hidden, int int
     // Scratch layout: top_k * intermediate BF16 products, then top_k coefficients, then (when the
     // layer has a shared expert) intermediate products and one coefficient for it.
     const int slots        = top_k + (shared.gate_up != nullptr ? 1 : 0);
-    __nv_bfloat16* product = reinterpret_cast<__nv_bfloat16*>(scratch);
+    // One CTA per token, so each token takes its own slice: the CTAs run at the same
+    // time, and a shared staging area let them overwrite each other's products.
+    __nv_bfloat16* product = reinterpret_cast<__nv_bfloat16*>(
+        reinterpret_cast<std::uint8_t*>(scratch) +
+        std::size_t(blockIdx.x) * scratch_per_token);
     float* weights = reinterpret_cast<float*>(product + std::size_t(slots) * std::size_t(intermediate));
 
     const int token         = blockIdx.x;
@@ -217,11 +222,13 @@ ExpertBank bank_from(const ExpertMatrixDeviceView& view, int k, QType qtype) {
     return bank;
 }
 
-std::size_t routed_swiglu_workspace_bytes(int top_k, int intermediate) {
+std::size_t routed_swiglu_workspace_bytes(int top_k, int intermediate, int tokens) {
     if (top_k <= 0 || intermediate <= 0) { return 0; }
     // top_k + 1 slots: the routes, plus the shared expert's product when a layer has one.
     const std::size_t product = std::size_t(top_k + 1) * std::size_t(intermediate) * 2;
-    return ((product + 255) / 256) * 256 + std::size_t(top_k + 1) * sizeof(float) + 256;
+    const std::size_t one = ((product + 255) / 256) * 256 +
+                            std::size_t(top_k + 1) * sizeof(float) + 256;
+    return one * std::size_t(tokens > 0 ? tokens : 1);
 }
 
 void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden, int intermediate,
@@ -251,7 +258,9 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
     // The pricer asks for `peak_bytes(1)`, so the request has to be the same shape: an extra
     // alignment pad here would exceed the arena the plan reserved. The helper already pads its own
     // 256-byte boundaries, and the arena base is aligned by the caller.
-    const auto scratch = workspace.alloc_bytes(routed_swiglu_workspace_bytes(top_k, intermediate), 1);
+    const std::size_t per_token = routed_swiglu_workspace_bytes(top_k, intermediate, 1);
+    const auto scratch =
+        workspace.alloc_bytes(routed_swiglu_workspace_bytes(top_k, intermediate, tokens), 1);
     const int threads  = 128;
     routed_swiglu_kernel<<<tokens, threads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data), hidden, intermediate, banks,
@@ -259,7 +268,7 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
         top_k, tokens, experts, subset.kind,
         subset.mask.data != nullptr ? static_cast<const std::int32_t*>(subset.mask.data) : nullptr,
         mode, prepared, out.data,
-        out.dtype == DType::FP32 ? 1 : 0, static_cast<float*>(scratch.data));
+        out.dtype == DType::FP32 ? 1 : 0, static_cast<float*>(scratch.data), per_token);
     CUDA_CHECK(cudaGetLastError());
 }
 

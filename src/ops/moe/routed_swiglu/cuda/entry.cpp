@@ -25,11 +25,13 @@ template <class Arena>
 CallStorage allocate(Arena& arena, const impl::Plan& plan, int tokens, ExpertSubsetKind subset,
                      bool shared, bool split_activation, kernel::ShapeKind kind) {
     if (plan.implementation == kernel::ExpertImplementation::GgmlBlock) {
-        // One CTA's staging area: it does not depend on `tokens`. The span is priced here and taken
+        // One staging area per token: the launch runs one CTA per token. The span is priced here and taken
         // again at launch time, because the two arenas this template serves hand back different span
         // types and the core is not wired to the banks yet.
         (void)arena.alloc_bytes(
-            detail::ggml::routed_swiglu_workspace_bytes(plan.ggml.top_k, plan.ggml.intermediate), 256);
+            detail::ggml::routed_swiglu_workspace_bytes(plan.ggml.top_k,
+                                                         plan.ggml.intermediate, tokens),
+            256);
         return CallStorage{};
     }
     if (plan.implementation == kernel::ExpertImplementation::BlockScaled) {

@@ -40,7 +40,10 @@ struct SharedExpert {
     const Tensor* coefficients = nullptr;
 };
 
-[[nodiscard]] std::size_t routed_swiglu_workspace_bytes(int top_k, int intermediate);
+// One CTA per token, so the staging area is per token: the caller asks for the
+// count it will launch and every token gets its own slice.
+[[nodiscard]] std::size_t routed_swiglu_workspace_bytes(int top_k, int intermediate,
+                                                        int tokens = 1);
 
 // A bank description from the device view the caller already holds. `k` is the reduction width of
 // this bank (the hidden size for gate/up, the intermediate size for down). The row width comes from
