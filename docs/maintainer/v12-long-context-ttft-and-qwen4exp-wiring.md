@@ -1328,3 +1328,9 @@ infer_ggml_experts_test 的 e512/k10 真实形态。
   说明**不是路由权重问题，也不是 gate/up 激活侧问题**，而是"MoE 的输入或 moe-product 的语义"与我的假设不符。
   下一次不要再用推导，直接在 outed_swiglu 的 exit 与 shared 分支出口各加一个一次性 dump（同 step 命名），
   与 moe-product 对齐即可一步定性。
+- 运行期实现确认：日志 [graph] skipped: layer needs host fetch ... the split path's stream sync is illegal
+  表明走的是 **split_moe_ffn**（设备 ggml 内核 + CPU ggml 解码/计算，按驻留 mask 两半相加），不是融合的
+  	opk_softmax_swiglu_moe，也不是 streamed_ffn。设备侧 MoE 单测 11/11 通过，所以剩余嫌疑按优先级：
+  ① outed_swiglu/cpu/ggml.cpp 与 split.cpp 的 CPU 半边数学；② 两半相加的 epilogue（系数/掩码）；
+  ③ CPU 半边的 int8 路径（NINFER_MOE_CPU_INT8 可 A/B）。
+  下一步探针：在 split_moe_ffn 内分别 dump 设备半边与 CPU 半边的输出，与 moe-product 对齐——一次构建定性。
