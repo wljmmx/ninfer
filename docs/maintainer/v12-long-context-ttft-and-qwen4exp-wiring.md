@@ -1463,3 +1463,22 @@ infer_ggml_experts_test 只跑两组 xperts=4 top_k=2 tokens=2 H=512 I=256
   decode_ggml_iq2_xs：block 偏移、scales[group] 高低半字节、qs + 8*group + 2*l 全部一致，所以裸解码不是问题。
 - 因此剩余候选按顺序：① host tier 的 xpert_base 偏移（host_offsets 为空时退化成 xpert*expert_stride，
   而该 stride 是设备槽位步长）；② I=640 下 down 的 20 个 32-组循环；③ top_k=10 的槽位循环/累加。
+## 修复确认（跨 token 竞态）
+
+ggml_experts.cu 的内核每个 token 一个 CTA，但 product/weights 暂存区只分配一份、所有 CTA 共用 → 互相覆盖。
+修法：outed_swiglu_workspace_bytes(top_k, intermediate, tokens) 按 token 数计尺寸，内核按 lockIdx.x *
+per_token 偏移，定价处与单测 arena 同口径。验证：
+
+- 
+infer_ggml_experts_test：IQ2_XS 与 IQ2_XXS 用例（64 专家 / top_k=10 / tokens=2 / H=2560 / I=640）**全绿**；
+- 容器第 0 层 MoE：**cos 1.0000**（此前 0.879），|product| 2.3633；
+- 端到端：The capital of France is 首四 token 760 1156 369 9859 与参考件相同；同参数两连跑**逐位相同**；
+- ctest -R 'ggml|moe|mix|gated' **18/18**。
+
+## 新发现：prompt 影响力偏弱（未修）
+
+同一容器三个不同 prompt（The capital of France is、one two three four five six、zzz qqq、Write a haiku
+about winter.）首四 token 全是 760 1156 369 9859（= "The user is asking" 这类样板开头），只有第 5 个起才分叉；
+参考件同 prompt 分别给 760 1156 369 9859…、1596 1144 5707 310…、1596 1144 310 5707…，即**首 token 就随 prompt 变**。
+NINFER_QSA_FORCE_FULL=1 + --kv-dtype bf16 走稠密注意力后仍然如此 ⇒ **不是 indexer 的块选择**。
+⇒ 下一步查 prefill 的 KV 是否被解码步完整看到（位置写入/窗口/eused prompt tokens=0 那条线）。
