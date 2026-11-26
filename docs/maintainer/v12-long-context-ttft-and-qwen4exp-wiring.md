@@ -1298,3 +1298,16 @@ greedy 采样下首 token 不稳定 ⇒ 不是"量化噪声"，而是**容器专
 机制却稳定）。容器专有的差别只有三类：新写的 ggml host 侧解码（专家 + PLE IQ4_NL 表按 hash 取行）、ssm_out 的
 q5 重编码、以及 ggml 张量的按行读取。下一步：给"PLE 表一行"和"CPU 半边第一个专家"加一次性落盘，连跑两次比对；
 空/旧缓冲一旦复现即定位。
+
+**第 0 层分阶段结果（NINFER_RESIDUAL_DUMP，无需重编）**：mixer-product（GDN 输出）新容器 vs 参考件
+**cos 0.9912**，moe-product（FFN 输出）**cos 0.8947、模长 1.788 vs 2.330（0.77×）**。即 GDN 头序修好后
+注意力分支已经对齐，**剩下的偏差集中在 MoE**。
+
+配套事实：专家库与 GGUF **逐行逐位相同**（compare_bank.py：gate/up 三处行段 xact=True maxdiff=0）；
+用容器自身权重在 Python 复算第 0 层 MoE（router → top10 → swiglu → down + 共享专家）对引擎输出
+cos **0.695**（|routed| 0.997、|shared| 0.982、引擎 1.788），说明差异不在权重而在**路由/共享专家的约定**
+（softmax 归一方式、共享系数取法、top-k 选择）。下一步用 NINFER_CPU_ROUTE_DUMP 取引擎真实路由与共享系数，
+与 Oracle 对齐后即可判定"引擎算错"还是"2-bit 专家本身太粗"。
+
+同一容器连环跑首 token 四次不同（332 / 2926 / 33974 / 48936），参考件两次逐位相同 ⇒ logits 极平；这是
+"MoE 输出偏离"的后果，不是独立缺陷。
