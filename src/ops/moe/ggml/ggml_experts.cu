@@ -40,6 +40,46 @@ int type_index(QType format) {
     }
 }
 
+// One 32-value group of the same dot the serial path takes, reachable at run time.
+__device__ __forceinline__ float dot32_at(int type, const std::uint8_t* block, int group_in_block,
+                                          const __nv_bfloat16* x) {
+    switch (type) {
+    case 0: return dot32<0>(block, group_in_block, x);
+    case 1: return dot32<1>(block, group_in_block, x);
+    case 2: return dot32<2>(block, group_in_block, x);
+    case 3: return dot32<3>(block, group_in_block, x);
+    case 4: return dot32<4>(block, group_in_block, x);
+    case 5: return dot32<5>(block, group_in_block, x);
+    case 6: return dot32<6>(block, group_in_block, x);
+    case 7: return dot32<7>(block, group_in_block, x);
+    case 8: return dot32<8>(block, group_in_block, x);
+    case 9: return dot32<9>(block, group_in_block, x);
+    case 10: return dot32<10>(block, group_in_block, x);
+    }
+    return 0.0f;
+}
+
+// One row dot cooperatively: the 32 lanes take every 32-value group in turn, so a lane reads a
+// contiguous span of the row's block instead of a thread sweeping the whole encoded row serially.
+// Every lane returns the same value, so the caller stores from lane 0.
+__device__ __forceinline__ float warp_row_dot(int type, const std::uint8_t* row,
+                                              const __nv_bfloat16* x, int k, int groups_per_block,
+                                              int type_bytes) {
+    const int lane   = threadIdx.x & 31;
+    const int groups = k / 32;
+    float acc        = 0.0f;
+    for (int group = lane; group < groups; group += 32) {
+        const std::uint8_t* block =
+            row + std::size_t(group / groups_per_block) * std::size_t(type_bytes);
+        acc += dot32_at(type, block, group % groups_per_block, x + std::size_t(group) * 32);
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, offset);
+    }
+    return __shfl_sync(0xffffffffu, acc, 0);
+}
+
 __device__ __forceinline__ float row_dot(int type, const std::uint8_t* row,
                                          const __nv_bfloat16* x, int k, int groups_per_block,
                                          int type_bytes) {
@@ -196,6 +236,90 @@ __global__ void routed_swiglu_kernel(const __nv_bfloat16* x, int hidden, int int
     }
 }
 
+
+// The routed pass split across CTAs. `blockIdx.x` takes a slice of `blockDim.x` rows, `blockIdx.y`
+// is (token*top_k) for gate/up and token for down, and inside a slice each warp owns one row so the
+// k axis is read by 32 lanes of contiguous bytes. One thread still accumulates one output element in
+// the same serial order over k, so the arithmetic is the fused kernel's; what changes is that a
+// token's rows now spread over many SMs and each row is read coalesced. The split works for a single
+// decode step, a full prefill, or a continuous-batching slice without asking which.
+__global__ void routed_swiglu_gate_up_kernel(const __nv_bfloat16* x, int hidden, int intermediate,
+                                             ExpertBanks banks, const std::int32_t* ids,
+                                             int top_k, int experts, ExpertSubsetKind subset_kind,
+                                             const std::int32_t* mask, __nv_bfloat16* products) {
+    const int route = blockIdx.y;
+    const int token = route / top_k;
+    const int expert = ids[route];
+    const int lane  = threadIdx.x & 31;
+    const int warp  = threadIdx.x >> 5;
+    const int warps = blockDim.x >> 5;
+    const int begin = blockIdx.x * blockDim.x;
+    const int end   = min(begin + int(blockDim.x), intermediate);
+    __nv_bfloat16* dst = products + std::size_t(route) * std::size_t(intermediate);
+    const bool valid =
+        expert >= 0 && expert < experts && participates(subset_kind, mask, expert);
+    const __nv_bfloat16* xt = x + std::size_t(token) * std::size_t(hidden);
+    int64_t gate_row        = 0;
+    int64_t up_row          = 0;
+    const std::uint8_t* g   = valid ? expert_base(banks.gate, expert, gate_row) : nullptr;
+    const std::uint8_t* u   = valid ? expert_base(banks.up, expert, up_row) : nullptr;
+    for (int i = begin + warp; i < end; i += warps) {
+        float gv = 0.0f;
+        float uv = 0.0f;
+        if (valid) {
+            gv = warp_row_dot(banks.gate.type, g + std::size_t(i) * std::size_t(gate_row), xt,
+                              hidden, banks.gate.groups_per_block, banks.gate.type_bytes);
+            uv = warp_row_dot(banks.up.type, u + std::size_t(i) * std::size_t(up_row), xt, hidden,
+                              banks.up.groups_per_block, banks.up.type_bytes);
+        }
+        if (lane == 0) {
+            dst[i] = valid ? swiglu(gv, uv) : __float2bfloat16(0.0f);
+        }
+    }
+}
+
+__global__ void routed_swiglu_down_kernel(const __nv_bfloat16* products, int hidden,
+                                          int intermediate, ExpertBanks banks,
+                                          const std::int32_t* ids, const float* coefficients,
+                                          int top_k, int experts, ExpertSubsetKind subset_kind,
+                                          const std::int32_t* mask, MoeEpilogue mode, void* out_any,
+                                          int out_fp32) {
+    const int token = blockIdx.y;
+    const int lane  = threadIdx.x & 31;
+    const int warp  = threadIdx.x >> 5;
+    const int warps = blockDim.x >> 5;
+    const int begin = blockIdx.x * blockDim.x;
+    const int end   = min(begin + int(blockDim.x), hidden);
+    for (int d = begin + warp; d < end; d += warps) {
+        float acc = 0.0f;
+        for (int slot = 0; slot < top_k; ++slot) {
+            const int expert = ids[token * top_k + slot];
+            if (expert < 0 || expert >= experts || !participates(subset_kind, mask, expert)) {
+                continue;
+            }
+            int64_t down_row      = 0;
+            const std::uint8_t* r = expert_base(banks.down, expert, down_row);
+            const __nv_bfloat16* src =
+                products + (std::size_t(token) * top_k + slot) * std::size_t(intermediate);
+            acc += coefficients[token * top_k + slot] *
+                   warp_row_dot(banks.down.type, r + std::size_t(d) * std::size_t(down_row), src,
+                                intermediate, banks.down.groups_per_block,
+                                banks.down.type_bytes);
+        }
+        if (lane != 0) { continue; }
+        const std::size_t index = std::size_t(token) * std::size_t(hidden) + d;
+        const bool add          = mode == MoeEpilogue::AddResidual;
+        if (out_fp32) {
+            float* out_f32 = static_cast<float*>(out_any);
+            out_f32[index] = add ? out_f32[index] + acc : acc;
+        } else {
+            __nv_bfloat16* out_bf16 = static_cast<__nv_bfloat16*>(out_any);
+            out_bf16[index]         = add ? __float2bfloat16(__bfloat162float(out_bf16[index]) + acc)
+                                          : __float2bfloat16(acc);
+        }
+    }
+}
+
 } // namespace
 
 ExpertBank bank_from(const ExpertMatrixDeviceView& view, int k, QType qtype) {
@@ -225,10 +349,10 @@ ExpertBank bank_from(const ExpertMatrixDeviceView& view, int k, QType qtype) {
 std::size_t routed_swiglu_workspace_bytes(int top_k, int intermediate, int tokens) {
     if (top_k <= 0 || intermediate <= 0) { return 0; }
     // top_k + 1 slots: the routes, plus the shared expert's product when a layer has one.
-    const std::size_t product = std::size_t(top_k + 1) * std::size_t(intermediate) * 2;
-    const std::size_t one = ((product + 255) / 256) * 256 +
-                            std::size_t(top_k + 1) * sizeof(float) + 256;
-    return one * std::size_t(tokens > 0 ? tokens : 1);
+    // One BF16 product per (token, route) row: the gate/up pass writes them and the down
+    // pass reads them back, so the size follows the launch's token count.
+    const std::size_t per_token = std::size_t(top_k) * std::size_t(intermediate) * 2;
+    return ((per_token + 255) / 256) * 256 * std::size_t(tokens > 0 ? tokens : 1);
 }
 
 void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden, int intermediate,
@@ -258,17 +382,23 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
     // The pricer asks for `peak_bytes(1)`, so the request has to be the same shape: an extra
     // alignment pad here would exceed the arena the plan reserved. The helper already pads its own
     // 256-byte boundaries, and the arena base is aligned by the caller.
-    const std::size_t per_token = routed_swiglu_workspace_bytes(top_k, intermediate, 1);
     const auto scratch =
         workspace.alloc_bytes(routed_swiglu_workspace_bytes(top_k, intermediate, tokens), 1);
-    const int threads  = 128;
-    routed_swiglu_kernel<<<tokens, threads, 0, stream>>>(
+    auto* products = static_cast<__nv_bfloat16*>(scratch.data);
+    const int rows = 128;
+    const auto* mask_ptr =
+        subset.mask.data != nullptr ? static_cast<const std::int32_t*>(subset.mask.data) : nullptr;
+    const dim3 gate_grid((intermediate + rows - 1) / rows, tokens * top_k);
+    routed_swiglu_gate_up_kernel<<<gate_grid, rows, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data), hidden, intermediate, banks,
-        static_cast<const std::int32_t*>(ids.data), static_cast<const float*>(coefficients.data),
-        top_k, tokens, experts, subset.kind,
-        subset.mask.data != nullptr ? static_cast<const std::int32_t*>(subset.mask.data) : nullptr,
-        mode, prepared, out.data,
-        out.dtype == DType::FP32 ? 1 : 0, static_cast<float*>(scratch.data), per_token);
+        static_cast<const std::int32_t*>(ids.data), top_k, experts, subset.kind, mask_ptr,
+        products);
+    CUDA_CHECK(cudaGetLastError());
+    const dim3 down_grid((hidden + rows - 1) / rows, tokens);
+    routed_swiglu_down_kernel<<<down_grid, rows, 0, stream>>>(
+        products, hidden, intermediate, banks, static_cast<const std::int32_t*>(ids.data),
+        static_cast<const float*>(coefficients.data), top_k, experts, subset.kind, mask_ptr, mode,
+        out.data, out.dtype == DType::FP32 ? 1 : 0);
     CUDA_CHECK(cudaGetLastError());
 }
 
