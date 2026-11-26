@@ -1453,3 +1453,13 @@ not contiguous"。我们的容器把 `moe/router`（512×2560）与 `moe/shared_
 - 因此剩余偏差是**系统性**的（两次运行都在 0.88 附近），且已排除：输入、路由 id/系数、共享系数、专家权重、
   bank 几何、合并顺序。剩下的只有"每个专家乘积的算法"与"两支累加"两处，其中累加已被证明只差 1%。
   ⇒ 下一步必须是**单专家乘积**的会话内 dump（设备/CPU 各一份），这是唯一还没被直接观测的量。
+- **三种配置都是 ~0.88，CPU 开关不起作用**：--max-context 512 → 1.8288/0.8894；2048 → 1.8488/0.8790；
+  NINFER_CPU_PATH_POLICY=off → 1.7907/0.8918。oracle 侧恒为 |routed| 1.1864、|σ·shared| 1.7321、|sum| 2.3635。
+  ⇒ 系统性缺口稳定在 ~24%（2.36 → 1.79~1.85），与分片无关。
+- **单测覆盖不足**：
+infer_ggml_experts_test 只跑两组 xperts=4 top_k=2 tokens=2 H=512 I=256
+  （IQ3_S/IQ3_S/IQ4_NL、IQ2_XXS/IQ2_XXS/Q2_0）。**IQ2_XS 没被覆盖**，	op_k=10、H=2560、I=640 也没被覆盖，
+  更没有 host tier（本运行 19706 个 host 槽）。逐行比对 dot32<7>（IQ2_XS）与 ggml_dequant.h 的
+  decode_ggml_iq2_xs：block 偏移、scales[group] 高低半字节、qs + 8*group + 2*l 全部一致，所以裸解码不是问题。
+- 因此剩余候选按顺序：① host tier 的 xpert_base 偏移（host_offsets 为空时退化成 xpert*expert_stride，
+  而该 stride 是设备槽位步长）；② I=640 下 down 的 20 个 32-组循环；③ top_k=10 的槽位循环/累加。
