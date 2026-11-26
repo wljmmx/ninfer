@@ -6,6 +6,7 @@
 #include "models/qwen3_5/execution/cpu_path_policy.h"
 #include "models/qwen3_5/execution/host_expert_residency.h"
 #include "models/qwen3_5/execution/step_gate.h"
+#include "models/qwen3_5/execution/verify_probe.h"
 #include "core/cpu/executor.h"
 #include "core/cpu/system.h"
 #include "core/expert_stage_stats.h"
@@ -1460,6 +1461,10 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                    WorkspaceArena& workspace, DeviceExecutionView execution,
                    const RoutedMoeParameters* predict_next) {
     const auto stream       = execution.stream;
+    // The MoE entry tensor by name: the probe hc-input dump is assumed to be this one, and
+    // whether the two hashes match decides "epilogue coefficients" against "wrong tensor".
+    verify_dump("moe-entry", hidden, hidden.ne[0],
+                static_cast<std::int32_t>(hidden.nb[1]), hidden.ne[1], 0, stream);
     const auto columns      = hidden.ne[1];
     const auto& routed      = moe.profile.routed;
     const auto top_k        = routed.top_k;
