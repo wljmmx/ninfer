@@ -1404,3 +1404,38 @@ const std::uint8_t* up = gu + std::uint64_t(intermediate) * std::uint64_t(gate_r
 
 判据：修完后 `moe_check.py <容器> <dumpdir>` 应从 0.879 变成约 1.0000（参考件现值）。
 
+### 更正：上一条"共享槽越界"不成立，真正的通路在 `split_moe_ffn`
+
+`routed_swiglu/cuda/entry.cpp` 的 ggml 分支明确写着：GGML 专家路径**不承接共享项**——
+
+```cpp
+if (term) { throw std::invalid_argument(
+    "routed_swiglu: the GGML expert path does not carry the shared-expert term yet"); }
+...
+launch_routed_swiglu(..., nullptr /* shared */, ...);
+```
+
+我们的运行不抛错，说明共享项根本没走那个内核，`ggml_experts.cu` 里的共享槽是**死代码**。上一条结论作废。
+
+共享专家的真实通路在 `ffn.cpp` 的 `split_moe_ffn`：
+
+```cpp
+ops::linear(hidden, shared_gate.weight, gate, stream);
+ops::linear(hidden, shared_up.weight,  up,   stream);
+ops::silu_mul(gate, up, act, stream);
+ops::linear(act, shared_down.weight, term, stream);
+ops::scaled_add(term, shared_coeff, residual, stream);   // residual += σ·shared
+```
+
+代码形状是教科书式的。但定量证据说引擎实际更像"σ·routed + shared"，等价于**共享系数 ≈ 1.0**（而不是我算的 0.306）——
+即 `shared_coeff` 没有被正确写成 `sigmoid(shared logit)`。
+
+`shared_coeff` 由 `ops::topk_softmax_route(hidden, route_profile, moe.control, routes, shared_coeff, ...)`
+写入，而 `moe.control` 是 `[E+1, H]` 的**控制行**（前 E 行 router、最后一行 shared logit）。
+`diag-moe` 对此有硬检查：`router.parts.front().parent != score.parts.front().parent` 就报"control rows are
+not contiguous"。我们的容器把 `moe/router`（512×2560）与 `moe/shared_score`（1×2560）绑成**两个独立对象**，
+参考件也是两对象——所以这一处必须确认引擎如何拼 `[E+1, H]`：若它按 parent 相邻取行，则取到的"shared 行"是别的行
+⇒ σ 错 ⇒ 共享项近似不加权。
+
+下一步：dump `shared_coeff` 与 `sigmoid(shared_score·x)` 比较（一行探针），即可判定是"写错系数"还是"取错控制行"。
+
