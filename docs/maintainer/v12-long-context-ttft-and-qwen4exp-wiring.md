@@ -1482,3 +1482,7 @@ about winter.）首四 token 全是 760 1156 369 9859（= "The user is asking" �
 参考件同 prompt 分别给 760 1156 369 9859…、1596 1144 5707 310…、1596 1144 310 5707…，即**首 token 就随 prompt 变**。
 NINFER_QSA_FORCE_FULL=1 + --kv-dtype bf16 走稠密注意力后仍然如此 ⇒ **不是 indexer 的块选择**。
 ⇒ 下一步查 prefill 的 KV 是否被解码步完整看到（位置写入/窗口/eused prompt tokens=0 那条线）。
+- **更正"prompt 影响力偏弱"**：用同一对 prompt（中段完全不同、结尾相同）对照，**参考件也给出完全相同的前 5 个 token**
+  (1596 1144 310 5707 310 两次)。即"固定样板开头"是**模型行为**，不是移植缺陷。我们的模型同样只受中段轻微影响
+  （第 5 个 token 起分叉：728 / 883），并且对 capital prompt 与参考件首四 token 完全一致。因此该现象不列为缺陷，
+  剩余文本差异归因于 2-bit 专家（IQ2_XS/IQ2_XXS/Q2_0）相对参考件 q4/q5 的量化损失。
