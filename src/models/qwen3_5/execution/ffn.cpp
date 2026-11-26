@@ -1698,6 +1698,8 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
     ops::silu_mul(gate, up, act, stream);
     ops::linear(act, shared_down.weight, term, stream);
     ops::scaled_add(term, shared_coeff, residual, stream);
+    verify_dump("shared-coeff", shared_coeff, static_cast<std::int32_t>(columns),
+                static_cast<std::int32_t>(columns * 4), 1, 0, stream);
     // The residual is final here - the routed term, the CPU half and the shared pair have all been
     // folded in - so this is the only place on the gate/up/down path where the next layer's router
     // can be scored against it. Until S3 this hook existed only on the streamed (fused) path, so the
