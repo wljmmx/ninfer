@@ -1311,3 +1311,16 @@ cos **0.695**（|routed| 0.997、|shared| 0.982、引擎 1.788），说明差异
 
 同一容器连环跑首 token 四次不同（332 / 2926 / 33974 / 48936），参考件两次逐位相同 ⇒ logits 极平；这是
 "MoE 输出偏离"的后果，不是独立缺陷。
+
+**MoE 反解（同一次运行内同时开 NINFER_VERIFY_DUMP 与 NINFER_RESIDUAL_DUMP）**：把引擎的 moe-product
+当成"专家输出 + 共享专家"的线性组合做最小二乘反解。第一次用错了输入（mixer-block-input 是注意力输入，
+不是 FFN 输入），残差 0.61；改用 step-2 的 hc-input（FFN 真正的单流输入）后残差降到 **0.244**，但
+*只有 2 个专家*与 softmax(top-10) 对得上（0.115/0.112 vs 0.099/0.099），其余解出的是 ±0.02 量级的噪声。
+结论：**引擎的 moe-product 不是"top-10 专家加权和 + 共享专家"这条定义能解释的**，要么路由约定不同
+（全 512 softmax 再取 top-k、或 k≠10），要么 moe-product 这个 dump 点的语义与名字不符，要么 ggml 的
+outed_swiglu 路径在真实 e512/k10 形态下算错。
+
+留给下一次的判据固定下来了：同一份 dump + 反解脚本（.temp/kv/moe_fit.py）足以区分这三种情况——
+① 把候选集扩到 512 看残差是否归零（路由约定）；② 直接 dump outed_swiglu 的 exit（专家输出）与
+shared 输出，与 moe-product 对齐（dump 语义）；③ 跑 
+infer_ggml_experts_test 的 e512/k10 真实形态。
