@@ -2196,6 +2196,30 @@ P3 没做之前，freeze/graph 都只会把 13.1 变成 4.2。
 所以 P4 的目标收窄为：**在动态集合（已经 10/10 路由可寻址、上传 2.9 MiB/token）下，压每层 GPU 工作**。
 下一步先测每层到底发射了多少 kernel、各自占多少时间（机器上有 `ncu` 2026.4.0，没有 nsys）。
 
+### ncu 可用性（已确认，但窗口还没对准 decode）
+
+`ncu --metrics gpu__time_duration.sum --print-summary per-kernel` 可以一次 pass 采完并**按内核名汇总**
+（1,200 个 launch 用时 28 s）。但 `--launch-count` 只能从**头**截，前 1,200 个 launch 落在 prefill 里，
+所以下表是 prefill 混合窗口，**不能**当 decode 的分解：
+
+| kernel | 次数 | 平均 µs | 合计 µs |
+|---|---|---|---|
+| `q5_rowsplit_gemm_mma_kernel`（LM head） | 27 | 141.4 | 3,816 |
+| `mix::up_mma_mix_kernel<32,32>` | 71 | 16.6 | 1,180 |
+| `bf16_a16_mma_kernel<…RowTail…>` | 71 | 11.4 | 812 |
+| `moe_cuda::router_mma_kernel` | 35 | 14.4 | 505 |
+| `moe_cuda::select_routes` | 35 | 10.5 | 369 |
+| `gated_delta_net::chunk_recurrence_kernel` | 27 | 12.9 | 349 |
+| `hc::norm_kernel<3,256>` | 70 | 4.3 | 300 |
+| `qsa::sparse_gqa_mma_kernel<2,…>` | 8 | 23.8 | 190 |
+| `expand_placements_kernel` | 105 | 1.6 | 167 |
+
+可读出的两件事：head 的一次 GEMM 141 µs（decode 里每 token 一次，约 1.8%），
+以及每层确实有一串小 kernel（`expand_placements` 105 次/873 launch、`select_routes`/`router_mma`/`merge` 各每层一次）。
+
+**下一步**：用 `--launch-skip` 把窗口推进到 decode（先跑一次 `--launch-count 100000` 得到总 launch 数，
+再按 prefill:decode 比例定位），拿到 decode 的每层 kernel 数与耗时，再决定砍哪个。
+
 ### 更正：`[prepare]` 从来不是 PCIe 判据
 
 `prepare()` 只做两件 host 侧的事——把有槽位的 key 收进 `required`、数一下 `ready` 的命中；
