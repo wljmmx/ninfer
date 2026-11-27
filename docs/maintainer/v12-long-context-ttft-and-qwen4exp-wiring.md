@@ -2138,6 +2138,33 @@ P4（每层固定开销、kernel 数、小 GEMM 效率）才是。另外，**这
 所以 P4 的第一个具体目标清楚了：**让 decode 可以 capture**（去掉每层的流同步/host 回读），
 或退一步压每层 kernel 数。判据：`host_submit` 从 ~98 ms 掉到明显小于 `gpu_span`，decode 随之上升。
 
+### 判据实验：冻结集能不能换来 capture？——不能，而且更慢
+
+`NINFER_HOST_FREEZE=1 HOST_DIRECT=1 HOST_TIER=1`（160 token）：
+
+| 量 | 结果 |
+|---|---|
+| decode | **4.2 tok/s**（基准 13.1） |
+| `[stage]` | `host_submit=341.9 → 127.3 ms`、`gpu_span=344.0 → 129.3 ms` |
+| 冻结集 | `sets=165/165/103`（gate/up/down 各 bank），三层 165 座并不等于"这一层要的 10 条路由" |
+| `[graph]` | 仍然没有出现（capture 没发生） |
+| token | 前 24 个仍是金标准 |
+
+原因在日志里：冻结的是**静态种子集**，不是实际路由；路由没落在冻结集里就每层回落到宿主腿
+（`[freeze] … the pinned tier keeps serving the rest every layer`）。所以"固定放置 → capture"这条路上，
+**先要有质量够高的静态集**，也就是原计划里的 **P3（频率 profile 替换启动 seed）**。
+P3 没做之前，freeze/graph 都只会把 13.1 变成 4.2。
+
+### 本轮结论（按计划的 ①②③）
+
+1. **尺子**：干净环境下长段 decode **13.1 / 13.2 tok/s**（160 token，同命令两次），专家上传 2.9 MiB/token。
+2. **归属**：链路不是瓶颈（专家腿 2.9 MiB/token；PLE off、KV 1/4、HOST_DIRECT 都不改变结论；
+   rxpci 有 2.4 GB/s 计数器底噪，不能当绝对值）。瓶颈是**每层 GPU 工作**（sm 88% / mem 4–14%，
+   gpu_span≈host_submit≈token 时间）。
+3. **杠杆次序**：控制器档位无效（13.1 同 auto）、freeze 更慢（4.2）⇒ 下一个真目标是
+   **P3 热集质量**：用频率 profile 生成静态集，覆盖率上去以后 freeze 才可能成立，capture 才有意义。
+   判据：静态集覆盖率 ≥60%（当前冻结集对路由的覆盖显然远低于此），且 token 不变。
+
 ### 更正：`[prepare]` 从来不是 PCIe 判据
 
 `prepare()` 只做两件 host 侧的事——把有槽位的 key 收进 `required`、数一下 `ready` 的命中；
