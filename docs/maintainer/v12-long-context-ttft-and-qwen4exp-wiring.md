@@ -2371,6 +2371,29 @@ grid 变成 1280 / 640；prefill 仍用老 tile（128 行/CTA）。**每个 warp
 如果属实，**把 prefill 真正按 chunk 批起来**是比任何 tile 调参都大的一块：
 判据是 prefill 从 ~7.9 tok/s 抬到与 decode 同量级以上，且 24 token 金标准不变。
 
+### prefill 的第一次分相测量（与 decode 分开算）
+
+按要求把 prefill 与 decode 当成两个工作场景分别测，不再用同一个数字说话：
+
+| 场景 | prompt | 耗时 | 每 token | SM 利用 |
+|---|---|---|---|---|
+| prefill | 55 token | **7.05 s**（7.8 tok/s） | 128 ms | 28–59%（均值约 45%） |
+| prefill | 242 token | **24.2 s**（10.0 tok/s） | 100 ms | 未采 |
+| decode | — | 47.8 ms/token（20.9 tok/s） | 48 ms | 38–88% |
+
+两个关键事实：
+
+1. **prefill 每 token 比 decode 还慢**（100–128 ms vs 48 ms）。批量本该摊薄权重读取，结果相反 ——
+   所以 prefill 不是"摊薄不够"，是**做了重复搬运**。
+2. **耗时随 token 数近线性**（55→242 token，4.4× token 只多 3.4× 时间），不是"每 chunk 一次固定成本"。
+
+**根因（算术闭合）**：`routed_swiglu_gate_up/down` 的 grid.y 是 `tokens × top_k`（**按路由**），
+每条路由都自己读一遍该专家的权重。242 token ⇒ 每层 2,420 条路由 × 0.85 MB ≈ 2 GB/层
+⇒ 48 层 ≈ **96 GB/chunk**；按实测 ~4 GB/s 就是 **24 s** —— 与实测 24.2 s 吻合。
+而 512 个专家去重后每层只需 ≤512 次读（0.44 GB/层，21 GB/chunk）⇒ **理论上 4.5×**.
+
+这解释了为什么 MoE 的 tile 改动只帮了 decode（10 条路由）而对 prefill 毫无影响（2,420 条路由）。
+
 ### 更正：`[prepare]` 从来不是 PCIe 判据
 
 `prepare()` 只做两件 host 侧的事——把有槽位的 key 收进 `required`、数一下 `ready` 的命中；
