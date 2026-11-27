@@ -1742,4 +1742,46 @@ PCIe 字节被 T 除，正好把 60% 宿主腿的问题降到可接受区间。
 **转换器（`tools/qwen4exp/convert_gguf_to_ninfer.py:1056`）目前仍是错的**，重转一次会退回这两个缺陷——
 正式修法要把「draft config 从已知工件取」与「`direct()` 参数落 bf16」两条写进转换器。
 
+## v6：重转后的真实状态，与投机路径的第四个阻塞（2026-11-27）
+
+**先说教训：**上面的容器内补丁是错的。v3 目录的对象 `offset` 是**相对 payload 起点的逻辑偏移**
+（`schema.cpp:202-204` 用 `logical_begin` 累加），我按绝对偏移算卷内位置，整体差 434,176 字节
+（入口头大小），于是 bf16 重编码与 q/k/v 追加都写到了错误位置，**v4 从目录校验起就加载失败**。
+这类事不该在 71 GiB 工件上"先改再验"，正确做法是改转换器重转——已照此执行。
+
+**转换器已修（提交 `ad5574c5`）**，四条都是"打包约定"，不是猜测，全部对着参考件核对：
+
+| # | 缺陷 | 修法 |
+|---|---|---|
+| 1 | draft config 只写 `{"architectures":["Qwen3_8DFlash2"]}`，缺 `model_type` 等 12 个字段 | 新增 `--draft-config-from <工件>`，从参考件取完整 13 键配置 |
+| 2 | 10 个 `*_conv_base` 按 fp32 拷贝，而 `Bindings::direct()` 默认要 bf16 | `bf16_draft_conv_bases()` 在转换时授权 bf16 负载（fp32 顶半字 + RNE） |
+| 3 | q/k/v 是三个独立对象，而 `single()` 要求同一父区域 | `merge_dflash_qkv()` 合成单一 `attn_qkv` 对象，按**元素**区间绑定 query/key/value（context_* 作别名） |
+| 4 | gate/up 同样要融合；且 draft 的四个原生投影必须是 Q8 | 融合 `ffn_gate_up`；`attn_output`/`ffn_down` 单对象重编码为 `q8_g32_fp16` + `row_split_k128_v1` |
+
+依据：参考件 `query` 的 range `[0, 10485760]` = 4096×2560 **元素**，父对象 `q8_g32_fp16 [6144,2560]`；
+`mlp/gate` 的 range `[0, 19660800]` = 7680×2560，父对象 `[15360,2560]`；`attention/output`、`mlp/down` 也是 q8。
+`weight_input.cpp:189` 直接写着 `QKV input projection: native form requires Q8`。
+
+**v6 现状（`R:\model\qwen4exp\qwen4exp-iq3_xxs-v6.ninfer`，1162 对象，71.36 GiB）：**
+
+- 主路径完好：24 token 逐位等于金标准 `760 1156 369 9859 264 4145 3296 883 …`；
+- `--spec dflash2` 已通过 config、bf16、Q8、融合四关，报错推进到：
+  `bf16 linear: unsupported shape (n=2560 k=12800 t=1024)`。
+
+**第四个阻塞的性质不同：引擎缺 kernel覆盖，不是打包问题。**
+`src/ops/linear/bf16/bf16_dispatch.cpp:14-39` 是一张固定的 (n,k) 白名单，里面有 `12800,2560`
+（转置）却没有 `2560,12800`；而 draft 的 `feature_projection` 正是 `[2560,12800]`
+（5 个 target 层 × 2560 拼接）。参考件里这条也是 bf16，但它的 dflash2 从未被跑起来过，
+所以这个形状从来没有被需要。
+
+下一步（按序）：
+
+1. 给 bf16 linear 补 `(2560, 12800)`：要么加一个 `select_bf16_n2560_k12800` 特化，要么在
+   draft 侧按 k 拆成 5 段 `(2560,2560)` 累加——后者复用已有 kernel，但要说明它是分段和，不是等价特化；
+2. 之后才能量出 T_eff 与投机 tok/s，再决定"窗口内按专家分组 / 驻留 profile / EXPDEC 式内核"三项。
+
+**磁盘状态**：按用户要求只保留 `-v6`（71.36 GiB）与参考件，v2/v3/v4/v5 及最早的无后缀容器共 15 个文件已删除，
+R 盘可用从 1079 GiB 回到 **1367 GiB**。源 GGUF 全部保留，可随时重转。
+
+
 
