@@ -144,6 +144,33 @@ Q5Launch select_q5_launch(std::int32_t n, std::int32_t k, std::int32_t t, Linear
 
 void q5_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
                  cudaStream_t stream) {
+    // port (sm_89): which column widths the model actually asks for. The 16-row tile experiment
+    // moved the PREFILL number by 2.3x while only changing the cols<=8 arm, which can only happen if
+    // a prompt's forwards are one column wide - a claim worth one counter before anyone acts on it.
+    // Three buckets: T=1, T in 2..8, T>8; and the widest T seen. Nothing allocates, nothing branches
+    // on it; NINFER_Q5_T_TRACE gates the print only.
+    if (std::getenv("NINFER_Q5_T_TRACE") != nullptr) {
+        static std::uint64_t one = 0, few = 0, many = 0;
+        static std::int32_t widest = 0;
+        static std::uint64_t calls = 0;
+        const std::int32_t t = x.ne[1];
+        ++calls;
+        if (t == 1) {
+            ++one;
+        } else if (t <= 8) {
+            ++few;
+        } else {
+            ++many;
+        }
+        widest = std::max(widest, t);
+        if (calls % 256 == 0) {
+            std::fprintf(stderr, "[q5t] calls=%llu t1=%llu t2_8=%llu t_gt8=%llu widest=%d\n",
+                         static_cast<unsigned long long>(calls),
+                         static_cast<unsigned long long>(one), static_cast<unsigned long long>(few),
+                         static_cast<unsigned long long>(many), widest);
+            std::fflush(stderr);
+        }
+    }
     select_q5_launch(weight.n, weight.k, x.ne[1], policy)(x, weight, out, stream);
 }
 } // namespace ninfer::ops::detail
