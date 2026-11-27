@@ -298,10 +298,11 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             envelope   = {profile.min_execution_frontier + 1, profile.max_execution_frontier + 1};
         }
 
+        trace("graphs");
         for (std::size_t row = 0; row < lanes.size(); ++row) {
-            SequenceState& sequence            = active_sequence(lanes[row]);
-            const RequestControl& request      = requests[lanes[row]];
-            const std::uint32_t frontier       = sequence.execution_frontier;
+            SequenceState& sequence           = active_sequence(lanes[row]);
+            const RequestControl& request     = requests[lanes[row]];
+            const std::uint32_t frontier      = sequence.execution_frontier;
             ordinary_host_ingress->tokens[row] = sequence.ledger.back();
             ordinary_host_ingress->cache_positions[row] =
                 checked_i32(frontier, "ordinary batch position");
@@ -779,6 +780,16 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
     nvtx::ScopedRange round_range(nvtx::Name::DecodeDFlashRound, nvtx::Category::DFlash,
                                   static_cast<std::uint64_t>(lanes.size()));
     runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, failed_timing);
+    // Where a speculative round stops. The worker's hang report says only "decode round", and every
+    // step below either submits GPU work or waits for it, so the last marker printed names the step
+    // that never returned. Off unless NINFER_SPEC_TRACE is set.
+    const bool spec_trace = std::getenv("NINFER_SPEC_TRACE") != nullptr;
+    const auto trace      = [spec_trace](const char* what) {
+        if (!spec_trace) { return; }
+        std::fprintf(stderr, "[spec] %s\n", what);
+        std::fflush(stderr);
+    };
+    trace("enter");
     if (!is_masked_draft_backend(speculative_backend) || !io.dflash_decode || !dflash) {
         throw std::logic_error("DFlash batch execution requires the DFlash backend");
     }
@@ -910,6 +921,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
                                       backend_kv_cache() ? frontier : 0U);
         }
 
+        trace("ingress");
+        trace("ingress");
         execution::DFlashBatchContext schedule_state{
             {device, parameters, work, state_images->linear(),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
@@ -928,6 +941,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
         execution::dflash_decode_batch(schedule_state, batch, draft_window, envelopes,
                                        target_envelope, forward,
                                        execution::SpeculativePhase::Forward);
+        trace("forward");
         if (constrained) {
             // The forward graph signals draft readiness before running the target model.
             timing.begin_constraint_wait();
@@ -941,9 +955,11 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
                     masks, row, schedule_state.host_drafts.subspan(row * draft_window, extent));
             }
         }
+        trace("forward");
         execution::dflash_decode_batch(schedule_state, batch, draft_window, envelopes,
                                        target_envelope, finish,
                                        execution::SpeculativePhase::Finish);
+        trace("finish");
         submit_range.reset();
         timing.begin_wait();
         {
@@ -951,6 +967,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
                                          static_cast<std::uint64_t>(lanes.size()));
             device.synchronize();
         }
+        trace("sync");
         timing.end_wait();
 
         const double seconds = std::chrono::duration<double>(Clock::now() - started).count();
