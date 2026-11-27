@@ -2724,6 +2724,18 @@ kernel 约 0.8 ms/层 —— 仍有 ~70 ms 在 FFN 内部、且是宿主时间�
 **GPU 侧到此收尾**：MoE（407→70 µs）、tile（+56%）、q5/bf16/mix/router 全部已量、已在 10–140 µs 量级。
 下一步按用户的顺序进入**主机提交侧**（每层 0.6 ms × 48 + 层外 15 ms），那才是 45 ms token 的来源。
 
+### GPU 侧继续（按“不劣化就保留”的规则）
+
+1. **q5 的 decode 列宽**：`MmaR64C128Schedule` 在 cols=1 时会把 127/128 的 MMA 列算成废工，
+   已把 `launch_q5_mma_r64_c64/c128` 的 `cols<=8` 分支改走 `MmaR64C32Schedule`（同 K 序，只少废工）。
+   实测 decode 21.0 vs 基准 21.1–21.7（噪声内、不劣化）⇒ **按新规则保留**。
+2. **仍未命中的是"这个形状到底从哪个启动器进来"**：profile 里 `q5_rowsplit_gemm_mma_kernel`
+   仍是 `<64,128,…>`，说明它没走我改的那三个 rowsplit 启动器；给三个启动器加了 census 标记后
+   这次运行没有打出 `[census]`（atexit 未触发），所以还不能指认。
+   下一步就一件事：**找出 2560 行这个形状的 select 入口**（形状表里没有 n=2560，需要顺着 dispatch 走一次）。
+3. 其余按表：bf16 加块（有 `bf16_split_k_reduce` 现成）、mix 合并发射（97 次/步）、
+   `routed_swiglu down` 183 GB/s→上限、qsa/gdn/hc::norm —— 都还没动。
+
 ## 按形状/内核的几何分析（sm_89 + CUDA 13.5）
 
 硬件事实（本机）：128 SM / 24 GB / HBM ≈ 1 TB/s / L2 72 MB / smem 48 KB 静态、100 KB opt-in /

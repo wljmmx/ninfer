@@ -66,14 +66,32 @@ void launch_route(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t st
 } // namespace
 
 void launch_q5_mma_r64_c32(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+    kernel_census_note("q5_rowsplit_c32", x.ne[1], 0);
     launch_route<MmaR64C32Schedule>(x, w, out, stream);
 }
 
 void launch_q5_mma_r64_c64(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+    // A decode step has one column: the 64-column tile then spends 63/64 of its MMA work on columns
+    // the epilogue masks away. The 32-column schedule is the same rows, same K order, half the waste.
+    if (x.ne[1] <= 8) {
+        kernel_census_note("q5_rowsplit_c64_to_c32", x.ne[1], 0);
+        launch_route<MmaR64C32Schedule>(x, w, out, stream);
+        return;
+    }
+    kernel_census_note("q5_rowsplit_c64", x.ne[1], 0);
     launch_route<MmaR64C64Schedule>(x, w, out, stream);
 }
 
 void launch_q5_mma_r64_c128(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+    // Same argument as the 64-column path, and larger: 127 of the 128 columns this schedule computes
+    // are masked at a decode width. The 32-column tile does a quarter of the arithmetic and reads the
+    // same weights, so the bytes do not change - only the work that never reaches the output.
+    if (x.ne[1] <= 8) {
+        kernel_census_note("q5_rowsplit_c128_to_c32", x.ne[1], 0);
+        launch_route<MmaR64C32Schedule>(x, w, out, stream);
+        return;
+    }
+    kernel_census_note("q5_rowsplit_c128", x.ne[1], 0);
     launch_route<MmaR64C128Schedule>(x, w, out, stream);
 }
 
