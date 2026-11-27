@@ -248,7 +248,7 @@ __global__ void routed_swiglu_gate_up_kernel(const __nv_bfloat16* x, int hidden,
                                              ExpertBanks banks, const std::int32_t* ids,
                                              int top_k, int experts, ExpertSubsetKind subset_kind,
                                              const std::int32_t* mask, __nv_bfloat16* products,
-                                             int tile) {
+                                             int tile, int stage_x) {
     const int route = blockIdx.y;
     const int token = route / top_k;
     const int expert = ids[route];
@@ -261,7 +261,20 @@ __global__ void routed_swiglu_gate_up_kernel(const __nv_bfloat16* x, int hidden,
     const bool valid =
         expert >= 0 && expert < experts && participates(subset_kind, mask, expert);
     const __nv_bfloat16* xt = x + std::size_t(token) * std::size_t(hidden);
+    // port (sm_89): the activation row is shared by every output row of this CTA and by nothing else,
+    // and at a decode width it is what dominates the traffic - four warps read the same 5 KiB row for
+    // four rows while the block reads only 4 x 0.42 MB of expert weights. Staging it once in shared
+    // turns four reads into one. Measured per kernel, not end to end: the decode rate moves by less
+    // than the pipeline noise between sessions.
+    extern __shared__ __nv_bfloat16 x_stage[];
     const __nv_bfloat16* xs = xt;
+    if (stage_x != 0) {
+        for (int i = static_cast<int>(threadIdx.x); i < hidden; i += static_cast<int>(blockDim.x)) {
+            x_stage[i] = xt[i];
+        }
+        __syncthreads();
+        xs = x_stage;
+    }
     int64_t gate_row        = 0;
     int64_t up_row          = 0;
     const std::uint8_t* g   = valid ? expert_base(banks.gate, expert, gate_row) : nullptr;
@@ -401,12 +414,16 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
     // warp's dot order is untouched, so the arithmetic is bit for bit the fused kernel's.
     const int warps_per_block = rows / 32;
     const int tile = tokens <= 8 ? warps_per_block : rows;
+    // 48 KiB is the static limit and hidden * 2 is what the staging row needs (5 KiB for this model).
+    const int stage_x = (static_cast<std::int64_t>(hidden) * 2 <= 48 * 1024) ? 1 : 0;
+    const std::size_t stage_bytes =
+        stage_x != 0 ? static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16) : 0;
     const dim3 gate_grid((intermediate + tile - 1) / tile, tokens * top_k);
     kernel_census_note("ggml::routed_swiglu_gate_up", tokens, gate_grid.x * gate_grid.y);
-    routed_swiglu_gate_up_kernel<<<gate_grid, rows, 0, stream>>>(
+    routed_swiglu_gate_up_kernel<<<gate_grid, rows, stage_bytes, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data), hidden, intermediate, banks,
         static_cast<const std::int32_t*>(ids.data), top_k, experts, subset.kind, mask_ptr,
-        products, tile);
+        products, tile, stage_x);
     CUDA_CHECK(cudaGetLastError());
     const dim3 down_grid((hidden + tile - 1) / tile, tokens);
     kernel_census_note("ggml::routed_swiglu_down", tokens, down_grid.x * down_grid.y);
