@@ -72,7 +72,18 @@ __device__ __forceinline__ void scale_min_k4(int j, const std::uint8_t* q, int& 
 }
 
 __device__ __forceinline__ float sign_of(std::uint8_t signs, int j) noexcept {
-    return (signs & kIq2xsMask[j]) != 0 ? -1.0f : 1.0f;
+    // port (sm_89): the mask used to come from `kIq2xsMask[j]`, a Device array, so a value's sign cost
+    // a global byte load plus a select - one load per value, 32 per 32-value group. The array is
+    // exactly `1 << j`, so the test is a shift: same predicate, same result, no memory.
+    return ((signs >> j) & 1u) != 0 ? -1.0f : 1.0f;
+}
+
+// `v * sign_of(signs, j)` with neither the multiply nor the select: multiplication by -1 is an exact
+// negation and negation is the sign bit. Applied after the scale, exactly as `db * code * sign` did, so
+// the value is bit for bit unchanged.
+__device__ __forceinline__ float signed_by(float v, std::uint8_t signs, int j) noexcept {
+    return __uint_as_float(__float_as_uint(v) ^
+                           ((std::uint32_t(signs) << (31 - j)) & 0x80000000u));
 }
 
 // One grid entry packs eight lanes, low lane first.

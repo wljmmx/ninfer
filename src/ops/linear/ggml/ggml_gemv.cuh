@@ -184,7 +184,7 @@ __device__ __forceinline__ float dot32(const std::uint8_t* block, int group_in_b
             const std::uint8_t signs  = kIq2xsSigns[(aux1 >> (7 * l)) & 127u];
 #pragma unroll
             for (int j = 0; j < 8; ++j)
-                acc = fmaf(db * grid8(entry, j) * sign_of(signs, j), bfw(xw, 8 * l + j), acc);
+                acc = fmaf(signed_by(db * grid8(entry, j), signs, j), bfw(xw, 8 * l + j), acc);
         }
     } else if constexpr (TYPE == 7) { // IQ2_XS
         const float d              = half_at(block);
@@ -199,7 +199,7 @@ __device__ __forceinline__ float dot32(const std::uint8_t* block, int group_in_b
             const std::uint8_t signs = kIq2xsSigns[w >> 9];
 #pragma unroll
             for (int j = 0; j < 8; ++j)
-                acc = fmaf(db[l / 2] * grid8(e, j) * sign_of(signs, j), bfw(xw, 8 * l + j), acc);
+                acc = fmaf(signed_by(db[l / 2] * grid8(e, j), signs, j), bfw(xw, 8 * l + j), acc);
         }
     } else if constexpr (TYPE == 8) { // IQ2_S
         const float d              = half_at(block);
@@ -216,7 +216,8 @@ __device__ __forceinline__ float dot32(const std::uint8_t* block, int group_in_b
             const std::uint64_t e = kIq2sGrid[index];
 #pragma unroll
             for (int j = 0; j < 8; ++j)
-                acc = fmaf(db[l / 2] * grid8(e, j) * sign_of(signs0[l], j), bfw(xw, 8 * l + j), acc);
+                acc = fmaf(signed_by(db[l / 2] * grid8(e, j), signs0[l], j), bfw(xw, 8 * l + j),
+                           acc);
         }
     } else if constexpr (TYPE == 9) { // IQ3_XXS
         const float d                        = half_at(block);
@@ -231,8 +232,8 @@ __device__ __forceinline__ float dot32(const std::uint8_t* block, int group_in_b
             const std::uint32_t g2   = kIq3xxsGrid[q[2 * l + 1]];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                acc = fmaf(db * grid4(g1, j) * sign_of(signs, j), bfw(xw, 8 * l + j), acc);
-                acc = fmaf(db * grid4(g2, j) * sign_of(signs, j + 4), bfw(xw, 8 * l + j + 4), acc);
+                acc = fmaf(signed_by(db * grid4(g1, j), signs, j), bfw(xw, 8 * l + j), acc);
+                acc = fmaf(signed_by(db * grid4(g2, j), signs, j + 4), bfw(xw, 8 * l + j + 4), acc);
             }
         }
     } else if constexpr (TYPE == 10) { // IQ3_S
@@ -255,8 +256,8 @@ __device__ __forceinline__ float dot32(const std::uint8_t* block, int group_in_b
             const std::uint32_t g2 = kIq3sGrid[i2];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                acc = fmaf(db * grid4(g1, j) * sign_of(signs[l], j), bfw(xw, 8 * l + j), acc);
-                acc = fmaf(db * grid4(g2, j) * sign_of(signs[l], j + 4), bfw(xw, 8 * l + j + 4),
+                acc = fmaf(signed_by(db * grid4(g1, j), signs[l], j), bfw(xw, 8 * l + j), acc);
+                acc = fmaf(signed_by(db * grid4(g2, j), signs[l], j + 4), bfw(xw, 8 * l + j + 4),
                            acc);
             }
         }
