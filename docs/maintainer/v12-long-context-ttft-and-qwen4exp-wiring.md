@@ -2288,6 +2288,28 @@ grid 变成 1280 / 640；prefill 仍用老 tile（128 行/CTA）。**每个 warp
 所以"每层到底几个 kernel、各占多少"还没法从汇总里闭合。目前可信的是两件事：
 单次 MoE kernel 的耗时（直接测出来的）和端到端 decode（A/B 三轮）。
 
+### 参考件/原生 q5 路径：同一个毛病，但不是同一个杠杆
+
+按"参考件应该也有同样问题"去查，先分清三个"参考"：
+
+1. **仓库 `ninfer-4090-ref`**：没有这份内核（全工作区只有 `ninfer/src/ops/moe/ggml/ggml_experts.cu` 一处），
+   它的 decode MoE 是另一套设计：`sparse_moe/decode` 里 `kAdaptiveD3Blocks = 5 * kIntermediate = 2560` 个块、
+   `d4_token_kernel` 用 9 warp 的 `kHidden/Rows` 网格，**本来就是块并行**的，没有"块数不够"的问题。
+2. **参考件容器 `qwen3_8_flash_next_v5_e2.ninfer`**：跑的是同一个二进制，所以这次 MoE 改动**自动生效**
+   （`launch_routed_swiglu` 是唯一的设备侧入口）。实测：`decode 3.6 tok/s`（160 token）、`6.1 tok/s`（32 token）。
+   它的 decode 里 kernel 前 8 名合计只有几毫秒（`q5_rowsplit_gemm_mma` 20×79 µs 最大），
+   而一个 token 是 160–270 ms ⇒ **它的时间绝大部分不在 kernel 里**；而且它不打印 `[stage]`
+   （那条计时只在 split 形态），所以参考件的瓶颈还没归属，不能靠"顺手改一个内核"解决。
+3. **原生 q5 路径（`q5_rowsplit_gemm_mma` 等）**：确实有同类毛病 —— ncu `LaunchStats` 实测
+   **Grid Size = 40、Block = 256、Waves Per SM = 0.16**，ncu 自己给的建议就是"减小 block 以至少占满 SM"。
+   但它的代价要算清：同一 kernel 在我们的模型里是 LM head，**141 µs/token**，
+   而一个 token 是 48.8 ms ⇒ **0.3%**。参考件窗口里这一族合计约 5 ms。**改它不会改变任何一端的端到端数字。**
+
+结论：按纪律，这一项**先不动**。仓库里已经有现成的小 T 路径（`q5_small_t_mma`：`kRowsPerCta = 16`、
+8 warp 跨 K，`t <= 16` 时由 `select_q5_v2_prefill` 选中，覆盖 7 个固定形状），
+要动的话正确做法是**把 head 的那个形状加进这张表**（而不是新写内核），并且必须先过"金标准逐位"这一关
+（它跨 K 拆分，累加顺序与现行大 tile 不同）。等把参考件的 98% 非 kernel 时间先归属清楚，再决定值不值。
+
 ### 更正：`[prepare]` 从来不是 PCIe 判据
 
 `prepare()` 只做两件 host 侧的事——把有槽位的 key 收进 `required`、数一下 `ready` 的命中；
