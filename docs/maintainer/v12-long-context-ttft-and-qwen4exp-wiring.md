@@ -2165,6 +2165,37 @@ P3 没做之前，freeze/graph 都只会把 13.1 变成 4.2。
    **P3 热集质量**：用频率 profile 生成静态集，覆盖率上去以后 freeze 才可能成立，capture 才有意义。
    判据：静态集覆盖率 ≥60%（当前冻结集对路由的覆盖显然远低于此），且 token 不变。
 
+## P3 落地与结论（split 形态现在能导出/复用 profile，但 freeze 救不回来）
+
+原来 profile 机制只服务融合路径：`profile_top_experts()` 只在 `ensure()`（4730 行附近）被消费，
+`dump_profiles()` 也只在融合 ensure 的覆盖率分支里触发。split 形态因此**既写不出也读不进**。
+补的三处（都在 `expert_stream.cpp`）：
+
+1. `profile_scores(bank, count)`：取某 bank 的一整行（缓存频率）。
+2. `attach_split()`：三个 run 的 bank **都**注册到 dump 注册表（原来只注册 gate，导致写 48 行、
+   而加载端按 bank id 索引 ⇒ bank 3 读到第 3 行而不是第 1 行，profile 根本回不到正确的层）；
+   并用 gate bank 的行去 seed `hot_score_`——三条 run 的路由是同一个 router，一行就够。
+3. `ensure_split()` 结尾加 dump 触发（每 8 层一次，与融合路径同节奏）。没有它，split 形态的
+   `NINFER_EXPERT_PROFILE_DUMP` 是哑的。
+
+验证与实测：
+
+| 项 | 结果 |
+|---|---|
+| dump 文件 | 294,912 B = 144 bank × 512 float，格式与加载器一致 |
+| 加载 | `[experts] profile …: 73728 floats` + `seeding each layer's score from its gate bank's row` |
+| 带 profile 正常跑（160 token） | **13.1 tok/s**，与无 profile 相同（routes-first 决定集合，seed 只影响初始序） |
+| freeze（无 profile） | 4.2 tok/s，`sets=165/165/103` |
+| **freeze + profile** | **5.8 tok/s**，`sets=206/206/103`，`[graph]` 仍未 capture |
+
+**为什么 freeze 救不回来**：三个 run 的座席数不对称 —— down 的 entry 是 1.28 MB，同一块池只装得下
+**103 座**（gate/up 各 206 座）。也就是说 down run 对 512 个专家的覆盖率只有 **20%**，
+80% 的路由每层回落到宿主腿，这正是 220 ms/token 的来源。结论：**在当前显存预算下，
+"固定集合 + capture"这条路走不通**；除非把 down 跑得更窄（更小量化）或给它更多显存。
+
+所以 P4 的目标收窄为：**在动态集合（已经 10/10 路由可寻址、上传 2.9 MiB/token）下，压每层 GPU 工作**。
+下一步先测每层到底发射了多少 kernel、各自占多少时间（机器上有 `ncu` 2026.4.0，没有 nsys）。
+
 ### 更正：`[prepare]` 从来不是 PCIe 判据
 
 `prepare()` 只做两件 host 侧的事——把有槽位的 key 收进 `required`、数一下 `ready` 的命中；

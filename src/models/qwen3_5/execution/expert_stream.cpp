@@ -139,6 +139,19 @@ const std::vector<float>& profile_rows() {
     return rows;
 }
 
+// One bank's row of the profile: the routing frequency of every expert this bank holds, or empty
+// when the profile does not cover the bank. This is the seed the split form uses: the gate run's row
+// is the whole layer's routing frequency, because all three runs route to the same expert ids - the
+// router decides who is hot, not the matrix.
+std::vector<float> profile_scores(std::uint32_t bank, std::uint32_t count) {
+    const auto& rows = profile_rows();
+    if (rows.empty() || count == 0) { return {}; }
+    const auto stride = static_cast<std::size_t>(count);
+    if ((static_cast<std::size_t>(bank) + 1) * stride > rows.size()) { return {}; }
+    const auto* row = rows.data() + static_cast<std::size_t>(bank) * stride;
+    return std::vector<float>(row, row + stride);
+}
+
 // The frozen set a profile asks for: its top `capacity` experts for this bank, or empty when the
 // profile does not cover it.
 std::vector<std::uint32_t> profile_top_experts(std::uint32_t bank, std::uint32_t count,
@@ -709,9 +722,32 @@ void ExpertStream::attach_split(ExpertCache& cache, std::uint32_t gate_bank,
     }
     // The gate run is the layer's identity: diagnostics, graph keys and the score registry all name
     // one number per layer, and the router's own matrix is the one they mean.
+    //
+    // All three runs register: the dump is addressed by bank id, and this form's banks are three per
+    // layer. Registering only the gate bank wrote 48 rows that the loader then read at the wrong
+    // offsets (bank 3 -> row 3 instead of row 1), which is why a profile could not round-trip here.
     register_profile_dump(gate_bank, &hot_score_);
+    register_profile_dump(up_bank, &hot_score_);
+    register_profile_dump(down_bank, &hot_score_);
     cache_ = &cache;
     bank_  = gate_bank;
+    // P3: a profile names this layer's routing frequency before the first token, so the pool's seed
+    // stops being "whatever the first prompt happened to route to" - the difference between a fixed
+    // set that covers the routes and one that is a guess (the freeze arm measured 4.2 tok/s against
+    // 13.1 with the cold-start prior). Seeding the score is the one place that reaches every reader:
+    // the decode ranking, the host fill order, and freeze_split() all rank through it.
+    if (auto row = profile_scores(gate_bank, count_); row.size() == count_) {
+        hot_score_ = std::move(row);
+        static bool announced = false;
+        if (!announced) {
+            announced = true;
+            std::fprintf(stderr,
+                         "[experts] profile: seeding each layer's score from its gate bank's row "
+                         "(%u experts)\n",
+                         count_);
+            std::fflush(stderr);
+        }
+    }
     for (auto& key : keys_) { key.bank = gate_bank; }
     if (!boundary_registered_) {
         boundary_registered_ = true;
@@ -4292,6 +4328,13 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         prev_routes_.assign(route_ids, route_ids + values);
         std::sort(prev_routes_.begin(), prev_routes_.end());
         prev_routes_.erase(std::unique(prev_routes_.begin(), prev_routes_.end()), prev_routes_.end());
+    }
+    // The profile's write side on this form. The fused path dumps from its own ensure(); without this
+    // trigger the gate/up/down form never wrote a snapshot at all, so NINFER_EXPERT_PROFILE_DUMP was
+    // silent on the only form that needs a fixed set to be capture-ready. Same cadence and the same
+    // gate as there: every eighth layer, only when asked for.
+    if (std::getenv("NINFER_EXPERT_PROFILE_DUMP") != nullptr && ++coverage_dumps_ % 8 == 0) {
+        dump_profiles();
     }
     return true;
 }
