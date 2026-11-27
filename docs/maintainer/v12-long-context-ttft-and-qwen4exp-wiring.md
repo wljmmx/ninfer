@@ -1995,3 +1995,31 @@ per-bank 窗口 = hot 集 (hot_cap) + ring 座席 (spill_cap)
 
 教训：启动阶段"无输出 + 阶段失败"要先看**退出码**和 **CrashDumps**，不要先怀疑路径或模型文件；
 `rxpci` 采样为 0 是 dmon 抓取窗口与运行时间不重叠，不是 0 流量，P1 判据要先修采样再谈 GB/s。
+
+## P1.1 按平面拷贝：已落地，但"ring 在 split 形态可用"还差一层（更正）
+
+原来记的"唯一硬阻塞是整槽 memcpy"，改成按平面拷贝后**这笔阻塞确实消掉了**，但实测发现它只是
+**必要不充分**：
+
+- `plane_offsets()` 现在返回该 bank 六个平面 `(offset, bytes)` 和 entry 总长，两侧存的是**同一张 entry 镜像**
+  （`host_expert_residency.h` 的类注释原话），所以只有步长不同、偏移共享 → 逐平面 `try_copy_bytes` 合法。
+  `device_admit_ring()` 的 `slot_bytes()` 相等断言删除，改为"entry 必须装得进两侧步长"，
+  探针也改成按 entry 比较。
+- **但 split 形态根本不调用它**：`attach_split()` 里 `device_ring_slots_ = 0`，admit 决策只在
+  `ensure()`（融合路径）里，且只认一个 bank；`ensure_split()` 三个 run 各自需要自己的候选集、自己的环形窗口、
+  自己的 placement word。所以 `NINFER_RING_DEVICE_ADMIT=1` 在 split 形态下仍是宿主侧环形，
+  启动日志现在如实这么说（不再谎称是"槽大小不匹配"）。
+
+实测（`NINFER_RING_DEVICE_ADMIT=1`，其它同基准）：
+
+| 量 | 值 |
+|---|---|
+| 环形预留 | `[ring] fixed slots=8/bank (1152 total), hot seed reduced` |
+| 驻留 | 23,552 / 73,728（比 24,704 少 1,152，即环形自己占的座席） |
+| token | 与金标准逐位一致 |
+| decode | 7.9 tok/s（少 1,152 个驻留专家，多走宿主腿，方向合理） |
+| 默认（开关关） | 8.5 tok/s、24,704、token 一致 —— **改动后默认路径逐位不变** |
+
+所以下一步不是"修拷贝"，而是"给 `ensure_split()` 接 per-run admit"：
+候选集用该 run 的 `host_slots` 快照，环形窗口用 `cache.ring_slot_count(run.bank)`，
+placement 用现有 `publish_split_run()` 的那张词，`NINFER_RING_DEVICE_ADMIT` 一旦关闭逐位回到今天。

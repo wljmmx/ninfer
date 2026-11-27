@@ -203,15 +203,17 @@ void register_profile_dump(std::uint32_t bank, const std::vector<float>* scores)
 // port (sm_89): the switches that used to be refused on the gate/up/down form are applied per run
 // now (see ensure_split / publish_split_run / freeze_split / stage_predicted): a tier bank, a GH3
 // placement word, a freeze placement and a prediction region exist once per matrix, which is exactly
-// what three pool runs need. The one mechanism that is NOT per run is the device-admitted ring:
+// what three pool runs need. The one mechanism that still needs its caller wired per run is the
+// device-admitted ring:
 //
-//   device_admit_ring() copies one whole pool slot out of one whole tier slot and refuses unless
-//   `host_->slot_bytes() == cache_->slot_bytes()` (expert_stream.cpp, the "no mapped arena or slot
-//   size mismatch" guard). A tier prices every bank at ONE slot size - slot_bytes_for(widest entry),
-//   host_expert_residency.h - while a three-run layer has three different pool strides (0.87 MiB for
-//   the q4 runs, 1.28 MiB for the q6 run). One uniform tier slot cannot be copied into all three, so
-//   on this form the ring is the HOST-side one (a fixed seat ring the routes fill, NINFER_EXPERT_RING_SLOTS)
-//   and NINFER_RING_DEVICE_ADMIT is reported as host-side rather than silently doing nothing.
+//   device_admit_ring() used to copy one whole pool slot out of one whole tier slot and refuse
+//   unless `host_->slot_bytes() == cache_->slot_bytes()`. A tier prices every bank at ONE slot size -
+//   slot_bytes_for(widest entry), host_expert_residency.h - while a three-run layer has three
+//   different pool strides (0.87 MiB for the q4 runs, 1.28 MiB for the q6 run), so the whole-slot
+//   copy could not serve the split form and NINFER_RING_DEVICE_ADMIT was reported as host-side.
+//   The copy is plane by plane now (plane_offsets() gives the six spans; both sides store the same
+//   entry image), so the byte side of that refusal is gone. What remains is the caller: the admit
+//   decision lives in ensure(), which names one bank, while the three runs need one each.
 
 } // namespace
 
@@ -724,10 +726,13 @@ void ExpertStream::attach_split(ExpertCache& cache, std::uint32_t gate_bank,
     experts_.bank.gate_up = ExpertMatrixDeviceView{};
     experts_.bank.count   = count_;
     experts_.bank.device  = cache.pool().device;
-    // port (sm_89): the device-admitted ring is the one mechanism that is not per run - it copies a
-    // whole pool slot out of a whole tier slot and needs both to be the same image, which a tier with
-    // one slot size cannot be for three different pool strides. The host-side ring (a fixed seat
-    // slice the routes fill) is what this form uses; see the note at the top of ensure_split.
+    // port (sm_89): the device-admitted ring stays off on this form, but NOT because of the copy any
+    // more. device_admit_ring() now replicates a slot plane by plane, which is what a tier with one
+    // slot size needed to serve three pool strides. What is still missing is the caller: the admit
+    // decision lives in ensure() (the fused path) and names one bank, while these three runs each
+    // need their own candidate set, their own ring window and their own placement word. Until that
+    // per-run wiring exists, NINFER_RING_DEVICE_ADMIT on this form keeps the host-side ring (a fixed
+    // seat slice the routes fill); see the note at the top of this file.
     device_ring_slots_ = 0;
     if (std::getenv("NINFER_RING_DEVICE_ADMIT") != nullptr) {
         static bool announced = false;
@@ -735,9 +740,8 @@ void ExpertStream::attach_split(ExpertCache& cache, std::uint32_t gate_bank,
             announced = true;
             std::fprintf(stderr,
                          "[ring] NINFER_RING_DEVICE_ADMIT: host-side admission on the gate/up/down "
-                         "form - a device-admitted ring copies one whole pool slot from one whole "
-                         "tier slot, and this tier prices every bank at a single slot size while "
-                         "these three runs have three strides\n");
+                         "form - the slot copy is plane-wise now, but ensure_split() has no per-run "
+                         "admit call yet, so the Device ring cannot name this form's slots\n");
             std::fflush(stderr);
         }
     }
@@ -2924,19 +2928,41 @@ std::size_t ExpertStream::device_admit_ring(const void* device_ids, std::int32_t
         return 0;
     }
     const std::byte* arena = host_->arena_device_base();
-    if (arena == nullptr || host_->slot_bytes() != cache_->slot_bytes()) {
+    if (arena == nullptr) {
         static bool warned = false;
         if (!warned) {
             warned = true;
             std::fprintf(stderr,
-                         "[ring] device admission disabled: no mapped arena or slot size mismatch "
-                         "(host %llu, pool %llu)\n",
-                         static_cast<unsigned long long>(host_->slot_bytes()),
-                         static_cast<unsigned long long>(cache_->slot_bytes()));
+                         "[ring] device admission disabled: the driver did not map the tier arena\n");
             std::fflush(stderr);
         }
         return 0;
     }
+    // port (sm_89): a slot is replicated PLANE BY PLANE, not as one block. The tier prices every bank
+    // at ONE slot size - slot_bytes_for(widest entry) - while the pool prices each run at its own
+    // stride (0.87 MiB for the q4 runs, 1.28 MiB for the q6 run on Qwen4Exp), so a whole-slot copy is
+    // refused on the split form by construction and the ring stayed host-side. Both sides store the
+    // SAME entry image (host_expert_residency.h: "one uniform slot per expert using the same entry
+    // image the Device pool stores"), so the six planes keep their offsets and only the base moves:
+    // the tier's uniform stride on one side, the pool's per-bank slot address on the other.
+    HostExpertResidency::SlotPlane planes[6];
+    std::uint64_t entry_bytes = 0;
+    if (!host_->plane_offsets(bank_, planes, entry_bytes)) { return 0; }
+    if (entry_bytes > cache_->slot_stride(bank_) || entry_bytes > host_->slot_bytes()) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            std::fprintf(stderr,
+                         "[ring] device admission disabled: bank %u entry %llu does not fit its "
+                         "strides (pool %llu, tier slot %llu)\n",
+                         bank_, static_cast<unsigned long long>(entry_bytes),
+                         static_cast<unsigned long long>(cache_->slot_stride(bank_)),
+                         static_cast<unsigned long long>(host_->slot_bytes()));
+            std::fflush(stderr);
+        }
+        return 0;
+    }
+
     const std::size_t candidate_bytes = static_cast<std::size_t>(count_) * sizeof(std::uint32_t);
     if (!ring_candidates_device_ || ring_candidates_device_->bytes < candidate_bytes) {
         ring_candidates_device_ = std::make_unique<DeviceBuffer>(candidate_bytes);
@@ -3003,7 +3029,6 @@ std::size_t ExpertStream::device_admit_ring(const void* device_ids, std::int32_t
     ring_descriptors_device_->copy_to_host(
         ring_descriptors_host_.data(),
         static_cast<std::size_t>(requested) * sizeof(ops::RingAdmitDescriptor));
-    const std::size_t slot_bytes = cache_->slot_bytes();
     std::size_t admitted = 0;
     for (const auto& descriptor : ring_descriptors_host_) {
         if (descriptor.expert >= count_ || descriptor.ring_slot >= ring_slots) { continue; }
@@ -3018,25 +3043,29 @@ std::size_t ExpertStream::device_admit_ring(const void* device_ids, std::int32_t
         // The copy reads the pinned slot asynchronously; keep the tier from handing it out until a
         // later layer has waited on the stream.
         host_->hold_for_device(bank_, descriptor.expert);
-        if (!core::try_copy_bytes(destination, source, slot_bytes,
-                                  core::TransferDirection::DeviceToDevice, stream)) {
-            throw std::runtime_error(std::string("ring admission copy: ") +
-                                     cudaGetErrorString(cudaGetLastError()));
+        for (const auto& plane : planes) {
+            if (plane.bytes == 0) { continue; }
+            if (!core::try_copy_bytes(destination + plane.offset, source + plane.offset, plane.bytes,
+                                      core::TransferDirection::DeviceToDevice, stream)) {
+                throw std::runtime_error(std::string("ring admission copy: ") +
+                                         cudaGetErrorString(cudaGetLastError()));
+            }
         }
         if (!cache_->adopt_resident_slot(bank_, descriptor.expert, ring_slot)) { continue; }
         if (bank_ == 0 && std::getenv("NINFER_RING_PROBE") != nullptr) {
             static bool checked = false;
             if (!checked) {
                 checked = true;
-                std::vector<std::byte> from_pool(slot_bytes), from_host(slot_bytes);
+                const auto image_bytes = static_cast<std::size_t>(entry_bytes);
+                std::vector<std::byte> from_pool(image_bytes), from_host(image_bytes);
                 CUDA_CHECK(cudaStreamSynchronize(stream));
-                CUDA_CHECK(cudaMemcpy(from_pool.data(), destination, slot_bytes,
+                CUDA_CHECK(cudaMemcpy(from_pool.data(), destination, image_bytes,
                                       cudaMemcpyDeviceToHost));
-                CUDA_CHECK(cudaMemcpy(from_host.data(), source, slot_bytes,
+                CUDA_CHECK(cudaMemcpy(from_host.data(), source, image_bytes,
                                       cudaMemcpyDeviceToHost));
-                std::fprintf(stderr, "[ring] copy check expert=%u slot=%u bytes=%zu %s\n",
-                             descriptor.expert, ring_slot, slot_bytes,
-                             std::memcmp(from_pool.data(), from_host.data(), slot_bytes) == 0
+                std::fprintf(stderr, "[ring] copy check expert=%u slot=%u entry=%zu %s\n",
+                             descriptor.expert, ring_slot, image_bytes,
+                             std::memcmp(from_pool.data(), from_host.data(), image_bytes) == 0
                                  ? "identical"
                                  : "MISMATCH");
                 std::fflush(stderr);
@@ -3127,10 +3156,11 @@ void ExpertStream::publish_split_run(std::size_t index, cudaStream_t stream, boo
     const auto* host_base = placement_mode ? host_->arena_device_base() : nullptr;
     bool tier_usable      = host_base != nullptr;
     if (tier_usable) {
-        std::uint64_t gu_plane[3] = {}, dn_plane[3] = {}, gu_high = 0, dn_high = 0;
-        if (host_->plane_offsets(run.bank, gu_plane, dn_plane, gu_high, dn_high)) {
-            for (std::size_t k = 0; k < 3; ++k) { run.host_plane[k] = gu_plane[k]; }
-            run.host_high_bytes = gu_high;
+        HostExpertResidency::SlotPlane planes[6];
+        std::uint64_t entry_bytes = 0;
+        if (host_->plane_offsets(run.bank, planes, entry_bytes)) {
+            for (std::size_t k = 0; k < 3; ++k) { run.host_plane[k] = planes[k].offset; }
+            run.host_high_bytes = planes[1].bytes;
             host_->snapshot_slots(run.bank, run.host_slots);
         } else {
             // The tier cannot describe this bank: nothing it holds is offerable, so every route the
@@ -5575,8 +5605,8 @@ bool ExpertStream::ensure(const void* device_ids, std::int32_t top_k, std::int32
             std::uint32_t moved_pool = 0, moved_s = 0, moved_d = 0, moved_c = 0, moved_p = 0,
                           moved_absent = 0;
             if (placement_mode) {
-                std::uint64_t gu_plane[3] = {}, dn_plane[3] = {};
-                std::uint64_t gu_high_bytes = 0, dn_high_bytes = 0;
+                HostExpertResidency::SlotPlane planes[6];
+                std::uint64_t entry_bytes = 0;
                 const auto* host_base = host_->arena_device_base();
                 if (placement_.size() != count_) {
                     placement_.assign(count_, ops::kExpertPlacementAbsent);
@@ -5585,10 +5615,10 @@ bool ExpertStream::ensure(const void* device_ids, std::int32_t top_k, std::int32
                     host_flags_.assign(count_, 0);
                 }
                 if (host_base != nullptr &&
-                    host_->plane_offsets(bank_, gu_plane, dn_plane, gu_high_bytes, dn_high_bytes)) {
+                    host_->plane_offsets(bank_, planes, entry_bytes)) {
                     for (std::size_t k = 0; k < 3; ++k) {
-                        host_gate_up_plane_[k] = gu_plane[k];
-                        host_down_plane_[k]    = dn_plane[k];
+                        host_gate_up_plane_[k] = planes[k].offset;
+                        host_down_plane_[k]    = planes[k + 3].offset;
                     }
                     // One consistent answer for all 256 experts, under the tier's own lock.
                     host_->snapshot_slots(bank_, host_slots_);
@@ -5669,10 +5699,10 @@ bool ExpertStream::ensure(const void* device_ids, std::int32_t top_k, std::int32
                     auto& gu = experts_.bank.gate_up;
                     auto& dn = experts_.bank.down;
                     gu.host_codes  = host_base + host_gate_up_plane_[0];
-                    gu.host_high   = gu_high_bytes != 0 ? host_base + host_gate_up_plane_[1] : nullptr;
+                    gu.host_high   = planes[1].bytes != 0 ? host_base + host_gate_up_plane_[1] : nullptr;
                     gu.host_scales = host_base + host_gate_up_plane_[2];
                     dn.host_codes  = host_base + host_down_plane_[0];
-                    dn.host_high   = dn_high_bytes != 0 ? host_base + host_down_plane_[1] : nullptr;
+                    dn.host_high   = planes[4].bytes != 0 ? host_base + host_down_plane_[1] : nullptr;
                     dn.host_scales = host_base + host_down_plane_[2];
                     if (host_offsets_device_ == nullptr) {
                         host_offsets_device_ =

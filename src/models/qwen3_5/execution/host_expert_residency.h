@@ -944,28 +944,37 @@ public:
     // port (sm_89): Q20 second leg, host side. Three things the Device publisher needs, all read
     // under the same lock the fill path takes:
     //
-    //   plane_offsets  - where each plane starts inside a slot, so the Device bases are
-    //                    arena_device_base() + offset and the per-expert table is just slot*bytes
+    //   slot_planes    - the six (offset, bytes) spans of one bank's entry image, so the Device bases
+    //                    are arena_device_base() + slot*slot_bytes() + offset and a slot can be
+    //                    replicated plane by plane instead of as one block
     //   peek           - which slot an expert occupies RIGHT NOW, without filling it and without
     //                    marking it in flight. -1 means "not in RAM", and a caller that reads it
     //                    anyway would get another expert's bytes
     //   hold/release   - keep a slot from being evicted while the Device is reading it. The layer
     //                    reads asynchronously, so a claim() in the next layer can otherwise move the
     //                    bytes out from under a GEMM that has not run yet.
-    [[nodiscard]] bool plane_offsets(std::uint32_t bank, std::uint64_t gate_up[3],
-                                     std::uint64_t down[3], std::uint64_t& gate_up_high_bytes,
-                                     std::uint64_t& down_high_bytes) const {
+    struct SlotPlane {
+        std::uint64_t offset = 0;
+        std::uint64_t bytes  = 0;
+    };
+    // The tier stores ONE entry image per expert - the same image the Device pool stores (see the
+    // class comment) - and prices every bank at the widest entry, while the pool prices each run at
+    // its own stride. Offsets inside the image are therefore shared and only the stride differs,
+    // which is what makes a per-plane copy between the two legal on the split form. `planes` is
+    // ordered gate/up codes, high, scales, then down codes, high, scales: the entry's own order.
+    // `entry_bytes` is the image's size, the most a destination stride has to hold.
+    [[nodiscard]] bool plane_offsets(std::uint32_t bank, SlotPlane planes[6],
+                                     std::uint64_t& entry_bytes) const {
         std::lock_guard<std::mutex> guard(mutex_);
         if (arena_device_ == nullptr || bank >= banks_.size()) { return false; }
-        const auto& e      = banks_[bank].entry;
-        gate_up[0]         = e.codes.offset;
-        gate_up[1]         = e.high.offset;
-        gate_up[2]         = e.scales.offset;
-        down[0]            = e.down_codes.offset;
-        down[1]            = e.down_high.offset;
-        down[2]            = e.down_scales.offset;
-        gate_up_high_bytes = e.high.bytes;
-        down_high_bytes    = e.down_high.bytes;
+        const auto& e = banks_[bank].entry;
+        planes[0]     = {e.codes.offset, e.codes.bytes};
+        planes[1]     = {e.high.offset, e.high.bytes};
+        planes[2]     = {e.scales.offset, e.scales.bytes};
+        planes[3]     = {e.down_codes.offset, e.down_codes.bytes};
+        planes[4]     = {e.down_high.offset, e.down_high.bytes};
+        planes[5]     = {e.down_scales.offset, e.down_scales.bytes};
+        entry_bytes   = e.entry_bytes;
         return true;
     }
     [[nodiscard]] std::int64_t peek_slot(std::uint32_t bank, std::uint32_t expert) const {
