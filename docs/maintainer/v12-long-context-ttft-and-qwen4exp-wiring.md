@@ -2559,6 +2559,34 @@ kernel 约 0.8 ms/层 —— 仍有 ~70 ms 在 FFN 内部、且是宿主时间�
 或在我还没打点的 `rebase_split` 里。下一颗钉子就是在这两点之间再加一对时间戳，
 这是目前唯一还没被指认的 50 ms，也是 prefill 的最后一块。
 
+### 闭合了：那 50 ms 就是上传本身（`[wait]` 在 55 列下是 67 ms，不是 15 ms）
+
+同一次运行里把 `[wait]`/`[prepare]` 一起看：
+
+```
+[prepare] 0.002ms/layer
+[wait] 67.452ms/layer rounds=25.6 staged=386.8 bytes=205.64MiB/layer
+```
+
+`ensure` 的 72 ms = **fill 5.8 + wait 67**（set/publish/build/bytes 合计 < 0.3），闭合了。
+于是 prefill 每层的账彻底清楚：
+
+| 段 | ms/层 | 说明 |
+|---|---|---|
+| mixer | 0.2 | attention/GDN |
+| route 回读 | 13–18 | 该层唯一一次同步 |
+| **专家上传** | **67** | **386 条 / 205 MiB，≈3.0 GB/s** |
+| fill（artifact→tier） | 5.8 | 3.3 GB/s |
+| 全部 kernel | 0.8 | — |
+
+⇒ prefill 的时间就是 **9.8 GB/chunk 的专家上传 + 0.8 s 的路由回读**，与 7 s 墙钟相符。
+
+**因此 prefill 唯一的有效杠杆是"上传速率"**：现在 205 MiB/层 ÷ 67 ms = **3.0 GB/s**，
+而同一张卡做 1 MiB 级拷贝能到 12–13 GB/s。判据：把 tier→GPU 从 3.0 抬到 ≥8 GB/s
+⇒ 上传 67 → 25 ms/层 ⇒ prefill 7 s → ~3 s，且金标准 token 不变。
+下一轮就在这条腿上做：**查每个 entry 的拷贝为何只跑到 3 GB/s**（源是页缓存、目标是 pool，
+16 条一批、每批一次提交 —— 要么是单条太小，要么是提交被串行化）。
+
 ## 按形状/内核的几何分析（sm_89 + CUDA 13.5）
 
 硬件事实（本机）：128 SM / 24 GB / HBM ≈ 1 TB/s / L2 72 MB / smem 48 KB 静态、100 KB opt-in /
