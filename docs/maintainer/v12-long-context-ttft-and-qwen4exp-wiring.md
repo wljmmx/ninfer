@@ -1844,6 +1844,33 @@ linear: weight n/k must be positive (n=0 k=0 qtype=52224 payload_bytes=145275893
 ⇒ 下一步两件事（都很小）：①查为什么存在两份 `DraftParameters`（应只 prepare 一次）；
 ②trace `decode_ready=1` 却不再调度——即投机轮次在等一个永远不会完成的东西。
 
+### 投机轮次已经跑通（2026-11-27，本轮最重要的结果）
+
+用**固定内存计划**（`NINFER_BUDGET_EXPERT_MB=15000` + `NINFER_EXPERT_HOST_ARENA_MB=9000`）才拿到可复现的数字：
+在此之前同一命令会在不同计划间漂移（一次 `host_cache=1 slot`、一次 pinned 分配 OOM），很多次根本到不了 decode。
+
+按 `NINFER_SPEC_TRACE` / 已有的 `NINFER_DFLASH_TRACE` 逐层加标记，最终定位到 accept 阶段，那一层的探针打全了：
+`accept/enter → licensed → selected-hidden → scatter → ple-window → ple-done → done`。
+
+**16 token、同计划对照**：
+
+| 配置 | decode | 生成 token |
+|---|---|---|
+| 不带投机 | **7.8 tok/s** | `760 1156 369 9859 264 4145 3296 883 …`（金标准） |
+| `--spec dflash2 --draft-tokens 4` | **2.8 tok/s** | **逐位相同** |
+
+`dflash2 rounds 7`、接受率 **28.0%**、`fallback steps 1`。
+
+两个结论：
+
+1. **投机不再报错、不再卡死，数值正确**（token 与金标准逐位一致）。之前"卡在 decode"是**同一次的未初始化读取**在不同代码布局下的另一种表现——
+   重新编译后消失，与 `n/k must be positive` 同源；这类 UB 必须先修（下一步）。
+2. **现在投机比不投机慢 2.8 倍**，原因明确：每轮验证窗口是 `draft_window+1 = 5` 列，而我们的 MoE 是**按 (token, route) 索引**的，
+   5 列就是 5 份路由 ⇒ 专家权重读 5 次，只换回 ~2.1 个 token（28% × 4 + 1）。
+   **要让投机赚钱，必须让窗口内的同一个专家只读一次权重**——正是上游 `native_expert_grouped` 的形态（group=专家，entries=窗口里选中它的行），
+   也是此前排序里的第 2 项。现在有了基线，这一项可以按"必须 > 7.8 tok/s"来验收。
+
+
 
 
 
