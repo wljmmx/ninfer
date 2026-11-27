@@ -9,15 +9,111 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace ninfer {
 namespace {
+
+// port (sm_89): the upload turn's collect leg is a plain host memcpy of page-cache spans into the
+// pinned staging ring, and it measured 2.1-2.6 ms for 7-8 MB a turn against 0.08 ms of submission -
+// 2.8-3.2 GB/s, which is one core's memcpy, not the link. A prefill layer needs 24 such turns, so
+// that memcpy was 60 of the layer's 67 ms of upload. Four workers move the same bytes at memory
+// bandwidth instead of one core's.
+//
+// The pool is fixed, persistent and index-based: a turn publishes a flat job list and a cursor, the
+// workers take indices until the list is exhausted, and the caller spins on a completion counter. No
+// queue, no condition variable, no allocation per turn - the jobs live in the caller's vector, which
+// is stable for the duration of the call.
+struct CopyJob {
+    std::byte* destination = nullptr;
+    const void* source = nullptr;
+    std::size_t bytes = 0;
+};
+
+class CopyPool {
+public:
+    static CopyPool& instance() {
+        static CopyPool pool;
+        return pool;
+    }
+
+    // Copies every job, then returns. Serial when the pool is disabled or tiny.
+    void run(const std::vector<CopyJob>& jobs) {
+        if (jobs.empty()) { return; }
+        if (workers_.empty() || jobs.size() < 4) {
+            for (const auto& job : jobs) {
+                std::memcpy(job.destination, job.source, job.bytes);
+            }
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            jobs_    = &jobs;
+            cursor_  = 0;
+            done_    = 0;
+            total_   = jobs.size();
+        }
+        { std::lock_guard<std::mutex> guard(start_mutex_); start_epoch_.fetch_add(1); }
+        start_cv_.notify_all();
+        // One increment per WORKER, not per job: the counter is the barrier, the cursor is the work
+        // split, and mixing the two was a hang (the first version waited for `jobs.size()` arrivals).
+        while (done_.load(std::memory_order_acquire) < workers_.size()) {
+            std::this_thread::yield();
+        }
+        jobs_ = nullptr;
+    }
+
+private:
+    CopyPool() {
+        unsigned count = std::thread::hardware_concurrency();
+        if (count == 0) { count = 4; }
+        count = std::min(count, 8U);
+        for (unsigned i = 0; i < count; ++i) {
+            workers_.emplace_back([this] { worker(); });
+        }
+    }
+
+    void worker() {
+        std::uint64_t seen = 0;
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lock(start_mutex_);
+                start_cv_.wait(lock, [&] { return start_epoch_.load() != seen; });
+                seen = start_epoch_.load();
+            }
+            const auto* jobs = jobs_;
+            if (jobs == nullptr) { continue; }
+            while (true) {
+                const auto index = cursor_.fetch_add(1, std::memory_order_relaxed);
+                if (index >= total_) { break; }
+                const auto& job = (*jobs)[index];
+                std::memcpy(job.destination, job.source, job.bytes);
+            }
+            done_.fetch_add(1, std::memory_order_release);
+        }
+    }
+
+    std::vector<std::thread> workers_;
+    std::mutex mutex_;
+    std::mutex start_mutex_;
+    std::condition_variable start_cv_;
+    std::atomic<std::uint64_t> start_epoch_{0};
+    std::atomic<std::size_t> cursor_{0};
+    std::atomic<std::size_t> done_{0};
+    std::size_t total_ = 0;
+    const std::vector<CopyJob>* jobs_ = nullptr;
+};
 
 constexpr std::uint64_t kAbsent = std::numeric_limits<std::uint64_t>::max();
 // Q30/P6, C4: slots per bank in the prediction region. The controller decides the number and hands it
@@ -183,6 +279,8 @@ std::vector<std::uint64_t> bank_generation;
     // the upload turn forty times a token, and on this allocator seventy-two entries of scratch is
     // most of the collect budget on a layer that only has one expert to move.
     std::vector<UploadOp> upload_ops;
+    // One turn's host copies, filled by upload_one and run by CopyPool (see its comment).
+    std::vector<CopyJob> deferred_copies;
     std::vector<void*> upload_destinations;
     std::vector<const void*> upload_sources;
     std::vector<std::size_t> upload_sizes;
@@ -1219,7 +1317,7 @@ std::vector<std::uint64_t> bank_generation;
     void upload_one(ExpertCacheKey key, cudaStream_t stream, bool settle = true,
                     std::size_t staging_slot = 0, std::vector<UploadOp>* batch = nullptr,
                     const std::byte* cover_base = nullptr, std::uint64_t cover_lo = 0,
-                    std::uint64_t cover_end = 0) {
+                    std::uint64_t cover_end = 0, std::vector<CopyJob>* deferred = nullptr) {
         const auto& bank = banks[key.bank];
         auto& entry = entries[index(key)];
         const auto slot = slot_of[key.bank][key.expert];
@@ -1367,10 +1465,18 @@ std::vector<std::uint64_t> bank_generation;
                         span.bytes > file->image_bytes - span.image_offset) {
                         throw std::runtime_error("expert span lies outside its entry image");
                     }
-                    std::memcpy(host_base + span.image_offset, span.source,
-                                static_cast<std::size_t>(span.bytes));
+                    // port (sm_89): recorded, not copied, when the caller hands a job list - the
+                    // memcpy is the whole cost of this leg (see CopyPool) and it runs better over the
+                    // turn's entries than per entry.
+                    if (deferred != nullptr) {
+                        deferred->push_back({host_base + span.image_offset, span.source,
+                                             static_cast<std::size_t>(span.bytes)});
+                    } else {
+                        std::memcpy(host_base + span.image_offset, span.source,
+                                    static_cast<std::size_t>(span.bytes));
+                    }
                 }
-                dump_entry(key, *file, host_base);
+                if (deferred == nullptr) { dump_entry(key, *file, host_base); }
                 if (batch != nullptr) {
                     ++stat_push;
                     staging_used.push_back(staging_slot);
@@ -1656,12 +1762,19 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
             picked == 0 ? nullptr
                         : impl_->cover_for(pick_bank, pick_expert, picked, cover_lo, cover_end);
         std::uint64_t staged_bytes = 0;
+        // port (sm_89): the turn's host copies are recorded and then run together, because the
+        // collect leg measured 2.1-2.6 ms of one-core memcpy against 0.08 ms of submission.
+        impl_->deferred_copies.clear();
         for (std::size_t i = 0; i < picked; ++i) {
             impl_->upload_one({pick_bank[i], pick_expert[i]}, stream, false, pick_staging[i], &batch,
-                              cover_base, cover_lo, cover_end);
+                              cover_base, cover_lo, cover_end, &impl_->deferred_copies);
             // The bytes this key actually copies: the bank's payload, not its slot stride.
             staged_bytes += impl_->banks[pick_bank[i]].payload_bytes;
             ++staged;
+        }
+        if (!impl_->deferred_copies.empty()) {
+            CopyPool::instance().run(impl_->deferred_copies);
+            impl_->deferred_copies.clear();
         }
         ninfer::core::expert_stage_stats().upload_bytes += staged_bytes;
     }

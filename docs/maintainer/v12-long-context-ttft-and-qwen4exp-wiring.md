@@ -2636,6 +2636,24 @@ kernel 约 0.8 ms/层 —— 仍有 ~70 ms 在 FFN 内部、且是宿主时间�
 - 判据：`collect` 2.5 → **≤0.8 ms/turn** ⇒ `[wait]` 67 → ≤25 ms/层 ⇒ prefill 7 s → ~3 s，
   且金标准 24 token 逐位不变（这条改动不碰任何算术）。
 
+### 做了：并行 collect（CopyPool），实测达标
+
+`upload_one` 的 span memcpy 改为**记录**（`deferred_copies`），由 `progress()` 在一轮结束时用
+一个固定的 4–8 线程池一次性跑完；线程池按索引取活、以"每个 worker 一次完成计数"为屏障
+（第一版把 `jobs.size()` 当屏障 ⇒ 挂死，已修）。算术零改动：只是把同一批 memcpy 从单线程挪到多线程。
+
+| 量 | 单线程 collect | **并行 collect** |
+|---|---|---|
+| `[upload] collect`（16 条/7–8 MB） | 2.1–2.6 ms | **0.68–0.85 ms** |
+| `[wait]`（55 token 尾段） | 15.7 ms/层 | **5.3 ms/层** |
+| **prefill 55 token** | 8.0 tok/s | **11.6–11.7 tok/s（+46%）** |
+| prefill 242 token | 12.9 tok/s | **13.7 tok/s（+6%）** |
+| decode 160 token | 21.1 tok/s | **21.7 tok/s（不降）** |
+| 金标准 24 token | — | **MATCH** |
+
+55 token 拿到 +46%（与"collect 占 60/67 ms"的预测一致），但 242 token 只 +6% ⇒
+**更长 prompt 下剩下的不是 collect**，需要单独归因（下一轮在该形状上重读 `[upload]/[wait]/[layer]`）。
+
 ## 按形状/内核的几何分析（sm_89 + CUDA 13.5）
 
 硬件事实（本机）：128 SM / 24 GB / HBM ≈ 1 TB/s / L2 72 MB / smem 48 KB 静态、100 KB opt-in /
