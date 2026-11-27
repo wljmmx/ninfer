@@ -1803,6 +1803,37 @@ R 盘可用从 1079 GiB 回到 **1367 GiB**。源 GGUF 全部保留，可随时�
 
 （提交：转换器 `ad5574c5` + 本轮 head/Q8 两项；台账本条。）
 
+### 下一步已执行：那条报错是未初始化内存的偶发表现
+
+给 `validate_linear_semantics` 的报错补上了 n/k/qtype/payload_bytes 与 x/out 形状（提交 `ccc3f183`），第一次运行就拿到：
+
+```
+linear: weight n/k must be positive (n=0 k=0 qtype=52224 payload_bytes=14527589376
+        x=[K=12800,T=55] out=[N=2560,T=55])
+```
+
+- `x=[12800,55]`、`out=[2560,55]` ⇒ 正是 draft 的 `feature_projection`（5 个 target 层 × 2560）；
+- `qtype=52224`(0xCC00)、`payload_bytes` 为垃圾 ⇒ 那个 `Weight` **从未被赋值**（MSVC 的 0xCC 填充）。
+
+在 `prepare.draft()` 里加构建期探针（`NINFER_DRAFT_PROBE`），同一份代码打印出的是**完全正确**的值：
+
+```
+[draft] feature_projection n=2560 k=12800 qtype=3 payload_bytes=34816000 payload=...
+```
+
+随后加了使用期探针（`draft.cpp` 调用点，打印 `&DraftParameters` 与 `&weight` 的地址）重建再跑：
+
+- **这次 prefill 过了**，直接进到 decode 并卡住：`[hang] no scheduling pass for 1521 s | phase=decode round`。
+
+⇒ 两个结论，都是引擎侧、与工件无关：
+
+1. `linear: weight n/k must be positive` 是**未初始化读取的偶发表现**（同一工件、同一命令，一次报错、一次不报），
+   读的是 `DraftParameters.feature_projection` 的一份未被赋值的拷贝；地址探针下一次就能确认是不是两份实例。
+2. 不触发那个读取时，dflash2 的 **decode 不前进**（调度不再发生），这是第二个独立缺陷。
+
+两者都在"投机解码从未被跑通过"这条线上，与 v6 的打包无关（参考件表现相同）。
+
+
 
 
 
