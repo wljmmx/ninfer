@@ -2736,6 +2736,30 @@ kernel 约 0.8 ms/层 —— 仍有 ~70 ms 在 FFN 内部、且是宿主时间�
 3. 其余按表：bf16 加块（有 `bf16_split_k_reduce` 现成）、mix 合并发射（97 次/步）、
    `routed_swiglu down` 183 GB/s→上限、qsa/gdn/hc::norm —— 都还没动。
 
+### 更正：之前那张 decode 表量错了窗口，真正的第一名是 `ggml_linear_kernel`
+
+把窗口推到 prefill 之后（`--launch-skip 2400 --launch-count 1500`，max-new 24）才看到**真正的 decode**：
+
+| kernel | 次数 | 单次 µs | 合计 ms |
+|---|---|---|---|
+| `ggml_linear_kernel<0>`（4 个实例） | 102 + 76 + 64 + 102 + 26 | 62.2 / 27.5 / 25.9 / 12.3 / 29.2 | **12.1** |
+| `routed_swiglu_gate_up`（2 个实例） | 22 + 30 | 118.9 / 65.0 | 4.6 |
+| `routed_swiglu_down`（2 个实例） | 22 + 29 | 70.4 / 36.7 | 2.6 |
+| `mix::up_mma_mix<16,16>` | 103 | 10.1 | 1.0 |
+| **合计** | 1,500 | — | **25.6 ms（约 2.4 个 token ⇒ ~10.7 ms/token）** |
+
+两条更正：
+
+1. **`q5_rowsplit` 那 141 µs 是 prefill 的测量**（skip 900 落在 prefill 中段），不是 decode。
+   decode 下 q5 每个形状都走 `t <= 8 → launch_q5_simt_r8_c4`（小 T SIMT），
+   所以"128 列废工"在 decode 根本不发生；`launch_q5_mma_r64_c*` 的 c32 分支对 decode 是死代码（保留无害）。
+2. **decode 的 GPU 第一名是 `ggml_linear_kernel`**（GGML 块编码的稠密投影），12.1 ms / 2.4 token ≈ **5 ms/token**，
+   单次 62 µs。它才是"填满 sm_89"该动的地方：一个 warp 一行、lane 并行 K，实测 ≈60 GB/s，
+   仍有 ~16× 的显存带宽余量。
+
+下一步（GPU 侧，按"不劣化就保留"）：`ggml_linear_kernel` 的 warp 形状 —— 先看 `kWarpsPerBlock` 与 grid
+（当前 `grid = (n + kWarpsPerBlock-1)/kWarpsPerBlock`），再决定是"每行多 warp 分 K"还是"加行并行"。
+
 ## 按形状/内核的几何分析（sm_89 + CUDA 13.5）
 
 硬件事实（本机）：128 SM / 24 GB / HBM ≈ 1 TB/s / L2 72 MB / smem 48 KB 静态、100 KB opt-in /
