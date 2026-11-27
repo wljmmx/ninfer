@@ -1833,6 +1833,18 @@ linear: weight n/k must be positive (n=0 k=0 qtype=52224 payload_bytes=145275893
 
 两者都在"投机解码从未被跑通过"这条线上，与 v6 的打包无关（参考件表现相同）。
 
+**探针结果（补充，2026-11-27）**：地址确实不同（构建期 `draft=0xB015F0B050`，使用期 `draft=0x1F9A2967690`），
+说明存在两份 `DraftParameters`；但**使用期那份的值是对的**
+（`n=2560 k=12800 qtype=3 payload_bytes=34816000`，与构建期一致）。所以：
+
+- 先前那次 `n=0 k=0 qtype=52224` 是**一次未初始化读取的偶发**，不是系统性绑错；
+- 当前真正的阻塞是**投机 decode 不前进**：`[hang] no scheduling pass for 20 s | phase=decode round
+  | waiting=0 prefilling=0 decode_ready=1`，而 prefill 与全部权重绑定都已正常。
+
+⇒ 下一步两件事（都很小）：①查为什么存在两份 `DraftParameters`（应只 prepare 一次）；
+②trace `decode_ready=1` 却不再调度——即投机轮次在等一个永远不会完成的东西。
+
+
 
 
 
