@@ -8,6 +8,7 @@
 
 #include "core/device.h"
 #include "core/ggml_types.h"
+#include "ops/common/host/kernel_census.h"
 #include "ops/linear/ggml/ggml_gemv.cuh"
 
 #include <cuda_bf16.h>
@@ -118,6 +119,7 @@ Launch prepare(const Tensor& x, const Weight& w, Tensor& out) {
 
 void launch_linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
     const auto launch = prepare(x, w, out);
+    kernel_census_note("ggml::linear", launch.columns, static_cast<unsigned>(launch.grid));
     ggml_linear_kernel<false><<<launch.grid, kWarpsPerBlock * 32, 0, stream>>>(
         launch.weight, launch.x, launch.y, launch.k, launch.n, launch.columns, launch.row_bytes,
         launch.groups_per_block, launch.type_bytes, launch.type);
@@ -126,6 +128,7 @@ void launch_linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t s
 
 void launch_linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, cudaStream_t stream) {
     const auto launch = prepare(x, w, residual_out);
+    kernel_census_note("ggml::linear_add", launch.columns, static_cast<unsigned>(launch.grid));
     ggml_linear_kernel<true><<<launch.grid, kWarpsPerBlock * 32, 0, stream>>>(
         launch.weight, launch.x, launch.y, launch.k, launch.n, launch.columns, launch.row_bytes,
         launch.groups_per_block, launch.type_bytes, launch.type);

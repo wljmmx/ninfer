@@ -6,6 +6,7 @@
 #include "models/qwen3_5/program/planning/graph_profiles.h"
 #include "core/nvtx.h"
 #include "core/device.h"
+#include "ops/common/host/kernel_census.h"
 #include "core/transfer.h"
 #include "ninfer/ops/prepare_ragged_prefix.h"
 #include "ninfer/ops/sampling.h"
@@ -466,6 +467,13 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                              sum_wait / kStageWindow,
                              (sum_submit + sum_wait) / kStageWindow);
                 std::fflush(stderr);
+                // port (sm_89): the census rides the same window. Its atexit hook never fired on this
+                // image, and a counter that only prints when the process is allowed to end cannot be
+                // read from a run that is killed on a timeout - which is every long benchmark here.
+                if (std::getenv("NINFER_KERNEL_CENSUS") != nullptr) {
+                    ninfer::ops::detail::kernel_census_dump();
+                    ninfer::ops::detail::kernel_census_reset();
+                }
                 sum_submit = sum_gpu = sum_wait = 0.0;
             }
         }

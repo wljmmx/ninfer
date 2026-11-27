@@ -45,8 +45,7 @@ inline bool kernel_census_enabled() {
     return enabled;
 }
 
-inline void kernel_census_dump() {
-    std::lock_guard<std::mutex> guard(kernel_census_mutex());
+inline void kernel_census_dump() {    std::lock_guard<std::mutex> guard(kernel_census_mutex());
     const auto& table = kernel_census_table();
     if (table.empty()) { return; }
     std::fprintf(stderr, "[census] family calls cols_sum blocks_sum cols_max blocks_min\n");
@@ -57,6 +56,11 @@ inline void kernel_census_dump() {
                      static_cast<unsigned long long>(e.blocks_sum), e.columns_max, e.blocks_min);
     }
     std::fflush(stderr);
+}
+
+inline void kernel_census_reset() {
+    std::lock_guard<std::mutex> guard(kernel_census_mutex());
+    kernel_census_table().clear();
 }
 
 inline void kernel_census_note(const char* family, int columns, unsigned blocks) {
