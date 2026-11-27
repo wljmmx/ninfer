@@ -2782,6 +2782,21 @@ q4_K 的 `groups_per_block = 8`（一个 144 B super-block 供 8 个组），所
 判据：`[graph] ordinary decode captures whole layers` 出现；每 token 发射数从 ~625 掉到个位数；
 token 逐位不变。
 
+### 试过：`ggml_linear` 行内分 K（2 / 4 warp 一行）—— 实测更慢，已回退
+
+| 配置 | decode | 金标准 |
+|---|---|---|
+| 基准（1 warp/行，4 行/块） | **21.0–21.7 tok/s** | MATCH |
+| 4 warp/行（512 线程/块，shared 归约） | 19.5（第一次映射写错 ⇒ DIFF，修正后 MATCH） | MATCH |
+| 2 warp/行（256 线程/块） | 18.4 | MATCH |
+
+结论：K=2560 只有 80 个组、一行本来就 2–3 次 lane 往返，**一行拆多 warp 的代价（`__syncthreads` + shared 归约 +
+块数变少）大于收益**。这也和 Strata 一致 —— `ggml_gemv.cuh` 头注释已经写明这个分解就是 Strata 对同种编码的做法，
+而 Strata 的 `te_dequant.cu` 走的是"先反量化成 bf16 再跑稠密 GEMV"，那是另一种权衡（流量翻倍），不适合本机这条路。
+
+所以 `ggml_linear` 这 62 µs/次**不是形状问题**：它每次只搬 3.7 MB，属于"小核来不及升速"，
+真正的账是每 token 625 次发射。按"不劣化就保留"的规则，这两种拆分都劣化 ⇒ 已回退。
+
 ## 按形状/内核的几何分析（sm_89 + CUDA 13.5）
 
 硬件事实（本机）：128 SM / 24 GB / HBM ≈ 1 TB/s / L2 72 MB / smem 48 KB 静态、100 KB opt-in /
