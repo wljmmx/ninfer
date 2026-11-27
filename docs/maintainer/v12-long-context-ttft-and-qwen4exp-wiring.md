@@ -2587,6 +2587,31 @@ kernel 约 0.8 ms/层 —— 仍有 ~70 ms 在 FFN 内部、且是宿主时间�
 下一轮就在这条腿上做：**查每个 entry 的拷贝为何只跑到 3 GB/s**（源是页缓存、目标是 pool，
 16 条一批、每批一次提交 —— 要么是单条太小，要么是提交被串行化）。
 
+### 两条现成开关都不管用，3D/批量拷贝的前提也查清了
+
+先试仓库里已有的两条（各跑一次 55-token prefill，看 `[wait]`）：
+
+| 配置 | `[wait]` | 每层字节 | 速率 | prefill |
+|---|---|---|---|---|
+| 基准 | 67.5 ms | 205.6 MiB | **3.0 GB/s** | 8.0 tok/s |
+| `NINFER_UPLOAD_COALESCE=1`（合并读） | **80.7 ms** | 205.6 MiB | 2.5 GB/s | 7.3（更差） |
+| `NINFER_UPLOAD_SINGLE_SUBMIT=1`（`cudaMemcpyBatchAsync`） | 66.2 ms | 205.6 MiB | 3.1 GB/s | 8.0（无变化） |
+
+**批量 API 没用** ⇒ 说明 67 ms 不是"提交次数"造成的；合并读更差，说明这 386 条的源并不相邻。
+
+关于 **3D 拷贝**的可行性（这是下一步的设计，先写清楚前提）：
+
+- `cudaMemcpy3DAsync` 需要**两侧步长一致**：extent = (plane_bytes, 1, count)，srcPitch / dstPitch 分别是
+  tier 与 pool 的槽步长。同一 bank 内两侧步长都是**常数**（tier 每 bank 一个 slot_bytes、pool 每 bank 一个 stride），
+  所以一个 bank 的整层上传**理论上可以是 3 次 3D 拷贝**（gate/up/down 各一次），把 386 次发射压到 3 次。
+- 前提是**两侧槽号连续**：tier 按填充顺序分配（连续），pool 的槽来自 free list（**不保证连续**）。
+  所以要么先验证 prefill 时 pool 的落点是否成段，要么改成"按段切分，多段多次 3D 拷贝"。
+- 若落点不成段，退一步用 `cudaMemcpy2DAsync` 按每条 entry 的 (1 × plane_bytes) 也省不了发射。
+
+下一步顺序：① 先量 67 ms 里"host 侧收集（spans/memcpy）"与"DMA 等待"各占多少
+（`progress()` 里两段各加一个计时）；② 若 host 占大头，3D 拷贝不解决问题，要改的是收集；
+③ 若 DMA 占大头且槽号成段，就按上面做 per-bank 的 3D 拷贝。
+
 ## 按形状/内核的几何分析（sm_89 + CUDA 13.5）
 
 硬件事实（本机）：128 SM / 24 GB / HBM ≈ 1 TB/s / L2 72 MB / smem 48 KB 静态、100 KB opt-in /
