@@ -2483,27 +2483,32 @@ fill 腿、不在 upload 腿、不在轮次开销里，也不在 kernel 里（36
 
 batch=16 保留（组件级实测改善、decode 不变），若后续发现无收益可回退到 4。
 
-### 每层墙钟：prefill 的层是以 **2 列** 跑的
+### 每层墙钟：prefill 是**一个 55 列的 pass**，层耗时 70–105 ms —— 上一版"2 列"的结论作废
 
-`[layer]`（`NINFER_STAGE_TIMING`，`text.cpp` 层循环内，两种精度共用）实测：
+先加 `[pass]`（在分片处打印 T/chunk/len），一次就否掉了上一版结论：
 
-| prompt | `[layer]` | 层耗时 | 每 pass（48 层） |
-|---|---|---|---|
-| 55 token | `columns=2 prefill=1` | **1.48–1.66 ms/layer** | ≈ 77 ms |
-| 242 token | `columns=2 prefill=1` | **1.25–1.92 ms/layer** | ≈ 72 ms |
+```
+[pass] 1 t0=0 len=55 T=57 chunk=1024
+[pass] 2 t0=0 len=2  T=2  chunk=1024
+```
 
-**也就是说 prompt 是以 2 列一次喂进层堆栈的**，55 个 token 要 28 个 pass、242 个 token 要 121 个 pass。
-7 s / 21.8 s 的 prefill 墙钟正是这些 pass 之和（28×0.077 ≈ 2.2 s、121×0.072 ≈ 8.7 s，余下的
-是 pass 之间的 PLE 窗口/head 等层外工作）。
+**55 个 prompt token 只走一个 pass（55 列）**，第二个 2 列的 pass 是尾部（T=2）。
+上一版看到的 `[layer] columns=2` 是我用 `Select-Object -Last` 只看了**最后几行**——那些来自 2 列的尾 pass，
+而 55 列的六行在前面没被看到。这条结论作废，并记在这里以免再犯。
 
-这条发现把 prefill 的全部现象一次解释清楚：
-- 为什么 prefill 每 token 比 decode 慢（每次 pass 都在付 48 层的固定开销，而只摊 2 个 token）；
-- 为什么 kernel 只占 0.1%、fill 只 1 s、upload 只 0.8 s、轮次削 5.6× 也没用 —— 时间花在**pass 的数量**上；
-- 为什么 q5 的 16 行 tile 会连带打崩 prefill（那个内核在 prefill 里同样被调用 28–121 次）。
+真实的层墙钟（`columns=55 prefill=1`）：
 
-`prefill_chunk` 明明是 1024、`prefill.cpp` 里也是 `min(prefill_chunk, remaining)`，但层里看到的是 2 列，
-说明有下游把它压到 2 —— **下一个动作就是找出这个 clamp 并把它放开**（判据：`[layer] columns=`
-随 prompt 增长，prefill 242 token 从 21.8 s 明显下降，金标准 token 不变）。
+| 窗口 | ms/layer |
+|---|---|
+| 第 1 个 8 层 | 255.9（首层冷启动） |
+| 随后 | **70.6 / 91.2 / 90.1 / 105.7 / 99.0** |
+
+48 层 × ~90 ms ≈ 4.3 s，与 7 s 的 prefill 相符（其余是 head/尾部 pass）。
+而同一 pass 的 kernel 合计只有 **36.8 ms / 48 层 ≈ 0.77 ms/层** ⇒ **GPU 占层的 1%**。
+
+已经量过的宿主腿在这 90 ms 里只占 ~17 ms（`[fill]` 1.57 + `[wait]` 15.7）。
+**剩下 ~70 ms/层仍无归属**，这是 prefill 唯一剩下的问题；下一步要么给它接一个 host 采样器
+（CUPTI activity 或按函数分段计时），要么按段二分（关 PLE、关 hc、关 fill 各跑一次看层墙钟掉多少）。
 
 ## 按形状/内核的几何分析（sm_89 + CUDA 13.5）
 

@@ -3088,6 +3088,16 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
     for (; t0 < T;) {
         int len = std::min(chunk, T - t0);
         if (split_rel > 0 && t0 < split_rel && t0 + len > split_rel) { len = split_rel - t0; }
+        // port (sm_89): one line per pass. The layer wall below reported columns=2 for a 55-token
+        // prompt, which cannot be true of a 1024-column chunk unless something upstream hands this
+        // loop its own chunk - so the three numbers that decide it (the request length, the chunk
+        // size and the length this pass actually took) are printed at the place that splits.
+        if (std::getenv("NINFER_STAGE_TIMING") != nullptr) {
+            static std::uint64_t pass = 0;
+            std::fprintf(stderr, "[pass] %llu t0=%d len=%d T=%d chunk=%d\n",
+                         static_cast<unsigned long long>(++pass), t0, len, T, chunk);
+            std::fflush(stderr);
+        }
         work_.reset();
 
         VisionChunk vision_chunk;
