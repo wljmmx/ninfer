@@ -1954,8 +1954,44 @@ per-bank 窗口 = hot 集 (hot_cap) + ring 座席 (spill_cap)
 脚本：`.temp\kv\bench_plan.ps1`（`-Tag` / `-Extra`；固定 env 计划）。
 注意：二进制名是 **ninfer.exe**（不是 infer.exe），仓库目录名同理——这一条曾反复造成"路径不存在"的假失败。
 
-## 环境现状（阻断继续验证）
+## 启动失败的真因（已闭环）：不是路径，是构建不一致
 
-本轮后段的运行开始**在启动阶段失败**（`loading weights` → `startup attempt failed | finalizing target` 之后无输出，
-150 s 超时被杀），连与基准完全相同的参数也复现。已确认无残留 `ninfer` 进程。
-在机器状态稳定之前，任何 A/B 都不可信——这也是为什么 P0.1 的"固定计划 + 同一命令"必须先于所有改动。
+本轮后段的运行开始在启动阶段失败（`loading weights` → `[ple]` → `startup attempt failed | finalizing target`
+之后无输出，超时被杀），连与基准完全相同的参数、以及参考件 `qwen3_8_flash_next_v5_e2.ninfer` 都复现。
+
+**先排除了路径**：生成的 `b_*.cmd` 里是 `ninfer-4090-port\ninfer\build-win\apps\ninfer.exe`（n 没漏），
+该文件存在（405 MB，15:28 链接）。所以"漏写 n"不是原因。
+
+真因，按证据链：
+
+1. 退出码是 **0xC0000005（访问违例）**，不是 1，也不是超时。`startup attempt failed` 只是
+   `StartupPhaseScope` 在 /EHa 下随 SEH 展开时打的 Failed，真正的崩溃被它掩盖成了"阶段失败"。
+2. `%LOCALAPPDATA%\CrashDumps\ninfer.exe.*.dmp` + `build-win\apps\ninfer.map` 直接给出符号
+   （不需要 cdb，脚本：`.temp\kv\dmpinfo.py`）：`??_GRoutedMoeParameters@… + 0x108`，读地址 0，
+   即 TargetFinalize 里**析构一个 `RoutedMoeParameters` 时踩空**。
+3. 换用 11-24 的发布二进制（`R:\infer-release-20261119\ninfer.exe`）跑同一个参考件，能顺利过 `[kv-plan]`
+   （随后因旧代码在 CUDA graph capture 上报 `cudaErrorStreamCaptureUnsupported` 退出，与本次无关）
+   → **崩在规划阶段是新二进制特有的**，与模型文件、机器状态无关。
+4. `ninja -n` 报"已是最新"（只有 CMake 重跑），但 15:28 之前那次构建是**被打断的**（日志停在
+   `[279/396] Linking tests`，且失败目标仍是 `test_resource_manager.cpp` 桩落后）。被中断的构建会留下
+   与当前头文件不匹配的 `.ddi`/对象，而 ninja 认为它们是最新的 —— 这是台账里"改头文件后必须删对应 .obj 再编"
+   那条规则的另一种触发方式：**"up to date" 不等于一致**。
+5. 修法：在 **vcvars64** 环境里用**绝对路径 ninja** 重编（`ninja` 不在 PATH 里，裸 `ninja` 报
+   "not recognized"），130 条边重做、158 s。
+
+修复后立即回到 P0.1 基准，且 24 token 门禁逐位一致：
+
+| 量 | 值 |
+|---|---|
+| prefill / decode | 8.0 / **8.4 tok/s**（冷启动首跑会是 4.3，别当回归） |
+| 池 / 宿主区 | 14,829 / 9,000 MiB |
+| 驻留 | 24,704 / 73,728 = 33.5% |
+| `[prepare]` | 0.001 ms/layer |
+| 宿主腿 | `hit=550 miss=4687` |
+| token | `760 1156 369 9859 264 4145 3296 883 264 328 895 938 5968 1 318 7949 4816 310 381 264 82170 364 328 895` |
+
+诊断开关：`NINFER_PLAN_TRACE=1` 打印 TargetFinalize 里正在执行的规划步骤（`[plan-trace] …`），
+否则阶段名只说"finalizing target"，不说是八个调用里的哪一个。
+
+教训：启动阶段"无输出 + 阶段失败"要先看**退出码**和 **CrashDumps**，不要先怀疑路径或模型文件；
+`rxpci` 采样为 0 是 dmon 抓取窗口与运行时间不重叠，不是 0 流量，P1 判据要先修采样再谈 GB/s。
