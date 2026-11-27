@@ -2247,6 +2247,23 @@ P3 没做之前，freeze/graph 都只会把 13.1 变成 4.2。
    说明**窗口只覆盖了 token 的一部分**，或者 kernel 之间有大量间隙无法从 ncu 汇总里看出来。
    要闭合需要流时间线（nsys 未安装）或引擎侧计数器（每 token kernel 数 + kernel 时间和）。
 
+### 这两个 MoE kernel 的算术（这条是算的，不是测的带宽）
+
+一个 decode 步、一层、一次 launch 覆盖该层的 10 条路由（去重后 ≤10 个专家）：
+
+| kernel | 每次搬运 | 实测耗时 | 折算带宽 | 4090 峰值 |
+|---|---|---|---|---|
+| `routed_swiglu_down_kernel` | 10 × 1.28 MB ≈ 12.8 MB | 407 µs | **≈31 GB/s** | ~1 TB/s |
+| `routed_swiglu_gate_up_kernel` | 10 × 0.42 MB ≈ 4.2 MB | 248 µs | **≈17 GB/s** | ~1 TB/s |
+
+也就是说这两个 kernel 只跑到显存带宽的 **2–3%**。它们不是带宽受限，而是**并行度不足**
+（1 列 decode、每专家一个窄 GEMM，块数太少、SM 打不满）。这和 `sm` 高/`mem` 低并不矛盾：
+sm 忙的是这些低效 kernel 自身，不是等数据。
+
+所以 P4 的第一个具体目标不是"少发几个 kernel"，而是**把 MoE 专家 GEMM 在小 batch 下的并行度提上去**
+（每层每 run 只有 10 个专家、1 列）。判据：`down`/`gate_up` 的单次耗时往带宽下限靠
+（12.8 MB 若能到 300 GB/s 就是 43 µs），token 速度随之上升；正确性仍以金标准 token 为准。
+
 ### 更正：`[prepare]` 从来不是 PCIe 判据
 
 `prepare()` 只做两件 host 侧的事——把有槽位的 key 收进 `required`、数一下 `ready` 的命中；
