@@ -2050,50 +2050,51 @@ placement 用现有 `publish_split_run()` 的那张词，`NINFER_RING_DEVICE_ADM
 而不是继续调准入。回退开关：`NINFER_SKIP_RING=1`（保留座席、不做准入）；关掉
 `NINFER_RING_DEVICE_ADMIT` 则座席也不预留，逐位回到基准。
 
-## P0.2 每 token 流量账（采样修正后第一次算清）
+## P0.2 每 token 流量账（两次修正后才算对）
 
 先修的是**采样**，不是模型：旧脚本 `sleep 20` 之后才 `dmon -c 10`，窗口全落在权重加载上，
 而且解析取的是第 4 个字段——那是 GPU 序号，不是 rxpci。所以此前的 `rxpci max=0` 是解析错误，
-不是没有流量。现在采样器**先起**、覆盖整段运行，并取运行尾部 8 s（decode）平均。
+不是没有流量。现在采样器**先起**、覆盖整段运行，并取运行尾部 N 秒（decode）平均。
 
-同一命令连跑两次（`--max-new 32`，其余同基准）：
+**第一次仍然算错**：`--max-new 32` 时 prefill 占 7 s、decode 只占 4 s，"尾段 8 s"里混了半段 prefill，
+于是得出 433–462 MiB/token。**长段重测（`--max-new 160`，decode 20 s 以上）才给出稳态值**：
 
-| 量 | flow1 | flow2 |
+| 量 | 默认（上传腿） | `HOST_DIRECT=1 HOST_TIER=1` |
 |---|---|---|
-| decode | 8.3 tok/s | 9.4 tok/s |
-| decode 尾段 rxpci | 4,021 MB/s | 4,272 MB/s |
-| 全程 rxpci 峰值 | 13,420 MB/s | 13,703 MB/s |
-| **每 token H2D** | **462 MiB** | **433 MiB** |
-| 宿主腿 | hit=723 miss=7007（9.4%） | 同 |
-| token | 24 金标准 + 续写 | 同 |
+| decode（长段） | 11.0 tok/s | **12.8 tok/s** |
+| decode 尾段 rxpci | 2,630 MB/s | 2,699 MB/s |
+| **每 token H2D** | **228 MiB** | **211 MiB** |
+| 短段（32 token，含 prefill 污染） | 8.3–9.4 tok/s | 9.3 tok/s |
+| token | 金标准 + 续写，两路一致 | 同 |
 
-三条结论：
+结论（修正后）：
 
-1. **decode 现在是被主机侧读的带宽顶住的，而且顶在"散读"这个上限上**：同一块卡搬权重
-   （1 MiB 级大块）能到 13.4–13.7 GB/s，而 decode 的 433–462 MiB/token 只跑到 4.0–4.3 GB/s。
-   链路不是瓶颈，**740 B 行粒度的散读是**。
-2. **算术闭合**：433–462 MiB/token ÷ 4.2 GB/s ≈ 103–110 ms/token，正好是 8.3–9.4 tok/s。
-   也就是说当前速率不是"没调好"，是这条通路的上限。
-3. 因此 P1 的判据要改口径：不是"[prepare] ≥1 ms/layer"，而是**同样的 MiB/token 下把尾段 rxpci 抬上去**。
-   目标 10–13 GB/s ⇒ 同样流量下 20–28 tok/s，这才是"GPU 吞下 miss"的量化含义。
-   两条可能的杠杆，按代价排序：把 740 B 散读换成整条 entry 的合并传输（1 MiB 级，已证 13 GB/s 可达），
-   或减少字节（提高驻留/更窄量化，后者不在本任务范围）。
+1. 稳态 decode 是 **11.0 tok/s @ 228 MiB/token**，折算 2.63 GB/s；同一条链搬权重能到 **13.7 GB/s**。
+   两者差 5 倍，说明 decode 期间链路远未饱和——**每个 layer 的 1.2 个 entry 是按层串行搬的，
+   不是连续流水**，所以"带宽上限"不是当前的第一限制。
+2. 228 MiB/token 也**对不上**当前的 staged 上传量：`[wait] staged=1.2/layer` × 48 层 ≈ 58 个 entry
+   ≈ 58–120 MB/token。差的那 100–170 MiB 还没归属 —— 候选是 PLE 表、KV 分页、host 腿，**未测，不下结论**。
+3. `HOST_DIRECT` 走就地读（GPU 直接读映射宿主内存）比上传腿快 16%（12.8 vs 11.0），字节数相同：
+   这条腿更适合"按需小块"，但两者都远没到链路极限。
+4. 每层固定开销有实测：`[split] per-layer layout=0.194 ms` × 48 ≈ 9.3 ms/token（11 tok/s 时约 10%），
+   `[wait] 0.010 ms/layer` 可忽略。layout 是下一个可砍的固定项。
 
 ### 更正：`[prepare]` 从来不是 PCIe 判据
 
 `prepare()` 只做两件 host 侧的事——把有槽位的 key 收进 `required`、数一下 `ready` 的命中；
 真正的 DMA 是 `progress()`/`wait_for_progress()` 排在流上的。所以 `[prepare] 0.001 ms/layer`
-一直成立，而链路同时在搬 460 MiB/token —— 这两件事不矛盾，是**原来的判据测错了对象**。
-P1 的"抬到 ≥1 ms/layer"作废，改用尾段 rxpci + MiB/token。
+一直成立，而链路同时在搬 200+ MiB/token —— 这两件事不矛盾，是**原来的判据测错了对象**。
+P1 的"抬到 ≥1 ms/layer"作废，改用尾段 rxpci + MiB/token（且必须用长段 decode 采样，否则会像本节
+第一版那样把 prefill 算进去）。
 
-### 主机直连 A/B（零代码，价格散读 vs 上传两条腿）
+### 主机直连 A/B（长段；短段的数字作废）
 
-| 配置 | decode | 尾段 rxpci | token |
+| 配置 | decode（160 token） | 尾段 rxpci | 每 token |
 |---|---|---|---|
-| 默认（上传腿） | 8.3 / 9.4 tok/s | 4,021 / 4,272 MB/s | 金标准 |
-| `HOST_DIRECT=1 HOST_TIER=1`（GPU 就地读宿主） | 9.3 tok/s | **5,560 MB/s** | 金标准 |
+| 默认（上传腿） | 11.0 tok/s | 2,630 MB/s | 228 MiB |
+| `HOST_DIRECT=1 HOST_TIER=1` | **12.8 tok/s** | 2,699 MB/s | 211 MiB |
 
-带宽 +31%，速率只 +3~12%：说明 **decode 不是纯带宽受限**，还有一块与字节无关的固定开销
-（每 token 48 层的路由回读同步、表重建、kernel 发射）。按 460 MiB/token 算，
-5.56 GB/s 应该给到 ~12 tok/s，实际 9.3 —— 差的那部分就是固定开销。
-下一步要先把这块定量（每层 `ensure_split` 的 route sync + publish 时间），再决定是改宿主腿粒度还是砍固定开销。
+**作废**：早先用 32 token 跑的 8.3/9.4 vs 9.3、以及"4.2→5.56 GB/s 带宽 +31%"那一组，
+窗口里混了 prefill，不能用来比较两条腿。长段结论是就地读快 16%、字节数相同。
+两者都只跑到 ~2.6 GB/s，而搬权重能到 13.7 GB/s ⇒ decode 的传输是**按层串行**发生的，
+不是连续流水，链路远未饱和。
