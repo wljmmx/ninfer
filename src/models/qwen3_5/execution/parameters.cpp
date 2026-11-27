@@ -1018,6 +1018,18 @@ public:
     DraftParameters draft(const DraftWeights& w) const {
         DraftParameters out;
         out.feature_projection = linear(w.feature_projection);
+        // Diagnose "linear: weight n/k must be positive" on this projection: a zero n/k here means
+        // the binding produced an empty weight; a valid n/k that turns into zeros at the call site
+        // means the *user* is reading a different instance. One line, behind a switch.
+        if (std::getenv("NINFER_DRAFT_PROBE") != nullptr) {
+            const auto& fw = out.feature_projection.weight;
+            std::fprintf(stderr,
+                         "[draft] build draft=%p fp=%p n=%d k=%d qtype=%d payload_bytes=%llu\n",
+                         static_cast<const void*>(&out), static_cast<const void*>(&fw), fw.n, fw.k,
+                         static_cast<int>(fw.qtype),
+                         static_cast<unsigned long long>(fw.payload_bytes));
+            std::fflush(stderr);
+        }
         out.context_norm       = tensor(w.context_norm);
         out.final_norm         = tensor(w.final_norm);
         out.output_head        = linear(w.output_head_use);

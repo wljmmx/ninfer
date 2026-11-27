@@ -244,8 +244,7 @@ void append_context_impl(Context& state, const Tensor& features, const Tensor& p
                                 state.execution.device.stream);
         }
 
-        const int projected_width = config.dflash2.has_value() ? local_width : width;
-        const Tensor input        = config.dflash2.has_value() && replace_local_window
+        const int projected_width = config.dflash2.has_value() ? local_width : width;        const Tensor input        = config.dflash2.has_value() && replace_local_window
                                         ? features.slice(1, local_offset, local_width)
                                         : features;
         AppendTiming timing(state.execution.device.stream);
@@ -253,6 +252,14 @@ void append_context_impl(Context& state, const Tensor& features, const Tensor& p
                                                               projected_width * batch);
         Tensor projected          = roots.projected;
         Tensor context            = roots.normalized;
+        if (std::getenv("NINFER_DRAFT_PROBE") != nullptr) {
+            const auto& fp = state.execution.parameters.draft->feature_projection.weight;
+            std::fprintf(stderr, "[draft] use draft=%p fp=%p n=%d k=%d qtype=%d bytes=%llu\n",
+                         static_cast<const void*>(&*state.execution.parameters.draft),
+                         static_cast<const void*>(&fp), fp.n, fp.k, static_cast<int>(fp.qtype),
+                         static_cast<unsigned long long>(fp.payload_bytes));
+            std::fflush(stderr);
+        }
         project(input.view(
                     {dimension(target.hidden_size * std::uint64_t(config.target_layer_ids.size())),
                      projected_width * batch}),

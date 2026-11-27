@@ -63,7 +63,14 @@ void validate_linear_semantics(const Tensor& x, const Weight& w, const Tensor& o
         throw std::invalid_argument("linear: out must have shape [N,T]");
     }
     if (w.n <= 0 || w.k <= 0) {
-        throw std::invalid_argument("linear: weight n/k must be positive");
+        // Named in full: the caller's expectation is in x/out, so a bare "n/k must be positive"
+        // leaves the reader to guess which projection produced an empty weight view.
+        throw std::invalid_argument(
+            "linear: weight n/k must be positive (n=" + std::to_string(w.n) +
+            " k=" + std::to_string(w.k) + " qtype=" + std::to_string(static_cast<int>(w.qtype)) +
+            " payload_bytes=" + std::to_string(w.payload_bytes) +
+            " x=[K=" + std::to_string(x.ne[0]) + ",T=" + std::to_string(x.ne[1]) + "] out=[N=" +
+            std::to_string(out.ne[0]) + ",T=" + std::to_string(out.ne[1]) + "])");
     }
     if (x.ne[0] != w.k || out.ne[0] != w.n || out.ne[1] != x.ne[1]) {
         throw std::invalid_argument("linear: expected [K,T] x [N,K] -> [N,T]");
