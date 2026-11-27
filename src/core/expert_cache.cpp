@@ -68,7 +68,8 @@ public:
         start_cv_.notify_all();
         // One increment per WORKER, not per job: the counter is the barrier, the cursor is the work
         // split, and mixing the two was a hang (the first version waited for `jobs.size()` arrivals).
-        while (done_.load(std::memory_order_acquire) < workers_.size()) {
+        while (done_.load(std::memory_order_acquire) < workers_.size() &&
+               !stopping_.load(std::memory_order_acquire)) {
             std::this_thread::yield();
         }
         jobs_ = nullptr;
@@ -84,12 +85,35 @@ private:
         }
     }
 
+    // port (sm_89): the pool is a function-local static, so this destructor is where its threads are
+    // finally joined - and until it existed the workers were still joinable at exit, which makes
+    // `std::vector<std::thread>` call `std::terminate()` and the process die with 0xC0000409 and no
+    // active exception. That was the exit crash every run printed after its summary, and it is also
+    // what turned a failed engine start into an access violation instead of the error that caused it.
+    ~CopyPool() {
+        {
+            std::lock_guard<std::mutex> guard(start_mutex_);
+            stopping_.store(true, std::memory_order_release);
+        }
+        start_cv_.notify_all();
+        for (std::thread& worker : workers_) {
+            if (worker.joinable()) { worker.join(); }
+        }
+    }
+
+    CopyPool(const CopyPool&)            = delete;
+    CopyPool& operator=(const CopyPool&) = delete;
+
     void worker() {
         std::uint64_t seen = 0;
         while (true) {
             {
                 std::unique_lock<std::mutex> lock(start_mutex_);
-                start_cv_.wait(lock, [&] { return start_epoch_.load() != seen; });
+                start_cv_.wait(lock, [&] {
+                    return stopping_.load(std::memory_order_acquire) ||
+                           start_epoch_.load() != seen;
+                });
+                if (stopping_.load(std::memory_order_acquire)) { return; }
                 seen = start_epoch_.load();
             }
             const auto* jobs = jobs_;
@@ -108,6 +132,7 @@ private:
     std::mutex mutex_;
     std::mutex start_mutex_;
     std::condition_variable start_cv_;
+    std::atomic<bool> stopping_{false};
     std::atomic<std::uint64_t> start_epoch_{0};
     std::atomic<std::size_t> cursor_{0};
     std::atomic<std::size_t> done_{0};

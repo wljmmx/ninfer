@@ -13,6 +13,9 @@
 #include "runtime/engine/slo_admission.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -22,6 +25,35 @@
 
 namespace ninfer {
 namespace {
+
+// port (sm_89): a throw on a destructor path reports as 0xC0000409 (terminate -> abort) and leaves
+// nothing on stderr - the exception and the object that threw it are both lost, which is how the CLI's
+// exit crash and the perplexity startup failure have stayed unexplained. With NINFER_TERMINATE_REPORT
+// set, the handler prints what terminate was holding before it aborts.
+void report_terminate() {
+    if (const std::exception_ptr active = std::current_exception()) {
+        try {
+            std::rethrow_exception(active);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[terminate] std::exception: %s\n", error.what());
+        } catch (...) {
+            std::fprintf(stderr, "[terminate] non-std exception\n");
+        }
+    } else {
+        std::fprintf(stderr, "[terminate] no active exception\n");
+    }
+    std::fflush(stderr);
+    std::abort();
+}
+
+void install_terminate_report() {
+    static const bool installed = [] {
+        if (std::getenv("NINFER_TERMINATE_REPORT") == nullptr) { return false; }
+        std::set_terminate(&report_terminate);
+        return true;
+    }();
+    (void)installed;
+}
 
 DeviceContext initialize_device(const EngineOptions& options) {
     StartupPhaseScope phase(options.startup_observer, StartupPhase::CudaInitialize);
@@ -218,6 +250,7 @@ public:
 };
 
 Engine::Engine(EngineOptions options) {
+    install_terminate_report();
     StartupObserver startup_observer = options.startup_observer;
     StartupPhaseScope startup_phase(startup_observer, StartupPhase::EngineStartup);
     impl_ = std::make_shared<Impl>(std::move(options));

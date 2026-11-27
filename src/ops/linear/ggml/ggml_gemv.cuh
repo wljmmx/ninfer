@@ -44,7 +44,21 @@ struct X32 {
     std::uint32_t w[16];
 };
 
-__device__ __forceinline__ X32 load_x32(const __nv_bfloat16* x) noexcept {
+// The accuracy model for an int8 activation, i.e. the operand a DP4A dot would consume. A group's 32
+// values are quantised to int8 against their largest magnitude (one scale per 32-value group, the way
+// q8_1/q8_K do) and immediately dequantised back, so the dot arithmetic stays the shipped one and only
+// the operand is rounded the way int8 rounds it. Flipping this to true and re-running the perplexity
+// binary is how the cost of that rounding was measured before deciding whether to build the int8 path.
+// It is false in every shipped build: a build that turns it on is slower and less accurate by design.
+inline constexpr bool kActQ8Sim = false;
+
+// Value `i` of a packed group: a BF16 is the top half of the float with the same bits.
+__device__ __forceinline__ float bfw(const X32& x, int i) noexcept {
+    const std::uint32_t word = x.w[i >> 1];
+    return __uint_as_float((i & 1) != 0 ? (word & 0xffff0000u) : (word << 16));
+}
+
+__device__ __forceinline__ X32 load_x32_raw(const __nv_bfloat16* x) noexcept {
     const uint4* p = reinterpret_cast<const uint4*>(x);
     const uint4 a  = p[0];
     const uint4 b  = p[1];
@@ -58,10 +72,27 @@ __device__ __forceinline__ X32 load_x32(const __nv_bfloat16* x) noexcept {
     return xv;
 }
 
-// Value `i` of a packed group: a BF16 is the top half of the float with the same bits.
-__device__ __forceinline__ float bfw(const X32& x, int i) noexcept {
-    const std::uint32_t word = x.w[i >> 1];
-    return __uint_as_float((i & 1) != 0 ? (word & 0xffff0000u) : (word << 16));
+__device__ __forceinline__ X32 load_x32(const __nv_bfloat16* x) noexcept {
+    X32 xv = load_x32_raw(x);
+    if constexpr (kActQ8Sim) {
+        float values[32];
+        float amax = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            values[j] = bfw(xv, j);
+            amax      = fmaxf(amax, fabsf(values[j]));
+        }
+        const float scale = amax > 0.0f ? amax / 127.0f : 0.0f;
+        const float inv   = amax > 0.0f ? 127.0f / amax : 0.0f;
+        __nv_bfloat16 rounded[32];
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const float q = float(__float2int_rn(values[j] * inv)) * scale;
+            rounded[j]    = __float2bfloat16(q);
+        }
+        return load_x32_raw(rounded);
+    }
+    return xv;
 }
 
 // One 32-value group of one encoded block, dotted against the group's 32 activation values.
