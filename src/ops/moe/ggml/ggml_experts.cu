@@ -281,6 +281,7 @@ __global__ void routed_swiglu_gate_up_kernel(const __nv_bfloat16* x, int hidden,
     }
 }
 
+
 __global__ void routed_swiglu_down_kernel(const __nv_bfloat16* products, int hidden,
                                           int intermediate, ExpertBanks banks,
                                           const std::int32_t* ids, const float* coefficients,

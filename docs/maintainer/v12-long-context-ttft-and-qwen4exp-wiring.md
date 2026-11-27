@@ -2394,6 +2394,26 @@ grid 变成 1280 / 640；prefill 仍用老 tile（128 行/CTA）。**每个 warp
 
 这解释了为什么 MoE 的 tile 改动只帮了 decode（10 条路由）而对 prefill 毫无影响（2,420 条路由）。
 
+### B3 第一版（expert-major）实测为负，已回退 —— 并推翻了上面的 DRAM 假设
+
+实现：`routed_swiglu_gate_up_expert_kernel`，`blockIdx.y` = 专家，CTA 扫一遍 ids 找出该专家的全部路由，
+逐条计算（输出仍写回各自 route 下标，累加顺序不变 ⇒ 逐位一致）。
+
+| 配置 | prefill（242 token） |
+|---|---|
+| 按路由（baseline） | **24.2 s**（10.0 tok/s） |
+| expert-major | **36 s**（6.7 tok/s） |
+
+原因：一个专家的所有 token 被**串行**放在一组 CTA 里，热专家的路由数（几十条）成了尾巴；
+`grid.y=512` 里大部分专家是空的。也就是说并行度被"最热的那个专家"卡住了。
+
+**更重要的推论**：这一版把同一专家的权重在 CTA 内复用（L1 命中），如果 prefill 真被
+"每路由重复读权重（96 GB/chunk）"顶住，它应当更快。它反而更慢 ⇒ **96 GB 那个模型不是主导因素**，
+prefill 的 24 s 在别处。上一段把它当根因是错的，这里作废。
+
+下一步（prefill 轨）不再猜：用 `ncu` 对**只做 prefill 的一次运行**取 kernel 汇总（`--launch-count` 覆盖整段），
+按耗时排序，再决定改哪个。判据同前：prefill 242 token 明显下降且金标准 token 不变。
+
 ### 更正：`[prepare]` 从来不是 PCIe 判据
 
 `prepare()` 只做两件 host 侧的事——把有槽位的 key 收进 `required`、数一下 `ready` 的命中；
