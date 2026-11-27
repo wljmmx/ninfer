@@ -298,7 +298,6 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             envelope   = {profile.min_execution_frontier + 1, profile.max_execution_frontier + 1};
         }
 
-        trace("graphs");
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             SequenceState& sequence           = active_sequence(lanes[row]);
             const RequestControl& request     = requests[lanes[row]];
@@ -921,7 +920,6 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
                                       backend_kv_cache() ? frontier : 0U);
         }
 
-        trace("ingress");
         trace("ingress");
         execution::DFlashBatchContext schedule_state{
             {device, parameters, work, state_images->linear(),
