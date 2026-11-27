@@ -2975,3 +2975,19 @@ bf16_a16_gemv 51×8.3=0.42）。端到端 decode 仍在 17–22 tok/s 之间抖�
    dump 在 `%LOCALAPPDATA%\CrashDumps`（最早一份 22:46，早于今天的提交）。
 2. 该崩溃存在时，`--section` 类多次 replay 的 ncu 采集不可用；本次所有结论都改由单 pass 指标
    与 nsys 取得。
+
+### A 路（无损指令削减）实测：没有收益，`gate_up` 的无损下限就是 26 µs
+
+做法（两处，都不改数值）：
+
+1. `sign_of()` 的掩码改为移位。`kIq2xsMask[j]` 就是一个 `1<<j` 的表，却按 Device 数组每值读一次 ——
+   SASS 里是 `LDG.E.U8.CONSTANT`，一个 32 值组 32 次。
+2. IQ 路径的 `db * grid * sign_of(...)` 改成 `signed_by(db * grid, signs, j)`：
+   ±1 乘法是精确的取负，取负就是符号位，于是变成"异或符号位"，值逐位不变。
+
+结果（nsys 整轮 median，同一条命令）：`routed_swiglu_gate_up` **26.0 → 26.4 µs**（噪声内）。
+改后 SASS 里 `LDG.E.U8.CONSTANT` 已归零，证明改动生效、且**那批 load 本来就在 L1 里**，不是瓶颈。
+按"不劣化就保留"留下（少 32 条内存指令，无副作用）。
+
+结论：这个核现在约 **8 条指令/值**、issue 占用 76%、权重读 474 GB/s（12.5 MB / 26.4 µs），
+**无损路线到顶了**。要到 ≤18 µs 只剩"激活量化成 int8 后走 DP4A"一条路（有损，会破 PPL 逐位门禁）。
