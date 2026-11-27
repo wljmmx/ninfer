@@ -2220,6 +2220,33 @@ P3 没做之前，freeze/graph 都只会把 13.1 变成 4.2。
 **下一步**：用 `--launch-skip` 把窗口推进到 decode（先跑一次 `--launch-count 100000` 得到总 launch 数，
 再按 prefill:decode 比例定位），拿到 decode 的每层 kernel 数与耗时，再决定砍哪个。
 
+### decode 窗口（`--launch-skip 900 --launch-count 900`，3 token）
+
+窗口内共 660 个 launch、60 种 kernel，**GPU 时间合计 9,441 µs**，排名：
+
+| kernel | 次数 | 平均 µs | 合计 µs |
+|---|---|---|---|
+| `q5_rowsplit_gemm_mma_kernel`（LM head） | 15 | 141.5 | **2,123** |
+| `ggml::routed_swiglu_down_kernel`（专家 down） | 5 | 406.7 | **2,033** |
+| `ggml::routed_swiglu_gate_up_kernel`（专家 gate/up） | 5 | 247.9 | **1,240** |
+| `mix::up_mma_mix_kernel<32,32>` | 44 | 16.6 | 730 |
+| `bf16_a16_mma_kernel<…RowTail…>` | 42 | 11.4 | 480 |
+| `moe_cuda::router_mma_kernel` | 27 | 14.5 | 392 |
+| `moe_cuda::select_routes` | 22 | 10.6 | 232 |
+| `chunked::chunk_recurrence_kernel<64>` | 15 | 12.9 | 193 |
+| `hc::norm_kernel<3,256>` | 43 | 4.3 | 185 |
+| `qsa::sparse_gqa_mma_kernel<2,…>` | 6 | 23.8 | 143 |
+| `expand_placements_kernel` | 78 | 1.6 | 124 |
+
+两个**未闭环**的点，先记下不下结论：
+
+1. 单次 MoE 专家 kernel 很贵：down 一次 **407 µs**、gate/up 一次 **248 µs**（1 列 decode）。
+   按每层一组算，MoE 就约 0.65 ms/层，占 1.58 ms/层的大头 —— 这是目前最像"该砍"的地方。
+2. 窗口内 kernel 合计 9.4 ms，而同一形状的整 token 是 76 ms（13.1 tok/s），
+   `dmon -s u` 又给出 sm≈88%（≈67 ms/token 有活动）。三者对不上，
+   说明**窗口只覆盖了 token 的一部分**，或者 kernel 之间有大量间隙无法从 ncu 汇总里看出来。
+   要闭合需要流时间线（nsys 未安装）或引擎侧计数器（每 token kernel 数 + kernel 时间和）。
+
 ### 更正：`[prepare]` 从来不是 PCIe 判据
 
 `prepare()` 只做两件 host 侧的事——把有槽位的 key 收进 `required`、数一下 `ready` 的命中；
