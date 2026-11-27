@@ -2078,3 +2078,22 @@ placement 用现有 `publish_split_run()` 的那张词，`NINFER_RING_DEVICE_ADM
    目标 10–13 GB/s ⇒ 同样流量下 20–28 tok/s，这才是"GPU 吞下 miss"的量化含义。
    两条可能的杠杆，按代价排序：把 740 B 散读换成整条 entry 的合并传输（1 MiB 级，已证 13 GB/s 可达），
    或减少字节（提高驻留/更窄量化，后者不在本任务范围）。
+
+### 更正：`[prepare]` 从来不是 PCIe 判据
+
+`prepare()` 只做两件 host 侧的事——把有槽位的 key 收进 `required`、数一下 `ready` 的命中；
+真正的 DMA 是 `progress()`/`wait_for_progress()` 排在流上的。所以 `[prepare] 0.001 ms/layer`
+一直成立，而链路同时在搬 460 MiB/token —— 这两件事不矛盾，是**原来的判据测错了对象**。
+P1 的"抬到 ≥1 ms/layer"作废，改用尾段 rxpci + MiB/token。
+
+### 主机直连 A/B（零代码，价格散读 vs 上传两条腿）
+
+| 配置 | decode | 尾段 rxpci | token |
+|---|---|---|---|
+| 默认（上传腿） | 8.3 / 9.4 tok/s | 4,021 / 4,272 MB/s | 金标准 |
+| `HOST_DIRECT=1 HOST_TIER=1`（GPU 就地读宿主） | 9.3 tok/s | **5,560 MB/s** | 金标准 |
+
+带宽 +31%，速率只 +3~12%：说明 **decode 不是纯带宽受限**，还有一块与字节无关的固定开销
+（每 token 48 层的路由回读同步、表重建、kernel 发射）。按 460 MiB/token 算，
+5.56 GB/s 应该给到 ~12 tok/s，实际 9.3 —— 差的那部分就是固定开销。
+下一步要先把这块定量（每层 `ensure_split` 的 route sync + publish 时间），再决定是改宿主腿粒度还是砍固定开销。
