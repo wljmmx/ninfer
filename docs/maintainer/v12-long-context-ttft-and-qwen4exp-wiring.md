@@ -2612,6 +2612,30 @@ kernel 约 0.8 ms/层 —— 仍有 ~70 ms 在 FFN 内部、且是宿主时间�
 （`progress()` 里两段各加一个计时）；② 若 host 占大头，3D 拷贝不解决问题，要改的是收集；
 ③ 若 DMA 占大头且槽号成段，就按上面做 per-bank 的 3D 拷贝。
 
+### 量完了：67 ms 是**宿主侧收集**，不是 DMA，也不是带宽 —— 3D 拷贝解决不了这一项
+
+`progress()` 本来就有 collect/submit 两段计时，直接读：
+
+```
+[upload] collect=2.506ms submit=0.123ms ops=15.7 submits=15.7 mb=8.05 direct=15.7 staged=0.0 views=0.0
+[upload] collect=2.087ms submit=0.086ms ops=15.9 submits=15.9 mb=6.67 direct=15.9 ...
+```
+
+一次 turn：**16 条、7–8 MB、collect 2.1–2.6 ms、submit 0.08 ms**。每层 386 条 ⇒ 24 个 turn
+⇒ **collect ≈ 60 ms + submit ≈ 2 ms**，正好是 `[wait]` 的 67 ms。
+
+也就是说：**这 205 MiB/层不是"链路慢"，是"把 page-cache 里的镜像单线程 memcpy 到 staging"慢**
+（7 MB / 2.5 ms ≈ 2.8 GB/s，正是单线程 memcpy 的量级；`direct=15.7` 表示全部来自 artifact 的
+文件映射 span，`staged=0`）。
+
+所以：
+
+- **3D 拷贝 / 批量拷贝都不用做** —— 发射只有 16 次/turn、0.08 ms，不是问题；
+- 真正的杠杆是**并行化这次 memcpy**（4–8 线程 ⇒ 10 GB/s 量级），或恢复"直接从页缓存 span DMA"
+  （代码里当年关掉它是有原因的，需要重新评估）；
+- 判据：`collect` 2.5 → **≤0.8 ms/turn** ⇒ `[wait]` 67 → ≤25 ms/层 ⇒ prefill 7 s → ~3 s，
+  且金标准 24 token 逐位不变（这条改动不碰任何算术）。
+
 ## 按形状/内核的几何分析（sm_89 + CUDA 13.5）
 
 硬件事实（本机）：128 SM / 24 GB / HBM ≈ 1 TB/s / L2 72 MB / smem 48 KB 静态、100 KB opt-in /
