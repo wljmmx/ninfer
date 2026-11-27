@@ -648,6 +648,34 @@ DFLASH_LAYER = {
 }
 
 
+def bf16_draft_conv_bases(objs: list) -> list:
+    """Author the draft's dynamic-conv base kernels as bf16.
+
+    GGUF keeps these small kernels at F32 (`dflash2.blk.N.{attn,ffn}_conv_base`), while the model
+    reads them through `Bindings::direct()` whose default format is bf16 - and the reference artifact
+    stores them as bf16 too. Copying the fp32 bytes would produce an artifact the binder refuses
+    ("representation does not match its mathematical value type"), so the payload is authored here:
+    top half of the fp32 word, round-to-nearest-even on the tie bit.
+    """
+    for obj in objs:
+        if not obj.id.endswith("_conv_base"):
+            continue
+        count = 1
+        for dim in obj.shape:
+            count *= dim
+        src_len = count * 4
+        with open(obj.src.path, "rb", buffering=0) as f:
+            f.seek(obj.src_offset)
+            raw = f.read(src_len)
+        if len(raw) != src_len:
+            raise IOError(f"short read for {obj.id}")
+        u32 = np.frombuffer(raw, dtype=np.uint32).astype(np.uint64)
+        obj.blob = ((u32 + 0x7FFF + ((u32 >> 16) & 1)) >> 16).astype(np.uint16).tobytes()
+        obj.bytes = len(obj.blob)
+        obj.fmt = "bf16"
+    return objs
+
+
 def expand_dflash(objs: list, component: str) -> tuple:
     """Bindings for a draft component's own tensor names (the DFlash2 layout)."""
     bindings = {}
@@ -663,6 +691,11 @@ def expand_dflash(objs: list, component: str) -> tuple:
         suffix = DFLASH_TOP.get(name)
         if suffix:
             bindings[f"{component}/{suffix}"] = {"object": obj.id}
+    # q/k/v are three row blocks of ONE parent, exactly like the STACKED_PAIRS of the text form: the
+    # draft's attention builds one projection out of them and `concatenate_rows` refuses a view whose
+    # parts live in different parents ("native input requires one contiguous parent region"). The
+    # reference artifact binds them as ranges of a single object, so the packed file has to as well.
+    objs, bindings = merge_dflash_qkv(objs, bindings, component)
     # context_key/context_value are the same tensors as key/value (the reference artifact binds both
     # names to one identical range, not to a second copy), so they are aliases, not extra data.
     for source, alias in (("/attention/key", "/attention/context_key"),
@@ -671,6 +704,91 @@ def expand_dflash(objs: list, component: str) -> tuple:
             if key.endswith(source):
                 bindings[key[: -len(source)] + alias] = dict(value)
     return objs, bindings
+
+
+def read_bf16_matrix(obj: Obj):
+    """Read a bf16 tensor's source bytes as a row-major float32 matrix."""
+    rows, cols = obj.shape[0], obj.shape[1]
+    need = rows * cols * 2
+    with open(obj.src.path, "rb", buffering=0) as f:
+        f.seek(obj.src_offset)
+        raw = f.read(need)
+    if len(raw) != need:
+        raise IOError(f"short read for {obj.id}")
+    # bf16 is the top half of the fp32 word, so shifting the bits back up is exact.
+    u16 = np.frombuffer(raw, dtype=np.uint16).astype(np.uint32)
+    return (u16 << 16).view(np.float32).reshape(rows, cols)
+
+
+# The draft attention/MLP projections the loader reads in the "native" form. Two of them are several
+# row blocks of ONE parent (the reference artifact binds them as ranges of a single object, because
+# `concatenate_rows` refuses a view whose parts live in different parents), and all four must be
+# `q8_g32_fp16` in `row_split_k128_v1` ("QKV input projection: native form requires Q8").
+DFLASH_FUSED = (
+    (("attn_q.weight", "attn_k.weight", "attn_v.weight"), "attn_qkv",
+     ("attention/query", "attention/key", "attention/value")),
+    (("ffn_gate.weight", "ffn_up.weight"), "ffn_gate_up", ("mlp/gate", "mlp/up")),
+)
+DFLASH_Q8_SINGLE = (
+    ("attn_output.weight", "attention/output"),
+    ("ffn_down.weight", "mlp/down"),
+)
+
+
+def merge_dflash_qkv(objs: list, bindings: dict, component: str) -> tuple:
+    """Fold the draft's fused parents and re-encode its four native projections as Q8.
+
+    Named for the first group it had to handle; it now covers both fused parents and the two single
+    Q8 projections, because the loader refuses all four in any other form.
+    """
+    by_layer: dict = {}
+    for obj in objs:
+        name = obj.id[len(component) + 1:]
+        if not name.startswith("blk."):
+            continue
+        _, num, rest = name.split(".", 2)
+        by_layer.setdefault(int(num), {})[rest] = obj
+
+    drop, added = set(), []
+
+    def q8_payload(parts):
+        stacked = np.concatenate([read_bf16_matrix(part) for part in parts], axis=0)
+        return stacked, quantize_q8_row_split(stacked)
+
+    for layer, parts_by_tag in by_layer.items():
+        for tags, merged_suffix, bind_suffixes in DFLASH_FUSED:
+            group = [parts_by_tag.get(tag) for tag in tags]
+            if any(part is None for part in group):
+                continue
+            cols = group[0].shape[1]
+            if any(part.shape[1] != cols for part in group):
+                raise ValueError(f"{component}/layers/{layer}: {tags} differ in width, so they cannot "
+                                 f"be one parent ({[p.shape for p in group]})")
+            stacked, payload = q8_payload(group)
+            rows = stacked.shape[0]
+            merged = Obj(id=f"{component}.blk.{layer}.{merged_suffix}", kind="tensor",
+                         shape=[rows, cols], fmt="q8_g32_fp16", layout="row_split_k128_v1",
+                         src=group[0].src, src_offset=group[0].src_offset, bytes=len(payload),
+                         blob=payload)
+            first = 0
+            for part, bind in zip(group, bind_suffixes):
+                span = part.shape[0] * cols
+                bindings[f"{component}/layers/{layer}/{bind}"] = {
+                    "parts": [{"object": merged.id, "range": [first, first + span]}]}
+                first += span
+            added.append(merged)
+            drop.update(part.id for part in group)
+        for tag, bind in DFLASH_Q8_SINGLE:
+            obj = parts_by_tag.get(tag)
+            if obj is None:
+                continue
+            _, payload = q8_payload([obj])
+            obj.blob = payload
+            obj.bytes = len(payload)
+            obj.fmt = "q8_g32_fp16"
+            obj.layout = "row_split_k128_v1"
+            bindings[f"{component}/layers/{layer}/{bind}"] = {"object": obj.id}
+    return [o for o in objs if o.id not in drop] + added, bindings
 
 
 # Logical parameters the model addresses as two row blocks of ONE parent. Each entry is
@@ -789,6 +907,34 @@ def quantize_q5_row_split(values) -> bytes:
     codes = np.clip(np.rint(blocks / scale), -16, 15).astype(np.int8)
     return encode_row_split(torch.from_numpy(codes), torch.from_numpy(scale[:, :, 0].astype(np.float16)),
                             "q5_g64_fp16", (rows, width))
+
+
+def quantize_q8_row_split(values) -> bytes:
+    """Encode a float matrix as `q8_g32_fp16` / `row_split_k128_v1`.
+
+    The draft's QKV projection is read by `prepare_attn_input_proj_weights`, which requires
+    `QType::Q8_G32_FP16` outright ("native form requires Q8") - a bf16 parent is refused before any
+    head runs. The same-model reference artifact stores that parent at q8 in this very layout, so the
+    draft's three bf16 matrices are quantised here: symmetric per-group scale over 32 values, codes in
+    [-127, 127], packed by the repository's own row-split codec (the one the Q5 site already uses).
+    """
+    import torch
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from tools.artifact.codecs.row_split import encode_row_split
+
+    values = np.ascontiguousarray(values, dtype=np.float32)
+    rows, width = values.shape
+    groups = width // 32
+    if groups * 32 != width:
+        raise ValueError(f"q8 groups of 32 do not divide width {width}")
+    blocks = values.reshape(rows, groups, 32)
+    scale = np.abs(blocks).max(axis=2, keepdims=True) / 127.0
+    scale = np.where(scale > 0.0, scale, 1.0).astype(np.float32)
+    codes = np.clip(np.rint(blocks / scale), -127, 127).astype(np.int8)
+    return encode_row_split(torch.from_numpy(codes), torch.from_numpy(scale[:, :, 0].astype(np.float16)),
+                            "q8_g32_fp16", (rows, width))
 
 
 def override_shared_expert(objs: list, reference: str) -> int:
@@ -1011,6 +1157,10 @@ def main() -> int:
     ap.add_argument("--shard-gb", type=int, default=30)
     ap.add_argument("--config-from", default="",
                     help="artifact to copy the text component config from (same model)")
+    ap.add_argument("--draft-config-from", default="",
+                    help="artifact to copy each draft component's config from (same model); without "
+                         "it a draft carries only its architecture name, which the loader refuses "
+                         "(the draft config is what says how many layers/heads the draft has)")
     ap.add_argument("--resources-from", default="",
                     help="artifact to copy component resources (tokenizer/templates/PLE) from")
     ap.add_argument("--uses-from", default="",
@@ -1050,10 +1200,18 @@ def main() -> int:
             name = comp if i == 0 else f"{comp}{i}"
             part = collect(source(path), name)
             if comp == "dflash2":
+                # The draft's own conv kernels are fp32 in GGUF while the loader's `direct()` asks
+                # for bf16 - the reference artifact stores bf16, and a copied fp32 payload is refused
+                # at bind time ("representation does not match its mathematical value type"). Author
+                # the bf16 payload here instead of copying the source bytes.
+                part = bf16_draft_conv_bases(part)
                 part, draft_bindings = expand_dflash(part, name)
                 bindings.update(draft_bindings)
             objs += part
-            components[name] = {"config": {"architectures": [arc]}, "target": "text"}
+            config = {"architectures": [arc]}
+            if args.draft_config_from:
+                config = load_component_config(args.draft_config_from, name)
+            components[name] = {"config": config, "target": "text"}
     if args.resources_from:
         for comp, mapping in load_resources(args.resources_from).items():
             if comp not in components:
