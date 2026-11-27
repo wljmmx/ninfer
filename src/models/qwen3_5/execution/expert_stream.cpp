@@ -3627,6 +3627,11 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         }
     }
     const auto layout_begin = std::chrono::steady_clock::now();
+    // port (sm_89): the layout interval split into its three parts, because at a prefill width it is
+    // the whole layer (72 ms of a 90 ms FFN) and "layout" alone does not say which part.
+    auto layout_set_done  = layout_begin;
+    auto layout_fill_done = layout_begin;
+    auto layout_pub_done  = layout_begin;
 
     // port (sm_89): whether the pinned tier can be addressed by the Device decides whether this
     // layer must re-derive its placement every time (it must: the tier churns under a still pool).
@@ -4059,6 +4064,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
 
     // Q20 second leg, filled BEFORE the tables are built: a slot claimed after them still holds the
     // previous expert. Per run: each run's pool set is different, so its complement is too.
+    layout_set_done = std::chrono::steady_clock::now();
     if (host_ != nullptr && std::getenv("NINFER_SKIP_HOST_FILL") == nullptr) {
         static thread_local std::vector<std::uint8_t> in_wanted;
         if (in_wanted.size() != count_) { in_wanted.assign(count_, 0); }
@@ -4138,6 +4144,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     }
 
     // Install each run's set, then publish all three.
+    layout_fill_done = std::chrono::steady_clock::now();
     demoted_.clear();
     for (std::size_t index = 0; index < split_.size() && install; ++index) {
         (void)cache_->set_resident_experts(split_[index].bank,
@@ -4158,6 +4165,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         split_[index].host_routes = host_hits;
         if (index == 0) { host_routes_gate = host_hits; }
     }
+    layout_pub_done = std::chrono::steady_clock::now();
 
     // One upload turn for all three runs: the routed keys of each run, deduplicated per bank.
     //
@@ -4207,6 +4215,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // already ready. Counted in both arms - a counter that only runs when the policy is on cannot
     // say what the policy saved, which is the one comparison it exists for.
     std::uint64_t upload_bytes = 0;
+    const auto bytes_loop_begin = std::chrono::steady_clock::now();
     for (const auto& key : required_) {
         if (cache_->offset(key)) { continue; }
         for (const auto& run : split_) {
@@ -4215,6 +4224,10 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             break;
         }
     }
+    const double bytes_loop_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                  bytes_loop_begin)
+            .count();
 
     // What this layer will actually put on the link: an entry only moves when its image is not
     // already ready. Counted before the copy, priced with each run's own entry image.
@@ -4230,8 +4243,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     last_cost_.route_ms = route_ms;
     last_cost_.layout_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - layout_begin)
-            .count();
-    last_cost_.upload_ms =
+            .count();    last_cost_.upload_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - upload_begin)
             .count();
     last_cost_.uploaded = cache_->last_uploaded();
@@ -4313,15 +4325,25 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     if (timing) {
         static std::uint64_t calls = 0;
         static double route_total = 0.0, layout_total = 0.0;
+        static double set_total = 0.0, fill_total = 0.0, pub_total = 0.0, bytes_total = 0.0;
+        const auto ms = [](auto from, auto to) {
+            return std::chrono::duration<double, std::milli>(to - from).count();
+        };
         route_total += route_ms;
         layout_total += last_cost_.layout_ms;
+        set_total += ms(layout_begin, layout_set_done);
+        fill_total += ms(layout_set_done, layout_fill_done);
+        pub_total += ms(layout_fill_done, layout_pub_done);
+        bytes_total += bytes_loop_ms;
         if (++calls % 40 == 0) {
             std::fprintf(stderr,
-                         "[split] gate/up/down per-layer route=%.3fms layout=%.3fms host_routes=%.2f "
+                         "[split] gate/up/down per-layer route=%.3fms layout=%.3fms "
+                         "(set %.3f | fill %.3f | publish %.3f | bytes %.3f) host_routes=%.2f "
                          "of %zu (of 40 layers)\n",
-                         route_total / 40.0, layout_total / 40.0,
-                         static_cast<double>(split_host_routes_) , values);
-            route_total = layout_total = 0.0;
+                         route_total / 40.0, layout_total / 40.0, set_total / 40.0,
+                         fill_total / 40.0, pub_total / 40.0, bytes_total / 40.0,
+                         static_cast<double>(split_host_routes_), values);
+            route_total = layout_total = set_total = fill_total = pub_total = bytes_total = 0.0;
         }
     }
     if (tokens <= kSplitSetUpdateTokens) {

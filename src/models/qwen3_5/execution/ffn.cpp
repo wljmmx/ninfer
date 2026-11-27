@@ -1460,6 +1460,14 @@ void split_host_routed_ffn(const HostRoutedFetch& fetch, const RoutedMoeParamete
 void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor& residual,
                    WorkspaceArena& workspace, DeviceExecutionView execution,
                    const RoutedMoeParameters* predict_next) {
+    // port (sm_89): where a prefill FFN layer's 70-100 ms goes. The layer wall already proved it is
+    // all FFN, the fill and the upload legs account for 17 ms of it and the kernels for 0.8 ms, so
+    // the remaining sections are separated here: route read-back (which is the layer's one
+    // synchronise), the expert-stream ensure, the routed GEMM plus the CPU half, and the shared pair.
+    const auto ffn_t0     = std::chrono::steady_clock::now();
+    auto ffn_t_fetch     = ffn_t0;
+    auto ffn_t_ensure    = ffn_t0;
+    auto ffn_t_gemm      = ffn_t0;
     const auto stream       = execution.stream;
     // The MoE entry tensor by name: the probe hc-input dump is assumed to be this one, and
     // whether the two hashes match decides "epilogue coefficients" against "wrong tensor".
@@ -1598,12 +1606,14 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             moe.stream->prefetch_fill_begin_fetch(stream);
             auto fetch = fetch_host_routed(hidden, routes, residual, stream,
                                            pack_read_back ? pack_span.data : nullptr);
+            ffn_t_fetch = std::chrono::steady_clock::now();
             moe.stream->prefetch_fill_apply();
             if (!moe.stream->ensure(ids.data, top_k, columns, stream, fetch.ids.data())) {
                 throw std::runtime_error(moe.split->parameter +
                                          ": the expert pool refused this layer's placement "
                                          "(gate/up/down form)");
             }
+            ffn_t_ensure = std::chrono::steady_clock::now();
             // P1: drain behind the layer's own ids read-back, after ensure() so the region's hit count
             // (taken at the top of ensure_split) still measures what the region held when the layer
             // arrived, and before the routed GEMM so a fill is ordered in front of it. No new
@@ -1669,6 +1679,7 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             split_host_routed_ffn(fetch, moe,
                                   ops::ExpertSubset{ops::ExpertSubsetKind::MaskZeros, host_mask},
                                   mixed_f32, residual, execution, host_term_device);
+            ffn_t_gemm = std::chrono::steady_clock::now();
             if (std::getenv("NINFER_SPLIT_TIMING") != nullptr) {
                 static std::uint64_t layers = 0, routes = 0, covered = 0;
                 routes += fetch.ids.size();
@@ -1716,6 +1727,28 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
         auto& control = policy_controller();
         control.note_layer();
         if (std::getenv("NINFER_SPLIT_TIMING") != nullptr) { control.report(); }
+    }
+    if (std::getenv("NINFER_STAGE_TIMING") != nullptr) {
+        const auto end = std::chrono::steady_clock::now();
+        const auto ms  = [](auto from, auto to) {
+            return std::chrono::duration<double, std::milli>(to - from).count();
+        };
+        static double sum[5] = {};
+        static std::uint64_t ran = 0;
+        sum[0] += ms(ffn_t0, ffn_t_fetch);
+        sum[1] += ms(ffn_t_fetch, ffn_t_ensure);
+        sum[2] += ms(ffn_t_ensure, ffn_t_gemm);
+        sum[3] += ms(ffn_t_gemm, end);
+        sum[4] += ms(ffn_t0, end);
+        if (++ran % 8 == 0) {
+            std::fprintf(stderr,
+                         "[ffn] %.1f ms/layer columns=%d (route %.1f | ensure %.1f | gemm+cpu %.1f | "
+                         "shared %.1f)\n",
+                         sum[4] / 8.0, columns, sum[0] / 8.0, sum[1] / 8.0, sum[2] / 8.0,
+                         sum[3] / 8.0);
+            std::fflush(stderr);
+            for (double& v : sum) { v = 0.0; }
+        }
     }
 }
 

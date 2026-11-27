@@ -2527,6 +2527,38 @@ kernel 约 0.8 ms/层 —— 仍有 ~70 ms 在 FFN 内部、且是宿主时间�
 （`ensure_split` 的集合构建 / `publish_split_run` / 三组稠密投影的发射 / epilogue），
 一次就能把这 70 ms 指到具体那一段，而不是继续二分猜测。
 
+### FFN 分段结果：route 17 ms + ensure 72 ms，其余全是 0.3 ms
+
+`[ffn]`（`split_moe_ffn` 内四段）：
+
+```
+[ffn] 68.3 ms/layer columns=55 (route 13.4 | ensure 54.5 | gemm+cpu 0.3 | shared 0.0)
+[ffn] 89.5 ms/layer columns=55 (route 18.4 | ensure 70.9 | gemm+cpu 0.3 | shared 0.0)
+[ffn] 90.0 ms/layer columns=55 (route 17.8 | ensure 71.9 | gemm+cpu 0.3 | shared 0.0)
+```
+
+再把 `ensure_split` 的 layout 拆开（`[split]` 行新增 set/fill/publish/bytes 四段）：
+
+```
+[split] layout=72.210ms (set 0.035 | fill 5.839 | publish 0.174 | bytes 0.002) of 550 values
+```
+
+**已经闭合到什么程度**（55 列、每层）：
+
+| 段 | ms |
+|---|---|
+| mixer（attention/GDN） | 0.2 |
+| FFN: route 回读（含该层唯一一次同步） | 13–18 |
+| FFN: ensure —— 其中 set 0.035 / fill 5.8 / publish 0.17 / bytes 0.002 | 55–72 |
+| FFN: 三组投影 + CPU 半 + merge | 0.3 |
+| FFN: shared 专家对 | 0.0 |
+| 整个 pass 的 kernel 合计（48 层） | 36.8（≈0.77/层） |
+
+**还差一段没闭合**：`layout` 报 72 ms，但 set+fill+publish+bytes 只有 6 ms，`[prepare]` 0.001 ms、
+`[wait]` 15 ms ⇒ **约 50 ms 落在 `publish_split_run` 之后到 `prepare` 之前**，
+或在我还没打点的 `rebase_split` 里。下一颗钉子就是在这两点之间再加一对时间戳，
+这是目前唯一还没被指认的 50 ms，也是 prefill 的最后一块。
+
 ## 按形状/内核的几何分析（sm_89 + CUDA 13.5）
 
 硬件事实（本机）：128 SM / 24 GB / HBM ≈ 1 TB/s / L2 72 MB / smem 48 KB 静态、100 KB opt-in /
