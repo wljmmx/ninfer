@@ -32,10 +32,42 @@ __device__ __forceinline__ float bf(const __nv_bfloat16* x, int i) noexcept {
     return __bfloat162float(x[i]);
 }
 
+// The 32 activation values of one group, taken as 64 contiguous bytes rather than 32 two-byte reads.
+//
+// port (sm_89): the per-value load was this kernel family's largest stall. A lane owns a whole group,
+// so adjacent lanes are 64 bytes apart; a two-byte load then asks for 32 separate sectors per
+// instruction and delivers two bytes of each. Measured on the expert matvec: `short scoreboard` was
+// 49% of stall cycles and the issue rate was 0.15 warps per scheduler. Four 16-byte loads cover the
+// group in four instructions whose addresses are contiguous across the warp. Values and their order
+// are unchanged, so every dot keeps the arithmetic and rounding it had - only the load is reshaped.
+struct X32 {
+    std::uint32_t w[16];
+};
+
+__device__ __forceinline__ X32 load_x32(const __nv_bfloat16* x) noexcept {
+    const uint4* p = reinterpret_cast<const uint4*>(x);
+    const uint4 a  = p[0];
+    const uint4 b  = p[1];
+    const uint4 c  = p[2];
+    const uint4 d  = p[3];
+    X32 xv{};
+    xv.w[0]  = a.x; xv.w[1]  = a.y; xv.w[2]  = a.z; xv.w[3]  = a.w;
+    xv.w[4]  = b.x; xv.w[5]  = b.y; xv.w[6]  = b.z; xv.w[7]  = b.w;
+    xv.w[8]  = c.x; xv.w[9]  = c.y; xv.w[10] = c.z; xv.w[11] = c.w;
+    xv.w[12] = d.x; xv.w[13] = d.y; xv.w[14] = d.z; xv.w[15] = d.w;
+    return xv;
+}
+
+// Value `i` of a packed group: a BF16 is the top half of the float with the same bits.
+__device__ __forceinline__ float bfw(const X32& x, int i) noexcept {
+    const std::uint32_t word = x.w[i >> 1];
+    return __uint_as_float((i & 1) != 0 ? (word & 0xffff0000u) : (word << 16));
+}
+
 // One 32-value group of one encoded block, dotted against the group's 32 activation values.
 template <int TYPE>
 __device__ __forceinline__ float dot32(const std::uint8_t* block, int group_in_block,
-                                       const __nv_bfloat16* x) {
+                                       const X32& xw) {
     float acc = 0.0f;
     if constexpr (TYPE == 0) { // Q4_K
         const float d              = half_at(block);
@@ -47,11 +79,21 @@ __device__ __forceinline__ float dot32(const std::uint8_t* block, int group_in_b
         scale_min_k4(2 * chunk + (high ? 1 : 0), scales, sc, m);
         const float dg        = d * float(sc), mg = mn * float(m);
         const std::uint8_t* q = block + 16 + 32 * chunk;
+        // port (sm_89): the per-value affine transform is hoisted out of the loop. Summing
+        // `code*x` and `x` separately and applying `dg` and `mg` once at the end is the same
+        // arithmetic with two fewer operations a value: the loop body used to be
+        // extract, int->float, multiply by dg, subtract mg, fma (six instructions), and is now
+        // extract, int->float, fma, add (four).
+        float acc_code = 0.0f;
+        float acc_x    = 0.0f;
 #pragma unroll
         for (int l = 0; l < 32; ++l) {
             const int code = high ? (q[l] >> 4) : (q[l] & 0x0f);
-            acc            = fmaf(dg * float(code) - mg, bf(x, l), acc);
+            const float xv = bfw(xw, l);
+            acc_code       = fmaf(float(code), xv, acc_code);
+            acc_x += xv;
         }
+        acc = fmaf(dg, acc_code, -mg * acc_x);
     } else if constexpr (TYPE == 1) { // Q5_K
         const float d              = half_at(block);
         const float mn             = half_at(block + 2);
@@ -64,11 +106,17 @@ __device__ __forceinline__ float dot32(const std::uint8_t* block, int group_in_b
         const float dg         = d * float(sc), mg = mn * float(m);
         const std::uint8_t* ql = block + 48 + 32 * chunk;
         const int bit          = (1 << (2 * chunk)) << (high ? 1 : 0);
+        // Same hoist as Q4_K: `(dg*code - mg) * x` becomes `dg*sum(code*x) - mg*sum(x)`.
+        float acc_code = 0.0f;
+        float acc_x    = 0.0f;
 #pragma unroll
         for (int l = 0; l < 32; ++l) {
             const int code = (high ? (ql[l] >> 4) : (ql[l] & 0x0f)) + ((qh[l] & bit) ? 16 : 0);
-            acc            = fmaf(dg * float(code) - mg, bf(x, l), acc);
+            const float xv = bfw(xw, l);
+            acc_code       = fmaf(float(code), xv, acc_code);
+            acc_x += xv;
         }
+        acc = fmaf(dg, acc_code, -mg * acc_x);
     } else if constexpr (TYPE == 2) { // Q6_K
         const float d          = half_at(block + 208);
         const int half_index   = group_in_block / 4;
@@ -94,7 +142,7 @@ __device__ __forceinline__ float dot32(const std::uint8_t* block, int group_in_b
                 code  = int((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
                 scale = d * float(std::int8_t(sc[is + 6]));
             }
-            acc = fmaf(scale * float(code), bf(x, l), acc);
+            acc = fmaf(scale * float(code), bfw(xw, l), acc);
         }
     } else if constexpr (TYPE == 3) { // Q2_0
         const float d = half_at(block);
@@ -103,14 +151,14 @@ __device__ __forceinline__ float dot32(const std::uint8_t* block, int group_in_b
         for (int j = 0; j < 32; ++j) {
             const int e    = e0 + j;
             const int code = (block[2 + e / 4] >> ((e % 4) * 2)) & 3;
-            acc            = fmaf((float(code) - 1.0f) * d, bf(x, j), acc);
+            acc            = fmaf((float(code) - 1.0f) * d, bfw(xw, j), acc);
         }
     } else if constexpr (TYPE == 4) { // IQ4_NL - one 32-value group per block
         const float d = half_at(block);
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
-            acc = fmaf(d * float(kIq4nlValues[block[2 + j] & 0x0f]), bf(x, j), acc);
-            acc = fmaf(d * float(kIq4nlValues[block[2 + j] >> 4]), bf(x, j + 16), acc);
+            acc = fmaf(d * float(kIq4nlValues[block[2 + j] & 0x0f]), bfw(xw, j), acc);
+            acc = fmaf(d * float(kIq4nlValues[block[2 + j] >> 4]), bfw(xw, j + 16), acc);
         }
     } else if constexpr (TYPE == 5) { // IQ4_XS
         const float d            = half_at(block);
@@ -122,8 +170,8 @@ __device__ __forceinline__ float dot32(const std::uint8_t* block, int group_in_b
         const std::uint8_t* qs = block + 8 + 16 * group_in_block;
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
-            acc = fmaf(dl * float(kIq4nlValues[qs[j] & 0x0f]), bf(x, j), acc);
-            acc = fmaf(dl * float(kIq4nlValues[qs[j] >> 4]), bf(x, j + 16), acc);
+            acc = fmaf(dl * float(kIq4nlValues[qs[j] & 0x0f]), bfw(xw, j), acc);
+            acc = fmaf(dl * float(kIq4nlValues[qs[j] >> 4]), bfw(xw, j + 16), acc);
         }
     } else if constexpr (TYPE == 6) { // IQ2_XXS
         const float d            = half_at(block);
@@ -136,7 +184,7 @@ __device__ __forceinline__ float dot32(const std::uint8_t* block, int group_in_b
             const std::uint8_t signs  = kIq2xsSigns[(aux1 >> (7 * l)) & 127u];
 #pragma unroll
             for (int j = 0; j < 8; ++j)
-                acc = fmaf(db * grid8(entry, j) * sign_of(signs, j), bf(x, 8 * l + j), acc);
+                acc = fmaf(db * grid8(entry, j) * sign_of(signs, j), bfw(xw, 8 * l + j), acc);
         }
     } else if constexpr (TYPE == 7) { // IQ2_XS
         const float d              = half_at(block);
@@ -151,7 +199,7 @@ __device__ __forceinline__ float dot32(const std::uint8_t* block, int group_in_b
             const std::uint8_t signs = kIq2xsSigns[w >> 9];
 #pragma unroll
             for (int j = 0; j < 8; ++j)
-                acc = fmaf(db[l / 2] * grid8(e, j) * sign_of(signs, j), bf(x, 8 * l + j), acc);
+                acc = fmaf(db[l / 2] * grid8(e, j) * sign_of(signs, j), bfw(xw, 8 * l + j), acc);
         }
     } else if constexpr (TYPE == 8) { // IQ2_S
         const float d              = half_at(block);
@@ -168,7 +216,7 @@ __device__ __forceinline__ float dot32(const std::uint8_t* block, int group_in_b
             const std::uint64_t e = kIq2sGrid[index];
 #pragma unroll
             for (int j = 0; j < 8; ++j)
-                acc = fmaf(db[l / 2] * grid8(e, j) * sign_of(signs0[l], j), bf(x, 8 * l + j), acc);
+                acc = fmaf(db[l / 2] * grid8(e, j) * sign_of(signs0[l], j), bfw(xw, 8 * l + j), acc);
         }
     } else if constexpr (TYPE == 9) { // IQ3_XXS
         const float d                        = half_at(block);
@@ -183,8 +231,8 @@ __device__ __forceinline__ float dot32(const std::uint8_t* block, int group_in_b
             const std::uint32_t g2   = kIq3xxsGrid[q[2 * l + 1]];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                acc = fmaf(db * grid4(g1, j) * sign_of(signs, j), bf(x, 8 * l + j), acc);
-                acc = fmaf(db * grid4(g2, j) * sign_of(signs, j + 4), bf(x, 8 * l + j + 4), acc);
+                acc = fmaf(db * grid4(g1, j) * sign_of(signs, j), bfw(xw, 8 * l + j), acc);
+                acc = fmaf(db * grid4(g2, j) * sign_of(signs, j + 4), bfw(xw, 8 * l + j + 4), acc);
             }
         }
     } else if constexpr (TYPE == 10) { // IQ3_S
@@ -207,8 +255,8 @@ __device__ __forceinline__ float dot32(const std::uint8_t* block, int group_in_b
             const std::uint32_t g2 = kIq3sGrid[i2];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                acc = fmaf(db * grid4(g1, j) * sign_of(signs[l], j), bf(x, 8 * l + j), acc);
-                acc = fmaf(db * grid4(g2, j) * sign_of(signs[l], j + 4), bf(x, 8 * l + j + 4),
+                acc = fmaf(db * grid4(g1, j) * sign_of(signs[l], j), bfw(xw, 8 * l + j), acc);
+                acc = fmaf(db * grid4(g2, j) * sign_of(signs[l], j + 4), bfw(xw, 8 * l + j + 4),
                            acc);
             }
         }
@@ -226,7 +274,7 @@ __device__ __forceinline__ float lane_dot(const std::uint8_t* row, const __nv_bf
     for (int group = 0; group < groups; ++group) {
         const std::uint8_t* block =
             row + std::size_t(group / groups_per_block) * std::size_t(type_bytes);
-        acc += dot32<TYPE>(block, group % groups_per_block, x + std::size_t(group) * 32);
+        acc += dot32<TYPE>(block, group % groups_per_block, load_x32(x + std::size_t(group) * 32));
     }
     return acc;
 }
@@ -241,7 +289,8 @@ __device__ __forceinline__ float gemv_row(const std::uint8_t* weight, const __nv
     for (int group = lane; group < groups_per_row; group += 32) {
         const std::uint8_t* block_ptr =
             weight + std::size_t(group / groups_per_block) * std::size_t(type_bytes);
-        acc += dot32<TYPE>(block_ptr, group % groups_per_block, x + std::size_t(group) * 32);
+        acc += dot32<TYPE>(block_ptr, group % groups_per_block,
+                           load_x32(x + std::size_t(group) * 32));
     }
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {

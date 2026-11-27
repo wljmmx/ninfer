@@ -43,19 +43,19 @@ int type_index(QType format) {
 
 // One 32-value group of the same dot the serial path takes, reachable at run time.
 __device__ __forceinline__ float dot32_at(int type, const std::uint8_t* block, int group_in_block,
-                                          const __nv_bfloat16* x) {
+                                          const X32& xw) {
     switch (type) {
-    case 0: return dot32<0>(block, group_in_block, x);
-    case 1: return dot32<1>(block, group_in_block, x);
-    case 2: return dot32<2>(block, group_in_block, x);
-    case 3: return dot32<3>(block, group_in_block, x);
-    case 4: return dot32<4>(block, group_in_block, x);
-    case 5: return dot32<5>(block, group_in_block, x);
-    case 6: return dot32<6>(block, group_in_block, x);
-    case 7: return dot32<7>(block, group_in_block, x);
-    case 8: return dot32<8>(block, group_in_block, x);
-    case 9: return dot32<9>(block, group_in_block, x);
-    case 10: return dot32<10>(block, group_in_block, x);
+    case 0: return dot32<0>(block, group_in_block, xw);
+    case 1: return dot32<1>(block, group_in_block, xw);
+    case 2: return dot32<2>(block, group_in_block, xw);
+    case 3: return dot32<3>(block, group_in_block, xw);
+    case 4: return dot32<4>(block, group_in_block, xw);
+    case 5: return dot32<5>(block, group_in_block, xw);
+    case 6: return dot32<6>(block, group_in_block, xw);
+    case 7: return dot32<7>(block, group_in_block, xw);
+    case 8: return dot32<8>(block, group_in_block, xw);
+    case 9: return dot32<9>(block, group_in_block, xw);
+    case 10: return dot32<10>(block, group_in_block, xw);
     }
     return 0.0f;
 }
@@ -72,13 +72,47 @@ __device__ __forceinline__ float warp_row_dot(int type, const std::uint8_t* row,
     for (int group = lane; group < groups; group += 32) {
         const std::uint8_t* block =
             row + std::size_t(group / groups_per_block) * std::size_t(type_bytes);
-        acc += dot32_at(type, block, group % groups_per_block, x + std::size_t(group) * 32);
+        acc += dot32_at(type, block, group % groups_per_block, load_x32(x + std::size_t(group) * 32));
     }
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         acc += __shfl_down_sync(0xffffffffu, acc, offset);
     }
     return __shfl_sync(0xffffffffu, acc, 0);
+}
+
+// gate and up over one row, on one pass over the activation.
+//
+// port (sm_89): the pair is two dots of the same row of `x`, so the group loop is shared and the 64
+// bytes of activation are read once instead of twice; the two accumulators also give the scheduler a
+// second independent chain to issue while the first waits on a weight load, which is the other half
+// of the stall this family used to show. Each accumulator still adds its groups in lane order, so
+// both values are bit for bit what two separate warp_row_dot calls produced.
+__device__ __forceinline__ void warp_row_dot_pair(int type_gate, const std::uint8_t* gate_row,
+                                                  int type_up, const std::uint8_t* up_row,
+                                                  const __nv_bfloat16* x, int k, int gpb_gate,
+                                                  int bytes_gate, int gpb_up, int bytes_up,
+                                                  float& gv, float& uv) {
+    const int lane   = threadIdx.x & 31;
+    const int groups = k / 32;
+    float ga         = 0.0f;
+    float ua         = 0.0f;
+    for (int group = lane; group < groups; group += 32) {
+        const int slot = group % gpb_gate;
+        const X32 xw   = load_x32(x + std::size_t(group) * 32);
+        ga += dot32_at(type_gate,
+                       gate_row + std::size_t(group / gpb_gate) * std::size_t(bytes_gate), slot,
+                       xw);
+        ua += dot32_at(type_up, up_row + std::size_t(group / gpb_up) * std::size_t(bytes_up),
+                       group % gpb_up, xw);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        ga += __shfl_down_sync(0xffffffffu, ga, o);
+        ua += __shfl_down_sync(0xffffffffu, ua, o);
+    }
+    gv = __shfl_sync(0xffffffffu, ga, 0);
+    uv = __shfl_sync(0xffffffffu, ua, 0);
 }
 
 __device__ __forceinline__ float row_dot(int type, const std::uint8_t* row,
@@ -248,7 +282,7 @@ __global__ void routed_swiglu_gate_up_kernel(const __nv_bfloat16* x, int hidden,
                                              ExpertBanks banks, const std::int32_t* ids,
                                              int top_k, int experts, ExpertSubsetKind subset_kind,
                                              const std::int32_t* mask, __nv_bfloat16* products,
-                                             int tile, int stage_x) {
+                                             int tile) {
     const int route = blockIdx.y;
     const int token = route / top_k;
     const int expert = ids[route];
@@ -261,20 +295,10 @@ __global__ void routed_swiglu_gate_up_kernel(const __nv_bfloat16* x, int hidden,
     const bool valid =
         expert >= 0 && expert < experts && participates(subset_kind, mask, expert);
     const __nv_bfloat16* xt = x + std::size_t(token) * std::size_t(hidden);
-    // port (sm_89): the activation row is shared by every output row of this CTA and by nothing else,
-    // and at a decode width it is what dominates the traffic - four warps read the same 5 KiB row for
-    // four rows while the block reads only 4 x 0.42 MB of expert weights. Staging it once in shared
-    // turns four reads into one. Measured per kernel, not end to end: the decode rate moves by less
-    // than the pipeline noise between sessions.
-    extern __shared__ __nv_bfloat16 x_stage[];
-    const __nv_bfloat16* xs = xt;
-    if (stage_x != 0) {
-        for (int i = static_cast<int>(threadIdx.x); i < hidden; i += static_cast<int>(blockDim.x)) {
-            x_stage[i] = xt[i];
-        }
-        __syncthreads();
-        xs = x_stage;
-    }
+    // port (sm_89): the shared-memory copy of the activation row is gone. It was measured as neutral
+    // when the group was read one value at a time, and with the 64-byte group load it would make every
+    // lane's first word land on the same bank group (64-byte lane stride), which is a worse stall than
+    // the read it saves. The pair dot below already turns the row's two uses into one read.
     int64_t gate_row        = 0;
     int64_t up_row          = 0;
     const std::uint8_t* g   = valid ? expert_base(banks.gate, expert, gate_row) : nullptr;
@@ -283,10 +307,10 @@ __global__ void routed_swiglu_gate_up_kernel(const __nv_bfloat16* x, int hidden,
         float gv = 0.0f;
         float uv = 0.0f;
         if (valid) {
-            gv = warp_row_dot(banks.gate.type, g + std::size_t(i) * std::size_t(gate_row), xs,
-                              hidden, banks.gate.groups_per_block, banks.gate.type_bytes);
-            uv = warp_row_dot(banks.up.type, u + std::size_t(i) * std::size_t(up_row), xs, hidden,
-                              banks.up.groups_per_block, banks.up.type_bytes);
+            warp_row_dot_pair(banks.gate.type, g + std::size_t(i) * std::size_t(gate_row),
+                              banks.up.type, u + std::size_t(i) * std::size_t(up_row), xt, hidden,
+                              banks.gate.groups_per_block, banks.gate.type_bytes,
+                              banks.up.groups_per_block, banks.up.type_bytes, gv, uv);
         }
         if (lane == 0) {
             dst[i] = valid ? swiglu(gv, uv) : __float2bfloat16(0.0f);
@@ -414,16 +438,12 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
     // warp's dot order is untouched, so the arithmetic is bit for bit the fused kernel's.
     const int warps_per_block = rows / 32;
     const int tile = tokens <= 8 ? warps_per_block : rows;
-    // 48 KiB is the static limit and hidden * 2 is what the staging row needs (5 KiB for this model).
-    const int stage_x = (static_cast<std::int64_t>(hidden) * 2 <= 48 * 1024) ? 1 : 0;
-    const std::size_t stage_bytes =
-        stage_x != 0 ? static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16) : 0;
     const dim3 gate_grid((intermediate + tile - 1) / tile, tokens * top_k);
     kernel_census_note("ggml::routed_swiglu_gate_up", tokens, gate_grid.x * gate_grid.y);
-    routed_swiglu_gate_up_kernel<<<gate_grid, rows, stage_bytes, stream>>>(
+    routed_swiglu_gate_up_kernel<<<gate_grid, rows, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data), hidden, intermediate, banks,
         static_cast<const std::int32_t*>(ids.data), top_k, experts, subset.kind, mask_ptr,
-        products, tile, stage_x);
+        products, tile);
     CUDA_CHECK(cudaGetLastError());
     const dim3 down_grid((hidden + tile - 1) / tile, tokens);
     kernel_census_note("ggml::routed_swiglu_down", tokens, down_grid.x * down_grid.y);
