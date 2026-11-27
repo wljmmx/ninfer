@@ -2686,6 +2686,11 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
     // live to its end; the plan reserves them from the same recipe in the same order.
     if (hc_enabled()) hc_stem(x, x.ne[1]);
     for (std::size_t layer = 0; layer < parameters_.text.layers.size(); ++layer) {
+        // port (sm_89): the layer's whole wall, host sections included. A 242-token prefill was
+        // measured at 21.8 s with 36.8 ms of kernels, 1 s of tier fill and 0.8 s of upload - the rest
+        // is host time that no other counter owns, so it gets one here, next to the loop it belongs
+        // to and shared by both precisions.
+        const auto layer_begin = std::chrono::steady_clock::now();
         const auto& block = parameters_.text.layers[layer];
         // The config owns the dispatch: an indexed layer is a full-attention mixer whose softmax
         // runs over the indexer's selected KV blocks (see `qsa_mix`).
@@ -2905,6 +2910,21 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
             throw std::runtime_error("text/layers/" + std::to_string(layer) +
                                      (prefill ? " prefill" : " verify") +
                                      " columns=" + std::to_string(x.ne[1]) + ": " + error.what());
+        }
+        // See the note at the top of the loop: one wall per layer, and the columns it ran at, so a
+        // prefill chunk and a decode step can be told apart without guessing from the average.
+        if (std::getenv("NINFER_STAGE_TIMING") != nullptr) {
+            static double sum_ms = 0.0;
+            static std::uint64_t ran = 0;
+            sum_ms += std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - layer_begin)
+                          .count();
+            if (++ran % 8 == 0) {
+                std::fprintf(stderr, "[layer] %.2f ms/layer columns=%d prefill=%d\n", sum_ms / 8.0,
+                             x.ne[1], prefill ? 1 : 0);
+                std::fflush(stderr);
+                sum_ms = 0.0;
+            }
         }
     }
 }

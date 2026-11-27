@@ -2483,6 +2483,28 @@ fill 腿、不在 upload 腿、不在轮次开销里，也不在 kernel 里（36
 
 batch=16 保留（组件级实测改善、decode 不变），若后续发现无收益可回退到 4。
 
+### 每层墙钟：prefill 的层是以 **2 列** 跑的
+
+`[layer]`（`NINFER_STAGE_TIMING`，`text.cpp` 层循环内，两种精度共用）实测：
+
+| prompt | `[layer]` | 层耗时 | 每 pass（48 层） |
+|---|---|---|---|
+| 55 token | `columns=2 prefill=1` | **1.48–1.66 ms/layer** | ≈ 77 ms |
+| 242 token | `columns=2 prefill=1` | **1.25–1.92 ms/layer** | ≈ 72 ms |
+
+**也就是说 prompt 是以 2 列一次喂进层堆栈的**，55 个 token 要 28 个 pass、242 个 token 要 121 个 pass。
+7 s / 21.8 s 的 prefill 墙钟正是这些 pass 之和（28×0.077 ≈ 2.2 s、121×0.072 ≈ 8.7 s，余下的
+是 pass 之间的 PLE 窗口/head 等层外工作）。
+
+这条发现把 prefill 的全部现象一次解释清楚：
+- 为什么 prefill 每 token 比 decode 慢（每次 pass 都在付 48 层的固定开销，而只摊 2 个 token）；
+- 为什么 kernel 只占 0.1%、fill 只 1 s、upload 只 0.8 s、轮次削 5.6× 也没用 —— 时间花在**pass 的数量**上；
+- 为什么 q5 的 16 行 tile 会连带打崩 prefill（那个内核在 prefill 里同样被调用 28–121 次）。
+
+`prefill_chunk` 明明是 1024、`prefill.cpp` 里也是 `min(prefill_chunk, remaining)`，但层里看到的是 2 列，
+说明有下游把它压到 2 —— **下一个动作就是找出这个 clamp 并把它放开**（判据：`[layer] columns=`
+随 prompt 增长，prefill 242 token 从 21.8 s 明显下降，金标准 token 不变）。
+
 ### 更正：`[prepare]` 从来不是 PCIe 判据
 
 `prepare()` 只做两件 host 侧的事——把有槽位的 key 收进 `required`、数一下 `ready` 的命中；
