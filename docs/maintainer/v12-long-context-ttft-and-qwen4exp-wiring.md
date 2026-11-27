@@ -2104,6 +2104,40 @@ placement 用现有 `publish_split_run()` 的那张词，`NINFER_RING_DEVICE_ADM
 P4（每层固定开销、kernel 数、小 GEMM 效率）才是。另外，**这台机器当前不是干净的测量状态**：
 背景视频解码占着 97% 的硬件解码器和 2.5 GB/s 的 PCIe，任何链路/利用率数字都要先扣掉它。
 
+### 第四次更正：干扰源关掉以后，底噪还在 —— 所以那 2.4 GB/s 是计数器本身的底
+
+用户把背景视频关掉后重采：`dmon -s u` 里 `dec` 从 96–97% 降到 **0**、`sm` 9%，但
+**rxpci 仍是 1,946–2,490 MB/s**，与之前空载完全一致。所以那条 2.4 GB/s 不是视频、也不是我们，
+而是 `nvidia-smi dmon` 在这台机器/驱动上 rxpci 的**固定底噪**（同样不随 `--max-context 512`、
+`NINFER_PLE_OFF=1`、`HOST_DIRECT=1` 变化）。
+结论：**rxpci 只能看"相对底噪的增量"，绝不能当绝对值用**；要绝对字节，用我们自己的计数器。
+
+### 干净环境下的尺子（长段 decode，`--max-new 160`）
+
+| 量 | pin3 | pin4 |
+|---|---|---|
+| decode | **13.1 tok/s** | **13.2 tok/s** |
+| prefill | 7.8 tok/s | 8.0 tok/s |
+| 专家上传 | 0.06 MiB/layer ⇒ **2.9 MiB/token** | 同 |
+| `[split] layout` | 0.081 ms/layer | 0.059 ms/layer |
+| `[wait]` | 0.001 ms/layer | 同 |
+| token | 金标准 + 续写 | 同 |
+
+（关掉视频解码后 13.1 vs 之前 12.8：干扰只值 2%，不是主因；layout 从 0.194 掉到 0.06–0.08 ms/layer，
+那 0.13 ms 才是被抢走的。）
+
+### 瓶颈归属：GPU 侧每层的工作，不是链路
+
+- `NINFER_STAGE_TIMING=1`：`[stage] host_submit=98.5 ms gpu_span=99.7 ms wait=1.3 ms (token 99.8 ms)`
+  —— GPU 在算 99.7 ms，host 提交也用了 98.5 ms，两者几乎完全重叠，token 时间 = gpu_span。
+- `dmon -s u`：decode 期间 `sm` 38→88%，`mem` 4→14% —— SM 忙、显存控制器闲。
+- `[graph] skipped: layer needs host fetch (… the split path's stream sync is illegal inside a capture)`
+  —— decode 拿不到 CUDA graph，每层几十个 kernel 逐个发射，host_submit 与 gpu_span 同量级就是它的代价。
+- `NINFER_CONTROLLER_MODE=performance`：13.1 tok/s，与 auto 相同 ⇒ 控制器那几档不是杠杆。
+
+所以 P4 的第一个具体目标清楚了：**让 decode 可以 capture**（去掉每层的流同步/host 回读），
+或退一步压每层 kernel 数。判据：`host_submit` 从 ~98 ms 掉到明显小于 `gpu_span`，decode 随之上升。
+
 ### 更正：`[prepare]` 从来不是 PCIe 判据
 
 `prepare()` 只做两件 host 侧的事——把有槽位的 key 收进 `required`、数一下 `ready` 的命中；
