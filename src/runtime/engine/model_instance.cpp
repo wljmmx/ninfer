@@ -1861,14 +1861,29 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         models::qwen3_5::execution::PleTableBinding{.source = ple_table, .eos = ple_eos});
     frontend.complete();
     StartupPhaseScope planning(options.startup_observer, StartupPhase::TargetFinalize);
+    // Diagnostics: a fault inside this phase reports only the phase name ("finalizing target"),
+    // which does not say which of the planning calls was in flight. NINFER_PLAN_TRACE names each
+    // step before it runs; the switch is read once and prints only when asked for.
+    const bool plan_trace = std::getenv("NINFER_PLAN_TRACE") != nullptr;
+    const auto trace_step = [plan_trace](const char* step) {
+        if (!plan_trace) { return; }
+        std::fprintf(stderr, "[plan-trace] %s\n", step);
+        std::fflush(stderr);
+    };
+    trace_step("prefill_signature");
     const auto signature = models::qwen3_5::prefill_signature(*instance->model);
+    trace_step("resolve_context_machine_cost");
     auto context_cost    = resolve_context_machine_cost(
         {.hardware_class =
                 context_cost_hardware_class(device.props.name, device.props.major, device.props.minor),
             .prefill_signature = signature},
         options.context_cost.preset_path);
+    trace_step("make_sequence_planner");
     auto planner    = models::qwen3_5::make_sequence_planner(instance->parameters, device, options);
+    trace_step("capacity_curve");
     auto capacity_curve = planner.capacity_curve();
+    trace_step("free_device_bytes");
+    trace_step("free_device_bytes");
     // P7.1 (V10-55): the KV plan is a named function rather than a lambda inside a lambda, because
     // the capacity re-solve below has to price the arena a SECOND time - against the budget the
     // expert pool just won - and it must use the same curve, the same residency strides and the same
@@ -1878,6 +1893,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         current_free_device_bytes(options.wddm_evictable_budget, weights_bytes);
     // port (sm_89): the residency split measured from the real layout. A model with no
     // full-attention pages reports a zero payload stride and keeps the fully resident plan.
+    trace_step("residency_strides");
     KvResidencyStrides strides = planner.residency_strides();
     strides.tier_minimum_residency = true;
     // P1c: the Host budget the non-resident payload has to fit in. A named --host-context-mib
@@ -1908,6 +1924,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     // at the anchor's slot count; a real interval would also have to rebuild the sequence layout
     // with the slots it wants, because that layout is what allocates them.
     const std::size_t state_image_bytes = planner.state_image_bytes();
+    trace_step("kv_plan_print");
     const std::uint32_t logical_state_slots = static_cast<std::uint32_t>(std::min<std::uint64_t>(
         static_cast<std::uint64_t>(options.max_concurrency) +
             options.context_cache.device_state_slots.value_or(options.max_concurrency),
