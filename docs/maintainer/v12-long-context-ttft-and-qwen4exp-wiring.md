@@ -2890,3 +2890,88 @@ P1 的"抬到 ≥1 ms/layer"作废，改用尾段 rxpci + MiB/token（且必须�
 窗口里混了 prefill，不能用来比较两条腿。长段结论是就地读快 16%、字节数相同。
 两者都只跑到 ~2.6 GB/s，而搬权重能到 13.7 GB/s ⇒ decode 的传输是**按层串行**发生的，
 不是连续流水，链路远未饱和。
+
+
+## 2026-11-28 更正：三个"慢 matvec"不是指令受限，是激活值的读法与地址形状
+
+### 被推翻的结论
+
+`909545ac` / `7bfab23e` / `64482a7e` 三处把 `ggml_linear`、`routed_swiglu_gate_up`、
+`routed_swiglu_down` 归为"反量化指令受限"，并据此把 DP4A 当成唯一手段。这个归因是错的，
+错在两处可核的地方：
+
+1. **"每值 6 条指令"没量过**。把 Q4_K/Q5_K 的仿射变换提出循环（`dg*sum(code*x) - mg*sum(x)`）
+   编译后指令数 7.36M→7.38M、耗时 33.7→33.9 µs，**完全不变** —— nvcc 早已做了这个重结合，
+   循环体本来就不是 6 条。
+2. **issue 占用只有 25%/33%**（sm__inst_executed 实测：ggml_linear 7.38M、gate_up 19.6M），
+   带宽 18%/26%。两个都不是瓶颈，说明卡在**延迟**上。
+
+### 真正的根因（ncu Section，专家核同形状）
+
+| 指标 | 值 |
+|---|---|
+| achieved occupancy | **8.3%**（理论 83–100%） |
+| issued warp / scheduler | **0.15** |
+| warp cycles / issued inst | 6.87 |
+| 最大停顿 | **short scoreboard 49%** |
+
+一个 lane 拥有一整个 32 值组 ⇒ 相邻 lane 地址相差 **64 字节**；按 `bf(x,l)` 逐值取 2 字节时，
+一条指令要碰 32 个扇区、每个只用到 2 字节。staging 到 shared 只是把"32 次散读"换成
+"32 次 bank 冲突读"，所以当年测得"staging 无差别"。
+
+### 改法与实测（判据：模块自身耗时，ncu 同一命令窗口 A/B）
+
+`load_x32()`：整组 64 字节按 4×`uint4` 装进寄存器（四条指令的地址在 warp 内连续），
+decode 改读寄存器；`warp_row_dot_pair()` 让 gate 与 up 共用这一次激活读取，并给调度器
+第二条独立依赖链。值与其累加顺序完全未动。
+
+| 模块 | 形状 | 改前 | 改后 |
+|---|---|---|---|
+| `ggml_linear<0>` | grid 1536（6144×2560, Q4_K, 1 列） | 33.9 µs | **15.2 µs** |
+| `ggml_linear<0>` | grid 640（2560 行） | 7.0 | **4.7** |
+| `ggml_linear<0>` | grid 160（640 行） | 8.3–9.5 | **5.7–7.3** |
+| `routed_swiglu_gate_up` | (160,10) 1 token | 68.7 | **32.5** |
+| `routed_swiglu_down` | (640,1) 1 token | 40.5 | **25.1** |
+
+指令数几乎没动（17.3M vs 19.6M）而耗时腰斩 ⇒ 限制项是**载入形状**，不是算术。
+金标准 24 token 逐位一致；`ggml_linear`/`ggml_experts`/`ggml_block_decode` 三个测试全部
+对 host 参考通过（值不变，所以逐位不变）。
+
+同步删掉激活行的 shared staging：64 字节 lane 步长下，shared 副本会让每个 lane 的首字落在
+同一 bank 组，比它省下的那次读更贵；pair dot 已经把两次使用并成一次。
+
+### 测量方法更正（重要）
+
+- **ncu 的 `--launch-skip` 窗口不可靠**：一旦正则里加入别的核（哪怕只是多匹配一个家族），
+  同一条 `ggml_linear` 的窗口就会漂移——本轮出现过 grid 512、69 µs 的"prefill 数字"。
+  凡是用 skip 截窗得到的单次耗时，**必须同时核对 grid 与目标形状一致**，否则作废。
+  `qsa::sparse_gqa_mma` 之前记的 24 µs 就是这样来的，实测 median 是 9.6 µs。
+- **改用 nsys 做清单**（`nsys profile --trace=cuda` + `nsys stats --report cuda_gpu_kern_sum`）：
+  整轮不 replay、不受窗口影响，median 就是 decode 的单次耗时。这是现在的主口径。
+
+### 改后清单（nsys，整轮 24 token，median 单次）
+
+超过 18 µs 的只剩 **`routed_swiglu_gate_up` 26.0 µs**（次高 `routed_swiglu_down` 17.4、
+`up_mma_mix<32,32>` 14.4、`q5_rowsplit_gemm_simt` 14.3、`router_mma` 12.5、
+`chunk_recurrence` 11.5、`bf16_a16_mma` 10.5、`sparse_gqa_mma` 9.6、`up_mma_mix<16,16>` 9.2）。
+
+按 median × 每 token 发射数折算：decode 的 GPU 时间从 ~10 ms/token 降到 **~5.9 ms/token**
+（ggml_linear 348×7.9=2.74、gate_up 29×26=0.75、down 29×17.4=0.50、up_mma_mix 55×9.2=0.51、
+bf16_a16_gemv 51×8.3=0.42）。端到端 decode 仍在 17–22 tok/s 之间抖动，**因为主机侧 45 ms/token
+仍然是墙**，这个改动本身不改变端到端数字——这也是"不许拿端到端当判据"的又一处证据。
+
+### 下一步（唯一 >18 µs 项，且性质已变）
+
+`routed_swiglu_gate_up` 现在是 **76% issue 占用**（17.3M 指令 / 22.6M 发射槽），
+也就是说**到这里指令数才成为限制**。DP4A 一类"降低每值指令数"的手段现在才有依据，
+但代价是激活要量化成 int8（有损、会破 PPL 逐位门禁），必须先谈清这条代价再动。
+
+### 顺带发现的两个既有缺陷（未修，不属本次改动）
+
+1. **进程退出必崩**：`exit=0xC0000409`（terminate/abort），三次复现 100%。位置在
+   `Engine::Impl::~Impl()` 的 `core.emplace<std::monostate>()`（模型实例析构链）；
+   `~Impl` 声明 `noexcept`，所以是析构链上的 terminate。它不影响 token 与耗时，
+   但**会让 ncu 多 pass 采集整体作废**（ncu 见非零退出码就丢弃报告），
+   dump 在 `%LOCALAPPDATA%\CrashDumps`（最早一份 22:46，早于今天的提交）。
+2. 该崩溃存在时，`--section` 类多次 replay 的 ncu 采集不可用；本次所有结论都改由单 pass 指标
+   与 nsys 取得。
