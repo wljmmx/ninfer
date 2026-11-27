@@ -106,7 +106,13 @@ struct ExpertCache::Impl {
     // One upload turn carries several experts: the file read is serialised per image anyway, but
     // each image would otherwise pay its own cudaStreamSynchronize (~2.5 ms of WDDM submission on
     // sm_89). The staging buffer therefore holds one slot image per batch position.
-    static constexpr std::size_t kUploadBatch = 4;
+    //
+    // port (sm_89): sixteen, not four. A prefill layer of a 242-token chunk needs 487 entries
+    // (measured staged=486.9), which at four a turn is 123 turns a layer - 5,904 turns a chunk, each
+    // one a 4-image submission whose fixed cost the layer pays. Sixteen turns it into thirty and
+    // still leaves the staging ring (32 slots) two turns of slack, so a slot is never reused by a
+    // copy that has not landed. Decode stages ~1.2 entries a layer and is unaffected.
+    static constexpr std::size_t kUploadBatch = 16;
     // port (sm_89): the staging slots are a ring, not a per-turn scratch pad. A staged image may not
     // be overwritten until its copy has landed, and the old shape enforced that with one
     // cudaStreamSynchronize per turn - forty of them a decode token, ~0.2-0.3 ms each on this driver.
