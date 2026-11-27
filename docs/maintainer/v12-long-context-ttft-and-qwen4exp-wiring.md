@@ -2442,6 +2442,30 @@ prefill 的 24 s 在别处。上一段把它当根因是错的，这里作废。
 ② **减少要搬的字节**（更多驻留：pool 15 GB / tier 9 GB 对 48 层 × 512 × 2.13 MB ≈ 52 GB 的需求）。
 判据：242-token prefill 从 24 s 明显下降，且金标准 token 不变。
 
+### 填充/上传两条腿的首次实测（242-token prefill）
+
+给 `ExpertStageStats` 加了 `read_bytes`（在 `load()` 里按 entry 的 image 计入），并在 `[wait]` 旁打印 `[fill]`：
+
+```
+[wait] 98.627ms/layer rounds=123.1 staged=486.9 bytes=252.22MiB/layer
+[fill] read=58.66MiB/layer fill_ms=18.18 rate=3.38GB/s
+[wait] 19.249ms/layer rounds=24.5  staged=92.8  bytes=55.20MiB/layer
+[fill] read=11.08MiB/layer fill_ms=3.47  rate=3.35GB/s
+```
+
+读出来的事实：
+
+| 腿 | 每层 | 折算速率 |
+|---|---|---|
+| artifact → tier（fill） | 58.7 MiB，18.2 ms | **3.35–3.38 GB/s** |
+| tier → GPU（upload） | 252 MiB，98.6 ms，**123 轮** | ≈2.5 GB/s |
+| 两条腿合计 | ≈117 ms/层 ⇒ **5.6 s/chunk** | — |
+
+**还有 ~16 s 没归属**：chunk 墙钟约 22 s，两条腿只解释 5.6 s，kernel 只占 36.8 ms。
+可疑点已经很具体：`staged=487/层` 而 `kUploadBatch=4` ⇒ **每层 123 轮**、每轮一次 4 条的小 DMA
+（0.8 ms/轮，正好是 3.4 MB ÷ 4 GB/s）。这条“轮次”结构既解释了 wait 的时间，也很可能是那 16 s 里
+host 侧每轮固定开销的来源（每轮 5,904 次循环只搬 3.4 MB）。
+
 ### 更正：`[prepare]` 从来不是 PCIe 判据
 
 `prepare()` 只做两件 host 侧的事——把有槽位的 key 收进 `required`、数一下 `ready` 的命中；

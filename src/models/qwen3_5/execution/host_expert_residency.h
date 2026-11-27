@@ -1638,6 +1638,10 @@ private:
         commit(slot);
         auto* destination = base + std::uint64_t{slot} * slot_bytes_;
         const auto& entry = files_[bank].experts[expert];
+        // port (sm_89): how many bytes the artifact->tier leg actually moves. `read_seconds` beside it
+        // is the same leg's time, so the two together give the rate the prefill phase is bound by -
+        // measured there as 0.1% GPU against a 24-36 s wall, which only a byte count can settle.
+        ninfer::core::expert_stage_stats().read_bytes += entry.image_bytes;
         if (std::getenv("NINFER_HOST_DEBUG") && expert < 2) {
             std::fprintf(stderr, "[host-chunk] bank=%u expert=%u n=%zu", bank, expert,
                          entry.chunks.size());

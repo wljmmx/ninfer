@@ -1853,6 +1853,8 @@ void ExpertCache::wait_for_progress(cudaStream_t stream) {
         static std::uint64_t rounds_seen = 0;
         static std::uint64_t staged_seen = 0;
         static std::uint64_t bytes_seen  = 0;
+        static std::uint64_t read_before = 0;
+        static double read_s_before      = 0.0;
         bytes_seen += ninfer::core::expert_stage_stats().upload_bytes - bytes_before;
         ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin)
                   .count();
@@ -1863,6 +1865,21 @@ void ExpertCache::wait_for_progress(cudaStream_t stream) {
                          ms / 40.0, static_cast<double>(rounds_seen) / 40.0,
                          static_cast<double>(staged_seen) / 40.0,
                          static_cast<double>(bytes_seen) / (40.0 * 1048576.0));
+            // The fill leg, same window: what the artifact read moved and how fast, so "prefill is
+            // host-bound" becomes two numbers - MiB a layer and GB/s.
+            {
+                auto& s        = ninfer::core::expert_stage_stats();
+                const auto db  = s.read_bytes - read_before;
+                const auto ds  = s.read_seconds - read_s_before;
+                read_before    = s.read_bytes;
+                read_s_before  = s.read_seconds;
+                std::fprintf(stderr,
+                             "[fill] read=%.2fMiB/layer fill_ms=%.2f rate=%.2fGB/s\n",
+                             static_cast<double>(db) / (40.0 * 1048576.0),
+                             ds * 1000.0 / 40.0,
+                             ds > 0.0 ? static_cast<double>(db) / ds / 1e9 : 0.0);
+                std::fflush(stderr);
+            }
             bytes_seen = 0;
             std::fflush(stderr);
             ms          = 0.0;

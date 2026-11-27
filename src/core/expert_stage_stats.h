@@ -35,6 +35,10 @@ struct ExpertStageStats {
     // (a) The Host tier's fill: the artifact read (a page-cache memcpy or a buffered read), on the
     // layer's thread and under the tier's lock. Zero while a run serves everything from the pool.
     double read_seconds = 0.0;
+    // Bytes that same leg moved. With read_seconds this is the rate the prefill phase is bound by:
+    // its GPU time measured 36.8 ms against a 24-36 s wall, so the only number that can say whether
+    // the fill is thrashed (too many bytes) or slow (too few GB/s) is bytes over time.
+    std::uint64_t read_bytes = 0;
     // (b) Host -> Device: the upload turn's bookkeeping plus the drain the layer blocks on. Covers
     // the copy AND everything progress() does to submit it - those are one wait to the layer.
     double copy_seconds = 0.0;
