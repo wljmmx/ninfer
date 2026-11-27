@@ -2310,6 +2310,41 @@ grid 变成 1280 / 640；prefill 仍用老 tile（128 行/CTA）。**每个 warp
 要动的话正确做法是**把 head 的那个形状加进这张表**（而不是新写内核），并且必须先过"金标准逐位"这一关
 （它跨 K 拆分，累加顺序与现行大 tile 不同）。等把参考件的 98% 非 kernel 时间先归属清楚，再决定值不值。
 
+### A 方案执行结果：参考件并不是"98% 不在 kernel 里"，是窗口只截了一角
+
+第一步先修**测量本身**：`[stage] round` 原来每 40 轮才打一次，而参考件在第 36 个 id 上就命中 stop token
+⇒ 一行都没打出来过。改成每 8 轮（同一套算术、同一句话，只是窗口变短），两个精度就都能看到。
+这不是为参考件开分支——`decode.cpp` 是两者共用的那段。
+
+参考件（`--max-new 160`，实际 36 个 id，`NINFER_STAGE_TIMING=1`）：
+
+```
+[stage] round: host_submit=138.3 ms gpu_span=139.1 ms wait=0.9 ms (token 139.2 ms)
+[stage] round: host_submit=129.8 ms gpu_span=130.5 ms wait=0.7 ms (token 130.6 ms)
+[stage] round: host_submit=116.0 ms gpu_span=116.4 ms wait=0.6 ms (token 116.5 ms)
+```
+
+`gpu_span ≈ token ≈ 130 ms`、`wait < 1 ms` ⇒ host 一直在提交，没有"等"。
+但同一段里 `dmon -s u` 的 `sm` 只有 **17–67%（均值约 40%）**、`mem` 1–7% ——
+**流里有大量空隙**，GPU 真正在算的时间不到一半。
+
+再把它整段的 kernel 清单拉出来（`ncu --launch-count 6000`，5,089 个 launch、45 s）：
+
+| 量 | 值 |
+|---|---|
+| launch 总数 | 4,993（111 种 kernel） |
+| **kernel 时间合计** | **60.2 ms** |
+| 最重的一族 | `q5_rowsplit_gemm_mma` 96×79 µs + 96×59 µs + 36×62 µs（≈15.5 ms） |
+| 其次 | `q5_a16_simt` 97×41 µs、194×14 µs、192×12 µs；`q5_rowsplit_gemm_simt` 192×14 µs 等 |
+| 其他 | `q4_a16_sliced_k_mma` 60×31 µs |
+
+所以修正结论：**参考件的 decode 就是被原生 q5 这一族 kernel 顶住的**（一轮里同一形状被调用近百次，
+每次又是 40 块 / Waves 0.16 的小网格），而且流里还有一半时间是空隙。
+这和老结论"98% 不在 kernel 里"相反——那是窗口只截到 400 个 launch 造成的。
+
+**和"两个精度一套逻辑"的关系**：参考件与 iq3_xxs 都走 `select_q5_launch` ⇒ 修 q5 的分发对两边是同一次改动，
+不需要也不应该给参考件单开分支。它在我这边的 LM head 只占 0.3%，但在参考件里是第一位 —— 同一处修，两边都吃到。
+
 ### 更正：`[prepare]` 从来不是 PCIe 判据
 
 `prepare()` 只做两件 host 侧的事——把有槽位的 key 收进 `required`、数一下 `ready` 的命中；

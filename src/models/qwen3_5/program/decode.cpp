@@ -453,12 +453,18 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             sum_submit += submit_ms;
             sum_gpu += gpu_ms;
             sum_wait += wait_ms;
-            if (++rounds % 40 == 0) {
+            // port (sm_89): eight rounds, not forty. A short generation never reached a 40-round
+            // window, so the reference container (which stops on its own token at 36 ids) printed
+            // nothing at all and its round look like a missing feature rather than a silent window.
+            // Same arithmetic, same words - only the window is small enough to see one request.
+            constexpr std::uint64_t kStageWindow = 8;
+            if (++rounds % kStageWindow == 0) {
                 std::fprintf(stderr,
                              "[stage] round: host_submit=%.1f ms gpu_span=%.1f ms wait=%.1f ms "
                              "(token %.1f ms)\n",
-                             sum_submit / 40.0, sum_gpu / 40.0, sum_wait / 40.0,
-                             (sum_submit + sum_wait) / 40.0);
+                             sum_submit / kStageWindow, sum_gpu / kStageWindow,
+                             sum_wait / kStageWindow,
+                             (sum_submit + sum_wait) / kStageWindow);
                 std::fflush(stderr);
                 sum_submit = sum_gpu = sum_wait = 0.0;
             }
