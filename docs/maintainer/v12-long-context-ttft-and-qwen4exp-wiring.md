@@ -2345,6 +2345,32 @@ grid 变成 1280 / 640；prefill 仍用老 tile（128 行/CTA）。**每个 warp
 **和"两个精度一套逻辑"的关系**：参考件与 iq3_xxs 都走 `select_q5_launch` ⇒ 修 q5 的分发对两边是同一次改动，
 不需要也不应该给参考件单开分支。它在我这边的 LM head 只占 0.3%，但在参考件里是第一位 —— 同一处修，两边都吃到。
 
+### 备选方案做了，**实测是负的，已回退**
+
+按"备选（同序累加、只把行 tile 改小）"实现：给 `q5_rowsplit_gemm_mma.cu` 的三个列宽各加一个
+16 行 tile 的 schedule（`BlockRows=16, WarpRows=16`，其余列宽/K/流水/cache 全部不动），
+`cols <= 8` 时选它 —— K 的累加顺序不变，理论上逐位一致，块数 ×4（40 → 160）。
+
+| 配置 | prefill | decode | 金标准 |
+|---|---|---|---|
+| 基准（64 行 tile） | 7.7 tok/s | **20.9 tok/s** | MATCH |
+| 16 行 tile | **3.4 tok/s** | **11.4 tok/s** | MATCH |
+| 回退后复测 | 7.7 | 20.9 | MATCH |
+
+**结论：块多不等于快。** 16 行 tile 每个 CTA 只剩 2 个 warp、cp.async 流水只有 2 级，
+单 CTA 效率掉得比块数涨得多（≈2 倍劣化）。正确性没问题（逐位一致），纯粹是性能负结果，已 `git checkout` 回退。
+
+### 这个负结果顺带暴露了一件更重要的事：prefill 很可能是逐 token 跑的
+
+只改了"`cols <= 8` 才用新 tile"这一处，**prefill 也跟着掉了 2.3 倍**（7.9 → 3.4）。
+这只可能意味着：prefill 阶段这些 q5 GEMM 实际拿到的列数就是 **≤8**，也就是
+**prompt 的 55 个 token 不是一次 55 列的前向，而是逐 token 的前向**（每个 1 列）。
+这正好解释为什么 prefill 只有 7.9 tok/s（≈126 ms/token，比 decode 的 48 ms 还慢）。
+
+下一步先确认这一点（统计 prefill 阶段每个 q5 调用的列数/次数），
+如果属实，**把 prefill 真正按 chunk 批起来**是比任何 tile 调参都大的一块：
+判据是 prefill 从 ~7.9 tok/s 抬到与 decode 同量级以上，且 24 token 金标准不变。
+
 ### 更正：`[prepare]` 从来不是 PCIe 判据
 
 `prepare()` 只做两件 host 侧的事——把有槽位的 key 收进 `required`、数一下 `ready` 的命中；
