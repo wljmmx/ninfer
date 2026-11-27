@@ -2760,6 +2760,28 @@ kernel 约 0.8 ms/层 —— 仍有 ~70 ms 在 FFN 内部、且是宿主时间�
 下一步（GPU 侧，按"不劣化就保留"）：`ggml_linear_kernel` 的 warp 形状 —— 先看 `kWarpsPerBlock` 与 grid
 （当前 `grid = (n + kWarpsPerBlock-1)/kWarpsPerBlock`），再决定是"每行多 warp 分 K"还是"加行并行"。
 
+### `ggml_linear_kernel` 的几何：它不是带宽问题，是"每次太小"
+
+读代码：`kWarpsPerBlock = 4`，`grid = ceil(n/4)`，一个 warp 一行，lane 在 32-value 组上跨步；
+q4_K 的 `groups_per_block = 8`（一个 144 B super-block 供 8 个组），所以一个 warp 一次迭代读 **576 B**。
+
+对 n=2560、k=2560 的投影：一个 warp 只有 **2–3 次迭代**，整核只搬 ~3.7 MB ⇒ 62 µs。
+3.7 MB / 62 µs = 60 GB/s，但**这正是"小核来不及升速"的典型形状**（迭代太少、块也不多），
+而不是"带宽打不满"。同一窗口 1,500 个 launch 只覆盖 ≈2.4 个 token ⇒ **每 token ≈ 625 次发射**、
+平均每次 ~17 µs（合计 10.7 ms/token）。
+
+**所以 decode 的 GPU 侧真正的问题是发射数，不是任何一个核的形状**：
+625 次/ token，即使每次只要 3–5 µs 的固定开销，也是 2–3 ms；而每个核都小到无法升速。
+
+已经知道唯一能同时解决"次数"和"小核"的机制是 **CUDA graph**，而它现在被
+`[graph] skipped: layer needs host fetch (… the split path's stream sync is illegal inside a capture)`
+挡住 —— 也就是每层那次 `fetch_host_routed` 的同步。这与"主机提交 45 ms"是同一个根。
+
+所以 GPU 侧真正的下一步不是继续调单个 kernel，而是：
+**把 decode 的每层同步去掉（路由回读改为异步/延迟一拍），让整步可以 capture**。
+判据：`[graph] ordinary decode captures whole layers` 出现；每 token 发射数从 ~625 掉到个位数；
+token 逐位不变。
+
 ## 按形状/内核的几何分析（sm_89 + CUDA 13.5）
 
 硬件事实（本机）：128 SM / 24 GB / HBM ≈ 1 TB/s / L2 72 MB / smem 48 KB 静态、100 KB opt-in /
