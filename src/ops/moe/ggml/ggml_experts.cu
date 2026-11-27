@@ -13,6 +13,7 @@
 #include "ops/moe/ggml/ggml_experts.h"
 
 #include "core/device.h"
+#include "ops/common/host/kernel_census.h"
 #include "core/ggml_types.h"
 #include "ops/linear/ggml/ggml_gemv.cuh"
 
@@ -400,12 +401,14 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
     const int warps_per_block = rows / 32;
     const int tile = tokens <= 8 ? warps_per_block : rows;
     const dim3 gate_grid((intermediate + tile - 1) / tile, tokens * top_k);
+    kernel_census_note("ggml::routed_swiglu_gate_up", tokens, gate_grid.x * gate_grid.y);
     routed_swiglu_gate_up_kernel<<<gate_grid, rows, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data), hidden, intermediate, banks,
         static_cast<const std::int32_t*>(ids.data), top_k, experts, subset.kind, mask_ptr,
         products, tile);
     CUDA_CHECK(cudaGetLastError());
     const dim3 down_grid((hidden + tile - 1) / tile, tokens);
+    kernel_census_note("ggml::routed_swiglu_down", tokens, down_grid.x * down_grid.y);
     routed_swiglu_down_kernel<<<down_grid, rows, 0, stream>>>(
         products, hidden, intermediate, banks, static_cast<const std::int32_t*>(ids.data),
         static_cast<const float*>(coefficients.data), top_k, experts, subset.kind, mask_ptr, mode,

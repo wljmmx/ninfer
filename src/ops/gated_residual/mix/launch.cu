@@ -1,4 +1,5 @@
 #include "ops/gated_residual/mix/launch.h"
+#include "ops/common/host/kernel_census.h"
 #include "ops/gated_residual/mix/kernel/output.cuh"
 #include "ops/gated_residual/mix/kernel/up_mma_mix.cuh"
 // port (sm_89): the TMA Up path is compiled only for Blackwell targets. The sm_89 plan
@@ -105,6 +106,7 @@ void folded_up(Operands o, Scratch scratch, cudaStream_t stream) {
     const int bytes       = bf16_prepare_shared<S::kSharedBytes, kernel>();
     for_each_token_slice(o.columns, Tokens, [&](int offset, int count) {
         const unsigned blocks = (kWidth / Features) * div_up(count, Tokens);
+        kernel_census_note("mix::up_mma_mix", count, blocks);
         kernel<<<blocks, S::kThreads, bytes, stream>>>(
             o, static_cast<const __nv_bfloat16*>(scratch.activation), offset);
         CUDA_CHECK(cudaGetLastError());

@@ -1,4 +1,5 @@
 #include "core/device.h"
+#include "ops/common/host/kernel_census.h"
 #include "ops/common/numeric/math.h"
 #include "ops/common/host/launch.h"
 #include "ops/linear/q5/q5_launch.h"
@@ -39,6 +40,7 @@ void launch_kernel(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t s
     // Column-tile-major CTA order; see q5_rowsplit_gemm_mma.cuh.
     const dim3 grid(static_cast<unsigned>(div_up(cols, Schedule::kBlockCols)),
                     static_cast<unsigned>(div_up(rows, Schedule::kBlockRows)), 1u);
+    kernel_census_note("q5_rowsplit_gemm_mma", cols, grid.x * grid.y);
 
     q5_rowsplit_gemm_mma_kernel<Schedule, Full, Epilogue><<<grid, Schedule::kThreads, 0, stream>>>(
         xp, codes, high, scales, residual, outp, rows, k, cols, padded_k);

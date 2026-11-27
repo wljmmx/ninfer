@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/common/numeric/math.h"
+#include "ops/common/host/kernel_census.h"
 #include "ops/common/host/launch.h"
 #include "ops/linear/bf16/bf16_operands.h"
 #include "ops/linear/bf16/bf16_a16_gemv.cuh"
@@ -83,6 +84,7 @@ void launch_bf16_mma_partitions(const Bf16A16Operands& p, Output output, Epilogu
         if (blocks > 2147483647LL)
             throw std::invalid_argument("BF16 MMA grid exceeds CUDA grid.x capacity");
         const dim3 grid(static_cast<unsigned>(blocks), 1, Splits);
+        kernel_census_note("bf16_a16_mma", count, static_cast<unsigned>(blocks * Splits));
         const auto launch = [&]<bool Full>() {
             constexpr auto kernel = bf16_a16_mma_kernel<Schedule, Full, Output, Epilogue, Splits>;
             const int bytes =
