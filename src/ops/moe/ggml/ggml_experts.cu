@@ -246,19 +246,21 @@ __global__ void routed_swiglu_kernel(const __nv_bfloat16* x, int hidden, int int
 __global__ void routed_swiglu_gate_up_kernel(const __nv_bfloat16* x, int hidden, int intermediate,
                                              ExpertBanks banks, const std::int32_t* ids,
                                              int top_k, int experts, ExpertSubsetKind subset_kind,
-                                             const std::int32_t* mask, __nv_bfloat16* products) {
+                                             const std::int32_t* mask, __nv_bfloat16* products,
+                                             int tile) {
     const int route = blockIdx.y;
     const int token = route / top_k;
     const int expert = ids[route];
     const int lane  = threadIdx.x & 31;
     const int warp  = threadIdx.x >> 5;
     const int warps = blockDim.x >> 5;
-    const int begin = blockIdx.x * blockDim.x;
-    const int end   = min(begin + int(blockDim.x), intermediate);
+    const int begin = blockIdx.x * tile;
+    const int end   = min(begin + tile, intermediate);
     __nv_bfloat16* dst = products + std::size_t(route) * std::size_t(intermediate);
     const bool valid =
         expert >= 0 && expert < experts && participates(subset_kind, mask, expert);
     const __nv_bfloat16* xt = x + std::size_t(token) * std::size_t(hidden);
+    const __nv_bfloat16* xs = xt;
     int64_t gate_row        = 0;
     int64_t up_row          = 0;
     const std::uint8_t* g   = valid ? expert_base(banks.gate, expert, gate_row) : nullptr;
@@ -267,9 +269,9 @@ __global__ void routed_swiglu_gate_up_kernel(const __nv_bfloat16* x, int hidden,
         float gv = 0.0f;
         float uv = 0.0f;
         if (valid) {
-            gv = warp_row_dot(banks.gate.type, g + std::size_t(i) * std::size_t(gate_row), xt,
+            gv = warp_row_dot(banks.gate.type, g + std::size_t(i) * std::size_t(gate_row), xs,
                               hidden, banks.gate.groups_per_block, banks.gate.type_bytes);
-            uv = warp_row_dot(banks.up.type, u + std::size_t(i) * std::size_t(up_row), xt, hidden,
+            uv = warp_row_dot(banks.up.type, u + std::size_t(i) * std::size_t(up_row), xs, hidden,
                               banks.up.groups_per_block, banks.up.type_bytes);
         }
         if (lane == 0) {
@@ -283,13 +285,13 @@ __global__ void routed_swiglu_down_kernel(const __nv_bfloat16* products, int hid
                                           const std::int32_t* ids, const float* coefficients,
                                           int top_k, int experts, ExpertSubsetKind subset_kind,
                                           const std::int32_t* mask, MoeEpilogue mode, void* out_any,
-                                          int out_fp32) {
+                                          int out_fp32, int tile) {
     const int token = blockIdx.y;
     const int lane  = threadIdx.x & 31;
     const int warp  = threadIdx.x >> 5;
     const int warps = blockDim.x >> 5;
-    const int begin = blockIdx.x * blockDim.x;
-    const int end   = min(begin + int(blockDim.x), hidden);
+    const int begin = blockIdx.x * tile;
+    const int end   = min(begin + tile, hidden);
     for (int d = begin + warp; d < end; d += warps) {
         float acc = 0.0f;
         for (int slot = 0; slot < top_k; ++slot) {
@@ -388,17 +390,26 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
     const int rows = 128;
     const auto* mask_ptr =
         subset.mask.data != nullptr ? static_cast<const std::int32_t*>(subset.mask.data) : nullptr;
-    const dim3 gate_grid((intermediate + rows - 1) / rows, tokens * top_k);
+    // port (sm_89): how many rows one CTA covers. At a prefill's width the old tile (one row per
+    // thread of the block) is right - the CTA's 128 threads cover 128 outputs and each warp walks
+    // 32 of them, which keeps the block's work long enough to hide its own latency. A decode step is
+    // the opposite problem: 10 routes and one token give the grid almost no CTAs to fill 128 SMs
+    // (measured: down 20 CTAs, 407 us for 12.8 MB = 31 GB/s, 3% of the card). One row per *warp*
+    // multiplies the CTAs by the warps in the block (gate/up 40 -> 1280, down 20 -> 640) and each
+    // warp's dot order is untouched, so the arithmetic is bit for bit the fused kernel's.
+    const int warps_per_block = rows / 32;
+    const int tile = tokens <= 8 ? warps_per_block : rows;
+    const dim3 gate_grid((intermediate + tile - 1) / tile, tokens * top_k);
     routed_swiglu_gate_up_kernel<<<gate_grid, rows, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data), hidden, intermediate, banks,
         static_cast<const std::int32_t*>(ids.data), top_k, experts, subset.kind, mask_ptr,
-        products);
+        products, tile);
     CUDA_CHECK(cudaGetLastError());
-    const dim3 down_grid((hidden + rows - 1) / rows, tokens);
+    const dim3 down_grid((hidden + tile - 1) / tile, tokens);
     routed_swiglu_down_kernel<<<down_grid, rows, 0, stream>>>(
         products, hidden, intermediate, banks, static_cast<const std::int32_t*>(ids.data),
         static_cast<const float*>(coefficients.data), top_k, experts, subset.kind, mask_ptr, mode,
-        out.data, out.dtype == DType::FP32 ? 1 : 0);
+        out.data, out.dtype == DType::FP32 ? 1 : 0, tile);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -2264,6 +2264,30 @@ sm 忙的是这些低效 kernel 自身，不是等数据。
 （每层每 run 只有 10 个专家、1 列）。判据：`down`/`gate_up` 的单次耗时往带宽下限靠
 （12.8 MB 若能到 300 GB/s 就是 43 µs），token 速度随之上升；正确性仍以金标准 token 为准。
 
+### 做了：decode 时一个 warp 一行输出（tile 改动）
+
+`ggml_experts.cu` 原来 tiles 是"一个 CTA = blockDim 行"（128 线程 4 warp ⇒ 每个 warp 串行 32 行）。
+decode 只有 10 条路由、1 列，于是 grid 只有 40（gate/up）和 20（down）个 CTA —— 128 个 SM 只用了 1/6。
+现在加了一个 `tile` 参数：`tokens <= 8` 时 **一个 warp 一行**（CTA 只覆盖 4 行），
+grid 变成 1280 / 640；prefill 仍用老 tile（128 行/CTA）。**每个 warp 的 dot 累加顺序完全没变**，
+所以算术逐位不变。
+
+| 量 | 改前 | 改后 |
+|---|---|---|
+| `routed_swiglu_down_kernel` | 407 µs（12.8 MB ⇒ 31 GB/s） | **70 µs（⇒183 GB/s）** |
+| `routed_swiglu_gate_up_kernel` | 248 µs | **116 µs** |
+| **decode（160 token，长段）** | **13.1 / 13.2 tok/s** | **20.0 / 20.5 / 20.6 tok/s** |
+| prefill | 8.0 tok/s | 7.9 tok/s（未动，符合预期） |
+| 金标准 token | — | 24 token 逐位一致（160 token 的续写也与之前一致） |
+
+**试过又回退的**：把激活行 `x`（25.6 KiB）先 stage 到 shared memory 再让 4 个 warp 复用。
+动机是算出来 gate/up 每次要重读 131 MB 激活，但实测 **20.6 tok/s，与不 stage 相同** ——
+那 25.6 KiB 本来就在 L2 里，激活侧不是瓶颈。已经回退，不留没用的复杂度。
+
+**仍然未闭合**：ncu 在这个窗口里的 invocation 计数内部不自洽（`router_mma` 27 次但 `gate_up` 只有 5 次），
+所以"每层到底几个 kernel、各占多少"还没法从汇总里闭合。目前可信的是两件事：
+单次 MoE kernel 的耗时（直接测出来的）和端到端 decode（A/B 三轮）。
+
 ### 更正：`[prepare]` 从来不是 PCIe 判据
 
 `prepare()` 只做两件 host 侧的事——把有槽位的 key 收进 `required`、数一下 `ready` 的命中；
