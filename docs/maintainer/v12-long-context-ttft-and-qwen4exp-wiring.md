@@ -2991,3 +2991,58 @@ bf16_a16_gemv 51×8.3=0.42）。端到端 decode 仍在 17–22 tok/s 之间抖�
 
 结论：这个核现在约 **8 条指令/值**、issue 占用 76%、权重读 474 GB/s（12.5 MB / 26.4 µs），
 **无损路线到顶了**。要到 ≤18 µs 只剩"激活量化成 int8 后走 DP4A"一条路（有损，会破 PPL 逐位门禁）。
+
+## 2026-11-28 ② 退出崩溃根因、int8 激活的精度代价、以及 213 次发射的构成
+
+### 退出崩溃已修：是 `CopyPool` 的线程
+
+`exit=0xC0000409` 的真因不是 CUDA，是 `src/core/expert_cache.cpp` 的 `CopyPool`：
+它起最多 8 个 worker，`worker()` 是 `while(true)`，**类里既没有析构函数也没有停止标志**。
+池是 function-local static，进程退出时 `std::vector<std::thread>` 析构遇到 joinable 线程，
+C++ 直接 `std::terminate()` —— 这正是"无活跃异常"的 terminate（用 `NINFER_TERMINATE_REPORT`
+打出来的原文是 `[terminate] no active exception`）。
+
+修法：加 `stopping_`、析构里置位并 notify 后 join、`run()` 的屏障也在 stop 时退出。
+结果：**`RC=0`**，ncu 多 pass（`--section`）恢复可用，`ninfer-perplexity` 首次能跑这个容器。
+它顺带解释了 perplexity 的 `0xC0000005`：启动重试会析构第一个引擎实例，崩溃把真实错误盖掉了。
+
+### int8 激活的精度代价（可复现实验）
+
+`ggml_gemv.cuh` 里加了 `kActQ8Sim`（默认 `false`，只在做精度评估时置 `true`）：
+把每组 32 个激活按组内最大值量化到 int8 再反量化回来，**算术不动、只动算子**，
+即 DP4A 会消费的那个算子。
+
+同一语料、同一命令（`q4exp_corpus_small.txt`，1163 token，context 256 / stride 128 / fp8 KV）：
+
+| 版本 | PPL | mean NLL | 相对 PPL |
+|---|---|---|---|
+| 精确（bf16 激活） | **302.402** | 5.7119 | — |
+| int8 激活（模拟） | **303.127** | 5.7143 | **+0.24%** |
+
+- 相对 PPL **+0.24%**，绝对只是 **+0.0024 nats**；金标准 24 token 仍**逐位一致**。
+- 这是**上界**：模拟里还多了一次 bf16 回写舍入，真实 DP4A 是 int32 精确累加、每组只乘一次 scale。
+- 该容器 PPL 绝对值偏高（302），换到正常量级模型上，同样的 +0.0024 nats 约相当于 +0.03%。
+
+### 213 次发射的构成（nsys，按 grid 统计）
+
+30 层 × 每层 7 次 = 210/token，形状只有 5 种：
+
+| 行数（=grid.x×4） | 每 token 次数 |
+|---|---|
+| 6144 | 30（每层 1 次，成对出现） |
+| 640 | 30（成对出现） |
+| 2048 | 30（成对出现） |
+| 2560 | 30 |
+| 512 | 若干（部分层） |
+
+每层序列：`2048, 2048, 6144, 6144, 640, 640, 2560`（或 `6144, 512, 6144, 512, 2560, 640, 640`）。
+**没有重复发射**——就是一个权重矩阵一次 GEMV。可优化的是"同一份激活、成对的矩阵被拆成两次"，
+以及"每层 7 次小核"：合并成每层 1 次（同一 grid 内用一张小描述符表遍历 7 个矩阵）不需要改量化
+格式、也不改任何一行的点积顺序，预计 210 → 30 次，1.69 ms/token → ~1.2 ms/token。
+
+### 当前模块状态（nsys median，退出修复后整轮完整采集）
+
+`ggml::linear` 7.1、`routed_swiglu_down` 17.4、`routed_swiglu_gate_up` **25.7**、
+`up_mma_mix<16,16>` 9.2、`bf16_a16_gemv` 8.3、`select_routes` 9.1、`q5_rowsplit_gemm_simt` 14.2。
+`gate_up` 现在 Compute (SM) 42–50%、Memory 37–46%（ncu Section，多 pass 已可用），
+两侧各占一半 —— 这正是不改数值很难再快的形状，也是 int8 唯一能继续压的地方。
