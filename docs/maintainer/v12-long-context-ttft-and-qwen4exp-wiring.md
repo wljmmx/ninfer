@@ -2510,6 +2510,23 @@ batch=16 保留（组件级实测改善、decode 不变），若后续发现无�
 **剩下 ~70 ms/层仍无归属**，这是 prefill 唯一剩下的问题；下一步要么给它接一个 host 采样器
 （CUPTI activity 或按函数分段计时），要么按段二分（关 PLE、关 hc、关 fill 各跑一次看层墙钟掉多少）。
 
+### 层内分段：**FFN 吃掉全部，mixer 只有 0.2 ms**
+
+给层循环加了 mixer/ffn 两个段计时（`[layer] … (mixer X + ffn Y)`），并做了两次二分：
+
+| 配置 | 层墙钟 | mixer | **ffn** | prefill |
+|---|---|---|---|---|
+| 基准 | 68–106 ms | 0.19–0.21 ms | **68–106 ms** | 7.9 tok/s |
+| `NINFER_PLE_OFF=1` | 92–109 ms | — | — | 7.4 tok/s（**PLE 不是**） |
+| `NINFER_SKIP_HOST_FILL=1` | 216 ms | — | — | 4.0 tok/s（**关填充更慢** ⇒ 填充不是那 70 ms） |
+
+结论：**prefill 的 90 ms/层 = FFN**（attention/GDN 只有 0.2 ms）。FFN 里已量到的是 fill 1.6 + wait 15.7 ms，
+kernel 约 0.8 ms/层 —— 仍有 ~70 ms 在 FFN 内部、且是宿主时间。
+
+下一个仪表点因此很明确：**在 `ffn.cpp` 的 split 路径里按段计时**
+（`ensure_split` 的集合构建 / `publish_split_run` / 三组稠密投影的发射 / epilogue），
+一次就能把这 70 ms 指到具体那一段，而不是继续二分猜测。
+
 ## 按形状/内核的几何分析（sm_89 + CUDA 13.5）
 
 硬件事实（本机）：128 SM / 24 GB / HBM ≈ 1 TB/s / L2 72 MB / smem 48 KB 静态、100 KB opt-in /

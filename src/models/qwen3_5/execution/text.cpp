@@ -2691,6 +2691,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
         // is host time that no other counter owns, so it gets one here, next to the loop it belongs
         // to and shared by both precisions.
         const auto layer_begin = std::chrono::steady_clock::now();
+        auto mixer_done        = layer_begin;
         const auto& block = parameters_.text.layers[layer];
         // The config owns the dispatch: an indexed layer is a full-attention mixer whose softmax
         // runs over the indexer's selected KV blocks (see `qsa_mix`).
@@ -2832,6 +2833,10 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                     std::fflush(stderr);
                 }
             }
+            // port (sm_89): the layer's three parts, sampled the same way as its wall. 90 ms a layer
+            // against 0.8 ms of kernels leaves nothing to guess from: the mixers and the FFN have to
+            // be told apart before any of it can be attributed to a mechanism.
+            mixer_done = std::chrono::steady_clock::now();
             {
                 nvtx::ScopedRange range(prefill ? nvtx::Name::PrefillPostMixer
                                                 : nvtx::Name::VerifyPostMixer,
@@ -2914,16 +2919,23 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
         // See the note at the top of the loop: one wall per layer, and the columns it ran at, so a
         // prefill chunk and a decode step can be told apart without guessing from the average.
         if (std::getenv("NINFER_STAGE_TIMING") != nullptr) {
-            static double sum_ms = 0.0;
+            static double sum_ms = 0.0, sum_mixer = 0.0, sum_ffn = 0.0;
             static std::uint64_t ran = 0;
-            sum_ms += std::chrono::duration<double, std::milli>(
-                          std::chrono::steady_clock::now() - layer_begin)
-                          .count();
+            const auto layer_end = std::chrono::steady_clock::now();
+            const double mixer_ms =
+                std::chrono::duration<double, std::milli>(mixer_done - layer_begin).count();
+            const double ffn_ms =
+                std::chrono::duration<double, std::milli>(layer_end - mixer_done).count();
+            sum_ms += mixer_ms + ffn_ms;
+            sum_mixer += mixer_ms;
+            sum_ffn += ffn_ms;
             if (++ran % 8 == 0) {
-                std::fprintf(stderr, "[layer] %.2f ms/layer columns=%d prefill=%d\n", sum_ms / 8.0,
-                             x.ne[1], prefill ? 1 : 0);
+                std::fprintf(stderr,
+                             "[layer] %.2f ms/layer columns=%d prefill=%d (mixer %.2f + ffn %.2f)\n",
+                             sum_ms / 8.0, x.ne[1], prefill ? 1 : 0, sum_mixer / 8.0,
+                             sum_ffn / 8.0);
                 std::fflush(stderr);
-                sum_ms = 0.0;
+                sum_ms = sum_mixer = sum_ffn = 0.0;
             }
         }
     }
