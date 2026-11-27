@@ -1701,3 +1701,45 @@ wall 不动"。**所以"把回读做便宜"这条路已经被证明无效**，�
 `ninja -C H:\TeleAgentWorks\ninfer-4090-port\ninfer\build-win -k 0 -j 12`（vcvars64 之后）。
 唯一失败目标仍是已知的 `tests/runtime/test_resource_manager.cpp`（桩落后），apps 正常产出。
 
+## 90 tok/s 的物理上限，与 dflash2 投机路径的三个阻塞（2026-11-27）
+
+**先算清上限，否则优化方向会错。** 从日志取的两个硬数：`want=44574MiB` 对应 `73728` 条记录 ⇒ 每条 ≈0.60 MiB；
+每 token 的记录数 = 48 层 × 3 run × top_k 10 = **1440** ⇒ ≈**870 MiB ≈ 912 MB/token**。
+
+| 目标 | 需要的专家带宽 | 判定 |
+|---|---|---|
+| 90 tok/s，一次前向出一个 token | **82 GB/s** | PCIe 25 GB/s 差 3.3×；显存够但要 ~44 GB 全驻留，24 GB 装不下 ⇒ **不可达** |
+| 90 tok/s，投机窗口 T=4 | **20 GB/s** | 落在 PCIe 上限内 ⇒ **可达** |
+
+单 token 路径的天花板：100% 走链路 ≈27 tok/s，当前 ~60% 宿主腿 ≈17 tok/s——**实测 14.9 已经在天花板附近**。
+所以 90 的唯一出路是"一次权重读摊到多个 token"，也就是**验证窗口（投机解码）**；副产物是每 token 的
+PCIe 字节被 T 除，正好把 60% 宿主腿的问题降到可接受区间。
+
+对照上游：`native_expert_grouped` 的 group = 一个专家的 blob、entries = 窗口里选中它的行；
+`docs/EXPERTDEC.md` 实测 RTX 2080 Ti / IQ3_S gate-up **5.20 µs/专家、1.26 µs/条目**，T=1→4 的边际只有
+"一个完整专家的 ~60%"；驻留用静态频率表（`h_expert=0.6447`），并明确否决按层分组（`h_layer=0.0456`）。
+
+**本次实测出第一次真正的投机路径报错链（此前一直用 `--spec none` 测性能）：**
+
+1. `error: Qwen3.5 config: draft config: missing model_type`
+   —— 转换器只写了 `{"architectures":["Qwen3_8DFlash2"]}`，而 `config.cpp:271-281` 要求
+   `architectures == "DFlash2DraftModel"` 且 `model_type == "qwen3"`，外加 11 个字段。
+   **已修**：容器目录里 dflash2 的 config 换成参考件的完整 13 键版本（入口 JSON 432 085 → 432 627 B，
+   仍在 4096 对齐的 2 059 B 余量内，payload_start 未变）。头部已备份。
+2. `error: dflash2/layers/0/attention_conv/base_kernel: representation does not match its mathematical value type`
+   —— `bindings.h:39 direct()` 默认要 BF16，转换器却把 10 个 `*_conv_base` 按 **fp32** 存了
+   （参考件是 bf16，20 480 B vs 我们 40 960 B）。
+   **已修**：这 10 个对象**原地重编码**为 bf16（写入只占原区间的一半，偏移不变、目录 JSON 长度不变），
+   10 × 40 960 B 的原值已备份。
+3. `error: dflash2: dflash2/layers/0: native input requires one contiguous parent region`
+   —— `weight_view.cpp:280-296` 要求一个 view 的所有 part 在同一父区域内且首尾相接。目前**未修**。
+   已排除的因素：两边 `uses`（`dflash2/layers/0/*` 的 input 绑定）逐字相同；`base_kernel` /
+   `kernel_projection` 两边都是单对象绑定、没有 parts。所以差异在**对象到父区域的归属/分段**，
+   也就是台账 2026-11-26 记的那条"dflash2 自己的打包约定"仍未闭合。
+
+工件补丁的备份在 `H:\TeleAgentWorks\.temp\kv\`
+（`v4-entry-header-backup.bin`、`df2_backup\*.fp32`）；脚本 `patch_draft_cfg.py`、`reencode_conv_base.py`。
+**转换器（`tools/qwen4exp/convert_gguf_to_ninfer.py:1056`）目前仍是错的**，重转一次会退回这两个缺陷——
+正式修法要把「draft config 从已知工件取」与「`direct()` 参数落 bf16」两条写进转换器。
+
+
