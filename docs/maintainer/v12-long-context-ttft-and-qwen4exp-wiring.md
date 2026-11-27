@@ -2414,6 +2414,34 @@ prefill 的 24 s 在别处。上一段把它当根因是错的，这里作废。
 下一步（prefill 轨）不再猜：用 `ncu` 对**只做 prefill 的一次运行**取 kernel 汇总（`--launch-count` 覆盖整段），
 按耗时排序，再决定改哪个。判据同前：prefill 242 token 明显下降且金标准 token 不变。
 
+### prefill 归因结果：GPU 只占 0.1%，瓶颈在宿主侧的填充
+
+`ncu --launch-count 9000` 跑完整个 242-token prefill（2,370 个 launch 覆盖全部 48 层）：
+
+| kernel | 次数 | 平均 µs | 合计 ms |
+|---|---|---|---|
+| `ggml::routed_swiglu_gate_up` | 48 | 118 | 5.65 |
+| `q5_rowsplit_gemm_mma` | 36 | 145 | 5.22 |
+| `mix::up_mma_mix<16,16>` | 96 + 97 | 42.5 / 10.2 | 4.08 + 0.99 |
+| `ggml::routed_swiglu_down` | 48 | 68 | 3.25 |
+| `bf16_a16_mma` | 96 | 31.6 | 3.03 |
+| `qsa::sparse_gqa_mma` | 12 | 106 | 1.27 |
+| `chunked::chunk_recurrence` | 36 | 32 | 1.14 |
+| `hc::norm` | 96 | 11 | 1.05 |
+| `router_mma` | 48 | 19 | 0.90 |
+| **合计** | **2,370** | — | **36.8 ms** |
+
+**而整个 prefill 墙钟是 24–36 s。kernel 只占 0.1%。**
+
+所以 prefill 的瓶颈是**宿主侧把专家从 artifact 填进 pinned tier** 的那条路（每层最多 512 个去重专家 ×
+3 个 run，tier 只有 9,000 格 = 每 bank 62 格 / 512 专家 ⇒ 每层几乎全量重填），
+不是 GPU、也不是 launch 数。这也解释了 B3 v1 为什么更慢：它改的是 GPU 侧的重复读，而真正的账在宿主侧。
+
+**这条结论把 prefill 的可行杠杆限定为两个**（都不是调 kernel）：
+① 提高 tier→GPU / artifact→tier 的**搬运速率**（读路径、合并度、页缓存命中）；
+② **减少要搬的字节**（更多驻留：pool 15 GB / tier 9 GB 对 48 层 × 512 × 2.13 MB ≈ 52 GB 的需求）。
+判据：242-token prefill 从 24 s 明显下降，且金标准 token 不变。
+
 ### 更正：`[prepare]` 从来不是 PCIe 判据
 
 `prepare()` 只做两件 host 侧的事——把有槽位的 key 收进 `required`、数一下 `ready` 的命中；
