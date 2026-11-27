@@ -2505,6 +2505,39 @@ batch=16 保留（组件级实测改善、decode 不变），若后续发现无�
 说明有下游把它压到 2 —— **下一个动作就是找出这个 clamp 并把它放开**（判据：`[layer] columns=`
 随 prompt 增长，prefill 242 token 从 21.8 s 明显下降，金标准 token 不变）。
 
+## 按形状/内核的几何分析（sm_89 + CUDA 13.5）
+
+硬件事实（本机）：128 SM / 24 GB / HBM ≈ 1 TB/s / L2 72 MB / smem 48 KB 静态、100 KB opt-in /
+sm_89 有 cp.async 与 `mma.sync` m16n8k16，**没有** TMA、没有 wgmma、没有 cluster；
+CUDA 13.5 在本机可用且与本任务相关的只有 `cudaMemcpyBatchAsync`、L2 persistence、`cudaMallocAsync`。
+所以"照搬 Hopper 套路"在这里一律不成立。
+
+判据一律两条：**(a) 单次耗时 vs 该形状的理论下限；(b) 金标准 24 token 逐位不变。**
+
+| 家族 | 形状（decode T=1） | 每次字节 | 强度 | 块数 | 实测 | 几何结论 | 该怎么做 |
+|---|---|---|---|---|---|---|---|
+| `q5_rowsplit_gemm_mma` | M=2560, N=1, K≈2560 | ≈4.3 MB | ≈0.5 flop/B（纯带宽） | **40** | 141 µs = 30 GB/s | 带宽形状却被**块数**卡住：40 块铺不满 128 SM，每 SM 0.16 波 | **k 序 split-K**：把 K 切成 4 段各出一个偏和，再按 k 升序合并 —— 顺序与串行完全一致 ⇒ 逐位安全，块数 40→160。上一轮"缩行 tile"失败的原因正是它只加块、没保持每 CTA 的流水深度 |
+| `bf16_a16_mma` | M=2560, N=1, K=2560 | 6.6 MB（bf16） | ≈0.5 flop/B | 100 | 11.4 µs | 块数够，时长已接近带宽 | 同样有 `bf16_split_k_reduce`，可选 k 序 split-K 把 100→400；先测再定 |
+| `mix::up_mma_mix` | M=2560, N=1, K=2560 | 6.6 MB | 同上 | 160 | 16.6 µs × **97 次/步** | 单次已经合理，问题是**次数** | 不是形状问题：合并发射（97 次 → 个位数），或在 fused epilogue 里并进相邻 GEMM |
+| `ggml routed_swiglu` gate/up | 每路由 I×H | 0.42 MB/专家 | 带宽 | 1600（已一 warp 一行） | 116 µs | 已修（407→70 的 down 同理） | decode 保持；prefill 靠列宽 clamp 修 |
+| `ggml routed_swiglu` down | 每路由 H×I | 1.28 MB/专家 | 带宽 | 640 | 70 µs（183 GB/s） | 距 1 TB/s 仍 5×，但已不是第一位 | 观察 |
+| `qsa::sparse_gqa_mma` | 稀疏 GQA | — | 算力 | 110×2×2 | 24 µs ×6 | 形状特殊，先不动 | — |
+| `chunked::chunk_recurrence` | GDN | — | 算力+串行 | — | 12.9 µs ×15 | 串行链，属算法层 | — |
+| `hc::norm` | 4 流残差 | 小 | 带宽 | — | 4.3 µs ×43 | 融合候选，不急 | — |
+
+**两相各自的结论不同，这正是不该用一套套路的原因**：
+
+- **decode 的 q5/bf16 是"带宽形状 + 块数不足"** → 唯一既保逐位又加块的手段是 **k 序 split-K**（不是缩行 tile）。
+- **decode 的 mix 是"次数过多"** → 合并发射，不是改 tile。
+- **prefill 的 MoE 是"列宽只有 2"** → 先把 clamp 放开；在 2 列下任何 tile 调参都是在优化一个错误的形状。
+- **prefill 的 q5 同理**：2 列下它被调用 28–121 次，先修宽度再看内核。
+
+实施顺序（都在 `select_q5_launch` / `bf16_template_launch` 这一层，两种精度共用，不开分支）：
+1. prefill 列宽 clamp（最高优先，判据：`[layer] columns=` 随 prompt 增长）；
+2. q5 k 序 split-K（判据：单次 141 µs → ≤50 µs，块数 160，逐位一致）；
+3. mix 的发射次数合并；
+4. bf16 的 split-K（视 2 的收益决定）。
+
 ### 更正：`[prepare]` 从来不是 PCIe 判据
 
 `prepare()` 只做两件 host 侧的事——把有槽位的 key 收进 `required`、数一下 `ready` 的命中；
