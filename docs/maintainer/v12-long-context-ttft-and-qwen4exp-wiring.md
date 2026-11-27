@@ -2654,6 +2654,33 @@ kernel 约 0.8 ms/层 —— 仍有 ~70 ms 在 FFN 内部、且是宿主时间�
 55 token 拿到 +46%（与"collect 占 60/67 ms"的预测一致），但 242 token 只 +6% ⇒
 **更长 prompt 下剩下的不是 collect**，需要单独归因（下一轮在该形状上重读 `[upload]/[wait]/[layer]`）。
 
+### 242 token 形状归因：**CPU 半**是主项（112–1003 ms/层）
+
+把 `[ffn]` 的 gemm 段再拆成 device 与 cpu 两段（`[ffn] … (route | ensure | mask | device | cpu | shared)`）：
+
+```
+[ffn] 1106.7 ms/layer columns=242 (route 48.2 | ensure 54.7 | mask 0.0 | device 0.2 | cpu 1003.3 | shared 0.2)
+[ffn]  213.8 ms/layer columns=242 (route 29.5 | ensure 51.1 | mask 0.0 | device 0.0 | cpu 133.0 | shared 0.1)
+[ffn]  283.6 ms/layer columns=242 (route 37.6 | ensure 55.1 | mask 0.0 | device 0.0 | cpu 190.7 | shared 0.1)
+```
+
+- `device` 0.0–0.2 ms（异步发射，本来就不该等）；
+- **`cpu` 112–1003 ms/层** —— 就是 `split_host_routed_ffn`：约 **40 条路由/层**（`addressable=2379.6/2420`）
+  在两条腿都拿不到地址，被交给 CPU 半；每条路由要算 242 列 × 三组矩阵，
+  按 ~50 GFLOPS 的量级 ≈ 1 s，与首层 1003 ms 对得上。
+- 把宿主区从 9 GB 加到 20 GB **没有改善**（12.7 vs 13.7 tok/s），所以不是"tier 太小"这么简单，
+  而是这 40 条路由的补集超过了 tier 的每 bank 容量（9,000/144 ≈ 62 格 vs 512 专家）。
+
+**这说明两相在小 prompt 与长 prompt 下根本不是同一个瓶颈**：55 token 是"宿主 memcpy"，242 token 是"CPU 半"。
+下一步两个候选（都还没做）：
+
+1. **让这 40 条路由拿到地址**：核对 fill 的 targets 是否真的覆盖了"pool 没有且 tier 也放不下"的那部分
+   （tier 每 bank 62 格的容量是硬约束，可能需要按需扩或改分摊）。
+2. **并行化 CPU 半**：按路由拆线程、每线程写自己的 partial，再按**固定顺序**合并
+   （保持逐位一致的前提是不改合并顺序）。
+
+判据同前：242-token prefill 从 ~17.7 s 明显下降，金标准 24 token 逐位不变。
+
 ## 按形状/内核的几何分析（sm_89 + CUDA 13.5）
 
 硬件事实（本机）：128 SM / 24 GB / HBM ≈ 1 TB/s / L2 72 MB / smem 48 KB 静态、100 KB opt-in /

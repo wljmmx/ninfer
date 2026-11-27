@@ -1467,6 +1467,8 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
     const auto ffn_t0     = std::chrono::steady_clock::now();
     auto ffn_t_fetch     = ffn_t0;
     auto ffn_t_ensure    = ffn_t0;
+    auto ffn_t_mask      = ffn_t0;
+    auto ffn_t_dev       = ffn_t0;
     auto ffn_t_gemm      = ffn_t0;
     const auto stream       = execution.stream;
     // The MoE entry tensor by name: the probe hc-input dump is assumed to be this one, and
@@ -1658,6 +1660,7 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             core::copy_bytes(addressable_device.data, addressable.data(),
                              addressable.size() * sizeof(std::int32_t),
                              core::TransferDirection::HostToDevice, stream);
+            ffn_t_mask = std::chrono::steady_clock::now();
             // The Device half writes the routed term of the experts it can address (FP32, no
             // residual); the CPU half computes the rest; one merge folds both into the residual.
             auto mixed_f32 = workspace.alloc(DType::FP32, {hidden.ne[0], columns});
@@ -1676,6 +1679,7 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             }
             Tensor host_mask(addressable.data(), Device::cpu(), DType::I32,
                              {static_cast<std::int32_t>(addressable.size())});
+            ffn_t_dev = std::chrono::steady_clock::now();
             split_host_routed_ffn(fetch, moe,
                                   ops::ExpertSubset{ops::ExpertSubsetKind::MaskZeros, host_mask},
                                   mixed_f32, residual, execution, host_term_device);
@@ -1733,19 +1737,22 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
         const auto ms  = [](auto from, auto to) {
             return std::chrono::duration<double, std::milli>(to - from).count();
         };
-        static double sum[5] = {};
+        static double sum[8] = {};
         static std::uint64_t ran = 0;
         sum[0] += ms(ffn_t0, ffn_t_fetch);
         sum[1] += ms(ffn_t_fetch, ffn_t_ensure);
         sum[2] += ms(ffn_t_ensure, ffn_t_gemm);
         sum[3] += ms(ffn_t_gemm, end);
         sum[4] += ms(ffn_t0, end);
+        sum[5] += ms(ffn_t_ensure, ffn_t_mask);
+        sum[6] += ms(ffn_t_mask, ffn_t_dev);
+        sum[7] += ms(ffn_t_dev, ffn_t_gemm);
         if (++ran % 8 == 0) {
             std::fprintf(stderr,
-                         "[ffn] %.1f ms/layer columns=%d (route %.1f | ensure %.1f | gemm+cpu %.1f | "
-                         "shared %.1f)\n",
-                         sum[4] / 8.0, columns, sum[0] / 8.0, sum[1] / 8.0, sum[2] / 8.0,
-                         sum[3] / 8.0);
+                         "[ffn] %.1f ms/layer columns=%d (route %.1f | ensure %.1f | mask %.1f | "
+                         "device %.1f | cpu %.1f | shared %.1f)\n",
+                         sum[4] / 8.0, columns, sum[0] / 8.0, sum[1] / 8.0, sum[5] / 8.0,
+                         sum[6] / 8.0, sum[7] / 8.0, sum[3] / 8.0);
             std::fflush(stderr);
             for (double& v : sum) { v = 0.0; }
         }
