@@ -2681,6 +2681,34 @@ kernel 约 0.8 ms/层 —— 仍有 ~70 ms 在 FFN 内部、且是宿主时间�
 
 判据同前：242-token prefill 从 ~17.7 s 明显下降，金标准 24 token 逐位不变。
 
+### GPU 侧的现状：内核合计只占 decode 的 11%，55 token 的 prefill 也已不再是 GPU 问题
+
+先把"GPU 侧还剩多少"量清楚，再决定要不要继续做表里那几项（decode，160 token，`NINFER_STAGE_TIMING`）：
+
+```
+[stage] round: host_submit=44.8 ms gpu_span=45.2 ms wait=0.5 ms (token 45.3 ms)
+[layer] 0.58–0.69 ms/layer columns=1 (mixer 0.19–0.21 + ffn 0.37–0.49)
+[ffn]   0.2–0.4 ms/layer columns=1 (route 0.1 | ensure 0.1 | mask 0 | device 0 | cpu 0 | shared 0)
+```
+
+- **`host_submit ≈ gpu_span ≈ token ≈ 45 ms`**：主机在整整一个 token 的时间里都在提交，GPU 跟着跑，
+  没有任何一步在"等"（`wait` 0.5 ms）。
+- 同一窗口的 **kernel 合计只有 7.1 ms / ~1.5 token ≈ 4.7 ms/token**。
+- 逐项（decode 窗口实测，未变）：
+
+| kernel | 次数 | 单次 µs | 合计 ms |
+|---|---|---|---|
+| `q5_rowsplit_gemm_mma` | 15 | 141.7 | 2.12 |
+| `mix::up_mma_mix<32,32>` | 44 | 16.7 | 0.73 |
+| `routed_swiglu_gate_up` | 5 | 116.4 | 0.58 |
+| `bf16_a16_mma` | 42 | 11.4 | 0.48 |
+| `router_mma` | 27 | 14.3 | 0.38 |
+| `routed_swiglu_down` | 5 | 69.9 | 0.35 |
+
+**结论：decode 现在是主机受限（45 ms 提交 vs 4.7 ms kernel），表里剩下的 GPU 项合起来最多值 4%。**
+所以表里那几项（q5 split-K、mix 合并、bf16 加块）在当前的实现下**收益上限是 4%**，
+而真正吃时间的 40 ms 在主机侧（每层 0.6 ms × 48 = 29 ms + 层外 15 ms）。
+
 ## 按形状/内核的几何分析（sm_89 + CUDA 13.5）
 
 硬件事实（本机）：128 SM / 24 GB / HBM ≈ 1 TB/s / L2 72 MB / smem 48 KB 静态、100 KB opt-in /
