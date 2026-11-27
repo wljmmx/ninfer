@@ -44,6 +44,11 @@ struct ExpertStageStats {
     // Drains that actually staged a copy. A resident layer calls the same wait and stages nothing,
     // so this is the field that separates "streamed" from "resident" without a second switch.
     std::uint64_t layers = 0;
+    // Bytes the pool moved Host -> Device: the payload of every staged expert entry (the planes it
+    // actually copies, not the slot stride). This is what makes the per-token traffic account
+    // attributable: rxpci says how much crossed the link in total, this says how much of it was the
+    // expert leg, and the difference belongs to everything else (KV, PLE table, host reads, load).
+    std::uint64_t upload_bytes = 0;
     // Fills that ran, i.e. the read leg's own denominator: a layer can fill the tier without the
     // pool missing anything (the CPU half then serves those routes), so the two counts differ.
     std::uint64_t read_calls = 0;

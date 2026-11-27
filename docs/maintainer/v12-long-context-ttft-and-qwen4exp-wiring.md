@@ -2079,6 +2079,31 @@ placement 用现有 `publish_split_run()` 的那张词，`NINFER_RING_DEVICE_ADM
 4. 每层固定开销有实测：`[split] per-layer layout=0.194 ms` × 48 ≈ 9.3 ms/token（11 tok/s 时约 10%），
    `[wait] 0.010 ms/layer` 可忽略。layout 是下一个可砍的固定项。
 
+### 第三次更正（决定性）：那条 2.5 GB/s 根本不是我们的流量
+
+按计划做归属时，先加了上传腿自己的字节计数器（`expert_stage_stats().upload_bytes`，
+`[wait] … bytes=NN MiB/layer`），然后逐项关：`NINFER_PLE_OFF=1`、`--max-context 512`、`HOST_DIRECT=1`。
+结果全部"没变化"——这时候该怀疑测量本身，于是**空载采样**：
+
+| 状态 | rxpci |
+|---|---|
+| 什么都不跑（空载 8 s） | **1,987 / 2,532 / 2,454 / 2,456 / 2,165 / 2,465 / 2,474 / 2,469 MB/s** |
+| decode 中（默认） | 2,560–2,766 MB/s |
+
+**空载底噪就是 2.4–2.5 GB/s。** 原因在 `dmon -s u` 的列里：`dec=96–97%` 全程打满 ——
+机器上有**背景视频解码**在跑（进程列表里 `thunder` 209 MB）。所以：
+
+1. 之前所有用 rxpci 折算出的"每 token 228 / 211 / 192 MiB"**全部作废**，那是把别人的视频流量
+   除以我们的 tok/s。这一节前两版数字作废。
+2. 唯一可信的是上传腿自己的计数器：**0.06–0.12 MiB/layer ⇒ 3–6 MiB/token**。
+   也就是说稳态 decode 时，专家的 Host→Device 腿几乎不搬东西 —— 12.8 tok/s 不是 PCIe 限制的。
+3. `dmon -s u` 同时给出方向：decode 期间 **sm 38→88%，mem 4→14%**。SM 忙、显存控制器闲
+   ⇒ 瓶颈在**每层的 GPU 计算/发射**（30 个极小专家 GEMM + 反量化），不在链路。
+
+因此计划要改：P1 的"GPU 吞下 miss / 打满 PCIe"在稳态下**不是杠杆**（miss 只有 3–6 MiB/token），
+P4（每层固定开销、kernel 数、小 GEMM 效率）才是。另外，**这台机器当前不是干净的测量状态**：
+背景视频解码占着 97% 的硬件解码器和 2.5 GB/s 的 PCIe，任何链路/利用率数字都要先扣掉它。
+
 ### 更正：`[prepare]` 从来不是 PCIe 判据
 
 `prepare()` 只做两件 host 侧的事——把有槽位的 key 收进 `required`、数一下 `ready` 的命中；

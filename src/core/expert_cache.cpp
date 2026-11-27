@@ -1649,11 +1649,15 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
         const std::byte* cover_base =
             picked == 0 ? nullptr
                         : impl_->cover_for(pick_bank, pick_expert, picked, cover_lo, cover_end);
+        std::uint64_t staged_bytes = 0;
         for (std::size_t i = 0; i < picked; ++i) {
             impl_->upload_one({pick_bank[i], pick_expert[i]}, stream, false, pick_staging[i], &batch,
                               cover_base, cover_lo, cover_end);
+            // The bytes this key actually copies: the bank's payload, not its slot stride.
+            staged_bytes += impl_->banks[pick_bank[i]].payload_bytes;
             ++staged;
         }
+        ninfer::core::expert_stage_stats().upload_bytes += staged_bytes;
     }
     const auto collect_begin = std::chrono::steady_clock::now();
     if (staged == 0) { return {0, true}; }
@@ -1824,6 +1828,7 @@ void ExpertCache::wait_for_progress(cudaStream_t stream) {
     const auto begin     = std::chrono::steady_clock::now();
     std::uint64_t rounds = 0;
     std::uint64_t staged_total = 0;
+    const std::uint64_t bytes_before = ninfer::core::expert_stage_stats().upload_bytes;
     while (true) {
         const auto state = progress(stream);
         ++rounds;
@@ -1847,14 +1852,18 @@ void ExpertCache::wait_for_progress(cudaStream_t stream) {
         static double ms                 = 0.0;
         static std::uint64_t rounds_seen = 0;
         static std::uint64_t staged_seen = 0;
+        static std::uint64_t bytes_seen  = 0;
+        bytes_seen += ninfer::core::expert_stage_stats().upload_bytes - bytes_before;
         ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin)
                   .count();
         rounds_seen += rounds;
         staged_seen += staged_total;
         if (++calls % 40 == 0) {
-            std::fprintf(stderr, "[wait] %.3fms/layer rounds=%.1f staged=%.1f\n", ms / 40.0,
-                         static_cast<double>(rounds_seen) / 40.0,
-                         static_cast<double>(staged_seen) / 40.0);
+            std::fprintf(stderr, "[wait] %.3fms/layer rounds=%.1f staged=%.1f bytes=%.2fMiB/layer\n",
+                         ms / 40.0, static_cast<double>(rounds_seen) / 40.0,
+                         static_cast<double>(staged_seen) / 40.0,
+                         static_cast<double>(bytes_seen) / (40.0 * 1048576.0));
+            bytes_seen = 0;
             std::fflush(stderr);
             ms          = 0.0;
             rounds_seen = 0;
