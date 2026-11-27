@@ -203,7 +203,7 @@ void register_profile_dump(std::uint32_t bank, const std::vector<float>* scores)
 // port (sm_89): the switches that used to be refused on the gate/up/down form are applied per run
 // now (see ensure_split / publish_split_run / freeze_split / stage_predicted): a tier bank, a GH3
 // placement word, a freeze placement and a prediction region exist once per matrix, which is exactly
-// what three pool runs need. The one mechanism that still needs its caller wired per run is the
+// what three pool runs need. The one mechanism that needed its caller wired per run is the
 // device-admitted ring:
 //
 //   device_admit_ring() used to copy one whole pool slot out of one whole tier slot and refuse
@@ -212,8 +212,8 @@ void register_profile_dump(std::uint32_t bank, const std::vector<float>* scores)
 //   different pool strides (0.87 MiB for the q4 runs, 1.28 MiB for the q6 run), so the whole-slot
 //   copy could not serve the split form and NINFER_RING_DEVICE_ADMIT was reported as host-side.
 //   The copy is plane by plane now (plane_offsets() gives the six spans; both sides store the same
-//   entry image), so the byte side of that refusal is gone. What remains is the caller: the admit
-//   decision lives in ensure(), which names one bank, while the three runs need one each.
+//   entry image), and ensure_split() calls it once per run with that run's own candidate table, so
+//   the split form's ring is Device-side too when NINFER_RING_DEVICE_ADMIT is set.
 
 } // namespace
 
@@ -726,22 +726,20 @@ void ExpertStream::attach_split(ExpertCache& cache, std::uint32_t gate_bank,
     experts_.bank.gate_up = ExpertMatrixDeviceView{};
     experts_.bank.count   = count_;
     experts_.bank.device  = cache.pool().device;
-    // port (sm_89): the device-admitted ring stays off on this form, but NOT because of the copy any
-    // more. device_admit_ring() now replicates a slot plane by plane, which is what a tier with one
-    // slot size needed to serve three pool strides. What is still missing is the caller: the admit
-    // decision lives in ensure() (the fused path) and names one bank, while these three runs each
-    // need their own candidate set, their own ring window and their own placement word. Until that
-    // per-run wiring exists, NINFER_RING_DEVICE_ADMIT on this form keeps the host-side ring (a fixed
-    // seat slice the routes fill); see the note at the top of this file.
+    // port (sm_89): the device-admitted ring is wired per run now - ensure_split() calls
+    // device_admit_ring() once for each of the three runs, with that run's own candidate table and
+    // ring window, and the copy is plane by plane because the tier's single slot size cannot match
+    // three pool strides. `device_ring_slots_` stays 0 here: the per-run seat count comes from the
+    // cache (`ring_slot_count(bank)`), not from one number on the stream. See the note at the top of
+    // this file and the admission block in ensure_split().
     device_ring_slots_ = 0;
     if (std::getenv("NINFER_RING_DEVICE_ADMIT") != nullptr) {
         static bool announced = false;
         if (!announced) {
             announced = true;
             std::fprintf(stderr,
-                         "[ring] NINFER_RING_DEVICE_ADMIT: host-side admission on the gate/up/down "
-                         "form - the slot copy is plane-wise now, but ensure_split() has no per-run "
-                         "admit call yet, so the Device ring cannot name this form's slots\n");
+                         "[ring] NINFER_RING_DEVICE_ADMIT: per-run admission on the gate/up/down "
+                         "form - one admit call per matrix, each with that run's own tier table\n");
             std::fflush(stderr);
         }
     }
@@ -2915,10 +2913,17 @@ void ExpertStream::thaw() {
     }
 }
 
+// One bank's admission turn. `bank` is a parameter, not `bank_`: the gate/up/down form needs this
+// decision once per run, each with its own candidate table, ring window and pool stride, while the
+// fused form calls it for its single bank. `tier_candidates`, when given, is a per-expert table of
+// the tier slots this run's fill just placed (expert -> host slot, kAbsentSlot where the tier holds
+// none) - the split form's answer to the fused form's static candidate table.
 std::size_t ExpertStream::device_admit_ring(const void* device_ids, std::int32_t values,
-                                            std::uint32_t ring_base, std::uint32_t ring_slots,
-                                            cudaStream_t stream, std::vector<std::uint32_t>& wanted,
-                                            std::vector<bool>& chosen) {
+                                            std::uint32_t bank, std::uint32_t ring_base,
+                                            std::uint32_t ring_slots, cudaStream_t stream,
+                                            std::vector<std::uint32_t>& wanted,
+                                            std::vector<bool>& chosen,
+                                            const std::vector<std::uint32_t>* tier_candidates) {
     static const bool enabled = [] {
         const char* value = std::getenv("NINFER_RING_DEVICE_ADMIT");
         return value != nullptr && *value != '\0' && std::strtol(value, nullptr, 10) != 0;
@@ -2947,8 +2952,8 @@ std::size_t ExpertStream::device_admit_ring(const void* device_ids, std::int32_t
     // the tier's uniform stride on one side, the pool's per-bank slot address on the other.
     HostExpertResidency::SlotPlane planes[6];
     std::uint64_t entry_bytes = 0;
-    if (!host_->plane_offsets(bank_, planes, entry_bytes)) { return 0; }
-    if (entry_bytes > cache_->slot_stride(bank_) || entry_bytes > host_->slot_bytes()) {
+    if (!host_->plane_offsets(bank, planes, entry_bytes)) { return 0; }
+    if (entry_bytes > cache_->slot_stride(bank) || entry_bytes > host_->slot_bytes()) {
         static bool warned = false;
         if (!warned) {
             warned = true;
@@ -2956,7 +2961,7 @@ std::size_t ExpertStream::device_admit_ring(const void* device_ids, std::int32_t
                          "[ring] device admission disabled: bank %u entry %llu does not fit its "
                          "strides (pool %llu, tier slot %llu)\n",
                          bank_, static_cast<unsigned long long>(entry_bytes),
-                         static_cast<unsigned long long>(cache_->slot_stride(bank_)),
+                         static_cast<unsigned long long>(cache_->slot_stride(bank)),
                          static_cast<unsigned long long>(host_->slot_bytes()));
             std::fflush(stderr);
         }
@@ -2973,7 +2978,7 @@ std::size_t ExpertStream::device_admit_ring(const void* device_ids, std::int32_t
     if (!ring_descriptors_device_) {
         ring_descriptors_device_ =
             std::make_unique<DeviceBuffer>(
-                static_cast<std::size_t>(cache_->resident_capacity(bank_)) *
+                static_cast<std::size_t>(cache_->resident_capacity(bank)) *
                 sizeof(ops::RingAdmitDescriptor));
     }
     if (!ring_count_device_) { ring_count_device_ = std::make_unique<DeviceBuffer>(sizeof(std::uint32_t)); }
@@ -2981,27 +2986,39 @@ std::size_t ExpertStream::device_admit_ring(const void* device_ids, std::int32_t
     // what makes an expert not a miss, and a hot expert admitted into the ring would lose its slot.
     ring_resident_host_.assign(count_, 0);
     for (std::uint32_t expert = 0; expert < count_; ++expert) {
-        if (cache_->expert_slot(bank_, expert)) { ring_resident_host_[expert] = 1; }
+        if (cache_->expert_slot(bank, expert)) { ring_resident_host_[expert] = 1; }
     }
     ring_resident_device_->copy_from_host(ring_resident_host_.data(), candidate_bytes);
     std::size_t candidates_seen = static_candidates_count_;
-    // The Device-side table is only valid for the warm tier generation it was copied at. Any fill
-    // (this bank's uncovered fallback, or another bank's fill) bumps that generation; a mismatch
-    // means a slot this table names may already hold another expert, so refresh before admitting.
-    if (!(static_warm_ && static_candidates_ready_ &&
-          host_->bank_slot_generation(bank_) == static_table_generation_)) {
-        candidates_seen = publish_static_table();
+    if (tier_candidates != nullptr) {
+        // The caller's table is this run's own answer, so the generation dance below does not apply:
+        // it was snapshotted under the tier's lock in this same layer, after that run's fill.
+        ring_candidates_device_->copy_from_host(tier_candidates->data(), candidate_bytes);
+        candidates_seen = static_cast<std::size_t>(
+            std::count_if(tier_candidates->begin(), tier_candidates->end(),
+                          [](std::uint32_t slot) { return slot != HostExpertResidency::kAbsentSlot; }));
+    } else if (!split_banks_) {
+        // The Device-side table is only valid for the warm tier generation it was copied at. Any fill
+        // (this bank's uncovered fallback, or another bank's fill) bumps that generation; a mismatch
+        // means a slot this table names may already hold another expert, so refresh before admitting.
+        if (!(static_warm_ && static_candidates_ready_ &&
+              host_->bank_slot_generation(bank) == static_table_generation_)) {
+            candidates_seen = publish_static_table();
+        }
+    } else {
+        candidates_seen = 0;
     }
-    if (bank_ == 0 && std::getenv("NINFER_RING_PROBE") != nullptr) {
+    if (std::getenv("NINFER_RING_PROBE") != nullptr) {
         static int shown = 0;
-        if (shown++ < 4) {
-            std::fprintf(stderr, "[ring] admit call values=%d ring=%u base=%u warm_candidates=%zu\n",
-                         values, ring_slots, ring_base, candidates_seen);
+        if (shown++ < 9) {
+            std::fprintf(stderr,
+                         "[ring] admit call bank=%u values=%d ring=%u base=%u candidates=%zu\n",
+                         bank, values, ring_slots, ring_base, candidates_seen);
             std::fflush(stderr);
         }
     }
     ring_count_device_->fill(0);
-    const auto capacity = std::min(cache_->resident_capacity(bank_), ring_slots);
+    const auto capacity = std::min(cache_->resident_capacity(bank), ring_slots);
     ops::ring_admit_launch(device_ids, values,
                            static_cast<const std::uint32_t*>(ring_candidates_device_->p),
                            static_cast<const std::int32_t*>(ring_resident_device_->p), count_,
@@ -3017,10 +3034,11 @@ std::size_t ExpertStream::device_admit_ring(const void* device_ids, std::int32_t
     std::uint32_t requested = 0;
     ring_count_device_->copy_to_host(&requested, sizeof(requested));
     requested = std::min(requested, capacity);
-    if (bank_ == 0 && std::getenv("NINFER_RING_PROBE") != nullptr) {
+    if (std::getenv("NINFER_RING_PROBE") != nullptr) {
         static int shown = 0;
-        if (shown++ < 4) {
-            std::fprintf(stderr, "[ring] descriptors=%u capacity=%u\n", requested, capacity);
+        if (shown++ < 9) {
+            std::fprintf(stderr, "[ring] descriptors bank=%u requested=%u capacity=%u\n", bank,
+                         requested, capacity);
             std::fflush(stderr);
         }
     }
@@ -3032,7 +3050,7 @@ std::size_t ExpertStream::device_admit_ring(const void* device_ids, std::int32_t
     std::size_t admitted = 0;
     for (const auto& descriptor : ring_descriptors_host_) {
         if (descriptor.expert >= count_ || descriptor.ring_slot >= ring_slots) { continue; }
-        const auto mapped = cache_->ring_slot(bank_, descriptor.ring_slot);
+        const auto mapped = cache_->ring_slot(bank, descriptor.ring_slot);
         if (!mapped) { continue; }
         const std::uint32_t ring_slot = *mapped;
         const std::byte* source = arena + static_cast<std::size_t>(descriptor.host_slot) *
@@ -3042,7 +3060,7 @@ std::size_t ExpertStream::device_admit_ring(const void* device_ids, std::int32_t
             cache_->slot_offset(ring_slot);
         // The copy reads the pinned slot asynchronously; keep the tier from handing it out until a
         // later layer has waited on the stream.
-        host_->hold_for_device(bank_, descriptor.expert);
+        host_->hold_for_device(bank, descriptor.expert);
         for (const auto& plane : planes) {
             if (plane.bytes == 0) { continue; }
             if (!core::try_copy_bytes(destination + plane.offset, source + plane.offset, plane.bytes,
@@ -3051,8 +3069,8 @@ std::size_t ExpertStream::device_admit_ring(const void* device_ids, std::int32_t
                                          cudaGetErrorString(cudaGetLastError()));
             }
         }
-        if (!cache_->adopt_resident_slot(bank_, descriptor.expert, ring_slot)) { continue; }
-        if (bank_ == 0 && std::getenv("NINFER_RING_PROBE") != nullptr) {
+        if (!cache_->adopt_resident_slot(bank, descriptor.expert, ring_slot)) { continue; }
+        if (std::getenv("NINFER_RING_PROBE") != nullptr) {
             static bool checked = false;
             if (!checked) {
                 checked = true;
@@ -3063,8 +3081,8 @@ std::size_t ExpertStream::device_admit_ring(const void* device_ids, std::int32_t
                                       cudaMemcpyDeviceToHost));
                 CUDA_CHECK(cudaMemcpy(from_host.data(), source, image_bytes,
                                       cudaMemcpyDeviceToHost));
-                std::fprintf(stderr, "[ring] copy check expert=%u slot=%u entry=%zu %s\n",
-                             descriptor.expert, ring_slot, image_bytes,
+                std::fprintf(stderr, "[ring] copy check bank=%u expert=%u slot=%u entry=%zu %s\n",
+                             bank, descriptor.expert, ring_slot, image_bytes,
                              std::memcmp(from_pool.data(), from_host.data(), image_bytes) == 0
                                  ? "identical"
                                  : "MISMATCH");
@@ -3373,6 +3391,11 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     top_k_ = top_k;
 
     std::uint32_t capacity[3] = {};
+    // Q20: the ring is a slice of each run's own pool window (expert_cache takes those seats out of
+    // the free list at construction), so the hot set has to leave them alone. `hot_cap` is what the
+    // set loops below may fill; admitting into the leftover seats is device_admit_ring()'s job.
+    std::uint32_t ring_slots[3] = {};
+    std::uint32_t hot_cap[3]    = {};
     bool fully                = true;
     std::uint32_t narrowest   = 0xffffffffu;
     for (std::size_t index = 0; index < split_.size(); ++index) {
@@ -3385,6 +3408,10 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         // all. False hands the whole routed term to the caller's fallback, which is the honest
         // answer: two of three runs resident is not three.
         if (capacity[index] == 0) { return false; }
+        ring_slots[index] = cache_->ring_slot_count(run.bank);
+        hot_cap[index]    = ring_slots[index] < capacity[index]
+                                ? capacity[index] - ring_slots[index]
+                                : capacity[index];
         if (capacity[index] < count_) { fully = false; }
         narrowest = std::min(narrowest, capacity[index]);
     }
@@ -3914,7 +3941,20 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         // set that converges and one that thrashes: filling the held set first let 128 residents
         // take every seat, so this step's own routes did not fit and fell to the CPU half
         // (host_routes 7 of 10). Routes first keeps them addressable and still retains the rest.
-        for (std::size_t i = 0; i < values && set.size() < capacity[index]; ++i) {
+        //
+        // Q20: with the Device ring armed the routes are left to it, exactly as on the fused path
+        // (ensure()'s `if (!ring_device_admit)` guard): the kernel admits the ones the tier holds
+        // into the ring seats and names their slots, so letting the hot set take them first would
+        // make every admission a no-op.
+        //
+        // Only on a decode step. A prefill chunk routes 550+ values through 8 seats a bank, so the
+        // ring cannot serve it - keeping the routes out of the set there hands almost all of them
+        // to the host leg for nothing (measured: the set was built from cold experts alone and the
+        // chunk died in layer 1 with std::bad_alloc, which is the host leg's own workspace bill).
+        const bool ring_takes_routes =
+            ring_slots[index] != 0 && tokens <= kSplitSetUpdateTokens;
+        for (std::size_t i = 0; i < values && !ring_takes_routes && set.size() < hot_cap[index];
+             ++i) {
             const auto expert = static_cast<std::uint32_t>(route_ids[i]);
             if (chosen[expert]) { continue; }
             chosen[expert] = true;
@@ -3939,7 +3979,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             // re-sorting the score every layer was what was left in the layout window after the
             // upload fell to 0.4 ms; a decode step only changes by the routes that arrived.
             for (const auto expert : split_prev_[index]) {
-                if (set.size() >= capacity[index]) { break; }
+                if (set.size() >= hot_cap[index]) { break; }
                 if (expert >= chosen.size() || chosen[expert]) { continue; }
                 chosen[expert] = true;
                 if (!split_cpu_only_[index].empty() &&
@@ -3949,7 +3989,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                 set.push_back(expert);
             }
         }
-        if (set.size() < capacity[index]) {
+        if (set.size() < hot_cap[index]) {
             if (ranked.empty()) {
                 ranked.resize(count_);
                 std::iota(ranked.begin(), ranked.end(), 0U);
@@ -3958,7 +3998,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                 });
             }
             for (const auto expert : ranked) {
-                if (set.size() >= capacity[index]) { break; }
+                if (set.size() >= hot_cap[index]) { break; }
                 if (chosen[expert]) { continue; }
                 chosen[expert] = true;
                 if (!split_cpu_only_[index].empty() && split_cpu_only_[index][expert] != 0) {
@@ -4025,6 +4065,40 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         host_->begin_layer();
     } else {
         for (auto& targets : split_host_targets_) { targets.clear(); }
+    }
+
+    // Q20: per-run Device admission - one call per run, which is the shape the fused path has with
+    // its single bank. Each run owns its ring window, its pool stride and its own candidate table,
+    // and the table must be this run's: a slot this run's fill did not place is either absent or
+    // holds an earlier expert, and copying from it would put another expert's bytes under this
+    // expert's name. The snapshot is taken here, after the fill and before the tables are built,
+    // for the same reason the fill lives here.
+    //
+    // Nothing runs unless the cache reserved ring seats (it does that only when
+    // NINFER_RING_DEVICE_ADMIT names a non-zero value), so the default path pays no snapshot at all.
+    // NINFER_SKIP_RING keeps the seats but skips the admissions: the rollback for this step, and the
+    // way to tell "the reserved seats cost this" apart from "the admitted copies cost this".
+    //
+    // Decode only, for the reason the set loop above gives: 8 seats a bank cannot serve a prefill
+    // chunk's routes, so the snapshot and the three launches there would buy nothing.
+    if (host_ != nullptr && device_ids != nullptr && placement_mode &&
+        tokens <= kSplitSetUpdateTokens && std::getenv("NINFER_SKIP_RING") == nullptr) {
+        for (std::size_t index = 0; index < split_.size(); ++index) {
+            if (ring_slots[index] == 0) { continue; }
+            auto& run        = split_[index];
+            auto& candidates = split_ring_candidates_[index];
+            if (candidates.size() != count_) {
+                candidates.assign(count_, HostExpertResidency::kAbsentSlot);
+            }
+            host_->snapshot_slots(run.bank, candidates);
+            std::vector<bool> ring_chosen(count_, false);
+            for (const auto expert : wanted[index]) {
+                if (expert < ring_chosen.size()) { ring_chosen[expert] = true; }
+            }
+            (void)device_admit_ring(device_ids, static_cast<std::int32_t>(values), run.bank,
+                                    /*ring_base=*/0, ring_slots[index], stream, wanted[index],
+                                    ring_chosen, &candidates);
+        }
     }
 
     // Install each run's set, then publish all three.
@@ -5480,7 +5554,7 @@ bool ExpertStream::ensure(const void* device_ids, std::int32_t top_k, std::int32
         }
         if (host_direct && device_ring_slots != 0 && host_ != nullptr && device_ids != nullptr) {
             const auto admitted =
-                device_admit_ring(device_ids, static_cast<std::int32_t>(values), 0,
+                device_admit_ring(device_ids, static_cast<std::int32_t>(values), bank_, 0,
                                   device_ring_slots, stream, wanted, chosen);
             if (admitted != 0 && bank_ == 0 && std::getenv("NINFER_RING_PROBE") != nullptr) {
                 static int shown = 0;

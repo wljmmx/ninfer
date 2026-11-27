@@ -2023,3 +2023,29 @@ per-bank 窗口 = hot 集 (hot_cap) + ring 座席 (spill_cap)
 所以下一步不是"修拷贝"，而是"给 `ensure_split()` 接 per-run admit"：
 候选集用该 run 的 `host_slots` 快照，环形窗口用 `cache.ring_slot_count(run.bank)`，
 placement 用现有 `publish_split_run()` 的那张词，`NINFER_RING_DEVICE_ADMIT` 一旦关闭逐位回到今天。
+
+### 追加：per-run admit 已接上（split 形态现在真的会拷）
+
+- `device_admit_ring()` 的 bank 从成员 `bank_` 改成**参数**，候选表加了可选入参
+  （`tier_candidates`：expert → 宿主槽，就是该 run 这一层 fill 刚放好的槽）；融合路径传 `bank_`、
+  候选仍用它自己的 static 表，语义不变。
+- `ensure_split()` 里每层每 run 一次：`ring_slots[index] = cache->ring_slot_count(run.bank)`，
+  热集上限 `hot_cap = capacity - ring`，fill 之后 `snapshot_slots()` 取该 run 的候选表，再逐 run 准入，
+  准入结果并进 `wanted[index]` 交给 `set_resident_experts()`（与融合路径同序）。
+- **拷贝被逐字节验证过**：`[ring] copy check bank=3 expert=225 slot=515 entry=423168 identical`
+  —— 按平面拷贝在 q4（423 KB entry）与 q6（1.28 MB 步长）上是正确的。
+- **prefill 必须排除**：8 座/bank 服务不了 550 条 prefill 路由；把路由从热集里拿掉后，
+  整块 55 列在第 1 层以 `std::bad_alloc` 结束（宿主腿自己的 workspace 账单）。
+  改成 `tokens <= 8` 才让环形接路由、且 prefill 不做准入，问题消失。
+- 实测（16 / 24 token，与金标准逐位一致）：
+
+| 配置 | 驻留 | decode | 准入 |
+|---|---|---|---|
+| 默认（开关关） | 24,704 | **8.5 tok/s** | — |
+| `RING_DEVICE_ADMIT=1` | 23,552 | 7.2 tok/s | 每 run 2–5 个/层 |
+| `RING_DEVICE_ADMIT=1` + `SKIP_RING=1` | 23,552 | 5.8 tok/s | 0（座席仍在） |
+
+结论（方向性）：拷贝与接线都不是瓶颈了，**8 座/bank 太小**，它只是把 1,152 个热座席挪成环形座席，
+净效果是负的。要让它有意义，得先做 P2 的 hot/spill 配比（把环形座席数当变量扫），
+而不是继续调准入。回退开关：`NINFER_SKIP_RING=1`（保留座席、不做准入）；关掉
+`NINFER_RING_DEVICE_ADMIT` 则座席也不预留，逐位回到基准。

@@ -721,6 +721,11 @@ private:
     // port (sm_89): last layer's installed set, per run. A decode step starts from it and adds this
     // step's routes, rather than re-scanning 512 slots per run and re-sorting the score every layer.
     std::array<std::vector<std::uint32_t>, 3> split_prev_;
+    // port (sm_89): the ring's candidate table per run, in the Device's own addressing: expert ->
+    // tier slot, kAbsentSlot where that run's tier holds nothing. It is the split form's answer to
+    // the fused form's static candidate table - the tier slots this layer's own fill just placed -
+    // and it is what device_admit_ring reads to decide which non-resident route it can copy in.
+    std::array<std::vector<std::uint32_t>, 3> split_ring_candidates_;
     std::uint32_t split_host_routes_ = 0;
 
     ExpertCache* cache_ = nullptr;
@@ -830,10 +835,17 @@ private:
     // Q20: the Device picks this layer's ring members and names their ring slots. The host drains
     // the descriptor queue, copies the pinned candidate bytes and adopts the pairs. Returns how many
     // admissions were applied. `wanted`/`chosen` are extended so set_resident keeps them.
+    //
+    // `bank` names the run: the gate/up/down form calls this once per matrix, each with its own
+    // candidate table (`tier_candidates`: expert -> host slot, taken from that run's own fill) and
+    // its own ring window, while the fused form passes its single bank and lets the call fall back
+    // to the static candidate table it publishes for that bank.
     std::size_t device_admit_ring(const void* device_ids, std::int32_t values,
-                                  std::uint32_t ring_base, std::uint32_t ring_slots,
+                                  std::uint32_t bank, std::uint32_t ring_base,
+                                  std::uint32_t ring_slots,
                                   cudaStream_t stream, std::vector<std::uint32_t>& wanted,
-                                  std::vector<bool>& chosen);
+                                  std::vector<bool>& chosen,
+                                  const std::vector<std::uint32_t>* tier_candidates = nullptr);
     // Q20 static path: at an epoch boundary fill a per-bank static candidate set in the warm tier
     // and publish its whole slot table to the Device once. The table carries the warm tier's slot
     // generation; if any bank's fill moves a slot, the next admission sees the mismatch and
