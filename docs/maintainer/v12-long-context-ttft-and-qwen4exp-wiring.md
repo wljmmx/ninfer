@@ -1903,3 +1903,59 @@ linear: weight n/k must be positive (n=0 k=0 qtype=52224 payload_bytes=145275893
 
 
 
+
+## 显存暂存环的正确身份：它就是已有的 device-admitted ring（2026-11-27）
+
+**先纠正自己的一个方向错误**：我一度打算在池外新加一条 staging 腿（`stage_codes/offsets/flags` + 内核第三寻址），
+写完字段和内核分支后又撤掉了——因为那正是 `kRoleRing` 的重复身份。相关代码已 `git checkout` 还原，树干净。
+
+**现有机制的真实结构**（`expert_stream.cpp:4612-4650`）：
+
+```
+per-bank 窗口 = hot 集 (hot_cap) + ring 座席 (spill_cap)
+   spill_cap = min(spill_slots(capacity), capacity/2)      // NINFER_EXPERT_SPILL_PCT / _SLOTS 可覆盖
+   hot_cap   = capacity - spill_cap
+   pure_slru = slru_active && !regions_ && epoch_steps_==0  // 整窗 SLRU，无 ring
+```
+
+控制器已有对应行（`param_bus.h` 的 `hot_cap` / `spill_slots`），**这才是 ring 该有的接线方式**；
+"50/50" 就是这里的 hot/spill 配比（以及 `pure_slru` 时整窗 SLRU），不是第二套机制。
+
+**为什么它现在是宿主侧**（`expert_stream.cpp:203-214`）：
+
+> `device_admit_ring()` 搬"一个整池槽 ← 一个整 tier 槽"，除非 `host_->slot_bytes() == cache_->slot_bytes()` 就拒绝。
+> 三个 run 有三个步长（0.87 / 1.28 MiB …），tier 只按最宽 entry 定价一个槽宽 ⇒ 搬不进三个 run，
+> 于是 ring 退化成宿主侧固定座席（`NINFER_EXPERT_RING_SLOTS`）。
+
+**正确的改造（复用，不新开）**：把整槽拷贝改成**按平面拷贝**。
+
+- `host_->plane_offsets(bank, gu[3], dn[3], gu_high, dn_high)`（`host_expert_residency.h:955`）已经是**按 bank** 的，
+  说明 tier 里每个 run 的平面布局是各自独立的；槽*步长*统一，但平面*偏移*不统一——这正是整槽 memcpy 不成立的原因。
+- 于是把 `expert_stream.cpp:3006-3025` 的单次 `try_copy_bytes(slot_bytes)` 换成每个平面一次：
+  源 `arena + host_slot*host_->slot_bytes() + plane_offset_host`，目的 `pool + slot_offset(ring_slot) + plane_offset_pool`，
+  长度 `entry.{codes,high,scales}.bytes`。
+- 归属登记、generation、`adopt_resident_slot`、`hold_for_device` 全部不变；`NINFER_RING_DEVICE_ADMIT` 仍是唯一开关，
+  默认不开时行为与今天逐位一致。
+
+判据：`[prepare]` 从 **0.001 ms/layer** 抬到 ≥1 ms/layer（说明真在搬）、`rxpci` 从 3–4 抬到 ≥15 GB/s、
+生成 token 仍等于金标准 `760 1156 369 9859 …`。
+
+## P0.1 基准（固定计划，后续每步的比较尺子）
+
+| 量 | 值 |
+|---|---|
+| prefill / decode | 7.6 / **8.5 tok/s** |
+| 池 / 宿主区 | 14,829 / 9,000 MiB |
+| 驻留 | **24,704 / 73,728 = 33.5%** |
+| H2D 上传 | `[prepare] 0.001 ms/layer` |
+| 宿主腿 | `hit=550 miss=4687`（≈10.5%） |
+| token | `760 1156 369 9859 …`（金标准） |
+
+脚本：`.temp\kv\bench_plan.ps1`（`-Tag` / `-Extra`；固定 env 计划）。
+注意：二进制名是 **ninfer.exe**（不是 infer.exe），仓库目录名同理——这一条曾反复造成"路径不存在"的假失败。
+
+## 环境现状（阻断继续验证）
+
+本轮后段的运行开始**在启动阶段失败**（`loading weights` → `startup attempt failed | finalizing target` 之后无输出，
+150 s 超时被杀），连与基准完全相同的参数也复现。已确认无残留 `ninfer` 进程。
+在机器状态稳定之前，任何 A/B 都不可信——这也是为什么 P0.1 的"固定计划 + 同一命令"必须先于所有改动。
