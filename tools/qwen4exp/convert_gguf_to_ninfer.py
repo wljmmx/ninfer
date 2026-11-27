@@ -733,6 +733,11 @@ DFLASH_Q8_SINGLE = (
     ("attn_output.weight", "attention/output"),
     ("ffn_down.weight", "mlp/down"),
 )
+# Top-level draft projections that have to be Q8 as well: `feature_projection` is [2560, 12800] (the
+# five target layers' hidden states concatenated), and the bf16 dispatch is a fixed (n,k) whitelist
+# that has no (2560, 12800) entry - while the q8 dispatch does (`Q8N2560K12800`). Packaging it as q8
+# therefore runs on a shape the engine already implements instead of adding a kernel.
+DFLASH_Q8_TOP = (("fc.weight", "feature_projection"),)
 
 
 def merge_dflash_qkv(objs: list, bindings: dict, component: str) -> tuple:
@@ -788,6 +793,18 @@ def merge_dflash_qkv(objs: list, bindings: dict, component: str) -> tuple:
             obj.fmt = "q8_g32_fp16"
             obj.layout = "row_split_k128_v1"
             bindings[f"{component}/layers/{layer}/{bind}"] = {"object": obj.id}
+    # Top-level Q8 projections (see DFLASH_Q8_TOP).
+    for tag, _bind in DFLASH_Q8_TOP:
+        target = f"{component}.{tag}"
+        for obj in objs:
+            if obj.id != target:
+                continue
+            stacked, payload = q8_payload([obj])
+            obj.blob = payload
+            obj.bytes = len(payload)
+            obj.fmt = "q8_g32_fp16"
+            obj.layout = "row_split_k128_v1"
+            bindings[f"{component}/{_bind}"] = {"object": obj.id}
     return [o for o in objs if o.id not in drop] + added, bindings
 
 
@@ -935,6 +952,33 @@ def quantize_q8_row_split(values) -> bytes:
     codes = np.clip(np.rint(blocks / scale), -127, 127).astype(np.int8)
     return encode_row_split(torch.from_numpy(codes), torch.from_numpy(scale[:, :, 0].astype(np.float16)),
                             "q8_g32_fp16", (rows, width))
+
+
+def reencode_text_head(objs: list) -> list:
+    """Encode the LM head as `q5_g64_fp16` / `row_split_k128_v1`.
+
+    `ops::linear_topk` - the top-k head path the speculative decoder uses - implements four head
+    profiles and the GGUF block formats are none of them ("unsupported head profile (qtype=14 ...)").
+    The reference artifact stores this head as q5 row-split, which is the profile the engine runs, so
+    the values are dequantised from the source and re-encoded at the same 5 bits.
+    """
+    import gguf
+    for obj in objs:
+        if obj.id != "text.output.weight":
+            continue
+        rows, cols = obj.shape
+        with open(obj.src.path, "rb", buffering=0) as f:
+            f.seek(obj.src_offset)
+            raw = f.read(obj.bytes)
+        qtype = gguf.GGMLQuantizationType[obj.src_type]
+        values = gguf.quants.dequantize(np.frombuffer(raw, dtype=np.uint8), qtype)
+        values = np.asarray(values, dtype=np.float32).reshape(rows, cols)
+        payload = quantize_q5_row_split(values)
+        obj.blob = payload
+        obj.bytes = len(payload)
+        obj.fmt = "q5_g64_fp16"
+        obj.layout = "row_split_k128_v1"
+    return objs
 
 
 def override_shared_expert(objs: list, reference: str) -> int:
@@ -1187,6 +1231,8 @@ def main() -> int:
     text_objs, bindings = expand_text(text_objs, text_cfg.get("layer_types", []),
                                       int((text_cfg.get("ple") or {}).get("layer_ids", [1])[0]))
     text_objs, bindings = merge_stacked_pairs(text_objs, bindings)
+    # The head has to be the row-split q5 profile `linear_topk` implements (see reencode_text_head).
+    text_objs = reencode_text_head(text_objs)
     # After the merge, so the a|b control parent is permuted as one 96-row object rather than as two
     # halves that the merge would then copy verbatim.
     apply_gdn_tiling(text_objs, text_cfg, text_cfg.get("layer_types", []))

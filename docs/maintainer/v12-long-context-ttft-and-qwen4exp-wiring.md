@@ -1783,5 +1783,26 @@ PCIe 字节被 T 除，正好把 60% 宿主腿的问题降到可接受区间。
 **磁盘状态**：按用户要求只保留 `-v6`（71.36 GiB）与参考件，v2/v3/v4/v5 及最早的无后缀容器共 15 个文件已删除，
 R 盘可用从 1079 GiB 回到 **1367 GiB**。源 GGUF 全部保留，可随时重转。
 
+## v6 已与参考件对齐：投机路径剩余的缺陷在引擎侧（2026-11-27）
+
+继续修下去又清掉两个"打包 vs 引擎"的歧义，**都用参考件做了对照**：
+
+| 报错 | 判定 | 处理 |
+|---|---|---|
+| `bf16 linear: unsupported shape (n=2560 k=12800 t=1024)` | bf16 分发是固定 (n,k) 白名单，没有 (2560,12800)；而 **q8 分发里已有 `Q8N2560K12800`** | draft 的 `feature_projection`（5 个 target 层 × 2560 拼接）改存 `q8_g32_fp16`/`row_split_k128_v1`，走引擎已实现的形状，不新增 kernel |
+| `linear_topk: unsupported head profile (qtype=14 head_rows=248320 input_rows=2560)` | `linear_topk` 只接受四种头档，GGUF 块格式不在内；参考件的 `text/output_head` 是 `q5_g64_fp16`/`row_split_k128_v1` | 转换器把 LM head 反量化后重编码为 q5 行分裂（同 5 bit，不是换精度档）；**重编码后主路径 24 token 仍逐位等于金标准** `760 1156 369 9859 …` |
+| `linear: weight n/k must be positive`（prefill） | **参考件在同一位置、同一错误失败** | ⇒ 与打包无关，是引擎侧 draft/target 装配缺陷 |
+
+前两条让 v6 通过了 draft 的 config、bf16、Q8、父区域融合、头档全部检查；第三条是当前边界。
+
+**结论（可复现）**：
+
+- `qwen4exp-iq3_xxs-v6.ninfer` 打包层面已与参考件同级：主路径数值正确、draft 全部参数按参考件的形状/格式/父区域约定绑定；
+- `--spec dflash2` 现在两条容器都停在 `linear: weight n/k must be positive`（`phase=prefill`），
+  错误不带参数名，下一次要做的第一件事是给这条报错加上"哪个参数、n/k 各是多少"的上下文，再定位到是哪个投影的 view 解析出 0 维。
+
+（提交：转换器 `ad5574c5` + 本轮 head/Q8 两项；台账本条。）
+
+
 
 
