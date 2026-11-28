@@ -32,7 +32,7 @@ struct PleReadStats {
 
 struct PlePrepareOptions {
     std::uint32_t max_positions = 0; // Maximum T*B, not max(T)*max(B).
-    std::uint32_t windows       = 2;
+    std::uint32_t windows       = 4;
     std::uint32_t io_depth      = 128;
     std::size_t cache_bytes     = 64ULL * 1024 * 1024;
     CpuAffinity affinity;

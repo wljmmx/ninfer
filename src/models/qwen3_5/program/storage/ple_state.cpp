@@ -61,7 +61,7 @@ make_ple_stage(const execution::Parameters& parameters, const DeviceContext& con
     // `prefill_chunk` prepared positions: one wide prefill row, or a batch rectangle of at most that
     // many columns, and the stage refuses a window wider than that.
     options.max_positions = prefill_chunk;
-    options.windows       = 2;
+    options.windows       = 4;
     const auto built_at = std::chrono::steady_clock::now();
     auto stage = std::make_unique<qwen4_exp::PleTextStage>(
         *parameters.text.ple_table, parameters.text.ple_eos, context, ple_layers(parameters),
