@@ -3967,3 +3967,34 @@ decode 12.1 tok/s   （金标准 MATCH）
 
 下一步：把 layer 循环的 eager 入队改成 graph capture 路径（`run_prepared` 的 `executable` 分支已存在，
 缺的是让 capture 通过 —— 台账里记过卡在 `layer needs host fetch`，即每层路由回读）。
+### 2026-11-28 ㊷ 把 75 ms 摊到每次提交上：**648 次 × 116 µs**，而单次提交理应 8–12 µs
+
+每层的 op 数（`[census]` 与 `[layer]` 实测）：GGML linear 7.6、mix 系列 ~2.9、route 1、ensure 1、
+其余 ~1 ⇒ **约 13.5 次/层**，48 层 ⇒ **约 648 次提交/token**。
+
+```
+75 ms / 648 = 116 µs / 次
+```
+
+而一次 kernel 提交的合理成本是 **8–12 µs**（648 次只该占 6–8 ms）。
+⇒ **每次提交多出约 100 µs**，这 100 µs 才是 75 ms 的主体，**不是"op 太多"**。
+
+已排除的解释：不是 GPU（4.7 ms）、不是 PCIe（已 98% 墙）、不是采样（0.0）、不是每 token 那次整卡同步（已删，㊶）。
+
+**每层已知的串行点**：
+| 串行点 | 每层 | ×48 |
+|---|---|---|
+| `route` 回读（D2H + 等） | 0.2–0.4 ms | **10–19 ms** |
+| `ensure` 的上传 drain | 0.3–0.9 ms | 14–43 ms（已到带宽墙） |
+
+剩下的 ~50 ms 只能是**每个 op 自身的隐蔽等待**。按可疑度排序，要逐个查：
+1. `CUDA_CHECK(cudaGetLastError())` 每次 launch 后调用（驱动往返）；
+2. `kernel_census_note` 每次 launch 加全局锁（census 关闭时早退，但要确认真的早退）；
+3. `ops::linear` / `ops::scatter` 等 wrapper 里的 policy 校验、workspace 分配、arena 锁；
+4. 是否有 `cudaEventRecord` / `cudaStreamQuery` 混在每个 op 里。
+
+### 与 Strata 的差别（要点）
+
+Strata 的热循环里**没有 per-op 的主机提交**，也**不把路由结果读回主机**：
+路由输出留在设备上，由 grouped GEMM 直接消费。我们的路径是"每层把 ids 读回主机 → 主机决定搬哪些专家 →
+主机逐个下发 13 次"，**每层一次往返 + 648 次提交**，这是结构性的差别。
