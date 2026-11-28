@@ -36,36 +36,77 @@ ArtifactExpertReader::ArtifactExpertReader(std::filesystem::path path)
     : reader_(std::move(path)), files_(reader_.directory().files.size()),
       mode_(expert_read_mode(reader_.path(), reader_.file_bytes())) {}
 
-bool ArtifactExpertReader::begin_entry(const ExpertFileEntry& entry,
-                                       std::span<std::byte> destination,
-                                       DirectReadState& state) const {
-    // Only the shape the tier actually meets is pre-read: one chunk, whole image, one file, aligned
-    // on both sides. Anything else keeps the synchronous path, which is what makes this safe to add
-    // beside read_entry rather than in place of it.
-    if (entry.chunks.size() != 1) { return false; }
-    const auto& chunk = entry.chunks.front();
-    if (chunk.image_offset != 0 || chunk.bytes != entry.image_bytes ||
-        destination.size() < entry.image_bytes) {
-        return false;
+bool ArtifactExpertReader::begin_entry(
+    const ExpertFileEntry& entry, std::span<std::byte> destination,
+    std::vector<std::unique_ptr<DirectReadState>>& states) const {
+    // One state per chunk. An expert image is the gate/up/down planes as separate chunks, so the
+    // single-chunk restriction this started with declined every entry; each chunk now gets its own
+    // read. A chunk whose prefix is page aligned goes direct and its remainder is read buffered at
+    // join time, which keeps the tier's own layout (images that are not page multiples) eligible.
+    states.clear();
+    if (entry.chunks.empty() || destination.size() < entry.image_bytes) { return false; }
+    std::vector<std::pair<std::size_t, DirectReadState*>> issued;
+    for (const auto& chunk : entry.chunks) {
+        if (chunk.image_offset > entry.image_bytes ||
+            chunk.bytes > entry.image_bytes - chunk.image_offset) {
+            return false;
+        }
+        if (chunk.image_offset + chunk.bytes > destination.size()) { return false; }
+        const auto segments = resolve(chunk.file_index, chunk.file_offset, chunk.bytes);
+        for (const auto& segment : segments) {
+            auto target = destination.subspan(
+                static_cast<std::size_t>(chunk.image_offset) +
+                    static_cast<std::size_t>(segment.destination_offset),
+                static_cast<std::size_t>(segment.bytes));
+            std::size_t head = target.size();
+            const bool aligned = direct_aligned(mode_, segment.file_offset, target.size(),
+                                                target.data());
+            if (!aligned) {
+                if (mode_ != ReadMode::Direct) { return false; }
+                if (segment.file_offset % kPayloadAlignment != 0 ||
+                    reinterpret_cast<std::uintptr_t>(target.data()) % kPayloadAlignment != 0) {
+                    return false;
+                }
+                head = target.size() - (target.size() % kPayloadAlignment);
+                if (head == 0) { return false; }
+            }
+            // A segment that cannot be issued leaves the caller on read_entry; the states issued so
+            // far are joined and discarded by it, so nothing is lost.
+            states.push_back(std::make_unique<DirectReadState>());
+            auto& input = file(segment.file_index);
+            input.begin_direct_read(segment.file_offset, target.first(head), *states.back());
+            InflightRead info;
+            info.file_index = segment.file_index;
+            if (head < target.size()) {
+                info.tail_offset = segment.file_offset + head;
+                info.tail_bytes  = target.size() - head;
+                info.tail_dest   = target.data() + head;
+            }
+            inflight_[states.back().get()] = info;
+        }
     }
-    const auto segments = resolve(chunk.file_index, chunk.file_offset, chunk.bytes);
-    if (segments.size() != 1) { return false; }
-    const auto& segment = segments.front();
-    auto target = destination.subspan(static_cast<std::size_t>(segment.destination_offset),
-                                      static_cast<std::size_t>(segment.bytes));
-    if (!direct_aligned(mode_, segment.file_offset, target.size(), target.data())) { return false; }
-    auto& input = file(segment.file_index);
-    input.begin_direct_read(segment.file_offset, target, state);
-    inflight_[&state] = segment.file_index;
-    return true;
+    (void)issued;
+    return !states.empty();
 }
 
-std::size_t ArtifactExpertReader::complete_entry(DirectReadState& state) const {
-    const auto it = inflight_.find(&state);
-    if (it == inflight_.end()) { return 0; }
-    const auto index = it->second;
-    inflight_.erase(it);
-    return file(index).complete_direct_read(state);
+std::size_t ArtifactExpertReader::complete_entry(
+    std::vector<std::unique_ptr<DirectReadState>>& states) const {
+    std::size_t total = 0;
+    for (auto& state : states) {
+        const auto it = inflight_.find(state.get());
+        if (it == inflight_.end()) { continue; }
+        const auto info = it->second;
+        inflight_.erase(it);
+        auto& input = file(info.file_index);
+        std::size_t got = input.complete_direct_read(*state);
+        if (info.tail_bytes != 0) {
+            input.read_exact(info.tail_offset, {info.tail_dest, info.tail_bytes});
+            got += info.tail_bytes;
+        }
+        total += got;
+    }
+    states.clear();
+    return total;
 }
 InputFile& ArtifactExpertReader::file(std::size_t file_index) const {
     if (file_index >= files_.size()) {

@@ -77,8 +77,9 @@ public:
 
     // port (sm_89): the async pair behind read_entry; see ExpertBlobReader::begin_entry.
     bool begin_entry(const ExpertFileEntry& entry, std::span<std::byte> destination,
-                     DirectReadState& state) const override;
-    std::size_t complete_entry(DirectReadState& state) const override;
+                     std::vector<std::unique_ptr<DirectReadState>>& states) const override;
+    std::size_t complete_entry(
+        std::vector<std::unique_ptr<DirectReadState>>& states) const override;
     [[nodiscard]] const Reader& reader() const noexcept { return reader_; }
 
 private:
@@ -94,7 +95,16 @@ private:
     // port (sm_89): chosen once from the volume; see expert_read_mode.
     // Which file each in-flight direct read belongs to, so complete_entry can join it on the handle
     // that issued it (InputFile::complete_direct_read is a member of that handle).
-    mutable std::unordered_map<const DirectReadState*, std::size_t> inflight_;    ReadMode mode_ = ReadMode::Buffered;
+    // The tail of an entry that is not a whole number of pages: the aligned prefix goes direct and
+    // this remainder is read buffered when the read is joined, so an image whose size is not a page
+    // multiple still gets an async read instead of declining.
+    struct InflightRead {
+        std::size_t file_index   = 0;
+        std::uint64_t tail_offset = 0;
+        std::size_t tail_bytes    = 0;
+        std::byte* tail_dest      = nullptr;
+    };
+    mutable std::unordered_map<const DirectReadState*, InflightRead> inflight_;    ReadMode mode_ = ReadMode::Buffered;
 };
 
 } // namespace ninfer::artifact

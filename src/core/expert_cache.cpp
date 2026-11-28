@@ -1348,7 +1348,7 @@ std::vector<std::uint64_t> bank_generation;
         int expert        = -1;
         std::byte* dest   = nullptr;
         std::size_t bytes = 0;
-        std::unique_ptr<artifact::DirectReadState> state;
+        std::vector<std::unique_ptr<artifact::DirectReadState>> states;
     };
     std::vector<ReadAhead> pending_reads;
 
@@ -1363,12 +1363,24 @@ std::vector<std::uint64_t> bank_generation;
     }
 
     bool prefetch_read(ExpertCacheKey key, std::byte* dest, std::size_t bytes) {
+        static std::atomic<unsigned> calls{0}, declined{0};
+        ++calls;
         const auto* file = find_file(key.bank, key.expert);
-        if (file == nullptr || file->image_bytes != bytes) { return false; }
-        auto state = std::make_unique<artifact::DirectReadState>();
-        if (!file_reader->begin_entry(*file, {dest, bytes}, *state)) { return false; }
+        if (file == nullptr || file->image_bytes != bytes) {
+            if ((++declined % 256u) == 1u) {
+                std::fprintf(stderr, "[read-ahead] declined=%u/%u no-file\n", declined.load(), calls.load());
+            }
+            return false;
+        }
+        std::vector<std::unique_ptr<artifact::DirectReadState>> states;
+        if (!file_reader->begin_entry(*file, {dest, bytes}, states)) {
+            if ((++declined % 256u) == 1u) {
+                std::fprintf(stderr, "[read-ahead] declined=%u/%u begin-false\n", declined.load(), calls.load());
+            }
+            return false;
+        }
         pending_reads.push_back({static_cast<int>(key.bank), static_cast<int>(key.expert), dest,
-                                  bytes, std::move(state)});
+                                  bytes, std::move(states)});
         return true;
     }
 
@@ -1379,7 +1391,7 @@ std::vector<std::uint64_t> bank_generation;
                 pending.dest != dest || pending.bytes != bytes) {
                 continue;
             }
-            const auto got = file_reader->complete_entry(*pending.state);
+            const auto got = file_reader->complete_entry(pending.states);
             pending_reads.erase(pending_reads.begin() + static_cast<std::ptrdiff_t>(i));
             return got == bytes;
         }

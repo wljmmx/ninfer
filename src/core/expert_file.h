@@ -68,14 +68,15 @@ public:
     // read_entry; `complete_entry` returns the bytes it produced, which the caller checks against the
     // entry image before trusting them, so a pre-read can only ever save work.
     virtual bool begin_entry(const ExpertFileEntry& entry, std::span<std::byte> destination,
-                             artifact::DirectReadState& state) const {
+                             std::vector<std::unique_ptr<artifact::DirectReadState>>& states) const {
         (void)entry;
         (void)destination;
-        (void)state;
+        (void)states;
         return false;
     }
-    virtual std::size_t complete_entry(artifact::DirectReadState& state) const {
-        (void)state;
+    virtual std::size_t complete_entry(
+        std::vector<std::unique_ptr<artifact::DirectReadState>>& states) const {
+        (void)states;
         return 0;
     }    virtual void read_entry_cached(const ExpertFileEntry& entry,
                                    std::span<std::byte> destination) const {
