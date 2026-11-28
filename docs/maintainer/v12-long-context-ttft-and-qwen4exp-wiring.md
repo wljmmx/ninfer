@@ -5003,3 +5003,50 @@ CPU 半的现状是"参考实现未优化"，不是"形状不可能"。**这与�
 
 **状态**：默认配置金标准 MATCH、decode 18.6；CPU 路径仍默认关闭；融合内核 4561→3400 µs/专家。
 
+
+### 2026-11-28 70. 看 Strata 的实现后，69. 的边界**被推翻**：q8×int8 + gather 解码 + 行池
+
+按用户指引读了 `H:\TeleAgentWorks\.temp\strata-official\src\kernels\cpu\`，Strata 的 CPU 专家路径与
+我们这条参考实现是两回事：
+
+| 环节 | 我们（`ggml.cpp`） | Strata（`iq_avx2.cpp`） |
+|---|---|---|
+| 激活 | BF16，每元素转换 | **q8_K 量化**（`q8k_quant_parity.cpp`，每层/每窗口一次） |
+| 权重解码 | 逐块写 FP32 数组 | **寄存器内 gather**：`_mm256_set_epi32(iq3xxs_grid[q0..q7])` + `even_signs.v[...]` 四掩码 |
+| 乘加 | FP32 FMA，8 值/次 | **`maddubs`，32 个 int8/次**（VNNI 变体用 `vpdpbusd`） |
+| 并行 | `CpuExecutionView /*execution*/` —— 形参注释掉，**零并行** | **行池**（`pool.cpp` + `pool_affinity_win.hpp`），按行切 `gu_rows/down_rows` |
+
+**Strata 自己的实测**（同一颗 14900K 家族，`iq_avx2.cpp:314-315`）：
+
+> IQ3_XXS: the grid entries and the four even-sign masks each by one gather.
+> **P-core gate/up rows at three tokens: 0.26 → 0.24 ms.**
+
+以及 `iq_avx2.cpp:178`：
+
+> the pool **streams the expert rows from DRAM at ~25 GB/s**
+
+⇒ 一个 IQ3_XXS 专家：**单 P-core 约 0.45 ms（gate/up 0.24 + down 约 0.2）**；
+但**行池是 DRAM 受限的 25 GB/s**，而一个专家只有 **0.55 MB** ⇒ 下限 **≈22 µs**。
+
+**结论（撤回 69.）**
+
+| 实现 | 每专家 | 对比上传 26.7 µs |
+|---|---|---|
+| 我们的参考实现 | 3400 µs | 127× |
+| 我们的融合+FP32 AVX2 | 3400 µs（已改） | 127× |
+| 教科书式"解码成 FP32 + 点积" | 400–600 µs（我 69. 的估计） | 15–22× |
+| **Strata 形态（q8×int8 + gather + 行池）** | **≈22–30 µs** | **持平或更好** |
+
+我把"1 列不可能"当成了物理，其实是我只走到"FP32 解码 + 浮点点积"那一步就下了结论。
+**用户说的"Strata 本身就是 CPU 侧就地计算"是对的**，而且它的数字说明 CPU 侧在 1 列也能与上传持平。
+
+**下一步（可直接照搬的规格）**：在 `ggml.cpp` 里按 `Fmt32<18>` 的形态重写 IQ3_XXS 路径——
+① 每 token 把激活量化到 q8（一次 2560 值，成本可忽略）；
+② 每 32 值：`g = set_epi32(iq3xxs_grid[q0..q7])`、`sgn = even_signs4(w)`、`sc = 2*(w>>28)+1`，
+   `maddubs` 与 q8 激活求点积；
+③ 用 `CpuExecutionView::run` + `worker.range/barrier` 做**行并行**（现在完全没用）。
+判据：`[cpu-half]` 每专家 ≤ 60 µs，金标准 MATCH（与 `decode_ggml_iq3_xxs` 逐位比对块解码作前置）。
+
+**状态**：默认配置 MATCH、decode 18.6；CPU 路径默认关闭；已落地的融合内核保留（对这条新路径的
+float 备用腿仍有价值）。
+
