@@ -5914,3 +5914,28 @@ prefill 时 CPU 半只接 ~10% 的路由（实测 cpu pairs 53–56 / 550），d
 **D. 下一步（留给下一轮）**
 真正的 5–6× 需要**层内批量**：把一层 4–10 条路由的 2500–6000 行一次性交给一次集合操作，
 而不是每条路由开一次；这样每工人 300–700 行，8 个 P-core 才有意义。
+
+### 2026-11-28 93. 层内批量的设计（未实现，留给下一轮；附位精确约束）
+
+**为什么现在停在这里**：第 92 条的门槛 + `NINFER_CPU_TEAM_SIZE=4` 已经把 prefill 拿到 +13%，
+再往上要走的是"层内批量"，它要动 **workspace 容量** 与 **down 阶段的累加顺序**，
+而这两处都触碰位精确性；半途停下比留着没验证的改动更安全。
+
+**设计（已核对每一位精确性要求）**
+
+1. **gate/up 一趟收全部路由**：把本 token 参与的路由展平成 (route, row)，
+   总数 = `routes × Intermediate`（当前 4–10 × 640 = 2560–6400 行），一次 `execution.run`。
+   每工人 320–1600 行 ⇒ 8 个 P-core 才有意义（现在 640 行/路由只能喂 2–4 个）。
+2. **workspace 扩容**：`product` 从 `Intermediate` 扩到 `TopK × Intermediate`（10×640 floats = 25 KB），
+   `capacity()` 相应改为 `(2*Hidden + TopK*Intermediate) * sizeof(float) + 256`。
+3. **批量量化**：两趟收集之间，主线程对每个路由的 640 个值各做一次 `quantise_q8_0`，
+   `down_q/down_scale` 也要变成每路由一份（10 × 640 int8 + 10 × 20 float）。
+4. **down 阶段改成 d 主序、路由在内层**：
+   `for d in my_range: for r in routes: out_row[d] += coef[r] * dot(route r, d)`。
+   这样每个 d 只由一个线程写，**且加法顺序仍是 route 0,1,2…**，与现在的 route 主序**逐位相同**——
+   这是唯一能既并行又不动位序的写法；若改成 (route, d) 展平，同一 d 会被多线程 read-modify-write。
+5. 其余不变：`[a8-check]` / probe 留在收集阶段；浮点腿保持串行。
+
+**预期**：gate/up 在 8 P-core 上 4–5×（当前 640 行/路由只有 1.5–1.9×），
+prefill 端到端再 +5–10%（第 92 条已 +13%，那一档是靠 4 工人 + 门槛拿到的）。
+**收益上限仍受政策限制**：decode 时 CPU 半拿不到路由，所以这一整套只影响 prefill。
