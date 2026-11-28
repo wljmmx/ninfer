@@ -21,6 +21,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -479,15 +480,27 @@ inline void a8_half_decode(const std::uint8_t* blk, int j, int half, __m256i& g,
     } else if constexpr (TY == kA8Iq3Xxs) {
         // 98 B: eight 4-value grid entries per half (byte k) and one word of four 7-bit sign indices
         // (bits j and j+4 of each cover its pair of grids) plus the 4-bit scale.
+        //
+        // The grid entries are four bytes each, so eight of them are eight scalar loads plus a
+        // `set_epi32` - which is what strata replaced with one `vpgatherdd` in Fmt32<118>, measuring
+        // 0.26 -> 0.24 ms per gate/up expert. NINFER_A8_SCALAR_GRID keeps the scalar form for the A/B.
         const std::uint8_t* q = blk + 2 + 16 * j + 8 * half;
-        g = _mm256_set_epi32(static_cast<int>(core::kIq3xxsGrid[q[7]]),
-                             static_cast<int>(core::kIq3xxsGrid[q[6]]),
-                             static_cast<int>(core::kIq3xxsGrid[q[5]]),
-                             static_cast<int>(core::kIq3xxsGrid[q[4]]),
-                             static_cast<int>(core::kIq3xxsGrid[q[3]]),
-                             static_cast<int>(core::kIq3xxsGrid[q[2]]),
-                             static_cast<int>(core::kIq3xxsGrid[q[1]]),
-                             static_cast<int>(core::kIq3xxsGrid[q[0]]));
+        static const bool scalar_grid = std::getenv("NINFER_A8_GATHER") == nullptr;
+        if (scalar_grid) {
+            g = _mm256_set_epi32(static_cast<int>(core::kIq3xxsGrid[q[7]]),
+                                 static_cast<int>(core::kIq3xxsGrid[q[6]]),
+                                 static_cast<int>(core::kIq3xxsGrid[q[5]]),
+                                 static_cast<int>(core::kIq3xxsGrid[q[4]]),
+                                 static_cast<int>(core::kIq3xxsGrid[q[3]]),
+                                 static_cast<int>(core::kIq3xxsGrid[q[2]]),
+                                 static_cast<int>(core::kIq3xxsGrid[q[1]]),
+                                 static_cast<int>(core::kIq3xxsGrid[q[0]]));
+        } else {
+            g = _mm256_i32gather_epi32(reinterpret_cast<const int*>(core::kIq3xxsGrid),
+                                       _mm256_cvtepu8_epi32(
+                                           _mm_loadl_epi64(reinterpret_cast<const __m128i*>(q))),
+                                       4);
+        }
         const std::uint32_t w = core::detail::load_u32(blk + 2 + 64 + 8 * j + 4 * half);
         sgn = sign32(core::kIq2xsSigns[w & 127], core::kIq2xsSigns[(w >> 7) & 127],
                      core::kIq2xsSigns[(w >> 14) & 127], core::kIq2xsSigns[(w >> 21) & 127]);
@@ -495,17 +508,32 @@ inline void a8_half_decode(const std::uint8_t* blk, int j, int half, __m256i& g,
     } else if constexpr (TY == kA8Iq3S) {
         // 110 B: 4-value grid entries (8 per half), the ninth index bit as bit k of the half's qh
         // byte, four explicit sign bytes per half, and one scale byte per 64 values (low nibble first).
+        // Strata's Fmt32<121> builds the eight nine-bit indices in a register and reads them with one
+        // `vpgatherdd` (0.40 -> 0.27 ms a gate/up expert on a 14900KF); the scalar form is kept behind
+        // NINFER_A8_SCALAR_GRID for the A/B.
         const std::uint8_t* q = blk + 2 + 16 * j + 8 * half;
         const int h           = blk[66 + 2 * j + half];
-        g = _mm256_set_epi32(
-            static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[7]) | (((h >> 7) & 1) << 8)]),
-            static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[6]) | (((h >> 6) & 1) << 8)]),
-            static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[5]) | (((h >> 5) & 1) << 8)]),
-            static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[4]) | (((h >> 4) & 1) << 8)]),
-            static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[3]) | (((h >> 3) & 1) << 8)]),
-            static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[2]) | (((h >> 2) & 1) << 8)]),
-            static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[1]) | (((h >> 1) & 1) << 8)]),
-            static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[0]) | ((h & 1) << 8)]));
+        static const bool scalar_grid = std::getenv("NINFER_A8_GATHER") == nullptr;
+        if (scalar_grid) {
+            g = _mm256_set_epi32(
+                static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[7]) | (((h >> 7) & 1) << 8)]),
+                static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[6]) | (((h >> 6) & 1) << 8)]),
+                static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[5]) | (((h >> 5) & 1) << 8)]),
+                static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[4]) | (((h >> 4) & 1) << 8)]),
+                static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[3]) | (((h >> 3) & 1) << 8)]),
+                static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[2]) | (((h >> 2) & 1) << 8)]),
+                static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[1]) | (((h >> 1) & 1) << 8)]),
+                static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[0]) | ((h & 1) << 8)]));
+        } else {
+            const __m256i low_index = _mm256_cvtepu8_epi32(
+                _mm_loadl_epi64(reinterpret_cast<const __m128i*>(q)));
+            const __m256i high_bit = _mm256_and_si256(
+                _mm256_sllv_epi32(_mm256_set1_epi32(h),
+                                  _mm256_setr_epi32(8, 7, 6, 5, 4, 3, 2, 1)),
+                _mm256_set1_epi32(0x100));
+            g = _mm256_i32gather_epi32(reinterpret_cast<const int*>(core::kIq3sGrid),
+                                       _mm256_or_si256(low_index, high_bit), 4);
+        }
         sgn = sign_bits(core::detail::load_u32(blk + 74 + 8 * j + 4 * half));
         const int sf = half == 0 ? (blk[106 + j] & 0x0f) : (blk[106 + j] >> 4);
         m0 = m1 = dw * static_cast<float>(1 + 2 * sf);
@@ -584,8 +612,11 @@ inline float a8_gate_row_dot_at(const std::uint8_t* base, QType format, int colu
 // code is (q-1), so the unsigned codes go into maddubs and the activation's pair sums come back out -
 // `c*q - q`, everything at int16 level, so the per-block sum is the generic dot's exactly. This is the
 // down matrix of thirty of the forty-eight layers, the widest format coverage of anything here.
-inline float a8_q2_0_dot_at(const std::uint8_t* base, int columns, const float* act_scale,
-                            const std::int8_t* act_q) {
+// The 128-bit expansion, kept as the reference this widening is measured against: `NINFER_A8_Q2_0_128`
+// selects it and `a8_format_check` would catch a difference if one appeared (same codes, same order,
+// same association - the widening is the unpack, not the arithmetic).
+inline float a8_q2_0_dot_at_128(const std::uint8_t* base, int columns, const float* act_scale,
+                                const std::int8_t* act_q) {
     const __m128i m3    = _mm_set1_epi8(3);
     const __m128i ones  = _mm_set1_epi16(1);
     const __m128i ones8 = _mm_set1_epi8(1);
@@ -616,8 +647,55 @@ inline float a8_q2_0_dot_at(const std::uint8_t* base, int columns, const float* 
             const __m128i d1 = _mm_sub_epi16(_mm_maddubs_epi16(k1, y1), _mm_maddubs_epi16(ones8, y1));
             const __m128 f   = _mm_add_ps(_mm_cvtepi32_ps(_mm_madd_epi16(d0, ones)),
                                           _mm_cvtepi32_ps(_mm_madd_epi16(d1, ones)));
-            acc = _mm_add_ps(acc,
-                             _mm_mul_ps(_mm_set1_ps(dw * act_scale[2 * b + k]), f));
+            acc = _mm_add_ps(acc, _mm_mul_ps(_mm_set1_ps(dw * act_scale[2 * b + k]), f));
+        }
+    }
+    alignas(16) float lane[4];
+    _mm_store_ps(lane, acc);
+    return (lane[0] + lane[1]) + (lane[2] + lane[3]);
+}
+
+inline float a8_q2_0_dot_at(const std::uint8_t* base, int columns, const float* act_scale,
+                            const std::int8_t* act_q) {
+    static const bool legacy = std::getenv("NINFER_A8_Q2_0_128") != nullptr;
+    if (legacy) { return a8_q2_0_dot_at_128(base, columns, act_scale, act_q); }
+    const __m256i m3    = _mm256_set1_epi8(3);
+    const __m256i ones  = _mm256_set1_epi16(1);
+    const __m256i ones8 = _mm256_set1_epi8(1);
+    const int blocks    = columns / 64;
+    __m128 acc          = _mm_setzero_ps();
+    for (int b = 0; b < blocks; ++b) {
+        const std::uint8_t* blk = base + static_cast<std::size_t>(b) * 18u;
+        const float dw          = core::detail::half_at(blk);
+        // Sixteen code bytes -> sixty-four codes, expanded in 256-bit lanes: the lower lane holds the
+        // block's first eight bytes and the upper lane the same block shifted by eight, so each lane's
+        // `unpacklo_epi8` sees the eight bytes it owns and the two permutes at the end put the values
+        // back in order (0..31, 32..63). Same codes, same order as the 128-bit form - only half the
+        // unpack instructions.
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 2));
+        const __m256i q   = _mm256_set_m128i(_mm_srli_si128(raw, 8), raw);
+        const __m256i c0  = _mm256_and_si256(q, m3);
+        const __m256i c1  = _mm256_and_si256(_mm256_srli_epi16(q, 2), m3);
+        const __m256i c2  = _mm256_and_si256(_mm256_srli_epi16(q, 4), m3);
+        const __m256i c3  = _mm256_and_si256(_mm256_srli_epi32(q, 6), m3);
+        const __m256i t01 = _mm256_unpacklo_epi8(c0, c1);
+        const __m256i t23 = _mm256_unpacklo_epi8(c2, c3);
+        const __m256i low = _mm256_unpacklo_epi16(t01, t23); // values 0..15 | 32..47
+        const __m256i high = _mm256_unpackhi_epi16(t01, t23); // values 16..31 | 48..63
+        const __m256i k0 = _mm256_permute2x128_si256(low, high, 0x20); // values 0..31
+        const __m256i k1 = _mm256_permute2x128_si256(low, high, 0x31); // values 32..63
+        for (int chunk = 0; chunk < 2; ++chunk) {
+            const __m256i codes = chunk == 0 ? k0 : k1;
+            const __m256i y = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i*>(act_q + 64 * b + 32 * chunk));
+            const __m256i d = _mm256_sub_epi16(_mm256_maddubs_epi16(codes, y),
+                                               _mm256_maddubs_epi16(ones8, y));
+            const __m256i p = _mm256_madd_epi16(d, ones);
+            // Exactly the 128-bit form's association: values 0..15 fold into 16..31 lane by lane, then
+            // the four lanes accumulate the block scale - so widening this changes no bit.
+            const __m128 f = _mm_add_ps(_mm_cvtepi32_ps(_mm256_castsi256_si128(p)),
+                                        _mm_cvtepi32_ps(_mm256_extracti128_si256(p, 1)));
+            acc = _mm_add_ps(acc, _mm_mul_ps(_mm_set1_ps(dw * act_scale[2 * b + chunk]), f));
         }
     }
     alignas(16) float lane[4];
@@ -760,6 +838,10 @@ inline void a8_format_check() {
     };
     constexpr int kRows  = 32;
     constexpr int kWide  = 2560;
+    static const int bench_reps = [] {
+        const char* text = std::getenv("NINFER_A8_BENCH");
+        return text != nullptr ? std::atoi(text) : 0;
+    }();
     std::uint32_t state  = 0x2545f491u;
     const auto next      = [&state] {
         state = state * 1664525u + 1013904223u;
@@ -808,6 +890,55 @@ inline void a8_format_check() {
                      "= %.3e | int8 cost vs bf16 the same row = %.3e | max|value|=%.6g "
                      "sum|terms| up to %.6g\n",
                      item.name, item.columns, kRows, worst, int8_cost, scale_max, norm_max);
+        // The one measurement the tier cannot spoil: the kernel over these rows, best of `reps`. A
+        // gate/up expert is 640 rows of each bank, a down expert 2560 rows, so the per-expert figure is
+        // the per-row one multiplied out - and the same rows for every format, which is what makes the
+        // formats comparable at all.
+        if (bench_reps > 0) {
+            double best = 1e30;
+            float sink  = 0.0f;
+            for (int rep = 0; rep < bench_reps; ++rep) {
+                const auto begin = std::chrono::steady_clock::now();
+                float acc        = 0.0f;
+                for (int r = 0; r < kRows; ++r) {
+                    const std::uint8_t* row = rows.data() + static_cast<std::size_t>(r) * stride;
+                    acc += item.down ? a8_down_row_dot_at(row, item.format, item.columns, scale, q8)
+                                     : a8_gate_row_dot_at(row, item.format, item.columns, scale, q8);
+                }
+                best = std::min(
+                    best, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() -
+                                                                   begin)
+                              .count() /
+                              static_cast<double>(kRows));
+                sink += acc;
+            }
+            const double rows_per_expert = item.down ? 2560.0 : 1280.0;
+            std::fprintf(stderr,
+                         "[a8-bench] format=%s us_per_row=%.3f per_expert=%.1fus (sink=%g)\n",
+                         item.name, best, best * rows_per_expert, double(sink));
+            if (item.format == QType::GGML_Q2_0) {
+                double best_legacy = 1e30;
+                for (int rep = 0; rep < bench_reps; ++rep) {
+                    const auto begin = std::chrono::steady_clock::now();
+                    float acc        = 0.0f;
+                    for (int r = 0; r < kRows; ++r) {
+                        acc += a8_q2_0_dot_at_128(
+                            rows.data() + static_cast<std::size_t>(r) * stride, item.columns, scale, q8);
+                    }
+                    best_legacy = std::min(
+                        best_legacy,
+                        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() -
+                                                                 begin)
+                                .count() /
+                            static_cast<double>(kRows));
+                    sink += acc;
+                }
+                std::fprintf(stderr,
+                             "[a8-bench] Q2_0 256-bit=%.3f vs 128-bit=%.3f us_per_row (%.2fx, sink=%g)\n",
+                             best, best_legacy, best_legacy / std::max(best, 1e-12), double(sink));
+            }
+            std::fflush(stderr);
+        }
         std::fflush(stderr);
         if (!(worst < 1e-5)) {
             throw std::runtime_error(std::string("routed_swiglu CPU: the A8 kernel disagrees with the "
