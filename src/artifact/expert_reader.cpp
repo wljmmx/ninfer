@@ -62,15 +62,13 @@ std::vector<ReadSegment> ArtifactExpertReader::resolve(std::uint32_t object_inde
 
 void ArtifactExpertReader::read_entry(const ExpertFileEntry& entry,
                                       std::span<std::byte> destination) const {
-    if (std::getenv("NINFER_HOST_DEBUG")) {
-        std::fprintf(stderr, "[reader] image=%llu dest=%zu at=%p chunks=%zu first_object=%u\n",
-                     static_cast<unsigned long long>(entry.image_bytes), destination.size(),
-                     static_cast<const void*>(destination.data()), entry.chunks.size(),
-                     entry.chunks.empty() ? 0u : entry.chunks.front().file_index);
-    }
-    if (destination.size() < entry.image_bytes) {
-        throw std::invalid_argument("expert entry image exceeds its destination");
-    }
+    struct Piece {
+        InputFile* file = nullptr;
+        ReadSegment segment;
+        std::span<std::byte> target;
+        bool direct = false;
+    };
+    std::vector<Piece> pieces;
     for (const auto& chunk : entry.chunks) {
         if (chunk.image_offset > entry.image_bytes ||
             chunk.bytes > entry.image_bytes - chunk.image_offset) {
@@ -80,14 +78,36 @@ void ArtifactExpertReader::read_entry(const ExpertFileEntry& entry,
         // experts were written into different parts resolves per chunk, never per bank.
         for (const auto& segment : resolve(chunk.file_index, chunk.file_offset, chunk.bytes)) {
             auto& input = file(segment.file_index);
-            read_segment(
-                input, mode_, segment,
-                destination.subspan(static_cast<std::size_t>(chunk.image_offset) +
-                                        static_cast<std::size_t>(segment.destination_offset),
-                                    static_cast<std::size_t>(segment.bytes)));
+            auto target = destination.subspan(
+                static_cast<std::size_t>(chunk.image_offset) +
+                    static_cast<std::size_t>(segment.destination_offset),
+                static_cast<std::size_t>(segment.bytes));
+            pieces.push_back({&input, segment, target,
+                              direct_aligned(mode_, segment.file_offset, target.size(),
+                                             target.data())});
         }
     }
+    // port (sm_89): the entry's aligned segments go out together. Each used to be one synchronous
+    // read, and an expert entry is several segments over about 1.9 MB, so the tier ran at a queue
+    // depth of one - measured 3.5 GB/s against a 7 GB/s device. begin_direct_read is non-blocking on
+    // Windows, so every aligned piece is issued before any is joined; the buffered pieces are taken
+    // first and one at a time, because a buffered positional read still moves the file pointer.
+    for (const auto& piece : pieces) {
+        if (!piece.direct) { read_segment(*piece.file, mode_, piece.segment, piece.target); }
+    }
+    std::vector<std::unique_ptr<DirectReadState>> states;
+    for (const auto& piece : pieces) {
+        if (!piece.direct) { continue; }
+        states.push_back(std::make_unique<DirectReadState>());
+        piece.file->begin_direct_read(piece.segment.file_offset, piece.target, *states.back());
+    }
+    std::size_t index = 0;
+    for (const auto& piece : pieces) {
+        if (!piece.direct) { continue; }
+        (void)piece.file->complete_direct_read(*states[index++]);
+    }
 }
+
 
 bool ArtifactExpertReader::read_range(std::uint32_t object_index, std::uint64_t offset,
                                       std::span<std::byte> destination) const {

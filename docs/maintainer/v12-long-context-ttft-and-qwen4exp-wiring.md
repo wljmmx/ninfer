@@ -3313,3 +3313,21 @@ decode 对照：`1.4 ms/层`（ensure 1.1、route 0.3）。
 1. 把 `read_segment` 的批量读改成 `begin_direct_read` 发 N 个再统一 complete（目标读 ≥5 GB/s）；
 2. 上传轮次做双缓冲 ring（目标上传 ≥20 GB/s）；
 3. 两者都要用"重复 3 次取 min"复跑，并同步金标准。
+### 2026-11-28 ⑬ 并行直读（entry 内多段并发）实测：中性 —— 深度必须在 entry 之间
+
+改动：`ArtifactExpertReader::read_entry` 改成"先收齐本 entry 的所有段 → 对齐段全部 `begin_direct_read`
+发出 → 按序 `complete_direct_read`"（缓冲段仍先走、仍串行，因为缓冲定位读会移动文件指针）。
+
+实测（同长 chunk，2 次）：
+
+| | read | 有效读速率 | prefill |
+|---|---|---|---|
+| 改前 | 3.906 / 3.960 s | 3.5 GB/s | 11.4 |
+| 改后 | 3.511 / 3.984 s | 3.9 / 3.4 GB/s | 11.8 / 11.7 |
+
+⇒ **中性**（差异在抖动内），金标准逐位 MATCH。原因：**一个 expert entry 基本就是一段**
+（同一文件内连续），entry 内没有可并发的东西。**队列深度只能来自"多个 entry 同时在飞"**，
+即 tier fill 那一层（`read_entry` 的调用者）一次发 N 个 expert，而不是在 entry 内做。
+
+保留（不劣化），并作为 ⑫ 结论的修正：并发点选错了层级。
+下一步：在 fill 循环里把"N 个 entry 的段一起发"做成 outstanding ≥4，目标读 ≥5 GB/s。
