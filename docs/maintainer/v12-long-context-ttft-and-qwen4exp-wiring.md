@@ -3331,3 +3331,15 @@ decode 对照：`1.4 ms/层`（ensure 1.1、route 0.3）。
 
 保留（不劣化），并作为 ⑫ 结论的修正：并发点选错了层级。
 下一步：在 fill 循环里把"N 个 entry 的段一起发"做成 outstanding ≥4，目标读 ≥5 GB/s。
+### 2026-11-28 ⑭ 批量预读尝试受阻于接口：`ExpertBlobReader` 不暴露文件句柄
+
+按 ⑬ 的结论在 turn 循环里做"N 个 entry 一起发"，实现到一半被接口挡住：
+
+- `upload_one` 持有的是 `ExpertBlobReader*`（抽象基类），只暴露 `read_entry` / `read_entry_cached` / `spans`；
+- `begin_direct_read` 是 `InputFile` 的成员，而拿到 `InputFile&` 的是 `ArtifactExpertReader::file(index)`，
+  **不在基类接口里**；
+- 因此预读只能在基类上加两个虚函数（`begin_entry` / `complete_entry`），由 `ArtifactExpertReader` 实现
+  （它才有 `files_`），再由 turn 循环批量调用。
+
+这不是局部补丁，是**接口变更**（artifact 读取层的契约），已把半成品回退，树恢复到 `3358ff59b`，
+重编后 `RC=0`。下一步按上面的两个虚函数落地即可，风险集中在"派发到 ArtifactExpertReader"这一处。
