@@ -1460,20 +1460,26 @@ std::vector<std::uint64_t> bank_generation;
             const auto& candidate = files[key.bank].experts[key.expert];
             if (candidate.image_bytes) { file = &candidate; }
         }
-        {
-            static bool once = std::getenv("NINFER_ENTRY_SIZE") != nullptr;
-            if (once) {
-                once = false;
-                std::fprintf(stderr,
-                             "[entry] artifact_image=%llu payload=%llu entry_bytes=%llu slot=%llu\n",
-                             static_cast<unsigned long long>(file->image_bytes),
-                             static_cast<unsigned long long>(bank.payload_bytes),
-                             static_cast<unsigned long long>(bank.entry_bytes),
-                             static_cast<unsigned long long>(slot_bytes));
-                std::fflush(stderr);
-            }
-        }
         if (file) {
+            // port (sm_89): the layout sizes slots from its own entry_bytes, and the tier's capacity is
+            // decided by that number, so the one thing worth checking is whether it agrees with what
+            // the artifact actually stores. Printed for the largest bank seen (not the first), because
+            // a bank that agrees can sit next to one that does not.
+            if (std::getenv("NINFER_ENTRY_SIZE") != nullptr) {
+                static std::uint64_t widest = 0;
+                if (bank.entry_bytes > widest) {
+                    widest = bank.entry_bytes;
+                    std::fprintf(stderr,
+                                 "[entry] bank=%u artifact_image=%llu payload=%llu entry_bytes=%llu "
+                                 "slot=%llu\n",
+                                 static_cast<unsigned>(key.bank),
+                                 static_cast<unsigned long long>(file->image_bytes),
+                                 static_cast<unsigned long long>(bank.payload_bytes),
+                                 static_cast<unsigned long long>(bank.entry_bytes),
+                                 static_cast<unsigned long long>(slot_bytes));
+                    std::fflush(stderr);
+                }
+            }
             // port (sm_89): the pinned host tier is the best source when it holds this expert. It is
             // the same working set the CPU half reads, already locked, so the copy is a straight DMA
             // out of pinned memory - and the whole image goes as one operation instead of one per
