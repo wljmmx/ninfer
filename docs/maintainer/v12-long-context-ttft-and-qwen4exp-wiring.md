@@ -4454,3 +4454,43 @@ rows=16 pages=16-17 bytes=65536-69632 hits=0 shared=0/0 | hash=0.000 wait=1.5-1.
 
 **当前状态**：HEAD 干净，金标准 MATCH，decode 17.0–18.5（median 约 17.5），elapsed 6.0–6.1 s。
 
+
+### 2026-11-28 56. 层外直接打点：那 12–22 ms 就是 PLE open，别的一共 0.09 ms
+
+`text.cpp::ordinary_decode_batch` 里加六个戳（`[tok]`，`NINFER_STAGE_TIMING`）：
+
+```
+[tok] 52.88 ms/token (embed 0.01 | ple_open 6.77 | layers 46.02 | ple_close 0.00 | final 0.06 | head 0.02)
+[phase] model=52.9   ← 与 [tok] 自洽
+```
+
+- **`layers 46.02`**（87%）= 0.958 ms/层，落在 `[layer]` 的 0.66–1.04 区间内。
+- **`ple_open 6.77 ms`（13%）** 是层外唯一实质项。
+- `embed 0.01 / ple_close 0.00 / final 0.06 / head 0.02` —— 加起来 0.09 ms，即
+  **embedding 查表、final mixer+norm、248k 输出头全部可以忽略**（0.02 ms 的输出头也解释了
+  早前"head 0.4 ms"的估算偏高，那是按 1 TB/s 理论值算的）。
+
+**重要更正**：55. 与更早的"层外 12–22 ms"是**减法算出来的假数**——`[phase] model` 是当次采样、
+`[layer]` 是另一个窗口的 8 层均值，两者不能相减。直接读数只有 6.77 ms。这是本次会话里
+第二次"减法出错"（第一次是 seg_acc 在窗口内累加），因此后续一律直接打点。
+
+**当前每 token 的真实排序（52.9 ms 样本）**
+
+| 段 | ms/token | 占比 |
+|---|---|---|
+| 48 层的 ffn（含 `ensure` 上传 turn） | ~24 | 45% |
+| 48 层的 mixer | ~8.6 | 16% |
+| PLE open | 6.8 | 13% |
+| ffn route/ids | ~4.8 | 9% |
+| ffn 其余（异步启动、shared） | ~5 | 9% |
+| embed + final + head + close | 0.09 | 0.2% |
+
+其中 ffn 的 `ensure` 内部：`collect`（= `CopyPool::run`，0.25 ms/层）是主体，`submit` 0.027。
+
+**下一步**：上传的 `CopyPool::run` 仍是最大单项（≈12 ms/token）。54. 已证明它是字节量限制、
+thread 数无用；55. 已证明 pinned 层捷径不可达。剩下两条：
+(a) **减少字节**（驻留率 33–40% → 80%，仍是原始总闸）；
+(b) 让 `run` 与 GPU 重叠——目前它在层内同步占着主机时间。
+
+**状态**：金标准 MATCH，decode 18.7（本跑），elapsed 6.0–6.1 s。
+
