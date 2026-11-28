@@ -236,7 +236,10 @@ inline float a8_down_dot(const WeightBankView& bank, std::uint32_t expert, std::
 }
 
 // The down projection's operand is FP32 (`product`), so it needs its own quantiser. Same layout as
-// `quantise_q8`: one scale per 256 values, tail zero padded.
+// `quantise_q8`: one scale per 256 values. The padding stops at `n`: 640 columns is two and a half
+// 256-value blocks, and zeroing the last block out to 768 wrote 128 bytes past a 640-byte buffer -
+// which is exactly the STATUS_HEAP_CORRUPTION the down leg died with. Nothing reads past `n` (the
+// IQ4_NL leg walks 32-value blocks up to `columns`), so the tail is left as it is.
 inline void quantise_q8_f32(const float* x, int n, float* scale, std::int8_t* qs) {
     for (int b = 0; b * 256 < n; ++b) {
         const int begin = b * 256;
@@ -248,7 +251,6 @@ inline void quantise_q8_f32(const float* x, int n, float* scale, std::int8_t* qs
         for (int i = begin; i < end; ++i) {
             qs[i] = static_cast<std::int8_t>(std::lrint(x[i] * inv));
         }
-        for (int i = end; i < begin + 256; ++i) { qs[i] = 0; }
         scale[b] = d;
     }
 }
