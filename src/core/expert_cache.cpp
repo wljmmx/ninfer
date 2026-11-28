@@ -276,8 +276,24 @@ struct ExpertCache::Impl {
     std::size_t staging_cursor = 0;
     std::size_t staging_offset = 0;
     static constexpr std::size_t kStagingAlign = 64 * 1024;
-    cudaEvent_t staging_turn_event = nullptr;
-    bool staging_turn_pending      = false;
+    // port (sm_89): TWO packed slabs, used alternately, instead of one slab joined once per turn.
+    //
+    // One slab made consecutive layers strictly serial on the host: the event that says "the previous
+    // turn's copy has landed" was waited on at the top of every turn, and `progress()` paid it before
+    // its own `staged == 0` early-out - so a layer that moved nothing still waited for the layer
+    // before it. Measured on this artifact: `[split] upload ... wait=0.21-0.54 ms/layer uploaded=0`,
+    // `[wait] rounds=1.5-1.8`. That is the same "the host follows the GPU" shape recorded as
+    // `host_submit == gpu_span` on the split form.
+    //
+    // With two slabs a turn waits only on ITS OWN slab's previous use, which is two turns back and
+    // therefore already landed: the round trip stops being on the critical path without any change to
+    // the data path, which is still ordered by the consumer stream. A slab is exactly kUploadBatch
+    // entries rounded to kStagingAlign, which is the most one turn can reserve, so the split cannot
+    // overflow.
+    std::size_t staging_slab_bytes = 0;
+    std::size_t staging_turn       = 0;
+    std::array<cudaEvent_t, 2> staging_slab_event{};
+    std::array<bool, 2> staging_slab_armed{};
     // Experts moved on the last progress() turn, for the path controller's miss estimate.
     std::uint32_t last_staged = 0;
 // Incremented on every set_resident() that changed something (see layout_generation()).
@@ -389,12 +405,21 @@ std::vector<std::uint64_t> bank_generation;
           files(file_banks.begin(), file_banks.end()), file_reader(reader),
           max_entry_bytes(req.max_entry_bytes),
           staging(req.max_entry_bytes
+                      // Two packed slabs of kUploadBatch aligned entries, so a turn's reservations
+                      // cannot cross into the other slab (see staging_slab_bytes).
                       ? std::make_unique<PinnedHostBuffer>(
-                            static_cast<std::size_t>(req.max_entry_bytes) * kStagingRing)
+                            2U * kUploadBatch *
+                            static_cast<std::size_t>(
+                                (req.max_entry_bytes + kStagingAlign - 1) / kStagingAlign *
+                                kStagingAlign))
                       : nullptr) {
         if (req != describe_expert_cache(specs, req.config)) {
             throw std::invalid_argument("expert cache requirements differ from their sources");
         }
+        staging_slab_bytes =
+            static_cast<std::size_t>(kUploadBatch) *
+            static_cast<std::size_t>((req.max_entry_bytes + kStagingAlign - 1) / kStagingAlign *
+                                     kStagingAlign);
         if (!bank_views.empty() && views.size() != banks.size()) {
             throw std::invalid_argument("expert cache views differ from their banks");
         }
@@ -1880,6 +1905,11 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
         std::uint32_t pick_expert[Impl::kUploadBatch];
         std::size_t pick_staging[Impl::kUploadBatch];
         std::size_t picked = 0;
+        // port (sm_89): the slab this turn owns. Two turns back used the same one, so its copies have
+        // long landed and the wait below is a no-op - which is the point: the wait is still taken, so
+        // the slab's lifetime stays one rule instead of a condition.
+        const std::size_t slab = impl_->staging_turn % 2U;
+        const std::size_t slab_base = impl_->staging_slab_bytes * slab;
         static const bool group_by_bank = std::getenv("NINFER_UPLOAD_COALESCE") != nullptr;
         for (auto it = impl_->required.begin(); it != impl_->required.end(); ++it) {
             const auto& candidate = impl_->entries[impl_->index(*it)];
@@ -1900,7 +1930,7 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
                 const std::size_t bytes = entry_file != nullptr
                                               ? static_cast<std::size_t>(entry_file->image_bytes)
                                               : impl_->max_entry_bytes;
-                pick_staging[picked] = impl_->staging_offset;
+                pick_staging[picked] = slab_base + impl_->staging_offset;
                 impl_->staging_offset += (bytes + Impl::kStagingAlign - 1) / Impl::kStagingAlign *
                                          Impl::kStagingAlign;
             }
@@ -1911,11 +1941,24 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
             picked == 0 ? nullptr
                         : impl_->cover_for(pick_bank, pick_expert, picked, cover_lo, cover_end);
         std::uint64_t staged_bytes = 0;
-        // port (sm_89): one turn owns one packed slab, so the previous turn's copy is joined here -
-        // once per turn instead of once per slot - and the cursor restarts.
-        if (impl_->staging_turn_event != nullptr && impl_->staging_turn_pending) {
-            (void)cudaEventSynchronize(impl_->staging_turn_event);
-            impl_->staging_turn_pending = false;
+        const bool slab_armed              = impl_->staging_slab_armed[slab];
+        const auto slab_sync_begin          = std::chrono::steady_clock::now();
+        if (slab_armed) {
+            (void)cudaEventSynchronize(impl_->staging_slab_event[slab]);
+            impl_->staging_slab_armed[slab] = false;
+        }
+        if (std::getenv("NINFER_UPLOAD_TIMING") != nullptr) {
+            static double sync_us        = 0.0;
+            static std::uint64_t calls    = 0;
+            sync_us += std::chrono::duration<double, std::micro>(
+                           std::chrono::steady_clock::now() - slab_sync_begin)
+                           .count();
+            if (++calls % 40 == 0) {
+                std::fprintf(stderr, "[slab] sync=%.0fus/call armed=%d picked=%zu\n", sync_us / 40.0,
+                             slab_armed ? 1 : 0, picked);
+                std::fflush(stderr);
+                sync_us = 0.0;
+            }
         }
         impl_->staging_offset = 0;
         // port (sm_89): the turn's host copies are recorded and then run together, because the
@@ -2032,18 +2075,20 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
             }
         }
     }
-    // port (sm_89): the whole turn shares one slab, so it needs one event rather than one per slot.
-    // The event is waited on at the top of the next turn, before the slab is written again; the data
-    // path itself needs no barrier, because the kernel that reads the destination is queued behind the
-    // copy on this same stream.
+    // port (sm_89): the whole turn shares one slab, so it needs one event rather than one per slot,
+    // and the event belongs to the SLAB. The turn that waits on it is the one two turns later; the
+    // data path itself needs no barrier, because the kernel that reads the destination is queued
+    // behind the copy on this same stream.
     if (!impl_->staging_used.empty()) {
-        if (impl_->staging_turn_event == nullptr) {
-            (void)cudaEventCreateWithFlags(&impl_->staging_turn_event, cudaEventDisableTiming);
+        auto& event = impl_->staging_slab_event[impl_->staging_turn % 2U];
+        if (event == nullptr) {
+            (void)cudaEventCreateWithFlags(&event, cudaEventDisableTiming);
         }
-        (void)cudaEventRecord(impl_->staging_turn_event, stream);
-        impl_->staging_turn_pending = true;
+        (void)cudaEventRecord(event, stream);
+        impl_->staging_slab_armed[impl_->staging_turn % 2U] = true;
     }
     impl_->staging_used.clear();
+    ++impl_->staging_turn;
     // A/B switch: NINFER_STAGING_SYNC=1 restores the per-turn barrier the ring replaces, so the two
     // can be measured in one session against the same binary. Across sessions this box's decode rate
     // moves by more than the difference being measured.
