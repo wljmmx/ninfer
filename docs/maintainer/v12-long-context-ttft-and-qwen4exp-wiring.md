@@ -3289,3 +3289,27 @@ decode 对照：`1.4 ms/层`（ensure 1.1、route 0.3）。
 - 290-token prefill：13.45 s → **~2.0 s**，prefill 从 9.9 tok/s 走向几十 tok/s；
 - decode：187–190 MB/token，现在约 45 ms/token；按 25 GB/s 只需 **7.5 ms/token**，
   即 decode 的上限从 22 tok/s 抬到 **60–100 tok/s** 量级 —— 这是目前**最大的一块**，远大于 int8 的 0.3 ms。
+### 2026-11-28 ⑫ 直读 vs 缓冲读实测：模式无关，瓶颈是"每次读都是同步的一次"
+
+`NINFER_EXPERT_IO` 两档，同一长 chunk（≈290 token）：
+
+| 模式 | read | 有效读速率 | copy | 有效上传 | prefill |
+|---|---|---|---|---|---|
+| `direct`（默认，工件 > 半个物理内存） | 3.960 s | **3.5 GB/s** | 1.504 s | **9.1 GB/s** | 11.4 tok/s |
+| `buffered` | 3.906 s | 3.5 GB/s | 1.525 s | 9.0 GB/s | 11.4 tok/s |
+
+两条结论：
+
+1. **读模式不是变量**（两档差 <2%）。所以"切 direct/buffered"这条优化思路可直接排除。
+2. ⑩ 里记的 `read=11.14 s`（1.2 GB/s）是**冷缓存**数字；稳态是 **3.5 GB/s**（NVMe 墙的 50%）。
+   上传稳态 **9.1 GB/s**（PCIe 墙的 36%）。两条腿仍各差 **2× / 2.7×**。
+
+原因锁定在**粒度与并发**，不在模式：
+- 读：`expert_reader.cpp` 的 `read_segment` 每段一次 `read_direct`（**同步**）；
+  `file_io` 里已有的 `begin_direct_read`/`complete_direct_read`（非阻塞 + overlapped）**零调用者**；
+- 上传：每层 24 轮，每轮 submit→wait，既不与 GEMM 重叠也不与下一轮重叠。
+
+下一步（按此顺序，都有现成基础设施）：
+1. 把 `read_segment` 的批量读改成 `begin_direct_read` 发 N 个再统一 complete（目标读 ≥5 GB/s）；
+2. 上传轮次做双缓冲 ring（目标上传 ≥20 GB/s）；
+3. 两者都要用"重复 3 次取 min"复跑，并同步金标准。
