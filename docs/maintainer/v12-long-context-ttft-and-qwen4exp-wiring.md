@@ -3724,3 +3724,25 @@ const bool batch_submit = [&] {
 上一轮 ㉖ 说"decode ≈ 48 × ensure"**已作废** —— 那条在 ensure 被压下来之后不再成立。
 
 下一步：把同样的"按层分段"探针用到 attention/mixer 上，定位这 ~40 ms 的构成。
+### 2026-11-28 ㉛ 层内只占 1.0 ms/层 ≈ 48 ms/token，**约 40 ms 在层循环之外**
+
+`[layer]` 探针（`NINFER_STAGE_TIMING=1`，decode）：
+
+```
+[layer] 0.67–1.85 ms/layer columns=1 prefill=0 (mixer 0.17–0.20 + ffn 0.49–1.67)
+```
+
+| 项 | 每层 | ×48 层 |
+|---|---|---|
+| mixer（注意力/QSA/mixer） | **0.17–0.20 ms** | 8–10 ms |
+| ffn（专家 + 路由 + ensure） | 0.49–1.67 ms | 24–80 ms（抖动大） |
+| 合计 `[layer]` | **0.67–1.85 ms** | **32–89 ms** |
+| 实测 token | — | **82–95 ms** |
+
+⇒ `[layer]` 的中位约 1.0 ms/层 = **48 ms**，而 token 是 82–95 ms ⇒ **约 35–45 ms 落在层循环之外**。
+
+排除项：`gpu weights used 3.79 GiB / 3.79 GiB` ⇒ 非专家权重（含输出头）已**全部常驻显存**，
+而 248,320 × 2560 的输出头按 0.5625 B/值只需 0.36 GB，显存内 ~0.4 ms，**不是这 40 ms 的来源**。
+
+⇒ 这 35–45 ms 只能在**层外的每 token 阶段**：embedding/PLE 查表、final norm、输出头 GEMV、
+采样（argmax over 248k）、以及 token 之间的宿主调度。下一步就是把 `[stage round]` 拆成这几段。
