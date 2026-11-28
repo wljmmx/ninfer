@@ -3827,3 +3827,30 @@ const bool batch_submit = [&] {
 已排除：采样（0.0 ms，只入队）、scatter（0.0）、ingress/egress 拷贝（0.0）。
 
 下一步：在 `TextContext::ordinary_decode_batch` 里对这四步各打一个点，即可锁定那 30–56 ms 的归属。
+### 2026-11-28 ㊱ 找到层外耗时的一个真实结构缺陷：**每 token 一次整卡 `cudaStreamSynchronize`**
+
+`text.cpp:1336-1340`（`TextContext::ordinary_decode_batch`，PLE 段之前）：
+
+```cpp
+core::copy_bytes(tokens.data(), ids.data, batch * sizeof(int32_t),
+                 TransferDirection::DeviceToHost, stream);
+CUDA_CHECK(cudaStreamSynchronize(stream));      // ← 每个 token 一次整卡同步
+```
+
+PLE 的 `PleStepWindow` 需要 token id 在**主机**上，而 id 是从设备读回来的 ⇒ 一次 D2H + **整卡同步**。
+
+后果（比那几微秒的拷贝严重得多）：
+
+1. **流水被截断**：主机必须等所有已入队的 kernel 做完才继续，之后每一步都是"冷启动"的延迟暴露，
+   上传与计算**无法重叠**（这正是 ㉜ 里说"要让 ensure 与计算重叠"的前置障碍）；
+2. 每 token 至少白白损失一次往返（相位上是 `model` 段的一部分，所以之前的分账里它藏在 30–56 ms 里）。
+
+**而 id 本来就在主机上**：上一个 token 是主机采样出来的，token id 完全可以从宿主侧直接传进来，
+不需要 D2H 回读。这是这条链上第一个"结构性"而非"调参"的发现。
+
+下一步（改法明确）：把 `PleStepWindow.ids` 改成由宿主提供（新加一个入参，或从 `io.token` 的
+宿主副本取），删掉那次 D2H + `cudaStreamSynchronize`。判据：
+
+- `[phase] model` 从 77–104 → 明显下降；
+- `[stage] round` 的 `host_submit` 与 `gpu_span` **开始分离**（现在是 79.9 vs 80.3，说明完全没重叠）；
+- 金标准 MATCH。
