@@ -4413,3 +4413,44 @@ DMA"这条几乎从不命中，而每轮都要付一次"文件映射 → pinned"
 
 **会话 decode 轨迹：9.6–12.4 → 17.0–17.9 tok/s（median 17.5）；elapsed 7.1 s → 6.1 s。**
 
+
+### 2026-11-28 55. 两条被否掉的线索：pinned 层填本轮上传键（无效果）、PLE 的 7–11 ms 等待（不可叠加）
+
+**A. pinned 层填"本轮要上传的键"** —— 按 54. 的假设做的实验（`NINFER_TIER_FILL_UPLOADS=1`，把
+`required_` 里尚未 ready 的键先 `host_->ensure` 进 tier，好让 `upload_one` 走 arena 分支、省掉那次
+memcpy）。实测：
+
+```
+[upload] arena=0.2 / 0.3 experts per uploading call     ← 与不改完全一样
+[upload] seg ... one=0.025 one=0.033 run=0.273 run=0.290
+decode 17.0（改前 17.0–17.9）
+```
+
+`arena` 命中没有上升，`run` 没有下降 ⇒ **按今天的接线，tier 填充并不会让上传走上 arena 分支**，
+这条捷径不可达。实验代码已删除（不留 env 后门），结论入账：decode 下 pinned 层不划算，
+上传成本只能靠**减少字节**降（驻留率），或接受 10–12 GB/s 这个事实。
+
+**B. PLE 的 `seal+wait` 7.2–11.5 ms/token** —— `[ple-t]`（`NINFER_PLE_TIMING=1`）给出：
+
+```
+prepare=0.004-0.005  seal+wait=7.195 / 8.668 / 7.793 / 11.453  upload=0.071-0.224 ms
+rows=16 pages=16-17 bytes=65536-69632 hits=0 shared=0/0 | hash=0.000 wait=1.5-1.7 decode=0.005
+```
+
+调用侧在 `ple_layer.cpp:514-532` 用 200 µs 轮询等 `HostReady`。看起来是层外时间里最大的一块，
+于是用现成开关量上界（`NINFER_PLE_OFF=1`，注意此时输出 token 会变，只能当"上界"看）：
+
+| | PLE 开 | PLE 关 |
+|---|---|---|
+| decode | 18.5 tok/s | **17.9 tok/s** |
+| model elapsed | 6.1 s | **6.0 s** |
+
+⇒ 关掉整块 PLE 只值 ≤2–4 ms/token。**结论：那 7–11 ms 的调用侧等待基本与已入队的 GPU 工作重叠，
+不是可叠加项**；`[ple-t]` 的 `seal+wait` 不能直接当作"每 token 的损失"读。这条记下来是为了
+避免有人去追一个假的大数。
+
+**推论**：层外那 12–22 ms 不能靠"`[phase] model` 减 `[layer]×48`"再减 PLE 推出来，必须在那一段
+直接打点（embedding 查表、final norm、248k 输出头 GEMV、egress）。这是下一步。
+
+**当前状态**：HEAD 干净，金标准 MATCH，decode 17.0–18.5（median 约 17.5），elapsed 6.0–6.1 s。
+
