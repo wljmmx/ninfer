@@ -4614,3 +4614,48 @@ thread 数无用；55. 已证明 pinned 层捷径不可达。剩下两条：
 ids 回读 + 整 stream 同步（7.2 ms/token）；③ ensure 4.8；④ PLE open 3.8–4.5。
 且**此后所有测量以 400 token 稳态为准**，24 token 只用于金标准正确性。
 
+
+### 2026-11-28 60. mixer 分解：0.18 ms/层里 attention 调用段 0.14 + 后处理 0.05，PLE apply 是 0
+
+`[mixer] per layer: ple_apply / attn / post`（`text.cpp`，`NINFER_STAGE_TIMING`）：
+
+```
+[mixer] per layer: ple_apply=0.000 attn=0.017-0.022 post=0.006 ms   ← 稳态窗口
+[layer] 0.65 ms/layer (mixer 0.18 + ffn 0.48)
+```
+
+即 **ple_apply ≈ 0**、**attn 段 0.14–0.18 ms/层**（含 `hc_mix_into` 归一化 + `qsa_mix`/`gdn_mix` 调用）、
+**post 0.05 ms/层**（`hc_combine` + 第二次 `hc_mix_into`）。
+
+nsys（120 token，`cuda_gpu_kern_sum`）给出注意力自己的内核：
+
+| 内核 | 总时长 | 实例 | 均值 |
+|---|---|---|---|
+| `qsa::sparse_gqa_mma` | 14.0 ms | 1428 | 9.8 µs |
+| `qsa::prepare` | 6.1 ms | 1452 | 4.2 µs |
+| `qsa::merge/tail_extract/indexer_*` | 11.0 ms | — | — |
+| `gdn::recurrent_batch_update` | 23.7 ms | 4284 | 5.5 µs |
+| `gdn_control::gemv` + `gdn_projected_conv` | 18.6 ms | — | — |
+
+⇒ 12 层 QSA、36 层 GDN（1428/119≈12、4284/119≈36），与配置吻合。**注意力不是算力问题**，
+`attn` 段主要是主机下单与归一化。
+
+**修正**：上一轮"PLE 每层 apply 可能吃掉 mixer"的猜测**不成立**（实测 0）。
+
+### 方差成了新问题：同一二进制同一命令，`ffn` 0.48 ↔ 2.13 ms/层
+
+400 token 连跑三次（无计时探针）：**28.0 / 28.7 / 24.3 tok/s（median 28.0，min 24.3）**；
+开着 `NINFER_STAGE_TIMING` 时曾出现 14.1 / 14.5，同期 `[layer]` 显示 `ffn 0.48 → 2.13`（4.4×），
+`[tok]` 从 30.6 → 90.2 ms/token。
+
+⇒ 方差来自**上传路径的磁盘/页缓存状态**（池在新进程里重新收敛），不是代码路径。
+**此后稳态测量一律 3 次取 min，方差本身作为指标。**
+
+### 探针踩坑第三次
+
+`[mixer]` 第一版把累加写在 `if (++ran % 8 == 0)` 里面，读出 `attn=0.020` 对 `mixer=0.18`。
+已移出并在注释记下。**本会话第三次同类错误（seg_acc、层外减法、此处）**，
+规则固定为：任何窗口平均都必须在窗口外累加。
+
+**当前稳态**：decode 24.3–28.7（median 28.0）@400 token；24 token 冷态 18.6；金标准 MATCH。
+

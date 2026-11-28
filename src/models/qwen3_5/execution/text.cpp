@@ -2744,6 +2744,13 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
         // to and shared by both precisions.
         const auto layer_begin = std::chrono::steady_clock::now();
         auto mixer_done        = layer_begin;
+        // port (sm_89): `mixer 0.18-0.22 ms` covers three different things and nsys says the
+        // attention kernels themselves are only 2.5 ms a token - so most of it is host submit, and
+        // the segment it is charged to also runs PLE's per-layer apply and two four-stream
+        // combinations. Three stamps separate them: the PLE apply, the norm plus the attention call,
+        // and the post-attention combination.
+        auto mx_ple_done  = layer_begin;
+        auto mx_attn_done = layer_begin;
         const auto& block = parameters_.text.layers[layer];
         // The config owns the dispatch: an indexed layer is a full-attention mixer whose softmax
         // runs over the indexer's selected KV blocks (see `qsa_mix`).
@@ -2822,6 +2829,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                         ple_->stage().commit(static_cast<std::uint32_t>(layer),
                                              ctx_.execution_view());
                 }
+                mx_ple_done = std::chrono::steady_clock::now();
                 if (full) {
                     if (hc) {
                         hc_mix_into(*block.input_hc, tokens);
@@ -2843,6 +2851,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                     }
                     gdn_mix(block, product, compact, ph, folded);
                 }
+                mx_attn_done = std::chrono::steady_clock::now();
                 if (hc) {
                     nan_probe("pre-combine-residual", hc_.residual, layer);
                     nan_probe("pre-combine-product", hc_.output, layer);
@@ -2972,8 +2981,12 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
         // prefill chunk and a decode step can be told apart without guessing from the average.
         if (std::getenv("NINFER_STAGE_TIMING") != nullptr) {
             static double sum_ms = 0.0, sum_mixer = 0.0, sum_ffn = 0.0;
+            static double sum_ple = 0.0, sum_attn = 0.0, sum_post = 0.0;
             static std::uint64_t ran = 0;
             const auto layer_end = std::chrono::steady_clock::now();
+            const auto mx_ms = [](auto from, auto to) {
+                return std::chrono::duration<double, std::milli>(to - from).count();
+            };
             const double mixer_ms =
                 std::chrono::duration<double, std::milli>(mixer_done - layer_begin).count();
             const double ffn_ms =
@@ -2981,13 +2994,21 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
             sum_ms += mixer_ms + ffn_ms;
             sum_mixer += mixer_ms;
             sum_ffn += ffn_ms;
+            // Accumulated here, not inside the print: the first version added one layer's segments
+            // and divided by eight, which read 0.020 against a mixer of 0.18.
+            sum_ple += mx_ms(layer_begin, mx_ple_done);
+            sum_attn += mx_ms(mx_ple_done, mx_attn_done);
+            sum_post += mx_ms(mx_attn_done, mixer_done);
             if (++ran % 8 == 0) {
                 std::fprintf(stderr,
                              "[layer] %.2f ms/layer columns=%d prefill=%d (mixer %.2f + ffn %.2f)\n",
                              sum_ms / 8.0, x.ne[1], prefill ? 1 : 0, sum_mixer / 8.0,
                              sum_ffn / 8.0);
+                std::fprintf(stderr, "[mixer] per layer: ple_apply=%.3f attn=%.3f post=%.3f ms\n",
+                             sum_ple / 8.0, sum_attn / 8.0, sum_post / 8.0);
                 std::fflush(stderr);
                 sum_ms = sum_mixer = sum_ffn = 0.0;
+                sum_ple = sum_attn = sum_post = 0.0;
             }
         }
     }
