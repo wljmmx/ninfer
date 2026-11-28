@@ -182,6 +182,77 @@ inline float a8_row_dot(const WeightBankView& bank, std::uint32_t expert, std::u
 #endif
 }
 
+// IQ4_NL against a quantised activation. Its codebook is SIGNED, which maddubs cannot take on the
+// weight side, so the same trick is applied a second time: |w| goes in as the unsigned operand and the
+// weight's own sign joins the activation's (`sign_epi8(act, sgn)` then `sign_epi8` by |w| is w·act).
+// 640 columns is 20 blocks of 32, i.e. two and a half 256-value activation blocks, which is why the
+// scale index is a division rather than a counter.
+inline float a8_down_dot(const WeightBankView& bank, std::uint32_t expert, std::uint64_t row_bytes,
+                         std::size_t row, const float* act_scale, const std::int8_t* act_q) {
+#if defined(__AVX2__) || defined(_M_AVX2)
+    const auto plane = bank.plane(ExpertPlaneKind::Codes, expert);
+    const auto* base = static_cast<const std::uint8_t*>(plane.data) + row * row_bytes;
+    const int columns = static_cast<int>(bank.layout.columns);
+    const int blocks  = columns / 32;
+    const __m256i low = _mm256_set1_epi8(0x0f);
+    const __m256i one = _mm256_set1_epi8(1);
+    float acc         = 0.0f;
+    for (int b = 0; b < blocks; ++b) {
+        const std::uint8_t* blk = base + static_cast<std::size_t>(b) * 18u;
+        const float d           = core::detail::half_at(blk);
+        // Sixteen bytes hold 32 indices: the low nibbles are values 0..15 and the high nibbles 16..31
+        // (the reference writes out[j] from the low half and out[j+16] from the high one).
+        const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 2));
+        const __m128i lo4    = _mm_and_si128(packed, _mm_set1_epi8(0x0f));
+        const __m128i hi4    = _mm_and_si128(_mm_srli_epi16(packed, 4), _mm_set1_epi8(0x0f));
+        alignas(16) std::uint8_t loidx[16];
+        alignas(16) std::uint8_t hiidx[16];
+        _mm_store_si128(reinterpret_cast<__m128i*>(loidx), lo4);
+        _mm_store_si128(reinterpret_cast<__m128i*>(hiidx), hi4);
+        alignas(32) std::int8_t w32[32];
+        for (int j = 0; j < 16; ++j) {
+            w32[j]      = core::kIq4nlValues[loidx[j] & 0x0f];
+            w32[16 + j] = core::kIq4nlValues[hiidx[j] & 0x0f];
+        }
+        const __m256i w     = _mm256_load_si256(reinterpret_cast<const __m256i*>(w32));
+        const __m256i mag   = _mm256_abs_epi8(w);
+        const __m256i sign  = _mm256_sign_epi8(one, w);                 // +1 / -1 / 0
+        const __m256i a32   = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(act_q + 32 * b));
+        const __m256i prod  = _mm256_maddubs_epi16(mag, _mm256_sign_epi8(a32, sign));
+        const __m256i sum32 = _mm256_madd_epi16(prod, _mm256_set1_epi16(1));
+        alignas(32) std::int32_t lane[8];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(lane), sum32);
+        std::int32_t total = 0;
+        for (int j = 0; j < 8; ++j) { total += lane[j]; }
+        acc += float(total) * d * act_scale[(32 * b) / 256];
+    }
+    (void)low;
+    return acc;
+#else
+    (void)bank; (void)expert; (void)row_bytes; (void)row; (void)act_scale; (void)act_q;
+    throw std::logic_error("routed_swiglu CPU: the A8 leg needs AVX2");
+#endif
+}
+
+// The down projection's operand is FP32 (`product`), so it needs its own quantiser. Same layout as
+// `quantise_q8`: one scale per 256 values, tail zero padded.
+inline void quantise_q8_f32(const float* x, int n, float* scale, std::int8_t* qs) {
+    for (int b = 0; b * 256 < n; ++b) {
+        const int begin = b * 256;
+        const int end   = std::min(n, begin + 256);
+        float amax      = 0.0f;
+        for (int i = begin; i < end; ++i) { amax = std::max(amax, std::fabs(x[i])); }
+        const float d   = amax > 0.0f ? amax / 127.0f : 0.0f;
+        const float inv = d > 0.0f ? 1.0f / d : 0.0f;
+        for (int i = begin; i < end; ++i) {
+            qs[i] = static_cast<std::int8_t>(std::lrint(x[i] * inv));
+        }
+        for (int i = end; i < begin + 256; ++i) { qs[i] = 0; }
+        scale[b] = d;
+    }
+}
+
 inline float block_dot(const float* a, const std::uint16_t* b, int n) {
 #if defined(__AVX2__) || defined(_M_AVX2)
     __m256 acc = _mm256_setzero_ps();
@@ -347,9 +418,21 @@ struct GgmlLayer {
             Hidden % 256 == 0;
         std::vector<float> act_scale;
         std::vector<std::int8_t> act_q;
+        std::vector<float> down_scale;
+        std::vector<std::int8_t> down_q;
         if (a8_ok) {
             act_scale.resize(static_cast<std::size_t>(Hidden) / 256);
             act_q.resize(static_cast<std::size_t>(Hidden));
+        }
+        // port (sm_89): the down leg is behind its own switch because it is NOT verified yet - with it
+        // on, a forced-CPU run dies with STATUS_HEAP_CORRUPTION (0xC0000374), so something in
+        // `a8_down_dot` writes out of bounds and that has to be found before it is enabled. The
+        // gate/up leg is the one that measured 2245 -> 283 us and it stays available on its own.
+        const bool a8_down = a8_ok && down.layout.format == QType::GGML_IQ4_NL &&
+                             std::getenv("NINFER_MOE_A8_DOWN") != nullptr;
+        if (a8_down) {
+            down_scale.resize(static_cast<std::size_t>(Intermediate + 255) / 256);
+            down_q.resize(static_cast<std::size_t>(Intermediate));
         }
         for (int t = 0; t < tokens; ++t) {
             const std::uint16_t* x = invocation.input + std::size_t(t) * std::size_t(Hidden);
@@ -379,11 +462,17 @@ struct GgmlLayer {
                     const auto bits   = core::ggml_float_to_bf16(value);
                     product[i] = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&bits));
                 }
+                if (a8_down) {
+                    quantise_q8_f32(product, Intermediate, down_scale.data(), down_q.data());
+                }
                 for (int d = 0; d < Hidden; ++d) {
                     // The down projection's operand is `product`, which the gate/up pass already
                     // rounded to BF16 and widened, so this is a float plane against a float row.
-                    const float acc = scaled_dot(down, std::uint32_t(expert), down_row_bytes,
-                                                 std::size_t(d), product);
+                    const float acc =
+                        a8_down ? a8_down_dot(down, std::uint32_t(expert), down_row_bytes,
+                                              std::size_t(d), down_scale.data(), down_q.data())
+                                : scaled_dot(down, std::uint32_t(expert), down_row_bytes,
+                                             std::size_t(d), product);
                     out_row[d] += coefficient * acc;
                 }
             }
