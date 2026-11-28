@@ -164,7 +164,8 @@ public:
                                                    std::uint32_t nominal_length,
                                                    VisionPrefillSession& vision,
                                                    bool finalize_at_end, DFlashFeatureSink& sink);
-    void ordinary_decode_batch(const Tensor& ids, const Tensor& cache_positions,
+    void ordinary_decode_batch(const Tensor& ids, std::span<const std::int32_t> host_ids,
+                               const Tensor& cache_positions,
                                const Tensor& rope_positions, const Tensor& kv_table_rows,
                                const Tensor& linear_state_source_slots,
                                const Tensor& linear_state_destination_slots,

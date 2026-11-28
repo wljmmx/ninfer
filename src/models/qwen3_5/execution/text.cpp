@@ -1282,7 +1282,8 @@ void TextContext::mtp_forward_ar_step(const Tensor& token, const Tensor& previou
     proposal_argmax(mtp_hidden, logits, draft_token, mask);
 }
 
-void TextContext::ordinary_decode_batch(const Tensor& ids, const Tensor& cache_positions,
+void TextContext::ordinary_decode_batch(const Tensor& ids, std::span<const std::int32_t> host_ids,
+                                        const Tensor& cache_positions,
                                         const Tensor& rope_positions, const Tensor& kv_table_rows,
                                         const Tensor& linear_state_source_slots,
                                         const Tensor& linear_state_destination_slots,
@@ -1334,10 +1335,16 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, const Tensor& cache_p
                     "text: a multi-row decode needs each row's PLE lane on the Host");
             }
             std::array<std::int32_t, kMaximumConcurrency> tokens{};
-            core::copy_bytes(tokens.data(), ids.data,
-                             static_cast<std::size_t>(batch) * sizeof(std::int32_t),
-                             core::TransferDirection::DeviceToHost, stream);
-            CUDA_CHECK(cudaStreamSynchronize(stream));
+            // port (sm_89): the ids are already on the Host - they came with this step's ingress - so
+            // there is nothing to read back. The device copy that used to be here forced a full
+            // cudaStreamSynchronize on every token, which paced the host to one step (the PLE window
+            // pool was the other half of that limit; it now holds four).
+            if (static_cast<std::size_t>(batch) > host_ids.size()) {
+                throw std::invalid_argument("text: the Host did not supply this step's token ids");
+            }
+            for (std::int32_t row = 0; row < batch; ++row) {
+                tokens[static_cast<std::size_t>(row)] = host_ids[static_cast<std::size_t>(row)];
+            }
             std::array<std::int32_t, kMaximumConcurrency> lanes{};
             std::array<std::uint32_t, kMaximumConcurrency> live{};
             for (std::int32_t row = 0; row < batch; ++row) {

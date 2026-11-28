@@ -64,8 +64,12 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
         Tensor logits             = ordinary.logits.slice(1, 0, batch_size);
         Tensor sampled            = ordinary.sampled_tokens.slice(0, 0, batch_size);
 
-        card.ordinary_decode_batch(tokens, cache_positions, rope_positions, kv_rows, state_sources,
-                                   state_destinations, envelope, hidden, logits);
+        card.ordinary_decode_batch(
+            tokens,
+            std::span<const std::int32_t>(state.host_ingress.tokens.data(),
+                                          static_cast<std::size_t>(batch_size)),
+            cache_positions, rope_positions, kv_rows, state_sources, state_destinations, envelope,
+            hidden, logits);
         const auto phase_c = std::chrono::steady_clock::now();
         ops::scatter(hidden, state_destinations, state.continuation_hidden_store,
                      state.execution.device.stream);

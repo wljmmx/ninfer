@@ -3940,3 +3940,30 @@ if (!ticket) {
 （㊳ 实测 2 步容量下删除后 5.4 tok/s 就是被这个上限卡死的）。
 
 下一步（组合验证）：窗口=4 + 删同步，两者一起测；判据 `host_submit` 与 `gpu_span` 分离、decode >12.4。
+### 2026-11-28 ㊶ 组合验证（窗口 4 + 删同步）：不劣化了（12.1），但 `host_submit` 仍 ≈ `gpu_span`
+
+```
+[phase] prep=0.0 model=74.7 scatter=0.0 sample=0.0 egress=0.0
+[stage] round: host_submit=74.8 ms gpu_span=75.4 ms wait=0.7 ms (token 75.5 ms)
+decode 12.1 tok/s   （金标准 MATCH）
+```
+
+| 配置 | decode | host_submit / gpu_span |
+|---|---|---|
+| 窗口 2 + 有同步 | 12.4 | 79.9 / 80.3 |
+| 窗口 4 + 有同步 | 11.2–11.6 | — |
+| **窗口 4 + 删同步** | **12.1** | **74.8 / 75.4** |
+
+⇒ ㊳ 的 5.4 tok/s 确实**是窗口容量导致的**（扩到 4 后不再劣化）；但**删掉同步并没有换来重叠**。
+
+**关键判读**：`host_submit` 74.8 ms 是**主机自己花 CPU 把这一 token 的 op 全部入队**的时间，
+其中 `[layer]` 占 48 ms。GPU 只忙 4.7 ms，所以 `gpu_span` 只是在量同一段墙钟。
+
+⇒ **decode 现在的主墙是"主机入队 CPU 时间"（~75 ms/token），不是同步、不是带宽、不是 GPU。**
+这也解释了为什么删同步、扩窗口都只是"不劣化"而不提速 —— 去掉等待并不能减少 CPU 工作量。
+
+**唯一能削减"每 op 入队成本"的手段是 CUDA graph**（一次提交整张图，省掉几千次 per-op 簿记）。
+这正是之前按你的要求排到最后的那一项，现在它成了 decode 的主手段。
+
+下一步：把 layer 循环的 eager 入队改成 graph capture 路径（`run_prepared` 的 `executable` 分支已存在，
+缺的是让 capture 通过 —— 台账里记过卡在 `layer needs host fetch`，即每层路由回读）。
