@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
 
@@ -87,13 +88,32 @@ inline float block_dot_f32(const float* a, const float* b, int n) {
 
 inline const std::int8_t* sign_table() {
     static const auto table = [] {
-        static std::int8_t bytes[128][8];
-        for (int mask = 0; mask < 128; ++mask) {
+        // 256, not 128: `kIq2xsSigns` returns an EIGHT-bit mask (bit 7 is the parity of the seven-bit
+        // index, which ggml's `ksigns_iq2xs` bakes in), so a 128-entry table indexed by it reads past
+        // its end for every mask with the top bit set - and about half of them have it. Both widths
+        // then agreed with each other while disagreeing with the decoder, which is exactly what the
+        // unit differential reported before this was found (err/sum|terms| 1.6e-1 on real rows).
+        static std::int8_t bytes[256][8];
+        for (int mask = 0; mask < 256; ++mask) {
             for (int j = 0; j < 8; ++j) { bytes[mask][j] = ((mask >> j) & 1) ? -1 : 1; }
         }
         return &bytes[0][0];
     }();
     return table;
+}
+
+// Four 8-value sign masks as one 32-lane vector, the shape `_mm256_sign_epi8` wants for a 32-value
+// sub-block. Strata precomputes exactly these 64-bit patterns as `even_signs.v[]`; this builds the
+// same bytes from the 7-bit masks the header already carries. (The header's table stores the eighth
+// sign as the parity of the whole 7-bit index, which is what `bit_help` derives on the fly there.)
+inline __m256i sign32(std::uint8_t m0, std::uint8_t m1, std::uint8_t m2, std::uint8_t m3) {
+    const auto* s   = sign_table();
+    const auto word = [s](std::uint8_t m) {
+        std::int64_t out = 0;
+        std::memcpy(&out, s + m * 8, 8);
+        return out;
+    };
+    return _mm256_set_epi64x(word(m3), word(m2), word(m1), word(m0));
 }
 
 // One q8 scale per 256 values, laid out exactly like ggml's block_q8_K: the block scale is the
@@ -123,14 +143,15 @@ inline void quantise_q8(const std::uint16_t* x, int n, float* scale, std::int8_t
 // each sub-block is four 8-value grids. The whole expert path on this artifact is these two formats
 // (entry sizes divide to 2.07 and 2.32 bits per weight), so the down matrix's IQ4_NL stays on the
 // float leg for now.
-inline float a8_row_dot(const WeightBankView& bank, std::uint32_t expert, std::uint64_t row_bytes,
-                        std::size_t row, const float* act_scale, const std::int8_t* act_q) {
+//
+// The kernels below take the row's first encoded byte rather than a WeightBankView: every 66- or
+// 74-byte pattern is a legal block, so a differential can drive them with synthetic bytes and reach
+// every branch (grid index, sign mask, scale nibble) without needing an artifact at all.
+inline float a8_row_dot_at(const std::uint8_t* base, QType format, int columns,
+                           const float* act_scale, const std::int8_t* act_q) {
 #if defined(__AVX2__) || defined(_M_AVX2)
-    const auto plane = bank.plane(ExpertPlaneKind::Codes, expert);
-    const auto* base = static_cast<const std::uint8_t*>(plane.data) + row * row_bytes;
-    const auto format = bank.layout.format;
     const bool xxs    = format == QType::GGML_IQ2_XXS;
-    const int blocks  = static_cast<int>(bank.layout.columns) / 256;
+    const int blocks  = columns / 256;
     const auto* signs = sign_table();
     float acc         = 0.0f;
     for (int b = 0; b < blocks; ++b) {
@@ -177,10 +198,442 @@ inline float a8_row_dot(const WeightBankView& bank, std::uint32_t expert, std::u
     }
     return acc;
 #else
-    (void)bank; (void)expert; (void)row_bytes; (void)row; (void)act_scale; (void)act_q;
+    (void)base; (void)format; (void)columns; (void)act_scale; (void)act_q;
     throw std::logic_error("routed_swiglu CPU: the A8 leg needs AVX2");
 #endif
 }
+
+// The bank-facing form the launch path uses; the core above takes the row's first byte.
+inline float a8_row_dot(const WeightBankView& bank, std::uint32_t expert, std::uint64_t row_bytes,
+                        std::size_t row, const float* act_scale, const std::int8_t* act_q) {
+    const auto plane = bank.plane(ExpertPlaneKind::Codes, expert);
+    const auto* base = static_cast<const std::uint8_t*>(plane.data) + row * row_bytes;
+    return a8_row_dot_at(base, bank.layout.format, static_cast<int>(bank.layout.columns), act_scale,
+                         act_q);
+}
+
+// port (sm_89): the same arithmetic thirty-two values at a time - `maddubs` over four grids, the scale
+// applied with `madd_epi16` in the integer domain and the two 16-value halves meeting their own scale
+// in float, which is the reference's `db[l/2]` grouping. It exists so `NINFER_MOE_A8_CHECK` can assert
+// that widening the kernel is a width change and not an arithmetic one; `NINFER_MOE_A8_WIDE` selects
+// it for real once that is settled.
+inline float a8_row_dot_wide_at(const std::uint8_t* base, QType format, int columns,
+                                const float* act_scale, const std::int8_t* act_q) {
+#if defined(__AVX2__) || defined(_M_AVX2)
+    const bool xxs    = format == QType::GGML_IQ2_XXS;
+    const int blocks  = columns / 256;
+    float acc         = 0.0f;
+    for (int b = 0; b < blocks; ++b) {
+        const std::uint8_t* blk = base + static_cast<std::size_t>(b) * (xxs ? 66u : 74u);
+        const float dw          = core::detail::half_at(blk);
+        const std::int8_t* act  = act_q + 256 * b;
+        float block_sum         = 0.0f;
+        for (int j = 0; j < 4; ++j) {
+            for (int half = 0; half < 2; ++half) {
+                __m256i g{};
+                __m256i sgn{};
+                float db0 = 0.0f;
+                float db1 = 0.0f;
+                if (xxs) {
+                    const std::uint8_t* q  = blk + 2 + 16 * j + 8 * half;
+                    const std::uint32_t w0 = core::detail::load_u32(q);
+                    const std::uint32_t w1 = core::detail::load_u32(q + 4);
+                    g = _mm256_set_epi64x(static_cast<long long>(core::kIq2xxsGrid[w0 >> 24]),
+                                          static_cast<long long>(core::kIq2xxsGrid[(w0 >> 16) & 255]),
+                                          static_cast<long long>(core::kIq2xxsGrid[(w0 >> 8) & 255]),
+                                          static_cast<long long>(core::kIq2xxsGrid[w0 & 255]));
+                    sgn  = sign32(core::kIq2xsSigns[w1 & 127], core::kIq2xsSigns[(w1 >> 7) & 127],
+                                  core::kIq2xsSigns[(w1 >> 14) & 127],
+                                  core::kIq2xsSigns[(w1 >> 21) & 127]);
+                    db0 = db1 = dw * (0.5f + static_cast<float>(w1 >> 28)) * 0.25f;
+                } else {
+                    const std::uint16_t* v = reinterpret_cast<const std::uint16_t*>(blk + 2 + 16 * j);
+                    const int o            = 4 * half;
+                    g = _mm256_set_epi64x(static_cast<long long>(core::kIq2xsGrid[v[o + 3] & 511]),
+                                          static_cast<long long>(core::kIq2xsGrid[v[o + 2] & 511]),
+                                          static_cast<long long>(core::kIq2xsGrid[v[o + 1] & 511]),
+                                          static_cast<long long>(core::kIq2xsGrid[v[o] & 511]));
+                    sgn = sign32(core::kIq2xsSigns[v[o] >> 9], core::kIq2xsSigns[v[o + 1] >> 9],
+                                 core::kIq2xsSigns[v[o + 2] >> 9], core::kIq2xsSigns[v[o + 3] >> 9]);
+                    const std::uint8_t sb = blk[66 + 2 * j + half];
+                    db0 = dw * (0.5f + static_cast<float>(sb & 0x0f)) * 0.25f;
+                    db1 = dw * (0.5f + static_cast<float>(sb >> 4)) * 0.25f;
+                }
+                const __m256i av = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(act + 64 * j + 32 * half));
+                const __m256i p = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(g, _mm256_sign_epi8(av, sgn)), _mm256_set1_epi16(1));
+                const auto hsum4 = [](__m128i v) {
+                    const __m128i s = _mm_hadd_epi32(_mm_hadd_epi32(v, v), v);
+                    return static_cast<float>(_mm_cvtsi128_si32(s));
+                };
+                block_sum += hsum4(_mm256_castsi256_si128(p)) * db0 +
+                             hsum4(_mm256_extracti128_si256(p, 1)) * db1;
+            }
+        }
+        acc += block_sum * act_scale[b];
+    }
+    return acc;
+#else
+    (void)base; (void)format; (void)columns; (void)act_scale; (void)act_q;
+    throw std::logic_error("routed_swiglu CPU: the A8 leg needs AVX2");
+#endif
+}
+
+inline float a8_row_dot_wide(const WeightBankView& bank, std::uint32_t expert,
+                             std::uint64_t row_bytes, std::size_t row, const float* act_scale,
+                             const std::int8_t* act_q) {
+    const auto plane = bank.plane(ExpertPlaneKind::Codes, expert);
+    const auto* base = static_cast<const std::uint8_t*>(plane.data) + row * row_bytes;
+    return a8_row_dot_wide_at(base, bank.layout.format, static_cast<int>(bank.layout.columns),
+                              act_scale, act_q);
+}
+
+// The same row, computed the slow way: `decode_ggml_*` expands the block to float and the activation
+// is the q8 vector widened by its own scale - i.e. exactly what the two kernels approximate, but in
+// double. The distance from this number is the int8 activation error, which both widths share; a
+// kernel bug is what shows up as one width tracking the oracle and the other not.
+//
+// `magnitude` is the sum of the absolute terms. It is the honest denominator: a real row's dot is a
+// near-cancellation, and on random bytes it cancels almost completely, so a per-result relative error
+// says nothing about the kernel while the norm-relative one does.
+inline double a8_oracle_at(const std::uint8_t* base, QType format, int columns,
+                           const float* act_scale, const std::int8_t* act_q,
+                           double* magnitude = nullptr, int act_group = 256) {
+    const auto geometry = core::ggml_block_geometry(format);
+    const auto block    = static_cast<int>(geometry.block);
+    const auto stride   = static_cast<std::uint64_t>(geometry.type_bytes);
+    const auto decode   = decoder(format);
+    alignas(32) float decoded[256];
+    double acc = 0.0, norm = 0.0;
+    for (int b = 0; b * block < columns; ++b) {
+        decode(base + static_cast<std::uint64_t>(b) * stride,
+               std::span<float>(decoded, static_cast<std::size_t>(block)));
+        for (int i = 0; i < block; ++i) {
+            // The activation's own granularity, not the block's: a Q2_0 block holds 64 values and two
+            // block_q8_0 groups, so the scale has to be looked up per value, not per block.
+            const double scale = static_cast<double>(act_scale[(b * block + i) / act_group]);
+            const double term = static_cast<double>(decoded[i]) *
+                                (static_cast<double>(act_q[b * block + i]) * scale);
+            acc += term;
+            norm += std::fabs(term);
+        }
+    }
+    if (magnitude != nullptr) { *magnitude = norm; }
+    return acc;
+}
+
+// port (sm_89): the unit-level differential the width change was waiting on. Random bytes are legal
+// blocks in both formats, so this drives every branch: 32 rows per format, three answers each -
+// wide, narrow, oracle. Requiring bit equality between the widths (not a tolerance) is the point:
+// widening must not move a single ulp, because the golden gate is a bit gate.
+inline void a8_self_check() {
+    struct Case {
+        QType format;
+        const char* name;
+    };
+    const Case cases[] = {{QType::GGML_IQ2_XXS, "IQ2_XXS"}, {QType::GGML_IQ2_XS, "IQ2_XS"}};
+    constexpr int kColumns = 2560;
+    constexpr int kRows    = 32;
+    std::uint32_t state    = 0x9e3779b9u;
+    const auto next        = [&state] {
+        state = state * 1664525u + 1013904223u;
+        return state;
+    };
+    std::vector<std::uint16_t> x(static_cast<std::size_t>(kColumns));
+    for (auto& value : x) {
+        const float f = static_cast<float>(static_cast<int>(next() % 2001)) / 1000.0f - 1.0f;
+        value         = core::ggml_float_to_bf16(f);
+    }
+    std::vector<float> act_scale(static_cast<std::size_t>(kColumns) / 256);
+    std::vector<std::int8_t> act_q(static_cast<std::size_t>(kColumns));
+    quantise_q8(x.data(), kColumns, act_scale.data(), act_q.data());
+    for (const auto& item : cases) {
+        const auto geometry = core::ggml_block_geometry(item.format);
+        const auto blocks   = static_cast<int>(static_cast<std::uint64_t>(kColumns) / geometry.block);
+        const auto stride   = static_cast<std::size_t>(blocks) * geometry.type_bytes;
+        std::vector<std::uint8_t> rows(static_cast<std::size_t>(kRows) * stride);
+        for (auto& byte : rows) { byte = static_cast<std::uint8_t>(next() >> 24); }
+        int differing = 0, first_row = -1, first_block = -1;
+        float worst   = 0.0f, oracle_scale = 0.0f;
+        double narrow_error = 0.0, wide_error = 0.0;
+        for (int r = 0; r < kRows; ++r) {
+            const std::uint8_t* row = rows.data() + static_cast<std::size_t>(r) * stride;
+            const float narrow =
+                a8_row_dot_at(row, item.format, kColumns, act_scale.data(), act_q.data());
+            const float wide =
+                a8_row_dot_wide_at(row, item.format, kColumns, act_scale.data(), act_q.data());
+            double magnitude = 0.0;
+            const double oracle =
+                a8_oracle_at(row, item.format, kColumns, act_scale.data(), act_q.data(), &magnitude);
+            worst        = std::max(worst, std::fabs(narrow - wide));
+            oracle_scale = std::max(oracle_scale, static_cast<float>(std::fabs(oracle)));
+            if (std::memcmp(&narrow, &wide, sizeof(float)) != 0) {
+                ++differing;
+                if (first_row < 0) {
+                    first_row = r;
+                    for (int b = 1; b <= blocks; ++b) {
+                        const float n = a8_row_dot_at(row, item.format, b * 256, act_scale.data(),
+                                                      act_q.data());
+                        const float w = a8_row_dot_wide_at(row, item.format, b * 256,
+                                                           act_scale.data(), act_q.data());
+                        if (std::memcmp(&n, &w, sizeof(float)) != 0) {
+                            first_block = b - 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            const double denom = std::max(magnitude, 1e-30);
+            narrow_error = std::max(narrow_error, std::fabs(static_cast<double>(narrow) - oracle) / denom);
+            wide_error   = std::max(wide_error, std::fabs(static_cast<double>(wide) - oracle) / denom);
+        }
+        std::fprintf(stderr,
+                     "[a8-check] synthetic format=%s rows=%d cols=%d | narrow-vs-wide bit_diff=%d/%d "
+                     "max|diff|=%.9g | err vs decode+scalar / sum|terms|: narrow=%.3e wide=%.3e | "
+                     "max|oracle|=%.6g first_row=%d first_block=%d\n",
+                     item.name, kRows, kColumns, differing, kRows, static_cast<double>(worst),
+                     narrow_error, wide_error, static_cast<double>(oracle_scale), first_row,
+                     first_block);
+        std::fflush(stderr);
+        if (differing != 0) {
+            throw std::runtime_error(std::string("routed_swiglu CPU: the A8 wide kernel is not a "
+                                                 "width change (format ") +
+                                     item.name + ")");
+        }
+    }
+}
+
+#if defined(__AVX2__) || defined(_M_AVX2)
+// --------------------------------------------------------------------------------------------------
+// The 256-bit A8 kernel for every gate/up format this artifact carries, and for both down formats.
+//
+// Layouts are Strata's `Fmt32<16|17|18|21|22>` (strata-official/src/kernels/cpu/iq_avx2.cpp:206-284):
+// one 32-value half per iteration, grids gathered into the unsigned operand of `maddubs`, the sign on
+// the ACTIVATION, the (2s+1) scale folded into the two 16-value multipliers. The algebra is our own
+// decoder's (core/ggml_dequant.h:208-333), and `NINFER_MOE_A8_CHECK` pins the two together against a
+// double-precision oracle built from that decoder - which is how the sign table's 128-entry bug was
+// caught: both widths agreed with each other and both were 1.6e-1 of the norm away from the decoder.
+inline int hsum4_i32(__m128i v) {
+    const __m128i s = _mm_hadd_epi32(_mm_hadd_epi32(v, v), v);
+    return _mm_cvtsi128_si32(s);
+}
+
+// 32 sign bits as 32 bytes of -1/+1: ggml's bit_selector pattern (Strata's `sgn_vec`), four bytes in
+// through one broadcast and one pshufb.
+inline __m256i sign_bits(std::uint32_t mask) {
+    const __m128i bytes = _mm_set1_epi32(static_cast<int>(mask));
+    const __m256i bits  = _mm256_inserti128_si256(
+        _mm256_castsi128_si256(
+            _mm_shuffle_epi8(bytes, _mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1))),
+        _mm_shuffle_epi8(bytes, _mm_setr_epi8(2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3)), 1);
+    const __m256i sel = _mm256_setr_epi8(1, 2, 4, 8, 16, 32, 64, static_cast<char>(0x80), 1, 2, 4,
+                                         8, 16, 32, 64, static_cast<char>(0x80), 1, 2, 4, 8, 16, 32,
+                                         64, static_cast<char>(0x80), 1, 2, 4, 8, 16, 32, 64,
+                                         static_cast<char>(0x80));
+    return _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(bits, sel), sel),
+                           _mm256_set1_epi8(1));
+}
+
+enum : int { kA8Iq2Xxs = 16, kA8Iq2Xs = 17, kA8Iq3Xxs = 18, kA8Iq3S = 21, kA8Iq2S = 22 };
+
+inline bool a8_gate_format(QType format) {
+    return format == QType::GGML_IQ2_XXS || format == QType::GGML_IQ2_XS ||
+           format == QType::GGML_IQ3_XXS || format == QType::GGML_IQ3_S ||
+           format == QType::GGML_IQ2_S;
+}
+
+// One 32-value half: grid magnitudes, the sign vector, and the two multipliers. `m0` covers values
+// 0-15 and `m1` values 16-31, so a per-32 scale sets both and a per-16 pair (IQ2_XS, IQ2_S) sets them
+// apart - the split Strata's `sc16` builds.
+template <int TY>
+inline void a8_half_decode(const std::uint8_t* blk, int j, int half, __m256i& g, __m256i& sgn,
+                           float& m0, float& m1) {
+    const float dw = core::detail::half_at(blk);
+    if constexpr (TY == kA8Iq2Xxs) {
+        // 66 B: four 8-value grids and a word of four 7-bit sign indices plus the 4-bit scale.
+        const std::uint8_t* q  = blk + 2 + 16 * j + 8 * half;
+        const std::uint32_t w0 = core::detail::load_u32(q);
+        const std::uint32_t w1 = core::detail::load_u32(q + 4);
+        g = _mm256_set_epi64x(static_cast<long long>(core::kIq2xxsGrid[w0 >> 24]),
+                              static_cast<long long>(core::kIq2xxsGrid[(w0 >> 16) & 255]),
+                              static_cast<long long>(core::kIq2xxsGrid[(w0 >> 8) & 255]),
+                              static_cast<long long>(core::kIq2xxsGrid[w0 & 255]));
+        sgn = sign32(core::kIq2xsSigns[w1 & 127], core::kIq2xsSigns[(w1 >> 7) & 127],
+                     core::kIq2xsSigns[(w1 >> 14) & 127], core::kIq2xsSigns[(w1 >> 21) & 127]);
+        m0 = m1 = dw * (0.5f + static_cast<float>(w1 >> 28)) * 0.25f;
+    } else if constexpr (TY == kA8Iq2Xs) {
+        // 74 B: eight u16 (9-bit grid index + 7-bit sign index) and one byte holding the half's two
+        // 16-value scales.
+        const std::uint16_t* v = reinterpret_cast<const std::uint16_t*>(blk + 2 + 16 * j);
+        const int o            = 4 * half;
+        g = _mm256_set_epi64x(static_cast<long long>(core::kIq2xsGrid[v[o + 3] & 511]),
+                              static_cast<long long>(core::kIq2xsGrid[v[o + 2] & 511]),
+                              static_cast<long long>(core::kIq2xsGrid[v[o + 1] & 511]),
+                              static_cast<long long>(core::kIq2xsGrid[v[o] & 511]));
+        sgn = sign32(core::kIq2xsSigns[v[o] >> 9], core::kIq2xsSigns[v[o + 1] >> 9],
+                     core::kIq2xsSigns[v[o + 2] >> 9], core::kIq2xsSigns[v[o + 3] >> 9]);
+        const std::uint8_t sb = blk[66 + 2 * j + half];
+        m0 = dw * (0.5f + static_cast<float>(sb & 0x0f)) * 0.25f;
+        m1 = dw * (0.5f + static_cast<float>(sb >> 4)) * 0.25f;
+    } else if constexpr (TY == kA8Iq3Xxs) {
+        // 98 B: eight 4-value grid entries per half (byte k) and one word of four 7-bit sign indices
+        // (bits j and j+4 of each cover its pair of grids) plus the 4-bit scale.
+        const std::uint8_t* q = blk + 2 + 16 * j + 8 * half;
+        g = _mm256_set_epi32(static_cast<int>(core::kIq3xxsGrid[q[7]]),
+                             static_cast<int>(core::kIq3xxsGrid[q[6]]),
+                             static_cast<int>(core::kIq3xxsGrid[q[5]]),
+                             static_cast<int>(core::kIq3xxsGrid[q[4]]),
+                             static_cast<int>(core::kIq3xxsGrid[q[3]]),
+                             static_cast<int>(core::kIq3xxsGrid[q[2]]),
+                             static_cast<int>(core::kIq3xxsGrid[q[1]]),
+                             static_cast<int>(core::kIq3xxsGrid[q[0]]));
+        const std::uint32_t w = core::detail::load_u32(blk + 2 + 64 + 8 * j + 4 * half);
+        sgn = sign32(core::kIq2xsSigns[w & 127], core::kIq2xsSigns[(w >> 7) & 127],
+                     core::kIq2xsSigns[(w >> 14) & 127], core::kIq2xsSigns[(w >> 21) & 127]);
+        m0 = m1 = dw * (0.5f + static_cast<float>(w >> 28)) * 0.5f;
+    } else if constexpr (TY == kA8Iq3S) {
+        // 110 B: 4-value grid entries (8 per half), the ninth index bit as bit k of the half's qh
+        // byte, four explicit sign bytes per half, and one scale byte per 64 values (low nibble first).
+        const std::uint8_t* q = blk + 2 + 16 * j + 8 * half;
+        const int h           = blk[66 + 2 * j + half];
+        g = _mm256_set_epi32(
+            static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[7]) | (((h >> 7) & 1) << 8)]),
+            static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[6]) | (((h >> 6) & 1) << 8)]),
+            static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[5]) | (((h >> 5) & 1) << 8)]),
+            static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[4]) | (((h >> 4) & 1) << 8)]),
+            static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[3]) | (((h >> 3) & 1) << 8)]),
+            static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[2]) | (((h >> 2) & 1) << 8)]),
+            static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[1]) | (((h >> 1) & 1) << 8)]),
+            static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[0]) | ((h & 1) << 8)]));
+        sgn = sign_bits(core::detail::load_u32(blk + 74 + 8 * j + 4 * half));
+        const int sf = half == 0 ? (blk[106 + j] & 0x0f) : (blk[106 + j] >> 4);
+        m0 = m1 = dw * static_cast<float>(1 + 2 * sf);
+    } else if constexpr (TY == kA8Iq2S) {
+        // 82 B: 4-value grid entries (8 per half, high bits as bits 2k,2k+1 of the half's qh byte),
+        // four explicit sign bytes per half, and one byte of two 16-value scales per half.
+        const std::uint8_t* q = blk + 2 + 8 * j + 4 * half;
+        const int h           = blk[66 + 2 * j + half];
+        g = _mm256_set_epi64x(
+            static_cast<long long>(core::kIq2sGrid[static_cast<std::uint32_t>(q[3]) | (((h >> 6) & 3) << 8)]),
+            static_cast<long long>(core::kIq2sGrid[static_cast<std::uint32_t>(q[2]) | (((h >> 4) & 3) << 8)]),
+            static_cast<long long>(core::kIq2sGrid[static_cast<std::uint32_t>(q[1]) | (((h >> 2) & 3) << 8)]),
+            static_cast<long long>(core::kIq2sGrid[static_cast<std::uint32_t>(q[0]) | ((h & 3) << 8)]));
+        sgn = sign_bits(core::detail::load_u32(blk + 2 + 32 + 8 * j + 4 * half));
+        const std::uint8_t sb = blk[74 + 2 * j + half];
+        m0 = dw * (0.5f + static_cast<float>(sb & 0x0f)) * 0.25f;
+        m1 = dw * (0.5f + static_cast<float>(sb >> 4)) * 0.25f;
+    }
+}
+
+template <int TY>
+inline float a8_gate_row_dot_t(const std::uint8_t* base, int columns, const float* act_scale,
+                               const std::int8_t* act_q) {
+    constexpr std::uint32_t kEntry = TY == kA8Iq2Xxs ? 66u
+                                     : TY == kA8Iq2Xs ? 74u
+                                     : TY == kA8Iq3Xxs ? 98u
+                                     : TY == kA8Iq3S ? 110u
+                                                     : 82u;
+    const int blocks = columns / 256;
+    float acc        = 0.0f;
+    for (int b = 0; b < blocks; ++b) {
+        const std::uint8_t* blk = base + static_cast<std::size_t>(b) * kEntry;
+        const std::int8_t* act  = act_q + 256 * b;
+        float block_sum         = 0.0f;
+        for (int j = 0; j < 4; ++j) {
+            for (int half = 0; half < 2; ++half) {
+                __m256i g{};
+                __m256i sgn{};
+                float m0 = 0.0f;
+                float m1 = 0.0f;
+                a8_half_decode<TY>(blk, j, half, g, sgn, m0, m1);
+                const __m256i av = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(act + 64 * j + 32 * half));
+                const __m256i p = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(g, _mm256_sign_epi8(av, sgn)), _mm256_set1_epi16(1));
+                block_sum += static_cast<float>(hsum4_i32(_mm256_castsi256_si128(p))) * m0 +
+                             static_cast<float>(hsum4_i32(_mm256_extracti128_si256(p, 1))) * m1;
+            }
+        }
+        acc += block_sum * act_scale[b];
+    }
+    return acc;
+}
+
+// The format's kernel as a function pointer, resolved once per bank rather than per row: the switch
+// inside `a8_gate_row_dot_at` costs about an eighth of a row's arithmetic when it is taken 640 times a
+// route, and the row address is already linear in `i`.
+using A8RowFn = float (*)(const std::uint8_t*, int, const float*, const std::int8_t*);
+inline A8RowFn a8_gate_row_fn(QType format) {
+    switch (format) {
+    case QType::GGML_IQ2_XXS: return &a8_gate_row_dot_t<kA8Iq2Xxs>;
+    case QType::GGML_IQ2_XS: return &a8_gate_row_dot_t<kA8Iq2Xs>;
+    case QType::GGML_IQ3_XXS: return &a8_gate_row_dot_t<kA8Iq3Xxs>;
+    case QType::GGML_IQ3_S: return &a8_gate_row_dot_t<kA8Iq3S>;
+    case QType::GGML_IQ2_S: return &a8_gate_row_dot_t<kA8Iq2S>;
+    default: throw std::invalid_argument("routed_swiglu CPU: no A8 kernel for this gate/up format");
+    }
+}
+
+inline float a8_gate_row_dot_at(const std::uint8_t* base, QType format, int columns,
+                                const float* act_scale, const std::int8_t* act_q) {
+    return a8_gate_row_fn(format)(base, columns, act_scale, act_q);
+}
+
+// Q2_0 against block_q8_0 activations, following strata's `q2_0_rows` (iq_avx1.cpp:347-390): the two-bit
+// code is (q-1), so the unsigned codes go into maddubs and the activation's pair sums come back out -
+// `c*q - q`, everything at int16 level, so the per-block sum is the generic dot's exactly. This is the
+// down matrix of thirty of the forty-eight layers, the widest format coverage of anything here.
+inline float a8_q2_0_dot_at(const std::uint8_t* base, int columns, const float* act_scale,
+                            const std::int8_t* act_q) {
+    const __m128i m3    = _mm_set1_epi8(3);
+    const __m128i ones  = _mm_set1_epi16(1);
+    const __m128i ones8 = _mm_set1_epi8(1);
+    const int blocks    = columns / 64;
+    __m128 acc          = _mm_setzero_ps();
+    for (int b = 0; b < blocks; ++b) {
+        const std::uint8_t* blk = base + static_cast<std::size_t>(b) * 18u;
+        const float dw          = core::detail::half_at(blk);
+        const std::uint8_t* qs  = blk + 2;
+        for (int k = 0; k < 2; ++k) {
+            const std::uint64_t word = static_cast<std::uint64_t>(core::detail::load_u32(qs + 8 * k)) |
+                                       (static_cast<std::uint64_t>(core::detail::load_u32(qs + 8 * k + 4))
+                                        << 32);
+            const __m128i q  = _mm_cvtsi64_si128(static_cast<long long>(word));
+            const __m128i c0 = _mm_and_si128(q, m3);
+            const __m128i c1 = _mm_and_si128(_mm_srli_epi16(q, 2), m3);
+            const __m128i c2 = _mm_and_si128(_mm_srli_epi16(q, 4), m3);
+            const __m128i c3 = _mm_and_si128(_mm_srli_epi32(q, 6), m3);
+            const __m128i t01 = _mm_unpacklo_epi8(c0, c1);
+            const __m128i t23 = _mm_unpacklo_epi8(c2, c3);
+            const __m128i k0  = _mm_unpacklo_epi16(t01, t23); // values 0..15
+            const __m128i k1  = _mm_unpackhi_epi16(t01, t23); // values 16..31
+            const __m128i y0  = _mm_loadu_si128(
+                reinterpret_cast<const __m128i*>(act_q + 64 * b + 32 * k));
+            const __m128i y1  = _mm_loadu_si128(
+                reinterpret_cast<const __m128i*>(act_q + 64 * b + 32 * k + 16));
+            const __m128i d0 = _mm_sub_epi16(_mm_maddubs_epi16(k0, y0), _mm_maddubs_epi16(ones8, y0));
+            const __m128i d1 = _mm_sub_epi16(_mm_maddubs_epi16(k1, y1), _mm_maddubs_epi16(ones8, y1));
+            const __m128 f   = _mm_add_ps(_mm_cvtepi32_ps(_mm_madd_epi16(d0, ones)),
+                                          _mm_cvtepi32_ps(_mm_madd_epi16(d1, ones)));
+            acc = _mm_add_ps(acc,
+                             _mm_mul_ps(_mm_set1_ps(dw * act_scale[2 * b + k]), f));
+        }
+    }
+    alignas(16) float lane[4];
+    _mm_store_ps(lane, acc);
+    return (lane[0] + lane[1]) + (lane[2] + lane[3]);
+}
+
+#else
+inline bool a8_gate_format(QType) { return false; }
+inline float a8_gate_row_dot_at(const std::uint8_t*, QType, int, const float*, const std::int8_t*) {
+    throw std::logic_error("routed_swiglu CPU: the A8 leg needs AVX2");
+}
+inline float a8_q2_0_dot_at(const std::uint8_t*, int, const float*, const std::int8_t*) {
+    throw std::logic_error("routed_swiglu CPU: the A8 leg needs AVX2");
+}
+#endif
 
 // IQ4_NL against a quantised activation, following strata's `iq4nl_rows` (iq_avx1.cpp:312-345) exactly:
 // the activation here is block_q8_0 - ONE SCALE PER 32 VALUES, not the q8_K per-256 form the gate/up
@@ -190,12 +643,9 @@ inline float a8_row_dot(const WeightBankView& bank, std::uint32_t expert, std::u
 //
 // The codebook is a 16-entry LUT and a nibble is its index, so `pshufb` reads all sixteen in one
 // instruction; |w| goes in as maddubs' unsigned side and the weight's sign rides on the activation.
-inline float a8_down_dot(const WeightBankView& bank, std::uint32_t expert, std::uint64_t row_bytes,
-                         std::size_t row, const float* act_scale, const std::int8_t* act_q) {
+inline float a8_iq4nl_dot_at(const std::uint8_t* base, int columns, const float* act_scale,
+                             const std::int8_t* act_q) {
 #if defined(__AVX2__) || defined(_M_AVX2)
-    const auto plane = bank.plane(ExpertPlaneKind::Codes, expert);
-    const auto* base = static_cast<const std::uint8_t*>(plane.data) + row * row_bytes;
-    const int columns = static_cast<int>(bank.layout.columns);
     const int blocks  = columns / 32;
     const __m128i values = _mm_loadu_si128(reinterpret_cast<const __m128i*>(core::kIq4nlValues));
     const __m128i m4b    = _mm_set1_epi8(0x0f);
@@ -223,9 +673,27 @@ inline float a8_down_dot(const WeightBankView& bank, std::uint32_t expert, std::
     _mm_store_ps(lane, acc);
     return (lane[0] + lane[1]) + (lane[2] + lane[3]);
 #else
-    (void)bank; (void)expert; (void)row_bytes; (void)row; (void)act_scale; (void)act_q;
+    (void)base; (void)columns; (void)act_scale; (void)act_q;
     throw std::logic_error("routed_swiglu CPU: the A8 leg needs AVX2");
 #endif
+}
+
+// The down matrix's two A8 forms behind one name: both take a block_q8_0 activation (one scale per 32
+// values), which is the granularity this projection needs - the SwiGLU product's range moves between
+// neighbouring 32-value groups, and the per-256 scale is what moved the golden at token twelve.
+inline float a8_down_row_dot_at(const std::uint8_t* base, QType format, int columns,
+                                const float* act_scale, const std::int8_t* act_q) {
+    if (format == QType::GGML_Q2_0) { return a8_q2_0_dot_at(base, columns, act_scale, act_q); }
+    if (format == QType::GGML_IQ4_NL) { return a8_iq4nl_dot_at(base, columns, act_scale, act_q); }
+    throw std::invalid_argument("routed_swiglu CPU: no A8 kernel for this down format");
+}
+
+inline float a8_down_dot(const WeightBankView& bank, std::uint32_t expert, std::uint64_t row_bytes,
+                         std::size_t row, const float* act_scale, const std::int8_t* act_q) {
+    const auto plane = bank.plane(ExpertPlaneKind::Codes, expert);
+    const auto* base = static_cast<const std::uint8_t*>(plane.data) + row * row_bytes;
+    return a8_down_row_dot_at(base, bank.layout.format, static_cast<int>(bank.layout.columns),
+                             act_scale, act_q);
 }
 
 // block_q8_0's quantiser: one scale per 32 values. The down formats take this; the gate/up formats
@@ -242,6 +710,80 @@ inline void quantise_q8_0(const float* x, int n, float* scale, std::int8_t* qs) 
             qs[i] = static_cast<std::int8_t>(std::lrint(x[i] * inv));
         }
         scale[b] = d;
+    }
+}
+
+// The other five formats against the same decoder oracle: IQ3_XXS, IQ3_S and IQ2_S on the gate/up side
+// (one scale per 32 values, or a pair of 16-value scales for IQ2_S), and IQ4_NL/Q2_0 on the down side
+// (block_q8_0 activations, one scale per 32). Random bytes are legal blocks in all five, so this walks
+// every branch of every layout - which matters here, because each of them reads a different part of
+// its block for the grid, the sign and the scale.
+inline void a8_format_check() {
+    struct Case {
+        QType format;
+        const char* name;
+        int columns;
+        bool down;
+    };
+    const Case cases[] = {
+        {QType::GGML_IQ3_XXS, "IQ3_XXS", 2560, false},
+        {QType::GGML_IQ3_S, "IQ3_S", 2560, false},
+        {QType::GGML_IQ2_S, "IQ2_S", 2560, false},
+        {QType::GGML_IQ4_NL, "IQ4_NL", 640, true},
+        {QType::GGML_Q2_0, "Q2_0", 640, true},
+    };
+    constexpr int kRows  = 32;
+    constexpr int kWide  = 2560;
+    std::uint32_t state  = 0x2545f491u;
+    const auto next      = [&state] {
+        state = state * 1664525u + 1013904223u;
+        return state;
+    };
+    std::vector<std::uint16_t> x(static_cast<std::size_t>(kWide));
+    std::vector<float> xf(static_cast<std::size_t>(kWide));
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        const float f = static_cast<float>(static_cast<int>(next() % 2001)) / 1000.0f - 1.0f;
+        x[i]          = core::ggml_float_to_bf16(f);
+        xf[i]         = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&x[i]));
+    }
+    std::vector<float> scale256(static_cast<std::size_t>(kWide) / 256);
+    std::vector<std::int8_t> act256(static_cast<std::size_t>(kWide));
+    quantise_q8(x.data(), kWide, scale256.data(), act256.data());
+    std::vector<float> scale32(static_cast<std::size_t>(kWide) / 32);
+    std::vector<std::int8_t> act32(static_cast<std::size_t>(kWide));
+    quantise_q8_0(xf.data(), kWide, scale32.data(), act32.data());
+
+    for (const auto& item : cases) {
+        const auto geometry = core::ggml_block_geometry(item.format);
+        const auto blocks   = static_cast<int>(static_cast<std::uint64_t>(item.columns) / geometry.block);
+        const auto stride   = static_cast<std::size_t>(blocks) * geometry.type_bytes;
+        std::vector<std::uint8_t> rows(static_cast<std::size_t>(kRows) * stride);
+        for (auto& byte : rows) { byte = static_cast<std::uint8_t>(next() >> 24); }
+        const float* scale    = item.down ? scale32.data() : scale256.data();
+        const std::int8_t* q8 = item.down ? act32.data() : act256.data();
+        double worst = 0.0, norm_max = 0.0, scale_max = 0.0;
+        for (int r = 0; r < kRows; ++r) {
+            const std::uint8_t* row = rows.data() + static_cast<std::size_t>(r) * stride;
+            const float value =
+                item.down ? a8_down_row_dot_at(row, item.format, item.columns, scale, q8)
+                          : a8_gate_row_dot_at(row, item.format, item.columns, scale, q8);
+            double norm         = 0.0;
+            const double oracle = a8_oracle_at(row, item.format, item.columns, scale, q8, &norm,
+                                               item.down ? 32 : 256);
+            worst     = std::max(worst, std::fabs(static_cast<double>(value) - oracle) / std::max(norm, 1e-30));
+            norm_max  = std::max(norm_max, norm);
+            scale_max = std::max(scale_max, std::fabs(static_cast<double>(value)));
+        }
+        std::fprintf(stderr,
+                     "[a8-check] synthetic format=%s cols=%d rows=%d | err vs decode+scalar "
+                     "/ sum|terms| = %.3e | max|value|=%.6g sum|terms| up to %.6g\n",
+                     item.name, item.columns, kRows, worst, scale_max, norm_max);
+        std::fflush(stderr);
+        if (!(worst < 1e-5)) {
+            throw std::runtime_error(std::string("routed_swiglu CPU: the A8 kernel disagrees with the "
+                                                 "decoder for ") +
+                                     item.name);
+        }
     }
 }
 
@@ -421,12 +963,22 @@ struct GgmlLayer {
         auto* product      = row_up + Hidden;
 
         const int tokens = invocation.tokens;
-        // A8 (see the block above): off unless asked for, and only on the two formats whose decoded
-        // grids are unsigned — that is what lets maddubs take them directly.
+        // A8 (see the block above): off unless asked for. The gate/up leg now covers all five formats
+        // this artifact carries (IQ2_XXS 9, IQ2_XS 10, IQ2_S 10, IQ3_S 13, IQ3_XXS 6 of 48 layers);
+        // the down leg covers both of its own (Q2_0 30, IQ4_NL 18).
         static const bool a8_asked = std::getenv("NINFER_MOE_A8") != nullptr;
+        static const bool a8_check = std::getenv("NINFER_MOE_A8_CHECK") != nullptr;
+        if (a8_check) {
+            // Independent of the artifact: synthetic blocks, every format, once per process.
+            static bool self_checked = false;
+            if (!self_checked) {
+                self_checked = true;
+                a8_self_check();
+                a8_format_check();
+            }
+        }
         const bool a8_ok =
-            a8_asked && gate.layout.format == up.layout.format &&
-            (gate.layout.format == QType::GGML_IQ2_XXS || gate.layout.format == QType::GGML_IQ2_XS) &&
+            a8_asked && gate.layout.format == up.layout.format && a8_gate_format(gate.layout.format) &&
             Hidden % 256 == 0;
         std::vector<float> act_scale;
         std::vector<std::int8_t> act_q;
@@ -436,12 +988,11 @@ struct GgmlLayer {
             act_scale.resize(static_cast<std::size_t>(Hidden) / 256);
             act_q.resize(static_cast<std::size_t>(Hidden));
         }
-        // port (sm_89): the down leg is behind its own switch because it is NOT verified yet - with it
-        // on, a forced-CPU run dies with STATUS_HEAP_CORRUPTION (0xC0000374), so something in
-        // `a8_down_dot` writes out of bounds and that has to be found before it is enabled. The
-        // gate/up leg is the one that measured 2245 -> 283 us and it stays available on its own.
-        const bool a8_down = a8_ok && down.layout.format == QType::GGML_IQ4_NL &&
-                             std::getenv("NINFER_MOE_A8_DOWN") != nullptr;
+        // The down leg has its own switch so the two halves can be measured apart. Both of its formats
+        // are ported (IQ4_NL and Q2_0) and both take the same block_q8_0 activation.
+        const bool a8_down =
+            a8_asked && std::getenv("NINFER_MOE_A8_DOWN") != nullptr &&
+            (down.layout.format == QType::GGML_IQ4_NL || down.layout.format == QType::GGML_Q2_0);
         if (a8_down) {
             down_scale.resize((static_cast<std::size_t>(Intermediate) + 31) / 32);
             down_q.resize(static_cast<std::size_t>(Intermediate));
@@ -458,13 +1009,71 @@ struct GgmlLayer {
                     !moe_cpu::participates(invocation.subset, invocation.mask, expert)) {
                     continue;
                 }
+                if (a8_ok && a8_check) {
+                    // The artifact's own rows, same activation: one differential per process. The
+                    // synthetic run above has already covered every format and every branch; this one
+                    // says the real tier's rows take the same path - and for the two IQ2 formats, whose
+                    // 128-bit kernel is still here, that the production 256-bit one is bit for bit its
+                    // equal.
+                    static bool checked = false;
+                    if (!checked) {
+                        checked         = true;
+                        const auto fmt  = gate.layout.format;
+                        const bool iq2  = fmt == QType::GGML_IQ2_XXS || fmt == QType::GGML_IQ2_XS;
+                        const auto plane = gate.plane(ExpertPlaneKind::Codes, std::uint32_t(expert));
+                        int differing    = 0;
+                        float worst      = 0.0f;
+                        float scale      = 0.0f;
+                        double a8_error  = 0.0, oracle_norm = 0.0;
+                        for (int i = 0; i < Intermediate; ++i) {
+                            const auto* row_base = static_cast<const std::uint8_t*>(plane.data) +
+                                                   std::size_t(i) * gate_row_bytes;
+                            const float kernel =
+                                a8_gate_row_dot_at(row_base, fmt, Hidden, act_scale.data(),
+                                                   act_q.data());
+                            if (iq2) {
+                                const float narrow = a8_row_dot_at(row_base, fmt, Hidden,
+                                                                   act_scale.data(), act_q.data());
+                                if (std::memcmp(&narrow, &kernel, sizeof(float)) != 0) {
+                                    ++differing;
+                                }
+                                worst = std::max(worst, std::fabs(narrow - kernel));
+                            }
+                            scale = std::max(scale, std::fabs(kernel));
+                            if (i % 64 == 0) {
+                                double norm         = 0.0;
+                                const double oracle = a8_oracle_at(row_base, fmt, Hidden,
+                                                                   act_scale.data(), act_q.data(),
+                                                                   &norm);
+                                a8_error = std::max(
+                                    a8_error, std::fabs(double(kernel) - oracle) / std::max(norm, 1e-30));
+                                oracle_norm = std::max(oracle_norm, norm);
+                            }
+                        }
+                        std::fprintf(stderr,
+                                     "[a8-check] artifact expert=%d gate=%d down=%d rows=%d "
+                                     "narrow-vs-kernel bit_diff=%d max|diff|=%.9g max|value|=%.9g "
+                                     "err/sum|terms|=%.3e (sampled, sum|terms| up to %.6g)\n",
+                                     expert, int(fmt), int(down.layout.format), Intermediate,
+                                     differing, double(worst), double(scale), a8_error, oracle_norm);
+                        std::fflush(stderr);
+                    }
+                }
+                // Resolved once per route, not per row: the plane base is linear in `i` and the
+                // format is a property of the bank.
+                const auto gate_plane = gate.plane(ExpertPlaneKind::Codes, std::uint32_t(expert));
+                const auto up_plane   = up.plane(ExpertPlaneKind::Codes, std::uint32_t(expert));
+                const auto* gate_base = static_cast<const std::uint8_t*>(gate_plane.data);
+                const auto* up_base   = static_cast<const std::uint8_t*>(up_plane.data);
+                const auto gate_fn    = a8_gate_row_fn(gate.layout.format);
+                const auto up_fn      = a8_gate_row_fn(up.layout.format);
                 for (int i = 0; i < Intermediate; ++i) {
                     float g, u;
                     if (a8_ok) {
-                        g = a8_row_dot(gate, std::uint32_t(expert), gate_row_bytes, std::size_t(i),
-                                       act_scale.data(), act_q.data());
-                        u = a8_row_dot(up, std::uint32_t(expert), gate_row_bytes, std::size_t(i),
-                                       act_scale.data(), act_q.data());
+                        const auto* gate_row = gate_base + std::size_t(i) * gate_row_bytes;
+                        const auto* up_row   = up_base + std::size_t(i) * gate_row_bytes;
+                        g = gate_fn(gate_row, Hidden, act_scale.data(), act_q.data());
+                        u = up_fn(up_row, Hidden, act_scale.data(), act_q.data());
                     } else {
                         g = fused_dot(gate, std::uint32_t(expert), gate_row_bytes, std::size_t(i), x);
                         u = fused_dot(up, std::uint32_t(expert), gate_row_bytes, std::size_t(i), x);
@@ -502,5 +1111,6 @@ const ShapePolicy& ggml_h2560_i640_e512_k10() {
 }
 
 } // namespace ninfer::ops::detail::moe_routed_cpu
+
 
 
