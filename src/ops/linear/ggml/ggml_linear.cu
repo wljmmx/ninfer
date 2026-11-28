@@ -118,12 +118,32 @@ Launch prepare(const Tensor& x, const Weight& w, Tensor& out) {
 } // namespace
 
 void launch_linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+    // port (sm_89): what one of these costs on the host. The per-token budget is 648 submissions and
+    // the sum has to come out at the measured 75 ms, so the split between this call and everything
+    // around it is the number that decides where the next change goes.
+    static const bool timed = std::getenv("NINFER_LINEAR_TIMING") != nullptr;
+    const auto t0          = std::chrono::steady_clock::now();
     const auto launch = prepare(x, w, out);
+    const auto t1     = std::chrono::steady_clock::now();
     kernel_census_note("ggml::linear", launch.columns, static_cast<unsigned>(launch.grid));
     ggml_linear_kernel<false><<<launch.grid, kWarpsPerBlock * 32, 0, stream>>>(
         launch.weight, launch.x, launch.y, launch.k, launch.n, launch.columns, launch.row_bytes,
         launch.groups_per_block, launch.type_bytes, launch.type);
     CUDA_CHECK(cudaGetLastError());
+    if (timed) {
+        const auto t2 = std::chrono::steady_clock::now();
+        static double sum_prepare = 0.0, sum_launch = 0.0;
+        static std::uint64_t calls = 0;
+        sum_prepare += std::chrono::duration<double, std::micro>(t1 - t0).count();
+        sum_launch += std::chrono::duration<double, std::micro>(t2 - t1).count();
+        if (++calls % 512 == 0) {
+            std::fprintf(stderr, "[lin] prepare=%.1fus launch=%.1fus per call (n=%d)\n",
+                         sum_prepare / 512.0, sum_launch / 512.0, launch.n);
+            std::fflush(stderr);
+            sum_prepare = 0.0;
+            sum_launch  = 0.0;
+        }
+    }
 }
 
 void launch_linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, cudaStream_t stream) {

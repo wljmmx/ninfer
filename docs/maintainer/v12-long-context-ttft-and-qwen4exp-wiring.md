@@ -4076,3 +4076,24 @@ cuda_graph                  true  [default]
 ② `work_.scope()` / arena 分配与 `reset`；
 ③ `require_tensor_shape` 等校验链；
 ④ 每层 `nvtx::ScopedRange` 的多次进出。
+### 2026-11-28 ㊻ 第 2 项实测：`ggml::linear` 每次 **3.2–6.5 µs**（prepare 0.0–0.1 µs）—— 也不是它
+
+`NINFER_LINEAR_TIMING=1`（探针加在 `launch_linear`，env 门控）：
+
+```
+[lin] prepare=0.1us launch=6.5us per call (n=2560)
+[lin] prepare=0.1us launch=4.4us per call (n=2560)
+[lin] prepare=0.0us launch=3.4us per call (n=2048)
+[lin] prepare=0.0us launch=3.2us per call (n=640)
+```
+
+- `prepare`（几何校验 + 布局）**0.0–0.1 µs** —— 可忽略；
+- `launch`（提交 + `getLastError`）**3.2–6.5 µs** —— **已经是健康值**（合理区间 8–12 µs 之内）。
+
+⇒ 7.6 次/层 × 5 µs ≈ **38 µs/层**，占 1.40 ms/层的 **不到 3%**。
+**"每 op 35–50 µs"的推断作废**：ggml linear 这条最热的路径根本不贵。
+
+被排除的清单（累计）：GPU、PCIe、采样、getLastError、每 token 整卡同步、ids 回读（0.075 ms/层）、
+`ops::linear`（3–6 µs）。**剩下唯一没拆过的就是 `[ffn] route`（0.2–0.4 ms/层）本身** ——
+它里面除 `fetch_ids_only`（0.075）之外还有 router + select_routes 两次提交与它们之间的主机逻辑。
+下一步就在 `[ffn] route` 里插两个点（进入 / router 之后 / fetch 之后 / select 之后）。
