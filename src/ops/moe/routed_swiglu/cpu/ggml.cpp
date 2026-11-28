@@ -1471,7 +1471,13 @@ struct GgmlLayer {
             const char* text = std::getenv("NINFER_A8_BENCH");
             return text != nullptr ? std::atoi(text) : 0;
         }();
-        const bool use_team        = rows_par && execution.worker_count() > 1;
+        // A worker has to be worth waking: at 640 rows a twenty-four lane team gives each lane twenty-six
+        // rows, thirty to sixty microseconds, which the collective's own wake and barrier match (measured
+        // 0.60x at sixteen lanes, 1.05x at eight, 1.88x at two). So the team is used only when the split
+        // leaves a lane at least kRowsPerLane rows; otherwise the serial loop is faster than the split.
+        static constexpr int kRowsPerLane = 128;
+        const std::uint32_t want_workers  = execution.worker_count();
+        const bool use_team = rows_par && want_workers > 1 && (Intermediate / int(want_workers)) >= kRowsPerLane;
         std::vector<std::int32_t> executed_experts;
         std::vector<std::int32_t> all_experts;
         std::size_t executed_pairs = 0;
