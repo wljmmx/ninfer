@@ -1308,6 +1308,21 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, std::span<const std::
 
     cudaStream_t stream = ctx_.stream;
     work_.reset();
+    // port (sm_89): the token outside its 48 layers. `[phase] model` and `[layer] x 48` differ by
+    // twelve to twenty-two milliseconds and subtraction could not name it - PLE's nominal seven to
+    // eleven milliseconds turned out to be worth at most two to four, so the remainder was being
+    // measured by arithmetic that did not hold. These six stamps are the direct answer: the embedding
+    // lookup, the PLE window open, the layers, the PLE close, the final mixer and norm, and the
+    // 248 k-row output projection. All six are host submit times, which is the quantity this path is
+    // bound by (host_submit equals gpu_span), and the PLE open is the one that blocks.
+    static const bool token_timing = std::getenv("NINFER_STAGE_TIMING") != nullptr;
+    const auto token_begin          = std::chrono::steady_clock::now();
+    auto token_embed  = token_begin;
+    auto token_ple    = token_begin;
+    auto token_layers = token_begin;
+    auto token_close  = token_begin;
+    auto token_final  = token_begin;
+    auto token_head   = token_begin;
     {
         ScopedPositions cache_binding(active_cache_positions_, cache_positions);
         ScopedPositions rope_binding(active_rope_positions_, rope_positions);
@@ -1322,6 +1337,7 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, std::span<const std::
 
         Tensor x = work_.alloc(DType::BF16, {dimension(config_.hidden_size), batch});
         ops::embedding(ids, *embed_, x, stream);
+        token_embed = std::chrono::steady_clock::now();
         PlePassWindow ple_window(ple_, ctx_.execution_view());
         if (ple_) {
             // One window for the whole decode row set: width 1, one lane per row. A single-row pass
@@ -1359,6 +1375,7 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, std::span<const std::
                 .tokens        = 1};
             ple_->stage().begin(window, ctx_.execution_view());
             ple_window.opened(1, false);
+            token_ple = std::chrono::steady_clock::now();
         }
         // A decode column is one token, so the pass's live-column count is the pool's row of ones
         // and the record base is the row's own position; both stay device tensors, which keeps the
@@ -1381,7 +1398,9 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, std::span<const std::
                                                        qsa.active ? &qsa.offsets : nullptr);
         NullTap tap;
         run_layers(x, Phase::Verify, tap);
+        token_layers = std::chrono::steady_clock::now();
         ple_window.close();
+        token_close = std::chrono::steady_clock::now();
         // The frame the caller keeps is the MTP conditioning feature. With four residual streams that
         // is the pre-final-mixer residual (the head's 2560-wide sample cannot be inverted into it),
         // so the sample is computed into a scratch tensor for the logits and the residual is copied
@@ -1391,6 +1410,7 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, std::span<const std::
                                                     {dimension(config_.hidden_size), batch})
                                      : hidden;
         final_hidden(x, sample, batch);
+        token_final = std::chrono::steady_clock::now();
         if (streams) {
             const Tensor residual = hc_.residual.view({dimension(mtp_frame_width()), batch});
             core::copy_bytes(hidden.data, residual.data, residual.bytes(),
@@ -1422,6 +1442,31 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, std::span<const std::
                                          stream));
         } else {
             project(sample, *lm_head_, logits, work_, stream);
+        }
+        token_head = std::chrono::steady_clock::now();
+        if (token_timing) {
+            static double sum[6] = {};
+            static std::uint64_t tokens_seen = 0;
+            const auto ms = [](auto from, auto to) {
+                return std::chrono::duration<double, std::milli>(to - from).count();
+            };
+            sum[0] += ms(token_begin, token_embed);
+            sum[1] += ms(token_embed, token_ple);
+            sum[2] += ms(token_ple, token_layers);
+            sum[3] += ms(token_layers, token_close);
+            sum[4] += ms(token_close, token_final);
+            sum[5] += ms(token_final, token_head);
+            if (++tokens_seen % 8 == 0) {
+                std::fprintf(stderr,
+                             "[tok] %.2f ms/token (embed %.2f | ple_open %.2f | layers %.2f | "
+                             "ple_close %.2f | final %.2f | head %.2f)\n",
+                             sum[0] / 8.0 + sum[1] / 8.0 + sum[2] / 8.0 + sum[3] / 8.0 +
+                                 sum[4] / 8.0 + sum[5] / 8.0,
+                             sum[0] / 8.0, sum[1] / 8.0, sum[2] / 8.0, sum[3] / 8.0,
+                             sum[4] / 8.0, sum[5] / 8.0);
+                std::fflush(stderr);
+                for (double& value : sum) { value = 0.0; }
+            }
         }
     }
     work_.reset();
