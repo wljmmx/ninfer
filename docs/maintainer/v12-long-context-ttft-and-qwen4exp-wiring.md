@@ -3777,3 +3777,22 @@ const bool batch_submit = [&] {
 
 ⇒ 优先级：**① 拆开层外 35–45 ms**（占 token 40%+，且完全没测过）→ ② `ensure` 与计算重叠（省下最多 24 ms）
 → ③ GPU kernel 从 4.7 ms 压向 1.1 ms。
+### 2026-11-28 ㉝ 切割结果：`build=0.0 ms`，**整 80–117 ms 都在 `run_prepared`**
+
+在 `ordinary_decode_batch`（`decode.cpp:84`）里把"构建批次"与"执行批次"分开计时：
+
+```
+[split] build=0.0 ms run=79.9 ms   per round     (token 80.5 ms)
+[split] build=0.0 ms run=117.5 ms  per round     (token 118.1 ms)
+[stage] round: host_submit=79.9 ms gpu_span=80.3 ms wait=0.5 ms
+```
+
+⇒ 关键结论：
+
+1. **构建零成本**（`ordinary_batch_body` 只是列 op，不干活）；
+2. **全部时间在 `run_prepared(state, executable, body)`** 的执行里；
+3. `[layer]` 的 48 ms 也发生在 `run_prepared` 内部 ⇒ **层外那 ~32 ms 与层内同源**：
+   都是"逐个执行 prepared op"的过程，不是构建、不是采样后处理、不是宿主调度。
+
+⇒ 下一步只能进 `run_prepared`：按 op 类型打点（embedding / mixer / ffn / final-norm / head / sample），
+或在 body 里给 op 打标签后按标签累计。这是唯一还没拆的一层。

@@ -84,8 +84,28 @@ void capture_ordinary_decode_batch(OrdinaryBatchContext& state, std::int32_t bat
 void ordinary_decode_batch(OrdinaryBatchContext& state, std::int32_t batch_size,
                            ops::CausalAttentionExecutionEnvelope envelope,
                            DecodeGraphExecutable* executable) {
+    // port (sm_89): a token's host submit is 82 ms while the layer loop inside it is 48, so the rest
+    // has to be attributed before anything else is optimised. The round is built (every op enqueued)
+    // and then run; this pair says how much of the submit is the build and how much is the run.
+    const bool split_timing = std::getenv("NINFER_STAGE_TIMING") != nullptr;
+    const auto build_begin  = std::chrono::steady_clock::now();
     auto body = ordinary_batch_body(state, batch_size, envelope);
+    const auto build_end = std::chrono::steady_clock::now();
     run_prepared(state, executable, body);
+    if (split_timing) {
+        const auto total_end = std::chrono::steady_clock::now();
+        static double sum_build = 0.0, sum_run = 0.0;
+        static std::uint64_t rounds = 0;
+        sum_build += std::chrono::duration<double, std::milli>(build_end - build_begin).count();
+        sum_run += std::chrono::duration<double, std::milli>(total_end - build_end).count();
+        if (++rounds % 8 == 0) {
+            std::fprintf(stderr, "[split] build=%.1f ms run=%.1f ms per round\n", sum_build / 8.0,
+                         sum_run / 8.0);
+            std::fflush(stderr);
+            sum_build = 0.0;
+            sum_run   = 0.0;
+        }
+    }
 }
 
 } // namespace ninfer::models::qwen3_5::execution
