@@ -5092,3 +5092,50 @@ entries 423168..922112 | bank0 stride=524288 entry=474368`）：
 **状态**：默认配置 MATCH、decode 18.6；CPU 路径默认关闭。本轮只做方向修正与清单，
 未动内核（上一轮若按 IQ3_XXS 写，会是纯废工）。
 
+
+### 2026-11-28 72. Strata 的 4× 来自 **q8 激活**；我们设备半是 A16 ⇒ 这条不能只搬一半
+
+读 `iq_avx2_rows.inl:49-69` 得到 Strata 行内核的完整约定：
+
+```cpp
+const __m256i act        = loadu(y[i].qs + 64*j + 32*half);   // block_q8_K 的 int8 激活
+const __m256i signed_act = _mm256_sign_epi8(act, sign);        // ±1 作用在"激活"上（权重保持无符号）
+sums[half] = madd_add(sums[half], maddubs(g, signed_act), scale);
+const float d = h2f(blk) * y[i].d;                             // 权重块尺度 × 激活块尺度
+accum = fmadd(d, cvtepi32_ps(sums[0]+sums[1]), accum);
+return 0.125f * hsum8(accum);                                  // IQ2 族的常数
+```
+
+**关键**：`maddubs` 要求一侧无符号、一侧有符号。Strata 把符号施加在**激活**上，于是网格值可以
+保持无符号直接当 `u8` 用——这就是"不落地 FP32、32 个权重一次"的来源。它**必须**有 int8 激活。
+
+**而我们这条链是 A16**：`ops/moe/ggml/ggml_experts.cu:66-68`
+
+```cpp
+__device__ __forceinline__ float warp_row_dot(int type, const std::uint8_t* row,
+                                              const __nv_bfloat16* x, int k, ...)
+```
+
+设备半读 BF16 激活。`routed_swiglu/cpu/split.cpp:1447-1454` 的注释也写明了这条纪律：
+CPU 半必须复现**设备**的算术（int8 tier 实测 9.08e-3 vs FP64 oracle，int16 是 5.12e-5，
+而 A16 设备半本身在 2e-7）。⇒ 一个 split 层的两半必须同精度，否则路由被分到两边的 token
+会算出不同的值。
+
+⇒ **Strata 的 q8 内核不能只搬 CPU 一半**：它要求整条专家 GEMM 都改成 A8。这不是性能问题，
+是模型精度决策（本仓早前测过 int8 激活模拟：PPL 303.127 vs 302.402，**+0.24%**）。
+
+### 由此得到的三条路
+
+| 方案 | CPU 半 | 设备半 | 代价 | 收益 |
+|---|---|---|---|---|
+| **A（维持 A16）** | 只能是"参考实现 + 融合/向量化浮点"，上限约 1700 µs/专家 | 不动 | 无 | CPU 半在 1 列仍不可用；prefill 宽度有价值 |
+| **B（整链改 A8）** | **可直接照搬** `Fmt32<16>/<17>` + q8 + 行池，≈22–30 µs/专家 | 激活流量减半、可用 dp4a，预计同样受益 | **+0.24% PPL**（已实测） | 两半同时变快，CPU 半真正可用 |
+| **C（只搬不损精度的部分）** | 把 `Fmt32::decode` 的 **gather 解码进寄存器** + 符号施加在激活上，然后 `cvtepi8_ps` 转 FP32 FMA | 不动 | 无 | 约 1.5–2×（3400 → ~1700–2000 µs），仍差 60 µs 很远 |
+
+**结论**：Strata 形态的收益是"用 int8 激活换来的"，与我们的 A16 纪律直接冲突。所以此刻正确的
+动作不是继续写内核，而是**由你决定要不要走 B**——它是唯一能把 CPU 半做到 22–30 µs/专家、
+同时让设备半也受益的路线，代价是 +0.24% PPL 这个明确的、已测量的精度损失。
+
+**状态**：本轮未改内核（停在决策点上，避免把"lossy 方案"静默引入）。默认配置金标准 MATCH、
+decode 18.6；CPU 路径默认关闭。
+
