@@ -3872,3 +3872,26 @@ PLE 的 `PleStepWindow` 需要 token id 在**主机**上，而 id 是从设备�
 
 ⇒ 修正你提出的目标：**按 72 GB 规划在纸面上是 80–99%，但本机实际可达上限约 (22 + 15) / 45.8 ≈ 80%，
 且当前实现只做到 40%**。先把"填满 22+15 GB"做出来，再谈 80%→99%（那需要更大的内存或更小的专家集）。
+### 2026-11-28 ㊳ 删掉 per-token 同步的第一次尝试：**金标准一致但慢一倍（12.4 → 5.4 tok/s）**，已回退
+
+改动（三处，已验证编译与门禁）：
+
+- `text.h:167` 加 `std::span<const std::int32_t> host_ids`；
+- `text.cpp:1336-1340` 用 `host_ids` 组 `tokens`，删掉 D2H + `cudaStreamSynchronize`；
+- `decode.cpp:61` 传 `state.host_ingress.tokens`（宿主本来就有本轮 id）。
+
+实测：**金标准逐位 MATCH**，但 `[phase] model` 77–105 → **105.8 / 296.5 ms**，decode **12.4 → 5.4**。
+已 `git checkout` 回退，树干净、`RC=0`。
+
+**判读**：这不是"删同步错了"，而是**同步在替 PLE 段挡一个真实依赖**。按用户指示先理顺数据流再谈速度：
+
+`ple_->stage().begin(window, view)` 之前的那个同步，实际承担的是：
+
+1. **ids 必须在 D2H 前已写成**（这次改造用宿主 id 替代，OK）；
+2. **PLE 自身的设备侧工作在 `begin()` 之前必须完成** —— 因为 `begin()` 会在主机上推进
+   每条 lane 的 n-gram 历史并复用 PLE 的 staging 区；若上一步的 PLE kernel 还在读那块缓冲区，
+   `begin()` 要么读到旧状态、要么走重建慢路径（296 ms/轮符合"重建"的特征）。
+
+⇒ 正确的改法不是"删同步"，而是**把整流同步换成一条只覆盖 PLE 自己工作的定向事件**
+（`cudaEventRecord` 于本步 PLE kernel 之后 / `cudaStreamWaitEvent` 于 `begin()` 之前），
+其它 48 层的排队不再被它拦断。在此之前先读 `PleStage::begin` 确认它到底读什么状态。
