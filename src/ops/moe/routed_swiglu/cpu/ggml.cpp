@@ -493,7 +493,7 @@ inline std::uint64_t load_u64(const std::uint8_t* p) {
 // apart - the split Strata's `sc16` builds. `s0`/`s1` are the same two scales as integers (2s+1), which
 // is what the integer-accumulating form multiplies in; `m0`/`m1` already carry d and the format's
 // constant, which is what the float form multiplies in.
-template <int TY>
+template <int TY, bool GATHER = false>
 inline void a8_half_decode(const std::uint8_t* blk, int j, int half, __m256i& g, __m256i& sgn,
                            float& m0, float& m1, int& s0, int& s1) {
     const float dw = core::detail::half_at(blk);
@@ -534,8 +534,7 @@ inline void a8_half_decode(const std::uint8_t* blk, int j, int half, __m256i& g,
         // `set_epi32` - which is what strata replaced with one `vpgatherdd` in Fmt32<118>, measuring
         // 0.26 -> 0.24 ms per gate/up expert. NINFER_A8_SCALAR_GRID keeps the scalar form for the A/B.
         const std::uint8_t* q = blk + 2 + 16 * j + 8 * half;
-        static const bool scalar_grid = std::getenv("NINFER_A8_GATHER") == nullptr;
-        if (scalar_grid) {
+        if constexpr (!GATHER) {
             g = _mm256_set_epi32(static_cast<int>(core::kIq3xxsGrid[q[7]]),
                                  static_cast<int>(core::kIq3xxsGrid[q[6]]),
                                  static_cast<int>(core::kIq3xxsGrid[q[5]]),
@@ -563,8 +562,7 @@ inline void a8_half_decode(const std::uint8_t* blk, int j, int half, __m256i& g,
         // NINFER_A8_SCALAR_GRID for the A/B.
         const std::uint8_t* q = blk + 2 + 16 * j + 8 * half;
         const int h           = blk[66 + 2 * j + half];
-        static const bool scalar_grid = std::getenv("NINFER_A8_GATHER") == nullptr;
-        if (scalar_grid) {
+        if constexpr (!GATHER) {
             // Eight independent scalar loads and cheap bit arithmetic: the ILP comes from the GROUP
             // loop issuing four halves' worth of them before any is used, not from making one index
             // cheaper. The table-plus-unpack form was measured neutral and left a 16-bit store-forward
@@ -626,7 +624,7 @@ inline void a8_half_decode(const std::uint8_t* blk, int j, int half, __m256i& g,
 // vectors are all built first, the thirty-two grid loads issue together, and only then does the
 // arithmetic run - the delays overlap instead of stacking. Everything stays int32 until the block's
 // single float multiply, and int32 addition is exact and associative, so the grouping changes no bit.
-template <int TY, bool IA, int GROUP = 1>
+template <int TY, bool IA, int GROUP = 0, bool GATHER = false>
 inline float a8_gate_row_dot_t(const std::uint8_t* base, int columns, const float* act_scale,
                                const std::int8_t* act_q) {
     constexpr std::uint32_t kEntry = TY == kA8Iq2Xxs ? 66u
@@ -658,7 +656,7 @@ inline float a8_gate_row_dot_t(const std::uint8_t* base, int columns, const floa
                         float m1 = 0.0f;
                         int s0   = 0;
                         int s1   = 0;
-                        a8_half_decode<TY>(blk, j, half, g, sgn, m0, m1, s0, s1);
+                        a8_half_decode<TY, GATHER>(blk, j, half, g, sgn, m0, m1, s0, s1);
                         const __m256i sc = _mm256_inserti128_si256(
                             _mm256_castsi128_si256(_mm_set1_epi16(static_cast<short>(s0))),
                             _mm_set1_epi16(static_cast<short>(s1)), 1);
@@ -687,7 +685,7 @@ inline float a8_gate_row_dot_t(const std::uint8_t* base, int columns, const floa
                     float m1 = 0.0f;
                     int s0   = 0;
                     int s1   = 0;
-                    a8_half_decode<TY>(blk, jj, hh, g[u], sgn[u], m0, m1, s0, s1);
+                    a8_half_decode<TY, GATHER>(blk, jj, hh, g[u], sgn[u], m0, m1, s0, s1);
                     sc[u] = _mm256_inserti128_si256(
                         _mm256_castsi128_si256(_mm_set1_epi16(static_cast<short>(s0))),
                         _mm_set1_epi16(static_cast<short>(s1)), 1);
@@ -722,7 +720,7 @@ inline float a8_gate_row_dot_t(const std::uint8_t* base, int columns, const floa
                     float m1 = 0.0f;
                     int s0   = 0;
                     int s1   = 0;
-                    a8_half_decode<TY>(blk, j, half, g, sgn, m0, m1, s0, s1);
+                    a8_half_decode<TY, GATHER>(blk, j, half, g, sgn, m0, m1, s0, s1);
                     const __m256i av = _mm256_loadu_si256(
                         reinterpret_cast<const __m256i*>(act + 64 * j + 32 * half));
                     const __m256i p = _mm256_madd_epi16(
@@ -766,19 +764,30 @@ inline bool a8_int_accum_default() {
     return value;
 }
 
-template <bool IA, int GROUP>
+template <bool IA, int GROUP, bool GATHER = false>
 inline A8RowFn a8_gate_row_fn_impl(QType format) {
     switch (format) {
-    case QType::GGML_IQ2_XXS: return &a8_gate_row_dot_t<kA8Iq2Xxs, IA, GROUP>;
-    case QType::GGML_IQ2_XS: return &a8_gate_row_dot_t<kA8Iq2Xs, IA, GROUP>;
-    case QType::GGML_IQ3_XXS: return &a8_gate_row_dot_t<kA8Iq3Xxs, IA, GROUP>;
-    case QType::GGML_IQ3_S: return &a8_gate_row_dot_t<kA8Iq3S, IA, GROUP>;
-    case QType::GGML_IQ2_S: return &a8_gate_row_dot_t<kA8Iq2S, IA, GROUP>;
+    case QType::GGML_IQ2_XXS: return &a8_gate_row_dot_t<kA8Iq2Xxs, IA, GROUP, GATHER>;
+    case QType::GGML_IQ2_XS: return &a8_gate_row_dot_t<kA8Iq2Xs, IA, GROUP, GATHER>;
+    case QType::GGML_IQ3_XXS: return &a8_gate_row_dot_t<kA8Iq3Xxs, IA, GROUP, GATHER>;
+    case QType::GGML_IQ3_S: return &a8_gate_row_dot_t<kA8Iq3S, IA, GROUP, GATHER>;
+    case QType::GGML_IQ2_S: return &a8_gate_row_dot_t<kA8Iq2S, IA, GROUP, GATHER>;
     default: throw std::invalid_argument("routed_swiglu CPU: no A8 kernel for this gate/up format");
     }
 }
 
+inline bool a8_gather_default() {
+    static const bool value = std::getenv("NINFER_A8_GATHER") != nullptr;
+    return value;
+}
+
 inline A8RowFn a8_gate_row_fn_of(QType format) {
+    if (a8_gather_default()) {
+        switch (a8_group_default()) {
+        case 1: return a8_gate_row_fn_impl<true, 1, true>(format);
+        default: return a8_gate_row_fn_impl<true, 0, true>(format);
+        }
+    }
     if (!a8_int_accum_default()) { return a8_gate_row_fn_impl<false, 1>(format); }
     switch (a8_group_default()) {
     case 1: return a8_gate_row_fn_impl<true, 1>(format);
