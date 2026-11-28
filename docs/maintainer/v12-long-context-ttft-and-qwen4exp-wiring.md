@@ -4195,3 +4195,56 @@ CPU team 的唤醒。`NINFER_FETCH_IDS=0` 可强制回到单发形态做 A/B；�
    省下的 0.1 ms/层 ×48 ≈ 5 ms/token 被别处吸收，说明当前墙不在 route 段，而在 ensure 的 upload
    与层外时间。按"不劣化即保留"留下（严格更少的提交与搬运），下一步仍回到驻留率/upload。
 
+
+### 2026-11-28 ㊿ 真正的墙：split 形式的 `ensure` 里，`fill` 段在给"池马上就要自己装进去的专家"做同步文件读
+
+㊾ 之后 route 段已经降到 0.1–0.2 ms/层，层的 0.6–0.9 ms 里 `ensure` 占 0.5–0.7。把 `layout` 再拆一层
+（`fill → collect | ensure | ring+roll`，并把 `refresh/runs/count/hotcap/distinct/room` 一起打出来），
+得到的分账是：
+
+```
+fill 0.491 = collect 0.488 [ensure 0.001, ensure_us 199] + ring+roll 0.002
+refresh=0 runs=3 count=512 hotcap=165 distinct=10 room=9000
+targets 3.4   host_routes=0.00 of 10
+```
+
+⇒ `fill` 的 0.49 ms 全部在目标收集循环里：**30 次 `cache_->expert_slot()`（3 run × 10 路由）≈ 0.29 ms**
+（要拿 `cache_` 的锁，而池的上传线程正在同一把锁上工作），**加上一次同步的 artifact 读 ≈ 0.20 ms**
+（`ensure_us` 142–242），读的是 2.8–4.8 个**CPU 半一个都不会读**的专家。
+
+根因不是性能问题，是**问错了问题**：
+
+```cpp
+const bool pool_serves = refresh ? in_wanted[id] != 0
+                                 : cache_->expert_slot(bank, id).has_value();
+```
+
+`wanted`（这张要从本层装进池的集合）在几百行之后就被 `set_resident_experts(wanted[index])` 装上去了。
+问当前的槽表等于问"池**现在**有没有"，而答案在装完之后就作废；`refresh=0`（`capacity>=96` 恒成立）
+又让这条慢路径每层都走。`[split-form]` 全程 `addressable=10.00 of 10.00`、`host_routes=0`，
+说明 `targets` 里那些专家从来没有 CPU 半去读。
+
+**改法**：`install`（= `refresh || tokens<=8`，即"本层的集合真的会进池"）为真时用 `wanted` 回答，
+否则保持槽表原判。这样 `targets` 恰好等于"池装不下的路由"= CPU 半真正会读的集合，
+与 ffn 侧 `MaskZeros(AND(三门 mask))` 的定义**逐条一致**；prefill 里 `install=0` 的分支原样保留。
+`NINFER_SKIP_HOST_FILL=1` 仍可整体关掉做对照。
+
+**实测（RTX 4090 / 15000 MiB 池 / 9000 MiB 温区，24 token greedy）**
+
+| 量 | 改前 | 改后 |
+|---|---|---|
+| `fill` | 0.40–0.70 ms/层 | **0.006 ms/层** |
+| `targets` / `ensure_us` | 2.8–4.8 / 142–242 µs | **0.0 / 0** |
+| 整体跳过（`SKIP_HOST_FILL=1`，3 次） | 10.6 / 10.9 / 12.2 | 13.0 / 14.0 / 14.4 |
+| 本改动 decode（3 次） | 11.7 / 11.8 / 12.0 | **15.7 / 14.1 / 15.7** |
+| prefill | 10.9–11.0 | 11.0 |
+| 金标准 24 token | MATCH | **MATCH**（每次 A/B 都核） |
+| 单元测试 3 个 | rc=0 | rc=0 |
+
+**本会话 decode 轨迹：9.6–12.4 → 14.1–15.7 tok/s。**
+
+**新的分账（`[ffn]` 0.5–0.6 ms/层）**：route 0.1 | ensure 0.4–0.5，而 ensure 内部
+`set 0.005 + fill 0.006 + publish 0.055` 只有 0.07 ⇒ **剩下 0.3–0.4 ms/层（约 15–19 ms/token）在
+`layout_pub_done` 之后到 `ensure` 返回之间**，即上传 turn 的准备（`required_` 去重、
+`prepare()`/`wait_for_progress()`、视图 rebase）。这是下一处，也是既定的 upload/PCIe 线。
+
