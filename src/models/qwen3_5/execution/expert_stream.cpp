@@ -3639,6 +3639,12 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     auto fill_ensure_done  = layout_begin;
     std::size_t fill_targets = 0;
     double fill_ensure_us    = 0.0;
+    // The upload turn, split the same way: enqueueing the copies, waiting for them to land, and
+    // rebasing the views. One number cannot say whether the layer pays the link or the code around
+    // it, and those two have opposite fixes.
+    double upload_prepare_ms = 0.0;
+    double upload_wait_ms    = 0.0;
+    double upload_rebase_ms  = 0.0;
 
     // port (sm_89): whether the pinned tier can be addressed by the Device decides whether this
     // layer must re-derive its placement every time (it must: the tier churns under a still pool).
@@ -4275,12 +4281,32 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // already ready. Counted before the copy, priced with each run's own entry image.
     const auto upload_begin = std::chrono::steady_clock::now();
     cache_->prepare(required_, stream);
+    const auto upload_prepared = std::chrono::steady_clock::now();
+    // port (sm_89): the wait below is measured, not assumed. It is 0.21-0.54 ms a layer here, and
+    // `[split] upload ... uploaded=N` says it is NOT proportional to the bytes this layer stages:
+    // `wait_for_progress`'s first act (expert_cache.cpp:1916) is `cudaEventSynchronize` on the
+    // PREVIOUS turn's staging copy, and that is paid before the `staged == 0` early-out.
+    //
+    // Gating the call on "this layer has nothing to stage" was tried and withdrawn: the obvious
+    // predicate, `upload_bytes == 0` (every `cache_->offset(key)` non-null), disagrees with what
+    // `progress()` picks - `[split] upload` showed `uploaded=4` and `uploaded=9` while `bytes=0`, so
+    // `offset()` non-null does not mean the entry is `ready`. Skipping on that would have skipped a
+    // key that still had to move. The fix belongs in the staging slab's lifetime (a ring, so a turn
+    // does not wait for the turn before it), not in the caller's decision.
     try {
         cache_->wait_for_progress(stream);
     } catch (const std::exception& error) {
         throw std::runtime_error(std::string("pool: ") + error.what());
     }
+    const auto upload_waited = std::chrono::steady_clock::now();
     rebase_split();
+    upload_prepare_ms =
+        std::chrono::duration<double, std::milli>(upload_prepared - upload_begin).count();
+    upload_wait_ms =
+        std::chrono::duration<double, std::milli>(upload_waited - upload_prepared).count();
+    upload_rebase_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - upload_waited)
+            .count();
 
     last_cost_.route_ms = route_ms;
     last_cost_.layout_ms =
@@ -4371,6 +4397,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         static double collect_total = 0.0, ensure_total = 0.0, roll_total = 0.0;
         static double targets_total = 0.0;
         static double ensure_us_total = 0.0;
+        static double prep_total = 0.0, wait_total = 0.0, rebase_total = 0.0;
         const auto ms = [](auto from, auto to) {
             return std::chrono::duration<double, std::milli>(to - from).count();
         };
@@ -4385,6 +4412,9 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         roll_total += ms(fill_ensure_done, layout_fill_done);
         targets_total += static_cast<double>(fill_targets);
         ensure_us_total += fill_ensure_us;
+        prep_total += upload_prepare_ms;
+        wait_total += upload_wait_ms;
+        rebase_total += upload_rebase_ms;
         if (++calls % 40 == 0) {
             std::fprintf(stderr,
                          "[split] gate/up/down per-layer route=%.3fms layout=%.3fms "
@@ -4403,6 +4433,14 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             route_total = layout_total = set_total = fill_total = pub_total = bytes_total = 0.0;
             collect_total = ensure_total = roll_total = targets_total = 0.0;
             ensure_us_total = 0.0;
+            std::fprintf(stderr,
+                         "[split] upload per-layer prepare=%.3fms wait=%.3fms rebase=%.3fms "
+                         "keys=%zu uploaded=%llu bytes=%llu\n",
+                         prep_total / 40.0, wait_total / 40.0, rebase_total / 40.0,
+                         required_.size(),
+                         static_cast<unsigned long long>(last_cost_.uploaded),
+                         static_cast<unsigned long long>(last_cost_.upload_bytes));
+            prep_total = wait_total = rebase_total = 0.0;
         }
     }
     if (tokens <= kSplitSetUpdateTokens) {
