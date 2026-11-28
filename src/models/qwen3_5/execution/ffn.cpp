@@ -1374,6 +1374,22 @@ void split_host_routed_ffn(const HostRoutedFetch& fetch, const RoutedMoeParamete
     // on the CPU side of the split. Recorded even when it is zero, so "the half did nothing" is said
     // out loud instead of being indistinguishable from "the half was not measured".
     const double cpu_span_ms = ensure_ms + cpu_ms;
+    // port (sm_89): the fill and the arithmetic, per layer, as they were measured. `[cpu-path]`
+    // prints two EWMAs from different windows (`span` is a best-observation, `compute` an EWMA), so
+    // their difference is not the fill - and the fill is exactly what decides whether the CPU half is
+    // slow or the artifact is. This line is one observation, not an average.
+    if (std::getenv("NINFER_SPLIT_TIMING") != nullptr) {
+        static std::uint64_t cpu_half_calls = 0;
+        if (++cpu_half_calls % 8 == 0) {
+            std::fprintf(stderr,
+                         "[cpu-half] experts=%zu tokens=%d fill=%.3fms compute=%.3fms per expert "
+                         "fill=%.1fus compute=%.1fus\n",
+                         wanted.size(), tokens, ensure_ms, cpu_ms,
+                         wanted.empty() ? 0.0 : ensure_ms * 1000.0 / static_cast<double>(wanted.size()),
+                         wanted.empty() ? 0.0 : cpu_ms * 1000.0 / static_cast<double>(wanted.size()));
+            std::fflush(stderr);
+        }
+    }
     if (cpu_path_switch() == CpuPathSwitch::On) {
         auto& ledger = cpu_path_ledger();
         ledger.note_layer_cpu(static_cast<int>(wanted.size()), tokens, cpu_span_ms, cpu_ms);
