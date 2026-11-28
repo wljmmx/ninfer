@@ -564,21 +564,11 @@ inline void a8_half_decode(const std::uint8_t* blk, int j, int half, __m256i& g,
         const std::uint8_t* q = blk + 2 + 16 * j + 8 * half;
         const int h           = blk[66 + 2 * j + half];
         static const bool scalar_grid = std::getenv("NINFER_A8_GATHER") == nullptr;
-        static const bool spread      = std::getenv("NINFER_A8_NOSPREAD") == nullptr;
-        if (scalar_grid && spread) {
-            // All eight indices at once: one 8-byte load of the low bytes, one table load of the high
-            // bits, one unpack. The alternative below costs a shift, an and and an or per index.
-            alignas(16) std::uint16_t idx[8];
-            _mm_store_si128(reinterpret_cast<__m128i*>(idx),
-                            _mm_unpacklo_epi8(_mm_cvtsi64_si128(static_cast<long long>(load_u64(q))),
-                                              _mm_cvtsi64_si128(
-                                                  static_cast<long long>(a8_hi_spread().iq3s[h]))));
-            g = _mm256_set_epi32(
-                static_cast<int>(core::kIq3sGrid[idx[7]]), static_cast<int>(core::kIq3sGrid[idx[6]]),
-                static_cast<int>(core::kIq3sGrid[idx[5]]), static_cast<int>(core::kIq3sGrid[idx[4]]),
-                static_cast<int>(core::kIq3sGrid[idx[3]]), static_cast<int>(core::kIq3sGrid[idx[2]]),
-                static_cast<int>(core::kIq3sGrid[idx[1]]), static_cast<int>(core::kIq3sGrid[idx[0]]));
-        } else if (scalar_grid) {
+        if (scalar_grid) {
+            // Eight independent scalar loads and cheap bit arithmetic: the ILP comes from the GROUP
+            // loop issuing four halves' worth of them before any is used, not from making one index
+            // cheaper. The table-plus-unpack form was measured neutral and left a 16-bit store-forward
+            // dependency in the middle of exactly the chain this needs to overlap, so it is gone.
             g = _mm256_set_epi32(
                 static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[7]) | (((h >> 7) & 1) << 8)]),
                 static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[6]) | (((h >> 6) & 1) << 8)]),
@@ -627,11 +617,16 @@ inline void a8_half_decode(const std::uint8_t* blk, int j, int half, __m256i& g,
 // port (sm_89): the row dot, in the two forms strata has. `IA == false` is the one this kernel shipped
 // with: the block scale is applied in float to each 16-value integer sum, twice a half. `IA == true` is
 // strata's: the (2s+1) scale goes into the integer accumulation via `madd_epi16`, the two halves add as
-// int32, and ONE float multiply per 256-value block meets the activation's own scale - which removes two
-// `hsum4` trees, two converts and two multiplies from every 32-value half and replaces them with one
-// `madd` and one `add`. Integer arithmetic is exact either way, so the only difference is where the
-// rounding happens: the float form rounds sixteen times a block, the integer form once.
-template <int TY, bool IA>
+// int32, and ONE float multiply per 256-value block meets the activation's own scale.
+//
+// `GROUP` is the ILP dimension and the reason this kernel was six times off its own uop budget: at
+// GROUP == 1 each half is "build eight indices, load eight grids, assemble, maddubs, accumulate" and
+// the dependent load-to-use chain of the NEXT half cannot start until the slot frees, so thirty-six
+// cycles pass where six would do. At GROUP == 4 the four halves' indices, sign vectors and scale
+// vectors are all built first, the thirty-two grid loads issue together, and only then does the
+// arithmetic run - the delays overlap instead of stacking. Everything stays int32 until the block's
+// single float multiply, and int32 addition is exact and associative, so the grouping changes no bit.
+template <int TY, bool IA, int GROUP = 1>
 inline float a8_gate_row_dot_t(const std::uint8_t* base, int columns, const float* act_scale,
                                const std::int8_t* act_q) {
     constexpr std::uint32_t kEntry = TY == kA8Iq2Xxs ? 66u
@@ -651,23 +646,35 @@ inline float a8_gate_row_dot_t(const std::uint8_t* base, int columns, const floa
             const std::uint8_t* blk = base + static_cast<std::size_t>(b) * kEntry;
             const std::int8_t* act  = act_q + 256 * b;
             __m256i sums[2]         = {_mm256_setzero_si256(), _mm256_setzero_si256()};
-            for (int j = 0; j < 4; ++j) {
-                for (int half = 0; half < 2; ++half) {
-                    __m256i g{};
-                    __m256i sgn{};
+            for (int start = 0; start < 8; start += GROUP) {
+                // Everything for the group is decoded before any of it is used: the index arithmetic
+                // and the grid loads of all `GROUP` halves are independent of each other, so they issue
+                // back to back and the out-of-order engine overlaps their latencies. A block is eight
+                // halves; GROUP divides eight, so a flat walk keeps every width legal (GROUP == 1 is one
+                // half at a time, which is what the old loop did and what the bench compares against).
+                __m256i g[GROUP];
+                __m256i sgn[GROUP];
+                __m256i sc[GROUP];
+                const std::int8_t* av[GROUP];
+                for (int u = 0; u < GROUP; ++u) {
+                    const int jj = (start + u) / 2;
+                    const int hh = (start + u) % 2;
                     float m0 = 0.0f;
                     float m1 = 0.0f;
                     int s0   = 0;
                     int s1   = 0;
-                    a8_half_decode<TY>(blk, j, half, g, sgn, m0, m1, s0, s1);
-                    const __m256i sc = _mm256_inserti128_si256(
+                    a8_half_decode<TY>(blk, jj, hh, g[u], sgn[u], m0, m1, s0, s1);
+                    sc[u] = _mm256_inserti128_si256(
                         _mm256_castsi128_si256(_mm_set1_epi16(static_cast<short>(s0))),
                         _mm_set1_epi16(static_cast<short>(s1)), 1);
-                    const __m256i av = _mm256_loadu_si256(
-                        reinterpret_cast<const __m256i*>(act + 64 * j + 32 * half));
-                    sums[half] = _mm256_add_epi32(
-                        sums[half],
-                        _mm256_madd_epi16(_mm256_maddubs_epi16(g, _mm256_sign_epi8(av, sgn)), sc));
+                    av[u] = act + 64 * jj + 32 * hh;
+                }
+                for (int u = 0; u < GROUP; ++u) {
+                    const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(av[u]));
+                    sums[u % 2]     = _mm256_add_epi32(
+                        sums[u % 2],
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(g[u], _mm256_sign_epi8(a, sgn[u])),
+                                          sc[u]));
                 }
             }
             // Four halves accumulate into each of the two, so the widest sum here is 4 x 32 values x
@@ -710,29 +717,58 @@ inline float a8_gate_row_dot_t(const std::uint8_t* base, int columns, const floa
 // route, and the row address is already linear in `i`. Two tables, because the bench measures both
 // forms of every format in one process.
 using A8RowFn = float (*)(const std::uint8_t*, int, const float*, const std::int8_t*);
-template <bool IA>
-inline A8RowFn a8_gate_row_fn_impl(QType format) {
-    switch (format) {
-    case QType::GGML_IQ2_XXS: return &a8_gate_row_dot_t<kA8Iq2Xxs, IA>;
-    case QType::GGML_IQ2_XS: return &a8_gate_row_dot_t<kA8Iq2Xs, IA>;
-    case QType::GGML_IQ3_XXS: return &a8_gate_row_dot_t<kA8Iq3Xxs, IA>;
-    case QType::GGML_IQ3_S: return &a8_gate_row_dot_t<kA8Iq3S, IA>;
-    case QType::GGML_IQ2_S: return &a8_gate_row_dot_t<kA8Iq2S, IA>;
-    default: throw std::invalid_argument("routed_swiglu CPU: no A8 kernel for this gate/up format");
-    }
+
+// `NINFER_A8_GROUP` picks the ILP width (1, 2, 4 or 8). Default 1: batching halves by hand measured
+// 1.2-1.4x SLOWER than letting the out-of-order engine overlap them (IQ3_S 0.344 against 0.472, twice,
+// same process), because four halves' worth of (g, sgn, sc) does not fit in sixteen vector registers
+// and the spills cost more than the overlap wins. The width stays as a knob because a machine with
+// more registers, or a format whose half is cheaper to decode, could invert that.
+inline int a8_group_default() {
+    static const int value = [] {
+        const char* text = std::getenv("NINFER_A8_GROUP");
+        const int parsed = text != nullptr ? std::atoi(text) : 1;
+        return parsed == 1 || parsed == 2 || parsed == 4 || parsed == 8 ? parsed : 1;
+    }();
+    return value;
 }
 
-// `NINFER_A8_FLOAT_SCALE` keeps the float-per-half form: the two differ only in where the rounding
-// happens, so the switch is a measurement, and the default follows whichever the golden gate allows.
+// `NINFER_A8_FLOAT_SCALE` keeps the float-per-half form. The two differ only in where the rounding
+// happens, so the switch is a measurement; the integer form measured both faster and closer to the
+// decoder, so it is the default.
 inline bool a8_int_accum_default() {
     static const bool value = std::getenv("NINFER_A8_FLOAT_SCALE") == nullptr;
     return value;
 }
 
-inline A8RowFn a8_gate_row_fn(QType format) {
-    return a8_int_accum_default() ? a8_gate_row_fn_impl<true>(format)
-                                  : a8_gate_row_fn_impl<false>(format);
+template <bool IA, int GROUP>
+inline A8RowFn a8_gate_row_fn_impl(QType format) {
+    switch (format) {
+    case QType::GGML_IQ2_XXS: return &a8_gate_row_dot_t<kA8Iq2Xxs, IA, GROUP>;
+    case QType::GGML_IQ2_XS: return &a8_gate_row_dot_t<kA8Iq2Xs, IA, GROUP>;
+    case QType::GGML_IQ3_XXS: return &a8_gate_row_dot_t<kA8Iq3Xxs, IA, GROUP>;
+    case QType::GGML_IQ3_S: return &a8_gate_row_dot_t<kA8Iq3S, IA, GROUP>;
+    case QType::GGML_IQ2_S: return &a8_gate_row_dot_t<kA8Iq2S, IA, GROUP>;
+    default: throw std::invalid_argument("routed_swiglu CPU: no A8 kernel for this gate/up format");
+    }
 }
+
+inline A8RowFn a8_gate_row_fn_of(QType format) {
+    if (!a8_int_accum_default()) { return a8_gate_row_fn_impl<false, 1>(format); }
+    switch (a8_group_default()) {
+    case 2: return a8_gate_row_fn_impl<true, 2>(format);
+    case 4: return a8_gate_row_fn_impl<true, 4>(format);
+    case 8: return a8_gate_row_fn_impl<true, 8>(format);
+    default: return a8_gate_row_fn_impl<true, 1>(format);
+    }
+}
+
+// The bench's "other" form: the ILP width the build is not currently using.
+inline A8RowFn a8_gate_row_fn_other(QType format) {
+    return a8_group_default() == 1 ? a8_gate_row_fn_impl<true, 4>(format)
+                                  : a8_gate_row_fn_impl<true, 1>(format);
+}
+
+inline A8RowFn a8_gate_row_fn(QType format) { return a8_gate_row_fn_of(format); }
 
 inline float a8_gate_row_dot_at(const std::uint8_t* base, QType format, int columns,
                                 const float* act_scale, const std::int8_t* act_q) {
@@ -1009,9 +1045,7 @@ inline void a8_format_check() {
         double worst = 0.0, norm_max = 0.0, scale_max = 0.0, int8_cost = 0.0;
         double worst_other = 0.0;
         const bool gate = !item.down;
-        const A8RowFn other = gate ? (a8_int_accum_default() ? a8_gate_row_fn_impl<false>(item.format)
-                                                            : a8_gate_row_fn_impl<true>(item.format))
-                                   : nullptr;
+        const A8RowFn other = gate ? a8_gate_row_fn_other(item.format) : nullptr;
         for (int r = 0; r < kRows; ++r) {
             const std::uint8_t* row = rows.data() + static_cast<std::size_t>(r) * stride;
             const float value =
