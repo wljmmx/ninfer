@@ -1332,6 +1332,16 @@ struct GgmlLayer {
             down_scale.resize((static_cast<std::size_t>(Intermediate) + 31) / 32);
             down_q.resize(static_cast<std::size_t>(Intermediate));
         }
+        // port (sm_89): what the CPU half is actually asked to do. `experts` in the [cpu-half] line is
+        // the number of experts the mask holds, NOT the number of (token, route) pairs executed - at
+        // prefill the two differ by whether a token routes to a masked expert at all, and dividing that
+        // line's per-expert figure by the token count gave a number thirty-five times below the kernel's
+        // own rate. This counts the pairs, and the sharing factor k = pairs / distinct an expert-major
+        // loop would amortise its decode over: k is exactly what a multi-token form buys.
+        static const bool probe = std::getenv("NINFER_A8_PROBE") != nullptr;
+        std::vector<std::int32_t> executed_experts;
+        std::vector<std::int32_t> all_experts;
+        std::size_t executed_pairs = 0;
         for (int t = 0; t < tokens; ++t) {
             const std::uint16_t* x = invocation.input + std::size_t(t) * std::size_t(Hidden);
             float* out_row         = invocation.output + std::size_t(t) * std::size_t(Hidden);
@@ -1340,9 +1350,14 @@ struct GgmlLayer {
                 const std::int32_t expert = invocation.ids[std::size_t(t) * TopK + route];
                 const float coefficient   = invocation.coefficients[std::size_t(t) * TopK + route];
                 if (expert < 0 || expert >= experts) { continue; }
+                if (probe) { all_experts.push_back(expert); }
                 if (invocation.subset != ExpertSubsetKind::All &&
                     !moe_cpu::participates(invocation.subset, invocation.mask, expert)) {
                     continue;
+                }
+                if (probe) {
+                    ++executed_pairs;
+                    executed_experts.push_back(expert);
                 }
                 if (a8_ok && a8_check) {
                     // The artifact's own rows, same activation: one differential per process. The
@@ -1454,6 +1469,30 @@ struct GgmlLayer {
                                              std::size_t(d), product);
                     out_row[d] += coefficient * acc;
                 }
+            }
+        }
+        if (probe) {
+            static std::uint64_t probe_calls = 0;
+            if (++probe_calls % 8 == 0) {
+                const auto distinct_of = [](std::vector<std::int32_t>& v) {
+                    std::sort(v.begin(), v.end());
+                    return static_cast<std::size_t>(std::unique(v.begin(), v.end()) - v.begin());
+                };
+                const auto executed_distinct = distinct_of(executed_experts);
+                const auto all_distinct      = distinct_of(all_experts);
+                std::fprintf(stderr,
+                             "[a8-probe] tokens=%d topk=%d | cpu pairs=%zu distinct=%zu k=%.2f | all "
+                             "pairs=%zu distinct=%zu k=%.2f\n",
+                             tokens, TopK, executed_pairs, executed_distinct,
+                             executed_distinct == 0
+                                 ? 0.0
+                                 : static_cast<double>(executed_pairs) /
+                                       static_cast<double>(executed_distinct),
+                             all_experts.size(), all_distinct,
+                             all_distinct == 0 ? 0.0
+                                               : static_cast<double>(all_experts.size()) /
+                                                     static_cast<double>(all_distinct));
+                std::fflush(stderr);
             }
         }
     }
