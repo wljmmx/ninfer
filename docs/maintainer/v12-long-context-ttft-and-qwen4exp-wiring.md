@@ -3173,3 +3173,20 @@ intermediate=640、hidden=2560）：
   即"每层 FFN 墙钟"这个价没被记上，所以要靠未归账那一项反推。
 - upload 10.29 GiB / 57 token ≈ **180 MB/token**，与 903 MB/token 的专家权重×top-k 口径一致（含 2 个 decode token）。
 - 下一步要抓的是**未归账的 2.9 s（59%）**：按代码结构它是 route 回读同步 + 每轮提交 + MoE 的 CPU 半。
+### 2026-11-28 ⑥ 为什么"每层 FFN 墙钟"记不上：那个探针不在本模型走的路径上
+
+`LayerScope` 原来靠 `stage.layers` 是否变化判断"本层是否流式"，而 `stage.layers` 由上传 drain 推进；
+在本工件上它**在层内从不变化**，于是 `stage_seconds` 一直是 0。加了一条独立的字节信号
+（`upload_bytes` 是否变化）并把结果记到新字段 `ffn_seconds/ffn_layers`（不动 `stage_seconds`
+与 `expert_fill_ms_per_layer` 的语义，避免改坏引擎定价），实测：
+
+```
+[stage-sum] streamed_layers=105 wall=0.000s read=0.386s copy=1.150s upload=10286.9MiB read_calls=608
+            | ffn_layers=0 ffn_wall=0.000s ffn_per_layer=0.00ms
+```
+
+`ffn_layers=0` ⇒ **`LayerScope` 的析构根本没跑**，即这条探针所在的 `split_moe_ffn`
+并不是 qwen4exp 的 MoE 执行路径（这也解释了 `[tl]`、`[split]` 一行都没有）。
+
+**结论：2.9 s 未归账现在无法用现有探针归因**，必须把时钟放到 qwen4exp 实际调用的 MoE 入口上
+（`[ffn]` 分段那处），而不是继续改 qwen3_5 的流式路径。

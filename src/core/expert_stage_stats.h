@@ -56,6 +56,12 @@ struct ExpertStageStats {
     // Fills that ran, i.e. the read leg's own denominator: a layer can fill the tier without the
     // pool missing anything (the CPU half then serves those routes), so the two counts differ.
     std::uint64_t read_calls = 0;
+    // The same FFN wall as `stage_seconds`, counted from the upload bytes instead of from `layers`.
+    // `layers` is advanced by the drain, and on this artifact it never moved inside the layer scope, so
+    // `stage_seconds` stayed at zero and the priced wall was silently absent. Bytes are the signal that
+    // cannot drift: a layer that staged nothing moves none.
+    double ffn_seconds = 0.0;
+    std::uint64_t ffn_layers = 0;
 
     [[nodiscard]] double ms_per_layer() const noexcept {
         if (layers == 0) { return 0.0; }

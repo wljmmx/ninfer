@@ -188,15 +188,24 @@ struct LayerScope {
     bool on;
     std::chrono::steady_clock::time_point begin;
     std::uint64_t staged_at_entry;
+    std::uint64_t bytes_at_entry;
     explicit LayerScope(bool enabled)
         : on(enabled), begin(std::chrono::steady_clock::now()),
-          staged_at_entry(ninfer::core::expert_stage_stats().layers) {}
+          staged_at_entry(ninfer::core::expert_stage_stats().layers),
+          bytes_at_entry(ninfer::core::expert_stage_stats().upload_bytes) {}
     ~LayerScope() {
         const auto layer_ms = std::chrono::duration<double, std::milli>(
                                   std::chrono::steady_clock::now() - begin)
                                   .count();
         auto& stage = ninfer::core::expert_stage_stats();
         if (stage.layers != staged_at_entry) { stage.stage_seconds += layer_ms / 1000.0; }
+        // port (sm_89): the byte signal beside the drain signal. `layers` is advanced by the upload
+        // drain and on this artifact it never moved inside this scope, so `stage_seconds` read 0.000 s
+        // while the prefill clearly streamed 10 GiB - the priced wall was absent, not zero.
+        if (stage.upload_bytes != bytes_at_entry) {
+            stage.ffn_seconds += layer_ms / 1000.0;
+            ++stage.ffn_layers;
+        }
         if (!on) { return; }
         auto& state = timeline();
         state.wall += layer_ms;
