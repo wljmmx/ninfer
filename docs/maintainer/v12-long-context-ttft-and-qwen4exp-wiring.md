@@ -3234,3 +3234,15 @@ decode 对照：`1.4 ms/层`（ensure 1.1、route 0.3）。
 1. 加"每 token 专家 miss 数 + 命中率"计数（pool 有 62 槽/bank vs 512 专家，命中上限约 12%）；
 2. 用重复 3 次取 min 的口径，对专家池大小与 prefetch 槽数做一次可靠 A/B；
 3. 命中率是唯一能把 903 MB/token 降下来的杠杆；CPU 侧代码优化在这条带宽面前收益为零。
+### 2026-11-28 ⑨ 更正 ⑧：17 GB/s 不是链路天花板，链路是 Gen4 x16（32 GB/s 原始 / ~25 可达）
+
+实测 `nvidia-smi --query-gpu=pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max`
+⇒ **4 / 4 / 16 / 16**，即 Gen4 x16，单向原始 **32 GB/s**、实际可达 **~25 GB/s**。
+所以 decode 上传实测 17 GB/s 只用了 **53% 原始 / 68% 可达** —— ⑧ 里"贴着带宽、CPU 优化收益为零"**作废**。
+
+重新算：若上传能做到 25 GB/s，903 MB/token 从 **45 ms → 31 ms**，decode 从 **~22 → ~32 tok/s（+45%）**。
+
+差距的机制（下一步要验）：decode 每层 24 轮、每轮约 780 KB；实测 `ensure` ≈ 1.1 ms/层
+⇒ **46 µs/轮**，而 780 KB 在 25 GB/s 下只需 **31 µs**。也就是说每轮几乎付了全额"提交 + 等待"的延迟，
+且 24 轮是串行排的、与 GEMM 不重叠。⇒ 靶子是**轮次更少更大 + 与计算重叠（双缓冲 ring）**，
+不是 CPU 指令，也不是链路。
