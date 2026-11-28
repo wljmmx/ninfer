@@ -5268,3 +5268,38 @@ decode 18.6；CPU 路径默认关闭。
 
 **状态**：默认配置 MATCH、decode 18.9、单测 rc=0；A8 gate/up(1406 µs) 可用、A8 down 关闭。
 
+
+### 2026-11-28 76. IQ4_NL 的"精度问题"是我的 bug：down 的激活必须**每 32 值一个尺度**
+
+按用户要求先读 Strata 再动手，`iq_avx1.cpp:312-345` 的 `iq4nl_rows` 给出三条关键约定：
+
+```cpp
+void iq4nl_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* const* y, ...)
+const __m128i values = _mm_loadu_si128((const __m128i*) kvalues_iq4nl);   // 16 项码本
+const __m128i v0 = _mm_shuffle_epi8(values, _mm_and_si128(bits, m4b));    // pshufb 查表
+const __m128i aq0 = _mm_sign_epi8(v0, v0);                               // |w| 当无符号侧
+accf[t] = _mm_add_ps(accf[t], _mm_mul_ps(_mm_set1_ps(dx * h2f(y[t][ib].d)), f));
+```
+
+1. **down 的激活是 `block_q8_0`（每 32 值一个尺度）**，不是 gate/up 用的 q8_K（每 256）；
+2. 码本用 **`pshufb`** 一次读 16 项，不是我原来的 32 次标量加载；
+3. 尺度**逐 32 值块**相乘 `dx * y[ib].d`。
+
+**我原来的实现把 down 的激活按每 256 值量化**（沿用了 gate/up 的形态），Swiglu 乘积在相邻 32 值组
+之间量级变化很大，一个 256 值尺度把它量化得过粗 ⇒ 金标准在 token 12 就偏。
+
+**按 Strata 修正后**
+
+| 配置 | 每专家 | 金标准 |
+|---|---|---|
+| A8 gate/up + down(每256尺度) | 1070 µs | **DIFF（token 12）** |
+| **A8 gate/up + down(每32尺度 + pshufb)** | **726 µs** | **MATCH** |
+
+⇒ 结论：**不是 int8 激活必然损精度，是我的粒度错了**。用户判断正确。
+
+**当前 A8 进度**：gate/up ≈283 + down(IQ4_NL) ≈443 = **726 µs/专家**。
+剩余：① 行并行（÷8 ⇒ 约 90）② Q2_0（down 30/48 层，尚未覆盖）③ IQ3_S（gate/up 13/48）。
+**注意**：当前强制测量落在 bank0（iq2_xs + iq4_nl），Q2_0 与 IQ3_S 的层仍走浮点腿。
+
+**状态**：默认配置（A8 关）金标准 MATCH、decode 18.5、单测 rc=0。
+
