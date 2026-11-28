@@ -1946,6 +1946,29 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
             CopyPool::instance().run(impl_->deferred_copies);
             impl_->deferred_copies.clear();
         }
+        // port (sm_89): merge the slices whose two sides run on contiguously. The packed slab advances
+        // the source by the same rounded stride the pool uses for its slots, so a run of one bank's
+        // experts collapses into a single copy - one 2 MB transfer instead of five 0.4 MB ones, which
+        // is the difference between paying a round trip per slice and paying one per turn. A turn that
+        // mixes banks simply merges less: the comparison is on the actual addresses.
+        if (batch.size() > 1) {
+            std::size_t out = 0;
+            for (std::size_t i = 1; i < batch.size(); ++i) {
+                const auto& previous = batch[out];
+                const auto& current  = batch[i];
+                const auto* dst_end =
+                    static_cast<const std::byte*>(previous.destination) + previous.bytes;
+                const auto* src_end = static_cast<const std::byte*>(previous.source) + previous.bytes;
+                if (dst_end == static_cast<const void*>(current.destination) &&
+                    src_end == static_cast<const void*>(current.source)) {
+                    batch[out].bytes += current.bytes;
+                } else {
+                    ++out;
+                    if (out != i) { batch[out] = current; }
+                }
+            }
+            batch.resize(out + 1);
+        }
         ninfer::core::expert_stage_stats().upload_bytes += staged_bytes;
     }
     const auto collect_begin = std::chrono::steady_clock::now();

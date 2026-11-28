@@ -3704,3 +3704,23 @@ const bool batch_submit = [&] {
 与源侧的 `round_up(image_bytes, 64 KiB)` **同构**。当同一 bank 的 `image_bytes == bank 的 stride` 时，
 源与目标**逐项同步推进**，整轮可合并成 1 次拷贝；混合 bank 的一轮则需先按 bank 分组
 （`NINFER_UPLOAD_COALESCE` 已有分组开关）。
+### 2026-11-28 ㉚ 阶段 2 落地：相邻 op 合并生效，`ensure` **1.3–1.7 → 0.3–0.9 ms/层（−60%）**
+
+合并逻辑（`expert_cache.cpp`，入队后、提交前）：相邻 op 当
+`dst[i]+bytes[i] == dst[i+1]` 且 `src[i]+bytes[i] == src[i+1]` 时合并 —— 因为打包后的 staging
+步长与池槽位步长同构，同一 bank 的连续专家会连成一段。
+
+实测（24 token，各 2 次）：
+
+| 项 | 阶段 1 后 | 阶段 2 后 |
+|---|---|---|
+| `ensure`/层 | 1.3–1.7 ms | **0.3–0.9 ms** |
+| `[ffn]` 合计/层 | 1.5–2.2 ms | **0.8–1.2 ms** |
+| decode | 11.0–11.2 | 10.5–12.1（抖动主导） |
+| 金标准 | MATCH | **MATCH** |
+
+**关键结论：`ensure` 已不再是墙。** `[ffn]` 现在 0.8–1.2 ms × 48 = **38–58 ms**，
+而整 token 是 82–95 ms ⇒ **约 40 ms/token 落在 FFN 之外**（注意力/mixer/QSA/其它每层工作）。
+上一轮 ㉖ 说"decode ≈ 48 × ensure"**已作废** —— 那条在 ensure 被压下来之后不再成立。
+
+下一步：把同样的"按层分段"探针用到 attention/mixer 上，定位这 ~40 ms 的构成。
