@@ -646,7 +646,31 @@ inline float a8_gate_row_dot_t(const std::uint8_t* base, int columns, const floa
             const std::uint8_t* blk = base + static_cast<std::size_t>(b) * kEntry;
             const std::int8_t* act  = act_q + 256 * b;
             __m256i sums[2]         = {_mm256_setzero_si256(), _mm256_setzero_si256()};
-            for (int start = 0; start < 8; start += GROUP) {
+            if constexpr (GROUP == 0) {
+                // The shape this kernel had before the ILP work: nested `j` and `half`, one half live at
+                // a time. Kept as GROUP == 0 so the bench can split "removed the store-forward" from
+                // "changed the loop shape" - the two landed in one commit and only one of them paid.
+                for (int j = 0; j < 4; ++j) {
+                    for (int half = 0; half < 2; ++half) {
+                        __m256i g{};
+                        __m256i sgn{};
+                        float m0 = 0.0f;
+                        float m1 = 0.0f;
+                        int s0   = 0;
+                        int s1   = 0;
+                        a8_half_decode<TY>(blk, j, half, g, sgn, m0, m1, s0, s1);
+                        const __m256i sc = _mm256_inserti128_si256(
+                            _mm256_castsi128_si256(_mm_set1_epi16(static_cast<short>(s0))),
+                            _mm_set1_epi16(static_cast<short>(s1)), 1);
+                        const __m256i a = _mm256_loadu_si256(
+                            reinterpret_cast<const __m256i*>(act + 64 * j + 32 * half));
+                        sums[half] = _mm256_add_epi32(
+                            sums[half],
+                            _mm256_madd_epi16(_mm256_maddubs_epi16(g, _mm256_sign_epi8(a, sgn)), sc));
+                    }
+                }
+            } else {
+                for (int start = 0; start < 8; start += GROUP) {
                 // Everything for the group is decoded before any of it is used: the index arithmetic
                 // and the grid loads of all `GROUP` halves are independent of each other, so they issue
                 // back to back and the out-of-order engine overlaps their latencies. A block is eight
@@ -676,6 +700,7 @@ inline float a8_gate_row_dot_t(const std::uint8_t* base, int columns, const floa
                         _mm256_madd_epi16(_mm256_maddubs_epi16(g[u], _mm256_sign_epi8(a, sgn[u])),
                                           sc[u]));
                 }
+            }
             }
             // Four halves accumulate into each of the two, so the widest sum here is 4 x 32 values x
             // 62 (grid) x 127 (activation) x 31 (scale) = 3.1e7, well inside int32.
@@ -718,16 +743,17 @@ inline float a8_gate_row_dot_t(const std::uint8_t* base, int columns, const floa
 // forms of every format in one process.
 using A8RowFn = float (*)(const std::uint8_t*, int, const float*, const std::int8_t*);
 
-// `NINFER_A8_GROUP` picks the ILP width (1, 2, 4 or 8). Default 1: batching halves by hand measured
-// 1.2-1.4x SLOWER than letting the out-of-order engine overlap them (IQ3_S 0.344 against 0.472, twice,
-// same process), because four halves' worth of (g, sgn, sc) does not fit in sixteen vector registers
-// and the spills cost more than the overlap wins. The width stays as a knob because a machine with
-// more registers, or a format whose half is cheaper to decode, could invert that.
+// `NINFER_A8_GROUP` picks the loop shape: 0 the nested `j`/`half` walk, 1 the flat eight-half walk,
+// 2/4/8 the flat walk with that many halves decoded before any is used. Default 0, measured: the flat
+// walk is a wash on the IQ3 formats (IQ3_XXS 0.362 against 0.353, IQ3_S 0.366 against 0.375) and 30%
+// dearer on IQ2_S (0.284 against 0.219), twice each in one process. Nothing here is register pressure -
+// the assembly shows at most two stack writes at every width - the out-of-order engine already overlaps
+// the eight independent halves of a block, and batching them by hand only lengthens live ranges.
 inline int a8_group_default() {
     static const int value = [] {
         const char* text = std::getenv("NINFER_A8_GROUP");
-        const int parsed = text != nullptr ? std::atoi(text) : 1;
-        return parsed == 1 || parsed == 2 || parsed == 4 || parsed == 8 ? parsed : 1;
+        const int parsed = text != nullptr ? std::atoi(text) : 0;
+        return parsed == 0 || parsed == 1 || parsed == 2 || parsed == 4 || parsed == 8 ? parsed : 0;
     }();
     return value;
 }
@@ -755,17 +781,19 @@ inline A8RowFn a8_gate_row_fn_impl(QType format) {
 inline A8RowFn a8_gate_row_fn_of(QType format) {
     if (!a8_int_accum_default()) { return a8_gate_row_fn_impl<false, 1>(format); }
     switch (a8_group_default()) {
+    case 1: return a8_gate_row_fn_impl<true, 1>(format);
     case 2: return a8_gate_row_fn_impl<true, 2>(format);
     case 4: return a8_gate_row_fn_impl<true, 4>(format);
     case 8: return a8_gate_row_fn_impl<true, 8>(format);
-    default: return a8_gate_row_fn_impl<true, 1>(format);
+    default: return a8_gate_row_fn_impl<true, 0>(format);
     }
 }
 
-// The bench's "other" form: the ILP width the build is not currently using.
+// The bench's "other" form: the loop shape the build is not currently using - the nested `j`/`half`
+// loop (GROUP 0) against the flat eight-half walk (GROUP 1).
 inline A8RowFn a8_gate_row_fn_other(QType format) {
-    return a8_group_default() == 1 ? a8_gate_row_fn_impl<true, 4>(format)
-                                  : a8_gate_row_fn_impl<true, 1>(format);
+    return a8_group_default() == 0 ? a8_gate_row_fn_impl<true, 1>(format)
+                                  : a8_gate_row_fn_impl<true, 0>(format);
 }
 
 inline A8RowFn a8_gate_row_fn(QType format) { return a8_gate_row_fn_of(format); }
