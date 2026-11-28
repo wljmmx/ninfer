@@ -4771,3 +4771,57 @@ error: text/layers/1 prefill columns=2: bad allocation
 
 **状态**：默认配置下金标准 MATCH，decode median 28.0 @400 token；两个实验配置均 `rc=1`。
 
+
+### 2026-11-28 64. 修复：`split_capacity` 漏了 `2 × hidden`；两个杠杆同时解锁，CPU 速率也拿到了实测
+
+**根因**（`ops/moe/routed_swiglu/cpu/split.cpp`）：CPU 半的 scratch 容量只按 `intermediate × tokens × 4`
+算。本工件 hidden=2560、intermediate=640、tokens=1 ⇒ 2560 字节，而 down 投影要两个 [H,T] FP32 平面
+⇒ 真实需求 `(2×2560 + 640)×4 = 23040`，再加一个 256 对齐单元 = **23296**，与报错完全一致。
+
+**改法**：`split_capacity(hidden, intermediate, tokens)` = `align256((2·hidden + intermediate)·tokens·4)
++ 256`；`split.h` 声明与 `entry.cpp` 两处调用同步；顺带加 `NINFER_CPU_ARENA_DEBUG=1` 打印真实形状
+（`[cpu-arena] hidden=… intermediate=… tokens=… capacity=…`），以后这类漏账一眼可读。
+
+**验证**
+
+| 配置 | 修前 | 修后 |
+|---|---|---|
+| `NINFER_CPU_PATH_POLICY=on` | `rc=1`，`bad allocation`（layer 36/39） | **`rc=0`，金标准 MATCH**，decode 12.9 |
+| `NINFER_PRED_RING=1` + 16 slots + vram | `rc=1`，`bad allocation`（prefill layer 1） | **`rc=0`，金标准 MATCH**，decode 3.0 |
+| 默认配置 | `rc=0` MATCH 18.6 | `rc=0` MATCH 18.6（未变） |
+
+### CPU 速率的答案：297.7 µs 是 4-lane 小团队，宽团队约 73 µs/路由
+
+开了策略后 `[cpu-path]` 给出实测（不再是 778 常数）：
+
+```
+est copy=267us | est cpu=725us | why=copy already cheaper
+span=4541.1us compute=9244.9us (per-layer total)
+```
+
+- `est cpu=725 µs ÷ 10 条路由 = **72.5 µs/路由**`；
+- prefill 侧 126 条路由的 9244.9 µs ⇒ `**73.4 µs/路由**`，两处一致；
+- 9.83 MFLOP/路由 ÷ 73 µs ⇒ **≈135 GFLOPS**（宽团队，多核 AVX2）。
+- 代码注释里的 **297.7 µs / 33 GFLOPS 是 4-lane（`kSmallTeam=4`）解码宽度的数**，
+  与宽团队差 4 倍 —— **用户的判断成立：那个数不是这颗 14900K 的能力上限**。
+
+**但结论不变**：`est copy=267 µs ÷ 10 = 26.7 µs/路由` 把专家搬上显存，比 CPU 的 73 µs 便宜 **2.7 倍**，
+所以控制器判 `copy already cheaper`、`cpu=0`。要让 CPU 半在解码宽度赢，需要 ≈400 GFLOPS 有效吞吐，
+超出 8 个 P-core 的 AVX2 实际可达范围。⇒ **默认关闭是对的**，且这不是"没优化"，是形状决定的
+（1 列 matvec 的算术强度太低，而上传只要 26.7 µs）。
+
+**注意**：`per exp (1 GFLOPS)` 这个打印是错的——`compute_us_per_expert` 存的是**每层合计**，
+而打印按每专家去除，得出 1 GFLOPS。已记录，下轮修打印（不影响任何决策，因为 `cpu_gflops`
+是另一条路径算的）。
+
+### 预测环：能跑，但 0 命中且慢 6 倍
+
+```
+[pf-region] 16 slot(s)/bank | form=vram(explicit) staged=1 | hits=0 calls=800 (0.0%)
+            fill=dev(select=0 placed=0 applied=0 already=0 ring-full=0 undrained=0)
+decode 3.0 tok/s
+```
+
+`select=0` ⇒ 设备侧选择器一个专家都没挑中，区域永远空，纯粹付开销。**保持关闭**，
+下一步要查"为什么 select=0"（选择条件是"三门 run 都必须在区域槽里有该专家"，可能与池的占位判断重叠）。
+
