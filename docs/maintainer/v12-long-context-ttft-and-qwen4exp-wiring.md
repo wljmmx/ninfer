@@ -3678,3 +3678,29 @@ const bool batch_submit = [&] {
 风险点：staging 生命周期与 `staging_event` 语义（当前"槽在 kStagingRing 轮后才复用"）。
 改成整轮 slab 后，必须保证 **slab 在副本完成前不被下一轮覆盖**——这正是 ② 的 drain 已经保证的
 （一轮提交后等 drain），所以两者天然同粒度。
+### 2026-11-28 ㉙ 阶段 1 落地：staging 改为**每轮一个紧凑 slab + 单事件**（中性、金标准一致）
+
+改动（`expert_cache.cpp`）：
+
+1. `pick_staging[i]` 从"槽号"改成**本轮 slab 内的字节偏移**，每项按 `round_up(image_bytes, 64 KiB)` 推进；
+2. `host_base = staging->data() + offset`；越界检查改为 `offset + max_entry_bytes > size`；
+3. 事件从"每槽一个"改成**每轮一个**：轮首 join 上一轮的事件并 `staging_offset = 0`，轮末记录一次；
+4. 两条上传路径（spans 与 artifact 读）都改到同一套偏移语义。
+
+过程中发现并修掉一个真 bug：**轮首漏了 `staging_offset = 0`**，游标跨轮累加导致越界后读到错位数据，
+首跑即 `GOLDEN MISMATCH`；补上后逐位 MATCH。
+
+实测（`UPLOAD_TIMING=1`，16 token）：
+
+| | ops | submits | mb | ensure/层 | decode |
+|---|---|---|---|---|---|
+| 改前 | 5.9 | 5.9 | 3.87 | 1.3–1.7 | 11.0–11.1 |
+| 改后 | 6.6–7.1 | **1.4–1.7** | 3.84–4.18 | 1.3–1.7 | **11.2** |
+
+⇒ 阶段 1 按要求**中性**（时间不变、金标准一致），但已把"本轮 staging 连续"这个前提做实，
+并且 `submits` 因为批量提交降到 1.5 左右。
+
+**阶段 2 的关键发现**：目标侧步长 `slot_bytes` 也是 `round_up(max_entry_bytes, 块)`，
+与源侧的 `round_up(image_bytes, 64 KiB)` **同构**。当同一 bank 的 `image_bytes == bank 的 stride` 时，
+源与目标**逐项同步推进**，整轮可合并成 1 次拷贝；混合 bank 的一轮则需先按 bank 分组
+（`NINFER_UPLOAD_COALESCE` 已有分组开关）。

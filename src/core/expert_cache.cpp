@@ -268,7 +268,16 @@ struct ExpertCache::Impl {
     // Ring cursor for the slots above, and one event per slot recording when that slot's copy was
     // queued. Before a slot is reused its event is waited on, which is the only ordering the ring
     // needs: the data path itself is already ordered by the consumer stream.
+    // port (sm_89): one turn now owns one PACKED slab instead of kStagingRing fixed slots. Packing is
+    // what makes the turn's staging addresses contiguous, and contiguity on both sides is the
+    // precondition for merging the turn's copies into one. `staging_offset` is the byte cursor inside
+    // the slab for the turn being built; the copy that used the slab last turn is joined once, at the
+    // top of the next turn, so there is one event per turn rather than one per slot.
     std::size_t staging_cursor = 0;
+    std::size_t staging_offset = 0;
+    static constexpr std::size_t kStagingAlign = 64 * 1024;
+    cudaEvent_t staging_turn_event = nullptr;
+    bool staging_turn_pending      = false;
     // Experts moved on the last progress() turn, for the path controller's miss estimate.
     std::uint32_t last_staged = 0;
 // Incremented on every set_resident() that changed something (see layout_generation()).
@@ -1583,14 +1592,13 @@ std::vector<std::uint64_t> bank_generation;
                 // the pinned staging ring first, which is the source the driver can map without
                 // ambiguity. Same ring, same event wait, same one-DMA-per-expert shape as read_entry.
                 if (!staging || file->image_bytes > max_entry_bytes ||
-                    staging->size() < (staging_slot + 1) * max_entry_bytes) {
+                    staging_slot + max_entry_bytes > staging->size()) {
                     throw std::runtime_error("expert file image exceeds the staging buffer");
                 }
                 auto* host_base = static_cast<std::byte*>(staging->data()) +
-                                  staging_slot * max_entry_bytes;
-                if (staging_event[staging_slot] != nullptr) {
-                    (void)cudaEventSynchronize(staging_event[staging_slot]);
-                }
+                                  staging_slot;
+                // port (sm_89): the wait for the copy that used this memory moved to the start of the
+                // turn - one turn owns one packed slab and one event now (see the cursor in the loop).
                 for (const auto& span : direct) {
                     if (span.image_offset > file->image_bytes ||
                         span.bytes > file->image_bytes - span.image_offset) {
@@ -1659,17 +1667,14 @@ std::vector<std::uint64_t> bank_generation;
                 }
                 // The artifact is the source: one fetch into staging, one copy to the pool.
                 if (!staging || file->image_bytes > max_entry_bytes ||
-                    staging->size() < (staging_slot + 1) * max_entry_bytes) {
+                    staging_slot + max_entry_bytes > staging->size()) {
                     throw std::runtime_error("expert file image exceeds the staging buffer");
                 }
                 auto* host_base = static_cast<std::byte*>(staging->data()) +
-                                  staging_slot * max_entry_bytes;
-                // This slot is about to be overwritten. Its previous copy was queued kStagingRing
-                // turns ago; waiting on that event is a bookkeeping check, not a stall - but if the
-                // ring were ever made small enough to matter, the wait would still be correct.
-                if (staging_event[staging_slot] != nullptr) {
-                    (void)cudaEventSynchronize(staging_event[staging_slot]);
-                }
+                                  staging_slot;
+                // port (sm_89): `staging_slot` is now a byte offset into a packed slab and the wait
+                // for the copy that used this memory moved to the start of the turn, because one turn
+                // owns one slab and one event. See the cursor in the turn loop.
                 {
                     const auto read_begin = std::chrono::steady_clock::now();
                     if (!join_prefetch(key, host_base, static_cast<std::size_t>(file->image_bytes))) {
@@ -1886,8 +1891,19 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
             if (picked != 0 && group_by_bank && it->bank != pick_bank[0]) { continue; }
             pick_bank[picked]    = it->bank;
             pick_expert[picked]  = it->expert;
-            pick_staging[picked] = impl_->staging_cursor % Impl::kStagingRing;
-            ++impl_->staging_cursor;
+            // port (sm_89): the pick's staging address is a BYTE OFFSET into this turn's packed slab,
+            // not a slot index. Packing is what makes the turn's slice of staging contiguous, which
+            // is the precondition for merging the turn's copies into one (see the merge below). Each
+            // entry is rounded to 64 KiB so every copy starts DMA-aligned.
+            {
+                const auto* entry_file = impl_->find_file(it->bank, it->expert);
+                const std::size_t bytes = entry_file != nullptr
+                                              ? static_cast<std::size_t>(entry_file->image_bytes)
+                                              : impl_->max_entry_bytes;
+                pick_staging[picked] = impl_->staging_offset;
+                impl_->staging_offset += (bytes + Impl::kStagingAlign - 1) / Impl::kStagingAlign *
+                                         Impl::kStagingAlign;
+            }
             ++picked;
         }
         std::uint64_t cover_lo = 0, cover_end = 0;
@@ -1895,6 +1911,13 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
             picked == 0 ? nullptr
                         : impl_->cover_for(pick_bank, pick_expert, picked, cover_lo, cover_end);
         std::uint64_t staged_bytes = 0;
+        // port (sm_89): one turn owns one packed slab, so the previous turn's copy is joined here -
+        // once per turn instead of once per slot - and the cursor restarts.
+        if (impl_->staging_turn_event != nullptr && impl_->staging_turn_pending) {
+            (void)cudaEventSynchronize(impl_->staging_turn_event);
+            impl_->staging_turn_pending = false;
+        }
+        impl_->staging_offset = 0;
         // port (sm_89): the turn's host copies are recorded and then run together, because the
         // collect leg measured 2.1-2.6 ms of one-core memcpy against 0.08 ms of submission.
         impl_->deferred_copies.clear();
@@ -1902,9 +1925,9 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
         static const bool read_ahead = std::getenv("NINFER_READ_AHEAD") != nullptr;
         if (read_ahead && cover_base == nullptr && impl_->staging != nullptr) {
             for (std::size_t i = 0; i < picked; ++i) {
-                if (impl_->staging->size() < (pick_staging[i] + 1) * impl_->max_entry_bytes) { break; }
+                if (pick_staging[i] + impl_->max_entry_bytes > impl_->staging->size()) { break; }
                 auto* slot_base = static_cast<std::byte*>(impl_->staging->data()) +
-                                  pick_staging[i] * impl_->max_entry_bytes;
+                                  pick_staging[i];
                 const auto* candidate = impl_->find_file(pick_bank[i], pick_expert[i]);
                 if (candidate == nullptr) { continue; }
                 (void)impl_->prefetch_read({pick_bank[i], pick_expert[i]}, slot_base,
@@ -1986,15 +2009,16 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
             }
         }
     }
-    // port (sm_89): the staging ring replaces the per-turn barrier. Each slot used by this turn gets
-    // an event on the stream, and that event is the only thing waited on before the slot is reused -
-    // by which time the copy is a dozen layers old. The data path needs no barrier at all: the
-    // kernel that reads the destination is queued behind the copy on this same stream.
-    for (const auto slot : impl_->staging_used) {
-        if (impl_->staging_event[slot] == nullptr) {
-            (void)cudaEventCreateWithFlags(&impl_->staging_event[slot], cudaEventDisableTiming);
+    // port (sm_89): the whole turn shares one slab, so it needs one event rather than one per slot.
+    // The event is waited on at the top of the next turn, before the slab is written again; the data
+    // path itself needs no barrier, because the kernel that reads the destination is queued behind the
+    // copy on this same stream.
+    if (!impl_->staging_used.empty()) {
+        if (impl_->staging_turn_event == nullptr) {
+            (void)cudaEventCreateWithFlags(&impl_->staging_turn_event, cudaEventDisableTiming);
         }
-        (void)cudaEventRecord(impl_->staging_event[slot], stream);
+        (void)cudaEventRecord(impl_->staging_turn_event, stream);
+        impl_->staging_turn_pending = true;
     }
     impl_->staging_used.clear();
     // A/B switch: NINFER_STAGING_SYNC=1 restores the per-turn barrier the ring replaces, so the two
