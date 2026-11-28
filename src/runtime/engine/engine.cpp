@@ -239,11 +239,16 @@ public:
             const auto& stage = core::expert_stage_stats();
             std::fprintf(stderr,
                          "[stage-sum] streamed_layers=%llu wall=%.3fs read=%.3fs copy=%.3fs "
-                         "upload=%.1fMiB read_calls=%llu\n",
+                         "upload=%.1fMiB read_calls=%llu | ffn_layers=%llu ffn_wall=%.3fs "
+                         "ffn_per_layer=%.2fms\n",
                          static_cast<unsigned long long>(stage.layers), stage.stage_seconds,
                          stage.read_seconds, stage.copy_seconds,
                          static_cast<double>(stage.upload_bytes) / (1024.0 * 1024.0),
-                         static_cast<unsigned long long>(stage.read_calls));
+                         static_cast<unsigned long long>(stage.read_calls),
+                         static_cast<unsigned long long>(stage.ffn_layers), stage.ffn_seconds,
+                         stage.ffn_layers == 0 ? 0.0
+                                               : stage.ffn_seconds * 1000.0 /
+                                                     static_cast<double>(stage.ffn_layers));
             std::fflush(stderr);
         }
         device.bind_to_current_thread_noexcept();
