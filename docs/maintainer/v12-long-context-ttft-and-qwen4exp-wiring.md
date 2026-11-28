@@ -3895,3 +3895,36 @@ PLE 的 `PleStepWindow` 需要 token id 在**主机**上，而 id 是从设备�
 ⇒ 正确的改法不是"删同步"，而是**把整流同步换成一条只覆盖 PLE 自己工作的定向事件**
 （`cudaEventRecord` 于本步 PLE kernel 之后 / `cudaStreamWaitEvent` 于 `begin()` 之前），
 其它 48 层的排队不再被它拦断。在此之前先读 `PleStage::begin` 确认它到底读什么状态。
+### 2026-11-28 ㊴ 删同步慢一倍的真因：**PLE 窗口只有"一步"的 worker 容量，主机一跑快就空转**
+
+`src/models/qwen4_exp/execution/ple_layer.cpp:497-504`：
+
+```cpp
+auto ticket = gpu_->host().prepare(window.tokens, rows);
+if (!ticket) {
+    // The retired window's worker reclamation is asynchronous; one step of slack is the
+    // documented capacity, so a second refusal is a real capacity error.
+    for (int attempt = 0; attempt < 2000 && !ticket; ++attempt) {
+        std::this_thread::sleep_for(500us);
+        retire();
+        ticket = gpu_->host().prepare(window.tokens, rows);
+    }
+}
+```
+
+- `prepare()` 把 PLE 的哈希/读表交给一个 **worker 线程**，票据容量按 **"一步的余量"** 设计；
+- 拿不到票就**自旋 2000 × 500 µs = 最多 1 s** 等上一窗口被回收。
+
+⇒ 删掉 `cudaStreamSynchronize` 后，主机提前一步进入下一 token 的 PLE 窗口，
+`prepare()` 立刻拿不到票 → **每轮自旋**（实测 296 ms/轮、decode 12.4 → 5.4）。
+
+**所以那次同步实际上是在给 PLE 的单窗口容量"限速"**，它不是纯粹浪费，也不能单删。
+
+### 正确的改法（两件，按顺序）
+
+1. **把 PLE 窗口容量从 1 步提到 ≥2 步**（`prepare` 的票据池 / `retire` 的回收时机），
+   让主机可以跑在 GPU 前面；
+2. **再**把整流同步换成定向事件（只覆盖 PLE 自己的设备侧工作）。
+
+只做 2 不做 1 ⇒ 必然复现这次的 5.4 tok/s。这也是这条链上"局部冲突"的具体形态：
+**主机跑快的前提是下游（PLE worker）有两步容量**，否则提前量直接变成自旋。
