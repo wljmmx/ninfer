@@ -28,6 +28,10 @@
 #include <stdexcept>
 #include <vector>
 
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 namespace ninfer::ops::detail::moe_routed_cpu {
 namespace {
 
@@ -453,6 +457,37 @@ inline bool a8_gate_format(QType format) {
            format == QType::GGML_IQ2_S;
 }
 
+// The eight indices of a 32-value half, spread from ONE high-bit byte so the scalar loop does not
+// spend four operations an index on them (strata's `HiSpread`, iq_avx2.cpp:120-138): byte k of the
+// table is index k's high bits, and `punpcklbw` next to the low bytes gives all eight 16-bit indices at
+// once. IQ3_S takes one bit an index, IQ2_S two.
+struct A8HiSpread {
+    std::uint64_t iq3s[256];
+    std::uint64_t iq2s[256];
+    constexpr A8HiSpread() : iq3s{}, iq2s{} {
+        for (int h = 0; h < 256; ++h) {
+            std::uint64_t r3 = 0, r2 = 0;
+            for (int k = 0; k < 8; ++k) { r3 |= static_cast<std::uint64_t>((h >> k) & 1) << (8 * k); }
+            for (int k = 0; k < 4; ++k) {
+                r2 |= static_cast<std::uint64_t>((h >> (2 * k)) & 3) << (8 * k);
+            }
+            iq3s[h] = r3;
+            iq2s[h] = r2;
+        }
+    }
+};
+
+inline const A8HiSpread& a8_hi_spread() {
+    static constexpr A8HiSpread table{};
+    return table;
+}
+
+inline std::uint64_t load_u64(const std::uint8_t* p) {
+    std::uint64_t v = 0;
+    std::memcpy(&v, p, 8);
+    return v;
+}
+
 // One 32-value half: grid magnitudes, the sign vector, and both forms of the scale. `m0` covers values
 // 0-15 and `m1` values 16-31, so a per-32 scale sets both and a per-16 pair (IQ2_XS, IQ2_S) sets them
 // apart - the split Strata's `sc16` builds. `s0`/`s1` are the same two scales as integers (2s+1), which
@@ -529,7 +564,21 @@ inline void a8_half_decode(const std::uint8_t* blk, int j, int half, __m256i& g,
         const std::uint8_t* q = blk + 2 + 16 * j + 8 * half;
         const int h           = blk[66 + 2 * j + half];
         static const bool scalar_grid = std::getenv("NINFER_A8_GATHER") == nullptr;
-        if (scalar_grid) {
+        static const bool spread      = std::getenv("NINFER_A8_NOSPREAD") == nullptr;
+        if (scalar_grid && spread) {
+            // All eight indices at once: one 8-byte load of the low bytes, one table load of the high
+            // bits, one unpack. The alternative below costs a shift, an and and an or per index.
+            alignas(16) std::uint16_t idx[8];
+            _mm_store_si128(reinterpret_cast<__m128i*>(idx),
+                            _mm_unpacklo_epi8(_mm_cvtsi64_si128(static_cast<long long>(load_u64(q))),
+                                              _mm_cvtsi64_si128(
+                                                  static_cast<long long>(a8_hi_spread().iq3s[h]))));
+            g = _mm256_set_epi32(
+                static_cast<int>(core::kIq3sGrid[idx[7]]), static_cast<int>(core::kIq3sGrid[idx[6]]),
+                static_cast<int>(core::kIq3sGrid[idx[5]]), static_cast<int>(core::kIq3sGrid[idx[4]]),
+                static_cast<int>(core::kIq3sGrid[idx[3]]), static_cast<int>(core::kIq3sGrid[idx[2]]),
+                static_cast<int>(core::kIq3sGrid[idx[1]]), static_cast<int>(core::kIq3sGrid[idx[0]]));
+        } else if (scalar_grid) {
             g = _mm256_set_epi32(
                 static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[7]) | (((h >> 7) & 1) << 8)]),
                 static_cast<int>(core::kIq3sGrid[static_cast<std::uint32_t>(q[6]) | (((h >> 6) & 1) << 8)]),
@@ -558,11 +607,14 @@ inline void a8_half_decode(const std::uint8_t* blk, int j, int half, __m256i& g,
         // four explicit sign bytes per half, and one byte of two 16-value scales per half.
         const std::uint8_t* q = blk + 2 + 8 * j + 4 * half;
         const int h           = blk[66 + 2 * j + half];
+        // The spread form pays for itself only when it has eight indices to build: IQ2_S needs four,
+        // and the unpack plus the stack round trip measured 8% dearer than four shifts (IQ3_S: 4-5%
+        // cheaper).
         g = _mm256_set_epi64x(
-            static_cast<long long>(core::kIq2sGrid[static_cast<std::uint32_t>(q[3]) | (((h >> 6) & 3) << 8)]),
-            static_cast<long long>(core::kIq2sGrid[static_cast<std::uint32_t>(q[2]) | (((h >> 4) & 3) << 8)]),
-            static_cast<long long>(core::kIq2sGrid[static_cast<std::uint32_t>(q[1]) | (((h >> 2) & 3) << 8)]),
-            static_cast<long long>(core::kIq2sGrid[static_cast<std::uint32_t>(q[0]) | ((h & 3) << 8)]));
+                static_cast<long long>(core::kIq2sGrid[static_cast<std::uint32_t>(q[3]) | (((h >> 6) & 3) << 8)]),
+                static_cast<long long>(core::kIq2sGrid[static_cast<std::uint32_t>(q[2]) | (((h >> 4) & 3) << 8)]),
+                static_cast<long long>(core::kIq2sGrid[static_cast<std::uint32_t>(q[1]) | (((h >> 2) & 3) << 8)]),
+                static_cast<long long>(core::kIq2sGrid[static_cast<std::uint32_t>(q[0]) | ((h & 3) << 8)]));
         sgn = sign_bits(core::detail::load_u32(blk + 2 + 32 + 8 * j + 4 * half));
         const std::uint8_t sb = blk[74 + 2 * j + half];
         m0 = dw * (0.5f + static_cast<float>(sb & 0x0f)) * 0.25f;
@@ -902,6 +954,12 @@ inline double a8_f32_oracle_at(const std::uint8_t* base, QType format, int colum
 // every branch of every layout - which matters here, because each of them reads a different part of
 // its block for the grid, the sign and the scale.
 inline void a8_format_check() {
+    // Pinned, because this machine schedules the benchmark thread onto an E-core about half the time
+    // and an E-core runs these kernels 1.5-1.6x slower - which is the whole of the drift seen across
+    // batches. Logical CPU 0 is a P-core's first thread here.
+#if defined(_WIN32)
+    const auto previous_affinity = SetThreadAffinityMask(GetCurrentThread(), 1);
+#endif
     struct Case {
         QType format;
         const char* name;
@@ -1059,6 +1117,9 @@ inline void a8_format_check() {
                                      item.name);
         }
     }
+#if defined(_WIN32)
+    if (previous_affinity != 0) { SetThreadAffinityMask(GetCurrentThread(), previous_affinity); }
+#endif
 }
 
 // The down projection's operand is FP32 (`product`), so it needs its own quantiser. Same layout as
