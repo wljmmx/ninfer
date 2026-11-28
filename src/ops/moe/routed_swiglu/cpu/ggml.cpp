@@ -1341,8 +1341,62 @@ struct GgmlLayer {
                     std::span<float>(out, std::size_t(width)));
     }
 
+    // port (sm_89): the rows of one route, split across the team. A row is a pure function of its own
+    // bytes and the (shared, read-only) activation, and it writes only its own output element - the
+    // gate/up pass writes product[i], the down pass adds coefficient*acc to out_row[d] - so the split
+    // is bit-exact against the serial loop: nothing is re-associated, only distributed. The submitting
+    // thread is not a worker, which is why the down matrix's quantiser runs between the two
+    // collectives: the gate/up one returns once every worker is done, the main thread quantises the
+    // assembled product, then the down one starts.
+    struct RowWork {
+        int rows;
+        const std::uint8_t* gate_base;
+        const std::uint8_t* up_base;
+        std::uint64_t gate_row_bytes;
+        int hidden;
+        const float* act_scale;
+        const std::int8_t* act_q;
+        A8RowFn gate_fn;
+        A8RowFn up_fn;
+        float* product;
+        const std::uint8_t* down_base;
+        std::uint64_t down_row_bytes;
+        int down_columns;
+        QType down_format;
+        const float* down_scale;
+        const std::int8_t* down_q;
+        float* out_row;
+        float coefficient;
+    };
+
+    static void gate_rows(void* raw, const CpuWorkerContext& ctx) noexcept {
+        auto& work  = *static_cast<RowWork*>(raw);
+        const auto r = ctx.range(static_cast<std::size_t>(work.rows));
+        for (std::size_t i = r.begin; i < r.end; ++i) {
+            const float g = work.gate_fn(work.gate_base + i * work.gate_row_bytes, work.hidden,
+                                         work.act_scale, work.act_q);
+            const float u = work.up_fn(work.up_base + i * work.gate_row_bytes, work.hidden,
+                                       work.act_scale, work.act_q);
+            // The same BF16 rounding the Device half applies to the down matrix's operand.
+            const float value = (g / (1.0f + std::exp(-g))) * u;
+            const auto bits   = core::ggml_float_to_bf16(value);
+            work.product[i]   = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&bits));
+        }
+    }
+
+    static void down_rows(void* raw, const CpuWorkerContext& ctx) noexcept {
+        auto& work  = *static_cast<RowWork*>(raw);
+        const auto r = ctx.range(static_cast<std::size_t>(work.rows));
+        for (std::size_t d = r.begin; d < r.end; ++d) {
+            const float acc = a8_down_row_dot_at(work.down_base + d * work.down_row_bytes,
+                                                 work.down_format, work.down_columns,
+                                                 work.down_scale, work.down_q);
+            work.out_row[d] += work.coefficient * acc;
+        }
+    }
+
     static void launch(const moe_cpu::Invocation& invocation, MemoryArena& workspace,
-                       CpuExecutionView /*execution*/) {
+                       CpuExecutionView execution) {
         const auto& gate = invocation.experts.gate;
         const auto& up   = invocation.experts.up;
         const auto& down = invocation.experts.down;
@@ -1410,6 +1464,10 @@ struct GgmlLayer {
         // own rate. This counts the pairs, and the sharing factor k = pairs / distinct an expert-major
         // loop would amortise its decode over: k is exactly what a multi-token form buys.
         static const bool probe = std::getenv("NINFER_A8_PROBE") != nullptr;
+        // Rows across the team: off unless asked for, so the serial path stays the shipped one until the
+        // team's version is measured against it.
+        static const bool rows_par = std::getenv("NINFER_A8_ROWS_PAR") != nullptr;
+        const bool use_team        = rows_par && execution.worker_count() > 1;
         std::vector<std::int32_t> executed_experts;
         std::vector<std::int32_t> all_experts;
         std::size_t executed_pairs = 0;
@@ -1511,6 +1569,25 @@ struct GgmlLayer {
                 const auto* up_base   = static_cast<const std::uint8_t*>(up_plane.data);
                 const auto gate_fn    = a8_gate_row_fn(gate.layout.format);
                 const auto up_fn      = a8_gate_row_fn(up.layout.format);
+                // port (sm_89): with the team asked for, the six hundred and forty gate/up rows are
+                // handed out by `ctx.range` and the result is bit-identical to the serial loop below -
+                // each row touches only its own product element. The float leg stays serial: it is the
+                // path A8 replaces, and keeping it out means the collective is only ever entered by the
+                // kernel this work is about.
+                if (a8_ok && use_team) {
+                    RowWork rows{};
+                    rows.rows           = Intermediate;
+                    rows.gate_base      = gate_base;
+                    rows.up_base        = up_base;
+                    rows.gate_row_bytes = gate_row_bytes;
+                    rows.hidden         = Hidden;
+                    rows.act_scale      = act_scale.data();
+                    rows.act_q          = act_q.data();
+                    rows.gate_fn        = gate_fn;
+                    rows.up_fn          = up_fn;
+                    rows.product        = product;
+                    execution.run(&GgmlLayer::gate_rows, &rows);
+                } else {
                 for (int i = 0; i < Intermediate; ++i) {
                     float g, u;
                     if (a8_ok) {
@@ -1527,9 +1604,24 @@ struct GgmlLayer {
                     const auto bits   = core::ggml_float_to_bf16(value);
                     product[i] = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&bits));
                 }
+                }
                 if (a8_down) {
                     quantise_q8_0(product, Intermediate, down_scale.data(), down_q.data());
                 }
+                if (a8_down && use_team) {
+                    const auto down_plane = down.plane(ExpertPlaneKind::Codes, std::uint32_t(expert));
+                    RowWork rows{};
+                    rows.rows           = Hidden;
+                    rows.down_base      = static_cast<const std::uint8_t*>(down_plane.data);
+                    rows.down_row_bytes = down_row_bytes;
+                    rows.down_columns   = Intermediate;
+                    rows.down_format    = down.layout.format;
+                    rows.down_scale     = down_scale.data();
+                    rows.down_q         = down_q.data();
+                    rows.out_row        = out_row;
+                    rows.coefficient    = coefficient;
+                    execution.run(&GgmlLayer::down_rows, &rows);
+                } else {
                 for (int d = 0; d < Hidden; ++d) {
                     // The down projection's operand is `product`, which the gate/up pass already
                     // rounded to BF16 and widened, so this is a float plane against a float row.
@@ -1539,6 +1631,7 @@ struct GgmlLayer {
                                 : scaled_dot(down, std::uint32_t(expert), down_row_bytes,
                                              std::size_t(d), product);
                     out_row[d] += coefficient * acc;
+                }
                 }
             }
         }
