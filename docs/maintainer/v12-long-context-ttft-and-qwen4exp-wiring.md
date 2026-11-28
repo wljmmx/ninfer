@@ -3487,3 +3487,18 @@ decode 对照：`1.4 ms/层`（ensure 1.1、route 0.3）。
 
 下一个单点：`max_entry_bytes` 的来源（`expert_cache.cpp:204` 的 `std::max` 聚合）为什么
 按 ~0.67 MiB/专家算，而实际只有 0.35 MB。改对之后 30 GB 温区可望装下全量，`upload` 才有机会归零。
+### 2026-11-28 ㉑ `entry_bytes` 的来源定位：6 个 plane + 256B 对齐，怀疑 `high` plane 对 IQ3 多算
+
+`expert_cache.cpp:191-205`：入口镜像由 6 个 plane 拼成（gate_up 与 down 各 codes/high/scales），
+`payload_bytes` 是 6 个 plane 的字节和，`entry_bytes = entry.finish(256, ...)`。
+
+数值对账：`want / 73,728 = 0.665 MiB/专家`，工件里每专家实际 **0.354 MB** ⇒ **1.88×**。
+膨胀只能来自两处之一：
+
+1. **`high` plane 对本编码不该存在**（IQ3_XXS 没有高位平面，那是 Q5 的结构）——
+   若 `high_bytes` 仍按 1 bit/值算，正好多出 ~1/3.06 = +33%；
+2. 256 字节对齐（5 处）——量级只有 1.3 KB，解释不了 1.88×。
+
+⇒ 最可能是 (1)。**一步可证实**：把 `layout.payload_bytes`、`layout.entry_bytes` 与 reader 的
+`file->image_bytes` 三个数并排打一次（`upload_one` 里一行）。若前两者明显大于第三者，
+就是缓存按自己的布局算、工件按实际编码存 ⇒ 槽位被高估，温区只装得下 33%。
