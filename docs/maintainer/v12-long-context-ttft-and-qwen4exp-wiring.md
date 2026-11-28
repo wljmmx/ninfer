@@ -4248,3 +4248,40 @@ const bool pool_serves = refresh ? in_wanted[id] != 0
 `layout_pub_done` 之后到 `ensure` 返回之间**，即上传 turn 的准备（`required_` 去重、
 `prepare()`/`wait_for_progress()`、视图 rebase）。这是下一处，也是既定的 upload/PCIe 线。
 
+
+### 2026-11-28 51. 层的下一块：`wait_for_progress` 0.21–0.54 ms/层，且与"本层搬了多少字节"无关
+
+把上传 turn 再拆成 `prepare | wait | rebase`（`[split] upload per-layer ...`）：
+
+```
+prepare=0.003ms  wait=0.269/0.214/0.363/0.392/0.540/0.306ms  rebase=0.000ms
+keys=30  uploaded=0 0 0 0 6 1   bytes=0 0 0 0 2614784 922112
+```
+
+- `prepare` 0.003 ms（把拷贝入队是免费的），`rebase` 0.000 ms。
+- 全部 0.21–0.54 ms 在 `cache_->wait_for_progress()`。
+- `NINFER_UPLOAD_TIMING` 的计数器（本来就是为这个疑问加的）给出 `[wait] rounds=1.5–1.8
+  staged=1.9–5.0 bytes=0.91–2.98MiB/layer`。
+
+**根因**：`wait_for_progress` 的第一件事是 `expert_cache.cpp:1916`
+
+```cpp
+if (impl_->staging_turn_event != nullptr && impl_->staging_turn_pending) {
+    (void)cudaEventSynchronize(impl_->staging_turn_event);   // 等"上一轮"的 staging DMA
+    impl_->staging_turn_pending = false;
+}
+```
+
+它排在 `if (staged == 0) return {0, true};`（1975 行）**之前**。所以一个 `uploaded=0` 的层也在等上一层的拷贝落地。
+staging slab 只有一块、`staging_offset` 在同步后归零，于是"第 N 层的 turn 不能早于第 N-1 层的 DMA"
+成了一条硬串行链——这正是此前记录的 `host_submit ≈ gpu_span`（主机在跟跑 GPU）在 split 形式上的机制。
+
+**试过并撤回的改法**：在调用方用 `upload_bytes == 0`（每个 `cache_->offset(key)` 非空）跳过整次调用。
+实测失败：`uploaded=4` / `uploaded=9` 与 `bytes=0` 同时出现 ⇒ **`offset()` 非空不等于 `ready`**，
+该判据会跳掉真要搬的键。已回退，金标准 MATCH 恢复（decode 16.5）。
+
+**下一处（明确的形态）**：把 staging slab 改成环（K=4）。每轮用 `turn % K` 那块、只对本轮要回收的
+那一块（K 轮前）做 event 同步，`staging_offset` 随块重置。这样第 N 层不再等第 N-1 层，硬串行链断开。
+判据：`[split] upload` 的 `wait` 从 0.21–0.54 → 接近 0（真搬字节时只剩 DMA 本身）；
+`[wait] rounds` 回到 1.0。风险点在 slab 寿命与 `deferred_copies`/`CopyPool` 的读者，必须一次改对。
+
