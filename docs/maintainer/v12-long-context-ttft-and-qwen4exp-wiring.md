@@ -3594,3 +3594,29 @@ R:\model\qwen4exp：
 
 **结论：容量这条线到头了。** "内存温区 60–70%" 在 64 GB 机器上配 40 GB 专家集做不到；
 要提 tok/s 只能回到每层固定开销（`ensure` 1.1 ms/层、`route` 0.3 ms/层）。
+### 2026-11-28 ㉖ decode 时间构成的最终版：**decode ≈ 48 × ensure**，其余都是零头
+
+当前构建、`NINFER_STAGE_TIMING=1`、arena 30000、16 token：
+
+```
+[ffn] 2.0–2.7 ms/layer columns=1 (route 0.2–0.4 | ensure 1.7–2.3 | mask 0.0 | device 0.0 | cpu 0.0 | shared 0.0)
+decode speed 9.3 tok/s   (= 107 ms/token)
+```
+
+| 项 | 每层 | ×48 层 | 占 token |
+|---|---|---|---|
+| `ensure`（上传 + drain） | 1.7–2.3 ms | **82–110 ms** | **~85%** |
+| `route`（路由 + 回读） | 0.2–0.4 ms | 10–19 ms | ~14% |
+| `device`（下发核） | 0.0 | — | — |
+| `cpu`（host 半） | 0.0 | — | — |
+| GPU kernel（nsys 实测） | — | 4.7 ms | ~4% |
+
+⇒ **decode 的墙就是 `ensure`**，而 `ensure` 就是那条 9 GB/s 的 H2D（PCIe 上限 25 GB/s）。
+容量线已关闭（㉕：专家集 40 GB vs 可用 22–30 GB，最多常驻 50–65%），
+所以剩下的唯一杠杆是**把 9 GB/s 抬到 18–25 GB/s**。
+
+已经排除：批次大小（16→24 更差，⑰）、读模式（direct/buffered 差 <2%，⑫）、
+异步预读（direct 下生效但速率不变，⑯）、槽位布局（1.14×，㉔）、`want` 膨胀（真实需求，㉕）。
+
+剩下未排除的两条，必须靠一个 pinned H2D 微基准（1/4/16 MB 三档）分开：
+① WDDM 下 pinned H2D 的真实天花板；② 每次 1 MB 的拷贝太小 + `copy_seconds` 里混入提交/drain。
