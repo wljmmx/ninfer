@@ -1924,6 +1924,16 @@ std::optional<std::uint32_t> ExpertCache::expert_slot(std::uint32_t bank,
 ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
     if (stream == nullptr) { stream = impl_->upload_stream; }
     const auto timing_begin = std::chrono::steady_clock::now();
+    // port (sm_89): the collect leg is the whole upload cost (submit measures 0.025-0.030 ms for the
+    // same turn), and "collect" was one number covering six different things. They are stamped
+    // separately here so the next question is read off the panel instead of guessed: the pick, the
+    // cover probe, the per-key upload, the prefetch drop, the copy pool, and the slice merge.
+    auto seg_pick  = timing_begin;
+    auto seg_cover = timing_begin;
+    auto seg_one   = timing_begin;
+    auto seg_drop  = timing_begin;
+    auto seg_run   = timing_begin;
+    auto seg_merge = timing_begin;
     std::size_t staged = 0;
     auto& batch = impl_->upload_ops;
     batch.clear();
@@ -1966,10 +1976,12 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
             }
             ++picked;
         }
+        seg_pick = std::chrono::steady_clock::now();
         std::uint64_t cover_lo = 0, cover_end = 0;
         const std::byte* cover_base =
             picked == 0 ? nullptr
                         : impl_->cover_for(pick_bank, pick_expert, picked, cover_lo, cover_end);
+        seg_cover = std::chrono::steady_clock::now();
         std::uint64_t staged_bytes = 0;
         const bool slab_armed              = impl_->staging_slab_armed[slab];
         const auto slab_sync_begin          = std::chrono::steady_clock::now();
@@ -2014,11 +2026,14 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
             staged_bytes += impl_->banks[pick_bank[i]].payload_bytes;
             ++staged;
         }
+        seg_one = std::chrono::steady_clock::now();
         impl_->drop_prefetches();
+        seg_drop = std::chrono::steady_clock::now();
         if (!impl_->deferred_copies.empty()) {
             CopyPool::instance().run(impl_->deferred_copies);
             impl_->deferred_copies.clear();
         }
+        seg_run = std::chrono::steady_clock::now();
         // port (sm_89): merge the slices whose two sides run on contiguously. The packed slab advances
         // the source by the same rounded stride the pool uses for its slots, so a run of one bank's
         // experts collapses into a single copy - one 2 MB transfer instead of five 0.4 MB ones, which
@@ -2042,6 +2057,7 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
             }
             batch.resize(out + 1);
         }
+        seg_merge = std::chrono::steady_clock::now();
         ninfer::core::expert_stage_stats().upload_bytes += staged_bytes;
     }
     const auto collect_begin = std::chrono::steady_clock::now();
@@ -2134,6 +2150,7 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
         const auto timing_end = std::chrono::steady_clock::now();
         static std::uint64_t calls = 0;
         static double acc[7] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        static double seg_acc[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
         static double acc_arena = 0.0;
         static double acc_submits = 0.0;
         // acc: collect, submit, bytes, direct, staged, views, pushes. Every per-call delta has to
@@ -2175,6 +2192,15 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
         acc[4] += static_cast<double>(staged_delta);
         acc[5] += static_cast<double>(views_delta);
         acc[6] += static_cast<double>(push_delta);
+        // port (sm_89): accumulated OUTSIDE the 40-call print, or the window reports one call's
+        // segments divided by forty - which is how the first version of this probe read 0.008 ms
+        // against `collect=0.30`.
+        seg_acc[0] += elapsed(timing_begin, seg_pick);
+        seg_acc[1] += elapsed(seg_pick, seg_cover);
+        seg_acc[2] += elapsed(seg_cover, seg_one);
+        seg_acc[3] += elapsed(seg_one, seg_drop);
+        seg_acc[4] += elapsed(seg_drop, seg_run);
+        seg_acc[5] += elapsed(seg_run, seg_merge);
         acc_arena += static_cast<double>(arena_delta);
         if (++calls % 40 == 0) {
             // "per call", not "per layer": `calls` only advances when a layer actually uploads
@@ -2199,6 +2225,14 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
                          "[upload] raw this-call: batch=%zu push_total=%llu mb=%.2f staged=%zu\n",
                          batch.size(), static_cast<unsigned long long>(impl_->stat_push),
                          layer_bytes / 1048576.0, staged);
+            // The collect leg, in the order it runs. `one` carries the slab guard too, which the
+            // [slab] line prices separately at 1-2 us.
+            std::fprintf(stderr,
+                         "[upload] seg per call: pick=%.3f cover=%.3f one=%.3f drop=%.3f "
+                         "run=%.3f merge=%.3f ms\n",
+                         seg_acc[0] / 40.0, seg_acc[1] / 40.0, seg_acc[2] / 40.0, seg_acc[3] / 40.0,
+                         seg_acc[4] / 40.0, seg_acc[5] / 40.0);
+            for (double& value : seg_acc) { value = 0.0; }
             acc[0] = acc[1] = acc[2] = acc[3] = acc[4] = acc[5] = acc[6] = 0.0;
             acc_arena = 0.0;
             acc_submits = 0.0;
