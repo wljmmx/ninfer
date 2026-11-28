@@ -5050,3 +5050,45 @@ CPU 半的现状是"参考实现未优化"，不是"形状不可能"。**这与�
 **状态**：默认配置 MATCH、decode 18.6；CPU 路径默认关闭；已落地的融合内核保留（对这条新路径的
 float 备用腿仍有价值）。
 
+
+### 2026-11-28 71. 更正目标格式：本工件的专家 bank 是 IQ2_XXS / IQ2_XS / IQ4_NL，**没有 IQ3_XXS**
+
+按 bank 的 entry 字节数与权重数（640×2560 = 1,638,400）反推（日志 `[pool] strides 524288..1048576
+entries 423168..922112 | bank0 stride=524288 entry=474368`）：
+
+| entry 字节 | B/权重 | bpw | 对应编码 |
+|---|---|---|---|
+| 423168 | 0.2583 | 2.07 | **IQ2_XXS**（66/256 = 2.0625） |
+| 474368 | 0.2895 | 2.32 | **IQ2_XS**（74/256 = 2.3125） |
+| 922112 | 0.5628 | 4.50 | **IQ4_NL**（18/32 = 4.50） |
+
+⇒ **70. 把"向量化 iq3_xxs 点积"当作移植目标就是错的**，那份工件里没有任何 IQ3_XXS 专家 bank
+（文件名 `iq3_xxs-v6` 指的是容器/主权重，不是专家矩阵）。前几轮 3400 µs 的测量走的也是
+`decode_ggml_iq2_xxs / iq2_xs / iq4_nl`，不是 iq3。
+
+### Strata 覆盖对照（可直接照搬的清单）
+
+| 我们的编码 | Strata 实现 | 位置 | 可搬性 |
+|---|---|---|---|
+| **IQ2_XXS**（gate/up 热路径） | `Fmt32<16>`：`iq2xxs_grid[w0&255]` 等 4 个 u64 网格 + `even_signs.v[...]` 4 掩码 + `sc32(2*(w1>>28)+1)` | `src/kernels/cpu/iq_avx2.cpp:201-213` | **最高**：66 B/256，索引是 u8，形态最简单 |
+| **IQ2_XS**（gate/up） | `Fmt32<17>`：16 B 的 u16 数组，9 位网格索引 + 7 位符号索引 | 同上 `:215-230` | 高（比 IQ2_XXS 多 1 位索引） |
+| **IQ4_NL**（down） | 在 `iq_avx2.cpp` / `iq_avx1.cpp` / `portable.cpp` / `native_expert.cpp` 均出现 | — | 中：4.5 bpw，18 B/32 |
+| 行池 / 亲和性 | `pool.cpp` + `pool_affinity_win.hpp` + `pool_plan_test.cpp` | `src/kernels/cpu/` | 高：与编码无关，可独立搬 |
+| q8 激活量化 | `q8k_quant_parity.cpp` + `ActQ`（`expert.cpp:478` 一带动用） | 同上 | 必须一起搬（int8 点积的前提） |
+
+**Strata 自己的实测**（同族 CPU，`iq_avx2.cpp:314`）：IQ2_XXS/IQ3 系在 P-core 上
+"gate/up rows at three tokens: **0.26 → 0.24 ms**"，行池 DRAM 流 ~25 GB/s。
+
+### 移植顺序（按 MAC 占比）
+
+1. **q8 激活量化**（一次/token/层，成本可忽略）—— 前置，否则 int8 点积无从谈起；
+2. **IQ2_XXS + IQ2_XS 的 gate/up**（2/3 的 MAC 量）—— 同一个 `Fmt32` 形态，共享 `even_signs`；
+3. **IQ4_NL 的 down**（1/3）；
+4. **行并行**（`CpuExecutionView::run` + `worker.range/barrier`，现在完全没用）。
+
+判据（每条独立验收）：块解码与 `core::decode_ggml_iq2_xxs / iq2_xs / iq4_nl` **逐位一致**
+→ 强制路由 24 token 金标准 MATCH → `[cpu-half]` 每专家 **≤60 µs**（现在 3400）。
+
+**状态**：默认配置 MATCH、decode 18.6；CPU 路径默认关闭。本轮只做方向修正与清单，
+未动内核（上一轮若按 IQ3_XXS 写，会是纯废工）。
+
