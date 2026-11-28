@@ -3796,3 +3796,15 @@ const bool batch_submit = [&] {
 
 ⇒ 下一步只能进 `run_prepared`：按 op 类型打点（embedding / mixer / ffn / final-norm / head / sample），
 或在 body 里给 op 打标签后按标签累计。这是唯一还没拆的一层。
+### 2026-11-28 ㉞ 更正 ㉝：`build/run` 切割无效 —— `body` 是闭包，"构建"天然 0 ms
+
+`run_prepared`（`graph_execution.h:12-22`）只有两条路：`executable->launch(stream)` 或 `body()`。
+`ordinary_batch_body(...)` 返回的是**可调用对象**，构造它 0 ms，真正的入队全在 `body()` 里。
+
+⇒ ㉝ 的 `[split] build=0.0 / run=80` **不是"构建零成本"**，而是"闭包构造零成本"；
+80–117 ms 全部发生在 `body()` 内。该探针已撤掉（`git checkout`），树回到 `b0d67bcc9` 之前的状态，
+`RC=0`、金标准不受影响（该探针只打日志）。
+
+**正确的切分点**：在 `ordinary_batch_body` 生成器内部按阶段打点
+（embedding/PLE → 层循环 → final-norm → 输出头 → 采样）。层循环那 48 ms 已由 `[layer]` 覆盖，
+所以要量的是它前后两段，即那 ~32 ms。
