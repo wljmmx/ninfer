@@ -4024,3 +4024,21 @@ cuda_graph                  true  [default]
 **因此唯一的主线是抬驻留率**（33–40% → 尽可能高）。它同时消掉上传、split、host fetch、图阻塞。
 这也解释了为什么 Strata 那条线能跑热循环：它的专家集能常驻，于是没有 split、没有 host fetch、
 没有逐 op 下发。
+### 2026-11-28 ㊹ 第 1 项（getLastError）实测：**不是它**（11.2–11.5，与基线同）
+
+把 ggml 两条路径（`ggml_linear.cu:126/135`、`ggml_experts.cu:447/454`）每次 launch 后的
+`CUDA_CHECK(cudaGetLastError())` 全部去掉，编译后三次复跑：
+
+| 配置 | decode |
+|---|---|
+| 基线（有 getLastError） | 11.2–12.4 |
+| 去掉全部 getLastError | **11.2 / 11.5 / 11.3** |
+
+⇒ **每次 launch 的错误排空不是那 100 µs**。已回退（错误检查必须留着）。
+
+这同时说明：116 µs/次 的账**不能归给 CUDA 调用本身**。剩下的候选只能是
+**模型编排层的 CPU 工作**——即每个 op 周围的 `Tensor::slice/view` 构造、`require_tensor_shape` 校验、
+`ScopedValue` 绑定、容器分配等，它们不是"提交"，但都算在 `[layer]` 的 1.0 ms/层里。
+
+⇒ 第 2 项要量的不是 `ops::linear` 内部，而是**每层从进入 `[layer]` 到各 op 之间的那段编排开销**：
+建议在 `[layer]` 计时里再插 2 个点（进入层 / 第一个 kernel 之前），差值即为编排开销。
