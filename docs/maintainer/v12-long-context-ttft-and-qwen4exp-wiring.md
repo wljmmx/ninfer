@@ -3462,3 +3462,28 @@ decode 对照：`1.4 ms/层`（ensure 1.1、route 0.3）。
 待确认的一个数（一次打印即可定）：`banks[b].count` 与 `bank_stride[b]` 的实际值。
 若 count=502、stride=1 MiB ⇒ 上面的读法成立，改 `want` 的来源；
 若 count=1024 ⇒ 回到 ⑱ 的容量结论。
+### 2026-11-28 ⑳ 定性完成：144 banks / 73,728 专家 / 驻留 33% / stride 1 MiB —— 槽位确实大于数据
+
+`[pool]` 行（一直就有，之前漏 grep）给出全部数量关系：
+
+```
+[pool] per-bank layout over 144 bank(s), widest stride 1024.0 KiB: 24704 of 73728 experts resident
+[ledger] warm is a partition (used 30000 MiB of 73728 MiB payload)
+[experts] ... want=49024MiB top_k=10 kept=1440 layer=502
+```
+
+| 项 | 值 | 推论 |
+|---|---|---|
+| banks | **144**（= 48 层 × 3：gate/up/down） | 每 bank 512 专家 |
+| 专家总数 | **73,728** | = 144 × 512 |
+| widest stride | **1024 KiB** | 单槽上限 |
+| 温区 30 GB 驻留 | **24,704 / 73,728 = 33%** | 覆盖不足 |
+| 工件专家数据 | ~26 GB（29.8 − 3.79） | 平均 **0.35 MB/专家** |
+| `want` | 49,024 MiB | ≈ 1.85 × 26 GB ⇒ 按 ~0.67 MB/专家计 |
+
+⇒ ⑲ 的"count=502、无膨胀"读法**作废**（`layer=502` 不是每 bank 专家数）。
+⑱ 的方向是对的：**槽位/索取量显著大于真实数据（1.85–2.8×）**，于是 30 GB 只能装 33%，
+每 token 仍要搬 13.4 GB。
+
+下一个单点：`max_entry_bytes` 的来源（`expert_cache.cpp:204` 的 `std::max` 聚合）为什么
+按 ~0.67 MiB/专家算，而实际只有 0.35 MB。改对之后 30 GB 温区可望装下全量，`upload` 才有机会归零。
