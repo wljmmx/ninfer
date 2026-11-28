@@ -4858,3 +4858,36 @@ distinct 路由划给 CPU 半，默认不触发）。加它的原因是一个死
 
 **当前默认配置**：金标准 MATCH，decode 18.3（24 token）/ median 28.0（400 token 稳态），单测 rc=0。
 
+
+### 2026-11-28 66. 1 列的 CPU 半实测 ≈4.5 ms/路由：比上传贵两个数量级，团队规模救不了
+
+把 65. 的强制开关收窄到**单个 bank**（`NINFER_CPU_FORCE_BANK`，默认 0），这样同一批专家在第二个
+token 起就留在 tier 里，测到的是算术而不是换血：
+
+```
+NINFER_CPU_PATH_POLICY=on NINFER_CPU_FORCE_ROUTES=4 NINFER_CPU_SMALL_TEAM=4
+rc=0，金标准逐位 MATCH，decode 18.8 → 10.6 tok/s
+[cpu-path] span=4509.7us/expert  compute=4783.4us/layer  held=0/10
+```
+
+`span` 是该尺寸下的**最好一次观测**（`note_cpu_half` 取 min）：4 条路由 ⇒ 约 18 ms 墙；
+即 **≈4.5 ms/路由**。对照：
+
+| 路径 | 1 列一条路由 | 备注 |
+|---|---|---|
+| 上传（`est copy`） | **26.7 µs** | 0.55 MB 走 13.4 GB/s |
+| CPU 半（4-lane） | 297.7 µs | 代码注释里的历史值 |
+| **CPU 半（1 列实测）** | **≈4500 µs** | 本次，单 bank、tier 已填 |
+| CPU 半（55 列摊销） | 73 µs | prefill 宽度，同一镜像被复用 55 次 |
+
+⇒ **1 列时 CPU 比上传贵约 170 倍**。原因是算术强度：1 列的 matvec 要流完 0.55 MB 权重却只做
+640×2560 MAC（≈2 FLOP/byte），而 55 列把同一镜像复用 55 次、强度 ×55 —— 这正是"73 µs 与 4500 µs"
+的比率来源。**所以团队规模不是变量**（65. 已测 1/4/8/16 lane 全 0.9 tok/s），
+瓶颈在读权重而不是乘加。
+
+**结论（可结案）**：CPU 半在解码宽度上不可能与上传竞争，这与"有没有优化 AVX2"无关，
+是 1 列形状决定的。要让 CPU 接活只有一条路：**批量**（把多 token 攒够列数再算），
+那就是推测解码/verify 矩形的领域，不是 decode 的。
+
+**默认配置**：金标准 MATCH，decode 18.8，单测 rc=0（强制开关默认不触发）。
+

@@ -3986,24 +3986,37 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     if (cpu_path_switch() == CpuPathSwitch::On) {
         if (const char* value = std::getenv("NINFER_CPU_FORCE_ROUTES"); value != nullptr && *value != '\0') {
             const auto wanted_routes = static_cast<std::size_t>(std::strtoul(value, nullptr, 10));
-            std::size_t taken        = 0;
-            for (const auto expert : distinct) {
-                if (taken >= wanted_routes) { break; }
-                const auto id = static_cast<std::uint32_t>(expert);
-                bool moved    = false;
-                for (const auto& set : split_cpu_only_) {
-                    if (!set.empty() && set[static_cast<std::size_t>(id)] != 0) {
-                        moved = true;
-                        break;
+            // One bank, not every layer. Forcing the first N routes of every layer was measured to
+            // turn the tier over on each one, and the wall then follows the artifact rather than the
+            // arithmetic - four routes gave 0.9 tok/s identically at one lane and at sixteen. Pinned
+            // to a single bank the same experts stay in the tier after the first token, so what the
+            // sweep measures is the compute. `NINFER_CPU_FORCE_BANK` picks it (default 0, the first
+            // role of the first layer under either bank-numbering convention).
+            const char* bank_env = std::getenv("NINFER_CPU_FORCE_BANK");
+            const auto bank_gate =
+                bank_env != nullptr && *bank_env != '\0'
+                    ? static_cast<std::uint32_t>(std::strtoul(bank_env, nullptr, 10))
+                    : 0U;
+            if (static_cast<std::uint32_t>(split_[0].bank) == bank_gate) {
+                std::size_t taken = 0;
+                for (const auto expert : distinct) {
+                    if (taken >= wanted_routes) { break; }
+                    const auto id = static_cast<std::uint32_t>(expert);
+                    bool moved    = false;
+                    for (const auto& set : split_cpu_only_) {
+                        if (!set.empty() && set[static_cast<std::size_t>(id)] != 0) {
+                            moved = true;
+                            break;
+                        }
                     }
+                    if (moved) { continue; }
+                    for (auto& set : split_cpu_only_) {
+                        if (set.empty()) { set.assign(count_, 0); }
+                        set[static_cast<std::size_t>(id)] = 1;
+                    }
+                    ++cpu_routes_this_layer;
+                    ++taken;
                 }
-                if (moved) { continue; }
-                for (auto& set : split_cpu_only_) {
-                    if (set.empty()) { set.assign(count_, 0); }
-                    set[static_cast<std::size_t>(id)] = 1;
-                }
-                ++cpu_routes_this_layer;
-                ++taken;
             }
         }
     }
