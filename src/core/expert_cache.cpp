@@ -1433,6 +1433,19 @@ std::vector<std::uint64_t> bank_generation;
             const auto& candidate = files[key.bank].experts[key.expert];
             if (candidate.image_bytes) { file = &candidate; }
         }
+        {
+            static bool once = std::getenv("NINFER_ENTRY_SIZE") != nullptr;
+            if (once) {
+                once = false;
+                std::fprintf(stderr,
+                             "[entry] artifact_image=%llu payload=%llu entry_bytes=%llu slot=%llu\n",
+                             static_cast<unsigned long long>(file->image_bytes),
+                             static_cast<unsigned long long>(bank.payload_bytes),
+                             static_cast<unsigned long long>(bank.entry_bytes),
+                             static_cast<unsigned long long>(slot_bytes));
+                std::fflush(stderr);
+            }
+        }
         if (file) {
             // port (sm_89): the pinned host tier is the best source when it holds this expert. It is
             // the same working set the CPU half reads, already locked, so the copy is a straight DMA

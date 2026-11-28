@@ -3502,3 +3502,24 @@ decode 对照：`1.4 ms/层`（ensure 1.1、route 0.3）。
 ⇒ 最可能是 (1)。**一步可证实**：把 `layout.payload_bytes`、`layout.entry_bytes` 与 reader 的
 `file->image_bytes` 三个数并排打一次（`upload_one` 里一行）。若前两者明显大于第三者，
 就是缓存按自己的布局算、工件按实际编码存 ⇒ 槽位被高估，温区只装得下 33%。
+### 2026-11-28 ㉒ 实测对照：`entry_bytes` 与工件完全一致，**膨胀在 slot（1 MiB vs 0.45 MB = 2.2×）**
+
+`NINFER_ENTRY_SIZE=1` 下的一行：
+
+```
+[entry] artifact_image=474368 payload=474340 entry_bytes=474368 slot=1048576
+[pool]  per-bank layout over 144 bank(s), widest stride 1024.0 KiB: 24704 of 73728 experts resident
+```
+
+- 工件镜像 **474,368 B = 0.452 MB**，缓存 `entry_bytes` **474,368 B —— 一分不差**；
+- ⇒ ㉑ 的"high plane 多算"假设**作废**：编码层没有膨胀，`payload` 只差 28 B 的对齐余量；
+- 但该 bank 的 **slot = 1 MiB = 2.21 × entry_bytes**。
+
+⇒ 浪费发生在**槽位步长**：全局 `slot_bytes` 取了最宽 bank 的 1 MiB，而本 bank 的入口只有 0.45 MB。
+`[pool]` 说 per-bank layout 已启用，所以要么 per-bank 步长没按各 bank 自己的 `entry_bytes` 取，
+要么最宽 bank 真是 1 MiB 而其余 bank 用了它的步长。
+
+下一步（一步定性）：把 `bank_stride[b]` 与 `banks[b].entry_bytes` 并排打一次。
+若 `bank_stride[b] ≠ banks[b].entry_bytes` ⇒ 修 per-bank 步长的赋值；
+若相等 ⇒ 说明确实有 bank 是 1 MiB，那 `want` 的 0.665 MiB/专家就是真实混合值，
+29.8 GB 工件的槽位需求 48 GB 是结构性的（只有缩小步长或接受 33% 覆盖）。
