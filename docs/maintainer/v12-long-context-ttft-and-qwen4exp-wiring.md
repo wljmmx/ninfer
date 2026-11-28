@@ -4737,3 +4737,37 @@ rc=1
 前置条件是先补上这份规划账，否则它连一层都跑不完。按用户指示，顺序是：预测管线 → 补账 →
 重测 CPU 速率 → 再决定是否让 CPU 半接一半路由。
 
+
+### 2026-11-28 63. 两个剩余杠杆同死在一处：workspace 规划漏账（`wants 23296 at offset 0, arena holds 5120`）
+
+按 61. 的结论去装预测环（`NINFER_PRED_RING=1` + 区域 `NINFER_PREFETCH_SLOTS=16` +
+`NINFER_PREFETCH_MODE=vram`），结果与 62. 的 CPU 腿**同一个失败**：
+
+```
+[pf-region] bank=3 16 slot(s)/bank | form=vram(explicit) staged=1 | hits=0 calls=570 (0.0%)
+            fill=dev(select=0 placed=0 applied=0 already=0 ring-full=0 undrained=0)
+error: text/layers/1 prefill columns=2: bad allocation
+
+[alloc] workspace wants 23296 bytes at offset 0, arena holds 5120
+[alloc] layer 1 prefill failed at columns=2: arena peak 8444992 of 158297600
+```
+
+把池预算降到 11000、8000 都一样 ⇒ **不是显存容量问题**：158 MB 的 arena 只用了 8.4 MB，
+却有一个 **5120 字节的子 arena 被要求 23296 字节**。CPU 腿那次是 `holds 2560`、这次 `holds 5120`
+（正好 2 倍，对应 columns=1 → 2），说明这个子 arena 的容量是按某个更小的形状算的，
+而这两个新路径要求的形状不在账上。
+
+⇒ **两个剩余杠杆（CPU 半接路由、预测环提前一层）都不是算法问题，是同一份规划账漏了形状。**
+这也解释了为什么它们"默认关闭"且长期没被发现：一旦打开，连 prefill 第 1 层都过不去。
+
+**修订后的顺序（最小前置）**
+
+1. **补 workspace 规划账**：`split_moe_workspace_bytes()`（`ffn.cpp:1217-1253`）以及区域/staging 的
+   规划，把 CPU 腿与预测环需要的形状按 `max_tokens` 计入。判据：`NINFER_CPU_PATH_POLICY=on` 与
+   `NINFER_PRED_RING=1` 两种配置都能跑完 24 token 且金标准 MATCH。
+2. 然后才是 62. 的 CPU 速率重测（目标值 297.7 µs / 33 GFLOPS）与 61. 的预测命中率。
+3. 预测环的 `hits=0 calls=570` 是 prefill 阶段的读数，开机即刻为 0 属正常；命中率必须在
+   **decode 稳态**下量，前提是它能跑起来。
+
+**状态**：默认配置下金标准 MATCH，decode median 28.0 @400 token；两个实验配置均 `rc=1`。
+
