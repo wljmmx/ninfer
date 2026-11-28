@@ -3343,3 +3343,29 @@ decode 对照：`1.4 ms/层`（ensure 1.1、route 0.3）。
 
 这不是局部补丁，是**接口变更**（artifact 读取层的契约），已把半成品回退，树恢复到 `3358ff59b`，
 重编后 `RC=0`。下一步按上面的两个虚函数落地即可，风险集中在"派发到 ArtifactExpertReader"这一处。
+### 2026-11-28 ⑮ 异步读接口 + 轮次预读落地：金标准两模式一致，但速率没动（对齐门没开）
+
+落地内容（`NINFER_READ_AHEAD=1` 门控，默认关闭）：
+
+- `ExpertBlobReader` 新增两个虚函数 `begin_entry` / `complete_entry`（默认返回 false/0，未知实现不受影响）；
+- `ArtifactExpertReader` 实现它们：只接受"单 chunk、整图、单文件、`direct_aligned` 通过"这一种形状，
+  否则返回 false 让调用者走原 `read_entry`；用 `inflight_` 记录 state→文件索引，以便在正确的句柄上 join；
+- turn 循环在 `upload_one` 之前对所有 pick 发 `begin_entry`，`upload_one` 的读分支先 `join_prefetch`，
+  字节数不符就回退 `read_entry`；轮末 `drop_prefetches()`。
+
+实测（长 chunk，各 2 次取较好值）：
+
+| | read | copy | prefill |
+|---|---|---|---|
+| 关闭 | 3.903 s | 1.515 s | 49 tok/s |
+| 开启 | 3.881 s | 1.486 s | 49 tok/s |
+
+**金标准在两种模式下都逐位 MATCH**（这条最重要：异步路径没有读错数据）。
+
+**速率没动**，原因基本可以确定是对齐门：`direct_aligned` 要求 `file_offset`、`bytes`、目标地址
+都是 4096 的倍数，而 **expert image_bytes 未必是页的整数倍**，于是绝大多数 entry 的 `begin_entry`
+直接返回 false、退回同步读。`read_calls=536` 两次相同也与此一致。
+
+下一步（很小）：把"尾段不对齐"的情况做成"对齐部分用直读 + 尾巴用缓冲读"，
+或在 `begin_entry` 里按 4096 向上取整读入 staging（staging 槽本身有 stride 余量），
+然后加一个"预读命中/拒绝"计数，确认 begin 真的发出去了，再看 read 是否从 3.9 s 掉到 ≤2.7 s。

@@ -4,6 +4,8 @@
 #include <span>
 #include <vector>
 
+#include "artifact/file_io.h"
+
 namespace ninfer {
 
 // port (sm_89): where one expert image lives in the artifact file set.
@@ -60,7 +62,22 @@ public:
     // an expert once and drops it, so bypassing the cache is right there; a tier that reads the same
     // expert again on the next step wants the opposite, and on this machine the difference is 8.6 ms
     // against 0.2 ms for the same 1.8 MiB. Sources that have no second path keep the plain read.
-    virtual void read_entry_cached(const ExpertFileEntry& entry,
+    // port (sm_89): the asynchronous half of read_entry, so a tier can keep several experts in
+    // flight instead of one - the file tier read at 3.5 GB/s against a 7 GB/s device, one synchronous
+    // read per entry. A source that cannot name the read returns false and the caller keeps
+    // read_entry; `complete_entry` returns the bytes it produced, which the caller checks against the
+    // entry image before trusting them, so a pre-read can only ever save work.
+    virtual bool begin_entry(const ExpertFileEntry& entry, std::span<std::byte> destination,
+                             artifact::DirectReadState& state) const {
+        (void)entry;
+        (void)destination;
+        (void)state;
+        return false;
+    }
+    virtual std::size_t complete_entry(artifact::DirectReadState& state) const {
+        (void)state;
+        return 0;
+    }    virtual void read_entry_cached(const ExpertFileEntry& entry,
                                    std::span<std::byte> destination) const {
         read_entry(entry, destination);
     }

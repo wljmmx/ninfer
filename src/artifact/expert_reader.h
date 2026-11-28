@@ -5,7 +5,7 @@
 #include "core/expert_file.h"
 
 #include <filesystem>
-#include <memory>
+#include <memory>`r`n#include <unordered_map>
 #include <optional>
 #include <span>
 #include <vector>
@@ -75,6 +75,10 @@ public:
     bool read_range(std::uint32_t object_index, std::uint64_t offset,
                     std::span<std::byte> destination) const override;
 
+    // port (sm_89): the async pair behind read_entry; see ExpertBlobReader::begin_entry.
+    bool begin_entry(const ExpertFileEntry& entry, std::span<std::byte> destination,
+                     DirectReadState& state) const override;
+    std::size_t complete_entry(DirectReadState& state) const override;
     [[nodiscard]] const Reader& reader() const noexcept { return reader_; }
 
 private:
@@ -88,7 +92,9 @@ private:
     Reader reader_;
     mutable std::vector<std::unique_ptr<InputFile>> files_;
     // port (sm_89): chosen once from the volume; see expert_read_mode.
-    ReadMode mode_ = ReadMode::Buffered;
+    // Which file each in-flight direct read belongs to, so complete_entry can join it on the handle
+    // that issued it (InputFile::complete_direct_read is a member of that handle).
+    mutable std::unordered_map<const DirectReadState*, std::size_t> inflight_;    ReadMode mode_ = ReadMode::Buffered;
 };
 
 } // namespace ninfer::artifact

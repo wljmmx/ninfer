@@ -36,6 +36,37 @@ ArtifactExpertReader::ArtifactExpertReader(std::filesystem::path path)
     : reader_(std::move(path)), files_(reader_.directory().files.size()),
       mode_(expert_read_mode(reader_.path(), reader_.file_bytes())) {}
 
+bool ArtifactExpertReader::begin_entry(const ExpertFileEntry& entry,
+                                       std::span<std::byte> destination,
+                                       DirectReadState& state) const {
+    // Only the shape the tier actually meets is pre-read: one chunk, whole image, one file, aligned
+    // on both sides. Anything else keeps the synchronous path, which is what makes this safe to add
+    // beside read_entry rather than in place of it.
+    if (entry.chunks.size() != 1) { return false; }
+    const auto& chunk = entry.chunks.front();
+    if (chunk.image_offset != 0 || chunk.bytes != entry.image_bytes ||
+        destination.size() < entry.image_bytes) {
+        return false;
+    }
+    const auto segments = resolve(chunk.file_index, chunk.file_offset, chunk.bytes);
+    if (segments.size() != 1) { return false; }
+    const auto& segment = segments.front();
+    auto target = destination.subspan(static_cast<std::size_t>(segment.destination_offset),
+                                      static_cast<std::size_t>(segment.bytes));
+    if (!direct_aligned(mode_, segment.file_offset, target.size(), target.data())) { return false; }
+    auto& input = file(segment.file_index);
+    input.begin_direct_read(segment.file_offset, target, state);
+    inflight_[&state] = segment.file_index;
+    return true;
+}
+
+std::size_t ArtifactExpertReader::complete_entry(DirectReadState& state) const {
+    const auto it = inflight_.find(&state);
+    if (it == inflight_.end()) { return 0; }
+    const auto index = it->second;
+    inflight_.erase(it);
+    return file(index).complete_direct_read(state);
+}
 InputFile& ArtifactExpertReader::file(std::size_t file_index) const {
     if (file_index >= files_.size()) {
         throw std::invalid_argument("expert read names an absent artifact file");

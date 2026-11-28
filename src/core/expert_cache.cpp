@@ -1339,6 +1339,54 @@ std::vector<std::uint64_t> bank_generation;
                      static_cast<unsigned long long>(file.image_bytes));
     }
 
+    // port (sm_89): one artifact read in flight, issued before the turn's upload loop reaches its key.
+    // The tier read one expert, waited, copied, then moved on - a queue depth of one, measured at
+    // 3.5 GB/s against a 7 GB/s device. begin_entry is the reader's async half; a pre-read is used only
+    // when its byte count comes back exactly, so it can only ever save work.
+    struct ReadAhead {
+        int bank          = -1;
+        int expert        = -1;
+        std::byte* dest   = nullptr;
+        std::size_t bytes = 0;
+        std::unique_ptr<artifact::DirectReadState> state;
+    };
+    std::vector<ReadAhead> pending_reads;
+
+    const ExpertFileEntry* find_file(int bank, int expert) const {
+        if (file_reader == nullptr || bank < 0 || bank >= static_cast<int>(files.size())) {
+            return nullptr;
+        }
+        const auto& bank_files = files[static_cast<std::size_t>(bank)];
+        if (expert < 0 || expert >= static_cast<int>(bank_files.experts.size())) { return nullptr; }
+        const auto& candidate = bank_files.experts[static_cast<std::size_t>(expert)];
+        return candidate.image_bytes ? &candidate : nullptr;
+    }
+
+    bool prefetch_read(ExpertCacheKey key, std::byte* dest, std::size_t bytes) {
+        const auto* file = find_file(key.bank, key.expert);
+        if (file == nullptr || file->image_bytes != bytes) { return false; }
+        auto state = std::make_unique<artifact::DirectReadState>();
+        if (!file_reader->begin_entry(*file, {dest, bytes}, *state)) { return false; }
+        pending_reads.push_back({static_cast<int>(key.bank), static_cast<int>(key.expert), dest,
+                                  bytes, std::move(state)});
+        return true;
+    }
+
+    bool join_prefetch(ExpertCacheKey key, std::byte* dest, std::size_t bytes) {
+        for (std::size_t i = 0; i < pending_reads.size(); ++i) {
+            auto& pending = pending_reads[i];
+            if (pending.bank != key.bank || pending.expert != key.expert ||
+                pending.dest != dest || pending.bytes != bytes) {
+                continue;
+            }
+            const auto got = file_reader->complete_entry(*pending.state);
+            pending_reads.erase(pending_reads.begin() + static_cast<std::ptrdiff_t>(i));
+            return got == bytes;
+        }
+        return false;
+    }
+
+    void drop_prefetches() { pending_reads.clear(); }
     void upload_one(ExpertCacheKey key, cudaStream_t stream, bool settle = true,
                     std::size_t staging_slot = 0, std::vector<UploadOp>* batch = nullptr,
                     const std::byte* cover_base = nullptr, std::uint64_t cover_lo = 0,
@@ -1566,8 +1614,10 @@ std::vector<std::uint64_t> bank_generation;
                 }
                 {
                     const auto read_begin = std::chrono::steady_clock::now();
-                    file_reader->read_entry(
-                        *file, {host_base, static_cast<std::size_t>(file->image_bytes)});
+                    if (!join_prefetch(key, host_base, static_cast<std::size_t>(file->image_bytes))) {
+                        file_reader->read_entry(
+                            *file, {host_base, static_cast<std::size_t>(file->image_bytes)});
+                    }
                     stat_read_us += std::chrono::duration<double, std::micro>(
                                         std::chrono::steady_clock::now() - read_begin)
                                         .count();
@@ -1790,6 +1840,19 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
         // port (sm_89): the turn's host copies are recorded and then run together, because the
         // collect leg measured 2.1-2.6 ms of one-core memcpy against 0.08 ms of submission.
         impl_->deferred_copies.clear();
+        // port (sm_89): issue the turn's artifact reads first so several are in flight (NINFER_READ_AHEAD=1).
+        static const bool read_ahead = std::getenv("NINFER_READ_AHEAD") != nullptr;
+        if (read_ahead && cover_base == nullptr && impl_->staging != nullptr) {
+            for (std::size_t i = 0; i < picked; ++i) {
+                if (impl_->staging->size() < (pick_staging[i] + 1) * impl_->max_entry_bytes) { break; }
+                auto* slot_base = static_cast<std::byte*>(impl_->staging->data()) +
+                                  pick_staging[i] * impl_->max_entry_bytes;
+                const auto* candidate = impl_->find_file(pick_bank[i], pick_expert[i]);
+                if (candidate == nullptr) { continue; }
+                (void)impl_->prefetch_read({pick_bank[i], pick_expert[i]}, slot_base,
+                                           static_cast<std::size_t>(candidate->image_bytes));
+            }
+        }
         for (std::size_t i = 0; i < picked; ++i) {
             impl_->upload_one({pick_bank[i], pick_expert[i]}, stream, false, pick_staging[i], &batch,
                               cover_base, cover_lo, cover_end, &impl_->deferred_copies);
@@ -1797,6 +1860,7 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
             staged_bytes += impl_->banks[pick_bank[i]].payload_bytes;
             ++staged;
         }
+        impl_->drop_prefetches();
         if (!impl_->deferred_copies.empty()) {
             CopyPool::instance().run(impl_->deferred_copies);
             impl_->deferred_copies.clear();
