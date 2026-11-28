@@ -4285,3 +4285,43 @@ staging slab 只有一块、`staging_offset` 在同步后归零，于是"第 N �
 判据：`[split] upload` 的 `wait` 从 0.21–0.54 → 接近 0（真搬字节时只剩 DMA 本身）；
 `[wait] rounds` 回到 1.0。风险点在 slab 寿命与 `deferred_copies`/`CopyPool` 的读者，必须一次改对。
 
+
+### 2026-11-28 52. staging 环落地：slab 事件同步 0.2–0.5 ms → 1–2 µs，层间硬串行链断开
+
+51. 里定下形态，这轮做掉：`Impl::staging` 本来就是 `max_entry_bytes × kStagingRing(32)`（够切两块），
+问题只在"一块 slab + 一个 turn 事件"。改成**两块 packed slab 交替**：
+
+- 构造：`staging = 2 × kUploadBatch × align64k(max_entry_bytes)`（= 32 × align ≥ 旧尺寸，不会缩）。
+- `staging_slab_bytes = kUploadBatch × align64k(max_entry)`，`staging_turn` 每轮 +1，
+  `slab = staging_turn % 2`，本轮所有 `pick_staging[i] = slab_base + staging_offset`，
+  每块内偏移从 0 累计，一块的容量恰好是本轮最多能预留的量 ⇒ 不可能越界。
+- 进块前同步**本块自己**的事件（即两轮前那次，早已落地），提交后 `cudaEventRecord` 到本块。
+  数据路径不变：读目的地的 kernel 仍排在同一个 stream 上的拷贝之后。
+
+实测（RTX 4090 / 15000 MiB / 9000 MiB，24 token greedy）：
+
+| 量 | 单块（改前） | 两块环（改后） |
+|---|---|---|
+| `[slab] sync`（新探针，`NINFER_UPLOAD_TIMING`） | — | **1–2 µs/call**（armed=1 与 0 都一样） |
+| `[split] upload wait` | 0.21–0.54 ms/层 | 0.27–0.38（**不再是事件等待**） |
+| decode（3 次） | 15.7 / 14.1 / 15.7 | **16.0 / 16.2 / 16.3** |
+| model elapsed | 6.6–6.8 s | **6.1–6.2 s** |
+| 金标准 | MATCH | **MATCH** |
+| 单元测试 3 个 | rc=0 | rc=0 |
+
+判读：事件同步已经彻底离开关键路径（1–2 µs），`wait` 剩下的 0.27–0.38 ms 是**真正在搬**的
+1.7–3.0 MiB/层 的 DMA 提交与落地（`[wait] rounds=1.6–1.8 staged=3.0–5.0 bytes=1.69–2.98MiB`），
+即小批量 7–10 GB/s —— 与"大批量 24.4 GB/s"的差距是提交次数/周转，不是带宽。
+`NINFER_STAGING_SYNC=1` 仍可回到整 stream 同步做对照。
+
+**会话 decode 轨迹：9.6–12.4 → 16.0–16.3 tok/s；model elapsed 7.1 s → 6.2 s。**
+
+### 下一处（按证据排序）
+
+1. **上传的提交次数**：`staged=3.0–5.0` 个 entry/层、`bytes=1.7–3.0 MiB/层`，却付 0.27–0.38 ms。
+   2 MiB 在 25 GB/s 是 0.08 ms ⇒ 3–4 倍是提交/周转。方向是让一次 turn 覆盖更多 entry（提高
+   `kUploadBatch` 或按 bank 合并），以及确认 span 合并后的 slice 数（`stat_submits`）。
+2. **`rounds=1.6–1.8`**：一半的层要两轮才 `required_published`，而 `staged` 远小于一轮容量
+   （kUploadBatch=16）。第二轮在等什么，值得单独量一次。
+3. 层的 `[ffn]` 已到 0.5–0.6 ms/层；再往下就是驻留率（33–40%）与 GPU 侧 4.7 ms 的老账。
+
