@@ -3649,3 +3649,32 @@ const bool batch_submit = [&] {
 | 3 | 同 bank 跨层同 index 预取合并 | 预取器 | 小（目标不连续，只能省延迟不能省 op） | 高 |
 
 **1 与 2 可叠加**：2 减少提交次数，1 减少 op 数量；3 只有在 1 完成后才可能有边际收益。
+### 2026-11-28 ㉘ 方案 ① 的落地方案（源侧必须先紧凑，否则合并永远不成立）
+
+**为什么现在合并不了**：合并成一次 `cudaMemcpyAsync` 要求**源与目标都连续**。
+
+- 目标（池）：同 bank 相邻专家的槽位 `slot * stride` 连续 ✔；
+- 源（staging 环）：固定 1 MiB 槽，而 expert 镜像平均 0.62 MB ⇒ 每槽后有 ~0.38 MB 空洞 ✘。
+
+⇒ 只做"入队时合并"没有用，**必须先把 staging 改成按本轮紧凑 pack**。
+
+改动点（三处，都在 `expert_cache.cpp`）：
+
+1. **staging 槽位基址**（`host_base = staging->data() + staging_slot * max_entry_bytes`）：
+   改为按本轮累计字节推进的 `staging_cursor_bytes`，并保证 64 KiB 对齐（DMA 要求）；
+2. **`staging_event[]` / 槽复用**：现在按 `kStagingRing` 个固定槽等待，改成按"整轮 slab"记录一个事件
+   （一轮一次 drain，事件粒度从槽变成轮，正好与 ② 的批量提交同粒度）；
+3. **合并逻辑**（`batch` 入队后、提交前）：贪心扫描相邻 op，
+   当 `dst[i] + bytes[i] == dst[i+1]` 且 `src[i] + bytes[i] == src[i+1]` 时合并成一个。
+
+验收（每步都看 `[upload] ops`）：
+
+| 阶段 | 判据 |
+|---|---|
+| 1 完成（紧凑 staging） | `mb` 不变、`ops` 不变，decode 不劣化（金标准 MATCH） |
+| 2 完成（合并） | `ops` **5.9 → 1–2** |
+| 3 完成（端到端） | `ensure` **1.3 → ≤0.8 ms/层**；decode **11.0 → ≥15 tok/s**；金标准 MATCH |
+
+风险点：staging 生命周期与 `staging_event` 语义（当前"槽在 kStagingRing 轮后才复用"）。
+改成整轮 slab 后，必须保证 **slab 在副本完成前不被下一轮覆盖**——这正是 ② 的 drain 已经保证的
+（一轮提交后等 drain），所以两者天然同粒度。
