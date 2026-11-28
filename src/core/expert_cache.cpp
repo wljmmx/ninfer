@@ -1939,9 +1939,16 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
         // 0.154/0.151/0.151 - the batch API costs 4-5% for copies this small. The criterion is
         // "ops per layer <= 3", and 2.8 already meets it; the batch is therefore opt-in for the
         // case where the slice count grows, not the default.
-        static const bool batch_submit = [] {
+        // port (sm_89): the form is a decision about THIS turn's shape, not a build default, because
+        // expert images differ per model: a 35B artifact packed 2.8 ops a turn measured the batch API
+        // 4-5% worse, while this one carries 5.9 ops of 0.65 MB and measures 1.3-1.7 ms of ensure with
+        // the batch against 2.0-2.8 per-op. The rule is the op count the turn actually has, so a model
+        // with few large experts keeps the per-op form and a model with many small ones takes the
+        // batch. NINFER_UPLOAD_SINGLE_SUBMIT=0/1 overrides either way for an A/B.
+        const bool batch_submit = [&] {
             const char* value = std::getenv("NINFER_UPLOAD_SINGLE_SUBMIT");
-            return value != nullptr && value[0] != '0';
+            if (value != nullptr) { return value[0] != '0'; }
+            return batch.size() >= 4;
         }();
         if (stream != nullptr && batch.size() > 1 && batch_submit) {
             auto& destinations = impl_->upload_destinations;

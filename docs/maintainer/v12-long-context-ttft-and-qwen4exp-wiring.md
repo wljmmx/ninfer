@@ -3620,3 +3620,32 @@ decode speed 9.3 tok/s   (= 107 ms/token)
 
 剩下未排除的两条，必须靠一个 pinned H2D 微基准（1/4/16 MB 三档）分开：
 ① WDDM 下 pinned H2D 的真实天花板；② 每次 1 MB 的拷贝太小 + `copy_seconds` 里混入提交/drain。
+### 2026-11-28 ㉗ 上传提交形态改为**按本轮形状决策**；`cudaMemcpyBatchAsync` 在当前工件上是赚的
+
+旧注释的结论（"batch API 贵 4-5%"）是 **2.8 ops/层** 的形状下测的；本工件每轮 **5.9 ops、3.87 MB**（每 op 0.65 MB），重测：
+
+| 形态 | ensure / 层 | decode |
+|---|---|---|
+| 逐 op（`SINGLE_SUBMIT=0`） | 2.0–2.8 ms | 9.5 tok/s |
+| 批量（`SINGLE_SUBMIT=1`） | **1.3–1.7 ms** | **11.5 tok/s** |
+
+⇒ 在当前形状下批量提交快 **21%**。但**不写死默认**（不同 MoE 模型专家大小不同），改为按形状决策：
+
+```cpp
+const bool batch_submit = [&] {
+    if (const char* v = std::getenv("NINFER_UPLOAD_SINGLE_SUBMIT")) return v[0] != '0';
+    return batch.size() >= 4;    // 少而大的专家走逐 op，多而小的走批量
+}();
+```
+
+实测（默认路径）：decode **11.0–11.1 tok/s**（对逐 op 的 9.5 提升 16%），金标准逐位 MATCH。
+
+三条合并方案的叠加评估（待做，按预期收益排序）：
+
+| # | 方案 | 改动 | 预期（本工件） | 风险 |
+|---|---|---|---|---|
+| 1 | 目标地址连续的相邻 op 合成 1 次拷贝 | 入队时合并 | `ops` 5.9 → 1–2，`ensure` 1.3 → ≤0.8 | 中（需证明池内槽位在同 bank 内连续） |
+| 2 | `cudaMemcpyBatchAsync`（已启用，按形状） | 无 | 已计入上述 21% | 低（已完成） |
+| 3 | 同 bank 跨层同 index 预取合并 | 预取器 | 小（目标不连续，只能省延迟不能省 op） | 高 |
+
+**1 与 2 可叠加**：2 减少提交次数，1 减少 op 数量；3 只有在 1 完成后才可能有边际收益。
