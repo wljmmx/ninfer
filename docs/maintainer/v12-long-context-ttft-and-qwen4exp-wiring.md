@@ -4694,3 +4694,46 @@ route 的那次同步就是为它服务的。而在同一 stream 上，ids 的 D
 
 **当前**：稳态快窗口 0.49–0.65 ms/层（19.8 ms/token 的层内贡献），decode median 28.0 @400 token。
 
+
+### 2026-11-28 62. CPU 半的真实速率：33 GFLOPS / 297.7 µs，不是 778；且它现在一开就崩（规划漏账）
+
+**先纠正我自己**：之前拿 "778 GFLOPS → 50 µs/专家" 与 GPU 的 39 µs 对比，那个 778 是
+`kCpuGflopsCalibrated`（`cpu_path_policy.h:639`）——**标定常数**。运行时本该由
+`note_cpu_half()` 用真实层覆盖（`cpu_gflops = flops_per_expert / compute_us_per_expert`），
+而 `[cpu-path]` 打的是 `rate.cpu_gflops > 0 ? rate : kCpuGflopsCalibrated`：
+**打出 778 就说明它从未被实测过**，因为 CPU 半一次都没跑完过一层。
+
+代码里记着的实测值（`ffn.cpp:1291-1292`）是：
+
+> measured **297.7 µs per expert at four lanes (33 GFLOPS)** against **126 µs for the upload it
+> would replace**
+
+⇒ 真实比例是 **CPU 297.7 µs vs 上传 126 µs，CPU 贵 2.4 倍**（4 lane 小团队，解码宽度）。
+我引用的 "39 µs vs 50 µs" 两边都不可靠：39 µs 是 `CopyPool` 的实测但量级随行质量浮动，
+50 µs 来自那个标定常数。
+
+**但更重要的是：这条腿现在打不开。** `NINFER_CPU_PATH_POLICY=on` 实测：
+
+```
+[cpu-path] layer=181 routes=10 cpu=1 (10%) held=0/10 | est copy=196us cpu=178us cap=250us
+           why=re-probe | link=23.8GB/s span=9857.6us compute=9790.9us per exp (55 GFLOPS)
+NInfer worker failed: text/layers/36 verify columns=1: bad allocation
+rc=1
+```
+
+`NINFER_ALLOC_DEBUG=1` 给出根因：
+
+```
+[alloc] workspace wants 23296 bytes at offset 0, arena holds 2560
+[alloc] layer 39 verify failed at columns=1: arena peak 8444992 of 158297600
+```
+
+不是显存不够（峰值 8.4 MB / 158 MB），是**某个子 arena 只规划了 2560 字节而 CPU 腿要 23296**：
+`split_moe_workspace_bytes()`（`ffn.cpp:1217-1253`）只按 `MoeEpilogue::AddResidual` + 四种
+`ExpertSubsetKind` 规划，CPU 腿额外要的形状没有被算进账。⇒ 那 `span=9857.6us / 55 GFLOPS`
+是**失败前的退化观测，不能当速率用**。
+
+**结论（回答"要不要重测"）**：要重测，而且重测对象是 **297.7 µs / 33 GFLOPS**（不是 778）。
+前置条件是先补上这份规划账，否则它连一层都跑不完。按用户指示，顺序是：预测管线 → 补账 →
+重测 CPU 速率 → 再决定是否让 CPU 半接一半路由。
+
