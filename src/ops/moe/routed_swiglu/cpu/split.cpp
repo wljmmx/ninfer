@@ -1365,13 +1365,21 @@ void run(void* arguments, const CpuWorkerContext& worker) noexcept {
 
 } // namespace
 
-std::size_t split_capacity(std::int32_t intermediate, std::int32_t tokens) {
-    if (intermediate <= 0 || tokens <= 0) {
+std::size_t split_capacity(std::int32_t hidden, std::int32_t intermediate, std::int32_t tokens) {
+    if (hidden <= 0 || intermediate <= 0 || tokens <= 0) {
         throw std::invalid_argument("routed_swiglu CPU: invalid split shape");
     }
-    const auto bytes = static_cast<std::size_t>(intermediate) * static_cast<std::size_t>(tokens) *
-                       sizeof(float);
-    return (bytes + kAlignment - 1) / kAlignment * kAlignment;
+    // Two [H,T] FP32 planes (the down projection's accumulator and the term it folds in) plus the
+    // [I,T] activation. The first form of this function returned the activation alone, which is 9x
+    // short at this artifact's shape (H 2560, I 640, T 1: 2560 bytes against a 23296-byte request).
+    const auto floats = static_cast<std::size_t>(2) * static_cast<std::size_t>(hidden) +
+                        static_cast<std::size_t>(intermediate);
+    const auto bytes = floats * static_cast<std::size_t>(tokens) * sizeof(float);
+    const auto aligned = (bytes + kAlignment - 1) / kAlignment * kAlignment;
+    // One further alignment unit: the caller hands this to the arena, whose cursor then aligns its
+    // own first allocation up to kAlignment, so a capacity that is exactly the payload reads as one
+    // unit short (23040 against a 23296 request at this shape).
+    return aligned + kAlignment;
 }
 
 void split_launch(const Tensor& x, const CpuSwiGLUExperts& experts, const ExpertRoutes& routes,

@@ -183,7 +183,7 @@ std::size_t split_routed_swiglu_workspace_capacity_bytes(const RoutedSwiGLUProfi
     if (profile.ffn.hidden <= 0 || profile.ffn.intermediate <= 0) {
         throw std::invalid_argument("routed_swiglu CPU: empty split profile");
     }
-    return impl::split_capacity(profile.ffn.intermediate, last);
+    return impl::split_capacity(profile.ffn.hidden, profile.ffn.intermediate, last);
 }
 
 void routed_swiglu(const Tensor& x, const RoutedSwiGLUProfile& profile,
@@ -198,8 +198,24 @@ void routed_swiglu(const Tensor& x, const RoutedSwiGLUProfile& profile,
     const auto capacity =
         subset.kind == ExpertSubsetKind::None
             ? std::size_t{0}
-            : split_form ? impl::split_capacity(profile.ffn.intermediate, tokens)
+            : split_form ? impl::split_capacity(profile.ffn.hidden, profile.ffn.intermediate, tokens)
                          : impl::shape_dispatch(profile).capacity(tokens);
+    // port (sm_89): the split half's scratch is the one number in this op that has been wrong for a
+    // while - arming the CPU path fails with `workspace wants 23296 bytes ... arena holds 2560`, i.e.
+    // the capacity says one activation plane and something inside asks for more. The shape that
+    // produced the number is printed once so the formula can be corrected from a reading rather than
+    // from arithmetic: `NINFER_CPU_ARENA_DEBUG=1`.
+    if (std::getenv("NINFER_CPU_ARENA_DEBUG") != nullptr) {
+        static bool announced = false;
+        if (!announced) {
+            announced = true;
+            std::fprintf(stderr,
+                         "[cpu-arena] hidden=%d intermediate=%d tokens=%d top_k=%d capacity=%zu\n",
+                         profile.ffn.hidden, profile.ffn.intermediate, tokens, profile.top_k,
+                         capacity);
+            std::fflush(stderr);
+        }
+    }
     // port (sm_89): NINFER_CPU_TIMING separates the per-call setup (operand validation, route
     // bookkeeping, the scratch cursor) from the kernels. At a split layer's granularity the setup is
     // paid once per layer per token, so it competes with the arithmetic.
@@ -367,3 +383,4 @@ void routed_swiglu(const Tensor& x, const RoutedSwiGLUProfile& profile,
 }
 
 } // namespace ninfer::ops
+

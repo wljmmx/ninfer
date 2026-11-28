@@ -19,7 +19,13 @@ namespace ninfer::ops::detail::moe_routed_cpu {
 //
 // It is the fallback leg: a route the Device pool and the pinned tier both cannot hold is computed
 // here, in FP32, and folded into the same residual the Device half writes.
-[[nodiscard]] std::size_t split_capacity(std::int32_t intermediate, std::int32_t tokens);
+// port (sm_89): `hidden` is part of the capacity because the down projection accumulates into a
+// full [H,T] plane: the scratch is two of those plus the [I,T] activation, not the activation alone.
+// Sizing it from `intermediate` alone is what made the armed CPU path die with
+// `workspace wants 23296 bytes ... arena holds 2560` on the first layer that handed it a route
+// (hidden 2560, intermediate 640, tokens 1: (2*2560 + 640) * 4 rounded to 256 is exactly 23296).
+[[nodiscard]] std::size_t split_capacity(std::int32_t hidden, std::int32_t intermediate,
+                                         std::int32_t tokens);
 
 void split_launch(const Tensor& x, const CpuSwiGLUExperts& experts, const ExpertRoutes& routes,
                   ExpertSubset subset, Tensor& destination, MemoryArena& scratch,
