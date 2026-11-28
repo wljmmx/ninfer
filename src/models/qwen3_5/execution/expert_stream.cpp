@@ -3997,7 +3997,20 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                 bank_env != nullptr && *bank_env != '\0'
                     ? static_cast<std::uint32_t>(std::strtoul(bank_env, nullptr, 10))
                     : 0U;
-            if (static_cast<std::uint32_t>(split_[0].bank) == bank_gate) {
+            // A bank is not a layer: the gate bank's id is the same on every layer, so FORCE_BANK can
+            // never aim at one layer's format. NINFER_CPU_FORCE_LAYER can - and the artifact's gate/up
+            // format changes with the layer (iq2_xs on ten, iq3_s on thirteen, iq2_s on ten, iq2_xxs on
+            // nine, iq3_xxs on six), so a single bank's rows exercise exactly one of the five A8
+            // kernels end to end. That switch is what turns "unit-checked" into "the golden sequence
+            // still comes out".
+            const char* layer_env  = std::getenv("NINFER_CPU_FORCE_LAYER");
+            const bool by_layer    = layer_env != nullptr && *layer_env != '\0';
+            const auto want_layer =
+                by_layer ? static_cast<std::uint64_t>(std::strtoull(layer_env, nullptr, 10)) : 0ull;
+            const bool fires =
+                by_layer ? (policy_controller().layers == want_layer)
+                         : (static_cast<std::uint32_t>(split_[0].bank) == bank_gate);
+            if (fires) {
                 std::size_t taken = 0;
                 for (const auto expert : distinct) {
                     if (taken >= wanted_routes) { break; }

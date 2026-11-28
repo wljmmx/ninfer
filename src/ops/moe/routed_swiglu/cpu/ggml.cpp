@@ -713,6 +713,32 @@ inline void quantise_q8_0(const float* x, int n, float* scale, std::int8_t* qs) 
     }
 }
 
+// The bf16 reference: the same decoded row against the activation the Device half actually uses (BF16
+// widened to float), in double. Two different questions live here and only one of them is a budget:
+// the distance from THIS number is what int8 activations cost, while the distance from `a8_oracle_at`
+// is what the kernel costs. A format whose kernel error is 1e-8 but whose int8 cost is 1e-1 is not a
+// kernel bug - it is a format that cannot carry a 127-level activation.
+inline double a8_f32_oracle_at(const std::uint8_t* base, QType format, int columns, const float* y,
+                               double* magnitude = nullptr) {
+    const auto geometry = core::ggml_block_geometry(format);
+    const auto block    = static_cast<int>(geometry.block);
+    const auto stride   = static_cast<std::uint64_t>(geometry.type_bytes);
+    const auto decode   = decoder(format);
+    alignas(32) float decoded[256];
+    double acc = 0.0, norm = 0.0;
+    for (int b = 0; b * block < columns; ++b) {
+        decode(base + static_cast<std::uint64_t>(b) * stride,
+               std::span<float>(decoded, static_cast<std::size_t>(block)));
+        for (int i = 0; i < block; ++i) {
+            const double term = static_cast<double>(decoded[i]) * static_cast<double>(y[b * block + i]);
+            acc += term;
+            norm += std::fabs(term);
+        }
+    }
+    if (magnitude != nullptr) { *magnitude = norm; }
+    return acc;
+}
+
 // The other five formats against the same decoder oracle: IQ3_XXS, IQ3_S and IQ2_S on the gate/up side
 // (one scale per 32 values, or a pair of 16-value scales for IQ2_S), and IQ4_NL/Q2_0 on the down side
 // (block_q8_0 activations, one scale per 32). Random bytes are legal blocks in all five, so this walks
@@ -761,7 +787,7 @@ inline void a8_format_check() {
         for (auto& byte : rows) { byte = static_cast<std::uint8_t>(next() >> 24); }
         const float* scale    = item.down ? scale32.data() : scale256.data();
         const std::int8_t* q8 = item.down ? act32.data() : act256.data();
-        double worst = 0.0, norm_max = 0.0, scale_max = 0.0;
+        double worst = 0.0, norm_max = 0.0, scale_max = 0.0, int8_cost = 0.0;
         for (int r = 0; r < kRows; ++r) {
             const std::uint8_t* row = rows.data() + static_cast<std::size_t>(r) * stride;
             const float value =
@@ -770,14 +796,18 @@ inline void a8_format_check() {
             double norm         = 0.0;
             const double oracle = a8_oracle_at(row, item.format, item.columns, scale, q8, &norm,
                                                item.down ? 32 : 256);
+            double bnorm       = 0.0;
+            const double bf16  = a8_f32_oracle_at(row, item.format, item.columns, xf.data(), &bnorm);
             worst     = std::max(worst, std::fabs(static_cast<double>(value) - oracle) / std::max(norm, 1e-30));
+            int8_cost = std::max(int8_cost, std::fabs(static_cast<double>(value) - bf16) / std::max(bnorm, 1e-30));
             norm_max  = std::max(norm_max, norm);
             scale_max = std::max(scale_max, std::fabs(static_cast<double>(value)));
         }
         std::fprintf(stderr,
-                     "[a8-check] synthetic format=%s cols=%d rows=%d | err vs decode+scalar "
-                     "/ sum|terms| = %.3e | max|value|=%.6g sum|terms| up to %.6g\n",
-                     item.name, item.columns, kRows, worst, scale_max, norm_max);
+                     "[a8-check] synthetic format=%s cols=%d rows=%d | kernel vs int8 oracle "
+                     "= %.3e | int8 cost vs bf16 the same row = %.3e | max|value|=%.6g "
+                     "sum|terms| up to %.6g\n",
+                     item.name, item.columns, kRows, worst, int8_cost, scale_max, norm_max);
         std::fflush(stderr);
         if (!(worst < 1e-5)) {
             throw std::runtime_error(std::string("routed_swiglu CPU: the A8 kernel disagrees with the "
@@ -1015,16 +1045,24 @@ struct GgmlLayer {
                     // says the real tier's rows take the same path - and for the two IQ2 formats, whose
                     // 128-bit kernel is still here, that the production 256-bit one is bit for bit its
                     // equal.
-                    static bool checked = false;
-                    if (!checked) {
-                        checked         = true;
+                    // Per format PAIR, not per process: the artifact's gate format changes with the
+                    // layer, and a once-only check would have said "checked" after layer zero's rows
+                    // while four formats went unexercised. The synthetic run above covers the layouts;
+                    // this one says each pair the tier actually holds still computes against its own
+                    // decoder.
+                    static std::vector<std::pair<int, int>> checked_pairs;
+                    const std::pair<int, int> pair{int(gate.layout.format), int(down.layout.format)};
+                    const bool already =
+                        std::find(checked_pairs.begin(), checked_pairs.end(), pair) != checked_pairs.end();
+                    if (!already) {
+                        checked_pairs.push_back(pair);
                         const auto fmt  = gate.layout.format;
                         const bool iq2  = fmt == QType::GGML_IQ2_XXS || fmt == QType::GGML_IQ2_XS;
                         const auto plane = gate.plane(ExpertPlaneKind::Codes, std::uint32_t(expert));
                         int differing    = 0;
                         float worst      = 0.0f;
                         float scale      = 0.0f;
-                        double a8_error  = 0.0, oracle_norm = 0.0;
+                        double a8_error  = 0.0, oracle_norm = 0.0, int8_cost = 0.0;
                         for (int i = 0; i < Intermediate; ++i) {
                             const auto* row_base = static_cast<const std::uint8_t*>(plane.data) +
                                                    std::size_t(i) * gate_row_bytes;
@@ -1048,14 +1086,29 @@ struct GgmlLayer {
                                 a8_error = std::max(
                                     a8_error, std::fabs(double(kernel) - oracle) / std::max(norm, 1e-30));
                                 oracle_norm = std::max(oracle_norm, norm);
+                                // The same row against the bf16 activation this token carries: what
+                                // the int8 activation costs on real data, as opposed to what the
+                                // kernel costs.
+                                std::vector<float> widened(static_cast<std::size_t>(Hidden));
+                                for (int k = 0; k < Hidden; ++k) {
+                                    widened[std::size_t(k)] = __bfloat162float(
+                                        *reinterpret_cast<const __nv_bfloat16*>(&x[k]));
+                                }
+                                double bnorm       = 0.0;
+                                const double bf16  = a8_f32_oracle_at(row_base, fmt, Hidden,
+                                                                      widened.data(), &bnorm);
+                                int8_cost = std::max(
+                                    int8_cost, std::fabs(double(kernel) - bf16) / std::max(bnorm, 1e-30));
                             }
                         }
                         std::fprintf(stderr,
                                      "[a8-check] artifact expert=%d gate=%d down=%d rows=%d "
                                      "narrow-vs-kernel bit_diff=%d max|diff|=%.9g max|value|=%.9g "
-                                     "err/sum|terms|=%.3e (sampled, sum|terms| up to %.6g)\n",
+                                     "kernel-vs-int8=%.3e int8-cost-vs-bf16=%.3e "
+                                     "(sampled, sum|terms| up to %.6g)\n",
                                      expert, int(fmt), int(down.layout.format), Intermediate,
-                                     differing, double(worst), double(scale), a8_error, oracle_norm);
+                                     differing, double(worst), double(scale), a8_error, int8_cost,
+                                     oracle_norm);
                         std::fflush(stderr);
                     }
                 }
