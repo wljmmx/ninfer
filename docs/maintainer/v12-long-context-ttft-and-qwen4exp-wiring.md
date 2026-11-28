@@ -5216,3 +5216,55 @@ decode 18.6；CPU 路径默认关闭。
 
 **状态**：默认配置 MATCH、decode 18.9、单测 rc=0；A8(gate/up) 1406 µs 可用，A8(down) 关闭。
 
+
+### 2026-11-28 75. 权威核实：每层专家的真实量化（读容器 JSON 目录，不再反推）
+
+`.ninfer` 的头是 32 字节（magic `NINFER\0\3` + u64 JSON 长度 + 16 字节 id），紧跟 **431,618 字节
+的 JSON 目录**（`objects[]` 带 `id/kind/shape/format/layout/bytes`，共 1162 项）。解出来即得
+"名字 → 编码"表（已存 `.temp\kv\ninfer_dir.json`）。**这是唯一可信的来源**；此前用 entry 尺寸反推
+和"名字邻近匹配"都不可靠。
+
+**专家矩阵（每层可不同，`gate` 与 `up` 永远同型）**
+
+| gate/up 编码 | 层数 | 每层字节 |
+|---|---|---|
+| **ggml_iq3_s** | **13/48** | 4,469 MB |
+| ggml_iq2_s | 10/48 | 2,562 MB |
+| ggml_iq2_xs | 10/48 | 2,312 MB |
+| ggml_iq2_xxs | 9/48 | 1,856 MB |
+| ggml_iq3_xxs | 6/48 | 1,838 MB |
+
+| down 编码 | 层数 | 总字节 |
+|---|---|---|
+| **ggml_q2_0** | **30/48** | 6,750 MB |
+| ggml_iq4_nl | 18/48 | 8,100 MB |
+
+例：`blk.0` = gate/up **iq2_xs** + down **iq4_nl**；`blk.1` = iq2_xxs + **q2_0**；
+`blk.12` = iq2_s + **q2_0**；`blk.18` = **iq3_s** + q2_0。
+
+**其它大件（>50 MB）**
+
+| 对象 | 编码 | 大小 |
+|---|---|---|
+| **per_layer_token_embd**（PLE 表，320M 行×160） | **ggml_iq4_nl** | **27,466 MB** |
+| output.weight | q5_g64_fp16 | 398 MB |
+| token_embd.weight | ggml_iq3_s | 261 MB |
+| dflash2.selector_{predecessor,successor} | bf16 | 121 MB ×2 |
+| blk.1.ple_embedding | bf16 | 62.5 MB |
+
+⇒ 工件 32 GB 里**最大的一块是 PLE 表的 26.8 GB IQ4_NL**，其次才是专家矩阵（gate/up 13.0 GB + down 14.9 GB）。
+
+**由此更正优先级（按层数=工作量）**
+
+| 现状 | 覆盖 |
+|---|---|
+| 已做 A8：IQ2_XS + IQ2_XXS（gate/up） | 19/48 = **40%** 的 gate/up |
+| 已做（但损精度、已关）：IQ4_NL（down） | 18/48 = 37.5% |
+| **未做且最大**：**Q2_0（down，30/48）**、**IQ3_S（gate/up，13/48）** | — |
+
+⇒ 正确的移植顺序：**① Q2_0（down，30/48，且是最简单的格式：64 值/块、2 位码）**
+**② IQ3_S（gate/up，13/48，Strata `Fmt32<21>`）③ IQ2_S（10/48，`Fmt32<22>`）④ IQ3_XXS（6/48）**。
+我 71./73. 把 IQ4_NL 排在前面是错的——它只占 37.5%，而 Q2_0 占 62.5%。
+
+**状态**：默认配置 MATCH、decode 18.9、单测 rc=0；A8 gate/up(1406 µs) 可用、A8 down 关闭。
+
