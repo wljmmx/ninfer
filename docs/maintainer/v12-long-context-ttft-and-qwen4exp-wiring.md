@@ -4097,3 +4097,44 @@ cuda_graph                  true  [default]
 `ops::linear`（3–6 µs）。**剩下唯一没拆过的就是 `[ffn] route`（0.2–0.4 ms/层）本身** ——
 它里面除 `fetch_ids_only`（0.075）之外还有 router + select_routes 两次提交与它们之间的主机逻辑。
 下一步就在 `[ffn] route` 里插两个点（进入 / router 之后 / fetch 之后 / select 之后）。
+### 2026-11-28 ㊼ 找到 `[ffn] route` 0.2–0.4 ms 的来源：split 分支**总是**付昂贵的回读（含整卡 sync）
+
+`ffn.cpp:1594-1622`（split 层）：
+
+```cpp
+moe.stream->pred_ring_begin_fetch(stream);
+moe.stream->prefetch_fill_begin_fetch(stream);
+auto fetch = fetch_host_routed(hidden, routes, residual, stream, pack_span.data);  // ← 1618
+ffn_t_fetch = now;                                                                 // ← route 段结束
+...
+moe.stream->ensure(ids.data, top_k, columns, stream, fetch.ids.data());
+```
+
+而 `fetch_host_routed`（340–461 行）会：
+1. 用 `moe_pack_host_fetch` 把 **x、residual、ids、coefficients** 打包（约 10 KB）；
+2. `copy_bytes(...DeviceToHost)`；
+3. **`cudaStreamSynchronize`（461 行）** —— 等**整流**（含本层 mixer 与 router 的 kernel）。
+
+⇒ `[ffn] route` 的 0.2–0.4 ms = **每层一次整流等待**，这正是"主机永远跑不到 GPU 前面"的机制
+（`host_submit ≈ gpu_span`）。而且它每层都发生，与"这一层到底有没有活要交给 CPU 半"无关。
+
+**关键**：文件顶部 320–325 行的注释已经把正确做法写出来了，并且 `fetch_ids_only`（326 行）
+就是那条便宜路径 —— 只读 32 个 id、约 10 KiB：
+
+> A layer whose experts are all resident needs none of x, residual or coefficients: it needs the 32 ids
+> and nothing else. So the cheap shape is one cudaMemcpyAsync straight out of the route tensor, and the
+> expensive shape is only paid by a layer that turns out to have work for the host half.
+
+**但 1618 行没有用它**，split 分支无条件走 `fetch_host_routed`。
+
+### 改法（明确、可控）
+
+```cpp
+auto ids_fetch = fetch_ids_only(routes, stream);            // 0.075 ms + 一次 sync
+if (!moe.stream->ensure(ids.data, top_k, columns, stream, ids_fetch.ids.data())) throw ...;
+// 只有当 ensure 真的把活派给 CPU 半时，才付 fetch_host_routed
+if (cpu_half_needs(hidden, residual)) { auto fetch = fetch_host_routed(...); ... }
+```
+
+判据：`[ffn] route` 从 **0.2–0.4 ms/层 → ~0.08–0.12 ms/层**，×48 ⇒ 省 **5–14 ms/token**；
+`host_submit` 与 `gpu_span` 开始分离；金标准 MATCH。
