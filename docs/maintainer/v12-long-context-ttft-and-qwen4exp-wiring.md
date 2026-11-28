@@ -4891,3 +4891,46 @@ rc=0，金标准逐位 MATCH，decode 18.8 → 10.6 tok/s
 
 **默认配置**：金标准 MATCH，decode 18.8，单测 rc=0（强制开关默认不触发）。
 
+
+### 2026-11-28 67. 更正：不是形状物理，是 ggml 块走了一条**参考实现**（单线程 + 解码成 FP32 + 标量点积）
+
+66. 的"1 列算术强度决定，170 倍无法救"**是错的，撤回**。用户的质疑（Strata 本来就在 CPU 就地算）
+指向了真因。加了 `[cpu-half]` 探针（`ffn.cpp`，`NINFER_SPLIT_TIMING`，把 fill 与 compute 各作为
+一次观测打印，不做平均）：
+
+```
+[cpu-half] experts=4 tokens=1 fill=0.002ms compute=18.246ms  per expert fill=0.4us compute=4561.6us
+[cpu-half] experts=4 tokens=1 fill=0.002ms compute=18.167ms  per expert fill=0.4us compute=4541.7us
+```
+
+⇒ **fill 是 0.002 ms（tier 命中，几乎免费）**，18.2 ms 全部是算术。所以既不是 I/O 也不是换血。
+
+**真因（两层）**
+
+1. `entry.cpp:328` —— 这份工件是 ggml 块（IQ3_XXS），CPU 半**不进** `split_launch`（那条是
+   int8/int16 的调优路径，带 `[cpu-phase-split]` 探针），而是走 `shape.launch`，即
+   **`ops/moe/routed_swiglu/cpu/ggml.cpp` 的参考实现**。
+2. 该参考实现做什么（`ggml.cpp:53-77, 79-90`）：
+   - 每一行先用 `decode_ggml_*` **整行解码成 FP32**（2560 floats = 10 KiB），再做**标量**点积，
+     每个元素一次 `__bfloat162float`；
+   - 一个专家 3840 行 ⇒ **约 39 MB 的 FP32 临时写读量**，而权重本身只有 0.55 MB（放大 71 倍）；
+   - `launch(..., CpuExecutionView /*execution*/)` —— **形参被注释掉，完全没用线程**。
+
+⇒ 这解释了全部现象：`NINFER_CPU_SMALL_TEAM` 1/4/8/16 lane 全 0.9 tok/s（结构上就没有并行）、
+`est cpu` 与 lane 无关、4.56 ms/expert ≈ 2.2 GFLOPS、以及 55 列时"变快 55 倍"其实只是同一份
+慢内核的被复用次数变了。
+
+**结论**：297.7 µs 描述的是 int8/int16 那条 `split_launch` 路径，与 ggml 块工件无关；
+CPU 半的现状是"参考实现未优化"，不是"形状不可能"。**这与用户说的 Strata 做法一致。**
+
+**下一步（明确且可验收）**：给 ggml 块的 CPU 半写一条与设备侧同构的路径——把 decode 融进点积
+（不落 FP32 行缓冲）、对 1 列用 AVX2 的 `maddubs/gather` 式块点积、并把 `execution` 真正用起来
+（行维并行）。判据：
+
+| 量 | 现在 | 目标 |
+|---|---|---|
+| 每专家算术 | 4560 µs | ≤ 60 µs（≈ 39 MB 流量消失 + 多核） |
+| vs 上传 26.7 µs | 170× | 竞争力在同一量级 |
+
+若达到，CPU 半就从"默认关闭"变成"解码也能接活"，届时 61. 的路由提前一层与本文都成立。
+
