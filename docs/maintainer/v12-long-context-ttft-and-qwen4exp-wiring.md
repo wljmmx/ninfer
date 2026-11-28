@@ -5303,3 +5303,32 @@ accf[t] = _mm_add_ps(accf[t], _mm_mul_ps(_mm_set1_ps(dx * h2f(y[t][ib].d)), f));
 
 **状态**：默认配置（A8 关）金标准 MATCH、decode 18.5、单测 rc=0。
 
+
+### 2026-11-28 77. 核对：gate/up 的 IQ2_XS/IQ2_XXS 与 Strata **设计相同**，但**我窄一半、且用浮点累加**
+
+逐项对照 `iq_avx2_rows.inl:49-69` 与 `iq_avx2.cpp:201-229`（Strata）和 `ggml.cpp` 的 `a8_row_dot`：
+
+| 项 | Strata | 我的实现 | 一致？ |
+|---|---|---|---|
+| 激活粒度 | `block_q8_K`，`y[i].qs + 64*j + 32*half`，**每 256 值一个 d** | 同（`quantise_q8`，每 256） | ✅ |
+| 网格 | `iq2xxs_grid[idx]` / `iq2xs_grid[w&511]`（u64 = 8×int8） | `core::kIq2xxsGrid` / `core::kIq2xsGrid`（同表） | ✅ |
+| 符号 | `even_signs.v[mask]`（64 位模式） | `sign_table()` 由 `kIq2xsSigns[mask]` 生成 8 字节 | ✅ 等价 |
+| 尺度代数 | `sc = 2*sf+1`（int16），末尾整体 ×**0.125** ⇒ `d*(0.5+sf)*0.25` | 直接 `dw*(0.5+sf)*0.25` | ✅ 代数相同 |
+| **位宽** | **256 位：一次 32 值（`set_epi64x` 四个网格 + 一次 `maddubs`）** | **128 位：一次 8 值（每个 l 一次）** | ❌ 我窄 4 倍 |
+| **累加** | **int32**（`madd_epi16(maddubs, 2sf+1)` 累加），每 256 块只转一次 float | **每 32 值子块转 float 后浮点累加** | ❌ 我多 8 次转换/块 |
+| IQ2_XS 双尺度 | `sc16(2*(sb&15)+1, 2*(sb>>4)+1)` 打包进一个 16 位向量 | 分 `db[0]/db[1]` 两次标量乘 | ❌ 未打包 |
+
+⇒ **激活粒度与尺度代数没有错**（这也是 24 token 金标准能 MATCH 的原因），差的是**位宽**和**累加在整数域**。
+两项合起来的收益估计 **1.5–2×**（gate/up 283 → 约 150–190 µs），远小于行并行（÷6–8）。
+
+**改法（明确）**：把内层 `for l in 0..3` 的 128 位步替换为一次 256 位步——
+`g = _mm256_set_epi64x(grid[q3],grid[q2],grid[q1],grid[q0])`、
+`sgn = _mm256_set_epi64x(sg[m3],sg[m2],sg[m1],sg[m0])`、`act = loadu(q8 + 32*half + 16*j...)`，
+`sums += madd_epi16(maddubs(g, sign_epi8(act, sgn)), set1(2sf+1))`，块末 `d = dw*act_d`、
+`accum += d * cvt(sums0+sums1)`，最后 ×0.125。IQ2_XS 用 `sc16` 打包两尺度。
+
+**优先级不变**：① 行并行（726 → 90–130，唯一的分母级改动）② Q2_0 down（30/48 层）
+③ IQ3_S gate/up（13/48）④ gate/up 位宽与整数累加（1.5–2×，只是把实现拉齐 Strata）。
+
+**状态**：默认配置 MATCH、decode 18.5、单测 rc=0；A8 两腿均默认关闭。
+
