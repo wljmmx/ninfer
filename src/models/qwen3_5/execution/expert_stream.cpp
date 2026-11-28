@@ -3977,6 +3977,36 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                      cpu_half_rate().cpu_gflops);
         std::fflush(stderr);
     }
+    // port (sm_89): a MEASUREMENT switch, not a policy. The cost model refuses to hand routes over
+    // (`why=copy already cheaper`), which is right but leaves the CPU half's rate unmeasurable at
+    // decode width: every observation so far comes from a prefill chunk, where the wide team runs 55
+    // columns and the per-route figure is amortised. This forces exactly N distinct routes onto the
+    // half so `NINFER_CPU_SMALL_TEAM` can be swept against a fixed load. It never fires unless the
+    // variable is set, so no schedule changes.
+    if (cpu_path_switch() == CpuPathSwitch::On) {
+        if (const char* value = std::getenv("NINFER_CPU_FORCE_ROUTES"); value != nullptr && *value != '\0') {
+            const auto wanted_routes = static_cast<std::size_t>(std::strtoul(value, nullptr, 10));
+            std::size_t taken        = 0;
+            for (const auto expert : distinct) {
+                if (taken >= wanted_routes) { break; }
+                const auto id = static_cast<std::uint32_t>(expert);
+                bool moved    = false;
+                for (const auto& set : split_cpu_only_) {
+                    if (!set.empty() && set[static_cast<std::size_t>(id)] != 0) {
+                        moved = true;
+                        break;
+                    }
+                }
+                if (moved) { continue; }
+                for (auto& set : split_cpu_only_) {
+                    if (set.empty()) { set.assign(count_, 0); }
+                    set[static_cast<std::size_t>(id)] = 1;
+                }
+                ++cpu_routes_this_layer;
+                ++taken;
+            }
+        }
+    }
     split_cpu_routes_ = static_cast<std::uint32_t>(cpu_routes_this_layer);
 
     std::array<std::vector<std::uint32_t>, 3> wanted;
