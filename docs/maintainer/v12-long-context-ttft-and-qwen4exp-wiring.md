@@ -4381,3 +4381,35 @@ cv 唤醒同量级），否则按 `total / workers` 切块（每块 ≥ 64 KiB�
 
 **会话 decode 轨迹：9.6–12.4 → 17.0–17.9 tok/s；elapsed 7.1 s → 6.1 s。**
 
+
+### 2026-11-28 54. `collect` 拆开：`CopyPool::run` 就是全部，约 10–12 GB/s；read-ahead 为负
+
+把 `progress()` 的 collect 段按执行顺序打点（`[upload] seg per call:`）：
+
+```
+pick=0.001  cover=0.000  one=0.025-0.034  drop=0.000  run=0.225-0.292  merge=0.000 ms
+[upload] collect=0.288-0.324 submit=0.027 mb=2.62-3.27 direct=4.7-5.4
+```
+
+- `pick`（每键两次 `find_file` + entries 查表）0.001 ms —— 查表根本不是成本。
+- `one`（`upload_one` 每键）0.025–0.034 ms。
+- **`run`（`CopyPool::run` 执行 host 拷贝）0.225–0.292 ms = 全部**：2.6–3.3 MiB ⇒ 约 10–12 GB/s，
+  8 个 worker 分块之后仍然只有这个数，说明**限制在字节量与内存来源**（文件映射 → pinned staging），
+  不是线程数，也不是提交。
+- `merge` 0.000（slice 合并本身就便宜）。
+
+**探针自身踩过一次坑**：`seg_acc` 的累加最初写在了 `if (++calls % 40 == 0)` 里面，于是窗口只记了
+一次再除 40，读出 `0.008 ms` 对上 `collect=0.30`。累加必须放在窗口外，已在注释里记下。
+
+**负结果**：`NINFER_READ_AHEAD=1` → `one` 0.025→0.05、`drop` 0→0.065、`run` 不变（0.258–0.301），
+decode 16.0。**保持关闭**。
+
+**由此得到的新认识（下一个真正的杠杆）**：`stat_arena` 只有 0.2–0.3 次/调用，即"从 pinned 层直接
+DMA"这条几乎从不命中，而每轮都要付一次"文件映射 → pinned"的 memcpy（0.25 ms）。pinned 层
+（`ExpertArenaSource`）存在的意义正是消掉这次 memcpy。53. 里我把它的填充判据改对了（只填池装不下的
+路由），代价是从 0.41 → 0.006 ms；但那条判据现在等于"不填"，所以 memcpy 仍在。
+若要再拿这 0.25 ms，需要的是"用便宜的方式把本轮要上传的专家放进 pinned 层"——
+即填充成本必须低于 0.25 ms/层，且命中率接近 1。这是下一步要设计的东西，不是调参。
+
+**会话 decode 轨迹：9.6–12.4 → 17.0–17.9 tok/s（median 17.5）；elapsed 7.1 s → 6.1 s。**
+
