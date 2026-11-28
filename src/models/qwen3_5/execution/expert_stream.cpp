@@ -3632,6 +3632,13 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     auto layout_set_done  = layout_begin;
     auto layout_fill_done = layout_begin;
     auto layout_pub_done  = layout_begin;
+    // Within the fill interval: picking the tier's complement, the tier's own ensure (a synchronous
+    // artifact read on this thread), and the layer roll. They were one number, and the one that
+    // turned out to be the whole layer was not the one the name suggested.
+    auto fill_collect_done = layout_begin;
+    auto fill_ensure_done  = layout_begin;
+    std::size_t fill_targets = 0;
+    double fill_ensure_us    = 0.0;
 
     // port (sm_89): whether the pinned tier can be addressed by the Device decides whether this
     // layer must re-derive its placement every time (it must: the tier churns under a still pool).
@@ -4077,8 +4084,34 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             }
             for (const auto expert : distinct) {
                 const auto id = static_cast<std::uint32_t>(expert);
+                // port (sm_89): the question is "will the pool SEAT this route", not "does the pool
+                // hold it now". The set this answer belongs to is installed a few hundred lines
+                // below (`set_resident_experts(wanted[index])`), so asking the current slot table
+                // answers something that is about to be stale in one direction and costs a lock in
+                // the other: measured on this artifact, 30 `expert_slot` calls a layer (three runs,
+                // ten routes) came to 0.29 ms of the 0.49 ms this block spent, and the tier fill they
+                // drove then read 2.8-4.8 experts a layer off the artifact (0.14-0.25 ms) for bytes
+                // the pool was about to take itself. `[split-form]` reported 10 of 10 routes
+                // addressable on every layer throughout, so none of it could be read by the CPU half.
+                //
+                // Asking `wanted` makes the target set exactly "the routes the pool will not seat",
+                // which is what the CPU half will read, and nothing otherwise. That keeps the tier's
+                // purpose: a route that lands on the half - because the pool's set is full, or because
+                // decision 3 handed it over (those never enter `wanted`) - is still filled before the
+                // tables are built, which is the ordering Q20 needs.
+                //
+                // `install` is what makes `wanted` the answer at all: it is the flag that says this
+                // layer's set reaches the pool. When it is false - a prefill chunk whose set is
+                // already wide enough - the pool keeps the previous set, and the only true answer is
+                // the slot table, so that branch is left exactly as it was. The change therefore
+                // reaches the decode case only, which is where it was measured.
+                //
+                // Skipping this block entirely (`NINFER_SKIP_HOST_FILL=1`) measured decode at
+                // 13.0/14.0/14.4 tok/s against 10.6/10.9/12.2 with it, golden identical in all six
+                // runs; this change reaches the same bytes-through-the-tier result without turning the
+                // tier off, so a layer that does have host routes keeps its pinned source.
                 const bool pool_serves =
-                    refresh ? id < in_wanted.size() && in_wanted[id] != 0
+                    install ? (id < in_wanted.size() && in_wanted[id] != 0)
                             : cache_->expert_slot(split_[index].bank, id).has_value();
                 if (!pool_serves) { targets.push_back(expert); }
             }
@@ -4100,12 +4133,21 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                 std::sort(targets.begin(), targets.end());
             }
             if (!targets.empty()) {
+                fill_targets += targets.size();
+                const auto ensure_begin = std::chrono::steady_clock::now();
                 host_->ensure(ExpertBankId{split_[index].bank},
                               std::span<const std::int32_t>(targets), nullptr);
+                fill_ensure_us = std::chrono::duration<double, std::micro>(
+                                     std::chrono::steady_clock::now() - ensure_begin)
+                                     .count();
             }
         }
+        fill_collect_done = std::chrono::steady_clock::now();
         host_->begin_layer();
+        fill_ensure_done = std::chrono::steady_clock::now();
     } else {
+        fill_collect_done = std::chrono::steady_clock::now();
+        fill_ensure_done  = fill_collect_done;
         for (auto& targets : split_host_targets_) { targets.clear(); }
     }
 
@@ -4326,6 +4368,9 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         static std::uint64_t calls = 0;
         static double route_total = 0.0, layout_total = 0.0;
         static double set_total = 0.0, fill_total = 0.0, pub_total = 0.0, bytes_total = 0.0;
+        static double collect_total = 0.0, ensure_total = 0.0, roll_total = 0.0;
+        static double targets_total = 0.0;
+        static double ensure_us_total = 0.0;
         const auto ms = [](auto from, auto to) {
             return std::chrono::duration<double, std::milli>(to - from).count();
         };
@@ -4335,15 +4380,29 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         fill_total += ms(layout_set_done, layout_fill_done);
         pub_total += ms(layout_fill_done, layout_pub_done);
         bytes_total += bytes_loop_ms;
+        collect_total += ms(layout_set_done, fill_collect_done);
+        ensure_total += ms(fill_collect_done, fill_ensure_done);
+        roll_total += ms(fill_ensure_done, layout_fill_done);
+        targets_total += static_cast<double>(fill_targets);
+        ensure_us_total += fill_ensure_us;
         if (++calls % 40 == 0) {
             std::fprintf(stderr,
                          "[split] gate/up/down per-layer route=%.3fms layout=%.3fms "
-                         "(set %.3f | fill %.3f | publish %.3f | bytes %.3f) host_routes=%.2f "
-                         "of %zu (of 40 layers)\n",
-                         route_total / 40.0, layout_total / 40.0, set_total / 40.0,
-                         fill_total / 40.0, pub_total / 40.0, bytes_total / 40.0,
-                         static_cast<double>(split_host_routes_), values);
+                         "(set %.3f | fill %.3f [collect %.3f | ensure %.3f | ring+roll %.3f | "
+                         "targets %.1f | ensure_us %.0f] | publish %.3f | bytes %.3f) host_routes=%.2f "
+                         "of %zu (of 40 layers) [refresh=%d runs=%zu count=%d hotcap=%u distinct=%zu "
+                         "room=%u]\n",                         route_total / 40.0, layout_total / 40.0, set_total / 40.0,
+                         fill_total / 40.0, collect_total / 40.0, ensure_total / 40.0,
+                         roll_total / 40.0, targets_total / 40.0, ensure_us_total / 40.0,
+                         pub_total / 40.0, bytes_total / 40.0,
+                         static_cast<double>(split_host_routes_), values, refresh ? 1 : 0,
+                         split_.size(), static_cast<int>(count_),
+                         hot_cap[0],
+                         distinct.size(),
+                         host_ != nullptr ? host_->routed_capacity() : 0U);
             route_total = layout_total = set_total = fill_total = pub_total = bytes_total = 0.0;
+            collect_total = ensure_total = roll_total = targets_total = 0.0;
+            ensure_us_total = 0.0;
         }
     }
     if (tokens <= kSplitSetUpdateTokens) {
