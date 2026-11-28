@@ -1026,7 +1026,7 @@ inline double a8_f32_oracle_at(const std::uint8_t* base, QType format, int colum
 // (block_q8_0 activations, one scale per 32). Random bytes are legal blocks in all five, so this walks
 // every branch of every layout - which matters here, because each of them reads a different part of
 // its block for the grid, the sign and the scale.
-inline void a8_format_check() {
+inline void a8_format_check(CpuExecutionView execution) {
     // Pinned, because this machine schedules the benchmark thread onto an E-core about half the time
     // and an E-core runs these kernels 1.5-1.6x slower - which is the whole of the drift seen across
     // batches. Logical CPU 0 is a P-core's first thread here.
@@ -1434,7 +1434,7 @@ struct GgmlLayer {
             if (!self_checked) {
                 self_checked = true;
                 a8_self_check();
-                a8_format_check();
+                a8_format_check(execution);
             }
         }
         const bool a8_ok =
@@ -1467,6 +1467,10 @@ struct GgmlLayer {
         // Rows across the team: off unless asked for, so the serial path stays the shipped one until the
         // team's version is measured against it.
         static const bool rows_par = std::getenv("NINFER_A8_ROWS_PAR") != nullptr;
+        static const int bench_reps = [] {
+            const char* text = std::getenv("NINFER_A8_BENCH");
+            return text != nullptr ? std::atoi(text) : 0;
+        }();
         const bool use_team        = rows_par && execution.worker_count() > 1;
         std::vector<std::int32_t> executed_experts;
         std::vector<std::int32_t> all_experts;
@@ -1569,6 +1573,55 @@ struct GgmlLayer {
                 const auto* up_base   = static_cast<const std::uint8_t*>(up_plane.data);
                 const auto gate_fn    = a8_gate_row_fn(gate.layout.format);
                 const auto up_fn      = a8_gate_row_fn(up.layout.format);
+                // port (sm_89): the only honest way to compare worker counts. [cpu-half] samples
+                // whichever layer its every-eighth call lands on - five formats two to three times
+                // apart - and divides by experts without the token count, so its per-expert figure
+                // cannot be compared across teams. Here the work is fixed: this route's own rows, once
+                // through the serial loop and once through the team, back to back in one process.
+                if (a8_ok && bench_reps > 0 && execution.worker_count() > 1) {
+                    static bool team_bench_done = false;
+                    if (!team_bench_done) {
+                        team_bench_done    = true;
+                        RowWork rows{};
+                        rows.rows           = Intermediate;
+                        rows.gate_base      = gate_base;
+                        rows.up_base        = up_base;
+                        rows.gate_row_bytes = gate_row_bytes;
+                        rows.hidden         = Hidden;
+                        rows.act_scale      = act_scale.data();
+                        rows.act_q          = act_q.data();
+                        rows.gate_fn        = gate_fn;
+                        rows.up_fn          = up_fn;
+                        rows.product        = product;
+                        const auto timed    = [&](auto&& body) {
+                            const auto begin = std::chrono::steady_clock::now();
+                            for (int rep = 0; rep < bench_reps; ++rep) { body(); }
+                            return std::chrono::duration<double, std::micro>(
+                                       std::chrono::steady_clock::now() - begin)
+                                       .count() /
+                                   (static_cast<double>(bench_reps) * Intermediate);
+                        };
+                        const double serial = timed([&] {
+                            for (int i = 0; i < Intermediate; ++i) {
+                                const float g = gate_fn(gate_base + std::size_t(i) * gate_row_bytes,
+                                                        Hidden, act_scale.data(), act_q.data());
+                                const float u = up_fn(up_base + std::size_t(i) * gate_row_bytes,
+                                                      Hidden, act_scale.data(), act_q.data());
+                                const float value = (g / (1.0f + std::exp(-g))) * u;
+                                const auto bits   = core::ggml_float_to_bf16(value);
+                                product[i] = __bfloat162float(
+                                    *reinterpret_cast<const __nv_bfloat16*>(&bits));
+                            }
+                        });
+                        const double team = timed([&] { execution.run(&GgmlLayer::gate_rows, &rows); });
+                        std::fprintf(stderr,
+                                     "[a8-team] workers=%u rows=%d | serial=%.4f team=%.4f us/row "
+                                     "(%.2fx)\n",
+                                     execution.worker_count(), Intermediate, serial, team,
+                                     serial / std::max(team, 1e-12));
+                        std::fflush(stderr);
+                    }
+                }
                 // port (sm_89): with the team asked for, the six hundred and forty gate/up rows are
                 // handed out by `ctx.range` and the result is bit-identical to the serial loop below -
                 // each row touches only its own product element. The float leg stays serial: it is the
