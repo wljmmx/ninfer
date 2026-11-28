@@ -420,6 +420,15 @@ inline int hsum4_i32(__m128i v) {
     return _mm_cvtsi128_si32(s);
 }
 
+// Eight-lane float reduction (Strata's `hsum8`): the integer form accumulates its block sums in a
+// vector, so the tree is walked once per row instead of once per 32-value half.
+inline float hsum8_ps(__m256 v) {
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    s        = _mm_hadd_ps(s, s);
+    s        = _mm_hadd_ps(s, s);
+    return _mm_cvtss_f32(s);
+}
+
 // 32 sign bits as 32 bytes of -1/+1: ggml's bit_selector pattern (Strata's `sgn_vec`), four bytes in
 // through one broadcast and one pshufb.
 inline __m256i sign_bits(std::uint32_t mask) {
@@ -444,12 +453,14 @@ inline bool a8_gate_format(QType format) {
            format == QType::GGML_IQ2_S;
 }
 
-// One 32-value half: grid magnitudes, the sign vector, and the two multipliers. `m0` covers values
+// One 32-value half: grid magnitudes, the sign vector, and both forms of the scale. `m0` covers values
 // 0-15 and `m1` values 16-31, so a per-32 scale sets both and a per-16 pair (IQ2_XS, IQ2_S) sets them
-// apart - the split Strata's `sc16` builds.
+// apart - the split Strata's `sc16` builds. `s0`/`s1` are the same two scales as integers (2s+1), which
+// is what the integer-accumulating form multiplies in; `m0`/`m1` already carry d and the format's
+// constant, which is what the float form multiplies in.
 template <int TY>
 inline void a8_half_decode(const std::uint8_t* blk, int j, int half, __m256i& g, __m256i& sgn,
-                           float& m0, float& m1) {
+                           float& m0, float& m1, int& s0, int& s1) {
     const float dw = core::detail::half_at(blk);
     if constexpr (TY == kA8Iq2Xxs) {
         // 66 B: four 8-value grids and a word of four 7-bit sign indices plus the 4-bit scale.
@@ -463,6 +474,7 @@ inline void a8_half_decode(const std::uint8_t* blk, int j, int half, __m256i& g,
         sgn = sign32(core::kIq2xsSigns[w1 & 127], core::kIq2xsSigns[(w1 >> 7) & 127],
                      core::kIq2xsSigns[(w1 >> 14) & 127], core::kIq2xsSigns[(w1 >> 21) & 127]);
         m0 = m1 = dw * (0.5f + static_cast<float>(w1 >> 28)) * 0.25f;
+        s0 = s1 = 2 * static_cast<int>(w1 >> 28) + 1;
     } else if constexpr (TY == kA8Iq2Xs) {
         // 74 B: eight u16 (9-bit grid index + 7-bit sign index) and one byte holding the half's two
         // 16-value scales.
@@ -477,6 +489,8 @@ inline void a8_half_decode(const std::uint8_t* blk, int j, int half, __m256i& g,
         const std::uint8_t sb = blk[66 + 2 * j + half];
         m0 = dw * (0.5f + static_cast<float>(sb & 0x0f)) * 0.25f;
         m1 = dw * (0.5f + static_cast<float>(sb >> 4)) * 0.25f;
+        s0 = 2 * static_cast<int>(sb & 0x0f) + 1;
+        s1 = 2 * static_cast<int>(sb >> 4) + 1;
     } else if constexpr (TY == kA8Iq3Xxs) {
         // 98 B: eight 4-value grid entries per half (byte k) and one word of four 7-bit sign indices
         // (bits j and j+4 of each cover its pair of grids) plus the 4-bit scale.
@@ -505,6 +519,7 @@ inline void a8_half_decode(const std::uint8_t* blk, int j, int half, __m256i& g,
         sgn = sign32(core::kIq2xsSigns[w & 127], core::kIq2xsSigns[(w >> 7) & 127],
                      core::kIq2xsSigns[(w >> 14) & 127], core::kIq2xsSigns[(w >> 21) & 127]);
         m0 = m1 = dw * (0.5f + static_cast<float>(w >> 28)) * 0.5f;
+        s0 = s1 = 2 * static_cast<int>(w >> 28) + 1;
     } else if constexpr (TY == kA8Iq3S) {
         // 110 B: 4-value grid entries (8 per half), the ninth index bit as bit k of the half's qh
         // byte, four explicit sign bytes per half, and one scale byte per 64 values (low nibble first).
@@ -537,6 +552,7 @@ inline void a8_half_decode(const std::uint8_t* blk, int j, int half, __m256i& g,
         sgn = sign_bits(core::detail::load_u32(blk + 74 + 8 * j + 4 * half));
         const int sf = half == 0 ? (blk[106 + j] & 0x0f) : (blk[106 + j] >> 4);
         m0 = m1 = dw * static_cast<float>(1 + 2 * sf);
+        s0 = s1 = 1 + 2 * sf;
     } else if constexpr (TY == kA8Iq2S) {
         // 82 B: 4-value grid entries (8 per half, high bits as bits 2k,2k+1 of the half's qh byte),
         // four explicit sign bytes per half, and one byte of two 16-value scales per half.
@@ -551,10 +567,19 @@ inline void a8_half_decode(const std::uint8_t* blk, int j, int half, __m256i& g,
         const std::uint8_t sb = blk[74 + 2 * j + half];
         m0 = dw * (0.5f + static_cast<float>(sb & 0x0f)) * 0.25f;
         m1 = dw * (0.5f + static_cast<float>(sb >> 4)) * 0.25f;
+        s0 = 2 * static_cast<int>(sb & 0x0f) + 1;
+        s1 = 2 * static_cast<int>(sb >> 4) + 1;
     }
 }
 
-template <int TY>
+// port (sm_89): the row dot, in the two forms strata has. `IA == false` is the one this kernel shipped
+// with: the block scale is applied in float to each 16-value integer sum, twice a half. `IA == true` is
+// strata's: the (2s+1) scale goes into the integer accumulation via `madd_epi16`, the two halves add as
+// int32, and ONE float multiply per 256-value block meets the activation's own scale - which removes two
+// `hsum4` trees, two converts and two multiplies from every 32-value half and replaces them with one
+// `madd` and one `add`. Integer arithmetic is exact either way, so the only difference is where the
+// rounding happens: the float form rounds sixteen times a block, the integer form once.
+template <int TY, bool IA>
 inline float a8_gate_row_dot_t(const std::uint8_t* base, int columns, const float* act_scale,
                                const std::int8_t* act_q) {
     constexpr std::uint32_t kEntry = TY == kA8Iq2Xxs ? 66u
@@ -562,45 +587,99 @@ inline float a8_gate_row_dot_t(const std::uint8_t* base, int columns, const floa
                                      : TY == kA8Iq3Xxs ? 98u
                                      : TY == kA8Iq3S ? 110u
                                                      : 82u;
+    // The format's trailing constant, folded into the block multiplier so that nothing is left to do
+    // after the reduction. It is what the float form's `m` already carries.
+    constexpr float kScale = TY == kA8Iq2Xxs || TY == kA8Iq2Xs || TY == kA8Iq2S ? 0.125f
+                             : TY == kA8Iq3Xxs                                  ? 0.25f
+                                                                                : 1.0f;
     const int blocks = columns / 256;
-    float acc        = 0.0f;
-    for (int b = 0; b < blocks; ++b) {
-        const std::uint8_t* blk = base + static_cast<std::size_t>(b) * kEntry;
-        const std::int8_t* act  = act_q + 256 * b;
-        float block_sum         = 0.0f;
-        for (int j = 0; j < 4; ++j) {
-            for (int half = 0; half < 2; ++half) {
-                __m256i g{};
-                __m256i sgn{};
-                float m0 = 0.0f;
-                float m1 = 0.0f;
-                a8_half_decode<TY>(blk, j, half, g, sgn, m0, m1);
-                const __m256i av = _mm256_loadu_si256(
-                    reinterpret_cast<const __m256i*>(act + 64 * j + 32 * half));
-                const __m256i p = _mm256_madd_epi16(
-                    _mm256_maddubs_epi16(g, _mm256_sign_epi8(av, sgn)), _mm256_set1_epi16(1));
-                block_sum += static_cast<float>(hsum4_i32(_mm256_castsi256_si128(p))) * m0 +
-                             static_cast<float>(hsum4_i32(_mm256_extracti128_si256(p, 1))) * m1;
+    if constexpr (IA) {
+        __m256 acc = _mm256_setzero_ps();
+        for (int b = 0; b < blocks; ++b) {
+            const std::uint8_t* blk = base + static_cast<std::size_t>(b) * kEntry;
+            const std::int8_t* act  = act_q + 256 * b;
+            __m256i sums[2]         = {_mm256_setzero_si256(), _mm256_setzero_si256()};
+            for (int j = 0; j < 4; ++j) {
+                for (int half = 0; half < 2; ++half) {
+                    __m256i g{};
+                    __m256i sgn{};
+                    float m0 = 0.0f;
+                    float m1 = 0.0f;
+                    int s0   = 0;
+                    int s1   = 0;
+                    a8_half_decode<TY>(blk, j, half, g, sgn, m0, m1, s0, s1);
+                    const __m256i sc = _mm256_inserti128_si256(
+                        _mm256_castsi128_si256(_mm_set1_epi16(static_cast<short>(s0))),
+                        _mm_set1_epi16(static_cast<short>(s1)), 1);
+                    const __m256i av = _mm256_loadu_si256(
+                        reinterpret_cast<const __m256i*>(act + 64 * j + 32 * half));
+                    sums[half] = _mm256_add_epi32(
+                        sums[half],
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(g, _mm256_sign_epi8(av, sgn)), sc));
+                }
             }
+            // Four halves accumulate into each of the two, so the widest sum here is 4 x 32 values x
+            // 62 (grid) x 127 (activation) x 31 (scale) = 3.1e7, well inside int32.
+            const __m256 d = _mm256_set1_ps(core::detail::half_at(blk) * act_scale[b] * kScale);
+            acc = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(_mm256_add_epi32(sums[0], sums[1])), acc);
         }
-        acc += block_sum * act_scale[b];
+        return hsum8_ps(acc);
+    } else {
+        float acc = 0.0f;
+        for (int b = 0; b < blocks; ++b) {
+            const std::uint8_t* blk = base + static_cast<std::size_t>(b) * kEntry;
+            const std::int8_t* act  = act_q + 256 * b;
+            float block_sum         = 0.0f;
+            for (int j = 0; j < 4; ++j) {
+                for (int half = 0; half < 2; ++half) {
+                    __m256i g{};
+                    __m256i sgn{};
+                    float m0 = 0.0f;
+                    float m1 = 0.0f;
+                    int s0   = 0;
+                    int s1   = 0;
+                    a8_half_decode<TY>(blk, j, half, g, sgn, m0, m1, s0, s1);
+                    const __m256i av = _mm256_loadu_si256(
+                        reinterpret_cast<const __m256i*>(act + 64 * j + 32 * half));
+                    const __m256i p = _mm256_madd_epi16(
+                        _mm256_maddubs_epi16(g, _mm256_sign_epi8(av, sgn)), _mm256_set1_epi16(1));
+                    block_sum += static_cast<float>(hsum4_i32(_mm256_castsi256_si128(p))) * m0 +
+                                 static_cast<float>(hsum4_i32(_mm256_extracti128_si256(p, 1))) * m1;
+                }
+            }
+            acc += block_sum * act_scale[b];
+        }
+        return acc;
     }
-    return acc;
 }
 
 // The format's kernel as a function pointer, resolved once per bank rather than per row: the switch
 // inside `a8_gate_row_dot_at` costs about an eighth of a row's arithmetic when it is taken 640 times a
-// route, and the row address is already linear in `i`.
+// route, and the row address is already linear in `i`. Two tables, because the bench measures both
+// forms of every format in one process.
 using A8RowFn = float (*)(const std::uint8_t*, int, const float*, const std::int8_t*);
-inline A8RowFn a8_gate_row_fn(QType format) {
+template <bool IA>
+inline A8RowFn a8_gate_row_fn_impl(QType format) {
     switch (format) {
-    case QType::GGML_IQ2_XXS: return &a8_gate_row_dot_t<kA8Iq2Xxs>;
-    case QType::GGML_IQ2_XS: return &a8_gate_row_dot_t<kA8Iq2Xs>;
-    case QType::GGML_IQ3_XXS: return &a8_gate_row_dot_t<kA8Iq3Xxs>;
-    case QType::GGML_IQ3_S: return &a8_gate_row_dot_t<kA8Iq3S>;
-    case QType::GGML_IQ2_S: return &a8_gate_row_dot_t<kA8Iq2S>;
+    case QType::GGML_IQ2_XXS: return &a8_gate_row_dot_t<kA8Iq2Xxs, IA>;
+    case QType::GGML_IQ2_XS: return &a8_gate_row_dot_t<kA8Iq2Xs, IA>;
+    case QType::GGML_IQ3_XXS: return &a8_gate_row_dot_t<kA8Iq3Xxs, IA>;
+    case QType::GGML_IQ3_S: return &a8_gate_row_dot_t<kA8Iq3S, IA>;
+    case QType::GGML_IQ2_S: return &a8_gate_row_dot_t<kA8Iq2S, IA>;
     default: throw std::invalid_argument("routed_swiglu CPU: no A8 kernel for this gate/up format");
     }
+}
+
+// `NINFER_A8_FLOAT_SCALE` keeps the float-per-half form: the two differ only in where the rounding
+// happens, so the switch is a measurement, and the default follows whichever the golden gate allows.
+inline bool a8_int_accum_default() {
+    static const bool value = std::getenv("NINFER_A8_FLOAT_SCALE") == nullptr;
+    return value;
+}
+
+inline A8RowFn a8_gate_row_fn(QType format) {
+    return a8_int_accum_default() ? a8_gate_row_fn_impl<true>(format)
+                                  : a8_gate_row_fn_impl<false>(format);
 }
 
 inline float a8_gate_row_dot_at(const std::uint8_t* base, QType format, int columns,
@@ -870,6 +949,11 @@ inline void a8_format_check() {
         const float* scale    = item.down ? scale32.data() : scale256.data();
         const std::int8_t* q8 = item.down ? act32.data() : act256.data();
         double worst = 0.0, norm_max = 0.0, scale_max = 0.0, int8_cost = 0.0;
+        double worst_other = 0.0;
+        const bool gate = !item.down;
+        const A8RowFn other = gate ? (a8_int_accum_default() ? a8_gate_row_fn_impl<false>(item.format)
+                                                            : a8_gate_row_fn_impl<true>(item.format))
+                                   : nullptr;
         for (int r = 0; r < kRows; ++r) {
             const std::uint8_t* row = rows.data() + static_cast<std::size_t>(r) * stride;
             const float value =
@@ -884,12 +968,18 @@ inline void a8_format_check() {
             int8_cost = std::max(int8_cost, std::fabs(static_cast<double>(value) - bf16) / std::max(bnorm, 1e-30));
             norm_max  = std::max(norm_max, norm);
             scale_max = std::max(scale_max, std::fabs(static_cast<double>(value)));
+            if (other != nullptr) {
+                const float alt = other(row, item.columns, scale, q8);
+                worst_other = std::max(
+                    worst_other, std::fabs(static_cast<double>(alt) - oracle) / std::max(norm, 1e-30));
+            }
         }
         std::fprintf(stderr,
                      "[a8-check] synthetic format=%s cols=%d rows=%d | kernel vs int8 oracle "
-                     "= %.3e | int8 cost vs bf16 the same row = %.3e | max|value|=%.6g "
-                     "sum|terms| up to %.6g\n",
-                     item.name, item.columns, kRows, worst, int8_cost, scale_max, norm_max);
+                     "= %.3e (other scale form %.3e) | int8 cost vs bf16 the same row = %.3e | "
+                     "max|value|=%.6g sum|terms| up to %.6g\n",
+                     item.name, item.columns, kRows, worst, worst_other, int8_cost, scale_max,
+                     norm_max);
         // The one measurement the tier cannot spoil: the kernel over these rows, best of `reps`. A
         // gate/up expert is 640 rows of each bank, a down expert 2560 rows, so the per-expert figure is
         // the per-row one multiplied out - and the same rows for every format, which is what makes the
@@ -916,6 +1006,29 @@ inline void a8_format_check() {
             std::fprintf(stderr,
                          "[a8-bench] format=%s us_per_row=%.3f per_expert=%.1fus (sink=%g)\n",
                          item.name, best, best * rows_per_expert, double(sink));
+            if (other != nullptr) {
+                double best_other = 1e30;
+                for (int rep = 0; rep < bench_reps; ++rep) {
+                    const auto begin = std::chrono::steady_clock::now();
+                    float acc        = 0.0f;
+                    for (int r = 0; r < kRows; ++r) {
+                        acc += other(rows.data() + static_cast<std::size_t>(r) * stride, item.columns,
+                                     scale, q8);
+                    }
+                    best_other = std::min(
+                        best_other,
+                        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() -
+                                                                 begin)
+                                .count() /
+                            static_cast<double>(kRows));
+                    sink += acc;
+                }
+                std::fprintf(stderr,
+                             "[a8-bench] %s other-scale-form us_per_row=%.3f (%.2fx of %.3f, "
+                             "sink=%g)\n",
+                             item.name, best_other, best / std::max(best_other, 1e-12), best_other,
+                             double(sink));
+            }
             if (item.format == QType::GGML_Q2_0) {
                 double best_legacy = 1e30;
                 for (int rep = 0; rep < bench_reps; ++rep) {
