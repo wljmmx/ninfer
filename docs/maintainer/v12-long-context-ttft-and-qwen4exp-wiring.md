@@ -3523,3 +3523,28 @@ decode 对照：`1.4 ms/层`（ensure 1.1、route 0.3）。
 若 `bank_stride[b] ≠ banks[b].entry_bytes` ⇒ 修 per-bank 步长的赋值；
 若相等 ⇒ 说明确实有 bank 是 1 MiB，那 `want` 的 0.665 MiB/专家就是真实混合值，
 29.8 GB 工件的槽位需求 48 GB 是结构性的（只有缩小步长或接受 33% 覆盖）。
+### 2026-11-28 ㉓ 槽位不是主因（步长仅差 8%），驻留机制默认全关；开预取区省 17% 字节但不提速
+
+```
+[pool] per-bank layout over 144 bank(s), widest stride 1024.0 KiB: 24704 of 73728 experts resident
+[pool] strides 524288..1048576  entries 423168..922112 | bank0 stride=524288 entry=474368
+[experts] ... (routed=30000 prefetch=0 second-chance=0) want=49024MiB
+```
+
+1. **per-bank 步长是对的**：bank0 步长 512 KiB vs 入口 474,368 B，padding 仅 **8%**。
+   ⇒ ㉒ 的"2.2× 槽位浪费"**作废**（那是全局 `slot_bytes` 的显示值，不是实际分配用的步长）。
+2. **驻留机制默认全关**：`prefetch=0 second-chance=0`，plan 行也写明
+   "no region asked for: no staging source on this run (NINFER_PREFETCH_MODE / PRED_RING / PREFETCH_SIGNAL)"。
+3. 开 `NINFER_PREFETCH_MODE=1` 后：
+
+| | upload | read_calls | streamed_layers | decode |
+|---|---|---|---|---|
+| 默认 | 13,386.9 MiB | 5,946 | 890 | 10.4 |
+| `PREFETCH_MODE=1` | **11,104.6 MiB（−17%）** | 6,559 | 855 | 9.4（噪声内） |
+
+⇒ 预取区有效于"少搬字节"，但**没有转成 token/s**：省下的 2.3 GB 只值 ~0.3 s，
+而 decode 的墙在每层 ~1.1 ms 的 `ensure` 与 ~0.3 ms 的 `route`（⑧），不是字节总数。
+
+结论：**温区/预取这条线的边际收益已经很小**。真正的差别仍在那 48 GB 的索取量 vs ~22 GB 可用内存——
+除非把索取量降下来（per-bank 已最优）或换更小的槽（编码层已无膨胀），否则无法让全量常驻。
+下一步若还要提 tok/s，应回到 `route`（每层 0.3 ms 的整流同步）与 `ensure` 的提交/等待，而不是容量。

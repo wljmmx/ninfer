@@ -712,6 +712,21 @@ std::vector<std::uint64_t> bank_generation;
                          static_cast<unsigned long long>(resident),
                          static_cast<unsigned long long>(total));
             std::fflush(stderr);
+            {
+                std::uint64_t smin = ~std::uint64_t{0}, smax = 0, emin = ~std::uint64_t{0}, emax = 0;
+                for (std::size_t b = 0; b < banks.size(); ++b) {
+                    smin = std::min(smin, bank_stride[b]);
+                    smax = std::max(smax, bank_stride[b]);
+                    emin = std::min(emin, static_cast<std::uint64_t>(banks[b].entry_bytes));
+                    emax = std::max(emax, static_cast<std::uint64_t>(banks[b].entry_bytes));
+                }
+                std::fprintf(stderr, "[pool] strides %llu..%llu entries %llu..%llu | bank0 stride=%llu entry=%llu\n",
+                             static_cast<unsigned long long>(smin), static_cast<unsigned long long>(smax),
+                             static_cast<unsigned long long>(emin), static_cast<unsigned long long>(emax),
+                             static_cast<unsigned long long>(bank_stride.empty() ? 0 : bank_stride[0]),
+                             static_cast<unsigned long long>(banks.empty() ? 0 : banks[0].entry_bytes));
+                std::fflush(stderr);
+            }
         }
     }
 
