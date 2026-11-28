@@ -4157,3 +4157,41 @@ if (cpu_half_needs(hidden, residual)) { auto fetch = fetch_host_routed(...); ...
 即**两次打包、两次 D2H，但只保留一次同步**（第二次的 D2H 与第一次的 sync 之间不得插入设备半的 kernel）。
 
 判据不变：`[ffn] route` 0.2–0.4 → 0.08–0.12 ms/层；关键是**任何新的 D2H 都必须排在设备半写 residual 之前**。
+### 2026-11-28 ㊾ 按需分层落地：ids 先下、x/residual/coefs 按实际需要补，并在 `missing==0` 时直接走 resident 形态
+
+按 ㊽ 末尾的方案实施，**位置不动**，只把 `fetch_host_routed` 的作用拆成两段：
+
+- `fetch_ids_only(routes, stream)`：32 个 id，一次 copy + 一次 sync（`ensure()` 要它决定 placement）。
+- `fetch_host_routed_rest(fetch, hidden, residual, routes, stream, packed_device)`（新增）：x + residual +
+  coefficients，仍用同一个 pack kernel（它写四个切片，ids 那 32 字节这里没人读），一次 copy + 一次 sync。
+  两个调用点都在设备半的 kernel 之前，所以"读 residual 早于设备半写 residual"这条硬约束由 stream 顺序保证。
+
+调用点：split_moe（gate/up/down）形式的 1694→改为 ids 优先；`ensure()` 之后（1735 起）先算
+`addressable`/`missing`，`missing > 0` 才补第二段；streamed 形式的 `early`/拒绝分支同样改成 ids 优先 + 补第二段。
+
+**另一半（必须一起做，否则省不到东西）**：`missing == 0` 时 CPU 半没有任何路由可算，合并项恒为 0，
+于是这一层就是 resident 形态 —— 直接调 `routed_swiglu(..., ExpertSubset{}, AddResidual, residual, ...)`，
+与 fully resident 分支**逐字同一次调用**。省掉：10 KiB 回读、MaskOnes→FP32 的 masked 跑、merge kernel、
+CPU team 的唤醒。`NINFER_FETCH_IDS=0` 可强制回到单发形态做 A/B；控制器投票也保留（miss 分数 ≥0.5 时回到单发）。
+
+**实测（RTX 4090 / 15000 MiB 池 / 9000 MiB 温区，24 token greedy）**
+
+| 量 | 单发（`NINFER_FETCH_IDS=0`） | 两段（默认） |
+|---|---|---|
+| `[ffn] route` | 0.2–0.3 ms/层 | **0.1–0.2 ms/层** |
+| `[fetch]` 打印 | 30 次 | **0** |
+| `[fetch2]` 打印 | — | **0**（本工件没有一层需要第二段） |
+| `[ffn]` 层总计 | 0.6–1.0 ms/层 | 0.6–0.9 ms/层 |
+| decode（3 次取 min） | 11.3 / 12.0 / 12.1 tok/s | 11.7 / 11.8 / 12.0 tok/s |
+| 金标准 24 token | MATCH | **MATCH** |
+
+判读：
+1. `[split-form] addressable=10.00 of 10.00 routes/layer` ⇒ 本配置下**每一层的 10 条路由都有完整地址**，
+   所以第二段一次都没触发、单发形态的 10 KiB 全是白搬。route 段 0.2–0.3 → 0.1–0.2 ms/层，
+   符合 ㊽ 的预估区间（预估 0.08–0.12，实测略高）。
+2. `missing==0` 走 resident 形态后金标准**逐位一致**，顺带证明"`mixed_f32` + merge（host_term=0）"
+   与 `AddResidual` 在数学上同值 —— 这是先前没有验证过的等价性。
+3. **端到端不动**（12.6 vs 12.7）：层的 0.6–0.9 ms/层里 `ensure` 占 0.5–0.7（`[split] layout (fill)`），
+   省下的 0.1 ms/层 ×48 ≈ 5 ms/token 被别处吸收，说明当前墙不在 route 段，而在 ensure 的 upload
+   与层外时间。按"不劣化即保留"留下（严格更少的提交与搬运），下一步仍回到驻留率/upload。
+

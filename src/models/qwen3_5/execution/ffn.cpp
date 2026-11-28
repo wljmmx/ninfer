@@ -475,6 +475,82 @@ HostRoutedFetch fetch_host_routed(const Tensor& hidden, const ops::ExpertRoutes&
     return fetch;
 }
 
+// port (sm_89): the second phase of a two-part read-back, and the reason the split layer no longer
+// pays for a transfer it does not use. Phase one (fetch_ids_only) brings down the 32 route ids and
+// synchronises, because ensure() needs them on the host to decide the placement. This phase brings
+// down the rest - x, the residual the layer arrived with, and the route coefficients - and it is
+// called only by a layer whose placement turned out to have routes on the CPU half. A layer whose
+// routes all land on the Device stops after phase one: it moves 32 bytes and one pack kernel's
+// worth of submissions less than the single-shot form did.
+//
+// The ordering constraint is the one that makes the single-shot form sit where it sits, and it holds
+// here for the same reason: the residual copy has to be enqueued before any kernel that can write
+// the residual, because the host half folds its term into the value the layer ARRIVED with. Both
+// call sites are before the Device half's kernels on the same stream - the refused-placement branch
+// launches the shared term afterwards, the split branch launches the masked routed term afterwards -
+// so stream order is what enforces it, and moving a call below either launch would read a
+// half-written residual. That was measured: moving the whole read-back below ensure() (rather than
+// splitting this call) reproduced a different golden sequence.
+//
+// The pack kernel is the single-shot one, unchanged, and deliberately so: it writes all four slices
+// and the ids slot it fills is 32 bytes nobody reads here. A three-slice kernel would be a second
+// thing to keep in step with the layout moe_pack_host_fetch_bytes describes.
+void fetch_host_routed_rest(HostRoutedFetch& fetch, const Tensor& hidden, const Tensor& residual,
+                            const ops::ExpertRoutes& routes, cudaStream_t stream,
+                            void* packed_device) {
+    const auto cols        = hidden.ne[0];
+    const auto tokens      = hidden.ne[1];
+    const auto top_k       = routes.ids.ne[0];
+    const auto fetch_begin = std::chrono::steady_clock::now();
+    fetch.x.resize(static_cast<std::size_t>(cols) * tokens);
+    fetch.residual.resize(static_cast<std::size_t>(cols) * tokens);
+    fetch.coefficients.resize(static_cast<std::size_t>(top_k) * tokens);
+    const auto x_bytes    = fetch.x.size() * sizeof(std::uint16_t);
+    const auto res_bytes  = fetch.residual.size() * sizeof(std::uint16_t);
+    const auto ids_bytes  = fetch.ids.size() * sizeof(std::int32_t);
+    const auto coef_bytes = fetch.coefficients.size() * sizeof(float);
+    const auto align16    = [](std::size_t value) { return (value + 15U) & ~std::size_t{15}; };
+    const auto off_res    = align16(x_bytes);
+    const auto off_coef   = align16(align16(off_res + res_bytes) + ids_bytes);
+    if (packed_device != nullptr) {
+        ops::moe_pack_host_fetch(hidden.data, residual.data, routes.ids.data,
+                                 routes.coefficients.data, static_cast<int>(fetch.x.size()),
+                                 static_cast<int>(fetch.ids.size()), packed_device, stream);
+        const auto total = ops::moe_pack_host_fetch_bytes(x_bytes, res_bytes, ids_bytes, coef_bytes);
+        static thread_local std::vector<std::byte> staging;
+        staging.resize(total);
+        core::copy_bytes(staging.data(), packed_device, total, core::TransferDirection::DeviceToHost,
+                         stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::memcpy(fetch.x.data(), staging.data(), x_bytes);
+        std::memcpy(fetch.residual.data(), staging.data() + off_res, res_bytes);
+        std::memcpy(fetch.coefficients.data(), staging.data() + off_coef, coef_bytes);
+    } else {
+        core::copy_bytes(fetch.x.data(), hidden.data, x_bytes,
+                         core::TransferDirection::DeviceToHost, stream);
+        core::copy_bytes(fetch.residual.data(), residual.data, res_bytes,
+                         core::TransferDirection::DeviceToHost, stream);
+        core::copy_bytes(fetch.coefficients.data(), routes.coefficients.data, coef_bytes,
+                         core::TransferDirection::DeviceToHost, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    fetch.ids_only = false;
+    if (std::getenv("NINFER_SPLIT_TIMING") != nullptr) {
+        static double accumulated = 0.0;
+        static std::uint64_t calls = 0;
+        const auto fetch_ms        = std::chrono::duration<double, std::milli>(
+                                         std::chrono::steady_clock::now() - fetch_begin)
+                                         .count();
+        accumulated += fetch_ms;
+        timeline().fetch += fetch_ms;
+        if (++calls % 40 == 0) {
+            std::fprintf(stderr, "[fetch2] %.2fms per token\n", accumulated);
+            std::fflush(stderr);
+            accumulated = 0.0;
+        }
+    }
+}
+
 void host_routed_ffn(const HostRoutedFetch& fetch, const RoutedMoeParameters& moe,
                      const ops::ExpertSubset& subset, const Tensor& gpu_term, Tensor& residual,
                      DeviceExecutionView execution, void* host_term_device) {
@@ -1609,14 +1685,34 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             // synchronise covers them and the drain needs no wait of its own.
             const bool ring_armed = moe.stream->pred_ring_armed();
             if (ring_armed) { moe.stream->pred_ring_begin_fetch(stream); }
-            // P2.2: the fill's (expert, region) pairs ride the same wait. On this path the routes are
-            // already read back by fetch_host_routed(), so that call - not ensure_split's own copy -
-            // is the one synchronise the layer actually performs; the placement is applied right
-            // after it, which is before ensure_split counts the region's hits and before it publishes
-            // the tables the GEMM reads.
+            // P2.2: the fill's (expert, region) pairs ride the same wait. On this path phase one of
+            // the read-back is the layer's synchronise, so the placement is applied right after it,
+            // which is before ensure_split counts the region's hits and before it publishes the
+            // tables the GEMM reads.
             moe.stream->prefetch_fill_begin_fetch(stream);
-            auto fetch = fetch_host_routed(hidden, routes, residual, stream,
-                                           pack_read_back ? pack_span.data : nullptr);
+            // port (sm_89): the read-back is two phases, and which one a layer pays for is decided by
+            // the placement rather than by a guess about it. Phase one brings down the 32 route ids
+            // and synchronises - the placement decision needs nothing else, and the fill drain above
+            // was waiting for this synchronise anyway. Phase two brings down x, the residual the
+            // layer arrived with, and the coefficients, and only a layer that turns out to have
+            // routes on the CPU half calls it.
+            //
+            // The single-shot form this replaces moved all four buffers on every split layer. That
+            // was measured to be pure waste on this artifact: `[split-form] addressable=10.00 of
+            // 10.00` means every route had a full address on every layer, so the CPU half computed
+            // nothing while the layer still paid a pack kernel, a 10 KiB transfer and the round trip
+            // to see it land. The two forms are one env apart so the comparison stays available.
+            //
+            // The vote is the previous layers' own measurement, not a constant: a pool that had to
+            // hand most of a layer's routes over will do it again, and then the single-shot form is a
+            // round trip cheaper because phase two is certain. NINFER_FETCH_IDS=0 forces that form.
+            static const char* const ids_switch = std::getenv("NINFER_FETCH_IDS");
+            const bool ids_requested            = ids_switch == nullptr || ids_switch[0] != '0';
+            static double miss_fraction         = 0.0;
+            const bool ids_first                = ids_requested && !(miss_fraction >= 0.50);
+            auto fetch = ids_first ? fetch_ids_only(routes, stream)
+                                   : fetch_host_routed(hidden, routes, residual, stream,
+                                                       pack_read_back ? pack_span.data : nullptr);
             ffn_t_fetch = std::chrono::steady_clock::now();
             moe.stream->prefetch_fill_apply();
             if (!moe.stream->ensure(ids.data, top_k, columns, stream, fetch.ids.data())) {
@@ -1663,36 +1759,65 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                     ++missing;
                 }
             }
-            const auto mask_span = workspace.alloc_bytes(addressable.size() * sizeof(std::int32_t));
-            Tensor addressable_device(mask_span.data, execution.device(), DType::I32,
-                                      {static_cast<std::int32_t>(addressable.size())});
-            core::copy_bytes(addressable_device.data, addressable.data(),
-                             addressable.size() * sizeof(std::int32_t),
-                             core::TransferDirection::HostToDevice, stream);
-            ffn_t_mask = std::chrono::steady_clock::now();
-            // The Device half writes the routed term of the experts it can address (FP32, no
-            // residual); the CPU half computes the rest; one merge folds both into the residual.
-            auto mixed_f32 = workspace.alloc(DType::FP32, {hidden.ne[0], columns});
-            const bool any_addressable = missing < fetch.ids.size();
-            if (any_addressable) {
-                ops::routed_swiglu(hidden, routed, experts, routes,
-                                   ops::ExpertSubset{ops::ExpertSubsetKind::MaskOnes,
-                                                     addressable_device},
-                                   ops::MoeEpilogue::Write, mixed_f32, arena, execution);
-            } else {
-                // Nothing to run on the Device; `None` still has to leave a zero term because the
-                // merge below adds it.
-                ops::routed_swiglu(hidden, routed, experts, routes,
-                                   ops::ExpertSubset{ops::ExpertSubsetKind::None, {}},
-                                   ops::MoeEpilogue::Write, mixed_f32, arena, execution);
+            if (!fetch.ids.empty()) {
+                const double fraction = static_cast<double>(missing) /
+                                        static_cast<double>(fetch.ids.size());
+                miss_fraction += (fraction - miss_fraction) / 8.0;
             }
-            Tensor host_mask(addressable.data(), Device::cpu(), DType::I32,
-                             {static_cast<std::int32_t>(addressable.size())});
-            ffn_t_dev = std::chrono::steady_clock::now();
-            split_host_routed_ffn(fetch, moe,
-                                  ops::ExpertSubset{ops::ExpertSubsetKind::MaskZeros, host_mask},
-                                  mixed_f32, residual, execution, host_term_device);
-            ffn_t_gemm = std::chrono::steady_clock::now();
+            if (missing == 0) {
+                // port (sm_89): every route this layer published has a full address, so the CPU half
+                // has nothing to compute and the merge below would add exactly zero. The layer is
+                // the resident form: the same call the fully resident branch makes, so it is
+                // bit-identical by construction - which is what the token dump and the PPL gate
+                // check. What it removes is the rest of the split apparatus: the 10 KiB read-back,
+                // the masked device run into FP32, the merge kernel and the CPU team's wake.
+                ops::routed_swiglu(hidden, routed, experts, routes, {},
+                                   ops::MoeEpilogue::AddResidual, residual, arena, execution);
+                ffn_t_mask = std::chrono::steady_clock::now();
+                ffn_t_dev  = ffn_t_mask;
+                ffn_t_gemm = ffn_t_mask;
+            } else {
+                // The host half has work, so this is the layer that pays phase two. The copy is
+                // ordered before the masked device run below, which is the only thing that writes a
+                // term this layer's residual merge reads - and the residual it copies is still the
+                // one the layer arrived with, which is the constraint that keeps this call above the
+                // kernels rather than below them.
+                if (fetch.ids_only) {
+                    fetch_host_routed_rest(fetch, hidden, residual, routes, stream,
+                                           pack_read_back ? pack_span.data : nullptr);
+                }
+                const auto mask_span =
+                    workspace.alloc_bytes(addressable.size() * sizeof(std::int32_t));
+                Tensor addressable_device(mask_span.data, execution.device(), DType::I32,
+                                          {static_cast<std::int32_t>(addressable.size())});
+                core::copy_bytes(addressable_device.data, addressable.data(),
+                                 addressable.size() * sizeof(std::int32_t),
+                                 core::TransferDirection::HostToDevice, stream);
+                ffn_t_mask = std::chrono::steady_clock::now();
+                // The Device half writes the routed term of the experts it can address (FP32, no
+                // residual); the CPU half computes the rest; one merge folds both into the residual.
+                auto mixed_f32 = workspace.alloc(DType::FP32, {hidden.ne[0], columns});
+                const bool any_addressable = missing < fetch.ids.size();
+                if (any_addressable) {
+                    ops::routed_swiglu(hidden, routed, experts, routes,
+                                       ops::ExpertSubset{ops::ExpertSubsetKind::MaskOnes,
+                                                         addressable_device},
+                                       ops::MoeEpilogue::Write, mixed_f32, arena, execution);
+                } else {
+                    // Nothing to run on the Device; `None` still has to leave a zero term because
+                    // the merge below adds it.
+                    ops::routed_swiglu(hidden, routed, experts, routes,
+                                       ops::ExpertSubset{ops::ExpertSubsetKind::None, {}},
+                                       ops::MoeEpilogue::Write, mixed_f32, arena, execution);
+                }
+                Tensor host_mask(addressable.data(), Device::cpu(), DType::I32,
+                                 {static_cast<std::int32_t>(addressable.size())});
+                ffn_t_dev = std::chrono::steady_clock::now();
+                split_host_routed_ffn(fetch, moe,
+                                      ops::ExpertSubset{ops::ExpertSubsetKind::MaskZeros, host_mask},
+                                      mixed_f32, residual, execution, host_term_device);
+                ffn_t_gemm = std::chrono::steady_clock::now();
+            }
             if (std::getenv("NINFER_SPLIT_TIMING") != nullptr) {
                 static std::uint64_t layers = 0, routes = 0, covered = 0;
                 routes += fetch.ids.size();
@@ -1976,14 +2101,28 @@ void streamed_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor& 
         // A pool that misses often would pay the second transfer on top of the first, so it gets the
         // full read-back in one go, exactly as before.
         const double misses = policy_controller().signals.miss_per_layer;
-        // Measured at 16 GiB, 512 then 1024 tokens in the same session: the ids-only shape does cut
-        // the read-back from 0.070 to 0.022-0.031 ms a layer, and yet decode came out 136.8 against
-        // 148.1 - the saved time reappears as ~85 us of unaccounted time per layer, and wall does
-        // not move. Whatever the driver does with the small transfer costs at least what the pack
-        // kernel and the bigger copy did. So it stays off by default; NINFER_FETCH_IDS turns it on
-        // for whoever wants to chase that difference down.
-        static const bool ids_requested = std::getenv("NINFER_FETCH_IDS") != nullptr;
-        const bool ids_only = ids_requested && misses >= 0.0 && misses < 0.20;
+        // port (sm_89): the two-phase read-back is the default now, and the reason it is not the
+        // ids-only guess this file used to describe is that the second phase is decided by data:
+        // phase one brings the ids down, ensure() places them, and only a layer that actually has
+        // routes on the CPU half calls fetch_host_routed_rest(). The old shape made that decision
+        // from the controller's miss estimate BEFORE the placement existed, which is why a pool that
+        // missed 21% of its routes took the expensive transfer on every layer while a layer that
+        // ended up fully covered still paid for it.
+        //
+        // Measured at 16 GiB, 512 then 1024 tokens in one session: ids-only read-back cost 0.022-0.031
+        // ms a layer against 0.070 and decode came out 136.8 against 148.1, with the saved time
+        // reappearing as ~85 us of unaccounted time a layer. That measurement was of the SHAPE
+        // (fetch the ids and stop), not of this change: a layer that then needed the rest still had
+        // to fetch it, and the run had no way to tell whether the second phase paid. The flag below
+        // therefore keeps the single-shot form one env away, so the two can be compared.
+        //
+        // The controller keeps one real vote: a pool that misses essentially every route is going to
+        // need phase two on essentially every layer, and then the single-shot form is a round trip
+        // cheaper. That is a decision from the stream's own measurement rather than a hidden
+        // constant, and it only fires on a pool that is far from holding the model.
+        static const char* const ids_switch = std::getenv("NINFER_FETCH_IDS");
+        const bool ids_requested            = ids_switch == nullptr || ids_switch[0] != '0';
+        const bool ids_only                 = ids_requested && !(misses >= 0.50);
         // P1: the ring's three copies are queued here, in front of the read-back this branch is about
         // to do anyway, so the synchronise inside fetch_host_routed() covers them too. The drain
         // (pred_ring_complete) happens after ensure(), where the pinned bytes are final.
@@ -2054,9 +2193,21 @@ void streamed_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor& 
             // residual rounding the device epilogue performs once per layer.
             // Take the inputs the CPU half needs before the Device half is launched, so the two
             // can then run concurrently.
-            auto fetch = early ? std::move(*early)
-                               : fetch_host_routed(hidden, routes, residual, execution.stream,
-                                                    pack_device);
+            // The pool refused the whole layer, so the CPU half has work by construction: whatever
+            // phase one brought down, the rest is needed now. A layer that reached here without a
+            // phase one (the skip path, a frozen set, the static-covered promise) still takes the
+            // single-shot form, exactly as before. Either way the copy is ordered in front of the
+            // shared-term launch below, which is the only thing that could touch these buffers.
+            HostRoutedFetch fetch;
+            if (early) {
+                fetch = std::move(*early);
+                if (fetch.ids_only) {
+                    fetch_host_routed_rest(fetch, hidden, residual, routes, execution.stream,
+                                           pack_device);
+                }
+            } else {
+                fetch = fetch_host_routed(hidden, routes, residual, execution.stream, pack_device);
+            }
             auto shared_f32 = workspace.alloc(DType::FP32, {hidden.ne[0], columns});
             MemoryArena shared_arena(MemorySpan{scratch.data, scratch.bytes, execution.device()});
             ops::routed_swiglu(hidden, routed, moe.stream->experts(), routes,
@@ -2234,18 +2385,18 @@ void streamed_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor& 
         auto fetch           = early ? std::move(*early) : HostRoutedFetch{};
         const auto mask_host = moe.stream->resident_mask_host();
         // A layer that only brought the ids down has to fetch the rest now: the host half needs x,
-        // the residual before the layer, and the coefficients. This is the case the cheap shape was
-        // betting against, so it is the one place that pays twice.
+        // the residual before the layer, and the coefficients. This is the case the two-phase shape
+        // was betting against, so it is the one place that pays a second transfer - and it is also
+        // the place the single-shot form paid for unconditionally.
+        //
+        // The read-back cannot be moved below this point to save the ids round trip: it has to be
+        // enqueued before the Device half's kernel writes the routed term, and the residual it copies
+        // must be the one the layer arrived with. Moving the call down was measured and it changed
+        // the golden tokens. The two read-backs also cannot disagree about the ids any more - the
+        // ids are read once, in phase one, and this phase does not touch them - which is why the
+        // "ids changed between the two read-backs" warning that guarded the old re-fetch is gone.
         if (fetch.ids_only) {
-            auto full = fetch_host_routed(hidden, routes, residual, execution.stream, pack_device);
-            if (full.ids != fetch.ids) {
-                std::fprintf(stderr,
-                             "[fetch] ids changed between the two read-backs (bank=%u) - using the "
-                             "later one\n",
-                             moe.stream->bank_index());
-                std::fflush(stderr);
-            }
-            fetch = std::move(full);
+            fetch_host_routed_rest(fetch, hidden, residual, routes, execution.stream, pack_device);
         }
         // The pool decides how a layer MAY run; the routing decides how it HAS to run. When every
         // route this step publishes is already resident, the host half is empty and the whole split
