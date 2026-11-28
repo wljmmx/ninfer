@@ -33,6 +33,11 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
         }
 
         qwen3_5::OrdinaryDecodeState& ordinary = state.frame;
+        // port (sm_89): a token's 80-118 ms is 48 ms of layers and about 32 ms that nothing has
+        // attributed yet, so the lambda's four phases are timed. `[layer]` already covers the inside of
+        // `card.ordinary_decode_batch`'s layer loop; this says how the rest divides.
+        const bool phase_timing = std::getenv("NINFER_STAGE_TIMING") != nullptr;
+        const auto phase_a      = std::chrono::steady_clock::now();
         // V10-12: direction named at the call site.
         core::copy_bytes(ordinary.ingress.data, &state.host_ingress,
                          sizeof(qwen3_5::OrdinaryDecodeIngress),
@@ -47,6 +52,7 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
         // window the PLE stage builds is one column wide across these rows.
         card.set_ple_lanes(std::span<const std::int32_t>(
             state.host_ingress.ple_slots.data(), static_cast<std::size_t>(batch_size)));
+        const auto phase_b = std::chrono::steady_clock::now();
 
         Tensor tokens             = ordinary.tokens.slice(0, 0, batch_size);
         Tensor cache_positions    = ordinary.cache_positions.slice(0, 0, batch_size);
@@ -60,15 +66,38 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
 
         card.ordinary_decode_batch(tokens, cache_positions, rope_positions, kv_rows, state_sources,
                                    state_destinations, envelope, hidden, logits);
+        const auto phase_c = std::chrono::steady_clock::now();
         ops::scatter(hidden, state_destinations, state.continuation_hidden_store,
                      state.execution.device.stream);
+        const auto phase_d = std::chrono::steady_clock::now();
         ops::sample(logits, sampled,
                     dimension(state.execution.parameters.model.resources().public_token_count),
                     ordinary.sampling, cache_positions, ops::kSamplePurposeDecode,
                     state.execution.work, state.execution.device.stream);
+        const auto phase_e = std::chrono::steady_clock::now();
         core::copy_bytes(&state.host_egress, ordinary.egress.data,
                          sizeof(qwen3_5::OrdinaryDecodeEgress),
                          core::TransferDirection::DeviceToHost, state.execution.device.stream);
+        if (phase_timing) {
+            const auto ms = [](auto from, auto to) {
+                return std::chrono::duration<double, std::milli>(to - from).count();
+            };
+            static double sum[5] = {};
+            static std::uint64_t rounds = 0;
+            sum[0] += ms(phase_a, phase_b); // ingress copy + TextContext
+            sum[1] += ms(phase_b, phase_c); // the model: embedding, layers, final norm, head
+            sum[2] += ms(phase_c, phase_d); // scatter
+            sum[3] += ms(phase_d, phase_e); // sample over the full vocabulary
+            sum[4] += ms(phase_e, std::chrono::steady_clock::now()); // egress copy
+            if (++rounds % 8 == 0) {
+                std::fprintf(stderr,
+                             "[phase] prep=%.1f model=%.1f scatter=%.1f sample=%.1f egress=%.1f ms "
+                             "per round\n",
+                             sum[0] / 8.0, sum[1] / 8.0, sum[2] / 8.0, sum[3] / 8.0, sum[4] / 8.0);
+                std::fflush(stderr);
+                for (double& v : sum) { v = 0.0; }
+            }
+        }
     };
 }
 

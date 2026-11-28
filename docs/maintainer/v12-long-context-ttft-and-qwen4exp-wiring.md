@@ -3808,3 +3808,22 @@ const bool batch_submit = [&] {
 **正确的切分点**：在 `ordinary_batch_body` 生成器内部按阶段打点
 （embedding/PLE → 层循环 → final-norm → 输出头 → 采样）。层循环那 48 ms 已由 `[layer]` 覆盖，
 所以要量的是它前后两段，即那 ~32 ms。
+### 2026-11-28 ㉟ 五段分账：**100% 在 `card.ordinary_decode_batch` 内**，层外的那 ~30–56 ms 也在它里面
+
+`decode.cpp` 的 lambda（30–72 行）分五段打点，实测：
+
+```
+[phase] prep=0.0  model=77.4  scatter=0.0  sample=0.0  egress=0.0 ms per round
+[phase] prep=0.0  model=103.9 scatter=0.0  sample=0.0  egress=0.0 ms per round
+```
+
+⇒ 只有 `model` 段有耗时（77–104 ms），其余四段（ingress/PLE slot 设置、scatter、**采样**、egress）**全部 0.0 ms**。
+
+而 `[layer]` 在同期是 0.81–1.54 ms/层 × 48 = **39–74 ms**。
+
+⇒ **层外那 ~30–56 ms 在 `TextContext::ordinary_decode_batch` 内部、层循环之外** ——
+即 embedding / PLE 查表 / final-norm / **输出头 GEMV（248k × 2560）** 这几步。
+
+已排除：采样（0.0 ms，只入队）、scatter（0.0）、ingress/egress 拷贝（0.0）。
+
+下一步：在 `TextContext::ordinary_decode_batch` 里对这四步各打一个点，即可锁定那 30–56 ms 的归属。
