@@ -48,21 +48,48 @@ public:
         return pool;
     }
 
-    // Copies every job, then returns. Serial when the pool is disabled or tiny.
+    // Copies every job, then returns. Serial when the pool is disabled or the work is too small to be
+    // worth waking it.
+    //
+    // port (sm_89): "too small" is measured in BYTES, not in the number of jobs. A turn's host copies
+    // are one to three jobs - an expert's image is contiguous in the artifact, so it arrives as one
+    // job - and the old test (`jobs.size() < 4`) therefore sent every turn down the serial path while
+    // the pool's other workers sat idle. Measured on the split layer: `[upload] collect=0.36-0.46ms
+    // ... mb=2.32-3.36` per turn, which is exactly one core's memcpy rate for those bytes, against
+    // `submit=0.025-0.029ms` for the DMA. Splitting the bytes is exact for memcpy, so the pool is
+    // handed roughly one chunk per worker instead.
     void run(const std::vector<CopyJob>& jobs) {
         if (jobs.empty()) { return; }
-        if (workers_.empty() || jobs.size() < 4) {
+        std::size_t total_bytes = 0;
+        for (const auto& job : jobs) { total_bytes += job.bytes; }
+        // Below this the wake costs more than the copy: 256 KiB is ~26 us of one-core memcpy, which is
+        // the order of a condition-variable notify plus the workers' first load.
+        constexpr std::size_t kSerialBytes = 256 * 1024;
+        if (workers_.empty() || total_bytes < kSerialBytes) {
             for (const auto& job : jobs) {
                 std::memcpy(job.destination, job.source, job.bytes);
             }
             return;
         }
+        // One chunk per worker, at least 64 KiB each so a chunk is never dominated by its own setup.
+        const std::size_t chunk = std::max<std::size_t>(
+            64 * 1024, (total_bytes + workers_.size() - 1) / workers_.size());
+        chunked_.clear();
+        chunked_.reserve(workers_.size() * 2);
+        for (const auto& job : jobs) {
+            for (std::size_t offset = 0; offset < job.bytes;) {
+                const std::size_t bytes = std::min(chunk, job.bytes - offset);
+                chunked_.push_back(CopyJob{job.destination + offset,
+                                           static_cast<const std::byte*>(job.source) + offset, bytes});
+                offset += bytes;
+            }
+        }
         {
             std::lock_guard<std::mutex> guard(mutex_);
-            jobs_    = &jobs;
+            jobs_    = &chunked_;
             cursor_  = 0;
             done_    = 0;
-            total_   = jobs.size();
+            total_   = chunked_.size();
         }
         { std::lock_guard<std::mutex> guard(start_mutex_); start_epoch_.fetch_add(1); }
         start_cv_.notify_all();
@@ -129,6 +156,9 @@ private:
     }
 
     std::vector<std::thread> workers_;
+    // The chunked view of the last run()'s jobs. It has to outlive the workers' reads, which it does:
+    // run() does not return until every worker has arrived at the barrier.
+    std::vector<CopyJob> chunked_;
     std::mutex mutex_;
     std::mutex start_mutex_;
     std::condition_variable start_cv_;
