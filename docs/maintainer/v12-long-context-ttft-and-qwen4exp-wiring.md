@@ -4042,3 +4042,37 @@ cuda_graph                  true  [default]
 
 ⇒ 第 2 项要量的不是 `ops::linear` 内部，而是**每层从进入 `[layer]` 到各 op 之间的那段编排开销**：
 建议在 `[layer]` 计时里再插 2 个点（进入层 / 第一个 kernel 之前），差值即为编排开销。
+### 2026-11-28 ㊺ 更正：route 回读只有 **0.072–0.075 ms/层**（代码里早有实测），24 ms 的主项是每 op 的提交
+
+`ffn.cpp:320-390` 的注释记录了前人已经做过的工作：
+
+```
+// polling cudaStreamQuery instead of blocking on the stream was measured and changed nothing
+// (fetch 0.072-0.075 ms/layer either way, decode 152.9 vs 152.9 at 16 GiB). The 10 KiB copy itself
+// is ~3 us at 3 GB/s, so the cost is not the bytes and not the wait primitive: it is the round trip
+// to observe device progress at all. Removing it needs the host to stop observing - a device-side
+// decision, or a speculative run replayed at the token boundary - not a cheaper way to wait.
+```
+
+⇒ 三条更正：
+
+1. **ids 回读 = 0.072–0.075 ms/层**（32 个 id ≈ 10 KiB），×48 = **3.5 ms/token**，不是我估的 10–19 ms；
+2. **换等待原语（轮询 vs 阻塞）已被实测排除**（fetch 完全相同、decode 相同）；
+3. 前人结论与我 ㊷ 的判断一致：要去掉它必须让**主机不再观测**（设备侧决策或"按 token 边界重放"），
+   不是换个更便宜的方式等。
+
+所以 `[ffn]` 里 1.20 ms/层 的构成（修正后）：
+
+| 段 | 每层 |
+|---|---|
+| `ensure`（上传，已到 PCIe 墙） | 0.70 ms |
+| ids 回读 + sync | **0.075 ms** |
+| 其余（route kernel、select_routes、gate_up/down/swiglu 等 6–8 次提交） | **~0.4 ms** |
+
+⇒ **每 op ≈ 35–50 µs** 才是"ffn 其余 24 ms/token"的真身，而合理值是 8–12 µs。
+
+下一步（收窄后的唯一靶子）：**每次提交的那 35–50 µs 花在哪**。可查项按顺序：
+① `ops::linear`/`ops::routed_swiglu` wrapper 的实参构造（`Operands` 聚合、`Tensor` 视图）；
+② `work_.scope()` / arena 分配与 `reset`；
+③ `require_tensor_shape` 等校验链；
+④ 每层 `nvtx::ScopedRange` 的多次进出。
