@@ -3106,3 +3106,24 @@ C++ 直接 `std::terminate()` —— 这正是"无活跃异常"的 terminate（�
 
 本轮**没有**落地这段代码：它要动 workspace 分配 + `dot32` 的 int8 分支 + linear/expert 两条路径，
 半验证的版本违反"正确性优先"，所以只把设计与账登记在此，下一步按上面的顺序实现。
+### 2026-11-28 ③ prefill 逐核对比：我们的 prefill MoE 比参考件快 18×，两边 prefill 都是主机受限
+
+层数更正：**48 层**（`grid=(20,55,1)` 的 prefill 发射数正好 48；之前按 210/7 推的 30 层作废）。
+每层每 token 的 ggml GEMV 是 7.6 次（8712 / 24 passes / 48 层）。
+
+| 工件 | 内核（grid） | 单次 | ×48 层 |
+|---|---|---|---|
+| 参考 v5_e2 | `grouped_integer_down` (4096,1,1) | **21.6 ms** | **1.05 s** |
+| 参考 v5_e2 | `grouped_q4_gate_up` (4096,1,1) | 双峰（211 µs / 11 ms） | 0.57 s |
+| 我们 IQ3 | `routed_swiglu_down` (20,55,1) | **1.19 ms** | 57 ms |
+| 我们 IQ3 | `routed_swiglu_gate_up` (5,550,1) | **0.87 ms** | 42 ms |
+
+⇒ 我们的 prefill MoE 每层比参考件的 `grouped_*` 快 **~18 倍**（down 1.19 ms vs 21.6 ms）。
+而我们 prefill 总耗时是 **4.9 s**（11.6 tok/s × 57 token），MoE 只占 0.1 s、全部 GPU 约 0.4–0.5 s
+⇒ **prefill 的 90% 在主机侧**，与 decode 同一个病。
+
+`q5_rowsplit_gemm_mma` 的 59–75 µs 也定位了：grid=**(1,40,1)**，**只有 40 个 CTA**（K 切 40 片），
+128 SM 里只用 31% ⇒ 是"波前饥饿"，不是带宽。它只出现在 prefill，合计 ~6 ms / 4.9 s，改它没有意义。
+
+结论：**prefill 不该继续在 GPU 侧做**，下一步必须是主机侧时间线（逐层 route/ensure/upload/wait/split/cpu-half）。
+已测得 `[upload]` 均值 0.89 ms/轮，prefill 每层 24 轮 × 48 层 ≈ **1.0 s**，是已定位的最大单项。
