@@ -3412,3 +3412,37 @@ decode 对照：`1.4 ms/层`（ensure 1.1、route 0.3）。
 - 工件 29.8 GB、内存空闲 52.8 GB ⇒ 整份专家集可常驻内存；
 - 温区 9 GB → 30 GB，`upload=13386.9 MiB`、`read_calls=5946` **完全不变** ⇒ 温区当前未生效，
   第 2 步消灭的是每 token 13.4 GB 的全部往返，而不是把它提速。
+### 2026-11-28 ⑱ 温区为什么不生效：不是策略、不是路径，是**槽位膨胀 1.88×**且 49 GB > 可用内存
+
+`[experts]` 行给全了数量关系（`NINFER_EXPERT_HOST_ARENA_MB` 各档都跑过）：
+
+```
+[experts] banks=48 slot=1048576 windows=0 pool=14829MiB host=0 arena=30000MiB ... want=49024MiB top_k=10 kept=1440
+[ctl] host split: free=22410 MiB | expert-arena=30000 MiB (reserve 8192 MiB) - OVERCOMMITS FREE RAM
+```
+
+手算（单位 MiB）：
+
+| 项 | 值 |
+|---|---|
+| 专家槽数 | 48 banks × 1024 experts = **49,152** |
+| 每槽 `slot_bytes` | 1 MiB |
+| ⇒ `want` | **49,152 MiB ≈ 48 GB** |
+| 工件里的专家数据 | 29.8 GB − 3.79 GB（非专家权重）= **26.0 GB** |
+| ⇒ 每个专家实际占用 | 26.0 GB / 49,152 = **0.53 MB** |
+| ⇒ **槽位浪费** | 1 MiB / 0.53 MB = **1.88×** |
+
+三条实测把成因钉死：
+
+1. 温区 9 GB / 30 GB / 45 GB：`upload` **始终 13,386.9 MiB**、`read_calls` **始终 5,946**（零复用）；
+2. 45 GB 时 `free=7600 MiB`、`copy` 从 1.25 s 爆到 **9.07 s**、decode **12.2 → 4.0 tok/s**
+   ⇒ 越界后是 Windows 分页，不是策略问题；
+3. 55 GB 时直接起不来（拒绝）。
+
+⇒ **结论：全量 48 GB 装不下（可用约 22 GB），而槽位按 1 MiB 定，比实际 0.53 MB 大一倍**。
+按实际大小建槽，全量只需 **26 GB**，30000 MiB 的温区就能**装下整个专家集**（56k 槽 > 49,152），
+`upload` 才有机会从 536 MB/token 掉到接近 0。
+
+下一步（明确的单点改动）：把 `max_entry_bytes` 从固定 1 MiB 改为"按该 bank 实际最大
+`image_bytes` 向上取整到 64 KiB"，并让 `slot_bytes` 随之变化；判据是
+`[experts]` 的 `want` 降到 ~26 GB、`upload` 显著下降、金标准不变。
