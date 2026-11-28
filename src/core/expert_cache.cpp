@@ -1924,6 +1924,35 @@ std::optional<std::uint32_t> ExpertCache::expert_slot(std::uint32_t bank,
 ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
     if (stream == nullptr) { stream = impl_->upload_stream; }
     const auto timing_begin = std::chrono::steady_clock::now();
+    // port (sm_89): one-shot ceiling probe for the leg that owns the layer. `CopyPool::run` moves the
+    // turn's bytes from the artifact mapping into pinned staging and measures 0.22-0.29 ms for
+    // 2.6-3.3 MiB, about ten gigabytes a second, even after the workers are handed equal chunks -
+    // which is the rate of ONE core. Before looking for a better channel, this asks whether pinned
+    // writes have any headroom on this box at all: the same 4 MiB, serial and through the pool.
+    // `NINFER_UPLOAD_BENCH=1`, printed once per process.
+    if (std::getenv("NINFER_UPLOAD_BENCH") != nullptr) {
+        static bool measured = false;
+        if (!measured && impl_->staging != nullptr && impl_->staging->size() >= (8U << 20)) {
+            measured        = true;
+            const std::size_t bytes = 4U << 20;
+            std::vector<std::byte> source(bytes);
+            std::memset(source.data(), 1, bytes);
+            auto* dest = static_cast<std::byte*>(impl_->staging->data());
+            const auto serial_begin = std::chrono::steady_clock::now();
+            std::memcpy(dest, source.data(), bytes);
+            const auto serial_end = std::chrono::steady_clock::now();
+            std::vector<CopyJob> single{CopyJob{dest, source.data(), bytes}};
+            CopyPool::instance().run(single);
+            const auto pool_end = std::chrono::steady_clock::now();
+            const auto rate     = [&](auto from, auto to) {
+                const double seconds = std::chrono::duration<double>(to - from).count();
+                return seconds > 0.0 ? static_cast<double>(bytes) / seconds / 1e9 : 0.0;
+            };
+            std::fprintf(stderr, "[bench] 4 MiB into pinned: serial %.2f GB/s | pool %.2f GB/s\n",
+                         rate(serial_begin, serial_end), rate(serial_end, pool_end));
+            std::fflush(stderr);
+        }
+    }
     // port (sm_89): the collect leg is the whole upload cost (submit measures 0.025-0.030 ms for the
     // same turn), and "collect" was one number covering six different things. They are stamped
     // separately here so the next question is read off the panel instead of guessed: the pick, the
