@@ -75,6 +75,113 @@ inline float block_dot_f32(const float* a, const float* b, int n) {
 #endif
 }
 
+// ---------------------------------------------------------------------------------------------------
+// A8 (int8 activation) — the form Strata uses, and the reason its CPU half is a class faster than the
+// float reference here. `iq_avx2_rows.inl` in strata-official: the weight grids stay UNSIGNED and the
+// ±1 sign is applied to the ACTIVATION, so `maddubs` takes a u8 grid side and an s8 activation side and
+// thirty-two weights leave in one instruction. That is only available when both halves work in int8:
+// ours takes BF16 activations on the device (`ggml_experts.cu: warp_row_dot(const __nv_bfloat16* x)`),
+// so this path is gated behind NINFER_MOE_A8 and is off by default — turning it on makes the two halves
+// agree only once the device side is flipped too, and it costs precision (int8 activations have 127
+// levels; the tree measured that on the CPU half at 9.08e-3 against an FP64 oracle).
+
+inline const std::int8_t* sign_table() {
+    static const auto table = [] {
+        static std::int8_t bytes[128][8];
+        for (int mask = 0; mask < 128; ++mask) {
+            for (int j = 0; j < 8; ++j) { bytes[mask][j] = ((mask >> j) & 1) ? -1 : 1; }
+        }
+        return &bytes[0][0];
+    }();
+    return table;
+}
+
+// One q8 scale per 256 values, laid out exactly like ggml's block_q8_K: the block scale is the
+// quantisation step of its own 256 values, so a weight block's float scale and this one multiply.
+inline void quantise_q8(const std::uint16_t* x, int n, float* scale, std::int8_t* qs) {
+    for (int b = 0; b * 256 < n; ++b) {
+        const int begin = b * 256;
+        const int end   = std::min(n, begin + 256);
+        float amax      = 0.0f;
+        for (int i = begin; i < end; ++i) {
+            const auto bits = x[i];
+            amax = std::max(amax, std::fabs(__bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&bits))));
+        }
+        const float d   = amax > 0.0f ? amax / 127.0f : 0.0f;
+        const float inv = d > 0.0f ? 1.0f / d : 0.0f;
+        for (int i = begin; i < end; ++i) {
+            const auto bits = x[i];
+            const float v   = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&bits));
+            qs[i] = static_cast<std::int8_t>(std::lrint(v * inv));
+        }
+        for (int i = end; i < begin + 256; ++i) { qs[i] = 0; }
+        scale[b] = d;
+    }
+}
+
+// IQ2_XXS (66 B) and IQ2_XS (74 B) against a quantised activation. Both are 8 sub-blocks of 32 values;
+// each sub-block is four 8-value grids. The whole expert path on this artifact is these two formats
+// (entry sizes divide to 2.07 and 2.32 bits per weight), so the down matrix's IQ4_NL stays on the
+// float leg for now.
+inline float a8_row_dot(const WeightBankView& bank, std::uint32_t expert, std::uint64_t row_bytes,
+                        std::size_t row, const float* act_scale, const std::int8_t* act_q) {
+#if defined(__AVX2__) || defined(_M_AVX2)
+    const auto plane = bank.plane(ExpertPlaneKind::Codes, expert);
+    const auto* base = static_cast<const std::uint8_t*>(plane.data) + row * row_bytes;
+    const auto format = bank.layout.format;
+    const bool xxs    = format == QType::GGML_IQ2_XXS;
+    const int blocks  = static_cast<int>(bank.layout.columns) / 256;
+    const auto* signs = sign_table();
+    float acc         = 0.0f;
+    for (int b = 0; b < blocks; ++b) {
+        const std::uint8_t* blk = base + static_cast<std::size_t>(b) * (xxs ? 66u : 74u);
+        const float dw          = core::detail::half_at(blk);
+        const std::uint8_t* qs  = blk + 2;
+        const std::int8_t* act  = act_q + 256 * b;
+        float block_sum         = 0.0f;
+        for (int ib = 0; ib < 8; ++ib) {
+            // IQ2_XXS: four 7-bit sign indices and a 4-bit scale live in one u32 after each four grids.
+            // IQ2_XS: each grid carries its own u16 (9-bit index + 7-bit sign) and the sub-block's two
+            // scales are the nibbles of one byte.
+            std::uint8_t masks[4];
+            float db[2] = {0.0f, 0.0f};
+            if (xxs) {
+                const std::uint32_t aux = core::detail::load_u32(qs + 8 * ib + 4);
+                for (int l = 0; l < 4; ++l) { masks[l] = core::kIq2xsSigns[(aux >> (7 * l)) & 127u]; }
+                db[0] = db[1] = dw * (0.5f + float(aux >> 28)) * 0.25f;
+            } else {
+                for (int l = 0; l < 4; ++l) {
+                    const std::uint16_t w = core::detail::load_u16(qs + 2 * (4 * ib + l));
+                    masks[l]              = core::kIq2xsSigns[w >> 9];
+                }
+                const std::uint8_t sc = qs[64 + ib];
+                db[0] = dw * (0.5f + float(sc & 0x0f)) * 0.25f;
+                db[1] = dw * (0.5f + float(sc >> 4)) * 0.25f;
+            }
+            std::int32_t half_sum[2] = {0, 0};
+            for (int l = 0; l < 4; ++l) {
+                const std::uint64_t grid = xxs ? core::kIq2xxsGrid[qs[8 * ib + l]]
+                                               : core::kIq2xsGrid[core::detail::load_u16(qs + 2 * (4 * ib + l)) & 511u];
+                const __m128i g8   = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&grid));
+                const __m128i sgn = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(signs + masks[l] * 8));
+                const __m128i av  = _mm_loadl_epi64(
+                    reinterpret_cast<const __m128i*>(act + 32 * ib + 8 * l));
+                const __m128i prod = _mm_maddubs_epi16(g8, _mm_sign_epi8(av, sgn));
+                const __m128i sum32 = _mm_madd_epi16(prod, _mm_set1_epi16(1));
+                half_sum[l / 2] += _mm_cvtsi128_si32(sum32) + _mm_extract_epi32(sum32, 1) +
+                                   _mm_extract_epi32(sum32, 2) + _mm_extract_epi32(sum32, 3);
+            }
+            block_sum += float(half_sum[0]) * db[0] + float(half_sum[1]) * db[1];
+        }
+        acc += block_sum * act_scale[b];
+    }
+    return acc;
+#else
+    (void)bank; (void)expert; (void)row_bytes; (void)row; (void)act_scale; (void)act_q;
+    throw std::logic_error("routed_swiglu CPU: the A8 leg needs AVX2");
+#endif
+}
+
 inline float block_dot(const float* a, const std::uint16_t* b, int n) {
 #if defined(__AVX2__) || defined(_M_AVX2)
     __m256 acc = _mm256_setzero_ps();
@@ -231,9 +338,23 @@ struct GgmlLayer {
         auto* product      = row_up + Hidden;
 
         const int tokens = invocation.tokens;
+        // A8 (see the block above): off unless asked for, and only on the two formats whose decoded
+        // grids are unsigned — that is what lets maddubs take them directly.
+        static const bool a8_asked = std::getenv("NINFER_MOE_A8") != nullptr;
+        const bool a8_ok =
+            a8_asked && gate.layout.format == up.layout.format &&
+            (gate.layout.format == QType::GGML_IQ2_XXS || gate.layout.format == QType::GGML_IQ2_XS) &&
+            Hidden % 256 == 0;
+        std::vector<float> act_scale;
+        std::vector<std::int8_t> act_q;
+        if (a8_ok) {
+            act_scale.resize(static_cast<std::size_t>(Hidden) / 256);
+            act_q.resize(static_cast<std::size_t>(Hidden));
+        }
         for (int t = 0; t < tokens; ++t) {
             const std::uint16_t* x = invocation.input + std::size_t(t) * std::size_t(Hidden);
             float* out_row         = invocation.output + std::size_t(t) * std::size_t(Hidden);
+            if (a8_ok) { quantise_q8(x, Hidden, act_scale.data(), act_q.data()); }
             for (int route = 0; route < TopK; ++route) {
                 const std::int32_t expert = invocation.ids[std::size_t(t) * TopK + route];
                 const float coefficient   = invocation.coefficients[std::size_t(t) * TopK + route];
@@ -243,10 +364,16 @@ struct GgmlLayer {
                     continue;
                 }
                 for (int i = 0; i < Intermediate; ++i) {
-                    const float g = fused_dot(gate, std::uint32_t(expert), gate_row_bytes,
-                                              std::size_t(i), x);
-                    const float u = fused_dot(up, std::uint32_t(expert), gate_row_bytes,
-                                              std::size_t(i), x);
+                    float g, u;
+                    if (a8_ok) {
+                        g = a8_row_dot(gate, std::uint32_t(expert), gate_row_bytes, std::size_t(i),
+                                       act_scale.data(), act_q.data());
+                        u = a8_row_dot(up, std::uint32_t(expert), gate_row_bytes, std::size_t(i),
+                                       act_scale.data(), act_q.data());
+                    } else {
+                        g = fused_dot(gate, std::uint32_t(expert), gate_row_bytes, std::size_t(i), x);
+                        u = fused_dot(up, std::uint32_t(expert), gate_row_bytes, std::size_t(i), x);
+                    }
                     // The same BF16 rounding the Device half applies to the down matrix's operand.
                     const float value = (g / (1.0f + std::exp(-g))) * u;
                     const auto bits   = core::ggml_float_to_bf16(value);
