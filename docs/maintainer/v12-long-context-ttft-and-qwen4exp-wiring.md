@@ -5939,3 +5939,34 @@ prefill 时 CPU 半只接 ~10% 的路由（实测 cpu pairs 53–56 / 550），d
 **预期**：gate/up 在 8 P-core 上 4–5×（当前 640 行/路由只有 1.5–1.9×），
 prefill 端到端再 +5–10%（第 92 条已 +13%，那一档是靠 4 工人 + 门槛拿到的）。
 **收益上限仍受政策限制**：decode 时 CPU 半拿不到路由，所以这一整套只影响 prefill。
+
+### 2026-11-28 94. 层内批量落地：逐位一致，8 线程从被门槛挡住回到 14.9；但 prefill 平台仍是 ~15.3
+
+**A. 实现（`NINFER_A8_ROWS_PAR=1`，默认关）**
+- 每个 token 先**收集参与路由**（`RouteRef{expert, coefficient}`），再一次性摊给团队。
+- `gate_rows_batch` 走 `(route, row)` 展平：一次集合操作覆盖 `routes × Intermediate`（4–10 × 640 = 2560–6400 行）。
+- 两趟收集之间，主线程按路由批量 `quantise_q8_0`（每个路由一份 `dq/dscale`，缓冲在 `launch` 内用 `std::vector` 现分配，
+  **不动 `capacity()`**，把风险限制在一个函数里）。
+- `down_rows_batch` 走 **d 主序、路由内层**：`acc = out_row[d]; for r: acc += coef[r]*v; out_row[d] = acc;`
+  ⇒ 每个输出元素单线程写，加法顺序仍是 route 0,1,2…，**与串行逐位相同**（金标准全 MATCH 证实）。
+- 门槛按批量总行数算：`routes × Intermediate / workers ≥ 128`。
+
+**B. 端到端（FORCE_ROUTES=10，全部路由上 CPU，开关交替）**
+
+| 团队宽度 | prefill | 说明 |
+|---|---|---|
+| 1（串行） | 13.6 | 基线 |
+| 2 | 14.8 | |
+| **4** | **15.3** | 与第 92 条一致 |
+| 8 | 14.9 | 修前被门槛挡住只有 13.6，批量后恢复 |
+| 16 | 13.8 | 无收益 |
+
+**C. 结论**
+- 批量本身是对的（8 线程从 13.6 → 14.9），但 **prefill 的平台就是 ~15.3**，
+  说明 CPU 半的算力已不再是瓶颈——剩下的是 GPU 侧与它只承担约 10% 路由的事实。
+- 默认配置（全关）：**prefill 12.7 / decode 18.6–18.8，golden MATCH**（两轮）。
+
+**D. 踩坑记录（都是可预防的）**
+1. 字符串锚点替换把批量代码插进了 `a8_format_check`（同一段三连闭括号在那里也出现）⇒ 改用**行号区间替换**。
+2. 修括号时多留了一个 `}`，表现为 `const ShapePolicy&` 处报错（说明结构体提前闭合）。
+3. `std::vector<T> v(std::size_t(n));` 被解析成函数声明（most vexing parse）⇒ 改 `static_cast<std::size_t>(n)`。

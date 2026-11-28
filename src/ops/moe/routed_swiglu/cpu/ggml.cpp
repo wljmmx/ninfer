@@ -1395,6 +1395,70 @@ struct GgmlLayer {
         }
     }
 
+    // port (sm_89): the whole route set in two collectives. `gate_rows_batch` walks (route, row)
+    // flattened, so one collective covers four to ten experts instead of one per expert - the
+    // granularity that decides whether a wider team pays at all. `down_rows_batch` walks d-major with
+    // the routes inner, so each output element is written by one thread while the additions still
+    // happen in route order, which is what keeps the batched form bit-identical to the per-route loop.
+    struct BatchWork {
+        int routes                = 0;
+        int rows                  = 0;
+        int hidden                = 0;
+        std::uint64_t gate_row_bytes = 0;
+        const std::uint8_t* const* gate_bases = nullptr;
+        const std::uint8_t* const* up_bases   = nullptr;
+        const float* act_scale    = nullptr;
+        const std::int8_t* act_q  = nullptr;
+        A8RowFn gate_fn           = nullptr;
+        A8RowFn up_fn             = nullptr;
+        float* products           = nullptr;
+        int down_rows             = 0;
+        int down_columns          = 0;
+        QType down_format         = QType::GGML_IQ4_NL;
+        std::uint64_t down_row_bytes = 0;
+        const std::uint8_t* const* down_bases = nullptr;
+        const std::int8_t* down_q = nullptr;
+        const float* down_scale   = nullptr;
+        float* out_row            = nullptr;
+        const float* coefficients = nullptr;
+    };
+
+    static void gate_rows_batch(void* raw, const CpuWorkerContext& ctx) noexcept {
+        auto& work       = *static_cast<BatchWork*>(raw);
+        const auto rows  = static_cast<std::size_t>(work.rows);
+        const auto total = static_cast<std::size_t>(work.routes) * rows;
+        const auto r     = ctx.range(total);
+        for (std::size_t f = r.begin; f < r.end; ++f) {
+            const auto route = f / rows;
+            const auto row   = f % rows;
+            const float g    = work.gate_fn(work.gate_bases[route] + row * work.gate_row_bytes,
+                                            work.hidden, work.act_scale, work.act_q);
+            const float u    = work.up_fn(work.up_bases[route] + row * work.gate_row_bytes,
+                                          work.hidden, work.act_scale, work.act_q);
+            const float value = (g / (1.0f + std::exp(-g))) * u;
+            const auto bits   = core::ggml_float_to_bf16(value);
+            work.products[route * rows + row] =
+                __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&bits));
+        }
+    }
+
+    static void down_rows_batch(void* raw, const CpuWorkerContext& ctx) noexcept {
+        auto& work       = *static_cast<BatchWork*>(raw);
+        const auto r     = ctx.range(static_cast<std::size_t>(work.down_rows));
+        const int stride = (work.down_columns + 31) / 32;
+        for (std::size_t d = r.begin; d < r.end; ++d) {
+            float acc = work.out_row[d];
+            for (int route = 0; route < work.routes; ++route) {
+                const float v = a8_down_row_dot_at(
+                    work.down_bases[route] + d * work.down_row_bytes, work.down_format,
+                    work.down_columns, work.down_scale + std::size_t(route) * std::size_t(stride),
+                    work.down_q + std::size_t(route) * std::size_t(work.down_columns));
+                acc += work.coefficients[route] * v;
+            }
+            work.out_row[d] = acc;
+        }
+    }
+
     static void launch(const moe_cpu::Invocation& invocation, MemoryArena& workspace,
                        CpuExecutionView execution) {
         const auto& gate = invocation.experts.gate;
@@ -1485,6 +1549,16 @@ struct GgmlLayer {
             const std::uint16_t* x = invocation.input + std::size_t(t) * std::size_t(Hidden);
             float* out_row         = invocation.output + std::size_t(t) * std::size_t(Hidden);
             if (a8_ok) { quantise_q8(x, Hidden, act_scale.data(), act_q.data()); }
+            // Collect this token's participating routes first: the team's work then becomes one
+            // collective over every route's rows instead of one per route. Six hundred and forty rows
+            // over twenty-four lanes is twenty-six rows a lane, and a collective costs that same order,
+            // which is why a wider team never paid per route; four to ten routes make it thousands.
+            struct RouteRef {
+                std::int32_t expert;
+                float coefficient;
+            };
+            std::vector<RouteRef> here;
+            here.reserve(std::size_t(TopK));
             for (int route = 0; route < TopK; ++route) {
                 const std::int32_t expert = invocation.ids[std::size_t(t) * TopK + route];
                 const float coefficient   = invocation.coefficients[std::size_t(t) * TopK + route];
@@ -1571,6 +1645,71 @@ struct GgmlLayer {
                         std::fflush(stderr);
                     }
                 }
+                here.push_back(RouteRef{expert, coefficient});
+            }
+            // The batched path's own granularity test: every route's rows go to one collective, so a
+            // lane gets routes*rows/workers instead of rows/workers.
+            const bool batch_team =
+                rows_par && want_workers > 1 && here.size() > 1 &&
+                ((Intermediate * static_cast<int>(here.size())) / static_cast<int>(want_workers)) >=
+                    kRowsPerLane;
+            if (a8_ok && a8_down && batch_team) {
+                // One collective builds every route's gate/up product, the main thread quantises each
+                // route between the two, and the second collective walks the down matrix d-major with
+                // the routes inner.
+                const int n = static_cast<int>(here.size());
+                const std::size_t stride = (static_cast<std::size_t>(Intermediate) + 31) / 32;
+                std::vector<const std::uint8_t*> gate_b(static_cast<std::size_t>(n));
+                std::vector<const std::uint8_t*> up_b(static_cast<std::size_t>(n));
+                std::vector<const std::uint8_t*> down_b(static_cast<std::size_t>(n));
+                std::vector<float> coefs(static_cast<std::size_t>(n));
+                std::vector<float> products(static_cast<std::size_t>(n) * static_cast<std::size_t>(Intermediate));
+                std::vector<float> dscale(static_cast<std::size_t>(n) * stride);
+                std::vector<std::int8_t> dq(static_cast<std::size_t>(n) * static_cast<std::size_t>(Intermediate));
+                for (int r = 0; r < n; ++r) {
+                    const auto e = std::uint32_t(here[std::size_t(r)].expert);
+                    gate_b[std::size_t(r)] =
+                        static_cast<const std::uint8_t*>(gate.plane(ExpertPlaneKind::Codes, e).data);
+                    up_b[std::size_t(r)] =
+                        static_cast<const std::uint8_t*>(up.plane(ExpertPlaneKind::Codes, e).data);
+                    down_b[std::size_t(r)] =
+                        static_cast<const std::uint8_t*>(down.plane(ExpertPlaneKind::Codes, e).data);
+                    coefs[std::size_t(r)] = here[std::size_t(r)].coefficient;
+                }
+                BatchWork batch{};
+                batch.routes         = n;
+                batch.rows           = Intermediate;
+                batch.hidden         = Hidden;
+                batch.gate_row_bytes = gate_row_bytes;
+                batch.gate_bases     = gate_b.data();
+                batch.up_bases       = up_b.data();
+                batch.act_scale      = act_scale.data();
+                batch.act_q          = act_q.data();
+                batch.gate_fn        = a8_gate_row_fn(gate.layout.format);
+                batch.up_fn          = a8_gate_row_fn(up.layout.format);
+                batch.products       = products.data();
+                execution.run(&GgmlLayer::gate_rows_batch, &batch);
+                for (int r = 0; r < n; ++r) {
+                    quantise_q8_0(products.data() + std::size_t(r) * static_cast<std::size_t>(Intermediate),
+                                  Intermediate, dscale.data() + std::size_t(r) * stride,
+                                  dq.data() + std::size_t(r) * static_cast<std::size_t>(Intermediate));
+                }
+                BatchWork down_batch{};
+                down_batch.routes         = n;
+                down_batch.down_rows      = Hidden;
+                down_batch.down_columns   = Intermediate;
+                down_batch.down_format    = down.layout.format;
+                down_batch.down_row_bytes = down_row_bytes;
+                down_batch.down_bases     = down_b.data();
+                down_batch.down_q         = dq.data();
+                down_batch.down_scale     = dscale.data();
+                down_batch.out_row        = out_row;
+                down_batch.coefficients   = coefs.data();
+                execution.run(&GgmlLayer::down_rows_batch, &down_batch);
+            } else {
+            for (const auto& ref : here) {
+                const std::int32_t expert = ref.expert;
+                const float coefficient   = ref.coefficient;
                 // Resolved once per route, not per row: the plane base is linear in `i` and the
                 // format is a property of the bank.
                 const auto gate_plane = gate.plane(ExpertPlaneKind::Codes, std::uint32_t(expert));
@@ -1690,6 +1829,7 @@ struct GgmlLayer {
                                 : scaled_dot(down, std::uint32_t(expert), down_row_bytes,
                                              std::size_t(d), product);
                     out_row[d] += coefficient * acc;
+                }
                 }
                 }
             }
