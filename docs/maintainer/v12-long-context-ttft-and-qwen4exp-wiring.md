@@ -3998,3 +3998,29 @@ decode 12.1 tok/s   （金标准 MATCH）
 Strata 的热循环里**没有 per-op 的主机提交**，也**不把路由结果读回主机**：
 路由输出留在设备上，由 grouped GEMM 直接消费。我们的路径是"每层把 ids 读回主机 → 主机决定搬哪些专家 →
 主机逐个下发 13 次"，**每层一次往返 + 648 次提交**，这是结构性的差别。
+### 2026-11-28 ㊸ 因果链收口：**池装不下所有层 → 走 split → 每层 host fetch + stream sync → 图被拒 → eager 逐 op 下发**
+
+启动日志原文：
+
+```
+cuda_graph                  true  [default]
+[graph] skipped: layer needs host fetch (pool cannot hold every layer;
+                the split path's stream sync is illegal inside a capture)
+```
+
+⇒ ㊷ 里"热循环逐个下发 + 每层读回主机"**不是架构设计，是后果**。完整链条：
+
+```
+专家集 40 GB  >  可用（显存池 15 GB + 温区 ~22 GB，且准入只填到 33–40%）
+   ⇒ 每层放不下 ⇒ 走 split 流式路径
+   ⇒ split 每层要把路由 id 读回主机（决定搬哪些专家）+ 一次 stream sync
+   ⇒ capture 拒绝（"stream sync is illegal inside a capture"）
+   ⇒ 退回 eager ⇒ 每 token 648 次主机提交 × 116 µs = 75 ms
+```
+
+⇒ **同一根因的五个症状**：上传 585 MB/token、`route` 10–19 ms、`ensure` drain、图不可用、
+648 次提交。任何"在症状上做优化"（删同步、合并上传、削指令）都只能得到"不劣化"。
+
+**因此唯一的主线是抬驻留率**（33–40% → 尽可能高）。它同时消掉上传、split、host fetch、图阻塞。
+这也解释了为什么 Strata 那条线能跑热循环：它的专家集能常驻，于是没有 split、没有 host fetch、
+没有逐 op 下发。
