@@ -4138,3 +4138,22 @@ if (cpu_half_needs(hidden, residual)) { auto fetch = fetch_host_routed(...); ...
 
 判据：`[ffn] route` 从 **0.2–0.4 ms/层 → ~0.08–0.12 ms/层**，×48 ⇒ 省 **5–14 ms/token**；
 `host_submit` 与 `gpu_span` 开始分离；金标准 MATCH。
+### 2026-11-28 ㊽ ids-only 改法第一次尝试：**金标准 MISMATCH**，已回退
+
+按 ㊼ 的方案改了两处（1618 用 `fetch_ids_only`；把 `fetch_host_routed` 下移到 `missing != 0` 之后），
+编译通过但**金标准逐位不一致**。
+
+原因（判读）：`fetch.residual` 必须在**设备半写入之前**读回。把整段回读下移后，
+它可能读到设备半已经写过的 residual（或与之交错），于是 CPU 半的合并拿到错的数据。
+⇒ 同一层里"读 residual"与"写 residual"的先后是硬约束，不是我可以在代码里随便挪的。
+
+已 `git checkout` 回退，金标准恢复逐位 MATCH，`RC=0`。
+
+### 正确的做法（比下移更安全的一种）
+
+不改 `fetch_host_routed` 的位置，而是**在它内部按需分层**：
+`pack_read_back`/`fetch_host_routed` 已经会做 x+residual+ids+coefs 的一次打包；
+把它改成"先只打包 ids 并发起，`ensure` 之后再补 x+residual+coefs 的打包（仍在设备半写之前）"，
+即**两次打包、两次 D2H，但只保留一次同步**（第二次的 D2H 与第一次的 sync 之间不得插入设备半的 kernel）。
+
+判据不变：`[ffn] route` 0.2–0.4 → 0.08–0.12 ms/层；关键是**任何新的 D2H 都必须排在设备半写 residual 之前**。
