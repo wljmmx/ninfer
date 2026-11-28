@@ -231,6 +231,21 @@ public:
     }
 
     ~Impl() noexcept {
+        // port (sm_89): the streaming layer's price is accumulated whether or not any timing switch is
+        // on (core/expert_stage_stats.h), but nothing printed the total: the split timeline reports once
+        // every forty layers and the per-turn probes sample. One line at teardown is enough to say how
+        // much of a prefill the stream explains, which is the first number a host-side split needs.
+        if (std::getenv("NINFER_STAGE_SUMMARY") != nullptr) {
+            const auto& stage = core::expert_stage_stats();
+            std::fprintf(stderr,
+                         "[stage-sum] streamed_layers=%llu wall=%.3fs read=%.3fs copy=%.3fs "
+                         "upload=%.1fMiB read_calls=%llu\n",
+                         static_cast<unsigned long long>(stage.layers), stage.stage_seconds,
+                         stage.read_seconds, stage.copy_seconds,
+                         static_cast<double>(stage.upload_bytes) / (1024.0 * 1024.0),
+                         static_cast<unsigned long long>(stage.read_calls));
+            std::fflush(stderr);
+        }
         device.bind_to_current_thread_noexcept();
         core.emplace<std::monostate>();
         try {

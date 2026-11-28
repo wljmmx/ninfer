@@ -3150,3 +3150,26 @@ intermediate=640、hidden=2560）：
 
 现有探针在 prefill 段输出太少：`[upload]` 只 30 行、`[split]` 3 行、`[stage]` 在 prefill 段没有输出。
 要拆 4.45 s，必须先把它们改成"prefill 段也输出 + 按层汇总"，否则拿不到分账。
+### 2026-11-28 ⑤ 主机侧第一次分账（prefill 57 token = 4.9 s）
+
+仪器：`SplitTimeline::report()` 只在每 40 层打一次且 prefill 没触发（`[tl]` 一行都没有），
+所以在 `Engine::Impl::~Impl()` 加了一条 `NINFER_STAGE_SUMMARY` 总账（`core/expert_stage_stats()` 本来
+就在累计，只是从来没人打全量）。
+
+实测（同一次运行，prefill 57 token + 2 decode token）：
+
+```
+[stage-sum] streamed_layers=105 wall=0.000s read=0.395s copy=1.153s upload=10286.9MiB read_calls=608
+```
+
+| 项 | 时间 | 占 prefill 4.9 s |
+|---|---|---|
+| kernel（GPU） | ~0.45 s | 9% |
+| 主机 `copy`（staging memcpy） | **1.15 s** | 23% |
+| 主机 `read`（page-cache/文件读） | **0.40 s** | 8% |
+| **未归账** | **~2.9 s** | **59%** |
+
+- `wall=0.000s` 说明 `stage_seconds` 那条路没走到（`LayerScope` 里 `stage.layers` 没变，计数器在别处加），
+  即"每层 FFN 墙钟"这个价没被记上，所以要靠未归账那一项反推。
+- upload 10.29 GiB / 57 token ≈ **180 MB/token**，与 903 MB/token 的专家权重×top-k 口径一致（含 2 个 decode token）。
+- 下一步要抓的是**未归账的 2.9 s（59%）**：按代码结构它是 route 回读同步 + 每轮提交 + MoE 的 CPU 半。
