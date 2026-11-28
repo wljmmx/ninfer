@@ -4325,3 +4325,59 @@ staging slab 只有一块、`staging_offset` 在同步后归零，于是"第 N �
    （kUploadBatch=16）。第二轮在等什么，值得单独量一次。
 3. 层的 `[ffn]` 已到 0.5–0.6 ms/层；再往下就是驻留率（33–40%）与 GPU 侧 4.7 ms 的老账。
 
+
+### 2026-11-28 53. 重新分账 + CopyPool 的串行旁路：collect 0.36–0.46 → 0.27–0.34 ms/层
+
+**重取分账**（`NINFER_STAGE_TIMING`，改前一刻，17.7 tok/s）：
+
+```
+[phase] prep=0.0 model=52.9-63.1 scatter=0.0 sample=0.0 egress=0.0 ms/round
+[stage] host_submit=53.0 gpu_span=53.3 wait=0.5 (token 53.5 ms)
+[layer] 0.66-1.04 ms/layer (mixer 0.17-0.20 + ffn 0.49-0.86)
+[ffn]   0.50-0.69 ms/layer (route 0.1 | ensure 0.4-0.5 | mask/device/cpu/shared 0.0 均为异步)
+```
+
+⇒ 100% 在 `card.ordinary_decode_batch`，且 `host_submit ≈ gpu_span`：**主机提交受限**，GPU 在等主机。
+按 48 层摊：ffn 24–41 ms、mixer 8–10 ms、层外约 12–22 ms（已从早前记录的 30–56 ms 收窄）。
+比 51. 记录的层外数字小，是因为这两项收益把占比挪了 —— 老数字作废。
+
+**接着查上传**（`NINFER_UPLOAD_TIMING`，聚合行）：
+
+```
+[upload] collect=0.356-0.463ms submit=0.025-0.029ms ops=4.4-5.8 submits=1.6-2.0
+         mb=2.32-3.36 direct=4.0-5.6 staged=0.0 views=0.0 arena=0.2-0.3
+```
+
+`submit` 免费，`collect` 是全部；`direct` 说明字节走"页缓存 → pinned staging → DMA"。
+`NINFER_UPLOAD_COALESCE=1` 更差（10.5 tok/s，4.4 MB、cover_reads=932）⇒ 合并读腿**不启用**。
+
+**根因**（`CopyPool::run`，第 54 行）：
+
+```cpp
+if (workers_.empty() || jobs.size() < 4) { ...inline memcpy...; return; }
+```
+
+一轮的 host 拷贝通常只有 1–3 个 job（一个专家的镜像是连续的，所以是一个 job），
+于是 `jobs.size() < 4` **让每一轮都走串行 inline memcpy**，池里 8 个 worker 全闲着。
+2.3–3.4 MB 在 0.36–0.46 ms 正好是一个核的 memcpy 速率。
+
+**改法**：判据从 job 数改成**字节数**（`total < 256 KiB` 才走串行，256 KiB ≈ 26 µs 单核拷贝，与一次
+cv 唤醒同量级），否则按 `total / workers` 切块（每块 ≥ 64 KiB）交给池。memcpy 按字节切是精确的。
+
+**实测**
+
+| 量 | 改前 | 改后 |
+|---|---|---|
+| `[upload] collect` | 0.356–0.463 ms | **0.268–0.335 ms**（同样 2.3–3.4 MiB） |
+| `[upload] submit` | 0.025–0.029 | 0.024–0.030（不变） |
+| decode（3 次） | 16.0 / 16.2 / 16.3 | **17.0 / 17.5 / 17.9** |
+| model elapsed | 6.2 s | **6.0–6.1 s** |
+| 金标准 | MATCH | **MATCH** |
+| 单元测试 3 个 | rc=0 | rc=0 |
+
+判读：只拿回约一半（0.41 → 0.30，若整段都是 memcpy 应到 ~0.03），说明 `collect` 里还有
+**非 memcpy** 的成分（`find_file` 每键两次、`cover_for`、`drop_prefetches`、池的 barrier）。
+下一步应把 `collect` 再拆一次，而不是继续猜。
+
+**会话 decode 轨迹：9.6–12.4 → 17.0–17.9 tok/s；elapsed 7.1 s → 6.1 s。**
+
