@@ -547,6 +547,31 @@ void ExpertStream::attach_host(std::shared_ptr<HostExpertResidency> host) noexce
     }
 }
 
+// port (sm_89), ledger 98: the tier's slot -> byte offset table, on the Device.
+//
+// `moe_expand_expert_placements` used to derive a host slot's byte offset as `slot * host_slot_bytes`,
+// which was right only while the tier charged every bank the widest bank's slot. It now lays each
+// bank out at its own width, so the offsets are a table the tier publishes and the Device reads. The
+// upload happens once per layout generation (the geometry is fixed before the first fill), and the
+// copy is synchronous: the table is 8 bytes a slot and this runs at the first publication, not in a
+// captured layer.
+const std::uint64_t* ExpertStream::host_slot_offset_table() {
+    if (host_ == nullptr) { return nullptr; }
+    const auto offsets = host_->slot_offsets();
+    if (offsets.empty()) { return nullptr; }
+    const auto bytes = offsets.size() * sizeof(std::uint64_t);
+    const auto layout = host_->layout_generation();
+    if (host_slot_offsets_device_ == nullptr || host_slot_offsets_device_->bytes < bytes) {
+        host_slot_offsets_device_ = std::make_unique<DeviceBuffer>(bytes);
+        host_slot_offsets_layout_ = 0;
+    }
+    if (host_slot_offsets_layout_ != layout) {
+        host_slot_offsets_device_->copy_from_host(offsets.data(), bytes);
+        host_slot_offsets_layout_ = layout;
+    }
+    return static_cast<const std::uint64_t*>(host_slot_offsets_device_->p);
+}
+
 void ExpertStream::attach(ExpertCache& cache, std::uint32_t bank, const ExpertBankLayout& entry) {
     if (split_banks_) {
         throw std::logic_error("expert stream: attach() describes one fused bank; this stream was "
@@ -2989,7 +3014,7 @@ std::size_t ExpertStream::device_admit_ring(const void* device_ids, std::int32_t
     HostExpertResidency::SlotPlane planes[6];
     std::uint64_t entry_bytes = 0;
     if (!host_->plane_offsets(bank, planes, entry_bytes)) { return 0; }
-    if (entry_bytes > cache_->slot_stride(bank) || entry_bytes > host_->slot_bytes()) {
+    if (entry_bytes > cache_->slot_stride(bank) || entry_bytes > host_->stride_of_bank(bank)) {
         static bool warned = false;
         if (!warned) {
             warned = true;
@@ -2998,7 +3023,7 @@ std::size_t ExpertStream::device_admit_ring(const void* device_ids, std::int32_t
                          "strides (pool %llu, tier slot %llu)\n",
                          bank_, static_cast<unsigned long long>(entry_bytes),
                          static_cast<unsigned long long>(cache_->slot_stride(bank)),
-                         static_cast<unsigned long long>(host_->slot_bytes()));
+                         static_cast<unsigned long long>(host_->stride_of_bank(bank)));
             std::fflush(stderr);
         }
         return 0;
@@ -3089,8 +3114,9 @@ std::size_t ExpertStream::device_admit_ring(const void* device_ids, std::int32_t
         const auto mapped = cache_->ring_slot(bank, descriptor.ring_slot);
         if (!mapped) { continue; }
         const std::uint32_t ring_slot = *mapped;
-        const std::byte* source = arena + static_cast<std::size_t>(descriptor.host_slot) *
-                                              host_->slot_bytes();
+        // port (sm_89), ledger 98: the slot's byte offset comes from the tier, not from
+        // `slot * slot_bytes` - each bank owns its own width now.
+        const std::byte* source = arena + host_->slot_offset(descriptor.host_slot);
         std::byte* destination =
             const_cast<std::byte*>(static_cast<const std::byte*>(cache_->pool().data)) +
             cache_->slot_offset(ring_slot);
@@ -3343,7 +3369,8 @@ void ExpertStream::publish_split_run(std::size_t index, cudaStream_t stream, boo
         ops::moe_expand_expert_placements(
             static_cast<const std::uint32_t*>(run.placement_device->p), static_cast<int>(count_),
             cache_->slot_stride(run.bank), cache_->slot_bias(run.bank),
-            run.host_leg ? host_->slot_bytes() : 0,
+            run.host_leg ? host_->stride_of_bank(run.bank) : 0,
+            run.host_leg ? host_slot_offset_table() : nullptr,
             static_cast<std::uint64_t*>(run.offsets_device->p),
             static_cast<std::int32_t*>(run.mask_device->p),
             run.host_leg ? static_cast<std::uint64_t*>(run.host_offsets_device->p) : nullptr,
@@ -6075,7 +6102,8 @@ bool ExpertStream::ensure(const void* device_ids, std::int32_t top_k, std::int32
                         ops::moe_expand_expert_placements(
                             static_cast<const std::uint32_t*>(placement_device_->p),
                             static_cast<int>(count_), cache_->slot_stride(bank_),
-                            cache_->slot_bias(bank_), host_->slot_bytes(),
+                            cache_->slot_bias(bank_), host_->stride_of_bank(bank_),
+                            host_slot_offset_table(),
                             static_cast<std::uint64_t*>(offsets_device_->p),
                             static_cast<std::int32_t*>(mask_device_->p),
                             static_cast<std::uint64_t*>(host_offsets_device_->p),

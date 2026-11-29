@@ -151,11 +151,13 @@ public:
                         HostWarmBudget budget, HostArenaBlock block = {})
         : arena_owner_(block), banks_(banks.begin(), banks.end()),
           files_(files.begin(), files.end()), reader_(reader) {
-        std::uint64_t widest = 0;
-        for (const auto& bank : banks_) {
-            widest = std::max(widest, bank.entry.entry_bytes);
-        }
-        slot_bytes_ = slot_bytes_for(widest);
+        // port (sm_89), ledger 98: the tier prices and lays out each bank at its OWN stride.
+        // `slot_bytes_` stays the MAX stride and is only an upper bound now (warm scratch, the
+        // "one slot must fit" checks); every address and every per-slot length comes from the two
+        // tables `rebuild_layout()` builds (slot_offset_/slot_stride_).
+        build_classes();
+        const auto bank_count =
+            std::max<std::uint32_t>(1U, static_cast<std::uint32_t>(banks_.size()));
         // port (sm_89), ledger 96/97: what a per-bank stride would cost, beside what one uniform
         // slot actually costs. The tier has always charged every bank the WIDEST bank's slot, which
         // is what inflates the complement (47.9 GiB asked for a ~26 GiB payload). Printed once, under
@@ -198,65 +200,81 @@ public:
                          static_cast<unsigned long long>(strides[4]));
             std::fflush(stderr);
         }
-        const auto slots_for = [this](std::uint64_t bytes) {
-            return static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                bytes / slot_bytes_, std::numeric_limits<std::uint32_t>::max()));
-        };
+        // ---- capacity, in bytes and each bank's own stride -------------------------------
+        //
+        // The tier used to divide every byte budget by ONE slot width - the widest bank's - which
+        // is what charged a 49024 MiB complement for a 40979 MiB payload. Every byte figure below
+        // is now divided by the stride the bytes will actually be laid out at: `stride_sum_` is
+        // what one slot per bank costs the whole tier, so a uniform-per-bank region (the
+        // second-chance band, the read-ahead) gets bytes/stride_sum_ slots a bank instead of
+        // bytes/(banks * max_stride).
+        //
         // Routed is the primary range and is granted first by the caller. Prefetch and the
         // second-chance band get their own bytes; they are not subtracted from routed here.
         //
-        // Ranges: S [0, banks*s) per bank (the frozen set), D [banks*s, routed) shared (the layer's
-        // working set), C and P per bank above routed. S is what "冻结一层" names, so it is the one
-        // range that must never be borrowed; D is demand, and a layer's demand is not the grant
-        // divided by forty - the old shared range is what keeps a 480-slot tier able to hold a
-        // 41-route prefill layer.
-        const auto bank_count = std::max<std::uint32_t>(1U, static_cast<std::uint32_t>(banks_.size()));
-        const auto slots = [&](std::uint64_t bytes) { return slots_for(bytes); };
+        // Ranges: S [0, banks*s) per bank (the frozen set), D per class (the layer's working set),
+        // C and P per bank above that. S is what "冻结一层" names, so it is the one range that must
+        // never be borrowed; D is demand, and a layer's demand is not the grant divided by forty -
+        // the shared range is what keeps a tier able to hold a 41-route prefill layer.
+        const auto per_bank_from_bytes = [this](std::uint64_t bytes) {
+            if (stride_sum_ == 0) { return std::uint32_t{0}; }
+            return static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                bytes / stride_sum_, std::numeric_limits<std::uint32_t>::max()));
+        };
+        // A tier that can hold no slot at all cannot answer one fill: the floor is one widest slot.
+        routed_bytes_           = std::max<std::uint64_t>(budget.routed_bytes, slot_bytes_);
+        prefetch_per_bank_      = per_bank_from_bytes(budget.prefetch_bytes);
+        second_chance_per_bank_ = per_bank_from_bytes(budget.second_chance_bytes);
+        // The static stripe is configured later (it is a policy decision, not a budget); until
+        // then every routed slot is dynamic and the tier behaves as a single-segment arena.
+        static_per_bank_ = 0;
+        rebuild_layout();
         // The bytes this tier may address. When the caller hands a block, its byte count is the
         // authority: the grants are trimmed to it (auxiliaries first - routed is the working set) so
-        // no slot table can ever name a slot outside the block. Without a block the grants are the
+        // no slot table can ever name a byte outside the block. Without a block the grants are the
         // whole answer, which is the pre-P0.1 path and only reachable when the allocator was never
         // asked.
-        std::uint32_t routed_slots    = std::max<std::uint32_t>(1U, slots(budget.routed_bytes));
-        std::uint32_t prefetch_bank   = slots(budget.prefetch_bytes) / bank_count;
-        std::uint32_t second_bank     = slots(budget.second_chance_bytes) / bank_count;
         if (block.bytes != 0) {
             if (block.bytes < slot_bytes_) {
                 throw std::runtime_error(
                     "host expert arena: the allocated block is smaller than one slot (" +
                     std::to_string(block.bytes) + " < " + std::to_string(slot_bytes_) + " bytes)");
             }
-            const auto fits = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                block.bytes / slot_bytes_, std::numeric_limits<std::uint32_t>::max()));
-            const auto asked = routed_slots + (prefetch_bank + second_bank) * bank_count;
-            if (fits < asked) {
-                routed_slots        = std::max<std::uint32_t>(1U, std::min(routed_slots, fits));
-                std::uint32_t rest  = fits - routed_slots;
-                second_bank         = std::min<std::uint32_t>(second_bank, rest / bank_count);
-                rest -= second_bank * bank_count;
-                prefetch_bank       = std::min<std::uint32_t>(prefetch_bank, rest / bank_count);
+            if (arena_bytes_ > block.bytes) {
+                const auto asked = arena_bytes_;
+                if (second_chance_per_bank_ != 0) {
+                    second_chance_per_bank_ = 0;
+                    rebuild_layout();
+                }
+                if (arena_bytes_ > block.bytes && prefetch_per_bank_ != 0) {
+                    prefetch_per_bank_ = 0;
+                    rebuild_layout();
+                }
+                // Routed is the last thing to give: scale it to the block and rebuild. The division
+                // is monotone, so this converges; a block too small for one slot per class throws.
+                for (int guard = 0; guard < 8 && arena_bytes_ > block.bytes; ++guard) {
+                    const auto scaled = static_cast<std::uint64_t>(
+                        static_cast<double>(routed_bytes_) * static_cast<double>(block.bytes) /
+                        static_cast<double>(arena_bytes_));
+                    routed_bytes_ = std::max<std::uint64_t>(scaled, slot_bytes_);
+                    rebuild_layout();
+                }
+                if (arena_bytes_ > block.bytes) {
+                    throw std::runtime_error(
+                        "host expert arena: the allocated block cannot hold one slot per bank (" +
+                        std::to_string(block.bytes) + " < " + std::to_string(arena_bytes_) + ")");
+                }
                 std::fprintf(stderr,
-                             "[warm] arena block trims the tier: block=%llu MiB holds %u slot(s), "
-                             "the grants asked %u (routed %u, second-chance %u, read-ahead %u)\n",
-                             static_cast<unsigned long long>(block.bytes >> 20), fits, asked,
-                             routed_slots, second_bank * bank_count, prefetch_bank * bank_count);
+                             "[warm] arena block trims the tier: block=%llu MiB, the grants asked "
+                             "%llu MiB (routed now %llu MiB, second-chance %u/bank, read-ahead "
+                             "%u/bank)\n",
+                             static_cast<unsigned long long>(block.bytes >> 20),
+                             static_cast<unsigned long long>(asked >> 20),
+                             static_cast<unsigned long long>(routed_bytes_ >> 20),
+                             second_chance_per_bank_, prefetch_per_bank_);
                 std::fflush(stderr);
             }
         }
-        routed_capacity_         = routed_slots;
-        prefetch_per_bank_       = prefetch_bank;
-        second_chance_per_bank_  = second_bank;
-        // The static stripe is configured later (it is a policy decision, not a budget); until
-        // then every routed slot is dynamic and the tier behaves as a single-segment arena.
-        static_per_bank_     = 0;
-        dynamic_base_        = 0;
-        dynamic_capacity_    = routed_capacity_;
-        prefetch_slots_      = prefetch_per_bank_ * bank_count;
-        second_chance_slots_ = second_chance_per_bank_ * bank_count;
-        second_chance_base_  = routed_capacity_;
-        prefetch_base_       = second_chance_base_ + second_chance_slots_;
-        slot_capacity_       = prefetch_base_ + prefetch_slots_;
-        arena_bytes_         = static_cast<std::uint64_t>(slot_capacity_) * slot_bytes_;
         // The block already exists, so the tier starts from it: every byte it addresses is inside
         // what the allocator granted, and `arena()` has nothing left to allocate. The DEVICE ALIAS is
         // published on the first `arena()` call, not here - the split path asks
@@ -281,7 +299,7 @@ public:
                                          : "none-by-design");
             std::fflush(stderr);
         }
-        used_dynamic_ = 0;
+        std::fill(used_dynamic_.begin(), used_dynamic_.end(), std::uint32_t{0});
         static_used_.assign(bank_count, 0);
         used_prefetch_.assign(bank_count, 0);
         second_chance_used_.assign(bank_count, 0);
@@ -892,12 +910,15 @@ public:
         // Before the freeze the static stripe may overflow into the dynamic one, so the fill's
         // ceiling is the two together (they cover the complement exactly); after the freeze it is the
         // stripe alone, because a member that does not fit is a placement bug, not a miss.
+        // Q53/L98: a dynamic fill may only evict inside its OWN class's slot run - the tier prices
+        // each bank at its own width, so a victim from another class would be a memcpy of the wrong
+        // length (and a displaced expert whose bytes do not fit the slot).
+        const auto class_slots = dynamic_slots_[class_of_[bank.index]];
         const auto capacity =
             prefetch ? prefetch_per_bank_
-                     : (stripe_static
-                            ? (static_frozen(bank.index) ? static_per_bank_
-                                                         : static_per_bank_ + dynamic_capacity_)
-                            : dynamic_capacity_);
+                     : (stripe_static ? (static_frozen(bank.index) ? static_per_bank_
+                                                                  : static_per_bank_ + class_slots)
+                                      : class_slots);
         if (prefetch && prefetch_per_bank_ == 0) { return; } // read-ahead off: no pool to fill
         if (experts.size() > capacity) {
             throw std::runtime_error(
@@ -952,7 +973,7 @@ public:
                 }
             }
             slot_last_use_[slot] = ++epoch_;
-            const auto base      = std::uint64_t{slot} * slot_bytes_;
+            const auto base      = slot_offset_[slot];
             s.gate_up_offsets[expert] = base + banks_[bank.index].entry.codes.offset;
             s.down_offsets[expert]    = base + banks_[bank.index].entry.down_codes.offset;
         }
@@ -993,12 +1014,14 @@ public:
         const auto& bank_files = files_[bank];
         if (expert >= bank_files.experts.size()) { return nullptr; }
         const auto image = bank_files.experts[expert].image_bytes;
-        if (image == 0 || image > slot_bytes_) { return nullptr; }
+        // The slot is priced at its own bank's width: a narrow bank's expert must not be refused
+        // for not filling the widest bank's slot, and must not be read past its own stride either.
+        if (image == 0 || image > slot_stride_[slot]) { return nullptr; }
         bytes = image;
         // Handing out the pointer is when the copy can start: from here until uploads_settled() this
         // slot must not be evicted.
         in_flight_[slot] = 1;
-        return arena_ + std::uint64_t{slot} * slot_bytes_;
+        return arena_ + slot_offset_[slot];
     }
 
     // port (sm_89): the copies the uploader handed out have landed (called where the staging events
@@ -1007,7 +1030,30 @@ public:
         std::lock_guard<std::mutex> guard(mutex_);
         std::fill(in_flight_.begin(), in_flight_.end(), std::uint8_t{0});
     }
+    // port (sm_89), ledger 98: the upper bound, not the layout. A slot owns `slot_stride(slot)`
+    // bytes; this is the widest of them, kept because callers use it as "one slot at most".
     [[nodiscard]] std::uint64_t slot_bytes() const noexcept { return slot_bytes_; }
+    // The bytes one slot owns, and where it starts inside the arena. Both are per slot now: the
+    // tier lays a bank out at its own width, so `slot * slot_bytes()` is no longer an address.
+    [[nodiscard]] std::uint64_t slot_stride(std::uint32_t slot) const noexcept {
+        return slot < slot_stride_.size() ? slot_stride_[slot] : slot_bytes_;
+    }
+    [[nodiscard]] std::uint64_t slot_offset(std::uint32_t slot) const noexcept {
+        return slot < slot_offset_.size() ? slot_offset_[slot] : 0;
+    }
+    // The stride every slot of one bank owns: one class per bank, so this is the number a Device
+    // table needs when it addresses the tier by slot id.
+    [[nodiscard]] std::uint64_t stride_of_bank(std::uint32_t bank) const noexcept {
+        return bank < class_of_.size() ? class_stride_[class_of_[bank]] : slot_bytes_;
+    }
+    // The whole slot -> byte-offset table, for a Device-side offset table (GH3's host leg): with
+    // per-bank widths the offset is not `slot * stride`, so the tier publishes it.
+    [[nodiscard]] std::span<const std::uint64_t> slot_offsets() const noexcept {
+        return slot_offset_;
+    }
+    // Bumped whenever the geometry is rebuilt (construction, and configure_static_slots before the
+    // first fill). A Device copy of slot_offsets() is only valid for the generation it took.
+    [[nodiscard]] std::uint64_t layout_generation() const noexcept { return layout_generation_; }
     [[nodiscard]] std::uint32_t slot_capacity() const noexcept { return slot_capacity_; }
     // port (sm_89): the tier as the Device sees it, or null when the driver would not map the arena
     // (pageable fallback). This is Q20's second addressing leg: a route the pool cannot hold gets an
@@ -1174,26 +1220,31 @@ public:
             throw std::logic_error(
                 "host expert arena: the static stripe must be configured before the first fill");
         }
-        if (per_bank + 1 > routed_capacity_ / banks && banks != 0) {
+        // The stripe costs each bank its OWN stride (ledger 98), so the room it needs is
+        // per_bank * stride_sum_ - and it must leave at least one widest slot of demand behind, or
+        // D would be a range no fill can use.
+        if (static_cast<std::uint64_t>(per_bank) * stride_sum_ + slot_bytes_ > routed_bytes_) {
             static bool warned = false;
             if (!warned) {
                 warned = true;
                 std::fprintf(stderr,
                              "[warm] static stripe refused: %u slots/bank leaves no dynamic slot "
-                             "(routed=%u over %u banks)\n",
-                             per_bank, routed_capacity_, banks);
+                             "(routed=%llu MiB, one bank-slot costs %llu KiB)\n",
+                             per_bank, static_cast<unsigned long long>(routed_bytes_ >> 20),
+                             static_cast<unsigned long long>(stride_sum_ >> 10));
                 std::fflush(stderr);
             }
             return;
         }
-        static_per_bank_  = per_bank;
-        // S is per bank and frozen; D stays one shared range, because a layer's working set is not
-        // the grant divided by forty - the old shared range is what let 41 routes fit in a 480-slot
-        // tier, and splitting it per bank turned that into a 12-slot ceiling and a hard failure.
-        dynamic_base_     = static_per_bank_ * banks;
-        dynamic_capacity_ = routed_capacity_ - dynamic_base_;
+        static_per_bank_ = per_bank;
+        // S is per bank and frozen; D stays ONE range - now split per class inside it - because a
+        // layer's working set is not the grant divided by forty. The old shared range is what let
+        // 41 routes fit in a 480-slot tier, and splitting it per bank turned that into a 12-slot
+        // ceiling and a hard failure. Rebuilding the geometry moves the dynamic bump pointers, so
+        // they are reset to zero here (this call is refused after the first fill for that reason).
+        rebuild_layout();
         static_used_.assign(banks, 0);
-        used_dynamic_ = 0;
+        std::fill(used_dynamic_.begin(), used_dynamic_.end(), std::uint32_t{0});
         static_frozen_bank_.assign(banks, 0);
     }
     // P1: per-bank. A stripe that is still warming may churn inside itself (the warm-up fill is a
@@ -1396,10 +1447,138 @@ private:
         return arena_;
     }
 
+    // port (sm_89), ledger 98: the distinct slot widths this artifact needs. A bank's image is
+    // rounded up to 128 KiB, and a bank is priced and padded at that width instead of at the widest
+    // bank's - which is the difference between asking 49024 MiB for this complement and the
+    // 32018 MiB it costs (measured; ledger 98). Four classes is the ceiling: an artifact that
+    // needed more would be a layout the per-class dynamic split below is not written for, and a
+    // silent fifth class would be a slot table that lies about its own geometry.
+    static constexpr std::uint32_t kMaxClasses = 4;
+
+    void build_classes() {
+        class_count_ = 0;
+        stride_sum_  = 0;
+        slot_bytes_  = 0;
+        class_of_.assign(banks_.size(), 0);
+        for (std::size_t i = 0; i < banks_.size(); ++i) {
+            const auto stride = slot_bytes_for(banks_[i].entry.entry_bytes);
+            std::uint32_t cls = class_count_;
+            for (std::uint32_t c = 0; c < class_count_; ++c) {
+                if (class_stride_[c] == stride) {
+                    cls = c;
+                    break;
+                }
+            }
+            if (cls == class_count_) {
+                if (class_count_ == kMaxClasses) {
+                    throw std::runtime_error(
+                        "host expert arena: more than " + std::to_string(kMaxClasses) +
+                        " slot-width classes (" + std::to_string(stride) +
+                        " bytes is a new one); the per-class dynamic split supports four");
+                }
+                class_stride_[class_count_++] = stride;
+            }
+            class_of_[i] = static_cast<std::uint8_t>(cls);
+            slot_bytes_  = std::max(slot_bytes_, stride);
+            stride_sum_ += stride;
+        }
+        if (class_count_ == 0) {
+            // No banks: nothing is ever addressed, but every division below needs a nonzero stride.
+            class_stride_[0] = slot_bytes_ = slot_bytes_for(1);
+            class_count_     = 1;
+        }
+    }
+
+    // port (sm_89), ledger 98: the whole arena geometry, built once per (bytes, static stripe)
+    // and both tables derived from it. Slot ids stay region-major - S, then D, then C, then P - so
+    // every existing range check keeps its meaning; what changes is that a slot's byte offset is
+    // now its own (slot_offset_) and so is the number of bytes it owns (slot_stride_).
+    //
+    // D is the one range that is split: a shared range cannot mix widths, because a fill's victim
+    // scan and the second-chance swap both memcpy a whole slot and would truncate across classes.
+    // Each class therefore owns a contiguous slot run inside D, sized from the dynamic byte budget
+    // in proportion to that class's own demand (experts * its stride).
+    void rebuild_layout() {
+        const auto bank_count = static_cast<std::uint32_t>(banks_.size());
+        std::array<std::uint64_t, kMaxClasses> demand{};
+        for (std::uint32_t b = 0; b < bank_count; ++b) {
+            const auto c = class_of_[b];
+            demand[c] += class_stride_[c] * static_cast<std::uint64_t>(banks_[b].entry.count);
+        }
+        std::uint64_t demand_total = 0;
+        for (std::uint32_t c = 0; c < class_count_; ++c) { demand_total += demand[c]; }
+        const std::uint64_t static_bytes =
+            static_cast<std::uint64_t>(static_per_bank_) * stride_sum_;
+        const std::uint64_t dynamic_bytes =
+            routed_bytes_ > static_bytes ? routed_bytes_ - static_bytes : 0;
+        std::uint32_t cursor = static_per_bank_ * bank_count;
+        dynamic_base_        = cursor;
+        for (std::uint32_t c = 0; c < class_count_; ++c) {
+            std::uint32_t slots = 0;
+            if (demand[c] != 0 && demand_total != 0) {
+                // `all` first, then the demand share: demand is tens of GiB, so multiplying the two
+                // raw numbers would overflow 64 bits.
+                const auto all = dynamic_bytes / class_stride_[c];
+                slots          = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                    all * demand[c] / demand_total, std::numeric_limits<std::uint32_t>::max()));
+                // A class with demand must be able to hold at least one fill slot, or every claim()
+                // on those banks would throw. Only reachable when rounding ate a class's share.
+                if (slots == 0 && dynamic_bytes >= class_stride_[c]) { slots = 1; }
+            }
+            d_base_[c]        = cursor;
+            dynamic_slots_[c] = slots;
+            cursor += slots;
+        }
+        dynamic_capacity_    = cursor - dynamic_base_;
+        // routed_capacity_ stays the end of D, which is what every range check in this file reads.
+        routed_capacity_     = cursor;
+        second_chance_base_  = cursor;
+        second_chance_slots_ = second_chance_per_bank_ * bank_count;
+        cursor += second_chance_slots_;
+        prefetch_base_       = cursor;
+        prefetch_slots_      = prefetch_per_bank_ * bank_count;
+        cursor += prefetch_slots_;
+        slot_capacity_       = cursor;
+
+        slot_offset_.assign(slot_capacity_, 0);
+        slot_stride_.assign(slot_capacity_, 0);
+        std::uint64_t bytes = 0;
+        const auto    lay   = [&](std::uint32_t slot, std::uint64_t stride) {
+            slot_offset_[slot] = bytes;
+            slot_stride_[slot] = stride;
+            bytes += stride;
+        };
+        for (std::uint32_t b = 0; b < bank_count; ++b) {
+            const auto stride = class_stride_[class_of_[b]];
+            for (std::uint32_t i = 0; i < static_per_bank_; ++i) {
+                lay(b * static_per_bank_ + i, stride);
+            }
+        }
+        for (std::uint32_t c = 0; c < class_count_; ++c) {
+            for (std::uint32_t i = 0; i < dynamic_slots_[c]; ++i) {
+                lay(d_base_[c] + i, class_stride_[c]);
+            }
+        }
+        for (std::uint32_t b = 0; b < bank_count; ++b) {
+            const auto stride = class_stride_[class_of_[b]];
+            for (std::uint32_t i = 0; i < second_chance_per_bank_; ++i) {
+                lay(second_chance_base_ + b * second_chance_per_bank_ + i, stride);
+            }
+        }
+        for (std::uint32_t b = 0; b < bank_count; ++b) {
+            const auto stride = class_stride_[class_of_[b]];
+            for (std::uint32_t i = 0; i < prefetch_per_bank_; ++i) {
+                lay(prefetch_base_ + b * prefetch_per_bank_ + i, stride);
+            }
+        }
+        arena_bytes_ = bytes;
+        ++layout_generation_;
+    }
+
     void commit(std::uint32_t slot) {
         if (pinned_) { return; } // a locked arena is fully committed at allocation
 #if defined(_WIN32)
-        if (VirtualAlloc(arena_ + std::uint64_t{slot} * slot_bytes_, slot_bytes_, MEM_COMMIT,
+        if (VirtualAlloc(arena_ + slot_offset_[slot], slot_stride_[slot], MEM_COMMIT,
                          PAGE_READWRITE) == nullptr) {
             throw std::runtime_error("host expert arena: commit failed");
         }
@@ -1432,13 +1611,14 @@ private:
         if (stripe_static && static_used_[bank] >= static_per_bank_ && !static_frozen(bank)) {
             stripe_static = false;
         }
+        const auto cls       = class_of_[bank];
         const std::uint32_t slots_per_bank =
-            prefetch ? prefetch_per_bank_ : (stripe_static ? static_per_bank_ : dynamic_capacity_);
+            prefetch ? prefetch_per_bank_ : (stripe_static ? static_per_bank_ : dynamic_slots_[cls]);
         const std::uint32_t base =
             prefetch ? prefetch_base_ + bank * prefetch_per_bank_
-                     : (stripe_static ? bank * static_per_bank_ : dynamic_base_);
+                     : (stripe_static ? bank * static_per_bank_ : d_base_[cls]);
         std::uint32_t& used = prefetch ? used_prefetch_[bank]
-                                       : (stripe_static ? static_used_[bank] : used_dynamic_);
+                                       : (stripe_static ? static_used_[bank] : used_dynamic_[cls]);
         if (used < slots_per_bank) {
             const auto slot    = base + used++;
             // A rewrite of the static stripe starts from its base again, so the slot may still name
@@ -1595,14 +1775,20 @@ private:
             if (other == target) { other = kNone; }
             bump_bank_generation(previous);
         }
-        auto* base = arena();
+        auto* base   = arena();
+        // The band is per bank and the evictee comes from the same bank's class run, so the two ends
+        // have the same stride by construction. Checked anyway: a copy between two classes would
+        // move the wrong number of bytes and truncate the image silently.
+        const auto stride = slot_stride_[slot];
+        if (slot_stride_[target] != stride) {
+            throw std::logic_error("host expert arena: second-chance copy across slot classes");
+        }
         // The band's slots are not necessarily filled yet: on a reserve-only arena (the Windows
         // fallback when a large pinned request is refused) a slot's pages become writable only when
         // it is committed, and a demotion into a never-filled slot would write into PAGE_NOACCESS.
         commit(target);
-        std::memcpy(base + std::uint64_t{target} * slot_bytes_,
-                    base + std::uint64_t{slot} * slot_bytes_,
-                    static_cast<std::size_t>(slot_bytes_));
+        std::memcpy(base + slot_offset_[target], base + slot_offset_[slot],
+                    static_cast<std::size_t>(stride));
         slot_bank_[target]     = bank;
         slot_expert_[target]   = expert;
         slot_last_use_[target] = slot_last_use_[slot];
@@ -1639,18 +1825,23 @@ private:
         const auto b = bank.index;
         if (slot_bank_.empty() || second_chance_per_bank_ == 0) { return from; }
         const auto promoted_use = slot_last_use_[from];
-        const auto dbase        = dynamic_base_;
+        // The promotion's whole target range is this bank's class run inside D: a promotion into
+        // another class would hand the expert a slot narrower than its image, and the swap below
+        // would copy the wrong number of bytes in both directions.
+        const auto cls          = static_cast<std::uint32_t>(class_of_[b]);
+        const auto dbase        = d_base_[cls];
+        const auto dslots       = dynamic_slots_[cls];
+        const auto stride       = class_stride_[cls];
         auto* base              = arena();
         std::uint32_t target    = kNone;
         bool moved_into_from    = false;
-        if (used_dynamic_ < dynamic_capacity_) {
-            target = dbase + used_dynamic_++;
+        if (used_dynamic_[cls] < dslots) {
+            target = dbase + used_dynamic_[cls]++;
             // Same reason as demote_second_chance(): a slot this process never filled has no pages
             // behind it on a reserve-only arena.
             commit(target);
-            std::memcpy(base + std::uint64_t{target} * slot_bytes_,
-                        base + std::uint64_t{from} * slot_bytes_,
-                        static_cast<std::size_t>(slot_bytes_));
+            std::memcpy(base + slot_offset_[target], base + slot_offset_[from],
+                        static_cast<std::size_t>(stride));
         } else {
             // No room in the dynamic range: exchange with its coldest slot. The old bump-only
             // promotion could never run once the range was full - which is the normal state - so
@@ -1665,7 +1856,7 @@ private:
             }
             std::uint32_t victim  = kNone;
             std::uint64_t coldest = ~std::uint64_t{0};
-            for (std::uint32_t s = dbase; s < routed_capacity_; ++s) {
+            for (std::uint32_t s = dbase; s < dbase + dslots; ++s) {
                 if (slot_bank_[s] == kNone || in_flight_[s] != 0 || device_held_[s] != 0 ||
                     device_held_prev_[s] != 0) {
                     continue;
@@ -1681,14 +1872,15 @@ private:
                 ++stats_.second_chance_declines;
                 return from;
             }
-            if (swap_scratch_.size() < slot_bytes_) { swap_scratch_.resize(slot_bytes_); }
-            std::memcpy(swap_scratch_.data(), base + std::uint64_t{victim} * slot_bytes_,
-                        static_cast<std::size_t>(slot_bytes_));
-            std::memcpy(base + std::uint64_t{victim} * slot_bytes_,
-                        base + std::uint64_t{from} * slot_bytes_,
-                        static_cast<std::size_t>(slot_bytes_));
-            std::memcpy(base + std::uint64_t{from} * slot_bytes_, swap_scratch_.data(),
-                        static_cast<std::size_t>(slot_bytes_));
+            if (swap_scratch_.size() < stride) {
+                swap_scratch_.resize(static_cast<std::size_t>(stride));
+            }
+            std::memcpy(swap_scratch_.data(), base + slot_offset_[victim],
+                        static_cast<std::size_t>(stride));
+            std::memcpy(base + slot_offset_[victim], base + slot_offset_[from],
+                        static_cast<std::size_t>(stride));
+            std::memcpy(base + slot_offset_[from], swap_scratch_.data(),
+                        static_cast<std::size_t>(stride));
             state_[b].slot_of[victim_expert] = from;
             slot_bank_[from]                 = b;
             slot_expert_[from]               = victim_expert;
@@ -1718,7 +1910,8 @@ private:
     void load(std::uint32_t bank, std::uint32_t expert, std::uint32_t slot) {
         auto* base = arena();
         commit(slot);
-        auto* destination = base + std::uint64_t{slot} * slot_bytes_;
+        const auto stride = slot_stride_[slot];
+        auto* destination = base + slot_offset_[slot];
         const auto& entry = files_[bank].experts[expert];
         // port (sm_89): how many bytes the artifact->tier leg actually moves. `read_seconds` beside it
         // is the same leg's time, so the two together give the rate the prefill phase is bound by -
@@ -1741,8 +1934,7 @@ private:
         std::vector<ExpertBlobSpan> slices;
         if (reader_->spans(entry, slices) && !slices.empty()) {
             for (const auto& slice : slices) {
-                if (slice.image_offset > slot_bytes_ ||
-                    slice.bytes > slot_bytes_ - slice.image_offset) {
+                if (slice.image_offset > stride || slice.bytes > stride - slice.image_offset) {
                     throw std::runtime_error("host expert slice lies outside its slot");
                 }
                 std::memcpy(destination + slice.image_offset, slice.source,
@@ -1753,7 +1945,7 @@ private:
             // Reading around the cache made every miss a physical read (8.6 ms per 1.8 MiB slot),
             // which was the whole cost of a split decode step; through the cache the same miss is a
             // memcpy out of RAM (0.2 ms). Measured 14 ms per token of ensure against 560-830 ms.
-            reader_->read_entry_cached(entry, {destination, static_cast<std::size_t>(slot_bytes_)});
+            reader_->read_entry_cached(entry, {destination, static_cast<std::size_t>(stride)});
         }
         // Q69: this fill is what the read-ahead was for. Either path above reads through the page
         // cache (spans() is an mmap memcpy, read_entry_cached is a buffered read), so an expert the
@@ -1818,24 +2010,42 @@ private:
     std::byte* arena_device_pending_ = nullptr;
     bool pinned_                 = false;
     std::uint32_t slot_capacity_ = 0;
-    // Four ranges. S [0, banks*s) is per bank and frozen; D [dynamic_base_, routed_capacity_) is one
-    // shared working set; C [second_chance_base_, prefetch_base_) and P [prefetch_base_,
-    // slot_capacity_) are per bank. S/C/P are the lifetimes a freeze can name; D is the only range a
-    // layer's demand may churn, so it is the only one that needs to borrow across banks.
+    // Four ranges. S [0, banks*s) is per bank and frozen; D [dynamic_base_, routed_capacity_) is the
+    // working set, split per slot-width class; C [second_chance_base_, prefetch_base_) and P
+    // [prefetch_base_, slot_capacity_) are per bank. S/C/P are the lifetimes a freeze can name; D is
+    // the only range a layer's demand may churn, so it is the only one that is shared across banks.
     std::uint32_t routed_capacity_        = 0;
     std::uint32_t static_per_bank_        = 0;
-    // S is per bank and frozen. D is one shared range above it: a layer's working set is not the
-    // grant divided by forty, and the shared form is what keeps a 480-slot tier able to hold a
-    // 41-route prefill layer.
+    // S is per bank and frozen. D is the range above it, and a layer's working set is not the grant
+    // divided by forty: the shared form is what keeps a tier able to hold a 41-route prefill layer.
     std::uint32_t dynamic_base_           = 0;
     std::uint32_t dynamic_capacity_       = 0;
     std::uint32_t second_chance_base_     = 0;
     std::uint32_t prefetch_base_          = 0;
-    std::uint32_t used_dynamic_           = 0;
     std::uint32_t prefetch_per_bank_      = 0;
     std::uint32_t second_chance_per_bank_ = 0;
     std::uint32_t prefetch_slots_         = 0;
     std::uint32_t second_chance_slots_    = 0;
+    // port (sm_89), ledger 98: the slot-width classes and the arena geometry they imply.
+    //   class_of_[bank]      which of class_stride_ this bank's slots are laid out at
+    //   class_stride_[c]     the slot width of class c (slot_bytes_for(bank.entry.entry_bytes))
+    //   stride_sum_          what one slot per bank costs - the divisor every byte budget uses
+    //   d_base_/dynamic_slots_  the class's contiguous run inside D
+    //   used_dynamic_        that run's bump pointer (was one global pointer in a uniform arena)
+    //   slot_offset_/slot_stride_  per slot: byte offset in the arena, bytes it owns
+    std::uint32_t class_count_ = 0;
+    std::vector<std::uint8_t> class_of_;
+    std::array<std::uint64_t, kMaxClasses> class_stride_{};
+    std::uint64_t stride_sum_ = 0;
+    // The routed grant, in bytes. The block trim and configure_static_slots both scale it, so it is
+    // kept rather than recovered from routed_capacity_ * a stride that no longer exists.
+    std::uint64_t routed_bytes_ = 0;
+    std::array<std::uint32_t, kMaxClasses> d_base_{};
+    std::array<std::uint32_t, kMaxClasses> dynamic_slots_{};
+    std::array<std::uint32_t, kMaxClasses> used_dynamic_{};
+    std::vector<std::uint64_t> slot_offset_;
+    std::vector<std::uint64_t> slot_stride_;
+    std::uint64_t layout_generation_ = 0;
     std::vector<std::uint32_t> static_used_;
     std::vector<std::uint32_t> used_prefetch_;
     // Per bank: the static set has been frozen. A frozen stripe never evicts (see claim()).

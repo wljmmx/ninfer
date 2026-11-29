@@ -1158,13 +1158,23 @@ private:
     // port (sm_89): Q20's second leg, as tables the kernel reads.
     //
     //   host_flags[e]   1 => this expert's planes come from the pinned tier, not the pool
-    //   host_offsets[e] slot * slot_bytes inside that tier
+    //   host_offsets[e] byte offset of the expert's slot inside that tier (ledger 98: the tier's
+    //                   own slot_offset table, because its banks are no longer one width)
     //
     // Both are written on the same cadence as the pool tables and published the same way. When the
     // switch is off they stay empty and the kernel's `host_flags != nullptr` test is the only trace.
     std::vector<std::int32_t> host_flags_;
     std::unique_ptr<DeviceBuffer> host_offsets_device_;
     std::unique_ptr<DeviceBuffer> host_flags_device_;
+    // port (sm_89), ledger 98: the tier's slot -> byte-offset table on the Device.
+    //
+    // A host slot is no longer at `slot * slot_bytes`: the tier lays each bank out at its own width,
+    // so its offsets are a table (HostExpertResidency::slot_offsets) and GH3's expansion reads it
+    // instead of multiplying. Uploaded once per layout generation - the geometry is fixed before the
+    // first fill, so this is a construction-time cost, not a per-layer one.
+    std::unique_ptr<DeviceBuffer> host_slot_offsets_device_;
+    std::uint64_t host_slot_offsets_layout_ = 0;
+    [[nodiscard]] const std::uint64_t* host_slot_offset_table();
     // port (sm_89): GH3 - where every expert lives, one word per expert (see ops::moe_expand_expert_placements).
     //
     // `placement_` is this layer's answer, `placement_published_` is what the Device holds. They are

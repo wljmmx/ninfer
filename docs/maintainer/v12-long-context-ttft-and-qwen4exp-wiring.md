@@ -6069,3 +6069,57 @@ prefill 端到端再 +5–10%（第 92 条已 +13%，那一档是靠 4 工人 + 
 
 **E. 位置**
 - 诊断在 `HostExpertResidency` 构造函数（`[stride]` 行，仅 `NINFER_HOST_DEBUG` 下打印），账目改动落 `[experts] want=` 与 `[ctl] host tier:` 的算术。
+
+### 2026-11-29 98. host tier 按 bank 步长计价并**按 bank 步长布局**：`want=` 49024 → 32018 MiB，9000 MiB 的槽数 9000 → 14162，三臂全 MATCH
+
+**A. 结论**
+
+1. **一个几何单位贯穿 RAM / VRAM / SSD**。Device pool 早已按 bank 计价（`slot_stride(bank)+bias`），host tier 一直是"每 bank 都按最宽 bank 的槽收费"。本次把 host tier 改成同一口径：**计价**（`want=`）与**布局**（slot 的字节偏移与长度）都由每 bank 自己的 128 KiB 上取整步长决定。第 97 条说"只改数字不行"——这次两者同时改。
+2. **complement 的 ask 从 49024 MiB 降到 32018 MiB（−34.7%）**，落在本机 53 GiB 可用 RAM 之内，"全量常驻"在计量上第一次成立；同一份 9000 MiB 授权从 9000 个槽变成 **14162 个槽**（本工件 76 bank×1024 KiB + 68 bank×512 KiB）。
+3. **数值与 prefill 都不劣化**：金标准 24 token 逐位一致（六次三臂全跑 + 一次 4 GiB 小池加压跑，共 7 次 MATCH），pinned 臂 prefill 12.4 / 12.9、decode 18.3 / 18.3，与改动前同机 A/A 基线（12.2 / 12.4、17.5 / 18.1）同一噪声带。
+
+**B. 证据（RTX 4090 / 63.7 GiB / qwen4exp-iq3_xxs-v6；`NINFER_BUDGET_EXPERT_MB=15000`）**
+
+三臂交错各跑两次（A→B→C→A→B→C），24 token 全部逐位 MATCH：
+
+| 臂 | host tier | prefill tok/s | decode tok/s | arena | 槽数 |
+|---|---|---|---|---|---|
+| A | `auto` → pinned，`ARENA_MB=9000` | **12.4 / 12.9** | **18.3 / 18.3** | 9435742208 B（9000 MiB 授权内） | 14162 |
+| B | `pageable`，`ARENA_MB=9000` | **5.9 / 6.0** | 17.4 / 18.0 | 9435742208 B | 14162 |
+| C | `pageable`，`ARENA_MB` 未设（RAM share） | **5.9 / 5.9** | 17.0 / 17.5 | 22459 / 22453 MiB | 35344 / 35334 |
+
+改动前的同机 A/A 基线（同命令、同环境、无 `NINFER_HOST_DEBUG`）：prefill **12.2 / 12.4**、decode **17.5 / 18.1**。第 97 条记录的 13.1 / 18.0 是在另一次机器状态下取的；本次比较用同会话相邻测量，**A 臂 prefill 没有退化**。
+
+决策行与账目行的对应关系（改动后）：
+
+```
+[ctl] host tier: mode=pinned reason=auto: payload fits, ... | payload=32018 MiB free=53070 MiB ...
+[experts] banks=48 slot=1048576 ... arena=9000MiB (routed=9000 prefetch=0 second-chance=0) want=32018MiB top_k=10 kept=1440 layer=502
+[warm] arena block taken: kind=pinned bytes=9435742208 slots=14162 routed=14162 ...
+```
+
+- `want=32018 MiB` = `Σ_complement (count_b − seats_b) × stride_b`；第 97 条的 31150 MiB 是按 46848/73728 的**比例折算**的估值，实测为 32018（complement 偏向宽 bank，平均值 0.653 MiB > 全库平均 0.635 MiB）。
+- `[ctl] host tier: payload=` 用的是同一个数，模式判定（payload 与留出后的空闲 RAM 比较）逻辑未改，`free=53070 / reserve=8192` ⇒ pinned，与第 96 条一致。
+- C 臂 arena 仍是 RAM share（22.4 GiB）截断的结果，不是 32018：`host_expert_arena_bytes()` 的 share 逻辑不在本次范围内。但同样是 22459 MiB，槽数从 22571（1 MiB 槽）变成 **35344**，这就是布局改造的直接体现。
+
+**C. 改了什么**
+
+1. **class 表**（`HostExpertResidency::build_classes()`）：`class_of_[bank]` + `class_stride_[c] = slot_bytes_for(bank.entry.entry_bytes)`，本工件 2 档；第 5 档直接抛异常（4 档上限），不静默合并。
+2. **两个表取代 `slot * slot_bytes_`**（`rebuild_layout()`）：`slot_offset_[slot]`（arena 内字节偏移）与 `slot_stride_[slot]`（该槽占多少字节）。slot id 仍是区域主序：**S（每 bank 冻结）→ D（按 class 切）→ C（每 bank 二次机会）→ P（每 bank 预读）**，所以 `slot_region()`、`configure_static_slots()` 等所有区间语义不变。
+3. **D 按 class 切**：`d_base_[c]` / `dynamic_slots_[c]` / `used_dynamic_[c]`，class 的槽数按该 class 的需求字节（`Σ experts×stride`）从动态字节预算里按比例分，且每个有需求的 class 至少 1 槽（否则 claim() 会抛）。`routed_capacity_` 仍是 D 的末尾，含义不变。
+4. **12 处地址/长度替换**：`commit()`（VirtualAlloc 的 base+len）、`arena_image()`、per-expert offset 发布（`fill_locked` 尾部）、`demote_second_chance()`、`promote_second_chance()`（就地 memcpy + 交换 scratch 三处）、`load()`（目的地址、两处区间检查、读入长度）。`warm_scratch_` / `swap_scratch_` 仍用最大步长（上界）。
+5. **跨 class 危险点全部收口**：`claim()` 的 victim 扫描与 `base` 改成该 bank 所属 class 的 D 区间；`promote_second_chance()` 的交换 victim 扫描同理；`demote_second_chance()` 增加一道防御（两端 `slot_stride` 不等即 `logic_error`），因为跨 class 的 memcpy 尺寸不同，会静默截断。
+6. **Device 侧不能再乘步长**：`moe_expand_expert_placements()` 原来算 `host_offsets[e] = slot * host_slot_bytes`，布局分档后这个式子不再成立。新增 `const std::uint64_t* host_slot_offsets` 参数（tier 的 `slot_offsets()` 表 + `layout_generation()` 变更时上传一次，`ExpertStream::host_slot_offset_table()`），为空时退回旧式子。`device_admit_ring()` 里读 pinned 槽的那处也改成 `slot_offset(host_slot)`。
+7. **容量仍以 slot 计，但从字节和每 bank 步长推导**：`stride_sum_`（每 bank 一槽的总成本）是辅助区（C/P）的除数；block 裁剪改成按字节（先砍 C、再砍 P、最后按比例缩 routed），不再出现"裁剪后仍超出 block"的整数除法空隙。
+
+**D. 位置**
+
+- `src/models/qwen3_5/execution/host_expert_residency.h`：`build_classes()` / `rebuild_layout()` / `slot_offset()` / `slot_stride()` / `stride_of_bank()` / `slot_offsets()` / `layout_generation()`，以及上面 12 处替换。
+- `src/runtime/engine/model_instance.cpp`：`host_want` 改为 `max(Σ_b missing_b×stride_b, 该值的每层最大值×banks_per_layer)`，freeze 臂用 `streamed_stride_sum`。
+- `src/ops/moe/kernels/cuda/expert_table.cu` + `include/infer/ops/moe.h`：`moe_expand_expert_placements()` 新增 host slot-offset 表参数。
+- `src/models/qwen3_5/execution/expert_stream.cpp`：`host_slot_offset_table()`、两处 expand 调用、`device_admit_ring()` 的源地址、以及 `entry_bytes > stride_of_bank(bank)` 的准入检查。
+
+**E. 仍开放**
+
+- `readahead_bytes()` / `second_chance_budget_bytes()` 仍按 `slot_bytes_for(最宽 entry)` 报价；辅助区默认关闭，本次未动，若开启建议改成 `Σ stride(bank)` 以免与 tier 的实际计价脱节。
+- C 臂仍被 RAM share 截断（22.4 GiB < 32018 MiB）。"complement 全额常驻"还差的是这个 share 策略（第 96 条 F 项），不是槽宽。

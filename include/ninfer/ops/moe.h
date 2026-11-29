@@ -286,9 +286,17 @@ inline constexpr std::uint32_t kExpertPlacementHost   = 0x80000000u;
 // `slot * stride` alone would land outside it (zero when every bank shares one stride). Any of the
 // four destinations may be null, and a table the caller does not keep is not written. Enqueues on
 // `stream`; no host synchronisation.
+//
+// port (sm_89), ledger 98: `host_slot_offsets` is the pinned tier's own slot -> byte-offset table
+// (HostExpertResidency::slot_offsets), or null. The tier now lays each bank out at its own width, so
+// a host slot's byte offset is no longer `slot * host_slot_bytes` - it is the table. The stride is
+// kept as the fallback for a caller that has no table (and as the pre-98 behaviour when the tier
+// prices every bank the same). A null `host_slot_offsets` and a zero `host_slot_bytes` both mean
+// "no host leg", so neither may be relied on to describe one.
 void moe_expand_expert_placements(const std::uint32_t* placements, int count,
                                   std::uint64_t pool_slot_bytes, std::uint64_t pool_bias_bytes,
                                   std::uint64_t host_slot_bytes,
+                                  const std::uint64_t* host_slot_offsets,
                                   std::uint64_t* pool_offsets, std::int32_t* pool_mask,
                                   std::uint64_t* host_offsets, std::int32_t* host_flags,
                                   cudaStream_t stream);

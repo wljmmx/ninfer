@@ -25,6 +25,7 @@ __global__ void expand_placements_kernel(const std::uint32_t* placements, int co
                                          std::uint64_t pool_slot_bytes,
                                          std::uint64_t pool_bias_bytes,
                                          std::uint64_t host_slot_bytes,
+                                         const std::uint64_t* host_slot_offsets,
                                          std::uint64_t* pool_offsets, std::int32_t* pool_mask,
                                          std::uint64_t* host_offsets, std::int32_t* host_flags) {
     const int expert = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + threadIdx.x;
@@ -46,7 +47,14 @@ __global__ void expand_placements_kernel(const std::uint32_t* placements, int co
                 : 0;
     }
     if (host_offsets != nullptr) {
-        host_offsets[expert] = host ? static_cast<std::uint64_t>(slot) * host_slot_bytes : 0;
+        // port (sm_89), ledger 98: the tier's slots are not all the same width, so a host slot's
+        // byte offset is the tier's own table when it publishes one. `slot * host_slot_bytes` is
+        // only right when every bank is priced alike - which is what the tier stops doing here.
+        host_offsets[expert] =
+            !host ? 0
+                  : (host_slot_offsets != nullptr
+                         ? host_slot_offsets[slot]
+                         : static_cast<std::uint64_t>(slot) * host_slot_bytes);
     }
 }
 
@@ -55,6 +63,7 @@ __global__ void expand_placements_kernel(const std::uint32_t* placements, int co
 void moe_expand_expert_placements(const std::uint32_t* placements, int count,
                                   std::uint64_t pool_slot_bytes, std::uint64_t pool_bias_bytes,
                                   std::uint64_t host_slot_bytes,
+                                  const std::uint64_t* host_slot_offsets,
                                   std::uint64_t* pool_offsets, std::int32_t* pool_mask,
                                   std::uint64_t* host_offsets, std::int32_t* host_flags,
                                   cudaStream_t stream) {
@@ -63,8 +72,8 @@ void moe_expand_expert_placements(const std::uint32_t* placements, int count,
     const int grid      = (count + block - 1) / block;
     expand_placements_kernel<<<grid, block, 0, stream>>>(placements, count, pool_slot_bytes,
                                                          pool_bias_bytes, host_slot_bytes,
-                                                         pool_offsets, pool_mask, host_offsets,
-                                                         host_flags);
+                                                         host_slot_offsets, pool_offsets,
+                                                         pool_mask, host_offsets, host_flags);
 }
 
 } // namespace ninfer::ops

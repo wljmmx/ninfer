@@ -718,13 +718,21 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
     std::uint64_t host_layer = 0;
     std::uint64_t widest_count = 0;
     std::uint64_t streamed_banks = 0;
-    std::uint64_t complement_slots = 0;
-    std::uint64_t layer_slots = 0;
+    // port (sm_89), ledger 98: the complement and the layer floor are priced per bank, at the same
+    // stride the host tier lays that bank out at (HostExpertResidency::slot_bytes_for). Charging
+    // every bank the WIDEST bank's slot is what made this ask 49024 MiB for a 40979 MiB payload;
+    // per bank it is 32018 MiB (measured, ledger 98), which is the number the tier can hold.
+    std::uint64_t complement_bytes = 0;
+    std::uint64_t layer_bytes_max = 0;
+    std::uint64_t streamed_stride_sum = 0;
     for (std::size_t index = 0; index < requirements.banks.size(); ++index) {
         const auto& bank = requirements.banks[index];
         if (bank.resident) { continue; }
         ++streamed_banks;
         widest_count = std::max<std::uint64_t>(widest_count, bank.count);
+        const auto stride =
+            models::qwen3_5::execution::HostExpertResidency::slot_bytes_for(bank.entry_bytes);
+        streamed_stride_sum += stride;
         // Each bank is charged only the seats the pool gives it. Per-bank pricing means one bank may
         // be much wider than the rest, so the pool-wide number understates the narrower banks' share
         // and would size the host tier for a tier that is not actually short.
@@ -736,8 +744,8 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
         // decode working set (top_k), which is the right number for "is the pool warm enough" but
         // not for "how much RAM would hold the rest" - the pool keeps seats beyond top_k.
         const auto missing = bank.count > seats ? static_cast<std::uint64_t>(bank.count) - seats : 0;
-        layer_slots = std::max(layer_slots, missing);
-        complement_slots += missing;
+        layer_bytes_max = std::max(layer_bytes_max, missing * stride);
+        complement_bytes += missing * stride;
         host_layer = std::max<std::uint64_t>(host_layer, std::uint64_t{bank.count} - kept);
     }
     // port (sm_89): the warm budget is the model's own complement, not a two-layer guess.
@@ -755,9 +763,7 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                         : std::max<std::uint64_t>(
                               1, static_cast<std::uint64_t>(requirements.banks.size()) /
                                      static_cast<std::uint64_t>(streams.size()));
-    const auto slot_bytes = instance.expert_cache->slot_bytes();
-    const auto layer_bytes    = layer_slots * banks_per_layer * slot_bytes;
-    const auto complement_bytes = complement_slots * slot_bytes;
+    const auto layer_bytes = layer_bytes_max * banks_per_layer;
     host_want = std::max(layer_bytes, complement_bytes);
     // P1: the per-layer frozen set is a placement, so its capacity is a formula rather than a
     // working-set estimate. S is the complement of what the pool holds; D is whatever is left of
@@ -780,8 +786,8 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
         }
         freeze_d = std::max<std::uint64_t>(8, complement - freeze_s);
         if (streamed_banks != 0) {
-            host_want = (freeze_s + freeze_d) * streamed_banks *
-                        instance.expert_cache->slot_bytes();
+            // Each bank's stripe slot costs that bank's own stride (ledger 98).
+            host_want = (freeze_s + freeze_d) * streamed_stride_sum;
         }
         // The freeze route wants the read-ahead on: its D is deliberately smaller than the
         // complement, so a predicted expert that arrives before its route is a fill the layer does
