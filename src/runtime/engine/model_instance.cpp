@@ -46,7 +46,7 @@
 namespace ninfer::runtime {
 namespace {
 
-std::uint64_t host_expert_arena_bytes(std::uint64_t want_bytes);
+std::uint64_t host_expert_arena_bytes(std::uint64_t want_bytes, bool residency);
 std::uint64_t current_free_host_bytes();
 models::qwen3_5::execution::HostArenaBlock allocate_host_arena(std::uint64_t want_bytes,
                                                                bool          exact);
@@ -807,6 +807,22 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
     // Routed is granted first; prefetch and the second-chance band get what is left. Enabling either
     // auxiliary therefore cannot shrink the routed working set - the failure mode that made "more
     // cache" mean "less warm tier".
+    // port (sm_89), ledger 99: the MODE DECISION comes before the ask, because it is what says which
+    // question the ask answers. A pinned tier is a CACHE and the half-share is right for it: it must
+    // leave RAM for the artifact pages it still streams from. A pageable tier is RESIDENCY - it
+    // exists precisely to hold the whole payload, and its block is committed one slot per fill, so a
+    // large ask costs address space and nothing else. Clipping that ask to half of usable RAM is what
+    // held arm C at 22.4 GiB / 35344 slots while the complement costs 32018 MiB. The rule itself is
+    // still `choose_host_tier_mode` (host_arena_budget.h, with its unit test), asked earlier so the
+    // grant below can use its answer instead of only its name.
+    const HostTierFacts tier_facts{
+        .payload_bytes     = host_want,
+        .free_bytes        = current_free_host_bytes(),
+        .device_pool_bytes = instance.expert_cache->capacity_bytes(),
+    };
+    const auto             tier      = choose_host_tier_mode(
+        tier_facts, std::getenv("NINFER_EXPERT_HOST_MODE"));
+    const bool residency = tier.mode == HostTierMode::pageable;
     const auto routed_ask = [&] {
         // The freeze formula is the budget: bypass the working-set clamp, which would cut a
         // complement-sized tier (about 12 GiB here) down to 4 GiB and silently turn the static set
@@ -815,7 +831,9 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
         if (freeze_mode && std::getenv("NINFER_EXPERT_HOST_ARENA_MB") == nullptr) {
             return host_want;
         }
-        return host_expert_arena_bytes(host_want);
+        // ledger 99: `residency` selects the share rule - the payload for a pageable residence, half
+        // of usable RAM for a pinned cache (which is what this function has always done).
+        return host_expert_arena_bytes(host_want, residency);
     }();
     const auto prefetch_bytes      = readahead_bytes(requirements.banks);
     const auto second_chance_ask = second_chance_budget_bytes(requirements.banks);
@@ -843,32 +861,32 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
         // port (sm_89): which arena architecture this construction gets. The rule is arithmetic on
         // two measured numbers (payload vs free RAM after the reserve) and lives in
         // host_arena_budget.h with its unit test, so the log line below and the test cannot drift.
-        // An explicitly named size is a PINNED ask: a caller that names MiB is asking for that block,
-        // and the pageable mode's whole point is that its size is the payload rather than a number.
-        const HostTierFacts tier_facts{
-            .payload_bytes     = host_want,
-            .free_bytes        = current_free_host_bytes(),
-            .device_pool_bytes = instance.expert_cache->capacity_bytes(),
-        };
-        const auto tier = choose_host_tier_mode(
-            tier_facts, std::getenv("NINFER_EXPERT_HOST_MODE"));
-        const char* chosen = tier.mode == HostTierMode::pageable ? "pageable" : "pinned";
+        // The answer was taken above (ledger 99), because the grant it implies depends on the mode.
+        const char* chosen = residency ? "pageable" : "pinned";
         std::fprintf(stderr,
                      "[ctl] host tier: mode=%s reason=%s | payload=%llu MiB free=%llu MiB reserve=%llu "
-                     "MiB pool=%llu MiB\n",
+                     "MiB pool=%llu MiB | grant=%llu MiB plan=%llu MiB (aux read-ahead %llu + "
+                     "second-chance %llu)%s\n",
                      chosen, tier.reason,
                      static_cast<unsigned long long>(tier_facts.payload_bytes >> 20),
                      static_cast<unsigned long long>(tier_facts.free_bytes >> 20),
                      static_cast<unsigned long long>(
                          host_tier_reserve_bytes(tier_facts.free_bytes) >> 20),
-                     static_cast<unsigned long long>(tier_facts.device_pool_bytes >> 20));
+                     static_cast<unsigned long long>(tier_facts.device_pool_bytes >> 20),
+                     static_cast<unsigned long long>(routed_ask >> 20),
+                     static_cast<unsigned long long>(host_ask >> 20),
+                     static_cast<unsigned long long>(prefetch_bytes >> 20),
+                     static_cast<unsigned long long>(second_chance_ask >> 20),
+                     exact_size ? " [NINFER_EXPERT_HOST_ARENA_MB named]" : "");
         std::fflush(stderr);
         if (tier.mode == HostTierMode::pageable) {
-            // A named size keeps its meaning in this mode too: the reservation is that many bytes,
-            // committed per slot as the tier fills. Nothing is locked, so this cannot refuse the way
-            // a mapped block does - it can only promise more than the box will keep.
-            host_block = allocate_pageable_host_arena(
-                exact_size ? (std::strtoull(explicit_mb, nullptr, 10) << 20) : tier.want_bytes);
+            // The block is what the plan will address - routed plus the auxiliaries - not the payload
+            // alone. A block of only the payload would make the tier trim its own read-ahead and
+            // second-chance grants back off (`[warm] arena block trims the tier`) purely because the
+            // reservation was sized by a different formula than the budget handed to it. Committed per
+            // slot, so the unused tail is address space; an explicit size keeps its meaning (it names
+            // the routed range, exactly as the pinned path does).
+            host_block = allocate_pageable_host_arena(host_ask);
         } else {
             // port (sm_89), ledger 96: a refused mapped block used to be terminal for the process.
             // It is not - a pageable block of the same size runs, at the measured prefill price
@@ -1292,16 +1310,23 @@ std::optional<std::uint64_t> current_commit_headroom_bytes() {
 // port (sm_89): R3's bytes, asked for before the arena exists so the ledger is told the truth
 // rather than discovering the pool afterwards. Zero unless the read-ahead is on - an off switch
 // must not move the arena size, or "prefetch off" stops being the baseline it is compared against.
+//
+// ledger 99: priced per bank stride (`slots * Σ stride_b`), which is how the tier lays the region out
+// (it divides this number by the same sum). Charging one widest slot asked 32 MiB for 32 slots when
+// the region costs 2928 MiB at one slot per bank - the tier then laid out zero slots a bank, so the
+// switch turned on an empty region. Now 32 slots ask 2928 MiB and get 32 slots a bank (4608 slots).
 std::uint64_t readahead_bytes(std::span<const ExpertBankLayout> banks) {
-    std::uint64_t widest = 0;
-    for (const auto& bank : banks) { widest = std::max(widest, bank.entry_bytes); }
-    return models::qwen3_5::execution::HostExpertResidency::prefetch_bytes_for(widest);
+    const auto stride_sum =
+        models::qwen3_5::execution::HostExpertResidency::stride_sum_for(
+            banks, [](const ExpertBankLayout& bank) { return bank.entry_bytes; });
+    return models::qwen3_5::execution::HostExpertResidency::prefetch_bytes_for(stride_sum);
 }
 
 std::uint64_t second_chance_budget_bytes(std::span<const ExpertBankLayout> banks) {
-    std::uint64_t widest = 0;
-    for (const auto& bank : banks) { widest = std::max(widest, bank.entry_bytes); }
-    return models::qwen3_5::execution::HostExpertResidency::second_chance_bytes_for(widest);
+    const auto stride_sum =
+        models::qwen3_5::execution::HostExpertResidency::stride_sum_for(
+            banks, [](const ExpertBankLayout& bank) { return bank.entry_bytes; });
+    return models::qwen3_5::execution::HostExpertResidency::second_chance_bytes_for(stride_sum);
 }
 
 // The host tier's block, allocated before its size is decided.
@@ -1473,9 +1498,22 @@ models::qwen3_5::execution::HostArenaBlock allocate_pageable_host_arena(std::uin
 // Anything past that streams in from the artifact: RAM first, SSD only when it does not fit.
 // NINFER_EXPERT_HOST_ARENA_MB overrides the result when a fixed budget is wanted. The result is a
 // CANDIDATE now: allocate_host_arena() above is what turns it into bytes the tier can address.
-std::uint64_t host_expert_arena_bytes(std::uint64_t want_bytes) {
+//
+// port (sm_89), ledger 99: the share depends on what the tier IS, so the mode is an argument.
+//
+//   pinned    (`residency` false) a CACHE. Half of usable RAM, unchanged, and right: it must leave
+//             RAM for the artifact pages it still streams from, and for the mapping's own headroom.
+//   pageable  (`residency` true) RESIDENCY. The ask is the payload clipped to usable RAM - no
+//             halving. This tier exists to hold the whole complement, and its block is reserved once
+//             and committed one slot per fill, so what a large ask costs is address space, not RAM.
+//             Halving it is what kept the full-residency arm at 22.4 GiB (35344 slots) when the
+//             complement is 32018 MiB: the formula was a cache's, applied to a residence.
+//
+// An explicit NINFER_EXPERT_HOST_ARENA_MB still wins in both modes - it is the one number a recorded
+// experiment can hold fixed.
+std::uint64_t host_expert_arena_bytes(std::uint64_t want_bytes, bool residency) {
+    const auto free_bytes = current_free_host_bytes();
     const auto share = [&] {
-        const auto free_bytes = current_free_host_bytes();
         if (free_bytes == 0) { return want_bytes; }
         // Leave the box room to breathe before taking a share. "Half of free" does not reserve any:
         // the arena is MAPPED (and on the fallback path PINNED), so the mapping itself needs headroom
@@ -1492,6 +1530,9 @@ std::uint64_t host_expert_arena_bytes(std::uint64_t want_bytes) {
         const std::uint64_t reserve =
             std::max<std::uint64_t>(8ull << 30, free_bytes / 8);
         const std::uint64_t usable = free_bytes > reserve ? free_bytes - reserve : 0;
+        // ledger 99: one rule per kind of tier. The residence gets the payload (bounded by what the
+        // box can actually hold once the reserve is kept); the cache gets half of what remains.
+        if (residency) { return std::min<std::uint64_t>(want_bytes, usable); }
         return usable / 2;
     }();
     // There used to be a fixed `21 GiB` ceiling here. It is gone: a constant that has to track a

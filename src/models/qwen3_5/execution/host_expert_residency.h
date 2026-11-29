@@ -184,7 +184,8 @@ public:
             std::fprintf(stderr,
                          "[stride] banks=%zu experts=%llu payload=%llu MiB | one-uniform-slot=%llu MiB "
                          "(x%.2f) | per-bank=%llu MiB (x%.2f) | stride min=%llu KiB max=%llu KiB | "
-                         "classes >512K:%llu >256K:%llu >128K:%llu >64K:%llu rest:%llu\n",
+                         "classes >512K:%llu >256K:%llu >128K:%llu >64K:%llu rest:%llu | "
+                         "one-slot-per-bank=%llu KiB (the divisor every per-bank byte budget uses)\n",
                          banks_.size(), static_cast<unsigned long long>(experts),
                          static_cast<unsigned long long>(payload >> 20),
                          static_cast<unsigned long long>(uniform >> 20),
@@ -197,7 +198,8 @@ public:
                          static_cast<unsigned long long>(strides[1]),
                          static_cast<unsigned long long>(strides[2]),
                          static_cast<unsigned long long>(strides[3]),
-                         static_cast<unsigned long long>(strides[4]));
+                         static_cast<unsigned long long>(strides[4]),
+                         static_cast<unsigned long long>(stride_sum_ >> 10));
             std::fflush(stderr);
         }
         // ---- capacity, in bytes and each bank's own stride -------------------------------
@@ -692,6 +694,20 @@ public:
         constexpr std::uint64_t kBlock = 128 * 1024;
         return (entry_bytes + kBlock - 1) / kBlock * kBlock;
     }
+    // port (sm_89), ledger 99: what one slot per bank costs the whole tier - the sum of every bank's
+    // OWN stride, which is the number the layout charges (`stride_sum_`, built by build_classes()).
+    // A byte budget that has to buy one slot per bank must divide by this, not by banks x widest
+    // stride: the latter priced 32 read-ahead slots at 32 MiB when one slot per bank costs 91.5 MiB,
+    // so the tier divided that grant by its own sum and laid out ZERO slots a bank - the region was
+    // switched on and empty (measured, ledger 99). `entry_bytes` projects a bank to its entry image,
+    // so the tier's own HostExpertBankDesc and the cache's ExpertBankLayout both come through this
+    // one formula - `slot_bytes_for`.
+    template <typename Banks, typename EntryBytes>
+    static std::uint64_t stride_sum_for(const Banks& banks, EntryBytes entry_bytes) {
+        std::uint64_t sum = 0;
+        for (const auto& bank : banks) { sum += slot_bytes_for(entry_bytes(bank)); }
+        return sum;
+    }
     // Slots the read-ahead owns. Zero unless the read-ahead is on: an off switch must not move the
     // arena size, or "prefetch off" would stop being the baseline it is compared against.
     static std::uint32_t prefetch_slots_from_env() {
@@ -717,14 +733,17 @@ public:
         }
         return std::getenv("NINFER_HOST_FREEZE") != nullptr ? 160U : 0U;
     }
-    // Bytes those slots add to the arena, so the ledger can be told before the arena exists.
-    static std::uint64_t prefetch_bytes_for(std::uint64_t entry_bytes) {
-        return std::uint64_t{prefetch_slots_from_env()} * slot_bytes_for(entry_bytes);
+    // Bytes those slots add to the arena, so the ledger can be told before the arena exists. The
+    // argument is `stride_sum_for(banks, ...)` - one slot per bank at each bank's own stride - which
+    // is exactly the divisor the tier applies to this number below (bytes/stride_sum_ gives that
+    // many slots a bank). Pricing it at the widest bank's slot asked 32% too much here.
+    static std::uint64_t prefetch_bytes_for(std::uint64_t stride_sum) {
+        return std::uint64_t{prefetch_slots_from_env()} * stride_sum;
     }
     // Q53: the second-chance band asks for its own bytes now. Zero unless NINFER_WARM_SECOND_CHANCE_SLOTS
     // says otherwise; the caller reserves it separately and never subtracts it from routed.
-    static std::uint64_t second_chance_bytes_for(std::uint64_t entry_bytes) {
-        return std::uint64_t{second_chance_slots_from_env()} * slot_bytes_for(entry_bytes);
+    static std::uint64_t second_chance_bytes_for(std::uint64_t stride_sum) {
+        return std::uint64_t{second_chance_slots_from_env()} * stride_sum;
     }
 
     void ensure(ExpertBankId bank, std::span<const std::int32_t> experts,
@@ -1457,7 +1476,6 @@ private:
 
     void build_classes() {
         class_count_ = 0;
-        stride_sum_  = 0;
         slot_bytes_  = 0;
         class_of_.assign(banks_.size(), 0);
         for (std::size_t i = 0; i < banks_.size(); ++i) {
@@ -1480,8 +1498,12 @@ private:
             }
             class_of_[i] = static_cast<std::uint8_t>(cls);
             slot_bytes_  = std::max(slot_bytes_, stride);
-            stride_sum_ += stride;
         }
+        // The same sum the auxiliary budgets are divided by (stride_sum_for), from the same stride
+        // formula: the tier cannot price a bank one way and lay it out another.
+        stride_sum_ = stride_sum_for(banks_, [](const HostExpertBankDesc& bank) {
+            return bank.entry.entry_bytes;
+        });
         if (class_count_ == 0) {
             // No banks: nothing is ever addressed, but every division below needs a nonzero stride.
             class_stride_[0] = slot_bytes_ = slot_bytes_for(1);

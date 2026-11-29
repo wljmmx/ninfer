@@ -6123,3 +6123,73 @@ prefill 端到端再 +5–10%（第 92 条已 +13%，那一档是靠 4 工人 + 
 
 - `readahead_bytes()` / `second_chance_budget_bytes()` 仍按 `slot_bytes_for(最宽 entry)` 报价；辅助区默认关闭，本次未动，若开启建议改成 `Σ stride(bank)` 以免与 tier 的实际计价脱节。
 - C 臂仍被 RAM share 截断（22.4 GiB < 32018 MiB）。"complement 全额常驻"还差的是这个 share 策略（第 96 条 F 项），不是槽宽。
+
+### 2026-11-29 99. 辅助区也按 bank 步长报价：32 槽从 32 MiB（实际 0 槽）变成 2928 MiB（32 槽/bank）；RAM share 对常驻不再减半，pageable-full 拿到 32018 MiB / 50388 槽；真·全量常驻对 decode 仍然零收益
+
+**A. 结论**
+
+1. **辅助区不是"按最宽 entry 贵了点"，是"开关打开等于没打开"**。`prefetch_bytes_for(widest)` 把"每 bank 32 槽"算成 `32 × 1 MiB = 32 MiB`，而 tier 是按 `Σ stride_b`（一槽/bank = **91.5 MiB**）去除的 ⇒ `32 / 91.5 = 0` **槽/bank**。HEAD 实测：`NINFER_PREFETCH=1 NINFER_PREFETCH_SLOTS=32` 打出 `arena=9032MiB (routed=9000 prefetch=32 second-chance=0)`，tier 那一侧是 `14162 (14162 routed + 0 read-ahead)`，连 `[warm] striped arena` 都不打（该行只在 C/P 非零时打）。二次机会同病。本次两边同口径：32 槽 ⇒ **2928 MiB ⇒ 32 槽/bank、4608 个槽**，`read-ahead/bank=32`、`second-chance/bank=32`，预算数与布局数逐字对上，没有 `[warm] arena block trims the tier`。
+2. **RAM share 分流**：pinned 是**缓存**，`usable/2` 不变（它必须给还要从工件读的页留 RAM，也要给映射自己留余量）；pageable 是**常驻**，`min(payload, usable)`，不减半——它的块是预留 + 逐槽 commit，大的 ask 只花地址空间。C 臂因此从 **22459 MiB / 35344 槽** 变成 **32018 MiB / 50388 槽**，把 49024 个缺失 (bank,expert) 全部装下（第 96 条那一档只有 46%）。
+3. **第 96 条的问题有答案了：真·全量常驻不移动 decode。** A（pinned 14162 槽）decode 18.2 / 18.2（复跑 17.7、17.9），C（pageable 50388 槽 = 全量）16.7 / 17.4，B（pageable 14162 槽）17.0 / 17.1。**C − B ≈ 0**（−0.3 / +0.3），常驻量 3.6 倍不起作用；A − B ≈ 1 tok/s 是**别名**（pinned 有 Device 直读，pageable 每条 Device 路由都是上传）。所以 decode 的瓶颈既不是 host tier miss，也不是"装不下"，与第 96 条 B 项的结论一致，现在有了满分驻这一臂做实证。
+4. **顺带纠正第 97/98 条的类别表**：本工件是**三档**（2×1024K、74×768K、68×512K，合计 93696 KiB），不是"76 个 bank = 1024 KiB + 68 个 512 KiB"。第 97 条的 `[stride]` 桶计数器把所有 `>512K` 合并成 76，看起来像"全是 1 MiB"；一槽/bank 实测 **91.5 MiB**（本次把该数直接打进 `[stride]` 行）。
+
+**B. 证据（RTX 4090 / 63.7 GiB / qwen4exp-iq3_xxs-v6；`NINFER_BUDGET_EXPERT_MB=15000`，金标准 24 token 逐位 MATCH）**
+
+三臂交错各两次（A→B→C→A→B→C），A 臂另加三次复跑：
+
+| 臂 | host tier | prefill tok/s | decode tok/s | arena | 槽数 |
+|---|---|---|---|---|---|
+| A | `auto` → pinned，`ARENA_MB=9000` | **12.8 / 12.4 / 12.6 / 12.7** | **18.2 / 17.9 / 17.7 / 18.2** | 9000 MiB（grant 9000） | 14162 |
+| B | `pageable`，`ARENA_MB=9000` | 5.9 / 5.9 | 17.0 / 17.1 | 9000 MiB | 14162 |
+| C | `pageable`，`ARENA_MB` 未设 | 5.9 / 5.9 | **16.7 / 17.4** | **32018 MiB** | **50388** |
+
+- A 臂第一次跑是 11.6 / 16.0（构建后第一次进程，工件页缓存是冷的），同会话相邻复跑即回到 12.4–12.8 / 17.7–18.2，与第 98 条的 12.4/12.9、18.3/18.3 同一噪声带 ⇒ **pinned 臂不退化**。
+- C 臂的 `[ctl] host tier:` 行：`payload=32018 MiB free=52063 MiB reserve=8192 MiB ... | grant=32018 MiB plan=32018 MiB`；`[experts] ... arena=32018MiB (routed=32018 ...)`；`[warm] arena block taken: kind=pageable bytes=33572388864 slots=50388`。`50388 ≥ 49024`（`73728 − 24704` 个缺失专家对）⇒ **每个缺失 (bank,expert) 都有自己的槽**。
+
+辅助区（A 臂 + `NINFER_PREFETCH=1 NINFER_PREFETCH_SLOTS=32 NINFER_WARM_SECOND_CHANCE_SLOTS=32`）：
+
+```
+[ctl] host tier: mode=pinned ... | grant=9000 MiB plan=14856 MiB (aux read-ahead 2928 + second-chance 2928)
+[experts] ... arena=14856MiB (routed=9000 prefetch=2928 second-chance=2928)
+[warm] arena block taken: kind=pinned bytes=15576203264 slots=23378 routed=14162
+[warm] striped arena: banks=144 routed=14162 static/bank=0 dynamic=14162 second-chance/bank=32 read-ahead/bank=32 (slots 23378)
+[experts] host tier slots=23378 (14162 routed + 4608 read-ahead)
+```
+
+`2928 = 32 × 91.5`、`4608 = 144 × 32`、`23378 = 14162 + 4608 + 4608` —— 预算、布局、槽数三者自洽，**没有裁剪行**，24 token 逐位 MATCH。HEAD 上同样两条开关是 `prefetch=32 MiB` / `0 槽`（见 A.1）。
+
+**归因（同臂只开一条）**
+
+| 开关 | prefill | decode | host 槽数 | 备注 |
+|---|---|---|---|---|
+| 无（A） | 12.6 | 17.7 | 14162 | |
+| 二次机会 32/bank | **12.5** | **17.9** | 18770 | 2928 MiB 的带去 4608 个槽，成本 ≈ 0 |
+| 预读 2/bank | 10.8 | 12.3 | 14450 | device 常驻 24704 → 24416 |
+| 预读 8/bank | 6.6 | 7.4 | 15314 | 24704 → 23552 |
+| 预读 32/bank | 2.4 | 4.1 | 18770 | 24704 → **20096** |
+| 预读 32/bank，闸门关 | 2.4 | 4.1 | 18770 | 同上，host worker 未跑 |
+
+- **预读臂的塌陷不是 host 预读带造成的**：闸门关（worker 不动）与闸门开读数完全一样（2.4 / 4.1），而 HEAD 上 host 带是 **0 槽**时也是 2.4 / 4.1。
+- 真正的共变量是 **`NINFER_PREFETCH_SLOTS` 同时给 Device 预取区定量**（"carved from the routed set, not extra memory"，model_instance.cpp 的 `[ctl] prefetch: region=` 行）：池内常驻 24704 → 24416 → 23552 → 20096，读数随它单调塌陷。这与本项无关（HEAD 同数），但说明"aux 一开就变慢"量到的是 Device 侧切分。
+- 一个 2928 MiB / 4608 槽的二次机会带本身**零成本**（12.5/17.9 vs 12.6/17.7）。
+
+**C. 改了什么**
+
+1. **一个求和助手**（`HostExpertResidency::stride_sum_for(banks, entry_bytes)`）：`Σ slot_bytes_for(entry_bytes_b)`。tier 自己用它算 `stride_sum_`（`build_classes()`），`model_instance` 用它算两个辅助区的预算 —— 公式只有 `slot_bytes_for` 一份，投影由调用方给（tier 的 `HostExpertBankDesc::entry.entry_bytes` / 池的 `ExpertBankLayout::entry_bytes`）。
+2. **两个辅助区助手改收步长和**：`prefetch_bytes_for(stride_sum)` / `second_chance_bytes_for(stride_sum)` 返回 `slots × stride_sum`；`readahead_bytes()` / `second_chance_budget_bytes()` 先求 `stride_sum_for(requirements.banks, ...)` 再传进去。语义因此与 tier 的 `per_bank_from_bytes(bytes) = bytes / stride_sum_` 严格互逆。
+3. **模式感知的 ask**（`host_expert_arena_bytes(want, residency)`）：
+   - 决策提前：`choose_host_tier_mode` 在 ask **之前**调用（原来在 `if (host_tier_wanted)` 里面，只用到模式名），`tier_facts` 与 `residency` 因此可以决定报价规则。
+   - pageable：`min(payload, usable)`，不减半；`free` 不可测时不裁（预留只花地址空间）。pinned：原样 `usable/2`。`NINFER_EXPERT_HOST_ARENA_MB` 两种模式下都仍然最优先。
+   - pageable 的块按 `host_ask`（routed + 辅助区）预留，而不是只按 payload：否则辅助区一开就被 tier 判成"块不够"而自我裁剪，这正是 `[warm] arena block trims the tier` 的来源。
+4. **日志**：`[ctl] host tier:` 增加 `grant=`（该模式的规则批下来的 routed 字节）、`plan=`（含辅助区）、两者各自的 MiB，以及显式命名时的标记；`[stride]` 行增加 `one-slot-per-bank=`。
+
+**D. 位置**
+
+- `src/models/qwen3_5/execution/host_expert_residency.h`：`stride_sum_for()`、`prefetch_bytes_for()`、`second_chance_bytes_for()`、`build_classes()` 改用助手、`[stride]` 行。
+- `src/runtime/engine/model_instance.cpp`：`host_expert_arena_bytes(want, residency)`、`tier_facts`/`residency`/`routed_ask` 的顺序、`[ctl] host tier:` 行、pageable 块改为 `host_ask`、`readahead_bytes()` / `second_chance_budget_bytes()`。
+
+**E. 仍开放**
+
+- **`NINFER_PREFETCH_SLOTS` 一变量管两个区**（Device 预取区 + host 预读带），而前者是从 routed set 里切的。要把 host 预读带单独测，需要一个只管 host 侧的开关；否则任何"NINFER_PREFETCH_SLOTS=N"的实验都在量 Device 切分。切分本身的代价（24704 → 20096 常驻 ⇒ 12.6 → 2.4 prefill）非本项范围，未诊断到机制。
+- 预读 worker 在这条流式路径上没有可测贡献（闸门开/关同读数）；它原本是为 freeze 模式（D 小于 complement）设计的，第 96 条"扩驻留不动 decode"在线。
+- C 臂 prefill 5.9（无别名）仍是 pageable 的固有权衡，与第 96 条一致；本项只回答"常驻量是否影响 decode"。
