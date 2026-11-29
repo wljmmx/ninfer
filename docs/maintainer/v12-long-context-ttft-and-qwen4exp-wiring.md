@@ -6508,3 +6508,53 @@ B:  257.5 (route 183.4 | ensure  73.9 | mask 0.1 | ...)
 **D. 顺带更正台账 102 的一处推断**
 
 台账 102 写"我们的每层字节随 T 超线性长（池只坐 206/512，T 一大就几乎整层都要搬），摊薄跑不过增长"。实测是**相反**的：并集从 61.7% 长到 73.9% 就停在 74% 附近（每层最多 512 个专家，且顶层不再变宽），4× 宽度只多付 15% 字节，摊薄赢 3.4×。当年"`--prefill-chunk 4096` 反而更慢"是真的（本次复现：21.3 vs 30.9 tok/s），但原因在墙钟侧（一层 4065 列的大 GEMM/掩码/arena，外加台账 102 的占空比），**不在字节**。⇒ 块宽是"做完 D1/D3 之后才值得动"的杠杆，这条口径保留在台账 102 E#4 里，不变。
+
+
+### 2026-11-29 104. 上传轮批量化：`[wait] rounds=34.0 → 9.6`、`35.6 → 27.9 ms/layer`，但**预填充只快 1.4%**——链路占空本来就只有 2.0%，块 4096 不是链路问题
+
+**A. 结论**
+
+1. **缺陷定性正确、量级不对**。`kUploadBatch=16` 把一层 521 个专家切成 **34.0 次 host 往返**（每轮 pick + CopyPool + 一次提交 + 一次事件记录换 ~8 MiB），改成 `NINFER_UPLOAD_BATCH` 后一层只需 **9.6 轮（b64）/ 5.5（b128）/ 3.6（b256）**，上传腿从 **35.6 → 27.9 ms/layer（−22%）**。但这一腿只占 596 token 一层 597 ms 的 **4.7%**，所以端到端只拿到 **20.95 → 21.25 tok/s（+1.4%）**。台账 102 的"链路占空 15%"是在 455 列的窄层上量的；596 列时一层 597 ms，其中上传 27.9 ms ⇒ **占空 2.0%，不是 15%**，链路由此不是 596 列以上的瓶颈。
+2. **"块 4096 比 1024 慢"与上传无关，本次改动不改它**：4096 块 **22.5 → 22.7**（158.7 → 157.7 s），1024 块 **35.6 → 35.6**（102.3 → 102.4 s）。证据在 4096 块的 `[ffn]`：一层 576-1770 ms，其中 **ensure 87-104 ms、route 485-1665 ms**，而整块的上传腿只有 28 ms（占全程 **0.7%**）。⇒ 宽块的钱花在 `route`（计算流排空 = 3425 列的 MoE/注意力）上，不在链路上；把上传做到零也只能拿回 0.9%。
+3. **去掉 tail 主机等待本身≈0**。同一二进制 `NINFER_UPLOAD_TAIL_WAIT=1`（HEAD 形状：层末 `cudaEventSynchronize` 最后一个 turn 的完成事件）对 `new`：596 token **20.95 vs 21.25 tok/s**、`[wait]` **35.6 vs 28.9 ms**——差额几乎全部来自批量，tail 只值 **1.3 ms/layer**。删它是为了形状（消费流的 `cudaStreamWaitEvent` 已经保证内核顺序），不是为了数字。
+4. **看门狗必须由旁路线程看，不能轮询**。第一版把等待写成 `cudaEventQuery` + 200 µs sleep 以观察超时：解码 **4.8 tok/s vs 阻塞式 23.4**（同一二进制，可复现两轮），预填充读数也被污染成"tail 值 8 ms"。改成"等待保持 `cudaEventSynchronize`，20 ms 一次的监督线程比对 deadline"，热路径零变化，`NINFER_UPLOAD_WATCHDOG_MS=1` + `NINFER_UPLOAD_TURNS=1` 能按设计打印环状态并 `abort()`（B 节给出原文）。
+5. **`in_flight_`/`device_held_` 保护没有削弱，只是把"主机等"换成"事件问"**：层末不再阻塞，改成查询每个 turn 的完成事件；未落地的 turn 让 arena 的 in-flight 标记**多保留一层**（更保守，不是更松）。批量清标记的 API 只允许在"无在飞"的点释放，所以延迟**封顶 8 个连续层**（第 9 层走一次老式阻塞，放行），否则一个持续翻腾的 tier 会把标记堆到"a bank 的 stripe 全在飞"（tier 会 `throw`）。实测 596/4k 各档 `settle_deferred=31-36/40`，封顶按设计生效。**若 arena 命中率为 0（本工件预填充 `arena=0.0-4.0 experts/call`），这条路径根本不产生标记**，所以它是安全的、也只是安全的。
+
+**B. 改了什么（`src/core/expert_cache.cpp`）**
+
+- `upload_batch_from_env()`（:219）读 **`NINFER_UPLOAD_BATCH`**，夹 [1,256]，默认 **64**（实测最优点）；`kMaxUploadBatch=256`（:315）只用来给 picker 的栈数组定长（:2258-2260），picker 的截断改用 `impl_->upload_batch`（:2264 附近）。
+- staging 大小跟着批量走：`upload_turns × upload_batch × 一个 64 KiB 对齐 entry`，在构造函数体里算（:557-566），`[copy] upload stream on ... staging=120MiB pinned`（b64；b16 是 30 MiB，b256 是 480 MiB）。
+- 上传腿的两处主机等待统一走 `wait_for_event()`（:1673）：保留 `cudaEventSynchronize` 语义，另起 `start_watchdog()`（:1707）线程按 `NINFER_UPLOAD_WATCHDOG_MS`（默认 60000，0=关）比对 deadline，超时打印 `[upload-watchdog]`（每个 slab 的 turn/stage/waiter/bytes/slab_event/turn_event + pending mask + staging_offset）后 `abort()`。slab 等待（:2296 附近）与 tail/guard 等待都用它。
+- `wait_for_progress()`（:2620-2695）：删掉原来的 `tail_ms` 阻塞；改为按 slab 查询 turn 事件、`turn_pending_bits` 记账、全部落地才 `uploads_settled()`，连续 8 层未落地则 `host:settle-guard` 放行一次。`[wait]` 行的 `tail=` 改为 `settle_deferred=`（窗口内有几层保留了标记）。
+- A/B 开关 `NINFER_UPLOAD_TAIL_WAIT=1`（:2638）在同二进制上复现 HEAD 形状。
+
+**C. 实测（RTX 4090 / sm_89 / `qwen4exp-iq3_xxs-v6` / `NINFER_BUDGET_EXPERT_MB=15000` `NINFER_EXPERT_HOST_ARENA_MB=9000` `NINFER_MOE_ROW_BLOCK=64` / `--max-new 1 --greedy --kv-dtype fp8 --max-context 8192`）**
+
+HEAD = d6569ff4b（未改）；"后" = 本文档这一版。596 token 的两列是**同一会话、同一二进制交替 A/B**（`NINFER_UPLOAD_TAIL_WAIT=1` 对 new）。
+
+| 跑 | 前 | 后 | 备注 |
+|---|---|---|---|
+| 金标准 24 id | MATCH | **MATCH**（760 1156 369 … 364 328 895） | 每档都跑 |
+| 596 token，chunk 1024 | **20.95**（20.9 / 21.0，34.69 s） | **21.25**（21.3 / 21.2，34.23 s） | +1.4% |
+| 3427 token，chunk **4096** | **22.5**（158.7 s） | **22.7**（157.7 s） | 未变 |
+| 3427 token，chunk **1024** | **35.6**（102.3 s） | **35.6**（102.4 s） | 未变 |
+| `[wait]` | 35.6-35.9 ms/layer，rounds **34.0** | **27.6-28.0 ms/layer**，rounds **9.6** | 同一条 b64 |
+| 每层字节 | 267.27 MiB | 267.27 MiB | 不变 |
+| 链路占空（596 列） | 0.45 GB/s = **2.0%** | 0.45 GB/s = **2.0%** | 267.27 MiB ÷ 597 ms，对 22.7 GB/s |
+| 链路占空（4096 块） | 0.08 GB/s = **0.35%** | 0.08 GB/s = **0.35%** | 268 MiB ÷ 3.30 s |
+| decode 200 | 23.5（同二进制 HEAD 形状臂） | **22.3-24.5** | 不退化（带内） |
+
+- **批量扫描**（596 token，每档 1-2 跑）：b16 **20.5**（34.0 轮）｜b64 **21.2 / 21.3**（9.6）｜b128 **21.1 / 21.2**（5.5）｜b256 **20.9**（3.6）。⇒ **64 是甜点**：再大轮数不再是这条腿付的钱（付的是 host collect 速率），只多占 pinned（b256 = 480 MiB）。
+- **上传腿内部**：`[upload] collect=0.774 ms submit=0.034 ms ops=16.7 submits=1.5 mb=10.80`（b256，每 uploading call）；`[slab] sync` 1-2 µs（b64/256，slab 早已落地）。
+- **看门狗原文**（`NINFER_UPLOAD_WATCHDOG_MS=1 NINFER_UPLOAD_TURNS=1`，单 slab 强制等待 ⇒ 必超时）：
+  `[upload-watchdog] host:slab on slab 0 waited 1.8 ms; turns=1 batch=64 turn=302 collecting=0 submitted=1 pending_mask=0x01` /
+  `slab 0 turn=301 stage=submitted waiter=host:slab bytes=45126400 slab_event=ready/1 turn_event=ready/1` / `staging_offset=46137344 slab_bytes=62914560 copy_stream=0x…`，随后进程 `abort()`（无 summary，tps=0）。默认 60 s 下正常跑不受影响。
+- **4096 块的分段**（`NINFER_STAGE_TIMING=1`，columns=3425，48 层中抽样）：`[ffn] 714.1 ms/layer (route 626.6 | ensure 87.3 | mask 0.1 | device 0.0)`、`575.9 (484.9 | 90.9)`、`1769.2 (1664.8 | 104.3)` ⇒ ensure（含 28 ms 上传腿）占 5-18%，`route` 占 84-95%。
+
+**D. 仍开放**
+
+- **D3（artifact→pinned→device 的双搬）仍在**：本工件的上传**不走** pinned tier（`arena=0.0-4.0 experts/call`），每个专家都先 `CopyPool` memcpy 进 staging 再从那里 DMA。这条腿现在 27.9 ms/layer（267.27 MiB ⇒ **9.6 GB/s**，仍是一核 memcpy 的速率带）。做完 D3 的收益上限就是这 27.9 ms：596 列一层 597 ms 的 4.7%、4096 块一层 3.3 s 的 0.9%。⇒ **D3 之后不要指望块宽翻转**。
+- **块 4096 的账在 `route`/`mask`，不在上传**：`route 485-1665 ms` 是"排空上一层已入队的 GEMM"，即 3425 列的 MoE+注意力本身。要动块宽，下一步是照台账 101 的口径量 columns=3425 的 `[moe-block] jobs/gate_up_us/down_us` 与注意力分段，而不是继续挖上传。
+- **ring 深度按块宽**：`NINFER_UPLOAD_TURNS` 仍是 2（b64 ⇒ 120 MiB pinned）。本次没量到因为更深的环能换来什么（链路占空 2.0%，`[slab] sync` 已 1-2 µs），留着等 D3 把上传变成真瓶颈再谈。
+- **tail/guard 的 A/B 开关 `NINFER_UPLOAD_TAIL_WAIT` 保留**：它是"主机跟随 vs 消费流跟随"的唯一同二进制对照，本次正是靠它把 +1.4% 归因到批量而不是 tail。
+

@@ -207,6 +207,37 @@ std::size_t upload_turns_from_env() {
     return static_cast<std::size_t>(parsed);
 }
 
+// ledger 104: how many experts one upload turn carries. It used to be a compile-time 16, which cut a
+// prefill layer's 521 experts into 34 host round trips (`[wait] rounds=34.0`): each round pays a pick,
+// a CopyPool dispatch, a submission and an event record for ~8 MiB, so a turn is mostly fixed cost.
+// NINFER_UPLOAD_BATCH is the knob, clamped to [1, 256]; the staging slab grows with it
+// (turns x batch x one rounded entry), which the `[copy] upload stream on` line prices at start-up.
+//
+// 64 is the measured default (ledger 104): 596-token prefill 21.2/21.3 tok/s at 9.6 rounds a layer,
+// against 20.5 at 16 (34.0 rounds), 21.1/21.2 at 128 (5.5) and 20.9 at 256 (3.6). Past 64 the round
+// count is no longer what the leg pays - the host's collect rate is - and the slab only grows.
+std::size_t upload_batch_from_env() {
+    const char* value = std::getenv("NINFER_UPLOAD_BATCH");
+    if (value == nullptr || *value == '\0') { return 64; }
+    const long parsed = std::strtol(value, nullptr, 10);
+    if (parsed < 1) { return 1; }
+    if (parsed > 256) { return 256; }
+    return static_cast<std::size_t>(parsed);
+}
+
+// ledger 104: NINFER_UPLOAD_WATCHDOG_MS. A wait that outlives this prints the upload ring and aborts,
+// instead of parking the process on an event nobody records. 0 restores a plain blocking wait.
+long upload_watchdog_ms_from_env() {
+    const char* value = std::getenv("NINFER_UPLOAD_WATCHDOG_MS");
+    if (value == nullptr || *value == '\0') { return 60000; }
+    return std::strtol(value, nullptr, 10);
+}
+
+// How many layers the arena's in-flight marks may stay set without being released (the deferral is
+// bounded so a churning tier cannot pile them up; see wait_for_progress).
+constexpr std::uint64_t kSettleDeferLayers = 8;
+
+
 LayoutRegion add_plane(LayoutBuilder& builder, const WeightGeometry& geometry, bool codes,
                        bool high, bool scales) {
     const auto bytes = codes    ? geometry.code_bytes
@@ -279,7 +310,11 @@ struct ExpertCache::Impl {
     // one a 4-image submission whose fixed cost the layer pays. Sixteen turns it into thirty and
     // still leaves the staging ring (32 slots) two turns of slack, so a slot is never reused by a
     // copy that has not landed. Decode stages ~1.2 entries a layer and is unaffected.
+    //
+    // ledger 104: 16 is now only the DEFAULT of NINFER_UPLOAD_BATCH (see upload_batch_from_env).
+    // `kMaxUploadBatch` is the compile-time bound the picker's stack arrays are sized by.
     static constexpr std::size_t kUploadBatch = 16;
+    static constexpr std::size_t kMaxUploadBatch = 256;
     // port (sm_89): the staging slots are a ring, not a per-turn scratch pad. A staged image may not
     // be overwritten until its copy has landed, and the old shape enforced that with one
     // cudaStreamSynchronize per turn - forty of them a decode token, ~0.2-0.3 ms each on this driver.
@@ -343,6 +378,34 @@ struct ExpertCache::Impl {
     std::size_t staging_slab_bytes = 0;
     std::size_t staging_turn       = 0;
     std::size_t upload_turns       = 2;
+    // ledger 104: experts per turn, from NINFER_UPLOAD_BATCH. Set before the staging slab is sized.
+    std::size_t upload_batch = kUploadBatch;
+    // ledger 104: what each slab is doing, for the watchdog's ring print. `stage` is the slab's life
+    // (idle -> collecting -> submitted -> landed), `waiter` names the site that is blocked on it.
+    struct SlabTrace {
+        const char* stage  = "idle";
+        const char* waiter = "-";
+        std::uint64_t turn = 0;
+        std::size_t bytes  = 0;
+    };
+    std::vector<SlabTrace> slab_trace;
+    // One bit per turn whose copies may still be reading pinned staging or arena slots. Cleared only
+    // when that turn's event queries complete, which is what keeps the arena's in-flight marks honest
+    // now that the host no longer waits for the copies at the end of a layer (ledger 104).
+    std::uint8_t turn_pending_bits = 0;
+    long watchdog_ms               = 60000;
+    // Layers the arena's marks have stayed set because a turn had not landed yet. Printed instead of
+    // the old `tail=` so the panel says whether the deferral is steady state or a stall.
+    std::uint64_t settle_deferred_layers = 0;
+    // The watchdog's state (ledger 104): the wait that is in progress, and the supervisor that watches
+    // its deadline. `wd_wait_deadline` at 0 means nothing is waiting.
+    std::thread wd_thread;
+    std::mutex wd_mutex;
+    std::atomic<bool> wd_stop{false};
+    std::atomic<long long> wd_wait_start{0};
+    std::atomic<long long> wd_wait_deadline{0};
+    std::atomic<const char*> wd_wait_what{nullptr};
+    std::size_t watchdog_slab = 0;
     std::vector<cudaEvent_t> staging_slab_event;
     std::vector<std::uint8_t> staging_slab_armed;
     // port (sm_89), ledger 103: expert copies have their own stream.
@@ -479,32 +542,33 @@ std::vector<std::uint64_t> bank_generation;
     std::vector<std::vector<std::uint32_t>> ring_slots;
     int ordinal = 0;
 
+    ~Impl() { stop_watchdog(); }
+
     Impl(std::span<const ExpertBankSpec> specs, const ExpertCacheRequirements& req,
          const DeviceContext& device, std::span<const ExpertBankPair> bank_views,
          std::span<const ExpertFileBank> file_banks, const ExpertBlobReader* reader)
         : config(req.config), banks(req.banks), views(bank_views.begin(), bank_views.end()),
           files(file_banks.begin(), file_banks.end()), file_reader(reader),
-          max_entry_bytes(req.max_entry_bytes),
-          staging(req.max_entry_bytes
-                      // One packed slab per turn that may be in flight (NINFER_UPLOAD_TURNS), each
-                      // holding kUploadBatch aligned entries, so a turn's reservations cannot cross
-                      // into another slab (see staging_slab_bytes).
-                      ? std::make_unique<PinnedHostBuffer>(
-                             upload_turns_from_env() * kUploadBatch *
-                             static_cast<std::size_t>(
-                                 (req.max_entry_bytes + kStagingAlign - 1) / kStagingAlign *
-                                 kStagingAlign))
-                      : nullptr) {
+          max_entry_bytes(req.max_entry_bytes) {
         if (req != describe_expert_cache(specs, req.config)) {
             throw std::invalid_argument("expert cache requirements differ from their sources");
         }
         upload_turns = upload_turns_from_env();
+        upload_batch = upload_batch_from_env();
+        watchdog_ms  = upload_watchdog_ms_from_env();
+        // One packed slab per turn that may be in flight (NINFER_UPLOAD_TURNS), each holding
+        // `upload_batch` aligned entries, so a turn's reservations cannot cross into another slab
+        // (see staging_slab_bytes). ledger 104: both numbers are read before this allocation, which
+        // is why the slab is built here instead of in the member list.
         staging_slab_bytes =
-            static_cast<std::size_t>(kUploadBatch) *
-            static_cast<std::size_t>((req.max_entry_bytes + kStagingAlign - 1) / kStagingAlign *
-                                     kStagingAlign);
+            upload_batch * static_cast<std::size_t>((req.max_entry_bytes + kStagingAlign - 1) /
+                                                    kStagingAlign * kStagingAlign);
+        if (req.max_entry_bytes != 0) {
+            staging = std::make_unique<PinnedHostBuffer>(upload_turns * staging_slab_bytes);
+        }
         staging_slab_event.assign(upload_turns, nullptr);
         staging_slab_armed.assign(upload_turns, 0);
+        slab_trace.assign(upload_turns, SlabTrace{});
         turn_event.assign(upload_turns, nullptr);
         turn_event_armed.assign(upload_turns, 0);
         if (!bank_views.empty() && views.size() != banks.size()) {
@@ -1225,7 +1289,7 @@ std::vector<std::uint64_t> bank_generation;
             for (std::uint32_t e = 0; e < banks[b].count; ++e) {
                 if (entries[first[b] + e].ready) { continue; }
                 upload_one({b, e}, nullptr, false, staged);
-                if (++staged == kUploadBatch) {
+                if (++staged == upload_batch) {
                     const auto settled = cudaStreamSynchronize(nullptr);
                     if (settled != cudaSuccess) { throw std::runtime_error(cudaGetErrorString(settled)); }
                     staged = 0;
@@ -1590,6 +1654,106 @@ std::vector<std::uint64_t> bank_generation;
     static bool event_at(cudaEvent_t& event) {
         if (event != nullptr) { return true; }
         return cudaEventCreateWithFlags(&event, cudaEventDisableTiming) == cudaSuccess;
+    }
+    static const char* event_state(cudaEvent_t event) {
+        if (event == nullptr) { return "none"; }
+        const auto status = cudaEventQuery(event);
+        if (status == cudaSuccess) { return "ready"; }
+        if (status == cudaErrorNotReady) { return "pending"; }
+        return cudaGetErrorString(status);
+    }
+    // ledger 104: every host wait in the upload path goes through here, so that a wait which outlives
+    // NINFER_UPLOAD_WATCHDOG_MS prints the ring and aborts instead of parking the process on an event
+    // nobody records.
+    //
+    // The wait itself is still the driver's blocking call. Polling it (cudaEventQuery + a sleep) is the
+    // obvious way to notice a deadline, and it was measured at 4.8 tok/s decode against 23.4 with the
+    // blocking form on this box - the polling was the cost, not the copies. So the deadline is watched
+    // from a supervisor thread instead, and the hot path is unchanged.
+    bool wait_for_event(cudaEvent_t event, const char* what, std::size_t slab) {
+        if (event == nullptr) { return true; }
+        if (watchdog_ms <= 0) {
+            const auto plain = cudaEventSynchronize(event);
+            if (plain != cudaSuccess) {
+                throw std::runtime_error(std::string("expert upload wait: ") +
+                                         cudaGetErrorString(plain));
+            }
+            return true;
+        }
+        start_watchdog();
+        {
+            std::lock_guard<std::mutex> guard(wd_mutex);
+            watchdog_slab = slab;
+            wd_wait_what.store(what);
+            const auto now_us = steady_us();
+            wd_wait_start.store(now_us);
+            // Published last: the supervisor only acts on a deadline it can see.
+            wd_wait_deadline.store(now_us + static_cast<long long>(watchdog_ms) * 1000);
+        }
+        const auto status = cudaEventSynchronize(event);
+        wd_wait_deadline.store(0);
+        wd_wait_what.store(nullptr);
+        if (status != cudaSuccess) {
+            throw std::runtime_error(std::string("expert upload wait: ") +
+                                     cudaGetErrorString(status));
+        }
+        return true;
+    }
+    static long long steady_us() {
+        return static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch())
+                                          .count());
+    }
+    void start_watchdog() {
+        if (wd_thread.joinable()) { return; }
+        wd_thread = std::thread([this] {
+            while (!wd_stop.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                const auto deadline = wd_wait_deadline.load();
+                if (deadline == 0) { continue; }
+                const auto now = steady_us();
+                if (now < deadline) { continue; }
+                std::lock_guard<std::mutex> guard(wd_mutex);
+                dump_ring(wd_wait_what.load(), static_cast<double>(now - wd_wait_start.load()) / 1000.0,
+                          watchdog_slab);
+                std::fflush(stderr);
+                std::abort();
+            }
+        });
+    }
+    void stop_watchdog() {
+        wd_stop.store(true);
+        if (wd_thread.joinable()) { wd_thread.join(); }
+    }
+    void dump_ring(const char* what, double waited_ms, std::size_t slab) const {
+        // Read without a lock by design: the caller is the watchdog and the process aborts on the next
+        // line, so this print only has to be readable, not to serialise with the collecting turn.
+        unsigned collecting = 0, submitted = 0;
+        for (const auto& trace : slab_trace) {
+            if (std::strcmp(trace.stage, "collecting") == 0) { ++collecting; }
+            if (std::strcmp(trace.stage, "submitted") == 0) { ++submitted; }
+        }
+        std::fprintf(stderr,
+                     "[upload-watchdog] %s on slab %zu waited %.1f ms; turns=%zu batch=%zu "
+                     "turn=%llu collecting=%u submitted=%u pending_mask=0x%02x\n",
+                     what, slab, waited_ms, upload_turns, upload_batch,
+                     static_cast<unsigned long long>(staging_turn), collecting, submitted,
+                     static_cast<unsigned>(turn_pending_bits));
+        for (std::size_t i = 0; i < slab_trace.size(); ++i) {
+            std::fprintf(stderr,
+                         "[upload-watchdog]   slab %zu turn=%llu stage=%s waiter=%s bytes=%zu "
+                         "slab_event=%s/%d turn_event=%s/%d\n",
+                         i, static_cast<unsigned long long>(slab_trace[i].turn),
+                         slab_trace[i].stage, slab_trace[i].waiter, slab_trace[i].bytes,
+                         event_state(staging_slab_event[i]), staging_slab_armed[i] ? 1 : 0,
+                         event_state(turn_event[i]), turn_event_armed[i] ? 1 : 0);
+        }
+        std::fprintf(stderr,
+                     "[upload-watchdog]   staging_offset=%zu slab_bytes=%zu copy_stream=%p "
+                     "consumer_event=%s\n",
+                     staging_offset, staging_slab_bytes,
+                     reinterpret_cast<const void*>(copy_stream), event_state(consumer_event));
+        std::fflush(stderr);
     }
     void upload_one(ExpertCacheKey key, cudaStream_t stream, bool settle = true,
                     std::size_t staging_slot = 0, std::vector<UploadOp>* batch = nullptr,
@@ -2085,19 +2249,21 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
     // slab's events.
     const std::size_t slab      = impl_->staging_turn % impl_->upload_turns;
     const std::size_t slab_base = impl_->staging_slab_bytes * slab;
+    // Bytes this turn handed to the copy engine, published to the slab's trace for the watchdog.
+    std::uint64_t turn_bytes = 0;
     {
         // port (sm_89): Q60. Which keys this turn takes is decided before anything is read, because
         // the coalesced form needs all of them: a range that covers four experts is one read, a range
         // that covers one is the read it always was.
-        std::uint32_t pick_bank[Impl::kUploadBatch];
-        std::uint32_t pick_expert[Impl::kUploadBatch];
-        std::size_t pick_staging[Impl::kUploadBatch];
+        std::uint32_t pick_bank[Impl::kMaxUploadBatch];
+        std::uint32_t pick_expert[Impl::kMaxUploadBatch];
+        std::size_t pick_staging[Impl::kMaxUploadBatch];
         std::size_t picked = 0;
         static const bool group_by_bank = std::getenv("NINFER_UPLOAD_COALESCE") != nullptr;
         for (auto it = impl_->required.begin(); it != impl_->required.end(); ++it) {
             const auto& candidate = impl_->entries[impl_->index(*it)];
             if (candidate.ready) { continue; }
-            if (picked == Impl::kUploadBatch) { break; }
+            if (picked == impl_->upload_batch) { break; }
             // A coalesced turn has to be one bank: the cover is a byte range of one object, so a
             // mixed turn cannot be covered. Grouping costs nothing when the switch is off, and when
             // it is on the turn simply takes what the first key's bank has pending.
@@ -2125,13 +2291,19 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
             picked == 0 ? nullptr
                         : impl_->cover_for(pick_bank, pick_expert, picked, cover_lo, cover_end);
         seg_cover = std::chrono::steady_clock::now();
-        std::uint64_t staged_bytes = 0;
-        const bool slab_armed              = impl_->staging_slab_armed[slab] != 0;
+        const bool slab_armed      = impl_->staging_slab_armed[slab] != 0;
         const auto slab_sync_begin          = std::chrono::steady_clock::now();
         if (slab_armed) {
-            (void)cudaEventSynchronize(impl_->staging_slab_event[slab]);
+            // ledger 104: this wait is on the copy stream event of the turn that used this slab
+            // `upload_turns` turns ago, and it is now taken through the watchdog, so a slab whose
+            // event never lands prints the ring instead of parking the host.
+            impl_->slab_trace[slab].waiter = "host:slab";
+            (void)impl_->wait_for_event(impl_->staging_slab_event[slab], "host:slab", slab);
+            impl_->slab_trace[slab].waiter = "-";
             impl_->staging_slab_armed[slab] = 0;
         }
+        impl_->slab_trace[slab].stage = "collecting";
+        impl_->slab_trace[slab].turn  = impl_->staging_turn;
         if (std::getenv("NINFER_UPLOAD_TIMING") != nullptr) {
             static double sync_us        = 0.0;
             static std::uint64_t calls    = 0;
@@ -2166,7 +2338,7 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
             impl_->upload_one({pick_bank[i], pick_expert[i]}, stream, false, pick_staging[i], &batch,
                               cover_base, cover_lo, cover_end, &impl_->deferred_copies);
             // The bytes this key actually copies: the bank's payload, not its slot stride.
-            staged_bytes += impl_->banks[pick_bank[i]].payload_bytes;
+            turn_bytes += impl_->banks[pick_bank[i]].payload_bytes;
             ++staged;
         }
         seg_one = std::chrono::steady_clock::now();
@@ -2201,7 +2373,7 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
             batch.resize(out + 1);
         }
         seg_merge = std::chrono::steady_clock::now();
-        ninfer::core::expert_stage_stats().upload_bytes += staged_bytes;
+        ninfer::core::expert_stage_stats().upload_bytes += turn_bytes;
     }
     const auto collect_begin = std::chrono::steady_clock::now();
     if (staged == 0) { return {0, true}; }
@@ -2296,6 +2468,10 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
         }
     }
     impl_->staging_used.clear();
+    // ledger 104: the slab is now carrying copies the host is not waiting for, so its state is what
+    // the watchdog prints when something stops landing.
+    impl_->slab_trace[slab].stage = "submitted";
+    impl_->slab_trace[slab].bytes = static_cast<std::size_t>(turn_bytes);
     // ledger 103: the consumer's side of the turn. One event per turn in flight, recorded on the copy
     // stream; the caller's stream waits on it, so the GEMM that reads these bytes is ordered after
     // them without a host synchronise. NINFER_UPLOAD_TURNS events are enough because the host can be
@@ -2308,6 +2484,10 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
             (void)cudaStreamWaitEvent(stream, turn, 0);
             impl_->last_turn_event       = slab;
             impl_->last_turn_event_armed = true;
+            // ledger 104: the arena's in-flight marks may only be cleared once this event lands; the
+            // bit is what wait_for_progress() queries instead of blocking on the event.
+            impl_->turn_pending_bits = static_cast<std::uint8_t>(impl_->turn_pending_bits |
+                                                                 (1u << slab));
         }
     }
     ++impl_->staging_turn;
@@ -2443,23 +2623,60 @@ void ExpertCache::wait_for_progress(cudaStream_t stream) {
         if (state.required_published) { break; }
     }
     // ledger 103: the copies are on their own stream now, so the compute stream's queue no longer
-    // implies they landed. Two things still need "landed" at the end of a layer:
-    //  - the arena's slots. `uploads_settled()` below is the only place the tier is told its bytes are
-    //    no longer being read, and the tier evicts coldest-first: clearing that too early hands a DMA
-    //    a slot that is being refilled (expert_stream.cpp:6836-6846 records the same hazard for the
-    //    read-ahead that was withdrawn for it).
-    //  - the stage accounting, which prices a layer's Host -> Device leg as a wall time.
-    // The wait is the TAIL only: the earlier turns' copies ran under the host's own collect work, and
-    // the layer's GEMM takes this same wait on the device one call later, so it is not added time -
-    // it is the same wait taken by the host instead of the stream.
-    double tail_ms = 0.0;
-    if (impl_->last_turn_event_armed) {
-        const auto tail_begin = std::chrono::steady_clock::now();
-        (void)cudaEventSynchronize(impl_->turn_event[impl_->last_turn_event]);
-        tail_ms = std::chrono::duration<double, std::milli>(
-                      std::chrono::steady_clock::now() - tail_begin)
-                      .count();
-        impl_->last_turn_event_armed = false;
+    // implies they landed. ledger 104: the host no longer waits for the tail here either - the
+    // consumer stream already carries a `cudaStreamWaitEvent` on every turn's completion event, so the
+    // GEMM that reads the bytes is ordered after them without the host. What still needs "landed" is
+    // the arena's slots: `uploads_settled()` is the only place the tier is told its bytes are no
+    // longer being read, and the tier evicts coldest-first, so clearing that early hands a DMA a slot
+    // that is being refilled (expert_stream.cpp:6836-6846 records the same hazard for the read-ahead
+    // that was withdrawn for it). That is now a QUERY, not a wait: a turn whose event has not landed
+    // keeps its in-flight marks for another layer, which only makes the tier more conservative.
+    std::uint8_t pending = 0;
+    // A/B switch: NINFER_UPLOAD_TAIL_WAIT=1 restores the host tail wait this step removes, and settles
+    // the arena right after it. The same binary then measures "the host follows the copies" against
+    // "the consumer stream follows them", which is the one claim the ledger's table has to rest on.
+    static const bool tail_wait = std::getenv("NINFER_UPLOAD_TAIL_WAIT") != nullptr;
+    const std::size_t last_slab = impl_->last_turn_event;
+    if (tail_wait) {
+        if (impl_->last_turn_event_armed && last_slab < impl_->turn_event.size()) {
+            impl_->slab_trace[last_slab].waiter = "host:tail";
+            (void)impl_->wait_for_event(impl_->turn_event[last_slab], "host:tail", last_slab);
+            impl_->slab_trace[last_slab].waiter = "-";
+            impl_->slab_trace[last_slab].stage  = "landed";
+        }
+    } else {
+        for (std::size_t i = 0; i < impl_->upload_turns; ++i) {
+            if ((impl_->turn_pending_bits & (1u << i)) == 0) { continue; }
+            if (impl_->turn_event[i] != nullptr &&
+                cudaEventQuery(impl_->turn_event[i]) == cudaSuccess) {
+                impl_->slab_trace[i].stage = "landed";
+                continue;
+            }
+            pending = static_cast<std::uint8_t>(pending | (1u << i));
+        }
+        // Bounded deferral: the arena's marks are cleared wholesale, so they can only be released at a
+        // layer boundary where nothing is outstanding. In a workload whose arena is churning that
+        // moment may not come for many layers, and the marks would pile up until a bank's stripe is
+        // all in flight (which the tier refuses with "every slot is in flight"). So the deferral is
+        // capped: past kSettleDeferLayers the old blocking wait is taken once, and the marks go.
+        if (pending != 0 && impl_->last_turn_event_armed && last_slab < impl_->turn_event.size() &&
+            impl_->settle_deferred_layers >= kSettleDeferLayers) {
+            impl_->slab_trace[last_slab].waiter = "host:settle-guard";
+            (void)impl_->wait_for_event(impl_->turn_event[last_slab], "host:settle-guard", last_slab);
+            impl_->slab_trace[last_slab].waiter = "-";
+            impl_->slab_trace[last_slab].stage  = "landed";
+            pending = 0;
+        }
+    }
+    impl_->turn_pending_bits      = pending;
+    impl_->last_turn_event_armed  = false;
+    const bool settled_now        = impl_->turn_pending_bits == 0;
+    // Counted as CONSECUTIVE layers: one release resets the deferral, so a run whose copies usually
+    // land between layers never pays the guard at all.
+    if (settled_now) {
+        impl_->settle_deferred_layers = 0;
+    } else {
+        ++impl_->settle_deferred_layers;
     }
     auto& stage = ninfer::core::expert_stage_stats();
     stage.copy_seconds +=
@@ -2469,8 +2686,9 @@ void ExpertCache::wait_for_progress(cudaStream_t stream) {
     if (staged_total != 0) { ++stage.layers; }
     impl_->last_staged = static_cast<std::uint32_t>(staged_total);
     // port (sm_89): the staging events this loop waits on are the copies' completion, so this is the
-    // moment the arena may reuse the slots it handed out (ExpertArenaSource::uploads_settled).
-    if (impl_->arena_source != nullptr) {
+    // moment the arena may reuse the slots it handed out (ExpertArenaSource::uploads_settled). Only
+    // taken when every turn still in flight has landed (ledger 104).
+    if (settled_now && impl_->arena_source != nullptr) {
         const_cast<ExpertArenaSource*>(impl_->arena_source)->uploads_settled();
     }
     if (timing) {
@@ -2481,22 +2699,25 @@ void ExpertCache::wait_for_progress(cudaStream_t stream) {
         static std::uint64_t bytes_seen  = 0;
         static std::uint64_t read_before = 0;
         static double read_s_before      = 0.0;
-        static double tail_total         = 0.0;
-        tail_total += tail_ms;
+        static std::uint64_t deferred    = 0;
+        if (!settled_now) { ++deferred; }
         bytes_seen += ninfer::core::expert_stage_stats().upload_bytes - bytes_before;
         ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin)
                   .count();
         rounds_seen += rounds;
         staged_seen += staged_total;
         if (++calls % 40 == 0) {
+            // ledger 104: `tail=` was the host wait for the last turn's copies; it is gone, so the
+            // window reports how many of its layers had to keep the arena's marks instead.
             std::fprintf(stderr,
                          "[wait] %.3fms/layer rounds=%.1f staged=%.1f bytes=%.2fMiB/layer "
-                         "tail=%.3fms copies_on_own_stream=%d\n",
+                         "settle_deferred=%llu copies_on_own_stream=%d\n",
                          ms / 40.0, static_cast<double>(rounds_seen) / 40.0,
                          static_cast<double>(staged_seen) / 40.0,
-                         static_cast<double>(bytes_seen) / (40.0 * 1048576.0), tail_total / 40.0,
+                         static_cast<double>(bytes_seen) / (40.0 * 1048576.0),
+                         static_cast<unsigned long long>(deferred),
                          impl_->copy_stream != nullptr ? 1 : 0);
-            tail_total = 0.0;
+            deferred = 0;
             // The fill leg, same window: what the artifact read moved and how fast, so "prefill is
             // host-bound" becomes two numbers - MiB a layer and GB/s.
             {
