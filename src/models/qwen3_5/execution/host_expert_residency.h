@@ -156,6 +156,48 @@ public:
             widest = std::max(widest, bank.entry.entry_bytes);
         }
         slot_bytes_ = slot_bytes_for(widest);
+        // port (sm_89), ledger 96/97: what a per-bank stride would cost, beside what one uniform
+        // slot actually costs. The tier has always charged every bank the WIDEST bank's slot, which
+        // is what inflates the complement (47.9 GiB asked for a ~26 GiB payload). Printed once, under
+        // the same switch the rest of the tier's layout diagnostics use, because the numbers are what
+        // decides whether per-bank pricing is worth its complexity on a given artifact.
+        if (std::getenv("NINFER_HOST_DEBUG") != nullptr) {
+            std::uint64_t payload = 0, uniform = 0, per_bank = 0, experts = 0;
+            std::array<std::uint64_t, 8> strides{};
+            for (const auto& bank : banks_) {
+                const auto stride = slot_bytes_for(bank.entry.entry_bytes);
+                payload += bank.entry.entry_bytes * bank.entry.count;
+                uniform += slot_bytes_ * bank.entry.count;
+                per_bank += stride * bank.entry.count;
+                experts += bank.entry.count;
+                strides[5] = std::min<std::uint64_t>(strides[5], stride);
+                if (stride > 512 * 1024) { ++strides[0]; }
+                else if (stride > 256 * 1024) { ++strides[1]; }
+                else if (stride > 128 * 1024) { ++strides[2]; }
+                else if (stride > 64 * 1024) { ++strides[3]; }
+                else { ++strides[4]; }
+                if (strides[6] == 0 || stride < strides[6]) { strides[6] = stride; }
+                strides[7] = std::max<std::uint64_t>(strides[7], stride);
+            }
+            std::fprintf(stderr,
+                         "[stride] banks=%zu experts=%llu payload=%llu MiB | one-uniform-slot=%llu MiB "
+                         "(x%.2f) | per-bank=%llu MiB (x%.2f) | stride min=%llu KiB max=%llu KiB | "
+                         "classes >512K:%llu >256K:%llu >128K:%llu >64K:%llu rest:%llu\n",
+                         banks_.size(), static_cast<unsigned long long>(experts),
+                         static_cast<unsigned long long>(payload >> 20),
+                         static_cast<unsigned long long>(uniform >> 20),
+                         payload != 0 ? double(uniform) / double(payload) : 0.0,
+                         static_cast<unsigned long long>(per_bank >> 20),
+                         payload != 0 ? double(per_bank) / double(payload) : 0.0,
+                         static_cast<unsigned long long>((strides[6] ? strides[6] : slot_bytes_) >> 10),
+                         static_cast<unsigned long long>((strides[7] ? strides[7] : slot_bytes_) >> 10),
+                         static_cast<unsigned long long>(strides[0]),
+                         static_cast<unsigned long long>(strides[1]),
+                         static_cast<unsigned long long>(strides[2]),
+                         static_cast<unsigned long long>(strides[3]),
+                         static_cast<unsigned long long>(strides[4]));
+            std::fflush(stderr);
+        }
         const auto slots_for = [this](std::uint64_t bytes) {
             return static_cast<std::uint32_t>(std::min<std::uint64_t>(
                 bytes / slot_bytes_, std::numeric_limits<std::uint32_t>::max()));

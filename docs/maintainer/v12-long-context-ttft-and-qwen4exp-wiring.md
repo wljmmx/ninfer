@@ -6038,3 +6038,34 @@ prefill 端到端再 +5–10%（第 92 条已 +13%，那一档是靠 4 工人 + 
 **F. 下一步（由上表直接给出）**
 - decode 要动的不是 host tier，而是 **Device pool 的上传字节**：放置（热度）与容量，不是"把专家往 RAM 里堆"。
 - 若要过 47.9 GiB 这道坎，先做 **host tier 按 bank 步长计价**，再谈"全量常驻"。
+
+### 2026-11-29 97. 按 bank 步长计价的实测底数：真实载荷 40979 MiB，统一 1 MiB 槽虚高 1.80×
+
+**A. 实测（本机 4090 / IQ3_XXS，`[stride]` 诊断，`NINFER_HOST_DEBUG=1`）**
+
+| 口径 | 字节 | 相对真实载荷 |
+|---|---|---|
+| 真实载荷 `Σ entry_bytes×count` | **40979 MiB（40.0 GiB）** | 1.00× |
+| 统一 1 MiB 槽（现状） | 73728 MiB | **1.80×** |
+| 按 bank 步长 `Σ stride(bank)×count` | **46848 MiB** | **1.14×** |
+
+- 步长只有**两档**：76 个 bank = 1024 KiB，68 个 bank = 512 KiB（min 512 / max 1024）。
+- 40.0 GiB 这个数与 Strata 同工件的 39.97 GiB 吻合到 0.1%，**说明载荷口径终于对上了**，之前差的是我们的槽宽。
+
+**B. 这意味着"加载大小"错在哪**
+- 现在 host tier 问的是 `want=49024 MiB`（complement 49024 个 (bank,expert) × 1 MiB）。
+- 同一 complement 按 bank 步长只需 **≈ 31150 MiB（30.4 GiB）**（按 46848/73728 比例折算），虚高 1.6×。
+- 30.4 GiB 落在 53 GiB 可用 RAM 之内 ⇒ **"全量常驻"第一次在计量上成立**；49 GiB 时它先天不成立（这也是第 96 条 pageable-full 只能拿到 22571 槽的原因之一）。
+
+**C. 为什么不能只改数字**
+槽宽是**布局属性**，不是账目属性：只把 ask 改成 46848 MiB 而槽仍是 1 MiB，会得到 46848 个槽 < complement 49024 ⇒ 立刻开始逐出，反而更差。必须同时改布局。
+
+**D. 实施计划（按 bank 步长计价 = 布局改造，单独一次提交）**
+1. **class 表**：`distinct(slot_bytes_for(entry_bytes))`（本工件 2 档）→ `class_of_[bank]`、`class_stride_[]`；
+2. **四个区域各自按 class 分区**：S（每 bank 冻结）/ D（共享动态）/ C（二次机会）/ P（预读）都要按 class 切，slot id 空间用 **class 前缀和**分配，保持"同 class 内共享"（跨层复用不丢，这是现状共享池的价值）；
+3. **地址换算**：`address_of(slot) = arena_ + class_byte_base_[cls] + (slot - class_id_base_[cls]) × class_stride_[cls]`，替换全部 `slot × slot_bytes_`（当前 12 处，含 commit/搬移/逐出/读入）；
+4. **搬移与逐出限定同 class**（跨 class 的 memcpy 尺寸不同，会截断）；
+5. **门禁**：金标准 24 token 逐位 + prefill/decode 不劣化（pinned 13.2 / 18.0 为基线），pageable-full 臂要能看到 complement 全装下。
+
+**E. 位置**
+- 诊断在 `HostExpertResidency` 构造函数（`[stride]` 行，仅 `NINFER_HOST_DEBUG` 下打印），账目改动落 `[experts] want=` 与 `[ctl] host tier:` 的算术。
