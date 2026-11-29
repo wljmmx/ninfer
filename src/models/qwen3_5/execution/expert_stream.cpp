@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <array>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 
@@ -3193,6 +3194,160 @@ constexpr std::int32_t kSplitSetUpdateTokens = 8;
 // and neither form protects it. Both forms used to spell this number out separately.
 constexpr std::uint32_t kPoolCoversLayerSlots = 96;
 constexpr bool pool_covers_layer(std::uint32_t slots) { return slots >= kPoolCoversLayerSlots; }
+
+// Accounting only, behind NINFER_EXPERT_UNION: the expert union a CHUNK's prefill needs, as
+// (bank, expert) pairs and as bytes at each bank's own stride.
+//
+// Why a union and not the sum over routes: the bytes a layer needs are the distinct experts any token
+// of the chunk routed to, each read once. Summing per route counts an expert once per token and
+// therefore prices a chunk in proportion to its width, which is the error that made "4096 is slower
+// than 1024" look like a scheduling problem when it was a byte-model problem.
+//
+// Why at the layer and not at the chunk: the ids arrive one layer at a time, so the accumulator keeps
+// a per-layer bitset and folds it into chunk totals. The bitset is cleared per layer, so the chunk's
+// union is the SUM of the 48 per-layer unions (an expert is per-layer state, never shared across
+// layers) - the "union over all 48 layers of the (bank, expert) pairs" is exactly this sum.
+//
+// The prefix curve is recorded because the interesting number is not the union at the width this run
+// happened to use, but what it converges to: a chunk twice as wide does not have twice the union, and
+// the curve says by how much it grows before it saturates. The projection in the printout is a fit of
+// that curve, labelled as a fit.
+class ChunkExpertUnion {
+public:
+    static constexpr std::size_t kStops      = 7;
+    static constexpr std::uint64_t kStopTokens[kStops] = {64, 128, 256, 512, 1024, 2048, 4096};
+
+    // `gate_bank == 0` is the first layer of a pass (attach assigns banks in layer order), which is
+    // the only place a chunk boundary is visible from here. A pass of any width closes the previous
+    // one, so a prefill is flushed by the decode step that follows it.
+    void add(const std::int32_t* ids, std::size_t tokens, std::size_t top_k, std::uint32_t experts,
+             std::uint64_t stride_sum, bool first_layer) {
+        if (open_ && first_layer) { close(); }
+        const bool count = tokens >= 47; // the same width gate the grouped expert kernels use
+        if (!count) { return; }
+        if (!open_) {
+            open_      = true;
+            tokens_    = tokens;
+            experts_   = experts;
+            layers_    = 0;
+            union_experts_ = 0;
+            bytes_     = 0;
+            stride_sum_ = 0;
+            for (std::size_t stop = 0; stop < kStops; ++stop) {
+                stop_layers_[stop]  = 0;
+                stop_experts_[stop] = 0;
+                stop_bytes_[stop]  = 0;
+            }
+            seen_.assign(experts, 0);
+        }
+        if (tokens != tokens_) { close(); add(ids, tokens, top_k, experts, stride_sum, true); return; }
+        std::fill(seen_.begin(), seen_.end(), std::uint8_t{0});
+        std::size_t stop = 0;
+        std::size_t live = 0;
+        for (std::size_t token = 0; token < tokens; ++token) {
+            // ids are top_k-major: id of route k of this token is ids[k * tokens + token].
+            for (std::size_t k = 0; k < top_k; ++k) {
+                const auto expert = ids[k * tokens + token];
+                if (expert >= 0 && static_cast<std::size_t>(expert) < seen_.size() &&
+                    seen_[static_cast<std::size_t>(expert)] == 0) {
+                    seen_[static_cast<std::size_t>(expert)] = 1;
+                    ++live;
+                }
+            }
+            while (stop < kStops && token + 1 == kStopTokens[stop]) {
+                stop_experts_[stop] += live;
+                stop_bytes_[stop] += static_cast<std::uint64_t>(live) * stride_sum;
+                ++stop_layers_[stop];
+                ++stop;
+            }
+        }
+        union_experts_ += live;
+        bytes_ += static_cast<std::uint64_t>(live) * stride_sum;
+        stride_sum_ += stride_sum;
+        ++layers_;
+    }
+
+    void close() {
+        if (!open_ || layers_ == 0) { open_ = false; return; }
+        const double denom = static_cast<double>(tokens_) * static_cast<double>(layers_) * 1024.0;
+        std::fprintf(stderr,
+                     "[union] chunk: tokens=%llu layers=%llu experts/layer=%u pairs=%llu of %llu "
+                     "bytes=%lluMiB per-token-per-layer=%.1fKiB\n",
+                     static_cast<unsigned long long>(tokens_),
+                     static_cast<unsigned long long>(layers_), experts_,
+                     static_cast<unsigned long long>(3ULL * union_experts_),
+                     static_cast<unsigned long long>(3ULL * experts_ * layers_),
+                     static_cast<unsigned long long>(bytes_ >> 20),
+                     static_cast<double>(bytes_) / denom);
+        // The prefix curve, KiB/token/layer at each width this pass was wide enough to reach.
+        std::fprintf(stderr, "[union] curve");
+        for (std::size_t stop = 0; stop < kStops; ++stop) {
+            if (stop_layers_[stop] == 0) { continue; }
+            const double curve_denom =
+                static_cast<double>(kStopTokens[stop]) * static_cast<double>(stop_layers_[stop]) *
+                1024.0;
+            std::fprintf(stderr, " %llu=%.1fK",
+                         static_cast<unsigned long long>(kStopTokens[stop]),
+                         static_cast<double>(stop_bytes_[stop]) / curve_denom);
+        }
+        // Saturation fit: u(W) = S (1 - exp(-W/tau)), tau from the two widest stops this pass reached.
+        // Ceiling = every expert of every layer, in bytes: experts/layer x layers of per-layer stride.
+        // (Pairs are three a layer, so they are NOT the multiplier here - the stride sum already
+        // spans the layer's three banks.)
+        const std::uint64_t ceiling =
+            static_cast<std::uint64_t>(experts_) * layers_ * (layers_ != 0 ? stride_sum_ / layers_ : 0);
+        std::size_t last = kStops, prev = kStops;
+        for (std::size_t stop = 0; stop < kStops; ++stop) {
+            if (stop_layers_[stop] != 0) { prev = last; last = stop; }
+        }
+        double tau = 0.0;
+        const double full = static_cast<double>(experts_) * static_cast<double>(layers_);
+        if (last != kStops && full > 0.0) {
+            const double u1 = static_cast<double>(stop_experts_[last]);
+            const double left1 = 1.0 - u1 / full;
+            if (prev != kStops && left1 > 0.0) {
+                const double u0 = static_cast<double>(stop_experts_[prev]);
+                const double left0 = 1.0 - u0 / full;
+                if (left0 > left1 && left0 > 0.0 && left1 > 0.0) {
+                    const double w0 = static_cast<double>(kStopTokens[prev]);
+                    const double w1 = static_cast<double>(kStopTokens[last]);
+                    const double rate = (std::log(left0) - std::log(left1)) / (w1 - w0);
+                    if (rate > 0.0) { tau = 1.0 / rate; }
+                }
+            }
+        }
+        std::fputc('\n', stderr);
+        std::fprintf(stderr, "[union] projection");
+        for (const std::uint64_t width : {4096ULL, 8192ULL}) {
+            double fraction = 1.0;
+            if (tau > 0.0) { fraction = 1.0 - std::exp(-static_cast<double>(width) / tau); }
+            const double bytes = fraction * static_cast<double>(ceiling);
+            const double per   = static_cast<double>(layers_) > 0.0
+                                     ? bytes / (static_cast<double>(width) * layers_ * 1024.0)
+                                     : 0.0;
+            std::fprintf(stderr, " %llu=%lluMiB(%.0fK)",
+                         static_cast<unsigned long long>(width),
+                         static_cast<unsigned long long>(bytes / 1048576.0), per);
+        }
+        std::fprintf(stderr, " tau=%.0f ceiling=%lluMiB (fit from the curve, not a measurement)\n",
+                     tau, static_cast<unsigned long long>(ceiling >> 20));
+        std::fflush(stderr);
+        open_ = false;
+    }
+
+private:
+    bool open_ = false;
+    std::uint64_t tokens_ = 0;
+    std::uint64_t layers_ = 0;
+    std::uint32_t experts_ = 0;
+    std::uint64_t union_experts_ = 0; // distinct experts summed over layers (pairs are three each)
+    std::uint64_t bytes_ = 0;
+    std::uint64_t stride_sum_ = 0;
+    std::uint64_t stop_layers_[kStops] = {};
+    std::uint64_t stop_experts_[kStops] = {};
+    std::uint64_t stop_bytes_[kStops] = {};
+    std::vector<std::uint8_t> seen_;
+};
 } // namespace
 
 // port (sm_89): one run's tables, from one placement word.
@@ -3569,6 +3724,15 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         if (expert < 0 || static_cast<std::uint32_t>(expert) >= count_) {
             throw std::out_of_range("expert stream received a route outside its bank");
         }
+    }
+    // ledger 103, step one: what a chunk's expert union costs, in pairs and in bytes at each bank's own
+    // stride. Accounting only - it reads the ids, prints once a chunk, and touches nothing else.
+    if (std::getenv("NINFER_EXPERT_UNION") != nullptr) {
+        static ChunkExpertUnion union_accounting;
+        std::uint64_t stride_sum = 0;
+        for (const auto& run : split_) { stride_sum += cache_->slot_stride(run.bank); }
+        union_accounting.add(route_ids, static_cast<std::size_t>(tokens),
+                             static_cast<std::size_t>(top_k), count_, stride_sum, bank_ == 0);
     }
     // P2/`prev`: record this layer's set for the NEXT step's prediction. Recorded here, where the ids
     // are already on the host, and read by the previous layer's stage_history() - which is the entry
