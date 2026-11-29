@@ -524,6 +524,15 @@ std::vector<std::uint64_t> bank_generation;
     std::vector<std::uint32_t> bank_slot_max;  // ids the bank's ceiling can back
     std::vector<std::uint32_t> bank_slot_live; // ids the bank has backed right now
     std::vector<std::vector<std::uint32_t>> bank_free; // per-bank free ids (live run first)
+    // Ledger 111: the seat window. Empty and unreferenced unless `layer_window` is set, so the
+    // default path stays the static equal partition it has always been.
+    bool layer_window = false;
+    std::vector<std::uint64_t> class_stride;             // per stride class
+    std::vector<std::uint32_t> class_base, class_end;    // per class, live id range
+    std::vector<std::vector<std::uint32_t>> class_banks; // per class, its banks in id order
+    std::vector<std::uint32_t> win_class;                // bank -> stride class
+    std::vector<std::uint32_t> win_start, win_count;     // bank -> live window [start, start+n)
+    std::vector<std::uint8_t> protect;                   // bank -> holds seats the current step wants
     std::vector<std::uint64_t> slot_offset;    // slot id -> byte offset in the reservation
     std::vector<std::uint32_t> slot_owner;     // slot id -> bank
     // 0 free, 1 prediction region, 2 fixed ring. One array for both roles: a slot is at most one.
@@ -705,20 +714,62 @@ std::vector<std::uint64_t> bank_generation;
             if (live_total == 0) {
                 throw std::invalid_argument("expert pool cannot hold one slot per bank");
             }
+            // Ledger 111: the seat window (NINFER_EXPERT_LAYER_WINDOW). The equal share above is a
+            // decode shape - every bank is used on every token. A prefill runs one layer's three
+            // runs at a time, and a layer needs `distinct` seats per run (409 at 436 columns), twice
+            // the 1/144 share, so the seats the other 141 banks never touch are unreachable. Two
+            // things make them reachable without touching a kernel:
+            //   * the id space is laid out BY STRIDE CLASS, so a class is one contiguous run of ids
+            //     whose byte offsets advance at that class's stride;
+            //   * a bank's window is [start, start+n) inside its class and slot_bias(bank) is
+            //     published from the window's start, so the Device's `slot * stride + bias` still
+            //     names the right bytes for any window.
+            // The ids a bank grows into are therefore its class-mates', and a growth evicts the
+            // banks it takes them from - in a prefill, the layers already past.
+            layer_window = std::getenv("NINFER_EXPERT_LAYER_WINDOW") != nullptr;
+            std::vector<std::size_t> order; // non-resident banks, in id-layout order
+            order.reserve(banks.size());
+            for (std::size_t b = 0; b < banks.size(); ++b) {
+                if (!banks[b].resident) { order.push_back(b); }
+            }
+            if (layer_window) {
+                // Descending stride: a class's byte range is then contiguous and its bias is
+                // `byte_base - id_base * stride`, non-negative for every class after the first.
+                std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t c) {
+                    return bank_stride[a] > bank_stride[c];
+                });
+                win_class.assign(banks.size(), 0);
+                win_start.assign(banks.size(), 0);
+                win_count.assign(banks.size(), 0);
+            }
             slot_offset.assign(static_cast<std::size_t>(max_total), 0);
             slot_owner.assign(static_cast<std::size_t>(max_total), 0);
             std::uint64_t base = 0, byte = 0;
-            for (std::size_t b = 0; b < banks.size(); ++b) { // live runs
-                if (banks[b].resident) { continue; }
+            for (const std::size_t b : order) { // live runs
+                if (layer_window) {
+                    const auto stride = bank_stride[b];
+                    if (class_stride.empty() || class_stride.back() != stride) {
+                        class_stride.push_back(stride);
+                        class_base.push_back(static_cast<std::uint32_t>(base));
+                        class_end.push_back(static_cast<std::uint32_t>(base));
+                        class_banks.emplace_back();
+                    }
+                    win_class[b] = static_cast<std::uint32_t>(class_stride.size() - 1);
+                    class_banks.back().push_back(static_cast<std::uint32_t>(b));
+                }
                 bank_slot_base[b] = static_cast<std::uint32_t>(base);
                 for (std::uint32_t i = 0; i < bank_slot_live[b]; ++i, ++base) {
                     slot_offset[base] = byte;
                     slot_owner[base]  = static_cast<std::uint32_t>(b);
                     byte += bank_stride[b];
                 }
+                if (layer_window) {
+                    class_end.back() = static_cast<std::uint32_t>(base);
+                    win_start[b]     = bank_slot_base[b];
+                    win_count[b]     = bank_slot_live[b];
+                }
             }
-            for (std::size_t b = 0; b < banks.size(); ++b) { // growth tail
-                if (banks[b].resident) { continue; }
+            for (const std::size_t b : order) { // growth tail
                 for (std::uint32_t i = bank_slot_live[b]; i < bank_slot_max[b]; ++i, ++base) {
                     slot_offset[base] = byte;
                     slot_owner[base]  = static_cast<std::uint32_t>(b);
@@ -1056,6 +1107,162 @@ std::vector<std::uint64_t> bank_generation;
         return slot < slot_role.size() && slot_role[slot] == kRoleRing;
     }
 
+    // Ledger 111: the seat window. A bank's seats are [win_start, win_start+win_count) inside its
+    // stride class, which is one contiguous run of ids whose byte offsets advance at that class's
+    // stride. Any contiguous sub-range is therefore addressable by any bank of the class:
+    // `slot_bias(bank)` is published from the window's start and the Device's `slot*stride+bias`
+    // names the right bytes. Growing a window means taking ids from class-mates, and a bank whose
+    // window those ids belong to is evicted WHOLE - its experts leave the pool, its tables are bumped,
+    // and the caller that wants those experts uploads them again. Banks in `protect` are never taken
+    // from: they are the runs this step is installing, and their tables are live on the stream.
+    [[nodiscard]] bool window_pinned(std::uint32_t bank) const noexcept {
+        if (bank < protect.size() && protect[bank] != 0) { return true; }
+        return window_frozen(bank);
+    }
+
+    // A ring or a prediction region is a set of ids inside this bank's window, carved at
+    // construction and named by the Device. Moving the window under them would make the ring
+    // address another expert's bytes, so those banks never move theirs.
+    [[nodiscard]] bool window_frozen(std::uint32_t bank) const noexcept {
+        if (bank < ring_slots.size() && !ring_slots[bank].empty()) { return true; }
+        return prefetch_per_bank != 0;
+    }
+
+    // Drop every expert a bank's window holds, and release the window itself.
+    void evict_window(std::uint32_t bank) {
+        auto& slots = slot_of[bank];
+        for (std::size_t e = 0; e < slots.size(); ++e) {
+            if (slots[e] == kAbsentSlot) { continue; }
+            slots[e]                           = kAbsentSlot;
+            entries[first[bank] + e].ready     = false;
+            ++evictions;
+        }
+        resident_count[bank] = 0;
+        win_count[bank]      = 0;
+        required.erase(std::remove_if(required.begin(), required.end(),
+                                      [&](const ExpertCacheKey& key) { return key.bank == bank; }),
+                       required.end());
+        if (bank_generation.size() <= bank) { bank_generation.resize(bank + 1, 0); }
+        if (step_gen.size() <= bank) { step_gen.resize(bank + 1, 0); }
+        if (hot_gen.size() <= bank) { hot_gen.resize(bank + 1, 0); }
+        ++bank_generation[bank];
+        ++step_gen[bank];
+        ++hot_gen[bank];
+        ++layout_generation;
+    }
+
+    // The ids of this bank's window that no expert holds. Rebuilt after the window moves; the
+    // steady state keeps it up to date through the ordinary push/pop in set_resident.
+    void rebuild_free(std::uint32_t bank) {
+        auto& list = bank_free[bank];
+        list.clear();
+        for (std::uint32_t i = win_start[bank]; i < win_start[bank] + win_count[bank]; ++i) {
+            list.push_back(i);
+        }
+        // High ids first, so the first pop hands out the window's base - a fresh bank then keeps the
+        // identity mapping expert e -> base + e that a captured graph addresses.
+        std::sort(list.begin(), list.end(), std::greater<std::uint32_t>());
+        for (const auto expert : slot_of[bank]) {
+            if (expert == kAbsentSlot) { continue; }
+            list.erase(std::remove(list.begin(), list.end(), expert), list.end());
+        }
+    }
+
+    [[nodiscard]] bool place_window(std::uint32_t bank, std::uint32_t want) {
+        if (!layer_window || bank >= win_count.size() || win_class.empty()) { return false; }
+        if (window_frozen(bank)) { return false; }
+        const auto cls = win_class[bank];
+        const auto lo  = class_base[cls];
+        const auto hi  = class_end[cls];
+        want = std::min<std::uint32_t>(want, hi - lo);
+        if (want == 0) { return false; }
+        if (win_count[bank] >= want) { return true; }
+        // An id is free when no bank's window contains it. Windows are the only thing that can own
+        // an id, so the test needs nothing but the two vectors.
+        const auto held_by = [&](std::uint32_t id) -> std::uint32_t {
+            const auto owner = slot_owner[id];
+            if (owner >= win_count.size() || win_count[owner] == 0) { return 0xffffffffu; }
+            return id >= win_start[owner] && id < win_start[owner] + win_count[owner] ? owner
+                                                                                     : 0xffffffffu;
+        };
+        std::uint32_t start = 0xffffffffu;
+        // 1) grow in place: the tail of this bank's own window only has to be free.
+        if (win_count[bank] != 0 && win_start[bank] + want <= hi) {
+            bool ok = true;
+            for (std::uint32_t i = win_start[bank] + win_count[bank]; i < win_start[bank] + want; ++i) {
+                const auto owner = held_by(i);
+                if (owner != 0xffffffffu && owner != bank) { ok = false; break; }
+            }
+            if (ok) { start = win_start[bank]; }
+        }
+        // 2) the first wholly free range: this is what appends a prefill's next layer to the tail of
+        // the class instead of evicting a layer that is still wanted.
+        if (start == 0xffffffffu) {
+            std::uint32_t run = 0;
+            for (std::uint32_t i = lo; i < hi; ++i) {
+                if (held_by(i) == 0xffffffffu) {
+                    if (++run >= want) { start = i + 1 - want; break; }
+                } else {
+                    run = 0;
+                }
+            }
+        }
+        // 3) evict: take the lowest range whose banks are all outside this step. Ascending from the
+        // class base is what makes the layer visited longest ago the one that pays.
+        std::vector<std::uint32_t> owners;
+        if (start == 0xffffffffu) {
+            for (std::uint32_t s = lo; s + want <= hi;) {
+                owners.clear();
+                std::uint32_t jump = 0xffffffffu;
+                for (std::uint32_t i = s; i < s + want; ++i) {
+                    const auto owner = held_by(i);
+                    if (owner == 0xffffffffu || owner == bank) { continue; }
+                    if (window_pinned(owner)) {
+                        // Skip past this run entirely: its ids are not ours to take.
+                        jump = win_start[owner] + win_count[owner];
+                        break;
+                    }
+                    if (std::find(owners.begin(), owners.end(), owner) == owners.end()) {
+                        owners.push_back(owner);
+                    }
+                }
+                if (jump != 0xffffffffu) {
+                    s = jump > s ? jump : s + 1;
+                    continue;
+                }
+                start = s;
+                break;
+            }
+        }
+        if (start == 0xffffffffu) { return false; }
+        for (const auto owner : owners) { evict_window(owner); }
+        if (win_count[bank] != 0 && (start != win_start[bank] || win_count[bank] != want)) {
+            evict_window(bank);
+        }
+        win_start[bank] = start;
+        win_count[bank] = want;
+        for (std::uint32_t i = start; i < start + want; ++i) { slot_owner[i] = bank; }
+        rebuild_free(bank);
+        if (std::getenv("NINFER_WINDOW_TRACE") != nullptr) {
+            std::fprintf(stderr,
+                         "[window] bank=%u class=%u ids=%u..%u seats=%u evicted=%zu stride=%llu\n",
+                         bank, cls, start, start + want, want, owners.size(),
+                         static_cast<unsigned long long>(bank_stride[bank]));
+            std::fflush(stderr);
+        }
+        return true;
+    }
+
+    // One step's runs: they must not be evicted while it installs them.
+    void begin_step(std::span<const std::uint32_t> runs) {
+        if (!layer_window) { return; }
+        if (protect.size() != banks.size()) { protect.assign(banks.size(), 0); }
+        std::fill(protect.begin(), protect.end(), std::uint8_t{0});
+        for (const auto bank : runs) {
+            if (bank < protect.size()) { protect[bank] = 1; }
+        }
+    }
+
     // Does `expert` count as a member of the bank's resident set (as opposed to a prediction)? The
     // distinction matters in set_resident: a prediction is not the hot set's to free, and it must not
     // make a step look changed when the hot set is identical.
@@ -1074,6 +1281,13 @@ std::vector<std::uint64_t> bank_generation;
     bool set_resident(std::uint32_t bank, std::span<const std::uint32_t> experts,
                       std::uint32_t hot_count) {
         if (bank >= banks.size()) { throw std::out_of_range("expert cache bank"); }
+        // Ledger 111: with the window armed the set this step wants is the request, not the static
+        // share, so the bank asks for as many seats as the caller named and the class decides
+        // whether they exist. A refusal leaves the window where it is and the caller's set is
+        // truncated by the free list, which is the same shape every other capacity limit has.
+        if (layer_window && !experts.empty()) {
+            (void)place_window(bank, static_cast<std::uint32_t>(experts.size()));
+        }
         auto& slots = slot_of[bank];
         std::vector<std::uint32_t> wanted;
         wanted.reserve(experts.size());
@@ -2157,6 +2371,8 @@ bool ExpertCache::set_resident_experts(std::uint32_t bank, std::span<const std::
     return impl_->set_resident(bank, experts, hot_count);
 }
 
+void ExpertCache::begin_step(std::span<const std::uint32_t> runs) { impl_->begin_step(runs); }
+
 std::uint32_t ExpertCache::unready_count(std::uint32_t bank,
                                          std::span<const std::uint32_t> experts) const {
     auto& state = *impl_;
@@ -2997,6 +3213,15 @@ std::uint32_t ExpertCache::resident_capacity(std::uint32_t bank) const noexcept 
     return impl_->bank_slot_live[bank];
 }
 
+std::uint32_t ExpertCache::seat_count(std::uint32_t bank) const noexcept {
+    // What the bank holds right now. With the window armed this moves as the step's demand does;
+    // without it, it is the static run. `resident_capacity` stays the request hint, which is why the
+    // two are separate numbers.
+    if (impl_->layer_window && bank < impl_->win_count.size()) { return impl_->win_count[bank]; }
+    if (bank >= impl_->bank_slot_live.size()) { return 0; }
+    return impl_->bank_slot_live[bank];
+}
+
 std::uint64_t ExpertCache::slot_offset(std::uint32_t slot) const noexcept {
     // Address of one slot id. The ring admission path copies into `pool().data + this`, and with
     // per-bank pricing that is no longer `slot * slot_bytes`.
@@ -3010,7 +3235,11 @@ std::uint64_t ExpertCache::slot_stride(std::uint32_t bank) const noexcept {
 
 std::uint64_t ExpertCache::slot_bias(std::uint32_t bank) const noexcept {
     if (!impl_->per_bank_layout || bank >= impl_->banks.size()) { return 0; }
-    const auto base = impl_->bank_slot_base[bank];
+    // Ledger 111: a windowed bank's bias follows its window, not the static run: the Device's
+    // `slot*stride + bias` has to name the bytes the window actually owns.
+    const auto base = impl_->layer_window && bank < impl_->win_start.size()
+                          ? impl_->win_start[bank]
+                          : impl_->bank_slot_base[bank];
     return impl_->slot_offset[base] - std::uint64_t{base} * impl_->bank_stride[bank];
 }
 

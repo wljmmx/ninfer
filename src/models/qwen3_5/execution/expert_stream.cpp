@@ -3644,6 +3644,23 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         if (capacity[index] < count_) { fully = false; }
         narrowest = std::min(narrowest, capacity[index]);
     }
+    // Ledger 111: the seat window. NINFER_EXPERT_LAYER_WINDOW makes the pool seat a step from the
+    // seats its other layers are not using, so the request is this layer's own set and the pool
+    // answers with the seats it could place. A step that is not Device-only keeps the static share:
+    // decode visits all 144 banks on every token and the equal partition is the right shape there.
+    // A tier the Device can address directly (`placement_mode`) also keeps it: the alias already
+    // names the routes the pool does not hold, so re-seating there only doubles the link traffic -
+    // ledger 110 measured exactly that trade at 31.1 -> 29.4 tok/s on the pinned arm.
+    const bool tier_alias = host_ != nullptr && host_->arena_device_base() != nullptr &&
+                            std::getenv("NINFER_SKIP_PLACEMENT") == nullptr;
+    const bool seat_window = std::getenv("NINFER_EXPERT_LAYER_WINDOW") != nullptr &&
+                             tokens > kSplitSetUpdateTokens && !tier_alias;
+    if (seat_window) {
+        for (std::size_t index = 0; index < split_.size(); ++index) {
+            capacity[index] = count_;
+            hot_cap[index]  = count_;
+        }
+    }
     ++gh1_calls_;
     if (!fully) {
         ++gh1_split_calls_;
@@ -3970,6 +3987,16 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         distinct.assign(route_ids, route_ids + values);
         std::sort(distinct.begin(), distinct.end());
         distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
+    }
+    // Ledger 111: on a prefill step the seats to ask for are this step's own routes. The static share
+    // (and `count_`) is a decode hint - top-k plus the history the score keeps - and on a prefill it
+    // only spends VRAM and link bytes on experts the step never routes to: 512 seats carried 103
+    // experts a bank beyond the 409 the layer asked for, and each of those was uploaded too.
+    if (seat_window && !distinct.empty()) {
+        for (std::size_t index = 0; index < split_.size(); ++index) {
+            hot_cap[index] = std::min<std::uint32_t>(
+                hot_cap[index], static_cast<std::uint32_t>(distinct.size()));
+        }
     }
     // One layer's wall, measured the way the [ctl] decode estimator measures it: the interval
     // between this call and this stream's previous one. Nothing else in this path stamps a whole
@@ -4408,7 +4435,15 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                 const bool pool_serves =
                     install ? (id < in_wanted.size() && in_wanted[id] != 0)
                             : cache_->expert_slot(split_[index].bank, id).has_value();
-                if (!pool_serves) { targets.push_back(expert); }
+                // Ledger 111: the tier is the RAM leg of "SSD -> RAM -> VRAM", so it holds a copy of
+                // the routes whether or not the pool seats them. Filling only the pool's complement
+                // inverted the model: with the window seated that complement is empty, the tier went
+                // cold, and every upload fell through to a per-upload artifact read (`[arena-trace]
+                // ... refused=no slot`, `[upload-src] ssd=` the whole turn). The exception is the
+                // second-chance leg of a decode step, whose target set is the routes the pool is
+                // about to take itself - that one is left exactly as it was.
+                const bool ram_tier = seat_window ? true : !pool_serves;
+                if (ram_tier) { targets.push_back(expert); }
             }
             // A run's complement can be wider than the tier's dynamic range: three runs price their
             // experts differently, so one quota cannot cover all three complements (that is why the
@@ -4416,7 +4451,14 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             // refused inside the fill, and a refused fill would abort the layer; the documented
             // answer is that the tier keeps what fits and the CPU half serves the rest, so the
             // target set is cut to the range, hottest first, and the rest stays a CPU route.
-            if (const auto room = host_->routed_capacity(); targets.size() > room) {
+            //
+            // Ledger 111: the range is the bank's own stripe, not the whole tier. `routed_capacity()`
+            // is the tier's total over every bank, and a target list longer than one bank's stripe
+            // makes the fill evict the slots it placed earlier in the same call (409 wanted, 350
+            // seats). Cut to the stripe instead: that is the number of experts this bank can hold at
+            // once, and the rest is read from the artifact once rather than twice.
+            const auto room = seat_window ? host_->routed_slots_per_bank() : host_->routed_capacity();
+            if (targets.size() > room) {
                 std::stable_sort(targets.begin(), targets.end(),
                                  [&](std::int32_t a, std::int32_t b) {
                                      // V10-14: the same seat order the pool uses, prior included.
@@ -4483,6 +4525,15 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // Install each run's set, then publish all three.
     layout_fill_done = std::chrono::steady_clock::now();
     demoted_.clear();
+    // Ledger 111: the three runs of THIS step are the ones the pool may not evict while it seats
+    // them - a window growth takes ids from class-mates, and the gate and up runs share a stride
+    // class, so without this the second install could take the first one's seats.
+    if (seat_window && install && cache_ != nullptr) {
+        std::vector<std::uint32_t> runs;
+        runs.reserve(split_.size());
+        for (const auto& run : split_) { runs.push_back(run.bank); }
+        cache_->begin_step(runs);
+    }
     for (std::size_t index = 0; index < split_.size() && install; ++index) {
         (void)cache_->set_resident_experts(split_[index].bank,
                                            std::span<const std::uint32_t>(wanted[index]),
@@ -4520,10 +4571,14 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         }
         std::fprintf(stderr,
                      "[ensure-layer] bank=%u tokens=%d values=%zu distinct=%zu refresh=%d install=%d "
-                     "cap=%u/%u/%u hot=%u/%u/%u wanted=%zu/%zu/%zu host=%u addr=%llu/%zu cpu=%d\n",
+                     "cap=%u/%u/%u hot=%u/%u/%u wanted=%zu/%zu/%zu seats=%u/%u/%u host=%u "
+                     "addr=%llu/%zu cpu=%d\n",
                      split_[0].bank, tokens, values, distinct.size(), refresh ? 1 : 0,
                      install ? 1 : 0, capacity[0], capacity[1], capacity[2], hot_cap[0], hot_cap[1],
                      hot_cap[2], wanted[0].size(), wanted[1].size(), wanted[2].size(),
+                     seat_window ? cache_->seat_count(split_[0].bank) : capacity[0],
+                     seat_window ? cache_->seat_count(split_[1].bank) : capacity[1],
+                     seat_window ? cache_->seat_count(split_[2].bank) : capacity[2],
                      host_routes_gate, static_cast<unsigned long long>(addr), values,
                      cpu_routes_this_layer);
         std::fflush(stderr);

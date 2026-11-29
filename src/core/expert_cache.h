@@ -146,6 +146,12 @@ void prepare(std::span<const ExpertCacheKey> required, cudaStream_t stream = nul
     bool set_resident_experts(std::uint32_t bank, std::span<const std::uint32_t> experts,
                               std::uint32_t hot_count = UINT32_MAX);
 
+    // Ledger 111: the runs one step is about to install. With NINFER_EXPERT_LAYER_WINDOW a bank's
+    // seats are a window inside its stride class, and growing a window takes ids from class-mates -
+    // which evicts them. The banks named here are never taken from, because their tables are live on
+    // the stream while this step installs the next run. A no-op without the switch.
+    void begin_step(std::span<const std::uint32_t> runs);
+
     // Q20: the Device chose an expert and a ring slot; the host has already copied the bytes. This
     // adopts that pair as residency without assigning a slot of its own and without queueing an
     // upload. A slot previously owned by another expert is released to the shared free list, so a
@@ -331,7 +337,11 @@ void prepare(std::span<const ExpertCacheKey> required, cudaStream_t stream = nul
     // Experts of THIS bank the pool can hold at once. Answers "how many may this bank keep", which
     // is what a per-bank cap wants: per-bank pricing gives each bank its own run, so the narrowest
     // bank's number would cap the other 40 at the MTP layer's share. Returns 0 for an unknown bank.
-    [[nodiscard]] std::uint32_t resident_capacity(std::uint32_t bank) const noexcept;
+    [[nodiscard]]     std::uint32_t resident_capacity(std::uint32_t bank) const noexcept;
+    // Ledger 111: what this bank holds RIGHT NOW. With NINFER_EXPERT_LAYER_WINDOW the window moves
+    // with the step's demand, so this is 0 for a bank whose layer is not resident and larger than the
+    // static share for one that is - it is the answer the panel wants, not a request hint.
+    [[nodiscard]] std::uint32_t seat_count(std::uint32_t bank) const noexcept;
 
     // port (sm_89): global slot of an expert, or nullopt when the pool does not hold it. The slot
     // is stable across set_resident_experts() calls for experts that stay, which is what lets a

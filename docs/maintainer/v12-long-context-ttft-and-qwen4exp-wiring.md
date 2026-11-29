@@ -7055,3 +7055,68 @@ BUDGET_EXPERT_MB=15000 EXPERT_HOST_MODE=pageable ROW_BLOCK=64 GAP_SPLIT=1
 - PPL（第 107 条方法：`--context 4096 --stride 2048 --kv-dtype bf16`，`mma107/ppl_slice.txt`，5537 token / 2 窗口）：**503.5402**（`NINFER_PREFILL_CPU_HALF=0`）对 **503.5402**（`=1`），漂移 **0.0000%**。
 - decode 200 token：24 id 同上、**22.3 tok/s**（pageable 与默认两模式同值）。decode 一步 `tokens=1` ⇒ `device_only_step` 恒假，本条改动在构造上到不了 decode 路径。
 - 全部跑法为 `Start-Process + WaitForExit(ms)`，超时 `taskkill /T /F`：pageable 594 列那次在 284 s 内跑完（594 列 = 596 token，2.1 tok/s），没有触发 kill。
+
+### 2026-11-30 111. 座位窗口跟着层走（`NINFER_EXPERT_LAYER_WINDOW`）：一层 466 列从 206/206/103 座扩到 466/466/466 座、addr 30.9% -> 100%、cpu_half 彻底消失，预填充 2.1 -> 61.4 tok/s（3493 列 107.1，不填 RAM 腿）；同时把主机层的填充目标从"池子的补集"改成"本步自己的路由"，`src_ram` 从 0.9% 升到 97.6%，`[arena-trace]` 不再答 no slot
+
+**A. 第一步：座位窗口（池子）**
+
+| 事实 | 位置 | 量出来的样子 |
+|---|---|---|
+| 均分：`live_share = capacity / layer_count`，144 bank ⇒ 103 MiB/bank | `expert_cache.cpp:697-713` | `[ensure-layer] cap=206/206/103`（宽的 bank 137-206），一层 436 列要 **distinct=409** |
+| 空闲的 14 GiB 属于另外 141 个 bank，本层拿不到 | 同上 | 地址率 `addr=1347/4360 = 30.9%`，其余落 CPU 半（第 110 条 94.2% 的墙） |
+
+- 改法：id 空间**按 stride 类连续排布**（`expert_cache.cpp:717-778`，类按 stride 降序，`slot_offset` 仍单调，映射前缀不变），于是"同类的一段连续 id"对同类任何 bank 都是 `id*stride+bias` 可寻址的；bank 的座位变成类内的窗口 `[win_start, win_start+n)`，`slot_bias()` 从窗口起点发布（`:3236`），Device 侧 `slot*stride+bias` 一字未动（**未碰内核、未改放置表语义**）。
+- 窗口生长：`place_window()`（`:1132`）三步——原地扩尾（自由则不动现有专家）→ 类内首个全自由段（把本层的下一层**追加到类尾**，不驱逐还想要的层）→ 从类基址起找"所有者都不在本次 step 内"的段并**整窗口驱逐**（`evict_window()` `:1156`，清槽表+ready+generation，上传器随后按需重搬）。`begin_step()`（`:1257`，调用点 `expert_stream.cpp:4535`）把本次 step 的三条 run 钉住，否则 gate/up 同类会互相吃座位。
+- 请求量：预填充步 `hot_cap = distinct`（`expert_stream.cpp:3997`），不是 `count_`——512 座会多带 103 个本步不路由的专家、每个都上传一遍（实测 512 座 21.5 GB / 409 座 21.4 GB，21.2 对 21.2 tok/s，但 512 座少留 10% 余量，故取 distinct）。
+
+| 列数 | distinct | 座（改前 → 改后） | addr | host_routes / cpu |
+|---|---|---|---|---|
+| 436 | 409 | 206/206/103 → **409/409/409** | 30.9% → **100%** | 0 / 0 |
+| 1671（1552 token） | 441 | 206/206/103 → **441/441/441** | → **100%** | 0 / 0 |
+| 3493 | 466 | 206/206/103 → **466/466/466** | → **100%** | 0 / 0 |
+
+**B. 第二步：主机层为什么从来没有 RAM 副本**
+
+- 根因一句话：填充目标只收"池子装不下的补集"（`expert_stream.cpp:4408-4411` 的 `pool_serves`），而 A 项让池子坐下了**全部**本步路由 ⇒ 补集为空 ⇒ 本步要上传的专家在 RAM 里**从来没有槽**，`arena_image()` 逐 bank 答 `no slot`（`host_expert_residency.h:1069`），上传于是走 `expert_cache.cpp:1926` 的 artifact spans 兜底——**每一笔上传一次 artifact 读**，这就是 `src_ram=0`/`src_ssd=12.9 GB`。
+- 改法（`expert_stream.cpp:4445`）：`ram_tier = seat_window ? true : !pool_serves`——窗口步把本步的 distinct 路由**全部**填进主机层（有序按热度，截断到本 bank 自己的 stripe：`routed_slots_per_bank()`，否则 409 个目标挤 349 个座位会把同一调用里刚放下的槽又驱逐掉）。顺序未变：填充在建表之前、上传之前（Q20 的次序要求）。非窗口步（decode、pinned 臂）一字未改。
+
+| 计数器（`[upload-src]` 累计） | 436 列 | 1552 token | 3493 列 |
+|---|---|---|---|
+| 改前 ram / ssd / ondemand | **0.9%** 116.3MB / 12943.6MB / 24680 | 同左（未完成） | 未测 |
+| 改后 ram / ssd / ondemand | **97.6%** 21375.9 / 529.7 / 959 | 25548.9 / 1617.0 / 3133 | 26431.6 / 2542.5 / 4981 |
+
+- `[arena-trace]`：窗口+填充臂（`NINFER_ARENA_TRACE=1`）**一次 no slot 都没有**，改前每个 bank 第一笔就拒。
+- 仍剩下的 ssd 是主机层 stripe 装不下的那部分（349 座 < distinct 466 ⇒ 117/bank 只能按需读），不是回归：RAM 总共 31.3 GiB，而 artifact 的 entry 和是 40 GB。
+
+**C. 实测（RTX 4090 / sm_89 / `qwen4exp-iq3_xxs-v6` / `NINFER_BUDGET_EXPERT_MB=15000` `NINFER_EXPERT_HOST_MODE=pageable` 无 ARENA / `NINFER_MOE_ROW_BLOCK=64` / `--prefill-chunk 4096`）**
+
+| 臂 | 436 列 | 1552 token | 3493 列 |
+|---|---|---|---|
+| 改前（窗口关，第 110 条 B 臂） | **2.1 tok/s**（206.8 s） | 300 s 内未完成 | 未测 |
+| 窗口 + RAM 腿填充 | **21.2**（20.7 s） | **34.6**（48.4 s） | **61.4**（56.9 s） |
+| 窗口，关掉填充（`NINFER_SKIP_HOST_FILL=1`，即旧的两段路） | — | **86.3**（19.4 s） | **107.1**（32.6 s） |
+| pinned 参考（第 110 条 A 臂，别名） | — | 31.2 | — |
+
+- 隐含 PCIe（专家字节/秒 ÷ 22.7 GB/s）：436 列 21.9 GB/20.7 s = **1.06 GB/s = 4.7%**；1552 token 27.2/48.4 = 561 MB/s = **2.5%**；3493 列 29.0/56.9 = 509 MB/s = **2.2%**；不填 RAM 腿时 29.0/32.6 = 889 MB/s = 3.9%。**预填充仍然不是链路问题**。
+
+**D. 到 3500 还差什么（按顺序）**
+
+1. **RAM 腿是同步的，它是当前唯一的墙**：同一提示词 3493 列，有填充 56.9 s 对无填充 32.6 s，差 24.3 s 就是 576 MB/层（349 个专家 × 3 run × ~0.55 MB）在主线程上串行读出来（~500 MB/s）。用户口径"先异步 SSD→内存、同时内存流式→显存"正是这一条：填充必须离开层线程、按 chunk 宽度预取，否则 RAM 层只是一个 24 s 的税（但它仍然是对的：`src_ram` 97.6%、`[arena-trace]` 不再拒）。
+2. 主机层 stripe 仍是每 bank 均分（349 座），比本步 distinct 少 117 ⇒ 这部分只能按需读 artifact。它和 A 项是同一个病（静态均分），修法相同，尚未做。
+3. 之上才是内核：3493 列 410 ms/层（第 109 条）⇒ 177 tok/s；链路按 604 MB/层算是 27 ms/层 ⇒ 约 2700 tok/s 的天花板；**3500 需要 ≤460 MB/层**，即专家镜像或并集还得再窄。
+
+**E. 门禁（本条）**
+
+- `[ensure-layer]` 字段加了 `seats=`（观测，窗口关时等于 cap）：默认路径逐字不变（`NINFER_EXPERT_LAYER_WINDOW` 未设 ⇒ 布局、座位、填充目标、`slot_bias` 全部走原代码）。
+- golden 24 id（5 token 提示词，窗口臂）：`760 1156 369 9859 264 4145 3296 883 264 328 895 938 5968 1 318 7949 4816 310 381 264 82170 364 328 895`，与第 110 条**逐位相同**（该提示词 5 列 ⇒ 窗口不触发，这条只证明默认语义没动）。
+- 438 token 预填充 + 200 token 贪心：三个臂（pageable 无窗口 / pinned 别名 / 窗口）**前 12 个 id 完全相同**（`760 1156 369 9859 728 310 1076 84485 11 279 9640`），第 13 个起分叉；而**两个未改动臂之间**也在第 18 个分叉（`... 2688` 之后）⇒ **长预填充的贪心流在这份 IQ3_XXS 工件上本来就不是宿主模式的守恒量**（int8 MoE 不同路径的累加次序），不能当不变量门禁用。窗口臂 12/24 逐位、addr 100%、槽表重发布无误，是"寻址正确"的证据，不是"逐位等价"的证据。
+- PPL：`ppl.ps1` 口径（`--context 512 --stride 256 --kv-dtype fp8`，5537 token / 21 窗口）本条机跑完 **254.0609 @ 32.7 tok/s / 169 s**；窗口臂只跑到 1 窗口（2.2 tok/s，`src_ssd` 13.7 GB，`[fill]` 未开 trace）给出 253.9384@511，pinned 同点 254.7347@511（0.31%）；**同一配置两次跑自己就差 0.04%**（第 110 条 274.2813@1535 对本条 274.3833@1535）⇒ 这个口径的噪声底就是 0.04%，第 110 条的 503.5402 用的是 4096/2048/bf16，与本条不同口径，不并比。
+- decode 200 token：**22.5 tok/s（pinned）/ 23.2（pageable）**，与第 110 条的 22.3 同带；decode 一步 `tokens=1` ⇒ `seat_window` 恒假（`tokens > kSplitSetUpdateTokens`）。
+- 单测：`ninfer_expert_cache_per_bank_test` / `ninfer_expert_cache_test` 均 PASS（exit=0）。
+- 全部跑法 `Start-Process + WaitForExit(ms)`，超时 `taskkill /T /F`：全部落在 300 s 内，本次没有触发 kill；PPL 的 420 s 那次是超时 kill 的（为看清 scoring 路径，已在 E 项写明它不走本条）。
+
+**F. 改了哪三个文件（未碰内核、未改计数器含义、未删既有保护）**
+
+- `src/core/expert_cache.cpp`（+239）：stride 类排布（`:717-778`）、窗口分配/驱逐/重建自由表（`:1132-1268`）、`begin_step` 保护集（`:1257`）、`slot_bias` 跟窗口（`:3236`）、新观测 `seat_count()`（`:3216`）。
+- `src/core/expert_cache.h`（+12）：`begin_step`、`seat_count`。
+- `src/models/qwen3_5/execution/expert_stream.cpp`（+61）：`seat_window` 判定（`:3656`，含"有 Device 别名就不开"——第 110 条量过 pinned 臂重坐会 31.1→29.4）、`hot_cap = distinct`（`:3997`）、`begin_step` 调用（`:4535`）、`[ensure-layer] seats`（`:4579`）、填充目标改 `ram_tier` + 截断到 stripe（`:4445`）。
