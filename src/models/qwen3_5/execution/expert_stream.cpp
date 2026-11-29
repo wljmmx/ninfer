@@ -4472,6 +4472,12 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         if (index == 0) { host_routes_gate = host_hits; }
     }
     layout_pub_done = std::chrono::steady_clock::now();
+    // ledger 105: the publish leg is exposed for the [ffn] `route.table` timer, because that is the
+    // only place a layer's host round trip is summarised. Observation only: one duration computation
+    // per layer, and nothing in this path reads it back.
+    last_cost_.publish_ms = std::chrono::duration<double, std::milli>(
+                                layout_pub_done - layout_fill_done)
+                                .count();
 
     // One upload turn for all three runs: the routed keys of each run, deduplicated per bank.
     //

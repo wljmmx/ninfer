@@ -308,6 +308,13 @@ struct HostRoutedFetch {
     // True when only the route ids came down: one copy, no pack kernel. The rest of the block is
     // fetched later, and only by a layer that actually has experts to compute on the host.
     bool ids_only = false;
+    // ledger 105: observation only. The read-back's two halves, in ms - what the host spent
+    // ISSUING the copy, and what it spent WAITING for the Device to finish everything queued ahead
+    // of it. The wait is this layer's one synchronise, so it is also the point where the previous
+    // layer's GEMM and the upload turns' stream-waits are drained; that is why the `route` bucket
+    // of the [ffn] line is not a copy cost and has to be split.
+    double ids_ms  = 0.0;
+    double wait_ms = 0.0;
     std::vector<std::uint16_t> x;
     std::vector<std::uint16_t> residual;
     std::vector<std::int32_t> ids;
@@ -331,9 +338,16 @@ HostRoutedFetch fetch_ids_only(const ops::ExpertRoutes& routes, cudaStream_t str
     fetch.ids.resize(static_cast<std::size_t>(top_k) * tokens);
     // V10-12: the direction is an argument, not a cudaMemcpyKind a reader has to decode. The probe
     // read-backs below use core::try_copy_bytes, which is the same call with the outcome reported.
+    // ledger 105: the two halves are stamped so the caller can say how much of `route` is the copy
+    // and how much is the drain behind it. Nothing here waits that did not wait before.
+    const auto fetch_begin = std::chrono::steady_clock::now();
     core::copy_bytes(fetch.ids.data(), routes.ids.data, fetch.ids.size() * sizeof(std::int32_t),
                      core::TransferDirection::DeviceToHost, stream);
+    const auto fetch_issued = std::chrono::steady_clock::now();
     CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto fetch_done = std::chrono::steady_clock::now();
+    fetch.ids_ms  = std::chrono::duration<double, std::milli>(fetch_issued - fetch_begin).count();
+    fetch.wait_ms = std::chrono::duration<double, std::milli>(fetch_done - fetch_issued).count();
     return fetch;
 }
 
@@ -383,6 +397,10 @@ HostRoutedFetch fetch_host_routed(const Tensor& hidden, const ops::ExpertRoutes&
         const double wait_us = std::chrono::duration<double, std::micro>(
                                    std::chrono::steady_clock::now() - fetch_begin)
                                    .count() - issue_us;
+        // ledger 105: the same two halves as fetch_ids_only, for the form that moves all four
+        // buffers. `issue` here is the pack kernel plus the one block copy.
+        fetch.ids_ms  = issue_us / 1000.0;
+        fetch.wait_ms = wait_us / 1000.0;
         if (std::getenv("NINFER_SPLIT_TIMING") != nullptr) {
             static double acc_issue = 0.0, acc_wait = 0.0;
             static std::uint64_t calls = 0;
@@ -458,7 +476,14 @@ HostRoutedFetch fetch_host_routed(const Tensor& hidden, const ops::ExpertRoutes&
                          fetch.coefficients.size() * sizeof(float),
                          core::TransferDirection::DeviceToHost, stream);
     }
+    // ledger 105: the two halves, same shape as fetch_ids_only. Here `ids` is the whole read-back:
+    // the pack kernel plus one block copy, or four batched copies.
+    const auto copies_issued = std::chrono::steady_clock::now();
     CUDA_CHECK(cudaStreamSynchronize(stream));
+    fetch.ids_ms  = std::chrono::duration<double, std::milli>(copies_issued - fetch_begin).count();
+    fetch.wait_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                             copies_issued)
+                        .count();
     if (std::getenv("NINFER_SPLIT_TIMING") != nullptr) {
         static double accumulated = 0.0;
         static std::uint64_t calls = 0;
@@ -1571,6 +1596,26 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
     auto ffn_t_mask      = ffn_t0;
     auto ffn_t_dev       = ffn_t0;
     auto ffn_t_gemm      = ffn_t0;
+    // ledger 105: the `route` bucket split into what the host issued and what it waited for. The
+    // bucket is ms(t0, t_fetch) and it is 485-1665 ms a layer at chunk 4096, which is far too much
+    // for a 128 KiB D2H - so it is not a copy cost, it is the drain behind the copy. These four
+    // numbers say which part it is. All four are observation only: no call, no ordering and no
+    // synchronise differs from what it was.
+    //   route.ids   the ids D2H *issue* only: one cudaMemcpyAsync out of the route tensor, or, on the
+    //               four-buffer form, one pack kernel plus one block copy (per layer, not per chunk)
+    //   route.mask  the host mask/placement build in this function: three split_mask_host reads and
+    //               the missing-route count over top_k x columns
+    //   route.table the publish leg of ensure_split from the stream: the host table build, the 2 KiB
+    //               placement H2D and the moe_expand_expert_placements submission, all three runs
+    //   route.wait  the cudaStreamSynchronize behind the ids copy (ffn.cpp, fetch_ids_only) - the
+    //               layer's one sync, and the point where the previous layer's GEMM, the upload
+    //               turns' stream-waits and the arena's in_flight_ settle guard are all drained
+    // `route.pre` is the remainder of the bucket (allocations, the router launch, the ring and fill
+    // submissions), derived by subtraction so the five numbers add up to the bucket.
+    double route_ids_ms   = 0.0;
+    double route_mask_ms  = 0.0;
+    double route_table_ms = 0.0;
+    double route_wait_ms  = 0.0;
     const auto stream       = execution.stream;
     // The MoE entry tensor by name: the probe hc-input dump is assumed to be this one, and
     // whether the two hashes match decides "epilogue coefficients" against "wrong tensor".
@@ -1730,6 +1775,11 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                                    : fetch_host_routed(hidden, routes, residual, stream,
                                                        pack_read_back ? pack_span.data : nullptr);
             ffn_t_fetch = std::chrono::steady_clock::now();
+            // ledger 105: the read-back's own two halves, taken inside the fetch. `wait` is this
+            // layer's synchronise and the whole of the 485-1665 ms at chunk 4096 unless the numbers
+            // say otherwise; `ids` is what the host spent getting the copy onto the stream.
+            route_ids_ms  = fetch.ids_ms;
+            route_wait_ms = fetch.wait_ms;
             moe.stream->prefetch_fill_apply();
             if (!moe.stream->ensure(ids.data, top_k, columns, stream, fetch.ids.data())) {
                 throw std::runtime_error(moe.split->parameter +
@@ -1755,6 +1805,7 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             // Addressable = every run has it. A route whose gate is in the pool and whose down is
             // not has no address for the down GEMM, so the expert is the CPU half's - and the CPU
             // reads all three matrices from the tier, which is what makes that answer complete.
+            const auto mask_begin = std::chrono::steady_clock::now();
             std::vector<std::int32_t> addressable(static_cast<std::size_t>(moe.stream->count()), 1);
             const auto mask_of = [&](models::qwen3_5::execution::ExpertMatrixRole role) {
                 return moe.stream->split_mask_host(role);
@@ -1780,6 +1831,11 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                                         static_cast<double>(fetch.ids.size());
                 miss_fraction += (fraction - miss_fraction) / 8.0;
             }
+            // ledger 105: pure host work, closed here. The addressable-mask H2D below is not in it.
+            route_mask_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                          mask_begin)
+                    .count();
             if (missing == 0) {
                 // port (sm_89): every route this layer published has a full address, so the CPU half
                 // has nothing to compute and the merge below would add exactly zero. The layer is
@@ -1897,14 +1953,41 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
         sum[5] += ms(ffn_t_ensure, ffn_t_mask);
         sum[6] += ms(ffn_t_mask, ffn_t_dev);
         sum[7] += ms(ffn_t_dev, ffn_t_gemm);
+        // ledger 105: the route split, accumulated over the same 8-layer window as the line below.
+        // route.table is read here rather than at the call site because ensure() has returned by
+        // now, and it is the call that publishes.
+        route_table_ms = moe.stream != nullptr ? moe.stream->last_cost().publish_ms : 0.0;
+        double route_pre_ms = ms(ffn_t0, ffn_t_fetch) - route_ids_ms - route_wait_ms;
+        if (route_pre_ms < 0.0) { route_pre_ms = 0.0; }
+        static double rsum[5] = {};
+        rsum[0] += route_ids_ms;
+        rsum[1] += route_mask_ms;
+        rsum[2] += route_table_ms;
+        rsum[3] += route_wait_ms;
+        rsum[4] += route_pre_ms;
         if (++ran % 8 == 0) {
             std::fprintf(stderr,
                          "[ffn] %.1f ms/layer columns=%d (route %.1f | ensure %.1f | mask %.1f | "
                          "device %.1f | cpu %.1f | shared %.1f)\n",
                          sum[4] / 8.0, columns, sum[0] / 8.0, sum[1] / 8.0, sum[5] / 8.0,
                          sum[6] / 8.0, sum[7] / 8.0, sum[3] / 8.0);
+            // ledger 105: which part of `route` a layer is paying. ids/mask/table are what the host
+            // issued, wait is the drain behind it, pre is the rest of the bucket; ids+mask+wait+pre
+            // is the bucket itself and table is inside ensure (it is the publish leg of layout).
+            // `gemm` is not printed as a number: this form stamps the submit (ffn_t_dev) but has no
+            // complete timestamp, and the only pair that exists (timeline_gpu_begin/end) is recorded
+            // on the fused path, not this one. Adding one would be a GPU timer, which this change
+            // is not allowed to add.
+            if (std::getenv("NINFER_ROUTE_SPLIT") != nullptr) {
+                std::fprintf(stderr,
+                             "[ffn] route split %.3f ms/layer (ids %.3f | mask %.3f | wait %.3f | "
+                             "pre %.3f | table %.3f [inside ensure] | gemm n/a) columns=%d\n",
+                             (rsum[0] + rsum[1] + rsum[3] + rsum[4]) / 8.0, rsum[0] / 8.0,
+                             rsum[1] / 8.0, rsum[3] / 8.0, rsum[4] / 8.0, rsum[2] / 8.0, columns);
+            }
             std::fflush(stderr);
             for (double& v : sum) { v = 0.0; }
+            for (double& v : rsum) { v = 0.0; }
         }
     }
 }

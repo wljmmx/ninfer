@@ -441,6 +441,12 @@ public:
         double route_ms  = 0.0; // the route ids, only when the caller has none to hand over
         double layout_ms = 0.0; // hot set, slot publish, mask and offset tables
         double upload_ms = 0.0; // prepare + wait_for_progress
+        // ledger 105: observation only. The publish leg of `layout_ms` on the gate/up/down form -
+        // the host-side table build, the 2 KiB placement H2D and the moe_expand_expert_placements
+        // submission, for all three runs. ffn's `route.table` timer reads it, because the [ffn]
+        // `route` bucket is where a layer's host round trip used to be summarised. Zero on every
+        // path that publishes nothing (the covered shortcut and the fused form).
+        double publish_ms = 0.0;
         std::uint32_t uploaded = 0; // experts actually moved into the pool on this layer
         // P3: the PCIe bytes this layer actually moved (the routes left out for the CPU half are
         // subtracted by construction, because they are never put on the upload list). Printed per

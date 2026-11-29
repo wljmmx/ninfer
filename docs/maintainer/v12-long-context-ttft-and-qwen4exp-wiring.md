@@ -6558,3 +6558,39 @@ HEAD = d6569ff4b（未改）；"后" = 本文档这一版。596 token 的两列�
 - **ring 深度按块宽**：`NINFER_UPLOAD_TURNS` 仍是 2（b64 ⇒ 120 MiB pinned）。本次没量到因为更深的环能换来什么（链路占空 2.0%，`[slab] sync` 已 1-2 µs），留着等 D3 把上传变成真瓶颈再谈。
 - **tail/guard 的 A/B 开关 `NINFER_UPLOAD_TAIL_WAIT` 保留**：它是"主机跟随 vs 消费流跟随"的唯一同二进制对照，本次正是靠它把 +1.4% 归因到批量而不是 tail。
 
+### 2026-11-29 105. `route` 桶的四分：**`route.ids` 计时器吃掉 100%，但它量的不是拷贝而是排空**——`[moe-block]` 说排空的是 **down 内核**（43.6 s / 46.6 s），与 gate/up 的每 FLOP 效率差 28×
+
+**A. 结论**
+
+1. **数字（两档，每层；同一 prompt 3495 token，`--max-new 1 --max-context 8192`，`NINFER_BUDGET_EXPERT_MB=15000 NINFER_EXPERT_HOST_ARENA_MB=9000 NINFER_MOE_ROW_BLOCK=64`）**
+
+   | 档 | columns | 预填充 | 层墙 | **route** | **ids** | **mask** | **wait** | pre | table（在 ensure 内） | route 占层墙 |
+   |---|---|---|---|---|---|---|---|---|---|---|
+   | chunk 1024 | 1024 | 32.1 tok/s（108.7 s） | ~495 ms | **396.0**（199.9-565.8） | **395.9** | 0.010 | 0.010 | 0.032 | 0.14（中位；一个 43.2 离群） | 80% |
+   | chunk 4096 | 3493 | 21.8 tok/s（160.2 s） | 1447 ms | **1268.5**（684.3-1777.2） | **1268.4** | 0.023 | 0.009 | 0.041 | 0.350 | 88% |
+
+   五项相加 = 桶（1024：395.95 vs 396.0；4096：1268.47 vs 1268.5，误差 <0.01%），所以拆分是闭的。`mask/placement` 主机工作 **0.01-0.02 ms/层**、表上传+moe_expand 提交 **0.35 ms/层**、桶内剩余（分配+router 发射+ring/fill 提交）**0.03-0.04 ms/层** ⇒ 在 `route` 桶里它们合计 **0.001%**。
+
+2. **`ids` 不是"拷贝时间"**：1024 档的 ids 只有 `top_k×columns×4 = 8×1024×4 = 32 KiB`（4096 档 112 KiB），却记 200-566 ms；而它后面的 `cudaStreamSynchronize`（`ffn.cpp:336`）只有 **0.010 ms**。原因是 `HostRoutedFetch::ids` 是 `std::vector`（**pageable**），D2H 到 pageable 的 `cudaMemcpyAsync` 在返回前就完成 ⇒ **排空付在"提交"这次调用里**，同步拿到的已经是落地数据。⇒ 该计时器 100% 是"上一层已入队工作的排空"，作为一次传输它是 0（32 KiB ≈ 3-10 µs）。**这解释了台账 102/104 一直说的"route = 排空上一层 GEMM"，现在是逐项数而不是推断。**
+
+3. **排空的是 GEMM，且被等待方就是它自己**：同一二进制加既有的 `NINFER_MOE_BLOCK_DEBUG=1`（`ggml_experts.cu:631/649/657` 的成对事件，每个 `routed_swiglu` 后同步一次）再跑 4096：`route` 从 **1145.9 / 788.6 / 684.3 / 1489.3 / 1777.2 / 1725.5** 掉到 **310.5 / 265.6 / 224.1 / 439.9 / 360.5 / 348.5 ms**，而 `mask` 桶（= `ms(ensure→ffn_t_mask)`，即 `routed_swiglu` 调用返回的时刻）同步涨到 **945 / 483 / 460 / 1142 / 1490 / 1314 ms**，**层墙不变**（927.7/847.8/1645.9/1933.4/1881.8 vs 880.3/837.0/1727.1/1990.9/1791.7）。⇒ 等待只是在"下一次 ids 拷贝"和"本次 GEMM 调用"之间搬家，一分钱没少也没多：`route` 桶 = 上一层入队的设备工作。
+
+4. **那工作里 down 是 93.5%**：96 条 `[moe-block] tokens=3493 rows=34930 row_block=64 grouped=1 tile=128`（48 层 × 2 次 routed 调用）——**gate_up 合计 3.06 s（均值 31.8，min 0，max 90.6），down 合计 43.59 s（均值 454.0，min 65.1，max 2659.6，跨度 40×）**。down 的 FLOP 只有 gate+up 的 **一半**（out 2560×in 2560 对 2×2560×2560），时间却是它的 **14×**，即**每 FLOP 差 28×**；两次调用合计 46.6 s，等于同一窗口 `mask` 合计 46.7 s（自洽 0.2%）。原因在形状：`routed_swiglu_gate_up_grouped_kernel`（`:420`，jobs = `tokens*top_k/64 + experts` = 1057）一行权重喂 **64 个 token**；`routed_swiglu_down_kernel`（`:468`）`blockIdx.y = token`、内层 `for slot 0..7`（`:481-497`）⇒ 同一专家的 down 行被**每个 token 重读一遍**，零复用。
+
+5. **因此瓶颈是 (a) GEMM 执行，具体是 down 的 43.6 s**。不是 (b) 主机 mask/放置（0.03 ms/层，0.003%）；不是 (c) `in_flight_` 的 8 层放行路径（它在 `ensure_split`→`wait_for_progress` 里，不在 `route` 桶内；本档上传腿按台账 104 是 27.9 ms/层，全算进等待也只是 1268 ms 的 2.2%，且 `[wait] settle_deferred` 本次未单量——开 `NINFER_SPLIT_TIMING` 会同时打开 GPU 事件对，按本次约束不动）；不是 (d) ids D2H 的字节（112 KiB/层，0.01%）。
+
+**B. 改了什么（纯观测，+95 行、0 删除，无重排/无新同步/无内核改动）**
+
+- `ffn.cpp`：`HostRoutedFetch` 加 `ids_ms/wait_ms`；`fetch_ids_only`（`:341`）在"拷贝提交后/同步后"各打一枪；`fetch_host_routed` 两条形态都填这两格（打包形直接复用已有 `issue_us/wait_us`，不新增时钟）。`split_moe_ffn` 加 `route_ids/mask/wait/table` 四个变量（`:1573-1599` 注释块说明四个桶各含什么）、`mask_begin` 一枪包住 addressable 掩码构造（`:1808`、`:1844` 关闭）；`route.table` 读 `moe.stream->last_cost().publish_ms`，`route.pre` 由桶减出，保证五项相加等于桶。
+- `expert_stream.h/.cpp`：`StepCost::publish_ms`（`expert_stream.h:443`）由 `layout_fill_done→layout_pub_done` 填（`expert_stream.cpp:4474-4480`），也就是 `[split] ... publish=` 已有的那个数，只多一次 duration 计算。
+- 打印：`NINFER_ROUTE_SPLIT=1` 时在 `[ffn]` 行后追加一行（同一 8 层窗口）。**`route.gemm` 不打印**：本形态只有提交戳（`ffn_t_dev`）没有完成戳，唯一的成对事件 `timeline_gpu_begin/end` 只在 fused 路径（`ffn.cpp:2285/2775/2838`）上，新增即为"加 GPU 计时器"，按约束不做；要 GPU 侧的数就用既有的 `NINFER_MOE_BLOCK_DEBUG`（A4 用的就是它，且它自带每层同步，所以只用于归因、不用于报速度）。
+
+**C. 验证**
+
+- 金标准 24 id **MATCH**（760 1156 369 9859 264 4145 3296 883 264 328 895 938 5968 1 318 7949 4816 310 381 264 82170 364 328 895，6.1 s）。
+- 两档各 1 跑：1024 档 32.1 tok/s（108.7 s）、4096 档 21.8 tok/s（160.2 s），与台账 104 的 35.6/22.7 同带（本 prompt token 数不同：3495 vs 3427，且 1024 档是 3.5 遍）。
+- 归因跑：`NINFER_MOE_BLOCK_DEBUG=1`，4096 档 166.6 s（与不开的 167.1 s 同带），96 条 `[moe-block]`。
+
+**D. 下一步（单一改动）**
+
+down 走 gate/up 台账 101 的"按专家分组 + 行分块"：`src/ops/moe/ggml/ggml_experts.cu:650-656` 的发射（`dim3 down_grid((hidden+tile-1)/tile, tokens)`）改成 `(·, jobs)` + `groups` 表，新内核放在 `:468` 旁边，**slot 循环保持最外层**（job 内含同一 slot 的 64 行 token）⇒ 每个 token 的加法顺序仍是 slot 0→7，逐位不变。预期：down 的权重流量降 ~64×（每 (expert,行块) 读一次，而不是每 token 每 route 一次），43.6 s → **3-6 s**（gate/up 双倍 FLOP 是 3.06 s），FFN 154.6 → ~115 s，预填充 **21.8 → 28-30 tok/s（1.3-1.4×）**；金标准按构造应保持 MATCH。
