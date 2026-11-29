@@ -6193,3 +6193,95 @@ prefill 端到端再 +5–10%（第 92 条已 +13%，那一档是靠 4 工人 + 
 - **`NINFER_PREFETCH_SLOTS` 一变量管两个区**（Device 预取区 + host 预读带），而前者是从 routed set 里切的。要把 host 预读带单独测，需要一个只管 host 侧的开关；否则任何"NINFER_PREFETCH_SLOTS=N"的实验都在量 Device 切分。切分本身的代价（24704 → 20096 常驻 ⇒ 12.6 → 2.4 prefill）非本项范围，未诊断到机制。
 - 预读 worker 在这条流式路径上没有可测贡献（闸门开/关同读数）；它原本是为 freeze 模式（D 小于 complement）设计的，第 96 条"扩驻留不动 decode"在线。
 - C 臂 prefill 5.9（无别名）仍是 pageable 的固有权衡，与第 96 条一致；本项只回答"常驻量是否影响 decode"。
+
+### 2026-11-29 100. 两个预取区各自一个开关；真实预填充是 **19.7 tok/s（不是 12.8）**，与 Strata 的 3703 差 **188×**，机制是 ggml 专家内核 **每个 (token, route) 一个 CTA**
+
+**A. 结论**
+
+1. **预取槽数解耦落地**。`NINFER_PREFETCH_SLOTS` 现在只给 **Device 预取区**定量（`core/expert_cache.cpp` 的 `prefetch_slots_from_env`），host 预读带有了自己的名字 **`NINFER_HOST_PREFETCH_SLOTS`**；新名字缺席时回落到旧名（记录过的臂照样能跑），`NINFER_PREFETCH` 仍是两个区的总闸。一行可 grep 的 `[ctl] prefetch knobs:` 同时说出两个区各自的槽数与来源。第 99 条 E 项的"一变量管两个区"因此关闭：**host 预读带 32 槽/bank 现在不切 Device 池**（常驻 24704 不变），2.4/4.1 的塌陷消失，读数回到基线带。
+2. **"prefill 12.4-12.8 tok/s" 是 57-token 提示词上的量测假象**。真实值：**502 token 16.0、1852 token 18.7、3652 token 19.7 tok/s**（边际 48-51 ms/token）。它仍比 Strata 的 3703 @4K **慢 188×**，所以"差 300×"的说法作废、量级不变。
+3. **decode 的 17.7-18.2 同样是 24-token 闸门上的数**：同一二进制跑 200 / 512 token 是 **27.3 / 29.2 tok/s**（34-37 ms/token）。与 Strata 无投机 86.2-95.5 的差距是 **3.0-3.5×**，不是 4.6-5.2×。
+4. **预填充慢的机制在代码里，是内核粒度**：本工件的专家走 `ExpertImplementation::GgmlBlock`（`src/ops/moe/routed_swiglu/cuda/dispatch.cpp:12`），它的网格 y 维是 `tokens * top_k`（gate/up）与 `tokens`（down）——**每个 (token, route) 一个 CTA，T=1**（`src/ops/moe/ggml/ggml_experts.cu:441`、`:448`，同文件 ``src/ops/moe/routed_swiglu/cuda/entry.cpp:28`` 的注释自陈 "one CTA per token"）。于是**每个 token 都把 10 个专家的权重镜像重读一遍**：1024 token 的一层 ≈ 1024×10×(0.75+0.5) MiB ≈ **12.8 GB**，48 层 ≈ **614 GB/chunk**；其中约 2/3 从 pinned 别名过 PCIe（22.7 GB/s）。Strata 的预填充 work item 是 **64·WW 权重行 × 256/WW 路由行**（`engine/src/prefill/moe_fused_iq.cu:110-116`），一个权重字节每 256 行只读一次。这正是 chunk=4096 反而更慢（15.5 vs 19.7）的原因：**T 不随 chunk 变**，chunk 只放大 host 填充量。
+
+**B. Phase 1 实测（RTX 4090 / 63.7 GiB / qwen4exp-iq3_xxs-v6 / `NINFER_BUDGET_EXPERT_MB=15000` `NINFER_EXPERT_HOST_ARENA_MB=9000`）**
+
+金标准 24 token 逐位 MATCH（下表每一臂都是）。
+
+| 臂 | 环境 | prefill | decode | host 槽 | Device 常驻 |
+|---|---|---|---|---|---|
+| A 基线 | 无 | 12.4 / 12.4 / 12.5 / 12.3 | 17.1 / 18.3 / 18.0 / 17.5 | 14162 | 24704 |
+| B host 带 32 槽 | `NINFER_PREFETCH=1 NINFER_HOST_PREFETCH_SLOTS=32` | 12.4 / 12.2 / 12.8 | 16.9 / 17.4 / 18.8 | **18770**（14162+4608） | **24704** |
+| C 旧名回退 | `NINFER_PREFETCH=1 NINFER_PREFETCH_SLOTS=32` | **2.4** | **4.1** | 18770 | **20096** |
+
+```
+B: [ctl] prefetch knobs: device region=0 slot(s)/bank from controller(decision 5) | host read-ahead=32 slot(s)/bank from NINFER_HOST_PREFETCH_SLOTS (gate NINFER_PREFETCH=on)
+B: [warm] striped arena: banks=144 routed=14162 static/bank=0 dynamic=14162 second-chance/bank=0 read-ahead/bank=32 (slots 18770)
+B: [experts] host tier slots=18770 (14162 routed + 4608 read-ahead)          ← 无 [warm] arena block trims the tier
+C: [ctl] prefetch knobs: device region=32 slot(s)/bank from NINFER_PREFETCH_SLOTS | host read-ahead=32 slot(s)/bank from NINFER_PREFETCH_SLOTS(fallback)
+C: [pool] prefetch region: 32 slot(s)/bank (source=NINFER_PREFETCH_SLOTS) … but 20096 of 73728 experts resident
+```
+
+- B 臂 `plan=11928 MiB (aux read-ahead 2928)`、`2928 = 32 × 91.5`、`4608 = 144 × 32`、`18770 = 14162 + 4608`：预算、布局、槽数三者自洽，**没有裁剪行**。
+- **C 臂就是"旧记录能照跑"的证明**：同一个数仍然同时量到 Device 切分（24704 → 20096）与 2.4/4.1 的塌陷，两者同因同果。
+- 改动位置：`src/models/qwen3_5/execution/host_expert_residency.h`（`prefetch_slots_from_env` 的优先级与新增 `prefetch_slots_source()`）、`src/runtime/engine/model_instance.cpp`（`[ctl] prefetch knobs:` 一行；`NINFER_PREFETCH_SLOTS` 那条日志改成只说 Device 区）。
+
+**C. 真实预填充（命令与原始输出）**
+
+```
+$env:NINFER_BUDGET_EXPERT_MB="15000"; $env:NINFER_EXPERT_HOST_ARENA_MB="9000"
+.\build-win\apps\ninfer.exe R:\model\qwen4exp\qwen4exp-iq3_xxs-v6.ninfer --prompt <同一段落重复 N 次> \
+  --max-new 1 --greedy --kv-dtype fp8 --max-context 8192
+```
+
+| 重复 | prompt tokens | 墙钟 | prefill | 边际 ms/token |
+|---|---|---|---|---|
+| 3 | 502 | 31.4 s | 16.0 tok/s | — |
+| 12 | 1,852 | 1 m 39.2 s | 18.7 tok/s | 53.5 |
+| 24 | 3,652 | 3 m 5.7 s | **19.7 tok/s** | **48.1**（1852→3652 段） |
+| 24，`--prefill-chunk 4096` | 3,652 | 3 m 55.2 s | **15.5 tok/s** | 变大 21% |
+
+⇒ 与 Strata 3703 tok/s @4K（0.27 ms/token）相比 **188×**。**不是量测假象，是真差距**；只是"300×"改为"190×"。
+
+**D. 每 token 各阶段（本机实测，未测项标未测）**
+
+单位 ms/token（48 层）。"层外"= 总墙钟 − 48×FFN。
+
+| 阶段 | 我们 us/token | 我们（逐层） | Strata | 倍率 | 证据 |
+|---|---|---|---|---|---|
+| **decode 合计** | **34,000-37,000** | 0.71-0.77 ms/层 | **10,400-11,600** | **3.0-3.5×** | 实测 27.3 tok/s @200、29.2 @364；Strata 86.2/95.5（第 95 条） |
+| decode：FFN 专家层（route+ensure+GEMM） | 10,000-14,000 | 0.2-0.3 ms/层 | 含在 10.4 内 | — | `NINFER_STAGE_TIMING` 的 `[ffn] 0.2 ms/layer columns=1 (route 0.1 / ensure 0.1)` |
+| decode：其中"什么都没搬也付"的事件同步 | 4,800-12,000 | 0.16-0.45 ms/层 | 0（整 token 一张图） | — | 24-token 臂 30 层抽样：16 层 `uploaded=0` 仍有 `wait=0.16-0.45ms`（`[split] upload`） |
+| decode：mixer + PLE + head + 采样 + 每 token 同步 | **20,000-23,000（未细分）** | — | 含在 10.4 内 | — | 总墙钟 − 48×`[ffn]`；**单测未做（本机无 nsys）** |
+| **prefill 合计** | **48,100-51,000** | — | **270**（3703 tok/s@4K） | **188×** | 上表 |
+| prefill：FFN 层 | 34,000-60,000 | **705-1,248 ms/层** | — | — | `[ffn] 778.2 / 1187.6 / 1248.1 / 705.4 ms/layer columns=1024` |
+| prefill：其中 route（=D2H 同步，排空上一层排队的 GEMM） | 30,000-55,000 | 632-1,148 ms/层 | — | — | 同上（route 段 = 上列 FFN − ensure − mask） |
+| prefill：其中 ensure（host 放置+发布+上传等待） | 3,500-4,800 | **73-100 ms/层** | — | — | 同上 |
+| prefill：host 填充细节（500 列 chunk） | — | layout 81.8 = collect 48.7 + ensure 18.9；upload wait 32.2；**415 专家 / 292 MB 每层** | — | — | `[split] gate/up/down per-layer …`、`[split] upload per-layer … uploaded=415 bytes=291852288` |
+| prefill：CPU 半 | **≈0**（除首层 1,352 ms） | `cpu 0.0` | ≤32 token/专家 的尾部走 CPU（日志） | 结构性差异 | `[ffn] … cpu 0.0`；`[split-form] addressable=4920.68 of 5000.00 (host_routes=0)` |
+| prefill：pageable（无别名） | — | — | — | — | **2.2 tok/s**，`cpu 1173-4676 ms/层` ⇒ CPU 半在无别名时接管整层 |
+
+**E. 逐项：两侧每 token 干了什么**
+
+- **我们（decode，1 token）**：每层 → router（`topk_softmax_route`）→ **ids D2H + `cudaStreamSynchronize`**（`ffn.cpp:1729-1732`，`route=0.1ms`）→ `ensure_split`（放置 3 个 bank、发布 3 张表、`cache_->prepare` + `wait_for_progress` 的 `cudaEventSynchronize`，`expert_stream.cpp:4366-4389`，0.1 ms）→ `routed_swiglu`（gate/up 一个 CTA 每 (token,route)）→ shared 对 → 下一层。**每层两次 device↔host 往返，48 层/ token**。
+- **我们（prefill，1024 token）**：同上，但 `columns=1024`；`fetch_ids_only` 把 10240 个 id 拉回主机，`ensure` 用整层路由集放置 → 每层上传 292 MB（500 列时）量级，然后 `routed_swiglu` 的网格是 `(640/128, 1024×10)` = **51,200 个 CTA**，每个 CTA 为**一个 token 的一个专家**读 128 行权重。
+- **Strata（decode）**：整个 token 是一张 capture 过的图（`engine/src/qwen35/q36_engine.cu:15`、`:1645-1648`；日志 `window warm-up: ms per width 1:26 …`），位置在 device 上，重放期间**主机不下场**；专家命中 92.7-95%，未命中的换入由"blocking adaptive tier"在**窗口边界**处理（日志 `the adaptive tier's evictions reach the device's table before the next window`）。
+- **Strata（prefill）**：chunk 32,768 + 512 槽 ring（日志），work item **64·WW 权重行 × 256/WW 路由行**（`moe_fused_iq.cu:110-116`），int8×int8 `dp4a`、`mma.sync m16n8k32`（同文件 `:1-21`），≤3,584 token 的 chunk 且"专家路由 ≤32 token"的尾部交给 CPU（日志）。
+
+**F. 排序（按"单位工作量能拿回的 tok/s"，最高在前）**
+
+| # | 改什么 | 机制（为什么有用） | 预期量级 | 验证 | 风险 | 工期 |
+|---|---|---|---|---|---|---|
+| 1 | **ggml 专家内核的 T 从 1 提到 64/256**（`ggml_experts.cu:441/448` 的 grid y 由 `tokens*top_k` 改成按专家分组、CTA 内循环 T 个 token） | 现在每 token 都把 10 个专家镜像重读一遍：1024 token 一层 ≈ 12.8 GB、48 层 ≈ 614 GB/chunk，2/3 过 22.7 GB/s 的 PCIe ⇒ 秒级。按 256 行分块后每字节只读一次，流量降 ~12× | prefill **19.7 → 150-600 tok/s**（上限由 PCIe 1188 ms/全量流的 Strata 地板给出） | 同 C 节两条命令 + 金标准 24 id 逐位 | 求和顺序必须保持逐位一致（同文件已声明"one warp per output row"的顺序是契约）；分组缓冲要按 512 专家分配 workspace | **架构（周）** |
+| 2 | **预填充的每层 host 往返：把 `fetch_ids_only` 的同步改成设备侧放置，或双缓冲上一层** | 每层一次 `cudaStreamSynchronize` 把 GPU 与 host 放置彻底串行（`ffn.cpp:1729`）；`ensure` 73-100 ms/层期间 GPU 空转 | 现在 +8-12%；#1 落地后 host 填充成为主导，必须先做 | `[ffn] route/ensure` 两段 + prefill tok/s | 放置逻辑上设备要重写路由表发布路径 | 局部（天） |
+| 3 | **"什么都没搬"的层不付事件同步**（staging slab 改 ring，不逐 turn 等上一 turn 的拷贝） | 30 层抽样里 16 层 `uploaded=0` 仍付 0.16-0.45 ms；`expert_cache.cpp:1916` 第一次动作就是上一轮事件的 `cudaEventSynchronize`，代码注释自己指出"fix belongs in the staging slab's lifetime (a ring)" | decode **+5-10%**（4.8-12 ms/token 里的大头） | `[split] upload wait=` 降到 ~0 + 200/512 token decode | ring 会放大峰值暂存（+1 turn 的字节，1024 MiB 已计价池内） | 局部（小时-天） |
+| 4 | **给"层外" 20-23 ms 装表**（每层 mixer/PLE/head 的 CUDA event；`text.cpp:2781/2886` 已有 mixer start/end 打印，只是没接到 `[ffn]` 那种汇总） | decode 的 60% 不在 FFN 里，而 Strata 的**整 token** 只有 10.4 ms。不测就没有可动的项 | 先量后定；上界直到 2× | `[ffn]` 增加 mixer/pLe/head 三段 | 无（只加计时） | 局部（小时） |
+| 5 | 提高 Device 常驻/命中率 | **已实测为负**：24704→50388 槽 decode 16.7-17.4 vs 17.0-17.1（第 99 条）；预填充的痛点是重读不是驻留 | 0 | 无需再测 | — | 不做 |
+| 6 | 预填充交给 CPU 分担（Strata 的做法） | **本机为负**：pageable 臂证明 CPU 半接管一层要 1.2-4.7 s（2.2 tok/s）；第 92 条 24 线程 AVX2 也只有 15.3 的天花板 | 负 | 已测 | — | 不做 |
+
+**G. 仍开放**
+
+- prefill 的 `route` 段（632-1,148 ms/层）里，"GEMM 计算"与"等本轮 292 MB 上传落地"各占多少**未测**（本机无 nsys；`NINFER_MOE_SPLIT_TIMING` 这条路径不打印，因为它只在 grouped-int 分派里，而本工件走 GgmlBlock）。#1 的收益区间因此是上界估计。
+- decode 的层外 20-23 ms 未细分（mixer / PLE / head / 采样 / 每 token 同步），是 #4 的全部内容。
+- 24-token 金标准闸门**不是吞吐测量**：它比 200-token 稳态多 ~18 ms/token 的启动成本。以后报 decode 只报 ≥200 token 的引擎自报值，闸门只用来判逐位。
+
+

@@ -668,7 +668,8 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
             std::fprintf(stderr,
                          "[ctl] prefetch: NINFER_PREFETCH_SLOTS=%s -> region=%u slot(s)/bank "
                          "(clamped to a quarter of a bank's window; a region index names one of the "
-                         "pool's own slots), and the host read-ahead band\n",
+                         "pool's own slots). Device region only - the host read-ahead band has its "
+                         "own knob, NINFER_HOST_PREFETCH_SLOTS (ledger 100)\n",
                          slots, region_slots);
             std::fflush(stderr);
         }
@@ -837,6 +838,27 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
     }();
     const auto prefetch_bytes      = readahead_bytes(requirements.banks);
     const auto second_chance_ask = second_chance_budget_bytes(requirements.banks);
+    // ledger 100: ONE line that says which knob each of the two prefetch regions took its number
+    // from. They used to share NINFER_PREFETCH_SLOTS, which made every host-band experiment a
+    // Device experiment (32 there: pool residency 24704 -> 20096, 12.6 -> 2.4 prefill). Device =
+    // NINFER_PREFETCH_SLOTS (carved from the routed seats); host band = NINFER_HOST_PREFETCH_SLOTS
+    // (falling back to the old name). NINFER_PREFETCH gates both.
+    {
+        const char* device_source =
+            std::getenv("NINFER_PREFETCH_SLOTS") != nullptr &&
+                    *std::getenv("NINFER_PREFETCH_SLOTS") != '\0'
+                ? "NINFER_PREFETCH_SLOTS"
+                : "controller(decision 5)";
+        const auto host_band =
+            models::qwen3_5::execution::HostExpertResidency::prefetch_slots_from_env();
+        std::fprintf(stderr,
+                     "[ctl] prefetch knobs: device region=%u slot(s)/bank from %s | host "
+                     "read-ahead=%u slot(s)/bank from %s (gate NINFER_PREFETCH=%s)\n",
+                     region_slots, device_source, host_band,
+                     models::qwen3_5::execution::HostExpertResidency::prefetch_slots_source(),
+                     std::getenv("NINFER_PREFETCH") != nullptr ? "on" : "off");
+        std::fflush(stderr);
+    }
     // P0.1: allocate first, size second. A model whose Device pool holds every layer never builds a
     // host tier, so it must not hold a mapping it will not use - hence the same `short_pool` test
     // the attach below uses, asked before the block exists rather than after.

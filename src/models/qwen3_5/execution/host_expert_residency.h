@@ -710,13 +710,41 @@ public:
     }
     // Slots the read-ahead owns. Zero unless the read-ahead is on: an off switch must not move the
     // arena size, or "prefetch off" would stop being the baseline it is compared against.
+    //
+    // ledger 100: NINFER_PREFETCH_SLOTS is the DEVICE prediction region's name - the region carved
+    // out of each bank's routed seats (core/expert_cache.cpp). It used to size this band too, so
+    // every host read-ahead experiment was also a Device experiment: 32 slots there cut pool
+    // residency 24704 -> 20096 and the run collapsed to 2.4/4.1 tok/s while a 4608-slot
+    // second-chance band alone cost nothing (12.5/17.9). The band has its own name now.
+    // NINFER_PREFETCH stays the gate for BOTH regions. The old name is still read here as a
+    // FALLBACK so an arm recorded before this change runs unchanged - prefetch_slots_source()
+    // says which of the two was in force, because a band of N slots without its source cannot be
+    // told from a default that grew.
     static std::uint32_t prefetch_slots_from_env() {
         if (std::getenv("NINFER_PREFETCH") == nullptr) { return 0; }
+        if (const char* value = std::getenv("NINFER_HOST_PREFETCH_SLOTS");
+            value != nullptr && *value != '\0') {
+            return static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10));
+        }
         if (const char* value = std::getenv("NINFER_PREFETCH_SLOTS");
             value != nullptr && *value != '\0') {
             return static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10));
         }
         return 128;
+    }
+    // Which knob the read-ahead's count came from. Printed once, beside the Device region's own
+    // source, in model_instance's `[ctl] prefetch knobs:` line.
+    static const char* prefetch_slots_source() {
+        if (std::getenv("NINFER_PREFETCH") == nullptr) { return "off"; }
+        if (const char* value = std::getenv("NINFER_HOST_PREFETCH_SLOTS");
+            value != nullptr && *value != '\0') {
+            return "NINFER_HOST_PREFETCH_SLOTS";
+        }
+        if (const char* value = std::getenv("NINFER_PREFETCH_SLOTS");
+            value != nullptr && *value != '\0') {
+            return "NINFER_PREFETCH_SLOTS(fallback)";
+        }
+        return "default";
     }
     // port (sm_89): Q53's second-chance band. Off in the streaming path, where a region that changes
     // where an evicted expert goes changes the read behaviour and has to be measurable against a run
