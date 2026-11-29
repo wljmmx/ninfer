@@ -6868,3 +6868,124 @@ nsys 2026.5.2.323，`--trace=cuda --sample=none --cuda-event-trace=false`（无�
 - 1024 档的空闲是 60.8%（38.1 s），其中 24.9 s 是同一段；其余 13 s 分散在每层排空。两档的"内核占比"差（16.6% vs 38.0%）全部来自块宽——4K 一块只填 4019/8192。
 - `ggml_linear` 的长尾已量：39 次 >100 ms（合计 7.62 s，占该内核的一半），单次 max 218.6 ms；它的形状已用 `cuda_gpu_kern_gb_sum` 拍过（见 E），但"这 5 个 grid 各对应模型里哪一层哪个投影"未定，需对照 `py_plan`/形状表。
 - 本次不改任何内核：`git log -1` = f43677d0b，工作区干净；nsys 采集三次（golden/4096/1024）＋对照跑四次（`t4096`、`m1`、`m2`、`h20k`），全部 Start-Process + WaitForExit(ms)，超时 taskkill /T /F，无一次触发。
+
+### 2026-11-29 109. 86.6 s 主机独占段点名：**split 形态的 CPU 半**（单线程 ggml 解码，4.9 ms/路由）；全量常驻（pageable 50388 槽）不缩小它、反而铺到 **45/48 层**；Strata 每层 GPU 时间 42.8 ms 的组成（内核 75.2% / 等拷贝 24.8%），与我们并排
+
+**A. 两条臂与"全量常驻"的证实（结论先写）**
+
+| 臂 | 环境 | 主机层 | 状态 |
+|---|---|---|---|
+| **A**（复现第 108 条的条件） | `BUDGET_EXPERT_MB=15000 EXPERT_HOST_MODE=pinned EXPERT_HOST_ARENA_MB=9000 ROW_BLOCK=64` | `[warm] arena block taken: kind=pinned bytes=9435742208 slots=14162 device_alias=pending` | 14162 槽 < 49024 缺失 ⇒ 只有 29% 的缺失 (bank,expert) 在主机层 |
+| **B**（本条指定的全量常驻） | `BUDGET_EXPERT_MB=15000 EXPERT_HOST_MODE=pageable`（**不设** `ARENA_MB`） | `[ctl] host tier: mode=pageable ... grant=32018 MiB plan=32018 MiB`；`[warm] arena block taken: kind=pageable bytes=33572388864 slots=50388 routed=50388 device_alias=none-by-design`；`[experts] host tier slots=50388 (50388 routed + 0 read-ahead)` | **50388 ≥ 49024 缺失 ⇒ 全量在 RAM**；`[plan] ssd cap=none | cold_range=0 experts (73728 − 24704 − 50388)` |
+
+- **B 臂零磁盘、零回填**：整段 B 臂日志 `[fill]` 计数 **0**、`[warm] arena block trims` 计数 **0**、`[ledger] disk used=0 MiB`；唯一的层内 tier 动作是 `cpu_half.fill` 合计 **318.9 ms = 0.2%**（RAM→RAM，因为 B 臂的槽在启动时就已 commit）。所以"权重全在 VRAM+RAM、没有一件事来自 SSD"这一条成立（第 108 条缺的就是这个对照）。
+- B 臂与 A 臂的差别不在字节来源，在**寻址**：`device_alias=none-by-design`。pageable 层没有 Device 别名，凡是不在 14829 MiB 显存池里的路由，`split_mask_host()` 都判为不可寻址 ⇒ 交给 CPU 半。这是下面的全部数字的来源。
+
+**B. Task 1 —— 那个 86.6 s 是什么（量出来的，不是推的）**
+
+新增开关 `NINFER_GAP_SPLIT=1`（纯观测：层循环边界＋每个候选主机调用前后各取一个 `steady_clock` 戳，打印 `[gap] name us=… layer=… abs=…`，不重排、不加同步、不动内核；`text.cpp:264` 的 `gap_stamp()`）。**先证明它不改变数值**：golden 24 id 在开关关/开两次都是 `760 1156 369 9859 … 364 328 895`（24/24 一致）。
+
+**A 臂（1550 列，预填充 50.7 s = 30.6 tok/s，整段墙 1056 ms/层）**
+
+| 项 | 合计 | 每列 | 占墙 | 调用点 |
+|---|---|---|---|---|
+| **`cpu_half.compute`（split 的 CPU 半）** | **35.07 s（1 层，231 专家 × 1550 列）** | **22.6 ms** | **69.1%** | `ffn.cpp:1392` `ops::routed_swiglu(x_cpu,…)` → `routed_swiglu/cpu/entry.cpp:328,349` → `ggml.cpp:1789-1804` 串行 `fused_dot`（`ggml.cpp:1277`） |
+| `ffn.route`（ids D2H ＋ 该层唯一一次 sync＝上一层内核排空） | 9.42 s | 6.08 | 18.6% | `ffn.cpp:1784`（`fetch_ids_only`） |
+| `ffn.ensure`（放置表/上传提交） | 4.42 s | 2.85 | 8.7% | `ffn.cpp:1794` |
+| `chunk.ple_open`（PLE 窗口 prepare+seal+upload） | 0.319 s | 0.21 | 0.6% | `text.cpp:3344` → `ple_layer.cpp:459-538` |
+| `mixer.attn`（QSA+rope+KV） | 0.031 s | 0.02 | 0.06% | `text.cpp` `qsa_mix` 段 |
+| `ffn.mask` / `mixer.*` / `chunk.embed` / `chunk.final` | 0.09 s | 0.06 | 0.2% | 同上 |
+| 未打戳的残余（launch/alloc） | 1.4 s | 0.9 | 2.8% | — |
+
+- **主导项就是 CPU 半，而且是"一层一次"**：`cpu_half.compute us=35071885 layer=0 ffn=1 experts=231 tokens=1550`。第 108 条说的"单段 86.6 s、起于第 0 层 MoE 之后、24.5 ms/列、单核、零 CUDA 调用"与它逐项吻合：它一次把整块 1550 列的所有 host 路由算完（≈0.46×15 500 = 7 130 条路由 × **4.9 ms/路由** = 35 s），CPU 半内部没有任何 CUDA 调用（`ffn.cpu` 段里只有 `host_term_device` 的三次 copy 在段尾），35 s ÷ 1550 = 22.6 ms/列；乘 3493/1550 就是 79 s，与第 108 条量到的 86.6 s 同量级（路由构成略有差别）。
+- **它是串行的，与线程数无关（已 A/B）**：`NINFER_CPU_TEAM_SIZE=1` → 34.94 s，默认 24 线程（8P+16E）→ 35.07 s（差 0.4%）。原因在代码里：`ggml.cpp:1544` 的 `use_team = rows_par && …`，`rows_par` 只在 `NINFER_A8_ROWS_PAR` 打开时为真，且窄腿只服务 a8 分支；本工件走的是 `fused_dot` 那条串行腿（`ggml.cpp:1786-1804`）。所以"一个核跑满、其余核闲着"不是调度问题，是这条路径按设计就没有并行。
+- **第 108 条对候选①的排除要撤回**：那里的算法是拿 `[ffn] cpu 10.840 s/层` 的**每层均值**去比**整段** 86.6 s，得到"差 8 倍"；而那一行是 8 层窗口的均值，8 × 10.840 = **86.7 s**，与 gap 完全相等。当时的第二个证据（`ARENA_MB=20000` 让 cpu 降到 3117 ms/层、墙到 70.4 s）也同向：主机层变大 ⇒ 更多路由在层里有别名 ⇒ CPU 半变小 ⇒ 墙变短。①不是"不是"，①是**就是它**。
+
+**B 臂（全量常驻，351 token/349 列，4096 块，墙 152 s，2.3 tok/s）**
+
+| 项 | 合计 | 每列 | 占墙 |
+|---|---|---|---|
+| **`cpu_half.compute`（45/48 层都在跑）** | **141.78 s** | **406 ms** | **94.2%** |
+| `ffn.route` | 4.79 s | 13.7 | 3.2% |
+| `ffn.ensure` | 3.92 s | 11.2 | 2.6% |
+| `chunk.ple_open` / `ffn.mask` / `mixer.attn` / 其余 | 0.41 s | 1.2 | 0.3% |
+| 未打戳残余 | ~3.5 s | 10 | ~0.8% |
+
+- **结论：gap 不缩小，它变成全部，而且不再只在一层。** A 臂只有第 0 层付 CPU 半（之后别名发布，`[split-form] addressable=3116.00 of 3116.00 routes/layer (host_routes=0)`），B 臂每一层都付：`[gap] cpu_half.compute` 出现在 **45/48** 层，单层 0.8–7.5 s（`experts=43…231`），每层每列的价签 ~9.0 ms。全量常驻买到的是"零磁盘"，代价是"每条路由都要主机算"。
+- 于是 **B 臂 4096 档在 300 s 上限内跑不完**（实测 ~13 s/层 ⇒ 48 层 ≈ 620 s），这就是它不给出 1552 token 预填充 tok/s 的原因；给出的是 351 token 的 2.3 tok/s（1024 与 4096 两档同值，见 F）。
+
+**C. Task 2 —— Strata 一次 4K 预填充的每层 GPU 组成（它自己的 `STRATA_PREFILL_TIMING` 表）**
+
+来源：`strata_timing.log`（本机同机同工件，4018 token，1 块）：
+`GPU timeline 2054 ms, wall 2058 ms` ⇒ **每层 42.8 ms**（48 层）；`prefill 4018 tokens … 1952.6 tok/s`。
+
+| 阶段（`prefill.cpp:4012-4015` 的名字） | ms | 占 2054 ms | 每层 ms | 是什么/在哪 |
+|---|---|---|---|---|
+| **wait copy** | **509** | **24.8%** | **10.6** | 唯一的暴露等待：`pt.mark(kPfWaitCopy)`→`wait_issued(k-1)/wait_copied(k-1)`（`prefill.cpp:5817-5819`，事件等待，不是 sync） |
+| gemm gate/up（融合内核连 down 一起） | 276 | 13.4% | 5.75 | `fused::experts_native`（`moe_fused_iq.cu:3718`；工作项定义 `:849-857`，GU 与 !GU＝down 两支） |
+| hc read: down+silu | 275 | 13.4% | 5.73 | hyper-connection 读（`prefill.cpp:5108` 起） |
+| gdn（qkv/gate/alpha/beta 投影） | 259 | 12.6% | 5.40 | `prefill.cpp:5182-5192`（`native_proj`/`bf16_proj`） |
+| combine | 204 | 9.9% | 4.25 | `moe_combine`（`prefill.cpp:7629`） |
+| qsa attn | 87 | 4.2% | 1.81 | `qsa_prompt_attn_batch_gated`（`prefill.cpp:5535` 起） |
+| gdn recurrence / conv+gates / out proj | 86 / 22 / 35 | 4.2 / 1.1 / 1.7% | 1.79 / 0.46 / 0.73 | `prefill.cpp:5203`、`:5194`、`:5213` |
+| qsa proj / select / indexer / prep | 50 / 16 / 1 / 7 | 2.4 / 0.8 / 0.05 / 0.3% | — | `:5234-5237`、select、`:5239-5240`、`:5243`＋`kv_append`（`:5286-5300`） |
+| hc write / up / inject | 53 / 40 / 29 | 2.6 / 2.0 / 1.4% | — | `prefill.cpp:5108-5120` 一段 |
+| router+shared / host grouping / gather / dequant / ple / embed+steps | 54 / 6 / 4 / 3 / 12 / 25 | 2.6 / 0.3 / 0.2 / 0.2 / 0.6 / 1.2% | — | `:5585`、`:5864`、`:5763`、`:5771`、`:5047`、`:4423` |
+
+- **每层 42.8 ms 里：内核 32.2 ms（75.2%）、等拷贝 10.6 ms（24.8%）**；链路本身 26.9 GB / 22.7–25.5 GB/s ≈ 1056–1110 ms（22–23 ms/层）里，只有 10.6 ms/层暴露 ⇒ **一半以上的拷贝被内核盖住了**。它的调度方式：拷贝流独立（`prefill.cpp:2512` 建流、`:4739` 发 `cudaMemcpyAsync` 进槽 `k%ring`），消费者只投 `cudaStreamWaitEvent`（`:4928`/`:5819`），每次 launch ≤kMaxBatch 个专家、其中 ≤ring/3 还在流进（`:5781-5794`），所以链路不停。
+- 注意 `gemm down` 在这条路径上是 0：融合内核把 gate/up 与 down 放在一次 launch 里，`kPfGemmD` 只属于非融合分支。所以表里 13.4% 的 "gate+up" 实际是三层矩阵的全部专家 GEMM。
+
+**D. 我们的组成与它并排（同一工件，A 臂，3493 列＝第 108 条 nsys；层墙 2467 ms）**
+
+| 层墙 2467 ms | ms/层 | 占墙 | 对应 Strata 的哪一项 |
+|---|---|---|---|
+| `ggml_linear_kernel`（稠密投影，696 次/层≈14.5） | 321 | 13.0% | hc read down+silu 5.73（它一层的稠密 GEMM 合计 ~11 ms） |
+| `routed_swiglu_gate_up_grouped` | 66.4 | 2.7% | gemm gate/up 5.75 |
+| `routed_swiglu_down_mma<4>`+`<3>` | 14.4 | 0.58% | 同上（融合在内） |
+| `qsa::sparse_gqa_mma` | 2.5 | 0.10% | qsa attn 1.81 |
+| 其余内核（mix/norm/combine/router/select/gdn…） | 5.4 | 0.22% | gdn 5.40 + combine 4.25 + … |
+| **内核合计** | **410** | **16.6%** | **32.2（75.2%）** |
+| 拷贝 | 16.3 | 0.66% | 链路 22（其中 10.6 暴露） |
+| **空闲/主机** | **2057** | **83.4%** | **10.6（24.8%）** |
+| 其中 CPU 半（本条量到） | 1 640 | 66.5% | 0（它的 CPU share 走另一个池，且不在关键路径） |
+
+- 一句话：**同一件事我们比它贵 58× 的层墙（2467 vs 42.8 ms），内核贵 12.7×（410 vs 32.2 ms），而 83% 的墙根本不产生 CUDA 调用，它只有 25% 不到在同一条链路上。**
+
+**E. Task 3 —— 要离开关键路径的量，按实测排序（A 臂 1550 列，层墙 1056 ms/层）**
+
+| # | 项 | ms/层 | 占墙 | 怎么才离开 |
+|---|---|---|---|---|
+| 1 | **CPU 半（`split_host_routed_ffn`）** | **730**（B 臂 2 955） | **69%**（B 94%） | 让 tier 的字节在 Device 上可寻址（pinned 别名或 D3 的"一次 DMA 进 VRAM"）：路由一旦可寻址就不再有主机算，别指望把这条串行腿加速（team 1 vs 24 已证 0.4% 差） |
+| 2 | `ffn.route`＝该层唯一 sync 的排空＋ids D2H | 196 | 18.6% | 设备侧分组（ids 不下行），把 196 ms 里的 GPU 排空变成层内重叠 |
+| 3 | `ffn.ensure`（放置表/上传提交） | 92 | 8.7% | 整块一次取＋ring 加宽（第 102 E#1/#2） |
+| — | 剩下三层之和之后的残余 | 38 | 3.6% | 到这一步才轮到内核 |
+| 4 | 内核：`ggml_linear` 321 ms/层（3493 列） | 321 | 13% | 稠密线性的单列项（第 108 条 G#2） |
+| 5 | 内核：gate_up 66 ms/层（3493 列） | 66 | 2.7% | 照 107 的 down 走 int8 mma |
+
+- 算术（同一提示词、同一工件、都按 3493 列折算）：层墙 2467 ms − CPU 半 1 640 − route 440 − ensure 207 ＝ **180 ms/层**，正好是"内核 410 + 拷贝 16 − 重叠 246"。也就是说：**把 1–3 移出关键路径，层墙才第一次由内核决定；在那之前讨论任何一个内核都是次要的。**
+- 与 Strata 的差距按 token 折算：Strata 4018 token 用 2058 ms（1952 tok/s）；我们 A 臂 1550 token 用 50.7 s（30.6 tok/s，**64×**），B 臂 351 token 用 152 s（2.3 tok/s，**~850×**）。
+
+**F. 复现（全部 Start-Process + WaitForExit(ms)，超时 taskkill /T /F，无一次触发）**
+
+```
+# 编译（观察代码：text.cpp/ffn.cpp 只加 gap_stamp 与 [gap] 打印）
+ninja -C build-win ninfer -j 12
+
+# A 臂（第 108 条条件）
+BUDGET_EXPERT_MB=15000 EXPERT_HOST_MODE=pinned EXPERT_HOST_ARENA_MB=9000 ROW_BLOCK=64 GAP_SPLIT=1
+  --prefill-chunk 4096 → 1552 token，prefill 30.6 tok/s（50.7 s）
+  --prefill-chunk 1024 → 1552 token，prefill 39.7 tok/s（39.1 s）
+# B 臂（全量常驻）
+BUDGET_EXPERT_MB=15000 EXPERT_HOST_MODE=pageable ROW_BLOCK=64 GAP_SPLIT=1
+  --prefill-chunk 4096 → 351 token，prefill 2.3 tok/s（152 s，0 [fill]）
+  --prefill-chunk 1024 → 351 token，prefill 2.3 tok/s（152 s）
+  --prefill-chunk 4096 → 1552 token，300 s 上限内未完成（~13 s/层），按章 kill，日志尾部保留 22 层
+```
+
+**G. 仍开放**
+
+- B 臂的 `cpu_half.fill` 只有 0.2%，所以那 94.2% 是**纯算术**；这条串行腿的 4.9 ms/路由 = 3×640 行解码 + AVX2 点积，隐含 ~430 MB/s 的等效 decode 带宽，比 DRAM 低 40–50×。它是"一次解码给一条路由用"的结构问题（同一专家的 k 次复用没有摊开），不是带宽问题——与第 106/107 条对 down 的处理同型。
+- 本条的 [gap] 只钉到"段"一级；`ffn.route` 内部的 ids/mask/wait/table 四劈已有开关（`NINFER_ROUTE_SPLIT`），下一轮若要给第 2 项 196 ms 定价，直接开它即可，不必再改代码。
+- 两次 A 臂复跑的 cpu 半为 34.94/35.07 s（team 1 / 24），B 臂单层 0.83–7.45 s 的离散来自"该层有多少路由落在主机"，不是噪声：路由数 ∝ token 数 × 不可寻址专家占比。
+- 本次只加观测：`git log -1` 之前是 671410c31，工作区在此条之外干净；golden 24 id 两次 MATCH（开关关/开）。
+

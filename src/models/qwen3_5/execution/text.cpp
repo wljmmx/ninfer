@@ -255,6 +255,34 @@ private:
     T previous_;
 };
 
+// ledger 109. NINFER_GAP_SPLIT stamps the layer-loop boundary and the candidate host calls that run
+// once per token inside it, so a host stall that issues no CUDA call at all can be named instead of
+// inferred. Observation only: no call is added, no order changes, nothing synchronises. One line per
+// stamp - `us` is the time since the previous stamp, `abs` the time since the first stamp of the run
+// - so a single 86 s segment is visible as one huge `us` rather than averaged into a per-layer
+// mean. The layer loop is single-threaded, so the state is a plain static.
+void gap_stamp(const char* name, std::size_t layer) {
+    static const bool on = std::getenv("NINFER_GAP_SPLIT") != nullptr;
+    if (!on) { return; }
+    struct State {
+        std::chrono::steady_clock::time_point origin{};
+        std::chrono::steady_clock::time_point last{};
+        bool started = false;
+    };
+    static State state;
+    const auto now = std::chrono::steady_clock::now();
+    if (!state.started) {
+        state.origin  = now;
+        state.last    = now;
+        state.started = true;
+    }
+    const auto us     = std::chrono::duration<double, std::micro>(now - state.last).count();
+    const auto abs_us = std::chrono::duration<double, std::micro>(now - state.origin).count();
+    std::fprintf(stderr, "[gap] %s us=%.0f layer=%zu abs=%.0f\n", name, us, layer, abs_us);
+    std::fflush(stderr);
+    state.last = now;
+}
+
 // NINFER_PREFILL_PHASES splits one prefill chunk into the phases a draft tap can perturb: the
 // embedding, the layer stack (where the feature copy runs), the final norm and sample, the MTP
 // block, and the draft consumer. It syncs once per phase, which is enough to perturb a run that is
@@ -2743,6 +2771,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
         // is host time that no other counter owns, so it gets one here, next to the loop it belongs
         // to and shared by both precisions.
         const auto layer_begin = std::chrono::steady_clock::now();
+        gap_stamp("layer.begin", layer);
         auto mixer_done        = layer_begin;
         // port (sm_89): `mixer 0.18-0.22 ms` covers three different things and nsys says the
         // attention kernels themselves are only 2.5 ms a token - so most of it is host submit, and
@@ -2830,11 +2859,13 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                                              ctx_.execution_view());
                 }
                 mx_ple_done = std::chrono::steady_clock::now();
+                gap_stamp("mixer.ple", layer);
                 if (full) {
                     if (hc) {
                         hc_mix_into(*block.input_hc, tokens);
                         folded = &hc_.input;
                     }
+                    gap_stamp("mixer.hc_in", layer);
                     // An indexed layer writes its own KV through prepare and reads it back through
                     // the indexer's selection; NINFER_QSA_FORCE_FULL keeps the old dense mixer as
                     // the reference arm of both QSA gates.
@@ -2852,6 +2883,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                     gdn_mix(block, product, compact, ph, folded);
                 }
                 mx_attn_done = std::chrono::steady_clock::now();
+                gap_stamp("mixer.attn", layer);
                 if (hc) {
                     nan_probe("pre-combine-residual", hc_.residual, layer);
                     nan_probe("pre-combine-product", hc_.output, layer);
@@ -2880,6 +2912,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                     nan_probe("post-mixer-combine", hc_.input, layer);
                     hc_mix_into(*block.post_attention_hc, tokens);
                     folded = &hc_.input;
+                    gap_stamp("mixer.combine", layer);
                 }
                 nan_probe("post-mixer", hc ? hc_.input : x, layer);
                 if (trace_stage) {
@@ -2898,6 +2931,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
             // against 0.8 ms of kernels leaves nothing to guess from: the mixers and the FFN have to
             // be told apart before any of it can be attributed to a mechanism.
             mixer_done = std::chrono::steady_clock::now();
+            gap_stamp("mixer.end", layer);
             {
                 nvtx::ScopedRange range(prefill ? nvtx::Name::PrefillPostMixer
                                                 : nvtx::Name::VerifyPostMixer,
@@ -2915,10 +2949,12 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                     // write form would save this fill and is the next step for this path.
                     CUDA_CHECK(cudaMemsetAsync(product.data, 0, product.bytes(), ctx_.stream));
                 }
+                gap_stamp("post.memset", layer);
                 residual_dump("ffn-input-arg", product, 2560, tokens,
                               static_cast<int>(layer), ctx_.stream);
                 mlp_tail(block, product, ph, next_projection_hints(static_cast<int>(layer)),
                          static_cast<int>(layer), folded);
+                gap_stamp("post.ffn", layer);
                 // The tensor the mixer wrote into, dumped by its own name: `moe-product` below reads
                 // `hc_.output`, and whether those are the same bytes is exactly the question a
                 // recomputation from the weights needs answered before it can compare anything.
@@ -2957,6 +2993,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                 residual_dump("post-moe-normed", hc_.normalized, 10240, tokens,
                               static_cast<int>(layer), ctx_.stream);
                 nan_probe("pre-next-input", hc_.input, layer);
+                gap_stamp("post.combine", layer);
             }
             if constexpr (Tap::enabled) {
                 if (hc) { hc_tap_publish(layer, tokens); }
@@ -2977,6 +3014,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                                      (prefill ? " prefill" : " verify") +
                                      " columns=" + std::to_string(x.ne[1]) + ": " + error.what());
         }
+        gap_stamp("layer.end", layer);
         // See the note at the top of the loop: one wall per layer, and the columns it ran at, so a
         // prefill chunk and a decode step can be told apart without guessing from the average.
         if (std::getenv("NINFER_STAGE_TIMING") != nullptr) {
@@ -3289,6 +3327,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 ops::scatter(embeddings, indices_device, x, s);
             }
             chunk_probe.mark(ChunkProbe::kEmbed);
+            gap_stamp("chunk.embed", 0);
             if constexpr (Tap::enabled) { tap.begin(x); }
             PlePassWindow ple_window(ple_, ctx_.execution_view());
             if (ple_) {
@@ -3303,9 +3342,11 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                     .valid_columns = live,
                     .tokens        = len};
                 ple_->stage().begin(window, ctx_.execution_view());
+                gap_stamp("chunk.ple_open", 0);
                 ple_window.opened(len, false);
             }
             auto& stack_graphs = PrefillLayerGraphs::instance();
+            gap_stamp("chunk.layers_in", 0);
             // The stack is only capturable when no layer can take the expert split path: its host
             // fetch synchronises the stream, which a capture forbids. The engine sets this once the
             // pool exists (ExpertCache::all_experts_resident()).
@@ -3330,7 +3371,9 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             } else {
                 run_layers(x, Phase::Prefill, tap);
             }
+            gap_stamp("chunk.layers_out", 0);
             ple_window.close();
+            gap_stamp("chunk.ple_close", 0);
             if constexpr (requires { tap.capture_positions(positions, s); }) {
                 tap.capture_positions(positions, s);
             }
@@ -3381,6 +3424,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             }
 
             chunk_probe.mark(ChunkProbe::kFinal);
+            gap_stamp("chunk.final", 0);
 
             if (prepare_mtp_prompt) {
                 const std::uint32_t alignment_tokens =
@@ -3463,6 +3507,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 }
             }
             chunk_probe.mark(ChunkProbe::kMtp);
+            gap_stamp("chunk.mtp", 0);
 
             if (split_rel > 0 && t0 + len == split_rel &&
                 rewrite_checkpoint_hidden_output_ != nullptr) {

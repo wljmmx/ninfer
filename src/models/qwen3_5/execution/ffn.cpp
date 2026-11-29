@@ -1399,6 +1399,16 @@ void split_host_routed_ffn(const HostRoutedFetch& fetch, const RoutedMoeParamete
     // on the CPU side of the split. Recorded even when it is zero, so "the half did nothing" is said
     // out loud instead of being indistinguishable from "the half was not measured".
     const double cpu_span_ms = ensure_ms + cpu_ms;
+    // ledger 109: the CPU half split into its two halves per layer, in the same `[gap]` form as the
+    // rest - fill (the tier read that makes the expert's bytes addressable on the host) against the
+    // arithmetic. Observation only.
+    if (std::getenv("NINFER_GAP_SPLIT") != nullptr) {
+        std::fprintf(stderr, "[gap] cpu_half.fill us=%.0f layer=%d ffn=1 experts=%zu\n",
+                     ensure_ms * 1000.0, moe.stream->bank_index(), wanted.size());
+        std::fprintf(stderr, "[gap] cpu_half.compute us=%.0f layer=%d ffn=1 experts=%zu tokens=%d\n",
+                     cpu_ms * 1000.0, moe.stream->bank_index(), wanted.size(), tokens);
+        std::fflush(stderr);
+    }
     // port (sm_89): the fill and the arithmetic, per layer, as they were measured. `[cpu-path]`
     // prints two EWMAs from different windows (`span` is a best-observation, `compute` an EWMA), so
     // their difference is not the fill - and the fill is exactly what decides whether the CPU half is
@@ -1937,6 +1947,27 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
         auto& control = policy_controller();
         control.note_layer();
         if (std::getenv("NINFER_SPLIT_TIMING") != nullptr) { control.report(); }
+    }
+    // ledger 109: the same stamps the `[ffn]` line averages, printed per layer as deltas under
+    // NINFER_GAP_SPLIT so one stalled layer shows up as one number instead of an 8-layer mean. No
+    // timestamp is added here - these are the ones the function already keeps.
+    if (std::getenv("NINFER_GAP_SPLIT") != nullptr) {
+        const auto end  = std::chrono::steady_clock::now();
+        const auto us   = [](auto from, auto to) {
+            return std::chrono::duration<double, std::micro>(to - from).count();
+        };
+        const auto at   = static_cast<std::size_t>(moe.stream != nullptr ? moe.stream->bank_index()
+                                                                        : 0);
+        const auto line = [&](const char* name, double value) {
+            std::fprintf(stderr, "[gap] %s us=%.0f layer=%zu ffn=1\n", name, value, at);
+        };
+        line("ffn.route", us(ffn_t0, ffn_t_fetch));
+        line("ffn.ensure", us(ffn_t_fetch, ffn_t_ensure));
+        line("ffn.mask", us(ffn_t_ensure, ffn_t_mask));
+        line("ffn.device", us(ffn_t_mask, ffn_t_dev));
+        line("ffn.cpu", us(ffn_t_dev, ffn_t_gemm));
+        line("ffn.shared", us(ffn_t_gemm, end));
+        std::fflush(stderr);
     }
     if (std::getenv("NINFER_STAGE_TIMING") != nullptr) {
         const auto end = std::chrono::steady_clock::now();
