@@ -6989,3 +6989,69 @@ BUDGET_EXPERT_MB=15000 EXPERT_HOST_MODE=pageable ROW_BLOCK=64 GAP_SPLIT=1
 - 两次 A 臂复跑的 cpu 半为 34.94/35.07 s（team 1 / 24），B 臂单层 0.83–7.45 s 的离散来自"该层有多少路由落在主机"，不是噪声：路由数 ∝ token 数 × 不可寻址专家占比。
 - 本次只加观测：`git log -1` 之前是 671410c31，工作区在此条之外干净；golden 24 id 两次 MATCH（开关关/开）。
 
+
+### 2026-11-29 110. 预填充不再交给 CPU 半（策略层已切干净）；但全量常驻的 pageable 臂里 CPU 半**不是策略造成的，是池子装不下**——同时审计出数据路径每天都违反 B：`bytes_ram=0`、`bytes_ssd=12.9 GB`，因为主机层只为"池子装不下的补集"填槽，池子自己那批路由在 RAM 里根本没有副本
+
+**A. 把路由送去 CPU 半的到底是什么（两条，量出来的）**
+
+| # | 机制 | 位置 | 何时生效 |
+|---|---|---|---|
+| ① | **成本模型**给本层一个 CPU 配额，落在 `split_cpu_only_`：该路由既进不了上传清单（`required_`），也被 `publish_split_run` 从 placement 词里摘掉，于是没有地址 | 决策 `cpu_path_policy.h:301,351,856`（`decide_cpu_layer_budget`/`decide_cpu_layer_leg`）→ `expert_stream.cpp:3990-4217`（本层配额与 miss 执行器）→ 上传清单 `:4517`、placement `:3466-3475` → 无地址 → `ffn.cpp:1832-1901`（`missing != 0` 走 `split_host_routed_ffn`） | 仅 `NINFER_CPU_PATH_POLICY=1`；**默认关** |
+| ② | **该 bank 的槽表里没有这个专家**（池子装不下）：pageable 层没有 Device 别名，于是同样没有地址 | 槽位定价 `expert_cache.cpp:673-689`（`live_share = capacity/layer_count`，144 bank ⇒ 103 MiB/bank）→ `publish_split_run` 的 `tier_usable`（`expert_stream.cpp:3426-3440`）→ `ffn.cpp:1819-1848` | **默认就生效**，与 ① 无关 |
+
+- 第 ① 条在本机默认配置里一次都没触发（`[cpu-path]` 不打印），第 109 条看到的 94.2% 是第 ② 条：`[ensure-layer]` 逐层量到每个 bank 的座位只有 **137–206（gate/up）、103–206（down）**，而一层 349 列要 **distinct=323**、594 列要 321（本提示词）。
+
+**B. 改动（A 项）**
+
+- `expert_stream.cpp:3927-3945`：新开关 `NINFER_PREFILL_CPU_HALF`（默认 `0` = 预填充 Device-only）；`device_only_step = !prefill_cpu_half && tokens > kSplitSetUpdateTokens`。预填充这一步**完全不问策略**（`:3990-3993` 把整个配额块门掉，`:4219` 把 `NINFER_CPU_FORCE_ROUTES` 也门掉），`split_cpu_only_` 全空，于是上传清单与 placement 都退化为"不是成员"。`=1` 恢复今天的路径，两臂只差一个环境变量。
+- 同一处还有一个 `install` 条件：pageable 层（`placement_mode == false`，即没有 Device 别名）里，预填充步**强制**把本步路由装进池子（`:3943-3945`），否则这批路由连槽都没有、上传器也不会搬（`expert_cache.cpp:2128-2134` 只给有槽的 key 排队）。**无条件**这样做在 pinned 臂上是纯损失（31.1 → 29.4 tok/s，实测），所以只在 `!placement_mode` 时开。
+- 不动内核、不动 ring、不动上传管线；唯一的附加代码是观测：`[ensure-layer]`（`:4516-4530`，`NINFER_SPLIT_LAYER_TRACE=1`）每层一行 `cap/hot/wanted/host/addr/cpu`。
+
+**C. 实测（全量常驻：`BUDGET_EXPERT_MB=15000`、`HOST_MODE=pageable`、`ROW_BLOCK=64`、`[experts] host tier slots=50388`、全程 `[fill]`=0、`disk used=0`）**
+
+| 臂 | 条件 | 改前 | 改后 | `host_routes` | CPU 半 | 可寻址 |
+|---|---|---|---|---|---|---|
+| pageable 349 列 / chunk 4096 | 第 109 条 B 臂条件 | **2.3 tok/s**（351 token，152 s） | **2.3 tok/s**（351 token，152 s） | 0 | 仍在算（容量，不是策略） | bank0 **1310/3490 = 37%** |
+| pageable 594 列（300 s 上限截断） | 同上 | — | 2.1 tok/s | 0 | 仍在算 | 33–84% |
+| pinned 1552 列 / chunk 4096（ARENA 9000） | 第 109 条 A 臂条件 | **31.1 tok/s** | **31.2 tok/s** | 0 | 几乎不参与 | **15244.98/15500 = 98.4%** |
+
+- 结论：**A 项的开关在 pageable 臂里是"切干净了但墙不动"**——它切掉的是策略那一条（本来就没触发），剩下的是池子宽度。pinned 臂与新规则逐字无关（`placement_mode` 为真 ⇒ `install` 不变），两次 31.1/31.2 就是这条的证据。
+- 隐含 PCIe：专家字节 270 MB/层（174 KiB/列/层，与第 103 条一致）；pinned 1552 列 49.7 s ⇒ **261 MB/s = 22.7 GB/s 的 1.15%**；pageable 349 列 151.7 s ⇒ **85 MB/s = 0.37%**。链路占空与第 104 条的 2.0% 同量级：**预填充现在既不是链路问题，也不是（策略上的）CPU 问题，是池子装不下**。
+
+**D. 审计（B 项）：能把专家字节搬进 VRAM 的每一条路**
+
+| 路径 | file:line | 来源 | 本次实测 |
+|---|---|---|---|
+| 主机层 RAM 副本 → 池（批量） | `expert_cache.cpp:1900-1906` | **(i) RAM 副本** | **0 次** |
+| 主机层 RAM 副本 → 池（直拷） | `expert_cache.cpp:1914-1922` | (i) | **0 次** |
+| artifact 映射 spans → pinned staging → 池 | `expert_cache.cpp:1925-1980` | **(ii) 按需读 artifact（页缓存 mmap）** | **每一次都是它** |
+| cover 覆盖读（`read_range` → pinned） | `expert_cache.cpp:1999-2014`、`cover_for :1426-1488` | (ii) | 未触发（`NINFER_UPLOAD_COALESCE` 关） |
+| `read_entry`（缓冲读 → staging → 池） | `expert_cache.cpp:2032-2044` | (ii) | 0 次（被 spans 抢先） |
+| 预读环命中（`join_prefetch`） | `expert_cache.cpp:2032-2043` | (i) RAM（读在上一轮就发过） | 0 次 |
+| 主机层 SSD→RAM（RAM 腿，不是 VRAM） | `host_expert_residency.h:1960-1998` | SSD→RAM，**符合 B** | 只在补集上发生 |
+| pinned 层的 Device 别名（内核直接读 RAM 过 PCIe） | `host_expert_residency.h:1110` + `expert_stream.cpp:3476-3478` | (i) RAM | 只在 pinned 臂 |
+| artifact → Device 直接映射 | 无 | — | 不存在 |
+
+- **为什么 (i) 是 0 次**：`arena_image()` 对每个 bank、每个专家都答"no slot"（新增 `[arena-trace]`，`host_expert_residency.h:1041-1066`）：主机层的填充目标只是"池子装不下的补集"（`expert_stream.cpp:4376-4407`，`targets=188.9/层`），**池子自己要上传的那批路由在 RAM 里没有副本**。第 109 条的 `[fill]`=0 / `disk used=0` 不是"SSD 腿休眠"，而是"主机层从来没为池子的路由填过槽"。
+- 所以 B 的现状要改写：**没有一条路径是 (iii)（没有 artifact→Device 直接映射，也没有把 artifact 指针交给 DMA——第 103 条的 WDDM 修复就是为这个），但 (ii) 在每一笔上传上发生**，位置 `expert_cache.cpp:1926`（spans 兜底），成因 `expert_stream.cpp:4380`（`targets` 排除池内路由）+ `host_expert_residency.h:1054`（`no slot`）。按要求**本次不改**它：修法是"给池子自己的路由也备一份 RAM 副本，且把 SSD→RAM 这条腿异步发在 VRAM 腿之前"，属于下一条。
+- 计数器（每轮一行，违反时无条件打印）：`[upload-src] turn ram=…MB ssd=…MB uploads=… ondemand=… | cum …`（`expert_cache.cpp:2424-2440`），累计值同时挂到 `[split] upload … src_ram=… src_ssd=… ondemand=…`（`expert_stream.cpp:4757-4762`）。全量常驻实测：**src_ram=0.0 MB、src_ssd=10711.4 MB / 40 层（累计 12.96 GB）、ondemand=20907**——`bytes_ssd` 不是 0，**B 在这个配置下被违反**，而且是被设计违反（见上一条）。
+
+**E. 到 3500 tok/s 还差什么（按 3493 列的层墙 2467 ms 折算，tok/s = 3493 / (48 × 层秒)）**
+
+| 去掉什么 | 层墙 ms | tok/s |
+|---|---|---|
+| 现状 | 2467 | 29.5 |
+| − CPU 半 1640 | 827 | **88** |
+| − `ffn.route` 440 | 387 | 188 |
+| − `ffn.ensure` 207 | 180 | 405 |
+| 只剩内核 410 | 410 | 177（内核变成上限） |
+
+- 第一步（88）的前置条件就是本条量到的池子宽度：一层 512 个专家 ×（gate 0.5 + up 0.5 + down 1.0 MiB）= **1024 MiB**，而池子 14829 MiB 被 144 个 bank 均分成 **103 MiB/bank**，同一时刻只有 3 个 bank 在用 ⇒ **约 14 GiB 显存闲置、当层的三个 bank 只有 137–206 个座位**。需要的是"窗口跟着层走"，不是更大的 budget（`NINFER_BUDGET_EXPERT_MB` 再大也按 144 均分）。
+- 第二步（188）与第三步（405）分别对应第 109 条 E#2/#3；到 405 之后 3500 还差 **17×**，全部落在内核（24 ms/层），其中稠密 `ggml_linear` 321 ms/层、gate_up 66 ms/层。
+
+**F. 门禁（本条）**
+
+- golden 24 id：`760 1156 369 9859 264 4145 3296 883 264 328 895 938 5968 1 318 7949 4816 310 381 264 82170 364 328 895`——与第 109 条逐位相同（pageable 与默认两种模式各一次）。
+- PPL（第 107 条方法：`--context 4096 --stride 2048 --kv-dtype bf16`，`mma107/ppl_slice.txt`，5537 token / 2 窗口）：**503.5402**（`NINFER_PREFILL_CPU_HALF=0`）对 **503.5402**（`=1`），漂移 **0.0000%**。
+- decode 200 token：24 id 同上、**22.3 tok/s**（pageable 与默认两模式同值）。decode 一步 `tokens=1` ⇒ `device_only_step` 恒假，本条改动在构造上到不了 decode 路径。
+- 全部跑法为 `Start-Process + WaitForExit(ms)`，超时 `taskkill /T /F`：pageable 594 列那次在 284 s 内跑完（594 列 = 596 token，2.1 tok/s），没有触发 kill。

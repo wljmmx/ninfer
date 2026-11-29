@@ -3914,8 +3914,35 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // upload per token, and 6.8 tok/s. Holding the set and adding the routes is the path the
     // !refresh branch below already took during prefill; decode takes it too now.
     const bool refresh = !set_initialised_ || !pool_covers_layer(narrowest);
+    // Ledger 110 (item A): prefill is Device-only. The CPU half is a decode lane, and the cost model
+    // that decides its membership works in decode units - `gpu_layer_ms`/`upload_ms` there are the
+    // decode step's copy, and its whole premise is "a route costs one entry image over the link".
+    // On a multi-column step neither holds: the half's arithmetic is serial and grows with the
+    // columns (4.9 ms a route, 22.6 ms a column, ledger 109), so a prefill layer that hands it
+    // routes pays 730 ms of its 1056 ms wall for them, and on the pageable tier it pays that on
+    // every layer because there is no Device alias to fall back on. The answer is not a better
+    // ratio, it is that a prefill step has no ratio to compute: every route it sees is an upload
+    // through the layer's own batched turn (ledger 104), and the pool seats what it can hold.
+    //
+    // NINFER_PREFILL_CPU_HALF=1 restores the policy for prefill, so the two arms stay one env apart
+    // and the "before" numbers of ledger 109 are reproducible from this tree.
+    static const bool prefill_cpu_half = [] {
+        const char* value = std::getenv("NINFER_PREFILL_CPU_HALF");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    const bool device_only_step = !prefill_cpu_half && tokens > kSplitSetUpdateTokens;
     // A decode step still has to install the routes it just saw; it just does not discard the rest.
-    const bool install = refresh || tokens <= kSplitSetUpdateTokens;
+    //
+    // A Device-only prefill step installs too, when the pool is the only address there is. On the
+    // pageable tier `placement_mode` is false - no Device alias exists - so a route outside this
+    // bank's slot table has no address at all and the layer falls to the CPU half; the routes must
+    // therefore reach the pool in the step that routes to them. On the tiered form the alias
+    // already names them (measured: ledger 109 arm A addresses 98.4% of routes with the set
+    // untouched), so re-seating there only re-publishes tables: 31.1 -> 29.4 tok/s when this was
+    // unconditional, which is why the tiered form keeps the old rule.
+    const bool install =
+        refresh || tokens <= kSplitSetUpdateTokens ||
+        (device_only_step && !placement_mode);
 
     // ---- P3: the layer's CPU share, decided here and acted on in exactly two places ------------
     //
@@ -3959,7 +3986,11 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     }
     int cpu_routes_this_layer = 0;
     for (auto& set : split_cpu_only_) { set.clear(); }
-    if (cpu_path_switch() == CpuPathSwitch::On && host_ != nullptr && !distinct.empty()) {
+    // Ledger 110 (item A): a Device-only step runs no policy at all, so `split_cpu_only_` stays empty
+    // and every branch that reads it - the upload list, the pool set, the placement word - degenerates
+    // to "not a member". Nothing else in the block below is bypassed for any other step.
+    if (cpu_path_switch() == CpuPathSwitch::On && host_ != nullptr && !distinct.empty() &&
+        !device_only_step) {
         auto& control = policy_controller();
         if (!(control.link_gbps > 0.0)) {
             // One 32 MiB mapped copy, best of three: the link this decision divides by. Probed here
@@ -4185,7 +4216,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // columns and the per-route figure is amortised. This forces exactly N distinct routes onto the
     // half so `NINFER_CPU_SMALL_TEAM` can be swept against a fixed load. It never fires unless the
     // variable is set, so no schedule changes.
-    if (cpu_path_switch() == CpuPathSwitch::On) {
+    if (cpu_path_switch() == CpuPathSwitch::On && !device_only_step) {
         if (const char* value = std::getenv("NINFER_CPU_FORCE_ROUTES"); value != nullptr && *value != '\0') {
             const auto wanted_routes = static_cast<std::size_t>(std::strtoul(value, nullptr, 10));
             // One bank, not every layer. Forcing the first N routes of every layer was measured to
@@ -4472,6 +4503,31 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         if (index == 0) { host_routes_gate = host_hits; }
     }
     layout_pub_done = std::chrono::steady_clock::now();
+    // Ledger 110: observation only, one line per call, so "which route lost its address and to what"
+    // is read off the panel instead of inferred. `addr` is the same intersection ffn.cpp takes (a
+    // route has an address only if every run names it), `cap` is the bank's slot count and `wanted`
+    // is what this call asked the pool to seat. Nothing reads these back, so the switch never changes
+    // a number.
+    if (std::getenv("NINFER_SPLIT_LAYER_TRACE") != nullptr) {
+        std::uint64_t addr = 0;
+        for (std::size_t i = 0; i < values; ++i) {
+            const auto expert = static_cast<std::size_t>(route_ids[i]);
+            bool named        = expert < split_[0].mask.size();
+            for (const auto& run : split_) {
+                if (expert >= run.mask.size() || run.mask[expert] == 0) { named = false; break; }
+            }
+            if (named) { ++addr; }
+        }
+        std::fprintf(stderr,
+                     "[ensure-layer] bank=%u tokens=%d values=%zu distinct=%zu refresh=%d install=%d "
+                     "cap=%u/%u/%u hot=%u/%u/%u wanted=%zu/%zu/%zu host=%u addr=%llu/%zu cpu=%d\n",
+                     split_[0].bank, tokens, values, distinct.size(), refresh ? 1 : 0,
+                     install ? 1 : 0, capacity[0], capacity[1], capacity[2], hot_cap[0], hot_cap[1],
+                     hot_cap[2], wanted[0].size(), wanted[1].size(), wanted[2].size(),
+                     host_routes_gate, static_cast<unsigned long long>(addr), values,
+                     cpu_routes_this_layer);
+        std::fflush(stderr);
+    }
     // ledger 105: the publish leg is exposed for the [ffn] `route.table` timer, because that is the
     // only place a layer's host round trip is summarised. Observation only: one duration computation
     // per layer, and nothing in this path reads it back.
@@ -4699,11 +4755,14 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             ensure_us_total = 0.0;
             std::fprintf(stderr,
                          "[split] upload per-layer prepare=%.3fms wait=%.3fms rebase=%.3fms "
-                         "keys=%zu uploaded=%llu bytes=%llu\n",
+                         "keys=%zu uploaded=%llu bytes=%llu src_ram=%.1fMB src_ssd=%.1fMB ondemand=%llu\n",
                          prep_total / 40.0, wait_total / 40.0, rebase_total / 40.0,
                          required_.size(),
                          static_cast<unsigned long long>(last_cost_.uploaded),
-                         static_cast<unsigned long long>(last_cost_.upload_bytes));
+                         static_cast<unsigned long long>(last_cost_.upload_bytes),
+                         static_cast<double>(cache_->upload_sources().ram_bytes) / (1024.0 * 1024.0),
+                         static_cast<double>(cache_->upload_sources().ssd_bytes) / (1024.0 * 1024.0),
+                         static_cast<unsigned long long>(cache_->upload_sources().ondemand));
             prep_total = wait_total = rebase_total = 0.0;
         }
     }

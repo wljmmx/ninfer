@@ -313,6 +313,12 @@ void prepare(std::span<const ExpertCacheKey> required, cudaStream_t stream = nul
         std::uint64_t arena_probes  = 0; // arena hits deliberately served cold, to keep that side measured
         std::uint64_t file_experts  = 0; // read out of the artifact mapping
         double read_us              = 0.0; // host time spent in read_entry, cumulative
+        // Ledger 110 (item B): the bytes of the same uploads, by source. `ram_bytes` is the
+        // SSD -> RAM -> VRAM leg the data path requires; `ssd_bytes` is bytes that reached VRAM from an
+        // on-demand artifact read, which the invariant forbids, and `ondemand` counts those uploads.
+        std::uint64_t ram_bytes = 0;
+        std::uint64_t ssd_bytes = 0;
+        std::uint64_t ondemand  = 0;
     };
     [[nodiscard]] UploadSourceStats upload_sources() const;
     // port (sm_89): how many banks' worth of slots the pool currently backs. Kept as the reported

@@ -1045,25 +1045,40 @@ public:
         static const bool no_read = std::getenv("NINFER_ARENA_NO_READ") != nullptr;
         if (no_read) { return nullptr; }
         if (bank >= state_.size()) { return nullptr; }
+        // Ledger 110: which rule refused this read, printed once per bank. The upload source is the
+        // invariant's whole subject (SSD -> RAM -> VRAM), so a refused arena must not be silent: four
+        // rules can answer "no slot" and they mean four different things.
+        static const bool trace = std::getenv("NINFER_ARENA_TRACE") != nullptr;
+        static std::vector<std::uint8_t> traced;
+        const auto refuse = [&](const char* why) {
+            if (trace && bank < 64 && (traced.size() <= bank || traced[bank] == 0)) {
+                if (traced.size() <= bank) { traced.assign(std::size_t{bank} + 1, 0); }
+                traced[bank] = 1;
+                std::fprintf(stderr, "[arena-trace] bank=%u expert=%u refused=%s\n", bank, expert,
+                             why);
+                std::fflush(stderr);
+            }
+            return static_cast<const std::byte*>(nullptr);
+        };
         if (!managed_even_in_place() && bank < direct_.size() && direct_[bank]) {
-            return nullptr;
+            return refuse("in-place bank");
         }
         const auto& s = state_[bank];
-        if (expert >= s.slot_of.size()) { return nullptr; }
+        if (expert >= s.slot_of.size()) { return refuse("expert outside slot table"); }
         const auto slot = s.slot_of[expert];
-        if (slot == kNone) { return nullptr; }
-        if (arena_ == nullptr) { return nullptr; }
+        if (slot == kNone) { return refuse("no slot"); }
+        if (arena_ == nullptr) { return refuse("no arena"); }
         // A preallocated block exists before the tier's first use, but nothing has been written
         // through `arena()` yet, so the uploader must see exactly what it saw when the arena did not
         // exist: nothing. Without this the first layer reads slots the fill path has not committed.
-        if (arena_device_pending_ != nullptr) { return nullptr; }
-        if (bank >= files_.size()) { return nullptr; }
+        if (arena_device_pending_ != nullptr) { return refuse("device alias pending"); }
+        if (bank >= files_.size()) { return refuse("bank outside files"); }
         const auto& bank_files = files_[bank];
-        if (expert >= bank_files.experts.size()) { return nullptr; }
+        if (expert >= bank_files.experts.size()) { return refuse("expert outside bank files"); }
         const auto image = bank_files.experts[expert].image_bytes;
         // The slot is priced at its own bank's width: a narrow bank's expert must not be refused
         // for not filling the widest bank's slot, and must not be read past its own stride either.
-        if (image == 0 || image > slot_stride_[slot]) { return nullptr; }
+        if (image == 0 || image > slot_stride_[slot]) { return refuse("image exceeds slot stride"); }
         bytes = image;
         // Handing out the pointer is when the copy can start: from here until uploads_settled() this
         // slot must not be evicted.

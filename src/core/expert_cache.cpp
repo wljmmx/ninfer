@@ -462,6 +462,21 @@ std::vector<std::uint64_t> bank_generation;
     std::uint64_t stat_arena_probes  = 0;
     std::uint64_t stat_file_experts  = 0;
     double stat_read_us              = 0.0;
+    // Ledger 110 (item B): the data-path invariant, counted at the one place bytes enter VRAM.
+    //   stat_ram_bytes  - copied out of a RAM-resident copy (the host tier's arena, or the read-ahead
+    //                     ring that was filled from it). This is the SSD -> RAM -> VRAM leg B describes.
+    //   stat_ssd_bytes  - copied out of an on-demand artifact read: a span memcpy off the mapping, a
+    //                     buffered read_entry, or a cover read. Any non-zero value here is a violation
+    //                     of B on the upload critical path.
+    //   stat_ondemand   - how many uploads took their bytes that way (an upload, not a byte count).
+    // The turn_* copies are the same three as the last upload turn, which is what "per turn" means.
+    std::uint64_t stat_ram_bytes   = 0;
+    std::uint64_t stat_ssd_bytes   = 0;
+    std::uint64_t stat_ondemand    = 0;
+    std::uint64_t turn_ram_bytes   = 0;
+    std::uint64_t turn_ssd_bytes   = 0;
+    std::uint64_t turn_ondemand    = 0;
+    std::uint64_t turn_uploads     = 0;
     // Counted at the one place every upload passes through, so the figure cannot disagree with the
     // batch it describes the way the per-branch counters did.
     std::uint64_t stat_push = 0;
@@ -1884,6 +1899,10 @@ std::vector<std::uint64_t> bank_generation;
                         entry.last_use = ++epoch;
                         ++uploads;
                         ++stat_arena;
+                        // Ledger 110: the RAM leg. The source is the tier's own committed slot, so the
+                        // SSD -> RAM -> VRAM order holds and no artifact read is on this path.
+                        turn_ram_bytes += banks[key.bank].payload_bytes;
+                        ++turn_uploads;
                         return;
                     }
                     // V10-12: every plain async copy in this file names its direction; the batch
@@ -1896,6 +1915,8 @@ std::vector<std::uint64_t> bank_generation;
                     if (status != cudaSuccess) {
                         throw std::runtime_error(cudaGetErrorString(status));
                     }
+                    turn_ram_bytes += banks[key.bank].payload_bytes;
+                    ++turn_uploads;
                     if (settle) { (void)cudaStreamSynchronize(stream); }
                 }
             }
@@ -1904,6 +1925,12 @@ std::vector<std::uint64_t> bank_generation;
             std::vector<ExpertBlobSpan> direct;
             if (file_reader->spans(*file, direct) && !direct.empty()) {
                 ++stat_direct;
+                // Ledger 110: this branch memcpys out of the artifact's own mapping - a page-cache
+                // read issued on the upload's critical path, which is the (ii) source B forbids. It is
+                // counted here rather than changed: the fix is the next item's async SSD -> RAM leg.
+                turn_ssd_bytes += banks[key.bank].payload_bytes;
+                ++turn_ondemand;
+                ++turn_uploads;
                 // port (sm_89): a span names page-cache bytes in the artifact's file mapping, which
                 // is not pinned memory. DMA-ing straight out of a file section is what raised
                 // cudaErrorAlreadyMapped asynchronously on WDDM - the status only surfaced at the
@@ -1982,6 +2009,11 @@ std::vector<std::uint64_t> bank_generation;
                         entry.last_use = ++epoch;
                         ++uploads;
                         ++stat_coalesced;
+                        // Ledger 110: the cover is one read of the artifact into pinned memory, made
+                        // inside this turn - an on-demand artifact read by definition.
+                        turn_ssd_bytes += banks[key.bank].payload_bytes;
+                        ++turn_ondemand;
+                        ++turn_uploads;
                         return;
                     }
                 }
@@ -2000,7 +2032,16 @@ std::vector<std::uint64_t> bank_generation;
                     if (!join_prefetch(key, host_base, static_cast<std::size_t>(file->image_bytes))) {
                         file_reader->read_entry(
                             *file, {host_base, static_cast<std::size_t>(file->image_bytes)});
+                        // Ledger 110: a buffered read of the artifact, issued here and waited on before
+                        // the copy leaves - the (ii) source B forbids. A join_prefetch hit above is
+                        // NOT this: that read was issued by the read-ahead ring before this turn, so
+                        // its bytes were already in RAM when the copy was collected.
+                        turn_ssd_bytes += banks[key.bank].payload_bytes;
+                        ++turn_ondemand;
+                    } else {
+                        turn_ram_bytes += banks[key.bank].payload_bytes;
                     }
+                    ++turn_uploads;
                     stat_read_us += std::chrono::duration<double, std::micro>(
                                         std::chrono::steady_clock::now() - read_begin)
                                         .count();
@@ -2241,6 +2282,12 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
     std::size_t staged = 0;
     auto& batch = impl_->upload_ops;
     batch.clear();
+    // Ledger 110: the invariant's counters are per turn - one upload turn is one slab of copies - so
+    // they start clean here and are folded into the cumulative totals at the end of the pick block.
+    impl_->turn_ram_bytes = 0;
+    impl_->turn_ssd_bytes = 0;
+    impl_->turn_ondemand  = 0;
+    impl_->turn_uploads   = 0;
     // port (sm_89): the slab this turn owns. `upload_turns` turns back used the same one, so its
     // copies have long landed and the wait below is a no-op - which is the point: the wait is still
     // taken, so the slab's lifetime stays one rule instead of a condition. The event it waits on is
@@ -2374,6 +2421,26 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
         }
         seg_merge = std::chrono::steady_clock::now();
         ninfer::core::expert_stage_stats().upload_bytes += turn_bytes;
+        // Ledger 110 (item B): what this turn's bytes were made of. The invariant is "SSD -> RAM ->
+        // VRAM": with the weights resident, every upload must be a RAM read, so `ssd` is 0 and
+        // `ondemand` is 0. A non-zero value is printed whether or not the switch is on - a violated
+        // invariant is not something a run should have to ask about.
+        impl_->stat_ram_bytes += impl_->turn_ram_bytes;
+        impl_->stat_ssd_bytes += impl_->turn_ssd_bytes;
+        impl_->stat_ondemand += impl_->turn_ondemand;
+        if (std::getenv("NINFER_UPLOAD_SRC") != nullptr || impl_->turn_ssd_bytes != 0) {
+            std::fprintf(stderr,
+                         "[upload-src] turn ram=%.3fMB ssd=%.3fMB uploads=%llu ondemand=%llu | "
+                         "cum ram=%.3fMB ssd=%.3fMB ondemand=%llu\n",
+                         static_cast<double>(impl_->turn_ram_bytes) / (1024.0 * 1024.0),
+                         static_cast<double>(impl_->turn_ssd_bytes) / (1024.0 * 1024.0),
+                         static_cast<unsigned long long>(impl_->turn_uploads),
+                         static_cast<unsigned long long>(impl_->turn_ondemand),
+                         static_cast<double>(impl_->stat_ram_bytes) / (1024.0 * 1024.0),
+                         static_cast<double>(impl_->stat_ssd_bytes) / (1024.0 * 1024.0),
+                         static_cast<unsigned long long>(impl_->stat_ondemand));
+            std::fflush(stderr);
+        }
     }
     const auto collect_begin = std::chrono::steady_clock::now();
     if (staged == 0) { return {0, true}; }
@@ -2756,6 +2823,11 @@ ExpertCache::UploadSourceStats ExpertCache::upload_sources() const {
     stats.arena_probes  = impl_->stat_arena_probes;
     stats.file_experts  = impl_->stat_file_experts;
     stats.read_us       = impl_->stat_read_us;
+    // Ledger 110: the invariant's side of the same call. Cumulative, so a caller can difference two
+    // reads into "what the last layer moved and from where".
+    stats.ram_bytes = impl_->stat_ram_bytes;
+    stats.ssd_bytes = impl_->stat_ssd_bytes;
+    stats.ondemand  = impl_->stat_ondemand;
     return stats;
 }
 
