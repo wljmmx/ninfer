@@ -41,4 +41,117 @@ inline std::uint64_t host_arena_ask(std::uint64_t                        asked,
     return std::min(asked, *budget);
 }
 
+// ---------------------------------------------------------------------------------------------------
+// The host expert tier's two allocation modes, and the rule that picks one.
+//
+// port (sm_89), 2026-11-29: this is a decision, not a preference. The pinned arena and the pageable
+// arena answer two different questions, and which question this box is asking is arithmetic:
+//
+//   pinned    a locked, Device-mapped block: the tier is a WARM CACHE of what fits, and everything
+//             else streams in from the artifact on every miss. Correct only when the payload does
+//             not fit in RAM, because then some tier must lose and a locked one loses predictably.
+//   pageable  ordinary committed RAM: the tier is RESIDENCY of the whole complement. No Device
+//             alias, so every Device route is an upload through the pinned staging ring - which is
+//             the cost this mode accepts in exchange for never missing.
+//
+// The reference point is the same machine running Strata on the same artifact: 39.97 GiB of expert
+// weights held as pageable RAM plus a 14.70 GiB VRAM cache gives a 92.7-95.0% decode hit rate and
+// 86.2-95.5 tok/s without any drafter (ledger 95). A tier that cannot hold the payload cannot reach
+// that: it can only shrink the miss, and a miss is PCIe bytes.
+//
+// The rule below is the arithmetic that decides it. Its two numbers are measured, not chosen: the
+// reserve is the same max(8 GiB, free/8) `host_expert_arena_bytes` already applies before it hands a
+// pinned block to the allocator, and the payload is the slot-padded complement the tier would have to
+// hold. `NINFER_EXPERT_HOST_MODE` names the mode outright, which is what makes a recorded arm
+// reproducible; `auto` (the default) runs this rule.
+enum class HostTierMode { pinned, pageable };
+
+struct HostTierFacts {
+    std::uint64_t payload_bytes      = 0; // slot-padded experts the tier would keep
+    std::uint64_t free_bytes         = 0; // free host RAM now; 0 = could not be measured
+    std::uint64_t device_pool_bytes  = 0; // the VRAM expert pool (reported beside the decision)
+};
+
+struct HostTierChoice {
+    HostTierMode mode     = HostTierMode::pinned;
+    const char*  reason   = "";
+    // The bytes the chosen mode should try to hold. For `pageable` this is the whole payload (the
+    // block is reserved and committed per slot, so an over-large reservation costs address space and
+    // nothing else); for `pinned` it is the payload clipped to what the RAM share allows, which is
+    // what `host_expert_arena_bytes` has always done.
+    std::uint64_t want_bytes = 0;
+};
+
+// The reserve kept out of RAM before either mode takes its share: max(8 GiB, free/8). One function so
+// the pinned ask and the pageable admission cannot disagree about how much of the box is spoken for.
+inline std::uint64_t host_tier_reserve_bytes(std::uint64_t free_bytes) {
+    constexpr std::uint64_t kFloor = 8ull << 30;
+    return std::max(kFloor, free_bytes / 8);
+}
+
+// `override_name` is the value of NINFER_EXPERT_HOST_MODE: "pinned", "pageable", anything else (or
+// null) means auto. Case-insensitive on the two names, because an environment variable is typed by
+// hand far more often than it is generated.
+inline HostTierChoice choose_host_tier_mode(const HostTierFacts& facts, const char* override_name) {
+    HostTierChoice choice;
+    choice.want_bytes = facts.payload_bytes;
+    const auto same = [](const char* a, const char* b) {
+        if (a == nullptr || b == nullptr) { return false; }
+        for (; *a != '\0' && *b != '\0'; ++a, ++b) {
+            char ca = *a, cb = *b;
+            if (ca >= 'A' && ca <= 'Z') { ca = static_cast<char>(ca - 'A' + 'a'); }
+            if (cb >= 'A' && cb <= 'Z') { cb = static_cast<char>(cb - 'A' + 'a'); }
+            if (ca != cb) { return false; }
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    if (same(override_name, "pinned")) {
+        choice.mode   = HostTierMode::pinned;
+        choice.reason = "NINFER_EXPERT_HOST_MODE=pinned";
+        return choice;
+    }
+    if (same(override_name, "pageable")) {
+        // Named outright: the caller takes the consequence of over-committing, exactly as an explicit
+        // pinned size is asked for as named.
+        choice.mode   = HostTierMode::pageable;
+        choice.reason = "NINFER_EXPERT_HOST_MODE=pageable";
+        return choice;
+    }
+    if (facts.free_bytes == 0) {
+        // An unmeasurable box is not an empty one. Pinned is the mode whose size is discovered at
+        // allocation time against the commit budget, so it is the one that can still start.
+        choice.mode   = HostTierMode::pinned;
+        choice.reason = "RAM could not be measured: pinned cache (size discovered at allocation)";
+        return choice;
+    }
+    const std::uint64_t reserve = host_tier_reserve_bytes(facts.free_bytes);
+    const std::uint64_t usable  = facts.free_bytes > reserve ? facts.free_bytes - reserve : 0;
+    // MEASURED (ledger 96, this box: RTX 4090 / 63.7 GiB / IQ3_XXS, three arms, same golden 24
+    // tokens all MATCH):
+    //
+    //   host tier            prefill        decode
+    //   pinned   9000 slots  13.1 / 13.2    18.0 / 18.2
+    //   pageable 9000 slots   6.0 /  6.0    18.6 / 18.8
+    //   pageable 22571 slots  6.0 /  6.0    18.2 / 18.7   (the whole complement resident)
+    //
+    // Two conclusions, and they point the same way:
+    //   1. the Device alias a mapped block carries is load-bearing for PREFILL - without it every
+    //      host-share route becomes an upload, and prefill halves (13.2 -> 6.0);
+    //   2. holding the entire complement in pageable RAM moves decode by nothing (18.6 at 9000
+    //      slots, 18.2-18.7 at 22571), so the decode cost was never host-tier misses. Residency is
+    //      not the lever for decode on this artifact; the Device pool's own uploads are.
+    //
+    // So `auto` is pinned, and it is an arithmetic decision rather than a preference: the mode that
+    // is worth 2x on prefill wins over one that is worth 3% on decode. Pageable stays a first-class
+    // mode for two reasons that this rule cannot overrule: an arm that wants to measure it, and a
+    // machine whose mapped allocation is refused - where a pageable block is the difference between
+    // running at 6.0 prefill and not running at all.
+    choice.mode   = HostTierMode::pinned;
+    choice.reason = facts.payload_bytes <= usable
+                        ? "auto: payload fits, but the mapped alias is worth 2x prefill (ledger 96)"
+                        : "auto: payload exceeds RAM; the mapped alias is still worth 2x prefill (ledger 96)";
+    choice.want_bytes = usable;
+    return choice;
+}
+
 } // namespace ninfer::runtime

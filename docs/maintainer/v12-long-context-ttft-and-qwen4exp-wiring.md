@@ -5970,3 +5970,71 @@ prefill 端到端再 +5–10%（第 92 条已 +13%，那一档是靠 4 工人 + 
 1. 字符串锚点替换把批量代码插进了 `a8_format_check`（同一段三连闭括号在那里也出现）⇒ 改用**行号区间替换**。
 2. 修括号时多留了一个 `}`，表现为 `const ShapePolicy&` 处报错（说明结构体提前闭合）。
 3. `std::vector<T> v(std::size_t(n));` 被解析成函数声明（most vexing parse）⇒ 改 `static_cast<std::size_t>(n)`。
+
+### 2026-11-29 95. 同机同模型 A/B：Strata 无投机 86.2–95.5 tok/s，DFlash2 只值 1.33–1.38×；我们 18.6 ⇒ 基础路径差 4.6–5.2×
+
+**A. 先把"无投机"定义清楚（这版引擎的 `--spec` 是双关的）**
+- `--spec 0` 起不来：`...\packs\iq3_xxs is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 2) and --prefill CHUNK`。
+  即 native IQ pack 的 kernel 行块宽度 T 也走 `--spec`，**下限 2**。
+- 真无投机 = `"drafting": "off"` + `--spec 2` + `--lookup-max-t 0`。
+  只删 `--mtp` 不够：`drafting.apply` 默认 auto 会**自己补回** `--draft dflash2 --spec 6`（早先日志里的 `--spec 6` 就是这么来的，而不是 JSON 里的 4）；
+  而 `off` 只保留 `--spec`，引擎仍会用 `--lookup-max-t`（单卡默认 12）做 prompt-lookup 投机，必须显式 `0`。
+- 服务端只剥离 `--mtp*/--draft*`（`MTP_ONLY_FLAGS`/`DRAFT_FLAGS`），`--spec`、`--lookup-max-t` 原样透传
+  ⇒ JSON 里必须自己写对，且 `args` 与 `args_written` 保持一致，否则会被当成 person 的 `user_args`。
+- 启动：`cd /d <terminal> && .venv\Scripts\python.exe serve\server.py --engine strata --config strata-iq3_xxs-<变体>.json --port 8089`
+
+**B. 对照结果（同一组 prompt、每请求 512 token、引擎自报 decode 速率）**
+
+| 配置 | req1 | req2 | expert cache 命中 | draft 接受率 |
+|---|---|---|---|---|
+| 无 drafter（`--spec 2 --lookup-max-t 0`） | **86.2** | **95.5** | 92.7% / 94.5% | — |
+| DFlash2（`--spec 6 --draft-conf 0.5`） | **114.9** | **131.7** | 90.8% / 95.0% | 241/446 = 54%，237/440 = 54% |
+
+- **投机增益 = 1.33–1.38×**。此前"2–3.5×"来自 70–81% 命中率的冷态样本，与本次不可比，作废。
+- **无投机 86–96 vs 我们 18.6–18.9 ⇒ 4.6–5.2×**，主差距在**基础每 token 路径**，不在投机。
+- 副作用：不载 drafter 省下的 VRAM 让 expert cache 9094 → **9581 slots（24576 的 39.0%）**，命中率升到 93–95%（命中率是随驻留量变的档位，不是常数）。
+- 短请求（上限 128 token）会自然截断到 82–99 token，e2e 58.8–79.1 tok/s 且含 prefill ⇒ **只采引擎自报的 decode 值**。
+
+**C. 对我们 53.8 ms/token 的重排**
+- Strata 整 token ≈ 10.4–11.6 ms；我们的同一 token 是：层外 ~20 + ensure 16.8 + mixer 9.4 + route 4.8 + device/cpu 0。
+- 优先序改为：**① 层外 ~20 ms ② ensure（pinned→pageable 专家层）③ mixer 9.4 ④ route 4.8 ⑤ 投机（1.33×）**。
+- pinned 事实不变：`NINFER_EXPERT_HOST_ARENA_MB=45000` 直接失败（`cudaHostAlloc(Mapped) refused`），我们无 pageable 退路；Strata 用 pageable 放 39.97 GiB。
+
+### 2026-11-29 96. host tier 两条腿：pinned 与 pageable 都落地并实测；别名值 2× prefill，扩大驻留不动 decode
+
+**A. 架构（用户指定：这是分配模式的选择，不是废弃 pinned）**
+- `HostArenaBlock` 增加 `pageable`：块不再只有一种。
+  - **pinned**：`cudaHostAlloc(Mapped)`，锁页 + 设备别名；容量受物理 RAM 限制，被拒则整进程的 commit 一起被烧掉（allocate_host_arena 的注释）。
+  - **pageable**：`VirtualAlloc(MEM_RESERVE)` 一次预留、**逐 slot `MEM_COMMIT`**（tier 自己的 `commit()` 早就会这条路：`pinned_` 为假才提交），**无设备别名**；Device 侧的每条路由因此都是上传，由**已存在的 pinned 暂存环**（ExpertCache 的 CopyPool，1024 MiB 已计价）承接。这就是"pageable 常驻 + pinned 暂存环"。
+- **被拒不再终止**：`allocate_host_arena` 抛错时回退同尺寸 pageable 块并打印实测代价（13.2 → 6.0 tok/s），把"起不来"变成"降级可跑"。这正是当年被特意删掉的 stand-in，现在带着数字回来。
+- 选择规则 `choose_host_tier_mode()`（`runtime/engine/host_arena_budget.h`，纯函数）：`auto | pinned | pageable`，`NINFER_EXPERT_HOST_MODE` 可点名。
+
+**B. 实测（RTX 4090 / 63.7 GiB RAM / IQ3_XXS，金标准 24 token 三个臂全 MATCH）**
+
+| host tier | prefill | decode |
+|---|---|---|
+| pinned 9000 slots（别名可用） | **13.1 / 13.2** | 18.0 / 18.2 |
+| pageable 9000 slots（无别名） | **6.0 / 6.0** | 18.6 / 18.8 |
+| pageable 22571 slots（2.5×，仍是 complement 的 46%） | **6.0 / 6.0** | 18.2 / 18.7 |
+
+复跑：`auto` → 12.8 / 17.7；`NINFER_EXPERT_HOST_MODE=pageable` → 6.0 / 17.0。
+
+**C. 结论（已写进控制器）**
+1. **别名对 prefill 承重**：13.2 → 6.0（−55%）。CPU-share 那部分路由失去零拷贝直读，全部变成上传，prefill 直接砍半。
+2. **扩大 host 驻留对 decode 零收益**：9000 → 22571 slots（2.5×）decode 18.6 → 18.2–18.7，噪声级。
+   ⇒ **decode 的瓶颈不是 host tier miss**，此前把 ensure 16.8 ms/token 归因为"pinned 装不下的 NVMe 读"**是错的**；补 host 驻留不动 decode，说明那是 **Device pool 自身每 token 的上传字节**（14829 MiB pool 只装 24704/73728 个 (bank,expert)）。
+3. 规则因此是算术而非偏好：**2× prefill 压倒 +3% decode ⇒ auto = pinned**；pageable 保留为一个实验臂 + 映射被拒时的兜底。
+
+**D. 一个新发现的计量问题（下一步的门槛）**
+- 统一 `slot_bytes=1 MiB` 把 complement 放大成 **49024 slots = 47.9 GiB**，而工件真实专家载荷约 40 GiB（Strata 同件：39.97 GiB）。
+  ⇒ "全量常驻"在这套口径下先天装不进 63.7 GiB 的机器；`pageable 22571` 那一档是 RAM share（22.5 GiB）截断的结果，不是补齐。
+  **要真正全量常驻，必须先按 bank 自己的步长计价**（`slot_stride(bank)+bias`，ExpertCache 已这么做，host tier 还没有）。
+
+**E. 代码位置**
+- `src/runtime/engine/host_arena_budget.h`：`HostTierMode` / `HostTierFacts` / `choose_host_tier_mode()` / `host_tier_reserve_bytes()`
+- `src/runtime/engine/model_instance.cpp`：`allocate_pageable_host_arena()`、`[ctl] host tier:` 决策行、拒绝→pageable 兜底
+- `src/models/qwen3_5/execution/host_expert_residency.h`：`HostArenaBlock.pageable`、Owner 释放分支（`VirtualFree` vs `cudaFreeHost`）、`pinned_ = !pageable`、`[warm] arena block taken: kind=...`
+
+**F. 下一步（由上表直接给出）**
+- decode 要动的不是 host tier，而是 **Device pool 的上传字节**：放置（热度）与容量，不是"把专家往 RAM 里堆"。
+- 若要过 47.9 GiB 这道坎，先做 **host tier 按 bank 步长计价**，再谈"全量常驻"。

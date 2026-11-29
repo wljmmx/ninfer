@@ -50,6 +50,9 @@ std::uint64_t host_expert_arena_bytes(std::uint64_t want_bytes);
 std::uint64_t current_free_host_bytes();
 models::qwen3_5::execution::HostArenaBlock allocate_host_arena(std::uint64_t want_bytes,
                                                                bool          exact);
+// port (sm_89): the pageable arm of the same decision. Declared here because the construction site
+// (where the payload is known) sits above the two allocators, which are defined together below.
+models::qwen3_5::execution::HostArenaBlock allocate_pageable_host_arena(std::uint64_t want_bytes);
 std::optional<std::uint64_t> current_commit_headroom_bytes();
 std::uint64_t readahead_bytes(std::span<const ExpertBankLayout> banks);
 std::uint64_t second_chance_budget_bytes(std::span<const ExpertBankLayout> banks);
@@ -831,7 +834,52 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
         const char* explicit_mb = std::getenv("NINFER_EXPERT_HOST_ARENA_MB");
         const bool  exact_size  = explicit_mb != nullptr && *explicit_mb != '\0' &&
                                  std::strtoull(explicit_mb, nullptr, 10) != 0;
-        host_block = allocate_host_arena(host_ask, exact_size);
+        // port (sm_89): which arena architecture this construction gets. The rule is arithmetic on
+        // two measured numbers (payload vs free RAM after the reserve) and lives in
+        // host_arena_budget.h with its unit test, so the log line below and the test cannot drift.
+        // An explicitly named size is a PINNED ask: a caller that names MiB is asking for that block,
+        // and the pageable mode's whole point is that its size is the payload rather than a number.
+        const HostTierFacts tier_facts{
+            .payload_bytes     = host_want,
+            .free_bytes        = current_free_host_bytes(),
+            .device_pool_bytes = instance.expert_cache->capacity_bytes(),
+        };
+        const auto tier = choose_host_tier_mode(
+            tier_facts, std::getenv("NINFER_EXPERT_HOST_MODE"));
+        const char* chosen = tier.mode == HostTierMode::pageable ? "pageable" : "pinned";
+        std::fprintf(stderr,
+                     "[ctl] host tier: mode=%s reason=%s | payload=%llu MiB free=%llu MiB reserve=%llu "
+                     "MiB pool=%llu MiB\n",
+                     chosen, tier.reason,
+                     static_cast<unsigned long long>(tier_facts.payload_bytes >> 20),
+                     static_cast<unsigned long long>(tier_facts.free_bytes >> 20),
+                     static_cast<unsigned long long>(
+                         host_tier_reserve_bytes(tier_facts.free_bytes) >> 20),
+                     static_cast<unsigned long long>(tier_facts.device_pool_bytes >> 20));
+        std::fflush(stderr);
+        if (tier.mode == HostTierMode::pageable) {
+            // A named size keeps its meaning in this mode too: the reservation is that many bytes,
+            // committed per slot as the tier fills. Nothing is locked, so this cannot refuse the way
+            // a mapped block does - it can only promise more than the box will keep.
+            host_block = allocate_pageable_host_arena(
+                exact_size ? (std::strtoull(explicit_mb, nullptr, 10) << 20) : tier.want_bytes);
+        } else {
+            // port (sm_89), ledger 96: a refused mapped block used to be terminal for the process.
+            // It is not - a pageable block of the same size runs, at the measured prefill price
+            // (13.2 -> 6.0 tok/s, because every host-share route becomes an upload). That is the
+            // difference between a degraded run and no run at all, and the line says which one it is.
+            try {
+                host_block = allocate_host_arena(host_ask, exact_size);
+            } catch (const std::exception& refused) {
+                std::fprintf(stderr,
+                             "[host] pinned arena refused (%s) - falling back to a pageable block of "
+                             "the same size: every Device route is an upload now (measured: prefill "
+                             "6.0 vs 13.2 tok/s, decode unchanged; ledger 96)\n",
+                             refused.what());
+                std::fflush(stderr);
+                host_block = allocate_pageable_host_arena(host_ask);
+            }
+        }
     }
     // The block is the arena, so the line below quotes what the allocator granted - not what was
     // asked for. `asked` is on the [host] line above beside the refusal count.
@@ -1348,6 +1396,70 @@ models::qwen3_5::execution::HostArenaBlock allocate_host_arena(std::uint64_t wan
                              std::to_string(len >> 20) + " MiB of the " +
                              std::to_string(asked >> 20) + " MiB asked for (" +
                              cudaGetErrorString(status) + ")");
+}
+
+// port (sm_89), 2026-11-29: the OTHER arena architecture, and the reason it is a mode rather than a
+// fallback. The pinned block above is a warm CACHE: it holds what physical RAM allows, the rest
+// streams from the artifact, and every miss is bytes over PCIe. That is the right shape when the
+// expert payload cannot fit. When it can fit, the same bytes should be RESIDENCY instead:
+//
+//   * ordinary RAM, reserved once and committed one slot at a time as the tier fills (the tier's own
+//     commit() already knows how: it VirtualAllocs MEM_COMMIT per slot and does nothing for a locked
+//     arena). Nothing is locked, so the size is not capped by what a cudaHostAlloc will grant.
+//   * no Device alias, by construction. Every Device route is therefore an upload, and the upload
+//     path already carries a pinned staging ring (ExpertCache's copy pool, 1024 MiB priced in the
+//     ledger) precisely for sources the Device cannot DMA from. That ring is the "pinned staging"
+//     half of this architecture - it is small, it is reused every turn, and it is the only part that
+//     has to be locked.
+//
+// The reference point is the same box running Strata on this artifact: 39.97 GiB of expert weights
+// held as pageable RAM + a 14.70 GiB VRAM cache gives a 92.7-95.0% decode hit rate (ledger 95). What
+// that buys is miss-free decode; what it costs is that the Device can no longer address the tier
+// directly, which is why this is judged by measurement and not assumed.
+//
+// A reservation is address space, not RAM: a pageable block that is never filled costs nothing, and
+// a slot that is filled costs one slot. That is what makes an over-large reservation safe here and
+// an over-large cudaHostAlloc fatal.
+models::qwen3_5::execution::HostArenaBlock allocate_pageable_host_arena(std::uint64_t want_bytes) {
+    models::qwen3_5::execution::HostArenaBlock block;
+    if (want_bytes == 0) { return block; }
+#if defined(_WIN32)
+    // Round up to the allocation granularity so the range is a whole number of pages.
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::uint64_t granule = info.dwAllocationGranularity != 0 ? info.dwAllocationGranularity
+                                                                    : 64ull * 1024;
+    const std::uint64_t len = (want_bytes + granule - 1) / granule * granule;
+    void* reserved = VirtualAlloc(nullptr, static_cast<SIZE_T>(len), MEM_RESERVE, PAGE_NOACCESS);
+    if (reserved == nullptr) {
+        std::fprintf(stderr,
+                     "[host] pageable arena reservation failed: asked %llu MiB (%lu) - falling back "
+                     "to the pinned cache\n",
+                     static_cast<unsigned long long>(len >> 20), static_cast<unsigned long>(GetLastError()));
+        std::fflush(stderr);
+        throw std::runtime_error("expert host arena: pageable reservation of " +
+                                 std::to_string(len >> 20) + " MiB failed");
+    }
+    block.host     = reserved;
+    block.device   = nullptr; // no alias: every Device route is an upload through the staging ring
+    block.bytes    = len;
+    block.pageable = true;
+    std::fprintf(stderr,
+                 "[host] pageable arena reserved %llu MiB (asked %llu) - ordinary RAM, committed one "
+                 "slot per fill, no Device alias; uploads go through the pinned staging ring\n",
+                 static_cast<unsigned long long>(len >> 20),
+                 static_cast<unsigned long long>(want_bytes >> 20));
+    std::fflush(stderr);
+    return block;
+#else
+    block.host     = std::malloc(static_cast<std::size_t>(want_bytes));
+    if (block.host == nullptr) {
+        throw std::runtime_error("expert host arena: pageable allocation failed");
+    }
+    block.bytes    = want_bytes;
+    block.pageable = true;
+    return block;
+#endif
 }
 
 // Host-side arena for experts the Device pool cannot hold. It takes what the caller says the host

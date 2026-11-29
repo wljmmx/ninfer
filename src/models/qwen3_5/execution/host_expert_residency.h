@@ -68,6 +68,24 @@ struct HostArenaBlock {
     void*         host   = nullptr;
     void*         device = nullptr; // Device-visible alias of `host`, null when the alias was refused
     std::uint64_t bytes  = 0;
+    // port (sm_89): which half of the arena architecture this block is. Both are legitimate, and
+    // which one is right is a machine question, not a preference:
+    //
+    //   pinned    a cudaHostAlloc(Mapped) block. The whole complement it holds is locked, so the
+    //             Device can DMA straight out of it and (freeze mode) address it directly. Its size
+    //             is capped by PHYSICAL RAM: a mapped request above what is free is refused, and a
+    //             refusal costs the process its commit (allocate_host_arena's note). This is the tier
+    //             a box whose expert payload does NOT fit in RAM has to use - it is a warm cache.
+    //   pageable  a VirtualAlloc(MEM_RESERVE) range committed one slot at a time on first fill. It
+    //             is ordinary system RAM, so the tier can hold the WHOLE complement when RAM can;
+    //             nothing is locked, and the Device reaches it only through the upload path's pinned
+    //             staging ring (ExpertCache's copy pool), never by DMA. This is the tier a box whose
+    //             payload DOES fit uses - it is residency, not a cache.
+    //
+    // `pageable` is the only thing that distinguishes them downstream: a pageable block publishes no
+    // Device alias (block.device stays null), which is exactly what the split path already keys on to
+    // send every host route through an upload.
+    bool pageable = false;
 };
 
 // Ownership of that block. A block is a pinned (and mapped) cudaHostAlloc, so its bytes stay
@@ -91,6 +109,22 @@ struct HostArenaOwner {
 
     ~HostArenaOwner() {
         if (block.host == nullptr) { return; }
+        if (block.pageable) {
+            // A pageable block was reserved, not locked, so there is nothing to unpin: releasing the
+            // reservation is the whole release. Done with the same discipline as the pinned branch -
+            // report the failure rather than swallow it, because a leaked reservation here is what
+            // makes a second Engine price its tiers against a machine that is not there.
+#if defined(_WIN32)
+            if (VirtualFree(block.host, 0, MEM_RELEASE) == 0) {
+                std::fprintf(stderr, "[warm] pageable arena release failed for %p\n", block.host);
+                std::fflush(stderr);
+            }
+#else
+            std::free(block.host);
+#endif
+            block = {};
+            return;
+        }
         // The return value of this call, not cudaGetLastError(): a stale error left by an earlier
         // allocation must not be reported as this release failing.
         const cudaError_t status = cudaFreeHost(block.host);
@@ -191,12 +225,18 @@ public:
         if (block.bytes != 0) {
             arena_                = static_cast<std::byte*>(block.host);
             arena_device_pending_ = static_cast<std::byte*>(block.device);
-            pinned_               = true;
+            // A pageable block is not locked, so it is not "pinned": commit() has to VirtualAlloc
+            // each slot on first fill, and no Device alias is ever published (block.device is null by
+            // construction, and the pending pointer therefore stays null too).
+            pinned_               = !block.pageable;
             std::fprintf(stderr,
-                         "[warm] arena block taken: bytes=%llu slots=%u routed=%u "
+                         "[warm] arena block taken: kind=%s bytes=%llu slots=%u routed=%u "
                          "device_alias=%s (published on first use)\n",
+                         block.pageable ? "pageable" : "pinned",
                          static_cast<unsigned long long>(arena_bytes_), slot_capacity_,
-                         routed_capacity_, block.device != nullptr ? "pending" : "absent");
+                         routed_capacity_,
+                         !block.pageable ? (block.device != nullptr ? "pending" : "absent")
+                                         : "none-by-design");
             std::fflush(stderr);
         }
         used_dynamic_ = 0;
