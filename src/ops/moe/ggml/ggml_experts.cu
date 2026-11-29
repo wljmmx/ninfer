@@ -22,6 +22,7 @@
 #include "core/device.h"
 #include "ops/common/host/kernel_census.h"
 #include "core/ggml_types.h"
+#include "ops/common/cuda/mma.cuh"
 #include "ops/linear/ggml/ggml_gemv.cuh"
 
 #include "ops/moe/kernels/cuda/groupwise_int/launch.h"
@@ -682,6 +683,319 @@ __global__ void routed_swiglu_down_reduce_kernel(const float* contrib, int hidde
     }
 }
 
+// --- the down pass on int8 tensor cores (ledger 107) -------------------------------------------
+//
+// The scalar pass above stopped at 42.9 ms/layer at 3493 columns because its dot costs 7.4 lane
+// instructions per MAC (ledger 106 D: `sm__inst_executed` 560.4 M for 2.43 GMAC, `sm__throughput`
+// 26.4%, 8.7 cycles of warp latency per issued instruction) while the byte side was already done
+// (215.7 MB/layer, 5.03 GB/s of a 22.7 GB/s link). 20 ms needs 2.82 TMAC/s and the scalar dot holds
+// 1.31, so the arithmetic had to change rather than be nudged.
+//
+// What runs here is the reference's shape (strata `engine/src/prefill/moe_fused_iq.cu:849-863`,
+// `:1341-1419`): a work item is one expert's run of up to `columns` routes against a block of
+// kDownMmaRows down rows; the expert's encoded down rows are read ONCE (the 64 rows are contiguous)
+// and decoded out of shared into mma A fragments one k64 stage ahead, and every route of the run
+// multiplies against that copy; the products land per route in `contrib` with no cross-route
+// accumulation, so the reduce kernel above (slot-ordered fused multiply add) is unchanged.
+//
+// This is deliberately NOT bit-exact with the scalar pass, and the decision to accept that is
+// ledger 107's: `mma.sync m16n8k32` sums 32 products in one int32 (C preloaded with 1.5*2^23, the
+// reference's 0x4B400000, so the int32 dot converts to a float by dropping the bias - `:107-116`),
+// where the scalar pass ran 32 float fmas and rounded 32 times. The integer dot is exact; the
+// difference is the per-32-value folding order the scales are applied in.
+constexpr int kDownMmaRows    = 64;  // down rows of the slice one block covers (four m16 tiles)
+constexpr int kDownMmaRoutes  = 64;  // routes one job holds (eight n8 tiles, one per warp)
+constexpr int kDownMmaStage   = 64;  // k values staged per step: two k32 mma steps
+constexpr int kDownMmaPitch   = 80;  // shared bytes a staged row occupies: 64 codes + 16 (bank spread)
+constexpr int kDownMmaThreads = 256;
+constexpr unsigned kMmaMagic  = 0x4B400000u;  // the bits of 1.5 * 2^23
+constexpr float kMmaMagicF    = 12582912.0f;
+
+__device__ __forceinline__ float mma_bias(int c) noexcept {
+    return __int_as_float(c) - kMmaMagicF;
+}
+
+// Q2_0: 64 values to a block, 18 bytes {fp16 d; 16 bytes of 2-bit codes, four to a byte in value
+// order}. Sixteen values are one 32-bit read of codes; each code becomes `code - 1` in an int8 byte.
+// The transposition is the same one the scalar `dot32<3>` walks (`(code) - 1` per value), only done
+// four values at a time: bytes 0-3 of the word hold values 0-15 in bit pairs, so the four 2-bit
+// planes are split by shifts and re-interleaved with byte permutes. The row bytes are read out of the
+// block's shared copy, never from the bank: a host-served expert is not in any cache, and the first
+// version of this kernel read four bytes at a time straight from it (measured 1.75 GB/s, worse than
+// the scalar pass's 6.9 - ledger 107).
+__device__ __forceinline__ uint4 decode_q2_0_16(const std::uint8_t* row, int k, float& scale) noexcept {
+    const std::uint8_t* block = row + std::size_t(k >> 6) * 18u;
+    const std::uint32_t w     = load_u32(block + 2 + ((k & 63) >> 2));
+    const std::uint32_t c0    = w & 0x03030303u;
+    const std::uint32_t c1    = (w >> 2) & 0x03030303u;
+    const std::uint32_t c2    = (w >> 4) & 0x03030303u;
+    const std::uint32_t c3    = (w >> 6) & 0x03030303u;
+    uint4 v;
+    v.x = std::uint32_t(__vsubss4(int(__byte_perm(__byte_perm(c0, c1, 0x0040),
+                                                  __byte_perm(c2, c3, 0x0040), 0x5410)),
+                                  0x01010101));
+    v.y = std::uint32_t(__vsubss4(int(__byte_perm(__byte_perm(c0, c1, 0x0051),
+                                                  __byte_perm(c2, c3, 0x0051), 0x5410)),
+                                  0x01010101));
+    v.z = std::uint32_t(__vsubss4(int(__byte_perm(__byte_perm(c0, c1, 0x0062),
+                                                  __byte_perm(c2, c3, 0x0062), 0x5410)),
+                                  0x01010101));
+    v.w = std::uint32_t(__vsubss4(int(__byte_perm(__byte_perm(c0, c1, 0x0073),
+                                                  __byte_perm(c2, c3, 0x0073), 0x5410)),
+                                  0x01010101));
+    scale = half_at(block);
+    return v;
+}
+
+// Eight nibbles through the 16-entry int8 table: `lo` is the four low nibbles' values in byte order,
+// `hi` the four high ones'. Same form as the reference's `table16` (moe_fused_iq.cu:494-505).
+__device__ __forceinline__ void nib8(std::uint32_t q4, const std::uint32_t (&t)[4], std::uint32_t& lo,
+                                     std::uint32_t& hi) noexcept {
+    const std::uint32_t sel = 0x32103210u | ((q4 & 0x88888888u) >> 1);
+    std::uint32_t tmp[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const std::uint32_t sh = 16u * std::uint32_t(i);
+        const std::uint32_t l  = __byte_perm(t[0], t[1], q4 >> sh);
+        const std::uint32_t h  = __byte_perm(t[2], t[3], q4 >> sh);
+        tmp[i]                 = __byte_perm(l, h, sel >> sh);
+    }
+    lo = __byte_perm(tmp[0], tmp[1], 0x6420);
+    hi = __byte_perm(tmp[0], tmp[1], 0x7531);
+}
+
+__device__ __forceinline__ void iq4nl_table(std::uint32_t (&t)[4]) noexcept {
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        t[i >> 2] |= std::uint32_t(std::uint8_t(kIq4nlValues[i])) << (8 * (i & 3));
+    }
+}
+
+// IQ4_NL: 32 values to a block, 18 bytes {fp16 d; 16 bytes of nibbles}. Value j is the low nibble of
+// byte j and value j + 16 its high nibble, which is the layout the scalar `dot32<4>` reads. Sixteen
+// consecutive values are therefore the SAME sixteen bytes' low nibbles (first half of the block) or
+// their high nibbles (second half), so a thread writes one sixteen-byte span either way.
+__device__ __forceinline__ void decode_iq4nl_16(const std::uint8_t* row, int k,
+                                                const std::uint32_t (&t)[4], std::int8_t* dst,
+                                                float& scale) noexcept {
+    const std::uint8_t* block = row + std::size_t(k >> 5) * 18u;
+    const bool high           = (k & 31) != 0;
+    std::uint32_t word[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        std::uint32_t lo = 0, hi = 0;
+        nib8(load_u32(block + 2 + 4 * i), t, lo, hi);
+        word[i] = high ? hi : lo;
+    }
+    *reinterpret_cast<uint4*>(dst) = make_uint4(word[0], word[1], word[2], word[3]);
+    scale                          = half_at(block);
+}
+
+// The activations the down pass multiplies: the SwiGLU product quantised to int8, one scale per 32
+// values, in the same [row][k] order the mma B fragments want. The reference produces this inside the
+// gate/up epilogue (`:1341-1403`); here it is one pass over the packed route rows, because our
+// gate/up warp owns one (row, i) at a time and a 32-value group spans 32 of its iterations.
+constexpr int kHQuantItems = 32;
+
+__global__ void quantize_h_i8_kernel(const __nv_bfloat16* products, int rows, int intermediate,
+                                     std::int8_t* codes, float* scales) {
+    const int groups = intermediate / kHQuantItems;
+    const int index  = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= rows * groups) { return; }
+    const int row   = index / groups;
+    const int group = index - row * groups;
+    const __nv_bfloat16* src = products + std::size_t(row) * std::size_t(intermediate) +
+                               std::size_t(group) * kHQuantItems;
+    float amax = 0.0f;
+    float v[kHQuantItems];
+#pragma unroll
+    for (int j = 0; j < kHQuantItems; ++j) {
+        v[j]   = __bfloat162float(src[j]);
+        amax   = fmaxf(amax, fabsf(v[j]));
+    }
+    const float scale = amax > 0.0f ? amax / 127.0f : 0.0f;
+    const float inv   = amax > 0.0f ? 127.0f / amax : 0.0f;
+    std::int8_t* dst  = codes + std::size_t(row) * std::size_t(intermediate) +
+                       std::size_t(group) * kHQuantItems;
+#pragma unroll
+    for (int j = 0; j < kHQuantItems; j += 4) {
+        const std::uint32_t word =
+            std::uint32_t(std::uint8_t(std::int8_t(__float2int_rn(v[j] * inv)))) |
+            std::uint32_t(std::uint8_t(std::int8_t(__float2int_rn(v[j + 1] * inv)))) << 8 |
+            std::uint32_t(std::uint8_t(std::int8_t(__float2int_rn(v[j + 2] * inv)))) << 16 |
+            std::uint32_t(std::uint8_t(std::int8_t(__float2int_rn(v[j + 3] * inv)))) << 24;
+        *reinterpret_cast<std::uint32_t*>(dst + j) = word;
+    }
+    scales[std::size_t(row) * std::size_t(groups) + std::size_t(group)] = scale;
+}
+
+// One work item: a job (expert + run of up to `columns` packed routes) against kDownMmaRows down rows
+// of the layer's `hidden`. Warp w owns routes nb = 8 w and all four m16 row tiles, so per k32 step it
+// issues four mma with one ldsm4 of weights each and one ldsm2 of activations. The block's 64 down
+// rows are one contiguous run of the bank and are copied into shared by a single coalesced sweep;
+// each k64 stage is then decoded out of that copy by four threads a row, sixteen values each, one
+// stage ahead of the mma and reused by all eight warps - the reuse the scalar pass got from
+// `staged_rows`, here over the tensor core's larger tile.
+template <int DTYPE>
+__global__ void routed_swiglu_down_mma_kernel(
+    const std::int8_t* h_codes, const float* h_scales, int hidden, int intermediate,
+    ExpertBanks banks, const std::int32_t* expert_offsets, const std::int32_t* job_experts,
+    const std::int32_t* job_columns, const moe_cuda::groupwise_int::GroupedInfo* info, int columns,
+    int experts, ExpertSubsetKind subset_kind, const std::int32_t* mask, float* contrib, int d0,
+    int slice) {
+    const int job = blockIdx.y;
+    if (info->direct != 0 || job >= info->jobs) { return; }
+    const int expert = job_experts[job];
+    const int base   = expert_offsets[expert];
+    const int count  = expert_offsets[expert + 1] - base;
+    const int first  = base + job_columns[job];
+    const int last   = min(first + columns, base + count);
+    const bool valid = expert >= 0 && expert < experts && participates(subset_kind, mask, expert);
+    if (!valid) { return; }
+
+    const int slice_end = min(d0 + slice, hidden);
+    const int dbase     = d0 + blockIdx.x * kDownMmaRows;
+    if (dbase >= slice_end) { return; }
+    const int drows  = min(kDownMmaRows, slice_end - dbase);
+    const int routes = last - first;
+    const int chunks = min(routes, kDownMmaRoutes);
+
+    const int tid   = threadIdx.x;
+    const int lane  = tid & 31;
+    const int warp  = tid >> 5;
+    const int g     = lane >> 2;   // mma row inside a 16-row tile
+    const int c     = lane & 3;    // column pair inside an 8-route tile
+    const int nb    = 8 * warp;    // the warp's first route column
+    const int lm    = lane >> 3;   // ldmatrix address group
+    const int l8    = lane & 7;
+
+    int64_t down_row       = 0;
+    const std::uint8_t* dr = expert_base(banks.down, expert, down_row);
+    const int down_bytes   = int(down_row);
+
+    // The block's rows are CONSECUTIVE rows of the expert's down matrix, so the whole 64-row span is one
+    // contiguous run (`kDownMmaRows * down_bytes`: 11,520 B for Q2_0 at I = 640, 23,040 for IQ4_NL).
+    // It is copied into shared with a single coalesced sweep - 128 bytes a warp instruction, every
+    // sector used - and every stage is then decoded out of shared. Copying it a stage at a time
+    // straight from the bank was the first version and cost 1.75 GB/s (ledger 107).
+    extern __shared__ __align__(16) std::uint8_t down_mma_smem[];
+    const int raw_bytes = kDownMmaRows * down_bytes;
+    std::uint32_t* raww = reinterpret_cast<std::uint32_t*>(down_mma_smem);
+    std::int8_t* wstage = reinterpret_cast<std::int8_t*>(down_mma_smem + raw_bytes);
+    std::int8_t* astage = wstage + 2 * kDownMmaRows * kDownMmaPitch;
+    float* wscale       = reinterpret_cast<float*>(astage + 2 * kDownMmaRoutes * kDownMmaPitch);
+    float* ascale       = wscale + 2 * 2 * kDownMmaRows;
+    const int raw_words = raw_bytes / 4;
+    {
+        const std::uint32_t* src = reinterpret_cast<const std::uint32_t*>(
+            dr + std::size_t(dbase) * std::size_t(down_bytes));
+        for (int i = tid; i < raw_words; i += kDownMmaThreads) { raww[i] = src[i]; }
+    }
+    // Four threads a staged row, sixteen values each; the activation stage is the same split over the
+    // quantised H rows, so both use the same thread -> (row, chunk) map.
+    const int srow   = tid >> 2;
+    const int schunk = tid & 3;
+    std::uint32_t kv[4] = {0, 0, 0, 0};
+    if constexpr (DTYPE == 4) { iq4nl_table(kv); }
+    const int groups = intermediate / 32;
+    __syncthreads();
+
+    const auto stage = [&](int step, int buf) {
+        const int k = step * kDownMmaStage;
+        // weights: staged row `srow` of the block, sixteen values at k + 16 schunk
+        const std::uint8_t* wrow = down_mma_smem + std::size_t(srow) * std::size_t(down_bytes);
+        std::int8_t* wdst        = &wstage[(buf * kDownMmaRows + srow) * kDownMmaPitch + schunk * 16];
+        float wsc                = 0.0f;
+        if constexpr (DTYPE == 3) {
+            const uint4 v = decode_q2_0_16(wrow, k + schunk * 16, wsc);
+            *reinterpret_cast<uint4*>(wdst) = v;
+        } else {
+            decode_iq4nl_16(wrow, k + schunk * 16, kv, wdst, wsc);
+        }
+        wscale[(buf * 2 + (schunk >> 1)) * kDownMmaRows + srow] = wsc;
+        // activations: packed route `first + srow`, the same sixteen values
+        const int p = first + min(srow, chunks - 1);
+        *reinterpret_cast<uint4*>(&astage[(buf * kDownMmaRoutes + srow) * kDownMmaPitch +
+                                          schunk * 16]) =
+            *reinterpret_cast<const uint4*>(h_codes + std::size_t(p) * std::size_t(intermediate) + k +
+                                            schunk * 16);
+        ascale[(buf * 2 + (schunk >> 1)) * kDownMmaRoutes + srow] =
+            h_scales[std::size_t(p) * std::size_t(groups) + std::size_t(step * 2 + (schunk >> 1))];
+    };
+
+    float acc[4][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f},
+                       {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+    const int a_row = 8 * (lm & 1) + l8;
+    const int a_kt  = 16 * (lm >> 1);
+    const int b_row = nb + l8;
+    const int b_kt  = 16 * ((lane >> 3) & 1);
+
+    const int steps = intermediate / kDownMmaStage;
+    stage(0, 0);
+    __syncthreads();
+    int buf = 0;
+    for (int step = 0; step < steps; ++step) {
+        if (step + 1 < steps) { stage(step + 1, buf ^ 1); }
+#pragma unroll
+        for (int g32 = 0; g32 < 2; ++g32) {
+            unsigned bf0 = 0, bf1 = 0;
+            common::ldmatrix_x2(bf0, bf1,
+                                static_cast<unsigned>(__cvta_generic_to_shared(
+                                    &astage[(buf * kDownMmaRoutes + b_row) * kDownMmaPitch +
+                                            g32 * 32 + b_kt])));
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                unsigned f0 = 0, f1 = 0, f2 = 0, f3 = 0;
+                common::ldmatrix_x4(f0, f1, f2, f3,
+                                    static_cast<unsigned>(__cvta_generic_to_shared(
+                                        &wstage[(buf * kDownMmaRows + 16 * i + a_row) *
+                                                    kDownMmaPitch +
+                                                g32 * 32 + a_kt])));
+                int d[4] = {int(kMmaMagic), int(kMmaMagic), int(kMmaMagic), int(kMmaMagic)};
+                common::mma_s8(d[0], d[1], d[2], d[3], f0, f1, f2, f3, bf0, bf1);
+                const float wg  = wscale[(buf * 2 + g32) * kDownMmaRows + 16 * i + g];
+                const float wg8 = wscale[(buf * 2 + g32) * kDownMmaRows + 16 * i + g + 8];
+                const float ac0 = ascale[(buf * 2 + g32) * kDownMmaRoutes + nb + 2 * c];
+                const float ac1 = ascale[(buf * 2 + g32) * kDownMmaRoutes + nb + 2 * c + 1];
+                acc[i][0]       = fmaf(wg * ac0, mma_bias(d[0]), acc[i][0]);
+                acc[i][1]       = fmaf(wg * ac1, mma_bias(d[1]), acc[i][1]);
+                acc[i][2]       = fmaf(wg8 * ac0, mma_bias(d[2]), acc[i][2]);
+                acc[i][3]       = fmaf(wg8 * ac1, mma_bias(d[3]), acc[i][3]);
+            }
+        }
+        if (step + 1 < steps) {
+            __syncthreads();
+            buf ^= 1;
+        }
+    }
+
+    // Per-route terms, no cross-route accumulation: `contrib[packed route][slice]`, which is what the
+    // reduce kernel expects and why it did not have to change.
+    const int local = dbase - d0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int r0   = 16 * i + g;
+        const int col0 = nb + 2 * c;
+        if (col0 < chunks) {
+            if (r0 < drows) {
+                contrib[std::size_t(first + col0) * std::size_t(slice) + local + r0] = acc[i][0];
+            }
+            if (r0 + 8 < drows) {
+                contrib[std::size_t(first + col0) * std::size_t(slice) + local + r0 + 8] = acc[i][2];
+            }
+        }
+        if (col0 + 1 < chunks) {
+            if (r0 < drows) {
+                contrib[std::size_t(first + col0 + 1) * std::size_t(slice) + local + r0] = acc[i][1];
+            }
+            if (r0 + 8 < drows) {
+                contrib[std::size_t(first + col0 + 1) * std::size_t(slice) + local + r0 + 8] =
+                    acc[i][3];
+            }
+        }
+    }
+}
+
 } // namespace
 
 ExpertBank bank_from(const ExpertMatrixDeviceView& view, int k, QType qtype) {
@@ -715,18 +1029,46 @@ std::size_t products_bytes(int top_k, int intermediate, int tokens) {
     return ((per_token + 255) / 256) * 256 * std::size_t(tokens > 0 ? tokens : 1);
 }
 
+// The int8 copy of the products the mma down pass multiplies: one code a value and one scale a 32-value
+// group, over the same `top_k * tokens` packed rows the products are priced for.
+std::size_t down_h_i8_bytes(int top_k, int intermediate, int tokens) {
+    if (intermediate <= 0) { return 0; }
+    const std::size_t groups = std::size_t(intermediate) / 32;
+    const std::size_t rows   = std::size_t(top_k) * std::size_t(tokens > 0 ? tokens : 1);
+    return rows * (std::size_t(intermediate) + groups * sizeof(float));
+}
+
+// The down pass can only take the tensor-core form when the bank's encoding has one scale a 32-value
+// group and the geometry stages whole k64 steps: Q2_0 (64-value blocks, the model's majority) and
+// IQ4_NL (32-value blocks). Anything else keeps the scalar grouped pass.
+bool down_mma_applies(const ExpertBank& down, int hidden, int intermediate) noexcept {
+    static const bool enabled = [] {
+        const char* v = std::getenv("NINFER_MOE_DOWN_MMA");
+        return v == nullptr || *v == '\0' || std::strtol(v, nullptr, 10) != 0;
+    }();
+    return enabled && (down.type == 3 || down.type == 4) && hidden % kDownMmaRows == 0 &&
+           intermediate % kDownMmaStage == 0 && down.row_bytes > 0 && down.row_bytes % 4 == 0 &&
+           std::size_t(kDownMmaRows) * std::size_t(down.row_bytes) +
+                   2 * std::size_t(kDownMmaRows + kDownMmaRoutes) * std::size_t(kDownMmaPitch) +
+                   4 * std::size_t(kDownMmaRows + kDownMmaRoutes) * sizeof(float) <=
+               48u * 1024u;
+}
+
 std::size_t routed_swiglu_workspace_bytes(int top_k, int intermediate, int hidden, int experts,
                                           int tokens) {
     if (top_k <= 0 || intermediate <= 0) { return 0; }
     const std::size_t products = products_bytes(top_k, intermediate, tokens);
     // The blocked form needs its grouping tables beside the products, and the down pass its per-route
-    // contributions (ledger 106); priced here for the same reason the products are - the plan and the
-    // launch have to ask for the same shape.
+    // contributions (ledger 106) and the int8 products the mma form reads (ledger 107); priced here for
+    // the same reason the products are - the plan and the launch have to ask for the same shape.
     if (!row_block_applies(top_k, experts, tokens)) { return products; }
     const std::size_t tables = grouped_bytes(top_k, experts, tokens);
     const std::size_t aligned = (products + tables + (kDownContribAlign - 1)) / kDownContribAlign *
                                 kDownContribAlign;
-    return aligned + down_contrib_bytes(top_k, hidden, tokens);
+    const std::size_t contrib = down_contrib_bytes(top_k, hidden, tokens);
+    const std::size_t h_i8    = (down_h_i8_bytes(top_k, intermediate, tokens) + kDownContribAlign - 1) /
+                             kDownContribAlign * kDownContribAlign;
+    return aligned + contrib + h_i8;
 }
 
 void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden, int intermediate,
@@ -825,7 +1167,63 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
         CUDA_CHECK(cudaGetLastError());
     }
     if (block_debug) { (void)cudaEventRecord(s_events[1], stream); }
-    if (grouped) {
+    const bool down_mma = grouped && down_mma_applies(banks.down, hidden, intermediate);
+    if (down_mma) {
+        // Ledger 107: the tensor-core down pass. The products are quantised to int8 once per layer (one
+        // scale a 32-value group) and each d-slice of the expert's down rows is then decoded into mma
+        // fragments inside the block; the terms still land per route in `contrib`, so the reduce above
+        // is the same call it was.
+        const int slice = hidden < kDownContribColumns ? hidden : kDownContribColumns;
+        const std::size_t contrib_offset =
+            (products_bytes(top_k, intermediate, tokens) + grouped_bytes(top_k, experts, tokens) +
+             (kDownContribAlign - 1)) /
+            kDownContribAlign * kDownContribAlign;
+        auto* contrib = reinterpret_cast<float*>(
+            reinterpret_cast<std::uint8_t*>(products) + contrib_offset);
+        const std::size_t h_offset = (contrib_offset + down_contrib_bytes(top_k, hidden, tokens) +
+                                      kDownContribAlign - 1) /
+                                     kDownContribAlign * kDownContribAlign;
+        auto* h_codes  = reinterpret_cast<std::int8_t*>(reinterpret_cast<std::uint8_t*>(products) +
+                                                       h_offset);
+        auto* h_scales = reinterpret_cast<float*>(h_codes + std::size_t(tokens) * std::size_t(top_k) *
+                                                                std::size_t(intermediate));
+        const int h_rows   = tokens * top_k;
+        const int h_groups = intermediate / kHQuantItems;
+        kernel_census_note("ggml::quantize_h_i8", tokens, h_rows);
+        const int h_threads = 128;
+        quantize_h_i8_kernel<<<(h_rows * h_groups + h_threads - 1) / h_threads, h_threads, 0,
+                               stream>>>(products, h_rows, intermediate, h_codes, h_scales);
+        CUDA_CHECK(cudaGetLastError());
+        for (int d0 = 0; d0 < hidden; d0 += slice) {
+            const int dcols = std::min(slice, hidden - d0);
+            const dim3 dgrid((dcols + kDownMmaRows - 1) / kDownMmaRows, jobs);
+            // The block reads its 64 rows of the bank as one run, then decodes them stage by stage:
+            // raw span, two int8 stages of weights, two of activations, the scale pairs.
+            const std::size_t mma_smem =
+                std::size_t(kDownMmaRows) * std::size_t(banks.down.row_bytes) +
+                2 * std::size_t(kDownMmaRows + kDownMmaRoutes) * std::size_t(kDownMmaPitch) +
+                4 * std::size_t(kDownMmaRows + kDownMmaRoutes) * sizeof(float);
+            kernel_census_note("ggml::routed_swiglu_down_mma", tokens, dgrid.x * jobs);
+            if (banks.down.type == 3) {
+                routed_swiglu_down_mma_kernel<3><<<dgrid, kDownMmaThreads, mma_smem, stream>>>(
+                    h_codes, h_scales, hidden, intermediate, banks, groups.offsets,
+                    groups.job_experts, groups.job_columns, groups.info, block, experts, subset.kind,
+                    mask_ptr, contrib, d0, dcols);
+            } else {
+                routed_swiglu_down_mma_kernel<4><<<dgrid, kDownMmaThreads, mma_smem, stream>>>(
+                    h_codes, h_scales, hidden, intermediate, banks, groups.offsets,
+                    groups.job_experts, groups.job_columns, groups.info, block, experts, subset.kind,
+                    mask_ptr, contrib, d0, dcols);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            kernel_census_note("ggml::routed_swiglu_down_reduce", tokens, tokens);
+            routed_swiglu_down_reduce_kernel<<<tokens, dcols / 4, 0, stream>>>(
+                contrib, hidden, d0, dcols, groups.inverse,
+                static_cast<const float*>(coefficients.data), top_k, mode, out.data,
+                out.dtype == DType::FP32 ? 1 : 0);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    } else if (grouped) {
         // Ledger 106: the down pass on the same `groups` table, one d-slice at a time. Every byte of
         // the slice's down rows is read once per expert and served to all of the expert's routes; the
         // per-route dots land in `contrib` and the reduce rebuilds the slot-ordered sum.
@@ -890,6 +1288,12 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
             down_mb = double(used) * double(hidden) * double(banks.down.row_bytes) / 1e6;
         }
         const double down_gbs = down_ms > 0.0f ? down_mb / double(down_ms) : 0.0;
+        // The same count at the job granularity: each job re-reads its expert's `hidden` down rows, so
+        // an expert served by two jobs is read twice. This is the traffic a job of `block` routes costs,
+        // which is what the link actually carries.
+        const double down_jobs_mb =
+            double(actual) * double(hidden) * double(banks.down.row_bytes) / 1e6;
+        const double down_jobs_gbs = down_ms > 0.0f ? down_jobs_mb / double(down_ms) : 0.0;
         // MACs the down pass owed this call: one dot of `intermediate` per (routed row, output row).
         const double down_tmacs = down_ms > 0.0f
                                       ? double(routed) * double(hidden) *
@@ -897,9 +1301,10 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
                                       : 0.0;
         std::printf("[moe-block] tokens=%d rows=%d row_block=%d grouped=%d jobs<=%d jobs=%d "
                     "tile=%d gate_up_us=%.1f down_us=%.1f down_mb=%.1f down_gbs=%.2f experts=%d "
-                    "routed=%d down_tmacs=%.2f\n",
+                    "routed=%d down_tmacs=%.2f down_mma=%d down_jobs_mb=%.1f down_jobs_gbs=%.2f\n",
                     tokens, tokens * top_k, block, int(grouped), jobs, actual, tile, up_ms * 1000.0f,
-                    down_ms * 1000.0f, down_mb, down_gbs, used, routed, down_tmacs);
+                    down_ms * 1000.0f, down_mb, down_gbs, used, routed, down_tmacs, int(down_mma),
+                    down_jobs_mb, down_jobs_gbs);
         std::fflush(stdout);
     }
 }
