@@ -6285,3 +6285,66 @@ $env:NINFER_BUDGET_EXPERT_MB="15000"; $env:NINFER_EXPERT_HOST_ARENA_MB="9000"
 - 24-token 金标准闸门**不是吞吐测量**：它比 200-token 稳态多 ~18 ms/token 的启动成本。以后报 decode 只报 ≥200 token 的引擎自报值，闸门只用来判逐位。
 
 
+### 2026-11-29 101. GGML 专家路落地「按专家分组的行分块 + 行暂存」：预填充 15.1 / 16.9 / 18.0 → 19.6 / 28.8 / 35.4 tok/s（+29% / +70% / +97%），专家镜像每层少读 19×，金标准 T=1/64/256 全 MATCH
+
+**A. 先把"合批是不是早就该做、是不是只做了 T=1"回答掉**
+
+结论：**"多路由 / 按专家分组的 work item"在本仓库里不是从没设计过——它在整数专家组（groupwise-int）那条路上已经落地；但它从来没有被设计到 GGML 专家路上，而本工件走的正是 GGML 路。** 而且当年在 CUDA routed 路上确实**试过一版 expert-major、量到负数、按当时（错误的）字节模型撤掉了**，不是忘记。
+
+证据：
+
+1. 分组的整台机器已经在：`src/ops/moe/kernels/cuda/groupwise_int/grouping.cu`（每专家计数 → 前缀扫描出 `offsets` → 组出 `job_experts`/`job_columns` → `index_assignments` 写 `inverse` 与打包后的 token 表），入口 `src/ops/moe/routed_swiglu/cuda/entry.cpp:183-194` 的 `plan.integer.grouped` 分支就是"先分组、再按专家跑"（`launch_group_count_scan` → `launch_group_index` → `launch_grouped_swiglu`）。
+2. 连"一个 work item 覆盖多少路由"这个常量也早就有：`src/ops/moe/routed_swiglu/cuda/q4_q5/shapes/h2560_i640_e512_k10/dispatch.cpp:11,16,24` —— `kGroupedFirst = 47`、`grouped = tokens >= 47`、`group.columns = tokens >= 768 ? 64 : 32`。本次的 T 就是这个 `columns`，**没有另立第二套方案**。
+3. GGML 路的 shape 计划里**根本没有 grouped/columns 这两个字段**：`src/ops/moe/routed_swiglu/cuda/ggml/shapes/h2560_i640_e512_k10/dispatch.cpp:16-22` 是 `(void)tokens;` + 只有 `top_k/intermediate/shared` 的 plan ⇒ 结构上只可能是 T=1；内核侧对应 `ggml_experts.cu` 的 `gate_grid(..., tokens * top_k)` 与 `entry.cpp` 注释里的 "one CTA per token"。
+4. 更早试过"专家主序"（`blockIdx.y` = 专家，CTA 扫一遍 ids 找出该专家全部路由）：本文件 2397-2412 行（B3 v1）记录 242 token 的 prefill **24.2 s → 36 s**，撤因写得清楚——热专家的几十条路由串在一组 CTA 里成尾巴、`grid.y = 512` 里大部分专家是空的；同一条还顺带把"每路由重读 96 GB/chunk 是主因"判错（复用权重的版本反而更慢）。
+5. 台账 84（5615 行）给"多 token 复用（NT，expert-major）"定过价：decode 1.00×、prefill 1.4–1.5×，结论"只在 prefill 值，排并行之后"；台账 100 的 F 表第 1 项（6274 行）把它重新排到第一位，理由是这个工件走 GGML 路、每层要重读 12.8 GB。
+6. 另有"合批"的另一种含义（多请求 continuous batching / decode+prefill 混排）是**另一件事**，在 §6.2（313-330 行）单独设计过，与本次的"层内多路由 work item"不重叠。
+
+⇒ 本次不是补一个从没设计过的东西，而是**把整数路已有的分组机器接到 GGML 路上**，并解决当年撤掉它的负载均衡问题，以及当年判错的字节模型（见 D）。
+
+**B. 改了什么**
+
+1. work item 换成"同一专家的至多 T 行"（`src/ops/moe/ggml/ggml_experts.cu`）：
+   - `row_block_from_env()`（:52）读 **`NINFER_MOE_ROW_BLOCK`**，默认 **64**，夹在 [1,256]；`row_block_applies()`（:65）要求 `tokens >= 47` 且 `(experts, top_k) == (512, 10)`。decode、T=1、其它形状 ⇒ **原样走老的 pair 内核，零改动**。
+   - 分组直接复用整数路的两支 launch：`launch_group_count_scan`（:616）+ `launch_group_index`（:619），`GroupedPlan::columns = T`（:614）。
+   - 新内核 `routed_swiglu_gate_up_grouped_kernel`（:420）：`blockIdx.y` 是一个 job，行内**先把 gate/up 的编码行搬进 shared memory 一次**（`extern __shared__ std::uint8_t staged_rows[]` :418，每 warp 一对行，:441-447），再让 job 内每一行对这份拷贝做点积。
+   - down 路**算术一字未动**，只多一个 `route_index`（:491）：`products` 的下标从 `token*top_k+slot` 换成 `inverse[token*top_k+slot]`，因为 gate/up 现在按打包顺序写。**slot 升序累加、`acc += coef*dot` 的融合乘加结构都没变**。
+   - 计价：`routed_swiglu_workspace_bytes(top_k, intermediate, experts, tokens)`（`ggml_experts.h:46`、:545/:550）把分组表算进同一个 span，plan 侧 `Plan::Ggml::experts`（`cuda/dispatch.h`、ggml shape dispatch :15/:21、`entry.cpp:33`）与 launch 侧同源。
+   - 诊断：`NINFER_MOE_BLOCK_DEBUG` 打印 `[moe-block] tokens/rows/row_block/grouped/jobs<=/jobs/tile/gate_up_us/down_us`（:670），其中 `jobs` 是**设备侧真实 job 数**（:665 附近读回，仅诊断分支同步）。
+
+**C. 预填充扫描（RTX 4090 / qwen4exp-iq3_xxs-v6 / `NINFER_BUDGET_EXPERT_MB=15000` `NINFER_EXPERT_HOST_ARENA_MB=9000`）**
+
+prompt = 同一段落重复 3/12/24 次，`--max-new 1 --greedy --kv-dtype fp8 --max-context 8192`（每档多次，除非注明）。
+
+| prompt tokens | T=1 | **T=64（默认）** | T=256 |
+|---|---|---|---|
+| 490 | 15.1 / 15.2 | **19.6 / 19.5 / 20.2** | 19.1 / 19.5 |
+| 1804 | 16.9 / 16.9 | **28.7 / 28.8** | 27.7 |
+| 3556 | 18.0 / 18.0 | **35.4 / 35.0**（首次 29.6 是冷进程） | 33.8 / 34.1 / 34.1 |
+
+- 相对台账 100 的同形基线 16.0 / 18.7 / 19.7：T=1 臂落在同一带（提示词不同，只作量级对照），**T=64 是 +29% / +70% / +97%**。
+- **T=256 不比 64 好**（最长档 34.1 vs 35.4）：T=64 就是甜点，再大只是把 job 切粗、尾部变长。
+- decode（不分组，`tokens < 47` 走老路）：`--max-new 200` / 512（实际 364）→ T=1 **27.7 / 29.9**，T=64 **27.6 / 30.0**，与台账 100 的 27.3 / 29.2 同带，**不退化**。
+
+**D. 专家镜像到底少读了几次——以及"第一版不算数"**
+
+1. **直接计数（不是估算）**：488 列的一层 `rows = 4880`，设备侧真实 **`jobs = 257`**（48 层 median，`[moe-block] jobs=`）⇒ 一次 expert 读取服务 **4880 / 257 ≈ 19.0 行**。gate/up 的镜像字节每层从 `4880 × 1.25 MiB ≈ 6.1 GiB` 降到 `257 × 1.25 MiB ≈ 321 MiB`，**19×**。
+2. 内核时间同向：gate/up **中位数 107.3 ms/层 → 23.5 ms/层（4.6×）**，分布也收紧（3.1–650.8 ms → 11.5–39.3 ms）；down 22.3 vs 23.6 ms 不变（down 仍是每 token 一次，见 F）。
+3. **第一版（只把行循环放进同一个 CTA、指望 L1/L2 复用）等于没做**：490 token 上 T=64 只从 15.3-15.4 到 15.6-15.7（≈+2%），gate/up 中位数 98.7 vs 96.2 ms（无差）。原因是复用必须发生在**一次真正的读取**上：host 侧（pinned 别名与 pageable 都算）的专家字节省一次算一次，不靠 cache；device 常驻那部分虽能命中 L2，但 L2 带宽本来也不是瓶颈。改成 shared memory 暂存（每 warp 搬一行、job 内所有行读这份拷贝）之后才有 19× 与 +29%/+70%/+97%。**这是本次的主要经验：分块必须配暂存，否则只是摊薄了 launch 开销。**
+
+**E. 金标准**
+
+`--prompt "The capital of France is" --max-new 24 --greedy --kv-dtype fp8 --max-context 2048 --print-token-ids`：
+
+- **T=1 / T=64 / T=256 三档全部逐位 MATCH**（`760 1156 369 9859 264 4145 3296 883 264 328 895 938 5968 1 318 7949 4816 310 381 264 82170 364 328 895`）。闸门本身就在分组区间内（`[moe-block] tokens=55`），所以**闸门确实覆盖了新内核**，不是绕过。
+- 逐位的依据：每个输出元素仍是同一个 `warp_row_dot_pair` / `warp_row_dot` 作用在同一批字节上（暂存只换了地址不换内容），lane→group 映射与 shuffle 归约树未变；down 的 slot 升序累加未变，变的只是它读 `products` 的哪个下标。
+- `ninfer_ggml_experts_test` 仍与 host 参考逐位一致（tokens=2 走的是 T=1 老路；新路的逐位证据是上面三档金标准）。
+
+**F. 仍开放**
+
+- **每层 host 往返现在是约束**（台账 100 第 2 项，本次实测确认）：488 列下 `[ffn]` 拆分为 `mask 121–381 ms | ensure 64–88 | route 30–60`，而 `device`（routed_swiglu 提交本身）≈0。gate/up 从 107.3 → 23.5 ms 折成 48 层 ≈ **4.0 s**，墙钟实测拿回 **7.1 s**（490 token：32.2 s → 25.1 s；多出来的部分是内核提前让出流）。下一步该动 `mask` 段：`fetch_host_routed_rest` 的 D2H 回读 + 掩码 H2D（`ffn.cpp:1801-1812`）。
+- **down 仍是每 token 一次**（gate/up 那 2/3 的路由重读降了，down 那 1/3 没降）。让 down 也分组需要"逐路由部分和再按 slot 顺序合并"，而现在的 `acc += coef * dot` 是一次融合乘加，拆成"先乘后加"就是两次舍入 ⇒ **没有逐位证明前不做**。
+- T 的自适应还留在整数路（`kGroupedFirst=47`、`columns=64/32`）；GGML 侧本次只按 env/默认 64，未按 tokens 分档。
+- `NINFER_MOE_BLOCK_DEBUG` 的 `jobs` 读回会同步，默认关，只作诊断。
+
+

@@ -1,9 +1,16 @@
-// The GGML-encoded routed SwiGLU: one CTA per token, the expert banks read in their stored blocks.
+// The GGML-encoded routed SwiGLU: the expert banks read in their stored blocks.
 //
 // Shape of the work, per token: the routes are walked serially (no atomics, no route-order
 // dependence), each route's gate/up rows are decoded in place, the SiLU product is rounded to BF16,
 // and the down pass accumulates the coefficient-weighted result. The shared expert, when the layer has
 // one, appends its own term inside the same CTA.
+//
+// Two work items serve the gate/up pass. Above `kGroupedFirstTokens` the rows are grouped by expert
+// first (a JOB is a run of up to `columns` rows that all address one bank, so a bank's encoded rows
+// are read once for the run instead of once per row); below it, and whenever
+// `NINFER_MOE_ROW_BLOCK=1`, the item is the single (token, route) pair. Both forms compute every
+// output element with the same lane-to-group mapping and the same shuffle tree, so the arithmetic is
+// identical and the golden ids do not move.
 //
 // Numerics: gate/up accumulate in binary32; the product is rounded to BF16 before the down pass, which
 // is the operand the native family hands the down matrix too. `out` is BF16 [H, T].
@@ -17,12 +24,88 @@
 #include "core/ggml_types.h"
 #include "ops/linear/ggml/ggml_gemv.cuh"
 
+#include "ops/moe/kernels/cuda/groupwise_int/launch.h"
+
 #include <cuda_bf16.h>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
 namespace ninfer::ops::detail::ggml {
 namespace {
+
+// --- route blocking ---------------------------------------------------------------------------
+//
+// A layer's routed rows are `tokens * top_k` (token, route) pairs against `experts` banks, and most
+// of those pairs share a bank: 1024 columns of 10 routes over 512 banks reads each bank's gate/up
+// rows about twenty times. The unit of work here is therefore a JOB - a run of rows that all address
+// the same expert, capped at `columns` rows - so a bank's encoded rows are read once for the run.
+//
+// The grouping is the one the integer expert path already uses (count per expert, prefix scan to
+// offsets, index to packed order: `ops/moe/kernels/cuda/groupwise_int/grouping.cu`), and the row cap
+// reuses its `GroupedPlan::columns` policy (32 columns below 768, 64 at or above; the same threshold
+// list as `routed_swiglu/cuda/q4_q5/shapes/h2560_i640_e512_k10/dispatch.cpp`).
+constexpr int kGroupedFirstTokens = 47;  // the integer path's own grouped/decode threshold
+constexpr int kGroupedShapeExperts = 512;
+constexpr int kGroupedShapeTopK    = 10;
+
+int row_block_from_env() noexcept {
+    static const int value = [] {
+        const char* v = std::getenv("NINFER_MOE_ROW_BLOCK");
+        long t        = (v != nullptr && *v != '\0') ? std::strtol(v, nullptr, 10) : 64;
+        if (t < 1) { t = 1; }
+        if (t > 256) { t = 256; }
+        return int(t);
+    }();
+    return value;
+}
+
+// The grouping kernels are written against one (experts, top_k) shape; anything else keeps the
+// per-row item rather than reading past a table.
+bool row_block_applies(int top_k, int experts, int tokens) noexcept {
+    return row_block_from_env() > 1 && tokens >= kGroupedFirstTokens &&
+           experts == kGroupedShapeExperts && top_k == kGroupedShapeTopK;
+}
+
+int grouped_tiles(int top_k, int tokens) noexcept {
+    const int per_tile = 8 * top_k;
+    const int rows     = tokens * top_k;
+    return (rows + per_tile - 1) / per_tile;
+}
+
+// The grouping tables' size, in ints: ranks, per-tile counts and bases, expert offsets, the inverse
+// index, the packed token list and the job list (whose bound is one job a row).
+std::size_t grouped_ints(int top_k, int experts, int tokens) noexcept {
+    const std::size_t rows  = std::size_t(tokens) * std::size_t(top_k);
+    const std::size_t tiles = std::size_t(grouped_tiles(top_k, tokens));
+    const std::size_t banks = std::size_t(experts);
+    return rows + tiles * banks + tiles * banks + (banks + 1) + rows + rows + rows + rows;
+}
+
+std::size_t grouped_bytes(int top_k, int experts, int tokens) noexcept {
+    return grouped_ints(top_k, experts, tokens) * sizeof(int) +
+           sizeof(moe_cuda::groupwise_int::GroupedInfo);
+}
+
+moe_cuda::groupwise_int::GroupedStorage carve_grouped(void* base, int top_k, int experts,
+                                                     int tokens) noexcept {
+    auto* cursor             = static_cast<int*>(base);
+    const std::size_t rows   = std::size_t(tokens) * std::size_t(top_k);
+    const std::size_t tiles  = std::size_t(grouped_tiles(top_k, tokens));
+    const std::size_t banks  = std::size_t(experts);
+    moe_cuda::groupwise_int::GroupedStorage out;
+    out.local_ranks = cursor;
+    cursor += rows;
+    out.tile_counts = cursor, cursor += tiles * banks;
+    out.tile_bases  = cursor, cursor += tiles * banks;
+    out.offsets     = cursor, cursor += banks + 1;
+    out.inverse     = cursor, cursor += rows;
+    out.tokens      = cursor, cursor += rows;
+    out.job_experts = cursor, cursor += rows;
+    out.job_columns = cursor, cursor += rows;
+    out.info        = reinterpret_cast<moe_cuda::groupwise_int::GroupedInfo*>(cursor);
+    return out;
+}
 
 int type_index(QType format) {
     switch (format) {
@@ -319,12 +402,76 @@ __global__ void routed_swiglu_gate_up_kernel(const __nv_bfloat16* x, int hidden,
 }
 
 
+// The same gate/up tile, with the ROW as the unit of work instead of the pair: `blockIdx.y` selects a
+// job (a run of rows that all address one expert), and every row of that job is served from one fetch
+// of the expert's encoded rows - the pair kernel re-reads them once per row. Rows are packed by
+// `grouping.cu`, so `route_tokens[p]` is the token of packed row `p` and a row's product still lands
+// at `p`, which is where the down pass looks for it through the same inverse index.
+//
+// The fetch is a single one because the row is staged: the warp copies the gate and up rows into shared
+// memory once, then every row of the job dots against that copy. Reading the same addresses again per
+// row would only be a cache argument (and a host-served bank is not cached at all), which is why the
+// staging is here and not left to L1.
+//
+// Numerics: each (row, i) is the same `warp_row_dot_pair` on the same bytes and the same arguments, so
+// the lane-to-group mapping and the shuffle tree - and therefore the value - are the pair kernel's.
+extern __shared__ std::uint8_t staged_rows[];
+
+__global__ void routed_swiglu_gate_up_grouped_kernel(
+    const __nv_bfloat16* x, int hidden, int intermediate, ExpertBanks banks,
+    const std::int32_t* route_tokens, const std::int32_t* expert_offsets,
+    const std::int32_t* job_experts, const std::int32_t* job_columns,
+    const moe_cuda::groupwise_int::GroupedInfo* info, int columns, int experts,
+    ExpertSubsetKind subset_kind, const std::int32_t* mask, __nv_bfloat16* products, int tile,
+    int gate_bytes, int up_bytes) {
+    const int job = blockIdx.y;
+    if (info->direct != 0 || job >= info->jobs) { return; }
+    const int expert = job_experts[job];
+    const int base   = expert_offsets[expert];
+    const int count  = expert_offsets[expert + 1] - base;
+    const int first  = base + job_columns[job];
+    const int last   = min(first + columns, base + count);
+    const int lane   = threadIdx.x & 31;
+    const int warp   = threadIdx.x >> 5;
+    const int warps  = blockDim.x >> 5;
+    const int begin  = blockIdx.x * tile;
+    const int end    = min(begin + tile, intermediate);
+    const bool valid = expert >= 0 && expert < experts && participates(subset_kind, mask, expert);
+    if (!valid) { return; } // a job only exists for an expert the mask names, so this is a guard
+    int64_t gate_row       = 0;
+    int64_t up_row         = 0;
+    const std::uint8_t* g  = valid ? expert_base(banks.gate, expert, gate_row) : nullptr;
+    const std::uint8_t* u  = valid ? expert_base(banks.up, expert, up_row) : nullptr;
+    std::uint8_t* stage_g  = staged_rows + std::size_t(warp) * std::size_t(gate_bytes + up_bytes);
+    std::uint8_t* stage_u  = stage_g + gate_bytes;
+    for (int i = begin + warp; i < end; i += warps) {
+        const std::uint8_t* row_g = g + std::size_t(i) * std::size_t(gate_row);
+        const std::uint8_t* row_u = u + std::size_t(i) * std::size_t(up_row);
+        for (int b = lane; b < gate_bytes; b += 32) { stage_g[b] = row_g[b]; }
+        for (int b = lane; b < up_bytes; b += 32) { stage_u[b] = row_u[b]; }
+        __syncwarp();
+        for (int p = first; p < last; ++p) {
+            __nv_bfloat16* dst      = products + std::size_t(p) * std::size_t(intermediate);
+            const __nv_bfloat16* xt = x + std::size_t(route_tokens[p]) * std::size_t(hidden);
+            float gv = 0.0f;
+            float uv = 0.0f;
+            warp_row_dot_pair(banks.gate.type, stage_g, banks.up.type, stage_u, xt, hidden,
+                              banks.gate.groups_per_block, banks.gate.type_bytes,
+                              banks.up.groups_per_block, banks.up.type_bytes, gv, uv);
+            if (lane == 0) { dst[i] = swiglu(gv, uv); }
+        }
+        __syncwarp();
+    }
+}
+
+
 __global__ void routed_swiglu_down_kernel(const __nv_bfloat16* products, int hidden,
                                           int intermediate, ExpertBanks banks,
                                           const std::int32_t* ids, const float* coefficients,
                                           int top_k, int experts, ExpertSubsetKind subset_kind,
                                           const std::int32_t* mask, MoeEpilogue mode, void* out_any,
-                                          int out_fp32, int tile) {
+                                          int out_fp32, int tile,
+                                          const std::int32_t* route_index) {
     const int token = blockIdx.y;
     const int lane  = threadIdx.x & 31;
     const int warp  = threadIdx.x >> 5;
@@ -340,8 +487,9 @@ __global__ void routed_swiglu_down_kernel(const __nv_bfloat16* products, int hid
             }
             int64_t down_row      = 0;
             const std::uint8_t* r = expert_base(banks.down, expert, down_row);
-            const __nv_bfloat16* src =
-                products + (std::size_t(token) * top_k + slot) * std::size_t(intermediate);
+            const std::size_t row     = std::size_t(token) * top_k + slot;
+            const std::size_t packed  = route_index != nullptr ? std::size_t(route_index[row]) : row;
+            const __nv_bfloat16* src  = products + packed * std::size_t(intermediate);
             acc += coefficients[token * top_k + slot] *
                    warp_row_dot(banks.down.type, r + std::size_t(d) * std::size_t(down_row), src,
                                 intermediate, banks.down.groups_per_block,
@@ -387,13 +535,20 @@ ExpertBank bank_from(const ExpertMatrixDeviceView& view, int k, QType qtype) {
     return bank;
 }
 
-std::size_t routed_swiglu_workspace_bytes(int top_k, int intermediate, int tokens) {
-    if (top_k <= 0 || intermediate <= 0) { return 0; }
-    // top_k + 1 slots: the routes, plus the shared expert's product when a layer has one.
-    // One BF16 product per (token, route) row: the gate/up pass writes them and the down
+std::size_t products_bytes(int top_k, int intermediate, int tokens) {
+    // top_k slots: one BF16 product per (token, route) row. The gate/up pass writes them and the down
     // pass reads them back, so the size follows the launch's token count.
     const std::size_t per_token = std::size_t(top_k) * std::size_t(intermediate) * 2;
     return ((per_token + 255) / 256) * 256 * std::size_t(tokens > 0 ? tokens : 1);
+}
+
+std::size_t routed_swiglu_workspace_bytes(int top_k, int intermediate, int experts, int tokens) {
+    if (top_k <= 0 || intermediate <= 0) { return 0; }
+    std::size_t total = products_bytes(top_k, intermediate, tokens);
+    // The blocked form needs its grouping tables beside the products; priced here for the same reason
+    // the products are - the plan and the launch have to ask for the same shape.
+    if (row_block_applies(top_k, experts, tokens)) { total += grouped_bytes(top_k, experts, tokens); }
+    return total;
 }
 
 void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden, int intermediate,
@@ -423,8 +578,8 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
     // The pricer asks for `peak_bytes(1)`, so the request has to be the same shape: an extra
     // alignment pad here would exceed the arena the plan reserved. The helper already pads its own
     // 256-byte boundaries, and the arena base is aligned by the caller.
-    const auto scratch =
-        workspace.alloc_bytes(routed_swiglu_workspace_bytes(top_k, intermediate, tokens), 1);
+    const auto scratch = workspace.alloc_bytes(
+        routed_swiglu_workspace_bytes(top_k, intermediate, experts, tokens), 1);
     auto* products = static_cast<__nv_bfloat16*>(scratch.data);
     const int rows = 128;
     const auto* mask_ptr =
@@ -438,20 +593,86 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
     // warp's dot order is untouched, so the arithmetic is bit for bit the fused kernel's.
     const int warps_per_block = rows / 32;
     const int tile = tokens <= 8 ? warps_per_block : rows;
-    const dim3 gate_grid((intermediate + tile - 1) / tile, tokens * top_k);
-    kernel_census_note("ggml::routed_swiglu_gate_up", tokens, gate_grid.x * gate_grid.y);
-    routed_swiglu_gate_up_kernel<<<gate_grid, rows, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(x.data), hidden, intermediate, banks,
-        static_cast<const std::int32_t*>(ids.data), top_k, experts, subset.kind, mask_ptr,
-        products, tile);
-    CUDA_CHECK(cudaGetLastError());
+    const auto* ids_ptr = static_cast<const std::int32_t*>(ids.data);
+
+    // Ledger 101: the blocked gate/up. The grouping tables sit behind the products, in the same
+    // span the pricer quoted. One staging slot per warp per bank has to fit beside them; a row pair
+    // that does not fit keeps the pair kernel rather than silently reading per row.
+    const int block      = row_block_from_env();
+    const int gate_bytes = banks.gate.row_bytes;
+    const int up_bytes   = banks.up.row_bytes;
+    const std::size_t staged = std::size_t(warps_per_block) * std::size_t(gate_bytes + up_bytes);
+    const bool grouped = row_block_applies(top_k, experts, tokens) && staged <= 48u * 1024u;
+    moe_cuda::groupwise_int::GroupedStorage groups{};
+    const int jobs = tokens * top_k / block + experts;
+    if (grouped) {
+        auto* tables = static_cast<void*>(reinterpret_cast<std::uint8_t*>(products) +
+                                          products_bytes(top_k, intermediate, tokens));
+        groups       = carve_grouped(tables, top_k, experts, tokens);
+        moe_cuda::groupwise_int::GroupedPlan plan;
+        plan.columns = block; // a job's rows: the integer path's `columns`, not a new knob
+        const ExpertRoutes routes{ids, coefficients};
+        const CudaExecutionView grouping{stream, 0, Device{}};
+        moe_cuda::groupwise_int::launch_group_count_scan(routes, subset, plan,
+                                                         moe_cuda::ShapeKind::H2560, groups,
+                                                         grouping, nullptr);
+        moe_cuda::groupwise_int::launch_group_index(routes, moe_cuda::ShapeKind::H2560, groups,
+                                                   grouping);
+    }
+
+    static const bool block_debug = [] {
+        const char* v = std::getenv("NINFER_MOE_BLOCK_DEBUG");
+        return v != nullptr && *v != '\0';
+    }();
+    static cudaEvent_t s_events[3] = {nullptr, nullptr, nullptr};
+    if (block_debug && s_events[0] == nullptr) {
+        for (auto& event : s_events) { (void)cudaEventCreate(&event); }
+    }
+    if (block_debug) { (void)cudaEventRecord(s_events[0], stream); }
+
+    if (grouped) {
+        const dim3 grid((intermediate + tile - 1) / tile, jobs);
+        kernel_census_note("ggml::routed_swiglu_gate_up_grouped", tokens, grid.x * jobs);
+        routed_swiglu_gate_up_grouped_kernel<<<grid, rows, staged, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data), hidden, intermediate, banks, groups.tokens,
+            groups.offsets, groups.job_experts, groups.job_columns, groups.info, block, experts,
+            subset.kind, mask_ptr, products, tile, gate_bytes, up_bytes);
+        CUDA_CHECK(cudaGetLastError());
+    } else {
+        const dim3 gate_grid((intermediate + tile - 1) / tile, tokens * top_k);
+        kernel_census_note("ggml::routed_swiglu_gate_up", tokens, gate_grid.x * gate_grid.y);
+        routed_swiglu_gate_up_kernel<<<gate_grid, rows, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data), hidden, intermediate, banks, ids_ptr, top_k,
+            experts, subset.kind, mask_ptr, products, tile);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    if (block_debug) { (void)cudaEventRecord(s_events[1], stream); }
     const dim3 down_grid((hidden + tile - 1) / tile, tokens);
     kernel_census_note("ggml::routed_swiglu_down", tokens, down_grid.x * down_grid.y);
     routed_swiglu_down_kernel<<<down_grid, rows, 0, stream>>>(
-        products, hidden, intermediate, banks, static_cast<const std::int32_t*>(ids.data),
+        products, hidden, intermediate, banks, ids_ptr,
         static_cast<const float*>(coefficients.data), top_k, experts, subset.kind, mask_ptr, mode,
-        out.data, out.dtype == DType::FP32 ? 1 : 0, tile);
+        out.data, out.dtype == DType::FP32 ? 1 : 0, tile, grouped ? groups.inverse : nullptr);
     CUDA_CHECK(cudaGetLastError());
+    if (block_debug) {
+        (void)cudaEventRecord(s_events[2], stream);
+        (void)cudaEventSynchronize(s_events[2]);
+        float up_ms = 0.0f, down_ms = 0.0f;
+        (void)cudaEventElapsedTime(&up_ms, s_events[0], s_events[1]);
+        (void)cudaEventElapsedTime(&down_ms, s_events[1], s_events[2]);
+        // The job count is the reuse factor (rows per expert fetch) and it only exists on the device;
+        // reading it here is free because this branch has already synchronised.
+        int actual = 0;
+        if (grouped) {
+            (void)cudaMemcpyAsync(&actual, groups.info, sizeof(int), cudaMemcpyDeviceToHost, stream);
+            (void)cudaStreamSynchronize(stream);
+        }
+        std::printf("[moe-block] tokens=%d rows=%d row_block=%d grouped=%d jobs<=%d jobs=%d "
+                    "tile=%d gate_up_us=%.1f down_us=%.1f\n",
+                    tokens, tokens * top_k, block, int(grouped), jobs, actual, tile, up_ms * 1000.0f,
+                    down_ms * 1000.0f);
+        std::fflush(stdout);
+    }
 }
 
 } // namespace ninfer::ops::detail::ggml

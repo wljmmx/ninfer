@@ -301,7 +301,9 @@ int main() {
         out.nb[1] = std::int64_t(kHidden) * 2;
 
         ninfer::DeviceBuffer scratch_buffer(
-            ninfer::ops::detail::ggml::routed_swiglu_workspace_bytes(kTopK, kInter, kTokens) + 512);
+            ninfer::ops::detail::ggml::routed_swiglu_workspace_bytes(kTopK, kInter, kExperts,
+                                                                     kTokens) +
+            512);
         ninfer::MemoryArena workspace(
             ninfer::MemorySpan{scratch_buffer.p, scratch_buffer.bytes, ninfer::Device::cuda(0)});
         const ninfer::ops::ExpertSubset subset{};  // All: every routed expert participates
