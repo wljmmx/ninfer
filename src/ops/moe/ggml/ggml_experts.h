@@ -40,11 +40,12 @@ struct SharedExpert {
     const Tensor* coefficients = nullptr;
 };
 
-// The workspace a layer of `tokens` columns needs: one BF16 product per (token, route) row, plus the
-// grouping tables when the blocked form is in force (`experts`/`top_k` decide that, with the row cap
-// in NINFER_MOE_ROW_BLOCK). The plan and the launch must ask for the same shape, so both call here.
-[[nodiscard]] std::size_t routed_swiglu_workspace_bytes(int top_k, int intermediate, int experts,
-                                                        int tokens = 1);
+// The workspace a layer of `tokens` columns needs: one BF16 product per (token, route) row, the
+// grouping tables and the down pass's per-route contributions when the blocked form is in force
+// (`experts`/`top_k` decide that, with the row cap in NINFER_MOE_ROW_BLOCK). The plan and the launch
+// must ask for the same shape, so both call here.
+[[nodiscard]] std::size_t routed_swiglu_workspace_bytes(int top_k, int intermediate, int hidden,
+                                                        int experts, int tokens = 1);
 
 // A bank description from the device view the caller already holds. `k` is the reduction width of
 // this bank (the hidden size for gate/up, the intermediate size for down). The row width comes from

@@ -20,6 +20,7 @@ struct Plan {
     struct Ggml {
         int top_k        = 0;
         int intermediate = 0;
+        int hidden       = 0;
         int experts      = 0;
         bool shared      = false; // the shared-expert term is part of the call
     } ggml;

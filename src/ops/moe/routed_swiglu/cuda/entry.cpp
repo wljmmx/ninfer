@@ -25,13 +25,14 @@ template <class Arena>
 CallStorage allocate(Arena& arena, const impl::Plan& plan, int tokens, ExpertSubsetKind subset,
                      bool shared, bool split_activation, kernel::ShapeKind kind) {
     if (plan.implementation == kernel::ExpertImplementation::GgmlBlock) {
-        // One staging area per launch: the products follow the token count, and the blocked form's
-        // grouping tables sit behind them. The span is priced here and taken again at launch time,
-        // because the two arenas this template serves hand back different span types and the core is
-        // not wired to the banks yet.
+        // One staging area per launch: the products follow the token count, the blocked form's
+        // grouping tables and the down pass's per-route contributions sit behind them. The span is
+        // priced here and taken again at launch time, because the two arenas this template serves
+        // hand back different span types and the core is not wired to the banks yet.
         (void)arena.alloc_bytes(
             detail::ggml::routed_swiglu_workspace_bytes(plan.ggml.top_k, plan.ggml.intermediate,
-                                                         plan.ggml.experts, tokens),
+                                                         plan.ggml.hidden, plan.ggml.experts,
+                                                         tokens),
             256);
         return CallStorage{};
     }

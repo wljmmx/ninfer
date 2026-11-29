@@ -465,6 +465,35 @@ __global__ void routed_swiglu_gate_up_grouped_kernel(
 }
 
 
+// Two weight rows against one activation row: the same two dots `warp_row_dot` would run one after
+// the other, with the activation group loaded once and two accumulators giving the scheduler a
+// second independent chain. Each accumulator still adds its groups in lane order and runs the same
+// shuffle tree, so both values are bit for bit what two separate calls produce. This is the down
+// pass's ILP lever: K = 640 is 20 groups over 32 lanes, so one row leaves the warp with a single
+// dependent chain (ncu: 8.7 cycles of warp latency per issued instruction, 48.5% warps active).
+__device__ __forceinline__ void warp_row_dot_two(int type, const std::uint8_t* row_a,
+                                                 const std::uint8_t* row_b,
+                                                 const __nv_bfloat16* x, int k, int groups_per_block,
+                                                 int type_bytes, float& va, float& vb) {
+    const int lane   = threadIdx.x & 31;
+    const int groups = k / 32;
+    float a          = 0.0f;
+    float b          = 0.0f;
+    for (int group = lane; group < groups; group += 32) {
+        const X32 xw            = load_x32(x + std::size_t(group) * 32);
+        const std::size_t block = std::size_t(group / groups_per_block) * std::size_t(type_bytes);
+        a += dot32_at(type, row_a + block, group % groups_per_block, xw);
+        b += dot32_at(type, row_b + block, group % groups_per_block, xw);
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        a += __shfl_down_sync(0xffffffffu, a, offset);
+        b += __shfl_down_sync(0xffffffffu, b, offset);
+    }
+    va = __shfl_sync(0xffffffffu, a, 0);
+    vb = __shfl_sync(0xffffffffu, b, 0);
+}
+
 __global__ void routed_swiglu_down_kernel(const __nv_bfloat16* products, int hidden,
                                           int intermediate, ExpertBanks banks,
                                           const std::int32_t* ids, const float* coefficients,
@@ -509,6 +538,150 @@ __global__ void routed_swiglu_down_kernel(const __nv_bfloat16* products, int hid
     }
 }
 
+
+// --- the down pass, grouped by expert (ledger 106) ----------------------------------------------
+//
+// The kernel above is one CTA per token and `top_k` DOTS PER TOKEN: each (token, route) re-reads its
+// expert's whole down matrix, so at 3493 columns a layer reads 21.9 GiB of expert bytes where the
+// chunk's expert union is 337 MB. The gate/up pass stopped doing that in ledger 101 by making the
+// work item a run of rows that all address one expert. The down pass cannot copy that shape
+// directly, because its output is not a product but a TERM of the token's slot-ordered sum:
+//
+//     acc_d = 0; for slot = 0..top_k-1: acc_d += coef[slot] * dot(down[expert_slot][d], product[slot])
+//
+// and a run of routes that share one expert holds routes from different slots. Adding the terms in
+// expert order would rotate that sum - a different rounding, which the golden gate exists to refuse.
+// So the grouping keeps the arithmetic and splits the pass in two:
+//
+//   * `routed_swiglu_down_grouped_kernel` dots an expert's staged down rows against every route of
+//     the run and writes the raw dot (one float, no coefficient) to `contrib[packed route][d]`;
+//   * `routed_swiglu_down_reduce_kernel` rebuilds each element in slot order with one fused multiply
+//     add per term: `sum = __fmaf_rn(coef[slot], contrib[slot], sum)`.
+//
+// That is bit for bit the reference kernel's `acc += coefficients[..] * warp_row_dot(..)`: the
+// sm_89 SASS of `routed_swiglu_down_kernel` has that statement as a single `FFMA R18, R16, R4, R18`
+// (cubin 0x15580 of build-win/.../ggml_experts.cu.obj), so storing the dot and re-issuing the same
+// fused multiply add gives the same rounded value, not a two-rounding "multiply then add". The dot
+// itself is the same `warp_row_dot` on the same bytes: staging only moves the row into shared
+// memory, it does not change which lane owns which group or the shuffle tree.
+//
+// `contrib` is materialised one d-slice (`kDownContribColumns`) at a time: the down rows of a slice
+// are its own rows of the expert matrix, so slicing d does not re-read a single weight byte, it only
+// bounds the scratch. 3493 columns cost 71 MiB of contrib against 357 MB for the whole row.
+constexpr int kDownContribColumns = 512;
+constexpr int kDownContribAlign   = 16;
+
+std::size_t down_contrib_bytes(int top_k, int hidden, int tokens) noexcept {
+    const int columns = hidden < kDownContribColumns ? hidden : kDownContribColumns;
+    return std::size_t(top_k) * std::size_t(tokens > 0 ? tokens : 1) * std::size_t(columns) *
+           sizeof(float);
+}
+
+__global__ void routed_swiglu_down_grouped_kernel(
+    const __nv_bfloat16* products, int hidden, int intermediate, ExpertBanks banks,
+    const std::int32_t* expert_offsets, const std::int32_t* job_experts,
+    const std::int32_t* job_columns, const moe_cuda::groupwise_int::GroupedInfo* info, int columns,
+    int experts, ExpertSubsetKind subset_kind, const std::int32_t* mask, float* contrib, int tile,
+    int d0, int slice, int down_bytes) {
+    const int job = blockIdx.y;
+    if (info->direct != 0 || job >= info->jobs) { return; }
+    const int expert = job_experts[job];
+    const int base   = expert_offsets[expert];
+    const int count  = expert_offsets[expert + 1] - base;
+    const int first  = base + job_columns[job];
+    const int last   = min(first + columns, base + count);
+    const int warp   = threadIdx.x >> 5;
+    const int warps  = blockDim.x >> 5;
+    const int lane   = threadIdx.x & 31;
+    const bool valid = expert >= 0 && expert < experts && participates(subset_kind, mask, expert);
+    if (!valid) { return; } // a job only exists for an expert the mask names, so this is a guard
+    const int slice_end = min(d0 + slice, hidden);
+    const int begin     = d0 + blockIdx.x * tile;
+    const int end       = min(begin + tile, slice_end);
+    int64_t down_row    = 0;
+    const std::uint8_t* r = expert_base(banks.down, expert, down_row);
+    std::uint8_t* stage   = staged_rows + std::size_t(warp) * std::size_t(2 * down_bytes);
+    std::uint8_t* stage_b = stage + down_bytes;
+    // One staged down row serves every route of the run: that is the whole point of the grouping.
+    // Two rows a warp: the second gives the dot a second independent chain and shares the activation
+    // load. `contrib` is route-major over the slice, so the block's warps write neighbouring columns
+    // of one 32-byte sector for the same route.
+    for (int i = begin + 2 * warp; i < end; i += 2 * warps) {
+        const bool two          = (i + 1) < end;
+        const std::uint8_t* row = r + std::size_t(i) * std::size_t(down_row);
+        for (int b = lane; b < down_bytes; b += 32) { stage[b] = row[b]; }
+        if (two) {
+            const std::uint8_t* row_b = row + std::size_t(down_row);
+            for (int b = lane; b < down_bytes; b += 32) { stage_b[b] = row_b[b]; }
+        }
+        __syncwarp();
+        float* dst = contrib + std::size_t(i - d0);
+        for (int p = first; p < last; ++p) {
+            const __nv_bfloat16* src =
+                products + std::size_t(p) * std::size_t(intermediate);
+            float a = 0.0f, b = 0.0f;
+            warp_row_dot_two(banks.down.type, stage, two ? stage_b : stage, src, intermediate,
+                             banks.down.groups_per_block, banks.down.type_bytes, a, b);
+            if (lane == 0) {
+                float* out = dst + std::size_t(p) * std::size_t(slice);
+                out[0]     = a;
+                if (two) { out[1] = b; }
+            }
+        }
+        __syncwarp();
+    }
+}
+
+// The token's slice of `hidden`, rebuilt from its routes' dots in slot order. `inverse` is -1 for a
+// route the mask excluded, which is the reference kernel's `continue`.
+__global__ void routed_swiglu_down_reduce_kernel(const float* contrib, int hidden, int d0,
+                                                 int slice, const std::int32_t* inverse,
+                                                 const float* coefficients, int top_k,
+                                                 MoeEpilogue mode, void* out_any, int out_fp32) {
+    const int token = blockIdx.x;
+    const int tid   = threadIdx.x;
+    __shared__ std::int32_t columns[kGroupedShapeTopK];
+    __shared__ float weights[kGroupedShapeTopK];
+    if (tid < top_k) {
+        columns[tid] = inverse[token * top_k + tid];
+        weights[tid] = coefficients[token * top_k + tid];
+    }
+    __syncthreads();
+    __nv_bfloat16* out_bf16 = static_cast<__nv_bfloat16*>(out_any);
+    float* out_f32          = static_cast<float*>(out_any);
+    const bool add          = mode == MoeEpilogue::AddResidual;
+    for (int local = tid * 4; local < slice; local += blockDim.x * 4) {
+        float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int slot = 0; slot < top_k; ++slot) {
+            const std::int32_t column = columns[slot];
+            if (column < 0) { continue; }
+            const float4 value =
+                *reinterpret_cast<const float4*>(contrib + std::size_t(column) *
+                                                               std::size_t(slice) +
+                                                 local);
+            const float weight = weights[slot];
+            sum[0]             = __fmaf_rn(weight, value.x, sum[0]);
+            sum[1]             = __fmaf_rn(weight, value.y, sum[1]);
+            sum[2]             = __fmaf_rn(weight, value.z, sum[2]);
+            sum[3]             = __fmaf_rn(weight, value.w, sum[3]);
+        }
+        const std::size_t index = std::size_t(token) * std::size_t(hidden) + std::size_t(d0 + local);
+        if (out_fp32) {
+            out_f32[index + 0] = add ? out_f32[index + 0] + sum[0] : sum[0];
+            out_f32[index + 1] = add ? out_f32[index + 1] + sum[1] : sum[1];
+            out_f32[index + 2] = add ? out_f32[index + 2] + sum[2] : sum[2];
+            out_f32[index + 3] = add ? out_f32[index + 3] + sum[3] : sum[3];
+        } else {
+#pragma unroll
+            for (int item = 0; item < 4; ++item) {
+                out_bf16[index + item] =
+                    add ? __float2bfloat16(__bfloat162float(out_bf16[index + item]) + sum[item])
+                        : __float2bfloat16(sum[item]);
+            }
+        }
+    }
+}
+
 } // namespace
 
 ExpertBank bank_from(const ExpertMatrixDeviceView& view, int k, QType qtype) {
@@ -542,13 +715,18 @@ std::size_t products_bytes(int top_k, int intermediate, int tokens) {
     return ((per_token + 255) / 256) * 256 * std::size_t(tokens > 0 ? tokens : 1);
 }
 
-std::size_t routed_swiglu_workspace_bytes(int top_k, int intermediate, int experts, int tokens) {
+std::size_t routed_swiglu_workspace_bytes(int top_k, int intermediate, int hidden, int experts,
+                                          int tokens) {
     if (top_k <= 0 || intermediate <= 0) { return 0; }
-    std::size_t total = products_bytes(top_k, intermediate, tokens);
-    // The blocked form needs its grouping tables beside the products; priced here for the same reason
-    // the products are - the plan and the launch have to ask for the same shape.
-    if (row_block_applies(top_k, experts, tokens)) { total += grouped_bytes(top_k, experts, tokens); }
-    return total;
+    const std::size_t products = products_bytes(top_k, intermediate, tokens);
+    // The blocked form needs its grouping tables beside the products, and the down pass its per-route
+    // contributions (ledger 106); priced here for the same reason the products are - the plan and the
+    // launch have to ask for the same shape.
+    if (!row_block_applies(top_k, experts, tokens)) { return products; }
+    const std::size_t tables = grouped_bytes(top_k, experts, tokens);
+    const std::size_t aligned = (products + tables + (kDownContribAlign - 1)) / kDownContribAlign *
+                                kDownContribAlign;
+    return aligned + down_contrib_bytes(top_k, hidden, tokens);
 }
 
 void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden, int intermediate,
@@ -579,7 +757,7 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
     // alignment pad here would exceed the arena the plan reserved. The helper already pads its own
     // 256-byte boundaries, and the arena base is aligned by the caller.
     const auto scratch = workspace.alloc_bytes(
-        routed_swiglu_workspace_bytes(top_k, intermediate, experts, tokens), 1);
+        routed_swiglu_workspace_bytes(top_k, intermediate, hidden, experts, tokens), 1);
     auto* products = static_cast<__nv_bfloat16*>(scratch.data);
     const int rows = 128;
     const auto* mask_ptr =
@@ -647,13 +825,45 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
         CUDA_CHECK(cudaGetLastError());
     }
     if (block_debug) { (void)cudaEventRecord(s_events[1], stream); }
-    const dim3 down_grid((hidden + tile - 1) / tile, tokens);
-    kernel_census_note("ggml::routed_swiglu_down", tokens, down_grid.x * down_grid.y);
-    routed_swiglu_down_kernel<<<down_grid, rows, 0, stream>>>(
-        products, hidden, intermediate, banks, ids_ptr,
-        static_cast<const float*>(coefficients.data), top_k, experts, subset.kind, mask_ptr, mode,
-        out.data, out.dtype == DType::FP32 ? 1 : 0, tile, grouped ? groups.inverse : nullptr);
-    CUDA_CHECK(cudaGetLastError());
+    if (grouped) {
+        // Ledger 106: the down pass on the same `groups` table, one d-slice at a time. Every byte of
+        // the slice's down rows is read once per expert and served to all of the expert's routes; the
+        // per-route dots land in `contrib` and the reduce rebuilds the slot-ordered sum.
+        const int slice = hidden < kDownContribColumns ? hidden : kDownContribColumns;
+        const std::size_t contrib_offset =
+            (products_bytes(top_k, intermediate, tokens) + grouped_bytes(top_k, experts, tokens) +
+             (kDownContribAlign - 1)) /
+            kDownContribAlign * kDownContribAlign;
+        auto* contrib = reinterpret_cast<float*>(
+            reinterpret_cast<std::uint8_t*>(products) + contrib_offset);
+        const int down_threads = 256; // eight warps: eight neighbouring d columns of one route per store
+        const std::size_t down_stage =
+            std::size_t(2 * (down_threads / 32)) * std::size_t(banks.down.row_bytes);
+        for (int d0 = 0; d0 < hidden; d0 += slice) {
+            const int dcols = std::min(slice, hidden - d0);
+            const dim3 dgrid((dcols + tile - 1) / tile, jobs);
+            kernel_census_note("ggml::routed_swiglu_down_grouped", tokens, dgrid.x * jobs);
+            routed_swiglu_down_grouped_kernel<<<dgrid, down_threads, down_stage, stream>>>(
+                products, hidden, intermediate, banks, groups.offsets, groups.job_experts,
+                groups.job_columns, groups.info, block, experts, subset.kind, mask_ptr, contrib,
+                tile, d0, dcols, banks.down.row_bytes);
+            CUDA_CHECK(cudaGetLastError());
+            kernel_census_note("ggml::routed_swiglu_down_reduce", tokens, tokens);
+            routed_swiglu_down_reduce_kernel<<<tokens, dcols / 4, 0, stream>>>(
+                contrib, hidden, d0, dcols, groups.inverse,
+                static_cast<const float*>(coefficients.data), top_k, mode, out.data,
+                out.dtype == DType::FP32 ? 1 : 0);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    } else {
+        const dim3 down_grid((hidden + tile - 1) / tile, tokens);
+        kernel_census_note("ggml::routed_swiglu_down", tokens, down_grid.x * down_grid.y);
+        routed_swiglu_down_kernel<<<down_grid, rows, 0, stream>>>(
+            products, hidden, intermediate, banks, ids_ptr,
+            static_cast<const float*>(coefficients.data), top_k, experts, subset.kind, mask_ptr,
+            mode, out.data, out.dtype == DType::FP32 ? 1 : 0, tile, nullptr);
+        CUDA_CHECK(cudaGetLastError());
+    }
     if (block_debug) {
         (void)cudaEventRecord(s_events[2], stream);
         (void)cudaEventSynchronize(s_events[2]);
@@ -663,14 +873,33 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
         // The job count is the reuse factor (rows per expert fetch) and it only exists on the device;
         // reading it here is free because this branch has already synchronised.
         int actual = 0;
+        // The down pass's expert bytes, counted rather than assumed: one run of down rows per expert
+        // the launch routes to (the same table the kernel walks), so bytes = experts x H x row bytes.
+        double down_mb = 0.0;
+        int used       = 0;
+        int routed     = 0;
         if (grouped) {
             (void)cudaMemcpyAsync(&actual, groups.info, sizeof(int), cudaMemcpyDeviceToHost, stream);
             (void)cudaStreamSynchronize(stream);
+            std::int32_t offsets[kGroupedShapeExperts + 1];
+            (void)cudaMemcpy(offsets, groups.offsets, sizeof(offsets), cudaMemcpyDeviceToHost);
+            for (int e = 0; e < kGroupedShapeExperts; ++e) {
+                if (offsets[e + 1] > offsets[e]) { ++used; }
+            }
+            routed  = offsets[kGroupedShapeExperts];
+            down_mb = double(used) * double(hidden) * double(banks.down.row_bytes) / 1e6;
         }
+        const double down_gbs = down_ms > 0.0f ? down_mb / double(down_ms) : 0.0;
+        // MACs the down pass owed this call: one dot of `intermediate` per (routed row, output row).
+        const double down_tmacs = down_ms > 0.0f
+                                      ? double(routed) * double(hidden) *
+                                            double(intermediate) / double(down_ms) / 1e9
+                                      : 0.0;
         std::printf("[moe-block] tokens=%d rows=%d row_block=%d grouped=%d jobs<=%d jobs=%d "
-                    "tile=%d gate_up_us=%.1f down_us=%.1f\n",
+                    "tile=%d gate_up_us=%.1f down_us=%.1f down_mb=%.1f down_gbs=%.2f experts=%d "
+                    "routed=%d down_tmacs=%.2f\n",
                     tokens, tokens * top_k, block, int(grouped), jobs, actual, tile, up_ms * 1000.0f,
-                    down_ms * 1000.0f);
+                    down_ms * 1000.0f, down_mb, down_gbs, used, routed, down_tmacs);
         std::fflush(stdout);
     }
 }

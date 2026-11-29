@@ -301,7 +301,7 @@ int main() {
         out.nb[1] = std::int64_t(kHidden) * 2;
 
         ninfer::DeviceBuffer scratch_buffer(
-            ninfer::ops::detail::ggml::routed_swiglu_workspace_bytes(kTopK, kInter, kExperts,
+            ninfer::ops::detail::ggml::routed_swiglu_workspace_bytes(kTopK, kInter, kHidden, kExperts,
                                                                      kTokens) +
             512);
         ninfer::MemoryArena workspace(

@@ -6594,3 +6594,74 @@ HEAD = d6569ff4b（未改）；"后" = 本文档这一版。596 token 的两列�
 **D. 下一步（单一改动）**
 
 down 走 gate/up 台账 101 的"按专家分组 + 行分块"：`src/ops/moe/ggml/ggml_experts.cu:650-656` 的发射（`dim3 down_grid((hidden+tile-1)/tile, tokens)`）改成 `(·, jobs)` + `groups` 表，新内核放在 `:468` 旁边，**slot 循环保持最外层**（job 内含同一 slot 的 64 行 token）⇒ 每个 token 的加法顺序仍是 slot 0→7，逐位不变。预期：down 的权重流量降 ~64×（每 (expert,行块) 读一次，而不是每 token 每 route 一次），43.6 s → **3-6 s**（gate/up 双倍 FLOP 是 3.06 s），FFN 154.6 → ~115 s，预填充 **21.8 → 28-30 tok/s（1.3-1.4×）**；金标准按构造应保持 MATCH。
+
+### 2026-11-29 106. down 投影改成"按专家分组 + 逐路由点积 + 按 slot 顺序合并"：**908 → 42.9 ms/层（21.2×）**，down 字节 **21.64 GB → 215.7 MB/层（100×）**，隐含带宽 **23.8 → 5.03 GB/s**——它不再是链路项，剩下的是标量点积本身
+
+**A. 结论**
+
+1. **先改正台账 105 的"454 ms/层"**：那个数把 96 条 `[moe-block]` 一起除了。同一份日志（`.temp/route105/c4096dbg.out.log`）里 **tokens=3493 只有 48 条**（另一 48 条是生成 1 token 的 `tokens=2`）。按 48 条重算：**down 43.58 s / 48 层 = 908.0 ms/层（中位 524.2，min 65.1，max 2659.6）**，gate_up 3.05 s / 48 = **63.6 ms/层**。本台账后续一律用 908，不再用 454。
+2. **目标价的算术对得上，而且旧值正好落在链路上**。down 每层字节 = 该层全部路由 ×（每条路由都读整张 down 矩阵）：3493 列全层 34930 行，实测 routed=34930/层、352 个专家/层，down 矩阵按格式 460,800 B（Q2_0，180 B/行）或 921,600 B（IQ4_NL，360 B/行）⇒ **21.64 GB/层** ÷ 0.908 s = **23.8 GB/s**，就是链路自己的 22.7 GB/s（台账 102 的 Strata 地板）。**旧 down 是"链接在搬 100× 冗余字节"**，不是算不动。
+3. **改完之后一位不差，且字节下来 100×、时间下来 21.2×**：down **42.9 ms/层（中位 31.2，min 14.3，max 112.6）**，字节 **215.7 MB/层**（每个专家的 down 行每层读一次，服务它的全部路由），隐含 **5.03 GB/s = 链路 22.7 的 22%**。gate_up 63.6 ms/层（未动，与旧值同）。层墙中位 **1447 → 604 ms**，预填充 **21.8 → 29.4 tok/s（+35%）**，1024 档 **32.1 → 52.3 tok/s（+63%）**。金标准 24 id 两版实现都 MATCH。
+4. **没到 20 ms，而且"20 ms 是链路时间"这个前提在本档已经不成立**（这是本条的实测更正）：3493 列 down 要 56.4 GMAC，20 ms 需要 **2.82 TMAC/s**；现在 **1.31 TMAC/s**（gate/up 同一套 `dot32` 是 **1.80 TMAC/s**），差 **2.15×**。字节侧反而富余：20 ms 只需 10.8 GB/s（链路 47%）。所以缺的是算术，不是带宽——见 D 的 ncu 证据。
+5. **1024 档已经达标**：down **16.6 ms/层**（133.8 MB、8.08 GB/s），因为 1024 列时每个专家只有 ~28 条路由，字节/点积比高（1.7 B/MAC 对 3493 的 0.6 B/MAC），所以那一档更靠带宽、绝对量更小。**"<20 ms"的判据在 1024 档满足，在 3493 档还差 2.1×**。
+
+**B. Strata 的 down 到底怎么做的（先读后改，引用按当前树 `H:\TeleAgentWorks\.temp\strata-official`）**
+
+1. **work item = 一个专家的至多 64/128 条路由 × WR 行权重**：`engine/src/prefill/moe_fused_iq.cu:849-863`。行由 `group()` 按专家打成 64 行 tile（`offsets/tiles/src`），`blockIdx` 走 `tiles × (rows_of_product / WR)`（`:3900-3904`）。一个行的编码只从权重里取一次，进 shared，job 内所有路由读这份拷贝（`:1020-1210` 的 staging ring）。
+2. **gate/up 的 epilogue 直接把 SwiGLU 结果量化成 int8 激活布局写进"H 行"**：`:1341-1403`（64 codes + 两个 scale，每 80 B），**down 再把这个 int8 H 当激活读**——中间量不回 FP32、不另起量化内核。
+3. **down = 同一个 work item 形状，只是 K = n_ff、行 = n_embd，epilogue 是 FP32 写进每路由一行**（`:1404-1419` 写 `dm`）。**不在 down 里跨路由累加**——那是"逐路由部分和"，合并留给后面。
+4. **mma 瓦片**：`m16n8k32` int8（按 16 值一 scale 的格式用 `m16n8k16`），C 初值 0x4B400000（1.5·2^23），所以 int32 点积一次 float 加就变成精确值（`:107-116`、`:8-11`）。tile 由 `pick_ww`（每专家行数 + 卡档）选 256×64 或 128×128。
+5. **流式槽用 fence 不用 sync**：每 ≤32 个专家一次 launch，其中 ≤ring/3 还在 streaming；计算流用 `cudaStreamWaitEvent(m.cs, m.copied[slot])` 绑槽（`engine/src/prefill/prefill.cpp:5777-5859`，`wait_copied` 的定义在 `:7570` 附近），槽在 `used[slot]` 记录之后才 `give_back`。
+
+**C. 改了什么（`src/ops/moe/ggml/ggml_experts.cu`）**
+
+1. **down 也分组成两趟**（`:571-660`）：`routed_swiglu_down_grouped_kernel`（`:580`）的 `blockIdx.y` 是一个 job（同一专家、至多 `columns`=64 条打包路由），`blockIdx.x` 是 d 切片内的一块；每 warp 把一行 down 编码搬进 shared（`staged_rows`，外部共享内存，每 warp 两行）再对 job 内每条路由点积，**结果只写点积本身**（不带系数）到 `contrib[packed_route][d]`。
+   - 为什么不能照抄 Strata 的"slot 循环留在 job 里"：一个 job 的行来自**不同 slot**，在 job 内累加就是把 10 项的加法换成专家序。**这就是台账 101 F 说的"改成先乘后加就是两次舍入"**，所以换成"部分和 + 按 slot 合并"。
+2. **合并内核**（`:637`）：`routed_swiglu_down_reduce_kernel`，一个 CTA 一个 token，`sum = __fmaf_rn(coef[slot], contrib[slot], sum)` 按 slot 0→9，之后按 `mode` 加残差/写 BF16。
+   - **逐位的构造性证明**：参考内核那一句 `acc += coefficients[..] * warp_row_dot(..)` 编译成**一条 FFMA**——`build-win/.../ggml_experts.cu.obj` 抽出的 sm_89 cubin 里 `routed_swiglu_down_kernel` 的 `0x15580: FFMA R18, R16, R4, R18`（本机 `cuobjdump -xelf` + `nvdisasm`）。所以"存点积、再发同一条融合乘加"与原来同一次舍入；点积本身是同一个 `warp_row_dot`（暂存只换地址不换内容/归属）。
+3. **d 切片把 contrib 压到 71 MiB**（`:571` `kDownContribColumns=512`）：down 的第 d 行只属于它自己，按 d 切片**不会多读一个权重字节**，只是把 scratch 有界——3493 列全行要 357 MB，切片后是 71 MiB，仍随 5 个切片各写读一遍。
+4. **两行一 warp**（`:474` `warp_row_dot_two`，`:604-628` 使用）：同一个 lane→group 映射、同一个归约树上两个累加器，激活组只读一次。ncu 说这条内核每发一条指令要等 8.7 周期、48 个寄存器、活跃 warp 只有 48.5%，两行给的是第二条独立链。实测 **51.7 → 44.3 ms/层（−14%）**，预填充两档都在带内。
+5. **计价**：`routed_swiglu_workspace_bytes(top_k, intermediate, hidden, experts, tokens)`（`ggml_experts.h:47`、`:718`）把 contrib 算进同一个 span；`Plan::Ggml::hidden`（`cuda/dispatch.h:22`、ggml shape dispatch `:16/:22`、`entry.cpp:33`）与 launch 同源。工作区峰值 153.8 → 233.8 MiB（按 4096 token 的切片价）。
+6. **诊断**：`NINFER_MOE_BLOCK_DEBUG` 的 `[moe-block]` 追加 `down_mb/down_gbs/experts/routed/down_tmacs`（`:880-905`），字节数**从核内那张 `groups.offsets` 表数出来**（有路由的专家数 × H × 行字节），不是估的。
+
+**D. 20 ms 还差在哪：ncu + TMAC/s 的逐项**
+
+ncu（`--kernel-name regex:down_grouped`，742 列，grid (4,627)，1.86 ms 一次 launch）：
+
+| 项 | 实测 | 含义 |
+|---|---|---|
+| `gpu__time_duration` | 1.856 ms | 一个 d 切片 |
+| `sm__inst_executed` | 560.4 M warp-inst | 2.43 GMAC ⇒ **7.4 条 lane-指令/MAC**（`dot32` 每个值一次 `d*value` 乘 + 一次 fma + 一次 BF16 抽取） |
+| `sm__throughput` | **26.4%** | 发射/管线只用掉四分之一：不是算力打满，是等 |
+| `smsp__average_warp_latency_per_inst_issued` | **8.68 周期** | 每 warp 一条指令要等 8.7 周期（K=640 只有 20 个 group/32 lane，一条依赖链） |
+| `launch__registers_per_thread` / 占块 | 48 / **5 块/SM** | 占空上限 40 warp；`waves_per_multiprocessor` 3.92 ⇒ 网格只有 ~4 波，爬升/收尾吃掉一截 |
+| `sm__warps_active` | **48.5%** | 实际在飞的 warp 只有一半 |
+| `dram__bytes_read/write` | 38.2 / 5.4 MB | 切片 1.86 ms ⇒ ~20 GB/s，HBM（~1 TB/s）远没到；**4 字节的 contrib 落点没有放大**（L2 把同一 route 的 32 B 邻列并起来了），所以下面那条"scattered write"不是问题 |
+
+⇒ 结论性判断：**字节侧已经做完了**（215.7 MB/层、5.03 GB/s，链路 22%）；**缺的是标量点积的指令数/占空**。逐位前提下的余量：products 行预展宽成 FP32 进 shared（去掉每值一次 BF16 抽取，约省 1/4.5 条指令）、把 48 寄存器/5 块与 3.9 波的占空推开——乐观估计合计 **1.2-1.3×（≈34-36 ms）**。**再往下的 1.7× 必须动算术**，而且两条都破逐位：(a) 填满 32 lane（K=640 只够 20 个 group，换 lane→group 映射就换 k 求和顺序）；(b) int8/mma（`m16n8k32` 把 32 个乘积累在一个 int32 里，与"32 次 float fma"不同——Strata 自己就那么做，所以它的注释写着求和序不同）。**这就是 20 ms 与逐位金标准在这一条上不可兼得的点，写在这里而不是悄悄放弃逐位。**
+
+**E. 实测（RTX 4090 / sm_89 / `qwen4exp-iq3_xxs-v6` / `NINFER_BUDGET_EXPERT_MB=15000` `NINFER_EXPERT_HOST_ARENA_MB=9000` `NINFER_MOE_ROW_BLOCK=64` / `--max-new 1 --greedy --kv-dtype fp8 --max-context 8192`，同一 prompt 3495 token）**
+
+| 项 | 前（HEAD 9745429bb，48 条 3493 列） | 后 |
+|---|---|---|
+| 金标准 24 id | MATCH | **MATCH**（单行/两行两版都跑） |
+| down ms/层 | **908.0**（中位 524.2，max 2659.6） | **42.9**（中位 31.2，min 14.3，max 112.6） |
+| gate_up ms/层 | 63.6 | 63.6 |
+| down 字节/层 | 21.64 GB | **215.7 MB**（100×↓） |
+| down 隐含带宽 | **23.8 GB/s**（= 链路 22.7） | **5.03 GB/s**（链路 22%） |
+| down TMAC/s | 0.06 | **1.31**（gate_up 1.80） |
+| 1024 档 down ms/层 | 未单独量（旧内核同形，按行数外推 133 ms） | **16.6**（133.8 MB，8.08 GB/s，已达 <20 ms） |
+| 层墙中位（4093 列） | 1447 ms | **604 ms** |
+| 预填充 chunk 4096 | 21.8 tok/s（160.2 s） | **29.4**（118.7 s；带 debug 同步 29.1） |
+| 预填充 chunk 1024 | 32.1 tok/s（108.7 s） | **52.3**（73.9 s；带 debug 同步 51.4） |
+
+- 每层的路由数/专家数（实测，48 层）：`routed=34930`（除第一层 9559，那一层还有 CPU 腿在跑）、`experts=352`。down 矩阵按格式 460,800 B（Q2_0，180 B/行，多数层）或 921,600 B（IQ4_NL，360 B/行，少数层）。
+- 预填充剩下的墙不在 MoE：4093 列一层 604 ms，其中 gate_up 63.6 + down 42.9 = 107 ms（18%），其余是 `route`/`ensure`/注意力（`[ffn] route 328-556 | ensure 135-162 | mask 0.1`）。
+
+**F. 仍开放**
+
+1. **3493 档 42.9 ms ≠ 20 ms**，逐位路径的上限估计 34-36 ms（D 节）；**要 20 ms 就得放弃逐位**（`m16n8k32` 或重新分配 lane），这是待拍的决策，不是实现缺口。
+2. **contrib 的 357 MB 全行形态没被采用**，现在按 512 列切片（71 MiB）；切片本身零字节代价（down 行按 d 独立），但如果以后 `hidden` 变宽或 token 变多，`kDownContribColumns` 要跟着价。
+3. **`info->direct` 的兜底**：`direct!=0` 时两个分组内核都直接返回（与 gate/up 分组内核同形），而 ggml 路 `GroupedPlan::adaptive=false` ⇒ `direct` 恒 0；若将来打开 adaptive，reduce 会读到旧 contrib，需要在这里加一条显式判据。
+4. **1024 档的 down 是 8.08 GB/s**（比 3493 档的 5.03 高）：那一档每专家 ~28 条路由，字节/点积比高 2.8×，所以链路份额更大；若再往宽块走，down 会更快变成算术项。
+5. **ncu 的 3.92 波**：`tile=128`、grid `(d_slice/tile, jobs)`，越宽的块波数越多；把 `tile` 抬到 256 或让一个 block 吃两个 job 可以推高占空，本步没试（本步只做了两行一 warp 这一项，+14%）。

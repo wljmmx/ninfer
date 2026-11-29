@@ -12,13 +12,18 @@ constexpr int kGgmlFirst = 1;
 constexpr std::array kAllocationBoundaries{kGgmlFirst};
 constexpr int kTopK         = 10;
 constexpr int kIntermediate = 640;
+constexpr int kHidden       = 2560;
 constexpr int kExperts      = 512;
 
 Plan select_plan(int tokens, bool shared) {
     (void)tokens;
     Plan plan;
     plan.implementation = kernel::ExpertImplementation::GgmlBlock;
-    plan.ggml = {.top_k = kTopK, .intermediate = kIntermediate, .experts = kExperts, .shared = shared};
+    plan.ggml = {.top_k        = kTopK,
+                 .intermediate = kIntermediate,
+                 .hidden       = kHidden,
+                 .experts      = kExperts,
+                 .shared       = shared};
     return plan;
 }
 
