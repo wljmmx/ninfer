@@ -3317,6 +3317,17 @@ public:
             }
         }
         std::fputc('\n', stderr);
+        if (last == kStops || tau <= 0.0) {
+            // A pass narrower than the first stop has no curve to fit, so it prints no projection
+            // rather than the ceiling dressed up as one.
+            std::fprintf(stderr,
+                         "[union] projection: none (this pass is too narrow for the curve; "
+                         "ceiling=%lluMiB)\n",
+                         static_cast<unsigned long long>(ceiling >> 20));
+            std::fflush(stderr);
+            open_ = false;
+            return;
+        }
         std::fprintf(stderr, "[union] projection");
         for (const std::uint64_t width : {4096ULL, 8192ULL}) {
             double fraction = 1.0;
