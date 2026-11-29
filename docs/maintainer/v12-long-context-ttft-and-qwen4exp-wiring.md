@@ -6347,4 +6347,123 @@ prompt = 同一段落重复 3/12/24 次，`--max-new 1 --greedy --kv-dtype fp8 -
 - T 的自适应还留在整数路（`kGroupedFirst=47`、`columns=64/32`）；GGML 侧本次只按 env/默认 64，未按 tokens 分档。
 - `NINFER_MOE_BLOCK_DEBUG` 的 `jobs` 读回会同步，默认关，只作诊断。
 
+### 2026-11-29 102. 预填充 100× 差的逐段归因：Strata 的每层 wall = 它自己那一层的链路时间（链路 100% 占空），我们的链路占空 ~15%（8.6 GB/s、每层 34 轮 host 往返、层内不重叠），而 `mask`/`route` 两个计时器量的是同一批字节的排空
 
+**A. 结论（先给答案）**
+
+1. **Strata 的预填充是"链路时间"本身**。它自己的日志给了地板：`prefill: CPU share rule: the card's link reads 22.7 GB/s and 15497 of 24576 experts are not on it (26.9 GB, a stream floor of 1188 ms)`；实测 4019 token 读 1056-1110 ms（3619-3807 tok/s）、16058 token 读 2851-2863 ms（5608-5633）。4019 token 的块**必须把该块全部非驻留专家搬一遍 = 26.4 GB**（48 层 × 323 专家 × 1.74 MB），而 26.4 GB / 1.064 s = **24.8 GB/s ≈ 链路自身的 22.7 GB/s**。⇒ 22 ms/层 = 549 MB/层 ÷ 22.7 GB/s = 24 ms。**每层的时间就是这一层自己的字节过链路的时间**，GEMM、host 分组、KV 写入、路由回读全部藏在别的层的拷贝后面。
+2. **我们同一件事付了三次**：字节本身只占 22.7 GB/s 地板下的 12.3 ms/层（265.76 MiB），我们付的是 **32.5-71.6 ms**（8.6 GB/s → 3.9 GB/s），然后 GEMM（47 ms）与链路互斥（同一条流），再然后 host 侧 `collect` 47 ms（artifact→pinned 只有 2.86 GB/s）+ 每层 34 轮上传往返。逐项实测见 B 节。
+3. **是否"实现错了"：是，三处，且都能从代码点名**（D 节）：(D1) 专家上传提交在**计算流**上、只有 1 个 turn 在飞（`expert_cache.cpp:2133/2146` 的 `stream` 就是 `execution.stream`；`wait_for_progress` 只等两轮之前的那个 slab，`:2018`），Strata 是**独立 copy 流 + 512 槽 ring + 设备侧 fence**（`prefill.cpp:2512`、`:4739`、`:4930/:5819`）；(D2) 一个 upload turn 被 `kUploadBatch = 16`（`expert_cache.cpp:266`）切成 **33.8 轮 host 循环**（`wait_for_progress` `:2290`，实测 `rounds=33.8`），444 个 key 要 34 次往返；(D3) 每层花 **47 ms、128.60 MiB** 把专家从 artifact 填进 pinned 层（2.86 GB/s），而这一层的 CPU 半**一个路由都没算**（`host_routes=0.00`、`[ctl] cpu leg: layer-level=0/0`、`cpu 0.0`），填进去的唯一后果是让设备内核把这几百个专家**按 980 字节的行在 PCIe 上逐行取**（`ggml_experts.cu:224-227` 走 `bank.host_codes` 别名）。
+4. **台账 100/101 里"mask 121-381 ms 是最大的一块"这条判断要作废（不是数字错，是归类错）**：`mask` 的区间是 `ensure` 之后到 `grouped` 内核提交之前，唯一能阻塞的动作是 `fetch_host_routed_rest` 里的 `cudaStreamSynchronize`（`ffn.cpp:1802` → `:524/:535`）；当这一层路由全部可寻址时（本次实测 `mask 0.1`），同一个排空就落到**下一层** `route` 的同步上（`ffn.cpp:1729-1732`）。**同一个 drain 先到先算**，所以两套数字（121-381 / 73-235）是同一批字节的两种记账。真正的物理量是"每层上传了 265.76 MiB、需要一个同步去等它落地"。
+
+**B. 我们的逐段实测（HEAD 1ec54f50e，455 columns，457 token，`--max-new 1`，`NINFER_BUDGET_EXPERT_MB=15000` `NINFER_EXPERT_HOST_ARENA_MB=9000`）**
+
+两条短跑，金标准与数值不动，只开计时：
+
+| 跑 | 环境 | 结果 |
+|---|---|---|
+| A | `NINFER_STAGE_TIMING=1 NINFER_SPLIT_TIMING=1` | 457 token / 29.4 s = **15.6 tok/s** |
+| B | 再加 `NINFER_UPLOAD_TIMING=1 NINFER_UPLOAD_BENCH=1` | 457 token / 23.8 s = **19.2 tok/s** |
+
+`[ffn]` 逐层（8 层窗口，ms/层）：
+
+```
+A: 1750.3 (route 149.4 | ensure 231.9 | mask 0.5 | device 0.2 | cpu 1368.2 | shared 0.1)   ← 冷首层
+A:  262.4 (route  76.4 | ensure 186.0 | mask 0.1 | device 0.0 | cpu 0.0 | shared 0.0)
+A:  284.6 (route  73.1 | ensure 211.3 | mask 0.1 | ...)
+A:  476.1 (route 214.0 | ensure 262.1 | mask 0.1 | ...)
+A:  390.2 (route 235.5 | ensure 154.6 | mask 0.1 | ...)
+A:  277.1 (route 184.3 | ensure  92.7 | mask 0.1 | ...)
+B:  139.0 (route  74.4 | ensure  64.5 | mask 0.1 | ...)
+B:  148.1 (route  73.1 | ensure  74.9 | mask 0.1 | ...)
+B:  303.3 (route 208.6 | ensure  94.6 | mask 0.1 | ...)
+B:  320.9 (route 229.1 | ensure  91.7 | mask 0.1 | ...)
+B:  257.5 (route 183.4 | ensure  73.9 | mask 0.1 | ...)
+```
+
+三个计时器的**内容**（代码）：
+
+| 段 | 代码区间 | 里面真正跑的东西 | 实测 | 谁占主导 |
+|---|---|---|---|---|
+| `route` = `ffn_t0 → ffn_t_fetch` | `fetch_ids_only`（`ffn.cpp:326-338`）：`copy_bytes` 32×455 个 id（18.2 KB，~5 µs）→ **`cudaStreamSynchronize`（:336）** | 路由内核（0.6 GFLOP，~10 µs）+ **把上一层留在计算流上的一切排空**：上一层的 upload turn 尾巴 + 上一层 `routed_swiglu`（gate/up 23.5 + down 23.6 = 47 ms，台账 101 D） | **73-235 ms** | 100% 是等待；自身工作量 < 0.02 ms |
+| `ensure` = `ffn_t_fetch → ffn_t_ensure` | `ensure_split`（`expert_stream.cpp:3445`）＝集合/目标（`:4163-4233`，`layout`）+ 发布（`:4278-4298`）+ `cache_->prepare`（`:4366`）+ `wait_for_progress`（`:4380`） | `[split] layout=208.335ms`（`fill 135.919`，其中 `ensure_us 48407` = host 层填充 47 ms；`targets 207.2`）+ `[split] upload prepare=0.006 wait=71.571 keys=444 uploaded=399 bytes=276885504` | **64-262 ms** | ①upload turn 的等待（32.5-71.6 ms）②host 层填充 47 ms ③剩下的 host 记账 60-90 ms |
+| `mask` = `ffn_t_ensure → ffn_t_mask` | `addressable` 三重掩码快照（`ffn.cpp:1758-1770`）+ `missing` 扫描（`:1771-1782`）+（split 分支）`fetch_host_routed_rest` 的同步（`:1802`）+ 掩码 H2D（`:1809`） | 全可寻址时：一次 host 循环（3×512 比较），**0.1 ms**；有路由不可寻址时：second-phase D2H 的 `cudaStreamSynchronize`，此时它替下一层的 `route` 付了那个排空 | **0.1 ms（本次）/ 121-381 ms（台账 101）** | 分支决定，不是物理量 |
+| `device` / `cpu` / `shared` | `routed_swiglu` 提交（`ffn.cpp:1790/1818`）→ 时间戳 | 提交是异步的，所以读 0.0；那 47 ms 在下一层的 `route` 里 | 0.0 | — |
+
+上传侧的三个硬读数（跑 B，`NINFER_UPLOAD_TIMING=1`）：
+
+```
+[wait] 32.477ms/layer rounds=33.8 staged=518.0 bytes=265.76MiB/layer     ← 每层 33.8 轮 host 循环
+[fill] read=128.60MiB/layer fill_ms=47.16 rate=2.86GB/s                  ← artifact→pinned 层，单核速度
+[slab] sync=2..13us/call armed=1 picked=16                              ← 每轮 16 个 key（kUploadBatch）
+[bench] 4 MiB into pinned: serial 13.28 GB/s | pool 8.26 GB/s            ← memcpy 天花板，不是瓶颈
+```
+
+- **每个专家每层搬 2.03 MiB**（`276885504 / 399 = 694 KB` 一个矩阵 × 3 个 bank = 2.03 MiB），与 Strata 的 1.74 MB/专家同量级 ⇒ **字节模型不是差异的来源**。
+- **每条 token 每层 610 KB**（278.7 MB / 457），Strata 137 KB（549 MB / 4019）⇒ 差 4.4×，来源是**块的摊薄**：Strata 一块 8192（`prompt chunk auto: 8192 tokens, a 512-slot ring`），我们默认 1024（`text.cpp:3174` 的串行块循环 `len = min(chunk, T - t0)`，实测 `[pass] ... chunk=1024`）。台账 100 已经量到**反向**：3652 token 上 `--prefill-chunk 4096` 是 15.5、1024 是 19.7 —— 因为我们的每层字节随 T 超线性长（池只坐 206/512，T 一大就几乎整层都要搬），摊薄跑不过增长。
+- 换算成同单位（ms/层/1k token）：跑 A **1335**、跑 B **1085**（457 token 摊）；台账 101 的 3556 token 档（35.4 tok/s）= **588**。Strata 4019 档 = **5.63**，16058 档 = 3.71。⇒ 457 token 上 **193-237×**，3.5K 上 **104×** —— "100×" 是 3.5K 那个点，短提示词上更差。
+
+**B2. 对照表（同一台机、同一工件；单位统一为 ms/层 与 ms/层/1k token）**
+
+我们一列全部是本次实测（455 columns / 457 token，稳态 `[ffn]` 中位与块均两行都给）；Strata 的日志**没有逐段 trace**，只有块级总时，所以它的分项一律写"未测"，能给的只有**由它自己的字节数算出的下界**（不是实测分项）。
+
+| 阶段 | 我们 ms/层 | 我们 ms/层/1k token | Strata 同单位 | 倍率 | 机制 | 证据 |
+|---|---|---|---|---|---|---|
+| **预填充合计（稳态）** | 253（中位） | **553** | **5.63**（4019 档 = 0.270 ms/token） | **98×** | Strata 的层 wall ≈ 它自己的链路时间；我们的 ≈ 链路 + GEMM + host 记账串起来 | `[ffn]` 中位；日志 `4019 tokens ... read in 1056-1110 ms` |
+| **预填充合计（块均，含冷层）** | 496-612 | **1085-1335** | 5.63 | **193-237×** | 前几层付首次填充（首层 1575-1750 ms，`cpu 1347-1368`） | 跑 A/B 总墙钟 23.8 / 29.4 s |
+| 预填充合计 @3.5K（台账 101） | — | **588**（35.4 tok/s） | 5.63 | **104×** | "100×" 就是这个点，短提示词上更差 | 台账 101 C 表 |
+| `route`（host 往返 + 上一层排空） | 73-235（中位 183） | 160-514（中位 **401**） | 未测（同位置是 `prefill.cpp:5938` 的 ids 回读，被 copy 流盖住） | — | 自身工作量 < 0.02 ms（18.2 KB + 0.6 GFLOP 路由），其余全在排空上一层 upload 尾巴 + 47 ms GEMM | `ffn.cpp:326-338`、`:1892-1904` |
+| `ensure`：upload turn 等待 | 32.5-71.6 | 71-157 | 未测（拷贝在 `m.copy` 上，且从不等它们落地） | — | 265.76-276.9 MB/层 @ 8.6 GB/s（另一窗口 3.9） | `[wait]`、`[split] upload wait=` |
+| `ensure`：host 层填充（artifact→pinned） | 47.2 | 103 | 未测（无此步：非驻留专家直接 DMA 进 ring 槽） | — | 128.60 MiB @ **2.86 GB/s**（单核），且这一层 CPU 半 0 路由 | `[fill]`、`ensure_us 48407` |
+| `ensure`：其余 host 记账 | 35-90（一次窗口 87.5） | 77-197 | 未测（每层只有 `++cnt[e]` over T·K） | — | `wanted[]`/`targets` 的 3×512 排序与扫描；**未细分** | `expert_stream.cpp:4123-4241` |
+| `mask` | 0.1（本次）/ 121-381（台账 101） | 0.2 / 265-834 | 未测（无掩码重建：`fused::group` 或 `rs_gate`，全块一份） | — | 分支决定：全可寻址时 0.1；有缺路由时它替下一层付那个 drain | `ffn.cpp:1758-1812` |
+| `device`（routed GEMM 提交） | 0.0（真实 47，计入下一层 `route`） | 103 | 未测（同层 GEMM 被拷贝盖住） | — | 提交异步 ⇒ 读 0 | `ffn.cpp:1790/1818`；台账 101 D |
+| 专家字节/层 | 278.7 MB | **610 KB/token** | 549 MB → **137 KB/token** | 字节 **4.4×** | Strata 一块 8192 摊一次；我们一块 1024，且每层 34 轮 × 16 个 | `[wait] bytes=`、`[split] bytes=`；`text.cpp:3174` |
+| 链路有效速率 | 8.6 GB/s（另一窗口 3.9） | — | **22.7 GB/s**（日志地板口径，实测 24.8） | **2.6×** | 见 D1 | `[wait] 265.76MiB/32.477ms`；日志 `the card's link reads 22.7 GB/s` |
+
+读法：**字节 4.4× × 速率 2.6× = 11.5×**（(b) 项），剩下的 **~9×** 是 (a) 项 —— 链路占空 15% vs 100%。两项相乘 ≈ 104×，与 3.5K 档实测的 104× 对得上。
+
+**C. Strata 的预填充管线（代码到 GEMM 逐段，engine/src 行号）**
+
+1. **块策略与块级流水**：`Prefill::run` → `run_impl`（`prefill.cpp:4214`）。块大小 `--prefill auto`，日志实测 `chunks stay at 8192`（RAM 不够回落到 8192，`STRATA_NV_CHUNK` 可到 32768）；`stream_all = m.ring > STAGE && T >= stream_all_min()`（`:4629`），本工件 `stream_all_min()=6144`（`--help` 之外由 `STAGE`/ring 规则给，`:648`）。**块内全层共用一条"整个块的非驻留专家"序列**（`:4666-4724`，`seq` 按 (层, 专家 id) 排好，入口 k 落 ring 槽 `k % ring`），所以一个块的专家字节只按"该块路由到的专家"付一次。块与块之间另有 layer-major 超级块路径（`:8063` 的注释把默认路径的代价写死：每块 25-34 GB），这条默认没开。
+2. **谁发拷贝**：**独立线程 + 独立 copy 流**。`cudaStreamCreateWithFlags(&m.copy, cudaStreamNonBlocking)`（`:2512`）；发出者是 `std::thread`（`:4831`，线程名 `strata-issue`），每个专家一次 `cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy)`（`:4739`），源是 **pinned 就直发**（`en.job < 0`），非 pinned 才过 `Stager` 的 pinned 缓冲（`:4742-4744`，15 个 pool worker）。**计算线程从不自己发专家的拷贝、也不等它**。
+3. **ring 深度与"拷贝不抢跑"**：ring = `m.ring` 槽（本机日志 `512-slot ring`；`ring_slots()` `:843`），槽复用由 `cudaStreamWaitEvent(m.copy, m.used[used_of[sl]], 0)`（`:4737/:4893`）在**设备侧**排；可选的 `STRATA_PREFILL_ROUTED_STREAM`（`routed_stream.hpp:20-32`）把"还没发、且本块没有 token 路由到"的入口丢掉（默认关，实测丢弃率 47%@1045、35%@2K、15%@8192）。
+4. **消费者怎么等**：**只等设备侧 fence**。`wait_copied(k, slot)` = `cudaStreamWaitEvent(m.cs, m.copied[slot], 0)`（`:4928-4930`；稀疏记事件时等"第一个 ≥k 的已记录入口" `:4936-4939`）；fused 批量路**一批只等一次**（`:5815-5820`，注释原文 "one copy stream, in order: the batch's last blob covers the others"），组路 `group_resident` 时同样一次（`:7526-7529`）。**没有一次 `cudaStreamSynchronize` 是为了等专家字节**。
+5. **一个工作项多大**：`moe_fused_iq.cu:110-116` —— 16 warp × 512 线程，每 warp 64 行权重；**一个 work item = 64·WW 行权重 × (256/WW) 行路由**（256×64 或 128×128，按每专家行数 `pick_ww` 选），也就是**一份权重字节服务最多 256 条路由**；int8×int8 `mma.sync m16n8k32`（`:20-21`）。批量：`per_launch` 最多 `fused::kMaxBatch`=32 个专家一次 launch（`:5788-5794`），且**一份 launch 里最多 `ring/3` 个是流进来的**（`:5781`，注释："the next batch's blobs arrive while one computes"）。
+6. **路由在哪产生、多久一次**：路由器在**设备上**（`:5587` `route(m.logits, m.ids, m.w, T, n_expert, m.cs)`，无同步）。**每层一次 host 回读**只在 host 分组分支上：`m.up_ring.d2h_sync(...)` + `cudaStreamSynchronize(m.cs)`（`:5871-5875`、`:5938`）—— 本 4019-token 块（< 6144 走 staged 入口）就走这条；fused int8 路则分组也在设备上（`fused::group` `:5777`），**整层零 host 往返**。这是本文最关键的一条：**Strata 在同样配置下也有一层一次 host 同步，和我们一样；差别不在同步次数，而在那条同步旁边有一条永远不空的 copy 流。**
+7. **每层到底"同步"了什么**：①`:5938` 的 ids 回读（host 分组用，一层一次）；②`cudaStreamWaitEvent`（设备侧，专家拷贝 `:4930`、槽复用 `:4737`、KV staging `:4606-4607`）；③`give_back` 把 `a_consumed` 还给发出线程（`:4942-4946`）。**没有任何一处是"把 GPU 排空再去读主机"**，也没有每层重建掩码（掩码就是 `rs_gate`/`fused::group` 的设备表，全块一份）。
+8. **KV 怎么写**：每层一次 `kv_append`/`kv_append_q4` 在计算流上（`:5286-5300`），`qsa` 层预取走 `m.kv_copy` 流 + `cudaEventRecord(m.kv_ready)`（`:4611-4617`），读取端用 `cudaStreamWaitEvent` 等（`:4606`）。日志 `KV streaming: 32768 of 131072 cells per QSA layer in VRAM`。
+
+**日志能拆到什么程度**：`strata-iq3_xxs.log` 只有块级口径（`prompt N tokens ... read in X ms`），**没有逐段 trace**，所以下面这条拆法只用"它自己的地板 + 它的字节数"，不冒充实测分项：4019 token 块 × 48 层 × 323 个非驻留专家 × 1.74 MB = 26.4 GB ÷ 22.7 GB/s = 1163 ms ≈ 实测 1056-1110 ms（差 < 5%，说明这一块基本只付了链路）。其余各段（GEMM、host 分组、KV、路由）在此口径下**≤ 0，即被藏掉了**——这正是"重叠"的定义。
+
+**D. 判决：~100× 的构成**
+
+| 成分 | 占多少（3.5K 档 588 ms/层 → 5.63 ms/层/1k） | 证据 |
+|---|---|---|
+| (a) **算法性串行 + 零重叠**（一层一次 host 往返把链路与算力互相锁死；upload turn 只有 1 个在飞） | **最大项**。链路占空 ~15%（32.5 ms 忙 / 253 ms 层），Strata ~100%（22 ms 层 ≈ 24 ms 链路） | B 节 `[wait]`/`[ffn]`；`expert_cache.cpp:2018/2133/2146` |
+| (b) **专家字节重读 + 带宽** | 链路本身只有 22.7 GB/s 的 1/2.6（8.6 GB/s 实测，另一窗口 3.9）；每 token 字节多 4.4×（610 KB vs 137 KB，块 1024 vs 8192 + 每层 34 轮 16 个一批） | `[wait] bytes=265.76MiB / 32.477ms`；台账 100 的 chunk 4096 反向结果 |
+| (c) **实现缺陷** | 三处，见下 | — |
+
+**(c) 的三处，逐条点名：**
+
+- **D1｜专家上传提交在计算流上，且只等两轮之前**：`ExpertCache::prepare(required_, stream)`（`expert_cache.cpp:1807`）由 `ensure_split` 用**层自己的计算流**调用（`expert_stream.cpp:4366`，`stream` 即 `ffn.cpp:1734` 的 `execution.stream`），拷贝落在 `:2133`（`cudaMemcpyBatchAsync`，`flags = cudaMemcpyFlagPreferOverlapWithCompute` 但**没有第二条流可以重叠**）或 `:2146`（逐片）；`wait_for_progress` 的等待是 `cudaEventSynchronize(impl_->staging_slab_event[slab])`（`:2018`，ping-pong 两个 slab ⇒ 只覆盖**两轮之前**）。于是：这一层的 GEMM 排在拷贝后面、下一层的拷贝排在 GEMM 后面 ⇒ **链路与算力严格互斥**。Strata 的对照是 `prefill.cpp:2512`（copy 流）+ `:4739`（拷贝在 copy 流）+ `:5819`（计算流只挂 `cudaStreamWaitEvent`）。
+- **D2｜一个 turn 被切成 33.8 轮**：`kUploadBatch = 16`（`:266`），`wait_for_progress` 是 `while(true) { progress(stream); if (published) break; }`（`:2290-2295`），每个 `progress()` 只拾 16 个 key（`picked=16`）。444 个 key ⇒ 实测 `rounds=33.8`，每轮一次 `CopyPool::run` 派发 + 一次 slab 同步 + 一次 `drop_prefetches`。这是**可证明的实现问题**（16 不是任何东西的约束，只是数组大小），但它只买到派发开销（每轮 ~2-13 µs 的 slab 同步 + 池派发），**不是 100× 的来源**，本次不改。
+- **D3｜给一个从不运行的 CPU 半付 47 ms/层**：`ensure_split` 的 `targets` 循环（`expert_stream.cpp:4164-4233`）把 207 个"池坐不下的路由专家"交给 `host_->ensure`，实测 `ensure_us 48407`、`[fill] read=128.60MiB/layer rate=2.86GB/s`。而这一层的 CPU 半实际算 0 条路由（`[split-form] ... host_routes=0`、`[ctl] cpu leg: layer-level=0/0`、`[ffn] cpu 0.0`）。填进去之后那些专家并不进 VRAM，而是被**设备内核按行从 host 别名取**（`ggml_experts.cu:224-227`：`if (bank.host_flags[expert] != 0) return bank.host_codes + ...`），这就是 gate/up 23.5 ms 读 321 MB = 13.7 GB/s 的来源（PCIe 零拷贝逐行）。**同一批字节被搬两次**（artifact→pinned 2.86 GB/s，然后内核逐行过 PCIe）。
+- **D4｜计时器归类**（不是性能问题，但是前面几项一直没被看见的原因）：`mask` 与 `route` 都能收到同一个 drain，取决于 `addressable` 是否满（`ffn.cpp:1783` 的 `missing == 0` 分支）。台账 101 F 的 `mask 121-381` 是 split 分支的 second-phase 同步；本次 `mask 0.1 / route 73-235` 是 resident 分支。**建议以后只报 `[wait] bytes/rounds` 与 `[fill] read/rate` 两个物理量**，段名不再用来判断"谁占主导"。
+
+**E. 排序（按"单位工作量能拿回的 tok/s"）**
+
+| # | 改什么 | Strata 的做法（file:line） | 我们改哪里 | 预期 | 验证 | 风险 / 不能照抄的部分 |
+|---|---|---|---|---|---|---|
+| 1 | **上传搬到独立 copy 流 + 加深 ring，计算流只挂 `cudaStreamWaitEvent`** | `prefill.cpp:2512`（copy 流）、`:4739`（拷贝）、`:4937/:5819`（设备侧等） | `core/expert_cache.cpp:2133/2146` 改用内部 copy 流；`wait_for_progress`（`:2275`）改为"等事件"而不是让调用方同步 | 每层拿回 upload(32-72) 与 GEMM(47) 的重叠 ⇒ 稳态 [ffn] 253 → ~180；预填充 **19 → 27-30 tok/s**（层均 496 → ~330） | 金标准 24 id 逐位 + `[ffn] route/ensure` + `[wait] ms/layer` 下降 | 低（同一批字节、同一目的地，只改顺序）。**不能照抄**：Strata 的 ring 大（512 槽 ≈ 870 MB）且靠"丢掉未路由入口"省字节——丢入口会改字节集合，**在我们这里等价于改输入，金标准必破**，不能抄 |
+| 2 | **把每层 34 轮合并成 2-3 轮** | 一批 32 个专家一次 launch（`prefill.cpp:5788-5794`），拷贝侧一个 turn 一口气 | `expert_cache.cpp:266`（`kUploadBatch` 16 → 128/256）+ `:2290` 的循环 | 派发/同步开销去掉（估 3-10 ms/层） | `[wait] rounds=` 从 33.8 掉到 ~4 | 中：slab 要按新批大小报价（现在两 slab × 16 × 0.7 MB ≈ 22 MB，256 ⇒ ~360 MB pinned）。**必须先做 #1**，否则只是把串行段拉长 |
+| 3 | **不再为 0 路由的 CPU 半填 pinned 层；需要零拷贝的专家直接按"一次 DMA 进 VRAM"处理** | 非驻留专家一律进 ring 槽再被内核读（`prefill.cpp:5795-5812` 的 `m.stage_dev[k % ring]`） | `expert_stream.cpp:4164-4233`（`targets` 的来源与 `host_->ensure`）+ `ggml_experts.cu:224-227`（别名读） | 47 ms/层 + 内核逐行 PCIe 的那部分；估算 **-60~90 ms/层** | `[fill] read=` 归零、`[ffn]` device 段可测 | 中高：`addressable` 的语义就是"池或 pinned 层"，抽掉会让 `missing>0` 走 CPU 半 ⇒ 数值路径变（仍逐位一致但慢）。**必须同时保留 pinned 语义**，只把"填"换成"发一次 DMA"，逐位证明靠 24 id |
+| 4 | **块大小按"一层装得下多少专家"重算，而不是固定 1024** | 8192（日志），并可到 32768；`stream_all_min()` 门限 | `text.cpp:3174` 的块循环 + `--prefill-chunk` 默认 | 台账 100 已量到 4096 反向（15.5 vs 19.7）⇒ **先量后改**，我判断收益在 #1/#3 之后才出现 | 三档 prompt × 两种块 | 低（只改块长），但**今天不要做**，会把 4096 的负结果再复制一次 |
+| 5 | **把 `mask` 段拆成"掩码构建 / second-phase D2H / 掩码 H2D"三个计时** | — | `ffn.cpp:1758-1812` 加两个时间戳 | 只是可观测性 | `[ffn]` 多两栏 | 无。**这是为了让 #1/#3 之后仍然看得见残项** |
+| — | 不抄：Strata 的 layer-major 超级块（`prefill.cpp:8063`） | 它把"每块重读整层专家"摊成"每超级块读一次"，但**它自己的注释就写了"只有专家的求和顺序不同（FP32 舍入）"** | — | 预填充可能再 +30-50% | — | **高风险：会破坏逐位**（求和顺序变）。24-id 闸门必破，除非引入新的逐位证明 |
+
+**F. 仍开放**
+
+- `collect`（`layout 208 ms` 里的 `fill 135.919` 除 `ensure_us 48407` 之外的 **87.5 ms**）的构成只有段级读数：候选是 `wanted[]` 的构建/re-rank（`expert_stream.cpp:4123-4146` 的 3 次 512 元素 `stable_sort` + `precedes`）与 `targets` 扫描（`:4164-4206`，`install==false` 时每个 distinct 一次 `cache_->expert_slot`，注释 `:4180` 自己写了"costs a lock"）。**需要再加一个计时器才能定**；本次不下结论。
+- 我们的 8.6 GB/s 与另一窗口的 3.9 GB/s 差 2.2×，两者都是"265-277 MB / 一次 turn 的等待"。归因未做：可能是 artifact 读（2.86 GB/s 单核）落在这个 turn 里的比例不同。跑 B 的 `[fill] 47.16 ms` 与 `[wait] 32.477 ms` **不重叠**（fill 在 `collect`、wait 在 `upload`），合起来 79.5 ms/层。
+- 这次没有改代码：可修的 D2 不在主导路径上（量级 3-10 ms/层），而 D1/D3 是架构级改写，需要按上面的顺序做，并且每一步都要过 24-id 逐位闸门。**没有发现"一行改掉就能拿回一半"的缺陷**——能点名的三处都在 B/E 里写清了，代价也写了。
