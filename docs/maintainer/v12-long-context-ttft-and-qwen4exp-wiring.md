@@ -7531,3 +7531,57 @@ BUDGET_EXPERT_MB=15000 EXPERT_HOST_MODE=pageable ROW_BLOCK=64 GAP_SPLIT=1
 - 分离臂：`-ExtraEnv "NINFER_HOST_FILL_AHEAD=all"`（`prev` / `0` 同理）、`-ExtraEnv "NINFER_SKIP_HOST_FILL=1"`、`-ExtraEnv "NINFER_EXPERT_HOST_ARENA_MB=<MB>"`、`-ExtraEnv "NINFER_UPLOAD_TURNS=<n>"`。
 - 24 id：`run117.ps1 -Tag s_gate24_final -ArgsFile .temp\i117\gate24.args`；PPL：`ppl117.ps1 -Tag pplA_final -Corpus .temp\i114\ppl_small.txt`。
 - 读腿明细：`-ExtraEnv "NINFER_UPLOAD_TIMING=1"`（`[fill] rate=`、`[wait]`）、`-ExtraEnv "NINFER_HOST_FILL_TRACE=1"`（`[host-fill-io]`）、`-ExtraEnv "NINFER_UPLOAD_SRC_DETAIL=1"`（`[host-fill] targets=/jobs=`）。
+
+### 2026-11-30 118. N 层窗口预热：已实现但在本机不成立（第 10 层崩、回读涨到 1.6 GB），已回退；上传腿不是 turn 受限而是字节受限（10.1-11.6 GB/s），每层 ~39 turn 且不随 batch 变化 —— 工作树回到 dc73fb8c5
+
+**A. 结论（先给答案）**
+
+1. **任务 A（N 层窗口 + 预热）按 Strata 的结构做出来了，但在本配置下不可用，已整体回退。** 改法：`ExpertCache` 加一条"ahead"腿（`prepare_ahead` / `await_ahead` / `ahead_in_flight` / `drain_ahead`，`src/core/expert_cache.cpp`，并在 `progress()` 的 turn 事件处按 `ahead_submit` 决定是否给消费者流挂 `cudaStreamWaitEvent`），`ExpertStream` 加 `warm_up_ahead(tokens, stream)`（把它放到 `ffn.cpp` 读路由**之前**：`split_moe_ffn` 的 `fetch_host_routed` 之前、`streamed_ffn` 的 phase-one 之前），猜想的集合 = 上一层自己的 distinct 路由（第 117 条实测覆盖 72%），目标 bank = `bank + j*split_.size()`（j=1..N-1）。实跑：预热从第 2 层开始生效（`[warm] layer=8 banks=3 ids=398 keys=242/layer`），**第 10 层崩**：`text/layers/10 prefill columns=3037: routed_swiglu CPU: invalid route ID or coefficient`，同时主机层回读从 0 涨到 **1.6 GB**（`[upload-src] cum ssd=1625.9MB ondemand=3540`）。
+2. **崩的根因不是预热本身算错，是它踩了座位窗口的既有不变量。** 现在的规则是"一个 bank 的 window 只在它自己的 `ensure` 里移动"（`expert_cache.cpp:1181-1274` `place_window`），移动会整块驱逐 class 内邻居（`:1142-1162` `evict_window`），而"不能被抢"的集合由 `begin_step`（`:1267-1274`）与 `window_frozen`（`:1136-1139`，有预测区/环就全冻结）共同决定。预热在**别的层的 ensure 之前**替它占座，等价于把"占座"和"发布"拆到两次调用；届时的 `set_resident_experts` 既要让猜想的座活到下一层，又要在本层重新安装自己的座，两个要求在同一次 `place_window` 里冲突 —— 结果是本层部分路由失去地址，落进 CPU 半，而 CPU 半拿到的 ids 已经越界（这条崩溃文案只在 `host_routed` 的 ids 非法时出现）。修它需要的是"设备侧占座事务"（占座与发布同一提交、猜想座位有独立的持有/归还），不是本条能给的两天以内改动；按"不做 workaround"的纪律，整体回退而不是打补丁。
+3. **任务 B 的前提（"18.6 turn/层、每 turn 有可摊薄的固定成本"）在本机数据里不成立。** 3039 列实测每层 **~39 个 uploading turn**（467 MB ÷ 12.07 MB/turn），每个 turn **~20.5 个专家**、`run`（CopyPool 主机 memcpy）=0.342 ms、`submit`=0.055 ms；`NINFER_UPLOAD_BATCH` 从 16 提到 64 再到 256，**ops/turn 仍是 20.2 / 20.6 / 20.5**，turn 数一点没降 —— 这不是"每 turn 固定成本"，是整条腿的**字节速率**（10.1-11.6 GB/s）。
+4. **所以 20.4 ms 地板之前还差两件结构性的事，而不是两个参数**：把 RAM→VRAM 的主机整备搬出层线程（Strata 的 issue 线程，`prefill.cpp:4831-4915`），以及把每层路由回读的一次 `cudaStreamSynchronize`（`expert_stream.cpp:3728`）拆开。原因很硬：现在每层是"GPU 算完 → 主机读路由 → 主机整备+上传 → 再发 GEMM"，GPU 在整备与上传的 60-90 ms 里是空的，**窗口再宽也不会变快**，因为被重叠的另一侧根本没有排队的工作。
+
+**B. 任务 A 的设计（照抄结构；本条已回退，位置留给下一次）**
+
+| # | 位置 | 内容 |
+|---|---|---|
+| 1 | `ExpertCache::prepare_ahead(predicted, stream)` | `prepare()` 的猜测版：同一 picker、同一暂存环、同一上传流；`progress()` 的 turn 事件只在 `!ahead_submit` 时 `cudaStreamWaitEvent(consumer, turn)`，猜测 turn 不挡消费者 |
+| 2 | `ExpertCache::await_ahead(stream)` | 把 `ahead_event`（猜测最后一 turn 结束时在 copy 流上记录）挂到消费者流，**设备侧等待一次、无主机同步** |
+| 3 | `ExpertCache::ahead_in_flight()/drain_ahead()` | 窗口移动前必须让猜测的 DMA 落地（否则清空的是正在写的槽）；实跑中恒为空操作，因为猜想比该层早半个层提交 |
+| 4 | `ExpertStream::warm_up_ahead(tokens, stream)` | 取上一 prefill 步的 distinct（跨实例传递：一个 `ExpertStream` 只服务一层，这条是崩溃之外第二个必须知道的形状），目标 bank = `bank + j*split_.size()`，j=1..`NINFER_WARM_SPAN`（缺省 1），并受 `NINFER_EXPERT_WINDOW_LAYERS` 限制 |
+| 5 | `ffn.cpp` 的 `fetch_host_routed` 之前 | 调用点必须在路由回读**之前**：那是唯一"上一层 kernel 还在跑、主机还能干别的"的窗口（`ffn.cpp:1784` 与 `:2267`） |
+
+- 上表 1-3 在 `expert_cache.cpp` 里是纯增量（约 90 行），4 在 `expert_stream.cpp`（约 80 行），5 是两处一行调用；`begin_step` 需要扩到"本层 + 猜想层"的 bank 集合（`expert_stream.cpp` 的安装块）。
+
+**C. 实测（3039 列；同一二进制；WINDOW=1 / pageable / BUDGET 15000 / ROW_BLOCK 64 / chunk 4096）**
+
+| 臂 | layout ms/层 | 其中 wait | prefill tok/s | 上传腿 | 备注 |
+|---|---|---|---|---|---|
+| 第 117 条形态（turns 2, batch 64） | **66.4** | **45.6** | **325.7** | 467 MB/46.2 ms = **10.1 GB/s** | 本条基线，复现第 117 条的 68.1/46.2 |
+| batch 64（显式） | 67.4 | 47.4 | 323.7 | 10.0 | ops/turn 20.6 |
+| turns 8 | 63.4 | 39.5 | 325.0 | 11.6 | 加深环只值 6 ms，与第 117 条 T2..T6 一致 |
+| batch 256 + turns 4 | 61.4 | 38.5 | 319.0 | 12.3 | `one`=3.48 ms/turn 反而涨；tok 在噪声内 |
+| `NINFER_UPLOAD_STAGE=0` | 99.5 | 90.7 | 279.5 | 5.1 | 驱动 bounce，比第 116 条的 9.2 GB/s 更差 ⇒ 手动整备方向是对的 |
+
+- **turn 结构（缺省臂）**：每层 467 MB、~39 turn、每 turn 12.07 MB / 20.5 专家；`pick` 0.004 / `one` 0.053 / `run` 0.342 / `merge` 0.000 ms，`submit` 0.055 ms ⇒ 每 turn ≈ 0.45 ms 主机 + 0.7 ms DMA 等待。
+- **turn 数与 batch 无关**（20.2 / 20.6 / 20.5 ops/turn，batch 16/64/256）⇒ "把 turn 变大"这一半的任务 B 在本二进制上无杠杆；`merge=0.000` 说明 turn 内的切片没有一次能合并（槽 stride 有填充，两个相邻专家的目的地不连续），这才是"每个专家一次 DMA、0.62 MB 一次"的由来。
+- **窗口预热臂**：`[warm] layer=8 banks=3 ids=398 keys=242/layer` 证明它按设计在跑；第 10 层崩，`cum ssd=1625.9MB`（猜想集在主机层没有副本 ⇒ 每次猜都从工件读）。
+
+**D. 链路占空与 20.4 ms 地板**
+
+- 占空：467.7 MB ÷ 46.2 ms = **10.1 GB/s = 22.7 GB/s 的 45%**；层墙 68.1 ms 是地板 20.4 ms 的 **3.3 倍**，其中上传腿自身 2.3 倍。
+- 差在地板的三个具体环节：①主机整备（CopyPool 8 线程，12 MB/turn 用 0.342 ms，即 35 GB/s 的一段一段拷贝）与 ②DMA（0.62 MB/次，~13 GB/s）**串在同一条临界路径上**；③这两段都发生在 GPU 空闲的窗口里（见 A.4），所以"藏起来"需要的不是更宽的窗口，而是**一个与层线程并行的整备者**。
+- 若只做"整备者"（不动层驱动）：按 35 GB/s 整备 + 22 GB/s DMA 并行，467 MB 的最短墙是 max(13.4, 20.6) = **20.6 ms**，即地板本身；层墙会从 68 降到 ~22 ms（compute 之外），3039 列 prefill 上限 ~560-600 tok/s。这是本条给出的下一步，也是唯一能把 30% 占空拉回 95% 的路。
+
+**E. 门禁（回退后的二进制，工作树 dc73fb8c5）**
+
+- **24 id 逐位一致**：`760 1156 369 9859 264 4145 3296 883 264 328 895 938 5968 1 318 7949 4816 310 381 264 82170 364 328 895` —— MATCH。
+- 3039 列复跑 **322.5 tok/s / layout 66.4 / wait 45.6**，与第 117 条同带；**PPL 未复跑**，理由是最终树与第 117 条逐字节相同（`git status` 干净、HEAD dc73fb8c5），本条没有留下任何代码改动。
+- 全部跑法 `Start-Process + WaitForExit(ms)`，超时 `taskkill /T /F`：无一次触发 kill；崩溃臂是进程自己退出（exit=1）。
+
+**F. 仍开放**
+
+1. **窗口预热要落地，先要把"占座"变成设备侧事务**：猜想座位的持有/归还、`begin_step` 的跨层保护、以及 `window_frozen` 对预测区 bank 的全冻结，三处必须一起改；本条的崩溃就是只改前者。
+2. **整备者线程**（上面 D 的最后一段）：这是把上传腿藏到 compute 下面的唯一途径，也是 Strata 与我们的结构差（它有 issue 线程，我们的上传在层线程上）。
+3. **切片合并**（`merge`）需要槽 stride 与 payload 对齐才有意义；不解决它，"更大 turn" 只会变成"更多专家/turn、同样多 0.62 MB 的 DMA"。
+4. 任务 B 的 turn 数在本机由 `required` 的 per-run 分片 × picker 行为决定，不是 `NINFER_UPLOAD_BATCH`；要降 turn 得让 picker 跨 run 取键（同一 smem 阶段），这与 `front` 泵（第 116 条）的按 run 顺序是一对矛盾，需单独量。
