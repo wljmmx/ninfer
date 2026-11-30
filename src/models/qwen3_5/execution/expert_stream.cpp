@@ -4889,7 +4889,33 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     if (async_fill) {
         const auto front_begin = std::chrono::steady_clock::now();
         bool pumped            = false;
-        if (front_gate && cache_ != nullptr && !required_.empty()) {
+        // Ledger 135: NINFER_UPLOAD_HOST_WAIT=1 restores the per-run barrier chain below, so the two
+        // arms can be compared on one binary. The default is ONE drain for the whole layer, because
+        // the ring is deeper (NINFER_UPLOAD_TURNS slabs) than one run's keys: three barriers expose
+        // each run's tail twice for nothing when the pinned tier has no fill targets of its own.
+        static const bool host_wait_arm = std::getenv("NINFER_UPLOAD_HOST_WAIT") != nullptr;
+        bool no_host_targets = true;
+        for (const auto& targets : split_host_targets_) {
+            if (!targets.empty()) { no_host_targets = false; }
+        }
+        if (front_gate && !host_wait_arm && no_host_targets && cache_ != nullptr &&
+            !required_.empty()) {
+            const auto seg_prepare  = std::chrono::steady_clock::now();
+            cache_->prepare(required_, stream);
+            const auto seg_prepared = std::chrono::steady_clock::now();
+            try {
+                cache_->wait_for_progress(stream);
+            } catch (const std::exception& error) {
+                throw std::runtime_error(std::string("pool: ") + error.what());
+            }
+            const auto seg_waited = std::chrono::steady_clock::now();
+            upload_prepare_ms +=
+                std::chrono::duration<double, std::milli>(seg_prepared - seg_prepare).count();
+            upload_wait_ms +=
+                std::chrono::duration<double, std::milli>(seg_waited - seg_prepared).count();
+            uploaded_this_layer += cache_->last_uploaded();
+            pumped = true;
+        } else if (front_gate && cache_ != nullptr && !required_.empty()) {
             std::size_t at = 0;
             for (std::size_t index = 0; index < split_.size(); ++index) {
                 if (!split_host_targets_[index].empty()) { host_->fill_barrier_front(); }

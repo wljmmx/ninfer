@@ -8248,3 +8248,25 @@ prefill 928.8 tok/s，4050 token，chunk 4096；墙 2832.6 ms = 59.0 ms/layer；
 **修法**（都不是循环改写）：① 让字节从 pinned 层出发（第 130 条 21.88 GB/s）⇒ 同样 241 MiB = 11.5 ms，ensure 30.2 → 16.6，墙 59.0 → 44.2 ms/layer ≈ **1,240 tok/s**；`src_ram=0.0 MB` 就是这一步还没做的直接证据。② 把这 405 条拷贝挪出"上一层内核 + 本层拷贝"的同一条流（现在 wait 覆盖两者：内核 19.6 + 拷贝 ≈ 26–27）⇒ 墙 ≈ 19.6 + 5.0 + 尾 ≈ 26–28 ms/layer ≈ **1,950–2,100 tok/s**。③ 顺带把 `required_` 从"每层 121,500 键现拼 + sort"改成按 `distinct`（135）× run 现成有序拼接，2.45 → ~0.05 ms，主机 5.02 → 2.6。
 
 **保留**：两个探针（`ensure()` 与 `ensure_split()`）默认关，只在 `NINFER_ENSURE_SPLIT=1` 时打印，没动任何调用顺序/返回值；融合体的探针在 gate/up/down artifact 上永远只报"整段 = fetch"，正好证伪了"ensure 的活在这个函数体里"。
+
+### 2026-12-01 135. 那 26 ms 不是 DMA 等待，是 artifact 读取腿：流级等待早已在位，把拷贝"挪流"不成立
+
+**结论**：第 134 条把 26.3 ms/layer 记成"252 MB 拷贝按 9.6 GB/s 走"，据此提出②"把拷贝挪出同一条流"。实测证伪：`wait_for_progress` 里**没有**任何 DMA 落地等待——turn 完成事件早已在拷贝流上记录、消费流早已 `cudaStreamWaitEvent` 等它（`expert_cache.cpp:3396-3408`），尾部 host 等待早在第 104 条就换成 `cudaEventQuery` 查询（`NINFER_UPLOAD_TAIL_WAIT` 默认关，`expert_cache.cpp:3518-3552`）。剩下的阻塞是**准备者从 artifact 映射把每层 241 MiB 读进 pinned slab**（13–14 GB/s），步线程在 block promise 上等它（`stage_wait_blocks`）；DMA 是 pinned 源 21.88 GB/s、在拷贝流上异步跑。所以 ② 无效，杠杆仍是 134 的 ①（`src_ram=0.0 MB`）。
+
+**证据**（同 env，4050 token / chunk 4096，`NINFER_PARTITION=1 NINFER_SPLIT_TIMING=1 NINFER_UPLOAD_TIMING=1`）：
+
+| 臂 | wait ms/layer | 墙 ms/layer | prefill |
+|---|---|---|---|
+| HEAD 原版（pristine，无本改动） | 24.93 | 2571.1 / 48 = 53.6 | 964.2 |
+| `NINFER_UPLOAD_HOST_WAIT=1`（今天的逐 run 三屏障） | 24.70 | 2666.4 / 2657.7 / 2571.5 = 53.7–55.5 | 940.2 / 953.0 / 980.7 |
+| 默认（整层一次 drain，本改动） | 23.80–24.91 | 2641.1 / 2588.6 / 2544.5 / 2594.9 = 53.0–55.0 | 955.7 / 946.9 / 966.4 / 968.7 |
+| `NINFER_UPLOAD_STAGE=0`（关掉 slab 暂存，DMA 直出） | 26.72（对照 25.59） | 2715.9 / 2691.2 | 945.9 / 958.1 |
+
+1. **关掉 slab 暂存不动 wait**（26.72 vs 25.59，tok/s 945.9 vs 958.1）⇒ 等待的对象不是"往 pinned 里拷"，也不是那条 DMA。
+2. **`[upload]` 直接点名这条腿**：`copy=0.00ms/turn copy_jobs=0`（整段根本没有主机 memcpy），`ssd=2.07ms/turn (14.27 GB/s, 28.14 MB/turn)`、`reads=64`；`submits=403 / 48 层 = 8.4 turn/layer`、`wait=1.7–3.0 ms/turn` ⇒ 阻塞 8.4 × 2.2 ≈ **18.5 ms**，241 MiB ÷ 13–14 GB/s = 17–19 ms，与 wait 24.9 的主项同源（余下 ~6 ms 是最后一 turn 的暴露）。
+3. **单次 drain 只把它从 24.9 挪到 23.8，tok/s 在噪声内**（966/969 vs 953/981）：barrier 从 3 次降 1 次，环深 8 才有用，但读取带宽是常数，减不了。
+4. **门禁**：`--max-new 24` 的 24 个 id 在**pristine 原版**上就是 `760 1156 369 9859 728 310 1076 3404 11 1042 …`，与任务书给的串从第 5 位起不同（264 vs 728）⇒ 该串在本机当前环境/工件上不复现，与本改动无关；两臂与该 pristine 串 **24/24 完全一致**。
+
+**改动**（`expert_stream.cpp:4886-4930`，+27/−1，纯插入）：`NINFER_UPLOAD_HOST_WAIT=1` 恢复逐 run 的 `fill_barrier_front`+`prepare`+`wait_for_progress` 老链路；默认在"pinned 层无 fill targets"时整层一次 `prepare`+一次 `wait_for_progress`，让步线程少跨两道 run 屏障。内核、放置、环深默认、decode 路径未动。
+
+**下一步**：仍按 134 ①：让字节从 pinned 层出发（`SKIP_HOST_FILL` 关掉后 `src_ram > 0`），读取腿 18.5 ms ⇒ DMA 11.5 ms 且全异步，墙 53.6 → ~40 ms/layer。
