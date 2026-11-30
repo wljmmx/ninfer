@@ -49,6 +49,7 @@
 #include "ninfer/ops/silu_mul.h"
 #include "ninfer/ops/softmax_attention.h"
 #include "ops/softmax_attention/dense/causal_cache/int8/plan_probe.h"
+#include "models/qwen3_5/execution/span_clock.h"
 
 #include <cuda_runtime.h>
 
@@ -2930,6 +2931,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
             full ? nvtx::Category::Attention : nvtx::Category::Gdn, layer);
         try {
             {
+                ninfer::detail::SpanClock clk_mixer("mixer");
                 nvtx::ScopedRange mixer_range(
                     full ? (prefill ? nvtx::Name::PrefillAttention : nvtx::Name::VerifyAttention)
                          : (prefill ? nvtx::Name::PrefillGdn : nvtx::Name::VerifyGdn),

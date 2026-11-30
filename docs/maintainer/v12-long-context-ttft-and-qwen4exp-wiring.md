@@ -8189,3 +8189,25 @@ NINFER_BUDGET_EXPERT_MB=15000 NINFER_MOE_ROW_BLOCK=64
 **下一步**：把每层一次的放置/表更新挪到准备者线程（第 119/124 条的 `stage_depth`/`fill_barrier`/`Prefetcher` 骨架已在，`UPLOAD_PREPARE=0` 无影响证明它还没接管）。预期 host 31.1 → <5、wait → ~12、墙 57.9 → ~30 ms/层 ⇒ **1350 tok/s**；再压 wait 到 10 以内即到 24 ms ⇒ **3500**。
 
 同时记下：本轮扫过的无效开关有 `NINFER_UPLOAD_PREPARE`、`NINFER_UPLOAD_AHEAD`、`NINFER_UPLOAD_COALESCE`（均在 ±2% 内），不必再试。
+
+### 2026-12-01 133. 31.1 ms/层就在 `ensure()` 自身：mixer 0.8、CPU 半 0、fetch 的 24.6 是同步不算 host
+
+**结论**：第 132 条的 host 31.1 ms/层属于每层一次的 `moe.stream->ensure()`（放置决策 + 槽/偏移表发布），不在 mixer、不在 CPU 半、也不在 ids 读回。
+
+**证据**（只读探针：`span_clock.h` 加三个 RAII 守卫，ffn.cpp 三处 + text.cpp 一处，纯插入、不动花括号；`NINFER_FFN_SPLIT=1`）：
+
+```
+配置同 132（pinned / NO_ALIAS / SKIP_HOST_FILL / HOST_COPY / TURNS=8 / BUDGET 15000）
+prefill 862.1 tok/s，4050 token，chunk 4096；host 31.035 ms/层（132 是 31.13，同数）
+```
+
+| 段 | ms/层（prefill 48 层均值） | 说明 |
+|---|---|---|
+| mixer | **0.80** | 整段 mixer 块（PLE+attn+combine），可排除 |
+| ensure（跨度：ensure→块尾） | **33.5** | 减去 mask 0.2/device 0.0/shared 0.7 即 ensure 本身 |
+| route_ids（跨度：fetch 前→块尾，含 ensure） | **58.1** | 其中 fetch = 24.6（本层唯一同步，计入 gpu_wait） |
+| host_routed（CPU 半） | **0.0** | 96 层里只触发 2 层，地址全覆盖，半机不工作 |
+
+既有聚合印证同一结论：`[ffn] 59.4 ms/layer columns=4050 (route 23.7 | ensure 34.7 | mask 0.1 | device 0.0 | cpu 0.0 | shared 0.9)`。所以 58.1 − 24.6(同步) ≈ 33.5，就是 ensure 的 34.7~37.7，剩 2 ms 为尾差。
+
+**修法**：把每层 ensure 的放置/表构建整体交给已有骨架的准备者线程，step 线程只消费已发布好的表（第 119/124 条 `stage_depth`/`fill_barrier`/`Prefetcher`，`UPLOAD_PREPARE=0` 无影响即证明它还没接管）。预期 host 31 → <5、墙 57.9 → ~30 ms/层 ≈ 1350 tok/s。

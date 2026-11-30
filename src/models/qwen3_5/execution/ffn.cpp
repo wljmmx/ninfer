@@ -35,6 +35,8 @@
 #include <functional>
 #include <optional>
 
+#include "models/qwen3_5/execution/span_clock.h"
+
 namespace ninfer::models::qwen3_5::execution {
 namespace {
 
@@ -1904,6 +1906,7 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             // The vote is the previous layers' own measurement, not a constant: a pool that had to
             // hand most of a layer's routes over will do it again, and then the single-shot form is a
             // round trip cheaper because phase two is certain. NINFER_FETCH_IDS=0 forces that form.
+            ninfer::detail::SpanClock clk_ids("route_ids");
             auto fetch = ids_first
                              ? fetch_ids_pipelined(routes, stream, ids_pipeline ? ids_issued_ms : -1.0)
                              : fetch_host_routed(hidden, routes, residual, stream,
@@ -1917,6 +1920,7 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             route_ids_ms  = fetch.ids_ms;
             route_wait_ms = fetch.wait_ms;
             moe.stream->prefetch_fill_apply();
+            ninfer::detail::SpanClock clk_ensure("ensure");
             if (!moe.stream->ensure(ids.data, top_k, columns, stream, fetch.ids.data())) {
                 throw std::runtime_error(moe.split->parameter +
                                          ": the expert pool refused this layer's placement "
@@ -2021,6 +2025,7 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                 Tensor host_mask(addressable.data(), Device::cpu(), DType::I32,
                                  {static_cast<std::int32_t>(addressable.size())});
                 ffn_t_dev = std::chrono::steady_clock::now();
+                ninfer::detail::SpanClock clk_host("host_routed");
                 split_host_routed_ffn(fetch, moe,
                                       ops::ExpertSubset{ops::ExpertSubsetKind::MaskZeros, host_mask},
                                       mixed_f32, residual, execution, host_term_device);
