@@ -132,6 +132,16 @@ public:
     // hold it (or is not the backing for that bank). `bytes` receives the image length.
     virtual const std::byte* arena_image(std::uint32_t bank, std::uint32_t expert,
                                          std::uint64_t& bytes) const = 0;
+    // Ledger 116: whether a pointer handed out above may be the SOURCE of a Device copy directly, or
+    // has to be staged through pinned memory first.
+    //
+    // A pageable block is not locked, so the only path out of it is the driver's own bounce buffer and
+    // that copy runs on the CALLING thread: measured 8.9 GB/s, 4.5 ms a turn, against 0.09 ms of
+    // submission when the source is pinned. The uploader therefore memcpys such a range into its
+    // pinned staging slab (one pass over the CopyPool's threads) and lets the copy engine leave from
+    // there - same bytes, same destination, the staging slab the artifact path already uses. A
+    // pinned/mapped arena answers true and keeps the direct copy it always had.
+    virtual bool arena_dma_ready() const noexcept { return true; }
     // port (sm_89): the copies that were handed out by arena_image() have landed.
     //
     // Handing out that pointer is the moment a slot stops being "a slot I may reuse" and becomes "bytes

@@ -65,35 +65,21 @@ public:
         // Below this the wake costs more than the copy: 256 KiB is ~26 us of one-core memcpy, which is
         // the order of a condition-variable notify plus the workers' first load.
         constexpr std::size_t kSerialBytes = 256 * 1024;
-        if (workers_.empty() || total_bytes < kSerialBytes) {
+        if (workers_.size() < 2 || total_bytes < kSerialBytes) {
             for (const auto& job : jobs) {
                 std::memcpy(job.destination, job.source, job.bytes);
             }
             return;
         }
-        // One chunk per worker, at least 64 KiB each so a chunk is never dominated by its own setup.
-        const std::size_t chunk = std::max<std::size_t>(
-            64 * 1024, (total_bytes + workers_.size() - 1) / workers_.size());
-        chunked_.clear();
-        chunked_.reserve(workers_.size() * 2);
-        for (const auto& job : jobs) {
-            for (std::size_t offset = 0; offset < job.bytes;) {
-                const std::size_t bytes = std::min(chunk, job.bytes - offset);
-                chunked_.push_back(CopyJob{job.destination + offset,
-                                           static_cast<const std::byte*>(job.source) + offset, bytes});
-                offset += bytes;
-            }
-        }
         {
             std::lock_guard<std::mutex> guard(mutex_);
-            jobs_    = &chunked_;
-            cursor_  = 0;
-            done_    = 0;
-            total_   = chunked_.size();
+            jobs_        = &jobs;
+            total_bytes_ = total_bytes;
+            done_.store(0, std::memory_order_relaxed);
         }
         { std::lock_guard<std::mutex> guard(start_mutex_); start_epoch_.fetch_add(1); }
         start_cv_.notify_all();
-        // One increment per WORKER, not per job: the counter is the barrier, the cursor is the work
+        // One increment per WORKER, not per job: the counter is the barrier, the slice is the work
         // split, and mixing the two was a hang (the first version waited for `jobs.size()` arrivals).
         while (done_.load(std::memory_order_acquire) < workers_.size() &&
                !stopping_.load(std::memory_order_acquire)) {
@@ -103,12 +89,44 @@ public:
     }
 
 private:
+    // Ledger 116: one contiguous byte range per worker, not 64 KiB at a time off a shared atomic
+    // cursor. A turn's copies are one concatenated stream, so "where does my range start" is all a
+    // worker needs - and the cursor was the difference between 29 GB/s (eight threads over plain
+    // slices, measured on this box) and the 9.2 GB/s this pool was getting: one contended fetch_add
+    // per chunk on a cache line every worker writes. Slices are 64 KiB aligned so each one is a
+    // straight memcpy; the last worker takes the tail.
+    void copy_slice(const std::vector<CopyJob>& jobs, std::size_t total, std::size_t index) const {
+        constexpr std::size_t kSliceAlign = 64 * 1024;
+        const std::size_t workers   = workers_.size();
+        const std::size_t per       = (total + workers - 1) / workers;
+        const std::size_t begin     = std::min(total, index * per) / kSliceAlign * kSliceAlign;
+        const std::size_t end       = index + 1 == workers
+                                          ? total
+                                          : std::min(total, (index + 1) * per) / kSliceAlign * kSliceAlign;
+        std::size_t offset = 0;
+        for (const auto& job : jobs) {
+            const std::size_t job_end = offset + job.bytes;
+            if (job_end <= begin) {
+                offset = job_end;
+                continue;
+            }
+            if (offset >= end) { break; }
+            const std::size_t lo = begin > offset ? begin - offset : 0;
+            const std::size_t hi = std::min(job.bytes, end - offset);
+            if (hi > lo) {
+                std::memcpy(job.destination + lo, static_cast<const std::byte*>(job.source) + lo,
+                            hi - lo);
+            }
+            offset = job_end;
+        }
+    }
+
     CopyPool() {
         unsigned count = std::thread::hardware_concurrency();
         if (count == 0) { count = 4; }
         count = std::min(count, 8U);
         for (unsigned i = 0; i < count; ++i) {
-            workers_.emplace_back([this] { worker(); });
+            workers_.emplace_back([this, i] { worker(i); });
         }
     }
 
@@ -131,7 +149,7 @@ private:
     CopyPool(const CopyPool&)            = delete;
     CopyPool& operator=(const CopyPool&) = delete;
 
-    void worker() {
+    void worker(std::size_t index) {
         std::uint64_t seen = 0;
         while (true) {
             {
@@ -144,29 +162,21 @@ private:
                 seen = start_epoch_.load();
             }
             const auto* jobs = jobs_;
-            if (jobs == nullptr) { continue; }
-            while (true) {
-                const auto index = cursor_.fetch_add(1, std::memory_order_relaxed);
-                if (index >= total_) { break; }
-                const auto& job = (*jobs)[index];
-                std::memcpy(job.destination, job.source, job.bytes);
-            }
+            if (jobs != nullptr) { copy_slice(*jobs, total_bytes_, index); }
             done_.fetch_add(1, std::memory_order_release);
         }
     }
 
     std::vector<std::thread> workers_;
-    // The chunked view of the last run()'s jobs. It has to outlive the workers' reads, which it does:
-    // run() does not return until every worker has arrived at the barrier.
-    std::vector<CopyJob> chunked_;
+    // The job list of the last run(). It has to outlive the workers' reads, which it does: run() does
+    // not return until every worker has arrived at the barrier.
     std::mutex mutex_;
     std::mutex start_mutex_;
     std::condition_variable start_cv_;
     std::atomic<bool> stopping_{false};
     std::atomic<std::uint64_t> start_epoch_{0};
-    std::atomic<std::size_t> cursor_{0};
     std::atomic<std::size_t> done_{0};
-    std::size_t total_ = 0;
+    std::size_t total_bytes_ = 0;
     const std::vector<CopyJob>* jobs_ = nullptr;
 };
 
@@ -2111,8 +2121,35 @@ std::vector<std::uint64_t> bank_generation;
                         usable = false;
                     }
                     if (usable && batch != nullptr) {
+                        // Ledger 116: a pageable tier is not locked memory, so the only path out of it
+                        // is the driver's bounce copy - issued in THIS thread, and it is the whole of
+                        // the upload wait (`[slab]` shows the slab guard never arms, so the wait was
+                        // never a queue-depth problem). Stage the image into the turn's pinned slab
+                        // instead: one pass over the copy pool, then the copy engine leaves from
+                        // pinned memory. Measured on this box: 8.9 GB/s and 4.5 ms a turn through the
+                        // driver, against 0.09 ms of submission from the slab. Same bytes, same
+                        // destination, same turn event; the slab guard now has something to guard.
+                        static const bool stage_pageable = [] {
+                            const char* value = std::getenv("NINFER_UPLOAD_STAGE");
+                            return value == nullptr || std::strcmp(value, "0") != 0;
+                        }();
+                        const bool stage_source =
+                            stage_pageable && !arena_source->arena_dma_ready() && deferred != nullptr &&
+                            staging != nullptr && arena_bytes <= max_entry_bytes &&
+                            staging_slot + max_entry_bytes <= staging->size();
                         ++stat_push;
-                        batch->push_back({base, arena_image, static_cast<std::size_t>(arena_bytes)});
+                        if (stage_source) {
+                            auto* host_base =
+                                static_cast<std::byte*>(staging->data()) + staging_slot;
+                            deferred->push_back({host_base, arena_image,
+                                                 static_cast<std::size_t>(arena_bytes)});
+                            staging_used.push_back(staging_slot);
+                            batch->push_back(
+                                {base, host_base, static_cast<std::size_t>(arena_bytes)});
+                        } else {
+                            batch->push_back(
+                                {base, arena_image, static_cast<std::size_t>(arena_bytes)});
+                        }
                         entry.ready    = true;
                         entry.last_use = ++epoch;
                         ++uploads;

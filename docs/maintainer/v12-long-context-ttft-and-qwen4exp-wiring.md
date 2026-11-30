@@ -1318,20 +1318,24 @@ cos **0.695**（|routed| 0.997、|shared| 0.982、引擎 1.788），说明差异
 *只有 2 个专家*与 softmax(top-10) 对得上（0.115/0.112 vs 0.099/0.099），其余解出的是 ±0.02 量级的噪声。
 结论：**引擎的 moe-product 不是"top-10 专家加权和 + 共享专家"这条定义能解释的**，要么路由约定不同
 （全 512 softmax 再取 top-k、或 k≠10），要么 moe-product 这个 dump 点的语义与名字不符，要么 ggml 的
-outed_swiglu 路径在真实 e512/k10 形态下算错。
+
+outed_swiglu 路径在真实 e512/k10 形态下算错。
 
 留给下一次的判据固定下来了：同一份 dump + 反解脚本（.temp/kv/moe_fit.py）足以区分这三种情况——
-① 把候选集扩到 512 看残差是否归零（路由约定）；② 直接 dump outed_swiglu 的 exit（专家输出）与
+① 把候选集扩到 512 看残差是否归零（路由约定）；② 直接 dump 
+outed_swiglu 的 exit（专家输出）与
 shared 输出，与 moe-product 对齐（dump 语义）；③ 跑 
 infer_ggml_experts_test 的 e512/k10 真实形态。
 - 反解补充：候选集扩到全部 512 个专家残差仍 0.218（0.244 → 0.218），把 SwiGLU 的激活换到另一半也是 0.249。
   说明**不是路由权重问题，也不是 gate/up 激活侧问题**，而是"MoE 的输入或 moe-product 的语义"与我的假设不符。
-  下一次不要再用推导，直接在 outed_swiglu 的 exit 与 shared 分支出口各加一个一次性 dump（同 step 命名），
+  下一次不要再用推导，直接在 
+outed_swiglu 的 exit 与 shared 分支出口各加一个一次性 dump（同 step 命名），
   与 moe-product 对齐即可一步定性。
 - 运行期实现确认：日志 [graph] skipped: layer needs host fetch ... the split path's stream sync is illegal
   表明走的是 **split_moe_ffn**（设备 ggml 内核 + CPU ggml 解码/计算，按驻留 mask 两半相加），不是融合的
   	opk_softmax_swiglu_moe，也不是 streamed_ffn。设备侧 MoE 单测 11/11 通过，所以剩余嫌疑按优先级：
-  ① outed_swiglu/cpu/ggml.cpp 与 split.cpp 的 CPU 半边数学；② 两半相加的 epilogue（系数/掩码）；
+  ① 
+outed_swiglu/cpu/ggml.cpp 与 split.cpp 的 CPU 半边数学；② 两半相加的 epilogue（系数/掩码）；
   ③ CPU 半边的 int8 路径（NINFER_MOE_CPU_INT8 可 A/B）。
   下一步探针：在 split_moe_ffn 内分别 dump 设备半边与 CPU 半边的输出，与 moe-product 对齐——一次构建定性。
 - **决定性证据（同一容器、两种驻留分片）**：--max-context 512 与 4096 两次运行，专家池仅差 31 个槽
@@ -1364,7 +1368,8 @@ infer_ggml_experts_test 的 e512/k10 真实形态。
   （summary 早已记下 ExpertMatrixDeviceView.code_stride 在流式层是槽位步长而非行宽）：读到的专家行错位 ⇒
   每次落点随池布局变化 ⇒ 既短又不确定。下一步直接查 ggml_experts.cu 里 code_stride 的用法。
 - **定量定位到"两项系数的权重"**：用同一 oracle，对容器的 moe-product 试了多种合成式：
-  outed + σ·shared（教科书式，参考件上 **1.0000**）→ 容器 **0.879 / |1.849|**；
+  
+outed + σ·shared（教科书式，参考件上 **1.0000**）→ 容器 **0.879 / |1.849|**；
   σ·routed + shared（两项系数互换）→ 容器 **0.958 / |1.869|**（引擎 1.849，差 1%）；
   其余（σ·(routed+shared)、去权重、除 2 等）都 ≤0.70。
   即：容器的 MoE 输出更像"共享门控乘在路由和上、共享专家不乘系数"。绑定已核对：moe/router ← fn_gate_inp
@@ -1466,7 +1471,8 @@ infer_ggml_experts_test 只跑两组 xperts=4 top_k=2 tokens=2 H=512 I=256
 ## 修复确认（跨 token 竞态）
 
 ggml_experts.cu 的内核每个 token 一个 CTA，但 product/weights 暂存区只分配一份、所有 CTA 共用 → 互相覆盖。
-修法：outed_swiglu_workspace_bytes(top_k, intermediate, tokens) 按 token 数计尺寸，内核按 lockIdx.x *
+修法：
+outed_swiglu_workspace_bytes(top_k, intermediate, tokens) 按 token 数计尺寸，内核按 lockIdx.x *
 per_token 偏移，定价处与单测 arena 同口径。验证：
 
 - 
@@ -1481,7 +1487,8 @@ infer_ggml_experts_test：IQ2_XS 与 IQ2_XXS 用例（64 专家 / top_k=10 / tok
 about winter.）首四 token 全是 760 1156 369 9859（= "The user is asking" 这类样板开头），只有第 5 个起才分叉；
 参考件同 prompt 分别给 760 1156 369 9859…、1596 1144 5707 310…、1596 1144 310 5707…，即**首 token 就随 prompt 变**。
 NINFER_QSA_FORCE_FULL=1 + --kv-dtype bf16 走稠密注意力后仍然如此 ⇒ **不是 indexer 的块选择**。
-⇒ 下一步查 prefill 的 KV 是否被解码步完整看到（位置写入/窗口/eused prompt tokens=0 那条线）。
+⇒ 下一步查 prefill 的 KV 是否被解码步完整看到（位置写入/窗口/
+eused prompt tokens=0 那条线）。
 - **更正"prompt 影响力偏弱"**：用同一对 prompt（中段完全不同、结尾相同）对照，**参考件也给出完全相同的前 5 个 token**
   (1596 1144 310 5707 310 两次)。即"固定样板开头"是**模型行为**，不是移植缺陷。我们的模型同样只受中段轻微影响
   （第 5 个 token 起分叉：728 / 883），并且对 capital prompt 与参考件首四 token 完全一致。因此该现象不列为缺陷，
@@ -1494,7 +1501,8 @@ NINFER_QSA_FORCE_FULL=1 + --kv-dtype bf16 走稠密注意力后仍然如此 ⇒ 
 - **性能瓶颈已测出：MoE 只有 1 个 CTA/ token ⇒ 只占 1 个 SM**。NINFER_SPLIT_TIMING 给出
   [host] cpu=0.00ms write=0.34ms (device merge) per token（CPU 半边几乎没活），decode 2.1 tok/s = 476 ms/token，
   而每 token 只有 2.3 GMAC ⇒ 实际 ~4.8 GMAC/s（≈9.7 GFLOP/s，0.01% 的 4090）。
-  outed_swiglu_kernel 的 grid 是 	okens（解码时 =1），所以整层 MoE（10 专家 × 3 GEMV × 640/2560 行）
+  
+outed_swiglu_kernel 的 grid 是 	okens（解码时 =1），所以整层 MoE（10 专家 × 3 GEMV × 640/2560 行）
   全压在一个 SM 上；这同时解释了"块大小 128→1024 无收益"——缺少的是 **SM 级并行**，不是块内并行。
   ⇒ 性能路线要调整：DP4A/BF16-MMA 必须与**行分片的多 CTA grid**（或 persistent kernel / 批处理）一起上，
   否则单换指令只会在同一个 SM 里再快几倍，仍差一个数量级。先做行分片 + 二次 reduce（或原子累加），
@@ -1522,7 +1530,8 @@ NINFER_QSA_FORCE_FULL=1 + --kv-dtype bf16 走稠密注意力后仍然如此 ⇒ 
   原生路径快 3.5× 的真正原因是 ector_gate<<<dim3(kIntermediate/4, ...), 128>>> 里 **32 线程协作一行**
   （ec_dot 每 lane 读连续字节，合并访存）。⇒ 下一步必须**先改行内并行（warp-per-row / lane 分 k）**，
   再谈 CTA 分片；顺序反了就是这次的结果。
-- **warp-per-row 尝试：prefill 提升 2.3×、decode 退化，按纪律回滚。** 把 ow_dot 换成 32 lane 协作
+- **warp-per-row 尝试：prefill 提升 2.3×、decode 退化，按纪律回滚。** 把 
+ow_dot 换成 32 lane 协作
   （lane 分 group + __shfl 归约）+ 写回只在 lane 0 + 步长改 warp 维：单测 **3/3 绿**、生成 token 序列**完全相同**，
   prefill **2.8 → 6.4** tok/s（合并访存生效），但 decode **2.0 → 1.4** tok/s。
   原因：decode 时 tokens=1，全层仍只有 128 个线程可用，lane 分 k 只是把同样的活重新分配，还多了每行 5 次 shuffle；
@@ -7381,3 +7390,52 @@ BUDGET_EXPERT_MB=15000 EXPERT_HOST_MODE=pageable ROW_BLOCK=64 GAP_SPLIT=1
 - 层墙：`-ExtraEnv "NINFER_SPLIT_TIMING=1"`；内核族：`-ExtraEnv "NINFER_KERNEL_CENSUS=1"`。
 - 对拍：`-ExtraEnv "NINFER_LINEAR_MMA_CHECK=1"`（`[lin-check]` 在 stderr）。
 - nsys：`prof.ps1 -Tag prof3039`（`nsys profile --trace=cuda --sample=none --cpuctxsw=none`），`nsys stats --report cuda_gpu_kern_sum|cuda_gpu_mem_time_sum --format csv`；聚合脚本 `.temp\i115\agg2.ps1`。
+
+### 2026-11-30 116. 上传腿的 76.9 ms 不是等 DMA，是**内核态把 pageable 座位再拷一遍**；改成"按 run 上流水线"后 layout 170.8 -> 108.0 ms，3039 列 200.5 -> 243.3/253.3 tok/s、1582 128.6 -> 156.9/160.4、497 63.3 -> 79.2/86.1，24 id 与 PPL 507.771/178.486 与第 115 条**逐位相同**
+
+**A. 结论（76.9 ms 从哪来、变成什么）**
+
+1. **它不是"等拷贝落地"，是驱动在调用线程里做的一次 bounce 拷贝**。`[slab] sync=1us/call armed=0`：槽位环的守卫从来没被武装过，所以队列深度（`NINFER_UPLOAD_TURNS=2`，在飞 2 turn）根本不是限制；`[upload] seg per call: pick 0.005 / one 0.163 / run 0.000 / **submit 4.5**`：一个 turn 40 MB 的提交要 4.5 ms（8.9 GB/s），因为没有 `cudaHostAlloc` 的座位不是锁定内存，`cudaMemcpyAsync` 只能先拷进驱动的中转缓冲，**这段拷贝在调用者线程上**（来自 pinned 的同一批字节提交只要 0.09 ms）。18.6 turn × 4.2 ms = 76.9 ms，就是这个数。
+2. **它前面还压着一条同样串行的腿**：`layout` 170.8 里除打印出来的 1.2 ms 和 76.9 之外，余下 **92.7 ms 是 `fill_barrier()`** —— `[fill] read=589.43MiB/layer fill_ms=83.26 rate=7.42GB/s`（页对齐段走 NO_BUFFERING lane，是**真 NVMe 读**，正是这块盘的顺序读速），再加上建清单的时间。所以一条层的 `layout` = 83 ms「SSD->RAM」+ 78 ms「RAM->VRAM」，**两条腿搬的是同一批字节，却严格串行**：链路占空 2.72 GB/s（22.7 GB/s 的 12%）。
+3. **改法是"两条腿按 run 交错"，不是新机制**：填充生产者本来就是队列（第 112/113 条），这次给每个 job 一个 promise，消费端改等**队首**（`fill_barrier_front()`）而不是等队空；`required_` 按 bank 有序，所以「run 0 的 key」是一段连续区间 —— run 0 的 RAM 落盘后，run 0 的 RAM->VRAM 立刻开泵，run 1/run 2 还在读盘。另一边把 **pageable 座位经 pinned staging 环**（第 104/113 条已有的那块）过一遍再 DMA：一次 29 GB/s 级的 memcpy（CopyPool 8 线程，实测 40 MB/turn 由 9.2 提到 **22 GB/s**），换来 0.09 ms 的提交。
+
+**B. 改了什么（4 个文件，未碰内核、未改 `[split]` 既有字段含义）**
+
+| 位置 | 改动 |
+|---|---|
+| `expert_file.h` `ExpertArenaSource::arena_dma_ready()` | 新虚函数：这一段 `arena_image()` 能否直接当 Device 拷贝的源（缺省 true，保留老路） |
+| `host_expert_residency.h` `arena_dma_ready() override { return pinned_; }` | pageable 座位答 false —— 与 `arena_device_base()` 是同一个事实，两处不会打架 |
+| `host_expert_residency.h` `FillTask{done}` / `fill_barrier_front()` / `fill_barrier()` 清 `fill_order_` | 队首交接；`fill_barrier()` 仍然是"全清"，并且丢弃未被取用的 future，下一步不会等上一个 job |
+| `expert_cache.cpp` `CopyPool::copy_slice` + `worker(index)` | 每工人一段**连续**区间（64 KiB 对齐），不再是 64 KiB 一跳的共享原子游标；4 MiB 基准测的是唤醒不是吞吐（pool 9.3 GB/s 是 0.24 ms 唤醒费），真实 40 MB turn 上是 **22 GB/s** |
+| `expert_cache.cpp` `upload_one` arena 分支 | 源不可直拷时，memcpy 进本 turn 的 pinned slab（`deferred_copies`），DMA 从 slab 出发；`NINFER_UPLOAD_STAGE=0` 回到第 115 条的直拷 |
+| `expert_stream.cpp:4725-4800` | 一段一段泵：`fill_barrier_front()` -> `prepare(该 run 的 key)` -> `wait_for_progress()`，再 `fill_barrier()` + `begin_layer()` 收口；`NINFER_HOST_FILL_FRONT=0` 回到第 112 条的"先全等再上传"；`uploaded`/`prepare`/`wait` 在三个分段上累加成每层值，新增 `front=` |
+
+**C. 实测（RTX 4090 / sm_89 / `qwen4exp-iq3_xxs-v6` / WINDOW=1 / pageable / 无 ARENA / BUDGET 15000 / ROW_BLOCK 64 / chunk 4096；`[split]` 为 40 层窗口）**
+
+| 项（每层） | 改前 627989863 | 改后（两次） |
+|---|---|---|
+| `layout` 3039 | **170.831** | **107.986 / 112.112** |
+| 　其中 upload `wait` | **76.947** | **44.112 / 44.487** |
+| 　其中 `front`（SSD+RAM->VRAM 交错） | —（串行 83 + 78） | **104.327 / 112.112** |
+| `layout` 1582 | — | **97.904 / 92.197**（wait 41.0 / 40.6） |
+| `layout` 497 | 116.090（本机复现） | **75.312 / 67.250**（wait 34.9 / 32.6） |
+| 链路占空 3039（463.97 MB ÷ layout） | 2.72 GB/s（**12%**） | **4.30 GB/s（19%）**；只按上传腿算是 **10.5 GB/s（46%）** |
+
+- 预填充（同一条提示词）：**3039 列 200.5 -> 243.3 / 253.3 tok/s（+21%/+26%）**、**1582 列 128.6 -> 156.9 / 160.4（+22%/+25%）**、**497 列 63.3 -> 79.2 / 86.1 / 82.1（+25%/+36%）**。
+- 同一二进制上的两条回退臂（3039 列）：`NINFER_UPLOAD_STAGE=0`（直拷 pageable）layout **128.631**、wait **87.028**、233.8 tok/s；`NINFER_HOST_FILL_FRONT=0`（先全等）layout **128.631**、front 85.969、232.7 tok/s。两臂各自只补上一半，合起来才是 108.0 —— 说明"宿主侧少搬一遍"和"两条腿重叠"是两笔独立的账。
+- `NINFER_UPLOAD_TURNS=4` 反而退到 **231.0**：多占 160 MiB 锁定内存，喂给工件页缓存的钱少了，fill 变慢；环深度不是瓶颈（见 A1），维持 2。
+- 终版二进制复跑（去掉一处冗余的 `fill_barrier()` 后重编）：3039 列 `layout=112.513ms`、`wait=43.867ms`、`front=108.836ms`、**250.8 tok/s**；同一二进制 24 id MATCH。
+- 解码（"The capital of France is"，200 贪心）A/B：`STAGE=1` 8.8/10.0/9.2，`STAGE=0` 9.3/9.2/9.2 —— 中位相同，decode 不受这条影响（`tokens=1` 不走 front 门）。
+
+**D. 仍开放**
+
+1. **剩下的 layout 108 ms 几乎全是那条 NVMe 读**：589 MiB/layer ÷ 7.4 GB/s = 83 ms，48 层 = 28 GB/次预填充。窗口跟层走 ⇒ 每层重读一遍；要么让 tier 跨层留住（容量账另算），要么给 `fill_entries_deep` 加"已驻页缓存就 buffered 读"的快路（本机 29 GB/s 的 memcpy 是上界，值 60 ms/层）。
+2. 上传腿自己还有 44 ms：`[slab] sync` 已经在武装（0.4-0.6 ms/call），是 DMA 从 pinned 出去的 14 GB/s 级速率；`cudaMemcpyBatchAsync` 每 turn 一次提交，`NINFER_UPLOAD_BATCH` 64 -> 128 未测。
+3. 层墙 3039 档仍 ~250 ms/层，`layout` 之外那 ~140 ms 是稠密/注意力的宿主侧（第 115 条的表里内核只有 19.57 ms/层）——下一个 20 ms 级的项不在这条腿上。
+
+**E. 门禁**
+
+- golden 24 id：`760 1156 369 9859 264 4145 3296 883 264 328 895 938 5968 1 318 7949 4816 310 381 264 82170 364 328 895`——**MATCH**（终版二进制）。
+- PPL（第 114 条口径 `--context 512 --stride 480 --kv-dtype fp8`）：A **507.771**、B **178.486**，与第 115 条**逐位相同**（`ninfer-perplexity` 重编后跑，避免第 115 条踩过的旧二进制）。
+- 逐元素对拍（`NINFER_LINEAR_MMA_CHECK=1`，1582 列）：0.0039/1.311=**0.30%**、n=6144 0.0036/1.348=0.26%、0.0069/1.895=0.36%、n=640 0.34%/0.64% —— 与第 115 条同一组数字（本轮没碰内核）。
+- 全部跑法 `Start-Process + WaitForExit(ms)`，超时 `taskkill /T /F`：无一次触发 kill。日志 `.temp\i115\m*`、`d*`。

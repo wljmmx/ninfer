@@ -4721,17 +4721,57 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
 
     // What this layer will actually put on the link: an entry only moves when its image is not
     // already ready. Counted before the copy, priced with each run's own entry image.
+    //
+    // Ledger 116: the two legs are pumped run by run instead of barrier-then-upload. `required_` is
+    // sorted by bank, so one run's keys are one contiguous segment, and the fill producer takes the
+    // runs in the same order it was handed them - so waiting for the FRONT of its queue (not its tail)
+    // is enough to start that run's RAM -> VRAM turn while the other two are still being read. The
+    // measured shape this replaces was 83 ms of fill followed by 78 ms of upload, strictly serial,
+    // although neither needs the other's whole result.
+    static const bool front_gate = std::getenv("NINFER_HOST_FILL_FRONT") == nullptr;
+    double fill_front_ms        = 0.0;
+    std::uint64_t uploaded_this_layer = 0;
     if (async_fill) {
-        // Ledger 112: the single hand-off. Everything above - the pool's install, its publish and the
-        // upload list - ran while the producer was reading the artifact; from here the bytes must be
-        // in their slots, because progress() copies them into the pinned staging ring out of the
-        // arena. No new sync on the compute stream: this is a thread join, and the copies themselves
-        // keep their own events (ledger 104).
+        const auto front_begin = std::chrono::steady_clock::now();
+        bool pumped            = false;
+        if (front_gate && cache_ != nullptr && !required_.empty()) {
+            std::size_t at = 0;
+            for (std::size_t index = 0; index < split_.size(); ++index) {
+                if (!split_host_targets_[index].empty()) { host_->fill_barrier_front(); }
+                std::size_t end = at;
+                while (end < required_.size() && required_[end].bank == split_[index].bank) { ++end; }
+                if (end == at) { continue; }
+                const auto seg_prepare = std::chrono::steady_clock::now();
+                cache_->prepare(std::span<const ExpertCacheKey>(required_.data() + at, end - at),
+                                stream);
+                const auto seg_prepared = std::chrono::steady_clock::now();
+                try {
+                    cache_->wait_for_progress(stream);
+                } catch (const std::exception& error) {
+                    throw std::runtime_error(std::string("pool: ") + error.what());
+                }
+                // Ledger 116: the leg's accounting stays per layer even though it now runs in three
+                // calls (one per run); `uploaded` is otherwise what the LAST call staged, a third.
+                const auto seg_waited = std::chrono::steady_clock::now();
+                upload_prepare_ms += std::chrono::duration<double, std::milli>(seg_prepared - seg_prepare).count();
+                upload_wait_ms += std::chrono::duration<double, std::milli>(seg_waited - seg_prepared).count();
+                uploaded_this_layer += cache_->last_uploaded();
+                at     = end;
+                pumped = true;
+            }
+            (void)pumped;
+        }
+        // The hand-off still happens here: nothing below may see a half-filled tier. With the front
+        // gate on it is a no-op (every queued job was already consumed above); with it off this is the
+        // ledger 112 shape.
         host_->fill_barrier();
         host_->begin_layer();
+        fill_front_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - front_begin)
+                            .count();
     }
     const auto upload_begin = std::chrono::steady_clock::now();
-    cache_->prepare(required_, stream);
+    if (!(async_fill && front_gate && !required_.empty())) { cache_->prepare(required_, stream); }
     const auto upload_prepared = std::chrono::steady_clock::now();
     // port (sm_89): the wait below is measured, not assumed. It is 0.21-0.54 ms a layer here, and
     // `[split] upload ... uploaded=N` says it is NOT proportional to the bytes this layer stages:
@@ -4744,17 +4784,22 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // `offset()` non-null does not mean the entry is `ready`. Skipping on that would have skipped a
     // key that still had to move. The fix belongs in the staging slab's lifetime (a ring, so a turn
     // does not wait for the turn before it), not in the caller's decision.
-    try {
-        cache_->wait_for_progress(stream);
-    } catch (const std::exception& error) {
-        throw std::runtime_error(std::string("pool: ") + error.what());
+    if (!(async_fill && front_gate && !required_.empty())) {
+        try {
+            cache_->wait_for_progress(stream);
+        } catch (const std::exception& error) {
+            throw std::runtime_error(std::string("pool: ") + error.what());
+        }
+        uploaded_this_layer += cache_->last_uploaded();
     }
     const auto upload_waited = std::chrono::steady_clock::now();
     rebase_split();
-    upload_prepare_ms =
-        std::chrono::duration<double, std::milli>(upload_prepared - upload_begin).count();
-    upload_wait_ms =
-        std::chrono::duration<double, std::milli>(upload_waited - upload_prepared).count();
+    if (!(async_fill && front_gate && !required_.empty())) {
+        upload_prepare_ms =
+            std::chrono::duration<double, std::milli>(upload_prepared - upload_begin).count();
+        upload_wait_ms =
+            std::chrono::duration<double, std::milli>(upload_waited - upload_prepared).count();
+    }
     upload_rebase_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - upload_waited)
             .count();
@@ -4762,10 +4807,11 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     last_cost_.route_ms = route_ms;
     last_cost_.layout_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - layout_begin)
-            .count();    last_cost_.upload_ms =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - upload_begin)
             .count();
-    last_cost_.uploaded = cache_->last_uploaded();
+    // The leg's own duration, from whichever path pumped it: with the per-run gate the three calls
+    // already measured themselves, so the window below the loop would be empty.
+    last_cost_.upload_ms = upload_prepare_ms + upload_wait_ms;
+    last_cost_.uploaded  = uploaded_this_layer;
     last_cost_.upload_bytes = upload_bytes;
 
     // P3: the split form is its own call path, so it feeds the controller nodes the cost model reads
@@ -4848,7 +4894,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         static double collect_total = 0.0, ensure_total = 0.0, roll_total = 0.0;
         static double targets_total = 0.0;
         static double ensure_us_total = 0.0;
-        static double prep_total = 0.0, wait_total = 0.0, rebase_total = 0.0;
+        static double prep_total = 0.0, wait_total = 0.0, rebase_total = 0.0, front_total = 0.0;
         const auto ms = [](auto from, auto to) {
             return std::chrono::duration<double, std::milli>(to - from).count();
         };
@@ -4866,6 +4912,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         prep_total += upload_prepare_ms;
         wait_total += upload_wait_ms;
         rebase_total += upload_rebase_ms;
+        front_total += fill_front_ms;
         if (++calls % 40 == 0) {
             std::fprintf(stderr,
                          "[split] gate/up/down per-layer route=%.3fms layout=%.3fms "
@@ -4886,15 +4933,17 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             ensure_us_total = 0.0;
             std::fprintf(stderr,
                          "[split] upload per-layer prepare=%.3fms wait=%.3fms rebase=%.3fms "
-                         "keys=%zu uploaded=%llu bytes=%llu src_ram=%.1fMB src_ssd=%.1fMB ondemand=%llu\n",
+                         "front=%.3fms keys=%zu uploaded=%llu bytes=%llu src_ram=%.1fMB "
+                         "src_ssd=%.1fMB ondemand=%llu\n",
                          prep_total / 40.0, wait_total / 40.0, rebase_total / 40.0,
+                         front_total / 40.0,
                          required_.size(),
                          static_cast<unsigned long long>(last_cost_.uploaded),
                          static_cast<unsigned long long>(last_cost_.upload_bytes),
                          static_cast<double>(cache_->upload_sources().ram_bytes) / (1024.0 * 1024.0),
                          static_cast<double>(cache_->upload_sources().ssd_bytes) / (1024.0 * 1024.0),
                          static_cast<unsigned long long>(cache_->upload_sources().ondemand));
-            prep_total = wait_total = rebase_total = 0.0;
+            prep_total = wait_total = rebase_total = front_total = 0.0;
         }
     }
     if (tokens <= kSplitSetUpdateTokens) {

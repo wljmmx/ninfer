@@ -18,6 +18,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <future>
 #include <limits>
 #include <mutex>
 #include <span>
@@ -840,9 +841,12 @@ public:
     // RAM -> VRAM is in flight needs no new machinery here.
     void submit_fill(ExpertBankId bank, std::span<const std::int32_t> experts) {
         std::vector<std::int32_t> copy(experts.begin(), experts.end());
+        std::promise<void> done;
+        std::shared_future<void> ordered = done.get_future().share();
         {
             std::lock_guard<std::mutex> guard(fill_mutex_);
-            fill_queue_.emplace_back(bank.index, std::move(copy));
+            fill_queue_.emplace_back(bank.index, std::move(copy), std::move(done));
+            fill_order_.push_back(std::move(ordered));
             ++fill_outstanding_;
             if (!fill_worker_.joinable()) {
                 fill_worker_ = std::thread([this] { fill_worker_loop(); });
@@ -856,7 +860,27 @@ public:
     void fill_barrier() {
         std::unique_lock<std::mutex> guard(fill_mutex_);
         fill_done_cv_.wait(guard, [this] { return fill_outstanding_ == 0; });
+        // Ledger 116: whatever the per-run gate did not consume is dropped here, so a later step can
+        // never wait on a job this one already joined.
+        fill_order_.clear();
         if (fill_failure_ != nullptr) { std::rethrow_exception(fill_failure_); }
+    }
+
+    // Ledger 116: the FRONT of the producer's queue, not its tail. The three runs of a step are
+    // submitted in the order the uploader pumps them, and each run's RAM -> VRAM turn only needs its
+    // own bytes - so waiting for the oldest job is what lets run 0's upload run while run 1 and run 2
+    // are still being read. Without it the two legs are one serial block (measured 83 + 78 ms a layer),
+    // and with it they are a pipeline whose wall is the slower of the two.
+    void fill_barrier_front() {
+        std::shared_future<void> front;
+        {
+            std::lock_guard<std::mutex> guard(fill_mutex_);
+            if (fill_order_.empty()) { return; }
+            front = fill_order_.front();
+            fill_order_.pop_front();
+        }
+        front.wait();
+        front.get(); // rethrows the producer's failure, if it recorded one
     }
     [[nodiscard]] bool fill_pending() const noexcept { return fill_outstanding_.load() != 0; }
 
@@ -1230,10 +1254,18 @@ public:
     }
 
     // The SSD -> RAM producer. One job is one run's target list; the layer thread hands them over and
-    // keeps going, and fill_barrier() is the only point where it waits for them.
+    // keeps going, and fill_barrier()/fill_barrier_front() are the only points where it waits.
+    // Ledger 116: a job carries the promise its consumer waits on, so the step can take the runs one at
+    // a time (fill_barrier_front) instead of joining the whole queue.
+    struct FillTask {
+        std::uint32_t bank = 0;
+        std::vector<std::int32_t> experts;
+        std::promise<void> done;
+    };
+
     void fill_worker_loop() {
         for (;;) {
-            std::pair<std::uint32_t, std::vector<std::int32_t>> job;
+            FillTask job;
             {
                 std::unique_lock<std::mutex> guard(fill_mutex_);
                 fill_cv_.wait(guard, [this] { return fill_stop_ || !fill_queue_.empty(); });
@@ -1242,10 +1274,15 @@ public:
                 fill_queue_.pop_front();
             }
             try {
-                ensure(ExpertBankId{job.first}, std::span<const std::int32_t>(job.second), nullptr);
+                ensure(ExpertBankId{job.bank}, std::span<const std::int32_t>(job.experts), nullptr);
+                job.done.set_value();
             } catch (...) {
-                std::lock_guard<std::mutex> guard(fill_mutex_);
-                if (fill_failure_ == nullptr) { fill_failure_ = std::current_exception(); }
+                const auto failure = std::current_exception();
+                {
+                    std::lock_guard<std::mutex> guard(fill_mutex_);
+                    if (fill_failure_ == nullptr) { fill_failure_ = failure; }
+                }
+                job.done.set_exception(failure);
             }
             {
                 std::lock_guard<std::mutex> guard(fill_mutex_);
@@ -1356,6 +1393,12 @@ public:
     [[nodiscard]] const ops::CpuSwiGLUExperts& experts(ExpertBankId bank) const {
         return state_[bank.index].view;
     }
+
+    // Ledger 116: a pageable block is not locked, so a Device copy out of it is staged by the driver
+    // in the caller's thread (measured 8.9 GB/s against 17.9-29 GB/s for the same memcpy here). The
+    // uploader stages those ranges itself, into pinned memory, and the copy engine leaves from there.
+    // `pinned_` is the same fact the Device alias is built from, so the two answers cannot disagree.
+    [[nodiscard]] bool arena_dma_ready() const noexcept override { return pinned_; }
 
     // port (sm_89): the Device uploader takes a pinned copy from here instead of reading the
     // pageable artifact mapping again. Only banks backed by the arena can answer: a bank addressed
@@ -2565,7 +2608,8 @@ private:
     std::mutex fill_mutex_;
     std::condition_variable fill_cv_;
     std::condition_variable fill_done_cv_;
-    std::deque<std::pair<std::uint32_t, std::vector<std::int32_t>>> fill_queue_;
+    std::deque<FillTask> fill_queue_;
+    std::deque<std::shared_future<void>> fill_order_;
     std::atomic<std::uint32_t> fill_outstanding_{0};
     std::exception_ptr fill_failure_{};
     bool fill_stop_ = false;
