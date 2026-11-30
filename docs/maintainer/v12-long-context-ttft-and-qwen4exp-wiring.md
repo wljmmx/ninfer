@@ -8305,3 +8305,36 @@ prefill 928.8 tok/s，4050 token，chunk 4096；墙 2832.6 ms = 59.0 ms/layer；
 1. **把 fill targets 取成 `required_`**（须把提交挪到 `required_` 去重之后，`required_` 已按 bank 排序，正好一段一个 run）：435 MB/层 → 253 MB/层，按 12.85 GB/s 折 1.81 s → **~1.1 s/块**。
 2. 之后墙的构成才是 wait 10.9% + host 43.5 ms/层；host 那 43.5 里 37–44 是 front barrier，切了 targets 之后会同步缩小。
 3. `NINFER_EXPERT_HOST_ARENA_MB` 应作为**一档显存/RAM 定价**写进配置注释：它不是"越大越好"，30 GB 会挤掉工件页缓存，实测比 12 GB 慢 1.0 s/块。
+
+### 2026-12-01 137. 块并集按 bank 顺序「无 id」流式预取：读取腿一条字节没少（wait 16.1 → 15.2），墙 56.4 → 70.6 ms/层、964 → 825 tok/s，已回退
+
+**A. 结论（先给答案）**
+
+1. **读取腿上没有收益**：两臂 `[split] upload per-layer` 的 `bytes=252,564,480 keys=405 src_ram=11,662.7MB src_ssd=0.0MB` **逐字相同**，`wait` 16.1 → 15.2 ms/层。本配置（pageable、`LAYER_WINDOW=1`、fill 开）里那 241 MiB/层**早已来自 pageable 层**（`src_ssd=0`），并不存在一个"18.5 ms 的 artifact 读取腿"可省；17.3 ms 是 **pageable 源经 slab 的 bounce（252 MB ÷ 16.1 ms = 14.6 GB/s）**——换源（pinned 21.88 GB/s）才有用，换顺序无用。
+2. **无 id 的并集是路由集的 1.8×**：每层枚举"下一层三个 bank 里池子不持有的专家"得到 **918 专家 / 459 MiB**，而本层真正要上传的只有 405 条 / 252 MB。多出的 459 MiB/层全部落在 `front` barrier（29.9 → 41.9 ms/层，+12），因为 tier 的读腿与上传共用同一条 RAM→VRAM 通道。这与第 117 条 `NINFER_HOST_FILL_AHEAD=all` 是同一物理（2× 字节、309 tok/s），本次只是把它按 bank 顺序提到块入口。
+3. **深度公式在本形状上给不出能用的窗口**：kernel 19.6 ms/层 × 21.88 GB/s × 1.5 = **643 MB**，而一层并集是 459–780 MB ⇒ 环比"一层的消费量"还小；`ensure()` 只做整层消费（放置表按层发布），所以"边算边流"在这里不成立。第 128 条那次必须等 ids，不是实现缺陷，而是容量与消费粒度决定的。
+
+**B. 证据**（4050 token，`--prefill-chunk 4096`，`NINFER_BUDGET_EXPERT_MB=15000 NINFER_MOE_ROW_BLOCK=64 NINFER_EXPERT_LAYER_WINDOW=1 NINFER_EXPERT_HOST_MODE=pageable NINFER_UPLOAD_TURNS=8 NINFER_UPLOAD_STAGE=1`；同一二进制两臂，`.temp\i137\`）
+
+| 臂 | 墙 ms/块 | ms/层 | prefill tok/s | `[split]` front | `wait` | 环流增量 |
+|---|---|---|---|---|---|---|
+| 关（默认） | 2705.2 | 56.4 | **964.4** | 29.9 | 16.1 | — |
+| 开（`NINFER_CHUNK_RING=1`） | 3389.4 | 70.6 | **825.0** | 41.9 | 15.2 | 918 专家 / 459 MiB / 层 |
+
+```
+[chunk-ring] ahead=1 layer(s) (kernel=20.0 ms link=20.00 GB/s bytes/layer=0) offered=918 experts 459 MiB over 3 bank(s)
+[split] upload per-layer prepare=0.026ms wait=15.170ms front=41.945ms keys=405 uploaded=405 bytes=252564480 src_ram=11662.7MB src_ssd=0.0MB ahead=6   （开）
+[split] upload per-layer prepare=0.026ms wait=16.092ms front=29.920ms keys=405 uploaded=405 bytes=252564480 src_ram=11662.7MB src_ssd=0.0MB ahead=3   （关）
+```
+
+- 门禁：同二进制两臂 `--print-token-ids --max-new 24`，**24 id 逐位一致**（`760 1156 369 9859 264 4145 3296 883 264 328 895 938 5968 1 318 7949 4816 310 381 264 82170 364 328 895`），与第 136 条取自当时 HEAD 的串相同 ⇒ 本次改动不改变路由，只改变字节的时间与数量。
+- 首层没有测量可用的深度（`last_cost_.upload_bytes=0`），环按"下一层三个 bank"起步（`ahead=1`）；公式本意是 `kernel_ms × 链路 GB/s × 1.5 ÷ 本层字节`，在 block 内后续层也确实是 1（643 MB ÷ 459 MB·层⁻¹ < 2）。
+
+**C. 改动（已回退）**
+
+- 实现点在 `expert_stream.cpp` 的 fill 段尾部（`if (async_fill && prefill_step) { ahead_prev.assign(...); }` 之后，**纯插入**、默认关 `NINFER_CHUNK_RING`）：每层为"下一层 `step_banks` 个 bank"枚举 `cache_->expert_slot(bank, e) == nullopt` 的专家（不读 ids），按 bank 每层提交一条 run（`host_->submit_fill(..., ahead=true)`，长度截到 `routed_slots_for_bank(bank)`），深度按模型现算；并对 `bank_==0` 做块内去重（每个 bank 每块只流一次，共 144 bank ≈ 31.3 GiB/块，实测 98 s 的那一版就是漏了 `ahead` 的钳位）。
+- 回归成立，已 `git checkout -- src/models/qwen3_5/execution/expert_stream.cpp`，工作树与 `5e46d25e9` 相同并重建通过；本条目只增加记录。
+
+**D. 下一步**
+
+- 读取腿的杠杆仍是"**源**"，不是顺序：把上传的源从 pageable 层换到 pinned（21.88 GB/s）——但第 136 条已证 fill 的读腿会在 front barrier 复现，除非它同时被算力盖住；本机唯一的可行叠加是先做第 136 条 D.1（fill targets 改成 `required_`，435 → 253 MB/层），把 front 的读腿先砍到 1.1 s/块，再谈把 252 MB 藏进 19.6 ms 的内核里（需要 12.8 GB/s 以上的并发行，目前单臂 14.6 GB/s bounce 刚好在线上）。
