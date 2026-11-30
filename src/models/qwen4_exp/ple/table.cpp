@@ -1,5 +1,6 @@
 #include "models/qwen4_exp/ple/table.h"
 
+#include "artifact/file_io.h"
 #include "ops/linear/q4/q4_row_decode.h"
 
 #include <algorithm>
@@ -133,6 +134,7 @@ struct PleTableSource::Impl {
         std::uint64_t row_end;
         std::uint64_t row_begin;
         PleRowEncoding encoding;
+        std::uint64_t image_base = 0;
     };
 
     artifact::FileBacking backing;
@@ -141,6 +143,7 @@ struct PleTableSource::Impl {
     PleRowEncoding encoding = PleRowEncoding::Nf4PagedG16;
     std::uint64_t rows       = 0;
     std::size_t max_segments = 0;
+    std::uint64_t payload    = 0;
 };
 
 PleTableSource::PleTableSource(const artifact::Reader& reader,
@@ -199,8 +202,11 @@ PleTableSource::PleTableSource(const artifact::Reader& reader,
         const auto view     = impl_->backing.object(object);
         impl_->max_segments = std::max(impl_->max_segments, view.segments.size());
         row_end += g.shape[0];
+        std::uint64_t payload = 0;
+        for (const auto& segment : view.segments) payload += segment.bytes;
         impl_->shards.push_back(
-            {view, g, lut, row_end, row_end - g.shape[0], encoding});
+            {view, g, lut, row_end, row_end - g.shape[0], encoding, impl_->payload});
+        impl_->payload += payload;
     }
     const auto& resource = reader.directory().object(controls);
     if (!std::holds_alternative<ResourceObject>(resource) || object_bytes(resource) != 280)
@@ -232,6 +238,7 @@ PleRowSource PleTableSource::row(std::uint32_t global_row) const {
         [](std::uint32_t row, const Impl::Shard& shard) { return row < shard.row_end; });
     const auto local = global_row - it->row_begin;
     PleRowSource out{it->object, it->encoding, nullptr, 0, {}, {}};
+    out.image_base = it->image_base;
     if (it->encoding == PleRowEncoding::Nf4PagedG16) {
         out.lut              = &it->lut;
         out.parts            = 1;
@@ -267,6 +274,48 @@ std::uint64_t PleTableSource::rows() const noexcept { return impl_->rows; }
 const PleHashControls& PleTableSource::controls() const noexcept { return impl_->controls; }
 
 std::size_t PleTableSource::max_row_segments() const noexcept { return impl_->max_segments; }
+
+std::uint64_t PleTableSource::payload_bytes() const noexcept { return impl_->payload; }
+
+void PleTableSource::read_payload(std::byte* destination, std::uint64_t bytes) const {
+    // Ledger 121: one sequential pass, in large reads, so a resident table costs a handful of calls
+    // per shard instead of one per 4 KiB page. Shards are laid out in row order, the same order
+    // `row()` reports through image_base; a prefix stops at `bytes`.
+    //
+    // The pass is unbuffered through a bounce buffer: these bytes are about to live in our own
+    // image, and pushing 26.8 GiB through the file cache evicts the artifact pages the host tier
+    // addresses through its mapping (measured: prefill 455.7 -> 278.8 tok/s at 8 GiB resident).
+    constexpr std::uint64_t kChunk  = 8ull << 20;
+    constexpr std::uint64_t kAligned = 4096;
+    std::vector<std::byte> bounce;
+    std::uint64_t filled = 0;
+    for (const auto& shard : impl_->shards) {
+        if (filled >= bytes) break;
+        for (const auto& segment : shard.object.segments) {
+            auto* target = destination + shard.image_base + segment.destination_offset;
+            std::uint64_t copied = 0;
+            while (copied < segment.bytes && filled < bytes) {
+                const auto want = std::min({kChunk, segment.bytes - copied, bytes - filled});
+                const auto at   = segment.file_offset + copied;
+                const auto& file = impl_->backing.file(segment.file_index);
+                const bool aligned = at % kAligned == 0 && want % kAligned == 0;
+                if (aligned) {
+                    if (bounce.empty()) bounce.resize(std::size_t(kChunk) + kAligned);
+                    auto* buffer = reinterpret_cast<std::byte*>(
+                        (reinterpret_cast<std::uintptr_t>(bounce.data()) + kAligned - 1) / kAligned *
+                        kAligned);
+                    file.read_direct(at, {buffer, std::size_t(want)});
+                    std::memcpy(target + copied, buffer, std::size_t(want));
+                } else {
+                    file.read_exact(at, {target + copied, std::size_t(want)});
+                }
+                copied += want;
+                filled += want;
+            }
+            if (filled >= bytes) break;
+        }
+    }
+}
 
 std::size_t PleTableSource::file_count() const noexcept { return impl_->backing.file_count(); }
 

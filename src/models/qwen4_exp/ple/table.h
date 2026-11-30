@@ -57,6 +57,9 @@ struct PleRowSource {
     std::uint32_t parts   = 0;
     std::array<std::uint64_t, kPleMaxRowParts> part_offsets{};
     std::array<std::uint32_t, kPleMaxRowParts> part_bytes{};
+    // Ledger 121: where this shard's payload starts inside PleTableSource::read_payload's image, so
+    // a resident table can serve a row with two copies instead of a planned page read.
+    std::uint64_t image_base = 0;
 
     [[nodiscard]] std::size_t encoded_bytes() const noexcept {
         std::size_t total = 0;
@@ -91,6 +94,10 @@ public:
     [[nodiscard]] std::uint64_t rows() const noexcept;
     [[nodiscard]] const PleHashControls& controls() const noexcept;
     [[nodiscard]] std::size_t max_row_segments() const noexcept;
+    // Ledger 121: the table's whole encoded payload as one contiguous image, shard after shard.
+    // `read_payload` fills it sequentially; `row().image_base` says where each shard landed.
+    [[nodiscard]] std::uint64_t payload_bytes() const noexcept;
+    void read_payload(std::byte* destination, std::uint64_t bytes) const;
     // port (sm_89): the backing owns one InputFile per container file; reads go through the
     // Windows NO_BUFFERING layer in artifact/file_io.cpp.
     [[nodiscard]] std::size_t file_count() const noexcept;

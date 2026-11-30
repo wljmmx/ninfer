@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <numeric>
@@ -142,6 +143,10 @@ struct RowReader::Impl {
     AlignedSlab slab;
     std::vector<std::span<std::byte>> buffers;
     std::vector<ReadCompletion> completions;
+    // Ledger 121: the whole encoded table in Host memory, when the operator asks for it. A row then
+    // costs one copy per part; nothing is planned, submitted or waited for.
+    std::unique_ptr<std::byte[]> image;
+    std::uint64_t resident_bytes = 0;
     PleReadStats stats;
     std::unique_ptr<ReadQueue> queue;
 
@@ -175,6 +180,18 @@ struct RowReader::Impl {
         queue = std::make_unique<ReadQueue>(table.backing(),
                                             std::span<std::byte>(slab.data(), slab.size()), depth,
                                             read_bytes, io_cached);
+        // Ledger 121: the table is 26.8 GiB and the window is 40.5k random 4 KiB reads, which cost
+        // ~4.2 us each no matter how they are submitted (measured); one resident copy turns the
+        // window into 40k short memcpys. Opt-in and sized: the load is a prefix of the table in row
+        // order, and a row outside it keeps the planned page read.
+        if (const char* mb = std::getenv("NINFER_PLE_RESIDENT_MB")) {
+            const auto want = std::uint64_t(std::strtoull(mb, nullptr, 10)) << 20;
+            const auto have = table.payload_bytes();
+            resident_bytes  = std::min(want, have);
+            if (!resident_bytes) throw std::invalid_argument("PLE resident bytes are zero");
+            image = std::make_unique<std::byte[]>(std::size_t(resident_bytes));
+            table.read_payload(image.get(), resident_bytes);
+        }
     }
 
     Owner& owner(std::uint32_t id) {
@@ -393,10 +410,28 @@ void RowReader::request(std::uint32_t owner_id, std::uint32_t destination, std::
         row.encoded       = source.encoded_bytes();
         row.indexed       = true;
         p.row_index.insert(mix(row_id), id);
-        if (const auto* hit = p.cached(row_id)) {
-            row.bytes = hit->bytes;
-            row.ready = true;
-            ++p.stats.cache_hits;
+        if (p.image) {
+            std::uint64_t end = source.image_base;
+            for (std::uint32_t i = 0; i < source.parts; ++i)
+                end = std::max(end, source.image_base + source.part_offsets[i] +
+                                        source.part_bytes[i]);
+            if (end <= p.resident_bytes) {
+                std::size_t at = 0;
+                for (std::uint32_t i = 0; i < source.parts; ++i) {
+                    std::memcpy(row.bytes.data() + at,
+                                p.image.get() + source.image_base + source.part_offsets[i],
+                                source.part_bytes[i]);
+                    at += source.part_bytes[i];
+                }
+                row.ready = true;
+            }
+        }
+        if (!row.ready) {
+            if (const auto* hit = p.cached(row_id)) {
+                row.bytes = hit->bytes;
+                row.ready = true;
+                ++p.stats.cache_hits;
+            }
         }
     } else {
         ++p.stats.shared_rows;
