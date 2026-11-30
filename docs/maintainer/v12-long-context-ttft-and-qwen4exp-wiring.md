@@ -7210,3 +7210,60 @@ BUDGET_EXPERT_MB=15000 EXPERT_HOST_MODE=pageable ROW_BLOCK=64 GAP_SPLIT=1
 - PPL（第 107 条口径：`--context 4096 --stride 2048 --kv-dtype bf16`，`ppl_slice.txt`，5537 token / 2 窗口）：**504.8674**（窗口臂）。对第 112 条同臂 506.823470 为 **-0.386%**，对第 107 条基线 503.5402 为 **+0.26%**；第 111 条已记录该工件长序列对放置敏感（仅座位窗口就 +0.65%），本条又改了 tier 常驻集合，故落在这个带内；同配置自身重复跑（第 111 条）噪声底 0.04%，本次未复跑第二遍。
 - decode 与长序列贪心流按第 111 条口径不是守恒量，未作门禁。
 - 全部跑法 `Start-Process + WaitForExit(ms)`，超时 `taskkill /T /F`：无一次触发 kill；中途一次 300 s 挂死是**旧目标文件混编**（同树 `entry length differs from directory` + 0xC0000374），`ninja -t clean ninfer` 全量重编后消失，非本条逻辑。
+
+### 2026-11-30 114. gate/up 换成 int8 `mma.sync m16n8k32`（五种 IQ 编码各自的 int8 码本解）：**67.9 → 4.93 ms/层（13.8×）**，`up_tmacs` 1.69 → **23.71 TMAC/s**，预填充 3493 列 98.1 → **106.4 tok/s**、3039 列 92.4 → **101.7**、497 列 42.6 → **44.0**；24 id 逐位一致，gate/up 从层墙的 9.2% 落到 **0.72%**
+
+**A. 结论（先给答案）**
+
+1. **目标达成**：3493 列下 gate/up **中位 67.90 → 4.93 ms/层**（均值 67.90 → 6.03，min 62.57 → 2.70，max 80.33 → 23.52），**13.8×**；表观算术 **1.69 → 23.71 TMAC/s**（已高于第 107 条 down 的 17.1），作业粒度字节 **775.8 MB/层 / 146.7 GB/s**（中位）。目标 <15 ms 有余量，gate/up 不再是算不动，也不在链路上。
+2. **本模型的 gate/up 不是 Q2_0/IQ4_NL**（第 107 条是 down 才有的那两种）：48 层分属 **IQ2_XXS 9 层、IQ2_XS 10、IQ2_S 10、IQ3_XXS 6、IQ3_S 13**（工件清单 `text.blk.*.ffn_gate_exps.weight` 的 format）。它们是 **256 值超级块 + 8 值码本 + 一个符号字节**，所以 int8 操作数是 **±码本值**（`ggml_codebook.inc` 里五张表的最大字节值分别是 43/43/43/62/15，装得进 int8，点积因此是精确的整数和），尺度照 Q2_0 的方式折成每 32 值一个 f32；**IQ2_XS/IQ2_S 的尺度是每 16 值一个**，这两族的 k32 拆成上下两半、各带自己的尺度各折一次（两个 int32 点积各自 `fma` 回 f32），其余三种一尺度折整个 k32。
+3. **结构沿用第 107 条**：工作项 = 一个专家 × ≤64 条打包路由 × 64 行 i；warp 吃 8 条路由（n8）+ 4 个 m16，**一片激活片段供两个矩阵共用**，每 k32 步 1 次 `ldsm2`(B) + 8 次 `ldsm4`(A×2 矩阵) + 8 次 `mma`（per-16 族 16 次 mma）。动态共享 **36 KiB ⇒ 2 块/SM**（down 是 45.5 KiB、2 块）。
+4. **H 仍是 bf16 products + 第 107 条那一趟 `quantize_h_i8`**：mma 的 epilogue 一个线程只持有 (路由, i) 一个值，32 值一组要跨 32 个 i，并进 epilogue 不划算（第 107 条同一个理由）。
+
+**B. 改了什么（`src/ops/moe/ggml/ggml_experts.cu`，单文件）**
+
+- `:1018-1042` 几何常量与两个编译期判据：`kUpMmaRows/Stage/Pitch=64/64/80`、`up_sb_bytes<DT>`（66/74/82/98/110）、`up_per16_scale<DT>`（DT==7/8）。
+- `:1044 up_store8`、`:1057 decode_up32<DT>`：一个 k32 步的 32 个值从超级块解成 int8，回填 1~2 个尺度；五种格式逐一按 `ggml_gemv.cuh:207-295` 的既有标量解码改写（同一套表 `kIq2*Grid`/`kIq2xsSigns`）。
+- `:1121 up_mma_smem_bytes`、`:1129 routed_swiglu_gate_up_mma_kernel<DT>`：两矩阵同时算，epilogue 直接 `swiglu(accg,accu)` 写 products；`blockIdx.x` 是 64 行 i 的一片，`blockIdx.y` 是 job。
+- 激活 int8 化**复用** `quantize_h_i8_kernel`（`:1567` 对 `x` 调用，每 32 值一组 amax→int8），x 的 8.9 MB @3052 列作为新的一段进工作区（`:1475` 计价、`:1431 routed_x_i8_offset` 取址，规划与启动同一公式）。
+- `:1447 gate_up_mma_applies`：两矩阵同类型且落在 type 6..10、`hidden%64==0`、`intermediate%64==0`；开关 `NINFER_MOE_GATE_UP_MMA`（默认开，=0 只做 A/B）。`:1559` 起分支：grouped 且成立走 mma，否则留在标量分组路。
+- `:1323 check_gate_up_kernel`（`NINFER_MOE_GATE_UP_CHECK`）：抽 8 个 (路由, i) 用标量 `warp_row_dot_pair` 重算一遍，与 products 逐元素比。
+- `[moe-block]` 末尾加 `gate_up_mma= / up_tmacs= / up_jobs_mb= / up_jobs_gbs=`（老字段不动）。
+
+**C. 实测（RTX 4090 / sm_89 / `qwen4exp-iq3_xxs-v6` / 固定 env：`NINFER_EXPERT_LAYER_WINDOW=1` `NINFER_EXPERT_HOST_MODE=pageable` `NINFER_BUDGET_EXPERT_MB=15000` `NINFER_MOE_ROW_BLOCK=64`；**同一二进制** `NINFER_MOE_GATE_UP_MMA=0/1` 交替）**
+
+3493 列（`--prefill-chunk 4096`，48 条 `tokens=3493`）：
+
+| 项 | 标量（老路） | mma（本条） |
+|---|---|---|
+| gate/up ms/层 中位 | 67.90 | **4.93** |
+| 均值 / min / max | 67.90 / 62.57 / 80.33 | **6.03 / 2.70 / 23.52** |
+| up_tmacs 中位 | 1.69 | **23.71** |
+| 作业粒度字节 / 带宽 | 775.8 MB | 775.8 MB / **146.7 GB/s**（中位） |
+| 预填充（3495 token） | 98.1 tok/s（35.6 s） | **106.4**（32.8 s，+8.5%） |
+| 层墙 | 742 ms | **683 ms**（gate/up 占 9.2% → **0.72%**） |
+
+- 另两档：**3039 列 92.4 → 101.7**（32.9 → 29.9 s，+10.1%）、**497 列 42.6 → 44.0**（11.7 → 11.3 s，+3.3%）。任务书给的「3052 列 134.0」在本机复现不出来（同 env、同工件，我这条 3039 列的**关臂**只有 92.4），所以本条 own 的是**同一提示词、同二进制的前后比**；比率 1.10 与 3493 档的 1.085 同带。
+- 省下的墙钟与内核账对得上：48 × (67.90 − 4.93) ms = **3.02 s**，实测预填充墙 35.6 → 32.8 s（**2.8 s**）。
+- 那个 **23.52 ms 的 max** 不是内核：同层 `up_jobs_gbs` 只有 32.5（中位 146.7），是在等这一层的主机层上传，与第 112/113 条同形状。
+
+**D. 门禁**
+
+1. **24 id 逐位一致**（`--prompt "The capital of France is" --max-new 24 --greedy --kv-dtype fp8 --max-context 2048 --print-token-ids`）：`760 1156 369 9859 264 4145 3296 883 264 328 895 938 5968 1 318 7949 4816 310 381 264 82170 364 328 895`——**24/24**，与第 107 条记录的改前序列一字不差。
+2. **逐元素对拍**（`NINFER_MOE_GATE_UP_CHECK=1`，48 层 × 每层 8×jobs 个 (路由,i)，与标量 `warp_row_dot_pair` 比）：五族 `mean_abs_err` **0.49/0.76/0.83/0.96/0.61 ×1e-3** 对应 `mean|ref|` 0.056/0.087/0.106/0.115/0.074 ⇒ **每个 H 值约 0.8-0.9%**，`max_abs_err` 0.031。这是 int8 激活 + int8 权重的往返误差，与第 107 条给 H 上 int8 的口径同级。
+3. **PPL（第 107 条口径 `--context 512 --stride 480`，`ppl_small.txt` A / `ppl_small_b.txt` B）**：**关臂可复现**——A **504.771**（4 次）、B **177.261**（5 次）；**开臂双峰**——A 504.771 或 **494.918（−1.95%）**、B 177.261 或 **175.848（−0.80%）**。同一个开臂、同一 flag 两次跑就落在这两个值上（A：24.1 s → 504.771，54.6 s → 494.918），说明这一档的 PPL 分辨率被主机层的放置竞态吃掉（约 1-2%），与第 111 条「长序列对放置敏感」同一形状。因此**本条不把 PPL 当判据**，精度证据是第 1、2 项；PPL 只报观察值（两个值都不高于关臂）。
+4. **解码没动**：解码步 `tokens=1`，`row_block_applies` 要求 ≥47；48 条预填充调用是 `grouped=1 gate_up_mma=1`、39 条解码调用是 `grouped=0 gate_up_mma=0`（`[moe-block]` 直接可见）。57 token prompt + 200 贪心：前 49 个 id 与关臂逐位相同、之后分开——那是**预填充**的数值差顺着 KV 走 49 步才翻转，不是解码路径变了；24 步窗口内 24/24 相同。
+
+**E. 剩下在哪（都在数里）**
+
+- gate/up 现在是 **0.72% 的层墙**：683 ms 里最大的仍是稠密线性（第 108 条 321 ms/层）与 `route/ensure`，本条之后从这条路再挖没有收益，**下一个 20 ms 级的项不在这里**。
+- 内核自身还有余量但不是瓶颈：23.71 TMAC/s 已高于 down 的 17.1；若要再压，方向是 per-16 那两族（IQ2_XS/IQ2_S）的 16 次 mma 折成 8 次（两套 acc 各折一半，代价是 32 → 64 个 float 寄存器），本条没做是因为已经低于目标 3×。
+- 48 次对拍里有 26 次采到的样本两侧都是 0（那一层的路由落在尚未填充的主机层槽位），这是探针的采样口径 + 第 110-113 条的既有形状，不是内核问题；有效样本都落在另 22 次里、五族齐全。
+
+**F. 验证命令（日志在 `.temp/i114/`）**
+
+- 编译：`.temp\i114\build.ps1 -Target ninfer`（vcvars64 + `ninja -C build-win ninfer -j 12`）。
+- 吞吐/分层：`run.ps1 -Tag t3493 -ArgsFile .temp\i114\p3493.args -ExtraEnv "NINFER_MOE_BLOCK_DEBUG=1"`，关臂同文件加 `;NINFER_MOE_GATE_UP_MMA=0`。
+- 24 id：`run.ps1 -Tag g114b -ArgsFile .temp\i114\gate24.args`。
+- 对拍：`run.ps1 -Tag chk3 -ArgsFile .temp\i114\p3493.args -ExtraEnv "NINFER_MOE_GATE_UP_CHECK=1"`（结果在 stdout 的 `[up-check]`）。
+- PPL：`ppl.ps1 -Tag pplP_Aon2 -Corpus .temp\i114\ppl_small.txt -ExtraEnv "NINFER_EXPERT_HOST_MODE=pinned;NINFER_EXPERT_HOST_ARENA_MB=9000"`，关臂加 `;NINFER_MOE_GATE_UP_MMA=0`。
