@@ -1,4 +1,5 @@
 #include "models/qwen3_5/execution/expert_stream.h"
+#include "models/qwen3_5/execution/partition_counters.h"
 #include "models/qwen3_5/expert_priority.h"
 #include "models/qwen3_5/execution/expert_prefetch.h"
 #include "models/qwen3_5/execution/expert_path_control.h"
@@ -4860,6 +4861,11 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // The leg's own duration, from whichever path pumped it: with the per-run gate the three calls
     // already measured themselves, so the window below the loop would be empty.
     last_cost_.upload_ms = upload_prepare_ms + upload_wait_ms;
+    // Ledger 125: hand the exposed staging wait to the partition table. Read-only accounting; the
+    // wait itself was already measured above for the [split] line.
+    if (partition_detail::enabled_from_env()) {
+        partition_detail::upload_wait_ms() += upload_wait_ms;
+    }
     last_cost_.uploaded  = uploaded_this_layer;
     last_cost_.upload_bytes = upload_bytes;
 

@@ -7988,3 +7988,66 @@ BUDGET_EXPERT_MB=15000 EXPERT_HOST_MODE=pageable ROW_BLOCK=64 GAP_SPLIT=1
 2. **`ffn.route` 19.14 ms/层**是层内唯一 sync + ids 下行（第 123 条已证明 15 ms 在「等 GPU 跑到路由器」），跨层预排不可行（`predict_next == nullptr`）。
 3. **量化 86 ms 是纯多余项**：Strata 直接读编码，我们每次线性调用重建 int8 影子；它现在是 8% 的内核时间，等主机侧修完会变成第一大内核项。
 4. **Strata 侧的一个陷阱记下来**：`--expert-cache` 显式给大值会把卡塞到 0 MiB，`hc write` 从 74 ms 涨到 1 091 ms（+1.9 s 墙），**比 8.86 GiB 小缓存还慢一倍**；以后比 Strata 必须带 `--vram-reserve-mib`，否则量的是 WDDM 分页。
+
+### 2026-11-30 126. 4 060 ms 的块被一张闭合的表分完：GPU 忙 1 009 ms（=路由回读的 21.0 ms/层，无重叠）、slab 等待 1 986 ms、主机 1 055 ms（其中 ffn 主机 21.2 ms/层 = 占座/桶表/指针装配）、残差 10 ms；0.90 s/块不是拷贝受限，是**内核受限**——内核 20.6 ms/层已经超过 18.75 ms/层
+
+（任务书编号 125，但 125 号已被并发提交的 Strata 条目占用，故本条为 126。）
+
+**A. 结论（先给答案）**
+
+1. **四段时间都量到了，而且这张表在墙上闭合**（3 037 列，48 层，单块，wall 4 060.5 ms）：`host_before` 0.1 ms（0.003 ms/层）、`host_mixer` 36.7 ms（0.76 ms/层）、`ffn` 4 011.5 ms（83.6 ms/层）、`host_after` 1.8 ms（0.04 ms/层）；`block.boundary` 0（3 052 token 在一个 4 096 的块里，没有第二块）。
+2. **`ffn` 那段不是"主机"，要先减掉两个阻塞**：`ffn.route` = **21.0 ms/层**（`wait 19.3-21.1`，`ids 0.013`），主机在这里等 GPU 跑到路由器，按任务书它属于 **GPU busy**；`gpu_wait` = **41.4 ms/层**（staging ring 的 `wait_for_progress`，`[split] upload wait` 42.0/8.1 ms 扣掉最后 8 层的分量后由探针直接累计）。减掉这两项后 ffn 的主机部分是 **21.2 ms/层 = 1 016 ms**，就是占座/桶表/发布/指针装配（`table` 0.26 ms/层，`set+fill` 1.0-4.5 ms/层，其余是 CPU 半的 collect/ensure 与 GEMM 指针装配）。
+3. **分区的四项（不含 GPU busy）加满墙**：1 986.0 + 0.1 + 36.7 + 1 016.5 + 1.8 + 0 + 10.3 = **4 060.4 ms**，残差 **0.25%**。把 GPU busy 也列进来时它是**已暴露**的 1 009 ms，不与主机重叠，所以四行 + GPU busy 也能加（1 009 + 1 986 + 1 055 + 10 = 4 060）。
+4. **GPU 忙和拷贝今天一点没重叠**：nsys 两次（同一形状）19.57 ms/层 的口径下，内核 0.877 / 0.987 s，span 4.73 / 5.43 s，**占空 18.2-18.5%**；`cudaMemcpy` 3 211 次合计 **1.93 s**。内核那 1.01 s 全部藏在"主机等路由器"里，拷贝那 1.99 s 里 GPU 是空的 —— 两者是同一层里先后发生的两段，不是并列的两条流。
+5. **0.90 s/块的价**：现在 4 060 ms，要减 **3 160 ms = 65.8 ms/层**。能减的只有三处：slab 等待 41.4 → 18.3（25 GB/s，458 MB/层）= **−23.1**；ffn 主机 21.2 → ~0 = **−21.2**；mixer + 边角 0.8 → 0 = **−0.8**；合计 **−45.1 ms/层 = −2.17 s**，落到 1.89 s —— 然后卡在**内核 20.6 ms/层（0.99 s）**上。0.90 s 是 **18.75 ms/层**，比内核本身还低 1.8 ms/层，所以**即使拷贝全藏、主机全清也到不了**；要 0.90 s 必须先把内核从 20.6 降到 ≤18.3 ms/层（−11%）并让 0.88 s 的拷贝完全落在这 0.99 s 里。
+6. **25 GB/s 这个数是自洽的，但它不构成瓶颈**：22.0 GB/块 ÷ 0.9 s = 24.4 GB/s，458 MB/层 ÷ 18.4 ms = 25 GB/s；同一次测量里 41.4 ms 的等待对应 458 MB = **11.0 GB/s 的有效暴露速率**（拷贝与 GEMM 抢同一条 DRAM/PCIe），所以"把等待藏起来"最多把 41.4 压到 18.3，而 18.3 已经等于内核时间。
+7. **`host_before` 在 0.003 ms/层不是量错**：这棵树里占座/桶表/指针装配不在层首（层首只有 config 读、workspace scope、PLE 窗口检查），它在 mixer 之后的 `mlp_tail` 里（`ensure_split`）——所以本条把它记在 `ffn` 里并单列，任务书设想的"首个 GPU 提交之前"在本树对应的是 `mlp_tail` 的第一次发射之前，差额就是 A.2 的 21.2 ms/层。
+
+**B. 改了什么（观察only，3 个文件，+138/−0）**
+
+| 位置 | 内容 |
+|---|---|
+| `text.cpp:304-410`（新 `PartitionProbe`） | `NINFER_PARTITION=1` 时的四个 steady_clock 边界：`layer_begin`/`first_submit`/`mixer_end`/`ffn_end`/`layer_end`，加块级 `block_begin`/`block_end`；只在 `in_block` 时累计，所以 decode 的 `run_layers` 不会污染 |
+| `text.cpp:2945`（mixer 前）、`:3067`（`mixer_done`）、`:3091`（`post.ffn`）、`:3152`（`layer.end`）、`:3360`（块首）、`:3687`（块尾，`ctx_.synchronize()` 之后） | 六个调用点；没有新增 CUDA 调用、没有新增同步、没有改一行执行顺序 |
+| `expert_stream.cpp:4864-4868` | 把已经量好的 `upload_wait_ms` 交给 `partition_detail::upload_wait_ms()`（只在开关打开时），供块尾把"等待"从主机里扣出来 |
+| `partition_counters.h`（新，~25 行） | 两个 TU 之间的一个 double，避免为一个打印去拉 `ExpertStream` 的依赖 |
+
+**C. 实测（RTX 4090 / sm_89 / `qwen4exp-iq3_xxs-v6` / WINDOW=1 / pageable / 无 ARENA_MB / BUDGET 15000 / ROW_BLOCK 64 / chunk 4096）**
+
+| 项 | ms/层 | ms/块 | 占墙 |
+|---|---|---|---|
+| GPU busy（= `ffn.route` 的暴露等待） | 21.03 | **1 009** | 24.8% |
+| GPU wait（slab/turn） | 41.38 | **1 986** | 48.9% |
+| host_before（层首 → 首个提交） | 0.003 | 0.1 | 0.0% |
+| host_mixer（整段 mixer，含 hc 表） | 0.764 | 36.7 | 0.9% |
+| ffn 主机（占座/桶表/指针装配，已扣 route 与 wait） | 21.18 | **1 016** | 25.0% |
+| host_after（末次发射 → 层尾） | 0.038 | 1.8 | 0.04% |
+| block.boundary | — | 0 | 0% |
+| **残差** | 0.21 | **10.3** | **0.25%** |
+
+- 两次纯 `NINFER_PARTITION` 运行（不带 `[split]` 计时）：wall 4 068.1 / 4 062.2 ms，wait 2 003.3 / 1 991.8，ffn 主机 2 020.4 / 2 016.9 → 表是同一条线上重复出来的，不是一次抖动。
+- `ffn` 的构成（同一次 `NINFER_STAGE_TIMING+ROUTE_SPLIT` 运行，3 037 列）：`[ffn] route 20.8-21.2ms | ensure 58-71ms | mask 0.1 | device/cpu/shared ~0.1`，`route split: ids 0.014 | mask 0.024 | wait 20.7-21.1 | pre 0.04 | table 0.26`；`ensure` 里 41.4 ms 是 `gpu_wait`，其余 ~21 ms 是 C 段那张表里的"ffn 主机"。
+- 拷贝：`[split] upload ... bytes=456486912 keys=732`，48 层 = 21.9 GB；nsys `cudaMemcpy` 3 211 次 1.93 s。
+- 占空：nsys `cuda_gpu_kern_sum` 5 699 个内核，busy 0.877 s / 0.987 s（两次），span 4.73 / 5.43 s ⇒ **18.2-18.5%**。
+- 本条的探针自身无代价（同二进制、同会话交错）：`PARTITION=1` 519.5 / 513.0 对关臂 518.6 / 514.4；带 `SPLIT_TIMING` 的两臂 510.0 / 510.1 对 519.5 / 519.0 —— **−1.8% 是 `SPLIT_TIMING` 的老开关，不是新探针**。
+- 与第 125 条（Strata）互相印证：那个形状 4 056 列 5.1 s，`ffn.ensure 43.91 ms/层`、`ffn.route 19.14 ms/层`、占空 21%，与这里 41.4/21.0/18.5% 同带。
+
+**D. 门禁**
+
+- **24 id 逐位 MATCH，开关两臂各一次**：`760 1156 369 9859 264 4145 3296 883 264 328 895 938 5968 1 318 7949 4816 310 381 264 82170 364 328 895`（关臂、`NINFER_PARTITION=1` 臂逐位相同）。
+- 这条改动按构造不可能动数值：只在开关打开时读 `steady_clock` 并 `fprintf`，不碰任何缓冲区、内核、顺序或同步；关臂的代码路径与 HEAD 逐字相同。
+- 全部跑法 `Start-Process + WaitForExit(ms)`，超时 `taskkill /T /F`；本条无一次触发 kill。
+
+**E. 到 0.90 s/块还差什么（数出来的）**
+
+- 需要 **−65.8 ms/层**；能给的：slab 等待 −23.1（41.4→18.3，25 GB/s）、ffn 主机 −21.2（→~0）、mixer/边角 −0.8 ⇒ **−45.1 ms/层**，落到 ~1.89 s，然后内核地板 0.99 s 把墙按住。
+- 所以 **0.90 s 是"内核 + 藏不掉的 11%"**：内核 20.6 → ≤18.3 ms/层，同时拷贝 0.88 s 完全压在 0.99 s 内核里，同时主机 ~0。三者缺一不可。
+- 反过来说，**25 GB/s 不是判据**：它给 0.88 s，比内核 0.99 s 还短，所以就算把 `gpu_wait` 全部藏掉、主机全部清掉，本形状也是 **~1.0 s/块（≈3 000-3 050 tok/s）**，不是 0.90 s/3 400。
+- 唯一的合法叠加路径是第 124 条 E.3：按 turn（专家子集）发射 GEMM，让第 t+1 个 turn 的 DMA 跑在第 t 个 turn 的 GEMM 下面 —— 那时 1.986 s 的等待才会变成"被内核盖住"，而现在它是 48 层里每层 41.4 ms 的纯空转。
+
+**F. 命令与日志（`.temp\i125\`）**
+
+- 编译：`.temp\i125\build125.ps1 -Target ninfer`（增量 9-40 s）。
+- 跑法：`run125.ps1 -Tag <t> -ArgsFile .\p3052.args -ExtraEnv "NINFER_PARTITION=1[;NINFER_SPLIT_TIMING=1;NINFER_STAGE_TIMING=1;NINFER_ROUTE_SPLIT=1]"`（`gate24.args`）。
+- 关键日志：`f1` / `f2`（纯 partition 两次）、`fs`（partition + stage/route 分段）、`p1` / `p2`（带 split 计时）、`off1..off4` 对 `part1` / `part2`（探针代价 A/B）、`g_off` / `g_on`（24 id）。
+- nsys：`prof125.ps1 -Tag prof3052b`，`nsys stats --report cuda_gpu_kern_sum`、`kagg.py`（busy/span/占用、memcpy 合计）。

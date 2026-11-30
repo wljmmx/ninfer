@@ -6,6 +6,7 @@
 #include "models/qwen3_5/execution/gdn.h"
 #include "models/qwen3_5/execution/ffn.h"
 #include "models/qwen3_5/execution/expert_stream.h"
+#include "models/qwen3_5/execution/partition_counters.h"
 #include "models/qwen3_5/execution/layer_capture.h"
 #include "models/qwen3_5/execution/mtp.h"
 #include "models/qwen3_5/execution/shape_class.h"
@@ -287,6 +288,130 @@ void gap_stamp(const char* name, std::size_t layer) {
     std::fflush(stderr);
     state.last = now;
 }
+
+// Ledger 125. NINFER_PARTITION=1 times the four host boundaries the partition table is built from,
+// on the same steady clock the layer wall already uses:
+//   host_before  layer start -> the point where the layer's first GPU work is submitted (pre-mixer
+//                host: block/config reads, workspace scope, PLE window checks)
+//   host_mixer   the whole mixer segment, submits included (PLE apply, hc tables, attention/GDN)
+//   ffn          mixer end -> the last expert launch of the layer (mlp_tail): the router read-back,
+//                placement tables, pointer assembly and the upload settle all live here, which is
+//                why the task's "before the first submission" bucket is anchored at mlp_tail's end
+//                in this tree - the placement is inside the segment after the mixer, not before it
+//   host_after   last launch -> layer end (post-FFN combine, taps, releases)
+// Plus the inter-block gap. Observation only: no call is added, nothing synchronises, and the
+// four spans are contiguous so their sum is the layer wall by construction.
+class PartitionProbe {
+public:
+    static bool on() {
+        static const bool enabled = std::getenv("NINFER_PARTITION") != nullptr;
+        return enabled;
+    }
+    static void block_begin() {
+        if (!on()) { return; }
+        State& s = state();
+        const auto now = std::chrono::steady_clock::now();
+        if (s.exited) {
+            s.boundary_ms += ms(s.last_exit, now);
+        }
+        s.block_begin = now;
+        s.in_block   = true;
+        s.layers     = 0;
+        s.before_ms = s.mixer_ms = s.ffn_ms = s.after_ms = 0.0;
+        partition_detail::upload_wait_ms() = 0.0;
+    }
+    // Called after the chunk's own synchronise, so the wall this closes on is the pass's wall.
+    static void block_end(std::int32_t tokens) {
+        if (!on()) { return; }
+        State& s = state();
+        const auto now = std::chrono::steady_clock::now();
+        const double wall_ms = ms(s.block_begin, now);
+        const double host_ms = s.before_ms + s.mixer_ms + s.ffn_ms + s.after_ms;
+        const double wait_ms = partition_detail::upload_wait_ms();
+        const double net_ms  = host_ms - wait_ms;
+        const double n       = s.layers > 0 ? static_cast<double>(s.layers) : 1.0;
+        std::fprintf(stderr,
+                     "[partition] block wall=%.1f ms tokens=%d layers=%llu boundary=%.1f ms\n",
+                     wall_ms, tokens, static_cast<unsigned long long>(s.layers), s.boundary_ms);
+        std::fprintf(stderr,
+                     "[partition] per-layer ms: host_before=%.3f host_mixer=%.3f ffn=%.3f "
+                     "host_after=%.3f sum=%.3f\n",
+                     s.before_ms / n, s.mixer_ms / n, s.ffn_ms / n, s.after_ms / n,
+                     host_ms / n);
+        // The wait is a host-blocked slice of the ffn span (the staging ring), so it is subtracted
+        // from the host rows and printed as its own row; the four spans are contiguous, so what is
+        // left of the wall after host + block is the residual, not a rounding difference.
+        std::fprintf(stderr,
+                     "[partition] totals ms: before=%.1f mixer=%.1f ffn=%.1f after=%.1f "
+                     "gpu_wait=%.1f block=%.1f unaccounted=%.1f\n",
+                     s.before_ms, s.mixer_ms, s.ffn_ms, s.after_ms, wait_ms, s.boundary_ms,
+                     wall_ms - net_ms - wait_ms);
+        std::fprintf(stderr,
+                     "[partition] shares: host=%.1f%% gpu_wait=%.1f%% block=%.1f%% residual=%.1f%% "
+                     "(host %.1f -> %.1f ms after the wait is taken out, %.3f ms/layer)\n",
+                     100.0 * net_ms / wall_ms, 100.0 * wait_ms / wall_ms,
+                     100.0 * s.boundary_ms / wall_ms,
+                     100.0 * (wall_ms - net_ms - wait_ms) / wall_ms, host_ms, net_ms, net_ms / n);
+        std::fflush(stderr);
+        s.exited    = true;
+        s.in_block  = false;
+        s.last_exit = now;
+        s.boundary_ms = 0.0;
+    }
+    static void layer_begin(std::size_t layer) {
+        State& s = state();
+        if (!on() || !s.in_block) { return; }
+        s.mark     = std::chrono::steady_clock::now();
+        s.layer    = layer;
+        ++s.layers;
+    }
+    static void first_submit() {
+        State& s = state();
+        if (!on() || !s.in_block) { return; }
+        const auto now = std::chrono::steady_clock::now();
+        s.before_ms += ms(s.mark, now);
+        s.mark = now;
+    }
+    static void mixer_end() {
+        State& s = state();
+        if (!on() || !s.in_block) { return; }
+        const auto now = std::chrono::steady_clock::now();
+        s.mixer_ms += ms(s.mark, now);
+        s.mark = now;
+    }
+    static void ffn_end() {
+        State& s = state();
+        if (!on() || !s.in_block) { return; }
+        const auto now = std::chrono::steady_clock::now();
+        s.ffn_ms += ms(s.mark, now);
+        s.mark = now;
+    }
+    static void layer_end() {
+        State& s = state();
+        if (!on() || !s.in_block) { return; }
+        const auto now = std::chrono::steady_clock::now();
+        s.after_ms += ms(s.mark, now);
+        s.mark = now;
+    }
+
+private:
+    static double ms(std::chrono::steady_clock::time_point from,
+                     std::chrono::steady_clock::time_point to) {
+        return std::chrono::duration<double, std::milli>(to - from).count();
+    }
+    struct State {
+        std::chrono::steady_clock::time_point mark{}, block_begin{}, last_exit{};
+        double before_ms = 0.0, mixer_ms = 0.0, ffn_ms = 0.0, after_ms = 0.0, boundary_ms = 0.0;
+        std::uint64_t layers = 0;
+        std::size_t layer    = 0;
+        bool exited          = false;
+        bool in_block        = false;
+    };
+    static State& state() {
+        static State s;
+        return s;
+    }
+};
 
 // NINFER_PREFILL_PHASES splits one prefill chunk into the phases a draft tap can perturb: the
 // embedding, the layer stack (where the feature copy runs), the final norm and sample, the MTP
@@ -2777,6 +2902,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
         // to and shared by both precisions.
         const auto layer_begin = std::chrono::steady_clock::now();
         gap_stamp("layer.begin", layer);
+        PartitionProbe::layer_begin(layer);
         auto mixer_done        = layer_begin;
         // port (sm_89): `mixer 0.18-0.22 ms` covers three different things and nsys says the
         // attention kernels themselves are only 2.5 ms a token - so most of it is host submit, and
@@ -2816,6 +2942,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                                  work_.used());
                     std::fflush(stderr);
                 }
+                PartitionProbe::first_submit();
                 if (block.ple) {
                     // Qwen4Exp's n-gram embedding runs here because this is the one point that
                     // holds both the four-stream residual the layer writes and the token ids the
@@ -2937,6 +3064,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
             // be told apart before any of it can be attributed to a mechanism.
             mixer_done = std::chrono::steady_clock::now();
             gap_stamp("mixer.end", layer);
+            PartitionProbe::mixer_end();
             {
                 nvtx::ScopedRange range(prefill ? nvtx::Name::PrefillPostMixer
                                                 : nvtx::Name::VerifyPostMixer,
@@ -2960,6 +3088,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                 mlp_tail(block, product, ph, next_projection_hints(static_cast<int>(layer)),
                          static_cast<int>(layer), folded);
                 gap_stamp("post.ffn", layer);
+                PartitionProbe::ffn_end();
                 // The tensor the mixer wrote into, dumped by its own name: `moe-product` below reads
                 // `hc_.output`, and whether those are the same bytes is exactly the question a
                 // recomputation from the weights needs answered before it can compare anything.
@@ -3020,6 +3149,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                                      " columns=" + std::to_string(x.ne[1]) + ": " + error.what());
         }
         gap_stamp("layer.end", layer);
+        PartitionProbe::layer_end();
         // See the note at the top of the loop: one wall per layer, and the columns it ran at, so a
         // prefill chunk and a decode step can be told apart without guessing from the average.
         if (std::getenv("NINFER_STAGE_TIMING") != nullptr) {
@@ -3227,6 +3357,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             std::fflush(stderr);
         }
         work_.reset();
+        PartitionProbe::block_begin();
 
         VisionChunk vision_chunk;
         const std::uint32_t prompt_t0 = base + static_cast<std::uint32_t>(t0);
@@ -3553,6 +3684,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
     timing.begin_wait();
     ctx_.synchronize();
     timing.end_wait();
+    PartitionProbe::block_end(static_cast<std::int32_t>(t0));
     if (prefill_gpu_timer_) {
         timing.include({.gpu_elapsed_ns = static_cast<std::uint64_t>(
                             static_cast<double>(prefill_gpu_timer_->elapsed_ms()) * 1.0e6 + 0.5)});
