@@ -8,11 +8,18 @@
 
 #include "core/device.h"
 #include "core/ggml_types.h"
+#include "ops/common/cuda/mma.cuh"
 #include "ops/common/host/kernel_census.h"
 #include "ops/linear/ggml/ggml_gemv.cuh"
 
 #include <cuda_bf16.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
 #include <stdexcept>
+#include <vector>
 
 namespace ninfer::ops::detail::ggml {
 namespace {
@@ -115,6 +122,576 @@ Launch prepare(const Tensor& x, const Weight& w, Tensor& out) {
     return launch;
 }
 
+// ---------------------------------------------------------------------------------------------
+// ledger 115: the batched form of the same linears.
+//
+// The warp-per-row form above re-reads a row's whole encoded block sequence once per column: at 3493
+// columns one 6144x2560 projection reads 7.9 MB of blocks 3493 times (27 GB) and lands at 244 GB/s.
+// The price tag is per launch and per column, not per FLOP, which is why it did not move between the
+// 4096 and the 1024 chunk widths (ledger 108 E).
+//
+// This path decodes each 32-value group exactly once into an int8 shadow (one scale per group, so an
+// affine block's min/offset is already folded into the stored value) and then runs an ordinary
+// int8 x int8 GEMM on `mma.sync m16n8k32` - the shape the expert kernels moved to in 107 and 114.
+// A work item covers 64 output rows x 64 columns, so a staged weight tile is reused for 64 columns
+// and the weight traffic per layer drops by 64x. Decode is untouched: the caller only comes here for
+// prefill widths (>= 64 columns).
+constexpr int kMmaRows    = 64;
+constexpr int kMmaCols    = 64;
+constexpr int kMmaThreads = 128;
+constexpr int kMmaStage   = 128;                  // k values staged per step (4 groups of 32)
+constexpr int kMmaPitch   = kMmaStage + 16;       // bytes per staged row; 16-aligned for ldmatrix
+constexpr int kMmaGroups  = kMmaStage / 32;
+constexpr int kStPitch    = kMmaCols + 8;         // bf16 columns per transposed tile row
+
+// ledger 115: the shape cut between the two forms of the same linear.
+//
+// The same pattern the dense path already uses one directory over: a shape file with a finite
+// ladder of column counts (ops/linear/fp8/shapes/n14336_k5120.cu:13-32 picks gemv / sliced-k / three
+// mma tiles by `x.ne[1] <= ...`) and the MoE's named grouped-entry constant
+// (ops/moe/ggml/ggml_experts.cu:49 `kGroupedFirstTokens = 47`, with the measurement in its comment).
+// This is that constant for the batched ggml linear.
+//
+// The value is the smallest column count the sweep measured in favour of the batched form
+// (ledger 115 C): 128 / 180 / 284 / 497 / 1582 / 3039 columns all prefer it (22.6 vs 20.9,
+// 28.9 vs 25.6, 39.9 vs 34.5, 63.3 vs 48.1, 128.6 vs 79.7, 200.5 vs 103.0 tok/s). Two lower bounds
+// stay on the streamed kernel: below one 64-column tile there is nothing to stage, and 64-127 was
+// not measured, so it keeps the path it has today. Decode (1 column) never comes here.
+constexpr int kMmaWideColumns = 128;
+
+// The block decoders write float values for a whole block; this is the one place that names them.
+template <int TYPE>
+__device__ __forceinline__ void decode_block(const std::uint8_t* block, float* out) {
+    if constexpr (TYPE == 0) {
+        decode_q4_k(block, out);
+    } else if constexpr (TYPE == 1) {
+        decode_q5_k(block, out);
+    } else if constexpr (TYPE == 2) {
+        decode_q6_k(block, out);
+    } else if constexpr (TYPE == 3) {
+        decode_q2_0(block, out);
+    } else if constexpr (TYPE == 4) {
+        decode_iq4_nl(block, out);
+    } else if constexpr (TYPE == 5) {
+        decode_iq4_xs(block, out);
+    } else if constexpr (TYPE == 6) {
+        decode_iq2_xxs(block, out);
+    } else if constexpr (TYPE == 7) {
+        decode_iq2_xs(block, out);
+    } else if constexpr (TYPE == 8) {
+        decode_iq2_s(block, out);
+    } else if constexpr (TYPE == 9) {
+        decode_iq3_xxs(block, out);
+    } else if constexpr (TYPE == 10) {
+        decode_iq3_s(block, out);
+    }
+}
+
+// One encoded block per thread: decode to float once, then round to int8 against the group's own
+// largest magnitude (q8_0's rule, one scale per 32 values). Exact for the 4-bit families and a
+// sub-0.5%-of-group-max rounding for the rest, which is the same order the expert path accepted.
+template <int TYPE>
+__global__ void requant_kernel(const std::uint8_t* weights, std::int8_t* q, float* scales, int n,
+                               int k, int row_bytes, int type_bytes, int block_values,
+                               int blocks_per_row, int groups_per_row) {
+    const int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= n * blocks_per_row) { return; }
+    const int row = index / blocks_per_row;
+    const int blk = index - row * blocks_per_row;
+    float values[kMaxBlockElements];
+    decode_block<TYPE>(weights + std::size_t(row) * std::size_t(row_bytes) +
+                           std::size_t(blk) * std::size_t(type_bytes),
+                       values);
+    const int groups = block_values / 32;
+    for (int gi = 0; gi < groups; ++gi) {
+        const float* src = values + 32 * gi;
+        float amax       = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) { amax = fmaxf(amax, fabsf(src[j])); }
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        std::int8_t* dst = q + std::size_t(row) * std::size_t(k) + std::size_t(blk) * block_values +
+                           std::size_t(gi) * 32;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const int v = __float2int_rn(src[j] * inv);
+            dst[j]      = static_cast<std::int8_t>(max(-127, min(127, v)));
+        }
+        scales[std::size_t(row) * std::size_t(groups_per_row) + std::size_t(blk) * groups + gi] =
+            amax > 0.0f ? amax / 127.0f : 0.0f;
+    }
+}
+
+// C[64 rows][64 columns] per item, one warp = 16 rows. A column tile of 64 is what makes the weight
+// tile worth staging: the same 32-byte decode feeds 64 columns instead of one.
+template <bool Accumulate>
+__global__ void ggml_linear_mma_kernel(const std::int8_t* wq, const float* ws,
+                                       const __nv_bfloat16* x, __nv_bfloat16* y, int k, int n,
+                                       int columns) {
+    // 16-byte alignment is not optional: ldmatrix and the int4 stage copies both address these
+    // arrays, and a shared array of int8 defaults to byte alignment.
+    __shared__ __align__(16) std::int8_t sa[kMmaRows * kMmaPitch];
+    __shared__ __align__(16) std::int8_t sb[kMmaCols * kMmaPitch];
+    __shared__ __align__(16) float sw[kMmaGroups * kMmaRows];
+    __shared__ __align__(16) float sx[kMmaGroups * kMmaCols];
+    __shared__ __align__(16) __nv_bfloat16 st[kMmaRows * kStPitch];
+
+    const int tid    = threadIdx.x;
+    const int lane   = tid & 31;
+    const int warp   = tid >> 5;
+    const int row0   = blockIdx.y * kMmaRows;
+    const int col0   = blockIdx.x * kMmaCols;
+    const int groups_per_row = k / 32;
+
+    const int g     = lane >> 2;
+    const int c     = lane & 3;
+    const int lm    = lane >> 3;
+    const int l8    = lane & 7;
+    const int a_row = 8 * (lm & 1) + l8;
+    const int a_kt  = 16 * (lm >> 1);
+    const int b_kt  = 16 * ((lane >> 3) & 1);
+    const int b_col = (lane & 7) + 8 * (lane >> 4);
+
+    float acc[8][4];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) { acc[j][t] = 0.0f; }
+    }
+
+    for (int k0 = 0; k0 < k; k0 += kMmaStage) {
+        const int kk      = min(kMmaStage, k - k0);
+        const int chunks  = kk / 16;
+        const int kgroups = kk / 32;
+
+        // weights: int8 shadow, 16 bytes a thread
+        for (int t = tid; t < kMmaRows * chunks; t += kMmaThreads) {
+            const int r   = t / chunks;
+            const int off = (t - r * chunks) * 16;
+            int4 v        = make_int4(0, 0, 0, 0);
+            if (row0 + r < n) {
+                v = *reinterpret_cast<const int4*>(wq + std::size_t(row0 + r) * std::size_t(k) +
+                                                   std::size_t(k0 + off));
+            }
+            *reinterpret_cast<int4*>(&sa[r * kMmaPitch + off]) = v;
+        }
+        for (int t = tid; t < kMmaRows * kgroups; t += kMmaThreads) {
+            const int r = t / kgroups;
+            const int gs = t - r * kgroups;
+            sw[gs * kMmaRows + r] =
+                (row0 + r < n)
+                    ? ws[std::size_t(row0 + r) * std::size_t(groups_per_row) +
+                         std::size_t(k0 / 32 + gs)]
+                    : 0.0f;
+        }
+        // activation: quantise per (column, 32-value group) into the staged rows of B
+        for (int t = tid; t < kMmaCols * kgroups; t += kMmaThreads) {
+            const int col = t / kgroups;
+            const int gs  = t - col * kgroups;
+            float v[32];
+            float window_scale = 0.0f;
+            if (col0 + col < columns) {
+                const __nv_bfloat16* p = x + std::size_t(col0 + col) * std::size_t(k) +
+                                         std::size_t(k0) + std::size_t(32 * gs);
+                const uint4* src = reinterpret_cast<const uint4*>(p);
+                const uint4 a = src[0], b = src[1], cc = src[2], d = src[3];
+                const unsigned words[16] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w,
+                                            cc.x, cc.y, cc.z, cc.w, d.x, d.y, d.z, d.w};
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const float2 pair =
+                        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&words[j]));
+                    v[2 * j]     = pair.x;
+                    v[2 * j + 1] = pair.y;
+                }
+                float amax = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 32; ++j) { amax = fmaxf(amax, fabsf(v[j])); }
+                window_scale = amax > 0.0f ? amax / 127.0f : 0.0f;
+                const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+                std::int8_t* dst = &sb[col * kMmaPitch + 32 * gs];
+#pragma unroll
+                for (int j = 0; j < 32; ++j) {
+                    dst[j] = static_cast<std::int8_t>(max(-127, min(127, __float2int_rn(v[j] * inv))));
+                }
+            } else {
+                *reinterpret_cast<int4*>(&sb[col * kMmaPitch + 32 * gs]) = make_int4(0, 0, 0, 0);
+                *reinterpret_cast<int4*>(&sb[col * kMmaPitch + 32 * gs + 16]) = make_int4(0, 0, 0, 0);
+            }
+            sx[gs * kMmaCols + col] = window_scale;
+        }
+        __syncthreads();
+
+        for (int gs = 0; gs < kgroups; ++gs) {
+            unsigned a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+            common::ldmatrix_x4(
+                a0, a1, a2, a3,
+                static_cast<unsigned>(__cvta_generic_to_shared(
+                    &sa[(16 * warp + a_row) * kMmaPitch + 32 * gs + a_kt])));
+            const float wlo = sw[gs * kMmaRows + 16 * warp + g];
+            const float whi = sw[gs * kMmaRows + 16 * warp + g + 8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                unsigned bf0 = 0, bf1 = 0;
+                common::ldmatrix_x2(
+                    bf0, bf1,
+                    static_cast<unsigned>(__cvta_generic_to_shared(
+                        &sb[(8 * j + l8) * kMmaPitch + 32 * gs + b_kt])));
+                int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                common::mma_s8(d0, d1, d2, d3, a0, a1, a2, a3, bf0, bf1);
+                const float s0 = sx[gs * kMmaCols + 8 * j + 2 * c];
+                const float s1 = sx[gs * kMmaCols + 8 * j + 2 * c + 1];
+                acc[j][0]      = fmaf(wlo * s0, float(d0), acc[j][0]);
+                acc[j][1]      = fmaf(wlo * s1, float(d1), acc[j][1]);
+                acc[j][2]      = fmaf(whi * s0, float(d2), acc[j][2]);
+                acc[j][3]      = fmaf(whi * s1, float(d3), acc[j][3]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // The public output is [N,T] with N contiguous (include/ninfer/ops/linear.h:66), so the store is
+    // y[row + column*n] - the transposed of the fragment tile. Writing the fragments straight out
+    // would be 128 scattered 2-byte stores a warp per tile (column stride n), so the tile goes
+    // through shared memory and leaves one column at a time: the 128 threads cover two 64-row
+    // columns and each half-warp writes 128 contiguous bytes.
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const int rt = 16 * warp + g + ((t < 2) ? 0 : 8);
+            const int ct = 8 * j + 2 * c + (t & 1);
+            st[rt * kStPitch + ct] = __float2bfloat16(acc[j][t]);
+        }
+    }
+    __syncthreads();
+
+    for (int index = tid; index < kMmaRows * kMmaCols; index += kMmaThreads) {
+        const int rt  = index % kMmaRows;
+        const int ct  = index / kMmaRows;
+        const int row = row0 + rt;
+        const int col = col0 + ct;
+        if (row >= n || col >= columns) { continue; }
+        __nv_bfloat16* slot = y + std::size_t(col) * std::size_t(n) + std::size_t(row);
+        const __nv_bfloat16 value = st[rt * kStPitch + ct];
+        if constexpr (Accumulate) {
+            *slot = __float2bfloat16(__bfloat162float(*slot) + __bfloat162float(value));
+        } else {
+            *slot = value;
+        }
+    }
+}
+
+// Element-wise check hook (NINFER_LINEAR_MMA_CHECK): the same job through the streamed scalar kernel,
+// then the max/mean error. Kept because the batched path rounds the activation to int8.
+__global__ void compare_kernel(const __nv_bfloat16* a, const __nv_bfloat16* b, long long total,
+                               float* out) {
+    float local_max = 0.0f, local_abs = 0.0f, local_ref = 0.0f;
+    for (long long i = blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += static_cast<long long>(blockDim.x) * gridDim.x) {
+        const float va = __bfloat162float(a[i]);
+        const float vb = __bfloat162float(b[i]);
+        local_max = fmaxf(local_max, fabsf(va - vb));
+        local_abs += fabsf(va - vb);
+        local_ref += fabsf(vb);
+    }
+    __shared__ float smax[256], sabs[256], sref[256];
+    const int t = threadIdx.x;
+    smax[t] = local_max;
+    sabs[t] = local_abs;
+    sref[t] = local_ref;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (t < s) {
+            smax[t] = fmaxf(smax[t], smax[t + s]);
+            sabs[t] += sabs[t + s];
+            sref[t] += sref[t + s];
+        }
+        __syncthreads();
+    }
+    if (t == 0) {
+        atomicMax(reinterpret_cast<unsigned*>(&out[0]), __float_as_uint(smax[0]));
+        atomicAdd(&out[1], sabs[0]);
+        atomicAdd(&out[2], sref[0]);
+    }
+}
+
+// Synthetic self-test of the batched core with no GGML encoding in the loop: the int8 shadow, the
+// activation quantiser and the fragment mapping are all checked against a host dot. NINFER_LINEAR_MMA_CHECK=2
+bool mma_selftest() {
+    constexpr int n = 128, k = 128, cols = 128;
+    constexpr int gpr = k / 32;
+    std::vector<std::int8_t> hq(std::size_t(n) * k);
+    std::vector<float> hs(std::size_t(n) * gpr);
+    std::vector<std::uint16_t> hx(std::size_t(cols) * k);
+    for (int r = 0; r < n; ++r) {
+        for (int i = 0; i < k; ++i) { hq[std::size_t(r) * k + i] = std::int8_t((r * 7 + i * 13) % 31 - 15); }
+        for (int g = 0; g < gpr; ++g) { hs[std::size_t(r) * gpr + g] = 0.011f * float(1 + (r + g) % 5); }
+    }
+    for (int t = 0; t < cols; ++t) {
+        for (int i = 0; i < k; ++i) {
+            const float v = 0.5f * std::sin(0.031f * float(i + 1) + 0.43f * float(t));
+            const __nv_bfloat16 b = __float2bfloat16(v);
+            hx[std::size_t(t) * k + i] = *reinterpret_cast<const std::uint16_t*>(&b);
+        }
+    }
+    std::vector<float> want(std::size_t(n) * cols, 0.0f);
+    for (int t = 0; t < cols; ++t) {
+        for (int g = 0; g < gpr; ++g) {
+            float amax = 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                amax = std::max(amax, std::fabs(__bfloat162float(
+                                          *reinterpret_cast<const __nv_bfloat16*>(
+                                              &hx[std::size_t(t) * k + 32 * g + j]))));
+            }
+            const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+            const float sc  = amax > 0.0f ? amax / 127.0f : 0.0f;
+            int qx[32];
+            for (int j = 0; j < 32; ++j) {
+                const float v = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(
+                    &hx[std::size_t(t) * k + 32 * g + j]));
+                qx[j] = std::max(-127, std::min(127, int(std::lround(v * inv))));
+            }
+            for (int r = 0; r < n; ++r) {
+                int acc = 0;
+                for (int j = 0; j < 32; ++j) {
+                    acc += int(hq[std::size_t(r) * k + 32 * g + j]) * qx[j];
+                }
+                want[std::size_t(t) * n + r] +=
+                    float(acc) * hs[std::size_t(r) * gpr + g] * sc;
+            }
+        }
+    }
+    std::int8_t* dq = nullptr; float* ds = nullptr; __nv_bfloat16* dx = nullptr; __nv_bfloat16* dy = nullptr;
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&dq), hq.size()));
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&ds), hs.size() * 4));
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&dx), hx.size() * 2));
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&dy), std::size_t(n) * cols * 2));
+    CUDA_CHECK(cudaMemcpy(dq, hq.data(), hq.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(ds, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(dy, 0, std::size_t(n) * cols * 2));
+    const dim3 grid((cols + kMmaCols - 1) / kMmaCols, (n + kMmaRows - 1) / kMmaRows);
+    ggml_linear_mma_kernel<false><<<grid, kMmaThreads>>>(dq, ds, dx, dy, k, n, cols);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    std::vector<std::uint16_t> got(std::size_t(n) * cols);
+    CUDA_CHECK(cudaMemcpy(got.data(), dy, got.size() * 2, cudaMemcpyDeviceToHost));
+    // The kernel stores the public [N,T] layout: y[row + column*n].
+    double worst = 0.0;
+    int worst_at = -1;
+    for (int t = 0; t < cols; ++t) {
+        for (int r = 0; r < n; ++r) {
+            const std::size_t i = std::size_t(t) * n + r;
+            const double gv = __bfloat162float(*reinterpret_cast<__nv_bfloat16*>(&got[i]));
+            const double dv =
+                std::fabs(gv - double(want[i])) / std::max(1e-6, std::fabs(double(want[i])));
+            if (dv > worst) { worst = dv; worst_at = int(i); }
+        }
+    }
+    std::fprintf(stderr, "[lin-selftest] worst_rel=%.6f at=%d (row %d col %d) got=%.6f want=%.6f\n",
+                 worst, worst_at, worst_at % n, worst_at / n,
+                 double(__bfloat162float(*reinterpret_cast<__nv_bfloat16*>(&got[worst_at]))),
+                 want[worst_at]);
+    for (int r = 0; r < 4; ++r) {
+        const int rr = (r < 2) ? r : 8 + (r - 2);
+        std::fprintf(stderr, "[lin-selftest] row%2d", rr);
+        for (int t = 0; t < 4; ++t) {
+            const int tt = (t < 2) ? t : 8 + (t - 2);
+            const std::size_t at = std::size_t(tt) * n + rr;
+            std::fprintf(stderr, "  c%d got %.5f want %.5f", tt,
+                         double(__bfloat162float(*reinterpret_cast<__nv_bfloat16*>(&got[at]))),
+                         double(want[at]));
+        }
+        std::fprintf(stderr, "\n");
+    }
+    std::fflush(stderr);
+    cudaFree(dq); cudaFree(ds); cudaFree(dx); cudaFree(dy);
+    return worst < 2e-2;
+}
+
+// The int8 shadow of the weight, grown on demand. One buffer for the process: the encoder is
+// serialized on a stream, and the largest dense projection in this artifact needs 17.7 MiB.
+std::int8_t* mma_shadow(std::size_t bytes, std::size_t* capacity) {
+    static std::int8_t* buffer = nullptr;
+    static std::size_t cap     = 0;
+    static std::mutex guard;
+    if (bytes <= cap) {
+        *capacity = cap;
+        return buffer;
+    }
+    std::lock_guard<std::mutex> lock(guard);
+    if (bytes > cap) {
+        if (buffer != nullptr) {
+            if (cudaFree(buffer) != cudaSuccess) {
+                buffer = nullptr;
+                cap    = 0;
+                *capacity = 0;
+                return nullptr;
+            }
+        }
+        buffer = nullptr;
+        if (cudaMalloc(reinterpret_cast<void**>(&buffer), bytes) != cudaSuccess) {
+            buffer    = nullptr;
+            cap       = 0;
+            *capacity = 0;
+            return nullptr;
+        }
+        cap = bytes;
+    }
+    *capacity = cap;
+    return buffer;
+}
+
+bool linear_mma_on() {
+    static const bool on = [] {
+        const char* env = std::getenv("NINFER_LINEAR_MMA");
+        return !(env != nullptr && env[0] == '0');
+    }();
+    return on;
+}
+
+// The cut is env-overridable so the sweep runs on one binary: NINFER_LINEAR_MMA_MIN_COLS=<columns>.
+int mma_min_columns() {
+    static const int value = [] {
+        const char* env = std::getenv("NINFER_LINEAR_MMA_MIN_COLS");
+        if (env != nullptr) {
+            const int parsed = std::atoi(env);
+            if (parsed > 0) { return parsed; }
+        }
+        return kMmaWideColumns;
+    }();
+    return value;
+}
+
+// Host side of the batched path: requantise, then one GEMM launch. Returns false when the shape or
+// the environment asks for the streamed scalar kernel instead.
+template <bool Accumulate>
+bool launch_linear_mma(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+    if (!linear_mma_on()) { return false; }
+    const int columns = x.ne[1];
+    const int cut     = mma_min_columns();
+    if (columns < kMmaCols || columns < cut || w.n < 16 || w.k < 64) { return false; }
+    // F16 is not one of the decoders this path names, and it has no block geometry either.
+    if (!core::is_ggml_block(w.qtype) || w.qtype == QType::GGML_F16) { return false; }
+    const auto geometry = core::ggml_block_geometry(w.qtype);
+    const int block_values  = int(geometry.block);
+    const int type_bytes    = int(geometry.type_bytes);
+    const int blocks_per_row = w.k / block_values;
+    if (blocks_per_row * block_values != w.k || block_values % 32 != 0) { return false; }
+    const int groups_per_row = w.k / 32;
+
+    std::size_t capacity = 0;
+    static bool selftested = false;
+    if (!selftested) {
+        selftested = true;
+        const char* mode = std::getenv("NINFER_LINEAR_MMA_CHECK");
+        if (mode != nullptr && mode[0] == '2') { mma_selftest(); }
+    }
+    const bool check      = std::getenv("NINFER_LINEAR_MMA_CHECK") != nullptr;
+    std::size_t need =
+        std::size_t(w.n) * std::size_t(w.k) + std::size_t(w.n) * std::size_t(groups_per_row) * 4;
+    if (check) { need += std::size_t(w.n) * std::size_t(columns) * 2; }
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+    if (capture != cudaStreamCaptureStatusNone) { return false; }
+    std::int8_t* base = mma_shadow(need, &capacity);
+    if (base == nullptr || capacity < need) { return false; }
+    std::int8_t* wq = base;
+    float* ws       = reinterpret_cast<float*>(base + std::size_t(w.n) * std::size_t(w.k));
+
+    const int type = type_index(w.qtype);
+    const std::uint8_t* weight = static_cast<const std::uint8_t*>(w.qdata);
+    const int blocks = w.n * blocks_per_row;
+    const int requant_threads = 128;
+    const int requant_grid    = (blocks + requant_threads - 1) / requant_threads;
+#define NINFER_REQUANT(T)                                                                          \
+    requant_kernel<T><<<requant_grid, requant_threads, 0, stream>>>(                               \
+        weight, wq, ws, w.n, w.k, w.k / block_values * type_bytes, type_bytes, block_values,       \
+        blocks_per_row, groups_per_row)
+    switch (type) {
+    case 0: NINFER_REQUANT(0); break;
+    case 1: NINFER_REQUANT(1); break;
+    case 2: NINFER_REQUANT(2); break;
+    case 3: NINFER_REQUANT(3); break;
+    case 4: NINFER_REQUANT(4); break;
+    case 5: NINFER_REQUANT(5); break;
+    case 6: NINFER_REQUANT(6); break;
+    case 7: NINFER_REQUANT(7); break;
+    case 8: NINFER_REQUANT(8); break;
+    case 9: NINFER_REQUANT(9); break;
+    case 10: NINFER_REQUANT(10); break;
+    default: return false;
+    }
+#undef NINFER_REQUANT
+    CUDA_CHECK(cudaGetLastError());
+    const dim3 grid((columns + kMmaCols - 1) / kMmaCols, (w.n + kMmaRows - 1) / kMmaRows);
+    if (check) {
+        CUDA_CHECK(cudaMemsetAsync(out.data, 0, std::size_t(w.n) * std::size_t(columns) * 2, stream));
+    }
+    ggml_linear_mma_kernel<Accumulate><<<grid, kMmaThreads, 0, stream>>>(
+        wq, ws, static_cast<const __nv_bfloat16*>(x.data),
+        static_cast<__nv_bfloat16*>(out.data), w.k, w.n, columns);
+    CUDA_CHECK(cudaGetLastError());
+    if (check) {
+        __nv_bfloat16* ref = reinterpret_cast<__nv_bfloat16*>(
+            ws + std::size_t(w.n) * std::size_t(groups_per_row));
+        Launch launch   = prepare(x, w, out);
+        launch.y        = ref;
+        ggml_linear_kernel<false><<<launch.grid, kWarpsPerBlock * 32, 0, stream>>>(
+            launch.weight, launch.x, launch.y, launch.k, launch.n, launch.columns, launch.row_bytes,
+            launch.groups_per_block, launch.type_bytes, launch.type);
+        CUDA_CHECK(cudaGetLastError());
+        float* stats = nullptr;
+        CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&stats), 4 * sizeof(float)));
+        stats[0] = stats[1] = stats[2] = 0.0f;
+        float* device_stats = nullptr;
+        CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_stats), 4 * sizeof(float)));
+        CUDA_CHECK(cudaMemsetAsync(device_stats, 0, 4 * sizeof(float), stream));
+        const long long total = static_cast<long long>(w.n) * columns;
+        compare_kernel<<<64, 256, 0, stream>>>(ref, static_cast<const __nv_bfloat16*>(out.data),
+                                               total, device_stats);
+        CUDA_CHECK(cudaMemcpyAsync(stats, device_stats, 4 * sizeof(float),
+                                   cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        static std::uint64_t prints = 0;
+        if (prints < 6) {
+            ++prints;
+            std::fprintf(stderr,
+                         "[lin-check] n=%d k=%d T=%d type=%d max_abs_err=%.6f mean_abs_err=%.6f "
+                         "mean|ref|=%.6f\n",
+                         w.n, w.k, columns, type, double(stats[0]),
+                         double(stats[1]) / double(total), double(stats[2]) / double(total));
+            std::fflush(stderr);
+        }
+        if (prints == 1) {
+            // [N,T]: row r, the first four columns, i.e. r + col*w.n.
+            for (int r = 0; r < 16; ++r) {
+                std::uint16_t hr[4], ho[4];
+                for (int t = 0; t < 4; ++t) {
+                    const std::size_t at = std::size_t(t) * std::size_t(w.n) + std::size_t(r);
+                    CUDA_CHECK(cudaMemcpy(&hr[t], ref + at, 2, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(&ho[t], static_cast<const __nv_bfloat16*>(out.data) + at,
+                                          2, cudaMemcpyDeviceToHost));
+                }
+                std::fprintf(stderr,
+                             "[lin-check] r=%2d ref %.5f %.5f %.5f %.5f | got %.5f %.5f %.5f %.5f\n",
+                             r, double(__bfloat162float(*reinterpret_cast<__nv_bfloat16*>(&hr[0]))),
+                             double(__bfloat162float(*reinterpret_cast<__nv_bfloat16*>(&hr[1]))),
+                             double(__bfloat162float(*reinterpret_cast<__nv_bfloat16*>(&hr[2]))),
+                             double(__bfloat162float(*reinterpret_cast<__nv_bfloat16*>(&hr[3]))),
+                             double(__bfloat162float(*reinterpret_cast<__nv_bfloat16*>(&ho[0]))),
+                             double(__bfloat162float(*reinterpret_cast<__nv_bfloat16*>(&ho[1]))),
+                             double(__bfloat162float(*reinterpret_cast<__nv_bfloat16*>(&ho[2]))),
+                             double(__bfloat162float(*reinterpret_cast<__nv_bfloat16*>(&ho[3]))));
+            }
+            std::fflush(stderr);
+        }
+        CUDA_CHECK(cudaFree(device_stats));
+        CUDA_CHECK(cudaFreeHost(stats));
+    }
+    return true;
+}
+
 } // namespace
 
 void launch_linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
@@ -123,6 +700,11 @@ void launch_linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t s
     // around it is the number that decides where the next change goes.
     static const bool timed = std::getenv("NINFER_LINEAR_TIMING") != nullptr;
     const auto t0          = std::chrono::steady_clock::now();
+    if (launch_linear_mma<false>(x, w, out, stream)) {
+        kernel_census_note("ggml::linear_mma", x.ne[1],
+                           static_cast<unsigned>((w.n + kMmaRows - 1) / kMmaRows));
+        return;
+    }
     const auto launch = prepare(x, w, out);
     const auto t1     = std::chrono::steady_clock::now();
     kernel_census_note("ggml::linear", launch.columns, static_cast<unsigned>(launch.grid));
@@ -147,6 +729,11 @@ void launch_linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t s
 }
 
 void launch_linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, cudaStream_t stream) {
+    if (launch_linear_mma<true>(x, w, residual_out, stream)) {
+        kernel_census_note("ggml::linear_add_mma", x.ne[1],
+                           static_cast<unsigned>((w.n + kMmaRows - 1) / kMmaRows));
+        return;
+    }
     const auto launch = prepare(x, w, residual_out);
     kernel_census_note("ggml::linear_add", launch.columns, static_cast<unsigned>(launch.grid));
     ggml_linear_kernel<true><<<launch.grid, kWarpsPerBlock * 32, 0, stream>>>(

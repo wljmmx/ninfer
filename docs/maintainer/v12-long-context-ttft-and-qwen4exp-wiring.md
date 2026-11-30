@@ -7267,3 +7267,117 @@ BUDGET_EXPERT_MB=15000 EXPERT_HOST_MODE=pageable ROW_BLOCK=64 GAP_SPLIT=1
 - 24 id：`run.ps1 -Tag g114b -ArgsFile .temp\i114\gate24.args`。
 - 对拍：`run.ps1 -Tag chk3 -ArgsFile .temp\i114\p3493.args -ExtraEnv "NINFER_MOE_GATE_UP_CHECK=1"`（结果在 stdout 的 `[up-check]`）。
 - PPL：`ppl.ps1 -Tag pplP_Aon2 -Corpus .temp\i114\ppl_small.txt -ExtraEnv "NINFER_EXPERT_HOST_MODE=pinned;NINFER_EXPERT_HOST_ARENA_MB=9000"`，关臂加 `;NINFER_MOE_GATE_UP_MMA=0`。
+
+### 2026-11-30 115. 稠密 `ggml` 线性换成 int8 `mma.sync m16n8k32`（64 列一块的批处理）+ 按列数分派：3039 列 103.0 → **200.5 tok/s（1.95×）**、1582 列 79.7 → **128.6**、497 列 42.6/44.0 → **63.3**；24 id 逐位一致，PPL 507.771 / 178.486（+0.59% / +0.69%），稠密投影从 284 ms/层落到 **3.09 ms/层**
+
+**A. 结论（先给答案）**
+
+1. **形状分派**：`kMmaWideColumns = 128`（`ggml_linear.cu:160`，`NINFER_LINEAR_MMA_MIN_COLS` 覆盖，A/B 用），≥128 列走批处理，<128 列（含 decode 的 1 列）走原流式 warp-per-row。先例不是新发明：稠密路径自己的 shapes 文件就是"按列数阶梯选核"（`src/ops/linear/fp8/shapes/n14336_k5120.cu:13-32` 六段 `if (tokens <= 32/96/128/192/288)`），MoE 那边是命名常量（`src/ops/moe/ggml/ggml_experts.cu:49 kGroupedFirstTokens = 47`）。本条照抄这两处的形式：一个具名常量 + 旁边写清是哪一次实测定下的。
+2. **只改一处布局就同时修好了正确性与窄档速度**：批处理内核把 64×64 的分片按 `y[row*columns+col]` 写回，而公开契约是 `out[N,T]`、N 连续（`include/ninfer/ops/linear.h:66`，即 `y[row + column*n]`）。原实现把整块结果**转置**写出，下游每个消费者都按 `[N,T]` 读——这既是数值错（24 id 门禁只用 5 列、永远走不到批处理，所以没照出来），也是"窄档 24.7 打不过 42.6"的根因：转置缓冲把 conv/qsa/hc 的读取模式全打散。改法：分片先进 shared、按列成串写（半 warp 128 B 连续，`ggml_linear.cu:352-380`）。同一提示词、同一二进制、只改这一处：497 列 **24.7 → 63.3**。
+3. **切点比任务书预期的低**：批处理在 **128 列**就已经赢（22.6 对 20.9），497 列赢 33%，1582 赢 61%，3039 赢 95%。所以门限取"最小实测有利列数"128，而不是把 452/497 挡在流式路（那样会白丢 33%）。64–127 列**未测**，按"没测就不改"留在原路。
+4. **内核已经不是墙**：3039 列预填充 16.0 s 里，内核合计只有 **939.3 ms（19.57 ms/层，5.9%）**，H2D 拷贝 1613.7 ms（10.1%，54062 次），剩下 ~84% 在主机侧：每层 `layout` **170.8 ms**（内含上传等待 76.9 ms）、每层搬 **463.9 MB**（744 个专家条目）、`src_ram` 累计 23.6 GB / `src_ssd` 0 / `ondemand` 0。也就是说 `NINFER_EXPERT_LAYER_WINDOW` 之后剩下的预填充瓶颈是"专家字节每层重搬一遍"，不是算力。
+
+**B. 改了什么（`src/ops/linear/ggml/ggml_linear.cu`，+206/-8，未碰 MoE/流式内核）**
+
+| 位置 | 改动 |
+|---|---|
+| `:160` | `kMmaWideColumns = 128`：形状切点与它的实测来源（见 A3）。 |
+| `:554-566` | `mma_min_columns()`：`NINFER_LINEAR_MMA_MIN_COLS` 覆盖，A/B 在同一二进制上做。 |
+| `:572-575` | 分派判据：`columns < kMmaCols(64) || columns < cut || n<16 || k<64` 返回流式；`GGML_F16` 与非 ggml 块类型直接不走（`type_index` 对 F16 会抛，原状会把异常抛到线性调用里）。 |
+| `:236` | 新增 `__shared__ __nv_bfloat16 st[64][72]`（9 KiB，合计 29.7 KiB/块 ⇒ 3 块/SM）。 |
+| `:352-380` | 输出转入 shared 再按列写回 `y[row + column*n]`；`Accumulate` 版在同一处读改写，语义与流式路径一致。 |
+| `:660-700` | `NINFER_LINEAR_MMA_CHECK` 的抽样打印与自测按 `[N,T]` 索引（原来按转置索引，会自己对自己）。 |
+| `:703` / `:732` | `launch_linear` / `launch_linear_add` 的入口分派（census 名 `ggml::linear_mma` / `ggml::linear_add_mma`，与流式的 `ggml::linear` 分开计）。 |
+
+**C. 实测（RTX 4090 / sm_89 / `qwen4exp-iq3_xxs-v6` / `WINDOW=1` / pageable / 无 ARENA / `BUDGET 15000` / `ROW_BLOCK=64` / `--prefill-chunk 4096`；三条提示词同一会话，各 3 次）**
+
+| 列数（token） | 流式（旧） | 批处理（新） | 比 | 任务书目标 |
+|---|---|---|---|---|
+| 497（"452 档"） | 47.8 / 48.1 / 48.4（第 114 条 44.0，任务书 42.6） | **59.6 / 63.3 / 64.0**（终版 58.3） | 1.32× | ≥42.6 ✅ |
+| 1582（"1552 档"） | 79.7 | **127.6 / 128.6 / 133.5**（终版 132.9） | 1.61× | 报告值 |
+| 3039（"3052 档"，`p3052.args` 的 token 数） | 103.0 | **199.7 / 200.5 / 205.1**（终版 204.2） | 1.95× | ≥150 ✅ |
+
+- **切点扫（同一二进制，`NINFER_LINEAR_MMA_MIN_COLS`）**：497 列上 64/128/256 → 63.5–63.9（批处理），**512 → 47.8–48.4（流式）**；3039 列上四个值全部落到批处理 190.3–205.1。497 列以下若把切点抬到 512，等于白丢 33%。
+- **宽度扫（都赢）**：128 列 22.6 对 20.9（+8%）、180 列 28.9 对 25.6（+13%）、284 列 39.9 对 34.5（+16%）。所以 128 是实测到的最小有利宽度，64–127 未测。
+- **修布局之前的那一版**（任务书给的当前树）：497 列 24.7 / 3039 列 152.8。同一提示词同一环境，本条的 63.3 / 200.5 与它的差别只有 `:352-380` 这一处写回。
+- **层墙与 `[split]`（3039 列，`NINFER_SPLIT_TIMING=1`）**：`[split] gate/up/down per-layer layout=170.831ms (set 0.832 | fill 0.064 | publish 0.264)`、`[split] upload per-layer prepare=0.016ms **wait=76.947ms** keys=744 uploaded=744 bytes=463970304 src_ram=23572.6MB src_ssd=0.0MB ondemand=0`、`host_routes=0.00 of 30370`。按 200.5 tok/s 折：3039/200.5 = 15.2 s ⇒ **316 ms/层**，其中内核 19.6 ms、`layout` 170.8 ms。
+- **nsys 总量（3039 列，`--max-new 1`）**：内核 939.3 ms；`CUDA memcpy H2D` **1613.7 ms / 54062 次**（22.4 GB ⇒ 13.9 GB/s）；D2D 4.9 ms / 317；memset 0.71 ms / 188；D2H 0.40 ms / 107。
+
+**D. 全量内核分布（3039 列预填充 + 1 token decode；48 层；内核合计 939.3 ms = 19.57 ms/层；% 预填充按 16.0 s 墙）**
+
+| 内核族（实测名） | ms | ms/层 | %内核 | %预填充 |
+|---|---|---|---|---|
+| `routed_swiglu_gate_up_mma`（int8 mma，五种 IQ） | 271.6 | 5.66 | 28.9 | 1.70 |
+| `ggml_linear_mma`（稠密投影：gdn/qsa/hc/PLE 的 K 维乘） | 148.2 | 3.09 | 15.8 | 0.93 |
+| `qsa::sparse_gqa_mma`（含 12 次 decode 的 0.24 ms） | 113.8 | 2.37 | 12.1 | 0.71 |
+| `requant_kernel`（权重→int8 影子，5 个类型 × 348 次） | 88.3 | 1.84 | 9.4 | 0.55 |
+| `routed_swiglu_down_mma` | 76.9 | 1.60 | 8.2 | 0.48 |
+| `hc::mix::up_mma_mix` | 47.2 | 0.98 | 5.0 | 0.29 |
+| `bf16_a16_mma`（hc read down） | 38.9 | 0.81 | 4.1 | 0.24 |
+| `q5_rowsplit_gemm_mma`（gdn 输入投影） | 32.4 | 0.68 | 3.5 | 0.20 |
+| `hc::norm`（Form1 96 次 + Form3 96 次） | 17.8 | 0.37 | 1.9 | 0.11 |
+| `hc::combine_vector` | 13.2 | 0.28 | 1.4 | 0.08 |
+| `routed_swiglu_down_reduce`（8 路部分和） | 12.7 | 0.26 | 1.4 | 0.08 |
+| `chunk_recurrence`（gdn） | 10.1 | 0.21 | 1.1 | 0.06 |
+| `ggml_linear_kernel`（标量，decode 步 348 次） | 9.7 | 0.20 | 1.0 | 0.06 |
+| `router_mma` | 8.3 | 0.17 | 0.9 | 0.05 |
+| `select_routes` | 7.5 | 0.16 | 0.8 | 0.05 |
+| `quantize_h_i8` | 6.4 | 0.13 | 0.7 | 0.04 |
+| `causal_conv1d_prefill_pairs` | 6.3 | 0.13 | 0.7 | 0.04 |
+| `rmsnorm_warp_bf16x2` | 5.6 | 0.12 | 0.6 | 0.03 |
+| `qsa::indexer_*`（partition 2.0 + score 1.8 + finish 0.8 + tail 0.04） | 4.7 | 0.10 | 0.5 | 0.03 |
+| 路由表（scan 2.7 / count 0.5 / index 0.2 / expand 0.3） | 3.9 | 0.08 | 0.4 | 0.02 |
+| `gated_delta_net::chunked::prepare` | 2.9 | 0.06 | 0.3 | 0.02 |
+| `bf16_split_k_reduce`（hc down） | 2.2 | 0.05 | 0.2 | 0.01 |
+| `scaled_add_bf16x8` | 1.6 | 0.03 | 0.2 | 0.01 |
+| `qsa::prepare` | 1.2 | 0.02 | 0.1 | 0.01 |
+| PLE（conv_norm 0.34 + gate 0.29 + extract 0.003） | 0.6 | 0.01 | 0.1 | 0.00 |
+| `ggml::gather` | 0.4 | 0.01 | 0.0 | 0.00 |
+| 其余（silu+mul / gdn control / bf16 simt / q5 simt / merge / pack / sampling） | 1.4 | 0.03 | 0.1 | 0.00 |
+| **合计** | **939.3** | **19.57** | 100 | **5.9** |
+
+**与 Strata 的同一张表并列（Strata：4018 token / 48 层 / 内核 1545 ms = 32.2 ms/层；本条：3039 token / 48 层 = 19.57 ms/层）**
+
+| 项 | 本条 ms/层 | Strata ms/层 | 比（本条/Strata） | 机制差 |
+|---|---|---|---|---|
+| 专家（gate/up + down + reduce） | 7.53 | 5.75（fused expert 276） | 1.31 | 两边都是批处理；本条 int8 `mma.sync m16n8k32`、一个工作项 64 行 × 64 路由，IQ2_XS/IQ2_S 因尺度每 16 值要拆两次 k32；归一到列数本条 2.48 ms/千 token/层，Strata 1.43 |
+| 稠密投影（gdn/qsa/hc/PLE 的乘） | 3.09 | 5.40（gdn proj）+ 1.04（qsa proj） | 0.48 | 本条 int8 权重影子 + 64×64 分片（一块供 64 列复用）；Strata 逐列走 GEMV/标量 |
+| qsa 注意力 | 2.37 | 1.81（qsa attn 87） | **1.31** | 本条稀疏 GQA mma + 索引器选块；这一段是**我们比 Strata 贵**的一项 |
+| 权重量化（requant） | 1.84 | 0（无此行） | — | 本条每次调用把权重解成 int8 影子（用 27 GB→3.4 GB 的权重流量换回 64 列复用），Strata 直接读编码；**这是本条自己新增的一笔**，见 E1 |
+| hc read（down + up） | 1.79 | 5.73（hc read down+silu 275） | 0.31 | 本条 bf16 mma + split-k 8 路，Strata 标量逐列 |
+| hc write（norm + combine + scaled_add） | 0.68 | 1.10（hc write 53）；combine 单列 4.25（204） | 0.62 / 0.066 | 本条 combine 是 256 宽向量的 bf16x2 一趟；Strata 的 combine 204 ms 是它第二贵的内核族 |
+| gdn 递推（chunk + prepare + conv + control） | 0.42 | 1.79（86） | 0.23 | 本条 64 列一块的 chunked 递推 |
+| 路由（router + select + 选表） | 0.40 | 1.13（router+shared 54） | 0.35 | 本条 router 用 mma，select_routes 仍标量 |
+| 拷贝/等待 | 上传等待 1.60；**每层 layout 170.8** | 10.60（wait copy 509） | 等待 0.15，但**整段 layout 16×** | Strata 的专家池驻留，拷贝是"搬一次"；本条每层把 463.9 MB 从主机层重新 layout 进池，这一段是现在真正的墙 |
+| memset | 0.015（0.71 ms / 188 次） | 未列 | — | 只有工作区清零 |
+| **内核合计** | **19.57** | **32.2** | **0.61** | 归一到列数 6.44 对 8.01 ms/千 token/层 ⇒ 1.24× |
+
+- 读法：内核这一层我们**已经比 Strata 便宜 1.65×**（归一到列数 1.24×），唯一贵的是 qsa 注意力（1.31×）；但预填充墙不在内核里——939.3 ms 对 16.0 s（5.9%）。Strata 那份表里 `wait copy 509 ms` 是它自己的 10.6 ms/层，而本条同类项（`layout` 170.8 ms/层）大 16 倍。
+
+**E. 仍未 mma / 未批处理的 qwen4exp 内核（按绝对 ms/层排序，含预期收益）**
+
+1. **`requant_kernel` 1.84 ms/层（内核的 9.4%）**：权重的 int8 影子每次调用重建一遍，而权重字节在整个 prefill 里不变。按 `(qdata, n, k, qtype)` 缓存影子（进程内一张表）⇒ 1.84 → ~0.02，**预期省 1.8 ms/层**（= 0.55 s / 3039 列预填充，约 3.5%）。
+2. **hc 三段 elementwise 0.69 ms/层**（`hc::norm` 0.37 + `hc::combine_vector` 0.28 + `scaled_add` 0.03）：三趟读同一个 `[T,2560]`（12.4 MB/趟），合成一趟 ⇒ 预期 0.69 → ~0.28，省 0.4 ms/层。
+3. **`routed_swiglu_down_reduce` 0.26 ms/层（240 次）**：down 的 8 路部分和在独立内核里再扫一遍 `[T,i]`；并进 down 的 epilogue（一次累加、单次写）⇒ 省 ~0.2 ms/层。
+4. **路由表 0.23 ms/层**（`select_routes` 0.16 + scan/count/index/expand 0.07）：512 个专家 × T 的标量扫描；改成一次前缀和 + 一个 pass ⇒ 预期 0.23 → ~0.1。
+5. **gdn 递推 0.21 ms/层**（`chunk_recurrence`）：块内仍是逐列标量乘；块内部分可走 mma ⇒ 预期省 ~0.1 ms/层（递推有依赖，收益有上限）。
+6. **`quantize_h_i8` 0.13 ms/层**：可由 gate/up 的 swiglu epilogue 直接产出 int8 H，省一次 12 MB 的读+写。
+7. **`causal_conv1d_prefill_pairs` 0.13 ms/层**、**`rmsnorm_warp_bf16x2` 0.12 ms/层**：elementwise，可与相邻的 hc/combine 合流。
+8. **`qsa::indexer_*` 0.10 ms/层**（partition 1–2 次/层 + score 576 次）：打分已经 mma，partition/finish 仍是标量 scan；收益 ~0.05。
+9. **`bf16_split_k_reduce` 0.05 ms/层**：hc down 的 8 路归约，可并进 `up_mma_mix` 的 epilogue。
+
+**F. 门禁**
+
+- **golden 24 id**（5 列 ⇒ 构造上走不到批处理）：`760 1156 369 9859 264 4145 3296 883 264 328 895 938 5968 1 318 7949 4816 310 381 264 82170 364 328 895`——**MATCH**（终版二进制，`i_gate24`）。这个门禁**不覆盖**批处理路径，覆盖率由下面两条给。
+- **逐元素对拍**（`NINFER_LINEAR_MMA_CHECK=1`，1582 列；每个形状的 mma 结果与流式标量核逐元素比）：`n=2048 k=2560 IQ4_XS` mean_abs_err 0.0039 / mean|ref| 1.311 = **0.30%**；`n=6144 k=2560 IQ4_XS` 0.26%；`n=6144 k=2560 IQ3_S` 0.36%；`n=640 k=2560 IQ4_XS` 0.34%；`n=640 k=2560 IQ3_S` 0.64%；`max_abs_err` 0.0625–0.25。这是激活量上 int8 的往返误差，与第 107/114 条给 H 上 int8 的口径同级；布局对不对由这一条前 16 行的 `ref/got` 逐列对齐证明（修布局前这里会整块错位）。
+- **PPL（第 114 条口径：`--context 512 --stride 480 --kv-dtype fp8`，`ppl_small.txt` / `ppl_small_b.txt`）**：A **507.771**（关臂 504.771，**+0.59%**）、B **178.486**（关臂 177.261，**+0.69%**）；同一二进制重复两次逐位相同（A3 = A4 = 507.771，B3 = B4 = 178.486）。判据只到"落在第 114 条记录的 1–2% 放置噪声带内"，精度证据是上一条；同时 scoring 24.1 s → 20.2 s（511 列窗口都 ≥128 ⇒ 走批处理，census 里 `ggml::linear_mma 1044 calls cols_max=511`、`ggml::linear` 消失）。
+- **decode 未受影响**：1 列 <64 ⇒ 构造上仍是流式（census 里 `ggml::linear_kernel` 9.7 ms 即 decode 那一步）。
+- 全部跑法 `Start-Process + WaitForExit(ms)`，超时 `taskkill /T /F`；本条没有一次触发 kill。单测 `test_ggml_linear` 的几何是 2 列 ⇒ 也不进批处理（与 24 id 同一盲区，已由对拍补上）。
+
+**G. 命令与日志（`.temp\i115\`；`run115.ps1` 写自己的目录，`ppl.ps1` 仍写 `.temp\i114\`）**
+
+- 编译：`.temp\i114\build.ps1 -Target ninfer`（以及 `-Target ninfer-perplexity`；PPL 二进制不重链就会跑旧码，本条踩过一次：第一次 PPL 逐位等于第 114 条的数字）。
+- 三档：`run115.ps1 -Tag h_p3039_1 -ArgsFile .temp\i115\p3039.args`，`p1552.args`、`p452.args`；流式臂加 `-ExtraEnv "NINFER_LINEAR_MMA=0"`，宽度扫用 `-ExtraEnv "NINFER_LINEAR_MMA_MIN_COLS=64"`。
+- 层墙：`-ExtraEnv "NINFER_SPLIT_TIMING=1"`；内核族：`-ExtraEnv "NINFER_KERNEL_CENSUS=1"`。
+- 对拍：`-ExtraEnv "NINFER_LINEAR_MMA_CHECK=1"`（`[lin-check]` 在 stderr）。
+- nsys：`prof.ps1 -Tag prof3039`（`nsys profile --trace=cuda --sample=none --cpuctxsw=none`），`nsys stats --report cuda_gpu_kern_sum|cuda_gpu_mem_time_sum --format csv`；聚合脚本 `.temp\i115\agg2.ps1`。
