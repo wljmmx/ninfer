@@ -3763,7 +3763,28 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         union_accounting.add(route_ids, static_cast<std::size_t>(tokens),
                              static_cast<std::size_t>(top_k), count_, stride_sum, bank_ == 0);
     }
-    // P2/`prev`: record this layer's set for the NEXT step's prediction. Recorded here, where the ids
+    // ledger 128, step one: keep the chunk's union as a LIST of (bank, expert) pairs so the
+    // non-resident set can be enqueued ahead of any router (the router decides what is USED, not what
+    // must be resident). Observation only: sorts at the chunk boundary and prints once.
+    if (std::getenv("NINFER_UNION_LIST") != nullptr) {
+        static std::vector<std::pair<std::uint32_t, std::uint32_t>> union_pairs;
+        if (bank_ == 0 && !union_pairs.empty()) {
+            std::sort(union_pairs.begin(), union_pairs.end());
+            union_pairs.erase(std::unique(union_pairs.begin(), union_pairs.end()), union_pairs.end());
+            std::uint64_t union_bytes = 0;
+            for (const auto& pair : union_pairs) { union_bytes += cache_->slot_stride(pair.first); }
+            std::fprintf(stderr, "[union-list] pairs=%zu bytes=%llu MiB\n", union_pairs.size(),
+                         static_cast<unsigned long long>(union_bytes >> 20));
+            std::fflush(stderr);
+            union_pairs.clear();
+        }
+        for (const auto& run : split_) {
+            for (std::size_t i = 0; i < values; ++i) {
+                const auto expert = route_ids[i];
+                if (expert >= 0) { union_pairs.emplace_back(run.bank, static_cast<std::uint32_t>(expert)); }
+            }
+        }
+    }    // P2/`prev`: record this layer's set for the NEXT step's prediction. Recorded here, where the ids
     // are already on the host, and read by the previous layer's stage_history() - which is the entry
     // that puts the fill one layer EARLY instead of one layer late. A no-op unless the signal says
     // prev, so the residual path and the default path are untouched.
