@@ -28,6 +28,15 @@ struct PleReadStats {
     // The most reads this reader has ever had in flight. A window whose wall time looks like one
     // read after another shows up here as a depth the queue never reached.
     std::uint64_t peak_inflight = 0;
+    // Ledger 122: pages served from the artifact's own mapping instead of the read queue, and what
+    // the filler that established them spent. `prefetch_cold` says the filler measured disk faults
+    // and handed the rest of the window back to the queue.
+    std::uint64_t prefetched_pages  = 0;
+    std::uint64_t prefetched_bytes  = 0;
+    std::uint64_t prefetch_planned  = 0;
+    std::uint64_t prefetch_jobs     = 0;
+    std::uint64_t prefetch_fault_ns = 0;
+    bool prefetch_cold              = false;
 };
 
 struct PlePrepareOptions {

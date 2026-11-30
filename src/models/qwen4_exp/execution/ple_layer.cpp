@@ -457,17 +457,25 @@ void PleTextStage::require_window(const PleStepWindow& window) const {
 }
 
 void PleTextStage::begin(const PleStepWindow& window, CudaExecutionView execution) {
+    begin(window, execution, /*defer_ready=*/false);
+}
+
+void PleTextStage::begin(const PleStepWindow& window, CudaExecutionView execution,
+                         bool defer_ready) {
     require(!ticket_.has_value(), "a PLE window is already open");
     require_window(window);
+    static const bool timing = std::getenv("NINFER_PLE_TIMING") != nullptr;
+    const auto super_begin = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     retire();
+    const auto after_retire =
+        timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     // Where a window's Host time goes, in the order it is spent: the hash and enqueue `prepare`
     // does, the seal, the wait for the worker to publish, and the upload the consumer starts from.
     // The worker's own split (hash / read wait / decode) travels with the reader's stats.
-    static const bool timing = std::getenv("NINFER_PLE_TIMING") != nullptr;
-    const auto window_begin = std::chrono::steady_clock::now();
+    window_begin_           = std::chrono::steady_clock::now();
     const auto mark         = [&] {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
-                                                        window_begin)
+                                                        window_begin_)
             .count();
     };
     const auto batch = std::uint32_t(window.slots.size());
@@ -509,8 +517,39 @@ void PleTextStage::begin(const PleStepWindow& window, CudaExecutionView executio
     tokens_ = window.tokens;
     batch_  = static_cast<std::int32_t>(batch);
     gpu_->host().seal(*ticket_, window.valid_columns);
-    const double prepared_ms = mark();
+    prepared_ms_ = mark();
+    ready_       = false;
+    if (timing) {
+        // The opening's own split, so a ple_open that is not the gather can be told apart from one
+        // that is: retire (the previous window's reclamation), ids (the Host copy), prepare (queue
+        // the rows), seal.
+        const auto ms = [](auto a, auto b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        std::fprintf(stderr, "[ple-open] retire=%.3f ms ids+rows=%.3f ms prepare+seal=%.3f ms\n",
+                     ms(super_begin, after_retire), ms(after_retire, window_begin_), prepared_ms_);
+        std::fflush(stderr);
+    }
+    // Ledger 122: the opening of a chunk window is a 40k-page gather, and nothing in the layer stack
+    // needs it before the first PLE block runs. `defer_ready` lets the caller open the window and
+    // walk away: the preparation worker, its prefetcher and the upload then run under the layers
+    // that precede the block, and the first `apply` waits for what is left.
+    if (!defer_ready) ensure_ready(execution);
+    // The hash tail of the next window of each slot is the end of the prefix this window commits,
+    // which is why `advance_tail` (not `begin`) moves it: the window's later columns are candidates
+    // a verifier may reject.
+}
 
+void PleTextStage::ensure_ready(CudaExecutionView execution) {
+    if (ready_) { return; }
+    require(ticket_.has_value(), "a PLE window must be open before it can be awaited");
+    const auto asked    = std::chrono::steady_clock::now();
+    const auto asked_ms = std::chrono::duration<double, std::milli>(asked - window_begin_).count();
+    const auto mark     = [&] {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                        window_begin_)
+            .count();
+    };
     const auto deadline = std::chrono::steady_clock::now() + kWindowDeadline;
     for (;;) {
         const auto state = gpu_->host().poll(*ticket_);
@@ -530,13 +569,15 @@ void PleTextStage::begin(const PleStepWindow& window, CudaExecutionView executio
         }
         std::this_thread::sleep_for(std::chrono::microseconds(200));
     }
+    ready_ = true;
     const double ready_ms = mark();
 
-    live_mask_.copy_from_host(window.valid_columns.data(), window.valid_columns.size() * 4);
-    accept_mask_.copy_from_host(window.valid_columns.data(), window.valid_columns.size() * 4);
-    slot_index_.copy_from_host(window.slots.data(), window.slots.size() * 4);
+    live_mask_.copy_from_host(window_live_.data(), window_live_.size() * 4);
+    accept_mask_.copy_from_host(window_live_.data(), window_live_.size() * 4);
+    slot_index_.copy_from_host(window_slots_.data(), window_slots_.size() * 4);
     gpu_->upload(*ticket_, execution);
     embedding_ = gpu_->embedding(*ticket_, execution);
+    static const bool timing = std::getenv("NINFER_PLE_TIMING") != nullptr;
     if (timing) {
         const auto stats = gpu_->host().stats();
         const auto count = [](std::uint64_t now, std::uint64_t before) {
@@ -544,10 +585,12 @@ void PleTextStage::begin(const PleStepWindow& window, CudaExecutionView executio
         };
         std::fprintf(stderr,
                      "[ple-t] window tokens=%d batch=%u: prepare=%.3f ms seal+wait=%.3f ms "
-                     "upload=%.3f ms | rows=%llu pages=%llu bytes=%llu hits=%llu shared=%llu/%llu "
-                     "| hash=%.3f ms wait=%.3f ms decode=%.3f ms | inflight=%llu\n",
-                     window.tokens, batch, prepared_ms, ready_ms - prepared_ms, mark() - ready_ms,
-                     count(stats.rows, stats_seen_.rows), count(stats.pages, stats_seen_.pages),
+                     "upload=%.3f ms deferred=%.3f ms | rows=%llu pages=%llu bytes=%llu hits=%llu "
+                     "shared=%llu/%llu | hash=%.3f ms wait=%.3f ms decode=%.3f ms | mapped=%llu "
+                     "planned=%llu jobs=%llu fault=%.3f ms cold=%d | inflight=%llu\n",
+                     tokens_, batch_, prepared_ms_, ready_ms - prepared_ms_, mark() - ready_ms,
+                     asked_ms - prepared_ms_, count(stats.rows, stats_seen_.rows),
+                     count(stats.pages, stats_seen_.pages),
                      count(stats.read_bytes, stats_seen_.read_bytes),
                      count(stats.cache_hits, stats_seen_.cache_hits),
                      count(stats.shared_rows, stats_seen_.shared_rows),
@@ -555,18 +598,26 @@ void PleTextStage::begin(const PleStepWindow& window, CudaExecutionView executio
                      double(count(stats.hash_ns, stats_seen_.hash_ns)) / 1e6,
                      double(count(stats.wait_ns, stats_seen_.wait_ns)) / 1e6,
                      double(count(stats.decode_ns, stats_seen_.decode_ns)) / 1e6,
+                     count(stats.prefetched_pages, stats_seen_.prefetched_pages),
+                     count(stats.prefetch_planned, stats_seen_.prefetch_planned),
+                     count(stats.prefetch_jobs, stats_seen_.prefetch_jobs),
+                     double(count(stats.prefetch_fault_ns, stats_seen_.prefetch_fault_ns)) / 1e6,
+                     stats.prefetch_cold ? 1 : 0,
                      static_cast<unsigned long long>(stats.peak_inflight));
         std::fflush(stderr);
         stats_seen_ = stats;
     }
     // One line per window, once: what the n-gram stage gathered and for how many rows. It is the
     // evidence that a pass really drove PLE (an id, its slot and its live columns), and it is the
-    // only Host read the stage adds beyond the ids the hash needs.
+    // only Host read the stage adds beyond the ids the hash needs. Printed here (not in `begin`)
+    // because a deferred window's row count is only known once its worker has published.
     static std::atomic<bool> announced{false};
     if (!announced.exchange(true)) {
         std::fprintf(stderr,
                      "[ple] window: tokens=%d batch=%u first id=%d slot=%d live=%u, table rows=%llu\n",
-                     window.tokens, batch, window.ids[0], window.slots[0], window.valid_columns[0],
+                     tokens_, batch_, window_ids_.empty() ? 0 : window_ids_[0],
+                     window_slots_.empty() ? 0 : window_slots_[0],
+                     window_live_.empty() ? 0U : window_live_[0],
                      static_cast<unsigned long long>(gpu_->host().stats().rows));
         std::fflush(stderr);
     }
@@ -598,6 +649,9 @@ void PleTextStage::advance_tail(std::span<const std::uint32_t> accepted) {
 void PleTextStage::apply(std::uint32_t layer, Tensor& residual, Tensor& normalized,
                          const Tensor& next_norm, float epsilon, CudaExecutionView execution) {
     require(ticket_.has_value(), "apply has no open window");
+    // Ledger 122: the first consumer of a deferred window is where its preparation has to be done.
+    // With PLE on block 1 this is one block's worth of compute after the window was opened.
+    ensure_ready(execution);
     require(has_layer(layer), "this block has no PLE layer");
     require(residual.ne[2] == tokens_ && residual.ne[3] == batch_,
             "the residual does not carry the open window's shape");
@@ -628,9 +682,13 @@ void PleTextStage::reset_slot(std::int32_t slot, CudaExecutionView execution) {
 
 void PleTextStage::end(CudaExecutionView execution) {
     if (!ticket_) return;
+    // A window nobody applied still owns its upload: a deferred window that never reached a PLE
+    // block (a pass that ended early) has to be prepared here before it can be recorded as consumed.
+    ensure_ready(execution);
     gpu_->record_consumed(*ticket_, execution);
     retired_ = ticket_;
     ticket_.reset();
+    ready_ = false;
 }
 
 void PleTextStage::retire() {

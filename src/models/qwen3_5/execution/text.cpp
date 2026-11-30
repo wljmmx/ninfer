@@ -255,6 +255,11 @@ private:
     T previous_;
 };
 
+// Ledger 122: below this many columns a chunk's PLE window is small enough that opening it
+// synchronously costs less than the bookkeeping of deferring it (a 512-column chunk hashes to ~8k
+// rows, i.e. ~8k pages, whose gather is ~11 ms - already inside the block that reads it).
+constexpr std::int32_t kPleDeferMinColumns = 512;
+
 // ledger 109. NINFER_GAP_SPLIT stamps the layer-loop boundary and the candidate host calls that run
 // once per token inside it, so a host stall that issues no CUDA call at all can be named instead of
 // inferred. Observation only: no call is added, no order changes, nothing synchronises. One line per
@@ -3329,6 +3334,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             chunk_probe.mark(ChunkProbe::kEmbed);
             gap_stamp("chunk.embed", 0);
             if constexpr (Tap::enabled) { tap.begin(x); }
+            gap_stamp("chunk.tap", 0);
             PlePassWindow ple_window(ple_, ctx_.execution_view());
             if (ple_) {
                 // One window per chunk: the chunk's own ids are the window, every column is live,
@@ -3341,7 +3347,16 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                     .slots         = slot,
                     .valid_columns = live,
                     .tokens        = len};
-                ple_->stage().begin(window, ctx_.execution_view());
+                // Ledger 122: a chunk window is one gather of every page the chunk hashes to (~40k
+                // pages at 3039 columns) and the first block that reads it is the PLE block, so the
+                // window is opened here and awaited there (`PleTextStage::apply`). The three
+                // conditions a captured layer stack needs keep this synchronous: the upload has to
+                // be outside the capture, and only a stack that cannot be captured runs blocks that
+                // wait for the Host. A window too narrow to be worth hiding stays synchronous too.
+                const bool defer =
+                    len >= kPleDeferMinColumns &&
+                    !(PrefillLayerGraphs::instance().enabled() && layer_stack_capturable());
+                ple_->stage().begin(window, ctx_.execution_view(), defer);
                 gap_stamp("chunk.ple_open", 0);
                 ple_window.opened(len, false);
             }

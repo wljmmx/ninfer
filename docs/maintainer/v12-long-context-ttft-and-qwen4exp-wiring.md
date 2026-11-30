@@ -7791,3 +7791,54 @@ BUDGET_EXPERT_MB=15000 EXPERT_HOST_MODE=pageable ROW_BLOCK=64 GAP_SPLIT=1
 - 12 ms 等价于「40 574 行在 40 k 次调用之外完成」，也就是**表的页表/字节已经在内存里**；本轮常驻后窗口 34 ms（其中 20 ms 是哈希+计划+copy、9 ms 是 decode），已经在同一量级。剩下的 20 ms 不是 IO，是 48 592 行的哈希与入队（0.4 µs/行），第 120 条 H.1 说的「按行批量解析 span」的量级。
 - 本机要常驻就得和专家主机层抢同一条 63.7 GiB 内存带：8 GB 常驻的代价（−40% prefill）已经和 27 GB 几乎一样，所以**这台机器上 (a) 的净值是负的**；换一台内存余量 ≥ 40 GiB 的机器，`NINFER_PLE_RESIDENT_MB=27000` 就是 34 ms 的窗口。
 - 仍开放：①「哪些页已经在页缓存里」没有便宜的查询口（`QueryWorkingSetEx` 只看本进程工作集，命中率判不出来），所以「热路径走映射、冷路径走 async」这种混跑做不了；②若要在这台机器上吃一部分收益，只能做**按 head 的常驻**（每个 head 1.8 GB 连续段），代价曲线同 E 段，属于容量决策。
+
+### 2026-11-30 122. PLE 的 40.5k 页集改成「先开窗、后取数」+ 映射零拷贝：`chunk.ple_open` 182.3 -> **0.7-0.8 ms**，窗口 200 -> **137 ms** 且整段落进第 0 层的 ~130 ms 里；3039 列 510-516 tok/s、497 列 97.9-101.0、24 id 与 PPL 507.771 / 178.486 逐位，PLE 十四张 dump 面 on/off 逐字节相同
+
+**A. 结论（先给答案）**
+
+1. **第 121 条的 40 541 次提交在窗口里消失了，但它不是靠「更深的队列」消掉的**：`map_view()` 已经在进程里（第 120 条），页字节就在那里，缺的只是一次 4 KiB 的软缺页（1.36 µs）而不是一次 ReadFile（4.24 µs）。所以窗口 200 -> 137 ms（`pages=0`、`inflight=0`：一页都没进读队列），`decode` 9.85 ms、`hash` 0.098 ms 原样不动。
+2. **真正让 `chunk.ple_open` 掉到 20 ms 以下的是把等待挪出开窗**，不是把取数变快：任务书设想的「层 k 开完就排层 k+1 的页集」在本树不成立——PLE 是**每个 chunk 一个窗口**（`text.cpp:3344` 一次 `stage().begin`），一个窗口就是整段 ids 的页集（3039 列 = 40 543 页），没有「下一层」可排。等价做法是开窗只落账、取数交给后台：`begin(..., defer_ready)` 只做 prepare+seal（`[ple-open] retire/ids/prepare+seal` 合计 0.02-1.6 ms），`ensure_ready` 挪到第一个消费者 `PleTextStage::apply`（`ple_layer.cpp:654`，本工件 PLE 在 block 1）。于是 137 ms 与第 0 层的 ~130 ms 并行，`apply` 处等 0.002 ms。
+3. **「环」在这台机器上不是拷贝环而是**窗口**：页字节留在工件自己的映射里（零拷贝、零匿名内存），`core::Prefetcher` 只是调度与预算：一个 job = 计划顺序上的一批页（默认 1 MiB），它的 `max_pending` 就是允许领先消费的字节数（`NINFER_PLE_PREFETCH_KB`，默认 10 MiB），`note_page_cost()` 是唯一的判断口。**这与第 121 条的 −40% 是同一个理由**：常驻是匿名内存，映射页是专家主机层本来就在读的那份页缓存。
+4. **filler 线程在本机上不领先**，量是 `fault=0.030 ms`（194 个 job 合计）：规划与消费是同一个 worker 线程（`PlePrepareService::tick` 先 plan 后 pump，同一把锁），消费侧的每页成本（片拷贝）远小于缺页成本，所以永远是消费侧先摸到页、filler 后到。它现在的价值是冷热判定与更宽 chunk 的余量，不是 3039 这一档的速度——这一条如实记下，不吹。
+5. **冷窗口必须能退回队列，否则会 4 倍变慢**：PPL 语料第一次跑时映射页是 standby 态，缺页 100 µs/页（同进程工作集外），窗口一度 822 ms。所以判定放在**消费侧**（每 1 024 页量一次，`row_reader.cpp:398-408`）：均值 > 10 µs/页就整窗退回读队列。修好后同一 PPL 窗口 15 ms、PPL 回到 507.771。
+6. **收益的数字**：`chunk.ple_open` **182.3 -> 0.66-0.80 ms**（内部 `[ple-open]` 0.02-1.6 ms；`[gap]` 偶发 10-30 ms 的尖刺是整机调度抖动，同几次运行里 `chunk.layers_in`——一句引用绑定——也量到 0.3-21.7 ms，故新增 `chunk.tap` 标位把这段拆开）；窗口 **200-209 -> 132-143 ms**；3039 列 **510.6 / 512.1 / 516.1**（关掉 prefetch 的同二进制 506.9 / 525.7 / 516.9，5 对交错的中位 544.9 对 541.1 ⇒ 持平，机制上省掉的那 60-70 ms 只占 5.6 s 墙的 1%，在这台机器的 ±5% 里测不出来）；497 列 97.9 / 101.0 对 97.7 / 100.2。
+
+**B. 复用了什么（file:line）、钩在哪**
+
+| 位置 | 内容 |
+|---|---|
+| `core/prefetch.h:61-322` | 调度器本体：`Prefetcher` 的 worker / 字节上限 / 拒绝计数一律照用，`PagePrefetch` 只提供 job（`page_prefetch.cpp:108` 的 `enqueue_item` 是唯一入口；`max_pending` = `KB/1MiB`，即「允许领先多少字节」） |
+| `ple/page_prefetch.{h,cpp}`（新，~330 行） | 计划顺序的 claim 表 + 按 `chunk_pages`(=32) 分块的 lane 形状 job（`lanes` 默认 1，`NINFER_PLE_PREFETCH_LANES` 可开到 4，实测无收益，见 A.4）；`page()` 直接返回 `map_view()+offset`，**不拷贝**；`note_page_cost()` 是冷热判定口 |
+| `ple/read_queue.cpp:26-111` | 原样保留为**回退填充器**：映射不可用、窗口 < 2 048 行（decode 的 33 页）、或判冷之后，每页仍走它 |
+| `ple/row_reader.cpp:368` | `pump()` 开头 `flush()`：把上一次 pump 以来计划出的页整批交给调度器 |
+| `ple/row_reader.cpp:398-413` | 取页处：命中就 `finish_page(id, view, len)`（零拷贝，只拷 90 B 片），否则照旧 `try_enqueue` |
+| `ple/row_reader.cpp:573` / `:456` / `:657` | 新页登记 claim / 每个大窗口 `reset()`（1 ms 上限，不阻塞层线程）/ 窗口结束 `stop()` |
+| `ple_layer.cpp:463-541` / `:543-575` / `:654` / `:687` | `begin(...,defer_ready)` 只开窗；`ensure_ready` 收口等待+上传；`apply` 与 `end` 各增一次幂等 `ensure_ready` |
+| `text.cpp:3356-3359` | **唯一钩子**：chunk 预填充开窗处按「列数 ≥ 512 且层栈不可捕获」决定是否延迟；可捕获的栈必须同步（H2D 上传不能落进 capture） |
+| `text.cpp:3337` | 新增 `chunk.tap` 标位（纯观测），把 `chunk.ple_open` 前那段 tap/探针的时间拆出去 |
+
+**C. 实测（RTX 4090 / sm_89 / `qwen4exp-iq3_xxs-v6` / WINDOW=1 / pageable / 无 ARENA_MB / BUDGET 15000 / ROW_BLOCK 64 / chunk 4096）**
+
+| 臂 | `chunk.ple_open` | 窗口（seal+wait） | deferred | 取页 | 3039 列 tok/s | 497 列 tok/s |
+|---|---|---|---|---|---|---|
+| 缺省（本改动） | **0.66 / 0.77 / 0.80 ms** | 131.7 / 137.6 / 142.8 ms | = 窗口 | `pages=0`，`mapped=40543`，`inflight=0` | 510.6 / 512.1 / 516.1 | 97.9 / 101.0 |
+| `NINFER_PLE_PREFETCH=0` | 0.64 / 0.91 / 0.99 ms | 199.5 / 206.7 / 209.4 ms | 133.6-142.4 ⇒ 露出 58-72 ms | `pages=40541`，166 055 936 B | 506.9 / 525.7 / 516.9 | 97.7 / 100.2 |
+
+- 缺省窗口逐项：`rows=48592 pages=0 bytes=0 hits=0 shared=8849/55 | hash=0.098 ms wait=0.000 ms decode=9.850 ms | mapped=40543 planned=40543 jobs=194 fault=0.030 ms cold=0 | inflight=0`。
+- PPL 窗口（511 列 / 8 176 行）：映射热态 15 ms、冷态被消费侧判定后回到队列 26 ms；判冷前后差值即 A.5 的 822 ms。
+- tok/s 的口径：同二进制、同会话、on/off 交错；整机在两次测量之间从 385 漂到 548 tok/s，所以 `chunk.ple_open`/窗口这些**窗口内数字**才是本条的判据，端到端 tok/s 只能给「不劣化」。
+
+**D. 门禁**
+
+- **24 id 逐位 MATCH**（`The capital of France is`，缺省 env）：`760 1156 369 9859 264 4145 3296 883 264 328 895 938 5968 1 318 7949 4816 310 381 264 82170 364 328 895`。
+- **497 token 提示词 24 id，on/off 逐位相同**：`760 1156 369 9859 728 310 1076 84485 11 279 9640 369 264 2612 23644 13 6558 728 1683 25 328 1719 220 16`（这一档 7 920 行 ⇒ 走映射路径，改动的正是它）。
+- **PLE 数值面逐字节相同**：`NINFER_PLE_DUMP` 下 on/off 各 14 个文件（含 `ple-embedding-2560x495-bf16.bin`、`ple-projected-12800x495`、`ple-gated/normalized/residual`），SHA-256 **0 个不同**。
+- **PPL**（第 114 条口径）：A **507.771**（on 4/5、off 4/5 次逐位；其余落在 504.6-509.4 的放置带，两条臂都会漂）、B **178.486**（on/off 各一次逐位）。
+- 3039 列 24 id 这一档**不适用**为门禁：同一二进制同一条臂连跑三次给出三串不同的 id（`... 579 1876 ...` / `... 682 3766 ...`），因为 3 039 列的长提示词在 15 GB 主机层上必然走 split，专家落在设备还是 CPU 半随页缓存状态变，CPU 半的舍入不同 ⇒ 该形状本身不守恒，与本改动无关。
+- 全部跑法 `Start-Process + WaitForExit(ms)`，无一次触发 kill。
+
+**E. 到 12 ms 还差什么**
+
+- 窗口 137 ms 的构成：计划/入队 ~20 ms（第 121 条量过）、decode 9.85 ms、**其余 ~105 ms 是 40 543 次缺页 + 48 592 行的目标/片记账**（消费侧实测 2.5 µs/页，比裸探针的 1.36 µs 高，因为它和 plan/decode 在同一线程里交替）。12 ms 要求这段在窗口打开**之前**就完成，也就是页字节已经在工作集里：那只能是**跨 chunk 预取**（chunk 的 ids 在 `chunk.embed` 就有了，但页集要等上一个 chunk 的层算完才能腾出线程）或第 121 条的常驻（本机净值负）。
+- 「filler 领先」要改 `PlePrepareService::tick` 的 plan 预算（现在一次 32 行、plan 与 pump 同线程同锁），把它拆成独立的计划者才有机会让缺页落在 filler 上；本条没动那一层。
+- 仍开放：①映射页的冷热在开窗前无法查询（第 121 条 E.1 同结论），现在靠消费侧前 1 024 页的实测切换，冷窗口多付 ~4 ms 才切；②`NINFER_PLE_PREFETCH_LANES=4` 无收益（filler 不领先，见 A.4），要不要留这个开关由下一次测量决定。

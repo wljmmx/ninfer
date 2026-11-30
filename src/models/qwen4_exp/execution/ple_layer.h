@@ -10,6 +10,7 @@
 #include "ninfer/ops/linear.h"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -194,6 +195,12 @@ public:
     // row of a window is prepared even when it rejects all of them (`PlePrepareService` requires
     // at least one live column per sealed window, so an all-zero window is refused here).
     void begin(const PleStepWindow& window, CudaExecutionView execution);
+    // Ledger 122: open the window without waiting for it. The preparation worker, its page
+    // prefetcher and the Host-to-Device upload then run under whatever the caller does next, and the
+    // first `apply` (or `end`) waits for what is left. `apply` must still run before any Device
+    // reader of the window, which is why only a pass that opens a window wide enough for the gather
+    // to be worth hiding asks for it.
+    void begin(const PleStepWindow& window, CudaExecutionView execution, bool defer_ready);
     // residual and normalized are BF16 [H,C,T,B] with this window's T and B; `next_norm` is the
     // norm of the block that consumes `normalized`.
     void apply(std::uint32_t layer, Tensor& residual, Tensor& normalized, const Tensor& next_norm,
@@ -249,6 +256,9 @@ public:
 
 private:
     void retire();
+    // Blocks until the open window is prepared and uploaded. Idempotent: a window that is already
+    // ready costs one branch.
+    void ensure_ready(CudaExecutionView execution);
 
     void require_window(const PleStepWindow& window) const;
     // The window metadata as the Ops' I32 [B] views over the stage's own storage.
@@ -285,6 +295,10 @@ private:
     // The reader counters as of the last window, so one window's share of them can be printed.
     PleReadStats stats_seen_;
     std::int32_t tokens_ = 0, batch_ = 0;
+    // Ledger 122: a deferred window's own timeline, so one record still says where its time went.
+    bool ready_                              = false;
+    double prepared_ms_                       = 0.0;
+    std::chrono::steady_clock::time_point window_begin_{};
 };
 
 

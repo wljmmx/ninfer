@@ -32,6 +32,7 @@ add_library(ninfer_ple STATIC
   qwen4_exp/ple/table.cpp
   qwen4_exp/ple/hash.cpp
   qwen4_exp/ple/read_queue.cpp
+  qwen4_exp/ple/page_prefetch.cpp
   qwen4_exp/ple/row_reader.cpp
   qwen4_exp/ple/prepare.cpp
   qwen4_exp/ple/gpu.cpp

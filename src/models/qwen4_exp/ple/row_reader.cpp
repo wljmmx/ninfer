@@ -1,6 +1,7 @@
 #include "models/qwen4_exp/ple/row_reader.h"
 
 #include "models/qwen4_exp/ple/read_queue.h"
+#include "models/qwen4_exp/ple/page_prefetch.h"
 
 #include <algorithm>
 #include <bit>
@@ -15,6 +16,12 @@ namespace ninfer::models::qwen4_exp::ple_detail {
 namespace {
 
 constexpr std::uint32_t none = std::numeric_limits<std::uint32_t>::max();
+
+// Ledger 122: below this many rows a window is cheaper on the read queue than in the prefetcher -
+// one page read plus its decode is already less than the cost of scheduling a job for it.
+constexpr std::size_t kPrefetchMinRows = 2048;
+// Pages the consumer times before it trusts the mapping (and again every `kMapProbePages` after).
+constexpr std::uint32_t kMapProbePages = 1024;
 
 using Clock = std::chrono::steady_clock;
 
@@ -149,6 +156,19 @@ struct RowReader::Impl {
     std::uint64_t resident_bytes = 0;
     PleReadStats stats;
     std::unique_ptr<ReadQueue> queue;
+    // Ledger 122: the window's page set, established in the artifact's mapping ahead of this reader.
+    // A window that would otherwise cost one 4 KiB submission per page (a prefill chunk is ~40k
+    // pages) takes its bytes from the view; a decode window (16-32 rows) keeps the queue, where its
+    // 33 pages already are the cheap path.
+    std::unique_ptr<PagePrefetch> prefetch;
+    bool prefetch_enabled        = true;
+    std::uint32_t prefetch_job   = 256;         // pages per scheduled job (1 MiB)
+    std::uint32_t prefetch_lanes = 1;           // helper threads inside one job (item-113 lanes)
+    std::size_t prefetch_ahead   = 10ULL << 20; // bytes the filler may run ahead of this reader
+    // The consumer's own reading of the mapping: a block of pages whose average cost is a disk
+    // fault's hands the rest of the window to the queue (see PagePrefetch::note_page_cost).
+    std::uint64_t map_probe_ns   = 0;
+    std::uint32_t map_probe_pages = 0;
 
     Impl(const PleTableSource& table, std::uint32_t count, std::uint32_t per_owner,
          std::uint32_t depth, std::size_t cache_bytes, bool io_cached)
@@ -168,6 +188,22 @@ struct RowReader::Impl {
           completions(depth) {
         if (!depth || depth > 65535 || !table.file_count() || (cache_bytes && cache.empty()))
             throw std::invalid_argument("invalid PLE row reader resources");
+        // Ledger 122: the mapping prefetcher. On by default; NINFER_PLE_PREFETCH=0 keeps every page
+        // on the read queue (the ledger-121 behaviour), so the two can be A/B'd on one binary.
+        if (const char* off = std::getenv("NINFER_PLE_PREFETCH"); off != nullptr && *off == '0')
+            prefetch_enabled = false;
+        if (const char* job = std::getenv("NINFER_PLE_PREFETCH_JOB")) {
+            const auto value = std::strtoul(job, nullptr, 10);
+            if (value) prefetch_job = static_cast<std::uint32_t>(value);
+        }
+        if (const char* kb = std::getenv("NINFER_PLE_PREFETCH_KB")) {
+            const auto value = std::strtoull(kb, nullptr, 10);
+            if (value) prefetch_ahead = std::size_t(value) << 10;
+        }
+        if (const char* lanes = std::getenv("NINFER_PLE_PREFETCH_LANES")) {
+            const auto value = std::strtoul(lanes, nullptr, 10);
+            if (value) prefetch_lanes = static_cast<std::uint32_t>(value);
+        }
         for (auto& owner : owners) owner.targets.reserve(per_owner);
         free_rows.resize(rows.size());
         free_pages.resize(pages.size());
@@ -327,6 +363,9 @@ struct RowReader::Impl {
     }
 
     void pump() {
+        // Ledger 122: the pages the plan created since the last pump become one job, so the filler's
+        // work is always ahead of the queue this pump is about to drain.
+        if (prefetch && prefetch->usable()) prefetch->flush();
         const auto n = queue->poll(completions);
         for (std::size_t i = 0; i < n; ++i) {
             const auto& c = completions[i];
@@ -348,6 +387,28 @@ struct RowReader::Impl {
                     finish_page(id, nullptr, 0);
                     if (++skipped == 256) break;
                     continue;
+                }
+                // Ledger 122: a page whose mapping the filler already established is served from the
+                // view - one fragment copy instead of one 4 KiB submission. A page the filler has not
+                // reached yet costs this thread the same fault and is served the same way, so the
+                // consumer never waits for the filler; it only stops using the view when the filler
+                // measured the mapping cold.
+                if (prefetch && prefetch->usable() && !prefetch->cold()) {
+                    std::size_t available = 0;
+                    const auto* bytes     = prefetch->page(p.file, p.offset, available);
+                    if (bytes != nullptr && available >= std::size_t(read_bytes)) {
+                        const auto probe = Clock::now();
+                        finish_page(id, bytes, available);
+                        ++stats.prefetched_pages;
+                        stats.prefetched_bytes += read_bytes;
+                        map_probe_ns += since(probe);
+                        if (++map_probe_pages == kMapProbePages) {
+                            prefetch->note_page_cost(map_probe_ns, map_probe_pages);
+                            map_probe_ns    = 0;
+                            map_probe_pages = 0;
+                        }
+                        break; // this buffer stays free for a page that really needs a read
+                    }
                 }
                 if (queue->try_enqueue({p.file, buffer, p.offset, id}) != ReadAdmission::Accepted)
                     throw std::logic_error("PLE read slot admission failed");
@@ -384,6 +445,18 @@ void RowReader::begin(std::uint32_t id, std::span<std::uint16_t> output, bool re
     o.required = required;
     o.bound    = true;
     o.error    = {};
+    // Ledger 122: one window's page set at a time. A window wide enough to be a page storm gets the
+    // mapping prefetcher; anything narrower (< ~128 pages) keeps the queue, where the read of a page
+    // is already cheaper than scheduling a job for it.
+    const auto rows = output.size() / kPleRowElements;
+    if (p.prefetch_enabled && rows >= kPrefetchMinRows) {
+        if (!p.prefetch)
+            p.prefetch = std::make_unique<PagePrefetch>(p.table, p.prefetch_job, p.prefetch_ahead,
+                                                        p.prefetch_lanes);
+        if (p.prefetch->usable()) p.prefetch->reset();
+        p.map_probe_ns    = 0;
+        p.map_probe_pages = 0;
+    }
 }
 
 void RowReader::request(std::uint32_t owner_id, std::uint32_t destination, std::uint32_t row_id) {
@@ -494,6 +567,10 @@ void RowReader::request(std::uint32_t owner_id, std::uint32_t destination, std::
                     p.pages[page].required = owner.required;
                     p.page_index.insert(hash, page);
                     p.queue_page(page);
+                    // Ledger 122: this page is created here for the first time, so this is the only
+                    // place the filler may be told about it - plans are appended in plan order.
+                    if (p.prefetch && p.prefetch->usable() && !p.prefetch->cold())
+                        p.prefetch->add(segment.file_index, offset);
                 } else {
                     ++p.stats.shared_pages;
                     if (owner.required) p.promote(page);
@@ -576,6 +653,8 @@ void RowReader::release(std::uint32_t id) {
     owner.output = {};
     owner.error  = {};
     owner.bound  = false;
+    // Ledger 122: the window is done, so the filler has nothing left to establish for it.
+    if (p.prefetch) p.prefetch->stop();
 }
 
 void RowReader::pump() { impl_->pump(); }
@@ -608,8 +687,15 @@ bool RowReader::drained(std::uint32_t owner) const { return impl_->owner(owner).
 std::exception_ptr RowReader::error(std::uint32_t owner) const { return impl_->owner(owner).error; }
 
 PleReadStats RowReader::stats() const noexcept {
-    auto stats             = impl_->stats;
-    stats.peak_inflight    = impl_->queue->peak_outstanding();
+    auto stats          = impl_->stats;
+    stats.peak_inflight = impl_->queue->peak_outstanding();
+    if (impl_->prefetch) {
+        const auto pf          = impl_->prefetch->stats();
+        stats.prefetch_planned = pf.pages;
+        stats.prefetch_jobs    = pf.jobs;
+        stats.prefetch_fault_ns += pf.fault_ns;
+        stats.prefetch_cold    = pf.cold;
+    }
     return stats;
 }
 
