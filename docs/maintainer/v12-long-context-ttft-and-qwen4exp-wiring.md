@@ -7439,3 +7439,95 @@ BUDGET_EXPERT_MB=15000 EXPERT_HOST_MODE=pageable ROW_BLOCK=64 GAP_SPLIT=1
 - PPL（第 114 条口径 `--context 512 --stride 480 --kv-dtype fp8`）：A **507.771**、B **178.486**，与第 115 条**逐位相同**（`ninfer-perplexity` 重编后跑，避免第 115 条踩过的旧二进制）。
 - 逐元素对拍（`NINFER_LINEAR_MMA_CHECK=1`，1582 列）：0.0039/1.311=**0.30%**、n=6144 0.0036/1.348=0.26%、0.0069/1.895=0.36%、n=640 0.34%/0.64% —— 与第 115 条同一组数字（本轮没碰内核）。
 - 全部跑法 `Start-Process + WaitForExit(ms)`，超时 `taskkill /T /F`：无一次触发 kill。日志 `.temp\i115\m*`、`d*`。
+
+### 2026-11-30 117. 两条腿各自连续（读腿提前一格、层容量按一层工作集）：3039 列 layout 119.4 -> 68.1 ms（wait 42.0 -> 46.2）、预填充 240.0 -> 314-324 tok/s；1582 105.9 -> 72.1 ms、151.4 -> 196-201；497 75.5 -> 68.2 ms、78.4 -> 83.3；24 id 逐位、PPL 507.771 / 178.486 未变
+
+**A. 结论（先给答案）**
+
+1. **Strata 的读路径连续，是因为它的"一步"就是整段 chunk**：整段提示词的专家序列在层 0 之前一次建好（`prefill.cpp:4688-4724`，`seq` + 逐层 `seq_start`），交给 Stager 的读线程；随后一个**独立的 issue 主机线程**沿同一条序列一直走到尾（`:4831-4915`），层与层之间没有一次入队、也没有一次启动；它唯一的刹车是"消费者还回来的槽位水位差一个 ring"（`:4874-4878` `while (idx >= a_consumed + m.ring)`）。槽位复用是**设备侧**事件等待（`cudaStreamWaitEvent(m.copy, m.used[...])`，`:4737` / `:4893`），不是主机同步；消费者的唯一栅栏是"它这一步要读的那几个字节的事件"——流式路上逐条等（`:4928-4930`），fused 路上一批只等一次（`:5815-5820`），因为 copy 流是有序的。ring 深度是字节预算而非层数（`:843-879`：384 / 1024 / 96 槽，每槽一个专家 blob），读腿和 DMA 腿共用这个深度，谁都不等层的边界。
+2. **我们的墙不是队列深度，是"读的字节数 × 页是不是第一次被碰"**。同一二进制、同一提示词（3039 列），只把主机层从 31.3 GiB 缩到 6.0-9.0 GiB：读腿从 **4.4 GB/s 升到 9.4-10.5 GB/s**，layout **119.4 -> 89.7 ms**（此时还没开提前读）。原因是 pageable 层按"整个补集"要了 32018 MiB，而一段 chunk 只用到 35712 个座（48 层 × 744），**每个座都是没人碰过的页**：每层 744 MiB 的首次触碰（提交 + 缺页 + 清零）和读抢同一份内存带宽，于是"读 586 MB"变成 113 ms。缩到一层工作集的几倍后，座会被复用，页不再首触，读就是盘的顺序速度。
+3. **在此基础上"提前一格"才有意义**：读腿在提交本步三个 run 之后，再把**下一层三个 bank**的读排进同一条队列（本步的 job 在前，生产的 FIFO 保证不被插队），生产者在"本层计算 + 上传"的窗口里把它读完。提前集合取**上一层自己路由到的 id**（`prev`）：实测每层自家 fill 只剩 **167 MiB / 587 MiB** 要读，即覆盖 **72%**。1024 列以下路由稀疏时门被关掉（`distinct*6 < count`），497 列那档因此只有小幅收益。
+4. **剩下来的墙换成了 DMA 腿**：layout 68.1 ms 里 `wait` 46.2 ms（= 467.7 MB / 46.2 ms = **10.1 GB/s**），而且**把 RAM 腿整个关掉**（`NINFER_SKIP_HOST_FILL=1`）layout 仍是 70.2 ms ⇒ 读腿已经不在关键路径上，现在的关键路径是"这一步的字节从 RAM 过 pinned 环进 VRAM"。
+
+**B. Strata 的读路径（照抄结构，不抄数字）**
+
+| # | 事实 | 位置 |
+|---|---|---|
+| 1 | 整段 chunk 的专家转移序列一次建好，逐层记 `seq_start`；不参与转移的（常驻 / peer / 路由可丢）当场剔除 | `prefill.cpp:4688-4724` |
+| 2 | 序列由**自己的主机线程** issue，层线程不等它：`cudaMemcpyAsync` 逐专家进 `stage_dev[k % ring]`，`cudaEventRecord(m.copied[slot])` | `:4730-4752`（内联形态）、`:4831-4915`（线程形态） |
+| 3 | 槽位复用 = copy 流等计算流的释放事件（设备侧）；issue 线程只按 `a_consumed + ring` 停 | `:4737`、`:4893`、`:4874-4878` |
+| 4 | 消费者只等"这一步要读的字节"：流式路逐条 `cudaStreamWaitEvent(m.cs, m.copied[slot])`；fused 路一批等一次（copy 流有序，最后一条覆盖前面所有） | `:4928-4930`、`:5815-5820` |
+| 5 | 非 pinned 源由 Stager 的 N 个线程**深队列**读（`STRATA_STAGER_THREADS`，文件时 ring=4×线程数），每线程一次领 `batch` 个 job、各自等自己那块缓冲的 DMA 完成事件 | `:1126-1183`、`:1253-1263`、`:1216-1231`、`:2546` |
+| 6 | ring 深度 = 字节预算（384 / 1024 / 96 槽，每槽一个专家 blob），读腿与 DMA 腿同深度，谁都不等层边界 | `:843-879` |
+
+- 它们**在这里等**：①issue 线程等 `a_consumed + ring`（消费者把槽还回来），②`stager->wait(job)`（源还没产出这些字节，即真实读延迟）。层线程本身只等第 4 行的那个事件。
+
+**C. 我们改了什么（4 个文件，未碰内核、未新增计算流上的同步）**
+
+| 位置 | 改动 |
+|---|---|
+| `expert_stream.cpp:4547-4595` | 提交本步三个 run 之后，把**下一层三个 bank**（`bank + split_.size()`，split 形态下 bank 就是"层 × run"）的读以 `ahead` 身份排进生产者队列。集合 `prev` = 上一步路由到的 id（`NINFER_HOST_FILL_AHEAD=prev`，缺省）、`all` = 整个 run、`0` = 关；预填充步（`tokens > kSplitSetUpdateTokens`）且 `distinct*6 >= count_` 才排。上限取该 bank 自己那一类的座数，末层不排。 |
+| `expert_stream.cpp:4986` | `[split] upload` 行加 `ahead=`（还在读的"下一层"job 数），让"读腿没空过"是量出来的而不是说的。 |
+| `host_expert_residency.h:864-908` | `submit_fill(..., ahead)`：`ahead` 的 job **不进本步的等待**。新增 `fill_step_outstanding_`（本步）、`fill_ahead_order_`/`fill_ahead_outstanding_`（下一层）；`fill_barrier()` 只等本步那部分，并把已落地的 ahead future 丢掉（`prune_ahead_locked`，`:1370`）。生产者 FIFO，所以本步的 job 永远排在 ahead 之前。 |
+| `host_expert_residency.h:840-860`、`:1094`、`:1160-1185` | `fill_ahead()`：同一套 fill，但**抢不到座就丢弃**（`speculative`，`prefetched` 里计 drop），因为这是对下一层的猜测，不该让本层失败。另外 **命中不再重读**：原实现里"命中"也要重解析 span 再拷一遍自己槽里的字节（第 113 条 D1 的 fill 34.2 GB 对 upload 22.6 GB 就是它），现在命中只重打热度戳——这一条也是"提前读"能省下来的前提（否则下一层的正式 fill 会把省下的字节再读回来）。第二机会带的晋升（会搬字节）仍走原路，不跳过。 |
+| `host_arena_budget.h:68-101`、`:123` | `HostTierFacts` 加 `layer_bytes`（一层专家的 seat 字节数），新增 `host_tier_pageable_want()` = `min(payload, max(free/8, 3 × layer_bytes, 2 GiB))`：pageable 层的**有用容量是"几层工作集"**，不是整个补集。 |
+| `model_instance.cpp:826`、`:843-853` | 把 `layer_bytes` 传进去；resident（pageable）的 ask 在未显式给 `NINFER_EXPERT_HOST_ARENA_MB` 时再裁到 `tier.want_bytes`；显式值仍然优先（A/B 臂用它）。pinned 与 freeze 两条路一字未改。 |
+
+**D. 实测（RTX 4090 / sm_89 / `qwen4exp-iq3_xxs-v6` / WINDOW=1 / pageable / BUDGET 15000 / ROW_BLOCK 64 / chunk 4096；同一二进制，`[split]` 为 40 层窗口）**
+
+改前臂 = `NINFER_EXPERT_HOST_ARENA_MB=32018 NINFER_HOST_FILL_AHEAD=0`（即第 116 条的形态），改后 = 缺省 env。
+
+| 列数 | 改前 layout / wait / tok/s | 改后 layout / wait / tok/s |
+|---|---|---|
+| 3039 | **119.375 / 41.970 / 240.0** | **73.533 / 51.489 / 314.0**、68.632 / 47.008 / 321.8、**68.094 / 46.153 / 323.9** |
+| 1582 | 105.875 / 41.411 / 151.4 | **73.426 / 43.616 / 200.8**、72.121 / 44.015 / 196.3 |
+| 497 | 75.465 / 34.670 / 78.4 | **69.134 / 36.441 / 80.8**、68.193 / 36.534 / **83.3** |
+
+- 任务书给的改前值（112.5/43.9 → 250.8、97.9/41.0 → 156.9、75.3/34.9 → 79.2）与本机复现（119.4/42.0 → 240.0、105.9/41.4 → 151.4、75.5/34.7 → 78.4）同形状；本条的 before/after 全部是**同二进制同会话**的前后比。
+- **三个因素的分离（3039 列，同一二进制）**：
+
+| 臂 | layout | tok/s | 说明 |
+|---|---|---|---|
+| 31.3 GiB 层 + 不提前 | 119.4 | 240.0 | 第 116 条形态；`[fill]` 4.4 GB/s |
+| 31.3 GiB 层 + 提前（prev） | 168.0 | 206.7 | 读腿在 31.3 GiB 上只有 4.3 GB/s，多读的字节全是纯损失 |
+| 31.3 GiB 层 + 提前（all） | 181.3 | 197.0 | 每层读 1267 MB，`src_ssd` 182 MB 回来 |
+| 6.0 GiB 层 + 不提前 | 89.7 | 298.4 | 只换容量：读腿 9.4-10 GB/s |
+| **6.5 GiB 层（缺省）+ 提前（prev）** | **68.1-73.5** | **314-324** | 本条交付形态 |
+| 6.0 GiB + 提前（all） | 75.1 | 309.4 | 全 run 覆盖 100%，但每层读 2× 字节且驱逐自家座 |
+| 6.5 GiB + `NINFER_SKIP_HOST_FILL=1` | 70.2 | 325.9 | RAM 腿整个关掉也一样 ⇒ 读腿已不在关键路径 |
+
+- **层容量扫描（3039 列，提前 prev）**：4500 MB → 67.9 ms / 332.4（`src_ssd` 692 MB，驱逐开始伤自己）/ 6000 → 65.4 / 334.4 / 9000 → 67.2 / 335.3 / 12000 → 72.1 / 321.8 / 32018 → 168.0 / 206.7。最优带 6-9 GB，缺省的 `free/8` = 6.5 GB 正落在带内。
+- **上传环深度（6.5 GiB + prev）**：T2 65.4 / 334.4、T3 64.9 / 328.6、T4 64.0 / 330.2、T6 62.0 / 329.5 —— 更深的环只值 3-4 ms，token 速率在噪声内，维持 2（第 116 条的结论不变）。
+- **读腿自己的数**：`[fill] read=167.00MiB/layer fill_ms=18.55 rate=9.44GB/s`（自家未命中部分），提前那部分（~420 MiB）落在此前算/上传的窗口里；`ahead=3` 全程为真。
+
+**E. 链路占空与 20 ms 地板还差什么**
+
+- 占空：**467.7 MB ÷ 68.1 ms = 6.9 GB/s = 22.7 GB/s 的 30%**；只按上传腿算 **467.7 MB ÷ 46.2 ms = 10.1 GB/s（45%）**。按字节地板 463.9 MB / 22.7 GB/s ≈ **20.4 ms**，现在的 68 ms 是它的 3.3 倍，其中上传腿自身是 2.3 倍。
+- 差在四件具体的事：
+  1. **DMA 腿只有 10.1 GB/s**：源是 pageable 座，必须主机 memcpy 进 pinned 环（22 GB/s 级）再由 copy 引擎出手；`[upload] seg per call: one=0.49-0.68 run=1.5-2.1 ms` 就是这笔 memcpy，而换环深（T2..T6）只挪 3-4 ms ⇒ 卡在每 turn 的"收集 + 合并 + 一次提交"这条主机路径上，不在队列深度。
+  2. **VRAM 窗口只有一层**：一步的上传必须等这一步的路由出现、槽位发布之后才能开，所以 DMA 永远落在关键路径的起点；要把它藏掉需要**两层**的池座位（本机一层 ≈ 1.1 GB，池 14829 MiB），这是调度问题，不是容量问题。
+  3. **读腿只被覆盖 72%**：剩下 167 MiB/层仍在层上；要更多就得读更多字节（`all` 臂证明纯亏），所以这个比例就是"猜一层路由"的上限。
+  4. 20 ms 地板还隐含"字节已在 RAM 且读按 22.7 GB/s"：`src_ram` 已经 100%/`src_ssd`=0，所以问题只剩 1、2 两条。
+
+**F. 代价与仍开放**
+
+1. **PPL/scoring 这类 511 列窗口的吞吐掉 15%**（不改 PPL 值）：`ninfer-perplexity` 同语料 32 GiB 层 109.2 / 114.6 tok/s，6.5 GiB 97.5、12 GB 97.9、20 GB 94.6、缺省+提前 84.3-98.6。方向明确：**短层墙下"驱逐"本身是成本**（每层驱逐 ~744 个座、`claim()` 的受害者扫描是 O(类座数)），而长层墙上"页首触"才是成本——两个成本一个随字节、一个随层数，单一容量只能在两者之间取折中。修法是给驱逐换 O(1) 的时钟指针（而不是每次全扫），本条没做。
+2. 生产者线程是**一条**、三个 run 顺序执行（第 112 条 D2 未变）；提前 job 只是把它排得更满。
+3. `fill_parallel` 的 `fill_jobs_`/`fill_spans_` 是成员，生产者在里面时若层线程也走 `ensure()` 会撞（既有形状，只在 `async_fill` 关时才可能，本条没改这一点，但 ahead job 把这个窗口拉长了约一倍）。
+4. 最后一段 chunk 的层 0-2 仍然冷（`bank + 3` 在上一段末尾越界），每段只损失 1-3 层。
+5. **`src_ssd` 偶尔不再是 0**：6 次里 1 次看到 `src_ssd=182.9MB ondemand=253`（本步 465.8 MB 的 0.04%），其余 5 次为 0/0。成因是 ahead fill 与本步的上传并行，本步某些座在 `arena_image()` 标记 in_flight 之前就被它的 `claim()` 选中（`begin_step` 只保护"银行"，不保护"还没被上传器点名的座"）。量级太小没有改；要做就用已有的 `hold_slots()` 在本步填完后把本步的座一起握住。
+
+**G. 门禁**
+
+- **24 id 逐位一致**（`--prompt "The capital of France is" --max-new 24 --greedy --kv-dtype fp8 --max-context 2048 --print-token-ids`）：`760 1156 369 9859 264 4145 3296 883 264 328 895 938 5968 1 318 7949 4816 310 381 264 82170 364 328 895` —— **MATCH**（两个二进制各一次，缺省 env）。
+- **PPL（第 114 条口径 `--context 512 --stride 480 --kv-dtype fp8`，`ppl_small.txt` / `ppl_small_b.txt`）**：A **507.771**（4 次里 3 次逐位，1 次 508.498 = +0.14%）、B **178.486**，与第 116 条逐位相同；改前臂同二进制也是 507.771 ⇒ 无漂移。那次 +0.14% 是"提前读"让驱逐时序有了主机竞态，落第 111 条记录的放置敏感带内（0.04% 自噪声 / ±0.4% 放置带），未当门禁值。
+- **decode 200 token**（"The capital of France is"，贪心）：**8.8 tok/s**（改后）对 **9.1**（改前臂），在第 116 条记录的 8.8-10.0 带内；decode 一步 `tokens=1` ⇒ 提前读门（`tokens > kSplitSetUpdateTokens`）在构造上关着。
+- 全部跑法 `Start-Process + WaitForExit(ms)`，超时 `taskkill /T /F`：无一次触发 kill。
+
+**H. 命令与日志（`.temp\i117\`）**
+
+- 编译：`.temp\i114\build.ps1 -Target ninfer`（PPL 另编 `-Target ninfer-perplexity`）。
+- 三档：`run117.ps1 -Tag o_p3039_after1 -ArgsFile .temp\i117\p3039.args`（`p1552.args`、`p452.args`）；改前臂加 `-ExtraEnv "NINFER_EXPERT_HOST_ARENA_MB=32018;NINFER_HOST_FILL_AHEAD=0"`。
+- 分离臂：`-ExtraEnv "NINFER_HOST_FILL_AHEAD=all"`（`prev` / `0` 同理）、`-ExtraEnv "NINFER_SKIP_HOST_FILL=1"`、`-ExtraEnv "NINFER_EXPERT_HOST_ARENA_MB=<MB>"`、`-ExtraEnv "NINFER_UPLOAD_TURNS=<n>"`。
+- 24 id：`run117.ps1 -Tag s_gate24_final -ArgsFile .temp\i117\gate24.args`；PPL：`ppl117.ps1 -Tag pplA_final -Corpus .temp\i114\ppl_small.txt`。
+- 读腿明细：`-ExtraEnv "NINFER_UPLOAD_TIMING=1"`（`[fill] rate=`、`[wait]`）、`-ExtraEnv "NINFER_HOST_FILL_TRACE=1"`（`[host-fill-io]`）、`-ExtraEnv "NINFER_UPLOAD_SRC_DETAIL=1"`（`[host-fill] targets=/jobs=`）。

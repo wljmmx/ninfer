@@ -70,7 +70,29 @@ struct HostTierFacts {
     std::uint64_t payload_bytes      = 0; // slot-padded experts the tier would keep
     std::uint64_t free_bytes         = 0; // free host RAM now; 0 = could not be measured
     std::uint64_t device_pool_bytes  = 0; // the VRAM expert pool (reported beside the decision)
+    // Ledger 117: the bytes ONE layer's experts cost at their slot strides (the payload divided by
+    // the number of layers), so a pageable grant can be reasoned about in "layers held" instead of
+    // "bytes free". A host tier larger than the working set it can reuse is not free: the seats past
+    // the working set are pages nothing has touched, and every fill pays a first-touch fault on each
+    // of them. Measured on this box: 31.3 GiB of tier against a 0.67 GiB layer ran the read leg at
+    // 4.4 GB/s and cost 113 ms/layer; 6 GiB of tier ran it at ~10 GB/s and cost 90 ms/layer.
+    std::uint64_t layer_bytes        = 0; // payload_bytes / layers; 0 = not known
 };
+
+// Ledger 117: how much pageable RAM the tier should ask for. The tier is the RAM leg of
+// SSD -> RAM -> VRAM for the layer being computed (and the step being read ahead of it), so its
+// useful size is a small multiple of one layer. The three numbers below are: three layers of
+// working set (the current step, the one being read ahead, the one the Device is still draining), an
+// eighth of free RAM (the same share the reserve keeps out, so the two cannot disagree), and 2 GiB as
+// the floor below which a window fill of a 512-expert layer would not fit.
+inline std::uint64_t host_tier_pageable_want(const HostTierFacts& facts) {
+    constexpr std::uint64_t kFloor  = 2ull << 30;
+    constexpr std::uint64_t kLayers = 3;
+    if (facts.free_bytes == 0) { return facts.payload_bytes; }
+    std::uint64_t want = std::max(facts.free_bytes / 8, kFloor);
+    if (facts.layer_bytes != 0) { want = std::max(want, kLayers * facts.layer_bytes); }
+    return std::min(facts.payload_bytes, want);
+}
 
 struct HostTierChoice {
     HostTierMode mode     = HostTierMode::pinned;
@@ -94,7 +116,11 @@ inline std::uint64_t host_tier_reserve_bytes(std::uint64_t free_bytes) {
 // hand far more often than it is generated.
 inline HostTierChoice choose_host_tier_mode(const HostTierFacts& facts, const char* override_name) {
     HostTierChoice choice;
-    choice.want_bytes = facts.payload_bytes;
+    // Ledger 117: the pageable ask is the payload clipped to the working set a layer can reuse (see
+    // host_tier_pageable_want); an explicit NINFER_EXPERT_HOST_ARENA_MB still overrides it in the
+    // caller. Filling 31.3 GiB of a 63.7 GiB box with seats that are each touched once is what made
+    // the RAM leg 2.5x slower than the NVMe it reads from.
+    choice.want_bytes = host_tier_pageable_want(facts);
     const auto same = [](const char* a, const char* b) {
         if (a == nullptr || b == nullptr) { return false; }
         for (; *a != '\0' && *b != '\0'; ++a, ++b) {
@@ -111,8 +137,8 @@ inline HostTierChoice choose_host_tier_mode(const HostTierFacts& facts, const ch
         return choice;
     }
     if (same(override_name, "pageable")) {
-        // Named outright: the caller takes the consequence of over-committing, exactly as an explicit
-        // pinned size is asked for as named.
+        // Named outright: the mode is the caller's, the size is still the working-set rule above
+        // (ledger 117) because a bigger block is measurably slower, not merely larger.
         choice.mode   = HostTierMode::pageable;
         choice.reason = "NINFER_EXPERT_HOST_MODE=pageable";
         return choice;

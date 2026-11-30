@@ -833,20 +833,49 @@ public:
         ++stage.read_calls;
     }
 
+    // Ledger 117: the head start of the read leg. Same fill as ensure(), but a seat it cannot take is
+    // dropped instead of raised: this list is the NEXT layer's set (chosen before that layer's routing
+    // exists), so it is a guess by construction and a guess may lose. The producer runs it in queue
+    // order - behind the current step's own jobs - so a step's bytes are never queued behind it.
+    void fill_ahead(ExpertBankId bank, std::span<const std::int32_t> experts) {
+        const auto stage_begin = std::chrono::steady_clock::now();
+        if (fill_threads_ > 1 && experts.size() >= kParallelFillFloor) {
+            fill_parallel(bank, experts, nullptr, /*speculative=*/true);
+        } else {
+            std::lock_guard<std::mutex> guard(mutex_);
+            fill_locked(bank, experts, nullptr, /*prefetch=*/false, nullptr);
+        }
+        auto& stage = ninfer::core::expert_stage_stats();
+        stage.read_seconds +=
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - stage_begin).count();
+        ++stage.read_calls;
+    }
+
     // Ledger 112: the same routed fill, but handed to the producer thread so the layer thread can
     // finish everything that does not need the bytes (the Device pool's install, its publish and the
     // upload list) before it waits. `fill_barrier()` is the single hand-off point. The leg stays
     // dormant when nothing is queued - a resident layer submits an empty list or none at all - and it
     // is a plain queue of (bank, experts) jobs, so a later model that has to stream SSD -> RAM while
     // RAM -> VRAM is in flight needs no new machinery here.
-    void submit_fill(ExpertBankId bank, std::span<const std::int32_t> experts) {
+    // Ledger 117: `ahead` marks a job that belongs to a LATER step - the reads a step issues for the
+    // next layer's banks so the read leg never empties at a step boundary. Such a job is queued behind
+    // this step's jobs (the producer is FIFO), and this step never waits for it: only the step that
+    // owns it (as its own fill, or by finding its experts already seated) reads it.
+    void submit_fill(ExpertBankId bank, std::span<const std::int32_t> experts,
+                     bool ahead = false) {
         std::vector<std::int32_t> copy(experts.begin(), experts.end());
         std::promise<void> done;
         std::shared_future<void> ordered = done.get_future().share();
         {
             std::lock_guard<std::mutex> guard(fill_mutex_);
-            fill_queue_.emplace_back(bank.index, std::move(copy), std::move(done));
-            fill_order_.push_back(std::move(ordered));
+            fill_queue_.emplace_back(bank.index, std::move(copy), std::move(done), ahead);
+            if (ahead) {
+                fill_ahead_order_.push_back(std::move(ordered));
+                ++fill_ahead_outstanding_;
+            } else {
+                fill_order_.push_back(std::move(ordered));
+                ++fill_step_outstanding_;
+            }
             ++fill_outstanding_;
             if (!fill_worker_.joinable()) {
                 fill_worker_ = std::thread([this] { fill_worker_loop(); });
@@ -855,15 +884,23 @@ public:
         fill_cv_.notify_one();
     }
 
-    // Waits for every submitted fill to be done. Called once a step, immediately before the uploader
-    // may read a slot: that is the only point at which the RAM leg is on the critical path.
+    // Waits for every submitted fill of THIS step to be done. Called once a step, immediately before
+    // the uploader may read a slot: that is the only point at which the RAM leg is on the critical
+    // path. A job submitted with `ahead` is not this step's and is never waited for here.
     void fill_barrier() {
         std::unique_lock<std::mutex> guard(fill_mutex_);
-        fill_done_cv_.wait(guard, [this] { return fill_outstanding_ == 0; });
+        fill_done_cv_.wait(guard, [this] { return fill_step_outstanding_ == 0; });
         // Ledger 116: whatever the per-run gate did not consume is dropped here, so a later step can
         // never wait on a job this one already joined.
         fill_order_.clear();
+        prune_ahead_locked();
         if (fill_failure_ != nullptr) { std::rethrow_exception(fill_failure_); }
+    }
+
+    // Ledger 117: how many jobs of the next step are still being read (observation, and what the
+    // step's own log line reports so "the leg never empties" is visible rather than assumed).
+    [[nodiscard]] std::uint64_t fill_ahead_outstanding() const noexcept {
+        return fill_ahead_outstanding_.load();
     }
 
     // Ledger 116: the FRONT of the producer's queue, not its tail. The three runs of a step are
@@ -1054,7 +1091,7 @@ public:
     };
 
     void fill_parallel(ExpertBankId bank, std::span<const std::int32_t> experts,
-                       const std::int32_t* resident_mask) {
+                       const std::int32_t* resident_mask, bool speculative = false) {
         const auto index = bank.index;
         // The same early return fill_locked() takes: a bank addressed in place out of the artifact is
         // not this tier's to fill, and rewriting its offsets to arena addresses would hand the CPU
@@ -1091,9 +1128,23 @@ public:
                 if (resident_mask != nullptr && resident_mask[value] == 0) { continue; }
                 const auto expert = static_cast<std::uint32_t>(value);
                 auto& slot        = s.slot_of[expert];
+                bool promoted     = false;
                 if (slot == kNone) {
                     ++stats_.misses;
-                    slot = claim(index, expert, /*prefetch=*/false, nullptr, /*static_fill=*/false);
+                    if (speculative) {
+                        // Ledger 117: an ahead fill is a guess about the next layer's set. A seat it
+                        // cannot take (the class run full of slots the Device is still reading) is a
+                        // drop, not a failure - the next layer's own routed fill re-asks, and that one
+                        // reads the artifact only for what is really missing.
+                        try {
+                            slot = claim(index, expert, /*prefetch=*/false, nullptr, /*static_fill=*/false);
+                        } catch (const std::runtime_error&) {
+                            ++stats_.prefetch_drops;
+                            continue;
+                        }
+                    } else {
+                        slot = claim(index, expert, /*prefetch=*/false, nullptr, /*static_fill=*/false);
+                    }
                     if (slot == kNone) { continue; }
                     commit(slot);
                     prefetched_[slot] = 0;
@@ -1106,8 +1157,24 @@ public:
                     if (second_chance_per_bank_ != 0 && slot >= second_chance_base_ &&
                         slot < prefetch_base_) {
                         ++stats_.second_chance_hits;
+                        const auto before = slot;
                         slot = promote_second_chance(bank, expert, slot);
+                        promoted = slot != before;   // a promotion moved the bytes to another slot
                     }
+                    if (!promoted) {
+                        // Ledger 117: a hit's bytes are already in that slot - the slot table is the
+                        // only statement of what a slot holds, and this expert's offsets were written
+                        // when it was claimed. So a hit is a re-stamp and nothing else: no job, no
+                        // span, no copy. Ledger 113 D1 measured the opposite (fill 34.2 GB against
+                        // upload 22.6 GB): every hit re-read its own slot's bytes, which is exactly
+                        // the read this item exists to keep off the layer's critical path.
+                        // `[host-fill] targets=/jobs=` now differ by the hit count.
+                        slot_last_use_[slot] = ++epoch_;
+                        continue;
+                    }
+                    // A promotion copied the image into the band's slot, so the offsets still have to
+                    // be re-bound - that is what the job below does, and it is why this case does not
+                    // take the early exit.
                 }
                 slot_last_use_[slot] = ++epoch_;
                 FillJob job;
@@ -1261,6 +1328,7 @@ public:
         std::uint32_t bank = 0;
         std::vector<std::int32_t> experts;
         std::promise<void> done;
+        bool ahead = false;   // ledger 117: belongs to a later step, never waited for by this one
     };
 
     void fill_worker_loop() {
@@ -1274,11 +1342,18 @@ public:
                 fill_queue_.pop_front();
             }
             try {
-                ensure(ExpertBankId{job.bank}, std::span<const std::int32_t>(job.experts), nullptr);
+                if (job.ahead) {
+                    fill_ahead(ExpertBankId{job.bank}, std::span<const std::int32_t>(job.experts));
+                } else {
+                    ensure(ExpertBankId{job.bank}, std::span<const std::int32_t>(job.experts), nullptr);
+                }
                 job.done.set_value();
             } catch (...) {
                 const auto failure = std::current_exception();
-                {
+                // Ledger 117: an ahead job is a guess; its failure must not surface at the NEXT step's
+                // barrier (fill_failure_ is rethrown there). It stays on its own future, which nothing
+                // reads - the next layer's own routed fill re-asks for the bytes it really needs.
+                if (!job.ahead) {
                     std::lock_guard<std::mutex> guard(fill_mutex_);
                     if (fill_failure_ == nullptr) { fill_failure_ = failure; }
                 }
@@ -1287,8 +1362,19 @@ public:
             {
                 std::lock_guard<std::mutex> guard(fill_mutex_);
                 --fill_outstanding_;
+                if (job.ahead) { --fill_ahead_outstanding_; } else { --fill_step_outstanding_; }
             }
             fill_done_cv_.notify_all();
+        }
+    }
+
+    // Ledger 117: the `ahead` futures are kept only so a job of a later step can never be taken for
+    // one of this step's; once they have landed they are dropped, so the deque stays one or two long.
+    void prune_ahead_locked() {
+        for (auto it = fill_ahead_order_.begin(); it != fill_ahead_order_.end();) {
+            it = it->wait_for(std::chrono::seconds(0)) == std::future_status::ready
+                     ? fill_ahead_order_.erase(it)
+                     : std::next(it);
         }
     }
 
@@ -2610,7 +2696,12 @@ private:
     std::condition_variable fill_done_cv_;
     std::deque<FillTask> fill_queue_;
     std::deque<std::shared_future<void>> fill_order_;
+    // Ledger 117: the jobs of later steps. Kept apart from fill_order_ (this step's) because the two
+    // waits answer different questions: "the bytes this step consumes" versus "the read leg's queue".
+    std::deque<std::shared_future<void>> fill_ahead_order_;
     std::atomic<std::uint32_t> fill_outstanding_{0};
+    std::atomic<std::uint32_t> fill_step_outstanding_{0};
+    std::atomic<std::uint64_t> fill_ahead_outstanding_{0};
     std::exception_ptr fill_failure_{};
     bool fill_stop_ = false;
     std::thread fill_worker_;

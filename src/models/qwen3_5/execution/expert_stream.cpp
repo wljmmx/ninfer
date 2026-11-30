@@ -4544,6 +4544,55 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                                      .count();
             }
         }
+        // Ledger 117: the read leg's second job - one step ahead. `layout` was 112.5-119 ms a layer at
+        // 3039 columns and ~83 ms of it was the reads of THIS step's three runs (589 MiB at 7.4 GB/s,
+        // `[fill]`), which cannot be hidden inside one layer: the DMA leg has no bytes to drain until
+        // the reads produce them, and the producer's queue empties at every step boundary, so run 0's
+        // read latency landed on the layer every time (83 ms of read + ~27 ms of run-0 latency is the
+        // 108-113 ms `front`). The tier's keys are (bank, expert) and a bank IS one layer's run, so the
+        // next layer's three banks are free address space: their reads can be queued here, behind this
+        // step's own jobs, and drained by the producer while this layer computes and uploads.
+        {
+            // Ledger 117: `NINFER_HOST_FILL_AHEAD=0` off, `=all` the next layer's whole run, unset
+            // `prev` (the ids this step routed). Measured at 3039 columns with the shipped tier
+            // (ledger 117 table): the whole run covers every route of the next layer but reads 2x the
+            // bytes and evicted this step's own seats (`src_ssd` 182 MB came back, 309 tok/s); the
+            // previous step's ids read what the fill reads anyway and covered 72% of the next layer's
+            // bytes four layers in a row (own fill left with 167 of 587 MiB a layer), 322-334 tok/s.
+            static const std::string ahead_mode = [] {
+                const char* v = std::getenv("NINFER_HOST_FILL_AHEAD");
+                return std::string(v == nullptr ? "prev" : v);
+            }();
+            static thread_local std::vector<std::int32_t> ahead_all;
+            static thread_local std::vector<std::int32_t> ahead_prev;
+            const bool prefill_step = tokens > kSplitSetUpdateTokens;
+            if (ahead_all.size() != count_) {
+                ahead_all.resize(count_);
+                for (std::size_t i = 0; i < ahead_all.size(); ++i) {
+                    ahead_all[i] = static_cast<std::int32_t>(i);
+                }
+            }
+            // The gate: a step whose routing is a sliver of the run is a step whose layer wall is too
+            // short to hide even the read it already pays for, so it keeps the one-step shape.
+            if (async_fill && host_ != nullptr && !split_.empty() && prefill_step &&
+                ahead_mode != "0" && distinct.size() * 6 >= count_) {
+                const auto& ahead = ahead_mode == "prev" ? ahead_prev : ahead_all;
+                const auto step_banks = static_cast<std::uint32_t>(split_.size());
+                for (const auto& run : split_) {
+                    const auto next = run.bank + step_banks;
+                    if (next >= host_->bank_count()) { continue; }
+                    const auto take =
+                        std::min<std::size_t>(ahead.size(), host_->routed_slots_for_bank(next));
+                    if (take == 0) { continue; }
+                    host_->submit_fill(ExpertBankId{next},
+                                       std::span<const std::int32_t>(ahead.data(), take),
+                                       /*ahead=*/true);
+                }
+            }
+            if (async_fill && prefill_step) {
+                ahead_prev.assign(distinct.begin(), distinct.end());
+            }
+        }
         fill_collect_done = std::chrono::steady_clock::now();
         // Ledger 112: with the fill on the producer the holds must not rotate under it - claim() reads
         // them - so begin_layer() moves to the hand-off, after fill_barrier().
@@ -4934,7 +4983,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             std::fprintf(stderr,
                          "[split] upload per-layer prepare=%.3fms wait=%.3fms rebase=%.3fms "
                          "front=%.3fms keys=%zu uploaded=%llu bytes=%llu src_ram=%.1fMB "
-                         "src_ssd=%.1fMB ondemand=%llu\n",
+                         "src_ssd=%.1fMB ondemand=%llu ahead=%llu\n",
                          prep_total / 40.0, wait_total / 40.0, rebase_total / 40.0,
                          front_total / 40.0,
                          required_.size(),
@@ -4942,7 +4991,9 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                          static_cast<unsigned long long>(last_cost_.upload_bytes),
                          static_cast<double>(cache_->upload_sources().ram_bytes) / (1024.0 * 1024.0),
                          static_cast<double>(cache_->upload_sources().ssd_bytes) / (1024.0 * 1024.0),
-                         static_cast<unsigned long long>(cache_->upload_sources().ondemand));
+                         static_cast<unsigned long long>(cache_->upload_sources().ondemand),
+                         static_cast<unsigned long long>(
+                             host_ != nullptr ? host_->fill_ahead_outstanding() : 0));
             prep_total = wait_total = rebase_total = front_total = 0.0;
         }
     }

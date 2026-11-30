@@ -820,6 +820,10 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
         .payload_bytes     = host_want,
         .free_bytes        = current_free_host_bytes(),
         .device_pool_bytes = instance.expert_cache->capacity_bytes(),
+        // Ledger 117: also in layers, because a pageable tier larger than the working set a layer can
+        // reuse is slower than a small one (every seat past it is a page the fill has to fault in and
+        // never reads again). `layer_bytes` above is one layer's experts at their slot strides.
+        .layer_bytes       = layer_bytes,
     };
     const auto             tier      = choose_host_tier_mode(
         tier_facts, std::getenv("NINFER_EXPERT_HOST_MODE"));
@@ -834,7 +838,18 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
         }
         // ledger 99: `residency` selects the share rule - the payload for a pageable residence, half
         // of usable RAM for a pinned cache (which is what this function has always done).
-        return host_expert_arena_bytes(host_want, residency);
+        const auto ask = host_expert_arena_bytes(host_want, residency);
+        // Ledger 117: the pageable residence is also clipped to the working set a layer can reuse
+        // (host_arena_budget.h:host_tier_pageable_want). The payload is the whole complement - 32018
+        // MiB here - but the tier only ever holds the layers the pipeline is inside, and every seat
+        // past that is a page nothing has touched, so each fill faults it in and never reads it again:
+        // measured, 32018 MiB of tier ran the RAM leg at 4.4 GB/s and cost 113 ms/layer, 6000-9000 MiB
+        // ran it at ~10 GB/s and cost 65-90 ms/layer (same binary, same prompt). An explicit
+        // NINFER_EXPERT_HOST_ARENA_MB still wins.
+        if (residency && std::getenv("NINFER_EXPERT_HOST_ARENA_MB") == nullptr) {
+            return std::min<std::uint64_t>(ask, tier.want_bytes);
+        }
+        return ask;
     }();
     const auto prefetch_bytes      = readahead_bytes(requirements.banks);
     const auto second_chance_ask = second_chance_budget_bytes(requirements.banks);
