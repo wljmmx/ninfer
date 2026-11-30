@@ -4394,6 +4394,23 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // Q20 second leg, filled BEFORE the tables are built: a slot claimed after them still holds the
     // previous expert. Per run: each run's pool set is different, so its complement is too.
     layout_set_done = std::chrono::steady_clock::now();
+    // Ledger 112: the fill's own switch. A prefill step is the only place it is armed - it is the one
+    // step whose three runs are installed together and then read by one upload turn, so a fill that
+    // lands off the layer thread is a real overlap there and nowhere else today. `=0` is the rollback
+    // to the serial shape of ledger 111 without a rebuild.
+    static const char* fill_async_env = std::getenv("NINFER_HOST_FILL_ASYNC");
+    const bool async_fill = seat_window && host_ != nullptr && tokens > kSplitSetUpdateTokens &&
+                            !(fill_async_env != nullptr && std::strcmp(fill_async_env, "0") == 0);
+    if (seat_window && host_ != nullptr) {
+        // Ledger 112: the seats this step's three runs install are not evictable by each other. The
+        // Device pool has had this since ledger 111 (cache_->begin_step below); the host tier's
+        // dynamic range is shared by stride class, so without it the up run could take the gate run's
+        // seats before the uploader ever read them.
+        std::vector<std::uint32_t> runs;
+        runs.reserve(split_.size());
+        for (const auto& run : split_) { runs.push_back(run.bank); }
+        host_->begin_step(runs);
+    }
     if (host_ != nullptr && std::getenv("NINFER_SKIP_HOST_FILL") == nullptr) {
         static thread_local std::vector<std::uint8_t> in_wanted;
         if (in_wanted.size() != count_) { in_wanted.assign(count_, 0); }
@@ -4457,7 +4474,18 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             // makes the fill evict the slots it placed earlier in the same call (409 wanted, 350
             // seats). Cut to the stripe instead: that is the number of experts this bank can hold at
             // once, and the rest is read from the artifact once rather than twice.
-            const auto room = seat_window ? host_->routed_slots_per_bank() : host_->routed_capacity();
+            // Ledger 112: `routed_slots_per_bank()` is the whole routed range divided by the bank
+            // count, which mixes a 1 MiB down slot with three 0.5 MiB gate/up slots and capped every
+            // prefill run at 349 seats while the class run it fills holds ~20k. `routed_slots_for_bank`
+            // answers with the bank's own class, so a layer that routes 466 experts in one bank keeps
+            // all of them in RAM - and the upload stops falling back to the artifact for the 117 it
+            // could not place (the `src_ssd` this item exists to remove). `NINFER_HOST_FILL_STRIPE=1`
+            // is the A/B rollback to the equal share.
+            static const bool fill_stripe = std::getenv("NINFER_HOST_FILL_STRIPE") != nullptr;
+            const auto room = seat_window ? (fill_stripe ? host_->routed_slots_per_bank()
+                                                         : host_->routed_slots_for_bank(
+                                                               split_[index].bank))
+                                          : host_->routed_capacity();
             if (targets.size() > room) {
                 std::stable_sort(targets.begin(), targets.end(),
                                  [&](std::int32_t a, std::int32_t b) {
@@ -4471,6 +4499,13 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             }
             if (!targets.empty()) {
                 fill_targets += targets.size();
+                if (async_fill) {
+                    // Ledger 112: handed to the SSD -> RAM producer. The layer thread keeps the pool's
+                    // install, its publish and the upload list, and waits once in fill_barrier().
+                    host_->submit_fill(ExpertBankId{split_[index].bank},
+                                       std::span<const std::int32_t>(targets));
+                    continue;
+                }
                 const auto ensure_begin = std::chrono::steady_clock::now();
                 host_->ensure(ExpertBankId{split_[index].bank},
                               std::span<const std::int32_t>(targets), nullptr);
@@ -4480,7 +4515,9 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             }
         }
         fill_collect_done = std::chrono::steady_clock::now();
-        host_->begin_layer();
+        // Ledger 112: with the fill on the producer the holds must not rotate under it - claim() reads
+        // them - so begin_layer() moves to the hand-off, after fill_barrier().
+        if (!async_fill) { host_->begin_layer(); }
         fill_ensure_done = std::chrono::steady_clock::now();
     } else {
         fill_collect_done = std::chrono::steady_clock::now();
@@ -4654,6 +4691,15 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
 
     // What this layer will actually put on the link: an entry only moves when its image is not
     // already ready. Counted before the copy, priced with each run's own entry image.
+    if (async_fill) {
+        // Ledger 112: the single hand-off. Everything above - the pool's install, its publish and the
+        // upload list - ran while the producer was reading the artifact; from here the bytes must be
+        // in their slots, because progress() copies them into the pinned staging ring out of the
+        // arena. No new sync on the compute stream: this is a thread join, and the copies themselves
+        // keep their own events (ledger 104).
+        host_->fill_barrier();
+        host_->begin_layer();
+    }
     const auto upload_begin = std::chrono::steady_clock::now();
     cache_->prepare(required_, stream);
     const auto upload_prepared = std::chrono::steady_clock::now();

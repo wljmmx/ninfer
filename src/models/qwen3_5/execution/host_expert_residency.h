@@ -9,16 +9,22 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <exception>
 #include <limits>
 #include <mutex>
 #include <span>
 #include <string>
 #include <stdexcept>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -151,6 +157,16 @@ public:
                         HostWarmBudget budget, HostArenaBlock block = {})
         : arena_owner_(block), banks_(banks.begin(), banks.end()),
           files_(files.begin(), files.end()), reader_(reader) {
+        // Ledger 112: how many threads read one fill's experts. The fill is the SSD -> RAM leg and
+        // it runs at ~1 GB/s one expert after another (the reads fault mapped artifact pages), while
+        // three threads faulting three of the same run's slots measured 2.5x that on this box. The
+        // phase split below (claim -> read -> bind) is what makes the reads independent: after the
+        // claims are placed, nothing about them can move, and the bytes are pure copies into slots.
+        if (const char* value = std::getenv("NINFER_HOST_FILL_THREADS");
+            value != nullptr && *value != '\0') {
+            fill_threads_ = static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10));
+            fill_threads_ = std::min<std::uint32_t>(std::max<std::uint32_t>(fill_threads_, 1U), 8U);
+        }
         // port (sm_89), ledger 98: the tier prices and lays out each bank at its OWN stride.
         // `slot_bytes_` stays the MAX stride and is only an upper bound now (warm scratch, the
         // "one slot must fit" checks); every address and every per-slot length comes from the two
@@ -774,6 +790,15 @@ public:
         return std::uint64_t{second_chance_slots_from_env()} * stride_sum;
     }
 
+    ~HostExpertResidency() override {
+        {
+            std::lock_guard<std::mutex> guard(fill_mutex_);
+            fill_stop_ = true;
+        }
+        fill_cv_.notify_all();
+        if (fill_worker_.joinable()) { fill_worker_.join(); }
+    }
+
     void ensure(ExpertBankId bank, std::span<const std::int32_t> experts,
                 const std::int32_t* resident_mask) override {
         // port (sm_89): the slot tables and the arena are mutated here and read by the uploader in
@@ -785,7 +810,9 @@ public:
         // lock, because waiting for it is part of the layer's wall too; two clocks per layer, no
         // other cost (core/expert_stage_stats.h says where the counter goes and who reads it).
         const auto stage_begin = std::chrono::steady_clock::now();
-        {
+        if (fill_threads_ > 1 && experts.size() >= kParallelFillFloor) {
+            fill_parallel(bank, experts, resident_mask);
+        } else {
             std::lock_guard<std::mutex> guard(mutex_);
             fill_locked(bank, experts, resident_mask, /*prefetch=*/false, nullptr);
         }
@@ -793,6 +820,47 @@ public:
         stage.read_seconds +=
             std::chrono::duration<double>(std::chrono::steady_clock::now() - stage_begin).count();
         ++stage.read_calls;
+    }
+
+    // Ledger 112: the same routed fill, but handed to the producer thread so the layer thread can
+    // finish everything that does not need the bytes (the Device pool's install, its publish and the
+    // upload list) before it waits. `fill_barrier()` is the single hand-off point. The leg stays
+    // dormant when nothing is queued - a resident layer submits an empty list or none at all - and it
+    // is a plain queue of (bank, experts) jobs, so a later model that has to stream SSD -> RAM while
+    // RAM -> VRAM is in flight needs no new machinery here.
+    void submit_fill(ExpertBankId bank, std::span<const std::int32_t> experts) {
+        std::vector<std::int32_t> copy(experts.begin(), experts.end());
+        {
+            std::lock_guard<std::mutex> guard(fill_mutex_);
+            fill_queue_.emplace_back(bank.index, std::move(copy));
+            ++fill_outstanding_;
+            if (!fill_worker_.joinable()) {
+                fill_worker_ = std::thread([this] { fill_worker_loop(); });
+            }
+        }
+        fill_cv_.notify_one();
+    }
+
+    // Waits for every submitted fill to be done. Called once a step, immediately before the uploader
+    // may read a slot: that is the only point at which the RAM leg is on the critical path.
+    void fill_barrier() {
+        std::unique_lock<std::mutex> guard(fill_mutex_);
+        fill_done_cv_.wait(guard, [this] { return fill_outstanding_ == 0; });
+        if (fill_failure_ != nullptr) { std::rethrow_exception(fill_failure_); }
+    }
+    [[nodiscard]] bool fill_pending() const noexcept { return fill_outstanding_.load() != 0; }
+
+    // The runs of one step: a stride class's run is shared, so the second run of a step (up against
+    // gate, which share a class) must not evict the seats the first one just took. Mirrors
+    // ExpertCache::begin_step(); replaced wholesale on every step, so a past layer's banks become
+    // evictable again - that is what makes the tier follow the layer instead of holding forty of them.
+    void begin_step(std::span<const std::uint32_t> runs) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (step_protect_.size() != state_.size()) { step_protect_.assign(state_.size(), 0); }
+        std::fill(step_protect_.begin(), step_protect_.end(), std::uint8_t{0});
+        for (const auto bank : runs) {
+            if (bank < step_protect_.size()) { step_protect_[bank] = 1; }
+        }
     }
 
     // Q53: the ranked fill. `scores` is this bank's decayed route score (one float per expert), the
@@ -927,6 +995,190 @@ public:
         const auto taken = warm_hits_;
         warm_hits_       = 0;
         return taken;
+    }
+
+    // Ledger 112: one fill in three phases, so the artifact reads run side by side instead of one
+    // expert after another.
+    //
+    //   1. claim  (locked)  every target is given a slot, committed, stamped and marked hot. The
+    //                       spans are resolved here too: that is where a part file is opened for the
+    //                       first time, and doing it serially is what makes phase 2 pure copies.
+    //   2. read   (no lock) `fill_threads_` threads memcpy their slice of the resolved spans into
+    //                       their own slots. Nothing in this phase touches a slot table: the claims
+    //                       cannot move because no other fill runs (the layer thread is here), and
+    //                       the uploader only marks in_flight_, it never evicts.
+    //   3. bind   (locked)   the CPU-half offsets, the warm-hit credit and the byte counters, once.
+    //
+    // Phases 1 and 3 are the serial fill's own bookkeeping, unchanged; phase 2 is the only thing
+    // that becomes concurrent, which is why the slot semantics are the same as fill_locked()'s.
+    struct FillJob {
+        std::uint32_t expert     = 0;
+        std::uint32_t slot       = 0;
+        std::uint32_t span_begin = 0;
+        std::uint32_t span_count = 0;
+        bool          cached     = false; // spans() could not name it: read_entry_cached in phase 3
+    };
+
+    void fill_parallel(ExpertBankId bank, std::span<const std::int32_t> experts,
+                       const std::int32_t* resident_mask) {
+        const auto index = bank.index;
+        // The same early return fill_locked() takes: a bank addressed in place out of the artifact is
+        // not this tier's to fill, and rewriting its offsets to arena addresses would hand the CPU
+        // half another expert's bytes (or none at all).
+        static const bool skip_direct = std::getenv("NINFER_ARENA_SKIP_DIRECT") != nullptr;
+        if ((skip_direct || !managed_even_in_place()) && index < direct_.size() && direct_[index]) {
+            return;
+        }
+        fill_jobs_.clear();
+        fill_spans_.clear();
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            auto& s = state_[index];
+            const auto class_slots   = dynamic_slots_[class_of_[index]];
+            if (experts.size() > class_slots) {
+                throw std::runtime_error(
+                    "host expert arena: one fill needs " + std::to_string(experts.size()) +
+                    " slots but the dynamic stripe holds " + std::to_string(class_slots));
+            }
+            (void)class_slots;
+            if (fill_protect_.size() != slot_capacity_) { fill_protect_.assign(slot_capacity_, 0); }
+            std::fill(fill_protect_.begin(), fill_protect_.end(), std::uint8_t{0});
+            for (const auto value : experts) {
+                if (resident_mask != nullptr && resident_mask[value] == 0) { continue; }
+                const auto slot = s.slot_of[static_cast<std::uint32_t>(value)];
+                if (slot != kNone && slot < fill_protect_.size()) { fill_protect_[slot] = 1; }
+            }
+            (void)arena(); // publish the Device alias, if this block has one, before any byte moves
+            // The CPU op's bank view addresses the arena base; load() sets this on every expert, and
+            // one assignment per fill is the same fact.
+            s.gate_up_parent.data = arena_;
+            s.down_parent.data    = arena_;
+            for (const auto value : experts) {
+                if (resident_mask != nullptr && resident_mask[value] == 0) { continue; }
+                const auto expert = static_cast<std::uint32_t>(value);
+                auto& slot        = s.slot_of[expert];
+                if (slot == kNone) {
+                    ++stats_.misses;
+                    slot = claim(index, expert, /*prefetch=*/false, nullptr, /*static_fill=*/false);
+                    if (slot == kNone) { continue; }
+                    commit(slot);
+                    prefetched_[slot] = 0;
+                } else {
+                    ++stats_.hits;
+                    if (prefetched_[slot] != 0) {
+                        prefetched_[slot] = 0;
+                        ++prefetch_hits_;
+                    }
+                    if (second_chance_per_bank_ != 0 && slot >= second_chance_base_ &&
+                        slot < prefetch_base_) {
+                        ++stats_.second_chance_hits;
+                        slot = promote_second_chance(bank, expert, slot);
+                    }
+                }
+                slot_last_use_[slot] = ++epoch_;
+                FillJob job;
+                job.expert = expert;
+                job.slot   = slot;
+                job.span_begin = static_cast<std::uint32_t>(fill_spans_.size());
+                std::vector<ExpertBlobSpan> slices;
+                if (reader_->spans(files_[index].experts[expert], slices) && !slices.empty()) {
+                    fill_spans_.insert(fill_spans_.end(), slices.begin(), slices.end());
+                    job.span_count = static_cast<std::uint32_t>(slices.size());
+                } else {
+                    job.cached = true;
+                }
+                fill_jobs_.push_back(job);
+            }
+            std::fill(fill_protect_.begin(), fill_protect_.end(), std::uint8_t{0});
+        }
+        // Phase 2: the reads. Each thread owns a contiguous slice of `fill_jobs_`, so no two threads
+        // ever write the same slot, and every destination is a slot phase 1 already gave this expert.
+        std::atomic<bool> failed{false};
+        std::string       failure;
+        std::mutex        failure_mutex;
+        const auto        copy_slice = [&](std::size_t begin, std::size_t end) {
+            try {
+                auto* base = arena_;
+                for (std::size_t i = begin; i < end; ++i) {
+                    const auto& job = fill_jobs_[i];
+                    if (job.cached) { continue; }
+                    auto* destination = base + slot_offset_[job.slot];
+                    const auto stride = slot_stride_[job.slot];
+                    for (std::uint32_t k = 0; k < job.span_count; ++k) {
+                        const auto& span = fill_spans_[job.span_begin + k];
+                        if (span.image_offset > stride || span.bytes > stride - span.image_offset) {
+                            throw std::runtime_error("host expert slice lies outside its slot");
+                        }
+                        std::memcpy(destination + span.image_offset, span.source,
+                                    static_cast<std::size_t>(span.bytes));
+                    }
+                }
+            } catch (const std::exception& error) {
+                failed.store(true);
+                std::lock_guard<std::mutex> guard(failure_mutex);
+                if (failure.empty()) { failure = error.what(); }
+            }
+        };
+        const auto threads = std::min<std::size_t>(fill_threads_, fill_jobs_.size());
+        if (threads <= 1 || fill_jobs_.size() < kParallelFillFloor) {
+            copy_slice(0, fill_jobs_.size());
+        } else {
+            std::vector<std::thread> pool;
+            pool.reserve(threads);
+            for (std::size_t t = 0; t < threads; ++t) {
+                const auto begin = fill_jobs_.size() * t / threads;
+                const auto end   = fill_jobs_.size() * (t + 1) / threads;
+                pool.emplace_back(copy_slice, begin, end);
+            }
+            for (auto& thread : pool) { thread.join(); }
+        }
+        if (failed.load()) { throw std::runtime_error(failure); }
+        // Phase 3: everything the serial fill did after the bytes were in place.
+        std::lock_guard<std::mutex> guard(mutex_);
+        auto& s = state_[index];
+        for (const auto& job : fill_jobs_) {
+            const auto& entry = files_[index].experts[job.expert];
+            ninfer::core::expert_stage_stats().read_bytes += entry.image_bytes;
+            if (job.cached) {
+                const auto stride = slot_stride_[job.slot];
+                reader_->read_entry_cached(
+                    entry, {arena_ + slot_offset_[job.slot], static_cast<std::size_t>(stride)});
+            }
+            if (index < warmed_.size() && job.expert < warmed_[index].size() &&
+                warmed_[index][job.expert] != 0) {
+                warmed_[index][job.expert] = 0;
+                ++stats_.memcpy_hits;
+            }
+            const auto base           = slot_offset_[job.slot];
+            s.gate_up_offsets[job.expert] = base + banks_[index].entry.codes.offset;
+            s.down_offsets[job.expert]    = base + banks_[index].entry.down_codes.offset;
+        }
+    }
+
+    // The SSD -> RAM producer. One job is one run's target list; the layer thread hands them over and
+    // keeps going, and fill_barrier() is the only point where it waits for them.
+    void fill_worker_loop() {
+        for (;;) {
+            std::pair<std::uint32_t, std::vector<std::int32_t>> job;
+            {
+                std::unique_lock<std::mutex> guard(fill_mutex_);
+                fill_cv_.wait(guard, [this] { return fill_stop_ || !fill_queue_.empty(); });
+                if (fill_stop_ && fill_queue_.empty()) { return; }
+                job = std::move(fill_queue_.front());
+                fill_queue_.pop_front();
+            }
+            try {
+                ensure(ExpertBankId{job.first}, std::span<const std::int32_t>(job.second), nullptr);
+            } catch (...) {
+                std::lock_guard<std::mutex> guard(fill_mutex_);
+                if (fill_failure_ == nullptr) { fill_failure_ = std::current_exception(); }
+            }
+            {
+                std::lock_guard<std::mutex> guard(fill_mutex_);
+                --fill_outstanding_;
+            }
+            fill_done_cv_.notify_all();
+        }
     }
 
     void fill_locked(ExpertBankId bank, std::span<const std::int32_t> experts,
@@ -1401,6 +1653,17 @@ public:
         const auto banks = static_cast<std::uint32_t>(state_.size());
         return banks == 0 ? routed_capacity_ : routed_capacity_ / banks;
     }
+    // Ledger 112: the seats ONE bank can hold at once. The dynamic range is already split by stride
+    // class, and a class's run is shared by every bank of that class, so a bank's own ceiling is its
+    // class's run - not the whole routed range divided by the bank count, which amortises a 1 MiB
+    // down slot against three 0.5 MiB gate/up slots and capped every prefill run at 349 seats while
+    // the class it fills had 20k. A layer that needs 466 seats in one bank then reads the 117 it
+    // could not place straight from the artifact on the upload path - the invariant this item fixes.
+    [[nodiscard]] std::uint32_t routed_slots_for_bank(std::uint32_t bank) const noexcept {
+        if (bank < class_of_.size()) { return dynamic_slots_[class_of_[bank]]; }
+        const auto banks = static_cast<std::uint32_t>(state_.size());
+        return banks == 0 ? routed_capacity_ : routed_capacity_ / banks;
+    }
     [[nodiscard]] std::uint32_t prefetch_slots() const noexcept { return prefetch_slots_; }
     [[nodiscard]] std::uint32_t bank_count() const noexcept {
         return static_cast<std::uint32_t>(state_.size());
@@ -1516,6 +1779,9 @@ private:
     // needed more would be a layout the per-class dynamic split below is not written for, and a
     // silent fifth class would be a slot table that lies about its own geometry.
     static constexpr std::uint32_t kMaxClasses = 4;
+    // Ledger 112: below this many experts a fill is pure bookkeeping - the read is a few hundred
+    // kilobytes and spinning threads up would cost more than it saves.
+    static constexpr std::size_t kParallelFillFloor = 32;
 
     void build_classes() {
         class_count_ = 0;
@@ -1716,6 +1982,16 @@ private:
             // GEMM runs asynchronously, so claim() in the next layer can free a slot whose bytes are
             // still being consumed. Released once per layer, after the stream has been waited on.
             if (device_held_[s] != 0 || device_held_prev_[s] != 0) { continue; }
+            // Ledger 112: a seat another run of THIS step already took is not a victim. The three
+            // runs are installed together and read by one upload turn, so evicting one of them here
+            // would leave that route with no address and send the upload back to the artifact - the
+            // failure this item exists to remove. A past layer's seats are fair game, which is what
+            // keeps the tier following the layer instead of caching forty of them.
+            const auto owner = slot_bank_[s];
+            if (owner != kNone && owner != bank && owner < step_protect_.size() &&
+                step_protect_[owner] != 0) {
+                continue;
+            }
             if (slot_last_use_[s] < coldest) {
                 coldest = slot_last_use_[s];
                 victim  = s;
@@ -2183,6 +2459,22 @@ private:
     mutable std::mutex mutex_;
     std::uint64_t epoch_ = 0;
     Stats stats_{};
+    // Ledger 112: the parallel fill (see fill_parallel) and the SSD -> RAM producer. `fill_jobs_` and
+    // `fill_spans_` are per-call scratch, used only between the claim and bind phases, so they never
+    // overlap between two fills; the queue below is the one thing the layer thread and the producer
+    // share.
+    std::uint32_t fill_threads_ = 3;
+    std::vector<FillJob> fill_jobs_;
+    std::vector<ExpertBlobSpan> fill_spans_;
+    std::vector<std::uint8_t> step_protect_;
+    std::mutex fill_mutex_;
+    std::condition_variable fill_cv_;
+    std::condition_variable fill_done_cv_;
+    std::deque<std::pair<std::uint32_t, std::vector<std::int32_t>>> fill_queue_;
+    std::atomic<std::uint32_t> fill_outstanding_{0};
+    std::exception_ptr fill_failure_{};
+    bool fill_stop_ = false;
+    std::thread fill_worker_;
 };
 
 } // namespace ninfer::models::qwen3_5::execution

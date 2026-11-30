@@ -7120,3 +7120,48 @@ BUDGET_EXPERT_MB=15000 EXPERT_HOST_MODE=pageable ROW_BLOCK=64 GAP_SPLIT=1
 - `src/core/expert_cache.cpp`（+239）：stride 类排布（`:717-778`）、窗口分配/驱逐/重建自由表（`:1132-1268`）、`begin_step` 保护集（`:1257`）、`slot_bias` 跟窗口（`:3236`）、新观测 `seat_count()`（`:3216`）。
 - `src/core/expert_cache.h`（+12）：`begin_step`、`seat_count`。
 - `src/models/qwen3_5/execution/expert_stream.cpp`（+61）：`seat_window` 判定（`:3656`，含"有 Device 别名就不开"——第 110 条量过 pinned 臂重坐会 31.1→29.4）、`hot_cap = distinct`（`:3997`）、`begin_step` 调用（`:4535`）、`[ensure-layer] seats`（`:4579`）、填充目标改 `ram_tier` + 截断到 stripe（`:4445`）。
+
+### 2026-11-30 112. 主机层座位跟层走 + 填充离层：`src_ssd` 2542.5 -> 501.2 MB、`ondemand` 4981 -> 918（3493 列），填充改由生产者线程做并按 3 路并行读，预填充 452 档 22.6 -> 31.2 tok/s、3493 档 59.3 -> 72.0
+
+**A. 结论**
+
+1. **主机层的"stripe"不是容量不够，是分错了**：`routed_slots_per_bank()` 是 `routed_capacity_ / banks`（50388/144 = 349），而 D 区本来就按 stride 类共享（一个类 run 有两万个座位）。一层 466 个 distinct 只需其中一个类里 466 座，却按 349 截断，剩下 117 个当场从 artifact 读——这就是 `src_ssd`。改成"按银行自己的类给座"后：3493 列 **ram 26431.6 / ssd 2542.5 / ondemand 4981 -> 28472.9 / 501.2 / 918**（−80% / −82%）。旧 stripe 在同一二进制上复现出与第 111 条**逐位相同**的 26431.6/2542.5/4981，所以被去掉的 2041 MB 就是那 117 个放不下的专家，不是别的东西。
+2. **452（497 token）档这条改动构造上不触发**：该提示词每层 distinct=184 < 349，截断从来没发生；两臂计数器逐位相同（22189.2/398.3/718）。这一档剩下的 398 MB 是另一条腿（D）。
+3. **速度来自"填充离层 + 三路并行读"**：同二进制、同缓存、同会话 A/B（`NINFER_HOST_FILL_ASYNC=0 NINFER_HOST_FILL_THREADS=1` 对默认）：452 档 **22.6 -> 31.2 tok/s**（22.0 -> 15.9 s），3493 档 **59.3 -> 72.0 tok/s**（59.0 -> 48.5 s）。都异步时，单线程 23.1 对三线程 28.9（452 档）——并行读本身值 +25%。
+
+**B. 改了什么（两个文件，未碰内核、未改计数器含义）**
+
+| 位置 | 改动 |
+|---|---|
+| `host_expert_residency.h` `routed_slots_for_bank()` | 一座银行的座位上限 = 它所在 stride 类的 run（`dynamic_slots_[class_of_[bank]]`），不再是总量/银行数 |
+| `host_expert_residency.h` `begin_step(runs)` + `claim()` | 本步三个 run 的座位互不驱逐（镜像 `ExpertCache::begin_step`；受害者扫描跳过受保护银行），上层的座位照常可被驱逐——窗口就是"跟着走" |
+| `host_expert_residency.h` `fill_parallel()` | 一次填充三相：**claim（持锁）** 给全部目标分座、commit、记热度，并在这一相里解析 spans（首次打开分片文件）；**read（不持锁）** `NINFER_HOST_FILL_THREADS`（默认 3）个线程各拷一段，纯 memcpy；**bind（持锁）** 写 CPU 半的偏移、warm 记账、字节计数。槽语义与 `fill_locked` 相同（claim 相已把新槽标成最新，fill_protect 不变） |
+| `host_expert_residency.h` `submit_fill()`/`fill_barrier()` + 生产者线程 | SSD→RAM 腿成为队列生产者：层线程交完三个 run 就继续做 pool 的 install、publish 和上传清单，**唯一一次等待**在 `fill_barrier()`；队列空时线程休眠，所以全常驻时这条腿是睡着的；更大模型的 SSD→RAM 与 RAM→VRAM 并发不需要新机制 |
+| `expert_stream.cpp:4460` | `room` 用类容量（`NINFER_HOST_FILL_STRIPE=1` 回退旧等分，A/B 用） |
+| `expert_stream.cpp:4397-4414` | `host_->begin_step(runs)`（仅窗口步） |
+| `expert_stream.cpp:4500, 4691` | 窗口预填充步走 `submit_fill`；`begin_layer()` 与 `fill_barrier()` 挪到 publish 之后（填充在飞时不能转 hold，claim() 要读它）。`NINFER_HOST_FILL_ASYNC=0` 回退第 111 条的串行形状，不重编 |
+
+- 第一版漏了两件 `fill_locked` 做的事（`direct_` 早退、`gate_up_parent.data = arena_`），门禁在 `text/layers/18` 报 `routed_swiglu CPU: missing weight bank`；补上后 24 id 逐位 MATCH。**这是"挂住/失败就地修"的那一处，没有回退。**
+
+**C. 实测（RTX 4090 / sm_89 / `qwen4exp-iq3_xxs-v6` / WINDOW=1 / pageable / 无 ARENA / BUDGET 15000 / ROW_BLOCK 64 / chunk 4096）**
+
+| 档 | 旧（ASYNC=0, THREADS=1） | 新（默认） | `[upload-src] cum` 3493 |
+|---|---|---|---|
+| 452（497 token） | 22.6 tok/s（22.0 s） | **31.2**（15.9 s） | 22189.2 / 398.3 / 718（两臂同） |
+| 3493 | 59.3 tok/s（59.0 s） | **72.0**（48.5 s） | 26431.6/2542.5/4981 -> **28472.9/501.2/918** |
+
+- `[split] gate/up/down` 层墙 452 档：**568.6 -> 212.3 ms**（fill 464.0 -> 0.02 ms，等待并入 upload 腿的 111.6 ms）。3493 档旧 stripe 61.8 tok/s 对旧 stripe 的 2542.5 MB——说明"少读"和"快读"是两条不同的账，本条同时做。
+
+**D. 仍开放**
+
+1. 每 64 键的 turn 仍有 **0.45 MB** 走 artifact（452 档 398 MB / 653 turn），两臂逐位相同、与第 111 条的 280.6 MB 同源。`[arena-trace]` 在 bank<64 只报 33 次 `no slot`，与该量不匹配 ⇒ **它不经过 arena_image 的拒绝分支，是另一条腿**，本条没点到，留给下一条（先按 (bank, expert) 打点，再决定是接受还是填）。
+2. 生产者是**一个**线程、三个 run 顺序执行；run 内的并行读是本条给的，run 之间的并行还没有（要动 tier 的锁粒度或按类分锁）。
+3. 层墙 3493 档仍 ~1.0 s，其中大头是内核而非这条腿（第 109 条 410 ms/层 + down/gate_up 的标量点积账）。
+
+**E. 门禁**
+
+- golden 24 id：`760 1156 369 9859 264 4145 3296 883 264 328 895 938 5968 1 318 7949 4816 310 381 264 82170 364 328 895`——**MATCH**（WINDOW=1 与默认两种启动各一次）。
+- PPL（第 107 条口径：`--context 4096 --stride 2048 --kv-dtype bf16`，`ppl_slice.txt`，5537 token / 2 窗口）：**窗口关 503.54**（与第 110 条的 503.5402 逐位相同）；**窗口开 506.823470**，而且在"串行填充"和"旧 stripe"两种臂下**逐位相同** ⇒ 本轮改动不引入漂移，+0.65% 属第 111 条座位窗口的放置差异（该工件长序列对放置敏感，见第 111 条 E）。
+- decode 与长序列贪心流按第 111 条的口径**不是**守恒量，未作门禁；本条 decode 路径（`tokens=1` ⇒ `seat_window` 假）在构造上不经过 `room`/`begin_step`/`submit_fill`，只经过 `fill_parallel`（小集合走串行分支）。
+- 单测：`ninfer_expert_cache_test` 在本树**链接失败**（`ninfer_core.lib` 缺 `DirectReadState` 析构，既有问题，早于本条，产品目标不受影响），未作门禁；`ninfer_expert_cache_per_bank_test` 旧二进制 exit=0。
+- 全部跑法 `Start-Process + WaitForExit(ms)`，超时 `taskkill /T /F`：本条所有跑都落在上限内，没有触发 kill。
