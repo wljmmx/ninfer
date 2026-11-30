@@ -2347,6 +2347,7 @@ std::vector<std::uint64_t> bank_generation;
                                 copy_blocks->push_back(std::make_shared<StageBlock>());
                             }
                             note_staged();
+                            ++stat_staged;
                             batch->push_back(
                                 {base, host_base, static_cast<std::size_t>(arena_bytes)});
                         } else {
@@ -3161,14 +3162,15 @@ int ExpertCache::pick_upload_turn(cudaStream_t stream) {
         if (std::getenv("NINFER_UPLOAD_SRC") != nullptr || impl_->turn_ssd_bytes != 0) {
             std::fprintf(stderr,
                          "[upload-src] turn ram=%.3fMB ssd=%.3fMB uploads=%llu ondemand=%llu | "
-                         "cum ram=%.3fMB ssd=%.3fMB ondemand=%llu\n",
+                         "cum ram=%.3fMB ssd=%.3fMB ondemand=%llu staged=%llu\n",
                          static_cast<double>(impl_->turn_ram_bytes) / (1024.0 * 1024.0),
                          static_cast<double>(impl_->turn_ssd_bytes) / (1024.0 * 1024.0),
                          static_cast<unsigned long long>(impl_->turn_uploads),
                          static_cast<unsigned long long>(impl_->turn_ondemand),
                          static_cast<double>(impl_->stat_ram_bytes) / (1024.0 * 1024.0),
                          static_cast<double>(impl_->stat_ssd_bytes) / (1024.0 * 1024.0),
-                         static_cast<unsigned long long>(impl_->stat_ondemand));
+                         static_cast<unsigned long long>(impl_->stat_ondemand),
+                         static_cast<unsigned long long>(impl_->stat_staged));
             std::fflush(stderr);
         }
     }

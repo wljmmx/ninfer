@@ -8051,3 +8051,20 @@ BUDGET_EXPERT_MB=15000 EXPERT_HOST_MODE=pageable ROW_BLOCK=64 GAP_SPLIT=1
 - 跑法：`run125.ps1 -Tag <t> -ArgsFile .\p3052.args -ExtraEnv "NINFER_PARTITION=1[;NINFER_SPLIT_TIMING=1;NINFER_STAGE_TIMING=1;NINFER_ROUTE_SPLIT=1]"`（`gate24.args`）。
 - 关键日志：`f1` / `f2`（纯 partition 两次）、`fs`（partition + stage/route 分段）、`p1` / `p2`（带 split 计时）、`off1..off4` 对 `part1` / `part2`（探针代价 A/B）、`g_off` / `g_on`（24 id）。
 - nsys：`prof125.ps1 -Tag prof3052b`，`nsys stats --report cuda_gpu_kern_sum`、`kagg.py`（busy/span/占用、memcpy 合计）。
+
+### 2026-11-30 127. bounce 腿第一次被数出来：每块 25,943 次、14.5 GB
+
+`stat_staged` 自 expert_cache.cpp:504 起就没有自增过（`note_staged()` 只记 staging 槽，不记次数），所以"per-layer 填充"这件事一直只存在于推断里。现在在 `stage_source` 分支（:2340）加 `++stat_staged`，并把它打进了 `[upload-src]`（`staged=%llu`，需 `NINFER_UPLOAD_SRC=1`）。
+
+**实测（3052 token，chunk 4096，pageable 全驻留，prefill 715.7 tok/s）**
+
+```
+[upload-src] turn ram=0.000MB ssd=0.000MB uploads=0 ondemand=0 |
+             cum ram=14484.702MB ssd=6.015MB ondemand=12 staged=25943
+```
+
+- **25,943 次 bounce / 块 ≈ 540 次/层**，14484.7 MB / 25943 ≈ **558 KiB 每次** ⇒ 是**按专家逐个**过 pinned slab，不是按 turn 分批；
+- 位移字节 14.5 GB 与本块 22.4 GB 的专家流同量级 ⇒ 这条腿就是第 126 条里那 41.3 ms/层 的来源；
+- `ssd=6 MB / ondemand=12` 可忽略，说明字节全部来自 RAM，符合"三级流水、SSD 只作备用"。
+
+**下一步（第 128 条）**：把入队粒度从"本层路由集"换成"本块全部非驻留专家"（不读 ids、不等 router），环 360 槽 / 680 MB、热集 ≈19 GiB 由模型现算，`ensure` 改查槽；验收 `staged` → 0、slab 等待 41.3 → ≈0、占用 18.5% → 40%+、3039 列 wall 4040 → ≈1200 ms。本次改动为观测性，24 id 未受影响（后续第 128 条会复测）。
