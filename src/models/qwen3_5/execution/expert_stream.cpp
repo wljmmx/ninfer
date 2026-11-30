@@ -3614,6 +3614,76 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     if (top_k <= 0 || tokens <= 0) {
         throw std::invalid_argument("expert stream needs a positive route grid");
     }
+    // ledger 134: observation only, in the body the gate/up/down artifact actually runs. Insertions
+    // only - no order, no brace, no return value is touched. NINFER_ENSURE_SPLIT=1.
+    struct SplProbe {
+        bool on = [] {
+            static const bool v = std::getenv("NINFER_ENSURE_SPLIT") != nullptr;
+            return v;
+        }();
+        std::chrono::steady_clock::time_point t0{std::chrono::steady_clock::now()};
+        std::chrono::steady_clock::time_point tl{t0};
+        std::chrono::steady_clock::time_point ti{t0};
+        double acc[16] = {};
+        int    cur     = 0;
+        std::uint64_t n = 0, b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0;
+        double sum_us = 0.0, max_us = 0.0;
+        void mark(int next) {
+            const auto now = std::chrono::steady_clock::now();
+            if (on) { acc[cur] += std::chrono::duration<double, std::milli>(now - tl).count(); }
+            tl  = now;
+            cur = next;
+        }
+        void iter() {
+            const auto now = std::chrono::steady_clock::now();
+            if (on) {
+                const double us = std::chrono::duration<double, std::micro>(now - ti).count();
+                ++n;
+                sum_us += us;
+                if (us > max_us) { max_us = us; }
+                if (us < 1.0) { ++b0; } else if (us < 5.0) { ++b1; } else if (us < 20.0) { ++b2; }
+                else if (us < 100.0) { ++b3; } else { ++b4; }
+            }
+            ti = now;
+        }
+        ~SplProbe() {
+            if (!on) { return; }
+            const auto now = std::chrono::steady_clock::now();
+            acc[cur] += std::chrono::duration<double, std::milli>(now - tl).count();
+            const double total = std::chrono::duration<double, std::milli>(now - t0).count();
+            static std::uint64_t layers = 0;
+            static double s[16] = {};
+            static double s_total = 0.0, s_sum = 0.0, s_max = 0.0;
+            static std::uint64_t sn = 0, sb[5] = {};
+            for (int k = 0; k < 16; ++k) { s[k] += acc[k]; }
+            s_total += total;
+            sn      += n;
+            s_sum   += sum_us;
+            if (max_us > s_max) { s_max = max_us; }
+            sb[0] += b0; sb[1] += b1; sb[2] += b2; sb[3] += b3; sb[4] += b4;
+            if (++layers % 8 != 0) { return; }
+            constexpr double d = 8.0;
+            std::fprintf(stderr,
+                         "[spl] total=%.3f ms/layer | head=%.3f note=%.3f overlap=%.3f dump=%.3f "
+                         "resid=%.3f flags=%.3f set=%.3f fill=%.3f install=%.3f required=%.3f "
+                         "upload=%.3f tail=%.3f | req-keys=%.3f upload-turn=%.3f\\n",
+                         s_total / d, s[0] / d, s[1] / d, s[2] / d, s[3] / d, s[4] / d, s[5] / d,
+                         s[6] / d, s[7] / d, s[8] / d, s[9] / d, s[10] / d, s[11] / d,
+                         s[12] / d, s[13] / d);
+            std::fprintf(stderr,
+                         "[spl-iter] resid per-layer n=%.0f mean=%.3f us max=%.1f us | <1us=%llu "
+                         "1-5=%llu 5-20=%llu 20-100=%llu >100us=%llu\n",
+                         static_cast<double>(sn) / d,
+                         sn == 0 ? 0.0 : s_sum / static_cast<double>(sn), s_max,
+                         (unsigned long long)sb[0], (unsigned long long)sb[1],
+                         (unsigned long long)sb[2], (unsigned long long)sb[3],
+                         (unsigned long long)sb[4]);
+            std::fflush(stderr);
+            for (int k = 0; k < 16; ++k) { s[k] = 0.0; }
+            s_total = 0.0; sn = 0; s_sum = 0.0; s_max = 0.0;
+            sb[0] = sb[1] = sb[2] = sb[3] = sb[4] = 0;
+        }
+    } probe;
     const auto values = static_cast<std::size_t>(top_k) * static_cast<std::size_t>(tokens);
     const bool timing = std::getenv("NINFER_SPLIT_TIMING") != nullptr;
     // The model's routing width, for the prefetch port (see prefetch_plan): recorded here because this
@@ -3754,6 +3824,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             throw std::out_of_range("expert stream received a route outside its bank");
         }
     }
+    probe.mark(1);
     // ledger 103, step one: what a chunk's expert union costs, in pairs and in bytes at each bank's own
     // stride. Accounting only - it reads the ids, prints once a chunk, and touches nothing else.
     if (std::getenv("NINFER_EXPERT_UNION") != nullptr) {
@@ -3834,6 +3905,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // reads it" - and a hit rate near zero cannot say which failed. This counts the first directly:
     // predicted id set against the routes this layer actually produced. Host form only (the Device
     // form's ids never land here by construction).
+    probe.mark(2);
     if (!predicted_.empty()) {
         ++prediction_layers_checked_;
         prediction_ids_seen_ += predicted_.size();
@@ -3846,6 +3918,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             }
         }
     }
+    probe.mark(3);
     // port (sm_89): the three-run form has no route trace of its own, so a divergence between two
     // artifacts that carry identical weights cannot be attributed to routing at all. Same shape as
     // the fused trace: one line per (bank, token) with the experts that token routed to.
@@ -3897,12 +3970,15 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // property of the tier and not of the pool. So the covered shortcut is taken on the pool-only
     // path and nowhere else.
     bool covered = !placement_mode;
+    probe.mark(4);
     // Count residency over EVERY route against EVERY run before the shortcut above can return: the
     // loop below breaks at the first route that is not held, which is what the shortcut needs but not
     // what a rate needs.
     if (!split_.empty()) {
         std::uint32_t held_routes = 0;
+        probe.ti = std::chrono::steady_clock::now();
         for (std::size_t i = 0; i < values; ++i) {
+            probe.iter();
             const auto expert = static_cast<std::uint32_t>(route_ids[i]);
             bool held = true;
             for (const auto& run : split_) {
@@ -3916,7 +3992,9 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         }
         residency_routes_ += values;
         residency_inside_ += held_routes;
+        probe.iter();
     }
+    probe.mark(5);
     for (std::size_t index = 0; index < split_.size() && covered; ++index) {
         const auto bank = split_[index].bank;
         for (std::size_t i = 0; i < values; ++i) {
@@ -3939,6 +4017,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         rebase_split();
         return true;
     }
+    probe.mark(6);
 
     // Whether this layer may change the pool's resident set. A prefill on a pool that can hold most
     // of a layer would otherwise replace the decode set with experts decode never asks for; a pool
@@ -4416,6 +4495,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // Q20 second leg, filled BEFORE the tables are built: a slot claimed after them still holds the
     // previous expert. Per run: each run's pool set is different, so its complement is too.
     layout_set_done = std::chrono::steady_clock::now();
+    probe.mark(7);
     // Ledger 112: the fill's own switch. A prefill step is the only place it is armed - it is the one
     // step whose three runs are installed together and then read by one upload turn, so a fill that
     // lands off the layer thread is a real overlap there and nowhere else today. `=0` is the rollback
@@ -4662,6 +4742,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
 
     // Install each run's set, then publish all three.
     layout_fill_done = std::chrono::steady_clock::now();
+    probe.mark(8);
     demoted_.clear();
     // Ledger 111: the three runs of THIS step are the ones the pool may not evict while it seats
     // them - a window growth takes ids from class-mates, and the gate and up runs share a stride
@@ -4692,6 +4773,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         if (index == 0) { host_routes_gate = host_hits; }
     }
     layout_pub_done = std::chrono::steady_clock::now();
+    probe.mark(9);
     // Ledger 110: observation only, one line per call, so "which route lost its address and to what"
     // is read off the panel instead of inferred. `addr` is the same intersection ffn.cpp takes (a
     // route has an address only if every run names it), `cap` is the bank's slot count and `wanted`
@@ -4754,6 +4836,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                                     return a.bank == b.bank && a.expert == b.expert;
                                 }),
                     required_.end());
+    probe.mark(12);
     // P2.2: the region's placements are part of the same upload turn. The adoption above only recorded
     // WHICH expert the Device put in WHICH region slot; the pool's tables stay host-authoritative, so
     // the bytes still move here - through the one uploader, on the layer's own stream, ordered before
@@ -4789,6 +4872,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                   bytes_loop_begin)
             .count();
+    probe.mark(13);
 
     // What this layer will actually put on the link: an entry only moves when its image is not
     // already ready. Counted before the copy, priced with each run's own entry image.
@@ -4841,6 +4925,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                             std::chrono::steady_clock::now() - front_begin)
                             .count();
     }
+    probe.mark(10);
     const auto upload_begin = std::chrono::steady_clock::now();
     if (!(async_fill && front_gate && !required_.empty())) { cache_->prepare(required_, stream); }
     const auto upload_prepared = std::chrono::steady_clock::now();
@@ -4874,6 +4959,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     upload_rebase_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - upload_waited)
             .count();
+    probe.mark(11);
 
     last_cost_.route_ms = route_ms;
     last_cost_.layout_ms =
@@ -5042,6 +5128,75 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
 bool ExpertStream::ensure(const void* device_ids, std::int32_t top_k, std::int32_t tokens,
                           cudaStream_t stream, const std::int32_t* host_ids, bool assume_covered) {
     if (cache_ == nullptr) { throw std::logic_error("expert stream is not attached"); }
+    // ledger 134: observation only. One guard for the whole call and one clock per phase, all
+    // insertions - no order, no brace and no return value is touched. NINFER_ENSURE_SPLIT=1.
+    struct EnsureProbe {
+        bool on = [] {
+            static const bool v = std::getenv("NINFER_ENSURE_SPLIT") != nullptr;
+            return v;
+        }();
+        std::chrono::steady_clock::time_point t0{std::chrono::steady_clock::now()};
+        std::chrono::steady_clock::time_point tl{t0};
+        std::chrono::steady_clock::time_point ti{t0};
+        double acc[12] = {};
+        int    cur     = 0;
+        std::uint64_t n = 0, b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0;
+        double sum_us = 0.0, max_us = 0.0;
+        void mark(int next) {
+            const auto now = std::chrono::steady_clock::now();
+            if (on) { acc[cur] += std::chrono::duration<double, std::milli>(now - tl).count(); }
+            tl  = now;
+            cur = next;
+        }
+        void iter() {
+            const auto now = std::chrono::steady_clock::now();
+            if (on) {
+                const double us = std::chrono::duration<double, std::micro>(now - ti).count();
+                ++n;
+                sum_us += us;
+                if (us > max_us) { max_us = us; }
+                if (us < 1.0) { ++b0; } else if (us < 5.0) { ++b1; } else if (us < 20.0) { ++b2; }
+                else if (us < 100.0) { ++b3; } else { ++b4; }
+            }
+            ti = now;
+        }
+        ~EnsureProbe() {
+            if (!on) { return; }
+            const auto now = std::chrono::steady_clock::now();
+            acc[cur] += std::chrono::duration<double, std::milli>(now - tl).count();
+            const double total = std::chrono::duration<double, std::milli>(now - t0).count();
+            static std::uint64_t layers = 0;
+            static double s[12] = {};
+            static double s_total = 0.0, s_sum = 0.0, s_max = 0.0;
+            static std::uint64_t sn = 0, sb[5] = {};
+            for (int k = 0; k < 12; ++k) { s[k] += acc[k]; }
+            s_total += total;
+            sn      += n;
+            s_sum   += sum_us;
+            if (max_us > s_max) { s_max = max_us; }
+            sb[0] += b0; sb[1] += b1; sb[2] += b2; sb[3] += b3; sb[4] += b4;
+            if (++layers % 8 != 0) { return; }
+            constexpr double d = 8.0;
+            std::fprintf(stderr,
+                         "[ensure] total=%.3f ms/layer | fetch=%.3f validate=%.3f needs=%.3f "
+                         "place=%.3f tally=%.3f resident=%.3f publish=%.3f required=%.3f "
+                         "upload=%.3f tail=%.3f\n",
+                         s_total / d, s[0] / d, s[1] / d, s[2] / d, s[3] / d, s[4] / d, s[5] / d,
+                         s[6] / d, s[7] / d, s[8] / d, s[9] / d);
+            std::fprintf(stderr,
+                         "[ensure-iter] per-layer n=%.0f mean=%.3f us max=%.1f us | <1us=%llu "
+                         "1-5=%llu 5-20=%llu 20-100=%llu >100us=%llu\n",
+                         static_cast<double>(sn) / d,
+                         sn == 0 ? 0.0 : s_sum / static_cast<double>(sn), s_max,
+                         (unsigned long long)sb[0], (unsigned long long)sb[1],
+                         (unsigned long long)sb[2], (unsigned long long)sb[3],
+                         (unsigned long long)sb[4]);
+            std::fflush(stderr);
+            for (int k = 0; k < 12; ++k) { s[k] = 0.0; }
+            s_total = 0.0; sn = 0; s_sum = 0.0; s_max = 0.0;
+            sb[0] = sb[1] = sb[2] = sb[3] = sb[4] = 0;
+        }
+    } probe;
     // The model's routing width, for the prefetch port: the fused path never enters ensure_split(),
     // so it has to record it here or the port would price the region at zero width.
     if (top_k > 0) { top_k_ = top_k; }
@@ -5281,6 +5436,7 @@ bool ExpertStream::ensure(const void* device_ids, std::int32_t top_k, std::int32
                                                              stage_begin).count();
         route_ids = static_cast<const std::int32_t*>(route_staging_->data());
     }
+    probe.mark(1);
     const auto layout_begin = std::chrono::steady_clock::now();
 
     // Port (sm_89): every routed expert must be resident before the consumer runs, so the
@@ -5291,6 +5447,7 @@ bool ExpertStream::ensure(const void* device_ids, std::int32_t top_k, std::int32
             throw std::out_of_range("expert stream received a route outside its bank");
         }
     }
+    probe.mark(2);
     // Q30/P6: how much of this layer the prediction region actually served. A placement is work; this
     // is the only number that says whether the region is worth its slots. The denominator is the same
     // population as the numerator (S3-4: it used to be the warm tier's ask count, so the printed rate
@@ -5331,7 +5488,9 @@ bool ExpertStream::ensure(const void* device_ids, std::int32_t top_k, std::int32
         // has no slot at all, or it has one whose image has not landed yet - because they call for
         // different fixes (placement policy vs upload pacing). Counted here, printed by [st].
         std::uint32_t absent = 0, unready = 0;
+        probe.ti = std::chrono::steady_clock::now();
         for (std::size_t i = 0; i < values; ++i) {
+            probe.iter();
             const auto expert = static_cast<std::size_t>(route_ids[i]);
             if (expert >= keys_.size() || !cache_->expert_slot(bank_, expert)) {
                 ++absent;
@@ -5343,10 +5502,12 @@ bool ExpertStream::ensure(const void* device_ids, std::int32_t top_k, std::int32
                 covered = false;
             }
         }
+        probe.iter();
         probe_absent  = absent;
         probe_unready = unready;
         if (last_covered_) { ++predict_trials_; if (covered) { ++predict_hits_; } }
         last_covered_ = covered;
+        probe.mark(3);
         if (covered) {
             ++gh1_static_calls_;
             ++gh1_no_miss_calls_;
@@ -5812,6 +5973,7 @@ bool ExpertStream::ensure(const void* device_ids, std::int32_t top_k, std::int32
                 frozen_wanted_ = wanted;
             }
         }
+        probe.mark(4);
         // port (sm_89): Q11/Q12 - the freeze rule as a measurement, not as a switch.
         //
         // The old rule read "no_miss >= 99%" for the whole run, which is a percentage nobody could
@@ -6041,6 +6203,7 @@ bool ExpertStream::ensure(const void* device_ids, std::int32_t top_k, std::int32
                 }
             }
         }
+        probe.mark(5);
         // port (sm_26): a prefill routes (nearly) every expert of a layer, so letting it choose the
         // resident set evicts exactly the hot set decode needs. llama.cpp's MoE cache draws the same
         // line for the same reason - large batches only read the cache, never fill it. Above the
@@ -6329,6 +6492,7 @@ bool ExpertStream::ensure(const void* device_ids, std::int32_t top_k, std::int32
             std::fprintf(stderr, "[freeze] bank=%u resident done moved=%d\n", bank_, int(set_moved));
             std::fflush(stderr);
         }
+        probe.mark(6);
         // A section's publish is needed when either the residency changed or a segment moved since the
         // last publication. The second half matters now that the prediction region is staged at the
         // end of the previous layer's ffn: that placement happens outside ensure(), so `set_moved`
@@ -6809,6 +6973,7 @@ bool ExpertStream::ensure(const void* device_ids, std::int32_t top_k, std::int32
             }
         }
     }
+    probe.mark(7);
     const auto layout_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - layout_begin).count();
     required_.clear();
@@ -6874,6 +7039,7 @@ bool ExpertStream::ensure(const void* device_ids, std::int32_t top_k, std::int32
             }
         }
     }
+    probe.mark(8);
     const auto upload_begin = std::chrono::steady_clock::now();
     cache_->prepare(required_, stream);
     if (freeze_trace()) {
@@ -6935,6 +7101,7 @@ bool ExpertStream::ensure(const void* device_ids, std::int32_t top_k, std::int32
             seconds = 0.0;
         }
     }
+    probe.mark(9);
     // port (sm_89): the bank's window can move between layers, so the plane bases are
     // rebased onto the window that is resident now. A fixed base would address window 0.
     rebase_window();

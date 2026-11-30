@@ -8211,3 +8211,40 @@ prefill 862.1 tok/s，4050 token，chunk 4096；host 31.035 ms/层（132 是 31.
 既有聚合印证同一结论：`[ffn] 59.4 ms/layer columns=4050 (route 23.7 | ensure 34.7 | mask 0.1 | device 0.0 | cpu 0.0 | shared 0.9)`。所以 58.1 − 24.6(同步) ≈ 33.5，就是 ensure 的 34.7~37.7，剩 2 ms 为尾差。
 
 **修法**：把每层 ensure 的放置/表构建整体交给已有骨架的准备者线程，step 线程只消费已发布好的表（第 119/124 条 `stage_depth`/`fill_barrier`/`Prefetcher`，`UPLOAD_PREPARE=0` 无影响即证明它还没接管）。预期 host 31 → <5、墙 57.9 → ~30 ms/层 ≈ 1350 tok/s。
+
+### 2026-12-01 134. 62 µs/专家不是放置也不是表发布：405 条 609 KiB 的 pageable 拷贝，`wait_for_progress` 26.3 ms/layer，主机簿记只有 5.0
+
+**结论**：`ensure()` 的 30–33 ms/layer 里 **26–27 ms 是一次拷贝等待**，不是放置决策、不是表发布。本 artifact 走 gate/up/down 三 run（`ensure()` 第一句就是 `if (split_banks_) { return ensure_split(...); }`，融合体一行都不执行），每层 `required_` = **405 条**（135 distinct × 3 run），每条 623,616 B，合计 **252,564,480 B（241 MiB）**；`cache_->prepare` 只要 **0.018 ms**，`cache_->wait_for_progress` 要 **26.316 ms** ⇒ 9.6 GB/s，正好是第 130 条实测的 pageable 源 9.26 GB/s。`src_ram=0.0 MB / src_ssd=11,662.7 MB / ondemand=21,432` 说明 pinned 层是空的（`NINFER_SKIP_HOST_FILL=1` 从不填它），每层 241 MiB 全部从 artifact 现读。
+
+**证据**（只读探针：`expert_stream.cpp` 的 `ensure()` 与 `ensure_split()` 各放一个 RAII 守卫 + 逐阶段时钟 + residency 循环逐次直方图，**纯插入、不动任何花括号**，`NINFER_ENSURE_SPLIT=1`；配置同 132/133，`NINFER_SPLIT_TIMING=1`）：
+
+```
+prefill 928.8 tok/s，4050 token，chunk 4096；墙 2832.6 ms = 59.0 ms/layer；host 32.343 ms/layer
+[spl] total=32.058 ms/layer | head=0.015 note=0.007 overlap=0.000 dump=0.003 resid=0.778
+      flags=0.000 set=0.772 fill=0.003 install=0.300 required=2.448 upload=0.001 tail=0.693
+      | req-keys=0.004 upload-turn=27.034
+[spl-iter] resid per-layer n=40501 mean=0.019 us max=3.8 us | <1us=324003 1-5=5 5-20=0 20-100=0 >100us=0
+[split] upload per-layer prepare=0.018ms wait=26.316ms rebase=0.001ms front=26.340ms
+      keys=405 uploaded=405 bytes=252564480 src_ram=0.0MB src_ssd=11662.7MB ondemand=21432 ahead=0
+```
+
+| 阶段 | ms/layer | 说明 |
+|---|---|---|
+| head/note/overlap/dump | 0.03 | 校验 + note_routes + 预测重叠（`predicted_` 为空，0.000） |
+| resid | 0.78 | 40,501 条 × 3 run 的 `expert_slot`+`offset` |
+| flags/set | 0.72–0.83 | distinct 排序 + routes 入选 + `inside_gate` |
+| install | 0.24–0.30 | `set_resident_experts` + `publish_split_run`（表发布） |
+| required | 2.34–2.45 | 121,500 键 push_back + sort + unique |
+| req-keys | 0.004 | 121,500 次 `offset()` 统计上传字节 |
+| **upload-turn** | **21.6–27.0** | prepare 0.018 + **wait 26.3** |
+| tail | 0.69–0.89 | rebase/last_cost/gh1/lookup |
+
+三条结论：
+
+1. **遍历路由的循环没有重量**：residency 循环 40,501 条全在 <1 µs（mean 0.019–0.021 µs，8 层合计 324,003/324,008 条 <1 µs，>20 µs 的 0–4 条）。第 133 条"62 µs/专家是放置决策 + 表发布"不成立：表发布 0.30 ms、set 0.77 ms、resid 0.78 ms，**合计 5.02 ms 主机 CPU**，摊到 40,500 条是 **0.12 µs/条**。
+2. **量纲闭合**：5.02（主机）+ 26.3（等待）= 32.0 = `[spl] total`；而 `[partition] gpu_wait=44.8%` 正是 26.5 ms/layer ⇒ 第 133 条"host 31.1 ms 是 ensure 自身"里 **26.5 ms 是 `cudaEventSynchronize`**，不是主机活。
+3. **62–71 µs/专家 = 623,616 B ÷ 9.3 GB/s = 67 µs**：这是每条 entry 自己在链路上的时间（26.3 ms ÷ 405 条 = 65 µs/条，135 distinct ⇒ 195 µs/专家），均匀分摊在每一条上，谁也躲不掉 —— 它是 (a) 型的"均匀"，但重量在**拷贝**，不在循环体。
+
+**修法**（都不是循环改写）：① 让字节从 pinned 层出发（第 130 条 21.88 GB/s）⇒ 同样 241 MiB = 11.5 ms，ensure 30.2 → 16.6，墙 59.0 → 44.2 ms/layer ≈ **1,240 tok/s**；`src_ram=0.0 MB` 就是这一步还没做的直接证据。② 把这 405 条拷贝挪出"上一层内核 + 本层拷贝"的同一条流（现在 wait 覆盖两者：内核 19.6 + 拷贝 ≈ 26–27）⇒ 墙 ≈ 19.6 + 5.0 + 尾 ≈ 26–28 ms/layer ≈ **1,950–2,100 tok/s**。③ 顺带把 `required_` 从"每层 121,500 键现拼 + sort"改成按 `distinct`（135）× run 现成有序拼接，2.45 → ~0.05 ms，主机 5.02 → 2.6。
+
+**保留**：两个探针（`ensure()` 与 `ensure_split()`）默认关，只在 `NINFER_ENSURE_SPLIT=1` 时打印，没动任何调用顺序/返回值；融合体的探针在 gate/up/down artifact 上永远只报"整段 = fetch"，正好证伪了"ensure 的活在这个函数体里"。
