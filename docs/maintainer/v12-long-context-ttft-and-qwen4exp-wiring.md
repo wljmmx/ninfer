@@ -7934,3 +7934,57 @@ BUDGET_EXPERT_MB=15000 EXPERT_HOST_MODE=pageable ROW_BLOCK=64 GAP_SPLIT=1
 - 编译：`.temp\i124\build124.ps1 -Target ninfer`（增量 23 s），PPL 另链 `-Target ninfer-perplexity`。
 - 跑法：`run124.ps1 -Tag <t> -ArgsFile .\p3052.args -ExtraEnv "NINFER_SPLIT_TIMING=1[;NINFER_UPLOAD_AHEAD=12]"`（`s452.args`、`gate24.args`），PPL 用 `ppl124.ps1`。
 - 关键日志：`p0_{1,2,3}` / `p12_{1,2,3}`（3039 交错 A/B）、`s0_{1,2}` / `s12_{1,2}`（497）、`gate_off` / `gate_on`、`pplA_off{,2..5}` / `pplA_on{,2}` / `pplB_*`、`base_t`（分解取证）、`probe_b256t4`（不合法组合）。
+
+### 2026-11-30 125. Strata 的冷 4K 在**大缓存、无预热**下是 **1.76 s（2 308 tok/s）**：那 11.26 s 既不是预热也不是「Strata 就慢」，是 **8.86 GiB 的小缓存（5463 专家）**；同题同机我们 **5.1 s（798 tok/s）**，内核反而更便宜（1 065 ms 对 1 609 ms，0.66×），差的全在**主机整备（ffn.ensure 2.1 s）+ 路由回读（ffn.route 0.92 s）**上，GPU 占空 21%
+
+**A. 结论（先给答案）**
+
+1. **11.26 s 的成分拆开了，两项都不是它**：上一次那 10 773 ms 的 GEMM 库预热在**启动段**（`ready` 之前打印），本来就不在请求墙里；请求墙 11 s 的来源是**专家缓存只有 5463 槽 / 8.86 GiB**（24 576 槽里 43.6% 以外的 19 113 个专家每层走 PCIe 流）。本条把 `STRATA_PREFILL_WARM=0`（预热整段不进任何路径）与 `--expert-cache 14000`（引擎按显存收到 10 414 槽 / 16.88 GiB，剩 280 MiB）一起设好，同一提示词（4 068 token、0 复用）**read in 1 762 ms = 2 308 tok/s**，curl 墙 **1.804 s**。**预热占这段墙的 0 ms**。
+2. **缓存「塞满」会把 Strata 打到 2 倍慢，且与预热无关**：同配置不带 `--vram-reserve-mib` 的一臂吃到 **10 712 槽 / 17.38 GiB、0 MiB 显存余量**（它自己也警告 `requests may stall`），同 4 070 token 读 **3 654 ms**，多出来的 1.9 s 落在 `hc write` **1 091 ms**（正常值 74 ms）—— 那是 WDDM 分页，不是算力。所以「显式大缓存」要留余量，`--vram-reserve-mib 1212` 是 Strata 日志自己给的建议值。
+3. **我们 4 056 token 用 5.1 s（797.8 tok/s），比 Strata 慢 2.9×，但内核时间比它少**：nsys 全量 **6 158 次 launch / 1 065.1 ms**，Strata 同题 GPU 时间轴 **1 609 ms**（0.66×）。按模块我们便宜的项：gdn 0.20×、combine 0.20×、hc 0.70×、qsa 0.84×；贵的是 **专家 gate/up 1.36×（261 对 250，且 Strata 的 250 已经把 down 融在里面）** 与 **量化 86 ms 对 dequant 3 ms（29×）**。
+4. **差的 4.0 s 全在主机侧**：`post.ffn` **73.25 ms/层（3 516 ms）** 里 `ffn.ensure` **43.91 ms/层（2 108 ms，其中每层 layout 2 025 ms 级）+ `ffn.route` 19.14 ms/层（919 ms）+ CPU 半 4.98 ms/层**；非 MoE 段合计只有 ~0.6 s。**GPU 占空 1 065/5 100 = 21%**，Strata 是 1 609/1 762 = 91%。也就是说：内核一侧我们已经不落后，落后的是「每层把 460 MB 重新 layout 进池 + 同步等路由 ids 下行」这两段主机墙。
+5. **`wait copy` 这一项我们贵 2.9-5.2×**：Strata 暴露等待只有 409 ms（25.4%，它把拷贝盖在内核下面），我们的上传等待（`[split] upload` 24.6 / 4.9 ms per call）加上 layout 合计 2.1 s 量级。这与第 116/117/124 条的结论一致：**字节腿是 pinned 拷贝 + DMA 抢同一条 DRAM 带宽**，不是队列深度。
+
+**B. 证据（同机 RTX 4090 / sm_89 / Win11；Strata 0.1.70 原生包 `iq3_xxs`，我们 `qwen4exp-iq3_xxs-v6` / HEAD df1fa1e20）**
+
+冷 4K 单请求（Strata：`strata125b.json`，`--spec 2 --lookup-max-t 0`，chunk auto=32768，借 6 765 槽 / 10.95 GiB；提示词 400 次重复段落 + 唯一 salt，`max_tokens=1`，`cache_n=0`）：
+
+| 量 | Strata（本条冷跑） | 我们 |
+|---|---|---|
+| prompt token | 4 068（引擎计时 4 063） | 4 056 |
+| 墙 | **1.804 s**（引擎 `read in 1 762 ms`） | **5.1 s** |
+| tok/s | **2 308.2** | **797.8** |
+| GPU 时间轴 | **1 609 ms**（wall 1 610，host staging 31） | 内核 1 065.1 ms / 6 158 launch（占空 21%） |
+| 预热 | **0**（`STRATA_PREFILL_WARM=0`，无 `warmed the BF16…` 行；上一次是启动段 10 773 ms） | 无 GEMM 库预热 |
+
+模块表（ms，整段 4K 一次读；我们是 nsys `cuda_gpu_kern_sum` 按家族，Strata 是它自己的 `STRATA_PREFILL_TIMING` 段）：
+
+| 模块 | Strata ms | 我们 ms | 比（我们/它） |
+|---|---|---|---|
+| attention / qsa（attn+proj+select+indexer） | 201（112+76+11+2） | **169**（`sparse_gqa` 158.4 + prepare/indexer 10.8） | **0.84** |
+| 专家 gate/up（Strata 融合含 down） | 250 | **261** gate/up + 80 down | **1.36** |
+| 专家 down reduce（combine 项） | （在 250 内） | 22.4 | — |
+| hc（write/read down+silu/up/inject） | 209 | **147** | **0.70** |
+| gdn（投影+recurrence+conv+out） | 361 | **72** | **0.20** |
+| combine（MoE 加权合并） | 109 | 22.4 | **0.20** |
+| 拷贝 / 等待 | **409**（wait copy） | 上传等待 **1 178**（`[split]` 两次打印覆盖 80 次调用）+ layout **2 025**（`ffn.ensure` 2 108） | **2.9-5.2×** |
+| 量化 / 反量化 | 3（dequant） | **86.2**（requant 79.1 + quantize_h_i8 7.1） | **29×** |
+| 稠密线性（gdn/qsa/hc 投影） | （分散在上面各项） | 187.8 | — |
+| routing（router+select+scan） | 39 | 25.4 | 0.65 |
+| **内核合计** | **1 609** | **1 065** | **0.66** |
+
+我们侧的墙（`[gap]`，48 层合计 / ms per layer）：`post.ffn` 3 516 / **73.25**、`ffn.ensure` 2 108 / **43.91**、`ffn.route` 919 / **19.14**、`ffn.cpu` 239 / 4.98、`mixer.attn` 62 / 1.29、`mixer.combine` 34 / 0.70、`mixer.ple` 32 / 0.66、`post.combine` 29 / 0.60、`chunk.ple_open` 2（热页缓存）。`[split] upload` per call `prepare=0.03/0.01 ms wait=24.589/4.876 ms front=36.9/6.0 ms keys=369/45 src_ram=12.2/15.1 GB **src_ssd=0.0 MB ondemand=0**`。
+
+**C. 复现（全部 `Start-Process + WaitForExit(ms)`，超时 `taskkill /T /F`；本条无一次触发）**
+
+- Strata：`.temp\i125\run_strata125.ps1`（`strata125.json`：`args` 的 `--expert-cache` 改 14000，`env` 加 `STRATA_PREFILL_WARM=0 / STRATA_PREFILL_TIMING=1 / STRATA_COLD_TRACE=1`，日志 `strata125.log`、端口 8093）；带余量的一臂 `run_strata125b.ps1`（`strata125b.json` = `--vram-reserve-mib 1212`、端口 8094）。两臂均只发**一个**冷请求（唯一 salt，`max_tokens=1`），响应 `resp.json` / `resp_b.json`。
+- 我们：`.temp\i125\run_ours.ps1 -Tag ours4050b -ExtraEnv "NINFER_SPLIT_TIMING=1;NINFER_GAP_SPLIT=1"`（WINDOW=1 / pageable / 无 ARENA_MB / BUDGET 15000 / ROW_BLOCK 64 / chunk 4096 / `--max-new 1 --greedy --kv-dtype fp8 --max-context 8192`）；内核 `run_ours_nsys.ps1` + `nsys stats --report cuda_gpu_kern_sum`（`prof4050c.*`，`--trace=cuda,nvtx`；Windows 版 nsys 没有 `osrt`）。
+- 提示词：`.temp\i125\prompt4k.txt`（「Locality is a bet; the rest is bandwidth. 」× 364 = 15 287 字符 → 我们 4 056 token、Strata 4 068 token，两引擎同一份文本）。
+- 二进制说明：`ninfer.exe` 21:29 构建，工作树里另有一处**未提交**的 `NINFER_PARTITION` 观测探针（`text.cpp`，缺省关闭，不改变调用与数值）；本条不含它，提交只动 `docs/`。
+
+**D. 仍开放**
+
+1. **要追平 1.76 s 需要先把 2.1 s 的 `ffn.ensure` 移出去**：`layout` 每层 460-471 MB，pinned 拷贝 + DMA 已实测 13.9-25 GB/s（第 116/124 条），单靠加深环到不了；要么让主机层直接可寻址（省掉每层重排），要么把整段提示词的专家序列一次建好交给独立 issue 线程（Strata 的 `prefill.cpp:4831-4915` 结构，第 118 条试过那套窗口机制在本机崩）。
+2. **`ffn.route` 19.14 ms/层**是层内唯一 sync + ids 下行（第 123 条已证明 15 ms 在「等 GPU 跑到路由器」），跨层预排不可行（`predict_next == nullptr`）。
+3. **量化 86 ms 是纯多余项**：Strata 直接读编码，我们每次线性调用重建 int8 影子；它现在是 8% 的内核时间，等主机侧修完会变成第一大内核项。
+4. **Strata 侧的一个陷阱记下来**：`--expert-cache` 显式给大值会把卡塞到 0 MiB，`hc write` 从 74 ms 涨到 1 091 ms（+1.9 s 墙），**比 8.86 GiB 小缓存还慢一倍**；以后比 Strata 必须带 `--vram-reserve-mib`，否则量的是 WDDM 分页。
