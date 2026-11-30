@@ -218,6 +218,28 @@ std::size_t upload_turns_from_env() {
     return static_cast<std::size_t>(parsed);
 }
 
+// Ledger 124: NINFER_UPLOAD_AHEAD, how many turns the fill is allowed to run AHEAD of the turn being
+// DMA'd. Ledger 119 made the bytes leg a thread, but that thread still only ever held one turn beyond
+// the submit (`stage_depth = upload_turns`, i.e. two turns deep by default), so the memcpy of turn k+1
+// started only after the DMA of turn k had been issued and the submit half still blocked on the block
+// promises of the turn it was about to submit: 40.6-42.0 ms a layer at 3039 columns, of which the
+// pinned-slab copy is 460 MB / 23 GB/s = 20 ms and the DMA another 460 MB / 22 GB/s = 21 ms, so the
+// sum - not the max - was being paid. `ahead` slabs are added to the ring so the pick may name turns
+// past the head; the preparer fills them (bytes only: the pick, which names slots, stays on the step
+// thread - that is the invariant item 118 broke), and the submit half then finds the blocks it
+// consumes already attested. 0 keeps ledger 119's shape exactly, so the A/B is one binary.
+//
+// Clamped to [0, 24]: one slab per turn of pinned RAM (40 MiB at the shipped batch of 64), and the
+// pending-turn mask below is 32 bits wide, so 24 + 8 is still one word.
+std::size_t upload_ahead_from_env() {
+    const char* value = std::getenv("NINFER_UPLOAD_AHEAD");
+    if (value == nullptr || *value == '\0') { return 0; }
+    const long parsed = std::strtol(value, nullptr, 10);
+    if (parsed < 0) { return 0; }
+    if (parsed > 24) { return 24; }
+    return static_cast<std::size_t>(parsed);
+}
+
 // ledger 104: how many experts one upload turn carries. It used to be a compile-time 16, which cut a
 // prefill layer's 521 experts into 34 host round trips (`[wait] rounds=34.0`): each round pays a pick,
 // a CopyPool dispatch, a submission and an event record for ~8 MiB, so a turn is mostly fixed cost.
@@ -398,6 +420,9 @@ struct ExpertCache::Impl {
     std::size_t staging_slab_bytes = 0;
     std::size_t staging_turn       = 0;
     std::size_t upload_turns       = 2;
+    // Ledger 124: turns of fill-ahead the ring was widened by (NINFER_UPLOAD_AHEAD), recorded so the
+    // start-up line and the watchdog can say which shape a measurement ran in.
+    std::size_t upload_ahead       = 0;
     // ledger 104: experts per turn, from NINFER_UPLOAD_BATCH. Set before the staging slab is sized.
     std::size_t upload_batch = kUploadBatch;
     // ledger 104: what each slab is doing, for the watchdog's ring print. `stage` is the slab's life
@@ -411,8 +436,9 @@ struct ExpertCache::Impl {
     std::vector<SlabTrace> slab_trace;
     // One bit per turn whose copies may still be reading pinned staging or arena slots. Cleared only
     // when that turn's event queries complete, which is what keeps the arena's in-flight marks honest
-    // now that the host no longer waits for the copies at the end of a layer (ledger 104).
-    std::uint8_t turn_pending_bits = 0;
+    // now that the host no longer waits for the copies at the end of a layer (ledger 104). Ledger 124
+    // widened this from 8 bits to 32 so the fill-ahead ring can hold more turns than the mask did.
+    std::uint32_t turn_pending_bits = 0;
     long watchdog_ms               = 60000;
     // Layers the arena's marks have stayed set because a turn had not landed yet. Printed instead of
     // the old `tail=` so the panel says whether the deferral is steady state or a stall.
@@ -710,6 +736,11 @@ std::vector<std::uint64_t> bank_generation;
         upload_turns = upload_turns_from_env();
         upload_batch = upload_batch_from_env();
         watchdog_ms  = upload_watchdog_ms_from_env();
+        // Ledger 124: the fill-ahead ring. `ahead` extra slabs so the pick may name turns past the
+        // one being submitted; the preparer thread fills them while the DMA drains (see
+        // upload_ahead_from_env). 0 is ledger 119's shape.
+        upload_ahead = upload_ahead_from_env();
+        upload_turns += upload_ahead;
         // One packed slab per turn that may be in flight (NINFER_UPLOAD_TURNS), each holding
         // `upload_batch` aligned entries, so a turn's reservations cannot cross into another slab
         // (see staging_slab_bytes). ledger 104: both numbers are read before this allocation, which
@@ -2021,9 +2052,10 @@ std::vector<std::uint64_t> bank_generation;
             const std::size_t slab_mib =
                 staging_slab_bytes * upload_turns / (1024U * 1024U);
             std::fprintf(stderr,
-                         "[copy] upload stream on, turns=%zu (NINFER_UPLOAD_TURNS) staging=%zuMiB "
+                         "[copy] upload stream on, turns=%zu (NINFER_UPLOAD_TURNS) ahead=%zu "
+                         "(NINFER_UPLOAD_AHEAD) staging=%zuMiB "
                          "pinned, consumer ordered per turn by event\n",
-                         upload_turns, slab_mib);
+                         upload_turns, upload_ahead, slab_mib);
             std::fflush(stderr);
         }
         return copy_stream;
@@ -2113,7 +2145,7 @@ std::vector<std::uint64_t> bank_generation;
         }
         std::fprintf(stderr,
                      "[upload-watchdog] %s on slab %zu waited %.1f ms; turns=%zu batch=%zu "
-                     "turn=%llu collecting=%u submitted=%u pending_mask=0x%02x\n",
+                     "turn=%llu collecting=%u submitted=%u pending_mask=0x%08x\n",
                      what, slab, waited_ms, upload_turns, upload_batch,
                      static_cast<unsigned long long>(staging_turn), collecting, submitted,
                      static_cast<unsigned>(turn_pending_bits));
@@ -3323,8 +3355,8 @@ std::uint32_t ExpertCache::submit_upload_turn(cudaStream_t stream) {
             impl_->last_turn_event_armed = true;
             // ledger 104: the arena's in-flight marks may only be cleared once this event lands; the
             // bit is what wait_for_progress() queries instead of blocking on the event.
-            impl_->turn_pending_bits = static_cast<std::uint8_t>(impl_->turn_pending_bits |
-                                                                 (1u << slab));
+            impl_->turn_pending_bits = static_cast<std::uint32_t>(impl_->turn_pending_bits |
+                                                                  (1u << slab));
         }
     }
     ++impl_->staging_turn;
@@ -3434,7 +3466,7 @@ void ExpertCache::wait_for_progress(cudaStream_t stream) {
     // that is being refilled (expert_stream.cpp:6836-6846 records the same hazard for the read-ahead
     // that was withdrawn for it). That is now a QUERY, not a wait: a turn whose event has not landed
     // keeps its in-flight marks for another layer, which only makes the tier more conservative.
-    std::uint8_t pending = 0;
+    std::uint32_t pending = 0;
     // A/B switch: NINFER_UPLOAD_TAIL_WAIT=1 restores the host tail wait this step removes, and settles
     // the arena right after it. The same binary then measures "the host follows the copies" against
     // "the consumer stream follows them", which is the one claim the ledger's table has to rest on.
@@ -3455,7 +3487,7 @@ void ExpertCache::wait_for_progress(cudaStream_t stream) {
                 impl_->slab_trace[i].stage = "landed";
                 continue;
             }
-            pending = static_cast<std::uint8_t>(pending | (1u << i));
+            pending = static_cast<std::uint32_t>(pending | (1u << i));
         }
         // Bounded deferral: the arena's marks are cleared wholesale, so they can only be released at a
         // layer boundary where nothing is outstanding. In a workload whose arena is churning that
