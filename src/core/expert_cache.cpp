@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -302,6 +303,10 @@ struct ExpertCache::Impl {
         std::uint64_t offset  = kAbsent;
         std::uint64_t last_use = 0;
         bool ready             = false;
+        // Ledger 119: picked by the uploader, bytes not yet attested by a submitted DMA. The picker
+        // skips it (`ready || queued`), and the submit half turns it into `ready` once the copies are
+        // on the copy stream. Without it a pick that runs ahead would pick the same key twice.
+        bool queued            = false;
     };
 
     ExpertCacheConfig config;
@@ -332,6 +337,11 @@ struct ExpertCache::Impl {
     // dozen layers back and therefore certainly finished, so the wait costs nothing and the copies
     // stay asynchronous.
     static constexpr std::size_t kStagingRing = 32;
+    // Ledger 119: the SSD quarter of the preparer. Item 113 measured the tier fill at 10.8-11.8 GB/s
+    // with four lanes of depth-32 overlapped reads; the preparer reads through the same two numbers,
+    // into the slab the DMA leaves from.
+    static constexpr unsigned kStageLanes     = 4;
+    static constexpr unsigned kStageReadDepth = 32;
     // port (sm_89): one layer's uploads are independent copies - distinct slots, distinct sources,
     // one direction - so the batch API can submit them as one. A submission costs ~10 us on this
     // driver whatever its size, and a split layer makes up to a dozen of them; the batch form also
@@ -503,6 +513,113 @@ std::vector<std::uint64_t> bank_generation;
     std::vector<void*> upload_destinations;
     std::vector<const void*> upload_sources;
     std::vector<std::size_t> upload_sizes;
+    // Ledger 119: the staging preparer. Item 118 measured both halves of the upload leg on ONE thread
+    // - the host memcpy into the pinned slab (~35 GB/s, `one`+`run` of the [upload] line) and the DMA
+    // out of the slab (~13 GB/s, the wait) - and both inside the GPU-idle window, so a layer paid
+    // their sum: 467.7 MB / (1/35 + 1/13) = 10.1 GB/s. The preparer thread takes the memcpy half, so
+    // the two run side by side and the leg is bounded by the DMA.
+    //
+    // WHAT IT MAY TOUCH: bytes. Its whole job is to land a turn's images in that turn's pinned slab
+    // (from the RAM tier, from the artifact mapping, or - when the RAM tier cannot hold the set -
+    // from the SSD through the reader's deep queue). It never names a slot: the pick, the seat tables
+    // (`set_resident_experts` / `place_window`, expert_cache.cpp:1181-1274), `begin_step` (:1267) and
+    // `window_frozen` (:1136) all stay on the step thread, which is the invariant item 118 broke by
+    // warming seats from a second thread.
+    //
+    // WHAT IT MAY WAIT ON: nothing that is also waiting on it. The only cross-thread wait is the
+    // promise below (mutex + condition variable on `done`), and the slab-reuse wait stays on the step
+    // thread where the events are recorded, one turn before the clip that would need it.
+    //
+    // READINESS IS PER BLOCK (item 119's ordering rule). A block is one contiguous range of a turn's
+    // staging slab that the turn's copy list reads, and it is written by exactly one mechanism: one
+    // CopyPool job list, or one artifact read. Each carries its own promise, so the submit half can
+    // name precisely the bytes its DMA consumes. A single flag per turn (let alone per layer or per
+    // step) is what let a half-filled block be DMA'd; a single flag per layer is what produced
+    // item 118's layer-10 invalid route id.
+    struct StageBlock {
+        std::mutex mutex;
+        std::condition_variable done_cv;
+        bool done    = false; // the bytes are in the slab
+        bool failed  = false;
+        std::string failure;
+
+        void complete() {
+            {
+                std::lock_guard<std::mutex> guard(mutex);
+                done = true;
+            }
+            done_cv.notify_all();
+        }
+        void fail(std::string what) {
+            {
+                std::lock_guard<std::mutex> guard(mutex);
+                done    = true;
+                failed  = true;
+                failure = std::move(what);
+            }
+            done_cv.notify_all();
+        }
+        [[nodiscard]] bool is_done() {
+            std::lock_guard<std::mutex> guard(mutex);
+            return done;
+        }
+        // The one cross-thread wait of this design: a promise for the bytes a DMA consumes. It is not
+        // a device sync and it names no stream. Throws when the block could not be filled, so a turn
+        // is never submitted with a hole in it.
+        void wait() {
+            std::unique_lock<std::mutex> lock(mutex);
+            done_cv.wait(lock, [&] { return done; });
+            if (failed) { throw std::runtime_error(failure); }
+        }
+    };
+    struct StageRead {
+        const ExpertFileEntry* entry = nullptr;
+        std::byte* destination       = nullptr;
+        std::size_t bytes             = 0;
+    };
+    struct StageTurn {
+        std::size_t turn     = 0;
+        std::size_t slab     = 0;
+        std::size_t slab_base = 0;
+        std::vector<CopyJob> copies;                        // RAM/artifact -> pinned slab (CopyPool)
+        std::vector<std::shared_ptr<StageBlock>> copy_blocks; // one per copy job, same order
+        std::vector<StageRead> reads;                       // SSD -> pinned slab (deep queue)
+        std::vector<std::shared_ptr<StageBlock>> read_blocks; // one per read, same order
+        std::vector<std::size_t> slots;                     // slab offsets this turn wrote
+        // Carried to the submit half, which runs in a later progress() call.
+        std::vector<UploadOp> ops;
+        // Ledger 119: the experts this turn completes. Their `ready` flag is published by the submit
+        // half, after the DMA has been issued on the copy stream and the consumer stream told to wait
+        // for it - never at pick time, which is up to `stage_depth-1` turns earlier.
+        std::vector<ExpertCacheKey> publish;
+        std::size_t picked = 0;
+        std::uint64_t bytes = 0;
+        // Turn-level "the preparer attempted every block": the ahead decision reads this; the
+        // ordering rule reads the blocks themselves.
+        std::mutex mutex;
+        std::condition_variable done_cv;
+        bool done = false;
+        std::string failure;
+    };
+    std::deque<std::shared_ptr<StageTurn>> stage_queue;    // handed to the preparer, FIFO
+    // Picked but not yet submitted, in pick order. A turn is removed by the submit that issued its
+    // copy list; the depth is bounded by `stage_depth - 1` so the slab a pick is about to write was
+    // already submitted `upload_turns` turns ago (see pick_upload_turn).
+    std::deque<std::shared_ptr<StageTurn>> stage_inflight;
+    std::thread stage_thread;
+    std::mutex stage_mutex;
+    std::condition_variable stage_cv;
+    bool stage_stop    = false;
+    bool stage_enabled = false;
+    std::size_t stage_depth = 2;
+    std::uint64_t pick_turn_no = 0;
+    // Evidence: the leg the preparer took off the layer thread, and the SSD quarter of it.
+    std::uint64_t stat_stage_turns      = 0;
+    std::uint64_t stat_stage_copy_bytes = 0;
+    double stat_stage_copy_seconds      = 0.0;
+    std::uint64_t stat_stage_ssd_bytes  = 0;
+    double stat_stage_ssd_seconds       = 0.0;
+    double stat_stage_wait_seconds      = 0.0;
     // port (sm_89): the pool is a VMM reservation rather than one cudaMalloc, so whole segments can
     // be handed back to the driver while the pool is alive. Every expert offset indexes into this
     // reservation, so shrinking the pool never moves a published entry.
@@ -576,7 +693,10 @@ std::vector<std::uint64_t> bank_generation;
     std::vector<std::vector<std::uint32_t>> ring_slots;
     int ordinal = 0;
 
-    ~Impl() { stop_watchdog(); }
+    ~Impl() {
+        stop_stager();
+        stop_watchdog();
+    }
 
     Impl(std::span<const ExpertBankSpec> specs, const ExpertCacheRequirements& req,
          const DeviceContext& device, std::span<const ExpertBankPair> bank_views,
@@ -605,6 +725,17 @@ std::vector<std::uint64_t> bank_generation;
         slab_trace.assign(upload_turns, SlabTrace{});
         turn_event.assign(upload_turns, nullptr);
         turn_event_armed.assign(upload_turns, 0);
+        // Ledger 119: the preparer needs its own slab to fill while the previous turn's DMA drains,
+        // which is exactly the ring depth NINFER_UPLOAD_TURNS already owns. `NINFER_UPLOAD_PREPARE=0`
+        // is the A/B rollback to the one-thread leg item 118 measured, without a rebuild.
+        {
+            static const bool enabled_by_env = [] {
+                const char* value = std::getenv("NINFER_UPLOAD_PREPARE");
+                return value == nullptr || std::strcmp(value, "0") != 0;
+            }();
+            stage_enabled = enabled_by_env && staging != nullptr && upload_turns >= 2;
+            stage_depth   = upload_turns;
+        }
         if (!bank_views.empty() && views.size() != banks.size()) {
             throw std::invalid_argument("expert cache views differ from their banks");
         }
@@ -1000,6 +1131,14 @@ std::vector<std::uint64_t> bank_generation;
                                                   static_cast<double>(sum_entry));
                 std::fflush(stderr);
             }
+        }
+        if (stage_enabled) {
+            start_stager();
+            std::fprintf(stderr,
+                         "[upload] staging preparer on: %zu turn(s) deep, %u lane(s) x depth %u for "
+                         "SSD reads (NINFER_UPLOAD_PREPARE=0 turns it off)\n",
+                         stage_depth, kStageLanes, kStageReadDepth);
+            std::fflush(stderr);
         }
     }
 
@@ -1997,7 +2136,12 @@ std::vector<std::uint64_t> bank_generation;
     void upload_one(ExpertCacheKey key, cudaStream_t stream, bool settle = true,
                     std::size_t staging_slot = 0, std::vector<UploadOp>* batch = nullptr,
                     const std::byte* cover_base = nullptr, std::uint64_t cover_lo = 0,
-                    std::uint64_t cover_end = 0, std::vector<CopyJob>* deferred = nullptr) {
+                    std::uint64_t cover_end = 0, std::vector<CopyJob>* deferred = nullptr,
+                    std::vector<std::shared_ptr<StageBlock>>* copy_blocks = nullptr,
+                    std::vector<StageRead>* reads = nullptr,
+                    std::vector<std::shared_ptr<StageBlock>>* read_blocks = nullptr,
+                    std::vector<std::size_t>* slots = nullptr,
+                    std::vector<ExpertCacheKey>* publish = nullptr) {
         const auto& bank = banks[key.bank];
         auto& entry = entries[index(key)];
         const auto slot = slot_of[key.bank][key.expert];
@@ -2023,6 +2167,29 @@ std::vector<std::uint64_t> bank_generation;
         auto* base = static_cast<std::byte*>(pool->data()) + entry.offset;
 
         const ExpertFileEntry* file = nullptr;
+        // Ledger 119: which staging slots this turn touched. It lives on the turn, not on the cache,
+        // because two turns can be picked before either is submitted - a shared list would have its
+        // second half cleared by the first turn's submit, and its slab event would never be armed.
+        const auto note_staged = [&] {
+            if (slots != nullptr) {
+                slots->push_back(staging_slot);
+            } else {
+                staging_used.push_back(staging_slot);
+            }
+        };
+        // Ledger 119: an expert is published by the submit half, after its DMA has been issued, not
+        // here - the pick runs up to `stage_depth-1` turns ahead of the submit, so a `ready` written
+        // at pick time names a slot whose bytes are still being staged or not yet even copied.
+        const auto publish_here = [&] {
+            if (publish != nullptr) {
+                publish->push_back(key);
+                entry.queued = true;
+            } else {
+                entry.ready    = true;
+                entry.last_use = ++epoch;
+                ++uploads;
+            }
+        };
         if (file_reader && key.bank < files.size() &&
             key.expert < files[key.bank].experts.size()) {
             const auto& candidate = files[key.bank].experts[key.expert];
@@ -2143,16 +2310,18 @@ std::vector<std::uint64_t> bank_generation;
                                 static_cast<std::byte*>(staging->data()) + staging_slot;
                             deferred->push_back({host_base, arena_image,
                                                  static_cast<std::size_t>(arena_bytes)});
-                            staging_used.push_back(staging_slot);
+                            // One copy job, one block: the pool attests it when it returns.
+                            if (copy_blocks != nullptr) {
+                                copy_blocks->push_back(std::make_shared<StageBlock>());
+                            }
+                            note_staged();
                             batch->push_back(
                                 {base, host_base, static_cast<std::size_t>(arena_bytes)});
                         } else {
                             batch->push_back(
                                 {base, arena_image, static_cast<std::size_t>(arena_bytes)});
                         }
-                        entry.ready    = true;
-                        entry.last_use = ++epoch;
-                        ++uploads;
+                        publish_here();
                         ++stat_arena;
                         // Ledger 110: the RAM leg. The source is the tier's own committed slot, so the
                         // SSD -> RAM -> VRAM order holds and no artifact read is on this path.
@@ -2178,6 +2347,34 @@ std::vector<std::uint64_t> bank_generation;
             // port (sm_89): the reader can name the slices, so each expert is read once from the
             // page cache into the pinned ring instead of through read_entry's chunk loop.
             std::vector<ExpertBlobSpan> direct;
+            // Ledger 119: the RAM tier could not answer for this expert, so its bytes have to come
+            // off the artifact. With the preparer owning the turn that read is NOT taken here: the
+            // destination the DMA will leave from (this turn's slab) is recorded, and the preparer
+            // reads it through the reader's deep queue - SSD -> slab, four lanes deep - off the layer
+            // thread. That is the forced-small-window arm's leg; with the shipped window it is empty.
+            if (reads != nullptr && cover_base == nullptr) {
+                if (!staging || file->image_bytes > max_entry_bytes ||
+                    staging_slot + max_entry_bytes > staging->size()) {
+                    throw std::runtime_error("expert file image exceeds the staging buffer");
+                }
+                auto* host_base = static_cast<std::byte*>(staging->data()) + staging_slot;
+                reads->push_back({file, host_base, static_cast<std::size_t>(file->image_bytes)});
+                // One read, one block: the preparer completes it when that entry's bytes land.
+                if (read_blocks != nullptr) {
+                    read_blocks->push_back(std::make_shared<StageBlock>());
+                }
+                turn_ssd_bytes += banks[key.bank].payload_bytes;
+                ++turn_ondemand;
+                ++turn_uploads;
+                ++stat_file_experts;
+                if (batch != nullptr) {
+                    ++stat_push;
+                    note_staged();
+                    batch->push_back({base, host_base, static_cast<std::size_t>(file->image_bytes)});
+                    publish_here();
+                    return;
+                }
+            }
             if (file_reader->spans(*file, direct) && !direct.empty()) {
                 ++stat_direct;
                 // Ledger 113: which upload took the artifact with a tier present, said per expert
@@ -2228,12 +2425,14 @@ std::vector<std::uint64_t> bank_generation;
                 if (deferred == nullptr) { dump_entry(key, *file, host_base); }
                 if (batch != nullptr) {
                     ++stat_push;
-                    staging_used.push_back(staging_slot);
+                    // One expert image over the slab: one block for the whole set of span jobs.
+                    if (copy_blocks != nullptr) {
+                        copy_blocks->push_back(std::make_shared<StageBlock>());
+                    }
+                    note_staged();
                     batch->push_back(
                         {base, host_base, static_cast<std::size_t>(file->image_bytes)});
-                    entry.ready    = true;
-                    entry.last_use = ++epoch;
-                    ++uploads;
+                    publish_here();
                     return;
                 }
                 const auto copied =
@@ -2268,9 +2467,7 @@ std::vector<std::uint64_t> bank_generation;
                                               cover_base + (chunk.file_offset - cover_lo),
                                               chunk.bytes});
                         }
-                        entry.ready    = true;
-                        entry.last_use = ++epoch;
-                        ++uploads;
+                        publish_here();
                         ++stat_coalesced;
                         // Ledger 110: the cover is one read of the artifact into pinned memory, made
                         // inside this turn - an on-demand artifact read by definition.
@@ -2322,11 +2519,12 @@ std::vector<std::uint64_t> bank_generation;
                 dump_entry(key, *file, host_base);
                 if (batch != nullptr) {
                     ++stat_push;
-                    staging_used.push_back(staging_slot);
+                    // Ledger 119: this path read the entry into the slab on this thread, so its block
+                    // is complete before the turn is even handed off - no promise is needed, and the
+                    // submit waits only on blocks that can still be outstanding.
+                    note_staged();
                     batch->push_back({base, host_base, static_cast<std::size_t>(file->image_bytes)});
-                    entry.ready    = true;
-                    entry.last_use = ++epoch;
-                    ++uploads;
+                    publish_here();
                     return;
                 }
                 const auto status =
@@ -2368,9 +2566,193 @@ std::vector<std::uint64_t> bank_generation;
             copy(ExpertPlaneKind::Scales, bank.down_scales, true);
             if (batch == nullptr && settle) { (void)cudaStreamSynchronize(stream); }
         }
-        entry.ready    = true;
-        entry.last_use = ++epoch;
-        ++uploads;
+        publish_here();
+    }
+
+    // ---- Ledger 119: the preparer --------------------------------------------------------------
+    //
+    // One worker, FIFO over the turns the step thread hands it. It moves bytes into a turn's pinned
+    // slab and nothing else: no slot is claimed, no table is written, no window moves. The step
+    // thread is the only one that names destinations (`upload_one` ran before the hand-off) and the
+    // only one that submits the DMA.
+    void start_stager() {
+        if (!stage_enabled || stage_thread.joinable()) { return; }
+        stage_thread = std::thread([this] { stage_worker(); });
+    }
+
+    void stop_stager() {
+        {
+            std::lock_guard<std::mutex> guard(stage_mutex);
+            stage_stop = true;
+        }
+        stage_cv.notify_all();
+        if (stage_thread.joinable()) { stage_thread.join(); }
+    }
+
+    void stage_worker() {
+        for (;;) {
+            std::shared_ptr<StageTurn> turn;
+            {
+                std::unique_lock<std::mutex> lock(stage_mutex);
+                stage_cv.wait(lock, [&] { return stage_stop || !stage_queue.empty(); });
+                if (stage_queue.empty()) {
+                    if (stage_stop) { return; }
+                    continue;
+                }
+                turn = stage_queue.front();
+                stage_queue.pop_front();
+            }
+            std::string failure;
+            try {
+                stage_turn(*turn);
+            } catch (const std::exception& error) {
+                failure = error.what();
+            } catch (...) {
+                failure = "unknown failure in the staging preparer";
+            }
+            // A turn that could not be filled must not be submitted: every block of it is failed, so
+            // the submit's own wait throws with this message instead of issuing a DMA over a hole.
+            if (!failure.empty()) { stage_fail_all(*turn, failure); }
+            {
+                std::lock_guard<std::mutex> guard(turn->mutex);
+                turn->failure = std::move(failure);
+                turn->done    = true;
+            }
+            turn->done_cv.notify_all();
+        }
+    }
+
+    void stage_fail_all(StageTurn& turn, const std::string& failure) {
+        for (const auto& block : turn.copy_blocks) { block->fail(failure); }
+        for (const auto& block : turn.read_blocks) { block->fail(failure); }
+    }
+
+    // The bytes half. Both branches write into this turn's own slab, whose previous DMA the step
+    // thread already waited on (slab reuse is decided there, where the events live).
+    void stage_turn(StageTurn& turn) {
+        if (!turn.copies.empty()) {
+            const auto copy_begin = std::chrono::steady_clock::now();
+            CopyPool::instance().run(turn.copies);
+            std::size_t moved = 0;
+            for (const auto& job : turn.copies) { moved += job.bytes; }
+            const auto seconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - copy_begin)
+                    .count();
+            // The pool's barrier is the attestation for every job it was handed: it returns only
+            // after the last byte of the last job is in the slab. Each job's block is completed here
+            // - per block, not per turn.
+            for (const auto& block : turn.copy_blocks) { block->complete(); }
+            stat_stage_copy_bytes += moved;
+            stat_stage_copy_seconds += seconds;
+        }
+        if (!turn.reads.empty()) { stage_reads(turn); }
+        ++stat_stage_turns;
+    }
+
+    // Ledger 119: the SSD half. A key the RAM tier cannot answer for (the forced-small-window arm;
+    // with the shipped 6582 MiB window this is empty) is read STRAIGHT INTO THE SLAB the DMA will
+    // leave from - never SSD -> VRAM - and through the same deep queue item 113 built for the
+    // tier fill: `fill_threads_` lanes, each with `fill_depth_` overlapped reads of its own. The
+    // reader that cannot drive its own I/O answers 0 and the buffered read below keeps the bytes
+    // correct; it is a slower lane, not a different destination.
+    void stage_reads(StageTurn& turn) {
+        if (file_reader == nullptr) {
+            throw std::runtime_error("staging preparer: no artifact reader for an SSD read");
+        }
+        const auto& reads  = turn.reads;
+        auto&       blocks = turn.read_blocks;
+        if (blocks.size() != reads.size()) {
+            throw std::runtime_error("staging preparer: a read has no block");
+        }
+        const auto begin  = std::chrono::steady_clock::now();
+        const std::size_t lanes = std::min<std::size_t>(kStageLanes, reads.size());
+        std::mutex failure_mutex;
+        std::string failure;
+        std::atomic<std::size_t> filled_bytes{0};
+        const auto lane = [&](std::size_t index) {
+            const std::size_t at  = reads.size() * index / lanes;
+            const std::size_t end = reads.size() * (index + 1) / lanes;
+            if (at == end) { return; }
+            std::vector<const ExpertFileEntry*> entries;
+            std::vector<std::byte*> destinations;
+            entries.reserve(end - at);
+            destinations.reserve(end - at);
+            for (std::size_t i = at; i < end; ++i) {
+                entries.push_back(reads[i].entry);
+                destinations.push_back(reads[i].destination);
+            }
+            std::size_t moved = 0;
+            std::size_t done  = 0;
+            try {
+                done = file_reader->fill_entries_deep(entries.data(), destinations.data(),
+                                                      entries.size(), static_cast<unsigned>(index),
+                                                      kStageReadDepth);
+            } catch (const std::exception& error) {
+                std::lock_guard<std::mutex> guard(failure_mutex);
+                if (failure.empty()) { failure = error.what(); }
+                return;
+            }
+            // The entries the queue filled are attested by its return; each has its own block.
+            for (std::size_t i = 0; i < done; ++i) {
+                blocks[at + i]->complete();
+                moved += reads[at + i].bytes;
+            }
+            for (std::size_t i = done; i < entries.size(); ++i) {
+                try {
+                    file_reader->read_entry(*entries[i], {destinations[i], reads[at + i].bytes});
+                } catch (const std::exception& error) {
+                    std::lock_guard<std::mutex> guard(failure_mutex);
+                    if (failure.empty()) { failure = error.what(); }
+                    return;
+                }
+                blocks[at + i]->complete();
+                moved += reads[at + i].bytes;
+            }
+            filled_bytes.fetch_add(moved);
+        };
+        if (lanes <= 1 || reads.size() < 2) {
+            lane(0);
+        } else {
+            std::vector<std::thread> pool;
+            pool.reserve(lanes);
+            for (std::size_t i = 0; i < lanes; ++i) { pool.emplace_back(lane, i); }
+            for (auto& thread : pool) { thread.join(); }
+        }
+        const auto seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+        stat_stage_ssd_bytes += filled_bytes.load();
+        stat_stage_ssd_seconds += seconds;
+        // The read leg's own counter, so `[fill] rate=` covers every byte the RAM tier could not
+        // answer for, whether the tier fill or this preparer paid for it.
+        ninfer::core::expert_stage_stats().read_bytes += filled_bytes.load();
+        ninfer::core::expert_stage_stats().read_seconds += seconds;
+        if (!failure.empty()) { throw std::runtime_error(failure); }
+    }
+
+    bool stage_head_done() {
+        if (stage_inflight.empty()) { return false; }
+        auto& head = stage_inflight.front();
+        std::lock_guard<std::mutex> guard(head->mutex);
+        return head->done;
+    }
+
+    // Ledger 119: the ordering rule. The step thread waits for exactly the blocks its own copy list
+    // reads - nothing else, no layer, no step, no stream. Each block carries the promise its filler
+    // completed; a block that failed throws here, so the DMA is never issued over a hole.
+    void stage_wait_blocks(const StageTurn& turn) {
+        const auto begin = std::chrono::steady_clock::now();
+        for (const auto& block : turn.copy_blocks) { block->wait(); }
+        for (const auto& block : turn.read_blocks) { block->wait(); }
+        stat_stage_wait_seconds +=
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+    }
+
+    void stage_submit(std::shared_ptr<StageTurn> turn) {
+        {
+            std::lock_guard<std::mutex> guard(stage_mutex);
+            stage_queue.push_back(std::move(turn));
+        }
+        stage_cv.notify_one();
     }
 };
 
@@ -2543,10 +2925,44 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
             std::fflush(stderr);
         }
     }
+    // Ledger 119: the pipeline. `pick_upload_turn` names a turn and hands its bytes to the preparer;
+    // `submit_upload_turn` issues the DMA of the OLDEST picked turn once its blocks are attested, and
+    // it is the only place `stage_inflight` is popped - so a turn is submitted exactly once, in pick
+    // order, and no picked turn can be overwritten by a later pick (the diff this item started from
+    // lost the older turn's copy list that way and marked its experts ready without a DMA).
+    for (;;) {
+        if (!impl_->stage_inflight.empty()) {
+            if (impl_->stage_head_done()) { return {submit_upload_turn(stream), false}; }
+            // The head is still being filled. The NEXT turn's slab is free (its own DMA is
+            // `upload_turns` back and already submitted), so hand the preparer one more turn now -
+            // that is the overlap: the memcpy of turn k+1 runs under the DMA of turn k.
+            if (pick_upload_turn(stream) > 0) { continue; }
+            // Nothing more to pick: wait on the blocks this DMA consumes, and only those.
+            return {submit_upload_turn(stream), false};
+        }
+        if (pick_upload_turn(stream) > 0) { continue; }
+        return {0, true};
+    }
+}
+
+int ExpertCache::pick_upload_turn(cudaStream_t stream) {
+    // Ledger 119: the naming half, and it is the ONLY half that reads a slot table. Everything below
+    // until the hand-off decides what moves and to which address; the bytes are moved by the
+    // preparer, which is why `place_window` / `begin_step` / `window_frozen` never see that thread.
+    const auto timing_begin = std::chrono::steady_clock::now();
+    // Ledger 119: the depth is a SLAB count. A pick may run at most `stage_depth - 1` turns ahead of
+    // the submit, because the slab it is about to write belonged to the turn `upload_turns` back and
+    // that turn has to have been submitted (its event recorded) for the reuse wait below to mean
+    // anything. The old guard counted a pending turn plus a queued one - i.e. `upload_turns` in
+    // flight - which let two picks name the same slab while the first was still being filled.
+    if (impl_->stage_depth > 1 && impl_->stage_inflight.size() + 1 >= impl_->stage_depth) {
+        return -1;
+    }
     // port (sm_89): the collect leg is the whole upload cost (submit measures 0.025-0.030 ms for the
     // same turn), and "collect" was one number covering six different things. They are stamped
     // separately here so the next question is read off the panel instead of guessed: the pick, the
-    // cover probe, the per-key upload, the prefetch drop, the copy pool, and the slice merge.
+    // cover probe, the per-key upload, the prefetch drop, and the slice merge.
+    auto turn = std::make_shared<Impl::StageTurn>();
     auto seg_pick  = timing_begin;
     auto seg_cover = timing_begin;
     auto seg_one   = timing_begin;
@@ -2554,7 +2970,7 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
     auto seg_run   = timing_begin;
     auto seg_merge = timing_begin;
     std::size_t staged = 0;
-    auto& batch = impl_->upload_ops;
+    auto& batch = turn->ops;
     batch.clear();
     // Ledger 110: the invariant's counters are per turn - one upload turn is one slab of copies - so
     // they start clean here and are folded into the cumulative totals at the end of the pick block.
@@ -2566,10 +2982,15 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
     // copies have long landed and the wait below is a no-op - which is the point: the wait is still
     // taken, so the slab's lifetime stays one rule instead of a condition. The event it waits on is
     // recorded on the COPY stream (ledger 103), so what it covers is that copy and not the compute
-    // stream's queue behind it. Declared here because the submit half below records into the same
-    // slab's events.
-    const std::size_t slab      = impl_->staging_turn % impl_->upload_turns;
+    // stream's queue behind it. Ledger 119: the slab is numbered by the turn being PICKED, not by the
+    // turns submitted (the pick runs up to `stage_depth-1` turns ahead of the submit), and the wait
+    // stays on this thread because this is where the events are recorded - a preparer that waited on
+    // them could hold the slab the step thread is about to submit.
+    const std::size_t slab      = impl_->pick_turn_no % impl_->upload_turns;
     const std::size_t slab_base = impl_->staging_slab_bytes * slab;
+    turn->turn      = impl_->pick_turn_no;
+    turn->slab      = slab;
+    turn->slab_base = slab_base;
     // Bytes this turn handed to the copy engine, published to the slab's trace for the watchdog.
     std::uint64_t turn_bytes = 0;
     {
@@ -2583,7 +3004,9 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
         static const bool group_by_bank = std::getenv("NINFER_UPLOAD_COALESCE") != nullptr;
         for (auto it = impl_->required.begin(); it != impl_->required.end(); ++it) {
             const auto& candidate = impl_->entries[impl_->index(*it)];
-            if (candidate.ready) { continue; }
+            // Ledger 119: `queued` is a key whose bytes are still in flight; picking it again would
+            // hand the same expert to two turns, and the second turn's DMA would race the first.
+            if (candidate.ready || candidate.queued) { continue; }
             if (picked == impl_->upload_batch) { break; }
             // A coalesced turn has to be one bank: the cover is a byte range of one object, so a
             // mixed turn cannot be covered. Grouping costs nothing when the switch is off, and when
@@ -2639,11 +3062,15 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
             }
         }
         impl_->staging_offset = 0;
-        // port (sm_89): the turn's host copies are recorded and then run together, because the
-        // collect leg measured 2.1-2.6 ms of one-core memcpy against 0.08 ms of submission.
-        impl_->deferred_copies.clear();
+        // Ledger 119: the turn's bytes are RECORDED here and moved by the preparer. Nothing in this
+        // loop copies or reads: `upload_one` decides the destination (this turn's slab) and hands the
+        // source over as a copy job (RAM/artifact mapping) or a read job (SSD), so the layer thread
+        // never memcpys while the copy engine drains the previous turn.
+        turn->copies.clear();
+        turn->reads.clear();
         // port (sm_89): issue the turn's artifact reads first so several are in flight (NINFER_READ_AHEAD=1).
-        static const bool read_ahead = std::getenv("NINFER_READ_AHEAD") != nullptr;
+        // Ledger 119: only without the preparer - with it the reads are its own deep lane queue.
+        static const bool read_ahead = std::getenv("NINFER_READ_AHEAD") != nullptr && !impl_->stage_enabled;
         if (read_ahead && cover_base == nullptr && impl_->staging != nullptr) {
             for (std::size_t i = 0; i < picked; ++i) {
                 if (pick_staging[i] + impl_->max_entry_bytes > impl_->staging->size()) { break; }
@@ -2657,7 +3084,8 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
         }
         for (std::size_t i = 0; i < picked; ++i) {
             impl_->upload_one({pick_bank[i], pick_expert[i]}, stream, false, pick_staging[i], &batch,
-                              cover_base, cover_lo, cover_end, &impl_->deferred_copies);
+                              cover_base, cover_lo, cover_end, &turn->copies, &turn->copy_blocks,
+                              &turn->reads, &turn->read_blocks, &turn->slots, &turn->publish);
             // The bytes this key actually copies: the bank's payload, not its slot stride.
             turn_bytes += impl_->banks[pick_bank[i]].payload_bytes;
             ++staged;
@@ -2665,11 +3093,7 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
         seg_one = std::chrono::steady_clock::now();
         impl_->drop_prefetches();
         seg_drop = std::chrono::steady_clock::now();
-        if (!impl_->deferred_copies.empty()) {
-            CopyPool::instance().run(impl_->deferred_copies);
-            impl_->deferred_copies.clear();
-        }
-        seg_run = std::chrono::steady_clock::now();
+        seg_run  = seg_drop;
         // port (sm_89): merge the slices whose two sides run on contiguously. The packed slab advances
         // the source by the same rounded stride the pool uses for its slots, so a run of one bank's
         // experts collapses into a single copy - one 2 MB transfer instead of five 0.4 MB ones, which
@@ -2717,7 +3141,79 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
         }
     }
     const auto collect_begin = std::chrono::steady_clock::now();
-    if (staged == 0) { return {0, true}; }
+    if (staged == 0) { return 0; }
+    turn->picked = staged;
+    turn->bytes  = turn_bytes;
+    ++impl_->pick_turn_no;
+    // Ledger 119: the hand-off. A turn with no host work (every source already pinned: the driver's
+    // bounce path, or a Host replica) is complete here; otherwise the preparer fills the slab, or this
+    // thread does when the pipeline is off (NINFER_UPLOAD_PREPARE=0). Capture does NOT move the fill
+    // back to this thread: the preparer names no stream, so a capture cannot see it - and an inline
+    // fill here would run CopyPool at the same time as the worker, which is one pool, not two.
+    if (turn->copies.empty() && turn->reads.empty()) {
+        std::lock_guard<std::mutex> guard(turn->mutex);
+        turn->done = true;
+    } else if (impl_->stage_enabled) {
+        impl_->stage_submit(turn);
+    } else {
+        impl_->stage_turn(*turn);
+        std::lock_guard<std::mutex> guard(turn->mutex);
+        turn->done = true;
+    }
+    if (std::getenv("NINFER_UPLOAD_TIMING") != nullptr) {
+        static std::uint64_t calls = 0;
+        static double seg_acc[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        static double collect_acc = 0.0, bytes_acc = 0.0;
+        static std::uint64_t seen_push = 0;
+        const auto ms = [](auto from, auto to) {
+            return std::chrono::duration<double, std::milli>(to - from).count();
+        };
+        seg_acc[0] += ms(timing_begin, seg_pick);
+        seg_acc[1] += ms(seg_pick, seg_cover);
+        seg_acc[2] += ms(seg_cover, seg_one);
+        seg_acc[3] += ms(seg_one, seg_drop);
+        seg_acc[4] += ms(seg_drop, seg_run);
+        seg_acc[5] += ms(seg_run, seg_merge);
+        collect_acc += ms(timing_begin, collect_begin);
+        bytes_acc += static_cast<double>(turn_bytes);
+        const auto push_now = impl_->stat_push;
+        const auto push_delta = push_now - seen_push;
+        seen_push = push_now;
+        if (++calls % 40 == 0) {
+            // "per pick", not "per layer": `calls` only advances when a turn actually takes keys, so
+            // dividing by 40 is the same normalisation the one-thread form used (`(of 40 layers)`).
+            std::fprintf(stderr,
+                         "[upload] collect=%.3fms/call (pick=%.3f cover=%.3f one=%.3f drop=%.3f "
+                         "run=%.3f merge=%.3f) ops=%.1f mb=%.2f per uploading call (x40 window)\n",
+                         collect_acc / 40.0, seg_acc[0] / 40.0, seg_acc[1] / 40.0, seg_acc[2] / 40.0,
+                         seg_acc[3] / 40.0, seg_acc[4] / 40.0, seg_acc[5] / 40.0,
+                         static_cast<double>(push_delta) / 40.0, bytes_acc / 40.0 / 1048576.0);
+            std::fflush(stderr);
+            for (double& value : seg_acc) { value = 0.0; }
+            collect_acc = 0.0;
+            bytes_acc   = 0.0;
+        }
+    }
+    impl_->stage_inflight.push_back(std::move(turn));
+    return 1;
+}
+
+std::uint32_t ExpertCache::submit_upload_turn(cudaStream_t stream) {
+    if (impl_->stage_inflight.empty()) { return 0; }
+    auto staged_turn = impl_->stage_inflight.front();
+    impl_->stage_inflight.pop_front();
+    if (!staged_turn || staged_turn->picked == 0) { return 0; }
+    // Ledger 119: the ordering rule, and the only host wait this leg takes. It names exactly the
+    // blocks the copy list below reads; a block the turn did not fill is not waited for, and nothing
+    // outside this turn's slab can delay the DMA. A failed block throws here, so no op is issued over
+    // a hole - the same class of defect as item 118's layer-10 invalid route id.
+    impl_->stage_wait_blocks(*staged_turn);
+    const std::size_t slab = staged_turn->slab;
+    auto& batch = staged_turn->ops;
+    const std::size_t staged = staged_turn->picked;
+    const std::uint64_t turn_bytes = staged_turn->bytes;
+    if (staged == 0) { return 0; }
+    const auto submit_begin = std::chrono::steady_clock::now();
     // ledger 103: the copies leave the consumer stream here. `copies` is the uploader's own stream in
     // the normal case and the caller's stream when the caller is capturing a graph (see copies_for).
     //
@@ -2801,14 +3297,14 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
     // and what it covers is the copies that read this slab - they are on the copy stream, so the
     // event is recorded there (ledger 103; before this the event named the compute stream and
     // therefore also covered that stream's queued GEMM, which is the host wait this step removes).
-    if (!impl_->staging_used.empty()) {
+    if (!staged_turn->slots.empty()) {
         auto& event = impl_->staging_slab_event[slab];
         if (Impl::event_at(event)) {
             (void)cudaEventRecord(event, copies);
             impl_->staging_slab_armed[slab] = 1;
         }
     }
-    impl_->staging_used.clear();
+    staged_turn->slots.clear();
     // ledger 104: the slab is now carrying copies the host is not waiting for, so its state is what
     // the watchdog prints when something stops landing.
     impl_->slab_trace[slab].stage = "submitted";
@@ -2832,6 +3328,18 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
         }
     }
     ++impl_->staging_turn;
+    // Ledger 119: the publish. Only now - the copies are on the copy stream and the consumer stream
+    // is ordered after them - does an expert count as resident. `offset()` and the Device tables are
+    // read by the step thread immediately after this call, and every entry named here has its bytes
+    // either DMA'd by an op issued above or already in the pool from an op issued here.
+    for (const auto& key : staged_turn->publish) {
+        auto& published        = impl_->entries[impl_->index(key)];
+        published.ready        = true;
+        published.queued       = false;
+        published.last_use     = ++impl_->epoch;
+        ++impl_->uploads;
+    }
+    staged_turn->publish.clear();
     // A/B switch: NINFER_STAGING_SYNC=1 restores the per-turn barrier the ring replaces, so the two
     // can be measured in one session against the same binary. Across sessions this box's decode rate
     // moves by more than the difference being measured.
@@ -2841,105 +3349,59 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
         if (copy_settled != cudaSuccess) { throw std::runtime_error(cudaGetErrorString(copy_settled)); }
         if (settled != cudaSuccess) { throw std::runtime_error(cudaGetErrorString(settled)); }
     }
-    // The upload budget was one number and it did not say what it was spent on. Split it: the
-    // collect phase is host work (slot reads, and the artifact read when a staged image is needed),
-    // the submit phase is the API call plus, on the staged path, the barrier that pins it down.
-    // Operations per layer is what decides whether the batch form can help at all.
+    // Ledger 119: what the preparer took off this thread, and the SSD quarter of it. `wait` is the
+    // promise the step thread actually blocked on; `copy` and `ssd` are the preparer's own rates, and
+    // they are the numbers that say the two legs now overlap instead of adding up.
     if (std::getenv("NINFER_UPLOAD_TIMING") != nullptr) {
         const auto timing_end = std::chrono::steady_clock::now();
-        static std::uint64_t calls = 0;
-        static double acc[7] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-        static double seg_acc[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-        static double acc_arena = 0.0;
-        static double acc_submits = 0.0;
-        // acc: collect, submit, bytes, direct, staged, views, pushes. Every per-call delta has to
-        // be accumulated here first; dividing a single call's delta by 40 was what made the
-        // operation count read 0.1 while the byte total said five megabytes.
-        const auto elapsed = [](auto from, auto to) {
-            return std::chrono::duration<double, std::milli>(to - from).count();
-        };
-        acc[0] += elapsed(timing_begin, collect_begin);
-        acc[1] += elapsed(collect_begin, timing_end);
-        double layer_bytes = 0.0;
-        for (const auto& op : batch) { layer_bytes += static_cast<double>(op.bytes); }
-        acc[2] += layer_bytes;        static std::uint64_t seen_direct = 0, seen_staged = 0, seen_views = 0, seen_arena = 0;
-        const auto direct_now = impl_->stat_direct;
-        const auto staged_now = impl_->stat_staged;
-        const auto views_now  = impl_->stat_views;
-        const auto arena_hits = impl_->stat_arena;
-        const auto direct_delta = direct_now - seen_direct;
-        const auto staged_delta = staged_now - seen_staged;
-        const auto views_delta  = views_now - seen_views;
-        const auto arena_delta  = arena_hits - seen_arena;
-        seen_direct = direct_now;
-        seen_staged = staged_now;
-        seen_views  = views_now;
-        seen_arena  = arena_hits;
-        static std::uint64_t seen_push = 0;
-        const auto push_delta = impl_->stat_push - seen_push;
-        seen_push             = impl_->stat_push;
-        static std::uint64_t seen_submits = 0;
-        const auto submit_delta           = impl_->stat_submits - seen_submits;
-        seen_submits                      = impl_->stat_submits;
-        acc_submits += static_cast<double>(submit_delta);
-        // Q60: how much of the turn the coalesced form actually covered - one read for how many
-        // experts. Without this the switch "working" and the switch "never firing" look the same.
-        static std::uint64_t seen_coalesced = 0;
-        const auto coalesced_delta          = impl_->stat_coalesced - seen_coalesced;
-        seen_coalesced                      = impl_->stat_coalesced;
-        acc[3] += static_cast<double>(direct_delta);
-        acc[4] += static_cast<double>(staged_delta);
-        acc[5] += static_cast<double>(views_delta);
-        acc[6] += static_cast<double>(push_delta);
-        // port (sm_89): accumulated OUTSIDE the 40-call print, or the window reports one call's
-        // segments divided by forty - which is how the first version of this probe read 0.008 ms
-        // against `collect=0.30`.
-        seg_acc[0] += elapsed(timing_begin, seg_pick);
-        seg_acc[1] += elapsed(seg_pick, seg_cover);
-        seg_acc[2] += elapsed(seg_cover, seg_one);
-        seg_acc[3] += elapsed(seg_one, seg_drop);
-        seg_acc[4] += elapsed(seg_drop, seg_run);
-        seg_acc[5] += elapsed(seg_run, seg_merge);
-        acc_arena += static_cast<double>(arena_delta);
+        static std::uint64_t calls     = 0;
+        static std::uint64_t seen_copy = 0, seen_ssd = 0, seen_turns = 0;
+        static double seen_copy_s = 0.0, seen_ssd_s = 0.0, seen_wait_s = 0.0;
+        static double submit_acc = 0.0;
+        submit_acc += std::chrono::duration<double, std::milli>(timing_end - submit_begin).count();
+        const auto copy_b   = impl_->stat_stage_copy_bytes;
+        const auto ssd_b    = impl_->stat_stage_ssd_bytes;
+        const auto turns_n  = impl_->stat_stage_turns;
+        const auto copy_s   = impl_->stat_stage_copy_seconds;
+        const auto ssd_s    = impl_->stat_stage_ssd_seconds;
+        const auto wait_s   = impl_->stat_stage_wait_seconds;
+        const auto d_copy   = copy_b - seen_copy;
+        const auto d_ssd    = ssd_b - seen_ssd;
+        const auto d_turns  = turns_n - seen_turns;
+        const auto d_copy_s = copy_s - seen_copy_s;
+        const auto d_ssd_s  = ssd_s - seen_ssd_s;
+        const auto d_wait_s = wait_s - seen_wait_s;
+        seen_copy  = copy_b;
+        seen_ssd   = ssd_b;
+        seen_turns = turns_n;
+        seen_copy_s = copy_s;
+        seen_ssd_s  = ssd_s;
+        seen_wait_s = wait_s;
         if (++calls % 40 == 0) {
-            // "per call", not "per layer": `calls` only advances when a layer actually uploads
-            // something, so dividing by 40 normalises across the 40 *uploading* layers in the window.
-            // Reading it as 40 layers = one token is how 1.187 ms/layer turned into an impossible
-            // 47 ms/token next to the expert panel's 1.5-2.5 ms/token.
+            const double turns_d = static_cast<double>(d_turns > 0 ? d_turns : 0);
             std::fprintf(stderr,
-                         "[upload] collect=%.3fms submit=%.3fms ops=%.1f submits=%.1f mb=%.2f per "
-                         "uploading call (x40 window) direct=%.1f staged=%.1f views=%.1f\n",
-                         acc[0] / 40.0, acc[1] / 40.0, acc[6] / 40.0, acc_submits / 40.0,
-                         acc[2] / 40.0 / 1048576.0, acc[3] / 40.0, acc[4] / 40.0, acc[5] / 40.0);
-            std::fprintf(stderr, "[upload] arena=%.1f experts per uploading call\n", acc_arena / 40.0);
-            // Q60: experts answered from a cover read, per uploading call. A number that stays at
-            // zero while the switch is on says the turn's keys were not one bank - which is a fact
-            // about the picker, not about the reader.
-            std::fprintf(stderr, "[upload] coalesced=%.1f experts/call cover_reads=%llu\n",
-                         static_cast<double>(coalesced_delta) / 40.0,
-                         static_cast<unsigned long long>(impl_->stat_cover_reads));
-            // Raw values for the call being reported: if these two disagree while the averages
-            // above do, the disagreement is in the accumulation and not in the upload itself.
+                         "[upload] submit=%.3fms/call submits=%llu | preparer turns=%.0f "
+                         "wait=%.3fms/turn copy=%.2fms/turn (%.2fGB/s) ssd=%.2fms/turn (%.2fGB/s, "
+                         "%.2fMB/turn)\n",
+                         submit_acc / 40.0,
+                         static_cast<unsigned long long>(impl_->stat_submits),
+                         turns_d, turns_d > 0.0 ? d_wait_s * 1000.0 / turns_d : 0.0,
+                         turns_d > 0.0 ? d_copy_s * 1000.0 / turns_d : 0.0,
+                         d_copy_s > 0.0 ? static_cast<double>(d_copy) / d_copy_s / 1e9 : 0.0,
+                         turns_d > 0.0 ? d_ssd_s * 1000.0 / turns_d : 0.0,
+                         d_ssd_s > 0.0 ? static_cast<double>(d_ssd) / d_ssd_s / 1e9 : 0.0,
+                         turns_d > 0.0 ? static_cast<double>(d_ssd) / turns_d / 1048576.0 : 0.0);
             std::fprintf(stderr,
-                         "[upload] raw this-call: batch=%zu push_total=%llu mb=%.2f staged=%zu\n",
+                         "[upload] raw this-call: batch=%zu push_total=%llu mb=%.2f staged=%zu "
+                         "copy_jobs=%zu reads=%zu\n",
                          batch.size(), static_cast<unsigned long long>(impl_->stat_push),
-                         layer_bytes / 1048576.0, staged);
-            // The collect leg, in the order it runs. `one` carries the slab guard too, which the
-            // [slab] line prices separately at 1-2 us.
-            std::fprintf(stderr,
-                         "[upload] seg per call: pick=%.3f cover=%.3f one=%.3f drop=%.3f "
-                         "run=%.3f merge=%.3f ms\n",
-                         seg_acc[0] / 40.0, seg_acc[1] / 40.0, seg_acc[2] / 40.0, seg_acc[3] / 40.0,
-                         seg_acc[4] / 40.0, seg_acc[5] / 40.0);
-            for (double& value : seg_acc) { value = 0.0; }
-            acc[0] = acc[1] = acc[2] = acc[3] = acc[4] = acc[5] = acc[6] = 0.0;
-            acc_arena = 0.0;
-            acc_submits = 0.0;
+                         static_cast<double>(turn_bytes) / 1048576.0, staged,
+                         staged_turn->copies.size(), staged_turn->reads.size());
+            std::fflush(stderr);
+            submit_acc = 0.0;
         }
-        (void)direct_delta;
-        (void)staged_delta;
     }
-    return {staged, false};
+    return staged;
 }
 
 void ExpertCache::wait_for_progress(cudaStream_t stream) {

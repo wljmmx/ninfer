@@ -201,6 +201,10 @@ InputFile& ArtifactExpertReader::file(std::size_t file_index) const {
     if (file_index >= files_.size()) {
         throw std::invalid_argument("expert read names an absent artifact file");
     }
+    // Ledger 119: read on the staging preparer's lanes and on the step thread at the same time, so
+    // the lazy open is exclusive. Once the handle exists this is one uncontended lock (a turn's read
+    // is millions of bytes; this is tens of nanoseconds).
+    std::lock_guard<std::mutex> guard(open_mutex_);
     auto& handle = files_[file_index];
     if (!handle) { handle = reader_.open_part(file_index); }
     return *handle;

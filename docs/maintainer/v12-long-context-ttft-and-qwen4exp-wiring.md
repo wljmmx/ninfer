@@ -7585,3 +7585,58 @@ BUDGET_EXPERT_MB=15000 EXPERT_HOST_MODE=pageable ROW_BLOCK=64 GAP_SPLIT=1
 2. **整备者线程**（上面 D 的最后一段）：这是把上传腿藏到 compute 下面的唯一途径，也是 Strata 与我们的结构差（它有 issue 线程，我们的上传在层线程上）。
 3. **切片合并**（`merge`）需要槽 stride 与 payload 对齐才有意义；不解决它，"更大 turn" 只会变成"更多专家/turn、同样多 0.62 MB 的 DMA"。
 4. 任务 B 的 turn 数在本机由 `required` 的 per-run 分片 × picker 行为决定，不是 `NINFER_UPLOAD_BATCH`；要降 turn 得让 picker 跨 run 取键（同一 smem 阶段），这与 `front` 泵（第 116 条）的按 run 顺序是一对矛盾，需单独量。
+
+### 2026-11-30 119. 上传腿的交接改成「逐块完成」：24 id 恢复逐位、PPL 507.771 / 178.486 未变；整备者的 668 tok/s 是交接缺陷的产物（丢 turn ⇒ 那一 turn 的专家没有 DMA），正确的交接在本机是持平（3039 列 311-324 tok/s）——650 不可达，因为非 MoE 段自己就吃掉 6.4 s
+
+**A. 结论（先给答案）**
+
+1. **交接修好了，门禁回来了**：`760 1156 369 9859 264 4145 3296 883 264 328 895 938 5968 1 318 7949 4816 310 381 264 82170 364 328 895` MATCH（缺省窗与强制小窗各一次）；PPL A **507.771**、B **178.486**，与第 116/117 条逐位相同。修的是三处顺序，不是参数：**每块一个 promise**、**DMA 只等本 turn 自己那几个块**、**`ready` 在 DMA 发出之后才发布**。
+2. **668 tok/s 不是「机制对了但交接错」的产物，而是补丁本身把工作丢掉了**：旧 `progress()` 在 `stage_pending` 已存在时又去 `pick_upload_turn()`，而 pick 的结尾是 `stage_pending = std::move(turn)`——**覆盖上一个已 pick 未提交的 turn**，它的 `ops`（整批 DMA）随之销毁，`entry.ready` 却已经在 pick 时写死。于是每层只提交最后一两个 turn，其余专家的 VRAM 从未被写就已被宣告常驻。速度涨、id 错，来自同一个动作。
+3. **改成正确的交接后，速度是持平，不是 650**：3039 列同一二进制交错 A/B —— 整备者 310.7 / 312.9，单线程腿 313.6 / 312.6（环深 2）；环深 4 时 323.9 / 320.9 对 322.4 / 313.0。第 118 条 D 段的「两腿串行、最短墙 20.6 ms」在本机不成立：**单线程腿本来就已流水**（pick 的 memcpy 发生在上一 turn 已提交之后），整备者只是换了一条线程，且与 DMA 抢同一份 DRAM 带宽（`copy` 从 23.3 掉到 15.6 GB/s，`copy+DMA` 合计反而更高）。
+4. **650 tok/s 在 3052 token 这一形状上算术上不可达**：3039 列 9.4 s 里 MoE 层墙只有 40 × 65-73 ms = 2.6-2.9 s，**剩下 6.4-6.7 s 与上传腿无关**（长上下文注意力 + 稠密）。即把上传腿与 MoE 全部清零，上限也只有 3039 / 6.4 ≈ **475 tok/s**；650 需要 4.7 s 全程。所以本条交付的是「合法且不劣化」，不是「更快」。
+
+**B. 三处顺序（`src/core/expert_cache.cpp`）**
+
+| # | 位置 | 内容 |
+|---|---|---|
+| 1 | `:539-600`（`StageBlock` / `StageTurn`） | **每块一个 promise**。块 = 本 turn 的暂存 slab 里被一次拷贝/一次读填满的一段连续区间；拷贝腿由 CopyPool 的栅栏在返回时 attest（逐块 `complete()`，`:2644`），SSD 腿逐 entry 由深队列返回时 attest（`stage_reads`，`:2658`）。没有「每层/每步一个标志」这种东西。 |
+| 2 | `:3210`（`submit_upload_turn` 开头） | **DMA 只等它消费的那些块**：`stage_wait_blocks(*staged_turn)` 遍历本 turn 的 `copy_blocks` / `read_blocks`，算子上没有 `cudaStreamSynchronize`、没有全局事件。块失败则在这里抛出，绝不带着洞发 DMA。 |
+| 3 | `:2183`（`publish_here`）+ `:3335`（发布） | **`ready` 只在 DMA 发出之后发布**：pick 只把 key 记进 `turn->publish` 并置 `entry.queued`（`:309`），提交半在 copy 流提交、`turn_event` 记录、消费者流 `cudaStreamWaitEvent` 之后才写 `ready/last_use/uploads`。`queued` 也让 picker 不会把同一个专家交给两个 turn。 |
+| 4 | `:2958` + `stage_inflight`（FIFO） | **一个 turn 只能被提交一次，且按 pick 顺序**；深度按 slab 计（pick 最多领先提交 `stage_depth-1` 个 turn），保证要写的 slab 的上一任已经提交、它的复用事件才有意义。这三个一起才封住「半填的块被 DMA」「上一个块被读」「偏移表先于字节发布」。 |
+| 5 | `src/artifact/expert_reader.cpp:200` | 读者现在被整备者的 4 条 lane 并发使用，`file()` 的惰性 open 加锁（句柄本身早已按 lane 分开）。 |
+
+**C. 实测（RTX 4090 / sm_89 / `qwen4exp-iq3_xxs-v6` / WINDOW=1 / pageable / BUDGET 15000 / ROW_BLOCK 64 / chunk 4096 / 3039 列）**
+
+| 臂 | layout ms/层 | 其中 wait | tok/s（按时序，含一次 `NINFER_UPLOAD_TIMING`） | 备注 |
+|---|---|---|---|---|
+| 整备者，环深 2（缺省） | 72.2 / 71.0 / 73.0 | 47.3 | 316.8 / **310.7 / 312.9** | 本条交付形态 |
+| 单线程腿，环深 2（`NINFER_UPLOAD_PREPARE=0`） | 68.8 / 72.1 / 73.0 | 46.3 | 323.9 / **313.6 / 312.6** | 第 117 条形态 |
+| 整备者，环深 4 | 65.3 / 71.0 / 73.0 | 39.4 | 327.2 / **323.9 / 320.9** | 环更深才把 read 腿让出来 |
+| 单线程腿，环深 4 | 64.1 / 72.1 / 73.0 | 39.4 | 336.6 / **322.4 / 313.0** | 同上 |
+
+- `[upload] submit=0.11-0.14ms/call | preparer turns=1 wait=0.002-0.18ms/turn copy=0.36ms/turn (15.6GB/s)`：**块的等待基本为零**（整备在上一 turn 的 DMA 下面跑完了），说明交接的限制不在「等块」，而在 DMA 带宽与主机 collect（`one=0.43-0.66ms/call`）。
+- 提交前最后一次（最终二进制，缺省 env）：**323.7 tok/s**、`wait=44.6ms`、`src_ssd=0.0MB ondemand=0`，与第 118 条回退后的 322.5 同带。
+- 交错 A/B 的顺序是 prep/off/prep/off，每对同会话；同一臂跨会话的漂移本身就有 ±5%（T4 那组 327.2 → 320.9，off 336.6 → 313.0；整场机器在 4 小时后慢了约 4%），所以「持平」是这两组数的唯一结论，不能再细分成 ±1%。
+
+**D. 强制小窗臂（`NINFER_EXPERT_HOST_ARENA_MB=4500`，一层工作集装不下）**
+
+| 臂 | tok/s | `src_ssd` | `ondemand` | 结果 |
+|---|---|---|---|---|
+| 整备者 ×3 | 312.5 / 317.7 / 315.5 | **808.2 / 844.6 / 806.7 MB** | 1203 / 1264 / 1206 | 三次都跑完，24 id 与缺省窗逐位相同 |
+| 单线程腿 ×3 | 315.4 / 321.6 / — | 688.0 MB | 1038 | 两次跑完，一次在第 34 层 `every slot is in flight` |
+
+- 小窗 24 id 门禁（`ARENA_MB=2500`）：MATCH，`src_ssd=4.0MB ondemand=8`，`[upload-src] turn ram=28.071MB ssd=4.010MB` ⇒ **SSD→slab 这条腿是通的，且有块 attest 保护**（读进 slab，再从 slab DMA，绝不 SSD→VRAM）。
+- 那条 `every slot is in flight` 是主机层在 4500 MB 上的饱和（第 117 条 F.3 记过同一类）：`in_flight_` 与 `step_protect_` 合计盖住整段座位。**两条臂都会踩到它（单线程腿 3 次里 1 次）**，所以它不是本条引入的，但小窗的余量确实只有一次 turn 那么多。
+
+**E. 门禁**
+
+- 24 id：**MATCH**（缺省窗、4500 MB 小窗、2500 MB 小窗各一次）。
+- PPL（第 114 条口径 `--context 512 --stride 480 --kv-dtype fp8`）：A **507.771**、B **178.486**，与第 116/117 条逐位相同 ⇒ 交接改动没有动数值。
+- 全部跑法 `Start-Process + WaitForExit(ms)`，超时 `taskkill /T /F`：无一次触发 kill。
+
+**F. 仍开放**
+
+1. **650 tok/s 的目标要重设**：它只能来自「跳过上传」；正确路径的上限由 6.4 s 的非 MoE 段决定（≈475）。要更快就得动那段（长上下文注意力 / 稠密），不是这条腿。
+2. **整备者本身没有正收益**：它把 memcpy 挪出层线程，但层线程本来就在上一 turn 的 DMA 下面做下一 turn 的 memcpy；真正的串行项是「层内 GPU 空闲窗口里的 collect + DMA」，而这段只能靠「上一层还在算时就把下一层的字节搬进 VRAM」消掉——那需要两层池座位（第 118 条 A.4 / 第 117 条 E.2），属于调度，不是这条腿。
+3. **小窗余量**：4500 MB 下 `in_flight_` 峰值 792 / 1278 座 + `step_protect` 494，两条臂都可能被顶死。要稳态跑小窗，得让 `uploads_settled()` 按 turn 释放（现在是一次清空全部），这也是「逐块完成」在下一次的自然延伸。
+4. 环深 4 比 2 稳定快 3-10 ms/层（两种腿都是），但第 117 条按 6-9 GB 容量带选了 2；要不要改缺省是单独一次测量，本条不动。

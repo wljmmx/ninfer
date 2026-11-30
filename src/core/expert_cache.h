@@ -365,6 +365,12 @@ void prepare(std::span<const ExpertCacheKey> required, cudaStream_t stream = nul
 
 private:
     struct Impl;
+    // Ledger 119: the two halves of an upload turn, split so a preparer thread can fill the staging
+    // slab while the step thread submits the previous turn's DMA. `pick_upload_turn` names what moves
+    // (and is the only place a slot is read), `submit_upload_turn` issues the copies. 1 = a turn was
+    // picked, 0 = nothing left to pick, -1 = the staging pipeline is already `upload_turns` deep.
+    int pick_upload_turn(cudaStream_t stream);
+    std::uint32_t submit_upload_turn(cudaStream_t stream);
     std::unique_ptr<Impl> impl_;
 };
 

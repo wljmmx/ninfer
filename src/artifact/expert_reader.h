@@ -6,6 +6,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <optional>
 #include <span>
@@ -97,11 +98,15 @@ private:
     // table splits it: one segment per file, entry or continuation part.
     [[nodiscard]] std::vector<ReadSegment> resolve(std::uint32_t object_index, std::uint64_t offset,
                                                    std::uint64_t bytes) const;
-    // The handle for an artifact FILE index, opened on first use.
+    // The handle for an artifact FILE index, opened on first use. Ledger 119: the staging preparer
+    // reads on its own lanes while the step thread may still use the read-ahead ring, so the lazy
+    // open is guarded - a vector of owning pointers published by two threads is a data race, and the
+    // handles themselves are already per lane (InputFile::begin_lane_read).
     [[nodiscard]] InputFile& file(std::size_t file_index) const;
 
     Reader reader_;
     mutable std::vector<std::unique_ptr<InputFile>> files_;
+    mutable std::mutex open_mutex_;
     // port (sm_89): chosen once from the volume; see expert_read_mode.
     // Which file each in-flight direct read belongs to, so complete_entry can join it on the handle
     // that issued it (InputFile::complete_direct_read is a member of that handle).
