@@ -7842,3 +7842,39 @@ BUDGET_EXPERT_MB=15000 EXPERT_HOST_MODE=pageable ROW_BLOCK=64 GAP_SPLIT=1
 - 窗口 137 ms 的构成：计划/入队 ~20 ms（第 121 条量过）、decode 9.85 ms、**其余 ~105 ms 是 40 543 次缺页 + 48 592 行的目标/片记账**（消费侧实测 2.5 µs/页，比裸探针的 1.36 µs 高，因为它和 plan/decode 在同一线程里交替）。12 ms 要求这段在窗口打开**之前**就完成，也就是页字节已经在工作集里：那只能是**跨 chunk 预取**（chunk 的 ids 在 `chunk.embed` 就有了，但页集要等上一个 chunk 的层算完才能腾出线程）或第 121 条的常驻（本机净值负）。
 - 「filler 领先」要改 `PlePrepareService::tick` 的 plan 预算（现在一次 32 行、plan 与 pump 同线程同锁），把它拆成独立的计划者才有机会让缺页落在 filler 上；本条没动那一层。
 - 仍开放：①映射页的冷热在开窗前无法查询（第 121 条 E.1 同结论），现在靠消费侧前 1 024 页的实测切换，冷窗口多付 ~4 ms 才切；②`NINFER_PLE_PREFETCH_LANES=4` 无收益（filler 不领先，见 A.4），要不要留这个开关由下一次测量决定。
+
+### 2026-11-30 123. 路由 ids 回读拆成「发/收」：pageable 阻塞拷贝变成 pinned 槽 + 事件，`ids` 14.8-19.1 -> **0.013-0.016 ms**，但同一个 15 ms 原样回到消费者的事件上 —— `ffn.route` 与 tok/s 都没动；那 15 ms 不是拷贝，是主机在等 GPU 跑到路由器
+
+**A. 结论**
+
+1. **拆开之后数字自己说话了**（3037 列，`NINFER_STAGE_TIMING=1 NINFER_ROUTE_SPLIT=1`，每 8 层一档）：关臂 `ids 14.809/16.915/18.129/19.049/18.884/17.334 ms`、`wait 0.008-0.011 ms`、`route 14.9-19.1`；开臂 `ids 0.016/0.014/0.013/0.015`、`wait 15.008/16.815/18.637/18.840`、`route 15.1-18.9`。⇒ `ffn.route` 的 0.66 s/块**一点没变**，变的只是这 15 ms 记在谁的名字下。第 118 条 D 段把它读成「cudaStreamSynchronize 的排空」也只对了一半：同步本身是 0.008 ms。
+2. **那 15 ms 是主机在等 GPU 追上来**（nsys `--trace=cuda`，3037 列）：48 层里有 48 次 121 480 B 的 D2H，**每一次都落在本层 `router_mma`/`select` 之后 0.01-0.06 ms（中位 0.02 ms）**——GPU 一到路由器就把字节发出去。所以主机到达消费点时 GPU 还差 15 ms 才到路由器，差的那段是**本层的注意力+稠密**（同一 trace：一层 GPU 内核合计 ~30 ms，其中 `sparse_gqa_mma` 9.8、`ggml_linear_mma` ~1.5、`indexer_*` 若干）。整段 prefill 的 GPU 占用只有 **35.3%**（span 7.97 s / busy 2.82 s，>0.2 ms 的空隙 679 个），所以这台机器的墙在主机侧，而这条 15 ms 恰好是主机**领先** GPU 的那一段。
+3. **「提前一层发」对 ids 在本树不成立**：prefill 走的是 `predict_next == nullptr` 的分支（ffn.cpp:1133 的注释已经写明「A prefill chunk ... never predicts」），层 k+1 的 ids 由层 k+1 自己的 `topk_softmax_route` 产生，层 k 的那 15 ms 里它还不存在。双槽（`ids_ping/ids_pong`，按 `layer & 1` 轮转）按任务书保留成了结构，但它现在只覆盖「本层早发、本层晚收」，不是跨层。
+4. **要真正拿掉这 15 ms，只能让主机不等 ids 就开始干活**：占座/整备的独立 issue 线程（第 118 条 D），或让 placement 不用本层 ids（会改 CPU 半的参与 ⇒ 改舍入 ⇒ 破门禁）。前者是结构改动、要动 `place_window`，正是第 118 条崩过的地方；本条按「不碰」的要求没做。
+5. **合法且不劣化**（同二进制、只翻 `NINFER_ROUTE_IDS_PREFETCH`，同会话交错 A/B）：3039 列开臂 **487.3/479.8/470.6/423.1/430.8/497.4/498.6**（中位 479.8）对关臂 **489.7/495.5/465.4/429.6/467.9/498.2/416.2**（中位 465.4）；497 列开臂 **92.2/89.5/90.5**（中位 90.5）对关臂 **93.9/90.4/74.6**（中位 90.4）。同带。
+6. **门禁与 PPL 逐位**：24 id 两臂都 `MATCH`；PPL A **507.771**（开臂连跑两次逐位，与第 114-122 条记录值相同）、B **178.486**；关臂同二进制 A 给 **508.704 / 505.037**——落在第 111 条记录的放置带（±0.4%），不是本条引入的漂移。附带观察：pin 之后开臂两次都逐位 507.771 而关臂连跑两次都不同，说明这一次回读的时序本身在扰动放置时序。
+7. **绝对速度今天整体偏低**：同一小时两臂都在 393-499，卡是 2850 MHz / ~130 W / GPU 占用 40-70%，比今天 18:50 记录的 510.6 低一档，**关臂同样低** ⇒ 是整机主机侧抖动，不是本改动；A/B 只用交错对。
+
+**B. 改了什么（`src/models/qwen3_5/execution/ffn.cpp`）**
+
+- `RouteIdsPipeline`（:342-400）：两个 `PinnedHostBuffer` 槽（`layer & 1` 轮转）、一条私有 `cudaStreamNonBlocking` 回读流、`router_done` 与每槽一个 `landed` 事件；`NINFER_ROUTE_IDS_PREFETCH`（缺省开，`0` 复现旧路）。`issue()` 只做 `cudaEventRecord(router_done, compute)` + `cudaStreamWaitEvent(copy, ...)` + `cudaMemcpyAsync` + `cudaEventRecord(landed)`，返回发起耗时或 -1（捕获中/上一槽未消费/开关关 ⇒ 调用方走旧路）；`consume()` 只 `cudaEventSynchronize(本槽)` 再 `memcpy` 进调用方的 `std::vector`。
+- 发起点（:1806-1821）：`topk_softmax_route` 之后立刻发。只在 `!resident && ids_first && predict_next == nullptr && !pred_ring_armed()` 时发——P2.2 的 fill drain 与 P1 的 pred ring 读的是 **pinned 字节、靠旧路那次 stream sync 才落地**（expert_stream.cpp:2163-2167 写明），所以有它们时保留阻塞回形。
+- 消费点（:1908，`fetch_ids_pipelined` 在 :446-464）：只等本槽事件，不排空计算流、不看上传 turn、不碰 arena 的 in-flight 守卫；`route.ids`/`route.wait` 两半的计时口径不变，所以本条的前后对比是同一条线。
+
+**C. 实测（RTX 4090 / sm_89 / `qwen4exp-iq3_xxs-v6` / WINDOW=1 / pageable / BUDGET 15000 / ROW_BLOCK 64）**
+
+| 项 | 关臂（旧路） | 开臂（本条） |
+|---|---|---|
+| `ffn.route` / 层（3037 列） | 14.9-19.1 ms | 15.1-18.9 ms |
+| `route.ids`（发） | **14.809-19.049 ms** | **0.013-0.016 ms** |
+| `route.wait`（收） | 0.008-0.011 ms | **15.008-18.840 ms** |
+| 3039 列 tok/s（7 对，中位） | 465.4 | 479.8 |
+| 497 列 tok/s（3 对，中位） | 90.4 | 90.5 |
+| 24 id | MATCH | MATCH |
+| PPL A / B | 508.704、505.037 / 178.486 | **507.771**（×2）/ **178.486** |
+
+**D. 仍开放**
+
+- 这 15 ms 的合法消法只有一条：把主机的占座/整备搬到不等 ids 的线程上（第 118 条 D 的 issue 线程），让 `ensure` 的 25 ms 主机空档（trace 里 router 之后到第一个上传 H2D 的空隙）与 GPU 的尾部重叠。那要动 `place_window` 一族，第 118 条在那里崩过，本条没碰。
+- 双槽现在是"早发晚收"，跨层那一半要等上面那条结构；`ids_pong` 目前只在奇数层当发起槽，不是"层 k 发、层 k+1 收"。
+- 上传腿的 45 ms DMA 仍是层内最大的一段 GPU 串行项（trace 里 router 之后 25 ms 空档 + 46 ms DMA 才开始 GEMM），与第 117 条同带，本条未动。

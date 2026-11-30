@@ -324,6 +324,94 @@ struct HostRoutedFetch {
 // port (sm_89): `packed_device`, when the caller provides it, is a device block big enough for
 // the four buffers below. The pack kernel copies them into it on the stream and one transfer brings
 // the whole block down, which is what turns four submissions into one.
+// ledger 123: the ids read-back, split into an issue and a consume.
+//
+// `fetch_ids_only` below does the whole thing in one call, and the split of its cost says why that
+// is wrong. At chunk 3037 the call is 15-19 ms while the transfer is 97 KiB, and the
+// cudaStreamSynchronize that follows it is 0.008 ms: the time is inside cudaMemcpyAsync itself.
+// That is what a pageable destination buys - the driver cannot start a DMA into pages it may have
+// to page in, so it drains the stream up to the copy and then stages the bytes through its own
+// bounce buffer, and the host pays both halves. At chunk 495 the same call is 5.2-5.9 ms, so the
+// number tracks the GPU work the copy is queued behind, not the bytes.
+//
+// So the destination is pinned and the copy goes out on a stream of its own, ordered behind the
+// router by an event. The consumer waits on that event and nothing else: it does not drain the
+// compute stream, it does not look at the upload turns and it does not touch the arena's in-flight
+// guard. Two slots, rotated by the layer's parity, are the shape the upload turns use (ledger 104):
+// slot k & 1 belongs to the layer that issued it, the other slot is free for the next issue.
+struct RouteIdsPipeline {
+    std::unique_ptr<PinnedHostBuffer> slot[2];
+    cudaEvent_t  router_done = nullptr;                 // marks the router on the compute stream
+    cudaEvent_t  landed[2]   = {nullptr, nullptr};      // the copy's completion, one per slot
+    cudaStream_t copy        = nullptr;                 // the read-back's own stream
+    std::size_t  bytes       = 0;
+    std::uint32_t layer      = 0;                       // rotation counter, one per consumed layer
+    int          pending     = -1;                      // slot holding an issued, unconsumed copy
+    bool         enabled     = true;
+
+    void build(std::size_t want) {
+        if (copy == nullptr) {
+            CUDA_CHECK(cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking));
+            CUDA_CHECK(cudaEventCreateWithFlags(&router_done, cudaEventDisableTiming));
+            for (auto& event : landed) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+            }
+        }
+        if (bytes != want) {
+            for (auto& each : slot) { each = std::make_unique<PinnedHostBuffer>(want); }
+            bytes = want;
+        }
+    }
+
+    // Issue only. Returns the host time the issue cost, or -1 when no copy was armed - a capture,
+    // the switch off, a dimension that changed, or a previous copy nobody consumed - and the caller
+    // then takes the blocking form.
+    double issue(const Tensor& ids, cudaStream_t compute) {
+        if (!enabled || ids.data == nullptr || pending >= 0) { return -1.0; }
+        cudaStreamCaptureStatus captured = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(compute, &captured) != cudaSuccess ||
+            captured != cudaStreamCaptureStatusNone) {
+            return -1.0;
+        }
+        const auto begin = std::chrono::steady_clock::now();
+        build(static_cast<std::size_t>(ids.ne[0]) * ids.ne[1] * sizeof(std::int32_t));
+        const auto index = static_cast<int>(layer & 1U);
+        CUDA_CHECK(cudaEventRecord(router_done, compute));
+        CUDA_CHECK(cudaStreamWaitEvent(copy, router_done, 0));
+        core::copy_bytes(slot[index]->data(), ids.data, bytes, core::TransferDirection::DeviceToHost,
+                         copy);
+        CUDA_CHECK(cudaEventRecord(landed[index], copy));
+        pending = index;
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin)
+            .count();
+    }
+
+    // Consume. Waits for this layer's own slot and copies it into the caller's vector; false means
+    // nothing was armed and the caller must read the ids the blocking way.
+    bool consume(std::int32_t* destination, std::size_t count) {
+        if (pending < 0) { return false; }
+        const auto index = pending;
+        pending          = -1;
+        CUDA_CHECK(cudaEventSynchronize(landed[index]));
+        std::memcpy(destination, slot[index]->data(), count * sizeof(std::int32_t));
+        ++layer;
+        return true;
+    }
+};
+
+RouteIdsPipeline& route_ids_pipeline() {
+    static thread_local RouteIdsPipeline pipeline;
+    static thread_local bool read = false;
+    if (!read) {
+        read = true;
+        // ledger 123: default on, so the same binary can A/B it with NINFER_ROUTE_IDS_PREFETCH=0
+        // against the blocking read-back it replaces.
+        const char* const value = std::getenv("NINFER_ROUTE_IDS_PREFETCH");
+        pipeline.enabled        = value == nullptr || value[0] != '0';
+    }
+    return pipeline;
+}
+
 // port (sm_89): the ids alone, in one submission. The full read-back packages x, residual, the ids
 // and the coefficients into one block and brings them down in one transfer - but that is a kernel
 // launch plus a copy, and on this driver a submission costs tens of microseconds. A layer whose
@@ -348,6 +436,28 @@ HostRoutedFetch fetch_ids_only(const ops::ExpertRoutes& routes, cudaStream_t str
     const auto fetch_done = std::chrono::steady_clock::now();
     fetch.ids_ms  = std::chrono::duration<double, std::milli>(fetch_issued - fetch_begin).count();
     fetch.wait_ms = std::chrono::duration<double, std::milli>(fetch_done - fetch_issued).count();
+    return fetch;
+}
+
+// ledger 123: the consume half of the split read-back. `issued_ms` is what the issue already cost
+// (negative when nothing was armed); the wait below is this layer's slot and nothing else, so the
+// `wait` it reports is the DMA plus whatever the router still had to finish - not the drain of the
+// compute stream, the upload turns or the arena guard, which is what the blocking form pays.
+HostRoutedFetch fetch_ids_pipelined(const ops::ExpertRoutes& routes, cudaStream_t stream,
+                                    double issued_ms) {
+    if (issued_ms < 0.0) { return fetch_ids_only(routes, stream); }
+    const auto top_k  = routes.ids.ne[0];
+    const auto tokens = routes.ids.ne[1];
+    HostRoutedFetch fetch;
+    fetch.ids_only = true;
+    fetch.ids.resize(static_cast<std::size_t>(top_k) * tokens);
+    const auto begin = std::chrono::steady_clock::now();
+    if (!route_ids_pipeline().consume(fetch.ids.data(), fetch.ids.size())) {
+        return fetch_ids_only(routes, stream);
+    }
+    fetch.ids_ms  = issued_ms;
+    fetch.wait_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin)
+                        .count();
     return fetch;
 }
 
@@ -1683,12 +1793,31 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                          core::TransferDirection::HostToDevice, execution.stream);
         CUDA_CHECK(cudaStreamSynchronize(execution.stream));
     }
+    // ledger 123: the placement vote and the pool's residency are known before the router runs, so
+    // the ids read-back can be issued behind it here and consumed at the point that needs the ids.
+    const bool streaming                = moe.stream != nullptr;
+    const bool resident                 = !streaming || moe.stream->fully_resident();
+    static const char* const ids_switch = std::getenv("NINFER_FETCH_IDS");
+    const bool ids_requested            = ids_switch == nullptr || ids_switch[0] != '0';
+    static double miss_fraction         = 0.0;
+    const bool ids_first                = ids_requested && !(miss_fraction >= 0.50);
+    // The fill drain (P2.2) and the prediction ring (P1) read pinned bytes that only the blocking
+    // read-back's stream synchronise lands, so a layer that has either keeps the old form.
+    const bool ids_pipeline =
+        predict_next == nullptr && !(streaming && moe.stream->pred_ring_armed()) &&
+        route_ids_pipeline().enabled;
     {
         const auto block = workspace.alloc_bytes(ops::topk_softmax_route_workspace_capacity_bytes(
             route_profile, columns, columns));
         MemoryArena arena(MemorySpan{block.data, block.bytes, execution.device()});
         ops::topk_softmax_route(hidden, route_profile, moe.control, routes, shared_coeff, arena,
                                 execution);
+    }
+    // ledger 123: the issue. It costs a submission and returns; the wait is the consumer's, and it
+    // is the consumer's own event rather than a drain of the compute stream.
+    double ids_issued_ms = -1.0;
+    if (!resident && ids_first && ids_pipeline) {
+        ids_issued_ms = route_ids_pipeline().issue(routes.ids, stream);
     }
     if (route_debug) {
         std::vector<std::int32_t> h_ids(static_cast<std::size_t>(top_k) * columns);
@@ -1719,8 +1848,6 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
         std::fflush(stderr);
     }
 
-    const bool streaming = moe.stream != nullptr;
-    const bool resident  = !streaming || moe.stream->fully_resident();
     {
         const auto block = workspace.alloc_bytes(ops::routed_swiglu_workspace_capacity_bytes(
             routed, ops::ExpertSubsetKind::All, DType::BF16, ops::MoeEpilogue::AddResidual, columns,
@@ -1777,17 +1904,16 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             // The vote is the previous layers' own measurement, not a constant: a pool that had to
             // hand most of a layer's routes over will do it again, and then the single-shot form is a
             // round trip cheaper because phase two is certain. NINFER_FETCH_IDS=0 forces that form.
-            static const char* const ids_switch = std::getenv("NINFER_FETCH_IDS");
-            const bool ids_requested            = ids_switch == nullptr || ids_switch[0] != '0';
-            static double miss_fraction         = 0.0;
-            const bool ids_first                = ids_requested && !(miss_fraction >= 0.50);
-            auto fetch = ids_first ? fetch_ids_only(routes, stream)
-                                   : fetch_host_routed(hidden, routes, residual, stream,
-                                                       pack_read_back ? pack_span.data : nullptr);
+            auto fetch = ids_first
+                             ? fetch_ids_pipelined(routes, stream, ids_pipeline ? ids_issued_ms : -1.0)
+                             : fetch_host_routed(hidden, routes, residual, stream,
+                                                 pack_read_back ? pack_span.data : nullptr);
             ffn_t_fetch = std::chrono::steady_clock::now();
             // ledger 105: the read-back's own two halves, taken inside the fetch. `wait` is this
             // layer's synchronise and the whole of the 485-1665 ms at chunk 4096 unless the numbers
             // say otherwise; `ids` is what the host spent getting the copy onto the stream.
+            // ledger 123: on the pipelined form `ids` is the issue only and `wait` is the layer's own
+            // slot event - the compute stream is not drained here, which is why the two are small.
             route_ids_ms  = fetch.ids_ms;
             route_wait_ms = fetch.wait_ms;
             moe.stream->prefetch_fill_apply();
