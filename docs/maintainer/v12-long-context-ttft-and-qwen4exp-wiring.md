@@ -8105,3 +8105,26 @@ BUDGET_EXPERT_MB=15000 EXPERT_HOST_MODE=pageable ROW_BLOCK=64 GAP_SPLIT=1
 **修法（未实施）**：把 turn 内的 staged op 先收集、**按 `src` 排序**，再按 `src == prev + prev.bytes` 合并成 run 后提交。slot 是连续指派的，排序后同一 bank 连续段的专家在 arena 里也连续，预期合并比数十倍，7.3 → ~20 GB/s，拷贝腿 2.0 s → ≈0.8 s。此改动不碰 slab、内核、放置；排序后仍不相邻则退回单条（最坏 = 今天）。
 
 顺带记录：`cudaMemcpyBatchAsync` 在此平台**可用**（`expert_cache.cpp:3293` 早已在用，`batch.size() >= 4` 走单次提交），`expert_stream.cpp:3521` 那句"driver refused"只对特定的 2 KiB 表复制成立，不能推广。
+
+### 2026-11-30 130. 别名是错的：pin 但不 map，213 → 592 tok/s，且 staged 归零
+
+第 127–129 条一直在"加快 CPU 往 pinned 里拷"，方向错了。本机探针（`NINFER_UPLOAD_BENCH=1`）：
+
+```
+[bench] 4 MiB into pinned: serial 7.91 GB/s | pool 5.67 GB/s
+```
+
+**pinned 写入是单核 memcpy 上限（7.9 GB/s），8 线程池更慢**；而 `cudaMemcpyBatchAsync` 从 pinned 源出发实测 **21.88 GB/s**（pageable 源只有 9.26）。所以正确的形态是：**字节常驻 pinned，RAM→VRAM 走 DMA，CPU 不参与搬运**。
+
+问题在于设备别名：pinned 层默认发布 `arena_device_`，内核于是按 980 B 的行从主机内存读专家（每行一次 PCIe），表现为"GPU 忙"，只落在 residual 里。两臂对照（3052 token，chunk 4096，pinned 30 GB）：
+
+| 别名 | prefill | staged | 上传字节 | residual |
+|---|---|---|---|---|
+| 发布 | **213.2** | 0 | 12,056 MB | 5.2% |
+| **不发布**（`NINFER_HOST_NO_ALIAS=1`） | **592.1** | **0** | 14,490.7 MB | 4.8% |
+
+同一块内存、只关别名 ⇒ **+178%**，且 `ssd=0 / ondemand=0 / staged=0` —— 三级流水里 CPU 那一段彻底消失。对照 pageable 臂 634–716（`staged=25,943`，CPU 拷 14.5 GB @7.3 GB/s）只差 8–15%，但**搬运不再占 CPU**。
+
+改动：`host_expert_residency.h` 在 `pinned_ = !block.pageable` 之后加 `if (NINFER_HOST_NO_ALIAS) arena_device_pending_ = nullptr;`，默认关（零风险），便于同二进制 A/B。
+
+**下一步**：592 → 1100+ 的余量在 host 235 ms/块（`[partition]` host=93.2%）与 block 6.4%，不在传输；先拆 host 那 235 ms。

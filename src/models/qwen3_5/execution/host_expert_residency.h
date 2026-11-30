@@ -318,6 +318,13 @@ public:
             // each slot on first fill, and no Device alias is ever published (block.device is null by
             // construction, and the pending pointer therefore stays null too).
             pinned_               = !block.pageable;
+            // Ledger 130: pin the tier, but do NOT publish the Device alias. With the alias up the
+            // kernels read host rows over PCIe one line at a time - measured 200.2 tok/s against
+            // 634.2 on the pageable arm with only a third of the host time and a 13.4% residual,
+            // i.e. the cost sat inside "GPU busy". Keeping the block pinned but unmapped makes the
+            // split path upload instead, and a pinned source batches at 21.88 GB/s (ledger 129 probe)
+            // with no CPU memcpy at all.
+            if (std::getenv("NINFER_HOST_NO_ALIAS") != nullptr) { arena_device_pending_ = nullptr; }
             std::fprintf(stderr,
                          "[warm] arena block taken: kind=%s bytes=%llu slots=%u routed=%u "
                          "device_alias=%s (published on first use)\n",
