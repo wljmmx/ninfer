@@ -108,6 +108,95 @@ std::size_t ArtifactExpertReader::complete_entry(
     states.clear();
     return total;
 }
+
+std::size_t ArtifactExpertReader::fill_entries_deep(const ExpertFileEntry* const* entries,
+                                                    std::byte* const* destinations,
+                                                    std::size_t count, unsigned lane,
+                                                    unsigned depth) const {
+    if (count == 0 || depth == 0) { return 0; }
+#ifndef _WIN32
+    // The lane queue is the Windows overlapped one; elsewhere the caller's memcpy stays.
+    (void)entries;
+    (void)destinations;
+    (void)lane;
+    return 0;
+#else
+    struct Job {
+        std::size_t   file_index = 0;
+        std::uint64_t offset     = 0;
+        std::byte*    destination = nullptr;
+        std::size_t   bytes      = 0;
+        bool          direct     = false;
+    };
+    // Plan first: every slice of every entry, in issue order. Planning is what resolve() is for, and
+    // doing it up front is what keeps the queue full - the reads below only start and join.
+    std::vector<Job> jobs;
+    jobs.reserve(count * 2);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (entries[i] == nullptr || destinations[i] == nullptr) { return 0; }
+        const auto& entry = *entries[i];
+        std::byte*  base  = destinations[i];
+        for (const auto& chunk : entry.chunks) {
+            if (chunk.image_offset > entry.image_bytes ||
+                chunk.bytes > entry.image_bytes - chunk.image_offset) {
+                return 0;
+            }
+            for (const auto& segment : resolve(chunk.file_index, chunk.file_offset, chunk.bytes)) {
+                Job job;
+                job.file_index = segment.file_index;
+                job.offset     = segment.file_offset;
+                job.destination =
+                    base + chunk.image_offset + segment.destination_offset;
+                job.bytes  = static_cast<std::size_t>(segment.bytes);
+                job.direct = direct_aligned(mode_, job.offset, job.bytes, job.destination);
+                jobs.push_back(job);
+            }
+        }
+    }
+    struct Pending {
+        std::unique_ptr<DirectReadState> state;
+        Job                              job;
+    };
+    std::vector<Pending> in_flight;
+    in_flight.reserve(depth);
+    std::size_t next = 0;
+    try {
+        while (next < jobs.size() || !in_flight.empty()) {
+            while (next < jobs.size() && in_flight.size() < depth) {
+                Pending pending;
+                pending.state = std::make_unique<DirectReadState>();
+                pending.job   = jobs[next++];
+                file(pending.job.file_index)
+                    .begin_lane_read(lane, pending.job.offset,
+                                     {pending.job.destination, pending.job.bytes}, *pending.state,
+                                     pending.job.direct);
+                in_flight.push_back(std::move(pending));
+            }
+            // Retire what has landed before blocking, so the window slides instead of waiting on a
+            // read that was issued last.
+            std::size_t retired = in_flight.size();
+            for (std::size_t i = 0; i < in_flight.size(); ++i) {
+                if (!file(in_flight[i].job.file_index).direct_read_ready(*in_flight[i].state)) {
+                    continue;
+                }
+                retired = i;
+                break;
+            }
+            if (retired == in_flight.size()) { retired = 0; }
+            const auto got = file(in_flight[retired].job.file_index)
+                                 .complete_lane_read(*in_flight[retired].state);
+            if (got != in_flight[retired].job.bytes) { return 0; }
+            in_flight.erase(in_flight.begin() + static_cast<std::ptrdiff_t>(retired));
+        }
+    } catch (const std::exception&) {
+        // A leg that cannot drive its own reads is a fallback, not a failure: the caller rewrites
+        // the entries with its own copy, so partially filled images are harmless.
+        return 0;
+    }
+    return count;
+#endif
+}
+
 InputFile& ArtifactExpertReader::file(std::size_t file_index) const {
     if (file_index >= files_.size()) {
         throw std::invalid_argument("expert read names an absent artifact file");

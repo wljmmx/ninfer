@@ -149,6 +149,12 @@ InputFile::~InputFile() {
 #ifdef _WIN32
     if (view_ != nullptr) { ::UnmapViewOfFile(view_); }
     if (mapping_ != nullptr) { ::CloseHandle(static_cast<HANDLE>(mapping_)); }
+    for (void* handle : lane_buffered_) {
+        if (handle != nullptr) { ::CloseHandle(static_cast<HANDLE>(handle)); }
+    }
+    for (void* handle : lane_direct_) {
+        if (handle != nullptr) { ::CloseHandle(static_cast<HANDLE>(handle)); }
+    }
     if (direct_file_ != nullptr) { ::CloseHandle(static_cast<HANDLE>(direct_file_)); }
     if (file_ != nullptr) { ::CloseHandle(static_cast<HANDLE>(file_)); }
 #else
@@ -410,5 +416,101 @@ bool InputFile::wait_direct_read(const DirectReadState& state, unsigned timeout_
     return true;
 #endif
 }
+
+#ifdef _WIN32
+namespace {
+// The lane handle set for one (file, lane, kind). Opened on first use; a buffered handle may be
+// read concurrently because every read carries its own OVERLAPPED offset.
+HANDLE open_lane_handle(const std::filesystem::path& path, bool direct) {
+    DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED;
+    if (direct) { flags |= FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN; }
+    return ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, flags,
+                         nullptr);
+}
+} // namespace
+
+void InputFile::begin_lane_read(unsigned lane, std::uint64_t offset,
+                               std::span<std::byte> destination, DirectReadState& state,
+                               bool direct) const {
+    if (offset > bytes_ || destination.size() > bytes_ - offset) {
+        throw ArtifactError(path_.string() + ": lane read exceeds file length");
+    }
+    auto& handles = direct ? lane_direct_ : lane_buffered_;
+    {
+        std::lock_guard<std::mutex> guard(lane_mutex_);
+        if (handles.size() <= lane) { handles.resize(std::size_t{lane} + 1, nullptr); }
+        if (handles[lane] == nullptr) {
+            HANDLE opened = open_lane_handle(path_, direct);
+            if (opened == INVALID_HANDLE_VALUE) { fail(path_, "open lane"); }
+            handles[lane] = opened;
+        }
+    }
+    HANDLE handle    = static_cast<HANDLE>(handles[lane]);
+    OVERLAPPED* op   = static_cast<OVERLAPPED*>(state.op_);
+    HANDLE event     = static_cast<HANDLE>(state.op_event_);
+    *op              = OVERLAPPED{};
+    overlapped_offset(*op, offset);
+    op->hEvent       = event;
+    state.file_      = handle;
+    if (!::ResetEvent(event)) { fail(path_, "reset lane event"); }
+    DWORD read = 0;
+    state.inline_completed_ = false;
+    state.inline_bytes_     = 0;
+    const BOOL started =
+        ::ReadFile(handle, destination.data(), static_cast<DWORD>(destination.size()), &read, op);
+    if (started) {
+        state.inline_completed_ = true;
+        state.inline_bytes_     = read;
+        return;
+    }
+    const auto error = ::GetLastError();
+    if (error == ERROR_IO_PENDING) {
+        state.issued_ = true;
+        return;
+    }
+    if (error == ERROR_HANDLE_EOF) {
+        state.inline_completed_ = true;
+        state.inline_bytes_     = 0;
+        return;
+    }
+    ::SetLastError(static_cast<DWORD>(error));
+    fail(path_, "begin lane read");
+}
+
+std::size_t InputFile::complete_lane_read(DirectReadState& state) const {
+    if (state.inline_completed_) {
+        state.inline_completed_ = false;
+        return state.inline_bytes_;
+    }
+    if (!state.issued_) { throw ArtifactError(path_.string() + ": no lane read in flight"); }
+    OVERLAPPED* op    = static_cast<OVERLAPPED*>(state.op_);
+    DWORD received    = 0;
+    const BOOL joined = ::GetOverlappedResult(static_cast<HANDLE>(state.file_), op, &received, TRUE);
+    state.issued_     = false;
+    if (!joined) {
+        const auto error = ::GetLastError();
+        if (error == ERROR_HANDLE_EOF) { return 0; }
+        ::SetLastError(static_cast<DWORD>(error));
+        fail(path_, "complete lane read");
+    }
+    return received;
+}
+#else
+void InputFile::begin_lane_read(unsigned lane, std::uint64_t offset,
+                                std::span<std::byte> destination, DirectReadState& state,
+                                bool direct) const {
+    (void)lane;
+    (void)direct;
+    // POSIX has no lane queue here: the read completes inside complete_lane_read.
+    state.offset_      = offset;
+    state.destination_ = destination.data();
+    state.requested_   = destination.size();
+}
+
+std::size_t InputFile::complete_lane_read(DirectReadState& state) const {
+    read_exact(state.offset_, {state.destination_, state.requested_});
+    return state.requested_;
+}
+#endif
 
 } // namespace ninfer::artifact

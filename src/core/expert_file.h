@@ -101,6 +101,23 @@ public:
         (void)destination;
         return false;
     }
+    // Ledger 113: the deep form of read_entry for a producer that can keep many reads in flight.
+    // `lane` names the calling worker's own handle set (one queue per worker), `depth` is how many
+    // reads that worker may have outstanding at once, and each entry lands straight in its
+    // destination - the destination is the tier's pinned slot, so the SSD -> RAM leg and the
+    // RAM -> VRAM leg read the same bytes in the same place. Returns the number of entries it
+    // filled; 0 means "this source cannot drive its own I/O" and the caller keeps its own copy
+    // (the Host replica answers that way: its bytes are already in RAM).
+    virtual std::size_t fill_entries_deep(const ExpertFileEntry* const* entries,
+                                          std::byte* const* destinations, std::size_t count,
+                                          unsigned lane, unsigned depth) const {
+        (void)entries;
+        (void)destinations;
+        (void)count;
+        (void)lane;
+        (void)depth;
+        return 0;
+    }
 };
 
 // port (sm_89): a pinned RAM tier the Device uploader can read from, when one exists. The host tier

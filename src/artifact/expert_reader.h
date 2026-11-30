@@ -5,7 +5,8 @@
 #include "core/expert_file.h"
 
 #include <filesystem>
-#include <memory>`r`n#include <unordered_map>
+#include <memory>
+#include <unordered_map>
 #include <optional>
 #include <span>
 #include <vector>
@@ -80,6 +81,15 @@ public:
                      std::vector<std::unique_ptr<DirectReadState>>& states) const override;
     std::size_t complete_entry(
         std::vector<std::unique_ptr<DirectReadState>>& states) const override;
+
+    // Ledger 113: the fill leg's deep read. One call fills `count` expert images into their
+    // destinations on one lane, keeping up to `depth` reads in flight; see
+    // ExpertBlobReader::fill_entries_deep. Buffered and overlapped, because a slot image is a set
+    // of plane offsets that are not page multiples - no page cache is bypassed, the I/O is simply
+    // no longer one read waited on before the next.
+    std::size_t fill_entries_deep(const ExpertFileEntry* const* entries,
+                                 std::byte* const* destinations, std::size_t count, unsigned lane,
+                                 unsigned depth) const override;
     [[nodiscard]] const Reader& reader() const noexcept { return reader_; }
 
 private:

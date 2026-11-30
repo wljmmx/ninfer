@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <mutex>
 #include <span>
+#include <vector>
 
 namespace ninfer::artifact {
 
@@ -83,6 +84,19 @@ public:
     // Returns false only on timeout; the read stays in flight then.
     [[nodiscard]] bool wait_direct_read(const DirectReadState& state, unsigned timeout_ms) const;
 
+    // Ledger 113: the deep fill leg. `lane` names one producer thread and owns its own handles, so
+    // the kernel sees one queue per worker instead of every read of every worker behind one; the
+    // reads are buffered (an expert's plane offsets and lengths are not page multiples, so
+    // FILE_FLAG_NO_BUFFERING cannot express them) and overlapped, which is what lets one lane keep
+    // dozens of them in flight. `direct` picks the NO_BUFFERING handle for a segment that happens
+    // to be page aligned on both ends, so a reader configured for ReadMode::Direct still bypasses
+    // the page cache where the layout allows it.
+    void begin_lane_read(unsigned lane, std::uint64_t offset, std::span<std::byte> destination,
+                         DirectReadState& state, bool direct = false) const;
+    // Joins one lane read on the handle that issued it (not on direct_file_, which one lane may not
+    // own). Returns the bytes produced.
+    [[nodiscard]] std::size_t complete_lane_read(DirectReadState& state) const;
+
     // port (sm_89): read-only view of the whole object, created on first use. A bank that lives in
     // one object can then be addressed where it already is instead of being copied into an arena
     // slot - the copy is what made the host tier pay 20 ms per layer. Null when the mapping fails,
@@ -97,6 +111,11 @@ private:
 #ifdef _WIN32
     void* file_               = nullptr;  // HANDLE, buffered positional reads
     mutable void* direct_file_ = nullptr; // HANDLE, FILE_FLAG_NO_BUFFERING positional reads
+    // Ledger 113: one handle set per fill lane, opened on first use. `lane_mutex_` guards the vector
+    // itself (a lane can be created while another is reading), never the reads.
+    mutable std::mutex lane_mutex_;
+    mutable std::vector<void*> lane_buffered_;
+    mutable std::vector<void*> lane_direct_;
 #else
     int fd_                = -1;
     mutable int direct_fd_ = -1;

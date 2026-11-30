@@ -2046,15 +2046,19 @@ std::vector<std::uint64_t> bank_generation;
                 std::uint64_t arena_bytes = 0;
                 const auto* arena_image =
                     arena_source->arena_image(key.bank, key.expert, arena_bytes);
-                // Every Nth arena hit is deliberately served from the artifact instead, so the cold
-                // side of the warm-tier decision keeps producing a number while the warm side is
-                // winning. A controller that only measures the path it chose cannot tell when the
-                // chosen path stops being the right one (1y.7 step 3f).
+                // Ledger 113: every Nth arena hit USED to be served from the artifact on purpose, so
+                // the cold side of the warm-tier decision kept producing a number while the warm side
+                // won (1y.7 step 3f). That default made the invariant "SSD -> RAM -> VRAM" false by
+                // design: on the 452-token prompt it was 352 MB of the 398 MB that `[upload-src]`
+                // called `ssd`, i.e. every upload's 64th was an artifact read with the slot sitting
+                // right there. A measurement that costs the run it measures is only right when asked
+                // for, so the probe is now opt-in: NINFER_ARENA_PROBE=N turns it on, absent means a
+                // host slot is always answered with "RAM copy".
                 static const std::uint64_t probe_every = [] {
                     const char* value = std::getenv("NINFER_ARENA_PROBE");
                     return value != nullptr && *value != '\0'
                                ? std::strtoull(value, nullptr, 10)
-                               : std::uint64_t{64};
+                               : std::uint64_t{0};
                 }();
                 static std::uint64_t arena_hits_seen = 0;
                 bool probe_cold = false;
@@ -2139,6 +2143,14 @@ std::vector<std::uint64_t> bank_generation;
             std::vector<ExpertBlobSpan> direct;
             if (file_reader->spans(*file, direct) && !direct.empty()) {
                 ++stat_direct;
+                // Ledger 113: which upload took the artifact with a tier present, said per expert
+                // rather than as a total, so a leg the counters cannot name is not left to guesswork.
+                static const bool detail = std::getenv("NINFER_UPLOAD_SRC_DETAIL") != nullptr;
+                if (detail) {
+                    std::fprintf(stderr, "[upload-ssd] bank=%u expert=%u tier=%d\n", key.bank,
+                                 key.expert, arena_source != nullptr ? 1 : 0);
+                    std::fflush(stderr);
+                }
                 // Ledger 110: this branch memcpys out of the artifact's own mapping - a page-cache
                 // read issued on the upload's critical path, which is the (ii) source B forbids. It is
                 // counted here rather than changed: the fix is the next item's async SSD -> RAM leg.
@@ -2243,7 +2255,16 @@ std::vector<std::uint64_t> bank_generation;
                 // owns one slab and one event. See the cursor in the turn loop.
                 {
                     const auto read_begin = std::chrono::steady_clock::now();
-                    if (!join_prefetch(key, host_base, static_cast<std::size_t>(file->image_bytes))) {
+                    static const bool detail = std::getenv("NINFER_UPLOAD_SRC_DETAIL") != nullptr;
+                    const bool joined =
+                        join_prefetch(key, host_base, static_cast<std::size_t>(file->image_bytes));
+                    if (detail) {
+                        std::fprintf(stderr, "[upload-ssd] bank=%u expert=%u tier=%d joined=%d\n",
+                                     key.bank, key.expert, arena_source != nullptr ? 1 : 0,
+                                     joined ? 1 : 0);
+                        std::fflush(stderr);
+                    }
+                    if (!joined) {
                         file_reader->read_entry(
                             *file, {host_base, static_cast<std::size_t>(file->image_bytes)});
                         // Ledger 110: a buffered read of the artifact, issued here and waited on before

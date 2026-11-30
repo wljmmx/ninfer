@@ -4413,6 +4413,13 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     }
     if (host_ != nullptr && std::getenv("NINFER_SKIP_HOST_FILL") == nullptr) {
         static thread_local std::vector<std::uint8_t> in_wanted;
+        // Ledger 113: the targets are the union of this step's routes and the set the pool installs.
+        // The pool's set can name experts the routes do not (the ranking and the previous set fill
+        // the cap once the routes have taken their seats), and every member of it is uploaded - so
+        // the RAM leg has to hold those too, or the upload reads the artifact for bytes the tier
+        // could hold. That leg measured 81 uploads / 46.5 MB on the 452-token prompt, 3 per layer,
+        // each of them `[arena-miss] ... why=no slot`: not the arena refusing, the fill never asked.
+        static thread_local std::vector<std::int32_t> candidates;
         if (in_wanted.size() != count_) { in_wanted.assign(count_, 0); }
         for (std::size_t index = 0; index < split_.size(); ++index) {
             auto& targets = split_host_targets_[index];
@@ -4421,7 +4428,20 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             for (const auto expert : wanted[index]) {
                 if (expert < in_wanted.size()) { in_wanted[expert] = 1; }
             }
-            for (const auto expert : distinct) {
+            candidates.assign(distinct.begin(), distinct.end());
+            // Ledger 113: on a seat-window step the pool also seats `wanted` members the routes do
+            // not name (the ranking and the previous set fill the cap once the routes have taken
+            // their seats), and those are uploaded all the same. Without them the tier answered
+            // "no slot" for 3 experts a layer - 81 uploads / 46.5 MB on the 452-token prompt - and
+            // the upload read the artifact. The union is taken only here: a decode step's `wanted`
+            // is the held set, so filling it would turn the tier over on every token (measured:
+            // decode 4.0 -> 1.6 tok/s) for bytes the pool already holds.
+            if (tokens > kSplitSetUpdateTokens) {
+                candidates.insert(candidates.end(), wanted[index].begin(), wanted[index].end());
+            }
+            std::sort(candidates.begin(), candidates.end());
+            candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+            for (const auto expert : candidates) {
                 const auto id = static_cast<std::uint32_t>(expert);
                 // port (sm_89): the question is "will the pool SEAT this route", not "does the pool
                 // hold it now". The set this answer belongs to is installed a few hundred lines
@@ -4459,7 +4479,17 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                 // ... refused=no slot`, `[upload-src] ssd=` the whole turn). The exception is the
                 // second-chance leg of a decode step, whose target set is the routes the pool is
                 // about to take itself - that one is left exactly as it was.
-                const bool ram_tier = seat_window ? true : !pool_serves;
+                // Ledger 113: a prefill step uploads every member of the pool's set, so the tier must
+                // answer for those too; a decode step's `wanted` is the held set it already has, and
+                // filling all of it would turn the tier over on every token (measured: 4.0 -> 1.6
+                // tok/s). What a decode step does upload is the members with no pool slot yet - the
+                // same predicate the upload byte count uses - so the tier takes exactly those.
+                const bool pool_seat =
+                    tokens > kSplitSetUpdateTokens && id < in_wanted.size() && in_wanted[id] != 0;
+                const bool uploading =
+                    cache_ != nullptr &&
+                    !cache_->offset(ExpertCacheKey{split_[index].bank, id}).has_value();
+                const bool ram_tier = seat_window ? true : (!pool_serves || pool_seat || uploading);
                 if (ram_tier) { targets.push_back(expert); }
             }
             // A run's complement can be wider than the tier's dynamic range: three runs price their

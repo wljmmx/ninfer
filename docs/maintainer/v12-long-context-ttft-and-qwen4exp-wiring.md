@@ -7165,3 +7165,48 @@ BUDGET_EXPERT_MB=15000 EXPERT_HOST_MODE=pageable ROW_BLOCK=64 GAP_SPLIT=1
 - decode 与长序列贪心流按第 111 条的口径**不是**守恒量，未作门禁；本条 decode 路径（`tokens=1` ⇒ `seat_window` 假）在构造上不经过 `room`/`begin_step`/`submit_fill`，只经过 `fill_parallel`（小集合走串行分支）。
 - 单测：`ninfer_expert_cache_test` 在本树**链接失败**（`ninfer_core.lib` 缺 `DirectReadState` 析构，既有问题，早于本条，产品目标不受影响），未作门禁；`ninfer_expert_cache_per_bank_test` 旧二进制 exit=0。
 - 全部跑法 `Start-Process + WaitForExit(ms)`，超时 `taskkill /T /F`：本条所有跑都落在上限内，没有触发 kill。
+
+### 2026-11-30 113. 余下的 artifact 腿是「1/64 采样探针 + 填充目标漏掉池集合」，`src_ssd` 398.3 -> 0、`ondemand` 718 -> 0；SSD->RAM 生产者改成 4 lane × 深度 32 的重叠队列（实测 10.8-11.8 GB/s），预填充 452 档 31.2 -> 36.5、3493 档 72.0 -> 94.5
+
+**A. 结论**
+
+1. **「每 64 键仍读 0.45 MB」的第一段是探针，不是腿**：`expert_cache.cpp:2053` 的 `NINFER_ARENA_PROBE` 默认 **64**，即每第 64 个 arena 命中被**故意**改读 artifact（1y.7 step 3f 的冷热对照）。452 档实测：`ssd=398.3MB / ondemand=718` 里 **352.0 MB 是它**（`NINFER_ARENA_PROBE=0` 时降到 46.4/81，ram 同时 22189.2 -> 22541.1）。改为**显式才开**（缺省 0）后，有主机槽位时的答案恒为「RAM 副本」。
+2. **剩下的 46.4 MB / 81 次是填充目标漏了池自己的集合**：`[arena-miss] bank=66 expert=60 why=no slot live=338`（打点后全量 81 条全是 `no slot`，非拒绝分支），而 `[host-fill] bank=66 targets=338` 里确实没有 60。成因：填充只遍历本步的 `distinct` 路由，池却还会坐上 `wanted` 里路由没点名的成员（排名/上一步集合补满 cap），并用 `install` 语义让 `pool_serves` 答「池会坐」，于是上传时 tier 无副本。修法：预填充步的目标取 `distinct ∪ wanted`（`expert_stream.cpp:4431-4444` 的 `candidates`），且任何步都补上 `cache_->offset(key)` 为空（即本步真要搬）的成员（`:4482-4490` 的 `uploading`）。**decode 不能整集填**（实测 4.0 -> 1.6 tok/s），故只按「没有池槽位」这一谓词填，decode 仍 4.0。
+3. **生产者的墙是「一次一个读」而不是设备**：改成 4 个 lane（`NINFER_HOST_FILL_THREADS`，缺省 4）、每 lane 深度 32（新 `NINFER_HOST_FILL_DEPTH`）、每 lane 自己的一套重叠句柄（`InputFile::begin_lane_read`，页对齐段走 `NO_BUFFERING` lane，其余走 buffered lane，两者都用 OVERLAPPED 事件队列，窗口内按事件就绪退休），读落在 tier 自己的 pinned slot 上——也就是 VRAM 腿读的同一块，两级流水不再经 bounce。
+
+**B. 改了什么（8 个文件，未碰内核、未改计数器含义）**
+
+| 位置 | 改动 |
+|---|---|
+| `expert_cache.cpp:2049-2062` | 探针缺省 64 -> 0（`NINFER_ARENA_PROBE=N` 才开）；`[upload-ssd]`/`[arena-miss]` 打点（`NINFER_UPLOAD_SRC_DETAIL=1`） |
+| `expert_stream.cpp:4431-4444` | 填充目标 = `distinct ∪ wanted`（`tokens > 8` 的预填充步） |
+| `expert_stream.cpp:4482-4490` | `ram_tier` 增加「池没有槽位（`offset()` 为空）就填」，decode 由此拿到 0 artifact 且不换 tier |
+| `expert_file.h` / `expert_reader.{h,cpp}` | 新虚函数 `fill_entries_deep(entries, destinations, count, lane, depth)`：一次规划全部 slice，窗口内保持 `depth` 个重叠读，返回填好的条数；`ArtifactExpertReader` 实现，Host replica 缺省返回 0（走自己的 memcpy） |
+| `file_io.{h,cpp}` | `InputFile::begin_lane_read/complete_lane_read` + 每 lane 的 buffered/direct 句柄表（析构关闭）；`[host-fill-io]` 计量 `NINFER_HOST_FILL_TRACE` |
+| `host_expert_residency.h` | `fill_threads_` 缺省 3 -> 4、`fill_depth_` 缺省 32；`fill_parallel` 第二阶段改为逐 lane 调 `fill_entries_deep`（源不能自己驱 I/O 时回落到原 span memcpy）；把 phase-2 秒数与字节累计成 `fill_io_bytes_/fill_io_seconds_` |
+
+**C. 实测（RTX 4090 / sm_89 / `qwen4exp-iq3_xxs-v6` / WINDOW=1 / pageable / 无 ARENA / BUDGET 15000 / ROW_BLOCK 64 / chunk 4096）**
+
+| 项 | 改前（HEAD d90819993） | 改后 |
+|---|---|---|
+| `[upload-src] cum` 452 档 | ram 22189.2 / **ssd 398.3** / **ondemand 718** | ram 22587.5 / **ssd 0.000** / **ondemand 0** |
+| 同 3493 档 | ram 28472.9 / **ssd 501.2** / **ondemand 918** | ram 28974.1 / **ssd 0.000** / **ondemand 0** |
+| 预填充 452（497 token） | 31.2 tok/s（15.9 s） | **35.0-39.5（中位 36.5）**，7 次取中位 |
+| 预填充 3493 | 72.0 tok/s（48.5 s） | **92.3 / 94.5 tok/s**（42.2 / 41.5 s） |
+| decode 200（351 token 提示词） | 4.0 tok/s | **4.0 / 3.6 / 4.0**（同臂） |
+
+- 生产者吞吐（把 tier 压到 2359 座，专家必然不常驻，`NINFER_EXPERT_HOST_ARENA_MB=1500`）：`[host-fill-io] lanes=4 depth=32`，每 bank **10.8-11.8 GB/s**（buffered lane），`NINFER_EXPERT_IO=direct` 同臂 10.6-11.6 GB/s；常驻臂每 bank 12-15 GB/s（页缓存热）。该 1.5 GB 配置其后以 `every slot is in flight` 退出——那是 tier 小于本步 distinct 的必然，不是本条引入。
+- 这一档的数是**搬运腿的速度**而不是冷设备速度：工件 22.8 GiB 在 64 GiB 机器上页缓存基本装得下，buffered 与 NO_BUFFERING 同带即为证据；设备侧真值需冷缓存，未测。
+
+**D. 仍开放**
+
+1. 常驻臂的填充字节比上传字节多（452 档读 34.2 GB、传 22.6 GB）：`distinct` 是三条 run 的并集，而 gate/up 只跑自己的路由；按 run 自己的路由填可省约 1/3 的读（页缓存热，故本条没测出时间差）。
+2. 层墙仍是内核（第 109 条 410 ms/层）与 `ffn.ensure`；本条只动了 SSD->RAM 这一腿。
+3. tier 小于本步 distinct 时仍会 `every slot is in flight` 退出（第 112 条既有形状），需要一个「按缺口分块填」的策略，不属于本条。
+
+**E. 门禁**
+
+- golden 24 id：`760 1156 369 9859 264 4145 3296 883 264 328 895 938 5968 1 318 7949 4816 310 381 264 82170 364 328 895`——**MATCH**（窗口臂）。
+- PPL（第 107 条口径：`--context 4096 --stride 2048 --kv-dtype bf16`，`ppl_slice.txt`，5537 token / 2 窗口）：**504.8674**（窗口臂）。对第 112 条同臂 506.823470 为 **-0.386%**，对第 107 条基线 503.5402 为 **+0.26%**；第 111 条已记录该工件长序列对放置敏感（仅座位窗口就 +0.65%），本条又改了 tier 常驻集合，故落在这个带内；同配置自身重复跑（第 111 条）噪声底 0.04%，本次未复跑第二遍。
+- decode 与长序列贪心流按第 111 条口径不是守恒量，未作门禁。
+- 全部跑法 `Start-Process + WaitForExit(ms)`，超时 `taskkill /T /F`：无一次触发 kill；中途一次 300 s 挂死是**旧目标文件混编**（同树 `entry length differs from directory` + 0xC0000374），`ninja -t clean ninfer` 全量重编后消失，非本条逻辑。

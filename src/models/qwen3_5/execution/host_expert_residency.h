@@ -162,10 +162,20 @@ public:
         // three threads faulting three of the same run's slots measured 2.5x that on this box. The
         // phase split below (claim -> read -> bind) is what makes the reads independent: after the
         // claims are placed, nothing about them can move, and the bytes are pure copies into slots.
+        //
+        // Ledger 113: four lanes, and each lane now drives its own overlapped queue of `fill_depth_`
+        // reads on its own handles (see InputFile::begin_lane_read). The store is NVMe with a deep
+        // queue; one read waited on before the next is what capped this leg, not the device.
+        fill_threads_ = 4;
         if (const char* value = std::getenv("NINFER_HOST_FILL_THREADS");
             value != nullptr && *value != '\0') {
             fill_threads_ = static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10));
             fill_threads_ = std::min<std::uint32_t>(std::max<std::uint32_t>(fill_threads_, 1U), 8U);
+        }
+        if (const char* value = std::getenv("NINFER_HOST_FILL_DEPTH");
+            value != nullptr && *value != '\0') {
+            fill_depth_ = static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10));
+            fill_depth_ = std::min<std::uint32_t>(std::max<std::uint32_t>(fill_depth_, 1U), 64U);
         }
         // port (sm_89), ledger 98: the tier prices and lays out each bank at its OWN stride.
         // `slot_bytes_` stays the MAX stride and is only an upper bound now (warm scratch, the
@@ -1120,19 +1130,83 @@ public:
             }
         };
         const auto threads = std::min<std::size_t>(fill_threads_, fill_jobs_.size());
+        // Ledger 113: the read itself is a deep queue per lane. Each worker resolves its slice into
+        // (offset, slot bytes) and keeps `fill_depth_` overlapped reads in flight on handles only it
+        // uses, so the device sees `threads` queues instead of one. The reads land in the tier's own
+        // pinned slots - the same bytes the VRAM leg copies out of - so the two legs overlap without
+        // a staging bounce. A source that cannot drive its own I/O (the Host replica) returns 0 and
+        // the slice keeps the span memcpy below, which is exactly its right answer.
+        const auto read_begin = std::chrono::steady_clock::now();
+        std::atomic<std::uint64_t> deep_bytes{0};
+        const auto deep_slice = [&](std::size_t begin, std::size_t end, unsigned lane) {
+            std::vector<const ExpertFileEntry*> entries;
+            std::vector<std::byte*>             destinations;
+            entries.reserve(end - begin);
+            destinations.reserve(end - begin);
+            std::uint64_t planned = 0;
+            for (std::size_t i = begin; i < end; ++i) {
+                const auto& job = fill_jobs_[i];
+                if (job.cached) { continue; }
+                entries.push_back(&files_[index].experts[job.expert]);
+                destinations.push_back(arena_ + slot_offset_[job.slot]);
+                planned += files_[index].experts[job.expert].image_bytes;
+            }
+            if (entries.empty()) { return; }
+            if (reader_->fill_entries_deep(entries.data(), destinations.data(), entries.size(), lane,
+                                           fill_depth_) == entries.size()) {
+                deep_bytes.fetch_add(planned);
+                return;
+            }
+            copy_slice(begin, end);
+        };
         if (threads <= 1 || fill_jobs_.size() < kParallelFillFloor) {
-            copy_slice(0, fill_jobs_.size());
+            deep_slice(0, fill_jobs_.size(), 0);
         } else {
             std::vector<std::thread> pool;
             pool.reserve(threads);
             for (std::size_t t = 0; t < threads; ++t) {
                 const auto begin = fill_jobs_.size() * t / threads;
                 const auto end   = fill_jobs_.size() * (t + 1) / threads;
-                pool.emplace_back(copy_slice, begin, end);
+                pool.emplace_back(deep_slice, begin, end, static_cast<unsigned>(t));
             }
             for (auto& thread : pool) { thread.join(); }
         }
+        const auto read_seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - read_begin).count();
+        fill_io_bytes_   += deep_bytes.load();
+        fill_io_seconds_ += read_seconds;
+        {
+            static const bool trace = std::getenv("NINFER_HOST_FILL_TRACE") != nullptr;
+            if (trace) {
+                const auto moved = deep_bytes.load();
+                std::fprintf(stderr,
+                             "[host-fill-io] bank=%u experts=%zu lanes=%zu depth=%u bytes=%.1fMB "
+                             "ms=%.1f gbps=%.2f | cum bytes=%.1fMB ms=%.0f gbps=%.2f\n",
+                             index, experts.size(), threads, fill_depth_,
+                             static_cast<double>(moved) / (1024.0 * 1024.0),
+                             read_seconds * 1000.0,
+                             read_seconds > 0.0
+                                 ? static_cast<double>(moved) / read_seconds / 1e9
+                                 : 0.0,
+                             static_cast<double>(fill_io_bytes_) / (1024.0 * 1024.0),
+                             fill_io_seconds_ * 1000.0,
+                             fill_io_seconds_ > 0.0
+                                 ? static_cast<double>(fill_io_bytes_) / fill_io_seconds_ / 1e9
+                                 : 0.0);
+                std::fflush(stderr);
+            }
+        }
         if (failed.load()) { throw std::runtime_error(failure); }
+        // Ledger 113: what this fill was asked for and what it placed, so a "no slot" at upload time
+        // can be told apart from "was never a target".
+        {
+            static const bool detail = std::getenv("NINFER_UPLOAD_SRC_DETAIL") != nullptr;
+            if (detail) {
+                std::fprintf(stderr, "[host-fill] bank=%u targets=%zu jobs=%zu reads=%zu\n", index,
+                             experts.size(), fill_jobs_.size(), fill_spans_.size());
+                std::fflush(stderr);
+            }
+        }
         // Phase 3: everything the serial fill did after the bytes were in place.
         std::lock_guard<std::mutex> guard(mutex_);
         auto& s = state_[index];
@@ -1303,6 +1377,21 @@ public:
         static const bool trace = std::getenv("NINFER_ARENA_TRACE") != nullptr;
         static std::vector<std::uint8_t> traced;
         const auto refuse = [&](const char* why) {
+            // Ledger 113: the reasons the uploader's question is answered "no slot". The once per
+            // bank line above is a bisect aid; this one names every refusal, which is what a leg the
+            // byte counters cannot name has to be diagnosed from.
+            static const bool detail = std::getenv("NINFER_UPLOAD_SRC_DETAIL") != nullptr;
+            if (detail) {
+                std::uint32_t live = 0;
+                if (bank < state_.size()) {
+                    for (const auto s : state_[bank].slot_of) {
+                        if (s != kNone) { ++live; }
+                    }
+                }
+                std::fprintf(stderr, "[arena-miss] bank=%u expert=%u why=%s live=%u\n", bank, expert,
+                             why, live);
+                std::fflush(stderr);
+            }
             if (trace && bank < 64 && (traced.size() <= bank || traced[bank] == 0)) {
                 if (traced.size() <= bank) { traced.assign(std::size_t{bank} + 1, 0); }
                 traced[bank] = 1;
@@ -2463,7 +2552,13 @@ private:
     // `fill_spans_` are per-call scratch, used only between the claim and bind phases, so they never
     // overlap between two fills; the queue below is the one thing the layer thread and the producer
     // share.
-    std::uint32_t fill_threads_ = 3;
+    std::uint32_t fill_threads_ = 4;
+    // Ledger 113: how many reads one lane keeps in flight (NINFER_HOST_FILL_DEPTH, default 32).
+    std::uint32_t fill_depth_ = 32;
+    // Ledger 113: what the deep leg actually moved and how long it took, summed over every fill
+    // (NINFER_HOST_FILL_TRACE prints both). Counters, not decisions: nothing reads them.
+    std::uint64_t fill_io_bytes_   = 0;
+    double        fill_io_seconds_ = 0.0;
     std::vector<FillJob> fill_jobs_;
     std::vector<ExpertBlobSpan> fill_spans_;
     std::vector<std::uint8_t> step_protect_;
