@@ -8086,3 +8086,22 @@ BUDGET_EXPERT_MB=15000 EXPERT_HOST_MODE=pageable ROW_BLOCK=64 GAP_SPLIT=1
 **与第 127 条的对照**：bounce 25,943 次、14,484.7 MB —— 与并集 25,443 对、16,199 MiB 几乎相等 ⇒ **今天的 bounce 就是"把块并集逐个专家搬了一遍"**，一次没省。这正是 ②"块入口一次入队、按 bank 连续 run"要消掉的东西。
 
 本次改动为观测（`NINFER_UNION_LIST`），默认关闭，24 id 未受影响。
+
+### 2026-11-30 129. 碎片不是 slab 造成的，是遍历顺序：相邻率 0/25,943
+
+`NINFER_STAGE_ADJ=1` 在每次 staged op 处与上一条比较 `arena_image == prev + prev_bytes`：
+
+```
+[stage-adj] adjacent=0 breaks=25943      （3052 token，chunk 4096，prefill 702.6 tok/s）
+```
+
+**相邻率 = 0**。结论与顺序修正：
+
+1. **slab 槽宽不是原因**（我第 128 条之后的判断错在这里）：slab 只有 `upload_batch × align_up(max_entry_bytes)` ≈ 128–192 MiB，是每 turn 的临时中转；Device 侧 `bank_stride[b]` 早已按 bank 真实 stride 对齐（`expert_cache.cpp:797-798`）；
+2. **池容量不是原因**：15 → 22 GB 只让 bounce 从 25,943 掉到 25,902（−0.16%）；
+3. **pageable 直读不是原因**：`cudaMemcpyBatchAsync` 实测 pageable 源 **9.26 GB/s**、pinned 源 **21.88 GB/s**（540×558 KiB，一次调用，字节校验通过），所以绕过 staging 反而慢（`STAGE=0` 615.1 vs `STAGE=1` 687.3 tok/s）；
+4. **真正原因**：staging 按 `(bank, expert)` 的 id 顺序发，而 arena 地址按 **slot 顺序**排——两者顺序不同，相邻率必然为 0 ⇒ 25,943 条 558 KiB 无法合并，host memcpy 只有 7.3 GB/s。
+
+**修法（未实施）**：把 turn 内的 staged op 先收集、**按 `src` 排序**，再按 `src == prev + prev.bytes` 合并成 run 后提交。slot 是连续指派的，排序后同一 bank 连续段的专家在 arena 里也连续，预期合并比数十倍，7.3 → ~20 GB/s，拷贝腿 2.0 s → ≈0.8 s。此改动不碰 slab、内核、放置；排序后仍不相邻则退回单条（最坏 = 今天）。
+
+顺带记录：`cudaMemcpyBatchAsync` 在此平台**可用**（`expert_cache.cpp:3293` 早已在用，`batch.size() >= 4` 走单次提交），`expert_stream.cpp:3521` 那句"driver refused"只对特定的 2 KiB 表复制成立，不能推广。

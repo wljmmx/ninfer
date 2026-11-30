@@ -2347,6 +2347,29 @@ std::vector<std::uint64_t> bank_generation;
                                 copy_blocks->push_back(std::make_shared<StageBlock>());
                             }
                             note_staged();
+                            // Ledger 129 probe: how often two consecutive staged experts are
+                            // ADJACENT in the arena, i.e. how much a merged copy could ever save.
+                            // Observation only, behind NINFER_STAGE_ADJ.
+                            if (std::getenv("NINFER_STAGE_ADJ") != nullptr) {
+                                static const void*   adj_prev_src   = nullptr;
+                                static std::uint64_t adj_prev_bytes = 0;
+                                static std::uint32_t adj_prev_bank  = ~std::uint32_t{0};
+                                static std::uint64_t adj_hits = 0, adj_breaks = 0;
+                                if (adj_prev_src != nullptr && key.bank == adj_prev_bank &&
+                                    arena_image == static_cast<const std::byte*>(adj_prev_src) + adj_prev_bytes) {
+                                    ++adj_hits;
+                                } else {
+                                    ++adj_breaks;
+                                }
+                                adj_prev_src   = arena_image;
+                                adj_prev_bytes = arena_bytes;
+                                adj_prev_bank  = key.bank;
+                                if ((adj_hits + adj_breaks) % 5000 == 0) {
+                                    std::fprintf(stderr, "[stage-adj] adjacent=%llu breaks=%llu\n",
+                                                 (unsigned long long)adj_hits,
+                                                 (unsigned long long)adj_breaks);
+                                }
+                            }
                             ++stat_staged;
                             batch->push_back(
                                 {base, host_base, static_cast<std::size_t>(arena_bytes)});
