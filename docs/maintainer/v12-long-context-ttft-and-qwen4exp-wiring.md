@@ -8128,3 +8128,23 @@ BUDGET_EXPERT_MB=15000 EXPERT_HOST_MODE=pageable ROW_BLOCK=64 GAP_SPLIT=1
 改动：`host_expert_residency.h` 在 `pinned_ = !block.pageable` 之后加 `if (NINFER_HOST_NO_ALIAS) arena_device_pending_ = nullptr;`，默认关（零风险），便于同二进制 A/B。
 
 **下一步**：592 → 1100+ 的余量在 host 235 ms/块（`[partition]` host=93.2%）与 block 6.4%，不在传输；先拆 host 那 235 ms。
+
+### 2026-11-30 131. per-op 不是瓶颈：upload_one 每次 2.20 µs，24,000 次只有 52 ms
+
+`NINFER_OP_SPLIT=1` 给 `upload_one` 加了 RAII 计时（所有提前返回都计入，`getenv` 提到 static 避免自我污染）：
+
+```
+[op] n=24000 us/op=2.20 total=52 ms        （3052 token，chunk 4096，pinned + NO_ALIAS）
+```
+
+**结论：per-op 的 94 µs 不存在。** 整个 chunk 的 upload_one 只有 52 ms，而 ffn span 的 host 是 3640 ms ⇒ 每层 76 ms、其中 upload_one 仅 1.2 ms。第 130 条之后"per-op 簿记是主因"的推断作废。
+
+于是未归因的 **≈55 ms/层** 只能落在"每层一次"的调用上（三选一）：
+
+1. `ensure()` / 放置决策（窗口安装、`place_window`、桶表重建）；
+2. 非驻留专家的 artifact 批量读取（不在 upload_one 内）；
+3. `split_host_routed_ffn` 的主机准备（路由表、coef 应用）。
+
+判据已定：在 ffn span 里给 `ensure(...)` 包一层时钟，≈55 ms ⇒ 放置/窗口；≈1 ms ⇒ 读盘或主机准备。
+
+本次探针保留（默认关，`NINFER_OP_SPLIT`），它能防止后续再把 per-op 当瓶颈。

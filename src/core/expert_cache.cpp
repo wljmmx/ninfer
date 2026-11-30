@@ -2174,6 +2174,29 @@ std::vector<std::uint64_t> bank_generation;
                     std::vector<std::shared_ptr<StageBlock>>* read_blocks = nullptr,
                     std::vector<std::size_t>* slots = nullptr,
                     std::vector<ExpertCacheKey>* publish = nullptr) {
+        // Ledger 132 probe: how long ONE upload_one call takes. It runs once per (bank,expert) -
+        // about 540 times a layer - so 94 us here would be the whole 76 ms/layer of ffn host time.
+        // RAII so every early return is counted. The getenv is hoisted into a static on purpose:
+        // calling it per op would cost more than the thing being measured.
+        struct OpTimer {
+            std::chrono::steady_clock::time_point t0{std::chrono::steady_clock::now()};
+            ~OpTimer() {
+                static const bool on = std::getenv("NINFER_OP_SPLIT") != nullptr;
+                if (!on) { return; }
+                static std::atomic<std::uint64_t> us_total{0}, n_ops{0};
+                us_total.fetch_add(static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - t0).count()));
+                const auto n = n_ops.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n % 2000 == 0) {
+                    std::fprintf(stderr, "[op] n=%llu us/op=%.2f total=%llu ms\n",
+                                 (unsigned long long)n,
+                                 double(us_total.load()) / double(n),
+                                 (unsigned long long)(us_total.load() / 1000));
+                    std::fflush(stderr);
+                }
+            }
+        } op_timer;
         const auto& bank = banks[key.bank];
         auto& entry = entries[index(key)];
         const auto slot = slot_of[key.bank][key.expert];
