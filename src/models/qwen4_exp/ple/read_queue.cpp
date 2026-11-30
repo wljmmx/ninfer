@@ -14,8 +14,8 @@
 namespace ninfer::models::qwen4_exp::ple_detail {
 
 ReadQueue::ReadQueue(const artifact::FileBacking& backing, std::span<std::byte> slab,
-                     std::uint32_t depth, std::size_t read_bytes)
-    : backing_(backing), slab_(slab), slots_(depth), read_bytes_(read_bytes) {
+                     std::uint32_t depth, std::size_t read_bytes, bool cached)
+    : backing_(backing), slab_(slab), slots_(depth), read_bytes_(read_bytes), cached_(cached) {
     if (!depth || !read_bytes || slab.size() < std::size_t(depth) * read_bytes)
         throw std::invalid_argument("invalid PLE read queue resources");
     for (auto& slot : slots_) slot.state = std::make_unique<artifact::DirectReadState>();
@@ -49,7 +49,10 @@ void ReadQueue::submit_locked() {
         if (slot.in_flight) throw std::logic_error("PLE read buffer admission mismatch");
         pending_.pop_front();
         auto bytes = slab_.subspan(request.buffer * read_bytes_, read_bytes_);
-        backing_.file(request.file).begin_direct_read(request.offset, bytes, *slot.state);
+        if (cached_)
+            backing_.file(request.file).begin_random_read(request.offset, bytes, *slot.state);
+        else
+            backing_.file(request.file).begin_direct_read(request.offset, bytes, *slot.state);
         slot.file      = request.file;
         slot.tag       = request.tag;
         slot.in_flight = true;
@@ -65,9 +68,12 @@ std::size_t ReadQueue::poll(std::span<ReadCompletion> output) {
         auto& slot = slots_[i];
         if (!slot.in_flight) continue;
         const auto& file = backing_.file(slot.file);
-        if (!file.direct_read_ready(*slot.state)) continue;
+        const bool ready = cached_ ? file.random_read_ready(*slot.state)
+                                   : file.direct_read_ready(*slot.state);
+        if (!ready) continue;
         try {
-            const auto bytes = file.complete_direct_read(*slot.state);
+            const auto bytes = cached_ ? file.complete_random_read(*slot.state)
+                                       : file.complete_direct_read(*slot.state);
             output[count++]  = {i, bytes, slot.tag, {}};
         } catch (...) {
             output[count++] = {i, 0, slot.tag, std::current_exception()};
@@ -100,7 +106,8 @@ void ReadQueue::wait() {
         }
     }
     // Joining one event is enough to make progress; poll() then retires every ready read.
-    (void)backing_.file(file_index).wait_direct_read(*state, 0xffffffffU);
+    (void)(cached_ ? backing_.file(file_index).wait_random_read(*state, 0xffffffffU)
+                   : backing_.file(file_index).wait_direct_read(*state, 0xffffffffU));
 }
 
 void ReadQueue::wake() {

@@ -35,6 +35,10 @@ struct PlePrepareOptions {
     std::uint32_t windows       = 4;
     std::uint32_t io_depth      = 128;
     std::size_t cache_bytes     = 64ULL * 1024 * 1024;
+    // Ledger 120: take the cache manager for the row reads instead of FILE_FLAG_NO_BUFFERING. The
+    // table lives in an artifact the engine also maps, and an unbuffered read against a mapped
+    // section is serialised by the memory manager, so depth 128 performs like depth 1.
+    bool io_cached = true;
     CpuAffinity affinity;
 };
 

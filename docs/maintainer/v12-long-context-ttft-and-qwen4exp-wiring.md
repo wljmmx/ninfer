@@ -7640,3 +7640,112 @@ BUDGET_EXPERT_MB=15000 EXPERT_HOST_MODE=pageable ROW_BLOCK=64 GAP_SPLIT=1
 2. **整备者本身没有正收益**：它把 memcpy 挪出层线程，但层线程本来就在上一 turn 的 DMA 下面做下一 turn 的 memcpy；真正的串行项是「层内 GPU 空闲窗口里的 collect + DMA」，而这段只能靠「上一层还在算时就把下一层的字节搬进 VRAM」消掉——那需要两层池座位（第 118 条 A.4 / 第 117 条 E.2），属于调度，不是这条腿。
 3. **小窗余量**：4500 MB 下 `in_flight_` 峰值 792 / 1278 座 + `step_protect` 494，两条臂都可能被顶死。要稳态跑小窗，得让 `uploads_settled()` 按 turn 释放（现在是一次清空全部），这也是「逐块完成」在下一次的自然延伸。
 4. 环深 4 比 2 稳定快 3-10 ms/层（两种腿都是），但第 117 条按 6-9 GB 容量带选了 2；要不要改缺省是单独一次测量，本条不动。
+
+### 2026-11-30 120. 非 MoE 段点名：**28% 的墙是 PLE 打开窗口里 40 509 次 4 KiB 直读**（同一进程还映射着这个文件，NO_BUFFERING 被内存管理器串成 QD 1，16 k IOPS）；改成走页缓存后 PLE 2673 -> 192 ms、cpu_half 的 743 ms 改成一条 collective 后 252 ms，3039 列 319 -> 457-461 tok/s、497 列 82 -> 89-91；24 id 逐位、PPL 507.771 / 178.486 未变
+
+**A. 结论（先给答案）**
+
+1. **任务书给的「非 MoE 6.4 s」在本机量出来是 3.72 s，而 FFN 块是 5.32 s（不是 2.6-2.9 s）。** 同一二进制、3039 列、`NINFER_GAP_SPLIT`：墙 9.04 s = `post.ffn` 5.32 s（层内 FFN 块：layout + 上传等待 + route + CPU 半）+ 非 MoE 段 3.72 s。任务书的 2.6-2.9 s 是 **40 层 × 65-73 ms 的 layout 一条腿**，它不含同一块里的上传等待 1.8 s、`ffn.route` 0.70 s、CPU 半 0.74 s。所以「MoE 只占 2.6-2.9 s」这个前提不成立，把非 MoE 段清零的上限也只有 3039 / 5.32 ≈ 571 tok/s，不是 650。
+2. **非 MoE 段里最大的一项不是任何内核，是一段 GPU 完全空闲的主机空档：`chunk.ple_open` 2673 ms（墙的 28.4%）。** nsys 上它就是 2808→5468 ms 那一段 2.66 s 的空白：整段只有 2 个 CUDA 调用（`cudaStreamSynchronize` 0.1 ms、`cudaMemcpy` 0.1 ms），内核与 memcpy 全为零。同一窗口里 `[ple-t]` 说：`prepare=0.012 seal+wait=2700.065 upload=0.633 | rows=48592 pages=40468 bytes=165756928 | hash=0.094 wait=2520.359 decode=11.649 | inflight=128`。也就是 **40 468 次 4 KiB 读、165.7 MB 的 IO，换 7.8 MB 有效载荷（每行 160 B 落在随机 4 KiB 页上，放大 21×），而且它拿到的是 QD 1 的速度**。
+3. **根因量到了、也复现了：`NO_BUFFERING` 读一个本进程同时映射着的文件，被内存管理器按映射段串行化，深度完全不起作用。** 证据链：①`file_io.cpp` 的 `map_view()` 把整个 artifact 映射进进程（主机层按位置寻址靠它）；②`[ple-lat]` 每请求延迟 **8.7-11.2 ms**、`peak_inflight=128`、`[ple-io] submit issued=128 inflight=128` —— 128 个 IRP 真的在飞，但每个要 9 ms；③自写探针在同一文件上随机 4 KiB：QD 1 → 15.9 k IOPS（63 µs/读，与引擎逐位一致），QD 8 → 140 k IOPS；④探针加一个 64 MiB 的 `MapViewOfFile` 之后立刻塌回 **15.6 k IOPS（64.0 µs/读），与深度无关** —— 与引擎的 15-16 k IOPS 逐位重合。所以这不是盘的能力，是「直读 vs 映射段」的冲突。
+4. **改成走页缓存（缓存层 + `FILE_FLAG_RANDOM_ACCESS`、不要 `SEQUENTIAL_SCAN`）就解决**：同一批 40 574 个真实偏移，探针冷态 409.5 ms（40 k IOPS，400 MB/s），热态 122 ms；引擎里 `chunk.ple_open` 2673 → **192 ms**（`[ple-t]` 剩 28.2 ms 盘等待 + 13.8 ms decode，其余是 48 592 行的规划本身）。倍率 13.9×，而且不用改任何数值。
+5. **第二项（按绝对时间：CPU 半 743 ms = 墙的 7.9%）不是算力问题，是「2 个 token 却把 13-20 个专家整块串行解码」**：`cpu_half.compute` 10 次调用全部是 `tokens=2` 的窄窗口（`experts=12…20`），每次 67-78 ms。每个专家 4.9 MB 的 IQ3_XXS 行由一条 AVX2 串行链解码，30 个 (token,route) 对换 73 MB 的解码量。这条腿本来就是「字节已在 RAM（`cpu_half.fill` 只有 2 ms）、却用一颗核解码」，而 `pipeline` 里已有的 team 从来没有被进去过。
+6. **team 的两种形态都试了，只有批量那条赢**：逐路由开 team（`kFusedRowsPerLane=4`）**更慢**——`cpu_half.compute` 合计 743 → 814 ms，3039 列 417 tok/s（对 434），因为一次 collective 的唤醒+栅栏在这台机器上实测约 1.3 ms，而一条路由只有 640 行、24 lane 各 26 行（≈117 µs）。改成**一条 collective 覆盖本 token 的全部路由**（routes×Intermediate 行摊到 lane 上，400 行/lane）之后 743 → **252 ms**。两次都保持逐位：gate/up 的 (route,row) 互相独立，down 的累加仍按路由顺序在同一线程内做。
+7. **交付**：3039 列 319.1 → **457.2 / 458.9 / 461.3**（+43.6%），497 列 82.1 → **89.3 / 89.3 / 91.4**（+9%）；非 MoE 段 3716 → **471 ms**（−87%），其中 PLE 2673 → 192。24 id 逐位、PPL A 507.771 / B 178.486 与第 116/117/119 条**逐位相同**。**没有达到 >500 tok/s**：500 需要 6.08 s，现在还差 620 ms，而这 620 ms 只能在 FFN 块里找（见 E）。
+
+**B. 非 MoE 段逐段（ms；左侧「改前」= 第 119 条二进制，右侧「改后」= 本条二进制；同一 `NINFER_GAP_SPLIT`，3039 列 / 48 层）**
+
+| 段（`[gap]` 名） | 是什么 | 内核/主机 | 改前 ms | 改后 ms | 改前 %墙 | 改后 %墙 |
+|---|---|---|---|---|---|---|
+| `chunk.ple_open` | PLE 窗口 prepare+seal+等盘+upload | **主机空档**（GPU 全闲，nsys 2.66 s 空白） | **2673.3** | **191.6** | 28.4 | 2.9 |
+| `mixer.attn` | QSA+rope+KV 的发射 | 主机（GPU 那段是 `qsa::sparse_gqa_mma` 119.3 ms） | 62.5 | 59.5 | 0.66 | 0.89 |
+| `mixer.combine` | hc combine 的发射 | 主机（内核 18.3 ms） | 35.3 | 33.5 | 0.38 | 0.50 |
+| `post.combine` | 残差合并 | 主机（内核 2.2 ms） | 31.0 | 30.3 | 0.33 | 0.45 |
+| `mixer.ple` | PLE 注入 | 主机（内核 0.67 ms） | 29.2 | 26.3 | 0.31 | 0.39 |
+| `layer.begin` | 层边界 | 主机 | 27.6 | 25.8 | 0.29 | 0.39 |
+| `post.memset` | 工作区清零 | 主机（memset 0.71 ms / 188 次） | 27.4 | 26.2 | 0.29 | 0.39 |
+| `layer.end` | 层边界 | 主机 | 27.2 | 24.6 | 0.29 | 0.37 |
+| `mixer.end` | 层边界 | 主机 | 26.4 | 25.8 | 0.28 | 0.39 |
+| `mixer.hc_in` | hc 读入 | 主机（内核 36.9 ms） | 7.4 | 6.6 | 0.08 | 0.10 |
+| `chunk.embed/final/layers_*/ple_close/mtp` | 块头块尾 | 主机 | 9.9 | 8.0 | 0.11 | 0.12 |
+| **非 MoE 合计** | | | **3716** | **471** | **39.5** | **7.0** |
+| （对照）`post.ffn` | 层内 FFN 块 | 主机（内含 layout+上传等待+route+CPU 半） | 5321.1 | 5294.6 | 56.6 | 79.0 |
+
+**非 MoE 段里的内核（nsys `cuda_gpu_kern_sum`，3039 列，改前二进制；48 层折算）**
+
+| 内核族 | ms | ms/层 | 和 Strata 最近的同项 |
+|---|---|---|---|
+| `ggml_linear_mma`（稠密投影：gdn/qsa/hc/PLE 的乘，348 次） | 148.5 | 3.09 | gdn proj 259 ms（5.40/层）+ qsa proj 50 |
+| `qsa::sparse_gqa_mma`（12 次） | 119.3 | 2.49 | qsa attn 87 ms（1.81/层） ⇒ **我们贵 1.31×** |
+| `requant_kernel`（7 种特化，348 次 = 每次线性调用重建 int8 影子） | 82.8 | 1.73 | Strata 无此行（它直接读编码） |
+| `hc::mix::up_mma_mix`（194 次） | 51.4 | 1.07 | hc read down+silu 275 ms（5.73/层） |
+| `q5_rowsplit_gemm_mma`（36 次） | 34.8 | 0.73 | gdn proj 的一部分 |
+| `bf16_a16_mma`（5 个实例合计 157 次） | 36.9 | 0.77 | hc read |
+| `hc::norm` + `combine_vector` + `scaled_add`（三趟读同一个 [T,2560]） | 40.9 | 0.85 | hc write 53 ms（1.10/层）；combine 204 ms（4.25/层） |
+| `chunk_recurrence` + `prepare` + `gdn_control` + `conv1d` | 26.3 | 0.55 | gdn recurrence/conv 86+22 ms |
+| `router_mma` + `select_routes` + 路由表（scan/count/index） | 19.0 | 0.40 | router+shared 54 ms（1.13/层） |
+| `rmsnorm_warp_bf16x2` | 5.3 | 0.11 | — |
+| `quantize_h_i8` | 5.1 | 0.11 | — |
+| `qsa::indexer_*`（partition+score+finish，1764 次） | 4.6 | 0.10 | indexer 1 ms + select 16 |
+| `qsa::prepare` + `bf16_split_k_reduce` | 2.6 | 0.05 | — |
+| `ggml::gather` + `ple::conv_norm/gate` + `silu_and_mul` | 1.5 | 0.03 | gather 4 + ple 12 |
+| **非 MoE 内核合计** | **594** | **12.4** | Strata 非专家内核 ≈ 1269 ms（26.4/层）⇒ **我们便宜 1.6×** |
+| （MoE 内核：gate/up 262.4 + down 86.9 + reduce 15.6 + 标量 3.1） | 368 | 7.7 | fused expert 276 ms（5.75/层） |
+
+- **墙的构成（改前）**：内核 964.2 ms（10.3%）+ 上传 memcpy 2120 ms（22.6%）+ 主机段（互斥）8.29 s；其中 PLE 那 2.67 s 是 GPU 一点活都没有的一段。改后内核与 memcpy 都没变，变的是主机段。
+- **和 Strata 的同一张表比**：Strata 4018 token / 2054 ms 的 GPU 时间轴（0.512 ms/token），我们 3039 token / 9.4 s（3.09 ms/token，6.0×）。按内核算我们并不贵（非 MoE 每千 token 每层 4.08 ms 对 6.57），**差的是「主机段占着墙」**：它 24.8% 的墙在等拷贝，我们 39.5% 的墙在非 MoE 的主机上、其中大半是一段和算力无关的随机读。
+
+**C. 改了什么（两处，9 个文件，+285/−22；未动任何内核数值）**
+
+| # | 位置 | 改动 | 为什么 |
+|---|---|---|---|
+| 1 | `src/artifact/file_io.h:87-104`、`file_io.cpp:421-519`（新 `begin_random_read`/`complete_random_read`/`random_read_ready`/`wait_random_read` + `random_file_`，析构 `:159`） | 新增一条**缓存层异步读**：`FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS`，不需要对齐、不需要 NO_BUFFERING。读的就是映射段已经在服务的那批页 | `NO_BUFFERING` 与同文件的映射段冲突 ⇒ 深度失效；缓存层 + RANDOM_ACCESS 既不串行也不做读向放大 |
+| 2 | `ple/read_queue.h:38-56`、`read_queue.cpp:16-110`（`cached_` 分支）、`ple/prepare.h:33-43`（`io_cached`）、`prepare.cpp:24-26`（`NINFER_PLE_DIRECT_IO` 关臂）、`row_reader.h:15`、`row_reader.cpp:149/177/352-356` | 把这条路径接到 PLE 行读器上，缺省走缓存层，**同一二进制**可以用 `NINFER_PLE_DIRECT_IO=1` 回到旧路径做 A/B | 一条调试开关就够，不需要第二个二进制 |
+| 3 | `ops/moe/routed_swiglu/cpu/ggml.cpp:1425-1470`（`FusedBatch` + `gate_rows_fused_batch`/`down_rows_fused_batch`）、`:1620`（`kFusedRowsPerLane=4`）、`:1734-1739`（`fused_batch` 判据）、`:1791-1829`（一条 collective 覆盖本 token 全部路由） | 块编码（非 A8）形态的**按批 collective**：`routes × Intermediate` 行摊到 lane 上；down 仍按路由顺序在同线程内累加 | 逐路由 collective 的唤醒+栅栏 ≈1.3 ms，一条路由只有 26 行/lane，收不回来（实测 743 → 814 ms）；批量形态 400 行/lane 才收得回来（743 → 252 ms） |
+
+- 两条都保持**逐位**：PLE 只是换了同一个文件同一批偏移的读取方式（字节不变）；CPU 半的 gate/up 每个 (route,row) 只写自己的输出元素，down 的 `out_row[d] += coef*acc` 仍按路由顺序、同一线程完成累加，没有任何重新结合。**逐路由 team 那个版本最后没留在树里**（它不劣化不了，实测更慢），所以本条只有「批量」一条新路径，没有第二条没量过的路。
+
+**D. 实测（RTX 4090 / sm_89 / `qwen4exp-iq3_xxs-v6` / WINDOW=1 / pageable / 无 ARENA_MB / BUDGET 15000 / ROW_BLOCK 64 / chunk 4096；同一会话交错）**
+
+| 列数 | 改前 | 改后 | 比 |
+|---|---|---|---|
+| 3039（`p3052.args`） | **321.9** / 322.4 / 319.3 / 319.5 / 318.5 | **457.2 / 458.9 / 461.3**（第一次构建后冷态 453.5 / 466.8 / 468.5） | 1.43× |
+| 497（`p452.args`） | 82.1 / 82.3 | **89.3 / 89.3 / 91.4**（+90.5 / 89.1 于中间构建） | 1.09× |
+
+- **PLE 窗口逐项（3039 列）**：`seal+wait` 2681 → **342.7**（热）/ 191.6（`[gap] chunk.ple_open`）；`[ple-t] wait=2520 → 28.2 ms`、`decode 11.6 → 13.8`、`pages 40468 → 40509`（同一批页，`shared` 略有差别）。
+- **CPU 半逐项**：`[gap] cpu_half.compute` 10 次合计 **743.3 → 252.4 ms**（单层 67-78 → 15-41 ms，`tokens=2`、`experts=12…20` 不变）。
+- **冷/热**：缓存层第一次碰这批页要真读盘。探针在同一文件的 40 000 个随机 4 KiB 上：冷（QD 32）**409.5 ms**、热 **122.9 ms**；引擎冷窗口按 343 ms（含 28 ms 盘等待那次是热态）与 409 ms 的探针折算，最坏 ~0.7 s，仍比 2.67 s 好 3.8×。
+- **A/B（同一二进制）**：`NINFER_PLE_DIRECT_IO=1` → 319.3 / 319.5 / 318.5；缺省 → 438.4 / 433.8 / 431.0（这两个是只含改动 1 的构建），改完 CPU 半后 457-461。
+
+**E. 500 tok/s 还差什么（量出来的，不是估的）**
+
+- 现在墙 **6.70 s**（3039 / 457.2）。500 需要 **6.08 s** ⇒ 还差 **620 ms**，而非 MoE 段只剩 **471 ms**（其中 PLE 192、其余主机段 279），把它全清零也只到 6.40 s（= 475）。
+- 620 ms 只能在 FFN 块（`post.ffn` 4 950-5 295 ms）里找，三块实测：
+  1. **上传等待 1.80 s**（`[split] upload ... wait=45.7 ms/层`，467 MB/46 ms = 10.1 GB/s = 22.7 GB/s 的 45%）。第 117/118/119 条已经把它拆到底：不是 turn 数（39 turn/层，batch 16/64/256 都是 20.5 专家/turn）、不是队列深度（T2..T6 只值 3-4 ms），是「pageable 座 → pinned 环的主机整备 + 单次 0.62 MB 的 DMA」串在同一条临界路上；要藏起来需要**两层池座位**（第 117 条 E.2 / 第 118 条 A.4），那是调度改动，已试过一次（第 118 条，第 10 层崩）并整体回退。
+  2. **`ffn.route` 0.66 s**（6.88 ms/层，96 次）：每层一次「上一层内核排空 + ids D2H」。把这一层的 sync 拆成「拷 ids 的流自己等」需要一个能被推迟一层的消费者；第 118 条 A.4 把它列在同样的结构改动里。
+  3. **CPU 半 252 ms**（本条改后）：它现在已经是 15-20 个专家一条 collective 的水平；再往下要么让这 5 条路由的字节「一次 DMA 进 VRAM」（第 109 条 E#1），要么把窗口做到覆盖 48 层（容量）。
+- 一句话：**非 MoE 段已经不是墙（7.0%）**，把任务书的目标重述成「非 MoE 段减半」的话，本条把它减到 1/7.9；但 `prefill > 500 tok/s` 需要 FFN 块动手，本条的算术给到 457-461。
+
+**F. 门禁**
+
+- **24 id 逐位一致**（`--prompt "The capital of France is" --max-new 24 --greedy --kv-dtype fp8 --max-context 2048 --print-token-ids`）：`760 1156 369 9859 264 4145 3296 883 264 328 895 938 5968 1 318 7949 4816 310 381 264 82170 364 328 895` —— **MATCH**（两次构建各一次）。这个门禁是 24 个单 token 步，`here.size()=top_k=10` ⇒ `fused_batch` 在构造上被走到，所以它也是 CPU 半批量路径的覆盖证据。
+- **PPL（第 114 条口径 `--context 512 --stride 480 --kv-dtype fp8`，`ppl_small.txt` / `ppl_small_b.txt`，`ninfer-perplexity` 重链两次）**：A **507.771**（详细行 507.7712）、B **178.486**（178.4862），与第 116/117/119 条**逐位相同** ⇒ 两处改动都没有动数值。480 列窗口同样会进 CPU 半，所以这条也是批量路径的容量级覆盖。
+- 逐元素对拍（第 115 条的 `NINFER_LINEAR_MMA_CHECK`）本条没有适用面（没动线性内核）；载荷一致性由 PPL 逐位证明——PLE 只要有一行字节不同，507.771 就不可能逐位不变。
+- 全部跑法 `Start-Process + WaitForExit(ms)`，超时 `taskkill /T /F`：无一次触发 kill。
+
+**G. 命令与日志（`.temp\i120\`）**
+
+- 编译：`.temp\i114\build.ps1 -Target ninfer`（PPL 另编 `-Target ninfer-perplexity`，本条重链了两次）。
+- 三档：`run120.ps1 -Tag <t> -ArgsFile .temp\i120\p3052.args`（`p452.args`、`gate24.args`）；旧路径 `-ExtraEnv "NINFER_PLE_DIRECT_IO=1"`。
+- 段与内核：`-ExtraEnv "NINFER_GAP_SPLIT=1"`（`[gap]`）、`"NINFER_PLE_TIMING=1"`（`[ple-t]`）、`"NINFER_SPLIT_TIMING=1"`（`[split]`）。本条还加了两个临时观测开关 `NINFER_PLE_IO_TRACE`（`[ple-io]`/`[ple-lat]`，逐请求延迟）与 `NINFER_PLE_DUMP_OFFSETS`（`[plereq] file offset bytes`），**取证后已全部撤回，树里没有它们**。
+- nsys：`.temp\i120\prof120.ps1 -Tag prof3052_base -ArgsFile .temp\i120\p3052.args`（`--trace=cuda --sample=none --cpuctxsw=none`），`nsys stats --report cuda_gpu_kern_sum --format csv`；分段/空档用 `.temp\i120\gaps.py`、`timeline.py`、`kagg.py` 读 `.sqlite`。
+- 盘侧探针（本条用来定性根因，不参与交付）：`.temp\i120\ioprobe.cpp`（QD/句柄标志扫描）、`mimic3.cpp`（挂一个映射段再直读）、`cold.cpp`（缓存层 + RANDOM_ACCESS，冷/热）、`listprobe.cpp`（按引擎导出的真实偏移表重放）。
+- 关键日志：`plefix3052.err.log`（首次缓存层窗口）、`q_on{1,2,3}` / `q_off{1,2,3}`（改动 1 的交错 A/B）、`b3_3052` / `f3052_{1,2,3}`（两条改动后的三跑）、`f_gate24`、`pplA_f` / `pplB_f`、`g2_fix`（改后段表）。
+
+**H. 仍开放**
+
+1. **PLE 窗口剩下的 192 ms 基本是规划本身**（48 592 行 = 3.4 µs/行：`table.row` + `map_file_range` + 页索引 + `wanted()`），盘只剩 28 ms。要继续降就得按行批量解析 span，而不是逐行；量级 0.15 s，低于本条任何一项。
+2. **缓存层让 PLE 表在文件缓存里留下 166 MB**。这在 6.5 GiB pageable 主机层 + 24 GiB 显存的配置下是可回收的（本条 PPL 与三档吞吐都无劣化），但它是一个**新的内存/页缓存占用**，走小窗（4500 MB）时要一起看。
+3. **>500 tok/s 的三条路**都在 FFN 块：两层池座位（藏 1.8 s 上传等待）、把 `ffn.route` 的排空拆成可延迟一层的消费者（0.66 s）、让窄窗口那 5 条路由一次 DMA 进 VRAM（0.25 s）。前两条要设备侧占座事务/issue 线程那一级的结构改动（第 118 条已证明「只改一半」会崩）。
+4. **`requant_kernel` 82.8 ms（348 次 = 每次线性调用把同一批权重再解一遍 int8 影子）** 是第 115 条 E1 的余项，本质是「权重按工作项重建」；本条没做，因为影子常驻要 3.4 GB 显存，在 14829 MiB 池 + 6.5 GiB 主机层这个配置上需要先量容量，不是一处代码改动。
+5. **`hc` 三趟 elementwise（norm + combine + scaled_add = 40.9 ms）** 可以并成一趟，第 115 条 E2 给过 0.4 ms/层的估算；本条按「先做绝对时间最大的两项」没动它。

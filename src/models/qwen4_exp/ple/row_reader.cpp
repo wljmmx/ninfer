@@ -146,7 +146,7 @@ struct RowReader::Impl {
     std::unique_ptr<ReadQueue> queue;
 
     Impl(const PleTableSource& table, std::uint32_t count, std::uint32_t per_owner,
-         std::uint32_t depth, std::size_t cache_bytes)
+         std::uint32_t depth, std::size_t cache_bytes, bool io_cached)
         : table(table), owner_rows(per_owner),
           // Further segments start at a V3 file's 4 KiB-aligned payload prefix, so only the
           // first segment of one row can straddle a read page. A row is one span per encoding
@@ -174,7 +174,7 @@ struct RowReader::Impl {
                                                    read_bytes));
         queue = std::make_unique<ReadQueue>(table.backing(),
                                             std::span<std::byte>(slab.data(), slab.size()), depth,
-                                            read_bytes);
+                                            read_bytes, io_cached);
     }
 
     Owner& owner(std::uint32_t id) {
@@ -350,8 +350,10 @@ struct RowReader::Impl {
 };
 
 RowReader::RowReader(const PleTableSource& table, std::uint32_t owners,
-                     std::uint32_t rows_per_owner, std::uint32_t io_depth, std::size_t cache_bytes)
-    : impl_(std::make_unique<Impl>(table, owners, rows_per_owner, io_depth, cache_bytes)) {}
+                     std::uint32_t rows_per_owner, std::uint32_t io_depth, std::size_t cache_bytes,
+                     bool io_cached)
+    : impl_(std::make_unique<Impl>(table, owners, rows_per_owner, io_depth, cache_bytes,
+                                  io_cached)) {}
 
 RowReader::~RowReader() = default;
 
@@ -589,3 +591,4 @@ std::size_t RowReader::memory_bytes() const noexcept {
 }
 
 } // namespace ninfer::models::qwen4_exp::ple_detail
+

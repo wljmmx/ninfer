@@ -156,6 +156,7 @@ InputFile::~InputFile() {
         if (handle != nullptr) { ::CloseHandle(static_cast<HANDLE>(handle)); }
     }
     if (direct_file_ != nullptr) { ::CloseHandle(static_cast<HANDLE>(direct_file_)); }
+    if (random_file_ != nullptr) { ::CloseHandle(static_cast<HANDLE>(random_file_)); }
     if (file_ != nullptr) { ::CloseHandle(static_cast<HANDLE>(file_)); }
 #else
     if (direct_fd_ >= 0) { ::close(direct_fd_); }
@@ -416,6 +417,111 @@ bool InputFile::wait_direct_read(const DirectReadState& state, unsigned timeout_
     return true;
 #endif
 }
+
+void InputFile::begin_random_read(std::uint64_t offset, std::span<std::byte> destination,
+                                  DirectReadState& state) const {
+#ifdef _WIN32
+    if (offset > bytes_ || destination.size() > bytes_ - offset) {
+        throw ArtifactError(path_.string() + ": random read exceeds file length");
+    }
+    if (destination.empty() || destination.size() > (1ULL << 30)) {
+        throw ArtifactError(path_.string() + ": invalid async random read size");
+    }
+    if (state.issued_) { throw ArtifactError(path_.string() + ": read state already in flight"); }
+    if (random_file_ == nullptr) {
+        // Buffered, therefore the same pages the read-only mapping serves, and RANDOM_ACCESS so the
+        // cache manager does not read around a hash lookup it will never revisit.
+        HANDLE opened = ::CreateFileW(path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                      OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED |
+                                          FILE_FLAG_RANDOM_ACCESS,
+                                      nullptr);
+        if (opened == INVALID_HANDLE_VALUE) { fail(path_, "open random"); }
+        random_file_ = opened;
+    }
+    OVERLAPPED* op = static_cast<OVERLAPPED*>(state.op_);
+    HANDLE event   = static_cast<HANDLE>(state.op_event_);
+    *op            = OVERLAPPED{};
+    overlapped_offset(*op, offset);
+    op->hEvent     = event;
+    state.file_    = random_file_;
+    if (!::ResetEvent(event)) { fail(path_, "reset random event"); }
+    DWORD read              = 0;
+    state.inline_completed_ = false;
+    state.inline_bytes_     = 0;
+    const BOOL started      = ::ReadFile(static_cast<HANDLE>(random_file_), destination.data(),
+                                         static_cast<DWORD>(destination.size()), &read, op);
+    if (started) {
+        state.inline_completed_ = true;
+        state.inline_bytes_     = read;
+        return;
+    }
+    const auto error = ::GetLastError();
+    if (error == ERROR_IO_PENDING) {
+        state.issued_ = true;
+        return;
+    }
+    if (error == ERROR_HANDLE_EOF) {
+        state.inline_completed_ = true;
+        state.inline_bytes_     = 0;
+        return;
+    }
+    ::SetLastError(static_cast<DWORD>(error));
+    fail(path_, "begin random read");
+#else
+    state.offset_      = offset;
+    state.destination_ = destination.data();
+    state.requested_   = destination.size();
+#endif
+}
+
+std::size_t InputFile::complete_random_read(DirectReadState& state) const {
+#ifdef _WIN32
+    if (state.inline_completed_) {
+        state.inline_completed_ = false;
+        return state.inline_bytes_;
+    }
+    if (!state.issued_) { throw ArtifactError(path_.string() + ": no random read in flight"); }
+    OVERLAPPED* op      = static_cast<OVERLAPPED*>(state.op_);
+    DWORD received      = 0;
+    const BOOL joined   = ::GetOverlappedResult(static_cast<HANDLE>(random_file_), op, &received, TRUE);
+    state.issued_       = false;
+    if (!joined) {
+        const auto error = ::GetLastError();
+        if (error == ERROR_HANDLE_EOF) { return 0; }
+        ::SetLastError(static_cast<DWORD>(error));
+        fail(path_, "complete random read");
+    }
+    return received;
+#else
+    return read_direct(state.offset_, {state.destination_, state.requested_});
+#endif
+}
+
+bool InputFile::random_read_ready(const DirectReadState& state) const {
+#ifdef _WIN32
+    if (state.inline_completed_) { return true; }
+    if (!state.issued_) { return false; }
+    return ::WaitForSingleObject(static_cast<HANDLE>(state.op_event_), 0) == WAIT_OBJECT_0;
+#else
+    (void)state;
+    return true;
+#endif
+}
+
+bool InputFile::wait_random_read(const DirectReadState& state, unsigned timeout_ms) const {
+#ifdef _WIN32
+    if (state.inline_completed_) { return true; }
+    if (!state.issued_) { return false; }
+    const DWORD wait = timeout_ms == 0xffffffffU ? INFINITE : static_cast<DWORD>(timeout_ms);
+    return ::WaitForSingleObject(static_cast<HANDLE>(state.op_event_), wait) == WAIT_OBJECT_0;
+#else
+    (void)state;
+    (void)timeout_ms;
+    return true;
+#endif
+}
+
 
 #ifdef _WIN32
 namespace {

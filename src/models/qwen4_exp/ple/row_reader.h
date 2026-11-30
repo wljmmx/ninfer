@@ -13,7 +13,7 @@ namespace ninfer::models::qwen4_exp::ple_detail {
 class RowReader {
 public:
     RowReader(const PleTableSource&, std::uint32_t owners, std::uint32_t rows_per_owner,
-              std::uint32_t io_depth, std::size_t cache_bytes);
+              std::uint32_t io_depth, std::size_t cache_bytes, bool io_cached = true);
     ~RowReader();
     RowReader(const RowReader&)            = delete;
     RowReader& operator=(const RowReader&) = delete;

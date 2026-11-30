@@ -1367,16 +1367,35 @@ struct GgmlLayer {
         const std::int8_t* down_q;
         float* out_row;
         float coefficient;
+        // Ledger 120: the block-encoded (non-A8) form of the same two passes. `gate_bank` non-null
+        // selects `fused_dot`/`scaled_dot` per row instead of the int8 row dots, which is what the
+        // CPU half runs on an artifact whose policy does not arm A8. Bit-exact for the same reason
+        // as the A8 form: a row is a pure function of its own bytes and the shared activation, and
+        // the down pass touches only its own output element - nothing is re-associated, only
+        // distributed. Measured need: a 15-expert window for two tokens spent 74 ms a layer
+        // decoding 73 MB of rows on one core while the team sat idle.
+        const WeightBankView* gate_bank = nullptr;
+        const WeightBankView* up_bank   = nullptr;
+        const WeightBankView* down_bank = nullptr;
+        const std::uint16_t* x          = nullptr;
+        const float* y                  = nullptr;
+        std::uint32_t expert            = 0;
     };
 
     static void gate_rows(void* raw, const CpuWorkerContext& ctx) noexcept {
         auto& work  = *static_cast<RowWork*>(raw);
         const auto r = ctx.range(static_cast<std::size_t>(work.rows));
         for (std::size_t i = r.begin; i < r.end; ++i) {
-            const float g = work.gate_fn(work.gate_base + i * work.gate_row_bytes, work.hidden,
-                                         work.act_scale, work.act_q);
-            const float u = work.up_fn(work.up_base + i * work.gate_row_bytes, work.hidden,
-                                       work.act_scale, work.act_q);
+            float g, u;
+            if (work.gate_bank != nullptr) {
+                g = fused_dot(*work.gate_bank, work.expert, work.gate_row_bytes, i, work.x);
+                u = fused_dot(*work.up_bank, work.expert, work.gate_row_bytes, i, work.x);
+            } else {
+                g = work.gate_fn(work.gate_base + i * work.gate_row_bytes, work.hidden,
+                                 work.act_scale, work.act_q);
+                u = work.up_fn(work.up_base + i * work.gate_row_bytes, work.hidden,
+                               work.act_scale, work.act_q);
+            }
             // The same BF16 rounding the Device half applies to the down matrix's operand.
             const float value = (g / (1.0f + std::exp(-g))) * u;
             const auto bits   = core::ggml_float_to_bf16(value);
@@ -1388,10 +1407,61 @@ struct GgmlLayer {
         auto& work  = *static_cast<RowWork*>(raw);
         const auto r = ctx.range(static_cast<std::size_t>(work.rows));
         for (std::size_t d = r.begin; d < r.end; ++d) {
-            const float acc = a8_down_row_dot_at(work.down_base + d * work.down_row_bytes,
-                                                 work.down_format, work.down_columns,
-                                                 work.down_scale, work.down_q);
+            const float acc =
+                work.down_bank != nullptr
+                    ? scaled_dot(*work.down_bank, work.expert, work.down_row_bytes, d, work.y)
+                    : a8_down_row_dot_at(work.down_base + d * work.down_row_bytes, work.down_format,
+                                         work.down_columns, work.down_scale, work.down_q);
             work.out_row[d] += work.coefficient * acc;
+        }
+    }
+
+    // Ledger 120: the whole route set of one token in two collectives for the block-encoded form.
+    // Same two properties as the A8 batch - a (route, row) of the gate/up pass is independent, and
+    // the down pass writes each output element with the routes inner in route order - so both stay
+    // bit-exact against the per-route loop. The reason it has to be one collective: on this shape a
+    // per-route collective measured 1.3 ms of wake and barrier, which is what made the per-route
+    // team lose to the serial loop (743 ms a chunk against 814).
+    struct FusedBatch {
+        int routes                = 0;
+        int rows                  = 0;
+        std::uint64_t row_bytes   = 0;
+        const WeightBankView* gate_bank = nullptr;
+        const WeightBankView* up_bank   = nullptr;
+        const WeightBankView* down_bank = nullptr;
+        const std::uint32_t* experts    = nullptr;
+        const std::uint16_t* x          = nullptr;
+        const float* const* products    = nullptr;
+        float* out                      = nullptr;
+        float* out_row                  = nullptr;
+        const float* coefficients       = nullptr;
+    };
+
+    static void gate_rows_fused_batch(void* raw, const CpuWorkerContext& ctx) noexcept {
+        auto& work   = *static_cast<FusedBatch*>(raw);
+        const auto total = static_cast<std::size_t>(work.routes) * std::size_t(work.rows);
+        const auto r     = ctx.range(total);
+        for (std::size_t at = r.begin; at < r.end; ++at) {
+            const auto route = static_cast<std::size_t>(at / std::size_t(work.rows));
+            const auto row   = static_cast<std::size_t>(at % std::size_t(work.rows));
+            const auto expert = work.experts[route];
+            const float g = fused_dot(*work.gate_bank, expert, work.row_bytes, row, work.x);
+            const float u = fused_dot(*work.up_bank, expert, work.row_bytes, row, work.x);
+            const float value = (g / (1.0f + std::exp(-g))) * u;
+            const auto bits   = core::ggml_float_to_bf16(value);
+            work.out[at]      = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&bits));
+        }
+    }
+
+    static void down_rows_fused_batch(void* raw, const CpuWorkerContext& ctx) noexcept {
+        auto& work  = *static_cast<FusedBatch*>(raw);
+        const auto r = ctx.range(static_cast<std::size_t>(work.rows));
+        for (std::size_t d = r.begin; d < r.end; ++d) {
+            for (int route = 0; route < work.routes; ++route) {
+                const float acc = scaled_dot(*work.down_bank, work.experts[route], work.row_bytes, d,
+                                             work.products[route]);
+                work.out_row[d] += work.coefficients[route] * acc;
+            }
         }
     }
 
@@ -1542,6 +1612,12 @@ struct GgmlLayer {
         static constexpr int kRowsPerLane = 128;
         const std::uint32_t want_workers  = execution.worker_count();
         const bool use_team = rows_par && want_workers > 1 && (Intermediate / int(want_workers)) >= kRowsPerLane;
+        // Ledger 120: the block-encoded form's own granularity. A row here is a full decode of one
+        // 2560-wide block chain (~4.5 us on AVX2), not an int8 dot, so a lane only needs about four
+        // rows to pay for one collective (30-60 us). On the shape the CPU half actually runs - a
+        // narrow window, 12-20 experts, two tokens - the team was never entered at all and 73 MB of
+        // rows were decoded one core at a time; measured 74 ms a layer, 743 ms a chunk.
+        static constexpr int kFusedRowsPerLane = 4;
         std::vector<std::int32_t> executed_experts;
         std::vector<std::int32_t> all_experts;
         std::size_t executed_pairs = 0;
@@ -1653,6 +1729,12 @@ struct GgmlLayer {
                 rows_par && want_workers > 1 && here.size() > 1 &&
                 ((Intermediate * static_cast<int>(here.size())) / static_cast<int>(want_workers)) >=
                     kRowsPerLane;
+            // Ledger 120: the block-encoded form's batch test. One collective over routes*rows, so a
+            // lane gets routes*rows/workers; four rows a lane already repays the collective.
+            const bool fused_batch =
+                !a8_ok && want_workers > 1 && here.size() > 1 &&
+                ((Intermediate * static_cast<int>(here.size())) / static_cast<int>(want_workers)) >=
+                    kFusedRowsPerLane;
             if (a8_ok && a8_down && batch_team) {
                 // One collective builds every route's gate/up product, the main thread quantises each
                 // route between the two, and the second collective walks the down matrix d-major with
@@ -1706,6 +1788,43 @@ struct GgmlLayer {
                 down_batch.out_row        = out_row;
                 down_batch.coefficients   = coefs.data();
                 execution.run(&GgmlLayer::down_rows_batch, &down_batch);
+            } else if (fused_batch) {
+                // Ledger 120: every route of this token in two collectives. One collective over
+                // routes*Intermediate rows gives a lane hundreds of rows instead of twenty-six, which
+                // is what the per-route form could not amortise.
+                const int n = static_cast<int>(here.size());
+                std::vector<std::uint32_t> exps(static_cast<std::size_t>(n));
+                std::vector<float> coefs(static_cast<std::size_t>(n));
+                for (int r = 0; r < n; ++r) {
+                    exps[std::size_t(r)]  = std::uint32_t(here[std::size_t(r)].expert);
+                    coefs[std::size_t(r)] = here[std::size_t(r)].coefficient;
+                }
+                std::vector<float> products(static_cast<std::size_t>(n) *
+                                            static_cast<std::size_t>(Intermediate));
+                FusedBatch upper{};
+                upper.routes    = n;
+                upper.rows      = Intermediate;
+                upper.row_bytes = gate_row_bytes;
+                upper.gate_bank = &gate;
+                upper.up_bank   = &up;
+                upper.experts   = exps.data();
+                upper.x         = invocation.input + std::size_t(t) * std::size_t(Hidden);
+                upper.out       = products.data();
+                execution.run(&GgmlLayer::gate_rows_fused_batch, &upper);
+                std::vector<const float*> ys(static_cast<std::size_t>(n));
+                for (int r = 0; r < n; ++r)
+                    ys[std::size_t(r)] = products.data() +
+                                         std::size_t(r) * static_cast<std::size_t>(Intermediate);
+                FusedBatch lower{};
+                lower.routes       = n;
+                lower.rows         = Hidden;
+                lower.row_bytes    = down_row_bytes;
+                lower.down_bank    = &down;
+                lower.experts      = exps.data();
+                lower.products     = ys.data();
+                lower.out_row      = out_row;
+                lower.coefficients = coefs.data();
+                execution.run(&GgmlLayer::down_rows_fused_batch, &lower);
             } else {
             for (const auto& ref : here) {
                 const std::int32_t expert = ref.expert;

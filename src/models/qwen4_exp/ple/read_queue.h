@@ -32,13 +32,18 @@ struct ReadCompletion {
 };
 
 // port (sm_89): upstream uses io_uring through core/io/read_queue. Windows has no io_uring, so
-// this queue keeps the same contract (io_depth aligned NO_BUFFERING reads in flight, retire by
-// completion tag) on artifact::InputFile's overlapped + event pairs. Every request is a
+// this queue keeps the same contract (io_depth aligned reads in flight, retire by completion tag)
+// on artifact::InputFile's overlapped + event pairs. Every request is a
 // kPayloadAlignment-sized read from a kPayloadAlignment-aligned offset into an aligned buffer.
+//
+// Ledger 120: `cached` selects the read path. It defaults to the cache manager (buffered,
+// RANDOM_ACCESS) because NO_BUFFERING on a file the engine also maps serialises every read against
+// the mapped section, which makes io_depth irrelevant; the direct path stays selectable so the two
+// can be A/B'd on one binary.
 class ReadQueue {
 public:
     ReadQueue(const artifact::FileBacking&, std::span<std::byte> slab, std::uint32_t depth,
-              std::size_t read_bytes);
+              std::size_t read_bytes, bool cached = true);
     ~ReadQueue();
     ReadQueue(const ReadQueue&)            = delete;
     ReadQueue& operator=(const ReadQueue&) = delete;
@@ -69,6 +74,7 @@ private:
     std::span<std::byte> slab_;
     std::vector<Slot> slots_;
     std::size_t read_bytes_ = 0;
+    bool cached_            = true;
     std::deque<ReadRequest> pending_;
     mutable std::mutex mutex_;
     std::condition_variable wake_;

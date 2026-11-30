@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -21,6 +22,8 @@ std::uint64_t elapsed_ns(Clock::time_point begin) {
 
 PlePrepareOptions checked_options(PlePrepareOptions options, std::span<const MemorySpan> outputs,
                                   std::int32_t eos) {
+    // Ledger 120 A/B: the direct path is the one the mapped section serialised.
+    if (std::getenv("NINFER_PLE_DIRECT_IO") != nullptr) { options.io_cached = false; }
     if (!options.max_positions || options.max_positions > UINT32_MAX / kPleHeads ||
         !options.windows || options.windows != outputs.size() || eos < 0)
         throw std::invalid_argument("invalid PLE preparation capacity");
@@ -78,7 +81,7 @@ struct PlePrepareService::Impl {
         : table(table), eos(eos), options(checked_options(std::move(options), outputs, eos)),
           windows(this->options.windows),
           reader(table, this->options.windows, this->options.max_positions * kPleHeads,
-                 this->options.io_depth, this->options.cache_bytes) {
+                 this->options.io_depth, this->options.cache_bytes, this->options.io_cached) {
         for (std::size_t i = 0; i < windows.size(); ++i) {
             windows[i].output = outputs[i];
             windows[i].ids.resize(this->options.max_positions);
@@ -390,3 +393,5 @@ std::size_t PlePrepareService::memory_bytes() const noexcept {
 }
 
 } // namespace ninfer::models::qwen4_exp
+
+

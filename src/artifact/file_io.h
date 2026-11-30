@@ -84,6 +84,18 @@ public:
     // Returns false only on timeout; the read stays in flight then.
     [[nodiscard]] bool wait_direct_read(const DirectReadState& state, unsigned timeout_ms) const;
 
+    // Ledger 120: the same pair for a hash-addressed table. A NO_BUFFERING read on a file that the
+    // process also maps (map_view) is serialised by the memory manager against that section, so
+    // raising the queue depth buys nothing: measured on the PLE table, 40 574 rows at depth 128 ran
+    // at 16 k IOPS (8.7 ms per read, identical to depth 1) and the same rows through the cache
+    // manager at the same depth ran at 98 k IOPS. These reads therefore take a buffered handle with
+    // read-ahead off, which is the page cache the mapping already serves. No alignment is required.
+    void begin_random_read(std::uint64_t offset, std::span<std::byte> destination,
+                           DirectReadState& state) const;
+    [[nodiscard]] std::size_t complete_random_read(DirectReadState& state) const;
+    [[nodiscard]] bool random_read_ready(const DirectReadState& state) const;
+    [[nodiscard]] bool wait_random_read(const DirectReadState& state, unsigned timeout_ms) const;
+
     // Ledger 113: the deep fill leg. `lane` names one producer thread and owns its own handles, so
     // the kernel sees one queue per worker instead of every read of every worker behind one; the
     // reads are buffered (an expert's plane offsets and lengths are not page multiples, so
@@ -111,6 +123,7 @@ private:
 #ifdef _WIN32
     void* file_               = nullptr;  // HANDLE, buffered positional reads
     mutable void* direct_file_ = nullptr; // HANDLE, FILE_FLAG_NO_BUFFERING positional reads
+    mutable void* random_file_ = nullptr; // HANDLE, FILE_FLAG_RANDOM_ACCESS async reads
     // Ledger 113: one handle set per fill lane, opened on first use. `lane_mutex_` guards the vector
     // itself (a lane can be created while another is reading), never the reads.
     mutable std::mutex lane_mutex_;
