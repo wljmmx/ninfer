@@ -8148,3 +8148,44 @@ BUDGET_EXPERT_MB=15000 EXPERT_HOST_MODE=pageable ROW_BLOCK=64 GAP_SPLIT=1
 判据已定：在 ffn span 里给 `ensure(...)` 包一层时钟，≈55 ms ⇒ 放置/窗口；≈1 ms ⇒ 读盘或主机准备。
 
 本次探针保留（默认关，`NINFER_OP_SPLIT`），它能防止后续再把 per-op 当瓶颈。
+
+### 2026-11-30 132. 4K 档最优配置 944.5 tok/s，墙的三分表闭合：host 31.1 / wait 26.5 / 内核 19.6 并行
+
+**配置**（全部是既有开关，无新代码）：
+
+```
+NINFER_EXPERT_HOST_MODE=pinned
+NINFER_EXPERT_HOST_ARENA_MB=30000
+NINFER_HOST_NO_ALIAS=1          # 第 130 条：pin 但不 map
+NINFER_SKIP_HOST_FILL=1         # 不再为补集预填 host 层
+NINFER_HOST_COPY=1              # 强制拷贝路径而非 in-place
+NINFER_UPLOAD_TURNS=8           # 环深，接住裸露的 DMA
+NINFER_EXPERT_LAYER_WINDOW=1
+NINFER_BUDGET_EXPERT_MB=15000 NINFER_MOE_ROW_BLOCK=64
+--prefill-chunk 4096   （4050 token 提示词）
+```
+
+**结果：prefill 944.5 tok/s，墙 2779.8 ms = 57.9 ms/层**
+
+```
+[partition] totals: mixer=40.8  ffn=2725.4  gpu_wait=1273.4  unaccounted=12.2
+[partition] shares: host=53.8%  gpu_wait=45.8%  residual=0.4%
+                    host 2767.6 -> 1494.2 ms after the wait = 31.13 ms/layer
+```
+
+| 阶段 | 我们 ms/层 | Strata ms/层 | 目标 3500 需 |
+|---|---|---|---|
+| host（放置/表更新/编排） | **31.1** | ≈0–2 | ≈0 |
+| gpu_wait（等 DMA） | **26.5** | **10.6** | ≈4 |
+| 内核（GPU 忙，与上两者并行） | **19.6** | 32.2 | — |
+| 层墙 | **57.9** | 43.4 | **24.0** |
+
+三条结论：
+
+1. **内核 19.6 ms 已经在 24 ms 预算内** ⇒ 单看内核我们有 4300 tok/s，**目标与算力无关**；
+2. **DMA 理论值 13.8 ms/层**（14.5 GB ÷ 21.88 GB/s）< 内核 19.6 ⇒ 也够，只要能盖住；
+3. **53.8% 的墙在 host**（31.1 ms/层，跑在步线程上），这是唯一还需要结构性改动的地方；wait 的 26.5 是 host 占着步线程的后果（环深 4→8 只把 918→944，因为没人填）。
+
+**下一步**：把每层一次的放置/表更新挪到准备者线程（第 119/124 条的 `stage_depth`/`fill_barrier`/`Prefetcher` 骨架已在，`UPLOAD_PREPARE=0` 无影响证明它还没接管）。预期 host 31.1 → <5、wait → ~12、墙 57.9 → ~30 ms/层 ⇒ **1350 tok/s**；再压 wait 到 10 以内即到 24 ms ⇒ **3500**。
+
+同时记下：本轮扫过的无效开关有 `NINFER_UPLOAD_PREPARE`、`NINFER_UPLOAD_AHEAD`、`NINFER_UPLOAD_COALESCE`（均在 ±2% 内），不必再试。
