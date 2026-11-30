@@ -8270,3 +8270,38 @@ prefill 928.8 tok/s，4050 token，chunk 4096；墙 2832.6 ms = 59.0 ms/layer；
 **改动**（`expert_stream.cpp:4886-4930`，+27/−1，纯插入）：`NINFER_UPLOAD_HOST_WAIT=1` 恢复逐 run 的 `fill_barrier_front`+`prepare`+`wait_for_progress` 老链路；默认在"pinned 层无 fill targets"时整层一次 `prepare`+一次 `wait_for_progress`，让步线程少跨两道 run 屏障。内核、放置、环深默认、decode 路径未动。
 
 **下一步**：仍按 134 ①：让字节从 pinned 层出发（`SKIP_HOST_FILL` 关掉后 `src_ram > 0`），读取腿 18.5 ms ⇒ DMA 11.5 ms 且全异步，墙 53.6 → ~40 ms/layer。
+
+### 2026-12-01 136. pinned 层接住 prefill：src_ram 100%、wait 47%→11%，但真正省下 1.0 s/块的是把 arena 从 30 GB 降到 12 GB（同批字节 6.44 → 12.85 GB/s）
+
+**A. 结论（先给答案）**
+
+1. **任务要的形态达成了**：prefill 把 `NINFER_SKIP_HOST_FILL` 拿掉后 `[split] upload ... src_ram=14,396.7 MB src_ssd=6.0 MB ondemand=12`、`[upload-src] cum ram=14,605.6 MB ssd=0.000 MB ondemand=0 staged=0` —— **src_ram 100%、src_ssd≈0**；`gpu_wait` 从 47.3% 掉到 10.9%（30 GB 臂 4.5–4.8%）。
+2. **但 wait 只是换了地方**：fill 臂 host 43.5 ms/层（SKIP 臂 25.7–30.5），所以在 30 GB arena 上墙反而更差（3596 / 3845 / 4343 ms 对 2571–3428）。读取腿没有消失，它从 `gpu_wait` 挪进了 `front` barrier（37.3–44.5 ms/层）。
+3. **真正的杠杆是 arena 容量，不是 fill**：同一块内存、同一批 23,323.8 MB，`[host-fill-io]` 在 30 GB 上是 **6.44 GB/s**，在 8 GB / 12 GB 上是 **12.85 GB/s**（4 线程 depth 32；换 8 线程 depth 64 仍是 6.44 ⇒ 不是并发度、不是队列深度）。单流裸读该工件实测 **4.19 GB/s**（4 GiB / 0.96 s）。⇒ 30 GB 的 pinned 块锁死 RAM，把 OS 页缓存里的工件页挤出去，读取退回物理盘。
+4. **arena 降下来之后 fill 就是免费的**：SKIP@12G 2423.6 / 2427.5 ms（1.02–1.05k tok/s），fill@12G 2353–2572 ms（1.02–1.04k），同一会话、同一二进制、交错各三次以上，两者在噪声内。**结论：pinned 层可以常开，代价全在容量定价上。**
+
+**B. 证据**（4050 token，`--prefill-chunk 4096`，其余环境同 132/135；`NINFER_PARTITION=1 NINFER_HOST_FILL_TRACE=1`）
+
+| 臂 | 墙 ms/块 | prefill tok/s | gpu_wait | host ms/层 | src_ram | src_ssd |
+|---|---|---|---|---|---|---|
+| `SKIP_HOST_FILL=1`，arena 30000（现状） | 2571 / 2813 / 3392 / 3415 / 3428 / 3365 | 778–990（双峰） | 47.7% | 30.5 | 0 | 14.5 GB |
+| `SKIP_HOST_FILL=1`，arena 12000 | **2423.6 / 2427.5** | **1.02k / 1.05k** | 48.6% | 25.7 | 0 | 14.5 GB |
+| fill 开，arena 30000 | 3596 / 3845 / 4343 | 664–779 | 4.5–4.8% | 71.2–76.4 | 14.6 GB | 0 |
+| fill 开，arena 12000 | **2353 / 2359 / 2397 / 2451 / 2506 / 2511 / 2572** | **1.02k–1.04k** | 10.9% | 43.5 | 14.28–14.40 GB | 6–266 MB |
+
+- 读取速率：`[host-fill-io] bank=143 ... cum bytes=23323.8MB ms=3604 gbps=6.79`（30 GB）对 `cum bytes=23323.8MB ms=1904 gbps=12.85`（8 GB）——**字节相同、速率 2×**。
+- 填充目标比上传字节多 1.72×：`[host-fill] bank=0 targets=244 jobs=244 reads=244`（每层 244/244/214 × 3 run ≈ 435 MB），而 `[split] upload ... bytes=252564480 keys=405`（253 MB）。`uploading`（`cache_->offset()` 无槽）在填空那一刻恒真，过滤不掉这 182 MB。
+- decode 没退化：`--max-new 24` 两臂 **8.2 对 9.3 tok/s**（fill 臂不慢）。
+- 门禁：**24 id 两臂逐位一致**，取自本次 HEAD 自己的输出（不是 135 记的旧串）：`760 1156 369 9859 264 4145 3296 883 264 328 895 938 5968 1 318 7949 4816 310 381 264 82170 364 328 895`。
+- 首块代价：本形状只有一个 4050-token 块，没有上一块可重叠，23.3 GB 全部读在本块内（约 1.8 s @12.85 GB/s）；多块时这段读会落在上一块的计算里，本机没有第二块可测，**未测**。
+
+**C. 改动**（`expert_stream.cpp:4516-4525`，+8/−1，纯插入）
+
+- host 填充只对 **prefill 步**打开（`tokens > kSplitSetUpdateTokens`）；decode 回到 `SKIP_HOST_FILL` 那条逐字不变的路径（130 实测 decode 13.0–14.4 对 10.6–12.2，这就是当年必须关它的原因）。`NINFER_HOST_FILL_DECODE=1` 用同一二进制还原旧形态做 A/B。
+- 没有动内核、没有动放置顺序、没有动 decode 的字节集合；`NINFER_SKIP_HOST_FILL` 仍是回滚开关（关掉即回到 HEAD 的 URL 路径，本表第一行）。
+
+**D. 下一步**
+
+1. **把 fill targets 取成 `required_`**（须把提交挪到 `required_` 去重之后，`required_` 已按 bank 排序，正好一段一个 run）：435 MB/层 → 253 MB/层，按 12.85 GB/s 折 1.81 s → **~1.1 s/块**。
+2. 之后墙的构成才是 wait 10.9% + host 43.5 ms/层；host 那 43.5 里 37–44 是 front barrier，切了 targets 之后会同步缩小。
+3. `NINFER_EXPERT_HOST_ARENA_MB` 应作为**一档显存/RAM 定价**写进配置注释：它不是"越大越好"，30 GB 会挤掉工件页缓存，实测比 12 GB 慢 1.0 s/块。

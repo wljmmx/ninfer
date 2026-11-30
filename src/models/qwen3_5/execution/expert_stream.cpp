@@ -4513,7 +4513,14 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         for (const auto& run : split_) { runs.push_back(run.bank); }
         host_->begin_step(runs);
     }
-    if (host_ != nullptr && std::getenv("NINFER_SKIP_HOST_FILL") == nullptr) {
+    // Ledger 136: the tier is a PREFILL leg. A decode step's routes turn over every token, so filling
+    // them buys a copy nobody re-reads and costs the tier its seats (ledger 130: decode 13.0-14.4
+    // tok/s with the fill off against 10.6-12.2 with it on). A chunk's routes are one wide set read
+    // once by the uploader, which is the only shape where SSD -> RAM -> VRAM can overlap the layer.
+    // `NINFER_HOST_FILL_DECODE=1` restores the old always-on shape for an A/B on one binary.
+    static const bool fill_decode = std::getenv("NINFER_HOST_FILL_DECODE") != nullptr;
+    const bool fill_this_step = tokens > kSplitSetUpdateTokens || fill_decode;
+    if (host_ != nullptr && fill_this_step && std::getenv("NINFER_SKIP_HOST_FILL") == nullptr) {
         static thread_local std::vector<std::uint8_t> in_wanted;
         // Ledger 113: the targets are the union of this step's routes and the set the pool installs.
         // The pool's set can name experts the routes do not (the ranking and the previous set fill
