@@ -8946,3 +8946,47 @@ P1-C 环修复完成，可作为默认候选（P2 块计划表仍开关隔离）
 层墙几乎全在 ffn 的依赖链上，链头是 attention 的 GPU 时间（QSA 24ms x 12 + GDN 9ms x 36，平均约 12.75 ms/层）。
 
 **当前状态**：4K **1.18-1.20k tok/s**；24 id 逐位 pristine；GDN 开关默认关，行为不变。
+
+### 2026-12-01 180. 核实：QSA 无未利用的 sm_89 特性（fp8 mma 会破坏逐位）；GDN 的真差距是 chunk 宽度 16 vs Strata 的 64；CH=32 编译通过但 prepare 的 16x16 构造未改完，已回退
+
+**1. QSA 重新核实（用户怀疑"没考虑 sm_89/CUDA 13.5 特性"）**
+
+- `sparse_gqa_qk`（`sparse_gqa_tile.cuh`）对所有量化存储都走 `mma_f16`；fp8 在 `sparse_gqa_cache.cuh:170` 已经被 `kv_cache_fp8_dequant_code2_to_half2` 反量化成 half2 再进 smem。**fp8 tensor core 没有用上，但要把它用上就得把 Q 也量化成 e4m3（`mma.m16n8k32.e4m3` 要求两侧同类型），那会改变数值、破坏逐位门禁** —— 这是精度约束，不是实现疏漏。
+- sm_89 可用的加速设施：cp.async（已用，双缓冲 staging）、ldmatrix（已用）、mma.m16n8k16（已用）、fp8 mma（见上）。**TMA / cp.async.bulk / cluster 都是 sm_90+，4090 没有**，CUDA 13.5 也不会让它们出现。
+- 台账 166 的三个"负结果"前提依然成立：按页排序无效是因为 L2 只有 72 MB（不是 96）而唯一 KV 远超；N=64 是 smem 压力（实现约束，非方向错）；GEMM 4.6% 利用率是 tile 形状问题。
+
+**2. GDN 与 Strata 对比（`engine/src/prefill/gdn_chunk.cu`）**
+
+| 项 | 我们 | Strata |
+|---|---|---|
+| chunk 宽度 | `kChunkSize = 16` | `CH = 64` |
+| 4050 token 的串行步数 | **254** | **63** |
+| 每 chunk 的 A/P 矩阵 | 16x16（1 个 mma tile） | 64x64（16 个 mma tile） |
+| CTA 数 | 128（16 head x 8 slice） | v_heads x 4 |
+| smem | 约 25 KB（双缓冲） | 84.5 KB（单 chunk 的 A/P） |
+
+Strata 注释原文："T tokens become **T/64 chunk steps**, each step a batch of dense matmuls over 64 tokens"。**所以差距不是 CTA 数（Strata 更少），而是 chunk 宽度决定的串行链长度与 mma 利用率。** 台账 179 的 occupancy A/B（+0.5%）与此一致：多开 CTA 不缩短链。
+
+**3. CH=32 实验（本轮已执行，未完成，已回退）**
+
+为了让双缓冲仍装得下 smem，取 32 而不是 64（2 x (16 KB QkChunk + 8.4 KB ControlChunk) = 49 KB，低于 99 KB opt-in；64 需要约 130 KB，无法双缓冲）。
+
+已改并通过编译：
+- `kChunkSize = 32`；`static_assert` 改为按 kChunkSize 与 256 对齐推导（QkChunk 16384、ControlChunk 8704）；
+- `square_index` 的 XOR 组数改为 `kChunkSize/4 - 1`（16 时仍是 &3，32 时 &7）。
+
+实测：**24 id 全 0**（`0 0 0 ...`），正确性崩。
+
+**根因已定位：`prepare.cu` 是一整套 16x16 假设，不是改一个常量**。下轮继续时的精确清单：
+
+1. `prepare.cu:35` `row = tid / 16` 只覆盖 16 行 —— 需 `for (row = tid/16; row < kChunkSize; row += 16)`（`warp_sum<16>` 仍按半 warp 分组，不受影响）；
+2. `prepare.cu:89-107` `if (tid < 64)` + `acc[2][4]` + `n < 2` —— K^T K 与 Q^T K 的 M 维写死 16 行，32 需两个 M tile（`mt < kChunkSize/16`，ldmatrix 地址加 `mt*16`）；
+3. `prepare.cu:112-113` `r = lane/4 + (i/2)*8` 覆盖 0..15 —— 需按 M tile 扩展；
+4. `prepare.cu:126-135` 三角求解 `c = lane & 15`、`if (lane < 16)` —— 32 列需 `c = lane & 31` 且去掉 lane<16 条件；
+5. `prepare.cu:139` `sm.control.solve[square_index(row, tid & 15)] *= sm.beta[tid & 15]` —— 256 线程只能覆盖 16 行，32 行需要循环。
+
+`recurrence.cu` 侧无需改（`value_index<Width>` 已有 32 的通用分支；mma 形状由 kStateDim/DV 推导，编译已通过）。
+
+**4. 当前状态**：全部回退，重建后 4K **1.19k tok/s**，24 id 逐位 pristine（760 1156 ... 364 328 895）。
+
+**下一步**：按上面 5 条清单重写 `prepare_kernel` 的 16x16 构造，再用 24 id + PPL 验证。预期收益：串行 254 -> 127 步（CH=32）；若顺利，CH=64 需要把 ControlChunk 移出 smem 双缓冲（改为每 chunk 从 global 读，像 Strata 的 kkt/fwd 分离）。
