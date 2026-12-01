@@ -8591,3 +8591,22 @@ P1-C 环修复完成，可作为默认候选（P2 块计划表仍开关隔离）
 **下一步**：route 桶的 12–20 ms 排空——量它的构成（ids 拷贝前的计算流队列深度 vs 拷贝本身），然后按 issuer-ahead/设备侧覆盖消掉它。
 
 **补测确认（159 后续）**：双探针（full/GDN 分支各一）实测——**模型 100% 全 GDN**（前 5 层全走 GDN 递归，无 full 层；"Flash"模型即纯线性注意力）。GDN 递归 6.5–7.4 ms/层。**attention 内核彻底出局**（模型结构性便宜）；route 桶 22–31 ms = GDN 7 + 投影/router ~2 + **排空机制 12–20 ms**。靶心 = 排空（设备侧覆盖/issuer 领先），与 Strata 的 issuer-ahead 形状对齐。
+
+### 2026-12-01 160. 重大修正：模型是 GDN+QSA 混合（12 层 QSA，22–26 ms GPU）——台账 159 的"全 GDN"是探针漏测
+
+**用户纠错成立**：Qwen3.8-Flash-Next = 36 层 GDN + **12 层 QSA（layer%4==3）**，与 Strata（36/48+12/48）和官方描述一致。我此前把 layer 3 的缺失误读为"全 GDN"——layer 3 走 `qsa_mix`（稀疏注意力），我的 full 探针放错分支没测到它。
+
+**实测（事件夹逼）**：
+- GDN 层：递归 **6.5–7.4 ms**；
+- **QSA 层：22–26 ms GPU**（indexer scores + topk + flash attention over selected units）——每 4 层一层，共 12 层。
+
+**修正后的层墙账**：
+- QSA 层：GPU 22–26 + 排空 ≈ 25–31 ms（route 桶的大头是 QSA 真实计算）；
+- GDN 层：GPU ~7 + 排空 12–20 ms（route 桶的大头是排空机制）；
+- 平均 (36×8 + 12×26)/48 ≈ **14.5 ms GPU/层**；墙 = GPU + 排空/等待。
+
+**优化靶心（修正后）**：
+1. **QSA attention 内核**（12 层 × 22–26 ms = 总 GPU 的大头之一）——Strata QSA flash 参考**适用**（mma 形状、int8 KV、scale 融合、tile）；
+2. **GDN 层的排空机制**（12–20 ms/层）——设备侧覆盖/issuer 领先。
+
+台账 157 的"attention 先优化"方向部分恢复（QSA 是真大头），台账 159 的"全 GDN"作废。
