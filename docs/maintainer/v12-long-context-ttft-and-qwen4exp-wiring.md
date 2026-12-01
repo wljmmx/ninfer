@@ -8845,3 +8845,30 @@ P1-C 环修复完成，可作为默认候选（P2 块计划表仍开关隔离）
 - 代价：contrib 从 512 宽扩到 hidden 宽，+330 MB workspace（1.07 -> 约 1.4 GiB），录入台账 156 的估算不变。
 
 **当前状态**：上述改动已 `git checkout` 全部回退，重建后 4K **1.18k tok/s**，24 id 逐位 pristine。
+
+### 2026-12-01 177. Strata 源码核实：重叠形状是"整层无条件预取 + attention halves"，计算按大批（≈整层）一次，不是小批流水
+
+用户提问：上传与计算流水重叠时，"专家不断计算"是否比"一次性计算"更合适？结论：**一次性更好**，Strata 源码与我们的实测一致。
+
+**Strata 的三处证据**（`engine/src/prefill/prefill.cpp`）：
+
+1. **整层无条件预取**（`:8580-8601`）：`lm_prefetch(l)` 在**该层 attention halves 开始时**就把 `lm_streamed_experts(l)` 的全部非驻留专家按 id 序提交给 stager，不等 router。注释写明理由："**at a super-chunk's size nearly every expert is routed**" —— 大 chunk 下几乎每个专家都被路由，所以整层预取不浪费。
+2. **重叠对象是 attention**（`:356-358`）："every non-resident expert of every layer streams in a fixed order through a ring_slots()-slot ring, so **the copy engine keeps working through the attention halves instead of waiting for each layer's routing**"。
+3. **批的大小 ≈ 整层，且分批有明确代价**（`:769-776`）："the fused experts launch on **a batch of a layer's streamed experts at once**, so the ring should hold **a whole layer's** (~460 of 512): with 384 slots **a layer's last batch waits for slots its own first batch frees**. Measured on the 5070, Q2_0, 4K/32K: fused at 384 slots **+5%/+3%** over MMQ, at **512 +19-22%/+11-12%**; 1024 slots (two layers) 4K **1,512 -> 1,605**."
+
+**结论**：Strata 不做"专家来一个算一个"的细粒度流水。计算是**整层（≈460 专家）一批**，传输是**独立 stager 流、领先整层**，重叠发生在"预取 vs attention"。细分成小批（384 slots 装不下整层）实测**损失 19-22%**。
+
+**与我们的实测一致**（台账 176）：
+
+| 方案 | 4K prefill |
+|---|---|
+| 专家主序分批 8 / 16 / 32 / 64 / 128 专家 | 822 / 864 / 867 / 909 / 884 |
+| 现基线（3 段 bank 主序，等效大批） | **1180-1200** |
+
+小批的代价来源：每批一次全量 `quantize_h_i8` + 一次完整 5-slice reduce + 一次 kernel launch/grid 重启；批越小，固定开销占比越高。
+
+**对我们的可操作结论**：
+1. **不做"分批发车"**——这条路已被两边数据同时否掉；
+2. 真正可借鉴的重叠是 **"传输领先 + 计算整层"**：传输侧不等路由、按固定顺序整层流式搬运，与 attention 并行；
+3. 它的前提是"大 chunk 下专家覆盖接近全量"（Strata ~460/512）。我们 4K 时是 244/512 = 48%，整层无理预取会浪费一半字节——要么把 chunk 开到覆盖更高的档位，要么先把池做成 Strata 的 1024 slots（两层专家驻留，4K +6%），让"非驻留"本身变小；
+4. 若都不做，则重叠空间为零，剩余杠杆只剩 attention / GDN / QSA 内核的绝对时间。
