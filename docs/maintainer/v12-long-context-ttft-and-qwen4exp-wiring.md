@@ -9156,3 +9156,35 @@ prepare 已排除、Delta 冲突已修，仍全 0。剩余 suspect 在 recurrenc
 - `load_stage` 的 `stage.value[row*DV + col]`（`row` 到 CH-1）
 
 **处置**：`choose_chunk` 仍只接受 16；`prepare.cu` 的 printf 与 dump 已移除，dump 转换已修正并保留（opt-in）。CH=16 绿态：**24 id 逐位、4K 1.16k**。
+
+### 2026-12-01 189. CH=32 的三个真 bug 修掉（分发/占用/smem），kernel 已能真正跑；输出仍 0，remaining 在 store 或下游
+
+**1. `launch_recurrence` 把 CH 硬编码成 16（根因之一）**
+
+台账 182 那句 "`(void)ch;` + 只实例化 `<16, DV>`" 一直留着，于是 `NINFER_GDN_CHUNK=32` 会**按 32 分配 workspace（16384 B/个、chunks=2）却用 16 的布局去读**（8192 B/个、chunks=4），所有偏移错位 → 输出全 0。之前几轮"CH=32 全 0"全部是这个原因。现已按 `ch` 分发到 `<32, DV>`。
+
+**2. `__launch_bounds__(kThreads<DV>, 4)` 与 63 KB smem 冲突**
+
+CH=32 时 `RecurrenceShared<32,16>` 约 63 KB，而 DV<32 的 launch_bounds 要求每 SM 4 个 block（4x63 KB 远超 100 KB），`cudaFuncSetAttribute` 直接 `invalid argument`。改为 `CH == 32 ? 1 : ...`。
+
+**3. DV=64 时 smem 107520 B > sm_89 的 optin 101376 B（实测值）**
+
+`value_tile` 给该 head 数选了 DV=64，CH=32 下 `RecurrenceShared<32,64>` = **107520 B**，超过 `cudaDevAttrMaxSharedMemoryPerBlockOptin = 101376`。改为 `ch == 32` 时把 DV 限到 ≤32（DV=32 → 78848 B，DV=16 → 64512 B，都在上限内）。
+
+**4. 现状：kernel 真的跑起来了，但输出仍全 0**
+
+`[gdn-out] ch=32 acc0=-0.000008 acc1=-0.000004 acc2=0.013149` —— 进入 epilogue 的累加器**非零**（CH=16 是 -0.000448 / 0.000891），说明 Q@S / K@S / Delta / state 链路已经在算，问题在 **`store_output` 或其下游**：
+
+- `store_output` 的 `t0 = chunk*CH + mt*16 + row`、`row = lane/4`（0..7）、`args.tokens = 55`，chunk 0 / mt 0 的 t0 = 0 必然 < 55，理论上会写；
+- 剩下的可能是 `args.scale`、`out` 指针、或 GDN 之后那条链路（attention）把值吃掉。
+
+**5. 本轮保留的修复**（对 CH=16 全部无影响，已复验 24 id 逐位、4K 1.17k）：
+
+- `launch_recurrence` 的宽度分发；
+- `launch_bounds` 的 CH 相关占用约束；
+- CH=32 的 DV≤32 限制；
+- `delta_out` 独立缓冲（台账 188）；
+- `vector_index` 的 16 行掩码（台账 184）；
+- dump 的 `__bfloat162float` 修正（台账 188）。
+
+**当前状态**：`choose_chunk` 只接受 16；24 id 逐位、4K 1.17k；探针全部移除，工作树干净。

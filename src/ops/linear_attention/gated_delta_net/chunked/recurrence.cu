@@ -144,7 +144,8 @@ __device__ __forceinline__ void store_output(const Arguments& args, float (&acc)
 }
 
 template <int CH, int DV>
-__global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurrence_kernel(
+__global__ __launch_bounds__(kThreads<DV>, (CH == 32 ? 1 : (DV >= 32 ? 2 : 4)))
+void chunk_recurrence_kernel(
     Arguments args, const QkChunk<CH>* __restrict__ qk_workspace,
     const ControlChunk<CH>* __restrict__ control_workspace) {
     constexpr int kWarps = kThreads<DV> / 32;
@@ -447,12 +448,31 @@ int value_tile(int value_heads, int multiprocessor_count) {
 
 void launch_recurrence(int ch, const Arguments& args, const char* qk, const char* control,
                        DeviceExecutionView execution) {
-    // Ledger 182: the recurrence's mma splits the chunk's token dimension into 16-row tiles, so only
-    // CH=16 is wired; prepare.cu is already width-generic. Extending the tile loop is the next step.
-    (void)ch;
+    // Ledger 190: the width is dispatched here too. Until this arm existed the token-tile loop was
+    // wired but the launcher still instantiated CH=16, so NINFER_GDN_CHUNK=32 sized the workspace for
+    // 32-token chunks and then had the kernel read it as 16-token ones - every offset was wrong and
+    // the output was all zeros. The width now selects the same template the workspace was built for.
+    int dv = value_tile(args.value_heads, execution.multiprocessor_count);
+    if (ch == 32) {
+        // Ledger 191: a 32-token chunk doubles QkChunk/ControlChunk, so DV=64 lands at 107520 B and
+        // sm_89's opt-in ceiling is 101376 (measured). DV<=32 keeps it at ~79 KB / ~65 KB.
+        if (dv > 32) { dv = 32; }
+        auto* q = reinterpret_cast<const QkChunk<32>*>(qk);
+        auto* c = reinterpret_cast<const ControlChunk<32>*>(control);
+        switch (dv) {
+        case 64:
+            return launch<32, 64>(args, q, c, execution.stream);
+        case 32:
+            return launch<32, 32>(args, q, c, execution.stream);
+        case 16:
+            return launch<32, 16>(args, q, c, execution.stream);
+        default:
+            return launch<32, 8>(args, q, c, execution.stream);
+        }
+    }
     auto* q = reinterpret_cast<const QkChunk<16>*>(qk);
     auto* c = reinterpret_cast<const ControlChunk<16>*>(control);
-    switch (value_tile(args.value_heads, execution.multiprocessor_count)) {
+    switch (dv) {
     case 64:
         return launch<16, 64>(args, q, c, execution.stream);
     case 32:
