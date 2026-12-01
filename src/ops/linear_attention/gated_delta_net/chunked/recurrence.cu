@@ -17,7 +17,7 @@ __device__ __forceinline__ int value_index(int row, int col) {
 }
 
 __device__ __forceinline__ void load_vector_tf32_a(const __nv_bfloat16* p, int k, int lane,
-                                                   unsigned (&a)[4]) {
+                                                   unsigned (&a)[4], int row_base = 0) {
     unsigned low, high;
     ldmatrix_x2(low, high, smem_addr(p + vector_index((lane & 7) + ((lane >> 3) & 1) * 8, k)));
     unpack_bf16x2_to_fp32_bits(low, a[0], a[2]);
@@ -27,14 +27,14 @@ __device__ __forceinline__ void load_vector_tf32_a(const __nv_bfloat16* p, int k
 // Q/K retain their native BF16 coordinates. TF32 A expands adjacent pairs;
 // its FP32 B loads follow the corresponding even/odd inner-coordinate order.
 __device__ __forceinline__ void load_vector_bf16_a(const __nv_bfloat16* p, int k, int lane,
-                                                   unsigned (&a)[4]) {
+                                                   unsigned (&a)[4], int row_base = 0) {
     ldmatrix_x4(
         a[0], a[1], a[2], a[3],
         smem_addr(p + vector_index((lane & 7) + ((lane >> 3) & 1) * 8, k + (lane >> 4) * 8)));
 }
 
 __device__ __forceinline__ void load_transposed_bf16_a(const __nv_bfloat16* p, int key, int lane,
-                                                       unsigned (&a)[4]) {
+                                                       unsigned (&a)[4], int row_base = 0) {
     ldmatrix_x4_t(
         a[0], a[1], a[2], a[3],
         smem_addr(p + vector_index((lane & 7) + (lane >> 4) * 8, key + ((lane >> 3) & 1) * 8)));
@@ -97,8 +97,8 @@ __device__ __forceinline__ void load_stage(typename RecurrenceShared<CH, DV>::St
 template <int CH, int DV>
 __device__ __forceinline__ void store_residual(float* delta, const __nv_bfloat16* value,
                                                const float (&prediction)[4], const float* prefix,
-                                               int n, int lane) {
-    const int row = lane / 4, col = n * 8 + (lane & 3) * 2;
+                                               int n, int mt, int lane) {
+    const int row = mt * 16 + lane / 4, col = n * 8 + (lane & 3) * 2;
     const float2 v0 = __bfloat1622float2(load_vec<__nv_bfloat162>(value + row * DV + col));
     const float2 v1 = __bfloat1622float2(load_vec<__nv_bfloat162>(value + (row + 8) * DV + col));
     store_vec(delta + value_index<DV>(row, col),
@@ -110,13 +110,13 @@ __device__ __forceinline__ void store_residual(float* delta, const __nv_bfloat16
 
 template <int CH, int DV>
 __device__ __forceinline__ void matrix_delta(float (&acc)[4], const float* matrix,
-                                             const float* delta, int n, int lane) {
+                                             const float* delta, int n, int mt, int lane) {
     const int g = lane / 4, t = lane & 3;
 #pragma unroll
     for (int k = 0; k < CH; k += 8) {
         unsigned af[4];
         ldmatrix_x4(af[0], af[1], af[2], af[3],
-                    smem_addr(matrix + square_index<CH>((lane & 7) + ((lane >> 3) & 1) * 8,
+                    smem_addr(matrix + square_index<CH>(mt * 16 + (lane & 7) + ((lane >> 3) & 1) * 8,
                                                     k + (lane >> 4) * 4)));
         mma_tf32_bits(acc[0], acc[1], acc[2], acc[3], af[0], af[1], af[2], af[3],
                       __float_as_uint(delta[value_index<DV>(k + t, n * 8 + g)]),
@@ -126,9 +126,9 @@ __device__ __forceinline__ void matrix_delta(float (&acc)[4], const float* matri
 
 template <int CH>
 __device__ __forceinline__ void store_output(const Arguments& args, float (&acc)[4], int chunk,
-                                              int head, int value_start, int n, int lane) {
+                                              int head, int value_start, int n, int mt, int lane) {
     const int row = lane / 4, col = value_start + n * 8 + (lane & 3) * 2;
-    const int t0  = chunk * CH + row;
+    const int t0  = chunk * CH + mt * 16 + row;
     const auto o0 = (static_cast<std::int64_t>(t0) * args.value_heads + head) * kStateDim + col;
     if (t0 < args.tokens) {
         store_vec(args.out + o0, __floats2bfloat162_rn(acc[0] * args.scale, acc[1] * args.scale));
@@ -145,6 +145,9 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
     const ControlChunk<CH>* __restrict__ control_workspace) {
     constexpr int kWarps = kThreads<DV> / 32;
     constexpr int NT     = DV / 8;
+    // Ledger 183: 16-row token tiles per chunk. The mma grid is key x value, so a second tile is
+    // walked in order rather than given its own warps.
+    constexpr int MT     = CH / 16;
     constexpr int MW     = NT < kWarps ? kWarps / NT : 1;
     constexpr int MPW    = (kStateDim / 16) / MW;
     constexpr int NPW    = NT > kWarps ? NT / kWarps : 1;
@@ -212,16 +215,21 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
         const auto& stage     = sm.stage[chunk & 1];
         const ControlChunk<CH>& p = stage.control;
         const QkChunk<CH>& qk     = stage.qk;
-        float history[NPW][4]{};
+        float history[NPW][MT][4]{};
+        // Ledger 183: Q@S, K@S, the residual, Delta and the output are per-token, so they run once
+        // per 16-row token tile. The state update below stays outside and accumulates over the
+        // tiles, so the recurrence order is unchanged. MT==1 is the original shape.
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
 
         if constexpr (NT >= kWarps) {
-            float prediction[NPW][4]{};
+            float prediction[NPW][MT][4]{};
 #pragma unroll
             for (int k = 0; k < kStateDim; k += 16) {
                 unsigned ka0[4], ka1[4], qa[4];
-                load_vector_tf32_a(qk.k, k, lane, ka0);
-                load_vector_tf32_a(qk.k, k + 8, lane, ka1);
-                load_vector_bf16_a(qk.q, k, lane, qa);
+                load_vector_tf32_a(qk.k, k, lane, ka0, mt * 16);
+                load_vector_tf32_a(qk.k, k + 8, lane, ka1, mt * 16);
+                load_vector_bf16_a(qk.q, k, lane, qa, mt * 16);
 #pragma unroll
                 for (int ni = 0; ni < NPW; ++ni) {
                     const int n    = warp + ni * kWarps;
@@ -229,20 +237,20 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
                     const float b1 = sm.snapshot[value_index<DV>(k + 2 * t + 1, n * 8 + g)];
                     const float b2 = sm.snapshot[value_index<DV>(k + 2 * t + 8, n * 8 + g)];
                     const float b3 = sm.snapshot[value_index<DV>(k + 2 * t + 9, n * 8 + g)];
-                    mma_tf32_bits(prediction[ni][0], prediction[ni][1], prediction[ni][2],
-                                  prediction[ni][3], ka0[0], ka0[1], ka0[2], ka0[3],
+                    mma_tf32_bits(prediction[ni][mt][0], prediction[ni][mt][1], prediction[ni][mt][2],
+                                  prediction[ni][mt][3], ka0[0], ka0[1], ka0[2], ka0[3],
                                   __float_as_uint(b0), __float_as_uint(b1));
-                    mma_tf32_bits(prediction[ni][0], prediction[ni][1], prediction[ni][2],
-                                  prediction[ni][3], ka1[0], ka1[1], ka1[2], ka1[3],
+                    mma_tf32_bits(prediction[ni][mt][0], prediction[ni][mt][1], prediction[ni][mt][2],
+                                  prediction[ni][mt][3], ka1[0], ka1[1], ka1[2], ka1[3],
                                   __float_as_uint(b2), __float_as_uint(b3));
-                    mma_bf16(history[ni][0], history[ni][1], history[ni][2], history[ni][3], qa[0],
+                    mma_bf16(history[ni][mt][0], history[ni][mt][1], history[ni][mt][2], history[ni][mt][3], qa[0],
                              qa[1], qa[2], qa[3], pack_bf16x2(b0, b1), pack_bf16x2(b2, b3));
                 }
             }
 #pragma unroll
             for (int ni = 0; ni < NPW; ++ni) {
-                store_residual<CH, DV>(sm.delta, stage.value, prediction[ni], p.prefix,
-                                   warp + ni * kWarps, lane);
+                store_residual<CH, DV>(sm.delta, stage.value, prediction[ni][mt], p.prefix,
+                                   warp + ni * kWarps, mt, lane);
             }
         } else {
             if (warp < 2 * NT) {
@@ -252,24 +260,24 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
 #pragma unroll
                     for (int k = 0; k < kStateDim; k += 16) {
                         unsigned af[4], b0, b1;
-                        load_vector_bf16_a(qk.q, k, lane, af);
+                        load_vector_bf16_a(qk.q, k, lane, af, mt * 16);
                         load_bf16_b<DV>(sm.snapshot, k, n, lane, b0, b1);
-                        mma_bf16(history[0][0], history[0][1], history[0][2], history[0][3], af[0],
+                        mma_bf16(history[0][mt][0], history[0][mt][1], history[0][mt][2], history[0][mt][3], af[0],
                                  af[1], af[2], af[3], b0, b1);
                     }
                 } else {
 #pragma unroll
                     for (int k = 0; k < kStateDim; k += 8) {
                         unsigned af[4];
-                        load_vector_tf32_a(qk.k, k, lane, af);
+                        load_vector_tf32_a(qk.k, k, lane, af, mt * 16);
                         mma_tf32_bits(
-                            history[0][0], history[0][1], history[0][2], history[0][3], af[0],
+                            history[0][mt][0], history[0][mt][1], history[0][mt][2], history[0][mt][3], af[0],
                             af[1], af[2], af[3],
                             __float_as_uint(sm.snapshot[value_index<DV>(k + 2 * t, n * 8 + g)]),
                             __float_as_uint(
                                 sm.snapshot[value_index<DV>(k + 2 * t + 1, n * 8 + g)]));
                     }
-                    store_residual<CH, DV>(sm.delta, stage.value, history[0], p.prefix, n, lane);
+                    store_residual<CH, DV>(sm.delta, stage.value, history[0][mt], p.prefix, n, mt, lane);
                 }
             }
         }
@@ -279,11 +287,13 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
 #pragma unroll
         for (int n = warp; n < NT; n += kWarps) {
             float delta[4]{};
-            matrix_delta<CH, DV>(delta, p.solve, sm.delta, n, lane);
+            matrix_delta<CH, DV>(delta, p.solve, sm.delta, n, mt, lane);
             const int col = n * 8 + t * 2;
             __syncwarp();
-            store_vec(sm.delta + value_index<DV>(g, col), make_float2(delta[0], delta[1]));
-            store_vec(sm.delta + value_index<DV>(g + 8, col), make_float2(delta[2], delta[3]));
+            store_vec(sm.delta + value_index<DV>(mt * 16 + g, col),
+                      make_float2(delta[0], delta[1]));
+            store_vec(sm.delta + value_index<DV>(mt * 16 + g + 8, col),
+                      make_float2(delta[2], delta[3]));
         }
         __syncthreads();
 
@@ -291,37 +301,44 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
 #pragma unroll
             for (int ni = 0; ni < NPW; ++ni) {
                 const int n = warp + ni * kWarps;
-                history[ni][0] *= p.prefix[g];
-                history[ni][1] *= p.prefix[g];
-                history[ni][2] *= p.prefix[g + 8];
-                history[ni][3] *= p.prefix[g + 8];
-                matrix_delta<CH, DV>(history[ni], p.mqk, sm.delta, n, lane);
-                store_output<CH>(local, history[ni], chunk, head, value_start, n, lane);
+                history[ni][mt][0] *= p.prefix[mt * 16 + g];
+                history[ni][mt][1] *= p.prefix[mt * 16 + g];
+                history[ni][mt][2] *= p.prefix[mt * 16 + g + 8];
+                history[ni][mt][3] *= p.prefix[mt * 16 + g + 8];
+                matrix_delta<CH, DV>(history[ni][mt], p.mqk, sm.delta, n, mt, lane);
+                store_output<CH>(local, history[ni][mt], chunk, head, value_start, n, mt, lane);
             }
         } else if (warp >= NT && warp < 2 * NT) {
             const int n = warp - NT;
-            history[0][0] *= p.prefix[g];
-            history[0][1] *= p.prefix[g];
-            history[0][2] *= p.prefix[g + 8];
-            history[0][3] *= p.prefix[g + 8];
-            matrix_delta<CH, DV>(history[0], p.mqk, sm.delta, n, lane);
-            store_output<CH>(local, history[0], chunk, head, value_start, n, lane);
+            history[0][mt][0] *= p.prefix[mt * 16 + g];
+            history[0][mt][1] *= p.prefix[mt * 16 + g];
+            history[0][mt][2] *= p.prefix[mt * 16 + g + 8];
+            history[0][mt][3] *= p.prefix[mt * 16 + g + 8];
+            matrix_delta<CH, DV>(history[0][mt], p.mqk, sm.delta, n, mt, lane);
+            store_output<CH>(local, history[0][mt], chunk, head, value_start, n, mt, lane);
         }
+        } // for (mt)
 
         // S^T = gamma S^T + K^T diag(suffix) Delta. The master state stays FP32.
         // Convert Delta only for this MMA and reuse its fragment across all key tiles.
         // The output branch above consumes the original FP32 Delta through TF32 MMA.
-        unsigned delta_b[NPW][2];
+        unsigned delta_b[NPW][MT][2];
 #pragma unroll
-        for (int ni = 0; ni < NPW; ++ni) {
-            const int col = (n_start + ni * kWarps) * 8 + g;
-            delta_b[ni][0] =
-                pack_bf16x2(p.suffix[2 * t] * sm.delta[value_index<DV>(2 * t, col)],
-                            p.suffix[2 * t + 1] * sm.delta[value_index<DV>(2 * t + 1, col)]);
-            delta_b[ni][1] =
-                pack_bf16x2(p.suffix[2 * t + 8] * sm.delta[value_index<DV>(2 * t + 8, col)],
-                            p.suffix[2 * t + 9] * sm.delta[value_index<DV>(2 * t + 9, col)]);
-        }
+        for (int ni = 0; ni < NPW; ++ni)
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                const int col = (n_start + ni * kWarps) * 8 + g;
+                const int rb  = mt * 16;
+                delta_b[ni][mt][0] =
+                    pack_bf16x2(p.suffix[rb + 2 * t] * sm.delta[value_index<DV>(rb + 2 * t, col)],
+                                p.suffix[rb + 2 * t + 1] *
+                                    sm.delta[value_index<DV>(rb + 2 * t + 1, col)]);
+                delta_b[ni][mt][1] =
+                    pack_bf16x2(p.suffix[rb + 2 * t + 8] *
+                                    sm.delta[value_index<DV>(rb + 2 * t + 8, col)],
+                                p.suffix[rb + 2 * t + 9] *
+                                    sm.delta[value_index<DV>(rb + 2 * t + 9, col)]);
+            }
 #pragma unroll
         for (int mi = 0; mi < MPW; ++mi) {
             const int key     = (m_start + mi * MW) * 16 + g;
@@ -333,12 +350,17 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
                 state[ni][mi][2] *= decay;
                 state[ni][mi][3] *= decay;
             }
-            unsigned af[4];
-            load_transposed_bf16_a(qk.k, key - g, lane, af);
+            // Ledger 183: the state update accumulates over the chunk's token tiles; the decay is
+            // applied once per chunk, then each tile contributes K_mt^T diag(suffix) Delta_mt.
 #pragma unroll
-            for (int ni = 0; ni < NPW; ++ni) {
-                mma_bf16(state[ni][mi][0], state[ni][mi][1], state[ni][mi][2], state[ni][mi][3],
-                         af[0], af[1], af[2], af[3], delta_b[ni][0], delta_b[ni][1]);
+            for (int mt = 0; mt < MT; ++mt) {
+                unsigned af[4];
+                load_transposed_bf16_a(qk.k, key - g, lane, af, mt * 16);
+#pragma unroll
+                for (int ni = 0; ni < NPW; ++ni) {
+                    mma_bf16(state[ni][mi][0], state[ni][mi][1], state[ni][mi][2], state[ni][mi][3],
+                             af[0], af[1], af[2], af[3], delta_b[ni][mt][0], delta_b[ni][mt][1]);
+                }
             }
         }
         __syncthreads();

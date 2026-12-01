@@ -9029,3 +9029,27 @@ Strata 注释原文："T tokens become **T/64 chunk steps**, each step a batch o
 | 4K prefill | **1.19k / 1.19k tok/s**（与重构前一致；第一次 1.14k 是噪声） |
 
 **结论**：宽度从此是"选择"而不是"重写"。剩余工作在 `recurrence.cu` 的 token-tile 循环，prepare 侧已无需再动。
+
+### 2026-12-01 183. token-tile 扩展落地，CH=16 逐位；CH=32 仍全 0（未定位，已禁用默认）
+
+**做了什么**：
+
+- `recurrence.cu` 的 mma 增加 `MT = CH/16` token tile 维度：`history[NPW][MT][4]`、`prediction[NPW][MT][4]`、`delta_b[NPW][MT][2]`；`store_residual` / `store_output` / `matrix_delta` / `load_vector_*_a` 全部带 `mt` 参数或 `row_base`；
+- 一个 `for (mt)` 包住"Q@S、K@S、residual、Delta、输出"这些 per-token 的部分；状态更新在循环外，内部再按 `mt` 累加 `K_mt^T diag(suffix) Delta_mt`，decay 每 chunk 只乘一次；
+- 修了一个确定的 bug：`delta` 就地写回（solve x R）原本漏了 `mt*16` 偏移，第二个 tile 会覆盖第一个。
+
+**门禁**：
+
+| 项 | 结果 |
+|---|---|
+| CH=16（默认）24 id | **逐位 pristine** |
+| CH=16 4K | **1.17k / 1.17k**（重构前 1.19k，**约 1.7% 回退**，来自扩维后的寄存器压力） |
+| CH=32（`NINFER_GDN_CHUNK=32`）24 id | **全 0**（未定位） |
+
+**CH=32 的现状**：`choose_chunk` 已回退为只接受 16，默认路径不受影响。全 0 说明至少有一步把整条链算成了 0，候选（按可能性排序）：
+
+1. `prepare_kernel<32>` 的 Gram/三角求解：`NT=4, MT=2`、`acc[4][2][4]`、`tid < 32` 的三角求解改成了 `lane & 31`，需要逐项对比 CH=16 的 solve/mqk 数值确认；
+2. `sm.delta` 的填充（`store_residual`）与 `matrix_delta` 的 K 维：`sm.delta` 是 `CH*DV`，`value_index` 只按 DV 步进，需确认 `mt*16` 行偏移在两条路径上一致；
+3. 状态更新里 `delta_b` 的 `suffix[rb + 2t]` 与 `sm.delta` 的 `rb + 2t` 行是否同源。
+
+**处置**：默认仍 CH=16（逐位、1.17k）。CH=32 的定位需要逐 kernel dump（prepare 的 solve、recurrence 的 delta、输出各抽一个值对比），留待下一轮；本轮不再在树上留实验开关。
