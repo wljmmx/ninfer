@@ -8589,3 +8589,5 @@ P1-C 环修复完成，可作为默认候选（P2 块计划表仍开关隔离）
 **这改变了优化靶心**（推翻 ledger 157 的"先优化 attention 内核"）：attention/GDN 内核只占 ~7 ms，不是主刀；**主刀是排空机制**——让 ids 不需要排空计算流（设备侧覆盖判定/issuer 领先，P2 计划表+coverage 方向），或让 D2H 不排在计算流末尾。这正是 Strata 的 issuer-ahead 形状真正要解决的（它的 attention 便宜是 GDN 结构 + 数据预取重叠）。
 
 **下一步**：route 桶的 12–20 ms 排空——量它的构成（ids 拷贝前的计算流队列深度 vs 拷贝本身），然后按 issuer-ahead/设备侧覆盖消掉它。
+
+**补测确认（159 后续）**：双探针（full/GDN 分支各一）实测——**模型 100% 全 GDN**（前 5 层全走 GDN 递归，无 full 层；"Flash"模型即纯线性注意力）。GDN 递归 6.5–7.4 ms/层。**attention 内核彻底出局**（模型结构性便宜）；route 桶 22–31 ms = GDN 7 + 投影/router ~2 + **排空机制 12–20 ms**。靶心 = 排空（设备侧覆盖/issuer 领先），与 Strata 的 issuer-ahead 形状对齐。
