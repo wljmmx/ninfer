@@ -8505,3 +8505,13 @@ P1-C 环修复完成，可作为默认候选（P2 块计划表仍开关隔离）
 **处置**：环以 **defer=false（每段自带 reduce）为环保案**（151 已验证：ids/PPL 逐位、4K 1050–1090）；层末 reduce 入口（`launch_routed_swiglu_reduce`）保留在树里但环不使用。台账 151 的"defer=false 因为 workspace 每层清零"的解释不完整——真实原因是每段 reduce 恰好加自己段的路由项（零残差契约下等价），与层末一次 reduce 的差异在别处。
 
 **下一步**：route 同步（22–32 ms/层，层内最大同步腿）。
+
+### 2026-12-01 153. route 同步调查：22–30 ms 的等待是当前层 attention+router+D2H 链（固有），非上传 DMA
+
+**测量链**（NINFER_ROUTE_SPLIT，4K）：route bucket = **wait 22–31 ms**（ids issue 0.02、mask 0.02、pre 0.04）。两臂（环/无环）相同 → 与环无关。
+
+**根因**：ids 读回的事件在计算流上 router 之后 record——覆盖 router 之前的一切，包括**当前层的 attention**（router 依赖 attention 输出，链上固有）。上传 DMA 移出计算流（upload_stream）后 wait 不降 → 证明它不是上传 DMA。
+
+**落地**：上传腿设备拷贝移到独立流（cache 的 turn event 提供跨流排序）；ids pipeline 改为层内（issue 在 router 后、consume 在 ensure 前）——两处均验证 pristine。
+
+**到 3500 的账**：环后层墙 50–57 ms = route 22–31（attention 链）+ ensure 20–24（上传腿 15–20 + publish 1）+ shared 1–6。route 同步的下一刀是**投机路由**（pred_ring：层 N 预测 N+1 的 ids，ledger 117 实测 prev ids 覆盖 72%）——更大的特性，待立项。
