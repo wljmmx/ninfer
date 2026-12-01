@@ -8542,3 +8542,13 @@ P1-C 环修复完成，可作为默认候选（P2 块计划表仍开关隔离）
 **结论**：① 被 defer 的段调用没问题；② 内置 reduce（经 launch_routed_swiglu_stream）正确；③ **我的 `launch_routed_swiglu_reduce` 入口读到的内存与工作路径不同**（digest 跨层碰撞：0.114774 同时出现在坏臂第 1 层与工作臂第 5 层——同内核同参数不该如此），根因未钉死；④ defer=true 的**正确形状存在**（实验 1）但要把整层 GEMM 重发一遍——4K **749 tok/s**（vs defer=false 1050），吞吐不划算。
 
 **环保案**：环 = **defer=false（每段自带 reduce）**——pristine、4K 1050–1090。层末一次 reduce 的正确实现要么修我的入口（内存异常未钉死），要么接受 Strata 式重写（down 直接写最终行、删 contrib 缓冲——更大工程）。
+
+### 2026-12-01 156. Strata 式重写尝试：撞上工作区 512 宽约束，诚实回退
+
+**尝试**：down 直接写最终行（per-route rows）+ 层末 combine。两次寻址 bug（先按 token 行——10 条路由互相覆盖；改按 packed 行——rows 需要 hidden 步长 2560 × 40500 路由 = 415 MB）。
+
+**撞死的约束**：`down_contrib_bytes` = top_k × tokens × **columns(=min(hidden,512)=512)** × 4 = **83 MB**——我们的 contrib 是 512 宽切片布局（内存优化，Strata 没有）；Strata 的 dm 是 T×K × N（hidden 步长，415 MB）。hidden 步长行要 **+330 MB workspace**（峰值 1.07 → ~1.4 GiB），与内存纪律冲突；512 步长下 Strata 形状**退化为现有代码**（contrib 就是每路由行缓冲、reduce 就是 combine）。
+
+**结论**：Strata 重写的唯一真实增量 = 删段级 reduce = defer=true = 异常路径；为正的层末一次 reduce，要么付 +330 MB（实验 1 的全掩码重发，749 tok/s 已证不划算），要么接受 defer=false 环保案。**环以 defer=false 为环保案**（pristine、4K 1050–1090）。
+
+**defer=true 最终账**：正确形状存在（实验 1）但吞吐 -29%；我的层末入口内存异常未根因；两案性能差 ≈ 2-3%（都非 3500 主杠杆）。
