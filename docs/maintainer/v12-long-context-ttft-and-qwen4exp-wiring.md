@@ -9253,3 +9253,27 @@ CH32: [gdn-state] ch=32 n=786432 bad=0   (前 3 层)
 **当前状态**：`choose_chunk` 只接受 16；24 id 逐位、4K **1.27k**；`NINFER_GDN_STATE_CHECK` 保留（opt-in，host 侧同步一次，默认不开）。
 
 **下一步**：把 `sm.snapshot` 的一个值（`value_index<DV>(0, 0)`）在 mma 前打印，两臂对比 —— 若 CH=32 是 0 而 CH=16 非 0，就锁定 snapshot 的填充。
+
+### 2026-12-01 193. CH=32 第 3 层 out 全 nan（337920/337920），state 全 finite —— 范围收窄到 out 的输入
+
+**host 侧 out 的有限性检查（`NINFER_GDN_STATE_CHECK`，同一 env 顺带打印）**：
+
+```
+CH16: bad=0 / bad=0 / bad=0 / bad=262        (n=337920)
+CH32: bad=0 / bad=0 / bad=337920 / bad=222208
+```
+
+**CH=32 的第 3 层 out 是 337920 个元素全 nan**，而同一层的 `ssm_state_out` 是 `bad=0`（台账 192）。CH=16 前 3 层全 0，第 4 层有 262 个（说明这条检查本身能捕捉到偶发问题，是可信的）。
+
+**所以 nan 的来源不是 state，而是 out 的输入路径**：`sm.snapshot`（由 state 填充）→ `history`（Q@S / K@S）→ `matrix_delta(p.mqk)` → `store_output`。第 3 层"整层全 nan"意味着某条输入在进入 mma 前就已经是 nan，而不是逐元素累积。
+
+**已静态核对过的点**：
+- `sm.snapshot` 的填充：DV=32 时 `kWarps=8, NT=4, MW=2, MPW=4, NPW=1`，`key = (m_start + mi*MW)*16 + g` 覆盖 0..127、`col = n_start*8 + t*2` 覆盖 0..31，**覆盖完整**；
+- `value_index<32>`（`col ^ ((row&3)*8)`）对 col<32 是双射，不越界；
+- `load_bf16_b<DV>` 与 snapshot 用同一个 `value_index`。
+
+**下一步**：device 探针必须加，但要避开触发过的 nvcc 内部错误（`C1001`）。做法：用 `#ifdef NINFER_GDN_TRACE` 包住 printf，默认不编译进去；需要时用 `-DNINFER_GDN_TRACE` 单独构建，只在 `blockIdx.x==0 && tid==0` 打 `sm.snapshot[0]`、`history[0][0][0]`、`delta_out[0]` 三个值。
+
+**吞吐记录（同构建多次）**：1.10k / 1.16k / 1.27k —— 波动约 ±8%，与 GPU 功率状态相关，按 **1.10–1.27k** 区间记，不取单点。
+
+**当前状态**：`choose_chunk` 只接受 16；24 id 逐位；`NINFER_GDN_STATE_CHECK` 保留（opt-in，顺带打印 state 与 out 的 bad 计数）。

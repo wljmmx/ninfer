@@ -394,6 +394,17 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
             if (!std::isfinite(value)) { ++bad; }
         }
         std::fprintf(stderr, "[gdn-state] ch=%d n=%zu bad=%zu\n", chunk_width, n, bad);
+        // Ledger 196: the layer's own output, same idea. bf16 is converted with __bfloat162float;
+        // float() on __nv_bfloat16 produced wrong values earlier (ledger 188).
+        const std::size_t m = std::size_t(out.ne[0]) * std::size_t(out.ne[1]) *
+                              std::size_t(out.ne[2]);
+        std::vector<__nv_bfloat16> hb(m);
+        cudaMemcpy(hb.data(), out.data, m * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost);
+        std::size_t bad_out = 0;
+        for (const auto value : hb) {
+            if (!std::isfinite(__bfloat162float(value))) { ++bad_out; }
+        }
+        std::fprintf(stderr, "[gdn-out-state] ch=%d n=%zu bad=%zu\n", chunk_width, m, bad_out);
         std::fflush(stderr);
     }
 }
