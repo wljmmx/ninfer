@@ -8527,3 +8527,18 @@ P1-C 环修复完成，可作为默认候选（P2 块计划表仍开关隔离）
 4. **就绪确认 = host 驻留表 + copy 流事件**（cudaStreamWaitEvent），**不是**设备侧位图（我们的 ready 位图比 Strata 更激进）。
 
 **对我们 route 同步的含义**：22–31 ms 的等待 = 当前层 attention+router+D2H 链（router 依赖 attention，层内不可约）；Strata 的答案不是猜路由，而是 **issuer 领先**（跨层重叠：层 N 的 attention 与层 N-1 的 ffn 上传/GEMM 并行）——层循环目前是顺序的，这是下一个结构性杠杆。
+
+### 2026-12-01 155. defer=true 修复尝试的精确结论（Strata 对照后）
+
+**Strata 实际形状（源码核实）**：down GEMM **直接写最终 Dm 的独占行**（slot/src 表保证行独占、纯 store、无组级 contrib 缓冲、无组级 reduce），层末一次 `moe_combine` 加权 reduce。我们的 contrib 中间缓冲是比 Strata 多的一层。
+
+**决定性实验（gate24）**：
+| 实验 | 层末 epilogue | ids |
+|---|---|---|
+| 1 | 全掩码段调用 **defer=false**（内置 reduce） | **pristine** |
+| 2 | 全掩码段调用 defer=true + **我的层末入口** | 547 57284 |
+| 3 | 我的层末入口（单独） | 547 57284 |
+
+**结论**：① 被 defer 的段调用没问题；② 内置 reduce（经 launch_routed_swiglu_stream）正确；③ **我的 `launch_routed_swiglu_reduce` 入口读到的内存与工作路径不同**（digest 跨层碰撞：0.114774 同时出现在坏臂第 1 层与工作臂第 5 层——同内核同参数不该如此），根因未钉死；④ defer=true 的**正确形状存在**（实验 1）但要把整层 GEMM 重发一遍——4K **749 tok/s**（vs defer=false 1050），吞吐不划算。
+
+**环保案**：环 = **defer=false（每段自带 reduce）**——pristine、4K 1050–1090。层末一次 reduce 的正确实现要么修我的入口（内存异常未钉死），要么接受 Strata 式重写（down 直接写最终行、删 contrib 缓冲——更大工程）。
