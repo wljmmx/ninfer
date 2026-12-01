@@ -1553,10 +1553,43 @@ std::size_t routed_swiglu_workspace_bytes(int top_k, int intermediate, int hidde
     return aligned + contrib + h_i8 + x_i8;
 }
 
+// P1-C (ledger 141): the streaming workspace's own size - the same carve as the one-shot form, so
+// both layouts agree byte for byte. The caller allocates it once per layer and the segment calls
+// share it: products at the base, the grouped tables behind them, the contributions and the int8
+// product stages after, exactly where the one-shot carve puts them.
+std::size_t moe_stream_workspace_bytes(int top_k, int intermediate, int hidden, int experts,
+                                       int tokens) {
+    if (top_k <= 0 || intermediate <= 0 || !row_block_applies(top_k, experts, tokens)) { return 0; }
+    const std::size_t products = products_bytes(top_k, intermediate, tokens);
+    const std::size_t tables   = grouped_bytes(top_k, experts, tokens);
+    const std::size_t aligned  = (products + tables + (kDownContribAlign - 1)) / kDownContribAlign *
+                               kDownContribAlign;
+    const std::size_t contrib = down_contrib_bytes(top_k, hidden, tokens);
+    const std::size_t h_i8    = (down_h_i8_bytes(top_k, intermediate, tokens) + kDownContribAlign - 1) /
+                             kDownContribAlign * kDownContribAlign;
+    const std::size_t x_i8 = (routed_x_i8_bytes(hidden, tokens) + kDownContribAlign - 1) /
+                             kDownContribAlign * kDownContribAlign;
+    return aligned + contrib + h_i8 + x_i8;
+}
+
+MoeStreamWorkspace carve_moe_stream_workspace(void* base, int top_k, int intermediate, int hidden,
+                                              int experts, int tokens) {
+    MoeStreamWorkspace out;
+    out.products = base;
+    out.tables   = reinterpret_cast<std::uint8_t*>(base) + products_bytes(top_k, intermediate, tokens);
+    const std::size_t contrib_offset =
+        (products_bytes(top_k, intermediate, tokens) + grouped_bytes(top_k, experts, tokens) +
+         (kDownContribAlign - 1)) /
+        kDownContribAlign * kDownContribAlign;
+    out.contrib = reinterpret_cast<float*>(reinterpret_cast<std::uint8_t*>(base) + contrib_offset);
+    return out;
+}
+
 void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden, int intermediate,
                           int experts, int top_k, const ExpertSubset& subset, MoeEpilogue mode,
                           const Tensor& ids, const Tensor& coefficients, const SharedExpert* shared,
-                          Tensor& out, MemoryArena& workspace, cudaStream_t stream) {
+                          Tensor& out, MemoryArena& workspace, cudaStream_t stream,
+                          const MoeStreamWorkspace* ws, bool defer_reduce) {
     if (experts <= 0 || top_k <= 0 || hidden <= 0 || intermediate <= 0) {
         throw std::invalid_argument("routed swiglu: empty profile");
     }
@@ -1580,9 +1613,15 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
     // The pricer asks for `peak_bytes(1)`, so the request has to be the same shape: an extra
     // alignment pad here would exceed the arena the plan reserved. The helper already pads its own
     // 256-byte boundaries, and the arena base is aligned by the caller.
-    const auto scratch = workspace.alloc_bytes(
-        routed_swiglu_workspace_bytes(top_k, intermediate, hidden, experts, tokens), 1);
-    auto* products = static_cast<__nv_bfloat16*>(scratch.data);
+    void* scratch_base = nullptr;
+    if (ws == nullptr) {
+        scratch_base = workspace.alloc_bytes(
+                               routed_swiglu_workspace_bytes(top_k, intermediate, hidden, experts, tokens),
+                               1)
+                           .data;
+    }
+    auto* products = ws != nullptr ? static_cast<__nv_bfloat16*>(ws->products)
+                                  : static_cast<__nv_bfloat16*>(scratch_base);
     const int rows = 128;
     const auto* mask_ptr =
         subset.mask.data != nullptr ? static_cast<const std::int32_t*>(subset.mask.data) : nullptr;
@@ -1819,12 +1858,14 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
 #undef NINFER_LAUNCH_DOWN_MMA
             }
             CUDA_CHECK(cudaGetLastError());
-            kernel_census_note("ggml::routed_swiglu_down_reduce", tokens, tokens);
-            routed_swiglu_down_reduce_kernel<<<tokens, dcols / 4, 0, stream>>>(
-                contrib, hidden, d0, dcols, groups.inverse,
-                static_cast<const float*>(coefficients.data), top_k, mode, out.data,
-                out.dtype == DType::FP32 ? 1 : 0);
-            CUDA_CHECK(cudaGetLastError());
+            if (!defer_reduce) {
+                kernel_census_note("ggml::routed_swiglu_down_reduce", tokens, tokens);
+                routed_swiglu_down_reduce_kernel<<<tokens, dcols / 4, 0, stream>>>(
+                    contrib, hidden, d0, dcols, groups.inverse,
+                    static_cast<const float*>(coefficients.data), top_k, mode, out.data,
+                    out.dtype == DType::FP32 ? 1 : 0);
+                CUDA_CHECK(cudaGetLastError());
+            }
         }
     } else if (grouped) {
         // Ledger 106: the down pass on the same `groups` table, one d-slice at a time. Every byte of
@@ -1849,12 +1890,14 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
                 groups.job_columns, groups.info, block, experts, subset.kind, mask_ptr, contrib,
                 tile, d0, dcols, banks.down.row_bytes);
             CUDA_CHECK(cudaGetLastError());
-            kernel_census_note("ggml::routed_swiglu_down_reduce", tokens, tokens);
-            routed_swiglu_down_reduce_kernel<<<tokens, dcols / 4, 0, stream>>>(
-                contrib, hidden, d0, dcols, groups.inverse,
-                static_cast<const float*>(coefficients.data), top_k, mode, out.data,
-                out.dtype == DType::FP32 ? 1 : 0);
-            CUDA_CHECK(cudaGetLastError());
+            if (!defer_reduce) {
+                kernel_census_note("ggml::routed_swiglu_down_reduce", tokens, tokens);
+                routed_swiglu_down_reduce_kernel<<<tokens, dcols / 4, 0, stream>>>(
+                    contrib, hidden, d0, dcols, groups.inverse,
+                    static_cast<const float*>(coefficients.data), top_k, mode, out.data,
+                    out.dtype == DType::FP32 ? 1 : 0);
+                CUDA_CHECK(cudaGetLastError());
+            }
         }
     } else {
         const dim3 down_grid((hidden + tile - 1) / tile, tokens);
@@ -1920,6 +1963,51 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
                     down_jobs_mb, down_jobs_gbs, int(gate_up_mma), up_tmacs, up_jobs_mb,
                     up_jobs_gbs);
         std::fflush(stdout);
+    }
+}
+
+// P1-C (ledger 141): the streaming form's entry - the same call as launch_routed_swiglu with the
+// buffers owned by the caller (`ws`, one allocation per layer shared by every segment call) and
+// the epilogue deferred. A segment call writes only its experts' routes, so the products,
+// contributions and int8 stages accumulate across calls and launch_routed_swiglu_reduce reads the
+// whole layer once, at the end.
+void launch_routed_swiglu_stream(const Tensor& x, const ExpertBanks& banks, int hidden,
+                                 int intermediate, int experts, int top_k, const ExpertSubset& subset,
+                                 MoeEpilogue mode, const Tensor& ids, const Tensor& coefficients,
+                                 const SharedExpert* shared, Tensor& out, MemoryArena& workspace,
+                                 cudaStream_t stream, const MoeStreamWorkspace& ws,
+                                 bool defer_reduce) {
+    if (ws.products == nullptr || ws.tables == nullptr || ws.contrib == nullptr) {
+        throw std::invalid_argument("routed swiglu stream: a workspace buffer is missing");
+    }
+    launch_routed_swiglu(x, banks, hidden, intermediate, experts, top_k, subset, mode, ids,
+                         coefficients, shared, out, workspace, stream, &ws, defer_reduce);
+}
+
+// P1-C: the streaming form's epilogue - the slot-ordered reduce over the accumulated contributions,
+// run once after every segment has been issued. Grouped form only (the prefill shape); the scalar
+// form's reduce is fused into its down kernel and has no segment story.
+void launch_routed_swiglu_reduce(int hidden, int experts, int tokens, int top_k,
+                                 const ExpertSubset& subset, MoeEpilogue mode,
+                                 const Tensor& coefficients, Tensor& out, MemoryArena& workspace,
+                                 cudaStream_t stream, const MoeStreamWorkspace& ws) {
+    if (ws.products == nullptr || ws.tables == nullptr || ws.contrib == nullptr) {
+        throw std::invalid_argument("routed swiglu reduce: a workspace buffer is missing");
+    }
+    if (!row_block_applies(top_k, experts, tokens)) {
+        throw std::invalid_argument("routed swiglu reduce: not the grouped form");
+    }
+    auto* contrib = ws.contrib;
+    auto groups   = carve_grouped(ws.tables, top_k, experts, tokens);
+    const int slice = hidden < kDownContribColumns ? hidden : kDownContribColumns;
+    for (int d0 = 0; d0 < hidden; d0 += slice) {
+        const int dcols = std::min(slice, hidden - d0);
+        kernel_census_note("ggml::routed_swiglu_down_reduce", tokens, tokens);
+        routed_swiglu_down_reduce_kernel<<<tokens, dcols / 4, 0, stream>>>(
+            contrib, hidden, d0, dcols, groups.inverse,
+            static_cast<const float*>(coefficients.data), top_k, mode, out.data,
+            out.dtype == DType::FP32 ? 1 : 0);
+        CUDA_CHECK(cudaGetLastError());
     }
 }
 

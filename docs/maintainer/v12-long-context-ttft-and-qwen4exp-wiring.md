@@ -8401,3 +8401,13 @@ prefill 928.8 tok/s，4050 token，chunk 4096；墙 2832.6 ms = 59.0 ms/layer；
 P1-B 的定义（用户口径）：扩到全部 48 层、24 id 一致、墙不劣化。item 内核的开关是函数级的、无层限制，24-token 门禁（全栈 48 层）已逐位一致；4K 交错 A/B 各 3 次 prefill 中位 864.8 vs 858.9 tok/s（噪声内）、层时中位数 8.35 vs 9.31 ms（−10%）。**P1-B 关闭，无遗留。**
 
 P1-C 立项：环单元改专家（fill/transfer/issue 三者按专家），去掉「层内等齐」——现状是整层放置表发布后 GEMM 才能开工（gpu_wait 17.5 ms/层就是等专家的代价），P1-C 让 item 工作项按专家到达即可认领，墙 = max(计算, 传输) 而非求和。目标 ≤40 ms/层（≥1000 tok/s）。
+
+### 2026-12-01 142. P1-C 首试：上传中途读宿主掩码不安全（崩溃定位），流式 API 落地、环接线回退
+
+**做了什么**：per-segment 流式发车的第一版——`ensure_split` 上传循环每段 `wait_for_progress` 后 `rebase_split()` + 调 issue hook（ffn.cpp 传入），hook 用段掩码调 `launch_routed_swiglu_stream`（共享 `MoeStreamWorkspace`，defer_reduce），层末 `launch_routed_swiglu_reduce` 一次。ggml 侧 API 已实现并编译通过（`MoeStreamWorkspace`/`carve`/`launch_routed_swiglu_stream`/`launch_routed_swiglu_reduce`，默认不影响任何现有路径）。
+
+**崩溃（两臂同点，gate24 与 4K 均 4s 时 0xC0000005）**：探针定位到 hook 首火后——setup bytes=2426544 → hook fired n=231 → masks g=512 u=512 d=512（尺寸合法）→ 随后崩溃。**根因**：`split_mask_host(role)` 返回的 span 指向 placement 表区域，上传循环正在改写该区域（安装专家），mid-upload 解引用页级崩溃——驻留判定不能在上传中途从宿主侧读掩码。
+
+**回退**：ffn.cpp / expert_stream.cpp/.h 的环接线全部 checkout 回退（工作树只剩 ggml 的流式 API，编译干净，24 id 复测逐位一致）。
+
+**P1-C 的正确形状（下一轮施工单）**：ready 位图放**设备侧**——上传腿每落一个专家的三矩阵就写 `ready[e]`（设备内存，GEMM 与上传同流有序），item 内核认领时读设备位图而非宿主掩码；驻留/缺失判定仍在层末（掩码此时稳定）；段发车不需要任何宿主侧 placement 读取。缺的接口：`expert_cache` 每键完成回调或轮询 + item 内核的 ready 参数（读位图、跳过未就绪专家、层末补一次全发）。

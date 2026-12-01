@@ -47,6 +47,42 @@ struct SharedExpert {
 [[nodiscard]] std::size_t routed_swiglu_workspace_bytes(int top_k, int intermediate, int hidden,
                                                         int experts, int tokens = 1);
 
+// P1-C (ledger 141): a layer's streaming workspace, allocated once and shared by the segment calls.
+// The segment calls write disjoint route sets (the segments partition the experts), so the products
+// and contributions accumulate across calls and one reduce at layer end reads the whole layer.
+struct MoeStreamWorkspace {
+    void* products = nullptr;
+    void* tables            = nullptr; // the grouped ints, carved exactly as carve_grouped does
+    float* contrib          = nullptr;
+    std::int8_t* h_codes    = nullptr;
+    float* h_scales         = nullptr;
+};
+
+[[nodiscard]] std::size_t moe_stream_workspace_bytes(int top_k, int intermediate, int hidden,
+                                                     int experts, int tokens);
+
+// P1-C: carve the streaming workspace out of the caller's one allocation, with the same offsets the
+// one-shot form's scratch uses, so both layouts agree byte for byte.
+MoeStreamWorkspace carve_moe_stream_workspace(void* base, int top_k, int intermediate, int hidden,
+                                               int experts, int tokens);
+
+// The streaming form: same contract as launch_routed_swiglu, but the buffers come from `ws` (the
+// caller owns their lifetime across the segment calls) and `defer_reduce` leaves the epilogue to
+// launch_routed_swiglu_reduce, which runs once after every segment has been issued.
+void launch_routed_swiglu_stream(const Tensor& x, const ExpertBanks& banks, int hidden,
+                                 int intermediate, int experts, int top_k, const ExpertSubset& subset,
+                                 MoeEpilogue mode, const Tensor& ids, const Tensor& coefficients,
+                                 const SharedExpert* shared, Tensor& out, MemoryArena& workspace,
+                                 cudaStream_t stream, const MoeStreamWorkspace& ws,
+                                 bool defer_reduce);
+
+// The epilogue of the streaming form, run once after all segments: the slot-ordered reduce over the
+// accumulated contributions. Reads the same tables the segment calls wrote.
+void launch_routed_swiglu_reduce(int hidden, int experts, int tokens, int top_k,
+                                 const ExpertSubset& subset, MoeEpilogue mode,
+                                 const Tensor& coefficients, Tensor& out, MemoryArena& workspace,
+                                 cudaStream_t stream, const MoeStreamWorkspace& ws);
+
 // A bank description from the device view the caller already holds. `k` is the reduction width of
 // this bank (the hidden size for gate/up, the intermediate size for down). The row width comes from
 // that width and the encoding - never from `code_stride`, which on the streamed tier is the expert
@@ -66,6 +102,7 @@ struct SharedExpert {
 void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden, int intermediate,
                           int experts, int top_k, const ExpertSubset& subset, MoeEpilogue mode,
                           const Tensor& ids, const Tensor& coefficients, const SharedExpert* shared,
-                          Tensor& out, MemoryArena& workspace, cudaStream_t stream);
+                          Tensor& out, MemoryArena& workspace, cudaStream_t stream,
+                          const MoeStreamWorkspace* ws = nullptr, bool defer_reduce = false);
 
 } // namespace ninfer::ops::detail::ggml
