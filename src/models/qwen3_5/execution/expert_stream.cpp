@@ -4944,6 +4944,14 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                 upload_prepare_ms += std::chrono::duration<double, std::milli>(seg_prepared - seg_prepare).count();
                 upload_wait_ms += std::chrono::duration<double, std::milli>(seg_waited - seg_prepared).count();
                 uploaded_this_layer += cache_->last_uploaded();
+                // P1-C: this segment landed - refresh the views, publish its ready bits and let the
+                // layer's GEMM issue these experts while the other runs still upload.
+                rebase_split();
+                std::vector<std::int32_t> segment;
+                segment.reserve(end - at);
+                for (std::size_t i = at; i < end; ++i) { segment.push_back(required_[i].expert); }
+                ring_publish(stream, std::span<const std::int32_t>(segment));
+                if (issue_hook_) { issue_hook_(std::span<const std::int32_t>(segment)); }
                 at     = end;
                 pumped = true;
             }

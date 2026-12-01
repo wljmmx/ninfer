@@ -1989,59 +1989,22 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
     }
 }
 
-// P1-C (ledger 141): the streaming form's entry - the same call as launch_routed_swiglu with the
-// buffers owned by the caller (`ws`, one allocation per layer shared by every segment call) and
-// the epilogue deferred. A segment call writes only its experts' routes, so the products,
-// contributions and int8 stages accumulate across calls and launch_routed_swiglu_reduce reads the
-// whole layer once, at the end.
+// P1-C: the streaming form's entry - the same call as launch_routed_swiglu with the
+// buffers owned by the caller (`ws`, one allocation per layer shared by every segment call).
+// The epilogue is NOT deferred: each segment call runs the existing layer-end reduce
+// (the 654-681 path, untouched), which reads that segment's contributions. Deferring it
+// into a second entry re-carved the tables and produced garbage - the plan said reduce
+// stays exactly where it was.
 void launch_routed_swiglu_stream(const Tensor& x, const ExpertBanks& banks, int hidden,
                                  int intermediate, int experts, int top_k, const ExpertSubset& subset,
                                  MoeEpilogue mode, const Tensor& ids, const Tensor& coefficients,
                                  const SharedExpert* shared, Tensor& out, MemoryArena& workspace,
-                                 cudaStream_t stream, MoeStreamWorkspace& ws,
-                                 bool defer_reduce) {
+                                 cudaStream_t stream, MoeStreamWorkspace& ws) {
     if (ws.products == nullptr || ws.tables == nullptr || ws.contrib == nullptr) {
         throw std::invalid_argument("routed swiglu stream: a workspace buffer is missing");
     }
     launch_routed_swiglu(x, banks, hidden, intermediate, experts, top_k, subset, mode, ids,
-                         coefficients, shared, out, workspace, stream, &ws, defer_reduce);
-}
-
-// P1-C: the streaming form's epilogue - the slot-ordered reduce over the accumulated contributions,
-// run once after every segment has been issued. Grouped form only (the prefill shape); the scalar
-// form's reduce is fused into its down kernel and has no segment story.
-void launch_routed_swiglu_reduce(int hidden, int experts, int tokens, int top_k,
-                                 const ExpertSubset& subset, MoeEpilogue mode,
-                                 const Tensor& coefficients, Tensor& out, MemoryArena& workspace,
-                                 cudaStream_t stream, const MoeStreamWorkspace& ws) {
-    if (ws.products == nullptr || ws.tables == nullptr || ws.contrib == nullptr) {
-        throw std::invalid_argument("routed swiglu reduce: a workspace buffer is missing");
-    }
-    if (!row_block_applies(top_k, experts, tokens)) {
-        throw std::invalid_argument("routed swiglu reduce: not the grouped form");
-    }
-    auto* contrib = ws.contrib;
-    auto groups   = carve_grouped(ws.tables, top_k, experts, tokens);
-    const int slice = hidden < kDownContribColumns ? hidden : kDownContribColumns;
-    for (int d0 = 0; d0 < hidden; d0 += slice) {
-        const int dcols = std::min(slice, hidden - d0);
-        kernel_census_note("ggml::routed_swiglu_down_reduce", tokens, tokens);
-        routed_swiglu_down_reduce_kernel<<<tokens, dcols / 4, 0, stream>>>(
-            contrib, hidden, d0, dcols, groups.inverse,
-            static_cast<const float*>(coefficients.data), top_k, mode, out.data,
-            out.dtype == DType::FP32 ? 1 : 0);
-        CUDA_CHECK(cudaGetLastError());
-    }
-    if (std::getenv("RING_PROBE") != nullptr) {
-        static int calls = 0;
-        if (++calls == 3) {
-            (void)cudaStreamSynchronize(stream);
-            const float* fp = static_cast<const float*>(out.data);
-            std::fprintf(stderr, "[reduce-probe] out[0..3]=%g %g %g %g\n", fp[0], fp[1], fp[2],
-                         fp[3]);
-            std::fflush(stderr);
-        }
-    }
+                         coefficients, shared, out, workspace, stream, &ws, false);
 }
 
 } // namespace ninfer::ops::detail::ggml

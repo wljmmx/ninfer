@@ -11,6 +11,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <vector>
@@ -124,6 +125,38 @@ public:
     bool ensure(const void* device_ids, std::int32_t top_k, std::int32_t tokens,
                 cudaStream_t stream, const std::int32_t* host_ids = nullptr,
                 bool assume_covered = false);
+
+    // P1-C (ledger 144/145): the issue hook. Set by the layer's caller before ensure(); the upload
+    // leg invokes it once a segment's bytes have landed, so the GEMM is issued per segment instead
+    // of waiting for the whole layer. Empty by default - the one-shot form, every caller.
+    void set_issue_hook(std::function<void(std::span<const std::int32_t>)> hook) {
+        issue_hook_ = std::move(hook);
+    }
+    std::function<void(std::span<const std::int32_t>)> issue_hook_;
+
+    // P1-C: the device-side ready bitmap. The upload leg sets one bit per expert whose matrices
+    // have landed (after each segment's wait, ordered on the stream before the GEMM the hook
+    // issues); the item kernels read it instead of the placement tables. The mirror is the host-side
+    // copy the leg keeps and publishes.
+    void set_ring_bitmap(std::int32_t* device_bitmap, std::span<const std::int32_t> mirror) {
+        ring_bitmap_dev_ = device_bitmap;
+        ring_bitmap_.clear();
+        for (const auto value : mirror) { ring_bitmap_.push_back(value); }
+    }
+    void ring_publish(cudaStream_t stream, std::span<const std::int32_t> ready) {
+        for (const auto e : ready) {
+            if (e >= 0 && e < static_cast<std::int32_t>(ring_bitmap_.size())) {
+                ring_bitmap_[static_cast<std::size_t>(e)] = 1;
+            }
+        }
+        if (ring_bitmap_dev_ != nullptr) {
+            (void)cudaMemcpyAsync(ring_bitmap_dev_, ring_bitmap_.data(),
+                                  ring_bitmap_.size() * sizeof(std::int32_t),
+                                  cudaMemcpyHostToDevice, stream);
+        }
+    }
+    std::int32_t* ring_bitmap_dev_ = nullptr;
+    std::vector<std::int32_t> ring_bitmap_;
 
     // port (sm_89): O1's device verdict word (see ops::route_coverage). Mapped host memory written by
     // the coverage kernel on the stream, so the host reads a layer's answer at its next synchronise

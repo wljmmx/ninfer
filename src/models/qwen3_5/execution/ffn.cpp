@@ -7,10 +7,13 @@
 #include "models/qwen3_5/execution/host_expert_residency.h"
 #include "models/qwen3_5/execution/step_gate.h"
 #include "models/qwen3_5/execution/verify_probe.h"
+#include "ops/moe/ggml/ggml_experts.h"
+#include "ops/moe/kernels/cuda/groupwise_int/launch.h"
 #include "core/cpu/executor.h"
 #include "core/cpu/system.h"
 #include "core/expert_stage_stats.h"
 #include <cstring>
+#include <memory>
 
 #include "core/layout.h"
 #include "core/arena.h"
@@ -1920,6 +1923,85 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             route_ids_ms  = fetch.ids_ms;
             route_wait_ms = fetch.wait_ms;
             moe.stream->prefetch_fill_apply();
+            // P1-C (ledger 145): the streaming ring. Workspace + device bitmap allocated before
+            // ensure(); the mirror starts EMPTY (the placement masks here are the previous
+            // layer's - trusting them marks experts that left the pool as ready). The tables
+            // are grouped ONCE per layer and frozen. The upload leg publishes one bit per
+            // expert as its matrices land and the hook issues that segment's GEMM - each
+            // segment call runs the EXISTING layer-end reduce (defer=false), which is what
+            // the plan's "contrib 与 reduce 完全不动" requires. The hook's captures live at
+            // function scope - storing block-local ones crashed every run (ledger 144).
+            static const bool expert_ring = std::getenv("NINFER_EXPERT_RING") != nullptr;
+            std::unique_ptr<ops::detail::ggml::MoeStreamWorkspace> ring_ws;
+            std::int32_t* ring_bitmap_dev = nullptr;
+            int ring_issued = 0;
+            std::int32_t* seg_mask_dev = nullptr;
+            std::vector<std::int32_t> seg_mask;
+            ops::detail::ggml::ExpertBanks ring_banks{};
+            if (expert_ring) {
+                const std::size_t ring_bytes = ops::detail::ggml::moe_stream_workspace_bytes(
+                    top_k, routed.ffn.intermediate, routed.ffn.hidden, routed.experts, columns);
+                if (ring_bytes > 0) {
+                    const auto ring_span = workspace.alloc_bytes(ring_bytes, 1);
+                    ring_ws = std::make_unique<ops::detail::ggml::MoeStreamWorkspace>(
+                        ops::detail::ggml::carve_moe_stream_workspace(
+                            ring_span.data, top_k, routed.ffn.intermediate, routed.ffn.hidden,
+                            routed.experts, columns));
+                    ring_bitmap_dev = reinterpret_cast<std::int32_t*>(
+                        workspace.alloc_bytes(sizeof(std::int32_t) * routed.experts, 4).data);
+                    std::vector<std::int32_t> mirror(static_cast<std::size_t>(routed.experts), 0);
+                    moe.stream->set_ring_bitmap(ring_bitmap_dev, mirror);
+                    // Group once for the whole layer, before the upload leg, and freeze the tables.
+                    {
+                        const int block = 64; // NINFER_MOE_ROW_BLOCK, as the launch uses it
+                        auto groups = ops::detail::ggml::carve_grouped_tables(
+                            ring_ws->tables, top_k, routed.experts, columns);
+                        ninfer::ops::detail::moe_cuda::groupwise_int::GroupedPlan plan;
+                        plan.columns = block;
+                        const ops::ExpertRoutes ring_routes{routes.ids, routes.coefficients};
+                        ninfer::ops::detail::moe_cuda::groupwise_int::launch_group_count_scan(
+                            ring_routes, {}, plan, ninfer::ops::detail::moe_cuda::ShapeKind::H2560,
+                            groups, execution, nullptr);
+                        ninfer::ops::detail::moe_cuda::groupwise_int::launch_group_index(
+                            ring_routes, ninfer::ops::detail::moe_cuda::ShapeKind::H2560, groups,
+                            execution);
+                    }
+                    ring_ws->tables_grouped = true;
+                    ring_ws->ready = ring_bitmap_dev;
+                    seg_mask_dev = reinterpret_cast<std::int32_t*>(
+                        workspace.alloc_bytes(sizeof(std::int32_t) * routed.experts, 4).data);
+                    seg_mask.assign(static_cast<std::size_t>(routed.experts), 0);
+                    ring_banks = ops::detail::ggml::ExpertBanks{
+                        ops::detail::ggml::bank_from(experts.gate, routed.ffn.hidden,
+                                                     routed.ffn.gate_up_type),
+                        ops::detail::ggml::bank_from(experts.up, routed.ffn.hidden,
+                                                     routed.ffn.gate_up_type),
+                        ops::detail::ggml::bank_from(experts.bank.down, routed.ffn.intermediate,
+                                                     routed.ffn.down_type)};
+                    moe.stream->set_issue_hook(
+                        [&](std::span<const std::int32_t> segment) {
+                            std::fill(seg_mask.begin(), seg_mask.end(), 0);
+                            for (const auto e : segment) {
+                                if (e >= 0 && e < routed.experts) {
+                                    seg_mask[static_cast<std::size_t>(e)] = 1;
+                                }
+                            }
+                            core::copy_bytes(seg_mask_dev, seg_mask.data(),
+                                             seg_mask.size() * sizeof(std::int32_t),
+                                             core::TransferDirection::HostToDevice, stream);
+                            const ops::ExpertSubset ring_subset{
+                                ops::ExpertSubsetKind::MaskOnes,
+                                Tensor(seg_mask_dev, execution.device(), DType::I32,
+                                       {static_cast<std::int32_t>(routed.experts)})};
+                            ops::detail::ggml::launch_routed_swiglu_stream(
+                                hidden, ring_banks, routed.ffn.hidden, routed.ffn.intermediate,
+                                routed.experts, top_k, ring_subset, ops::MoeEpilogue::AddResidual,
+                                routes.ids, routes.coefficients, nullptr, residual, arena, stream,
+                                *ring_ws);
+                            ++ring_issued;
+                        });
+                }
+            }
             ninfer::detail::SpanClock clk_ensure("ensure");
             if (!moe.stream->ensure(ids.data, top_k, columns, stream, fetch.ids.data())) {
                 throw std::runtime_error(moe.split->parameter +
@@ -1927,6 +2009,9 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                                          "(gate/up/down form)");
             }
             ffn_t_ensure = std::chrono::steady_clock::now();
+            // The hook's lambda references this layer's locals, so it must not survive the call -
+            // the next layer's ensure would invoke a dangling closure. Its work is done here.
+            moe.stream->set_issue_hook({});
             // P1: drain behind the layer's own ids read-back, after ensure() so the region's hit count
             // (taken at the top of ensure_split) still measures what the region held when the layer
             // arrived, and before the routed GEMM so a fill is ordered in front of it. No new
@@ -1998,8 +2083,12 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                     (void)cudaEventCreate(&probe_end);
                 }
                 if (probe_layer0) { (void)cudaEventRecord(probe_begin, stream); }
-                ops::routed_swiglu(hidden, routed, experts, routes, {},
-                                   ops::MoeEpilogue::AddResidual, residual, arena, execution);
+                if (ring_issued == 0) {
+                    // P1-C: the ring's segments already ran the resident experts (with their own
+                    // reduce) into the residual; the one-shot call would redo them.
+                    ops::routed_swiglu(hidden, routed, experts, routes, {},
+                                       ops::MoeEpilogue::AddResidual, residual, arena, execution);
+                }
                 ffn_t_mask = std::chrono::steady_clock::now();
                 ffn_t_dev  = ffn_t_mask;
                 ffn_t_gemm = ffn_t_mask;
@@ -2037,7 +2126,10 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                 // residual); the CPU half computes the rest; one merge folds both into the residual.
                 auto mixed_f32 = workspace.alloc(DType::FP32, {hidden.ne[0], columns});
                 const bool any_addressable = missing < fetch.ids.size();
-                if (any_addressable) {
+                // P1-C: the ring already computed the addressable experts (its segments are
+                // disjoint and bit-identical to the one-shot form), so only the CPU half runs for
+                // the missing experts; the `None` branch still zeroes the term the merge adds.
+                if (any_addressable && ring_issued == 0) {
                     ops::routed_swiglu(hidden, routed, experts, routes,
                                        ops::ExpertSubset{ops::ExpertSubsetKind::MaskOnes,
                                                          addressable_device},
