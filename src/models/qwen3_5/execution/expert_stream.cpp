@@ -4681,21 +4681,20 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                     ahead_all[i] = static_cast<std::int32_t>(i);
                 }
             }
-            // P2 (ledger 147): the chunk-level plan table, behind NINFER_CHUNK_PLAN. The per-layer
-            // ahead submitted THIS layer's routes for the next layer, which starves the producer
-            // between layers (ledger 117's diagnosis). A prefill chunk's layers route a highly
-            // overlapping set, so the plan is the rolling union of everything this chunk has
-            // routed so far - submitted for the next bank, the producer stays busy through the
-            // whole chunk and each layer's own fill only tops up the delta. Reset at a decode
-            // step (a new request's routing).
+            // P2 v2 (ledger 149): the chunk-level plan table, behind NINFER_CHUNK_PLAN. The plan is
+            // submitted ONCE at the chunk boundary - the previous chunk's union for this chunk's
+            // banks - so the producer stays busy through the whole chunk instead of starving at
+            // every layer boundary (ledger 117's diagnosis). The boundary is the bank wrap: a
+            // chunk's layers walk banks 0..143 and the next chunk restarts at 0. Each layer still
+            // accumulates its distinct into the union; the per-layer submit is off under the plan.
             static const bool chunk_plan = std::getenv("NINFER_CHUNK_PLAN") != nullptr;
             static thread_local std::vector<std::int32_t> chunk_union;
-            static thread_local bool chunk_union_valid = false;
+            static thread_local std::uint32_t plan_last_bank = 0;
+            static thread_local bool plan_was_prefill = false;
             if (chunk_plan && async_fill && host_ != nullptr && !split_.empty() && prefill_step &&
                 ahead_mode != "0" && distinct.size() * 6 >= count_) {
-                if (!chunk_union_valid) {
+                if (chunk_union.empty()) {
                     chunk_union.assign(count_, -1);
-                    chunk_union_valid = true;
                 }
                 for (const auto expert : distinct) {
                     if (expert >= 0 && expert < static_cast<std::int32_t>(chunk_union.size())) {
@@ -4703,26 +4702,26 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                             static_cast<std::int32_t>(expert);
                     }
                 }
-                const auto step_banks = static_cast<std::uint32_t>(split_.size());
-                for (const auto& run : split_) {
-                    const auto next = run.bank + step_banks;
-                    if (next >= host_->bank_count()) { continue; }
-                    std::vector<std::int32_t> plan;
-                    plan.reserve(chunk_union.size());
-                    for (const auto value : chunk_union) {
-                        if (value >= 0) { plan.push_back(value); }
+                const auto first_bank = split_.front().bank;
+                if (plan_was_prefill && first_bank < plan_last_bank) {
+                    // Chunk boundary: submit the previous chunk's union for THIS chunk's banks.
+                    for (const auto& run : split_) {
+                        const auto take =
+                            std::min<std::size_t>(chunk_union.size(), host_->routed_slots_for_bank(run.bank));
+                        if (take == 0) { continue; }
+                        std::vector<std::int32_t> plan;
+                        plan.reserve(take);
+                        for (std::size_t i = 0; i < take; ++i) { plan.push_back(chunk_union[i]); }
+                        host_->submit_fill(ExpertBankId{run.bank},
+                                           std::span<const std::int32_t>(plan.data(), plan.size()),
+                                           /*ahead=*/true);
                     }
-                    const auto take =
-                        std::min<std::size_t>(plan.size(), host_->routed_slots_for_bank(next));
-                    if (take == 0) { continue; }
-                    host_->submit_fill(ExpertBankId{next},
-                                       std::span<const std::int32_t>(plan.data(), take),
-                                       /*ahead=*/true);
+                    chunk_union.assign(count_, -1);
                 }
-            }
-            if (async_fill && !prefill_step) {
-                chunk_union_valid = false;
-                chunk_union.clear();
+                plan_last_bank   = first_bank;
+                plan_was_prefill = true;
+            } else if (chunk_plan && prefill_step) {
+                plan_was_prefill = false;
             }
         }
         fill_collect_done = std::chrono::steady_clock::now();
