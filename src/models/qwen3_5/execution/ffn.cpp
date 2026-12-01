@@ -1983,11 +1983,38 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                 // bit-identical by construction - which is what the token dump and the PPL gate
                 // check. What it removes is the rest of the split apparatus: the 10 KiB read-back,
                 // the masked device run into FP32, the merge kernel and the CPU team's wake.
+                // P1-A': the one number that has to be compared across kernel shapes. The routed
+                // GEMM is asynchronous, so a span around the call measures host submit and not the
+                // layer's kernel time; the probe brackets the call with events and drains on the
+                // first three layers, which is what shows whether one layer is a sample or a band.
+                // Behind NINFER_FFN_SPLIT like the other spans, and it stops after three, so no
+                // other layer pays the synchronise.
+                static int moe_probe_count = 0;
+                const bool probe_layer0 =
+                    moe_probe_count < 3 && std::getenv("NINFER_FFN_SPLIT") != nullptr;
+                static cudaEvent_t probe_begin = nullptr, probe_end = nullptr;
+                if (probe_layer0 && probe_begin == nullptr) {
+                    (void)cudaEventCreate(&probe_begin);
+                    (void)cudaEventCreate(&probe_end);
+                }
+                if (probe_layer0) { (void)cudaEventRecord(probe_begin, stream); }
                 ops::routed_swiglu(hidden, routed, experts, routes, {},
                                    ops::MoeEpilogue::AddResidual, residual, arena, execution);
                 ffn_t_mask = std::chrono::steady_clock::now();
                 ffn_t_dev  = ffn_t_mask;
                 ffn_t_gemm = ffn_t_mask;
+                if (probe_layer0) {
+                    // Events, not a stream drain: a drain would also wait for the layer's expert
+                    // fill, which is queued before this call and is not part of the GEMM.
+                    (void)cudaEventRecord(probe_end, stream);
+                    (void)cudaEventSynchronize(probe_end);
+                    float ms = 0.0f;
+                    (void)cudaEventElapsedTime(&ms, probe_begin, probe_end);
+                    std::fprintf(stderr, "[ffn-split] moe_layer%d %.3f ms (tokens=%d)\n",
+                                 moe_probe_count, double(ms), columns);
+                    std::fflush(stderr);
+                    ++moe_probe_count;
+                }
             } else {
                 // The host half has work, so this is the layer that pays phase two. The copy is
                 // ordered before the masked device run below, which is the only thing that writes a
