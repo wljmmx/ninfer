@@ -9083,3 +9083,30 @@ Strata 注释原文："T tokens become **T/64 chunk steps**, each step a batch o
 3. 状态更新 `load_transposed_bf16_a(..., mt*16)` 的 `row_base` 加在 token 行还是 key 列。
 
 **处置**：`choose_chunk` 仍只接受 16，默认路径逐位、1.27k。CH=32 的定位需要逐 kernel dump（prepare 的 solve[0]/mqk[0]、recurrence 的 delta[0]、输出各抽一个值并排对比），下一轮从 prepare 侧开始。
+
+### 2026-12-01 185. CH=32 定位收敛到 K 的 staging（Q/solve/prefix 两臂一致，只有 k 不同）；更正 184 的 1.27k
+
+**1. prepare 出口探针（`NINFER_GDN_DUMP`，head 0 / chunk 0 / 第 1 层）**
+
+| 值 | CH=16 | CH=32 | 判定 |
+|---|---|---|---|
+| solve0 | 0.673705 | **0.673705** | 相同 |
+| prefix0 | 0.174793 | **0.174793** | 相同 |
+| suffix0 | 0.005090 | 0.000007 | 不同但合理（chunk 更长，`exp(G_last-G_i)` 更小） |
+| mqk0 | 0.092557 | -0.041409 | 不同（依赖 chunk 长度内的 K 内容） |
+| **q0 / q1** | 0.013916 / 0.063477 | **0.013916 / 0.063477** | **相同** |
+| **k0 / k1** | -0.017090 / 0.063965 | **-0.001389 / -0.061768** | **不同** |
+
+**结论**：`solve`、`prefix`、`q` 两臂逐位一致 ⇒ Gram/三角求解、归一化、`vector_index` 索引、Q 的读写都正确。**只有 `k` 不同**，而 Q 与 K 在同一个循环、同一个索引、同一次 `warp_sum<16>` 里处理，所以问题不在索引或归一化，而在 **K 的输入读取或 K 的 smem 写入被后续覆盖**。
+
+**下一步（候选收窄到两处）**：
+1. `load_vec<uint4>(local.k + qo + col)` 在 `row >= 16` 时是否读到正确的 token（`qo` 与 Q 相同，理论上也相同）；
+2. `sm.qk.k[...]` 在 `row` 覆盖 0..31 后是否被 `sm.control` / `sm.lower` 的写入覆盖（`PrepareShared<32>` 的 smem 布局：qk 16384 + control 8704 + prefix/beta 256 + lower 4096 = 29440，需确认 `ControlChunk<32>` 的 `alignas(256)` 没有把 control 推过界）。
+
+建议加 kernel 内 `printf`：`tid==0` 时打印 `k[0]`（寄存器）与循环结束后 `sm.qk.k[0]`（smem），一次即可区分"读错"还是"被覆盖"。
+
+**2. 更正台账 184 的 1.27k**
+
+184 记录 CH=16 三次 1.27k；本轮在同一构建、同一参数下复测为 **1.17k**，24 id 仍逐位。**1.27k 是波动，不是重构收益**，以 1.17–1.19k 为准。
+
+**当前状态**：`choose_chunk` 只接受 16；24 id 逐位、4K 1.17k；`NINFER_GDN_DUMP` 探针保留（opt-in，默认零开销）。

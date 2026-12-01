@@ -199,6 +199,23 @@ void launch_prepare_impl(const Arguments& args, char* qk, char* control, bool no
     else
         prepare_kernel<CH, false><<<grid, 256, 0, stream>>>(args, qk_chunk, control_chunk);
     CUDA_CHECK(cudaGetLastError());
+    // Ledger 185: one-shot probe. Reads the first head's first chunk back so the CH=16 and CH=32
+    // arms can be compared at the boundary between prepare and the recurrence: if these match, the
+    // zero is produced downstream, otherwise it is the Gram/solve stage.
+    if (std::getenv("NINFER_GDN_DUMP") != nullptr) {
+        ControlChunk<CH> cp{};
+        QkChunk<CH> qp{};
+        CUDA_CHECK(cudaMemcpyAsync(&cp, control_chunk, sizeof(cp), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(&qp, qk_chunk, sizeof(qp), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::fprintf(stderr,
+                     "[gdn-dump] ch=%d solve0=%.6f solve1=%.6f mqk0=%.6f mqk1=%.6f prefix0=%.6f "
+                     "suffix0=%.6f q0=%.6f q1=%.6f k0=%.6f k1=%.6f\n",
+                     CH, double(cp.solve[0]), double(cp.solve[1]), double(cp.mqk[0]),
+                     double(cp.mqk[1]), double(cp.prefix[0]), double(cp.suffix[0]), float(qp.q[0]),
+                     float(qp.q[1]), float(qp.k[0]), float(qp.k[1]));
+        std::fflush(stderr);
+    }
 }
 } // namespace
 
