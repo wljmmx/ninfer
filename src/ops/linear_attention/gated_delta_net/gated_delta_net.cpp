@@ -240,7 +240,8 @@ std::size_t gated_delta_net_workspace_capacity_bytes(std::int32_t qk_heads,
     namespace chunked = detail::gated_delta_net::chunked;
     return max_tokens < chunked::kMinTokens
                ? 0
-               : chunked::workspace_layout(qk_heads, value_heads, max_tokens).total_bytes;
+               : chunked::workspace_layout(chunked::choose_chunk(max_tokens), qk_heads, value_heads,
+                                           max_tokens).total_bytes;
 }
 
 std::size_t gated_delta_net_batch_workspace_capacity_bytes(std::int32_t qk_heads,
@@ -253,7 +254,8 @@ std::size_t gated_delta_net_batch_workspace_capacity_bytes(std::int32_t qk_heads
     namespace chunked = detail::gated_delta_net::chunked;
     return width < chunked::kMinTokens
                ? 0
-               : chunked::workspace_layout(qk_heads, value_heads, width, batch).total_bytes;
+               : chunked::workspace_layout(chunked::choose_chunk(width), qk_heads, value_heads, width,
+                                           batch).total_bytes;
 }
 
 void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
@@ -321,13 +323,14 @@ void gated_delta_net_batch(const Tensor& q, const Tensor& k, const Tensor& v, co
     // minimum; below it the capacity query reports zero and the sequential kernel owns every row.
     if (width >= chunked::kMinTokens) {
         auto scope        = ws.scope();
-        const auto layout = chunked::workspace_layout(geometry.qk_heads, geometry.value_heads,
-                                                      width, batch);
+        const int chunk_width = chunked::choose_chunk(width);
+        const auto layout = chunked::workspace_layout(chunk_width, geometry.qk_heads,
+                                                      geometry.value_heads, width, batch);
         const auto backing = ws.alloc_bytes(layout.total_bytes);
-        auto* qk           = static_cast<chunked::QkChunk*>(layout.qk.bind(backing).data);
-        auto* control = static_cast<chunked::ControlChunk*>(layout.control.bind(backing).data);
-        chunked::launch_prepare(args, qk, control, normalize_qk, execution.stream);
-        chunked::launch_recurrence(args, qk, control, execution);
+        auto* qk = static_cast<char*>(layout.qk.bind(backing).data);
+        auto* control = static_cast<char*>(layout.control.bind(backing).data);
+        chunked::launch_prepare(chunk_width, args, qk, control, normalize_qk, execution.stream);
+        chunked::launch_recurrence(chunk_width, args, qk, control, execution);
     }
     detail::gated_delta_net::launch_recurrent_batch_update(
         q, k, v, g, beta, scale, normalize_qk, ssm_states, source_state_slots,
@@ -350,10 +353,11 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
         return;
     }
     auto scope         = ws.scope();
-    const auto layout  = chunked::workspace_layout(q.ne[1], v.ne[1], q.ne[2]);
+    const int chunk_width = chunked::choose_chunk(q.ne[2]);
+    const auto layout  = chunked::workspace_layout(chunk_width, q.ne[1], v.ne[1], q.ne[2]);
     const auto backing = ws.alloc_bytes(layout.total_bytes);
-    auto* qk           = static_cast<chunked::QkChunk*>(layout.qk.bind(backing).data);
-    auto* control      = static_cast<chunked::ControlChunk*>(layout.control.bind(backing).data);
+    auto* qk           = static_cast<char*>(layout.qk.bind(backing).data);
+    auto* control      = static_cast<char*>(layout.control.bind(backing).data);
     // The single-lane form is the batch form's B=1 dense case: width == tokens, no mask, and the
     // state views are the caller's own tensors, so every row offset in resolve_row_arguments is
     // zero and the kernel sequence is byte-for-byte the previous single-lane launch.
@@ -375,8 +379,8 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
                                   nullptr,
                                   0,
                                   scale};
-    chunked::launch_prepare(args, qk, control, normalize_qk, execution.stream);
-    chunked::launch_recurrence(args, qk, control, execution);
+    chunked::launch_prepare(chunk_width, args, qk, control, normalize_qk, execution.stream);
+    chunked::launch_recurrence(chunk_width, args, qk, control, execution);
 }
 
 } // namespace ninfer::ops

@@ -9010,3 +9010,22 @@ Strata 注释原文："T tokens become **T/64 chunk steps**, each step a batch o
 
 - 本轮只做核实，没有留半成品改动；工作树干净，4K 1.19k tok/s、24 id 逐位 pristine。
 - 下一轮按此重构：先做 GDN 的 `CH` 模板化（一次做完，之后 16/32/64 只需选择），再做 QSA 的"smem 保压缩码 + mma 前位转换"，后者同时解锁 N=64。
+
+### 2026-12-01 182. GDN 宽度模板化完成：kChunkSize 转为 CH 模板参数，CH=16 逐位不变
+
+**改动（结构性，不改算法）**：
+
+- `chunked::kChunkSize` 常量删除，改为模板参数 `CH`，贯穿 `QkChunk<CH>`、`ControlChunk<CH>`、`square_index<CH>`、`chunk_count<CH>`、`workspace_layout(ch, ...)`、`launch_prepare(ch, ...)`、`launch_recurrence(ch, ...)`；
+- `prepare.cu` 已**完全宽度通用**：Q/K 的 16-lane 行映射改为 `for (row = tid/16; row < CH; row += 16)`；Gram 矩阵按 `NT = CH/8`、`MT = CH/16` 双层 tile（CH=16 时 (2,1)，即原形状）；prefix scan 的 shuffle 宽度随 CH 变（16 用半 warp 掩码，32 用全 warp）；三角求解的列宽 `lane & (CH-1)`、`lane < CH`；批量缩放改双层循环（CH=16 时各一轮，等价原单次）；
+- `recurrence.cu` 全部模板化到 `<CH, DV>`，`QkChunk<CH>`/`ControlChunk<CH>`/`square_index<CH>` 均已就位；
+- `gated_delta_net.cpp` 的 4 处 workspace 预算与 2 处 launch 改为 `choose_chunk(...)` + `char*` 传递；
+- **`choose_chunk` 目前只返回 16**：递推内核的 mma 把 chunk 的 token 维固定成 16 行 tile（`history[NPW][4]`、`store_residual` 的 `row/row+8`），CH=32 需要把 acc 扩成 `[NPW][MT][4]` 并让 `store_residual`/`matrix_delta`/状态更新跟着走。这是最后一块，标记在 `launch_recurrence` 的注释里。
+
+**门禁（同二进制）**：
+
+| 项 | 结果 |
+|---|---|
+| 24 id | **逐位 pristine**（760 1156 ... 364 328 895） |
+| 4K prefill | **1.19k / 1.19k tok/s**（与重构前一致；第一次 1.14k 是噪声） |
+
+**结论**：宽度从此是"选择"而不是"重写"。剩余工作在 `recurrence.cu` 的 token-tile 循环，prepare 侧已无需再动。

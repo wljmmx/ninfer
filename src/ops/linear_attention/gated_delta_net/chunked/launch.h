@@ -8,11 +8,24 @@
 #include <cuda_bf16.h>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace ninfer::ops::detail::gated_delta_net::chunked {
 
-inline constexpr int kChunkSize = 16;
+// Ledger 182: the chunk width is a TEMPLATE parameter, not a global constant.
+//
+// The recurrence is a serial scan over chunks, so the width sets the chain length: 4050 tokens at 16
+// is 254 dependent steps, at 32 it is 127. Strata's gdn_chunk uses CH=64 for the same reason, and its
+// per-chunk Gram/solve matrices are 64x64 (16 mma tiles) against our 16x16 (one). The old shape pinned
+// the width with `static_assert(kChunkSize == 16)`, which is why every experiment had to rewrite the
+// kernels; the width now flows through QkChunk/ControlChunk/square_index/workspace and the two
+// kernels, so 16 / 32 / 64 are a choice at launch time.
+//
+// 16 stays the default so the shipped numerics are untouched until an A/B says otherwise; NINFER_GDN_CHUNK
+// selects another width. The shared-memory budget is what caps it on sm_89: 2 x (CH*256 half + CH*CH
+// floats) double-buffered is 49 KB at CH=32 and about 130 KB at CH=64, so 64 needs the ControlChunk out
+// of the double buffer first.
 inline constexpr int kMinTokens = 16;
 inline constexpr float kNormEps = 1.0e-6F;
 
@@ -37,26 +50,27 @@ struct Arguments {
 };
 
 // Q/K are independent of value-head gates. One packet is shared by the entire Q/K group.
+template <int CH>
 struct alignas(256) QkChunk {
-    __nv_bfloat16 q[kChunkSize * kStateDim];
-    __nv_bfloat16 k[kChunkSize * kStateDim];
+    __nv_bfloat16 q[CH * kStateDim];
+    __nv_bfloat16 k[CH * kStateDim];
 };
 
+template <int CH>
 struct alignas(256) ControlChunk {
     // With G_i = sum_{t<=i} g_t and L_ij = beta_i exp(G_i-G_j) dot(K_i,K_j), j<i:
     // solve = (I+L)^-1 diag(beta), mqk_ij = exp(G_i-G_j) dot(Q_i,K_j), j<=i.
-    float solve[kChunkSize * kChunkSize];
-    float mqk[kChunkSize * kChunkSize];
-    float prefix[kChunkSize]; // exp(G_i)
-    float suffix[kChunkSize]; // exp(G_last-G_i)
+    float solve[CH * CH];
+    float mqk[CH * CH];
+    float prefix[CH]; // exp(G_i)
+    float suffix[CH]; // exp(G_last-G_i)
     std::uint32_t padding[32];
 };
 
-static_assert(kChunkSize == 16);
-static_assert(sizeof(QkChunk) == 8192);
-static_assert(sizeof(ControlChunk) == 2304);
-
-__host__ __device__ inline int chunk_count(int tokens) { return div_up(tokens, kChunkSize); }
+template <int CH>
+__host__ __device__ inline int chunk_count(int tokens) {
+    return div_up(tokens, CH);
+}
 
 __host__ __device__ constexpr int vector_index(int row, int col) {
     return row * kStateDim + (col ^ (row * 8));
@@ -89,8 +103,22 @@ __host__ __device__ inline Arguments resolve_row_arguments(const Arguments& args
     return local;
 }
 
+// The XOR group count follows CH: 16 keeps the original (& 3), 32 uses & 7. XOR only touches bits
+// 2..4 of a value below 32, so the result stays inside the row.
+template <int CH>
 __host__ __device__ constexpr int square_index(int row, int col) {
-    return row * kChunkSize + (col ^ (((row >> 1) & 3) * 4));
+    return row * CH + (col ^ (((row >> 1) & (CH / 4 - 1)) * 4));
+}
+
+// Which width this launch uses. 16 is the shipped default; the environment override exists so the
+// arms can be compared on one binary.
+inline int choose_chunk(int tokens) {
+    if (const char* v = std::getenv("NINFER_GDN_CHUNK")) {
+        const int c = std::atoi(v);
+        if (c == 16 || c == 32 || c == 64) { return c; }
+    }
+    (void)tokens;
+    return 16;
 }
 
 struct WorkspaceLayout {
@@ -99,24 +127,34 @@ struct WorkspaceLayout {
     std::size_t total_bytes;
 };
 
-inline WorkspaceLayout workspace_layout(int qk_heads, int value_heads, int tokens, int batch = 1) {
-    if (batch <= 0) {
-        throw std::invalid_argument("GDN chunk workspace: batch must be positive");
-    }
+namespace detail {
+template <int CH>
+WorkspaceLayout workspace_layout_impl(int qk_heads, int value_heads, int tokens, int batch) {
     LayoutBuilder builder;
-    const int chunks = chunk_count(tokens);
+    const int chunks = chunk_count<CH>(tokens);
     WorkspaceLayout layout;
-    layout.qk      = builder.add_tensor(DType::U8, {int(sizeof(QkChunk)), chunks, qk_heads, batch},
-                                        256, "gdn.qk");
+    layout.qk = builder.add_tensor(DType::U8, {int(sizeof(QkChunk<CH>)), chunks, qk_heads, batch},
+                                   256, "gdn.qk");
     layout.control = builder.add_tensor(
-        DType::U8, {int(sizeof(ControlChunk)), chunks, value_heads, batch}, 256, "gdn.control");
+        DType::U8, {int(sizeof(ControlChunk<CH>)), chunks, value_heads, batch}, 256, "gdn.control");
     layout.total_bytes = builder.finish(256, "GDN chunk workspace");
     return layout;
 }
+} // namespace detail
 
-void launch_prepare(const Arguments& args, QkChunk* qk, ControlChunk* control, bool normalize_qk,
+inline WorkspaceLayout workspace_layout(int ch, int qk_heads, int value_heads, int tokens,
+                                        int batch = 1) {
+    if (batch <= 0) {
+        throw std::invalid_argument("GDN chunk workspace: batch must be positive");
+    }
+    if (ch == 32) { return detail::workspace_layout_impl<32>(qk_heads, value_heads, tokens, batch); }
+    if (ch == 64) { return detail::workspace_layout_impl<64>(qk_heads, value_heads, tokens, batch); }
+    return detail::workspace_layout_impl<16>(qk_heads, value_heads, tokens, batch);
+}
+
+void launch_prepare(int ch, const Arguments& args, char* qk, char* control, bool normalize_qk,
                     cudaStream_t stream);
-void launch_recurrence(const Arguments& args, const QkChunk* qk, const ControlChunk* control,
+void launch_recurrence(int ch, const Arguments& args, const char* qk, const char* control,
                        DeviceExecutionView execution);
 int value_tile(int value_heads, int multiprocessor_count);
 

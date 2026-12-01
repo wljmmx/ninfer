@@ -49,41 +49,41 @@ __device__ __forceinline__ void load_bf16_b(const float* p, int k, int n, int la
         pack_bf16x2(p[value_index<DV>(k + 2 * t + 8, col)], p[value_index<DV>(k + 2 * t + 9, col)]);
 }
 
-template <int DV>
+template <int CH, int DV>
 struct RecurrenceShared {
     struct alignas(256) Stage {
-        QkChunk qk;
-        ControlChunk control;
-        __nv_bfloat16 value[kChunkSize * DV];
+        QkChunk<CH> qk;
+        ControlChunk<CH> control;
+        __nv_bfloat16 value[CH * DV];
     } stage[2];
 
     float snapshot[kStateDim * DV];
-    float delta[kChunkSize * DV];
+    float delta[CH * DV];
 };
 
-template <int DV>
-__device__ __forceinline__ void load_stage(typename RecurrenceShared<DV>::Stage& stage,
-                                           const Arguments& args, const QkChunk* qk_workspace,
-                                           const ControlChunk* control_workspace, int head,
+template <int CH, int DV>
+__device__ __forceinline__ void load_stage(typename RecurrenceShared<CH, DV>::Stage& stage,
+                                           const Arguments& args, const QkChunk<CH>* qk_workspace,
+                                           const ControlChunk<CH>* control_workspace, int head,
                                            int value_start, int chunk, int chunks, int tid) {
     const int qh       = head / (args.value_heads / args.qk_heads);
     const auto* qk_src = reinterpret_cast<const uint4*>(
         qk_workspace + static_cast<std::int64_t>(qh) * chunks + chunk);
     auto* qk_dst = reinterpret_cast<uint4*>(&stage.qk);
 #pragma unroll
-    for (int i = tid; i < sizeof(QkChunk) / 16; i += kThreads<DV>)
+    for (int i = tid; i < sizeof(QkChunk<CH>) / 16; i += kThreads<DV>)
         cp_async<16, Cache::cg>(qk_dst + i, qk_src + i);
     const auto* ctrl_src = reinterpret_cast<const uint4*>(
         control_workspace + static_cast<std::int64_t>(head) * chunks + chunk);
     auto* ctrl_dst = reinterpret_cast<uint4*>(&stage.control);
 #pragma unroll
-    for (int i = tid; i < sizeof(ControlChunk) / 16; i += kThreads<DV>)
+    for (int i = tid; i < sizeof(ControlChunk<CH>) / 16; i += kThreads<DV>)
         cp_async<16, Cache::cg>(ctrl_dst + i, ctrl_src + i);
-    constexpr int vectors = kChunkSize * DV / 8;
+    constexpr int vectors = CH * DV / 8;
 #pragma unroll
     for (int i = tid; i < vectors; i += kThreads<DV>) {
         const int row = i / (DV / 8), col = i % (DV / 8) * 8;
-        const int token       = chunk * kChunkSize + row;
+        const int token       = chunk * CH + row;
         const int valid_token = token < args.tokens ? token : 0;
         const auto off =
             (static_cast<std::int64_t>(valid_token) * args.value_heads + head) * kStateDim +
@@ -94,7 +94,7 @@ __device__ __forceinline__ void load_stage(typename RecurrenceShared<DV>::Stage&
     cp_commit();
 }
 
-template <int DV>
+template <int CH, int DV>
 __device__ __forceinline__ void store_residual(float* delta, const __nv_bfloat16* value,
                                                const float (&prediction)[4], const float* prefix,
                                                int n, int lane) {
@@ -108,15 +108,15 @@ __device__ __forceinline__ void store_residual(float* delta, const __nv_bfloat16
                           v1.y - prefix[row + 8] * prediction[3]));
 }
 
-template <int DV>
+template <int CH, int DV>
 __device__ __forceinline__ void matrix_delta(float (&acc)[4], const float* matrix,
                                              const float* delta, int n, int lane) {
     const int g = lane / 4, t = lane & 3;
 #pragma unroll
-    for (int k = 0; k < kChunkSize; k += 8) {
+    for (int k = 0; k < CH; k += 8) {
         unsigned af[4];
         ldmatrix_x4(af[0], af[1], af[2], af[3],
-                    smem_addr(matrix + square_index((lane & 7) + ((lane >> 3) & 1) * 8,
+                    smem_addr(matrix + square_index<CH>((lane & 7) + ((lane >> 3) & 1) * 8,
                                                     k + (lane >> 4) * 4)));
         mma_tf32_bits(acc[0], acc[1], acc[2], acc[3], af[0], af[1], af[2], af[3],
                       __float_as_uint(delta[value_index<DV>(k + t, n * 8 + g)]),
@@ -124,10 +124,11 @@ __device__ __forceinline__ void matrix_delta(float (&acc)[4], const float* matri
     }
 }
 
+template <int CH>
 __device__ __forceinline__ void store_output(const Arguments& args, float (&acc)[4], int chunk,
                                               int head, int value_start, int n, int lane) {
     const int row = lane / 4, col = value_start + n * 8 + (lane & 3) * 2;
-    const int t0  = chunk * kChunkSize + row;
+    const int t0  = chunk * CH + row;
     const auto o0 = (static_cast<std::int64_t>(t0) * args.value_heads + head) * kStateDim + col;
     if (t0 < args.tokens) {
         store_vec(args.out + o0, __floats2bfloat162_rn(acc[0] * args.scale, acc[1] * args.scale));
@@ -138,17 +139,17 @@ __device__ __forceinline__ void store_output(const Arguments& args, float (&acc)
     }
 }
 
-template <int DV>
+template <int CH, int DV>
 __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurrence_kernel(
-    Arguments args, const QkChunk* __restrict__ qk_workspace,
-    const ControlChunk* __restrict__ control_workspace) {
+    Arguments args, const QkChunk<CH>* __restrict__ qk_workspace,
+    const ControlChunk<CH>* __restrict__ control_workspace) {
     constexpr int kWarps = kThreads<DV> / 32;
     constexpr int NT     = DV / 8;
     constexpr int MW     = NT < kWarps ? kWarps / NT : 1;
     constexpr int MPW    = (kStateDim / 16) / MW;
     constexpr int NPW    = NT > kWarps ? NT / kWarps : 1;
     extern __shared__ __align__(256) unsigned char backing[];
-    auto& sm      = *reinterpret_cast<RecurrenceShared<DV>*>(backing);
+    auto& sm      = *reinterpret_cast<RecurrenceShared<CH, DV>*>(backing);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid / 32;
     const int g = lane / 4, t = lane & 3;
     // One block per (head, value tile, row). The row's resolved view carries its live token count
@@ -158,16 +159,16 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
     const int batch_row = static_cast<int>(blockIdx.z);
     const Arguments local = resolve_row_arguments(args, batch_row);
     if (local.tokens < kMinTokens) { return; }
-    const int chunks_ws    = chunk_count(args.width);
-    const QkChunk* qk_row      = qk_workspace +
+    const int chunks_ws    = chunk_count<CH>(args.width);
+    const QkChunk<CH>* qk_row  = qk_workspace +
                             static_cast<std::int64_t>(batch_row) * args.qk_heads * chunks_ws;
-    const ControlChunk* ctrl_row = control_workspace +
+    const ControlChunk<CH>* ctrl_row = control_workspace +
                                   static_cast<std::int64_t>(batch_row) * args.value_heads * chunks_ws;
     const int head        = blockIdx.x / (kStateDim / DV);
     const int value_start = blockIdx.x % (kStateDim / DV) * DV;
     const int n_start     = warp % NT;
     const int m_start     = NT < kWarps ? warp / NT : 0;
-    const int chunks      = chunk_count(local.tokens);
+    const int chunks      = chunk_count<CH>(local.tokens);
     const auto state_base = static_cast<std::int64_t>(head) * kStateDim * kStateDim;
 
     // MMA accumulators describe S^T[key,value]. External state remains [value,key].
@@ -185,9 +186,9 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
             state[ni][mi][3] = local.state_in[state_base + (value + 1) * kStateDim + key + 8];
         }
     }
-    load_stage<DV>(sm.stage[0], local, qk_row, ctrl_row, head, value_start, 0, chunks_ws, tid);
+    load_stage<CH, DV>(sm.stage[0], local, qk_row, ctrl_row, head, value_start, 0, chunks_ws, tid);
     if (chunks > 1)
-        load_stage<DV>(sm.stage[1], local, qk_row, ctrl_row, head, value_start, 1, chunks_ws, tid);
+        load_stage<CH, DV>(sm.stage[1], local, qk_row, ctrl_row, head, value_start, 1, chunks_ws, tid);
 
     for (int chunk = 0; chunk < chunks; ++chunk) {
         if (chunk + 1 < chunks)
@@ -209,8 +210,8 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
         }
         __syncthreads();
         const auto& stage     = sm.stage[chunk & 1];
-        const ControlChunk& p = stage.control;
-        const QkChunk& qk     = stage.qk;
+        const ControlChunk<CH>& p = stage.control;
+        const QkChunk<CH>& qk     = stage.qk;
         float history[NPW][4]{};
 
         if constexpr (NT >= kWarps) {
@@ -240,7 +241,7 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
             }
 #pragma unroll
             for (int ni = 0; ni < NPW; ++ni) {
-                store_residual<DV>(sm.delta, stage.value, prediction[ni], p.prefix,
+                store_residual<CH, DV>(sm.delta, stage.value, prediction[ni], p.prefix,
                                    warp + ni * kWarps, lane);
             }
         } else {
@@ -268,7 +269,7 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
                             __float_as_uint(
                                 sm.snapshot[value_index<DV>(k + 2 * t + 1, n * 8 + g)]));
                     }
-                    store_residual<DV>(sm.delta, stage.value, history[0], p.prefix, n, lane);
+                    store_residual<CH, DV>(sm.delta, stage.value, history[0], p.prefix, n, lane);
                 }
             }
         }
@@ -278,7 +279,7 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
 #pragma unroll
         for (int n = warp; n < NT; n += kWarps) {
             float delta[4]{};
-            matrix_delta<DV>(delta, p.solve, sm.delta, n, lane);
+            matrix_delta<CH, DV>(delta, p.solve, sm.delta, n, lane);
             const int col = n * 8 + t * 2;
             __syncwarp();
             store_vec(sm.delta + value_index<DV>(g, col), make_float2(delta[0], delta[1]));
@@ -294,8 +295,8 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
                 history[ni][1] *= p.prefix[g];
                 history[ni][2] *= p.prefix[g + 8];
                 history[ni][3] *= p.prefix[g + 8];
-                matrix_delta<DV>(history[ni], p.mqk, sm.delta, n, lane);
-                store_output(local, history[ni], chunk, head, value_start, n, lane);
+                matrix_delta<CH, DV>(history[ni], p.mqk, sm.delta, n, lane);
+                store_output<CH>(local, history[ni], chunk, head, value_start, n, lane);
             }
         } else if (warp >= NT && warp < 2 * NT) {
             const int n = warp - NT;
@@ -303,8 +304,8 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
             history[0][1] *= p.prefix[g];
             history[0][2] *= p.prefix[g + 8];
             history[0][3] *= p.prefix[g + 8];
-            matrix_delta<DV>(history[0], p.mqk, sm.delta, n, lane);
-            store_output(local, history[0], chunk, head, value_start, n, lane);
+            matrix_delta<CH, DV>(history[0], p.mqk, sm.delta, n, lane);
+            store_output<CH>(local, history[0], chunk, head, value_start, n, lane);
         }
 
         // S^T = gamma S^T + K^T diag(suffix) Delta. The master state stays FP32.
@@ -324,7 +325,7 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
 #pragma unroll
         for (int mi = 0; mi < MPW; ++mi) {
             const int key     = (m_start + mi * MW) * 16 + g;
-            const float decay = p.prefix[kChunkSize - 1];
+            const float decay = p.prefix[CH - 1];
 #pragma unroll
             for (int ni = 0; ni < NPW; ++ni) {
                 state[ni][mi][0] *= decay;
@@ -342,7 +343,7 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
         }
         __syncthreads();
         if (chunk + 2 < chunks) {
-            load_stage<DV>(sm.stage[chunk & 1], local, qk_row, ctrl_row, head, value_start,
+            load_stage<CH, DV>(sm.stage[chunk & 1], local, qk_row, ctrl_row, head, value_start,
                            chunk + 2, chunks_ws, tid);
         }
     }
@@ -375,14 +376,14 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
     }
 }
 
-template <int DV>
-void launch(const Arguments& args, const QkChunk* qk, const ControlChunk* control,
+template <int CH, int DV>
+void launch(const Arguments& args, const QkChunk<CH>* qk, const ControlChunk<CH>* control,
             cudaStream_t stream) {
-    constexpr int shared_bytes = sizeof(RecurrenceShared<DV>);
-    CUDA_CHECK(cudaFuncSetAttribute(chunk_recurrence_kernel<DV>,
+    constexpr int shared_bytes = sizeof(RecurrenceShared<CH, DV>);
+    CUDA_CHECK(cudaFuncSetAttribute(chunk_recurrence_kernel<CH, DV>,
                                     cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
     const dim3 grid(args.value_heads * (kStateDim / DV), 1, static_cast<unsigned>(args.batch));
-    chunk_recurrence_kernel<DV>
+    chunk_recurrence_kernel<CH, DV>
         <<<grid, kThreads<DV>, shared_bytes, stream>>>(args, qk, control);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -418,17 +419,22 @@ int value_tile(int value_heads, int multiprocessor_count) {
     return best;
 }
 
-void launch_recurrence(const Arguments& args, const QkChunk* qk, const ControlChunk* control,
+void launch_recurrence(int ch, const Arguments& args, const char* qk, const char* control,
                        DeviceExecutionView execution) {
+    // Ledger 182: the recurrence's mma splits the chunk's token dimension into 16-row tiles, so only
+    // CH=16 is wired; prepare.cu is already width-generic. Extending the tile loop is the next step.
+    (void)ch;
+    auto* q = reinterpret_cast<const QkChunk<16>*>(qk);
+    auto* c = reinterpret_cast<const ControlChunk<16>*>(control);
     switch (value_tile(args.value_heads, execution.multiprocessor_count)) {
     case 64:
-        return launch<64>(args, qk, control, execution.stream);
+        return launch<16, 64>(args, q, c, execution.stream);
     case 32:
-        return launch<32>(args, qk, control, execution.stream);
+        return launch<16, 32>(args, q, c, execution.stream);
     case 16:
-        return launch<16>(args, qk, control, execution.stream);
+        return launch<16, 16>(args, q, c, execution.stream);
     default:
-        return launch<8>(args, qk, control, execution.stream);
+        return launch<16, 8>(args, q, c, execution.stream);
     }
 }
 
