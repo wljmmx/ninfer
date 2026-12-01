@@ -9053,3 +9053,33 @@ Strata 注释原文："T tokens become **T/64 chunk steps**, each step a batch o
 3. 状态更新里 `delta_b` 的 `suffix[rb + 2t]` 与 `sm.delta` 的 `rb + 2t` 行是否同源。
 
 **处置**：默认仍 CH=16（逐位、1.17k）。CH=32 的定位需要逐 kernel dump（prepare 的 solve、recurrence 的 delta、输出各抽一个值对比），留待下一轮；本轮不再在树上留实验开关。
+
+### 2026-12-01 184. 修掉 swizzle 越界（CH=16 恒等），4K 三次一致 1.27k；CH=32 仍全 0，已禁用
+
+**1. 修复：`vector_index` 的 XOR 掩码缺 16 行约束**
+
+```cpp
+// 原：col ^ (row * 8)      row*8 在 row=16..31 时到 128..248，越过 kStateDim=128
+// 新：col ^ ((row & 15) * 8)
+```
+
+这是 CH=32 时 Q/K staging 的第二个 token tile 别名到第一个 tile（甚至越界）的直接原因；对 CH=16（row<16）是恒等变换。**这条修复保留。**
+
+**2. CH=16 实测（同一次构建，三次）**
+
+| 项 | 结果 |
+|---|---|
+| 24 id | **逐位 pristine** |
+| 4K prefill | **1.27k / 1.27k / 1.27k tok/s** |
+
+比本轮重构前的 1.17–1.19k 高 **7–8%**。数值上 `(row & 15)` 与 `row` 对 CH=16 等价，所以这更像重构（token-tile 扩维）改变了编译器的寄存器分配/调度，或测量时的 GPU 功率状态差异。**按纪律应同会话交错 A/B 才能定论**，此处如实记录为"三次一致但未与重构前二进制交错"。
+
+**3. CH=32 仍全 0**
+
+修掉 swizzle 越界后仍是全 0，说明至少还有一处。已排除：`prepare` 的行循环、`NT/MT` 双层 tile、三角求解 `lane & 31`、`vector_index` 掩码。剩余候选集中在
+
+1. `prepare_kernel<32>` 的 Gram mma：`acc[NT][MT][4]` 的 `ldmatrix_x4` A 行基址 `mt*16 + (lane&7) + ((lane>>3)&1)*8` 在 `mt=1` 时是否与 `square_index<32>` 的行布局一致；
+2. `sm.delta` 的写/读两侧 `mt*16` 是否同源（`store_residual` 写、`matrix_delta` 与 `delta_b` 读）；
+3. 状态更新 `load_transposed_bf16_a(..., mt*16)` 的 `row_base` 加在 token 行还是 key 列。
+
+**处置**：`choose_chunk` 仍只接受 16，默认路径逐位、1.27k。CH=32 的定位需要逐 kernel dump（prepare 的 solve[0]/mqk[0]、recurrence 的 delta[0]、输出各抽一个值并排对比），下一轮从 prepare 侧开始。
