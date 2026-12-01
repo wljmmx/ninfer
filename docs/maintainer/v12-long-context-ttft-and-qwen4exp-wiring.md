@@ -8695,3 +8695,16 @@ P1-C 环修复完成，可作为默认候选（P2 块计划表仍开关隔离）
 - GPU 工作降 15% 需内核效率域：QSA GQA-aware 内核（12 query head 共享 KV block 一次读、12× 复用——337 MB → 28 MB 唯一读、适配 L2）、GEMM 增大 mma tile/job granularity——都是大工程。
 
 **本会话最终交付**：20–35 → **1100–1130 tok/s**（50×），环/item/issuer-ahead 全门禁通过。
+
+### 2026-12-01 167. GEMM 内核微优化尝试（均破坏正确性，已回退）
+
+**尝试**：
+1. **kUpMmaRows 64→128**（item 减半、每 item 工作量翻倍）：smem 33→55 KB（需 cudaFuncSetAttribute），吞吐 1190–1230 tok/s（+8%），但 **24 id 全零**——mma 迭代/smem 布局与行数深度耦合；
+2. **kUpMmaStage 64→128**（更深 mma、每轮 staging 开销减半）：**24 id 全零**——staging lambda 的数据布局与 stage 数耦合。
+
+**结论**：GEMM mma 内核与 kUpMmaRows/kUpMmaStage 常量深度耦合，微调 tile 形状需重写内核体（staging/mma 循环），非改常量可解。当前形状（64 行/64 stage）已是正确工作点。
+
+**剩余杠杆排序**：
+1. **跨层计算重叠**（20 ms 串行/层）——mixer(N) 与 ffn(N−1) 尾部并行，两层流水大重构；
+2. **GQA-aware QSA 内核**（12 ms × 12 层）——337 MB → 28 MB 唯一读，适配 L2；
+3. **GEMM 内核重写**（mma tile 增大）——需重写 staging/mma 循环。
