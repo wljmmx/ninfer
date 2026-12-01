@@ -4730,6 +4730,23 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             } else if (chunk_plan && prefill_step) {
                 plan_was_prefill = false;
             }
+            // P1 issuer-ahead (ledger 162): submit fill for the NEXT bank using THIS layer's
+            // distinct ids as the plan (ledger 117: prev ids cover 72% of next layer's bytes).
+            // The DMA overlaps the next layer's attention; ensure()'s prepare only tops up the delta.
+            if (async_fill && host_ != nullptr && !split_.empty() && prefill_step &&
+                distinct.size() * 6 >= count_ && ahead_mode != "0") {
+                const auto step_banks = static_cast<std::uint32_t>(split_.size());
+                for (const auto& run : split_) {
+                    const auto next = run.bank + step_banks;
+                    if (next >= host_->bank_count()) { continue; }
+                    const auto take =
+                        std::min<std::size_t>(distinct.size(), host_->routed_slots_for_bank(next));
+                    if (take == 0) { continue; }
+                    host_->submit_fill(ExpertBankId{next},
+                                       std::span<const std::int32_t>(distinct.data(), take),
+                                       /*ahead=*/true);
+                }
+            }
         }
         fill_collect_done = std::chrono::steady_clock::now();
         // Ledger 112: with the fill on the producer the holds must not rotate under it - claim() reads
