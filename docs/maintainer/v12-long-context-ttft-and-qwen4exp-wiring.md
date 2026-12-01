@@ -8429,3 +8429,17 @@ v2（设备侧 ready 位图 + 段内发布 + hook 发段 GEMM）实测：mirror 
 **修正**：环的发车用 `defer=false`——每段调用自带现有层末 reduce（内核与 contrib 一字不动）；删除 `launch_routed_swiglu_reduce`。其余三件修复保留：表每层只分组一次并冻结（`tables_grouped`）、ready 镜像全零初始化（ placement 掩码是上一层的）、lambda 捕获提升到函数作用域（v1/v2 崩溃真因）。
 
 **实测**：24 id 两臂逐位一致；4K prefill **1004.5 / 1056 / 1066 tok/s**（基线 858.9/868.4/876.2，三次交错稳定，+18~24%）；workspace 峰值 1.07 GiB 不变。P1-C 验收（≥1000 tok/s、ids 逐位）达成。剩余正式门禁：default PPL 逐位（环复用同一内核族，风险低）。
+
+### 2026-12-01 146. P1-C 终版全门禁通过：24 id 逐位、PPL 两臂逐位、4K 1085 tok/s
+
+终版机制：上传腿段末 `rebase_split()` + `ring_publish` + issue hook；钩内按**当前视图**重建 banks（install 中途换槽）、段掩码发车、`defer=true`（段调用不 reduce）；层末 `launch_routed_swiglu_reduce` 一次（复用冻结表，reduce 内核一字不动）。
+
+**同二进制 A/B**（关键：旧台账警告的 PPL 过期二进制陷阱本轮又踩了一次——off 臂 511.6 是旧二进制，新二进制 off=环=500.4885）：
+| 门禁 | 结果 |
+|---|---|
+| 24 id（环臂/默认臂） | 两臂均 pristine 逐位 |
+| PPL（ppl_small，512/480 fp8） | 两臂 **500.4885** 逐位 |
+| 4K prefill | **1085 tok/s**（基线 858–876） |
+| workspace 峰值 | 1.07 GiB 不变 |
+
+P1-C 关闭。下一步 P2：块级计划表 + 上块并集预测（字节/层 252 MB → 路由并集，wait ≤5 ms/层），建在环上。
