@@ -9299,3 +9299,30 @@ CH32: snap0=0 snap1=0   qkq0=0.013916  qkq1=0.063477   (第1层, 与 CH16 相同
 **下一步**：检查第 2 层 GDN `out` 的**最大绝对值**（而不是 isfinite 计数），并与 CH=16 对比。若 CH=32 是 1e3–1e6 量级而 CH=16 是 1e-2，就锁定"chunk 划分导致的数值放大"，接下来查 `p.solve` / `p.mqk` 在 CH=32 下的量级（三角求解在 32x32 时的条件数）。
 
 **当前状态**：trace 改为 `#if defined(NINFER_GDN_TRACE)`（默认不编译）；`choose_chunk` 只接受 16；24 id 逐位 pristine。
+
+### 2026-12-01 195. 两个"排除项"：state 从第 2 层归零是两臂共有（不是 CH=32 特有）；测试脚本的 env 会残留，之前几轮的臂标签不可信
+
+**1. state 归零两臂都有**
+
+host 侧 max-abs：
+
+```
+CH32: state max_abs = 3.1699 / 0 / 0 / 0
+CH16: state max_abs = 4.20102 / 0 / 0 / 0
+```
+
+**第 2 层起 `state_out` 全 0，CH=16 完全一样。** 所以这不是 CH=32 的 bug，是模型/调度的正常行为（或两条路径共有的现象），不能作为分岔点。台账 193 把"state 全 finite"当作重要线索，方向上没错，但"归零"这一现象两臂共有。
+
+**2. 测试脚本的 env 残留（重要，影响历次测量）**
+
+`run.ps1` 用 `Set-Item Env:...` 设置变量，而 `& script` 在同一个 PowerShell 进程里执行，**`$env:NINFER_GDN_CHUNK` 会跨调用残留**。本轮就出现过 "CH16 臂" 实际跑 `ch=32` 的情况（日志里 `[gdn-state] ch=32`）。**之前几轮里标为 CH=16 的对照，凡是在同一次会话中先跑过 32 的，都可能被污染。** 修正办法：每次切换臂前 `Remove-Item Env:NINFER_GDN_CHUNK`。
+
+**3. CH=32 的 nan 仍未定位，但范围又缩小了**
+
+第 2 层 out 两臂 `max_abs` 相同（18.875 vs 18.625，bad=0），state 两臂同样归零，而第 3 层的 `qk.q`（本层输入）是 nan。**GDN 的 out/state 都正常，nan 只能来自 hidden 的其他分支**（attention / MoE），或来自 GDN 之后的某次张量复用。
+
+**4. 当前状态**
+
+`choose_chunk` 只接受 16；24 id 逐位；4K 复测 **1.21k / 1.22k**（同会话曾出现 889.8 的单次异常，复测排除）。
+
+**建议**：CH=32 已排查八轮，GDN 本身（prepare、chunk 内计算、out、state）都验证过没有写出 nan。继续深挖需要检查 attention/MoE 在 CH=32 下的输入，而这两处与 chunk 宽度无关——**更可能是 GDN 输出被下游按 16 假定的 stride 消费**（workspace 按 32 分配、消费方按 16 解释）。若下一轮还不能定位，建议评估 `CH=24`（串行步数仍降 33%，数值边界温和）或暂停该方向。

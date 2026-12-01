@@ -390,10 +390,16 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
         std::vector<float> host(n);
         cudaMemcpy(host.data(), ssm_state_out.data, n * sizeof(float), cudaMemcpyDeviceToHost);
         std::size_t bad = 0;
+        float state_max = 0.0f;
         for (const float value : host) {
-            if (!std::isfinite(value)) { ++bad; }
+            if (!std::isfinite(value)) {
+                ++bad;
+            } else if (std::fabs(value) > state_max) {
+                state_max = std::fabs(value);
+            }
         }
-        std::fprintf(stderr, "[gdn-state] ch=%d n=%zu bad=%zu\n", chunk_width, n, bad);
+        std::fprintf(stderr, "[gdn-state] ch=%d n=%zu bad=%zu max_abs=%.6g\n", chunk_width, n, bad,
+                     double(state_max));
         // Ledger 196: the layer's own output, same idea. bf16 is converted with __bfloat162float;
         // float() on __nv_bfloat16 produced wrong values earlier (ledger 188).
         const std::size_t m = std::size_t(out.ne[0]) * std::size_t(out.ne[1]) *
@@ -401,10 +407,18 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
         std::vector<__nv_bfloat16> hb(m);
         cudaMemcpy(hb.data(), out.data, m * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost);
         std::size_t bad_out = 0;
+        float max_abs = 0.0f;
         for (const auto value : hb) {
-            if (!std::isfinite(__bfloat162float(value))) { ++bad_out; }
+            const float f = __bfloat162float(value);
+            if (!std::isfinite(f)) {
+                ++bad_out;
+            } else if (std::fabs(f) > max_abs) {
+                max_abs = std::fabs(f);
+            }
         }
-        std::fprintf(stderr, "[gdn-out-state] ch=%d n=%zu bad=%zu\n", chunk_width, m, bad_out);
+        // Ledger 195: max-abs separates "nan written" from "value exploded before the next layer".
+        std::fprintf(stderr, "[gdn-out-state] ch=%d n=%zu bad=%zu max_abs=%.6g\n", chunk_width, m,
+                     bad_out, double(max_abs));
         std::fflush(stderr);
     }
 }
