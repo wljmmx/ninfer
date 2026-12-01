@@ -8577,3 +8577,15 @@ P1-C 环修复完成，可作为默认候选（P2 块计划表仍开关隔离）
 4. **宽度 scaling 实测**（chunk 1024 vs 4096，同 prompt）：层墙 17–30 vs 51–58 ms——attention GPU 随 T 近似线性（compute-bound 特征：T×KV×D MACs），非访存瓶颈。
 
 **下一步**：attention GPU 分解（QK^T/softmax/AV/KV 写）——nsys 在本机采集失败，需 ncu 或内核插桩；分解出可动刀后再定 Strata 细节借鉴点。
+
+### 2026-12-01 159. 修正（台账 157 的"attention 20–30 ms"是错的）：模型全 GDN；route 等待大头是排空机制不是 GPU 工作
+
+**实测（GPU 事件夹逼，前 12 层）**：
+- **GDN 递归 = 5.8–10.6 ms/层**（这模型的"注意力"）；
+- route 桶 22–31 ms − GDN 递归 ~7 − router/投影 ~2 ≈ **12–20 ms 是排空/等待机制**（ids D2H 的 drain 覆盖计算流上排队的全部工作 + 队列排空开销），**不是 GPU 计算**。
+
+**修正后的层墙账**：GPU 工作（GDN 7 + 上传腿内 GEMM 藏住 + shared 2）≈ 10–15 ms；**墙 = GPU 工作 + 排空/等待 ~25–35 ms/层** → 1050–1090 tok/s。
+
+**这改变了优化靶心**（推翻 ledger 157 的"先优化 attention 内核"）：attention/GDN 内核只占 ~7 ms，不是主刀；**主刀是排空机制**——让 ids 不需要排空计算流（设备侧覆盖判定/issuer 领先，P2 计划表+coverage 方向），或让 D2H 不排在计算流末尾。这正是 Strata 的 issuer-ahead 形状真正要解决的（它的 attention 便宜是 GDN 结构 + 数据预取重叠）。
+
+**下一步**：route 桶的 12–20 ms 排空——量它的构成（ids 拷贝前的计算流队列深度 vs 拷贝本身），然后按 issuer-ahead/设备侧覆盖消掉它。
