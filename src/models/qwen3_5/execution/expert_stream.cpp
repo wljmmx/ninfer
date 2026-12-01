@@ -4681,25 +4681,48 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                     ahead_all[i] = static_cast<std::int32_t>(i);
                 }
             }
-            // The gate: a step whose routing is a sliver of the run is a step whose layer wall is too
-            // short to hide even the read it already pays for, so it keeps the one-step shape.
-            if (async_fill && host_ != nullptr && !split_.empty() && prefill_step &&
+            // P2 (ledger 147): the chunk-level plan table, behind NINFER_CHUNK_PLAN. The per-layer
+            // ahead submitted THIS layer's routes for the next layer, which starves the producer
+            // between layers (ledger 117's diagnosis). A prefill chunk's layers route a highly
+            // overlapping set, so the plan is the rolling union of everything this chunk has
+            // routed so far - submitted for the next bank, the producer stays busy through the
+            // whole chunk and each layer's own fill only tops up the delta. Reset at a decode
+            // step (a new request's routing).
+            static const bool chunk_plan = std::getenv("NINFER_CHUNK_PLAN") != nullptr;
+            static thread_local std::vector<std::int32_t> chunk_union;
+            static thread_local bool chunk_union_valid = false;
+            if (chunk_plan && async_fill && host_ != nullptr && !split_.empty() && prefill_step &&
                 ahead_mode != "0" && distinct.size() * 6 >= count_) {
-                const auto& ahead = ahead_mode == "prev" ? ahead_prev : ahead_all;
+                if (!chunk_union_valid) {
+                    chunk_union.assign(count_, -1);
+                    chunk_union_valid = true;
+                }
+                for (const auto expert : distinct) {
+                    if (expert >= 0 && expert < static_cast<std::int32_t>(chunk_union.size())) {
+                        chunk_union[static_cast<std::size_t>(expert)] =
+                            static_cast<std::int32_t>(expert);
+                    }
+                }
                 const auto step_banks = static_cast<std::uint32_t>(split_.size());
                 for (const auto& run : split_) {
                     const auto next = run.bank + step_banks;
                     if (next >= host_->bank_count()) { continue; }
+                    std::vector<std::int32_t> plan;
+                    plan.reserve(chunk_union.size());
+                    for (const auto value : chunk_union) {
+                        if (value >= 0) { plan.push_back(value); }
+                    }
                     const auto take =
-                        std::min<std::size_t>(ahead.size(), host_->routed_slots_for_bank(next));
+                        std::min<std::size_t>(plan.size(), host_->routed_slots_for_bank(next));
                     if (take == 0) { continue; }
                     host_->submit_fill(ExpertBankId{next},
-                                       std::span<const std::int32_t>(ahead.data(), take),
+                                       std::span<const std::int32_t>(plan.data(), take),
                                        /*ahead=*/true);
                 }
             }
-            if (async_fill && prefill_step) {
-                ahead_prev.assign(distinct.begin(), distinct.end());
+            if (async_fill && !prefill_step) {
+                chunk_union_valid = false;
+                chunk_union.clear();
             }
         }
         fill_collect_done = std::chrono::steady_clock::now();
@@ -4893,6 +4916,9 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     static const bool front_gate = std::getenv("NINFER_HOST_FILL_FRONT") == nullptr;
     double fill_front_ms        = 0.0;
     std::uint64_t uploaded_this_layer = 0;
+    // P2 x ring: whether the per-run branch fired the hook this layer (the front-gate branch
+    // leaves the whole layer to ffn's one-shot call).
+    bool ring_fired = false;
     if (async_fill) {
         const auto front_begin = std::chrono::steady_clock::now();
         bool pumped            = false;
@@ -4951,7 +4977,10 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                 segment.reserve(end - at);
                 for (std::size_t i = at; i < end; ++i) { segment.push_back(required_[i].expert); }
                     ring_publish(stream, std::span<const std::int32_t>(segment));
-                    if (issue_hook_) { issue_hook_(std::span<const std::int32_t>(segment)); }
+                    if (issue_hook_) {
+                    ring_fired = true;
+                    issue_hook_(std::span<const std::int32_t>(segment));
+                }
                 at     = end;
                 pumped = true;
             }
@@ -4991,6 +5020,22 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     }
     const auto upload_waited = std::chrono::steady_clock::now();
     rebase_split();
+    if (issue_hook_ && ring_fired) {
+        // P2 x ring: experts pre-staged by the chunk plan (or already resident) never crossed the
+        // upload leg, so their ready bits are still 0 and the ring would skip them - fire the
+        // complement once so the layer-end reduce covers every routed expert. The front-gate
+        // branch (ring_fired false) leaves the whole layer to ffn's one-shot call.
+        std::vector<std::int32_t> complement;
+        complement.reserve(required_.size());
+        for (const auto& key : required_) {
+            const auto e = static_cast<std::size_t>(key.expert);
+            if (e < ring_bitmap_.size() && ring_bitmap_[e] == 0) { complement.push_back(key.expert); }
+        }
+        if (!complement.empty()) {
+            ring_publish(stream, std::span<const std::int32_t>(complement));
+            issue_hook_(std::span<const std::int32_t>(complement));
+        }
+    }
     if (!(async_fill && front_gate && !required_.empty())) {
         upload_prepare_ms =
             std::chrono::duration<double, std::milli>(upload_prepared - upload_begin).count();
