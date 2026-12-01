@@ -9326,3 +9326,33 @@ CH16: state max_abs = 4.20102 / 0 / 0 / 0
 `choose_chunk` 只接受 16；24 id 逐位；4K 复测 **1.21k / 1.22k**（同会话曾出现 889.8 的单次异常，复测排除）。
 
 **建议**：CH=32 已排查八轮，GDN 本身（prepare、chunk 内计算、out、state）都验证过没有写出 nan。继续深挖需要检查 attention/MoE 在 CH=32 下的输入，而这两处与 chunk 宽度无关——**更可能是 GDN 输出被下游按 16 假定的 stride 消费**（workspace 按 32 分配、消费方按 16 解释）。若下一轮还不能定位，建议评估 `CH=24`（串行步数仍降 33%，数值边界温和）或暂停该方向。
+
+### 2026-12-01 196. Strata 的 solve 是"逐 token 前向代入"，不是显式求逆；改造方案定稿，本轮未完成已回退
+
+**Strata 的做法（`gdn_chunk.cu:179-195`，`gdn_chunk_fwd_kernel`）**：
+
+```cuda
+// delta_t = beta_t (v_t - exp(c_t) u_t) - sum_{s<t} A[t][s] delta_s
+float d = b * (v_t - ex[t][0] * u_t), d1 = 0.0f;
+for (int s = 0; s < t; s += 2) { d = fmaf(-As[t][s], dlt[s][c], d); ... }
+dlt[t][c] = d;
+```
+
+**它不做 `(I+L)^-1`，而是逐 token 前向代入**：`delta_t` 用已经算出的 `delta_{s<t}` 直接累减。数学等价，但**避免了"先求逆再相乘"的额外误差放大**——这正是 CH=32 崩、CH=16 稳的原因（`exp(G_i-G_j)` 的跨度随 CH 翻倍，`(I+L)` 的条件数恶化，显式求逆把它再放大一次）。
+
+**对照稠密核（`recurrent.cuh:100-118`）**：那边更彻底，是逐 token 的 delta rule（`alpha = expf(g)`、`delta = beta*(v - alpha*state^T k)`、状态逐元素更新），完全没有矩阵求逆。**两条现成实现都指向同一个结论：不要显式求逆。**
+
+**改造方案（已定稿）**：
+
+1. `ControlChunk` 增加 `lower[CH*CH]`（严格下三角，`beta_i exp(G_i-G_j) K_i·K_j`）与 `beta[CH]`；
+2. `prepare` 在 `solve` 之外把 `lower`/`beta` 落盘（`sm.lower` 已含 beta，系数可直接用）；
+3. `recurrence` 把 `delta = solve x R` 换成前向代入：
+   `delta_out[t][col] = beta[t]*R[t][col] - sum_{s<t} lower[t][s]*delta_out[s][col]`
+   顺序 t=0..CH-1 可原地写，每线程独占自己的 value 列，无需跨线程同步；
+4. CH=16 可继续走旧路径（逐位门禁不变），CH=32 走新路径。
+
+**本轮状态**：已完成 `ControlChunk` 的字段与 `prepare` 的写入，改到 `recurrence` 的 delta 段时发现该段的 `mt` 作用域与现有结构耦合（`matrix_delta` 在 `for (n)` 里引用了 `mt`，说明这块的循环嵌套与预期不同），继续下去会在树上留半成品，**已全部 `git checkout` 回退**。
+
+**回退后**：24 id 逐位、4K **1.21k**。
+
+**下一轮的起点**：先把 `recurrence.cu` 第 300-311 行那段（`delta = solve x R`）的循环嵌套理清（`mt` 从哪来、是否应该 per-tile），再落前向代入；`ControlChunk`/`prepare` 的改动可以照上面的方案直接重做。
