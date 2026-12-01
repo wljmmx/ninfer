@@ -653,6 +653,9 @@ public:
         return taken;
     }
 
+    // P1 route-sync: the upload leg's own stream (lazily created).
+    cudaStream_t upload_stream();
+
 private:
     std::uint32_t count_          = 0;
     WeightBankLayout gate_up_;
@@ -1036,8 +1039,6 @@ private:
     };
     std::array<PrefetchFill, 3> fill_;
     [[nodiscard]]     bool ensure_fill(std::size_t index);
-    // P1 route-sync: the upload leg's own stream (lazily created).
-    cudaStream_t upload_stream();
     // The keys an applied placement still owes bytes for, merged into the layer's upload list.
     std::vector<ExpertCacheKey> fill_upload_keys_;
     // Scratch for one adoption: the pairs read back from the Device, and the keys the pool took.
