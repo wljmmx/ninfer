@@ -9277,3 +9277,25 @@ CH32: bad=0 / bad=0 / bad=337920 / bad=222208
 **吞吐记录（同构建多次）**：1.10k / 1.16k / 1.27k —— 波动约 ±8%，与 GPU 功率状态相关，按 **1.10–1.27k** 区间记，不取单点。
 
 **当前状态**：`choose_chunk` 只接受 16；24 id 逐位；`NINFER_GDN_STATE_CHECK` 保留（opt-in，顺带打印 state 与 out 的 bad 计数）。
+
+### 2026-12-01 194. CH=32 的 nan 来自 hidden/residual 的数值爆炸（第 3 层 Q 输入已是 nan），不是 GDN 写出
+
+**kernel 内 trace（`-DNINFER_GDN_TRACE`，`blockIdx.x==0 && tid==0 && chunk==0`，打印 `sm.snapshot[0..1]` 与本层 `qk.q[0..1]`）**：
+
+```
+CH16: snap0=0 snap1=0   qkq0=0.013916  qkq1=0.063477
+      snap0=0 snap1=0   qkq0=-0.041748 qkq1=0.007996
+      snap0=0 snap1=0   qkq0=-0.172852 qkq1=-0.027100
+CH32: snap0=0 snap1=0   qkq0=0.013916  qkq1=0.063477   (第1层, 与 CH16 相同)
+      snap0=0 snap1=0   qkq0=-0.014771 qkq1=-0.029785  (第2层, 已不同但有限)
+      snap0=0 snap1=0   qkq0=nan       qkq1=nan        (第3层, 输入就是 nan)
+      snap0=0 snap1=0   qkq0=nan       qkq1=nan
+```
+
+**关键**：`qk.q` 是**本层输入**（`stage.qk` 由 prepare 从 `q` 投影写入），第 3 层它已经是 nan。而 `sm.snapshot[0]` 两臂都是 0（第 0 层 state 初值为 0，正常）。
+
+**所以 nan 不是 GDN 写出来的，而是 GDN 的输入已经到了 nan** —— 即第 2 层结束后的 **hidden / residual stream 发生了数值爆炸**。这与台账 193 的"out/state 都 finite"一致：finite 不等于数值正确，第 2 层的输出可能已经远超正常量级，第 3 层的投影/归一化一乘就溢出。
+
+**下一步**：检查第 2 层 GDN `out` 的**最大绝对值**（而不是 isfinite 计数），并与 CH=16 对比。若 CH=32 是 1e3–1e6 量级而 CH=16 是 1e-2，就锁定"chunk 划分导致的数值放大"，接下来查 `p.solve` / `p.mqk` 在 CH=32 下的量级（三角求解在 32x32 时的条件数）。
+
+**当前状态**：trace 改为 `#if defined(NINFER_GDN_TRACE)`（默认不编译）；`choose_chunk` 只接受 16；24 id 逐位 pristine。

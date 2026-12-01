@@ -220,6 +220,15 @@ void chunk_recurrence_kernel(
         const auto& stage     = sm.stage[chunk & 1];
         const ControlChunk<CH>& p = stage.control;
         const QkChunk<CH>& qk     = stage.qk;
+        // Ledger 194: trace hook, compiled only with -DNINFER_GDN_TRACE. Placed in the kernel body
+        // (not in a forceinline helper) because that is where the earlier probe build tripped nvcc.
+#if defined(NINFER_GDN_TRACE)
+        if (blockIdx.x == 0 && tid == 0 && chunk == 0) {
+            printf("[gdn-trace] ch=%d snap0=%.8f snap1=%.8f qkq0=%.8f qkq1=%.8f\n", CH,
+                   double(sm.snapshot[0]), double(sm.snapshot[1]), __bfloat162float(qk.q[0]),
+                   __bfloat162float(qk.q[1]));
+        }
+#endif
         float history[NPW][MT][4]{};
         // Ledger 183: Q@S, K@S, the residual, Delta and the output are per-token, so they run once
         // per 16-row token tile. The state update below stays outside and accumulates over the
