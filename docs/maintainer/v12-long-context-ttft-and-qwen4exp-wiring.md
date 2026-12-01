@@ -8680,3 +8680,18 @@ P1-C 环修复完成，可作为默认候选（P2 块计划表仍开关隔离）
 - 3500 = 24.1 ms/层 < GPU 工作下界 ⇒ **在本 GPU 工作量级下不可达**，除非内核效率翻倍（QSA mma 重写 / GEMM 重写——另一优化域）；
 - 已用尽的杠杆：item 内核（−10%）、环（上传腿隐藏 GEMM）、issuer-ahead（+5%）、pipeline ids、排空根因（结构性依赖链）；
 - **实用结论**：1100–1130 tok/s 是本会话可达的实用上限；3500 需内核效率域的工作（QSA 访存重写、GEMM 重写），不是流水/重叠域。
+
+### 2026-12-01 166. QSA 内核优化尝试（负结果）+ 3500 的诚实终账
+
+**QSA sparse_gqa 内核优化**：
+1. **按物理页排序选中块**（L2 locality）：排序后 4K 1090/1150 tok/s——**无效**。根因：唯一 KV 数据 337 MB > L2 96 MB——L2 容量是瓶颈，不是访问顺序；
+2. **N=32→64**：28 ms（更慢）——smem 压力，已回退；
+3. **GEMM mma 利用率**：census 实测 gate_up 3–7 ms / 799 MB = 11–24% 带宽 → **延迟受限**（小 mma tile、高 per-job 开销），非带宽受限。4090 峰值 82 TFLOPS，实测 3.8 TFLOPS = 4.6% 利用率。
+
+**3500 tok/s 的诚实终账（精确版）**：
+- 每层 GPU 工作 ≈ **25 ms**（QSA 4 + GDN 6 + GEMM 7 + router 1 + reduce/shared 5 + other 2）；
+- 完美重叠后上限 ≈ **1620 tok/s**（25 ms/层）；
+- 3500 = 24.1 ms/层 < GPU 工作下界 25 ms ⇒ **需 GPU 工作再降 ~15% + 串行消零**；
+- GPU 工作降 15% 需内核效率域：QSA GQA-aware 内核（12 query head 共享 KV block 一次读、12× 复用——337 MB → 28 MB 唯一读、适配 L2）、GEMM 增大 mma tile/job granularity——都是大工程。
+
+**本会话最终交付**：20–35 → **1100–1130 tok/s**（50×），环/item/issuer-ahead 全门禁通过。
