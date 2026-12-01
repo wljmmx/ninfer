@@ -9126,3 +9126,33 @@ Strata 注释原文："T tokens become **T/64 chunk steps**, each step a batch o
    - `k0` 与 `q0` 相同且都等于 CH=16 的值 ⇒ smem 写入正确，问题在**下游 recurrence 的读取**（转置加载的 `row_base` 加错维）；
    - `k0` 与 `q0` 不同 ⇒ K 的 smem 写入被覆盖，检查 `PrepareShared<32>` 的字段顺序与 `ControlChunk<32>` 的 `alignas(256)` 是否把 `control` 推到了 `qk` 上；
    - `k0` 与 `q0` 相同但与 CH=16 不同 ⇒ 输入读取（`local.k + qo + col`）在 `row >= 16` 时取错 token，检查 `qo` 里 `start + row` 的 `row` 是否被第二轮的 `row += 16` 覆盖成共享的一份。
+
+### 2026-12-01 188. prepare 已排除（dump 自己转换错了）；修掉 Delta 的 in-place 冲突；CH=32 仍全 0
+
+**1. 前两轮的"prepare 差异"是 dump 自身的 bug**
+
+`float(qp.k[0])` 对 `__nv_bfloat16` 的显式转换返回了错误的位模式。改成 `__bfloat162float(qp.k[0])` 后，同一对二进制重测：
+
+```
+CH16: solve0=0.673705 mqk0=0.092557 prefix0=0.174793 q0=0.013916 q1=0.063477 k0=-0.017090 k1=0.063965
+CH32: solve0=0.673705 mqk0=0.092557 prefix0=0.174793 q0=0.013916 q1=0.063477 k0=-0.017090 k1=0.063965
+```
+
+**两臂逐位相同**（只有 `suffix0` 不同，5e-6 vs 5e-3，是 chunk 更长导致的真值差异）。kernel 内 `printf` 也证实写入前后的 Q/K 两臂一致。**所以 prepare 阶段完全正确，前两轮"只剩 K 不同"的结论是被 dump bug 误导的，据此作废。**
+
+**2. 修掉一个真实缺陷：Delta 不能就地覆盖 R**
+
+`matrix_delta` 的 K 维是**整个 chunk**（`k < CH`），只写自己那 16 行的 M 维。CH=16 只有一个 tile、读写同一块 16 行，原代码成立；CH=32 时 `mt=0` 写回会覆盖 `mt=1` 仍要读的 R 行。
+
+修复：`RecurrenceShared` 新增 `float delta_out[CH*DV]`，Delta 写入其中，`matrix_delta(p.mqk)`、`delta_b` 全部改读 `delta_out`。**CH=16 行为不变**（24 id 逐位、4K 1.16k）。
+
+**3. CH=32 仍全 0**
+
+prepare 已排除、Delta 冲突已修，仍全 0。剩余 suspect 在 recurrence 的其余 CH 相关路径：
+
+- `sm.snapshot` 的填充（与 CH 无关，需确认没有共享到 token 维）
+- `history` 的 `mt` 循环里 `p.prefix[mt*16 + g]` 的缩放顺序
+- `store_output` 的 `t0 = chunk*CH + mt*16 + row` 与 `args.tokens` 的关系
+- `load_stage` 的 `stage.value[row*DV + col]`（`row` 到 CH-1）
+
+**处置**：`choose_chunk` 仍只接受 16；`prepare.cu` 的 printf 与 dump 已移除，dump 转换已修正并保留（opt-in）。CH=16 绿态：**24 id 逐位、4K 1.16k**。

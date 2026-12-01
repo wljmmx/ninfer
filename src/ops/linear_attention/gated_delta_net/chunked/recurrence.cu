@@ -59,6 +59,10 @@ struct RecurrenceShared {
 
     float snapshot[kStateDim * DV];
     float delta[CH * DV];
+    // Ledger 188: Delta cannot be written back over R in place once the chunk has more than one
+    // token tile: matrix_delta reads all CH rows of R while it writes only its own 16, so tile 0
+    // would clobber rows tile 1 still needs. The second buffer costs CH*DV floats.
+    float delta_out[CH * DV];
 };
 
 template <int CH, int DV>
@@ -290,9 +294,9 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
             matrix_delta<CH, DV>(delta, p.solve, sm.delta, n, mt, lane);
             const int col = n * 8 + t * 2;
             __syncwarp();
-            store_vec(sm.delta + value_index<DV>(mt * 16 + g, col),
+            store_vec(sm.delta_out + value_index<DV>(mt * 16 + g, col),
                       make_float2(delta[0], delta[1]));
-            store_vec(sm.delta + value_index<DV>(mt * 16 + g + 8, col),
+            store_vec(sm.delta_out + value_index<DV>(mt * 16 + g + 8, col),
                       make_float2(delta[2], delta[3]));
         }
         __syncthreads();
@@ -305,7 +309,7 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
                 history[ni][mt][1] *= p.prefix[mt * 16 + g];
                 history[ni][mt][2] *= p.prefix[mt * 16 + g + 8];
                 history[ni][mt][3] *= p.prefix[mt * 16 + g + 8];
-                matrix_delta<CH, DV>(history[ni][mt], p.mqk, sm.delta, n, mt, lane);
+                matrix_delta<CH, DV>(history[ni][mt], p.mqk, sm.delta_out, n, mt, lane);
                 store_output<CH>(local, history[ni][mt], chunk, head, value_start, n, mt, lane);
             }
         } else if (warp >= NT && warp < 2 * NT) {
@@ -314,7 +318,7 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
             history[0][mt][1] *= p.prefix[mt * 16 + g];
             history[0][mt][2] *= p.prefix[mt * 16 + g + 8];
             history[0][mt][3] *= p.prefix[mt * 16 + g + 8];
-            matrix_delta<CH, DV>(history[0][mt], p.mqk, sm.delta, n, mt, lane);
+            matrix_delta<CH, DV>(history[0][mt], p.mqk, sm.delta_out, n, mt, lane);
             store_output<CH>(local, history[0][mt], chunk, head, value_start, n, mt, lane);
         }
         } // for (mt)
@@ -330,14 +334,14 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
                 const int col = (n_start + ni * kWarps) * 8 + g;
                 const int rb  = mt * 16;
                 delta_b[ni][mt][0] =
-                    pack_bf16x2(p.suffix[rb + 2 * t] * sm.delta[value_index<DV>(rb + 2 * t, col)],
+                    pack_bf16x2(p.suffix[rb + 2 * t] * sm.delta_out[value_index<DV>(rb + 2 * t, col)],
                                 p.suffix[rb + 2 * t + 1] *
-                                    sm.delta[value_index<DV>(rb + 2 * t + 1, col)]);
+                                    sm.delta_out[value_index<DV>(rb + 2 * t + 1, col)]);
                 delta_b[ni][mt][1] =
                     pack_bf16x2(p.suffix[rb + 2 * t + 8] *
-                                    sm.delta[value_index<DV>(rb + 2 * t + 8, col)],
+                                    sm.delta_out[value_index<DV>(rb + 2 * t + 8, col)],
                                 p.suffix[rb + 2 * t + 9] *
-                                    sm.delta[value_index<DV>(rb + 2 * t + 9, col)]);
+                                    sm.delta_out[value_index<DV>(rb + 2 * t + 9, col)]);
             }
 #pragma unroll
         for (int mi = 0; mi < MPW; ++mi) {

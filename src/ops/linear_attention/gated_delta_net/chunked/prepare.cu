@@ -4,6 +4,8 @@
 #include "ops/common/cuda/mma.cuh"
 #include "ops/common/cuda/reduce.cuh"
 
+#include <cstdio>
+
 namespace ninfer::ops::detail::gated_delta_net::chunked {
 namespace {
 
@@ -212,8 +214,9 @@ void launch_prepare_impl(const Arguments& args, char* qk, char* control, bool no
                      "[gdn-dump] ch=%d solve0=%.6f solve1=%.6f mqk0=%.6f mqk1=%.6f prefix0=%.6f "
                      "suffix0=%.6f q0=%.6f q1=%.6f k0=%.6f k1=%.6f\n",
                      CH, double(cp.solve[0]), double(cp.solve[1]), double(cp.mqk[0]),
-                     double(cp.mqk[1]), double(cp.prefix[0]), double(cp.suffix[0]), float(qp.q[0]),
-                     float(qp.q[1]), float(qp.k[0]), float(qp.k[1]));
+                     double(cp.mqk[1]), double(cp.prefix[0]), double(cp.suffix[0]),
+                     __bfloat162float(qp.q[0]), __bfloat162float(qp.q[1]),
+                     __bfloat162float(qp.k[0]), __bfloat162float(qp.k[1]));
         std::fflush(stderr);
     }
 }
