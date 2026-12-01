@@ -8807,3 +8807,41 @@ P1-C 环修复完成，可作为默认候选（P2 块计划表仍开关隔离）
 (a) 拆上传腿 15-20 ms 的时间构成（prepare / wait / SSD vs RAM），最大且未解释；
 (b) QSA GQA-aware 内核（12 query head 共享 KV block，337 MB -> 28 MB 唯一读）；
 (c) 若坚持层末一次 reduce，先付 +330 MB 把 contrib 扩到 hidden 宽，否则此路不通。
+
+### 2026-12-01 176. 用户指正核实：三 bank 串行是排序造成的，不是物理必然；专家主序 + 分批发车已实现且逐位正确，但每批固定成本吃掉收益
+
+**用户的质疑成立**。台账 175 把"三 bank 串行"写成了事实，实际是 `required_` 的排序选择：
+
+- `expert_stream.cpp:4884-4886` 原排序 `a.bank != b.bank ? a.bank < b.bank : a.expert < b.expert`（bank 主序）；
+- 分段条件 `while (required_[end].bank == split_[index].bank)` 于是切成"全部 gate -> 全部 up -> 全部 down"；
+- 专家 E 的 down 排在列表末尾，必须等前 488 项传完 —— 这就是 `fully_resident` 出现 0/0/244 的原因，不是三 bank 必须串行。
+
+**实现（已回退，但正确性已证明）**：
+
+1. 排序改专家主序（每个专家的 gate/up/down 相邻），两处（含 `fill_upload_keys_` 合并后的重新排序）；
+2. 分段改"专家批"：`NINFER_UPLOAD_BATCH`（默认 8）个专家一批，批内三项一起 prepare/wait，批末 `rebase_split` + `ring_publish` + `issue_hook_`；
+3. reduce 增加专家过滤：`routed_swiglu_down_reduce_kernel` 新增 `expert_offsets/seg_mask/experts`，在 shared 预计算里用 `expert_of_route()`（二分同一套前缀和）判断 packed route 属于哪个专家，不属于本批则跳过 —— 这是"批内只 reduce 自己"的必要条件（contrib 是单 d-slice 复用，不 mask 就会把前一批的残留再加一遍）；
+4. 默认路径传 `nullptr`，`active` 退化为 `column >= 0`，位级不变。
+
+**正确性**：24 id **逐位 pristine**（760 1156 369 9859 ... 364 328 895）——说明"专家三份数据齐全即可计算、reduce 按专家过滤"这个语义可以精确实现。
+
+**性能（全部低于基线）**：
+
+| 批大小 | 4K prefill |
+|---|---|
+| 8 | 822.4 |
+| 16 | 864.2 |
+| 32 | 867.1 |
+| 64 | 909.3 |
+| 128 | 883.5 |
+| 基线（3 段 bank 主序） | 1180-1200 |
+
+**根因**：每批都要跑一遍**全量 `quantize_h_i8`**（`tokens x top_k x intermediate`）和**完整 5 个 d0 的 reduce**，再加一次 gate_up/down 的 kernel launch 与 grid 重启。批数从 3 涨到 4-31，这些固定成本线性增长，远大于"GEMM 与上传重叠"省下的约 7 ms/层。
+
+**结论与正确形态**：专家主序的语义是对的，但**发车不能每批都做完整 down+reduce**。正确形态是：
+
+- 批内只做 GEMM（`defer_reduce=true`），不量化、不 reduce；
+- 层末一次 reduce，读**整个 hidden 宽**的 contrib；
+- 代价：contrib 从 512 宽扩到 hidden 宽，+330 MB workspace（1.07 -> 约 1.4 GiB），录入台账 156 的估算不变。
+
+**当前状态**：上述改动已 `git checkout` 全部回退，重建后 4K **1.18k tok/s**，24 id 逐位 pristine。
