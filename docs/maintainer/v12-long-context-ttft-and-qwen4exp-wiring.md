@@ -9207,3 +9207,27 @@ CH=32 时 `RecurrenceShared<32,16>` 约 63 KB，而 DV<32 的 launch_bounds 要�
 **下一步**：从 GDN 之后查起 —— 先确认 `state_out` 在 CH=32 下是否被正确写回（`local.state_out[state_base + value*kStateDim + key]` 与 CH 无关，理论上安全），再查紧邻的 attention 层读到的是不是全零。最省事的判定：把 GDN 之后第一层的 mixer 输出打一个值，两臂对比。
 
 **当前状态**：`choose_chunk` 只接受 16；24 id 逐位、4K 1.16k；所有 printf 已移除，工作树干净。
+
+### 2026-12-01 191. CH=32 的分岔点找到：前 2 层正常，第 3 层起输出 nan —— 问题在 state 的跨层累积
+
+**逐层探针（`t0==0 && head==0 && lane==0`，每层 4 条 = 4 个 value tile）**：
+
+```
+第1层: -0.00000140  -0.00007772  -0.00005460   0.00000399
+第2层:  0.00000009  -0.00000166  -0.00000076   0.00000068
+第3层:  nan  nan  nan  nan      <-- 从这里坏掉
+第4层:  nan  nan  nan  nan
+```
+
+**结论**：CH=32 的 GDN 在第一、二层是正常的（量级与 CH=16 一致），**第 3 层开始输出 nan**。GDN 与下一层之间唯一的载体是 `state_out` / `state_in`，所以故障在 **state 的跨层累积或回写**，不是 chunk 内计算。
+
+**候选（按可能性）**：
+1. `state_out` 的回写：`local.state_out[state_base + value*kStateDim + key]` 与 CH 无关，但 `value = value_start + n*8 + t*2` 依赖 `n_start = warp % NT`，CH=32 时 DV 被限到 32（NT=4），与 CH=16 的 NT=2 不同，`n_start` 覆盖范围也随之改变——需要确认 `NPW/MPW` 的分配在 DV=32 下没有漏掉某些 value tile；
+2. `state` 的 mt 累加：`for (mt) { load_transposed_bf16_a(..., mt*16); mma(state, af, delta_b[ni][mt]) }` 的正确性依赖于 `delta_b` 的 `suffix[rb+2t]` 与 `delta_out[rb+2t]` 同源；
+3. 第 3 层恰好是 `layer % 4 == 2`（GDN 层），前两层也是 GDN，所以不是层类型切换导致，而是累积到第 3 层才越界成 nan（inf 累积）。
+
+**尝试与回退**：加了逐层 printf 后编译触发 nvcc 内部错误（`C1001` / `cl.exe` ACCESS_VIOLATION，`cmake_device_link` 阶段），已 `git checkout` 回退 `recurrence.cu` 与 `launch.h`。
+
+**回退后状态**：24 id 逐位、4K **1.27k tok/s**（本轮第二次出现 1.27k，之前多次 1.16-1.19k，说明该数值与 GPU 功率状态相关，取 1.16-1.27k 区间）。
+
+**下一步**：先在 host 侧对比 CH=16/32 第 1、2、3 层的 `state_out` 是否有限（`isfinite` 计数），确定 nan 是"写进去的"还是"读出来的"；再据结果查 `NPW/MPW` 在 DV=32 下的 value tile 覆盖。
