@@ -390,6 +390,11 @@ void launch(const Arguments& args, const QkChunk* qk, const ControlChunk* contro
 } // namespace
 
 int value_tile(int value_heads, int multiprocessor_count) {
+    // Ledger 179 (A/B arm): at DV=16 this kernel launches value_heads * (kStateDim/16) CTAs, which
+    // on a 128-SM card is one CTA per SM for a 16-head layer - 128 threads of a 2048-thread SM, and
+    // the recurrence is a chain of `chunks` serial steps inside each of them. The narrowest stripe
+    // doubles the CTA count and puts two chains per SM. Default off until the A/B says otherwise.
+    if (std::getenv("NINFER_GDN_TILE8") != nullptr) { return 8; }
     // Small grids need the narrowest stripe. Otherwise use fixed relative tile costs
     // to weight the SM-wave count. These are launch-heuristic weights, not measured latency.
     // Wider stripes reduce replicated packet reads but retain more state per CTA.

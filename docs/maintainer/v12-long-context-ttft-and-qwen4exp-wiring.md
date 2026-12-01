@@ -8905,3 +8905,44 @@ P1-C 环修复完成，可作为默认候选（P2 块计划表仍开关隔离）
 3. 3500 的剩余空间只在 **attention（QSA 24-25 ms x 12 层 + GDN 7-11 ms x 36 层）与 GEMM（7 ms）的绝对时间**上。
 
 **当前状态**：探针以 `NINFER_LAYER_PROBE` 保留（opt-in，默认零开销并带注释）；24 id 逐位 pristine；4K 1.18k tok/s。
+
+### 2026-12-01 179. QSA 已是 GQA-aware（台账 161 的"待做"是误判）；GDN occupancy A/B 无收益；剩余结构点是 kChunkSize=16 的串行链
+
+**1. QSA 的 GQA 复用已经实现，不是待做项**
+
+代码证据：
+
+- `sparse_gqa_arguments.cuh:27-31`：结构体注释写明 `// Head geometry is (24,2) or (12,1): twelve query heads share one KV head.`，`heads_per_kv() = query_heads / kv_heads`（=12）；
+- `sparse_gqa_launch.cu:13`：`grid = dim3(queries * a.kv_heads, ...)`，`kv_heads` 取 `cache.num_kv_heads`（1 或 2）——**一个 block 服务一个 KV head**；
+- `sparse_gqa_prefill.cuh:107-119`：输出写 `head * rpk + h`，`h = gid + j*8` 覆盖 0..15，即 **16 个 head 打在 mma 的 M 维上**；
+- KV tile `s.kv` 在该 block 内只 staging 一次，QK/PV 的 K/V 操作数由 16 个 head 共用。
+
+所以"337 MB -> 28 MB"在结构上已经完成；台账 161 把它列为待做是错的。QSA 其余方向（N=64、按页排序、indexer waves 4->8）台账 166/167/171 已分别给出负结果/噪声。
+
+**2. GDN occupancy A/B：无收益**
+
+- 现状：`value_tile` 为 16-head 层选 DV=16，`grid = value_heads*(kStateDim/DV)` = 128 CTAs，128 SM 上每 SM 1 个 CTA（128 线程 / 2048 = 6%）；
+- 加了 `NINFER_GDN_TILE8` 走 DV=8（256 CTAs，每 SM 2 个），交错三次 A/B：
+
+| pair | DV16 | DV8 |
+|---|---|---|
+| 1 | 1.19k | 1.19k |
+| 2 | 1.19k | 1.19k |
+| 3 | 1.18k | 1.20k |
+
+均值 1187 vs 1193（+0.5%，噪声内）。**occupancy 不是瓶颈**，因为每个 CTA 内部是 `chunks` 步的严格串行递推，增加并发 CTA 不缩短这条链。开关保留（默认关）作 A/B 工具。
+
+**3. GDN 真正的结构点是 `kChunkSize = 16`**
+
+`launch.h:15` `kChunkSize = 16`，4050 token -> **254 步串行链**（`for chunk in 0..chunks`）。`static_assert(kChunkSize == 16)` 且 `square_index` 的 XOR swizzle、`ControlChunk` 的 size 断言、双缓冲 smem 都按 16 写死。改成 32 需重写 swizzle 与 workspace 布局、smem 从约 25KB 涨到约 50KB（仍可行），属于结构性大工程，不是单行改动。
+
+**4. 本轮实测的层墙构成（4K，`NINFER_STAGE_TIMING`）**
+
+```
+[layer] 47.07 / 38.79 / 43.70 / 40.97 / 43.47 / 41.99 ms/layer (mixer 0.4 + ffn 38-44)
+[mixer] attn=0.36ms  // 主机提交跨度；GPU 执行被 ffn 的 route 桶吸收（台账 157）
+```
+
+层墙几乎全在 ffn 的依赖链上，链头是 attention 的 GPU 时间（QSA 24ms x 12 + GDN 9ms x 36，平均约 12.75 ms/层）。
+
+**当前状态**：4K **1.18-1.20k tok/s**；24 id 逐位 pristine；GDN 开关默认关，行为不变。
