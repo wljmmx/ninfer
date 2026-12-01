@@ -8421,3 +8421,11 @@ v2（设备侧 ready 位图 + 段内发布 + hook 发段 GEMM）实测：mirror 
 **已回退**：ffn/expert_stream 环接线 checkout（工作树只剩 ggml 的 ready 参数与 item 内核，编译干净，24 id 复测逐位）。item 内核的 `ready` 参数已就位（nullptr=全就绪，单次形态不受影响）。
 
 **下一轮施工单（零发现成本）**：① expert_cache 的表发布改为「段末在计算流上 record event」；② expert_stream 段循环 wait 后在计算流上 wait 该 event 再发 GEMM（跨流 fence）；③ 位图/段掩码沿用 v2（已验证不崩的部分：mirror 初始化、位图发布、hook 触发本身都安全）。若 expert_cache 的发布点不在 expert_stream 可达处，则退一步：段内只发**不需要表**的段（gate/up 用 host 侧已知表？）或先做 P3 传输提速。
+
+### 2026-12-01 145. P1-C 环通过：reduce 路径修正后 24 id 逐位、4K 过 1000 tok/s
+
+**用户的两处纠正都对**：① 55-token prefill 也走环是既有的 `kGroupedFirstTokens=47` 门（blocked 内核在低宽度也启用），环骑在它上面；② 我的方案确实改错了 reduce——原计划「层末沿用 654-681」，我却新写了一个重新 carve 表的层末入口（`defer=true`），它就是垃圾输出的根源。
+
+**修正**：环的发车用 `defer=false`——每段调用自带现有层末 reduce（内核与 contrib 一字不动）；删除 `launch_routed_swiglu_reduce`。其余三件修复保留：表每层只分组一次并冻结（`tables_grouped`）、ready 镜像全零初始化（ placement 掩码是上一层的）、lambda 捕获提升到函数作用域（v1/v2 崩溃真因）。
+
+**实测**：24 id 两臂逐位一致；4K prefill **1004.5 / 1056 / 1066 tok/s**（基线 858.9/868.4/876.2，三次交错稳定，+18~24%）；workspace 峰值 1.07 GiB 不变。P1-C 验收（≥1000 tok/s、ids 逐位）达成。剩余正式门禁：default PPL 逐位（环复用同一内核族，风险低）。
