@@ -9110,3 +9110,19 @@ Strata 注释原文："T tokens become **T/64 chunk steps**, each step a batch o
 184 记录 CH=16 三次 1.27k；本轮在同一构建、同一参数下复测为 **1.17k**，24 id 仍逐位。**1.27k 是波动，不是重构收益**，以 1.17–1.19k 为准。
 
 **当前状态**：`choose_chunk` 只接受 16；24 id 逐位、4K 1.17k；`NINFER_GDN_DUMP` 探针保留（opt-in，默认零开销）。
+
+### 2026-12-01 186. kernel 内探针尝试失败（插入位置撞到循环外），已回退；CH=32 的下一步定死为两处二分
+
+**尝试**：在 `prepare_kernel` 的第一个 `__syncthreads()` 之后加 `tid==0 && blockIdx.x==0` 的 `printf`，打印 `sm.qk.k[0..1]` 与 `sm.qk.q[0..1]`，用来区分"K 读错"还是"K 的 smem 被覆盖"。
+
+**失败**：`edit` 的锚点 `}\n    __syncthreads();` 在文件里出现多次，实际插入到了循环/if 之外，编译报 `模板声明不允许在此处`（prepare.cu:154）。**已 `git checkout` 回退 prepare.cu，CH=32 开关仍为只 16。**
+
+**回退后状态**：24 id 逐位、4K 1.16k、工作树干净。
+
+**下一步（精确到两处，不再发散）**：
+
+1. **用唯一的锚点插入**：`sm.control.suffix[tid] = exp2_approx((last - g) * kLog2E);\n    }\n    __syncthreads();`（这段在文件里只出现一次，紧跟 prefix/beta 的 scan 之后），`printf` 放在它后面；注意 CUDA kernel 里要用 `::printf` 且函数需 `#include <cstdio>`（或直接依赖 nvc++ 的内建）。
+2. **判决表**：
+   - `k0` 与 `q0` 相同且都等于 CH=16 的值 ⇒ smem 写入正确，问题在**下游 recurrence 的读取**（转置加载的 `row_base` 加错维）；
+   - `k0` 与 `q0` 不同 ⇒ K 的 smem 写入被覆盖，检查 `PrepareShared<32>` 的字段顺序与 `ControlChunk<32>` 的 `alignas(256)` 是否把 `control` 推到了 `qk` 上；
+   - `k0` 与 `q0` 相同但与 CH=16 不同 ⇒ 输入读取（`local.k + qo + col`）在 `row >= 16` 时取错 token，检查 `qo` 里 `start + row` 的 `row` 是否被第二轮的 `row += 16` 覆盖成共享的一份。
