@@ -8631,3 +8631,13 @@ P1-C 环修复完成，可作为默认候选（P2 块计划表仍开关隔离）
 - 层墙构成：GPU ~11 ms/层（QSA 5.5 + GDN 5.25）+ 排空 9–15 ms/层 + 上传腿 15–20 ms（部分隐藏）+ 其他开销 ~40 ms/层；
 - **3500 需要三件同时成立**：① GDN 排空消掉（设备侧覆盖/issuer 领先，省 9–15 ms/层）；② QSA 访存优化（稀疏块排序/L2 复用，省 ~3 ms/层）；③ 上传腿完全隐藏（issuer 领先，省 15–20 ms/层）——三件合计 ~27–38 ms/层，是 3500 的必要条件；
 - **单靠内核优化不够**：QSA/GDN 内核已是 Strata 同形，sparse_gqa 的 15 ms 是架构性访存瓶颈；3500 需要 issuer 领先（跨层重叠）这件大重构。
+
+### 2026-12-01 162. issuer-ahead 落地 + Strata QSA 性能核实
+
+**Strata QSA 实测（源码 docs/bench-results）**：P40(sm_61) 148–155 ms/层（7039 tok）、P4 150–151 ms、6900XT 158–159 ms。我们的 4090：22–26 ms/层（4050 tok）= **per-query 快 4×**（4090 vs P40 架构差），在 ~2× 带宽下限（稀疏访问 L2 miss）——**不是调参差距，是架构成本**。
+
+**issuer-ahead**：per-layer prefetch 用当前 ids 预取下一 bank（`submit_fill` 异步），DMA 与下一层 attention 并行；`ensure()` 的 `prepare` 只补 delta（cache 去重）。always-on（无开关）。
+
+**门禁**：4K **1100/1130/1130 tok/s**（基线 1050–1090，+5%）；24 id 三臂 pristine；PPL 两臂 507.7712 逐位（prefetch 改变专家放置路径，两臂一致即正确）。
+
+**到 3500 的账**：issuer-ahead +5%（上传腿部分隐藏）；剩余大头 = GDN 排空 9–15 ms/层 + QSA 访存 15 ms/层（12 层）+ 其他开销。3500 需 issuer-ahead + 设备侧覆盖 + QSA 访存优化三件同时成立。
