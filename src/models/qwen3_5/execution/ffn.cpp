@@ -402,6 +402,17 @@ struct RouteIdsPipeline {
         ++layer;
         return true;
     }
+
+    // P1 route-sync (ledger 153): consume the slot an issue armed THIS layer, without rotating -
+    // the intra-layer form issues at ffn entry (after the router, before the upload leg) so the
+    // D2H overlaps the upload leg instead of waiting for the previous layer's DMA.
+    bool consume_now(std::int32_t* destination, std::size_t count) {
+        if (pending < 0) { return false; }
+        CUDA_CHECK(cudaEventSynchronize(landed[pending]));
+        std::memcpy(destination, slot[pending]->data(), count * sizeof(std::int32_t));
+        pending = -1;
+        return true;
+    }
 };
 
 RouteIdsPipeline& route_ids_pipeline() {
@@ -1909,11 +1920,31 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             // The vote is the previous layers' own measurement, not a constant: a pool that had to
             // hand most of a layer's routes over will do it again, and then the single-shot form is a
             // round trip cheaper because phase two is certain. NINFER_FETCH_IDS=0 forces that form.
-            ninfer::detail::SpanClock clk_ids("route_ids");
-            auto fetch = ids_first
-                             ? fetch_ids_pipelined(routes, stream, ids_pipeline ? ids_issued_ms : -1.0)
-                             : fetch_host_routed(hidden, routes, residual, stream,
-                                                 pack_read_back ? pack_span.data : nullptr);
+    ninfer::detail::SpanClock clk_ids("route_ids");
+    // P1 route-sync (ledger 153): the issue above was armed at the PREVIOUS ffn's end, so its
+    // event covered the previous layer's upload DMA and the consume paid it (22-31 ms/layer).
+    // Now the issue is armed HERE - after the router, before the upload leg - and the consume
+    // waits only the D2H, which overlaps the upload leg.
+    HostRoutedFetch fetch;
+    const bool use_pipeline = ids_first && ids_pipeline && ids_issued_ms >= 0.0;
+    if (use_pipeline) {
+        fetch.ids_only = true;
+        fetch.ids.resize(static_cast<std::size_t>(top_k) * columns);
+        const auto consume_begin = std::chrono::steady_clock::now();
+        if (route_ids_pipeline().consume_now(fetch.ids.data(), fetch.ids.size())) {
+            fetch.ids_ms = ids_issued_ms;
+            fetch.wait_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - consume_begin)
+                                .count();
+        } else {
+            fetch = fetch_ids_only(routes, stream);
+        }
+    } else if (ids_first) {
+        fetch = fetch_ids_only(routes, stream);
+    } else {
+        fetch = fetch_host_routed(hidden, routes, residual, stream,
+                                 pack_read_back ? pack_span.data : nullptr);
+    }
             ffn_t_fetch = std::chrono::steady_clock::now();
             // ledger 105: the read-back's own two halves, taken inside the fetch. `wait` is this
             // layer's synchronise and the whole of the 485-1665 ms at chunk 4096 unless the numbers

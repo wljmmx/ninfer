@@ -158,6 +158,12 @@ public:
     std::int32_t* ring_bitmap_dev_ = nullptr;
     std::vector<std::int32_t> ring_bitmap_;
 
+    // P1 route-sync (ledger 153): the upload leg's device copies ride their own stream, off the
+    // compute stream, so the ids read-back's event (recorded after the router on the compute
+    // stream) no longer covers the previous layer's DMA and the D2H overlaps it. The cache's
+    // turn events order the compute stream after the copies (expert_cache.cpp:3396-3408).
+    cudaStream_t upload_stream_ = nullptr;
+
     // port (sm_89): O1's device verdict word (see ops::route_coverage). Mapped host memory written by
     // the coverage kernel on the stream, so the host reads a layer's answer at its next synchronise
     // without a read-back of the ids. Allocated on first use and only when a caller asks for it.
@@ -1029,7 +1035,9 @@ private:
         std::uint64_t failed        = 0; // a buffer, a launch or a copy failed
     };
     std::array<PrefetchFill, 3> fill_;
-    [[nodiscard]] bool ensure_fill(std::size_t index);
+    [[nodiscard]]     bool ensure_fill(std::size_t index);
+    // P1 route-sync: the upload leg's own stream (lazily created).
+    cudaStream_t upload_stream();
     // The keys an applied placement still owes bytes for, merged into the layer's upload list.
     std::vector<ExpertCacheKey> fill_upload_keys_;
     // Scratch for one adoption: the pairs read back from the Device, and the keys the pool took.

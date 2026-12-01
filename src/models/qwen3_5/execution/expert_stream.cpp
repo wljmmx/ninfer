@@ -1987,6 +1987,13 @@ void ExpertStream::stage_predicted(cudaStream_t stream) {
 // goes, and if the host supplied it the "which region slot" decision would be back on the host - the
 // pair list would then be the host's own answer written down twice. `fill_[i].cursor` is advanced by
 // the selector kernel (atomicAdd), so the host learns the positions only by reading the result.
+cudaStream_t ExpertStream::upload_stream() {
+    if (upload_stream_ == nullptr) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&upload_stream_, cudaStreamNonBlocking));
+    }
+    return upload_stream_;
+}
+
 bool ExpertStream::ensure_fill(std::size_t index) {
     if (cache_ == nullptr || index >= fill_.size()) { return false; }
     const auto regions = cache_->prefetch_slots_per_bank();
@@ -4933,7 +4940,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         if (front_gate && !host_wait_arm && no_host_targets && cache_ != nullptr &&
             !required_.empty()) {
             const auto seg_prepare  = std::chrono::steady_clock::now();
-            cache_->prepare(required_, stream);
+            cache_->prepare(required_, upload_stream());
             const auto seg_prepared = std::chrono::steady_clock::now();
             try {
                 cache_->wait_for_progress(stream);
@@ -4956,7 +4963,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                 if (end == at) { continue; }
                 const auto seg_prepare = std::chrono::steady_clock::now();
                 cache_->prepare(std::span<const ExpertCacheKey>(required_.data() + at, end - at),
-                                stream);
+                                upload_stream());
                 const auto seg_prepared = std::chrono::steady_clock::now();
                 try {
                     cache_->wait_for_progress(stream);
@@ -4996,7 +5003,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     }
     probe.mark(10);
     const auto upload_begin = std::chrono::steady_clock::now();
-    if (!(async_fill && front_gate && !required_.empty())) { cache_->prepare(required_, stream); }
+    if (!(async_fill && front_gate && !required_.empty())) { cache_->prepare(required_, upload_stream()); }
     const auto upload_prepared = std::chrono::steady_clock::now();
     // port (sm_89): the wait below is measured, not assumed. It is 0.21-0.54 ms a layer here, and
     // `[split] upload ... uploaded=N` says it is NOT proportional to the bytes this layer stages:
