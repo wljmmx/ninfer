@@ -9188,3 +9188,22 @@ CH=32 时 `RecurrenceShared<32,16>` 约 63 KB，而 DV<32 的 launch_bounds 要�
 - dump 的 `__bfloat162float` 修正（台账 188）。
 
 **当前状态**：`choose_chunk` 只接受 16；24 id 逐位、4K 1.17k；探针全部移除，工作树干净。
+
+### 2026-12-01 190. CH=32 的 GDN 本身已验证正常（epilogue 写入非零、量级同 CH=16），全 0 出在 GDN 之后
+
+**探针链（同一对二进制，gate24）**：
+
+| 阶段 | CH=16 | CH=32 | 判定 |
+|---|---|---|---|
+| prepare 出口（solve/mqk/prefix/q/k） | 基准 | **逐位相同** | prepare 正确（台账 188） |
+| epilogue 累加器 `acc` | -0.000448 / 0.000891 | -0.000008 / 0.013149 | 非零，链路在算 |
+| 写出条件 | t0=0, tokens=55, scale=0.088, live=1 | **同** | 条件成立 |
+| 写回 `out[o0]` | -0.000009 / -0.000004 / -0.000104 | **-0.000042 / -0.000027 / 0.000001** | **量级相同** |
+
+**结论**：CH=32 的 GDN **本身是正常的** —— 准备阶段逐位一致、累加非零、写出条件成立、落盘值量级与 CH=16 相同（值不同是 chunk 划分改变浮点累加顺序，预期之内）。而最终 24 id 仍是全 0，所以问题**不在 GDN 的 chunked 路径**，而在它**之后**（attention / 后续层 / state_out 的消费方）。
+
+**本轮之前的三个真 bug 仍保留**（台账 189）：`launch_recurrence` 的宽度分发、`launch_bounds` 的 CH 约束、CH=32 的 DV≤32 限制。加上 `delta_out`（188）、`vector_index` 掩码（184）、dump 的 bf16 转换修正（188），这些对 CH=16 全部无影响。
+
+**下一步**：从 GDN 之后查起 —— 先确认 `state_out` 在 CH=32 下是否被正确写回（`local.state_out[state_base + value*kStateDim + key]` 与 CH 无关，理论上安全），再查紧邻的 attention 层读到的是不是全零。最省事的判定：把 GDN 之后第一层的 mixer 输出打一个值，两臂对比。
+
+**当前状态**：`choose_chunk` 只接受 16；24 id 逐位、4K 1.16k；所有 printf 已移除，工作树干净。
