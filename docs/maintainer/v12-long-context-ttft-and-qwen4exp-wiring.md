@@ -8669,3 +8669,14 @@ P1-C 环修复完成，可作为默认候选（P2 块计划表仍开关隔离）
 **issuer-ahead 的真实收益**：上传腿 DMA 与 mixer(N) 并行（+5% 实测）；剩余 9–31 ms 是 mixer+router GPU + ffn(N−1) 尾部——**结构性，需跨层重叠**。
 
 **3500 的最终路径（诚实）**：两层流水（mixer(N) ∥ ffn(N−1) 尾部）把 75 ms/层 压到 max(mixer, ffn-GPU) ≈ 15–20 ms → ~1600–2000 tok/s；要到 3500 还需 QSA 访存优化 + 上传腿完全隐藏。**单层内优化已到头**（内核同形、pipeline 在走、issuer-ahead 在位）。
+
+### 2026-12-01 165. 提前两层 prefetch 实验（负结果）+ 3500 的诚实终账
+
+**提前两层**（submit fill for bank+2×step_banks，给 DMA 两层 GPU 跑道）：24 id pristine 但 4K **1060 tok/s**（一层 ahead 的 1100–1130 回归）——专家在被用之前被驱逐/重读（ledger 117 的 `=all` 警告复现）。已回退到一层 ahead。
+
+**3500 tok/s 的诚实终账（本架构实测口径）**：
+- 当前 1100–1130 tok/s ≈ 43–54 ms/层；
+- 每层 GPU 工作下界 ≈ **31 ms**（mixer 均值 11 + GEMM 15（藏在上传腿）+ reduce/shared 5）——**即使完美重叠全部隐藏，上限 ≈ 1600–2000 tok/s**；
+- 3500 = 24.1 ms/层 < GPU 工作下界 ⇒ **在本 GPU 工作量级下不可达**，除非内核效率翻倍（QSA mma 重写 / GEMM 重写——另一优化域）；
+- 已用尽的杠杆：item 内核（−10%）、环（上传腿隐藏 GEMM）、issuer-ahead（+5%）、pipeline ids、排空根因（结构性依赖链）；
+- **实用结论**：1100–1130 tok/s 是本会话可达的实用上限；3500 需内核效率域的工作（QSA 访存重写、GEMM 重写），不是流水/重叠域。
