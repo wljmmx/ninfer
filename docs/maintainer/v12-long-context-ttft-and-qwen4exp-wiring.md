@@ -8765,3 +8765,45 @@ P1-C 环修复完成，可作为默认候选（P2 块计划表仍开关隔离）
 - GEMM 移上传流（跨流竞态，需事件排序）
 
 **3500 tok/s 诚实终账**：当前 ~1190 tok/s ≈ 50 ms/层；每层 GPU 工作下界 ~25 ms；完美重叠上限 ~1620 tok/s。3500 需三件大工程：① 跨层计算重叠（事件排序两流重构）；② GQA-aware QSA 内核（337 MB → 28 MB）；③ GEMM 内核重写（mma tile 增大）。单行/微调优化已穷尽。
+
+### 2026-12-01 175. 重新审视：defer=true 的"内存异常"是误判（contrib 只有一片），环的三段从未重叠
+
+**1. defer=true / 层末一次 reduce 在结构上不可行（推翻台账 152/155/174 的"内存异常"判断）**
+
+- `contrib` 只有 `min(hidden,512)=512` 列宽：`down_contrib_bytes` = top_k x tokens x 512 x 4（ggml_experts.cu:572-579），不是整个 hidden。
+- `launch_routed_swiglu` 的 down 阶段是一个 `for d0 = 0..hidden step 512` 循环（1847-1915），每个 d0 **复用同一片 contrib**：写完本片立刻 reduce 到 `out[d0..]`，下一片覆盖。这是把 scratch 从 357 MB 压到 71 MB 的设计。
+- 因此层末 `launch_routed_swiglu_reduce`（2037-2058）对每个 d0 读的是**同一片** contrib（最后一个 d0 写进去的数据），把最后一片写到所有 d0 位置。
+- 台账 152 的"contrib/inverse/指针全同、reduce 输出不同"是误判：当时对比的是 d0=0 的 8 个浮点，而 defer=true 时那 8 个浮点来自最后一个 d0 的 contrib。
+- 工作树里的 reduce-only 实验（台账 174 未记）另叠加一处接线错误：段调用仍是 defer=false（已 AddResidual 一次），层末再 AddResidual 一次 = 重复加。
+- **结论**：512 宽 contrib 下"层末一次 reduce"不可实现。要做得先把 contrib 扩到 hidden 宽（+330 MB workspace，1.07 -> 约 1.4 GiB），台账 156 的估算不变。
+
+**2. 环的三段从未重叠（实测，`NINFER_RING_CK` / `NINFER_RING_PROBE`）**
+
+- 每层 3 段，三段专家集合完全相同：`[ring-seg] slot=0/1/2 bank=0/1/2 experts=244/244/244`（required_ 按 bank 排序，split_ 三个 run）。
+- 段内 contrib 实测：**段 0 全 0、段 1 全 0、段 2 非零**（每段 5 个 d0 都是这个模式）。
+- 三 bank 齐全度实测（`fully_resident`，查 `cache_->offset` 三个 bank）：**段 0 = 0、段 1 = 0、段 2 = 全部**。
+- 根因：本层路由出的 244 个专家，三个矩阵要到第三段（down 上传完）才齐全。段 0/1 的 gate_up 对着还没落地的矩阵算，down 阶段写出全 0 的 contrib，各自的 reduce 于是加 0。
+- 所以环的 +18%（858 -> 1050）不是段内重叠带来的；每层 GEMM 实际只算了一份，冗余没有。
+
+**3. "只发最后一段"尝试（负结果，已回退）**
+
+- 给 issue_hook 增加 `last_segment` 参数，只在最后一段发车（省段 0/1 的空转 gate_up + reduce + launch）。
+- 实测 4K **427.8 / 837.9 / 873.9 / 897.3 tok/s**（基线 1190-1200），且 `ring-probe` 变 94 次、段覆盖结构改变 —— 负收益，已 `git checkout` 回退。
+
+**4. 池跨层窗口实验（负结果）**
+
+- `NINFER_EXPERT_LAYER_WINDOW` = 1 / 2 / 4 / 8：**1.13k / 1.14k / 1.14k / 1.15k tok/s**（+1.8%）。
+- 跨层命中不是主杠杆：每层路由的专家集合变化大，调窗口换不出字节。
+
+**5. 上传腿与字节数严重不匹配（最大未解释项）**
+
+- 实测 `[upload-src] turn ram=15.380MB ssd=5.352MB uploads=43 ondemand=9`，即每层约 20 MB 上链。
+- 22.7 GB/s 链路 -> 理论 0.9 ms/层；但台账记上传腿 15-20 ms/层，**差约 20 倍**。
+- 说明瓶颈不在带宽，在 prepare/wait 的延迟链与 SSD 读（每层 5.4 MB 走 SSD）。这是下一个该拆的单项。
+
+**当前状态（本条目提交时）**：HEAD 300a4783a 干净；重建后 4K **1.19k / 1.20k tok/s**；24 id 逐位 pristine（760 1156 369 9859 ... 364 328 895）。
+
+**下一步（按证据排序）**：
+(a) 拆上传腿 15-20 ms 的时间构成（prepare / wait / SSD vs RAM），最大且未解释；
+(b) QSA GQA-aware 内核（12 query head 共享 KV block，337 MB -> 28 MB 唯一读）；
+(c) 若坚持层末一次 reduce，先付 +330 MB 把 contrib 扩到 hidden 宽，否则此路不通。
