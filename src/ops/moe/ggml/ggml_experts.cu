@@ -1723,7 +1723,7 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
         const std::size_t up_smem = up_mma_smem_bytes();
         if (expert_item && up_items > 0) {
             // P1-A′: one launch claiming (job, i-block) items; see the kernel's note.
-            const dim3 ugrid(std::min(up_items, 1024), 1, 1);
+            const dim3 ugrid(std::min(up_items, 4096), 1, 1);
             kernel_census_note("ggml::routed_swiglu_gate_up_item", tokens, up_items);
 #define NINFER_LAUNCH_UP_MMA(T, K, G)                                                             \
     K<T><<<G, kUpMmaThreads, up_smem, stream>>>(x_codes, x_scales, hidden, intermediate,       \
@@ -1854,7 +1854,7 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
                 4 * std::size_t(kDownMmaRows + kDownMmaRoutes) * sizeof(float);
             if (expert_item && down_items > 0) {
                 // P1-A′: one launch per d-slice claiming (job, d-block) items.
-                const dim3 dgrid(std::min(down_items, 1024), 1, 1);
+                const dim3 dgrid(std::min(down_items, 4096), 1, 1);
                 kernel_census_note("ggml::routed_swiglu_down_item", tokens, down_items);
 #define NINFER_LAUNCH_DOWN_MMA(T, K, G)                                                             \
     K<T><<<G, kDownMmaThreads, mma_smem, stream>>>(h_codes, h_scales, hidden, intermediate,     \
