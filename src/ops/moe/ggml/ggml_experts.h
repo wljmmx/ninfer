@@ -78,13 +78,20 @@ moe_cuda::groupwise_int::GroupedStorage carve_grouped_tables(void* base, int top
                                                              int tokens);
 
 // The streaming form: same contract as launch_routed_swiglu, but the buffers come from `ws`
-// (the caller owns their lifetime across the segment calls). The epilogue is NOT deferred -
-// each segment call runs the existing layer-end reduce, which is what the plan's
-// "contrib 与 reduce 完全不动" requires.
+// (the caller owns their lifetime across the segment calls) and `defer_reduce` leaves the epilogue
+// to launch_routed_swiglu_reduce, which runs ONCE after every segment has been issued - reusing the
+// frozen tables. A per-segment reduce would sum the other segments' not-yet-written contributions.
 void launch_routed_swiglu_stream(const Tensor& x, const ExpertBanks& banks, int hidden,
                                  int intermediate, int experts, int top_k, const ExpertSubset& subset,
                                  MoeEpilogue mode, const Tensor& ids, const Tensor& coefficients,
                                  const SharedExpert* shared, Tensor& out, MemoryArena& workspace,
+                                 cudaStream_t stream, MoeStreamWorkspace& ws, bool defer_reduce);
+
+// The streaming form's epilogue - the slot-ordered reduce over the accumulated contributions,
+// run once at layer end. Reuses the tables carved by the segment calls (frozen per layer).
+void launch_routed_swiglu_reduce(int hidden, int experts, int tokens, int top_k,
+                                 const ExpertSubset& subset, MoeEpilogue mode,
+                                 const Tensor& coefficients, Tensor& out, MemoryArena& workspace,
                                  cudaStream_t stream, MoeStreamWorkspace& ws);
 
 // A bank description from the device view the caller already holds. `k` is the reduction width of

@@ -1937,7 +1937,6 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             int ring_issued = 0;
             std::int32_t* seg_mask_dev = nullptr;
             std::vector<std::int32_t> seg_mask;
-            ops::detail::ggml::ExpertBanks ring_banks{};
             if (expert_ring) {
                 const std::size_t ring_bytes = ops::detail::ggml::moe_stream_workspace_bytes(
                     top_k, routed.ffn.intermediate, routed.ffn.hidden, routed.experts, columns);
@@ -1971,13 +1970,6 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                     seg_mask_dev = reinterpret_cast<std::int32_t*>(
                         workspace.alloc_bytes(sizeof(std::int32_t) * routed.experts, 4).data);
                     seg_mask.assign(static_cast<std::size_t>(routed.experts), 0);
-                    ring_banks = ops::detail::ggml::ExpertBanks{
-                        ops::detail::ggml::bank_from(experts.gate, routed.ffn.hidden,
-                                                     routed.ffn.gate_up_type),
-                        ops::detail::ggml::bank_from(experts.up, routed.ffn.hidden,
-                                                     routed.ffn.gate_up_type),
-                        ops::detail::ggml::bank_from(experts.bank.down, routed.ffn.intermediate,
-                                                     routed.ffn.down_type)};
                     moe.stream->set_issue_hook(
                         [&](std::span<const std::int32_t> segment) {
                             std::fill(seg_mask.begin(), seg_mask.end(), 0);
@@ -1993,11 +1985,25 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                                 ops::ExpertSubsetKind::MaskOnes,
                                 Tensor(seg_mask_dev, execution.device(), DType::I32,
                                        {static_cast<std::int32_t>(routed.experts)})};
+                            // P1-C fix: rebuild the banks from the CURRENT views on every firing -
+                            // the install moves experts between slots mid-ensure and the offsets
+                            // table is refreshed by rebase_split, so banks built before ensure()
+                            // would name the previous layer's slots.
+                            const ops::detail::ggml::ExpertBanks cur_banks{
+                                ops::detail::ggml::bank_from(moe.stream->experts().gate,
+                                                             routed.ffn.hidden,
+                                                             routed.ffn.gate_up_type),
+                                ops::detail::ggml::bank_from(moe.stream->experts().up,
+                                                             routed.ffn.hidden,
+                                                             routed.ffn.gate_up_type),
+                                ops::detail::ggml::bank_from(moe.stream->experts().bank.down,
+                                                             routed.ffn.intermediate,
+                                                             routed.ffn.down_type)};
                             ops::detail::ggml::launch_routed_swiglu_stream(
-                                hidden, ring_banks, routed.ffn.hidden, routed.ffn.intermediate,
+                                hidden, cur_banks, routed.ffn.hidden, routed.ffn.intermediate,
                                 routed.experts, top_k, ring_subset, ops::MoeEpilogue::AddResidual,
                                 routes.ids, routes.coefficients, nullptr, residual, arena, stream,
-                                *ring_ws);
+                                *ring_ws, true);
                             ++ring_issued;
                         });
                 }
@@ -2083,9 +2089,14 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                     (void)cudaEventCreate(&probe_end);
                 }
                 if (probe_layer0) { (void)cudaEventRecord(probe_begin, stream); }
-                if (ring_issued == 0) {
-                    // P1-C: the ring's segments already ran the resident experts (with their own
-                    // reduce) into the residual; the one-shot call would redo them.
+                if (ring_issued > 0 && ring_ws != nullptr) {
+                    // P1-C: the ring's segments ran the resident experts; the epilogue is the one
+                    // layer-end reduce over the accumulated contributions (frozen tables).
+                    ops::detail::ggml::launch_routed_swiglu_reduce(
+                        routed.ffn.hidden, routed.experts, columns, top_k, {},
+                        ops::MoeEpilogue::AddResidual, routes.coefficients, residual, arena, stream,
+                        *ring_ws);
+                } else {
                     ops::routed_swiglu(hidden, routed, experts, routes, {},
                                        ops::MoeEpilogue::AddResidual, residual, arena, execution);
                 }
@@ -2149,6 +2160,14 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                                       ops::ExpertSubset{ops::ExpertSubsetKind::MaskZeros, host_mask},
                                       mixed_f32, residual, execution, host_term_device);
                 ffn_t_gemm = std::chrono::steady_clock::now();
+                if (ring_issued > 0 && ring_ws != nullptr) {
+                    // P1-C: the ring's segments wrote the addressable experts' contributions;
+                    // the epilogue is the one layer-end reduce (after the CPU half's merge).
+                    ops::detail::ggml::launch_routed_swiglu_reduce(
+                        routed.ffn.hidden, routed.experts, columns, top_k, {},
+                        ops::MoeEpilogue::AddResidual, routes.coefficients, residual, arena, stream,
+                        *ring_ws);
+                }
             }
             if (std::getenv("NINFER_SPLIT_TIMING") != nullptr) {
                 static std::uint64_t layers = 0, routes = 0, covered = 0;

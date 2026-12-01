@@ -1991,20 +1991,46 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
 
 // P1-C: the streaming form's entry - the same call as launch_routed_swiglu with the
 // buffers owned by the caller (`ws`, one allocation per layer shared by every segment call).
-// The epilogue is NOT deferred: each segment call runs the existing layer-end reduce
-// (the 654-681 path, untouched), which reads that segment's contributions. Deferring it
-// into a second entry re-carved the tables and produced garbage - the plan said reduce
-// stays exactly where it was.
+// With `defer_reduce` the epilogue is left to launch_routed_swiglu_reduce, which runs ONCE
+// after every segment: a per-segment reduce would sum the other segments' not-yet-written
+// contributions (measured: PPL 500.5 vs 511.6 with per-segment reduce).
 void launch_routed_swiglu_stream(const Tensor& x, const ExpertBanks& banks, int hidden,
                                  int intermediate, int experts, int top_k, const ExpertSubset& subset,
                                  MoeEpilogue mode, const Tensor& ids, const Tensor& coefficients,
                                  const SharedExpert* shared, Tensor& out, MemoryArena& workspace,
-                                 cudaStream_t stream, MoeStreamWorkspace& ws) {
+                                 cudaStream_t stream, MoeStreamWorkspace& ws,
+                                 bool defer_reduce) {
     if (ws.products == nullptr || ws.tables == nullptr || ws.contrib == nullptr) {
         throw std::invalid_argument("routed swiglu stream: a workspace buffer is missing");
     }
     launch_routed_swiglu(x, banks, hidden, intermediate, experts, top_k, subset, mode, ids,
-                         coefficients, shared, out, workspace, stream, &ws, false);
+                         coefficients, shared, out, workspace, stream, &ws, defer_reduce);
+}
+
+// P1-C: the streaming form's epilogue - the slot-ordered reduce over the accumulated
+// contributions, run once at layer end. Reuses the frozen tables (the same carve the segment
+// calls used), so the reduce kernel and the contribution layout are exactly the one-shot form's.
+void launch_routed_swiglu_reduce(int hidden, int experts, int tokens, int top_k,
+                                 const ExpertSubset& subset, MoeEpilogue mode,
+                                 const Tensor& coefficients, Tensor& out, MemoryArena& workspace,
+                                 cudaStream_t stream, MoeStreamWorkspace& ws) {
+    if (ws.products == nullptr || ws.tables == nullptr || ws.contrib == nullptr) {
+        throw std::invalid_argument("routed swiglu reduce: a workspace buffer is missing");
+    }
+    if (!row_block_applies(top_k, experts, tokens)) {
+        throw std::invalid_argument("routed swiglu reduce: not the grouped form");
+    }
+    auto groups = carve_grouped(ws.tables, top_k, experts, tokens);
+    const int slice = hidden < kDownContribColumns ? hidden : kDownContribColumns;
+    for (int d0 = 0; d0 < hidden; d0 += slice) {
+        const int dcols = std::min(slice, hidden - d0);
+        kernel_census_note("ggml::routed_swiglu_down_reduce", tokens, tokens);
+        routed_swiglu_down_reduce_kernel<<<tokens, dcols / 4, 0, stream>>>(
+            ws.contrib, hidden, d0, dcols, groups.inverse,
+            static_cast<const float*>(coefficients.data), top_k, mode, out.data,
+            out.dtype == DType::FP32 ? 1 : 0);
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 } // namespace ninfer::ops::detail::ggml
