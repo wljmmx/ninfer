@@ -8657,3 +8657,15 @@ P1-C 环修复完成，可作为默认候选（P2 块计划表仍开关隔离）
 - **设备侧分组是最大杠杆但也是最大工程**（Strata fused 路径：count+scan+place kernel 直接从设备 ids 生成 slot/src，host 不经手 ids）。
 
 **本会话净交付**：P1-B item 内核（−10% 层时）、P1-C 环（1050–1090）、issuer-ahead（+5% → 1100–1130）、P2 计划表（正确但暖 tier 无收益）、defer 调查（Strata 形状确认）、attention 分解（GDN+QSA 实测）——全部落账。
+
+### 2026-12-01 164. 排空根因修正：不是 D2H 机制，是顺序依赖链（结构性）
+
+**consume 探针实测**：event_wait = **9–31 ms**（高方差）、memcpy 0.01 ms。pipeline 在走（issue 0.02 ms 成功）。
+
+**根因**：`landed` 事件等 `router_done`（计算流上 router 后 record）→ 覆盖**计算流上 router 之前的一切** = 上层 ffn 尾部（ring reduce/epilogue/shared）+ 本层 mixer GPU（8–11 ms）+ router。**这是顺序依赖链**（ffn(N−1) → mixer(N) → router(N) → ffn(N)），不是 D2H 排空机制——D2H 本身 0.01 ms。
+
+**含义**：12–20 ms"排空"= mixer+router GPU + 上层 ffn 尾部（host 跑在 GPU 前面，事件等待覆盖 GPU 剩余工作）。**消掉它 = 跨层计算重叠**（mixer(N) 与 ffn(N−1) 的 epilogue/upload 并行）——两层流水大重构，数据依赖真实存在（mixer(N) 的输入 = ffn(N−1) 的输出）。
+
+**issuer-ahead 的真实收益**：上传腿 DMA 与 mixer(N) 并行（+5% 实测）；剩余 9–31 ms 是 mixer+router GPU + ffn(N−1) 尾部——**结构性，需跨层重叠**。
+
+**3500 的最终路径（诚实）**：两层流水（mixer(N) ∥ ffn(N−1) 尾部）把 75 ms/层 压到 max(mixer, ffn-GPU) ≈ 15–20 ms → ~1600–2000 tok/s；要到 3500 还需 QSA 访存优化 + 上传腿完全隐藏。**单层内优化已到头**（内核同形、pipeline 在走、issuer-ahead 在位）。
