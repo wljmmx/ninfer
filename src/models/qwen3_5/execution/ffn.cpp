@@ -2003,7 +2003,7 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                                 hidden, cur_banks, routed.ffn.hidden, routed.ffn.intermediate,
                                 routed.experts, top_k, ring_subset, ops::MoeEpilogue::AddResidual,
                                 routes.ids, routes.coefficients, nullptr, residual, arena, stream,
-                                *ring_ws, true);
+                                *ring_ws, false);
                             ++ring_issued;
                         });
                 }
@@ -2090,12 +2090,8 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                 }
                 if (probe_layer0) { (void)cudaEventRecord(probe_begin, stream); }
                 if (ring_issued > 0 && ring_ws != nullptr) {
-                    // P1-C: the ring's segments ran the resident experts; the epilogue is the one
-                    // layer-end reduce over the accumulated contributions (frozen tables).
-                    ops::detail::ggml::launch_routed_swiglu_reduce(
-                        routed.ffn.hidden, routed.experts, columns, top_k, {},
-                        ops::MoeEpilogue::AddResidual, routes.coefficients, residual, arena, stream,
-                        *ring_ws);
+                    // P1-C: defer=false - each segment call already ran its own reduce into
+                    // the residual; nothing left to do here.
                 } else {
                     ops::routed_swiglu(hidden, routed, experts, routes, {},
                                        ops::MoeEpilogue::AddResidual, residual, arena, execution);
@@ -2160,14 +2156,6 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                                       ops::ExpertSubset{ops::ExpertSubsetKind::MaskZeros, host_mask},
                                       mixed_f32, residual, execution, host_term_device);
                 ffn_t_gemm = std::chrono::steady_clock::now();
-                if (ring_issued > 0 && ring_ws != nullptr) {
-                    // P1-C: the ring's segments wrote the addressable experts' contributions;
-                    // the epilogue is the one layer-end reduce (after the CPU half's merge).
-                    ops::detail::ggml::launch_routed_swiglu_reduce(
-                        routed.ffn.hidden, routed.experts, columns, top_k, {},
-                        ops::MoeEpilogue::AddResidual, routes.coefficients, residual, arena, stream,
-                        *ring_ws);
-                }
             }
             if (std::getenv("NINFER_SPLIT_TIMING") != nullptr) {
                 static std::uint64_t layers = 0, routes = 0, covered = 0;
