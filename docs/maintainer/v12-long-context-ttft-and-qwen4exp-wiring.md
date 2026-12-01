@@ -8565,3 +8565,15 @@ P1-C 环修复完成，可作为默认候选（P2 块计划表仍开关隔离）
 3. Strata prefill **不跨层计算重叠**（attention/MoE 串行 halves），issuer 领先只是数据预取。
 
 **下一步（attention 优化，按 Strata 参考）**：分解 attention GPU（QK/softmax/AV——nsys 采集失败，需 ncu 或插桩）；候选刀：mma 形状、int8 KV 融合（我们已有 fp8 KV）、query tile、softmax 归约。attention 降下来后，杠杆一/二（跨层重叠）的切分点才有真实数字。
+
+### 2026-12-01 158. 架构核实：全稠密 GQA 正确；我们的 attention 内核族已 flash 化，Strata 参考的适用性判定
+
+**问题**：是否参考 Strata 改 attention 内核？全稠密 GQA 是否正确？
+
+**答案**：
+1. **全稠密 GQA 正确**——工件（qwen4exp）就是 48 层全稠密 GQA；换成 Strata 的 GDN 线性注意力是**另一个模型**（改变数学，不是优化），不可行。优化只能在 kernel 内部；
+2. **我们的 attention 内核族已经 flash 化**：`softmax_attention/dense/causal_cache/{bf16,int8,fp8,nvfp4,k8v4}`——cp.async 流水、online softmax（causal_softmax.cuh）、split-partial m/l 累积器、grouped/batch_wide mma、int8/fp8 KV 路径。**Strata QSA flash 的形状（mma/cp.async/online softmax）我们已具备**——不是空白，是已对标；
+3. Strata 参考里真正可借鉴的只剩 kernel 内部细节（mma 形状、scale 融合位置、tile 尺寸）——**必须先分解我们自己的 attention GPU（QK/softmax/AV）才知道差在哪**；
+4. **宽度 scaling 实测**（chunk 1024 vs 4096，同 prompt）：层墙 17–30 vs 51–58 ms——attention GPU 随 T 近似线性（compute-bound 特征：T×KV×D MACs），非访存瓶颈。
+
+**下一步**：attention GPU 分解（QK^T/softmax/AV/KV 写）——nsys 在本机采集失败，需 ncu 或内核插桩；分解出可动刀后再定 Strata 细节借鉴点。
