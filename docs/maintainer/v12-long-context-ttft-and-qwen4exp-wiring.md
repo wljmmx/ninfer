@@ -8990,3 +8990,23 @@ Strata 注释原文："T tokens become **T/64 chunk steps**, each step a batch o
 **4. 当前状态**：全部回退，重建后 4K **1.19k tok/s**，24 id 逐位 pristine（760 1156 ... 364 328 895）。
 
 **下一步**：按上面 5 条清单重写 `prepare_kernel` 的 16x16 构造，再用 24 id + PPL 验证。预期收益：串行 254 -> 127 步（CH=32）；若顺利，CH=64 需要把 ControlChunk 移出 smem 双缓冲（改为每 chunk 从 global 读，像 Strata 的 kkt/fwd 分离）。
+
+### 2026-12-01 181. 用户两点质疑核实成立：QSA 把量化 KV 展开成 half 再进 smem（N=64 失败的真正原因）；GDN 的 chunk 宽度是全局常量而非参数
+
+**1. QSA 按精度分支：加载侧分了，但 smem 与 mma 没分（这是真问题）**
+
+- `sparse_gqa_tile.cuh:26`：`std::uint16_t kv[2 * N * 256];` —— **共享内存里的 KV 是 half，不是压缩格式**。fp8/int8/nvfp4/rk 的码在 staging 阶段被 dequant 成 half 写入，所以 smem 占用 = `2*N*256*2` B：N=32 时 32 KB，**N=64 时 64 KB**，再加 `SparseGqaRaw` 的原始 staging 与 partial/statistics，就顶到 sm_89 的 99 KB 上限——**台账 166 记的"N=64 smem 压力"不是 tile 太大，而是 smem 存了展开后的 half**。
+- Strata 的做法（`kernels/cuda/qsa_prompt_attn.cu`）正相反：`template <int KV_MODE>`，`KElem = KV_MODE==0 ? __half : int8_t`、`VElem` 同理，**smem 按模式保持 int8**；转换发生在 mma 之前，且用位技巧而不是浮点：`i8x2_to_h2` 把两个 int8 code 直接拼成精确 half2（`1024 + (c + 128)` 构造尾数再减 1152）。它按模式分了 5 档：0=fp16、1=int8+scale/64、3=K8V4 混合、4=Q4_0（scale/32）、以及 Q8。
+- 所以"不同精度不同逻辑"在 Strata 里是**存储与转换两处都分开**；我们只分开了 staging 路径，smem 与最终类型统一成 half。**改进方向**：smem 保持压缩码（int8/fp8），在 `sparse_gqa_qk` / PV 前用位技巧转 half2。这样 N=64 的 smem 从 64 KB 降到约 32 KB，双缓冲与更大 tile 都重新可行。
+- 注意：直接上 int8 mma（`mma.m16n8k32.s8`）会改变累加数值、破坏逐位，所以仍应走"转 half2 后 half mma"，与 Strata 一致。
+
+**2. GDN：已有可变宽度的先例，但只在逐 token 路径**
+
+- `gated_delta_net/recurrent.cuh:15-21`：`kDvPerWarp = 4`、`kNumWarps = 4`、`kBlockDv = kNumWarps * kDvPerWarp`、`kQkPerLane = kStateDim / 32`，宽度由编译期常量组合推导，不是硬编码单值。这是 **decode/逐 token** 的递推路径（27B 与 4B 共用同一 ops 层，`gdn.cpp` 按 `first_width/last_width` 选择）。
+- `chunked/launch.h:15`：`kChunkSize` 是**全局 `inline constexpr int`**，并被 `static_assert(kChunkSize == 16)` 钉死；`QkChunk`/`ControlChunk`/`workspace_layout`/`prepare_kernel`/`chunk_recurrence_kernel` 全部隐式依赖它。
+- 这正是"每次改宽度都要重写一遍"的结构原因。正确形状：把 `kChunkSize` 变成**模板参数** `template <int CH>`，贯穿 `QkChunk<CH>`、`ControlChunk<CH>`、`square_index<CH>`、`prepare_kernel<CH>`、`chunk_recurrence_kernel<CH>` 与 `workspace_layout<CH>`，launch 侧按 `tokens` 与 smem 预算选 CH（16 / 32 / 64），与 `recurrent.cuh` 的 `kBlockDv` 同一思路。
+
+**3. 本轮结论与下一步**
+
+- 本轮只做核实，没有留半成品改动；工作树干净，4K 1.19k tok/s、24 id 逐位 pristine。
+- 下一轮按此重构：先做 GDN 的 `CH` 模板化（一次做完，之后 16/32/64 只需选择），再做 QSA 的"smem 保压缩码 + mma 前位转换"，后者同时解锁 N=64。
