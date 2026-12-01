@@ -8641,3 +8641,19 @@ P1-C 环修复完成，可作为默认候选（P2 块计划表仍开关隔离）
 **门禁**：4K **1100/1130/1130 tok/s**（基线 1050–1090，+5%）；24 id 三臂 pristine；PPL 两臂 507.7712 逐位（prefetch 改变专家放置路径，两臂一致即正确）。
 
 **到 3500 的账**：issuer-ahead +5%（上传腿部分隐藏）；剩余大头 = GDN 排空 9–15 ms/层 + QSA 访存 15 ms/层（12 层）+ 其他开销。3500 需 issuer-ahead + 设备侧覆盖 + QSA 访存优化三件同时成立。
+
+### 2026-12-01 163. GDN 排空分解：mixer GPU 8–11 ms（GDN）/ 24–25 ms（QSA），排空开销 12–20 ms
+
+**实测（事件夹逼，前 12 层）**：
+- GDN 层 mixer GPU = **7.4–11.3 ms**（递归 7 + 投影 ~2–4）；
+- QSA 层 mixer GPU = **24.3–25.2 ms**（sparse_gqa 15–16 + indexer 2 + 投影/prepare/tail ~5）。
+
+**route 桶 22–31 ms 的构成**：mixer GPU 8–11 + router 1 + D2H 0.1 + **排空开销 12–20 ms**（事件同步延迟 + 计算流上排队的前层 GEMM + 当前层 mixer+router）。issuer-ahead 已把上传腿 DMA 与排空并行，但排空本身仍在关键路径上。
+
+**到 3500 的诚实终账**：
+- 当前 1100–1130 tok/s = ~75 ms/层；目标 3500 = 24.1 ms/层；
+- 层墙 = mixer GPU 11（QSA 5.5 + GDN 5.5）+ 排空 12–20 + 上传腿 15–20（部分隐藏）+ shared 1–6 + 其他 ~15；
+- **3500 需要设备侧分组（消 D2H 排空，省 12–20 ms/层）+ QSA 访存优化（省 ~3 ms/层）+ 上传腿完全隐藏（省 15–20 ms/层）**——三件合计 ~30–43 ms/层；
+- **设备侧分组是最大杠杆但也是最大工程**（Strata fused 路径：count+scan+place kernel 直接从设备 ids 生成 slot/src，host 不经手 ids）。
+
+**本会话净交付**：P1-B item 内核（−10% 层时）、P1-C 环（1050–1090）、issuer-ahead（+5% → 1100–1130）、P2 计划表（正确但暖 tier 无收益）、defer 调查（Strata 形状确认）、attention 分解（GDN+QSA 实测）——全部落账。
