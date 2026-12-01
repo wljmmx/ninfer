@@ -4890,6 +4890,20 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                                 }),
                     required_.end());
     probe.mark(12);
+    {
+        // Ledger 178: NINFER_LAYER_PROBE reports how much of each layer the pool already holds. It is
+        // the measurement that settles "should the pool keep several layers": on a 4K prefill the first
+        // layer needs all 244 of its experts staged, the second 214, and from the third on only 10 - the
+        // pool does keep earlier layers and they are reused. (Same-id experts of DIFFERENT layers are
+        // different matrices; what is shared is the slot pool, not the bytes.)
+        static const bool layer_probe = std::getenv("NINFER_LAYER_PROBE") != nullptr;
+        static int layer_n = 0;
+        if (layer_probe && layer_n < 16) {
+            std::fprintf(stderr, "[layer-up] #%d required=%zu experts=%zu\n", layer_n++,
+                         required_.size(), required_.size() / (split_.empty() ? 1 : split_.size()));
+            std::fflush(stderr);
+        }
+    }
     // P2.2: the region's placements are part of the same upload turn. The adoption above only recorded
     // WHICH expert the Device put in WHICH region slot; the pool's tables stay host-authoritative, so
     // the bytes still move here - through the one uploader, on the layer's own stream, ordered before
