@@ -8552,3 +8552,16 @@ P1-C 环修复完成，可作为默认候选（P2 块计划表仍开关隔离）
 **结论**：Strata 重写的唯一真实增量 = 删段级 reduce = defer=true = 异常路径；为正的层末一次 reduce，要么付 +330 MB（实验 1 的全掩码重发，749 tok/s 已证不划算），要么接受 defer=false 环保案。**环以 defer=false 为环保案**（pristine、4K 1050–1090）。
 
 **defer=true 最终账**：正确形状存在（实验 1）但吞吐 -29%；我的层末入口内存异常未根因；两案性能差 ≈ 2-3%（都非 3500 主杠杆）。
+
+### 2026-12-01 157. 4K prefill attention 实测：route 等待 = attention GPU 时间（最大单项）；Strata 参考形状核实
+
+**修正此前账**：`[layer]/[mixer]` 分账（NINFER_STAGE_TIMING，4K/4050）实测——层墙 51–58 ms = **mixer 0.84–1.85（attention 主机提交）+ ffn 50–57**；ffn 内 route 桶 22–31 ms = ids 拷贝后的**排空**，覆盖 **attention 的 GPU 执行**（attention 主机跨度仅 0.34–1.12 ms）。attention GPU ≈ 20–30 ms/层 = **关键路径最大单项**（不是此前估的"attention 在 ffn 之外 15–25"——它在 route 桶里）。
+
+**层墙账（修正后）**：attention GPU 20–30（route 排空）+ 上传腿 15–20 + publish/表 ~1 + GEMM（被上传腿藏住）+ shared 1–6 ≈ 40–55 ms → 1050–1090 tok/s。
+
+**Strata 参考（源码核实）**：
+1. Strata 模型 36/48 层是 **GDN 线性注意力**——attention 成本低是结构性的；我们 48 层全稠密 GQA，attention 一阶成本；
+2. QSA flash attention：m16n8k16 MMA、int8 KV 精确转换（i8→fp16 尾数）、scale MMA 后 FP32 融合、cp.async 双缓冲、32-cell KV tile、online softmax——我们 attention 优化的参考刀；
+3. Strata prefill **不跨层计算重叠**（attention/MoE 串行 halves），issuer 领先只是数据预取。
+
+**下一步（attention 优化，按 Strata 参考）**：分解 attention GPU（QK/softmax/AV——nsys 采集失败，需 ncu 或插桩）；候选刀：mma 形状、int8 KV 融合（我们已有 fp8 KV）、query tile、softmax 归约。attention 降下来后，杠杆一/二（跨层重叠）的切分点才有真实数字。
