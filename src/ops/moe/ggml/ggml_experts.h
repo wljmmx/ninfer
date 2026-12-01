@@ -56,6 +56,9 @@ struct MoeStreamWorkspace {
     float* contrib          = nullptr;
     std::int8_t* h_codes    = nullptr;
     float* h_scales         = nullptr;
+    // P1-C v2: the device-side ready bitmap (one bit per expert whose matrices have landed).
+    // Null in the one-shot form - every expert is ready by construction there.
+    const std::int32_t* ready = nullptr;
 };
 
 [[nodiscard]] std::size_t moe_stream_workspace_bytes(int top_k, int intermediate, int hidden,

@@ -845,10 +845,11 @@ __device__ void down_mma_item(const std::int8_t* h_codes, const float* h_scales,
                               const std::int32_t* job_experts, const std::int32_t* job_columns,
                               const moe_cuda::groupwise_int::GroupedInfo* info, int columns,
                               int experts, ExpertSubsetKind subset_kind, const std::int32_t* mask,
-                              float* contrib, int d0, int slice, int job, int dbase,
-                              std::uint8_t* down_mma_smem) {
+                              const std::int32_t* ready, float* contrib, int d0, int slice, int job,
+                              int dbase, std::uint8_t* down_mma_smem) {
     if (info->direct != 0 || job >= info->jobs) { return; }
     const int expert = job_experts[job];
+    if (ready != nullptr && (expert < 0 || expert >= experts || ready[expert] == 0)) { return; }
     const int base   = expert_offsets[expert];
     const int count  = expert_offsets[expert + 1] - base;
     const int first  = base + job_columns[job];
@@ -1007,15 +1008,15 @@ __global__ void routed_swiglu_down_item_kernel(
     const std::int8_t* h_codes, const float* h_scales, int hidden, int intermediate,
     ExpertBanks banks, const std::int32_t* expert_offsets, const std::int32_t* job_experts,
     const std::int32_t* job_columns, const moe_cuda::groupwise_int::GroupedInfo* info, int columns,
-    int experts, ExpertSubsetKind subset_kind, const std::int32_t* mask, float* contrib, int d0,
-    int slice) {
+    int experts, ExpertSubsetKind subset_kind, const std::int32_t* mask, const std::int32_t* ready,
+    float* contrib, int d0, int slice) {
     extern __shared__ __align__(16) std::uint8_t down_mma_smem[];
     const int slice_end = min(d0 + slice, hidden);
     const int d_blocks  = (slice_end - d0 + kDownMmaRows - 1) / kDownMmaRows;
     const int total     = info->jobs * d_blocks;
     for (int c = blockIdx.x; c < total; c += gridDim.x) {
         down_mma_item<DTYPE>(h_codes, h_scales, hidden, intermediate, banks, expert_offsets,
-                          job_experts, job_columns, info, columns, experts, subset_kind, mask,
+                          job_experts, job_columns, info, columns, experts, subset_kind, mask, ready,
                           contrib, d0, slice, c / d_blocks, d0 + (c % d_blocks) * kDownMmaRows,
                           down_mma_smem);
     }
@@ -1026,12 +1027,12 @@ __global__ void routed_swiglu_down_mma_kernel(
     const std::int8_t* h_codes, const float* h_scales, int hidden, int intermediate,
     ExpertBanks banks, const std::int32_t* expert_offsets, const std::int32_t* job_experts,
     const std::int32_t* job_columns, const moe_cuda::groupwise_int::GroupedInfo* info, int columns,
-    int experts, ExpertSubsetKind subset_kind, const std::int32_t* mask, float* contrib, int d0,
-    int slice) {
+    int experts, ExpertSubsetKind subset_kind, const std::int32_t* mask, const std::int32_t* ready,
+    float* contrib, int d0, int slice) {
     extern __shared__ __align__(16) std::uint8_t down_mma_smem[];
     down_mma_item<DTYPE>(h_codes, h_scales, hidden, intermediate, banks, expert_offsets, job_experts,
-                      job_columns, info, columns, experts, subset_kind, mask, contrib, d0, slice,
-                      blockIdx.y, d0 + blockIdx.x * kDownMmaRows, down_mma_smem);
+                      job_columns, info, columns, experts, subset_kind, mask, ready, contrib, d0,
+                      slice, blockIdx.y, d0 + blockIdx.x * kDownMmaRows, down_mma_smem);
 }
 
 // --- the gate/up pass on int8 tensor cores (ledger 114) -----------------------------------------
@@ -1173,10 +1174,12 @@ __device__ void gate_up_mma_item(const std::int8_t* x_codes, const float* x_scal
                                 const std::int32_t* job_columns,
                                 const moe_cuda::groupwise_int::GroupedInfo* info, int columns,
                                 int experts, ExpertSubsetKind subset_kind,
-                                const std::int32_t* mask, __nv_bfloat16* products, int job,
-                                int ibase, std::uint8_t* up_mma_smem) {
+                                const std::int32_t* mask, const std::int32_t* ready,
+                                __nv_bfloat16* products, int job, int ibase,
+                                std::uint8_t* up_mma_smem) {
     if (info->direct != 0 || job >= info->jobs) { return; }
     const int expert = job_experts[job];
+    if (ready != nullptr && (expert < 0 || expert >= experts || ready[expert] == 0)) { return; }
     const int base   = expert_offsets[expert];
     const int count  = expert_offsets[expert + 1] - base;
     const int first  = base + job_columns[job];
@@ -1366,14 +1369,15 @@ __global__ void routed_swiglu_gate_up_item_kernel(
     ExpertBanks banks, const std::int32_t* route_tokens, const std::int32_t* expert_offsets,
     const std::int32_t* job_experts, const std::int32_t* job_columns,
     const moe_cuda::groupwise_int::GroupedInfo* info, int columns, int experts,
-    ExpertSubsetKind subset_kind, const std::int32_t* mask, __nv_bfloat16* products) {
+    ExpertSubsetKind subset_kind, const std::int32_t* mask, const std::int32_t* ready,
+    __nv_bfloat16* products) {
     extern __shared__ __align__(16) std::uint8_t up_mma_smem[];
     const int i_blocks = intermediate / kUpMmaRows;
     const int total    = info->jobs * i_blocks;
     for (int c = blockIdx.x; c < total; c += gridDim.x) {
         gate_up_mma_item<DTYPE>(x_codes, x_scales, hidden, intermediate, banks, route_tokens,
                              expert_offsets, job_experts, job_columns, info, columns, experts,
-                             subset_kind, mask, products, c / i_blocks,
+                             subset_kind, mask, ready, products, c / i_blocks,
                              (c % i_blocks) * kUpMmaRows, up_mma_smem);
     }
 }
@@ -1384,11 +1388,12 @@ __global__ void routed_swiglu_gate_up_mma_kernel(
     ExpertBanks banks, const std::int32_t* route_tokens, const std::int32_t* expert_offsets,
     const std::int32_t* job_experts, const std::int32_t* job_columns,
     const moe_cuda::groupwise_int::GroupedInfo* info, int columns, int experts,
-    ExpertSubsetKind subset_kind, const std::int32_t* mask, __nv_bfloat16* products) {
+    ExpertSubsetKind subset_kind, const std::int32_t* mask, const std::int32_t* ready,
+    __nv_bfloat16* products) {
     extern __shared__ __align__(16) std::uint8_t up_mma_smem[];
     gate_up_mma_item<DTYPE>(x_codes, x_scales, hidden, intermediate, banks, route_tokens,
                          expert_offsets, job_experts, job_columns, info, columns, experts,
-                         subset_kind, mask, products, blockIdx.y, blockIdx.x * kUpMmaRows,
+                         subset_kind, mask, nullptr, products, blockIdx.y, blockIdx.x * kUpMmaRows,
                          up_mma_smem);
 }
 
@@ -1678,6 +1683,8 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
         const char* v = std::getenv("NINFER_EXPERT_ITEM");
         return v == nullptr || *v == '\0' || std::strtol(v, nullptr, 10) != 0;
     }();
+    // P1-C v2 (ledger 142): the ring's ready bitmap, null in the one-shot form.
+    const std::int32_t* ready = ws != nullptr ? ws->ready : nullptr;
     if (gate_up_mma) {
         // Ledger 114: the tensor-core gate/up. The layer's input is quantised to int8 once per call
         // (one scale a 32-value group, the quantiser the int8 H copy already uses), then each job's
@@ -1705,7 +1712,7 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
 #define NINFER_LAUNCH_UP_MMA(T, K, G)                                                             \
     K<T><<<G, kUpMmaThreads, up_smem, stream>>>(x_codes, x_scales, hidden, intermediate,       \
         banks, groups.tokens, groups.offsets, groups.job_experts, groups.job_columns,          \
-        groups.info, block, experts, subset.kind, mask_ptr, products)
+        groups.info, block, experts, subset.kind, mask_ptr, ready, products)
             switch (banks.gate.type) {
             case 6: NINFER_LAUNCH_UP_MMA(6, routed_swiglu_gate_up_item_kernel, ugrid); break;
             case 7: NINFER_LAUNCH_UP_MMA(7, routed_swiglu_gate_up_item_kernel, ugrid); break;
@@ -1721,7 +1728,7 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
 #define NINFER_LAUNCH_UP_MMA(T, K, G)                                                             \
     K<T><<<G, kUpMmaThreads, up_smem, stream>>>(x_codes, x_scales, hidden, intermediate,       \
         banks, groups.tokens, groups.offsets, groups.job_experts, groups.job_columns,          \
-        groups.info, block, experts, subset.kind, mask_ptr, products)
+        groups.info, block, experts, subset.kind, mask_ptr, ready, products)
             switch (banks.gate.type) {
             case 6: NINFER_LAUNCH_UP_MMA(6, routed_swiglu_gate_up_mma_kernel, ugrid); break;
             case 7: NINFER_LAUNCH_UP_MMA(7, routed_swiglu_gate_up_mma_kernel, ugrid); break;
@@ -1836,7 +1843,7 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
 #define NINFER_LAUNCH_DOWN_MMA(T, K, G)                                                             \
     K<T><<<G, kDownMmaThreads, mma_smem, stream>>>(h_codes, h_scales, hidden, intermediate,     \
         banks, groups.offsets, groups.job_experts, groups.job_columns, groups.info, block,     \
-        experts, subset.kind, mask_ptr, contrib, d0, dcols)
+        experts, subset.kind, mask_ptr, ready, contrib, d0, dcols)
                 if (banks.down.type == 3) {
                     NINFER_LAUNCH_DOWN_MMA(3, routed_swiglu_down_item_kernel, dgrid);
                 } else {
@@ -1849,7 +1856,7 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
 #define NINFER_LAUNCH_DOWN_MMA(T, K, G)                                                             \
     K<T><<<G, kDownMmaThreads, mma_smem, stream>>>(h_codes, h_scales, hidden, intermediate,     \
         banks, groups.offsets, groups.job_experts, groups.job_columns, groups.info, block,     \
-        experts, subset.kind, mask_ptr, contrib, d0, dcols)
+        experts, subset.kind, mask_ptr, ready, contrib, d0, dcols)
                 if (banks.down.type == 3) {
                     NINFER_LAUNCH_DOWN_MMA(3, routed_swiglu_down_mma_kernel, dgrid);
                 } else {

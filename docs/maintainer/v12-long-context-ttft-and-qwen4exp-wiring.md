@@ -8411,3 +8411,13 @@ P1-C 立项：环单元改专家（fill/transfer/issue 三者按专家），去�
 **回退**：ffn.cpp / expert_stream.cpp/.h 的环接线全部 checkout 回退（工作树只剩 ggml 的流式 API，编译干净，24 id 复测逐位一致）。
 
 **P1-C 的正确形状（下一轮施工单）**：ready 位图放**设备侧**——上传腿每落一个专家的三矩阵就写 `ready[e]`（设备内存，GEMM 与上传同流有序），item 内核认领时读设备位图而非宿主掩码；驻留/缺失判定仍在层末（掩码此时稳定）；段发车不需要任何宿主侧 placement 读取。缺的接口：`expert_cache` 每键完成回调或轮询 + item 内核的 ready 参数（读位图、跳过未就绪专家、层末补一次全发）。
+
+### 2026-12-01 143. P1-C v2 二分定性：上传中途发车必崩，根因是放置表发布与 GEMM 跨流无序
+
+v2（设备侧 ready 位图 + 段内发布 + hook 发段 GEMM）实测：mirror done → hook n=231 → 进程崩（0xC0000005，gate24 与 4K 同点）。**二分**：把 hook 内的流式调用换成普通一次性 `ops::routed_swiglu`（不用 ws、不 defer）**同样崩** ⇒ 与流式缓冲无关，是「上传中途发车」本身不安全。
+
+**根因（推断+证据链）**：install 把 offsets 表发布到设备用的是上传流（`wait_for_progress` 只排计算流上的暂存拷贝），段内 GEMM 在计算流上读到**半写的表** → offsets[e] 野值 → `expert_base` 野指针 → 段错误。现有的**整层等待**正是为了给这次发布排序——这就是为什么现状是「层内等齐」。
+
+**已回退**：ffn/expert_stream 环接线 checkout（工作树只剩 ggml 的 ready 参数与 item 内核，编译干净，24 id 复测逐位）。item 内核的 `ready` 参数已就位（nullptr=全就绪，单次形态不受影响）。
+
+**下一轮施工单（零发现成本）**：① expert_cache 的表发布改为「段末在计算流上 record event」；② expert_stream 段循环 wait 后在计算流上 wait 该 event 再发 GEMM（跨流 fence）；③ 位图/段掩码沿用 v2（已验证不崩的部分：mirror 初始化、位图发布、hook 触发本身都安全）。若 expert_cache 的发布点不在 expert_stream 可达处，则退一步：段内只发**不需要表**的段（gate/up 用 host 侧已知表？）或先做 P3 传输提速。
