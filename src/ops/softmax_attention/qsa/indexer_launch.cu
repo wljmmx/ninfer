@@ -16,7 +16,7 @@ void launch_score(IndexerArguments a, DeviceExecutionView execution) {
     }
     const int tasks =
         a.batch * ((a.width + QueryTile - 1) / QueryTile) * (a.columns / kIndexerKeyTile);
-    const int waves   = a.width <= 2 || a.width > 32 ? 4 : 2;
+    const int waves   = a.width <= 2 || a.width > 32 ? 8 : 2;
     const int workers = std::max(1, std::min(waves * execution.multiprocessor_count, tasks));
     kernel<<<workers, threads, bytes, execution.stream>>>(a);
 }
