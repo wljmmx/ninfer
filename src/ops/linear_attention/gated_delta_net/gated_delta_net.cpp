@@ -381,6 +381,21 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
                                   scale};
     chunked::launch_prepare(chunk_width, args, qk, control, normalize_qk, execution.stream);
     chunked::launch_recurrence(chunk_width, args, qk, control, execution);
+    // Ledger 195: host-side finite check on the state this layer wrote. It needs no device printf (the
+    // probe build hit an nvcc internal error) and answers whether the nan is written here or read by
+    // the next layer.
+    if (std::getenv("NINFER_GDN_STATE_CHECK") != nullptr) {
+        const std::size_t n = std::size_t(ssm_state_out.ne[0]) * std::size_t(ssm_state_out.ne[1]) *
+                              std::size_t(ssm_state_out.ne[2]);
+        std::vector<float> host(n);
+        cudaMemcpy(host.data(), ssm_state_out.data, n * sizeof(float), cudaMemcpyDeviceToHost);
+        std::size_t bad = 0;
+        for (const float value : host) {
+            if (!std::isfinite(value)) { ++bad; }
+        }
+        std::fprintf(stderr, "[gdn-state] ch=%d n=%zu bad=%zu\n", chunk_width, n, bad);
+        std::fflush(stderr);
+    }
 }
 
 } // namespace ninfer::ops

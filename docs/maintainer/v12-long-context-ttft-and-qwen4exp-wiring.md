@@ -9231,3 +9231,25 @@ CH=32 时 `RecurrenceShared<32,16>` 约 63 KB，而 DV<32 的 launch_bounds 要�
 **回退后状态**：24 id 逐位、4K **1.27k tok/s**（本轮第二次出现 1.27k，之前多次 1.16-1.19k，说明该数值与 GPU 功率状态相关，取 1.16-1.27k 区间）。
 
 **下一步**：先在 host 侧对比 CH=16/32 第 1、2、3 层的 `state_out` 是否有限（`isfinite` 计数），确定 nan 是"写进去的"还是"读出来的"；再据结果查 `NPW/MPW` 在 DV=32 下的 value tile 覆盖。
+
+### 2026-12-01 192. state 两臂全 finite（bad=0），nan 出在 out 的计算路径而不是跨层累积
+
+**host 侧 `isfinite` 检查（`NINFER_GDN_STATE_CHECK`，`ssm_state_out` 全部 786432 个 float）**：
+
+```
+CH16: [gdn-state] ch=16 n=786432 bad=0   (前 3 层)
+CH32: [gdn-state] ch=32 n=786432 bad=0   (前 3 层)
+```
+
+**两臂的 state 输出全部有限。** 所以台账 191 把 nan 归到"state 跨层累积"是错的 —— 第 3 层 out 为 nan 时，它自己写出的 state 仍是有限值。
+
+**修正后的结论**：nan 在 **out 的计算路径**（`sm.snapshot` → `history` → `matrix_delta(p.mqk)` → `store_output`），而不是 state 的读写。前两层正常、第 3 层起 nan，说明是**输入侧**（`q/k/v` 或上一层 `out` 被误当输入）或某个与层号相关的分支在 CH=32 下走了不同路径。
+
+**候选（按可能性）**：
+1. `sm.snapshot` 的填充：`value_index<DV>(key, col)` 在 DV=32（CH=32 被限到 32）时，`col = n*8 + t*2` 到 31、`key` 到 127，若 `MPW/NPW` 的 warp 分配与 DV=16 不同，可能有 tile 没被写（保持未初始化）→ 后续 mma 出 nan；
+2. `history` 的 `mt` 循环里 `p.prefix[mt*16 + g]`：第 2 个 tile 读到 `prefix[16..31]`，而 `prefix` 只在 `tid < CH` 时写（CH=32 → 写满 32）✓，但 `sm.prefix` 是 `float[CH]`，需确认 prepare 与 recurrence 用的是同一份；
+3. 第 3 层恰好是 QSA 层之前的最后一个 GDN，若 `out` 被 attention 侧当作 `state` 复用，需确认张量生命周期。
+
+**当前状态**：`choose_chunk` 只接受 16；24 id 逐位、4K **1.27k**；`NINFER_GDN_STATE_CHECK` 保留（opt-in，host 侧同步一次，默认不开）。
+
+**下一步**：把 `sm.snapshot` 的一个值（`value_index<DV>(0, 0)`）在 mma 前打印，两臂对比 —— 若 CH=32 是 0 而 CH=16 非 0，就锁定 snapshot 的填充。
