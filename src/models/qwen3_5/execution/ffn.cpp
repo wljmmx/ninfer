@@ -2121,8 +2121,7 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                 }
                 if (probe_layer0) { (void)cudaEventRecord(probe_begin, stream); }
                 if (ring_issued > 0 && ring_ws != nullptr) {
-                    // P1-C: defer=false - each segment call already ran its own reduce into
-                    // the residual; nothing left to do here.
+                    // P1-C: defer=false - each segment call already ran its own reduce.
                 } else {
                     ops::routed_swiglu(hidden, routed, experts, routes, {},
                                        ops::MoeEpilogue::AddResidual, residual, arena, execution);
