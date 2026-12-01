@@ -1590,11 +1590,23 @@ MoeStreamWorkspace carve_moe_stream_workspace(void* base, int top_k, int interme
     return out;
 }
 
+// P1-C v2 fix: the public carve of the tables alone (the internal carve_grouped keeps its name).
+moe_cuda::groupwise_int::GroupedStorage carve_grouped_tables(void* base, int top_k, int experts,
+                                                              int tokens) {
+    return carve_grouped(base, top_k, experts, tokens);
+}
+
 void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden, int intermediate,
                           int experts, int top_k, const ExpertSubset& subset, MoeEpilogue mode,
                           const Tensor& ids, const Tensor& coefficients, const SharedExpert* shared,
                           Tensor& out, MemoryArena& workspace, cudaStream_t stream,
-                          const MoeStreamWorkspace* ws, bool defer_reduce) {
+                          MoeStreamWorkspace* ws, bool defer_reduce) {
+    if (std::getenv("NINFER_RING_PROBE") != nullptr) {
+        std::fprintf(stderr, "[ring-probe] launch tokens=%d grouped=%d ws=%p defer=%d\n",
+                     x.ne[1], int(row_block_applies(top_k, experts, x.ne[1])), ws != nullptr,
+                     int(defer_reduce));
+        std::fflush(stderr);
+    }
     if (experts <= 0 || top_k <= 0 || hidden <= 0 || intermediate <= 0) {
         throw std::invalid_argument("routed swiglu: empty profile");
     }
@@ -1652,18 +1664,22 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
     moe_cuda::groupwise_int::GroupedStorage groups{};
     const int jobs = tokens * top_k / block + experts;
     if (grouped) {
-        auto* tables = static_cast<void*>(reinterpret_cast<std::uint8_t*>(products) +
-                                          products_bytes(top_k, intermediate, tokens));
+        auto* tables = ws != nullptr ? ws->tables
+                                     : static_cast<void*>(reinterpret_cast<std::uint8_t*>(products) +
+                                                            products_bytes(top_k, intermediate, tokens));
         groups       = carve_grouped(tables, top_k, experts, tokens);
-        moe_cuda::groupwise_int::GroupedPlan plan;
-        plan.columns = block; // a job's rows: the integer path's `columns`, not a new knob
-        const ExpertRoutes routes{ids, coefficients};
-        const CudaExecutionView grouping{stream, 0, Device{}};
-        moe_cuda::groupwise_int::launch_group_count_scan(routes, subset, plan,
-                                                         moe_cuda::ShapeKind::H2560, groups,
-                                                         grouping, nullptr);
-        moe_cuda::groupwise_int::launch_group_index(routes, moe_cuda::ShapeKind::H2560, groups,
-                                                   grouping);
+        if (ws == nullptr || !ws->tables_grouped) {
+            moe_cuda::groupwise_int::GroupedPlan plan;
+            plan.columns = block; // a job's rows: the integer path's `columns`, not a new knob
+            const ExpertRoutes routes{ids, coefficients};
+            const CudaExecutionView grouping{stream, 0, Device{}};
+            moe_cuda::groupwise_int::launch_group_count_scan(routes, subset, plan,
+                                                             moe_cuda::ShapeKind::H2560, groups,
+                                                             grouping, nullptr);
+            moe_cuda::groupwise_int::launch_group_index(routes, moe_cuda::ShapeKind::H2560, groups,
+                                                       grouping);
+            if (ws != nullptr) { ws->tables_grouped = true; }
+        }
     }
 
     static const bool block_debug = [] {
@@ -1982,7 +1998,7 @@ void launch_routed_swiglu_stream(const Tensor& x, const ExpertBanks& banks, int 
                                  int intermediate, int experts, int top_k, const ExpertSubset& subset,
                                  MoeEpilogue mode, const Tensor& ids, const Tensor& coefficients,
                                  const SharedExpert* shared, Tensor& out, MemoryArena& workspace,
-                                 cudaStream_t stream, const MoeStreamWorkspace& ws,
+                                 cudaStream_t stream, MoeStreamWorkspace& ws,
                                  bool defer_reduce) {
     if (ws.products == nullptr || ws.tables == nullptr || ws.contrib == nullptr) {
         throw std::invalid_argument("routed swiglu stream: a workspace buffer is missing");
@@ -2015,6 +2031,16 @@ void launch_routed_swiglu_reduce(int hidden, int experts, int tokens, int top_k,
             static_cast<const float*>(coefficients.data), top_k, mode, out.data,
             out.dtype == DType::FP32 ? 1 : 0);
         CUDA_CHECK(cudaGetLastError());
+    }
+    if (std::getenv("RING_PROBE") != nullptr) {
+        static int calls = 0;
+        if (++calls == 3) {
+            (void)cudaStreamSynchronize(stream);
+            const float* fp = static_cast<const float*>(out.data);
+            std::fprintf(stderr, "[reduce-probe] out[0..3]=%g %g %g %g\n", fp[0], fp[1], fp[2],
+                         fp[3]);
+            std::fflush(stderr);
+        }
     }
 }
 
