@@ -8515,3 +8515,15 @@ P1-C 环修复完成，可作为默认候选（P2 块计划表仍开关隔离）
 **落地**：上传腿设备拷贝移到独立流（cache 的 turn event 提供跨流排序）；ids pipeline 改为层内（issue 在 router 后、consume 在 ensure 前）——两处均验证 pristine。
 
 **到 3500 的账**：环后层墙 50–57 ms = route 22–31（attention 链）+ ensure 20–24（上传腿 15–20 + publish 1）+ shared 1–6。route 同步的下一刀是**投机路由**（pred_ring：层 N 预测 N+1 的 ids，ledger 117 实测 prev ids 覆盖 72%）——更大的特性，待立项。
+
+### 2026-12-01 154. defer=true 复探：真实接线仍坏（547 57284），上传流分离无效；Strata 实际形状核实
+
+**defer=true（钩 true + 层末 reduce 真实接线）**：仍确定性错。先前的"已正确"是死环境变量错觉（151 版 ffn 里 RING_DEFER 是死代码）。上传流分离（153）没有修好它。台账 152 的异常描述不变：contrib/inverse/指针全同、reduce 输出不同。**环以 defer=false 为环保案**（本轮复验 pristine）。
+
+**Strata 实际形状（.temp\strata-official 源码核实，纠正"并集预测"的想象）**：
+1. **4K 大块路径不预测**：issuer 把每层全部非驻留专家按层主序×专家 id 序入环，整体领先 compute 环深（entry k 落 slot k%ring，consumed 计数+used 事件释放）——层 N+1 的专家在环里是因为 issuer 在层 N 计算时已经把整块 entry 发完；
+2. **"预测"只存在于短块文件层预热**（RouterLookahead：层 l 输入跑层 l+1 路由器，只预热页面不改计算）；
+3. **ids D2H 在 fused 路径被设备侧分组 kernel 消掉**（count+scan+place 直接从设备 m.ids 生成 slot/src，host 不经手）；非 fused 分组路径仍 D2H；
+4. **就绪确认 = host 驻留表 + copy 流事件**（cudaStreamWaitEvent），**不是**设备侧位图（我们的 ready 位图比 Strata 更激进）。
+
+**对我们 route 同步的含义**：22–31 ms 的等待 = 当前层 attention+router+D2H 链（router 依赖 attention，层内不可约）；Strata 的答案不是猜路由，而是 **issuer 领先**（跨层重叠：层 N 的 attention 与层 N-1 的 ffn 上传/GEMM 并行）——层循环目前是顺序的，这是下一个结构性杠杆。
