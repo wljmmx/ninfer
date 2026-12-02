@@ -10021,3 +10021,48 @@ CH=64 的数值本身是等价的（平均偏差与 bf16 量化同量级、无�
 **CH=128 不可行**（不是没做，是装不下）：仅 `QkChunk<128>` = 64 KB、`mqk` 128×128 float = 64 KB，两项相加 128 KB 已超 101376 B，再加上 snapshot/delta/solve 更远。`choose_chunk` 只认 16/32/64，其它值一致回退到 16。
 
 **下一步若还要压 GDN**：prepare 已超过递推成为主要项，把 4 个块逆分给 4 个 warp 并行可再省一半左右；但相对 1.7% 的占比依然不影响 TTFT。
+
+### 2026-12-02 221-222. 默认 chunk 改 32；GEMM 第一步：expert gate_up 的 10 位宽实例拿到 -14.5%
+
+**221 默认 32**：`choose_chunk` 默认返回 32（24 id 逐位、4K 无坏层、递推单层 477 vs 595 µs）。16/64 仍可用 `NINFER_GDN_CHUNK` 选择。
+
+**222 GEMM 剖析（ncu，`routed_swiglu_gate_up_item_kernel<10>`，4K prefill）**：
+
+```
+Duration 8.65 ms   Block 256   Grid 4096   Dynamic smem 36.86 KB
+Compute (SM) 38.86%   DRAM 10.65% (55 GB/s)   L1/TEX 43.23%   Mem Pipes 28.77%
+Registers/Thread 146 → Block Limit Registers 1
+Theoretical occupancy 16.67%   Achieved 16.42%
+Active warps/scheduler 2.01   Eligible 0.58   No Eligible 57.57%
+Executed IPC 1.67   Warp Cycles Per Issued 4.73
+```
+
+**判读**：既不是带宽（DRAM 10.7%）也不是算力（SM 38.9%）受限，而是**寄存器把占用率钉死在 16.7%**（146 regs × 256 线程 → 每 SM 只能 1 个 block），调度器 57.6% 的周期无 warp 可发射。
+
+**动作**：`__launch_bounds__(256, 2)` 把寄存器压到 128 以内、让两个 block 共存。第一版对**所有位宽**生效，结果 `<10>` 7058→5999 µs（-15%），但 `<8>` 4033→5646 µs（+40%）、down +9%，净亏。改成只对 `DTYPE == 10` 生效后：
+
+| kernel | 基线 | 全档限制 | 仅 10 位宽 |
+|---|---|---|---|
+| gate_up<10> | 275.2 ms | 233.9 ms | **235.3 ms**（-14.5%） |
+| gate_up<8> | 121.0 ms | 169.4 ms | 124.2 ms |
+| down 全部 | 253.6 ms | 275.8 ms | 263.6 ms |
+| GPU 总 | 1794.1 ms | 1851.1 ms | **1784.0 ms** |
+
+**为什么只值 0.6%**（这是 GEMM 方向的上限，必须有言在先）：同一份剖析里 GPU 时间轴 `max(end)-min(start)` = 5324.9 ms，kernel+memcpy 累计 2078.9 ms → **GPU 只有 39% 时间在干活**；非剖析运行按 3.72 s 墙钟 / 2.08 s 忙碌算约 56%。也就是说 GEMM 与 GDN 一起只占墙钟的一半，kernel 优化再快也只能动这一半。
+
+**空档的构成（cuda_api_sum）**：
+
+```
+cudaEventSynchronize   1926 ms / 435 次   （等 GPU，含执行时间）
+cuLibraryLoadData      1355 ms / 1 次     （启动时加载模块）
+cudaMemcpy              291 ms / 391 次   （专家上传，GPU 侧 H2D 287 ms / 2030 次）
+cudaLaunchKernel        287 ms / 7256 次
+cuMemUnmap/Release/Create  115+99+49 ms / 各 1858 次   ← 每专家窗口的 VMM 重映射
+cudaMallocHost/FreeHost     80+30 ms / 各 353 次
+```
+
+1858 次 VMM map/unmap/release + 353 次 host 分配，是空档里最大的可省项：这些不进 kernel，却占着墙钟。
+
+**下一步二选一**：
+1. 继续 GEMM（down 目前 253 ms、linear 193 ms 都还没剖析；按 `<10>` 的经验每个能拿 10-15%，合计约 3-5% 墙钟）；
+2. 转去空档（专家上传的 VMM/分配复用，理论上能把 40% 的空闲时间削掉一块，量级比单个 kernel 大一个数量级）。

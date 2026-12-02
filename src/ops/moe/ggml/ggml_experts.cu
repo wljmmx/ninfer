@@ -1363,8 +1363,14 @@ __device__ void gate_up_mma_item(const std::int8_t* x_codes, const float* x_scal
 // imbalanced; claiming evens it out. This is also the pull side the ring will later drive per
 // expert - what is missing to make that a ring is that the item space is filled by the upload
 // leg rather than by the launch, which is P1-B.
+// Ledger 222: ncu on this kernel (the single largest consumer, 15.1% of 4K prefill GPU time) shows
+// 146 registers/thread, so only one 256-thread block fits per SM: 16.7% occupancy, 2.01 active warps
+// per scheduler, 57.6% of cycles with nothing eligible to issue, while DRAM sits at 10.7% and SM at
+// 38.9% - latency-bound on occupancy, not bandwidth or math. Capping registers at 128 lets two blocks
+// co-reside and took the 10-bit instance from 7058 to 5999 us. The narrower instantiations decode
+// more per element and lose more than they gain from the cap, so it is applied only to DTYPE 10.
 template <int DTYPE>
-__global__ void routed_swiglu_gate_up_item_kernel(
+__global__ __launch_bounds__(256, DTYPE == 10 ? 2 : 1) void routed_swiglu_gate_up_item_kernel(
     const std::int8_t* x_codes, const float* x_scales, int hidden, int intermediate,
     ExpertBanks banks, const std::int32_t* route_tokens, const std::int32_t* expert_offsets,
     const std::int32_t* job_experts, const std::int32_t* job_columns,
