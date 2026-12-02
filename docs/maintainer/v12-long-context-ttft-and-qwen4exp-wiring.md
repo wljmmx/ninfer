@@ -10840,3 +10840,57 @@ engine ready 不变（2.3–2.4 s）。已回退（`kMaximumSlotCount=4`），�
 
 **未测**：1,319 MB cubin 中各 kernel 变体的占比（需要 `cuobjdump` 逐函数统计）；4K 实际用到的
 变体集合，裁之前必须先盘清，否则会删掉门禁/其它模型的路径。
+
+### 2026-12-02 252. 核实 Strata 4K：同一份本机日志里有 1.056–1.110 s（热态）与 2.102 s（冷态）两档；ninfer 的 2.087 s 等于后者，但内核 1,500 ms 已超过 Strata 的全流程墙
+
+**出处（本机、同模型 iq3_xxs、同一日志）**：`H:\TeleAgentWorks\.temp\strata-official\terminal\
+strata-iq3_xxs.log`
+
+| 行 | 记录 |
+|---|---|
+| L1416 | `prompt 4019 tokens = 0 reused + 4019 read in 1110 ms (3619.5 tok/s)` |
+| L1419 | `prompt 4019 tokens = 0 reused + 4019 read in 1056 ms (3807.2 tok/s)` |
+| L1422 | `prompt 4019 tokens = 0 reused + 4019 read in 1085 ms (3703.5 tok/s)` |
+| L2039 | `prompt 4052 tokens = 0 reused + 4052 read in 2102 ms (1928.0 tok/s)` |
+
+前三次是连续稳态（75–94% decode 专家命中、95% KV 命中）；L2039 紧跟在 CUDA graph capture 与
+`window warm-up 203 ms` 之后，命中率是 69.2% / KV 72.5%。**同一个 4K 提示词，同一台机器，两档差
+1.9×，差别在驻留状态，不在代码。**
+
+**ninfer 的位置**：本轮 4K 窗口 **2,086.5 ms（1,941 tok/s）**——与 Strata 的冷态 2,102 ms 基本相等，
+与热态 1,056 ms 差 1.9×。
+
+**逐内核（ninfer，4K/4052，nsys，kernel 合计 1,499.8 ms）**：
+
+| 族 | ms | 占内核 | 每层 |
+|---|---|---|---|
+| moe gate_up（5 个变体合计） | **539.0** | 35.9% | 11.2 ms |
+| moe down + reduce | 287.4 | 19.2% | 6.0 ms |
+| dense linear（`ggml_linear_mma_kernel`） | 181.2 | 12.1% | 3.8 ms |
+| attention / QSA（`sparse_gqa_mma_kernel`） | 146.7 | 9.8% | 3.1 ms |
+| requant / quantize_h_i8 | 96.2 | 6.4% | 2.0 ms |
+| hc mix/norm | 89.2 | 5.9% | 1.9 ms |
+| other gemm（q5_rowsplit / bf16_a16） | 85.1 | 5.7% | 1.8 ms |
+| 其它 / gdn / routing | 75.0 | 5.0% | 1.6 ms |
+
+**核实结论（三条）**：
+
+1. **ninfer 的内核 1,500 ms 已经超过 Strata 热态的全流程 1,056 ms。** 也就是说，即使把 ninfer 的
+   586.7 ms 空档全部消除，内核本身就比 Strata 的整段 prefill 慢 444 ms。**只做"消除空档"到不了
+   1,056 ms**，必须同时降内核。
+2. **Strata 侧没有 per-kernel 数据。** 它没跑 profiler；"GEMM/注意力被拷贝盖住、份额 ≤0"是
+   由 `总墙 = 字节/链路` 推出的**推断**（台账 6781），不是实测。所以"Strata 的 gate_up 是多少 ms"
+   在本机无法核实，只能给上界（< 1,056 ms）。
+3. **两者不是同一驻留预算。** Strata 那次只有 2.8 GiB 空闲、CPU share 未武装（L49），48 层 × 322.9
+   个非驻留专家 × 1.74 MB = **26.9 GB** 全部走链路（L45）；ninfer 设备池 15 GiB，每层只回填
+   ~30 个专家 × 0.62 MB ≈ 18.6 MB，48 层 ≈ **0.89 GB**——字节量差 **30×**。所以"Strata 更快"不是
+   同一负载下的更快：它用 30 倍的字节把内核完全盖住，ninfer 用 1/30 的字节但内核暴露在外。
+
+**据此的优先级**：gate_up 539 ms 是单族最大项，但 232–235 已把它做到格式下限并封盘（V13-14），
+除非有新证据否则不再投入。可动的是 **down 287 ms**（V13-11：`down_reduce` 不能折叠，只看自身
+效率）、**dense linear 181 ms**、**attention 147 ms**、requant 96 ms。下一轮 ncu 先看
+`routed_swiglu_down_item_kernel` 的各变体（30/450 次与 270 次两组，中位 4.96/0.27）与
+`sparse_gqa_mma_kernel`（12 次、中位 12.71 ms）的占用率/停顿/带宽。
+
+**未测**：Strata 的内核时间（无 profile，无法测）；ninfer 的 586.7 ms 空档里，host fill（2.4 GB/s）
+与 `upload_one`（1.74–2.07 ms/次）各占多少没有分开测。
