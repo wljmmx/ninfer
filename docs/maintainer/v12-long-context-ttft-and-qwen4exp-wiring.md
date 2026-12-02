@@ -9756,3 +9756,32 @@ layer=3 pre-combine-residual bad_columns=55 first=0
 **下一步**：核对 `store_output` 的写出条件在 CH=32 下是否真的执行。`t0 = chunk*CH + mt*16 + row`，chunk 0 / mt 0..1 / row 0..7 得到 0..31，全部 `< tokens=55`，理论上都会写。**但 `store_output` 只在 `history` 被计算的分支里被调用**（`NT >= kWarps` 走 ni 循环，否则走 `warp >= NT && warp < 2*NT`），而 CH=32 时 DV 被限到 32 → `kWarps = 256/32 = 8`、`NT = 4`，走的是 **`NT < kWarps` 分支**，那里的调用条件 `warp >= NT && warp < 2*NT`（即 warp 4..7）可能与 `mt` 循环的配合漏掉了部分 token。
 
 **当前状态**：`choose_chunk` 只接受 16；24 id 逐位；`NINFER_HC_DUMP` 保留（含 `[hc-scan]`）。
+
+### 2026-12-01 212. 覆盖分析：`store_output` 在 CH=32 下理论上写满 token 0..31，与 "first=0 全坏" 的观测直接冲突
+
+**`store_output` 的写覆盖（`recurrence.cu:131-143`）**：
+
+```cpp
+const int row = lane / 4;                        // 0..7
+const int t0  = chunk * CH + mt * 16 + row;
+if (t0 < tokens)      store(out + t0 行, acc[0..1]);
+if (t0 + 8 < tokens)  store(out + t0+8 行, acc[2..3]);
+```
+
+- CH=32、chunk 0、mt=0：t0 = 0..7，t0+8 = 8..15 → **写 token 0..15**
+- chunk 0、mt=1：t0 = 16..23，t0+8 = 24..31 → **写 token 16..31**
+- 调用点是 `else` 分支的 `warp >= NT && warp < 2*NT`（NT=4 → warp 4..7），`n = warp - NT` 覆盖 value tile 0..3，**每个 warp 对两个 mt 都执行**
+
+**所以 token 0..31 应当全部被写。**
+
+**而观测是 `gdn-recurrent-o bad_columns=55 first=0`（token 0 就坏）。**
+
+**两者直接冲突**，且三条线索（因果递推、写覆盖、探针）互相矛盾。可能的解释：
+
+1. **`gdn-recurrent-o` 的探针读的不是 `args.out`**（比如 `o` 与 `args.out` 之间有一次 view/偏移，探针用了另一个基址）；
+2. `o` 的 `tokens` 维在 CH=32 下不是 55（探针的 `columns=55` 取自探针自己的 shape，而非 `args.tokens`）；
+3. 写确实发生了，但写进去的值本身在全 token 上都是 nan（即 `history`/`state` 在 chunk 0 就全坏，尽管 gate 只在 token 31 坏）。
+
+**第 1 点最容易验证**：`nan_probe_tensor("gdn-recurrent-o", o.view({...}))` 里的 `o` 与 `ops::gated_delta_net(..., o, ...)` 的 `o` 是同一个 Tensor；但如果 `gated_delta_net` 内部对 `out` 做了 `.view()/重基址`，探针用的仍是原 Tensor 的 `data`，两者应该一致。**这一点值得直接打印两个指针比对。**
+
+**当前状态**：`choose_chunk` 只接受 16；24 id 逐位；所有探针均为 opt-in（`NINFER_HC_DUMP` / `NINFER_NAN_PROBE` / `NINFER_HC_TRACE`）。
