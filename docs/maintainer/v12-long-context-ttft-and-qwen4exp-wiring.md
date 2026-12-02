@@ -11192,3 +11192,30 @@ Q6_K 则 68 ms）。
 requant。
 
 **未测**：PPL（门禁逐位一致，但数值口径变了，若要启用必须跑 7.441868）；双缓冲版的收益。
+
+### 2026-12-02 261. 双缓冲的设计约束：同批线程顺序执行不能与 mma 并行；sa 双缓冲会把 shared 推到 38.9 KB（2 blocks），必须让 st 复用 sa 的另一半
+
+**两条约束（都从 shared 预算算出）**：
+
+1. **同一批 128 线程做不到"解码 stage k+1"与"mma stage k"并行**：线程是顺序执行的，即便写的是不同
+   sa buffer，硬件也只能做指令级重叠，不能保证收益。真正的并行要求 **warp specialization**：
+   block 提到 256 线程，warp 0–3 走原来的 mma，warp 4–7 解码下一 stage。
+2. **sa 双缓冲 +9.2 KB**（64×144），shared 从 29.7 → 38.9 KB，每 SM 掉到 2 blocks（16.7%）——这正是
+   amax 版 −11% 的主因。要保住 3 blocks（≤34 KB），必须把输出暂存 `st`（9.2 KB）**复用**到
+   sa 的"最后一个 stage 不读的那一半"（`last_cur ^ 1`）。
+
+**可行的组合（下一轮按这个做）**：
+
+| 项 | 大小 |
+|---|---|
+| sa 双缓冲 | 18.4 KB |
+| sb（激活，单缓冲） | 9.2 KB |
+| sw + sx | 2.0 KB |
+| st（复用 sa 空闲半边） | 0 |
+| **合计** | **≈29.6 KB → 3 blocks，占用率 25% 保持** |
+
+配套：block 256 线程（warp 0–3 mma、warp 4–7 解码），sb 的激活量化由解码 warp 兼做；每 stage 只在
+mma 完成后 `__syncthreads()` 一次，解码的写与 mma 的读落在不同 buffer。
+
+预期：解码被 mma 掩住，得到 requant 省下的 41 ms（铺满 Q6_K 后 68 ms），且不掉占用率。这是这条线
+最后一次尝试；若 warp specialization 版仍无正收益，就按"requant 96 ms 是既定成本"收尾。
