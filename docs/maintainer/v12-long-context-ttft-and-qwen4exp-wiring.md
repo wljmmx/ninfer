@@ -10974,8 +10974,10 @@ stage pitch——结构性改动。
 不是一次会话能验证完的。
 
 **可以立刻做且不改 kernel 的两件小事**（下一轮候选）：
-- `requant` 96.2 ms：84/87/60 次三个变体。它是"每层把同一份激活重新量化"还是"每个权重块一次"，
-  没有核实；若前者，可复用同一份 int8 H 省掉大部分。
+- `requant` 96.2 ms：**已核实是权重，不是激活。** `launch_linear_mma` 每次调用都跑
+  `requant_kernel`（`ggml_linear.cu:607-625`），把 `w.qdata` 整份重解成 int8 到共享的 `mma_shadow`，
+  然后才 GEMM。推理期权重不变，理论上可缓存，但 `mma_shadow` 是全局共享缓冲，要缓存就得给每个
+  dense 权重单独的 int8 备份（显存 ≈ dense 权重的 1/2，需与 15 GiB 专家池一起算）。预期省 60–90 ms。
 - `dense linear` 348 次 × 中位 0.34 ms：先看是不是每层重复 launch 同一份权重（若是，可合批）。
 
 **未测**：tile 重构的实际收益（未做）；requant 的调用来源未追。
