@@ -9854,3 +9854,54 @@ host nan-probe  : 首个坏点是 gdn-recurrent-o，first=3360 = 32*105（chunk 
 **结论**：bug 已修，CH=32 首次与 CH=16 数值等价。但**性能无收益**（1.05k vs 1.06k，在噪声内）。原因是 CH=32 被迫把 DV 限到 32（台账 191 的 smem 上限），CTA 数翻倍、每 SM 只容 1 个 CTA，而且前向代入是每列 O(CH^2) 的单线程串行，抵掉了 chunk 数减半的收益。要拿到 TTFT 收益，下一步得先解决 DV=64 的 smem 预算（QkChunk/ControlChunk 的 stride 或 stage 数），再决定代入 vs mma 求逆。
 
 **当前状态**：`choose_chunk` 仍只接受 16；双臂门禁逐位；工作树只有上述两处修复。
+
+### 2026-12-02 217. DV=64 预算打通；剖析证明 CH=32 对 prefill 吞吐**没有**上升空间
+
+**做法（两处共享内存削减，合计 -16 KiB）**：
+1. `ControlChunk` 不再给 CH=32 带 `(I+L)^-1`：新增 `InversePlane<CH>`，CH=16 保持 `solve[CH*CH]`，CH=32 只留 1 元素占位；`solve` 移到结构体末尾（否则占位符会落在流向 recurrence 的整块拷贝中间）。prepare 对 CH=32 **整段跳过**三角求逆。
+2. CH=32 的前向代入改为**就地**：行 t 先读后写，它需要的 s<t 已是终值，所以不需要第二个 Delta 平面；`delta_out` 在 CH=32 缩成 1 元素，下游统一走 `const float* solved`。
+
+实测预算（`NINFER_GDN_STAGE_INFO=1`）：
+
+```
+[gdn-stage] ch=16 dv=64 smem=68608  ceiling=101376
+[gdn-stage] ch=32 dv=64 smem=100096 ceiling=101376
+```
+
+`launch()` 里加 `static_assert(shared_bytes <= 101376)`，以后改布局不会再变成运行时才暴露的启动失败。
+
+**验收**：
+- 双臂 24 id 仍逐位 = 金标准（含 CH=32/DV=64 首次上机）。
+- 4K + 逐层 nan 探针：CH=32/DV=64 坏层 0。
+- prepare 变快：CH=32 6.7 ms vs CH=16 10.1 ms（少了求逆）。
+
+**但吞吐没有变好**（同二进制交替三轮）：
+
+| | 4K prefill |
+|---|---|
+| CH=16 | 1.09k / 1.11k / 1.11k |
+| CH=32 | 1.07k / 1.08k / 1.05k |
+
+**nsys 剖析（4050 token 预填充，CUDA kernel 总时间）**：
+
+| | GPU 总 | chunk_recurrence | prepare | 递推占比 |
+|---|---|---|---|---|
+| CH=16 | 1788.7 ms | 19.2 ms（36 次，533 µs/层） | 10.1 ms | **1.1%** |
+| CH=32 | ~1860 ms | **100.6 ms**（36 次，2794 µs/层） | 6.7 ms | **5.4%** |
+
+CH=32 的 chunk 数只有一半（127 vs 254），单层却慢了 **5.2×** —— 逐 token 前向代入的代价远大于 chunk 数减半的收益：每层每 CTA 是 32×32/2 = 512 次串行 smem 读 + FMA，而 CH=16 走 mma 只要十几条。
+
+**由此推翻的前提**：GA 递推在 4K prefill 里只占 **1.1%**，即使把它做到无限快也只有 1.1% 的收益，**CH=32 在吞吐上没有上升空间**。而且递推与专家 GEMM 都随 token 线性增长，占比与上下文长度基本无关，长上下文也不会变。
+
+**真正的 4K prefill 构成（CH=16，GPU 时间）**：
+
+```
+routed_swiglu_gate_up <10>/<7>/<8>/<6>/<9> + down <3>/<4>   912.9 ms   51.0%
+ggml_linear_mma_kernel                                       193.2 ms   10.8%
+qsa sparse_gqa_mma_kernel（12 层）                           186.7 ms   10.4%
+hc mix up / hc norm                                           105.0 ms    5.9%
+requant_* + quantize_h_i8                                     115.5 ms    6.5%
+bf16_a16_mma / q5_rowsplit                                    101.0 ms    5.6%
+```
+
+**结论与建议**：CH=32 从此按“已修好的结构臂”保留（`choose_chunk` 仍只接受 16，需 `NINFER_GDN_CHUNK=32` 显式开启），不再作为 TTFT 手段。要动 TTFT 必须去专家路径（51%）——`routed_swiglu_gate_up_item_kernel` 在 4090 上 39 次调用占 270 ms，是单点最大的块。

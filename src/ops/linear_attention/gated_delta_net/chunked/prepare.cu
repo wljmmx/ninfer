@@ -143,22 +143,28 @@ __launch_bounds__(256, 2) void prepare_kernel(Arguments args, QkChunk<CH>* __res
         }
     }
     __syncthreads();
-    if (tid < 32) {
-        const int c = lane & (CH - 1);
+    // Ledger 217: only the 16-token arm multiplies by (I+L)^-1. The 32-token arm substitutes forward
+    // from `lower`/`beta` in the recurrence, so this warp-serial inversion is skipped outright.
+    if constexpr (CH == 16) {
+        if (tid < 32) {
+            const int c = lane & (CH - 1);
 #pragma unroll
-        for (int r = 0; r < CH; ++r) {
-            float value = r == c ? 1.0F : 0.0F;
+            for (int r = 0; r < CH; ++r) {
+                float value = r == c ? 1.0F : 0.0F;
 #pragma unroll
-            for (int j = 0; j < r; ++j)
-                value = fmaf(-sm.lower[r * CH + j], sm.control.solve[square_index<CH>(j, c)], value);
-            if (lane < CH) sm.control.solve[square_index<CH>(r, c)] = value;
-            __syncwarp();
+                for (int j = 0; j < r; ++j)
+                    value = fmaf(-sm.lower[r * CH + j], sm.control.inverse.solve[square_index<CH>(j, c)],
+                                 value);
+                if (lane < CH) sm.control.inverse.solve[square_index<CH>(r, c)] = value;
+                __syncwarp();
+            }
         }
+        __syncthreads();
+        for (int r = tid / 16; r < CH; r += 16)
+            for (int c = tid & 15; c < CH; c += 16)
+                sm.control.inverse.solve[square_index<CH>(r, c)] *= sm.beta[c];
+        __syncthreads();
     }
-    __syncthreads();
-    for (int r = tid / 16; r < CH; r += 16)
-        for (int c = tid & 15; c < CH; c += 16)
-            sm.control.solve[square_index<CH>(r, c)] *= sm.beta[c];
     // Ledger 198: publish the strict lower triangle and beta. sm.lower already carries beta_i
     // (written as beta[r] * value), which is exactly the coefficient the substitution subtracts.
     if constexpr (CH == 32) {
@@ -222,7 +228,8 @@ void launch_prepare_impl(const Arguments& args, char* qk, char* control, bool no
         std::fprintf(stderr,
                      "[gdn-dump] ch=%d solve0=%.6f solve1=%.6f mqk0=%.6f mqk1=%.6f prefix0=%.6f "
                      "suffix0=%.6f q0=%.6f q1=%.6f k0=%.6f k1=%.6f\n",
-                     CH, double(cp.solve[0]), double(cp.solve[1]), double(cp.mqk[0]),
+                     CH, double(cp.inverse.solve[0]),
+                     CH == 16 ? double(cp.inverse.solve[1]) : 0.0, double(cp.mqk[0]),
                      double(cp.mqk[1]), double(cp.prefix[0]), double(cp.suffix[0]),
                      __bfloat162float(qp.q[0]), __bfloat162float(qp.q[1]),
                      __bfloat162float(qp.k[0]), __bfloat162float(qp.k[1]));

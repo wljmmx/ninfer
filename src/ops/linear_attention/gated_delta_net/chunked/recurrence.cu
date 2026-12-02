@@ -3,6 +3,9 @@
 #include "ops/common/numeric/convert.cuh"
 #include "ops/common/cuda/mma.cuh"
 
+#include <cstdio>
+#include <cstdlib>
+
 namespace ninfer::ops::detail::gated_delta_net::chunked {
 namespace {
 
@@ -65,10 +68,12 @@ struct RecurrenceShared {
 
     float snapshot[kStateDim * DV];
     float delta[CH * DV];
-    // Ledger 188: Delta cannot be written back over R in place once the chunk has more than one
-    // token tile: matrix_delta reads all CH rows of R while it writes only its own 16, so tile 0
-    // would clobber rows tile 1 still needs. The second buffer costs CH*DV floats.
-    float delta_out[CH * DV];
+    // Ledger 188: the 16-token arm cannot write Delta back over R in place, because its mma reads all
+    // CH rows of R while writing only its own 16, so tile 0 would clobber rows tile 1 still needs.
+    // Ledger 217: the 32-token arm substitutes forward row by row instead - row t is read and then
+    // overwritten, and the rows it needs (s<t) are already final - so it needs no second plane.
+    // Dropping it at CH=32 is half of what fits DV=64 in shared memory.
+    float delta_out[CH == 32 ? 1 : CH * DV];
 };
 
 template <int CH, int DV>
@@ -236,6 +241,9 @@ void chunk_recurrence_kernel(
         }
 #endif
         float history[NPW][MT][4]{};
+        // Ledger 217: one name for "the solved Delta", wherever the arm put it - CH=16 writes the
+        // separate plane, CH=32 substituted in place over the residual.
+        const float* const solved = (CH == 32) ? sm.delta : sm.delta_out;
         // Ledger 183: Q@S, K@S, the residual, Delta and the output are per-token, so they run once
         // per 16-row token tile. The state update below stays outside and accumulates over the
         // tiles, so the recurrence order is unchanged. MT==1 is the original shape.
@@ -303,12 +311,13 @@ void chunk_recurrence_kernel(
         }
         __syncthreads();
 
-        // Each value tile reads only its own R columns, so R can become Delta in place.
+        // Each value tile reads only its own R columns, so R becomes Delta in place.
         if constexpr (CH == 32) {
             // Ledger 198: forward substitution (Strata's gdn_chunk_fwd), not an explicit inverse.
             // delta_t = beta_t R_t - sum_{s<t} lower[t][s] delta_s, written back in increasing t so the
-            // s<t values are already in delta_out. mt is the 16-row tile and mt increments, so the
-            // cross-tile terms are covered.
+            // s<t values are already final. mt is the 16-row tile and mt increments, so the cross-tile
+            // terms are covered. Ledger 217: the row is read before it is overwritten, so this is the
+            // same buffer - no separate Delta plane.
             for (int n = warp; n < NT; n += kWarps) {
                 for (int tl = 0; tl < 16; ++tl) {
                     const int ti = mt * 16 + tl;
@@ -317,9 +326,9 @@ void chunk_recurrence_kernel(
                         float d = p.beta[ti] * sm.delta[value_index<DV>(ti, col)];
                         for (int s = 0; s < ti; ++s) {
                             d -= p.lower[square_index<CH>(ti, s)] *
-                                 sm.delta_out[value_index<DV>(s, col)];
+                                 sm.delta[value_index<DV>(s, col)];
                         }
-                        sm.delta_out[value_index<DV>(ti, col)] = d;
+                        sm.delta[value_index<DV>(ti, col)] = d;
                     }
                 }
             }
@@ -327,7 +336,7 @@ void chunk_recurrence_kernel(
 #pragma unroll
         for (int n = warp; n < NT; n += kWarps) {
             float delta[4]{};
-            matrix_delta<CH, DV>(delta, p.solve, sm.delta, n, mt, lane);
+            matrix_delta<CH, DV>(delta, p.inverse.solve, sm.delta, n, mt, lane);
             const int col = n * 8 + t * 2;
             __syncwarp();
             store_vec(sm.delta_out + value_index<DV>(mt * 16 + g, col),
@@ -346,7 +355,7 @@ void chunk_recurrence_kernel(
                 history[ni][mt][1] *= p.prefix[mt * 16 + g];
                 history[ni][mt][2] *= p.prefix[mt * 16 + g + 8];
                 history[ni][mt][3] *= p.prefix[mt * 16 + g + 8];
-                matrix_delta<CH, DV>(history[ni][mt], p.mqk, sm.delta_out, n, mt, lane);
+                matrix_delta<CH, DV>(history[ni][mt], p.mqk, solved, n, mt, lane);
                 store_output<CH>(local, history[ni][mt], chunk, head, value_start, n, mt, lane);
             }
         } else if (warp >= NT && warp < 2 * NT) {
@@ -355,7 +364,7 @@ void chunk_recurrence_kernel(
             history[0][mt][1] *= p.prefix[mt * 16 + g];
             history[0][mt][2] *= p.prefix[mt * 16 + g + 8];
             history[0][mt][3] *= p.prefix[mt * 16 + g + 8];
-            matrix_delta<CH, DV>(history[0][mt], p.mqk, sm.delta_out, n, mt, lane);
+            matrix_delta<CH, DV>(history[0][mt], p.mqk, solved, n, mt, lane);
             store_output<CH>(local, history[0][mt], chunk, head, value_start, n, mt, lane);
         }
         } // for (mt)
@@ -371,14 +380,14 @@ void chunk_recurrence_kernel(
                 const int col = (n_start + ni * kWarps) * 8 + g;
                 const int rb  = mt * 16;
                 delta_b[ni][mt][0] =
-                    pack_bf16x2(p.suffix[rb + 2 * t] * sm.delta_out[value_index<DV>(rb + 2 * t, col)],
+                    pack_bf16x2(p.suffix[rb + 2 * t] * solved[value_index<DV>(rb + 2 * t, col)],
                                 p.suffix[rb + 2 * t + 1] *
-                                    sm.delta_out[value_index<DV>(rb + 2 * t + 1, col)]);
+                                    solved[value_index<DV>(rb + 2 * t + 1, col)]);
                 delta_b[ni][mt][1] =
                     pack_bf16x2(p.suffix[rb + 2 * t + 8] *
-                                    sm.delta_out[value_index<DV>(rb + 2 * t + 8, col)],
+                                    solved[value_index<DV>(rb + 2 * t + 8, col)],
                                 p.suffix[rb + 2 * t + 9] *
-                                    sm.delta_out[value_index<DV>(rb + 2 * t + 9, col)]);
+                                    solved[value_index<DV>(rb + 2 * t + 9, col)]);
             }
 #pragma unroll
         for (int mi = 0; mi < MPW; ++mi) {
@@ -443,6 +452,19 @@ template <int CH, int DV>
 void launch(const Arguments& args, const QkChunk<CH>* qk, const ControlChunk<CH>* control,
             cudaStream_t stream) {
     constexpr int shared_bytes = sizeof(RecurrenceShared<CH, DV>);
+    // sm_89 exposes 101376 B of opt-in dynamic shared memory per block. Every arm this launcher can
+    // select must stay inside it; the assertion keeps a future layout change from silently turning
+    // into a launch failure at runtime.
+    static_assert(shared_bytes <= 101376, "guided-delta recurrence stage exceeds sm_89 shared memory");
+    // Opt-in one-liner: which stripe the heuristic picked and how much of the budget it takes.
+    if (std::getenv("NINFER_GDN_STAGE_INFO") != nullptr) {
+        static bool once = false;
+        if (!once) {
+            once = true;
+            std::fprintf(stderr, "[gdn-stage] ch=%d dv=%d smem=%d ceiling=101376\n", CH, DV,
+                         shared_bytes);
+        }
+    }
     CUDA_CHECK(cudaFuncSetAttribute(chunk_recurrence_kernel<CH, DV>,
                                     cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
     const dim3 grid(args.value_heads * (kStateDim / DV), 1, static_cast<unsigned>(args.batch));
@@ -490,9 +512,11 @@ void launch_recurrence(int ch, const Arguments& args, const char* qk, const char
     // the output was all zeros. The width now selects the same template the workspace was built for.
     int dv = value_tile(args.value_heads, execution.multiprocessor_count);
     if (ch == 32) {
-        // Ledger 191: a 32-token chunk doubles QkChunk/ControlChunk, so DV=64 lands at 107520 B and
-        // sm_89's opt-in ceiling is 101376 (measured). DV<=32 keeps it at ~79 KB / ~65 KB.
-        if (dv > 32) { dv = 32; }
+        // Ledger 191 clamped this to 32 because a 32-token chunk doubled QkChunk/ControlChunk and
+        // DV=64 reached 107520 B against sm_89's 101376. Ledger 217 removed the inverse plane (4 KiB
+        // per stage) and the second Delta plane (8 KiB), so DV=64 now fits and the wide stripe is
+        // back; the static_assert in launch() proves the budget at compile time.
+        if (dv > 64) { dv = 64; }
         auto* q = reinterpret_cast<const QkChunk<32>*>(qk);
         auto* c = reinterpret_cast<const ControlChunk<32>*>(control);
         switch (dv) {

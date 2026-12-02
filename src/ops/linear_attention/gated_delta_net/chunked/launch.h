@@ -56,11 +56,25 @@ struct alignas(256) QkChunk {
     __nv_bfloat16 k[CH * kStateDim];
 };
 
+// Ledger 217: the inverse plane is width-dependent. CH=16 solves (I+L)^-1 and multiplies by it;
+// CH=32 substitutes forward over `lower`/`beta` and never consumes an inverse, so it carries a
+// one-element placeholder. That is 4 KiB per stage buffer (and again in the prepare workspace),
+// which is what buys DV=64 back inside sm_89's 101376-byte dynamic limit.
+template <int CH>
+struct InversePlane {
+    float solve[CH * CH];
+};
+template <>
+struct InversePlane<32> {
+    float solve[1];
+};
+
 template <int CH>
 struct alignas(256) ControlChunk {
     // With G_i = sum_{t<=i} g_t and L_ij = beta_i exp(G_i-G_j) dot(K_i,K_j), j<i:
-    // solve = (I+L)^-1 diag(beta), mqk_ij = exp(G_i-G_j) dot(Q_i,K_j), j<=i.
-    float solve[CH * CH];
+    // mqk_ij = exp(G_i-G_j) dot(Q_i,K_j), j<=i; solve = (I+L)^-1 diag(beta).
+    // The inverse sits last because CH=32 drops it: keeping it in front would leave the placeholder
+    // inside the bulk copy that ships the packet to the recurrence stage.
     float mqk[CH * CH];
     float prefix[CH]; // exp(G_i)
     float suffix[CH]; // exp(G_last-G_i)
@@ -71,6 +85,7 @@ struct alignas(256) ControlChunk {
     float lower[CH * CH];
     float beta[CH];
     std::uint32_t padding[32];
+    InversePlane<CH> inverse;
 };
 
 template <int CH>
