@@ -29,6 +29,7 @@
 #include "ops/moe/kernels/cuda/groupwise_int/launch.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -1642,6 +1643,296 @@ __global__ __launch_bounds__(kUpMmaThreads, 1)
     }
 }
 
+// -------------------------------------------------------------------------------------------------
+// Ledger 233: the f16 form of the routed gate/up mma, `NINFER_GATEUP_F16=1`, IQ3_XXS only.
+//
+// The int8 form above stages the codebook's codes as int8 and multiplies them with
+// `mma.sync.m16n8k32.s8`. This form stages the same codes as halves and multiplies them with
+// `mma.sync.m16n8k16.f32.f16.f16.f32`, which needs no int accumulator and therefore no
+// `kMmaMagic` bias term: the product is read straight out of the mma as floats.
+//
+// Numerics are the same integers, exactly. A code is |value| <= 255 with a sign and satisfies the
+// int8 operand the other form uses; a half holds any integer up to 2^11 exactly, the f16 product of
+// two such codes is exact in f32 (22 bits), and a 32-term sum of them is an integer below 2^19 - so
+// the f32 accumulator's partial sums are exact whatever order the tensor core adds them in, and the
+// epilogue's `scale_gate * scale_act * sum` is the same `fmaf` the int8 form performs on its
+// `int32` partial. The switch is off by default and the other encodings keep the int8 form.
+//
+// Why a 32-value step instead of the int8 form's 64: the group scale is a 32-value unit, so one step
+// is exactly one scale, one `ltid` thread decodes one 32-group's half, and the ring below can stage a
+// step ahead with a single `__syncthreads`. The staged row is 32 halves plus 8 halves of pad: 80
+// bytes, the same bank spread the int8 stage uses (20 banks a row, so the eight rows of an `ldmatrix`
+// land on disjoint banks), and 16-byte aligned at both k16 offsets.
+constexpr int kUpF16Stage   = 32;  // k values staged per step: one 32-value group
+constexpr int kUpF16Slots   = 3;   // ring depth: step+1 is loaded and decoded while step multiplies
+constexpr int kUpF16PitchH  = 40;  // halves a staged row occupies: 32 values + 8 (bank spread)
+constexpr int kUpF16Pitch   = kUpF16PitchH * 2;
+constexpr int kUpF16Threads = 256;
+
+// Two weight stages (gate, up) a slot, three slots, the route stage, and one float a scale.
+constexpr std::size_t up_f16_smem_bytes() noexcept {
+    return std::size_t(kUpF16Slots * 2) * kUpMmaRows * kUpF16Pitch +
+           std::size_t(kUpF16Slots) * kUpMmaRoutes * kUpF16Pitch +
+           std::size_t(kUpF16Slots * 2) * kUpMmaRows * sizeof(float) +
+           std::size_t(kUpF16Slots) * kUpMmaRoutes * sizeof(float);
+}
+
+// Eight codebook bytes with the group's sign bits applied, as halves. Same values `up_store8` writes.
+__device__ __forceinline__ void up_store8_f16(std::uint64_t entry, std::uint8_t signs,
+                                              __half* dst) noexcept {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int v = int(std::uint8_t(entry >> (8 * j)));
+        dst[j]      = __int2half_rn(((signs >> j) & 1u) != 0 ? -v : v);
+    }
+}
+
+// The bytes one thread needs for its 16 values of an IQ3_XXS 32-value group: the superblock's scale,
+// the group's sign selectors and scale nibble, and the four index bytes of the thread's half. Latched
+// before the step's mma and consumed after it, the same one-step lookahead the int8 path uses.
+struct UpF16Raw {
+    std::uint32_t d;
+    std::uint32_t aux;
+    std::uint32_t qp;
+};
+
+__device__ __forceinline__ UpF16Raw up_f16_load(const std::uint8_t* row, int k, int h) noexcept {
+    const std::uint8_t* sb = row + std::size_t(k >> 8) * 98;
+    const int g            = (k & 255) >> 5;
+    UpF16Raw r;
+    r.d   = load_u16a(sb);
+    r.aux = load_u32(sb + 66 + 4 * g);
+    r.qp  = load_u32(sb + 2 + 8 * g + 4 * h);
+    return r;
+}
+
+__device__ __forceinline__ void up_f16_decode(const UpF16Raw& r, int h, __half* dst,
+                                              float& scale) noexcept {
+    scale = half_to_float(std::uint16_t(r.d)) * (0.5f + float(r.aux >> 28)) * 0.5f;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int l              = 2 * h + j;
+        const std::uint8_t signs = kIq2xsSigns[(r.aux >> (7 * l)) & 127u];
+        const std::uint32_t g1   = kIq3xxsGrid[(r.qp >> (8 * (2 * j))) & 0xffu];
+        const std::uint32_t g2   = kIq3xxsGrid[(r.qp >> (8 * (2 * j + 1))) & 0xffu];
+        up_store8_f16(std::uint64_t(g1) | (std::uint64_t(g2) << 32), signs, dst + 8 * j);
+    }
+}
+
+// One i-block of one job in the f16 form: 64 i rows against the job's 64 routes, 32 k values a step.
+// Warp `w` owns routes 8w..8w+7 (one n8 tile), and inside it the thread map is the int8 kernel's:
+// `g`/`c` pick the two rows and the two-route pair of the four f32 accumulators, `lm`/`l8` address the
+// 16x16 A tiles. The weight and route stages are loaded for step+1 at the top of step and written to
+// the ring's free slot after the mma, so one `__syncthreads` at the bottom of the step both publishes
+// the new slot and releases the one two steps back.
+__device__ void gate_up_f16_item(const std::int8_t* x_codes, const float* x_scales, int hidden,
+                                 int intermediate, ExpertBanks banks,
+                                 const std::int32_t* route_tokens, const std::int32_t* expert_offsets,
+                                 const std::int32_t* job_experts, const std::int32_t* job_columns,
+                                 const moe_cuda::groupwise_int::GroupedInfo* info, int columns,
+                                 int experts, ExpertSubsetKind subset_kind, const std::int32_t* mask,
+                                 const std::int32_t* ready, __nv_bfloat16* products, int job, int ibase,
+                                 std::uint8_t* up_f16_smem) {
+    if (info->direct != 0 || job >= info->jobs) { return; }
+    const int expert = job_experts[job];
+    if (ready != nullptr && (expert < 0 || expert >= experts || ready[expert] == 0)) { return; }
+    const int base   = expert_offsets[expert];
+    const int count  = expert_offsets[expert + 1] - base;
+    const int first  = base + job_columns[job];
+    const int last   = min(first + columns, base + count);
+    const bool valid = expert >= 0 && expert < experts && participates(subset_kind, mask, expert);
+    if (!valid) { return; }
+    if (ibase >= intermediate) { return; }
+    const int routes = last - first;
+    const int chunks = min(routes, kUpMmaRoutes);
+
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int g    = lane >> 2;
+    const int c    = lane & 3;
+    const int lm   = lane >> 3;
+    const int l8   = lane & 7;
+
+    int64_t gate_row = 0;
+    int64_t up_row   = 0;
+    const std::uint8_t* gr = expert_base(banks.gate, expert, gate_row);
+    const std::uint8_t* ur = expert_base(banks.up, expert, up_row);
+    const int gate_bytes   = int(gate_row);
+    const int up_bytes     = int(up_row);
+
+    __half* aw = reinterpret_cast<__half*>(up_f16_smem);
+    __half* ab =
+        aw + std::size_t(kUpF16Slots * 2) * kUpMmaRows * kUpF16PitchH;
+    float* wsc =
+        reinterpret_cast<float*>(ab + std::size_t(kUpF16Slots) * kUpMmaRoutes * kUpF16PitchH);
+    float* asc = wsc + std::size_t(kUpF16Slots * 2) * kUpMmaRows;
+
+    // Two threads a weight row (one 16-value half of the k32 each), four threads a route (eight codes
+    // each). One i-block per CTA, so the maps cover the block exactly.
+    const int amat  = (tid >> 7) & 1;
+    const int arow  = (tid & 127) >> 1;
+    const int ahalf = tid & 1;
+    const std::uint8_t* arowp = amat == 0 ? gr + std::size_t(ibase + arow) * std::size_t(gate_bytes)
+                                          : ur + std::size_t(ibase + arow) * std::size_t(up_bytes);
+    const int brow   = tid >> 2;
+    const int bchunk = tid & 3;
+    const int groups = hidden / 32;
+
+    // The route's own token row is fixed for the whole item, so its int8 codes and scales are read
+    // once from the quantised layer input - the same operands the int8 form's cp.async copies.
+    const int p_r             = first + min(brow, chunks - 1);
+    const int tok             = route_tokens[p_r];
+    const std::int8_t* x_row  = x_codes + std::size_t(tok) * std::size_t(hidden);
+    const float* x_row_s      = x_scales + std::size_t(tok) * std::size_t(groups);
+
+    const auto a_store = [&](std::uint64_t codes, float s, int slot) {
+        __align__(16) __half hv[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            hv[j] = __int2half_rn(int(std::int8_t(std::uint8_t(codes >> (8 * j)))));
+        }
+        __half* dst = ab + std::size_t(slot * kUpMmaRoutes + brow) * kUpF16PitchH + 8 * bchunk;
+        *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(hv);
+        asc[slot * kUpMmaRoutes + brow] = s;
+    };
+    const auto w_store = [&](const UpF16Raw& r, int slot) {
+        __align__(16) __half hv[16];
+        float scale = 0.0f;
+        up_f16_decode(r, ahalf, hv, scale);
+        __half* dst = aw + std::size_t(slot * 2 + amat) * kUpMmaRows * kUpF16PitchH +
+                      std::size_t(arow) * kUpF16PitchH + 16 * ahalf;
+        *reinterpret_cast<uint4*>(dst)     = *reinterpret_cast<const uint4*>(hv);
+        *reinterpret_cast<uint4*>(dst + 8) = *reinterpret_cast<const uint4*>(hv + 8);
+        wsc[(slot * 2 + amat) * kUpMmaRows + arow] = scale;
+    };
+
+    float accg[4][4]{};
+    float accu[4][4]{};
+    const int a_row  = 8 * (lm & 1) + l8;
+    const int a_kt   = 8 * (lm >> 1);
+    const int b_kt   = 8 * ((lane >> 3) & 1);
+    const int warp_n = warp;
+
+    const int steps = hidden / kUpF16Stage;
+    {
+        const UpF16Raw w0 = up_f16_load(arowp, 0, ahalf);
+        const std::uint64_t c0 =
+            *reinterpret_cast<const std::uint64_t*>(x_row + 8 * bchunk);
+        w_store(w0, 0);
+        a_store(c0, x_row_s[0], 0);
+    }
+    __syncthreads();
+
+    for (int step = 0; step < steps; ++step) {
+        const int slot = step % kUpF16Slots;
+        const int next = step + 1;
+        UpF16Raw wr{};
+        std::uint64_t cr = 0;
+        float sr         = 0.0f;
+        if (next < steps) {
+            wr = up_f16_load(arowp, next * kUpF16Stage, ahalf);
+            cr = *reinterpret_cast<const std::uint64_t*>(x_row + next * kUpF16Stage + 8 * bchunk);
+            sr = x_row_s[next];
+        }
+
+        const __half* wg = aw + std::size_t(slot * 2 + 0) * kUpMmaRows * kUpF16PitchH;
+        const __half* wu = aw + std::size_t(slot * 2 + 1) * kUpMmaRows * kUpF16PitchH;
+        const __half* bb = ab + std::size_t(slot) * kUpMmaRoutes * kUpF16PitchH;
+        const int b_row  = 8 * warp_n + l8;
+        const auto bs = [&](int col) {
+            return static_cast<unsigned>(
+                __cvta_generic_to_shared(&bb[b_row * kUpF16PitchH + col]));
+        };
+        const auto as = [&](const __half* w, int row, int col) {
+            return static_cast<unsigned>(
+                __cvta_generic_to_shared(&w[row * kUpF16PitchH + col]));
+        };
+        unsigned b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+        common::ldmatrix_x2(b0, b1, bs(b_kt));
+        common::ldmatrix_x2(b2, b3, bs(16 + b_kt));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row = 16 * i + a_row;
+            unsigned g0 = 0, g1 = 0, g2 = 0, g3 = 0;
+            unsigned e0 = 0, e1 = 0, e2 = 0, e3 = 0;
+            common::ldmatrix_x4(g0, g1, g2, g3, as(wg, row, a_kt));
+            common::ldmatrix_x4(e0, e1, e2, e3, as(wu, row, a_kt));
+            float dg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float du[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            common::mma_f16(dg[0], dg[1], dg[2], dg[3], g0, g1, g2, g3, b0, b1);
+            common::mma_f16(du[0], du[1], du[2], du[3], e0, e1, e2, e3, b0, b1);
+            common::ldmatrix_x4(g0, g1, g2, g3, as(wg, row, 16 + a_kt));
+            common::ldmatrix_x4(e0, e1, e2, e3, as(wu, row, 16 + a_kt));
+            common::mma_f16(dg[0], dg[1], dg[2], dg[3], g0, g1, g2, g3, b2, b3);
+            common::mma_f16(du[0], du[1], du[2], du[3], e0, e1, e2, e3, b2, b3);
+            const int r0    = 16 * i + g;
+            const int n0    = 8 * warp_n + 2 * c;
+            const float wg0 = wsc[(slot * 2 + 0) * kUpMmaRows + r0];
+            const float wg8 = wsc[(slot * 2 + 0) * kUpMmaRows + r0 + 8];
+            const float wu0 = wsc[(slot * 2 + 1) * kUpMmaRows + r0];
+            const float wu8 = wsc[(slot * 2 + 1) * kUpMmaRows + r0 + 8];
+            const float ag0 = asc[slot * kUpMmaRoutes + n0];
+            const float ag1 = asc[slot * kUpMmaRoutes + n0 + 1];
+            accg[i][0] = fmaf(wg0 * ag0, dg[0], accg[i][0]);
+            accg[i][1] = fmaf(wg0 * ag1, dg[1], accg[i][1]);
+            accg[i][2] = fmaf(wg8 * ag0, dg[2], accg[i][2]);
+            accg[i][3] = fmaf(wg8 * ag1, dg[3], accg[i][3]);
+            accu[i][0] = fmaf(wu0 * ag0, du[0], accu[i][0]);
+            accu[i][1] = fmaf(wu0 * ag1, du[1], accu[i][1]);
+            accu[i][2] = fmaf(wu8 * ag0, du[2], accu[i][2]);
+            accu[i][3] = fmaf(wu8 * ag1, du[3], accu[i][3]);
+        }
+        if (next < steps) {
+            const int nslot = next % kUpF16Slots;
+            w_store(wr, nslot);
+            a_store(cr, sr, nslot);
+        }
+        __syncthreads();
+    }
+
+    // SiLU(gate) * up per (route, i), where the int8 form writes it: one bf16 product a (packed route,
+    // i), the operand the down pass and the int8 H quantiser both read.
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int r0   = 16 * i + g;
+        const int col0 = 8 * warp_n + 2 * c;
+        __nv_bfloat16* row0 =
+            products + std::size_t(first + col0) * std::size_t(intermediate) + ibase;
+        if (col0 < chunks) {
+            row0[r0]     = swiglu(accg[i][0], accu[i][0]);
+            row0[r0 + 8] = swiglu(accg[i][2], accu[i][2]);
+        }
+        if (col0 + 1 < chunks) {
+            __nv_bfloat16* row1 = row0 + std::size_t(intermediate);
+            row1[r0]            = swiglu(accg[i][1], accu[i][1]);
+            row1[r0 + 8]        = swiglu(accg[i][3], accu[i][3]);
+        }
+    }
+}
+
+// The item launcher: one launch claiming (job, i-block) items, the same claim the int8 form makes.
+// 124 registers is the margin that actually buys two 256-thread blocks (ledger 229: 128 exactly fills
+// the file and the hardware still schedules one); `__launch_bounds__` cannot be combined with it.
+__global__ __maxnreg__(124) void
+routed_swiglu_gate_up_item_f16_kernel(
+    const std::int8_t* x_codes, const float* x_scales, int hidden, int intermediate,
+    ExpertBanks banks, const std::int32_t* route_tokens, const std::int32_t* expert_offsets,
+    const std::int32_t* job_experts, const std::int32_t* job_columns,
+    const moe_cuda::groupwise_int::GroupedInfo* info, int columns, int experts,
+    ExpertSubsetKind subset_kind, const std::int32_t* mask, const std::int32_t* ready,
+    __nv_bfloat16* products) {
+    extern __shared__ __align__(16) std::uint8_t up_f16_smem[];
+    const int i_pairs = intermediate / kUpMmaRows;
+    const int total   = info->jobs * i_pairs;
+    for (int item = blockIdx.x; item < total; item += gridDim.x) {
+        gate_up_f16_item(x_codes, x_scales, hidden, intermediate, banks, route_tokens,
+                         expert_offsets, job_experts, job_columns, info, columns, experts,
+                         subset_kind, mask, ready, products, item / i_pairs,
+                         (item % i_pairs) * kUpMmaRows, up_f16_smem);
+    }
+}
+
 template <int DTYPE>
 __global__ void routed_swiglu_gate_up_mma_kernel(
     const std::int8_t* x_codes, const float* x_scales, int hidden, int intermediate,
@@ -2001,44 +2292,70 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
         if (expert_item && up_items > 0) {
             // P1-A′: one launch claiming (job, i-block) items; see the kernel's note.
             const dim3 ugrid(std::min(up_items, 4096), 1, 1);
-            kernel_census_note("ggml::routed_swiglu_gate_up_item", tokens, up_items);
-#define NINFER_LAUNCH_UP_MMA(T, R, G)                                                             \
-    do {                                                                                         \
-        static const bool reserved = [] {                                                         \
-            CUDA_CHECK(cudaFuncSetAttribute(routed_swiglu_gate_up_item_kernel<T, R>,              \
-                                            cudaFuncAttributeMaxDynamicSharedMemorySize,          \
-                                            int(up_mma_smem_bytes<R>())));                        \
-            CUDA_CHECK(cudaFuncSetAttribute(routed_swiglu_gate_up_item_kernel<T, R>,              \
-                                            cudaFuncAttributePreferredSharedMemoryCarveout,        \
-                                            100));                                                \
-            return true;                                                                          \
-        }();                                                                                      \
-        (void)reserved;                                                                           \
-        routed_swiglu_gate_up_item_kernel<T, R><<<G, kUpMmaThreads, up_smem, stream>>>(            \
-            x_codes, x_scales, hidden, intermediate, banks, groups.tokens, groups.offsets,         \
-            groups.job_experts, groups.job_columns, groups.info, block, experts, subset.kind,      \
-            mask_ptr, ready, products);                                                            \
-    } while (0)
-            if (route_tile == 128) {
-                switch (banks.gate.type) {
-                case 6: NINFER_LAUNCH_UP_MMA(6, 128, ugrid); break;
-                case 7: NINFER_LAUNCH_UP_MMA(7, 128, ugrid); break;
-                case 8: NINFER_LAUNCH_UP_MMA(8, 128, ugrid); break;
-                case 9: NINFER_LAUNCH_UP_MMA(9, 128, ugrid); break;
-                case 10: NINFER_LAUNCH_UP_MMA(10, 128, ugrid); break;
-                default: break;
-                }
+            // Ledger 233: the f16 form, an opt-in experiment over IQ3_XXS only (see the kernel's
+            // note). Everything else, and the default, keeps the int8 mma the rest of the file uses.
+            static const bool gate_f16 = [] {
+                const char* v = std::getenv("NINFER_GATEUP_F16");
+                return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
+            }();
+            if (gate_f16 && banks.gate.type == 9 && route_tile == 64) {
+                const std::size_t f16_smem = up_f16_smem_bytes();
+                static const bool f16_reserved = [f16_smem] {
+                    CUDA_CHECK(cudaFuncSetAttribute(routed_swiglu_gate_up_item_f16_kernel,
+                                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                    int(f16_smem)));
+                    CUDA_CHECK(cudaFuncSetAttribute(routed_swiglu_gate_up_item_f16_kernel,
+                                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                    100));
+                    return true;
+                }();
+                (void)f16_reserved;
+                kernel_census_note("ggml::routed_swiglu_gate_up_item_f16", tokens, up_items);
+                routed_swiglu_gate_up_item_f16_kernel<<<ugrid, kUpF16Threads, f16_smem, stream>>>(
+                    x_codes, x_scales, hidden, intermediate, banks, groups.tokens, groups.offsets,
+                    groups.job_experts, groups.job_columns, groups.info, block, experts, subset.kind,
+                    mask_ptr, ready, products);
+                CUDA_CHECK(cudaGetLastError());
             } else {
-                switch (banks.gate.type) {
-                case 6: NINFER_LAUNCH_UP_MMA(6, 64, ugrid); break;
-                case 7: NINFER_LAUNCH_UP_MMA(7, 64, ugrid); break;
-                case 8: NINFER_LAUNCH_UP_MMA(8, 64, ugrid); break;
-                case 9: NINFER_LAUNCH_UP_MMA(9, 64, ugrid); break;
-                case 10: NINFER_LAUNCH_UP_MMA(10, 64, ugrid); break;
-                default: break;
+                kernel_census_note("ggml::routed_swiglu_gate_up_item", tokens, up_items);
+#define NINFER_LAUNCH_UP_MMA(T, R, G)                                                             \
+    do {                                                                                             \
+        static const bool reserved = [] {                                                            \
+            CUDA_CHECK(cudaFuncSetAttribute(routed_swiglu_gate_up_item_kernel<T, R>,                 \
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,             \
+                                            int(up_mma_smem_bytes<R>())));                           \
+            CUDA_CHECK(cudaFuncSetAttribute(routed_swiglu_gate_up_item_kernel<T, R>,                 \
+                                            cudaFuncAttributePreferredSharedMemoryCarveout,          \
+                                            100));                                                   \
+            return true;                                                                             \
+        }();                                                                                         \
+        (void)reserved;                                                                              \
+        routed_swiglu_gate_up_item_kernel<T, R><<<G, kUpMmaThreads, up_smem, stream>>>(               \
+            x_codes, x_scales, hidden, intermediate, banks, groups.tokens, groups.offsets,            \
+            groups.job_experts, groups.job_columns, groups.info, block, experts, subset.kind,         \
+            mask_ptr, ready, products);                                                               \
+    } while (0)
+                if (route_tile == 128) {
+                    switch (banks.gate.type) {
+                    case 6: NINFER_LAUNCH_UP_MMA(6, 128, ugrid); break;
+                    case 7: NINFER_LAUNCH_UP_MMA(7, 128, ugrid); break;
+                    case 8: NINFER_LAUNCH_UP_MMA(8, 128, ugrid); break;
+                    case 9: NINFER_LAUNCH_UP_MMA(9, 128, ugrid); break;
+                    case 10: NINFER_LAUNCH_UP_MMA(10, 128, ugrid); break;
+                    default: break;
+                    }
+                } else {
+                    switch (banks.gate.type) {
+                    case 6: NINFER_LAUNCH_UP_MMA(6, 64, ugrid); break;
+                    case 7: NINFER_LAUNCH_UP_MMA(7, 64, ugrid); break;
+                    case 8: NINFER_LAUNCH_UP_MMA(8, 64, ugrid); break;
+                    case 9: NINFER_LAUNCH_UP_MMA(9, 64, ugrid); break;
+                    case 10: NINFER_LAUNCH_UP_MMA(10, 64, ugrid); break;
+                    default: break;
+                    }
                 }
-            }
 #undef NINFER_LAUNCH_UP_MMA
+            }
         } else {
             const dim3 ugrid(up_i_pairs, jobs);
             kernel_census_note("ggml::routed_swiglu_gate_up_mma", tokens, ugrid.x * jobs);
