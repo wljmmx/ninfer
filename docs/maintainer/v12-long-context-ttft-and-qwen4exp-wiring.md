@@ -10578,3 +10578,42 @@ ALU 23.0%、LSU 28.8%、DRAM 10.7%、SM 38.9%
 **下一轮第一步（不改行为、可单独验证）**：给 `ExpertCache` 加 `slots_in_flight()` / `keys_in_flight_capacity()` 两个只读查询 + 一行日志，用 4K 长提示量出"每层在飞键数的实际峰值"与上限的比值——这个比值直接决定"提前一段"是否可行，也决定要不要加主机 arena。**必须用 4K 验，57 token 门禁对这类资源错误是盲的**（242 已证）。
 
 **当前代码不变**：704020f29，4K 1.15k，门禁逐位。
+### 2026-12-02 244. 为什么 page 模式还要过主机 arena；以及"层内提前 pick"的完整设计
+
+**先纠正一个链路误解**。pageable 指的是**主机侧驻留层用普通（可换页）RAM**，不是"直接从文件页送显存"。实际链路是：
+
+```
+模型文件(SSD) → host arena(普通 RAM，按槽位 commit，9613/73728 条目) → pinned staging slab(环，turns=8) → DMA → VRAM slot
+```
+
+证据：`[host] pageable arena reserved 6109 MiB ... ordinary RAM, committed one slot per fill, no Device alias; uploads go through the pinned staging ring`；`[upload-src] turn ram=15.380MB ssd=5.352MB` 说明**同一个 ring 里既有来自 RAM 的也有来自 SSD 的**——arena 的作用是"让热专家留在 RAM，不必回读 32 GB 文件"，它不是文件的另一份拷贝，而是 RAM 驻留层。DMA 之所以不能直接从 arena 发，是因为 pageable 内存上的 `cudaMemcpyAsync` 由驱动内部再暂存一次、且对主机是同步的（这正是我们量到的 1.8 GB/s），所以代码显式加了 pinned ring。
+
+**设计：层内提前 pick（提前一段，预算受限，可退化）**
+
+不变量（按 241/242 的教训逐条列出）：
+- **I1** `ExpertCache` 只有一份 required 集合（`prepare` 存、`wait_for_progress` 排空）。→ 双缓冲 `set[2]`：keys、bank 边界、turn 事件范围、`pending_mask`、`published`。
+- **I2** 主机 arena 在飞槽位有预算（242：9537 全在飞即抛错）。→ `prepare` 返回"被接受的键数"，并提供 `free_key_budget()`；**提前量 = min(1 段, 预算)**，不足则原地退化（提前 0 段＝现行为）。
+- **I3** 已 publish 未消费的 slot 不得被 pick；evict 按两集合 union 保守处理（`expert_stream.cpp:6836-6846` 记过同一坑）。
+- **I4** `uploads_settled()`/`last_uploaded()` 必须按集合归属，不能跨集合结算。
+
+接口（`ExpertCache`）：
+```
+std::size_t prepare(keys, stream, int set);      // 返回被接受键数（改动 1）
+void        wait_for_progress(stream, int set);  // 只排空该集合（改动 1）
+std::size_t free_key_budget() const;             // 只读
+```
+
+调度（`expert_stream.cpp:4988-5024`）：
+```
+for k in runs:  prepare(run[k], set=k&1)            // 先发下一段的字节
+for k in runs:  wait(set=k&1); rebase; publish(k); hook(k)   // 再按序消费
+预算不足时：prepare 返回 < 请求 → 该段退回"prepare+wait 紧邻"的旧形态
+```
+
+实施步骤（每步独立可验，失败回退代价最小）：
+1. **只加查询 + 让 prepare 返回 accepted（零行为变化）** → 4K 量出"每层在飞峰值 / 上限"的比值。这一步决定后面能提前多少。
+2. **impl_ 双缓冲（prepare/wait 带集合号），调用仍是一段一 wait** → 门禁 + 4K **不变**即算通过（纯重构验证）。
+3. **循环改为提前 1 段 + 预算退化** → 24 id 门禁 + **4K 长提示**（必须，242 证明门禁对资源错误是盲的）+ PPL 7.441868 逐位。
+4. 视第 1 步的比值决定是否单独扩容 host arena（为实测需求加，不为绕断言加）。
+
+预期：`ensure` 8.57 ms × 48 层 ≈ 411 ms；能重叠的上限就是拷贝本身，且要求"段内计算 ≥ 拷贝"，故现实预期 **250–350 ms**（4K 1.15k → 约 1.28–1.33k）。若第 1 步量出预算只够提前很小一段，则收益按比例缩小——**先量再定，不先改调度**。
