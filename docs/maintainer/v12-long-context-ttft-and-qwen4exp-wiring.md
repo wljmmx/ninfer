@@ -9481,3 +9481,20 @@ CH32: ws=[17c74aef00,17c765af00)  out=[17c7409f00,17c74aef00)  overlap=0
 3. 当前收益（串行 254 -> 127 步）尚未被证明能转化成吞吐 —— 即使 CH=32 跑通，delta 计算会从 mma 退化为逐 token FMA（前向代入），可能抵消收益。
 
 **当前状态**：`choose_chunk` 只接受 16；24 id 逐位；4K 波动 **1.09–1.27k**；`NINFER_GDN_STATE_CHECK` 保留（含 `[gdn-ws]`/`[gdn-ov]` 校验，opt-in）。
+
+### 2026-12-01 201. memcheck 干净：CH=32 不是非法内存访问；initcheck 超时（24 token 太慢）
+
+**工具链（CUDA 13.5 自带）**：
+
+- `compute-sanitizer --tool memcheck` 跑 CH=32 的 gate24，**只有 4 个错误，全部是退出阶段的 `cudaFreeHost` / `cudaErrorDevicesUnavailable`**（设备在进程收尾时已不可用），**没有任何 `Invalid global read/write`、越界或未初始化访问**；
+- `--tool initcheck` 在 840 s 内未完成（24 token 在该工具下太慢），已终止。
+
+**结论**：CH=32 的 nan **不是非法内存访问**。结合台账 199/200（分配精确、零重叠），内存侧可以结案。
+
+**因此只剩两类可能**：
+1. **未初始化内存的合法访问**（initcheck 未跑完，未能排除）——例如某个 buffer 的尾部（`t >= tokens`）按 `chunk` 边界被读；
+2. **纯数值**（`inf`/`0/0`）在 GDN 之外的某个 op 里产生，而 GDN 自己的 out/state 都 finite。
+
+**下一步（成本可控）**：把 initcheck 换成 `--tool memcheck --check-api-memory-access yes` 之外的更轻配置，或**缩小到单层**（`--max-new 1` + 只跑 prefill 前 3 层）把 initcheck 跑完；也可以直接给 `workspace::gdn_recurrent_output` 的尾部显式清零（`t >= tokens` 部分），看 CH=32 的 nan 是否消失——这是"未初始化尾部"假设的一次性检验，改动极小。
+
+**当前状态**：`choose_chunk` 只接受 16；24 id 逐位；工作树干净。

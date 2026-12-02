@@ -375,11 +375,24 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
                                std::size_t(out.ne[2]) * sizeof(__nv_bfloat16);
         const auto out_hi = out_lo + out_bytes;
         const bool overlap = ws_lo < out_hi && out_lo < ws_hi;
+        // Ledger 201: q/k/v are views into the same work_ arena, so they must be checked too - if the
+        // (larger, on CH=32) GDN workspace were laid over them, GDN itself would read clean on its own
+        // buffers while the next layer sees a corrupted hidden.
+        const auto q_lo = reinterpret_cast<std::uintptr_t>(q.data);
+        const auto q_hi = q_lo + std::size_t(q.ne[0]) * std::size_t(q.ne[1]) *
+                                    std::size_t(q.ne[2]) * sizeof(__nv_bfloat16);
+        const auto v_lo = reinterpret_cast<std::uintptr_t>(v.data);
+        const auto v_hi = v_lo + std::size_t(v.ne[0]) * std::size_t(v.ne[1]) *
+                                    std::size_t(v.ne[2]) * sizeof(__nv_bfloat16);
         std::fprintf(stderr,
-                     "[gdn-ov] ch=%d ws=[%llx,%llx) out=[%llx,%llx) overlap=%d\n", chunk_width,
-                     static_cast<unsigned long long>(ws_lo), static_cast<unsigned long long>(ws_hi),
-                     static_cast<unsigned long long>(out_lo), static_cast<unsigned long long>(out_hi),
-                     int(overlap));
+                     "[gdn-ov] ch=%d ws=[%llx,%llx) out=[%llx,%llx) q=[%llx,%llx) v=[%llx,%llx) "
+                     "ov_out=%d ov_q=%d ov_v=%d\n",
+                     chunk_width, static_cast<unsigned long long>(ws_lo),
+                     static_cast<unsigned long long>(ws_hi), static_cast<unsigned long long>(out_lo),
+                     static_cast<unsigned long long>(out_hi), static_cast<unsigned long long>(q_lo),
+                     static_cast<unsigned long long>(q_hi), static_cast<unsigned long long>(v_lo),
+                     static_cast<unsigned long long>(v_hi), int(overlap),
+                     int(ws_lo < q_hi && q_lo < ws_hi), int(ws_lo < v_hi && v_lo < ws_hi));
         std::fflush(stderr);
     }
     // The single-lane form is the batch form's B=1 dense case: width == tokens, no mask, and the
