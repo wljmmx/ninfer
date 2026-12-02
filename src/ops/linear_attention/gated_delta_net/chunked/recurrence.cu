@@ -498,6 +498,23 @@ void launch(const Arguments& args, const QkChunk<CH>* qk, const ControlChunk<CH>
                          shared_bytes);
         }
     }
+    // Ledger 219: what the wider chunks would cost, so the budget question is answered by the type
+    // system instead of by hand arithmetic. Pure sizeof, no kernels are instantiated.
+    if (std::getenv("NINFER_GDN_SIZES") != nullptr) {
+        static bool once = false;
+        if (!once) {
+            once = true;
+            std::fprintf(stderr,
+                         "[gdn-sizes] shared 16/64=%zu 32/64=%zu 64/64=%zu 64/32=%zu 128/64=%zu | "
+                         "qk 16=%zu 32=%zu 64=%zu 128=%zu | ctrl 16=%zu 32=%zu 64=%zu 128=%zu\n",
+                         sizeof(RecurrenceShared<16, 64>), sizeof(RecurrenceShared<32, 64>),
+                         sizeof(RecurrenceShared<64, 64>), sizeof(RecurrenceShared<64, 32>),
+                         sizeof(RecurrenceShared<128, 64>), sizeof(QkChunk<16>), sizeof(QkChunk<32>),
+                         sizeof(QkChunk<64>), sizeof(QkChunk<128>), sizeof(ControlChunk<16>),
+                         sizeof(ControlChunk<32>), sizeof(ControlChunk<64>),
+                         sizeof(ControlChunk<128>));
+        }
+    }
     CUDA_CHECK(cudaFuncSetAttribute(chunk_recurrence_kernel<CH, DV>,
                                     cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
     const dim3 grid(args.value_heads * (kStateDim / DV), 1, static_cast<unsigned>(args.batch));

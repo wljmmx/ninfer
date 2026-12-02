@@ -134,10 +134,15 @@ __host__ __device__ constexpr int square_index(int row, int col) {
 
 // Which width this launch uses. 16 is the shipped default; the environment override exists so the
 // arms can be compared on one binary.
+// Ledger 219: only widths that both launchers instantiate are accepted. 64 used to pass this check,
+// which sized the workspace for 64-token chunks and then ran the 16-token kernels over it - a silent
+// out-of-bounds write (4 MB of packets into a 2 MB region at 4K), the same mismatch class as ledger
+// 190 in the opposite direction. 64 does not fit anyway: measured 214528 B as the structure stands,
+// and 107.5 KB even as a 4-block solve with a single stage buffer, against sm_89's 101376.
 inline int choose_chunk(int tokens) {
     if (const char* v = std::getenv("NINFER_GDN_CHUNK")) {
         const int c = std::atoi(v);
-        if (c == 16 || c == 32 || c == 64) { return c; }
+        if (c == 16 || c == 32) { return c; }
     }
     (void)tokens;
     return 16;
@@ -170,7 +175,8 @@ inline WorkspaceLayout workspace_layout(int ch, int qk_heads, int value_heads, i
         throw std::invalid_argument("GDN chunk workspace: batch must be positive");
     }
     if (ch == 32) { return detail::workspace_layout_impl<32>(qk_heads, value_heads, tokens, batch); }
-    if (ch == 64) { return detail::workspace_layout_impl<64>(qk_heads, value_heads, tokens, batch); }
+    // Ledger 219: no CH=64 arm - the launchers do not instantiate it and the stage does not fit in
+    // shared memory. Anything else resolves to 16, never to a width only half the pipeline knows.
     return detail::workspace_layout_impl<16>(qk_heads, value_heads, tokens, batch);
 }
 
