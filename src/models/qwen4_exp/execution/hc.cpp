@@ -72,6 +72,26 @@ void TextContext::hc_combine(const Tensor& product, const Tensor& norm_weight,
     const auto weight  = norm_weight.view({width, streams});
     // residual += injection * product, then the grouped norm of the result for the next block.
     // The residual aliases itself in place, which the Op admits exactly.
+    // Ledger 207: targeted dump around the failing token (31 = chunk-1 on the CH=32 arm). Prints the
+    // two operands and the result at tokens 30..34 so the arms can be compared value by value.
+    if (std::getenv("NINFER_HC_DUMP") != nullptr) {
+        const int T = tokens;
+        const std::size_t pn = std::size_t(width) * std::size_t(T);
+        const std::size_t rn = std::size_t(width) * std::size_t(streams) * std::size_t(T);
+        std::vector<__nv_bfloat16> hp(pn), hr(rn);
+        cudaMemcpy(hp.data(), product.data, pn * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost);
+        cudaMemcpy(hr.data(), residual.data, rn * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost);
+        for (int f = 0; f < 4; ++f) {
+            for (int t = 30; t <= 34 && t < T; ++t) {
+                const auto prod = __bfloat162float(hp[std::size_t(t) * width + f]);
+                const auto res0 =
+                    __bfloat162float(hr[std::size_t(f) * streams * T + std::size_t(t)]);
+                std::fprintf(stderr, "[hc-dump] f=%d t=%d prod=%.7g res_s0=%.7g\n", f, t,
+                             double(prod), double(res0));
+            }
+        }
+        std::fflush(stderr);
+    }
     ops::hc_combine_norm(residual, product, hc_.injection, weight, config_.rms_norm_eps, residual,
                          normed, ctx_.execution_view());
     // `normed` is the next block's input, so a per-layer dump of it walks the whole stack: the first

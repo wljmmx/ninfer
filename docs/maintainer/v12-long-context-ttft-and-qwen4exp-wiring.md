@@ -9640,3 +9640,30 @@ hc-normed sentinel-per-column (0x8080): 0:0 1:0 ... 54:0
 **下一步（唯一剩下的手段）**：**定向 dump**——在 `hc_combine` 前后，把 `product`（`[width, tokens]`）与 `residual`（`[width, streams, tokens]`）在 token 30..34、feature 0..7 的具体数值打出来，两臂并排对比。这需要改 `hc.cpp`（加一个 env 控制的 dump），是纯 host 侧检查。
 
 **当前状态**：`choose_chunk` 只接受 16；24 id 逐位。
+
+### 2026-12-01 207. 定向 dump：layer 2 的输入两臂正常、输出整列 nan —— nan 在 hc_combine_norm 内部；发现一处布局语义需要核对
+
+**定向 dump（`NINFER_HC_DUMP`，layer 2，feature 0..3，token 30..34）**：
+
+```
+CH16 f=0 t=30 prod=-0.01348877 res_s0=0.007141113
+     f=0 t=31 prod=-0.0112915  res_s0=0.0007896423
+CH32 f=0 t=30 prod=-0.01373291 res_s0=0.01708984
+     f=0 t=31 prod=-0.01251221 res_s0=0.003601074
+```
+
+**两臂的 `product` 与 `residual`（stream 0）在这些位置都是正常 finite 值、量级相同。** 而 `hc-normed` 在 token 31 是 **10240 个元素全 nan**（`elements=10240, first_row=0`）。**所以 nan 确实产生于 `hc_combine_norm` 内部，而不是它的输入。**
+
+**核对中发现一处需要确认的布局语义**（`norm.cuh:20-23`）：
+
+```cpp
+const std::int64_t row = first + blockIdx.x;
+const auto m = row / kStreams;     // 只有 row = token*kStreams + stream 时 m 才是 token
+const auto base = row * kPairs;    // 要求内存是 [row, width]（row 主序）
+```
+
+而 `hc.cpp:70` 用 `view({width, streams, tokens})`，其 `nb` 是 `[streams*tokens*2, tokens*2, 2]`，线性是 `w*S*T + s*T + t`（stream 主序）。**若 `hc_.residual` 的实际 ne/nb 就是这个，那 kernel 的 `base = row*kPairs` 与它不符。** 但 CH=16 一直正确，说明两者必然是匹配的（很可能 `hc_.residual` 的原始 ne 是 `[streams*tokens, width]` 或 view 的 nb 已经按 row 主序给出）。
+
+**下一步**：在 `hc_combine` 的 dump 里同时打印 `residual.ne[]` 与 `residual.nb[]`（以及 `hc_.residual` 未 view 前的 ne/nb），一次即可判定 kernel 的 `base/m` 与布局是否真的一致。若一致，则 nan 只能来自 `norm_kernel` 的 `rsqrtf(total/kWidth + eps)`（token 31 的 `total` 为 0 或负）或 `update` 的 FP64 修复路径。
+
+**当前状态**：`choose_chunk` 只接受 16；24 id 逐位；`NINFER_HC_DUMP` 保留（opt-in）。
