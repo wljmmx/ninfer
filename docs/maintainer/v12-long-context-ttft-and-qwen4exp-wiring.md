@@ -9723,3 +9723,36 @@ CH32 m=31: total=nan       inverse=nan        (后面的层, 全部 stream)
 **下一步（一次就能收敛）**：把定向 dump 的 feature 范围从 0..3 扩到 0..2559、只打 token 31，并在遇到第一个非 finite 值时打印它的 `feature` 下标。若该 feature 的 `product` 是 nan 而 `residual` 正常，就把范围缩到 mixer 在该 feature 的输出；反之亦然。
 
 **当前状态**：`choose_chunk` 只接受 16；24 id 逐位；`norm_kernel` 的 trace 是临时 `#if 1`，下一轮要么改成 `#ifdef`，要么随 dump 一起移除。
+
+### 2026-12-01 211. 全行扫描：第 4 次 hc_combine 的 product 在 feature 0 首次 nan；layer 2 的 GDN 输出整块坏而 gate 只有 token 31 坏
+
+**`[hc-scan]`（token 31，全部 feature）**：
+
+```
+call=0..2: bad_prod=-1  bad_res=-1
+call=3:    bad_prod=0   bad_res=-1      <-- product 的 feature 0 首次 nan
+call=4:    bad_prod=0   bad_res=1443
+call=5+:   bad_prod=0   bad_res=0
+```
+
+**第 4 次 `hc_combine` 的 `product` 在 feature 0 首次出现 nan，而 `residual` 还正常。**
+
+**逐层探针（同一轮）**：
+
+```
+layer=2 gdn-gate        bad_columns=1   first=31   <-- 输入侧只有 token 31 坏
+layer=2 gdn-vc-post     bad_columns=4   first=31
+layer=2 gdn-recurrent-o bad_columns=55  first=0    <-- 输出整块坏（55 列，从 0 开始）
+layer=2 gdn-normed-on   bad_columns=55  first=0
+layer=2 post-mixer      bad_columns=55  first=0
+layer=2 pre-next-input  bad_columns=55  first=0
+layer=3 pre-combine-residual bad_columns=55 first=0
+```
+
+**关键矛盾**：layer 2 的**输入** `gdn-gate` 只有 token 31 坏，**输出** `gdn-recurrent-o` 却是 **55 列全部坏、从 token 0 开始**。GDN 的递推是因果的（token 0 在 token 31 之前），所以输入坏在 31 不可能让 0..30 也变坏。
+
+**最可能的解释**：CH=32 时 `o`（GDN 输出 buffer）**没有被完整写**，`first=0` 的坏值是**未初始化内容**而非计算结果。这与 memcheck 干净（合法地址）一致——正是它查不到的那类问题。
+
+**下一步**：核对 `store_output` 的写出条件在 CH=32 下是否真的执行。`t0 = chunk*CH + mt*16 + row`，chunk 0 / mt 0..1 / row 0..7 得到 0..31，全部 `< tokens=55`，理论上都会写。**但 `store_output` 只在 `history` 被计算的分支里被调用**（`NT >= kWarps` 走 ni 循环，否则走 `warp >= NT && warp < 2*NT`），而 CH=32 时 DV 被限到 32 → `kWarps = 256/32 = 8`、`NT = 4`，走的是 **`NT < kWarps` 分支**，那里的调用条件 `warp >= NT && warp < 2*NT`（即 warp 4..7）可能与 `mt` 循环的配合漏掉了部分 token。
+
+**当前状态**：`choose_chunk` 只接受 16；24 id 逐位；`NINFER_HC_DUMP` 保留（含 `[hc-scan]`）。

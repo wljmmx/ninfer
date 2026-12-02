@@ -105,6 +105,33 @@ void TextContext::hc_combine(const Tensor& product, const Tensor& norm_weight,
                              double(prod), double(res0));
             }
         }
+        // Ledger 210: scan the whole row at token 31 and report the FIRST non-finite feature of each
+        // operand. layer_index is a per-process call counter (hc_combine has no layer argument), which
+        // is enough to tell which stack position first carries the nan.
+        {
+            static int hc_call = 0;
+            const int layer_index = hc_call++;
+            const int t = 31 < T ? 31 : T - 1;
+            int bad_prod = -1, bad_res = -1, bad_stream = -1;
+            for (int f = 0; f < width; ++f) {
+                if (bad_prod < 0 &&
+                    !std::isfinite(__bfloat162float(hp[std::size_t(t) * width + f]))) {
+                    bad_prod = f;
+                }
+                for (int s = 0; s < streams; ++s) {
+                    if (bad_res < 0 &&
+                        !std::isfinite(__bfloat162float(
+                            hr[std::size_t(f) * streams * T + std::size_t(s) * T + std::size_t(t)]))) {
+                        bad_res    = f;
+                        bad_stream = s;
+                    }
+                }
+            }
+            std::fprintf(stderr,
+                         "[hc-scan] call=%d t=%d bad_prod_feature=%d bad_res_feature=%d stream=%d\n",
+                         layer_index, t, bad_prod, bad_res, bad_stream);
+            std::fflush(stderr);
+        }
         std::fflush(stderr);
     }
     ops::hc_combine_norm(residual, product, hc_.injection, weight, config_.rms_norm_eps, residual,
