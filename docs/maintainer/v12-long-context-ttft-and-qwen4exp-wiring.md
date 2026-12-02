@@ -10894,3 +10894,51 @@ strata-iq3_xxs.log`
 
 **未测**：Strata 的内核时间（无 profile，无法测）；ninfer 的 586.7 ms 空档里，host fill（2.4 GB/s）
 与 `upload_one`（1.74–2.07 ms/次）各占多少没有分开测。
+
+### 2026-12-02 253. GPU busy 的 ncu 画像：down 33% 占用率卡在 45.57 KB shared，attention 12.5% 卡在 255 寄存器——两项都要改 tile/寄存器，不是参数级
+
+**down（`routed_swiglu_down_item_kernel<4,64>`，3 次 launch，4K）**：
+
+| 指标 | 值 |
+|---|---|
+| Duration | 405.9 / 409.2 / 421.9 µs |
+| Compute (SM) | 52.2% |
+| DRAM | 41.8%（411 GB/s，卡带宽约 1008 GB/s） |
+| 占用率 achieved / theoretical | **32.9% / 33.3%** |
+| 寄存器 | 83 / thread（按寄存器可 3 blocks） |
+| 动态 shared | **45.57 KB/block**（配置 102.4 KB ⇒ 只能 2 blocks） |
+| Issue Slots Busy | 38.3% |
+| No Eligible | **59.3%**（Active 3.95 warp/scheduler） |
+
+⇒ 卡点是 **shared 45.57 KB**，不是寄存器。`down_mma_item` 的布局是 `raw(≈23.8 KB) + wstage 2×64×80
++ astage 2×64×80 + scales`，要上 3 blocks 必须把 shared 压到 ≤34 KB，等价于 64 行 tile 减半或改
+stage pitch——结构性改动。
+
+**attention（`qsa::sparse_gqa_mma_kernel`，3 次 launch，4K）**：
+
+| 指标 | 值 |
+|---|---|
+| Duration | 14.41 / 11.91 / 11.94 ms |
+| Compute (SM) | 29.6% |
+| DRAM | **7.7%** |
+| Memory Throughput（L1/L2） | 46.9% |
+| 占用率 achieved / theoretical | **12.2% / 12.5%** |
+| 寄存器 | **255 / thread**（上限） |
+| 动态 shared | 33.02 KB（配置 102.4 KB ⇒ 3 blocks） |
+| Issue Slots Busy / IPC | 21.8% / 0.89 |
+
+⇒ 卡点是 **255 寄存器**：理论占用率本身就只有 12.5%（每 SM 6 warps），DRAM 只 7.7%，延迟掩盖不足。
+`__launch_bounds__`/`maxrregcount` 是唯一低风险入口，但要确认不产生 spill（台账 229 的教训：STACK≠spill，
+必须看 `ptxas -v` 的 spill 计数）。
+
+**改动成本（必须记住）**：这两处都在 `.cu` 里，任何改动都要重编该 TU 并重跑 device link——
+本机实测单步 11–36 分钟（台账 251）。**一次会话只做一个实验**，不能边改边试三种。
+
+**实验顺序建议**：
+1. attention 限寄存器（168/200）看 occupancy 与 spill 的权衡——预期收益最大（147 ms 的 20–30%）。
+2. down 减 shared（64 行 tile → 32 行，或 stage pitch 80 → 64）——收益 287 ms 的 15–25%，但改动大。
+3. dense linear 181 ms 是 348 次 × 中位 0.34 ms 的小 launch，先看是不是 launch 固定开销（host 侧），
+   不改 kernel。
+
+**未测**：`ptxas -v` 的 spill 计数（需要重编才能拿）；down 的 `dt3` 变体（另一组 270 次、中位 0.27 ms）
+没有单独采；attention 的 block size 未从 LaunchStats 取出。
