@@ -358,6 +358,20 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
     const auto backing = ws.alloc_bytes(layout.total_bytes);
     auto* qk           = static_cast<char*>(layout.qk.bind(backing).data);
     auto* control      = static_cast<char*>(layout.control.bind(backing).data);
+    // Ledger 199: the arena must hand back at least the layout it was asked for. GDN's own input,
+    // output and state are all independent of the chunk width, so a short allocation here is the one
+    // mechanism that can corrupt hidden while every GDN-side probe reads clean.
+    if (backing.bytes < layout.total_bytes) {
+        std::fprintf(stderr, "[gdn-ws] SHORT ch=%d need=%zu got=%zu\n", chunk_width,
+                     layout.total_bytes, backing.bytes);
+        std::fflush(stderr);
+        throw std::runtime_error("gated delta net: workspace shorter than its layout");
+    }
+    if (std::getenv("NINFER_GDN_STATE_CHECK") != nullptr) {
+        std::fprintf(stderr, "[gdn-ws] ch=%d need=%zu got=%zu\n", chunk_width, layout.total_bytes,
+                     backing.bytes);
+        std::fflush(stderr);
+    }
     // The single-lane form is the batch form's B=1 dense case: width == tokens, no mask, and the
     // state views are the caller's own tensors, so every row offset in resolve_row_arguments is
     // zero and the kernel sequence is byte-for-byte the previous single-lane launch.
