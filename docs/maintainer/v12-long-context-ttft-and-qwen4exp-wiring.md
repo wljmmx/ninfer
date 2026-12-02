@@ -10302,3 +10302,28 @@ ALU 23.0%、LSU 28.8%、DRAM 10.7%、SM 38.9%
 三者合起来说明：该内核受**专家 blob 的装载延迟/事务数**限制，既不是 ALU 吞吐，也不是占用率。因此下一步唯一有效的方向是**减少 blob 的装载事务或把它的延迟藏起来**——即 Strata 注释里那句"block bytes read one stage ahead into registers, two 256-value blocks ahead into L2"：把下一个 stage 的 superblock 字节预取进寄存器（110 字节，可由 2 个线程分摊），解码时直接用寄存器里的字节，消除 stage 内的 L2 往返。
 
 **当前状态**：4K 1.12–1.14k，门禁逐位；`kUpMmaIBlocks = 1`。
+
+### 2026-12-02 232. 两段式寄存器流水（B）+ 超块头部摊销（A）+ 一个真缺陷：`load_u16` 其实从没变成 16 位装载
+
+**背景**：231 的结论是"减少 blob 装载事务或把它的延迟藏起来"。本轮按 B（把 step+1 的字节先锁进寄存器、mma 之后再解码写 smem）+ A（`d` 与四个 scale 字节按 superblock 摊销）实现，并顺手核对了 SASS——结果发现 228 的前提有一半不成立。
+
+**真缺陷（本轮附带发现）**：`load_u16` 在共用头文件里是 `p[0] | p[1] << 8`，ptxas **不会**把它合并成 16 位装载。改造前 `routed_swiglu_gate_up_item_kernel<10,64>` 的 SASS 里每 32 值是 **19 条 `LDG.E.U8`**（q 8 + signs 4 + h 1 + sc 4 + d 2）。也就是说 228 的"u16 合并"只存在于源码层，硬件上一直是逐字节。新增 `load_u16a`（真正的 `uint16_t` 装载，blob 的行距/superblock/字段偏移全为偶数，2 字节对齐是有保证的）后，同一内核变成 **18 条 `LDG.E.U16` + 2 条 `LDG.E.U8`**，LDG 总数 102 → 52。寄存器 124 → 121，0 spill。
+
+**B 的实现**：`gate_up_mma_item` 里把权重 staging 拆成 `w_load(step)`（只发装载，写进 `UpRaw{q[4], s[2], h}` 与头部缓存）和 `w_decode(raw, step, buf)`（解码 + `up_store8` + 写 smem）。装载在 step 顶部发出，中间是整段 mma（每 step 约 54 条 smem/ldmatrix/mma 指令），解码在 step 尾部执行。SASS 复核：blob 的 LDG 落在 IMMA 段之前约 500–700 条指令处，距离确实是真拉开了。只作用于 `DTYPE == 10`，其余四种位宽仍走原 `decode_up32` 一条路（`kPrefetchW` 开关）。
+
+**测量**（`run16.cmd` 同一 4,052 token 提示、`--prefill-chunk 4096`，两版 exe 交错，同会话）：
+
+| 臂 | 样本（tok/s） | 中位 |
+|---|---|---|
+| base（HEAD 0a7767644） | 1120 / 1120 / 1130 / 1120 / 1160 / 1130 | **1120** |
+| 本轮（u16a + B + A） | 1140 / 1140 / 1150 / 1130 / 1140 / 1150 | **1140** |
+
+隔离一轮（只切 `kPrefetchW`）：仅宽装载 1.11–1.12k，宽装载 + B/A 1.13–1.15k，即 B+A 在宽装载之上还有约 1.5–2%，而宽装载本身相对 base 在噪声内。24 id 门禁三个二进制全部逐位等于金标准。
+
+**ncu（改造后，单次 launch）**：Duration 6.63–7.35 ms、Issued 0.34、No Eligible 65.6%、Active 2.01 / Eligible 0.46、Warp Cycles Per Issued 5.69、Memory Throughput 44.8–45.7%、Compute (SM) 32–34%。**Short Scoreboard 从 1.5 周期/指令（30.2%）升到 2.0（35.2%）**，报告里明写"waiting for a scoreboard dependency on shared memory"。
+
+**结论（两条都要记）**：
+1. 全局装载这条轴到这里基本饱和：装载指令砍一半（19 → 18 条 U16）只值 +1.8%，因为主停顿已经落在**共享内存**上（ldmatrix 的 A 操作数 + scale 的 float2 读），不是 L1/L2 往返。
+2. 因此 228 的 +7% 不是"位宽/事务"效应，而是源码层合并带来的**依赖链缩短/调度**效应——这条纠正了 231 里"装载事务数是限制项"的判读。后续再碰这个内核，该盯 smem 侧（A 操作数的 ldmatrix 流量、每 step 的 6 次 scale 读），而不是继续抠 blob 装载。
+
+**当前状态**：4K 1.14k（中位，同会话 base 1.12k），24 id 门禁逐位；`kUpMmaIBlocks = 1`、`kPrefetchW = (DTYPE == 10)`。

@@ -1148,6 +1148,18 @@ __device__ __forceinline__ void up_store8(std::uint64_t entry, std::uint8_t sign
     }
 }
 
+// Ledger 232: the blob's two-byte fields never became two-byte loads. `load_u16` in the shared header
+// is written as `p[0] | p[1] << 8`, and ptxas does not merge the pair - the SASS for the 10-bit
+// instance issues nineteen LDG.E.U8 per 32 values - so ledger 228's source-level u16 merge never
+// reached the hardware. The bank is two-byte aligned by construction (device allocation, even row
+// stride, 110-byte superblocks, even field offsets), so a real 16-bit load is legal at every site here.
+__device__ __forceinline__ std::uint32_t load_u16a(const std::uint8_t* p) noexcept {
+    return std::uint32_t(*reinterpret_cast<const std::uint16_t*>(p));
+}
+__device__ __forceinline__ float half_at_a(const std::uint8_t* p) noexcept {
+    return half_to_float(std::uint16_t(load_u16a(p)));
+}
+
 // The 32 values of one k32 step, decoded out of the row's current 256-value superblock into int8 codes.
 // `row` is the row's first byte and `k` an absolute k offset (a multiple of 32). The scale - or, for the
 // per-16 encodings, the two halves' scales - comes back by reference.
@@ -1156,13 +1168,13 @@ __device__ __forceinline__ void decode_up32(const std::uint8_t* row, int k, std:
                                            float& slo, float& shi) noexcept {
     const std::uint8_t* sb = row + std::size_t(k >> 8) * std::size_t(up_sb_bytes<DTYPE>());
     const int g            = (k & 255) >> 5;
-    const float d          = half_at(sb);
+    const float d          = half_at_a(sb);
     if constexpr (DTYPE == 6) { // IQ2_XXS: eight bytes a group, the top four carry signs and scale
         const std::uint8_t* aux8 = sb + 2 + 8 * g;
         const std::uint32_t aux1 = load_u32(aux8 + 4);
         slo = shi = d * (0.5f + float(aux1 >> 28)) * 0.25f;
         // Ledger 228: two u16 cover the four index bytes.
-        const std::uint32_t ix[2] = {load_u16(aux8), load_u16(aux8 + 2)};
+        const std::uint32_t ix[2] = {load_u16a(aux8), load_u16a(aux8 + 2)};
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const std::uint32_t idx = (ix[l >> 1] >> (8 * (l & 1))) & 0xffu;
@@ -1175,7 +1187,7 @@ __device__ __forceinline__ void decode_up32(const std::uint8_t* row, int k, std:
         shi                      = d * (0.5f + float(scale >> 4)) * 0.25f;
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
-            const std::uint32_t w = load_u16(qs + 2 * l);
+            const std::uint32_t w = load_u16a(qs + 2 * l);
             up_store8(kIq2xsGrid[w & 511u], kIq2xsSigns[w >> 9], dst + 8 * l);
         }
     } else if constexpr (DTYPE == 8) { // IQ2_S: 10-bit grid index, one sign byte a group
@@ -1184,8 +1196,8 @@ __device__ __forceinline__ void decode_up32(const std::uint8_t* row, int k, std:
         slo                   = d * (0.5f + float(sc & 0x0f)) * 0.25f;
         shi                   = d * (0.5f + float(sc >> 4)) * 0.25f;
         // Ledger 228: four index bytes and four sign bytes are each two u16 loads.
-        const std::uint32_t ix[2] = {load_u16(sb + 2 + 4 * g), load_u16(sb + 4 + 4 * g)};
-        const std::uint32_t sg[2] = {load_u16(sb + 34 + 4 * g), load_u16(sb + 36 + 4 * g)};
+        const std::uint32_t ix[2] = {load_u16a(sb + 2 + 4 * g), load_u16a(sb + 4 + 4 * g)};
+        const std::uint32_t sg[2] = {load_u16a(sb + 34 + 4 * g), load_u16a(sb + 36 + 4 * g)};
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const std::uint32_t index =
@@ -1213,8 +1225,9 @@ __device__ __forceinline__ void decode_up32(const std::uint8_t* row, int k, std:
         // Ledger 228: the blob is only guaranteed two-byte aligned (110-byte superblocks, even row
         // stride), so a u16 is the widest safe load: eight index bytes become four u16 and four
         // selector bytes become two, six global loads where the byte form issued twelve.
-        const std::uint32_t qq[4] = {load_u16(q), load_u16(q + 2), load_u16(q + 4), load_u16(q + 6)};
-        const std::uint32_t ss[2] = {load_u16(sb + 74 + 4 * g), load_u16(sb + 74 + 4 * g + 2)};
+        const std::uint32_t qq[4] = {load_u16a(q), load_u16a(q + 2), load_u16a(q + 4),
+                                    load_u16a(q + 6)};
+        const std::uint32_t ss[2] = {load_u16a(sb + 74 + 4 * g), load_u16a(sb + 74 + 4 * g + 2)};
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const std::uint32_t pair = qq[l];
@@ -1326,6 +1339,69 @@ __device__ void gate_up_mma_item(const std::int8_t* x_codes, const float* x_scal
         wsc[((buf * 2 + ahalf) * 2 + amat) * (kUpMmaRows * kUpMmaIBlocks) + irow + arow] =
             make_float2(slo, shi);
     };
+
+    // Ledger 232: the IQ3_S blob is read one stage ahead of its use. The decode used to load the
+    // bytes and consume them inside the same call, so the head of its eight-load chain sat on the
+    // stage's critical path; with ncu showing 30.2% short scoreboard and 59.9% no-eligible at two
+    // warps an SM (ledgers 229/230 killed occupancy as the lever, 231 killed instruction count),
+    // latency cover - not fewer instructions - is what is missing. So the bytes for step+1 are now
+    // latched into registers at the top of step, the step's own mma (about 54 shared/ldmatrix/mma
+    // instructions, eight i/g32 passes) runs in between, and the decode that consumes them runs at
+    // the bottom of the step, one buffer ahead.
+    //
+    // A rides along: `d` and the superblock's four scale bytes are read once per 256 values instead
+    // of once per 32, taking the per-superblock load count from 72 (32 q + 16 signs + 8 h/sc/d each)
+    // to 62. The refresh is a uniform predicate: every lane of the warp is on the same step, so the
+    // branch has no divergence, and `step & 3` is the scale byte's index inside the superblock.
+    constexpr bool kPrefetchW = (DTYPE == 10);
+    struct UpRaw {
+        std::uint32_t q[4]; // the group's eight index bytes as four u16
+        std::uint32_t s[2]; // its four sign bytes as two u16
+        std::uint32_t h;    // its high-index byte
+    };
+    float sb_d          = 0.0f;
+    std::uint32_t sb_sc = 0;
+    int sb_seen         = -1;
+    const auto w_load = [&](int step) {
+        const int k = step * kUpMmaStage + 32 * ahalf;
+        const int g = (k & 255) >> 5;
+        const std::uint8_t* sb =
+            arowp + std::size_t(k >> 8) * std::size_t(up_sb_bytes<DTYPE>());
+        if ((k >> 8) != sb_seen) {
+            sb_d    = half_at_a(sb);
+            sb_sc   = load_u16a(sb + 106) | (load_u16a(sb + 108) << 16);
+            sb_seen = k >> 8;
+        }
+        const std::uint8_t* q = sb + 2 + 8 * g;
+        UpRaw r;
+        r.q[0] = load_u16a(q);
+        r.q[1] = load_u16a(q + 2);
+        r.q[2] = load_u16a(q + 4);
+        r.q[3] = load_u16a(q + 6);
+        r.s[0] = load_u16a(sb + 74 + 4 * g);
+        r.s[1] = load_u16a(sb + 76 + 4 * g);
+        r.h    = sb[66 + g];
+        return r;
+    };
+    const auto w_decode = [&](const UpRaw& r, int step, int buf) {
+        const int k           = step * kUpMmaStage + 32 * ahalf;
+        const int g           = (k & 255) >> 5;
+        const std::uint8_t sc = std::uint8_t((sb_sc >> (8 * (step & 3))) & 0xffu);
+        const float d = sb_d * float(1 + 2 * int((g & 1) != 0 ? (sc >> 4) : (sc & 0x0f)));
+        std::int8_t* dst =
+            &aw[((buf * 2 + amat) * (kUpMmaRows * kUpMmaIBlocks) + irow + arow) * kUpMmaPitch +
+                32 * ahalf];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const std::uint32_t pair = r.q[l];
+            const std::uint32_t i1   = (pair & 0xffu) | ((r.h << (8 - 2 * l)) & 256u);
+            const std::uint32_t i2   = ((pair >> 8) & 0xffu) | ((r.h << (7 - 2 * l)) & 256u);
+            up_store8(std::uint64_t(kIq3sGrid[i1]) | (std::uint64_t(kIq3sGrid[i2]) << 32),
+                      std::uint8_t((r.s[l >> 1] >> (8 * (l & 1))) & 0xffu), dst + 8 * l);
+        }
+        wsc[((buf * 2 + ahalf) * 2 + amat) * (kUpMmaRows * kUpMmaIBlocks) + irow + arow] =
+            make_float2(d, d);
+    };
     const auto stage_acts = [&](int step, int slot) {
         // Ledger 230: both i-blocks read the same activations, so only the first half stages them;
         // the second half still commits so every thread's group count stays aligned.
@@ -1363,7 +1439,13 @@ __device__ void gate_up_mma_item(const std::int8_t* x_codes, const float* x_scal
     const int steps = hidden / kUpMmaStage;
     const bool pipelined = steps >= kActStages;
     for (int s = 0; s < kPrologue && s < steps; ++s) { stage_acts(s, s % kActStages); }
-    stage_weights(0, 0);
+    UpRaw pend{}; // step+1's blob bytes: latched before this step's mma, decoded after it
+    if constexpr (kPrefetchW) {
+        const UpRaw first = w_load(0);
+        w_decode(first, 0, 0);
+    } else {
+        stage_weights(0, 0);
+    }
     __syncthreads();
     int buf = 0;
     for (int step = 0; step < steps; ++step) {
@@ -1376,7 +1458,13 @@ __device__ void gate_up_mma_item(const std::int8_t* x_codes, const float* x_scal
         }
         __syncthreads();
         const int aslot = step % kActStages;
-        if (step + 1 < steps) { stage_weights(step + 1, buf ^ 1); }
+        if (step + 1 < steps) {
+            if constexpr (kPrefetchW) {
+                pend = w_load(step + 1);
+            } else {
+                stage_weights(step + 1, buf ^ 1);
+            }
+        }
 #pragma unroll
         for (int g32 = 0; g32 < 2; ++g32) {
 #pragma unroll
@@ -1482,6 +1570,7 @@ __device__ void gate_up_mma_item(const std::int8_t* x_codes, const float* x_scal
         }
         }
         if (step + 1 < steps) {
+            if constexpr (kPrefetchW) { w_decode(pend, step + 1, buf ^ 1); }
             __syncthreads();
             buf ^= 1;
         }
@@ -2263,3 +2352,5 @@ void launch_routed_swiglu_reduce(int hidden, int experts, int tokens, int top_k,
 }
 
 } // namespace ninfer::ops::detail::ggml
+
+
