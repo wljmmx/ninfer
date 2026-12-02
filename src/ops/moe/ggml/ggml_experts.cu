@@ -1150,9 +1150,12 @@ __device__ __forceinline__ void decode_up32(const std::uint8_t* row, int k, std:
         const std::uint8_t* aux8 = sb + 2 + 8 * g;
         const std::uint32_t aux1 = load_u32(aux8 + 4);
         slo = shi = d * (0.5f + float(aux1 >> 28)) * 0.25f;
+        // Ledger 228: two u16 cover the four index bytes.
+        const std::uint32_t ix[2] = {load_u16(aux8), load_u16(aux8 + 2)};
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
-            up_store8(kIq2xxsGrid[aux8[l]], kIq2xsSigns[(aux1 >> (7 * l)) & 127u], dst + 8 * l);
+            const std::uint32_t idx = (ix[l >> 1] >> (8 * (l & 1))) & 0xffu;
+            up_store8(kIq2xxsGrid[idx], kIq2xsSigns[(aux1 >> (7 * l)) & 127u], dst + 8 * l);
         }
     } else if constexpr (DTYPE == 7) { // IQ2_XS: a uint16 a group, 9-bit grid index + 7-bit signs
         const std::uint8_t* qs   = sb + 2 + 8 * g;
@@ -1169,11 +1172,16 @@ __device__ __forceinline__ void decode_up32(const std::uint8_t* row, int k, std:
         const std::uint8_t sc = sb[74 + g];
         slo                   = d * (0.5f + float(sc & 0x0f)) * 0.25f;
         shi                   = d * (0.5f + float(sc >> 4)) * 0.25f;
+        // Ledger 228: four index bytes and four sign bytes are each two u16 loads.
+        const std::uint32_t ix[2] = {load_u16(sb + 2 + 4 * g), load_u16(sb + 4 + 4 * g)};
+        const std::uint32_t sg[2] = {load_u16(sb + 34 + 4 * g), load_u16(sb + 36 + 4 * g)};
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const std::uint32_t index =
-                std::uint32_t(sb[2 + 4 * g + l]) | ((std::uint32_t(qh) << (8 - 2 * l)) & 0x300u);
-            up_store8(kIq2sGrid[index], sb[34 + 4 * g + l], dst + 8 * l);
+                ((ix[l >> 1] >> (8 * (l & 1))) & 0xffu) |
+                ((std::uint32_t(qh) << (8 - 2 * l)) & 0x300u);
+            up_store8(kIq2sGrid[index], std::uint8_t((sg[l >> 1] >> (8 * (l & 1))) & 0xffu),
+                      dst + 8 * l);
         }
     } else if constexpr (DTYPE == 9) { // IQ3_XXS: two four-value grid bytes an eight-value group
         const std::uint8_t* q   = sb + 2 + 8 * g;
@@ -1191,14 +1199,19 @@ __device__ __forceinline__ void decode_up32(const std::uint8_t* row, int k, std:
         const std::uint8_t h  = sb[66 + g];
         const std::uint8_t sc = sb[106 + (g >> 1)];
         slo = shi = d * float(1 + 2 * int((g & 1) != 0 ? (sc >> 4) : (sc & 0x0f)));
+        // Ledger 228: the blob is only guaranteed two-byte aligned (110-byte superblocks, even row
+        // stride), so a u16 is the widest safe load: eight index bytes become four u16 and four
+        // selector bytes become two, six global loads where the byte form issued twelve.
+        const std::uint32_t qq[4] = {load_u16(q), load_u16(q + 2), load_u16(q + 4), load_u16(q + 6)};
+        const std::uint32_t ss[2] = {load_u16(sb + 74 + 4 * g), load_u16(sb + 74 + 4 * g + 2)};
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
-            const std::uint32_t i1 =
-                std::uint32_t(q[2 * l + 0]) | ((std::uint32_t(h) << (8 - 2 * l)) & 256u);
+            const std::uint32_t pair = qq[l];
+            const std::uint32_t i1   = (pair & 0xffu) | ((std::uint32_t(h) << (8 - 2 * l)) & 256u);
             const std::uint32_t i2 =
-                std::uint32_t(q[2 * l + 1]) | ((std::uint32_t(h) << (7 - 2 * l)) & 256u);
+                ((pair >> 8) & 0xffu) | ((std::uint32_t(h) << (7 - 2 * l)) & 256u);
             up_store8(std::uint64_t(kIq3sGrid[i1]) | (std::uint64_t(kIq3sGrid[i2]) << 32),
-                      sb[74 + 4 * g + l], dst + 8 * l);
+                      std::uint8_t((ss[l >> 1] >> (8 * (l & 1))) & 0xffu), dst + 8 * l);
         }
     }
 }
