@@ -76,6 +76,21 @@ void TextContext::hc_combine(const Tensor& product, const Tensor& norm_weight,
     // two operands and the result at tokens 30..34 so the arms can be compared value by value.
     if (std::getenv("NINFER_HC_DUMP") != nullptr) {
         const int T = tokens;
+        // Ledger 208: the layout the kernel assumes vs the one the tensor actually has. norm.cuh
+        // addresses `base = row * kPairs` (row = stream*tokens + token) which only works when the
+        // width is the contiguous axis; the view below carries its own nb, so print both.
+        std::fprintf(stderr,
+                     "[hc-layout] view ne=[%d,%d,%d] nb=[%lld,%lld,%lld] | raw ne=[%d,%d,%d] "
+                     "nb=[%lld,%lld,%lld]\n",
+                     residual.ne[0], residual.ne[1], residual.ne[2],
+                     static_cast<long long>(residual.nb[0]),
+                     static_cast<long long>(residual.nb[1]),
+                     static_cast<long long>(residual.nb[2]), hc_.residual.ne[0],
+                     hc_.residual.ne[1], hc_.residual.ne[2],
+                     static_cast<long long>(hc_.residual.nb[0]),
+                     static_cast<long long>(hc_.residual.nb[1]),
+                     static_cast<long long>(hc_.residual.nb[2]));
+        std::fflush(stderr);
         const std::size_t pn = std::size_t(width) * std::size_t(T);
         const std::size_t rn = std::size_t(width) * std::size_t(streams) * std::size_t(T);
         std::vector<__nv_bfloat16> hp(pn), hr(rn);

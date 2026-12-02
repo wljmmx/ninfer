@@ -9667,3 +9667,33 @@ const auto base = row * kPairs;    // 要求内存是 [row, width]（row 主序�
 **下一步**：在 `hc_combine` 的 dump 里同时打印 `residual.ne[]` 与 `residual.nb[]`（以及 `hc_.residual` 未 view 前的 ne/nb），一次即可判定 kernel 的 `base/m` 与布局是否真的一致。若一致，则 nan 只能来自 `norm_kernel` 的 `rsqrtf(total/kWidth + eps)`（token 31 的 `total` 为 0 或负）或 `update` 的 FP64 修复路径。
 
 **当前状态**：`choose_chunk` 只接受 16；24 id 逐位；`NINFER_HC_DUMP` 保留（opt-in）。
+
+### 2026-12-01 208. 布局在两臂完全相同（nb=[2,5120,20480]），排除布局；nan 只剩 norm_kernel 的数值路径
+
+**`[hc-layout]` 输出**：
+
+```
+CH16: view ne=[2560,4,55] nb=[2,5120,20480] | raw ne=[10240,55,1] nb=[2,20480,1126400]
+CH32: view ne=[2560,4,55] nb=[2,5120,20480] | raw ne=[10240,55,1] nb=[2,20480,1126400]
+```
+
+**两臂逐字段相同。** 所以台账 207 提出的"布局不一致"假设**不成立**，可以排除。
+
+**重新推导 `norm_kernel` 的寻址**（`kPairs = kWidth/2 = 1280` bf162）：
+
+- `nb = [2, 5120, 20480]`（bf16 单位）→ 以 bf162 计为 `[1, 2560, 10240]`；
+- token 的步长 10240 bf162 = **8 个 `kPairs`**；
+- stream 的步长 2560 bf162 = **2 个 `kPairs`**；
+- 所以 `row` 与 `(t, s)` 的对应是 `row = 8t + 2s`，而 kernel 里 `m = row / kStreams = 2t + s/2` —— **不等于 token**。
+
+**但 CH=16 一直正确**，说明 `first` 与 `o.input` 的重基址（launch.cu 里构造 Operands 时可能已把行基址乘过）补偿了这个关系。**这一点需要在 launch.cu 的 Operands 构造里核对，但它与 CH 无关，因此不可能是 CH=32 的分岔点。**
+
+**结论（本轮）**：布局、输入、kernel 代码在两臂完全相同，`nan` 只能来自 `norm_kernel` 的数值：
+
+1. `inverse = rsqrtf(total * (1.0f/kWidth) + o.epsilon)` —— 若 `total` 是 nan 或负（浮点误差），`inverse` 就是 nan；
+2. `update` 的 FP64 修复路径（`__double2bfloat16`）在极端值下的行为；
+3. 该行（token 31）恰好是 CH=32 时 chunk 0 的最后一行，如果 GDN 的写出与 hc 的读取在**同一个 arena 偏移**上有 1 行的错位，`total` 就会来自一个未初始化/错误的行。
+
+**下一步（唯一未验证的点）**：在 `norm_kernel` 里对 `threadIdx.x == 0 && blockIdx.x` 对应 token 31 的那个 CTA，打印 `total` 与 `inverse`。这需要 device printf（之前触发过 nvcc 崩溃，需用 `#ifdef` 单独构建）。
+
+**当前状态**：`choose_chunk` 只接受 16；24 id 逐位；`NINFER_HC_DUMP` 保留。
