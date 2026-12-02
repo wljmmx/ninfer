@@ -11582,3 +11582,22 @@ arena 同时被 `cudaHostRegister`/device alias 映射（`arena_device_pending_`
 其余 `MOE_ROW_BLOCK`/`UPLOAD_STAGE`/`LAYER_WINDOW`/`HOST_MODE` 的默认值未逐个核实，暂不动。
 
 **下一步**：gate_up 的 f16 kernel（验收 `Duration ≤ 6 ms` + 门禁逐位）。
+
+### 2026-12-02 279. 回退 `RING` 默认开：它在 57-token 门禁上输出全 0（而 4K 同时是 1.15k）——短提示缺陷，恢复严格 opt-in
+
+**回归**：
+
+| 配置 | 24-id 门禁 | 4K |
+|---|---|---|
+| `NINFER_EXPERT_RING` 默认开 | **全 0** | 1.15k |
+| `NINFER_EXPERT_RING=0` | 逐位正确 | 848 |
+
+同一个二进制、同一个门禁，只有 ring 开关不同。所以 ring 路径在短提示（57 token）上有一个缺陷，
+4K 的长提示把它掩盖了。**"RING 默认开 +36%"那个结论只对 4K 成立，对门禁是回归**，已回退为
+`getenv != nullptr`（严格 opt-in），`ffn.cpp:1965` 带注释说明原因。
+
+教训（写进纪律）：**任何默认化都必须用 24-id 门禁验，不能只看 4K 吞吐**——4K 掩盖了短提示的缺陷。
+另外这次也误伤了一个子进程的 f16 改动（它在门禁上同样全 0，实际是 ring 回归，不是 f16 的错），
+f16 需要重做。
+
+**未测**：ring 在短提示上的具体缺陷位置（mask/bitmap 的短序列路径）。
