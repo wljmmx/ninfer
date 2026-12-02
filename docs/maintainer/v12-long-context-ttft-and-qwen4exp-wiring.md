@@ -9498,3 +9498,29 @@ CH32: ws=[17c74aef00,17c765af00)  out=[17c7409f00,17c74aef00)  overlap=0
 **下一步（成本可控）**：把 initcheck 换成 `--tool memcheck --check-api-memory-access yes` 之外的更轻配置，或**缩小到单层**（`--max-new 1` + 只跑 prefill 前 3 层）把 initcheck 跑完；也可以直接给 `workspace::gdn_recurrent_output` 的尾部显式清零（`t >= tokens` 部分），看 CH=32 的 nan 是否消失——这是"未初始化尾部"假设的一次性检验，改动极小。
 
 **当前状态**：`choose_chunk` 只接受 16；24 id 逐位；工作树干净。
+
+### 2026-12-01 202. initcheck 两次都超时（含 max-new 1），工具链到此为止；CH=32 的剩余判断
+
+**尝试**：
+
+- `--tool initcheck` 跑 gate24：840 s 未完成；
+- 缩小到 `--max-new 1`（prompt 仅 5 token）：800 s 仍未完成（initcheck 在模型加载阶段就极慢）。
+
+两次均已终止，无结论。
+
+**至此的完整证据**：
+
+| 手段 | 结果 |
+|---|---|
+| compute-sanitizer memcheck | **干净**（4 个错误全是收尾的 cudaFreeHost） |
+| compute-sanitizer initcheck | 超时 x2 |
+| workspace 分配校验 | need == got |
+| `o`/`q`/`v` 与 workspace 重叠检查 | 零重叠 |
+| GDN prepare/out/state/数值 | 两臂一致 |
+| 显式求逆 vs 前向代入 | 输出不变 |
+
+**结论**：CH=32 的故障**不是非法内存访问**，也不是 GDN 的数学或分配。两臂之间剩下的差异只有"chunk 边界（CH=16 的 4 段 vs CH=32 的 2 段）"与"`t >= tokens` 的有效长度"（CH=32 的 chunk 1 只有 23 个有效 token）。
+
+**下一步（若要继续）**：在本机无法运行 initcheck 的情况下，唯一可靠的办法是**逐 op 二分**：在 `text.cpp` 的层循环里，对第 2 层到第 3 层之间的每个 op 输出（attention、residual、rmsnorm、MoE）打印 max-abs 与 nan 计数。这是纯 host 侧检查，成本低，但需要改模型层代码（`text.cpp`），且要避免把探针留在交付路径上。
+
+**当前状态**：`choose_chunk` 只接受 16；24 id 逐位；4K **1.13k**（波动区间 1.09–1.27k）。
