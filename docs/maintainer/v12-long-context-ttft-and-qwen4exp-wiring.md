@@ -9697,3 +9697,29 @@ CH32: view ne=[2560,4,55] nb=[2,5120,20480] | raw ne=[10240,55,1] nb=[2,20480,11
 **下一步（唯一未验证的点）**：在 `norm_kernel` 里对 `threadIdx.x == 0 && blockIdx.x` 对应 token 31 的那个 CTA，打印 `total` 与 `inverse`。这需要 device printf（之前触发过 nvcc 崩溃，需用 `#ifdef` 单独构建）。
 
 **当前状态**：`choose_chunk` 只接受 16；24 id 逐位；`NINFER_HC_DUMP` 保留。
+
+### 2026-12-01 209. 决定性证据：`total = nan`（norm 的输入行里确实有 nan）；layer 2 的 f=0..3 正常，nan 在其余 feature
+
+**`norm_kernel` 的 trace（`m` = token, `s` = stream）**：
+
+```
+CH16 m=31: total=0.1179509 inverse=145.7494   (s=0..3 四次, 全部正常)
+CH32 m=31: total=0.1179509 inverse=145.7494   (前几层, 正常)
+CH32 m=31: total=nan       inverse=nan        (后面的层, 全部 stream)
+```
+
+**`total` 是该行 2560 个值的平方和。它变成 nan，意味着 `update(value, block, j)` 出来的某一行里有 nan。**
+
+**而台账 207 的定向 dump（layer 2，feature 0..3，token 31）显示 `product` 与 `residual` 都正常。** 两者合起来说明：**nan 出现在该行的其他 feature（f >= 4），或者出现在更靠后的层**（dump 只覆盖 layer 2 的 f<4）。
+
+**至此的因果链**：
+
+1. 某个 feature 的 `product` 或 `residual` 变成 nan；
+2. `sum += x*x` 把 nan 带进 `total`；
+3. `inverse = rsqrtf(nan)` → nan；
+4. `normalized[base+d] = x * inverse * (1+w)` → 整行 nan；
+5. 下一层读 `normalized` → `hc-normed`/`gdn-h-in` 全 nan（与台账 194/203 一致）。
+
+**下一步（一次就能收敛）**：把定向 dump 的 feature 范围从 0..3 扩到 0..2559、只打 token 31，并在遇到第一个非 finite 值时打印它的 `feature` 下标。若该 feature 的 `product` 是 nan 而 `residual` 正常，就把范围缩到 mixer 在该 feature 的输出；反之亦然。
+
+**当前状态**：`choose_chunk` 只接受 16；24 id 逐位；`norm_kernel` 的 trace 是临时 `#if 1`，下一轮要么改成 `#ifdef`，要么随 dump 一起移除。

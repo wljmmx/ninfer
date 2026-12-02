@@ -46,6 +46,17 @@ __launch_bounds__(Block) __global__ void norm_kernel(Operands o, std::int64_t fi
     const float total = block_reduce_sum<Block>(sum, warp_sums);
     if (threadIdx.x == 0) inverse = rsqrtf(total * (1.0f / kWidth) + o.epsilon);
     __syncthreads();
+    // Ledger 209: trace the reduction that feeds rsqrtf. A nan/negative `total` (or a nan `inverse`)
+    // here explains the all-nan normalized row without anything else being wrong upstream.
+#if defined(NINFER_HC_TRACE)
+    if (threadIdx.x == 0) {
+        static int seen = 0;
+        if (++seen <= 48) {
+            printf("[hc-norm] m=%d s=%d total=%.7g inverse=%.7g\n", int(m), s, double(total),
+                   double(inverse));
+        }
+    }
+#endif
 #pragma unroll
     for (int v = 0; v < kValues; ++v) {
         const int d  = threadIdx.x + v * Block;
