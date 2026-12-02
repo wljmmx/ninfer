@@ -16,10 +16,14 @@ __device__ __forceinline__ int value_index(int row, int col) {
     return row * Width + (col ^ ((row & 3) * 8));
 }
 
+// Ledger 216: the A operand of every recurrence MMA is a 16-row token tile. `row_base` is that
+// tile's first row; dropping it made the second tile of a 32-row chunk re-read tokens 0..15 instead
+// of 16..31, which is invisible at CH=16 where MT is 1.
 __device__ __forceinline__ void load_vector_tf32_a(const __nv_bfloat16* p, int k, int lane,
                                                    unsigned (&a)[4], int row_base = 0) {
     unsigned low, high;
-    ldmatrix_x2(low, high, smem_addr(p + vector_index((lane & 7) + ((lane >> 3) & 1) * 8, k)));
+    ldmatrix_x2(low, high,
+                smem_addr(p + vector_index(row_base + (lane & 7) + ((lane >> 3) & 1) * 8, k)));
     unpack_bf16x2_to_fp32_bits(low, a[0], a[2]);
     unpack_bf16x2_to_fp32_bits(high, a[1], a[3]);
 }
@@ -30,14 +34,16 @@ __device__ __forceinline__ void load_vector_bf16_a(const __nv_bfloat16* p, int k
                                                    unsigned (&a)[4], int row_base = 0) {
     ldmatrix_x4(
         a[0], a[1], a[2], a[3],
-        smem_addr(p + vector_index((lane & 7) + ((lane >> 3) & 1) * 8, k + (lane >> 4) * 8)));
+        smem_addr(p + vector_index(row_base + (lane & 7) + ((lane >> 3) & 1) * 8,
+                                   k + (lane >> 4) * 8)));
 }
 
 __device__ __forceinline__ void load_transposed_bf16_a(const __nv_bfloat16* p, int key, int lane,
                                                        unsigned (&a)[4], int row_base = 0) {
     ldmatrix_x4_t(
         a[0], a[1], a[2], a[3],
-        smem_addr(p + vector_index((lane & 7) + (lane >> 4) * 8, key + ((lane >> 3) & 1) * 8)));
+        smem_addr(p + vector_index(row_base + (lane & 7) + (lane >> 4) * 8,
+                                   key + ((lane >> 3) & 1) * 8)));
 }
 
 template <int DV>

@@ -78,8 +78,12 @@ __host__ __device__ inline int chunk_count(int tokens) {
     return div_up(tokens, CH);
 }
 
+// LD/ST swizzle for a 128-wide BF16 row. The XOR operand is confined to the row's own 16-row
+// period: `row * 8` reaches 128 at row 16, which pushed the address past the end of the row, so a
+// 32-row chunk aliased rows 16..31 onto 17..32 and spilled the last one into the next array. For
+// 16-row chunks `row & 15` is the identity, so the original layout is untouched.
 __host__ __device__ constexpr int vector_index(int row, int col) {
-    return row * kStateDim + (col ^ (row * 8));
+    return row * kStateDim + (col ^ ((row & 15) * 8));
 }
 
 // Resolve one row's view of the batched arguments: rebased input/output pointers into row `row`'s

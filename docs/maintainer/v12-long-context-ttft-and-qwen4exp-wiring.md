@@ -9811,3 +9811,46 @@ CH32: o.data=00000017C7409F00 view.data=00000017C7409F00 o.nb0=2 view.nb0=2 T=55
 **下一步（最小验证）**：在 `sm.snapshot` 填充后、`__syncthreads()` 前，对 `threadIdx.x == 0` 打印 `sm.snapshot[0]` 与 `sm.snapshot[value_index<DV>(64,0)]`，两臂对比。若 CH=32 的某个位置是 0/垃圾而 CH=16 非 0，就锁定了填充缺口。
 
 **当前状态**：`choose_chunk` 只接受 16；24 id 逐位；`NINFER_PTR_CHECK` 与 `NINFER_HC_DUMP` 保留（opt-in）。
+
+### 2026-12-02 214-216. CH=32 全 0/NaN 的根因是 `vector_index` 的 XOR 越行 + A 操作数丢弃 `row_base`
+
+**214（探针定位，逐层二分）**：给 `sm.snapshot` 先填哨兵 `-1.2345e30` 再填充，first-chunk 全块扫描：
+
+```
+[snap] ch=32 dv=32 in0=0 dirty=0 bad=0      （36 个 GDN 层，同一结论）
+```
+
+`sentinel` 计数 0 说明每个槽位都被写过、`bad` 计数 0 说明 `state_in` 干净。**台账 213 的推断（snapshot 填充有缺口）被证否**，nan 不在这里。
+
+**215（逐 chunk 追踪，真位置）**：三层检查点（起始状态 / 残差 / Delta / 主状态）+ 每 chunk 幅值，`blockIdx.x==0`：
+
+```
+layer gidx 0..7 : chunk 100..112 全部 finite，state≈0.01-0.17
+layer gidx 7    : chunk 105 起 state/delta/resid 同时非有限（此前 100..104 正常）
+host nan-probe  : 首个坏点是 gdn-recurrent-o，first=3360 = 32*105（chunk 105 边界）
+```
+
+**不是数值发散**：前 8 层的量级始终 O(0.1)，没有爬升；是某个 chunk 的输入面整体变 nan，位置恰为 chunk 105。
+
+**216（根因，两处真 bug）**：
+
+1. **`vector_index` 的 XOR 缺行约束**（`launch.h`）：
+   ```cpp
+   return row * kStateDim + (col ^ (row * 8));      // 旧
+   return row * kStateDim + (col ^ ((row & 15) * 8)); // 新
+   ```
+   `row*8` 在 row=16 时到达 128，超出 128 宽的 BF16 行，32 行 chunk 的 row 16..31 因此与相邻行别名，row 31 还越界写进 `k`。这与台账 184 修 `value_index` 是同一类错，当时只修了 `value_index` 漏了 `vector_index`。**CH=16 时 `row & 15 == row`，逐位不变。**
+
+2. **A 操作数的三个 load 丢弃了 `row_base`**（`recurrence.cu`）：`load_vector_tf32_a` / `load_vector_bf16_a` / `load_transposed_bf16_a` 形参里有 `row_base` 但函数体没用，于是第二个 16 行 token tile（mt=1）重读 token 0..15 而不是 16..31。CH=16 时 MT=1，不可见。
+
+**验证（同一二进制、交错 A/B）**：
+
+| 检查 | CH=16 | CH=32 |
+|---|---|---|
+| 57-token 门禁 24 id（跨 4/2 个 chunk、末块不满、MT=2） | 逐位 = 金标准 | **逐位 = 金标准**（修复前第 5 个 token 就分岔） |
+| 4050-token 逐层 nan 探针 | 无坏层 | **无坏层**（修复前 gidx 7 自 3360 起全坏） |
+| 4K prefill 吞吐（3 次交错） | 1.09k / 1.04k / 842（无专家项） | 1.05k / 1.06k / 871（无专家项） |
+
+**结论**：bug 已修，CH=32 首次与 CH=16 数值等价。但**性能无收益**（1.05k vs 1.06k，在噪声内）。原因是 CH=32 被迫把 DV 限到 32（台账 191 的 smem 上限），CTA 数翻倍、每 SM 只容 1 个 CTA，而且前向代入是每列 O(CH^2) 的单线程串行，抵掉了 chunk 数减半的收益。要拿到 TTFT 收益，下一步得先解决 DV=64 的 smem 预算（QkChunk/ControlChunk 的 stride 或 stage 数），再决定代入 vs mma 求逆。
+
+**当前状态**：`choose_chunk` 仍只接受 16；双臂门禁逐位；工作树只有上述两处修复。
