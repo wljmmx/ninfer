@@ -11565,3 +11565,20 @@ arena 同时被 `cudaHostRegister`/device alias 映射（`arena_device_pending_`
 
 **未测**：其余 6 个 env 的默认化（`MOE_ROW_BLOCK`/`UPLOAD_TURNS`/`UPLOAD_STAGE`/`LAYER_WINDOW`/
 `HOST_MODE` 的默认值需逐个核实）。
+
+### 2026-12-02 278. `UPLOAD_TURNS` 8 vs 2 无差别（1.14k 对 1.14k）——4K 是整层一次上传，环深不影响；默认保持 2
+
+`NINFER_UPLOAD_TURNS` 默认 2（`expert_cache.cpp:422`），生产脚本设 8。实测（其余默认）：
+
+| turns | prefill |
+|---|---|
+| 8 | 1.14k |
+| 2 | 1.14k |
+
+⇒ 4K 的 upload 是"整层一次 prepare"（台账 250），一个 turn 就把 30 键交出去，环深不进入关键路径。
+默认保持 2（8 个 slab 只会多占 pinned 内存）。
+
+**默认化结论**：目前只有 `NINFER_EXPERT_RING` 是真正的"设了才快"（+36%）；`UPLOAD_TURNS` 无差别。
+其余 `MOE_ROW_BLOCK`/`UPLOAD_STAGE`/`LAYER_WINDOW`/`HOST_MODE` 的默认值未逐个核实，暂不动。
+
+**下一步**：gate_up 的 f16 kernel（验收 `Duration ≤ 6 ms` + 门禁逐位）。
