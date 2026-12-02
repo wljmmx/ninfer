@@ -11487,3 +11487,24 @@ ffn <1、wait_blocks 0.7。**剩余 ≈5 ms 在 `progress()` 的逐键 pick / tu
 其它部分（pick ~5 ms 与层内串行的 3 段结构）。这正是"先消空档、再谈内核/IO"的又一例证。
 
 **未测**：24 GB 时 `[fill] read` 的实际下降量（4K 走 `fill_parallel`，当前 trace 只覆盖串行路径）。
+
+### 2026-12-02 272. 纠正 271 的理解：`spans()` 的 source 是 **mmap 视图（普通非绑定页）**，不是 page cache 术语——2.4 GB/s 说明页未命中或片段过碎
+
+用户指正：权重在内存里是**按普通非绑定 page 存的**（mmap 的文件页），不是我上一轮说的"page cache"概念，
+也不是 pinned。核实源码：
+
+- `ArtifactExpertReader::spans`（`expert_reader.cpp:357-391`）：`source = input.map_view() +
+  segment.file_offset`，即 **mmap 视图**；
+- 每个专家按 `entry.chunks` 切成多个 `ExpertBlobSpan`（gate/up/down/scale 等平面，每片约 0.2–0.6 MB）。
+
+所以 fill 是"普通内存页 → arena"的 memcpy。**页命中时这个拷贝应为 10 GB/s 量级**（DDR5、4 线程），
+实测 2.4 GB/s 只有两种解释：
+
+1. **页未命中**：mmap 的页被内核回收，memcpy 触发缺页 → 盘读（2.4 GB/s 正好是随机 NVMe 的量级）；
+2. **片段过碎**：每专家 3–6 个 span，若再按 64 KiB 切，memcpy 调用开销会盖过带宽。
+
+**下一步**：用 PerfMon 的 `PhysicalDisk(*)\Disk Read Bytes/sec` 在 4K 运行期间采样——
+若 fill 的 2.5 ms 对应真实的磁盘读，就是页被回收（属内存压力，设计内）；若磁盘读接近 0，
+就是片段/线程问题，可以合并 span 或提高活跃线程数。这一步不改代码，先定性。
+
+**未测**：fill 期间的真实磁盘读字节。
