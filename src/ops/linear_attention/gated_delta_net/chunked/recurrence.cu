@@ -298,6 +298,26 @@ void chunk_recurrence_kernel(
         __syncthreads();
 
         // Each value tile reads only its own R columns, so R can become Delta in place.
+        if constexpr (CH == 32) {
+            // Ledger 198: forward substitution (Strata's gdn_chunk_fwd), not an explicit inverse.
+            // delta_t = beta_t R_t - sum_{s<t} lower[t][s] delta_s, written back in increasing t so the
+            // s<t values are already in delta_out. mt is the 16-row tile and mt increments, so the
+            // cross-tile terms are covered.
+            for (int n = warp; n < NT; n += kWarps) {
+                for (int tl = 0; tl < 16; ++tl) {
+                    const int ti = mt * 16 + tl;
+                    for (int c2 = 0; c2 < 2; ++c2) {
+                        const int col = n * 8 + t * 2 + c2;
+                        float d = p.beta[ti] * sm.delta[value_index<DV>(ti, col)];
+                        for (int s = 0; s < ti; ++s) {
+                            d -= p.lower[square_index<CH>(ti, s)] *
+                                 sm.delta_out[value_index<DV>(s, col)];
+                        }
+                        sm.delta_out[value_index<DV>(ti, col)] = d;
+                    }
+                }
+            }
+        } else {
 #pragma unroll
         for (int n = warp; n < NT; n += kWarps) {
             float delta[4]{};
@@ -308,6 +328,7 @@ void chunk_recurrence_kernel(
                       make_float2(delta[0], delta[1]));
             store_vec(sm.delta_out + value_index<DV>(mt * 16 + g + 8, col),
                       make_float2(delta[2], delta[3]));
+        }
         }
         __syncthreads();
 

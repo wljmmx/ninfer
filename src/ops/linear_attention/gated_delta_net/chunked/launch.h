@@ -64,6 +64,12 @@ struct alignas(256) ControlChunk {
     float mqk[CH * CH];
     float prefix[CH]; // exp(G_i)
     float suffix[CH]; // exp(G_last-G_i)
+    // Ledger 198: Strata's fwd does a per-token forward substitution instead of forming (I+L)^-1:
+    //   delta_t = beta_t (v_t - exp(c_t) u_t) - sum_{s<t} L_ts delta_s
+    // lower holds beta_i exp(G_i-G_j) dot(K_i,K_j) for i>j (strict), zero elsewhere. It removes the
+    // extra error amplification of an explicit inverse, which is what makes a 32x32 chunk unstable.
+    float lower[CH * CH];
+    float beta[CH];
     std::uint32_t padding[32];
 };
 

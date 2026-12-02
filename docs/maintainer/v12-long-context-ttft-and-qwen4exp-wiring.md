@@ -9356,3 +9356,30 @@ dlt[t][c] = d;
 **回退后**：24 id 逐位、4K **1.21k**。
 
 **下一轮的起点**：先把 `recurrence.cu` 第 300-311 行那段（`delta = solve x R`）的循环嵌套理清（`mt` 从哪来、是否应该 per-tile），再落前向代入；`ControlChunk`/`prepare` 的改动可以照上面的方案直接重做。
+
+### 2026-12-01 197. 前向代入已实现（Strata 形状），CH=32 仍全 0 —— 排除"solve 数值"这个根因
+
+**改动（保留在树上，CH=32 分支，CH=16 走原 mma 路径）**：
+
+- `ControlChunk` 增加 `lower[CH*CH]`（严格下三角，`beta_i exp(G_i-G_j) K_i·K_j`）与 `beta[CH]`；
+- `prepare` 在 `solve` 落盘之后，`if constexpr (CH == 32)` 把 `sm.lower` 与 `sm.beta` 写进 `ControlChunk`；
+- `recurrence` 的 delta 段改为两条路径：
+  - CH=16：原 `matrix_delta(p.solve)`（逐位门禁不变）
+  - CH=32：逐 token 前向代入 `delta_t = beta_t R_t - sum_{s<t} lower[t][s] delta_s`，t 递增写回 `delta_out`；跨 tile 的 `s<t` 由 mt 递增保证
+
+**门禁**：
+
+| 臂 | 24 id |
+|---|---|
+| CH=16 | **逐位 pristine**（走原路径，确认新代码没有污染它） |
+| CH=32（前向代入） | **仍全 0** |
+
+**结论（重要）**：**根因不在 solve 的数值**。把显式求逆换成前向代入，CH=32 的输出一个字都没变（还是全 0）。结合台账 194（第 3 层的 `qk.q` 输入就是 nan、而 GDN 的 out/state 都正常），**CH=32 的故障不在 GDN 的数学，而在 GDN 之外**。
+
+**这也解释了为什么前几轮所有 kernel 级探针都"正常"**：GDN 确实在正确工作，nan 是从 hidden 的其他分支流进来的。
+
+**下一步（唯一合理的方向）**：查 hidden 在 GDN 之后的分支。第 3 层是 `layer % 4 == 2`（GDN），它之后的层会消费 GDN 的 `out` 与 `state_out`。需要确认：
+1. `state_out` 的消费方（attention 的 state 读取）是否按 chunk 宽度有任何 stride/布局假设；
+2. `out` 是否被下游按 `[tokens, ...]` 之外的方式索引。
+
+**当前状态**：`choose_chunk` 只接受 16；24 id 逐位、4K **1.22k**；CH=32 的前向代入代码保留（正确、可复用）。

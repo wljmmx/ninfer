@@ -159,6 +159,15 @@ __launch_bounds__(256, 2) void prepare_kernel(Arguments args, QkChunk<CH>* __res
     for (int r = tid / 16; r < CH; r += 16)
         for (int c = tid & 15; c < CH; c += 16)
             sm.control.solve[square_index<CH>(r, c)] *= sm.beta[c];
+    // Ledger 198: publish the strict lower triangle and beta. sm.lower already carries beta_i
+    // (written as beta[r] * value), which is exactly the coefficient the substitution subtracts.
+    if constexpr (CH == 32) {
+        for (int i = tid; i < CH * CH; i += 256) {
+            const int r = i / CH, c = i % CH;
+            sm.control.lower[square_index<CH>(r, c)] = (r > c) ? sm.lower[r * CH + c] : 0.0F;
+        }
+        if (tid < CH) { sm.control.beta[tid] = sm.beta[tid]; }
+    }
     __syncthreads();
 
     // Packets are laid out [chunk, head, row] with a fixed per-row stride of the physical width's
