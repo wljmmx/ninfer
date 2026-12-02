@@ -10801,3 +10801,42 @@ c. 减少回填量（扩设备池：当前 15 GiB，可用 22.4 GiB，边际有�
 到 (a) 有可测原型。
 
 **未测**：分段 vs 整层的 A/B；`no_host_targets == false` 时的段循环路径没有量过。
+
+### 2026-12-02 251. 加载线的 2.83 s 拆开：CUDA 模块 1.28 s + 权重 0.66 s + 其它 0.4 s——H2D 已是 23 GB/s，V13-30/31 的前提不成立
+
+**先纠正 247 的读法**。nsys 里那 2,829 ms 不是"1,435 次 3 MB 小拷贝"。实测（4052 token，生产配置）：
+
+| 项 | 实测 |
+|---|---|
+| 首 kernel 前 CPU API 合计 | **2,160 ms** |
+| `cuLibraryLoadData` | **1,278 ms × 1 次** |
+| `cudaMemcpy`（runtime 同步） | 299 ms × 385 次 |
+| `cudaLaunchKernel`（首次） | 209 ms × 1 |
+| `cudaEventSynchronize` | 199 ms × 166 次 |
+| `cuMemCreate` | 48 ms × 1,858 次（专家池 VMM） |
+| `cudaMallocHost` | 77 ms × 13 |
+| 权重 materialize（日志） | **661–663 ms / 3.79 GiB / 5.73 GB/s** |
+| 全部 H2D（nsys memcpy kind=1） | 2,030 次 / 5,405 MB / 串行 **243 ms** |
+| 大块 H2D | **64 MB / 2.78 ms = 23 GB/s** |
+
+**结论 1：materialize 已经是"文件序 + 批量"。** `DeviceArena` 一次预留，plan 的 offset 落在其中；
+`materialize()` 把 range 按 file/begin 排序、合并成 span，用 4 个 64 MB pinned slot 做异步预读，
+再从 pinned 直接 H2D。64 MB 块 2.78 ms = 23 GB/s，权重读 5.73 GB/s（TiPlus9100 顺序读约 7 GB/s），
+**可挖的只剩几十毫秒边际**。
+
+**结论 2：加深预读没有收益。** 4→8 槽 A/B：`weights ready` 679/681 ms vs 基线 660/663 ms，
+engine ready 不变（2.3–2.4 s）。已回退（`kMaximumSlotCount=4`），不保留 512 MB 的无用 pinned。
+
+**结论 3：1.28 s 的真身是 CUDA 模块体积。** `ninfer.exe` **390 MB**，`cuobjdump -xelf` 解出
+`ninfer.1.sm_89.cubin` **1,319 MB**（其余 2 个 launch cubin 共 1.4 MB）——RDC device link 的合并
+产物，加载时解压 + 映射就是这 1.28 s。它属构建层（kernel 实例裁剪 / device link 拆分），不是加载器
+的问题；仓里已有 RDC / non-RDC 双轨（`CMakeLists.txt:5-13` 的注释说明 RDC 会破坏 warpgroup 契约），
+动它要单独评估。
+
+**对 V13-30/31 的处置**：
+- V13-30（设备侧文件序 arena）**已证否**：arena 已存在，offset 由 plan 统一分配。
+- V13-31（宿主侧 span 批量读 + 批量 H2D）**已证否**：span 合并与异步预读已实现，H2D 已 23 GB/s。
+- 若还要动这条线，唯一有量级的候选是"裁 kernel 让 cubin 从 1.3 GB 降下来"，属构建层新立项。
+
+**未测**：1,319 MB cubin 中各 kernel 变体的占比（需要 `cuobjdump` 逐函数统计）；4K 实际用到的
+变体集合，裁之前必须先盘清，否则会删掉门禁/其它模型的路径。
