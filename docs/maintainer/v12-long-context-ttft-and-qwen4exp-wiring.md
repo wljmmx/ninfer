@@ -10102,3 +10102,29 @@ PRO 5000  IQ3_S：0.929 0.959 1.037 1.097 1.101 1.152 1.181 1.204
 7. 选中规则函数（纯函数，可单测）+ `NINFER_EXPERT_TILE` 覆盖，默认按 Strata 的交叉点。
 
 **下一步**：先做 1–4 + 7（只换 up 的 Routes），用 `--messages` 文件构造 8K/16K 提示词，量出我们卡上的交叉点；确认 128 真的赢再改 down（5、6 会引入 job 表双源风险，必须同一次改完并复跑门禁）。
+
+### 2026-12-02 224. 路由 tile 模板化（64/128）+ 按平均每专家路由行数选实例；两档逐位等价，4K 上 128 慢 14%
+
+**背景**：Strata 的融合 int8 专家 kernel 用「权重行 × 路由行」= 128×128 或 256×64 的工作项，按 `avg = 路由行/专家数` 的实测交叉点表选；其表显示 40 行/专家以下 64 行 tile 更快，120 行以上 128 行才赢。
+
+**改动（同一次完成，避免"只换一半"）**：
+
+1. `gate_up_mma_item<DTYPE>` → `<DTYPE, Routes>`，`down_mma_item<DTYPE>` → `<DTYPE, Routes>`；`up_mma_smem_bytes<Routes>()` / `down_mma_smem_bytes<Routes>(down)`；
+2. 两处 staging 的激活侧从「4 线程一路由 × 64」改成按 256 线程跨步循环（128 路时两趟）；
+3. 累加器 `accg[4][4]` → `accg[Routes/64][4][4]`，k 循环加一层 nt（`nb = 8*warp + 64*nt`），epilogue 同步加一层；
+4. job 宽度与 tile 同源：`route_tile = expert_row_tile(tokens, top_k, experts)`，`block` 在 tile=128 时直接取 128（否则 job 比 tile 窄，tile 一半空转；tile 比 job 宽则丢路由——这就是台账 223 的坑）；
+5. 规则：`avg = tokens*top_k/experts >= 120 → 128`，`NINFER_EXPERT_TILE=64|128` 可强制；静态 grid 的旧 kernel 与 `NINFER_EXPERT_ITEM=0` 恒为 64；
+6. 128 路时 up 46 KB / down 45.3 KB（Q2_0）到 55.5 KB（IQ4_NL），超过 48 KB 静态上限，故两个 item 启动宏里各加一次性 `cudaFuncSetAttribute(MaxDynamicSharedMemorySize)`；`down_mma_applies` 也改为按实际 tile 算 footprint（上限提到 99 KB）。
+
+**验证**：
+
+| 检查 | 结果 |
+|---|---|
+| 24 id 门禁（默认 64） | 逐位 = 金标准 |
+| 24 id 门禁（强制 128） | **逐位 = 金标准** |
+| 4050 token 层 0 残差，64 对 128（28 个平面，含 4147 万元素的 normed） | **maxabs = 0，meanabs = 0**（完全逐位一致） |
+| 4K prefill（3 轮交错） | 64：1.08/1.08/1.07k；128：919/926/922 tok/s（**−14%**） |
+
+残差全 0 说明 128 不只是"数值接近"，而是与 64 完全等价：每条路由的乘积只取决于自身，job 分组不改变结果。
+
+**结论**：structurally 已按长度分流，但按 Strata 的表 + 我们自己的 4K 测量，**当前 4K 密度（63 行/专家）必须用 64**；128 只可能在 ≥120 行/专家（≈7.7K token 起）才有机会赢，这一支尚未在真机上测过（需要长提示词，可用 `--messages` 文件构造）。

@@ -839,7 +839,7 @@ __global__ void quantize_h_i8_kernel(const __nv_bfloat16* products, int rows, in
 // P1-A′ (ledger 140): the work item is (job, d-block) claimed inside one launch, so the body
 // serves both the static grid and the item grid. Extracted from the kernel below so the two
 // launches share one implementation of the staging, the mma pipeline and the contrib write.
-template <int DTYPE>
+template <int DTYPE, int Routes>
 __device__ void down_mma_item(const std::int8_t* h_codes, const float* h_scales, int hidden,
                               int intermediate, ExpertBanks banks, const std::int32_t* expert_offsets,
                               const std::int32_t* job_experts, const std::int32_t* job_columns,
@@ -861,7 +861,7 @@ __device__ void down_mma_item(const std::int8_t* h_codes, const float* h_scales,
     if (dbase >= slice_end) { return; }
     const int drows  = min(kDownMmaRows, slice_end - dbase);
     const int routes = last - first;
-    const int chunks = min(routes, kDownMmaRoutes);
+    const int chunks = min(routes, Routes);
 
     const int tid   = threadIdx.x;
     const int lane  = tid & 31;
@@ -885,7 +885,7 @@ __device__ void down_mma_item(const std::int8_t* h_codes, const float* h_scales,
     std::uint32_t* raww = reinterpret_cast<std::uint32_t*>(down_mma_smem);
     std::int8_t* wstage = reinterpret_cast<std::int8_t*>(down_mma_smem + raw_bytes);
     std::int8_t* astage = wstage + 2 * kDownMmaRows * kDownMmaPitch;
-    float* wscale       = reinterpret_cast<float*>(astage + 2 * kDownMmaRoutes * kDownMmaPitch);
+    float* wscale       = reinterpret_cast<float*>(astage + 2 * Routes * kDownMmaPitch);
     float* ascale       = wscale + 2 * 2 * kDownMmaRows;
     const int raw_words = raw_bytes / 4;
     {
@@ -915,21 +915,25 @@ __device__ void down_mma_item(const std::int8_t* h_codes, const float* h_scales,
             decode_iq4nl_16(wrow, k + schunk * 16, kv, wdst, wsc);
         }
         wscale[(buf * 2 + (schunk >> 1)) * kDownMmaRows + srow] = wsc;
-        // activations: packed route `first + srow`, the same sixteen values
-        const int p = first + min(srow, chunks - 1);
-        *reinterpret_cast<uint4*>(&astage[(buf * kDownMmaRoutes + srow) * kDownMmaPitch +
-                                          schunk * 16]) =
-            *reinterpret_cast<const uint4*>(h_codes + std::size_t(p) * std::size_t(intermediate) + k +
-                                            schunk * 16);
-        ascale[(buf * 2 + (schunk >> 1)) * kDownMmaRoutes + srow] =
-            h_scales[std::size_t(p) * std::size_t(groups) + std::size_t(step * 2 + (schunk >> 1))];
+        // activations: packed route `first + srow`, the same sixteen values. Routes above 64 need
+        // more than one pass over the block's 256 threads.
+#pragma unroll
+        for (int r = srow; r < Routes; r += kDownMmaThreads / 4) {
+            const int p = first + min(r, chunks - 1);
+            *reinterpret_cast<uint4*>(&astage[(buf * Routes + r) * kDownMmaPitch + schunk * 16]) =
+                *reinterpret_cast<const uint4*>(h_codes + std::size_t(p) * std::size_t(intermediate) +
+                                                k + schunk * 16);
+            ascale[(buf * 2 + (schunk >> 1)) * Routes + r] =
+                h_scales[std::size_t(p) * std::size_t(groups) +
+                         std::size_t(step * 2 + (schunk >> 1))];
+        }
     };
 
-    float acc[4][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f},
-                       {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+    // Ledger 224: one accumulator tile per 64-route n-slab, as in the gate/up item.
+    constexpr int kNT = Routes / (8 * (kDownMmaThreads / 32));
+    float acc[kNT][4][4]{};
     const int a_row = 8 * (lm & 1) + l8;
     const int a_kt  = 16 * (lm >> 1);
-    const int b_row = nb + l8;
     const int b_kt  = 16 * ((lane >> 3) & 1);
 
     const int steps = intermediate / kDownMmaStage;
@@ -940,10 +944,14 @@ __device__ void down_mma_item(const std::int8_t* h_codes, const float* h_scales,
         if (step + 1 < steps) { stage(step + 1, buf ^ 1); }
 #pragma unroll
         for (int g32 = 0; g32 < 2; ++g32) {
+#pragma unroll
+        for (int nt = 0; nt < kNT; ++nt) {
+            const int nb    = 8 * warp + 64 * nt;
+            const int b_row = nb + l8;
             unsigned bf0 = 0, bf1 = 0;
             common::ldmatrix_x2(bf0, bf1,
                                 static_cast<unsigned>(__cvta_generic_to_shared(
-                                    &astage[(buf * kDownMmaRoutes + b_row) * kDownMmaPitch +
+                                    &astage[(buf * Routes + b_row) * kDownMmaPitch +
                                             g32 * 32 + b_kt])));
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
@@ -957,13 +965,14 @@ __device__ void down_mma_item(const std::int8_t* h_codes, const float* h_scales,
                 common::mma_s8(d[0], d[1], d[2], d[3], f0, f1, f2, f3, bf0, bf1);
                 const float wg  = wscale[(buf * 2 + g32) * kDownMmaRows + 16 * i + g];
                 const float wg8 = wscale[(buf * 2 + g32) * kDownMmaRows + 16 * i + g + 8];
-                const float ac0 = ascale[(buf * 2 + g32) * kDownMmaRoutes + nb + 2 * c];
-                const float ac1 = ascale[(buf * 2 + g32) * kDownMmaRoutes + nb + 2 * c + 1];
-                acc[i][0]       = fmaf(wg * ac0, mma_bias(d[0]), acc[i][0]);
-                acc[i][1]       = fmaf(wg * ac1, mma_bias(d[1]), acc[i][1]);
-                acc[i][2]       = fmaf(wg8 * ac0, mma_bias(d[2]), acc[i][2]);
-                acc[i][3]       = fmaf(wg8 * ac1, mma_bias(d[3]), acc[i][3]);
+                const float ac0 = ascale[(buf * 2 + g32) * Routes + nb + 2 * c];
+                const float ac1 = ascale[(buf * 2 + g32) * Routes + nb + 2 * c + 1];
+                acc[nt][i][0]   = fmaf(wg * ac0, mma_bias(d[0]), acc[nt][i][0]);
+                acc[nt][i][1]   = fmaf(wg * ac1, mma_bias(d[1]), acc[nt][i][1]);
+                acc[nt][i][2]   = fmaf(wg8 * ac0, mma_bias(d[2]), acc[nt][i][2]);
+                acc[nt][i][3]   = fmaf(wg8 * ac1, mma_bias(d[3]), acc[nt][i][3]);
             }
+        }
         }
         if (step + 1 < steps) {
             __syncthreads();
@@ -975,26 +984,31 @@ __device__ void down_mma_item(const std::int8_t* h_codes, const float* h_scales,
     // reduce kernel expects and why it did not have to change.
     const int local = dbase - d0;
 #pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        const int nb = 8 * warp + 64 * nt;
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int r0   = 16 * i + g;
         const int col0 = nb + 2 * c;
         if (col0 < chunks) {
             if (r0 < drows) {
-                contrib[std::size_t(first + col0) * std::size_t(slice) + local + r0] = acc[i][0];
+                contrib[std::size_t(first + col0) * std::size_t(slice) + local + r0] = acc[nt][i][0];
             }
             if (r0 + 8 < drows) {
-                contrib[std::size_t(first + col0) * std::size_t(slice) + local + r0 + 8] = acc[i][2];
+                contrib[std::size_t(first + col0) * std::size_t(slice) + local + r0 + 8] =
+                    acc[nt][i][2];
             }
         }
         if (col0 + 1 < chunks) {
             if (r0 < drows) {
-                contrib[std::size_t(first + col0 + 1) * std::size_t(slice) + local + r0] = acc[i][1];
+                contrib[std::size_t(first + col0 + 1) * std::size_t(slice) + local + r0] = acc[nt][i][1];
             }
             if (r0 + 8 < drows) {
                 contrib[std::size_t(first + col0 + 1) * std::size_t(slice) + local + r0 + 8] =
-                    acc[i][3];
+                    acc[nt][i][3];
             }
         }
+    }
     }
 }
 
@@ -1003,7 +1017,7 @@ __device__ void down_mma_item(const std::int8_t* h_codes, const float* h_scales,
 // leave the grid imbalanced; claiming evens it out. This is also the pull side the ring will later
 // drive per expert - what is missing to make that a ring is that the item space is filled by the
 // upload leg rather than by the launch, which is P1-B.
-template <int DTYPE>
+template <int DTYPE, int Routes>
 __global__ void routed_swiglu_down_item_kernel(
     const std::int8_t* h_codes, const float* h_scales, int hidden, int intermediate,
     ExpertBanks banks, const std::int32_t* expert_offsets, const std::int32_t* job_experts,
@@ -1015,7 +1029,7 @@ __global__ void routed_swiglu_down_item_kernel(
     const int d_blocks  = (slice_end - d0 + kDownMmaRows - 1) / kDownMmaRows;
     const int total     = info->jobs * d_blocks;
     for (int c = blockIdx.x; c < total; c += gridDim.x) {
-        down_mma_item<DTYPE>(h_codes, h_scales, hidden, intermediate, banks, expert_offsets,
+        down_mma_item<DTYPE, Routes>(h_codes, h_scales, hidden, intermediate, banks, expert_offsets,
                           job_experts, job_columns, info, columns, experts, subset_kind, mask, ready,
                           contrib, d0, slice, c / d_blocks, d0 + (c % d_blocks) * kDownMmaRows,
                           down_mma_smem);
@@ -1030,9 +1044,10 @@ __global__ void routed_swiglu_down_mma_kernel(
     int experts, ExpertSubsetKind subset_kind, const std::int32_t* mask, const std::int32_t* ready,
     float* contrib, int d0, int slice) {
     extern __shared__ __align__(16) std::uint8_t down_mma_smem[];
-    down_mma_item<DTYPE>(h_codes, h_scales, hidden, intermediate, banks, expert_offsets, job_experts,
-                      job_columns, info, columns, experts, subset_kind, mask, ready, contrib, d0,
-                      slice, blockIdx.y, d0 + blockIdx.x * kDownMmaRows, down_mma_smem);
+    down_mma_item<DTYPE, kDownMmaRoutes>(h_codes, h_scales, hidden, intermediate, banks,
+                      expert_offsets, job_experts, job_columns, info, columns, experts, subset_kind,
+                      mask, ready, contrib, d0, slice, blockIdx.y, d0 + blockIdx.x * kDownMmaRows,
+                      down_mma_smem);
 }
 
 // --- the gate/up pass on int8 tensor cores (ledger 114) -----------------------------------------
@@ -1059,6 +1074,28 @@ constexpr int kUpMmaRoutes  = 64;  // routes one job holds (eight n8 tiles, one 
 constexpr int kUpMmaStage   = 64;  // k values staged per step: two k32 mma steps
 constexpr int kUpMmaPitch   = 80;  // shared bytes a staged row occupies: 64 codes + 16 (bank spread)
 constexpr int kUpMmaThreads = 256;
+
+// Ledger 224: which routed-row tile a launch takes. 64 is the tile the fused item kernels have always
+// used; 128 halves the per-route weight decode but only pays once an expert's run is long enough to
+// fill it, so the choice is made from the launch's average routed rows an expert (Strata's fused
+// prompt experts pick their 128-row tile the same way, from measured crossover tables). Their data
+// puts 128 ahead only from about 120 rows an expert, which a 4K prompt at top-8 over 512 experts
+// (~63) does not reach. NINFER_EXPERT_TILE=64|128 forces either arm for measurement.
+inline int expert_row_tile(int tokens, int top_k, int experts) noexcept {
+    // The wide tile only exists on the item path; the static-grid kernel keeps 64 routes.
+    static const bool item = [] {
+        const char* v = std::getenv("NINFER_EXPERT_ITEM");
+        return v == nullptr || *v == '\0' || std::strtol(v, nullptr, 10) != 0;
+    }();
+    if (!item) { return kUpMmaRoutes; }
+    if (const char* v = std::getenv("NINFER_EXPERT_TILE")) {
+        const int c = std::atoi(v);
+        if (c == 64 || c == 128) { return c; }
+    }
+    if (tokens <= 0 || experts <= 0) { return kUpMmaRoutes; }
+    const long long avg = static_cast<long long>(tokens) * static_cast<long long>(top_k) / experts;
+    return avg >= 120 ? 128 : kUpMmaRoutes;
+}
 
 // The 256-value superblock's size in bytes, per encoding.
 template <int DTYPE>
@@ -1156,18 +1193,23 @@ __device__ __forceinline__ void decode_up32(const std::uint8_t* row, int k, std:
 }
 
 // The block's staging area: two buffers of int8 prefixes for both matrices, two of the activation
-// codes, and the per-k32 (per-16 for the split encodings) scale pairs. 36 KiB, so two blocks an SM.
+// codes, and the per-k32 (per-16 for the split encodings) scale pairs. 36 KiB at the 64-route tile, so
+// two blocks an SM; 47 KiB at 128, which still fits one.
+// Ledger 224: `Routes` is the job's route width and the tile's route dimension. It has to match
+// `columns` on the host side (the job table's stride), because a tile narrower than the job would
+// silently leave the surplus routes unprocessed.
+template <int Routes>
 __host__ __device__ constexpr std::size_t up_mma_smem_bytes() noexcept {
     return std::size_t(2 * 2) * kUpMmaRows * kUpMmaPitch +
-           std::size_t(2 * kUpMmaRoutes) * kUpMmaPitch +
+           std::size_t(2 * Routes) * kUpMmaPitch +
            std::size_t(2 * 2 * 2) * kUpMmaRows * sizeof(float2) +
-           std::size_t(2 * 2) * kUpMmaRoutes * sizeof(float2);
+           std::size_t(2 * 2) * Routes * sizeof(float2);
 }
 
 // P1-A′ (ledger 140): the work item is (job, i-block) claimed inside one launch, so the body
 // serves both the static grid and the item grid. Extracted from the kernel below so the two
 // launches share one implementation of the staging, the mma pipeline and the products write.
-template <int DTYPE>
+template <int DTYPE, int Routes>
 __device__ void gate_up_mma_item(const std::int8_t* x_codes, const float* x_scales, int hidden,
                                 int intermediate, ExpertBanks banks, const std::int32_t* route_tokens,
                                 const std::int32_t* expert_offsets, const std::int32_t* job_experts,
@@ -1188,14 +1230,13 @@ __device__ void gate_up_mma_item(const std::int8_t* x_codes, const float* x_scal
     if (!valid) { return; }
     if (ibase >= intermediate) { return; }
     const int routes = last - first;
-    const int chunks = min(routes, kUpMmaRoutes);
+    const int chunks = min(routes, Routes);
 
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int g    = lane >> 2; // mma row inside a 16-row tile
     const int c    = lane & 3;  // column pair inside an 8-route tile
-    const int nb   = 8 * warp;  // the warp's first route column
     const int lm   = lane >> 3; // ldmatrix address group
     const int l8   = lane & 7;
 
@@ -1208,7 +1249,7 @@ __device__ void gate_up_mma_item(const std::int8_t* x_codes, const float* x_scal
 
     std::int8_t* aw = reinterpret_cast<std::int8_t*>(up_mma_smem);
     std::int8_t* ab = aw + std::size_t(2 * 2) * kUpMmaRows * kUpMmaPitch;
-    float2* wsc = reinterpret_cast<float2*>(ab + std::size_t(2 * kUpMmaRoutes) * kUpMmaPitch);
+    float2* wsc = reinterpret_cast<float2*>(ab + std::size_t(2 * Routes) * kUpMmaPitch);
     float2* asc = wsc + std::size_t(2 * 2 * 2) * kUpMmaRows;
 
     // Thread -> work map for the stage: two threads a weight row per matrix (one k32 each), four
@@ -1231,24 +1272,28 @@ __device__ void gate_up_mma_item(const std::int8_t* x_codes, const float* x_scal
                            &aw[((buf * 2 + amat) * kUpMmaRows + arow) * kUpMmaPitch + 32 * ahalf], slo,
                            shi);
         wsc[((buf * 2 + ahalf) * 2 + amat) * kUpMmaRows + arow] = make_float2(slo, shi);
-        // activations: packed route `first + brow`, sixteen values of the same k
-        const int p   = first + min(brow, chunks - 1);
-        const int tok = route_tokens[p];
-        *reinterpret_cast<uint4*>(&ab[(buf * kUpMmaRoutes + brow) * kUpMmaPitch + 16 * bchunk]) =
-            *reinterpret_cast<const uint4*>(x_codes + std::size_t(tok) * std::size_t(hidden) + k +
-                                            16 * bchunk);
-        const float s =
-            x_scales[std::size_t(tok) * std::size_t(groups) + step * 2 + (bchunk >> 1)];
-        asc[(buf * 2 + (bchunk >> 1)) * kUpMmaRoutes + brow] = make_float2(s, s);
+        // activations: four threads a route, sixteen values of the same k. Routes above 64 need more
+        // than one pass over the block's 256 threads, so this walks the route space in strides.
+#pragma unroll
+        for (int r = brow; r < Routes; r += kUpMmaThreads / 4) {
+            const int p   = first + min(r, chunks - 1);
+            const int tok = route_tokens[p];
+            *reinterpret_cast<uint4*>(&ab[(buf * Routes + r) * kUpMmaPitch + 16 * bchunk]) =
+                *reinterpret_cast<const uint4*>(x_codes + std::size_t(tok) * std::size_t(hidden) +
+                                                k + 16 * bchunk);
+            const float s =
+                x_scales[std::size_t(tok) * std::size_t(groups) + step * 2 + (bchunk >> 1)];
+            asc[(buf * 2 + (bchunk >> 1)) * Routes + r] = make_float2(s, s);
+        }
     };
 
-    float accg[4][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f},
-                        {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-    float accu[4][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f},
-                        {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+    // Ledger 224: one accumulator tile per 64-route n-slab. Routes=64 keeps the original shape; 128
+    // gives each warp two n8 tiles per pass, 32 more registers of accumulators.
+    constexpr int kNT = Routes / (8 * (kUpMmaThreads / 32));
+    float accg[kNT][4][4]{};
+    float accu[kNT][4][4]{};
     const int a_row = 8 * (lm & 1) + l8;
     const int a_kt  = 16 * (lm >> 1);
-    const int b_row = nb + l8;
     const int b_kt  = 16 * ((lane >> 3) & 1);
     constexpr bool kSplit = up_per16_scale<DTYPE>();
 
@@ -1260,10 +1305,14 @@ __device__ void gate_up_mma_item(const std::int8_t* x_codes, const float* x_scal
         if (step + 1 < steps) { stage(step + 1, buf ^ 1); }
 #pragma unroll
         for (int g32 = 0; g32 < 2; ++g32) {
+#pragma unroll
+        for (int nt = 0; nt < kNT; ++nt) {
+            const int nb    = 8 * warp + 64 * nt;
+            const int b_row = nb + l8;
             unsigned bf0 = 0, bf1 = 0;
             common::ldmatrix_x2(bf0, bf1,
                                 static_cast<unsigned>(__cvta_generic_to_shared(
-                                    &ab[(buf * kUpMmaRoutes + b_row) * kUpMmaPitch + g32 * 32 +
+                                    &ab[(buf * Routes + b_row) * kUpMmaPitch + g32 * 32 +
                                         b_kt])));
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
@@ -1283,8 +1332,8 @@ __device__ void gate_up_mma_item(const std::int8_t* x_codes, const float* x_scal
                 const float2 wg8 = wsc[((buf * 2 + g32) * 2 + 0) * kUpMmaRows + 16 * i + g + 8];
                 const float2 wu0 = wsc[((buf * 2 + g32) * 2 + 1) * kUpMmaRows + 16 * i + g];
                 const float2 wu8 = wsc[((buf * 2 + g32) * 2 + 1) * kUpMmaRows + 16 * i + g + 8];
-                const float2 ac0 = asc[(buf * 2 + g32) * kUpMmaRoutes + nb + 2 * c];
-                const float2 ac1 = asc[(buf * 2 + g32) * kUpMmaRoutes + nb + 2 * c + 1];
+                const float2 ac0 = asc[(buf * 2 + g32) * Routes + nb + 2 * c];
+                const float2 ac1 = asc[(buf * 2 + g32) * Routes + nb + 2 * c + 1];
                 int dg[2][4], du[2][4];
                 if constexpr (kSplit) {
                     // Each half of the k32 is its own dot: A's low register pair against B's low half,
@@ -1322,16 +1371,17 @@ __device__ void gate_up_mma_item(const std::int8_t* x_codes, const float* x_scal
                     const float gs8 = h == 0 ? wg8.x : wg8.y;
                     const float us0 = h == 0 ? wu0.x : wu0.y;
                     const float us8 = h == 0 ? wu8.x : wu8.y;
-                    accg[i][0] = fmaf(gs0 * ac0.x, mma_bias(dg[h][0]), accg[i][0]);
-                    accg[i][1] = fmaf(gs0 * ac1.x, mma_bias(dg[h][1]), accg[i][1]);
-                    accg[i][2] = fmaf(gs8 * ac0.x, mma_bias(dg[h][2]), accg[i][2]);
-                    accg[i][3] = fmaf(gs8 * ac1.x, mma_bias(dg[h][3]), accg[i][3]);
-                    accu[i][0] = fmaf(us0 * ac0.x, mma_bias(du[h][0]), accu[i][0]);
-                    accu[i][1] = fmaf(us0 * ac1.x, mma_bias(du[h][1]), accu[i][1]);
-                    accu[i][2] = fmaf(us8 * ac0.x, mma_bias(du[h][2]), accu[i][2]);
-                    accu[i][3] = fmaf(us8 * ac1.x, mma_bias(du[h][3]), accu[i][3]);
+                    accg[nt][i][0] = fmaf(gs0 * ac0.x, mma_bias(dg[h][0]), accg[nt][i][0]);
+                    accg[nt][i][1] = fmaf(gs0 * ac1.x, mma_bias(dg[h][1]), accg[nt][i][1]);
+                    accg[nt][i][2] = fmaf(gs8 * ac0.x, mma_bias(dg[h][2]), accg[nt][i][2]);
+                    accg[nt][i][3] = fmaf(gs8 * ac1.x, mma_bias(dg[h][3]), accg[nt][i][3]);
+                    accu[nt][i][0] = fmaf(us0 * ac0.x, mma_bias(du[h][0]), accu[nt][i][0]);
+                    accu[nt][i][1] = fmaf(us0 * ac1.x, mma_bias(du[h][1]), accu[nt][i][1]);
+                    accu[nt][i][2] = fmaf(us8 * ac0.x, mma_bias(du[h][2]), accu[nt][i][2]);
+                    accu[nt][i][3] = fmaf(us8 * ac1.x, mma_bias(du[h][3]), accu[nt][i][3]);
                 }
             }
+        }
         }
         if (step + 1 < steps) {
             __syncthreads();
@@ -1342,18 +1392,23 @@ __device__ void gate_up_mma_item(const std::int8_t* x_codes, const float* x_scal
     // SiLU(gate) * up per (route, i), written where the scalar pass wrote it: one bf16 product a
     // (packed route, i), the operand the down pass and the int8 H quantiser both read.
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int r0   = 16 * i + g;
-        const int col0 = nb + 2 * c;
-        __nv_bfloat16* row0 = products + std::size_t(first + col0) * std::size_t(intermediate) + ibase;
-        if (col0 < chunks) {
-            row0[r0]     = swiglu(accg[i][0], accu[i][0]);
-            row0[r0 + 8] = swiglu(accg[i][2], accu[i][2]);
-        }
-        if (col0 + 1 < chunks) {
-            __nv_bfloat16* row1 = row0 + std::size_t(intermediate);
-            row1[r0]            = swiglu(accg[i][1], accu[i][1]);
-            row1[r0 + 8]        = swiglu(accg[i][3], accu[i][3]);
+    for (int nt = 0; nt < kNT; ++nt) {
+        const int nb = 8 * warp + 64 * nt;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int r0   = 16 * i + g;
+            const int col0 = nb + 2 * c;
+            __nv_bfloat16* row0 =
+                products + std::size_t(first + col0) * std::size_t(intermediate) + ibase;
+            if (col0 < chunks) {
+                row0[r0]     = swiglu(accg[nt][i][0], accu[nt][i][0]);
+                row0[r0 + 8] = swiglu(accg[nt][i][2], accu[nt][i][2]);
+            }
+            if (col0 + 1 < chunks) {
+                __nv_bfloat16* row1 = row0 + std::size_t(intermediate);
+                row1[r0]            = swiglu(accg[nt][i][1], accu[nt][i][1]);
+                row1[r0 + 8]        = swiglu(accg[nt][i][3], accu[nt][i][3]);
+            }
         }
     }
 }
@@ -1369,7 +1424,7 @@ __device__ void gate_up_mma_item(const std::int8_t* x_codes, const float* x_scal
 // 38.9% - latency-bound on occupancy, not bandwidth or math. Capping registers at 128 lets two blocks
 // co-reside and took the 10-bit instance from 7058 to 5999 us. The narrower instantiations decode
 // more per element and lose more than they gain from the cap, so it is applied only to DTYPE 10.
-template <int DTYPE>
+template <int DTYPE, int Routes>
 __global__ __launch_bounds__(256, DTYPE == 10 ? 2 : 1) void routed_swiglu_gate_up_item_kernel(
     const std::int8_t* x_codes, const float* x_scales, int hidden, int intermediate,
     ExpertBanks banks, const std::int32_t* route_tokens, const std::int32_t* expert_offsets,
@@ -1381,7 +1436,7 @@ __global__ __launch_bounds__(256, DTYPE == 10 ? 2 : 1) void routed_swiglu_gate_u
     const int i_blocks = intermediate / kUpMmaRows;
     const int total    = info->jobs * i_blocks;
     for (int c = blockIdx.x; c < total; c += gridDim.x) {
-        gate_up_mma_item<DTYPE>(x_codes, x_scales, hidden, intermediate, banks, route_tokens,
+        gate_up_mma_item<DTYPE, Routes>(x_codes, x_scales, hidden, intermediate, banks, route_tokens,
                              expert_offsets, job_experts, job_columns, info, columns, experts,
                              subset_kind, mask, ready, products, c / i_blocks,
                              (c % i_blocks) * kUpMmaRows, up_mma_smem);
@@ -1397,10 +1452,10 @@ __global__ void routed_swiglu_gate_up_mma_kernel(
     ExpertSubsetKind subset_kind, const std::int32_t* mask, const std::int32_t* ready,
     __nv_bfloat16* products) {
     extern __shared__ __align__(16) std::uint8_t up_mma_smem[];
-    gate_up_mma_item<DTYPE>(x_codes, x_scales, hidden, intermediate, banks, route_tokens,
-                         expert_offsets, job_experts, job_columns, info, columns, experts,
-                         subset_kind, mask, nullptr, products, blockIdx.y, blockIdx.x * kUpMmaRows,
-                         up_mma_smem);
+    gate_up_mma_item<DTYPE, kUpMmaRoutes>(x_codes, x_scales, hidden, intermediate, banks,
+                         route_tokens, expert_offsets, job_experts, job_columns, info, columns,
+                         experts, subset_kind, mask, nullptr, products, blockIdx.y,
+                         blockIdx.x * kUpMmaRows, up_mma_smem);
 }
 
 // Diagnostic (ledger 114): the scalar grouped pass's own value for a sampled set of (route, i) pairs,
@@ -1491,17 +1546,25 @@ std::size_t down_h_i8_bytes(int top_k, int intermediate, int tokens) {
 // The down pass can only take the tensor-core form when the bank's encoding has one scale a 32-value
 // group and the geometry stages whole k64 steps: Q2_0 (64-value blocks, the model's majority) and
 // IQ4_NL (32-value blocks). Anything else keeps the scalar grouped pass.
-bool down_mma_applies(const ExpertBank& down, int hidden, int intermediate) noexcept {
+// Ledger 224: the down stage's shared-memory footprint, templated on the job's route width.
+template <int Routes>
+__host__ __device__ constexpr std::size_t down_mma_smem_bytes(const ExpertBank& down) noexcept {
+    return std::size_t(kDownMmaRows) * std::size_t(down.row_bytes) +
+           2 * std::size_t(kDownMmaRows + Routes) * std::size_t(kDownMmaPitch) +
+           4 * std::size_t(kDownMmaRows + Routes) * sizeof(float);
+}
+
+bool down_mma_applies(const ExpertBank& down, int hidden, int intermediate,
+                      int routes = kDownMmaRoutes) noexcept {
     static const bool enabled = [] {
         const char* v = std::getenv("NINFER_MOE_DOWN_MMA");
         return v == nullptr || *v == '\0' || std::strtol(v, nullptr, 10) != 0;
     }();
+    const std::size_t bytes =
+        routes == 128 ? down_mma_smem_bytes<128>(down) : down_mma_smem_bytes<64>(down);
     return enabled && (down.type == 3 || down.type == 4) && hidden % kDownMmaRows == 0 &&
            intermediate % kDownMmaStage == 0 && down.row_bytes > 0 && down.row_bytes % 4 == 0 &&
-           std::size_t(kDownMmaRows) * std::size_t(down.row_bytes) +
-                   2 * std::size_t(kDownMmaRows + kDownMmaRoutes) * std::size_t(kDownMmaPitch) +
-                   4 * std::size_t(kDownMmaRows + kDownMmaRoutes) * sizeof(float) <=
-               48u * 1024u;
+           bytes <= 99u * 1024u;
 }
 
 // The int8 copy of the token rows the mma gate/up pass multiplies: one code a value and one scale a
@@ -1662,11 +1725,13 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
     // Ledger 101: the blocked gate/up. The grouping tables sit behind the products, in the same
     // span the pricer quoted. One staging slot per warp per bank has to fit beside them; a row pair
     // that does not fit keeps the pair kernel rather than silently reading per row.
-    // Ledger 223: a job's route run is `block` wide and both item kernels consume it 64 routes at a
-    // time (`chunks = min(routes, kUpMmaRoutes)` / `kDownMmaRoutes`), so a wider block silently drops
-    // the surplus routes instead of failing - the same mismatch class as ledger 190 (width) and 219
-    // (workspace). Clamp until the route tile becomes a template parameter with a matching planner.
-    const int block      = std::min(row_block_from_env(), kUpMmaRoutes);
+    // Ledger 224: the routed-row tile, chosen the way Strata's fused prompt experts do - by the
+    // average routed rows an expert carries this launch (`tokens*top_k/experts`). Their measured
+    // crossovers put the 128-row tile ahead only once an expert's run fills it (about 120 rows an
+    // expert and up), so below that the 64-row tile the kernel has always used is kept. The tile is
+    // also the job width: a narrower tile would leave a wider job's surplus routes unprocessed.
+    const int route_tile = expert_row_tile(tokens, top_k, experts);
+    const int block      = route_tile > kUpMmaRoutes ? route_tile : std::min(row_block_from_env(), route_tile);
     const int gate_bytes = banks.gate.row_bytes;
     const int up_bytes   = banks.up.row_bytes;
     const std::size_t staged = std::size_t(warps_per_block) * std::size_t(gate_bytes + up_bytes);
@@ -1730,22 +1795,44 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
         CUDA_CHECK(cudaGetLastError());
         const int up_i_blocks = intermediate / kUpMmaRows;
         const int up_items    = jobs * up_i_blocks;
-        const std::size_t up_smem = up_mma_smem_bytes();
+        const std::size_t up_smem =
+            route_tile == 128 ? up_mma_smem_bytes<128>() : up_mma_smem_bytes<64>();
         if (expert_item && up_items > 0) {
             // P1-A′: one launch claiming (job, i-block) items; see the kernel's note.
             const dim3 ugrid(std::min(up_items, 4096), 1, 1);
             kernel_census_note("ggml::routed_swiglu_gate_up_item", tokens, up_items);
-#define NINFER_LAUNCH_UP_MMA(T, K, G)                                                             \
-    K<T><<<G, kUpMmaThreads, up_smem, stream>>>(x_codes, x_scales, hidden, intermediate,       \
-        banks, groups.tokens, groups.offsets, groups.job_experts, groups.job_columns,          \
-        groups.info, block, experts, subset.kind, mask_ptr, ready, products)
-            switch (banks.gate.type) {
-            case 6: NINFER_LAUNCH_UP_MMA(6, routed_swiglu_gate_up_item_kernel, ugrid); break;
-            case 7: NINFER_LAUNCH_UP_MMA(7, routed_swiglu_gate_up_item_kernel, ugrid); break;
-            case 8: NINFER_LAUNCH_UP_MMA(8, routed_swiglu_gate_up_item_kernel, ugrid); break;
-            case 9: NINFER_LAUNCH_UP_MMA(9, routed_swiglu_gate_up_item_kernel, ugrid); break;
-            case 10: NINFER_LAUNCH_UP_MMA(10, routed_swiglu_gate_up_item_kernel, ugrid); break;
-            default: break; // unreachable: `gate_up_mma_applies` admitted only these
+#define NINFER_LAUNCH_UP_MMA(T, R, G)                                                             \
+    do {                                                                                         \
+        static const bool reserved = [] {                                                         \
+            CUDA_CHECK(cudaFuncSetAttribute(routed_swiglu_gate_up_item_kernel<T, R>,              \
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,          \
+                                            int(up_mma_smem_bytes<R>())));                        \
+            return true;                                                                          \
+        }();                                                                                      \
+        (void)reserved;                                                                           \
+        routed_swiglu_gate_up_item_kernel<T, R><<<G, kUpMmaThreads, up_smem, stream>>>(            \
+            x_codes, x_scales, hidden, intermediate, banks, groups.tokens, groups.offsets,         \
+            groups.job_experts, groups.job_columns, groups.info, block, experts, subset.kind,      \
+            mask_ptr, ready, products);                                                            \
+    } while (0)
+            if (route_tile == 128) {
+                switch (banks.gate.type) {
+                case 6: NINFER_LAUNCH_UP_MMA(6, 128, ugrid); break;
+                case 7: NINFER_LAUNCH_UP_MMA(7, 128, ugrid); break;
+                case 8: NINFER_LAUNCH_UP_MMA(8, 128, ugrid); break;
+                case 9: NINFER_LAUNCH_UP_MMA(9, 128, ugrid); break;
+                case 10: NINFER_LAUNCH_UP_MMA(10, 128, ugrid); break;
+                default: break;
+                }
+            } else {
+                switch (banks.gate.type) {
+                case 6: NINFER_LAUNCH_UP_MMA(6, 64, ugrid); break;
+                case 7: NINFER_LAUNCH_UP_MMA(7, 64, ugrid); break;
+                case 8: NINFER_LAUNCH_UP_MMA(8, 64, ugrid); break;
+                case 9: NINFER_LAUNCH_UP_MMA(9, 64, ugrid); break;
+                case 10: NINFER_LAUNCH_UP_MMA(10, 64, ugrid); break;
+                default: break;
+                }
             }
 #undef NINFER_LAUNCH_UP_MMA
         } else {
@@ -1825,7 +1912,7 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
         CUDA_CHECK(cudaGetLastError());
     }
     if (block_debug) { (void)cudaEventRecord(s_events[1], stream); }
-    const bool down_mma = grouped && down_mma_applies(banks.down, hidden, intermediate);
+    const bool down_mma = grouped && down_mma_applies(banks.down, hidden, intermediate, route_tile);
     if (down_mma) {
         // Ledger 107: the tensor-core down pass. The products are quantised to int8 once per layer (one
         // scale a 32-value group) and each d-slice of the expert's down rows is then decoded into mma
@@ -1858,22 +1945,39 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
             const int down_items = jobs * d_blocks;
             // The block reads its 64 rows of the bank as one run, then decodes them stage by stage:
             // raw span, two int8 stages of weights, two of activations, the scale pairs.
-            const std::size_t mma_smem =
-                std::size_t(kDownMmaRows) * std::size_t(banks.down.row_bytes) +
-                2 * std::size_t(kDownMmaRows + kDownMmaRoutes) * std::size_t(kDownMmaPitch) +
-                4 * std::size_t(kDownMmaRows + kDownMmaRoutes) * sizeof(float);
+            const std::size_t mma_smem = route_tile == 128 ? down_mma_smem_bytes<128>(banks.down)
+                                                      : down_mma_smem_bytes<64>(banks.down);
             if (expert_item && down_items > 0) {
                 // P1-A′: one launch per d-slice claiming (job, d-block) items.
                 const dim3 dgrid(std::min(down_items, 4096), 1, 1);
                 kernel_census_note("ggml::routed_swiglu_down_item", tokens, down_items);
-#define NINFER_LAUNCH_DOWN_MMA(T, K, G)                                                             \
-    K<T><<<G, kDownMmaThreads, mma_smem, stream>>>(h_codes, h_scales, hidden, intermediate,     \
-        banks, groups.offsets, groups.job_experts, groups.job_columns, groups.info, block,     \
-        experts, subset.kind, mask_ptr, ready, contrib, d0, dcols)
+#define NINFER_LAUNCH_DOWN_MMA(T, R, G)                                                             \
+    do {                                                                                             \
+        static const bool reserved = [&] {                                                            \
+            CUDA_CHECK(cudaFuncSetAttribute(routed_swiglu_down_item_kernel<T, R>,                     \
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,             \
+                                            int(down_mma_smem_bytes<R>(banks.down))));                 \
+            return true;                                                                              \
+        }();                                                                                          \
+        (void)reserved;                                                                               \
+        routed_swiglu_down_item_kernel<T, R><<<G, kDownMmaThreads, mma_smem, stream>>>(                \
+            h_codes, h_scales, hidden, intermediate, banks, groups.offsets, groups.job_experts,        \
+            groups.job_columns, groups.info, block, experts, subset.kind, mask_ptr, ready, contrib,    \
+            d0, dcols);                                                                                \
+    } while (0)
+                (void)0;
                 if (banks.down.type == 3) {
-                    NINFER_LAUNCH_DOWN_MMA(3, routed_swiglu_down_item_kernel, dgrid);
+                    if (route_tile == 128) {
+                        NINFER_LAUNCH_DOWN_MMA(3, 128, dgrid);
+                    } else {
+                        NINFER_LAUNCH_DOWN_MMA(3, 64, dgrid);
+                    }
                 } else {
-                    NINFER_LAUNCH_DOWN_MMA(4, routed_swiglu_down_item_kernel, dgrid);
+                    if (route_tile == 128) {
+                        NINFER_LAUNCH_DOWN_MMA(4, 128, dgrid);
+                    } else {
+                        NINFER_LAUNCH_DOWN_MMA(4, 64, dgrid);
+                    }
                 }
 #undef NINFER_LAUNCH_DOWN_MMA
             } else {
