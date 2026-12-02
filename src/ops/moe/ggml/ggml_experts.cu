@@ -1134,6 +1134,11 @@ __host__ __device__ constexpr bool up_per16_scale() noexcept {
 
 // Eight codebook bytes with the group's sign bits applied. The value is `sign * grid`, both integral,
 // so the int8 operand is exact; `signs` is the encoding's own sign byte (bits 4..7 sign the high four).
+//
+// Ledger 231: a `(v ^ m) - m` / `__vsub4` form (two xor/sub pairs and two word stores instead of eight
+// shift-test-negate-store rounds, ~14 instructions against ~48) was measured and is bit-identical, but
+// it runs 0.9% SLOWER on the 4090: this kernel is not ALU-bound, and the wider mask arithmetic costs
+// registers that the load pipeline would rather have. The byte loop stays.
 __device__ __forceinline__ void up_store8(std::uint64_t entry, std::uint8_t signs,
                                           std::int8_t* dst) noexcept {
 #pragma unroll
