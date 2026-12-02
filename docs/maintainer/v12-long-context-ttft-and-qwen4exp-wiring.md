@@ -11249,3 +11249,34 @@ mma 完成后 `__syncthreads()` 一次，解码的写与 mma 的读落在不同 
 且 0 spill 不代表正确——这是这条线最需要警惕的地方。
 
 **未测**：DTYPE 6/7/8/9 各自的 124/160/192 档与它们的数值正确性。
+
+### 2026-12-02 263. 核实"直接按 Strata 的实现"：它的 prefill MoE 是 f16 tensor core（moe_f16_kq.cu），dense 是 f16+cuBLAS——移植只能解决 GEMM，解决不了 0.59 s 空档
+
+**Strata 的 kernel 实现（源码）**：
+
+| 项 | Strata | ninfer |
+|---|---|---|
+| MoE gate/up/down | `engine/src/prefill/moe_f16_kq.cu`：`__launch_bounds__(256)`，`__shared__ lds[STAGE_BYTES]`（每 stage 64 值量化块，kernel 内**反量化到 f16**），f16 mma | `ggml_experts.cu`：int8 tile + int8 mma，`__maxnreg__(224)` |
+| dense | `te_dequant_f16` + cuBLAS | requant int8 + 自研 int8 mma |
+| 寄存器约束 | 无 `__maxnreg__` | gate_up 224（1 CTA） |
+
+**为什么它的 1.06 s 不能直接归因于"kernel 更快"**：Strata 的 4K 是 **26.9 GB 专家流 / 25.5 GB/s =
+1.06 s**，GEMM 全部叠在这条流后面；它的每个 kernel 是否比 ninfer 快，**没有 profile 就无法证明**。
+ninfer 的 2.09 s = **GEMM 1.5 s 暴露 + 空档 0.59 s**，两条腿都露着。
+
+**移植 f16 kernel 的预期**（假设 f16 路径把 occupancy 从 16–33% 提到 50%+）：
+
+| 项 | 现在 | 移植后（估） |
+|---|---|---|
+| GEMM | 1.50 s | 1.0–1.1 s |
+| 空档 | 0.59 s | 0.59 s（不变） |
+| 总 | 2.09 s（1.19k） | **1.6–1.7 s（1.45–1.55k）** |
+
+仍到不了 1.06 s，因为 ninfer 只流 0.89 GB（≈36 ms @25 GB/s），**没有足够的流去盖住 GEMM**。Strata
+的 1.06 s 是"26.9 GB 的流把 GEMM 完全藏在后面"的结果，那是**负载形状**的差异，不是单个 kernel 的差异。
+
+**结论**：可以移植（把 int8 mma 换成 f16 mma + kernel 内反量化），预期 1.5 → 1.0–1.1 s、总吞吐
+1.45–1.55k；但"直接按 Strata 实现"**不够**——还差块级预取（层内回填 → 整块排队）才能把 0.59 s
+空档拿掉。两者是两件事，必须分开做。
+
+**未测**：Strata 的 MoE kernel 在本机的 occupancy（需要 ncu 附加 serve 进程）；f16 路径的实际收益。
