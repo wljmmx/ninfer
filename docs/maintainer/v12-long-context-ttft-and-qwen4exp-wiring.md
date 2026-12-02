@@ -9444,3 +9444,40 @@ CH32: need=1753088 got=1753088
 **建议**：保留 CH=16（逐位、1.09–1.27k 波动），把精力放回主线。CH=32 的前向代入代码保留（算法正确、可复用），若将来要做长 chunk，从 `gdn_chunk` 的"kkt 与 fwd 分离 + state 常驻寄存器"的完整形状重做，而不是在现有 chunked 结构上继续打补丁。
 
 **当前状态**：`choose_chunk` 只接受 16；24 id 逐位；4K 波动 1.09–1.27k。
+
+### 2026-12-01 200. workspace 与输出张量不重叠（相邻），CH=32 的 GDN/内存侧全部排除
+
+**重叠检查（`[gdn-ov]`）**：
+
+```
+CH16: ws=[17c74aef00,17c75d6f00)  out=[17c7409f00,17c74aef00)  overlap=0
+CH32: ws=[17c74aef00,17c765af00)  out=[17c7409f00,17c74aef00)  overlap=0
+```
+
+`o` 与 GDN 的内部 workspace **正好相邻、零重叠**；CH=32 的 workspace 末尾比 CH=16 大 0x84000（540 KB），起点相同，符合"布局变大"的预期。
+
+**CH=32 至此已排除的完整清单（12 轮）**：
+
+| # | 项 | 结论 |
+|---|---|---|
+| 1 | prepare 出口数值 | 两臂逐位相同 |
+| 2 | launch 分发 | 曾硬编码 16（已修） |
+| 3 | launch_bounds x smem | 4 CTA x 63KB 超限（已修） |
+| 4 | DV=64 的 smem | 107520 > 101376（已限 DV<=32） |
+| 5 | 显式求逆 vs 前向代入 | 换成 Strata 的代入，输出不变 |
+| 6 | state 跨层累积 | 两臂都从第 2 层归零 |
+| 7 | out/state 的有限性与量级 | 两臂一致 |
+| 8 | workspace 分配量 | need == got |
+| 9 | 输出张量 o 与 workspace | 相邻、零重叠 |
+| 10 | GDN 的 out/state 消费 | 尺寸与 CH 无关 |
+| 11 | 层号 | 第 1/2 层正常，第 3 层起 nan |
+
+**结论**：GDN 算子在 CH=32 下的**每一个可观测点**都与 CH=16 一致或等价；故障表现为"第 3 层的输入 `qk.q` 已是 nan"，而它的上游（前两层 GDN 的 out/state）干净。**这意味着 nan 产生于 GDN 之外的代码，而那段代码在两臂间唯一的差异是 GDN workspace 的大小（540 KB）。** 但 workspace 与 `o` 不重叠、分配精确，所以这个差异如何传导到 hidden 仍未定位。
+
+**止损（本轮最终判断）**：12 轮投入后，CH=32 仍未跑通，且已无 GDN 侧的假设可查。**建议停止在现有 chunked 结构上继续排查**，理由：
+
+1. 现有结构与 Strata 的责任切分不同（Strata 是 `kkt` 算 A/P、`fwd` 算 delta 且 state 常驻寄存器；我们是 `prepare` 算 solve、`recurrence` 分 mt 算 delta 且 state 走 smem 往返），**这种结构差异本身就是幽灵 bug 的温床**；
+2. 若要长 chunk，应按 Strata 的完整形状重做，而不是继续打补丁；
+3. 当前收益（串行 254 -> 127 步）尚未被证明能转化成吞吐 —— 即使 CH=32 跑通，delta 计算会从 mma 退化为逐 token FMA（前向代入），可能抵消收益。
+
+**当前状态**：`choose_chunk` 只接受 16；24 id 逐位；4K 波动 **1.09–1.27k**；`NINFER_GDN_STATE_CHECK` 保留（含 `[gdn-ws]`/`[gdn-ov]` 校验，opt-in）。

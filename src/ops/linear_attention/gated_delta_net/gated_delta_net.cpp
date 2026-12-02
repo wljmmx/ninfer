@@ -368,8 +368,18 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
         throw std::runtime_error("gated delta net: workspace shorter than its layout");
     }
     if (std::getenv("NINFER_GDN_STATE_CHECK") != nullptr) {
-        std::fprintf(stderr, "[gdn-ws] ch=%d need=%zu got=%zu\n", chunk_width, layout.total_bytes,
-                     backing.bytes);
+        const auto ws_lo = reinterpret_cast<std::uintptr_t>(backing.data);
+        const auto ws_hi = ws_lo + backing.bytes;
+        const auto out_lo = reinterpret_cast<std::uintptr_t>(out.data);
+        const auto out_bytes = std::size_t(out.ne[0]) * std::size_t(out.ne[1]) *
+                               std::size_t(out.ne[2]) * sizeof(__nv_bfloat16);
+        const auto out_hi = out_lo + out_bytes;
+        const bool overlap = ws_lo < out_hi && out_lo < ws_hi;
+        std::fprintf(stderr,
+                     "[gdn-ov] ch=%d ws=[%llx,%llx) out=[%llx,%llx) overlap=%d\n", chunk_width,
+                     static_cast<unsigned long long>(ws_lo), static_cast<unsigned long long>(ws_hi),
+                     static_cast<unsigned long long>(out_lo), static_cast<unsigned long long>(out_hi),
+                     int(overlap));
         std::fflush(stderr);
     }
     // The single-lane form is the batch form's B=1 dense case: width == tokens, no mask, and the
