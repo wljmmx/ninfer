@@ -1622,7 +1622,7 @@ template <int DTYPE, int Routes>
 // one block per SM (ncu: Block Limit Registers 1). 124 leaves the margin that actually buys the second
 // block; the other instantiations stay unconstrained until their own reduction lands.
 __global__ __launch_bounds__(kUpMmaThreads, 1)
-    __maxnreg__(DTYPE == 10 ? 124 : 255) void routed_swiglu_gate_up_item_kernel(
+    __maxnreg__((DTYPE == 9 || DTYPE == 10 || DTYPE == 6 || DTYPE == 7 || DTYPE == 8) ? 124 : 255) void routed_swiglu_gate_up_item_kernel(
     const std::int8_t* x_codes, const float* x_scales, int hidden, int intermediate,
     ExpertBanks banks, const std::int32_t* route_tokens, const std::int32_t* expert_offsets,
     const std::int32_t* job_experts, const std::int32_t* job_columns,
