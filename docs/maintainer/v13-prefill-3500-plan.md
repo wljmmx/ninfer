@@ -47,7 +47,7 @@ A 窗口   = GPU 忙 1621 ms + 空 633 ms
 |---|---|---|---|---|---|---|---|
 | V13-01 | host arena 在飞预算查询（只读探针，`NINFER_SLOT_BUDGET=1`） | 提供决策数据 | `host_expert_residency.h`（`slot_budget()` / `fill_parallel()`）+ `expert_stream.cpp` 每层一行 | 无 | 门禁逐位 + 4K 跑通，日志给出「每层在飞峰值/上限」比值 | 249 | 已完成（生产配置：预热 0.08–0.15，稳态 <0.01；occupied 稳态 0.398） |
 | V13-02 | `impl_` 的 required/pending/turn-event **双缓冲**（`prepare/wait` 带集合号），调用仍是一段一 wait | 0（纯重构） | `expert_cache.cpp` impl | V13-01 | 门禁逐位 + 4K **吞吐不变**（±1%） | 241/250 | **暂停**（250：4K 走整层一次 prepare，分段循环不执行，双缓冲无服务对象） |
-| V13-03 | 分段循环改为「提前 1 段 + 预算不足自动退化」 | −250~350 ms | `expert_stream.cpp:4988-5024`；`expert_cache.cpp:3487` | V13-02 | 门禁 + **4K 长提示**（资源错误只有长提示能暴露，242 已证）+ PPL 7.441868 逐位 | 244/250 | **需重新立项**（250：空档 10.3 ms/层全在 `expand_placements→quantize` 之间，无段间 GEMM 可重叠） |
+| V13-03 | 分段循环改为「提前 1 段 + 预算不足自动退化」 | −250~350 ms | `expert_stream.cpp:4988-5024`；`expert_cache.cpp:3487` | V13-02 | 门禁 + **4K 长提示**（资源错误只有长提示能暴露，242 已证）+ PPL 7.441868 逐位 | 244/250 | **需重新立项**（250：空档 10.3 ms/层全在 `expand_placements→quantize` 之间；可重叠的 wait 只有 2.3 ms/层 ≈ 110 ms 上限） |
 | V13-04 | 剩余空档（`routed_swiglu_*` 之后 57 ms、以及零散部分）逐个定位 | −100 ms 级 | nsys 逐 launch + `SpanClock` | V13-03 | 4K 空档总量日志 | 237 | 待开始 |
 | V13-05 | 若 V13-01 的比值显示预算卡住重叠 → 单独扩容 host arena（6→12 GiB，为实测需求加） | 使 V13-03 满额 | 启动预算 | V13-01 数据 | 4K 吞吐 | 243/249 | 暂不做（比值 <0.15，稳态 <0.01；occupied 稳态 0.398，若 V13-03 出现 `victim == kNone` 再评估） |
 
