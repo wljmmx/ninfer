@@ -11398,3 +11398,26 @@ f16 后，这 150 ms 才会显形。
 `fill_barrier_front` 前后各加一个计时（改 `.cpp` 不会触发 device link），把这 5–6 ms 落到具体函数上。
 
 **未测**：这 5–6 ms 的归属。
+
+### 2026-12-02 268. ffn 的 host 段合计 <1 ms（route_ids 0.23–0.47、mixer 0.18–0.20、ensure 0.032）——5–6 ms 在 `expert_stream` 的 wait 内部
+
+`NINFER_FFN_SPLIT=1`（4K）：
+
+| 段 | 每层 |
+|---|---|
+| route_ids | 0.23–0.47 ms |
+| mixer | 0.18–0.20 ms |
+| ensure（外层调用） | 0.032 ms |
+
+⇒ ffn 的 host 段合计 **<1 ms**，不是那 5–6 ms。而 `[split] upload wait=10.25 ms` 记在
+`expert_stream` 的 `wait_for_progress` 里，所以剩下的 5–6 ms 在那条 wait 内部（`stage_wait_blocks`
+等 fill 线程、`CopyPool::run` 的唤醒、或 slab 事件的 host 等待），不在 ffn 也不在 upload_one。
+
+**已排除的空档构成（每层）**：fill 2.2–2.7、staging 0.6、DMA 0.05、upload_one 1.5、ffn host <1；
+**剩余 ~5 ms 落在 `expert_stream::wait_for_progress` 内部**。
+
+**下一步**：`wait_for_progress` 里各有一个 `stage_wait_blocks` / `CopyPool::run` / 事件等待，给这三处
+各加一个计时（改 `.cpp`，不触发 device link），就能把这 5 ms 落到具体等待上。到那一步之前，块级
+预取和 f16 都不该开工——它们都会把时间花在这条还没拆开的 wait 上。
+
+**未测**：这 5 ms 在 wait 内部的哪一段。
