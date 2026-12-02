@@ -56,21 +56,19 @@ struct alignas(256) QkChunk {
     __nv_bfloat16 k[CH * kStateDim];
 };
 
-// Ledger 218: how a chunk's triangular solve is represented. The 16-token arm stores the whole
-// (I+L)^-1 diag(beta) and multiplies by it in one MMA. The 32-token arm splits the chunk into two
-// 16-row blocks so it can use the same MMA instead of a serial substitution:
-//   X1 = S1 R1,   X2 = S2 R2 - (S2 L21) X1
-// so it stores the two 16x16 diagonal inverses plus the single cross block. That is 768 floats
-// against the 1024 of the full `lower` plus the 1024 the 32x32 inverse would cost.
+// Ledger 220: a chunk solve is a block lower-triangular system with 16-row diagonal blocks, so every
+// width uses the same representation and the same MMA:
+//   X_i = S_i (R_i - sum_{j<i} L_ij X_j),   S_i = (I + L_ii)^-1 diag(beta_i)
+// Folding the coupling into C_ij = -S_i L_ij keeps the recurrence at 1 + i products per block:
+//   X_i = S_i R_i + sum_{j<i} C_ij X_j
+// CH=16 has one block and no cross band, CH=32 has two blocks and one, CH=64 four blocks and six.
 template <int CH>
 struct SolvePlanes {
-    float inverse[CH * CH];
-};
-template <>
-struct SolvePlanes<32> {
-    float lo[16 * 16];    // (I + L11)^-1 diag(beta_lo)
-    float hi[16 * 16];    // (I + L22)^-1 diag(beta_hi)
-    float cross[16 * 16]; // -(I + L22)^-1 diag(beta_hi) L21
+    static constexpr int kBlocks = CH / 16;
+    static constexpr int kPairs  = kBlocks > 1 ? kBlocks * (kBlocks - 1) / 2 : 1;
+    __host__ __device__ static constexpr int kPairIndex(int i, int j) { return i * (i - 1) / 2 + j; }
+    float diag[kBlocks][16 * 16];
+    float cross[kPairs][16 * 16];
 };
 
 template <int CH>
@@ -134,15 +132,12 @@ __host__ __device__ constexpr int square_index(int row, int col) {
 
 // Which width this launch uses. 16 is the shipped default; the environment override exists so the
 // arms can be compared on one binary.
-// Ledger 219: only widths that both launchers instantiate are accepted. 64 used to pass this check,
-// which sized the workspace for 64-token chunks and then ran the 16-token kernels over it - a silent
-// out-of-bounds write (4 MB of packets into a 2 MB region at 4K), the same mismatch class as ledger
-// 190 in the opposite direction. 64 does not fit anyway: measured 214528 B as the structure stands,
-// and 107.5 KB even as a 4-block solve with a single stage buffer, against sm_89's 101376.
+// Ledger 220: 16 / 32 / 64 are all implemented. 128 is not: its qk stage alone is 64 KB and its mqk
+// matrix another 64 KB, so no arrangement fits sm_89's 101376 B.
 inline int choose_chunk(int tokens) {
     if (const char* v = std::getenv("NINFER_GDN_CHUNK")) {
         const int c = std::atoi(v);
-        if (c == 16 || c == 32) { return c; }
+        if (c == 16 || c == 32 || c == 64) { return c; }
     }
     (void)tokens;
     return 16;
@@ -175,8 +170,8 @@ inline WorkspaceLayout workspace_layout(int ch, int qk_heads, int value_heads, i
         throw std::invalid_argument("GDN chunk workspace: batch must be positive");
     }
     if (ch == 32) { return detail::workspace_layout_impl<32>(qk_heads, value_heads, tokens, batch); }
-    // Ledger 219: no CH=64 arm - the launchers do not instantiate it and the stage does not fit in
-    // shared memory. Anything else resolves to 16, never to a width only half the pipeline knows.
+    if (ch == 64) { return detail::workspace_layout_impl<64>(qk_heads, value_heads, tokens, batch); }
+    // Anything else resolves to 16, never to a width only half the pipeline knows.
     return detail::workspace_layout_impl<16>(qk_heads, value_heads, tokens, batch);
 }
 

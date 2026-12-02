@@ -60,20 +60,20 @@ __device__ __forceinline__ void load_bf16_b(const float* p, int k, int n, int la
 
 template <int CH, int DV>
 struct RecurrenceShared {
+    // Ledger 220: a 64-token stage is 60 KB (qk 32 KB + control 19 KB + value 8 KB at DV=64), so it
+    // cannot be double buffered inside sm_89's 101376 B. CH=64 loads one stage in place and waits for
+    // it; the chunk is large enough that the loss of overlap is a small share of its own compute.
+    static constexpr int kStages = CH >= 64 ? 1 : 2;
     struct alignas(256) Stage {
         QkChunk<CH> qk;
         ControlChunk<CH> control;
         __nv_bfloat16 value[CH * DV];
-    } stage[2];
+    } stage[kStages];
 
     float snapshot[kStateDim * DV];
+    // Ledger 220: the solve is block-triangular and in place for every width - block i is read and
+    // then overwritten, and the blocks it needs are already final - so there is no second Delta plane.
     float delta[CH * DV];
-    // Ledger 188: the 16-token arm cannot write Delta back over R in place, because its mma reads all
-    // CH rows of R while writing only its own 16, so tile 0 would clobber rows tile 1 still needs.
-    // Ledger 217: the 32-token arm substitutes forward row by row instead - row t is read and then
-    // overwritten, and the rows it needs (s<t) are already final - so it needs no second plane.
-    // Dropping it at CH=32 is half of what fits DV=64 in shared memory.
-    float delta_out[CH == 32 ? 1 : CH * DV];
 };
 
 template <int CH, int DV>
@@ -152,12 +152,16 @@ __device__ __forceinline__ void store_solved(float* dst, const float (&acc)[4], 
     store_vec(dst + value_index<DV>(row0 + g + 8, col), make_float2(acc[2], acc[3]));
 }
 
+// Ledger 220: `rows` bounds the inner dimension. mqk is lower triangular, so a 16-row output tile
+// only ever multiplies the Delta rows that are already solved; reading the rest would pick up the
+// previous chunk's values and, where those happen to be non-finite, 0 * inf turns the tile to nan.
 template <int CH, int DV>
 __device__ __forceinline__ void matrix_delta(float (&acc)[4], const float* matrix,
-                                             const float* delta, int n, int mt, int lane) {
+                                             const float* delta, int n, int mt, int lane,
+                                             int rows = CH) {
     const int g = lane / 4, t = lane & 3;
 #pragma unroll
-    for (int k = 0; k < CH; k += 8) {
+    for (int k = 0; k < rows; k += 8) {
         unsigned af[4];
         ldmatrix_x4(af[0], af[1], af[2], af[3],
                     smem_addr(matrix + square_index<CH>(mt * 16 + (lane & 7) + ((lane >> 3) & 1) * 8,
@@ -196,6 +200,7 @@ void chunk_recurrence_kernel(
     constexpr int MW     = NT < kWarps ? kWarps / NT : 1;
     constexpr int MPW    = (kStateDim / 16) / MW;
     constexpr int NPW    = NT > kWarps ? NT / kWarps : 1;
+    constexpr int kStages = RecurrenceShared<CH, DV>::kStages;
     extern __shared__ __align__(256) unsigned char backing[];
     auto& sm      = *reinterpret_cast<RecurrenceShared<CH, DV>*>(backing);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid / 32;
@@ -235,14 +240,21 @@ void chunk_recurrence_kernel(
         }
     }
     load_stage<CH, DV>(sm.stage[0], local, qk_row, ctrl_row, head, value_start, 0, chunks_ws, tid);
-    if (chunks > 1)
-        load_stage<CH, DV>(sm.stage[1], local, qk_row, ctrl_row, head, value_start, 1, chunks_ws, tid);
+    if constexpr (kStages == 2) {
+        if (chunks > 1)
+            load_stage<CH, DV>(sm.stage[1], local, qk_row, ctrl_row, head, value_start, 1, chunks_ws,
+                               tid);
+    }
 
     for (int chunk = 0; chunk < chunks; ++chunk) {
-        if (chunk + 1 < chunks)
-            cp_wait<1>();
-        else
+        if constexpr (kStages == 2) {
+            if (chunk + 1 < chunks)
+                cp_wait<1>();
+            else
+                cp_wait<0>();
+        } else {
             cp_wait<0>();
+        }
 #pragma unroll
         for (int ni = 0; ni < NPW; ++ni) {
             const int n = n_start + ni * kWarps;
@@ -257,7 +269,7 @@ void chunk_recurrence_kernel(
             }
         }
         __syncthreads();
-        const auto& stage     = sm.stage[chunk & 1];
+        const auto& stage     = sm.stage[chunk & (kStages - 1)];
         const ControlChunk<CH>& p = stage.control;
         const QkChunk<CH>& qk     = stage.qk;
         // Ledger 194: trace hook, compiled only with -DNINFER_GDN_TRACE. Placed in the kernel body
@@ -270,9 +282,9 @@ void chunk_recurrence_kernel(
         }
 #endif
         float history[NPW][MT][4]{};
-        // Ledger 217: one name for "the solved Delta", wherever the arm put it - CH=16 writes the
-        // separate plane, CH=32 substituted in place over the residual.
-        const float* const solved = (CH == 32) ? sm.delta : sm.delta_out;
+        // Ledger 220: the solve leaves Delta in place, so the row and state consumers read the same
+        // buffer the block solve wrote.
+        const float* const solved = sm.delta;
         // Ledger 183: Q@S, K@S, the residual, Delta and the output are per-token, so they run once
         // per 16-row token tile. The state update below stays outside and accumulates over the
         // tiles, so the recurrence order is unchanged. MT==1 is the original shape.
@@ -341,42 +353,20 @@ void chunk_recurrence_kernel(
         __syncthreads();
 
         // Each value tile reads only its own R columns, so R becomes Delta in place.
-        if constexpr (CH == 32) {
-            // Ledger 218: the 32-token solve is two 16-row blocks through the same MMA the 16-token
-            // arm uses, not the per-token substitution of ledger 198 (which was a 512-step serial
-            // shared-memory chain and cost 5.2x the 16-token arm per layer):
-            //   X1 = S1 R1, then X2 = S2 R2 + C X1 with C = -S2 L21 published by prepare.
-            // Row blocks are read before they are written and every warp owns exactly one value tile,
-            // so the solve stays in one buffer and needs only warp-level ordering.
-#pragma unroll
-            for (int n = warp; n < NT; n += kWarps) {
-                float acc[4]{};
-                if (mt == 0) {
-                    // Block 1: X1 = S1 R1.
-                    solve_block<DV>(acc, p.solve.lo, sm.delta, 0, n, lane);
-                    __syncwarp();
-                    store_solved<DV>(sm.delta, acc, 0, n, lane);
-                } else {
-                    // Block 2: X2 = S2 R2 + C X1. X1 was finished before the barrier that separates
-                    // the two token tiles, so this reads it as a plain matrix.
-                    solve_block<DV>(acc, p.solve.hi, sm.delta, 16, n, lane);
-                    solve_block<DV>(acc, p.solve.cross, sm.delta, 0, n, lane);
-                    __syncwarp();
-                    store_solved<DV>(sm.delta, acc, 16, n, lane);
-                }
-            }
-        } else {
+        // Ledger 220: one block-triangular solve for every width. Block mt reads its own residual rows
+        // (not yet overwritten) and the already-final lower blocks, so the whole solve stays in R with
+        // only the per-tile barrier. CH=16 is a single block with no cross term, CH=64 four blocks.
 #pragma unroll
         for (int n = warp; n < NT; n += kWarps) {
-            float delta[4]{};
-            matrix_delta<CH, DV>(delta, p.solve.inverse, sm.delta, n, mt, lane);
-            const int col = n * 8 + t * 2;
+            float acc[4]{};
+            solve_block<DV>(acc, p.solve.diag[mt], sm.delta, mt * 16, n, lane);
+#pragma unroll
+            for (int j = 0; j < mt; ++j) {
+                solve_block<DV>(acc, p.solve.cross[SolvePlanes<CH>::kPairIndex(mt, j)], sm.delta,
+                                j * 16, n, lane);
+            }
             __syncwarp();
-            store_vec(sm.delta_out + value_index<DV>(mt * 16 + g, col),
-                      make_float2(delta[0], delta[1]));
-            store_vec(sm.delta_out + value_index<DV>(mt * 16 + g + 8, col),
-                      make_float2(delta[2], delta[3]));
-        }
+            store_solved<DV>(sm.delta, acc, mt * 16, n, lane);
         }
         __syncthreads();
 
@@ -388,7 +378,7 @@ void chunk_recurrence_kernel(
                 history[ni][mt][1] *= p.prefix[mt * 16 + g];
                 history[ni][mt][2] *= p.prefix[mt * 16 + g + 8];
                 history[ni][mt][3] *= p.prefix[mt * 16 + g + 8];
-                matrix_delta<CH, DV>(history[ni][mt], p.mqk, solved, n, mt, lane);
+                matrix_delta<CH, DV>(history[ni][mt], p.mqk, solved, n, mt, lane, (mt + 1) * 16);
                 store_output<CH>(local, history[ni][mt], chunk, head, value_start, n, mt, lane);
             }
         } else if (warp >= NT && warp < 2 * NT) {
@@ -397,7 +387,7 @@ void chunk_recurrence_kernel(
             history[0][mt][1] *= p.prefix[mt * 16 + g];
             history[0][mt][2] *= p.prefix[mt * 16 + g + 8];
             history[0][mt][3] *= p.prefix[mt * 16 + g + 8];
-            matrix_delta<CH, DV>(history[0][mt], p.mqk, solved, n, mt, lane);
+            matrix_delta<CH, DV>(history[0][mt], p.mqk, solved, n, mt, lane, (mt + 1) * 16);
             store_output<CH>(local, history[0][mt], chunk, head, value_start, n, mt, lane);
         }
         } // for (mt)
@@ -447,9 +437,16 @@ void chunk_recurrence_kernel(
             }
         }
         __syncthreads();
-        if (chunk + 2 < chunks) {
-            load_stage<CH, DV>(sm.stage[chunk & 1], local, qk_row, ctrl_row, head, value_start,
-                           chunk + 2, chunks_ws, tid);
+        if constexpr (kStages == 2) {
+            if (chunk + 2 < chunks) {
+                load_stage<CH, DV>(sm.stage[chunk & 1], local, qk_row, ctrl_row, head, value_start,
+                               chunk + 2, chunks_ws, tid);
+            }
+        } else {
+            if (chunk + 1 < chunks) {
+                load_stage<CH, DV>(sm.stage[0], local, qk_row, ctrl_row, head, value_start,
+                               chunk + 1, chunks_ws, tid);
+            }
         }
     }
 #pragma unroll
@@ -578,6 +575,22 @@ void launch_recurrence(int ch, const Arguments& args, const char* qk, const char
             return launch<32, 16>(args, q, c, execution.stream);
         default:
             return launch<32, 8>(args, q, c, execution.stream);
+        }
+    }
+    if (ch == 64) {
+        // Ledger 220: the 64-token stage cannot be double buffered, and at DV=64 the stage plus the
+        // snapshot and Delta planes do not fit either (107.5 KB), so the wide stripe is only available
+        // down to DV=32 here (88.8 KB). The arm exists to be measured, not as a default.
+        if (dv > 32) { dv = 32; }
+        auto* q = reinterpret_cast<const QkChunk<64>*>(qk);
+        auto* c = reinterpret_cast<const ControlChunk<64>*>(control);
+        switch (dv) {
+        case 32:
+            return launch<64, 32>(args, q, c, execution.stream);
+        case 16:
+            return launch<64, 16>(args, q, c, execution.stream);
+        default:
+            return launch<64, 8>(args, q, c, execution.stream);
         }
     }
     auto* q = reinterpret_cast<const QkChunk<16>*>(qk);

@@ -16,13 +16,19 @@ struct PrepareShared {
     float prefix[CH];
     float beta[CH];
     float lower[CH * CH];
+    float carry; // Ledger 220: first warp's inclusive scan total, carried into the second at CH=64.
+    float total; // G over the whole chunk, i.e. prefix[CH-1].
 };
 
 template <int CH, bool Normalize>
 __global__
-__launch_bounds__(256, 2) void prepare_kernel(Arguments args, QkChunk<CH>* __restrict__ qk_workspace,
-                                               ControlChunk<CH>* __restrict__ control_workspace) {
-    __shared__ PrepareShared<CH> sm;
+__launch_bounds__(256, CH >= 64 ? 1 : 2) void prepare_kernel(
+    Arguments args, QkChunk<CH>* __restrict__ qk_workspace,
+    ControlChunk<CH>* __restrict__ control_workspace) {
+    // Ledger 220: a 64-token packet is 77 KB of scratch, past the 48 KB static limit, so the block
+    // takes it from the dynamic pool like the recurrence does.
+    extern __shared__ __align__(256) unsigned char backing[];
+    auto& sm = *reinterpret_cast<PrepareShared<CH>*>(backing);
     const int tid = threadIdx.x, lane = tid & 31;
     // One block per (value head, chunk, row). The row's resolved view carries its live token
     // count, so a chunk entirely past the row's live prefix writes nothing and returns; the
@@ -76,22 +82,40 @@ __launch_bounds__(256, 2) void prepare_kernel(Arguments args, QkChunk<CH>* __res
         }
     }
     if (tid < 32) sm.control.padding[tid] = 0;
-    if (tid < CH) {
-        const auto off = static_cast<std::int64_t>(start + tid) * local.value_heads + head;
-        float g        = tid < length ? local.g[off] : 0.0F;
-        sm.beta[tid]   = tid < length ? local.beta[off] : 0.0F;
-        // The scan runs inside a warp: CH=16 uses the low half (the original shape), CH=32 the whole
-        // warp. Both are width-parameterised shuffles, so the reduction tree is unchanged for 16.
-        constexpr unsigned scan_mask = CH == 32 ? 0xffffffffU : 0xffffU;
-#pragma unroll
-        for (int offset = 1; offset < CH; offset <<= 1) {
-            const float previous = __shfl_up_sync(scan_mask, g, offset, CH);
-            if (tid >= offset) g += previous;
+    // Ledger 220: the chunk scan. CH=16 uses the low half of a warp, CH=32 a whole warp, and CH=64
+    // two warps - which needs the first warp's inclusive total carried into the second. Handing a
+    // 16-lane mask to threads 32..63 (what the CH<=32 form did) is undefined and faulted at CH=64.
+    {
+        float g = 0.0F;
+        if (tid < CH) {
+            const auto off = static_cast<std::int64_t>(start + tid) * local.value_heads + head;
+            g              = tid < length ? local.g[off] : 0.0F;
+            sm.beta[tid]   = tid < length ? local.beta[off] : 0.0F;
         }
-        sm.prefix[tid]         = g;
-        sm.control.prefix[tid] = exp2_approx(g * kLog2E);
-        const float last       = __shfl_sync(scan_mask, g, CH - 1, CH);
-        sm.control.suffix[tid] = exp2_approx((last - g) * kLog2E);
+        constexpr unsigned scan_mask = CH == 16 ? 0x0000ffffU : 0xffffffffU;
+        constexpr int scan_width     = CH == 16 ? 16 : 32;
+        if (tid < CH) {
+#pragma unroll
+            for (int offset = 1; offset < scan_width; offset <<= 1) {
+                const float previous = __shfl_up_sync(scan_mask, g, offset, scan_width);
+                if (lane >= offset) g += previous;
+            }
+            sm.prefix[tid] = g;
+        }
+        if constexpr (CH > 32) {
+            if (tid == 31) { sm.carry = g; }
+            __syncthreads();
+            if (tid >= 32 && tid < CH) {
+                g += sm.carry;
+                sm.prefix[tid] = g;
+            }
+        }
+        if (tid == CH - 1) { sm.total = g; }
+        __syncthreads();
+        if (tid < CH) {
+            sm.control.prefix[tid] = exp2_approx(g * kLog2E);
+            sm.control.suffix[tid] = exp2_approx((sm.total - g) * kLog2E);
+        }
     }
     __syncthreads();
 
@@ -143,64 +167,47 @@ __launch_bounds__(256, 2) void prepare_kernel(Arguments args, QkChunk<CH>* __res
         }
     }
     __syncthreads();
-    // Ledger 218: both arms now publish a solve that the recurrence applies with MMA. The 16-token arm
-    // keeps the whole 16x16 inverse; the 32-token arm publishes the two 16x16 diagonal inverses plus
-    // the one cross block, so its solve is two MMA blocks instead of a serial substitution.
-    if constexpr (CH == 16) {
-        if (tid < 32) {
-            const int c = lane & (CH - 1);
-#pragma unroll
-            for (int r = 0; r < CH; ++r) {
-                float value = r == c ? 1.0F : 0.0F;
-#pragma unroll
-                for (int j = 0; j < r; ++j)
-                    value = fmaf(-sm.lower[r * CH + j],
-                                 sm.control.solve.inverse[square_index<16>(j, c)], value);
-                if (lane < CH) sm.control.solve.inverse[square_index<16>(r, c)] = value;
-                __syncwarp();
-            }
-        }
-        __syncthreads();
-        for (int r = tid / 16; r < CH; r += 16)
-            for (int c = tid & 15; c < CH; c += 16)
-                sm.control.solve.inverse[square_index<16>(r, c)] *= sm.beta[c];
-        __syncthreads();
-    } else {
-        float* lo = sm.control.solve.lo;
-        float* hi = sm.control.solve.hi;
+    // Ledger 220: block lower-triangular solve representation, one code path for every width. Each
+    // 16-row diagonal block is inverted in place (the same warp-serial routine CH=16 always used),
+    // then every below-diagonal block is folded through its row block's inverse.
+    {
+        constexpr int MB = CH / 16;
+        auto& solve      = sm.control.solve;
         if (tid < 32) {
             // Lanes 16..31 mirror 0..15; they write the same values, which keeps every __syncwarp in
             // the loop converged.
             const int c = lane & 15;
-            constexpr int Stride = CH;
+            for (int b = 0; b < MB; ++b) {
 #pragma unroll 4
-            for (int r = 0; r < 16; ++r) {
-                float a = r == c ? 1.0F : 0.0F;
-                float b = a;
+                for (int r = 0; r < 16; ++r) {
+                    float a = r == c ? 1.0F : 0.0F;
 #pragma unroll 4
-                for (int j = 0; j < r; ++j) {
-                    a = fmaf(-sm.lower[r * Stride + j], lo[square_index<16>(j, c)], a);
-                    b = fmaf(-sm.lower[(16 + r) * Stride + 16 + j], hi[square_index<16>(j, c)], b);
+                    for (int j = 0; j < r; ++j)
+                        a = fmaf(-sm.lower[(16 * b + r) * CH + 16 * b + j],
+                                 solve.diag[b][square_index<16>(j, c)], a);
+                    solve.diag[b][square_index<16>(r, c)] = a;
+                    __syncwarp();
                 }
-                lo[square_index<16>(r, c)] = a;
-                hi[square_index<16>(r, c)] = b;
+                // Fold diag(beta) into each column of the block.
+#pragma unroll 4
+                for (int r = 0; r < 16; ++r)
+                    solve.diag[b][square_index<16>(r, c)] *= sm.beta[16 * b + c];
                 __syncwarp();
             }
-            // Fold diag(beta) into each column of its own block.
+            // C_ij = -S_i L_ij for every below-diagonal block, so the recurrence needs one MMA each.
+            for (int i = 1; i < MB; ++i) {
+                for (int j = 0; j < i; ++j) {
+                    float* dst = solve.cross[SolvePlanes<CH>::kPairIndex(i, j)];
 #pragma unroll 4
-            for (int r = 0; r < 16; ++r) {
-                lo[square_index<16>(r, c)] *= sm.beta[c];
-                hi[square_index<16>(r, c)] *= sm.beta[16 + c];
-            }
-            __syncwarp();
-            // cross = -hi * L21 with L21[j][c] = lower[16+j][c]: the only coupling between the blocks.
+                    for (int r = 0; r < 16; ++r) {
+                        float sum = 0.0F;
 #pragma unroll 4
-            for (int r = 0; r < 16; ++r) {
-                float sum = 0.0F;
-#pragma unroll 4
-                for (int j = 0; j < 16; ++j)
-                    sum = fmaf(hi[square_index<16>(r, j)], sm.lower[(16 + j) * Stride + c], sum);
-                sm.control.solve.cross[square_index<16>(r, c)] = -sum;
+                        for (int q = 0; q < 16; ++q)
+                            sum = fmaf(solve.diag[i][square_index<16>(r, q)],
+                                       sm.lower[(16 * i + q) * CH + 16 * j + c], sum);
+                        dst[square_index<16>(r, c)] = -sum;
+                    }
+                }
             }
         }
         __syncthreads();
@@ -242,10 +249,16 @@ void launch_prepare_impl(const Arguments& args, char* qk, char* control, bool no
                     1, static_cast<unsigned>(args.batch));
     auto* qk_chunk      = reinterpret_cast<QkChunk<CH>*>(qk);
     auto* control_chunk = reinterpret_cast<ControlChunk<CH>*>(control);
+    constexpr int shared_bytes = sizeof(PrepareShared<CH>);
+    static_assert(shared_bytes <= 101376, "guided-delta prepare stage exceeds sm_89 shared memory");
+    CUDA_CHECK(cudaFuncSetAttribute(prepare_kernel<CH, true>,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
+    CUDA_CHECK(cudaFuncSetAttribute(prepare_kernel<CH, false>,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
     if (normalize_qk)
-        prepare_kernel<CH, true><<<grid, 256, 0, stream>>>(args, qk_chunk, control_chunk);
+        prepare_kernel<CH, true><<<grid, 256, shared_bytes, stream>>>(args, qk_chunk, control_chunk);
     else
-        prepare_kernel<CH, false><<<grid, 256, 0, stream>>>(args, qk_chunk, control_chunk);
+        prepare_kernel<CH, false><<<grid, 256, shared_bytes, stream>>>(args, qk_chunk, control_chunk);
     CUDA_CHECK(cudaGetLastError());
     // Ledger 185: one-shot probe. Reads the first head's first chunk back so the CH=16 and CH=32
     // arms can be compared at the boundary between prepare and the recurrence: if these match, the
@@ -256,14 +269,8 @@ void launch_prepare_impl(const Arguments& args, char* qk, char* control, bool no
         CUDA_CHECK(cudaMemcpyAsync(&cp, control_chunk, sizeof(cp), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaMemcpyAsync(&qp, qk_chunk, sizeof(qp), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        double s0 = 0.0, s1 = 0.0;
-        if constexpr (CH == 16) {
-            s0 = cp.solve.inverse[0];
-            s1 = cp.solve.inverse[1];
-        } else {
-            s0 = cp.solve.lo[0];
-            s1 = cp.solve.hi[0];
-        }
+        const double s0 = cp.solve.diag[0][0];
+        const double s1 = cp.solve.diag[0][1];
         std::fprintf(stderr,
                      "[gdn-dump] ch=%d solve0=%.6f solve1=%.6f mqk0=%.6f mqk1=%.6f prefix0=%.6f "
                      "suffix0=%.6f q0=%.6f q1=%.6f k0=%.6f k1=%.6f\n",
@@ -277,6 +284,7 @@ void launch_prepare_impl(const Arguments& args, char* qk, char* control, bool no
 
 void launch_prepare(int ch, const Arguments& args, char* qk, char* control, bool normalize_qk,
                     cudaStream_t stream) {
+    if (ch == 64) { return launch_prepare_impl<64>(args, qk, control, normalize_qk, stream); }
     if (ch == 32) { return launch_prepare_impl<32>(args, qk, control, normalize_qk, stream); }
     return launch_prepare_impl<16>(args, qk, control, normalize_qk, stream);
 }
