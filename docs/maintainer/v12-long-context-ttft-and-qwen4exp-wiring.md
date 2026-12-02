@@ -11508,3 +11508,29 @@ ffn <1、wait_blocks 0.7。**剩余 ≈5 ms 在 `progress()` 的逐键 pick / tu
 就是片段/线程问题，可以合并 span 或提高活跃线程数。这一步不改代码，先定性。
 
 **未测**：fill 期间的真实磁盘读字节。
+
+### 2026-12-02 273. prefill 期间零磁盘读、但 Page Faults 1.5–13 万/s——缺页假设成立；arena 预触页（memset 7 GB）实验失败
+
+**两个零代码采样（4K，1 s 间隔）**：
+
+| 计数器 | 加载期 | prefill 期 |
+|---|---|---|
+| `PhysicalDisk(_Total)\Disk Read Bytes/sec` | 2,999.5 MB/s | **0–0.1 MB/s** |
+| `Memory\Page Faults/sec` | 16.9 万–127 万 | **1.5 万–13 万** |
+
+⇒ 用户的判断正确：**prefill 不读盘**，权重就在普通内存里。fill 的 2.4 GB/s 是"内存拷贝 + 缺页"：
+arena 是 `VirtualAlloc(MEM_RESERVE)` + 每 slot 首次 `MEM_COMMIT`（`host_expert_residency.h:86`、
+`:2211`），每个新 slot 的首次写要付 zero-fill fault；mmap 的页也会有少量缺页。
+
+**预触页实验（`NINFER_ARENA_PRECOMMIT=1`，在 `arena()` 首次调用时 `memset` 整个 7 GB）失败**：
+进程在 `resolved prefill chunk=4096` 之后退出，日志里没有 `[host] arena precommitted` 行。原因很可能是
+arena 同时被 `cudaHostRegister`/device alias 映射（`arena_device_pending_`），在 alias 发布前整块
+写会碰到映射语义，或 7 GB 触页把启动拖过了 watchdog。
+
+**结论**：缺页是 fill 慢的机理（数据支持），但"整块 memset"不是可行实现。可行方向只有两个：
+1. `MEM_COMMIT` 全量但不写（承诺页，不触发 zero-fill）——需确认 Windows 的 commit 是否真的延后分配；
+2. **减少每层的新 slot**（提高 arena 命中/不驱逐），让缺页从"每层 30 个"降到"只在新专家时发生"。
+
+探针保留在 `NINFER_ARENA_PRECOMMIT` 后面（默认关）。
+
+**未测**：MEM_COMMIT 全量的效果；减少驱逐后的缺页率。

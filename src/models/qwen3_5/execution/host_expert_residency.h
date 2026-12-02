@@ -2068,6 +2068,17 @@ private:
                          static_cast<const void*>(arena_device_), known ? 1 : 0);
             std::fflush(stderr);
         }
+        // Ledger 273 probe: the block is MEM_RESERVE + one MEM_COMMIT per slot, so the first fill of
+        // each slot pays a zero-fill fault. Touching every page once here moves that cost to startup
+        // and leaves the per-layer fill as a plain copy. Off unless asked.
+        static const bool precommit_arena = std::getenv("NINFER_ARENA_PRECOMMIT") != nullptr;
+        if (precommit_arena && !arena_precommitted_) {
+            std::memset(arena_, 0, static_cast<std::size_t>(arena_bytes_));
+            arena_precommitted_ = true;
+            std::fprintf(stderr, "[host] arena precommitted %llu MiB\n",
+                         static_cast<unsigned long long>(arena_bytes_ >> 20));
+            std::fflush(stderr);
+        }
         return arena_;
     }
 
@@ -2637,6 +2648,7 @@ private:
     std::vector<State> state_;
     std::uint64_t slot_bytes_    = 0;
     std::uint64_t arena_bytes_   = 0;
+    bool arena_precommitted_     = false;
     std::byte* arena_            = nullptr;
     // Device-visible alias of `arena_`, same bytes (cudaHostGetDevicePointer). Null on the pageable
     // fallback; see arena_device_base().
