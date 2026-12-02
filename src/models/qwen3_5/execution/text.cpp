@@ -2782,6 +2782,15 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
         ops::sigmoid_gated_rmsnorm(o, p.norm, z, config_.rms_norm_eps, on, ctx_.execution_view());
         break;
     }
+    // Ledger 213: the probe's base vs the tensor the kernel wrote into. If they differ, the
+    // "first=0 all bad" reading is an artifact of the probe seeing a different buffer.
+    if (std::getenv("NINFER_PTR_CHECK") != nullptr) {
+        const auto v = o.view({dimension(config_.gdn->value_width()), T});
+        std::fprintf(stderr, "[ptr] gidx=%d o.data=%p view.data=%p o.nb0=%lld view.nb0=%lld T=%d\n",
+                     gidx, o.data, v.data, static_cast<long long>(o.nb[0]),
+                     static_cast<long long>(v.nb[0]), int(T));
+        std::fflush(stderr);
+    }
     nan_probe_tensor("gdn-recurrent-o",
                      o.view({dimension(config_.gdn->value_width()), T}), gidx, s);
     nan_probe_tensor("gdn-normed-on",

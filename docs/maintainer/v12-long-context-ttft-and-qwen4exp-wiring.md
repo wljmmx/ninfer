@@ -9785,3 +9785,29 @@ if (t0 + 8 < tokens)  store(out + t0+8 行, acc[2..3]);
 **第 1 点最容易验证**：`nan_probe_tensor("gdn-recurrent-o", o.view({...}))` 里的 `o` 与 `ops::gated_delta_net(..., o, ...)` 的 `o` 是同一个 Tensor；但如果 `gated_delta_net` 内部对 `out` 做了 `.view()/重基址`，探针用的仍是原 Tensor 的 `data`，两者应该一致。**这一点值得直接打印两个指针比对。**
 
 **当前状态**：`choose_chunk` 只接受 16；24 id 逐位；所有探针均为 opt-in（`NINFER_HC_DUMP` / `NINFER_NAN_PROBE` / `NINFER_HC_TRACE`）。
+
+### 2026-12-01 213. 指针比对一致（排除探针误报）；三方矛盾成立，剩余唯一自洽解释是 `sm.snapshot` 的填充在 CH=32/DV=32 下错
+
+**`[ptr]` 输出**：
+
+```
+CH16: o.data=0000001BC7409F00 view.data=0000001BC7409F00 o.nb0=2 view.nb0=2 T=55
+CH32: o.data=00000017C7409F00 view.data=00000017C7409F00 o.nb0=2 view.nb0=2 T=55
+```
+
+探针的 `o`、它的 view、以及 `gated_delta_net` 的 `out` **是同一块内存**（`[gdn-ov]` 的 `out=[...)` 与 `[ptr]` 的 `o.data` 一致）。**探针没有误报，`first=0 全坏` 是真实读数。**
+
+**三方矛盾因此成立**：
+
+1. 输入 `gdn-gate` 只有 token 31 坏；
+2. 输出 `gdn-recurrent-o` 从 token 0 起全坏；
+3. `store_output` 的写覆盖完整（token 0..31 都被写）；
+4. 指针比对确认读写同一块。
+
+**唯一能同时满足四者的解释**：`store_output` 写进去的值**本身**在 token 0 就是 nan——即 `history = Q @ S`（或 `K @ S`）在 chunk 0 的起点就已经是 nan。而 `S` 来自 `sm.snapshot`（由 `state_in` 填充）。**所以 `sm.snapshot` 的填充在 CH=32 / DV=32 下可能读错了 `state_in` 的行**：整块 snapshot 变垃圾 → 整个 chunk 的 history 全 nan → 输出全 nan；而 `gate` 不依赖 state，只有它自己的 token 31 坏，正好对上第 1 条。
+
+**为什么是 DV=32**：CH=32 时 DV 被限到 32（台账 189），`kWarps` 从 4 变 8、`NT` 从 2 变 4、`MW=2`、`MPW=4`、`NPW=1`。`sm.snapshot` 的填充循环是 `for (ni < NPW) for (mi < MPW)`，`key = (m_start + mi*MW)*16 + g`、`col = n_start*8 + t*2`。**这套 warp→(key,value) 的映射在 8 warp / NT=4 下与 4 warp / NT=2 不同**，而 `load_bf16_b` 读 snapshot 时只按 `value_index<DV>` 寻址、不参与映射——**如果填充的覆盖有缺口，读到的就是未初始化的 smem**。
+
+**下一步（最小验证）**：在 `sm.snapshot` 填充后、`__syncthreads()` 前，对 `threadIdx.x == 0` 打印 `sm.snapshot[0]` 与 `sm.snapshot[value_index<DV>(64,0)]`，两臂对比。若 CH=32 的某个位置是 0/垃圾而 CH=16 非 0，就锁定了填充缺口。
+
+**当前状态**：`choose_chunk` 只接受 16；24 id 逐位；`NINFER_PTR_CHECK` 与 `NINFER_HC_DUMP` 保留（opt-in）。
