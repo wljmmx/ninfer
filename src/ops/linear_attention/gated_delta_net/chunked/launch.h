@@ -140,7 +140,9 @@ inline int choose_chunk(int tokens) {
         if (c == 16 || c == 32 || c == 64) { return c; }
     }
     (void)tokens;
-    return 16;
+    // Ledger 221: 32 is the default. It is bit-exact on the 24-id gate, nan-free at 4K, and its
+    // recurrence is 20% faster per layer than 16 (477 vs 595 us); 16 stays selectable for bisecting.
+    return 32;
 }
 
 struct WorkspaceLayout {
