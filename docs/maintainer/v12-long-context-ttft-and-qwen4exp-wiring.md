@@ -9383,3 +9383,31 @@ dlt[t][c] = d;
 2. `out` 是否被下游按 `[tokens, ...]` 之外的方式索引。
 
 **当前状态**：`choose_chunk` 只接受 16；24 id 逐位、4K **1.22k**；CH=32 的前向代入代码保留（正确、可复用）。
+
+### 2026-12-01 198. GDN 的输入/输出/state 都正常，但 hidden 第 3 层仍 nan —— 矛盾指向 residual 或其他分支，CH=32 暂停
+
+**调用链（`text.cpp`）**：
+
+```cpp
+ops::gated_delta_net(q_recurrent, k_recurrent, vv, g, beta, ..., work_,
+                     recurrent_state_in, recurrent_state_out, o, ctx_.execution_view());
+```
+
+- `recurrent_state_in/out` 来自 `state_.recurrent_slot(gidx, slot)`，尺寸 = `kStateDim^2 x heads`，**与 chunk 宽度无关**；
+- `o` 是 GDN 输出，`[tokens, value_heads, kStateDim]`，**同样与 chunk 宽度无关**；
+- `work_` 只由 GDN 使用。
+
+**由此得到一个逻辑矛盾**：
+
+- 第 1、2 层 GDN 的输入 `qk.q` 正常（台账 194）；
+- 第 1、2 层 GDN 的输出 `o` 与 `state_out` 都 finite、量级正常（台账 192/195）；
+- 但第 3 层的 `qk.q`（本层输入）是 nan（台账 194）；
+- 把 solve 换成前向代入后输出不变（台账 197），排除 GDN 的数学。
+
+**所以 nan 只能来自 GDN 之外**：residual 累加、attention、或 MoE。而这些在 CH=16/32 下走的是同一份代码，唯一随 CH 变化的是 **GDN workspace 的分配大小**（`workspace_layout(32)` 与 `WorkspaceArena` 的 `ws.scope()` 预算）。**一个尚未排除的可能：CH=32 的 workspace 预算与 arena 的实际分配不一致，越界写坏了紧邻的张量。**
+
+**下一步（一次性判定）**：在 `gated_delta_net.cpp` 的 `ws.alloc_bytes(layout.total_bytes)` 之后，校验 `backing.bytes >= layout.total_bytes` 并打印两者；同时打印 `ws.scope()` 的剩余量。如果 CH=32 的 `total_bytes` 超过 arena 给的块，越界就是根因。
+
+**当前状态**：`choose_chunk` 只接受 16；24 id 逐位、4K **1.22k**；CH=32 的前向代入代码保留（算法正确，可复用）。
+
+**建议**：CH=32 已排查十轮，**暂停该方向**。若继续，从上面的 workspace 预算校验入手（成本最低、且能解释"GDN 全对但 hidden nan"这个矛盾）；否则把精力放回 QSA/GDN 的绝对时间优化。
