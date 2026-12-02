@@ -11534,3 +11534,34 @@ arena 同时被 `cudaHostRegister`/device alias 映射（`arena_device_pending_`
 探针保留在 `NINFER_ARENA_PRECOMMIT` 后面（默认关）。
 
 **未测**：MEM_COMMIT 全量的效果；减少驱逐后的缺页率。
+
+### 2026-12-02 277. `NINFER_EXPERT_RING` 默认打开（1.15k vs 848）；内核验收口径改为"内核时间"
+
+**默认化第一项**：`ffn.cpp:1965` 的 `expert_ring` 从"设了才开"改为"默认开，`NINFER_EXPERT_RING=0`
+是 A/B 臂"。实测：
+
+| 配置 | prefill |
+|---|---|
+| 只设 `NINFER_EXPERT_ITEM=1`（RING 默认开） | **1.15k** |
+| `NINFER_EXPERT_RING=0` | **848 tok/s** |
+
+⇒ 默认化直接拿回 **+36%**，不再依赖运行脚本记得设这个变量。
+
+**验收口径调整（用户指定）**：内核优化按 **内核时间** 验收，不看总吞吐——因为 0.59 s 空档会掩盖
+内核收益（台账 265：gate_up 8.35→4.86 ms，4K 不动）。当前基准：
+
+| 族 | 内核时间 | f16 目标 |
+|---|---|---|
+| gate_up | 539 ms | 380–410 |
+| down | 287 ms | 250–270 |
+| linear | 181 ms | 145–160 |
+| attention | 147 ms | 120–140 |
+| 合计 | **1,500 ms** | **≤1,100 ms** |
+
+达到 ≤1.1 s 后，再按"段级流水"把 0.59 s 空档藏进去，总墙才可能到 1.55–1.65 s（1.45–1.6k）。
+
+**下一步**：gate_up 的 f16 版本（`moe_f16_kq` 同型：每 stage 反量化到 f16 + f16 mma），验收
+`[ncu] gate_up Duration ≤ 6 ms` 且门禁逐位。
+
+**未测**：其余 6 个 env 的默认化（`MOE_ROW_BLOCK`/`UPLOAD_TURNS`/`UPLOAD_STAGE`/`LAYER_WINDOW`/
+`HOST_MODE` 的默认值需逐个核实）。

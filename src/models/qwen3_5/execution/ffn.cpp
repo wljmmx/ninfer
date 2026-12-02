@@ -1962,7 +1962,13 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             // segment call runs the EXISTING layer-end reduce (defer=false), which is what
             // the plan's "contrib 与 reduce 完全不动" requires. The hook's captures live at
             // function scope - storing block-local ones crashed every run (ledger 144).
-            static const bool expert_ring = std::getenv("NINFER_EXPERT_RING") != nullptr;
+            // Default on: the ring form is the shipped path (ledger 264 put gate_up at 33% occupancy
+            // with it, and the A/B in ledger 249 measured 1.19-1.22k with the ring vs 898-963 without).
+            // NINFER_EXPERT_RING=0 is the A/B arm.
+            static const bool expert_ring = [] {
+                const char* v = std::getenv("NINFER_EXPERT_RING");
+                return !(v != nullptr && v[0] == '0');
+            }();
             std::unique_ptr<ops::detail::ggml::MoeStreamWorkspace> ring_ws;
             std::int32_t* ring_bitmap_dev = nullptr;
             int ring_issued = 0;
