@@ -3287,7 +3287,27 @@ std::uint32_t ExpertCache::submit_upload_turn(cudaStream_t stream) {
     // blocks the copy list below reads; a block the turn did not fill is not waited for, and nothing
     // outside this turn's slab can delay the DMA. A failed block throws here, so no op is issued over
     // a hole - the same class of defect as item 118's layer-10 invalid route id.
-    impl_->stage_wait_blocks(*staged_turn);
+    // Ledger 268 probe: how much of the layer's host gap is this wait (the fill producer's blocks).
+    // Off unless asked; three other candidates were already excluded by measurement.
+    static const bool wait_split_probe = std::getenv("NINFER_WAIT_SPLIT") != nullptr;
+    if (wait_split_probe) {
+        const auto wait_t0 = std::chrono::steady_clock::now();
+        impl_->stage_wait_blocks(*staged_turn);
+        static std::atomic<std::uint64_t> wait_us{0}, wait_n{0};
+        wait_us.fetch_add(static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - wait_t0).count()));
+        const auto count = wait_n.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (count % 128 == 0) {
+            std::fprintf(stderr, "[wait-blocks] n=%llu us/call=%.1f total=%.1f ms\n",
+                         static_cast<unsigned long long>(count),
+                         double(wait_us.load()) / double(count),
+                         double(wait_us.load()) / 1000.0);
+            std::fflush(stderr);
+        }
+    } else {
+        impl_->stage_wait_blocks(*staged_turn);
+    }
     const std::size_t slab = staged_turn->slab;
     auto& batch = staged_turn->ops;
     const std::size_t staged = staged_turn->picked;

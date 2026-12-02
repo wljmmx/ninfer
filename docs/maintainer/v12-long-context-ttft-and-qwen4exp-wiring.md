@@ -11421,3 +11421,29 @@ f16 后，这 150 ms 才会显形。
 预取和 f16 都不该开工——它们都会把时间花在这条还没拆开的 wait 上。
 
 **未测**：这 5 ms 在 wait 内部的哪一段。
+
+### 2026-12-02 269. `stage_wait_blocks` 实测 264 µs/次（0.7 ms/层），也已排除——空档剩余约 5 ms 在 `progress` 的 pick/submit
+
+`NINFER_WAIT_SPLIT=1`（4K）：`[wait-blocks] n=128 us/call=264.1 total=33.8 ms`
+⇒ 264 µs × 2.67 次/层 = **0.7 ms/层**，不是那 5 ms。
+
+**空档 10.6 ms/层的完整排除表**：
+
+| 项 | 每层 | 来源 |
+|---|---|---|
+| fill（盘读 2.4 GB/s） | 2.2–2.7 ms | `[fill]` |
+| staging（29 GB/s） | 0.6 ms | `[upload] preparer` |
+| DMA 提交 | 0.05 ms | `[upload] submit` |
+| upload_one（50.8 µs × 30） | 1.5 ms | `[op]` |
+| ffn host | <1 ms | `[ffn-split]` |
+| stage_wait_blocks | 0.7 ms | `[wait-blocks]` |
+| **剩余** | **≈5 ms** | **`progress` 的 pick/submit（CPU 纯计算）** |
+
+⇒ 空档的大头不在任何一条 I/O 或 CUDA 路径上，而在 `progress()` 的逐键 pick 与 turn/slab 组装。
+30 个键花 5 ms 意味着单项 ~170 µs，比 upload_one 的 50 µs 还高，说明那里有重复遍历或锁竞争
+（例如每键扫一遍 `entries`/`slot_of`，或每 turn 重组 vector）。
+
+**下一步**：给 `progress()` 的 pick 循环加一个 `[pick] us/call` 探针（与 `[wait-blocks]` 同形式，
+改 `.cpp` 不触发 device link）；如果确认是逐键遍历，把 30 个键的决策合并成一次线性扫描。
+
+**未测**：剩余 5 ms 在 pick 与 submit 之间的精确比例。
