@@ -11017,3 +11017,31 @@ stage pitch——结构性改动。
 - 每一次都要重编 + 11–36 分钟 device link，一次会话只够验证一个格式组。
 
 **未测**：dense 权重各 qtype 的字节占比（决定先做哪 3 个）；融合后的实际收益。
+
+### 2026-12-02 256. 全格式融合的可行性核实：`decode_group` 已存在但解整 block（8× 冗余），直接搬进 GEMM 会更慢；高效形态是 stage=256，净收益约 60–70 ms
+
+**现成接口**：`ggml_block_decode.cuh:343-373` 已有
+`decode_group<TYPE>(block, group_in_block, bf16 out[32])`，11 个格式全覆盖。它的内部是
+`decode_block(block, float values[256])` 再切片（注释 338-341 自己说明这是有意的：整 block 解一次
+再切，比给 11 个 decoder 各写一份 32 值版更省代码）。
+
+**直接用它做 GEMM 内解会更慢**：
+- `decode_group` 每调用一次解**整个 256 值 block**，只取 32 值。
+- stage=128 时，一个 block（256 值）横跨两个 stage、共 8 个 32 组；按 (row, group) 装载 sa
+  会把同一个 block 解 **8 次**。
+- requant 现在是"每 block 解一次再量化 8 组"。若解码占 requant 的 ~30%（29 ms），8× 就是 ~232 ms，
+  **净亏**。所以"把 decode_group 直接塞进 sa 装载"这条路不成立。
+
+**高效形态（唯一可行）**：把 stage 从 128 提到 **256**，与最大 block 对齐。
+- 每线程解 1 个 block → 量化 8 个组 → 写 sa（64 行 × 256 值），同一份解码服务整组。
+- shared 估算：sa 64×272 = 17.4 KB，sb 17.4 KB，sw/sx 各 2 KB，st 9.2 KB ≈ **48 KB**
+  → 每 SM **2 blocks**（当前 29.7 KB → 3 blocks），占用率 25% → 16.7%。
+- 代价：GEMM 本体预计慢 10–15%（171 ms → 190–197 ms，约 +20–26 ms）；省掉 requant 96 ms。
+- **净收益 ≈ 60–70 ms**（prefill 窗口的 ~3%），decode 每 token 同样省一次。
+
+**工程量（诚实评估）**：改 `ggml_linear_mma_kernel` 的 stage 循环与 sa 装载（模板加 TYPE）、
+host 端 11 路分派、删掉 `requant_kernel`/`mma_shadow` 路径；验收 24 id 门禁 + PPL 7.441868 + 4K。
+按本机 device link 11–36 分钟一次，**属于 1–2 天的工程，不是一次构建能验完的**。
+
+**未测**：requant 96 ms 的构成（解码 / 256-float 局部数组 / 全局写读各占多少）。这个数决定
+"融合后是否真能省 96 ms"，也是下一步最便宜的测量（不需要改 kernel）。
