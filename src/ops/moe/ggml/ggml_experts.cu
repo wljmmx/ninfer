@@ -1075,12 +1075,20 @@ constexpr int kUpMmaStage   = 64;  // k values staged per step: two k32 mma step
 constexpr int kUpMmaPitch   = 80;  // shared bytes a staged row occupies: 64 codes + 16 (bank spread)
 constexpr int kUpMmaThreads = 256;
 
-// Ledger 224: which routed-row tile a launch takes. 64 is the tile the fused item kernels have always
-// used; 128 halves the per-route weight decode but only pays once an expert's run is long enough to
-// fill it, so the choice is made from the launch's average routed rows an expert (Strata's fused
-// prompt experts pick their 128-row tile the same way, from measured crossover tables). Their data
-// puts 128 ahead only from about 120 rows an expert, which a 4K prompt at top-8 over 512 experts
-// (~63) does not reach. NINFER_EXPERT_TILE=64|128 forces either arm for measurement.
+// Ledger 224/225: which routed-row tile a launch takes. 64 is the tile the fused item kernels have
+// always used; 128 halves the per-route weight decode but only pays once an expert's run is long
+// enough to fill it. Strata's fused prompt experts choose between 128 and 64 the same way, from their
+// measured crossover tables (128 wins from about 120-160 rows an expert on their cards).
+//
+// Measured here (one binary, interleaved pairs, 4090 / 24 GB):
+//   prompt  rows/expert   tile 64        tile 128
+//   4,050   63            1.07-1.08k     919-926 tok/s   (-14%)
+//   8,052   125           1.45k          1.16-1.17k      (-20%)
+//   16,052  125 per 8K    1.96-1.97k     1.68-1.69k      (-14%)
+// so the 64-row tile wins at every density this card can reach: a prefill chunk wider than 8,192
+// runs out of host memory at 16K prompts, which caps the density at 8192*top_k/experts ~= 128 rows an
+// expert. The 128 tile stays available for measurement, but the rule does not pick it - an automatic
+// threshold anywhere below that cap would have cost 14-20% on 8K prompts.
 inline int expert_row_tile(int tokens, int top_k, int experts) noexcept {
     // The wide tile only exists on the item path; the static-grid kernel keeps 64 routes.
     static const bool item = [] {
@@ -1092,9 +1100,10 @@ inline int expert_row_tile(int tokens, int top_k, int experts) noexcept {
         const int c = std::atoi(v);
         if (c == 64 || c == 128) { return c; }
     }
-    if (tokens <= 0 || experts <= 0) { return kUpMmaRoutes; }
-    const long long avg = static_cast<long long>(tokens) * static_cast<long long>(top_k) / experts;
-    return avg >= 120 ? 128 : kUpMmaRoutes;
+    (void)tokens;
+    (void)top_k;
+    (void)experts;
+    return kUpMmaRoutes;
 }
 
 // The 256-value superblock's size in bytes, per encoding.
