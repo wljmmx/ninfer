@@ -1075,7 +1075,8 @@ constexpr int kUpMmaRoutes  = 64;  // routes one job holds (eight n8 tiles, one 
 constexpr int kUpMmaStage   = 64;  // k values staged per step: two k32 mma steps
 constexpr int kUpMmaPitch   = 80;  // shared bytes a staged row occupies: 64 codes + 16 (bank spread)
 constexpr int kUpMmaThreads = 256;
-constexpr int kUpActStages   = 4;   // activation cp.async buffers (ledger 227)
+constexpr int kUpActStages   = 4;   // activation cp.async buffers (1 or 2 fault: the slot reuse only lines up at 4)
+                                  // 48 KB stage was what kept the second block off the SM)
 
 // Ledger 224/225: which routed-row tile a launch takes. 64 is the tile the fused item kernels have
 // always used; 128 halves the per-route weight decode but only pays once an expert's run is long
@@ -1494,7 +1495,12 @@ __device__ void gate_up_mma_item(const std::int8_t* x_codes, const float* x_scal
 // co-reside and took the 10-bit instance from 7058 to 5999 us. The narrower instantiations decode
 // more per element and lose more than they gain from the cap, so it is applied only to DTYPE 10.
 template <int DTYPE, int Routes>
-__global__ __launch_bounds__(256, DTYPE == 10 ? 2 : 1) void routed_swiglu_gate_up_item_kernel(
+// Ledger 229: `__launch_bounds__(256, 2)` alone left the 10-bit instantiation at 128 registers, and
+// 2 blocks * 256 threads * 128 = 65536 is exactly the register file, so the hardware still scheduled
+// one block per SM (ncu: Block Limit Registers 1). 124 leaves the margin that actually buys the second
+// block; the other instantiations stay unconstrained until their own reduction lands.
+__global__ __launch_bounds__(256, DTYPE == 10 ? 2 : 1)
+    __maxnreg__(DTYPE == 10 ? 124 : 255) void routed_swiglu_gate_up_item_kernel(
     const std::int8_t* x_codes, const float* x_scales, int hidden, int intermediate,
     ExpertBanks banks, const std::int32_t* route_tokens, const std::int32_t* expert_offsets,
     const std::int32_t* job_experts, const std::int32_t* job_columns,
@@ -1876,6 +1882,9 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
             CUDA_CHECK(cudaFuncSetAttribute(routed_swiglu_gate_up_item_kernel<T, R>,              \
                                             cudaFuncAttributeMaxDynamicSharedMemorySize,          \
                                             int(up_mma_smem_bytes<R>())));                        \
+            CUDA_CHECK(cudaFuncSetAttribute(routed_swiglu_gate_up_item_kernel<T, R>,              \
+                                            cudaFuncAttributePreferredSharedMemoryCarveout,        \
+                                            100));                                                \
             return true;                                                                          \
         }();                                                                                      \
         (void)reserved;                                                                           \
