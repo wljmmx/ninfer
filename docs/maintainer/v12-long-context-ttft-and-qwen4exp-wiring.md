@@ -11132,3 +11132,33 @@ bf16 再跑稠密，流量翻倍"就是这条。
 **下一步（需要用户确认数值口径）**：按"code + 原 scale"重写 fused kernel 的 A 装载，stage 回到 128，
 先做 Q4_K + Q6_K + IQ4_XS 三个格式验证性能与 PPL，再铺满 11 个。预期省掉 requant 的 96 ms 且不
 损失占用率；若 PPL 变化不可接受，则保留 requant 作为生产路径。
+
+### 2026-12-02 259. dense 格式分布：29% 是非对称（Q4_K/Q5_K，必须保留 requant），43% 可直接 code+scale，28% 是 Q6_K（per-16 scale）
+
+`NINFER_LINEAR_TYPES=1` 实测（4K，256 次 linear 的累计）：
+
+| type | 格式 | 调用 | 权重字节 | 对称？ | scale 粒度 |
+|---|---|---|---|---|---|
+| 0 | Q4_K | 53 | **398 MB** | **否**（`d*code − min`） | 32 |
+| 1 | Q5_K | 10 | 83 MB | **否**（同上） | 32 |
+| 2 | Q6_K | 54 | **465 MB** | 是 | **16** |
+| 3 | Q2_0 | 8 | 12 MB | 是 | 64/block |
+| 4 | IQ4_NL | 27 | 42 MB | 是 | 32 |
+| 5 | IQ4_XS | 69 | **490 MB** | 是 | 32 |
+| 10 | IQ3_S | 35 | 162 MB | 是 | 32 |
+
+**三条事实决定范围**：
+
+1. **Q4_K/Q5_K（481 MB，29%）不能走 code+scale**：`decode_q4_k` 的公式是 `d1*code − m1`，min 是
+   每 32 组一个 fp16。int8 mma 算的是 `Σ(d·code·x)`，缺 `−m·Σx` 项；要补就得在 epilogue 里减
+   `m·Σx`（每行每组的 m 都不同），等于给 GEMM 加一条修正通路。**这两种保留 requant。**
+2. **per-32 对称格式（706 MB，43%）可以直接 code+scale**：Q2_0、IQ4_NL、IQ4_XS、IQ3_S。它们的
+   dequant 就是 `d·code`（IQ3_S 带符号），一个 32 组一个 scale，正好对上 mma 的 k32。
+3. **Q6_K（465 MB，28%）是 per-16 scale**：一个 32 组有两个 scale，mma 的 k32 要各折各的
+   （专家路径 `up_per16_scale` 处理过 IQ2_XS/IQ2_S 的同型问题，有先例可抄）。
+
+**收益拆分**：43% 的字节可直接改，96 ms × 0.43 ≈ **41 ms**；加上 Q6_K 到 71% ≈ **68 ms**。两者都能
+保持 stage=128、shared 29.7 KB、占用率 25%（不像 amax 融合版掉到 16.7%），所以这次不会重演 −11%。
+
+**执行顺序**：先做 4 个 per-32 对称格式（Q2_0/IQ4_NL/IQ4_XS/IQ3_S），门禁 + PPL 验证；再补 Q6_K；
+Q4_K/Q5_K 维持 requant。

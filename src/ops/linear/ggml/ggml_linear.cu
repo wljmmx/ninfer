@@ -780,6 +780,27 @@ bool launch_linear_mma(const Tensor& x, const Weight& w, Tensor& out, cudaStream
     const std::uint8_t* weight = static_cast<const std::uint8_t*>(w.qdata);
     const int blocks = w.n * blocks_per_row;
 
+    // Ledger 259: which encodings the dense weights actually use, and how many bytes each carries.
+    // Q4_K/Q5_K are the asymmetric ones (dequant is d*code - min), so they cannot feed an int8 mma
+    // as "code + scale" without an epilogue correction; the other nine are symmetric. This line says
+    // how much of the 96 ms requant is in each group before any of that is rewritten.
+    if (std::getenv("NINFER_LINEAR_TYPES") != nullptr) {
+        static std::uint64_t calls = 0, seen_bytes[11] = {}, seen_calls[11] = {};
+        ++seen_calls[type];
+        seen_bytes[type] += std::uint64_t(w.n) * std::uint64_t(w.k);
+        if (++calls % 128 == 0) {
+            std::fprintf(stderr, "[lin-types]");
+            for (int i = 0; i < 11; ++i) {
+                if (seen_calls[i] != 0) {
+                    std::fprintf(stderr, " t%d=%llu/%lluMB", i,
+                                 static_cast<unsigned long long>(seen_calls[i]),
+                                 static_cast<unsigned long long>(seen_bytes[i] >> 20));
+                }
+            }
+            std::fprintf(stderr, "\n");
+        }
+    }
+
     // V13 fusion (NINFER_LINEAR_FUSE=1): decode the weight straight into the GEMM's A tile instead
     // of writing a global int8 shadow and reading it back. Same per-group amax quantiser as
     // requant_kernel, so the 24-id gate stays bit-exact; default off until the A/B is recorded.
