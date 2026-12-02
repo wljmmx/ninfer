@@ -11219,3 +11219,33 @@ mma 完成后 `__syncthreads()` 一次，解码的写与 mma 的读落在不同 
 
 预期：解码被 mma 掩住，得到 requant 省下的 41 ms（铺满 Q6_K 后 68 ms），且不掉占用率。这是这条线
 最后一次尝试；若 warp specialization 版仍无正收益，就按"requant 96 ms 是既定成本"收尾。
+
+### 2026-12-02 262. gate_up 卡在寄存器（不是 shared）：Block Limit Registers=1；全变体压到 124 会 0 spill 但输出全 0，只有 DTYPE 10 的 124 是已验证的
+
+**ncu（`routed_swiglu_gate_up_item_kernel`，4K，3 次）**：
+
+| 指标 | 值 |
+|---|---|
+| Duration | 8.35 / 8.35 / 8.45 ms |
+| 寄存器 | **224 / thread** |
+| **Block Limit Registers** | **1 block** |
+| Block Limit Shared Mem | 2 blocks（49.15 KB） |
+| 占用率 | 16.4%（理论 16.7%） |
+| SM / DRAM / Memory | 34.2% / 8.0% / 45.8% |
+
+⇒ gate_up 的 16.7% 是**寄存器**限制（224×256 > 65536/2），不是 shared。降到 ≤124 就能上 2 blocks。
+
+**实验与结果**：
+
+- 试 `__maxnreg__(124)` 对全部 DTYPE：编译 **0 spill**（ptxas 全部报 0 bytes stack frame / 0 spill），
+  但 **24 id 门禁输出全 0**，数值坏了。
+- 回退到 `__maxnreg__(DTYPE == 10 ? 124 : 255)`，门禁逐位恢复。
+- 附带发现：`__launch_bounds__` 与 `__maxnreg__` **不能同时**加（NVCC 直接报错
+  "cannot be applied to the same kernel"），原代码里两者并存是因为 255 分支未真正生效。
+
+**结论**：只有 DTYPE 10（IQ3_S）的 124 是 229 验证过的；其它变体（IQ2_XXS/XS/S、IQ3_XXS）的
+124 会静默产生错误结果。要提 occupancy 必须**逐变体**降寄存器并各自过门禁，不能一次全压。
+这一步的收益上限是整个 gate_up 族的 34%（539 ms 中约 180 ms），但每个变体都要一次构建 + 门禁，
+且 0 spill 不代表正确——这是这条线最需要警惕的地方。
+
+**未测**：DTYPE 6/7/8/9 各自的 124/160/192 档与它们的数值正确性。
