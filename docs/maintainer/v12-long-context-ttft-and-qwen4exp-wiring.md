@@ -10525,3 +10525,17 @@ ALU 23.0%、LSU 28.8%、DRAM 10.7%、SM 38.9%
 **本轮到此处停手，没有改代码**。原因写清楚：改动落在 `expert_cache.cpp` 的放置/驱逐与 slab 复用不变量上（3877 行、`slot_mirror` / `prefetch_generation` / `prefetch_fill_apply` 多处耦合），而设计本身刚被修正过一次；在这个会话的剩余预算里我无法同时完成实现与"24 id 门禁 + PPL 7.441868 逐位 + 4K/8K/16K"三层验证，而这类错误的表现是**静默错数**（2312 行记的 PPL 511.6→500.5 就是同一区域）。宁可下一轮带着完整预算落地，也不交半个补丁。
 
 **下一轮的落点（已定位）**：`ensure()` 里拷贝段的按专家计时（`expert_cache.cpp` 的 fill 路径，紧接 `expand_placements_kernel` 之后），据此决定"合并索引"还是"预触发"。
+### 2026-12-02 241. "层内提前 pick"卡在 ExpertCache 只有一份 required 集合：prepare() 存、wait_for_progress() 只排空这一份
+
+**代码落点（读清楚了，写在这里供下一轮直接动手）**：
+
+- 每层按 run 分段的循环在 `expert_stream.cpp:4988-5023`：每段做 `cache_->prepare(keys[at,end))` → `cache_->wait_for_progress(stream)` → `rebase_split()` → `ring_publish()` → `issue_hook_(segment)`，然后 `at = end`。要提前 pick，就是把"下一段的 prepare"挪到"本段的 wait"之前。
+- 但 `ExpertCache::prepare`（`expert_cache.cpp:2846`）把本段的 required 集合**存进 `impl_`**，而 `ExpertCache::wait_for_progress`（`expert_cache.cpp:3487`）的实现是 `while (true) { state = progress(stream); if (state.required_published) break; }` —— 它排空的是**刚刚存进去的那一份**。所以对段 k+1 先调 prepare，段 k 的 wait 就会去排空 k+1 的集合：k 的字节没有"已发布"的判据，结果是**静默少填**（GEMM 读到没落地的 slot），而不是报错。
+
+**结论**：真正的层内提前 pick，前提是把 cache 的"required 集合 + pending 掩码 + turn 事件归属"**双缓冲**（两个 in-flight 集合，`wait` 按集合号排空，`uploads_settled()`/evict 的选择要按两个集合的 union 保守处理）。这是件**有边界但真实**的改动（impl_ 里一组成员、progress 的 published 判据、以及 evict 的保守条件），不是一行调度重排。
+
+**本轮没有再往下写**：把 prepare 提前、而不双缓冲集合，等于制造上面那个"静默少填"，正是这片区域最危险的错法。下一轮的第一件事就是给 impl_ 加第二份 required/pending，然后按段号 wait。
+
+**仍未测**：那 8.57 ms 里"分散小拷贝的固定开销"与"pageable 缺页"的占比（`ensure` 拷贝段按专家计时）。它与本项的改动互不依赖，可以在双缓冲之后并行做。
+
+**当前代码不变**：704020f29，4K 中位 1.15–1.16k，门禁逐位。
