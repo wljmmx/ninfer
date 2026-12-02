@@ -10751,3 +10751,43 @@ for k in runs:  wait(set=k&1); rebase; publish(k); hook(k)   // 再按序消费
 慢路径，与本次改动无关（探针开/关同量级）。这也说明以后 4K 的 A/B 必须用 `run16.cmd` 的开关集。
 
 **未测**：V13-02（双缓冲）、V13-03（提前一段）均未开始；本轮未重测 A 窗口口径。
+
+### 2026-12-02 250. 4K 空档钉死在 expand_placements→quantize 之间，而且走的是「整层一次 prepare」——V13-02/V13-03 的前提要重新审
+
+**实测（nsys，生产配置 1.18k，4052 token）**：
+
+| 项 | 数值 |
+|---|---|
+| 窗口（首 kernel → 末 kernel） | 2,086.5 ms（A 口径 **1.94k**） |
+| GPU busy（区间并集） | 1,499.8 ms |
+| idle | 586.7 ms（**28.1%**） |
+| ≥0.5 ms 的 gap | 119 个，合计 508 ms |
+| top gaps | 每层一个 **10.2–10.6 ms**，位置相同 |
+
+**每个 gap 夹在同一对 kernel 之间**：`expand_placements_kernel` → `quantize_h_i8_kernel`（前 8 个
+gap 全是这一对）。也就是说一层的专家 fill/upload 全部在第一次 GEMM 之前跑完，这 10 ms 里 GPU
+没有任何工作。
+
+**为什么没有重叠**：`expert_stream.cpp:4971` 的分支。当 `no_host_targets == true`（本配置就是）时
+走的是"整层一次 prepare + wait"，**分段循环 4988–5024 根本不执行**，`issue_hook_` 从未触发
+（`ring_fired=false`）。三段上传因此合并成一次 30 键的等待，10.25 ms 全暴露。证据是同一行的两个
+数：`[split] upload keys=30 prepare=0.033 wait=10.252 front=12.820`，以及 `ring+roll=0.000`。
+
+**结论 1：V13-02（双缓冲）在当前 4K 配置下没有服务对象。** 双缓冲是为分段循环的"提前一段"服务
+的；分段循环没跑，做了也是死代码。**暂停。**
+
+**结论 2：V13-03 的 −250~350 ms 不能按原方案兑现。** 原方案假设三段之间有可重叠的 GEMM；实际整
+层只有一次 upload 等待，30 键 / 18.7 MB 在 1.87 GB/s 的 pageable staging 上就是 10 ms（116/244
+已定性的同一笔成本）。arena 改 pinned 直取已被用户否决（237）。**需重新立项，不能按原计划开工。**
+
+**结论 3：这条空档的根因是"设备池只装 33%，每层必须回填 30 个专家"，不是调度。** 可动的只有：
+a. 让整层 prepare 也按段触发 GEMM（要改 ffn 的 issue 顺序，并先证明分段能快过整层——整层一次上传
+有合并收益，不能想当然）；
+b. 提高 staging 速率（pageable→pinned 已否决；多线程拷贝已 1.8 GB/s）；
+c. 减少回填量（扩设备池：当前 15 GiB，可用 22.4 GiB，边际有限）。
+
+**下一轮排序建议**：先做 V13-30/31（加载 2.83 s，量级是这条空档的 4 倍，且不依赖调度假设），同时
+用 ncu 剖析 GPU busy 的 1,500 ms（attention 153 / linear 184 / down 297+87）。V13-02/03 暂停，直
+到 (a) 有可测原型。
+
+**未测**：分段 vs 整层的 A/B；`no_host_targets == false` 时的段循环路径没有量过。
