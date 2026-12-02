@@ -1323,6 +1323,13 @@ __device__ void gate_up_mma_item(const std::int8_t* x_codes, const float* x_scal
                                 static_cast<unsigned>(__cvta_generic_to_shared(
                                     &ab[(buf * Routes + b_row) * kUpMmaPitch + g32 * 32 +
                                         b_kt])));
+            // Ledger 226: software-pipeline the scale reads (see the note inside the i loop).
+            float2 next_wg0 = wsc[((buf * 2 + g32) * 2 + 0) * kUpMmaRows + g];
+            float2 next_wg8 = wsc[((buf * 2 + g32) * 2 + 0) * kUpMmaRows + g + 8];
+            float2 next_wu0 = wsc[((buf * 2 + g32) * 2 + 1) * kUpMmaRows + g];
+            float2 next_wu8 = wsc[((buf * 2 + g32) * 2 + 1) * kUpMmaRows + g + 8];
+            const float2 ac_pair0 = asc[(buf * 2 + g32) * Routes + nb + 2 * c];
+            const float2 ac_pair1 = asc[(buf * 2 + g32) * Routes + nb + 2 * c + 1];
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 unsigned f0 = 0, f1 = 0, f2 = 0, f3 = 0;
@@ -1337,12 +1344,23 @@ __device__ void gate_up_mma_item(const std::int8_t* x_codes, const float* x_scal
                                         &aw[((buf * 2 + 1) * kUpMmaRows + 16 * i + a_row) *
                                                 kUpMmaPitch +
                                             g32 * 32 + a_kt])));
-                const float2 wg0 = wsc[((buf * 2 + g32) * 2 + 0) * kUpMmaRows + 16 * i + g];
-                const float2 wg8 = wsc[((buf * 2 + g32) * 2 + 0) * kUpMmaRows + 16 * i + g + 8];
-                const float2 wu0 = wsc[((buf * 2 + g32) * 2 + 1) * kUpMmaRows + 16 * i + g];
-                const float2 wu8 = wsc[((buf * 2 + g32) * 2 + 1) * kUpMmaRows + 16 * i + g + 8];
-                const float2 ac0 = asc[(buf * 2 + g32) * Routes + nb + 2 * c];
-                const float2 ac1 = asc[(buf * 2 + g32) * Routes + nb + 2 * c + 1];
+                // Ledger 226: ncu puts 30.2% of this kernel's stall cycles on short scoreboard (a
+                // shared-memory load feeding the next instruction). The four weight scale pairs are
+                // read one i ahead so their latency overlaps the previous i's mma, and the two
+                // activation scales - which do not depend on i at all - are hoisted out of the loop.
+                const float2 wg0 = next_wg0;
+                const float2 wg8 = next_wg8;
+                const float2 wu0 = next_wu0;
+                const float2 wu8 = next_wu8;
+                if (i + 1 < 4) {
+                    const int in = 16 * (i + 1) + g;
+                    next_wg0    = wsc[((buf * 2 + g32) * 2 + 0) * kUpMmaRows + in];
+                    next_wg8    = wsc[((buf * 2 + g32) * 2 + 0) * kUpMmaRows + in + 8];
+                    next_wu0    = wsc[((buf * 2 + g32) * 2 + 1) * kUpMmaRows + in];
+                    next_wu8    = wsc[((buf * 2 + g32) * 2 + 1) * kUpMmaRows + in + 8];
+                }
+                const float2 ac0 = ac_pair0;
+                const float2 ac1 = ac_pair1;
                 int dg[2][4], du[2][4];
                 if constexpr (kSplit) {
                     // Each half of the k32 is its own dot: A's low register pair against B's low half,
