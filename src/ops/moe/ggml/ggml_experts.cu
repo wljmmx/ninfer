@@ -1662,7 +1662,11 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
     // Ledger 101: the blocked gate/up. The grouping tables sit behind the products, in the same
     // span the pricer quoted. One staging slot per warp per bank has to fit beside them; a row pair
     // that does not fit keeps the pair kernel rather than silently reading per row.
-    const int block      = row_block_from_env();
+    // Ledger 223: a job's route run is `block` wide and both item kernels consume it 64 routes at a
+    // time (`chunks = min(routes, kUpMmaRoutes)` / `kDownMmaRoutes`), so a wider block silently drops
+    // the surplus routes instead of failing - the same mismatch class as ledger 190 (width) and 219
+    // (workspace). Clamp until the route tile becomes a template parameter with a matching planner.
+    const int block      = std::min(row_block_from_env(), kUpMmaRoutes);
     const int gate_bytes = banks.gate.row_bytes;
     const int up_bytes   = banks.up.row_bytes;
     const std::size_t staged = std::size_t(warps_per_block) * std::size_t(gate_bytes + up_bytes);

@@ -10066,3 +10066,39 @@ cudaMallocHost/FreeHost     80+30 ms / 各 353 次
 **下一步二选一**：
 1. 继续 GEMM（down 目前 253 ms、linear 193 ms 都还没剖析；按 `<10>` 的经验每个能拿 10-15%，合计约 3-5% 墙钟）；
 2. 转去空档（专家上传的 VMM/分配复用，理论上能把 40% 的空闲时间削掉一块，量级比单个 kernel 大一个数量级）。
+
+### 2026-12-02 223. expert 路由列数的静默截断（实测）；Strata 的 tile 规则与我们要改的位置
+
+**为什么先看这里**：`block = row_block_from_env()` 是 job 的路由宽度，`plan.columns = block` 直接决定 job 表；而两个 item kernel 内部都是 `chunks = min(routes, kUpMmaRoutes=64)` / `kDownMmaRoutes=64`。所以 `NINFER_MOE_ROW_BLOCK>64` 时，每个 job 里超出 64 的路由**谁也不处理**。
+
+**实测（4050 token，层 0 残差平面，block 64 对 128）**：
+
+```
+res-l0-ffn-product-arg-2560x4050   maxabs=3.80   meanabs=0.124
+res-l0-moe-product-2560x4050       maxabs=3.80   meanabs=0.124
+res-l0-post-moe-normed-10240x4050  maxabs=47.3   meanabs=0.365
+其余平面（input/normed/combine）   0
+```
+
+57 token 的门禁探不到（每个专家路由数 ≤ 57 < 64），所以这个坑一直没暴露。已在 `block` 处钳制到 `kUpMmaRoutes`，钳制后 block=64 与 block=128 都逐位回金标准。
+
+**Strata 的做法（`engine/include/strata/prefill/fused_tile_rule.hpp`）**：工作项是「权重行 × 路由行」= 128×128 或 256×64，按**本卡平均每个专家的路由行数** `avg = 路由行 / 专家数` 选，规则是实测出来的交叉点表：
+
+```
+RTX 5070  IQ3_S：0.877 0.927 1.020 1.073 1.106 1.154 1.194 1.207   (20→391 行/专家)
+PRO 5000  IQ3_S：0.929 0.959 1.037 1.097 1.101 1.152 1.181 1.204
+```
+
+即 64 行 tile 在 20–40 行/专家时更快（比值 <1），128 行要到大密度才赢。我们 4050 token、top-8、512 专家 → **平均 63 行/专家**，正落在「64 行 tile 更优」的一侧。
+
+**要模板化必须一起改的 7 处**（不是单点改动，因为 job 宽度被 up/down 共用）：
+
+1. `kUpMmaRoutes` 常量 → 模板参数 `Routes`（`gate_up_mma_item<DTYPE, Routes>`）；
+2. kernel 内 3 处按 256 线程写死的映射：权重 `arow=(tid&127)>>1`、激活 `brow=tid>>2`、`bchunk=tid&3`，Routes=128 时激活侧要循环 2 次；
+3. 累加器 `accg[4][4]/accu[4][4]` → `[Routes/64][4][4]`，k 循环与 epilogue 各加一层 nt；
+4. `up_mma_smem_bytes()` 模板化（Routes=128 时 ab/asc 翻倍，总 smem 36.9 → 47 KB）；
+5. `kDownMmaRoutes` 同样模板化（down 也是 64 路/次，否则 block=128 同样截断）；
+6. job 表的 `block`/`plan.columns` 与两个 launch 的 `columns` 必须同源选中同一个 Routes；
+7. 选中规则函数（纯函数，可单测）+ `NINFER_EXPERT_TILE` 覆盖，默认按 Strata 的交叉点。
+
+**下一步**：先做 1–4 + 7（只换 up 的 Routes），用 `--messages` 文件构造 8K/16K 提示词，量出我们卡上的交叉点；确认 128 真的赢再改 down（5、6 会引入 job 表双源风险，必须同一次改完并复跑门禁）。
