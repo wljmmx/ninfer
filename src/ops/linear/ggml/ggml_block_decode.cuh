@@ -408,4 +408,78 @@ __device__ __forceinline__ void decode_group_f32(const std::uint8_t* block, int 
     for (int j = 0; j < 32; ++j) out[j] = src[j];
 }
 
+// V13 (ledger 259): one 32-value group straight to int8 codes plus the encoding's OWN scale. No
+// amax re-quantisation, so the values the mma sees are the format's own quantised values and the
+// weight stays inside the per-group scale it was stored with. Only the symmetric families are valid:
+// Q4_K/Q5_K dequantise as d*code - min and an int8 mma cannot express that constant term.
+template <int TYPE>
+__device__ __forceinline__ void decode_group_int8(const std::uint8_t* block, int group_in_block,
+                                                  std::int8_t* out, float& scale) {
+    if constexpr (TYPE == 3) {  // Q2_0: 64 values a block, two 32-groups, one shared scale
+        scale         = half_at(block);
+        const int base = 32 * group_in_block;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const int kk = base + j;
+            const auto q = std::uint8_t((block[2 + kk / 4] >> ((kk % 4) * 2)) & 0x03u);
+            out[j]       = std::int8_t(int(q) - 1);
+        }
+    } else if constexpr (TYPE == 4) {  // IQ4_NL: 32 values a block, one scale
+        scale = half_at(block);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            out[j]      = std::int8_t(kIq4nlValues[block[2 + j] & 0x0fu]);
+            out[j + 16] = std::int8_t(kIq4nlValues[block[2 + j] >> 4]);
+        }
+    } else if constexpr (TYPE == 5) {  // IQ4_XS: 256 values, 8 groups, one dl per group
+        const float d            = half_at(block);
+        const std::uint32_t high = load_u16(block + 2);
+        const std::uint8_t* low  = block + 4;
+        const std::uint8_t* qs   = block + 8;
+        const int ib             = group_in_block;
+        const int ls = int((low[ib / 2] >> (4 * (ib % 2))) & 0x0f) |
+                       int(((high >> (2 * ib)) & 3u) << 4);
+        scale = d * float(ls - 32);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            out[j]      = std::int8_t(kIq4nlValues[qs[j] & 0x0f]);
+            out[j + 16] = std::int8_t(kIq4nlValues[qs[j] >> 4]);
+        }
+    } else if constexpr (TYPE == 10) {  // IQ3_S: 256 values, 8 groups; g -> ib32 = g&~1, half = g&1
+        const float d             = half_at(block);
+        const std::uint8_t* qs    = block + 2;
+        const std::uint8_t* qh    = block + 66;
+        const std::uint8_t* signs = block + 74;
+        const std::uint8_t* scales = block + 106;
+        const int ib32 = group_in_block & ~1;
+        const int half = group_in_block & 1;
+        const int sc   = half == 0 ? int(scales[ib32 / 2] & 0x0f) : int(scales[ib32 / 2] >> 4);
+        scale          = d * float(1 + 2 * sc);
+        const std::uint8_t* q = qs + 8 * ib32;
+        const std::uint8_t* s = signs + 4 * ib32;
+        const std::uint8_t h  = qh[ib32 + half];
+        int o                 = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const std::uint32_t i1 =
+                std::uint32_t(q[2 * l]) | (std::uint32_t(h << (8 - 2 * l)) & 256u);
+            const std::uint32_t i2 =
+                std::uint32_t(q[2 * l + 1]) | (std::uint32_t(h << (7 - 2 * l)) & 256u);
+            const std::uint32_t g1 = kIq3sGrid[i1];
+            const std::uint32_t g2 = kIq3sGrid[i2];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                out[o + j] = std::int8_t(int(grid4(g1, j)) * (sign_of(s[l], j) < 0 ? -1 : 1));
+                out[o + j + 4] =
+                    std::int8_t(int(grid4(g2, j)) * (sign_of(s[l], j + 4) < 0 ? -1 : 1));
+            }
+            o += 8;
+        }
+    } else {
+        scale = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) { out[j] = 0; }
+    }
+}
+
 } // namespace ninfer::ops::detail::ggml

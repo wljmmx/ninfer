@@ -11162,3 +11162,33 @@ bf16 再跑稠密，流量翻倍"就是这条。
 
 **执行顺序**：先做 4 个 per-32 对称格式（Q2_0/IQ4_NL/IQ4_XS/IQ3_S），门禁 + PPL 验证；再补 Q6_K；
 Q4_K/Q5_K 维持 requant。
+
+### 2026-12-02 260. "code + 原 scale"落地：门禁逐位、数值更精确，但 4K 仍慢 3–5%（1.13 vs 1.175k）——解码与 GEMM 仍串行
+
+**实现（`NINFER_LINEAR_CODE=1`，默认关闭）**：4 个 per-32 对称格式的 `decode_group_int8`
+（Q2_0/IQ4_NL/IQ4_XS/IQ3_S，43% 的 dense 字节），stage 回到 128、shared 29.7 KB、占用率 25%，
+每个 32 组直接输出原 code 的 int8 值与格式自己的 scale，没有 amax、没有 float 中转。
+
+**实测**：
+
+| 项 | 结果 |
+|---|---|
+| 门禁 24 id（CODE=0 vs CODE=1） | **逐位一致** |
+| 4K CODE=0 | 3.4–3.5 s / **1.16–1.19k** |
+| 4K CODE=1 | 3.6 s / **1.12–1.14k（−3~5%）** |
+
+**为什么还是慢**：stage=128 时，一个 stage 的解码单元只有 `64 rows × 4 groups = 256` 个
+(row, group)；requant 是整张 grid（几千个 block）并行。解码仍然排在 mma 之前，没有被 mma 掩住，
+省下的 41 ms L2 往返被这段串行抵消后还差 0.1 s。占用率这次没有下降（25%），所以问题**只在并行度/
+流水，不在 shared**。
+
+**结论：fused 路线（无论 amax 还是 code+scale）都无法只靠"搬进 kernel"转正。** 唯一能让解码隐藏
+的形态是 **sa 双缓冲**：stage k 的 mma 在读 sa[0] 时，stage k+1 的线程把解码结果写 sa[1]，
+`__syncthreads()` 改为按 buffer 轮换。那是周级改动，收益上限 = 省下的 requant（41 ms，若铺满到
+Q6_K 则 68 ms）。
+
+**代码处置**：`ggml_linear_mma_code_kernel` 与 `decode_group_int8` 保留在
+`NINFER_LINEAR_CODE` 后面（默认 0），与 `NINFER_LINEAR_FUSE` 一样只作为实测基线，生产路径仍是
+requant。
+
+**未测**：PPL（门禁逐位一致，但数值口径变了，若要启用必须跑 7.441868）；双缓冲版的收益。
