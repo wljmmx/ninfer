@@ -11343,3 +11343,31 @@ codebook 解码与 int32 累加器上**，代价是 4× 的占用率差。
 f16 后，这 150 ms 才会显形。
 
 **未测**：块级预取与这版 124 的组合收益；f16 版的收益。
+
+### 2026-12-02 266. 空档 10.6 ms 的构成：API 表里总时长 <1 ms，最大可归因项是 `[upload] collect` 1.74–2.07 ms/次（3 次/层 ≈ 5–6 ms）
+
+**nsys 窗口（1200–1216 ms，相对首 kernel）**：
+
+- 140 个 runtime API，**总时长 < 1 ms**（`cudaLaunchKernel` 0.30 ms × 45、`cudaMemcpyBatchAsync` 0.12 ms × 3…）；
+- 14 个 kernel 全在 **1201.1–1203.0 ms**（norm / bf16_a16_mma / router / select_routes），之后到 1214.7 ms
+  **没有任何 kernel**。
+
+也就是说：10.6 ms 的空档里，CPU 做的是**不在 CUPTI runtime 表里的工作**（std::memcpy、vector、锁、
+文件读），而不是某个长 API。
+
+**可归因的项（`NINFER_UPLOAD_TIMING=1` 实测）**：
+
+| 项 | 每次 | 每层 | 说明 |
+|---|---|---|---|
+| `[upload] collect` | **1.74–2.07 ms/call**（其中 `one` 1.74–2.07） | **5–6 ms**（3 次） | `upload_one` 的寻址决策，最大项 |
+| `[fill] read` | — | 2.2–2.7 ms（2.4 GB/s × 5–6 MB） | 盘读 |
+| preparer copy（staging） | 0.12–0.20 ms | — | **29 GB/s，已不是瓶颈**（CopyPool 多线程，源码 `expert_cache.cpp:94-97`） |
+| DMA 提交 | 0.05 ms | — | |
+
+合计 ≈ 9 ms，与 `[split] upload wait=10.25 ms` 吻合。
+
+**结论**：空档的下一步不是块级预取（架构级），而是 **`upload_one`/`collect` 的寻址开销**——每次 1.7–2 ms
+做的是"这个键是否已在池/在哪/要不要传"的决策，3 次/层就是 5–6 ms。优化它是**层内可做的、最快的
+一步**，预期省 4–5 ms/层（≈200 ms），而且不需要动数据通路或显存。
+
+**未测**：`upload_one` 内部的具体热点（需要 CPU 采样或手动计时插桩）；集合批量决策能否合并成一次。
