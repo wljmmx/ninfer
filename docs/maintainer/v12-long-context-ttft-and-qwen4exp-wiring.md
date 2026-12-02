@@ -11371,3 +11371,30 @@ f16 后，这 150 ms 才会显形。
 一步**，预期省 4–5 ms/层（≈200 ms），而且不需要动数据通路或显存。
 
 **未测**：`upload_one` 内部的具体热点（需要 CPU 采样或手动计时插桩）；集合批量决策能否合并成一次。
+
+### 2026-12-02 267. 修正 266 的归因：`upload_one` 实测 50.8 µs/键（4K 共 73 ms，1.5 ms/层），不是空档大头
+
+`NINFER_OP_SPLIT=1`（4K）：`[op] n=2000 us/op=50.83 total=101 ms`。
+
+- 4K 生产配置约 1,440 次（48 层 × 30 键），50.8 µs × 1,440 ≈ **73 ms**（1.5 ms/层），占窗口 3.5%；
+- 所以 266 里"collect 5–6 ms/层 = upload_one"的写法**过宽**：collect 的 5–6 ms 里只有约 1.5 ms
+  是逐键 upload_one，其余在 prepare 的遍历与表构建。
+
+**空档 10.6 ms/层的重排（实测可归因项）**：
+
+| 项 | 每层 |
+|---|---|
+| fill（盘读 2.4 GB/s） | 2.2–2.7 ms |
+| staging（29 GB/s） | 0.6 ms |
+| DMA 提交 | 0.05 ms |
+| upload_one（50.8 µs × 30） | 1.5 ms |
+| **其余** | **≈5–6 ms（未归因）** |
+
+⇒ 空档的大头仍是一段**未归因的 host 工作**（约 5–6 ms/层），既不是 upload_one 也不是 staging。
+最可疑的是 ffn 侧的每层表构建（`addressable`/mask 循环、slot/src 表 H2D 的组装）与
+`fill_barrier_front` 的排队等待。
+
+**下一步**：在 `ffn.cpp` 的 ensure 段（2070–2120 的 addressable/mask 循环）与
+`fill_barrier_front` 前后各加一个计时（改 `.cpp` 不会触发 device link），把这 5–6 ms 落到具体函数上。
+
+**未测**：这 5–6 ms 的归属。
