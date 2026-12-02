@@ -11096,3 +11096,39 @@ block 对齐；每 (row, block) 解一次（`decode_block<TYPE>`），按 32 值
 
 **未测**：融合 kernel 的 ncu 画像（本次采集脚本漏带 `NINFER_LINEAR_FUSE=1`，没有采到）；
 解码流水版的收益。
+
+### 2026-12-02 258. 核实 Strata 的 dense prefill：它是反量化成 f16 + cuBLAS，不是 kernel 内解——ninfer 要消除 requant 只能走"code + 原 scale"
+
+**Strata 的真实做法（源码）**：
+
+| 路径 | 做法 | 引用 |
+|---|---|---|
+| dense prefill（大 T） | **权重解码成 f16，再跑 cuBLAS** | `engine/src/image/dit/dit_gemm.cu:79` `te_dequant_f16(type, w, K, N, s.w16, stream)`；`te_dequant.hpp:1-37` 是 GGML block → f16 的解码器 |
+| decode（小 T） | `native_mmvq`：q8_1 激活 × 量化权重，dp4a | `native_mmvq.hpp` |
+
+也就是说：**Strata 的 prefill 也是"预转"**，只是转成 **f16** 而不是 int8，然后把 GEMM 交给 cuBLAS。
+它的性能来自 cuBLAS + f16 tensor core，不是"kernel 内解"。台账 2803 记的"te_dequant 是先反量化成
+bf16 再跑稠密，流量翻倍"就是这条。
+
+**对 ninfer 的含义**：当前 `requant`（int8 显存 shadow）与 Strata（f16 + cuBLAS）是同一类做法，只是
+目标精度不同。ninfer 的 int8 mma 理论吞吐是 f16 的 2×、流量是 1/2，所以"改回 f16 + cuBLAS"不是
+进步。真正能消掉 requant 的，是**不再重新量化**：
+
+> 用原格式的 code 直接当 int8、原格式的 scale 直接折叠（专家路径 `down`/`gate_up` 对 Q2_0/IQ4_NL
+> 已经这么做：`decode_block` → int8 tile + 原 scale → `mma.sync`），而不是像 `requant` 那样
+> "解到 float 再按 32 值 amax 重新量化"。
+
+这条路的三个好处：
+1. **解码 1×**（每 32 值组一次），与 requant 同量，不再有 8× 冗余；
+2. **stage 可以回到 128**（不需要 256 对齐），shared 29.7 KB、占用率 25%，不会掉到 16.7%；
+3. **没有 amax 计算**，数值更接近原量化（不是"重新量化"）。
+
+代价与风险：
+- 11 个格式都要写"code → int8 + scale"的解码（专家路径的 `decode_q2_0_16` 是样板）；
+- **数值会变**（原 scale vs amax 重新量化），门禁 24 id 可能仍一致，但 **PPL 7.441868 必须重测**，
+  不能假设逐位；
+- int8 值域：IQ2/IQ3 的 codebook 最大 62、Q4_K 的 0-15、Q6_K 的 -32..31，都能放进 int8，累加安全。
+
+**下一步（需要用户确认数值口径）**：按"code + 原 scale"重写 fused kernel 的 A 装载，stage 回到 128，
+先做 Q4_K + Q6_K + IQ4_XS 三个格式验证性能与 PPL，再铺满 11 个。预期省掉 requant 的 96 ms 且不
+损失占用率；若 PPL 变化不可接受，则保留 requant 作为生产路径。
