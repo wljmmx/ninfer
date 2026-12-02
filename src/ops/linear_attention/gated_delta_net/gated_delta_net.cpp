@@ -398,6 +398,26 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
     // The single-lane form is the batch form's B=1 dense case: width == tokens, no mask, and the
     // state views are the caller's own tensors, so every row offset in resolve_row_arguments is
     // zero and the kernel sequence is byte-for-byte the previous single-lane launch.
+    // Ledger 203: this layer's own input. GDN writes nothing here, so a nan count here means hidden
+    // was already corrupt before the op - which pins the failing layer without touching text.cpp.
+    if (std::getenv("NINFER_GDN_Q_CHECK") != nullptr) {
+        const std::size_t qn = std::size_t(q.ne[0]) * std::size_t(q.ne[1]) * std::size_t(q.ne[2]);
+        std::vector<__nv_bfloat16> hq(qn);
+        cudaMemcpy(hq.data(), q.data, qn * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost);
+        std::size_t q_bad = 0;
+        float q_max = 0.0f;
+        for (const auto value : hq) {
+            const float f = __bfloat162float(value);
+            if (!std::isfinite(f)) {
+                ++q_bad;
+            } else if (std::fabs(f) > q_max) {
+                q_max = std::fabs(f);
+            }
+        }
+        std::fprintf(stderr, "[gdn-q] ch=%d n=%zu bad=%zu max_abs=%.6g\n", chunk_width, qn, q_bad,
+                     double(q_max));
+        std::fflush(stderr);
+    }
     const chunked::Arguments args{static_cast<const __nv_bfloat16*>(q.data),
                                   static_cast<const __nv_bfloat16*>(k.data),
                                   static_cast<const __nv_bfloat16*>(v.data),

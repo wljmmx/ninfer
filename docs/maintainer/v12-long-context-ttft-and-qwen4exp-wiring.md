@@ -9524,3 +9524,119 @@ CH32: ws=[17c74aef00,17c765af00)  out=[17c7409f00,17c74aef00)  overlap=0
 **下一步（若要继续）**：在本机无法运行 initcheck 的情况下，唯一可靠的办法是**逐 op 二分**：在 `text.cpp` 的层循环里，对第 2 层到第 3 层之间的每个 op 输出（attention、residual、rmsnorm、MoE）打印 max-abs 与 nan 计数。这是纯 host 侧检查，成本低，但需要改模型层代码（`text.cpp`），且要避免把探针留在交付路径上。
 
 **当前状态**：`choose_chunk` 只接受 16；24 id 逐位；4K **1.13k**（波动区间 1.09–1.27k）。
+
+### 2026-12-01 203. 定位突破：崩的是 layer 3（QSA），不是 GDN —— 第 4 个 GDN 层（layer 4）的输入 q 全 nan
+
+**新探针（`NINFER_GDN_Q_CHECK`，检查 GDN 的输入 `q`，GDN 不写它）**：
+
+```
+CH16: [gdn-q] bad=0 max_abs=4.6875 / bad=0 max_abs=4.6875 / bad=0 max_abs=0.4199 / bad=0 max_abs=9.4375 ...
+CH32: [gdn-q] bad=0 max_abs=4.6875 / bad=0 max_abs=4.6875 / bad=0 max_abs=0.4219 / bad=112640 max_abs=0 / bad=112640 ...
+```
+
+**关键**：CH=32 里**前 3 个 GDN 层的输入正常，第 4 个 GDN 层的输入 `q` 全部 112640 个元素是 nan**。
+
+**层号对位**：GDN 层是 `layer % 4 != 3`，所以第 1/2/3 个 GDN 层是 layer 0/1/2，第 4 个是 **layer 4**。它们之间夹着 **layer 3 = QSA 层**。
+
+**结论：layer 3（QSA）的输出是 nan，导致 layer 4 的 GDN 输入全 nan。** 这解释了此前所有"GDN 探针都正常"的现象——**GDN 从来没问题，崩的是 QSA**。
+
+**QSA 与 chunk 宽度的隐藏耦合点（`qsa_layer.cpp:154-157`）**：
+
+```cpp
+active_linear_state_source_slots_ != nullptr ? *active_linear_state_source_slots_ : ...
+```
+
+**QSA 层会读 GDN 的 state slots**（`QsaTailStateView` / `qsa_tail_view`）。CH=32 改变了 GDN 的 workspace 与分配时序，可能使 QSA 读到的 state slot 内容/索引不同。
+
+**下一步（范围已很小）**：
+1. 在 `qsa_layer.cpp` 的 `qsa_mix` 出口打 `out` 的 nan 计数与 max-abs（两臂对比），确认 QSA 输出确实 nan；
+2. 确认 QSA 读到的 `linear_state_source_slot_` 两臂是否相同；
+3. 若 slot 相同，查 QSA 的 tail 计算（`QsaTailStateView`）是否对 state 为 0 的情况有除零。
+
+**当前状态**：`choose_chunk` 只接受 16；24 id 逐位；`NINFER_GDN_Q_CHECK` 保留（opt-in，只查一个 112640 元素的 tensor）。
+
+### 2026-12-01 204. 定位到 `hc_combine_norm` 在 token 31（= CH-1）产生 nan；GDN 完全清白
+
+**`NINFER_NAN_PROBE=1` 的逐层探针（CH=32，gate24）**：
+
+```
+layer=0  gdn-recurrent-o   bad=0
+layer=0  post-mixer         bad=0
+layer=1  gdn-recurrent-o   bad=0
+layer=1  post-mixer         bad=0
+layer=2  hc-normed          bad=1  first=31   <-- 从这里开始
+layer=2  hc-mix-out         bad=1  first=31
+layer=2  gdn-h-in           bad=1  first=31
+layer=2  gdn-qkv-in         bad=1  first=31
+layer=2  gdn-kc/qc/vc       bad=4  first=31
+```
+
+**关键事实**：
+
+1. **前两层 GDN 的输出与 post-mixer 全部干净**；
+2. **第一个坏点是 `hc-normed`（400）在 token 31**，它是**上一层 `hc_combine_norm` 的输出**（`hc.cpp:75` 的 `normed`）；
+3. `hc-mix-pre`（`hc_.input`，300）干净 —— 说明 mix 的输入是好的；
+4. **`first=31` 恰好是 CH=32 时 chunk 0 的最后一个 token（CH-1）**。
+
+**结论**：nan 由 `ops::hc_combine_norm(residual, product, injection, weight, eps, residual, normed, ...)` 在 **token 31** 产生；它的输入 `product`（GDN 输出）在 `gdn-recurrent-o` 探针上干净。**GDN 至此完全清白**（16 轮排查的最终结论）。
+
+**为什么只有 CH=32 触发**：`hc_combine_norm` 与 chunk 宽度没有直接耦合，唯一间接联系是 GDN workspace 在 arena 里的分配（CH=32 多占 540 KB），这会改变 `hc_combine_norm` 内部分配到的地址。**但 memcheck 干净**，所以不是越界——更可能是"读到了与 GDN workspace 相邻、未被本层写入的位置"。
+
+**下一步（范围极小）**：查 `src/ops/gated_residual/` 下 `hc_combine_norm` 的实现，重点看：
+1. 它的 tile/token 分块是否按 16 或 32（token 31 是 2 个 16-block 的边界）；
+2. 它是否读 `block_output` 的 `t >= tokens` 尾部（token 31 < 55，不是尾部，但如果是按 32 分块，31 是块末）；
+3. 它是否有 workspace 分配在 GDN 之后。
+
+**当前状态**：`choose_chunk` 只接受 16；24 id 逐位；`NINFER_NAN_PROBE=1` 可直接复现上面的探针链。
+
+### 2026-12-01 205. hc_combine_norm 的 kernel 是常量映射（与 CH 无关），输入探针干净 —— 矛盾未解，记录全部坐标
+
+**`combine.cuh`（`combine_vector_kernel`）的结构**：
+
+```cpp
+constexpr int per_row = kWidth / 8;                  // 2560/8 = 320
+const auto row = i / per_row, m = row / kStreams;    // kStreams = 4
+h = ((uint4*)o.input)[i];                            // residual
+y = ((uint4*)o.block)[m * per_row + i % per_row];    // product（单流）
+residual[i] = update(h, y, injection[row]);
+```
+
+- `kWidth = 2560`、`kStreams = 4`、`kResidualWidth = 10240`，**全部是编译期常量**；
+- kernel 是纯线性索引 + 向量化 FMA，**没有任何按 token/chunk 分块的逻辑**；
+- `m` 的语义取决于 `residual`（`[width, streams, tokens]`）的线性展开方式，需要单独验证——但它与 chunk 宽度无耦合。
+
+**因此 `hc_combine_norm` 在 CH=16 与 CH=32 下执行的是同一段代码、同样的索引。**
+
+**矛盾**：
+
+- `pre-combine-residual` / `pre-combine-product`（它的两个输入）在两臂都干净；
+- `hc-normed`（它的输出）在 CH=32 的 token 31 变坏；
+- kernel 本身与 CH 无关。
+
+**唯一剩下的物理差异**：`o.block`（product）与 `o.input`（residual）指向的 buffer 在两臂的**分配地址不同**（CH=32 的 GDN workspace 多占 540 KB）。如果某个输入指针在 CH=32 下指向了**未被本层写入**的位置，kernel 会把垃圾读成数据——而 memcheck 只查越界，不查"合法地址上的未初始化值"，这正好落在它的盲区。
+
+**下一步（需要一次定向 dump）**：在 `hc_combine` 调用前后，把 `product`（`hc_.output`）与 `residual`（`hc_.residual`）在 token 31 附近各 8 个值 dump 出来，两臂对比。若 CH=32 的 product 在 token 31 是垃圾，就锁定"GDN 写了、但地址错位"；若两臂相同，则 combine 的 `m` 映射确实有问题。
+
+**当前状态**：`choose_chunk` 只接受 16；24 id 逐位；4K 1.13k。
+
+### 2026-12-01 206. hc-normed 的坏值是真 nan（不是 -0）；Strata 没有 hc（多流 residual），无参考实现
+
+**`NINFER_NAN_PROBE=3`（统计 bf16 的 `0x8080` 位模式）**：
+
+```
+hc-normed sentinel-per-column (0x8080): 0:0 1:0 ... 54:0
+```
+
+**全部为 0。** 说明 token 31 的坏值**不是 `0x8080`（bf16 的负零）**，而是真正的 nan（`0x7FC0` 类）。排除了"负零被误判"的可能。
+
+**Strata 侧**：在 `strata-official/engine` 全量搜索 `hc_combine` / `residual_stream` / `streams`，**没有找到多流 hidden combine 的实现**。`hc` 是 Qwen4-exp（4 streams）的特性，Strata 的 Qwen3.5 是单流 residual，**这一步没有可参考的实现**。
+
+**当前的完整坐标**：
+
+- 坏点在 `hc_combine_norm` 输出的 token 31（= CH-1），两臂输入探针干净、kernel 代码相同；
+- 不是越界（memcheck 干净）、不是 -0（sentinel 0）、不是 GDN 的数学（前向代入无变化）；
+- Strata 无可参考实现。
+
+**下一步（唯一剩下的手段）**：**定向 dump**——在 `hc_combine` 前后，把 `product`（`[width, tokens]`）与 `residual`（`[width, streams, tokens]`）在 token 30..34、feature 0..7 的具体数值打出来，两臂并排对比。这需要改 `hc.cpp`（加一个 env 控制的 dump），是纯 host 侧检查。
+
+**当前状态**：`choose_chunk` 只接受 16；24 id 逐位。
