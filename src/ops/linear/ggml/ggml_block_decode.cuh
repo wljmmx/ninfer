@@ -372,4 +372,40 @@ __device__ __forceinline__ void decode_group(const std::uint8_t* block, int grou
     for (int j = 0; j < 32; ++j) out[j] = __float2bfloat16(src[j]);
 }
 
+// V13 fusion: the same 32-value slice, in float. The batched linear path re-quantises each group to
+// int8 against its own amax; the bf16 form above rounds before that amax is taken, which would make
+// the fused path differ from the requant path by one bf16 ulp per value. This keeps the arithmetic
+// identical to `requant_kernel` so the 24-id gate stays bit-exact.
+template <int TYPE>
+__device__ __forceinline__ void decode_group_f32(const std::uint8_t* block, int group_in_block,
+                                                 float* out) {
+    float values[kMaxBlockElements];
+    if constexpr (TYPE == 0) {
+        decode_q4_k(block, values);
+    } else if constexpr (TYPE == 1) {
+        decode_q5_k(block, values);
+    } else if constexpr (TYPE == 2) {
+        decode_q6_k(block, values);
+    } else if constexpr (TYPE == 3) {
+        decode_q2_0(block, values);
+    } else if constexpr (TYPE == 4) {
+        decode_iq4_nl(block, values);
+    } else if constexpr (TYPE == 5) {
+        decode_iq4_xs(block, values);
+    } else if constexpr (TYPE == 6) {
+        decode_iq2_xxs(block, values);
+    } else if constexpr (TYPE == 7) {
+        decode_iq2_xs(block, values);
+    } else if constexpr (TYPE == 8) {
+        decode_iq2_s(block, values);
+    } else if constexpr (TYPE == 9) {
+        decode_iq3_xxs(block, values);
+    } else if constexpr (TYPE == 10) {
+        decode_iq3_s(block, values);
+    }
+    const float* src = values + 32 * group_in_block;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) out[j] = src[j];
+}
+
 } // namespace ninfer::ops::detail::ggml

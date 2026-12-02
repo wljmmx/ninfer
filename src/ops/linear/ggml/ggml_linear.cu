@@ -382,6 +382,183 @@ __global__ void ggml_linear_mma_kernel(const std::int8_t* wq, const float* ws,
     }
 }
 
+// V13 fusion: the weight is decoded into the A tile instead of into a global int8 shadow
+// (ledger 256: that shadow round trip is 72-88% of L2). Stage=256 is one encoded block, so each
+// block is decoded once per row per stage and the per-group amax quantiser is exactly the one
+// requant_kernel applies - the 24-id gate has to stay bit-exact.
+constexpr int kFuseStage  = 256;
+constexpr int kFusePitch  = kFuseStage + 16;
+constexpr int kFuseGroups = kFuseStage / 32;
+
+template <bool Accumulate, int TYPE>
+__global__ void ggml_linear_mma_fused_kernel(
+    const std::uint8_t* wcode, int k, int n, int columns, int row_bytes, int type_bytes,
+    int group_values, const __nv_bfloat16* x, __nv_bfloat16* y) {
+    __shared__ __align__(16) std::int8_t sa[kMmaRows * kFusePitch];
+    __shared__ __align__(16) std::int8_t sb[kMmaCols * kFusePitch];
+    __shared__ __align__(16) float sw[kFuseGroups * kMmaRows];
+    __shared__ __align__(16) float sx[kFuseGroups * kMmaCols];
+    __shared__ __align__(16) __nv_bfloat16 st[kMmaRows * kStPitch];
+
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int row0 = blockIdx.y * kMmaRows;
+    const int col0 = blockIdx.x * kMmaCols;
+
+    const int gm    = lane >> 2;
+    const int cm    = lane & 3;
+    const int lm    = lane >> 3;
+    const int l8    = lane & 7;
+    const int a_row = 8 * (lm & 1) + l8;
+    const int a_kt  = 16 * (lm >> 1);
+    const int b_kt  = 16 * ((lane >> 3) & 1);
+
+    float acc[8][4];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) { acc[j][t] = 0.0f; }
+    }
+
+    for (int k0 = 0; k0 < k; k0 += kFuseStage) {
+        const int kk      = min(kFuseStage, k - k0);
+        const int kgroups = kk / 32;
+
+        // weights: one decode per (row, block), quantised per 32-value group - the same arithmetic
+        // requant_kernel applies, without the global shadow. 64 threads own one row each; tid>=64
+        // spends the same span on the activation tile below.
+        for (int t = tid; t < kMmaRows; t += kMmaThreads) {
+            const int r     = t;
+            const int gbase = k0 / 32;
+            if (row0 + r < n) {
+                for (int g = 0; g < kgroups; g += group_values) {
+                    const int blk = (gbase + g) / group_values;
+                    const int gib = (gbase + g) - blk * group_values;
+                    const std::uint8_t* bp =
+                        wcode + std::size_t(row0 + r) * std::size_t(row_bytes) +
+                        std::size_t(blk) * std::size_t(type_bytes);
+                    float v[kMaxBlockElements];
+                    decode_block<TYPE>(bp, v);
+                    for (int u = 0; u < group_values; ++u) {
+                        float amax = 0.0f;
+#pragma unroll
+                        for (int j = 0; j < 32; ++j) {
+                            amax = fmaxf(amax, fabsf(v[32 * (gib + u) + j]));
+                        }
+                        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+                        std::int8_t* dst = &sa[r * kFusePitch + 32 * (g + u)];
+#pragma unroll
+                        for (int j = 0; j < 32; ++j) {
+                            dst[j] = static_cast<std::int8_t>(
+                                max(-127, min(127, __float2int_rn(v[32 * (gib + u) + j] * inv))));
+                        }
+                        sw[(g + u) * kMmaRows + r] = amax > 0.0f ? amax / 127.0f : 0.0f;
+                    }
+                }
+            } else {
+                for (int g = 0; g < kgroups; ++g) {
+                    *reinterpret_cast<int4*>(&sa[r * kFusePitch + 32 * g]) = make_int4(0, 0, 0, 0);
+                    *reinterpret_cast<int4*>(&sa[r * kFusePitch + 32 * g + 16]) =
+                        make_int4(0, 0, 0, 0);
+                    sw[g * kMmaRows + r] = 0.0f;
+                }
+            }
+        }
+
+        for (int t = tid; t < kMmaCols * kgroups; t += kMmaThreads) {
+            const int col = t / kgroups;
+            const int gs  = t - col * kgroups;
+            float v[32];
+            float window_scale = 0.0f;
+            if (col0 + col < columns) {
+                const __nv_bfloat16* p = x + std::size_t(col0 + col) * std::size_t(k) +
+                                         std::size_t(k0) + std::size_t(32 * gs);
+                const uint4* src = reinterpret_cast<const uint4*>(p);
+                const uint4 a = src[0], b = src[1], cc = src[2], d = src[3];
+                const unsigned words[16] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w,
+                                            cc.x, cc.y, cc.z, cc.w, d.x, d.y, d.z, d.w};
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const float2 pair =
+                        __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&words[j]));
+                    v[2 * j]     = pair.x;
+                    v[2 * j + 1] = pair.y;
+                }
+                float amax = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 32; ++j) { amax = fmaxf(amax, fabsf(v[j])); }
+                window_scale = amax > 0.0f ? amax / 127.0f : 0.0f;
+                const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+                std::int8_t* dst = &sb[col * kFusePitch + 32 * gs];
+#pragma unroll
+                for (int j = 0; j < 32; ++j) {
+                    dst[j] = static_cast<std::int8_t>(max(-127, min(127, __float2int_rn(v[j] * inv))));
+                }
+            } else {
+                *reinterpret_cast<int4*>(&sb[col * kFusePitch + 32 * gs]) = make_int4(0, 0, 0, 0);
+                *reinterpret_cast<int4*>(&sb[col * kFusePitch + 32 * gs + 16]) = make_int4(0, 0, 0, 0);
+            }
+            sx[gs * kMmaCols + col] = window_scale;
+        }
+        __syncthreads();
+
+        for (int gs = 0; gs < kgroups; ++gs) {
+            unsigned a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+            common::ldmatrix_x4(
+                a0, a1, a2, a3,
+                static_cast<unsigned>(__cvta_generic_to_shared(
+                    &sa[(16 * warp + a_row) * kFusePitch + 32 * gs + a_kt])));
+            const float wlo = sw[gs * kMmaRows + 16 * warp + gm];
+            const float whi = sw[gs * kMmaRows + 16 * warp + gm + 8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                unsigned bf0 = 0, bf1 = 0;
+                common::ldmatrix_x2(
+                    bf0, bf1,
+                    static_cast<unsigned>(__cvta_generic_to_shared(
+                        &sb[(8 * j + l8) * kFusePitch + 32 * gs + b_kt])));
+                int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                common::mma_s8(d0, d1, d2, d3, a0, a1, a2, a3, bf0, bf1);
+                const float s0 = sx[gs * kMmaCols + 8 * j + 2 * cm];
+                const float s1 = sx[gs * kMmaCols + 8 * j + 2 * cm + 1];
+                acc[j][0]      = fmaf(wlo * s0, float(d0), acc[j][0]);
+                acc[j][1]      = fmaf(wlo * s1, float(d1), acc[j][1]);
+                acc[j][2]      = fmaf(whi * s0, float(d2), acc[j][2]);
+                acc[j][3]      = fmaf(whi * s1, float(d3), acc[j][3]);
+            }
+        }
+        __syncthreads();
+    }
+
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const int rt = 16 * warp + gm + ((t < 2) ? 0 : 8);
+            const int ct = 8 * j + 2 * cm + (t & 1);
+            st[rt * kStPitch + ct] = __float2bfloat16(acc[j][t]);
+        }
+    }
+    __syncthreads();
+
+    for (int index = tid; index < kMmaRows * kMmaCols; index += kMmaThreads) {
+        const int rt  = index % kMmaRows;
+        const int ct  = index / kMmaRows;
+        const int row = row0 + rt;
+        const int col = col0 + ct;
+        if (row >= n || col >= columns) { continue; }
+        __nv_bfloat16* slot = y + std::size_t(col) * std::size_t(n) + std::size_t(row);
+        const __nv_bfloat16 value = st[rt * kStPitch + ct];
+        if constexpr (Accumulate) {
+            *slot = __float2bfloat16(__bfloat162float(*slot) + __bfloat162float(value));
+        } else {
+            *slot = value;
+        }
+    }
+}
+
 // Element-wise check hook (NINFER_LINEAR_MMA_CHECK): the same job through the streamed scalar kernel,
 // then the max/mean error. Kept because the batched path rounds the activation to int8.
 __global__ void compare_kernel(const __nv_bfloat16* a, const __nv_bfloat16* b, long long total,
@@ -602,6 +779,50 @@ bool launch_linear_mma(const Tensor& x, const Weight& w, Tensor& out, cudaStream
     const int type = type_index(w.qtype);
     const std::uint8_t* weight = static_cast<const std::uint8_t*>(w.qdata);
     const int blocks = w.n * blocks_per_row;
+
+    // V13 fusion (NINFER_LINEAR_FUSE=1): decode the weight straight into the GEMM's A tile instead
+    // of writing a global int8 shadow and reading it back. Same per-group amax quantiser as
+    // requant_kernel, so the 24-id gate stays bit-exact; default off until the A/B is recorded.
+    static const bool fuse_weights = [] {
+        const char* v = std::getenv("NINFER_LINEAR_FUSE");
+        return v != nullptr && v[0] != '0';
+    }();
+    if (fuse_weights) {
+        const int row_bytes    = w.k / block_values * type_bytes;
+        const int group_values = block_values / 32;
+        const dim3 grid((columns + kMmaCols - 1) / kMmaCols, (w.n + kMmaRows - 1) / kMmaRows);
+#define NINFER_FUSE(T)                                                                     \
+    do {                                                                                  \
+        if constexpr (Accumulate) {                                                       \
+            ggml_linear_mma_fused_kernel<true, T><<<grid, kMmaThreads, 0, stream>>>(       \
+                weight, w.k, w.n, columns, row_bytes, type_bytes, group_values,            \
+                static_cast<const __nv_bfloat16*>(x.data),                                \
+                static_cast<__nv_bfloat16*>(out.data));                                    \
+        } else {                                                                          \
+            ggml_linear_mma_fused_kernel<false, T><<<grid, kMmaThreads, 0, stream>>>(      \
+                weight, w.k, w.n, columns, row_bytes, type_bytes, group_values,            \
+                static_cast<const __nv_bfloat16*>(x.data),                                \
+                static_cast<__nv_bfloat16*>(out.data));                                    \
+        }                                                                                 \
+        CUDA_CHECK(cudaGetLastError());                                                   \
+        return true;                                                                      \
+    } while (0)
+        switch (type) {
+        case 0: NINFER_FUSE(0);
+        case 1: NINFER_FUSE(1);
+        case 2: NINFER_FUSE(2);
+        case 3: NINFER_FUSE(3);
+        case 4: NINFER_FUSE(4);
+        case 5: NINFER_FUSE(5);
+        case 6: NINFER_FUSE(6);
+        case 7: NINFER_FUSE(7);
+        case 8: NINFER_FUSE(8);
+        case 9: NINFER_FUSE(9);
+        case 10: NINFER_FUSE(10);
+        default: break;
+        }
+#undef NINFER_FUSE
+    }
     const int requant_threads = 128;
     const int requant_grid    = (blocks + requant_threads - 1) / requant_threads;
 #define NINFER_REQUANT(T)                                                                          \

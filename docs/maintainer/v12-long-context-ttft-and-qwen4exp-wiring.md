@@ -11045,3 +11045,54 @@ host 端 11 路分派、删掉 `requant_kernel`/`mma_shadow` 路径；验收 24 
 
 **未测**：requant 96 ms 的构成（解码 / 256-float 局部数组 / 全局写读各占多少）。这个数决定
 "融合后是否真能省 96 ms"，也是下一步最便宜的测量（不需要改 kernel）。
+
+### 2026-12-02 256 补充（实测）：requant 是 L2 往返瓶颈，不是局部数组——融合的收益成立
+
+ncu（`requant_kernel`，3 个 launch，4K）：
+
+| 指标 | 值 |
+|---|---|
+| Duration | 158.8 / 193.6 / 549.7 µs |
+| **L2 Cache Throughput** | **72.5–88.5%** |
+| DRAM Throughput | 13.5–23.3% |
+| L1/TEX Throughput | 38–43% |
+| Compute (SM) | **2.5–2.8%** |
+| Local Memory Spilling | **0**（`float values[256]` 没有 spill） |
+| 寄存器 / 占用率 | 88 / **10.0%** |
+
+⇒ 96 ms 的主项是**权重与 int8 shadow 之间的 L2 往返**（写 `wq`/`ws` 再被 GEMM 读回），解码算术本身
+只占 2.7% 的 SM。**融合把这段全局往返删掉，收益是真实的**；同时 10% 的占用率说明这条 kernel 本身
+也没有并行度可用。
+
+因此按 stage=256、每 block 解一次并量化的形态开工；先把"解码即量化"的路径建起来（11 个格式共用
+`decode_block` 的主体），验证数值与门禁，再谈是否合并解码。
+
+### 2026-12-02 257. 全格式融合已落地并数值正确，但实测净亏 11%（1.04k vs 1.17k）——stage=256 的 48 KB shared 与 64 路解码并行把收益吃掉了
+
+**实现（`NINFER_LINEAR_FUSE=1`，默认关闭）**：新增
+`ggml_linear_mma_fused_kernel<Accumulate, TYPE>`（11 个格式走同一模板），stage=256 与最大编码
+block 对齐；每 (row, block) 解一次（`decode_block<TYPE>`），按 32 值组求 amax 后量化进 `sa`，
+删掉了 `requant_kernel` 与 `mma_shadow` 的全局往返。host 端 11 路 switch。
+
+**验证**：
+
+| 项 | 结果 |
+|---|---|
+| 门禁 24 id（FUSE=0 vs FUSE=1） | **逐位一致** |
+| 4K FUSE=0 | 3.5 s / **1.17k tok/s** |
+| 4K FUSE=1 | 3.9 s / **1.04k tok/s（−11%）** |
+
+**为什么亏（三条，按权重）**：
+1. **shared 29.7 → ≈48 KB**，每 SM 3 → **2 blocks**，占用率 25% → 16.7%；GEMM 本体变慢。
+2. **解码并行度骤降**：requant 是全 grid 并行（几千个 block），融合后每个 stage 只有 **64 个
+   (row) 解码单元**（每行一个 block），解码串行在 GEMM 的 prologue 里，无法被 mma 掩住。
+3. 省下的 96 ms requant 被上面两项抵消后仍净亏约 **0.4 s**（≈11%）。
+
+**结论：单纯"把 requant 搬进 GEMM"不成立。** 要转正必须让解码与 GEMM 流水（下一 stage 的解码
+与当前 stage 的 mma 重叠，双缓冲 sa），那是周级改动且收益上限只有 ~60 ms（占窗口 3%）。
+
+**代码处置**：保留 fused kernel 与开关（默认 0，行为与之前完全一致），作为实测记录与后续基础；
+`requant` 路径仍是生产路径。
+
+**未测**：融合 kernel 的 ncu 画像（本次采集脚本漏带 `NINFER_LINEAR_FUSE=1`，没有采到）；
+解码流水版的收益。
