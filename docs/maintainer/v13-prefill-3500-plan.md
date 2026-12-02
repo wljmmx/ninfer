@@ -55,10 +55,10 @@ A 窗口   = GPU 忙 1621 ms + 空 633 ms
 
 | ID | 项 | 预期 | 落点 | 前置 | 验收 | 台账 | 状态 |
 |---|---|---|---|---|---|---|---|
-| V13-10 | down 路径剖析（dt3/dt4 各 140/156 ms，从未单独剖析） | 定位 | `routed_swiglu_down_*_kernel` | 无 | ncu：占用率/停顿/带宽占比 | — | 待开始 |
-| V13-11 | `down_reduce` 87 ms：**不能折叠**（数值约束），只能优化其自身效率 | ≤−40 ms | `expert_cache` 无关；`ggml_experts.cu` reduce kernel | V13-10 | 门禁 + PPL | 236 | 待开始（方向受限） |
-| V13-12 | attention `sparse_gqa` 153 ms 剖析 | 定位 | `sparse_gqa_mma_kernel` | 无 | ncu | — | 待开始 |
-| V13-13 | `ggml_linear_mma` 184 ms 剖析 | 定位 | `ggml_linear_mma_kernel` | 无 | ncu | — | 待开始 |
+| V13-10 | down 路径剖析（dt3/dt4 各 140/156 ms，从未单独剖析） | 定位 | `routed_swiglu_down_*_kernel` | 无 | ncu：占用率/停顿/带宽占比 | 253/254 | 已完成：33% 占用率卡在 45.57 KB shared，DRAM 41.8% |
+| V13-11 | `down_reduce` 87 ms：**不能折叠**（数值约束），只能优化其自身效率 | ≤−40 ms | `expert_cache` 无关；`ggml_experts.cu` reduce kernel | V13-10 | 门禁 + PPL | 236/254 | 待定（254：reduce 实测 51.5 ms；未单独剖析） |
+| V13-12 | attention `sparse_gqa` 153 ms 剖析 | 定位 | `sparse_gqa_mma_kernel` | 无 | ncu | 254 | 已完成：12.5% 占用率卡在 33.02 KB shared（partial 32 KB 与 kv 32 KB 相等），限寄存器无效 |
+| V13-13 | `ggml_linear_mma` 184 ms 剖析 | 定位 | `ggml_linear_mma_kernel` | 无 | ncu | 254 | 已完成：25% 占用率卡在 29.70 KB static shared（kMmaCols=64 的复用点） |
 | V13-14 | gate/up：**不再投入**（五个格式都到格式下限） | 0 | — | — | — | 232–235 | 已完成（封盘） |
 
 ### 战线 3：加载（2.83 s，影响口径 B/C 与首请求 TTFT）

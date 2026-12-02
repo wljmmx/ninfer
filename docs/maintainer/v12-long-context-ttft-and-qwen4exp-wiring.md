@@ -10942,3 +10942,40 @@ stage pitch——结构性改动。
 
 **未测**：`ptxas -v` 的 spill 计数（需要重编才能拿）；down 的 `dt3` 变体（另一组 270 次、中位 0.27 ms）
 没有单独采；attention 的 block size 未从 LaunchStats 取出。
+
+### 2026-12-02 254. GPU busy 的三族全部卡在 shared tile：down 45.57 KB / attention 33.02 KB / linear 29.70 KB——没有参数级收益，下一步只能是 tile 重构
+
+**补齐 attention 与 linear 的 launch 画像（4K，ncu）**：
+
+| | down_item<4,64> | sparse_gqa_mma | ggml_linear_mma |
+|---|---|---|---|
+| block / grid | 256 / 4096 | **64 / 16,200** | 256 / — |
+| 单次 | 406–422 µs | 11.9–14.4 ms | 386–1,090 µs |
+| 寄存器 | 83 | **255** | 167 |
+| shared | **45.57 KB**（dynamic） | **33.02 KB**（dynamic） | **29.70 KB**（static） |
+| Block Limit：Reg / Shared / Warps | 2 / **2** / 6 | 4 / **3** / 24 | 3 / **3** / 12 |
+| 占用率 achieved / theoretical | 32.9 / 33.3% | 12.2 / 12.5% | 23.4 / 25% |
+| SM / DRAM | 52.2 / 41.8% | 29.6 / **7.7%** | 48.5 / 11.6% |
+
+**三条"不能靠参数"的理由（都从源码核实过）**：
+
+1. **attention 的 Block Limit 是 Shared=3，不是 Registers=4。** `SparseGqaStorage` 里
+   `partial[Warps*16*256]` 是 float，Warps=2 就是 **32 KB**，与 `kv[2*32*256]` 的 uint16 **32 KB**
+   相等（`sparse_gqa_tile.cuh:26-27`）。Warps 改 4 会让 partial 变 64 KB，shared 翻倍到 ~66 KB
+   → 每 SM 只 1 block，占用率反而从 12.5% 掉到 8.3%。**限寄存器或加 launch_bounds 都无效。**
+2. **linear 的 29.70 KB 由 `kMmaCols=64` 决定**（`ggml_linear.cu:224-236`），而 64 列正是
+   "一个 32 字节 decode 喂 64 列"的复用点；降到 48 会破坏 `m16n8k32` 的 tile 对齐，收益要先证。
+3. **down 的 45.57 KB 里 raw 段 ≈23.8 KB**（64 行 × 每行 down_bytes），加上 wstage/astage 各
+   2×64×80。上 3 block 需 ≤34 KB，等于 64 行 tile 减半。
+
+**结论：GPU busy 在当前几何下没有参数级收益。** 三族都贴着自己 tile 的下限（与 232–235 对 gate/up
+的结论同型）。要再往下走，只能是 tile 重构（attention `N=32→16` 并把 partial 同步减半、linear
+列 tile 48、down 64→32 行），每一处都要重编 + 11–36 分钟 device link + 门禁 + PPL，属于周级工程，
+不是一次会话能验证完的。
+
+**可以立刻做且不改 kernel 的两件小事**（下一轮候选）：
+- `requant` 96.2 ms：84/87/60 次三个变体。它是"每层把同一份激活重新量化"还是"每个权重块一次"，
+  没有核实；若前者，可复用同一份 int8 H 省掉大部分。
+- `dense linear` 348 次 × 中位 0.34 ms：先看是不是每层重复 launch 同一份权重（若是，可合批）。
+
+**未测**：tile 重构的实际收益（未做）；requant 的调用来源未追。
