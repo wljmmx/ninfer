@@ -23,6 +23,7 @@
 #include "ops/common/host/kernel_census.h"
 #include "core/ggml_types.h"
 #include "ops/common/cuda/mma.cuh"
+#include "ops/common/cuda/pipeline.cuh"
 #include "ops/linear/ggml/ggml_gemv.cuh"
 
 #include "ops/moe/kernels/cuda/groupwise_int/launch.h"
@@ -1074,6 +1075,7 @@ constexpr int kUpMmaRoutes  = 64;  // routes one job holds (eight n8 tiles, one 
 constexpr int kUpMmaStage   = 64;  // k values staged per step: two k32 mma steps
 constexpr int kUpMmaPitch   = 80;  // shared bytes a staged row occupies: 64 codes + 16 (bank spread)
 constexpr int kUpMmaThreads = 256;
+constexpr int kUpActStages   = 4;   // activation cp.async buffers (ledger 227)
 
 // Ledger 224/225: which routed-row tile a launch takes. 64 is the tile the fused item kernels have
 // always used; 128 halves the per-route weight decode but only pays once an expert's run is long
@@ -1209,10 +1211,11 @@ __device__ __forceinline__ void decode_up32(const std::uint8_t* row, int k, std:
 // silently leave the surplus routes unprocessed.
 template <int Routes>
 __host__ __device__ constexpr std::size_t up_mma_smem_bytes() noexcept {
+    // Ledger 227: kUpActStages activation buffers (4) against the 2 weight buffers.
     return std::size_t(2 * 2) * kUpMmaRows * kUpMmaPitch +
-           std::size_t(2 * Routes) * kUpMmaPitch +
+           std::size_t(kUpActStages * Routes) * kUpMmaPitch +
            std::size_t(2 * 2 * 2) * kUpMmaRows * sizeof(float2) +
-           std::size_t(2 * 2) * Routes * sizeof(float2);
+           std::size_t(kUpActStages * 2) * Routes * sizeof(float2);
 }
 
 // P1-A′ (ledger 140): the work item is (job, i-block) claimed inside one launch, so the body
@@ -1258,7 +1261,7 @@ __device__ void gate_up_mma_item(const std::int8_t* x_codes, const float* x_scal
 
     std::int8_t* aw = reinterpret_cast<std::int8_t*>(up_mma_smem);
     std::int8_t* ab = aw + std::size_t(2 * 2) * kUpMmaRows * kUpMmaPitch;
-    float2* wsc = reinterpret_cast<float2*>(ab + std::size_t(2 * Routes) * kUpMmaPitch);
+    float2* wsc = reinterpret_cast<float2*>(ab + std::size_t(kUpActStages * Routes) * kUpMmaPitch);
     float2* asc = wsc + std::size_t(2 * 2 * 2) * kUpMmaRows;
 
     // Thread -> work map for the stage: two threads a weight row per matrix (one k32 each), four
@@ -1274,26 +1277,37 @@ __device__ void gate_up_mma_item(const std::int8_t* x_codes, const float* x_scal
         amat == 0 ? gr + std::size_t(ibase + arow) * std::size_t(gate_bytes)
                   : ur + std::size_t(ibase + arow) * std::size_t(up_bytes);
 
-    const auto stage = [&](int step, int buf) {
+    // Ledger 227: activations go through a 4-deep cp.async pipeline, weights stay double buffered
+    // because their staging is a synchronous decode rather than a copy. The census showed the gate/up
+    // pass moving ~105 GB/s against the down pass's 324 GB/s, and ncu puts 30% of the stall cycles on
+    // short scoreboard: the activation copy used to be a plain load+store whose latency landed on the
+    // critical path once per stage, 20 i-blocks deep.
+    constexpr int kActStages = 4;
+    constexpr int kPrologue  = kActStages - 1;
+    const auto stage_weights = [&](int step, int buf) {
         const int k = step * kUpMmaStage;
         float slo = 0.0f, shi = 0.0f;
         decode_up32<DTYPE>(arowp, k + 32 * ahalf,
                            &aw[((buf * 2 + amat) * kUpMmaRows + arow) * kUpMmaPitch + 32 * ahalf], slo,
                            shi);
         wsc[((buf * 2 + ahalf) * 2 + amat) * kUpMmaRows + arow] = make_float2(slo, shi);
-        // activations: four threads a route, sixteen values of the same k. Routes above 64 need more
-        // than one pass over the block's 256 threads, so this walks the route space in strides.
+    };
+    const auto stage_acts = [&](int step, int slot) {
+        const int k = step * kUpMmaStage;
+        // four threads a route, sixteen values of the same k. Routes above 64 need more than one pass
+        // over the block's 256 threads, so this walks the route space in strides.
 #pragma unroll
         for (int r = brow; r < Routes; r += kUpMmaThreads / 4) {
             const int p   = first + min(r, chunks - 1);
             const int tok = route_tokens[p];
-            *reinterpret_cast<uint4*>(&ab[(buf * Routes + r) * kUpMmaPitch + 16 * bchunk]) =
-                *reinterpret_cast<const uint4*>(x_codes + std::size_t(tok) * std::size_t(hidden) +
-                                                k + 16 * bchunk);
+            cp_async<16, Cache::cg>(&ab[(slot * Routes + r) * kUpMmaPitch + 16 * bchunk],
+                                    x_codes + std::size_t(tok) * std::size_t(hidden) + k +
+                                        16 * bchunk);
             const float s =
                 x_scales[std::size_t(tok) * std::size_t(groups) + step * 2 + (bchunk >> 1)];
-            asc[(buf * 2 + (bchunk >> 1)) * Routes + r] = make_float2(s, s);
+            asc[(slot * 2 + (bchunk >> 1)) * Routes + r] = make_float2(s, s);
         }
+        cp_commit();
     };
 
     // Ledger 224: one accumulator tile per 64-route n-slab. Routes=64 keeps the original shape; 128
@@ -1307,11 +1321,22 @@ __device__ void gate_up_mma_item(const std::int8_t* x_codes, const float* x_scal
     constexpr bool kSplit = up_per16_scale<DTYPE>();
 
     const int steps = hidden / kUpMmaStage;
-    stage(0, 0);
+    const bool pipelined = steps >= kActStages;
+    for (int s = 0; s < kPrologue && s < steps; ++s) { stage_acts(s, s % kActStages); }
+    stage_weights(0, 0);
     __syncthreads();
     int buf = 0;
     for (int step = 0; step < steps; ++step) {
-        if (step + 1 < steps) { stage(step + 1, buf ^ 1); }
+        // Ledger 227: the activation copies run kPrologue stages ahead, so waiting for at most
+        // kActStages-2 groups leaves the oldest one complete; near the tail everything drains.
+        if (pipelined && step + kPrologue < steps) {
+            cp_wait<kActStages - 2>();
+        } else {
+            cp_wait<0>();
+        }
+        __syncthreads();
+        const int aslot = step % kActStages;
+        if (step + 1 < steps) { stage_weights(step + 1, buf ^ 1); }
 #pragma unroll
         for (int g32 = 0; g32 < 2; ++g32) {
 #pragma unroll
@@ -1321,15 +1346,15 @@ __device__ void gate_up_mma_item(const std::int8_t* x_codes, const float* x_scal
             unsigned bf0 = 0, bf1 = 0;
             common::ldmatrix_x2(bf0, bf1,
                                 static_cast<unsigned>(__cvta_generic_to_shared(
-                                    &ab[(buf * Routes + b_row) * kUpMmaPitch + g32 * 32 +
+                                    &ab[(aslot * Routes + b_row) * kUpMmaPitch + g32 * 32 +
                                         b_kt])));
             // Ledger 226: software-pipeline the scale reads (see the note inside the i loop).
             float2 next_wg0 = wsc[((buf * 2 + g32) * 2 + 0) * kUpMmaRows + g];
             float2 next_wg8 = wsc[((buf * 2 + g32) * 2 + 0) * kUpMmaRows + g + 8];
             float2 next_wu0 = wsc[((buf * 2 + g32) * 2 + 1) * kUpMmaRows + g];
             float2 next_wu8 = wsc[((buf * 2 + g32) * 2 + 1) * kUpMmaRows + g + 8];
-            const float2 ac_pair0 = asc[(buf * 2 + g32) * Routes + nb + 2 * c];
-            const float2 ac_pair1 = asc[(buf * 2 + g32) * Routes + nb + 2 * c + 1];
+            const float2 ac_pair0 = asc[(aslot * 2 + g32) * Routes + nb + 2 * c];
+            const float2 ac_pair1 = asc[(aslot * 2 + g32) * Routes + nb + 2 * c + 1];
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 unsigned f0 = 0, f1 = 0, f2 = 0, f3 = 0;
@@ -1413,6 +1438,10 @@ __device__ void gate_up_mma_item(const std::int8_t* x_codes, const float* x_scal
         if (step + 1 < steps) {
             __syncthreads();
             buf ^= 1;
+        }
+        // Ledger 227: refill the slot this step's predecessor used, kPrologue stages ahead.
+        if (step + kPrologue < steps) {
+            stage_acts(step + kPrologue, (step + kPrologue) % kActStages);
         }
     }
 
