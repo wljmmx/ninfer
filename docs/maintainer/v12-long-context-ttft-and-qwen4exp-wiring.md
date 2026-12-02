@@ -11447,3 +11447,19 @@ f16 后，这 150 ms 才会显形。
 改 `.cpp` 不触发 device link）；如果确认是逐键遍历，把 30 个键的决策合并成一次线性扫描。
 
 **未测**：剩余 5 ms 在 pick 与 submit 之间的精确比例。
+
+### 2026-12-02 270. CPU 采样在本机不可用（`nsys --sample=cpu` 无采样表）——空档归因停在"`progress` 的 pick 约 5 ms"
+
+`nsys profile --sample=cpu --trace=cuda` 跑通了（rep 生成、exit 0），但导出的 sqlite 里
+**没有任何 `SAMPLING`/`OSIP`/`STACK` 表**——Windows 上这条采样路径没有落数据。所以"函数级热点"
+这个手段在本机不可用，逐点插桩也就到此为止。
+
+**已排除的 6 项（每层，合计 ≈5.3 ms）**：fill 2.2–2.7、staging 0.6、DMA 0.05、upload_one 1.5、
+ffn <1、wait_blocks 0.7。**剩余 ≈5 ms 在 `progress()` 的逐键 pick / turn 组装**（30 键 × ~170 µs）。
+
+**下一步（不再测量，直接改）**：把 pick 的逐键决策合并成一次线性扫描（现在每键要查
+`entries`/`slot_of` 并组装 turn/op），改 `.cpp`、不触发 device link，门禁 + 4K 验证。上限是
+5 ms/层 ≈ **240 ms**（窗口 11%），但风险中等：pick 的语义（`ready`/`queued` 的写入时机、slab
+归属）是被 119/132 的时序契约固定过的，合并扫描不能改变"谁在哪一步被发布"。
+
+**未测**：合并扫描后的收益与数值正确性。
