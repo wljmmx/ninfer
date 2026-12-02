@@ -4904,6 +4904,36 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             std::fflush(stderr);
         }
     }
+    // Ledger 276 probe: how much of this layer's MISSING set also missed on the previous layer. If
+    // the overlap is high, the previous layer's required list is a usable prefetch source for the
+    // next one; if it is low, no prediction from the previous routes can hide the wait.
+    {
+        static const bool overlap_probe = std::getenv("NINFER_LAYER_OVERLAP") != nullptr;
+        if (overlap_probe) {
+            static std::vector<ExpertCacheKey> prev_keys;
+            static std::uint64_t inter_hits = 0, inter_total = 0;
+            static int overlap_layers = 0;
+            const auto less = [](const ExpertCacheKey& a, const ExpertCacheKey& b) {
+                return a.bank != b.bank ? a.bank < b.bank : a.expert < b.expert;
+            };
+            std::size_t hit = 0;
+            for (const auto& key : required_) {
+                if (std::binary_search(prev_keys.begin(), prev_keys.end(), key, less)) { ++hit; }
+            }
+            inter_hits += hit;
+            inter_total += required_.size();
+            if (++overlap_layers % 8 == 0) {
+                std::fprintf(stderr, "[layer-overlap] n=%d inter/req=%.1f%% (%llu/%llu)\n",
+                             overlap_layers,
+                             inter_total == 0 ? 0.0
+                                              : 100.0 * double(inter_hits) / double(inter_total),
+                             static_cast<unsigned long long>(inter_hits),
+                             static_cast<unsigned long long>(inter_total));
+                std::fflush(stderr);
+            }
+            prev_keys = required_;
+        }
+    }
     // P2.2: the region's placements are part of the same upload turn. The adoption above only recorded
     // WHICH expert the Device put in WHICH region slot; the pool's tables stay host-authoritative, so
     // the bytes still move here - through the one uploader, on the layer's own stream, ordered before
