@@ -10981,3 +10981,39 @@ stage pitch——结构性改动。
 - `dense linear` 348 次 × 中位 0.34 ms：先看是不是每层重复 launch 同一份权重（若是，可合批）。
 
 **未测**：tile 重构的实际收益（未做）；requant 的调用来源未追。
+
+### 2026-12-02 255. requant 的替代方案核实：Strata 与 35B 专家路径都在 kernel 内解，ninfer 的 dense linear 是唯一预转；256K 下不能缓存，只能融合
+
+**三方做法（都从源码核实）**：
+
+| 实现 | 权重怎么进 mma | 有没有"预转整份权重" |
+|---|---|---|
+| Strata（`engine/include/strata/core/weights.hpp:88-96`） | `native_data` 保持 GGUF 原格式；`native_mmvq`/`vec_dot` 在 kernel 内解。`native_q8_1` 是**激活** scratch，不是权重 | **没有** |
+| 35B 专家路径（`ggml_experts.cu`） | 整段权重先进 shared，`decode_block<TYPE>` 解成 int8 tile，再 `mma.sync` | **没有** |
+| 本仓 dense（`ggml_linear.cu:607-631`） | 先 `requant_kernel` 写全局 `mma_shadow`，GEMM 再读 int8 | **有，每次调用都做** |
+| 本仓 `q5_rowsplit_gemm_mma` | `codes/high/scales` 直接进 kernel，Q5 在 kernel 内解 | **没有** |
+
+⇒ requant 不是这条代码库的通行做法，dense linear 是例外；`q5_rowsplit` 已经证明"kernel 内解 + mma"
+在本仓库可行。
+
+**256K 的显存账（这一步决定不能走缓存）**：
+
+- 当前 4K 的 `kv cache payload` = **102.8 MiB**（日志）；256K 是 64× ⇒ **≈6.6 GiB**。
+- 24 GB 卡上：weights 3.79 + 专家池 15 + KV 6.6 + staging 1.0 ≈ **26.4 GiB > 24**，所以 256K 时专家池
+  本身就要缩到 ~12 GiB 或更小。
+- 再给 dense 权重的 int8 备份（单权重最大 17.7 MiB，336 个不同矩阵合计 1–2 GiB）**没有空间**。
+  ⇒ "缓存 int8 跨 step 复用"在 256K 场景下直接排除，只能选**融合**（零额外显存）。
+
+**实现方向（不是缓存）**：在 `ggml_linear_mma` 的权重装载阶段，用专家路径已有的
+`decode_block<TYPE>` 把 `w.qdata` 直接解进 `sa` 的 int8 tile，删掉 `requant_kernel` 与
+`mma_shadow` 这一次全局往返。收益 = 96.2 ms（prefill 的 4.6%），且 decode 时每 token 都省一次。
+
+**工程量与风险（必须先说清）**：
+- `ggml_linear.cu` 的 requant 分支覆盖 11 个 qtype（`case 0..10`）；要全融合得为每个格式在
+  kernel 内写解码路径，且每 32/16 值的 scale 折叠方式不同（专家路径已踩过，`up_per16_scale` 就是
+  IQ2_XS/IQ2_S 的特例）。
+- 建议**先做占大头的 3 个格式**（当前 3 个 `requant_kernel` 实例合计 63.6 ms），其余保留 requant；
+  验收按门禁 24 id + PPL 7.441868 + 4K 吞吐。
+- 每一次都要重编 + 11–36 分钟 device link，一次会话只够验证一个格式组。
+
+**未测**：dense 权重各 qtype 的字节占比（决定先做哪 3 个）；融合后的实际收益。
