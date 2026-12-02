@@ -123,6 +123,35 @@ __device__ __forceinline__ void store_residual(float* delta, const __nv_bfloat16
                           v1.y - prefix[row + 8] * prediction[3]));
 }
 
+// Ledger 218: one 16-row block of a chunk solve, as an MMA: acc += M(16x16) * src[row0..row0+15, tile].
+// Same fragment shapes as matrix_delta, but with the 16-row source offset that lets the 32-token arm
+// reuse the 16-token machinery for both of its blocks.
+template <int DV>
+__device__ __forceinline__ void solve_block(float (&acc)[4], const float* matrix16, const float* src,
+                                            int row0, int n, int lane) {
+    const int g = lane / 4, t = lane & 3;
+#pragma unroll
+    for (int k = 0; k < 16; k += 8) {
+        unsigned af[4];
+        ldmatrix_x4(af[0], af[1], af[2], af[3],
+                    smem_addr(matrix16 + square_index<16>((lane & 7) + ((lane >> 3) & 1) * 8,
+                                                          k + (lane >> 4) * 4)));
+        mma_tf32_bits(acc[0], acc[1], acc[2], acc[3], af[0], af[1], af[2], af[3],
+                      __float_as_uint(src[value_index<DV>(row0 + k + t, n * 8 + g)]),
+                      __float_as_uint(src[value_index<DV>(row0 + k + t + 4, n * 8 + g)]));
+    }
+}
+
+// The 16-row result lands in `dst[row0..row0+15]`; acc[0..1] are rows row0+g, acc[2..3] row0+g+8.
+template <int DV>
+__device__ __forceinline__ void store_solved(float* dst, const float (&acc)[4], int row0, int n,
+                                             int lane) {
+    const int g = lane / 4, t = lane & 3;
+    const int col = n * 8 + t * 2;
+    store_vec(dst + value_index<DV>(row0 + g, col), make_float2(acc[0], acc[1]));
+    store_vec(dst + value_index<DV>(row0 + g + 8, col), make_float2(acc[2], acc[3]));
+}
+
 template <int CH, int DV>
 __device__ __forceinline__ void matrix_delta(float (&acc)[4], const float* matrix,
                                              const float* delta, int n, int mt, int lane) {
@@ -313,30 +342,34 @@ void chunk_recurrence_kernel(
 
         // Each value tile reads only its own R columns, so R becomes Delta in place.
         if constexpr (CH == 32) {
-            // Ledger 198: forward substitution (Strata's gdn_chunk_fwd), not an explicit inverse.
-            // delta_t = beta_t R_t - sum_{s<t} lower[t][s] delta_s, written back in increasing t so the
-            // s<t values are already final. mt is the 16-row tile and mt increments, so the cross-tile
-            // terms are covered. Ledger 217: the row is read before it is overwritten, so this is the
-            // same buffer - no separate Delta plane.
+            // Ledger 218: the 32-token solve is two 16-row blocks through the same MMA the 16-token
+            // arm uses, not the per-token substitution of ledger 198 (which was a 512-step serial
+            // shared-memory chain and cost 5.2x the 16-token arm per layer):
+            //   X1 = S1 R1, then X2 = S2 R2 + C X1 with C = -S2 L21 published by prepare.
+            // Row blocks are read before they are written and every warp owns exactly one value tile,
+            // so the solve stays in one buffer and needs only warp-level ordering.
+#pragma unroll
             for (int n = warp; n < NT; n += kWarps) {
-                for (int tl = 0; tl < 16; ++tl) {
-                    const int ti = mt * 16 + tl;
-                    for (int c2 = 0; c2 < 2; ++c2) {
-                        const int col = n * 8 + t * 2 + c2;
-                        float d = p.beta[ti] * sm.delta[value_index<DV>(ti, col)];
-                        for (int s = 0; s < ti; ++s) {
-                            d -= p.lower[square_index<CH>(ti, s)] *
-                                 sm.delta[value_index<DV>(s, col)];
-                        }
-                        sm.delta[value_index<DV>(ti, col)] = d;
-                    }
+                float acc[4]{};
+                if (mt == 0) {
+                    // Block 1: X1 = S1 R1.
+                    solve_block<DV>(acc, p.solve.lo, sm.delta, 0, n, lane);
+                    __syncwarp();
+                    store_solved<DV>(sm.delta, acc, 0, n, lane);
+                } else {
+                    // Block 2: X2 = S2 R2 + C X1. X1 was finished before the barrier that separates
+                    // the two token tiles, so this reads it as a plain matrix.
+                    solve_block<DV>(acc, p.solve.hi, sm.delta, 16, n, lane);
+                    solve_block<DV>(acc, p.solve.cross, sm.delta, 0, n, lane);
+                    __syncwarp();
+                    store_solved<DV>(sm.delta, acc, 16, n, lane);
                 }
             }
         } else {
 #pragma unroll
         for (int n = warp; n < NT; n += kWarps) {
             float delta[4]{};
-            matrix_delta<CH, DV>(delta, p.inverse.solve, sm.delta, n, mt, lane);
+            matrix_delta<CH, DV>(delta, p.solve.inverse, sm.delta, n, mt, lane);
             const int col = n * 8 + t * 2;
             __syncwarp();
             store_vec(sm.delta_out + value_index<DV>(mt * 16 + g, col),

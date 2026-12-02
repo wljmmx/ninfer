@@ -143,8 +143,9 @@ __launch_bounds__(256, 2) void prepare_kernel(Arguments args, QkChunk<CH>* __res
         }
     }
     __syncthreads();
-    // Ledger 217: only the 16-token arm multiplies by (I+L)^-1. The 32-token arm substitutes forward
-    // from `lower`/`beta` in the recurrence, so this warp-serial inversion is skipped outright.
+    // Ledger 218: both arms now publish a solve that the recurrence applies with MMA. The 16-token arm
+    // keeps the whole 16x16 inverse; the 32-token arm publishes the two 16x16 diagonal inverses plus
+    // the one cross block, so its solve is two MMA blocks instead of a serial substitution.
     if constexpr (CH == 16) {
         if (tid < 32) {
             const int c = lane & (CH - 1);
@@ -153,26 +154,56 @@ __launch_bounds__(256, 2) void prepare_kernel(Arguments args, QkChunk<CH>* __res
                 float value = r == c ? 1.0F : 0.0F;
 #pragma unroll
                 for (int j = 0; j < r; ++j)
-                    value = fmaf(-sm.lower[r * CH + j], sm.control.inverse.solve[square_index<CH>(j, c)],
-                                 value);
-                if (lane < CH) sm.control.inverse.solve[square_index<CH>(r, c)] = value;
+                    value = fmaf(-sm.lower[r * CH + j],
+                                 sm.control.solve.inverse[square_index<16>(j, c)], value);
+                if (lane < CH) sm.control.solve.inverse[square_index<16>(r, c)] = value;
                 __syncwarp();
             }
         }
         __syncthreads();
         for (int r = tid / 16; r < CH; r += 16)
             for (int c = tid & 15; c < CH; c += 16)
-                sm.control.inverse.solve[square_index<CH>(r, c)] *= sm.beta[c];
+                sm.control.solve.inverse[square_index<16>(r, c)] *= sm.beta[c];
         __syncthreads();
-    }
-    // Ledger 198: publish the strict lower triangle and beta. sm.lower already carries beta_i
-    // (written as beta[r] * value), which is exactly the coefficient the substitution subtracts.
-    if constexpr (CH == 32) {
-        for (int i = tid; i < CH * CH; i += 256) {
-            const int r = i / CH, c = i % CH;
-            sm.control.lower[square_index<CH>(r, c)] = (r > c) ? sm.lower[r * CH + c] : 0.0F;
+    } else {
+        float* lo = sm.control.solve.lo;
+        float* hi = sm.control.solve.hi;
+        if (tid < 32) {
+            // Lanes 16..31 mirror 0..15; they write the same values, which keeps every __syncwarp in
+            // the loop converged.
+            const int c = lane & 15;
+            constexpr int Stride = CH;
+#pragma unroll 4
+            for (int r = 0; r < 16; ++r) {
+                float a = r == c ? 1.0F : 0.0F;
+                float b = a;
+#pragma unroll 4
+                for (int j = 0; j < r; ++j) {
+                    a = fmaf(-sm.lower[r * Stride + j], lo[square_index<16>(j, c)], a);
+                    b = fmaf(-sm.lower[(16 + r) * Stride + 16 + j], hi[square_index<16>(j, c)], b);
+                }
+                lo[square_index<16>(r, c)] = a;
+                hi[square_index<16>(r, c)] = b;
+                __syncwarp();
+            }
+            // Fold diag(beta) into each column of its own block.
+#pragma unroll 4
+            for (int r = 0; r < 16; ++r) {
+                lo[square_index<16>(r, c)] *= sm.beta[c];
+                hi[square_index<16>(r, c)] *= sm.beta[16 + c];
+            }
+            __syncwarp();
+            // cross = -hi * L21 with L21[j][c] = lower[16+j][c]: the only coupling between the blocks.
+#pragma unroll 4
+            for (int r = 0; r < 16; ++r) {
+                float sum = 0.0F;
+#pragma unroll 4
+                for (int j = 0; j < 16; ++j)
+                    sum = fmaf(hi[square_index<16>(r, j)], sm.lower[(16 + j) * Stride + c], sum);
+                sm.control.solve.cross[square_index<16>(r, c)] = -sum;
+            }
         }
-        if (tid < CH) { sm.control.beta[tid] = sm.beta[tid]; }
+        __syncthreads();
     }
     __syncthreads();
 
@@ -225,13 +256,19 @@ void launch_prepare_impl(const Arguments& args, char* qk, char* control, bool no
         CUDA_CHECK(cudaMemcpyAsync(&cp, control_chunk, sizeof(cp), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaMemcpyAsync(&qp, qk_chunk, sizeof(qp), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
+        double s0 = 0.0, s1 = 0.0;
+        if constexpr (CH == 16) {
+            s0 = cp.solve.inverse[0];
+            s1 = cp.solve.inverse[1];
+        } else {
+            s0 = cp.solve.lo[0];
+            s1 = cp.solve.hi[0];
+        }
         std::fprintf(stderr,
                      "[gdn-dump] ch=%d solve0=%.6f solve1=%.6f mqk0=%.6f mqk1=%.6f prefix0=%.6f "
                      "suffix0=%.6f q0=%.6f q1=%.6f k0=%.6f k1=%.6f\n",
-                     CH, double(cp.inverse.solve[0]),
-                     CH == 16 ? double(cp.inverse.solve[1]) : 0.0, double(cp.mqk[0]),
-                     double(cp.mqk[1]), double(cp.prefix[0]), double(cp.suffix[0]),
-                     __bfloat162float(qp.q[0]), __bfloat162float(qp.q[1]),
+                     CH, s0, s1, double(cp.mqk[0]), double(cp.mqk[1]), double(cp.prefix[0]),
+                     double(cp.suffix[0]), __bfloat162float(qp.q[0]), __bfloat162float(qp.q[1]),
                      __bfloat162float(qp.k[0]), __bfloat162float(qp.k[1]));
         std::fflush(stderr);
     }

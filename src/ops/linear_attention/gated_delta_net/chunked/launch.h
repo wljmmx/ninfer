@@ -56,36 +56,33 @@ struct alignas(256) QkChunk {
     __nv_bfloat16 k[CH * kStateDim];
 };
 
-// Ledger 217: the inverse plane is width-dependent. CH=16 solves (I+L)^-1 and multiplies by it;
-// CH=32 substitutes forward over `lower`/`beta` and never consumes an inverse, so it carries a
-// one-element placeholder. That is 4 KiB per stage buffer (and again in the prepare workspace),
-// which is what buys DV=64 back inside sm_89's 101376-byte dynamic limit.
+// Ledger 218: how a chunk's triangular solve is represented. The 16-token arm stores the whole
+// (I+L)^-1 diag(beta) and multiplies by it in one MMA. The 32-token arm splits the chunk into two
+// 16-row blocks so it can use the same MMA instead of a serial substitution:
+//   X1 = S1 R1,   X2 = S2 R2 - (S2 L21) X1
+// so it stores the two 16x16 diagonal inverses plus the single cross block. That is 768 floats
+// against the 1024 of the full `lower` plus the 1024 the 32x32 inverse would cost.
 template <int CH>
-struct InversePlane {
-    float solve[CH * CH];
+struct SolvePlanes {
+    float inverse[CH * CH];
 };
 template <>
-struct InversePlane<32> {
-    float solve[1];
+struct SolvePlanes<32> {
+    float lo[16 * 16];    // (I + L11)^-1 diag(beta_lo)
+    float hi[16 * 16];    // (I + L22)^-1 diag(beta_hi)
+    float cross[16 * 16]; // -(I + L22)^-1 diag(beta_hi) L21
 };
 
 template <int CH>
 struct alignas(256) ControlChunk {
     // With G_i = sum_{t<=i} g_t and L_ij = beta_i exp(G_i-G_j) dot(K_i,K_j), j<i:
-    // mqk_ij = exp(G_i-G_j) dot(Q_i,K_j), j<=i; solve = (I+L)^-1 diag(beta).
-    // The inverse sits last because CH=32 drops it: keeping it in front would leave the placeholder
-    // inside the bulk copy that ships the packet to the recurrence stage.
+    // mqk_ij = exp(G_i-G_j) dot(Q_i,K_j), j<=i.
     float mqk[CH * CH];
     float prefix[CH]; // exp(G_i)
     float suffix[CH]; // exp(G_last-G_i)
-    // Ledger 198: Strata's fwd does a per-token forward substitution instead of forming (I+L)^-1:
-    //   delta_t = beta_t (v_t - exp(c_t) u_t) - sum_{s<t} L_ts delta_s
-    // lower holds beta_i exp(G_i-G_j) dot(K_i,K_j) for i>j (strict), zero elsewhere. It removes the
-    // extra error amplification of an explicit inverse, which is what makes a 32x32 chunk unstable.
-    float lower[CH * CH];
-    float beta[CH];
     std::uint32_t padding[32];
-    InversePlane<CH> inverse;
+    // Last, so the whole solve representation follows the part every arm reads.
+    SolvePlanes<CH> solve;
 };
 
 template <int CH>
