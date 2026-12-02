@@ -5172,6 +5172,31 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // is answerable without a second staging pass. No-op unless NINFER_SLOT_LOOKUP is set.
     lookup_routed_slots(device_ids, static_cast<std::int32_t>(values), stream,
                         ops::RouteTableKind::Placement);
+    // V13-01: one line a layer, only when asked for. `peak_ratio` is the number that decides
+    // whether the stream can prepare one more segment ahead (V13-03) or whether the host arena has
+    // to grow first (V13-05). It is read from the fill side because 242's refusal ("every slot is in
+    // flight") is that side's budget, not the staging ring's depth.
+    if (host_ != nullptr && std::getenv("NINFER_SLOT_BUDGET") != nullptr) {
+        static std::uint64_t budget_layers = 0;
+        const auto budget = host_->slot_budget();
+        const double cap  = static_cast<double>(budget.routed_capacity);
+        std::fprintf(stderr,
+                     "[slot-budget] layer=%llu turns=%llu keys=%zu inflight_now=%llu "
+                     "peak_inflight=%llu occupied=%llu routed_cap=%llu static_cap=%llu "
+                     "peak_ratio=%.3f occupied_ratio=%.3f\n",
+                     static_cast<unsigned long long>(++budget_layers),
+                     static_cast<unsigned long long>(budget.turns),
+                     required_.size(),
+                     static_cast<unsigned long long>(budget.in_flight),
+                     static_cast<unsigned long long>(budget.peak_in_flight),
+                     static_cast<unsigned long long>(budget.occupied),
+                     static_cast<unsigned long long>(budget.routed_capacity),
+                     static_cast<unsigned long long>(budget.static_capacity),
+                     cap > 0.0 ? static_cast<double>(budget.peak_in_flight) / cap : 0.0,
+                     cap > 0.0 ? static_cast<double>(budget.occupied) / cap : 0.0);
+        std::fflush(stderr);
+        host_->reset_slot_budget_peak();
+    }
     if (timing) {
         static std::uint64_t calls = 0;
         static double route_total = 0.0, layout_total = 0.0;

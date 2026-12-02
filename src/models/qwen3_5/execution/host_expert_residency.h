@@ -1198,6 +1198,10 @@ public:
                 fill_jobs_.push_back(job);
             }
             std::fill(fill_protect_.begin(), fill_protect_.end(), std::uint8_t{0});
+            // V13-01: the coarse fill (a whole segment, 244 keys on this artifact) goes through this
+            // function, not fill_locked(), so the occupancy window has to be sampled here too.
+            static const bool slot_budget_probe = std::getenv("NINFER_SLOT_BUDGET") != nullptr;
+            if (slot_budget_probe) { note_slot_usage_locked(); }
         }
         // Phase 2: the reads. Each thread owns a contiguous slice of `fill_jobs_`, so no two threads
         // ever write the same slot, and every destination is a slot phase 1 already gave this expert.
@@ -1481,6 +1485,10 @@ public:
             s.down_offsets[expert]    = base + banks_[bank.index].entry.down_codes.offset;
         }
         std::fill(fill_protect_.begin(), fill_protect_.end(), std::uint8_t{0});
+        // V13-01: sample AFTER this fill has placed its set, which is the state claim() would have
+        // seen if a caller asked for one more segment at this moment. Read-only and off by default.
+        static const bool slot_budget_probe = std::getenv("NINFER_SLOT_BUDGET") != nullptr;
+        if (slot_budget_probe) { note_slot_usage_locked(); }
     }
 
     [[nodiscard]] const ops::CpuSwiGLUExperts& experts(ExpertBankId bank) const {
@@ -1559,6 +1567,13 @@ public:
         bytes = image;
         // Handing out the pointer is when the copy can start: from here until uploads_settled() this
         // slot must not be evicted.
+        // V13-01: counted once per slot per window. A second pointer to a slot already in flight must
+        // not make the set look bigger than it is, and the peak is kept here because this is the only
+        // place the set actually grows.
+        if (in_flight_[slot] == 0) {
+            ++in_flight_count_;
+            if (in_flight_count_ > peak_slot_in_flight_) { peak_slot_in_flight_ = in_flight_count_; }
+        }
         in_flight_[slot] = 1;
         return arena_ + slot_offset_[slot];
     }
@@ -1568,6 +1583,7 @@ public:
     void uploads_settled() override {
         std::lock_guard<std::mutex> guard(mutex_);
         std::fill(in_flight_.begin(), in_flight_.end(), std::uint8_t{0});
+        in_flight_count_ = 0; // V13-01: the set empties with the marks
     }
     // port (sm_89), ledger 98: the upper bound, not the layout. A slot owns `slot_stride(slot)`
     // bytes; this is the widest of them, kept because callers use it as "one slot at most".
@@ -1728,6 +1744,34 @@ public:
     }
     // The two pools inside the arena (see claim()).
     [[nodiscard]] std::uint32_t routed_capacity() const noexcept { return routed_capacity_; }
+
+    // V13-01 (read-only, no behaviour change): the fill side's own occupancy. 242 failed with
+    // "every slot is in flight" and 243 established that the number being counted there is the set
+    // of keys a fill handed to the uploader, not the bytes actually moving - so whether one more
+    // segment can be prepared ahead is a ratio of that set against the arena's budget, and it has
+    // to be measured before the scheduler is touched. `peak_*` are the highest values seen at the
+    // END of a fill since the last reset, which is exactly the moment claim() would have refused.
+    struct SlotBudget {
+        std::uint64_t static_capacity = 0; // [0, dynamic_base_) when a static stripe is configured
+        std::uint64_t routed_capacity = 0; // [dynamic_base_, routed_capacity_) is the routed range
+        std::uint64_t occupied        = 0; // every slot currently naming an expert
+        std::uint64_t in_flight       = 0; // every slot a copy was handed out for and not settled
+        std::uint64_t peak_occupied   = 0;
+        std::uint64_t peak_in_flight  = 0;
+        std::uint64_t turns           = 0; // fills sampled since the last reset
+    };
+    [[nodiscard]] SlotBudget slot_budget() const {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return slot_budget_locked();
+    }
+    // Starts a new window; the caller reports one line a layer and resets so the next line is that
+    // layer's own peak rather than a running maximum.
+    void reset_slot_budget_peak() {
+        std::lock_guard<std::mutex> guard(mutex_);
+        peak_slot_occupied_  = 0;
+        peak_slot_in_flight_ = 0;
+        slot_budget_turns_   = 0;
+    }
     // Which lifetime a slot belongs to, so a caller can say WHICH region moved when a placement
     // table changes. Without this, "capt_ready is 97%" names a rate and not a cause.
     enum class SlotRegion : std::uint8_t { Absent, Static, Dynamic, SecondChance, Prefetch };
@@ -1933,6 +1977,36 @@ public:
 
 private:
     static constexpr std::uint32_t kNone = 0xffffffffu;
+
+    // V13-01: counted under the same mutex the fill path already holds. slot_capacity_ is ~10k, so
+    // one walk per fill costs nothing against the artifact read that fill just paid for.
+    SlotBudget slot_budget_locked() const {
+        SlotBudget budget;
+        budget.static_capacity = dynamic_base_;
+        budget.routed_capacity = routed_capacity_;
+        const auto count = std::min<std::size_t>(slot_capacity_, slot_bank_.size());
+        for (std::size_t slot = 0; slot < count; ++slot) {
+            if (slot_bank_[slot] != kNone) { ++budget.occupied; }
+        }
+        // V13-01: the in-flight set is an O(1) counter, maintained where the uploader is handed a
+        // pointer (arena_image) and cleared where the copies settle. Walking the slot table per
+        // arena_image() would cost 244 * 9.5k per layer for a number that only ever goes up and down.
+        budget.in_flight       = in_flight_count_;
+        budget.peak_occupied   = peak_slot_occupied_;
+        budget.peak_in_flight  = peak_slot_in_flight_;
+        budget.turns           = slot_budget_turns_;
+        return budget;
+    }
+    void note_slot_usage_locked() {
+        const auto count = std::min<std::size_t>(slot_capacity_, slot_bank_.size());
+        std::uint64_t occupied = 0;
+        for (std::size_t slot = 0; slot < count; ++slot) {
+            if (slot_bank_[slot] != kNone) { ++occupied; }
+        }
+        if (occupied > peak_slot_occupied_) { peak_slot_occupied_ = occupied; }
+        if (in_flight_count_ > peak_slot_in_flight_) { peak_slot_in_flight_ = in_flight_count_; }
+        ++slot_budget_turns_;
+    }
 
     // Rewrite the plane offsets into the packed form the CPU op validates for host banks.
     static WeightBankLayout with_packed_planes(const WeightBankLayout& layout) {
@@ -2684,6 +2758,13 @@ private:
     mutable std::mutex mutex_;
     std::uint64_t epoch_ = 0;
     Stats stats_{};
+    // V13-01: the fill side's occupancy window (see slot_budget()). Written only under mutex_.
+    // Both are mutable because arena_image() is the uploader's const view but is where the in-flight
+    // set grows (the same reason in_flight_ is mutable).
+    mutable std::uint64_t peak_slot_in_flight_ = 0;
+    mutable std::uint64_t in_flight_count_     = 0;
+    std::uint64_t peak_slot_occupied_  = 0;
+    std::uint64_t slot_budget_turns_   = 0;
     // Ledger 112: the parallel fill (see fill_parallel) and the SSD -> RAM producer. `fill_jobs_` and
     // `fill_spans_` are per-call scratch, used only between the claim and bind phases, so they never
     // overlap between two fills; the queue below is the one thing the layer thread and the producer
