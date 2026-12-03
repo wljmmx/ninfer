@@ -3207,14 +3207,39 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                  static_cast<unsigned long long>(avail >> 20));
     std::fflush(stderr);
     void* base = nullptr;
+    bool host_alloc = false;
+    // cudaHostAlloc rather than VirtualAlloc + cudaHostRegister: on Windows these allocations are
+    // backed by large pages, and that is the difference the 26 GiB walk was showing. A register over
+    // 4 KiB pages makes the copy engine miss the IOMMU TLB on every burst, which looks exactly like
+    // "bandwidth is fine but 12-18% below the measured ceiling". Falls back to the old pair only if
+    // the driver refuses the allocation itself.
     while (fill_budget >= (1ull << 30)) {
-        base = VirtualAlloc(nullptr, static_cast<SIZE_T>(fill_budget), MEM_RESERVE | MEM_COMMIT,
-                            PAGE_READWRITE);
-        if (base != nullptr) { break; }
-        std::fprintf(stderr, "[expert-pin] VirtualAlloc(%llu MiB) refused (%lu), halving\n",
-                     static_cast<unsigned long long>(fill_budget >> 20), GetLastError());
+        if (cudaHostAlloc(&base, static_cast<std::size_t>(fill_budget), cudaHostAllocDefault) ==
+            cudaSuccess) {
+            host_alloc = true;
+            break;
+        }
+        (void)cudaGetLastError();
+        std::fprintf(stderr, "[expert-pin] cudaHostAlloc(%llu MiB) refused, halving\n",
+                     static_cast<unsigned long long>(fill_budget >> 20));
         std::fflush(stderr);
         fill_budget /= 2;
+    }
+    if (base == nullptr) {
+        std::fprintf(stderr, "[expert-pin] cudaHostAlloc gave nothing; falling back to "
+                             "VirtualAlloc + register\n");
+        std::fflush(stderr);
+        fill_budget = total;
+        if (avail > headroom && fill_budget > avail - headroom) { fill_budget = avail - headroom; }
+        while (fill_budget >= (1ull << 30)) {
+            base = VirtualAlloc(nullptr, static_cast<SIZE_T>(fill_budget),
+                                MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (base != nullptr) { break; }
+            std::fprintf(stderr, "[expert-pin] VirtualAlloc(%llu MiB) refused (%lu), halving\n",
+                         static_cast<unsigned long long>(fill_budget >> 20), GetLastError());
+            std::fflush(stderr);
+            fill_budget /= 2;
+        }
     }
     if (base == nullptr) {
         std::fprintf(stderr, "[expert-pin] no arena: avail_phys=%llu MiB, last error=%lu\n",
@@ -3223,8 +3248,9 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
         return;
     }
     std::fprintf(stderr,
-                 "[expert-pin] arena committed: %llu MiB (avail_phys=%llu MiB, set=%llu MiB)\n",
+                 "[expert-pin] arena committed: %llu MiB (%s; avail_phys=%llu MiB, set=%llu MiB)\n",
                  static_cast<unsigned long long>(fill_budget >> 20),
+                 host_alloc ? "cudaHostAlloc, large pages" : "VirtualAlloc + register",
                  static_cast<unsigned long long>(avail >> 20),
                  static_cast<unsigned long long>(total >> 20));
     std::fflush(stderr);
@@ -3284,7 +3310,15 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
         }
         pin_target = acc;
         pin_target_bytes = acc;
-        if (pin_target != 0) {
+        if (host_alloc) {
+            // cudaHostAlloc memory is pinned by construction, so there is nothing to register and no
+            // pageable tier in this run: every layer takes the direct DMA path. The pin budget only
+            // decides where the measured prefix ends, which is reported below.
+            whole        = true;
+            pinned_bytes = filled;
+            pinned_runs  = filled_runs - (filled_runs % 3);
+            pin_target_bytes = pinned_bytes;
+        } else if (pin_target != 0) {
             const cudaError_t status = cudaHostRegister(
                 base, static_cast<std::size_t>(pin_target),
                 cudaHostRegisterPortable | cudaHostRegisterMapped);
@@ -3482,7 +3516,7 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                 // Four slabs: block k+1 is memcpy'd while block k is in the copy engine, and a slab
                 // is reused only once its event fired. Four is more than two blocks of slack, so the
                 // host side never waits on the DMA it is trying to hide behind.
-                constexpr int kSlabs = 4;
+                constexpr int kSlabs = 8;
                 std::vector<void*> slabs(kSlabs, nullptr);
                 std::vector<cudaEvent_t> done(kSlabs, nullptr);
                 bool staged_ok = true;
@@ -3904,7 +3938,9 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
         }
     }
     // Release: unregister what this probe registered, then the reservation itself.
-    if (whole) {
+    if (host_alloc) {
+        (void)cudaFreeHost(base);
+    } else if (whole) {
         (void)cudaHostUnregister(base);
     } else {
         for (const auto off : pinned_off) {
@@ -3912,7 +3948,7 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
         }
     }
     (void)cudaGetLastError();
-    VirtualFree(base, 0, MEM_RELEASE);
+    if (!host_alloc) { VirtualFree(base, 0, MEM_RELEASE); }
     std::fprintf(stderr, "[expert-pin] released\n");
     std::fflush(stderr);
 }
