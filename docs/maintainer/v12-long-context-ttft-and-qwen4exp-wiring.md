@@ -11877,3 +11877,24 @@ pinned 是 pageable 的 **1.65×**；且比"40 GiB 全 pin"时的 19.8 GB/s 更�
 **代价**：主机锁定 26.97 GiB（page cache 余 ~23 GiB），启动多 ~18 s（读 27 GiB 前缀）。设备侧环 2,046 条目 = 1,217 MiB，合计 16,046 MiB，比现在少 1.19 GiB 给 KV。
 
 **未做（下一轮）**：环本体——2,046 槽分配、MoE 入口按 `slot = ring_base + (layer&1)*3*341*stride + bank*341*stride + (expert−171)` 直接寻址、issue 线程与在飞 64 槽、组边界一次 `cudaStreamWaitEvent`。这一轮停在探针：集成要绕过 `ensure()` 的整条主机路径（路由回读、放置、publish），半成品会静默读错专家，风险高于本轮收益。**探针默认关，无 env 时零分配、零打印，24-id 默认路径逐位一致。**
+
+### 2026-12-03 291. 2 层显存环 WIP（默认关）：pinned 34 层 feed 27.5 ms/层（22–23.9 GB/s），pageable 档尚未接、自检抽样器有 bug
+
+**已落地（`NINFER_RING2`，默认关，无 env 零分配零打印）**：2 层环（2,046 条目，pitch 按 kind 取全局最大 ⇒ **1,517.2 MiB**）、按 plane 的 2D 拷贝（每 (layer,bank) 3 次：codes/high/scales，源 `chunk.file_offset`、目的 `slot*entry + chunk.image_offset`、宽 `chunk.bytes`）、每次查状态、device 侧槽位公式 `slot = ring_base + (layer&1)*3*341*pitch + bank*341*pitch + (expert−171)`。
+
+**自适应 K**：`K = ceil((N·P_page − 0.95·T_kernel)/(P_page − P_pin))`，打印决策并按 `NINFER_EXPERT_ARENA_GIB`（默认 27 GiB）截断。
+```
+[ring2] K=30 layers (26.7 GiB) : feed=1.373 s vs kernel=1.290 s | P_pin=25.5 P_page=33.8
+[ring2] covering the kernel needs K=48 layers (42.8 GiB) ... clamped to 27 GiB -> K=30
+```
+实建 34 层（实测每层 802 MiB，不是 912.4——down bank 逐层不同）。
+
+**pinned feed 实测**：除首层 523 ms 的首次 page-in 外，**每层 27.5 ms ≈ 22–23.9 GB/s**，与单段 DMA（10.10/10.13 ms per 231.2 MiB）一致；34 层 feed 1.33 s（对 1.29 s 内核）。
+
+**两个必须记住的坑**：
+1. artifact 是**混合量化**，entry stride 逐层不同（down 多数层约 696 KB、少数 922,112 B），不能用一个常数 pitch；也不能用第 0 层的值去套别层。
+2. artifact 块是**紧排**的，池的 entry 是 **plane 256 对齐**的——整块一次拷贝会复制错布局（失败点 +391,796 落在 high/scales 区）。必须按 plane 分三次。
+
+**未完成（下一步三步）**：① 自检抽样器仍把"环镜像偏移"和"artifact 偏移"混用，要按 plane 表翻译（十行内）；② pageable 那 14 层尚未接（`read_range` 一个 plane 进 slab 再同样 2D 拷贝），所以 feed 只量到 34 层；③ 200/200 之后才跑 24-id / fast / 4K A/B。
+
+**默认路径未变**：无 env 时 24-id 逐位一致、无 `[ring2]` 行。
