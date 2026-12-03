@@ -2,6 +2,10 @@
 
 #include <cuda_runtime.h>
 
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 #include "core/expert_stage_stats.h"
 #include "core/vmm_pool.h"
 #include "core/device_scope.h"
@@ -2835,11 +2839,522 @@ std::vector<std::uint64_t> bank_generation;
     }
 };
 
+// Ledger 291 gate 1: the two numbers that decide whether a rolling two-layer ring can be fed by bulk
+// copies. Observation only, `NINFER_RING2_PROBE=1`.
+//
+// (a) How many artifact runs one (layer, bank)'s 512 expert images form. Every expert image is three
+//     plane slices (codes/high/scales) at fixed offsets; a bank-wide object keeps them at a constant
+//     stride, so consecutive experts continue each other and one plane is a single run.
+// (b) What one whole-layer batch costs pageable -> VRAM: the driver's own bounce path, and the staged
+//     path this cache already uses (a memcpy into the turn's slab, then the copy engine).
+static void ring_probe(std::span<const ExpertFileBank> files, const ExpertCacheRequirements& req) {
+    const char* env = std::getenv("NINFER_RING2_PROBE");
+    if (env == nullptr || *env == '\0') { return; }
+    std::uint64_t all_runs = 0, all_chunks = 0, all_bytes = 0, all_experts = 0;
+    std::uint64_t layer_runs = 0, layer_bytes = 0;
+    for (std::size_t bank = 0; bank < files.size(); ++bank) {
+        std::uint64_t runs = 0, chunks = 0, bytes = 0;
+        std::uint32_t prev_object = ~std::uint32_t{0};
+        std::uint64_t prev_end = 0;
+        for (const auto& entry : files[bank].experts) {
+            for (const auto& chunk : entry.chunks) {
+                ++chunks;
+                bytes += chunk.bytes;
+                if (chunk.file_index != prev_object || chunk.file_offset != prev_end) { ++runs; }
+                prev_object = chunk.file_index;
+                prev_end     = chunk.file_offset + chunk.bytes;
+            }
+        }
+        all_runs += runs;
+        all_chunks += chunks;
+        all_bytes += bytes;
+        all_experts += files[bank].experts.size();
+        if (bank < 3) {
+            layer_runs += runs;
+            layer_bytes += bytes;
+            std::fprintf(stderr,
+                         "[ring-probe] bank %zu: experts=%zu chunks=%llu runs=%llu bytes=%llu "
+                         "avg_run=%.1f KiB entry=%llu B\n",
+                         bank, files[bank].experts.size(),
+                         static_cast<unsigned long long>(chunks),
+                         static_cast<unsigned long long>(runs),
+                         static_cast<unsigned long long>(bytes),
+                         runs == 0 ? 0.0 : double(bytes) / double(runs) / 1024.0,
+                         static_cast<unsigned long long>(
+                             files[bank].experts.empty() ? 0 : files[bank].experts.front().image_bytes));
+        }
+    }
+    std::fprintf(stderr,
+                 "[ring-probe] all banks: experts=%llu chunks=%llu runs=%llu bytes=%llu "
+                 "(%.2f GiB) | one layer (3 banks): runs=%llu bytes=%llu (%.0f MiB)\n",
+                 static_cast<unsigned long long>(all_experts),
+                 static_cast<unsigned long long>(all_chunks),
+                 static_cast<unsigned long long>(all_runs),
+                 static_cast<unsigned long long>(all_bytes),
+                 double(all_bytes) / 1073741824.0, static_cast<unsigned long long>(layer_runs),
+                 static_cast<unsigned long long>(layer_bytes),
+                 double(layer_bytes) / 1048576.0);
+    std::fprintf(stderr,
+                 "[ring-probe] requirements: entries=%zu max_entry=%zu offsets=%zu slots=%zu\n",
+                 req.entry_count, req.max_entry_bytes, req.offset_bytes, req.banks.size());
+    std::fprintf(stderr, "[ring-probe] entry_bytes(first bank)=%llu\n",
+                 static_cast<unsigned long long>(
+                     (files.empty() || files[0].experts.empty())
+                         ? 0
+                         : files[0].experts.front().image_bytes));
+    std::fflush(stderr);
+
+    // (b) one whole-layer batch, pageable -> VRAM.
+    const std::size_t batch = std::size_t(layer_bytes != 0 ? layer_bytes : (834ull << 20));
+    void* host_pageable    = std::malloc(batch);
+    void* host_staged      = nullptr;
+    void* device_buf       = nullptr;
+    cudaStream_t stream    = nullptr;
+    if (host_pageable == nullptr ||
+        cudaHostAlloc(&host_staged, batch, cudaHostAllocDefault) != cudaSuccess ||
+        cudaMalloc(&device_buf, batch) != cudaSuccess ||
+        cudaStreamCreate(&stream) != cudaSuccess) {
+        std::fprintf(stderr, "[ring-probe] copy test skipped (allocation failed at %zu MiB)\n",
+                     batch >> 20);
+        if (host_pageable != nullptr) { std::free(host_pageable); }
+        if (host_staged != nullptr) { cudaFreeHost(host_staged); }
+        if (device_buf != nullptr) { cudaFree(device_buf); }
+        if (stream != nullptr) { cudaStreamDestroy(stream); }
+        return;
+    }
+    std::memset(host_pageable, 1, batch);
+    const auto timed = [&](const char* what, auto&& fn) {
+        const auto begin = std::chrono::steady_clock::now();
+        fn();
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - begin)
+                              .count();
+        std::fprintf(stderr, "[ring-probe] %s: %.1f MiB in %.2f ms = %.1f GB/s\n", what,
+                     double(batch) / 1048576.0, ms, double(batch) / (ms * 1.0e6));
+        std::fflush(stderr);
+        return ms;
+    };
+    timed("pageable -> vram (driver bounce)", [&] {
+        (void)cudaMemcpyAsync(device_buf, host_pageable, batch, cudaMemcpyHostToDevice, stream);
+        (void)cudaStreamSynchronize(stream);
+    });
+    const double stage_ms = timed("pageable -> staged slab (memcpy)", [&] {
+        std::memcpy(host_staged, host_pageable, batch);
+    });
+    const double dma_ms = timed("staged slab -> vram (copy engine)", [&] {
+        (void)cudaMemcpyAsync(device_buf, host_staged, batch, cudaMemcpyHostToDevice, stream);
+        (void)cudaStreamSynchronize(stream);
+    });
+    std::fprintf(stderr,
+                 "[ring-probe] staged total: %.2f ms = %.1f GB/s (stage %.2f + dma %.2f)\n",
+                 stage_ms + dma_ms, double(batch) / ((stage_ms + dma_ms) * 1.0e6), stage_ms,
+                 dma_ms);
+    std::fflush(stderr);
+
+    // (c) the pipelined form at the complement's own volume (341 of 512 experts a bank = 608.4 MiB a
+    // layer), through 3 pinned slabs, with the stage depth swept: this is the number the ring's
+    // wall clock is built on (594-608 MiB a layer, needs >= 22 GB/s end to end).
+    {
+        constexpr int kParts = 8;
+        constexpr int kSlabs = 3;
+        const std::size_t seed = 341ull * 1870848ull;  // 341 experts x (474368 + 474368 + 922112)
+        const std::size_t cbatch = seed < batch ? seed : batch;
+        const std::size_t part   = cbatch / kParts;
+        void* cpage = std::malloc(cbatch);
+        std::array<void*, kSlabs> slabs{};
+        std::array<cudaEvent_t, kSlabs> done{};
+        bool ok = cpage != nullptr;
+        for (int s = 0; s < kSlabs && ok; ++s) {
+            ok = cudaHostAlloc(&slabs[s], part, cudaHostAllocDefault) == cudaSuccess &&
+                 cudaEventCreateWithFlags(&done[s], cudaEventDisableTiming) == cudaSuccess;
+        }
+        if (ok) {
+            std::memset(cpage, 1, cbatch);
+            for (const int lanes : {8, 16, 24}) {
+                const auto begin = std::chrono::steady_clock::now();
+                for (int k = 0; k < kParts; ++k) {
+                    if (k >= kSlabs) { (void)cudaEventSynchronize(done[k % kSlabs]); }
+                    const std::size_t lane = part / std::size_t(lanes);
+                    std::array<std::thread, 24> workers;
+                    for (int w = 0; w < lanes; ++w) {
+                        const std::size_t at = std::size_t(k) * part + std::size_t(w) * lane;
+                        const std::size_t n =
+                            (w == lanes - 1) ? part - std::size_t(lanes - 1) * lane : lane;
+                        workers[w] = std::thread([&, at, n] {
+                            std::memcpy(static_cast<std::byte*>(slabs[k % kSlabs]) +
+                                            (at - std::size_t(k) * part),
+                                        static_cast<const std::byte*>(cpage) + at, n);
+                        });
+                    }
+                    for (int w = 0; w < lanes; ++w) { workers[w].join(); }
+                    (void)cudaMemcpyAsync(static_cast<std::byte*>(device_buf) +
+                                              std::size_t(k) * part,
+                                          slabs[k % kSlabs], part, cudaMemcpyHostToDevice, stream);
+                    (void)cudaEventRecord(done[k % kSlabs], stream);
+                }
+                (void)cudaStreamSynchronize(stream);
+                const double ms = std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - begin)
+                                      .count();
+                std::fprintf(stderr,
+                             "[ring-probe] complement pipelined (%d parts x %d slabs, %d stage "
+                             "threads): %.1f MiB in %.2f ms = %.1f GB/s -> %.1f ms a layer, "
+                             "%.2f s over 48\n",
+                             kParts, kSlabs, lanes, double(cbatch) / 1048576.0, ms,
+                             double(cbatch) / (ms * 1.0e6), ms, ms * 48.0 / 1000.0);
+                std::fflush(stderr);
+            }
+        }
+        for (int s = 0; s < kSlabs; ++s) {
+            if (slabs[s] != nullptr) { cudaFreeHost(slabs[s]); }
+            if (done[s] != nullptr) { cudaEventDestroy(done[s]); }
+        }
+        if (cpage != nullptr) { std::free(cpage); }
+    }
+
+    // (d) the same pipeline at the whole-layer volume, kept for the record.
+    {
+        constexpr int kParts = 8;
+        constexpr int kSlabs = 3;
+        const std::size_t part = batch / kParts;
+        std::array<void*, kSlabs> slabs{};
+        std::array<cudaEvent_t, kSlabs> done{};
+        bool ok = true;
+        for (int s = 0; s < kSlabs && ok; ++s) {
+            ok = cudaHostAlloc(&slabs[s], part, cudaHostAllocDefault) == cudaSuccess &&
+                 cudaEventCreateWithFlags(&done[s], cudaEventDisableTiming) == cudaSuccess;
+        }
+        if (ok) {
+            const auto begin = std::chrono::steady_clock::now();
+            for (int k = 0; k < kParts; ++k) {
+                if (k >= kSlabs) { (void)cudaEventSynchronize(done[k % kSlabs]); }
+                // The engine's CopyPool stages with several threads (measured 29 GB/s); one thread
+                // tops out at 19. Both forms are measured because the pair decides the wall clock.
+                const std::size_t lane = part / 8;
+                std::array<std::thread, 8> workers;
+                for (int w = 0; w < 8; ++w) {
+                    const std::size_t at = std::size_t(k) * part + std::size_t(w) * lane;
+                    const std::size_t n  = (w == 7) ? part - 7 * lane : lane;
+                    workers[w] = std::thread([&, at, n] {
+                        std::memcpy(static_cast<std::byte*>(slabs[k % kSlabs]) +
+                                        (at - std::size_t(k) * part),
+                                    static_cast<const std::byte*>(host_pageable) + at, n);
+                    });
+                }
+                for (auto& w : workers) { w.join(); }
+                (void)cudaMemcpyAsync(static_cast<std::byte*>(device_buf) + std::size_t(k) * part,
+                                      slabs[k % kSlabs], part, cudaMemcpyHostToDevice, stream);
+                (void)cudaEventRecord(done[k % kSlabs], stream);
+            }
+            (void)cudaStreamSynchronize(stream);
+            const double ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - begin)
+                                  .count();
+            std::fprintf(stderr,
+                         "[ring-probe] pipelined (%d parts, %d slabs): %.1f MiB in %.2f ms = %.1f "
+                         "GB/s -> %.1f ms a layer\n",
+                         kParts, kSlabs, double(batch) / 1048576.0, ms,
+                         double(batch) / (ms * 1.0e6), ms);
+            std::fflush(stderr);
+        } else {
+            std::fprintf(stderr, "[ring-probe] pipelined test skipped (allocation failed)\n");
+        }
+        for (int s = 0; s < kSlabs; ++s) {
+            if (slabs[s] != nullptr) { cudaFreeHost(slabs[s]); }
+            if (done[s] != nullptr) { cudaEventDestroy(done[s]); }
+        }
+    }
+    std::free(host_pageable);
+    cudaFreeHost(host_staged);
+    cudaFree(device_buf);
+    cudaStreamDestroy(stream);
+}
+
+// Ledger 294 (NINFER_EXPERT_PIN=1): the foundation for a resident, pinned-prefix arena, measured and
+// then released. Observation only - nothing below changes what the layer path does.
+//
+// Strata's shape (src/core/pinned.cu): the whole set is committed as ordinary system RAM
+// (VirtualAlloc MEM_RESERVE|MEM_COMMIT), then cudaHostRegister(Portable|Mapped) is attempted on the
+// WHOLE block first and, when that is refused, on the layer boundaries one slice at a time - only
+// what neither form takes stays pageable. The point of the measurement here is how far that prefix
+// gets on this box and what the DMA leg gains when it does.
+static void expert_pin_probe(std::span<const ExpertFileBank> files, const ExpertBlobReader* reader) {
+    const char* env = std::getenv("NINFER_EXPERT_PIN");
+    if (env == nullptr || *env == '\0') { return; }
+    std::fprintf(stderr, "[expert-pin] probing (NINFER_EXPERT_PIN)\n");
+    std::fflush(stderr);
+    if (reader == nullptr) {
+        std::fprintf(stderr, "[expert-pin] no artifact reader on this path; nothing assembled\n");
+        std::fflush(stderr);
+        return;
+    }
+    // One run a (layer, bank), exactly as measured: expert images are contiguous and their file
+    // stride is what the first chunk's own bytes say.
+    struct Run {
+        std::uint32_t file_index = 0;
+        std::uint64_t file_offset = 0;
+        std::uint64_t bytes = 0;      // whole run (tight, artifact stride)
+        std::uint64_t stride = 0;     // bytes per expert in the artifact
+        std::uint32_t experts = 0;
+        std::uint64_t arena_offset = 0;
+        bool contiguous = true;
+    };
+    std::vector<Run> runs;
+    std::uint64_t total = 0, experts_total = 0;
+    for (const auto& bank : files) {
+        if (bank.experts.empty()) { continue; }
+        Run run;
+        run.experts = static_cast<std::uint32_t>(bank.experts.size());
+        std::uint32_t prev_object = ~std::uint32_t{0};
+        std::uint64_t prev_end = 0;
+        for (const auto& entry : bank.experts) {
+            for (const auto& chunk : entry.chunks) {
+                if (run.bytes == 0) {
+                    run.file_index  = chunk.file_index;
+                    run.file_offset = chunk.file_offset;
+                } else if (chunk.file_index != prev_object || chunk.file_offset != prev_end) {
+                    run.contiguous = false;
+                }
+                prev_object = chunk.file_index;
+                prev_end    = chunk.file_offset + chunk.bytes;
+                run.bytes += chunk.bytes;
+            }
+        }
+        if (!run.contiguous || run.bytes == 0) { continue; }
+        run.stride = run.bytes / run.experts;
+        runs.push_back(run);
+        total += run.bytes;
+        experts_total += run.experts;
+    }
+    // Budget: a PREFIX, not the whole set (Strata's shape: about two thirds pinned, the rest served
+    // pageable through the staging ring). NINFER_EXPERT_ARENA_GIB overrides it; the ask is capped at
+    // half of physical memory so the probe can never drive the machine into the page file.
+    std::uint64_t avail = 0, phys = 0;
+#if defined(_WIN32)
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status) != 0) {
+        avail = status.ullAvailPhys;
+        phys  = status.ullTotalPhys;
+    }
+#endif
+    std::uint64_t want_gib = 27;
+    if (const char* gib = std::getenv("NINFER_EXPERT_ARENA_GIB")) {
+        const long parsed = std::strtol(gib, nullptr, 10);
+        if (parsed > 0) { want_gib = static_cast<std::uint64_t>(parsed); }
+    }
+    std::uint64_t budget = want_gib << 30;
+    const std::uint64_t half = phys / 2;
+    if (budget > half) { budget = half; }
+    const std::uint64_t headroom = 6ull << 30;
+    if (avail > headroom && budget > avail - headroom) { budget = avail - headroom; }
+    if (budget > total) { budget = total; }
+    std::fprintf(stderr,
+                 "[expert-pin] ask=%llu GiB (env NINFER_EXPERT_ARENA_GIB), phys=%llu MiB, "
+                 "avail=%llu MiB -> budget=%llu MiB of %llu MiB\n",
+                 static_cast<unsigned long long>(want_gib),
+                 static_cast<unsigned long long>(phys >> 20),
+                 static_cast<unsigned long long>(avail >> 20),
+                 static_cast<unsigned long long>(budget >> 20),
+                 static_cast<unsigned long long>(total >> 20));
+    std::fflush(stderr);
+    void* base = nullptr;
+    while (budget >= (1ull << 30)) {
+        base = VirtualAlloc(nullptr, static_cast<SIZE_T>(budget), MEM_RESERVE | MEM_COMMIT,
+                            PAGE_READWRITE);
+        if (base != nullptr) { break; }
+        std::fprintf(stderr, "[expert-pin] VirtualAlloc(%llu MiB) refused (%lu), halving\n",
+                     static_cast<unsigned long long>(budget >> 20), GetLastError());
+        std::fflush(stderr);
+        budget /= 2;
+    }
+    if (base == nullptr) {
+        std::fprintf(stderr, "[expert-pin] no arena: avail_phys=%llu MiB, last error=%lu\n",
+                     static_cast<unsigned long long>(avail >> 20), GetLastError());
+        std::fflush(stderr);
+        return;
+    }
+    std::fprintf(stderr,
+                 "[expert-pin] arena committed: %llu MiB (avail_phys=%llu MiB, set=%llu MiB)\n",
+                 static_cast<unsigned long long>(budget >> 20),
+                 static_cast<unsigned long long>(avail >> 20),
+                 static_cast<unsigned long long>(total >> 20));
+    std::fflush(stderr);
+    // Fill: one read_range a run, tight stride (the artifact's own), while it fits.
+    std::uint64_t cursor = 0, filled = 0, experts_filled = 0;
+    std::size_t filled_runs = 0;
+    for (auto& run : runs) {
+        if (cursor + run.bytes > budget) { break; }
+        run.arena_offset = cursor;
+        auto* dst = static_cast<std::byte*>(base) + cursor;
+        if (!reader->read_range(run.file_index, run.file_offset,
+                                std::span<std::byte>(dst, static_cast<std::size_t>(run.bytes)))) {
+            std::fprintf(stderr, "[expert-pin] read_range refused at run offset %llu\n",
+                         static_cast<unsigned long long>(run.file_offset));
+            std::fflush(stderr);
+            break;
+        }
+        cursor += run.bytes;
+        filled += run.bytes;
+        experts_filled += run.experts;
+        ++filled_runs;
+    }
+    std::fprintf(stderr,
+                 "[expert-pin] prefix assembled %llu MiB, %llu experts, %zu/%zu runs = %zu layers "
+                 "of %zu (the rest stays artifact+staging, pageable)\n",
+                 static_cast<unsigned long long>(filled >> 20),
+                 static_cast<unsigned long long>(experts_filled), filled_runs, runs.size(),
+                 filled_runs / 3, runs.size() / 3);
+    std::fflush(stderr);
+    // Pin: whole block, then per run (the layer-boundary slices), then pageable.
+    std::vector<std::uint64_t> pinned_off;
+    std::uint64_t pinned_bytes = 0;
+    bool whole = false;
+    {
+        const cudaError_t status =
+            cudaHostRegister(base, static_cast<std::size_t>(filled),
+                             cudaHostRegisterPortable | cudaHostRegisterMapped);
+        if (status == cudaSuccess) {
+            whole       = true;
+            pinned_bytes = filled;
+        } else {
+            std::fprintf(stderr, "[expert-pin] whole-block register refused: %s\n",
+                         cudaGetErrorString(status));
+            std::fflush(stderr);
+            (void)cudaGetLastError();
+            for (const auto& run : runs) {
+                if (run.arena_offset + run.bytes > filled) { break; }
+                const cudaError_t slice = cudaHostRegister(
+                    static_cast<std::byte*>(base) + run.arena_offset,
+                    static_cast<std::size_t>(run.bytes),
+                    cudaHostRegisterPortable | cudaHostRegisterMapped);
+                if (slice == cudaSuccess) {
+                    pinned_off.push_back(run.arena_offset);
+                    pinned_bytes += run.bytes;
+                } else {
+                    static int said = 0;
+                    if (said++ < 3) {
+                        std::fprintf(stderr, "[expert-pin] slice register refused at %llu MiB: %s\n",
+                                     static_cast<unsigned long long>(run.arena_offset >> 20),
+                                     cudaGetErrorString(slice));
+                        std::fflush(stderr);
+                    }
+                    (void)cudaGetLastError();
+                    break;  // the budget is exhausted; everything after it stays pageable
+                }
+            }
+        }
+    }
+    std::fprintf(stderr,
+                 "[expert-pin] arena=%.1fGiB experts=%llu pinned=%.2fGiB (%.1f%%) whole=%s "
+                 "slices=%zu pageable=%.2fGiB\n",
+                 double(filled) / 1073741824.0, static_cast<unsigned long long>(experts_filled),
+                 double(pinned_bytes) / 1073741824.0,
+                 filled == 0 ? 0.0 : 100.0 * double(pinned_bytes) / double(filled),
+                 whole ? "yes" : "no", pinned_off.size(),
+                 double(filled - pinned_bytes) / 1073741824.0);
+    std::fflush(stderr);
+    // DMA: three pinned runs and one pageable run, 512 rows x artifact stride, destination pitch the
+    // pool entry stride (the ring's own copy shape).
+    void* device = nullptr;
+    cudaStream_t stream = nullptr;
+    const std::size_t rows_bytes = runs.empty() ? 0 : runs.front().bytes;
+    const std::size_t entry = 474368;
+    void* entry_buf = nullptr;
+    if (filled != 0 && runs.size() > 1 && cudaMalloc(&entry_buf, entry * 512) == cudaSuccess &&
+        cudaStreamCreate(&stream) == cudaSuccess) {
+        (void)device;
+        const auto dma = [&](std::uint64_t at, std::size_t bytes, std::size_t stride,
+                             const char* what) {
+            const std::size_t pitch = stride > entry ? stride : entry;
+            const auto run = [&](bool one_d) {
+                const auto begin = std::chrono::steady_clock::now();
+                const cudaError_t status =
+                    one_d ? cudaMemcpyAsync(entry_buf, static_cast<const std::byte*>(base) + at,
+                                            stride * 512, cudaMemcpyHostToDevice, stream)
+                          : cudaMemcpy2DAsync(entry_buf, pitch,
+                                              static_cast<const std::byte*>(base) + at, stride,
+                                              stride, 512, cudaMemcpyHostToDevice, stream);
+                if (status == cudaSuccess) { (void)cudaStreamSynchronize(stream); }
+                const double ms = std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - begin)
+                                      .count();
+                if (status != cudaSuccess) {
+                    std::fprintf(stderr, "[expert-pin] %s (%s) failed: %s\n", what,
+                                 one_d ? "1d" : "2d", cudaGetErrorString(status));
+                    (void)cudaGetLastError();
+                    std::fflush(stderr);
+                    return 0.0;
+                }
+                return ms;
+            };
+            (void)run(false);  // warm-up: first touch of a freshly registered range is not the rate
+            const double ms2d = run(false);
+            const double ms1d = run(true);
+            const std::size_t moved = stride * 512;
+            std::fprintf(stderr,
+                         "[expert-pin] %s: %zu rows x %zu B (%.1f MiB) 2d %.2f ms = %.1f GB/s | "
+                         "1d %.2f ms = %.1f GB/s\n",
+                         what, std::size_t(512), stride, double(moved) / 1048576.0, ms2d,
+                         ms2d > 0 ? double(moved) / (ms2d * 1.0e6) : 0.0, ms1d,
+                         ms1d > 0 ? double(moved) / (ms1d * 1.0e6) : 0.0);
+            std::fflush(stderr);
+        };
+        int done = 0;
+        for (const auto& run : runs) {
+            if (done >= 3) { break; }
+            dma(run.arena_offset, run.bytes, run.stride, "dma from pinned run");
+            ++done;
+        }
+        // The same bytes again with the registration dropped: the pair is the number this probe
+        // exists for, so both halves are taken on the same block.
+        if (whole) {
+            (void)cudaHostUnregister(base);
+            whole = false;
+        } else {
+            for (const auto off : pinned_off) {
+                (void)cudaHostUnregister(static_cast<std::byte*>(base) + off);
+            }
+            pinned_off.clear();
+        }
+        (void)cudaGetLastError();
+        std::fprintf(stderr, "[expert-pin] registration dropped; repeating on the same bytes\n");
+        std::fflush(stderr);
+        done = 0;
+        for (const auto& run : runs) {
+            if (done >= 3) { break; }
+            dma(run.arena_offset, run.bytes, run.stride, "dma from pageable run");
+            ++done;
+        }
+        (void)rows_bytes;
+        if (stream != nullptr) { cudaStreamDestroy(stream); }
+        cudaFree(entry_buf);
+    } else {
+        std::fprintf(stderr, "[expert-pin] dma test skipped (no runs / allocation failed)\n");
+        std::fflush(stderr);
+    }
+    // Release: unregister what this probe registered, then the reservation itself.
+    if (whole) {
+        (void)cudaHostUnregister(base);
+    } else {
+        for (const auto off : pinned_off) {
+            (void)cudaHostUnregister(static_cast<std::byte*>(base) + off);
+        }
+    }
+    (void)cudaGetLastError();
+    VirtualFree(base, 0, MEM_RELEASE);
+    std::fprintf(stderr, "[expert-pin] released\n");
+    std::fflush(stderr);
+}
+
 ExpertCache::ExpertCache(std::span<const ExpertBankSpec> specs,
                          const ExpertCacheRequirements& requirements, const DeviceContext& device,
                          std::span<const ExpertBankPair> views,
                          std::span<const ExpertFileBank> files, const ExpertBlobReader* reader)
-    : impl_(std::make_unique<Impl>(specs, requirements, device, views, files, reader)) {}
+    : impl_(std::make_unique<Impl>(specs, requirements, device, views, files, reader)) {
+    ring_probe(files, requirements);
+    expert_pin_probe(files, reader);
+}
 
 ExpertCache::~ExpertCache() = default;
 

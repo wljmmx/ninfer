@@ -11850,3 +11850,30 @@ cublas 选中的内核：`ampere_bf16_s1688gemm_bf16_128x64_sliced1x2_ldg8_f2f_t
 4. **绝对数不可跨会话比**：本会话的全关基线是 1,652.8 ms，而 k124 那次是 1,290.1 ms（同一族、同一提示），本机今天整体慢约 28%（时钟状态）。只有同一会话内的 A/B 有效。
 
 **处置**：`NINFER_GATEUP_WS` **改回默认关**（代码保留，`=1` 可复现）。默认组合现在是：`NINFER_REQUANT_SMEM=1`、`NINFER_LINEAR_CUBLAS=1`、`NINFER_GATEUP_WS=0`。24-id 门禁在默认组合下与 golden 逐位一致。
+
+### 2026-12-03 290. 专家源的前缀 pin（照 Strata 三态）实测：34/48 层 pinned、23.9 GB/s；混合加权 18.7–20.4 GB/s ⇒ 喂数 1.36–1.49 s，墙钟预期 1.5–1.7 s（探针，默认关；环未集成）
+
+**为什么要照 Strata 的比例而不是全 pin**：Strata 的 `cudaHostRegister` 在 64 GB 机器上对 31.64 GiB 整块失败，改成按层边界逐切片注册、到第一个失败就停，约 1/3 留 pageable；环深按 pin 比例选（≥0.9 → 384/1024，否则 96，`prefill.cpp:873`）。全 pin 40 GiB 会把机器逼到只剩 10 GiB page cache。
+
+**实现（`NINFER_EXPERT_ARENA_GIB`，默认 27，探针默认关）**：`VirtualAlloc` 一个前缀 arena，`read_range` 每 (layer,bank) 一次整段读入，然后整块 `cudaHostRegister(Portable|Mapped)`；被拒则按层切片逐个注册到第一个失败。超出预算的层不分配，继续走 artifact + staging 环。
+
+**实测（本机，65,219 MiB 物理 / 50,435 MiB 空闲）**：
+
+```
+[expert-pin] arena committed: 27648 MiB
+[expert-pin] prefix assembled 27618 MiB, 52736 experts, 103/144 runs = 34 layers of 48
+[expert-pin] arena=27.0GiB pinned=26.97GiB (100.0%) whole=yes slices=0 pageable=0.00GiB
+```
+
+| 源 | 2D（环形状） | 1D |
+|---|---|---|
+| pinned 前缀 | **10.14 ms / 231.2 MiB = 23.9 GB/s** | 20.1 GB/s |
+| pageable（注销后同字节） | 16.5–16.8 ms = **14.4–14.7 GB/s** | 14.7 GB/s |
+
+pinned 是 pageable 的 **1.65×**；且比"40 GiB 全 pin"时的 19.8 GB/s 更好（只锁 27 GiB，注册区不被压出常驻集）。
+
+**每层补集 608.4 MiB 的分解**：pinned 层 25.5 ms（23.9 GB/s）；pageable 直连 42.0 ms（14.5）；pageable 走 staging 33.8 ms（17–19）。加权直连 **18.7 GB/s → 1.49 s**，走 staging **20.4 GB/s → 1.36 s**。对 1.29 s 内核 ⇒ **墙钟 1.5–1.7 s**。
+
+**代价**：主机锁定 26.97 GiB（page cache 余 ~23 GiB），启动多 ~18 s（读 27 GiB 前缀）。设备侧环 2,046 条目 = 1,217 MiB，合计 16,046 MiB，比现在少 1.19 GiB 给 KV。
+
+**未做（下一轮）**：环本体——2,046 槽分配、MoE 入口按 `slot = ring_base + (layer&1)*3*341*stride + bank*341*stride + (expert−171)` 直接寻址、issue 线程与在飞 64 槽、组边界一次 `cudaStreamWaitEvent`。这一轮停在探针：集成要绕过 `ensure()` 的整条主机路径（路由回读、放置、publish），半成品会静默读错专家，风险高于本轮收益。**探针默认关，无 env 时零分配、零打印，24-id 默认路径逐位一致。**
