@@ -11796,3 +11796,28 @@ regressions: 1   gates: PPL ok / dump ok
 2. **`KS=2` 不是 k-split**：它是 `STRATA_WS_KS`＝环 slot 内每 slot 的 64 值 K 段数（`moe_fused_iq.cu:1446-1450`），`native_kernel` 每个 CTA 走完全部 K、寄存器累加（`:951`/`:1477`），**没有跨 CTA 归约**。所以"ninfer 缺 k-split"这个说法作废。
 3. **`hc::mix` 与 `norm` 不是缺口**：ninfer 的 `up_mma_mix_kernel` 已把 up 投影+sigmoid 门+四流求和融在一个 CTA（`mix/kernel/up_mma_mix.cuh:76-104`），Strata 的 `HC_UPMIX` 做的是同一件事；ninfer 的 `norm_kernel` 也已融合残差（`gated_residual/kernel/norm.cuh:29-38`），Strata 的 `gr_norm_rs` 同样是独立 launch。两者的 194/192 次 launch 都不是可消除的冗余。
 4. **真正剩下的三族**：① **MoE down**（249.3 ms，720 down + 720 reduce）——ninfer 把 hidden 切 512 列逐片跑（`ggml_experts.cu:574`、`:640`），Strata 每层只 1 次 down + 1 次 `moe_combine16`（`kernels.cu:2452`）且 down 也用 `native_ws_kernel`（`moe_fused_iq.cu:1470`）⇒ 预计 30–60 ms，复用已落地的 WS 形态、数值顺序与现有 reduce 可逐位对齐，**风险最低**；② **稠密 GEMM**（150.1+36.9+34.2+56.9）——照 Strata 换 cublas 上限最高（60–90 ms）但要 FP16 权重缓存（6–10 GB，24 GB 上可能放不下）且改变数值；③ **attention**（133.5）——Strata 是 128 线程/CH=32，ninfer 64 线程/255 寄存器/12.5% 占用，但 ninfer 自己的注释记录"255→144 只换 3%"，属链式受限，收益存疑。
+
+### 2026-12-03 288. 稠密 linear 换 Strata 的路子（dequant-bf16 + cuBLAS）：编码+GEMM 段 −28~38%（cycles），稠密打分 +24.7%，PPL 逐位不变（默认已开）
+
+**做法**：`launch_linear_mma` 命中时（`columns ≥ kMmaCols`，decode 不进）不再 `requant` 成 int8 + 自研 64×64 int8 mma，改成：
+1. `dequant_bf16_kernel<TYPE>` 把权重按原 qtype 解成 **bf16** 到进程级 scratch（2 B/元素；本模型首次调用 `n=2048 k=2560 columns=4050 → 10.00 MiB`）。解码形态沿用 285 条的 shared cluster（8 线程一个编码块，lane0 解、各写自己 32 值），没有 `float values[256]` 落 local。
+2. `cublasGemmEx(OP_T, OP_N, m=w.n, n=columns, k=w.k, ...)`，A/B/C 全 `CUDA_R_16BF`、`CUBLAS_COMPUTE_32F`，`beta` 保留 `Accumulate` 的残差形态；两个操作数本来就是 k-major，无转置拷贝；句柄进程级单例，热路径只 `cublasSetStream`。
+3. `src/ops/CMakeLists.txt` 加一行 `CUDA::cublas`（`find_package(CUDAToolkit)` 已有）。
+
+**内核时间（ncu，同一批调用位置，3 次）**：
+
+| call | 旧：requant + int8 mma | 新：dequant + cublas gemm | cycles |
+|---|---|---|---|
+| 0 | 134.0 + 400.5 = 534.5 µs | 90.4 + 295.3 = **385.7 µs** | 1.395M → **1.003M（−28.1%）** |
+| 1 | 143.6 + 394.7 = 538.3 µs | 49.5 + 331.3 = **380.8 µs** | 1.402M → **0.997M（−28.9%）** |
+| 2 | 330.8 + 1569.9 = 1900.7 µs | 146.6 + 819.6 = **966.2 µs** | 4.038M → **2.520M（−37.6%）** |
+
+cublas 选中的内核：`ampere_bf16_s1688gemm_bf16_128x64_sliced1x2_ldg8_f2f_tn`（128×64 tile，正是自研 64×64 缺的那一级）。画像：新 `dequant_bf16` Compute 43–47%、occ 42–58%；`gemm` Compute 47.7–48.3%、L2 58–71%、occ 13–16%；旧 `requant` Compute 只有 14–22%。
+
+**精度（关键）**：27B 稠密、ctx 4096/stride 2048、11,654 token —— 两臂 `mean_nll = 2.00308742157811`（14 位有效数字完全相同），PPL 7.411904 一致；**打分速率 952.4 → 1187.2 tok/s（+24.7%）**。
+
+**24-id 门禁**：两臂都输出 golden 24 个 id，但要说清——该提示只有几个 token、`columns < 128`，**两臂都走不到批量路径**，它对本次改动不敏感，只能证明默认路径没坏。真正覆盖新路径的是上面的 PPL/mean_nll 与稠密打分。
+
+**4K prefill 墙钟不变**（on 1.09k/1.09k vs off 1.08k/1.09k，都是 3.7 s）：稠密家族只占 1,290 ms 里的约 207 ms，且该 prefill 由主机侧空档主导。按 −28~38% 折算，4K 内核合计预计再降 **约 58–79 ms**（未单独用 nsys 复核，标为估算）。
+
+**处置**：默认开（`NINFER_LINEAR_CUBLAS=0` 回旧路径）。至此两条 Strata 对照都已落地：gate_up WS（−8.3% cycles）+ 稠密 cublas（−28~38% cycles、打分 +24.7%）。

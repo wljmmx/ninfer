@@ -13,6 +13,7 @@
 #include "ops/linear/ggml/ggml_gemv.cuh"
 
 #include <cuda_bf16.h>
+#include <cublas_v2.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -290,6 +291,109 @@ void launch_requant(const std::uint8_t* weights, std::int8_t* q, float* scales, 
     requant_kernel<TYPE><<<grid, threads, 0, stream>>>(weights, q, scales, n, k, row_bytes,
                                                        type_bytes, block_values, blocks_per_row,
                                                        groups_per_row);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ledger 289, single-point validation: dequantise the weight to bf16 once and let cuBLAS run the
+// GEMM, which is what Strata does (prefill/gemm.cu: dequant_f16 -> Gemm::f16 -> cublasGemmEx with
+// FP16 operands and COMPUTE_32F). `NINFER_LINEAR_CUBLAS=1` swaps the (requant -> int8 mma) leg for
+// (dequant_bf16 -> cublasGemmEx); both are re-encoded per call, so the two arms read the weight the
+// same number of times.
+//
+// The dequant keeps `requant_kernel_smem`'s shape - eight threads own one encoded block, lane 0
+// decodes it into the cluster's shared slot, every lane converts its own 32 values - because the
+// per-thread `float values[256]` form spills to local memory (ledger 285). The only change is the
+// destination type: 32 bf16 = 64 B, flushed as four 16-byte stores (Strata's dequant_kernel measured
+// the element-at-a-time store form at 18% of the row's bandwidth).
+template <int TYPE>
+__global__ void dequant_bf16_kernel(const std::uint8_t* weights, __nv_bfloat16* wbf, int n, int k,
+                                    int row_bytes, int type_bytes, int block_values,
+                                    int blocks_per_row) {
+    __shared__ float sv[kRequantClusters][kMaxBlockElements];
+    const int cluster = threadIdx.x / kRequantCluster;
+    const int slot    = threadIdx.x % kRequantCluster;
+    const int gb      = blockIdx.x * kRequantClusters + cluster;
+    const int groups  = block_values / 32;
+    const bool valid  = gb < n * blocks_per_row;
+    const int row     = valid ? gb / blocks_per_row : 0;
+    const int blk     = valid ? gb - row * blocks_per_row : 0;
+    if (valid && slot == 0) {
+        decode_block<TYPE>(weights + std::size_t(row) * std::size_t(row_bytes) +
+                               std::size_t(blk) * std::size_t(type_bytes),
+                           sv[cluster]);
+    }
+    __syncthreads();
+    if (!valid || slot >= groups) { return; }
+    const float* src = sv[cluster] + 32 * slot;
+    __nv_bfloat16* dst = wbf + std::size_t(row) * std::size_t(k) +
+                         std::size_t(blk) * block_values + std::size_t(slot) * 32;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        __align__(16) __nv_bfloat16 hv[8];
+#pragma unroll
+        for (int t = 0; t < 8; ++t) { hv[t] = __float2bfloat16(src[8 * q + t]); }
+        *reinterpret_cast<uint4*>(dst + 8 * q) = *reinterpret_cast<const uint4*>(hv);
+    }
+}
+
+// The bf16 shadow of the weight: 2 bytes an element (the largest dense projection is 17.7 MiB of
+// int8 codes, so 35.4 MiB here). One buffer for the process, same contract as `mma_shadow`.
+__nv_bfloat16* bf16_shadow(std::size_t bytes, std::size_t* capacity) {
+    static void* buffer = nullptr;
+    static std::size_t cap = 0;
+    static std::mutex guard;
+    if (buffer != nullptr && bytes <= cap) {
+        *capacity = cap;
+        return reinterpret_cast<__nv_bfloat16*>(buffer);
+    }
+    std::lock_guard<std::mutex> lock(guard);
+    if (buffer != nullptr && bytes <= cap) {
+        *capacity = cap;
+        return reinterpret_cast<__nv_bfloat16*>(buffer);
+    }
+    if (buffer != nullptr) {
+        if (cudaFree(buffer) != cudaSuccess) {
+            buffer = nullptr;
+            cap    = 0;
+            *capacity = 0;
+            return nullptr;
+        }
+        buffer = nullptr;
+        cap    = 0;
+    }
+    if (cudaMalloc(&buffer, bytes) != cudaSuccess) {
+        buffer    = nullptr;
+        cap       = 0;
+        *capacity = 0;
+        return nullptr;
+    }
+    cap       = bytes;
+    *capacity = cap;
+    return reinterpret_cast<__nv_bfloat16*>(buffer);
+}
+
+// One handle for the process: creating it inside the launch would serialise every call.
+cublasHandle_t cublas_handle() {
+    static cublasHandle_t handle = nullptr;
+    static std::mutex guard;
+    if (handle != nullptr) { return handle; }
+    std::lock_guard<std::mutex> lock(guard);
+    if (handle == nullptr) {
+        cublasHandle_t made = nullptr;
+        if (cublasCreate(&made) == CUBLAS_STATUS_SUCCESS) { handle = made; }
+    }
+    return handle;
+}
+
+// Ledger 288: dequant-bf16 + cuBLAS replaces (requant -> int8 mma) for the batched dense path.
+// Default ON: the dense workload scores +24.7% with the PPL unchanged to six decimals (7.411904 on
+// both arms); =0 keeps the int8 leg for an A/B on one binary.
+bool linear_cublas_on() {
+    static const bool on = [] {
+        const char* env = std::getenv("NINFER_LINEAR_CUBLAS");
+        return env == nullptr || env[0] == '\0' || env[0] != '0';
+    }();
+    return on;
 }
 
 // C[64 rows][64 columns] per item, one warp = 16 rows. A column tile of 64 is what makes the weight
@@ -1010,6 +1114,60 @@ bool launch_linear_mma(const Tensor& x, const Weight& w, Tensor& out, cudaStream
     const int type = type_index(w.qtype);
     const std::uint8_t* weight = static_cast<const std::uint8_t*>(w.qdata);
     const int blocks = w.n * blocks_per_row;
+
+    // Ledger 289: the dequant-to-bf16 + cuBLAS leg, one point of validation (default off). The GEMM
+    // is column-major and both operands are already k-major in memory, so it needs no transpose pass:
+    // C(w.n x columns, ldc = w.n) = A(w.k x w.n, op T, lda = w.k) * B(w.k x columns, op N, ldb = w.k),
+    // which is exactly W[n][k] x x[columns][k] written out as y[column][n].
+    if (linear_cublas_on()) {
+        cublasHandle_t handle = cublas_handle();
+        if (handle == nullptr) { return false; }
+        std::size_t bf_cap  = 0;
+        const std::size_t bf_need = std::size_t(w.n) * std::size_t(w.k) * sizeof(__nv_bfloat16);
+        __nv_bfloat16* wbf = bf16_shadow(bf_need, &bf_cap);
+        if (wbf == nullptr || bf_cap < bf_need) { return false; }
+        static const bool bf_note = [&] {
+            std::fprintf(stderr, "[lin-cublas] n=%d k=%d columns=%d bf16 scratch=%.2f MiB\n", w.n,
+                         w.k, columns, double(bf_need) / 1048576.0);
+            std::fflush(stderr);
+            return true;
+        }();
+        (void)bf_note;
+        const int row_bytes = w.k / block_values * type_bytes;
+        const int dgrid     = (blocks + kRequantClusters - 1) / kRequantClusters;
+        kernel_census_note("ggml::dequant_bf16", 1, blocks);
+#define NINFER_DEQUANT_BF16(T)                                                                      \
+    case T:                                                                                         \
+        dequant_bf16_kernel<T><<<dgrid, kRequantSmemThreads, 0, stream>>>(                           \
+            weight, wbf, w.n, w.k, row_bytes, type_bytes, block_values, blocks_per_row);             \
+        break
+        switch (type) {
+        NINFER_DEQUANT_BF16(0);
+        NINFER_DEQUANT_BF16(1);
+        NINFER_DEQUANT_BF16(2);
+        NINFER_DEQUANT_BF16(3);
+        NINFER_DEQUANT_BF16(4);
+        NINFER_DEQUANT_BF16(5);
+        NINFER_DEQUANT_BF16(6);
+        NINFER_DEQUANT_BF16(7);
+        NINFER_DEQUANT_BF16(8);
+        NINFER_DEQUANT_BF16(9);
+        NINFER_DEQUANT_BF16(10);
+        default: return false;
+        }
+#undef NINFER_DEQUANT_BF16
+        CUDA_CHECK(cudaGetLastError());
+        if (cublasSetStream(handle, stream) != CUBLAS_STATUS_SUCCESS) { return false; }
+        const float alpha = 1.0f;
+        const float beta  = Accumulate ? 1.0f : 0.0f;
+        const cublasStatus_t gemm =
+            cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, w.n, columns, w.k, &alpha, wbf,
+                         CUDA_R_16BF, w.k, static_cast<const __nv_bfloat16*>(x.data), CUDA_R_16BF,
+                         w.k, &beta, static_cast<__nv_bfloat16*>(out.data), CUDA_R_16BF, w.n,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (gemm != CUBLAS_STATUS_SUCCESS) { return false; }
+        return true;
+    }
 
     // Ledger 259: which encodings the dense weights actually use, and how many bytes each carries.
     // Q4_K/Q5_K are the asymmetric ones (dequant is d*code - min), so they cannot feed an int8 mma
