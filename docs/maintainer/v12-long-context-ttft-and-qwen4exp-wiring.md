@@ -11685,3 +11685,47 @@ wait_blocks），剩下的 ~5 ms 在 pick——这意味着 920 ms 是"每层 30
 方案。先决条件已满足（池装得下、staging 29 GB/s）。
 
 **未测**：15.2 GB 的真实流时间（页命中/部分读盘）；异步提交后 GEMM 是否真能盖住。
+### 2026-12-03 284. 「首层全量 24,576」前提错误：实际 144 bank × 512 = 73,728 专家 / 45.8 GB 槽位，而池只有 24,704（33.5%）——全量预热不可行；4K 每层实际只缺 30 键（18.7 MB）
+
+**为什么第 283 条的 24,576 是错的**：`split_banks()` 形态下每层是 **3 个 run（gate/up/down）**，48 层 ⇒ **144 个 bank**，每 bank 512 专家 ⇒ **73,728** 个 (bank,expert)。同一次 4K 运行的池日志是三条同源证据：
+
+```
+[pool] per-bank layout over 144 bank(s), widest stride 1024.0 KiB: 24704 of 73728 experts resident
+[pool] SUM entry=40.0 GB slots=45.8 GB ratio=1.14
+[budget] experts: gpu=24704 (24704 MiB) host_cache=10124 slots ...
+```
+
+所以「首层把全部专家流进去」需要 **45.8 GB 槽位 / 40.0 GB 净载荷**，24 GB 卡上不可能。第 283 条把 bank 数当成 48（层数），少乘了 3 个 run。**预热路线到此关闭**，不再做异步提交工程。
+
+**4K 的真实流量比第 283 条估的小 10 倍**（同一次运行，`NINFER_SPLIT_TIMING=1`）：
+
+```
+[split] upload per-layer prepare=0.030ms wait=9.628ms rebase=0.001ms front=12.214ms
+        keys=30 uploaded=30 bytes=18708480 src_ram=1325.2MB src_ssd=0.0MB ondemand=0
+[split] gate/up/down per-layer route=0.000ms layout=14.438ms
+        (set 0.878 | fill 0.016 | publish 0.196 | targets 62.9) ... hotcap=10 distinct=10
+```
+
+整个 4K prefill 只流 **30 键/层 = 18.7 MB/层 ≈ 1.3 GB**（不是 15.2 GB），3 个 turn（每 run 10 键）。池的 33.5% 驻留已经把每层路由的 ~430 个专家里的绝大多数接住了。
+
+**空档的归属（nsys `k124.nsys-rep`，本机当前二进制）**：
+
+| 量 | 值 |
+| --- | --- |
+| 内核总时长 | 1,290.1 ms |
+| 内核跨度（首→末内核） | 2,210.8 ms |
+| 空隙总计 | 920.7 ms（41.6%） |
+| >1 ms 的空隙 | 62 个，合计 802.7 ms |
+| 最大空隙 | 28.0 / 25.0 / 22.4 / 22.0 / 21.5 … ms，**前一个内核全部是 `expand_placements_kernel`** |
+
+即每层 ~19 ms 的停顿发生在「路由已在设备上算完（`expand_placements_kernel`）→ 主机上传这 30 个专家 → GEMM」这条串行链上，和 PCIe 带宽（18.7 MB / 9.6 ms ≈ 1.9 GB/s）、池容量都无关。逐层拆：wait 9.6（3 个 turn）、ring publish/issue_hook 3.7、set 0.9、publish 0.2、fill barrier ~2.5。
+
+**反证：整层一次 prepare 会把承重结构拆掉**。`NINFER_HOST_FILL_FRONT=1`（关闭 per-run front gate，整层 `required_` 一次 prepare）：
+
+```
+keys=402 upload=250.7MB/layer src_ram=11739.5MB hotcap=134  prefill 927.6 tok/s
+```
+
+缺键从 30 涨到 **402**、流量从 18.7 MB 涨到 **250 MB**、`src_ram` 从 1.3 GB 涨到 11.7 GB，prefill 从 1.26k 掉到 **0.93k（−26%）**。所以现在 per-run 的 front gate + `issue_hook` 不是冗余，是它把缺键压在 30——任何"批量化"改动必须保住这一点。
+
+**下一步**：打 `fetch`（路由 id 的 D2H 回读）与 `ring_publish` 的逐层耗时；当前 9.6 ms wait 是 3 个 turn 的固定开销（10 键/turn），而 copy 本身只要 0.22 ms/turn，先分清"回读同步"与"turn 交接"各占多少，再决定动哪个。预热、池扩容、段级流水（第 282 条）都不在这条路上。
