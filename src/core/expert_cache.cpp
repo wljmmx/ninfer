@@ -3446,6 +3446,66 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                 bool feed_ok = true;
                 double pinned_ms = 0.0, pageable_ms = 0.0;
                 std::size_t pinned_layers = 0, pageable_layers = 0;
+                // Self-check: the ring is only two layers deep, so a sample is meaningful only while
+                // its half is live. It therefore runs per layer, right after that layer's copies have
+                // landed, and compares the ring against read_entry - the image the pool holds (the
+                // chunk table applied) - not against the artifact's packed bytes.
+                std::uint64_t seed = 0x9e3779b97f4a7c15ull;
+                const auto next = [&seed] {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    return seed;
+                };
+                int good = 0, bad = 0;
+                std::vector<std::byte> reference, fetched;
+                const auto check_layer = [&](std::size_t layer) {
+                    for (int sample = 0; sample < 4; ++sample) {
+                        const int bank = int(next() % 3);
+                        const int expert = kResident + int(next() % kCompl);
+                        const auto& en =
+                            files[layer * 3 + std::size_t(bank)].experts[std::size_t(expert)];
+                        if (reader == nullptr || en.image_bytes == 0 || en.chunks.empty()) { continue; }
+                        reference.assign(std::size_t(en.image_bytes), std::byte{0});
+                        reader->read_entry_cached(en, {reference.data(), reference.size()});
+                        const std::uint64_t prefix =
+                            bank == 0 ? 0 : (bank == 1 ? entry_of[0] : entry_of[0] + entry_of[1]);
+                        const std::uint64_t at = (layer & 1) * per_layer +
+                                                 std::uint64_t(kCompl) * prefix +
+                                                 std::uint64_t(expert - kResident) * entry_of[bank];
+                        fetched.assign(std::size_t(entry_of[bank]), std::byte{0});
+                        (void)cudaMemcpy(fetched.data(), static_cast<const std::byte*>(ring) + at,
+                                         fetched.size(), cudaMemcpyDeviceToHost);
+                        bool same = true;
+                        std::uint64_t bad_off = 0;
+                        for (const auto& chunk : en.chunks) {
+                            if (chunk.bytes == 0) { continue; }
+                            if (chunk.image_offset + chunk.bytes > fetched.size() ||
+                                chunk.image_offset + chunk.bytes > reference.size()) {
+                                same = false;
+                                break;
+                            }
+                            if (std::memcmp(fetched.data() + chunk.image_offset,
+                                            reference.data() + chunk.image_offset,
+                                            std::size_t(chunk.bytes)) != 0) {
+                                same  = false;
+                                bad_off = chunk.image_offset;
+                                break;
+                            }
+                        }
+                        if (same) {
+                            ++good;
+                        } else if (bad++ == 0) {
+                            std::fprintf(stderr,
+                                         "[ring2] self-check MISMATCH layer=%zu bank=%d expert=%d "
+                                         "image_off=%llu image_bytes=%llu\n",
+                                         layer, bank, expert,
+                                         static_cast<unsigned long long>(bad_off),
+                                         static_cast<unsigned long long>(en.image_bytes));
+                            std::fflush(stderr);
+                        }
+                    }
+                };
                 for (std::size_t layer = 0; layer < layers && feed_ok; ++layer) {
                     const bool is_pinned = layer < pinned_runs / 3;
                     const auto begin = std::chrono::steady_clock::now();
@@ -3456,30 +3516,31 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                             bank == 0 ? 0 : (bank == 1 ? entry_of[0] : entry_of[0] + entry_of[1]);
                         auto* dst = static_cast<std::byte*>(ring) + (layer & 1) * per_layer +
                                     std::uint64_t(kCompl) * prefix;
-                        const std::byte* src = is_pinned
-                            ? static_cast<const std::byte*>(base) + run.arena_offset +
-                                  std::uint64_t(kResident) * run.stride
-                            : nullptr;
+                        // The copy is driven by the entry's OWN chunk table: it is the packed ->
+                        // pooled-image map the reader applies (read_entry), so the source offset and
+                        // the destination offset inside the entry are both named by the entry, not
+                        // guessed from the padded plane sizes. The previous shape assumed the
+                        // artifact packed the planes at running sums of the PADDED plane lengths,
+                        // which is only true when no plane carries a leading pad.
+                        const auto& chunks = files[layer * 3 + std::size_t(bank)].experts[kResident].chunks;
+                        const std::byte* block = static_cast<const std::byte*>(base) +
+                                                 run.arena_offset +
+                                                 std::uint64_t(kResident) * run.stride;
                         if (is_pinned) {
-                            // One 2-D copy a PLANE, not of the whole block: the pool's entry image
-                            // pads codes/high/scales to 256 B each inside the entry while the
-                            // artifact packs them, so a whole-block copy reproduces the artifact
-                            // layout, not the pool's - the defect the self-check found. The chunk
-                            // table names both sides: `file_offset` is the source, `image_offset`
-                            // is where that plane sits inside the entry.
-                            for (const auto& chunk :
-                                 files[layer * 3 + std::size_t(bank)].experts[kResident].chunks) {
-                                // chunk.file_offset is an ABSOLUTE artifact offset; the arena holds
-                                // the run from run.file_offset, so the in-arena position is the difference.
-                                const std::byte* psrc = static_cast<const std::byte*>(base) +
-                                                        run.arena_offset +
-                                                        (chunk.file_offset - run.file_offset);
+                            for (const auto& chunk : chunks) {
+                                // chunk.file_offset is absolute; the arena holds the run from
+                                // run.file_offset, so the in-arena position is the difference, and
+                                // the block starts at expert kResident - the row term the first
+                                // version of this loop dropped, which shifted every pinned layer by
+                                // 171 experts.
+                                const std::uint64_t src_off = chunk.file_offset - run.file_offset -
+                                                              std::uint64_t(kResident) * run.stride;
                                 const cudaError_t st = cudaMemcpy2DAsync(
-                                    dst + chunk.image_offset, entry, psrc, run.stride, chunk.bytes,
-                                    kCompl, cudaMemcpyHostToDevice, copy);
+                                    dst + chunk.image_offset, entry, block + src_off, run.stride,
+                                    chunk.bytes, kCompl, cudaMemcpyHostToDevice, copy);
                                 if (st != cudaSuccess) {
                                     std::fprintf(stderr,
-                                                 "[ring2] COPY FAILED layer=%zu bank=%d plane_off=%llu "
+                                                 "[ring2] COPY FAILED layer=%zu bank=%d image_off=%llu "
                                                  "bytes=%llu src_stride=%llu dst_pitch=%llu: %s\n",
                                                  layer, bank,
                                                  static_cast<unsigned long long>(chunk.image_offset),
@@ -3494,44 +3555,58 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                                 }
                             }
                         } else {
-                            // Three levels: pageable artifact -> pinned slab (memcpy) -> ring.
+                            // Three levels: pageable artifact -> pinned slab -> ring. The slab is
+                            // laid out exactly like the ring (one entry image a stride), and its
+                            // bytes are produced by read_entry / fill_entries_deep - i.e. the same
+                            // image the pool would hold - instead of a raw range read of the packed
+                            // file bytes. The raw read was one synchronous read a 64-expert block and
+                            // measured 3.1 GB/s; the reader's deep queue is 4 lanes x depth 32.
                             for (int at = 0; at < kCompl; at += kChunk) {
                                 const int n = std::min(kChunk, kCompl - at);
-                                void* slab = slabs[(std::size_t(at) / kChunk) % kSlabs];
-                                // The artifact leg: read this block of experts once, then the same
-                                // per-plane 2-D copies the pinned tier takes, from the slab.
-                                const std::uint64_t block_off =
-                                    run.file_offset + std::uint64_t(kResident + at) * run.stride;
-                                if (!reader->read_range(
-                                        run.file_index, block_off,
-                                        std::span<std::byte>(static_cast<std::byte*>(slab),
-                                                             std::size_t(n) * run.stride))) {
+                                auto* slab = static_cast<std::byte*>(slabs[(std::size_t(at) / kChunk) % kSlabs]);
+                                std::vector<const ExpertFileEntry*> entries(static_cast<std::size_t>(n));
+                                std::vector<std::byte*> destinations(static_cast<std::size_t>(n));
+                                for (int j = 0; j < n; ++j) {
+                                    entries[std::size_t(j)] =
+                                        &files[layer * 3 + std::size_t(bank)]
+                                             .experts[std::size_t(kResident + at + j)];
+                                    destinations[std::size_t(j)] =
+                                        slab + std::size_t(j) * std::size_t(entry);
+                                }
+                                std::size_t filled_deep = 0;
+                                if (reader != nullptr) {
+                                    filled_deep = reader->fill_entries_deep(
+                                        entries.data(), destinations.data(), entries.size(), 0, 32);
+                                }
+                                for (std::size_t j = filled_deep; j < entries.size(); ++j) {
+                                    if (reader == nullptr) { break; }
+                                    reader->read_entry(*entries[j],
+                                                       {destinations[j], std::size_t(entry)});
+                                }
+                                if (reader == nullptr) {
                                     std::fprintf(stderr,
-                                                 "[ring2] READ FAILED layer=%zu bank=%d at=%d\n",
+                                                 "[ring2] READ FAILED layer=%zu bank=%d at=%d "
+                                                 "(no reader)\n",
                                                  layer, bank, at);
                                     std::fflush(stderr);
                                     feed_ok = false;
                                     break;
                                 }
-                                for (const auto& chunk :
-                                     files[layer * 3 + std::size_t(bank)].experts[kResident].chunks) {
-                                    const std::uint64_t plane_off =
-                                        chunk.file_offset -
-                                        (run.file_offset + std::uint64_t(kResident) * run.stride);
+                                for (const auto& chunk : chunks) {
                                     const cudaError_t st2 = cudaMemcpy2DAsync(
                                         dst + std::uint64_t(at) * entry + chunk.image_offset, entry,
-                                        static_cast<const std::byte*>(slab) + plane_off,
-                                        run.stride, chunk.bytes, n, cudaMemcpyHostToDevice, copy);
+                                        slab + chunk.image_offset, entry, chunk.bytes, n,
+                                        cudaMemcpyHostToDevice, copy);
                                     if (st2 != cudaSuccess) {
                                         std::fprintf(stderr,
                                                      "[ring2] COPY FAILED layer=%zu bank=%d kind=pageable "
-                                                     "plane_off=%llu bytes=%llu src_stride=%llu "
+                                                     "image_off=%llu bytes=%llu src_stride=%llu "
                                                      "dst_pitch=%llu: %s\n",
                                                      layer, bank,
                                                      static_cast<unsigned long long>(
                                                          chunk.image_offset),
                                                      static_cast<unsigned long long>(chunk.bytes),
-                                                     static_cast<unsigned long long>(run.stride),
+                                                     static_cast<unsigned long long>(entry),
                                                      static_cast<unsigned long long>(entry),
                                                      cudaGetErrorString(st2));
                                         std::fflush(stderr);
@@ -3540,6 +3615,7 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                                         break;
                                     }
                                 }
+                                if (!feed_ok) { break; }
                             }
                         }
                     }
@@ -3562,6 +3638,9 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                                      bytes / (ms * 1.0e6));
                         std::fflush(stderr);
                     }
+                    // After the timing: the check reads the ring back and the artifact's page cache,
+                    // which is not part of the feed.
+                    if (feed_ok) { check_layer(layer); }
                 }
                 if (pinned_layers != 0) {
                     std::fprintf(stderr, "[ring2] pinned layers: %zu x %.2f ms = %.1f GB/s avg\n",
@@ -3580,74 +3659,40 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                              total_s, layers,
                              double(per_layer) * double(layers) / ((pinned_ms + pageable_ms) * 1.0e6));
                 std::fflush(stderr);
-                // Self-check: 200 random (layer, bank, expert) - the ring bytes against the pool's.
-                std::uint64_t seed = 0x9e3779b97f4a7c15ull;
-                const auto next = [&seed] {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 7;
-                    seed ^= seed << 17;
-                    return seed;
-                };
-                int good = 0, bad = 0;
-                std::vector<std::byte> probe(4096);
-                std::vector<std::byte> other(4096);
-                for (int sample = 0; sample < 200; ++sample) {
-                    const std::size_t layer = std::size_t(next() % (pinned_runs / 3));
-                    const int bank = int(next() % 3);
-                    const int expert = kResident + int(next() % kCompl);
-                    const auto& run = runs[layer * 3 + std::size_t(bank)];
-                    const auto& chunks = files[layer * 3 + std::size_t(bank)].experts[kResident].chunks;
-                    if (chunks.empty()) { continue; }
-                    // Compare inside ONE plane, at the same offset in both layouts: the artifact
-                    // packs the planes, the pool entry pads each of them to 256 B, so an offset is
-                    // only meaningful once it names its plane (the earlier rounds compared the two
-                    // offset spaces directly and reported the first divergence as a mismatch).
-                    const auto& chunk = chunks[next() % chunks.size()];
-                    if (chunk.bytes == 0) { continue; }
-                    const std::uint64_t off = next() % chunk.bytes;
-                    const std::uint64_t prefix =
-                        bank == 0 ? 0 : (bank == 1 ? entry_of[0] : entry_of[0] + entry_of[1]);
-                    const std::uint64_t at = (layer & 1) * per_layer +
-                                             std::uint64_t(kCompl) * prefix +
-                                             std::uint64_t(expert - kResident) * entry_of[bank] +
-                                             chunk.image_offset + off;
-                    std::byte got{0}, want{0};
-                    (void)cudaMemcpy(&got, static_cast<const std::byte*>(ring) + at, 1,
-                                     cudaMemcpyDeviceToHost);
-                    bool have_other = false;
-                    if (layer * 3 + std::size_t(bank) < pinned_runs) {
-                        want = *(static_cast<const std::byte*>(base) + run.arena_offset +
-                                 std::uint64_t(expert) * run.stride + chunk.file_offset -
-                                 run.file_offset - std::uint64_t(kResident) * run.stride + off);
-                        have_other = true;
-                    } else {
-                        std::byte raw{0};
-                        if (reader->read_range(
-                                run.file_index,
-                                run.file_offset + std::uint64_t(expert) * run.stride +
-                                    chunk.file_offset - run.file_offset -
-                                    std::uint64_t(kResident) * run.stride + off,
-                                std::span<std::byte>(&raw, 1))) {
-                            want       = raw;
-                            have_other = true;
+                // Diagnostic table (NINFER_RING2_DUMP=1): the artifact's planes for one expert against
+                // what the ring wrote and what the pool layout expects.
+                if (std::getenv("NINFER_RING2_DUMP") != nullptr) {
+                    const std::size_t dl = 7, db = 0;
+                    const auto& dv = files[dl * 3 + db];
+                    const auto& dr = runs[dl * 3 + db];
+                    std::fprintf(stderr,
+                                 "[ring2] dump layer=%zu bank=%zu experts=%zu run.file_offset=%llu "
+                                 "run.bytes=%llu run.stride=%llu pitch=%llu\n",
+                                 dl, db, dv.experts.size(),
+                                 static_cast<unsigned long long>(dr.file_offset),
+                                 static_cast<unsigned long long>(dr.bytes),
+                                 static_cast<unsigned long long>(dr.stride),
+                                 static_cast<unsigned long long>(entry_of[db]));
+                    for (const int e : {171, 306}) {
+                        const auto& en = dv.experts[std::size_t(e)];
+                        std::fprintf(stderr, "[ring2] dump expert=%d image_bytes=%llu chunks=%zu",
+                                     e, static_cast<unsigned long long>(en.image_bytes),
+                                     en.chunks.size());
+                        for (const auto& ch : en.chunks) {
+                            std::fprintf(stderr, " {file_off=%llu bytes=%llu img_off=%llu rel=%lld}",
+                                         static_cast<unsigned long long>(ch.file_offset),
+                                         static_cast<unsigned long long>(ch.bytes),
+                                         static_cast<unsigned long long>(ch.image_offset),
+                                         static_cast<long long>(
+                                             ch.file_offset - dr.file_offset -
+                                             std::uint64_t(e) * dr.stride));
                         }
+                        std::fprintf(stderr, "\n");
                     }
-                    if (!have_other) { continue; }
-                    if (got == want) {
-                        ++good;
-                    } else if (bad++ == 0) {
-                        std::fprintf(stderr,
-                                     "[ring2] self-check MISMATCH layer=%zu bank=%d expert=%d "
-                                     "plane_off=%llu off=%llu got=%02x want=%02x\n",
-                                     layer, bank, expert,
-                                     static_cast<unsigned long long>(chunk.image_offset),
-                                     static_cast<unsigned long long>(off),
-                                     unsigned(std::uint8_t(got)), unsigned(std::uint8_t(want)));
-                        std::fflush(stderr);
-                    }
+                    std::fflush(stderr);
                 }
-                std::fprintf(stderr, "[ring2] self-check %d/%d%s\n", good, good + bad,
-                             bad == 0 ? " PASS" : " FAIL");
+                std::fprintf(stderr, "[ring2] self-check %d/%d%s (per layer, while its half is live)\n",
+                             good, good + bad, bad == 0 ? " PASS" : " FAIL");
                 std::fflush(stderr);
                 for (auto* slab : slabs) { if (slab != nullptr) { cudaFreeHost(slab); } }
                 cudaStreamDestroy(copy);
