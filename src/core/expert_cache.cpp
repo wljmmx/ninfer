@@ -3453,11 +3453,20 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
     // ---------------------------------------------------------------------------------------------
     // NINFER_RING2: the complement ring, fed and self-checked. 1,023 entries a layer (341 a bank x 3
     // banks), two layers rolled, every entry the pool's own image stride (the widest of its kind).
-    // The whole expert set is resident in ordinary RAM (fill), the first 27 GiB of it is registered
-    // for direct DMA (pin), and both tiers copy from the arena with the entry's chunk table; the
-    // pageable tier just pays the driver's bounce copy. Nothing here touches the GEMM: the point of
-    // this block is that the bytes in the ring are the bytes the pool holds, proved per layer while
-    // that layer's half is still live, and what each tier costs.
+    //
+    // THIS IS THE ONE RING. The pool-side region API (configure_ring / set_prefetch_experts /
+    // export_prefetch_slots) is a second place to put the same bytes, and two rings in one 24 GiB card
+    // is one too many, so that region stays uncarved (tier_plan.h says so now) until the MoE entry
+    // takes its expert bytes from here. What is missing for that is not another ring: it is the
+    // source-selection bit in the expert view the GEMM is handed - resident experts from the pool,
+    // complement experts from this buffer - which is also why this buffer lives in the probe today:
+    // nothing downstream can name it yet.
+    //
+    // The whole expert set is resident in ordinary RAM (fill), the slot allocation is one
+    // cudaHostAlloc (large pages), and both tiers copy from the arena with the entry's chunk table.
+    // Nothing here touches the GEMM: the point of this block is that the bytes in the ring are the
+    // bytes the pool holds, proved per layer while that layer's half is still live, and what each tier
+    // costs.
     if (const char* ring_env = std::getenv("NINFER_RING2");
         ring_env != nullptr && *ring_env != '\0' && std::strcmp(ring_env, "0") != 0) {
         constexpr int kResident = 171;
