@@ -220,6 +220,77 @@ __global__ void requant_kernel(const std::uint8_t* weights, std::int8_t* q, floa
             amax > 0.0f ? amax / 127.0f : 0.0f;
     }
 }
+// Ledger 285: same arithmetic as requant_kernel, staged through SHARED instead of a per-thread
+// `float values[256]`. That array is 1 KiB a thread and cannot live in registers, so every call wrote
+// it to local memory and read it back once a 32-value group - measured as the whole cost of the leg
+// (requant_kernel: L2 72-88%, SM 2.5%, 56.9 ms a 4K prefill). Eight threads now own one encoded
+// block: lane 0 decodes it into the cluster's shared slot, all eight quantise their own group from
+// there. Total decode work is unchanged and the rounding is the same expression on the same values,
+// so the 24-id gate must stay bit-exact.
+constexpr int kRequantCluster     = 8;   // threads a block: one 32-value group each
+constexpr int kRequantClusters    = 32;  // blocks a CTA (8 clusters x 32 = 256 threads)
+constexpr int kRequantSmemThreads = kRequantCluster * kRequantClusters;
+
+template <int TYPE>
+__global__ void requant_kernel_smem(const std::uint8_t* weights, std::int8_t* q, float* scales,
+                                    int n, int k, int row_bytes, int type_bytes, int block_values,
+                                    int blocks_per_row, int groups_per_row) {
+    __shared__ float sv[kRequantClusters][kMaxBlockElements];
+    const int cluster = threadIdx.x / kRequantCluster;
+    const int slot    = threadIdx.x % kRequantCluster;
+    const int gb      = blockIdx.x * kRequantClusters + cluster;
+    const int groups  = block_values / 32;
+    const bool valid  = gb < n * blocks_per_row;
+    const int row     = valid ? gb / blocks_per_row : 0;
+    const int blk     = valid ? gb - row * blocks_per_row : 0;
+    if (valid && slot == 0) {
+        decode_block<TYPE>(weights + std::size_t(row) * std::size_t(row_bytes) +
+                               std::size_t(blk) * std::size_t(type_bytes),
+                           sv[cluster]);
+    }
+    __syncthreads();
+    if (!valid || slot >= groups) { return; }
+    const float* src = sv[cluster] + 32 * slot;
+    float amax       = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) { amax = fmaxf(amax, fabsf(src[j])); }
+    const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+    std::int8_t* dst = q + std::size_t(row) * std::size_t(k) +
+                       std::size_t(blk) * block_values + std::size_t(slot) * 32;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const int v = __float2int_rn(src[j] * inv);
+        dst[j]      = static_cast<std::int8_t>(max(-127, min(127, v)));
+    }
+    scales[std::size_t(row) * std::size_t(groups_per_row) + std::size_t(blk) * groups + slot] =
+        amax > 0.0f ? amax / 127.0f : 0.0f;
+}
+
+// Host side: pick the shared-staging form (NINFER_REQUANT_SMEM=1) or the historical per-thread one.
+template <int TYPE>
+void launch_requant(const std::uint8_t* weights, std::int8_t* q, float* scales, int n, int k,
+                    int row_bytes, int type_bytes, int block_values, int blocks_per_row,
+                    int groups_per_row, cudaStream_t stream) {
+    // Default ON (ledger 285): bit-exact on the byte gates, 33.6% off the kernel. =0 keeps the old
+    // per-thread form for an A/B on one binary.
+    static const bool smem = [] {
+        const char* v = std::getenv("NINFER_REQUANT_SMEM");
+        return v == nullptr || v[0] != '0';
+    }();
+    if (smem && block_values == kMaxBlockElements) {
+        const int blocks = n * blocks_per_row;
+        const int grid   = (blocks + kRequantClusters - 1) / kRequantClusters;
+        requant_kernel_smem<TYPE><<<grid, kRequantSmemThreads, 0, stream>>>(
+            weights, q, scales, n, k, row_bytes, type_bytes, block_values, blocks_per_row,
+            groups_per_row);
+        return;
+    }
+    const int threads = 128;
+    const int grid    = (n * blocks_per_row + threads - 1) / threads;
+    requant_kernel<TYPE><<<grid, threads, 0, stream>>>(weights, q, scales, n, k, row_bytes,
+                                                       type_bytes, block_values, blocks_per_row,
+                                                       groups_per_row);
+}
 
 // C[64 rows][64 columns] per item, one warp = 16 rows. A column tile of 64 is what makes the weight
 // tile worth staging: the same 32-byte decode feeds 64 columns instead of one.
@@ -1040,12 +1111,10 @@ bool launch_linear_mma(const Tensor& x, const Weight& w, Tensor& out, cudaStream
         }
 #undef NINFER_CODE
     }
-    const int requant_threads = 128;
-    const int requant_grid    = (blocks + requant_threads - 1) / requant_threads;
+
 #define NINFER_REQUANT(T)                                                                          \
-    requant_kernel<T><<<requant_grid, requant_threads, 0, stream>>>(                               \
-        weight, wq, ws, w.n, w.k, w.k / block_values * type_bytes, type_bytes, block_values,       \
-        blocks_per_row, groups_per_row)
+    launch_requant<T>(weight, wq, ws, w.n, w.k, w.k / block_values * type_bytes, type_bytes,        \
+                      block_values, blocks_per_row, groups_per_row, stream)
     switch (type) {
     case 0: NINFER_REQUANT(0); break;
     case 1: NINFER_REQUANT(1); break;

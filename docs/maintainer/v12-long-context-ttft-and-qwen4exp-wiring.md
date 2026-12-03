@@ -11729,3 +11729,32 @@ keys=402 upload=250.7MB/layer src_ram=11739.5MB hotcap=134  prefill 927.6 tok/s
 缺键从 30 涨到 **402**、流量从 18.7 MB 涨到 **250 MB**、`src_ram` 从 1.3 GB 涨到 11.7 GB，prefill 从 1.26k 掉到 **0.93k（−26%）**。所以现在 per-run 的 front gate + `issue_hook` 不是冗余，是它把缺键压在 30——任何"批量化"改动必须保住这一点。
 
 **下一步**：打 `fetch`（路由 id 的 D2H 回读）与 `ring_publish` 的逐层耗时；当前 9.6 ms wait 是 3 个 turn 的固定开销（10 键/turn），而 copy 本身只要 0.22 ms/turn，先分清"回读同步"与"turn 交接"各占多少，再决定动哪个。预热、池扩容、段级流水（第 282 条）都不在这条路上。
+
+### 2026-12-03 285. requant 的 1 KiB/线程局部数组是全部成本：改成 8 线程共享一个 block 的 shared 暂存，单次内核 −33.6%，逐位门禁通过（默认已开）
+
+**根因（源码 + ncu 对齐）**：`requant_kernel` 是「一个线程一个 256 值 block」，块内 `float values[256]` = 1 KiB/线程。寄存器放不下 ⇒ 落 local memory，然后按 32 值组再读回来。这与 ncu 的 `L2 72–88% / SM 2.5% / DRAM 13–23%` 完全一致：时间在 local 往返，不在解码也不在带宽。写侧还有 32 字节跨步（相邻线程相隔 k 字节）导致的写放大。
+
+**改法（`NINFER_REQUANT_SMEM`，默认开，`=0` 回旧路径）**：新增 `requant_kernel_smem<TYPE>`——8 个线程管一个 block，lane0 把 block 解到该 cluster 的 shared 槽（32 KB/CTA，32 cluster × 1 KiB），8 个线程各自对自己的 32 值组求 amax、`__float2int_rn` 取整、写 int8。解码次数、`fmax` 顺序、取整表达式与原 kernel 完全相同 ⇒ 必须逐位一致。`block_values != 256` 的格式自动落回旧路径。
+
+**内核时间（ncu Duration，同机同次三连测，锁定时钟两臂可比）**：
+
+| launch | 旧 | 新 |
+|---|---|---|
+| 1 | 164.96 µs | 116.22 µs |
+| 2 | 168.86 µs | 147.87 µs |
+| 3 | 507.10 µs | 293.98 µs |
+| 合计 | **840.9 µs** | **558.1 µs（−33.6%）** |
+
+按 k124 轨迹的 231 次 launch / 56.9 ms 折算，4K 的 requant 预计 **56.9 → ~37.8 ms（−19 ms）**。这是本项的真实上限：剩下的时间是「每个 block 仍只有一个线程在解码」，再往下要写 11 个格式的 32 值解码器（周级），收益 ~19 ms，不再投。
+
+**逐位门禁（默认开，无 env）**：
+
+```
+default PPL 7.359779  expect 7.359779   PASS
+selector-off dump e95cacb864d8b1ab  expect e95cacb864d8b1ab   PASS
+regressions: 1   gates: PPL ok / dump ok
+```
+
+那 1 条 regression 是 `n4-q3 fountain` 的答案题，**基线臂（`NINFER_REQUANT_SMEM=0`）同样 1 条**，不是本次引入。
+
+**顺带确认的两件事**：24-id 门禁（`g_smem`）与 golden 一致，但该路径 `columns=57 < kMmaCols`，**没走 requant**，不能算验证；4K 提示与 7.6 KB 真实中文文本各 8 个 greedy token，两臂 id 全同。
