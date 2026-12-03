@@ -3693,6 +3693,7 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                         }
                     }
                 };
+                const auto loop_begin = std::chrono::steady_clock::now();
                 for (std::size_t layer = 0; layer < layers && feed_ok; ++layer) {
                     const bool is_pinned = layer < pinned_runs / 3;
                     const auto begin = std::chrono::steady_clock::now();
@@ -3879,6 +3880,14 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                                  double(pageable_bytes_moved) / (pageable_ms * 1.0e6));
                 }
                 const double total_s = (pinned_ms + pageable_ms) / 1000.0;
+                const double wall_s = std::chrono::duration<double>(
+                                          std::chrono::steady_clock::now() - loop_begin)
+                                          .count();
+                std::fprintf(stderr,
+                             "[ring2] loop wall %.3f s vs sum of layers %.3f s -> inter-layer gap "
+                             "%.1f ms of %.1f ms per layer\n",
+                             wall_s, total_s, (wall_s - total_s) * 1000.0,
+                             layers == 0 ? 0.0 : (wall_s - total_s) * 1000.0 / double(layers));
                 std::fprintf(stderr,
                              "[ring2] whole feed %.2f s for %zu layers, %.2f GiB moved (weighted %.1f "
                              "GB/s) vs %.2f s of kernels\n",
