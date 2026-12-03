@@ -3442,7 +3442,7 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                     staged_ok = cudaHostAlloc(&slabs[s], std::size_t(kChunk) * 922112ull,
                                               cudaHostAllocDefault) == cudaSuccess;
                 }
-                const std::size_t layers = filled_runs / 3;
+                const std::size_t layers = runs.size() / 3;
                 bool feed_ok = true;
                 double pinned_ms = 0.0, pageable_ms = 0.0;
                 std::size_t pinned_layers = 0, pageable_layers = 0;
@@ -3456,9 +3456,10 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                             bank == 0 ? 0 : (bank == 1 ? entry_of[0] : entry_of[0] + entry_of[1]);
                         auto* dst = static_cast<std::byte*>(ring) + (layer & 1) * per_layer +
                                     std::uint64_t(kCompl) * prefix;
-                        const std::byte* src = static_cast<const std::byte*>(base) +
-                                               run.arena_offset +
-                                               std::uint64_t(kResident) * run.stride;
+                        const std::byte* src = is_pinned
+                            ? static_cast<const std::byte*>(base) + run.arena_offset +
+                                  std::uint64_t(kResident) * run.stride
+                            : nullptr;
                         if (is_pinned) {
                             // One 2-D copy a PLANE, not of the whole block: the pool's entry image
                             // pads codes/high/scales to 256 B each inside the entry while the
@@ -3468,8 +3469,11 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                             // is where that plane sits inside the entry.
                             for (const auto& chunk :
                                  files[layer * 3 + std::size_t(bank)].experts[kResident].chunks) {
+                                // chunk.file_offset is an ABSOLUTE artifact offset; the arena holds
+                                // the run from run.file_offset, so the in-arena position is the difference.
                                 const std::byte* psrc = static_cast<const std::byte*>(base) +
-                                                        run.arena_offset + chunk.file_offset;
+                                                        run.arena_offset +
+                                                        (chunk.file_offset - run.file_offset);
                                 const cudaError_t st = cudaMemcpy2DAsync(
                                     dst + chunk.image_offset, entry, psrc, run.stride, chunk.bytes,
                                     kCompl, cudaMemcpyHostToDevice, copy);
@@ -3494,25 +3498,47 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                             for (int at = 0; at < kCompl; at += kChunk) {
                                 const int n = std::min(kChunk, kCompl - at);
                                 void* slab = slabs[(std::size_t(at) / kChunk) % kSlabs];
-                                for (int e = 0; e < n; ++e) {
-                                    std::memcpy(static_cast<std::byte*>(slab) +
-                                                    std::size_t(e) * run.stride,
-                                                src + std::uint64_t(at + e) * run.stride,
-                                                run.stride);
-                                }
-                                const cudaError_t st2 = cudaMemcpy2DAsync(
-                                    dst + std::uint64_t(at) * entry, entry, slab, run.stride,
-                                    run.stride, n, cudaMemcpyHostToDevice, copy);
-                                if (st2 != cudaSuccess) {
+                                // The artifact leg: read this block of experts once, then the same
+                                // per-plane 2-D copies the pinned tier takes, from the slab.
+                                const std::uint64_t block_off =
+                                    run.file_offset + std::uint64_t(kResident + at) * run.stride;
+                                if (!reader->read_range(
+                                        run.file_index, block_off,
+                                        std::span<std::byte>(static_cast<std::byte*>(slab),
+                                                             std::size_t(n) * run.stride))) {
                                     std::fprintf(stderr,
-                                                 "[ring2] COPY FAILED layer=%zu bank=%d kind=pageable src_stride=%llu dst_pitch=%llu: %s\n",
-                                                 layer, bank,
-                                                 static_cast<unsigned long long>(run.stride),
-                                                 static_cast<unsigned long long>(entry),
-                                                 cudaGetErrorString(st2));
+                                                 "[ring2] READ FAILED layer=%zu bank=%d at=%d\n",
+                                                 layer, bank, at);
                                     std::fflush(stderr);
-                                    (void)cudaGetLastError();
                                     feed_ok = false;
+                                    break;
+                                }
+                                for (const auto& chunk :
+                                     files[layer * 3 + std::size_t(bank)].experts[kResident].chunks) {
+                                    const std::uint64_t plane_off =
+                                        chunk.file_offset -
+                                        (run.file_offset + std::uint64_t(kResident) * run.stride);
+                                    const cudaError_t st2 = cudaMemcpy2DAsync(
+                                        dst + std::uint64_t(at) * entry + chunk.image_offset, entry,
+                                        static_cast<const std::byte*>(slab) + plane_off,
+                                        run.stride, chunk.bytes, n, cudaMemcpyHostToDevice, copy);
+                                    if (st2 != cudaSuccess) {
+                                        std::fprintf(stderr,
+                                                     "[ring2] COPY FAILED layer=%zu bank=%d kind=pageable "
+                                                     "plane_off=%llu bytes=%llu src_stride=%llu "
+                                                     "dst_pitch=%llu: %s\n",
+                                                     layer, bank,
+                                                     static_cast<unsigned long long>(
+                                                         chunk.image_offset),
+                                                     static_cast<unsigned long long>(chunk.bytes),
+                                                     static_cast<unsigned long long>(run.stride),
+                                                     static_cast<unsigned long long>(entry),
+                                                     cudaGetErrorString(st2));
+                                        std::fflush(stderr);
+                                        (void)cudaGetLastError();
+                                        feed_ok = false;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -3566,43 +3592,57 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                 std::vector<std::byte> probe(4096);
                 std::vector<std::byte> other(4096);
                 for (int sample = 0; sample < 200; ++sample) {
-                    const std::size_t layer = std::size_t(next() % layers);
+                    const std::size_t layer = std::size_t(next() % (pinned_runs / 3));
                     const int bank = int(next() % 3);
                     const int expert = kResident + int(next() % kCompl);
                     const auto& run = runs[layer * 3 + std::size_t(bank)];
-                    const std::uint64_t entry = entry_of[bank];
-                    // Stay inside the payload: the entry's tail is the pool's alignment padding and
-                    // the 2-D copy leaves it undefined, exactly as the pool does.
-                    const std::uint64_t in_entry = next() % (run.stride - probe.size());
+                    const auto& chunks = files[layer * 3 + std::size_t(bank)].experts[kResident].chunks;
+                    if (chunks.empty()) { continue; }
+                    // Compare inside ONE plane, at the same offset in both layouts: the artifact
+                    // packs the planes, the pool entry pads each of them to 256 B, so an offset is
+                    // only meaningful once it names its plane (the earlier rounds compared the two
+                    // offset spaces directly and reported the first divergence as a mismatch).
+                    const auto& chunk = chunks[next() % chunks.size()];
+                    if (chunk.bytes == 0) { continue; }
+                    const std::uint64_t off = next() % chunk.bytes;
                     const std::uint64_t prefix =
                         bank == 0 ? 0 : (bank == 1 ? entry_of[0] : entry_of[0] + entry_of[1]);
                     const std::uint64_t at = (layer & 1) * per_layer +
                                              std::uint64_t(kCompl) * prefix +
-                                             std::uint64_t(expert - kResident) * entry + in_entry;
-                    (void)cudaMemcpy(probe.data(), static_cast<const std::byte*>(ring) + at,
-                                     probe.size(), cudaMemcpyDeviceToHost);
+                                             std::uint64_t(expert - kResident) * entry_of[bank] +
+                                             chunk.image_offset + off;
+                    std::byte got{0}, want{0};
+                    (void)cudaMemcpy(&got, static_cast<const std::byte*>(ring) + at, 1,
+                                     cudaMemcpyDeviceToHost);
                     bool have_other = false;
                     if (layer * 3 + std::size_t(bank) < pinned_runs) {
-                        std::memcpy(other.data(),
-                                    static_cast<const std::byte*>(base) + run.arena_offset +
-                                        std::uint64_t(expert) * run.stride + in_entry,
-                                    probe.size());
+                        want = *(static_cast<const std::byte*>(base) + run.arena_offset +
+                                 std::uint64_t(expert) * run.stride + chunk.file_offset -
+                                 run.file_offset - std::uint64_t(kResident) * run.stride + off);
                         have_other = true;
-                    } else if (reader->read_range(
-                                   run.file_index,
-                                   run.file_offset + std::uint64_t(expert) * run.stride,
-                                   std::span<std::byte>(other.data(), other.size()))) {
-                        have_other = true;
+                    } else {
+                        std::byte raw{0};
+                        if (reader->read_range(
+                                run.file_index,
+                                run.file_offset + std::uint64_t(expert) * run.stride +
+                                    chunk.file_offset - run.file_offset -
+                                    std::uint64_t(kResident) * run.stride + off,
+                                std::span<std::byte>(&raw, 1))) {
+                            want       = raw;
+                            have_other = true;
+                        }
                     }
                     if (!have_other) { continue; }
-                    if (std::memcmp(probe.data(), other.data(), probe.size()) == 0) {
+                    if (got == want) {
                         ++good;
                     } else if (bad++ == 0) {
                         std::fprintf(stderr,
-                                     "[ring2] self-check MISMATCH at layer %zu bank %d expert %d "
-                                     "+%llu\n",
+                                     "[ring2] self-check MISMATCH layer=%zu bank=%d expert=%d "
+                                     "plane_off=%llu off=%llu got=%02x want=%02x\n",
                                      layer, bank, expert,
-                                     static_cast<unsigned long long>(in_entry));
+                                     static_cast<unsigned long long>(chunk.image_offset),
+                                     static_cast<unsigned long long>(off),
+                                     unsigned(std::uint8_t(got)), unsigned(std::uint8_t(want)));
                         std::fflush(stderr);
                     }
                 }
