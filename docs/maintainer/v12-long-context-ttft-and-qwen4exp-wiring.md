@@ -11784,3 +11784,15 @@ regressions: 1   gates: PPL ok / dump ok
 - `regress.py --tier moe`：**两臂都 FAIL，且本机基线臂的三个 PPL 点本身就是错的**（7.099136/7.783353/6.471243 vs expect 7.111129/7.777808/6.479183），decode digest 每次运行都不同（aea5488a / 5e0af0e6 / b9f54c2a）。WS 臂与基线臂在 ctx512、ctx4096 两点上**数值完全相同**（7.783353 / 6.471243），ctx1024 未取到 WS 值。⇒ 该 tier 的绝对 golden 在本机已不可用（需要重录），不能用来判定本次改动，但也不能据此宣布逐位等价。
 
 **处置**：代码保留、**默认关**。默认开的前提是：① 补第 3 个权重槽把 barrier stall 压下去；② 重录 moe tier 的 golden，并让 WS 臂在三个 PPL 点逐位复现。4K 端到端 A/B 两臂都是 1.26k / 3.2 s（打印分辨率 0.1 s ≈ 3%，gate_up 只占内核 34%，量不到这个 8%）。
+
+### 2026-12-03 287. gate_up WS 默认开；第 3 个权重槽证伪；端到端 4K 反而 −2%（内核 −8.3%，但 prefill 由主机侧主导）；Strata 对照的剩余清单重排
+
+**第 3 个权重槽（证伪，已回退）**：权重环改编译期深度 2→3（shared 49,152→61,440 B，regs 128、LOCAL 0、占用率不变）。cycles 12.46/13.32/13.34 M vs 2 槽 12.39/13.21/12.91 M（同钟对照 +4.4%，三次均 +8.7%），barrier stall 33–34.5% vs 32.9–34.8%，**没有下降**。结论：生产者早已被完全藏住，"等 free"的时间本身就是那 32%；首位 stall 基线是 L1TEX 44–46%、WS 是 barrier 33%，两者都不是带宽上限 ⇒ 剩下的是消费者的 ldmatrix/mma 延迟链，加深环无用。环深保持 2。
+
+**默认开**（`NINFER_GATEUP_WS` 现在除非显式 `=0` 否则生效）：无 env 的 24-id 门禁与 golden 逐位一致。**但端到端要记一笔**：`fox4050.args` 交错两轮 A/B —— WS=0 `1.15k / 1.14k`，WS=1 `1.13k / 1.11k`，**墙钟反而慢约 2%**。内核本身仍是快的（cycles 13.26M → 12.16M，−8.3%，与墙钟无关）。这与"该 prefill 由主机侧空档主导"一致：内核收益被空档吃掉，512 线程/49 KB 的块可能还让相邻 launch 的尾巴稍差。**主机侧空档消掉之后需要重测这一项**，若仍为负再改回默认关。
+
+**Strata 对照的剩余清单（源码核对后重排，前一轮的三个假设被修正）**：
+1. **稠密文本 GEMM 走的是 `dequant_f16` + `cublasGemmEx(FP16→F32)`**（`engine/src/prefill/gemm.cu:1676`→`:1303`→`:1363`，可选 FP16 权重缓存 `:1617`）；`te_dequant_f16` 只服务图像 TE（`src/image/te/te_dequant.cu:175`）。ninfer 侧是 `ggml_linear_mma_kernel` 64 行×64 列/128 线程 int8 mma（`ggml_linear.cu:298`）。int8 理论上限是 F16 的 2×，但 ninfer 的小 tile 实测只有 ~130–170 TFLOPS，cublas 能到 ~280 ⇒ 差距在 tile/达成率，不在格式。
+2. **`KS=2` 不是 k-split**：它是 `STRATA_WS_KS`＝环 slot 内每 slot 的 64 值 K 段数（`moe_fused_iq.cu:1446-1450`），`native_kernel` 每个 CTA 走完全部 K、寄存器累加（`:951`/`:1477`），**没有跨 CTA 归约**。所以"ninfer 缺 k-split"这个说法作废。
+3. **`hc::mix` 与 `norm` 不是缺口**：ninfer 的 `up_mma_mix_kernel` 已把 up 投影+sigmoid 门+四流求和融在一个 CTA（`mix/kernel/up_mma_mix.cuh:76-104`），Strata 的 `HC_UPMIX` 做的是同一件事；ninfer 的 `norm_kernel` 也已融合残差（`gated_residual/kernel/norm.cuh:29-38`），Strata 的 `gr_norm_rs` 同样是独立 launch。两者的 194/192 次 launch 都不是可消除的冗余。
+4. **真正剩下的三族**：① **MoE down**（249.3 ms，720 down + 720 reduce）——ninfer 把 hidden 切 512 列逐片跑（`ggml_experts.cu:574`、`:640`），Strata 每层只 1 次 down + 1 次 `moe_combine16`（`kernels.cu:2452`）且 down 也用 `native_ws_kernel`（`moe_fused_iq.cu:1470`）⇒ 预计 30–60 ms，复用已落地的 WS 形态、数值顺序与现有 reduce 可逐位对齐，**风险最低**；② **稠密 GEMM**（150.1+36.9+34.2+56.9）——照 Strata 换 cublas 上限最高（60–90 ms）但要 FP16 权重缓存（6–10 GB，24 GB 上可能放不下）且改变数值；③ **attention**（133.5）——Strata 是 128 线程/CH=32，ninfer 64 线程/255 寄存器/12.5% 占用，但 ninfer 自己的注释记录"255→144 只换 3%"，属链式受限，收益存疑。

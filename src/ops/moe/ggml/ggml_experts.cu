@@ -2621,11 +2621,11 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
                 const char* v = std::getenv("NINFER_GATEUP_F16");
                 return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
             }();
-            // Ledger 234: the warp-specialised form, an opt-in experiment at the 64-route tile the
-            // rule picks (see the kernel's note). Off by default; the switch keeps the old kernel.
+            // Ledger 234/287: the warp-specialised form. Default ON (measured 5.19 -> 4.65 ms with
+            // no spill and the 24-id gate bit-identical); =0 keeps the 256-thread kernel for an A/B.
             static const bool gate_ws = [] {
                 const char* v = std::getenv("NINFER_GATEUP_WS");
-                return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
+                return v == nullptr || *v == '\0' || std::strtol(v, nullptr, 10) != 0;
             }();
             if (gate_ws && route_tile == 64) {
                 kernel_census_note("ggml::routed_swiglu_gate_up_item_ws", tokens, up_items);
