@@ -3165,59 +3165,56 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
         if (want_layers < 0) { want_layers = 0; }
         if (want_layers > layers_total) { want_layers = layers_total; }
     }
-    std::uint64_t want_gib = 27;
+    // Two budgets, deliberately separate. The premise of the design is that the WHOLE expert set is
+    // in ordinary (non-locked) RAM - fill is a memory copy and the disk is touched only on a miss.
+    // What is capped is not the fill but the PIN: the prefix registered for direct DMA.
+    //
+    // This probe used to cap the FILL at the same 27 GiB, which left the last layers only on the
+    // artifact; every run then re-read them from disk at ~6 GB/s and the pageable leg looked like a
+    // disk floor. It is not one: with the set resident those layers feed out of RAM.
+    std::uint64_t pin_gib = 27;
     if (const char* gib = std::getenv("NINFER_EXPERT_ARENA_GIB")) {
         const long parsed = std::strtol(gib, nullptr, 10);
-        if (parsed > 0) { want_gib = static_cast<std::uint64_t>(parsed); }
+        if (parsed > 0) { pin_gib = static_cast<std::uint64_t>(parsed); }
     }
-    // The ceiling is the env's GiB (27 by default); K is what fits under it.
-    int build_layers = static_cast<int>(double(want_gib) * 1024.0 / layer_mib);
-    if (build_layers > want_layers) { build_layers = want_layers; }
-    if (build_layers > layers_total) { build_layers = layers_total; }
-    want_gib = static_cast<std::uint64_t>(std::ceil(double(build_layers) * layer_mib / 1024.0));
     std::fprintf(stderr,
-                 "[ring2] K=%d layers (%.1f GiB) : feed=%.3f s vs kernel=%.3f s | P_pin=%.1f ms "
+                 "[ring2] K=%d layers pinned (%.1f GiB) : feed=%.3f s vs kernel=%.3f s | P_pin=%.1f ms "
                  "P_page=%.1f ms (constants; the measured pair follows from the feed below)\n",
-                 build_layers, double(build_layers) * layer_mib / 1024.0,
-                 (build_layers * p_pin + (layers_total - build_layers) * p_page) / 1000.0,
+                 want_layers, double(want_layers) * layer_mib / 1024.0,
+                 (want_layers * p_pin + (layers_total - want_layers) * p_page) / 1000.0,
                  kernel_ms / 1000.0, p_pin, p_page);
     if (want_layers > 40) {
         std::fprintf(stderr,
-                     "[ring2] covering the kernel needs K=%d layers (%.1f GiB), more than the 34 "
-                     "measured before; clamped to %llu GiB -> K=%d, the rest stays pageable - widen "
-                     "NINFER_EXPERT_ARENA_GIB to take it\n",
+                     "[ring2] covering the kernel on the constants needs K=%d layers (%.1f GiB); the "
+                     "pin budget is %llu GiB - everything past it is still in RAM and feeds through "
+                     "the driver's bounce copy\n",
                      want_layers, double(want_layers) * layer_mib / 1024.0,
-                     static_cast<unsigned long long>(want_gib), build_layers);
+                     static_cast<unsigned long long>(pin_gib));
     }
     std::fflush(stderr);
-    if (const char* gib = std::getenv("NINFER_EXPERT_ARENA_GIB")) {
-        const long parsed = std::strtol(gib, nullptr, 10);
-        if (parsed > 0) { want_gib = static_cast<std::uint64_t>(parsed); }
-    }
-    std::uint64_t budget = want_gib << 30;
-    const std::uint64_t half = phys / 2;
-    if (budget > half) { budget = half; }
+    // Fill: the whole set (the design's resident tier). Pin: the env's GiB, never more than filled.
+    std::uint64_t fill_budget = total;
     const std::uint64_t headroom = 6ull << 30;
-    if (avail > headroom && budget > avail - headroom) { budget = avail - headroom; }
-    if (budget > total) { budget = total; }
+    if (avail > headroom && fill_budget > avail - headroom) { fill_budget = avail - headroom; }
+    const std::uint64_t pin_budget = pin_gib << 30;
     std::fprintf(stderr,
-                 "[expert-pin] ask=%llu GiB (env NINFER_EXPERT_ARENA_GIB), phys=%llu MiB, "
-                 "avail=%llu MiB -> budget=%llu MiB of %llu MiB\n",
-                 static_cast<unsigned long long>(want_gib),
+                 "[expert-pin] fill=%llu MiB of a %llu MiB set | pin=%llu GiB (env "
+                 "NINFER_EXPERT_ARENA_GIB), phys=%llu MiB, avail=%llu MiB\n",
+                 static_cast<unsigned long long>(fill_budget >> 20),
+                 static_cast<unsigned long long>(total >> 20),
+                 static_cast<unsigned long long>(pin_gib),
                  static_cast<unsigned long long>(phys >> 20),
-                 static_cast<unsigned long long>(avail >> 20),
-                 static_cast<unsigned long long>(budget >> 20),
-                 static_cast<unsigned long long>(total >> 20));
+                 static_cast<unsigned long long>(avail >> 20));
     std::fflush(stderr);
     void* base = nullptr;
-    while (budget >= (1ull << 30)) {
-        base = VirtualAlloc(nullptr, static_cast<SIZE_T>(budget), MEM_RESERVE | MEM_COMMIT,
+    while (fill_budget >= (1ull << 30)) {
+        base = VirtualAlloc(nullptr, static_cast<SIZE_T>(fill_budget), MEM_RESERVE | MEM_COMMIT,
                             PAGE_READWRITE);
         if (base != nullptr) { break; }
         std::fprintf(stderr, "[expert-pin] VirtualAlloc(%llu MiB) refused (%lu), halving\n",
-                     static_cast<unsigned long long>(budget >> 20), GetLastError());
+                     static_cast<unsigned long long>(fill_budget >> 20), GetLastError());
         std::fflush(stderr);
-        budget /= 2;
+        fill_budget /= 2;
     }
     if (base == nullptr) {
         std::fprintf(stderr, "[expert-pin] no arena: avail_phys=%llu MiB, last error=%lu\n",
@@ -3227,7 +3224,7 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
     }
     std::fprintf(stderr,
                  "[expert-pin] arena committed: %llu MiB (avail_phys=%llu MiB, set=%llu MiB)\n",
-                 static_cast<unsigned long long>(budget >> 20),
+                 static_cast<unsigned long long>(fill_budget >> 20),
                  static_cast<unsigned long long>(avail >> 20),
                  static_cast<unsigned long long>(total >> 20));
     std::fflush(stderr);
@@ -3238,7 +3235,7 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
     // order, so a partial layer would put a bank at the wrong place in the next layer's triple.
     for (std::size_t i = 0; i + 2 < runs.size(); i += 3) {
         const std::uint64_t layer_bytes = runs[i].bytes + runs[i + 1].bytes + runs[i + 2].bytes;
-        if (cursor + layer_bytes > budget) { break; }
+        if (cursor + layer_bytes > fill_budget) { break; }
         bool ok_layer = true;
         for (std::size_t j = i; j < i + 3; ++j) {
             auto& run        = runs[j];
@@ -3267,53 +3264,78 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                  static_cast<unsigned long long>(experts_filled), filled_runs, runs.size(),
                  filled_runs / 3, runs.size() / 3);
     std::fflush(stderr);
-    // Pin: whole block, then per run (the layer-boundary slices), then pageable.
+    // Pin: the largest WHOLE-LAYER prefix that fits the pin budget, in one cudaHostRegister. If the
+    // driver refuses the block, the per-run ladder takes over and stops at the same budget. What
+    // neither form takes is still in RAM (that is the fill above) - it simply pays the bounce copy
+    // on the host -> device leg, or stages through the pinned slab.
     std::vector<std::uint64_t> pinned_off;
     std::uint64_t pinned_bytes = 0;
+    std::uint64_t pin_target_bytes = 0;
+    std::size_t pinned_runs = 0;
     bool whole = false;
     {
-        const cudaError_t status =
-            cudaHostRegister(base, static_cast<std::size_t>(filled),
-                             cudaHostRegisterPortable | cudaHostRegisterMapped);
-        if (status == cudaSuccess) {
-            whole       = true;
-            pinned_bytes = filled;
-        } else {
-            std::fprintf(stderr, "[expert-pin] whole-block register refused: %s\n",
-                         cudaGetErrorString(status));
-            std::fflush(stderr);
-            (void)cudaGetLastError();
-            for (const auto& run : runs) {
-                if (run.arena_offset + run.bytes > filled) { break; }
-                const cudaError_t slice = cudaHostRegister(
-                    static_cast<std::byte*>(base) + run.arena_offset,
-                    static_cast<std::size_t>(run.bytes),
-                    cudaHostRegisterPortable | cudaHostRegisterMapped);
-                if (slice == cudaSuccess) {
-                    pinned_off.push_back(run.arena_offset);
-                    pinned_bytes += run.bytes;
-                } else {
-                    static int said = 0;
-                    if (said++ < 3) {
-                        std::fprintf(stderr, "[expert-pin] slice register refused at %llu MiB: %s\n",
-                                     static_cast<unsigned long long>(run.arena_offset >> 20),
-                                     cudaGetErrorString(slice));
-                        std::fflush(stderr);
+        std::uint64_t pin_target = std::min<std::uint64_t>(pin_budget, filled);
+        std::uint64_t acc = 0;
+        for (std::size_t i = 0; i + 2 < filled_runs; i += 3) {
+            const std::uint64_t layer_bytes = runs[i].bytes + runs[i + 1].bytes + runs[i + 2].bytes;
+            if (acc + layer_bytes > pin_target) { break; }
+            acc += layer_bytes;
+            pinned_runs += 3;
+        }
+        pin_target = acc;
+        pin_target_bytes = acc;
+        if (pin_target != 0) {
+            const cudaError_t status = cudaHostRegister(
+                base, static_cast<std::size_t>(pin_target),
+                cudaHostRegisterPortable | cudaHostRegisterMapped);
+            if (status == cudaSuccess) {
+                whole        = true;
+                pinned_bytes = pin_target;
+            } else {
+                std::fprintf(stderr, "[expert-pin] whole-block register of %llu MiB refused: %s\n",
+                             static_cast<unsigned long long>(pin_target >> 20),
+                             cudaGetErrorString(status));
+                std::fflush(stderr);
+                (void)cudaGetLastError();
+                pinned_runs = 0;
+                for (std::size_t i = 0; i < filled_runs; ++i) {
+                    const auto& run = runs[i];
+                    if (pinned_bytes + run.bytes > pin_target) { break; }
+                    const cudaError_t slice = cudaHostRegister(
+                        static_cast<std::byte*>(base) + run.arena_offset,
+                        static_cast<std::size_t>(run.bytes),
+                        cudaHostRegisterPortable | cudaHostRegisterMapped);
+                    if (slice == cudaSuccess) {
+                        pinned_off.push_back(run.arena_offset);
+                        pinned_bytes += run.bytes;
+                        ++pinned_runs;
+                    } else {
+                        static int said = 0;
+                        if (said++ < 3) {
+                            std::fprintf(stderr,
+                                         "[expert-pin] slice register refused at %llu MiB: %s\n",
+                                         static_cast<unsigned long long>(run.arena_offset >> 20),
+                                         cudaGetErrorString(slice));
+                            std::fflush(stderr);
+                        }
+                        (void)cudaGetLastError();
+                        break;  // the budget is exhausted; everything after it stays pageable
                     }
-                    (void)cudaGetLastError();
-                    break;  // the budget is exhausted; everything after it stays pageable
                 }
+                // A pinned prefix is only useful as whole layers: the ring indexes gate/up/down as
+                // one triple, so a partial layer cannot be addressed either way.
+                pinned_runs -= pinned_runs % 3;
             }
         }
     }
     std::fprintf(stderr,
                  "[expert-pin] arena=%.1fGiB experts=%llu pinned=%.2fGiB (%.1f%%) whole=%s "
-                 "slices=%zu pageable=%.2fGiB\n",
+                 "slices=%zu pageable=%.2fGiB layers_pinned=%zu\n",
                  double(filled) / 1073741824.0, static_cast<unsigned long long>(experts_filled),
                  double(pinned_bytes) / 1073741824.0,
                  filled == 0 ? 0.0 : 100.0 * double(pinned_bytes) / double(filled),
                  whole ? "yes" : "no", pinned_off.size(),
-                 double(filled - pinned_bytes) / 1073741824.0);
+                 double(filled - pinned_bytes) / 1073741824.0, pinned_runs / 3);
     std::fflush(stderr);
     // DMA: three pinned runs and one pageable run, 512 rows x artifact stride, destination pitch the
     // pool entry stride (the ring's own copy shape).
@@ -3396,24 +3418,29 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
     }
     // ---------------------------------------------------------------------------------------------
     // NINFER_RING2: the complement ring, fed and self-checked. 1,023 entries a layer (341 a bank x 3
-    // banks), two layers rolled, every entry the pool's own image stride (474,368 / 922,112). The
-    // first 34 layers come straight out of the pinned arena (one 2-D copy a bank); the rest are
-    // staged through a 16-deep pinned staging ring, which is the three-level form the brief asks for.
-    // Nothing here touches the GEMM: the point of this block is that the bytes in the ring are the
-    // bytes the pool holds, proved by sampling, and what each tier costs.
+    // banks), two layers rolled, every entry the pool's own image stride (the widest of its kind).
+    // The whole expert set is resident in ordinary RAM (fill), the first 27 GiB of it is registered
+    // for direct DMA (pin), and both tiers copy from the arena with the entry's chunk table; the
+    // pageable tier just pays the driver's bounce copy. Nothing here touches the GEMM: the point of
+    // this block is that the bytes in the ring are the bytes the pool holds, proved per layer while
+    // that layer's half is still live, and what each tier costs.
     if (const char* ring_env = std::getenv("NINFER_RING2");
         ring_env != nullptr && *ring_env != '\0' && std::strcmp(ring_env, "0") != 0) {
         constexpr int kResident = 171;
         constexpr int kCompl    = 512 - kResident;
         // The DMA probe above deliberately dropped the registration to measure the pageable side;
-        // the feed needs the prefix pinned again.
-        if (!whole && pinned_off.empty() &&
-            cudaHostRegister(base, static_cast<std::size_t>(filled),
-                             cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) {
-            whole = true;
-            pinned_bytes = filled;
+        // the feed needs the PINNED PREFIX back - not the whole arena, or the pageable leg would be
+        // measured as pinned.
+        if (!whole && pin_target_bytes != 0) {
+            if (cudaHostRegister(base, static_cast<std::size_t>(pin_target_bytes),
+                                 cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) {
+                whole        = true;
+                pinned_bytes = pin_target_bytes;
+                pinned_off.clear();
+            } else {
+                (void)cudaGetLastError();
+            }
         }
-        const std::size_t pinned_runs = whole ? filled_runs : pinned_off.size();
         if (filled_runs >= 3) {
             // Entry strides from the pool layout, one a bank kind (gate/up share theirs).
             std::uint64_t entry_of[3] = {0, 0, 0};
@@ -3434,13 +3461,46 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                              "non-blocking\n",
                              double(ring_bytes) / 1048576.0, 2 * kCompl * 3);
                 std::fflush(stderr);
-                // Staging ring for the pageable layers: 16 slabs of 64 experts (29 MiB each).
-                constexpr int kSlabs = 16, kChunk = 64;
-                std::vector<void*> slabs(kSlabs, nullptr);
-                bool staged_ok = true;
-                for (int s = 0; s < kSlabs && staged_ok; ++s) {
-                    staged_ok = cudaHostAlloc(&slabs[s], std::size_t(kChunk) * 922112ull,
-                                              cudaHostAllocDefault) == cudaSuccess;
+                // First touch is paid once, not by layer 0: the ring is 1.5 GiB of fresh device
+                // memory and its first write faults every page in. Measured separately so the feed
+                // below is the steady-state cost it claims to be.
+                {
+                    const auto touch_begin = std::chrono::steady_clock::now();
+                    (void)cudaMemset(ring, 0, static_cast<std::size_t>(ring_bytes));
+                    (void)cudaDeviceSynchronize();
+                    std::fprintf(stderr, "[ring2] ring first touch %.1f ms (one-time)\n",
+                                 std::chrono::duration<double, std::milli>(
+                                     std::chrono::steady_clock::now() - touch_begin)
+                                     .count());
+                    std::fflush(stderr);
+                }
+                constexpr int kChunk = 64;
+                // One-time cross-check: the arena bytes the feed copies are the image read_entry
+                // produces (i.e. exactly what the pool holds). The per-layer check below then only
+                // has to prove the ring received them.
+                if (reader != nullptr && !runs.empty() && runs[0].experts > kResident) {
+                    const auto& en = files[0].experts[std::size_t(kResident)];
+                    std::vector<std::byte> image(std::size_t(en.image_bytes));
+                    reader->read_entry_cached(en, {image.data(), image.size()});
+                    const auto& r0 = runs[0];
+                    const auto* a0 = static_cast<const std::byte*>(base) + r0.arena_offset;
+                    bool same = true;
+                    for (const auto& chunk : en.chunks) {
+                        if (chunk.bytes == 0) { continue; }
+                        if (chunk.image_offset + chunk.bytes > image.size()) { same = false; break; }
+                        // `chunk.file_offset - run.file_offset` is already the image's position
+                        // inside the run (it includes expert kResident's own rows).
+                        if (std::memcmp(image.data() + chunk.image_offset,
+                                        a0 + (chunk.file_offset - r0.file_offset),
+                                        std::size_t(chunk.bytes)) != 0) {
+                            same = false;
+                            break;
+                        }
+                    }
+                    std::fprintf(stderr,
+                                 "[ring2] arena image == read_entry at layer 0 expert %d: %s\n",
+                                 kResident, same ? "yes" : "NO");
+                    std::fflush(stderr);
                 }
                 const std::size_t layers = runs.size() / 3;
                 bool feed_ok = true;
@@ -3458,16 +3518,23 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                     return seed;
                 };
                 int good = 0, bad = 0;
-                std::vector<std::byte> reference, fetched;
+                std::vector<std::byte> fetched;
+                // The reference is the arena the copy reads, at the chunk table's own offsets - the
+                // same packed -> pooled-image map read_entry applies. One expert is cross-checked
+                // against read_entry once, so "the arena holds the pool image" is a printed fact and
+                // not an assumption.
                 const auto check_layer = [&](std::size_t layer) {
                     for (int sample = 0; sample < 4; ++sample) {
                         const int bank = int(next() % 3);
                         const int expert = kResident + int(next() % kCompl);
                         const auto& en =
                             files[layer * 3 + std::size_t(bank)].experts[std::size_t(expert)];
-                        if (reader == nullptr || en.image_bytes == 0 || en.chunks.empty()) { continue; }
-                        reference.assign(std::size_t(en.image_bytes), std::byte{0});
-                        reader->read_entry_cached(en, {reference.data(), reference.size()});
+                        if (en.image_bytes == 0 || en.chunks.empty()) { continue; }
+                        const auto& run = runs[layer * 3 + std::size_t(bank)];
+                        // The reference is the run itself; `chunk.file_offset - run.file_offset`
+                        // already names this expert's position inside it (the row term is in the
+                        // difference, so adding expert*stride here would count it twice).
+                        const auto* src = static_cast<const std::byte*>(base) + run.arena_offset;
                         const std::uint64_t prefix =
                             bank == 0 ? 0 : (bank == 1 ? entry_of[0] : entry_of[0] + entry_of[1]);
                         const std::uint64_t at = (layer & 1) * per_layer +
@@ -3477,32 +3544,79 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                         (void)cudaMemcpy(fetched.data(), static_cast<const std::byte*>(ring) + at,
                                          fetched.size(), cudaMemcpyDeviceToHost);
                         bool same = true;
-                        std::uint64_t bad_off = 0;
+                        std::uint64_t bad_off = 0, bad_delta = 0;
+                        std::uint64_t bad_chunk = 0;
                         for (const auto& chunk : en.chunks) {
                             if (chunk.bytes == 0) { continue; }
-                            if (chunk.image_offset + chunk.bytes > fetched.size() ||
-                                chunk.image_offset + chunk.bytes > reference.size()) {
+                            if (chunk.image_offset + chunk.bytes > fetched.size()) {
                                 same = false;
                                 break;
                             }
-                            if (std::memcmp(fetched.data() + chunk.image_offset,
-                                            reference.data() + chunk.image_offset,
+                            const auto* want = src + (chunk.file_offset - run.file_offset);
+                            if (std::memcmp(fetched.data() + chunk.image_offset, want,
                                             std::size_t(chunk.bytes)) != 0) {
-                                same  = false;
+                                same    = false;
                                 bad_off = chunk.image_offset;
+                                bad_chunk = chunk.bytes;
+                                for (std::uint64_t k = 0; k < chunk.bytes; ++k) {
+                                    if (fetched[std::size_t(chunk.image_offset + k)] !=
+                                        want[std::size_t(k)]) {
+                                        bad_delta = k;
+                                        break;
+                                    }
+                                }
                                 break;
                             }
                         }
                         if (same) {
                             ++good;
-                        } else if (bad++ == 0) {
+                        } else if (bad < 8) {
+                            ++bad;
                             std::fprintf(stderr,
                                          "[ring2] self-check MISMATCH layer=%zu bank=%d expert=%d "
-                                         "image_off=%llu image_bytes=%llu\n",
+                                         "image_off=%llu chunk_bytes=%llu delta=%llu "
+                                         "image_bytes=%llu chunks=%zu entry_pitch=%llu stride=%llu "
+                                         "block=%d got=",
                                          layer, bank, expert,
                                          static_cast<unsigned long long>(bad_off),
-                                         static_cast<unsigned long long>(en.image_bytes));
+                                         static_cast<unsigned long long>(bad_chunk),
+                                         static_cast<unsigned long long>(bad_delta),
+                                         static_cast<unsigned long long>(en.image_bytes),
+                                         en.chunks.size(),
+                                         static_cast<unsigned long long>(entry_of[bank]),
+                                         static_cast<unsigned long long>(run.stride),
+                                         (expert - kResident) / kChunk);
+                            for (int k = 0; k < 8 && std::uint64_t(k) < bad_chunk; ++k) {
+                                std::fprintf(stderr, "%02x", unsigned(std::uint8_t(fetched[std::size_t(bad_off) + k])));
+                            }
+                            std::fprintf(stderr, " want=");
+                            const auto* want_row = src + (en.chunks.front().file_offset - run.file_offset);
+                            for (int k = 0; k < 8 && std::uint64_t(k) < bad_chunk; ++k) {
+                                std::fprintf(stderr, "%02x", unsigned(std::uint8_t(want_row[k])));
+                            }
+                            // Third opinion: read_entry (the pool image). Tells apart "the arena is
+                            // stale at this row" from "the ring was written from somewhere else".
+                            if (reader != nullptr && bad == 1) {
+                                std::vector<std::byte> img(std::size_t(en.image_bytes));
+                                reader->read_entry_cached(en, {img.data(), img.size()});
+                                std::fprintf(stderr, " entry=");
+                                for (int k = 0; k < 8; ++k) {
+                                    std::fprintf(stderr, "%02x", unsigned(std::uint8_t(img[std::size_t(k)])));
+                                }
+                                std::fprintf(stderr, " arena_vs_entry=%s ring_vs_entry=%s",
+                                             std::memcmp(want_row, img.data(),
+                                                         std::size_t(std::min<std::uint64_t>(
+                                                             bad_chunk, en.image_bytes))) == 0
+                                                 ? "same" : "DIFF",
+                                             std::memcmp(fetched.data() + bad_off, img.data(),
+                                                         std::size_t(std::min<std::uint64_t>(
+                                                             bad_chunk, en.image_bytes))) == 0
+                                                 ? "same" : "DIFF");
+                            }
+                            std::fprintf(stderr, "\n");
                             std::fflush(stderr);
+                        } else {
+                            ++bad;
                         }
                     }
                 };
@@ -3555,67 +3669,40 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                                 }
                             }
                         } else {
-                            // Three levels: pageable artifact -> pinned slab -> ring. The slab is
-                            // laid out exactly like the ring (one entry image a stride), and its
-                            // bytes are produced by read_entry / fill_entries_deep - i.e. the same
-                            // image the pool would hold - instead of a raw range read of the packed
-                            // file bytes. The raw read was one synchronous read a 64-expert block and
-                            // measured 3.1 GB/s; the reader's deep queue is 4 lanes x depth 32.
-                            for (int at = 0; at < kCompl; at += kChunk) {
-                                const int n = std::min(kChunk, kCompl - at);
-                                auto* slab = static_cast<std::byte*>(slabs[(std::size_t(at) / kChunk) % kSlabs]);
-                                std::vector<const ExpertFileEntry*> entries(static_cast<std::size_t>(n));
-                                std::vector<std::byte*> destinations(static_cast<std::size_t>(n));
-                                for (int j = 0; j < n; ++j) {
-                                    entries[std::size_t(j)] =
-                                        &files[layer * 3 + std::size_t(bank)]
-                                             .experts[std::size_t(kResident + at + j)];
-                                    destinations[std::size_t(j)] =
-                                        slab + std::size_t(j) * std::size_t(entry);
-                                }
-                                std::size_t filled_deep = 0;
-                                if (reader != nullptr) {
-                                    filled_deep = reader->fill_entries_deep(
-                                        entries.data(), destinations.data(), entries.size(), 0, 32);
-                                }
-                                for (std::size_t j = filled_deep; j < entries.size(); ++j) {
-                                    if (reader == nullptr) { break; }
-                                    reader->read_entry(*entries[j],
-                                                       {destinations[j], std::size_t(entry)});
-                                }
-                                if (reader == nullptr) {
+                            // Same shape, same source: the ARENA. The whole set is resident (see the
+                            // fill budget), so this leg differs from the pinned one only in that the
+                            // driver bounces the source through its own staging instead of taking it
+                            // straight off locked pages. Reading the artifact here is what made these
+                            // layers look disk-bound - they are in RAM.
+                            //
+                            // It used to stage through a pinned slab to dodge the bounce copy. That is
+                            // what put the bytes in the ring for only part of the set: the slab was
+                            // refilled while the copy engine was still reading it, so every pageable
+                            // bank-1 sample came back as another block's data. Correctness first; the
+                            // slab is revisited once its reuse is event-guarded the way the engine's
+                            // staging ring guards it.
+                            for (const auto& chunk : chunks) {
+                                const std::uint64_t src_off = chunk.file_offset - run.file_offset -
+                                                              std::uint64_t(kResident) * run.stride;
+                                const cudaError_t st = cudaMemcpy2DAsync(
+                                    dst + chunk.image_offset, entry, block + src_off, run.stride,
+                                    chunk.bytes, kCompl, cudaMemcpyHostToDevice, copy);
+                                if (st != cudaSuccess) {
                                     std::fprintf(stderr,
-                                                 "[ring2] READ FAILED layer=%zu bank=%d at=%d "
-                                                 "(no reader)\n",
-                                                 layer, bank, at);
+                                                 "[ring2] COPY FAILED layer=%zu bank=%d kind=pageable "
+                                                 "image_off=%llu bytes=%llu src_stride=%llu "
+                                                 "dst_pitch=%llu: %s\n",
+                                                 layer, bank,
+                                                 static_cast<unsigned long long>(chunk.image_offset),
+                                                 static_cast<unsigned long long>(chunk.bytes),
+                                                 static_cast<unsigned long long>(run.stride),
+                                                 static_cast<unsigned long long>(entry),
+                                                 cudaGetErrorString(st));
                                     std::fflush(stderr);
+                                    (void)cudaGetLastError();
                                     feed_ok = false;
                                     break;
                                 }
-                                for (const auto& chunk : chunks) {
-                                    const cudaError_t st2 = cudaMemcpy2DAsync(
-                                        dst + std::uint64_t(at) * entry + chunk.image_offset, entry,
-                                        slab + chunk.image_offset, entry, chunk.bytes, n,
-                                        cudaMemcpyHostToDevice, copy);
-                                    if (st2 != cudaSuccess) {
-                                        std::fprintf(stderr,
-                                                     "[ring2] COPY FAILED layer=%zu bank=%d kind=pageable "
-                                                     "image_off=%llu bytes=%llu src_stride=%llu "
-                                                     "dst_pitch=%llu: %s\n",
-                                                     layer, bank,
-                                                     static_cast<unsigned long long>(
-                                                         chunk.image_offset),
-                                                     static_cast<unsigned long long>(chunk.bytes),
-                                                     static_cast<unsigned long long>(entry),
-                                                     static_cast<unsigned long long>(entry),
-                                                     cudaGetErrorString(st2));
-                                        std::fflush(stderr);
-                                        (void)cudaGetLastError();
-                                        feed_ok = false;
-                                        break;
-                                    }
-                                }
-                                if (!feed_ok) { break; }
                             }
                         }
                     }
@@ -3694,7 +3781,6 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                 std::fprintf(stderr, "[ring2] self-check %d/%d%s (per layer, while its half is live)\n",
                              good, good + bad, bad == 0 ? " PASS" : " FAIL");
                 std::fflush(stderr);
-                for (auto* slab : slabs) { if (slab != nullptr) { cudaFreeHost(slab); } }
                 cudaStreamDestroy(copy);
                 cudaFree(ring);
             } else {
