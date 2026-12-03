@@ -1606,6 +1606,305 @@ __device__ void gate_up_mma_item(const std::int8_t* x_codes, const float* x_scal
     }
 }
 
+// -------------------------------------------------------------------------------------------------
+// Ledger 234: the warp-specialised form of the same pass, `NINFER_GATEUP_WS=1`, default off.
+//
+// ncu on the int8 item kernel (4K prefill, qwen4exp IQ2_XS, the dominant instantiation) puts it at
+// 4.84-5.06 ms a launch, Compute(SM) 38%, L2 64%, DRAM 6.2% and 59.9% of cycles with no eligible
+// warp, while the staging - a synchronous weight decode and a four-deep activation copy - runs on
+// the very threads that then issue the mma. Strata's native_ws_kernel hides exactly that by giving
+// the decode warps of its own (moe_fused_iq.cu: STRATA_WS_PROD/SLOTS/KS), and their 4K prefill is
+// 1.09 s warm against this pass's 434.7 ms of 1290 ms. This is the same split at the same shared
+// footprint: the CTA doubles to 512 threads and divides at the warp boundary.
+//
+//   threads [0,256)    consumers: the original mma/route mapping, untouched. Eight n8 warps, one
+//                      i-block, the same accumulator layout, the same SiLU epilogue, so the
+//                      products are the same bytes the single-body kernel writes.
+//   threads [256,512)  producers: the original `stage` map (ltid = tid - 256 keeps every row, half
+//                      and chunk index identical), run one step ahead of the consumers.
+//
+// The handoff cannot be __syncthreads(): the halves meet at different points of a step, so a CTA
+// barrier at either one would serialise the pair that has to overlap. Four named barriers carry the
+// two directions, one pair per buffer slot:
+//   ready[slot] = 1 + slot   producer arrives after staging the slot; the consumer syncs on it
+//   free[slot]  = 3 + slot   the consumer arrives after its last read; the producer syncs on it
+// Each pair is one split-phase barrier over all 512 threads: `bar.arrive` does not block, so only
+// the consumer ever waits on `ready` and only the producer on `free`. Both sides arrive once per
+// step on ids 1/2 and 3/4 in strict alternation, so a slot's round can never be confused with the
+// next one (no ABA), and the item loop drains the two `free` barriers on exit: that both balances
+// the last arrivals - the producer is two steps behind at the end - and keeps the next item's
+// first store out of a slot the previous item's consumer was still reading.
+constexpr int kUpWsThreads = 2 * kUpMmaThreads0;  // 512 threads: eight consumer and eight producer warps
+constexpr int kUpWsReadyB0 = 1;                   // named barrier id of ready[slot 0]
+constexpr int kUpWsFreeB0  = 3;                   // named barrier id of free[slot 0]
+
+// bar.arrive/bar.sync with an explicit count of the whole CTA. `bar.arrive` is the non-blocking
+// half, so the two sides never share a stall point.
+__device__ __forceinline__ void up_ws_arrive(int id) noexcept {
+    asm volatile("bar.arrive %0, %1;" ::"r"(id), "r"(kUpWsThreads) : "memory");
+}
+__device__ __forceinline__ void up_ws_sync(int id) noexcept {
+    asm volatile("bar.sync %0, %1;" ::"r"(id), "r"(kUpWsThreads) : "memory");
+}
+
+template <int DTYPE, int Routes>
+__device__ void gate_up_mma_item_ws(const std::int8_t* x_codes, const float* x_scales, int hidden,
+                                    int intermediate, ExpertBanks banks,
+                                    const std::int32_t* route_tokens,
+                                    const std::int32_t* expert_offsets,
+                                    const std::int32_t* job_experts,
+                                    const std::int32_t* job_columns,
+                                    const moe_cuda::groupwise_int::GroupedInfo* info, int columns,
+                                    int experts, ExpertSubsetKind subset_kind,
+                                    const std::int32_t* mask, const std::int32_t* ready,
+                                    __nv_bfloat16* products, int job, int ibase,
+                                    std::uint8_t* up_mma_smem) {
+    if (info->direct != 0 || job >= info->jobs) { return; }
+    const int expert = job_experts[job];
+    if (ready != nullptr && (expert < 0 || expert >= experts || ready[expert] == 0)) { return; }
+    const int base   = expert_offsets[expert];
+    const int count  = expert_offsets[expert + 1] - base;
+    const int first  = base + job_columns[job];
+    const int last   = min(first + columns, base + count);
+    const bool valid = expert >= 0 && expert < experts && participates(subset_kind, mask, expert);
+    if (!valid) { return; }
+    if (ibase >= intermediate) { return; }
+    const int routes = last - first;
+    const int chunks = min(routes, Routes);
+
+    const int tid  = threadIdx.x;
+    const bool consumer = tid < kUpMmaThreads0;
+    // `ltid` is the thread's position inside its half, so the producer's row, half and chunk
+    // indices are the single-body kernel's with no arithmetic change at all.
+    const int ltid = consumer ? tid : tid - kUpMmaThreads0;
+
+    int64_t gate_row       = 0;
+    int64_t up_row         = 0;
+    const std::uint8_t* gr = expert_base(banks.gate, expert, gate_row);
+    const std::uint8_t* ur = expert_base(banks.up, expert, up_row);
+    const int gate_bytes   = int(gate_row);
+    const int up_bytes     = int(up_row);
+
+    // The staging area is the single-body kernel's, byte for byte.
+    std::int8_t* aw = reinterpret_cast<std::int8_t*>(up_mma_smem);
+    std::int8_t* ab =
+        aw + std::size_t(2 * 2) * (kUpMmaRows * kUpMmaIBlocks) * kUpMmaPitch;
+    float2* wsc = reinterpret_cast<float2*>(ab + std::size_t(kUpActStages * Routes) * kUpMmaPitch);
+    float2* asc = wsc + std::size_t(2 * 2 * 2) * (kUpMmaRows * kUpMmaIBlocks);
+
+    const int steps = hidden / kUpMmaStage;
+
+    // The split is the CTA's own second half, so there is exactly one i-block here; a second one
+    // would have to claim threads this thread map has already given to the producers.
+    static_assert(kUpMmaIBlocks == 1, "the warp-specialised gate/up splits one i-block in two");
+
+    // --- producer half: the original stage map, one step ahead of the consumers -------------------
+    if (!consumer) {
+        const int amat   = (ltid >> 7) & 1;
+        const int arow   = (ltid & 127) >> 1;
+        const int ahalf  = ltid & 1;
+        const int brow   = ltid >> 2;
+        const int bchunk = ltid & 3;
+        const int groups = hidden / 32;
+        const std::uint8_t* arowp =
+            amat == 0 ? gr + std::size_t(ibase + arow) * std::size_t(gate_bytes)
+                      : ur + std::size_t(ibase + arow) * std::size_t(up_bytes);
+        const auto stage_weights = [&](int step, int buf) {
+            const int k = step * kUpMmaStage;
+            float slo = 0.0f, shi = 0.0f;
+            decode_up32<DTYPE>(arowp, k + 32 * ahalf,
+                               &aw[((buf * 2 + amat) * (kUpMmaRows * kUpMmaIBlocks) + arow) *
+                                        kUpMmaPitch +
+                                    32 * ahalf],
+                               slo, shi);
+            wsc[((buf * 2 + ahalf) * 2 + amat) * (kUpMmaRows * kUpMmaIBlocks) + arow] =
+                make_float2(slo, shi);
+        };
+        const auto stage_acts = [&](int step, int slot) {
+            const int k = step * kUpMmaStage;
+#pragma unroll
+            for (int r = brow; r < Routes; r += kUpMmaThreads0 / 4) {
+                const int p   = first + min(r, chunks - 1);
+                const int tok = route_tokens[p];
+                cp_async<16, Cache::cg>(
+                    &ab[(slot * Routes + r) * kUpMmaPitch + 16 * bchunk],
+                    x_codes + std::size_t(tok) * std::size_t(hidden) + k + 16 * bchunk);
+                const float s =
+                    x_scales[std::size_t(tok) * std::size_t(groups) + step * 2 + (bchunk >> 1)];
+                asc[(slot * 2 + (bchunk >> 1)) * Routes + r] = make_float2(s, s);
+            }
+            cp_commit();
+        };
+        // The activation copy of a step is issued one producer step early (its slot is 1 ahead of
+        // the consumer's, and 4 slots deep), so the copy's latency is covered by the next step's
+        // weight decode instead of landing on the handoff.
+        if (steps > 0) { stage_acts(0, 0); }
+        for (int step = 0; step < steps; ++step) {
+            const int slot = step & 1;
+            if (step >= 2) { up_ws_sync(kUpWsFreeB0 + slot); }
+            stage_weights(step, slot);
+            cp_wait<0>();
+            // The consumer reads these bytes after the barrier; `bar.arrive` carries no fence of
+            // its own, so each producer thread orders its own shared stores before arriving.
+            __threadfence_block();
+            up_ws_arrive(kUpWsReadyB0 + slot);
+            if (step + 1 < steps) { stage_acts(step + 1, (step + 1) & 3); }
+        }
+        // Balance the two `free` barriers (the consumer's last one or two arrivals are still
+        // outstanding) and keep the next item's first stores away from this item's last reads.
+        if (steps >= 1) { up_ws_sync(kUpWsFreeB0); }
+        if (steps >= 2) { up_ws_sync(kUpWsFreeB0 + 1); }
+        return;
+    }
+
+    // --- consumer half: the original mma/route mapping ------------------------------------------
+    const int lane = ltid & 31;
+    const int warp = ltid >> 5;
+    const int g    = lane >> 2; // mma row inside a 16-row tile
+    const int c    = lane & 3;  // column pair inside an 8-route tile
+    const int lm   = lane >> 3; // ldmatrix address group
+    const int l8   = lane & 7;
+
+    constexpr int kNT = Routes / (8 * (kUpMmaThreads0 / 32));
+    float accg[kNT][4][4]{};
+    float accu[kNT][4][4]{};
+    const int a_row = 8 * (lm & 1) + l8;
+    const int a_kt  = 16 * (lm >> 1);
+    const int b_kt  = 16 * ((lane >> 3) & 1);
+    constexpr bool kSplit = up_per16_scale<DTYPE>();
+    constexpr int kWarpsPerIBlock = kUpMmaThreads0 / 32;
+    const int i_blk  = (warp / kWarpsPerIBlock) * kUpMmaRows;
+    const int warp_n = warp % kWarpsPerIBlock;
+
+    int buf = 0;
+    for (int step = 0; step < steps; ++step) {
+        // Wait on the producer's ready arrival for this slot, never on __syncthreads.
+        up_ws_sync(kUpWsReadyB0 + buf);
+        const int aslot = step % kUpActStages;
+#pragma unroll
+        for (int g32 = 0; g32 < 2; ++g32) {
+#pragma unroll
+        for (int nt = 0; nt < kNT; ++nt) {
+            const int nb    = 8 * warp_n + 64 * nt;
+            const int b_row = nb + l8;
+            unsigned bf0 = 0, bf1 = 0;
+            common::ldmatrix_x2(bf0, bf1,
+                                static_cast<unsigned>(__cvta_generic_to_shared(
+                                    &ab[(aslot * Routes + b_row) * kUpMmaPitch + g32 * 32 +
+                                        b_kt])));
+            float2 next_wg0 = wsc[((buf * 2 + g32) * 2 + 0) * (kUpMmaRows * kUpMmaIBlocks) + i_blk + g];
+            float2 next_wg8 =
+                wsc[((buf * 2 + g32) * 2 + 0) * (kUpMmaRows * kUpMmaIBlocks) + i_blk + g + 8];
+            float2 next_wu0 = wsc[((buf * 2 + g32) * 2 + 1) * (kUpMmaRows * kUpMmaIBlocks) + i_blk + g];
+            float2 next_wu8 =
+                wsc[((buf * 2 + g32) * 2 + 1) * (kUpMmaRows * kUpMmaIBlocks) + i_blk + g + 8];
+            const float2 ac_pair0 = asc[(aslot * 2 + g32) * Routes + nb + 2 * c];
+            const float2 ac_pair1 = asc[(aslot * 2 + g32) * Routes + nb + 2 * c + 1];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                unsigned f0 = 0, f1 = 0, f2 = 0, f3 = 0;
+                unsigned e0 = 0, e1 = 0, e2 = 0, e3 = 0;
+                common::ldmatrix_x4(f0, f1, f2, f3,
+                                    static_cast<unsigned>(__cvta_generic_to_shared(
+                                        &aw[((buf * 2 + 0) * (kUpMmaRows * kUpMmaIBlocks) + i_blk +
+                                               16 * i + a_row) *
+                                                kUpMmaPitch +
+                                            g32 * 32 + a_kt])));
+                common::ldmatrix_x4(e0, e1, e2, e3,
+                                    static_cast<unsigned>(__cvta_generic_to_shared(
+                                        &aw[((buf * 2 + 1) * (kUpMmaRows * kUpMmaIBlocks) + i_blk +
+                                               16 * i + a_row) *
+                                                kUpMmaPitch +
+                                            g32 * 32 + a_kt])));
+                const float2 wg0 = next_wg0;
+                const float2 wg8 = next_wg8;
+                const float2 wu0 = next_wu0;
+                const float2 wu8 = next_wu8;
+                if (i + 1 < 4) {
+                    const int in = i_blk + 16 * (i + 1) + g;
+                    next_wg0    = wsc[((buf * 2 + g32) * 2 + 0) * (kUpMmaRows * kUpMmaIBlocks) + in];
+                    next_wg8 =
+                        wsc[((buf * 2 + g32) * 2 + 0) * (kUpMmaRows * kUpMmaIBlocks) + in + 8];
+                    next_wu0 = wsc[((buf * 2 + g32) * 2 + 1) * (kUpMmaRows * kUpMmaIBlocks) + in];
+                    next_wu8 =
+                        wsc[((buf * 2 + g32) * 2 + 1) * (kUpMmaRows * kUpMmaIBlocks) + in + 8];
+                }
+                const float2 ac0 = ac_pair0;
+                const float2 ac1 = ac_pair1;
+                int dg[2][4], du[2][4];
+                if constexpr (kSplit) {
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        dg[h][0] = dg[h][1] = dg[h][2] = dg[h][3] = int(kMmaMagic);
+                        du[h][0] = du[h][1] = du[h][2] = du[h][3] = int(kMmaMagic);
+                        const unsigned g0 = h == 0 ? f0 : 0u;
+                        const unsigned g1 = h == 0 ? f1 : 0u;
+                        const unsigned g2 = h == 0 ? 0u : f2;
+                        const unsigned g3 = h == 0 ? 0u : f3;
+                        const unsigned c0 = h == 0 ? e0 : 0u;
+                        const unsigned c1 = h == 0 ? e1 : 0u;
+                        const unsigned c2 = h == 0 ? 0u : e2;
+                        const unsigned c3 = h == 0 ? 0u : e3;
+                        const unsigned b0 = h == 0 ? bf0 : 0u;
+                        const unsigned b1 = h == 0 ? 0u : bf1;
+                        common::mma_s8(dg[h][0], dg[h][1], dg[h][2], dg[h][3], g0, g1, g2, g3, b0, b1);
+                        common::mma_s8(du[h][0], du[h][1], du[h][2], du[h][3], c0, c1, c2, c3, b0, b1);
+                    }
+                } else {
+                    dg[0][0] = dg[0][1] = dg[0][2] = dg[0][3] = int(kMmaMagic);
+                    du[0][0] = du[0][1] = du[0][2] = du[0][3] = int(kMmaMagic);
+                    common::mma_s8(dg[0][0], dg[0][1], dg[0][2], dg[0][3], f0, f1, f2, f3, bf0, bf1);
+                    common::mma_s8(du[0][0], du[0][1], du[0][2], du[0][3], e0, e1, e2, e3, bf0, bf1);
+                }
+                const int halves = kSplit ? 2 : 1;
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    if (h >= halves) { continue; }
+                    const float gs0 = h == 0 ? wg0.x : wg0.y;
+                    const float gs8 = h == 0 ? wg8.x : wg8.y;
+                    const float us0 = h == 0 ? wu0.x : wu0.y;
+                    const float us8 = h == 0 ? wu8.x : wu8.y;
+                    accg[nt][i][0] = fmaf(gs0 * ac0.x, mma_bias(dg[h][0]), accg[nt][i][0]);
+                    accg[nt][i][1] = fmaf(gs0 * ac1.x, mma_bias(dg[h][1]), accg[nt][i][1]);
+                    accg[nt][i][2] = fmaf(gs8 * ac0.x, mma_bias(dg[h][2]), accg[nt][i][2]);
+                    accg[nt][i][3] = fmaf(gs8 * ac1.x, mma_bias(dg[h][3]), accg[nt][i][3]);
+                    accu[nt][i][0] = fmaf(us0 * ac0.x, mma_bias(du[h][0]), accu[nt][i][0]);
+                    accu[nt][i][1] = fmaf(us0 * ac1.x, mma_bias(du[h][1]), accu[nt][i][1]);
+                    accu[nt][i][2] = fmaf(us8 * ac0.x, mma_bias(du[h][2]), accu[nt][i][2]);
+                    accu[nt][i][3] = fmaf(us8 * ac1.x, mma_bias(du[h][3]), accu[nt][i][3]);
+                }
+            }
+        }
+        }
+        // Every shared read of this slot is behind us: hand it back to the producer.
+        up_ws_arrive(kUpWsFreeB0 + buf);
+        buf ^= 1;
+    }
+
+    // SiLU(gate) * up per (route, i), written where the scalar pass wrote it.
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        const int nb = 8 * warp_n + 64 * nt;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int r0   = 16 * i + g;
+            const int col0 = nb + 2 * c;
+            __nv_bfloat16* row0 = products +
+                                   std::size_t(first + col0) * std::size_t(intermediate) + ibase +
+                                   i_blk;
+            if (col0 < chunks) {
+                row0[r0]     = swiglu(accg[nt][i][0], accu[nt][i][0]);
+                row0[r0 + 8] = swiglu(accg[nt][i][2], accu[nt][i][2]);
+            }
+            if (col0 + 1 < chunks) {
+                __nv_bfloat16* row1 = row0 + std::size_t(intermediate);
+                row1[r0]            = swiglu(accg[nt][i][1], accu[nt][i][1]);
+                row1[r0 + 8]        = swiglu(accg[nt][i][3], accu[nt][i][3]);
+            }
+        }
+    }
+}
+
 // P1-A′: one launch claiming (job, i-block) items dynamically. The static grid hands every SM
 // the same number of CTAs, so an expert with one route-run and another with thirty leave it
 // imbalanced; claiming evens it out. This is also the pull side the ring will later drive per
@@ -1640,6 +1939,30 @@ __global__ __launch_bounds__(kUpMmaThreads, 1)
                              expert_offsets, job_experts, job_columns, info, columns, experts,
                              subset_kind, mask, ready, products, c / i_pairs,
                              (c % i_pairs) * kRowsPerItem, up_mma_smem);
+    }
+}
+
+// Ledger 234: the warp-specialised launcher, `NINFER_GATEUP_WS=1`. 512 threads, one block an SM -
+// the same 16 warps the 256-thread form already runs there at two blocks - so the register budget
+// is the same 128 a thread and the shared bytes are unchanged.
+template <int DTYPE, int Routes>
+__global__ __launch_bounds__(kUpWsThreads, 1) void routed_swiglu_gate_up_item_ws_kernel(
+    const std::int8_t* x_codes, const float* x_scales, int hidden, int intermediate,
+    ExpertBanks banks, const std::int32_t* route_tokens, const std::int32_t* expert_offsets,
+    const std::int32_t* job_experts, const std::int32_t* job_columns,
+    const moe_cuda::groupwise_int::GroupedInfo* info, int columns, int experts,
+    ExpertSubsetKind subset_kind, const std::int32_t* mask, const std::int32_t* ready,
+    __nv_bfloat16* products) {
+    extern __shared__ __align__(16) std::uint8_t up_mma_smem[];
+    constexpr int kRowsPerItem = kUpMmaRows * kUpMmaIBlocks;
+    const int i_pairs = intermediate / kRowsPerItem;
+    const int total   = info->jobs * i_pairs;
+    for (int c = blockIdx.x; c < total; c += gridDim.x) {
+        gate_up_mma_item_ws<DTYPE, Routes>(x_codes, x_scales, hidden, intermediate, banks,
+                                           route_tokens, expert_offsets, job_experts, job_columns,
+                                           info, columns, experts, subset_kind, mask, ready,
+                                           products, c / i_pairs,
+                                           (c % i_pairs) * kRowsPerItem, up_mma_smem);
     }
 }
 
@@ -2298,7 +2621,42 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
                 const char* v = std::getenv("NINFER_GATEUP_F16");
                 return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
             }();
-            if (gate_f16 && banks.gate.type == 9 && route_tile == 64) {
+            // Ledger 234: the warp-specialised form, an opt-in experiment at the 64-route tile the
+            // rule picks (see the kernel's note). Off by default; the switch keeps the old kernel.
+            static const bool gate_ws = [] {
+                const char* v = std::getenv("NINFER_GATEUP_WS");
+                return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
+            }();
+            if (gate_ws && route_tile == 64) {
+                kernel_census_note("ggml::routed_swiglu_gate_up_item_ws", tokens, up_items);
+#define NINFER_LAUNCH_UP_MMA_WS(T, R, G)                                                           \
+    do {                                                                                           \
+        static const bool reserved = [] {                                                          \
+            CUDA_CHECK(cudaFuncSetAttribute(routed_swiglu_gate_up_item_ws_kernel<T, R>,             \
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,           \
+                                            int(up_mma_smem_bytes<R>())));                         \
+            CUDA_CHECK(cudaFuncSetAttribute(routed_swiglu_gate_up_item_ws_kernel<T, R>,             \
+                                            cudaFuncAttributePreferredSharedMemoryCarveout,         \
+                                            100));                                                 \
+            return true;                                                                           \
+        }();                                                                                       \
+        (void)reserved;                                                                            \
+        routed_swiglu_gate_up_item_ws_kernel<T, R><<<G, kUpWsThreads, up_smem, stream>>>(           \
+            x_codes, x_scales, hidden, intermediate, banks, groups.tokens, groups.offsets,          \
+            groups.job_experts, groups.job_columns, groups.info, block, experts, subset.kind,       \
+            mask_ptr, ready, products);                                                            \
+    } while (0)
+                switch (banks.gate.type) {
+                case 6: NINFER_LAUNCH_UP_MMA_WS(6, 64, ugrid); break;
+                case 7: NINFER_LAUNCH_UP_MMA_WS(7, 64, ugrid); break;
+                case 8: NINFER_LAUNCH_UP_MMA_WS(8, 64, ugrid); break;
+                case 9: NINFER_LAUNCH_UP_MMA_WS(9, 64, ugrid); break;
+                case 10: NINFER_LAUNCH_UP_MMA_WS(10, 64, ugrid); break;
+                default: break;
+                }
+#undef NINFER_LAUNCH_UP_MMA_WS
+                CUDA_CHECK(cudaGetLastError());
+            } else if (gate_f16 && banks.gate.type == 9 && route_tile == 64) {
                 const std::size_t f16_smem = up_f16_smem_bytes();
                 static const bool f16_reserved = [f16_smem] {
                     CUDA_CHECK(cudaFuncSetAttribute(routed_swiglu_gate_up_item_f16_kernel,

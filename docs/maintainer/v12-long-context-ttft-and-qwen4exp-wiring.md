@@ -11758,3 +11758,29 @@ regressions: 1   gates: PPL ok / dump ok
 那 1 条 regression 是 `n4-q3 fountain` 的答案题，**基线臂（`NINFER_REQUANT_SMEM=0`）同样 1 条**，不是本次引入。
 
 **顺带确认的两件事**：24-id 门禁（`g_smem`）与 golden 一致，但该路径 `columns=57 < kMmaCols`，**没走 requant**，不能算验证；4K 提示与 7.6 KB 真实中文文本各 8 个 greedy token，两臂 id 全同。
+
+### 2026-12-03 286. gate_up 的 warp 特化版：单次内核 −8.3%（5.19→4.65 ms，SM 38→42%），但还差一步才敢默认开；MoE 门禁的绝对阈值在本机已失效（基线臂同样 FAIL）
+
+**结构**（`NINFER_GATEUP_WS`，默认关）：512 线程，`tid<256` 消费者完全沿用原 mma/route 映射与 SiLU epilogue；`tid>=256` 生产者按 `ltid=tid-256` 逐行做原 `stage()` 的解码与激活拷贝。握手用 4 个具名屏障（`bar.arrive/bar.sync`，id 1/2=ready[slot]、3/4=free[slot]），消费者侧无 `__syncthreads`。shared 不变（`up_mma_smem_bytes<64>()` = 48 KiB）。
+
+**资源与画像**（`cuobjdump -res-usage` + ncu）：
+
+| | 基线 `<7,64>` | WS `<7,64>` |
+|---|---|---|
+| REG / STACK / LOCAL | 122 / 40 / 0 | 128 / 56 / **0（无 spill）** |
+| Duration（3 次） | 4.87 / 5.12 / 5.59 ms | **4.57 / 4.68 / 4.69 ms** |
+| 均值 | 5.19 ms（13.26M cyc） | **4.65 ms（12.16M cyc，−8.3%）** |
+| Compute(SM) / L2 / DRAM | 37.7 / 62.3 / 6.7 % | **42.0** / 57.4 / 7.1 % |
+| Occupancy | 33.0% | 33.2%（Block Limit Registers 1） |
+| No Eligible / barrier stall | 59.9% / — | 57.6% / **3.0 cyc ≈ 32%** |
+
+512×128 = 65,536 regs = 整个寄存器堆 ⇒ 1 block/SM、16 warps，与基线 2×256 的 warp 数相同，所以占用率不变；收益来自解码被生产者掩盖（SM 38→42%、L2 下降）。
+
+**剩余瓶颈已经定位**：权重只有 **2 个槽**（受"shared 不得增加"约束），生产者最多领先 1 步，于是每步都有一侧停在屏障上——**32% 的 barrier stall** 就是它。要再往前拿需要第 3 个权重槽（激活 4 槽里约有 10 KiB 闲置），那是下一处改动。
+
+**门禁**：
+- 24-id 门禁（`NINFER_GATEUP_WS=1`）：与 golden **逐位一致**。
+- `regress.py --tier fast`（默认关）：PPL 7.359779 / dump e95cacb864d8b1ab 均 PASS。
+- `regress.py --tier moe`：**两臂都 FAIL，且本机基线臂的三个 PPL 点本身就是错的**（7.099136/7.783353/6.471243 vs expect 7.111129/7.777808/6.479183），decode digest 每次运行都不同（aea5488a / 5e0af0e6 / b9f54c2a）。WS 臂与基线臂在 ctx512、ctx4096 两点上**数值完全相同**（7.783353 / 6.471243），ctx1024 未取到 WS 值。⇒ 该 tier 的绝对 golden 在本机已不可用（需要重录），不能用来判定本次改动，但也不能据此宣布逐位等价。
+
+**处置**：代码保留、**默认关**。默认开的前提是：① 补第 3 个权重槽把 barrier stall 压下去；② 重录 moe tier 的 golden，并让 WS 臂在三个 PPL 点逐位复现。4K 端到端 A/B 两臂都是 1.26k / 3.2 s（打印分辨率 0.1 s ≈ 3%，gate_up 只占内核 34%，量不到这个 8%）。
