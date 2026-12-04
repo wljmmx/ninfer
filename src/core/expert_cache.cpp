@@ -325,9 +325,13 @@ ExpertCacheRequirements describe_expert_cache(std::span<const ExpertBankSpec> ba
     return out;
 }
 
-// Ledger 294 (NINFER_RING2): a layer is 512 experts a bank, a 171-expert resident prefix and the
-// 341-expert complement the ring holds, three banks a layer. These are the numbers the probe has
-// always used; they sit out here so the ring's accessors and the probe share one copy.
+// Ledger 294 (NINFER_RING2): a layer is 512 experts a bank and, on the artifact the ring was first
+// measured on, a 171-expert resident prefix. Ledger 301: 171 is only the DEFAULT. The pool prices
+// seats per bank, so each bank's resident prefix is its own seat count - 241/171/171 on that first
+// artifact, 206/206/103 on the qwen4exp one this was fixed against - and the ring's start row must be
+// that number. A constant start makes the ring ask the host tier for rows the pool already holds,
+// which the tier does not carry: they fall through to the artifact, 70-105 rows a layer at ~1.5 ms
+// each. kRingResident survives only as the fallback for a bank that reports no capacity.
 constexpr std::uint32_t kRingResident = 171;
 constexpr std::uint32_t kRingCompl    = 512 - kRingResident;
 
@@ -752,6 +756,10 @@ std::vector<std::uint64_t> bank_generation;
     // per feed; empty until the ring is allocated.
     std::vector<std::vector<std::uint8_t>> ring_valid;
     std::uint64_t ring_entry_of[3] = {0, 0, 0};
+    // Ledger 301: the ring's start row per bank - the pool's own seat count for that bank, read the
+    // way resident_capacity(bank) reads it. One entry a (layer, bank), in the pool's bank order, so
+    // `at = layer * ring_banks + bank` names both `files` and this table. Empty until build_ring_first.
+    std::vector<std::uint32_t> ring_first_;
     std::size_t ring_pinned_runs = 0;
     // Ledger 294 (this step): the ring's per-bank offset table is Device-resident and cache-owned.
     // It is allocated once with the ring (512 entries x 8 B a bank) and reused every layer; the
@@ -1082,31 +1090,93 @@ std::vector<std::uint64_t> bank_generation;
         }();
         return threads;
     }
+    // The pool's seats for one bank, the same number ExpertCache::resident_capacity(bank) reports:
+    // with per-bank pricing that is the bank's own live run, not the narrowest bank's.
+    std::uint32_t ring_seats(std::size_t bank) const {
+        if (!per_bank_layout) {
+            return static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(slot_capacity(), slots_live));
+        }
+        return bank < bank_slot_live.size() ? bank_slot_live[bank] : 0;
+    }
+    // Ledger 301: where this bank's complement starts. The pool holds experts [0, first) itself, so
+    // the ring holds [first, experts) - one bank at a time, which is what makes the start per bank.
+    std::uint32_t ring_first_at(std::uint32_t layer, std::uint32_t bank) const {
+        const std::size_t at = std::size_t(layer) * ring_banks + bank;
+        return at < ring_first_.size() ? ring_first_[at] : kRingResident;
+    }
+    // Rows the ring holds for (layer, bank), clamped to the run: a bank the pool backs completely has
+    // an empty complement and contributes nothing to the ring.
+    std::uint32_t ring_rows(std::uint32_t layer, std::uint32_t bank) const {
+        const std::size_t at = std::size_t(layer) * ring_banks + bank;
+        if (at >= ring_runs.size()) { return 0; }
+        const std::uint32_t experts = ring_runs[at].experts;
+        const std::uint32_t first   = std::min(ring_first_at(layer, bank), experts);
+        return experts - first;
+    }
+    // Reads the pool's seat counts into ring_first_. The 171 constant is the fallback for a bank the
+    // pool reports no capacity for (a uniform slot space with nothing live yet).
+    void build_ring_first() {
+        ring_first_.assign(banks.size(), kRingResident);
+        for (std::size_t b = 0; b < banks.size(); ++b) {
+            const std::uint32_t seats = ring_seats(b);
+            if (seats != 0) { ring_first_[b] = seats; }
+        }
+    }
     // The pitch a (layer, bank) gets. A bank whose expert is ONE chunk covering the whole packed
     // image is copied as one contiguous block, so its pitch is the artifact's own stride; a
     // plane-split bank uses the padded pool-entry pitch. The layer matters: the down bank's packed
-    // stride differs between layers, and that is not the padded pitch.
+    // stride differs between layers, and that is not the padded pitch. Every row of a run shares the
+    // chunk shape, so the run's first ring row is a faithful sample - and the only one that is
+    // guaranteed to be outside the pool (indexing kRingResident would read a resident row).
     std::uint64_t ring_pitch(std::uint32_t layer, std::uint32_t bank) const {
-        const auto& chunks =
-            files[std::size_t(layer) * ring_banks + bank].experts[kRingResident].chunks;
-        const auto& run = ring_runs[std::size_t(layer) * ring_banks + bank];
-        if (chunks.size() == 1 && chunks[0].image_offset == 0 && chunks[0].bytes == run.stride) {
-            return run.stride;
+        const std::size_t at = std::size_t(layer) * ring_banks + bank;
+        if (at >= files.size()) { return ring_entry_of[bank]; }
+        const auto& experts = files[at].experts;
+        const std::uint32_t first = ring_first_at(layer, bank);
+        const auto& run = ring_runs[at];
+        if (first < experts.size()) {
+            const auto& chunks = experts[first].chunks;
+            if (chunks.size() == 1 && chunks[0].image_offset == 0 &&
+                chunks[0].bytes == run.stride) {
+                return run.stride;
+            }
         }
         return ring_entry_of[bank];
+    }
+    // The largest per-layer footprint the ring has to hold: each bank's rows at that bank's pitch.
+    // The two halves are the same size, so the buffer is 2 x this. The pitch is taken as the wider of
+    // the padded entry and the artifact stride so a layer's rows always fit the half that sized them.
+    std::uint64_t ring_layer_bytes_of() const {
+        std::uint64_t largest = 0;
+        const std::uint32_t layers =
+            ring_banks == 0 ? 0 : static_cast<std::uint32_t>(ring_runs.size() / ring_banks);
+        for (std::uint32_t layer = 0; layer < layers; ++layer) {
+            std::uint64_t bytes = 0;
+            for (std::uint32_t bank = 0; bank < ring_banks; ++bank) {
+                const std::uint64_t pitch =
+                    std::max<std::uint64_t>(ring_entry_of[bank], ring_pitch(layer, bank));
+                bytes += std::uint64_t(ring_rows(layer, bank)) * pitch;
+            }
+            largest = std::max(largest, bytes);
+        }
+        return largest;
     }
     std::uint64_t ring_prefix(std::uint32_t layer, std::uint32_t bank) const {
         std::uint64_t at = 0;
         for (std::uint32_t b = 0; b < bank; ++b) {
-            at += std::uint64_t(kRingCompl) * ring_pitch(layer, b);
+            at += std::uint64_t(ring_rows(layer, b)) * ring_pitch(layer, b);
         }
         return at;
     }
-    // Offset inside the ring: which half, then the bank's place in it, then the expert's row.
+    // Offset inside the ring: which half, then the bank's place in it, then the expert's row. The
+    // subtraction is unsigned on purpose: every caller checks `expert >= ring_first_at` first, and a
+    // wrapped offset is a loud failure rather than a silent write over another bank's row.
     std::uint64_t ring_offset(std::uint32_t layer, std::uint32_t bank,
                               std::uint32_t expert) const {
+        const std::uint32_t first = ring_first_at(layer, bank);
         return std::uint64_t(layer & 1u) * ring_layer_bytes + ring_prefix(layer, bank) +
-               std::uint64_t(expert - kRingResident) * ring_pitch(layer, bank);
+               std::uint64_t(expert - first) * ring_pitch(layer, bank);
     }
     bool ring_ready() const noexcept { return ring != nullptr; }
     // Ledger 295: did the last feed of this (layer, bank) put this expert's row in the ring? The
@@ -1143,10 +1213,10 @@ std::vector<std::uint64_t> bank_generation;
         //
         // V13-AC step B: this only applies to the ROUTE-driven feed (decode, and any step that is
         // cheaper to chase than to stream). The static-complement feed deliberately does NOT ask:
-        // its membership is [kRingResident, run.experts) whatever the pool happens to hold, which is
-        // what lets the kernel address a complement row without a per-layer host pass. A pool that
-        // already holds some of those experts is harmless - the ring row and the pool slot carry the
-        // same bytes - and the kernel prefers the ring, so no row is read twice.
+        // its membership is [ring_first_at, run.experts) whatever the pool happens to hold, which
+        // is what lets the kernel address a complement row without a per-layer host pass. A pool
+        // that already holds some of those experts is harmless - the ring row and the pool slot
+        // carry the same bytes - and the kernel prefers the ring, so no row is read twice.
         const auto in_pool = [this](ExpertCacheKey key) {
             if (key.bank >= banks.size() || banks[key.bank].resident ||
                 key.expert >= banks[key.bank].count) {
@@ -1185,8 +1255,9 @@ std::vector<std::uint64_t> bank_generation;
             const auto& bank_files = files[at];
             const auto& run        = ring_runs[at];
             // The resident prefix is the pool's, and so is anything the pool already holds: the ring
-            // does not shadow a row the kernel can reach without it.
-            if (expert < kRingResident || expert >= run.experts ||
+            // does not shadow a row the kernel can reach without it. The prefix is this bank's seat
+            // count, which is why the start is read per bank and not from the 171 constant.
+            if (expert < ring_first_at(layer, bank) || expert >= run.experts ||
                 expert >= bank_files.experts.size()) {
                 return;
             }
@@ -1224,6 +1295,17 @@ std::vector<std::uint64_t> bank_generation;
                 ++arena_hits;
                 moved += copy_bytes;
             } else {
+                // Ledger 301: the tier is supposed to carry [ring_first, experts) of every bank. A
+                // row it does not answer for is a geometry disagreement, not a cache miss, and it
+                // costs an artifact read (~1.5 ms) on the stage threads. Name the first dozen so a
+                // non-zero `artifact=` count can be located without a rebuild.
+                static std::uint32_t quiet_rows = 0;
+                if (quiet_rows < 12) {
+                    ++quiet_rows;
+                    std::fprintf(stderr, "[ring2] no-arena row: bank=%u expert=%u layer=%u\n",
+                                 bank_global, expert, layer);
+                    std::fflush(stderr);
+                }
                 if (file_reader == nullptr || entry.image_bytes == 0) { return; }
                 const std::uint64_t stage_bytes =
                     std::min<std::uint64_t>(entry.image_bytes, pitch);
@@ -1244,7 +1326,10 @@ std::vector<std::uint64_t> bank_generation;
                 const std::size_t at = std::size_t(layer) * ring_banks + bank;
                 const std::uint32_t last = static_cast<std::uint32_t>(std::min<std::size_t>(
                     ring_runs[at].experts, files[at].experts.size()));
-                for (std::uint32_t expert = kRingResident; expert < last; ++expert) {
+                const std::uint32_t first = ring_first_at(layer, bank);
+                // A bank the pool backs completely has no complement: nothing to feed.
+                if (first >= last) { continue; }
+                for (std::uint32_t expert = first; expert < last; ++expert) {
                     feed_one(layer * ring_banks + bank, expert, /*check_pool=*/false);
                 }
             }
@@ -3730,7 +3815,11 @@ void ExpertCache::Impl::setup_ring() {
         const std::uint64_t e = i < banks.size() ? banks[i].entry_bytes : runs[i].stride;
         if (e > entry_of[i % 3]) { entry_of[i % 3] = e; }
     }
-    ring_layer_bytes = std::uint64_t(kRingCompl) * (entry_of[0] + entry_of[1] + entry_of[2]);
+    // Ledger 301: the ring starts where the pool stops, and the pool's seats differ per bank, so the
+    // geometry is read from the pool rather than from the 171-expert constant. One half is as wide as
+    // the widest layer's complement; the buffer is two halves (layer & 1).
+    build_ring_first();
+    ring_layer_bytes = ring_layer_bytes_of();
     const std::uint64_t ring_bytes = 2 * ring_layer_bytes;
     if (cudaMalloc(&ring, static_cast<std::size_t>(ring_bytes)) != cudaSuccess) {
         (void)cudaGetLastError();
@@ -3756,11 +3845,45 @@ void ExpertCache::Impl::setup_ring() {
     // First touch is a one-time cost; pay it here so the first layer's feed is steady state.
     (void)cudaMemset(ring, 0, static_cast<std::size_t>(ring_bytes));
     (void)cudaDeviceSynchronize();
+    // Ledger 301: make the start row visible - it is the number that decides whether the tier can
+    // answer the feed, and a single differing bank is otherwise invisible until the artifact count
+    // is non-zero.
+    std::uint32_t seats_lo = ~std::uint32_t{0}, seats_hi = 0, seats_odd = 0;
+    std::uint32_t rows_hi = 0;
+    {
+        const std::uint32_t layers = static_cast<std::uint32_t>(runs.size() / ring_banks);
+        for (std::size_t b = 0; b < banks.size(); ++b) {
+            seats_lo = std::min(seats_lo, ring_first_[b]);
+            seats_hi = std::max(seats_hi, ring_first_[b]);
+            if (ring_first_[b] != kRingResident) { ++seats_odd; }
+        }
+        for (std::uint32_t layer = 0; layer < layers; ++layer) {
+            std::uint32_t rows = 0;
+            for (std::uint32_t bank = 0; bank < ring_banks; ++bank) {
+                rows += ring_rows(layer, bank);
+            }
+            rows_hi = std::max(rows_hi, rows);
+        }
+        std::fprintf(stderr,
+                     "[ring2] ring start row: pool seats %u..%u a bank (%u of %zu banks differ from "
+                     "%u), up to %u rows a layer\n",
+                     seats_lo, seats_hi, seats_odd, banks.size(), kRingResident, rows_hi);
+        std::fflush(stderr);
+        if (std::getenv("NINFER_RING2_DUMP") != nullptr) {
+            for (std::size_t b = 0; b < banks.size(); ++b) {
+                std::fprintf(stderr, "[ring2] seats bank=%zu first=%u count=%u stride=%llu\n", b,
+                             ring_first_[b], banks[b].count,
+                             static_cast<unsigned long long>(
+                                 b < bank_stride.size() ? bank_stride[b] : 0));
+            }
+            std::fflush(stderr);
+        }
+    }
     std::fprintf(stderr,
-                 "[ring2] vram ring %.1f MiB (%d entries x 2 halves), offset tables %zu banks x 512 "
-                 "entries (%.1f MiB), geometry from the artifact (no PIN probe)\n",
-                 double(ring_bytes) / 1048576.0, 2 * kRingCompl * ring_banks,
-                 banks.size(), double(table_bytes) / 1048576.0);
+                 "[ring2] vram ring %.1f MiB (up to %u entries x 2 halves), offset tables %zu banks x "
+                 "512 entries (%.1f MiB), geometry from the artifact (no PIN probe)\n",
+                 double(ring_bytes) / 1048576.0, rows_hi, banks.size(),
+                 double(table_bytes) / 1048576.0);
     std::fflush(stderr);
 }
 
@@ -4173,7 +4296,10 @@ void ExpertCache::Impl::expert_pin_probe(const ExpertBlobReader* reader,
                 (void)cudaGetLastError();
             }
         }
-        if (filled_runs >= 3) {
+        // Ledger 301: `setup_ring` owns the ring whenever NINFER_RING2 is on, and it allocates with
+        // the per-bank start rows. This probe's block still measures the old [171, 512) complement, so
+        // it only runs when that geometry was never built (the comment on setup_ring says the same).
+        if (filled_runs >= 3 && ring_first_.empty()) {
             // Entry strides from the pool layout, one a bank kind (gate/up share theirs). The ring's
             // geometry is on Impl, so this fills ring_entry_of / ring_layer_bytes rather than
             // holding a second, probe-local copy of the same numbers.
@@ -4803,12 +4929,13 @@ std::uint64_t ExpertCache::ring_offset(std::uint32_t layer_index, std::uint32_t 
     impl_->ring_require(layer_index, bank_in_layer);
     const auto& run =
         impl_->ring_runs[std::size_t(layer_index) * impl_->ring_banks + bank_in_layer];
-    if (expert < kRingResident || expert >= run.experts) {
+    const std::uint32_t first = impl_->ring_first_at(layer_index, bank_in_layer);
+    if (expert < first || expert >= run.experts) {
         throw std::out_of_range("expert " + std::to_string(expert) +
                                 " is not in the ring of layer " + std::to_string(layer_index) +
                                 " bank " + std::to_string(bank_in_layer) + " (ring holds " +
-                                std::to_string(kRingResident) + ".." +
-                                std::to_string(run.experts - 1) + ")");
+                                std::to_string(first) + ".." +
+                                std::to_string(run.experts == 0 ? 0 : run.experts - 1) + ")");
     }
     return impl_->ring_offset(layer_index, bank_in_layer, expert);
 }
@@ -4829,9 +4956,11 @@ const std::uint64_t* ExpertCache::fill_ring_offsets(std::uint32_t layer_index,
     }
     auto* row = impl_->ring_offset_mirror.data() + at * width;
     std::fill(row, row + width, kExpertRingAbsent);
-    const std::size_t first = std::min<std::size_t>(kRingResident, width);
-    const std::size_t last =
-        std::min<std::size_t>(std::max<std::uint32_t>(run.experts, kRingResident), width);
+    // Ledger 301: the table starts at this bank's own resident capacity. The width stays 512 because
+    // the entries are indexed by expert and a kernel names an expert, not a row.
+    const std::size_t first = std::min<std::size_t>(impl_->ring_first_at(layer_index, bank_in_layer),
+                                                    width);
+    const std::size_t last = std::min<std::size_t>(run.experts, width);
     bool any_rows = false;
     // Ledger 295: only the rows THIS layer's feed wrote are named. The table keeps its size; a
     // layer that was missing 60 experts names 60 rows and the kernel's ring leg falls back to the
@@ -4899,9 +5028,13 @@ void ExpertCache::ring_feed_layer(std::uint32_t layer_index,
 void ExpertCache::check_ring_view() const {
     if (!ring_ready()) { return; }
     const auto* base = static_cast<const std::byte*>(ring_base());
-    const std::uint32_t first = kRingResident;
-    const std::uint32_t last  = kRingResident + kRingCompl - 1;
     for (std::uint32_t bank = 0; bank < 3; ++bank) {
+        // Ledger 301: each bank's view starts at its own resident capacity; the span the check proves
+        // is (rows - 1) pitches, so the start only has to be inside the run.
+        const auto& run = impl_->ring_runs[bank];
+        const std::uint32_t first = impl_->ring_first_at(0, bank);
+        if (first >= run.experts) { continue; }
+        const std::uint32_t last  = run.experts - 1;
         const auto& entry = impl_->banks[bank];
         const std::uint64_t pitch = ring_pitch(0, bank);
         std::vector<std::uint64_t> offsets(std::size_t(last) + 1, kExpertRingAbsent);
