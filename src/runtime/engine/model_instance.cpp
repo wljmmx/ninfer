@@ -53,6 +53,10 @@ models::qwen3_5::execution::HostArenaBlock allocate_host_arena(std::uint64_t wan
 // port (sm_89): the pageable arm of the same decision. Declared here because the construction site
 // (where the payload is known) sits above the two allocators, which are defined together below.
 models::qwen3_5::execution::HostArenaBlock allocate_pageable_host_arena(std::uint64_t want_bytes);
+// V13-AB: the pinned mode's three-state form - a reserved block with a registered prefix.
+models::qwen3_5::execution::HostArenaBlock
+allocate_pinned_prefix_host_arena(std::uint64_t want_bytes, std::uint64_t pin_bytes,
+                                  std::uint64_t slice_bytes);
 std::optional<std::uint64_t> current_commit_headroom_bytes();
 std::uint64_t readahead_bytes(std::span<const ExpertBankLayout> banks);
 std::uint64_t second_chance_budget_bytes(std::span<const ExpertBankLayout> banks);
@@ -925,20 +929,61 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
             // the routed range, exactly as the pinned path does).
             host_block = allocate_pageable_host_arena(host_ask);
         } else {
-            // port (sm_89), ledger 96: a refused mapped block used to be terminal for the process.
-            // It is not - a pageable block of the same size runs, at the measured prefill price
-            // (13.2 -> 6.0 tok/s, because every host-share route becomes an upload). That is the
-            // difference between a degraded run and no run at all, and the line says which one it is.
-            try {
-                host_block = allocate_host_arena(host_ask, exact_size);
-            } catch (const std::exception& refused) {
+            // V13-AB: the pinned mode no longer locks (or maps) the whole block. It locks a prefix -
+            // three quarters of the grant by default, NINFER_HOST_PIN_GIB names another - and leaves
+            // the tail pageable. Two measured facts decide this: the Device alias a whole mapped block
+            // publishes is worth 397.6 tok/s against 968.6 for the same bytes uploaded, and a refused
+            // 31.6 GiB registration on a 64 GiB box is the reason Strata registers layer slices at
+            // all. `NINFER_HOST_FULL_PIN=1` keeps the old whole-block mapped arm for A/B.
+            const std::uint64_t layers =
+                banks_per_layer == 0
+                    ? 1
+                    : std::max<std::uint64_t>(1, static_cast<std::uint64_t>(requirements.banks.size()) /
+                                                     banks_per_layer);
+            const std::uint64_t layer_slice = host_ask / layers;
+            if (std::getenv("NINFER_HOST_FULL_PIN") != nullptr) {
+                try {
+                    host_block = allocate_host_arena(host_ask, exact_size);
+                } catch (const std::exception& refused) {
+                    std::fprintf(stderr,
+                                 "[host] pinned arena refused (%s) - falling back to a pageable block "
+                                 "of the same size\n",
+                                 refused.what());
+                    std::fflush(stderr);
+                    host_block = allocate_pageable_host_arena(host_ask);
+                }
+            } else {
+                // Attempt the whole grant first; the ladder inside the allocator stops at the first
+                // refused slice, so a box that cannot lock it all keeps the rest pageable. Measured
+                // on this box (full / 3/4 / none locked, same grant, alias never published):
+                // 1.06k / 993 / 915 tok/s - locking is not the cost, mapping was.
+                std::uint64_t pin_bytes = host_ask;
+                if (const char* pin_gib = std::getenv("NINFER_HOST_PIN_GIB");
+                    pin_gib != nullptr && *pin_gib != '\0') {
+                    // 0 is a real answer here: "lock nothing", i.e. the pageable arm at this same
+                    // grant size. It is how the prefix's own contribution is measured without also
+                    // changing how many slots the tier has.
+                    const std::uint64_t gib = std::strtoull(pin_gib, nullptr, 10);
+                    pin_bytes = std::min<std::uint64_t>(gib << 30, host_ask);
+                }
+                pin_bytes = std::min<std::uint64_t>(pin_bytes, host_ask);
+                host_block =
+                    allocate_pinned_prefix_host_arena(host_ask, pin_bytes, layer_slice);
+                if (host_block.bytes == 0) {
+                    host_block = allocate_pageable_host_arena(host_ask);
+                }
                 std::fprintf(stderr,
-                             "[host] pinned arena refused (%s) - falling back to a pageable block of "
-                             "the same size: every Device route is an upload now (measured: prefill "
-                             "6.0 vs 13.2 tok/s, decode unchanged; ledger 96)\n",
-                             refused.what());
+                             "[ctl] host tier pin: pinned=%llu MiB (%.1f of %llu layers) / "
+                             "pageable=%llu MiB of %llu MiB granted\n",
+                             static_cast<unsigned long long>(host_block.pinned_bytes >> 20),
+                             layer_slice == 0 ? 0.0
+                                              : static_cast<double>(host_block.pinned_bytes) /
+                                                    static_cast<double>(layer_slice),
+                             static_cast<unsigned long long>(layers),
+                             static_cast<unsigned long long>(
+                                 (host_block.bytes - host_block.pinned_bytes) >> 20),
+                             static_cast<unsigned long long>(host_block.bytes >> 20));
                 std::fflush(stderr);
-                host_block = allocate_pageable_host_arena(host_ask);
             }
         }
     }
@@ -1526,6 +1571,115 @@ models::qwen3_5::execution::HostArenaBlock allocate_pageable_host_arena(std::uin
     }
     block.bytes    = want_bytes;
     block.pageable = true;
+    return block;
+#endif
+}
+
+// V13-AB: the third state of the pinned block - a registered PREFIX of a reserved block.
+//
+// Measured on this box (4052-token prompt, chunk 4096, qwen4exp-iq3_xxs-v6):
+//
+//   arm                                      prefill      host tier
+//   pinned, mapped, 21463 MiB (default)      397.6 tok/s  21.0 GiB locked, Device alias published
+//   pinned, mapped, alias withheld           968.6 tok/s  21.0 GiB locked, uploads
+//   pageable, 6402 MiB                       877.6 tok/s   6.3 GiB ordinary RAM
+//
+// The difference between the first two rows is ONE decision: whether the Device may address the
+// arena. Kernels reading host rows over PCIe one line at a time is a per-line round trip; the
+// uploader's staged copy is a bulk transfer. So the alias is what the default must not publish -
+// and the way to make that structural rather than a switch is to stop registering the whole block.
+//
+// This allocator reserves the whole grant and locks only a prefix of it:
+//   * the prefix is committed (VirtualAlloc MEM_COMMIT) and then cudaHostRegister(Portable) - one
+//     whole-range attempt first, then a ladder of `slice_bytes` pieces that stops at the first
+//     refusal (Strata's shape: 31.6 GiB refused on a 64 GiB box, layer slices granted ~1/3);
+//   * everything past it stays reserved and is committed one slot at a time by the tier's own
+//     commit(), exactly as a pageable block is;
+//   * block.device stays null by construction, so no host_direct placement can be built over a
+//     range half of which the Device cannot address. The tier also refuses to publish an alias if
+//     one is ever handed to it.
+// A copy out of the registered prefix needs no staging (the driver knows those pages are locked);
+// a copy out of the tail is staged through the uploader's pinned slab.
+models::qwen3_5::execution::HostArenaBlock
+allocate_pinned_prefix_host_arena(std::uint64_t want_bytes, std::uint64_t pin_bytes,
+                                  std::uint64_t slice_bytes) {
+    models::qwen3_5::execution::HostArenaBlock block;
+    if (want_bytes == 0) { return block; }
+#if !defined(_WIN32)
+    (void)pin_bytes;
+    (void)slice_bytes;
+    return allocate_pageable_host_arena(want_bytes);
+#else
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::uint64_t granule = info.dwAllocationGranularity != 0 ? info.dwAllocationGranularity
+                                                                    : 64ull * 1024;
+    const std::uint64_t len = (want_bytes + granule - 1) / granule * granule;
+    void* reserved = VirtualAlloc(nullptr, static_cast<SIZE_T>(len), MEM_RESERVE, PAGE_NOACCESS);
+    if (reserved == nullptr) {
+        std::fprintf(stderr,
+                     "[host] pinned-prefix reservation failed: asked %llu MiB (%lu) - falling back to "
+                     "the mapped cache\n",
+                     static_cast<unsigned long long>(len >> 20),
+                     static_cast<unsigned long>(GetLastError()));
+        std::fflush(stderr);
+        return allocate_host_arena(want_bytes, /*exact=*/true);
+    }
+    const auto commit_and_register = [&](std::uint64_t offset, std::uint64_t bytes) {
+        if (VirtualAlloc(static_cast<std::byte*>(reserved) + offset, static_cast<SIZE_T>(bytes),
+                         MEM_COMMIT, PAGE_READWRITE) == nullptr) {
+            return false;
+        }
+        // Portable: the pages stay locked for every context in the process, which is what makes the
+        // uploader's copy engine able to read them. NOT Mapped: a partial mapping has no single Device
+        // base, and publishing one is the failure this allocator exists to remove.
+        const cudaError_t status = cudaHostRegister(static_cast<std::byte*>(reserved) + offset,
+                                                    static_cast<std::size_t>(bytes),
+                                                    cudaHostRegisterPortable);
+        if (status != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        return true;
+    };
+    const std::uint64_t pin = std::min<std::uint64_t>(pin_bytes, len) / granule * granule;
+    std::uint64_t pinned = 0;
+    std::uint64_t used_slice = 0;
+    int           slices = 0;
+    bool          whole  = false;
+    if (pin != 0) {
+        if (commit_and_register(0, pin)) {
+            pinned = pin;
+            whole  = true;
+        } else {
+            // The ladder: one piece at a time, stopping at the first refusal. Nothing has to be
+            // released - cudaHostRegister leaves nothing locked when it fails - and the pages stay
+            // committed, which the reservation owns either way.
+            const std::uint64_t slice =
+                std::max<std::uint64_t>(granule, (slice_bytes / granule) * granule);
+            used_slice = slice;
+            for (std::uint64_t offset = 0; offset < pin; offset += slice) {
+                const std::uint64_t piece = std::min(slice, pin - offset);
+                if (!commit_and_register(offset, piece)) { break; }
+                pinned = offset + piece;
+                ++slices;
+            }
+        }
+    }
+    block.host               = reserved;
+    block.device             = nullptr; // by construction: see the note above
+    block.bytes              = len;
+    block.pageable           = true;
+    block.pinned_bytes       = pinned;
+    block.pinned_slice_bytes = whole ? 0 : used_slice;
+    std::fprintf(stderr,
+                 "[host] pinned prefix: pinned=%llu MiB (%llu MiB asked) / pageable=%llu MiB | "
+                 "whole=%d slices=%d | the tail is staged through the pinned slab, the alias is not "
+                 "published\n",
+                 static_cast<unsigned long long>(pinned >> 20),
+                 static_cast<unsigned long long>(pin >> 20),
+                 static_cast<unsigned long long>((len - pinned) >> 20), whole ? 1 : 0, slices);
+    std::fflush(stderr);
     return block;
 #endif
 }

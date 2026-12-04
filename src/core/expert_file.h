@@ -142,6 +142,16 @@ public:
     // there - same bytes, same destination, the staging slab the artifact path already uses. A
     // pinned/mapped arena answers true and keeps the direct copy it always had.
     virtual bool arena_dma_ready() const noexcept { return true; }
+    // V13-AB: the same question per expert, for a tier whose block is only PARTLY locked. A registered
+    // prefix answers true and is copied directly; a slot past it answers false and is staged. The
+    // per-expert form defaults to the block-wide answer, so a source that has no partial state keeps
+    // its single virtual call.
+    virtual bool arena_image_dma_ready(std::uint32_t bank,
+                                       std::uint32_t expert) const noexcept {
+        (void)bank;
+        (void)expert;
+        return arena_dma_ready();
+    }
     // port (sm_89): the copies that were handed out by arena_image() have landed.
     //
     // Handing out that pointer is the moment a slot stops being "a slot I may reuse" and becomes "bytes

@@ -2360,7 +2360,9 @@ std::vector<std::uint64_t> bank_generation;
                             return value == nullptr || std::strcmp(value, "0") != 0;
                         }();
                         const bool stage_source =
-                            stage_pageable && !arena_source->arena_dma_ready() && deferred != nullptr &&
+                            stage_pageable &&
+                            !arena_source->arena_image_dma_ready(key.bank, key.expert) &&
+                            deferred != nullptr &&
                             staging != nullptr && arena_bytes <= max_entry_bytes &&
                             staging_slot + max_entry_bytes <= staging->size();
                         ++stat_push;

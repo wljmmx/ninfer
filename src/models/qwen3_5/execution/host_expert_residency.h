@@ -92,6 +92,20 @@ struct HostArenaBlock {
     // `pageable` is the only thing that distinguishes them downstream: a pageable block publishes no
     // Device alias (block.device stays null), which is exactly what the split path already keys on to
     // send every host route through an upload.
+    //
+    // V13-AB: `pinned_bytes` is the PREFIX of a reserved block that was committed and registered
+    // (cudaHostRegister) at construction - the Strata three-state source. The prefix is locked, so a
+    // Device copy leaves from it directly; everything past it stays ordinary RAM and is staged
+    // through the uploader's pinned slab. A block with 0 < pinned_bytes < bytes is deliberately NOT
+    // mapped: `device` stays null, so no host_direct placement can be built over a range half of
+    // which the Device cannot address. Measured on this box: the mapped whole-block variant made
+    // every host route a per-line PCIe read (397.6 tok/s prefill), while the staged upload from the
+    // same bytes ran 968.6 - the alias is the trap, not the lock.
+    std::uint64_t pinned_bytes = 0;
+    // V13-AB: the ladder's piece size when the whole-prefix registration was refused. Zero means
+    // `pinned_bytes` was registered as one range; otherwise it is a run of equal pieces that has to
+    // be released piece by piece (cudaHostUnregister names one registered range, not a span).
+    std::uint64_t pinned_slice_bytes = 0;
     bool pageable = false;
 };
 
@@ -117,6 +131,28 @@ struct HostArenaOwner {
     ~HostArenaOwner() {
         if (block.host == nullptr) { return; }
         if (block.pageable) {
+            // V13-AB: a registered prefix is ours to release before the reservation goes away. The
+            // registration is a driver resource, not a page attribute: releasing the reservation
+            // without it leaves the pages charged to the process.
+            if (block.pinned_bytes != 0) {
+                const std::uint64_t slice = block.pinned_slice_bytes != 0
+                                                ? block.pinned_slice_bytes
+                                                : block.pinned_bytes;
+                for (std::uint64_t offset = 0; offset < block.pinned_bytes; offset += slice) {
+                    const std::uint64_t piece =
+                        std::min<std::uint64_t>(slice, block.pinned_bytes - offset);
+                    const cudaError_t unregistered = cudaHostUnregister(
+                        static_cast<std::byte*>(block.host) + offset);
+                    if (unregistered != cudaSuccess) {
+                        std::fprintf(stderr, "[warm] pinned prefix unregister failed for %p (%s)\n",
+                                     static_cast<std::byte*>(block.host) + offset,
+                                     cudaGetErrorString(unregistered));
+                        std::fflush(stderr);
+                        (void)cudaGetLastError();
+                    }
+                    if (piece == 0) { break; }
+                }
+            }
             // A pageable block was reserved, not locked, so there is nothing to unpin: releasing the
             // reservation is the whole release. Done with the same discipline as the pinned branch -
             // report the failure rather than swallow it, because a leaked reservation here is what
@@ -318,6 +354,23 @@ public:
             // each slot on first fill, and no Device alias is ever published (block.device is null by
             // construction, and the pending pointer therefore stays null too).
             pinned_               = !block.pageable;
+            // V13-AB: the prefix a reserved block registered at construction. It is the only part of
+            // a pageable block a Device copy may leave from directly; every slot past it is staged.
+            pinned_bytes_ = pinned_ ? arena_bytes_
+                                    : std::min<std::uint64_t>(block.pinned_bytes, arena_bytes_);
+            if (pinned_bytes_ != 0 && pinned_bytes_ < arena_bytes_) {
+                std::uint32_t pinned_slots = 0;
+                for (std::uint32_t slot = 0; slot < slot_capacity_; ++slot) {
+                    if (slot_offset_[slot] + slot_stride_[slot] <= pinned_bytes_) { ++pinned_slots; }
+                }
+                std::fprintf(stderr,
+                             "[warm] pinned prefix covers %u of %u slots (%.2f of %.2f GiB); the rest "
+                             "is pageable and staged\n",
+                             pinned_slots, slot_capacity_,
+                             static_cast<double>(pinned_bytes_) / 1073741824.0,
+                             static_cast<double>(arena_bytes_) / 1073741824.0);
+                std::fflush(stderr);
+            }
             // Ledger 130: pin the tier, but do NOT publish the Device alias. With the alias up the
             // kernels read host rows over PCIe one line at a time - measured 200.2 tok/s against
             // 634.2 on the pageable arm with only a third of the host time and a 13.4% residual,
@@ -327,12 +380,14 @@ public:
             if (std::getenv("NINFER_HOST_NO_ALIAS") != nullptr) { arena_device_pending_ = nullptr; }
             std::fprintf(stderr,
                          "[warm] arena block taken: kind=%s bytes=%llu slots=%u routed=%u "
-                         "device_alias=%s (published on first use)\n",
-                         block.pageable ? "pageable" : "pinned",
+                         "pinned=%llu MiB device_alias=%s (published on first use)\n",
+                         pinned_ ? "pinned"
+                                 : (pinned_bytes_ != 0 ? "pinned-prefix"
+                                                       : "pageable"),
                          static_cast<unsigned long long>(arena_bytes_), slot_capacity_,
-                         routed_capacity_,
-                         !block.pageable ? (block.device != nullptr ? "pending" : "absent")
-                                         : "none-by-design");
+                         routed_capacity_, static_cast<unsigned long long>(pinned_bytes_ >> 20),
+                         pinned_ ? (block.device != nullptr ? "pending" : "absent")
+                                 : "none-by-design");
             std::fflush(stderr);
         }
         std::fill(used_dynamic_.begin(), used_dynamic_.end(), std::uint32_t{0});
@@ -1500,6 +1555,19 @@ public:
     // uploader stages those ranges itself, into pinned memory, and the copy engine leaves from there.
     // `pinned_` is the same fact the Device alias is built from, so the two answers cannot disagree.
     [[nodiscard]] bool arena_dma_ready() const noexcept override { return pinned_; }
+    // V13-AB: per-slot form. A partially pinned block answers true only for the slots inside the
+    // registered prefix, so the uploader stages the pageable remainder instead of handing the driver
+    // a pointer it would have to bounce anyway.
+    [[nodiscard]] bool arena_image_dma_ready(std::uint32_t bank,
+                                             std::uint32_t expert) const noexcept override {
+        if (pinned_) { return true; }
+        if (pinned_bytes_ == 0 || bank >= state_.size()) { return false; }
+        const auto& table = state_[bank].slot_of;
+        if (expert >= table.size()) { return false; }
+        const auto slot = table[expert];
+        if (slot == kNone || slot >= slot_offset_.size()) { return false; }
+        return slot_offset_[slot] + slot_stride_[slot] <= pinned_bytes_;
+    }
 
     // port (sm_89): the Device uploader takes a pinned copy from here instead of reading the
     // pageable artifact mapping again. Only banks backed by the arena can answer: a bank addressed
@@ -2053,6 +2121,19 @@ private:
         // The Device alias of a block the caller allocated is published here, on the tier's first
         // use - the same moment the lazy allocation used to create it. Publishing it at
         // construction instead is measurable: see the note on `arena_device_pending_`.
+        // V13-AB: a partially pinned block must not publish an alias. The Device can only address
+        // the registered prefix, and the placement path builds ONE base for the whole tier - a base
+        // that would be silently wrong for every pageable slot. The alias is dropped here, on the
+        // same rule that keeps a pageable block from publishing one.
+        if (arena_device_pending_ != nullptr && pinned_bytes_ < arena_bytes_) {
+            arena_device_pending_ = nullptr;
+            std::fprintf(stderr,
+                         "[host] arena alias withheld: only %.2f of %.2f GiB is registered, so host "
+                         "routes go through the uploader (measured: 397.6 vs 968.6 tok/s prefill)\n",
+                         static_cast<double>(pinned_bytes_) / 1073741824.0,
+                         static_cast<double>(arena_bytes_) / 1073741824.0);
+            std::fflush(stderr);
+        }
         if (arena_device_pending_ != nullptr) {
             arena_device_         = arena_device_pending_;
             arena_device_pending_ = nullptr;
@@ -2072,7 +2153,7 @@ private:
         // each slot pays a zero-fill fault. Touching every page once here moves that cost to startup
         // and leaves the per-layer fill as a plain copy. Off unless asked.
         static const bool precommit_arena = std::getenv("NINFER_ARENA_PRECOMMIT") != nullptr;
-        if (precommit_arena && !arena_precommitted_) {
+        if (precommit_arena && !arena_precommitted_ && pinned_bytes_ >= arena_bytes_) {
             std::memset(arena_, 0, static_cast<std::size_t>(arena_bytes_));
             arena_precommitted_ = true;
             std::fprintf(stderr, "[host] arena precommitted %llu MiB\n",
@@ -2218,6 +2299,9 @@ private:
 
     void commit(std::uint32_t slot) {
         if (pinned_) { return; } // a locked arena is fully committed at allocation
+        // V13-AB: the registered prefix was committed before it was registered, so a slot inside it
+        // needs nothing on first fill.
+        if (slot_offset_[slot] + slot_stride_[slot] <= pinned_bytes_) { return; }
 #if defined(_WIN32)
         if (VirtualAlloc(arena_ + slot_offset_[slot], slot_stride_[slot], MEM_COMMIT,
                          PAGE_READWRITE) == nullptr) {
@@ -2648,6 +2732,9 @@ private:
     std::vector<State> state_;
     std::uint64_t slot_bytes_    = 0;
     std::uint64_t arena_bytes_   = 0;
+    // V13-AB: bytes at the start of the block that are committed and locked. zero when the tier has
+    // no registered prefix; equal to arena_bytes_ only for a whole-block cudaHostAlloc.
+    std::uint64_t pinned_bytes_  = 0;
     bool arena_precommitted_     = false;
     std::byte* arena_            = nullptr;
     // Device-visible alias of `arena_`, same bytes (cudaHostGetDevicePointer). Null on the pageable
