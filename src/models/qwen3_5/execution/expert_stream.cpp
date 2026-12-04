@@ -5009,21 +5009,71 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             } else if (chunk_plan && prefill_step) {
                 plan_was_prefill = false;
             }
-            // P1 issuer-ahead (ledger 162): submit fill for the NEXT bank using THIS layer's
-            // distinct ids as the plan (ledger 117: prev ids cover 72% of next layer's bytes).
-            // The DMA overlaps the next layer's attention; ensure()'s prepare only tops up the delta.
+            // P3y: the ahead fill's byte cap. Left unset this block is ledger 162's shape exactly:
+            // every distinct id of this layer, submitted for every next-layer bank. With
+            // NINFER_HOST_FILL_AHEAD_CAP=N the submission is the top N ids of this layer's route
+            // VOTE ranking - the experts the 4050 tokens actually routed to most are the ones the
+            // next layer is likeliest to route again, so the read leg's bytes follow the reuse
+            // instead of covering a flat 35% of them. The ranking re-sorts ascending before the
+            // submit so the span the tier sees is still a sorted set.
+            // NINFER_HOST_FILL_AHEAD_PICK=id is the negative control: same byte count, plain
+            // ascending ids, no vote information.
+            // NINFER_HOST_FILL_AHEAD_TRACE prints one line a layer with what was submitted.
+            static const std::size_t ahead_cap = [] {
+                const char* v = std::getenv("NINFER_HOST_FILL_AHEAD_CAP");
+                if (v == nullptr || *v == '\0') { return std::size_t{0}; }
+                return static_cast<std::size_t>(std::strtoull(v, nullptr, 10));
+            }();
+            static const bool ahead_pick_id = [] {
+                const char* v = std::getenv("NINFER_HOST_FILL_AHEAD_PICK");
+                return v != nullptr && std::strcmp(v, "id") == 0;
+            }();
+            static const bool ahead_trace = std::getenv("NINFER_HOST_FILL_AHEAD_TRACE") != nullptr;
+            static thread_local std::vector<std::uint32_t> ahead_votes;
+            static thread_local std::vector<std::int32_t> ahead_plan;
             if (async_fill && host_ != nullptr && !split_.empty() && prefill_step &&
                 distinct.size() * 6 >= count_ && ahead_mode != "0") {
                 const auto step_banks = static_cast<std::uint32_t>(split_.size());
+                const std::int32_t* plan_ids = distinct.data();
+                std::size_t plan_size = distinct.size();
+                if (ahead_cap != 0 && distinct.size() > ahead_cap) {
+                    ahead_plan = distinct;
+                    if (!ahead_pick_id) {
+                        ahead_votes.assign(count_, 0);
+                        for (std::size_t i = 0; i < static_cast<std::size_t>(values); ++i) {
+                            const auto id = static_cast<std::uint32_t>(route_ids[i]);
+                            if (id < ahead_votes.size()) { ++ahead_votes[id]; }
+                        }
+                        const auto& votes = ahead_votes;
+                        std::stable_sort(ahead_plan.begin(), ahead_plan.end(),
+                                         [&votes](std::int32_t a, std::int32_t b) {
+                                             return votes[static_cast<std::uint32_t>(a)] >
+                                                    votes[static_cast<std::uint32_t>(b)];
+                                         });
+                    }
+                    ahead_plan.resize(ahead_cap);
+                    std::sort(ahead_plan.begin(), ahead_plan.end());
+                    plan_ids  = ahead_plan.data();
+                    plan_size = ahead_plan.size();
+                }
                 for (const auto& run : split_) {
                     const auto next = run.bank + step_banks;
                     if (next >= host_->bank_count()) { continue; }
                     const auto take =
-                        std::min<std::size_t>(distinct.size(), host_->routed_slots_for_bank(next));
+                        std::min<std::size_t>(plan_size, host_->routed_slots_for_bank(next));
                     if (take == 0) { continue; }
                     host_->submit_fill(ExpertBankId{next},
-                                       std::span<const std::int32_t>(distinct.data(), take),
+                                       std::span<const std::int32_t>(plan_ids, take),
                                        /*ahead=*/true);
+                }
+                if (ahead_trace) {
+                    std::fprintf(stderr,
+                                 "[ahead-trace] bank=%u tokens=%d values=%zu distinct=%zu plan=%zu "
+                                 "cap=%zu pick=%s\n",
+                                 split_.front().bank, tokens, static_cast<std::size_t>(values),
+                                 distinct.size(), plan_size, ahead_cap,
+                                 ahead_pick_id ? "id" : "vote");
+                    std::fflush(stderr);
                 }
             }
         }

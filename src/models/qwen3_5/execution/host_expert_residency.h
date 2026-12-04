@@ -1218,6 +1218,8 @@ public:
         }
         fill_jobs_.clear();
         fill_spans_.clear();
+        std::size_t hits_here = 0; // P3y: how many targets this fill found already resident
+        std::uint64_t hits_bytes = 0; // P3y: the bytes those hits did NOT have to read
         {
             std::lock_guard<std::mutex> guard(mutex_);
             auto& s = state_[index];
@@ -1266,6 +1268,8 @@ public:
                     prefetched_[slot] = 0;
                 } else {
                     ++stats_.hits;
+                    ++hits_here;
+                    hits_bytes += files_[index].experts[expert].image_bytes;
                     if (prefetched_[slot] != 0) {
                         prefetched_[slot] = 0;
                         ++prefetch_hits_;
@@ -1392,13 +1396,17 @@ public:
                 const auto moved = deep_bytes.load();
                 std::fprintf(stderr,
                              "[host-fill-io] bank=%u experts=%zu lanes=%zu depth=%u bytes=%.1fMB "
-                             "ms=%.1f gbps=%.2f | cum bytes=%.1fMB ms=%.0f gbps=%.2f\n",
+                             "ms=%.1f gbps=%.2f targets=%zu jobs=%zu hits=%zu hitmb=%.1f spec=%d "
+                             "| cum bytes=%.1fMB ms=%.0f gbps=%.2f\n",
                              index, experts.size(), threads, fill_depth_,
                              static_cast<double>(moved) / (1024.0 * 1024.0),
                              read_seconds * 1000.0,
                              read_seconds > 0.0
                                  ? static_cast<double>(moved) / read_seconds / 1e9
                                  : 0.0,
+                             experts.size(), fill_jobs_.size(), hits_here,
+                             static_cast<double>(hits_bytes) / (1024.0 * 1024.0),
+                             speculative ? 1 : 0,
                              static_cast<double>(fill_io_bytes_) / (1024.0 * 1024.0),
                              fill_io_seconds_ * 1000.0,
                              fill_io_seconds_ > 0.0
