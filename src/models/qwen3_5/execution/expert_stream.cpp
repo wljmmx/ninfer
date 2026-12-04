@@ -2671,6 +2671,11 @@ void ExpertStream::plan_next_layer(std::span<const std::int32_t> ids, std::uint3
     plan_keys_  = keys.size();
     ++plan_calls_;
     cache_->prepare(keys, upload_stream());
+    // Ledger 128 (withdrawn): walking the pipeline here too - `cache_->pump_uploads(upload_stream())`
+    // - made the 4K prefill 5.0 s -> 2.8 s, but the generated token changed (The -> !): a turn pumped
+    // under layer L names its pool slot as of L, and L+1's `set_resident_experts` is free to reuse it,
+    // so the DMA and the tier's fill can land in a slot another expert now owns. The speed is real,
+    // the result is not; it needs the layer's slot set reserved before anything is pumped. Reverted.
     if (std::getenv("NINFER_PLAN_DEBUG") != nullptr) {
         std::fprintf(stderr, "[plan] layer=%u keys=%zu (votes=%zu capped>=%zu skipped=%zu) ids=%zu\n",
                      plan_layer_, keys.size(), candidates.size(), max_keys, skipped, ids.size());

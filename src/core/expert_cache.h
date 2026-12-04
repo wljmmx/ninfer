@@ -304,6 +304,14 @@ void prepare(std::span<const ExpertCacheKey> required, cudaStream_t stream = nul
     // not need a device-wide sync between a layer's copies and its kernel.
     void wait_for_progress(cudaStream_t stream = nullptr);
 
+    // Ledger 128: the non-blocking twin of `wait_for_progress`. It walks the same pipeline - pick,
+    // hand to the preparer, submit every turn whose blocks are already attested - and returns as soon
+    // as the next step would have to WAIT, either because the depth is full or because the head turn
+    // is still staging. A caller can therefore start a layer's copies from a point where the GPU is
+    // already busy (the L+1 planner) instead of paying the whole drain at the next layer's front.
+    // Publishing stays on this thread: `submit_upload_turn` writes the step thread's entries.
+    void pump_uploads(cudaStream_t stream = nullptr);
+
     // Pool offset of a published expert, or nullopt when it is not resident.
     [[nodiscard]] std::optional<std::uint64_t> offset(ExpertCacheKey key) const;
 

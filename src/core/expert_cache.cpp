@@ -5373,6 +5373,28 @@ ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
     }
 }
 
+void ExpertCache::pump_uploads(cudaStream_t stream) {
+    // Ledger 128: the pipeline without the wait. `progress()` is deliberately the blocking shape -
+    // its callers are the layer's front, which cannot return before the bytes land - so the planner
+    // (which must not stall the GEMM it is running under) uses this instead: pick and submit as long
+    // as the next step is free, then return. `submit_upload_turn` still refuses to jump the queue,
+    // so the turns are issued in pick order and each one is still popped exactly once.
+    if (stream == nullptr) { stream = impl_->upload_stream; }
+    if (impl_->capture_active) { return; }
+    for (;;) {
+        if (!impl_->stage_inflight.empty()) {
+            if (impl_->stage_head_done()) {
+                (void)submit_upload_turn(stream);
+                continue;
+            }
+            if (pick_upload_turn(stream) > 0) { continue; }
+            return;
+        }
+        if (pick_upload_turn(stream) > 0) { continue; }
+        return;
+    }
+}
+
 int ExpertCache::pick_upload_turn(cudaStream_t stream) {
     // Ledger 119: the naming half, and it is the ONLY half that reads a slot table. Everything below
     // until the hand-off decides what moves and to which address; the bytes are moved by the
@@ -5873,6 +5895,18 @@ void ExpertCache::wait_for_progress(cudaStream_t stream) {
         ++rounds;
         staged_total += state.submitted_batches;
         if (state.required_published) { break; }
+    }
+    // Ledger 128: `submit_upload_turn` orders each turn's DMA on the stream it was handed. A turn the
+    // planner pumped was handed the planner's stream, so this consumer would otherwise read the pool
+    // without any ordering behind those bytes - which showed up as a different token, not as a crash.
+    // Re-ordering every still-pending turn here costs one wait per turn and is free once it landed.
+    if (!impl_->capture_active) {
+        cudaStream_t consumer = stream != nullptr ? stream : impl_->upload_stream;
+        for (std::size_t i = 0; i < impl_->upload_turns; ++i) {
+            if ((impl_->turn_pending_bits & (1u << i)) == 0) { continue; }
+            if (impl_->turn_event[i] == nullptr) { continue; }
+            (void)cudaStreamWaitEvent(consumer, impl_->turn_event[i], 0);
+        }
     }
     // ledger 103: the copies are on their own stream now, so the compute stream's queue no longer
     // implies they landed. ledger 104: the host no longer waits for the tail here either - the
