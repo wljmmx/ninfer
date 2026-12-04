@@ -1301,7 +1301,10 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                     }
                 }
                 rows += complement.size();
-                if (b + 1 == descs.size()) { residency->close_for_ring(); }
+                if (b + 1 == descs.size()) {
+                    residency->lock_remaining_in_ram();
+                    residency->close_for_ring();
+                }
             }
             std::fprintf(stderr, "[ring2] tier fill: %llu rows, %llu addressable, %zu banks, %.1f s\n",
                          static_cast<unsigned long long>(rows),

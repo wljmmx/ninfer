@@ -1011,6 +1011,43 @@ public:
     // V13-AQ: close the tier to further fills (see fill_locked). Set after the load-time complement fill.
     bool ring_tier_closed_ = false;
     void close_for_ring() noexcept { ring_tier_closed_ = true; }
+
+    // V13-AS: Strata keeps the part it could not cudaHostRegister RESIDENT with a working-set lock
+    // (pinned.cu, the branch after the sliced registration). Without one, Windows trims those pages
+    // and the feed reads them back cold - measured on this box: the same slots read 1.49 GB/s on the
+    // first pass and 26.96 GB/s on the second, and every layer whose rows sit in the unregistered tail
+    // costs 300-528 ms instead of 40. VirtualLock only works on COMMITTED pages, so this must run
+    // after the fill, not with the allocator.
+    std::uint64_t lock_remaining_in_ram() {
+#if defined(_WIN32)
+        if (arena_ == nullptr || arena_bytes_ <= pinned_bytes_) { return 0; }
+        const std::uint64_t start = pinned_bytes_;
+        std::uint64_t locked = 0;
+        std::uint64_t step = 1ull << 30;
+        while (start + locked < arena_bytes_) {
+            const std::uint64_t want = std::min<std::uint64_t>(step, arena_bytes_ - start - locked);
+            if (VirtualLock(arena_ + start + locked, static_cast<SIZE_T>(want)) != 0) {
+                locked += want;
+                continue;
+            }
+            (void)GetLastError();
+            if (step > (32ull << 20)) {
+                step /= 2;
+                continue;
+            }
+            break;
+        }
+        std::fprintf(stderr,
+                     "[host] working-set lock: %llu MiB of %llu MiB pageable remainder (step %llu MiB)\n",
+                     static_cast<unsigned long long>(locked >> 20),
+                     static_cast<unsigned long long>((arena_bytes_ - start) >> 20),
+                     static_cast<unsigned long long>(step >> 20));
+        std::fflush(stderr);
+        return locked;
+#else
+        return 0;
+#endif
+    }
     void ensure_scored(ExpertBankId bank, std::span<const std::int32_t> experts,
                        const float* scores, bool static_fill = false) {
         // V10-85: the same read leg as ensure(), and the one the fused path calls (the split form
