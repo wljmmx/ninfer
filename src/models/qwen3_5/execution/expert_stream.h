@@ -1220,6 +1220,11 @@ private:
     std::uint64_t plan_keys_  = 0;
     std::uint64_t plan_calls_ = 0;
     std::uint32_t plan_layer_ = 0xffffffffu;
+    // V13 P3q probe: the addresses the plan froze when it seated this stream's next-layer set. The
+    // check at the layer's own install asks whether those addresses survived - a frozen address that
+    // moved is the one thing an early copy cannot survive (it lands at the old one).
+    std::vector<ExpertCacheKey> plan_frozen_keys_;
+    std::vector<std::uint32_t> plan_frozen_slots_;
     // Per-expert byte offsets the kernel adds to each plane base. Uniform today, but the kernel
     // already addresses through this table, so a partial resident set only has to rewrite entries.
     std::vector<std::uint64_t> offsets_;

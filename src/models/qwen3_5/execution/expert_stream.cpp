@@ -2605,6 +2605,103 @@ void ExpertStream::note_routes(std::span<const std::int32_t> ids) {
 // router - which is the only host work that can hide a 254 MB tier read.
 void ExpertStream::plan_next_layer(std::span<const std::int32_t> ids, std::uint32_t tokens) {
     if (cache_ == nullptr || split_.empty() || ids.empty() || tokens == 0) { return; }
+    // V13 P3q: the plan is an ADDRESS or it is nothing. `prepare()`/`prefetch()` both drop every key
+    // that has no pool slot (`slot_of[bank][expert] == kAbsentSlot`), so a plan built at the
+    // predecessor's tail queues no copy at all until this layer's own install seats the set - which is
+    // why P3m/P3p measured neutral and why the pump arm (P3n) had to address through the entry table
+    // it was about to have rewritten. So install the set HERE, in the order ensure_split() will ask for
+    // it (router order first, hot-score fill after), and let the copies follow the slots the install
+    // just froze: the slot a planned key gets is the slot the layer's own set_resident keeps, because
+    // that call never moves an expert that stays in the wanted set.
+    //
+    // This is safe against the layer still in flight: the prediction path synchronised the execution
+    // stream to read the ids back, so nothing this layer launched can still be reading these slots.
+    // A planned key that the layer's install ends up evicting loses its ready bit and its demand read
+    // falls back to the host tier - slower, never stale. A slot handed to another expert at the
+    // install is re-uploaded by the demand front, and that copy is queued after the plan's on the same
+    // upload stream, so the last bytes to land are always the right ones.
+    static const bool seat_plan = []() {
+        const char* value = std::getenv("NINFER_PLAN_SEAT");
+        return value == nullptr || value[0] != '0';
+    }();
+    if (seat_plan) {
+        std::array<std::vector<std::uint32_t>, 3> routes;
+        std::array<std::vector<std::uint8_t>, 3> chosen;
+        std::array<std::uint32_t, 3> banks{};
+        for (std::size_t index = 0; index < split_.size(); ++index) {
+            chosen[index].assign(count_, 0);
+            routes[index].reserve(ids.size() / 8U + 16U);
+            banks[index] = split_[index].bank;
+        }
+        for (const auto id : ids) {
+            if (id < 0) { continue; }
+            const auto expert = static_cast<std::uint32_t>(id);
+            if (expert >= count_) { continue; }
+            for (std::size_t index = 0; index < split_.size(); ++index) {
+                if (chosen[index][expert] != 0) { continue; }
+                // Marked before the filter, exactly as ensure_split() marks it: the CPU-only expert
+                // is not part of the set, and a later repeat must not add it back.
+                chosen[index][expert] = 1;
+                if (!split_cpu_only_[index].empty() && split_cpu_only_[index][expert] != 0) { continue; }
+                routes[index].push_back(expert);
+            }
+        }
+        std::vector<ExpertCacheKey> keys;
+        keys.reserve(ids.size() / 8U * split_.size());
+        std::array<std::size_t, 3> seated{};
+        cache_->begin_step(std::span<const std::uint32_t>(banks.data(), split_.size()));
+        for (std::size_t index = 0; index < split_.size(); ++index) {
+            if (routes[index].empty()) { continue; }
+            // P3q: grow this bank's window to its whole static run BEFORE freezing addresses. The
+            // layer's own install asks place_window() for its demand, and a growth that cannot extend
+            // in place relocates the window - evict_window() frees every seat of the bank, so every
+            // address the plan froze moves and every byte it moved has to move again. With the window
+            // already at the static share, the install (want <= capacity) returns early and the frozen
+            // addresses survive; the cost is that a window can no longer borrow beyond its own run.
+            (void)cache_->preset_window(banks[index], cache_->resident_capacity(banks[index]));
+            (void)cache_->set_resident_experts(banks[index], routes[index],
+                                               static_cast<std::uint32_t>(routes[index].size()));
+            for (const auto expert : routes[index]) {
+                keys.push_back(ExpertCacheKey{banks[index], expert});
+            }
+            seated[index] = routes[index].size();
+        }
+        plan_layer_ = split_.front().bank / 3U;
+        plan_keys_ = keys.size();
+        ++plan_calls_;
+        // V13 P3q probe: remember the addresses the seat actually handed out.
+        plan_frozen_keys_.clear();
+        plan_frozen_slots_.clear();
+        for (const auto& key : keys) {
+            const auto slot = cache_->expert_slot(key.bank, key.expert);
+            if (!slot.has_value()) { continue; }
+            plan_frozen_keys_.push_back(key);
+            plan_frozen_slots_.push_back(*slot);
+        }
+        static const bool plan_upload = []() {
+            const char* value = std::getenv("NINFER_PLAN_UPLOAD");
+            return value == nullptr || value[0] != '0';
+        }();
+        if (plan_upload && !keys.empty()) { cache_->prefetch(keys, upload_stream()); }
+        if (std::getenv("NINFER_PLAN_DEBUG") != nullptr) {
+            std::fprintf(stderr,
+                         "[plan] layer=%u keys=%zu seated %zu/%zu/%zu routes %zu/%zu/%zu ids=%zu "
+                         "tokens=%u seat=%u/%u cap=%u/%u\n",
+                         plan_layer_, keys.size(), seated[0], seated[1], seated[2], routes[0].size(),
+                         routes[1].size(), routes[2].size(), ids.size(), tokens,
+                         cache_->seat_count(banks[0]), cache_->seat_count(banks[1]),
+                         cache_->resident_capacity(banks[0]), cache_->resident_capacity(banks[1]));
+            if (plan_layer_ < 2) {
+                std::fprintf(stderr, "[plan] layer=%u ids[0..15]=", plan_layer_);
+                for (std::size_t i = 0; i < ids.size() && i < 16; ++i) {
+                    std::fprintf(stderr, "%d ", ids[i]);
+                }
+                std::fprintf(stderr, "\n");
+            }
+            std::fflush(stderr);
+        }
+        return;
+    }
     // The plan pays a byte for every key it queues, and the prediction is a union over all tokens:
     // the distinct set of a 4050-token layer runs to ~320 experts per bank against ~136 that the
     // real router picks. Queueing the whole union costs 2.4x the bytes it saves, which is exactly
@@ -5031,6 +5128,66 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         (void)cache_->set_resident_experts(split_[index].bank,
                                            std::span<const std::uint32_t>(wanted[index]),
                                            static_cast<std::uint32_t>(wanted[index].size()));
+    }
+    // V13 P3q probe: did the seat survive this layer's own install? `moved` keys are the ones whose
+    // address changed between the plan and the demand - an early copy for them landed at the old
+    // address, and the only thing that can save the layer is a demand re-upload. `gone` keys were
+    // evicted by the install (the demand front has to fetch them). `unseated` counts the wanted keys
+    // the prediction did not name at all.
+    if (std::getenv("NINFER_PLAN_CHK") != nullptr && !plan_frozen_keys_.empty()) {
+        std::size_t moved = 0, gone = 0, unready = 0, landed = 0;
+        std::array<std::vector<std::uint8_t>, 3> predicted;
+        for (std::size_t index = 0; index < split_.size(); ++index) {
+            predicted[index].assign(static_cast<std::size_t>(count_), 0);
+        }
+        for (const auto& key : plan_frozen_keys_) {
+            for (std::size_t index = 0; index < split_.size(); ++index) {
+                if (split_[index].bank == key.bank && key.expert < count_) {
+                    predicted[index][key.expert] = 1;
+                }
+            }
+        }
+        std::size_t wanted_seated = 0, wanted_total = 0;
+        for (std::size_t index = 0; index < split_.size() && install; ++index) {
+            for (const auto expert : wanted[index]) {
+                ++wanted_total;
+                if (expert < count_ && predicted[index][expert] != 0) { ++wanted_seated; }
+            }
+        }
+        // P3q: how much of THIS layer's actual routed set the L-1-tail prediction named. `wanted` also
+        // carries the previous set's fill, so the routed overlap is the number the plan is worth.
+        std::size_t route_total = 0, route_hit = 0;
+        for (std::size_t index = 0; index < split_.size(); ++index) {
+            std::vector<std::uint8_t> seen(static_cast<std::size_t>(count_), 0);
+            for (std::size_t i = 0; i < values; ++i) {
+                if (route_ids[i] < 0) { continue; }
+                const auto expert = static_cast<std::uint32_t>(route_ids[i]);
+                if (expert >= count_ || seen[expert] != 0) { continue; }
+                seen[expert] = 1;
+                ++route_total;
+                if (predicted[index][expert] != 0) { ++route_hit; }
+            }
+        }
+        for (std::size_t k = 0; k < plan_frozen_keys_.size(); ++k) {
+            const auto& key = plan_frozen_keys_[k];
+            const auto now  = cache_->expert_slot(key.bank, key.expert);
+            if (!now.has_value()) {
+                ++gone;
+                continue;
+            }
+            if (*now != plan_frozen_slots_[k]) { ++moved; }
+            if (cache_->offset(key).has_value()) { ++landed; }
+            if (!cache_->offset(key).has_value()) { ++unready; }
+        }
+        std::fprintf(stderr,
+                     "[planchk] layer=%u frozen=%zu moved=%zu gone=%zu landed=%zu unready=%zu "
+                     "wanted=%zu predicted=%zu route=%zu/%zu seat=%u/%u cap=%u/%u\n",
+                     plan_layer_, plan_frozen_keys_.size(), moved, gone, landed, unready,
+                     wanted_total, wanted_seated, route_hit, route_total,
+                     cache_->seat_count(split_[0].bank),
+                     cache_->seat_count(split_[1].bank), cache_->resident_capacity(split_[0].bank),
+                     cache_->resident_capacity(split_[1].bank));
+        std::fflush(stderr);
     }
     // Feed after every run's install (the split form's three runs all see the settled pool), and
     // before the publish that names the rows. It is called even when `required_` is empty so the

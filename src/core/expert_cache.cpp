@@ -555,6 +555,8 @@ std::vector<std::uint64_t> bank_generation;
     std::uint64_t stat_ram_bytes   = 0;
     std::uint64_t stat_ssd_bytes   = 0;
     std::uint64_t stat_ondemand    = 0;
+    // P3q: turns whose picked address was gone by submit time (the publish refuses them).
+    std::uint64_t stat_stale_publishes = 0;
     std::uint64_t turn_ram_bytes   = 0;
     std::uint64_t turn_ssd_bytes   = 0;
     std::uint64_t turn_ondemand    = 0;
@@ -654,6 +656,11 @@ std::vector<std::uint64_t> bank_generation;
         // half, after the DMA has been issued on the copy stream and the consumer stream told to wait
         // for it - never at pick time, which is up to `stage_depth-1` turns earlier.
         std::vector<ExpertCacheKey> publish;
+        // P3q: the pool slot each `publish` entry was ADDRESSED to when this turn was picked. The
+        // submit runs a turn or more later; if the entry's slot has MOVED by then (the next layer's
+        // install can re-seat it), the DMA landed at the old address and the key must not be published
+        // ready - a ready key whose bytes are elsewhere is exactly the pumped arm's wrong token.
+        std::vector<std::uint32_t> publish_slots;
         std::size_t picked = 0;
         std::uint64_t bytes = 0;
         // Turn-level "the preparer attempted every block": the ahead decision reads this; the
@@ -3053,7 +3060,8 @@ std::vector<std::uint64_t> bank_generation;
                     std::vector<StageRead>* reads = nullptr,
                     std::vector<std::shared_ptr<StageBlock>>* read_blocks = nullptr,
                     std::vector<std::size_t>* slots = nullptr,
-                    std::vector<ExpertCacheKey>* publish = nullptr) {
+                    std::vector<ExpertCacheKey>* publish = nullptr,
+                    std::vector<std::uint32_t>* publish_slots = nullptr) {
         // Ledger 132 probe: how long ONE upload_one call takes. It runs once per (bank,expert) -
         // about 540 times a layer - so 94 us here would be the whole 76 ms/layer of ffn host time.
         // RAII so every early return is counted. The getenv is hoisted into a static on purpose:
@@ -3118,6 +3126,7 @@ std::vector<std::uint64_t> bank_generation;
         const auto publish_here = [&] {
             if (publish != nullptr) {
                 publish->push_back(key);
+                if (publish_slots != nullptr) { publish_slots->push_back(slot); }
                 entry.queued = true;
             } else {
                 entry.ready    = true;
@@ -5564,7 +5573,8 @@ int ExpertCache::pick_upload_turn(cudaStream_t stream) {
         for (std::size_t i = 0; i < picked; ++i) {
             impl_->upload_one({pick_bank[i], pick_expert[i]}, stream, false, pick_staging[i], &batch,
                               cover_base, cover_lo, cover_end, &turn->copies, &turn->copy_blocks,
-                              &turn->reads, &turn->read_blocks, &turn->slots, &turn->publish);
+                              &turn->reads, &turn->read_blocks, &turn->slots, &turn->publish,
+                              &turn->publish_slots);
             // The bytes this key actually copies: the bank's payload, not its slot stride.
             turn_bytes += impl_->banks[pick_bank[i]].payload_bytes;
             ++staged;
@@ -5832,7 +5842,20 @@ std::uint32_t ExpertCache::submit_upload_turn(cudaStream_t stream) {
     // is ordered after them - does an expert count as resident. `offset()` and the Device tables are
     // read by the step thread immediately after this call, and every entry named here has its bytes
     // either DMA'd by an op issued above or already in the pool from an op issued here.
-    for (const auto& key : staged_turn->publish) {
+    for (std::size_t i = 0; i < staged_turn->publish.size(); ++i) {
+        const auto& key = staged_turn->publish[i];
+        // P3q: the pick addressed this key at `publish_slots[i]`. If the slot table moved since (the
+        // next layer's install re-seats a set, and a seat that leaves frees its slot), the bytes this
+        // turn copied are at the OLD address, so publishing ready would hand the layer a slot that
+        // holds another expert's image - silent wrong weights. Leave the key unready instead: the
+        // demand front re-picks it, and that pick is later in this same stream order, so its bytes are
+        // the last ones to land.
+        const auto slot_now = impl_->slot_of[key.bank][key.expert];
+        if (slot_now == kAbsentSlot || slot_now != staged_turn->publish_slots[i]) {
+            ++impl_->stat_stale_publishes;
+            impl_->entries[impl_->index(key)].queued = false;
+            continue;
+        }
         auto& published        = impl_->entries[impl_->index(key)];
         published.ready        = true;
         published.queued       = false;
@@ -5840,6 +5863,17 @@ std::uint32_t ExpertCache::submit_upload_turn(cudaStream_t stream) {
         ++impl_->uploads;
     }
     staged_turn->publish.clear();
+    staged_turn->publish_slots.clear();
+    // P3q probe: a non-zero count here is the pumped arm's failure mode, refused instead of silent.
+    if (impl_->stat_stale_publishes != 0 && std::getenv("NINFER_UPLOAD_TIMING") != nullptr) {
+        static std::uint64_t seen_stale = 0;
+        if (impl_->stat_stale_publishes - seen_stale >= 32) {
+            seen_stale = impl_->stat_stale_publishes;
+            std::fprintf(stderr, "[upload] stale_publishes=%llu (picked address moved before submit)\n",
+                         static_cast<unsigned long long>(seen_stale));
+            std::fflush(stderr);
+        }
+    }
     // A/B switch: NINFER_STAGING_SYNC=1 restores the per-turn barrier the ring replaces, so the two
     // can be measured in one session against the same binary. Across sessions this box's decode rate
     // moves by more than the difference being measured.
