@@ -3212,6 +3212,12 @@ std::size_t ExpertStream::device_admit_ring(const void* device_ids, std::int32_t
 namespace {
 // The layer policy constants, shared with the fused path (see the notes at their use sites there).
 constexpr std::int32_t kSplitSetUpdateTokens = 8;
+// V13 P2.4: the ring's static-complement feed is a streaming shape - it moves the whole complement
+// whatever the routing says - so it only pays from a chunk size where nearly every expert is routed
+// anyway. Below this limit the route-driven feed (the staged shape) is the right one: a 57-token
+// prompt used to stream ~27 GB of complement per chunk. Strata's own staged/streamed crossover on
+// this artifact class is ~1.5-2.3k tokens; 1,536 is the conservative end.
+constexpr std::int32_t kRingComplementMinTokens = 1536;
 // One criterion instead of two constants: a pool that seats fewer than this many experts of a layer
 // cannot hold a layer's working set, so a set built from a prefill is a set decode did not ask for
 // and neither form protects it. Both forms used to spell this number out separately.
@@ -4925,7 +4931,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // layer's validity bitmap is cleared - a stale bitmap would name the previous layer's rows.
     if (ring_layer_active_) {
         cache_->ring_feed_layer(split_.front().bank / 3U, required_, stream,
-                                     tokens > kSplitSetUpdateTokens);
+                                     tokens > kRingComplementMinTokens);
     }
     std::uint32_t host_routes_gate = 0;
     for (std::size_t index = 0; index < split_.size(); ++index) {

@@ -1,0 +1,351 @@
+# v13 Prefill 3500 tok/s：Strata 对标核实与逐项执行计划
+
+> 本文是对 `docs/maintainer/v13-prefill-3500-handoff.md`（提交 `edbd863b8`）的独立复核。
+> 方法：把 handoff 的 S1–S13 / D1–D13 逐条回到 Strata 源码（`H:\TeleAgentWorks\.temp\strata-official`）
+> 与本仓库代码（`H:\TeleAgentWorks\infer-4090-port\infer`，HEAD `edbd863b8`）核对，并用台账
+> 281/284/290/291/292 的实测数据重算目标账。
+>
+> **结论先行：机制对标基本准确；但预算表所用的三个数已过期或自相矛盾，按原计划走 3500 不可达。**
+> 下面给出修正后的账、方向判断和可逐项执行的计划。
+
+---
+
+## 0. 结论摘要
+
+1. **对标本身可信**：S1–S13 与 Strata 源码逐条吻合（§1）；仅三处需要补正——staged/streamed 两档不可混写、pin 是"与加载流水线并行"而不是"加载完再注册"、4K 热态墙是 1.056–1.110 s。
+2. **D 表 3 处需要修正**（§2）：D5（每 job 字节不是常数 600 KB，是 artifact 的 packed stride，逐 bank/逐层 0.41–0.62 MiB）、D7（`issued` 水位其实已有，缺的是批量领取）、D10（`ring_ready_armed` 不在当前树，现存的是 `pred_ring` 预测路径）。
+3. **预算表的数已过期**：handoff 用内核 1,605 ms（台账 289 的"三开关全开" A/B 臂），最新实测是 **1,290 ms**（台账 281/291）；feed 预算写 ≤1.15 s，而 handoff 自己的探针（台账 290）实测加权 feed 是 **1.36–1.49 s**。两个数放一张表，算术上已经装不进 1.157 s。
+4. **按原计划（静态补集 + 按层 pin）的墙钟天花板 ≈ 3.0–3.1k**：当前 pin 21.5 GiB 只覆盖 tier 槽位的 66%，按台账 290 的速率 feed ≈1.2–1.25 s；重叠后 `max(feed, kernel 1.29) ≈ 1.29 s → 3.14k`。要 3500，feed 必须 ≤1.157 s——按 23.9/20.4 两档速率倒推，需要**84% 的字节覆盖（约 27 GiB 可注册）**，且内核 ≤1.157 s。两个条件都不在"当前已达成"之列。
+5. **一条被计划忽略的替代路线**：路由驱动的 30 键/层上传（台账 284）只搬 18.7 MB/层 ≈ 0.9 GB/4K，是静态补集的 1/20；它的墙是 **920 ms 的逐层串行链**（wait 9.6 + ring publish 3.7 + set 0.9 + fill 2.5 ms/层），不是带宽。把它异步化，墙 ≈ kernel + 0.1–0.2 s，比静态补集更接近目标。
+6. **内核是 3500 的天花板**（1.29 → ≤1.157 需 −133 ms）。P5 不能放最后，必须与 feed 工作并行立项。
+
+---
+
+## 1. Strata 对标（S1–S13 逐条核实）
+
+| # | 机制 | Strata 源码（已核对） | 核实结论 / 需补正 |
+|---|---|---|---|
+| S1 | 主机副本：整块 reserve，先整块 `cudaHostRegister(Portable)`，被拒则按层切片注册到首个失败 | `engine/src/core/pinned.cu:1087-1174`（整块 + 阶梯），`:1274-1323`（Deferred 构造 + `register_slices`） | ✅ 成立。**补正**：`register_slices` 是按层**与加载流水线并行**（`ready` 计数逐层放行），不是"全部加载完再注册"——P1.1 的落地顺序要照这个，否则 21 GiB 已触页的注册既慢又可能失败 |
+| S2 | 未注册剩余交给 `platform::lock_resident()` 锁工作集 | `pinned.cu:1139-1143`、`:1167-1169`、`:1311-1320` | ✅ 成立；大页分支认为"不可换出，无需锁" |
+| S3 | 流式量：补集 341/bank × 3 × 48 = 26.9 GB | `engine/include/strata/prefill/share_rules.hpp:38-47`（staged vs streamed 的分界）+ Strata 日志（link 22.7 GB/s、15497/24576 不在卡上） | ✅ 成立。**补正**：26.9 GB 是 Strata **streamed 档**（chunk ≥ limit）的量；staged 档只搬路由用到的专家，两档不可混写成"永远 26.9 GB" |
+| S4 | stage 线程：2–4 个 `strata-stage`，`kRing=16` 块 pinned 缓冲，每块一个 expert blob（~1.74 MB），普通 memcpy | `engine/src/prefill/prefill.cpp:1126-1184`（`Stager::init`）；`kRing = 4 * threads`（`:2546`） | ✅ 成立（1.74 MB 是它工件的大小，不是可调常数） |
+| S5 | 作业领取：`head` 是 `gen<<32\|n<<16\|next` 的 CAS，一次领 batch（≤32，≤kRing） | `prefill.cpp:1253-1263`（`claim`） | ✅ 成立 |
+| S6 | 缓冲回收：job i 复用 buffer `i%kRing` 前等 `issued > i-kRing` 与 `ready[i-kRing]` | `prefill.cpp:1216-1231` | ✅ 成立 |
+| S7 | 发起线程只做 `wait(j)` → `cudaMemcpyAsync` → `issued_one(j)`（记 dma_done 事件） | `prefill.cpp:1298-1309`（`wait`/`issued_one`）；调用点 `:4742、:4850、:4905、:7071、:8816`；memcpy `:1240` | ✅ 成立 |
+| S8 | 跳过未用：`skip(j)` / `pass(j)` 推进水位 | `prefill.cpp:1285、:1289`；调用 `:8668、:8816` | ✅ 成立 |
+| S9 | 提前量：chunk 开头按层序把"全部非驻留"排完，压在注意力半段下；在飞 96–512 blob | `prefill.cpp:4670-4724`（`stream_all` 建全表并 `stager->start`）、`:356-358`（从 limit 起才 stream） | ✅ 成立。**补正**：只有 chunk ≥ limit 才 stream-all；低于 limit 是 staged（读回路由、只取缺失）。这两个档对应两套墙钟模型 |
+| S10 | 同步：每条 copy stream；每个 group/batch 只 wait 一次 | `prefill.cpp:5819、:7122`（handoff 引用，本轮未逐行复核） | ✅ 方向成立（按 group 一次 wait）；行号待复核 |
+| S11 | 缺失判定：主机侧驻留镜像表，无 D2H | `prefill.cpp:4692-4694` | ✅ 成立 |
+| S12 | 速率基准：24.1 GB/s = `cudaMallocHost` 源、256 MiB × 4 bursts、取最快 | `engine/src/program/generate.cpp:2915-2979`（`probe_pcie_h2d_gbps`） | ✅ 成立 |
+| S13 | 层时间预算：1.74 MB/blob、~70 µs；594 MB/层 ÷ 24 GB/s ≈ 25 ms | 由 S4/S12 推出 | ✅ 成立（是推导，不是独立测量） |
+
+**对标层面的两个关键补充**：
+
+- Strata 的 4K 热态墙是 **1.056–1.110 s**、冷态 2.102 s（台账 252），其内核 **1,065 ms**（台账 125）。3500 的参照是它的**热态**，不是冷态。
+- Strata 的 `cudaHostRegister` 在 64 GB 机器上对 31.64 GiB 整块失败，按层切片约 1/3 留 pageable（台账 290 引用）。**这是"为什么必须按层注册"的原始出处**，也是"覆盖不满"的原始出处。
+
+---
+
+## 2. 本项目现状与差异（D1–D13 核实）
+
+| # | 手写结论 | 核实 | 证据 / 修正 |
+|---|---|---|---|
+| D1 | 主机副本按 stride 分类主序，层 slot 分散在 3 个类里，字节前缀盖不住整层 | ✅ **成立**（且比手写更彻底） | `host_expert_residency.h:2277-2353`（`rebuild_layout`：S 段按 bank、D 段按类）；`configure_static_slots` 全仓无调用 → `static_per_bank_` 恒 0 → 补集全部落在 D 的类池。**字节前缀 [0,pin) 覆盖的是"前几个类 × 全部层"**，不是"前几层"——这正解释日志里每层都有一段冷页（`p_lock.err.log` layer 12 `stage_memcpy_ms=1229`） |
+| D2 | pin 覆盖是 `cudaHostRegister` 字节前缀 | ✅ 成立 | `model_instance.cpp:1650-1730`（整段优先、失败按 `layer_slice` 阶梯、`pinned_bytes` 前缀）；`:974-975` 调用，`:943` `layer_slice = host_ask/layers` |
+| D3 | 剩余驻留无（VirtualLock 实测 0 MiB） | ✅ 成立（代码已有，效果为零） | `host_expert_residency.h:1021-1050`（`lock_remaining_in_ram`，1 GiB 步进降到 32 MiB）；`model_instance.cpp:1305` 在最后一个 bank 填完后调用；实测 `[host] working-set lock: 0 MiB of 10894 MiB` |
+| D4 | 大页 4 KiB | ✅ 成立 | `model_instance.cpp:1665` `VirtualAlloc(MEM_RESERVE)` 普通页 |
+| D5 | stage 每 job 600 KB、单线程 3 GB/s vs Strata 1.74 MB / ~25 GB/s | ⚠️ **需修正** | 每 job 字节 = `min(arena_bytes, pitch)`，`pitch` 是 artifact 的 packed stride，**逐 bank/逐层不同**（日志 381–638 MiB ÷ 918–1021 keys ≈ 0.41–0.62 MiB）；`expert_cache.cpp:1285-1320`。600 KB 只是其中一种层。真正的杠杆是 **k 个专家合并成一个 job**（P2），"每 job 字节数"本身不是可调参数 |
+| D6 | 每 job 一次 atomic/条件变量，无批量领取 | ✅ 成立 | `expert_cache.cpp:939-950`（`claim` 一次一个） |
+| D7 | 每 job 一个 `ready`（有），**无 `issued` 水位** | ❌ **不成立** | `expert_cache.cpp:1043-1047` 已有 `issued` 水位；没有 `skip/pass` 是因为 job 列表只含真实 miss（静态补集没有被跳过的项）。差异只在批量领取，不在水位 |
+| D8 | 静态补集全喂，不判"会不会用到" | ✅ 成立 | `expert_stream.cpp:3214` `kSplitSetUpdateTokens=8`；`:4927-4928` `complement_only = tokens > 8` |
+| D9 | 每层计算前同步喂本层 | ✅ 成立 | `expert_stream.cpp:4906-4948`（install → feed → publish → `ring_wait_ready`） |
+| D10 | L+1 提前量试过（每层 armed event），无收益已回退 | ⚠️ **需修正** | 当前树无 `ring_ready_armed`（仅 handoff 文档提到）。现存的是 `pred_ring`（预测下一层路由，`ffn.cpp:1167-1290、:1900-1901`），与"静态补集 L+1"不是同一机制。台账 292 也确认"L+1 提前喂"**本轮未落地**，且直接换静态补集会变成每层 716 MiB 串行 |
+| D11 | 每层主机建表 + 4 KiB H2D | ✅ 成立 | `expert_stream.cpp:4931-4947` 三张表；`expert_cache.cpp:4950-4993`（每 bank 512 项 × 8 B = 4 KiB） |
+| D12 | 主机侧已知（静态补集），无 D2H | ✅ 成立 | 同 D8/D9 |
+| D13 | group 边界每层一次 | ✅ 成立 | `ring_wait_ready` 每层一次（`expert_cache.cpp:4995-5005`） |
+
+**实现状态速览**（对照 handoff 的 P0–P5）：
+
+| 计划项 | 状态 |
+|---|---|
+| P1.1 按层 slot 区间多段注册 | **未实现**（`host_expert_residency.h` 无 `register_layers`） |
+| P1.2 未覆盖尾段 `lock_remaining_in_ram` | **已实现**（`b18eb1e97`），但实测 0 MiB |
+| P2.1 blob 合并 k 专家 | **未实现**（`RingStager::Job` 一个专家） |
+| P2.2 批量领取 | **未实现**（`claim` 一次 1 个） |
+| P2.3 线程上限 4→8 | **未实现**（`start()` 里 `n>4 → 4`，缺省 2） |
+| P3.1 L+1 重叠 | **未实现**（台账 292 明确"本轮未落地"） |
+| P3.2 group 边界 wait | **未实现**（每层一次） |
+| P4 设备侧寻址 | **未实现**（kernel 仍读 `ring_offsets[expert]`，`expert.cuh:88-104`） |
+| P5 内核 | **部分**（289/288/285 已做：dense cuBLAS、requant smem、WS 回退） |
+
+---
+
+## 3. 目标账重算
+
+**目标**：4,052 token / 3500 = **1.157 s**。
+
+| 组成 | handoff 的数 | 复核后的数 | 依据 |
+|---|---|---|---|
+| 内核 | ≤1.05–1.15 s（按 1,605 ms 算） | **1,290 ms 当前**；目标 ≤1.157 s | 台账 281（124 寄存器帽后 1,499.8→1,290.1）、台账 291（"对 1.29 s 内核"）；1,605 ms 是台账 289 的 A/B 臂 |
+| feed（26.9 GB） | ≤1.15 s = 23.4 GB/s | 34/48 层 pinned → **1.36–1.49 s**（18.7–20.4 GB/s） | 台账 290：pinned 23.9 GB/s、pageable 直连 14.5、staging 20.4 |
+| 序言（加载） | 未列 | **1.2–2.8 s（每进程一次）** | 台账 246–248：首个 kernel 在 t=2829 ms，1435 次小 H2D |
+| 冷页惩罚 | 0 | 0（前提是 pin 覆盖到位） | 台账 290/291 |
+
+**三段墙（4K，不含序言）**：
+
+- 不重叠：feed 1.36 + kernel 1.29 = 2.65 s → 1.53k
+- 重叠：max(1.36, 1.29) = 1.36 s → **2.98k**
+- 重叠 + 内核 1.157：max(1.36, 1.157) = 1.36 s → 仍 2.98k（**feed 是约束**）
+- 要 3.5k：feed ≤1.157 **且** kernel ≤1.157
+
+**静态补集能不能把 feed 压到 1.157？** 先看当前覆盖率：`pinned_bytes` 21.5 GiB / 32.4 GiB grant ≈ **66% 的槽位字节**（日志 `[host] pinned prefix` + `[ctl] host tier` 可查）。按台账 290 的两档速率：
+
+```
+0.66 × 26.9 / 23.9 + 0.34 × 26.9 / 19～20.4
+= 0.74 + 0.45～0.48 = 1.19～1.22 s
+```
+
+——与"34/48 层"探针的 1.36 s 同量级（探针的 arena 用 1 MiB pitch，覆盖率只有 71%，且尾段按 33.8 ms/层）。**结论：当前 pin 下 feed ≈1.2–1.36 s，重叠后墙钟 = max(feed, 1.29) ≈ 1.29–1.36 s → 3.0–3.14k。**
+
+要 feed ≤1.157 s，按同样两档速率反解：
+
+```
+x × 26.9/23.9 + (1-x) × 26.9/20.4 ≤ 1.157  ⇒  x ≥ 0.84
+```
+
+即**需要 84% 的字节覆盖**（约 27 GiB 可注册；比当前 21.5 GiB 多 5.5 GiB）。这正是 P0.1 要把 `NINFER_HOST_PIN_GIB` 试到 26/27 的原因：**27 GiB 是静态路线成立与否的分界线**。
+
+**这条路的风险**：1.16 s 依赖三个前提同时成立——(a) tier 的已填页可原地 `cudaHostRegister` 且不劣化；(b) 84% 的注册真的按层连续（qwen4exp 的 down stride 逐层不同）；(c) 尾段 16% 能走 20.4 GB/s 的 staging。任何一条打折，feed 就 >1.2 s，3500 落空。
+
+**替代路线（路由驱动，台账 284）**：
+
+```
+4K 每层只缺 ~30 键 = 18.7 MB/层 ≈ 0.9 GB/4K（静态补集的 1/20）
+墙 = 920 ms 的逐层串行链（wait 9.6 + ring publish 3.7 + set 0.9 + publish 0.2 + fill 2.5 ms/层）
+```
+
+这条路的墙是**串行链**，不是带宽。把 prepare/wait 改成"一层提前 + 双缓冲"（台账 241/242/244 的设计），串行链可降到 ~3–5 ms/层（0.15–0.25 s），墙 ≈ kernel + 小量。**这条路的 3500 门槛只剩内核**，比静态补集少一个 feed 约束。
+
+---
+
+## 4. 方向评估：哪些对、哪些必须改
+
+| 项 | 判断 | 理由与改法 |
+|---|---|---|
+| P0 环境与基线 | ✅ 对，但不完整 | 缺"内核基线"和"逐层墙分解"。P0.2 的 `NINFER_HOST_PIN_GIB=22/24/26` 仍是关键决策点，但要用 **P1.1 之后的按层路径**量，而不是现在的字节前缀 |
+| P1.1 按层注册 | ✅ 机制对，验收口径要改 | 改成"与填充流水线并行注册"（Strata `register_slices` 形状），验收看**字节覆盖率 ≥84%**；"34 层"是探针的 arena 口径，不是 tier 口径 |
+| P1.2 尾段 lock | ⚠️ 环境受限 | `VirtualLock` 实测 0 MiB；提权前应先试 `SetProcessWorkingSetSize` 抬工作集配额，再试 `PrefetchVirtualMemory` 预热；都不行就接受尾段 20.4 GB/s |
+| P2.1/P2.2/P2.3 stage 提速 | ✅ 对且最高性价比 | `dma_wait_ms` 只有 0.3–0.7 ms/层（`p_lock.err.log`），说明瓶颈在 stage memcpy，不在 DMA。合并 job + 批量领取 + 8 线程是直接杠杆 |
+| P3.1 L+1 重叠 | ✅ 对，但工作量被低估 | 台账 292 已证明"直接换静态补集会每层 716 MiB 串行、+1.4 s"；正确形态是"chunk 头喂 0/1、L 喂 L+1、组边界一次 wait"的**调度重构**，不是 1 天小改 |
+| P3.2 group 边界 wait | ✅ 对 | 次要（层内 2–3 次 vs 1 次），排在 P3.1 之后 |
+| P4 设备侧寻址 | ⚠️ 收益小 | 公式已在 `expert_cache.cpp:1175-1179` 就绪，但每层只省 ~0.1 ms（4.8 ms/4K）；放最后 |
+| P5 内核 | ❌ 严重低估 | 1.29 → ≤1.157 需 −133 ms，是 3500 的**硬约束**；handoff 只有一句"按 Strata 移植"。必须按台账 245 的清单逐核立项（down+reduce 87、attention 153、linear 184） |
+| 缺失项 | — | **序言 1.2–2.8 s**（CLI 首请求 TTFT）；**短提示门禁**（RING 曾在 57 token 输出全 0，台账 279/`312059c0d`） |
+
+---
+
+## 5. 逐项执行计划
+
+> 排序原则：先测量再改；feed 与 kernel 两条线并行；每一项都有独立验收门禁。
+
+### P0 测量基线（1 天，先做）
+
+| 项 | 动作 | 落点 | 验收 |
+|---|---|---|---|
+| P0.1 pin 阶梯 | `NINFER_HOST_PIN_GIB=21/22/24/26` × RING2，各一次 4K | 运行方式 | 得到"每 +1 GiB 多覆盖几层/几 % 字节"的斜率；确定静态路线是否成立 |
+| P0.2 内核基线 | nsys 同会话 4K，出内核总时长 + 逐核表（gate_up/down/down_reduce/attention/linear/other） | `ncu`/`nsys` | 内核 ≤1.29 s 确认；逐核与 Strata 1,065 ms 对照 |
+| P0.3 逐层墙 | 每层 feed/stage/dma/attention/GEMM/gap 打点 | `[ring2] feed` + `[ffn]` | 确认 `dma_wait ≈ 0`（stage-bound）；gap 的逐层构成 |
+| P0.4 序言 | 首个 kernel 时刻、H2D 次数/字节 | nsys | 1.2–2.8 s 的构成确认；决定是否本期处理 |
+
+### P1 按层注册（2 天）
+
+**P1.1** `HostExpertResidency::register_layers()`：
+
+- 在 `fill_locked`/`fill_parallel` 的每个 bank 完成后（或 `model_instance.cpp` 的 `b` 循环里），用 `slot_of` + `slot_offset_`/`slot_stride_` 收集该 bank 已填槽的 `[off, off+stride)`，按偏移排序合并相邻 run；
+- 每层预期 **2 个 run**（gate+up 同类、down 另一类；qwen4exp 的 stride 逐层不同，`ring_pitch` 已按 (layer,bank) 处理）；
+- `cudaHostRegister(Portable)` 逐 run 注册，失败即停；打印 `registered=N GiB / rows=M of R / layers=K`；
+- **与填充流水线并行**（每个 bank 填完立即注册该 bank 的 run），不要等全部填完。
+
+**P1.2** 分配器解耦：`allocate_pinned_prefix_host_arena` 的 `pin_bytes` 改为"上限"，不再预注册；`pinned_bytes` 由 P1.1 回填；`slot_is_pinned()` 仍按 `slot_offset_` 判断。
+
+**P1.3** 尾段：先试 `SetProcessWorkingSetSize(GetCurrentProcess(), ...)` 抬配额再 `VirtualLock`；不行则 `PrefetchVirtualMemory` 预热；仍不行接受 20.4 GB/s。
+
+**验收**：字节覆盖率 ≥84%（需要约 27 GiB 可注册，当前 21.5 GiB）；pinned 段 feed ≥23.9 GB/s；4K feed ≤1.20 s；24-id 逐位。
+
+### P2 stage 提速（2 天）
+
+**P2.1** 线程：`NINFER_RING_STAGE_THREADS` 缺省 4→8，clamp 8。
+
+**P2.2** 合并 job：同 bank 连续 k（2–4）个专家一个 job（连续偏移 memcpy，DMA 仍一次）。
+
+**P2.3** 批量领取：`claim` 一次 4–8 个（仿 Strata `prefill.cpp:1253-1263`）。
+
+**验收**：单层 feed ≤27.5 ms（23.9 GB/s）；4K feed ≤1.20 s；`stage_memcpy_ms` 下降。
+
+### P3 重叠（2–3 天）
+
+**P3.1** 调度重构（按台账 292 的定稿）：chunk 头喂 0/1；层 L 的 attention/GEMM 期间喂 L+1；copies 等 L−2 的 compute event（`ring_compute_event` 已有）；层边界 `cudaStreamWaitEvent` 一次。
+
+**P3.2** 组边界 wait：每 16–32 专家一次。
+
+**验收**：4K 墙 ≤1.4 s（≈2.9k）；单层墙 ≈ max(feed, kernel)。
+
+### P4 内核（5–8 天，与 P1–P3 并行）
+
+| 项 | 目标 | 依据 |
+|---|---|---|
+| P4.1 逐核 ncu 对照 Strata | 出对照表 | `gate_up/down/reduce/attention/linear` |
+| P4.2 down+reduce | −87 ms 的机会 | 台账 236 说不能折叠，需先验证数值可行性；不可行则改"输出留寄存器/共享一次 reduce" |
+| P4.3 attention | −40 ms | 台账 161：QSA 已是 Strata 形，15–16 ms 是稀疏访存 |
+| P4.4 linear | −30 ms | 台账 288 已上 cuBLAS |
+
+**验收**：内核 ≤1.157 s（3500 的必要条件）；24-id 逐位。
+
+### P5 设备侧寻址（1 天，最后）
+
+环行偏移 device 侧算：`ring_offset(layer,bank,expert) = (layer&1)*layer_bytes + prefix(layer,bank) + (expert-first)*pitch(layer,bank)`（`expert_cache.cpp:1175-1179`）；view 增 `first/pitch/prefix`，kernel 不再读 4 KiB 表。
+
+**验收**：无 table copy；24-id 逐位；4K −5 ms。
+
+---
+
+## 6. 门禁（每项都要跑）
+
+| 项 | 命令 | 通过标准 |
+|---|---|---|
+| 24-id 逐位 | `run2.ps1 -Tag g -ArgsFile gate24.args` | `760 1156 … 895` |
+| 环完整性 | `NINFER_RING2=1 NINFER_HOST_PIN_GIB=21 NINFER_RING_STAGE_THREADS=4` | `artifact=0`、`[ring2] bank … addressed == rows` |
+| PPL / dump | 台账门禁 | `7.441868` / `e7ceb89dff4eb40b` |
+| 4K 交错 A/B | 默认档 vs RING2 档，各 3 次取中位 | 记录 prefill 与单层分布 |
+
+---
+
+## 7. 风险与决策点
+
+1. **pin 天花板已量到**：27 GiB 整段注册成功，覆盖 84.7%（§9）；"21 GiB 天花板"是默认 pin=0 造成的假象。静态补集路线成立的条件已满足一半，剩下一半是尾段速率（§9 结论 3）。
+2. **内核 −133 ms 是硬约束**：P4 若拿不到，3500 不可达（上限 3.0–3.1k）。
+3. **短提示缺陷未清**：RING 曾在 57 token 输出全 0（台账 279）；任何"默认开环"的改动必须先过 24-id 门禁。
+4. **序言/首请求 TTFT**：1.2–2.8 s 是每进程一次，服务化可摊；CLI 口径必须单独报。
+5. **三级流水边界泄漏**（§10.2）：上传腿 4.5 GB 走 artifact，是三臂共同的大头；P0.5 必须先修，否则 feed 优化会被它吃掉。
+
+---
+
+## 9. P0.1 实测：pin 阶梯（2026-12-04，RTX 4090 / qwen4exp-iq3_xxs-v6 / 4052 token / chunk 4096）
+
+环境：`run2.ps1` 五件套（BUDGET_EXPERT_MB=15000、MOE_ROW_BLOCK=64、EXPERT_LAYER_WINDOW=1、UPLOAD_TURNS=8、UPLOAD_STAGE=1）+ `NINFER_RING2=1 NINFER_RING_STAGE_THREADS=4 NINFER_EXPERT_HOST_ARENA_MB=32400 NINFER_HOST_PIN_GIB={24,26,27}`，同一二进制、同一 args。
+
+| pin | 覆盖槽位 | 覆盖率 | prefill feed 合计 | feed 速率 | text prefill | prefill speed |
+|---|---|---|---|---|---|---|
+| 24 GiB | 37,303 / 49,606 | 75.2% | 4,231 ms | 6.6 GiB/s | 15.3 s | 265.3 tok/s |
+| 26 GiB | 40,366 / 49,606 | 81.4% | 2,576 ms | 10.9 GiB/s | 9.0 s | 452.3 tok/s |
+| 27 GiB | 42,005 / 49,606 | 84.7% | 2,402 ms | 11.4 GiB/s | 8.2 s | 491.7 tok/s |
+
+**结论**：
+
+1. **27 GiB 整段注册成功**（`whole=1 slices=0`）→ 84.7% 覆盖正好落在倒推的 84% 门槛上；"21 GiB 天花板"是 `NINFER_HOST_PIN_GIB` 缺省为 0 造成的假象。
+2. **覆盖率有悬崖**：75%→81% 让 feed 从 4.2 s 降到 2.6 s（冷层 L15–29 只有 1.2–2.2 GB/s），81%→85% 只再降 0.2 s。说明"冷页惩罚"集中在少数几个层，先把覆盖率抬过 80% 比继续逐层抠更划算。
+3. **27 GiB 时 feed 仍 2.4 s（≈11.4 GiB/s）**，离 23.9 GB/s 的 pinned 速率差一倍：尾段 15% 的 pageable 行只有 5–7 GB/s（L20–26 最慢）。**这是 P2（线程/合并 job/批量领取）的直接靶子**。
+4. **墙钟 8.2 s 的分解**：feed 2.4 s + kernel 1.29 s + **artifact 上传腿 ≈4.5 s**（§10）。上传腿现在是最大单项，比 feed 还大。
+
+---
+
+## 10. 三级流水（SSD→RAM→VRAM）与 P0.5
+
+### 10.1 设计落点（不得破坏）
+
+| 腿 | 实现 | 位置 |
+|---|---|---|
+| SSD→RAM | `fill_threads_`（1–8，缺省 4）+ `fill_parallel`（多线程把 spans memcpy 进槽）+ `fill_worker_` 生产者线程 | `host_expert_residency.h:201-214`、`:1183-1439` |
+| SSD 读源 | `ExpertBlobReader::spans()`（mmap memcpy）或 `read_entry_cached`（缓冲读）；`src_ssd`/`ondemand` 计数 | `expert_cache.cpp:5345-5361` |
+| RAM→VRAM | `ExpertCache::upload_one`（池）/ `ring_feed_layer`（RING2 两层环）；作业按 (bank, expert) 排序 | `expert_stream.cpp:4889`、`expert_cache.cpp:1199-1376` |
+
+**约束**：任何改动都不得引入 artifact(SSD)→VRAM 直连；RING2 / upload 的源只能是 host tier 的 arena，或经 stager/slab 读入（读入后仍在 RAM）。全驻留时应满足 `turn_ssd_bytes == 0`。
+
+### 10.2 P0.1 暴露的边界泄漏（P0.5）
+
+三臂日志一致出现（与 pin 大小无关）：
+
+```
+[upload-src] cum ram=10,186MB ssd=4,530MB ondemand=8,632 staged=17,743
+```
+
+即上传腿 **4.5 GB、17,743 次上传里 8,632 次走 artifact**（≈49%）。按 1 GB/s 量级，这正是 8.2 s 墙里那 ~4.5 s 的来源。
+
+**机制假设（待证实）**：tier 的补集边界取自**填充时**的 `descs[b].resident`（103–206/bank），而 `NINFER_EXPERT_LAYER_WINDOW=1` 在运行期把座位扩到 466/bank；扩座会驱逐/重排低于初始边界的专家，而 tier 只持有 `[resident, 512)`，这些键就只能回 artifact 读。
+
+### 10.3 P0.5 动作
+
+1. 打开 `NINFER_UPLOAD_SRC=1`（逐键 trace 若可用），跑一次 27 GiB 臂，取首批 artifact 键的 `bank/expert` 与 `ring_first_at(layer,bank)` 比对：若 `expert < ring_first`，假设成立。
+2. 若成立，两个候选修法（都不破坏三级流水）：
+   - **(a) 池的驱逐不越过 `ring_first`**：静态驻留前缀不可驱逐 —— 最小改动，tier 边界不变；
+   - (b) tier 补集边界取运行期最小座位（103）：tier 需从 49,606 扩到 ~58,896 行，32.4 GiB grant 装不下，不选。
+3. 验收：`turn_ssd_bytes == 0`（`[upload-src]` 不再出现 ssd>0），4K 墙 −4 s 量级。
+
+### 10.4 与后续阶段的关系
+
+P0.5 修完之前，P1/P2 的收益会被 artifact 腿吃掉（4.5 GB ≈ 4 s）。所以顺序调整为：**P0.5（三级流水边界）→ P2（stage 提速，抬尾段）→ P1（按层注册，抬覆盖率）→ P3（重叠）→ P4（内核）**。
+
+### 10.5 P0.5 实测：artifact 腿的根因（2026-12-04）
+
+**逐键 trace（27 GiB + `NINFER_UPLOAD_SRC_DETAIL=1` + `NINFER_RING2_DUMP=1`）**：
+
+- `[arena-miss]` 共 **8,632 条，全部 `why=no slot`**，且专家号都小于该 bank 的 `ring_first`（如 bank=0 的 0/2/4/7…；`live=306` = 512−206）。
+- 结论：上传腿请求的键落在 `[0, ring_first)`，而 host tier 只持有 `[ring_first, 512)` → 无 RAM 副本 → 回 artifact（`turn_ssd_bytes`）。
+
+**机制（源码）**：`ExpertCache::Impl::set_resident()`（`expert_cache.cpp:2160-2264`）的座位集合是 `keep[]` = **本层路由的请求集**；不在请求里的专家一律释放回 free list（`:2242-2244`），**包括低于 `ring_first` 的**。而 tier 的补集是按**索引区间** `[resident_capacity, count)` 预填的（`model_instance.cpp:1281-1308`）。两者定义不同：池的驻留是**内容定义**（路由驱动），tier 的补集是**索引定义**。
+
+**A/B（同 27 GiB、同 args）**：
+
+| 臂 | 上传 ssd 累计 | prefill |
+|---|---|---|
+| `NINFER_EXPERT_LAYER_WINDOW=1`（生产） | 4,530 MB | 8.2 s / 491.7 tok/s |
+| window 关 | 3,031 MB（到第 35 层仍在涨） | 未跑完（~5 s/层，慢约一个数量级） |
+
+→ 关窗只是减少、不能消除 artifact 腿，且吞吐崩掉。窗口不能关。
+
+**结论**：这是设计层面的不匹配，不是参数问题。两条可走的修法：
+
+- **R1（推荐，保三级流水）**：RING2 模式下把池变成"索引驻留"——启动时把每 bank 的 `[0, ring_first)` **预载进池并永不驱逐**（这正是三级流水的"VRAM 常驻前缀"），`[ring_first,512)` 全部交给环；`set_resident` 对 `< ring_first` 的键不做释放/申请，`required_` 也不再包含环覆盖的键。
+  - 代价：启动多一次 15.2 GB 预载（~0.66 s @23 GB/s）；窗口在 RING2 模式失去意义（环已经承担）。
+  - 验收：`turn_ssd_bytes==0`、4K 墙 −4 s 量级、24-id 逐位。
+- **R2（不改架构）**：把 host tier 改成**内容寻址**（按 (bank,expert) 的 cache + 驱逐），而不是固定索引前缀。改动大，且 tier 只有 32.4 GiB grant，装不下全量，需要驱逐策略——不建议本轮做。
+
+**下一步**：实现 R1（`set_resident` 的静态前缀保护 + `model_instance` 的预载 + `expert_stream` 的 `required_` 过滤），先过 24-id 门禁，再复测 4K。
+
+---
+
+
+---
+
+## 11. 逐项状态（滚动更新）
+
+> 本节是计划的单一进度口径：每一项给出状态、实测/结论与证据位置。
+
+| 项 | 状态 | 实测 / 结论 |
+|---|---|---|
+| 对标 S1–S13 | ✅ 已核实 | 12 项与 Strata 源码逐条一致；3 处补正（staged/streamed 两档、pin 与加载流水线并行、4K 热态墙 1.056–1.110 s） |
+| 差异 D1–D13 | ✅ 已核实 | 10 项成立；D5（每 job 字节 = artifact stride）、D7（issued 水位已有）、D10（ring_ready_armed 不在树）三处修正 |
+| P0.1 pin 阶梯 | ✅ 完成 | 24/26/27 GiB：75.2%→81.4%→84.7%；27 GiB 整段注册；8.2 s / 491.7 tok/s |
+| P0.2 内核基线 | ⏳ 未做 | 参照台账 281 的 1,290 ms；待 nsys 逐核表 |
+| P0.3 逐层墙 | ✅ 部分 | 27 GiB 臂：feed 2.4 s + kernel 1.29 s + artifact ≈4.5 s = 8.2 s |
+| P0.4 序言 | ⏳ 未做 | 台账 246–248：首个 kernel t=2,829 ms |
+| P0.5 三级流水边界 | ✅ 定位 | 8,632 次 
+o slot，键全部 < ring_first；window 关只减不除且慢一个量级 |
+| R1 池索引驻留 | ⏳ 待做 | 范围比 handoff 大：decode 的池/环分工也要改；先做 P2 拿可测收益 |
+| P2.1 stage 线程 4→8 | ✅ 已落地并验收 | 门禁默认/开环两路逐位通过；4K t4=10.0 s/404、t8=8.2 s/493——与改前 8.2 s/491.7 同量级，**无明确收益**：墙不在 stage（feed 2.2 s 不变），在 artifact 腿与逐层 publish/等待 |
+| P2.2 合并 job（k=2–4） | ⏳ | — |
+| P2.3 批量领取（4–8） | ⏳ | — |
+| P1 按层注册（覆盖→84%+） | ⏳ | — |
+| P3 L+1 重叠（调度重构） | ⏳ | — |
+| P4 内核 −133 ms | ⏳ | — |
+| P5 设备侧寻址 | ⏳ | — |
+| P2.4 补集阈值 | ✅ 已落地并验收 | 新增 `kRingComplementMinTokens=1536`（替代 8）；57-token 门禁：ids 逐位，环上 prefill 3.8 s（改前 ~7.2 s），4K 不变（4052>1536） |
+| P0.6a 按需驱逐 | ✅ 已落地 | 生产路径 4K：5.7 s → **4.7 s（862 tok/s）**；front 45.5→35.5 ms、wait 19.0→16.4 ms；门禁逐位；`src_ssd≈0`。但 uploaded 仍 408 键/254 MB/层——每层的 3 个 bank 与其它层不共享（层间不重叠），故这是**结构性流量**：48 层 ×254 MB ≈12.2 GB/4K，要 1.157 s 需 10.5 GB/s 的持续重叠 |
+
+**说明**：R1 暂缓不是放弃。它在 §10.5 的根因上是对的，但要同时改 decode 的池/环分工（否则 decode 的 ≥ring_first 路由没有座位），属结构性改动；先用 P2（纯吞吐、不改语义）拿到可测量的收益，再回头做 R1。
+
+## 12. 建议的下一步
+
+1. R1 定稿：池静态前缀 + decode 的池/环分工（startup 预载 15.2 GB 的代价要先量）。
+2. P2.2 / P2.3 合并 job 与批量领取。
+3. R1 设计定稿（池静态前缀 + decode 的池/环分工），单独立项。

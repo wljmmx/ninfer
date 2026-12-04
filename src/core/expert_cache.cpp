@@ -855,7 +855,7 @@ std::vector<std::uint64_t> bank_generation;
             }
             int n = thread_count;
             if (n < 1) { n = 1; }
-            if (n > 4) { n = 4; }
+            if (n > 8) { n = 8; }
             for (int t = 0; t < n; ++t) { threads.emplace_back([this] { work(); }); }
         }
 
@@ -1086,7 +1086,9 @@ std::vector<std::uint64_t> bank_generation;
         static const int threads = [] {
             const char* value = std::getenv("NINFER_RING_STAGE_THREADS");
             const int parsed  = value != nullptr ? std::atoi(value) : 0;
-            return parsed > 0 ? parsed : 2;
+            // V13 P2.3: 4 was the old shape's cap; the stager is the feed's bound (dma_wait is
+            // 0.3-0.6 ms/layer), so the default moves to 4 and the cap to 8 (see RingStager::start).
+            return parsed > 0 ? parsed : 4;
         }();
         return threads;
     }
@@ -2215,33 +2217,44 @@ std::vector<std::uint64_t> bank_generation;
         if (changed) { ++step_gen[bank]; }
         if (hot_changed) { ++hot_gen[bank]; }
         if (!changed) { return true; } // hot-only change: nothing in the slot tables moves
+        // V13 P0.6a: evict ONLY what the new set cannot seat otherwise. The old shape released
+        // every expert not routed this step, so the next layer re-uploaded the same experts (measured
+        // 408 keys / 254 MB per layer against the ledger's "~10 from the third layer on"). A pool
+        // that already holds them is a hit; the free list only has to cover the shortfall.
+        std::uint32_t missing = 0;
+        for (const std::uint32_t expert : wanted) {
+            if (slots[expert] == kAbsentSlot) { ++missing; }
+        }
+        if (free_list(bank).size() < missing) {
+            std::uint32_t need = missing - static_cast<std::uint32_t>(free_list(bank).size());
+            for (std::size_t expert = 0; expert < slots.size() && need > 0; ++expert) {
+                if (slots[expert] == kAbsentSlot || keep[expert]) { continue; }
+                if (prefetch_slot(slots[expert])) {
+                    // The region recycles its own slots. Handing one to the free list would give a
+                    // prediction slot to another bank's hot set and leave the ring addressing bytes the
+                    // ring no longer owns.
+                    slots[expert]                       = kAbsentSlot;
+                    entries[first[bank] + expert].ready = false;
+                    continue;
+                }
+                if (ring_slot(slots[expert])) {
+                    // Q20: the fixed ring owns these slots and the Device admits into them. The hot set
+                    // leaving one is a mapping change, not a free.
+                    slots[expert]                       = kAbsentSlot;
+                    entries[first[bank] + expert].ready = false;
+                    continue;
+                }
+                // Leaving: hand the slot back to this bank's own list. Per-bank pricing means the bytes
+                // behind an id are only addressable at this bank's stride, so a slot cannot migrate.
+                free_list(bank).push_back(slots[expert]);
+                slots[expert]                       = kAbsentSlot;
+                entries[first[bank] + expert].ready = false;
+                --need;
+            }
+        }
         std::uint32_t held = 0;
         for (std::size_t expert = 0; expert < slots.size(); ++expert) {
-            if (slots[expert] == kAbsentSlot) { continue; }
-            if (keep[expert]) {
-                ++held;
-                continue;
-            }
-            if (prefetch_slot(slots[expert])) {
-                // The region recycles its own slots. Handing one to the free list would give a
-                // prediction slot to another bank's hot set and leave the ring addressing bytes the
-                // ring no longer owns.
-                slots[expert]                       = kAbsentSlot;
-                entries[first[bank] + expert].ready = false;
-                continue;
-            }
-            if (ring_slot(slots[expert])) {
-                // Q20: the fixed ring owns these slots and the Device admits into them. The hot set
-                // leaving one is a mapping change, not a free.
-                slots[expert]                       = kAbsentSlot;
-                entries[first[bank] + expert].ready = false;
-                continue;
-            }
-            // Leaving: hand the slot back to this bank's own list. Per-bank pricing means the bytes
-            // behind an id are only addressable at this bank's stride, so a slot cannot migrate.
-            free_list(bank).push_back(slots[expert]);
-            slots[expert]                       = kAbsentSlot;
-            entries[first[bank] + expert].ready = false;
+            if (slots[expert] != kAbsentSlot && keep[expert]) { ++held; }
         }
         std::uint32_t taken = 0;
         for (const std::uint32_t expert : wanted) {
