@@ -206,8 +206,7 @@ void prepare(std::span<const ExpertCacheKey> required, cudaStream_t stream = nul
     // overwrite is no longer being read), an event orders the consumer after them, and the host
     // returns without a cudaStreamSynchronize. The rows it wrote are the only ones
     // fill_ring_offsets() publishes for this layer.
-    void ring_feed_layer(std::uint32_t layer_index, std::span<const ExpertCacheKey> required,
-                         cudaStream_t compute_stream);
+    void ring_feed_layer(std::uint32_t layer_index, std::span<const ExpertCacheKey> required, cudaStream_t compute_stream, bool complement_only);
     // Ledger 294: close one layer's ring update. Records one event after every feed/table copy of
     // this layer on the copy stream and makes `compute_stream` wait on it once, at the layer's
     // batch boundary. No host wait. A no-op when this layer queued no ring work.

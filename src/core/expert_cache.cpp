@@ -846,7 +846,7 @@ std::vector<std::uint64_t> bank_generation;
     // where. The per-expert table the kernel reads is built separately (fill_ring_offsets), so this
     // only moves bytes: arena image -> ring row, or artifact image -> pinned stage -> ring row.
     void ring_feed_layer(std::uint32_t layer, std::span<const ExpertCacheKey> required,
-                         cudaStream_t compute_stream) {
+                         cudaStream_t compute_stream, bool complement_only) {
         if (!ring_ready()) { return; }
         const std::uint32_t bank_count = std::min<std::uint32_t>(3, ring_banks);
         for (std::uint32_t bank = 0; bank < bank_count; ++bank) { ring_require(layer, bank); }
@@ -859,6 +859,13 @@ std::vector<std::uint64_t> bank_generation;
         // after the layer's set was installed, so a route that just got a seat is a pool row the
         // uploader is already going to materialise - it is not a ring miss, even though its bytes
         // have not landed yet. Before this check the feed copied those routes a second time.
+        //
+        // V13-AC step B: this only applies to the ROUTE-driven feed (decode, and any step that is
+        // cheaper to chase than to stream). The static-complement feed deliberately does NOT ask:
+        // its membership is [kRingResident, run.experts) whatever the pool happens to hold, which is
+        // what lets the kernel address a complement row without a per-layer host pass. A pool that
+        // already holds some of those experts is harmless - the ring row and the pool slot carry the
+        // same bytes - and the kernel prefers the ring, so no row is read twice.
         const auto in_pool = [this](ExpertCacheKey key) {
             if (key.bank >= banks.size() || banks[key.bank].resident ||
                 key.expert >= banks[key.bank].count) {
@@ -885,12 +892,12 @@ std::vector<std::uint64_t> bank_generation;
         std::size_t keys_seen = 0, miss = 0, pool_held = 0;
         bool queued = false;
         const auto begin = std::chrono::steady_clock::now();
-        for (const auto& key : required) {
+        const auto feed_one = [&](std::uint32_t bank_global, std::uint32_t expert,
+                                  bool check_pool) {
             // A key's bank is the pool's global one; the ring numbers banks inside a layer.
-            if (ring_banks == 0 || key.bank / ring_banks != layer) { continue; }
-            const std::uint32_t bank   = key.bank - layer * ring_banks;
-            const std::uint32_t expert = key.expert;
-            if (bank >= bank_count) { continue; }
+            if (ring_banks == 0 || bank_global / ring_banks != layer) { return; }
+            const std::uint32_t bank = bank_global - layer * ring_banks;
+            if (bank >= bank_count) { return; }
             ++keys_seen;
             const std::size_t at   = std::size_t(layer) * ring_banks + bank;
             const auto& bank_files = files[at];
@@ -899,11 +906,16 @@ std::vector<std::uint64_t> bank_generation;
             // does not shadow a row the kernel can reach without it.
             if (expert < kRingResident || expert >= run.experts ||
                 expert >= bank_files.experts.size()) {
-                continue;
+                return;
             }
             auto& valid = ring_valid[at];
-            if (expert < valid.size() && valid[expert] != 0) { continue; }
-            if (in_pool(key)) { ++pool_held; continue; }
+            if (expert < valid.size() && valid[expert] != 0) { return; }
+            if (check_pool && bank_global < banks.size() && !banks[bank_global].resident &&
+                expert < banks[bank_global].count &&
+                slot_of[bank_global][expert] != kAbsentSlot) {
+                ++pool_held;
+                return;
+            }
             const std::uint64_t pitch = ring_pitch(layer, bank);
             std::byte* row = static_cast<std::byte*>(ring) + ring_offset(layer, bank, expert);
             const auto& entry = bank_files.experts[expert];
@@ -935,7 +947,7 @@ std::vector<std::uint64_t> bank_generation;
                 landed = copy_bytes;
                 queued = true;
             } else {
-                if (file_reader == nullptr || entry.image_bytes == 0) { continue; }
+                if (file_reader == nullptr || entry.image_bytes == 0) { return; }
                 ensure_ring_stage(entry.image_bytes);
                 const int slot = ring_stage_cursor;
                 ring_stage_cursor = (ring_stage_cursor + 1) % kRingFeedStages;
@@ -947,7 +959,7 @@ std::vector<std::uint64_t> bank_generation;
                             static_cast<std::size_t>(entry.image_bytes)});
                 const std::uint64_t stage_bytes =
                     std::min<std::uint64_t>(entry.image_bytes, pitch);
-                if (stage_bytes == 0) { continue; }
+                if (stage_bytes == 0) { return; }
                 order_copies();
                 const cudaError_t st = cudaMemcpyAsync(row, ring_stage[slot],
                                                        static_cast<std::size_t>(stage_bytes),
@@ -967,6 +979,18 @@ std::vector<std::uint64_t> bank_generation;
             moved += landed;
             ++miss;
             if (expert < valid.size()) { valid[expert] = 1; }
+        };
+        if (complement_only) {
+            for (std::uint32_t bank = 0; bank < bank_count; ++bank) {
+                const std::size_t at = std::size_t(layer) * ring_banks + bank;
+                const std::uint32_t last = static_cast<std::uint32_t>(std::min<std::size_t>(
+                    ring_runs[at].experts, files[at].experts.size()));
+                for (std::uint32_t expert = kRingResident; expert < last; ++expert) {
+                    feed_one(layer * ring_banks + bank, expert, /*check_pool=*/false);
+                }
+            }
+        } else {
+            for (const auto& key : required) { feed_one(key.bank, key.expert, /*check_pool=*/true); }
         }
         // No cudaStreamSynchronize here: the copies are on the copy stream and the consumer is
         // ordered after them by ring_wait_ready(). The arena's slots are released by the existing
@@ -4587,9 +4611,9 @@ std::uint64_t ExpertCache::ring_bytes() const noexcept {
 
 void ExpertCache::ring_feed_layer(std::uint32_t layer_index,
                                   std::span<const ExpertCacheKey> required,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream, bool complement_only) {
     if (!impl_->ring_ready()) { return; }
-    impl_->ring_feed_layer(layer_index, required, stream);
+    impl_->ring_feed_layer(layer_index, required, stream, complement_only);
 }
 
 // Ledger 294: the probe's self-check, on the consumer's side of the geometry. It builds the same

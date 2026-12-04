@@ -4924,7 +4924,8 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // before the publish that names the rows. It is called even when `required_` is empty so the
     // layer's validity bitmap is cleared - a stale bitmap would name the previous layer's rows.
     if (ring_layer_active_) {
-        cache_->ring_feed_layer(split_.front().bank / 3U, required_, stream);
+        cache_->ring_feed_layer(split_.front().bank / 3U, required_, stream,
+                                     tokens > kSplitSetUpdateTokens);
     }
     std::uint32_t host_routes_gate = 0;
     for (std::size_t index = 0; index < split_.size(); ++index) {
