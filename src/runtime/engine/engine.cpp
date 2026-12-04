@@ -20,6 +20,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -216,7 +217,61 @@ public:
         : options(runtime::normalize_engine_options(std::move(engine_options))),
           device(initialize_device(options)) {
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
-        auto constructed    = runtime::construct_model(options, device);
+        // port (sm_89) P3w': the artifact links one 1,319 MB sm_89 cubin (RDC device link), and CUDA
+        // 12+ defaults to CUDA_MODULE_LOADING=LAZY, so the driver materializes that module on the
+        // first launch that needs it - not at registration. Measured with nsys on the 4K prompt: the
+        // first launch of the process was `ninfer::ops::set_i32_scalar_kernel` at the very top of the
+        // first prefill, and the deferred driver work showed up inside that prefill's span as a
+        // 1,491.5 ms host-only preamble (cuLibraryLoadData 1,290.7 ms + first cudaLaunchKernel
+        // 207.7 ms, zero kernels and zero copies in between). A 5-token run carried the same
+        // 1,499 ms, so it is a per-process startup bill and prompt-independent: exactly the kind of
+        // cost that must not be charged to the first request.
+        //
+        // P3w paid it at the END of this constructor, inside the EngineLoad NVTX range, and the bill
+        // left the first prefill - but the cost did not leave the wall clock: `engine ready` grew by
+        // the same amount, so the only win was which timer owned it. The load is host-side driver
+        // work (cuLibraryLoadData runs on the calling thread and the launch is synchronous up to
+        // the module being materialized), while the body of construct_model() below is weight upload
+        // (host read-ahead + H2D copies on device.transfer_stream) plus host-tier pinning - work that
+        // does not need this thread to be the one paying the module bill. So the bill is launched on
+        // a worker thread BEFORE that work starts, and joined once it is done: the two now overlap
+        // instead of adding up.
+        //
+        // No device synchronize here or in the worker, on purpose: the materialization is a
+        // synchronous host-side call inside the launch itself (that host time is the bill), while the
+        // empty kernel's execution is microseconds and is ordered on `device.stream` ahead of
+        // everything the request will queue, so there is nothing to wait for. An earlier revision
+        // synchronized the whole device after the launch and measured `engine ready` 4.5s -> 15.1s,
+        // because the sync also drained async work the request pipeline would otherwise overlap.
+        // The join below happens before the constructor returns, which is before any real prefill is
+        // enqueued, so kernel order and the numeric path are unchanged.
+        //
+        // One side effect, measured on this box: the materialized module stays resident in host memory
+        // (~3.2 GiB of physical RAM) and takes ~42 MiB of Device memory. The host expert tier is sized
+        // from free host RAM while the worker is in flight, so this arm plans its pinned prefix ~1.1 GiB
+        // smaller than the load-at-the-end arm (16.5 -> 15.4 GiB here) - the tier is a cache, and the
+        // plan is now made against RAM that really exists. Six interleaved 4K pairs showed no prefill
+        // cost from it (2.78 -> 2.62 s), so the overlap is a straight win.
+        std::exception_ptr warmup_failure;
+        std::thread warmup_thread([this, &warmup_failure] {
+            try {
+                device.bind_to_current_thread();
+                ops::detail::device_warmup_launch(device.stream);
+            } catch (...) {
+                warmup_failure = std::current_exception();
+            }
+        });
+        // A joinable thread whose destructor runs would call std::terminate, so a failing model load
+        // must join the worker before it unwinds - the launch below is the only path that can throw.
+        const auto construct = [&] {
+            try {
+                return runtime::construct_model(options, device);
+            } catch (...) {
+                warmup_thread.join();
+                throw;
+            }
+        };
+        auto constructed    = construct();
         active              = std::move(constructed.instance);
         load                = std::move(constructed.load);
         load.cuda_sync_mode = device.sync_mode();
@@ -229,23 +284,10 @@ public:
                                                     std::move(constructed.context_cost));
         }
         finalize_phase.complete();
-        // port (sm_89): the artifact links one 1,319 MB sm_89 cubin (RDC device link), and CUDA 12+
-        // defaults to CUDA_MODULE_LOADING=LAZY, so the driver materializes that module on the first
-        // launch that needs it - not at registration. Measured with nsys on the 4K prompt: the first
-        // launch of the process was `ninfer::ops::set_i32_scalar_kernel` at the very top of the first
-        // prefill, and the deferred driver work showed up inside that prefill's span as a 1,491.5 ms
-        // host-only preamble (cuLibraryLoadData 1,290.7 ms + first cudaLaunchKernel 207.7 ms, zero
-        // kernels and zero copies in between). A 5-token run carried the same 1,499 ms, so it is a
-        // per-process startup bill and prompt-independent: exactly the kind of cost that must not be
-        // charged to the first request. Launching one empty kernel here pays it while the engine
-        // loads, so the first measured prefill only contains steady-state work.
-        //
-        // No device synchronize here on purpose: the materialization is a synchronous host-side call
-        // inside the launch itself (that host time is the bill), while the empty kernel's execution is
-        // microseconds and is ordered on `device.stream` ahead of everything the request will queue. An
-        // earlier revision synchronized the whole device here and measured `engine ready` 4.5s -> 15.1s,
-        // because the sync also drained async work the request pipeline would otherwise overlap.
-        ops::detail::device_warmup_launch(device.stream);
+        // port (sm_89) P3w': join before the constructor returns, i.e. before anything can enqueue
+        // real work - the module bill is paid, and a worker-side failure surfaces on the load path.
+        warmup_thread.join();
+        if (warmup_failure != nullptr) { std::rethrow_exception(warmup_failure); }
     }
 
     ~Impl() noexcept {
