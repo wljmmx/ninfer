@@ -953,11 +953,15 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                     host_block = allocate_pageable_host_arena(host_ask);
                 }
             } else {
-                // Attempt the whole grant first; the ladder inside the allocator stops at the first
-                // refused slice, so a box that cannot lock it all keeps the rest pageable. Measured
-                // on this box (full / 3/4 / none locked, same grant, alias never published):
-                // 1.06k / 993 / 915 tok/s - locking is not the cost, mapping was.
-                std::uint64_t pin_bytes = host_ask;
+                // V13-AD: the plan's base is a SMALL pin and a BIG page: the weights live in ordinary
+                // RAM as one copy and a small staging slab (the uploader's 480 MiB pinned ring) is the
+                // only locked memory. Pinning the weights themselves was this branch's invention and
+                // it is reverted here - measured at the same 31 GiB grant: all pageable 915 tok/s,
+                // all pinned 1.27k, and the 39% is a staging-pipeline problem (memcpy vs DMA overlap),
+                // not a reason to lock 21 GiB and squeeze the page cache the fill reads through.
+                // NINFER_HOST_PIN_GIB still names a prefix for A/B; NINFER_HOST_FULL_PIN keeps the
+                // whole-block mapped arm.
+                std::uint64_t pin_bytes = 0;
                 if (const char* pin_gib = std::getenv("NINFER_HOST_PIN_GIB");
                     pin_gib != nullptr && *pin_gib != '\0') {
                     // 0 is a real answer here: "lock nothing", i.e. the pageable arm at this same
