@@ -15,4 +15,9 @@ void add_i32_scalars_launch(const Tensor& lhs, const Tensor& rhs, Tensor& destin
 void increment_i32_scalar_launch(Tensor& scalar, cudaStream_t stream);
 void increment_i64_scalar_launch(Tensor& scalar, cudaStream_t stream);
 
+// port (sm_89): launches an argument-free empty kernel whose only job is to force the driver's
+// deferred (CUDA_MODULE_LOADING=LAZY) materialization of this artifact's sm_89 cubin. Callers use
+// it once during engine load, outside every request, and synchronize afterwards.
+void device_warmup_launch(cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

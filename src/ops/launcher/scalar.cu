@@ -34,4 +34,9 @@ void increment_i64_scalar_launch(Tensor& scalar, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
+void device_warmup_launch(cudaStream_t stream) {
+    device_warmup_kernel<<<1, 1, 0, stream>>>();
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace ninfer::ops::detail

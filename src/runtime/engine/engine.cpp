@@ -7,6 +7,7 @@
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/request.h"
 #include "models/qwen3_5/execution/control_plane.h"
+#include "ops/launcher/scalar.h"
 #include "runtime/engine/causal_score_core.h"
 #include "runtime/engine/engine_core.h"
 #include "runtime/engine/model_instance.h"
@@ -228,6 +229,23 @@ public:
                                                     std::move(constructed.context_cost));
         }
         finalize_phase.complete();
+        // port (sm_89): the artifact links one 1,319 MB sm_89 cubin (RDC device link), and CUDA 12+
+        // defaults to CUDA_MODULE_LOADING=LAZY, so the driver materializes that module on the first
+        // launch that needs it - not at registration. Measured with nsys on the 4K prompt: the first
+        // launch of the process was `ninfer::ops::set_i32_scalar_kernel` at the very top of the first
+        // prefill, and the deferred driver work showed up inside that prefill's span as a 1,491.5 ms
+        // host-only preamble (cuLibraryLoadData 1,290.7 ms + first cudaLaunchKernel 207.7 ms, zero
+        // kernels and zero copies in between). A 5-token run carried the same 1,499 ms, so it is a
+        // per-process startup bill and prompt-independent: exactly the kind of cost that must not be
+        // charged to the first request. Launching one empty kernel here pays it while the engine
+        // loads, so the first measured prefill only contains steady-state work.
+        //
+        // No device synchronize here on purpose: the materialization is a synchronous host-side call
+        // inside the launch itself (that host time is the bill), while the empty kernel's execution is
+        // microseconds and is ordered on `device.stream` ahead of everything the request will queue. An
+        // earlier revision synchronized the whole device here and measured `engine ready` 4.5s -> 15.1s,
+        // because the sync also drained async work the request pipeline would otherwise overlap.
+        ops::detail::device_warmup_launch(device.stream);
     }
 
     ~Impl() noexcept {
