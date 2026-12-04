@@ -207,11 +207,16 @@ public:
         // Ledger 113: four lanes, and each lane now drives its own overlapped queue of `fill_depth_`
         // reads on its own handles (see InputFile::begin_lane_read). The store is NVMe with a deep
         // queue; one read waited on before the next is what capped this leg, not the device.
-        fill_threads_ = 4;
+        // Ledger 163 (P3v): eight lanes, not four. With the whole tier pinned the fill is a
+        // page-cache -> pinned copy and the leg is CPU copy throughput: four lanes left the routed
+        // fill of a layer at ~14 GB/s, eight at ~20 GB/s, which is 3-4 ms off `[split] upload front`
+        // every layer (18.1 -> 14.7 ms measured on the 4K prefill, interleaved A/B). The clamp is 16
+        // because this box has 32 logical cores and a wider queue can still help a bigger tier.
+        fill_threads_ = 8;
         if (const char* value = std::getenv("NINFER_HOST_FILL_THREADS");
             value != nullptr && *value != '\0') {
             fill_threads_ = static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10));
-            fill_threads_ = std::min<std::uint32_t>(std::max<std::uint32_t>(fill_threads_, 1U), 8U);
+            fill_threads_ = std::min<std::uint32_t>(std::max<std::uint32_t>(fill_threads_, 1U), 16U);
         }
         if (const char* value = std::getenv("NINFER_HOST_FILL_DEPTH");
             value != nullptr && *value != '\0') {
