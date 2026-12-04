@@ -16,6 +16,7 @@
 #include <numeric>
 #include <chrono>
 #include <map>
+#include <unordered_map>
 #include <mutex>
 #include <cstdio>
 #include <cstdlib>
@@ -2604,8 +2605,17 @@ void ExpertStream::note_routes(std::span<const std::int32_t> ids) {
 // router - which is the only host work that can hide a 254 MB tier read.
 void ExpertStream::plan_next_layer(std::span<const std::int32_t> ids, std::uint32_t tokens) {
     if (cache_ == nullptr || split_.empty() || ids.empty() || tokens == 0) { return; }
-    std::vector<ExpertCacheKey> keys;
-    keys.reserve(ids.size() * split_.size());
+    // The plan pays a byte for every key it queues, and the prediction is a union over all tokens:
+    // the distinct set of a 4050-token layer runs to ~320 experts per bank against ~136 that the
+    // real router picks. Queueing the whole union costs 2.4x the bytes it saves, which is exactly
+    // why the first cut measured neutral (4.7 s/865 vs 4.6-4.8 baseline). So keep only the experts
+    // with the most `top_k` votes - the votes are a confidence - and drop those already resident.
+    const auto cap_env    = std::getenv("NINFER_PLAN_MAX_KEYS");
+    const auto max_keys   = cap_env != nullptr ? static_cast<std::size_t>(std::atoi(cap_env))
+                                               : std::size_t{450};
+    const auto min_count  = std::size_t{3};
+    std::unordered_map<std::uint64_t, std::uint32_t> votes;
+    votes.reserve(ids.size() * split_.size() / 16);
     for (std::size_t index = 0; index < split_.size(); ++index) {
         const auto& run = split_[index];
         for (const auto id : ids) {
@@ -2615,26 +2625,55 @@ void ExpertStream::plan_next_layer(std::span<const std::int32_t> ids, std::uint3
             // The CPU-only filter is the one ensure() applies: an expert the host tier serves must
             // not be uploaded, or the plan pays link time for bytes the Device never reads.
             if (!split_cpu_only_[index].empty() && split_cpu_only_[index][expert] != 0) { continue; }
-            keys.push_back(ExpertCacheKey{run.bank, expert});
+            votes[(static_cast<std::uint64_t>(run.bank) << 32U) | expert] += 1;
         }
     }
-    if (keys.empty()) { return; }
+    if (votes.empty()) { return; }
+    struct Candidate {
+        std::uint32_t bank   = 0;
+        std::uint32_t expert = 0;
+        std::uint32_t votes  = 0;
+    };
+    std::vector<Candidate> candidates;
+    candidates.reserve(votes.size());
+    std::size_t skipped = 0;
+    for (const auto& entry : votes) {
+        if (entry.second < min_count) { ++skipped; continue; }
+        Candidate candidate;
+        candidate.bank   = static_cast<std::uint32_t>(entry.first >> 32U);
+        candidate.expert = static_cast<std::uint32_t>(entry.first & 0xffffffffU);
+        candidate.votes  = entry.second;
+        // Already in the pool: the layer will not pay for it again, so there is nothing to prefetch.
+        if (cache_->offset(ExpertCacheKey{candidate.bank, candidate.expert}).has_value()) {
+            ++skipped;
+            continue;
+        }
+        candidates.push_back(candidate);
+    }
+    if (candidates.empty()) { return; }
+    const auto more_votes = [](const Candidate& a, const Candidate& b) {
+        if (a.votes != b.votes) { return a.votes > b.votes; }
+        if (a.bank != b.bank) { return a.bank > b.bank; }
+        return a.expert > b.expert;
+    };
+    std::sort(candidates.begin(), candidates.end(), more_votes);
+    if (candidates.size() > max_keys) { candidates.resize(max_keys); }
+    std::vector<ExpertCacheKey> keys;
+    keys.reserve(candidates.size());
+    for (const auto& candidate : candidates) {
+        keys.push_back(ExpertCacheKey{candidate.bank, candidate.expert});
+    }
     const auto less = [](const ExpertCacheKey& a, const ExpertCacheKey& b) {
         return a.bank != b.bank ? a.bank < b.bank : a.expert < b.expert;
     };
     std::sort(keys.begin(), keys.end(), less);
-    keys.erase(std::unique(keys.begin(), keys.end(),
-                           [](const ExpertCacheKey& a, const ExpertCacheKey& b) {
-                               return a.bank == b.bank && a.expert == b.expert;
-                           }),
-               keys.end());
     plan_layer_ = split_.front().bank / 3U;
     plan_keys_  = keys.size();
     ++plan_calls_;
     cache_->prepare(keys, upload_stream());
     if (std::getenv("NINFER_PLAN_DEBUG") != nullptr) {
-        std::fprintf(stderr, "[plan] layer=%u keys=%zu ids=%zu\n", plan_layer_, keys.size(),
-                     ids.size());
+        std::fprintf(stderr, "[plan] layer=%u keys=%zu (votes=%zu capped>=%zu skipped=%zu) ids=%zu\n",
+                     plan_layer_, keys.size(), candidates.size(), max_keys, skipped, ids.size());
         std::fflush(stderr);
     }
 }
