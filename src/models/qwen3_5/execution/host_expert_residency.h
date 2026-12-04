@@ -50,6 +50,10 @@ struct HostExpertBankDesc {
     // chunk's file index cannot tell the two layouts apart. Keying on it made an e2 bank report
     // `one=1` and would have addressed expert e as `base + e * stride` - the wrong image entirely.
     bool per_expert = false;
+    // V13-AM: how many seats the Device pool keeps of THIS bank. The host tier's job is the
+    // complement (count - resident), and both the count and the seats vary per bank - measured
+    // 341/375/409 rows on one artifact - so a class-wide average cannot size it.
+    std::uint32_t resident = 0;
 };
 
 // The warm tier's three budgets, in bytes and kept apart. They used to be one arena with the
@@ -2225,7 +2229,8 @@ private:
         std::array<std::uint64_t, kMaxClasses> demand{};
         for (std::uint32_t b = 0; b < bank_count; ++b) {
             const auto c = class_of_[b];
-            demand[c] += class_stride_[c] * static_cast<std::uint64_t>(banks_[b].entry.count);
+            const std::uint64_t held = std::min<std::uint64_t>(banks_[b].resident, banks_[b].entry.count);
+        demand[c] += class_stride_[c] * static_cast<std::uint64_t>(banks_[b].entry.count - held);
         }
         std::uint64_t demand_total = 0;
         for (std::uint32_t c = 0; c < class_count_; ++c) { demand_total += demand[c]; }

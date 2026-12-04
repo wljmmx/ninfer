@@ -1218,7 +1218,9 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                     descs.push_back(
                         {requirements.banks[runs[i].first + role],
                          streams[i]->split_layout(matrix_role), streams[i]->split_layout(matrix_role),
-                         geometry, geometry, streams[i]->per_expert_objects()});
+                         geometry, geometry, streams[i]->per_expert_objects(),
+                             instance.expert_cache->resident_capacity(
+                                 static_cast<std::uint32_t>(runs[i].first + role))});
                 }
                 continue;
             }
@@ -1228,7 +1230,9 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                                            streams[i]->count()),
                              bank_geometry(streams[i]->down_expert_geometry(),
                                            streams[i]->count()),
-                             streams[i]->per_expert_objects()});
+                             streams[i]->per_expert_objects(),
+                             instance.expert_cache->resident_capacity(
+                                 static_cast<std::uint32_t>(runs[i].first))});
         }
         // `host_block` is handed over: the tier owns the pinned mapping from here on and gives it
         // back when it goes away (HostArenaOwner). Nothing below may free it, and a throw out of
@@ -1269,6 +1273,41 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
         // pageable artifact mapping. Only experts the host tier actually keeps are answered; the rest
         // still stream from the artifact.
         instance.expert_cache->attach_arena(residency.get());
+        // V13-AM: the RAM copy is complete before the first token; the ring reads it, never the file.
+        if (std::getenv("NINFER_RING2") != nullptr) {
+            const auto fill_begin = Clock::now();
+            std::uint64_t rows = 0, addressed = 0;
+            std::vector<std::int32_t> complement;
+            for (std::size_t b = 0; b < descs.size(); ++b) {
+                const std::uint32_t count = descs[b].entry.count;
+                const std::uint32_t resident = descs[b].resident;
+                if (count <= resident) { continue; }
+                complement.clear();
+                complement.reserve(count - resident);
+                for (std::uint32_t e = resident; e < count; ++e) {
+                    complement.push_back(static_cast<std::int32_t>(e));
+                }
+                try {
+                    residency->ensure_scored(ExpertBankId{static_cast<std::uint32_t>(b)},
+                                             complement, nullptr, false);
+                } catch (const std::exception& refused) {
+                    std::fprintf(stderr, "[ring2] tier fill bank=%zu refused: %s\n", b, refused.what());
+                    std::fflush(stderr);
+                }
+                for (std::uint32_t e = resident; e < count; ++e) {
+                    std::uint64_t bytes = 0;
+                    if (residency->arena_image(static_cast<std::uint32_t>(b), e, bytes) != nullptr) {
+                        ++addressed;
+                    }
+                }
+                rows += complement.size();
+            }
+            std::fprintf(stderr, "[ring2] tier fill: %llu rows, %llu addressable, %zu banks, %.1f s\n",
+                         static_cast<unsigned long long>(rows),
+                         static_cast<unsigned long long>(addressed), descs.size(),
+                         std::chrono::duration<double>(Clock::now() - fill_begin).count());
+            std::fflush(stderr);
+        }
         if (freeze_mode) { residency->materialize_arena(); }
         if (freeze_mode && residency->arena_device_base() == nullptr) {
             // The freeze route's whole point is a placement the Device can name. A fallback to
