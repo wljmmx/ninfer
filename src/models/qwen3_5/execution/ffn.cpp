@@ -1203,6 +1203,19 @@ PrefetchSignal prefetch_signal() {
     return value;
 }
 
+// V13 P3m: the prefill plan. A chunk's routes for the next layer are exactly the next layer's
+// router scored against the residual this layer just finished - the same kernel that layer will
+// run - so reading them one layer early is not a guess. The switch exists because the read-back
+// costs one synchronise per layer, and whether that is paid back depends on what the host has to
+// do between the two layers (attention + router launch), which is what the plan hides under.
+bool prefill_plan_enabled() {
+    static const bool value = [] {
+        const char* v = std::getenv("NINFER_PREFILL_PLAN");
+        return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
+    }();
+    return value;
+}
+
 void predict_next_layer(const Tensor& residual, const RoutedMoeParameters& next,
                         WorkspaceArena& workspace, DeviceExecutionView execution,
                         const ExpertStream* source) {
@@ -1213,7 +1226,7 @@ void predict_next_layer(const Tensor& residual, const RoutedMoeParameters& next,
     // only ever fire for a stream that no layer predicts into.
     const bool trace = next.stream != nullptr && next.stream->bank_index() < 4 &&
                        std::getenv("NINFER_EXPERT_TIMING") != nullptr && ++calls <= 6;
-    if (!predict_enabled()) {
+    if (!predict_enabled() && !prefill_plan_enabled()) {
         if (trace) { std::fprintf(stderr, "[pred] off (NINFER_PREFETCH_PREDICT)\n"); }
         return;
     }
@@ -1281,6 +1294,25 @@ void predict_next_layer(const Tensor& residual, const RoutedMoeParameters& next,
                             guess_shared,
                             guess_arena, execution);
     const auto guess_count = routed.top_k * tokens;
+    // V13 P3m: prefill plan form. The chunk's route list for the next layer is read back here and
+    // queued into that layer's stream, so its tier read and link transfer run under its attention
+    // and router instead of in front of its GEMM. The VRAM prediction region below is the decode
+    // form and stays untouched.
+    if (prefill_plan_enabled() && next.stream != nullptr && tokens > 64) {
+        std::vector<std::int32_t> ids(static_cast<std::size_t>(guess_count));
+        (void)core::try_copy_bytes(ids.data(), guess_ids.data,
+                                   ids.size() * sizeof(std::int32_t),
+                                   core::TransferDirection::DeviceToHost, execution.stream);
+        (void)cudaStreamSynchronize(execution.stream);
+        next.stream->plan_next_layer(std::span<const std::int32_t>(ids),
+                                     static_cast<std::uint32_t>(tokens));
+        if (trace) {
+            std::fprintf(stderr, "[pred] prefill plan -> next stream, top_k=%d tokens=%d\n",
+                         routed.top_k, tokens);
+            std::fflush(stderr);
+        }
+        return;
+    }
     // P1: the ring. The ids stay on the Device, an entry is written there (moe_pred_ring_write), and the
     // host drains it behind the layer's own route synchronise - so the hand-off costs one kernel and no
     // host wait. The S3 forms below stay as the A/B arms.
@@ -1820,7 +1852,8 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
     // The fill drain (P2.2) and the prediction ring (P1) read pinned bytes that only the blocking
     // read-back's stream synchronise lands, so a layer that has either keeps the old form.
     const bool ids_pipeline =
-        predict_next == nullptr && !(streaming && moe.stream->pred_ring_armed()) &&
+        (predict_next == nullptr || prefill_plan_enabled()) &&
+        !(streaming && moe.stream->pred_ring_armed()) &&
         route_ids_pipeline().enabled;
     {
         const auto block = workspace.alloc_bytes(ops::topk_softmax_route_workspace_capacity_bytes(

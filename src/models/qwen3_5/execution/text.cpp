@@ -2852,7 +2852,15 @@ void TextContext::mlp_tail(const BlockParameters& weights, Tensor& x, Phase phas
     // call, so no prediction is requested there. Before P2 the width test inside predict_next_layer
     // did this by accident (`ne[1] != 1`); making it explicit is what allows the decode and verify
     // rectangles - one token, or one anchor plus the draft window - to predict at all.
-    if (phase == Phase::Prefill) { predict_next = nullptr; }
+    // V13 P3m: the prefill plan re-enables it deliberately. Here the "prediction" is the same router
+    // the next layer will run, scored on the residual this layer just produced, so the set is exact -
+    // and reading it one layer early is what lets the next layer's upload run under its attention
+    // and router instead of in front of its GEMM.
+    static const bool prefill_plan = [] {
+        const char* v = std::getenv("NINFER_PREFILL_PLAN");
+        return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
+    }();
+    if (phase == Phase::Prefill && !prefill_plan) { predict_next = nullptr; }
     // P2/`prev`: this layer's neighbours were recorded by their own ensure(). Hand the next layer's
     // recorded set to its region NOW - before this layer's routed GEMM is queued - so the copies run
     // under this layer's compute instead of after it. This is the one placement order that can beat

@@ -2592,7 +2592,55 @@ void ExpertStream::note_routes(std::span<const std::int32_t> ids) {
     history_ids_ += history_.size();
 }
 
+// V13 P3m: queue this stream's own layer's bytes one layer early.
+//
+// Called from the layer that precedes this one, with that layer's prediction of OUR routes: the next
+// layer's router scored against the residual the previous layer just produced, which is exactly the
+// input our router will see, so the set is the same one ensure() will derive - not a guess.
+//
+// `prepare` is idempotent (a key the pool already holds, or already has queued, costs a dedup), so
+// the demand call in ensure() stays correct and simply finds the read and the transfer already on
+// their way. The savings are the interval between the two layers - the next layer's attention and
+// router - which is the only host work that can hide a 254 MB tier read.
+void ExpertStream::plan_next_layer(std::span<const std::int32_t> ids, std::uint32_t tokens) {
+    if (cache_ == nullptr || split_.empty() || ids.empty() || tokens == 0) { return; }
+    std::vector<ExpertCacheKey> keys;
+    keys.reserve(ids.size() * split_.size());
+    for (std::size_t index = 0; index < split_.size(); ++index) {
+        const auto& run = split_[index];
+        for (const auto id : ids) {
+            if (id < 0) { continue; }
+            const auto expert = static_cast<std::uint32_t>(id);
+            if (expert >= count_) { continue; }
+            // The CPU-only filter is the one ensure() applies: an expert the host tier serves must
+            // not be uploaded, or the plan pays link time for bytes the Device never reads.
+            if (!split_cpu_only_[index].empty() && split_cpu_only_[index][expert] != 0) { continue; }
+            keys.push_back(ExpertCacheKey{run.bank, expert});
+        }
+    }
+    if (keys.empty()) { return; }
+    const auto less = [](const ExpertCacheKey& a, const ExpertCacheKey& b) {
+        return a.bank != b.bank ? a.bank < b.bank : a.expert < b.expert;
+    };
+    std::sort(keys.begin(), keys.end(), less);
+    keys.erase(std::unique(keys.begin(), keys.end(),
+                           [](const ExpertCacheKey& a, const ExpertCacheKey& b) {
+                               return a.bank == b.bank && a.expert == b.expert;
+                           }),
+               keys.end());
+    plan_layer_ = split_.front().bank / 3U;
+    plan_keys_  = keys.size();
+    ++plan_calls_;
+    cache_->prepare(keys, upload_stream());
+    if (std::getenv("NINFER_PLAN_DEBUG") != nullptr) {
+        std::fprintf(stderr, "[plan] layer=%u keys=%zu ids=%zu\n", plan_layer_, keys.size(),
+                     ids.size());
+        std::fflush(stderr);
+    }
+}
+
 void ExpertStream::stage_history(cudaStream_t stream) {
+
     if (!history_signal_switched() || history_.empty()) { return; }
     predicted_               = history_;
     predicted_device_active_ = false;

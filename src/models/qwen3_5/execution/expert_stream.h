@@ -269,6 +269,14 @@ public:
     // the score vector. Defined in the .cpp, where HostExpertResidency is complete.
     void attach_host(std::shared_ptr<HostExpertResidency> host) noexcept;
     [[nodiscard]] HostExpertResidency* host() const noexcept { return host_; }
+    // V13 P3m: the host half of a cross-layer upload.
+    //
+    // The layer that just finished has its residual final, so the NEXT layer's router can be scored
+    // against it (predict_next_layer) and its route list handed here one layer early. `prepare` is
+    // the same call ensure() makes; queuing it now puts the tier read and the link transfer under the
+    // next layer's attention and router, which is the only host work left between the two layers.
+    // `ids` is the flat top_k x tokens route list, exactly as the router writes it.
+    void plan_next_layer(std::span<const std::int32_t> ids, std::uint32_t tokens);
 
     [[nodiscard]] std::uint32_t count() const noexcept { return count_; }
     [[nodiscard]] std::uint64_t gate_up_object() const noexcept { return gate_up_objects_.front(); }
@@ -1206,6 +1214,12 @@ private:
     std::vector<std::uint32_t> previous_wanted_;
     std::vector<ExpertCacheKey> keys_;
     std::vector<ExpertCacheKey> required_;
+    // V13 P3m: what plan_next_layer queued for this stream's own layer (keys, and the layer it was
+    // planned for). Observation only - prepare() is idempotent, so ensure() re-offers the same set
+    // and the pool dedups; the counters are how the log says the plan fired at all.
+    std::uint64_t plan_keys_  = 0;
+    std::uint64_t plan_calls_ = 0;
+    std::uint32_t plan_layer_ = 0xffffffffu;
     // Per-expert byte offsets the kernel adds to each plane base. Uniform today, but the kernel
     // already addresses through this table, so a partial resident set only has to rewrite entries.
     std::vector<std::uint64_t> offsets_;
