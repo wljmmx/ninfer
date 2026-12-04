@@ -5047,6 +5047,15 @@ bool ExpertCache::set_resident_experts(std::uint32_t bank, std::span<const std::
     return impl_->set_resident(bank, experts, hot_count);
 }
 
+bool ExpertCache::preset_window(std::uint32_t bank, std::uint32_t experts) {
+    // Ledger 129: place a bank's window for the NEXT layer before its bytes are pumped. `set_resident`
+    // places the window from the step's own request, and `place_window` returns early when the window
+    // already covers that many seats - so a window placed here survives the layer's install, and the
+    // slot a pumped turn names is still the slot that layer reads.
+    if (impl_ == nullptr || experts == 0) { return false; }
+    return impl_->place_window(bank, experts);
+}
+
 void ExpertCache::begin_step(std::span<const std::uint32_t> runs) { impl_->begin_step(runs); }
 
 std::uint32_t ExpertCache::unready_count(std::uint32_t bank,

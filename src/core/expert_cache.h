@@ -304,6 +304,10 @@ void prepare(std::span<const ExpertCacheKey> required, cudaStream_t stream = nul
     // not need a device-wide sync between a layer's copies and its kernel.
     void wait_for_progress(cudaStream_t stream = nullptr);
 
+    // Ledger 129: reserve a bank's window for the next step before its turns are pumped. Returns
+    // whether a window of that many seats is in place; a false leaves the layout alone.
+    [[nodiscard]] bool preset_window(std::uint32_t bank, std::uint32_t experts);
+
     // Ledger 128: the non-blocking twin of `wait_for_progress`. It walks the same pipeline - pick,
     // hand to the preparer, submit every turn whose blocks are already attested - and returns as soon
     // as the next step would have to WAIT, either because the depth is full or because the head turn

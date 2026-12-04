@@ -2671,11 +2671,25 @@ void ExpertStream::plan_next_layer(std::span<const std::int32_t> ids, std::uint3
     plan_keys_  = keys.size();
     ++plan_calls_;
     cache_->prepare(keys, upload_stream());
-    // Ledger 128 (withdrawn): walking the pipeline here too - `cache_->pump_uploads(upload_stream())`
-    // - made the 4K prefill 5.0 s -> 2.8 s, but the generated token changed (The -> !): a turn pumped
-    // under layer L names its pool slot as of L, and L+1's `set_resident_experts` is free to reuse it,
-    // so the DMA and the tier's fill can land in a slot another expert now owns. The speed is real,
-    // the result is not; it needs the layer's slot set reserved before anything is pumped. Reverted.
+    // Ledger 129: the plan's keys are known a layer early, so the next layer's window is placed here,
+    // before anything is pumped. `set_resident` then finds `place_window` a no-op and the slots the
+    // pumped turns name are the slots that layer reads - which is what the 2.8 s measurement below
+    // was missing. `NINFER_PLAN_PRESET=0` restores the plain (neutral) planner for an A/B.
+    static const bool preset = std::getenv("NINFER_PLAN_PRESET") == nullptr ||
+                               std::atoi(std::getenv("NINFER_PLAN_PRESET")) != 0;
+    if (preset) {
+        std::uint32_t counts[3] = {0, 0, 0};
+        for (const auto& key : keys) {
+            const std::uint32_t slot_bank = key.bank % 3u;
+            if (slot_bank < 3u) { ++counts[slot_bank]; }
+        }
+        for (std::uint32_t b = 0; b < 3u; ++b) {
+            if (counts[b] != 0) { (void)cache_->preset_window(b, counts[b]); }
+        }
+    }
+    if (std::getenv("NINFER_PLAN_PUMP") != nullptr) {
+        cache_->pump_uploads(upload_stream());
+    }
     if (std::getenv("NINFER_PLAN_DEBUG") != nullptr) {
         std::fprintf(stderr, "[plan] layer=%u keys=%zu (votes=%zu capped>=%zu skipped=%zu) ids=%zu\n",
                      plan_layer_, keys.size(), candidates.size(), max_keys, skipped, ids.size());
