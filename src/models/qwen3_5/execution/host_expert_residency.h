@@ -1008,6 +1008,9 @@ public:
     // The pointer is borrowed for the duration of the call and is stable for the bank's life (the
     // stream allocates the score vector once). A torn read would at worst mis-rank one admission,
     // never mis-address a slot: the slot tables themselves are only mutated under this lock.
+    // V13-AQ: close the tier to further fills (see fill_locked). Set after the load-time complement fill.
+    bool ring_tier_closed_ = false;
+    void close_for_ring() noexcept { ring_tier_closed_ = true; }
     void ensure_scored(ExpertBankId bank, std::span<const std::int32_t> experts,
                        const float* scores, bool static_fill = false) {
         // V10-85: the same read leg as ensure(), and the one the fused path calls (the split form
@@ -1162,6 +1165,11 @@ public:
         // The same early return fill_locked() takes: a bank addressed in place out of the artifact is
         // not this tier's to fill, and rewriting its offsets to arena addresses would hand the CPU
         // half another expert's bytes (or none at all).
+        // V13-AQ: once the ring owns the tier, the tier is a closed set - it holds the whole complement
+        // and nothing else may claim a seat in it. Every later claim (route targets, split targets,
+        // read-ahead) would evict a complement row the ring is about to read, and with the tier full
+        // it throws "every slot is in flight" instead. The load-time fill runs BEFORE this is set.
+        if (ring_tier_closed_) { return; }
         static const bool skip_direct = std::getenv("NINFER_ARENA_SKIP_DIRECT") != nullptr;
         if ((skip_direct || !managed_even_in_place()) && index < direct_.size() && direct_[index]) {
             return;
@@ -1460,6 +1468,11 @@ public:
         // rewrite both to arena-based ones on the same object. NINFER_ARENA_SKIP_DIRECT restores the
         // old early return for exactly those banks, so if the crash disappears the mixing of the two
         // addressing schemes is the fault, and not the arena fill itself.
+        // V13-AQ: once the ring owns the tier, the tier is a closed set - it holds the whole complement
+        // and nothing else may claim a seat in it. Every later claim (route targets, split targets,
+        // read-ahead) would evict a complement row the ring is about to read, and with the tier full
+        // it throws "every slot is in flight" instead. The load-time fill runs BEFORE this is set.
+        if (ring_tier_closed_) { return; }
         static const bool skip_direct = std::getenv("NINFER_ARENA_SKIP_DIRECT") != nullptr;
         if ((skip_direct || !managed_even_in_place()) && bank.index < direct_.size() &&
             direct_[bank.index]) {
