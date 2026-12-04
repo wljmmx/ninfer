@@ -969,6 +969,17 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                     // changing how many slots the tier has.
                     const std::uint64_t gib = std::strtoull(pin_gib, nullptr, 10);
                     pin_bytes = std::min<std::uint64_t>(gib << 30, host_ask);
+                } else {
+                    // P3t: ask for the prefix the tier's own comment already documents - three
+                    // quarters of the grant - instead of zero. It is worth nothing as long as the
+                    // uploader asks the block-wide question (`arena_dma_ready`), because a partial
+                    // registration answers "no" for the whole tier and every byte is then copied a
+                    // second time into the staging slab. Asked per slot (`arena_image_dma_ready`),
+                    // the bytes inside the prefix leave the arena with the copy engine (ledger 129:
+                    // 21.88 GB/s) and only the pageable tail is staged, which is the half of the
+                    // front leg this prefix was always supposed to remove. The number is not a new
+                    // policy: it is V13-AB's default, restored now that something reads it.
+                    pin_bytes = host_ask - host_ask / 4;
                 }
                 pin_bytes = std::min<std::uint64_t>(pin_bytes, host_ask);
                 host_block =

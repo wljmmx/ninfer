@@ -3244,8 +3244,15 @@ std::vector<std::uint64_t> bank_generation;
                             const char* value = std::getenv("NINFER_UPLOAD_STAGE");
                             return value == nullptr || std::strcmp(value, "0") != 0;
                         }();
+                        // P3t: ask the tier PER SLOT, not per block. A prefix-pinned arena is
+                        // registered only up to `pinned_bytes`; every slot inside it can be handed to
+                        // the copy engine as it stands (measured 21.88 GB/s, ledger 129), while the
+                        // pageable tail still has to be staged. The block-wide question answered "no"
+                        // for the whole tier, so the prefix was copied a second time for nothing.
                         const bool stage_source =
-                            stage_pageable && !arena_source->arena_dma_ready() && deferred != nullptr &&
+                            stage_pageable &&
+                            !arena_source->arena_image_dma_ready(key.bank, key.expert) &&
+                            deferred != nullptr &&
                             staging != nullptr && arena_bytes <= max_entry_bytes &&
                             staging_slot + max_entry_bytes <= staging->size();
                         ++stat_push;
