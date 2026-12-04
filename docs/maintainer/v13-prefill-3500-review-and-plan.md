@@ -347,12 +347,14 @@ o slot，键全部 < ring_first；window 关只减不除且慢一个量级 |
 | P0.6a 按需驱逐 | ✅ 已落地 | 生产路径 4K：5.7 s → **4.7 s（862 tok/s）**；front 45.5→35.5 ms、wait 19.0→16.4 ms；门禁逐位；`src_ssd≈0`。但 uploaded 仍 408 键/254 MB/层——每层的 3 个 bank 与其它层不共享（层间不重叠），故这是**结构性流量**：48 层 ×254 MB ≈12.2 GB/4K，要 1.157 s 需 10.5 GB/s 的持续重叠 |
 | P3e 泵线程去主机同步 | ✅ 已落地 | `RingStager::run/run_async` 在队列 DMA 前不再 `cudaEventSynchronize`（worker 写缓冲前已同步，泵侧那次是重复）。依据 `bench_pipe`：同 kRing=16 时 16.9→20.5 GB/s，kRing=64 21.1。门禁逐位；环 4K 无独立可见收益（拷贝已非关键路径） |
 | P3f 每层喂两遍（共用 fed 位图） | ✅ 已修，收益明确 | 模型拥有多个 `ExpertStream`，`ring_fed_` 原是每实例一份 → **每层被喂两遍（2×26.9 GiB）**，日志每层两条 feed（第一条 ms≈0.1 排队、第二条 19 GB/s 真拷）。位图移到 `ExpertCache`（`ring_layer_fed`/`mark_ring_layer_fed`，layer 0 清零）。结果：48 层 48 次 feed（改前 95 次），环 4K **9.7→7.5 s（541.6 tok/s）**；门禁 ids 逐位 |
-| P3g 环 publish 33 ms/层 | ⏳ 待做 | 环路径 `layout` 实测 43 ms/层，其中 `publish 32.7–34.3 ms`（池路径同项 0.3 ms）——发布 4 KiB 偏移表竟然和设备同步同一量级，是环路径剩下的**最大单项宿主开销**（48×33 ≈1.6 s），也和“计算只有 ~35 ms/层却跑出 152 ms/层”吻合。下一步查 `publish_split_run` 的环分支是否做了隐式同步/整表重建 |
+| P3g 环 publish 33 ms/层 | ✅ 已定位 | 环路径 `layout` 43–70 ms/层里 `publish 33.8–35.0 ms`，而生产路径同项 0.13–0.32 ms。定位到 `ring_wait_ready` 的 `wait_async()`：它 join 泵线程，而泵要等 16 个 copy worker 把 774 MB/层（368 专家×3 bank）从 artifact 搬进 pinned 缓冲——33 ms = 774 MB ÷ 23 GB/s，**已经贴着主机拷贝天花板**。所以问题不是“表发布慢”，而是这一层的数据搬运**完全串在层线程上**，GPU 在此期间空转 |
+| P3h 拷贝线程 8→16 | ✅ 已测（中性） | `NINFER_COPY_THREADS`（`CopyPool` 新增旋钮，默认仍 8）：环 4K t8 7.4 s/544、t16 7.4 s/548——artifact 读取是上限，不是线程数。顺带确认生产路径的对照数字：同样 4K，`layout` 25–52 ms 里 47 ms 是 upload front，`publish` 0.13 ms；环路径 254 MB→774 MB 但用 23 GB/s 搬（生产 front 只有 7.2 GB/s）——**把生产路径的 upload 改成环 feed 那种多 job 深流水，是当前最直接的收益点** |
 
 **说明**：R1 暂缓不是放弃。它在 §10.5 的根因上是对的，但要同时改 decode 的池/环分工（否则 decode 的 ≥ring_first 路由没有座位），属结构性改动；先用 P2（纯吞吐、不改语义）拿到可测量的收益，再回头做 R1。
 
 ## 12. 建议的下一步
 
-1. R1 定稿：池静态前缀 + decode 的池/环分工（startup 预载 15.2 GB 的代价要先量）。
-2. P2.2 / P2.3 合并 job 与批量领取。
-3. R1 设计定稿（池静态前缀 + decode 的池/环分工），单独立项。
+1. **P3i（最高优先）**：把生产路径的 upload front 从 7.2 GB/s 提到环 feed 的 23 GB/s —— 同一份数据，环路径用“每专家一个 job + 8–16 worker + 泵线程连续排队”搬，生产路径却按 turn 串行 stage+DMA。预期 4K 从 5.7 s 降到 ~4.5 s；这是把 `layout 47 ms → ≤15 ms` 的唯一办法。
+2. **P3j**：环路径的 `wait_async()` 不能留在层线程上——它现在是唯一的串行点（33 ms/层）。要么让泵在上一层就绪时就完成排队，要么把 join 换成“泵完成即记录事件 + 消费者只等事件”（需要 event-before-wait 的握手，不能直接删 join）。
+3. R1 定稿：池静态前缀 + decode 的池/环分工（startup 预载 15.2 GB 的代价要先量）。
+4. P2.2 / P2.3 合并 job 与批量领取。

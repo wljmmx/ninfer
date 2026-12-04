@@ -130,7 +130,15 @@ private:
     CopyPool() {
         unsigned count = std::thread::hardware_concurrency();
         if (count == 0) { count = 4; }
-        count = std::min(count, 8U);
+        // V13 P3h: the cap stays 8 (the sweep says 16 is neutral: the ring's 774 MB/layer stages in
+        // 33 ms at ~23 GB/s either way, i.e. the artifact read is the ceiling, not the worker
+        // count). The env knob stays so a future stager sweep needs no rebuild.
+        unsigned cap = 8U;
+        if (const char* wanted = std::getenv("NINFER_COPY_THREADS")) {
+            const int parsed = std::atoi(wanted);
+            if (parsed > 0) { cap = static_cast<unsigned>(parsed); }
+        }
+        count = std::min(count, cap);
         for (unsigned i = 0; i < count; ++i) {
             workers_.emplace_back([this, i] { worker(i); });
         }
