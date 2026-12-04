@@ -4933,7 +4933,15 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // one-shot L+1 shape), so the synchronous feed only runs when that did not happen (L=0, decode,
     // or a layer the ahead path skipped).
     const std::uint32_t ring_layer = split_.front().bank / 3U;
-    const bool ring_complement = tokens > kRingComplementMinTokens;
+    // A/B knob for the 4K arm: the routed-only feed is 254 MB/layer, the complement feed is 774 MB -
+    // the same three-to-one the production uploader and the ring's whole-expert jobs disagree on.
+    // Named so one binary can run both shapes; absent keeps the token threshold.
+    static const int complement_override = [] {
+        const char* value = std::getenv("NINFER_RING_COMPLEMENT");
+        return value == nullptr ? -1 : std::atoi(value);
+    }();
+    const bool ring_complement = complement_override >= 0 ? complement_override != 0
+                                                          : tokens > kRingComplementMinTokens;
     if (ring_layer_active_) {
         const bool fed = cache_->ring_layer_fed(ring_layer);
         if (std::getenv("NINFER_RING_DEBUG") != nullptr) {
