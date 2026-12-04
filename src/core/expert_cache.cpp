@@ -814,6 +814,10 @@ std::vector<std::uint64_t> bank_generation;
             // worker reads through the page cache; exactly one of them is set.
             const std::byte* src         = nullptr;
             const ExpertFileEntry* entry = nullptr;
+            // V13 P3j: a job whose source is already locked and device-aliased names the device
+            // address here. No worker touches it and no staging buffer is used: the copy engine reads
+            // the tier's resident bytes directly, so the layer thread only queues the transfer.
+            const void* dma_src = nullptr;
             // `read_bytes` is what the worker puts in the buffer; `dma_bytes` is what the caller
             // copies out of it. The ring row is the artifact's packed stride, while an entry image
             // may carry a trailing alignment tail the kernel never addresses.
@@ -1345,6 +1349,16 @@ std::vector<std::uint64_t> bank_generation;
             }
         };
         std::uint64_t arena_hits = 0, stage_hits = 0, moved = 0;
+        std::uint64_t direct_hits = 0;
+        // V13 P3j: opt-in only. The direct leg fires only for a slot the tier answers with a device
+        // alias, and falls back to the staging ring otherwise - but on this box the alias itself is
+        // the regression (a whole mapped block measures 397.6 tok/s against 968.6 for the same bytes
+        // uploaded through the staging ring, model_instance.cpp:1627), so a run that has not asked
+        // for it must not silently take it.
+        static const bool direct_enabled = [] {
+            const char* value = std::getenv("NINFER_RING_DIRECT");
+            return value != nullptr && std::strcmp(value, "0") != 0;
+        }();
         std::size_t keys_seen = 0, miss = 0, pool_held = 0;
         std::vector<RingStager::Job> stage_jobs;
         std::uint64_t stage_capacity = 0;
@@ -1385,13 +1399,29 @@ std::vector<std::uint64_t> bank_generation;
                 arena_source != nullptr
                     ? arena_source->arena_image(static_cast<std::uint32_t>(at), expert, arena_bytes)
                     : nullptr;
-            // The ring row is the artifact's packed stride (`pitch`); the entry image the tier
-            // holds can be a little longer (trailing alignment), and that tail is not addressed.
+            // V13 P3j: the same bytes as a device address, when the tier says the slot is locked and
+            // device-aliased. Then the copy engine leaves from the tier itself and this job needs no
+            // worker and no staging buffer - the 33 ms/layer the layer thread spent gathering 774 MB
+            // into the staging ring becomes a queue of transfers the GPU runs under its own GEMM.
+            std::uint64_t alias_bytes = 0;
+            const void* alias = nullptr;
+            if (image != nullptr && direct_enabled) {
+                alias = arena_source->arena_image_device(static_cast<std::uint32_t>(at), expert,
+                                                         alias_bytes);
+                if (alias != nullptr && alias_bytes == 0) { alias = nullptr; }
+            }
             RingStager::Job job;
             job.ring_offset = ring_offset(layer, bank, expert);
             job.layer       = layer;
             job.expert      = expert;
-            if (image != nullptr && arena_bytes != 0) {
+            if (alias != nullptr) {
+                const std::uint64_t copy_bytes = std::min<std::uint64_t>(alias_bytes, pitch);
+                if (copy_bytes == 0) { return; }
+                job.dma_src   = alias;
+                job.dma_bytes = static_cast<std::size_t>(copy_bytes);
+                ++direct_hits;
+                moved += copy_bytes;
+            } else if (image != nullptr && arena_bytes != 0) {
                 const std::uint64_t copy_bytes = std::min<std::uint64_t>(arena_bytes, pitch);
                 if (copy_bytes == 0) { return; }
                 job.src        = image;
@@ -1447,12 +1477,36 @@ std::vector<std::uint64_t> bank_generation;
         // the existing wait_for_progress() settle, once the event this layer records there (and any
         // upload turn behind it on the same stream) has landed - and that event is ordered after the
         // stage memcpys, because each job's DMA is queued only once its buffer is full.
+        // V13 P3j: a direct job is queued here, in job order, on the copies stream. No worker, no
+        // staging buffer, no host bytes touched: the engine reads the tier's resident slot itself,
+        // and ring_wait_ready()'s own event - recorded on this same stream - already orders the
+        // compute after it. Everything the tier could not alias keeps the staging ring.
+        bool direct_queued = false;
+        if (!stage_jobs.empty()) {
+            order_copies();
+            std::size_t kept = 0;
+            for (std::size_t i = 0; i < stage_jobs.size(); ++i) {
+                if (stage_jobs[i].dma_src == nullptr) {
+                    if (kept != i) { stage_jobs[kept] = stage_jobs[i]; }
+                    ++kept;
+                    continue;
+                }
+                const cudaError_t status = cudaMemcpyAsync(
+                    static_cast<std::byte*>(ring) + stage_jobs[i].ring_offset, stage_jobs[i].dma_src,
+                    stage_jobs[i].dma_bytes, cudaMemcpyDeviceToDevice, copies);
+                if (status != cudaSuccess) {
+                    throw std::runtime_error(std::string("expert ring direct copy: ") +
+                                             cudaGetErrorString(status));
+                }
+                direct_queued = true;
+            }
+            stage_jobs.resize(kept);
+        }
         bool queued = !stage_jobs.empty();
         double stage_ms = 0.0, dma_wait_ms = 0.0;
         if (queued) {
             ring_stager.start(file_reader, ring_stage_threads_from_env());
             ring_stager.grow(stage_capacity);
-            order_copies();
             const long long stage_before = ring_stager.stage_ns.load(std::memory_order_relaxed);
             if (async) {
                 // V13 P3: the layer thread returns; the pump queues the DMAs while this layer's own
@@ -1466,23 +1520,27 @@ std::vector<std::uint64_t> bank_generation;
                                            stage_before) /
                        1.0e6;
         }
-        if (queued) { ring_copy_queued = true; }
-        static std::uint64_t feeds = 0, house_arena = 0, house_stage = 0;
+        if (queued || direct_queued) { ring_copy_queued = true; }
+        static std::uint64_t feeds = 0, house_arena = 0, house_stage = 0, house_direct = 0;
         ++feeds;
         house_arena += arena_hits;
         house_stage += stage_hits;
+        house_direct += direct_hits;
         const double ms = std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - begin)
                               .count();
         std::fprintf(stderr,
-                     "[ring2] feed layer=%u keys=%zu miss=%zu ms=%.2f (arena=%llu artifact=%llu "
+                     "[ring2] feed layer=%u keys=%zu miss=%zu ms=%.2f (arena=%llu direct=%llu "
+                     "artifact=%llu "
                      "%.1f MiB %.1f GB/s, pool-held=%zu) | stage_memcpy_ms=%.2f dma_wait_ms=%.2f | "
-                     "cum feeds=%llu arena=%llu artifact=%llu\n",
+                     "cum feeds=%llu arena=%llu direct=%llu artifact=%llu\n",
                      layer, keys_seen, miss, ms, static_cast<unsigned long long>(arena_hits),
+                     static_cast<unsigned long long>(direct_hits),
                      static_cast<unsigned long long>(stage_hits), double(moved) / 1048576.0,
                      ms > 0.0 ? double(moved) / (ms * 1.0e6) : 0.0, pool_held, stage_ms, dma_wait_ms,
                      static_cast<unsigned long long>(feeds),
                      static_cast<unsigned long long>(house_arena),
+                     static_cast<unsigned long long>(house_direct),
                      static_cast<unsigned long long>(house_stage));
         std::fflush(stderr);
     }

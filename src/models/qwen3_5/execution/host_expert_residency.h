@@ -1700,6 +1700,28 @@ public:
         return arena_ + slot_offset_[slot];
     }
 
+    // V13 P3j: the device address of the same resident bytes, for a leg that copies straight out of
+    // the tier into VRAM (the ring's direct feed). Answers null exactly where arena_image() would
+    // refuse - it is the same slot under the same lease, read through the device alias instead of
+    // the host address - so the caller can fall back to staging without a second policy.
+    const void* arena_image_device(std::uint32_t bank, std::uint32_t expert,
+                                   std::uint64_t& bytes) const override {
+        bytes = 0;
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (arena_image_dma_ready(bank, expert) == false) { return nullptr; }
+        if (bank >= state_.size()) { return nullptr; }
+        const auto& table = state_[bank].slot_of;
+        if (expert >= table.size()) { return nullptr; }
+        const auto slot = table[expert];
+        if (slot == kNone || arena_device_ == nullptr) { return nullptr; }
+        if (bank >= files_.size() || expert >= files_[bank].experts.size()) { return nullptr; }
+        const auto image = files_[bank].experts[expert].image_bytes;
+        if (image == 0 || image > slot_stride_[slot]) { return nullptr; }
+        bytes = image;
+        in_flight_[slot] = 1;
+        return arena_device_ + slot_offset_[slot];
+    }
+
     // port (sm_89): the copies the uploader handed out have landed (called where the staging events
     // are waited). Clearing them all is safe by construction: settle means none is reading any more.
     void uploads_settled() override {

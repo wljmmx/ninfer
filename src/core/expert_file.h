@@ -152,6 +152,20 @@ public:
         (void)expert;
         return arena_dma_ready();
     }
+    // V13 P3j: the ring's direct leg. The uploader's VRAM leg stages every range into a pinned slab
+    // when the tier's blocks are pageable, but the ring already copies into its own pinned staging
+    // ring - a third pass over the same bytes that costs the layer thread ~33 ms per layer. A tier
+    // whose slot is locked and device-aliased can answer with the device address of the resident
+    // bytes instead: the copy engine then leaves straight from the tier and the layer thread only
+    // queues the transfer. Same lease semantics as arena_image(): the answer marks the slot until
+    // uploads_settled(), and a slot that is not locked answers null so it is staged as before.
+    virtual const void* arena_image_device(std::uint32_t bank, std::uint32_t expert,
+                                           std::uint64_t& bytes) const {
+        (void)bank;
+        (void)expert;
+        bytes = 0;
+        return nullptr;
+    }
     // port (sm_89): the copies that were handed out by arena_image() have landed.
     //
     // Handing out that pointer is the moment a slot stops being "a slot I may reuse" and becomes "bytes
