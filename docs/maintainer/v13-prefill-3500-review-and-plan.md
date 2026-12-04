@@ -361,13 +361,34 @@ o slot，键全部 < ring_first；window 关只减不除且慢一个量级 |
 
 | P3q 冻结定址的第一步：按预测集先发布座位 + 发布时校验 DMA 目标槽 | ✅ 已修一条真不变量；❌ 4K 仍慢于基线 | `ExpertCache::submit_upload_turn` 原先把 `staged_turn->publish` 里每个键一律标 `ready=true`，而 DMA 目标在 pick 时由 `entry.offset = slot_address(slot)` 冻结；若层间 `set_resident`/`place_window` 在 pick 与 submit 之间挪了槽，发布就把“新地址”标成已就绪而字节落在旧地址（静默错权重，P3n/P3p 的错 token 成因）。修法：`StageTurn::publish_slots` 记录 pick 时槽位，发布前比对 `slot_of[key.bank][key.expert]`，不一致则拒绝发布（`ready=false`、重计数 `stat_stale_publishes`），由需求前沿按当前地址重传。门禁 ids 逐位通过（`760 1156 … 328 895`）；生产 4K `The` / **932.2 tok/s**（对照 929.4，无回归；生产路径 stale=0）。把“计划=定址”合到 `plan_next_layer`（`NINFER_PLAN_SEAT`，默认关，仅在 `NINFER_PREFILL_PLAN=1` 时生效）：按 L+1 预测路由先 `begin_step`+`preset_window(容量)`+`set_resident_experts` 冻结座位，再 `prefetch()` 提前搬运。4K：`The` / 772.7→829.5→872.6 tok/s（≈4.9→4.6 s），**慢于基线**（收尾同二进制背靠背 A/B：control `The`/998.1、plan `The`/872.6，4K 约 4.06 s vs 4.64 s；单次方差 ±7%）。逐层探针（`NINFER_PLAN_CHK`）给出两条硬约束：(1) 首层 `place_window` 从预置的 206 座长到需求 214 座时尾段不空，整体重定位（`evict_window` 释放全 bank 座位）⇒ 首层 516 个冻结地址全部失效（moved=327/gone=189），此后各层 moved=0 但 `gone` 仍有 90–220 键；(2) 预测集只覆盖**实际路由集**的 51%（逐层 `route=327/642、504/711、288/489、225/495、405/564、435/648、522/624`，即 L 的残差与 L+1 的 router 输入并非同一张量，`predict_next_layer` 用残差跑 router 只能拿到相关而非相等的一组专家），被逐出的预测键约占上传量的 40%，在 supply 链 7.2 GB/s 已饱和的前提下纯属加字节。按字节算：计划臂每层搬运 ≈ 预测键 516 + 未被预测到的需求键 642−327=315 ≈ 831 键（约 2.1×基线的 408 键 / 254 MB），在 6.4–7.2 GB/s 供给上限下 ≈ 58–65 ms/层，正好解释 4.9 s 与基线的差。结论：**冻结地址可以做到位（校验后不再出错），但“提前搬运”的收益被预测精度与 7.2 GB/s 供给上限同时吃掉**；下一步必须先把供给提到环 feed 的 23 GB/s（P3i），否则任何重叠都只是把同样的字节换个顺序搬。代码在提交 `本条提交`，`NINFER_PLAN_SEAT`/`NINFER_PLAN_CHK` 默认关 |
 
+| P3r `front` 窗口归因（Strata 形状核对） | ✅ 已量到；**推翻 P3i 的前提** | 临时插桩 `expert_stream.cpp` 的 `async_fill`（`fill_barrier`/`begin_layer`/命中分支/前段计时，跑完立刻 `git checkout` 回滚，源码与 `29cb4d9cd` 逐字节相同）：`[split] upload per-layer prepare=0.037ms wait=15.706ms rebase=0.000ms front=33.224ms prefront=0.000ms branch=2 barrier=0.004ms begin=0.002ms keys=408 bytes=254,435,328 src_ram=11775.2MB src_ssd=0`（p3r_b，4K 4.8 s/845.1 tok/s；p3r_a 4.6 s/875.2；两臂首 token 均 `The`）。结论：(1) 生产路径实际走的是 P1-C 的**逐 run 分支**（`branch=2`——prefill 的 `split_host_targets_` 非空；单次 drain 的 `branch=1` 在当前配置下不可达）；(2) `fill_barrier` 只有 **4 µs**、`begin_layer` **3 µs**，P3d/P3l 里"19 ms 缺口在 hand-off"的怀疑不成立；(3) front 33.2 ms 中 prepare+wait 只占 15.7 ms，剩下 **≈17.5 ms** 是逐 run 的 `ring_publish` + `issue_hook_`，而 `issue_hook_`（`ffn.cpp:2041-2076`）是 **MoE routed-swiglu 的发射**（`launch_routed_swiglu_stream` + seg_mask 的 H2D），与上传无关；(4) 上传腿真实速率 = 254.4 MB ÷ 15.7 ms = **16.2 GB/s**，不是 7.2 GB/s（7.2 = 含 MoE 发射的 35.6 ms 去除字节）；(5) 同理 `layout_ms`（`expert_stream.cpp:5535`，`layout_begin`→该点）**包含** front，P3l 的"layout 39.6 + front 35.3 + wait 16.6"是重复计数。 |
+| P3s 供给上限复核 / 1.5 s 可达性 | ⚠️ 结论：**移植 Strata feed 到不了 1.5 s** | 按 P3r 重算每层 host 账：`route_ids 58.2 ms`（`ffn.cpp:1956`）含 `ensure 43.0`（`ffn.cpp:2079-2084`）= 上传 15.7 + MoE 发射 17.5 + 其它 ≈9.8；`mixer 2.46` ⇒ host ≈**61 ms/层**；墙 98 ms/层 ⇒ GPU 暴露 ≈37 ms/层。上传已用 16.2 GB/s，距本机 23 GB/s 天花板只剩 ≈5 ms/层（全场 0.24 s）；Strata 的 Stager/环设计解决的正是"host 拷贝 + DMA 重叠"，而这块已接近上限。要 ≤1.5 s（≈31 ms/层）必须把 **MoE 发射 17.5 ms**（140 次/run 级 kernel 发射）与 **routing/ids 15.2 ms** 从串行链上拿掉并与 GPU 重叠，或直接压 GPU 计算本身——两者都不属于 feed 机制。待补的证据：纯 kernel 时间本机无法分离（`[df] chunk gpu=2935 ms` 是含主机停顿的 device-timeline 跨度，`CudaEventTimer` 的 stop 在 `cudaStreamSynchronize` 之后记录），需要 CUPTI/nsys 才能给 GPU 忙时下界。 |
+
 **说明**：R1 暂缓不是放弃。它在 §10.5 的根因上是对的，但要同时改 decode 的池/环分工（否则 decode 的 ≥ring_first 路由没有座位），属结构性改动；先用 P2（纯吞吐、不改语义）拿到可测量的收益，再回头做 R1。
 
 ## 12. 建议的下一步
 
 > **P3m 已试（见 §11）**：跨层计划上传在 4K 中性（4.7 s/865，基线 4.6–4.8）。它证明了“把 L+1 的字节排到 L+1 的 attention+router 下面”这条路是通的（front/wait 21.4/10.6 vs 22.6/10.8），但预测集是 2.4× 的并集，字节成本抵消了重叠收益。要让这条腿真正出收益，需要把计划集压到接近需求集（例如只排“池里没有且 router 置信度高”的专家），或者把它接到 §12.1 的快速上传路径上——两者合起来才有意义。
 
-1. **P3i（最高优先，仍是主收益）**：把生产路径的 upload front 从 7.2 GB/s 提到环 feed 的 23 GB/s —— 同一份数据，环路径用“每专家一个 job + 8–16 worker + 泵线程连续排队”搬，生产路径却按 turn 串行 stage+DMA。注意 P3i 的第一版做法（把多个 turn 合并成一次 `CopyPool` 屏障）已实测中性（5.8 s/703.9），因为队列里通常只有 1 个 turn；真正的写法是把 `upload_one` 的分片/槽位解析换成**每专家一个 artifact 直读 job**，再由泵连续发，不经过 turn 屏障。
-2. **P3j/P3j'**：环路径的 `wait_async()` 不能留在层线程上（33 ms/层，唯一的串行点）。直接 DMA 腿（P3j）在本机不成立（tier 不发布 device alias，见 §11），所以只剩“把 join 换成事件 + 生产路径的上传与 GEMM 重叠”这一条：让 L+1 的 upload 在 L 的 GEMM 入队之后就发，消费者只等事件，不要 join 泵。
-3. R1 定稿：池静态前缀 + decode 的池/环分工（startup 预载 15.2 GB 的代价要先量）。
-4. P2.2 / P2.3 合并 job 与批量领取。
+> **P3r 修正（见 §11）**：§12.1 原把"upload front 7.2 GB/s"当成主收益，是**把 MoE 发射算进了上传**。P3r 拆开后：上传 15.7 ms/层 ≈16.2 GB/s（已接近 23 GB/s 上限），front 剩下的 17.5 ms 是 `issue_hook_`（MoE routed-swiglu 发射）。所以"把生产路径 upload 改成环 feed 形状"的剩余空间只有 ≈5 ms/层（全场 0.24 s），**不能**作为达成 1.5 s 的主路径；主路径变成 P3t（压 MoE 发射）与 P3u（压 routing/ids）。
+
+1. **P3i（降级为"剩余 ≈0.24 s"，见 P3r/P3s）**：把生产路径的 upload front 从 15.7 ms 按环 feed 的 23 GB/s 压到 ~11 ms —— 同一份数据，环路径用"每专家一个 job + 8–16 worker + 泵线程连续排队"搬，生产路径按 turn 串行 stage+DMA。注意 P3i 的第一版做法（把多个 turn 合并成一次 `CopyPool` 屏障）已实测中性（5.8 s/703.9），因为队列里通常只有 1 个 turn；真正的写法是把 `upload_one` 的分片/槽位解析换成**每专家一个 artifact 直读 job**，再由泵连续发，不经过 turn 屏障。先做 P3t/P3u。
+2. **P3t（新，主收益候选，≈0.8 s）**：`issue_hook_` 每层 17.5 ms 的 MoE 发射（`ffn.cpp:2041-2076`，3 个 run × ~140 专家，逐 run 重建 `ExpertBanks` + `launch_routed_swiglu_stream` + seg_mask H2D + 每层一次 group count/index scan）。方向：把 3 个 run 的发射合并成一次（mask 并集 + 一次 launch）、或整层装进 CUDA Graph（`NINFER_GRAPH` 已有基础设施）、或让发射只做入队、把逐 run 的组计数扫描也图化。先量"发射里 host 时间 vs 等待扫描 kernel"再动手。
+3. **P3u（新，≈0.5 s）**：`route_ids` 里除 `ensure` 外的 15.2 ms/层（routing GEMM + ids 回读 + `set_resident_experts`）。ids 回读是 H2D/D2H 的同步点，可用"分层双缓冲 + 事件"把它藏到上一层的 GPU 时间里。
+4. **P3j/P3j'**：环路径的 `wait_async()` 不能留在层线程上（33 ms/层，唯一串行点）。直接 DMA 腿（P3j）在本机不成立（tier 不发布 device alias，见 §11），所以只剩"把 join 换成事件 + 生产路径的上传与 GEMM 重叠"这一条：让 L+1 的 upload 在 L 的 GEMM 入队之后就发，消费者只等事件，不要 join 泵。
+5. R1 定稿：池静态前缀 + decode 的池/环分工（startup 预载 15.2 GB 的代价要先量）。
+6. P2.2 / P2.3 合并 job 与批量领取。
+7. **补证据**：纯 kernel 时间（nsys/CUPTI）——当前 `[df] chunk gpu` 含主机停顿，无法判定 GPU 忙时下界；没有它就无法把"1.5 s 还需要压多少 GPU"算实。
+
+## 12.1 Strata feed 机制 ↔ NInfer 现状对照（P3r 复核）
+
+| Strata 做的是什么 | 源码位置 | NInfer 对应 | 差距 |
+|---|---|---|---|
+| 层/块计划：`stream_all` 按层序 + 层内专家 id 遍历本 chunk 的**非驻留**专家，生成平坦 `std::vector<StreamEntry>{l,e,blob,job}` | `engine/src/prefill/prefill.cpp:4625-4953` | `ExpertCache::pick_upload_turn`（`expert_cache.cpp:5436`）按 `required` 键序、16 键/turn 打包 | 等价；NInfer 多一层 turn 结构 |
+| 谁定址：拷贝目的地是**环槽**（`k % ring`），与专家最终池位无关 | 同上 `stage_dev[sl]` | 目的地是 **pool 槽地址**，由 pick 时 `slot_of` 冻结 | **本质差异**：NInfer 的早发会因层间 rebase 失效（P3n/P3q 的根因） |
+| 拷贝在哪条流：独立 `m.copy` 非阻塞流，issuer 线程按序发 `cudaMemcpyAsync(H2D)`，槽位复用靠 `cudaStreamWaitEvent(m.copy, used[sl])` | `prefill.cpp:4830-4916` | 独立 `copy_stream`（`expert_cache.cpp` `[copy]` 行）+ `CopyPool` worker 做 arena→pinned slab 的主机 memcpy | 形状已一致；NInfer 多一次主机 memcpy 中转 |
+| 与 GEMM 如何重叠：消费流 `cudaStreamWaitEvent(m.cs, copied[slot])` 后立刻排 GEMM；GEMM 按 MMQ 组分批等事件 | `prefill.cpp:4928-4941` | `wait_for_progress` 把 `turn_event` 插到计算流；`issue_hook_` 逐 run 发 GEMM | 形状已一致（P1-C 就是这么设计的） |
+| barrier 粒度：主机**不等** DMA，只等每槽 event；`give_back` 让 issuer 继续填 | `prefill.cpp:4942` | 每 run 一次 `fill_barrier_front` + 每 turn `StageBlock` promise；`fill_barrier` 实测 4 µs | 已接近；真实的串行点是 MoE 发射（见 P3r） |
+| stager：多线程 host 拷贝进 kRing pinned 环，`claim` 用 gen 标记防止跨层抢 job | `prefill.cpp:1126-1320` | preparer 线程 + `StageBlock` + `stat_stale_publishes` 校验 | 已实现且有校验 |
+
+**一句话**：生产路径的 feed 形状已经是 Strata 形状（独立 copy 流 + 事件门控 + 深环），实测 16.2 GB/s；把它"再往 Strata 靠"最多再拿 0.24 s。剩下的 1.2 s 缺口在 MoE 发射（0.8 s）与 routing（0.5 s），不在 feed。
