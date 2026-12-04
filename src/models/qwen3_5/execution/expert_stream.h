@@ -735,6 +735,8 @@ private:
     // needs, so it turns the leg off for that call rather than reading a stale half.
     bool ring_view_on_ = false;
     bool ring_layer_active_ = false;
+    // V13 P3f: "fed" now lives on ExpertCache (ring_layer_fed/mark_ring_layer_fed) - the model owns
+    // several ExpertStreams, and a per-stream bitmap made each of them feed every layer.
     std::array<SplitRun, 3> split_{};
     static constexpr std::size_t split_index(ExpertMatrixRole role) noexcept {
         return static_cast<std::size_t>(role);

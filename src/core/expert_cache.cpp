@@ -755,6 +755,9 @@ std::vector<std::uint64_t> bank_generation;
     // published table names only rows that were written for that layer. One bitmap a run, cleared
     // per feed; empty until the ring is allocated.
     std::vector<std::vector<std::uint8_t>> ring_valid;
+    // V13 P3f: one byte per layer, set once that layer's complement feed was issued (synchronously
+    // or ahead). See ring_layer_fed() for why it is not on ExpertStream.
+    std::vector<std::uint8_t> ring_fed_stamp;
     std::uint64_t ring_entry_of[3] = {0, 0, 0};
     // Ledger 301: the ring's start row per bank - the pool's own seat count for that bank, read the
     // way resident_capacity(bank) reads it. One entry a (layer, bank), in the pool's bank order, so
@@ -797,7 +800,7 @@ std::vector<std::uint64_t> bank_generation;
     // stream) has completed; that is what the per-buffer event is for. The job's buffer index is its
     // index in the layer's job list modulo kRing, so the guard is one watermark plus one event wait.
     struct RingStager {
-        static constexpr int kRing = 16; // pinned ring depth (Strata's STRATA_STAGER_RING)
+        static constexpr int kRing = 64; // V13: deeper ring (was 16) so the pump rarely waits a slot's DMA (Strata's STRATA_STAGER_RING)
         struct Job {
             // Either a pointer into the pageable arena (copied by a worker) or an artifact entry the
             // worker reads through the page cache; exactly one of them is set.
@@ -839,6 +842,15 @@ std::vector<std::uint64_t> bank_generation;
         std::mutex failure_mutex;
         bool pageable_reported = false;
         bool started = false;
+        // V13 P3: the L+1-ahead feed. `run_async` hands the layer's DMA queueing to this pump so the
+        // layer thread returns to its compute; `layer_done_ev` is recorded on the copies stream after
+        // the last DMA of the layer is queued, and `ring_wait_ready` makes the consumer stream wait on
+        // it. With the pump running under layer L's own GEMM, the wait at L+1 finds the DMAs already
+        // in flight (or done) instead of paying the queueing time on the layer thread.
+        std::thread pump;
+        cudaEvent_t layer_done_ev = nullptr;
+        bool async_used = false;   // a run_async layer is queued and not yet consumed by a wait
+        bool pumped    = false;    // the pump queued every job of the last async layer
 
         void start(const ExpertBlobReader* blob_reader, int thread_count) {
             if (started) { return; }
@@ -856,11 +868,20 @@ std::vector<std::uint64_t> bank_generation;
             int n = thread_count;
             if (n < 1) { n = 1; }
             if (n > 8) { n = 8; }
+            if (layer_done_ev == nullptr) {
+                const cudaError_t status =
+                    cudaEventCreateWithFlags(&layer_done_ev, cudaEventDisableTiming);
+                if (status != cudaSuccess) {
+                    throw std::runtime_error(std::string("expert ring layer event: ") +
+                                             cudaGetErrorString(status));
+                }
+            }
             for (int t = 0; t < n; ++t) { threads.emplace_back([this] { work(); }); }
         }
 
         void stop() {
             if (!started) { return; }
+            if (pump.joinable()) { pump.join(); }
             finish();
             {
                 std::lock_guard<std::mutex> guard(mutex);
@@ -871,6 +892,10 @@ std::vector<std::uint64_t> bank_generation;
                 if (thread.joinable()) { thread.join(); }
             }
             threads.clear();
+            if (layer_done_ev != nullptr) {
+                (void)cudaEventDestroy(layer_done_ev);
+                layer_done_ev = nullptr;
+            }
             for (int i = 0; i < kRing; ++i) {
                 if (dma_done[std::size_t(i)] != nullptr) {
                     (void)cudaEventDestroy(dma_done[std::size_t(i)]);
@@ -954,6 +979,7 @@ std::vector<std::uint64_t> bank_generation;
         // memcpy is no longer on this thread.
         void run(std::vector<Job>&& list, void* ring_base, cudaStream_t copies,
                  double& dma_wait_ms) {
+            if (pump.joinable()) { pump.join(); }
             finish();
             jobs              = std::move(list);
             const std::size_t count = jobs.size();
@@ -987,18 +1013,11 @@ std::vector<std::uint64_t> bank_generation;
                     }
                     const Job& job = jobs[i];
                     const std::size_t slot = i % std::size_t(kRing);
-                    const auto wait_begin  = std::chrono::steady_clock::now();
-                    if (dma_done[slot] != nullptr) {
-                        const cudaError_t synced = cudaEventSynchronize(dma_done[slot]);
-                        if (synced != cudaSuccess) {
-                            throw std::runtime_error(
-                                std::string("expert ring feed buffer wait: ") +
-                                cudaGetErrorString(synced));
-                        }
-                    }
-                    dma_wait_ms += std::chrono::duration<double, std::milli>(
-                                       std::chrono::steady_clock::now() - wait_begin)
-                                       .count();
+                    // V13 P3e: the host-side wait on this slot's previous DMA moved to the worker
+                    // (work(), just before it writes the bytes). Keeping it here too serialised the
+                    // queue on the copy engine: a seven-step sweep measured 16.9 GB/s with it and
+                    // 20.5-21.1 GB/s without, at the same buffer safety.
+                    (void)dma_wait_ms;
                     const cudaError_t status =
                         cudaMemcpyAsync(static_cast<std::byte*>(ring_base) + job.ring_offset,
                                         buf[slot], job.dma_bytes, cudaMemcpyHostToDevice, copies);
@@ -1016,6 +1035,67 @@ std::vector<std::uint64_t> bank_generation;
             }
             finish();
         }
+
+        // V13 P3: the same layer, with the DMA queueing on `pump` instead of the caller. The caller
+        // starts it, goes back to its own compute, and joins at the next layer's wait. `layer_done_ev`
+        // is recorded on the copies stream once the last DMA is queued; the consumer stream waits on
+        // it (see make_consumer_wait), so the DMAs of the ahead layer complete while this layer's GEMM
+        // runs.
+        void run_async(std::vector<Job>&& list, void* ring_base, cudaStream_t copies) {
+            if (pump.joinable()) { pump.join(); }
+            finish();
+            jobs              = std::move(list);
+            const std::size_t count = jobs.size();
+            if (count == 0) { return; }
+            if (ready_cap < count) {
+                ready_cap = count * 2;
+                ready.reset(new std::atomic<std::uint8_t>[ready_cap]);
+            }
+            for (std::size_t i = 0; i < count; ++i) {
+                ready[i].store(0, std::memory_order_relaxed);
+            }
+            issued.store(0, std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> guard(mutex);
+                ++gen;
+                head.store(gen << 32, std::memory_order_release);
+            }
+            cv.notify_all();
+            async_used = true;
+            pump = std::thread([this, ring_base, copies, count] {
+                std::size_t i = 0;
+                for (; i < count; ++i) {
+                    while (ready[i].load(std::memory_order_acquire) == 0) {
+                        if (failed.load(std::memory_order_acquire)) { break; }
+                        std::this_thread::yield();
+                    }
+                    if (failed.load(std::memory_order_acquire)) { break; }
+                    const Job& job = jobs[i];
+                    const std::size_t slot = i % std::size_t(kRing);
+                    // V13 P3e: same as run(); the worker waits on this slot before overwriting it.
+                    (void)cudaMemcpyAsync(static_cast<std::byte*>(ring_base) + job.ring_offset,
+                                          buf[slot], job.dma_bytes, cudaMemcpyHostToDevice, copies);
+                    if (dma_done[slot] != nullptr) { (void)cudaEventRecord(dma_done[slot], copies); }
+                    issued.store(i + 1, std::memory_order_release);
+                }
+                // Always record it, even after a failure: a consumer that waits on a never-recorded
+                // event would hang instead of seeing the layer's error.
+                if (layer_done_ev != nullptr) { (void)cudaEventRecord(layer_done_ev, copies); }
+                pumped = (i == count);
+            });
+        }
+        // The caller's side of run_async: the queueing is over (the DMAs are on `copies`).
+        void wait_async() {
+            if (pump.joinable()) { pump.join(); }
+        }
+        // Makes `stream` wait for the ahead layer's DMAs; returns false when no async layer is pending.
+        bool make_consumer_wait(cudaStream_t stream) {
+            if (!async_used || layer_done_ev == nullptr) { return false; }
+            async_used = false;
+            (void)cudaStreamWaitEvent(stream, layer_done_ev, 0);
+            return true;
+        }
+        bool async_ok() const { return pumped || !async_used; }
 
         void work() {
             std::uint64_t seen = 0;
@@ -1181,6 +1261,21 @@ std::vector<std::uint64_t> bank_generation;
                std::uint64_t(expert - first) * ring_pitch(layer, bank);
     }
     bool ring_ready() const noexcept { return ring != nullptr; }
+    // V13 P3f: which layers this generation has already fed. It lives here, not in ExpertStream,
+    // because the model owns more than one ExpertStream and each kept its own copy: both then fed
+    // every layer, so the 4K prefill moved 2 x 26.9 GiB instead of 26.9 and logged two feeds a
+    // layer (the second one at 19 GB/s). Layer 0's feed clears the stamp, so every new prefill
+    // starts unfed.
+    bool ring_layer_fed(std::uint32_t layer) const {
+        return ring_ready() && layer < ring_fed_stamp.size() && ring_fed_stamp[layer] != 0;
+    }
+    void mark_ring_layer_fed(std::uint32_t layer) {
+        if (!ring_ready() || ring_banks == 0) { return; }
+        const std::size_t layers = ring_runs.size() / ring_banks;
+        if (ring_fed_stamp.size() != layers) { ring_fed_stamp.assign(layers, 0); }
+        if (layer == 0) { std::fill(ring_fed_stamp.begin(), ring_fed_stamp.end(), 0); }
+        if (layer < ring_fed_stamp.size()) { ring_fed_stamp[layer] = 1; }
+    }
     // Ledger 295: did the last feed of this (layer, bank) put this expert's row in the ring? The
     // publisher consults this instead of assuming the whole complement is there.
     bool ring_holds(std::uint32_t layer, std::uint32_t bank, std::uint32_t expert) const {
@@ -1199,7 +1294,7 @@ std::vector<std::uint64_t> bank_generation;
     // only moves bytes: arena image -> pinned stager buffer -> ring row, or artifact entry ->
     // pinned stager buffer -> ring row.
     void ring_feed_layer(std::uint32_t layer, std::span<const ExpertCacheKey> required,
-                         cudaStream_t compute_stream, bool complement_only) {
+                         cudaStream_t compute_stream, bool complement_only, bool async) {
         if (!ring_ready()) { return; }
         const std::uint32_t bank_count = std::min<std::uint32_t>(3, ring_banks);
         for (std::uint32_t bank = 0; bank < bank_count; ++bank) { ring_require(layer, bank); }
@@ -1351,7 +1446,14 @@ std::vector<std::uint64_t> bank_generation;
             ring_stager.grow(stage_capacity);
             order_copies();
             const long long stage_before = ring_stager.stage_ns.load(std::memory_order_relaxed);
-            ring_stager.run(std::move(stage_jobs), static_cast<void*>(ring), copies, dma_wait_ms);
+            if (async) {
+                // V13 P3: the layer thread returns; the pump queues the DMAs while this layer's own
+                // GEMM runs (the consumer stream waits on layer_done_ev at ring_wait_ready).
+                ring_stager.run_async(std::move(stage_jobs), static_cast<void*>(ring), copies);
+            } else {
+                ring_stager.run(std::move(stage_jobs), static_cast<void*>(ring), copies,
+                                dma_wait_ms);
+            }
             stage_ms = static_cast<double>(ring_stager.stage_ns.load(std::memory_order_relaxed) -
                                            stage_before) /
                        1.0e6;
@@ -5007,6 +5109,13 @@ const std::uint64_t* ExpertCache::fill_ring_offsets(std::uint32_t layer_index,
 
 void ExpertCache::ring_wait_ready(std::uint32_t layer_index, cudaStream_t compute_stream) {
     if (!impl_->ring_ready() || !impl_->ring_copy_queued) { return; }
+    // V13 P3: an async (ahead) feed is consumed here - join the pump (usually already done, it ran
+    // under the previous layer's GEMM) and let the consumer stream wait on its completion event.
+    impl_->ring_stager.wait_async();
+    if (impl_->ring_stager.make_consumer_wait(compute_stream)) {
+        impl_->ring_copy_queued = false;
+        return;
+    }
     const std::size_t slot = std::size_t(layer_index) & 7U;
     auto& event = impl_->ring_ready_event[slot];
     if (!Impl::event_at(event)) { return; }
@@ -5021,11 +5130,29 @@ std::uint64_t ExpertCache::ring_bytes() const noexcept {
     return impl_->ring_ready() ? 2 * impl_->ring_layer_bytes : 0;
 }
 
+std::uint32_t ExpertCache::ring_layers() const noexcept {
+    if (!impl_->ring_ready() || impl_->ring_banks == 0) { return 0; }
+    return static_cast<std::uint32_t>(impl_->ring_runs.size() / impl_->ring_banks);
+}
+
+bool ExpertCache::ring_layer_fed(std::uint32_t layer_index) const {
+    return impl_->ring_layer_fed(layer_index);
+}
+
+void ExpertCache::mark_ring_layer_fed(std::uint32_t layer_index) {
+    impl_->mark_ring_layer_fed(layer_index);
+}
+
 void ExpertCache::ring_feed_layer(std::uint32_t layer_index,
                                   std::span<const ExpertCacheKey> required,
                                   cudaStream_t stream, bool complement_only) {
     if (!impl_->ring_ready()) { return; }
-    impl_->ring_feed_layer(layer_index, required, stream, complement_only);
+    impl_->ring_feed_layer(layer_index, required, stream, complement_only, /*async=*/false);
+}
+
+void ExpertCache::ring_feed_layer_async(std::uint32_t layer_index, cudaStream_t stream) {
+    if (!impl_->ring_ready()) { return; }
+    impl_->ring_feed_layer(layer_index, {}, stream, /*complement_only=*/true, /*async=*/true);
 }
 
 // Ledger 294: the probe's self-check, on the consumer's side of the geometry. It builds the same

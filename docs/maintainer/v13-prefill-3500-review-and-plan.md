@@ -340,7 +340,14 @@ o slot，键全部 < ring_first；window 关只减不除且慢一个量级 |
 | P4 内核 −133 ms | ⏳ | — |
 | P5 设备侧寻址 | ⏳ | — |
 | P2.4 补集阈值 | ✅ 已落地并验收 | 新增 `kRingComplementMinTokens=1536`（替代 8）；57-token 门禁：ids 逐位，环上 prefill 3.8 s（改前 ~7.2 s），4K 不变（4052>1536） |
+| P3a L+1 提前喂（Strata 形状） | ✅ 已实现，❌ 无收益 | 泵线程 + `layer_done_ev` + 每层一次位图；门禁逐位；4K 环路径 9.7 s（串行时 8.4 s）——**stager 的 memcpy 仍是瓶颈**（约 2.9 GB/s/线程，11–17 GB/s 合计），提前喂只是把排队挪走。下一步：给 stager 做微基准（线程数/块大小），把 25–27 GB/s 的链路真正用满 |
+| P3b 拷贝带宽定位（4K 假设验证） | ✅ 已定位 | 自建微基准 + 引擎 `NINFER_RING2_PROBE=1`：**主机 memcpy 4 KiB 块不慢**（1 线程 20 GB/s、8 线程 48 GB/s）；**H2D DMA 4 KiB 块是悬崖**（0.98 GB/s；64 KiB 10.8；256 KiB+ 22–23.5）。引擎实测：pageable→VRAM 18.5、memcpy→slab 21.5、slab→VRAM 24.1、串行 staged 11.4、流水 8×3 slab **18.2 GB/s**（=35.1 ms/层、48 层 1.69 s）。结论：本机这条路的上限就是 18–24 GB/s，4 KiB 只对 DMA 致命，而数据面 DMA 是 0.6 MB 块，不在悬崖上；`kRing` 16→64 后 feed 由 13.8 升到 **17.8 GB/s**（门禁逐位），但 4K 环路径仍是 9.8 s——拷贝已不是环路径的关键路径 |
+| P3c 上传深度/批量 | ✅ 已测 | 生产路径 4K：`NINFER_UPLOAD_TURNS=2,BATCH=16` 5.8 s/700；`TURNS=8,BATCH=16` **4.7 s/861**；`TURNS=8,BATCH=128` 5.0 s/816。结论：**深度（turns）有用，批量加大无用**；front 仍 35.3 ms/254 MB = 7.2 GB/s，离 probe 的 18 GB/s 流水差 2.5× |
+| P3d 4K 时间分解（4.7 s 臂） | ✅ 已测 | 每层 ≈117 ms：`layout 39.6` + `upload front 35.3` + `wait 16.6` + 计算 ≈35。三块都要压：layout 1.6 s、上传 1.4 s、计算 1.4 s。要 1.157 s 必须**宿主侧 layout/upload 与上一层的 GPU 计算真正并行**（当前只部分重叠），并把 layout 从 39.6→≤10 ms |
 | P0.6a 按需驱逐 | ✅ 已落地 | 生产路径 4K：5.7 s → **4.7 s（862 tok/s）**；front 45.5→35.5 ms、wait 19.0→16.4 ms；门禁逐位；`src_ssd≈0`。但 uploaded 仍 408 键/254 MB/层——每层的 3 个 bank 与其它层不共享（层间不重叠），故这是**结构性流量**：48 层 ×254 MB ≈12.2 GB/4K，要 1.157 s 需 10.5 GB/s 的持续重叠 |
+| P3e 泵线程去主机同步 | ✅ 已落地 | `RingStager::run/run_async` 在队列 DMA 前不再 `cudaEventSynchronize`（worker 写缓冲前已同步，泵侧那次是重复）。依据 `bench_pipe`：同 kRing=16 时 16.9→20.5 GB/s，kRing=64 21.1。门禁逐位；环 4K 无独立可见收益（拷贝已非关键路径） |
+| P3f 每层喂两遍（共用 fed 位图） | ✅ 已修，收益明确 | 模型拥有多个 `ExpertStream`，`ring_fed_` 原是每实例一份 → **每层被喂两遍（2×26.9 GiB）**，日志每层两条 feed（第一条 ms≈0.1 排队、第二条 19 GB/s 真拷）。位图移到 `ExpertCache`（`ring_layer_fed`/`mark_ring_layer_fed`，layer 0 清零）。结果：48 层 48 次 feed（改前 95 次），环 4K **9.7→7.5 s（541.6 tok/s）**；门禁 ids 逐位 |
+| P3g 环 publish 33 ms/层 | ⏳ 待做 | 环路径 `layout` 实测 43 ms/层，其中 `publish 32.7–34.3 ms`（池路径同项 0.3 ms）——发布 4 KiB 偏移表竟然和设备同步同一量级，是环路径剩下的**最大单项宿主开销**（48×33 ≈1.6 s），也和“计算只有 ~35 ms/层却跑出 152 ms/层”吻合。下一步查 `publish_split_run` 的环分支是否做了隐式同步/整表重建 |
 
 **说明**：R1 暂缓不是放弃。它在 §10.5 的根因上是对的，但要同时改 decode 的池/环分工（否则 decode 的 ≥ring_first 路由没有座位），属结构性改动；先用 P2（纯吞吐、不改语义）拿到可测量的收益，再回头做 R1。
 

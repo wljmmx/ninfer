@@ -207,6 +207,16 @@ void prepare(std::span<const ExpertCacheKey> required, cudaStream_t stream = nul
     // returns without a cudaStreamSynchronize. The rows it wrote are the only ones
     // fill_ring_offsets() publishes for this layer.
     void ring_feed_layer(std::uint32_t layer_index, std::span<const ExpertCacheKey> required, cudaStream_t compute_stream, bool complement_only);
+    // V13 P3: the Strata shape - feed `layer_index`'s complement ahead of it (during the previous
+    // layer's GEMM) and let the pump queue the DMAs off the layer thread. `ring_wait_ready` consumes
+    // the pending layer; `ring_layers()` bounds the ahead index.
+    void ring_feed_layer_async(std::uint32_t layer_index, cudaStream_t compute_stream);
+    [[nodiscard]] std::uint32_t ring_layers() const noexcept;
+    // V13 P3f: which layers this generation's complement feed already covered, and the mark the
+    // model's layer pass leaves. Kept on the cache, not on ExpertStream: the model owns several
+    // streams, each kept its own bitmap, so every layer was fed twice (2 x 26.9 GiB at 4K).
+    [[nodiscard]] bool ring_layer_fed(std::uint32_t layer_index) const;
+    void mark_ring_layer_fed(std::uint32_t layer_index);
     // Ledger 294: close one layer's ring update. Records one event after every feed/table copy of
     // this layer on the copy stream and makes `compute_stream` wait on it once, at the layer's
     // batch boundary. No host wait. A no-op when this layer queued no ring work.

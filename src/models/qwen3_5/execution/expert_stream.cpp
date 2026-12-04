@@ -4929,9 +4929,22 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // Feed after every run's install (the split form's three runs all see the settled pool), and
     // before the publish that names the rows. It is called even when `required_` is empty so the
     // layer's validity bitmap is cleared - a stale bitmap would name the previous layer's rows.
+    // V13 P3: with the complement feed on, layer L's bytes were already fed ahead by L-1 (Strata's
+    // one-shot L+1 shape), so the synchronous feed only runs when that did not happen (L=0, decode,
+    // or a layer the ahead path skipped).
+    const std::uint32_t ring_layer = split_.front().bank / 3U;
+    const bool ring_complement = tokens > kRingComplementMinTokens;
     if (ring_layer_active_) {
-        cache_->ring_feed_layer(split_.front().bank / 3U, required_, stream,
-                                     tokens > kRingComplementMinTokens);
+        const bool fed = cache_->ring_layer_fed(ring_layer);
+        if (std::getenv("NINFER_RING_DEBUG") != nullptr) {
+            std::fprintf(stderr, "[ring-dbg] ensure layer=%u fed=%d layers=%u bank=%u\n",
+                         ring_layer, fed ? 1 : 0,
+                         static_cast<unsigned>(cache_->ring_layers()), split_.front().bank);
+        }
+        if (!fed) {
+            cache_->ring_feed_layer(ring_layer, required_, stream, ring_complement);
+            cache_->mark_ring_layer_fed(ring_layer);
+        }
     }
     std::uint32_t host_routes_gate = 0;
     for (std::size_t index = 0; index < split_.size(); ++index) {
@@ -4950,7 +4963,20 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     if (ring_layer_active_) {
         // One event wait for the whole layer: feed bytes and all three 4 KiB tables are ordered
         // before the compute stream's first batch. No cudaStreamSynchronize, no host publish block.
-        cache_->ring_wait_ready(split_.front().bank / 3U, stream);
+        cache_->ring_wait_ready(ring_layer, stream);
+        // V13 P3: start the next layer's complement now - the pump queues its DMAs and the copies
+        // stream runs them under THIS layer's GEMM; L+1's own wait then finds them in flight.
+        if (ring_complement && ring_layer + 1U < cache_->ring_layers() &&
+            !cache_->ring_layer_fed(ring_layer + 1U)) {
+            cache_->ring_feed_layer_async(ring_layer + 1U, stream);
+            cache_->mark_ring_layer_fed(ring_layer + 1U);
+            if (std::getenv("NINFER_RING_DEBUG") != nullptr) {
+                std::fprintf(stderr, "[ring-dbg] ahead issued layer=%u\n", ring_layer + 1U);
+            }
+        } else if (std::getenv("NINFER_RING_DEBUG") != nullptr) {
+            std::fprintf(stderr, "[ring-dbg] ahead skipped layer=%u comp=%d next=%u\n",
+                         ring_layer, ring_complement ? 1 : 0, ring_layer + 1U);
+        }
     }
     layout_pub_done = std::chrono::steady_clock::now();
     probe.mark(9);
