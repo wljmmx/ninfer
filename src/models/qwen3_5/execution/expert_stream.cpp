@@ -2670,7 +2670,7 @@ void ExpertStream::plan_next_layer(std::span<const std::int32_t> ids, std::uint3
     plan_layer_ = split_.front().bank / 3U;
     plan_keys_  = keys.size();
     ++plan_calls_;
-    cache_->prepare(keys, upload_stream());
+    cache_->prefetch(keys, upload_stream());
     // Ledger 129: the plan's keys are known a layer early, so the next layer's window is placed here,
     // before anything is pumped. `set_resident` then finds `place_window` a no-op and the slots the
     // pumped turns name are the slots that layer reads - which is what the 2.8 s measurement below

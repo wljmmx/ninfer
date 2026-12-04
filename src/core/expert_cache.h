@@ -132,6 +132,12 @@ public:
 // so no device-wide synchronisation is needed.
 void prepare(std::span<const ExpertCacheKey> required, cudaStream_t stream = nullptr);
 
+    // P3p: the prediction hook's own upload. Same picks/staging/submission as `prepare`, but it never
+    // rewrites the live `required` vector - that vector is what `progress()` answers
+    // `required_published` from, so a prefetch replacing it would let the layer still in flight
+    // return from its wait before its own bytes landed (the pumped arm's wrong token).
+    void prefetch(std::span<const ExpertCacheKey> keys, cudaStream_t stream = nullptr);
+
     // Names the experts of one bank the pool should hold. Experts not listed are treated as
     // absent: prepare() skips them and offset() reports nullopt, which lets the caller mask them
     // out of the GPU job and hand them to the host tier. At most resident_capacity() experts are

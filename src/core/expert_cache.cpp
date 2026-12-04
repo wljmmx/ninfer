@@ -5042,6 +5042,26 @@ void ExpertCache::prepare(std::span<const ExpertCacheKey> required, cudaStream_t
         std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
 }
 
+void ExpertCache::prefetch(std::span<const ExpertCacheKey> keys, cudaStream_t stream) {
+    if (impl_ == nullptr || keys.empty()) { return; }
+    // The live `required` belongs to the layer the step thread is still finishing: it is what
+    // `progress()` compares against to answer `required_published`, and what the drain picks from.
+    // Borrow the picker's view of it for exactly the length of this call, then hand the layer's own
+    // list back untouched.
+    auto saved = std::move(impl_->required);
+    impl_->required.clear();
+    for (const auto& key : keys) {
+        if (key.bank < impl_->slot_of.size() && key.expert < impl_->slot_of[key.bank].size() &&
+            impl_->slot_of[key.bank][key.expert] != kAbsentSlot &&
+            impl_->slot_of[key.bank][key.expert] < impl_->slots_live) {
+            impl_->required.push_back(key);
+        }
+    }
+    impl_->upload_stream = stream;
+    pump_uploads(stream);
+    impl_->required = std::move(saved);
+}
+
 bool ExpertCache::set_resident_experts(std::uint32_t bank, std::span<const std::uint32_t> experts,
                                        std::uint32_t hot_count) {
     return impl_->set_resident(bank, experts, hot_count);
