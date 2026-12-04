@@ -11898,3 +11898,29 @@ pinned 是 pageable 的 **1.65×**；且比"40 GiB 全 pin"时的 19.8 GB/s 更�
 **未完成（下一步三步）**：① 自检抽样器仍把"环镜像偏移"和"artifact 偏移"混用，要按 plane 表翻译（十行内）；② pageable 那 14 层尚未接（`read_range` 一个 plane 进 slab 再同样 2D 拷贝），所以 feed 只量到 34 层；③ 200/200 之后才跑 24-id / fast / 4K A/B。
 
 **默认路径未变**：无 env 时 24-id 逐位一致、无 `[ring2]` 行。
+
+### 2026-12-04 292. 默认档 4K prefill 397.6 → 1.08k：host tier 的 Device alias 是唯一的根因；前缀 pin + 结构性不发布 alias（`ee99f579d`）
+
+**为什么要重测**：回退 5 笔环接线后（`f9d863688`），默认档（`auto` → pinned）4K 只有 **397.6 tok/s**，而 `NINFER_EXPERT_HOST_MODE=pageable` 是 877.6。上游台账 290/291 的 1.1k 都在 pageable 或 ring 探针下测得，默认档从未单独量过。
+
+**三臂同机同提示（4052 token / chunk 4096 / qwen4exp-iq3_xxs-v6）**：
+
+| 臂 | prefill | host tier |
+|---|---|---|
+| pinned + mapped（改前默认） | **397.6** | 21463 MiB `cudaHostAlloc(Mapped)`，alias 发布 |
+| pinned + mapped + `NINFER_HOST_NO_ALIAS=1` | **968.6** | 同上，alias 不发 |
+| pageable | 877.6 | 6402 MiB 普通 RAM，无 alias |
+
+**结论（实测，不是推断）**：差异只在"Device 能不能寻址 host tier"。alias 一开，内核逐行走 PCIe 读主机行，4K 掉到 397.6；关掉后同一批字节走上传器的批量拷贝。台账 130 在 35B 上是同一形状（200.2 vs 634.2），当时 pinned staging ring（台账 116）还不存在，alias 才显得值 2 倍；现在反过来了。
+
+**改法**（`model_instance.cpp` + `host_expert_residency.h` + `expert_file.h` + `expert_cache.cpp`）：pinned 档不再 `cudaHostAlloc(Mapped)` 整块，而是
+1. `VirtualAlloc(MEM_RESERVE)` 整个 grant；
+2. 对前缀先整段 `MEM_COMMIT` + `cudaHostRegister(Portable)`，被拒则按层切片（`host_ask/layers`）逐片注册、到第一个失败为止；
+3. `block.device` 恒为 null —— alias 发不出来是分配器的性质，不是一个开关；tier 再补一道"未全覆盖就丢弃 pending alias"；
+4. tier 记录 `pinned_bytes`，对上传器按 (bank,expert) 回答：前缀内的槽直接 DMA，前缀外走 pinned slab 暂存（`commit()` 跳过前缀，`HostArenaOwner` 逐片 `cudaHostUnregister` 后释放）。
+
+**锁定比例实测**（同 grant，alias 始终不发）：全锁 **1.08–1.09k** / 3/4 **993** / 全不锁 **915** tok/s。锁定本身不慢，映射才是；默认按"整段优先、失败逐层降级"锁满。`NINFER_HOST_PIN_GIB` 指定 GiB 数（0 = 一点不锁），`NINFER_HOST_FULL_PIN=1` 保留旧的 mapped 臂做对照。
+
+**门禁**：24-id 与 golden 逐位一致（`760 1156 … 895`）；4K 默认档 397.6 → 1.08k（2.7×），已超过 v13 计划的 660 门槛。
+
+**②（环 = 静态补集 + 设备侧固定公式寻址）本轮未落地**：把 `4a16b4d1f` 的第三腿与 `backup-ring-wiring` 的环接线整棵移植后，静态补集必须**提前一层喂**（2 层环、半边复用要等 L−2 的计算事件），而现有 `ring_feed_layer` 是"本层 prepare 内同步喂本层 miss 后 publish"；直接换成静态补集会变成每层 716 MiB 串行拷贝（≈30 ms/层，4K +1.4 s），比现状慢。正确形态是 L 先喂 L+1、chunk 头喂 0/1、组边界一次 `cudaStreamWaitEvent`，属于调度重构而非改动成员集合；为避免半成品静默读错专家，本轮停在 ①，环代码保留在 `backup-ring-wiring`（`3a8688efd`）。
