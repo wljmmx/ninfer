@@ -6722,7 +6722,12 @@ bool ExpertStream::ensure(const void* device_ids, std::int32_t top_k, std::int32
     }
                     }
                 }
-            } else {
+            } else if (!ring_view_on_) {
+                // V13-AP: with the VRAM ring on, the tier holds the whole complement and is filled
+                // once at load. Refilling it with this layer's route targets is what evicted 38-90
+                // complement rows a layer (and, once the tier was full, what threw "every slot is in
+                // flight" at layer 1). Every route is already reachable: below resident_capacity the
+                // pool holds it, above it the ring does.
                 host_->ensure_scored(ExpertBankId{bank_},
                                      std::span<const std::int32_t>(host_targets), hot_score_.data());
             }
