@@ -10,6 +10,7 @@
 #include "core/vmm_pool.h"
 #include "core/device_scope.h"
 #include "core/transfer.h"
+#include "core/weight_bank.h"
 
 #include <algorithm>
 #include <array>
@@ -323,6 +324,25 @@ ExpertCacheRequirements describe_expert_cache(std::span<const ExpertBankSpec> ba
     out.offset_bytes = offsets.finish();
     return out;
 }
+
+// Ledger 294 (NINFER_RING2): a layer is 512 experts a bank, a 171-expert resident prefix and the
+// 341-expert complement the ring holds, three banks a layer. These are the numbers the probe has
+// always used; they sit out here so the ring's accessors and the probe share one copy.
+constexpr std::uint32_t kRingResident = 171;
+constexpr std::uint32_t kRingCompl    = 512 - kRingResident;
+
+// One run a (layer, bank), exactly as measured: expert images are contiguous and their file stride
+// is what the first chunk's own bytes say. Promoted from expert_pin_probe's local `Run` so the ring
+// geometry on Impl can address the run the buffer was filled from.
+struct RingRun {
+    std::uint32_t file_index = 0;
+    std::uint64_t file_offset = 0;
+    std::uint64_t bytes = 0;      // whole run (tight, artifact stride)
+    std::uint64_t stride = 0;     // bytes per expert in the artifact
+    std::uint32_t experts = 0;
+    std::uint64_t arena_offset = 0;
+    bool contiguous = true;
+};
 
 struct ExpertCache::Impl {
     struct Entry {
@@ -721,11 +741,307 @@ std::vector<std::uint64_t> bank_generation;
     std::vector<std::uint32_t> prefetch_cursor;               // bank -> next region index to reuse
     // Q20: fixed ring slots per bank, taken from the bank's own free list by configure_ring().
     std::vector<std::vector<std::uint32_t>> ring_slots;
+    // Ledger 294: the independent ring (NINFER_RING2). It used to be a local in expert_pin_probe;
+    // the buffer and the geometry that addresses it now live here, so there is one home for both.
+    void* ring = nullptr;
+    std::uint64_t ring_layer_bytes = 0;
+    std::uint32_t ring_banks = 0;
+    std::vector<RingRun> ring_runs;
+    // Ledger 295: which experts the last feed of each (layer, bank) actually put in the ring, so the
+    // published table names only rows that were written for that layer. One bitmap a run, cleared
+    // per feed; empty until the ring is allocated.
+    std::vector<std::vector<std::uint8_t>> ring_valid;
+    std::uint64_t ring_entry_of[3] = {0, 0, 0};
+    std::size_t ring_pinned_runs = 0;
+    // Ledger 294 (this step): the ring's per-bank offset table is Device-resident and cache-owned.
+    // It is allocated once with the ring (512 entries x 8 B a bank) and reused every layer; the
+    // publisher only rewrites the host mirror and queues a 4 KiB H2D. `ring_offset_mirror` is the
+    // same shape on the host, one 512-entry row a bank.
+    void* ring_offset_table = nullptr;
+    std::vector<std::uint64_t> ring_offset_mirror;
+    // One event a layer, indexed layer & 7, recorded after that layer's feed and table copies so the
+    // consumer can be ordered after them without a host wait. Bits mark events the arena still has
+    // to settle; eight slots give the settle query several layers of slack before a re-record.
+    std::array<cudaEvent_t, 8> ring_ready_event{};
+    std::uint32_t ring_pending_bits = 0;
+    bool ring_copy_queued = false;
+    cudaEvent_t ring_compute_event = nullptr;
+    std::uint64_t* ring_table_row(std::uint32_t bank) {
+        return static_cast<std::uint64_t*>(ring_offset_table) +
+               std::size_t(bank) * std::size_t(kRingResident + kRingCompl);
+    }
+    // Ledger 294: the feed's artifact fallback. An expert the pinned tier does not hold is read
+    // through the page cache into one of these pinned stages and copied from there. Eight of them,
+    // each reused only after the copy that read it has landed - the same guard the probe's slabs
+    // needed, because a single stage would be overwritten while the copy engine still read it.
+    static constexpr int kRingFeedStages = 8;
+    std::array<void*, kRingFeedStages> ring_stage{};
+    std::array<cudaEvent_t, kRingFeedStages> ring_stage_done{};
+    std::uint64_t ring_stage_bytes = 0;
+    int ring_stage_cursor = 0;
+    // The pitch a (layer, bank) gets. A bank whose expert is ONE chunk covering the whole packed
+    // image is copied as one contiguous block, so its pitch is the artifact's own stride; a
+    // plane-split bank uses the padded pool-entry pitch. The layer matters: the down bank's packed
+    // stride differs between layers, and that is not the padded pitch.
+    std::uint64_t ring_pitch(std::uint32_t layer, std::uint32_t bank) const {
+        const auto& chunks =
+            files[std::size_t(layer) * ring_banks + bank].experts[kRingResident].chunks;
+        const auto& run = ring_runs[std::size_t(layer) * ring_banks + bank];
+        if (chunks.size() == 1 && chunks[0].image_offset == 0 && chunks[0].bytes == run.stride) {
+            return run.stride;
+        }
+        return ring_entry_of[bank];
+    }
+    std::uint64_t ring_prefix(std::uint32_t layer, std::uint32_t bank) const {
+        std::uint64_t at = 0;
+        for (std::uint32_t b = 0; b < bank; ++b) {
+            at += std::uint64_t(kRingCompl) * ring_pitch(layer, b);
+        }
+        return at;
+    }
+    // Offset inside the ring: which half, then the bank's place in it, then the expert's row.
+    std::uint64_t ring_offset(std::uint32_t layer, std::uint32_t bank,
+                              std::uint32_t expert) const {
+        return std::uint64_t(layer & 1u) * ring_layer_bytes + ring_prefix(layer, bank) +
+               std::uint64_t(expert - kRingResident) * ring_pitch(layer, bank);
+    }
+    bool ring_ready() const noexcept { return ring != nullptr; }
+    // Ledger 295: did the last feed of this (layer, bank) put this expert's row in the ring? The
+    // publisher consults this instead of assuming the whole complement is there.
+    bool ring_holds(std::uint32_t layer, std::uint32_t bank, std::uint32_t expert) const {
+        if (ring_banks == 0) { return false; }
+        const std::size_t at = std::size_t(layer) * ring_banks + bank;
+        if (at >= ring_valid.size()) { return false; }
+        const auto& valid = ring_valid[at];
+        return expert < valid.size() && valid[expert] != 0;
+    }
+    // Ledger 294: grow the feed's artifact stages so each can hold one entry image. Reallocating
+    // happens at most a few times (the widest entry seen); the events are recreated with the slots
+    // because a slot freed under a recorded event would make the next wait meaningless.
+    void ensure_ring_stage(std::uint64_t bytes) {
+        if (bytes <= ring_stage_bytes) { return; }
+        for (int i = 0; i < kRingFeedStages; ++i) {
+            if (ring_stage_done[i] != nullptr) { (void)cudaEventDestroy(ring_stage_done[i]); }
+            ring_stage_done[i] = nullptr;
+            if (ring_stage[i] != nullptr) { (void)cudaFreeHost(ring_stage[i]); }
+            ring_stage[i] = nullptr;
+        }
+        const std::size_t size = (static_cast<std::size_t>(bytes) + 65535u) & ~std::size_t{65535};
+        for (int i = 0; i < kRingFeedStages; ++i) {
+            void* slot = nullptr;
+            if (cudaHostAlloc(&slot, size, cudaHostAllocDefault) != cudaSuccess) {
+                (void)cudaGetLastError();
+                throw std::runtime_error("expert ring feed: pinned stage allocation failed");
+            }
+            ring_stage[i] = slot;
+        }
+        ring_stage_bytes = bytes;
+        ring_stage_cursor = 0;
+    }
+    // Ledger 295: the feed holds exactly this layer's MISSES. `required` is the caller's own upload
+    // list - the keys it just handed prepare() - so no route set is recomputed here. A key moves
+    // into the ring only when the pool does not already hold it and the resident prefix does not
+    // cover it; the rows written are recorded in `ring_valid` so fill_ring_offsets() names exactly
+    // them, and a kernel's ring leg and the pool's fallback cannot disagree about which bytes are
+    // where. The per-expert table the kernel reads is built separately (fill_ring_offsets), so this
+    // only moves bytes: arena image -> ring row, or artifact image -> pinned stage -> ring row.
+    void ring_feed_layer(std::uint32_t layer, std::span<const ExpertCacheKey> required,
+                         cudaStream_t compute_stream) {
+        if (!ring_ready()) { return; }
+        const std::uint32_t bank_count = std::min<std::uint32_t>(3, ring_banks);
+        for (std::uint32_t bank = 0; bank < bank_count; ++bank) { ring_require(layer, bank); }
+        if (ring_valid.size() != ring_runs.size()) { ring_valid.assign(ring_runs.size(), {}); }
+        for (std::uint32_t bank = 0; bank < bank_count; ++bank) {
+            const std::size_t at = std::size_t(layer) * ring_banks + bank;
+            ring_valid[at].assign(files[at].experts.size(), 0);
+        }
+        // The pool's own answer to "is this expert already addressable without the ring". This runs
+        // after the layer's set was installed, so a route that just got a seat is a pool row the
+        // uploader is already going to materialise - it is not a ring miss, even though its bytes
+        // have not landed yet. Before this check the feed copied those routes a second time.
+        const auto in_pool = [this](ExpertCacheKey key) {
+            if (key.bank >= banks.size() || banks[key.bank].resident ||
+                key.expert >= banks[key.bank].count) {
+                return false;
+            }
+            return slot_of[key.bank][key.expert] != kAbsentSlot;
+        };
+        // The ring is two layers deep: this layer's half was last read by layer - 2, and the table
+        // was last read by layer - 1. Recording the consumer's tail and making the copy stream wait
+        // on it is the one dependency that lets the host run ahead without overwriting either. It
+        // is armed lazily: a layer whose feed moves nothing (the pool seats every route) pays no
+        // event and no wait at all.
+        cudaStream_t copies = copies_for(compute_stream);
+        bool ordered = false;
+        const auto order_copies = [&] {
+            if (ordered) { return; }
+            ordered = true;
+            if (copies != compute_stream && event_at(ring_compute_event)) {
+                (void)cudaEventRecord(ring_compute_event, compute_stream);
+                (void)cudaStreamWaitEvent(copies, ring_compute_event, 0);
+            }
+        };
+        std::uint64_t arena_hits = 0, stage_hits = 0, moved = 0;
+        std::size_t keys_seen = 0, miss = 0, pool_held = 0;
+        bool queued = false;
+        const auto begin = std::chrono::steady_clock::now();
+        for (const auto& key : required) {
+            // A key's bank is the pool's global one; the ring numbers banks inside a layer.
+            if (ring_banks == 0 || key.bank / ring_banks != layer) { continue; }
+            const std::uint32_t bank   = key.bank - layer * ring_banks;
+            const std::uint32_t expert = key.expert;
+            if (bank >= bank_count) { continue; }
+            ++keys_seen;
+            const std::size_t at   = std::size_t(layer) * ring_banks + bank;
+            const auto& bank_files = files[at];
+            const auto& run        = ring_runs[at];
+            // The resident prefix is the pool's, and so is anything the pool already holds: the ring
+            // does not shadow a row the kernel can reach without it.
+            if (expert < kRingResident || expert >= run.experts ||
+                expert >= bank_files.experts.size()) {
+                continue;
+            }
+            auto& valid = ring_valid[at];
+            if (expert < valid.size() && valid[expert] != 0) { continue; }
+            if (in_pool(key)) { ++pool_held; continue; }
+            const std::uint64_t pitch = ring_pitch(layer, bank);
+            std::byte* row = static_cast<std::byte*>(ring) + ring_offset(layer, bank, expert);
+            const auto& entry = bank_files.experts[expert];
+            // One expert at a time. The tier's slot is already the pool image, so a hit is one 1-D
+            // copy with no read at all; a miss reads the entry through the page cache into a pinned
+            // stage and copies from there.
+            std::uint64_t arena_bytes = 0;
+            const std::byte* image =
+                arena_source != nullptr
+                    ? arena_source->arena_image(static_cast<std::uint32_t>(at), expert, arena_bytes)
+                    : nullptr;
+            // The ring row is the artifact's packed stride (`pitch`); the entry image the tier
+            // holds can be a little longer (trailing alignment), and that tail is not addressed.
+            const std::uint64_t copy_bytes =
+                image != nullptr && arena_bytes != 0
+                    ? std::min<std::uint64_t>(arena_bytes, pitch)
+                    : std::uint64_t{0};
+            std::uint64_t landed = 0;
+            if (copy_bytes != 0) {
+                order_copies();
+                const cudaError_t st = cudaMemcpyAsync(row, image,
+                                                       static_cast<std::size_t>(copy_bytes),
+                                                       cudaMemcpyHostToDevice, copies);
+                if (st != cudaSuccess) {
+                    throw std::runtime_error(std::string("expert ring feed copy (arena): ") +
+                                             cudaGetErrorString(st));
+                }
+                ++arena_hits;
+                landed = copy_bytes;
+                queued = true;
+            } else {
+                if (file_reader == nullptr || entry.image_bytes == 0) { continue; }
+                ensure_ring_stage(entry.image_bytes);
+                const int slot = ring_stage_cursor;
+                ring_stage_cursor = (ring_stage_cursor + 1) % kRingFeedStages;
+                if (ring_stage_done[slot] != nullptr) {
+                    (void)cudaEventSynchronize(ring_stage_done[slot]);
+                }
+                file_reader->read_entry_cached(
+                    entry, {static_cast<std::byte*>(ring_stage[slot]),
+                            static_cast<std::size_t>(entry.image_bytes)});
+                const std::uint64_t stage_bytes =
+                    std::min<std::uint64_t>(entry.image_bytes, pitch);
+                if (stage_bytes == 0) { continue; }
+                order_copies();
+                const cudaError_t st = cudaMemcpyAsync(row, ring_stage[slot],
+                                                       static_cast<std::size_t>(stage_bytes),
+                                                       cudaMemcpyHostToDevice, copies);
+                if (st != cudaSuccess) {
+                    throw std::runtime_error(std::string("expert ring feed copy (artifact): ") +
+                                             cudaGetErrorString(st));
+                }
+                if (ring_stage_done[slot] == nullptr) {
+                    (void)cudaEventCreateWithFlags(&ring_stage_done[slot], cudaEventDisableTiming);
+                }
+                (void)cudaEventRecord(ring_stage_done[slot], copies);
+                ++stage_hits;
+                landed = stage_bytes;
+                queued = true;
+            }
+            moved += landed;
+            ++miss;
+            if (expert < valid.size()) { valid[expert] = 1; }
+        }
+        // No cudaStreamSynchronize here: the copies are on the copy stream and the consumer is
+        // ordered after them by ring_wait_ready(). The arena's slots are released by the existing
+        // wait_for_progress() settle, once the event this layer records there (and any upload turn
+        // behind it on the same stream) has landed. `queued` is what tells that close-out there is
+        // work to record even when the pool's own upload list was empty.
+        if (queued) { ring_copy_queued = true; }
+        static std::uint64_t feeds = 0, house_arena = 0, house_stage = 0;
+        ++feeds;
+        house_arena += arena_hits;
+        house_stage += stage_hits;
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - begin)
+                              .count();
+        std::fprintf(stderr,
+                     "[ring2] feed layer=%u keys=%zu miss=%zu ms=%.2f (arena=%llu artifact=%llu "
+                     "%.1f MiB %.1f GB/s, pool-held=%zu) | cum feeds=%llu arena=%llu artifact=%llu\n",
+                     layer, keys_seen, miss, ms, static_cast<unsigned long long>(arena_hits),
+                     static_cast<unsigned long long>(stage_hits), double(moved) / 1048576.0,
+                     ms > 0.0 ? double(moved) / (ms * 1.0e6) : 0.0, pool_held,
+                     static_cast<unsigned long long>(feeds),
+                     static_cast<unsigned long long>(house_arena),
+                     static_cast<unsigned long long>(house_stage));
+        std::fflush(stderr);
+    }
+    // Ledger 294: the public geometry is addressed the way the pool addresses banks - (layer,
+    // bank within the layer). This is the one place that turns the pair into a ring run and the one
+    // place that refuses a pair no run belongs to: the ring is 3 banks a layer, and its layer count
+    // is what the fill actually produced. Without this the unsigned subtraction in ring_offset would
+    // wrap a resident expert onto some other bank's row.
+    void ring_require(std::uint32_t layer, std::uint32_t bank) const {
+        if (!ring_ready()) {
+            throw std::out_of_range(
+                "expert ring is not allocated (NINFER_RING2 is off or the probe did not fill it)");
+        }
+        const std::uint32_t layers =
+            ring_banks == 0 ? 0 : static_cast<std::uint32_t>(ring_runs.size() / ring_banks);
+        if (bank >= ring_banks || layer >= layers) {
+            throw std::out_of_range("expert ring has no run for layer " + std::to_string(layer) +
+                                    " bank " + std::to_string(bank) + " (layers " +
+                                    std::to_string(layers) + ", banks " +
+                                    std::to_string(ring_banks) + ")");
+        }
+    }
+    // Ledger 294: fills the ring above. Defined out of line below, at the probe.
+    void expert_pin_probe(const ExpertBlobReader* reader, const ExpertCacheRequirements& req);
+    // V13-AC step A: the ring's storage, independent of the PIN probe. NINFER_RING2 alone allocates
+    // it; the probe keeps its own arena for the rate measurements and skips this if it already ran.
+    void setup_ring();
     int ordinal = 0;
 
     ~Impl() {
         stop_stager();
         stop_watchdog();
+        for (int i = 0; i < kRingFeedStages; ++i) {
+            if (ring_stage_done[i] != nullptr) { (void)cudaEventDestroy(ring_stage_done[i]); }
+            ring_stage_done[i] = nullptr;
+            if (ring_stage[i] != nullptr) { (void)cudaFreeHost(ring_stage[i]); }
+            ring_stage[i] = nullptr;
+        }
+        if (ring != nullptr) {
+            (void)cudaFree(ring);
+            ring = nullptr;
+        }
+        if (ring_offset_table != nullptr) {
+            (void)cudaFree(ring_offset_table);
+            ring_offset_table = nullptr;
+        }
+        for (auto& event : ring_ready_event) {
+            if (event != nullptr) { (void)cudaEventDestroy(event); event = nullptr; }
+        }
+        if (ring_compute_event != nullptr) {
+            (void)cudaEventDestroy(ring_compute_event);
+            ring_compute_event = nullptr;
+        }
     }
 
     Impl(std::span<const ExpertBankSpec> specs, const ExpertCacheRequirements& req,
@@ -2360,9 +2676,7 @@ std::vector<std::uint64_t> bank_generation;
                             return value == nullptr || std::strcmp(value, "0") != 0;
                         }();
                         const bool stage_source =
-                            stage_pageable &&
-                            !arena_source->arena_image_dma_ready(key.bank, key.expert) &&
-                            deferred != nullptr &&
+                            stage_pageable && !arena_source->arena_dma_ready() && deferred != nullptr &&
                             staging != nullptr && arena_bytes <= max_entry_bytes &&
                             staging_slot + max_entry_bytes <= staging->size();
                         ++stat_push;
@@ -3072,6 +3386,90 @@ static void ring_probe(std::span<const ExpertFileBank> files, const ExpertCacheR
     cudaStreamDestroy(stream);
 }
 
+// V13-AC step A: the ring's storage, without the probe's pinned arena.
+//
+// Before this, NINFER_RING2 was only reachable through NINFER_EXPERT_PIN: the block that computes
+// the geometry and does the two cudaMalloc calls lived inside expert_pin_probe, and the probe is what
+// allocated the 27 GiB host arena the feed copied from. The ring's own geometry never needed that
+// arena - it is a function of the artifact's chunk table (`files`) and the pool's entry widths
+// (`banks[i].entry_bytes`) - so this builds it straight from them. The probe still owns the inside-
+// out rate measurement; when it runs first, `ring` is non-null here and this returns immediately.
+void ExpertCache::Impl::setup_ring() {
+    const char* env = std::getenv("NINFER_RING2");
+    if (env == nullptr || *env == '\0' || std::strcmp(env, "0") == 0) { return; }
+    if (ring != nullptr || files.empty()) { return; }
+    auto& runs = ring_runs;
+    runs.clear();
+    for (const auto& bank : files) {
+        if (bank.experts.empty()) { continue; }
+        RingRun run;
+        run.experts = static_cast<std::uint32_t>(bank.experts.size());
+        std::uint32_t prev_object = ~std::uint32_t{0};
+        std::uint64_t prev_end    = 0;
+        for (const auto& entry : bank.experts) {
+            for (const auto& chunk : entry.chunks) {
+                if (run.bytes == 0) {
+                    run.file_index  = chunk.file_index;
+                    run.file_offset = chunk.file_offset;
+                } else if (chunk.file_index != prev_object || chunk.file_offset != prev_end) {
+                    run.contiguous = false;
+                }
+                prev_object = chunk.file_index;
+                prev_end    = chunk.file_offset + chunk.bytes;
+                run.bytes += chunk.bytes;
+            }
+        }
+        if (!run.contiguous || run.bytes == 0) { continue; }
+        run.stride = run.bytes / run.experts;
+        runs.push_back(run);
+    }
+    if (runs.size() < 3 || runs.size() % 3 != 0) {
+        std::fprintf(stderr, "[ring2] no geometry: %zu contiguous runs for %zu banks - ring off\n",
+                     runs.size(), files.size());
+        std::fflush(stderr);
+        return;
+    }
+    ring_banks = 3;
+    auto& entry_of = ring_entry_of;
+    entry_of[0] = entry_of[1] = entry_of[2] = 0;
+    for (std::size_t i = 0; i < runs.size(); ++i) {
+        const std::uint64_t e = i < banks.size() ? banks[i].entry_bytes : runs[i].stride;
+        if (e > entry_of[i % 3]) { entry_of[i % 3] = e; }
+    }
+    ring_layer_bytes = std::uint64_t(kRingCompl) * (entry_of[0] + entry_of[1] + entry_of[2]);
+    const std::uint64_t ring_bytes = 2 * ring_layer_bytes;
+    if (cudaMalloc(&ring, static_cast<std::size_t>(ring_bytes)) != cudaSuccess) {
+        (void)cudaGetLastError();
+        ring = nullptr;
+        std::fprintf(stderr, "[ring2] vram ring allocation refused (%.1f MiB) - ring off\n",
+                     double(ring_bytes) / 1048576.0);
+        std::fflush(stderr);
+        return;
+    }
+    constexpr std::size_t kRingTableWidth = std::size_t(kRingResident + kRingCompl);
+    const std::size_t table_bytes = banks.size() * kRingTableWidth * sizeof(std::uint64_t);
+    if (cudaMalloc(&ring_offset_table, table_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        ring_offset_table = nullptr;
+        (void)cudaFree(ring);
+        ring = nullptr;
+        std::fprintf(stderr, "[ring2] ring offset table refused (%.1f MiB) - ring off\n",
+                     double(table_bytes) / 1048576.0);
+        std::fflush(stderr);
+        return;
+    }
+    ring_offset_mirror.assign(banks.size() * kRingTableWidth, kExpertRingAbsent);
+    // First touch is a one-time cost; pay it here so the first layer's feed is steady state.
+    (void)cudaMemset(ring, 0, static_cast<std::size_t>(ring_bytes));
+    (void)cudaDeviceSynchronize();
+    std::fprintf(stderr,
+                 "[ring2] vram ring %.1f MiB (%d entries x 2 halves), offset tables %zu banks x 512 "
+                 "entries (%.1f MiB), geometry from the artifact (no PIN probe)\n",
+                 double(ring_bytes) / 1048576.0, 2 * kRingCompl * ring_banks,
+                 banks.size(), double(table_bytes) / 1048576.0);
+    std::fflush(stderr);
+}
+
 // Ledger 294 (NINFER_EXPERT_PIN=1): the foundation for a resident, pinned-prefix arena, measured and
 // then released. Observation only - nothing below changes what the layer path does.
 //
@@ -3080,8 +3478,8 @@ static void ring_probe(std::span<const ExpertFileBank> files, const ExpertCacheR
 // WHOLE block first and, when that is refused, on the layer boundaries one slice at a time - only
 // what neither form takes stays pageable. The point of the measurement here is how far that prefix
 // gets on this box and what the DMA leg gains when it does.
-static void expert_pin_probe(std::span<const ExpertFileBank> files, const ExpertBlobReader* reader,
-                            const ExpertCacheRequirements& req) {
+void ExpertCache::Impl::expert_pin_probe(const ExpertBlobReader* reader,
+                                        const ExpertCacheRequirements& req) {
     const char* env = std::getenv("NINFER_EXPERT_PIN");
     if (env == nullptr || *env == '\0') { return; }
     std::fprintf(stderr, "[expert-pin] probing (NINFER_EXPERT_PIN)\n");
@@ -3092,21 +3490,14 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
         return;
     }
     // One run a (layer, bank), exactly as measured: expert images are contiguous and their file
-    // stride is what the first chunk's own bytes say.
-    struct Run {
-        std::uint32_t file_index = 0;
-        std::uint64_t file_offset = 0;
-        std::uint64_t bytes = 0;      // whole run (tight, artifact stride)
-        std::uint64_t stride = 0;     // bytes per expert in the artifact
-        std::uint32_t experts = 0;
-        std::uint64_t arena_offset = 0;
-        bool contiguous = true;
-    };
-    std::vector<Run> runs;
+    // stride is what the first chunk's own bytes say. The runs now live on Impl (ring_runs) so the
+    // ring's accessors address the same geometry the fill below produces; clear them per probe.
+    auto& runs = ring_runs;
+    runs.clear();
     std::uint64_t total = 0, experts_total = 0;
     for (const auto& bank : files) {
         if (bank.experts.empty()) { continue; }
-        Run run;
+        RingRun run;
         run.experts = static_cast<std::uint32_t>(bank.experts.size());
         std::uint32_t prev_object = ~std::uint32_t{0};
         std::uint64_t prev_end = 0;
@@ -3299,7 +3690,9 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
     std::vector<std::uint64_t> pinned_off;
     std::uint64_t pinned_bytes = 0;
     std::uint64_t pin_target_bytes = 0;
-    std::size_t pinned_runs = 0;
+    // Ring geometry, not a probe local: the ring indexes layers and needs the same boundary.
+    std::size_t& pinned_runs = ring_pinned_runs;
+    pinned_runs = 0;
     bool whole = false;
     {
         std::uint64_t pin_target = std::min<std::uint64_t>(pin_budget, filled);
@@ -3471,8 +3864,8 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
     // costs.
     if (const char* ring_env = std::getenv("NINFER_RING2");
         ring_env != nullptr && *ring_env != '\0' && std::strcmp(ring_env, "0") != 0) {
-        constexpr int kResident = 171;
-        constexpr int kCompl    = 512 - kResident;
+        constexpr int kResident = static_cast<int>(kRingResident);
+        constexpr int kCompl    = static_cast<int>(kRingCompl);
         // The DMA probe above deliberately dropped the registration to measure the pageable side;
         // the feed needs the PINNED PREFIX back - not the whole arena, or the pageable leg would be
         // measured as pinned.
@@ -3487,16 +3880,20 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
             }
         }
         if (filled_runs >= 3) {
-            // Entry strides from the pool layout, one a bank kind (gate/up share theirs).
-            std::uint64_t entry_of[3] = {0, 0, 0};
+            // Entry strides from the pool layout, one a bank kind (gate/up share theirs). The ring's
+            // geometry is on Impl, so this fills ring_entry_of / ring_layer_bytes rather than
+            // holding a second, probe-local copy of the same numbers.
+            ring_banks = 3;
+            auto& entry_of = ring_entry_of;
+            entry_of[0] = entry_of[1] = entry_of[2] = 0;
             for (std::size_t i = 0; i < runs.size(); ++i) {
                 const std::uint64_t e =
                     i < req.banks.size() ? req.banks[i].entry_bytes : runs[i].stride;
                 if (e > entry_of[i % 3]) { entry_of[i % 3] = e; }
             }
-            const std::uint64_t per_layer = std::uint64_t(kCompl) * (entry_of[0] + entry_of[1] + entry_of[2]);
-            const std::uint64_t ring_bytes = 2 * per_layer;
-            void* ring = nullptr;
+            ring_layer_bytes =
+                std::uint64_t(kCompl) * (entry_of[0] + entry_of[1] + entry_of[2]);
+            const std::uint64_t ring_bytes = 2 * ring_layer_bytes;
             // One stream a bank. The three banks are independent slices of the layer, and a single
             // stream tops out at ~20-24 GB/s on this box (the probe's own 2-D and 1-D reference both
             // read 19.9 GB/s for 231 MiB); spreading them over the link's copy engines is what gets
@@ -3510,6 +3907,37 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                              "non-blocking\n",
                              double(ring_bytes) / 1048576.0, 2 * kCompl * 3);
                 std::fflush(stderr);
+                // Ledger 294 (this step): the offset tables the kernels read are Device-resident and
+                // allocated HERE, once with the ring - one 512-entry row a bank. The publisher only
+                // rewrites a host mirror and queues 4 KiB H2D; it never allocates or frees a table
+                // per layer. The rows are the ring's complement experts, so 512 is the geometry's
+                // own width, not a guess.
+                {
+                    constexpr std::size_t kRingTableWidth =
+                        std::size_t(kRingResident + kRingCompl);
+                    const std::size_t table_bytes =
+                        banks.size() * kRingTableWidth * sizeof(std::uint64_t);
+                    if (cudaMalloc(&ring_offset_table, table_bytes) != cudaSuccess) {
+                        (void)cudaGetLastError();
+                        ring_offset_table = nullptr;
+                        (void)cudaFree(ring);
+                        ring = nullptr;
+                        std::fprintf(stderr,
+                                     "[ring2] ring offset table allocation failed; the ring leg is "
+                                     "off\n");
+                        std::fflush(stderr);
+                    } else {
+                        ring_offset_mirror.assign(banks.size() * kRingTableWidth,
+                                                  kExpertRingAbsent);
+                        std::fprintf(stderr,
+                                     "[ring2] ring offset tables: %zu banks x 512 entries, %.1f "
+                                     "MiB Device-resident\n",
+                                     banks.size(),
+                                     double(table_bytes) / 1048576.0);
+                        std::fflush(stderr);
+                    }
+                }
+                if (ring == nullptr) { return; }
                 // First touch is paid once, not by layer 0: the ring is 1.5 GiB of fresh device
                 // memory and its first write faults every page in. Measured separately so the feed
                 // below is the steady-state cost it claims to be.
@@ -3578,30 +4006,12 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                     seed ^= seed << 17;
                     return seed;
                 };
-                // The ring pitch a bank gets. A bank whose expert is ONE chunk covering the whole
-                // packed image (this artifact: one chunk, image_offset 0, chunk length == run stride)
-                // is copied as ONE contiguous block, so its pitch is the artifact's own stride and
-                // the transfer is a plain 1-D copy. The padded image pitch is only needed when the
-                // artifact splits planes - a 1-D copy would then land them at the packed offsets.
-                //
-                // The 2-D form is what capped this at 20-22 GB/s: with a gap between rows the driver
-                // walks the copy a row at a time, and a row is 700 KiB - the copy engine never sees
-                // one long transfer.
-                const auto bank_pitch = [&](std::size_t layer, int bank) -> std::uint64_t {
-                    const auto& ch = files[layer * 3 + std::size_t(bank)].experts[kResident].chunks;
-                    const auto& rn = runs[layer * 3 + std::size_t(bank)];
-                    if (ch.size() == 1 && ch[0].image_offset == 0 && ch[0].bytes == rn.stride) {
-                        return rn.stride;
-                    }
-                    return entry_of[bank];
-                };
-                const auto bank_prefix = [&](std::size_t layer, int bank) -> std::uint64_t {
-                    std::uint64_t at = 0;
-                    for (int b = 0; b < bank; ++b) {
-                        at += std::uint64_t(kCompl) * bank_pitch(layer, b);
-                    }
-                    return at;
-                };
+                // The ring pitch a bank gets, and the rest of its address, are Impl members now
+                // (ring_pitch / ring_prefix / ring_offset). A bank whose expert is ONE chunk covering
+                // the whole packed image is copied as ONE contiguous block, so its pitch is the
+                // artifact's own stride and the transfer is a plain 1-D copy; a plane-split bank uses
+                // the padded image pitch. The 2-D form caps at 20-22 GB/s: with a gap between rows the
+                // driver walks the copy a row at a time, and a row is 700 KiB.
                 int good = 0, bad = 0;
                 std::vector<std::byte> fetched;
                 // The reference is the arena the copy reads, at the chunk table's own offsets - the
@@ -3620,10 +4030,10 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                         // already names this expert's position inside it (the row term is in the
                         // difference, so adding expert*stride here would count it twice).
                         const auto* src = static_cast<const std::byte*>(base) + run.arena_offset;
-                        const std::uint64_t pitch = bank_pitch(layer, bank);
-                        const std::uint64_t at = (layer & 1) * per_layer +
-                                                 bank_prefix(layer, bank) +
-                                                 std::uint64_t(expert - kResident) * pitch;
+                        const std::uint64_t pitch =
+                            ring_pitch(std::uint32_t(layer), std::uint32_t(bank));
+                        const std::uint64_t at = ring_offset(
+                            std::uint32_t(layer), std::uint32_t(bank), std::uint32_t(expert));
                         fetched.assign(std::size_t(pitch), std::byte{0});
                         (void)cudaMemcpy(fetched.data(), static_cast<const std::byte*>(ring) + at,
                                          fetched.size(), cudaMemcpyDeviceToHost);
@@ -3718,8 +4128,9 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                         const bool packed = chunks.size() == 1 && chunks[0].image_offset == 0 &&
                                             chunks[0].bytes == run.stride;
                         const std::uint64_t entry = packed ? run.stride : entry_of[bank];
-                        auto* dst = static_cast<std::byte*>(ring) + (layer & 1) * per_layer +
-                                    bank_prefix(layer, bank);
+                        auto* dst = static_cast<std::byte*>(ring) +
+                                    ring_offset(std::uint32_t(layer), std::uint32_t(bank),
+                                                std::uint32_t(kResident));
                         const std::byte* block = static_cast<const std::byte*>(base) +
                                                  run.arena_offset +
                                                  std::uint64_t(kResident) * run.stride;
@@ -3948,7 +4359,7 @@ static void expert_pin_probe(std::span<const ExpertFileBank> files, const Expert
                     if (slabs[s] != nullptr) { (void)cudaFreeHost(slabs[s]); }
                 }
                 (void)cudaStreamDestroy(copy);
-                cudaFree(ring);
+                // The ring itself is owned by Impl now (freed in ~Impl), so it outlives the probe.
             } else {
                 std::fprintf(stderr, "[ring2] ring allocation failed: %s\n",
                              cudaGetErrorString(alloc));
@@ -3978,8 +4389,12 @@ ExpertCache::ExpertCache(std::span<const ExpertBankSpec> specs,
                          std::span<const ExpertBankPair> views,
                          std::span<const ExpertFileBank> files, const ExpertBlobReader* reader)
     : impl_(std::make_unique<Impl>(specs, requirements, device, views, files, reader)) {
+    // V13-AC step A: storage before any probe, so NINFER_RING2 no longer needs NINFER_EXPERT_PIN.
+    impl_->setup_ring();
     ring_probe(files, requirements);
-    expert_pin_probe(files, reader, requirements);
+    impl_->expert_pin_probe(reader, requirements);
+    // Ledger 294: after the probe, never from a model path. No-ops unless the ring was allocated.
+    check_ring_view();
 }
 
 ExpertCache::~ExpertCache() = default;
@@ -4068,6 +4483,166 @@ std::optional<std::uint32_t> ExpertCache::ring_slot(std::uint32_t bank,
         return std::nullopt;
     }
     return impl_->ring_slots[bank][index];
+}
+
+// Ledger 294: the ring geometry, forwarded. The probe owns the numbers (`Impl::ring_pitch` etc.);
+// these exist so a caller building an ExpertRingSource never has to reproduce the split form's
+// three prefixes or the per-layer packed stride. `ring_require` is the single range check.
+bool ExpertCache::ring_ready() const noexcept { return impl_->ring_ready(); }
+
+void* ExpertCache::ring_base() const noexcept { return impl_->ring; }
+
+std::uint64_t ExpertCache::ring_pitch(std::uint32_t layer_index,
+                                      std::uint32_t bank_in_layer) const {
+    impl_->ring_require(layer_index, bank_in_layer);
+    return impl_->ring_pitch(layer_index, bank_in_layer);
+}
+
+std::uint64_t ExpertCache::ring_prefix(std::uint32_t layer_index,
+                                       std::uint32_t bank_in_layer) const {
+    impl_->ring_require(layer_index, bank_in_layer);
+    return impl_->ring_prefix(layer_index, bank_in_layer);
+}
+
+std::uint64_t ExpertCache::ring_offset(std::uint32_t layer_index, std::uint32_t bank_in_layer,
+                                       std::uint32_t expert) const {
+    impl_->ring_require(layer_index, bank_in_layer);
+    const auto& run =
+        impl_->ring_runs[std::size_t(layer_index) * impl_->ring_banks + bank_in_layer];
+    if (expert < kRingResident || expert >= run.experts) {
+        throw std::out_of_range("expert " + std::to_string(expert) +
+                                " is not in the ring of layer " + std::to_string(layer_index) +
+                                " bank " + std::to_string(bank_in_layer) + " (ring holds " +
+                                std::to_string(kRingResident) + ".." +
+                                std::to_string(run.experts - 1) + ")");
+    }
+    return impl_->ring_offset(layer_index, bank_in_layer, expert);
+}
+
+const std::uint64_t* ExpertCache::fill_ring_offsets(std::uint32_t layer_index,
+                                                    std::uint32_t bank_in_layer,
+                                                    cudaStream_t compute_stream) {
+    impl_->ring_require(layer_index, bank_in_layer);
+    const std::size_t at = std::size_t(layer_index) * impl_->ring_banks + bank_in_layer;
+    const auto& run = impl_->ring_runs[at];
+    constexpr std::size_t width = std::size_t(kRingResident + kRingCompl); // 512 entries
+    if (impl_->ring_offset_table == nullptr) {
+        throw std::logic_error("expert ring has no offset table (the probe did not allocate it)");
+    }
+    auto* device_row = impl_->ring_table_row(static_cast<std::uint32_t>(at));
+    if (impl_->ring_offset_mirror.size() < (at + 1) * width) {
+        impl_->ring_offset_mirror.resize((at + 1) * width, kExpertRingAbsent);
+    }
+    auto* row = impl_->ring_offset_mirror.data() + at * width;
+    std::fill(row, row + width, kExpertRingAbsent);
+    const std::size_t first = std::min<std::size_t>(kRingResident, width);
+    const std::size_t last =
+        std::min<std::size_t>(std::max<std::uint32_t>(run.experts, kRingResident), width);
+    bool any_rows = false;
+    // Ledger 295: only the rows THIS layer's feed wrote are named. The table keeps its size; a
+    // layer that was missing 60 experts names 60 rows and the kernel's ring leg falls back to the
+    // pool for the rest, which is what makes the table agree with the bytes the feed moved.
+    for (std::size_t expert = first; expert < last; ++expert) {
+        if (!impl_->ring_holds(layer_index, bank_in_layer, static_cast<std::uint32_t>(expert))) {
+            continue;
+        }
+        row[expert] = impl_->ring_offset(layer_index, bank_in_layer,
+                                         static_cast<std::uint32_t>(expert));
+        any_rows = true;
+    }
+    // A layer whose feed moved nothing has no row for this bank. There is nothing to publish, and
+    // the caller will clear its view instead - a table of 512 "absent" entries is not a table the
+    // kernel needs, and uploading one every layer is pure overhead on the pool-only path.
+    if (!any_rows) { return nullptr; }
+    // The host mirror is authoritative; the Device table is the same image. One 4 KiB H2D on the
+    // same copy stream the feed used - no allocation, no host wait. The consumer is ordered after
+    // it by ring_wait_ready(), which records one event for the whole layer.
+    cudaStream_t copies = impl_->copies_for(compute_stream);
+    const cudaError_t status =
+        cudaMemcpyAsync(device_row, row, width * sizeof(std::uint64_t), cudaMemcpyHostToDevice,
+                        copies);
+    if (status != cudaSuccess) {
+        throw std::runtime_error(std::string("expert ring table copy: ") +
+                                 cudaGetErrorString(status));
+    }
+    impl_->ring_copy_queued = true;
+    return device_row;
+}
+
+void ExpertCache::ring_wait_ready(std::uint32_t layer_index, cudaStream_t compute_stream) {
+    if (!impl_->ring_ready() || !impl_->ring_copy_queued) { return; }
+    const std::size_t slot = std::size_t(layer_index) & 7U;
+    auto& event = impl_->ring_ready_event[slot];
+    if (!Impl::event_at(event)) { return; }
+    cudaStream_t copies = impl_->copies_for(compute_stream);
+    (void)cudaEventRecord(event, copies);
+    if (copies != compute_stream) { (void)cudaStreamWaitEvent(compute_stream, event, 0); }
+    impl_->ring_pending_bits |= (1U << slot);
+    impl_->ring_copy_queued = false;
+}
+
+std::uint64_t ExpertCache::ring_bytes() const noexcept {
+    return impl_->ring_ready() ? 2 * impl_->ring_layer_bytes : 0;
+}
+
+void ExpertCache::ring_feed_layer(std::uint32_t layer_index,
+                                  std::span<const ExpertCacheKey> required,
+                                  cudaStream_t stream) {
+    if (!impl_->ring_ready()) { return; }
+    impl_->ring_feed_layer(layer_index, required, stream);
+}
+
+// Ledger 294: the probe's self-check, on the consumer's side of the geometry. It builds the same
+// ExpertRingSource a kernel-side caller would receive - plane bases from the bank's own entry image,
+// the per-(layer, bank) pitch, and an offsets table that is kExpertRingAbsent outside the ring -
+// using only the accessors above, then proves the one arithmetic fact the table has to satisfy:
+// the last complement expert sits exactly (last - first) pitches past the first. A wrong plane
+// prefix, a pool slot pitch used where the artifact's packed stride belongs, or a table that
+// wrapped a resident expert would all fail here instead of inside a GEMM.
+//
+// Only reachable once the probe allocated the ring (NINFER_RING2); a no-op otherwise, and no model
+// path calls it.
+void ExpertCache::check_ring_view() const {
+    if (!ring_ready()) { return; }
+    const auto* base = static_cast<const std::byte*>(ring_base());
+    const std::uint32_t first = kRingResident;
+    const std::uint32_t last  = kRingResident + kRingCompl - 1;
+    for (std::uint32_t bank = 0; bank < 3; ++bank) {
+        const auto& entry = impl_->banks[bank];
+        const std::uint64_t pitch = ring_pitch(0, bank);
+        std::vector<std::uint64_t> offsets(std::size_t(last) + 1, kExpertRingAbsent);
+        for (std::uint32_t expert = first; expert <= last; ++expert) {
+            offsets[expert] = ring_offset(0, bank, expert);
+        }
+        ExpertRingSource view;
+        view.codes   = base + entry.codes.offset;
+        view.high    = base + entry.high.offset;
+        view.scales  = base + entry.scales.offset;
+        view.offsets = offsets.data();
+        view.pitch   = pitch;
+        view.storage = ConstMemorySpan(ring_base(),
+                                       std::size_t(2) * std::size_t(impl_->ring_layer_bytes),
+                                       Device{});
+        const std::uint64_t span = view.offsets[last] - view.offsets[first];
+        const std::uint64_t want = std::uint64_t(last - first) * pitch;
+        std::fprintf(stderr,
+                     "[ring2] ring view: layer0 bank%u base=%p pitch=%llu first=%llu last=%llu "
+                     "span=%llu want=%llu %s\n",
+                     bank, static_cast<const void*>(view.codes),
+                     static_cast<unsigned long long>(pitch),
+                     static_cast<unsigned long long>(view.offsets[first]),
+                     static_cast<unsigned long long>(view.offsets[last]),
+                     static_cast<unsigned long long>(span),
+                     static_cast<unsigned long long>(want), span == want ? "PASS" : "FAIL");
+        std::fflush(stderr);
+        if (span != want) {
+            throw std::logic_error(
+                "ring view self-check failed: layer 0 bank " + std::to_string(bank) +
+                " offsets[" + std::to_string(last) + "] - offsets[" + std::to_string(first) +
+                "] = " + std::to_string(span) + ", expected " + std::to_string(want) +
+                " (" + std::to_string(last - first) + " x pitch)");
+        }
+    }
 }
 
 std::uint32_t ExpertCache::set_prefetch_experts(std::uint32_t bank,
@@ -4714,7 +5289,20 @@ void ExpertCache::wait_for_progress(cudaStream_t stream) {
     }
     impl_->turn_pending_bits      = pending;
     impl_->last_turn_event_armed  = false;
-    const bool settled_now        = impl_->turn_pending_bits == 0;
+    // Ledger 294: the ring's own events. They are recorded on the same copy stream, after the feed
+    // and before the pool's upload turns, so they land first; querying them here is what keeps the
+    // arena's marks until the bytes really landed. No host wait.
+    std::uint32_t ring_pending = impl_->ring_pending_bits;
+    for (std::size_t bit = 0; bit < impl_->ring_ready_event.size(); ++bit) {
+        const std::uint32_t mask = 1U << bit;
+        if ((ring_pending & mask) == 0) { continue; }
+        const auto event = impl_->ring_ready_event[bit];
+        if (event != nullptr && cudaEventQuery(event) == cudaSuccess) {
+            ring_pending &= ~mask;
+        }
+    }
+    impl_->ring_pending_bits = ring_pending;
+    const bool settled_now = impl_->turn_pending_bits == 0 && ring_pending == 0;
     // Counted as CONSECUTIVE layers: one release resets the deferral, so a run whose copies usually
     // land between layers never pays the guard at all.
     if (settled_now) {

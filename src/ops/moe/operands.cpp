@@ -246,6 +246,28 @@ void MoeOperands::experts(const CudaSwiGLUExperts& w, const RoutedSwiGLUProfile&
                     "MoE: missing indexed expert storage");
             read(view.indexed_storage.data, view.indexed_storage.bytes);
         }
+        // port (sm_89), ledger 294: the ring leg. `ring.offsets` alone is its switch, so a view
+        // that names part of it without the table is refused instead of being read as "no ring".
+        // It addresses experts the way the pool does - one base plus a byte offset per expert - so
+        // it needs the indexed form; an affine or packed bank has no per-expert table to put a ring
+        // offset in, and mixing the two would be the 128 KiB-pitch confusion this leg exists to
+        // avoid. Nothing here reads the ring unless a caller has described one.
+        if (view.ring.present()) {
+            require(view.offsets != nullptr, "MoE: the ring leg requires indexed expert addressing");
+            require(view.ring.codes != nullptr, "MoE: the ring leg has no code plane");
+            require(bool(view.ring.high) == bool(bytes.high) &&
+                        bool(view.ring.scales) == bool(bytes.scales),
+                    "MoE: the ring leg does not carry the bank's planes");
+            require(operand::aligned(view.ring.offsets, 8), "MoE: unaligned ring offsets");
+            read(view.ring.offsets, std::size_t(p.experts) * 8);
+            operand::device(view.ring.storage.device, device_, op_, "ring storage");
+            require(view.ring.storage.data && view.ring.storage.bytes, "MoE: missing ring storage");
+            read(view.ring.storage.data, view.ring.storage.bytes);
+        } else {
+            require(!view.ring.codes && !view.ring.high && !view.ring.scales && !view.ring.storage.data &&
+                        view.ring.storage.bytes == 0 && view.ring.pitch == 0,
+                    "MoE: ring leg described without its offset table");
+        }
         const auto plane = [&](const std::byte* base, std::size_t size, std::uint64_t stride,
                                std::size_t alignment = 16) {
             if (!size) {

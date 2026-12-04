@@ -73,10 +73,26 @@ struct IndexedExpertMatrix {
     PackedExpertMatrix host;
     const std::uint64_t* host_offsets;
     const std::int32_t* host_flags;
+    // port (sm_89), ledger 294: the third leg, the independent VRAM ring. `ring_offsets` is its
+    // switch and its mask at once: the producer fills the table with kExpertRingAbsent for every
+    // expert the ring does not hold, so no second buffer is needed and null means "no ring". Ring
+    // wins over the pool because the producer writes kAbsentSlot into the pool table for exactly
+    // the experts it puts in the ring; testing the ring first keeps a table half-way through that
+    // hand-off from being trusted. The offset is always read from the table - never derived from
+    // `pitch`, which differs per (layer, bank) and is not the pool's 128 KiB slot stride.
+    PackedExpertMatrix ring;
+    const std::uint64_t* ring_offsets;
     static constexpr bool kSplit = false;
 
     template <int Rows>
     __device__ __forceinline__ ExpertPlanes resolve(int expert) const {
+        if (ring_offsets != nullptr) {
+            const auto offset = ring_offsets[expert];
+            if (offset != kExpertRingAbsent) {
+                return {ring.codes + offset, ring.high ? ring.high + offset : nullptr,
+                        ring.scales + offset, 0};
+            }
+        }
         if (host_flags != nullptr && host_flags[expert] != 0) {
             const auto offset = host_offsets[expert];
             return {host.codes + offset, host.high ? host.high + offset : nullptr,
@@ -119,6 +135,15 @@ inline PackedExpertMatrix host_matrix(const ExpertMatrixDeviceView& view) {
             reinterpret_cast<const std::uint8_t*>(view.host_scales)};
 }
 
+// Ledger 294: the third leg has the same shape - one contiguous pool image per expert, so three
+// bases and the per-expert table inside ExpertRingSource are all it needs. Each view carries its
+// own bases, so the split form's gate/up/down runs keep their separate ring prefixes.
+inline PackedExpertMatrix ring_matrix(const ExpertMatrixDeviceView& view) {
+    return {reinterpret_cast<const std::uint8_t*>(view.ring.codes),
+            reinterpret_cast<const std::uint8_t*>(view.ring.high),
+            reinterpret_cast<const std::uint8_t*>(view.ring.scales)};
+}
+
 template <class Function>
 void with_expert_addresses(const CudaSwiGLUExperts& experts, const RoutedSwiGLUProfile& profile,
                            Function&& function) {
@@ -132,12 +157,15 @@ void with_expert_addresses(const CudaSwiGLUExperts& experts, const RoutedSwiGLUP
             function(SplitExpertMatrix<IndexedExpertMatrix>{
                          IndexedExpertMatrix{matrix(experts.gate), experts.gate.offsets,
                                             host_matrix(experts.gate), experts.gate.host_offsets,
-                                            experts.gate.host_flags},
+                                            experts.gate.host_flags, ring_matrix(experts.gate),
+                                            experts.gate.ring.offsets},
                          IndexedExpertMatrix{matrix(experts.up), experts.up.offsets,
                                             host_matrix(experts.up), experts.up.host_offsets,
-                                            experts.up.host_flags}},
+                                            experts.up.host_flags, ring_matrix(experts.up),
+                                            experts.up.ring.offsets}},
                      IndexedExpertMatrix{matrix(down), down.offsets, host_matrix(down),
-                                         down.host_offsets, down.host_flags});
+                                         down.host_offsets, down.host_flags, ring_matrix(down),
+                                         down.ring.offsets});
             return;
         }
         const auto strided = [](const ExpertMatrixDeviceView& view) {
@@ -153,10 +181,12 @@ void with_expert_addresses(const CudaSwiGLUExperts& experts, const RoutedSwiGLUP
     if (gu.offsets) {
         // Q20: the second leg travels with the indexed form only. An affine or packed bank is a
         // layout whose experts are addressed by stride, and the host tier cannot serve that shape.
+        // Ledger 294: neither can the ring, so the third leg rides the same form.
         function(IndexedExpertMatrix{matrix(gu), gu.offsets, host_matrix(gu), gu.host_offsets,
-                                     gu.host_flags},
+                                     gu.host_flags, ring_matrix(gu), gu.ring.offsets},
                  IndexedExpertMatrix{matrix(down), down.offsets, host_matrix(down),
-                                     down.host_offsets, down.host_flags});
+                                     down.host_offsets, down.host_flags, ring_matrix(down),
+                                     down.ring.offsets});
         return;
     }
     const auto packed = [](const ExpertMatrixDeviceView& view, QType type, int n, int k) {

@@ -720,12 +720,21 @@ private:
         std::uint64_t host_plane[3] = {};
         std::uint64_t host_high_bytes = 0;
         bool host_leg = false; // this run's views carry the pinned-tier addressing
+        // Ledger 294: the independent ring's third leg for THIS run. The per-expert table is owned
+        // by the cache now (allocated once with the ring, Device-resident), so the stream only
+        // points its view at it; there is no per-layer allocation or upload here.
         // "The Device holds a placement this stream published": the first layer has to publish even
         // when the new word happens to equal the empty table the bank was attached with.
         bool placement_published_once = false;
         std::uint32_t host_routes = 0; // of the last layer's routes, how many this run served from RAM
     };
     bool split_banks_ = false;
+    // Ledger 294: NINFER_RING2's third leg. `ring_view_on_` is decided once (the probe allocated the
+    // ring and the pool does not hold every layer); `ring_layer_active_` says whether THIS layer's
+    // feed ran and its tables were published - a captured layer cannot take the sync the feed
+    // needs, so it turns the leg off for that call rather than reading a stale half.
+    bool ring_view_on_ = false;
+    bool ring_layer_active_ = false;
     std::array<SplitRun, 3> split_{};
     static constexpr std::size_t split_index(ExpertMatrixRole role) noexcept {
         return static_cast<std::size_t>(role);

@@ -91,6 +91,41 @@ public:
                         const std::int32_t* resident_mask) = 0;
 };
 
+// port (sm_89), ledger 294: "this expert's bytes are in the ring, not in the pool".
+//
+// The pool is a flat slot space, so an expert is named `plane base + offsets[expert]`. The
+// independent ring (NINFER_RING2) is a second space of the same shape: it holds one whole *pool
+// image* per expert - the read_entry image, i.e. the chunk table already applied - so the same
+// `plane base + ring_offsets[expert]` names it, with each plane base carrying that plane's offset
+// inside the entry image exactly as the pool base does.
+//
+// What it is NOT is an affine stride. `pitch` is the artifact's own packed stride for a bank whose
+// expert is one contiguous chunk, and the padded entry pitch otherwise; it differs per (layer,
+// bank), so it must never be derived from the pool's 128 KiB-aligned slot pitch, and it is reported
+// here rather than recomputed by a consumer.
+//
+// Empty by default (offsets == nullptr), and `offsets` alone is the switch: a null table means the
+// ring is not in play and every existing path reads exactly the bytes it read before.
+inline constexpr std::uint64_t kExpertRingAbsent = ~std::uint64_t{0};
+
+struct ExpertRingSource {
+    // Plane bases inside the ring: `ring + entry.<plane>.offset`, the same plane offsets the pool
+    // base uses. `ring_offsets` then adds this (layer, bank, expert)'s position in the ring.
+    const std::byte* codes  = nullptr;
+    const std::byte* high   = nullptr;
+    const std::byte* scales = nullptr;
+    // One offset per logical expert, relative to the ring's base; kExpertRingAbsent when the ring
+    // does not hold that expert. Never a slot index: it is a byte offset, like the pool's table.
+    const std::uint64_t* offsets = nullptr;
+    // The stride this table was built with (the artifact's packed stride). Documentation and
+    // diagnostics only - a consumer must read the table, not multiply this by anything.
+    std::uint64_t pitch = 0;
+    // So a caller can be told that an offset does not land inside the ring it claims.
+    ConstMemorySpan storage;
+
+    [[nodiscard]] bool present() const noexcept { return offsets != nullptr; }
+};
+
 // Affine planes use base + expert * stride. Indexed planes use base + offsets[expert].
 // Divisors are independently indexed by logical expert; a null plane is absent.
 struct ExpertMatrixDeviceView {
@@ -119,6 +154,11 @@ struct ExpertMatrixDeviceView {
     const std::byte* host_scales      = nullptr;
     const std::uint64_t* host_offsets = nullptr;
     const std::int32_t* host_flags    = nullptr;
+
+    // port (sm_89), ledger 294: the third leg - the VRAM ring (ExpertRingSource above). It is
+    // carried per view because the ring is carved per (layer, bank) and the split form's three
+    // runs have three different prefixes. Empty on every path that does not use the ring.
+    ExpertRingSource ring;
 };
 
 struct ExpertBankDeviceView {

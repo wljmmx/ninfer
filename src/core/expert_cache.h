@@ -168,6 +168,51 @@ void prepare(std::span<const ExpertCacheKey> required, cudaStream_t stream = nul
     [[nodiscard]] std::optional<std::uint32_t> ring_slot(std::uint32_t bank,
                                                          std::uint32_t index) const noexcept;
 
+    // Ledger 294: the independent VRAM ring's geometry (NINFER_RING2). This is a *second* byte space
+    // with the pool's shape, not the pool: `ring_base() + ring_offset(layer, bank, expert)` names one
+    // expert's entry image, and the three plane bases inside that image are `ring_base()` plus the
+    // bank's own codes/high/scales offsets (`ExpertRingSource`). These accessors are what a caller
+    // needs to build that view; they forward to the geometry the probe filled and copy no logic.
+    //
+    // `bank_in_layer` is 0/1/2 (gate, up, down), so the pool's bank id is `layer_index * 3 +
+    // bank_in_layer`. A pair with no run in the ring (including any call while the ring is not
+    // allocated) throws std::out_of_range: the ring holds a complement, never a resident expert, and
+    // `ring_offset` refuses an expert the ring does not hold rather than wrap to another row.
+    [[nodiscard]] bool ring_ready() const noexcept;
+    [[nodiscard]] void* ring_base() const noexcept;
+    [[nodiscard]] std::uint64_t ring_pitch(std::uint32_t layer_index,
+                                           std::uint32_t bank_in_layer) const;
+    [[nodiscard]] std::uint64_t ring_prefix(std::uint32_t layer_index,
+                                            std::uint32_t bank_in_layer) const;
+    [[nodiscard]] std::uint64_t ring_offset(std::uint32_t layer_index, std::uint32_t bank_in_layer,
+                                            std::uint32_t expert) const;
+    // Ledger 294/295: one consumer-side table, filled from the same geometry as `ring_offset`: the
+    // ring's byte offset for every expert the last feed of this (layer, bank) actually wrote,
+    // `kExpertRingAbsent` for the rest. The table is OWNED BY THE CACHE: it is allocated once when
+    // the ring is (512 entries a bank) and this call only rewrites its host mirror and queues the
+    // 4 KiB H2D on the ring's copy stream. It neither allocates nor frees, and it never waits.
+    // The returned pointer is stable for the cache's life.
+    [[nodiscard]] const std::uint64_t* fill_ring_offsets(std::uint32_t layer_index,
+                                                        std::uint32_t bank_in_layer,
+                                                        cudaStream_t compute_stream);
+    // Bytes of the whole two-layer ring (0 when it was never allocated). Diagnostics/storage span.
+    [[nodiscard]] std::uint64_t ring_bytes() const noexcept;
+
+    // Ledger 294/295: fill one layer's ring half `layer_index & 1` with the experts the layer is
+    // MISSING. `required` is the caller's own upload list for this layer (the keys it hands
+    // prepare()), and a key is moved only when the pool does not already hold it and it lies above
+    // the resident prefix. The feed is ASYNCHRONOUS: the copies are queued on the ring's copy
+    // stream (which first waits for `compute_stream`'s tail, so the half a layer is about to
+    // overwrite is no longer being read), an event orders the consumer after them, and the host
+    // returns without a cudaStreamSynchronize. The rows it wrote are the only ones
+    // fill_ring_offsets() publishes for this layer.
+    void ring_feed_layer(std::uint32_t layer_index, std::span<const ExpertCacheKey> required,
+                         cudaStream_t compute_stream);
+    // Ledger 294: close one layer's ring update. Records one event after every feed/table copy of
+    // this layer on the copy stream and makes `compute_stream` wait on it once, at the layer's
+    // batch boundary. No host wait. A no-op when this layer queued no ring work.
+    void ring_wait_ready(std::uint32_t layer_index, cudaStream_t compute_stream);
+
     // A1: the two generations, split. `hot_generation` moves only when the hot segment's membership
     // does; `step_generation` moves whenever the whole set does. A publisher that keeps its Device
     // tables in two segments compares each against its own counter, which is what lets an
@@ -371,6 +416,11 @@ private:
     // picked, 0 = nothing left to pick, -1 = the staging pipeline is already `upload_turns` deep.
     int pick_upload_turn(cudaStream_t stream);
     std::uint32_t submit_upload_turn(cudaStream_t stream);
+    // Ledger 294: the probe's self-check of the ring view. It builds the same ExpertRingSource a
+    // consumer would from the accessors above and proves one arithmetic fact about its table
+    // (offsets[last] - offsets[first] == (last - first) * pitch). Only reachable once the probe has
+    // allocated the ring, so it is a no-op on every default run; no model path calls it.
+    void check_ring_view() const;
     std::unique_ptr<Impl> impl_;
 };
 

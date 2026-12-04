@@ -807,6 +807,21 @@ void ExpertStream::attach_split(ExpertCache& cache, std::uint32_t gate_bank,
         }
     }
     pinned_ = cache.can_hold_every_layer();
+    // Ledger 294: the ring is a third addressing leg on the indexed form only, and only when the
+    // probe actually allocated it (NINFER_EXPERT_PIN + NINFER_RING2). A pool that already holds
+    // every layer never needs it, and the fast path there returns before any publication.
+    ring_view_on_ = cache.ring_ready() && !pinned_;
+    if (ring_view_on_) {
+        static bool announced = false;
+        if (!announced) {
+            announced = true;
+            std::fprintf(stderr,
+                         "[ring2] stream: the third leg is wired (ring %.1f MiB, layer half = "
+                         "layer & 1); the complement of each layer is fed from the pinned tier\n",
+                         double(cache.ring_bytes()) / 1048576.0);
+            std::fflush(stderr);
+        }
+    }
 }
 
 void ExpertStream::rebase_split() {
@@ -3524,6 +3539,36 @@ void ExpertStream::publish_split_run(std::size_t index, cudaStream_t stream, boo
         view.host_offsets = nullptr;
         view.host_flags   = nullptr;
     }
+    // Ledger 294: this run's ring leg. The ring half was fed earlier in this layer (ensure_split,
+    // asynchronously, after the set was installed); here only the per-expert table changes, because
+    // the half and the pitch are per (layer, bank). The table is CACHE-OWNED and Device-resident:
+    // fill_ring_offsets rewrites its host mirror and queues the 4 KiB H2D on the ring's copy stream.
+    // ring_wait_ready() then orders the compute stream after it once, at the layer's batch boundary.
+    if (ring_layer_active_) {
+        const std::uint32_t layer = run.bank / 3U;
+        const std::uint32_t bank_in_layer = run.bank % 3U;
+        const auto* ring_table = cache_->fill_ring_offsets(layer, bank_in_layer, stream);
+        if (ring_table != nullptr) {
+            const auto* ring_base = static_cast<const std::byte*>(cache_->ring_base());
+            view.ring.codes   = ring_base + run.entry.codes.offset;
+            view.ring.high    = run.entry.high.bytes ? ring_base + run.entry.high.offset : nullptr;
+            view.ring.scales  = run.entry.scales.bytes ? ring_base + run.entry.scales.offset : nullptr;
+            view.ring.offsets = ring_table;
+            view.ring.pitch   = cache_->ring_pitch(layer, bank_in_layer);
+            view.ring.storage = ConstMemorySpan(cache_->ring_base(),
+                                                std::size_t(cache_->ring_bytes()),
+                                                cache_->pool().device);
+        } else {
+            // The feed moved nothing for this bank, so the layer's pool addresses cover every route
+            // it has. Publishing 512 absent entries would only add a 4 KiB copy and an event; no
+            // ring leg is the honest description and is exactly the pool-only layer.
+            view.ring = ExpertRingSource{};
+        }
+    } else if (view.ring.offsets != nullptr) {
+        // A layer that could not take the feed (capture, or a bank layout the ring cannot address)
+        // must not leave the previous layer's table naming bytes in a half that was not rewritten.
+        view.ring = ExpertRingSource{};
+    }
 
     if (changed) {
         // The publication is one word per expert: 4 bytes x 512 = 2 KiB, which the Device expands
@@ -3721,6 +3766,31 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                                 : capacity[index];
         if (capacity[index] < count_) { fully = false; }
         narrowest = std::min(narrowest, capacity[index]);
+    }
+    // Ledger 294/295: NINFER_RING2's synchronous feed. This layer's MISSES go into ring half
+    // `layer & 1` before anything this layer publishes names them. The wait is deliberate in this
+    // step (the next one prefetches L+1 on the copy stream instead). A layer being captured cannot
+    // take a stream sync, so it turns the leg off for that call rather than read a stale half.
+    //
+    // The feed itself runs further down, right after `required_` is built: its membership is "the
+    // keys this layer routes that the pool does not hold", so it needs the route read-back that has
+    // not happened yet at this point. What is decided here is only whether the leg is usable.
+    ring_layer_active_ = ring_view_on_ && cache_ != nullptr && cache_->ring_ready();
+    if (ring_layer_active_) {
+        cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &capturing) != cudaSuccess ||
+            capturing != cudaStreamCaptureStatusNone) {
+            ring_layer_active_ = false;
+        }
+    }
+    if (ring_layer_active_) {
+        const std::uint32_t gate = split_.front().bank;
+        const std::uint32_t layer = gate / 3U;
+        if (!(split_.size() == 3 && gate == layer * 3U)) {
+            // A bank layout that is not three runs a layer in artifact order cannot be addressed
+            // by the ring's (layer, bank) geometry; leave it off rather than name another run.
+            ring_layer_active_ = false;
+        }
     }
     // Ledger 111: the seat window. NINFER_EXPERT_LAYER_WINDOW makes the pool seat a step from the
     // seats its other layers are not using, so the request is this layer's own set and the pool
@@ -4793,7 +4863,46 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         }
     }
 
-    // Install each run's set, then publish all three.
+    // One upload turn for all three runs: the routed keys of each run, deduplicated per bank.
+    //
+    // P3: a route the CPU half owns is left off this list, and that is the whole bandwidth saving -
+    // the link no longer carries an entry image the CPU is about to compute over. The CPU reads the
+    // same image from the pinned tier instead (one read, no DMA), which is what the compute side of
+    // the cost model prices.
+    //
+    // Ledger 295: this block lives BEFORE the publish below, not after it. The ring's feed takes
+    // exactly this list (its membership is "routed and not already addressable in the pool"), and
+    // the per-expert ring table publish_split_run writes must name the rows that feed just wrote -
+    // so the list has to exist first. Nothing between here and its old position read it.
+    required_.clear();
+    required_.reserve(values * split_.size());
+    for (std::size_t index = 0; index < split_.size(); ++index) {
+        const auto& run = split_[index];
+        for (std::size_t i = 0; i < values; ++i) {
+            const auto expert = static_cast<std::uint32_t>(route_ids[i]);
+            if (!split_cpu_only_[index].empty() && split_cpu_only_[index][expert] != 0) {
+                continue;
+            }
+            required_.push_back(ExpertCacheKey{run.bank, expert});
+        }
+    }
+    std::sort(required_.begin(), required_.end(), [](const ExpertCacheKey& a, const ExpertCacheKey& b) {
+        return a.bank != b.bank ? a.bank < b.bank : a.expert < b.expert;
+    });
+    required_.erase(std::unique(required_.begin(), required_.end(),
+                                [](const ExpertCacheKey& a, const ExpertCacheKey& b) {
+                                    return a.bank == b.bank && a.expert == b.expert;
+                                }),
+                    required_.end());
+    // Ledger 294/295: the ring feed moved BELOW the install, deliberately. Its miss criterion asks
+    // "does the pool already hold this route", and until set_resident_experts has seated this
+    // layer's set the answer is the PREVIOUS layer's: the feed then copied routes a second time
+    // (both into the ring and through the pool's own upload). After the install, a route that just
+    // got a seat is a pool row the uploader will materialise, so the feed carries only the true
+    // complement - all three runs, because one call walks every key in `required_`.
+    //
+    // Install each run's set, then feed, then publish: the publication names exactly the rows the
+    // feed wrote, so the feed has to precede it.
     layout_fill_done = std::chrono::steady_clock::now();
     probe.mark(8);
     demoted_.clear();
@@ -4811,6 +4920,12 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                                            std::span<const std::uint32_t>(wanted[index]),
                                            static_cast<std::uint32_t>(wanted[index].size()));
     }
+    // Feed after every run's install (the split form's three runs all see the settled pool), and
+    // before the publish that names the rows. It is called even when `required_` is empty so the
+    // layer's validity bitmap is cleared - a stale bitmap would name the previous layer's rows.
+    if (ring_layer_active_) {
+        cache_->ring_feed_layer(split_.front().bank / 3U, required_, stream);
+    }
     std::uint32_t host_routes_gate = 0;
     for (std::size_t index = 0; index < split_.size(); ++index) {
         publish_split_run(index, stream, placement_mode);
@@ -4824,6 +4939,11 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         }
         split_[index].host_routes = host_hits;
         if (index == 0) { host_routes_gate = host_hits; }
+    }
+    if (ring_layer_active_) {
+        // One event wait for the whole layer: feed bytes and all three 4 KiB tables are ordered
+        // before the compute stream's first batch. No cudaStreamSynchronize, no host publish block.
+        cache_->ring_wait_ready(split_.front().bank / 3U, stream);
     }
     layout_pub_done = std::chrono::steady_clock::now();
     probe.mark(9);
@@ -4863,32 +4983,8 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
                                 layout_pub_done - layout_fill_done)
                                 .count();
 
-    // One upload turn for all three runs: the routed keys of each run, deduplicated per bank.
-    //
-    // P3: a route the CPU half owns is left off this list, and that is the whole bandwidth saving -
-    // the link no longer carries an entry image the CPU is about to compute over. The CPU reads the
-    // same image from the pinned tier instead (one read, no DMA), which is what the compute side of
-    // the cost model prices.
-    required_.clear();
-    required_.reserve(values * split_.size());
-    for (std::size_t index = 0; index < split_.size(); ++index) {
-        const auto& run = split_[index];
-        for (std::size_t i = 0; i < values; ++i) {
-            const auto expert = static_cast<std::uint32_t>(route_ids[i]);
-            if (!split_cpu_only_[index].empty() && split_cpu_only_[index][expert] != 0) {
-                continue;
-            }
-            required_.push_back(ExpertCacheKey{run.bank, expert});
-        }
-    }
-    std::sort(required_.begin(), required_.end(), [](const ExpertCacheKey& a, const ExpertCacheKey& b) {
-        return a.bank != b.bank ? a.bank < b.bank : a.expert < b.expert;
-    });
-    required_.erase(std::unique(required_.begin(), required_.end(),
-                                [](const ExpertCacheKey& a, const ExpertCacheKey& b) {
-                                    return a.bank == b.bank && a.expert == b.expert;
-                                }),
-                    required_.end());
+    // Ledger 295: `required_` was built above, before the publish it feeds. The marks below keep
+    // their old positions so the [spl] probe segments still name the same work.
     probe.mark(12);
     {
         // Ledger 178: NINFER_LAYER_PROBE reports how much of each layer the pool already holds. It is
