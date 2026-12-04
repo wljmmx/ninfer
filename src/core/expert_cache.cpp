@@ -770,15 +770,318 @@ std::vector<std::uint64_t> bank_generation;
         return static_cast<std::uint64_t*>(ring_offset_table) +
                std::size_t(bank) * std::size_t(kRingResident + kRingCompl);
     }
-    // Ledger 294: the feed's artifact fallback. An expert the pinned tier does not hold is read
-    // through the page cache into one of these pinned stages and copied from there. Eight of them,
-    // each reused only after the copy that read it has landed - the same guard the probe's slabs
-    // needed, because a single stage would be overwritten while the copy engine still read it.
-    static constexpr int kRingFeedStages = 8;
-    std::array<void*, kRingFeedStages> ring_stage{};
-    std::array<cudaEvent_t, kRingFeedStages> ring_stage_done{};
-    std::uint64_t ring_stage_bytes = 0;
-    int ring_stage_cursor = 0;
+    // Ledger 300: the feed's stager, in the shape of Strata's prefill Stager (prefill.cpp:1126).
+    //
+    // The feed used to do the pageable -> ring leg in its caller, one cudaMemcpyAsync per expert:
+    // 1023 experts a layer at ~600 KiB each measured 323 ms (1.9 GB/s). Two costs sit on that leg.
+    // The visible one is the driver's bounce: a pageable source is copied through the driver's own
+    // staging buffer on the submitting thread, so the copy engine has nothing queued while a ~600 KiB
+    // memcpy runs. The other is underneath: the 33 GiB host arena's pages are cold by the time a layer
+    // reads them (measured in-process - the first pass over 64 slots reads at 1.5 GB/s, the second at
+    // 14-27 GB/s), so the read itself is page-fault bound on this tier.
+    //
+    // Strata's shape removes the first: a small pool of background threads copies pageable -> pinned,
+    // and the launching thread only waits for a buffer's content, queues its DMA and records the
+    // buffer's completion event, so the engine always has the next transfers queued. The second cost
+    // stays where it lives (the host tier) and is what bounds the layer once the bounce is gone.
+    //
+    // Buffer i is reused by job i + kRing only after the DMA that last read it (recorded on the copy
+    // stream) has completed; that is what the per-buffer event is for. The job's buffer index is its
+    // index in the layer's job list modulo kRing, so the guard is one watermark plus one event wait.
+    struct RingStager {
+        static constexpr int kRing = 16; // pinned ring depth (Strata's STRATA_STAGER_RING)
+        struct Job {
+            // Either a pointer into the pageable arena (copied by a worker) or an artifact entry the
+            // worker reads through the page cache; exactly one of them is set.
+            const std::byte* src         = nullptr;
+            const ExpertFileEntry* entry = nullptr;
+            // `read_bytes` is what the worker puts in the buffer; `dma_bytes` is what the caller
+            // copies out of it. The ring row is the artifact's packed stride, while an entry image
+            // may carry a trailing alignment tail the kernel never addresses.
+            std::size_t read_bytes = 0;
+            std::size_t dma_bytes  = 0;
+            std::uint64_t ring_offset = 0;
+            std::uint32_t layer  = 0;
+            std::uint32_t expert = 0;
+        };
+        static constexpr std::size_t kNoJob = ~std::size_t{0};
+
+        std::array<void*, kRing> buf{};
+        std::array<bool, kRing> pinned{};
+        std::vector<std::vector<std::byte>> pageable; // the fallback when nothing can be pinned
+        std::array<cudaEvent_t, kRing> dma_done{};
+        std::uint64_t capacity = 0; // bytes each buffer holds
+        std::vector<Job> jobs;
+        std::unique_ptr<std::atomic<std::uint8_t>[]> ready;
+        std::size_t ready_cap = 0;
+        // gen << 32 | next index: a claim is a CAS on the generation it woke for, so a worker late
+        // from the previous layer can never take a job of this one.
+        std::atomic<std::uint64_t> head{0};
+        std::atomic<std::size_t> issued{0}; // watermark: jobs whose DMA the caller has queued
+        std::atomic<int> active{0};
+        std::uint64_t gen = 0;
+        bool quit = false;
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::vector<std::thread> threads;
+        const ExpertBlobReader* reader = nullptr;
+        std::atomic<long long> stage_ns{0}; // memcpy (and artifact read) time spent in workers
+        std::atomic<bool> failed{false};
+        std::string failure_message;
+        std::mutex failure_mutex;
+        bool pageable_reported = false;
+        bool started = false;
+
+        void start(const ExpertBlobReader* blob_reader, int thread_count) {
+            if (started) { return; }
+            reader  = blob_reader;
+            started = true;
+            for (int i = 0; i < kRing; ++i) {
+                if (dma_done[std::size_t(i)] != nullptr) { continue; }
+                const cudaError_t status =
+                    cudaEventCreateWithFlags(&dma_done[std::size_t(i)], cudaEventDisableTiming);
+                if (status != cudaSuccess) {
+                    throw std::runtime_error(std::string("expert ring stager event: ") +
+                                             cudaGetErrorString(status));
+                }
+            }
+            int n = thread_count;
+            if (n < 1) { n = 1; }
+            if (n > 4) { n = 4; }
+            for (int t = 0; t < n; ++t) { threads.emplace_back([this] { work(); }); }
+        }
+
+        void stop() {
+            if (!started) { return; }
+            finish();
+            {
+                std::lock_guard<std::mutex> guard(mutex);
+                quit = true;
+            }
+            cv.notify_all();
+            for (auto& thread : threads) {
+                if (thread.joinable()) { thread.join(); }
+            }
+            threads.clear();
+            for (int i = 0; i < kRing; ++i) {
+                if (dma_done[std::size_t(i)] != nullptr) {
+                    (void)cudaEventDestroy(dma_done[std::size_t(i)]);
+                    dma_done[std::size_t(i)] = nullptr;
+                }
+                if (buf[std::size_t(i)] != nullptr && pinned[std::size_t(i)]) {
+                    (void)cudaFreeHost(buf[std::size_t(i)]);
+                }
+                buf[std::size_t(i)] = nullptr;
+            }
+            pageable.clear();
+            capacity = 0;
+            started  = false;
+        }
+
+        // Grow the ring so every buffer can hold the widest entry this layer feeds. Called before a
+        // layer's jobs are published, after the previous layer's jobs finished; the old buffers can
+        // still be read by DMAs already queued, so every event is drained first. Two or three
+        // growths total (the widest entry seen), so this is not a hot path.
+        void grow(std::uint64_t bytes) {
+            if (bytes <= capacity) { return; }
+            for (int i = 0; i < kRing; ++i) {
+                if (dma_done[std::size_t(i)] != nullptr) {
+                    (void)cudaEventSynchronize(dma_done[std::size_t(i)]);
+                }
+            }
+            for (int i = 0; i < kRing; ++i) {
+                if (buf[std::size_t(i)] != nullptr && pinned[std::size_t(i)]) {
+                    (void)cudaFreeHost(buf[std::size_t(i)]);
+                }
+                buf[std::size_t(i)] = nullptr;
+            }
+            pageable.assign(kRing, {});
+            const std::size_t size =
+                (static_cast<std::size_t>(bytes) + 65535u) & ~std::size_t{65535};
+            for (int i = 0; i < kRing; ++i) {
+                void* slot = nullptr;
+                if (cudaHostAlloc(&slot, size, cudaHostAllocDefault) == cudaSuccess) {
+                    buf[std::size_t(i)]    = slot;
+                    pinned[std::size_t(i)] = true;
+                } else {
+                    (void)cudaGetLastError();
+                    pageable[std::size_t(i)].assign(size, std::byte{0});
+                    buf[std::size_t(i)]    = pageable[std::size_t(i)].data();
+                    pinned[std::size_t(i)] = false;
+                    if (!pageable_reported) {
+                        pageable_reported = true;
+                        std::fprintf(stderr,
+                                     "[ring2] stager: pinned buffer refused (%zu MiB), staging "
+                                     "through pageable buffers\n",
+                                     size >> 20);
+                        std::fflush(stderr);
+                    }
+                }
+            }
+            capacity = size;
+        }
+
+        // No job of the published generation is running after this.
+        void finish() {
+            head.store(gen << 32, std::memory_order_release); // n = 0: nothing more to claim
+            issued.store(std::size_t{1} << 30, std::memory_order_release);
+            while (active.load(std::memory_order_acquire) != 0) { std::this_thread::yield(); }
+        }
+
+        std::size_t claim(std::uint64_t g) {
+            std::uint64_t cur = head.load(std::memory_order_acquire);
+            for (;;) {
+                if ((cur >> 32) != g) { return kNoJob; }
+                const std::size_t next = static_cast<std::size_t>(cur & 0xffffffffu);
+                if (next >= jobs.size()) { return kNoJob; }
+                if (head.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel,
+                                               std::memory_order_acquire)) {
+                    return next;
+                }
+            }
+        }
+
+        // Publishes one layer's copies and returns after every DMA of it is queued. `dma_wait_ms`
+        // accumulates the caller's waits on a buffer's previous DMA - the number that proves the
+        // memcpy is no longer on this thread.
+        void run(std::vector<Job>&& list, void* ring_base, cudaStream_t copies,
+                 double& dma_wait_ms) {
+            finish();
+            jobs              = std::move(list);
+            const std::size_t count = jobs.size();
+            if (count == 0) { return; }
+            if (ready_cap < count) {
+                ready_cap = count * 2;
+                ready.reset(new std::atomic<std::uint8_t>[ready_cap]);
+            }
+            for (std::size_t i = 0; i < count; ++i) {
+                ready[i].store(0, std::memory_order_relaxed);
+            }
+            issued.store(0, std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> guard(mutex);
+                ++gen;
+                head.store(gen << 32, std::memory_order_release);
+            }
+            cv.notify_all();
+            try {
+                for (std::size_t i = 0; i < count; ++i) {
+                    while (ready[i].load(std::memory_order_acquire) == 0) {
+                        std::this_thread::yield();
+                    }
+                    if (failed.load(std::memory_order_acquire)) {
+                        std::string message;
+                        {
+                            std::lock_guard<std::mutex> guard(failure_mutex);
+                            message = failure_message;
+                        }
+                        throw std::runtime_error("expert ring feed stage: " + message);
+                    }
+                    const Job& job = jobs[i];
+                    const std::size_t slot = i % std::size_t(kRing);
+                    const auto wait_begin  = std::chrono::steady_clock::now();
+                    if (dma_done[slot] != nullptr) {
+                        const cudaError_t synced = cudaEventSynchronize(dma_done[slot]);
+                        if (synced != cudaSuccess) {
+                            throw std::runtime_error(
+                                std::string("expert ring feed buffer wait: ") +
+                                cudaGetErrorString(synced));
+                        }
+                    }
+                    dma_wait_ms += std::chrono::duration<double, std::milli>(
+                                       std::chrono::steady_clock::now() - wait_begin)
+                                       .count();
+                    const cudaError_t status =
+                        cudaMemcpyAsync(static_cast<std::byte*>(ring_base) + job.ring_offset,
+                                        buf[slot], job.dma_bytes, cudaMemcpyHostToDevice, copies);
+                    if (status != cudaSuccess) {
+                        throw std::runtime_error(std::string("expert ring feed copy: ") +
+                                                 cudaGetErrorString(status));
+                    }
+                    if (dma_done[slot] != nullptr) { (void)cudaEventRecord(dma_done[slot], copies); }
+                    issued.store(i + 1, std::memory_order_release);
+                }
+            } catch (...) {
+                // The workers must not be left waiting for a watermark that will never move.
+                finish();
+                throw;
+            }
+            finish();
+        }
+
+        void work() {
+            std::uint64_t seen = 0;
+            for (;;) {
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    cv.wait(lock, [&] { return quit || gen != seen; });
+                    if (quit) { return; }
+                    seen = gen;
+                }
+                for (;;) {
+                    active.fetch_add(1, std::memory_order_acq_rel);
+                    const std::size_t i = claim(seen);
+                    if (i == kNoJob) {
+                        active.fetch_sub(1, std::memory_order_acq_rel);
+                        break;
+                    }
+                    const Job& job         = jobs[i];
+                    const std::size_t slot = i % std::size_t(kRing);
+                    // Buffer i shares with job i - kRing. Past a ring's depth that job's DMA also
+                    // has to be queued first (`issued` is the watermark), and in every case -
+                    // including a layer's first kRing jobs, whose buffer the previous layer's DMA
+                    // may still be reading - the event has to have landed before this thread writes
+                    // the bytes. A never-recorded event returns at once.
+                    if (i >= std::size_t(kRing)) {
+                        while (issued.load(std::memory_order_acquire) <= i - std::size_t(kRing)) {
+                            std::this_thread::yield();
+                        }
+                    }
+                    if (dma_done[slot] != nullptr) { (void)cudaEventSynchronize(dma_done[slot]); }
+                    const auto copy_begin = std::chrono::steady_clock::now();
+                    try {
+                        if (job.src != nullptr) {
+                            std::memcpy(buf[slot], job.src, job.read_bytes);
+                        } else if (job.entry != nullptr && reader != nullptr) {
+                            // read_entry_cached wants exactly entry.image_bytes.
+                            reader->read_entry_cached(
+                                *job.entry, {static_cast<std::byte*>(buf[slot]),
+                                             static_cast<std::size_t>(job.entry->image_bytes)});
+                        }
+                    } catch (const std::exception& error) {
+                        {
+                            std::lock_guard<std::mutex> guard(failure_mutex);
+                            if (failure_message.empty()) { failure_message = error.what(); }
+                        }
+                        failed.store(true, std::memory_order_release);
+                    } catch (...) {
+                        {
+                            std::lock_guard<std::mutex> guard(failure_mutex);
+                            if (failure_message.empty()) {
+                                failure_message = "unknown failure in the ring stager";
+                            }
+                        }
+                        failed.store(true, std::memory_order_release);
+                    }
+                    stage_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                           std::chrono::steady_clock::now() - copy_begin)
+                                           .count(),
+                                       std::memory_order_relaxed);
+                    ready[i].store(1, std::memory_order_release);
+                    active.fetch_sub(1, std::memory_order_acq_rel);
+                }
+            }
+        }
+    };
+    RingStager ring_stager;
+    static int ring_stage_threads_from_env() {
+        static const int threads = [] {
+            const char* value = std::getenv("NINFER_RING_STAGE_THREADS");
+            const int parsed  = value != nullptr ? std::atoi(value) : 0;
+            return parsed > 0 ? parsed : 2;
+        }();
+        return threads;
+    }
     // The pitch a (layer, bank) gets. A bank whose expert is ONE chunk covering the whole packed
     // image is copied as one contiguous block, so its pitch is the artifact's own stride; a
     // plane-split bank uses the padded pool-entry pitch. The layer matters: the down bank's packed
@@ -815,36 +1118,14 @@ std::vector<std::uint64_t> bank_generation;
         const auto& valid = ring_valid[at];
         return expert < valid.size() && valid[expert] != 0;
     }
-    // Ledger 294: grow the feed's artifact stages so each can hold one entry image. Reallocating
-    // happens at most a few times (the widest entry seen); the events are recreated with the slots
-    // because a slot freed under a recorded event would make the next wait meaningless.
-    void ensure_ring_stage(std::uint64_t bytes) {
-        if (bytes <= ring_stage_bytes) { return; }
-        for (int i = 0; i < kRingFeedStages; ++i) {
-            if (ring_stage_done[i] != nullptr) { (void)cudaEventDestroy(ring_stage_done[i]); }
-            ring_stage_done[i] = nullptr;
-            if (ring_stage[i] != nullptr) { (void)cudaFreeHost(ring_stage[i]); }
-            ring_stage[i] = nullptr;
-        }
-        const std::size_t size = (static_cast<std::size_t>(bytes) + 65535u) & ~std::size_t{65535};
-        for (int i = 0; i < kRingFeedStages; ++i) {
-            void* slot = nullptr;
-            if (cudaHostAlloc(&slot, size, cudaHostAllocDefault) != cudaSuccess) {
-                (void)cudaGetLastError();
-                throw std::runtime_error("expert ring feed: pinned stage allocation failed");
-            }
-            ring_stage[i] = slot;
-        }
-        ring_stage_bytes = bytes;
-        ring_stage_cursor = 0;
-    }
     // Ledger 295: the feed holds exactly this layer's MISSES. `required` is the caller's own upload
     // list - the keys it just handed prepare() - so no route set is recomputed here. A key moves
     // into the ring only when the pool does not already hold it and the resident prefix does not
     // cover it; the rows written are recorded in `ring_valid` so fill_ring_offsets() names exactly
     // them, and a kernel's ring leg and the pool's fallback cannot disagree about which bytes are
     // where. The per-expert table the kernel reads is built separately (fill_ring_offsets), so this
-    // only moves bytes: arena image -> ring row, or artifact image -> pinned stage -> ring row.
+    // only moves bytes: arena image -> pinned stager buffer -> ring row, or artifact entry ->
+    // pinned stager buffer -> ring row.
     void ring_feed_layer(std::uint32_t layer, std::span<const ExpertCacheKey> required,
                          cudaStream_t compute_stream, bool complement_only) {
         if (!ring_ready()) { return; }
@@ -890,7 +1171,8 @@ std::vector<std::uint64_t> bank_generation;
         };
         std::uint64_t arena_hits = 0, stage_hits = 0, moved = 0;
         std::size_t keys_seen = 0, miss = 0, pool_held = 0;
-        bool queued = false;
+        std::vector<RingStager::Job> stage_jobs;
+        std::uint64_t stage_capacity = 0;
         const auto begin = std::chrono::steady_clock::now();
         const auto feed_one = [&](std::uint32_t bank_global, std::uint32_t expert,
                                   bool check_pool) {
@@ -917,11 +1199,11 @@ std::vector<std::uint64_t> bank_generation;
                 return;
             }
             const std::uint64_t pitch = ring_pitch(layer, bank);
-            std::byte* row = static_cast<std::byte*>(ring) + ring_offset(layer, bank, expert);
             const auto& entry = bank_files.experts[expert];
-            // One expert at a time. The tier's slot is already the pool image, so a hit is one 1-D
-            // copy with no read at all; a miss reads the entry through the page cache into a pinned
-            // stage and copies from there.
+            // The job names where its bytes come from, not how they move: a tier slot is the pool
+            // image already (a pointer the stager copies), a miss is the artifact entry (read into
+            // the stager's buffer). Either way the memcpy out of pageable memory runs on a stage
+            // thread, never here.
             std::uint64_t arena_bytes = 0;
             const std::byte* image =
                 arena_source != nullptr
@@ -929,54 +1211,31 @@ std::vector<std::uint64_t> bank_generation;
                     : nullptr;
             // The ring row is the artifact's packed stride (`pitch`); the entry image the tier
             // holds can be a little longer (trailing alignment), and that tail is not addressed.
-            const std::uint64_t copy_bytes =
-                image != nullptr && arena_bytes != 0
-                    ? std::min<std::uint64_t>(arena_bytes, pitch)
-                    : std::uint64_t{0};
-            std::uint64_t landed = 0;
-            if (copy_bytes != 0) {
-                order_copies();
-                const cudaError_t st = cudaMemcpyAsync(row, image,
-                                                       static_cast<std::size_t>(copy_bytes),
-                                                       cudaMemcpyHostToDevice, copies);
-                if (st != cudaSuccess) {
-                    throw std::runtime_error(std::string("expert ring feed copy (arena): ") +
-                                             cudaGetErrorString(st));
-                }
+            RingStager::Job job;
+            job.ring_offset = ring_offset(layer, bank, expert);
+            job.layer       = layer;
+            job.expert      = expert;
+            if (image != nullptr && arena_bytes != 0) {
+                const std::uint64_t copy_bytes = std::min<std::uint64_t>(arena_bytes, pitch);
+                if (copy_bytes == 0) { return; }
+                job.src        = image;
+                job.read_bytes = static_cast<std::size_t>(copy_bytes);
+                job.dma_bytes  = static_cast<std::size_t>(copy_bytes);
                 ++arena_hits;
-                landed = copy_bytes;
-                queued = true;
+                moved += copy_bytes;
             } else {
                 if (file_reader == nullptr || entry.image_bytes == 0) { return; }
-                ensure_ring_stage(entry.image_bytes);
-                const int slot = ring_stage_cursor;
-                ring_stage_cursor = (ring_stage_cursor + 1) % kRingFeedStages;
-                if (ring_stage_done[slot] != nullptr) {
-                    (void)cudaEventSynchronize(ring_stage_done[slot]);
-                }
-                file_reader->read_entry_cached(
-                    entry, {static_cast<std::byte*>(ring_stage[slot]),
-                            static_cast<std::size_t>(entry.image_bytes)});
                 const std::uint64_t stage_bytes =
                     std::min<std::uint64_t>(entry.image_bytes, pitch);
                 if (stage_bytes == 0) { return; }
-                order_copies();
-                const cudaError_t st = cudaMemcpyAsync(row, ring_stage[slot],
-                                                       static_cast<std::size_t>(stage_bytes),
-                                                       cudaMemcpyHostToDevice, copies);
-                if (st != cudaSuccess) {
-                    throw std::runtime_error(std::string("expert ring feed copy (artifact): ") +
-                                             cudaGetErrorString(st));
-                }
-                if (ring_stage_done[slot] == nullptr) {
-                    (void)cudaEventCreateWithFlags(&ring_stage_done[slot], cudaEventDisableTiming);
-                }
-                (void)cudaEventRecord(ring_stage_done[slot], copies);
+                job.entry      = &entry;
+                job.read_bytes = static_cast<std::size_t>(entry.image_bytes);
+                job.dma_bytes  = static_cast<std::size_t>(stage_bytes);
                 ++stage_hits;
-                landed = stage_bytes;
-                queued = true;
+                moved += stage_bytes;
             }
-            moved += landed;
+            stage_capacity = std::max<std::uint64_t>(stage_capacity, job.read_bytes);
+            stage_jobs.push_back(job);
             ++miss;
             if (expert < valid.size()) { valid[expert] = 1; }
         };
@@ -992,11 +1251,24 @@ std::vector<std::uint64_t> bank_generation;
         } else {
             for (const auto& key : required) { feed_one(key.bank, key.expert, /*check_pool=*/true); }
         }
-        // No cudaStreamSynchronize here: the copies are on the copy stream and the consumer is
-        // ordered after them by ring_wait_ready(). The arena's slots are released by the existing
-        // wait_for_progress() settle, once the event this layer records there (and any upload turn
-        // behind it on the same stream) has landed. `queued` is what tells that close-out there is
-        // work to record even when the pool's own upload list was empty.
+        // The copy leg. Workers fill pinned buffers; this thread only queues the DMAs, one per job,
+        // in job order. No cudaStreamSynchronize here either: the copies are on the copy stream and
+        // the consumer is ordered after them by ring_wait_ready(). The arena's slots are released by
+        // the existing wait_for_progress() settle, once the event this layer records there (and any
+        // upload turn behind it on the same stream) has landed - and that event is ordered after the
+        // stage memcpys, because each job's DMA is queued only once its buffer is full.
+        bool queued = !stage_jobs.empty();
+        double stage_ms = 0.0, dma_wait_ms = 0.0;
+        if (queued) {
+            ring_stager.start(file_reader, ring_stage_threads_from_env());
+            ring_stager.grow(stage_capacity);
+            order_copies();
+            const long long stage_before = ring_stager.stage_ns.load(std::memory_order_relaxed);
+            ring_stager.run(std::move(stage_jobs), static_cast<void*>(ring), copies, dma_wait_ms);
+            stage_ms = static_cast<double>(ring_stager.stage_ns.load(std::memory_order_relaxed) -
+                                           stage_before) /
+                       1.0e6;
+        }
         if (queued) { ring_copy_queued = true; }
         static std::uint64_t feeds = 0, house_arena = 0, house_stage = 0;
         ++feeds;
@@ -1007,10 +1279,11 @@ std::vector<std::uint64_t> bank_generation;
                               .count();
         std::fprintf(stderr,
                      "[ring2] feed layer=%u keys=%zu miss=%zu ms=%.2f (arena=%llu artifact=%llu "
-                     "%.1f MiB %.1f GB/s, pool-held=%zu) | cum feeds=%llu arena=%llu artifact=%llu\n",
+                     "%.1f MiB %.1f GB/s, pool-held=%zu) | stage_memcpy_ms=%.2f dma_wait_ms=%.2f | "
+                     "cum feeds=%llu arena=%llu artifact=%llu\n",
                      layer, keys_seen, miss, ms, static_cast<unsigned long long>(arena_hits),
                      static_cast<unsigned long long>(stage_hits), double(moved) / 1048576.0,
-                     ms > 0.0 ? double(moved) / (ms * 1.0e6) : 0.0, pool_held,
+                     ms > 0.0 ? double(moved) / (ms * 1.0e6) : 0.0, pool_held, stage_ms, dma_wait_ms,
                      static_cast<unsigned long long>(feeds),
                      static_cast<unsigned long long>(house_arena),
                      static_cast<unsigned long long>(house_stage));
@@ -1045,12 +1318,9 @@ std::vector<std::uint64_t> bank_generation;
     ~Impl() {
         stop_stager();
         stop_watchdog();
-        for (int i = 0; i < kRingFeedStages; ++i) {
-            if (ring_stage_done[i] != nullptr) { (void)cudaEventDestroy(ring_stage_done[i]); }
-            ring_stage_done[i] = nullptr;
-            if (ring_stage[i] != nullptr) { (void)cudaFreeHost(ring_stage[i]); }
-            ring_stage[i] = nullptr;
-        }
+        // Ledger 300: the feed's stager threads own the pinned buffers the ring's last DMAs may
+        // still be reading, so they are torn down before the ring itself.
+        ring_stager.stop();
         if (ring != nullptr) {
             (void)cudaFree(ring);
             ring = nullptr;
