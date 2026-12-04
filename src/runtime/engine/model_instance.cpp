@@ -970,16 +970,20 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                     const std::uint64_t gib = std::strtoull(pin_gib, nullptr, 10);
                     pin_bytes = std::min<std::uint64_t>(gib << 30, host_ask);
                 } else {
-                    // P3t: ask for the prefix the tier's own comment already documents - three
-                    // quarters of the grant - instead of zero. It is worth nothing as long as the
-                    // uploader asks the block-wide question (`arena_dma_ready`), because a partial
-                    // registration answers "no" for the whole tier and every byte is then copied a
-                    // second time into the staging slab. Asked per slot (`arena_image_dma_ready`),
-                    // the bytes inside the prefix leave the arena with the copy engine (ledger 129:
-                    // 21.88 GB/s) and only the pageable tail is staged, which is the half of the
-                    // front leg this prefix was always supposed to remove. The number is not a new
-                    // policy: it is V13-AB's default, restored now that something reads it.
-                    pin_bytes = host_ask - host_ask / 4;
+                    // P3t'': the uploaded bytes must leave the arena with the copy engine, so the
+                    // whole grant is locked, not a prefix of it. P3t' asked for three quarters
+                    // (`host_ask - host_ask / 4`) and left the tail pageable; with the per-slot
+                    // question the prefix was already a direct DMA source, and every byte still in
+                    // the tail crossed the host twice (fill into pageable RAM, then the driver's
+                    // staging copy out of it before the H2D). Measured on this box at the same
+                    // grant: front 20.6 -> 17.4 ms/layer (staged copies 25 % -> 0 %), prefill
+                    // 1.43k -> 1.70k tok/s, wall 9.0 -> 8.7 s, gate 24/24 and `The` first token on
+                    // every arm. The tail's pageable page-cache headroom is what the old comment
+                    // was protecting; with the pin sized by the tier's own free-RAM reserve
+                    // (`host_for_tier` already subtracted it) the box still holds ~29 GiB of page
+                    // cache for the fill reads, and the measured fill leg does not slow down.
+                    // NINFER_HOST_PIN_GIB still names any prefix for A/B, 0 included.
+                    pin_bytes = host_ask;
                 }
                 pin_bytes = std::min<std::uint64_t>(pin_bytes, host_ask);
                 host_block =
