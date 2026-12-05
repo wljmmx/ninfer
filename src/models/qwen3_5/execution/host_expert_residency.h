@@ -2312,10 +2312,15 @@ private:
     void rebuild_layout() {
         const auto bank_count = static_cast<std::uint32_t>(banks_.size());
         std::array<std::uint64_t, kMaxClasses> demand{};
+        // The experts still without a seat, per class. The byte demand is what the proportional
+        // split divides; this is what the remainder pass below may still seat.
+        std::array<std::uint64_t, kMaxClasses> unseated{};
         for (std::uint32_t b = 0; b < bank_count; ++b) {
             const auto c = class_of_[b];
             const std::uint64_t held = std::min<std::uint64_t>(banks_[b].resident, banks_[b].entry.count);
-        demand[c] += class_stride_[c] * static_cast<std::uint64_t>(banks_[b].entry.count - held);
+            const std::uint64_t missing = banks_[b].entry.count - held;
+            demand[c] += class_stride_[c] * missing;
+            unseated[c] += missing;
         }
         std::uint64_t demand_total = 0;
         for (std::uint32_t c = 0; c < class_count_; ++c) { demand_total += demand[c]; }
@@ -2325,21 +2330,43 @@ private:
             routed_bytes_ > static_bytes ? routed_bytes_ - static_bytes : 0;
         std::uint32_t cursor = static_per_bank_ * bank_count;
         dynamic_base_        = cursor;
+        std::array<std::uint32_t, kMaxClasses> slots{};
+        std::uint64_t used_bytes = 0;
         for (std::uint32_t c = 0; c < class_count_; ++c) {
-            std::uint32_t slots = 0;
             if (demand[c] != 0 && demand_total != 0) {
                 // `all` first, then the demand share: demand is tens of GiB, so multiplying the two
                 // raw numbers would overflow 64 bits.
                 const auto all = dynamic_bytes / class_stride_[c];
-                slots          = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                slots[c]       = static_cast<std::uint32_t>(std::min<std::uint64_t>(
                     all * demand[c] / demand_total, std::numeric_limits<std::uint32_t>::max()));
                 // A class with demand must be able to hold at least one fill slot, or every claim()
                 // on those banks would throw. Only reachable when rounding ate a class's share.
-                if (slots == 0 && dynamic_bytes >= class_stride_[c]) { slots = 1; }
+                if (slots[c] == 0 && dynamic_bytes >= class_stride_[c]) { slots[c] = 1; }
             }
+            used_bytes += static_cast<std::uint64_t>(slots[c]) * class_stride_[c];
+        }
+        // A demand-proportional split floors once per class, so a tier sized for the
+        // whole complement can end up one seat short in every class while its block still owns up
+        // to one stride per class of unallocated bytes. Those seats are not cosmetic: an expert
+        // without a slot answers "no slot" in arena_image(), so the tier can never serve it and it
+        // is read from the artifact on every decode step that routes it. On this model the floors
+        // cost 3 of 49,750 seats, which is the whole of `[plan] cold_range`. Spend the remainder on
+        // the classes whose experts do not all have a seat.
+        std::uint64_t spare = dynamic_bytes > used_bytes ? dynamic_bytes - used_bytes : 0;
+        while (spare != 0) {
+            bool granted = false;
+            for (std::uint32_t c = 0; c < class_count_; ++c) {
+                if (spare < class_stride_[c] || slots[c] >= unseated[c]) { continue; }
+                ++slots[c];
+                spare -= class_stride_[c];
+                granted = true;
+            }
+            if (!granted) { break; }
+        }
+        for (std::uint32_t c = 0; c < class_count_; ++c) {
             d_base_[c]        = cursor;
-            dynamic_slots_[c] = slots;
-            cursor += slots;
+            dynamic_slots_[c] = slots[c];
+            cursor += slots[c];
         }
         dynamic_capacity_    = cursor - dynamic_base_;
         // routed_capacity_ stays the end of D, which is what every range check in this file reads.
