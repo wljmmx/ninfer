@@ -314,6 +314,21 @@ void prepare(std::span<const ExpertCacheKey> required, cudaStream_t stream = nul
     // whether a window of that many seats is in place; a false leaves the layout alone.
     [[nodiscard]] bool preset_window(std::uint32_t bank, std::uint32_t experts);
 
+    // P0.6b (NINFER_EXPERT_RESIDENCY=hot|lru): pin the seat windows while a decode token runs.
+    // Prefill grows a bank's window into its class-mates' ids (one layer needs twice the equal
+    // share), which evicts their whole sets on purpose - the pass is over. A decode visits every
+    // bank on every token, so a window move there evicts a hot set the next token has to upload
+    // again; the equal share is already one home run a bank. While this is on, an install whose
+    // window is on the bank's home run never asks for seats elsewhere. Off restores ledger 111.
+    void set_decode_residency(bool on) noexcept;
+
+    // P0.6b: one pass that puts every bank's seat window back on its static home run. Called at
+    // the top of the first decode step, after a prefill moved the windows. Home runs tile each
+    // stride class exactly and are disjoint, so the pass terminates at the static partition.
+    // Returns true when any bank moved. A no-op unless the residency knob armed it and the pool
+    // uses the per-bank layout.
+    bool settle_home_windows();
+
     // Ledger 128: the non-blocking twin of `wait_for_progress`. It walks the same pipeline - pick,
     // hand to the preparer, submit every turn whose blocks are already attested - and returns as soon
     // as the next step would have to WAIT, either because the depth is full or because the head turn

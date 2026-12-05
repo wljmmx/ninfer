@@ -725,6 +725,20 @@ std::vector<std::uint64_t> bank_generation;
     bool layer_window = true;  // V13-AV: default on, see the env default below
     // Ledger 295: NINFER_RING_KEEP, a pass ring that never evicts a layer it already placed.
     bool ring_keep_ = false;
+    // V13 P0.6b (NINFER_EXPERT_RESIDENCY): how a decode step keeps its hot set across steps.
+    //   window - ledger 111 unchanged: the install asks the class for the step's seats and a
+    //            window may move (and evict a class-mate WHOLE) on every step.
+    //   hot    - while a decode token runs the window is nailed to the bank's static home run, so
+    //            a hit stays a hit across steps; the shortfall eviction order is the old lowest id.
+    //   lru    - `hot` plus least-recently-used shortfall eviction inside the home run.
+    // The knob is off by default, so the default path stays byte-for-byte ledger 111.
+    enum ResidencyMode { kResidencyWindow = 0, kResidencyHot = 1, kResidencyLru = 2 };
+    ResidencyMode residency        = kResidencyWindow;
+    bool          decode_pinned    = false; // P0.6b: set by the model on a decode token
+    std::vector<std::vector<std::uint64_t>> last_use;   // bank -> expert -> last use tick
+    std::uint64_t use_tick         = 0;     // monotonic, one per expert use
+    std::uint64_t settle_moves     = 0;     // banks re-seated by the home pass (cumulative)
+    std::uint64_t shortfall_evicts = 0;     // residents dropped to seat a step's set
     std::uint32_t ring_peak_banks = 0; // high-water mark of banks with a live window
     std::vector<std::uint64_t> class_stride;             // per stride class
     std::vector<std::uint32_t> class_base, class_end;    // per class, live id range
@@ -1784,6 +1798,19 @@ std::vector<std::uint64_t> bank_generation;
         const char* window_env = std::getenv("NINFER_EXPERT_LAYER_WINDOW");
         layer_window = window_env == nullptr || window_env[0] == '\0' || window_env[0] != '0';
     }
+    // V13 P0.6b: the decode residency knob. `window` (or unset) is ledger 111; `hot`/`lru` pin the
+    // windows to their home runs while a decode token runs. Only meaningful with the per-bank
+    // layout and the window armed, so an artifact that never enters this branch ignores it.
+    {
+        const char* mode = std::getenv("NINFER_EXPERT_RESIDENCY");
+        if (mode != nullptr) {
+            if (std::strcmp(mode, "hot") == 0) {
+                residency = kResidencyHot;
+            } else if (std::strcmp(mode, "lru") == 0) {
+                residency = kResidencyLru;
+            }
+        }
+    }
             ring_keep_   = std::getenv("NINFER_RING_KEEP") != nullptr;
             std::vector<std::size_t> order; // non-resident banks, in id-layout order
             order.reserve(banks.size());
@@ -2234,6 +2261,61 @@ std::vector<std::uint64_t> bank_generation;
         }
     }
 
+    // V13 P0.6b: put every bank's seat window back on its static home run [bank_slot_base,
+    // +bank_slot_live). A prefill grows a bank's window into its class-mates' ids and evicts them
+    // WHOLE - correct for a pass that is over. A decode visits every bank on every token and the
+    // equal share is one home run a bank, so a window that keeps moving there is a hot set that
+    // keeps being evicted: measured on the 16000 pool as 4,010 window moves over 200 tokens (~20 a
+    // step, the same banks re-taken every step) with ~13 experts resident per bank against 109-218
+    // seats. Home runs tile each class exactly and are disjoint across banks, so one pass restores
+    // the static partition: evicting the squatters of a home run touches only banks whose own home
+    // lies elsewhere, and the pass restores each of them the same way. Idempotent and cheap once
+    // the windows are home, so a decode step can call it every layer.
+    bool settle_home_windows() {
+        if (!layer_window || !per_bank_layout || residency == kResidencyWindow) { return false; }
+        if (win_count.size() != banks.size() || class_banks.empty()) { return false; }
+        std::uint32_t moved = 0;
+        std::vector<std::uint32_t> owners;
+        for (const auto& cls : class_banks) {
+            for (const auto b : cls) {
+                const auto home = bank_slot_base[b];
+                const auto live = bank_slot_live[b];
+                if (win_start[b] == home && win_count[b] == live) { continue; }
+                owners.clear();
+                for (std::uint32_t id = home; id < home + live; ++id) {
+                    const auto owner = slot_owner[id];
+                    if (owner == b || owner >= win_count.size() || win_count[owner] == 0) { continue; }
+                    if (id < win_start[owner] || id >= win_start[owner] + win_count[owner]) { continue; }
+                    if (std::find(owners.begin(), owners.end(), owner) == owners.end()) {
+                        owners.push_back(owner);
+                    }
+                }
+                for (const auto owner : owners) { evict_window(owner); }
+                if (win_count[b] != 0) { evict_window(b); }
+                win_start[b] = home;
+                win_count[b] = live;
+                for (std::uint32_t id = home; id < home + live; ++id) {
+                    slot_owner[id] = static_cast<std::uint32_t>(b);
+                }
+                rebuild_free(static_cast<std::uint32_t>(b));
+                ++moved;
+            }
+        }
+        if (moved != 0) {
+            ++layout_generation;
+            settle_moves += moved;
+            if (std::getenv("NINFER_WINDOW_TRACE") != nullptr ||
+                std::getenv("NINFER_EXPERT_TIMING") != nullptr) {
+                std::fprintf(stderr,
+                             "[residency] mode=%s settle: moved=%u banks in %zu class(es), total=%llu\n",
+                             residency == kResidencyLru ? "lru" : "hot", moved, class_banks.size(),
+                             static_cast<unsigned long long>(settle_moves));
+                std::fflush(stderr);
+            }
+        }
+        return moved != 0;
+    }
+
     [[nodiscard]] bool place_window(std::uint32_t bank, std::uint32_t want) {
         if (!layer_window || bank >= win_count.size() || win_class.empty()) { return false; }
         if (window_frozen(bank)) { return false; }
@@ -2381,8 +2463,19 @@ std::vector<std::uint64_t> bank_generation;
         // share, so the bank asks for as many seats as the caller named and the class decides
         // whether they exist. A refusal leaves the window where it is and the caller's set is
         // truncated by the free list, which is the same shape every other capacity limit has.
+        //
+        // V13 P0.6b: on a decode token with the residency knob armed, the window is already on the
+        // bank's home run (settle_home_windows put it there once) and the equal share is exactly
+        // that run, so asking the class for seats can only take a class-mate's hot set away. Skip
+        // it; a bank still off its home run (no settle yet) keeps the old growth so its routes are
+        // seated this step rather than falling to the host leg.
         if (layer_window && !experts.empty()) {
-            (void)place_window(bank, static_cast<std::uint32_t>(experts.size()));
+            const auto want = static_cast<std::uint32_t>(experts.size());
+            const bool pinned_home =
+                decode_pinned && residency != kResidencyWindow && bank < win_count.size() &&
+                win_start[bank] == bank_slot_base[bank] &&
+                win_count[bank] == bank_slot_live[bank];
+            if (!pinned_home) { (void)place_window(bank, want); }
         }
         auto& slots = slot_of[bank];
         std::vector<std::uint32_t> wanted;
@@ -2394,6 +2487,21 @@ std::vector<std::uint64_t> bank_generation;
             keep[expert] = true;
             wanted.push_back(expert);
         }
+        // P0.6b: a hit and a fresh seat are both a use, so LRU ranks by "when did this bank last
+        // route to it" rather than "when was it seated". Touched on every path that returns, so an
+        // unchanged step still counts as a use.
+        const auto touch_used = [&]() {
+            if (residency != kResidencyLru) { return; }
+            if (last_use.size() != banks.size()) {
+                last_use.assign(banks.size(), {});
+                for (std::size_t b = 0; b < banks.size(); ++b) {
+                    last_use[b].assign(banks[b].count, 0);
+                }
+            }
+            for (const std::uint32_t expert : wanted) {
+                if (slots[expert] != kAbsentSlot) { last_use[bank][expert] = ++use_tick; }
+            }
+        };
         // A bank may ask for more slots than the pool has left; the shared free list decides how
         // many it actually gets, and the caller reads the result back off the offset table.
         bool changed = false;
@@ -2417,7 +2525,7 @@ std::vector<std::uint64_t> bank_generation;
         if (hot_changed) { prev_hot[bank] = hot_now; }
         // Consecutive steps usually route to the same experts. Keeping the set when it is unchanged
         // turns a per-token reupload into a hit.
-        if (!changed && !hot_changed) { return false; }
+        if (!changed && !hot_changed) { touch_used(); return false; }
         ++layout_generation;
         // The same bump, per bank: this is the one a publisher of this bank's tables can compare
         // against without being invalidated by the other banks (see bank_generation()).
@@ -2431,7 +2539,7 @@ std::vector<std::uint64_t> bank_generation;
         if (hot_gen.size() <= bank) { hot_gen.resize(bank + 1, 0); }
         if (changed) { ++step_gen[bank]; }
         if (hot_changed) { ++hot_gen[bank]; }
-        if (!changed) { return true; } // hot-only change: nothing in the slot tables moves
+        if (!changed) { touch_used(); return true; } // hot-only change: nothing in the slot tables moves
         // V13 P0.6a: evict ONLY what the new set cannot seat otherwise. The old shape released
         // every expert not routed this step, so the next layer re-uploaded the same experts (measured
         // 408 keys / 254 MB per layer against the ledger's "~10 from the third layer on"). A pool
@@ -2442,29 +2550,49 @@ std::vector<std::uint64_t> bank_generation;
         }
         if (free_list(bank).size() < missing) {
             std::uint32_t need = missing - static_cast<std::uint32_t>(free_list(bank).size());
-            for (std::size_t expert = 0; expert < slots.size() && need > 0; ++expert) {
-                if (slots[expert] == kAbsentSlot || keep[expert]) { continue; }
-                if (prefetch_slot(slots[expert])) {
-                    // The region recycles its own slots. Handing one to the free list would give a
-                    // prediction slot to another bank's hot set and leave the ring addressing bytes the
-                    // ring no longer owns.
+            // P0.6b (lru): the order is the policy. The old walk took the lowest id, which under a
+            // stable home run re-evicts the same experts and re-uploads them next step; LRU takes
+            // the one this bank has gone longest without routing. `hot` keeps the ascending walk so
+            // the A/B attributes the gain to retention and not to the order. Prefetch/ring slots
+            // are dropped in either order: they are not the hot set's to free, and the slot they
+            // release does not pay for a resident seat.
+            const auto release = [&](std::size_t expert) {
+                if (slots[expert] == kAbsentSlot || keep[expert]) { return; }
+                if (prefetch_slot(slots[expert]) || ring_slot(slots[expert])) {
+                    // The region/ring recycles its own slots. Handing one to the free list would
+                    // give a prediction slot to another bank's hot set and leave the ring
+                    // addressing bytes the ring no longer owns.
                     slots[expert]                       = kAbsentSlot;
                     entries[first[bank] + expert].ready = false;
-                    continue;
+                    return;
                 }
-                if (ring_slot(slots[expert])) {
-                    // Q20: the fixed ring owns these slots and the Device admits into them. The hot set
-                    // leaving one is a mapping change, not a free.
-                    slots[expert]                       = kAbsentSlot;
-                    entries[first[bank] + expert].ready = false;
-                    continue;
-                }
-                // Leaving: hand the slot back to this bank's own list. Per-bank pricing means the bytes
-                // behind an id are only addressable at this bank's stride, so a slot cannot migrate.
+                // Leaving: hand the slot back to this bank's own list. Per-bank pricing means the
+                // bytes behind an id are only addressable at this bank's stride, so a slot cannot
+                // migrate.
                 free_list(bank).push_back(slots[expert]);
                 slots[expert]                       = kAbsentSlot;
                 entries[first[bank] + expert].ready = false;
+                ++shortfall_evicts;
                 --need;
+            };
+            if (residency == kResidencyLru && last_use.size() == banks.size()) {
+                std::vector<std::uint32_t> leaving;
+                leaving.reserve(slots.size());
+                for (std::size_t expert = 0; expert < slots.size(); ++expert) {
+                    if (slots[expert] == kAbsentSlot || keep[expert]) { continue; }
+                    leaving.push_back(static_cast<std::uint32_t>(expert));
+                }
+                const auto& used = last_use[bank];
+                std::stable_sort(leaving.begin(), leaving.end(),
+                                 [&](std::uint32_t a, std::uint32_t c) { return used[a] < used[c]; });
+                for (const auto expert : leaving) {
+                    if (need == 0) { break; }
+                    release(expert);
+                }
+            } else {
+                for (std::size_t expert = 0; expert < slots.size() && need > 0; ++expert) {
+                    release(expert);
+                }
             }
         }
         std::uint32_t held = 0;
@@ -2482,6 +2610,7 @@ std::vector<std::uint64_t> bank_generation;
             ++taken;
         }
         resident_count[bank] = held + taken;
+        touch_used();
         required.erase(std::remove_if(required.begin(), required.end(),
                                       [&](const ExpertCacheKey& key) {
                                           return key.bank == bank &&
@@ -5133,6 +5262,12 @@ bool ExpertCache::preset_window(std::uint32_t bank, std::uint32_t experts) {
 }
 
 void ExpertCache::begin_step(std::span<const std::uint32_t> runs) { impl_->begin_step(runs); }
+
+void ExpertCache::set_decode_residency(bool on) noexcept {
+    if (impl_ != nullptr) { impl_->decode_pinned = on; }
+}
+
+bool ExpertCache::settle_home_windows() { return impl_ != nullptr && impl_->settle_home_windows(); }
 
 std::uint32_t ExpertCache::unready_count(std::uint32_t bank,
                                          std::span<const std::uint32_t> experts) const {

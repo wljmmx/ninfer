@@ -5177,6 +5177,17 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         for (const auto& run : split_) { runs.push_back(run.bank); }
         cache_->begin_step(runs);
     }
+    // V13 P0.6b (NINFER_EXPERT_RESIDENCY=hot|lru): a decode token visits all 144 banks, so the
+    // equal share is one home run a bank and the window must not move. A prefill grows windows into
+    // class-mates (one layer needs twice the share), and those moves survive into decode as a
+    // rotating eviction: measured 4,010 window moves over 200 tokens with ~13 experts resident per
+    // bank against 109-218 seats. Settle every window back onto its home run once, at the top of
+    // the first decode step, and tell the cache to keep it there while the step runs.
+    if (cache_ != nullptr) {
+        const bool decode_step = install && tokens <= kSplitSetUpdateTokens;
+        cache_->set_decode_residency(decode_step);
+        if (decode_step) { (void)cache_->settle_home_windows(); }
+    }
     for (std::size_t index = 0; index < split_.size() && install; ++index) {
         (void)cache_->set_resident_experts(split_[index].bank,
                                            std::span<const std::uint32_t>(wanted[index]),
