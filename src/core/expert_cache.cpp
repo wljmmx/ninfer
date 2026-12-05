@@ -1765,16 +1765,108 @@ std::vector<std::uint64_t> bank_generation;
             bank_slot_max.assign(banks.size(), 0);
             bank_slot_live.assign(banks.size(), 0);
             bank_free.assign(banks.size(), {});
+            // V13-seats: `NINFER_EXPERT_SEAT_BORROW` (default off). Equal *bytes* per bank is the
+            // wrong currency when the bank's own stride sets the price: a 1 MiB bank gets 109 seats
+            // of its 91.5 MiB share while a 512 KiB bank gets 218, although the routing asks every
+            // bank for the same number of experts (decode runs 3 x top-10 through each of the 144
+            // banks every step, and the 199-step union measures 151.7 keys/bank for the 512 KiB
+            // class against 155.7 for the 1 MiB one - the demand is per bank, not per byte). The
+            // borrowing is therefore *across* stride classes: the seat target is one count for the
+            // whole pool, `capacity / sum(stride)`, so the cheap 512/640 KiB banks lend the seats
+            // their byte share handed them to the 768 KiB/1 MiB banks.
+            //
+            // This is a layout-time choice on purpose. A runtime re-partition (same class or not)
+            // has to move the class byte bases, and every resident expert's slot address is
+            // `base_of(class) + slot * stride`: moving seats across classes re-numbers slots that
+            // already hold expert images, so the pool would have to re-upload whatever it still
+            // wants to keep (the whole 24 GiB hot set on this artifact) - strictly worse than
+            // choosing the right seat count before the first upload. A *same-class* re-partition
+            // needs no moves but cannot fix the class that matters: the 1 MiB class is short 884
+            // seats against its own union and has only 44 surplus seats to borrow from its own
+            // banks. So the borrow is static, class-crossing, and changes only how many live runs
+            // each bank gets - stride, alignment and slot bytes stay exactly as the per-bank layout
+            // already defines them.
+            const char* borrow_env = std::getenv("NINFER_EXPERT_SEAT_BORROW");
+            const bool  seat_borrow =
+                borrow_env != nullptr && borrow_env[0] != '\0' && borrow_env[0] != '0';
             std::uint64_t live_total = 0, max_total = 0;
-            for (std::size_t b = 0; b < banks.size(); ++b) {
-                if (banks[b].resident) { continue; }
-                const auto stride = bank_stride[b];
-                bank_slot_live[b] = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                    banks[b].count, stride != 0 ? live_share / stride : 0));
-                bank_slot_max[b] = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                    banks[b].count, stride != 0 ? ceiling_share / stride : 0));
-                live_total += bank_slot_live[b];
-                max_total  += bank_slot_max[b];
+            if (seat_borrow) {
+                std::uint64_t stride_sum = 0;
+                std::uint32_t min_count  = ~0u;
+                for (std::size_t b = 0; b < banks.size(); ++b) {
+                    if (banks[b].resident) { continue; }
+                    stride_sum += bank_stride[b];
+                    min_count   = std::min(min_count, banks[b].count);
+                }
+                if (stride_sum == 0 || min_count == 0) {
+                    throw std::invalid_argument("expert pool cannot hold one slot per bank");
+                }
+                const auto seats_for = [&](std::uint64_t bytes) {
+                    return static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                        min_count, bytes / stride_sum));
+                };
+                const std::uint32_t live_seats = seats_for(req.config.capacity_bytes);
+                std::uint32_t max_seats        = seats_for(limit_bytes);
+                if (live_seats == 0) {
+                    throw std::invalid_argument("expert pool cannot hold one slot per bank");
+                }
+                // Rounding `capacity / sum(stride)` down drops up to one stride-sum of residency;
+                // give it back one seat at a time, cheapest stride first, so the leftover lands on
+                // the banks that buy the most seats for the bytes (a 512 KiB bank first).
+                std::uint64_t left =
+                    req.config.capacity_bytes - static_cast<std::uint64_t>(live_seats) * stride_sum;
+                std::vector<std::size_t> cheap;
+                cheap.reserve(banks.size());
+                for (std::size_t b = 0; b < banks.size(); ++b) {
+                    if (!banks[b].resident) { cheap.push_back(b); }
+                }
+                std::stable_sort(cheap.begin(), cheap.end(), [&](std::size_t a, std::size_t c) {
+                    return bank_stride[a] < bank_stride[c];
+                });
+                std::vector<std::uint32_t> live_vec(banks.size(), live_seats);
+                for (bool progress = true; progress;) {
+                    progress = false;
+                    for (const std::size_t b : cheap) {
+                        if (banks[b].count <= live_vec[b]) { continue; }
+                        if (left < bank_stride[b]) { continue; }
+                        ++live_vec[b];
+                        left -= bank_stride[b];
+                        progress = true;
+                    }
+                }
+                max_seats = std::max(max_seats, live_seats);
+                std::uint32_t seat_min = ~0u, seat_max = 0;
+                for (std::size_t b = 0; b < banks.size(); ++b) {
+                    if (banks[b].resident) { continue; }
+                    bank_slot_live[b] = live_vec[b];
+                    bank_slot_max[b]  = std::max(max_seats, bank_slot_live[b]);
+                    live_total += bank_slot_live[b];
+                    max_total  += bank_slot_max[b];
+                    seat_min = std::min(seat_min, bank_slot_live[b]);
+                    seat_max = std::max(seat_max, bank_slot_live[b]);
+                }
+                std::fprintf(stderr,
+                             "[pool] seat borrow: %u..%u seat(s)/bank (equal bytes: total capacity "
+                             "%.1f MiB, %llu bank(s), mean stride %.1f KiB), spare %.1f MiB handed "
+                             "back by stride\n",
+                             seat_min, seat_max,
+                             static_cast<double>(req.config.capacity_bytes) / 1048576.0,
+                             static_cast<unsigned long long>(cheap.size()),
+                             static_cast<double>(stride_sum) / 1024.0 /
+                                 static_cast<double>(cheap.empty() ? 1 : cheap.size()),
+                             static_cast<double>(left) / 1048576.0);
+                std::fflush(stderr);
+            } else {
+                for (std::size_t b = 0; b < banks.size(); ++b) {
+                    if (banks[b].resident) { continue; }
+                    const auto stride = bank_stride[b];
+                    bank_slot_live[b] = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                        banks[b].count, stride != 0 ? live_share / stride : 0));
+                    bank_slot_max[b] = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                        banks[b].count, stride != 0 ? ceiling_share / stride : 0));
+                    live_total += bank_slot_live[b];
+                    max_total  += bank_slot_max[b];
+                }
             }
             if (live_total == 0) {
                 throw std::invalid_argument("expert pool cannot hold one slot per bank");
