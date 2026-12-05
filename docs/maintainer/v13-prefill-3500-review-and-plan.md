@@ -452,3 +452,43 @@ o slot，键全部 < ring_first；window 关只减不除且慢一个量级 |
 | stager：多线程 host 拷贝进 kRing pinned 环，`claim` 用 gen 标记防止跨层抢 job | `prefill.cpp:1126-1320` | preparer 线程 + `StageBlock` + `stat_stale_publishes` 校验 | 已实现且有校验 |
 
 **一句话**：生产路径的 feed 形状已经是 Strata 形状（独立 copy 流 + 事件门控 + 深环），上传腿实测 15.3–16.2 GB/s（天花板 23 GB/s，差距 0.24 s）；但每层真正付的是**两次 host 复制**（artifact→arena 18.3 ms + arena→slab 16.6 ms）和逐层 host 编排（routing/ids 15.2 ms、ensure 相位 6 ms）。剩下的 1.2 s 缺口在这两处，不在 MoE 发射（实测 0.000 ms），也不在 feed 的重叠设计。
+
+## 13. 截止结论：目标账与口径（2026-12-05）
+
+### 13.1 已走到的位置
+
+| 项 | 值 | 备注 |
+|---|---|---|
+| 4K prefill（4052 token） | **2.2 s / 1.86k tok/s**（噪声带 1.62–1.91k，±8 %） | 起点 5.7 s / 708 ⇒ **2.6×** |
+| 24-id 门禁 | **逐位 PASS**（干净 HEAD 复验 `base_g24`） | `760 1156 369 9859 … 364 328 895` |
+| wall | 8.4–8.8 s（含 `engine ready` 4.2 s） | P3w′ 预热线程已省 1.67 s |
+
+### 13.2 不可压缩的两个量（全部实测）
+
+1. **每 pass 必须搬 23,453.2 MB 专家字节**：`required_` = 25,836 键 / 144 bank / 48 层，**538 专家/层**（= 每层 1536 个 bank·专家槽的 35 %），每键 0.45–0.88 MB（权重已是 ~4-bit 打包，没有再降字节的余量）。fill 集 ≡ upload 集（P10）。
+2. **填充腿 14.5–17.2 GB/s**（干净 HEAD 复验：`cum bytes=23453.2 MB / 1696 ms / 14.50 GB/s`；热场次 1,500–1,475 ms / 15.6–17.2）。微基准：页缓存→pinned 纯读 32–34 GB/s、**叠加并发 H2D 后 20.15**、引擎内单次 ≥250 MB 封顶 18–19.8。
+
+GPU 侧：内核并集 **824.7 ms**、H2D **826.7 ms**、**overlap 0.0 ms**（union 1651.4 精确可加；`nsys` 复采三次一致）。
+
+### 13.3 到 3500 需要同时成立的两件事
+
+`4052 / 3500 = 1.157 s`。在「填充与内核串行」的现状下，墙 = 填充 + 内核：
+
+| host 填充 | 读 23.45 GB | + 内核 0.83 s（串行） | 若 overlap 完全成立 |
+|---|---|---|---|
+| 14.5–17.2（现状） | 1.36–1.62 s | **2.2–2.4 s** | 1.62 s ⇒ 2.5k |
+| 20.5（fill 避开 H2D 在飞窗口的上界） | 1.14 s | 1.97 s ⇒ 2.06k | **1.14 s ⇒ 3.5k** |
+
+⇒ 目标需要 **(a) 填充 ≥20.3 GB/s 且 (b) overlap ≥0.8 s**，缺一不可。
+
+### 13.4 两条腿的剩余空间（都已量到上界，且各自被否证一次以上）
+
+- **重叠（上界 −623 ms/整 pass −825 ms）**：P11 证明串行是**宿主按层同步**（142 次 `cudaEventSynchronize` / 982 ms 落在 `prefill.post_mixer`，其中 ≈203 ms GPU 全空）；P12 证明「L 的 GEMM 期间发 L+1」失败于计划集命中率 0.23–0.41 与 `set_resident_experts` 每层 compact（`stale_publishes` 14,207）；P15/P17 证明层内分段失败于**turn 边界的 `wait_for_progress`**（DMA 被挡在上一段 GEMM 之后，9,666 个 event 只有 1 次跨类重叠）与 **short-prompt 缺陷**（ledger 279：one-drain 下 24-id 全 0）。P17 顺手修好了 `launch_routed_swiglu_reduce` 的 defer 缺陷（根因：`slice` 被固定成 `min(hidden,512)` 而 down 的 contrib stride 也是 512 ⇒ 每个 `d0` 窗口重读行首；修法 `slice = stride`，单层 `bad=0/140800 max|d|=0` 逐位，补丁 `H:\dshworkfiles\p17-reduce-fix-segments.patch`）——这是继续做重叠的**前置条件之一**，但短提示缺陷未修，defer 臂仍不能过门禁。
+- **填充（上界 −356 ms）**：P16 证明填充管线**零空转**（`cum ms` ≡ Σ 单次 `ms`），批次化/常热线程池只能削固定成本（冷场次 −12 %、热场次 0）；带宽上界被「fill 与 upload 共用同一条宿主腿」压住。唯一有理论空间的方向是让 fill 完全避开 upload 在飞窗口（跨层错峰），收益上界 356 ms。
+
+### 13.5 结论与目标口径
+
+- **现实可达：≈1.95 s / 2.06–2.08k tok/s**（填充拿到 20.5 GB/s，重叠保持 0）。这需要一次「fill 与 upload 跨层错峰」的执行层改动。
+- **3500（1.157 s）在本机本 prompt 上不可达**，除非改变算术：(a) 每层实际路由到的专家数下降（= 改模型/改 top-k，语义变更）；(b) VRAM 能常驻 ≥23.45 GB 工作集（4090 只有 24 GB，装不下权重 + KV）；(c) 换更宽的 host→VRAM 通道。Strata 的 1.61 s 同样吃掉这条：它的 pass 内 H2D 也是约 1.2 s，只是与 1.065 s 内核叠得比我们好。
+- 建议把 v13 收官口径改为 **≤2.0 s（≥2.06k）**，并把「3500」移到独立立项（前置条件是降低每层有效字节，而不是继续压带宽/重叠）。
+- 存档（未提交，均为可 `git apply` 的完整补丁）：`H:\dshworkfiles\p15-seg-issue-v2.patch`、`p16-host_expert_residency.patch`、`p17-reduce-fix-segments.patch`；P17 的 reduce 修复独立可摘（`ggml_experts.cu` 的 `slice = stride` + `contrib_stride` 字段）。
