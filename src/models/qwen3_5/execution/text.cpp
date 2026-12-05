@@ -1532,7 +1532,20 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, std::span<const std::
                 .slots         = std::span<const std::int32_t>(lanes.data(), batch),
                 .valid_columns = std::span<const std::uint32_t>(live.data(), batch),
                 .tokens        = 1};
-            ple_->stage().begin(window, ctx_.execution_view());
+            // Ledger 122 already lets a prefill chunk open its window and walk away; a decode
+            // window is one column, but the same opportunity is there: nothing between here and
+            // the first PLE block reads the window, and the wait for its upload is the largest
+            // single Host pause of a decode token. Opening without the wait lets the preparation
+            // worker, its prefetcher and the upload run under the work that precedes that block;
+            // the first `apply` (or `end`) still waits for what is left, so a window is never
+            // read early. NINFER_PLE_DEFER=0 restores the synchronous open for A/B.
+            static const bool ple_defer = [] {
+                const char* value = std::getenv("NINFER_PLE_DEFER");
+                return value == nullptr || value[0] != '0';
+            }();
+            ple_->stage().begin(window, ctx_.execution_view(), ple_defer);
+            // `opened(..., false)` keeps the abort guard armed: this pass owns the window and
+            // close_window() ends it (ending a deferred window awaits what is left).
             ple_window.opened(1, false);
             token_ple = std::chrono::steady_clock::now();
         }
