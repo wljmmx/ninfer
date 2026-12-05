@@ -510,3 +510,21 @@ GPU 侧：内核并集 **824.7 ms**、H2D **826.7 ms**、**overlap 0.0 ms**（un
 - 第一遍剩下的 1.6 s **不是 fill**（`[split] upload front` 26.99 ms/层 vs 第二遍 1.16 ms/层），一格来自 VRAM 池：第二遍继承上一遍的 ~14.8 GB 常驻专家，只需补 ≈8.6 GB H2D；第一遍要把 23.45 GB 全推过去。所以「第一请求也快」的下一步不是填，而是**把设备池在装载期预热到工作集的第一窗口**，或把 H2D 流水从 ≈11 GB/s 提到 20+ GB/s（见 §13.3 的 (a)）。
 - 正确性：24-id 门禁在 `NINFER_HOST_PRELOAD=1` 下逐位 PASS（`760 1156 369 9859 … 364 328 895`）。
 - 代价：+32 GB 常驻 RAM（本机 63.8 GB ⇒ `free=48751 MiB` 仍成立），装载期 +4.5–5 s（页缓存被挤掉，冷读 5.9 GB/s）。这是 Strata 把 ~10 s 装载放在计时窗外的同一条换算。
+
+### 13.7 第一遍 2.9 s 的 nsys 分解（预热之后）
+
+`--trace=cuda` 单次 4K prefill（`H:\dshworkfiles\prof\p18_preheat.nsys-rep`，查询脚本 `q.py`/`q2.py`）：
+
+| 量 | 值 |
+|---|---|
+| kernel | 6 147 次 / **1 000 ms** |
+| H2D | 2 332 次 / **933 ms** ≈ 23.45 GB / 933 ms = **25.5 GB/s**（已在机器上限） |
+| kernel∪memcpy 并集（prefill 尾窗口） | 1 758 ms |
+| 两者之和 | 1 933 ms ⇒ **重叠仅 ≈175 ms** |
+| 窗口内 >20 ms 空转 | 273 ms（另有 451 ms 在 prefill 起跑前） |
+
+⇒ 2.9 s = H2D 0.93 + kernel 1.00 + 逐层等待/空转 ≈1.1（`[split] upload front` 26.99 ms/层，第二遍只有 1.16 ms/层）。**DMA 本身不再有余量，余量全在「H2D 与 GEMM 串行」。** 若重叠成立，第一遍 ≈1.05–1.15 s。
+
+- `NINFER_UPLOAD_HOST_WAIT=0` 无收益（1.54k vs 1.58k）：这条 gate 不是当前的串行点。
+- 逐层依赖是真串行：L 的 MoE GEMM 必须等 L 的 254 MB 落地，而 L 的路由要到 L 的 attention+router 之后才知道 ⇒ 跨层重叠需要**预测**（P3m 实测 2.4× 字节，不成立）或**段内重叠**（P15 的 bank 段流水 + `ONE_DRAIN` 发布路径，代价 −9.2%，补丁 `H:\dshworkfiles\p15-seg-issue-v2.patch`）。
+- 因此剩下的 1.7–1.8 s 缺口只有一条路：把每层的 3 段（gate/up/down，各 ≈85 MB）做成 2 级流水 —— 段 i 的 GEMM 与段 i+1 的 H2D 同时跑。段内重叠的上界是 H2D 的 2/3（≈0.62 s），正好够 2.9 → ≈2.3 s；要到 1.157 s 还需要跨层重叠成立。
