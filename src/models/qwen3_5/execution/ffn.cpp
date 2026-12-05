@@ -1728,6 +1728,17 @@ void split_host_routed_ffn(const HostRoutedFetch& fetch, const RoutedMoeParamete
     }
 }
 
+// Default-on switch for the single-column MoE fusions. Unset (or empty) means ON, which is the
+// shipped default now that both arms measured a single-stream win on this artifact (+2.3% at 200
+// tokens, +3.7% at 400) and bit-identical ids over 200 tokens. `=0` restores the pre-fusion form so
+// the A/B stays reproducible without rebuilding. Only the decode width takes the fused legs; the
+// `columns == 1` guard at the call sites is unchanged.
+bool moe_fusion_default_on(const char* name) {
+    const char* value = std::getenv(name);
+    if (value == nullptr || value[0] == '\0') { return true; }
+    return value[0] != '0';
+}
+
 // port (sm_89): one layer of the Qwen4Exp form.
 //
 // The artifact keeps three routed banks (gate, up, down) and the shared expert as its own Linear
@@ -2249,21 +2260,22 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
     Tensor term = workspace.alloc(DType::BF16, {hidden_rows, columns});
     // NINFER_FUSED_MOE_TAIL takes the same tail as one cooperative launch: gate/up/SiLU, a grid-wide
     // barrier, then the down projection with the sigmoid-scaled residual fold. Same arithmetic and
-    // roundings as the pair below, one submission instead of two. Off by default; decode widths only,
-    // and it declines (returns false) for a geometry the GGML block-decoder cannot express or a grid
-    // the device cannot hold co-resident, which falls back to the pair and then to the five launches.
+    // roundings as the pair below, one submission instead of two. Default ON (see
+    // moe_fusion_default_on); decode widths only, and it declines (returns false) for a geometry the
+    // GGML block-decoder cannot express or a grid the device cannot hold co-resident, which falls
+    // back to the pair and then to the five launches.
     const bool fused_tail =
-        std::getenv("NINFER_FUSED_MOE_TAIL") != nullptr && columns == 1 &&
+        moe_fusion_default_on("NINFER_FUSED_MOE_TAIL") && columns == 1 &&
         ops::detail::ggml::launch_swiglu_pair_tail(hidden, shared_gate.weight, shared_up.weight,
                                                    shared_down.weight, shared_coeff, act, residual,
                                                    stream);
     // NINFER_FUSED_MOE_OUT folds the shared expert's five launches into two: SiLU(gate)*up with both
     // projections side by side in one warp, and the down projection with the sigmoid-scaled residual
-    // fold in its lane-0 epilogue. Off by default; decode widths only, and it declines (returns
-    // false) for any geometry the GGML block-decoder cannot express, which falls back to the five
-    // launches unchanged.
+    // fold in its lane-0 epilogue. Default ON (see moe_fusion_default_on); decode widths only, and it
+    // declines (returns false) for any geometry the GGML block-decoder cannot express, which falls
+    // back to the five launches unchanged.
     const bool fused_shared =
-        !fused_tail && std::getenv("NINFER_FUSED_MOE_OUT") != nullptr && columns == 1 &&
+        !fused_tail && moe_fusion_default_on("NINFER_FUSED_MOE_OUT") && columns == 1 &&
         ops::detail::ggml::launch_swiglu_pair(hidden, shared_gate.weight, shared_up.weight, act,
                                               stream);
     if (fused_tail) {
