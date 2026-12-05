@@ -146,9 +146,20 @@ inline void set_controller_mode_runtime(ControllerMode mode) {
 // it, and it is what replaces the NINFER_KV_HOST_RESIDENCY / NINFER_STATE_IMAGE_DEVICE_SLOTS
 // switches as the source of the default:
 //
-//   auto         Device + Host KV tiering on, two physical StateImages. The measured middle:
-//                the two images are the two lanes a captured round can address at once, and every
-//                further lane is a Host replica paged back on demand.
+//   auto         Device + Host KV tiering on, eight physical StateImages - one per lane a
+//                --max-concurrency 8 deployment can admit. Measured on the 24 GB card (N=8,
+//                200-token greedy requests): two images expose only the two lanes a round can
+//                address with a Device image, so eight concurrent requests serialize into ~4 waves
+//                (46 tok/s aggregate, ~2 rows/round, 13.6 s TTFT) and a single 4K prompt pays a
+//                ~40 s host-side prefill submission. Eight images give every admitted lane a Device
+//                image: 81 tok/s counted on the same prompt (89 tok/s on a 300-word story prompt
+//                that runs all eight lanes to 200 tokens), 1.5-2.2 s TTFT, 4.9 rows/round, and the
+//                same 4K prompt returns in ~3.3 s. Single-stream does not regress: one lane still
+//                reads exactly one image (CLI lanes=1, serve c=1 tok/token median 32.7 ms at two
+//                images vs 32.8-33.1 ms at eight) and the 660 MiB the extra six images take from
+//                the expert pool costs no measurable decode rate. The eight-image arm is therefore
+//                the default in every dimension measured; the environment switch still wins when
+//                set so a recorded two-image arm can be reproduced.
 //   stable       No tiering. A stable deployment does not want a plan whose worst case is a page
 //                fetch inside a step, so the KV stays fully resident and a configuration that
 //                cannot hold it is refused instead of tiered.
@@ -184,7 +195,7 @@ struct ControllerResidencyPolicy {
     // Physical Device StateImages. `all_device_images` means "one per logical slot", which is what a
     // deployment with no Host tiering needs: a lane whose image is not Device-resident is exactly a
     // Host replica, i.e. tiering by another name.
-    std::uint32_t device_state_images    = 2;
+    std::uint32_t device_state_images    = 8;
     bool          all_device_images      = false;
     PrefillDecodeOrder prefill_decode_order = PrefillDecodeOrder::MixedBatch;
     // P0-7: passes per prefill turn while a decode lane is ready. Every pass runs its decode round
@@ -207,7 +218,7 @@ controller_residency_policy(ControllerMode mode) noexcept {
                 .decode_turns_per_prefill = 8};
     case ControllerMode::Auto: break;
     }
-    return {.kv_host_tiering = true, .device_state_images = 2, .all_device_images = false,
+    return {.kv_host_tiering = true, .device_state_images = 8, .all_device_images = false,
             .prefill_decode_order = PrefillDecodeOrder::MixedBatch,
             .decode_turns_per_prefill = 3};
 }

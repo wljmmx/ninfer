@@ -35,10 +35,15 @@ inline constexpr std::uint32_t kCausalScoreTile = 1024;
 // allocates this many physical Device images while the store is given the logical capacity
 // separately.
 //
-// P1c: the count is the controller's decision (core/controller_mode.h: auto/stable 2, performance 4),
-// not an environment switch a caller has to remember. NINFER_STATE_IMAGE_DEVICE_SLOTS still wins when
+// P1c: the count is the controller's decision (core/controller_mode.h: auto 8, stable one per
+// logical slot, performance 4), not an environment switch a caller has to remember. Auto's eight is
+// one image per lane a --max-concurrency 8 deployment admits: the batched round then addresses
+// every admitted lane Device-resident instead of serializing into ~4 waves of two lanes (measured
+// 46 -> 81/89 tok/s aggregate at eight concurrent 200-token requests, and ~40 s -> ~3.3 s for one
+// 4K-token prefill request). Single-stream is unaffected because a one-lane process is still
+// clamped to one image by the min() below. NINFER_STATE_IMAGE_DEVICE_SLOTS still wins when
 // it is set - reproducing a recorded arm is a contract - and it is clamped to the logical count.
-inline constexpr std::uint32_t kDefaultDeviceStateImages = 2;
+inline constexpr std::uint32_t kDefaultDeviceStateImages = 8;
 
 [[nodiscard]] inline std::uint32_t device_state_image_slots(std::uint32_t logical_slots) noexcept {
     const auto policy = ninfer::controller_residency_policy(ninfer::controller_mode());
