@@ -8,6 +8,7 @@
 #include "models/qwen3_5/execution/step_gate.h"
 #include "models/qwen3_5/execution/verify_probe.h"
 #include "ops/moe/ggml/ggml_experts.h"
+#include "ops/linear/ggml/ggml_linear.h"
 #include "ops/moe/kernels/cuda/groupwise_int/launch.h"
 #include "core/cpu/executor.h"
 #include "core/cpu/system.h"
@@ -2244,15 +2245,32 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
     const auto& shared_gate = moe.split->shared_gate;
     const auto& shared_up   = moe.split->shared_up;
     const auto& shared_down = moe.split->shared_down;
-    Tensor gate = workspace.alloc(DType::BF16, {intermediate, columns});
-    Tensor up   = workspace.alloc(DType::BF16, {intermediate, columns});
     Tensor act  = workspace.alloc(DType::BF16, {intermediate, columns});
     Tensor term = workspace.alloc(DType::BF16, {hidden_rows, columns});
-    ops::linear(hidden, shared_gate.weight, gate, stream);
-    ops::linear(hidden, shared_up.weight, up, stream);
-    ops::silu_mul(gate, up, act, stream);
-    ops::linear(act, shared_down.weight, term, stream);
-    ops::scaled_add(term, shared_coeff, residual, stream);
+    // NINFER_FUSED_MOE_OUT folds the shared expert's five launches into two: SiLU(gate)*up with both
+    // projections side by side in one warp, and the down projection with the sigmoid-scaled residual
+    // fold in its lane-0 epilogue. Off by default; decode widths only, and it declines (returns
+    // false) for any geometry the GGML block-decoder cannot express, which falls back to the five
+    // launches unchanged.
+    const bool fused_shared =
+        std::getenv("NINFER_FUSED_MOE_OUT") != nullptr && columns == 1 &&
+        ops::detail::ggml::launch_swiglu_pair(hidden, shared_gate.weight, shared_up.weight, act,
+                                              stream);
+    if (fused_shared) {
+        if (!ops::detail::ggml::launch_linear_scaled_add(act, shared_down.weight, shared_coeff,
+                                                         residual, stream)) {
+            ops::linear(act, shared_down.weight, term, stream);
+            ops::scaled_add(term, shared_coeff, residual, stream);
+        }
+    } else {
+        Tensor gate = workspace.alloc(DType::BF16, {intermediate, columns});
+        Tensor up   = workspace.alloc(DType::BF16, {intermediate, columns});
+        ops::linear(hidden, shared_gate.weight, gate, stream);
+        ops::linear(hidden, shared_up.weight, up, stream);
+        ops::silu_mul(gate, up, act, stream);
+        ops::linear(act, shared_down.weight, term, stream);
+        ops::scaled_add(term, shared_coeff, residual, stream);
+    }
     verify_dump("shared-coeff", shared_coeff, static_cast<std::int32_t>(columns),
                 static_cast<std::int32_t>(columns * 4), 1, 0, stream);
     // The residual is final here - the routed term, the CPU half and the shared pair have all been

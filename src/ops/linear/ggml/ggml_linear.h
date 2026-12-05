@@ -14,4 +14,15 @@ void launch_linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t s
 // scratch, so this is the whole implementation of `linear_add` for these encodings.
 void launch_linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, cudaStream_t stream);
 
+// SiLU(gate * x) * (up * x) in one launch: the two projections share the activation row and the lane-0
+// epilogue applies the same bf16 rounding of each projection that the storing form applies. Returns
+// false when the geometry is outside the block-decode form (the caller then keeps the three launches).
+bool launch_swiglu_pair(const Tensor& x, const Weight& gate, const Weight& up, Tensor& act,
+                        cudaStream_t stream);
+
+// (w * x) folded onto a sigmoid-scaled residual, residual[N,t] += coefficient[t] * float(bf16(w*x)),
+// in one launch. Returns false when the geometry is outside the block-decode form.
+bool launch_linear_scaled_add(const Tensor& x, const Weight& w, const Tensor& coefficient,
+                              Tensor& residual_out, cudaStream_t stream);
+
 } // namespace ninfer::ops::detail::ggml

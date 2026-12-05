@@ -10,6 +10,7 @@
 #include "core/ggml_types.h"
 #include "ops/common/cuda/mma.cuh"
 #include "ops/common/host/kernel_census.h"
+#include "ops/common/numeric/math.cuh"
 #include "ops/linear/ggml/ggml_gemv.cuh"
 
 #include <cuda_bf16.h>
@@ -1405,6 +1406,123 @@ void launch_linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, c
         launch.weight, launch.x, launch.y, launch.k, launch.n, launch.columns, launch.row_bytes,
         launch.groups_per_block, launch.type_bytes, launch.type);
     CUDA_CHECK(cudaGetLastError());
+}
+
+// ---------------------------------------------------------------------------------------------
+// The shared-expert tail: SiLU(gate * x) * (up * x) and (down * act) folded onto the residual.
+//
+// Both entries are the warp-per-row launch above with one more thing in the lane-0 epilogue, so the
+// arithmetic each output row sees - the `row_of` reduction over the stored blocks, the bf16 rounding
+// of the projection, the fp32 SiLU and the fp32 scaled add - is the same arithmetic the separate
+// kernels perform. That is what makes the pair a drop-in rather than a tolerance: the only thing
+// removed is the trip through global memory between them.
+namespace {
+
+// One warp owns output row `warp` of both the gate and the up projection, so the activation row is
+// read once and SiLU(gate)*up is written straight out. Every lane runs both reductions before lane 0
+// stores, exactly as the two separate GEMVs do.
+__global__ void ggml_swiglu_pair_kernel(const std::uint8_t* gate_weights,
+                                        const std::uint8_t* up_weights,
+                                        const __nv_bfloat16* x, __nv_bfloat16* act, int k, int n,
+                                        int columns, int gate_row_bytes, int gate_groups,
+                                        int gate_type_bytes, int gate_type, int up_row_bytes,
+                                        int up_groups, int up_type_bytes, int up_type) {
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (warp >= n) { return; }
+    const std::uint8_t* gate_row = gate_weights + std::size_t(warp) * std::size_t(gate_row_bytes);
+    const std::uint8_t* up_row   = up_weights + std::size_t(warp) * std::size_t(up_row_bytes);
+    const int lane               = threadIdx.x & 31;
+    for (int column = 0; column < columns; ++column) {
+        const __nv_bfloat16* input = x + std::size_t(column) * k;
+        const float gate = row_of(gate_type, gate_row, input, k, gate_groups, gate_type_bytes);
+        const float up   = row_of(up_type, up_row, input, k, up_groups, up_type_bytes);
+        if (lane == 0) {
+            // The stored form of each projection is its bf16 rounding; SiLU multiplies those, so the
+            // rounding is applied here rather than skipped.
+            const float gate_bf16 = __bfloat162float(__float2bfloat16(gate));
+            const float up_bf16   = __bfloat162float(__float2bfloat16(up));
+            act[std::size_t(warp) + std::size_t(column) * n] = __float2bfloat16(silu(gate_bf16) * up_bf16);
+        }
+    }
+}
+
+// The down projection with the residual fold in the same lane-0 epilogue. The separate path writes
+// bf16(term), then adds `coefficient[column] * float(term)` to the residual; both roundings are kept
+// so the stored residual is bit-identical.
+__global__ void ggml_linear_scaled_add_kernel(const std::uint8_t* weights, const __nv_bfloat16* x,
+                                              __nv_bfloat16* residual, int k, int n, int columns,
+                                              int row_bytes, int groups_per_block, int type_bytes,
+                                              int type, const float* coefficient) {
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (warp >= n) { return; }
+    const std::uint8_t* row = weights + std::size_t(warp) * std::size_t(row_bytes);
+    const int lane          = threadIdx.x & 31;
+    for (int column = 0; column < columns; ++column) {
+        const float acc = row_of(type, row, x + std::size_t(column) * k, k, groups_per_block, type_bytes);
+        if (lane == 0) {
+            __nv_bfloat16* slot = residual + std::size_t(warp) + std::size_t(column) * n;
+            const float term    = __bfloat162float(__float2bfloat16(acc));
+            *slot = __float2bfloat16(__bfloat162float(*slot) + coefficient[column] * term);
+        }
+    }
+}
+
+// The geometry checks `prepare` performs, for a projection whose output is not the one being written.
+int row_bytes_of(const Weight& w, const core::GgmlBlockGeometry& geometry) noexcept {
+    return w.k / int(geometry.block) * int(geometry.type_bytes);
+}
+
+} // namespace
+
+bool launch_swiglu_pair(const Tensor& x, const Weight& gate, const Weight& up, Tensor& act,
+                        cudaStream_t stream) {
+    // Decode widths only: a prefill launch would walk the columns one at a time in this form, and the
+    // batched path owns those widths.
+    if (x.ne[1] != 1 || x.data == nullptr) { return false; }
+    if (gate.k <= 0 || gate.n <= 0 || up.n != gate.n || up.k != gate.k) { return false; }
+    if (gate.qdata == nullptr || up.qdata == nullptr) { return false; }
+    if (!core::is_ggml_block(gate.qtype) || !core::is_ggml_block(up.qtype)) { return false; }
+    if (act.dtype != DType::BF16 || act.data == nullptr || act.ne[0] != gate.n) { return false; }
+    const auto gate_geometry = core::ggml_block_geometry(gate.qtype);
+    const auto up_geometry   = core::ggml_block_geometry(up.qtype);
+    if (std::int64_t(gate.k) % std::int64_t(gate_geometry.block) != 0 ||
+        std::int64_t(up.k) % std::int64_t(up_geometry.block) != 0) {
+        return false;
+    }
+    if (gate_geometry.block % 32 != 0 || up_geometry.block % 32 != 0) { return false; }
+    const int grid = (gate.n + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    kernel_census_note("ggml::swiglu_pair", x.ne[1], static_cast<unsigned>(grid));
+    ggml_swiglu_pair_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
+        static_cast<const std::uint8_t*>(gate.qdata),
+        static_cast<const std::uint8_t*>(up.qdata), static_cast<const __nv_bfloat16*>(x.data),
+        static_cast<__nv_bfloat16*>(act.data), gate.k, gate.n, x.ne[1],
+        row_bytes_of(gate, gate_geometry), int(gate_geometry.block) / 32,
+        int(gate_geometry.type_bytes), type_index(gate.qtype), row_bytes_of(up, up_geometry),
+        int(up_geometry.block) / 32, int(up_geometry.type_bytes), type_index(up.qtype));
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool launch_linear_scaled_add(const Tensor& x, const Weight& w, const Tensor& coefficient,
+                              Tensor& residual_out, cudaStream_t stream) {
+    if (x.ne[1] != 1 || x.data == nullptr || residual_out.data == nullptr) { return false; }
+    if (w.qdata == nullptr || w.k <= 0 || w.n <= 0) { return false; }
+    if (!core::is_ggml_block(w.qtype)) { return false; }
+    if (residual_out.dtype != DType::BF16 || residual_out.ne[0] != w.n) { return false; }
+    if (coefficient.dtype != DType::FP32 || coefficient.data == nullptr) { return false; }
+    if (coefficient.ne[0] < x.ne[1]) { return false; }
+    const auto geometry = core::ggml_block_geometry(w.qtype);
+    if (std::int64_t(w.k) % std::int64_t(geometry.block) != 0) { return false; }
+    if (geometry.block % 32 != 0) { return false; }
+    const int grid = (w.n + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    kernel_census_note("ggml::linear_scaled_add", x.ne[1], static_cast<unsigned>(grid));
+    ggml_linear_scaled_add_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(
+        static_cast<const std::uint8_t*>(w.qdata), static_cast<const __nv_bfloat16*>(x.data),
+        static_cast<__nv_bfloat16*>(residual_out.data), w.k, w.n, x.ne[1],
+        row_bytes_of(w, geometry), int(geometry.block) / 32, int(geometry.type_bytes),
+        type_index(w.qtype), static_cast<const float*>(coefficient.data));
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 
 } // namespace ninfer::ops::detail::ggml
