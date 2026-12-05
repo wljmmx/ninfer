@@ -778,6 +778,16 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
         const char* value = std::getenv("NINFER_HOST_FREEZE");
         return value != nullptr && value[0] != '\0' && value[0] != '0';
     }();
+    // V13-AT: the load-time complement fill. With the tier sized for the whole payload, every expert
+    // any pass can route is already in RAM before the first token, so the prefill's per-layer read
+    // leg is gone and the pass is PCIe-bound. Measured on the 4052-token prompt with the tier at
+    // 26000..33000 MiB: the second pass dropped 2051 ms -> 1695 -> 1334 ms as the residual fill
+    // shrank, and the residual was eviction order, not capacity. Filling at load removes both, at
+    // the price of one full read of the payload while the weights are being uploaded.
+    const bool preload_mode = [] {
+        const char* value = std::getenv("NINFER_HOST_PRELOAD");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
     std::uint64_t freeze_s = 0, freeze_d = 0;
     if (freeze_mode) {
         const auto device = std::min<std::uint64_t>(
@@ -837,7 +847,7 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
         // complement-sized tier (about 12 GiB here) down to 4 GiB and silently turn the static set
         // back into a churning one. An explicit override still wins, so an experiment can ask for
         // less and watch S get clamped instead.
-        if (freeze_mode && std::getenv("NINFER_EXPERT_HOST_ARENA_MB") == nullptr) {
+        if ((freeze_mode || preload_mode) && std::getenv("NINFER_EXPERT_HOST_ARENA_MB") == nullptr) {
             return host_want;
         }
         // ledger 99: `residency` selects the share rule - the payload for a pageable residence, half
@@ -1288,6 +1298,67 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
         // pageable artifact mapping. Only experts the host tier actually keeps are answered; the rest
         // still stream from the artifact.
         instance.expert_cache->attach_arena(residency.get());
+        // V13-AT: the preheat. Same complement walk as the ring's load-time fill below, minus the
+        // ring: fill every expert the Device does not keep, then close the tier so no later ensure
+        // can evict one. This is the "装载期预热、之后不淘汰" shape - after it the per-layer read leg
+        // is a lookup, and the tier's whole cost is paid once, here.
+        if (preload_mode) {
+            const auto fill_begin = Clock::now();
+            std::uint64_t rows = 0, addressed = 0, filled_bytes = 0;
+            std::vector<std::int32_t> complement;
+            for (std::size_t b = 0; b < descs.size(); ++b) {
+                const std::uint32_t count = descs[b].entry.count;
+                const std::uint32_t resident = descs[b].resident;
+                if (count <= resident) { continue; }
+                complement.clear();
+                complement.reserve(count - resident);
+                for (std::uint32_t e = resident; e < count; ++e) {
+                    complement.push_back(static_cast<std::int32_t>(e));
+                }
+                try {
+                    // ensure() is the parallel fill (fill_parallel above kParallelFillFloor);
+                    // ensure_scored() takes the single-lane locked path and measured 1.16 GB/s on the
+                    // whole payload - the difference between a 25 s and a ~3 s preheat.
+                    residency->ensure(ExpertBankId{static_cast<std::uint32_t>(b)}, complement,
+                                      nullptr);
+                } catch (const std::exception& refused) {
+                    std::fprintf(stderr, "[preheat] tier fill bank=%zu refused: %s\n", b,
+                                 refused.what());
+                    std::fflush(stderr);
+                }
+                for (std::uint32_t e = resident; e < count; ++e) {
+                    std::uint64_t bytes = 0;
+                    if (residency->arena_image(static_cast<std::uint32_t>(b), e, bytes) != nullptr) {
+                        ++addressed;
+                        filled_bytes += bytes;
+                    }
+                }
+                rows += complement.size();
+            }
+            // Counting addressable bytes walks arena_image(), and that call leases the slot until
+            // uploads_settled(). Without this the preheat would hold every lease and the first
+            // layer's ensure would raise "every slot is in flight".
+            residency->uploads_settled();
+            const std::uint64_t locked = residency->lock_remaining_in_ram();
+            // Deliberately NOT closed. Closing makes a miss unfillable, and a miss then falls through
+            // to the artifact read instead of back into this arena: the closed arm measured
+            // src_ssd=5808.6 MB / ondemand=10772 in the second pass where the open arm measured
+            // 60.6 MB / 107. With the tier sized for the payload the free list never runs out, so
+            // "no eviction" needs no flag - it is capacity, not policy.
+            const double seconds = std::chrono::duration<double>(Clock::now() - fill_begin).count();
+            std::fprintf(stderr,
+                         "[preheat] tier fill: %llu rows, %llu addressable, %llu MiB, %zu banks, "
+                         "%.2f s (%.2f GB/s), locked %llu MiB\n",
+                         static_cast<unsigned long long>(rows),
+                         static_cast<unsigned long long>(addressed),
+                         static_cast<unsigned long long>(filled_bytes >> 20), descs.size(),
+                         seconds,
+                         seconds > 0.0
+                             ? static_cast<double>(filled_bytes) / 1e9 / seconds
+                             : 0.0,
+                         static_cast<unsigned long long>(locked >> 20));
+            std::fflush(stderr);
+        }
         // V13-AM: the RAM copy is complete before the first token; the ring reads it, never the file.
         if (std::getenv("NINFER_RING2") != nullptr) {
             const auto fill_begin = Clock::now();

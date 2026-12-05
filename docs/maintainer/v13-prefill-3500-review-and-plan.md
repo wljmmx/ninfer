@@ -492,3 +492,21 @@ GPU 侧：内核并集 **824.7 ms**、H2D **826.7 ms**、**overlap 0.0 ms**（un
 - **3500（1.157 s）在本机本 prompt 上不可达**，除非改变算术：(a) 每层实际路由到的专家数下降（= 改模型/改 top-k，语义变更）；(b) VRAM 能常驻 ≥23.45 GB 工作集（4090 只有 24 GB，装不下权重 + KV）；(c) 换更宽的 host→VRAM 通道。Strata 的 1.61 s 同样吃掉这条：它的 pass 内 H2D 也是约 1.2 s，只是与 1.065 s 内核叠得比我们好。
 - 建议把 v13 收官口径改为 **≤2.0 s（≥2.06k）**，并把「3500」移到独立立项（前置条件是降低每层有效字节，而不是继续压带宽/重叠）。
 - 存档（未提交，均为可 `git apply` 的完整补丁）：`H:\dshworkfiles\p15-seg-issue-v2.patch`、`p16-host_expert_residency.patch`、`p17-reduce-fix-segments.patch`；P17 的 reduce 修复独立可摘（`ggml_experts.cu` 的 `slice = stride` + `contrib_stride` 字段）。
+
+### 13.6 P18（已落地）：装载期预热 + 整负载 tier —— 第一遍 2.9 s / 第二遍 1.31 s
+
+§13.5 的「填充满 → 重叠」两件套在这里换了一条腿：**不优化填，而是让填不在 prefill 里发生**。
+
+- 机制（`src/runtime/engine/model_instance.cpp`，`NINFER_HOST_PRELOAD=1`）：tier 按 payload 定尺寸（`routed_ask = host_want`，32 018 MiB ⇒ 49 021 座），构造后立刻把每个 bank 的非常驻专家全部装进 RAM（`ensure()` 并行填 + `uploads_settled()` 释放计数租约），`[preheat] tier fill: 49024 rows / 28032 MiB / 144 banks / 4.5–5.1 s (5.9–6.5 GB/s)`。**不要** `close_for_ring()`：关闸后 miss 不可填，会退回 artifact 读（实测 `src_ssd=5808.6 MB / ondemand=10772` vs 开闸 `60.6 MB / 107`）。容量够时「不淘汰」是容量属性，不是 flag。
+- 4K 两遍（harness `NINFER_CLI_REPEAT`，`H:\dshworkfiles\warm\*.err`）：
+
+| 臂 | 第一遍 | 第二遍 |
+|---|---|---|
+| 默认 18.2 GB tier（无 preheat） | 4.49 s（fill 6.37 GB/s） | 2 051 ms / 1 975 tok/s（fill 18 013 MB） |
+| 26 GB tier（无 preheat） | 4.49 s | 1 695 ms / 2 390（fill 2 678 MB） |
+| 33 GB tier（无 preheat） | 4.45 s | 1 328 ms / 3 051（fill≈0） |
+| **preheat 32 GB（本臂）** | **2.91–2.93 s** | **1 311–1 435 ms / 2.82–3.05k** |
+
+- 第一遍剩下的 1.6 s **不是 fill**（`[split] upload front` 26.99 ms/层 vs 第二遍 1.16 ms/层），一格来自 VRAM 池：第二遍继承上一遍的 ~14.8 GB 常驻专家，只需补 ≈8.6 GB H2D；第一遍要把 23.45 GB 全推过去。所以「第一请求也快」的下一步不是填，而是**把设备池在装载期预热到工作集的第一窗口**，或把 H2D 流水从 ≈11 GB/s 提到 20+ GB/s（见 §13.3 的 (a)）。
+- 正确性：24-id 门禁在 `NINFER_HOST_PRELOAD=1` 下逐位 PASS（`760 1156 369 9859 … 364 328 895`）。
+- 代价：+32 GB 常驻 RAM（本机 63.8 GB ⇒ `free=48751 MiB` 仍成立），装载期 +4.5–5 s（页缓存被挤掉，冷读 5.9 GB/s）。这是 Strata 把 ~10 s 装载放在计时窗外的同一条换算。
