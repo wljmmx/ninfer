@@ -50,6 +50,52 @@ __global__ void router_vector(const __nv_bfloat16* x, const __nv_bfloat16* weigh
                         (std::uint64_t(blockIdx.x) * blockDim.x + threadIdx.x) * 128);
 }
 
+// The Vector router and its top-k selection as one launch. The row reductions are `router_vector`'s,
+// and the select is `select_experts` unchanged over the same scores, so the ids, the logits, the
+// coefficients and the shared gate are the same values in the same order as the two-launch form.
+//
+// The select needs every row, so the last block to finish runs it: the standard threadfence +
+// retirement-counter pattern, reset by the block that retires the grid, which keeps it ready for the
+// next launch without a host-side clear. Vector is the tokens == 1 algorithm, so the selection below
+// is one token's, at index 0 of the score rows.
+__device__ unsigned int vector_route_retirement = 0;
+
+template <class Shape>
+__global__ void fused_vector_route(const __nv_bfloat16* x, const __nv_bfloat16* weights,
+                                   float* scores, int* ids, float* alpha, float* beta,
+                                   MoeExecutionHints hints) {
+    __shared__ float partial[8];
+    __shared__ bool retirement;
+    __shared__ float selected[Shape::top_k];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const auto* row = weights + std::int64_t(blockIdx.x) * Shape::hidden;
+    float sum       = 0;
+#pragma unroll
+    for (int k = threadIdx.x * 8; k < Shape::hidden; k += 256 * 8) {
+        sum += dot_eight(row + k, x + k);
+    }
+    sum = warp_reduce_sum(sum);
+    if (!lane) { partial[warp] = sum; }
+    __syncthreads();
+    if (!warp) {
+        const float value = warp_reduce_sum<8>(lane < 8 ? partial[lane] : 0);
+        if (!lane) { scores[blockIdx.x] = value; }
+    }
+    common::prefetch_l2(hints.read_ahead, hints.read_ahead_bytes,
+                        (std::uint64_t(blockIdx.x) * blockDim.x + threadIdx.x) * 128);
+    if (!threadIdx.x) {
+        // Thread 0 stored this row, so the fence orders that store before the retirement handoff.
+        __threadfence();
+        retirement = atomicInc(&vector_route_retirement, gridDim.x - 1) == gridDim.x - 1;
+    }
+    __syncthreads();
+    if (!retirement) { return; }
+    __threadfence();
+    if (threadIdx.x < 32) {
+        select_experts<Shape>(scores, ids, alpha, beta, selected);
+    }
+}
+
 template <class Shape, int Tokens>
 __global__ void router_token_tile(const __nv_bfloat16* x, const __nv_bfloat16* weights,
                                   float* scores, bool programmatic) {
@@ -180,6 +226,18 @@ void launch_route_shape(const Tensor& x, const Weight& control, const ExpertRout
     const auto stream   = execution.stream;
     const int tokens    = x.ne[1];
     if (plan.algorithm == RouterAlgorithm::Vector) {
+        // One launch for the router and the selection. Vector is only chosen for a single token, so
+        // the fused kernel's selection is the same one `select_routes<S, false>` performs for token
+        // 0; the PDL and count-assignment forms keep the two-launch path.
+        if (tokens == 1 && !plan.programmatic && !plan.count_assignments &&
+            std::getenv("NINFER_FUSED_ROUTE") != nullptr) {
+            fused_vector_route<S><<<S::control_rows, 256, 0, stream>>>(
+                input, weights, storage.scores, static_cast<int*>(routes.ids.data),
+                static_cast<float*>(routes.coefficients.data), static_cast<float*>(shared.data),
+                hints);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
         router_vector<S>
             <<<S::control_rows, 256, 0, stream>>>(input, weights, storage.scores, hints);
     } else if (plan.algorithm == RouterAlgorithm::TokenTile) {

@@ -25,4 +25,12 @@ bool launch_swiglu_pair(const Tensor& x, const Weight& gate, const Weight& up, T
 bool launch_linear_scaled_add(const Tensor& x, const Weight& w, const Tensor& coefficient,
                               Tensor& residual_out, cudaStream_t stream);
 
+// Both of the above as one cooperative launch: SiLU(gate * x) * (up * x) into `act`, a grid-wide
+// barrier, then the down projection folded onto the residual. Same per-row arithmetic and roundings,
+// one submission instead of two. Returns false when the geometry is outside the block-decode form or
+// the grid cannot be co-resident (the caller then keeps the pair).
+bool launch_swiglu_pair_tail(const Tensor& x, const Weight& gate, const Weight& up,
+                             const Weight& down, const Tensor& coefficient, Tensor& act,
+                             Tensor& residual_out, cudaStream_t stream);
+
 } // namespace ninfer::ops::detail::ggml

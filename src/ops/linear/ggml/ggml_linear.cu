@@ -15,6 +15,7 @@
 
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
+#include <cooperative_groups.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -1467,6 +1468,54 @@ __global__ void ggml_linear_scaled_add_kernel(const std::uint8_t* weights, const
     }
 }
 
+// The whole shared-expert tail as one cooperative launch: the gate/up/SiLU phase for every
+// intermediate row, a grid-wide barrier, then the down projection folded onto the residual. Both
+// phases are the device code of the two kernels above, so the per-row reductions, the bf16 rounding
+// of each projection and the fp32 epilogues are unchanged; the barrier replaces the trip through
+// global memory between the phases, and one submission replaces two.
+//
+// Both phases walk their rows with a grid stride, so the launch size is a cost decision rather than a
+// correctness one: fewer blocks means a cheaper grid barrier, at the price of more rows per warp.
+__global__ void ggml_swiglu_pair_tail_kernel(
+    const std::uint8_t* gate_weights, const std::uint8_t* up_weights,
+    const std::uint8_t* down_weights, const __nv_bfloat16* x, __nv_bfloat16* act,
+    __nv_bfloat16* residual, int hidden, int intermediate, int out_rows, int columns,
+    int gate_row_bytes, int gate_groups, int gate_type_bytes, int gate_type, int up_row_bytes,
+    int up_groups, int up_type_bytes, int up_type, int down_row_bytes, int down_groups,
+    int down_type_bytes, int down_type, const float* coefficient) {
+    const int lane = threadIdx.x & 31;
+    const int warps = gridDim.x * (blockDim.x >> 5);
+    const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    for (int row = warp; row < intermediate; row += warps) {
+        const std::uint8_t* gate_row = gate_weights + std::size_t(row) * std::size_t(gate_row_bytes);
+        const std::uint8_t* up_row   = up_weights + std::size_t(row) * std::size_t(up_row_bytes);
+        for (int column = 0; column < columns; ++column) {
+            const __nv_bfloat16* input = x + std::size_t(column) * hidden;
+            const float gate = row_of(gate_type, gate_row, input, hidden, gate_groups, gate_type_bytes);
+            const float up   = row_of(up_type, up_row, input, hidden, up_groups, up_type_bytes);
+            if (lane == 0) {
+                const float gate_bf16 = __bfloat162float(__float2bfloat16(gate));
+                const float up_bf16   = __bfloat162float(__float2bfloat16(up));
+                act[std::size_t(row) + std::size_t(column) * intermediate] =
+                    __float2bfloat16(silu(gate_bf16) * up_bf16);
+            }
+        }
+    }
+    cooperative_groups::this_grid().sync();
+    for (int row = warp; row < out_rows; row += warps) {
+        const std::uint8_t* down_row = down_weights + std::size_t(row) * std::size_t(down_row_bytes);
+        for (int column = 0; column < columns; ++column) {
+            const float acc = row_of(down_type, down_row, act + std::size_t(column) * intermediate,
+                                     intermediate, down_groups, down_type_bytes);
+            if (lane == 0) {
+                __nv_bfloat16* slot = residual + std::size_t(row) + std::size_t(column) * out_rows;
+                const float term    = __bfloat162float(__float2bfloat16(acc));
+                *slot = __float2bfloat16(__bfloat162float(*slot) + coefficient[column] * term);
+            }
+        }
+    }
+}
+
 // The geometry checks `prepare` performs, for a projection whose output is not the one being written.
 int row_bytes_of(const Weight& w, const core::GgmlBlockGeometry& geometry) noexcept {
     return w.k / int(geometry.block) * int(geometry.type_bytes);
@@ -1522,6 +1571,77 @@ bool launch_linear_scaled_add(const Tensor& x, const Weight& w, const Tensor& co
         row_bytes_of(w, geometry), int(geometry.block) / 32, int(geometry.type_bytes),
         type_index(w.qtype), static_cast<const float*>(coefficient.data));
     CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool launch_swiglu_pair_tail(const Tensor& x, const Weight& gate, const Weight& up,
+                             const Weight& down, const Tensor& coefficient, Tensor& act,
+                             Tensor& residual_out, cudaStream_t stream) {
+    if (x.ne[1] != 1 || x.data == nullptr || residual_out.data == nullptr) { return false; }
+    if (gate.k <= 0 || gate.n <= 0 || up.n != gate.n || up.k != gate.k) { return false; }
+    if (down.k != gate.n || down.n <= 0) { return false; }
+    if (gate.qdata == nullptr || up.qdata == nullptr || down.qdata == nullptr) { return false; }
+    if (!core::is_ggml_block(gate.qtype) || !core::is_ggml_block(up.qtype) ||
+        !core::is_ggml_block(down.qtype)) {
+        return false;
+    }
+    if (act.dtype != DType::BF16 || act.data == nullptr || act.ne[0] != gate.n) { return false; }
+    if (residual_out.dtype != DType::BF16 || residual_out.ne[0] != down.n) { return false; }
+    if (coefficient.dtype != DType::FP32 || coefficient.data == nullptr) { return false; }
+    if (coefficient.ne[0] < x.ne[1]) { return false; }
+    const auto gate_geometry = core::ggml_block_geometry(gate.qtype);
+    const auto up_geometry   = core::ggml_block_geometry(up.qtype);
+    const auto down_geometry = core::ggml_block_geometry(down.qtype);
+    if (std::int64_t(gate.k) % std::int64_t(gate_geometry.block) != 0 ||
+        std::int64_t(up.k) % std::int64_t(up_geometry.block) != 0 ||
+        std::int64_t(down.k) % std::int64_t(down_geometry.block) != 0) {
+        return false;
+    }
+    if (gate_geometry.block % 32 != 0 || up_geometry.block % 32 != 0 ||
+        down_geometry.block % 32 != 0) {
+        return false;
+    }
+    // The grid barrier needs every block of this launch co-resident. The occupancy is asked once and
+    // the launch is refused (the caller keeps the two-launch pair) rather than left to hang.
+    const int gate_blocks = (gate.n + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    const int down_blocks = (down.n + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    static const int resident_blocks = [] {
+        int device = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        int multiprocessors = 0;
+        CUDA_CHECK(cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, device));
+        int per_multiprocessor = 0;
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &per_multiprocessor, ggml_swiglu_pair_tail_kernel, kWarpsPerBlock * 32, 0));
+        return multiprocessors * per_multiprocessor;
+    }();
+    // Smallest grid that still lets both phases cover their rows without a huge co-resident footprint:
+    // the barrier is the whole extra cost of this form, so it is paid on the narrower phase.
+    int grid = std::min(gate_blocks, down_blocks);
+    grid = std::min(grid, resident_blocks);
+    if (grid <= 0) { return false; }
+    kernel_census_note("ggml::swiglu_pair_tail", x.ne[1], static_cast<unsigned>(grid));
+    cudaLaunchAttribute cooperative{};
+    cooperative.id              = cudaLaunchAttributeCooperative;
+    cooperative.val.cooperative = 1;
+    cudaLaunchConfig_t config{};
+    config.gridDim          = dim3(static_cast<unsigned>(grid));
+    config.blockDim         = dim3(kWarpsPerBlock * 32);
+    config.dynamicSmemBytes = 0;
+    config.stream           = stream;
+    config.attrs            = &cooperative;
+    config.numAttrs         = 1;
+    CUDA_CHECK(cudaLaunchKernelEx(
+        &config, ggml_swiglu_pair_tail_kernel, static_cast<const std::uint8_t*>(gate.qdata),
+        static_cast<const std::uint8_t*>(up.qdata), static_cast<const std::uint8_t*>(down.qdata),
+        static_cast<const __nv_bfloat16*>(x.data), static_cast<__nv_bfloat16*>(act.data),
+        static_cast<__nv_bfloat16*>(residual_out.data), gate.k, gate.n, down.n, x.ne[1],
+        row_bytes_of(gate, gate_geometry), int(gate_geometry.block) / 32,
+        int(gate_geometry.type_bytes), type_index(gate.qtype), row_bytes_of(up, up_geometry),
+        int(up_geometry.block) / 32, int(up_geometry.type_bytes), type_index(up.qtype),
+        row_bytes_of(down, down_geometry), int(down_geometry.block) / 32,
+        int(down_geometry.type_bytes), type_index(down.qtype),
+        static_cast<const float*>(coefficient.data)));
     return true;
 }
 
