@@ -204,14 +204,20 @@ plan_device_split(std::size_t free_bytes, std::size_t kv_need_bytes,
     split.safety_bytes = startup_headroom_bytes;
     split.kv_bytes     = kv_need_bytes;
 
-    // V13-AV: the pool is pinned by default. 15000 MiB is the size every v13 prefill measurement
-    // was taken at, and it is load-bearing: the seat window sizes its runs from the pool, and the
-    // auto-sized pool (16499 MiB on this box) makes the window thrash - the same binary and the same
-    // prompt went 2609 -> 13486 ms with only the pool left to the curve. The shortfall rule below
-    // still gives way when a smaller device cannot hold it.
+    // V13-AV: the pool is pinned by default, and the default is load-bearing for the seat window,
+    // which sizes its runs from the pool. The auto-sized pool (16499 MiB on this box) makes the
+    // window thrash - the same binary and the same prompt went 2609 -> 13486 ms prefill with only
+    // the pool left to the curve - so 16499 is not a neutral "give the pool everything" choice.
+    //
+    // CB-1: 16000 MiB is the decode knee. On a 4052-token prompt and 200 generated tokens, an
+    // interleaved three-round A/B (15000 / 16000 / 16499) measured 15.8-16.3 / 27.2-27.4 / 19.3-20.9
+    // tok/s decode at 1.46-1.56k / 1.38-1.42k / 501.9-1133 tok/s prefill: 16000 moves the last
+    // host-only expert banks onto the device (three layers drop to one) and pays 8% of prefill,
+    // while 16499 crosses the thrash threshold and loses both sides. The shortfall rule below still
+    // gives way when a smaller device cannot hold it.
     const auto pinned_pool = [] {
         const auto named = static_cast<std::size_t>(detail::env_mib("NINFER_BUDGET_EXPERT_MB"));
-        return named != 0 ? named : (static_cast<std::size_t>(15000) << 20);
+        return named != 0 ? named : (static_cast<std::size_t>(16000) << 20);
     }();
     const auto pinned_kv   = static_cast<std::size_t>(detail::env_mib("NINFER_BUDGET_KV_MB"));
     if (pinned_kv != 0) {
@@ -221,7 +227,7 @@ plan_device_split(std::size_t free_bytes, std::size_t kv_need_bytes,
     if (pinned_pool != 0) {
         split.pool_bytes = pinned_pool;
         split.decided_by = pinned_kv != 0 ? "NINFER_BUDGET_EXPERT_MB+KV_MB"
-                                           : "default 15000 MiB";
+                                           : "default 16000 MiB";
         // The pin is an intent; the device is a fact. Report the shortfall here rather than letting
         // the first allocation fail somewhere that cannot explain itself.
         const auto promised = split.kv_bytes + split.pool_bytes + split.safety_bytes;
