@@ -4010,8 +4010,11 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // ledger 110 measured exactly that trade at 31.1 -> 29.4 tok/s on the pinned arm.
     const bool tier_alias = host_ != nullptr && host_->arena_device_base() != nullptr &&
                             std::getenv("NINFER_SKIP_PLACEMENT") == nullptr;
-    const bool seat_window = std::getenv("NINFER_EXPERT_LAYER_WINDOW") != nullptr &&
-                             tokens > kSplitSetUpdateTokens && !tier_alias;
+    // V13-AV: on by default, to match the cache's window. `NINFER_EXPERT_LAYER_WINDOW=0` turns
+    // both off; the tier alias keeps the argument below (ledger 110) either way.
+    const char* window_env = std::getenv("NINFER_EXPERT_LAYER_WINDOW");
+    const bool window_on   = window_env == nullptr || window_env[0] == '\0' || window_env[0] != '0';
+    const bool seat_window = window_on && tokens > kSplitSetUpdateTokens && !tier_alias;
     if (seat_window) {
         for (std::size_t index = 0; index < split_.size(); ++index) {
             capacity[index] = count_;

@@ -722,7 +722,7 @@ std::vector<std::uint64_t> bank_generation;
     std::vector<std::vector<std::uint32_t>> bank_free; // per-bank free ids (live run first)
     // Ledger 111: the seat window. Empty and unreferenced unless `layer_window` is set, so the
     // default path stays the static equal partition it has always been.
-    bool layer_window = false;
+    bool layer_window = true;  // V13-AV: default on, see the env default below
     // Ledger 295: NINFER_RING_KEEP, a pass ring that never evicts a layer it already placed.
     bool ring_keep_ = false;
     std::uint32_t ring_peak_banks = 0; // high-water mark of banks with a live window
@@ -1777,7 +1777,13 @@ std::vector<std::uint64_t> bank_generation;
             //     names the right bytes for any window.
             // The ids a bank grows into are therefore its class-mates', and a growth evicts the
             // banks it takes them from - in a prefill, the layers already past.
-            layer_window = std::getenv("NINFER_EXPERT_LAYER_WINDOW") != nullptr;
+            // V13-AV: default on. The static equal partition cannot cover a pass whose routing is a
+    // different set per layer; out of the box the 4052-token prefill was 306 s on the CPU half, and
+    // 13.5 s with only the pool sized by hand. `NINFER_EXPERT_LAYER_WINDOW=0` restores the partition.
+    {
+        const char* window_env = std::getenv("NINFER_EXPERT_LAYER_WINDOW");
+        layer_window = window_env == nullptr || window_env[0] == '\0' || window_env[0] != '0';
+    }
             ring_keep_   = std::getenv("NINFER_RING_KEEP") != nullptr;
             std::vector<std::size_t> order; // non-resident banks, in id-layout order
             order.reserve(banks.size());

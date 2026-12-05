@@ -204,7 +204,15 @@ plan_device_split(std::size_t free_bytes, std::size_t kv_need_bytes,
     split.safety_bytes = startup_headroom_bytes;
     split.kv_bytes     = kv_need_bytes;
 
-    const auto pinned_pool = static_cast<std::size_t>(detail::env_mib("NINFER_BUDGET_EXPERT_MB"));
+    // V13-AV: the pool is pinned by default. 15000 MiB is the size every v13 prefill measurement
+    // was taken at, and it is load-bearing: the seat window sizes its runs from the pool, and the
+    // auto-sized pool (16499 MiB on this box) makes the window thrash - the same binary and the same
+    // prompt went 2609 -> 13486 ms with only the pool left to the curve. The shortfall rule below
+    // still gives way when a smaller device cannot hold it.
+    const auto pinned_pool = [] {
+        const auto named = static_cast<std::size_t>(detail::env_mib("NINFER_BUDGET_EXPERT_MB"));
+        return named != 0 ? named : (static_cast<std::size_t>(15000) << 20);
+    }();
     const auto pinned_kv   = static_cast<std::size_t>(detail::env_mib("NINFER_BUDGET_KV_MB"));
     if (pinned_kv != 0) {
         split.kv_bytes   = pinned_kv;
@@ -213,7 +221,7 @@ plan_device_split(std::size_t free_bytes, std::size_t kv_need_bytes,
     if (pinned_pool != 0) {
         split.pool_bytes = pinned_pool;
         split.decided_by = pinned_kv != 0 ? "NINFER_BUDGET_EXPERT_MB+KV_MB"
-                                          : "NINFER_BUDGET_EXPERT_MB";
+                                           : "default 15000 MiB";
         // The pin is an intent; the device is a fact. Report the shortfall here rather than letting
         // the first allocation fail somewhere that cannot explain itself.
         const auto promised = split.kv_bytes + split.pool_bytes + split.safety_bytes;

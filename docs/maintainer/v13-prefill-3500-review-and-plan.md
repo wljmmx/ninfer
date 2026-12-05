@@ -538,3 +538,22 @@ GPU 侧：内核并集 **824.7 ms**、H2D **826.7 ms**、**overlap 0.0 ms**（un
 - **硬件算术（本轮实测口径）**：DDR5-6400 2×32 GB（理论 102.4 GB/s；实测 fill 读 16.4 GB/s、fill+PCIe 读并发合计 20.15 GB/s）、PCIe 4.0 ×16（理论 32 GB/s，实测 H2D **25.5 GB/s**）、SSD 5–7.3 GB/s。每 pass 的串行相加：H2D 23.45 GB ÷ 25.5 = **0.92 s** + kernel **1.00 s** + 首层/尾部 —— 三者互不重叠时 2.6–2.9 s 就是这台机器的算术结果；重叠上界受“L 的 GEMM 必须等 L 的 254 MB 落地”限制，跨层需预测（P3m 否证），段内需 `ONE_DRAIN` 发布（P15 否证，−9.2%）。
 - **结论（收尾口径）**：3500 tok/s = 1.157 s 在本机不可达（需 fill ≥20.3 GB/s 且 overlap ≥0.8 s）。v13 收在：冷请求 **2.6–2.9 s / 1.5–1.6k tok/s**、同 prompt 重复请求 **1.3–1.45 s / 2.8–3.05k tok/s**；装载期多付 ≈4.5 s 读 + 28 GiB 常驻 RAM。3500 tok/s 应独立立项（改算术：降精度/降字节/换 PCIe 5 或更大 VRAM）。
 - **勘误**：§13.7 末条把“段内 2 级流水”列为下一步是错的，P15（`H:\dshworkfiles\p15-seg-issue-v2.patch`）已实测：每层只有 3 段（per-bank），逐段发布必须 `NINFER_UPLOAD_ONE_DRAIN`（−9.2%），且短 prompt 下门禁写错（P17 的 defer 臂 bisect 到它）；结论仍是 P5c′“逐批放行只重叠等待、重叠不了字节”。
+
+### 13.9 默认集（V13-AV）：三个开关一起才是 2.6 s，任何一个单独都不够
+
+- **升为默认的三项**：`NINFER_HOST_PRELOAD`（§13.8，装载期预热，tier = payload 32,018 MiB）、`NINFER_EXPERT_LAYER_WINDOW`（座位窗口，`src/core/expert_cache.cpp` 的 `layer_window = true` 与 `src/models/qwen3_5/execution/expert_stream.cpp` 的 `window_on`，`=0` 退回静态等分）、`NINFER_BUDGET_EXPERT_MB`（`src/core/memory_budget.h` 的 `pinned_pool` 缺省 15,000 MiB，`split.decided_by` 报 `default 15000 MiB`；小的设备仍走短命规则让位）。
+- **隔离表（4052-token prompt，同一二进制，只动开关）**：
+
+| 配置 | prefill | 说明 |
+|---|---|---|
+| 全默认（本轮之前） | **306 s / 13.2 tok/s** | 无窗口、池按曲线 16,499 MiB ⇒ 掉进 CPU 半 |
+| 只开窗口 | 13.5 s / 300 tok/s | 仍不够 |
+| 只开窗口 + TURNS=8/STAGE=1 | 13.0 s / 311 tok/s | turns/stage 在这一版已不是关键 |
+| 窗口 + 池 15,000 MiB | **2.6 s / 1.54k** | 关键的一对 |
+| **升为默认后（零 env）** | **2.5–2.70 s / 1.50–1.60k** | 池 14,829 MiB、窗口开、预热 4.5 s |
+| 同上，第二遍（同 prompt） | **1.36–1.45 s / 2.79–2.97k** | 7.6 GB 残余 H2D（§13.8） |
+
+- **为什么会这样**：窗口把每层的驻留集从“整层需求 137–245 键/bank”压到池子能覆盖的形状；而没有窗口时静态等分必须一次容纳整层，池再大也不行（16,499 MiB 反而更差），于是 miss 落到 CPU 半边。池 16,499 与 14,829 的差别是同一条曲线上的两个点，窗口只在后者上稳定。
+- **decode 的代价（小样本）**：24-token 门禁上 `decode speed` 10.0 tok/s（窗口开）vs 11.4（窗口关），差在噪声带内但方向一致；decode 目标（≥100 tok/s）是独立立项，本轮不追。
+- **验收（零 env，纯净二进制）**：24-id 门禁逐位 `760 1156 369 9859 … 364 328 895`；4K 第一遍 2.5–2.70 s、第二遍 1.36–1.45 s；`[budget][split] … pool=15000 MiB by=default 15000 MiB`；`[ctl] host tier: mode=pinned … payload=32018 MiB … pool=14829 MiB`；`[preheat] tier fill: 49024 rows … 28032 MiB … 4.51–4.57 s (6.43–6.52 GB/s)`。
+- **回退**：`NINFER_HOST_PRELOAD=0`（懒加载）、`NINFER_EXPERT_LAYER_WINDOW=0`（静态等分）、`NINFER_BUDGET_EXPERT_MB=<MiB>`（指回曲线）。
