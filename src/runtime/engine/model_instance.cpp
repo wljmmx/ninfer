@@ -784,9 +784,12 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
     // 26000..33000 MiB: the second pass dropped 2051 ms -> 1695 -> 1334 ms as the residual fill
     // shrank, and the residual was eviction order, not capacity. Filling at load removes both, at
     // the price of one full read of the payload while the weights are being uploaded.
+    // Default on as of V13-AU: the alternative is paying that fill again on every pass, and the tier
+    // is sized from the payload anyway. `NINFER_HOST_PRELOAD=0` restores the lazy tier.
     const bool preload_mode = [] {
         const char* value = std::getenv("NINFER_HOST_PRELOAD");
-        return value != nullptr && value[0] != '\0' && value[0] != '0';
+        if (value == nullptr || value[0] == '\0') { return true; }
+        return value[0] != '0';
     }();
     std::uint64_t freeze_s = 0, freeze_d = 0;
     if (freeze_mode) {

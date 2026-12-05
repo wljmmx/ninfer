@@ -528,3 +528,13 @@ GPU 侧：内核并集 **824.7 ms**、H2D **826.7 ms**、**overlap 0.0 ms**（un
 - `NINFER_UPLOAD_HOST_WAIT=0` 无收益（1.54k vs 1.58k）：这条 gate 不是当前的串行点。
 - 逐层依赖是真串行：L 的 MoE GEMM 必须等 L 的 254 MB 落地，而 L 的路由要到 L 的 attention+router 之后才知道 ⇒ 跨层重叠需要**预测**（P3m 实测 2.4× 字节，不成立）或**段内重叠**（P15 的 bank 段流水 + `ONE_DRAIN` 发布路径，代价 −9.2%，补丁 `H:\dshworkfiles\p15-seg-issue-v2.patch`）。
 - 因此剩下的 1.7–1.8 s 缺口只有一条路：把每层的 3 段（gate/up/down，各 ≈85 MB）做成 2 级流水 —— 段 i 的 GEMM 与段 i+1 的 H2D 同时跑。段内重叠的上界是 H2D 的 2/3（≈0.62 s），正好够 2.9 → ≈2.3 s；要到 1.157 s 还需要跨层重叠成立。
+
+### 13.8 收尾：默认开关、稳态口径与硬件算术（V13-AU，2026-12-05）
+
+- **默认开启预热（代码）**：`src/runtime/engine/model_instance.cpp` 的 `preload_mode` 改为缺省 on（`NINFER_HOST_PRELOAD=0` 退回懒加载），于是 tier 缺省按 payload 定尺寸（`32018 MiB` / 49,021 座 / 144 bank），装载期一次装满并 `lock_remaining_in_ram()`。装载期日志：`[preheat] tier fill: 49024 rows, 49021 addressable, 28032 MiB, 144 banks, 4.51 s (6.52 GB/s), locked 0 MiB`。
+- **默认实测（本机，4052-token prompt，无任何额外开关）**：24-id 门禁逐位 PASS；第一遍 prefill **2.61 s / 1.55k**；第二遍（同 prompt，harness 临时加 `NINFER_CLI_REPEAT`，已回退）**1.45 s / 2.79k**（历史最好 1.31 s，噪声带 1.31–1.45）。`[ctl] host tier: mode=pinned … payload=32018 MiB … pool=14829 MiB | grant=32018 MiB`。
+- **第二遍为什么是 1.3–1.45 s（实测，不是推断）**：两遍 prefill 的 nsys 时间线（`H:\dshworkfiles\prof\p19_two_pass.nsys-rep`）H2D 总量 **31.06 GB / 3,615 次**；第一遍 23.45 GB（与单遍一致）⇒ **第二遍只有 ≈7.6 GB** = 23.45 − ≈15.9 GB（上一遍仍留在 14.8 GB VRAM 池里的工作集）。故第二遍 = kernel ≈0.95–1.0 s + 7.6 GB ÷ 25.5 GB/s ≈ 0.30 s，几乎仍是串行相加。
+- **稳态稳定性**：宿主 tier 容量（32,018 MiB）≥ payload ⇒ **永不驱逐**，任何 prompt 都命中，这是与 prompt 无关的真收益。VRAM 池（14.8 GB）装不下 23.45 GB 工作集 ⇒ **每遍必然churn ≈7.6 GB**。同 prompt 连跑：路由逐位可复现（P10：25,836 键两次 100% 相同）+ 淘汰顺序确定 ⇒ 1.3–1.45 s 可复现；**换 prompt**：上一遍留存的 15.9 GB 对新 prompt 基本无用 ⇒ H2D 回到 ≈23.45 GB ⇒ **≈2.6–2.9 s**（即预热后第一遍的数字，互为佐证）。
+- **硬件算术（本轮实测口径）**：DDR5-6400 2×32 GB（理论 102.4 GB/s；实测 fill 读 16.4 GB/s、fill+PCIe 读并发合计 20.15 GB/s）、PCIe 4.0 ×16（理论 32 GB/s，实测 H2D **25.5 GB/s**）、SSD 5–7.3 GB/s。每 pass 的串行相加：H2D 23.45 GB ÷ 25.5 = **0.92 s** + kernel **1.00 s** + 首层/尾部 —— 三者互不重叠时 2.6–2.9 s 就是这台机器的算术结果；重叠上界受“L 的 GEMM 必须等 L 的 254 MB 落地”限制，跨层需预测（P3m 否证），段内需 `ONE_DRAIN` 发布（P15 否证，−9.2%）。
+- **结论（收尾口径）**：3500 tok/s = 1.157 s 在本机不可达（需 fill ≥20.3 GB/s 且 overlap ≥0.8 s）。v13 收在：冷请求 **2.6–2.9 s / 1.5–1.6k tok/s**、同 prompt 重复请求 **1.3–1.45 s / 2.8–3.05k tok/s**；装载期多付 ≈4.5 s 读 + 28 GiB 常驻 RAM。3500 tok/s 应独立立项（改算术：降精度/降字节/换 PCIe 5 或更大 VRAM）。
+- **勘误**：§13.7 末条把“段内 2 级流水”列为下一步是错的，P15（`H:\dshworkfiles\p15-seg-issue-v2.patch`）已实测：每层只有 3 段（per-bank），逐段发布必须 `NINFER_UPLOAD_ONE_DRAIN`（−9.2%），且短 prompt 下门禁写错（P17 的 defer 臂 bisect 到它）；结论仍是 P5c′“逐批放行只重叠等待、重叠不了字节”。
