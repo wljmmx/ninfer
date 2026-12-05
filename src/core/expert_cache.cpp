@@ -723,6 +723,9 @@ std::vector<std::uint64_t> bank_generation;
     // Ledger 111: the seat window. Empty and unreferenced unless `layer_window` is set, so the
     // default path stays the static equal partition it has always been.
     bool layer_window = false;
+    // Ledger 295: NINFER_RING_KEEP, a pass ring that never evicts a layer it already placed.
+    bool ring_keep_ = false;
+    std::uint32_t ring_peak_banks = 0; // high-water mark of banks with a live window
     std::vector<std::uint64_t> class_stride;             // per stride class
     std::vector<std::uint32_t> class_base, class_end;    // per class, live id range
     std::vector<std::vector<std::uint32_t>> class_banks; // per class, its banks in id order
@@ -1775,6 +1778,7 @@ std::vector<std::uint64_t> bank_generation;
             // The ids a bank grows into are therefore its class-mates', and a growth evicts the
             // banks it takes them from - in a prefill, the layers already past.
             layer_window = std::getenv("NINFER_EXPERT_LAYER_WINDOW") != nullptr;
+            ring_keep_   = std::getenv("NINFER_RING_KEEP") != nullptr;
             std::vector<std::size_t> order; // non-resident banks, in id-layout order
             order.reserve(banks.size());
             for (std::size_t b = 0; b < banks.size(); ++b) {
@@ -2252,21 +2256,37 @@ std::vector<std::uint64_t> bank_generation;
             if (ok) { start = win_start[bank]; }
         }
         // 2) the first wholly free range: this is what appends a prefill's next layer to the tail of
-        // the class instead of evicting a layer that is still wanted.
+        // the class instead of evicting a layer that is still wanted. `best_run` is the largest free
+        // run in the class, which is what a pass ring that refuses to evict can still take.
+        std::uint32_t best_run = 0;
+        std::uint32_t best_at  = 0xffffffffu;
         if (start == 0xffffffffu) {
             std::uint32_t run = 0;
             for (std::uint32_t i = lo; i < hi; ++i) {
                 if (held_by(i) == 0xffffffffu) {
-                    if (++run >= want) { start = i + 1 - want; break; }
+                    ++run;
+                    if (run > best_run) { best_run = run; best_at = i + 1 - run; }
+                    if (run >= want) { start = i + 1 - want; break; }
                 } else {
                     run = 0;
                 }
             }
         }
+        // Ledger 295 (NINFER_RING_KEEP): a pass ring that never evicts a layer it already placed. The
+        // class tail is taken while it is free (step 2) and the bank shrinks to the largest remaining
+        // free run once the class is full; the caller's set is truncated by the free list, exactly as
+        // every other capacity limit is. Off by default: with 48 layers x 3 banks needing ~2.1x the
+        // pool, a no-eviction ring serves only the first ~N layers from the device and leaves the rest
+        // to the CPU half.
+        const bool ring_keep = ring_keep_ && best_run >= 8;
+        if (start == 0xffffffffu && ring_keep) {
+            want  = best_run;
+            start = best_at;
+        }
         // 3) evict: take the lowest range whose banks are all outside this step. Ascending from the
         // class base is what makes the layer visited longest ago the one that pays.
         std::vector<std::uint32_t> owners;
-        if (start == 0xffffffffu) {
+        if (start == 0xffffffffu && !ring_keep_) {
             for (std::uint32_t s = lo; s + want <= hi;) {
                 owners.clear();
                 std::uint32_t jump = 0xffffffffu;
@@ -2304,6 +2324,20 @@ std::vector<std::uint64_t> bank_generation;
                          "[window] bank=%u class=%u ids=%u..%u seats=%u evicted=%zu stride=%llu\n",
                          bank, cls, start, start + want, want, owners.size(),
                          static_cast<unsigned long long>(bank_stride[bank]));
+            std::fflush(stderr);
+        }
+        if (std::getenv("NINFER_RING_TRACE") != nullptr) {
+            std::uint32_t covered = 0;
+            for (std::uint32_t b = 0; b < win_count.size(); ++b) {
+                if (win_count[b] != 0) { ++covered; }
+            }
+            if (covered > ring_peak_banks) { ring_peak_banks = covered; }
+            const auto bank_total = static_cast<std::uint32_t>(win_count.size());
+            std::fprintf(stderr,
+                         "[ring] bank=%u class=%u seats=%u free_run=%u evicted=%zu covered=%u/%u banks "
+                         "(%u/%u layers) peak=%u keep=%d\n",
+                         bank, cls, want, best_run, owners.size(), covered, bank_total, covered / 3,
+                         bank_total / 3, ring_peak_banks, ring_keep_ ? 1 : 0);
             std::fflush(stderr);
         }
         return true;
