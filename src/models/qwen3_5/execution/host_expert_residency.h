@@ -20,6 +20,7 @@
 #include <exception>
 #include <future>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <string>
@@ -441,6 +442,24 @@ public:
         // from "must be read". Sized here rather than lazily because load() asks the question on
         // every fill and a size check per fill is not worth the branch.
         warmed_.resize(files_.size());
+        // V13-BF: one saturating read counter per expert, so the backfill can wait for a re-read
+        // instead of keeping a one-off miss. Flat because the gate runs before either lock and a
+        // per-bank vector would make that read a double indirection on every artifact read.
+        {
+            std::uint32_t expert_total = 0;
+            expert_base_.assign(banks_.size(), 0);
+            for (std::size_t i = 0; i < banks_.size(); ++i) {
+                expert_base_[i] = expert_total;
+                expert_total += static_cast<std::uint32_t>(banks_[i].entry.count);
+            }
+            if (expert_reads_ == nullptr || expert_reads_count_ != expert_total) {
+                expert_reads_      = std::make_unique<std::atomic<std::uint8_t>[]>(expert_total);
+                expert_reads_count_ = expert_total;
+                for (std::uint32_t i = 0; i < expert_total; ++i) {
+                    expert_reads_[i].store(0, std::memory_order_relaxed);
+                }
+            }
+        }
         for (std::size_t i = 0; i < banks_.size(); ++i) {
             auto& s = state_[i];
             s.slot_of.assign(banks_[i].entry.count, kNone);
@@ -879,6 +898,20 @@ public:
         }
         fill_cv_.notify_all();
         if (fill_worker_.joinable()) { fill_worker_.join(); }
+        // V13-BF: the run's total. Printed only when the backfill ran, so the baseline arm's log is
+        // exactly what it was.
+        if (backfill_enabled()) {
+            std::fprintf(stderr,
+                         "[tier-backfill] done seats=%llu drops=%llu bytes=%.1fMB "
+                         "evictions=%llu first=%llu min_reads=%u\n",
+                         static_cast<unsigned long long>(stats_.backfills),
+                         static_cast<unsigned long long>(stats_.backfill_drops),
+                         static_cast<double>(stats_.backfill_bytes) / (1024.0 * 1024.0),
+                         static_cast<unsigned long long>(stats_.evictions),
+                         static_cast<unsigned long long>(stats_.backfill_first_reads),
+                         backfill_min_reads());
+            std::fflush(stderr);
+        }
     }
 
     void ensure(ExpertBankId bank, std::span<const std::int32_t> experts,
@@ -891,6 +924,10 @@ public:
         // it is the one number a per-layer fill price can be measured from. Timed from BEFORE the
         // lock, because waiting for it is part of the layer's wall too; two clocks per layer, no
         // other cost (core/expert_stage_stats.h says where the counter goes and who reads it).
+        // V13-BF: one fill in flight at a time, and none while the read side is backfilling. The
+        // parallel fill's middle phase writes slot bytes with NO lock held (see fill_parallel), so
+        // its window has to be exclusive against the only other writer of slot bytes.
+        std::lock_guard<std::mutex> window(backfill_window_mutex_);
         const auto stage_begin = std::chrono::steady_clock::now();
         if (fill_threads_ > 1 && experts.size() >= kParallelFillFloor) {
             fill_parallel(bank, experts, resident_mask);
@@ -909,6 +946,7 @@ public:
     // exists), so it is a guess by construction and a guess may lose. The producer runs it in queue
     // order - behind the current step's own jobs - so a step's bytes are never queued behind it.
     void fill_ahead(ExpertBankId bank, std::span<const std::int32_t> experts) {
+        std::lock_guard<std::mutex> window(backfill_window_mutex_); // V13-BF: see ensure()
         const auto stage_begin = std::chrono::steady_clock::now();
         if (fill_threads_ > 1 && experts.size() >= kParallelFillFloor) {
             fill_parallel(bank, experts, nullptr, /*speculative=*/true);
@@ -1057,6 +1095,7 @@ public:
                        const float* scores, bool static_fill = false) {
         // V10-85: the same read leg as ensure(), and the one the fused path calls (the split form
         // uses the plain fill). Timed here for the same reason.
+        std::lock_guard<std::mutex> window(backfill_window_mutex_); // V13-BF: see ensure()
         const auto stage_begin = std::chrono::steady_clock::now();
         {
             std::lock_guard<std::mutex> guard(mutex_);
@@ -1085,6 +1124,7 @@ public:
     // and reported as usefulness. Nothing else changes: a marked slot is an ordinary slot, and the
     // expert is served from it whether the mark was set or not.
     void fill_prefetch(ExpertBankId bank, std::span<const std::int32_t> experts) {
+        std::lock_guard<std::mutex> window(backfill_window_mutex_); // V13-BF: see ensure()
         std::lock_guard<std::mutex> guard(mutex_);
         fill_locked(bank, experts, nullptr, /*prefetch=*/true, nullptr);
     }
@@ -1710,6 +1750,12 @@ public:
             if (in_flight_count_ > peak_slot_in_flight_) { peak_slot_in_flight_ = in_flight_count_; }
         }
         in_flight_[slot] = 1;
+        // V13-BF: while the read side is backfilling, this is the tier's only use evidence - decode
+        // runs no fill at all, so without the stamp every seat's age is frozen at its load-time value
+        // and each backfill would evict the coldest-by-load-order seat, i.e. systematically the same
+        // experts the backfill just proved are hot. Stamping makes eviction follow use. Off in the
+        // baseline arm, so the A/B changes one thing.
+        if (backfill_enabled()) { slot_last_use_[slot] = ++epoch_; }
         return arena_ + slot_offset_[slot];
     }
 
@@ -1741,6 +1787,144 @@ public:
         std::lock_guard<std::mutex> guard(mutex_);
         std::fill(in_flight_.begin(), in_flight_.end(), std::uint8_t{0});
         in_flight_count_ = 0; // V13-01: the set empties with the marks
+    }
+
+    // V13-BF: whether the read side keeps what it read. Off by default: a tier that is not a cache
+    // keeps exactly the set it was given, and that is the arm the shipped numbers were measured on.
+    // NINFER_TIER_BACKFILL=0/1 overrides either way (a number, not a flag: the A/B needs both arms
+    // from the same binary).
+    static bool backfill_enabled() {
+        static const bool value = [] {
+            const char* setting = std::getenv("NINFER_TIER_BACKFILL");
+            if (setting == nullptr) { return false; } // the shipped default; see docs
+            return !(setting[0] == '0' || setting[0] == 'f' || setting[0] == 'F');
+        }();
+        return value;
+    }
+
+    // V13-BF: how many reads of one expert must pass before its bytes are kept.
+    //
+    // A first read is either a one-off miss (keeping it evicts a row the next step wants - measured as
+    // +8.7% re-reads on a single stream) or the start of a hot run (at c=8 the same expert comes back
+    // every window). Waiting for a second read separates the two: the single stream almost never
+    // reads the same missing expert twice, the batched stream almost always does. 0 or 1 keeps the
+    // first read, 2 (the default) waits for the re-read. Not a knob the numbers need: it is what makes
+    // the backfill lossless on one stream and profitable on eight.
+    static std::uint32_t backfill_min_reads() {
+        static const std::uint32_t value = [] {
+            const char* setting = std::getenv("NINFER_TIER_BACKFILL_MIN_READS");
+            if (setting == nullptr) { return 2u; }
+            const long parsed = std::strtol(setting, nullptr, 10);
+            if (parsed <= 0) { return 0u; }
+            return static_cast<std::uint32_t>(parsed);
+        }();
+        return value;
+    }
+
+    // V13-BF: the read side's write-back - the seat that turns a repeated artifact read into a hit.
+    //
+    // Why it is needed: the tier is sized to hold the whole complement after load, so it is FULL
+    // before the first token. A route whose expert missed at load time therefore misses forever, and
+    // the Device pool's re-seating drives the same expert back to the artifact every window
+    // (measured: 3.2 GB of SSD per 200-token repetition at c=8, all of it re-reads of the 23,978
+    // experts the tier does not hold). Nothing here makes the tier bigger; it makes the bytes the
+    // uploader already paid for stay put, so the SECOND read is a memcpy.
+    //
+    // Contract: `image` is the staging slab the copy engine is also reading, so the copy below is the
+    // whole operation - no pointer is kept and nothing is leased. Runs on the preparer thread, with
+    // the layer thread blocked on the block this read completes (plus the window lock, which keeps
+    // the parallel fill's unlocked middle phase out of the same bytes).
+    //
+    // Safety, in the order the code enforces it:
+    //   1. `backfill_window_mutex_` excludes every fill (ensure/fill_ahead/ensure_scored/fill_prefetch
+    //      take it first), so no phase-2 writer can be holding a slot this claim might reuse;
+    //   2. `mutex_` excludes every reader and every slot-table mutation for the whole
+    //      claim -> commit -> memcpy -> publish sequence;
+    //   3. the mapping (`slot_of`, the two offsets, the parents) is written LAST, so no reader can
+    //      see a slot before its bytes are there - and readers only exist under `mutex_` anyway;
+    //   4. claim() already refuses to evict a slot in flight / Device-held / step-protected /
+    //      fill-protected, and it clears the victim's old mapping, so a seat taken here cannot be one
+    //      a copy is reading;
+    //   5. a claim that cannot place the expert (every seat protected) is a DROP, never a throw: the
+    //      read this call follows has already succeeded, and a backfill must not fail a step.
+    bool backfill_image(std::uint32_t bank, std::uint32_t expert, const std::byte* image,
+                        std::uint64_t bytes) override {
+        if (!backfill_enabled()) { return false; }
+        if (image == nullptr || bytes == 0) { return false; }
+        // Bounds and the re-read gate run without either lock: no fill adds banks or experts after
+        // load, and the counter is per expert, so the two are safe to read here and keep the common
+        // "first read of a one-off miss" case out of the window mutex entirely.
+        if (bank >= state_.size() || bank >= files_.size()) { return false; }
+        if (expert >= state_[bank].slot_of.size() || expert >= files_[bank].experts.size()) {
+            return false;
+        }
+        if (backfill_min_reads() > 1) {
+            if (bank >= expert_base_.size() || expert_reads_ == nullptr) { return false; }
+            auto& count = expert_reads_[expert_base_[bank] + expert];
+            const unsigned seen = count.load(std::memory_order_relaxed);
+            if (seen + 1 < backfill_min_reads()) {
+                count.store(static_cast<std::uint8_t>(seen + 1), std::memory_order_relaxed);
+                ++stats_.backfill_first_reads;
+                return false; // first read: not evidence of a hot expert yet
+            }
+            if (seen < 255) {
+                count.store(static_cast<std::uint8_t>(seen + 1), std::memory_order_relaxed);
+            }
+        }
+        std::lock_guard<std::mutex> window(backfill_window_mutex_);
+        std::lock_guard<std::mutex> guard(mutex_);
+        auto& s = state_[bank];
+        if (s.slot_of[expert] != kNone) { return true; } // already resident: nothing to place
+        // A bank addressed in place has no arena copy to write (the same rule arena_image() holds).
+        if (!managed_even_in_place() && bank < direct_.size() && direct_[bank]) { return false; }
+        // The ring owns a closed set once it is loaded (see fill_locked): a seat taken here would evict
+        // a complement row the ring is about to read.
+        if (ring_tier_closed_) { return false; }
+        if (arena_ == nullptr || slot_stride_.empty()) { return false; }
+        if (class_of_.size() <= bank || dynamic_slots_[class_of_[bank]] == 0) { return false; }
+        std::uint32_t slot = kNone;
+        try {
+            slot = claim(bank, expert, /*prefetch=*/false, nullptr, /*static_fill=*/false);
+        } catch (const std::exception&) {
+            ++stats_.backfill_drops; // every candidate seat is in use: not kept, not an error
+            return false;
+        }
+        if (slot == kNone) {
+            ++stats_.backfill_drops;
+            return false;
+        }
+        try {
+            commit(slot);
+        } catch (const std::exception&) {
+            ++stats_.backfill_drops;
+            return false;
+        }
+        const auto stride = slot_stride_[slot];
+        const auto copy   = std::min<std::uint64_t>(bytes, stride);
+        std::memcpy(arena_ + slot_offset_[slot], image, static_cast<std::size_t>(copy));
+        slot_last_use_[slot] = ++epoch_;
+        prefetched_[slot]    = 0; // a routed seat, not a read-ahead mark
+        s.slot_of[expert]       = slot;
+        s.gate_up_offsets[expert] = slot_offset_[slot] + banks_[bank].entry.codes.offset;
+        s.down_offsets[expert]    = slot_offset_[slot] + banks_[bank].entry.down_codes.offset;
+        s.gate_up_parent.data     = arena_;
+        s.down_parent.data        = arena_;
+        ++stats_.backfills;
+        stats_.backfill_bytes += copy;
+        // Evidence for the A/B: one line per 512 seats (a run takes thousands, so this is ~a dozen
+        // lines) and one at teardown. Counters, not decisions.
+        static const bool trace = std::getenv("NINFER_TIER_BACKFILL_TRACE") != nullptr;
+        if (trace || (stats_.backfills % 512) == 0) {
+            std::fprintf(stderr,
+                         "[tier-backfill] seats=%llu drops=%llu bytes=%.1fMB evictions=%llu first=%llu\n",
+                         static_cast<unsigned long long>(stats_.backfills),
+                         static_cast<unsigned long long>(stats_.backfill_drops),
+                         static_cast<double>(stats_.backfill_bytes) / (1024.0 * 1024.0),
+                         static_cast<unsigned long long>(stats_.evictions),
+                         static_cast<unsigned long long>(stats_.backfill_first_reads));
+            std::fflush(stderr);
+        }
+        return true;
     }
     // port (sm_89), ledger 98: the upper bound, not the layout. A slot owns `slot_stride(slot)`
     // bytes; this is the widest of them, kept because callers use it as "one slot at most".
@@ -2129,6 +2313,14 @@ public:
         // mean the set is not the set, and a drop would mean the backfill could not place a member.
         std::uint64_t static_drops      = 0;
         std::uint64_t prefetch_drops    = 0;
+        // V13-BF: what the read side's write-back did. `backfills` is seats the uploader's artifact
+        // read gave back to the tier, `backfill_bytes` the bytes that stopped being a re-read,
+        // `backfill_drops` the reads the tier had no evictable seat for. Counters, not decisions.
+        std::uint64_t backfills      = 0;
+        std::uint64_t backfill_bytes = 0;
+        std::uint64_t backfill_drops = 0;
+        // V13-BF: reads the re-read gate turned away on purpose (a first read is not evidence).
+        std::uint64_t backfill_first_reads = 0;
     };
     [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
 
@@ -2946,7 +3138,8 @@ private:
         return value;
     }
     std::vector<std::uint32_t> slot_bank_, slot_expert_;
-    std::vector<std::uint64_t> slot_last_use_;
+    // mutable: arena_image() is const (it is the uploader's view) but V13-BF stamps use there.
+    mutable std::vector<std::uint64_t> slot_last_use_;
     // mutable: arena_image() is const (it is the uploader's view) but handing out a pointer is what
     // marks the slot in flight.
     mutable std::vector<std::uint8_t> in_flight_;
@@ -2972,7 +3165,18 @@ private:
     // Serialises ensure() with the uploader's arena_image()/uploads_settled(): the first mutates slot
     // tables, the others read them, and D1 runs the fill on its own thread.
     mutable std::mutex mutex_;
-    std::uint64_t epoch_ = 0;
+    // V13-BF: the exclusive window of a whole fill (claim -> read -> publish), so the read side's
+    // backfill never lands between a parallel fill's unlocked claim and its locked publish. Order is
+    // always window -> mutex_; no fill entry point holds mutex_ before taking this.
+    std::mutex backfill_window_mutex_;
+    // V13-BF: flat expert index base per bank plus the per-expert saturating read counter the re-read
+    // gate uses. Both sized once with the slot tables; the counter is atomic because the preparer's
+    // read lanes call the gate concurrently. No lock is taken to read them.
+    std::vector<std::uint32_t> expert_base_;
+    std::unique_ptr<std::atomic<std::uint8_t>[]> expert_reads_;
+    std::uint32_t expert_reads_count_ = 0;
+    // mutable: stamped by arena_image() when the backfill is on (V13-BF).
+    mutable std::uint64_t epoch_ = 0;
     Stats stats_{};
     // V13-01: the fill side's occupancy window (see slot_budget()). Written only under mutex_.
     // Both are mutable because arena_image() is the uploader's const view but is where the in-flight

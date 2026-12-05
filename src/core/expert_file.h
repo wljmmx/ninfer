@@ -173,6 +173,20 @@ public:
     // coldest-first eviction can free the slot under the copy - which reads another expert's weights
     // with no error anywhere. A tier that never runs copies simply does not override it.
     virtual void uploads_settled() {}
+    // V13-BF: the read side's write-back. `image`/`bytes` are an expert the uploader had to read off
+    // the artifact this turn; the tier may keep a copy so the next route to that expert is a hit. The
+    // uploader owns the bytes only until this call returns (they are a staging slab the copy engine is
+    // also reading), so the implementation must copy them synchronously - no lease, no deferral.
+    // False means "not kept" (switch off, tier closed, every candidate seat protected, no arena); a
+    // tier that cannot place it must not fail the read that already succeeded.
+    virtual bool backfill_image(std::uint32_t bank, std::uint32_t expert, const std::byte* image,
+                                std::uint64_t bytes) {
+        (void)bank;
+        (void)expert;
+        (void)image;
+        (void)bytes;
+        return false;
+    }
 };
 
 } // namespace ninfer

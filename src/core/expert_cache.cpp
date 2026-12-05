@@ -656,6 +656,10 @@ std::vector<std::uint64_t> bank_generation;
         const ExpertFileEntry* entry = nullptr;
         std::byte* destination       = nullptr;
         std::size_t bytes             = 0;
+        // V13-BF: which (bank, expert) these bytes are, so the read side can offer them back to the
+        // RAM tier. The key the pick already has; carried because the preparer only sees entries.
+        std::uint32_t bank   = 0;
+        std::uint32_t expert = 0;
     };
     struct StageTurn {
         std::size_t turn     = 0;
@@ -3615,7 +3619,8 @@ std::vector<std::uint64_t> bank_generation;
                     throw std::runtime_error("expert file image exceeds the staging buffer");
                 }
                 auto* host_base = static_cast<std::byte*>(staging->data()) + staging_slot;
-                reads->push_back({file, host_base, static_cast<std::size_t>(file->image_bytes)});
+                reads->push_back({file, host_base, static_cast<std::size_t>(file->image_bytes),
+                                  key.bank, key.expert});
                 // One read, one block: the preparer completes it when that entry's bytes land.
                 if (read_blocks != nullptr) {
                     read_blocks->push_back(std::make_shared<StageBlock>());
@@ -3912,6 +3917,20 @@ std::vector<std::uint64_t> bank_generation;
     // tier fill: `fill_threads_` lanes, each with `fill_depth_` overlapped reads of its own. The
     // reader that cannot drive its own I/O answers 0 and the buffered read below keeps the bytes
     // correct; it is a slower lane, not a different destination.
+    // V13-BF: the read side's write-back. The bytes the preparer just landed are offered back to the
+    // RAM tier, so the next route to that expert is a hit instead of the same artifact read again.
+    // Called AFTER the block is completed, so the layer thread is not held for the copy: the slab
+    // region this turn wrote stays valid until the turn returns (the ring's depth bound is what makes
+    // the pick wait for its region's event, and this call is inside the turn), and the preparer walks
+    // turns on one thread, so no later turn can be writing here yet.
+    void stage_backfill(const StageRead& read) {
+        if (arena_source == nullptr) { return; }
+        // The tier's own switch: a source that does not keep bytes answers false at once, so the
+        // shipped arm pays one virtual call per read and nothing else.
+        const_cast<ExpertArenaSource*>(arena_source)
+            ->backfill_image(read.bank, read.expert, read.destination,
+                             static_cast<std::uint64_t>(read.bytes));
+    }
     void stage_reads(StageTurn& turn) {
         if (file_reader == nullptr) {
             throw std::runtime_error("staging preparer: no artifact reader for an SSD read");
@@ -3952,6 +3971,7 @@ std::vector<std::uint64_t> bank_generation;
             // The entries the queue filled are attested by its return; each has its own block.
             for (std::size_t i = 0; i < done; ++i) {
                 blocks[at + i]->complete();
+                stage_backfill(reads[at + i]); // V13-BF: keep what was just paid for
                 moved += reads[at + i].bytes;
             }
             for (std::size_t i = done; i < entries.size(); ++i) {
@@ -3963,6 +3983,7 @@ std::vector<std::uint64_t> bank_generation;
                     return;
                 }
                 blocks[at + i]->complete();
+                stage_backfill(reads[at + i]); // V13-BF
                 moved += reads[at + i].bytes;
             }
             filled_bytes.fetch_add(moved);
