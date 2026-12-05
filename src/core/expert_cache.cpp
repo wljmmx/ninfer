@@ -731,7 +731,7 @@ std::vector<std::uint64_t> bank_generation;
     //   hot    - while a decode token runs the window is nailed to the bank's static home run, so
     //            a hit stays a hit across steps; the shortfall eviction order is the old lowest id.
     //   lru    - `hot` plus least-recently-used shortfall eviction inside the home run.
-    // The knob is off by default, so the default path stays byte-for-byte ledger 111.
+    // `hot` is the default (P0.6b); `NINFER_EXPERT_RESIDENCY=window` restores ledger 111 exactly.
     enum ResidencyMode { kResidencyWindow = 0, kResidencyHot = 1, kResidencyLru = 2 };
     ResidencyMode residency        = kResidencyWindow;
     bool          decode_pinned    = false; // P0.6b: set by the model on a decode token
@@ -1798,14 +1798,19 @@ std::vector<std::uint64_t> bank_generation;
         const char* window_env = std::getenv("NINFER_EXPERT_LAYER_WINDOW");
         layer_window = window_env == nullptr || window_env[0] == '\0' || window_env[0] != '0';
     }
-    // V13 P0.6b: the decode residency knob. `window` (or unset) is ledger 111; `hot`/`lru` pin the
-    // windows to their home runs while a decode token runs. Only meaningful with the per-bank
-    // layout and the window armed, so an artifact that never enters this branch ignores it.
+    // V13 P0.6b: the decode residency knob. `hot` is the default because a decode token visits all
+    // 144 banks and the window's equal share is exactly the bank's home run, so pinning it costs
+    // nothing and stops the every-step `place_window` ping-pong: measured 24.8 -> 32.7 tok/s on the
+    // 200-token decode (uploads 254.2 -> 83.9 keys and 167.11 -> 51.24 MB per step, window moves
+    // 4,011 -> 0). `window` restores ledger 111 exactly, `lru` adds least-recently-used shortfall
+    // eviction. Only meaningful with the per-bank layout and the window armed, so an artifact that
+    // never enters this branch ignores it.
     {
         const char* mode = std::getenv("NINFER_EXPERT_RESIDENCY");
+        residency        = kResidencyHot;
         if (mode != nullptr) {
-            if (std::strcmp(mode, "hot") == 0) {
-                residency = kResidencyHot;
+            if (std::strcmp(mode, "window") == 0) {
+                residency = kResidencyWindow;
             } else if (std::strcmp(mode, "lru") == 0) {
                 residency = kResidencyLru;
             }
