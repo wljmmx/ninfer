@@ -400,6 +400,22 @@ struct ExpertCache::Impl {
     // into the slab the DMA leaves from.
     static constexpr unsigned kStageLanes     = 4;
     static constexpr unsigned kStageReadDepth = 32;
+    // Ledger 297: the lane count resolved once, so the parallel-read experiment is a switch instead
+    // of a rebuild. `kStageLanes` stays the measured default (item 113's 10.8-11.8 GB/s fill); c=8
+    // decode was re-measured because the SSD quarter's question there is LATENCY, not bandwidth - a
+    // layer waits for its whole turn before its GEMM. NINFER_STAGE_LANES=8 won the cold windows
+    // (77.6/79.2 -> 80.1/80.8/80.3 tok/s) but not the warmed ones (85.2 vs 84.5) and not the steady
+    // round (77.8 vs 77.7 ms), so the default stays 4 and the switch is kept for the next look.
+    static unsigned stage_lanes_setting() {
+        static const unsigned lanes = [] {
+            const char* text = std::getenv("NINFER_STAGE_LANES");
+            if (text == nullptr || *text == '\0') { return kStageLanes; }
+            const unsigned long asked = std::strtoul(text, nullptr, 10);
+            if (asked == 0) { return kStageLanes; }
+            return static_cast<unsigned>(asked > 16 ? 16 : asked);
+        }();
+        return lanes;
+    }
     // port (sm_89): one layer's uploads are independent copies - distinct slots, distinct sources,
     // one direction - so the batch API can submit them as one. A submission costs ~10 us on this
     // driver whatever its size, and a split layer makes up to a dozen of them; the batch form also
@@ -2178,7 +2194,7 @@ std::vector<std::uint64_t> bank_generation;
             std::fprintf(stderr,
                          "[upload] staging preparer on: %zu turn(s) deep, %u lane(s) x depth %u for "
                          "SSD reads (NINFER_UPLOAD_PREPARE=0 turns it off)\n",
-                         stage_depth, kStageLanes, kStageReadDepth);
+                         stage_depth, stage_lanes_setting(), kStageReadDepth);
             std::fflush(stderr);
         }
     }
@@ -3906,7 +3922,7 @@ std::vector<std::uint64_t> bank_generation;
             throw std::runtime_error("staging preparer: a read has no block");
         }
         const auto begin  = std::chrono::steady_clock::now();
-        const std::size_t lanes = std::min<std::size_t>(kStageLanes, reads.size());
+        const std::size_t lanes = std::min<std::size_t>(stage_lanes_setting(), reads.size());
         std::mutex failure_mutex;
         std::string failure;
         std::atomic<std::size_t> filled_bytes{0};
@@ -5888,25 +5904,34 @@ int ExpertCache::pick_upload_turn(cudaStream_t stream) {
         seg_merge = std::chrono::steady_clock::now();
         ninfer::core::expert_stage_stats().upload_bytes += turn_bytes;
         // Ledger 110 (item B): what this turn's bytes were made of. The invariant is "SSD -> RAM ->
-        // VRAM": with the weights resident, every upload must be a RAM read, so `ssd` is 0 and
-        // `ondemand` is 0. A non-zero value is printed whether or not the switch is on - a violated
-        // invariant is not something a run should have to ask about.
+        // VRAM".
         impl_->stat_ram_bytes += impl_->turn_ram_bytes;
         impl_->stat_ssd_bytes += impl_->turn_ssd_bytes;
         impl_->stat_ondemand += impl_->turn_ondemand;
+        // Ledger 297: an SSD-served turn is NOT a violation on this box - the host tier holds 49,747
+        // of 73,728 slots, so one tier miss a layer is the steady state, and printing every one of
+        // them put a stderr write (fprintf + fflush, ~0.1 ms on the redirected handle) inside the
+        // pick, i.e. between the layer's route read-back and its GEMM. The invariant is still
+        // reported: the first turns, one turn in 512, and every turn when the switch asks for it.
         if (std::getenv("NINFER_UPLOAD_SRC") != nullptr || impl_->turn_ssd_bytes != 0) {
-            std::fprintf(stderr,
-                         "[upload-src] turn ram=%.3fMB ssd=%.3fMB uploads=%llu ondemand=%llu | "
-                         "cum ram=%.3fMB ssd=%.3fMB ondemand=%llu staged=%llu\n",
-                         static_cast<double>(impl_->turn_ram_bytes) / (1024.0 * 1024.0),
-                         static_cast<double>(impl_->turn_ssd_bytes) / (1024.0 * 1024.0),
-                         static_cast<unsigned long long>(impl_->turn_uploads),
-                         static_cast<unsigned long long>(impl_->turn_ondemand),
-                         static_cast<double>(impl_->stat_ram_bytes) / (1024.0 * 1024.0),
-                         static_cast<double>(impl_->stat_ssd_bytes) / (1024.0 * 1024.0),
-                         static_cast<unsigned long long>(impl_->stat_ondemand),
-                         static_cast<unsigned long long>(impl_->stat_staged));
-            std::fflush(stderr);
+            static std::uint64_t src_reports = 0;
+            ++src_reports;
+            const bool verbose = std::getenv("NINFER_UPLOAD_SRC") != nullptr;
+            const bool report  = verbose || src_reports <= 4 || (src_reports % 512) == 0;
+            if (report) {
+                std::fprintf(stderr,
+                             "[upload-src] turn ram=%.3fMB ssd=%.3fMB uploads=%llu ondemand=%llu | "
+                             "cum ram=%.3fMB ssd=%.3fMB ondemand=%llu staged=%llu\n",
+                             static_cast<double>(impl_->turn_ram_bytes) / (1024.0 * 1024.0),
+                             static_cast<double>(impl_->turn_ssd_bytes) / (1024.0 * 1024.0),
+                             static_cast<unsigned long long>(impl_->turn_uploads),
+                             static_cast<unsigned long long>(impl_->turn_ondemand),
+                             static_cast<double>(impl_->stat_ram_bytes) / (1024.0 * 1024.0),
+                             static_cast<double>(impl_->stat_ssd_bytes) / (1024.0 * 1024.0),
+                             static_cast<unsigned long long>(impl_->stat_ondemand),
+                             static_cast<unsigned long long>(impl_->stat_staged));
+                std::fflush(stderr);
+            }
         }
     }
     const auto collect_begin = std::chrono::steady_clock::now();
