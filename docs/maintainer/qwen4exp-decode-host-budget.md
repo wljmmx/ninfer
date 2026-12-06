@@ -297,3 +297,24 @@ device has; the pool gives way`，宿主张量从 32,018 MiB（= payload，49,02
 
 ⇒ 16,000 用 7% prefill 换 3% decode（24-token 窗口内），**不是** P7 的杠杆；16,500 以上直接掉进
 thrash。结论：池子上限 15,000（gate env 已如此），宿主张量必须 ≥ payload，这两条都是硬约束。
+## 十一、P7.1：4K 空档的最大项确认是每层 20 ms 的上传 front
+
+`NINFER_SPLIT_TIMING=1` 每 40 次调用打一次平均。4K（4,052 token）第一次统计：
+
+```
+[split] upload per-layer prepare=0.036ms wait=7.041ms rebase=0.000ms front=19.913ms
+        keys=408 uploaded=408 bytes=254435328 src_ram=11775.2MB src_ssd=0.0MB ondemand=0 ahead=3
+```
+
+- **front = 19.9 ms/层 × 41 层 ≈ 0.82 s**，占 1.45 s 空档的 57%，是三项嫌疑里最大的一个；
+- 同时 `wait` 只有 7.0 ms（槽位等待），`prepare` 0.036 ms（可忽略）⇒ 慢在"拷贝落地"，不在排队；
+- 254,435,328 B / 19.9 ms = **12.8 GB/s**，只有 H2D 探针 22.9 GB/s 的 56%；
+- 第一轮统计之后各桶 `front=0.000`、`bytes` 掉到几 MB，但 `src_ssd` 从 0 爬到 **855 MB**、
+  `ondemand` 从 0 爬到 **1,607** ⇒ 队列尾部是冷专家按需喂，不是批量上传。
+
+`NINFER_UPLOAD_AHEAD=8/16` 都不改变 `ahead=3`，front 仍是 19.3/18.2 ms ⇒ 这个旋钮不控这条路径，
+上限在别处（`fill_ahead_outstanding()` 的封顶）。
+
+**目标算清楚**：整个 4K 需要搬 41 × 254 MB ≈ 10.4 GB，按探针 22.9 GB/s 是 **454 ms**；内核 1.0 s。
+两者完全重叠 ⇒ 1.45 s ≈ **2.8k tok/s**，正好是 3,000 的门口。现在的 2.5 s 就是"没重叠"：
+0.82 s 的 front 串在内核之间。P7.2 要做的不是提速，而是**把这 0.45 s 藏到 1.0 s 后面**。
