@@ -27,6 +27,17 @@
 | P0.7 | 受阻 | 构建可信度：依赖文件缺失本身未修（`build-win` 仍是头文件盲区），只把「改头文件后必须重编对应 obj」写成规则。修法已定：给 CUDA/CXX 打开 `-MD` / `CMAKE_DEPENDS_USE_COMPILER` 并重建 build 目录 | `docs/maintainer/qwen4exp-p0-baseline.md` §4.3；探测命令 `ninja -C build-win -t deps` 对任一 obj 报 `No deps` | 未修 |
 | P0.8 | 推后 | 宿主张量小于 payload 时 4K prefill **静默算错**（不是变慢）：21/23 GiB 下 id 分叉、30 GiB 下前 18 token 对第 19 位起错、payload 32,018 MiB 与缺省才逐位正确；判据是 `[preheat] ... refused` 必须为 0。按 m01309 裁决不动它，留给 P3 调度重构 | `docs/maintainer/qwen4exp-p0-baseline.md` §5.1 的 arena 表；日志 `.temp/p0/k4k_2*_1.err.log` 系列 | `d9cc39482`（只登记，不修） |
 
+## P1 内核 A/B
+
+测量口径见 [`qwen4exp-decode-kernel-ab.md`](qwen4exp-decode-kernel-ab.md)：nsys 差分法，
+`dec40 − dec8` 得短上下文每 token 预算，`dec4k − pre4k` 得 4K 上下文每 token 预算。
+结论先行：每 token 内核合计 **9.87 ms**（1,115 次发射），墙钟 47.9 ms ⇒ GPU 空闲 75–77%，
+所以 P1 只处理「明显慢于 Strata 且能被 P4 吃进图里」的族。
+
+| 编号 | 状态 | 结论 | 证据 | 提交 |
+|---|---|---|---|---|
+| P1.1 | 完成 | decode 注意力**保留，不移植**：NInfer `qsa` 实测 0.14 ms/token（短上下文）、0.10 ms/token（4K），全家合计仅占内核 1.4%；Strata 文件头自述其旧版 0.3–0.5 ms/**层**（4K），新版的 split-K(chunk 64/256 线程) + 页表直读 + 多头共享 chunk 三条设计 NInfer 已全部具备，且额外覆盖 rk 全系与 V 切片。移植只会丢掉格式覆盖 | `dec40−dec8`：`qsa_attention` 4.4 ms/32 token；`dec4k−pre4k`：(138.2−137.4)/8；`dec4k` 里 `qsa_attention` 204 次调用含 24 次 prefill；4K prefill 单次 `sparse_gqa_mma_kernel` 5.72 ms（137.32 ms/24）转 P1.4；对照源码 `H:\TeleAgentWorks\.temp\strata-official\engine\src\kernels\cuda\qsa_decode_attn.cu` 与 `include/strata/kernels/qsa_decode_attn.hpp` 头注释；本仓 `src/ops/softmax_attention/qsa/sparse_gqa_launch.cu` | 见下条提交 |
+
 ## 门禁冻结值（P0 结束时）
 
 | 模型 | 口径 | 冻结值 |
