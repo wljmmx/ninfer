@@ -179,3 +179,16 @@ Two shapes of split-K were measured against the shipped `gemv_v0` at every launc
 Conclusion: the small-n shapes are bound by how many kernels the token needs, not by how each
 kernel is shaped. Cutting that count is the launch/graph line, not a GEMV rewrite - which is also
 what the 1,060-1,272 launches per token and the ~5 ms of inter-layer host gap already say.
+
+### The missing 2 ms is not launch gap
+
+From the profile (`H:\dshworkfiles\prof\p4200.sqlite`, 259,250 kernels): the gap between
+consecutive `ggml_linear_kernel` launches has a median of **1.76 us** over the whole run
+(69,560 samples). At 204 launches per token that is about **0.36 ms**, so inter-kernel gaps
+cannot explain the difference between the 3.18 ms shape model and the measured 5.17 ms.
+
+What is left is in-situ contention: during decode the upload stream keeps issuing DMA and the
+other in-flight kernels share DRAM. The burn experiment puts that contention at 15-30% for an
+SM-only antagonist, which brackets the deficit (5.17 / 3.18 = 1.63, i.e. +63% including ramp).
+That makes the copy traffic, not the launch count, the next thing to measure - which is the same
+place the "five of 27.7 ms are host, 12.8 ms are GPU, and the two overlap" observation points.
