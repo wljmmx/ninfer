@@ -123,7 +123,7 @@ void project(const Tensor& x, const LinearParameters& parameters, Tensor& out,
 // included - which is the reference arm of both the byte gate and the long-context A/B. Read once,
 // because the startup plan follows the same switch.
 bool qsa_dense_arm() {
-    static const bool dense = std::getenv("NINFER_QSA_FORCE_FULL") != nullptr;
+    static const bool dense = probe_env("NINFER_QSA_FORCE_FULL") != nullptr;
     return dense;
 }
 
@@ -269,7 +269,7 @@ constexpr std::int32_t kPleDeferMinColumns = 512;
 // - so a single 86 s segment is visible as one huge `us` rather than averaged into a per-layer
 // mean. The layer loop is single-threaded, so the state is a plain static.
 void gap_stamp(const char* name, std::size_t layer) {
-    static const bool on = std::getenv("NINFER_GAP_SPLIT") != nullptr;
+    static const bool on = probe_env("NINFER_GAP_SPLIT") != nullptr;
     if (!on) { return; }
     struct State {
         std::chrono::steady_clock::time_point origin{};
@@ -305,7 +305,7 @@ void gap_stamp(const char* name, std::size_t layer) {
 class PartitionProbe {
 public:
     static bool on() {
-        static const bool enabled = std::getenv("NINFER_PARTITION") != nullptr;
+        static const bool enabled = probe_env("NINFER_PARTITION") != nullptr;
         return enabled;
     }
     static void block_begin() {
@@ -431,7 +431,7 @@ public:
     };
 
     explicit ChunkProbe(cudaStream_t stream) : stream_(stream) {
-        if (std::getenv("NINFER_PREFILL_PHASES") == nullptr) { return; }
+        if (probe_env("NINFER_PREFILL_PHASES") == nullptr) { return; }
         cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(stream, &status) == cudaSuccess &&
             status != cudaStreamCaptureStatusNone) {
@@ -505,7 +505,7 @@ struct FeatureCopyTiming {
     bool active             = false;
 
     static bool enabled() {
-        static const bool on = std::getenv("NINFER_DFLASH_TIMING") != nullptr;
+        static const bool on = probe_env("NINFER_DFLASH_TIMING") != nullptr;
         return on;
     }
 
@@ -1474,7 +1474,7 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, std::span<const std::
     // lookup, the PLE window open, the layers, the PLE close, the final mixer and norm, and the
     // 248 k-row output projection. All six are host submit times, which is the quantity this path is
     // bound by (host_submit equals gpu_span), and the PLE open is the one that blocks.
-    static const bool token_timing = std::getenv("NINFER_STAGE_TIMING") != nullptr;
+    static const bool token_timing = probe_env("NINFER_STAGE_TIMING") != nullptr;
     const auto token_begin          = std::chrono::steady_clock::now();
     auto token_embed  = token_begin;
     auto token_ple    = token_begin;
@@ -1540,7 +1540,7 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, std::span<const std::
             // the first `apply` (or `end`) still waits for what is left, so a window is never
             // read early. NINFER_PLE_DEFER=0 restores the synchronous open for A/B.
             static const bool ple_defer = [] {
-                const char* value = std::getenv("NINFER_PLE_DEFER");
+                const char* value = probe_env("NINFER_PLE_DEFER");
                 return value == nullptr || value[0] != '0';
             }();
             ple_->stage().begin(window, ctx_.execution_view(), ple_defer);
@@ -1594,7 +1594,7 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, std::span<const std::
         // recurrent state still run at the real width until the batch container owns scratch KV and
         // state rows (S1). Off by default, and real rows are copied, so values are unchanged.
         static const bool pad_class = [] {
-            const char* value = std::getenv("NINFER_PAD_CLASS");
+            const char* value = probe_env("NINFER_PAD_CLASS");
             return value != nullptr && *value != '\0' && std::strtol(value, nullptr, 10) != 0;
         }();
         const std::int32_t width = pad_class ? decode_class_for(batch) : batch;
@@ -1815,7 +1815,7 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
             // Only the positions the row's block actually holds are copied; a wider rectangle
             // leaves the remaining columns all-ones rather than reading past the row's region.
             const std::int32_t positions = std::min(width, mask_positions);
-            if (std::getenv("NINFER_VERIFY_MASK_PROBE") != nullptr) {
+            if (probe_env("NINFER_VERIFY_MASK_PROBE") != nullptr) {
                 static int told = 0;
                 if (told < 40) {
                     ++told;
@@ -1861,7 +1861,7 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
         // This probe prints the whole row so the answer is data, not another guess: a real token in
         // the last column points at an index/stride mismatch on the read side, a 0 points at the
         // write side (column not computed, or its logits left zero).
-        if (std::getenv("NINFER_TARGET_TOKENS_PROBE") != nullptr) {
+        if (probe_env("NINFER_TARGET_TOKENS_PROBE") != nullptr) {
             static int printed = 0;
             if (printed < 400) {
                 ++printed;
@@ -2249,7 +2249,7 @@ void TextContext::mtp_propose_topk_strided(const Tensor& hidden, Tensor& logits,
                                      static_cast<std::uint64_t>(batch));
 
     if (mask.words != nullptr) {
-        if (std::getenv("NINFER_MTP_DEBUG") != nullptr) {
+        if (probe_env("NINFER_MTP_DEBUG") != nullptr) {
             static bool reported = false;
             if (!reported) {
                 reported = true;
@@ -2288,9 +2288,9 @@ namespace {
 // list, -1 for all, default "0"). A plane is [rows, cols] at the engine's own column pitch, which
 // is token-major: the feature axis is the contiguous one.
 bool gdn_dump_wants(std::int32_t layer) {
-    const char* dir = std::getenv("NINFER_GDN_DUMP");
+    const char* dir = probe_env("NINFER_GDN_DUMP");
     if (dir == nullptr || *dir == '\0') { return false; }
-    const char* list = std::getenv("NINFER_GDN_DUMP_LAYERS");
+    const char* list = probe_env("NINFER_GDN_DUMP_LAYERS");
     if (list == nullptr || *list == '\0') { return layer == 0; }
     const char* cursor = list;
     while (*cursor != '\0') {
@@ -2305,7 +2305,7 @@ bool gdn_dump_wants(std::int32_t layer) {
 
 void gdn_dump_plane(const char* tag, const Tensor& value, std::int32_t rows, std::int32_t cols,
                     std::int32_t layer, cudaStream_t stream) {
-    const char* dir = std::getenv("NINFER_GDN_DUMP");
+    const char* dir = probe_env("NINFER_GDN_DUMP");
     if (dir == nullptr || *dir == '\0' || value.data == nullptr || rows <= 0 || cols <= 0) { return; }
     if (value.ne[0] != rows) { return; }
     const std::size_t item = value.dtype == DType::FP32 ? 4U : 2U;
@@ -2338,9 +2338,9 @@ void gdn_dump_plane(const char* tag, const Tensor& value, std::int32_t rows, std
 // the engine's own column pitch, so a recomputation can name the step that first diverges.
 void residual_dump(const char* stage, const Tensor& value, std::int32_t rows, std::int32_t cols,
                    int layer, cudaStream_t stream) {
-    const char* dir = std::getenv("NINFER_RESIDUAL_DUMP");
+    const char* dir = probe_env("NINFER_RESIDUAL_DUMP");
     if (dir == nullptr || *dir == '\0' || value.data == nullptr || rows <= 0 || cols <= 0) { return; }
-    if (const char* list = std::getenv("NINFER_RESIDUAL_DUMP_LAYERS")) {
+    if (const char* list = probe_env("NINFER_RESIDUAL_DUMP_LAYERS")) {
         bool wanted = false;
         for (const char* cursor = list; *cursor != '\0';) {
             char* end        = nullptr;
@@ -2383,7 +2383,7 @@ void residual_dump(const char* stage, const Tensor& value, std::int32_t rows, st
 // gated call (`sequence != 0`); a path with no record leaves this silent rather than printing a
 // geometry nobody used.
 void kv_plan_report(int layer) {
-    if (std::getenv("NINFER_SPLIT_TIMING") == nullptr) { return; }
+    if (probe_env("NINFER_SPLIT_TIMING") == nullptr) { return; }
     static bool printed = false;
     if (printed) { return; }
     const auto& plan = ops::detail::int8_kv_plan_last();
@@ -2658,7 +2658,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
         Tensor z_flat = z.view({dimension(config_.gdn->value_width()), T});
         // Diagnosis: a finite sentinel in the projection's destinations shows whether a token column
         // the probe reports as NaN was computed or simply never written.
-        if (std::getenv("NINFER_NAN_PROBE_FILL") != nullptr) {
+        if (probe_env("NINFER_NAN_PROBE_FILL") != nullptr) {
             CUDA_CHECK(cudaMemsetAsync(qkv.data, 0x80, qkv.bytes(), s));
         }
         gdn_projection(h, p, qkv, z_flat, work_, s);
@@ -2797,7 +2797,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     }
     // Ledger 213: the probe's base vs the tensor the kernel wrote into. If they differ, the
     // "first=0 all bad" reading is an artifact of the probe seeing a different buffer.
-    if (std::getenv("NINFER_PTR_CHECK") != nullptr) {
+    if (probe_env("NINFER_PTR_CHECK") != nullptr) {
         const auto v = o.view({dimension(config_.gdn->value_width()), T});
         std::fprintf(stderr, "[ptr] gidx=%d o.data=%p view.data=%p o.nb0=%lld view.nb0=%lld T=%d\n",
                      gidx, o.data, v.data, static_cast<long long>(o.nb[0]),
@@ -2853,7 +2853,7 @@ void TextContext::mlp_tail(const BlockParameters& weights, Tensor& x, Phase phas
         if (const auto* moe_next = std::get_if<RoutedMoeParameters>(&ffn_next)) {
             predict_next = moe_next;
         }
-        if (layer == 0 && std::getenv("NINFER_EXPERT_TIMING") != nullptr) {
+        if (layer == 0 && probe_env("NINFER_EXPERT_TIMING") != nullptr) {
             std::fprintf(stderr, "[pred] probe layer=0 this.variant=%zu next.variant=%zu stream=%d\n",
                          weights.ffn.index(), ffn_next.index(),
                          predict_next != nullptr && predict_next->stream != nullptr ? 1 : 0);
@@ -2870,7 +2870,7 @@ void TextContext::mlp_tail(const BlockParameters& weights, Tensor& x, Phase phas
     // and reading it one layer early is what lets the next layer's upload run under its attention
     // and router instead of in front of its GEMM.
     static const bool prefill_plan = [] {
-        const char* v = std::getenv("NINFER_PREFILL_PLAN");
+        const char* v = probe_env("NINFER_PREFILL_PLAN");
         return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
     }();
     if (phase == Phase::Prefill && !prefill_plan) { predict_next = nullptr; }
@@ -2899,7 +2899,7 @@ template <class Tap>
 void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
     const bool prefill = ph == Phase::Prefill;
     const auto nan_probe = [&](const char* tag, const Tensor& value, std::size_t layer) {
-        if (std::getenv("NINFER_NAN_PROBE") == nullptr || value.data == nullptr) { return; }
+        if (probe_env("NINFER_NAN_PROBE") == nullptr || value.data == nullptr) { return; }
         const auto rows = value.ne[0], cols = value.ne[1];
         std::vector<std::uint16_t> host(static_cast<std::size_t>(rows) * cols);
         core::copy_bytes(host.data(), value.data, host.size() * sizeof(std::uint16_t),
@@ -2968,7 +2968,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                     full ? nvtx::Category::Attention : nvtx::Category::Gdn, layer);
                 auto scope = work_.scope();
                 const bool trace_stage =
-                    std::getenv("NINFER_ALLOC_DEBUG") != nullptr && layer == 0;
+                    probe_env("NINFER_ALLOC_DEBUG") != nullptr && layer == 0;
                 if (trace_stage) {
                     std::fprintf(stderr, "[stage] layer %zu mixer start: used %zu\n", layer,
                                  work_.used());
@@ -3066,7 +3066,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                                   static_cast<int>(layer), ctx_.stream);
                     residual_dump("post-mixer-normed", hc_.normalized, 10240, tokens,
                                   static_cast<int>(layer), ctx_.stream);
-                    if (std::getenv("NINFER_RESIDUAL_DUMP_ONLY") != nullptr && layer > 2) {
+                    if (probe_env("NINFER_RESIDUAL_DUMP_ONLY") != nullptr && layer > 2) {
                         std::fprintf(stderr, "[res-dump] stopping after layer %zu\n", layer);
                         std::fflush(stderr);
                         std::exit(0);
@@ -3084,7 +3084,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                                  work_.used());
                     std::fflush(stderr);
                 }
-                if (std::getenv("NINFER_ALLOC_DEBUG") != nullptr &&
+                if (probe_env("NINFER_ALLOC_DEBUG") != nullptr &&
                     work_.used() * 10 >= work_.capacity() * 9) {
                     std::fprintf(stderr, "[stage] layer %zu %s mixer: used %zu of %zu\n", layer,
                                  full ? "full" : "gdn", work_.used(), work_.capacity());
@@ -3103,7 +3103,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                                         nvtx::Category::PostMixer, layer);
                 auto scope = work_.scope();
                 const bool trace_stage =
-                    std::getenv("NINFER_ALLOC_DEBUG") != nullptr && layer == 0;
+                    probe_env("NINFER_ALLOC_DEBUG") != nullptr && layer == 0;
                 if (trace_stage) {
                     std::fprintf(stderr, "[stage] layer %zu post-mixer start: used %zu\n", layer,
                                  work_.used());
@@ -3132,7 +3132,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                                  work_.used());
                     std::fflush(stderr);
                 }
-                if (std::getenv("NINFER_ALLOC_DEBUG") != nullptr &&
+                if (probe_env("NINFER_ALLOC_DEBUG") != nullptr &&
                     work_.used() * 10 >= work_.capacity() * 9) {
                     std::fprintf(stderr, "[stage] layer %zu post-mixer: used %zu of %zu\n", layer,
                                  work_.used(), work_.capacity());
@@ -3169,7 +3169,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
             // The arena state at the failure is the only thing that says whether the plan sized the
             // workspace for this width or whether the request outgrew it. Printed before the rethrow
             // so the numbers survive the single-line error the caller reports.
-            if (std::getenv("NINFER_ALLOC_DEBUG") != nullptr) {
+            if (probe_env("NINFER_ALLOC_DEBUG") != nullptr) {
                 std::fprintf(stderr,
                              "[alloc] layer %zu %s failed at columns=%d: arena peak %zu of %zu\n",
                              layer, prefill ? "prefill" : "verify", x.ne[1], work_.peak_used(),
@@ -3184,7 +3184,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
         PartitionProbe::layer_end();
         // See the note at the top of the loop: one wall per layer, and the columns it ran at, so a
         // prefill chunk and a decode step can be told apart without guessing from the average.
-        if (std::getenv("NINFER_STAGE_TIMING") != nullptr) {
+        if (probe_env("NINFER_STAGE_TIMING") != nullptr) {
             static double sum_ms = 0.0, sum_mixer = 0.0, sum_ffn = 0.0;
             static double sum_ple = 0.0, sum_attn = 0.0, sum_post = 0.0;
             static std::uint64_t ran = 0;
@@ -3276,7 +3276,7 @@ public:
             enabled_ = false;
             work();
         }
-        if (std::getenv("NINFER_PREFILL_GRAPH_DEBUG") != nullptr) {
+        if (probe_env("NINFER_PREFILL_GRAPH_DEBUG") != nullptr) {
             std::fprintf(stderr, "[pfgraph] captures=%llu replays=%llu\n",
                          static_cast<unsigned long long>(captures_),
                          static_cast<unsigned long long>(replays_));
@@ -3292,7 +3292,7 @@ private:
     // Printed on hits too: a counter that only prints on a miss reads as "replays=0" while the
     // graph is being replayed every chunk, which is exactly the wrong conclusion to draw from it.
     void report() const {
-        if (std::getenv("NINFER_PREFILL_GRAPH_DEBUG") == nullptr) { return; }
+        if (probe_env("NINFER_PREFILL_GRAPH_DEBUG") == nullptr) { return; }
         std::fprintf(stderr, "[pfgraph] captures=%llu replays=%llu (replay)\n",
                      static_cast<unsigned long long>(captures_),
                      static_cast<unsigned long long>(replays_));
@@ -3305,7 +3305,7 @@ private:
               // that used to sit inside the layer loop: measured at 163k, `submit` 28.3 s -> 42.9 ms
               // with the same total wall time (the wait moves to the step's own sync).
               // `NINFER_PREFILL_GRAPH=0` turns it off; the bit-exact gates are what keep it honest.
-              const char* value = std::getenv("NINFER_PREFILL_GRAPH");
+              const char* value = probe_env("NINFER_PREFILL_GRAPH");
               return !(value != nullptr && value[0] == '0');
           }()) {}
     cudaGraphExec_t exec_    = nullptr;
@@ -3382,7 +3382,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
         // prompt, which cannot be true of a 1024-column chunk unless something upstream hands this
         // loop its own chunk - so the three numbers that decide it (the request length, the chunk
         // size and the length this pass actually took) are printed at the place that splits.
-        if (std::getenv("NINFER_STAGE_TIMING") != nullptr) {
+        if (probe_env("NINFER_STAGE_TIMING") != nullptr) {
             static std::uint64_t pass = 0;
             std::fprintf(stderr, "[pass] %llu t0=%d len=%d T=%d chunk=%d\n",
                          static_cast<unsigned long long>(++pass), t0, len, T, chunk);
@@ -3540,7 +3540,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 mix(reinterpret_cast<std::uintptr_t>(rope_positions.data));
                 mix(reinterpret_cast<std::uintptr_t>(ids_device.data));
                 stack_graphs.run(key, s, [&] { run_layers(x, Phase::Prefill, tap); });
-                if (std::getenv("NINFER_PREFILL_GRAPH_DEBUG") != nullptr) {
+                if (probe_env("NINFER_PREFILL_GRAPH_DEBUG") != nullptr) {
                     std::fprintf(stderr, "[pfkey] len=%d x=%p pos=%p rope=%p ids=%p key=%016llx\n",
                                  len, x.data, positions.data, rope_positions.data, ids_device.data,
                                  static_cast<unsigned long long>(key));

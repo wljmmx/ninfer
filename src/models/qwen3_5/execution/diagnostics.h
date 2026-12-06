@@ -5,8 +5,35 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <cstdlib>
 
 namespace ninfer::models::qwen3_5::execution {
+
+// A decode layer asks the same diagnostic switches ("is the NaN probe on?") twenty-odd times, and
+// `std::getenv` is a linear walk of the environment block: on the sm_89 port that walk was
+// measurable against a 0.8 ms layer. The environment is fixed before the first round of a process,
+// so each name is looked up once and remembered. Literal call sites are matched by pointer, which
+// is why a name that is not a literal (none today) simply falls back to a fresh lookup instead of
+// being compared by content. Set-then-read within one process is not supported - every caller of
+// this helper is a process-lifetime switch.
+inline const char* probe_env(const char* name) {
+    struct Entry {
+        const char* name;
+        const char* value;
+    };
+    static thread_local Entry cache[48];
+    static thread_local int count = 0;
+    for (int i = 0; i < count; ++i) {
+        if (cache[i].name == name) { return cache[i].value; }
+    }
+    const char* value = std::getenv(name);
+    if (count < 48) {
+        cache[count].name  = name;
+        cache[count].value = value;
+        ++count;
+    }
+    return value;
+}
 
 // Diagnosis (NINFER_NAN_PROBE=1): count the BF16 planes of `value` that hold a NaN, per column, and
 // print one line for the pass. A run without the variable set does nothing but return, so a probe

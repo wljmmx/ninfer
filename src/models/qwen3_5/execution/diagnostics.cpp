@@ -13,7 +13,7 @@
 namespace ninfer::models::qwen3_5::execution {
 
 void nan_probe_tensor(const char* tag, const Tensor& value, std::size_t layer, cudaStream_t stream) {
-    if (std::getenv("NINFER_NAN_PROBE") == nullptr || value.data == nullptr) { return; }
+    if (probe_env("NINFER_NAN_PROBE") == nullptr || value.data == nullptr) { return; }
     if (value.dtype != DType::BF16) { return; }
     const auto rows = value.ne[0], cols = value.ne[1];
     std::vector<std::uint16_t> host(static_cast<std::size_t>(rows) * cols);
@@ -54,16 +54,16 @@ void nan_probe_tensor(const char* tag, const Tensor& value, std::size_t layer, c
                  "bad_rows=%zu first_row=%lld\n",
                  layer, tag, cols, bad, first, elements, bad_rows,
                  static_cast<long long>(first_bad_row));
-    if (std::getenv("NINFER_NAN_PROBE") != nullptr &&
-        std::string(std::getenv("NINFER_NAN_PROBE")) == "2") {
+    if (probe_env("NINFER_NAN_PROBE") != nullptr &&
+        std::string(probe_env("NINFER_NAN_PROBE")) == "2") {
         std::fprintf(stderr, "[nan-probe]   %s per-column:", tag);
         for (int c = 0; c < cols; ++c) {
             std::fprintf(stderr, " %d:%zu", c, col_hits[static_cast<std::size_t>(c)]);
         }
         std::fprintf(stderr, "\n");
     }
-    if (std::getenv("NINFER_NAN_PROBE") != nullptr &&
-        std::string(std::getenv("NINFER_NAN_PROBE")) == "3") {
+    if (probe_env("NINFER_NAN_PROBE") != nullptr &&
+        std::string(probe_env("NINFER_NAN_PROBE")) == "3") {
         std::fprintf(stderr, "[nan-probe]   %s sentinel-per-column (0x8080):", tag);
         for (int c = 0; c < cols; ++c) {
             std::size_t hits = 0;
@@ -79,7 +79,7 @@ void nan_probe_tensor(const char* tag, const Tensor& value, std::size_t layer, c
 
 
 bool qsa_dump_wants_layer(int layer) {
-    const char* value = std::getenv("NINFER_QSA_DUMP_LAYER");
+    const char* value = probe_env("NINFER_QSA_DUMP_LAYER");
     if (value == nullptr || *value == '\0') { return layer == 0; }
     const long selected = std::strtol(value, nullptr, 10);
     return selected < 0 || static_cast<int>(selected) == layer;
@@ -101,7 +101,7 @@ std::uint64_t fnv1a64(const void* data, std::size_t bytes) {
 
 void qsa_dump_tensor(const char* variable, const char* name, const Tensor& value, int layer,
                      std::int32_t columns, cudaStream_t stream) {
-    const char* directory = std::getenv(variable);
+    const char* directory = probe_env(variable);
     if (directory == nullptr || *directory == '\0' || !qsa_dump_wants_layer(layer)) { return; }
     // A BF16 cache has no scale planes: an absent tensor is simply not dumped.
     if (value.data == nullptr) { return; }
