@@ -318,28 +318,35 @@ thrash。结论：池子上限 15,000（gate env 已如此），宿主张量必�
 **目标算清楚**：整个 4K 需要搬 41 × 254 MB ≈ 10.4 GB，按探针 22.9 GB/s 是 **454 ms**；内核 1.0 s。
 两者完全重叠 ⇒ 1.45 s ≈ **2.8k tok/s**，正好是 3,000 的门口。现在的 2.5 s 就是"没重叠"：
 0.82 s 的 front 串在内核之间。P7.2 要做的不是提速，而是**把这 0.45 s 藏到 1.0 s 后面**。
-## 十二、P7.2 的靶心：fill 只有 12.8 GB/s，而 memcpy 本身能到 34.8
 
-`[split] upload` 的 `front` 是 `host_->fill_barrier()` 的等待——也就是**本层自己的**宿主张量填充
-（artifact → pinned arena）。`ahead` 作业不在这条 barrier 里（`host_expert_residency.h:1001-1012`：
-"A job submitted with `ahead` is not this step's and is never waited for here"），所以：
+## 十二、P7.2 更正：fill 早就是并行的，而且已经在撑住 prefill
 
-- `NINFER_HOST_FILL_AHEAD=0 / prev / all` 三档，front 都是 **18.2 / 19.2 / 19.2 ms**，prefill
-  1.63k / 1.55k / 1.59k ⇒ 预取档位对这条腿无效；
-- `NINFER_UPLOAD_AHEAD=8/16`、`UPLOAD_BATCH=64/256` 同样不动 front（ahead 恒为 3）⇒ 不是队列深度问题；
-- 254,435,328 B / 19.9 ms = **12.8 GB/s**。
+上一轮我把 `front` 全算成 fill，据此写下"fill 是单线程、只有 12.8 GB/s"。**实测把它推翻了。**
 
-同日用 `cl /O2` 测了本机 memcpy 的上限（`.temp\p7\memcpy_probe.cpp`，256 MiB）：
+`NINFER_HOST_FILL_THREADS` 直接决定生死：
 
-| 方式 | 时间 | 带宽 |
-|---|---|---|
-| 单线程 4×64 MiB | 13.57 ms | **19.8 GB/s** |
-| 4 线程 4×64 MiB | 7.71 ms | **34.8 GB/s** |
+| 线程数 | prefill | front / 层 | wait |
+|---|---|---|---|
+| **1** | **274.9** | 250.6 ms | 209.9 ms |
+| 8（默认） | 1.55k | 19.9 ms | 7.1 ms |
+| 16 | 1.56k | 19.2 ms | 7.1 ms |
 
-⇒ fill 甚至没跑满单线程 memcpy（12.8 < 19.8）：`fill_worker_loop()` 是**一个**线程
-（`host_expert_residency.h:1507-1542`），而 `ensure()` 内部是逐专家 `memcpy` + 座位记账。
+⇒ `fill_parallel()` 早就在跑（`host_expert_residency.h:937-942`，`fill_threads_` 默认 8、
+`kParallelFillFloor=32`），把单线程 250 ms/层压到 19.9 ms/层。我上一轮量到的 12.8 GB/s 是
+**把 7 ms 的 staging 等待也算进了 254 MB 的迁移里**，算错了分母。
 
-**P7.2 的改法**：把 `ensure()` 的拷贝阶段按专家切成 4 段并行（座位分配仍留在调用线程），
-目标 254 MB 从 19.9 ms 降到 7–13 ms，41 层省 0.3–0.5 s，prefill 从 1.55k 到 1.8–2.0k。
-这是目前唯一被数据支撑、且不需要改模型结构的提速项；3,000 还需要再做一层（把 upload 也叠到
-计算后面）。
+拆开之后：
+
+```
+front 19.9 = prepare 0.037 + wait(staging 上一轮拷贝) 7.07 + fill_barrier+ring_publish ≈ 12.9
+fill 实际带宽 = 254 MB / 12.9 ms ≈ 19.7 GB/s  ≈ 本机单线程 memcpy 的 19.8
+```
+
+- fill 已在本机 memcpy 上限附近，8→16 线程无收益（1.55k → 1.56k），**这条腿没有剩余空间**；
+- 真正还能动的是那 **7.1 ms/层 × 41 ≈ 0.29 s 的 staging 轮次等待**（`wait_for_progress` 等的
+  是"上一轮"的 staging 拷贝，`expert_cache.cpp:1916` 的 `cudaEventSynchronize`）；
+- `front` 里还有约 12.9 ms 的 fill 与设备上传串在一起——它与内核也不重叠。
+
+**P7.3 改为"重叠"而不是"提速"**：让第 N 层的 fill 与第 N-1 层的 MoE 内核同时跑（当前是串行），
+并把 staging 轮次做成真正的环（不再等上一轮）。预期收益 0.3 s（staging）＋ 部分 fill 重叠，
+对应 1.55k → 1.9–2.2k。3,000 仍需把两段 0.45 s 的搬运全部藏进 1.0 s 内核里，那是 P7.4。
