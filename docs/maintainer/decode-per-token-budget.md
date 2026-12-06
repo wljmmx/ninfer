@@ -120,3 +120,45 @@ What is left is the *environment* the engine runs the launch in, and only two di
 vidia-smi --query-gpu=clocks.sm sampled every 300 ms while the bench ran (4 samples, avg **2,021 MHz**) and while a decode ran (51 samples, avg **2,487 MHz**): the engine runs at a *higher* SM clock than the bench, so a sustained-load clock drop cannot explain 545 vs 193 GB/s.
 
 That leaves one hypothesis standing: the launch shares the device with the rest of the decode step's kernels on other streams, so its wall duration is stretched by occupancy contention. It is also the only hypothesis that is consistent with everything measured so far, and it is directly testable - run the bench with a concurrent compute kernel (not a copy) and watch whether 545 GB/s falls toward 200. If it does, the conclusion for the target is that the per-launch bandwidth is not a kernel property at all: the decode step is limited by how many independent streams are competing for the same SMs, and the lever is serialising or fusing them, not tuning gemv_row.
+
+## Where the linear time actually goes: launch shape, not the dot product
+
+`NINFER_LINEAR_BYTES=1` counts what `ggml linear` asks the device to read (instrumented in
+`prepare()` of `src/ops/linear/ggml/ggml_linear.cu`). A 200-token decode run reports, per token:
+
+| rows n | calls/token | bytes/token | bytes/call |
+|---|---|---|---|
+| 6144 | 95.7 | 0.928 GB | 9.7 MB |
+| 2048 | 71.8 | 0.250 GB | 3.5 MB |
+| 2560 | 12.2 | 0.148 GB | 12.2 MB |
+| 512  | 23.9 | 0.023 GB | 0.94 MB |
+| total | 204 | 1.32 GB | 6.6 MB |
+
+The same kernel, same buffer class, measured standalone at each of those shapes
+(`H:\dshworkfiles\bench_cc.cu`, 108 MB buffer streamed from DRAM, 200 iterations):
+
+| n | gemv_v0 | read_only |
+|---|---|---|
+| 6144 | 545 GB/s | 609 |
+| 2560 | 415 | 271 |
+| 2048 | 325 | 419 |
+| 512  | **64** | 119 |
+
+So the shipped 5.17 ms/token is not one slow dot product; it is a mixture whose per-launch
+efficiency ranges from 545 GB/s down to 64 GB/s. Weighting the table above by bytes gives
+1.70 + 0.77 + 0.36 + 0.35 = 3.18 ms of pure DRAM time, i.e. 62% of the measured 5.17 ms; the
+rest is launch ramp and queueing.
+
+Two hypotheses were tested and rejected before this one:
+
+* SM contention. A dependency-chained FMA burn on a second stream, occupying 8 / 32 / 64 / 128
+  SMs, drops the 6144 shape to 461 / 384 / 428 / 451 GB/s (85 / 70 / 74 / 81% of solo). Real,
+  but nowhere near the 2x gap.
+* Kernel choice. `gemv_v1` stages the 1 KB grid and 128 B sign tables in shared memory; it is
+  not faster (11.79 vs 11.65 us at n=6144), so the IQ3_XXS code tables are not the limiter.
+
+Next lever, in order of measured size: give the n<=2048 shapes more parallelism than one warp
+per row (split-K across warps or blocks, then a shared reduce) - that bucket alone is 72
+launches and 0.25 GB per token at 325 GB/s - and fold the 24 per-token n=512 launches
+(63.6 GB/s, 0.35 ms) into their producers. Neither changes numerics if the reduce is ordered
+the same way, which the 24-id gate and the 200-token id comparison can check.

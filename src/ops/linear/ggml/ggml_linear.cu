@@ -17,6 +17,9 @@
 #include <cublas_v2.h>
 #include <cooperative_groups.h>
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -122,6 +125,35 @@ Launch prepare(const Tensor& x, const Weight& w, Tensor& out) {
     launch.type_bytes       = int(geometry.type_bytes);
     launch.type             = type_index(w.qtype);
     launch.grid             = (w.n + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    if (std::getenv("NINFER_LINEAR_BYTES") != nullptr) {
+        static std::atomic<unsigned long long> calls{0};
+        static std::atomic<unsigned long long> bytes{0};
+        static std::atomic<unsigned long long> bucket_calls[8];
+        static std::atomic<unsigned long long> bucket_bytes[8];
+        const int slot = launch.n == 512    ? 0
+                         : launch.n == 640  ? 1
+                         : launch.n == 1536 ? 2
+                         : launch.n == 2048 ? 3
+                         : launch.n == 2560 ? 4
+                         : launch.n == 6144 ? 5
+                                            : 6;
+        const unsigned long long call = ++calls;
+        const unsigned long long one  = static_cast<unsigned long long>(launch.n) *
+                                       static_cast<unsigned long long>(launch.row_bytes);
+        const unsigned long long total = (bytes += one);
+        ++bucket_calls[slot];
+        bucket_bytes[slot] += one;
+        if (call % 2000 == 0) {
+            static const char* const names[8] = {"n512",  "n640", "n1536", "n2048",
+                                                 "n2560", "n6144", "other", "-"};
+            std::fprintf(stderr, "[lin-bytes] calls=%llu bytes=%llu\n", call, total);
+            for (int i = 0; i < 8; ++i) {
+                if (bucket_calls[i].load() == 0) { continue; }
+                std::fprintf(stderr, "  %-6s calls=%llu bytes=%llu\n", names[i],
+                             bucket_calls[i].load(), bucket_bytes[i].load());
+            }
+        }
+    }
     return launch;
 }
 
