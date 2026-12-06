@@ -113,6 +113,20 @@ $env:NINFER_BUDGET_EXPERT_MB='15000'
 100 tok/s 要求 host 提交降 4.5–5.6×，而 capture 一次 replay 能把整段 host 工作拿掉——**P4 是唯一能做到这一点的机制**，
 其前提是让 token 步「地址固定」，因此 decode 需要可被图直接寻址的固定槽 + 已发布别名，prefill 继续走暂存。
 
+## P4 设备侧寻址 + 整步 capture（关键路径）
+
+设计与推导见 `docs/maintainer/qwen4exp-decode-p4-capture-design.md`。P4.0 已用同一引擎的两个模型把「图能成立」
+与「图不能成立」摆在一起：差别是 44–56 ms 的 host 提交，而不是模型大小。
+
+| 编号 | 状态 | 结论 | 证据 | 提交 |
+|---|---|---|---|---|
+| P4.0 | 完成 | 可行性三项全过：(1) dense 27B 有图时 `host_submit=0.1 ms / gpu_span=34.3 ms`，qwen4exp 无图时 `host_submit=44.0–56.2 ms`；(2) `NINFER_HOST_FULL_PIN=1` 下别名可用（`device_accessible=1`、`dev=host=0x2330000000`）；(3) 两级容量恰好覆盖全专家：`gpu=24704` + `host_cache=49024` = **73,728** = payload | `.temp/p0/p4_27b.err.log`、`.temp/p0/p4_alias.err.log`、`.temp/p0/p3_stage.err.log` | `P4COMMIT` |
+| P4.1 | 未开始 | 静态放置：池取热度前 N、host tier 覆盖其余，启动时定一次，步内不重排 | — | — |
+| P4.2 | 未开始 | 发布 host 腿：静态放置完成后一次写满 `host_flags/host_offsets/host.codes/high/scales`（`weight_bank.h:143-156` 的契约） | — | — |
+| P4.3 | 未开始 | 步内零同步：删 per-layer fill/upload 与 `cudaStreamSynchronize`；判据 `[graph] capture measured` + `host_submit < 2 ms` | — | — |
+| P4.4 | 未开始 | 回落：capture 失败仍走非图，24-id 逐位不变，开关可逆 | — | — |
+| P4.5 | 未开始 | 验收：四道门禁全绿 + `host_submit ≤ 2 ms` + prefill 不退位（仍走暂存 + payload 级 arena） | — | — |
+
 ## 追加模板
 
 ```
@@ -121,4 +135,4 @@ $env:NINFER_BUDGET_EXPERT_MB='15000'
 
 ---
 
-_登记起点：2026-12-06；P0 收口时共 8 项（6 完成、1 受阻 P0.7、1 推后 P0.8）；P1 五项全部完成；P2 六项中 4 项完成、2 项推后（P2.5/P2.6 分别归 P3 与 P10）；P3 七项中 4 项完成、1 项推后/重定、1 项未开始（P3.6），并据此把 P4 升为关键路径。_
+_登记起点：2026-12-06；P0 八项（6 完成/1 受阻 P0.7/1 推后 P0.8）；P1 五项完成；P2 六项（4 完成/2 推后）；P3 七项（4 完成/1 推后/1 重定/1 未开始 P3.6）并据此把 P4 升为关键路径；P4 六项中 P4.0 完成。_
