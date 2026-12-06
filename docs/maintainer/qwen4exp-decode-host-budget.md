@@ -277,7 +277,23 @@ P7 的下一步就是给这三项各做一次单独计时，而不是继续调 c
 18,614 MiB 都装得下。但 `[ctl] prefetch` 报的 per-bank 容量从 `pool=16896/bank` 变成
 `pool=18432/bank`，随后 prefill 从 1.59k 掉到 322.7。
 
-也就是说：池子跨过某个 per-bank 阈值之后，专家上传从"整层批量"退化成逐专家串行——和
-21 GiB 宿主张量那个悬崖一样，是"加内存反而更慢"的第二例。**在解释清楚之前，池子上限锁在
-15,000 MiB，任何 A/B 都不得越过。**（19,000 被预算夹到 16,191，说明 16.5 GB 已到 VRAM 上限附近，
-再往上只会重排而不是变大。）
+**机制已解释，这不是新缺陷。** `src/core/memory_budget.h:207-217` 早就记了这一段：
+
+> V13-AV: the auto-sized pool (16499 MiB on this box) makes the window thrash - the same binary
+> and the same prompt went 2609 -> 13486 ms prefill with only the pool left to the curve …
+> CB-1: 16000 MiB is the decode knee … while 16499 crosses the thrash threshold and loses both sides.
+
+差别在宿主张量：池子从 15,000 涨到 17,500 时，`[budget] pinned split asks 1001 MiB more than the
+device has; the pool gives way`，宿主张量从 32,018 MiB（= payload，49,024 槽）掉到 30,657 MiB（46,752 槽）。
+**宿主张量低于 payload 就是 P0.8 那个regime**——但这里不是"慢一点"，而是 5 倍：每层都要在
+宿主张量里换页。
+
+同日用 4K 提示 + 24 新 token 复测了 CB-1 的两个点：
+
+| `NINFER_BUDGET_EXPERT_MB` | host 槽 | 4K prefill | 4K 后 decode |
+|---|---|---|---|
+| 15,000 | 49,024（payload 全覆盖） | **1.55k** | 24.3 |
+| 16,000（CB-1 的 decode knee） | 47,572 | 1.44k（−7%） | 25.1（+3%） |
+
+⇒ 16,000 用 7% prefill 换 3% decode（24-token 窗口内），**不是** P7 的杠杆；16,500 以上直接掉进
+thrash。结论：池子上限 15,000（gate env 已如此），宿主张量必须 ≥ payload，这两条都是硬约束。
