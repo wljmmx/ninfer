@@ -314,6 +314,8 @@ src/models/qwen4_exp/      仅 Qwen4Exp（execution / program / load / state / p
 <li data-id="P4.1"><input type="checkbox"><label>设备侧 <code>k_group</code>：每层 1 次发射完成分组</label></li>
 <li data-id="P4.2"><input type="checkbox"><label>整步 capture + replay，替换 <code>model_instance.cpp:2640-2693</code> 的 <code>every_layer</code> 约束</label></li>
 <li data-id="P4.3"><input type="checkbox"><label>回落路径：capture 失败仍走非图路径且 id 不变</label></li>
+<li data-id="P4.6"><input type="checkbox" checked><label>主机预算分解：定位 <code>ids</code> 回读 0.28 ms/层 = 11.4 ms/token，发射地板 4.87 µs ⇒ 1,115 次/token 不可压缩；<code>host_submit ≤ 12 ms</code> 拆成 ids ≤0.05 + route 其余 ≤0.10 + ensure ≤0.05</label> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></li>
+<li data-id="P4.7"><input type="checkbox"><label>设备侧路由 stage 2：stage 1 已把 ids 降到 0.036 ms/层但 miss 重取净 −5.8 tok/s，需设备侧发起 miss 取数（验收：<code>pre</code>/<code>wait</code> 不升、tok/s &gt; 基线、24-id 逐位）</label></li>
 </ul>
 </div>
 </details>
