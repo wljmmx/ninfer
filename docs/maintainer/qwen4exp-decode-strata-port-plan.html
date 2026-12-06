@@ -139,7 +139,7 @@ footer{margin-top:46px;padding-top:16px;border-top:1px solid var(--line);color:v
 <table>
 <thead><tr><th>项</th><th>口径</th><th>现状</th></tr></thead>
 <tbody>
-<tr><td>decode 单流</td><td><b>100 tok/s</b>（10.0 ms/token），不启用 MTP</td><td><span class="badge b-bad">20.8 tok/s</span> (47.9 ms)</td></tr>
+<tr><td>decode 单流</td><td><b>100 tok/s</b>（10.0 ms/token），不启用 MTP</td><td><span class="badge b-bad">20.8–21.3 tok/s</span> (47.9 ms)</td></tr>
 <tr><td>4K prefill</td><td><b>≥3,000 tok/s</b>（≤1.35 s，A 窗口口径）</td><td><span class="badge b-bad">2.087 s / 1.94k</span> A 窗口；CLI 3.3–3.4 s</td></tr>
 <tr><td>门禁</td><td>24-id 逐位 · PPL 7.441868 · dump e7ceb89dff4eb40b</td><td>当前全绿</td></tr>
 <tr><td>回归模型</td><td>Qwen3.6-MoE 35B-A3B · Qwen3.8 dense 27B</td><td>待 P0.3 冻结基线</td></tr>
@@ -270,11 +270,11 @@ src/models/qwen4_exp/      仅 Qwen4Exp（execution / program / load / state / p
 <summary><span class="pid">P1</span><span class="ptitle">内核 A/B 对标（decode + prefill）</span><span class="pmeta">1.5 天</span><span class="pbar" data-phase="P1"></span></summary>
 <div class="pbody">
 <ul class="tasks">
-<li data-id="P1.1"><input type="checkbox"><label>decode 注意力：NInfer <code>qsa</code> vs Strata <code>qsa_decode_attn.cu</code></label></li>
-<li data-id="P1.2"><input type="checkbox"><label>decode MoE：<code>mix::up_mma_mix</code> + <code>routed_swiglu</code> vs <code>s2_expert_grouped</code> / <code>native_mmvq</code></label></li>
-<li data-id="P1.3"><input type="checkbox"><label>decode 线性：<code>ggml::linear</code> vs 分组 mmvq，按 n 档 512/640/1536/2048/2560/6144</label></li>
-<li data-id="P1.4"><input type="checkbox"><label><b>prefill 主循环</b>：NInfer vs Strata <code>prefill/moe_fused_iq.cu</code> / <code>split/src/engine_common.cu</code>（只比内核）</label></li>
-<li data-id="P1.5"><input type="checkbox"><label>写 <code>docs/maintainer/qwen4exp-decode-kernel-ab.md</code>，每项标「保留」或「移植」</label></li>
+<li data-id="P1.1"><input type="checkbox"><label>decode 注意力：NInfer <code>qsa</code> vs Strata <code>qsa_decode_attn.cu</code></label> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></li>
+<li data-id="P1.2"><input type="checkbox"><label>decode MoE：<code>mix::up_mma_mix</code> + <code>routed_swiglu</code> vs <code>s2_expert_grouped</code> / <code>native_mmvq</code></label> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></li>
+<li data-id="P1.3"><input type="checkbox"><label>decode 线性：<code>ggml::linear</code> vs 分组 mmvq，按 n 档 512/640/1536/2048/2560/6144</label> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></li>
+<li data-id="P1.4"><input type="checkbox"><label><b>prefill 主循环</b>：NInfer vs Strata <code>prefill/moe_fused_iq.cu</code> / <code>split/src/engine_common.cu</code>（只比内核）</label> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></li>
+<li data-id="P1.5"><input type="checkbox"><label>写 <code>docs/maintainer/qwen4exp-decode-kernel-ab.md</code>，每项标「保留」或「移植」</label> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></li>
 </ul>
 </div>
 </details>
