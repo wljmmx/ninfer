@@ -131,6 +131,13 @@ $env:NINFER_BUDGET_EXPERT_MB='15000'
 | P4.4 | 推后（原属 capture 路线） | 回落：capture 失败仍走非图，24-id 逐位不变，开关可逆 | — | — |
 | P4.5 | 推后（原属 capture 路线） | 验收：四道门禁全绿 + `host_submit ≤ 2 ms` + prefill 不退位（仍走暂存 + payload 级 arena） | — | — |
 
+## P8 dtype 矩阵（提前执行，用户明确要求「补齐所有 dtype」）
+
+| 编号 | 状态 | 结论 | 证据 | 提交 |
+|---|---|---|---|---|
+| P8.1 | 完成 | 十个 KV dtype 的 24-id 门禁逐项跑通，**七个通过**（bf16 22.0 / int8 23.5 / fp8 23.6 / nvfp4 23.1 / k8v4 22.7 / rk8v4 23.2 / rk4v4 22.7 tok/s，全部与 fp8 基准逐位一致），**三个 E8 变体不通过**：`rk4v4-e8` 第 13 位起退化成连续 `938`（24.9 tok/s，比 fp8 还快却是垃圾输出），`rk2v4-e8` 第 13 位起分叉、尾部不同，`rk4v2-e8` 第 5 位就分叉（`728` vs `264`）。结论：E8 的**写侧 oracle 仍然缺**，且 K/V 各自要单独对拍；在 P8.2 收口前三个 E8 dtype 应视为不可用（需在 CLI 层加拒绝或警告），尤其 `rk4v4-e8` 是静默算错而不是报错 | `.temp/p0/p8_<dtype>.err.log`（十条）；矩阵表见 `docs/maintainer/qwen4exp-decode-dtype-matrix.md` | 本条文档 |
+| P8.3 | 受阻 | 逐 dtype PPL 暂时跑不出来：`infer-perplexity.exe` 与本轮无关地整体阻塞（当前二进制 90/100 s 超时、旧二进制 `before107` 60 s 超时、`NINFER_EXPERT_HOST_ARENA_MB=20480` 80 s 超时），阻塞特征为 10 s 后 0 CPU、显存停在 21.1 GB、最后一行 `[plan] d`，而 `R:` 顺序读 3.3 GB/s、提交余量 70.9 GB、`[preheat] tier fill` 已完成。**旧二进制同样阻塞 ⇒ 非本次改动引入**。故 PPL 门禁只能引用 2026-12-06 22:2x 的实测（58.1452 / dump `e54f9cb14ec24e33`），不能声称本次重验过；排查项：`--context 512`、`--host-kv-mib 0`、重启后再试 | `.temp/p8/ppl_debug.log`（最后一行 `[plan] d`）、`.temp/p8/ppl_old.log` | 本条文档 |
+
 ## 追加模板
 
 ```
