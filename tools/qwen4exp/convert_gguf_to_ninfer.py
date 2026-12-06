@@ -290,7 +290,8 @@ def text_config(metadata: dict) -> dict:
         "vocab_size": num("vocab_size"),
         "max_position_embeddings": num("context_length"),
         "rms_norm_eps": real("attention.layer_norm_rms_epsilon", 1e-6),
-        "rope_theta": real("rope.freq_base", 10000000.0),
+        # rope_theta rides inside rope_parameters below: the binder's neutral schema has no bare
+        # rope_theta member.
         # The GGUF always stores an `output.weight` next to `token_embd` (Q6_K vs IQ4_NL here), so
         # the two are not tied; the binder refuses a config that leaves the flag out.
         "tie_word_embeddings": pick("tie_word_embeddings") if pick("tie_word_embeddings") is not None else False,
@@ -312,24 +313,94 @@ def text_config(metadata: dict) -> dict:
 
     recurrent = as_list(pick("attention.recurrent_layers"))
     if recurrent and len(recurrent) == cfg["num_hidden_layers"]:
-        cfg["layer_types"] = ["linear_attention" if bool(x) else "full_attention" for x in recurrent]
+        # The family calls its sparse-attention layers `indexed_attention` (the artifact's own
+        # spelling); `full_attention` selects a dense layer this architecture does not have.
+        cfg["layer_types"] = ["linear_attention" if bool(x) else "indexed_attention" for x in recurrent]
     # The vocabulary is not in the metadata at all (the released Qwen4 GGUFs carry only the token
     # array, 2.8M characters of it once stringified), so main() takes it from token_embd instead.
 
-    # Architecture-specific extras (HC streams, PLE, indexer) carried verbatim for the binder, under
-    # the `qwen3_5.` prefix whichever spelling the source used.
-    for prefix in PREFIXES:
-        for key in metadata:
-            if not key.startswith(prefix):
-                continue
-            suffix = key[len(prefix):]
-            normalised = "gguf.qwen3_5." + suffix
-            if normalised in cfg:
-                continue
-            if prefix != PREFIXES[0] and ("qwen3_5." + suffix) in metadata:
-                continue
-            cfg[normalised] = metadata[key]
+    # The binder's text config is FLAT and family-owned (`src/models/text_core.cpp` plus
+    # `src/models/qwen4_exp/text_config.cpp`): a single unknown member fails the census, so the
+    # GGUF's `qwen4exp.*` fields must be mapped onto the exact names the parser reads. Each block of
+    # extras is all-or-nothing in the parser: naming one field of a group requires the whole group.
+    def put(name, key, default=None):
+        value = pick(key)
+        if value is None:
+            value = default
+        if value is None:
+            return
+        # gguf metadata comes back as numpy scalars, which json cannot serialise.
+        if isinstance(value, (bool, str)):
+            cfg[name] = value
+            return
+        try:
+            cfg[name] = int(value)
+        except (TypeError, ValueError):
+            try:
+                cfg[name] = float(value)
+            except (TypeError, ValueError):
+                cfg[name] = value
+
+    sections = as_list(pick("rope.dimension_sections"))
+    rope_count = num("rope.dimension_count")
+    head_dim = cfg.get("head_dim") or 128
+    cfg["rope_parameters"] = {
+        "mrope_interleaved": True,
+        "mrope_section": [int(x) for x in sections[:3]] if sections else [head_dim // 6] * 3,
+        "partial_rotary_factor": (rope_count / head_dim) if rope_count else 1.0,
+        "rope_theta": real("rope.freq_base", 10000000.0),
+    }
+
+    # Hyper-connections (the four-stream residual): required by this family, count must be four.
+    put("hc_count", "hyper_connection.count")
+    put("hc_lowrank", "hyper_connection.low_rank")
+
+    # Sparse-attention indexer: five fields, all required together.
+    put("indexer_n_heads", "attention.indexer.head_count")
+    put("indexer_kv_heads", "indexer.head_count_kv", 1)
+    put("indexer_head_dim", "attention.indexer.key_length")
+    put("indexer_compress_ratio", "full_attention_interval")
+    put("indexer_budget", "attention.indexer.top_k")
+
+    # Linear (SSM) attention geometry.
+    put("linear_conv_kernel_dim", "ssm.conv_kernel")
+    put("linear_num_key_heads", "ssm.group_count")
+    put("linear_key_head_dim", "ssm.state_size")
+    put("linear_value_head_dim", "ssm.state_size")
+    inner = num("ssm.inner_size")
+    if inner is not None and cfg.get("linear_value_head_dim"):
+        cfg["linear_num_value_heads"] = int(inner) // int(cfg["linear_value_head_dim"])
+
+    # Mixture of experts.
+    put("num_experts", "expert_count")
+    put("num_experts_per_tok", "expert_used_count")
+    put("moe_intermediate_size", "expert_feed_forward_length")
+    put("shared_expert_intermediate_size", "expert_shared_feed_forward_length")
+
+    cfg.setdefault("attention_bias", False)
+    cfg.setdefault("mamba_ssm_dtype", "float32")
+    cfg.setdefault("norm_topk_prob", True)
+    cfg["output_gate_type"] = "sigmoid"
+
+    # Per-layer embedding (the n-gram table). One token reads 16 rows (`kPleHeads`) of
+    # `embedding_length_per_layer_input` elements that together make the hidden size, so the row width
+    # is a model property (160 for the Qwen3.8, 128 for the 35B) and must never be assumed. The row
+    # COUNT is a tensor fact, so main() fills `ple_shard_shape` after collect(); the parser wants the
+    # whole PLE group named here, together.
+    width = num("embedding_length_per_layer_input")
+    if width is None:
+        width = int(cfg["hidden_size"]) // 16
+    heads = num("ple.heads_per_ngram", default=8)
+    cfg["ple_embed_dim"] = int(width) * 16
+    cfg["ngram_size"] = num("ple.ngram_size", default=3)
+    cfg["heads_per_ngram"] = int(heads)
+    cfg["split_ngram_parts"] = int(heads) * 2
+    cfg["ple_conv_kernel_size"] = num("ple.conv_kernel", default=4)
+    cfg["ple_conv_dilation"] = num("ple.conv_dilation", default=3)
+    layers = as_list(pick("ple.layers"))
+    cfg["ple_layer_ids"] = [int(x) for x in layers] if layers else [1]
     return cfg
+
 
 
 def plan(objs: list, shard_bytes: int):
@@ -1326,6 +1397,21 @@ def main() -> int:
             if int(text_cfg.get("vocab_size") or 0) != rows:
                 print(f"vocab_size {text_cfg.get('vocab_size')} -> {rows} (from token_embd)")
                 text_cfg["vocab_size"] = rows
+            break
+    # The PLE row count is a tensor fact: collect() reverses GGML ne, so the shape is (rows, width).
+    # `ple_shard_shape` records one shard of `split_ngram_parts`, and the parser multiplies them back
+    # into the table's row count (PleConfig::table_rows()).
+    for obj in text_objs:
+        if obj.id == "text.per_layer_token_embd.weight" and len(getattr(obj, "shape", [])) == 2:
+            rows, width = int(obj.shape[0]), int(obj.shape[1])
+            parts = int(text_cfg.get("split_ngram_parts") or 1)
+            if rows % parts:
+                raise SystemExit("PLE rows %d do not split into %d parts" % (rows, parts))
+            text_cfg["ple_shard_shape"] = [rows // parts, width]
+            if int(text_cfg.get("ple_embed_dim") or 0) != width * 16:
+                raise SystemExit("PLE width %d x 16 is not ple_embed_dim %d"
+                                 % (width, int(text_cfg.get("ple_embed_dim") or 0)))
+            print(f"ple table: {rows} rows x {width}, {parts} parts -> shard {text_cfg['ple_shard_shape']}")
             break
     text_objs, bindings = expand_text(text_objs, text_cfg.get("layer_types", []),
                                       int((text_cfg.get("ple") or {}).get("layer_ids", [1])[0]))

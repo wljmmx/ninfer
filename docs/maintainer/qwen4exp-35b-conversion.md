@@ -116,3 +116,41 @@ C:\Python314\python.exe H:\TeleAgentWorks\repo\tools\qwen4exp\convert_gguf_to_ni
 `H:\TeleAgentWorks\repo\.temp\p0\run.ps1 -Tag p10_smoke35b -ArgsFile .temp\p10\smoke35b.args
 -ExtraEnv "NINFER_BUDGET_EXPERT_MB=15000;NINFER_EXPERT_HOST_ARENA_MB=21504" -TimeoutSec 240`
 is the smoke test (one GPU task at a time, arena capped per the standing rule).
+## 5. The converter now emits the binder's schema (P10.1)
+
+`text_config()` was rewritten in this round: it no longer carries the GGUF's fields under a
+`gguf.qwen3_5.*` prefix (the binder has no such namespace and fails the census on the first unknown
+member). It now maps `qwen4exp.*` / `qwen3_5.*` metadata onto the flat, family-owned names the
+parser reads (`src/models/text_core.cpp` plus `src/models/qwen4_exp/text_config.cpp`), with the
+groups' all-or-nothing rule respected:
+
+| binder key | GGUF source | 35B value |
+|---|---|---|
+| `hc_count` / `hc_lowrank` | `hyper_connection.count` / `low_rank` | 4 / 256 |
+| `indexer_n_heads` / `_kv_heads` / `_head_dim` / `_compress_ratio` / `_budget` | `attention.indexer.head_count` / `key_length` / `top_k` + `full_attention_interval`, kv heads 1 | 4 / 1 / 128 / 4 / 2048 |
+| `linear_num_key_heads` / `linear_num_value_heads` / `linear_key_head_dim` / `linear_value_head_dim` / `linear_conv_kernel_dim` | `ssm.group_count`, `ssm.inner_size / state_size`, `ssm.state_size`, `ssm.conv_kernel` | 16 / 32 / 128 / 128 / 4 |
+| `num_experts` / `num_experts_per_tok` / `moe_intermediate_size` / `shared_expert_intermediate_size` | `expert_count` / `expert_used_count` / both feed-forward lengths | 256 / 8 / 512 / 512 |
+| `ple_embed_dim` / `ngram_size` / `heads_per_ngram` / `split_ngram_parts` / `ple_conv_kernel_size` / `ple_conv_dilation` / `ple_layer_ids` | `embedding_length_per_layer_input x 16`, `ple.*` | 2048 / 3 / 8 / 16 / 4 / 3 / [1] |
+| `rope_parameters` | `rope.dimension_sections` `rope.dimension_count / head_dim`, `rope.freq_base` | `{mrope_interleaved, [11,11,10], 0.25, 1e7}` |
+| `layer_types` | `attention.recurrent_layers` (boolean mask) | 41 entries, `indexed_attention` at 3,7,…,39 and 40 |
+
+`ple_shard_shape` is a tensor fact, so `main()` fills it after `collect()` from
+`text.per_layer_token_embd.weight` (shape `(rows, width)` because `collect()` reverses GGML ne):
+35B is **160,003,584 rows x 128**, 16 parts -> shard `[10,000,224, 128]`.
+
+## 6. Two blockers left before a first token
+
+1. **Resources are not synthesised.** `load_resources()` copies `tokenizer.json` (12.8 MB in the
+   reference), `tokenizer_config.json`, `chat_template.jinja`, `generation_config.json` and
+   `ple_hash_controls` (exactly **280 B = 3 x int64 multipliers + 16 x int64 vocab sizes + 16 x
+   int64 offsets**) from an artifact of the *same* model via `--resources-from`. There is no 35B
+   artifact yet, and copying the Qwen3.8's controls would give the wrong head vocabulary. The fix is
+   to synthesise all five from GGUF metadata — the tokenizer from `tokenizer.ggml.{tokens,merges,
+   token_type}` plus the chat template, and the hash controls from `ple.layer_multipliers` (3),
+   `ple.head_vocab_sizes` (16) and `ple.head_offsets` (16), which the 35B GGUF carries verbatim.
+2. **The PLE row width is a compile-time 160.** `src/models/qwen4_exp/ple/table.h` fixes
+   `kPleRowElements = 160` / `kPleRowBytes = 90` / `kPleEmbeddingElements = 2560`; the 35B table is
+   128 wide (72 B rows) because its hidden is 2048. That is a source change (row geometry from
+   `ple_embed_dim`, plus the kernel launch parameters), not a converter option.
+
+Neither blocks the other two campaign items (P9 tokenizer, P11 regression), and both are P10-only.
