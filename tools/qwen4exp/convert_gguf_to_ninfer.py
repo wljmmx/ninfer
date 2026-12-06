@@ -22,6 +22,8 @@ Usage:
 
 from __future__ import annotations
 
+import re
+
 import argparse
 import hashlib
 import json
@@ -153,6 +155,43 @@ def decode_float(raw: bytes, kind: str):
     if kind == "BF16":
         return (np.frombuffer(raw, dtype="<u2").astype(np.uint32) << 16).view(np.float32)
     raise ValueError(f"a folded norm is a float vector, not {kind}")
+
+
+def dequant_matrix(obj: Obj):
+    """Decode a GGML block-quantised matrix to float32 rows.
+
+    Only the types a full-width consumer needs are implemented: the final HC projections are read by
+    the a16 mixer, which has no ggml path, so the reference artifact stores them as bf16 even when
+    the GGUF carries them quantised. Decoding and re-rounding keeps the values the quantiser chose.
+    """
+    import gguf  # noqa: F401  (the block layout constants are documented here, not imported)
+
+    blocks = {"Q8_0": (34, 32), "Q5_K": (176, 256), "Q4_K": (144, 256), "Q6_K": (210, 256)}
+    kind = obj.src_type
+    if kind not in blocks:
+        raise ValueError(f"{obj.id}: no dequantiser for {kind}")
+    block_bytes, group = blocks[kind]
+    rows, cols = obj.shape[0], obj.shape[1]
+    if cols % group:
+        raise ValueError(f"{obj.id}: width {cols} is not a multiple of {group}")
+    need = (rows * cols // group) * block_bytes
+    with open(obj.src.path, "rb", buffering=0) as f:
+        f.seek(obj.src_offset)
+        raw = f.read(need)
+    if len(raw) != need:
+        raise IOError(f"short read for {obj.id}")
+
+    if kind == "Q8_0":
+        b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, block_bytes)
+        scale = b[:, :2].view(np.float16).astype(np.float32)      # one fp16 scale per block
+        q = b[:, 2:].view(np.int8).astype(np.float32)
+        values = q * scale
+        return values.reshape(rows, cols)
+
+    import gguf.quants as Q
+    qtype = getattr(Q.GGMLQuantizationType, kind)
+    blocks_arr = np.frombuffer(raw, dtype=np.uint8).reshape(-1, block_bytes)
+    return Q.dequantize(blocks_arr, qtype).astype(np.float32).reshape(rows, cols)
 
 
 def plain(value):
@@ -403,6 +442,228 @@ def text_config(metadata: dict) -> dict:
 
 
 
+QWEN_SPLIT_REGEX = (
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}|"
+    " ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+)
+
+
+def _metadata_list(metadata: dict, key: str):
+    """A GGUF array as a Python list. read_metadata() stringifies every value through plain()."""
+    value = metadata.get(key)
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            value = ast.literal_eval(value)
+        except (ValueError, SyntaxError):
+            return None
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return None
+
+
+def build_resources(metadata: dict, text_cfg: dict) -> dict:
+    """Synthesise the five text resources a v3 artifact stores, from the GGUF alone.
+
+    An artifact cannot be loaded without `tokenizer.json`, `tokenizer_config.json`,
+    `chat_template.jinja`, `generation_config.json` and `ple_hash_controls`. They are small,
+    model-versioned blobs a GGUF does carry the ingredients for (tokens, token types, merges, the
+    chat template, and the PLE head layout), so there is no reason to require an artifact of the
+    same model as `--resources-from` does.
+    """
+    tokens = _metadata_list(metadata, "tokenizer.ggml.tokens")
+    if not tokens:
+        return {}
+    types = _metadata_list(metadata, "tokenizer.ggml.token_type") or []
+    merges = _metadata_list(metadata, "tokenizer.ggml.merges") or []
+    template = metadata.get("tokenizer.chat_template") or ""
+    eos = int(metadata.get("tokenizer.ggml.eos_token_id") or (len(tokens) - 1))
+
+    # The GGUF marks its special tokens with a type: 2 = CONTROL, 3 = USER_DEFINED. Everything from
+    # the first special onward is an added token (that tail is contiguous in the Qwen4 vocabulary).
+    special_first = None
+    for i, t in enumerate(types[: len(tokens)]):
+        if int(t) in (2, 3):
+            special_first = i
+            break
+    if special_first is None:
+        special_first = len(tokens)
+
+    vocab = {str(tokens[i]): i for i in range(special_first)}
+    added = [{"id": i, "content": str(tokens[i]), "single_word": False, "lstrip": False,
+              "rstrip": False, "normalized": False, "special": True}
+             for i in range(special_first, len(tokens))]
+
+    def bytelevel():
+        return {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False,
+                "use_regex": False}
+
+    tokenizer = {
+        "version": "1.0",
+        "truncation": None,
+        "padding": None,
+        "added_tokens": added,
+        "normalizer": {"type": "NFC"},
+        "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+            {"type": "Split", "pattern": {"Regex": QWEN_SPLIT_REGEX}, "behavior": "Isolated",
+             "invert": False},
+            bytelevel()]},
+        "post_processor": bytelevel(),
+        "decoder": bytelevel(),
+        "model": {"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": None,
+                  "end_of_word_suffix": None, "fuse_unk": False, "byte_fallback": False,
+                  "ignore_merges": False, "vocab": vocab, "merges": [str(m) for m in merges]},
+    }
+
+    special_decoder = {str(a["id"]): {k: a[k] for k in
+                                      ("content", "lstrip", "normalized", "rstrip", "single_word",
+                                       "special")}
+                       for a in added}
+    tokenizer_config = {
+        "add_prefix_space": False,
+        "added_tokens_decoder": special_decoder,
+        "additional_special_tokens": [a["content"] for a in added if a["id"] != eos],
+        "bos_token": None,
+        "clean_up_tokenization_spaces": False,
+        "eos_token": str(tokens[eos]) if eos < len(tokens) else None,
+        "errors": "replace",
+        "model_max_length": int(text_cfg.get("max_position_embeddings") or 0),
+        "pad_token": str(tokens[eos]) if eos < len(tokens) else None,
+        "split_special_tokens": False,
+        "tokenizer_class": "Qwen2Tokenizer",
+        "unk_token": None,
+        "add_bos_token": False,
+        "pretokenize_regex": QWEN_SPLIT_REGEX,
+    }
+    generation = {
+        "bos_token_id": eos,
+        "do_sample": True,
+        "eos_token_id": [eos],
+        "pad_token_id": eos,
+        "temperature": 1.0,
+        "top_k": 20,
+        "top_p": 0.95,
+    }
+
+    out = {
+        "tokenizer.json": json.dumps(tokenizer, ensure_ascii=False).encode(),
+        "tokenizer_config.json": json.dumps(tokenizer_config, ensure_ascii=False, indent=4).encode(),
+        "chat_template.jinja": template.encode(),
+        "generation_config.json": json.dumps(generation, ensure_ascii=False).encode(),
+    }
+
+    # PLE hash controls: 3 x int64 multipliers, 16 x int64 per-head vocabulary sizes, 16 x int64
+    # row offsets. The GGUF carries all three arrays; the reader refuses a table without them.
+    mult = _metadata_list(metadata, "qwen4exp.ple.layer_multipliers") or \
+        _metadata_list(metadata, "qwen3_5.ple.layer_multipliers")
+    sizes = _metadata_list(metadata, "qwen4exp.ple.head_vocab_sizes") or \
+        _metadata_list(metadata, "qwen3_5.ple.head_vocab_sizes")
+    offsets = _metadata_list(metadata, "qwen4exp.ple.head_offsets") or \
+        _metadata_list(metadata, "qwen3_5.ple.head_offsets")
+    if mult and sizes and offsets and len(mult) == 3 and len(sizes) == 16 and len(offsets) == 16:
+        out["ple_hash_controls"] = struct.pack("<35q", *[int(x) for x in mult],
+                                               *[int(x) for x in sizes], *[int(x) for x in offsets])
+    return out
+
+
+# The engine names every encoding it can bind (src/artifact/formats.cpp kFormats). A GGUF type
+# outside that list cannot be carried verbatim: Q8_0 is the one the released Qwen4-35B uses heavily
+# (413 objects), and the engine's own 8-bit encoding is q8_g32_fp16 in row_split_k128_v1, which is
+# the same integers and the same fp16 scales in a plane layout - a transcoder, not a requantiser.
+ENGINE_FORMATS = {
+    "bf16", "fp32", "int32", "q4_g64_fp16", "q5_g64_fp16", "q6_g64_fp16", "q8_g32_fp16", "nvfp4",
+    "fp8_e4m3fn_row_bf16", "nf4_g16_e4m3fn", "fp8_e4m3fn_block128x128_bf16",
+    "fp8_e4m3fn_block64x64_bf16", "ggml_f16", "ggml_q4_k", "ggml_q5_k", "ggml_q6_k",
+    "ggml_iq4_nl", "ggml_iq4_xs", "ggml_iq3_s", "ggml_iq3_xxs", "ggml_iq2_xxs", "ggml_iq2_xs",
+    "ggml_iq2_s", "ggml_q2_0",
+}
+
+
+def transcode_q8_0(obj: Obj) -> Obj:
+    """Q8_0 -> q8_g32_fp16 / row_split_k128_v1, keeping every code and every scale byte-identical.
+
+    Q8_0 is 32 values per block: an fp16 scale then 32 signed bytes. The engine's q8_g32 form is the
+    same grouping with the codes and the scales in separate, 256-byte aligned planes, so the numbers
+    the quantiser chose survive untouched.
+    """
+    rows, cols = obj.shape[0], obj.shape[1]
+    if cols % 32:
+        raise ValueError(f"{obj.id}: width {cols} is not a multiple of 32")
+    groups = cols // 32
+    need = rows * groups * 34
+    with open(obj.src.path, "rb", buffering=0) as f:
+        f.seek(obj.src_offset)
+        raw = f.read(need)
+    if len(raw) != need:
+        raise IOError(f"short read for {obj.id}")
+    blocks = np.frombuffer(raw, dtype=np.uint8).reshape(rows * groups, 34)
+    codes = blocks[:, 2:].reshape(rows, cols)                      # int8 as raw bytes
+    scales = blocks[:, :2].reshape(rows, groups * 2)               # fp16 as raw bytes
+
+    base = codes.tobytes()
+    scale = scales.tobytes()
+    plane = 256
+    base_padded = base + b"\x00" * ((plane - len(base) % plane) % plane)
+    payload = base_padded + scale
+    return Obj(id=obj.id, kind="tensor", shape=[rows, cols], fmt="q8_g32_fp16",
+               layout="row_split_k128_v1", src=None, src_offset=0, bytes=len(payload),
+               blob=payload)
+
+
+def reencode_unsupported(objs: list) -> tuple:
+    """Replace every object whose encoding the engine cannot name; report what moved."""
+    out, moved = [], {}
+    for obj in objs:
+        if obj.kind != "tensor" or obj.fmt in ENGINE_FORMATS or obj.blob is not None:
+            out.append(obj)
+            continue
+        if obj.id.startswith("text.output_hc_"):
+            # Kept in its GGML form: expand_text() widens these to bf16 for the a16 mixer.
+            out.append(obj)
+            continue
+        if obj.fmt == "ggml_q8_0":
+            out.append(transcode_q8_0(obj))
+            moved["ggml_q8_0 -> q8_g32_fp16"] = moved.get("ggml_q8_0 -> q8_g32_fp16", 0) + 1
+            continue
+        raise ValueError(f"{obj.id}: no transcode from {obj.fmt} (the engine cannot bind it)")
+    return out, moved
+
+
+def complete_uses(uses: list, bindings: dict) -> list:
+    """Fill in the permissions a differently-shaped model needs.
+
+    The reference table is authored for a 48-layer model whose layer roles land on different indices
+    than a 41-layer one, so a parameter can be carried with no permission of its own even though its
+    role is the same. The shape of the permission (which activation feeds which parameter, at what
+    policy) is a property of the role, so it is reused by suffix and re-instantiated at the layer
+    that needs it.
+    """
+    have = {u["parameter"] for u in uses}
+    template = {}
+    for u in uses:
+        parts = u["parameter"].split("/")
+        if len(parts) < 4 or parts[0] != "text" or parts[1] != "layers":
+            continue
+        template.setdefault("/".join(parts[3:]), (u["input"].split("/", 3)[-1],
+                                                   u.get("activation_policy", "A16Only")))
+    out = list(uses)
+    for name in bindings:
+        if name in have:
+            continue
+        parts = name.split("/")
+        if len(parts) < 4 or parts[0] != "text" or parts[1] != "layers":
+            continue
+        suffix = "/".join(parts[3:])
+        if suffix not in template:
+            continue
+        input_suffix, policy = template[suffix]
+        out.append({"parameter": name,
+                    "input": f"text/layers/{parts[2]}/{input_suffix}",
+                    "activation_policy": policy})
+    return out
+
+
 def plan(objs: list, shard_bytes: int):
     """Assign global offsets and cut volumes on object boundaries.
 
@@ -632,23 +893,30 @@ def load_resources(path: str) -> dict:
         f.read(16)
         directory = json.loads(f.read(json_bytes).decode())
     payload_start = align_up(HEADER + json_bytes, ENTRY_ALIGN)
+    # Volume base offsets: a v3 artifact's object offsets are global over one payload space, so the
+    # first volume's payload_bytes shifts every later volume. (The original version summed the
+    # payloads of `files[1:]` and therefore pointed every lookup one volume too early.)
     bases = [0]
-    for fdesc in directory["files"][1:]:
+    for fdesc in directory["files"][:-1]:
         bases.append(bases[-1] + fdesc["payload_bytes"])
     by_id = {o["id"]: o for o in directory["objects"]}
     out: dict = {}
     for comp, rec in directory["components"].items():
         for name, rid in (rec.get("resources") or {}).items():
             o = by_id[rid]
-            vol = 0
+            vol = len(bases) - 1
             for i, b in enumerate(bases):
                 if b <= o["offset"] < b + directory["files"][i]["payload_bytes"]:
                     vol = i
                     break
             start = payload_start if vol == 0 else ENTRY_ALIGN
+            # A resource in a continuation volume must be read from THAT file: the entry holds only
+            # volume 0's bytes.
+            volume_path = path if vol == 0 else os.path.join(os.path.dirname(os.path.abspath(path)),
+                                                            directory["files"][vol]["path"])
             out.setdefault(comp, {})[name] = Obj(
                 id=f"resource/{comp}/{name}", kind="resource", shape=None, fmt=None, layout=None,
-                src=Source(path, None), src_offset=start + (o["offset"] - bases[vol]),
+                src=Source(volume_path, None), src_offset=start + (o["offset"] - bases[vol]),
                 bytes=o["bytes"])
     return out
 
@@ -709,6 +977,30 @@ MERGED = {
     "attn_qkv.weight": (("gdn/query", 0.2), ("gdn/key", 0.2), ("gdn/value", 0.6)),
     "attn_q.weight": (("attention/query", 0.5), ("attention/output_gate", 0.5)),
 }
+# Fusions the GGUF spells differently per release: Qwen4-35B stores the GDN input projection as one
+# `attn_qkv_gate` tensor (query, key, value and the output gate) and the decay projections as one
+# `ssm_beta_alpha` block. The cuts follow the declared head geometry, not a constant.
+MERGED_EXTRA: dict = {}
+
+
+def merged_pieces(name: str):
+    """The row cuts for one merged tensor, or None when it is not merged on this model."""
+    return MERGED_EXTRA.get(name, MERGED.get(name))
+
+
+def plan_gdn_fusions(cfg: dict) -> dict:
+    key_rows = int(cfg.get("linear_num_key_heads") or 0) * int(cfg.get("linear_key_head_dim") or 0)
+    value_rows = int(cfg.get("linear_num_value_heads") or 0) * int(cfg.get("linear_value_head_dim") or 0)
+    extra = {}
+    if key_rows and value_rows:
+        total = 2 * key_rows + 2 * value_rows
+        extra["attn_qkv_gate.weight"] = (
+            ("gdn/query", key_rows / total), ("gdn/key", key_rows / total),
+            ("gdn/value", value_rows / total), ("gdn/z", value_rows / total))
+    rank = int(cfg.get("ssm_time_step_rank") or 0)
+    if rank:
+        extra["ssm_beta_alpha.weight"] = (("gdn/b_projection", 0.5), ("gdn/a_projection", 0.5))
+    return extra
 
 
 def split_rows(obj: Obj, pieces) -> list:
@@ -739,16 +1031,21 @@ def load_uses(path: str) -> list:
         return json.loads(f.read(json_bytes).decode())["uses"]
 
 
-def filter_uses(uses: list, components: dict) -> list:
-    """Keep only entries whose parameter and input belong to a component this artifact carries.
+def filter_uses(uses: list, components: dict, bound=()) -> list:
+    """Keep only entries this artifact can honour.
 
-    The reference table covers every optional component (vision/mtp/dflash2); an artifact that packs
-    text only must not declare permissions for a component it does not provide.
+    The reference table covers every optional component (vision/mtp/dflash2) and every layer of the
+    artifact it came from; an artifact that packs text only, or a smaller model, must not declare
+    permissions for a parameter it does not carry.
     """
+    known = set(bound)
     out = []
     for u in uses:
-        if u["parameter"].split("/")[0] in components and u["input"].split("/")[0] in components:
-            out.append(u)
+        if u["parameter"].split("/")[0] not in components and u["input"].split("/")[0] not in components:
+            continue
+        if known and u["parameter"] not in known:
+            continue
+        out.append(u)
     return out
 
 
@@ -1316,14 +1613,66 @@ def expand_text(objs: list, layer_types: list, ple_layer_id: int = 1) -> tuple:
             _, num, rest = name.split(".", 2)
             layer = int(num)
             full = str(layer_types[layer]).lower() not in ("linear_attention", "gdn", "mamba")
-            if rest in MERGED:
+            hc = re.match(r"hc_(attn|ffn)_(down_inject|up|norm)(\.weight)?$", rest)
+            if hc:
+                # The hyper-connection block: the engine reads the down projection and the inject
+                # rows as one bf16 parent (`attention_hc/down` | `moe_hc/down` and `.../inject`),
+                # exactly as the reference artifact stores it, and the mixer is an a16 op.
+                family = "attention_hc" if hc.group(1) == "attn" else "moe_hc"
+                piece = hc.group(2)
+                if piece == "down_inject":
+                    rows, cols = obj.shape[0], obj.shape[1]
+                    inject = 4
+                    down_rows = rows - inject
+                    payload = bf16_round(dequant_matrix(obj))
+                    pair = Obj(id=f"text.blk.{layer}.hc_{hc.group(1)}_pair.weight", kind="tensor",
+                               shape=[rows, cols], fmt="bf16", layout="contiguous_le_v1",
+                               src=None, src_offset=0, bytes=len(payload), blob=payload)
+                    out.append(pair)
+                    bindings[f"text/layers/{layer}/{family}/down"] = {
+                        "parts": [{"object": pair.id, "range": [0, down_rows * cols]}]}
+                    bindings[f"text/layers/{layer}/{family}/inject"] = {
+                        "parts": [{"object": pair.id,
+                                   "range": [down_rows * cols, rows * cols]}]}
+                    continue
+                suffix = "up" if piece == "up" else "norm"
+                if obj.fmt != "bf16":
+                    payload = bf16_round(dequant_matrix(obj))
+                    wide = Obj(id=obj.id, kind="tensor", shape=list(obj.shape), fmt="bf16",
+                               layout="contiguous_le_v1", src=None, src_offset=0, bytes=len(payload),
+                               blob=payload)
+                    out.append(wide)
+                    bindings[f"text/layers/{layer}/{family}/{suffix}"] = {"object": wide.id}
+                    continue
+                out.append(obj)
+                bindings[f"text/layers/{layer}/{family}/{suffix}"] = {"object": obj.id}
+                continue
+            if rest == "ssm_beta_alpha.weight":
+                # The decay projections share one parent, as the reference artifact stores them: the
+                # engine addresses `gdn/a_projection` and `gdn/b_projection` as row ranges of a single
+                # bf16 control object, and the GGUF spells the fused tensor `beta_alpha`, so the halves
+                # are bound in the order their names ask for rather than the order they are stored.
+                rank = obj.shape[0] // 2
+                cols = obj.shape[1]
+                payload = bf16_round(dequant_matrix(obj))
+                control = Obj(id=f"text.blk.{layer}.gdn_control.weight", kind="tensor",
+                              shape=[obj.shape[0], cols], fmt="bf16", layout="contiguous_le_v1",
+                              src=None, src_offset=0, bytes=len(payload), blob=payload)
+                out.append(control)
+                bindings[f"text/layers/{layer}/gdn/a_projection"] = {
+                    "parts": [{"object": control.id, "range": [rank * cols, 2 * rank * cols]}]}
+                bindings[f"text/layers/{layer}/gdn/b_projection"] = {
+                    "parts": [{"object": control.id, "range": [0, rank * cols]}]}
+                continue
+            pieces_of = merged_pieces(rest)
+            if pieces_of is not None:
                 # The merged tensor stays ONE object: the GDN control and the attention row views
                 # require a single parent and address their slices by element range, exactly as the
                 # reference artifact does. Splitting into separate objects breaks that contract.
                 rows = obj.shape[0]
                 cols = obj.shape[1]
                 start = 0
-                pieces = MERGED[rest]
+                pieces = pieces_of
                 for i, (piece, ratio) in enumerate(pieces):
                     n = rows - start if i == len(pieces) - 1 else int(rows * ratio)
                     bindings[f"text/layers/{layer}/{piece}"] = {
@@ -1336,6 +1685,15 @@ def expand_text(objs: list, layer_types: list, ple_layer_id: int = 1) -> tuple:
             out.append(obj)
             if suffix:
                 bindings[f"text/layers/{layer}/{suffix}"] = {"object": obj.id}
+            continue
+        if name.startswith("output_hc_") and obj.fmt != "bf16":
+            # The a16 mixer reads these at full width; the reference stores them bf16 for the same reason.
+            payload = bf16_round(dequant_matrix(obj))
+            wide = Obj(id=obj.id, kind="tensor", shape=list(obj.shape), fmt="bf16",
+                       layout="contiguous_le_v1", src=None, src_offset=0, bytes=len(payload),
+                       blob=payload)
+            out.append(wide)
+            bindings["text/final_hc/" + name[len("output_hc_"):].split(".")[0]] = {"object": wide.id}
             continue
         out.append(obj)
         if name == "token_embd.weight":
@@ -1413,6 +1771,8 @@ def main() -> int:
                                  % (width, int(text_cfg.get("ple_embed_dim") or 0)))
             print(f"ple table: {rows} rows x {width}, {parts} parts -> shard {text_cfg['ple_shard_shape']}")
             break
+    MERGED_EXTRA.clear()
+    MERGED_EXTRA.update(plan_gdn_fusions(text_cfg))
     text_objs, bindings = expand_text(text_objs, text_cfg.get("layer_types", []),
                                       int((text_cfg.get("ple") or {}).get("layer_ids", [1])[0]))
     text_objs, bindings = merge_stacked_pairs(text_objs, bindings)
@@ -1423,6 +1783,11 @@ def main() -> int:
     apply_gdn_tiling(text_objs, text_cfg, text_cfg.get("layer_types", []))
     if args.shared_from:
         print(f"shared expert replaced: {override_shared_expert(text_objs, args.shared_from)} matrices")
+    # Last, so every transform above still reads its GGUF source: only then is an encoding the engine
+    # cannot name replaced by the equivalent one it can.
+    text_objs, moved = reencode_unsupported(text_objs)
+    if moved:
+        print("re-encoded for the engine: " + ", ".join(f"{k} x{v}" for k, v in sorted(moved.items())))
     objs = list(text_objs)
     components = {"text": {"config": text_cfg}}
     for flag, comp, arc in (("dflash2", "dflash2", "Qwen3_8DFlash2"),
@@ -1443,6 +1808,16 @@ def main() -> int:
             if args.draft_config_from:
                 config = load_component_config(args.draft_config_from, name)
             components[name] = {"config": config, "target": "text"}
+    # Resources: from the same model's artifact when one exists, otherwise synthesised from the GGUF
+    # (an artifact without them cannot be loaded at all).
+    synthesised = {} if args.resources_from else build_resources(read_metadata(source(args.text[0])), text_cfg)
+    for name, blob in synthesised.items():
+        rid = f"resource/text/{name}"
+        objs.append(Obj(id=rid, kind="resource", shape=None, fmt=None, layout=None,
+                        src=None, src_offset=0, bytes=len(blob), blob=blob))
+        components["text"].setdefault("resources", {})[name] = rid
+    if synthesised:
+        print(f"synthesised resources: {', '.join(sorted(synthesised))}")
     if args.resources_from:
         for comp, mapping in load_resources(args.resources_from).items():
             if comp not in components:
@@ -1471,7 +1846,7 @@ def main() -> int:
         "components": components,
         "objects": [describe(o) for o in objs],
         "bindings": bindings,
-        "uses": filter_uses(load_uses(args.uses_from), components) if args.uses_from else [],
+        "uses": complete_uses(filter_uses(load_uses(args.uses_from), components, bindings), bindings) if args.uses_from else [],
         "files": files,
         "metadata": {"name": str(read_metadata(source(args.text[0])).get("general.name", "Qwen3.8-Flash-Next")),
                      "source": "gguf", "payload_bytes": payload_bytes},

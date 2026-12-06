@@ -154,3 +154,37 @@ groups' all-or-nothing rule respected:
    `ple_embed_dim`, plus the kernel launch parameters), not a converter option.
 
 Neither blocks the other two campaign items (P9 tokenizer, P11 regression), and both are P10-only.
+## 6. 转换器补齐（2026-12-07，P10.1b）
+
+第一轮"能转但加载不进去"之后，逐项把 **GGUF → v3** 的语义补全，全部在
+`tools/qwen4exp/convert_gguf_to_ninfer.py`，量化载荷保持原样：
+
+| 缺口 | 处理 | 证据 |
+|---|---|---|
+| `qwen4exp.*` 元数据前缀 | `text_config()` 按 `("qwen3_5.", "qwen4exp.")` 依次取值 | 35B 配置 47 字段全部解析 |
+| `layer_types` 缺省 | 由 `attention.recurrent_layers` 布尔掩码推出（`True`=SSM） | 41 项，3/7/…/39/40 为 `indexed_attention` |
+| `vocab_size` 无键 | 取 `token_embd.weight` 行数 | 248,320 |
+| 资源文件（tokenizer/chat template/生成配置/PLE 哈希表） | `build_resources()` 从 GGUF 合成五个资源 | 转换日志 `synthesised resources: …` |
+| `uses` 表 | `--uses-from` 参考工件 + 按角色后缀补全（`complete_uses`） | 加载不再报 `missing Use` |
+| Q8_0 编码引擎无此名 | `transcode_q8_0()` 转 `q8_g32_fp16`/`row_split_k128_v1`，**码与尺度逐字节保留** | 410 个对象，转换日志 |
+| 最终 HC 投影要 bf16 | `dequant_matrix()` 解 Q8_0 后 `bf16_round` | `output_hc_down/up` = bf16 |
+| GDN 输入投影融合名不同 | `plan_gdn_fusions()` 按头几何切 `attn_qkv_gate` → query/key/value/z | 层 0 六段全部绑定 |
+| GDN 衰减投影 | `ssm_beta_alpha` → 单个 bf16 父对象 `gdn_control`，按名字绑 a/b | 参考工件同构（a 在 [0,rank)） |
+| 逐层 HC 块 | `hc_{attn,ffn}_down_inject` → 父对象 `..._pair`（down+inject），`up`/`norm` bf16 | 参考工件同构 |
+
+产物 `R:\model\qwen4_35b_a3b\qwen4_35b_a3b_ud_q4_k_xl_v7.ninfer`：916 对象、33.58 GiB、2 卷。
+
+## 7. 唯一剩余阻塞：PLE 行宽 128 ≠ 160（P10.2）
+
+```
+error: PLE requires a supported encoding with width 160
+```
+
+35B 的 per-layer embedding 表是 `160003584 × 128`（16 头 × 128 = 2048 = hidden，IQ4_NL 行 72 B），
+而 `src/models/qwen4_exp/ple/table.h` 把几何写死为 `kPleHeads 16 / kPleRowElements 160 /
+kPleRowBytes 90`，`supported_ple_table()` 要求 `width == 160`（Qwen3.8 的 2560 = 16 × 160）。
+
+**这是纯几何参数化，不是算法差异**：行宽 = `ple_embed_dim / kPleHeads`，行字节 = `row/2 + row/16`
+（128 → 72 B），投影行数 = `ple_embed_dim * kPleStreams + ple_embed_dim`。改动面在
+`ple/table.{h,cpp}`、`ple/row_reader.*`、`ple/prepare.*`、`ple/gpu.*`、`execution/ple_layer.cpp`
+和 PLE kernel 的启动参数；Qwen3.8 的数值在同一套公式下退化为今天的常量，因此可以保持逐位不变。
