@@ -63,6 +63,18 @@ its tail in the log.
 
 ## Next levers, in order of expected size
 
+### The ceiling this arithmetic puts on the target
+
+12.8 ms of GPU work per token is a hard ceiling of **78 tok/s** even if the host were free. 100 tok/s
+is 10.0 ms, so the target needs **both**:
+
+* `ggml_linear` 5.17 → ≈2.5 ms (its 193 GB/s of a 1,008 GB/s peak at 1.0 GB/token), and
+* the per-layer sync gaps ≈5 → ≈0.5 ms, which means the host spends ≤10 ms per token: today 7.6 ms of
+  it is 1,060–1,272 kernel launches alone.
+
+Neither is a parameter. Anything that only trims the host leg moves the number by ~1 ms/token, which
+is what the async hand-off above measured; the two items below are what the target actually needs.
+
 1. **Kernel efficiency in `ggml_linear`** (5.17 ms/token, 193 GB/s of a 1,008 GB/s peak, while the
    same GEMV standalone reaches 580–717 GB/s). `ncu` replay aborts on this engine, so the next step
    is a code-read of `ggml_gemv.cuh`'s per-group decode against the standalone harness, not another
