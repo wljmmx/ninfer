@@ -49,6 +49,46 @@ host at ~27 ms/token). Numbers from that document must not be quoted for Q4Exp w
   host-tier run, so this arm measured nothing and is not evidence either way. A proper no-tier arm
   needs the budget planner, not this variable.
 
+### Anchors from the ledger, before any of this campaign's own numbers
+
+Two earlier measurements fix what the machine can do and what the target really means. Both were
+re-measured today rather than quoted, because every arm below depends on them:
+
+- **Prefill is not host-bound.** The gate run prints `prefill speed 37.1 tok/s` for 57 prompt tokens
+  in 1.5 s while the same run decodes at 21.7 tok/s. Prefill submits far more work per launch and
+  reaches its bandwidth; decode submits 2,024 launches per token and does not. That is the same
+  conclusion the `host_submit ≈ gpu_span` shape points at, from the other side.
+- **Strata's no-drafter number on this box is higher than the plan assumed.** `ledger 95`
+  (`src/runtime/engine/host_arena_budget.h:55-59`) records 39.97 GiB pageable + 14.70 GiB VRAM cache
+  giving 92.7–95.0% hit and **86.2–95.5 tok/s** with no MTP. The portability work therefore has an
+  operator-level target, not a hand-waved one: at 95% hit the same 6.8 GB/step is 6.8 ms and the
+  remaining step cost is what separates 86 from 100.
+
+### Arms measured today (2026-12-06, idle box, gate ids)
+
+Every arm below was checked bit-for-bit against the gate ids
+`760 1156 369 9859 264 4145 3296 883 264 328 895 938 5968 1 318 7949 4816 310 381 264 82170 364 328 895`.
+
+| arm | decode | note |
+|---|---|---|
+| gate (pinned tier, CUDA graph requested) | 21.7 / 23.0 tok/s | idle box; the earlier 19.9–20.1 was measured with workers running |
+| `--no-cuda-graph` | 22.1 / 22.9 tok/s | no effect: the graph was already skipped on this path |
+| `NINFER_EXPERT_HOST_MODE=pageable` | **17.6 tok/s** | ids still exact; the pageable tier is slower than pinned for this artifact |
+
+The graph arm confirms the structural lever cannot be bought with a flag — the capture is illegal on
+the split path itself (`[graph] skipped` line above), so unfreezing it requires the split path to stop
+doing a per-layer host fetch, which is the residency question, not a graph flag.
+
+### A hazard found the hard way, and its rule
+
+One run hung **after** the model was resident (`[experts] host tier slots=49024` printed, then no
+token for four minutes) with the process at 35 GB RSS. It did not die on `taskkill` or
+`Stop-Process`; it needed `NtTerminateProcess` through an `OpenProcess` handle. Root cause not yet
+established — the candidate is the per-token H2D wait racing the host tier fill, which is exactly the
+structure the split path has. **Rule for every remaining arm:** one `ninfer` process at a time, a hard
+timeout on every run, and an assertion that no `ninfer` process survives the run. A hung run is
+evidence, not an inconvenience, and must be reported with its last printed line.
+
 ### The CUDA graph is off on this path, by design
 
 ```
