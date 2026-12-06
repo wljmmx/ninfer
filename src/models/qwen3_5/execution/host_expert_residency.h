@@ -435,6 +435,10 @@ public:
         // Q20 second leg: slots a queued GEMM is addressing. Two generations, see begin_layer().
         device_held_.assign(slot_capacity_, 0);
         device_held_prev_.assign(slot_capacity_, 0);
+        // P4.1: opt-in static host seats. Runs after the final layout is known, because a seat is a
+        // fixed page inside D: each bank's per-class complement is reserved for it here, once, and
+        // claim() hands that page back for the rest of the process.
+        plan_static_seats();
 
         state_.resize(banks_.size());
         direct_.assign(banks_.size(), false);
@@ -2164,6 +2168,19 @@ public:
     void configure_static_slots(std::uint32_t per_bank) {
         std::lock_guard<std::mutex> guard(mutex_);
         if (static_per_bank_ != 0 || per_bank == 0) { return; }
+        // P4.1: the two opt-ins contradict each other - the static stripe and the static seats both
+        // own the dynamic range, and the stripe path rebuilds the layout that the seats were carved
+        // from. Refuse the seats, say so once, and keep today's window cache for the stripe fill.
+        if (static_seats_) {
+            static_seats_ = false;
+            seat_reserved_.clear();
+            seat_base_.clear();
+            seat_count_.clear();
+            std::fprintf(stderr,
+                         "[host] static seats: disabled by the static stripe; falling back to the "
+                         "window cache\n");
+            std::fflush(stderr);
+        }
         const auto banks = static_cast<std::uint32_t>(state_.size());
         if (banks == 0) { return; }
         if (slot_generation_ != 0) {
@@ -2632,6 +2649,74 @@ private:
         ++layout_generation_;
     }
 
+    // P4.1 (NINFER_HOST_STATIC_SEATS): give every expert the Device pool does not hold a permanent
+    // page in the host tier, once, before the first fill. The pool keeps its home run, so the
+    // complement has no seat that may move; this mode makes the mirror of that true on the host
+    // side, which is what lets snapshot_slots() stop changing after the first decode step.
+    //
+    // The seats live in D, not in a new region: the routed grant is already sized to the complement
+    // (measured: 49024 routed slots, 49024 experts without a pool seat), so no byte of the block
+    // moves and the capacity accounting above stays true. One class that cannot hold its banks'
+    // whole complement is the one case the caller asked to refuse: fall back to the window cache
+    // and say so once, rather than silently degrade to evictions inside a "static" mode.
+    void plan_static_seats() {
+        static const bool enabled = [] {
+            const char* value = std::getenv("NINFER_HOST_STATIC_SEATS");
+            return value != nullptr && !(value[0] == '0' && value[1] == '\0');
+        }();
+        if (!enabled) { return; }
+        const auto bank_count = static_cast<std::uint32_t>(banks_.size());
+        std::array<std::uint64_t, kMaxClasses> class_seats{};
+        std::uint64_t total_seats = 0;
+        std::uint32_t seat_banks  = 0;
+        for (std::uint32_t b = 0; b < bank_count; ++b) {
+            const std::uint64_t held =
+                std::min<std::uint64_t>(banks_[b].resident, banks_[b].entry.count);
+            const std::uint64_t missing = banks_[b].entry.count - held;
+            if (missing != 0) { ++seat_banks; }
+            class_seats[class_of_[b]] += missing;
+            total_seats += missing;
+        }
+        for (std::uint32_t c = 0; c < class_count_; ++c) {
+            if (class_seats[c] > dynamic_slots_[c]) {
+                std::fprintf(stderr,
+                             "[host] static seats: disabled, class %u holds %u slots for %llu "
+                             "complement experts; falling back to the window cache\n",
+                             c, dynamic_slots_[c],
+                             static_cast<unsigned long long>(class_seats[c]));
+                std::fflush(stderr);
+                return;
+            }
+        }
+        seat_base_.assign(bank_count, 0);
+        seat_count_.assign(bank_count, 0);
+        seat_reserved_.assign(slot_capacity_, 0);
+        std::array<std::uint32_t, kMaxClasses> cursor{};
+        for (std::uint32_t c = 0; c < class_count_; ++c) { cursor[c] = d_base_[c]; }
+        for (std::uint32_t b = 0; b < bank_count; ++b) {
+            const auto cls = class_of_[b];
+            const std::uint32_t held = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(banks_[b].resident, banks_[b].entry.count));
+            const std::uint32_t missing = static_cast<std::uint32_t>(banks_[b].entry.count) - held;
+            seat_base_[b]  = cursor[cls];
+            seat_count_[b] = missing;
+            for (std::uint32_t i = 0; i < missing; ++i) { seat_reserved_[seat_base_[b] + i] = 1; }
+            cursor[cls] += missing;
+        }
+        // Fresh claims of anything outside the complement start after the reserved prefix, so a
+        // class with spare seats (not the gate budget) can still churn in the tail. In the gate
+        // budget these are equal: D is exactly the seats, and a non-complement fill is declined by
+        // claim() instead.
+        for (std::uint32_t c = 0; c < class_count_; ++c) {
+            used_dynamic_[c] = static_cast<std::uint32_t>(class_seats[c]);
+        }
+        static_seats_ = true;
+        std::fprintf(stderr,
+                     "[host] static seats: %llu experts pinned to fixed slots, %u banks, refused=0\n",
+                     static_cast<unsigned long long>(total_seats), seat_banks);
+        std::fflush(stderr);
+    }
+
     void commit(std::uint32_t slot) {
         if (pinned_) { return; } // a locked arena is fully committed at allocation
         // V13-AB: the registered prefix was committed before it was registered, so a slot inside it
@@ -2661,6 +2746,32 @@ private:
 
     std::uint32_t claim(std::uint32_t bank, std::uint32_t expert, bool prefetch,
                         const float* scores, bool static_fill) {
+        // P4.1: static seats. A complement expert keeps the page assigned to it at construction:
+        // claim() hands it back on every miss, evicts nothing, and never moves it. Requests for an
+        // expert the pool does hold are not part of the static partition; they fall through to the
+        // dynamic range below, and when that range is exactly the seats (the gate budget) there is
+        // nothing to hand out - the fill gets "no slot" and the upload reads the artifact instead.
+        if (static_seats_ && !prefetch && bank < seat_base_.size()) {
+            const auto held = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(banks_[bank].resident, banks_[bank].entry.count));
+            if (expert >= held && expert < banks_[bank].entry.count) {
+                const auto seat = seat_base_[bank] + (expert - held);
+                if (seat < slot_capacity_) {
+                    if (slot_bank_[seat] != bank || slot_expert_[seat] != expert) {
+                        if (slot_bank_[seat] != kNone) {
+                            auto& other = state_[slot_bank_[seat]].slot_of[slot_expert_[seat]];
+                            if (other == seat) { other = kNone; }
+                            bump_bank_generation(slot_bank_[seat]);
+                        }
+                        slot_bank_[seat]   = bank;
+                        slot_expert_[seat] = expert;
+                        bump_bank_generation(bank);
+                        ++slot_generation_;
+                    }
+                    return seat;
+                }
+            }
+        }
         // A stripe that was never configured falls back to the dynamic range: the allocation must
         // never point at a slot the arena does not have.
         bool stripe_static = static_fill && static_per_bank_ != 0 && bank < static_used_.size();
@@ -2721,6 +2832,10 @@ private:
                 step_protect_[owner] != 0) {
                 continue;
             }
+            // P4.1: a static seat is never a victim, whatever its age. Its page and its placement
+            // are permanent in this mode; evicting one would be exactly the every-step churn the
+            // mode exists to remove.
+            if (s < seat_reserved_.size() && seat_reserved_[s] != 0) { continue; }
             if (slot_last_use_[s] < coldest) {
                 coldest = slot_last_use_[s];
                 victim  = s;
@@ -2736,6 +2851,11 @@ private:
                 if (prefetch) { ++stats_.prefetch_drops; } else { ++stats_.static_drops; }
                 return kNone;
             }
+            // P4.1: in static-seat mode the dynamic range IS the seats, so a routed fill for an
+            // expert outside the complement has no churn space to take. Declining it sends the
+            // upload to the artifact (expert_cache.cpp already supports a null arena image), which
+            // is correct and leaves every seat where it was.
+            if (static_seats_ && !stripe_static) { return kNone; }
             throw std::runtime_error(victim == kNone
                                          ? "host expert arena: every slot is in flight"
                                          : "host expert arena: nothing to evict");
@@ -3124,6 +3244,15 @@ private:
     std::vector<std::uint32_t> used_prefetch_;
     // Per bank: the static set has been frozen. A frozen stripe never evicts (see claim()).
     std::vector<std::uint8_t> static_frozen_bank_;
+    // P4.1: opt-in static host seats (NINFER_HOST_STATIC_SEATS=1). When static_seats_ is set,
+    // seat_base_[bank] is the first page of the bank's permanent seats inside its class run and
+    // seat_reserved_ marks every one of them; claim() returns seat_base_[bank] + (expert - held)
+    // for the complement, and the victim scan never picks a reserved page. Off by default, in
+    // which case all four members are empty or false and the tier behaves exactly as before.
+    bool static_seats_ = false;
+    std::vector<std::uint32_t> seat_base_;
+    std::vector<std::uint32_t> seat_count_;
+    std::vector<std::uint8_t> seat_reserved_;
     // Per-bank second-chance accounting: how many of the bank's band slots were ever filled, and the
     // slots a promotion handed back (reused before the bump pointer).
     std::vector<std::uint32_t> second_chance_used_;
