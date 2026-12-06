@@ -150,4 +150,58 @@ P1 因此只在「某族明显慢于 Strata 且能被 P4 的图吃进去」时�
 - 顺带记一笔：`n1536` 档在整段测量里 0 次调用，说明该形状在本模型 decode 路径上不存在，
   后续按 n 档做 kernel 选择（P5.3）时不必为它准备分支。
 
-## 4. P1.4 prefill 主循环 —— 待填
+## 4. P1.4 prefill 主循环（只比内核）—— **保留内核，融合边界记为 P7.3 输入**
+
+### 4.1 NInfer 实测（4K prefill，`pre4k`）
+
+| 内核 | 调用 | 总耗时 | 占比 |
+|---|---:|---:|---:|
+| `routed_swiglu_gate_up_item_kernel` | 48 | 196.2–211.4 ms | 21–23% |
+| `sparse_gqa_mma_kernel` | 24 | 137.3 ms | 15.1% |
+| `routed_swiglu_down_item_kernel` | 240 | 94.5 ms | 10.4% |
+| cuBLAS bf16 GEMM | 204 | 92.9–118.1 ms | 13% |
+| `up_mma_mix_kernel` | 194 | 53.8 ms | 5.9% |
+| `bf16_a16_mma_kernel` | 123 | 51.7 ms | 5.7% |
+| `routed_swiglu_down_reduce_kernel` | 240 | 29.0 ms | 3.2% |
+| 全窗口 | 6,162 | **912.7–1,007.0 ms** | 100% |
+
+同一窗口里 kernel 忙 957.8 ms、空档 1,752.4 ms（64.7%）；H2D 2,339 次 / 976 ms / 19.92 GB = 20.4 GB/s。
+**即 prefill 的内核总时间已经是 Strata 同一 4K 窗口 GPU 时间（1,609 ms）的 0.57–0.63×**，
+P7 的敌人是那 1.75 s 空档，不是内核吞吐 —— 这条与 P0.1 一致，此处只是把它落实到「逐内核」口径。
+
+### 4.2 Strata 的对应实现
+
+- `engine/src/prefill/moe_fused_iq.cu`（253 KB）头注释：**一个内核做完 prompt 专家的整条链** ——
+  激活按 32 值量化成 int8（`d_x`），权重按格式把码本条目映射成 int8（IQ2_XXS 0..43、IQ3_XXS 0..62、IQ3_S 0..15、
+  IQ4_XS/NL −127..113），`mma.sync m16n8k32`（每 16 值一带尺度的格式用 m16n8k16），
+  int32 点积用「起始 C = 0x4B400000 再减 1.5·2^23」一次性精确转 float；
+  权重每 64 值一级 double-buffer 解码进 shared，码本常驻 shared（IQ2_S 最多 8 KB），
+  激活 `cp.async` 四级，片段走 `ldmatrix`；**SwiGLU、H→int8（每 32 特征）、down 写 per-slot 行都在同一内核的 epilogue 里**。
+- NInfer 同一段是**三段**：`routed_swiglu_gate_up_item`（1 次/层/块）→ `routed_swiglu_down_item`（5 次）
+  → `routed_swiglu_down_reduce`（5 次），中间量 `products` 走 BF16 全局内存往返。
+  数值路径两边一致：NInfer 也有 `ggml::quantize_h_i8` / `quantize_x_i8`（各 48 次）与 `mma.cuh`，同样是 int8 TC。
+
+### 4.3 结论
+
+- **内核保留**：同为 int8 TC + 激活量化 + MMA，NInfer 的绝对时间已经低于 Strata 的同一窗口；
+  没有「因为慢所以要移植」的依据。
+- **唯一值得搬的是融合边界**：Strata 把 gate/up → SwiGLU → down 收在一个内核里，省掉中间量往返与两次发射。
+  按实测 products 往返量级（I=512 × 路由数 × 2 B，4,096 token × 8 路由 ≈ 33 MB/层）估算，
+  收益上限是「每层 3 次发射 × 40 层 = 120 次发射 + 若干 L2 流量」，相对 1.75 s 空档可以忽略，
+  但**在 P7 把空档消掉之后**它会变成可见项。**登记为 P7.3 输入**（与权重加载、窗口空档一起做）。
+- 本项不产生代码变更。
+
+## 5. P1.5 小结
+
+| 族 | 每 token | 判定 | 去向 |
+|---|---:|---|---|
+| decode 注意力 `qsa` | 0.14 ms | 保留（比 Strata 旧版快两个数量级） | — |
+| decode 路由 MoE | 1.75 ms | 保留结构，移植 dp4a vec-dot | P8（oracle）→ P6.1 |
+| decode 线性 | 2.85 ms | 保留分解，同上（数值契约变更） | P8 → P6.1 |
+| prefill 内核 | 913–1,007 ms | 保留（已是 Strata 0.57–0.63×） | 融合边界 → P7.3 |
+| prefill 空档 | 1,752 ms | **不是内核问题** | P3 / P7 |
+
+一句话：**P1 没有产生任何代码变更，这是结论而不是偷懒** —— 逐族实测证明 NInfer 的 decode/prefill 内核
+与 Strata 同代甚至更快，真正的 1.75–2.5 s/47.9 ms 都花在空档与上传上，属于 P3（地址空间）/P4（设备侧路由+图）/
+P5（发射数）的射程。P1 的产出是三条可执行的移植清单：dp4a 化（P6.1，需 P8 许可）、
+gate/up→down 融合（P7.3）、以及把 `n1536` 档从 kernel 选择里删掉（P5.3）。

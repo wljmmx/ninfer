@@ -41,6 +41,9 @@
 | P1.2 | 完成 | decode 路由 MoE **保留结构**（一 warp 四行、每路由一 CTA、串行路由、BF16 交接，NInfer 已自带 31 GB/s → 1,024 CTA 的实测取舍），只把 Strata/llama.cpp 的「激活量化 + 按格式特化 dp4a vec-dot」记为 **P6.1 输入**；实测 48 次 gate_up（25.8 µs）+ 48 次 down（17.5 µs）= **1.75 ms/token**，对应 ≈413 MB 专家字节 ⇒ ≈235 GB/s，是 prefill 同口径的 1/5 | `dec40−dec8`；`routed_swiglu_gate_up_kernel` 49.46 ms/1,920、`routed_swiglu_down_kernel` 33.61 ms/1,920；源码 `src/ops/moe/ggml/ggml_experts.cu:2524-2536`（`tile = tokens<=8 ? 4 : 128`）与文件头；对照 `strata-official/engine/src/kernels/cuda/native_mmvq.cu`、`s2_expert_grouped.cu` | 见下条提交 |
 | P1.3 | 完成 | decode 线性**结构保留**：NInfer `ggml_gemv.cuh` 与 Strata `native_mmvq`／llama.cpp `vec_dot_*` 是同一套「一 warp 一行、一 lane 一个 32 值组」分解，NInfer 只是用「块解码 + binary32」换逐位可比性；实测 204 次/token、2.85 ms/token、单次 14.0 µs ⇒ ≈168 GB/s（峰值 1/6），瓶颈在每字节 ALU。dp4a 化属数值契约变更，须先由 **P8** 给 oracle 许可，再由 **P6.1** 落地 | `dec40−dec8`：`ggml_linear_kernel` 444.31−352.98 = 91.33 ms/32；`src/ops/linear/ggml/ggml_gemv.cuh` 头注释与 `ggml_linear.cu:33,127`（`kWarpsPerBlock=4`、`grid=(n+3)/4`）；P0.2 的 n 档分布 | 见下条提交 |
 
+| P1.4 | 完成 | prefill 内核**全部保留**：同一 4K 窗口 NInfer 内核合计 912.7–1,007.0 ms，已是 Strata 同窗口 GPU 时间 1,609 ms 的 **0.57–0.63×**，没有移植依据；唯一可搬的是 Strata `moe_fused_iq.cu` 的融合边界（gate/up→SwiGLU→down 单内核，NInfer 现为 gate_up_item → down_item → down_reduce 三段 + BF16 中间量），收益被 1.75 s 空档掩没，**登记为 P7.3 输入** | `pre4k` 逐内核表（`routed_swiglu_gate_up_item` 196.2–211.4 ms/48、`sparse_gqa_mma` 137.3/24、`down_item` 94.5/240、cuBLAS 92.9–118.1/204、`down_reduce` 29.0/240；窗口 6,162 内核/912.7 ms、空档 1,752.4 ms = 64.7%）；对照 `strata-official/engine/src/prefill/moe_fused_iq.cu` 头注释 | 见下条提交 |
+| P1.5 | 完成 | 内核 A/B 收口：P1 不产生代码变更，产出是三条可执行移植清单（dp4a 化 → P6.1 需 P8 许可、gate/up→down 融合 → P7.3、`n1536` 档从 kernel 选择删除 → P5.3），并证明 decode/prefill 的内核已与 Strata 同代，1.75–2.5 s 与 75% 都花在空档/上传上 | `docs/maintainer/qwen4exp-decode-kernel-ab.md` §0–§5 | 见下条提交 |
+
 ## 门禁冻结值（P0 结束时）
 
 | 模型 | 口径 | 冻结值 |
