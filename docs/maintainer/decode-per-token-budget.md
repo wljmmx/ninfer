@@ -63,6 +63,18 @@ its tail in the log.
 
 ## Next levers, in order of expected size
 
+### The `ggml_linear` 3× gap is reproduced, and it is not the kernel
+
+`H:\dshworkfiles\bench_ggml_gemv.cu` runs the shipped `gemv_row<9>` itself (`gemv_v0`, same
+`grid=(n+3)/4`, same 128 threads, same 4 warps per block) over a 3.9 GB DRAM-streamed buffer and gets
+11.65 µs for n=6144/k=2560 (580 GB/s); the engine gets 30.02 µs for the same launch. So the kernel
+body and the launch geometry are already the fast ones — the difference is in how the engine calls it,
+and the candidates are alignment of the weight rows (the bench allocates a fresh 256-byte-aligned
+buffer; the engine's rows sit inside a packed tensor), the concurrent copy stream, and the fact that
+the engine re-reads a different 8.8 MB slice every call while the bench cycles a fixed footprint.
+That is the first thing to measure next: run the same bench over a tensor carved from a real artifact
+layer rather than a fresh allocation.
+
 ### The ceiling this arithmetic puts on the target
 
 12.8 ms of GPU work per token is a hard ceiling of **78 tok/s** even if the host were free. 100 tok/s
