@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import ast
 import os
 import struct
 import sys
@@ -240,35 +241,94 @@ def collect(source: Source, component: str) -> list:
 
 
 def text_config(metadata: dict) -> dict:
-    def num(*keys, default=0):
-        for k in keys:
-            if k in metadata:
+    """Map a GGUF's metadata onto the binder's config.
+
+    The arch prefix is not fixed: the Qwen3.8-Flash-Next GGUFs spell their keys `qwen3_5.*`, while the
+    released Qwen4-35B-A3B GGUFs (llama.cpp `qwen4exp`) spell the same fields `qwen4exp.*`. Both are
+    the same model contract, so every lookup tries the known prefixes in turn and the extras are
+    carried under one normalised prefix so nothing downstream has to care which file it came from.
+    """
+    PREFIXES = ("qwen3_5.", "qwen4exp.")
+
+    def pick(suffix: str):
+        for prefix in PREFIXES:
+            key = prefix + suffix
+            if key in metadata:
+                return metadata[key]
+        return None
+
+    def num(*suffixes, default=0):
+        for suffix in suffixes:
+            value = pick(suffix)
+            if value is not None:
                 try:
-                    return int(metadata[k])
+                    return int(value)
                 except Exception:
                     pass
         return default
+
+    def real(suffix: str, default: float) -> float:
+        value = pick(suffix)
+        if value is None:
+            return default
+        try:
+            return float(value)
+        except Exception:
+            return default
 
     cfg = {
         # The binder keys off this pair (src/models/qwen3_5/config.*); the GGUF artifact is a
         # Qwen3.8-Flash-Next target, which this repo names Qwen4Exp.
         "architectures": ["Qwen4ExpForCausalLM"],
         "model_type": "qwen4_exp_text",
-        "hidden_size": num("qwen3_5.hidden_size", "embedding_length"),
-        "num_hidden_layers": num("qwen3_5.block_count"),
-        "num_attention_heads": num("qwen3_5.attention.head_count"),
-        "num_key_value_heads": num("qwen3_5.attention.head_count_kv"),
-        "head_dim": num("qwen3_5.attention.key_length"),
+        "hidden_size": num("hidden_size", "embedding_length"),
+        "num_hidden_layers": num("block_count"),
+        "num_attention_heads": num("attention.head_count"),
+        "num_key_value_heads": num("attention.head_count_kv"),
+        "head_dim": num("attention.key_length"),
         "hidden_act": "silu",
-        "vocab_size": num("qwen3_5.vocab_size"),
-        "max_position_embeddings": num("qwen3_5.context_length"),
-        "rms_norm_eps": float(metadata.get("qwen3_5.attention.layer_norm_rms_epsilon", 1e-6)),
-        "rope_theta": float(metadata.get("qwen3_5.rope.freq_base", 10000000.0)),
+        "vocab_size": num("vocab_size"),
+        "max_position_embeddings": num("context_length"),
+        "rms_norm_eps": real("attention.layer_norm_rms_epsilon", 1e-6),
+        "rope_theta": real("rope.freq_base", 10000000.0),
+        # The GGUF always stores an `output.weight` next to `token_embd` (Q6_K vs IQ4_NL here), so
+        # the two are not tied; the binder refuses a config that leaves the flag out.
+        "tie_word_embeddings": pick("tie_word_embeddings") if pick("tie_word_embeddings") is not None else False,
     }
-    # Architecture-specific extras (HC streams, PLE, indexer) carried verbatim for the binder.
-    for key in metadata:
-        if key.startswith("qwen3_5.") and ("gguf." + key) not in cfg:
-            cfg["gguf." + key] = metadata[key]
+    # `layer_types` is what expand_text() keys the per-layer tensor set off. The GGUFs carry it as a
+    # boolean mask (`attention.recurrent_layers`: true = the SSM/linear layer), not as strings.
+    # read_metadata() stores every field through plain(), which stringifies arrays: the mask arrives
+    # as the text "[True, True, ...]". Parse it back instead of measuring the string's length (that
+    # mistake produced 257 "layers" for a 41-layer model).
+    def as_list(value):
+        if isinstance(value, str):
+            try:
+                value = ast.literal_eval(value)
+            except (ValueError, SyntaxError):
+                return None
+        if value is None or not hasattr(value, "__len__"):
+            return None
+        return list(value)
+
+    recurrent = as_list(pick("attention.recurrent_layers"))
+    if recurrent and len(recurrent) == cfg["num_hidden_layers"]:
+        cfg["layer_types"] = ["linear_attention" if bool(x) else "full_attention" for x in recurrent]
+    # The vocabulary is not in the metadata at all (the released Qwen4 GGUFs carry only the token
+    # array, 2.8M characters of it once stringified), so main() takes it from token_embd instead.
+
+    # Architecture-specific extras (HC streams, PLE, indexer) carried verbatim for the binder, under
+    # the `qwen3_5.` prefix whichever spelling the source used.
+    for prefix in PREFIXES:
+        for key in metadata:
+            if not key.startswith(prefix):
+                continue
+            suffix = key[len(prefix):]
+            normalised = "gguf.qwen3_5." + suffix
+            if normalised in cfg:
+                continue
+            if prefix != PREFIXES[0] and ("qwen3_5." + suffix) in metadata:
+                continue
+            cfg[normalised] = metadata[key]
     return cfg
 
 
@@ -895,24 +955,52 @@ def gdn_tiling(cfg: dict) -> tuple:
     return heads, rows
 
 
+def encode_q5_row_split(codes, scales, rows: int, width: int) -> bytes:
+    """Pack `q5_g64_fp16` / `row_split_k128_v1` planes without torch.
+
+    The layout is `tools/artifact/layouts.py:row_split_geometry` with `PLANE_ALIGNMENT = 256`:
+    the base plane holds the low nibbles (two codes per byte, low first), the high plane one extra
+    bit per code (64 codes of a group -> 8 bytes, code `i` contributing `1 << (i % 8)`), and the
+    scale plane is fp16 per group. This function reproduces `encode_row_split` bit for bit; it is
+    checked against the reference artifact's own head (248320 x 2560 q5): for 1,024 rows all three
+    planes come back byte-identical, which is why the conversion stack does not need torch here.
+    """
+    group = 64
+    k_pad = (width + 127) // 128 * 128
+    groups = k_pad // group
+    if groups * group != width:
+        raise ValueError(f"q5 groups of 64 do not divide width {width}")
+    base_row = groups * (group // 2)
+    high_row = groups * (group * 1 // 8)
+    scale_row = groups * 2
+    base_bytes = rows * base_row
+    high_off = (base_bytes + 255) // 256 * 256
+    high_bytes = rows * high_row
+    scale_off = high_off + (high_bytes + 255) // 256 * 256
+    payload = bytearray(scale_off + rows * scale_row)
+
+    unsigned = codes.astype(np.int16) & 0x0F
+    base = (unsigned[:, :, 0::2] | (unsigned[:, :, 1::2] << 4)).astype(np.uint8)
+    payload[:base_bytes] = base.reshape(rows, -1).tobytes()
+
+    upper = ((codes.astype(np.int32) & 0x1F) >> 4).astype(np.uint8).reshape(rows, groups, 8, 8)
+    high = (upper * (1 << np.arange(8, dtype=np.uint8))).sum(-1).astype(np.uint8)
+    payload[high_off:high_off + high_bytes] = high.reshape(rows, -1).tobytes()
+
+    payload[scale_off:scale_off + rows * scale_row] = np.ascontiguousarray(
+        scales, dtype=np.float16).reshape(rows, -1).view(np.uint8).tobytes()
+    return bytes(payload)
+
+
 def quantize_q5_row_split(values) -> bytes:
     """Encode a float matrix as `q5_g64_fp16` / `row_split_k128_v1`.
 
-    Used for the one site whose permutation is inside a quantised row (the GDN out projection):
-    reordering 4-bit codes inside a block would mean decoding and re-encoding anyway, and a 5-bit
-    re-encode keeps the tensor in a format the engine already runs for that projection - the
-    same-model artifact stores this tensor as q5 - while its step is finer than the 4-bit codes the
-    values came from. Symmetric per-group scale, codes in [-16,15], the group size and plane order
-    the engine's own reader and writer use (`tools/artifact/codecs/row_split.py`).
+    Used for the one site whose permutation is inside a quantised row (the GDN out projection) and
+    for the text head, which `linear_topk` refuses in any other profile
+    (`src/ops/linal_topk/linear_topk.cpp:resolve_profile`: Q5 with the full 248320 rows, or
+    Q8/FP8/Q4 at the 5120-wide input geometry). Symmetric per-group scale, codes in [-16,15], the
+    group size and plane order the engine's own reader and writer use.
     """
-    import torch
-    # The codec lives in this repo's `tools` package; the converter is run from anywhere, so the
-    # repository root (two levels above this file) is put on the path instead of assuming a cwd.
-    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    if repo_root not in sys.path:
-        sys.path.insert(0, repo_root)
-    from tools.artifact.codecs.row_split import encode_row_split
-
     values = np.ascontiguousarray(values, dtype=np.float32)
     rows, width = values.shape
     groups = width // 64
@@ -922,8 +1010,7 @@ def quantize_q5_row_split(values) -> bytes:
     scale = np.abs(blocks).max(axis=2, keepdims=True) / 15.0
     scale = np.where(scale > 0.0, scale, 1.0).astype(np.float32)
     codes = np.clip(np.rint(blocks / scale), -16, 15).astype(np.int8)
-    return encode_row_split(torch.from_numpy(codes), torch.from_numpy(scale[:, :, 0].astype(np.float16)),
-                            "q5_g64_fp16", (rows, width))
+    return encode_q5_row_split(codes, scale[:, :, 0].astype(np.float16), rows, width)
 
 
 def quantize_q8_row_split(values) -> bytes:
@@ -1228,6 +1315,18 @@ def main() -> int:
         text_cfg = load_component_config(args.config_from)
     else:
         text_cfg = text_config(read_metadata(source(args.text[0])))
+    # The embedding is the authority on the vocabulary: a GGUF's token array can carry padding rows
+    # the model does not embed, and an artifact whose vocab disagrees with token_embd will not load.
+    for obj in text_objs:
+        if obj.id == "text.token_embd.weight" and len(getattr(obj, "shape", [])) == 2:
+            # GGML ne is column-major and collect() already reverses it: shape is (vocab, hidden),
+            # so the vocabulary is the FIRST extent. Taking shape[1] silently wrote the hidden width
+            # (2048) into vocab_size, which no loader would have caught until the head profile check.
+            rows = int(obj.shape[0])
+            if int(text_cfg.get("vocab_size") or 0) != rows:
+                print(f"vocab_size {text_cfg.get('vocab_size')} -> {rows} (from token_embd)")
+                text_cfg["vocab_size"] = rows
+            break
     text_objs, bindings = expand_text(text_objs, text_cfg.get("layer_types", []),
                                       int((text_cfg.get("ple") or {}).get("layer_ids", [1])[0]))
     text_objs, bindings = merge_stacked_pairs(text_objs, bindings)

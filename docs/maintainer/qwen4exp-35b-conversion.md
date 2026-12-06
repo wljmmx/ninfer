@@ -1,0 +1,118 @@
+# Qwen4-35B-A3B to .ninfer: the conversion path and what it needs (P10)
+
+Date: 2026-12-07. Repo: `master`. Scope: converting
+`R:\model\qwen4_35b_a3b\Qwen4-35B-A3B-UD-Q4_K_XL-0000{1,2}-of-00002.gguf` into a v3 `.ninfer` with the
+**quantisation payload untouched** (GGML Q4_K / Q5_K / Q6_K / Q8_0 / IQ4_NL stay verbatim), as the
+campaign's P10 requires.
+
+## 1. What works now
+
+`C:\Python314\python.exe tools\qwen4exp\convert_gguf_to_ninfer.py --text <shard1> <shard2>
+--out R:\model\qwen4_35b_a3b\qwen4_35b_a3b_ud_q4_k_xl.ninfer --shard-gb 30` produces
+**911 objects / 33.66 GiB / 2 files** with no bindings pointing at a missing object. Format census of
+the result: `ggml_q8_0` 413, `bf16` 217, `fp32` 142, `ggml_q5_k` 65, `ggml_q4_k` 48, `ggml_q6_k` 24,
+`ggml_iq4_nl` 2, `q5_g64_fp16` 1 (the re-encoded head, see 2.3). Log: `.temp\p10\convert35b_b.log`.
+
+Four converter defects had to be fixed, all of them invisible in the Qwen3.8 GGUF the tool was written
+for:
+
+1. **Metadata prefix.** The released Qwen4 GGUFs spell every field `qwen4exp.*` (llama.cpp arch
+   `qwen4exp`); the tool read `qwen3_5.*` only, so `hidden_size`, `block_count`, `vocab_size`,
+   `layer_types` all came back empty and `expand_text()` died with `IndexError: list index out of
+   range`. `text_config()` now tries `("qwen3_5.", "qwen4exp.")` through `pick()/num()/real()`.
+2. **`layer_types` is a boolean mask.** The GGUFs carry `attention.recurrent_layers` as 41 booleans
+   (`true` = SSM/`linear_attention`), not as strings. It is now parsed into
+   `["linear_attention" if x else "full_attention"]`, and the length is checked against
+   `num_hidden_layers` (a first attempt measured the *string* and produced 257 "layers").
+3. **`vocab_size` comes from the tensor, not the metadata.** There is no `qwen4exp.vocab_size`; the
+   token array stringifies to 2.8M characters. The converter now takes the vocabulary from
+   `text.token_embd.weight`'s first extent (248320) in `main()`.
+4. **The head must be re-encoded, and that used to need torch.** `linear_topk`
+   (`src/ops/linear_topk/linear_topk.cpp:resolve_profile`) refuses every head profile except
+   Q5_G64_FP16 with the full 248320 rows, or Q8/FP8/Q4 at a 5120-wide input — the GGUF's head is
+   Q6_K, so it must become `q5_g64_fp16` / `row_split_k128_v1`, exactly as the reference artifact
+   stores it. The old path imported torch; this environment has none. The encoder was reimplemented
+   in numpy (`encode_q5_row_split`) and validated **byte for byte** against the reference artifact's
+   own 248320x2560 head: base, high-bit and scale planes identical for 1,024 rows.
+
+## 2. What blocks a load
+
+`ninfer.exe <artifact>` now fails at the config census, i.e. the graph is complete and the blocker is
+metadata, not tensors:
+
+```
+error: Qwen3.5 config: text config: unknown member gguf.qwen3_5.attention.compress_ratios
+```
+
+The engine's accepted key set is flat and family-owned (`src/models/text_core.cpp:20-31` plus
+`src/models/qwen4_exp/text_config.cpp:45-66`): `hc_count`, `hc_lowrank`, `indexer_n_heads`,
+`indexer_kv_heads`, `indexer_head_dim`, `indexer_compress_ratio`, `indexer_budget`, `ple_embed_dim`,
+`ngram_size`, `heads_per_ngram`, `split_ngram_parts`, `ple_conv_kernel_size`, `ple_conv_dilation`,
+`ple_layer_ids`, `ple_shard_shape`, `output_gate_type`, `image_token_id`, `video_token_id`,
+`vision_start_token_id`, `vision_end_token_id`, plus the neutral set (`num_attention_heads`,
+`num_key_value_heads`, `head_dim`, `rope_parameters`, `linear_*`, `num_experts`,
+`num_experts_per_tok`, `moe_intermediate_size`, `shared_expert_intermediate_size`, `attention_bias`,
+`mamba_ssm_dtype`, `norm_topk_prob`, `hidden_act`, `eos_token_id`). The converter's `gguf.qwen3_5.*`
+carry-over is therefore wrong for this binder and must be replaced by that schema.
+
+The reference artifact's own config (47 keys) is the schema to mirror:
+
+```
+hidden_size 2560, vocab_size 248320, num_hidden_layers 48, max_position_embeddings 262144,
+hc_count 4, hc_lowrank 320, num_attention_heads 24, num_key_value_heads 2, head_dim 256,
+linear_num_key_heads 16, linear_num_value_heads 48, linear_key_head_dim 128,
+linear_value_head_dim 128, linear_conv_kernel_dim 4, indexer_n_heads 4, indexer_kv_heads 1,
+indexer_head_dim 128, indexer_compress_ratio 4, indexer_budget 2048, num_experts 512,
+num_experts_per_tok 10, moe_intermediate_size 640, shared_expert_intermediate_size 640,
+ple_embed_dim 2560, ngram_size 3, heads_per_ngram 8, split_ngram_parts 128,
+ple_conv_kernel_size 4, ple_conv_dilation 3, ple_layer_ids [1], ple_shard_shape [2500012, 160],
+rms_norm_eps 1e-06, tie_word_embeddings false, attention_bias false,
+mamba_ssm_dtype "float32", norm_topk_prob true, output_gate_type "sigmoid",
+eos_token_id 248044, image_token_id 248056, video_token_id 248057,
+vision_start_token_id 248053, vision_end_token_id 248054,
+rope_parameters {"mrope_interleaved": true, "mrope_section": [11,11,10],
+                 "partial_rotary_factor": 0.25, "rope_theta": ...}
+layer_types [... "indexed_attention" for the QSA layers ...]
+```
+
+Note `layer_types` spells the QSA layers `indexed_attention` (not `full_attention`); `expand_text()`
+only special-cases `linear_attention`/`gdn`/`mamba`, so either spelling selects the attention set, but
+the binder's own artifacts use `indexed_attention`.
+
+## 3. The PLE geometry gap (the real model-support item)
+
+The 35B's PLE table lives in **shard 00002** as `per_layer_token_embd.weight`, IQ4_NL,
+`[128, 160003584]` (10.73 GiB) — 16 heads x 128 = **2048** elements per token, matching
+`embedding_length_per_layer_input 128` and `hidden_size 2048`.
+
+NInfer's reader is hardcoded to the Qwen3.8 geometry: `src/models/qwen4_exp/ple/table.h` has
+`kPleHeads = 16`, `kPleRowElements = 160`, `kPleEmbeddingElements = 2560`, `kPleRowBytes = 90`, and
+`supported_ple_table()` requires `width == 160`. The reference table logs
+`encoding ggml_iq4_nl/ggml_block_v1, 320001536 rows x 160`.
+
+So the 35B needs either
+
+* the row geometry generalised to width 128 (IQ4_NL row = 4 x 18 B = 72 B, not 90 B) plus
+  `kPleWidth`/`kPleChannels`/`kPleProjectionRows` derived from `ple_embed_dim`, or
+* an explicit reprojection of the table, which the campaign's "quantisation unchanged" rule forbids.
+
+That is P10.2, and it is a source change in `src/models/qwen4_exp/ple/` and the PLE kernel launch
+geometry, not a converter option.
+
+A second, smaller finding: the engram file `Qwen4-35B-A3B-engram-Q8_0.gguf_file` is **not** needed —
+its single tensor is the same PLE table already present in shard 00002 (Q8_0 instead of IQ4_NL).
+Passing both makes the loader reject the artifact with `duplicate object id
+text.per_layer_token_embd.weight`; the Q8_0 copy would also double the file size.
+
+## 4. Reproduction
+
+```
+C:\Python314\python.exe H:\TeleAgentWorks\repo\tools\qwen4exp\convert_gguf_to_ninfer.py ^
+  --text R:\model\qwen4_35b_a3b\Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf ^
+         R:\model\qwen4_35b_a3b\Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf ^
+  --out R:\model\qwen4_35b_a3b\qwen4_35b_a3b_ud_q4_k_xl.ninfer --shard-gb 30
+```
+
+`H:\TeleAgentWorks\repo\.temp\p0\run.ps1 -Tag p10_smoke35b -ArgsFile .temp\p10\smoke35b.args
+-ExtraEnv "NINFER_BUDGET_EXPERT_MB=15000;NINFER_EXPERT_HOST_ARENA_MB=21504" -TimeoutSec 240`
+is the smoke test (one GPU task at a time, arena capped per the standing rule).
