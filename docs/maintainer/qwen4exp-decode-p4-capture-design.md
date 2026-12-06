@@ -107,6 +107,29 @@ H2D 拷贝的尺寸分布把 290 次拆开（同一次运行的 copy 活动表�
 
 **验收（可判定）**：同一 bank 的位置变化行数从 607 → **≤3**；每 token 的 2 KiB 放置表发布从 123 → ≤3；
 \host_submit\ 从 44–56 ms → **≤30 ms**；24-id、4K-id 逐位不变；PPL 58.1452、dump e54f9cb14ec24e33 不变。
+## 2点七、P4.1 的实测结论：churn 在池，不在 host tier
+
+两个 arm 都跑了 `NINFER_SLOT_TRACE=1`（记录 bank 1 的每一次位置变化）与四道门禁，结论如下。
+
+**1) 默认配置下 host 腿根本没被发布。** `publish_split_run` 的 `tier_usable` 取自 `host_->arena_device_base()`，
+而默认 tier 是 `pinned-prefix` + `device_alias=none-by-design` ⇒ 指针为空 ⇒ 只发布池座位。
+所以 `NINFER_SLOT_TRACE` 里 **host 位为 0**，607 次变化全部是池侧：absent→pool 305、pool→pool 203、pool→absent 99。
+
+**2) 与 per-layer window 无关。** 去掉 `NINFER_EXPERT_LAYER_WINDOW=1` 重跑，仍是 607 次。
+
+**3) 静态座位（`NINFER_HOST_STATIC_SEATS=1`）只在别名可用时起作用**：全 pin 下 host 腿变化 681→542，
+`host→absent` 148→0，`[tier-backfill] evictions` 11,128→0；但默认配置下它什么也修不了（没有 host 腿），
+并且会拒掉池内专家的 prefill 填充（`[upload-src] ssd 10.3→4250.8 MB`，prefill 34.6→32.4 tok/s），因此**默认关**。
+
+**4) 真正的原因**：池只有相当于 48 个 bank 的座位（`[experts] banks=48 slot=1048576 pool=14829MiB`），
+却要服务 144 个 bank；每层都要把该层的 256 个专家重新落座，于是每步每 bank 都重发放置表。
+
+**5) 由此得到的几何结论（决定 100 tok/s 能不能到）**：一个 decode token 需要的**去重专家数**约 8/层 × 41 层 ≈ 328，
+按每专家 0.4 MB 计约 **133 MB/token**（轨迹实测 4.26 GB / 32 token 与之吻合）。H2D 22.9 GB/s ⇒ **5.8 ms/token**
+是「只有 1/3 专家常驻」这一事实的硬地板。加上内核 9.87 ms，**只有完全重叠才能进 10 ms**；串行时是 16 ms（62 tok/s）。
+把常驻面从 1/3 提到 2/3（每 bank 取最热的 171 个常驻，而不是每层重落座）可把 133 MB 砍到 45–55 MB（2.0–2.4 ms），
+这才是 P4 之后真正的带宽杠杆——它落在 `src/core/expert_cache.cpp`，即 P4.1b。
+
 ## 3 预期与风险
 
 - 预期：墙从 `max(host_submit, gpu_span)` 变成 `gpu_span`。今天 `gpu_span ≈ 44.9 ms` 里含大量等待，
