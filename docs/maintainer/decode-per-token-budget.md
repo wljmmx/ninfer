@@ -101,3 +101,9 @@ is what the async hand-off above measured; the two items below are what the targ
 ### Alignment is ruled out (measured)
 
 The same bench with the weight pointer shifted by 0/8/16/64 bytes (H:\dshworkfiles\bench_off.cu, BENCH_OFF) gives gemv_v0 545.3 / 539.6 / 541.2 / 541.0 GB/s and the pure-read floor 622.1 / 553.2 / 525.7 / 557.0 GB/s. A misaligned row start is therefore not what makes the engine 3x slower. What is left is the concurrent copy stream (the decode token still moves ~80 MB of experts per token while these launches run) and the fact that the engine's activations are read from a different tensor each layer; the next measurement is the same bench with a copy stream running underneath.
+
+### The concurrent copy stream is ruled out too (measured)
+
+H:\dshworkfiles\bench_cc.cu runs the same gemv_v0 with a 64 MB host-to-device copy queued on a second stream for every iteration (BENCH_CC=1): 511.5 GB/s without and 544.7 GB/s with. A copy engine streaming underneath does not slow this kernel down, so the decode token's ~80 MB of expert H2D is not what makes the engine's launch 3x longer either.
+
+Two hypotheses remain, and they are cheap to separate: (a) the engine's ow_bytes is padded past the encoding's payload (the kernel walks weights + warp * row_bytes, so padding is read and paid for), which would make the same launch touch more bytes than the 8.8 MB the bench assumes; (b) the 30.02 us is the engine's *average* over launches that include the tail-block columns=2 shapes. Printing ow_bytes against the encoding's payload size for the n=6144/k=2560 calls answers (a) in one run.
