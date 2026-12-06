@@ -21,7 +21,7 @@
 | 上传等待 | 6.594 ms/层 | v13 记 2.23 ms → 退化 3 倍 |
 | Qwen3.8 dense 27B | 可用，prefill 508 tok/s、decode 29.5 tok/s，16-id 冻结 | 新增回归基线 |
 | Qwen3.6-MoE 35B-A3B | **本树起不来**（8 种组合全崩，见 §4） | 战役记录的 11-17 好态已丢失 |
-| PPL 门禁 | **无法运行**：`infer-perplexity.exe` 本树未构建 | P0 缺口，需先构建 |
+| PPL 门禁 | **重录 58.1452**（`n4_q1.txt`，ctx4096/stride2048，kv fp8）；台账的 7.441868 属另一 artifact | 见 §9 |
 
 三句话概括：**decode 的 22 tok/s 是启动/提交受限（台账已证），prefill 的 1.63k 是上传串行受限（本轮新证：64.7% 的 GPU 空闲），而 35B 回归载体目前是坏的。**
 
@@ -36,7 +36,9 @@
 * 构建是 Ninja（`build-win/build.ninja`）。`build-win/apps/` 里有 `ninfer.exe`
   与十余个历史 A/B 二进制（`ninfer_base/clean/warm/wide/...`），**没有当前
   `infer-perplexity.exe`**，只有 `infer-perplexity.exe.old`（2026-11-22，400 MB）。
-  因此 PPL 门禁现在跑不了，必须先补构建。
+  因此 PPL 门禁现在跑不了，必须先补构建（本轮已补：`ninja -C build-win
+  ninfer-perplexity`，208 个目标 / 124 s，产物 `ninfer-perplexity.exe` 410,305,024 B
+  2026-12-06 21:08）。
 * 公共环境：`NINFER_UPLOAD_TURNS=8 NINFER_UPLOAD_STAGE=1
   NINFER_EXPERT_LAYER_WINDOW=1 NINFER_MOE_ROW_BLOCK=64
   NINFER_BUDGET_EXPERT_MB=15000`。
@@ -73,6 +75,20 @@
 `[graph] skipped: layer needs host fetch (pool cannot hold every layer; the split
 path's stream sync is illegal inside a capture)` 同样复现——**decode 目前没有图**
 这一前提未变，P4 的目标仍然成立。
+
+### 3.1 4K prefill 的 24-id 门禁（战役台账此处口径有误，已重录）
+
+台账写"4K prefill first token `The`，同一条 24 id"。实测**不成立**：4K 上下文与
+短提示的续写必然分叉。两次独立运行（`prefill4k_gate`、`prefill4k_gate2`，均
+exit 0，prefill 1.60k / 1.58k tok/s，decode 23.4 / 23.8 tok/s）给出**逐位相同**的
+24 id：
+
+```
+760 1156 369 9859 728 310 1076 3655 11 1042 728 37781 13 561 1156 579 1118 328 3793 1 557 328 3793 1
+```
+
+与 §3 的短提示门禁从第 5 个 token 起分叉（`264` vs `728`），但**各自逐位稳定**。
+今后 4K 门禁按这条序列比对，首 token 仍要求 `The`。
 
 ---
 
@@ -244,17 +260,36 @@ span=2,710.3 ms   kernel_busy=957.8 ms   idle=1,752.4 ms (64.7%)
 
 | 门禁 | 状态 |
 |---|---|
-| 24-id 逐位 | **PASS**（3/3，含新基线 21.6/22.1/23.2 tok/s） |
-| 4K 首 token + 24-id | **PASS**（本轮 4K 只跑 max-new 1，token 未单列；下一轮补） |
-| PPL `7.441868` | **无法运行**（无 perplexity 二进制） |
-| logits dump `e7ceb89dff4eb40b` | 未跑（同上） |
+| 24-id 逐位（短提示） | **PASS**（3/3，基线 21.6/22.1/23.2 tok/s） |
+| 4K 首 token + 24-id | **PASS 且重录**（首 token `The`；24 id 见 §3.1，两次逐位相同） |
+| PPL | **已可运行，重录为 `58.1452`**（口径见下） |
+| logits dump | 重录为 `e54f9cb14ec24e33`（sha256 前 16 位，见下） |
 | `[ring2] artifact=0` | 未跑（本轮未触 RING2 路径） |
+
+PPL 口径（新冻结，可复现）：
+
+```
+ninfer-perplexity R:\model\qwen4exp\qwen4exp-iq3_xxs-v6.ninfer \
+  --text D:\ninfer-rtx4090\n4_q1.txt --context 4096 --stride 2048 \
+  --kv-dtype fp8 --token-logprobs <tsv> --token-topk 8
+→ 3,294 scored tokens / 1 window / PPL 58.1452 / mean NLL 4.0632
+```
+
+**关于台账里的 `7.441868`**：那是 `qwen3_6_35b_a3b` 的 PPL（见
+`docs/maintainer/v12-long-context-ttft-and-qwen4exp-wiring.md:1556`），
+不是本 artifact。本 artifact 在 `n4_q1.txt` 上是 58.1，而同语料上
+Qwen3.8-27B 是 **44.645**（`profiles/perplexity/qwen3.8-27b/…/report.json`），
+说明该语料本身很难（首 token logprob −12.66），58.1 不是缺 PLE 之类的缺陷。
+另测窗口 1024/stride 512 → PPL 55.18，与 4096 窗口同量级，排除窗口化缺陷。
+今后本 campaign 的 PPL 门禁一律用上表口径，不再引用 7.441868。
 
 ---
 
 ## 10. 下一步（按序，串行执行）
 
-1. 构建 `infer-perplexity`，补 PPL + dump 两项门禁的基线。
+1. ~~构建 `infer-perplexity`，补 PPL + dump 两项门禁的基线。~~ **已完成**（见 §9；
+   注意：本机必须在 `call H:\vs_ide\VC\Auxiliary\Build\vcvars64.bat` 之后跑 ninja，
+   否则 `cl` 找不到 `array`/`cstddef` 头，全树 C1083）。
 2. P0.6：定位并修复 35B-MoE 首次 forward 的 `cudaErrorIllegalAddress`。
 3. P1.1：pinned 上传腿退化 A/B（旧二进制 + 环境旋钮）。
 4. 以上三条落定后，把本文件 §8 的修正合并回 v2 计划，再进 P1 内核 A/B。
