@@ -112,3 +112,29 @@ build-win\apps\ninfer.exe R:\model\qwen4exp\qwen4exp-iq3_xxs-v6.ninfer \
 
 由此把关键路径定死：**发射数**。1,115 次 × 4.87 µs = 5.4 ms 是地板，且在 `host_submit` 里占 27%；
 P5 的合并发射是唯一还能在没有新机制的前提下拿到的量。
+## 八、预测环 `NINFER_PRED_RING=1` 是当前唯一「开箱即得」的增益（+3.1%，六次交替）
+
+96-token 稳态、同一二进制、六次交替（off/on 各 6 次）：
+
+| 臂 | 六次 tok/s | 均值 | 极差 |
+|---|---|---|---|
+| off | 31.3 / 32.1 / 33.2 / 32.5 / 32.2 / 33.3 | **32.43** | 2.0 |
+| on（`NINFER_PRED_RING=1`） | 34.0 / 33.2 / 33.3 / 33.6 / 33.3 / 33.3 | **33.45** | 0.8 |
+
+均值 +1.02 tok/s（+3.1%），且开的这一臂**离散度小得多**（极差 0.8 vs 2.0），符合「去掉了某个停顿」。
+24-id 门禁开着环也是逐位；24-token 门禁 22.4 tok/s（基线 21.6–21.9）。
+
+但没有据此改默认值，原因就在日志里：
+
+```
+[pf-pred] drain armed with no ring on bank=0 (no entry has been written for this stream yet)
+[plan] … prefetch_mb=0*(no region asked for: no staging source on this run (NINFER_PREFETCH_MODE / PRED_RING / PREFETCH_SIGNAL) …)
+```
+
+环被武装了，却没有分到暂存区（`prefetch_mb=0`），所以它**没有真正预取**。收益来自它的副作用：
+`pred_ring_armed()` 把 `ids_pipeline` 关掉（改走阻塞回读），并让 `text.cpp:2886-2892` 的
+「把下一层记录集提前交给它的区域」真正生效——也就是把拷贝挪到本层计算之下。
+
+⇒ 由此得到一个明确的小目标（记为 **P4.8**）：把「提前交出下一层记录集」从预测环里拆出来，
+无条件在 decode 层间执行，同时让 `ids` 走现有回读；若它单独就能复现这 +3%，则既不需要环，
+也不需要改任何默认开关。验收：≥+2 tok/s、离散度下降、24-id/4K-id 逐位。
