@@ -1965,12 +1965,185 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             // The vote is the previous layers' own measurement, not a constant: a pool that had to
             // hand most of a layer's routes over will do it again, and then the single-shot form is a
             // round trip cheaper because phase two is certain. NINFER_FETCH_IDS=0 forces that form.
-    ninfer::detail::SpanClock clk_ids("route_ids");
+            // port (sm_89): stage 1 of device-side routing (NINFER_DEVROUTE). A layer with a
+            // prediction for this grid - this bank's ids from the previous decode step - is placed
+            // from it, so no read-back and no synchronise is taken before the GEMM; the published
+            // masks answer afterwards whether the prediction covered the router. Two outcomes and
+            // both keep the baseline's numbers: a covered layer runs exactly the resident form's
+            // call, and a layer with a miss is undone from the snapshot and redone on the exact
+            // path. This is deliberately decode-only: a prefill chunk has a different grid and no
+            // prediction, so it takes the path below unchanged.
+            static const bool devroute_on = std::getenv("NINFER_DEVROUTE") != nullptr;
+            const bool devroute_layer =
+                devroute_on && moe.stream->devroute_prediction_ready(top_k * columns);
+            HostRoutedFetch fetch;
+            if (devroute_layer) {
+                const std::size_t res_bytes = static_cast<std::size_t>(residual.ne[0]) *
+                                              static_cast<std::size_t>(residual.ne[1]) * 2U;
+                // A persistent scratch, not a workspace allocation: the layer arena is priced for
+                // the baseline's own allocations, and taking a span in front of them shifts every
+                // later buffer in the layer (measured: tokens diverge once every layer takes this
+                // branch).
+                static void* res_snapshot = nullptr;
+                static std::size_t res_snapshot_bytes = 0;
+                if (res_bytes > res_snapshot_bytes) {
+                    if (res_snapshot != nullptr) { cudaFree(res_snapshot); }
+                    cudaMalloc(&res_snapshot, res_bytes);
+                    res_snapshot_bytes = res_bytes;
+                }
+                core::copy_bytes(res_snapshot, residual.data, res_bytes,
+                                 core::TransferDirection::DeviceToDevice, stream);
+                if (!moe.stream->ensure_predicted(ids.data, top_k, columns, stream)) {
+                    throw std::runtime_error(moe.split->parameter +
+                                             ": the expert pool refused this layer's placement "
+                                             "(gate/up/down form)");
+                }
+                moe.stream->set_issue_hook({});
+                ffn_t_fetch  = std::chrono::steady_clock::now();
+                ffn_t_ensure = ffn_t_fetch;
+                // NINFER_DEVROUTE_FORCE_EXACT turns every layer into the exact branch; and
+                // NINFER_DEVROUTE_VERDICT_FIRST keeps the call but issues it after the verdict, so a
+                // wrong number can be attributed to the predicted placement or to the speculation.
+                static const bool devroute_force_exact =
+                    std::getenv("NINFER_DEVROUTE_FORCE_EXACT") != nullptr;
+                static const bool devroute_verdict_first =
+                    std::getenv("NINFER_DEVROUTE_VERDICT_FIRST") != nullptr;
+                // The verdict kernel reads the tables ensure() just published (same stream, so the
+                // expand kernel is ordered in front of it), and the GEMM is issued before the host
+                // waits: the event covers the kernel only, which is what keeps the Device busy.
+                moe.stream->devroute_launch_miss(ids.data, top_k * columns, stream);
+                if (!devroute_verdict_first) {
+                    ops::routed_swiglu(hidden, routed, experts, routes, {},
+                                       ops::MoeEpilogue::AddResidual, residual, arena, execution);
+                }
+                const auto verdict_begin = std::chrono::steady_clock::now();
+                std::uint32_t devroute_missed = moe.stream->devroute_wait_verdict();
+                std::uint32_t devroute_still  = 0;
+                if (devroute_force_exact) {
+                    devroute_missed = std::max<std::uint32_t>(devroute_missed, 1U);
+                }
+                if (devroute_missed == 0) {
+                    route_wait_ms = std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - verdict_begin)
+                                        .count();
+                    // Probe (NINFER_DEVROUTE_EQ): on the first no-miss layers, run the exact
+                    // baseline form into the same residual and compare the two bit patterns. A
+                    // zero diff says the predicted table's arithmetic is the baseline's and any
+                    // token divergence lives elsewhere; a non-zero diff localises it to the place.
+                    if (std::getenv("NINFER_DEVROUTE_EQ") != nullptr) {
+                        static int eq_layers = 0;
+                        if (eq_layers < 6) {
+                            ++eq_layers;
+                            static void* eq_spec = nullptr; static size_t eq_spec_bytes = 0; if (res_bytes > eq_spec_bytes) { if (eq_spec != nullptr) { cudaFree(eq_spec); } cudaMalloc(&eq_spec, res_bytes); eq_spec_bytes = res_bytes; }
+                            core::copy_bytes(eq_spec, residual.data, res_bytes,
+                                             core::TransferDirection::DeviceToDevice, stream);
+                            auto eq_fetch = fetch_ids_only(routes, stream);
+                            if (!moe.stream->ensure(ids.data, top_k, columns, stream,
+                                                    eq_fetch.ids.data())) {
+                                throw std::runtime_error(
+                                    moe.split->parameter +
+                                    ": the expert pool refused this layer's placement "
+                                    "(gate/up/down form)");
+                            }
+                            moe.stream->set_issue_hook({});
+                            core::copy_bytes(residual.data, res_snapshot, res_bytes,
+                                             core::TransferDirection::DeviceToDevice, stream);
+                            ops::routed_swiglu(hidden, routed, experts, routes, {},
+                                               ops::MoeEpilogue::AddResidual, residual, arena,
+                                               execution);
+                            std::vector<std::uint16_t> got(res_bytes / 2), want(res_bytes / 2);
+                            cudaMemcpy(got.data(), residual.data, res_bytes, cudaMemcpyDeviceToHost);
+                            cudaMemcpy(want.data(), eq_spec, res_bytes,
+                                       cudaMemcpyDeviceToHost);
+                            std::size_t bad = 0;
+                            double maxd     = 0;
+                            for (std::size_t i = 0; i < got.size(); ++i) {
+                                if (got[i] == want[i]) { continue; }
+                                ++bad;
+                                const auto decode = [](std::uint16_t h) {
+                                    const std::uint32_t bits = static_cast<std::uint32_t>(h) << 16;
+                                    float f;
+                                    std::memcpy(&f, &bits, 4);
+                                    return std::fabs(f);
+                                };
+                                maxd = std::max(maxd, static_cast<double>(decode(got[i]) - decode(want[i])));
+                            }
+                            std::fprintf(stderr,
+                                         "[devroute-eq] n=%zu bad=%zu maxabs=%.6g "
+                                         "(speculative vs exact placed form)\n",
+                                         got.size(), bad, maxd);
+                            std::fflush(stderr);
+                        }
+                    }
+                    if (devroute_verdict_first) {
+                        ops::routed_swiglu(hidden, routed, experts, routes, {},
+                                           ops::MoeEpilogue::AddResidual, residual, arena, execution);
+                    }
+                } else {
+                    // The speculative term read the wrong address for at least one route. Put the
+                    // residual back the way the layer arrived, pay the read-back the baseline would
+                    // have paid, place from the actual ids, and redo the SAME call - so the token
+                    // comes out of the baseline's arithmetic, not a mix of two orders.
+                    fetch        = fetch_ids_only(routes, stream);
+                    route_ids_ms = fetch.ids_ms;
+                    route_wait_ms = fetch.wait_ms;
+                    if (!moe.stream->ensure(ids.data, top_k, columns, stream, fetch.ids.data())) {
+                        throw std::runtime_error(moe.split->parameter +
+                                                 ": the expert pool refused this layer's placement "
+                                                 "(gate/up/down form)");
+                    }
+                    moe.stream->set_issue_hook({});
+                    core::copy_bytes(residual.data, res_snapshot, res_bytes,
+                                     core::TransferDirection::DeviceToDevice, stream);
+                    // Whether the exact placement really made every route addressable is the one
+                    // thing the verdict cannot report: if it did not, the redo reads a wrong table
+                    // and the ids diverge for a reason that is not arithmetic.
+                    if (std::getenv("NINFER_DEVROUTE_DEBUG") != nullptr) {
+                        for (const auto id : fetch.ids) {
+                            if (id < 0) { continue; }
+                            for (const auto role : {models::qwen3_5::execution::ExpertMatrixRole::Gate,
+                                                    models::qwen3_5::execution::ExpertMatrixRole::Up,
+                                                    models::qwen3_5::execution::ExpertMatrixRole::Down}) {
+                                const auto mask = moe.stream->split_mask_host(role);
+                                if (static_cast<std::size_t>(id) < mask.size() && mask[id] == 0) {
+                                    ++devroute_still;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ops::routed_swiglu(hidden, routed, experts, routes, {},
+                                       ops::MoeEpilogue::AddResidual, residual, arena, execution);
+                }
+                ffn_t_mask = ffn_t_dev = ffn_t_gemm = std::chrono::steady_clock::now();
+                if (std::getenv("NINFER_DEVROUTE_DEBUG") != nullptr) {
+                    static std::uint64_t layers = 0, missed_layers = 0, missed_routes = 0;
+                    static std::uint64_t still_routes = 0;
+                    ++layers;
+                    missed_routes += devroute_missed;
+                    still_routes += devroute_still;
+                    if (devroute_missed != 0) { ++missed_layers; }
+                    if (layers <= 6 || layers % 48 == 0) {
+                        std::fprintf(stderr,
+                                     "[devroute] layer=%llu missed=%u still_missing=%u "
+                                     "(totals: layers=%llu missed_layers=%llu misses=%llu still=%llu "
+                                     "keys=%u)\n",
+                                     static_cast<unsigned long long>(layers), devroute_missed,
+                                     devroute_still, static_cast<unsigned long long>(layers),
+                                     static_cast<unsigned long long>(missed_layers),
+                                     static_cast<unsigned long long>(missed_routes),
+                                     static_cast<unsigned long long>(still_routes),
+                                     static_cast<unsigned>(moe.stream->devroute_miss_keys().size()));
+                        std::fflush(stderr);
+                    }
+                }
+            }
+            if (!devroute_layer) {
+            ninfer::detail::SpanClock clk_ids("route_ids");
     // P1 route-sync (ledger 153): the issue above was armed at the PREVIOUS ffn's end, so its
     // event covered the previous layer's upload DMA and the consume paid it (22-31 ms/layer).
     // Now the issue is armed HERE - after the router, before the upload leg - and the consume
     // waits only the D2H, which overlaps the upload leg.
-    HostRoutedFetch fetch;
     const bool use_pipeline = ids_first && ids_pipeline && ids_issued_ms >= 0.0;
     if (use_pipeline) {
         fetch.ids_only = true;
@@ -2248,6 +2421,7 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                                  moe.stream->split_host_routes());
                     routes = covered = 0;
                 }
+            }
             }
         }
     }

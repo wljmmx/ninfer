@@ -126,6 +126,28 @@ public:
                 cudaStream_t stream, const std::int32_t* host_ids = nullptr,
                 bool assume_covered = false);
 
+    // port (sm_89): stage 1 of device-side routing (NINFER_DEVROUTE). The split layer is placed from a
+    // PREDICTION - this bank's ids from the previous decode step - instead of this step's ids, so the
+    // placement needs no read-back and ensure_split() takes no synchronise. The caller then asks the
+    // published tables whether the prediction covered the layer (`devroute_launch_miss`, one kernel,
+    // mapped verdict word) and either keeps the speculative GEMM it issued or falls back to the exact
+    // baseline: fetch the ids, place again from them, and redo the layer. The two calls are one arm
+    // because the prediction and the verdict are two halves of the same claim; both are no-ops on the
+    // fused form and on a layer without a prediction.
+    [[nodiscard]] bool devroute_prediction_ready(std::int32_t values) const noexcept {
+        return devroute_ready_ && static_cast<std::int32_t>(devroute_prediction_.size()) == values;
+    }
+    bool ensure_predicted(const void* device_ids, std::int32_t top_k, std::int32_t tokens,
+                          cudaStream_t stream);
+    // Zero the verdict word, launch the miss kernel on the split's three masks, and record the layer's
+    // event. The host may issue the GEMM right after this call and read the verdict once it reaches
+    // devroute_wait_verdict(), so the wait covers only the kernel, never the GEMM.
+    void devroute_launch_miss(const void* device_ids, std::int32_t values, cudaStream_t stream);
+    std::uint32_t devroute_wait_verdict();
+    [[nodiscard]] std::span<const std::int32_t> devroute_miss_keys() const noexcept;
+    [[nodiscard]] std::uint64_t devroute_layers() const noexcept { return devroute_layers_; }
+    [[nodiscard]] std::uint64_t devroute_misses() const noexcept { return devroute_misses_; }
+
     // P1-C (ledger 144/145): the issue hook. Set by the layer's caller before ensure(); the upload
     // leg invokes it once a segment's bytes have landed, so the GEMM is issued per segment instead
     // of waiting for the whole layer. Empty by default - the one-shot form, every caller.
@@ -805,6 +827,23 @@ private:
     // itself token to token, so the previous step's routes are the ones most likely to be wanted
     // again after an eviction, and they are the ones a read-ahead should fetch.
     std::vector<std::int32_t> prev_routes_;
+    // devroute (stage 1): the prediction is the last decode step's route list for THIS layer's bank
+    // (the same grid, never a guess about it), and the verdict is one mapped word the probe kernel
+    // adds to. Both are allocated on first use, so a run that never enables the arm never pays for
+    // them and a stream that never sees a decode step keeps the vector empty.
+    bool devroute_ready_ = false;
+    bool devroute_predicted_ = false;
+    std::vector<std::int32_t> devroute_prediction_;
+    std::unique_ptr<PinnedHostBuffer> devroute_miss_word_;
+    std::uint32_t* devroute_miss_word_host_ = nullptr;
+    std::uint32_t* devroute_miss_word_device_ = nullptr;
+    std::unique_ptr<PinnedHostBuffer> devroute_miss_keys_buffer_;
+    std::int32_t* devroute_miss_keys_host_ = nullptr;
+    std::int32_t* devroute_miss_keys_device_ = nullptr;
+    std::int32_t devroute_miss_capacity_ = 0;
+    cudaEvent_t devroute_verdict_event_ = nullptr;
+    std::uint64_t devroute_layers_ = 0;
+    std::uint64_t devroute_misses_ = 0;
     std::vector<std::int32_t> predicted_;
     // S3-1: the prediction as produced, before any host sees it. Owned here rather than borrowed from
     // the layer's workspace arena, whose lifetime is the layer that computed it.

@@ -8,6 +8,7 @@
 #include "core/expert_stage_stats.h"
 #include "core/memory_budget.h"
 #include "core/transfer.h"
+#include "ninfer/ops/moe.h"
 
 #include <cuda_runtime.h>
 
@@ -4067,7 +4068,16 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
 
     double route_ms               = 0.0;
     const std::int32_t* route_ids = host_ids;
-    if (route_ids == nullptr) {
+    // port (sm_89): stage 1 of device-side routing. The placement is built from the PREVIOUS decode
+    // step's ids for this bank, which are already in `devroute_prediction_`, so the layer pays neither
+    // the copy nor the synchronise below. Everything further down reads `route_ids` exactly as it did
+    // for a caller-supplied list - the difference is that this list is a prediction: the caller reads
+    // the published masks afterwards and falls back to the exact path if any route was not covered.
+    const bool devroute_pred = route_ids == nullptr && devroute_predicted_;
+    if (devroute_pred) {
+        route_ids = devroute_prediction_.data();
+        ++devroute_layers_;
+    } else if (route_ids == nullptr) {
         const auto bytes = values * sizeof(std::int32_t);
         if (!route_staging_ || route_staging_->size() < bytes) {
             route_staging_ = std::make_unique<PinnedHostBuffer>(bytes);
@@ -4259,6 +4269,14 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // property of the tier and not of the pool. So the covered shortcut is taken on the pool-only
     // path and nowhere else.
     bool covered = !placement_mode;
+    // A predicted ensure is fed another layer's route set. The shortcut below only asks whether
+    // every route it was given is resident; with a prediction that question is about the wrong
+    // set, and it can hold while the placement this bank published last describes a different
+    // assignment. Taking it leaves the miss kernel and the GEMM reading a stale table: the
+    // verdict sees no miss, and the layer reads another expert's row (or, when that slot is being
+    // restaged, bytes that decode to NaN - measured: pass 3, layer 1, every residual word NaN).
+    // A predicted ensure therefore always re-derives and publishes its placement.
+    if (devroute_pred) { covered = false; }
     probe.mark(4);
     // Count residency over EVERY route against EVERY run before the shortcut above can return: the
     // loop below breaks at the first route that is not held, which is what the shortcut needs but not
@@ -4406,7 +4424,8 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // Ledger 110 (item A): a Device-only step runs no policy at all, so `split_cpu_only_` stays empty
     // and every branch that reads it - the upload list, the pool set, the placement word - degenerates
     // to "not a member". Nothing else in the block below is bypassed for any other step.
-    if (cpu_path_switch() == CpuPathSwitch::On && host_ != nullptr && !distinct.empty() &&
+    if (!devroute_pred && cpu_path_switch() == CpuPathSwitch::On && host_ != nullptr &&
+        !distinct.empty() &&
         !device_only_step) {
         auto& control = policy_controller();
         if (!(control.link_gbps > 0.0)) {
@@ -5140,6 +5159,19 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     required_.reserve(values * split_.size());
     for (std::size_t index = 0; index < split_.size(); ++index) {
         const auto& run = split_[index];
+        if (devroute_pred) {
+            // port (sm_89): a prediction has to be uploaded, not just seated. A seat whose image has
+            // not arrived is a table row the GEMM can read, and the verdict word cannot see it - so
+            // the list the uploader takes is the held set, and prepare() drops the ones already in.
+            for (const auto expert : wanted[index]) {
+                if (!split_cpu_only_[index].empty() &&
+                    split_cpu_only_[index][static_cast<std::size_t>(expert)] != 0) {
+                    continue;
+                }
+                required_.push_back(ExpertCacheKey{run.bank, static_cast<std::uint32_t>(expert)});
+            }
+            continue;
+        }
         for (std::size_t i = 0; i < values; ++i) {
             const auto expert = static_cast<std::uint32_t>(route_ids[i]);
             if (!split_cpu_only_[index].empty() && split_cpu_only_[index][expert] != 0) {
@@ -5756,6 +5788,13 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         prev_routes_.assign(route_ids, route_ids + values);
         std::sort(prev_routes_.begin(), prev_routes_.end());
         prev_routes_.erase(std::unique(prev_routes_.begin(), prev_routes_.end()), prev_routes_.end());
+        // devroute: this call's ids are this bank's next prediction, and only a decode step has the
+        // same grid as the next one. A predicted call keeps the list it was given (it is the same
+        // list), so nothing here depends on the verdict.
+        if (!devroute_pred) {
+            devroute_prediction_.assign(route_ids, route_ids + values);
+            devroute_ready_ = true;
+        }
     }
     // The profile's write side on this form. The fused path dumps from its own ensure(); without this
     // trigger the gate/up/down form never wrote a snapshot at all, so NINFER_EXPERT_PROFILE_DUMP was
@@ -8337,7 +8376,87 @@ bool o1_skip_requested() {
     return requested;
 }
 
+// port (sm_89): stage 1 of device-side routing (NINFER_DEVROUTE). Two calls, one arm: the first
+// places the layer from the prediction and takes no synchronise, the second answers whether the
+// prediction covered every route the router actually produced. The verdict is a mapped word, so the
+// host reads it where it already waits (an event on the stream) instead of paying a D2H for the ids.
+bool ExpertStream::ensure_predicted(const void* device_ids, std::int32_t top_k, std::int32_t tokens,
+                                    cudaStream_t stream) {
+    if (cache_ == nullptr) { throw std::logic_error("expert stream is not attached"); }
+    // Not the split form, or no prediction for this grid: the arm is simply not available, and the
+    // exact path is one call away. No exception - the caller decides, not the stream.
+    if (!split_banks_ || !devroute_prediction_ready(top_k * tokens)) { return false; }
+    if (top_k > 0) { top_k_ = top_k; }
+    devroute_predicted_ = true;
+    const bool ok        = ensure_split(device_ids, top_k, tokens, stream, nullptr);
+    devroute_predicted_ = false;
+    return ok;
+}
+
+void ExpertStream::devroute_launch_miss(const void* device_ids, std::int32_t values,
+                                        cudaStream_t stream) {
+    if (!split_banks_ || device_ids == nullptr || values <= 0) { return; }
+    if (!devroute_miss_word_) {
+        devroute_miss_word_      = std::make_unique<PinnedHostBuffer>(sizeof(std::uint32_t), true);
+        devroute_miss_word_host_ = static_cast<std::uint32_t*>(devroute_miss_word_->data());
+        *devroute_miss_word_host_ = 0;
+        const cudaError_t err     = cudaHostGetDevicePointer(
+            reinterpret_cast<void**>(&devroute_miss_word_device_), devroute_miss_word_->data(), 0);
+        if (err != cudaSuccess) {
+            throw std::runtime_error(std::string("cudaHostGetDevicePointer failed: ") +
+                                     cudaGetErrorString(err));
+        }
+        if (bank_ == 0) {
+            std::fprintf(stderr, "[devroute] miss verdict word on (mapped) bank=%u\n", bank_);
+            std::fflush(stderr);
+        }
+    }
+    if (devroute_miss_capacity_ < values) {
+        devroute_miss_capacity_ = values;
+        devroute_miss_keys_buffer_ = std::make_unique<PinnedHostBuffer>(
+            static_cast<std::size_t>(values) * sizeof(std::int32_t), true);
+        devroute_miss_keys_host_ =
+            static_cast<std::int32_t*>(devroute_miss_keys_buffer_->data());
+        const cudaError_t err =
+            cudaHostGetDevicePointer(reinterpret_cast<void**>(&devroute_miss_keys_device_),
+                                     devroute_miss_keys_buffer_->data(), 0);
+        if (err != cudaSuccess) {
+            throw std::runtime_error(std::string("cudaHostGetDevicePointer failed: ") +
+                                     cudaGetErrorString(err));
+        }
+    }
+    if (devroute_verdict_event_ == nullptr) {
+        (void)cudaEventCreateWithFlags(&devroute_verdict_event_, cudaEventDisableTiming);
+    }
+    (void)cudaMemsetAsync(devroute_miss_word_device_, 0, sizeof(std::uint32_t), stream);
+    ops::moe_route_miss_keys(
+        static_cast<const std::int32_t*>(device_ids), static_cast<int>(values),
+        static_cast<const std::int32_t*>(split_mask_device(ExpertMatrixRole::Gate)),
+        static_cast<const std::int32_t*>(split_mask_device(ExpertMatrixRole::Up)),
+        static_cast<const std::int32_t*>(split_mask_device(ExpertMatrixRole::Down)),
+        static_cast<int>(count_), devroute_miss_word_device_, devroute_miss_keys_device_,
+        devroute_miss_capacity_, stream);
+    (void)cudaEventRecord(devroute_verdict_event_, stream);
+}
+
+std::uint32_t ExpertStream::devroute_wait_verdict() {
+    if (devroute_verdict_event_ == nullptr || devroute_miss_word_host_ == nullptr) { return 0; }
+    const cudaError_t err = cudaEventSynchronize(devroute_verdict_event_);
+    if (err != cudaSuccess) {
+        throw std::runtime_error(std::string("devroute verdict sync: ") + cudaGetErrorString(err));
+    }
+    const auto missed = *static_cast<volatile std::uint32_t*>(devroute_miss_word_host_);
+    devroute_misses_ += missed;
+    return missed;
+}
+
+std::span<const std::int32_t> ExpertStream::devroute_miss_keys() const noexcept {
+    return std::span<const std::int32_t>(devroute_miss_keys_host_,
+                                         static_cast<std::size_t>(devroute_miss_capacity_));
+}
+
 } // namespace ninfer::models::qwen3_5::execution
+
 
 
 

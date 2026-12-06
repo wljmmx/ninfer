@@ -301,6 +301,29 @@ void moe_expand_expert_placements(const std::uint32_t* placements, int count,
                                   std::uint64_t* host_offsets, std::int32_t* host_flags,
                                   cudaStream_t stream);
 
+// port (sm_89): stage 1 of device-side routing - the miss verdict for a predicted placement.
+//
+// The caller placed this layer's experts from a prediction and handed the router's ids to the Device
+// without reading them back. The tables it published say which experts have an address in all three
+// runs (the gate/up/down masks), so the same question the host used to answer from the ids - "does
+// every route of this layer resolve?" - is asked here instead, on the stream that published them.
+//
+// One thread per route value (`values` = top_k * tokens, so `tokens > 1` needs no special case). A
+// route misses when ANY run's mask says the expert has no address: the GEMM needs all three matrices,
+// which is exactly the rule ffn's host mask uses for the CPU half. Duplicate experts across tokens are
+// counted once per route value, so the count is the number of route entries the layer would have had
+// to hand to the host - the same number the host-side count produced.
+//
+// `miss_count` is one word (mapped host memory, so the host reads it without a second read-back) and
+// is ADDED to, not written: the caller zeroes it before the layer, and `miss_keys` (optional, at most
+// `max_keys` entries, also mapped) receives the raw expert ids in arrival order for diagnostics and for
+// seeding the next layer's prediction. Enqueues on `stream`; the host must synchronise (an event on
+// this stream is enough) before it reads either buffer.
+void moe_route_miss_keys(const std::int32_t* ids, int values, const std::int32_t* mask_gate,
+                         const std::int32_t* mask_up, const std::int32_t* mask_down, int count,
+                         std::uint32_t* miss_count, std::int32_t* miss_keys, int max_keys,
+                         cudaStream_t stream);
+
 // port (sm_89): S2 - expert id -> pool slot, on the Device (kernels/cuda/route_slots.cu).
 //
 // `slot_table` is one bank's exported table (ExpertCache::export_slots) as it sits in the Device

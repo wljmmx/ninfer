@@ -58,7 +58,45 @@ __global__ void expand_placements_kernel(const std::uint32_t* placements, int co
     }
 }
 
+// port (sm_89): stage 1 of device-side routing. A layer placed from a prediction has already published
+// the tables that say which experts have an address; this kernel asks them the question the host used
+// to answer from the read-back ids, so the ids no longer have to come back before the GEMM is issued.
+// A route resolves only when every run has it - the gate, up and down matrices are all read - which is
+// the same rule the host mask applied. Counted per route entry (top_k * tokens), so a c>1 layer counts
+// exactly what the host counted; the ids are also recorded, up to `max_keys`, for the next prediction.
+__global__ void route_miss_keys_kernel(const std::int32_t* __restrict__ ids, int values,
+                                       const std::int32_t* __restrict__ mask_gate,
+                                       const std::int32_t* __restrict__ mask_up,
+                                       const std::int32_t* __restrict__ mask_down, int count,
+                                       std::uint32_t* __restrict__ miss_count,
+                                       std::int32_t* __restrict__ miss_keys, int max_keys) {
+    const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + threadIdx.x;
+    if (i >= values) { return; }
+    const std::int32_t expert = ids[i];
+    if (expert < 0 || expert >= count) { return; }
+    const int e = static_cast<int>(expert);
+    const bool missing = (mask_gate != nullptr && mask_gate[e] == 0) ||
+                         (mask_up != nullptr && mask_up[e] == 0) ||
+                         (mask_down != nullptr && mask_down[e] == 0);
+    if (!missing) { return; }
+    const std::uint32_t at = atomicAdd(miss_count, 1u);
+    if (miss_keys != nullptr && static_cast<int>(at) < max_keys) {
+        miss_keys[at] = expert;
+    }
+}
+
 } // namespace
+
+void moe_route_miss_keys(const std::int32_t* ids, int values, const std::int32_t* mask_gate,
+                         const std::int32_t* mask_up, const std::int32_t* mask_down, int count,
+                         std::uint32_t* miss_count, std::int32_t* miss_keys, int max_keys,
+                         cudaStream_t stream) {
+    if (values <= 0 || ids == nullptr || count <= 0 || miss_count == nullptr) { return; }
+    constexpr int block = 128;
+    const int grid      = (values + block - 1) / block;
+    route_miss_keys_kernel<<<grid, block, 0, stream>>>(ids, values, mask_gate, mask_up, mask_down,
+                                                       count, miss_count, miss_keys, max_keys);
+}
 
 void moe_expand_expert_placements(const std::uint32_t* placements, int count,
                                   std::uint64_t pool_slot_bytes, std::uint64_t pool_bias_bytes,
