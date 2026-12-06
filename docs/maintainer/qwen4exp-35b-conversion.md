@@ -188,3 +188,38 @@ kPleRowBytes 90`，`supported_ple_table()` 要求 `width == 160`（Qwen3.8 的 2
 （128 → 72 B），投影行数 = `ple_embed_dim * kPleStreams + ple_embed_dim`。改动面在
 `ple/table.{h,cpp}`、`ple/row_reader.*`、`ple/prepare.*`、`ple/gpu.*`、`execution/ple_layer.cpp`
 和 PLE kernel 的启动参数；Qwen3.8 的数值在同一套公式下退化为今天的常量，因此可以保持逐位不变。
+## 5. 35B 落地链路（2026-12-07，逐阻塞点）
+
+从 `error: text: missing resource tokenizer.json` 到 `[ple] table … 160003584 rows x 128, supported`，
+共清了七个阻塞点。每个都是"引擎自己的契约"与"GGUF 的事实"之间的差异，记在这里以便下一个模型复用。
+
+| # | 引擎报错 | 事实 | 处理 |
+|---|---|---|---|
+| 1 | `missing resource tokenizer.json` | GGUF 只有 token 表，没有 tokenizer.json | 由 GGUF 合成五个文本资源（见 §5.1） |
+| 2 | `text/output_head: missing Use …` | 参考 artifact 的 uses 引用了本模型没有的参数 | `filter_uses(…, bound)` 只保留已绑定参数的授权 |
+| 3 | `text.output_hc_down.weight: unknown tensor format: ggml_q8_0` | `src/artifact/formats.cpp` 的 `kFormats` **没有** `ggml_q8_0` | `output_hc_*` 先反量化成 bf16（a16 mixer 只吃 bf16），其余 Q8_0 转 `q8_g32_fp16`（码字与 fp16 尺度逐字节保留） |
+| 4 | `missing logical parameter text/layers/0/gdn/query` | 35B 把 GDN 输入投影融成 `attn_qkv_gate [12288, 2048]` | 按声明的头几何切片：query 2048、key 2048、value 4096、z 4096 |
+| 5 | `missing … gdn/a_projection` | GGUF 的 `ssm_beta_alpha` 是 **beta 在前**，引擎要求 A‖B | 父张量里交换一次两半，A 取 `[0, rank*cols)`、B 取 `[rank*cols, 2*rank*cols)` |
+| 6 | `input projection: unsupported multi-parent geometry` | `src/ops/weight_input.cpp` 只接受单父张量、且顺序 q,k,gate,v、格式 `Q8_G32_FP16` | 新增 `fuse_attention_projection()`：把 `attn_q`(8192 行) 与 `attn_k/v` 拼成一个 `attn_qkv` 父张量；第 40 层原为 Q5_K，先加宽到 Q8（唯一一处偏离，已在文档标注） |
+| 7 | `invalid config … unknown member gguf.qwen3_5.attention.compress_ratios` | 配置是扁平、按族拥有的 schema | 转换器直接输出该 schema（见 §2） |
+
+### 5.1 tokenizer.json 的关键一条：内联标签不是 special
+
+`src/models/qwen3_5/frontend/frontend.cpp:586-605` 会编码 `kThinkingControl`，再用
+`skip_special_tokens=true` 解码，要求结果里仍能看到 `</think>`。若把 `<think>`/`</think>`
+标成 `special: true`，解码时被跳过，启动即失败：
+`error: Qwen tokenizer cannot present the canonical thinking control suffix`。
+
+参考 artifact 的 `added_tokens` 里，六个内联标签的 `special` 是 **false**：
+`<tool_call> </tool_call> <tool_response> </tool_response> <think> </think>`。
+其余 27 个（`<|im_start|>`、`<|vision_start|>`、`<tts_pad>` 等）为 true。
+合成器按此规则输出，35B 与 3.8 的 vocab/merges 逐项一致（248,044 / 247,587），
+唯一差异就是这六个标志位。
+
+### 5.2 已知的另一处硬编码几何（未完成）
+
+`src/ops/gated_residual/geometry.h:4` 把 `kWidth/kStreams/kRank` 固定成 2560/4/320，
+35B 是 2048/4/256，因此 `hc_mix` 的 `describe_matrix` 报
+`invalid compact BF16 weight metadata`。修法与 PLE 行宽同构：几何改成运行期对象
+（`HcGeometry hc_geometry()` + `set_hc_geometry(width, rank)`，默认值等于旧常量），
+由 `parameters.cpp` 在读到 `hidden_size`/`hc_lowrank` 时设置。此项进行中。
