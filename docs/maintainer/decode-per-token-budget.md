@@ -162,3 +162,20 @@ per row (split-K across warps or blocks, then a shared reduce) - that bucket alo
 launches and 0.25 GB per token at 325 GB/s - and fold the 24 per-token n=512 launches
 (63.6 GB/s, 0.35 ms) into their producers. Neither changes numerics if the reduce is ordered
 the same way, which the 24-id gate and the 200-token id comparison can check.
+
+### Split-K was tried in both forms; neither pays
+
+Two shapes of split-K were measured against the shipped `gemv_v0` at every launch shape
+(`H:\dshworkfiles\bench_cc.cu`, `BENCH_SPLIT` / `gemv_v3`):
+
+* **Two-pass** (`gemv_v2`): chunk partials to global, then a reduce kernel. Always slower, even
+  at `splits=1` (n=2048: 174 GB/s vs 346 for the shipped form). At 6-13 us per launch the second
+  kernel costs more than the parallelism it buys.
+* **In-block** (`gemv_v3`, four warps per row, one block per row, shared reduce): n=512
+  81 -> 106 GB/s (+30%), n=2048 363 -> 346 (flat), n=2560 280 -> 386, n=6144 540 -> 504 (-7%).
+  Applied as a small-n-only launch rule it buys roughly 0.1 ms of the 5.17 ms, and it needs a
+  different geometry per shape.
+
+Conclusion: the small-n shapes are bound by how many kernels the token needs, not by how each
+kernel is shaped. Cutting that count is the launch/graph line, not a GEMV rewrite - which is also
+what the 1,060-1,272 launches per token and the ~5 ms of inter-layer host gap already say.
