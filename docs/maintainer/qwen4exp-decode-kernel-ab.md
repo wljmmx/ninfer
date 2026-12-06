@@ -72,8 +72,82 @@ P1 因此只在「某族明显慢于 Strata 且能被 P4 的图吃进去」时�
 而 decode 每层只要 3.4 µs。prefill 侧的问题不是 kernel 结构而是被调次数与形状（4,052 token 只发了 24 次），
 那属于 P1.4「prefill 主循环只比内核」的射程，届时与 Strata `split/src/engine_common.cu` 的窗口划分一起看。
 
-## 2. P1.2 decode MoE —— 待填
+## 2. P1.2 decode MoE：NInfer `routed_swiglu` vs Strata `native_mmvq` / `s2_expert_grouped` —— **保留结构，移植「特化 vec-dot + 量化激活」，落 P6.1**
 
-## 3. P1.3 decode 线性 —— 待填
+### 2.1 NInfer 实测
+
+| 内核 | 每 token 发射 | 总耗时 | 单次 | 每 token |
+|---|---:|---:|---:|---:|
+| `routed_swiglu_gate_up_kernel` | 48 | 49.46 ms / 1,920 次 | **25.8 µs** | 1.24 ms |
+| `routed_swiglu_down_kernel` | 48 | 33.61 ms / 1,920 次 | **17.5 µs** | 0.84 ms |
+| 合计（差分法口径） | 96 | — | — | **1.75 ms = 17.7% 内核时间** |
+
+字节账（artifact 是 iq3_xxs，专家体约 1.26 MB：gate+up 0.84 MB、down 0.42 MB，与 run 里
+`[experts] slot_bytes=1048576` 的 1 MiB 槽位一致）：每 token 328 条路由（8 专家 × 41 层）× 1.26 MB
+≈ **413 MB 专家权重读取**，1.75 ms 走完 ≈ **235 GB/s**，只有本机 prefill 同口径（1,007 ms / 19.9 GB）
+的 1/5，也远低于 4090 的 1,008 GB/s 峰值。
+
+### 2.2 现结构（源码事实）
+
+- `src/ops/moe/ggml/ggml_experts.cu` 文件头：路由**串行走**（无原子、无路由序依赖），每条路由的 gate/up 行
+  「就地解码」（decode in place）后点积，SiLU 积舍入到 BF16 再交给 down。
+- decode 走非分组分支：`gate_grid = ((I + tile − 1)/tile, tokens×top_k)`、`down_grid = ((H + tile − 1)/tile, tokens)`；
+  且 `tile = tokens <= 8 ? warps_per_block : rows`（`rows=128`、`warps_per_block=4`，`:2524-2536`），
+  即 M=1 时 **每个 warp 负责 4 行**，gate/up 变成 128×8 = 1,024 个 CTA。
+  源码注释已经把这条路量过了：「旧 tile 下 down 20 CTAs、407 µs / 12.8 MB = 31 GB/s，占卡 3%」，
+  说明**占空比这一课 NInfer 已经补过**，不欠 Strata。
+- 剩下的差距在**点积本身**：通用「解码成 BF16 再点」不产生 `__dp4a`，也不做 llama.cpp 式激活量化。
+
+### 2.3 Strata 两条实现
+
+| 文件 | 做法 | 与本 artifact 的关系 |
+|---|---|---|
+| `engine/src/kernels/cuda/native_mmvq.cu`（211 KB） | llama.cpp `ggml/src/ggml-cuda/{quantize,vecdotq,mmvq}.cu` 的移植：激活先量化成 q8_1，再对每种量化格式用**特化 vec-dot**（Q4_K/Q5_K/Q6_K 走表查 + dp4a），一块 4 行/warp | 与 NInfer 的 `ggml::routed_swiglu` 同族，但 NInfer 是「就地解码 + 浮点点积」 |
+| `engine/src/kernels/cuda/s2_expert_grouped.cu`（76 KB） | 自家 Q2_0 blob：`__dp4a` 做 INT8×INT8，两个和（Σc_j·x̂_j 与 Σx̂_j）都能用整数精确累加，标量只在每 32/64 元素乘一次 | **本 artifact 用不上**：它是 Q2_0 专用，我们是 iq3_xxs/Q4_K/Q5_K |
+
+### 2.4 结论
+
+- **结构保留**：M=1 的 4 行/warp、每路由一 CTA、串行路由、BF16 交接，这套 NInfer 已经和 Strata 同代，
+  而且注释里带着自己的实测取舍（31 GB/s → 1,024 CTAs）。
+- **要移植的是点积**：`native_mmvq` 的「激活量化一次 + 按格式特化 vec-dot（dp4a）」。
+  实测依据：235 GB/s vs prefill 同口径 ~5× 更高，说明瓶颈不在字节而在每字节的 ALU/traffic 比。
+- **落点**：不在 P1 里改，因为改点积必然动数值边界（激活量化会引入舍入），而 24-id 门禁要求逐位不变；
+  正确顺序是先由 P8（dtype 矩阵 + 每种格式的 oracle）给出「量化激活的数值许可」，再由 P6.1（occupancy/split-K）
+  把特化 vec-dot 落进 `ggml_experts.cu`。**登记为 P6.1 的输入**，目标：该族 1.75 → ≤0.6 ms/token。
+
+
+## 3. P1.3 decode 线性：NInfer `ggml::linear` vs 分组 mmvq —— **保留分解、记为数值许可项（P8 → P6.1）**
+
+### 3.1 NInfer 实测
+
+- `ggml_linear_kernel` **204 次/token、2.85 ms/token**（28.9% 内核时间），单次 **14.0 µs**。
+- 另有两条非 ggml 线性内核同族分摊：`bf16_a16_gemv` 98 次/token（0.92 ms）、
+  `q5_rowsplit_gemm_simt` 96 次/token（0.96 ms），已在「other」里。
+- 字节账：一次 2,048 行 × 2,048 列、Q4_K（0.5625 B/elem）= 2.36 MB，14.0 µs ⇒ **≈168 GB/s**，
+  是 4090 峰值的 1/6。结合 P0.2 的 n 档分布（n6144 占 68% 字节、n2048 占 18%、n1536 档为空），
+  该族在 decode 是**按行发射**（每 CTA `kWarpsPerBlock = 4` 行），字节不成问题，瓶颈在每字节的 ALU。
+
+### 3.2 两边其实是同一套分解
+
+- NInfer `src/ops/linear/ggml/ggml_gemv.cuh` 头注释自述：「一个 warp 一行输出、一个 lane 一个 32 值组，
+  解码不物化块，而是在寄存器里累加 dot(decode(group), x)」，并明确写到
+  **「That is the decomposition strata uses for the same encodings（`dequant_bf16.cu` 的 `group32`），
+  以及 llama.cpp 的 `vec_dot_*`」**；启动器 `ggml_linear.cu` 是「one warp per output row、`kWarpsPerBlock` rows per CTA」。
+- Strata `native_mmvq.cu` 是 llama.cpp `mmvq.cu` + `vecdotq.cuh` 的移植，同一分解，差别在**点积内核**：
+  llama.cpp 把激活先量化成 q8_1，权重按格式用 `__dp4a` 做 INT8×INT8，标量每 32/64 元素乘一次；
+  NInfer 走**块解码 + binary32 累加**（`ggml_gemv.cuh`：「the accumulation is binary32 in group order,
+  like `src/core/ggml_dequant.h` followed by a float dot」），
+  并由 `tests/ops/test_ggml_linear.cpp` 把它钉在宿主参考实现上。
+
+### 3.3 结论
+
+- **结构不移植**：一比一分解、一 warp 一行、32 值一组，两边同源；NInfer 的版本还多了 sm_89 MMA 路径
+  （`ggml_linear_mma_kernel`，`kMmaCols = 64`，decode 因列数不足 64 不触发）。
+- **差距是数值契约，不是内核形状**：dp4a 路线要求「激活量化成 int8」并放弃「块解码 + binary32」的逐位可比性，
+  一旦改，24-id 门禁与 PPL/dump 都可能移动。按 AGENTS.md「先有独立 oracle 再动数值语义」，
+  正确顺序是：P8 先给每种容化格式的 oracle 与数值预算 → 再由 P6.1 实现 dp4a 化。
+- **登记为 P8 的输入 + P6.1 的输入**，目标：该族 2.85 → ≤1.0 ms/token（168 GB/s → ≥450 GB/s）。
+- 顺带记一笔：`n1536` 档在整段测量里 0 次调用，说明该形状在本模型 decode 路径上不存在，
+  后续按 n 档做 kernel 选择（P5.3）时不必为它准备分支。
 
 ## 4. P1.4 prefill 主循环 —— 待填

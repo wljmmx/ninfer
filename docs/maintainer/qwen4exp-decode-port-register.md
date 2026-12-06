@@ -38,6 +38,9 @@
 |---|---|---|---|---|
 | P1.1 | 完成 | decode 注意力**保留，不移植**：NInfer `qsa` 实测 0.14 ms/token（短上下文）、0.10 ms/token（4K），全家合计仅占内核 1.4%；Strata 文件头自述其旧版 0.3–0.5 ms/**层**（4K），新版的 split-K(chunk 64/256 线程) + 页表直读 + 多头共享 chunk 三条设计 NInfer 已全部具备，且额外覆盖 rk 全系与 V 切片。移植只会丢掉格式覆盖 | `dec40−dec8`：`qsa_attention` 4.4 ms/32 token；`dec4k−pre4k`：(138.2−137.4)/8；`dec4k` 里 `qsa_attention` 204 次调用含 24 次 prefill；4K prefill 单次 `sparse_gqa_mma_kernel` 5.72 ms（137.32 ms/24）转 P1.4；对照源码 `H:\TeleAgentWorks\.temp\strata-official\engine\src\kernels\cuda\qsa_decode_attn.cu` 与 `include/strata/kernels/qsa_decode_attn.hpp` 头注释；本仓 `src/ops/softmax_attention/qsa/sparse_gqa_launch.cu` | 见下条提交 |
 
+| P1.2 | 完成 | decode 路由 MoE **保留结构**（一 warp 四行、每路由一 CTA、串行路由、BF16 交接，NInfer 已自带 31 GB/s → 1,024 CTA 的实测取舍），只把 Strata/llama.cpp 的「激活量化 + 按格式特化 dp4a vec-dot」记为 **P6.1 输入**；实测 48 次 gate_up（25.8 µs）+ 48 次 down（17.5 µs）= **1.75 ms/token**，对应 ≈413 MB 专家字节 ⇒ ≈235 GB/s，是 prefill 同口径的 1/5 | `dec40−dec8`；`routed_swiglu_gate_up_kernel` 49.46 ms/1,920、`routed_swiglu_down_kernel` 33.61 ms/1,920；源码 `src/ops/moe/ggml/ggml_experts.cu:2524-2536`（`tile = tokens<=8 ? 4 : 128`）与文件头；对照 `strata-official/engine/src/kernels/cuda/native_mmvq.cu`、`s2_expert_grouped.cu` | 见下条提交 |
+| P1.3 | 完成 | decode 线性**结构保留**：NInfer `ggml_gemv.cuh` 与 Strata `native_mmvq`／llama.cpp `vec_dot_*` 是同一套「一 warp 一行、一 lane 一个 32 值组」分解，NInfer 只是用「块解码 + binary32」换逐位可比性；实测 204 次/token、2.85 ms/token、单次 14.0 µs ⇒ ≈168 GB/s（峰值 1/6），瓶颈在每字节 ALU。dp4a 化属数值契约变更，须先由 **P8** 给 oracle 许可，再由 **P6.1** 落地 | `dec40−dec8`：`ggml_linear_kernel` 444.31−352.98 = 91.33 ms/32；`src/ops/linear/ggml/ggml_gemv.cuh` 头注释与 `ggml_linear.cu:33,127`（`kWarpsPerBlock=4`、`grid=(n+3)/4`）；P0.2 的 n 档分布 | 见下条提交 |
+
 ## 门禁冻结值（P0 结束时）
 
 | 模型 | 口径 | 冻结值 |
