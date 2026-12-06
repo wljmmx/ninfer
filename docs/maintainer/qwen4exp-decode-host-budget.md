@@ -93,3 +93,22 @@ build-win\apps\ninfer.exe R:\model\qwen4exp\qwen4exp-iq3_xxs-v6.ninfer \
 | `.temp/p6/dv96.log`、`dv96_gate.log`、`dv96_p21.log`、`p96_p21.log` | DEVROUTE 两臂 × 两池 |
 | `.temp/p6/p6_alias.log` | 别名 + 静态座位 |
 | `.temp/p6/launch_probe.cu` / `launch_probe.exe` | 发射地板 |
+## 七、`ids` 回读没有"便宜形态"（P4.6 追加，2026-12-07 00:5x）
+
+拿到 `ids = 0.28 ms/层` 之后的第一直觉是"调用太多"：`RouteIdsPipeline::issue()` 一次走
+`cudaEventRecord` + `cudaStreamWaitEvent` + `cudaMemcpyAsync` + `cudaEventRecord` 四次调用。
+两刀都试了，都不动：
+
+| 臂 | 形态 | tok/s（两次） | host_submit | ids/层 |
+|---|---|---|---|---|
+| 基线 | 4 次调用（独立 copy 流） | 31.4 / 33.3 | 20.2–21.3 ms | 0.235–0.311 |
+| `NINFER_ROUTE_IDS_FORCE=1` | 强制走 pinned 流水线（越过 miss≥50% 条款） | 32.5 / 33.0 | 19.6–20.4 | 0.233–0.295 |
+| `NINFER_ROUTE_IDS_FOLD=1` | 折叠到 2 次调用（copy 骑 compute 流） | 32.9 / 33.4 | 19.7–20.4 | 0.219–0.298 |
+
+三者在噪声内。结论：**成本不在调用数，也不在 copy 引擎，而在"让主机看见设备进度"这件事本身**
+——与 `ffn.cpp:510-515` 里那段注释的结论一致（"removing it needs the host to stop observing"）。
+唯一真正把它归零的是 `NINFER_DEVROUTE`（0.28 → 0.036 ms/层），代价是 miss 重取（见 P4.7）。
+两个实验开关已在验证后撤回，未进主线；`git diff` 为空，二进制已重编。
+
+由此把关键路径定死：**发射数**。1,115 次 × 4.87 µs = 5.4 ms 是地板，且在 `host_submit` 里占 27%；
+P5 的合并发射是唯一还能在没有新机制的前提下拿到的量。
