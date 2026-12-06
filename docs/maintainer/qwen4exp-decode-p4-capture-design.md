@@ -88,6 +88,25 @@ H2D 拷贝的尺寸分布把 290 次拆开（同一次运行的 copy 活动表�
 **P4.5 验收**：24-id / 4K-id / PPL 58.1452 / dump `e54f9cb14ec24e33` 全绿；
 `host_submit ≤ 2 ms`；decode 单流相对 21.5 有实质提升；prefill 不许退位（prefill 仍走暂存 + payload 级 arena）。
 
+## 2点六、P4.1 实现规格（静态落座）
+
+**问题**：host tier 是 window cache。一个尚未落座的专家在这次发布里是「absent」，落座后变成 host seat；
+座位还会在专家之间搬（实测 bank 1 的 24 token：607 次位置变化，形如 \-1 -> 10737\（absent→host）、
+\10793 -> 11007\（host 座位搬迁））。于是每 (层, bank) 每步都要重发 2 KiB 放置表 + 一次展开 kernel。
+
+**事实**：两级合计恰好一人一座——\gpu=24704\ + \host_cache=49024\ = **73728** = payload，
+且池的一侧已经在 \NINFER_EXPERT_RESIDENCY=hot\（默认）下把每个 bank 的窗口钉在 home run 上。
+
+**方案**：\NINFER_HOST_STATIC_SEATS=1\（默认关，关时必须是零影响）
+1. 池按 home run 固定每 bank 的座位（已有行为，不新增逻辑）；
+2. host tier 给每个「池不持有」的 (bank, expert) **一次性**分配固定座位，此后不驱逐、不搬迁；
+   \slot_of\ 永久返回该座位，\snapshot_slots\ 在第一个 decode 步之后不再变化；
+3. 若 arena 装不下补集（启动日志 \[preheat] … refused\ > 0），模式必须回落到今天的行为并打一行说明，
+   不允许静默降级；
+4. 启动打印一行 \[host] static seats: N experts pinned to fixed slots, M banks, refused=0\。
+
+**验收（可判定）**：同一 bank 的位置变化行数从 607 → **≤3**；每 token 的 2 KiB 放置表发布从 123 → ≤3；
+\host_submit\ 从 44–56 ms → **≤30 ms**；24-id、4K-id 逐位不变；PPL 58.1452、dump e54f9cb14ec24e33 不变。
 ## 3 预期与风险
 
 - 预期：墙从 `max(host_submit, gpu_span)` 变成 `gpu_span`。今天 `gpu_span ≈ 44.9 ms` 里含大量等待，
