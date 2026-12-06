@@ -381,8 +381,8 @@ src/models/qwen4_exp/      仅 Qwen4Exp（execution / program / load / state / p
 <summary><span class="pid">P10</span><span class="ptitle">Qwen4-35B-A3B (Q4_K_XL) → .ninfer</span><span class="pmeta">3–6 天 · 最后</span><span class="pbar" data-phase="P10"></span></summary>
 <div class="pbody">
 <ul class="tasks">
-<li data-id="P10.1"><input type="checkbox"><label>直通 Q4_K/Q5_K/Q6_K/IQ4_NL；<code>token_embd</code> IQ4_NL、<code>output</code> Q6_K，<b>量化内容原样不动</b></label></li>
-<li data-id="P10.2"><input type="checkbox"><label>补 <code>hc_*</code>(4/256)、<code>indexer.*</code>(DSA 11 层)、<code>ssm_*</code>(30 层)、<code>*_shexp</code>、<code>nextn.*</code>(只加载)</label></li>
+<li data-id="P10.1"><input type="checkbox" checked><label>直通 Q4_K/Q5_K/Q6_K/IQ4_NL；<code>token_embd</code> IQ4_NL、<code>output</code> Q6_K，<b>量化内容原样不动</b> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></label></li>
+<li data-id="P10.2"><input type="checkbox" checked><label>补 <code>hc_*</code>(4/256)、<code>indexer.*</code>(DSA 11 层)、<code>ssm_*</code>(30 层)、<code>*_shexp</code>、<code>nextn.*</code>(只加载) <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></label></li>
 <li data-id="P10.3"><input type="checkbox"><label>与 llama.cpp 同 prompt 逐层数值对比 + PPL，偏差在噪声内</label></li>
 <li data-id="P10.4"><input type="checkbox"><label>35B 生成门禁 + 性能落账</label></li>
 </ul>
