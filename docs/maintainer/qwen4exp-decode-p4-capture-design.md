@@ -148,3 +148,21 @@ H2D 拷贝的尺寸分布把 290 次拆开（同一次运行的 copy 活动表�
 - P4 取代 P3.1–P3.3 成为关键路径（P3 的结论已登记）。
 - P4 完成后，P5（发射合并）从「省 10.8 ms 发射」变成「给 host 读让路」，优先级随 P4.3 的实测决定。
 - P0.8（arena 低于 payload 会静默算错）在静态放置下自然消解：放置覆盖全专家后，不存在「装不下」的状态。
+
+## 四、结论：本模型不能整步 capture（P4.2/P4.3 推后，P4.6 接替）
+
+整步 capture 的前提是“每个专家都有固定地址”，也就是全部 73,728 个专家同驻。实测几何：
+
+| 项 | 数值 | 来源 |
+|---|---|---|
+| Device 池 | 24,704 槽 / 14,829 MiB | `[budget] experts: gpu=24704` |
+| 宿主张量 | 49,024 槽 / 32,018 MiB | `[host] pinned prefix: pinned=32018 MiB` |
+| 两者之和 | **73,728 = payload 全部专家** | 同上 |
+| 用户约束 | 宿主张量 ≤21–23 GiB（m01196） | 会话约束 |
+| 缺口 | 16,099 个专家（约 8.7 GB） | 24,704 + 32,925 − 73,728 |
+
+`[pool] SUM entry=40.0 GB slots=45.8 GB ratio=1.14` 也说明 payload 本身就是 40 GB 量级，超过 15 GB 池 + 21.5 GiB 张量。
+
+Strata 在同样的处境下也是关图的（`engine/src/qwen35/q36_engine.cu:4347 E.use_graph = false;   // the host takes part in every layer`），所以这不是移植缺失，而是“模型大于两段常驻”这条路线本身的边界。
+
+⇒ 100 tok/s 只能靠减少主机工作与重叠拷贝实现（P4.6 / P5.x）：把 1,115 次发射压到 ≤200、把 ensure_split 的 8–15 ms 摊掉。dense 27B 的 capture A/B（`host_submit` 0.1 对 44 ms）仍是这条结论的对照证据。
