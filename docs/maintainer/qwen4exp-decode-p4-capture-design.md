@@ -33,6 +33,42 @@ P3 的测量把 100 tok/s 的障碍定位在 **host 提交**（`host_submit=44�
    `[experts] host tier slots=49024 (49024 routed + 0 read-ahead) … form=gate/up/down` 说明两个 tier 是
    互补切分，天然可以做成静态放置。
 
+## 二点五、每 token 的 host 明细（P4.0b，实测）
+
+`[stage] round` 说 host 每 token 花 44–56 ms，这一节回答「花在哪」。数据源是同一份 decode 轨迹
+（`.temp/p1/nsys_dec40`，40 个 decode token + 55 token 的 prefill），SQL 在 `.temp/p1/api_budget.py`
+与 `.temp/p1/copy_sizes.py`。
+
+CUDA runtime API 合计 **9,272 ms / 144,277 次调用**，其中启动期一次性项 5,811 ms（`cudaHostRegister`
+1 次 3,978 ms、`cuLibraryLoadData` 1 次 1,377 ms、`cudaHostUnregister` 328 ms、`cuLibraryUnload` 128 ms），
+剩下的按时长排：
+
+| API | 调用数 | 合计 CPU | 每次 | 摊到每 token |
+|---|---|---|---|---|
+| `cudaMemcpyAsync` | 11,584 | 1,132 ms | 97.8 µs | **290 次 / 28 ms** |
+| `cudaEventSynchronize` | 1,147 | 979 ms | 853 µs | 29 次 / 24 ms（是等待，不是 CPU） |
+| `cudaLaunchKernel` | 45,153 | 478 ms | 10.6 µs | **1,129 次 / 12 ms** |
+| `cudaMemcpy`（同步） | 508 | 271 ms | 534 µs | 13 次 / 7 ms |
+| `cudaStreamSynchronize` | 2,010 | 44 ms | 22 µs | 50 次 / 1 ms |
+| `cudaMemcpyBatchAsync` | 1,192 | 32 ms | 27 µs | 30 次 |
+
+H2D 拷贝的尺寸分布把 290 次拆开（同一次运行的 copy 活动表）：
+
+| 字节 | 次数 | 说明 |
+|---|---|---|
+| **2,048** | **7,188** | **放置表（512 专家 × 4 B），每 (层, bank) 每步一次 = 123 次/token** |
+| 461,056 / 705,280 / 922,112 / 423,168 / 525,824 / 474,368 | 282 / 252 / 236 / 206 / 168 / 148 | 专家本体（按量化类型变长） |
+| 6,553,600 / 6,635,520 | 98 / 88 | 6.25–6.33 MiB 的批量拷贝（KV 页 / 暂存） |
+| 4,096 / 4 / 20,480 | 144 / 136 / 100 | 环偏移表、计数器、掩码 |
+
+**结论（P4.1 的直接理由）**：每 token 290 次 H2D 里 **123 次是 2 KiB 的放置表**，每次都跟着一次
+`moe_expand_expert_placements` 发射。它的存在理由只有一个——放置会变。放置一旦静态，这 123 次拷贝 +
+123 次展开发射、以及 `changed` 分支里的全部 host 记账一起消失；按上表的口径这是每 token
+**约 12–15 ms 的 host 时间**（`cudaMemcpyAsync` 部分），是 44–56 ms 里最大的一块可单独摘掉的部分。
+
+判决标准写进 P4.1 的验收：`[stage] round: host_submit` 必须从 44–56 ms 降到 **≤30 ms**，且
+`cudaMemcpyAsync` 的每 token 次数从 290 降到 **<70**（只剩专家本体与 KV），同时 24-id / 4K-id 逐位。
+
 ## 2 路线（P4.1–P4.5）
 
 **P4.1 静态放置**：把「本 context 的专家 → 地址」从按步重排改成启动时定一次。
