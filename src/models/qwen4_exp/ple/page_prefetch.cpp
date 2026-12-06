@@ -25,7 +25,7 @@ std::uint64_t since(Clock::time_point begin) {
 
 } // namespace
 
-PagePrefetch::PagePrefetch(const PleTableSource& table, std::uint32_t job_pages,
+PagePrefetch::PagePrefetch(const ple::TableSource& table, std::uint32_t job_pages,
                            std::size_t lookahead_bytes, std::uint32_t lanes,
                            std::uint32_t chunk_pages)
     : table_(table), job_pages_(std::max<std::uint32_t>(job_pages, 1)),

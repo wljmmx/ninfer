@@ -134,7 +134,7 @@ struct RowReader::Impl {
         bool required = false, bound = false;
     };
 
-    const PleTableSource& table;
+    const ple::TableSource& table;
     std::uint32_t owner_rows, part_capacity, read_bytes = 4096;
     std::vector<Owner> owners;
     std::vector<Target> targets;
@@ -170,7 +170,7 @@ struct RowReader::Impl {
     std::uint64_t map_probe_ns   = 0;
     std::uint32_t map_probe_pages = 0;
 
-    Impl(const PleTableSource& table, std::uint32_t count, std::uint32_t per_owner,
+    Impl(const ple::TableSource& table, std::uint32_t count, std::uint32_t per_owner,
          std::uint32_t depth, std::size_t cache_bytes, bool io_cached)
         : table(table), owner_rows(per_owner),
           // Further segments start at a V3 file's 4 KiB-aligned payload prefix, so only the
@@ -427,7 +427,7 @@ struct RowReader::Impl {
     }
 };
 
-RowReader::RowReader(const PleTableSource& table, std::uint32_t owners,
+RowReader::RowReader(const ple::TableSource& table, std::uint32_t owners,
                      std::uint32_t rows_per_owner, std::uint32_t io_depth, std::size_t cache_bytes,
                      bool io_cached)
     : impl_(std::make_unique<Impl>(table, owners, rows_per_owner, io_depth, cache_bytes,

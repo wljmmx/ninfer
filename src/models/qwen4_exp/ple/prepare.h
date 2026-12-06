@@ -94,7 +94,7 @@ struct PleHostEmbedding {
 // The worker alone hashes, reads, decodes and publishes output; it never calls CUDA.
 class PlePrepareService {
 public:
-    PlePrepareService(const PleTableSource&, std::int32_t eos, PlePrepareOptions,
+    PlePrepareService(const ple::TableSource&, std::int32_t eos, PlePrepareOptions,
                       std::span<const MemorySpan> outputs);
     ~PlePrepareService();
     PlePrepareService(const PlePrepareService&)            = delete;

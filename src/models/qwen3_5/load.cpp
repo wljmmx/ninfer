@@ -18,7 +18,7 @@ struct LoadPlan::Impl {
     artifact::MaterializationPlan materialization;
     FrontendResources resources;
     InstanceInfo info;
-    std::shared_ptr<const qwen4_exp::PleTableSource> ple_table;
+    std::shared_ptr<const ple::TableSource> ple_table;
     std::int32_t ple_eos         = -1;
     bool experts_per_object      = false;
     ExpertPriorityTable expert_priority;
@@ -50,7 +50,7 @@ std::span<const WeightUse> LoadPlan::uses(WeightId id) const {
 
 bool LoadPlan::experts_per_object() const { return impl_->experts_per_object; }
 
-const std::shared_ptr<const qwen4_exp::PleTableSource>& LoadPlan::ple_table() const {
+const std::shared_ptr<const ple::TableSource>& LoadPlan::ple_table() const {
     return impl_->ple_table;
 }
 

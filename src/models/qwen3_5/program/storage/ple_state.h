@@ -2,14 +2,11 @@
 
 #include "core/device.h"
 #include "core/tensor.h"
+#include "models/common/ple.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-
-namespace ninfer::models::qwen4_exp {
-class PleTextStage;
-} // namespace ninfer::models::qwen4_exp
 
 namespace ninfer::models::qwen3_5::execution {
 class Parameters;
@@ -21,7 +18,7 @@ namespace ninfer::models::qwen3_5::detail {
 // preparation service and one layer runtime per block that carries PLE. Null when the config
 // declares no PLE. It is a free function because the owner is the Program, not the pass: the
 // nine-column history and each slot's two-token hash tail have to outlive a single TextContext.
-[[nodiscard]] std::unique_ptr<qwen4_exp::PleTextStage>
+[[nodiscard]] std::unique_ptr<ple::Stage>
 make_ple_stage(const execution::Parameters& parameters, const DeviceContext& context,
                std::uint32_t prefill_chunk);
 
@@ -40,18 +37,18 @@ make_ple_stage(const execution::Parameters& parameters, const DeviceContext& con
 // from an all-+0 history and EOS hash tail" rule, applied when a lane is handed to another request.
 class PleProgramState {
 public:
-    explicit PleProgramState(std::unique_ptr<qwen4_exp::PleTextStage> stage) noexcept;
+    explicit PleProgramState(std::unique_ptr<ple::Stage> stage) noexcept;
     ~PleProgramState();
     PleProgramState(const PleProgramState&)            = delete;
     PleProgramState& operator=(const PleProgramState&) = delete;
 
     [[nodiscard]] bool present() const noexcept { return stage_ != nullptr; }
 
-    [[nodiscard]] qwen4_exp::PleTextStage& stage() {
+    [[nodiscard]] ple::Stage& stage() {
         return *stage_;
     }
 
-    [[nodiscard]] const qwen4_exp::PleTextStage& stage() const { return *stage_; }
+    [[nodiscard]] const ple::Stage& stage() const { return *stage_; }
 
     // The pass-level half of a window. `deferred` marks a verify rectangle, whose acceptance the
     // verifier publishes after the pass: its window stays open until commit_verify() or the round's
@@ -82,7 +79,7 @@ public:
     void reset_lane(std::int32_t lane, CudaExecutionView execution);
 
 private:
-    std::unique_ptr<qwen4_exp::PleTextStage> stage_;
+    std::unique_ptr<ple::Stage> stage_;
     bool open_            = false;
     bool deferred_        = false;
     std::int32_t tokens_  = 0;

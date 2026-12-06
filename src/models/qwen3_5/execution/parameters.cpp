@@ -1,7 +1,6 @@
 #include "models/qwen3_5/execution/parameters.h"
 
 #include "models/qwen3_5/execution/expert_stream.h"
-#include "models/qwen4_exp/execution/ple_layer.h"
 
 #include "core/arena.h"
 #include "core/weight_view.h"
@@ -750,9 +749,9 @@ public:
     PleParameters ple(const PleWeights& w, const std::string& parameter) const {
         const auto& key   = model_.weight(w.key);
         const auto& value = model_.weight(w.value);
-        const auto rows   = std::uint64_t(qwen4_exp::kPleProjectionRows);
-        const auto width  = std::uint64_t(qwen4_exp::kPleWidth);
-        if (key.view.shape != std::vector<std::uint64_t>{std::uint64_t(qwen4_exp::kPleChannels),
+        const auto rows   = std::uint64_t(ple::kPleProjectionRows);
+        const auto width  = std::uint64_t(ple::kPleWidth);
+        if (key.view.shape != std::vector<std::uint64_t>{std::uint64_t(ple::kPleChannels),
                                                          width} ||
             value.view.shape != std::vector<std::uint64_t>{width, width}) {
             refuse(parameter, "PLE key/value are not [H*C,H] followed by [H,H]");
@@ -779,8 +778,8 @@ public:
         // [H,C] form with the feature axis fastest.
         const auto norm = [&](WeightId id, const char* role) {
             return with_context(parameter + "/" + role, [&] {
-                return tensor(id).view({std::int32_t(qwen4_exp::kPleWidth),
-                                        std::int32_t(qwen4_exp::kPleStreams)});
+                return tensor(id).view({std::int32_t(ple::kPleWidth),
+                                        std::int32_t(ple::kPleStreams)});
             });
         };
         out.norm_key   = norm(w.norm_key, "norm_key");
@@ -794,9 +793,9 @@ public:
         out.convolution = with_context(parameter + "/convolution", [&] {
             const auto kernel = tensor(w.convolution);
             if (kernel.dtype != DType::BF16 ||
-                kernel.ne[0] != std::int32_t(qwen4_exp::kPleChannels) ||
-                kernel.ne[1] != std::int32_t(qwen4_exp::kPleKernelTaps) || kernel.nb[0] != 2 ||
-                kernel.nb[1] != std::int64_t(qwen4_exp::kPleChannels) * 2) {
+                kernel.ne[0] != std::int32_t(ple::kPleChannels) ||
+                kernel.ne[1] != std::int32_t(ple::kPleKernelTaps) || kernel.nb[0] != 2 ||
+                kernel.nb[1] != std::int64_t(ple::kPleChannels) * 2) {
                 refuse(parameter + "/convolution",
                        "the tap bank is not the artifact's [4,D] contiguous form the Op reads as "
                        "[D,4]");
@@ -814,7 +813,7 @@ public:
             refuse(parameter, "the PLE table has no parent object to describe");
         }
         const auto& geometry = bound.view.parts.front().parent->geometry;
-        qwen4_exp::require_supported_ple_table(
+        ple::require_supported_ple_table(
             {.format    = geometry.format,
              .layout    = geometry.layout,
              .rows      = geometry.shape.size() == 2 ? geometry.shape[0] : 0,

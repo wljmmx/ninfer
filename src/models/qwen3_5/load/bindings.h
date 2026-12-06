@@ -11,10 +11,6 @@
 #include <string>
 #include <vector>
 
-namespace ninfer::models::qwen4_exp {
-class PleTableSource;
-} // namespace ninfer::models::qwen4_exp
-
 namespace ninfer::models::qwen3_5::loading {
 
 [[nodiscard]] FrontendResources bind_resources(artifact::Binder& binder, const Config& config);

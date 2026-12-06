@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/common/ple.h"
 #include "models/qwen3_5/model.h"
 #include "ninfer/ops/gated_residual.h"
 #include "ninfer/ops/moe.h"
@@ -13,12 +14,6 @@
 #include <string>
 #include <variant>
 #include <vector>
-
-namespace ninfer::models::qwen4_exp {
-// The n-gram table's reader. Declared here so the executable parameter set can hold one without
-// pulling the disk layer's headers into every consumer of this file.
-class PleTableSource;
-} // namespace ninfer::models::qwen4_exp
 
 namespace ninfer::models::qwen3_5::execution {
 
@@ -239,7 +234,7 @@ struct TextParameters {
     // resident: PleTableSource owns its own read handles and hands out encoded rows. Building one
     // needs an artifact::Reader, which only the load path has; a model whose config declares PLE
     // is refused at startup until that wiring exists rather than running without its embeddings.
-    std::shared_ptr<const qwen4_exp::PleTableSource> ple_table;
+    std::shared_ptr<const ple::TableSource> ple_table;
     // The token id the n-gram hash substitutes for missing history. The Program owns the
     // request's stop ids, so it states this when it supplies the table.
     std::int32_t ple_eos = -1;
@@ -329,7 +324,7 @@ struct ProposalParameters {
 // bank is streamed from disk by its own reader, so the Parameters carry the owner rather than a
 // device pointer. `eos` is the id the hash substitutes for tokens before a sequence's start.
 struct PleTableBinding {
-    std::shared_ptr<const qwen4_exp::PleTableSource> source;
+    std::shared_ptr<const ple::TableSource> source;
     std::int32_t eos = -1;
 };
 

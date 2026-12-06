@@ -359,27 +359,7 @@ constexpr auto kWindowDeadline = std::chrono::seconds(120);
 
 } // namespace
 
-void require_supported_ple_table(const PleTableRequirement& requirement) {
-    const bool supported =
-        supported_ple_table(requirement.format, requirement.layout, requirement.width);
-    std::fprintf(stderr, "[ple] table %s: encoding %s/%s, %llu rows x %llu, %s\n",
-                 requirement.parameter.c_str(), qtype_name(requirement.format),
-                 layout_name(requirement.layout), static_cast<unsigned long long>(requirement.rows),
-                 static_cast<unsigned long long>(requirement.width),
-                 supported ? "supported" : "unsupported");
-    std::fflush(stderr);
-    if (supported) return;
-    throw std::invalid_argument(
-        requirement.parameter + ": 表编码 " + qtype_name(requirement.format) + "/" +
-        layout_name(requirement.layout) + "（" + std::to_string(requirement.rows) + " 行 × " +
-        std::to_string(requirement.width) + "，每行 " + std::to_string(kPleRowElements) +
-        " 个特征）不受支持，可选：转码 / 加解码器（读取器服务 nf4_g16_e4m3fn / "
-        "row_paged_g16_4k_v1，每行 90 B；ggml_iq4_nl / ggml_block_v1，每行 90 B；"
-        "以及 q4_g64_fp16 / row_split_k128_v1，每行 "
-        "128 B 码平面 + 8 B fp16 尺度平面）");
-}
-
-PleTextStage::PleTextStage(const PleTableSource& table, std::int32_t eos,
+PleTextStage::PleTextStage(const ple::TableSource& table, std::int32_t eos,
                            const DeviceContext& context,
                            std::vector<std::optional<PleLayerWeights>> layers,
                            std::uint32_t max_tokens, std::uint32_t max_batch, std::uint32_t slots,

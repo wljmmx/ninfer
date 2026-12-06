@@ -4,6 +4,7 @@
 #include "core/device.h"
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "models/common/ple.h"
 #include "models/qwen4_exp/ple/gpu.h"
 #include "models/qwen4_exp/ple/prepare.h"
 #include "models/qwen4_exp/ple/table.h"
@@ -21,28 +22,18 @@
 
 namespace ninfer::models::qwen4_exp {
 
-// The PLE Op contract fixes this geometry (include/ninfer/ops/ple.h): 2560 features per stream,
-// four hyper-connection streams, nine convolution history columns and a four-tap kernel.
-inline constexpr std::uint32_t kPleWidth      = 2560;
-inline constexpr std::uint32_t kPleStreams    = 4;
-inline constexpr std::uint32_t kPleChannels   = kPleWidth * kPleStreams;
-inline constexpr std::uint32_t kPleHistory    = 9;
-inline constexpr std::uint32_t kPleKernelTaps = 4;
-// One projection, because the artifact keeps both row blocks in one [12800,2560] parent.
-inline constexpr std::uint32_t kPleProjectionRows = kPleChannels + kPleWidth;
-
-// The layer's numerical parameters, already in their execution form. `projection` carries the
-// four streams' key rows first and the shared value rows after them, so `ple/key` and `ple/value`
-// are two views of one Linear; the norms are the artifact's unit-offset gains (1 + stored value).
-struct PleLayerWeights {
-    Weight projection;
-    ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
-    Tensor norm_key;         // BF16 [2560,4]
-    Tensor norm_query;       // BF16 [2560,4]
-    Tensor norm_conv;        // BF16 [2560,4]
-    Tensor convolution;      // BF16 [10240,4], taps fastest
-    float rms_epsilon = 1e-6F;
-};
+// The PLE contract (geometry, encodings, window, weights) is `models/common/ple.h`'s, so the
+// engine drives a `ple::Stage` without naming this family. What stays here is the runtime.
+using ple::kPleChannels;
+using ple::kPleHistory;
+using ple::kPleKernelTaps;
+using ple::kPleProjectionRows;
+using ple::kPleStreams;
+using ple::kPleWidth;
+using ple::PleLayerWeights;
+using ple::PleStepWindow;
+using ple::PleTableRequirement;
+using ple::require_supported_ple_table;
 
 // One PLE layer of a Qwen4Exp block: the n-gram embedding arrives already gathered on the Device
 // (PleGpuPreparation), and this owner turns it into the layer's residual contribution:
@@ -128,44 +119,6 @@ private:
 };
 
 
-// What the artifact declares for one PLE layer's n-gram table. The reader (`PleTableSource`)
-// decodes exactly one encoding family, so the load path states the declared facts here and this
-// answers with the encoding's own name when it cannot be served. Nothing in this tree silently
-// skips a PLE layer: an unsupported table is a construction failure with the shapes in it.
-struct PleTableRequirement {
-    QType format        = QType::BF16;
-    QuantLayout layout  = QuantLayout::Contiguous;
-    std::uint64_t rows  = 0;
-    std::uint64_t width = 0;
-    std::string parameter; // the logical binding name, so a refusal names what to fix
-};
-
-// True when `PleRowSource`/`decode_ple_row` can serve this table. Both supported encodings hold 160
-// words per row: one NF4 codebook against an E4M3 scale byte per 16-wide group, rows of 160 words
-// in 4096-byte pages; and `q4_g64_fp16` in the row-split planes, signed nibbles against one
-// binary16 scale per 64 lanes. Logs the declared encoding (and its row count) either way, then
-// throws
-// "<parameter>: 表编码 <format>/<layout>（<rows> 行 × <width>）不受支持，可选：转码 / 加解码器"
-// when it cannot. `stderr` rather than an exception string alone, because a refusal at load time
-// is the only chance to say which encoding the artifact actually carries.
-void require_supported_ple_table(const PleTableRequirement& requirement);
-
-// The adapter between a declared table and the reader's encodings lives with the reader
-// (models/qwen4_exp/ple/table.h: supported_ple_table), so that this refusal cannot drift from what
-// PleTableSource actually decodes.
-
-// One column window of a text pass, as the PLE stage consumes it. `ids` is token-fastest
-// ([tokens*batch]) and `slots` names the history slot of every row: a row's slot must identify
-// its sequence, because the nine-column convolution history and the two-token hash tail live
-// there. The stage remembers each slot's tail from the window it last saw, so a caller only
-// states where a sequence starts.
-struct PleStepWindow {
-    std::span<const std::int32_t> ids;
-    std::span<const std::int32_t> slots;
-    std::span<const std::uint32_t> valid_columns;
-    std::int32_t tokens = 0;
-};
-
 // One text model's PLE: the n-gram table and its Host/Device preparation, plus one
 // PleLayerRuntime per text block that carries PLE. This is the model-side owner of everything
 // between "the pass knows its token ids" and "the block's four-stream residual is rewritten":
@@ -177,14 +130,14 @@ struct PleStepWindow {
 //
 // Every buffer is sized at construction; a step wider than the capacity is refused, not
 // truncated. There is no per-call allocation and no Host read of Device state.
-class PleTextStage {
+class PleTextStage final : public ple::Stage {
 public:
     // `layers` is indexed by text block and holds an empty entry where that block has no PLE.
     // `slots` is the history pool depth, i.e. the number of sequences that may be resident; a
     // window names each of its rows' slot, so a batch pass advances one row's history per sequence.
     // A window may ask for any T <= max_tokens and B <= max_batch whose T*B is within
     // `options.max_positions`, which is the number of positions the staging buffers hold.
-    PleTextStage(const PleTableSource& table, std::int32_t eos, const DeviceContext& context,
+    PleTextStage(const ple::TableSource& table, std::int32_t eos, const DeviceContext& context,
                  std::vector<std::optional<PleLayerWeights>> layers, std::uint32_t max_tokens,
                  std::uint32_t max_batch, std::uint32_t slots, PlePrepareOptions options);
     ~PleTextStage();

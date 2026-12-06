@@ -17,7 +17,7 @@ struct PlePreparationMemory {
 // One ordered consumer stream uses each ticket. Its last E reader precedes record_consumed.
 class PleGpuPreparation {
 public:
-    PleGpuPreparation(const PleTableSource&, std::int32_t eos, const DeviceContext&,
+    PleGpuPreparation(const ple::TableSource&, std::int32_t eos, const DeviceContext&,
                       PlePrepareOptions);
     ~PleGpuPreparation();
     PleGpuPreparation(const PleGpuPreparation&)            = delete;

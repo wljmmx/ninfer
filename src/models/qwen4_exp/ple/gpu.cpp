@@ -30,7 +30,7 @@ struct PleGpuPreparation::Impl {
     std::vector<Slot> slots;
     std::unique_ptr<PlePrepareService> service;
 
-    Impl(const PleTableSource& table, std::int32_t eos, const DeviceContext& context,
+    Impl(const ple::TableSource& table, std::int32_t eos, const DeviceContext& context,
          PlePrepareOptions options)
         : device(Device::cuda(context.device)), max_positions(options.max_positions) {
         if (!max_positions || max_positions > UINT32_MAX / kPleHeads || !options.windows)
@@ -89,7 +89,7 @@ struct PleGpuPreparation::Impl {
     }
 };
 
-PleGpuPreparation::PleGpuPreparation(const PleTableSource& table, std::int32_t eos,
+PleGpuPreparation::PleGpuPreparation(const ple::TableSource& table, std::int32_t eos,
                                      const DeviceContext& context, PlePrepareOptions options)
     : impl_(std::make_unique<Impl>(table, eos, context, std::move(options))) {}
 

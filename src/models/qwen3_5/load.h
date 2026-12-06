@@ -11,9 +11,9 @@ class Reader;
 struct ParameterReference;
 } // namespace ninfer::artifact
 
-namespace ninfer::models::qwen4_exp {
-class PleTableSource;
-} // namespace ninfer::models::qwen4_exp
+namespace ninfer::models::ple {
+class TableSource;
+} // namespace ninfer::models::ple
 
 namespace ninfer::models::qwen3_5 {
 
@@ -40,7 +40,7 @@ public:
     // The PLE n-gram table's disk source, built while the artifact was open; null when the config
     // declares no PLE. It owns its read handles, so it stays valid after the Reader is gone, and
     // the caller hands it to the Parameters the text context runs from.
-    [[nodiscard]] const std::shared_ptr<const qwen4_exp::PleTableSource>& ple_table() const;
+    [[nodiscard]] const std::shared_ptr<const ple::TableSource>& ple_table() const;
     // The token id the n-gram hash substitutes for missing history (-1 when undeclared).
     [[nodiscard]] std::int32_t ple_eos() const;
 

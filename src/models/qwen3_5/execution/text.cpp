@@ -17,7 +17,6 @@
 #include "models/qwen3_5/execution/visual_scatter.h"
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/program/vision_control.h"
-#include "models/qwen4_exp/execution/ple_layer.h"
 #include "models/qwen3_5/program/storage/ple_state.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/attn_input_proj.h"
@@ -1527,7 +1526,7 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, std::span<const std::
                     batch == 1 ? ple_lane_ : ple_lanes_[static_cast<std::size_t>(row)];
                 live[static_cast<std::size_t>(row)] = 1;
             }
-            const qwen4_exp::PleStepWindow window{
+            const ple::PleStepWindow window{
                 .ids           = std::span<const std::int32_t>(tokens.data(), batch),
                 .slots         = std::span<const std::int32_t>(lanes.data(), batch),
                 .valid_columns = std::span<const std::uint32_t>(live.data(), batch),
@@ -1755,7 +1754,7 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
                 }
                 live[b] = static_cast<std::uint32_t>(host_valid[b]);
             }
-            const qwen4_exp::PleStepWindow window{
+            const ple::PleStepWindow window{
                 .ids           = host_ids,
                 .slots         = ple_slots,
                 .valid_columns = std::span<const std::uint32_t>(live),
@@ -2048,7 +2047,7 @@ void TextContext::prefill_batch(std::span<const std::int32_t> ids,
             }
             live[static_cast<std::size_t>(row)] = static_cast<std::uint32_t>(valid);
         }
-        const qwen4_exp::PleStepWindow window{
+        const ple::PleStepWindow window{
             .ids           = std::span<const std::int32_t>(ids.data(), std::size_t(columns)),
             .slots         = ple_slots,
             .valid_columns = std::span<const std::uint32_t>(live),
@@ -3505,7 +3504,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 // the n-gram hash needs; the Device ids below are a separate copy of it.
                 const std::array<std::int32_t, 1> slot{ple_lane_};
                 const std::array<std::uint32_t, 1> live{static_cast<std::uint32_t>(len)};
-                const qwen4_exp::PleStepWindow window{
+                const ple::PleStepWindow window{
                     .ids           = std::span<const std::int32_t>(ids.data(), std::size_t(len)),
                     .slots         = slot,
                     .valid_columns = live,

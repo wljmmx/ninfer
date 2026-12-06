@@ -66,7 +66,7 @@ struct PlePrepareService::Impl {
         bool drained = true;
     };
 
-    const PleTableSource& table;
+    const ple::TableSource& table;
     const std::int32_t eos;
     const PlePrepareOptions options;
     mutable std::mutex mutex;
@@ -76,7 +76,7 @@ struct PlePrepareService::Impl {
     std::exception_ptr fatal;
     bool stopping = false;
 
-    Impl(const PleTableSource& table, std::int32_t eos, PlePrepareOptions options,
+    Impl(const ple::TableSource& table, std::int32_t eos, PlePrepareOptions options,
          std::span<const MemorySpan> outputs)
         : table(table), eos(eos), options(checked_options(std::move(options), outputs, eos)),
           windows(this->options.windows),
@@ -243,7 +243,7 @@ struct PlePrepareService::Impl {
     }
 };
 
-PlePrepareService::PlePrepareService(const PleTableSource& table, std::int32_t eos,
+PlePrepareService::PlePrepareService(const ple::TableSource& table, std::int32_t eos,
                                      PlePrepareOptions options, std::span<const MemorySpan> outputs)
     : impl_(std::make_unique<Impl>(table, eos, std::move(options), outputs)) {}
 

@@ -26,11 +26,11 @@
 #include <span>
 #include <vector>
 
-namespace ninfer::models::qwen4_exp {
-// The model-side PLE owner (table window, gate, convolution, history). Declared here so this
-// header stays free of the disk layer it borrows from.
-class PleTextStage;
-} // namespace ninfer::models::qwen4_exp
+namespace ninfer::models::ple {
+// The model-side PLE stage (table window, gate, convolution, history). Declared here so this
+// header stays free of the family that implements it.
+class Stage;
+} // namespace ninfer::models::ple
 
 namespace ninfer::models::qwen3_5::detail {
 // The Program's PLE state: the table window, the per-lane nine-column history and the hash tails.

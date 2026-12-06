@@ -43,7 +43,7 @@ struct PlePrefetchStats {
 // not in the page cache is reported through `cold()` and the reader stops using the mapping.
 class PagePrefetch {
 public:
-    PagePrefetch(const PleTableSource& table, std::uint32_t job_pages, std::size_t lookahead_bytes,
+    PagePrefetch(const ple::TableSource& table, std::uint32_t job_pages, std::size_t lookahead_bytes,
                  std::uint32_t lanes, std::uint32_t chunk_pages = 32);
     ~PagePrefetch();
     PagePrefetch(const PagePrefetch&)            = delete;
@@ -92,7 +92,7 @@ private:
     void submit(std::uint32_t first, std::uint32_t last);
     void run_job(std::uint32_t first, std::uint32_t last) noexcept;
 
-    const PleTableSource& table_;
+    const ple::TableSource& table_;
     std::uint32_t job_pages_;
     std::uint32_t lanes_;
     std::uint32_t chunk_pages_;

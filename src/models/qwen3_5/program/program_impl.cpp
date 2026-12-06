@@ -4,7 +4,7 @@
 #include "models/qwen3_5/program/storage/ple_state.h"
 // The factory hands back an owning stage, so this translation unit has to see the complete type to
 // destroy the argument the move leaves behind.
-#include "models/qwen4_exp/execution/ple_layer.h"
+#include "models/common/ple.h"
 #include "models/qwen3_5/program/kv_tier_stats.h"
 #include "models/qwen3_5/program/execution_context.h"
 #include "models/qwen3_5/execution/linear.h"

@@ -1,9 +1,10 @@
 # Immutable loading and mutable execution have separate compile owners.
-add_library(ninfer_model_loading STATIC registry.cpp config_json.cpp text_core.cpp)
+add_library(ninfer_model_loading STATIC registry.cpp config_json.cpp text_core.cpp common/ple.cpp)
 ninfer_internal_includes(ninfer_model_loading)
 target_link_libraries(ninfer_model_loading PUBLIC ninfer_artifact ninfer_text ninfer_ops ninfer_ple)
 
 add_library(ninfer_model_runtime STATIC)
+target_sources(ninfer_model_runtime PRIVATE common/ple_stage.cpp)
 ninfer_internal_includes(ninfer_model_runtime)
 target_link_libraries(ninfer_model_runtime
   PUBLIC ninfer_model_loading ninfer_ops ninfer_runtime_support
