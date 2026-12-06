@@ -107,3 +107,21 @@ build-win\apps\ninfer.exe R:\model\qwen3_6_35b_a3b\qwen3_6_35b_a3b.ninfer \
 
 - `ninfer-perplexity … --context 4096 --stride 2048 --kv-dtype fp8 --token-topk 8` → **PPL 58.145163**，3294 tokens，248.0 tok/s，exit 0（`.temp/p8/ppl_gate_reverify.log`）；
 - 加 `--token-logprobs` 再跑 → `.temp/p8/ppl_verify.tsv` 71,672 B，`sha256=e54f9cb14ec24e33215222d9228a53e535b02e9da08e40827cb40e59e2206402`（前缀 `e54f9cb14ec24e33`），**与冻结值逐位一致**（`.temp/p8/ppl_dump.log`）。
+## 6. 更正（重要）：E8 不是"算错"，是**有损**——PPL 实测把上一节的结论推翻了一半
+
+上一节按 24-id 逐位把三个 E8 dtype 判为"静默算错"，并据此说"E8 写侧 oracle 缺失"。**这个判断是错的**，错在拿逐位 id 当有损量化的判据。用同一份语料跑 PPL（`--context 4096 --stride 2048`，3,294 tokens，同一二进制）：
+
+| dtype | K/V 位宽 | PPL | 相对 fp8 (58.1452) | 结论 |
+|---|---|---|---|---|
+| fp8 | 8/8 | **58.1452** | 基准 | 门禁值 |
+| rk4v4 | 4/4 | 61.7480 | +6.2% | 有损但在正常范围 |
+| rk4v4-e8 | 2(E8+残差)/4 | 61.9956 | +6.6% | **与 rk4v4 几乎相同** |
+| rk2v4-e8 | 2(E8 1/4 范围)/4 | 65.1050 | +12.0% | 更损，仍平滑 |
+| rk4v2-e8 | 2(E8+残差)/2(E8) | 69.0884 | +19.0% | 最损，仍平滑 |
+
+1. **E8 编解码是对的**：`rk4v4-e8` 的 PPL 与同为 4-bit V 的 `rk4v4` 只差 0.25（61.996 vs 61.748），如果 E8 K 读错，PPL 会爆炸到几百而不是 62。
+2. **id 分叉是预期的有损表现**：2-bit K 在 qwen4exp 这种小模型上会退化（`938` 自循环），在 35B 上则侥幸逐位——这正是"小模型对 KV 位宽更敏感"的常识，不是缺陷。
+3. **门禁口径必须改**：24-id 逐位只适用于无损/近无损 dtype（bf16/int8/fp8/k8v4/rk8v4），对有损 dtype（rk4v4 及全部 E8）应当用 **PPL 上界**做门禁。建议：无损档 PPL ≤ 58.5，4-bit 档 ≤ 63，2-bit 档 ≤ 70，超界才算回归。
+4. **P8.2 的"补 E8 写侧 oracle"因此取消**：codec 有 `src/ops/softmax_attention/cpu/e8_codec.h` 的 CPU 镜像（`decode_e8_lattice_row` / `decode_e8_cylinder_row` / `e8_lattice_apply_residual`，逐条注释对齐 `ops/kernel/e8_root_codec.cuh` 与 `rk4_codec.cuh`），逐位一致性由 35B 的十档矩阵已经证到；真正缺的是**有损档位的质量门禁口径**，已在上表给出。
+
+**教训记录**：拿无损门禁去判有损格式，会把"符合预期的精度损失"误报成"bug"，进而让人去修一个不存在的问题。今后新增 dtype 一律先用 fp8 vs 该 dtype 的 PPL 差判定是否为有损档，再决定用 id 还是 PPL 做门禁。
