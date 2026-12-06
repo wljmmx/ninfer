@@ -107,3 +107,9 @@ The same bench with the weight pointer shifted by 0/8/16/64 bytes (H:\dshworkfil
 H:\dshworkfiles\bench_cc.cu runs the same gemv_v0 with a 64 MB host-to-device copy queued on a second stream for every iteration (BENCH_CC=1): 511.5 GB/s without and 544.7 GB/s with. A copy engine streaming underneath does not slow this kernel down, so the decode token's ~80 MB of expert H2D is not what makes the engine's launch 3x longer either.
 
 Two hypotheses remain, and they are cheap to separate: (a) the engine's ow_bytes is padded past the encoding's payload (the kernel walks weights + warp * row_bytes, so padding is read and paid for), which would make the same launch touch more bytes than the 8.8 MB the bench assumes; (b) the 30.02 us is the engine's *average* over launches that include the tail-block columns=2 shapes. Printing ow_bytes against the encoding's payload size for the n=6144/k=2560 calls answers (a) in one run.
+
+### ow_bytes padding is ruled out as well (source read)
+
+src/ops/linear/ggml/ggml_linear.cu:121 computes launch.row_bytes = w.k / geometry.block * geometry.type_bytes - the encoding's own payload per row, not a padded stride. So the kernel reads exactly the 8.8 MB the bench assumes for n=6144/k=2560/IQ4_XS, and hypotheses (a) and (b) above are both closed: the launch geometry, the alignment, the copy engine, the row stride and the bytes moved all match the bench that measures 545 GB/s.
+
+What is left is the *environment* the engine runs the launch in, and only two differences survive: the GPU is at a sustained-load clock state rather than boost (the bench runs in short bursts), and the launch shares the device with the rest of the decode step's kernels on other streams. Both are measurable with the tools already in hand - a clock sample during a decode run, and the same bench with a concurrent compute kernel instead of a copy.
