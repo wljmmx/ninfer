@@ -296,13 +296,13 @@ src/models/qwen4_exp/      仅 Qwen4Exp（execution / program / load / state / p
 <summary><span class="pid">P3</span><span class="ptitle">统一地址空间 + 实测 pin 预算（decode 与 prefill 共用）</span><span class="pmeta">4–5 天</span><span class="pbar" data-phase="P3"></span></summary>
 <div class="pbody">
 <ul class="tasks">
-<li data-id="P3.0"><input type="checkbox"><label><b>先测</b>：增量 <code>cudaHostRegister(Mapped)</code> 可注册 GiB；4 KiB/512 KiB/4 MiB 随机读 GB/s；注册耗时 —— 闸门：直读 &lt;4 GB/s 即停，改 P3b</label></li>
-<li data-id="P3.1"><input type="checkbox"><label>按 Strata <code>min(by_total, by_avail)</code> 写 <code>host_arena_budget</code>，预算与实测差 ±5%</label></li>
-<li data-id="P3.2"><input type="checkbox"><label>增量注册 + rank-major 分层，<code>body_off</code> 重写为相对基址偏移</label></li>
-<li data-id="P3.3"><input type="checkbox"><label>接 <code>set_cold_expert_priority</code> + 热度表来源，命中率不掉、id 不变</label></li>
-<li data-id="P3.4"><input type="checkbox"><label><b>decode</b>：去掉 slot 拷贝与事件等待，未命中直接读 host 地址；host 层 H2D 字节 = 0</label></li>
-<li data-id="P3.5"><input type="checkbox"><label><b>prefill</b>：fill/upload 腿改零拷贝，删每段 D2D staging，A 窗口主机腿实测下降</label></li>
-<li data-id="P3.6"><input type="checkbox"><label>PLE 对齐 Strata：页 dedup + 保活读 + issue/collect 时机</label></li>
+<li data-id="P3.0"><input type="checkbox" checked><label><b>先测</b>（已做）：别名直读 <b>11.88 GB/s</b>、H2D bulk 23.95、1 MiB×2048 单流 22.89；trace 里 H2D 忙时 19.0–21.6 GB/s、占空比仅 7–9% ⇒ <b>带宽不是瓶颈</b>，别名在 decode 也不划算</label></li>
+<li data-id="P3.1"><input type="checkbox"><label>按 <code>min(by_total, by_avail)</code> 写 <code>host_arena_budget</code> —— 已降级为<b>安全护栏</b>（防超发卡死），不是性能项；pin 阶梯 16→32 GiB 的 decode 无趋势</label></li>
+<li data-id="P3.2"><input type="checkbox"><label>rank-major 分层 / 增量注册 —— 目标已改为<b>降低每 token 字节</b>（现 133 MB，需 ≤70 MB），归入 P6.1 与 P4 预取输入</label></li>
+<li data-id="P3.3"><input type="checkbox"><label>接 <code>set_cold_expert_priority</code> —— 只影响命中顺序，随 P6.1 一起接</label></li>
+<li data-id="P3.4"><input type="checkbox" checked><label><b>decode 侧判定</b>（已做）：<code>host_submit=44.0/56.2 ms</code> ≈ <code>gpu_span</code>、<code>wait&lt;1 ms</code> ⇒ <b>host 是节拍器</b>；1,115 次发射 ~40 µs/次，发射以外 ~30 µs</label></li>
+<li data-id="P3.5"><input type="checkbox" checked><label><b>prefill 侧判定</b>（已做）：H2D 忙时 21.6 GB/s、占空比 7.3%，窗口空档是调度问题（P7.2/P7.3）</label></li>
+<li data-id="P3.6"><input type="checkbox"><label>PLE 对齐 Strata：页 dedup + 保活读（<code>RowReader</code> 已有 request/prioritize/cache），挪到 P9/P10 前的独立小项</label></li>
 </ul>
 </div>
 </details>
