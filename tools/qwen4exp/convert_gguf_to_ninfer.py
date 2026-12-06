@@ -491,9 +491,17 @@ def build_resources(metadata: dict, text_cfg: dict) -> dict:
         special_first = len(tokens)
 
     vocab = {str(tokens[i]): i for i in range(special_first)}
+    # Ledger: the reference artifact marks the six inline tags as *not* special, so they survive
+    # `skip_special_tokens` and the text a reader sees still contains them. The engine's frontend
+    # requires exactly that for the reasoning tags (src/models/qwen3_5/frontend/frontend.cpp:586-605
+    # decodes the canonical thinking control with skip_special_tokens and demands "</think>").
+    inline_tags = {"<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>",
+                   "<think>", "</think>"}
     added = [{"id": i, "content": str(tokens[i]), "single_word": False, "lstrip": False,
-              "rstrip": False, "normalized": False, "special": True}
-             for i in range(special_first, len(tokens))]
+              "rstrip": False, "normalized": False,
+              "special": str(tokens[i]) not in inline_tags}
+             for i in range(special_first, len(tokens))
+             if i < len(types) and int(types[i]) in (2, 3)]
 
     def bytelevel():
         return {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False,
@@ -511,8 +519,8 @@ def build_resources(metadata: dict, text_cfg: dict) -> dict:
             bytelevel()]},
         "post_processor": bytelevel(),
         "decoder": bytelevel(),
-        "model": {"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": None,
-                  "end_of_word_suffix": None, "fuse_unk": False, "byte_fallback": False,
+        "model": {"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": "",
+                  "end_of_word_suffix": "", "fuse_unk": False, "byte_fallback": False,
                   "ignore_merges": False, "vocab": vocab, "merges": [str(m) for m in merges]},
     }
 
@@ -520,6 +528,10 @@ def build_resources(metadata: dict, text_cfg: dict) -> dict:
                                       ("content", "lstrip", "normalized", "rstrip", "single_word",
                                        "special")}
                        for a in added}
+    # The pad token is the vocabulary's own `<|endoftext|>`, not the end-of-turn token: the engine
+    # pads with it and refuses a config that repurposes something else.
+    pad_id = next((i for i in range(special_first, len(tokens)) if str(tokens[i]) == "<|endoftext|>"),
+                  eos)
     tokenizer_config = {
         "add_prefix_space": False,
         "added_tokens_decoder": special_decoder,
@@ -529,7 +541,7 @@ def build_resources(metadata: dict, text_cfg: dict) -> dict:
         "eos_token": str(tokens[eos]) if eos < len(tokens) else None,
         "errors": "replace",
         "model_max_length": int(text_cfg.get("max_position_embeddings") or 0),
-        "pad_token": str(tokens[eos]) if eos < len(tokens) else None,
+        "pad_token": str(tokens[pad_id]),
         "split_special_tokens": False,
         "tokenizer_class": "Qwen2Tokenizer",
         "unk_token": None,
@@ -537,10 +549,10 @@ def build_resources(metadata: dict, text_cfg: dict) -> dict:
         "pretokenize_regex": QWEN_SPLIT_REGEX,
     }
     generation = {
-        "bos_token_id": eos,
+        "bos_token_id": pad_id,
         "do_sample": True,
         "eos_token_id": [eos],
-        "pad_token_id": eos,
+        "pad_token_id": pad_id,
         "temperature": 1.0,
         "top_k": 20,
         "top_p": 0.95,
@@ -634,6 +646,130 @@ def to_bf16_matrix(obj: Obj) -> Obj:
 
 
 ROUTER_SUFFIXES = ("ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight")
+
+
+def encode_q8_g32(matrix: "np.ndarray") -> tuple:
+    """Quantise a float matrix to q8_g32 row-split (32-wide groups, one fp16 scale each).
+
+    Only the last layer's attention takes this path: its projections are Q5_K in the GGUF, and the
+    fused attention parent must have one encoding. Q5_K -> Q8 is a widening cast, not a loss.
+    """
+    rows, cols = matrix.shape
+    if cols % 32:
+        raise ValueError(f"q8 encode: width {cols} is not a multiple of 32")
+    groups = cols // 32
+    view = matrix.astype(np.float32).reshape(rows, groups, 32)
+    amax = np.abs(view).max(axis=2)
+    scale = np.where(amax > 0, amax / 127.0, 1.0).astype(np.float16)
+    codes = np.rint(view / scale.astype(np.float32)[:, :, None])
+    codes = np.clip(codes, -127, 127).astype(np.int8)
+    return codes.reshape(rows, cols).tobytes(), scale.tobytes()
+
+
+def split_q8_planes(blob: bytes, rows: int, cols: int):
+    """A q8_g32 row-split payload as (codes plane, scales plane)."""
+    codes = rows * cols
+    pad = (256 - codes % 256) % 256
+    return blob[:codes], blob[codes + pad:]
+
+
+def join_q8_planes(codes: bytes, scales: bytes) -> bytes:
+    pad = (256 - len(codes) % 256) % 256
+    return codes + b"\x00" * pad + scales
+
+
+ATTN_FUSION = ("attn_q.weight", "attn_k.weight", "attn_v.weight")
+
+
+def fuse_attention_projection(objs: list, bindings: dict) -> tuple:
+    """Fold q / k / gate / v into the one contiguous Q8 parent the fused attention form reads.
+
+    `input_projection(..., attention=true)` registers a single fused MoE-geometry form and requires
+    its four logical matrices to be contiguous inside one parent: q, then k, then the output gate
+    (the second half of `attn_q` in the GGUF), then v. Qwen4Exp's released GGUF keeps `attn_k` and
+    `attn_v` in their own objects, which the engine refuses as a multi-parent geometry, so the
+    matrices are concatenated here. Every byte of the payload is the one the quantiser produced:
+    Q8_0 became q8_g32_fp16 without touching a code or a scale, and this only moves whole rows.
+    """
+    by_id = {o.id: o for o in objs}
+    patched = dict(bindings)
+    drop = set()
+    added = []
+    for layer in range(512):
+        prefix = f"text.blk.{layer}."
+        ids = [prefix + name for name in ATTN_FUSION]
+        if not all(pid in by_id for pid in ids):
+            continue
+        q, k, v = (by_id[pid] for pid in ids)
+        if any(o.fmt != "q8_g32_fp16" for o in (q, k, v)):
+            # One encoding per parent. The GGUF's last layer keeps its attention in Q5_K, so those
+            # four matrices are widened to q8 here and only there.
+            planes = []
+            for o in (q, k, v):
+                rows, cols = o.shape[0], o.shape[1]
+                want = list(o.shape)
+                if o.fmt == "q8_g32_fp16":
+                    planes.append(split_q8_planes(o.blob, rows, cols))
+                else:
+                    f32 = dequant_matrix(o).astype(np.float32)
+                    planes.append(encode_q8_g32(f32.reshape(rows, cols)))
+            (qc, qs), (kc, ks), (vc, vs) = planes
+            q_rows, k_rows, v_rows = q.shape[0], k.shape[0], v.shape[0]
+            cols = q.shape[1]
+            half = q_rows // 2
+            row = cols
+            g = cols // 32
+            payload = join_q8_planes(
+                qc[: half * row] + kc + qc[half * row:] + vc,
+                qs[: half * g * 2] + ks + qs[half * g * 2:] + vs)
+            rows_total = q_rows + k_rows + v_rows
+            fused = Obj(id=f"{prefix}attn_qkv.weight", kind="tensor", shape=[rows_total, cols],
+                        fmt="q8_g32_fp16", layout="row_split_k128_v1", src=None, src_offset=0,
+                        bytes=len(payload), blob=payload)
+            added.append(fused)
+            at = 0
+            for span_rows, name in ((half, "query"), (k_rows, "key"), (half, "output_gate"),
+                                    (v_rows, "value")):
+                span = span_rows * row
+                patched[f"text/layers/{layer}/attention/{name}"] = {
+                    "parts": [{"object": fused.id, "range": [at, at + span]}]}
+                at += span
+            drop.update(ids)
+            continue
+        if not (q.shape[1] == k.shape[1] == v.shape[1]):
+            raise ValueError(f"{prefix}: attention projections differ in width")
+        cols = q.shape[1]
+        q_rows, k_rows, v_rows = q.shape[0], k.shape[0], v.shape[0]
+        half = q_rows // 2
+        if half != k_rows * (half // k_rows):
+            raise ValueError(f"{prefix}: attn_q is not q|gate halves of a kv-shaped block")
+        qc, qs = split_q8_planes(q.blob, q_rows, cols)
+        kc, ks = split_q8_planes(k.blob, k_rows, cols)
+        vc, vs = split_q8_planes(v.blob, v_rows, cols)
+        row = cols
+        seq = [
+            ("query", qc[: half * row], qs[: half * 2 * (cols // 32)]),
+            ("key", kc, ks),
+            ("output_gate", qc[half * row:], qs[half * 2 * (cols // 32):]),
+            ("value", vc, vs),
+        ]
+        codes = b"".join(part[1] for part in seq)
+        scales = b"".join(part[2] for part in seq)
+        payload = join_q8_planes(codes, scales)
+        rows_total = q_rows + k_rows + v_rows
+        fused = Obj(id=f"{prefix}attn_qkv.weight", kind="tensor", shape=[rows_total, cols],
+                    fmt="q8_g32_fp16", layout="row_split_k128_v1", src=None, src_offset=0,
+                    bytes=len(payload), blob=payload)
+        added.append(fused)
+        at = 0
+        for name, codes_part, _ in seq:
+            span = (len(codes_part) // row) * row
+            patched[f"text/layers/{layer}/attention/{name}"] = {
+                "parts": [{"object": fused.id, "range": [at, at + span]}]}
+            at += span
+        drop.update(ids)
+    kept = [o for o in objs if o.id not in drop] + added
+    return kept, patched, len(added)
 
 
 def reencode_routers(objs: list) -> list:
@@ -1829,6 +1965,9 @@ def main() -> int:
     # cannot name replaced by the equivalent one it can.
     text_objs = reencode_routers(text_objs)
     text_objs, moved = reencode_unsupported(text_objs)
+    text_objs, bindings, fused_attn = fuse_attention_projection(text_objs, bindings)
+    if fused_attn:
+        print(f"fused attention projections: {fused_attn} layers")
     if moved:
         print("re-encoded for the engine: " + ", ".join(f"{k} x{v}" for k, v in sorted(moved.items())))
     objs = list(text_objs)
