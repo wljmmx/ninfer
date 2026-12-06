@@ -12,18 +12,19 @@
 
 | 项 | 实测 | 与既有口径的关系 |
 |---|---|---|
-| 24-id 门禁 | 3/3 逐位一致 | **不退位**（新增基线 `21.6 / 22.1 / 23.2 tok/s`） |
-| decode（qwen4exp，空闲机） | **21.6 / 22.1 / 23.2 tok/s**（中位 22.1） | 高于战役台账的 20.1（那组带后台负载） |
-| 4K prefill（4,052 token） | **1.63k tok/s ×2**，墙 15.61 / 15.54 s | **比 v13 终点 1.94k 退 16%**，见 §5 |
+| 24-id 门禁 | 全量重编后 3/3 逐位一致（`20.8 / 18.7 / 21.3 tok/s`） | **不退位**；旧二进制的 `21.6 / 22.1 / 23.2` 作废（见 §4.2） |
+| decode（qwen4exp，空闲机，payload 级 arena） | **23.7 / 24.1 / 24.2 tok/s**（4K 组的同进程口径） | 高于战役台账的 20.1（那组带后台负载） |
+| 4K prefill（4,052 token） | **1.61–1.65k tok/s**（payload 级 arena、`refusals=0`） | 复现此前的 1.63k；与 v13 终点 1.94k 差 15%，见 §5 |
+| **宿主张量小于 payload 时的 4K 精度** | **21 / 23 / 30 GiB 全部算错或不稳定**（§5.1） | **本轮新发现，最高优先**：`refusals>0` 即为不可信 |
 | 4K prefill 内核时间 | **1,007 ms / 6,162 次**（nsys 实测） | v13 记 886.3 ms / 6,146 次，一致 |
 | MoE 窗口 GPU 空闲 | **1,752 ms / 2,710 ms = 64.7%**，163 个 >0.2 ms 的空洞 | **这是 P7 的主战场**，不是内核 |
 | 上传前段（pinned） | **18.279 ms/层 = 13.9 GB/s** | v13 记 13.772 ms / 17.1 GB/s → **退化 25%** |
 | 上传等待 | 6.594 ms/层 | v13 记 2.23 ms → 退化 3 倍 |
 | Qwen3.8 dense 27B | 可用，prefill 508 tok/s、decode 29.5 tok/s，16-id 冻结 | 新增回归基线 |
-| Qwen3.6-MoE 35B-A3B | **本树起不来**（8 种组合全崩，见 §4） | 战役记录的 11-17 好态已丢失 |
+| Qwen3.6-MoE 35B-A3B | **全量重编后可跑：decode 224.0 tok/s**；此前"8 种组合全崩"是陈旧目标文件所致（§4） | 战役记录的 11-17 好态恢复可用 |
 | PPL 门禁 | **重录 58.1452**（`n4_q1.txt`，ctx4096/stride2048，kv fp8）；台账的 7.441868 属另一 artifact | 见 §9 |
 
-三句话概括：**decode 的 22 tok/s 是启动/提交受限（台账已证），prefill 的 1.63k 是上传串行受限（本轮新证：64.7% 的 GPU 空闲），而 35B 回归载体目前是坏的。**
+三句话概括：**decode 的 22 tok/s 是启动/提交受限（台账已证），prefill 的 1.6k 是上传串行受限（本轮新证：64.7% 的 GPU 空闲），而"把 pin 压小"这条路是坏的（21/23/30 GiB 全部静默算错，见 §5.1）。**
 
 ---
 
@@ -60,11 +61,17 @@
 --prompt "The capital of France is" --max-new 24 --greedy --kv-dtype fp8
 --max-context 2048 --print-token-ids`。**不加 `--no-thinking`**（加了会改 id）。
 
-| 运行 | decode | prefill | overall | 墙 | exit | 24-id |
-|---|---|---|---|---|---|---|
-| `gate24` | 21.6 tok/s | 36.1 tok/s | 9.1 tok/s | 16.41 s | 0 | 逐位一致 |
-| `gate24_2` | 22.1 tok/s | 36.1 tok/s | 9.2 tok/s | 15.90 s | 0 | 逐位一致 |
-| `gate24_3` | 23.2 tok/s | 38.0 tok/s | 9.6 tok/s | 14.12 s | 0 | 逐位一致 |
+| 运行 | 二进制 | arena | decode | prefill | 墙 | exit | 24-id |
+|---|---|---|---|---|---|---|---|
+| `gate24` | 陈旧目标文件（§4.2） | 缺省 | 21.6 tok/s | 36.1 tok/s | 16.41 s | 0 | 逐位一致 |
+| `gate24_2` | 同上 | 缺省 | 22.1 tok/s | 36.1 tok/s | 15.90 s | 0 | 逐位一致 |
+| `gate24_3` | 同上 | 缺省 | 23.2 tok/s | 38.0 tok/s | 14.12 s | 0 | 逐位一致 |
+| 全量重编后 ×3 | **新** | 缺省 | **20.8 / 18.7 / 21.3** | 34.8 tok/s | 17.4 / 16.8 / 15.8 s | 0 | **3/3 逐位一致** |
+| `g21_1` / `g21_2` | 新 | 21,504 MiB | 19.2 / 20.3 | 25.6 / 27.2 | 14.0 / 12.5 s | 0 | 2/2 逐位一致 |
+
+前三行是**陈旧 target 文件**跑出来的（当时整个 `build-win` 没有一个 `.d`，见 §4.2），
+数值只能当"同机同 artifact 的量级"看，**不作为门禁基线**；门禁基线用全量重编后的
+20.8 / 18.7 / 21.3（墙钟离散来自箱体状态，见 §9 的串行要求）。
 
 冻结 id：
 
@@ -90,32 +97,71 @@ exit 0，prefill 1.60k / 1.58k tok/s，decode 23.4 / 23.8 tok/s）给出**逐位
 与 §3 的短提示门禁从第 5 个 token 起分叉（`264` vs `728`），但**各自逐位稳定**。
 今后 4K 门禁按这条序列比对，首 token 仍要求 `The`。
 
+**前置条件（§5.1 的结论）**：这条序列只在**宿主张量 = payload**（缺省 32,018 MiB、
+`[preheat] refused` 为 0 条）时成立。arena 压到 21 / 23 / 30 GiB 时同一命令会给出
+不同的、有时是明显垃圾的序列，详见 §5.1。
+
 ---
 
-## 4. 基线二：Qwen3.6-MoE 35B-A3B —— 本树不可用
+## 4. 基线二：Qwen3.6-MoE 35B-A3B —— 崩因是构建系统的头文件盲区（已定因，非模型缺陷）
+
+### 4.1 现象
 
 模型能加载（`weights ready | 19.6 GiB | 3.4s | 5.72 GiB/s`、
-`[kv-plan] lanes=1 … mode=explicit tiering=0`），但**第一个 forward 就崩**：
+`[kv-plan] lanes=1 … mode=explicit tiering=0`），但**第一个 forward 就崩**，
+且与池容量、图捕获、artifact 版本都无关：
 
 | 臂 | 二进制 / artifact | 结果 |
 |---|---|---|
-| 门禁环境 + fp8 | `ninfer.exe` + `qwen3_6_35b_a3b.ninfer` | `src\core\device.cu:201 CUDA_CHECK(cudaStreamSynchronize(stream)) failed: cudaErrorIllegalAddress` |
+| 门禁环境 + fp8 | `ninfer.exe`（12-06 17:36） | `src\core\device.cu:201 cudaStreamSynchronize failed: cudaErrorIllegalAddress` |
 | 干净环境 + bf16 ctx2048 | 同上 | 同上 |
 | 干净环境 | `ninfer_clean.exe`（12-06 11:36） | 同上 |
+| 全驻留 `NINFER_EXPERT_CACHE_MB=19456` | 同上 | 同上（10,240 个专家全部驻留，`host=0 unslotted=0`） |
 | 干净环境 | `ninfer_base.exe`（12-04 19:25） | `0xC0000005` |
-| `NINFER_EXPERT_CACHE_MB=14000` | `ninfer.exe` | `0xC0000005`，死在 `[rope]` 之后（装权阶段主机侧） |
-| 换 artifact | `qwen3_6_35b_a3b_e2.ninfer` | `src/core/transfer.h:54 cudaMemcpyAsync failed: cudaErrorIllegalAddress` |
-| `--no-cuda-graph` | `ninfer.exe` | 引擎就绪后在**第一次 forward** 崩 → 不是图捕获的问题 |
-| `--log-level debug` | `ninfer.exe` | 最后一行 `debug: preparing CUDA graphs`，随后 device.cu:201 |
+| `NINFER_EXPERT_CACHE_MB=14000` | `ninfer.exe` | `0xC0000005`，死在 `[rope]` 之后 |
+| 换 artifact | `qwen3_6_35b_a3b_e2.ninfer` | `transfer.h:54 cudaMemcpyAsync failed: cudaErrorIllegalAddress` |
+| `--no-cuda-graph` | `ninfer.exe` | 引擎就绪后第一次 forward 崩 → 不是图捕获 |
+| 历史二进制 | `ninfer-before-lazy.exe`（11-20）/ `ninfer_b232.exe`（12-02） | **正常**：decode 127.9 / 249.2 tok/s |
 
-证据指向 routed-MoE 内核（`src/ops/moe/*`）。`git log --since=2026-11-16 --
-src/ops/moe src/models/qwen3_5/execution/ffn.cpp` 有 **89 个提交**，多数是重写
-gate_up/down 的 warp 特化、寄存器上限、IQ3_S blob 读取与融合尾。v9 台账在
-2026-11-17 还记着 35B 的好态（PPL 7.809254 / 4,801 token）。
+`compute-sanitizer --tool memcheck` 给的是决定性证据：`Invalid __global__ read of
+size 4 … thread (99,0,0) in block (186,0,0) … Access to 0x1740c`，设备帧落在
+`token_down<SwiGLUShape<2048,512,256,8>, Q5Codec, StridedExpertMatrix, …,
+Routed=1, Shared=1, Masked=0, Rows=2, Token>` 的 `token_swiglu.cu:147`
+（`dot_fp32_rows<Codec, Rows, I>(matrix.codes, matrix.high, matrix.scales, …)`）。
+按 `H=2048, I=512, kGroups=8, Rows=2` 与 block/thread 编号反解
+（`row = 186*2 = 372`，`group_index = 372*8 + 0 = 2976`），Q5 码字地址正是
+`2976*32 + 3*4 = 95,244 = 0x1740C` —— 即 **`codes` 基址为 0（空指针）**。
+但同一进程里 `MoeOperands::experts` 已经校验过三张 bank 非空，两者矛盾。
 
-**影响**：P11 的三模型回归里，MoE 载体**当前不存在**。要么先修（新增 P0.6），
-要么把回归集降级为 qwen4exp + 27B 并把"MoE 基线即坏"写进门禁。本文按前者记录，
-待 P0.6 定夺。
+### 4.2 根因：整个 `build-win` 没有一个 `.d` 依赖文件
+
+`Get-ChildItem build-win -Recurse -Filter *.obj` = **797 个目标文件，
+`*.obj.d` = 0 个**。ninja 因此**只按源文件、不按头文件**判断新旧：
+
+- `token_swiglu.cu.obj` 停在 **08:18**，而 `CudaSwiGLUExperts` 在当天新增了
+  `ExpertMatrixDeviceView gate, up;` 两个成员（Qwen4Exp 的分离 gate/up），
+  `ExpertMatrixDeviceView` 又新增了 `host_*` 五个字段与 `ring`。
+- 旧 TU 用**旧布局**读 `experts.gate.codes`，读到的其实是相邻字段；
+  `with_expert_addresses` 判成"分离 gate/up 形式"（`expert.cuh:155`），
+  于是用 `{matrix(down), down.code_stride, …}` 且把空的 `gate` 视图传下去，
+  最终在 `codes + 95,244` 处非法访问。
+- 加一段 `NINFER_MOE_VIEW_DUMP` 打印后证据吻合：**修好前的进程里 `gate.codes`
+  非空而 `down` 的 stride 是旧值**；删掉该 `.obj` 重新编译后，同一 artifact
+  直接跑通：**decode 224.0 tok/s，一行源码都没改**。
+
+### 4.3 这不是 35B 的问题，是构建可信度的问题
+
+任何头文件改动都会产出"半新半旧"的二进制，而 ninja 会理直气壮地说
+`ninja: no work to do`。历史上"门禁漂移/某模型忽然崩"的同形现象都应先排除这一条。
+本次处置：`ninja -t clean ninfer ninfer-perplexity` 后全量重编（797 目标），
+**此后本文所有数值以全量重编的二进制为准**（见 §4.4 与 §9）。
+
+**P0.7（新增，构建可信度）**：给 CUDA/C++ 编译恢复依赖输出（`-MD` /
+`CMAKE_CUDA_DEPFILE_FORMAT=gcc` / `CMAKE_DEPENDS_USE_COMPILER`），使
+`ninja` 能看见 `#include`；在此之前，凡改头文件必须清理对应目标文件，
+并把这条写进 `docs/maintainer` 的构建约定。
+
+**对 P11 的影响解除**：MoE 载体存在（此前记的"当前不存在"作废）。
 
 ---
 
@@ -157,6 +203,48 @@ src_ssd=39.6MB ondemand=74`。
 8 个半宽字节都没动，所以不是"模式选错"；候选是 `ahead=0` + `staging=480MiB`
 的两跳拷贝、或 12-05 之后上传腿的改动。P1.1 要用 `ninfer_clean.exe`（11:36）与
 `NINFER_UPLOAD_AHEAD` / `TURNS` 做 A/B 定位。
+
+---
+
+### 5.1 宿主张量装不下 payload 时，4K prefill 会**静默算错**（P0.8，本轮最高优先）
+
+起因是用户要求"不要开太大的 pin，会卡死任务"（此前记的上限是 21/23 GiB），于是把
+`NINFER_EXPERT_HOST_ARENA_MB` 逐档压小重跑 4K 门禁。结果**不是变慢，是算错**：
+
+| arena | `[preheat] … refused: every slot is in flight` | prefill | decode | 4K 24-id |
+|---|---|---|---|---|
+| 21,504 MiB（21 GiB）×3 | **45 条** | 1.36 / 1.42 / 1.46k | 20.5 / 20.7 / 20.2 | 第 1、3 次相同但**与冻结值分叉**；第 2 次又不同 |
+| 23,552 MiB（23 GiB）×2 | 大量 | 1.41 / 1.42k | 20.6 / 21.4 | 两次都错，且出现 `78738` 连出 5 次的垃圾续写 |
+| 30,720 MiB（30 GiB）×1 | **4 条** | 1.56k | 22.6 | 前 18 个 token 一致，第 19 个起分叉 |
+| 32,018 MiB（= `want`）×1 | **0 条** | 1.65k | 24.2 | **与冻结值逐位相同** |
+| 缺省（whole，32,018）×2 | 0 条 | 1.65 / 1.61k | 24.1 / 23.7 | **两次逐位相同** |
+
+冻结值（payload 级 arena 才成立，两次以上复现）：
+
+```
+760 1156 369 9859 728 310 1076 3655 11 1042 728 37781 13 561 1156 579 1118 328 3793 1 557 328 3793 1
+```
+
+机制（日志直接给出）：`want=32018 MiB` 是全部 73,728 个专家各一份槽位；arena 小于它时，
+`[preheat] tier fill bank=NN refused: host expert arena: every slot is in flight` 逐层出现，
+该层 distinct 专家集合只能靠**淘汰 + 按需上传**满足，而按需路径与上传流水线（`uploaded=…`
+`ondemand=…` `src_ssd=…` 在 21/23 GiB 下真实触发，32 GiB 下为 0）叠加后结果依赖时序：
+同一配置三次跑出两种序列，30 GiB 只差 4 条 refusal 也仍然分叉。
+
+反证：**同一 21/23 GiB 下短提示 24-id 门禁 2/2 逐位一致**（§3），所以缺陷只在多 chunk
+prefill 的按需/淘汰路径，不是全局数值问题；也不是把 `NINFER_UPLOAD_*` 拿掉就能规避
+（`k4k_min21_*` 去掉 `TURNS/STAGE/WINDOW/ROW_BLOCK` 后同样分叉）。
+
+结论与处置：
+
+1. **判据**：`refusals > 0` 的进程，prefill 结果一律不可信；门禁必须记录 arena 与 refusal 计数。
+2. **P0.8（新增，优先级高于 P1–P7）**：让"tier 小于 payload"这条路径要么正确、要么
+   **fail-loud 拒绝启动**（当前是静默错）。在这条绿之前，本机 prefill 只认 payload 级 arena。
+3. **与用户约束的关系**：把 pin 压到 21/23 GiB 并不能换来安全，只换来错答案；
+   真正危险的是"两个进程各占 32 GiB"（提交余量耗尽而卡死），而不是单进程 32 GiB。
+   串行单进程 + 32,018 MiB 已连续跑通 5 次（16.1–17.6 s），见 §5/§9。
+4. **P7 的算术不变**：payload 级 arena 下 prefill 1.61–1.65k、内核 1.007 s、空洞 1.75 s
+   ——P7 仍然只做"把上传腿藏进 compute"这一件事。
 
 ---
 
@@ -253,6 +341,9 @@ span=2,710.3 ms   kernel_busy=957.8 ms   idle=1,752.4 ms (64.7%)
 4. **P1.3（新增）**：`qsa::sparse_gqa_mma` 单次 5.9 ms、占总内核 14.1%，4K 上值得
    单独 profile（P4 的注意力子项提前）。
 5. **P3 追加**：`cudaHostRegister` 一次性 4.47 s 必须改成按 bank 增量注册。
+6. **P0.8（新增，插在 P1 之前）**：tier 小于 payload 时 4K prefill 静默算错（§5.1）。
+   P3「统一地址空间 + 实测 pin 预算」的前提是"小 tier 只是慢"，本轮证明它还会错；
+   在该路径修好或 fail-loud 之前，P3 的 pin 预算实验一律以 payload 级 arena 为对照臂。
 
 ---
 
@@ -260,11 +351,19 @@ span=2,710.3 ms   kernel_busy=957.8 ms   idle=1,752.4 ms (64.7%)
 
 | 门禁 | 状态 |
 |---|---|
-| 24-id 逐位（短提示） | **PASS**（3/3，基线 21.6/22.1/23.2 tok/s） |
-| 4K 首 token + 24-id | **PASS 且重录**（首 token `The`；24 id 见 §3.1，两次逐位相同） |
-| PPL | **已可运行，重录为 `58.1452`**（口径见下） |
+| 24-id 逐位（短提示） | **PASS**（全量重编后 3/3；`NINFER_EXPERT_HOST_ARENA_MB=21504` 下另 2/2 一致） |
+| 4K 首 token + 24-id | **PASS，但只在 payload 级 arena 成立**（§5.1；refusals>0 时不可信） |
+| PPL | **已可运行，重录为 `58.1452`**（口径见下）；全量重编后的 `ninfer-perplexity.exe` 复跑同值、dump 逐位相同 |
 | logits dump | 重录为 `e54f9cb14ec24e33`（sha256 前 16 位，见下） |
 | `[ring2] artifact=0` | 未跑（本轮未触 RING2 路径） |
+
+**门禁的环境前置（新增，必须一起记录）**：
+
+* 宿主张量取 payload 级（`want=32018 MiB`，即缺省），并检查日志里
+  `[preheat] tier fill bank=… refused: host expert arena: every slot is in flight` **为 0 条**；
+* 单进程串行：启动前确认 `Get-Process ninfer*` 为空，结束后确认无残留；
+* 构建必须是全量重编产物（见 §4.2）；改过头文件后的增量二进制不得用于门禁。
+
 
 PPL 口径（新冻结，可复现）：
 
@@ -290,6 +389,11 @@ Qwen3.8-27B 是 **44.645**（`profiles/perplexity/qwen3.8-27b/…/report.json`�
 1. ~~构建 `infer-perplexity`，补 PPL + dump 两项门禁的基线。~~ **已完成**（见 §9；
    注意：本机必须在 `call H:\vs_ide\VC\Auxiliary\Build\vcvars64.bat` 之后跑 ninja，
    否则 `cl` 找不到 `array`/`cstddef` 头，全树 C1083）。
-2. P0.6：定位并修复 35B-MoE 首次 forward 的 `cudaErrorIllegalAddress`。
-3. P1.1：pinned 上传腿退化 A/B（旧二进制 + 环境旋钮）。
-4. 以上三条落定后，把本文件 §8 的修正合并回 v2 计划，再进 P1 内核 A/B。
+2. **P0.8（新增，第一优先）**：修「tier 小于 payload 时 4K prefill 静默算错」（§5.1）。
+   先做**fail-loud**（拒绝在 `want > arena` 时启动 prefill，或直接把 `[preheat] refused`
+   升为错误退出），再做正确性修复（按需/淘汰路径与上传流水线的时序）。
+   判据：21 / 23 / 30 GiB 三档都要么拒绝、要么给出与 payload 级 arena 相同的 24 id。
+3. P0.7：给 CUDA/C++ 恢复依赖输出，让 ninja 看得见头文件（§4.3）。
+4. P0.6：35B-MoE 已随全量重编恢复（decode 224.0 tok/s），补一次门禁级复测即可收尾。
+5. P1.1：pinned 上传腿退化 A/B（旧二进制 + 环境旋钮）。
+6. 以上落定后，把本文件 §8 的修正合并回 v2 计划，再进 P1 内核 A/B。
