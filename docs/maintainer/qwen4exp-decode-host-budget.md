@@ -243,3 +243,25 @@ B(win0): … 1546 4145 11 4145 11 321 4145 11 321 11 321 11 321 …（43/96 位�
 capture（两段常驻装不下 73,728 专家）、设备侧路由（miss 重取）、设备读别名（PCIe 带宽不足）。
 剩下的只有在**产品层面**做取舍（例如更小的常驻热集 + 质量让步，或用户已排除的 MTP/speculative）。
 本轮如实记录，作为 P6 决策输入。
+## 九、P7 起点：4K prefill 的三个基线（同日、同二进制）
+
+| 臂 | prefill | 相对 |
+|---|---|---|
+| 基线（gate env） | 1.55k | — |
+| `+ NINFER_UPLOAD_BATCH=64` | **1.65k** | +6.5% |
+| `+ NINFER_UPLOAD_AHEAD=3` | 1.63k | +5.2% |
+
+`NINFER_UPLOAD_BATCH=64` 在 decode 上是 +0.08（噪声），在 prefill 上是 +6.5%——同一个旋钮在两个
+相位上价值不同，说明 prefill 的 idle 有一块正是"每层提交次数"。
+
+逐层 `[split]`（`NINFER_SPLIT_TIMING=1`，4,052 token）：
+
+```
+第 1 层  layout=24.125ms (set 1.424 | fill 2.494 [ring+roll 2.442 | targets 540.9] | publish 0.288) [refresh=1 runs=3 count=512 hotcap=136 distinct=136 room=49024]
+第 2 层  layout= 3.854ms (set 0.276 | fill 0.499 | publish 0.117) [refresh=0 runs=3 distinct=12]
+其后各层 layout=0.17–0.23ms (set 0.005 | fill 0.001 | publish 0.068)
+```
+
+⇒ 逐层 layout 合计只有约 0.16 s，**不是 idle 的主项**。1.45 s 的空档在别处：
+`[split] upload … front=18.3 ms`（约 0.73 s）＋ 首触填充 ＋ 放置展开（v13 记录 8.57 ms × 48 ≈ 0.42 s）。
+P7 的下一步就是给这三项各做一次单独计时，而不是继续调 chunk。
