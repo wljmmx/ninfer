@@ -611,6 +611,43 @@ def transcode_q8_0(obj: Obj) -> Obj:
                blob=payload)
 
 
+def to_bf16_matrix(obj: Obj) -> Obj:
+    """F32 -> BF16 for a matrix the engine reads as a resident BF16 operand (the MoE router).
+
+    A precision cast of a non-quantised payload, not a requantisation: the router multiplies the
+    hidden state by these rows, and every existing artifact stores them bf16.
+    """
+    rows = obj.shape[0]
+    elems = 1
+    for dim in obj.shape:
+        elems *= dim
+    need = elems * 4
+    with open(obj.src.path, "rb", buffering=0) as f:
+        f.seek(obj.src_offset)
+        raw = f.read(need)
+    if len(raw) != need:
+        raise IOError(f"short read for {obj.id}")
+    u32 = np.frombuffer(raw, dtype=np.uint32).astype(np.uint64)
+    bf = ((u32 + 0x7FFF + ((u32 >> 16) & 1)) >> 16).astype(np.uint16).tobytes()
+    return Obj(id=obj.id, kind="tensor", shape=list(obj.shape), fmt="bf16",
+               layout="contiguous_le_v1", src=None, src_offset=0, bytes=len(bf), blob=bf)
+
+
+ROUTER_SUFFIXES = ("ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight")
+
+
+def reencode_routers(objs: list) -> list:
+    """The router logits are read from a resident BF16 matrix; the GGUF stores them F32."""
+    out = []
+    for obj in objs:
+        if (obj.kind == "tensor" and obj.fmt == "fp32" and obj.src is not None
+                and obj.id.endswith(ROUTER_SUFFIXES)):
+            out.append(to_bf16_matrix(obj))
+        else:
+            out.append(obj)
+    return out
+
+
 def reencode_unsupported(objs: list) -> tuple:
     """Replace every object whose encoding the engine cannot name; report what moved."""
     out, moved = [], {}
@@ -1654,15 +1691,20 @@ def expand_text(objs: list, layer_types: list, ple_layer_id: int = 1) -> tuple:
                 # are bound in the order their names ask for rather than the order they are stored.
                 rank = obj.shape[0] // 2
                 cols = obj.shape[1]
+                # GGUF stores `beta_alpha` (beta first); the model concatenates A then B and requires
+                # that union to be contiguous inside one parent, so the halves are swapped once here.
                 payload = bf16_round(dequant_matrix(obj))
+                stride = cols * 2
+                head, tail = payload[:rank * stride], payload[rank * stride:]
+                payload = tail + head
                 control = Obj(id=f"text.blk.{layer}.gdn_control.weight", kind="tensor",
                               shape=[obj.shape[0], cols], fmt="bf16", layout="contiguous_le_v1",
                               src=None, src_offset=0, bytes=len(payload), blob=payload)
                 out.append(control)
                 bindings[f"text/layers/{layer}/gdn/a_projection"] = {
-                    "parts": [{"object": control.id, "range": [rank * cols, 2 * rank * cols]}]}
-                bindings[f"text/layers/{layer}/gdn/b_projection"] = {
                     "parts": [{"object": control.id, "range": [0, rank * cols]}]}
+                bindings[f"text/layers/{layer}/gdn/b_projection"] = {
+                    "parts": [{"object": control.id, "range": [rank * cols, 2 * rank * cols]}]}
                 continue
             pieces_of = merged_pieces(rest)
             if pieces_of is not None:
@@ -1785,6 +1827,7 @@ def main() -> int:
         print(f"shared expert replaced: {override_shared_expert(text_objs, args.shared_from)} matrices")
     # Last, so every transform above still reads its GGUF source: only then is an encoding the engine
     # cannot name replaced by the equivalent one it can.
+    text_objs = reencode_routers(text_objs)
     text_objs, moved = reencode_unsupported(text_objs)
     if moved:
         print("re-encoded for the engine: " + ", ".join(f"{k} x{v}" for k, v in sorted(moved.items())))

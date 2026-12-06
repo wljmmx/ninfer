@@ -335,7 +335,7 @@ struct RowReader::Impl {
 
     void decode(std::uint32_t id) {
         auto& row = rows[id];
-        std::array<std::uint16_t, kPleRowElements> decoded;
+        std::array<std::uint16_t, kPleMaxRowElements> decoded;
         if (!row.abandoned && !row.error) {
             try {
                 decode_ple_row(row.source, std::span(row.bytes.data(), row.encoded), decoded);
@@ -354,7 +354,7 @@ struct RowReader::Impl {
                 throw std::logic_error("active PLE row was abandoned");
             else
                 std::copy(decoded.begin(), decoded.end(),
-                          owner.output.begin() + std::size_t(t % owner_rows) * kPleRowElements);
+                          owner.output.begin() + std::size_t(t % owner_rows) * ple_shape().row_elements);
             --owner.pending;
             target.active = false;
         }
@@ -438,7 +438,7 @@ RowReader::~RowReader() = default;
 void RowReader::begin(std::uint32_t id, std::span<std::uint16_t> output, bool required) {
     auto& p = *impl_;
     if (id >= p.owners.size() || p.owners[id].bound || output.empty() ||
-        output.size() % kPleRowElements || output.size() / kPleRowElements > p.owner_rows)
+        output.size() % ple_shape().row_elements || output.size() / ple_shape().row_elements > p.owner_rows)
         throw std::invalid_argument("invalid PLE row output");
     auto& o    = p.owners[id];
     o.output   = output;
@@ -448,7 +448,7 @@ void RowReader::begin(std::uint32_t id, std::span<std::uint16_t> output, bool re
     // Ledger 122: one window's page set at a time. A window wide enough to be a page storm gets the
     // mapping prefetcher; anything narrower (< ~128 pages) keeps the queue, where the read of a page
     // is already cheaper than scheduling a job for it.
-    const auto rows = output.size() / kPleRowElements;
+    const auto rows = output.size() / ple_shape().row_elements;
     if (p.prefetch_enabled && rows >= kPrefetchMinRows) {
         if (!p.prefetch)
             p.prefetch = std::make_unique<PagePrefetch>(p.table, p.prefetch_job, p.prefetch_ahead,
@@ -462,7 +462,7 @@ void RowReader::begin(std::uint32_t id, std::span<std::uint16_t> output, bool re
 void RowReader::request(std::uint32_t owner_id, std::uint32_t destination, std::uint32_t row_id) {
     auto& p     = *impl_;
     auto& owner = p.owner(owner_id);
-    if (destination >= owner.output.size() / kPleRowElements || row_id >= p.table.rows())
+    if (destination >= owner.output.size() / ple_shape().row_elements || row_id >= p.table.rows())
         throw std::invalid_argument("invalid PLE row request");
     const auto target_id = owner_id * p.owner_rows + destination;
     auto& target         = p.targets[target_id];
@@ -516,8 +516,8 @@ void RowReader::request(std::uint32_t owner_id, std::uint32_t destination, std::
     owner.targets.push_back(target_id);
     if (row.ready) {
         decode_ple_row(row.source, std::span(row.bytes.data(), row.encoded),
-                       owner.output.subspan(std::size_t(destination) * kPleRowElements,
-                                            kPleRowElements));
+                       owner.output.subspan(std::size_t(destination) * ple_shape().row_elements,
+                                            ple_shape().row_elements));
         return;
     }
     // This target waits for the row. The row must be visible as active BEFORE its pages are queued:
@@ -596,7 +596,7 @@ void RowReader::request(std::uint32_t owner_id, std::uint32_t destination, std::
 void RowReader::cancel(std::uint32_t id, std::uint32_t begin, std::uint32_t end) {
     auto& p     = *impl_;
     auto& owner = p.owner(id);
-    if (begin > end || end > owner.output.size() / kPleRowElements)
+    if (begin > end || end > owner.output.size() / ple_shape().row_elements)
         throw std::invalid_argument("invalid PLE cancellation range");
     if (begin == end) return;
     for (auto t : owner.targets) {

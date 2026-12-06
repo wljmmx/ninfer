@@ -749,9 +749,10 @@ public:
     PleParameters ple(const PleWeights& w, const std::string& parameter) const {
         const auto& key   = model_.weight(w.key);
         const auto& value = model_.weight(w.value);
-        const auto rows   = std::uint64_t(ple::kPleProjectionRows);
-        const auto width  = std::uint64_t(ple::kPleWidth);
-        if (key.view.shape != std::vector<std::uint64_t>{std::uint64_t(ple::kPleChannels),
+        const auto shape  = ple::ple_shape();
+        const auto rows   = std::uint64_t(shape.projection_rows);
+        const auto width  = std::uint64_t(shape.width);
+        if (key.view.shape != std::vector<std::uint64_t>{std::uint64_t(shape.channels),
                                                          width} ||
             value.view.shape != std::vector<std::uint64_t>{width, width}) {
             refuse(parameter, "PLE key/value are not [H*C,H] followed by [H,H]");
@@ -778,7 +779,7 @@ public:
         // [H,C] form with the feature axis fastest.
         const auto norm = [&](WeightId id, const char* role) {
             return with_context(parameter + "/" + role, [&] {
-                return tensor(id).view({std::int32_t(ple::kPleWidth),
+                return tensor(id).view({std::int32_t(ple::ple_shape().width),
                                         std::int32_t(ple::kPleStreams)});
             });
         };
@@ -793,9 +794,9 @@ public:
         out.convolution = with_context(parameter + "/convolution", [&] {
             const auto kernel = tensor(w.convolution);
             if (kernel.dtype != DType::BF16 ||
-                kernel.ne[0] != std::int32_t(ple::kPleChannels) ||
+                kernel.ne[0] != std::int32_t(ple::ple_shape().channels) ||
                 kernel.ne[1] != std::int32_t(ple::kPleKernelTaps) || kernel.nb[0] != 2 ||
-                kernel.nb[1] != std::int64_t(ple::kPleChannels) * 2) {
+                kernel.nb[1] != std::int64_t(ple::ple_shape().channels) * 2) {
                 refuse(parameter + "/convolution",
                        "the tap bank is not the artifact's [4,D] contiguous form the Op reads as "
                        "[D,4]");

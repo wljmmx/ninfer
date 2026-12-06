@@ -77,7 +77,7 @@ PleRowEncoding row_encoding(const WeightGeometry& geometry) {
 }
 
 std::size_t encoded_row_bytes(PleRowEncoding encoding) {
-    return encoding == PleRowEncoding::Q4G64RowSplit ? kPleQ4RowBytes : kPleRowBytes;
+    return encoding == PleRowEncoding::Q4G64RowSplit ? ple_shape().q4_row_bytes : ple_shape().row_bytes;
 }
 
 } // namespace
@@ -188,10 +188,20 @@ PleTableSource::PleTableSource(const artifact::Reader& reader,
             }
         } else if (encoding == PleRowEncoding::Iq4Nl) {
             // GGML blocks carry their scale inside the block, so there is no separate scale plane.
-            if (g.code_bytes_per_row != 90 || g.scale_bytes_per_row != 0) {
+            // 16-wide nibble blocks of one binary16 scale: `row / 2` bytes per row, no separate
+            // scale plane, so the stored row IS the width: 90 bytes = 160 words for a 2560 model,
+            // 72 = 128 for a 2048 one. The table is the authority here - it is opened before the
+            // config-derived geometry is checked, and a reader and a width that disagree would
+            // silently decode the wrong stride.
+            const auto row_words = static_cast<std::size_t>(g.code_bytes_per_row) * 16 / 9;
+            if (g.scale_bytes_per_row != 0 ||
+                row_words * 9 != static_cast<std::size_t>(g.code_bytes_per_row) * 16 ||
+                row_words == 0 || row_words > kPleMaxRowElements || row_words % 32 != 0) {
                 throw ArtifactError(reader.directory().tensor(object).id +
-                                    ": IQ4_NL PLE rows are not 90-byte blocks");
+                                    ": IQ4_NL PLE rows are not whole 16-wide blocks (" +
+                                    std::to_string(g.code_bytes_per_row) + " bytes)");
             }
+            set_ple_shape(row_words);
         } else if (g.code_bytes_per_row != 128 || g.scale_bytes_per_row != 8 ||
                    g.group_size != 64) {
             // The decoder above is the G64/q4 row shape; anything else would silently read the
@@ -243,7 +253,7 @@ PleRowSource PleTableSource::row(std::uint32_t global_row) const {
         out.lut              = &it->lut;
         out.parts            = 1;
         out.part_offsets[0]  = paged_row_offset(it->geometry, local);
-        out.part_bytes[0]    = std::uint32_t(kPleRowBytes);
+        out.part_bytes[0]    = std::uint32_t(ple_shape().row_bytes);
         return out;
     }
     // q4_g64 in row_split_k128_v1: the base-code plane then the binary16 scale plane, each row's

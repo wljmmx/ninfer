@@ -36,7 +36,7 @@ void i32_batch(const Tensor& t, const char* label) {
 // Bytes the step-shaped scratch needs for one (tokens, batch) step.
 std::size_t step_bytes(std::uint32_t tokens, std::uint32_t batch) {
     const std::size_t columns = std::size_t(tokens) * batch;
-    return (std::size_t(kPleProjectionRows) + 2 * std::size_t(kPleChannels)) * columns *
+    return (std::size_t(ple_shape().projection_rows) + 2 * std::size_t(ple_shape().channels)) * columns *
            sizeof(std::uint16_t);
 }
 
@@ -95,26 +95,26 @@ PleLayerRuntime::PleLayerRuntime(const PleLayerWeights& weights, std::uint32_t m
             "capacities must be positive (batch at most 8)");
     // The Op contract is fixed-2560/4; a config that says otherwise is refused here rather than
     // multiplying by a matrix the Ops will reject three calls later.
-    require(weights_.projection.n == std::int32_t(kPleProjectionRows) &&
-                weights_.projection.k == std::int32_t(kPleWidth),
+    require(weights_.projection.n == std::int32_t(ple_shape().projection_rows) &&
+                weights_.projection.k == std::int32_t(ple_shape().width),
             "the projection must be the artifact's [H*C+H, H] parent");
-    bf16_tensor(weights_.norm_key, {std::int32_t(kPleWidth), std::int32_t(kPleStreams)},
+    bf16_tensor(weights_.norm_key, {std::int32_t(ple_shape().width), std::int32_t(kPleStreams)},
                 "norm_key must be BF16 [2560,4]");
-    bf16_tensor(weights_.norm_query, {std::int32_t(kPleWidth), std::int32_t(kPleStreams)},
+    bf16_tensor(weights_.norm_query, {std::int32_t(ple_shape().width), std::int32_t(kPleStreams)},
                 "norm_query must be BF16 [2560,4]");
-    bf16_tensor(weights_.norm_conv, {std::int32_t(kPleWidth), std::int32_t(kPleStreams)},
+    bf16_tensor(weights_.norm_conv, {std::int32_t(ple_shape().width), std::int32_t(kPleStreams)},
                 "norm_conv must be BF16 [2560,4]");
-    bf16_tensor(weights_.convolution, {std::int32_t(kPleChannels), std::int32_t(kPleKernelTaps)},
+    bf16_tensor(weights_.convolution, {std::int32_t(ple_shape().channels), std::int32_t(kPleKernelTaps)},
                 "convolution must be BF16 [10240,4]");
     require(std::isfinite(weights_.rms_epsilon) && weights_.rms_epsilon > 0,
             "the gate epsilon must be positive and finite");
 
     // The history pool outlives every step, so it owns its own arena and is never reallocated.
-    const std::size_t state = std::size_t(kPleChannels) * kPleHistory * slots_ *
+    const std::size_t state = std::size_t(ple_shape().channels) * kPleHistory * slots_ *
                                   sizeof(std::uint16_t) +
                               std::size_t(max_batch_) * sizeof(std::int32_t);
     state_    = std::make_unique<DeviceArena>(state);
-    history_  = state_->alloc(DType::BF16, {std::int32_t(kPleChannels),
+    history_  = state_->alloc(DType::BF16, {std::int32_t(ple_shape().channels),
                                             std::int32_t(kPleHistory), std::int32_t(slots_)});
     offsets_  = state_->alloc(DType::I32, {std::int32_t(max_batch_)});
     // A pool nobody seeded is a defined all-+0 history, not whatever the allocator returned.
@@ -142,10 +142,10 @@ void PleLayerRuntime::ensure_step(std::uint32_t tokens, std::uint32_t batch) {
     step_ = std::make_unique<DeviceArena>(step_bytes(tokens, batch));
     const std::int32_t columns = std::int32_t(std::size_t(tokens) * batch);
     projection_ = step_->alloc(DType::BF16,
-                               {std::int32_t(kPleProjectionRows), columns});
-    gated_      = step_->alloc(DType::BF16, {std::int32_t(kPleWidth), std::int32_t(kPleStreams),
+                               {std::int32_t(ple_shape().projection_rows), columns});
+    gated_      = step_->alloc(DType::BF16, {std::int32_t(ple_shape().width), std::int32_t(kPleStreams),
                                              std::int32_t(tokens), std::int32_t(batch)});
-    records_    = step_->alloc(DType::BF16, {std::int32_t(kPleChannels), std::int32_t(tokens),
+    records_    = step_->alloc(DType::BF16, {std::int32_t(ple_shape().channels), std::int32_t(tokens),
                                              std::int32_t(batch)});
     tokens_     = tokens;
     batch_      = batch;
@@ -160,11 +160,11 @@ void PleLayerRuntime::require_inputs(const Tensor& embedding, const Tensor& resi
     require(std::uint32_t(valid_columns.ne[0]) == batch, "valid_columns must name one row per batch");
     require(std::uint32_t(slots.ne[0]) == batch, "slots must name one row per batch");
     require(residual.data != nullptr && residual.dtype == DType::BF16 && residual.is_contiguous() &&
-                residual.numel() == std::int64_t(kPleChannels) * tokens * batch,
+                residual.numel() == std::int64_t(ple_shape().channels) * tokens * batch,
             "residual must be contiguous BF16 [H,C,T,B]");
     require(embedding.data != nullptr && embedding.dtype == DType::BF16 &&
                 embedding.is_contiguous() &&
-                embedding.numel() == std::int64_t(kPleWidth) * tokens * batch,
+                embedding.numel() == std::int64_t(ple_shape().width) * tokens * batch,
             "embedding must be contiguous BF16 [H,T,B]");
     require(normalized.data != nullptr && normalized.dtype == DType::BF16 &&
                 normalized.is_contiguous() && normalized.numel() == residual.numel(),
@@ -175,7 +175,7 @@ void PleLayerRuntime::apply(const Tensor& embedding, Tensor& residual, Tensor& n
                             const Tensor& next_norm_weight, float next_epsilon,
                             const Tensor& valid_columns, const Tensor& slots,
                             CudaExecutionView execution) {
-    bf16_tensor(next_norm_weight, {std::int32_t(kPleWidth), std::int32_t(kPleStreams)},
+    bf16_tensor(next_norm_weight, {std::int32_t(ple_shape().width), std::int32_t(kPleStreams)},
                 "next_norm_weight must be BF16 [2560,4]");
     require(std::isfinite(next_epsilon) && next_epsilon > 0,
             "the next block's epsilon must be positive and finite");
@@ -185,7 +185,7 @@ void PleLayerRuntime::apply(const Tensor& embedding, Tensor& residual, Tensor& n
             "batch exceeds the constructor's capacity");
     require(residual.data != nullptr && residual.dtype == DType::BF16 && residual.is_contiguous(),
             "residual must be contiguous BF16 [H,C,T,B]");
-    const std::int64_t cells = std::int64_t(kPleChannels) * batch;
+    const std::int64_t cells = std::int64_t(ple_shape().channels) * batch;
     require(residual.numel() % cells == 0, "residual is not a whole number of [H,C,T] columns");
     const std::int64_t tokens = residual.numel() / cells;
     require(tokens >= 1 && tokens <= std::int64_t(max_tokens_),
@@ -194,7 +194,7 @@ void PleLayerRuntime::apply(const Tensor& embedding, Tensor& residual, Tensor& n
                    std::uint32_t(batch));
     ensure_step(std::uint32_t(tokens), std::uint32_t(batch));
 
-    const std::int32_t width   = std::int32_t(kPleWidth);
+    const std::int32_t width   = std::int32_t(ple_shape().width);
     const std::int32_t streams = std::int32_t(kPleStreams);
     const std::int32_t columns = std::int32_t(std::size_t(tokens) * batch);
 
@@ -202,13 +202,13 @@ void PleLayerRuntime::apply(const Tensor& embedding, Tensor& residual, Tensor& n
     Tensor normalized4 = normalized.view({width, streams, std::int32_t(tokens),
                                           std::int32_t(batch)});
     Tensor input       = embedding.view({width, columns});
-    Tensor projected   = projection_.view({std::int32_t(kPleProjectionRows), columns});
+    Tensor projected   = projection_.view({std::int32_t(ple_shape().projection_rows), columns});
     ops::linear(input, weights_.projection, projected, weights_.policy, *workspace_,
                 execution.stream);
-    ple_dump_plane("residual-in", residual4, std::int32_t(kPleChannels), columns,
+    ple_dump_plane("residual-in", residual4, std::int32_t(ple_shape().channels), columns,
                    execution.stream);
     ple_dump_plane("embedding", input.view({width, columns}), width, columns, execution.stream);
-    ple_dump_plane("projected", projected, std::int32_t(kPleProjectionRows), columns,
+    ple_dump_plane("projected", projected, std::int32_t(ple_shape().projection_rows), columns,
                    execution.stream);
 
     // `projection` is [key rows (H per stream); value rows], so the two Op views are the two
@@ -216,13 +216,13 @@ void PleLayerRuntime::apply(const Tensor& embedding, Tensor& residual, Tensor& n
     // stride is the parent's row count, not H*C: both blocks of a column sit side by side.
     Tensor key(projection_.data, projection_.device, DType::BF16,
                {width, streams, std::int32_t(tokens), std::int32_t(batch)});
-    key.nb[2] = std::int64_t(kPleProjectionRows) * 2;
-    key.nb[3] = std::int64_t(kPleProjectionRows) * 2 * tokens;
-    Tensor value(static_cast<std::uint16_t*>(projection_.data) + std::size_t(kPleChannels),
+    key.nb[2] = std::int64_t(ple_shape().projection_rows) * 2;
+    key.nb[3] = std::int64_t(ple_shape().projection_rows) * 2 * tokens;
+    Tensor value(static_cast<std::uint16_t*>(projection_.data) + std::size_t(ple_shape().channels),
                  projection_.device, DType::BF16,
                  {width, std::int32_t(tokens), std::int32_t(batch)});
-    value.nb[1] = std::int64_t(kPleProjectionRows) * 2;
-    value.nb[2] = std::int64_t(kPleProjectionRows) * 2 * tokens;
+    value.nb[1] = std::int64_t(ple_shape().projection_rows) * 2;
+    value.nb[2] = std::int64_t(ple_shape().projection_rows) * 2 * tokens;
 
     Tensor record_offsets(offsets_.data, offsets_.device, DType::I32, {std::int32_t(batch)});
 
@@ -231,13 +231,13 @@ void PleLayerRuntime::apply(const Tensor& embedding, Tensor& residual, Tensor& n
                                                  weights_.norm_conv, weights_.rms_epsilon};
     ops::ple_gate({key, value}, residual4, gate_parameters, batch_view,
                   {records_, record_offsets}, gated_, execution);
-    ple_dump_plane("gated", gated_, std::int32_t(kPleChannels), columns, execution.stream);
+    ple_dump_plane("gated", gated_, std::int32_t(ple_shape().channels), columns, execution.stream);
     ops::ple_conv_add_norm(residual4, gated_, weights_.convolution, batch_view, {history_, slots},
                            {records_, record_offsets}, next_norm_weight, next_epsilon, residual4,
                            normalized4, execution);
-    ple_dump_plane("residual-out", residual4, std::int32_t(kPleChannels), columns,
+    ple_dump_plane("residual-out", residual4, std::int32_t(ple_shape().channels), columns,
                    execution.stream);
-    ple_dump_plane("normalized", normalized4, std::int32_t(kPleChannels), columns,
+    ple_dump_plane("normalized", normalized4, std::int32_t(ple_shape().channels), columns,
                    execution.stream);
 }
 

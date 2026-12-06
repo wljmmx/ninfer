@@ -174,7 +174,7 @@ Tensor PleGpuPreparation::device_slot(std::uint32_t slot, std::uint32_t tokens,
         throw std::invalid_argument("invalid PLE device view shape");
     const auto bytes = std::size_t(tokens) * batch * kPleEmbeddingBytes;
     return Tensor(MemorySpan{p.slots.at(slot).device.p, bytes, p.device, false}, DType::BF16,
-                  {static_cast<std::int32_t>(kPleEmbeddingElements),
+                  {static_cast<std::int32_t>(ple_shape().embedding_elements),
                    static_cast<std::int32_t>(tokens), static_cast<std::int32_t>(batch)});
 }
 

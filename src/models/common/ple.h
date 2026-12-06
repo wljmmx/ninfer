@@ -36,6 +36,7 @@ namespace ninfer::models::ple {
 // supported encoding, so a staging buffer sized from the latter is safe for all of them.
 inline constexpr std::uint32_t kPleHeads             = 16;
 inline constexpr std::uint32_t kPleRowElements       = 160;
+inline constexpr std::uint32_t kPleMaxRowElements    = 160;
 inline constexpr std::uint32_t kPleEmbeddingElements = kPleHeads * kPleRowElements;
 inline constexpr std::size_t kPleRowBytes            = kPleRowElements / 2 + kPleRowElements / 16;
 inline constexpr std::size_t kPleQ4RowBytes          = 128 + 8;
@@ -52,6 +53,23 @@ inline constexpr std::uint32_t kPleHistory        = 9;
 inline constexpr std::uint32_t kPleKernelTaps     = 4;
 inline constexpr std::uint32_t kPleProjectionRows = kPleChannels + kPleWidth;
 
+// The row geometry is a property of the model, not of the engine: a PLE row is one head's worth of the
+// residual (`ple_embed_dim / kPleHeads`), so a 2560-wide model reads 160-word rows and a 2048-wide one
+// 128-word rows. One text model resides per process, so the shape is set once - when the artifact
+// declares its table - and every reader below works from it.
+struct PleShape {
+    std::size_t row_elements = kPleRowElements;
+    std::size_t row_bytes = kPleRowBytes;
+    std::size_t q4_row_bytes = kPleQ4RowBytes;
+    std::size_t embedding_elements = kPleEmbeddingElements;
+    std::size_t width = kPleWidth;
+    std::size_t channels = kPleChannels;
+    std::size_t projection_rows = kPleProjectionRows;
+};
+
+PleShape& ple_shape() noexcept;
+void set_ple_shape(std::size_t row_elements);
+
 // How a table's rows are encoded on disk. A reader serves exactly the entries below; anything else
 // is refused by name at load time (`require_supported_ple_table`).
 enum class PleRowEncoding : std::uint8_t {
@@ -67,7 +85,11 @@ enum class PleRowEncoding : std::uint8_t {
 // The encodings a reader serves, so the loader's refusal and the reader cannot drift apart.
 [[nodiscard]] constexpr bool supported_ple_table(QType format, QuantLayout layout,
                                                  std::uint64_t width) noexcept {
-    if (width != kPleRowElements) return false;
+    // `width` is the row width in elements: one head of the residual. A 2560-wide model reads 160, a
+    // 2048-wide one 128. Both are whole numbers of 16 (NF4 groups), 32 (IQ4_NL blocks) and 64 (q4)
+    // lanes as long as they are multiples of 32, which the reader requires anyway.
+    if (width == 0 || width % 32 != 0 || width > kPleMaxRowElements) return false;
+    if (format == QType::Q4_G64_FP16 && width % 64 != 0) return false;
     return (format == QType::NF4_G16_E4M3FN && layout == QuantLayout::RowPagedG16_4K) ||
            (format == QType::Q4_G64_FP16 && layout == QuantLayout::RowSplit) ||
            (format == QType::GGML_IQ4_NL && layout == QuantLayout::GgmlBlock);

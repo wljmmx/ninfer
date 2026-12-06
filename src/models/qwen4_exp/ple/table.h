@@ -21,6 +21,9 @@ using ple::PleHashControls;
 using ple::PleRowEncoding;
 using ple::PleRowSource;
 using ple::supported_ple_table;
+using ple::kPleMaxRowElements;
+using ple::ple_shape;
+using ple::set_ple_shape;
 
 // Decodes the concatenated parts of one row into `output`'s BF16 words. Both encodings produce
 // exactly `kPleRowElements` words; the seam is the encoded row, never a wider type.

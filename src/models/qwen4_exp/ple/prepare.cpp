@@ -136,7 +136,7 @@ struct PlePrepareService::Impl {
             if (!w.bound && !w.cancelled) {
                 reader.begin(i,
                              {static_cast<std::uint16_t*>(w.output.data),
-                              std::size_t(w.tokens) * w.batch * kPleEmbeddingElements},
+                              std::size_t(w.tokens) * w.batch * ple_shape().embedding_elements},
                              w.required);
                 w.bound    = true;
                 w.promoted = w.required;
@@ -157,8 +157,8 @@ struct PlePrepareService::Impl {
                     const auto end   = (b + 1) * w.tokens;
                     reader.cancel(i, first * kPleHeads, end * kPleHeads);
                     auto* output = static_cast<std::uint16_t*>(w.output.data);
-                    std::fill(output + std::size_t(first) * kPleEmbeddingElements,
-                              output + std::size_t(end) * kPleEmbeddingElements, 0);
+                    std::fill(output + std::size_t(first) * ple_shape().embedding_elements,
+                              output + std::size_t(end) * ple_shape().embedding_elements, 0);
                 }
                 w.seal_applied = true;
             }
