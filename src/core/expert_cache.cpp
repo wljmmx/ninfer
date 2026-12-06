@@ -1,5 +1,6 @@
 #include "core/expert_cache.h"
 
+#include <cuda.h>
 #include <cuda_runtime.h>
 
 #if defined(_WIN32)
@@ -683,6 +684,17 @@ std::vector<std::uint64_t> bank_generation;
         std::vector<std::uint32_t> publish_slots;
         std::size_t picked = 0;
         std::uint64_t bytes = 0;
+        // Ledger 305: the asynchronous hand-off. `ready_ev` is the read-done signal the PREPARER
+        // records after this turn's slab is filled. The layer thread enqueues the DMA before that
+        // record exists and puts a `cudaStreamWaitEvent` on it ahead of the copies, so the copy engine
+        // - not the host - waits for the read. A turn whose ops the layer thread issued itself leaves
+        // `async_turn` false and keeps the blocking `stage_wait_blocks`.
+        cudaEvent_t ready_ev   = nullptr;
+        bool async_turn        = false;
+        // Ledger 305: the GPU-side half of the hand-off. `gate_index` selects a mapped-pinned word and
+        // `gate_gen` is the value the copy stream waits for; the preparer stores it when the fill ends.
+        std::size_t gate_index = 0;
+        std::uint32_t gate_gen = 0;
         // Turn-level "the preparer attempted every block": the ahead decision reads this; the
         // ordering rule reads the blocks themselves.
         std::mutex mutex;
@@ -702,6 +714,34 @@ std::vector<std::uint64_t> bank_generation;
     bool stage_enabled = false;
     std::size_t stage_depth = 2;
     std::uint64_t pick_turn_no = 0;
+    // Ledger 305: `NINFER_UPLOAD_ASYNC` replaces the submit's blocking `stage_wait_blocks` with a
+    // mapped-pinned word the preparer stores when the slab is filled; the copy stream is parked on
+    // `cuStreamWaitValue32` for that word, so the device waits and the host does not.
+    bool upload_async = false;
+    // One word per slab: a turn's word is reused only after `upload_turns` turns, by which time the
+    // wait for the earlier generation is long past (the slab cannot be refilled before its copy
+    // landed), so a late store can never release an older wait.
+    std::uint32_t* async_flags_host = nullptr;
+    CUdeviceptr async_flags_device  = 0;
+    std::uint64_t async_gen = 0;
+    // Ledger 305: a preparer failure that lands after the turn's submit cannot be thrown there (the
+    // DMA is already queued), so it is sticky and rethrown by the next prepare, before that layer's
+    // GEMM reads anything.
+    void note_async_failure(const std::string& failure) {
+        std::lock_guard<std::mutex> guard(async_failure_mutex);
+        if (async_failure.empty()) { async_failure = failure; }
+    }
+    void throw_async_failure() {
+        std::string failure;
+        {
+            std::lock_guard<std::mutex> guard(async_failure_mutex);
+            failure = async_failure;
+        }
+        if (!failure.empty()) { throw std::runtime_error(failure); }
+    }
+    std::mutex async_failure_mutex;
+    std::string async_failure;
+    std::uint64_t stat_async_turns = 0;
     // Evidence: the leg the preparer took off the layer thread, and the SSD quarter of it.
     std::uint64_t stat_stage_turns      = 0;
     std::uint64_t stat_stage_copy_bytes = 0;
@@ -1617,6 +1657,11 @@ std::vector<std::uint64_t> bank_generation;
     ~Impl() {
         stop_stager();
         stop_watchdog();
+        // Ledger 305: the preparer must be gone before its mapped flags are released.
+        if (async_flags_host != nullptr) {
+            (void)cudaFreeHost(async_flags_host);
+            async_flags_host = nullptr;
+        }
         // Ledger 300: the feed's stager threads own the pinned buffers the ring's last DMAs may
         // still be reading, so they are torn down before the ring itself.
         ring_stager.stop();
@@ -1669,6 +1714,43 @@ std::vector<std::uint64_t> bank_generation;
         slab_trace.assign(upload_turns, SlabTrace{});
         turn_event.assign(upload_turns, nullptr);
         turn_event_armed.assign(upload_turns, 0);
+        // Ledger 305: the read-done ring. One event per turn slot plus a small margin, so a record for
+        // a later turn can never satisfy an earlier turn's wait (the ring is only ever N turns ahead).
+        {
+            // Ledger 305: on by default. The submit used to block until the preparer had filled the
+            // turn's slab; it now hands the bytes to the copy engine and lets it wait for a word the
+            // preparer writes, so the fill runs under the previous layer's GPU work instead of in
+            // front of this layer's. `NINFER_UPLOAD_ASYNC=0` restores the blocking submit.
+            const char* value = std::getenv("NINFER_UPLOAD_ASYNC");
+            upload_async      = value == nullptr || value[0] != '0';
+            if (upload_async) {
+                // A mapped-pinned word per slab. The preparer stores the generation with a plain host
+                // write (no CUDA call, so nothing to bind or serialise on that thread) and the copy
+                // stream polls it, which is the only ordering primitive that lets a wait sit ahead of
+                // a record instead of behind one.
+                if (cudaHostAlloc(reinterpret_cast<void**>(&async_flags_host),
+                                  upload_turns * sizeof(std::uint32_t),
+                                  cudaHostAllocMapped) != cudaSuccess) {
+                    async_flags_host = nullptr;
+                    upload_async     = false;
+                    throw std::runtime_error("expert cache: the async upload's mapped flags were "
+                                             "refused");
+                }
+                for (std::size_t i = 0; i < upload_turns; ++i) { async_flags_host[i] = 0; }
+                async_flags_device = 0;
+                if (cudaHostGetDevicePointer(reinterpret_cast<void**>(&async_flags_device),
+                                             async_flags_host, 0) != cudaSuccess) {
+                    async_flags_device = 0;
+                }
+                if (std::getenv("NINFER_ASYNC_TRACE") != nullptr) {
+                    std::fprintf(stderr, "[atr] flags host=%p dev=0x%llx words=%zu\n",
+                                 static_cast<void*>(async_flags_host),
+                                 static_cast<unsigned long long>(async_flags_device),
+                                 upload_turns);
+                    std::fflush(stderr);
+                }
+            }
+        }
         // Ledger 119: the preparer needs its own slab to fill while the previous turn's DMA drains,
         // which is exactly the ring depth NINFER_UPLOAD_TURNS already owns. `NINFER_UPLOAD_PREPARE=0`
         // is the A/B rollback to the one-thread leg item 118 measured, without a rebuild.
@@ -1679,6 +1761,18 @@ std::vector<std::uint64_t> bank_generation;
             }();
             stage_enabled = enabled_by_env && staging != nullptr && upload_turns >= 2;
             stage_depth   = upload_turns;
+        }
+        // Ledger 305: the async hand-off needs the preparer (it is the thread that records the
+        // read-done event) and a staging buffer to fill, so it is decided after both are known.
+        if (upload_async) {
+            upload_async = stage_enabled && staging != nullptr;
+            if (upload_async) {
+                std::fprintf(stderr,
+                             "[async] upload hand-off on: the submit no longer waits for the slab "
+                             "fill; the copies are ordered behind a read-done event the preparer "
+                             "records (NINFER_UPLOAD_ASYNC=0 turns it off)\n");
+                std::fflush(stderr);
+            }
         }
         if (!bank_views.empty() && views.size() != banks.size()) {
             throw std::invalid_argument("expert cache views differ from their banks");
@@ -3852,6 +3946,11 @@ std::vector<std::uint64_t> bank_generation;
     }
 
     void stage_worker() {
+        // Ledger 305: this thread records the read-done events, so it needs the device current. It is
+        // bound once here, at start, rather than per turn: a `cudaSetDevice` in the middle of a run
+        // waited behind the layer thread's own CUDA traffic and parked the preparer (that was the
+        // hang the first asynchronous attempt showed).
+        if (upload_async) { (void)cudaSetDevice(ordinal); }
         for (;;) {
             std::shared_ptr<StageTurn> turn;
             {
@@ -3874,7 +3973,25 @@ std::vector<std::uint64_t> bank_generation;
             }
             // A turn that could not be filled must not be submitted: every block of it is failed, so
             // the submit's own wait throws with this message instead of issuing a DMA over a hole.
-            if (!failure.empty()) { stage_fail_all(*turn, failure); }
+            if (!failure.empty()) { stage_fail_all(*turn, failure); note_async_failure(failure); }
+            // Ledger 305: the slab holds this turn's bytes now (or the turn has failed and the layer
+            // thread will throw before it enqueues anything), so the read-done signal goes out - the
+            // DMA that was queued behind it can start. Recorded even on failure: a stream parked on an
+            // event nobody records would hang instead of reporting the error.
+            if (turn->async_turn && async_flags_host != nullptr) {
+                // The plain host store is the whole signal: the copy stream is already polling this
+                // word (see submit_upload_turn), so no CUDA call and no context bind is needed here.
+                static const bool async_trace = std::getenv("NINFER_ASYNC_TRACE") != nullptr;
+                std::atomic_thread_fence(std::memory_order_release);
+                async_flags_host[turn->gate_index] = turn->gate_gen;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (async_trace) {
+                    std::fprintf(stderr, "[atr] flag-store idx=%zu gen=%u\n", turn->gate_index,
+                                 static_cast<unsigned>(turn->gate_gen));
+                    std::fflush(stderr);
+                }
+                ++stat_async_turns;
+            }
             {
                 std::lock_guard<std::mutex> guard(turn->mutex);
                 turn->failure = std::move(failure);
@@ -5321,6 +5438,9 @@ ExpertCache::~ExpertCache() = default;
 
 void ExpertCache::prepare(std::span<const ExpertCacheKey> required, cudaStream_t stream) {
     const auto begin = std::chrono::steady_clock::now();
+    // Ledger 305: a preparer failure that landed after its turn was submitted surfaces here, before
+    // this layer's GEMM reads a slab a failed turn was supposed to fill.
+    impl_->throw_async_failure();
     // Experts the pool does not hold are dropped here: the caller masks them out of the GPU job and
     // serves them from the host tier, so uploading them would only evict a resident expert.
     impl_->upload_stream = stream;
@@ -5795,6 +5915,9 @@ int ExpertCache::pick_upload_turn(cudaStream_t stream) {
     turn->turn      = impl_->pick_turn_no;
     turn->slab      = slab;
     turn->slab_base = slab_base;
+    // Ledger 305: whether this turn takes a read-done slot is decided below, once it is known to
+    // carry host work. A turn whose sources are already pinned has nothing to wait for, so marking it
+    // asynchronous would park the copy engine on a word no thread ever stores - that is the hang.
     // Bytes this turn handed to the copy engine, published to the slab's trace for the watchdog.
     std::uint64_t turn_bytes = 0;
     {
@@ -5969,6 +6092,13 @@ int ExpertCache::pick_upload_turn(cudaStream_t stream) {
         std::lock_guard<std::mutex> guard(turn->mutex);
         turn->done = true;
     } else if (impl_->stage_enabled) {
+        // Ledger 305: only a turn the preparer actually fills is asynchronous. The gate word is
+        // assigned here, after "has host work" is known, so a pinned turn never parks the copies.
+        if (impl_->upload_async && !impl_->capture_active) {
+            turn->gate_index = turn->slab;
+            turn->gate_gen   = static_cast<std::uint32_t>(++impl_->async_gen);
+            turn->async_turn = true;
+        }
         impl_->stage_submit(turn);
     } else {
         impl_->stage_turn(*turn);
@@ -6025,7 +6155,18 @@ std::uint32_t ExpertCache::submit_upload_turn(cudaStream_t stream) {
     // Ledger 268 probe: how much of the layer's host gap is this wait (the fill producer's blocks).
     // Off unless asked; three other candidates were already excluded by measurement.
     static const bool wait_split_probe = std::getenv("NINFER_WAIT_SPLIT") != nullptr;
-    if (wait_split_probe) {
+    if (staged_turn->async_turn) {
+        // Ledger 305: the slab may still be filling. Nothing is waited for here: the copy engine is
+        // told to wait for the turn's read-done event below, and the host moves on to the next layer.
+        // A turn that already failed is the one thing that must not be issued over - its ops would
+        // read a hole - and a failure that lands after this point is sticky: the next prepare rethrows.
+        std::lock_guard<std::mutex> guard(staged_turn->mutex);
+        if (staged_turn->done && !staged_turn->failure.empty()) {
+            const std::string failed = staged_turn->failure;
+            impl_->note_async_failure(failed);
+            throw std::runtime_error(failed);
+        }
+    } else if (wait_split_probe) {
         const auto wait_t0 = std::chrono::steady_clock::now();
         impl_->stage_wait_blocks(*staged_turn);
         static std::atomic<std::uint64_t> wait_us{0}, wait_n{0};
@@ -6063,6 +6204,27 @@ std::uint32_t ExpertCache::submit_upload_turn(cudaStream_t stream) {
         if (Impl::event_at(impl_->consumer_event)) {
             (void)cudaEventRecord(impl_->consumer_event, stream);
             (void)cudaStreamWaitEvent(copies, impl_->consumer_event, 0);
+        }
+    }
+    // Ledger 305: the read-done gate. A turn the preparer is still filling has no bytes in its slab
+    // yet, so the copies wait for its event instead of the host waiting for the fill.
+    if (staged_turn->async_turn && impl_->async_flags_device != 0) {
+        const CUresult gate_rc = cuStreamWaitValue32(
+            reinterpret_cast<CUstream>(copies),
+            impl_->async_flags_device +
+                static_cast<CUdeviceptr>(staged_turn->gate_index * sizeof(std::uint32_t)),
+            static_cast<cuuint32_t>(staged_turn->gate_gen), CU_STREAM_WAIT_VALUE_GEQ);
+        if (gate_rc != CUDA_SUCCESS) {
+            // A gate the driver refused would issue the copies against a slab nobody filled, which is
+            // silent wrong expert bytes rather than a slow path - fail where it happens.
+            throw std::runtime_error(std::string("expert cache: the async upload gate was refused (") +
+                                     std::to_string(static_cast<int>(gate_rc)) + ")");
+        }
+        if (std::getenv("NINFER_ASYNC_TRACE") != nullptr) {
+            std::fprintf(stderr, "[atr] gate idx=%zu gen=%u rc=%d\n", staged_turn->gate_index,
+                         static_cast<unsigned>(staged_turn->gate_gen),
+                         static_cast<int>(gate_rc));
+            std::fflush(stderr);
         }
     }
     // port (sm_89): the batch these were collected into is one submission instead of one per

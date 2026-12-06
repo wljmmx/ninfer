@@ -277,6 +277,12 @@ void print_generation_summary(const ninfer::GenerationResult& result,
 } // namespace
 
 int main(int argc, char** argv) {
+    // Diagnostic: an engine run redirected to a file buffers stderr, so a hang leaves an empty log and
+    // a kill loses the tail. `NINFER_UNBUFFERED=1` makes every line land where it is written.
+    if (std::getenv("NINFER_UNBUFFERED") != nullptr) {
+        (void)std::setvbuf(stderr, nullptr, _IONBF, 0);
+        (void)std::setvbuf(stdout, nullptr, _IONBF, 0);
+    }
     ninfer::product::CliOptions cli;
     try {
         cli = ninfer::product::parse_cli_options(argc, argv);
