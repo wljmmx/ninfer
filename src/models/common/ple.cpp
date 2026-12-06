@@ -12,9 +12,13 @@ namespace ninfer::models::ple {
 void require_supported_ple_table(const PleTableRequirement& requirement) {
     const bool supported =
         supported_ple_table(requirement.format, requirement.layout, requirement.width);
+    // format_name/layout_name return string_view, and `%s` reads a char*: passing the view itself
+    // is undefined behaviour and printed mojibake, so the views are materialised first.
+    const std::string format = std::string(artifact::format_name(requirement.format));
+    const std::string layout = std::string(artifact::layout_name(requirement.layout));
     std::fprintf(stderr, "[ple] table %s: encoding %s/%s, %llu rows x %llu, %s\n",
-                 requirement.parameter.c_str(), artifact::format_name(requirement.format),
-                 artifact::layout_name(requirement.layout), static_cast<unsigned long long>(requirement.rows),
+                 requirement.parameter.c_str(), format.c_str(), layout.c_str(),
+                 static_cast<unsigned long long>(requirement.rows),
                  static_cast<unsigned long long>(requirement.width),
                  supported ? "supported" : "unsupported");
     std::fflush(stderr);
