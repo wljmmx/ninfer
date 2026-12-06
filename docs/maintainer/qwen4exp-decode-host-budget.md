@@ -318,3 +318,28 @@ thrash。结论：池子上限 15,000（gate env 已如此），宿主张量必�
 **目标算清楚**：整个 4K 需要搬 41 × 254 MB ≈ 10.4 GB，按探针 22.9 GB/s 是 **454 ms**；内核 1.0 s。
 两者完全重叠 ⇒ 1.45 s ≈ **2.8k tok/s**，正好是 3,000 的门口。现在的 2.5 s 就是"没重叠"：
 0.82 s 的 front 串在内核之间。P7.2 要做的不是提速，而是**把这 0.45 s 藏到 1.0 s 后面**。
+## 十二、P7.2 的靶心：fill 只有 12.8 GB/s，而 memcpy 本身能到 34.8
+
+`[split] upload` 的 `front` 是 `host_->fill_barrier()` 的等待——也就是**本层自己的**宿主张量填充
+（artifact → pinned arena）。`ahead` 作业不在这条 barrier 里（`host_expert_residency.h:1001-1012`：
+"A job submitted with `ahead` is not this step's and is never waited for here"），所以：
+
+- `NINFER_HOST_FILL_AHEAD=0 / prev / all` 三档，front 都是 **18.2 / 19.2 / 19.2 ms**，prefill
+  1.63k / 1.55k / 1.59k ⇒ 预取档位对这条腿无效；
+- `NINFER_UPLOAD_AHEAD=8/16`、`UPLOAD_BATCH=64/256` 同样不动 front（ahead 恒为 3）⇒ 不是队列深度问题；
+- 254,435,328 B / 19.9 ms = **12.8 GB/s**。
+
+同日用 `cl /O2` 测了本机 memcpy 的上限（`.temp\p7\memcpy_probe.cpp`，256 MiB）：
+
+| 方式 | 时间 | 带宽 |
+|---|---|---|
+| 单线程 4×64 MiB | 13.57 ms | **19.8 GB/s** |
+| 4 线程 4×64 MiB | 7.71 ms | **34.8 GB/s** |
+
+⇒ fill 甚至没跑满单线程 memcpy（12.8 < 19.8）：`fill_worker_loop()` 是**一个**线程
+（`host_expert_residency.h:1507-1542`），而 `ensure()` 内部是逐专家 `memcpy` + 座位记账。
+
+**P7.2 的改法**：把 `ensure()` 的拷贝阶段按专家切成 4 段并行（座位分配仍留在调用线程），
+目标 254 MB 从 19.9 ms 降到 7–13 ms，41 层省 0.3–0.5 s，prefill 从 1.55k 到 1.8–2.0k。
+这是目前唯一被数据支撑、且不需要改模型结构的提速项；3,000 还需要再做一层（把 upload 也叠到
+计算后面）。
