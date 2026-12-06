@@ -97,3 +97,7 @@ is what the async hand-off above measured; the two items below are what the targ
    layer boundary is the router result. A speculative next-layer plan (P3m) is byte-neutral only if
    the prediction is cheaper than the route set, which it was not at 2.4×; re-measuring it after the
    hand-off change is cheap and is the last structural option before accepting the sync.
+
+### Alignment is ruled out (measured)
+
+The same bench with the weight pointer shifted by 0/8/16/64 bytes (H:\dshworkfiles\bench_off.cu, BENCH_OFF) gives gemv_v0 545.3 / 539.6 / 541.2 / 541.0 GB/s and the pure-read floor 622.1 / 553.2 / 525.7 / 557.0 GB/s. A misaligned row start is therefore not what makes the engine 3x slower. What is left is the concurrent copy stream (the decode token still moves ~80 MB of experts per token while these launches run) and the fact that the engine's activations are read from a different tensor each layer; the next measurement is the same bench with a copy stream running underneath.
