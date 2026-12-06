@@ -149,3 +149,11 @@ $env:NINFER_BUDGET_EXPERT_MB='15000'
 ---
 
 _登记起点：2026-12-06；P0 八项（6 完成/1 受阻 P0.7/1 推后 P0.8）；P1 五项完成；P2 六项（4 完成/2 推后）；P3 七项（4 完成/1 推后/1 重定/1 未开始 P3.6）并据此把 P4 升为关键路径；P4 六项中 P4.0 完成。_
+
+## P10 Qwen4-35B 转换（用户头号要求：量化内容不变）
+
+| 编号 | 状态 | 结论 | 证据 | 提交 |
+|---|---|---|---|---|
+| P10.1 | 完成 | 转换器改出「绑定器真实 schema」：不再吐 `gguf.qwen3_5.*`（census 第一个未知成员就会拒），改为扁平家簇键，且按解析器的「成组必填」规则一次给齐。35B 产出的 config 实测：`hidden 2048 / layers 41 / hc 4·256 / indexer 4·1·128·4·2048 / linear 16·32·128·128·4 / experts 256 top-8 / moe·shared 512 / ple_embed_dim 2048 / ngram 3·heads 8·parts 16 / conv 4·dilation 3 / ple_layer_ids [1] / rope {mrope [11,11,10], partial 0.25, 1e7} / layer_types 41 项（QSA 层拼 `indexed_attention`）`，`gguf.*` 残留 0。`ple_shard_shape` 由张量反推（`collect()` 反转 GGML ne ⇒ 形状是 (rows, width)）：**160,003,584 × 128，16 parts → `[10,000,224, 128]`**。另修正两处真 bug：`layer_types` 取自 `attention.recurrent_layers` 布尔掩码（`read_metadata` 经 `plain()` 把数组字符串化，早期按字符串长度量出 257 层）、词表取自 `token_embd`（GGUF 无 `vocab_size`，token 数组字符串化后 2.8M 字符） | `docs/maintainer/qwen4exp-35b-conversion.md` §1/§5；`.temp/p10/probe_cfg6.py` 输出 | `a0622a12f` |
+| P10.2 | 未开始（引擎侧） | PLE 行宽在引擎里是编译期 160（`src/models/qwen4_exp/ple/table.h` 的 `kPleRowElements/kPleRowBytes/kPleEmbeddingElements`），35B 是 **128 宽（72 B 行）**，因 hidden 2048 = 16×128。必须把行几何改成 `ple_embed_dim` 的函数并让 PLE 内核按启动参数读宽度；否则 35B 永远 `[ple] table … 160003584 rows x 128, unsupported`。3.8 的数值会退化成今天的常量，故可保持逐位 | 同上 §3/§6 | — |
+| P10.3 | 未开始 | 资源对象不能靠 `--resources-from` 复制（没有 35B 同源 artifact；拿 3.8 的会带错头词表）。参照物实测：`ple_hash_controls` **恰好 280 B = 3×int64 乘子 + 16×int64 词表 + 16×int64 偏移**，35B 的 GGUF 已自带 `ple.layer_multipliers / head_vocab_sizes / head_offsets`；`tokenizer.json` 12.8 MB 需从 `tokenizer.ggml.{tokens,merges,token_type}` + chat_template 合成 | `.temp/p10/probe_res.py`、`tools/convert/resources.py`（只有 load，没有 build） | — |
