@@ -76,6 +76,23 @@ $env:NINFER_BUDGET_EXPERT_MB='15000'
 
 注意：门禁必须单进程串行；arena 用 payload 级（缺省），判据 `[preheat] ... refused` 计数为 0。
 
+## P2 引擎隔离（qwen4exp 自己的执行引擎）
+
+目标：`src/models/qwen3_5` 不再引用 `qwen4_exp` 的任何**类型**，同时不让 qwen4_exp 丢掉自己的实现。
+做法：把「跨家族」的 PLE 契约抽到中立头文件，实现留在家族内。
+
+| 编号 | 状态 | 结论 | 证据 | 提交 |
+|---|---|---|---|---|
+| P2.1 | 完成 | PLE 契约抽到 `src/models/common/ple.h`：8 个几何常量、`PleRowEncoding`、`PleHashControls`、`PleRowSource`、`PleLayerWeights`、`PleStepWindow`、`PleTableRequirement` + 两个抽象接口 `ple::TableSource`（12 个成员）与 `ple::Stage`（14 个成员）；`qwen3_5` 只引用 `ple::` | `src/models/common/ple.h`、`common/ple.cpp`（拒绝文案与工厂断言） | `50d192393` |
+| P2.2 | 完成 | 实现留在家族内：`class PleTableSource final : public ple::TableSource`、`class PleTextStage final : public ple::Stage`；工厂从 `qwen3_5/program/storage/ple_state.cpp` 迁到 `common/ple_stage.cpp`，`make_ple_stage` 变成一行转发，于是 `program_impl.cpp` 调用点未改 | `src/models/qwen4_exp/ple/table.h`、`execution/ple_layer.h/.cpp`、`ple/{gpu,prepare,row_reader,page_prefetch}.*`（13 处 `const PleTableSource&` → `const ple::TableSource&`） | `50d192393` |
+| P2.3 | 完成 | 家族派发已存在，不需要新增注册代码：`registry.h` 的 `enum class Architecture`、`Identity`、`text_binding_rules()` 就是唯一派发表；本条结论为「登记现状 + 命名纪律」，不新增间接层 | `src/models/registry.h:15-31`、`registry.cpp`（`resolve_architecture` / `identity` / `text_binding_rules`） | `50d192393` |
+| P2.4 | 完成 | 重编 + 四道门禁全绿：模型/应用 93+8 个 obj 全部清除后重编 **116 targets 绿**（绕过 P0.7 的头文件盲区）；`gate3.ps1 -Model all -Ppl` → qwen4exp **21.2**、moe35b **222.1**、dense27b **29.0** 全 PASS；PPL **58.1452**、dump **e54f9cb14ec24e33**；4K 门禁 `760 1156 369 9859 728 … 3793 1` 逐位一致（prefill 1.35k、decode 23.0） | `.temp/p0/*` 各日志；`tools/gate3.ps1`；`docs/maintainer/engine-architecture.md` 新增两行职责 | `50d192393` |
+| P2.5 | 推后 | `startup.cpp` 仍调 `qwen4_exp::execution::qsa_*`（`qsa_geometry` / `qsa_index_blocks_per_page` / `qsa_plan_inputs` / `qsa_indexer_workspace_bytes` / `qsa_sparse_gqa_workspace_bytes`）——这是**执行面**输入，P3 调度重构会重写这段，届时一并搬走 | `src/models/qwen3_5/program/planning/startup.cpp:6,221-227,464-468,511-512` | — |
+| P2.6 | 推后 | `config.cpp` 的解析派发与 `load.cpp` 的 `open_ple_table` / `ple_eos_token` 属**加载与解析面**，与 `text_binding_rules` 同型（家族选择，非执行耦合）；P10 转换 Qwen4-35B 时与绑定规则一起收口 | `src/models/qwen3_5/config.cpp:3,413`、`load.cpp:3,187-189` | — |
+
+**P2 之后的真实耦合面**：`git grep -n 'qwen4_exp/' src/models/qwen3_5` 只剩 3 处 include（`startup.cpp:6`、`config.cpp:3`、`load.cpp:3`），P2.5/P2.6 分别认领。
+**P2 的边界（诚实记录）**：P2 只切「类型与实现归属」，不切执行栈；qwen4exp 与 3.5 仍共用 `qwen3_5/execution` 的 transformer 内核，这是 P3/P4 的题目。
+
 ## 追加模板
 
 ```
@@ -84,4 +101,4 @@ $env:NINFER_BUDGET_EXPERT_MB='15000'
 
 ---
 
-_登记起点：2026-12-06；P0 收口时共 8 项，其中 6 项完成、1 项受阻（P0.7）、1 项推后（P0.8）。_
+_登记起点：2026-12-06；P0 收口时共 8 项（6 完成、1 受阻 P0.7、1 推后 P0.8）；P1 五项全部完成；P2 六项中 4 项完成、2 项推后（P2.5/P2.6 分别归 P3 与 P10）。_

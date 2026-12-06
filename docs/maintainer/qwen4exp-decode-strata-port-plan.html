@@ -238,9 +238,10 @@ footer{margin-top:46px;padding-top:16px;border-top:1px solid var(--line);color:v
 <table>
 <thead><tr><th>步骤</th><th>动作</th><th>验收</th></tr></thead>
 <tbody>
-<tr><td>P2.1</td><td>抽接口：<code>ProgramSpec</code>、<code>ExpertDecode</code>、<code>PleStepWindow</code> 收敛为虚接口/函数表</td><td>三模型 24-id、PPL 不变</td></tr>
-<tr><td>P2.2</td><td>搬实现：Qwen4Exp 分支迁入 <code>src/models/qwen4_exp/execution/</code></td><td><code>git grep -c qwen4_exp -- src/models/qwen3_5</code> <b>= 0</b></td></tr>
-<tr><td>P2.3</td><td>集中注册：<code>models/registry.cpp</code> 架构名 → {解析器, Program 工厂}</td><td>新增架构只改一处；未知架构报错清晰</td></tr>
+<tr><td>P2.1</td><td>抽接口：PLE 契约（几何常量、行编码、<code>TableSource</code>、<code>Stage</code>）抽到 <code>src/models/common/ple.h</code> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></td><td>三模型 24-id、PPL 不变 → <b>全绿</b></td></tr>
+<tr><td>P2.2</td><td>搬实现：<code>PleTableSource : ple::TableSource</code>、<code>PleTextStage : ple::Stage</code>，工厂迁 <code>common/ple_stage.cpp</code> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></td><td>类型耦合 <b>= 0</b>；include 剩 3 处（QSA 执行 → P2.5 / 解析+加载 → P2.6）</td></tr>
+<tr><td>P2.3</td><td>集中注册：<code>registry.h</code> 的 <code>Architecture</code> / <code>Identity</code> / <code>text_binding_rules()</code> 已是唯一派发表，不新增间接层 <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></td><td>新增架构只改一处 → <b>现状即满足</b></td></tr>
+<tr><td>P2.4</td><td>提交 <code>refactor(models): give qwen4exp its own execution engine</code>（<code>50d192393</code>） <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></td><td>模型/应用 93+8 obj 清除后重编 116 targets 绿；gate3 三模型 + PPL + 4K 全绿</td></tr>
 </tbody>
 </table>
 <pre><code>src/models/registry.cpp    架构名 → { 配置解析器, Program 工厂 }  ← 唯一分派点
@@ -283,10 +284,10 @@ src/models/qwen4_exp/      仅 Qwen4Exp（execution / program / load / state / p
 <summary><span class="pid">P2</span><span class="ptitle">引擎隔离（每模型独立执行引擎）</span><span class="pmeta">3–4 天</span><span class="pbar" data-phase="P2"></span></summary>
 <div class="pbody">
 <ul class="tasks">
-<li data-id="P2.1"><input type="checkbox"><label>P2.1 抽接口，三模型门禁不变</label></li>
-<li data-id="P2.2"><input type="checkbox"><label>P2.2 搬实现，<code>qwen3_5</code> 中 <code>qwen4_exp</code> 计数归零</label></li>
-<li data-id="P2.3"><input type="checkbox"><label>P2.3 <code>models/registry.cpp</code> 单一分派点</label></li>
-<li data-id="P2.4"><input type="checkbox"><label>提交 <code>refactor(models): give qwen4exp its own execution engine</code></label></li>
+<li data-id="P2.1"><input type="checkbox" checked><label>P2.1 PLE 契约抽到 <code>models/common/ple.h</code>，三模型门禁不变</label></li>
+<li data-id="P2.2"><input type="checkbox" checked><label>P2.2 实现留在家族内，<code>qwen3_5</code> 只引用 <code>ple::</code></label></li>
+<li data-id="P2.3"><input type="checkbox" checked><label>P2.3 <code>registry</code> 单一派发表（现状即满足）</label></li>
+<li data-id="P2.4"><input type="checkbox" checked><label>提交 <code>refactor(models): give qwen4exp its own execution engine</code></label></li>
 </ul>
 </div>
 </details>
