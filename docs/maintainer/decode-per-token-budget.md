@@ -113,3 +113,10 @@ Two hypotheses remain, and they are cheap to separate: (a) the engine's ow_byte
 src/ops/linear/ggml/ggml_linear.cu:121 computes launch.row_bytes = w.k / geometry.block * geometry.type_bytes - the encoding's own payload per row, not a padded stride. So the kernel reads exactly the 8.8 MB the bench assumes for n=6144/k=2560/IQ4_XS, and hypotheses (a) and (b) above are both closed: the launch geometry, the alignment, the copy engine, the row stride and the bytes moved all match the bench that measures 545 GB/s.
 
 What is left is the *environment* the engine runs the launch in, and only two differences survive: the GPU is at a sustained-load clock state rather than boost (the bench runs in short bursts), and the launch shares the device with the rest of the decode step's kernels on other streams. Both are measurable with the tools already in hand - a clock sample during a decode run, and the same bench with a concurrent compute kernel instead of a copy.
+
+### Clock state is ruled out (measured)
+
+
+vidia-smi --query-gpu=clocks.sm sampled every 300 ms while the bench ran (4 samples, avg **2,021 MHz**) and while a decode ran (51 samples, avg **2,487 MHz**): the engine runs at a *higher* SM clock than the bench, so a sustained-load clock drop cannot explain 545 vs 193 GB/s.
+
+That leaves one hypothesis standing: the launch shares the device with the rest of the decode step's kernels on other streams, so its wall duration is stretched by occupancy contention. It is also the only hypothesis that is consistent with everything measured so far, and it is directly testable - run the bench with a concurrent compute kernel (not a copy) and watch whether 545 GB/s falls toward 200. If it does, the conclusion for the target is that the per-launch bandwidth is not a kernel property at all: the decode step is limited by how many independent streams are competing for the same SMs, and the lever is serialising or fusing them, not tuning gemv_row.
