@@ -69,3 +69,41 @@ rk4v2-e8  760 1156 369 9859 728 310 328 268 1386 1 318 13873 7063 328 268 1386 1
 阻塞时的特征：进程 CPU 在 10 s 后不再增长（0 CPU/5 s），显存停留 21.1 GB，`R:` 顺序读实测 3.3 GB/s，提交余量 70.9 GB，`[preheat] tier fill: 49024 rows … 4.69 s (6.26 GB/s)` 已完成。旧二进制同样阻塞 ⇒ **不是本次改动引入**，是环境/启动路径问题，需要单独排查（下一步用 `--device 0 --host-kv-mib 0`、`--context 512` 与全新重启各试一次）。
 
 在它恢复之前，PPL 门禁的“绿”只能引用 2026-12-06 22:2x 的实测（PPL 58.1452、dump `e54f9cb14ec24e33`），不能声称本次重新验证过。
+
+## 5. 双模型矩阵：E8 在 35B 上逐位正确（2026-12-07 补测）
+
+命令模板（Qwen3.6-35B-A3B，标准 GQA 注意力）：
+
+```
+build-win\apps\ninfer.exe R:\model\qwen3_6_35b_a3b\qwen3_6_35b_a3b.ninfer \
+  --prompt "The capital of France is" --max-new 16 --greedy --kv-dtype <dt> \
+  --max-context 2048 --print-token-ids
+```
+
+| dtype | 退出码 | decode tok/s | 与 bf16 逐位一致 |
+|---|---|---|---|
+| bf16 | 0 | 215.4 | 基准 |
+| int8 | 0 | 226.3 | 是 |
+| fp8 | 0 | 221.7 | 是 |
+| nvfp4 | **1** | — | **不可用**：`Nvfp4Group16 KV storage requires a Blackwell (sm_120a) build with NVFP4 tensor cores; choose BF16, INT8 or FP8 KV on RTX 4090 (sm_89)` |
+| k8v4 | 0 | 220.8 | 是 |
+| rk8v4 | 0 | 229.6 | 是 |
+| rk4v4 | 0 | 227.6 | 是 |
+| rk4v4-e8 | 0 | 221.4 | **是** |
+| rk2v4-e8 | 0 | 220.4 | **是** |
+| rk4v2-e8 | 0 | 219.4 | **是** |
+
+35B 基准 id：`8160 579 264 7047 1817 25 271 16 13 220 2972 2014 53983 2570 5396 64700`。
+
+### 5.1 结论修正（比第 3 节更重要）
+
+1. **E8 编解码本身是对的**：在 35B（`causal_softmax_attention`）上三种 E8 全部逐位。qwen4exp 上的崩溃因此**不是 E8 编解码缺陷**，而是 **E8 × QSA 稀疏注意力**这条组合路径的问题——两个模型的差别只有注意力 kernel（qwen4exp 走 `qsa`/`sparse_gqa_mma`，35B 走 `causal_softmax_attention`）。P8.2 的定位范围由此从"补 E8 写侧 oracle"收窄为"E8 在 QSA 读侧的布局/寻址"。
+2. `rk4v4-e8` 在 qwen4exp 上是 **24.9 tok/s 的静默垃圾**（第 13 位起 `938` 自循环），比 fp8 还快——这正是"更快但更错"的典型，必须在 CLI 层按模型拒绝，而不是只记在文档里。
+3. `nvfp4` **在 sm_89 上设计上不支持**（需要 Blackwell 的 NVFP4 张量核），不是缺陷也不是待办；CLI 应在 sm_89 构建里直接拒绝，而不是报 workspace 错误。
+
+### 5.2 PPL 与 dump 门禁的复验（同日）
+
+上一轮记录"perplexity 二进制阻塞"是**误判**：命令里把 `ninfer-perplexity.exe` 写成了 `infer-perplexity.exe`，进程根本没起来。用正确名字重跑，两条门禁当场通过：
+
+- `ninfer-perplexity … --context 4096 --stride 2048 --kv-dtype fp8 --token-topk 8` → **PPL 58.145163**，3294 tokens，248.0 tok/s，exit 0（`.temp/p8/ppl_gate_reverify.log`）；
+- 加 `--token-logprobs` 再跑 → `.temp/p8/ppl_verify.tsv` 71,672 B，`sha256=e54f9cb14ec24e33215222d9228a53e535b02e9da08e40827cb40e59e2206402`（前缀 `e54f9cb14ec24e33`），**与冻结值逐位一致**（`.temp/p8/ppl_dump.log`）。
