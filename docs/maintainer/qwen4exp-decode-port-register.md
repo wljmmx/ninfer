@@ -101,12 +101,12 @@ $env:NINFER_BUDGET_EXPERT_MB='15000'
 
 | 编号 | 状态 | 结论 | 证据 | 提交 |
 |---|---|---|---|---|
-| P3.0 | 完成 | 三项本机探针把「别名 vs 暂存」判死：mapped host 直读 **11.88 GB/s**、H2D bulk **23.95 GB/s**、1 MiB×2048 单流 **22.89 GB/s**、四流 22.83；而 trace 里 H2D 忙时已达 **19.0–21.6 GB/s**，占空比仅 **7.3–8.6%** ⇒ 带宽不是瓶颈 | `tools/pcie_read_probe.cu`、`tools/h2d_probe.cu`、`.temp/p1/{db_pre4k,nsys_dec40,nsys_dec8}` 的区间并集统计 | `P3COMMIT` |
-| P3.1 | 推后 | pin 阶梯实测（16/20/24/28/32 GiB）：decode **19.0 / 24.3 / 19.0 / 20.0 / 21.5**，无趋势；4K prefill 1.29–1.88k 亦非单调 ⇒ 预算公式只作**安全护栏**（防超发卡死），不是性能项 | `.temp/p0/p3a_*`、`.temp/p3/arena_ladder.csv` | `P3COMMIT` |
-| P3.2 | 重定 | rank-major 分层 / 增量注册的目标从「pin 更多」改成「每 token 字节更少」：decode 每 token 搬 **133 MB**（(1153.3−921.2)/32），要 10 ms 预算坐实必须 ≤70 MB ⇒ 归入 P6.1 与 P4 预取输入 | `nsys_dec40` vs `nsys_dec8` 的 H2D 差值 | `P3COMMIT` |
-| P3.3 | 重定 | `set_cold_expert_priority` 仍未接；它只影响**命中顺序**，在 P3.2 的字节目标里才有意义，随 P6.1 一起接 | `expert_stream.cpp:441-466`、`parameters.cpp:540` | `P3COMMIT` |
-| P3.4 | 完成 | decode 侧验证：`NINFER_STAGE_TIMING=1` 直接量到 `host_submit=44.0 / 56.2 ms`、`gpu_span=44.9 / 56.8 ms`、`wait=1.0 / 0.6 ms` ⇒ **host 是节拍器**；1,115 次发射 / 44–56 ms = ~40 µs/次，而 `cudaLaunchKernel` 的 CPU 中位数 9.7 µs ⇒ 每核 ~30 µs 是发射以外的 host 工作 | `.temp/p0/p3_stage.err.log` | `P3COMMIT` |
-| P3.5 | 完成 | prefill 侧验证：H2D 忙时 21.6 GB/s、占空比 7.3%，`[split] front=18.3 ms/254 MB` 是「排队+等待」的墙而非 DMA 速率 ⇒ prefill 的窗口空档同样是调度问题（P7.2/P7.3） | `.temp/p0/prefill4k_*.err.log`、`db_pre4k` | `P3COMMIT` |
+| P3.0 | 完成 | 三项本机探针把「别名 vs 暂存」判死：mapped host 直读 **11.88 GB/s**、H2D bulk **23.95 GB/s**、1 MiB×2048 单流 **22.89 GB/s**、四流 22.83；而 trace 里 H2D 忙时已达 **19.0–21.6 GB/s**，占空比仅 **7.3–8.6%** ⇒ 带宽不是瓶颈 | `tools/pcie_read_probe.cu`、`tools/h2d_probe.cu`、`.temp/p1/{db_pre4k,nsys_dec40,nsys_dec8}` 的区间并集统计 | `d854d78c8` |
+| P3.1 | 推后 | pin 阶梯实测（16/20/24/28/32 GiB）：decode **19.0 / 24.3 / 19.0 / 20.0 / 21.5**，无趋势；4K prefill 1.29–1.88k 亦非单调 ⇒ 预算公式只作**安全护栏**（防超发卡死），不是性能项 | `.temp/p0/p3a_*`、`.temp/p3/arena_ladder.csv` | `d854d78c8` |
+| P3.2 | 重定 | rank-major 分层 / 增量注册的目标从「pin 更多」改成「每 token 字节更少」：decode 每 token 搬 **133 MB**（(1153.3−921.2)/32），要 10 ms 预算坐实必须 ≤70 MB ⇒ 归入 P6.1 与 P4 预取输入 | `nsys_dec40` vs `nsys_dec8` 的 H2D 差值 | `d854d78c8` |
+| P3.3 | 重定 | `set_cold_expert_priority` 仍未接；它只影响**命中顺序**，在 P3.2 的字节目标里才有意义，随 P6.1 一起接 | `expert_stream.cpp:441-466`、`parameters.cpp:540` | `d854d78c8` |
+| P3.4 | 完成 | decode 侧验证：`NINFER_STAGE_TIMING=1` 直接量到 `host_submit=44.0 / 56.2 ms`、`gpu_span=44.9 / 56.8 ms`、`wait=1.0 / 0.6 ms` ⇒ **host 是节拍器**；1,115 次发射 / 44–56 ms = ~40 µs/次，而 `cudaLaunchKernel` 的 CPU 中位数 9.7 µs ⇒ 每核 ~30 µs 是发射以外的 host 工作 | `.temp/p0/p3_stage.err.log` | `d854d78c8` |
+| P3.5 | 完成 | prefill 侧验证：H2D 忙时 21.6 GB/s、占空比 7.3%，`[split] front=18.3 ms/254 MB` 是「排队+等待」的墙而非 DMA 速率 ⇒ prefill 的窗口空档同样是调度问题（P7.2/P7.3） | `.temp/p0/prefill4k_*.err.log`、`db_pre4k` | `d854d78c8` |
 | P3.6 | 未开始 | PLE 对齐 Strata 的「同批 4 KiB 页 dedup + 保活读」尚未做；NInfer `RowReader` 已有 request/prioritize/cache，缺的只是这两点，挪到 P9/P10 前的独立小项 | `src/models/qwen4_exp/ple/row_reader.{h,cpp}` | — |
 
 **P3 的净结论**：`host_submit ≈ gpu_span`、`wait < 1 ms`，decode 45–56 ms/token 里 GPU 只干 9.87 ms。
