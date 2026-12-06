@@ -32,25 +32,26 @@ bool same_view(const Tensor& a, const Tensor& b) {
 Operands validate(Form form, const Tensor& input, const Tensor* block, const Tensor* injection,
                   const Tensor* weight, float epsilon, Tensor* residual, Tensor* normalized,
                   DeviceExecutionView execution, const char* op) {
-    const bool expand = form == Form::ExpandNorm;
-    const auto m      = input.ne[expand ? 1 : 2];
+    const bool expand     = form == Form::ExpandNorm;
+    const auto m          = input.ne[expand ? 1 : 2];
+    const auto& geometry  = hc_geometry();
     require(m > 0, op, "columns must be positive");
     require(execution.multiprocessor_count > 0, op, "physical SM count must be positive");
     if (weight)
         require(epsilon > 0 && std::isfinite(epsilon), op, "epsilon must be positive and finite");
     std::array<operand::Range, 4> inputs;
     int count = 1;
-    inputs[0] = check(input, DType::BF16, kWidth, expand ? m : kStreams, expand ? 1 : m, op);
-    if (block) inputs[count++] = check(*block, DType::BF16, kWidth, m, 1, op);
+    inputs[0] = check(input, DType::BF16, geometry.width, expand ? m : kStreams, expand ? 1 : m, op);
+    if (block) inputs[count++] = check(*block, DType::BF16, geometry.width, m, 1, op);
     if (injection) inputs[count++] = check(*injection, DType::FP32, kStreams, m, 1, op);
-    if (weight) inputs[count++] = check(*weight, DType::BF16, kWidth, kStreams, 1, op);
+    if (weight) inputs[count++] = check(*weight, DType::BF16, geometry.width, kStreams, 1, op);
     const bool alias = residual && !expand && same_view(input, *residual);
     if (residual) {
-        const auto output = check(*residual, DType::BF16, kWidth, kStreams, m, op);
+        const auto output = check(*residual, DType::BF16, geometry.width, kStreams, m, op);
         for (int i = alias ? 1 : 0; i < count; ++i) operand::disjoint(output, inputs[i], op);
     }
     if (normalized) {
-        const auto output = check(*normalized, DType::BF16, kWidth, kStreams, m, op);
+        const auto output = check(*normalized, DType::BF16, geometry.width, kStreams, m, op);
         for (int i = 0; i < count; ++i) operand::disjoint(output, inputs[i], op);
         if (residual)
             operand::disjoint(output, operand::range(residual->data, residual->bytes(), op), op);
@@ -62,6 +63,7 @@ Operands validate(Form form, const Tensor& input, const Tensor* block, const Ten
             residual ? residual->data : nullptr,
             normalized ? normalized->data : nullptr,
             m,
+            geometry.width,
             epsilon};
 }
 } // namespace ninfer::ops::detail::hc

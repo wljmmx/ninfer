@@ -19,8 +19,9 @@ struct Layout {
 
 inline Layout layout(Kind kind, Plan plan, std::int32_t columns) {
     LayoutBuilder b;
-    const auto u      = b.add(operand::bytes(std::uint64_t(kRank) * columns, 2, "hc_mix"), 256,
-                              "HC low-rank activation");
+    const auto u = b.add(
+        operand::bytes(std::uint64_t(hc_geometry().rank) * columns, 2, "hc_mix"), 256,
+        "HC low-rank activation");
     const auto splits = split_factor(plan.down);
     const auto temporary_bytes =
         splits == 1 ? 0 : std::uint64_t(down_rows(kind)) * columns * splits * 4;
@@ -34,8 +35,9 @@ inline Layout layout(Kind kind, Plan plan, std::int32_t columns) {
 // only reservation is the rank-wide SiLU activation the fold reads back.
 inline Layout layout_separate(std::int32_t columns) {
     LayoutBuilder b;
-    const auto u = b.add(operand::bytes(std::uint64_t(kRank) * columns, 2, "hc_mix"), 256,
-                         "HC low-rank activation");
+    const auto u = b.add(
+        operand::bytes(std::uint64_t(hc_geometry().rank) * columns, 2, "hc_mix"), 256,
+        "HC low-rank activation");
     return {u, LayoutRegion{}, b.finish(1)};
 }
 

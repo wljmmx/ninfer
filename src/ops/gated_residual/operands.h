@@ -15,6 +15,8 @@ struct Operands {
     void* residual;
     void* normalized;
     std::int32_t columns;
+    // One stream's residual width of the loaded model (the geometry, not the compiled cap).
+    std::int32_t width;
     float epsilon;
 };
 

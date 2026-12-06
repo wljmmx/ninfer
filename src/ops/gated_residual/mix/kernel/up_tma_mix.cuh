@@ -14,11 +14,13 @@ namespace ninfer::ops::detail::hc::mix {
 struct StripedTmaWeightAccess {
     template <class Schedule>
     static CUtensorMap map(const Bf16A16Operands& p) {
-        if (p.rows != kResidualWidth || p.k != kRank)
+        if (p.rows != p.k * kStreams)
             throw std::invalid_argument("hc_mix: invalid native striped Up geometry");
+        const int width = p.rows / kStreams;
+        const int rank  = p.k;
         CUtensorMap result{};
-        const std::uint64_t dimensions[]{64, kRank / 64, kWidth, kStreams};
-        const std::uint64_t strides[]{128, kRank * 2, std::uint64_t(kWidth) * kRank * 2};
+        const std::uint64_t dimensions[]{64, rank / 64, width, kStreams};
+        const std::uint64_t strides[]{128, rank * 2, std::uint64_t(width) * rank * 2};
         const std::uint32_t box[]{64, Schedule::kBlockK / 64, Schedule::kBlockRows / kStreams,
                                   kStreams};
         const std::uint32_t steps[]{1, 1, 1, 1};
@@ -47,6 +49,8 @@ struct StripedTmaWeightAccess {
 struct TmaMixEpilogue {
     static constexpr bool kTmaCollective = true;
     const __nv_bfloat16* normalized;
+    int width;
+    int residual_width;
     template <class Schedule>
     static constexpr int kSharedBytes =
         Schedule::kBlockRows * Schedule::kBlockTokens * sizeof(float);
@@ -67,7 +71,7 @@ struct TmaMixEpilogue {
             if (FullTokens || token_begin + t < tokens) {
                 const int s = r / Features, d = feature_begin + r % Features;
                 const float z = __bfloat162float(
-                    normalized[std::int64_t(token_begin + t) * kResidualWidth + s * kWidth + d]);
+                    normalized[std::int64_t(token_begin + t) * residual_width + s * width + d]);
                 partial[at(r, t)] = sigmoid_gate(value) * z;
             }
         };

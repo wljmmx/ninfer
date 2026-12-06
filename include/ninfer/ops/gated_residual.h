@@ -111,6 +111,17 @@ void hc_combine_norm(const Tensor& residual, const Tensor& block_output,
                      const Tensor& next_norm_weight, float epsilon, Tensor& updated_residual,
                      Tensor& normalized, DeviceExecutionView execution);
 
+/**
+ * Rebinds the mixer geometry the gated-residual Ops describe and launch: `width` is one stream's
+ * residual width of the loaded checkpoint and `rank` the low-rank inner extent of its down/up pair.
+ *
+ * Called once at load, after the config is known and before any HC weight, operand or workspace
+ * capacity is described. The defaults are the released 2560-wide, rank-320 model, so a run that
+ * never calls this behaves exactly as before. The four-stream layout is a build-time constant and is
+ * not configurable; a width the compiled kernels cannot tile is refused rather than served.
+ */
+void set_hc_geometry(int width, int rank);
+
 struct HcMixWeights {
     Weight down_injection; // BF16 Contiguous [324,10240], rows [320,324) are injection.
     Weight up;             // BF16 Contiguous [10240,320], row=s*2560+d.

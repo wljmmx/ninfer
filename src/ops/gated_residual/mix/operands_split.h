@@ -22,6 +22,9 @@ struct SeparateOperands {
     void* output;
     float* injection;
     std::int32_t columns;
+    // One stream's residual width and the low-rank inner extent of the loaded model.
+    std::int32_t width;
+    std::int32_t rank;
 };
 
 // Q5 RowSplit planes of one matrix, with the row strides the artifact's padded K implies.

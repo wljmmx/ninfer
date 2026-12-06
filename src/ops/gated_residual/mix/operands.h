@@ -6,7 +6,11 @@
 namespace ninfer::ops::detail::hc::mix {
 enum class Kind { Block, Final };
 
-constexpr int down_rows(Kind kind) { return kRank + (kind == Kind::Block ? kStreams : 0); }
+// Rows of the compact down matrix: the rank rows of the low-rank projection plus, for the block
+// form, the four injection rows the row-tail schedule reads as a tail.
+inline int down_rows(Kind kind) noexcept {
+    return hc_geometry().rank + (kind == Kind::Block ? kStreams : 0);
+}
 
 struct Weights {
     Kind kind;
@@ -21,6 +25,9 @@ struct Operands {
     void* output;
     float* injection;
     std::int32_t columns;
+    // One stream's residual width and the low-rank inner extent of the loaded model.
+    std::int32_t width;
+    std::int32_t rank;
 };
 
 void describe_weights(Weights weights);

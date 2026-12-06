@@ -45,12 +45,16 @@ void norm(Operands o, DeviceExecutionView e) {
 template <Form Kind>
 void combine(Operands o, DeviceExecutionView e) {
     constexpr int block                = 256;
-    const std::int64_t vectors         = std::int64_t(o.columns) * kStreams * (kWidth / 8);
+    const std::int64_t vectors         = std::int64_t(o.columns) * kStreams * (o.width / 8);
     constexpr std::int64_t max_vectors = std::int64_t(std::numeric_limits<int>::max()) * block;
     for (std::int64_t first = 0; first < vectors;) {
         const auto count = std::min(vectors - first, max_vectors);
-        combine_vector_kernel<Kind, block>
-            <<<unsigned((count + block - 1) / block), block, 0, e.stream>>>(o, first, count);
+        if (o.width == kMaxWidth)
+            combine_vector_kernel<Kind, block, kMaxWidth>
+                <<<unsigned((count + block - 1) / block), block, 0, e.stream>>>(o, first, count);
+        else
+            combine_vector_kernel<Kind, block>
+                <<<unsigned((count + block - 1) / block), block, 0, e.stream>>>(o, first, count);
         CUDA_CHECK(cudaGetLastError());
         first += count;
     }

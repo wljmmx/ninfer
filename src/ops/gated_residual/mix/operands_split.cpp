@@ -30,13 +30,15 @@ void append_planes(std::vector<operand::Range>& ranges, const Weight& w, const Q
 
 // Every plane byte the decoder reads, so the caller's overlap checks see exactly the read set.
 std::vector<operand::Range> weight_ranges(SeparateWeights weights) {
+    const auto& geometry = hc_geometry();
     std::vector<operand::Range> ranges;
-    append_planes(ranges, weights.down, q5_planes(weights.down, "down", kRank, kResidualWidth));
+    append_planes(ranges, weights.down,
+                  q5_planes(weights.down, "down", geometry.rank, geometry.residual_width));
     append_planes(ranges, weights.up,
-                  q5_planes(weights.up, "up", kResidualWidth, kRank));
+                  q5_planes(weights.up, "up", geometry.residual_width, geometry.rank));
     if (weights.inject) {
         append_planes(ranges, *weights.inject,
-                      q5_planes(*weights.inject, "inject", kStreams, kResidualWidth));
+                      q5_planes(*weights.inject, "inject", kStreams, geometry.residual_width));
     }
     return ranges;
 }
@@ -84,11 +86,12 @@ Q5Planes q5_planes(const Weight& w, const char* role, int rows, int columns) {
 }
 
 void describe_separate(SeparateWeights weights) {
-    (void)q5_planes(weights.down, "down", kRank, kResidualWidth);
-    (void)q5_planes(weights.up, "up", kResidualWidth, kRank);
+    const auto& geometry = hc_geometry();
+    (void)q5_planes(weights.down, "down", geometry.rank, geometry.residual_width);
+    (void)q5_planes(weights.up, "up", geometry.residual_width, geometry.rank);
     if (weights.kind == Kind::Block) {
         require(weights.inject != nullptr, "the block form requires its injection matrix");
-        (void)q5_planes(*weights.inject, "inject", kStreams, kResidualWidth);
+        (void)q5_planes(*weights.inject, "inject", kStreams, geometry.residual_width);
     } else {
         require(weights.inject == nullptr, "the final form carries no injection matrix");
     }
@@ -101,9 +104,10 @@ SeparateOperands validate_separate(SeparateWeights weights, const Tensor& normal
     require(execution.multiprocessor_count > 0, "physical SM count must be positive");
     const int m = normalized.ne[2];
     require(m > 0, "columns must be positive");
+    const auto& geometry = hc_geometry();
     const auto inputs = weight_ranges(weights);
-    const auto z      = tensor(normalized, DType::BF16, kWidth, kStreams, m);
-    const auto out    = tensor(output, DType::BF16, kWidth, m, 1);
+    const auto z      = tensor(normalized, DType::BF16, geometry.width, kStreams, m);
+    const auto out    = tensor(output, DType::BF16, geometry.width, m, 1);
     operand::disjoint(z, out, kOp);
     for (const auto input : inputs) {
         operand::disjoint(z, input, kOp);
@@ -124,7 +128,9 @@ SeparateOperands validate_separate(SeparateWeights weights, const Tensor& normal
             weights.up.qdata,
             output.data,
             injection_data,
-            m};
+            m,
+            geometry.width,
+            geometry.rank};
 }
 
 void validate_separate_scratch(SeparateWeights weights, const Tensor& normalized,

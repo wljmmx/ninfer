@@ -1,8 +1,32 @@
 #include "ninfer/ops/gated_residual.h"
 #include "ops/gated_residual/launch.h"
 
+#include <stdexcept>
+
 namespace ninfer::ops {
 namespace hc = detail::hc;
+
+namespace detail::hc {
+HcGeometry& hc_geometry() noexcept {
+    static HcGeometry geometry;
+    return geometry;
+}
+
+void set_hc_geometry(int width, int rank) {
+    // The four streams are the layout every kernel indexes, so only the stream-wide width and the
+    // low-rank inner extent move with the checkpoint. The multiples keep each kernel's tile
+    // arithmetic exact: 512 columns cover the two-elements-per-BF16 pair block and the 16-byte
+    // vector tile, 64 the MMA/quantized group tile the folded Up stage reads.
+    if (width <= 0 || width > kMaxWidth) throw std::invalid_argument("hc: width is out of range");
+    if (rank <= 0 || rank > kMaxRank) throw std::invalid_argument("hc: rank is out of range");
+    if (width % 512 != 0) throw std::invalid_argument("hc: width is not a multiple of 512");
+    if (rank % 64 != 0) throw std::invalid_argument("hc: rank is not a multiple of 64");
+    static_assert(kStreams == 4, "the mixer's four-stream layout is a build-time constant");
+    hc_geometry() = HcGeometry{width, kStreams, rank, width * kStreams};
+}
+} // namespace detail::hc
+
+void set_hc_geometry(int width, int rank) { hc::set_hc_geometry(width, rank); }
 
 namespace {
 void execute(hc::Form form, const Tensor& input, const Tensor* block, const Tensor* injection,

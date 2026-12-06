@@ -1080,6 +1080,13 @@ Parameters::Parameters(const Model& source, PleTableBinding ple) : model(source)
     // built rather than run without its embeddings.
     text.ple_table = std::move(ple.source);
     text.ple_eos   = ple.eos;
+    // The hc mixer is parameterised at run time so one binary serves every released residual
+    // geometry. Bind it from the artifact's text config before any hc weight is described; a
+    // model without an hc section keeps the compiled released geometry.
+    if (const auto& geometry = model.config().text.hc) {
+        ops::set_hc_geometry(dimension(model.config().text.hidden_size),
+                             dimension(geometry->lowrank));
+    }
     const Prepare prepare(model);
     const auto& w        = model.weights();
     text.token_embedding = native_weight(model.weight(w.text.token_embedding).view);

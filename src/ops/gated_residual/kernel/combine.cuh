@@ -35,12 +35,16 @@ __device__ __forceinline__ __nv_bfloat162 update(__nv_bfloat162 h, __nv_bfloat16
     }
 }
 
-template <Form Kind, int Block>
+// One row is `width/8` 16-byte vectors. The caller instantiates StaticWidth when it already knows
+// the row stride is the widest compiled geometry, so the released model keeps its constant-divisor
+// row split; otherwise the per-row stride comes from the runtime geometry.
+template <Form Kind, int Block, int StaticWidth = 0>
 __launch_bounds__(Block) __global__
     void combine_vector_kernel(Operands o, std::int64_t first, std::int64_t vectors) {
     const std::int64_t i = first + std::int64_t(blockIdx.x) * Block + threadIdx.x;
     if (i >= first + vectors) return;
-    constexpr int per_row = kWidth / 8;
+    constexpr int kStaticPerRow = StaticWidth / 8;
+    const int per_row = kStaticPerRow ? kStaticPerRow : o.width / 8;
     const auto row = i / per_row, m = row / kStreams;
 
     Vector h, y, result;

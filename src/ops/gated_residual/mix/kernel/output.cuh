@@ -8,17 +8,19 @@ template <Kind Form>
 struct DownOutput {
     __nv_bfloat16* activation;
     float* injection;
+    // Rank of the loaded model: the first `rank` down rows activate, a Block-form tail row injects.
+    int rank;
 
     __device__ __forceinline__ void store(int row, int token, float dot) const {
         if constexpr (Form == Kind::Block) {
-            if (row >= kRank) {
-                injection[std::int64_t(token) * kStreams + row - kRank] =
+            if (row >= rank) {
+                injection[std::int64_t(token) * kStreams + row - rank] =
                     2.F * sigmoid(dot * 0.25F);
                 return;
             }
         }
         const float a                                 = dot * 0.25F;
-        activation[std::int64_t(token) * kRank + row] = __float2bfloat16_rn(a * sigmoid_gate(a));
+        activation[std::int64_t(token) * rank + row] = __float2bfloat16_rn(a * sigmoid_gate(a));
     }
 };
 
@@ -26,10 +28,11 @@ struct DownOutput {
 // each has its own single-purpose store: the fused row branch above never fires there.
 struct RankActivationOutput {
     __nv_bfloat16* activation;
+    int rank;
 
     __device__ __forceinline__ void store(int row, int token, float dot) const {
         const float a                                 = dot * 0.25F;
-        activation[std::int64_t(token) * kRank + row] = __float2bfloat16_rn(a * sigmoid_gate(a));
+        activation[std::int64_t(token) * rank + row] = __float2bfloat16_rn(a * sigmoid_gate(a));
     }
 };
 

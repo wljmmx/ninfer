@@ -44,8 +44,9 @@ std::array<operand::Range, 3> input_ranges(Weights weights, const Tensor& normal
 } // namespace
 
 void describe_weights(Weights weights) {
-    describe_matrix(weights.down, down_rows(weights.kind), kResidualWidth);
-    describe_matrix(weights.up, kResidualWidth, kRank);
+    const auto& geometry = hc_geometry();
+    describe_matrix(weights.down, down_rows(weights.kind), geometry.residual_width);
+    describe_matrix(weights.up, geometry.residual_width, geometry.rank);
 }
 
 void validate_execution(DeviceExecutionView execution) {
@@ -64,8 +65,9 @@ Operands validate(Weights weights, const Tensor& normalized, Tensor& output, Ten
             "weights require aligned device backing");
     const int m = normalized.ne[2];
     require(m > 0, "columns must be positive");
-    (void)tensor(normalized, DType::BF16, kWidth, kStreams, m);
-    const auto out    = tensor(output, DType::BF16, kWidth, m, 1);
+    const auto& geometry = hc_geometry();
+    (void)tensor(normalized, DType::BF16, geometry.width, kStreams, m);
+    const auto out    = tensor(output, DType::BF16, geometry.width, m, 1);
     const auto inputs = input_ranges(weights, normalized);
     for (const auto input : inputs) operand::disjoint(out, input, kOp);
     if (injection) {
@@ -78,7 +80,9 @@ Operands validate(Weights weights, const Tensor& normalized, Tensor& output, Ten
             weights.up.qdata,
             output.data,
             injection ? static_cast<float*>(injection->data) : nullptr,
-            m};
+            m,
+            geometry.width,
+            geometry.rank};
 }
 
 void validate_scratch(Weights weights, const Tensor& normalized, const Tensor& output,
