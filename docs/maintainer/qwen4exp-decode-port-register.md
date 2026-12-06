@@ -1,0 +1,70 @@
+# Qwen4Exp decode 移植台账：逐项登记
+
+本文件是「已完成项」的唯一登记处。计划本体在
+[`qwen4exp-decode-strata-port-plan.html`](qwen4exp-decode-strata-port-plan.html)（46 项，勾选状态存本机 localStorage），
+本文件负责把**完成的每一项连证据一起写进仓库**，因为 localStorage 不随仓库走。
+
+规则：
+
+1. 每完成一项，在此表加一行：`编号 | 状态 | 一句话结论 | 证据（日志/命令/数值） | 提交`。
+2. 「证据」必须是可重跑的东西：日志在 `.temp/` 下的相对路径、命令行、哈希、门禁数值。
+   只写「已测」不算登记。
+3. 状态只有三种：`完成`、`受阻`（附阻塞条件）、`推后`（附裁决出处）。
+4. 门禁退位不得登记为完成；退位就写 `受阻` 并把退位的那一格数字写出来。
+
+---
+
+## P0 基线固化
+
+| 编号 | 状态 | 结论 | 证据 | 提交 |
+|---|---|---|---|---|
+| P0.1 | 完成 | 4K prefill 的 GPU 时间已拆到 kernel 级：6,162 个 kernel、合计 1,007.0 ms，一个窗口里 kernel 忙 957.8 ms、空档 1,752.4 ms（64.7%），即 prefill 由主机/上传节拍决定，不是 kernel 算力 | `.temp/p0/nsys_prefill4k_1.nsys-rep` + `.temp/p0/nsys_summary.txt`；`routed_swiglu` 357.4 ms/624 次（35.5%）、`qsa` 142.0 ms/24 次（14.1%）、cuBLAS bf16 126.9 ms/348 次；H2D 2,339 次 / 976.0 ms / 19.92 GB = 20.4 GB/s；`cudaHostRegister` 1 次 4.474 s、`cuLibraryLoadData` 15 次 1.338 s、`cudaLaunchKernel` 6,126 次 0.292 s（中位 9.7 µs） | `dc582b15e` |
+| P0.2 | 完成 | decode 线性已按 n 档量化：`ggml::linear` 4,000 次采样累计 24.83 GB 权重字节，分布 n6144 1,746 次/16.91 GB、n2048 1,312 次/4.56 GB、n2560 314 次/2.78 GB、n512 436 次/0.41 GB、n640 192 次/0.16 GB，**n1536 档为空**；同时用 `NINFER_KERNEL_CENSUS=1` 拿到全家族 12,016 次/两段（55 列 prefill + 24 token decode） | `.temp/p0/census24.err.log`（`[census]` 13 行 + `[lin-bytes]` 两段）；命令见 §P0 复现命令 | 本提交（`docs(decode): close P0 with the register and the three-model gate`） |
+| P0.3 | 完成 | 三模型门禁脚本落地并首次全绿：qwen4exp **20.8** / 35B-MoE **225.5** / 27B-dense **28.7 tok/s**，三模型 id 全逐位；PPL 58.1452 + dump 同哈希；起跑前拒绝有存活 `ninfer*` 进程（串行规则进脚本） | `tools/gate3.ps1`，`.\tools\gate3.ps1 -Model all -Ppl`，日志 `.temp/gate3/*.log` | 本提交（`docs(decode): close P0 with the register and the three-model gate`） |
+| P0.4 | 完成 | 4K 三段拆分（kernel / 主机腿 / 空档）用两种口径对上：`NINFER_SPLIT_TIMING=1` 给逐层 `layout/upload wait/front`，nsys 给 kernel 与空档；host 腿 = 40 层 × (front 18.3–19.9 ms)，与 v13 记录的 18.05 ms/层同量级 | `.temp/p0/prefill4k_1.err.log`、`.temp/p0/prefill4k_2.err.log`、`.temp/p0/nsys_summary.txt` | `dc582b15e` |
+| P0.5 | 完成 | 基线文档入库：三模型 + prefill 结构 + 门禁前置条件（arena = payload、refusals = 0、串行、全量重编） | `docs/maintainer/qwen4exp-p0-baseline.md` | `dc582b15e` `0daa5d7de` `d9cc39482` |
+| P0.6 | 完成 | 35B-A3B 在 master 上崩溃**不是模型缺陷**：`build-win` 里 797 个 `.obj`、0 个 `.d` 依赖文件，ninja 看不见头文件，`token_swiglu.cu.obj` 停在 08:18 用旧结构布局读 `experts.gate.codes`，把空指针传进 `token_down`（sanitizer 报 `0x1740C` = `2976*32+3*4`，正好是该 kernel 的 codes 偏移）。删该 obj 全量重编后同一 artifact **decode 224.0 tok/s**，未改一行源码 | `.temp/p0/sanitizer_35b.log`；修复后 `.temp/p0/m35_fixed.err.log`；对照实验 `ninfer-before-lazy.exe`（11-20）127.9、`ninfer_b232.exe`（12-02）249.2、`ninfer_prev.exe`（12-04）崩 | `d9cc39482`（§4 定因） |
+| P0.7 | 受阻 | 构建可信度：依赖文件缺失本身未修（`build-win` 仍是头文件盲区），只把「改头文件后必须重编对应 obj」写成规则。修法已定：给 CUDA/CXX 打开 `-MD` / `CMAKE_DEPENDS_USE_COMPILER` 并重建 build 目录 | `docs/maintainer/qwen4exp-p0-baseline.md` §4.3；探测命令 `ninja -C build-win -t deps` 对任一 obj 报 `No deps` | 未修 |
+| P0.8 | 推后 | 宿主张量小于 payload 时 4K prefill **静默算错**（不是变慢）：21/23 GiB 下 id 分叉、30 GiB 下前 18 token 对第 19 位起错、payload 32,018 MiB 与缺省才逐位正确；判据是 `[preheat] ... refused` 必须为 0。按 m01309 裁决不动它，留给 P3 调度重构 | `docs/maintainer/qwen4exp-p0-baseline.md` §5.1 的 arena 表；日志 `.temp/p0/k4k_2*_1.err.log` 系列 | `d9cc39482`（只登记，不修） |
+
+## 门禁冻结值（P0 结束时）
+
+| 模型 | 口径 | 冻结值 |
+|---|---|---|
+| qwen4exp | 24-id（`--prompt "The capital of France is" --max-new 24 --greedy --kv-dtype fp8 --max-context 2048 --print-token-ids`，gate 环境） | `760 1156 369 9859 264 4145 3296 883 264 328 895 938 5968 1 318 7949 4816 310 381 264 82170 364 328 895` |
+| qwen4exp | 4K 24-id（`prefill4k_gate.args`，4,052 token） | `760 1156 369 9859 728 310 1076 3655 11 1042 728 37781 13 561 1156 579 1118 328 3793 1 557 328 3793 1`，首 token `The` |
+| qwen4exp | PPL（`n4_q1.txt`，4096/2048，fp8，topk 8） | `58.1452`（3,294 scored / 1 window）；dump `sha256=e54f9cb14ec24e33215222d9228a53e535b02e9da08e40827cb40e59e2206402` |
+| qwen4exp | decode 速度（干净二进制、payload arena） | 20.8 / 18.7 / 21.3 tok/s（三跑） |
+| Qwen3.8-dense-27B | 16-id | 见 `tools/gate3.ps1` 内的 `$Expect` |
+| Qwen3.6-MoE-35B | 16-id | 见 `tools/gate3.ps1` 内的 `$Expect` |
+
+## P0 复现命令
+
+```powershell
+# decode 门禁 + 线性直方图 + kernel census（一条命令三样东西）
+$env:NINFER_KERNEL_CENSUS='1'; $env:NINFER_LINEAR_BYTES='1'
+$env:NINFER_UPLOAD_TURNS='8'; $env:NINFER_UPLOAD_STAGE='1'
+$env:NINFER_EXPERT_LAYER_WINDOW='1'; $env:NINFER_MOE_ROW_BLOCK='64'
+$env:NINFER_BUDGET_EXPERT_MB='15000'
+.\build-win\apps\ninfer.exe R:\model\qwen4exp\qwen4exp-iq3_xxs-v6.ninfer `
+  --prompt "The capital of France is" --max-new 24 --greedy `
+  --kv-dtype fp8 --max-context 2048 --print-token-ids 2>&1 | Select-String '^\[census\]|^\[lin-bytes\]|^  n|token ids|decode speed'
+
+# 三模型门禁
+.\tools\gate3.ps1 -Model all
+
+# 4K prefill 结构（split timing）
+.\build-win\apps\ninfer.exe @(<args from .temp\p0\prefill4k_gate.args>)
+```
+
+注意：门禁必须单进程串行；arena 用 payload 级（缺省），判据 `[preheat] ... refused` 计数为 0。
+
+## 追加模板
+
+```
+| P1.1 | 完成 | <一句话结论，含数字> | <日志路径 / 命令 / 哈希> | <commit> |
+```
+
+---
+
+_登记起点：2026-12-06；P0 收口时共 8 项，其中 6 项完成、1 项受阻（P0.7）、1 项推后（P0.8）。_

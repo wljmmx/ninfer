@@ -22,6 +22,8 @@
 | 上传等待 | 6.594 ms/层 | v13 记 2.23 ms → 退化 3 倍 |
 | Qwen3.8 dense 27B | 可用，prefill 508 tok/s、decode 29.5 tok/s，16-id 冻结 | 新增回归基线 |
 | Qwen3.6-MoE 35B-A3B | **全量重编后可跑：decode 224.0 tok/s**；此前"8 种组合全崩"是陈旧目标文件所致（§4） | 战役记录的 11-17 好态恢复可用 |
+| 内核族 census（P0.2） | 两段共 **12,016 次**调用；`ggml::linear` 4,000 次采样累计 **24.83 GB** 权重字节，**n6144 一档占 68%**，n1536 档为空（§6.4） | 新增：P1.3/P5 的分档依据 |
+| 三模型门禁（P0.3） | `tools/gate3.ps1` 全绿：qwen4exp **20.8** / 35B **225.5** / 27B **28.7 tok/s**，PPL 58.1452 + dump 同哈希（§7.1） | 新增：P11 的常驻门禁 |
 | PPL 门禁 | **重录 58.1452**（`n4_q1.txt`，ctx4096/stride2048，kv fp8）；台账的 7.441868 属另一 artifact | 见 §9 |
 
 三句话概括：**decode 的 22 tok/s 是启动/提交受限（台账已证），prefill 的 1.6k 是上传串行受限（本轮新证：64.7% 的 GPU 空闲），而"把 pin 压小"这条路是坏的（21/23/30 GiB 全部静默算错，见 §5.1）。**
@@ -318,6 +320,42 @@ span=2,710.3 ms   kernel_busy=957.8 ms   idle=1,752.4 ms (64.7%)
 → `cudaLaunchKernel` 中位 **9.7 µs**：decode 每 token 2,024 次 → **19.6 ms/token**
 的提交成本，与战役台账"48–51 ms 里约 24 ms 是提交"互证。P5 的融合目标不变。
 
+### 6.4 内核族 census 与线性 n 档分布（P0.2）
+
+`NINFER_KERNEL_CENSUS=1` 让每个内核族在退出时打印 `calls / cols_sum / blocks_sum /
+cols_max / blocks_min`；`NINFER_LINEAR_BYTES=1` 每 2,000 次 `ggml::linear` 打印一次
+按 `n` 分档的调用数与权重字节。一次 24-token 门禁跑（55 列 prefill 段 + 24 token decode 段）
+同时给出两张表（`.temp/p0/census24.err.log`）：
+
+| 内核族 | calls | cols_sum | cols_max | 说明 |
+|---|---|---|---|---|
+| `ggml::linear` | 5,388 | 24,528 | 55 | 稠密线性（ggml 编码权重） |
+| `mix::up_mma_mix` | 2,425 | 7,760 | 55 | 混合 MM，MoE 上半 |
+| `ggml::routed_swiglu_gate_up` | 1,152 | 1,200 | 2 | **decode 形状（1–2 列）** |
+| `ggml::routed_swiglu_down` | 1,152 | 1,200 | 2 | 同上 |
+| `ggml::swiglu_pair_tail` | 1,104 | 1,104 | 1 | decode-only |
+| `ggml::routed_swiglu_down_item` | 240 | 13,200 | 55 | prefill 分项 |
+| `ggml::routed_swiglu_gate_up_item` | 48 | 2,640 | 55 | prefill 分项 |
+| `bf16_a16_mma` | 99 | 5,392 | 55 | |
+| `q5_rowsplit_c128` / `q5_rowsplit_gemm_mma` | 36 / 36 | 1,980 | 55 | |
+
+`ggml::linear` 的权重字节分档（第 4,000 次采样：累计 **24.83 GB**）：
+
+| n 档 | calls | 累计字节 | 单次权重 |
+|---|---|---|---|
+| 6144 | 1,746 | 16.91 GB | 9.7 MB |
+| 2048 | 1,312 | 4.56 GB | 3.5 MB |
+| 2560 | 314 | 2.78 GB | 8.9 MB |
+| 512 | 436 | 0.41 GB | 0.9 MB |
+| 640 | 192 | 0.16 GB | 0.8 MB |
+| **1536** | **0** | **0** | **空档** |
+
+→ P1.3（线性 kernel A/B）的分档就是这张表：**n6144 一档占 68% 的字节**，n2048 占 18%，
+其余三档合计 14%；n1536 档在本 artifact 上从未命中，Strata 的分组 mmvq 若按它调参等于空调。
+→ 每 token 的 `ggml::linear` 调用数 ≈ (5,388 − 55 列段) / 24，与台账"每 token 1,632 次
+`ggml::linear`"同量级；P5 的融合清单以本表为准（decode 段的 `cols_max=2` 说明 24 次
+`routed_swiglu_gate_up/down` 每次 1–2 列，token 维度上完全没有批量）。
+
 ---
 
 ## 7. 基线四：Qwen3.8 dense 27B（回归对照，可用）
@@ -325,8 +363,33 @@ span=2,710.3 ms   kernel_busy=957.8 ms   idle=1,752.4 ms (64.7%)
 `R:\model\qwen3_8_27b_v3\qwen3_8_27b_v3_gguf_q56.ninfer`（17.5 GiB），干净环境：
 
 * exit 0，墙 5.24 s，`prefill 508.4 tok/s`（6 token 提示）、`decode 29.5 tok/s`。
-* 冻结 16-id：
+* 旧口径 16-id（自由提示）：
   `1596 1144 310 5707 310 1156 25 328 760 6511 314 9338 369 3158 8722 57879`。
+
+### 7.1 三模型门禁脚本（P0.3）
+
+`tools/gate3.ps1`：一条命令、三个模型、同一个短提示、逐 token 比对，外加可选的
+PPL+dump 复检。
+
+```powershell
+.\tools\gate3.ps1 -Model all          # 三模型 id 门禁
+.\tools\gate3.ps1 -Model all -Ppl     # 再加 qwen4exp 的 PPL + dump sha256
+.\tools\gate3.ps1 -Model moe35b -Record   # 有意改动后重录期望值
+```
+
+首次全绿（2026-12-06，串行单进程）：
+
+| 模型 | 冻结 16/24-id | decode |
+|---|---|---|
+| qwen4exp（`--max-new 24 --kv-dtype fp8`） | `760 1156 369 9859 264 4145 3296 883 264 328 895 938 5968 1 318 7949 4816 310 381 264 82170 364 328 895` | 20.8 tok/s |
+| Qwen3.6-MoE 35B（`--kv-dtype bf16`，池不固定） | `8160 579 264 7047 1817 25 271 16 13 220 2972 2014 53983 2570 5396 64700` | 225.5 tok/s |
+| Qwen3.8 dense 27B（`--kv-dtype fp8`） | `1596 1144 310 4087 1156 579 4145 3296 25 328 760 6511 314 9338 369 3158` | 28.7 tok/s |
+| qwen4exp PPL | `58.1452`，dump `e54f9cb14ec24e33` | — |
+
+脚本内置四条纪律：起跑前**拒绝**有存活 `ninfer*` 进程；空期望值 + 无 `-Record` 判 **FAIL**
+而不是 skip；模型缺失判 FAIL；超时强杀并断言无残留。35B 一栏**故意不固定专家池**——
+19 GiB 池 + 32 GiB 宿主张量同进程会把提交余量吃穿（§5.1 的教训），id 才是门禁，
+速度列只在同一池口径下可比。
 
 ---
 
@@ -344,6 +407,10 @@ span=2,710.3 ms   kernel_busy=957.8 ms   idle=1,752.4 ms (64.7%)
 6. **P0.8（新增，插在 P1 之前）**：tier 小于 payload 时 4K prefill 静默算错（§5.1）。
    P3「统一地址空间 + 实测 pin 预算」的前提是"小 tier 只是慢"，本轮证明它还会错；
    在该路径修好或 fail-loud 之前，P3 的 pin 预算实验一律以 payload 级 arena 为对照臂。
+   **2026-12-06 裁决：A（fail-loud）与 B（正确性修复）都不单独做，随 P3 的调度重构一起改；
+   在此之前它只作为测量前置条件（§10.3）。**
+7. **P0.7（新增）**：`build-win` 没有依赖文件，改头文件不会触发重编（§4.2）。
+   这是把"一次误判"变成"一次门禁"的项，列在 P1 之前收口。
 
 ---
 
@@ -389,11 +456,13 @@ Qwen3.8-27B 是 **44.645**（`profiles/perplexity/qwen3.8-27b/…/report.json`�
 1. ~~构建 `infer-perplexity`，补 PPL + dump 两项门禁的基线。~~ **已完成**（见 §9；
    注意：本机必须在 `call H:\vs_ide\VC\Auxiliary\Build\vcvars64.bat` 之后跑 ninja，
    否则 `cl` 找不到 `array`/`cstddef` 头，全树 C1083）。
-2. **P0.8（新增，第一优先）**：修「tier 小于 payload 时 4K prefill 静默算错」（§5.1）。
-   先做**fail-loud**（拒绝在 `want > arena` 时启动 prefill，或直接把 `[preheat] refused`
-   升为错误退出），再做正确性修复（按需/淘汰路径与上传流水线的时序）。
-   判据：21 / 23 / 30 GiB 三档都要么拒绝、要么给出与 payload 级 arena 相同的 24 id。
-3. P0.7：给 CUDA/C++ 恢复依赖输出，让 ninja 看得见头文件（§4.3）。
-4. P0.6：35B-MoE 已随全量重编恢复（decode 224.0 tok/s），补一次门禁级复测即可收尾。
-5. P1.1：pinned 上传腿退化 A/B（旧二进制 + 环境旋钮）。
-6. 以上落定后，把本文件 §8 的修正合并回 v2 计划，再进 P1 内核 A/B。
+2. ~~P0.2 内核族 census + 线性 n 档分布~~、~~P0.3 三模型门禁脚本~~ **已完成**（见 §6.4 / §7.1）。
+3. **P0.8：按 2026-12-06 的裁决推后到 P3**（用户指示："这两个 A、B 都可以先不处理，
+   后续实现 P3 的时候就会将整个调度流程改造调整"）。在 P3 之前，它只作为**测量前置条件**
+   存在：门禁必须用 payload 级 arena、`[preheat] … refused` 计数为 0、单进程串行。
+4. P0.7：给 CUDA/C++ 恢复依赖输出，让 ninja 看得见头文件（§4.3）。这是唯一未收口的 P0 项。
+5. P0.6 已随全量重编恢复（`tools/gate3.ps1` 实测 225.5 tok/s、16-id 冻结），补一次
+   带池固定的性能复测即可写进 P11 的性能账。
+6. P1.1：pinned 上传腿退化 A/B（旧二进制 + 环境旋钮）。
+7. 以上落定后进 P1 内核 A/B（P1.1 注意力 → P1.2 MoE → P1.3 线性 → P1.4 prefill 主循环），
+   产物写 `docs/maintainer/qwen4exp-decode-kernel-ab.md`。
