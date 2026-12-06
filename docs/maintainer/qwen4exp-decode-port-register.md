@@ -120,7 +120,7 @@ $env:NINFER_BUDGET_EXPERT_MB='15000'
 
 | 编号 | 状态 | 结论 | 证据 | 提交 |
 |---|---|---|---|---|
-| P4.0 | 完成 | 可行性三项全过：(1) dense 27B 有图时 `host_submit=0.1 ms / gpu_span=34.3 ms`，qwen4exp 无图时 `host_submit=44.0–56.2 ms`；(2) `NINFER_HOST_FULL_PIN=1` 下别名可用（`device_accessible=1`、`dev=host=0x2330000000`）；(3) 两级容量恰好覆盖全专家：`gpu=24704` + `host_cache=49024` = **73,728** = payload | `.temp/p0/p4_27b.err.log`、`.temp/p0/p4_alias.err.log`、`.temp/p0/p3_stage.err.log` | `P4COMMIT` |
+| P4.0 | 完成 | 可行性三项全过：(1) dense 27B 有图时 `host_submit=0.1 ms / gpu_span=34.3 ms`，qwen4exp 无图时 `host_submit=44.0–56.2 ms`；(2) `NINFER_HOST_FULL_PIN=1` 下别名可用（`device_accessible=1`、`dev=host=0x2330000000`）；(3) 两级容量恰好覆盖全专家：`gpu=24704` + `host_cache=49024` = **73,728** = payload | `.temp/p0/p4_27b.err.log`、`.temp/p0/p4_alias.err.log`、`.temp/p0/p3_stage.err.log` | `d6ec4ca37` |
 | P4.1 | 未开始 | 静态放置：池取热度前 N、host tier 覆盖其余，启动时定一次，步内不重排 | — | — |
 | P4.2 | 未开始 | 发布 host 腿：静态放置完成后一次写满 `host_flags/host_offsets/host.codes/high/scales`（`weight_bank.h:143-156` 的契约） | — | — |
 | P4.3 | 未开始 | 步内零同步：删 per-layer fill/upload 与 `cudaStreamSynchronize`；判据 `[graph] capture measured` + `host_submit < 2 ms` | — | — |
