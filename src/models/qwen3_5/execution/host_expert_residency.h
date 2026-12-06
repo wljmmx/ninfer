@@ -898,9 +898,10 @@ public:
         }
         fill_cv_.notify_all();
         if (fill_worker_.joinable()) { fill_worker_.join(); }
-        // V13-BF: the run's total. Printed only when the backfill ran, so the baseline arm's log is
+        // V13-BF: the run's total. Printed whenever the arm could have backfilled (on, or auto -
+        // where a single stream sums to seats=0 and says so), so the baseline 0/off arm's log is
         // exactly what it was.
-        if (backfill_enabled()) {
+        if (backfill_mode() != BackfillMode::kOff) {
             std::fprintf(stderr,
                          "[tier-backfill] done seats=%llu drops=%llu bytes=%.1fMB "
                          "evictions=%llu first=%llu min_reads=%u\n",
@@ -1789,17 +1790,42 @@ public:
         in_flight_count_ = 0; // V13-01: the set empties with the marks
     }
 
-    // V13-BF: whether the read side keeps what it read. Off by default: a tier that is not a cache
-    // keeps exactly the set it was given, and that is the arm the shipped numbers were measured on.
-    // NINFER_TIER_BACKFILL=0/1 overrides either way (a number, not a flag: the A/B needs both arms
-    // from the same binary).
-    static bool backfill_enabled() {
-        static const bool value = [] {
+    // V13-BF: whether the read side keeps what it read.
+    //
+    // auto (the default, V13-BF2): a read is kept only while the engine is driving more than one lane.
+    // The criterion is the live lane count the engine publishes at the start of every scheduling pass,
+    // not a process-wide switch: on one lane a kept image is a row the next step evicts to get back
+    // (measured -2.55% at 400 tokens), while on several lanes the same missing expert is re-read once
+    // per window (measured +10.3% at c=8). The count also covers prefill passes (one lane per pass, but
+    // several live requests): that is where the tier the decode then hits gets prepopulated.
+    // NINFER_TIER_BACKFILL=0/1 still forces either arm (a letter, not just a flag: the A/B needs both
+    // arms from the same binary).
+    enum class BackfillMode { kOff, kOn, kAuto };
+    static BackfillMode backfill_mode() {
+        static const BackfillMode value = [] {
             const char* setting = std::getenv("NINFER_TIER_BACKFILL");
-            if (setting == nullptr) { return false; } // the shipped default; see docs
-            return !(setting[0] == '0' || setting[0] == 'f' || setting[0] == 'F');
+            if (setting == nullptr || setting[0] == 'a' || setting[0] == 'A') {
+                return BackfillMode::kAuto;
+            }
+            if (setting[0] == '0' || setting[0] == 'f' || setting[0] == 'F') {
+                return BackfillMode::kOff;
+            }
+            return BackfillMode::kOn;
         }();
         return value;
+    }
+
+    // Dynamic on purpose: the width changes between rounds (a finishing request narrows the last
+    // rounds of a burst, and a single stream starts with no round at all), so this is read per image -
+    // one relaxed load against a memcpy of up to 1 MB.
+    static bool backfill_enabled() {
+        switch (backfill_mode()) {
+        case BackfillMode::kOn: return true;
+        case BackfillMode::kOff: return false;
+        case BackfillMode::kAuto:
+            return tier_backfill_rows().load(std::memory_order_relaxed) > 1;
+        }
+        return false;
     }
 
     // V13-BF: how many reads of one expert must pass before its bytes are kept.

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -7,6 +8,24 @@
 #include "artifact/file_io.h"
 
 namespace ninfer {
+
+// V13-BF2: how many lanes the engine is driving, published at the start of every engine scheduling
+// pass.
+//
+// The read side's backfill decides from this width, not from a process-wide switch. One stream makes
+// every kept image a row the next step wants back (measured -2.55% at 400 tokens: the memcpy sits
+// between a completed read and the copy that consumes it), while several live lanes ask for the same
+// missing expert once per window, so keeping it turns the re-read into a hit (measured +10.3% at
+// c=8). The count is the number of live requests, so it also covers prefill passes - those run one
+// lane at a time but are exactly where the tier for the following decode is prepopulated.
+//
+// 0 means no engine pass has run yet; the single-threaded CLI never publishes it, so it stays off
+// there. The publisher is the engine worker thread and the reader is the preparer thread, so it is an
+// atomic: one relaxed store per pass against one relaxed load per read.
+inline std::atomic<std::uint32_t>& tier_backfill_rows() {
+    static std::atomic<std::uint32_t> rows{0};
+    return rows;
+}
 
 // port (sm_89): where one expert image lives in the artifact file set.
 //

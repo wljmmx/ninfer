@@ -3,6 +3,7 @@
 // Small fixed-capacity request execution for every backend.
 
 #include "core/device.h"
+#include "core/expert_file.h"
 #include "core/nvtx.h"
 #include "ninfer/types.h"
 #include "runtime/contract/execution.h"
@@ -3879,6 +3880,17 @@ private:
             // Heartbeat for the hang watchdog: stamped once per loop turn, so a turn that never
             // returns shows up as "no pass for N s" instead of an 85-minute silence.
             last_pass_ms_.store(monotonic_ms(), std::memory_order_relaxed);
+            // V13-BF2: publish how many requests the engine is serving, at the start of every
+            // scheduling pass. The host-tier backfill's auto mode uses this as its concurrency
+            // criterion: a single-stream process always reads 1 (backfill off), while a serve with
+            // several live requests reads the real count - including the passes that prefill one lane
+            // at a time (lanes are bound one after another, but the rest of the burst is already
+            // queued), which is exactly where the tier for the following decode gets prepopulated.
+            // outstanding_ is the accepted-but-unfinished count and is already atomic; relaxed is
+            // plenty for a heuristic.
+            tier_backfill_rows().store(
+                static_cast<std::uint32_t>(outstanding_.load(std::memory_order_relaxed)),
+                std::memory_order_relaxed);
             bool idle_for_pool_dial = false;
             {
                 std::unique_lock lock(queue_mutex_);
