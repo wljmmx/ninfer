@@ -1,0 +1,75 @@
+# Decode throughput: where the per-token time goes
+
+Status of the single-stream decode target (100 tok/s on one sequence, no MTP) as measured on the
+RTX 4090 box. Numbers are `[tok]`/`[stage]` from the engine's own counters unless a profiler is
+named. Everything here is per **token**, 48 layers, Qwen4 27B IQ3_XXS.
+
+## Shape of a token
+
+| segment | ms | note |
+|---|---|---|
+| GPU busy | 12.8 | 1,060–1,272 kernel launches, measured with nsys kernel sums |
+| GPU idle inside the round | ~5 | per-layer router → ids → host decision handoffs |
+| host submit (`[stage] round`) | 17.7 | wall on the step thread: launches + route ids + ffn layout |
+
+`host_submit ≈ gpu_span` (17.7 vs 18.2): the step thread is the pacer, and the GPU waits on it at
+every layer boundary. The handoff is structural: layer L+1's expert GEMM cannot be enqueued until
+L's router has produced ids **on the host**, because the host decides which experts are missing from
+the device pool (73,728 experts do not fit: ~45 GB against 24 GB of VRAM).
+
+## What is committed
+
+| commit | change | measured |
+|---|---|---|
+| `e7a1dc812` | PLE deferred wait | −13.1 ms/token |
+| `44a20e8ce` | device pool default 15,000 → 16,000 MiB | host-only bank 3 → 1, 16 → 27 tok/s |
+| `36384bee9` | `NINFER_EXPERT_RESIDENCY=hot` (sticky windows for decode) | 38.2 → 27.5 ms/token steady |
+| `96b57c632` | hot made default | 25.0 → 32.5 tok/s, prefill neutral |
+| `6eb6a7271` | state-image slots 2 → 8 | 8-way 46.5 → 79.6 tok/s |
+| `a28022dd1` | tier backfill `auto` (multi-round only) | single stream 0, c=8 +3.4 % |
+| `b7ab36650` | probe `getenv` caching | −2.5 % host submit |
+| `e2511b344` | `DEVROUTE` placement coverage fix | correctness only; the arm itself is not a win |
+| `a657647b5` | **async upload hand-off** | decode 35.2/35.8 → 36.2/36.1 tok/s, prefill neutral |
+
+### The async hand-off (`a657647b5`)
+
+`submit_upload_turn` used to block in `stage_wait_blocks` until the preparer had copied the turn's
+expert images into its pinned slab. It now hands the copies to the copy stream and parks that stream
+on a **mapped-pinned word** the preparer stores (`cuStreamWaitValue32`, generation per slab), so the
+fill runs under the previous layer's GPU work.
+
+Two defects, both of which hung the process, are worth remembering:
+
+* **A turn with no host work must stay synchronous.** If every source of a turn is already pinned
+  there is nothing for the preparer to do, so a turn marked asynchronous waits on a word nobody
+  stores. The mark now happens after the "has host work" check.
+* **An event can only be waited on after it is recorded.** `cudaStreamWaitEvent` binds to the most
+  recent record *at the time of the call*, so "queue the wait, then let another thread record" is a
+  no-op. The signal has to be a memory word polled by the device; that is why the gate is a mapped
+  pinned `uint32` and not an event.
+
+`NINFER_UPLOAD_ASYNC=0` restores the blocking submit. `NINFER_ASYNC_TRACE=1` prints the flag address
+and one line per gate; `NINFER_UNBUFFERED=1` (apps/cli) makes stderr line-buffered so a hang leaves
+its tail in the log.
+
+## What is excluded (measured, do not re-try)
+
+| idea | why it fails |
+|---|---|
+| union freeze of the decode step's experts | pool is 171 seats/bank; the K-step union is 100 % dirty at every K ≥ 1; the union of 199 steps is 11.8 GiB and only an oracle (knowing all future routes) gives 0 dirty |
+| `DEVROUTE` (device-side route consumption) | correctness fix works (`e2511b344`) but the arm is ±0 steady and −33 % on short runs: the covered fast path already skips 59 % of layers' layout, and the verdict + 38 % fallback eat the ids saving |
+| event-based read-done gate | see above: an event cannot be waited on before it is recorded |
+| shape-pipelined lockstep, zero-copy artifact banks, defer-reduce, prefetch at fill | see `v13-prefill-3500-review-and-plan.md` §11–§13 |
+
+## Next levers, in order of expected size
+
+1. **Kernel efficiency in `ggml_linear`** (5.17 ms/token, 193 GB/s of a 1,008 GB/s peak, while the
+   same GEMV standalone reaches 580–717 GB/s). `ncu` replay aborts on this engine, so the next step
+   is a code-read of `ggml_gemv.cuh`'s per-group decode against the standalone harness, not another
+   parameter sweep (`kWarpsPerBlock` 1 vs 4 is already measured neutral-to-worse).
+2. **Per-layer dense-segment graphs**: ~1,060 launches cost ~7.6 ms of host time; a graph per layer's
+   dense prefix is the only way to take it without touching the split path's sync.
+3. **Hide the router→ids gap**: with the upload hand-off asynchronous, the only remaining wall at the
+   layer boundary is the router result. A speculative next-layer plan (P3m) is byte-neutral only if
+   the prediction is cheaper than the route set, which it was not at 2.4×; re-measuring it after the
+   hand-off change is cheap and is the last structural option before accepting the sync.
