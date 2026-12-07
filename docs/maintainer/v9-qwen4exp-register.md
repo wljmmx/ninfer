@@ -2,14 +2,14 @@
 
 日期：2026-11-08
 上游基线：upstream/master = a754fcf3
-前置对表：T013 qwen4_exp-model（.temp\upstream-scan\design-parity\T013-qwen4exp-model.md）——qwen4-exp 真正新增 HC/QSA/PLE 三样、转换规格已完整转录（总容量 100.666 GiB，固定 GPU 10.257616 GiB）、4090 三拦路虎（无 NVFP4 硬件、63.28 GiB experts 需分层、PLE 27 GiB 随机行读）；T073 已登记本地无 Qwen4Exp 转换路径。
+前置对表：T013 qwen3_8_flash-model（.temp\upstream-scan\design-parity\T013-qwen4exp-model.md）——qwen4-exp 真正新增 HC/QSA/PLE 三样、转换规格已完整转录（总容量 100.666 GiB，固定 GPU 10.257616 GiB）、4090 三拦路虎（无 NVFP4 硬件、63.28 GiB experts 需分层、PLE 27 GiB 随机行读）；T073 已登记本地无 Qwen4Exp 转换路径。
 
 ## 前置事实核查（2026-11-08）
 
 | 项 | 结果 | 证据 |
 |---|---|---|
 | qwen4-exp 源权重工件 | **不存在**（T191 立项基线快照；2026-11-08 起模型统一位于 `R:\model\`，qwen4exp 目录已有 MTP 2.66 GiB 与 UD-Q4_K_XL 第 1 分片） |
-| 转换器 | **不存在** | `tools\convert\` 只有 qwen3_5.py 等，无 qwen4_exp.py（T073 已登记） |
+| 转换器 | **不存在** | `tools\convert\` 只有 qwen3_5.py 等，无 qwen3_8_flash.py（T073 已登记） |
 | 可行性 | **未证** | T013：100.666 GiB 权重、4090 无 NVFP4 张量核（T114 已判死 NVFP4 MoE）、PLE 27 GiB 随机行读 |
 
 ## T191 qwen4exp 权重转换＋paged NF4 —— 待工件（阻塞）
@@ -17,7 +17,7 @@
 - 上游 d8c0fa6f：qwen4exp 权重转换器 + paged NF4 布局。
 - 本地：无源权重、无转换器 → **无法执行**。登记待工件前置链：
   1. 取得 qwen4-exp 源权重（HF 格式）与 T013 转录的转换规格（几何表/18 行 parent 行序/recipe/bank 字节/PLE 分页 90B 行/280B controls/hash）；
-  2. 移植上游 `tools/convert/qwen4_exp.py`（参考 L05 NVFP4 判 dtype、L08 量化器/校准、L12 工具链健壮性五连）；
+  2. 移植上游 `tools/convert/qwen3_8_flash.py`（参考 L05 NVFP4 判 dtype、L08 量化器/校准、L12 工具链健壮性五连）；
   3. 先跑**容量可行性账**（100.666 GiB → 4090 24 GiB：experts 分层比例、PLE 随机读带宽、KV 262144 ctx），不可行则登记降级路线（如 INT4/INT8 替换 NVFP4）；
   4. 工件校验（sha256/结构/量化元数据）。
 - 判定：阻塞，待工件。
@@ -44,7 +44,7 @@
 
 ## T200 docs 四条 —— 随组登记（T013 已对表）
 
-- 64d10fbf＋30e3a92f＋dc8b58fb＋84d1cf02 的文档结论已在 T013 对表（qwen4_exp-model.md 268 行主取证、转换规格完整转录、HC/QSA/PLE 三新增）。
+- 64d10fbf＋30e3a92f＋dc8b58fb＋84d1cf02 的文档结论已在 T013 对表（qwen3_8_flash-model.md 268 行主取证、转换规格完整转录、HC/QSA/PLE 三新增）。
 - 判定：登记完成（T013），不重复搬运。
 
 ## T201 组门禁
@@ -71,17 +71,17 @@
 ## 补充核查与新增功能（2026-11-08 18:50）
 
 ### 转换器已就位（本地无功能→已增加）
-- `tools/convert/qwen4_exp.py`（626 行，upstream d8c0fa6f 的文件）+ `tools/convert/qwen_resources.py`（30 行，其依赖）已移植，`py_compile` 通过，提交 `f377aa93`。
+- `tools/convert/qwen3_8_flash.py`（626 行，upstream d8c0fa6f 的文件）+ `tools/convert/qwen_resources.py`（30 行，其依赖）已移植，`py_compile` 通过，提交 `f377aa93`。
 - 运行前置（非新增要求）：依赖 `torch`（与本地既有 qwen3_5.py/methods.py 同一前置，本机 Python 环境未装 torch——转换在任何环境都需此依赖，不是 qwen4 特有）。
 - 覆盖：Qwen4ExpForConditionalGeneration / Qwen4ExpForCausalLM 两种架构，含 checkpoint 轴与逻辑参数映射。
 
 ### qwen4-27b：与 qwen4-exp 共用转换器（已确认）
-- `upstream/feat/qwen4-27b-ops` 分支的 `tools/convert/` 与 `upstream/master` **完全一致**（目录列表相同、qwen4_exp.py blob 相同），即 qwen4-27b 不是独立模型格式，而是 Qwen4Exp 架构的 27B 配置；本地转换器已同时覆盖。
+- `upstream/feat/qwen4-27b-ops` 分支的 `tools/convert/` 与 `upstream/master` **完全一致**（目录列表相同、qwen3_8_flash.py blob 相同），即 qwen4-27b 不是独立模型格式，而是 Qwen4Exp 架构的 27B 配置；本地转换器已同时覆盖。
 - 该分支 787 文件 / +33445 的差异**全部是 QSA 算子优化**（四头 k8v4/nvfp4/int8/bf16 调优、sparse attention 跨 KV 格式调优、20480 整向量 rmsnorm、kpool fixture），不是模型集成功能。
 - 评估结论：qwen4-27b 的"模型转换/注册"功能本地已具备（转换器+QSA 基础算子+GDN+PLE 层）；剩余为**性能优化批次**（可选，不阻塞功能），建议在 qwen4-27b 工件出现后按 T028 纪律分批吸收（优先 20480 rmsnorm 整向量、QSA 四头 bf16/int8 调优）。
 
 ### 仍缺的本地功能（需工件）
-- 模型主体：text/vision/mtp 执行、程序、参数映射、HF→ninfer 工件注册（T192–T198）——依赖 qwen4exp 工件；PLE 磁盘层（src/models/qwen4_exp/ple/）与 QSA/GDN 算子已就位，工件到位即可接。
+- 模型主体：text/vision/mtp 执行、程序、参数映射、HF→ninfer 工件注册（T192–T198）——依赖 qwen4exp 工件；PLE 磁盘层（src/models/qwen3_8_flash/ple/）与 QSA/GDN 算子已就位，工件到位即可接。
 
 ## 新增：GGUF 直转（2026-11-08，只发布 GGUF 时的转换能力）
 
@@ -89,22 +89,22 @@
 
 ### 实现
 - `tools/convert/sources/gguf.py`（新，numpy-only）：GGUF v2/v3 容器 + 元数据（全部值类型）+ 有界分块读取；反量化覆盖 F32/F16/BF16/F64、I8/I16/I32/I64、Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 与 K 系 Q2_K/Q3_K/Q4_K/Q5_K/Q6_K（llama.cpp gguf-py 反量化的移植，MIT）。未支持类型按名拒绝，不猜。
-- `tools/convert/gguf_qwen4exp.py`（新）：把 GGUF 以转换器已有的 duck-typed source 形式暴露（config/root/weight_map/describe/read_flat），因此 `tools/convert/qwen4_exp.py` 的轴映射与量化路径原样复用。三件必须做对的事：
+- `tools/convert/gguf_qwen4exp.py`（新）：把 GGUF 以转换器已有的 duck-typed source 形式暴露（config/root/weight_map/describe/read_flat），因此 `tools/convert/qwen3_8_flash.py` 的轴映射与量化路径原样复用。三件必须做对的事：
   1. 命名：`blk.N.*` → HF 逻辑名，取自 llama.cpp QWEN4EXP 张量表（conversion/qwen4exp.py + gguf-py TensorNameMap）的逆映射；
   2. 合并张量拆回：expert `ffn_gate_up_exps`（或 gate/up 二分）、indexer `q_proj|k_proj` → `index_qk_proj`、linear-attn `attn_qkv_gate` → `in_proj_qkv|in_proj_z`、`ssm_beta/alpha`、`hc_*_down_inject` → down|inject；
   3. V 头顺序：llama.cpp 对线性注意力按 tiled 存 V 头（`_LinearAttentionVReorderBase`），转换时做逆置换回 grouped；`nk == nv` 时恒等。
 - 配置重建：GGUF 元数据（`qwen4exp.block_count/embedding_length/attention.*/expert_*/ssm.*/hyper_connection.*/attention.indexer.*/ple.*/attention.compress_ratios/rope.freq_base`）合成 HF `config.json` 形状；GGUF 不携带的字段（`rope_parameters` 细节、`indexer_compress_ratio`、vision/mtp 子树）由 `--gguf-config` 侧车 config.json 覆盖。PLE 哈希常量是 GGUF **元数据** u64 数组（不是张量），按 int64 精确写入工件。
-- CLI：`--model X.gguf`、`--gguf-config`、`--gguf-root`；按 `architectures` 分派 qwen3_5 / qwen4_exp 构建器；`.gguf` 只允许 `--components text`（vision 在 mmproj、MTP 有独立转换，明确拒绝而非产出残缺工件）。
-- 新增 recipe `qwen4_exp`（Q4 路由专家/注意力 V 头投影、Q5 投影、Q8 词表）。
+- CLI：`--model X.gguf`、`--gguf-config`、`--gguf-root`；按 `architectures` 分派 qwen3_5 / qwen3_8_flash 构建器；`.gguf` 只允许 `--components text`（vision 在 mmproj、MTP 有独立转换，明确拒绝而非产出残缺工件）。
+- 新增 recipe `qwen3_8_flash`（Q4 路由专家/注意力 V 头投影、Q5 投影、Q8 词表）。
 - 顺带修复（Windows 可用性，均为真实缺陷）：
   - `tools/artifact/win_compat.py` 的 dup 句柄在 `os.close` 后不释放 → 工件发布时硬链接/删除报 WinError 32（转换在最后一步必失败）；现随 fd 关闭一并关闭；新增 `file_io.pread` 可移植实现，`safetensors.py` 不再直接调 POSIX-only `os.pread`。
   - `tools/convert/model.py` 补 `proposal_domain`、`proposal.py` 按其分派（上游 qwen4exp 构建器需要）。
   - `qwen_resources.load_qwen_resources` 调用参数与本地 `load_resources` 不匹配（移植后从未跑过）→ 已修。
-  - `tools/chat_templates/qwen3_8_flash_next.jinja` 缺失（qwen4_exp 构建器引用）→ 从上游取回。
+  - `tools/chat_templates/qwen3_8_flash_next.jinja` 缺失（qwen3_8_flash 构建器引用）→ 从上游取回。
   - `tools/convert/__main__.py` 的 `file.py:func` 解析会把 Windows 盘符当函数名 → 仅在后缀为标识符时切分。
 
 ### 验证
-- `tests/convert/test_gguf_qwen4exp.py`（新，4 项全过）：容器/反量化对拍 gguf-py 自身（随机块覆盖 Q2_K/Q4_K/Q5_K/Q6_K/Q8_0/Q4_0/F16，含有界读）；名称/形状映射断言（conv 的 (C,1,taps)、专家 bank (E,2I,H)、indexer 融合、I64 控制量）；合并张量拆回与 V 头逆置换逐元素断言；真实转换（合成 Qwen4Exp GGUF → `--recipe qwen4_exp --device cpu` 产出 v3 工件 64 objects/59 tensors，PLE 控制量逐字节、bf16 张量逐字相等）。
+- `tests/convert/test_gguf_qwen4exp.py`（新，4 项全过）：容器/反量化对拍 gguf-py 自身（随机块覆盖 Q2_K/Q4_K/Q5_K/Q6_K/Q8_0/Q4_0/F16，含有界读）；名称/形状映射断言（conv 的 (C,1,taps)、专家 bank (E,2I,H)、indexer 融合、I64 控制量）；合并张量拆回与 V 头逆置换逐元素断言；真实转换（合成 Qwen4Exp GGUF → `--recipe qwen3_8_flash --device cpu` 产出 v3 工件 64 objects/59 tensors，PLE 控制量逐字节、bf16 张量逐字相等）。
 - `python -m pytest tests/convert -q`：28 passed / 1 skipped（含既有 27 项）。
 - 未验证部分（如实登记）：真实 100 GiB 级 qwen4exp 权重不存在，容量/带宽实账仍待工件；运行时装载属 T192–T198。GGUF 已量化源再转只保留该文件的近似精度（文档已写明）。
 
@@ -113,7 +113,7 @@
 源：`R:\model\qwen4exp\UD-Q4_K_XL\Qwen3.8-Flash-Next-UD-Q4_K_XL-0000{1..4}-of-00004.gguf`（4 片 103.7 GiB；第 1 片为**元数据片**：67 个 KV、0 张量；第 4 片是单张 27 GiB 的 `per_layer_token_embd`，IQ4_NL）。
 侧车：`R:\model\qwen4exp\hf\{config.json,tokenizer.json,tokenizer_config.json,generation_config.json,chat_template.jinja}`（取自 Qwen/Qwen3.8-Flash-Next；tokenizer.json 完整 12.8 MB，首次下载截断后断点续传补齐）。
 
-命令：`python -m tools.convert --model <首片> --recipe qwen4_exp --components text --gguf-config ...\hf\config.json --gguf-root ...\hf --device cpu --name qwen3.8-flash-next-ud-q4k-xl --out R:\model\qwen3_8_flash_next\qwen3_8_flash_next.ninfer`
+命令：`python -m tools.convert --model <首片> --recipe qwen3_8_flash --components text --gguf-config ...\hf\config.json --gguf-root ...\hf --device cpu --name qwen3.8-flash-next-ud-q4k-xl --out R:\model\qwen3_8_flash_next\qwen3_8_flash_next.ninfer`
 
 结果（conversion.json）：**1163 张量 / 1168 对象 / 4 个文件 / 121.25 GB**，用时 **2890.8 s**；格式分布 q5 436、bf16 353、q4 253、q6 48、q8 1、fp32 72；device=cpu（本机 torch 2.15.0+cpu）。工件 inspect：容器 **version 3**，config 与官方一致（mrope_section [11,11,10]、partial_rotary_factor 0.25、ple_shard_shape [2500012,160]（128 分片）、image/video_token_id），bindings 1308。
 
@@ -125,7 +125,7 @@
 
 - M1：Qwen4Exp 配置键全部放行、架构注册（复用 MoE plan）、绑定别名（final_hc / attention_hc / moe_hc / output_gate / indexer 四项 / PLE 七项 / 三专家 bank 展开为每专家行块），未知或歧义按逻辑参数名报错。
 - M2：Use 别名（attention_input / moe_input / experts/product）、参数模型支持「融合 bank」与「三独立 bank」两种描述（读错行即报错，旧的 2*I 行假设已删）、mixer 判据改 `attention_mixer()`（indexed 层不再落进 GDN 分支，暂走 full attention 并打印 QSA 未接线）。
-- 真实工件：48 层 / 1308 绑定 / 74,892 逻辑参数全部解析，卡在 `text/layers/0: input projection: unsupported logical projection geometry`（ops 的融合投影白名单）。测试 `ctest -R qwen4_exp` 2/2 通过。
+- 真实工件：48 层 / 1308 绑定 / 74,892 逻辑参数全部解析，卡在 `text/layers/0: input projection: unsupported logical projection geometry`（ops 的融合投影白名单）。测试 `ctest -R qwen3_8_flash` 2/2 通过。
 
 ## 路线修正：MoE 并非"无可用核"
 
@@ -430,13 +430,13 @@ fused parent`（GDN 的 q/k/v/z 各自独立父张量）。separate-parent 的 r
 
 | 来源 | 位置 | 覆盖 |
 |---|---|---|
-| vLLM NVIDIA 变体（commit `6fddc9b2`） | `vllm/models/qwen4_exp/nvidia/mtp.py:274-340` | MTP 前向（stem、层调用、双流出口） |
+| vLLM NVIDIA 变体（commit `6fddc9b2`） | `vllm/models/qwen3_8_flash/nvidia/mtp.py:274-340` | MTP 前向（stem、层调用、双流出口） |
 | 同上 | `nvidia/hyperconnection.py:161-211` | HC mix / combine_and_mix 的精确顺序 |
 | 同上 | `nvidia/model.py:258-313`, `:485`, `:556-569` | 层序（mix→attn→combine→mix→mlp→combine）、初始四流复制、末端 |
 | llama.cpp（master） | `src/models/qwen4exp.cpp:309-322`, `:626-665` | GGUF 张量语义（`nextn.eh_proj/enorm/hnorm/hc_head_*`）、MTP 图 |
-| 上游 C++（port 目标） | `src/models/qwen4_exp/execution/mtp.cpp:11-36,45-70,72-83` | `stem`/`mtp_forward`/`mtp_history` |
-| 上游 C++ 驱动 | `src/models/qwen4_exp/program/mtp.cpp:61-83,85-150,152-183` | `draft_forward`/`align_mtp`/`accept_forward` |
-| 模型文档 | `docs/maintainer/qwen4_exp-model.md:99-112`（§2.3）、`:63-67`（conditioning 用哪个特征） | 公式与特征选择 |
+| 上游 C++（port 目标） | `src/models/qwen3_8_flash/execution/mtp.cpp:11-36,45-70,72-83` | `stem`/`mtp_forward`/`mtp_history` |
+| 上游 C++ 驱动 | `src/models/qwen3_8_flash/program/mtp.cpp:61-83,85-150,152-183` | `draft_forward`/`align_mtp`/`accept_forward` |
+| 模型文档 | `docs/maintainer/qwen3_8_flash-model.md:99-112`（§2.3）、`:63-67`（conditioning 用哪个特征） | 公式与特征选择 |
 | 本地工件 | `qwen3_8_flash_next_mtp.ninfer` + `.conversion.json`（`methods[].sources` 给出每个逻辑参数的来源切分） | 参数身份/形状/格式 |
 
 只是描述、不能当数值样例：`docs/` 的其余章节、`model-cards/`、上游 `bench/` 的 `mtp_round`/

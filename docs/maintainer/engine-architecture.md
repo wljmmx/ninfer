@@ -342,7 +342,7 @@ continuation 或 checkpoint。
 | Program 规划、存储、上下文及模型事务 | `src/models/qwen3_5/program/` |
 | Frontend 与模型状态布局 | `src/models/qwen3_5/frontend/`, `state/` |
 | 跨家族 PLE 契约（表读取与逐层阶段） | `src/models/common/ple.h`, `ple.cpp`, `ple_stage.cpp` |
-| Qwen4Exp 专属执行（PLE 表、QSA 输入、解析与加载） | `src/models/qwen4_exp/` |
+| Qwen4Exp 专属执行（PLE 表、QSA 输入、解析与加载） | `src/models/qwen3_8_flash/` |
 | Tensor、arenas、graphs、物理 KV 与 raw transfers | `src/core/` |
 | 通用 artifact framing 与 materialization | `src/artifact/` |
 | 闭合计算与状态转移 Ops | `src/ops/`, `include/ninfer/ops/` |
@@ -350,8 +350,8 @@ continuation 或 checkpoint。
 | Converter 与 Python 容器工具 | `tools/convert/`, `tools/artifact/` |
 
 模型家族之间只通过 `src/models/common/` 的契约互相可见：PLE 的表读取与逐层阶段是唯一的跨家族执行
-接口（`ple::TableSource` / `ple::Stage`），实现留在 `src/models/qwen4_exp/`，工厂由 `common/ple_stage.cpp`
-按 `Parameters` 构造。`qwen3_5` 不得 include `qwen4_exp` 的类型头；遗留的三处引用是 QSA 计划输入
+接口（`ple::TableSource` / `ple::Stage`），实现留在 `src/models/qwen3_8_flash/`，工厂由 `common/ple_stage.cpp`
+按 `Parameters` 构造。`qwen3_5` 不得 include `qwen3_8_flash` 的类型头；遗留的三处引用是 QSA 计划输入
 （执行面，P3 收口）、config 解析派发与 artifact 打开（加载面，P10 收口），登记在
 `qwen4exp-decode-port-register.md` 的 P2.5 / P2.6。
 

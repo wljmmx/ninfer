@@ -17,7 +17,7 @@
 
 ## T166 上下文 token 容量估计（e5e18b97）
 
-- 上游：`observability/snapshot.h` 增「估计上下文 token 容量」；planning 侧（qwen3_5/qwen4_exp/glm5next）+ `resources.h` + `context_capacity.cpp` 提供来源。
+- 上游：`observability/snapshot.h` 增「估计上下文 token 容量」；planning 侧（qwen3_5/qwen3_8_flash/glm5next）+ `resources.h` + `context_capacity.cpp` 提供来源。
 - 本地：T156 的 `ContextCapacityPlan` 已含 `resolved_tokens`（由联合规划算出的上下文 token 容量）与 `maximum_page_groups`；`ContextCapacityCurve::resolved_tokens(pages)` 亦提供换算。`/monitor/snapshot` 的 `engine.context` 可承载该字段（当前未填，缺失而非 0）。
 - 判定：**能力已具备（resolved_tokens），展示接线未做**——把 `ContextCapacityPlan.resolved_tokens` 投到 monitor snapshot 的 context 段即可，属小改。
 - 建议：登记为「展示接线」小项（随下一次 monitor 字段扩展一起做）；口径沿用 T156 的联合规划结果，不重复推导。

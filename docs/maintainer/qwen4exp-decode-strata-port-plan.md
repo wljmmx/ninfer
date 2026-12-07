@@ -50,7 +50,7 @@
   is the embedding plus layer 0. Hence the split API: `issue(rows, n, out)` … `collect(t);`"；
   `ple_reader.cpp` `WAYS = 8`、`LATENCY_RING = 65536`、保活页读。
   ⇒ **不是整表驻留内存**，是"盘上 4 KiB 直读 + 有界行缓存 + 异步 issue/collect"。
-  本仓库 `src/models/qwen4_exp/ple/row_reader.h` 已是同构。
+  本仓库 `src/models/qwen3_8_flash/ple/row_reader.h` 已是同构。
 
 ### 1.2 Qwen4 分词器 / 聊天模板
 
@@ -138,8 +138,8 @@
 
 ```
 src/models/qwen3_5/execution/text.cpp      （3,500+ 行，两个架构共用）
-src/models/qwen3_5/config.cpp:412          out.text = Qwen4Exp ? qwen4_exp::parse_text_config(...) : qwen3_5::parse_text_config(...)
-互相引用：13 个文件 / 56 处 qwen4_exp ↔ qwen3_5
+src/models/qwen3_5/config.cpp:412          out.text = Qwen4Exp ? qwen3_8_flash::parse_text_config(...) : qwen3_5::parse_text_config(...)
+互相引用：13 个文件 / 56 处 qwen3_8_flash ↔ qwen3_5
   execution/{text,parameters,workspace}  program/{planning/startup, program_impl, storage/ple_state}
   load.cpp / load.h / load/bindings.h / config.cpp
 ```
@@ -149,7 +149,7 @@ src/models/qwen3_5/config.cpp:412          out.text = Qwen4Exp ? qwen4_exp::pars
 ```
 src/models/registry.cpp       架构名 → { 配置解析器, Program 工厂 }（唯一分派点）
 src/models/qwen3_5/           仅 Qwen3.5/3.6/3.8
-src/models/qwen4_exp/         仅 Qwen4Exp（execution / program / load / state / ple 全自持）
+src/models/qwen3_8_flash/         仅 Qwen4Exp（execution / program / load / state / ple 全自持）
 ```
 
 **三步走**（每步都跑三模型门禁）：
@@ -157,7 +157,7 @@ src/models/qwen4_exp/         仅 Qwen4Exp（execution / program / load / state 
 | 步骤 | 动作 | 验收 |
 |---|---|---|
 | P2.1 | 抽出接口：`ProgramSpec`、`ExpertDecode`、`PleStepWindow` 收敛为虚接口/函数表 | 三模型 24-id、PPL 不变 |
-| P2.2 | 搬实现：把 Qwen4Exp 分支搬进 `src/models/qwen4_exp/execution/` | `git grep -c qwen4_exp -- src/models/qwen3_5` **= 0** |
+| P2.2 | 搬实现：把 Qwen4Exp 分支搬进 `src/models/qwen3_8_flash/execution/` | `git grep -c qwen3_8_flash -- src/models/qwen3_5` **= 0** |
 | P2.3 | 集中注册：`config.cpp:412` 的三元表达式改为 `models/registry.cpp` 查表 | 新增架构只改一处；未知架构报错清晰 |
 
 **风险**：3,500 行搬迁期间性能可能回退——允许回退但**不允许门禁退位**；回退量记入台账。
@@ -191,7 +191,7 @@ src/models/qwen4_exp/         仅 Qwen4Exp（execution / program / load / state 
 
 ### P2 引擎隔离（3–4 天）
 
-见 §5。验收：`qwen4_exp` 在 `qwen3_5` 中计数归零；三模型门禁不变；`registry.cpp` 单一分派点。
+见 §5。验收：`qwen3_8_flash` 在 `qwen3_5` 中计数归零；三模型门禁不变；`registry.cpp` 单一分派点。
 
 ### P3 统一地址空间 + 实测 pin 预算（4–5 天，decode 与 prefill 共用）
 

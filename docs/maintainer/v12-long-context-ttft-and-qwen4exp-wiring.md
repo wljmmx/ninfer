@@ -9,7 +9,7 @@
   `H:\TeleAgentWorks\.temp\kv\console-20261124-503.log`（27B gguf、`max-context 262144`、
   并发 4、pending 16、chunk 1024、`rk4v4-e8`、MTP7、`kv-capacity auto`），发布 `1663-g841b532a`。
 - **代码依据**：`src/ops/softmax_attention`（dense/sliding_window/qsa）、
-  `src/models/qwen4_exp/*`、`src/models/qwen3_5/execution/{parameters,expert_stream,ffn}.cpp`、
+  `src/models/qwen3_8_flash/*`、`src/models/qwen3_5/execution/{parameters,expert_stream,ffn}.cpp`、
   `src/runtime/engine/model_instance.cpp`、`src/core/{expert_cache,vmm_pool}.cpp`。
 - **范围**：本计划只管三件事——Qwen4Exp 的接线、TTFT/预填充的调度与内存账、长上下文的注意力与 KV。
   503 雪崩本身不在此列（见 §1.5，已由 954dd187 / b7e8b56d 修复）。
@@ -22,7 +22,7 @@
 |---|---|---|
 | 稠密 27B | 已覆盖，且分块 + 在线 softmax + split-KV 齐全 | prefill：`dense/context`（`PageMapped=true`、页 64、`SplitKv` 路由，`key_block` 32/64、split 上限 32–64 按 `max_context` 分档）；decode：`dense/causal_cache`（每 warp 16 行 query 走 QK→在线 softmax→PV，`fp8` 与 `k8v4` 各一套） |
 | MoE 35B | 已覆盖（同一套注意力） | MoE 只替换 FFN，注意力仍走 `dense/context`；同一二进制对照：35B pp4096→pp32768 −94%（11,434→724.5）；27B 的同一跨度 **P1-1 复测只掉 5.5%**（3,546→2.74k、27,818→2.59k），原记的“27B −18%（3,215→2,643）”已证伪（两次口径不同）。说明 MoE 的长上下文问题不在注意力，而在专家路由与权重流 |
-| Qwen4Exp | 不走 FA2 | 注意力是 QSA（`indexer` + `sparse_gqa`），`qwen4_exp/execution/qsa.cpp` 只产出规划几何，`startup.cpp` 已接 KV 计划；sparse 主体与层执行未完成 |
+| Qwen4Exp | 不走 FA2 | 注意力是 QSA（`indexer` + `sparse_gqa`），`qwen3_8_flash/execution/qsa.cpp` 只产出规划几何，`startup.cpp` 已接 KV 计划；sparse 主体与层执行未完成 |
 
 **结论**：把 FA2 再移植一遍没有收益；长上下文要么落在调度/内存账上（§1.2–1.4），要么在 Qwen4Exp 的 QSA 上。
 
@@ -63,7 +63,7 @@
 |---|---|---|---|---|
 | W1 三 bank 专家流 | 已完成（W4 端到端已证明） | `ExpertStream` 有 split 形态，但需要模型侧构造并绑定 | `parameters.cpp:682` 已按 gate/up/down 三个 `ExpertMatrixBankDesc` 构造；`model_instance.cpp` 已按 `runs[i].split` 调 `attach_split()` 绑三个 bank | W4 的 115 GB 工件跑出 PPL，三 bank 路径实际执行 |
 | W2 PLE / HC 注入 | 已完成（W4 端到端已证明） | `run_layers` 需要 PLE 表与四流残差 | `text.cpp` 已接 `PleStepWindow`（3 处）与 HC 残差折叠 | 同上 |
-| W3 QSA 执行 | 已完成（原判“sparse 执行未落地”已作废） | QSA 的 KV 页、索引计划与稀疏执行 | `qwen4_exp/execution/qsa_layer.cpp:101` 的 `qsa_mix` 走完整链路：`qsa_prepare` → `qsa_indexer` → `qsa_sparse_gqa` → `qsa_tail_extract`；kernel 在 `ops/softmax_attention/qsa/`（`sparse_gqa_kernel.cuh`、`sparse_gqa_prefill.cuh`、`sparse_gqa_launch.cu`）。`text.cpp:2775` 中 `indexed && !qsa_dense_arm()` 走 `qsa_mix`，即**默认就是稀疏路径**，只有 `NINFER_QSA_FORCE_FULL` 退回 dense | 支持 width×batch 矩形（merged prefill / decode / 单 lane 三种形状）；W4 的 65 窗 PPL 就是这条路径 |
+| W3 QSA 执行 | 已完成（原判“sparse 执行未落地”已作废） | QSA 的 KV 页、索引计划与稀疏执行 | `qwen3_8_flash/execution/qsa_layer.cpp:101` 的 `qsa_mix` 走完整链路：`qsa_prepare` → `qsa_indexer` → `qsa_sparse_gqa` → `qsa_tail_extract`；kernel 在 `ops/softmax_attention/qsa/`（`sparse_gqa_kernel.cuh`、`sparse_gqa_prefill.cuh`、`sparse_gqa_launch.cu`）。`text.cpp:2775` 中 `indexed && !qsa_dense_arm()` 走 `qsa_mix`，即**默认就是稀疏路径**，只有 `NINFER_QSA_FORCE_FULL` 退回 dense | 支持 width×batch 矩形（merged prefill / decode / 单 lane 三种形状）；W4 的 65 窗 PPL 就是这条路径 |
 | W3a QSA 低比特 KV | 已完成 | QSA 的 KV 量化仍被 env 门控，默认降级 bf16 | `model_instance.cpp:1723` 的 `resolve_kv_storage`：`qsa_kv_storage_admitted()` 不通过就把存储改 `BFloat16` 并打印；只有 `NINFER_QSA_SPARSE_GQA_QUANT_KV=1` 才启用低比特路由。所以 W4 用 `--kv-dtype rk4v4-e8` 跑出来的 PPL 实际是 **bf16 KV** | 同语料同窗口（33,322 token、65 窗、sha256 `777E71E9…`）开 `NINFER_QSA_SPARSE_GQA_QUANT_KV=1`：bf16 **13.486344**；**fp8 13.467359（−0.014%，通过）**；rk4v4-e8 13.934833（+3.33%，与 27B 稠密的 +3.39% 一致，是 4-bit 固定代价）。容量：`--max-context 262144 --kv-dtype fp8 --kv-capacity auto` 启动给出 **KV 599,232 tokens**（9,363 页，runtime 7.89 GiB，free 20.2 GiB），是 max_context 的 2.28 倍 |
 | W3b QSA 与 dense 参考臂对照 | 已完成 | 稀疏选块是否改变了同一层的数值 | `NINFER_QSA_FORCE_FULL` 是同一种子的 dense 臂，可做逐窗对照 | 同语料同窗口 bf16：sparse **13.486344** / dense **13.488094**，差 **+0.013%**。稀疏选块没有引入数值偏差，W3a 的 fp8 −0.014% 因此可信；两个臂的逐窗 PPL 也同步（32 窗时 9.5951 vs 9.5072） |
 | W4 端到端跑通 115 GB 工件 | 已完成（含 65 窗精度基线） | 依次卡在 `vmm_pool` OOM、`cudaErrorStreamCaptureUnsupported` | 三层修复：池只映射 live 段；`ExpertCache::all_experts_resident()` 取代份额判据；prefill 栈捕获增加 `layer_stack_capturable()` 开关（`layer_capture.h`，引擎在池建立后写入）；另在 `ffn.cpp` 的 per-bank 图缓存上加 `fully_resident()` 守卫 | 完整 65 窗（`--context 1024 --stride 512`、33,322 token、语料 sha256 `777E71E97A6113A3…`、**bf16 KV**——`rk4v4-e8` 会被 W3a 的门降级）：**overall PPL 13.486344**，11.0 tok/s，50 min 40 s；窗口 1 PPL 12.7070。旧记的 14.59/16.02 是另一份语料的 2 窗，不可比。这是 Qwen4Exp 第一个可复现的精度基线 |
@@ -499,7 +499,7 @@ R 盘同时有对照件：`Qwen3.8-Flash-Next-DFlash2-strata1-tuned-BF16.gguf`�
    generation_config、`ple_hash_controls` 280 B）从同模型的现有工件复制，不重复实现。
 3. 用引擎打开新容器的错误链，逐层通过：
    `unknown tensor format` → `object overlaps/exceeds payload`（256 对齐间隙未计入卷 payload）→
-   `unsupported architecture/config pair`（arch 应为 `Qwen4ExpForCausalLM` / `qwen4_exp_text`）→
+   `unsupported architecture/config pair`（arch 应为 `Qwen4ExpForCausalLM` / `qwen3_8_flash_text`）→
    `missing tie_word_embeddings`（改用 `--config-from` 复制整套 config）→
    `missing resource tokenizer.json`（`--resources-from`）→
    **`missing logical parameter text/token_embedding`**。
@@ -3906,7 +3906,7 @@ PLE 的 `PleStepWindow` 需要 token id 在**主机**上，而 id 是从设备�
 其它 48 层的排队不再被它拦断。在此之前先读 `PleStage::begin` 确认它到底读什么状态。
 ### 2026-11-28 ㊴ 删同步慢一倍的真因：**PLE 窗口只有"一步"的 worker 容量，主机一跑快就空转**
 
-`src/models/qwen4_exp/execution/ple_layer.cpp:497-504`：
+`src/models/qwen3_8_flash/execution/ple_layer.cpp:497-504`：
 
 ```cpp
 auto ticket = gpu_->host().prepare(window.tokens, rows);

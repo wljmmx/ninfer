@@ -8,7 +8,7 @@
 // `ops::common::Q4MmaDecodeAtom::decode_pair_with_scale` (src/ops/common/quant/integer.cuh, the
 // `bfe.s32` sign extension plus `__floats2bfloat162_rn`). This header exists because that atom is
 // __device__ only and the PLE table is decoded on the Host, where the n-gram embedding is gathered
-// from disk; `tests/models/qwen4_exp/test_ple_q4_row.cpp` pins the equivalence against both the
+// from disk; `tests/models/qwen3_8_flash/test_ple_q4_row.cpp` pins the equivalence against both the
 // GPU kernel (a one-hot linear) and the artifact codecs' independent logical decoder.
 
 #include <bit>

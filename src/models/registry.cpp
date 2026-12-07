@@ -1,8 +1,8 @@
 #include "models/registry.h"
 #include "models/load_rules.h"
 #include "models/qwen3_5/config.h"
-#include "models/qwen4_exp/config.h"
-#include "models/qwen4_exp/load/text.h"
+#include "models/qwen3_8_flash/config.h"
+#include "models/qwen3_8_flash/load/text.h"
 
 #include <stdexcept>
 #include <string>
@@ -19,6 +19,8 @@ Architecture resolve_architecture(std::string_view architecture, std::string_vie
     // The generation-only and multimodal entry names share one text artifact.
     if ((architecture == "Qwen4ExpForCausalLM" ||
          architecture == "Qwen4ExpForConditionalGeneration") &&
+        // The stored config-section name is the artifact schema (immutable data): it keeps the
+        // published `qwen4_exp_text` even though the C++ family is now Qwen3_8Flash.
         model_type == "qwen4_exp_text") {
         return Architecture::Qwen4Exp;
     }
@@ -44,7 +46,7 @@ Identity identity(Architecture architecture) noexcept {
     case Architecture::Qwen3_5Moe:
         return qwen3_5::identity(architecture);
     case Architecture::Qwen4Exp:
-        return qwen4_exp::identity();
+        return qwen3_8_flash::identity();
     }
     return {};
 }
@@ -55,7 +57,7 @@ const TextBindingRules* text_binding_rules(Architecture architecture) noexcept {
     case Architecture::Qwen3_5Moe:
         return nullptr;
     case Architecture::Qwen4Exp:
-        return &qwen4_exp::loading::binding_rules();
+        return &qwen3_8_flash::loading::binding_rules();
     }
     return nullptr;
 }

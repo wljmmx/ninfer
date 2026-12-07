@@ -16,7 +16,7 @@ enum class Architecture { Qwen3_5, Qwen3_5Moe, Qwen4Exp };
 
 // What a model family states about itself. Parsing and loading read this record instead of asking
 // which architecture is running, so the identity of a family appears in one place: the registry
-// table below, whose Qwen4Exp row is the one `models/qwen4_exp` owns.
+// table below, whose Qwen4Exp row is the one `models/qwen3_8_flash` owns.
 struct Identity {
     // The architecture the MTP companion must declare: the target's own name with the `ForCausalLM`
     // suffix replaced by `MTP`.

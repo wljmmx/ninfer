@@ -93,9 +93,9 @@ FFmpeg MJPEG，像素与 Pillow 存在色度上采样差异。
 ## T073 `4de9e425` — 专用 flash next chat 模板
 
 三方比对：上游把 `qwen3_8_flash_next.jinja` 作为 **Qwen4Exp 转换器**的默认模板
-（`tools/convert/qwen4_exp.py` 覆盖 `chat_template.jinja` 资源，并更新
+（`tools/convert/qwen3_8_flash.py` 覆盖 `chat_template.jinja` 资源，并更新
 `docs/weight-conversion.md` 的模板表）。本地 `tools/convert` 只有 `qwen3_5.py`，没有
-`qwen4_exp.py`；`tools/chat_templates` 只有 `qwen3_6.jinja` 与 `qwen3_8.jinja`，也没有
+`qwen3_8_flash.py`；`tools/chat_templates` 只有 `qwen3_6.jinja` 与 `qwen3_8.jinja`，也没有
 Qwen4Exp 的模型规格与转换路径。
 
 结论：**不适用，模板单独落地是死代码**（198 行 Jinja 不会被任何转换器或启动路径引用，

@@ -176,7 +176,7 @@ def test_cli_dry_run_wires_the_draft_into_the_qwen4exp_artifact(tmp_path, capsys
     convert_main(
         [
             "--model", str(base),
-            "--recipe", "qwen4_exp",
+            "--recipe", "qwen3_8_flash",
             "--components", "text,dflash2",
             "--dflash2-gguf", str(draft),
             "--dry-run",

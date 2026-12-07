@@ -1,8 +1,8 @@
 #include "models/common/ple.h"
 
 #include "models/qwen3_5/execution/parameters.h"
-#include "models/qwen4_exp/execution/ple_layer.h"
-#include "models/qwen4_exp/ple/prepare.h"
+#include "models/qwen3_8_flash/execution/ple_layer.h"
+#include "models/qwen3_8_flash/ple/prepare.h"
 #include "ninfer/types.h"
 
 #include <chrono>
@@ -15,7 +15,7 @@
 // The one file that knows which family implements `ple::Stage`. The text engine calls
 // `ple::make_stage`; everything family-specific about building one lives below. Keeping the bridge
 // here, rather than in the engine or in the family, is what lets `models/qwen3_5` name no
-// `qwen4_exp` type while the implementation still sits with the family that owns it.
+// `qwen3_8_flash` type while the implementation still sits with the family that owns it.
 namespace ninfer::models::ple {
 namespace {
 
@@ -57,14 +57,14 @@ std::unique_ptr<Stage> make_stage(const qwen3_5::execution::Parameters& paramete
         throw std::invalid_argument(
             "text: PLE requires the request's EOS id for the n-gram hash; the Program owns it");
     }
-    qwen4_exp::PlePrepareOptions options;
+    qwen3_8_flash::PlePrepareOptions options;
     // One window per pass, four so a step's reads overlap the next step's commit. The staging now
     // holds `prefill_chunk` prepared positions: one wide prefill row, or a batch rectangle of at
     // most that many columns, and the stage refuses a window wider than that.
     options.max_positions = prefill_chunk;
     options.windows       = 4;
     const auto built_at   = std::chrono::steady_clock::now();
-    auto stage            = std::make_unique<qwen4_exp::PleTextStage>(
+    auto stage            = std::make_unique<qwen3_8_flash::PleTextStage>(
         *parameters.text.ple_table, parameters.text.ple_eos, context, ple_layers(parameters),
         prefill_chunk, static_cast<std::uint32_t>(kMaximumConcurrency),
         static_cast<std::uint32_t>(kMaximumConcurrency), options);

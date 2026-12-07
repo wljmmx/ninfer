@@ -45,7 +45,7 @@ error: Qwen3.5 config: text config: unknown member gguf.qwen3_5.attention.compre
 ```
 
 The engine's accepted key set is flat and family-owned (`src/models/text_core.cpp:20-31` plus
-`src/models/qwen4_exp/text_config.cpp:45-66`): `hc_count`, `hc_lowrank`, `indexer_n_heads`,
+`src/models/qwen3_8_flash/text_config.cpp:45-66`): `hc_count`, `hc_lowrank`, `indexer_n_heads`,
 `indexer_kv_heads`, `indexer_head_dim`, `indexer_compress_ratio`, `indexer_budget`, `ple_embed_dim`,
 `ngram_size`, `heads_per_ngram`, `split_ngram_parts`, `ple_conv_kernel_size`, `ple_conv_dilation`,
 `ple_layer_ids`, `ple_shard_shape`, `output_gate_type`, `image_token_id`, `video_token_id`,
@@ -85,7 +85,7 @@ The 35B's PLE table lives in **shard 00002** as `per_layer_token_embd.weight`, I
 `[128, 160003584]` (10.73 GiB) — 16 heads x 128 = **2048** elements per token, matching
 `embedding_length_per_layer_input 128` and `hidden_size 2048`.
 
-NInfer's reader is hardcoded to the Qwen3.8 geometry: `src/models/qwen4_exp/ple/table.h` has
+NInfer's reader is hardcoded to the Qwen3.8 geometry: `src/models/qwen3_8_flash/ple/table.h` has
 `kPleHeads = 16`, `kPleRowElements = 160`, `kPleEmbeddingElements = 2560`, `kPleRowBytes = 90`, and
 `supported_ple_table()` requires `width == 160`. The reference table logs
 `encoding ggml_iq4_nl/ggml_block_v1, 320001536 rows x 160`.
@@ -96,7 +96,7 @@ So the 35B needs either
   `kPleWidth`/`kPleChannels`/`kPleProjectionRows` derived from `ple_embed_dim`, or
 * an explicit reprojection of the table, which the campaign's "quantisation unchanged" rule forbids.
 
-That is P10.2, and it is a source change in `src/models/qwen4_exp/ple/` and the PLE kernel launch
+That is P10.2, and it is a source change in `src/models/qwen3_8_flash/ple/` and the PLE kernel launch
 geometry, not a converter option.
 
 A second, smaller finding: the engram file `Qwen4-35B-A3B-engram-Q8_0.gguf_file` is **not** needed —
@@ -121,7 +121,7 @@ is the smoke test (one GPU task at a time, arena capped per the standing rule).
 `text_config()` was rewritten in this round: it no longer carries the GGUF's fields under a
 `gguf.qwen3_5.*` prefix (the binder has no such namespace and fails the census on the first unknown
 member). It now maps `qwen4exp.*` / `qwen3_5.*` metadata onto the flat, family-owned names the
-parser reads (`src/models/text_core.cpp` plus `src/models/qwen4_exp/text_config.cpp`), with the
+parser reads (`src/models/text_core.cpp` plus `src/models/qwen3_8_flash/text_config.cpp`), with the
 groups' all-or-nothing rule respected:
 
 | binder key | GGUF source | 35B value |
@@ -148,7 +148,7 @@ groups' all-or-nothing rule respected:
    to synthesise all five from GGUF metadata — the tokenizer from `tokenizer.ggml.{tokens,merges,
    token_type}` plus the chat template, and the hash controls from `ple.layer_multipliers` (3),
    `ple.head_vocab_sizes` (16) and `ple.head_offsets` (16), which the 35B GGUF carries verbatim.
-2. **The PLE row width is a compile-time 160.** `src/models/qwen4_exp/ple/table.h` fixes
+2. **The PLE row width is a compile-time 160.** `src/models/qwen3_8_flash/ple/table.h` fixes
    `kPleRowElements = 160` / `kPleRowBytes = 90` / `kPleEmbeddingElements = 2560`; the 35B table is
    128 wide (72 B rows) because its hidden is 2048. That is a source change (row geometry from
    `ple_embed_dim`, plus the kernel launch parameters), not a converter option.
@@ -181,7 +181,7 @@ error: PLE requires a supported encoding with width 160
 ```
 
 35B 的 per-layer embedding 表是 `160003584 × 128`（16 头 × 128 = 2048 = hidden，IQ4_NL 行 72 B），
-而 `src/models/qwen4_exp/ple/table.h` 把几何写死为 `kPleHeads 16 / kPleRowElements 160 /
+而 `src/models/qwen3_8_flash/ple/table.h` 把几何写死为 `kPleHeads 16 / kPleRowElements 160 /
 kPleRowBytes 90`，`supported_ple_table()` 要求 `width == 160`（Qwen3.8 的 2560 = 16 × 160）。
 
 **这是纯几何参数化，不是算法差异**：行宽 = `ple_embed_dim / kPleHeads`，行字节 = `row/2 + row/16`

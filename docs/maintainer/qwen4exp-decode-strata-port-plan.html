@@ -177,7 +177,7 @@ footer{margin-top:46px;padding-top:16px;border-top:1px solid var(--line);color:v
 <div class="note ok">
   <b>e-NGRAM 结论（供确认）</b>：Strata 原文是 <code>is never held in RAM: every row comes from an unbuffered 4 KiB read</code>。
   不是整表驻留，而是「盘上直读 + 有界行缓存 + 异步 issue/collect」。本仓库
-  <code>src/models/qwen4_exp/ple/row_reader.h</code> 已是同构实现，因此 P3.6 只做对齐（页 dedup、保活读、时机），不需要重写。
+  <code>src/models/qwen3_8_flash/ple/row_reader.h</code> 已是同构实现，因此 P3.6 只做对齐（页 dedup、保活读、时机），不需要重写。
 </div>
 
 <h3>2.3 Qwen4 分词器 / 模板（35B 转换前置）</h3>
@@ -242,18 +242,18 @@ footer{margin-top:46px;padding-top:16px;border-top:1px solid var(--line);color:v
 <tr><td>P2.2</td><td>搬实现：<code>PleTableSource : ple::TableSource</code>、<code>PleTextStage : ple::Stage</code>，工厂迁 <code>common/ple_stage.cpp</code> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></td><td>类型耦合 <b>= 0</b>；include 剩 3 处（QSA 执行 → P2.5 / 解析+加载 → P2.6）</td></tr>
 <tr><td>P2.3</td><td>集中注册：<code>registry.h</code> 的 <code>Architecture</code> / <code>Identity</code> / <code>text_binding_rules()</code> 已是唯一派发表，不新增间接层 <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></td><td>新增架构只改一处 → <b>现状即满足</b></td></tr>
 <tr><td>P2.4</td><td>提交 <code>refactor(models): give qwen4exp its own execution engine</code>（<code>50d192393</code>） <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></td><td>模型/应用 93+8 obj 清除后重编 116 targets 绿；gate3 三模型 + PPL + 4K 全绿</td></tr>
-<tr><td>P2.5</td><td>qwen4exp 不再依赖 qwen3_5：把 QSA plan inputs（<code>qsa_geometry</code> / <code>qsa_index_blocks_per_page</code> / <code>qsa_plan_inputs</code> / <code>qsa_indexer_workspace_bytes</code> / <code>qsa_sparse_gqa_workspace_bytes</code>）搬进 <code>src/models/qwen4_exp/execution/qsa.h</code>，<code>startup.cpp</code> 改为只认中性接口</td><td>未开始（审计纠偏）</td><td></td></tr>
+<tr><td>P2.5</td><td>qwen4exp 不再依赖 qwen3_5：把 QSA plan inputs（<code>qsa_geometry</code> / <code>qsa_index_blocks_per_page</code> / <code>qsa_plan_inputs</code> / <code>qsa_indexer_workspace_bytes</code> / <code>qsa_sparse_gqa_workspace_bytes</code>）搬进 <code>src/models/qwen3_8_flash/execution/qsa.h</code>，<code>startup.cpp</code> 改为只认中性接口</td><td>未开始（审计纠偏）</td><td></td></tr>
 <tr><td>P2.6</td><td>加载与配置派发下沉：<code>qwen3_5/config.cpp</code>、<code>load.cpp</code> 只走 <code>registry.cpp</code> 的表（<code>text_binding_rules</code> / <code>open_ple_table</code>），不再直接引用 qwen4exp 的 loader</td><td>未开始（审计纠偏）</td><td></td></tr>
 <tr><td>P2.7</td>引擎逻辑独立（反向 16 处 include）：<code>Config</code> / <code>TextConfig</code> / <code>Workspace</code> / <code>Diagnostics</code> / <code>TextBinding</code> / <code>Bindings</code> / <code>Attention</code> 的中性契约移到 <code>src/models/common/</code>，各模型家族各自实现；任何家族不得 include 另一家族的 <code>execution/*</code></td><td>未开始（新增）</td><td></td></tr>
 <tr><td>P2.8</td>调度流程独立：<b>每个模型家族</b>拥有自己的 <code>program/</code> + <code>planning/</code>（层序列、PLE 窗口、QSA 计划、capture 决策），不再由 <code>qwen3_5</code> 的 <code>TextStage</code>/<code>Program</code> 驱动</td><td>未开始（新增）</td><td></td></tr>
-<tr><td>P2.9</td><td><b>按真实模型拆目录</b>：<code>src/models/qwen3_8_flash/</code>（今天的 <code>qwen4_exp</code>，Qwen3.8-Flash-Next：hidden 2560、专家 512/top-10、PLE 行宽 160、HC 4/320）、<code>src/models/qwen4_35b/</code>（Qwen4-35B-A3B：hidden 2048、专家 256/top-8、PLE 行宽 128、HC 4/256、GDN 16/32）、<code>src/models/qwen4_27b/</code>（预留，稠密）；<code>registry</code> 由 <code>arch + 几何签名</code> 选家族，同一条 <code>qwen4exp</code> arch 字符串不再等同同一个模型</td><td>未开始（新增）</td><td></td></tr>
+<tr><td>P2.9</td><td><b>按真实模型拆目录</b>：<code>src/models/qwen3_8_flash/</code>（今天的 <code>qwen3_8_flash</code>，Qwen3.8-Flash-Next：hidden 2560、专家 512/top-10、PLE 行宽 160、HC 4/320）、<code>src/models/qwen4_35b/</code>（Qwen4-35B-A3B：hidden 2048、专家 256/top-8、PLE 行宽 128、HC 4/256、GDN 16/32）、<code>src/models/qwen4_27b/</code>（预留，稠密）；<code>registry</code> 由 <code>arch + 几何签名</code> 选家族，同一条 <code>qwen4exp</code> arch 字符串不再等同同一个模型</td><td>未开始（新增）</td><td></td></tr>
 <tr><td>P0.9</td><td>三模型门禁的 27B 基线修正：原门禁产物 `qwen3_8_27b_v3_gguf_q56.ninfer` 保留源 GGML Q5_K/Q6_K 宽度，走反量化路径实测 **28.4 tok/s**；同模型其它产物实测 47.7–48.2（`gguf` 48.2、`dflash2` 47.9、`v3` 47.7、`q56_dflash2` 28.4）。门禁改用 `qwen3_8_27b_v3_gguf.ninfer`（16.63 GiB），16-id 重新冻结</td><td>完成</td><td></td></tr>
 <tr><td>P6.5</td><td>27B 稠密 GGML q56 路径比原生格式慢 1.7×（28.4 vs 48.1 tok/s）。带宽账：16.63 GiB 产物 ⇒ 每 token 权重流量 16.63 GiB，4090 峰值 1008 GB/s ⇒ 理论上限约 60 tok/s，实测 48.1 = 80%；q56 17.5 GiB ⇒ 上限 52，实测 28.4 = 55%，说明 q56 的 GGML 反量化 GEMM 只跑到一半带宽。60–80 tok/s 需要更小产物（约 13–14 GiB，如 nvfp4）或提速 GGML 反量化 GEMV/GEMM（P6 解码内核族）</td><td>未开始（新增）</td><td></td></tr>
 </tbody>
 </table>
 <pre><code>src/models/registry.cpp    架构名 → { 配置解析器, Program 工厂 }  ← 唯一分派点
 src/models/qwen3_5/        仅 Qwen3.5 / 3.6 / 3.8
-src/models/qwen4_exp/      仅 Qwen4Exp（execution / program / load / state / ple 全自持）</code></pre>
+src/models/qwen3_8_flash/      仅 Qwen4Exp（execution / program / load / state / ple 全自持）</code></pre>
 
 <h2>6. 执行计划</h2>
 <p class="dim">每步产出：<b>实测数据 + 门禁结果 + 文档更新 + 提交</b>。勾选状态存在本机 <code>localStorage</code>；<b>已完成项以 <code>qwen4exp-decode-port-register.md</code> 为准</b>（本页 <span class="reg">已登记</span> 与之对应）。</p>
@@ -295,11 +295,11 @@ src/models/qwen4_exp/      仅 Qwen4Exp（execution / program / load / state / p
 <li data-id="P2.2"><input type="checkbox" checked><label>P2.2 实现留在家族内，<code>qwen3_5</code> 只引用 <code>ple::</code></label></li>
 <li data-id="P2.3"><input type="checkbox" checked><label>P2.3 <code>registry</code> 单一派发表（现状即满足）</label></li>
 <li data-id="P2.4"><input type="checkbox" checked><label>提交 <code>refactor(models): give qwen4exp its own execution engine</code></label></li>
-<li data-id="P2.5"><input type="checkbox" checked><label>P2.5 qwen4exp 不再依赖 qwen3_5：把 QSA plan inputs（qsa_geometry / qsa_index_blocks_per_page / qsa_plan_inputs / qsa_indexer_workspace_bytes / qsa_sparse_gqa_workspace_bytes）搬进 src/models/qwen4_exp/execution/qsa.h，startup.cpp 改为只认中性接口</label></li>
+<li data-id="P2.5"><input type="checkbox" checked><label>P2.5 qwen4exp 不再依赖 qwen3_5：把 QSA plan inputs（qsa_geometry / qsa_index_blocks_per_page / qsa_plan_inputs / qsa_indexer_workspace_bytes / qsa_sparse_gqa_workspace_bytes）搬进 src/models/qwen3_8_flash/execution/qsa.h，startup.cpp 改为只认中性接口</label></li>
 <li data-id="P2.6"><input type="checkbox"><label>P2.6 加载与配置派发下沉：qwen3_5/config.cpp、load.cpp 只走 registry.cpp 的表（text_binding_rules / open_ple_table），不再直接引用 qwen4exp 的 loader</label></li>
 <li data-id="P2.7"><input type="checkbox"><label>P2.7 引擎逻辑独立（反向 16 处 include）：Config / TextConfig / Workspace / Diagnostics / TextBinding / Bindings / Attention 的中性契约移到 src/models/common/，各模型家族各自实现；任何家族不得 include 另一家族的 execution/*</label></li>
 <li data-id="P2.8"><input type="checkbox"><label>P2.8 调度流程独立：每个模型家族拥有自己的 program/ + planning/（层序列、PLE 窗口、QSA 计划、capture 决策），不再由 qwen3_5 的 TextStage/Program 驱动</label></li>
-<li data-id="P2.9"><input type="checkbox"><label>P2.9 按真实模型拆目录：src/models/qwen3_8_flash/（今天的 qwen4_exp，Qwen3.8-Flash-Next：hidden 2560、专家 512/top-10、PLE 行宽 160、HC 4/320）、src/models/qwen4_35b/（Qwen4-35B-A3B：hidden 2048、专家 256/top-8、PLE 行宽 128、HC 4/256、GDN 16/32）、src/models/qwen4_27b/（预留，稠密）；registry 由 arch + 几何签名 选家族，同一条 qwen4exp arch 字符串不再等同同一个模型</label></li>
+<li data-id="P2.9"><input type="checkbox"><label>P2.9 按真实模型拆目录：src/models/qwen3_8_flash/（今天的 qwen3_8_flash，Qwen3.8-Flash-Next：hidden 2560、专家 512/top-10、PLE 行宽 160、HC 4/320）、src/models/qwen4_35b/（Qwen4-35B-A3B：hidden 2048、专家 256/top-8、PLE 行宽 128、HC 4/256、GDN 16/32）、src/models/qwen4_27b/（预留，稠密）；registry 由 arch + 几何签名 选家族，同一条 qwen4exp arch 字符串不再等同同一个模型</label></li>
 </ul>
 </div>
 </details>

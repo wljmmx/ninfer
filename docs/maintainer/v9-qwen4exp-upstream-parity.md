@@ -22,14 +22,14 @@
 
 ## 1. 环节对照表
 
-上游＝`infer-upstream/src/models/qwen4_exp/**`；我们＝`infer/src/models/{qwen4_exp,qwen3_5}/**`。
+上游＝`infer-upstream/src/models/qwen3_8_flash/**`；我们＝`infer/src/models/{qwen3_8_flash,qwen3_5}/**`。
 "一致"指：同一份工件权重、同一条数学合同下，两者产出在 BF16 舍入级相同（§2 有逐项数字）。
 
 | # | 环节 | 上游怎么做 | 我们怎么做 | 一致 | 证据/位置 |
 |---|---|---|---|---|---|
-| 1 | 配置解析 | `config.cpp:45-60` 硬校验 `output_gate_type=sigmoid`、`tie_word_embeddings=false`、`norm_topk_prob=true`、`mamba_ssm_dtype=float32`；`rotary_dim=head_dim*partial_rotary_factor`；`budget/compression` 得块数；层类型只认 `linear_attention`/`indexed_attention` | 由 `qwen3_5::parse_config` 解析同名字段，`qwen4_exp::complete` 追加 hc_count==4、FFN 必须是 MoE；gate 名解析成 `GdnGateKind`（`qwen3_5/config.cpp`，`text.cpp:2455` 分派） | 是 | sigmoid 门、tie=false、rotary 64、块预算 512 全部按同一语义生效 |
+| 1 | 配置解析 | `config.cpp:45-60` 硬校验 `output_gate_type=sigmoid`、`tie_word_embeddings=false`、`norm_topk_prob=true`、`mamba_ssm_dtype=float32`；`rotary_dim=head_dim*partial_rotary_factor`；`budget/compression` 得块数；层类型只认 `linear_attention`/`indexed_attention` | 由 `qwen3_5::parse_config` 解析同名字段，`qwen3_8_flash::complete` 追加 hc_count==4、FFN 必须是 MoE；gate 名解析成 `GdnGateKind`（`qwen3_5/config.cpp`，`text.cpp:2455` 分派） | 是 | sigmoid 门、tie=false、rotary 64、块预算 512 全部按同一语义生效 |
 | 2 | RoPE / 位置 | HF `Qwen4ExpTextRotaryEmbedding`：`inv_freq=theta^(-2i/64)`，`recomposition_frequencies` 按 `mrope_section=[11,11,10]` 交错后 `cat(freqs,freqs)`；`apply_rotary` 是 **rotate_half 配对 (d, d+32)** | `src/ops/softmax_attention/qsa/norm_rope.cuh:59-141` 同一配对（lane±32/N 取 mate，`coefficients[(d)%32]`），`prepare_launch.cu:85-87` 频率 `theta^(-i/32)`；文本只有一条位置轴，交错是恒等 | 是 | QSA 第一层 `query` 复算 rel **2.33e-3**（含 norm+rope） |
-| 3 | Embedding | `ops::embedding` 查表 → `hc_expand_norm`（四条流复制 + 逐流 offset RMSNorm） | `hc.cpp:19-36` 同一 Op，权重取 `layers[0].input_norm`（绑定到 `attention_hc/norm`，`qwen4_exp/load/text.cpp:26-33`） | 是 | 工件行反量化 vs 引擎 x：rel 1.3e-3（旧轮）；GGUF 逐行：corr **1.00000**（本轮，row 0/760） |
+| 3 | Embedding | `ops::embedding` 查表 → `hc_expand_norm`（四条流复制 + 逐流 offset RMSNorm） | `hc.cpp:19-36` 同一 Op，权重取 `layers[0].input_norm`（绑定到 `attention_hc/norm`，`qwen3_8_flash/load/text.cpp:26-33`） | 是 | 工件行反量化 vs 引擎 x：rel 1.3e-3（旧轮）；GGUF 逐行：corr **1.00000**（本轮，row 0/760） |
 | 4 | 层类型判定 | `config.cpp:112-120` 由 `layer_types` 顺序建 `{kind, compact_index}` | `text.cpp:2570-2585` 用 `config_.layer_types[layer]`，QSA 用 compact 索引选 cache/state 平面 | 是 | 抽 3 个 QSA 层（3/47）与 3 个 GDN 层（0/1/46）都算对；层序对 GGUF exact（§2） |
 | 5 | GDN | `execution/gdn.cpp`：`gdn_control_proj(g,beta)` → `linear_split(qkv,z)` → `causal_conv1d_silu_split`（4 tap，dilation=1）→ `gated_delta_net(scale=1/√128, normalize_qk=true)` → `sigmoid_gated_rmsnorm`（直接 gamma）→ `linear(out)` | `text.cpp:2217-2484` 同一调用链；三相位（序列 / 记录 / 快照）与上游一一对应 | 是 | L0/L1/L46：g、beta **rel 0/1e-5**，proj 9e-4…1.2e-3，conv 8e-5…2.5e-3，o 2e-3…3.9e-3，on 4e-3…5.1e-3 |
 | 6 | HC（combine/injection/顺序） | `execution/text.cpp:58-85`：每块先 `hc_mix(attention)` → mixer → `hc_combine_norm(moe_hc.norm)` → `hc_mix(moe)`；`:87-104` 层末 `hc_combine_norm(next.attention_hc.norm)`，PLE 层末只做 `hc_combine` 不带 norm | `text.cpp:2570-2677` 同一顺序；`hc.cpp:38-60` 两个入口 | 是 | combine 恒等式 rel 1.1e-3…1.7e-3；`normalized`=offsetNorm(respost, 对应 norm) rel **1.66e-3**（L0/L1/L2/L3 全对） |
@@ -109,7 +109,7 @@ k=2 一致优于 k=1 和 k=0，与"两次 tiling"的推导吻合，这是该缺�
 | 文件 | 改动 |
 |---|---|
 | `src/models/qwen3_5/execution/text.cpp` | `gdn_v_tiling()/gather_heads()` 与 `gdn_mix` 内两处值头序补偿（默认关）；`residual_dump()` 及其调用（`NINFER_RESIDUAL_DUMP`，带层过滤、块输入/归一化/sample 平面） |
-| `src/models/qwen4_exp/execution/ple_layer.cpp` | `NINFER_PLE_DUMP` 平面导出（上一轮遗留，本轮用于 PLE 复算） |
+| `src/models/qwen3_8_flash/execution/ple_layer.cpp` | `NINFER_PLE_DUMP` 平面导出（上一轮遗留，本轮用于 PLE 复算） |
 | `docs/maintainer/v9-qwen4exp-upstream-parity.md` | 本文件 |
 
 诊断开关：`NINFER_GDN_V_TILED=k`（值头序补偿）、`NINFER_RESIDUAL_DUMP[_LAYERS|_ONLY]`、`NINFER_PLE_DUMP`、

@@ -82,22 +82,22 @@ $env:NINFER_BUDGET_EXPERT_MB='15000'
 
 ## P2 引擎隔离（qwen4exp 自己的执行引擎）
 
-目标：`src/models/qwen3_5` 不再引用 `qwen4_exp` 的任何**类型**，同时不让 qwen4_exp 丢掉自己的实现。
+目标：`src/models/qwen3_5` 不再引用 `qwen3_8_flash` 的任何**类型**，同时不让 qwen3_8_flash 丢掉自己的实现。
 做法：把「跨家族」的 PLE 契约抽到中立头文件，实现留在家族内。
 
 | 编号 | 状态 | 结论 | 证据 | 提交 |
 |---|---|---|---|---|
 | P2.1 | 完成 | PLE 契约抽到 `src/models/common/ple.h`：8 个几何常量、`PleRowEncoding`、`PleHashControls`、`PleRowSource`、`PleLayerWeights`、`PleStepWindow`、`PleTableRequirement` + 两个抽象接口 `ple::TableSource`（12 个成员）与 `ple::Stage`（14 个成员）；`qwen3_5` 只引用 `ple::` | `src/models/common/ple.h`、`common/ple.cpp`（拒绝文案与工厂断言） | `50d192393` |
-| P2.2 | 完成 | 实现留在家族内：`class PleTableSource final : public ple::TableSource`、`class PleTextStage final : public ple::Stage`；工厂从 `qwen3_5/program/storage/ple_state.cpp` 迁到 `common/ple_stage.cpp`，`make_ple_stage` 变成一行转发，于是 `program_impl.cpp` 调用点未改 | `src/models/qwen4_exp/ple/table.h`、`execution/ple_layer.h/.cpp`、`ple/{gpu,prepare,row_reader,page_prefetch}.*`（13 处 `const PleTableSource&` → `const ple::TableSource&`） | `50d192393` |
+| P2.2 | 完成 | 实现留在家族内：`class PleTableSource final : public ple::TableSource`、`class PleTextStage final : public ple::Stage`；工厂从 `qwen3_5/program/storage/ple_state.cpp` 迁到 `common/ple_stage.cpp`，`make_ple_stage` 变成一行转发，于是 `program_impl.cpp` 调用点未改 | `src/models/qwen3_8_flash/ple/table.h`、`execution/ple_layer.h/.cpp`、`ple/{gpu,prepare,row_reader,page_prefetch}.*`（13 处 `const PleTableSource&` → `const ple::TableSource&`） | `50d192393` |
 | P2.3 | 完成 | 家族派发已存在，不需要新增注册代码：`registry.h` 的 `enum class Architecture`、`Identity`、`text_binding_rules()` 就是唯一派发表；本条结论为「登记现状 + 命名纪律」，不新增间接层 | `src/models/registry.h:15-31`、`registry.cpp`（`resolve_architecture` / `identity` / `text_binding_rules`） | `50d192393` |
 | P2.4 | 完成 | 重编 + 四道门禁全绿：模型/应用 93+8 个 obj 全部清除后重编 **116 targets 绿**（绕过 P0.7 的头文件盲区）；`gate3.ps1 -Model all -Ppl` → qwen4exp **21.2**、moe35b **222.1**、dense27b **29.0** 全 PASS；PPL **58.1452**、dump **e54f9cb14ec24e33**；4K 门禁 `760 1156 369 9859 728 … 3793 1` 逐位一致（prefill 1.35k、decode 23.0） | `.temp/p0/*` 各日志；`tools/gate3.ps1`；`docs/maintainer/engine-architecture.md` 新增两行职责 | `50d192393` |
-| P2.5 | 完成 | QSA plan 契约移出模型家族：`src/models/qwen4_exp/execution/qsa.{h,cpp}` → `src/models/common/qsa.{h,cpp}`（namespace `ninfer::models::qsa`，行为逐位不变）；`src/models/qwen3_5/program/planning/startup.cpp`、`src/runtime/engine/model_instance.cpp`、`tests/models/qwen4_exp/test_qsa_plan.cpp` 改 include；`src/models/CMakeLists.txt` 挂到 `ninfer_model_runtime`，`qwen4_exp/execution_sources.cmake` 移除。`qwen3_5` 自此不再 include `qwen4_exp/execution/*`，家族间反向依赖清零 | 构建 `ninfer` EXIT=0；`tools/gate3.ps1` → **GATE OK**（qwen4exp exact 21.5 tok/s、moe35b 239.7、dense27b 28.4，24-id 全部逐位一致） | 本提交 |
-| P2.9 | 未开始（新增） | 按真实模型拆目录：`src/models/qwen3_8_flash/`（现 `qwen4_exp`，Qwen3.8-Flash-Next：hidden 2560、专家 512/top-10、PLE 160、HC 4/320）、`src/models/qwen4_35b/`（Qwen4-35B-A3B：hidden 2048、专家 256/top-8、PLE 128、HC 4/256、GDN 16/32）、`src/models/qwen4_27b/`（预留稠密）；registry 按 arch+几何签名选家族 | 待执行 | — |
+| P2.5 | 完成 | QSA plan 契约移出模型家族：`src/models/qwen3_8_flash/execution/qsa.{h,cpp}` → `src/models/common/qsa.{h,cpp}`（namespace `ninfer::models::qsa`，行为逐位不变）；`src/models/qwen3_5/program/planning/startup.cpp`、`src/runtime/engine/model_instance.cpp`、`tests/models/qwen3_8_flash/test_qsa_plan.cpp` 改 include；`src/models/CMakeLists.txt` 挂到 `ninfer_model_runtime`，`qwen3_8_flash/execution_sources.cmake` 移除。`qwen3_5` 自此不再 include `qwen3_8_flash/execution/*`，家族间反向依赖清零 | 构建 `ninfer` EXIT=0；`tools/gate3.ps1` → **GATE OK**（qwen4exp exact 21.5 tok/s、moe35b 239.7、dense27b 28.4，24-id 全部逐位一致） | 本提交 |
+| P2.9 | 进行中（1/3） | 家族按真实模型改名：`src/models/qwen4_exp/` → `src/models/qwen3_8_flash/`（目录、namespace、64 个引用文件；`tests/models/qwen4_exp/` 同步改名为 `tests/models/qwen3_8_flash/`）。**产物里的 config 段名是持久契约**（既有 `.ninfer` 存的是 `qwen4_exp_text`），因此 `registry.cpp` 保留该名字面量并注明它是产物 schema；C++ 家族名才是 `Qwen3_8Flash`。仍待做：`src/models/qwen4_35b/`（256/top-8、PLE 128、HC 4/256、GDN 16/32）与预留 `qwen4_27b/`、registry 按几何签名分派 | 构建 `ninfer` EXIT=0；`tools/gate3.ps1` → **GATE OK**（qwen4exp exact 22.0 / moe35b 237.9 / dense27b 48.0 tok/s） | 本提交 |
 | P0.9 | 完成 | 三模型门禁的 27B 基线修正：原门禁产物 `qwen3_8_27b_v3_gguf_q56.ninfer` 保留源 GGML Q5_K/Q6_K 宽度，走反量化路径实测 **28.4 tok/s**；同模型其它产物实测 47.7–48.2（`gguf` 48.2、`dflash2` 47.9、`v3` 47.7、`q56_dflash2` 28.4）。门禁改用 `qwen3_8_27b_v3_gguf.ninfer`（16.63 GiB），16-id 重新冻结 | `tools/gate3.ps1` → GATE OK（qwen4exp 22.1 / moe35b 239.4 / dense27b **48.1** tok/s，id 全逐位） | 本提交 |
 | P6.5 | 未开始（新增） | 27B 稠密 GGML q56 路径比原生格式慢 1.7×（28.4 vs 48.1 tok/s）。带宽账：16.63 GiB 产物 ⇒ 每 token 权重流量 16.63 GiB，4090 峰值 1008 GB/s ⇒ 理论上限约 60 tok/s，实测 48.1 = 80%；q56 17.5 GiB ⇒ 上限 52，实测 28.4 = 55%，说明 q56 的 GGML 反量化 GEMM 只跑到一半带宽。60–80 tok/s 需要更小产物（约 13–14 GiB，如 nvfp4）或提速 GGML 反量化 GEMV/GEMM（P6 解码内核族） | 待执行 | — |
 | P2.6 | 未做（推后无承接，审计改判） | `config.cpp` 的解析派发与 `load.cpp` 的 `open_ple_table` / `ple_eos_token` 属**加载与解析面**，与 `text_binding_rules` 同型（家族选择，非执行耦合）；P10 转换 Qwen4-35B 时与绑定规则一起收口 | `src/models/qwen3_5/config.cpp:3,413`、`load.cpp:3,187-189` | — |
 
-**P2 之后的真实耦合面**：`git grep -n 'qwen4_exp/' src/models/qwen3_5` 只剩 3 处 include（`startup.cpp:6`、`config.cpp:3`、`load.cpp:3`），P2.5/P2.6 分别认领。
+**P2 之后的真实耦合面**：`git grep -n 'qwen3_8_flash/' src/models/qwen3_5` 只剩 3 处 include（`startup.cpp:6`、`config.cpp:3`、`load.cpp:3`），P2.5/P2.6 分别认领。
 **P2 的边界（诚实记录）**：P2 只切「类型与实现归属」，不切执行栈；qwen4exp 与 3.5 仍共用 `qwen3_5/execution` 的 transformer 内核，这是 P3/P4 的题目。
 
 ## P3 地址空间与 pin 预算（测量后重定范围）
@@ -114,7 +114,7 @@ $env:NINFER_BUDGET_EXPERT_MB='15000'
 | P3.3 | 未做（原"重定"未实现，审计改判） | `set_cold_expert_priority` 仍未接；它只影响**命中顺序**，在 P3.2 的字节目标里才有意义，随 P6.1 一起接 | `expert_stream.cpp:441-466`、`parameters.cpp:540` | `d854d78c8` |
 | P3.4 | 完成 | decode 侧验证：`NINFER_STAGE_TIMING=1` 直接量到 `host_submit=44.0 / 56.2 ms`、`gpu_span=44.9 / 56.8 ms`、`wait=1.0 / 0.6 ms` ⇒ **host 是节拍器**；1,115 次发射 / 44–56 ms = ~40 µs/次，而 `cudaLaunchKernel` 的 CPU 中位数 9.7 µs ⇒ 每核 ~30 µs 是发射以外的 host 工作 | `.temp/p0/p3_stage.err.log` | `d854d78c8` |
 | P3.5 | 完成 | prefill 侧验证：H2D 忙时 21.6 GB/s、占空比 7.3%，`[split] front=18.3 ms/254 MB` 是「排队+等待」的墙而非 DMA 速率 ⇒ prefill 的窗口空档同样是调度问题（P7.2/P7.3） | `.temp/p0/prefill4k_*.err.log`、`db_pre4k` | `d854d78c8` |
-| P3.6 | 未开始 | PLE 对齐 Strata 的「同批 4 KiB 页 dedup + 保活读」尚未做；NInfer `RowReader` 已有 request/prioritize/cache，缺的只是这两点，挪到 P9/P10 前的独立小项 | `src/models/qwen4_exp/ple/row_reader.{h,cpp}` | — |
+| P3.6 | 未开始 | PLE 对齐 Strata 的「同批 4 KiB 页 dedup + 保活读」尚未做；NInfer `RowReader` 已有 request/prioritize/cache，缺的只是这两点，挪到 P9/P10 前的独立小项 | `src/models/qwen3_8_flash/ple/row_reader.{h,cpp}` | — |
 
 **P3 的净结论**：`host_submit ≈ gpu_span`、`wait < 1 ms`，decode 45–56 ms/token 里 GPU 只干 9.87 ms。
 100 tok/s 要求 host 提交降 4.5–5.6×，而 capture 一次 replay 能把整段 host 工作拿掉——**P4 是唯一能做到这一点的机制**，
@@ -163,7 +163,7 @@ _登记起点：2026-12-06；P0 八项（6 完成/1 受阻 P0.7/1 推后 P0.8）
 | 编号 | 状态 | 结论 | 证据 | 提交 |
 |---|---|---|---|---|
 | P10.1 | 完成 | 转换器改出「绑定器真实 schema」：不再吐 `gguf.qwen3_5.*`（census 第一个未知成员就会拒），改为扁平家簇键，且按解析器的「成组必填」规则一次给齐。35B 产出的 config 实测：`hidden 2048 / layers 41 / hc 4·256 / indexer 4·1·128·4·2048 / linear 16·32·128·128·4 / experts 256 top-8 / moe·shared 512 / ple_embed_dim 2048 / ngram 3·heads 8·parts 16 / conv 4·dilation 3 / ple_layer_ids [1] / rope {mrope [11,11,10], partial 0.25, 1e7} / layer_types 41 项（QSA 层拼 `indexed_attention`）`，`gguf.*` 残留 0。`ple_shard_shape` 由张量反推（`collect()` 反转 GGML ne ⇒ 形状是 (rows, width)）：**160,003,584 × 128，16 parts → `[10,000,224, 128]`**。另修正两处真 bug：`layer_types` 取自 `attention.recurrent_layers` 布尔掩码（`read_metadata` 经 `plain()` 把数组字符串化，早期按字符串长度量出 257 层）、词表取自 `token_embd`（GGUF 无 `vocab_size`，token 数组字符串化后 2.8M 字符） | `docs/maintainer/qwen4exp-35b-conversion.md` §1/§5；`.temp/p10/probe_cfg6.py` 输出 | `a0622a12f` |
-| P10.2 | 未开始（引擎侧） | PLE 行宽在引擎里是编译期 160（`src/models/qwen4_exp/ple/table.h` 的 `kPleRowElements/kPleRowBytes/kPleEmbeddingElements`），35B 是 **128 宽（72 B 行）**，因 hidden 2048 = 16×128。必须把行几何改成 `ple_embed_dim` 的函数并让 PLE 内核按启动参数读宽度；否则 35B 永远 `[ple] table … 160003584 rows x 128, unsupported`。3.8 的数值会退化成今天的常量，故可保持逐位 | 同上 §3/§6 | — |
+| P10.2 | 未开始（引擎侧） | PLE 行宽在引擎里是编译期 160（`src/models/qwen3_8_flash/ple/table.h` 的 `kPleRowElements/kPleRowBytes/kPleEmbeddingElements`），35B 是 **128 宽（72 B 行）**，因 hidden 2048 = 16×128。必须把行几何改成 `ple_embed_dim` 的函数并让 PLE 内核按启动参数读宽度；否则 35B 永远 `[ple] table … 160003584 rows x 128, unsupported`。3.8 的数值会退化成今天的常量，故可保持逐位 | 同上 §3/§6 | — |
 | P10.3 | 未开始 | 资源对象不能靠 `--resources-from` 复制（没有 35B 同源 artifact；拿 3.8 的会带错头词表）。参照物实测：`ple_hash_controls` **恰好 280 B = 3×int64 乘子 + 16×int64 词表 + 16×int64 偏移**，35B 的 GGUF 已自带 `ple.layer_multipliers / head_vocab_sizes / head_offsets`；`tokenizer.json` 12.8 MB 需从 `tokenizer.ggml.{tokens,merges,token_type}` + chat_template 合成 | `.temp/p10/probe_res.py`、`tools/convert/resources.py`（只有 load，没有 build） | — |
 ## P10 Qwen4-35B 转换
 

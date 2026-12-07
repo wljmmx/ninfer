@@ -55,10 +55,10 @@ build-win/apps/ninfer-perplexity.exe R:\model\qwen3_8_flash_next_mtp\qwen3_8_fla
 **证据链**
 
 - 工件配置：`text_config.output_gate_type = "sigmoid"`（`config.json` 与工件内 config 一致）。
-- HF 参考 `Qwen4ExpTextRMSNormGated`（`.temp/hf_qwen4_exp.py:173,186`）：`activation =
+- HF 参考 `Qwen4ExpTextRMSNormGated`（`.temp/hf_qwen3_8_flash.py:173,186`）：`activation =
   config.output_gate_type or config.hidden_act`，作用为 `hidden * ACT2FN[activation](gate)`。
-- 上游（只读参考）`src/models/qwen4_exp/execution/gdn.cpp:91` 使用 `ops::sigmoid_gated_rmsnorm`，
-  且 `src/models/qwen4_exp/config.cpp:50` 直接 `expect(c, "output_gate_type", true)`。
+- 上游（只读参考）`src/models/qwen3_8_flash/execution/gdn.cpp:91` 使用 `ops::sigmoid_gated_rmsnorm`，
+  且 `src/models/qwen3_8_flash/config.cpp:50` 直接 `expect(c, "output_gate_type", true)`。
 - 本地 `src/models/qwen3_5/execution/text.cpp` 在 36 个 GDN 层上**一律**调用
   `ops::silu_gated_rmsnorm`，`config_.output_gate_type` 只被解析、从未被消费。
 
@@ -93,7 +93,7 @@ sample 发布进 frame 的前 2560 lane、打分侧按 10240 pitch 取列，得�
 
 **为什么本轮没修**：修复点 `src/models/qwen3_5/program/program_impl.cpp`（以及
 `program/planning/startup.cpp` 若要给打分 Program 另建 2560 宽缓冲）不在本轮授权面内（授权为
-`execution/**`、`qwen4_exp/**`、`artifact/**`、`runtime/**`、`ops/linear_attention|moe/**`、
+`execution/**`、`qwen3_8_flash/**`、`artifact/**`、`runtime/**`、`ops/linear_attention|moe/**`、
 `tests/**`、`docs/**`）。执行侧 `prefill_text_chunk` 只有 `prefill_hidden` 这一个出口，且它同时承担
 MTP 的 10240 宽 continuation frame，无法在 execution 内两者兼得。
 
@@ -192,7 +192,7 @@ residual，按 10240 pitch 取前 2560 列拿到的是 residual，不是打分�
 rel 1.0e-3–1.7e-3（BF16 舍入级）。
 
 **权重形态确认**（对 `src/ops/gated_residual/mix/*`、`include/ninfer/ops/gated_residual.h`、
-HF `.temp/hf_qwen4_exp.py:995-1023`、上游 `qwen4_exp/execution/text.cpp:54-108` 逐项核对）：
+HF `.temp/hf_qwen3_8_flash.py:995-1023`、上游 `qwen3_8_flash/execution/text.cpp:54-108` 逐项核对）：
 
 - 三个矩阵都是 `q5_g64_fp16 / row_split_k128_v1`：`down[320,10240]`、`inject[4,10240]`、
   `up[10240,320]`；`down` 与 `inject` 是同一个 324 行对象的两段行区间（`weight/000000`），

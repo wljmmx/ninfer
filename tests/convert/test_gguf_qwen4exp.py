@@ -203,7 +203,7 @@ def test_source_maps_qwen4exp_names(tmp_path):
     model, tensors = _write_tiny(tmp_path)
     with GGUFSource(model) as source:
         config = source.config["text_config"]
-        # HF's own spelling; qwen4_exp.text_config maps full_attention -> indexed_attention.
+        # HF's own spelling; qwen3_8_flash.text_config maps full_attention -> indexed_attention.
         assert config["layer_types"] == ["linear_attention", "full_attention"]
         assert config["ple_layer_ids"] == [2]  # HF's 1-based ids (the GGUF stores 0-based)
         assert config["linear_value_head_dim"] == DV
@@ -296,7 +296,7 @@ def test_conversion_from_gguf(tmp_path, monkeypatch):
     out = tmp_path / "tiny.ninfer"
     convert_main([
         "--model", str(model),
-        "--recipe", "qwen4_exp",
+        "--recipe", "qwen3_8_flash",
         "--components", "text",
         "--device", "cpu",
         "--name", "tiny-qwen4exp",

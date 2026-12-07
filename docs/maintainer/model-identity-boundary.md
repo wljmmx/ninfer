@@ -3,7 +3,7 @@
 日期：2026-11-13
 仓库：`H:\TeleAgentWorks\ninfer-4090-port\ninfer`
 环境：RTX 4090 / sm_89 / Windows 11 / CUDA 13.5（`H:\TeleAgentWorks\.temp\cuda135`）
-范围：只做模型层分离，不修数值。授权面 `src/models/qwen4_exp`、`src/models/qwen3_5`、
+范围：只做模型层分离，不修数值。授权面 `src/models/qwen3_8_flash`、`src/models/qwen3_5`、
 `src/models/registry.*`、`src/models/CMakeLists.txt`、`tests`、`docs`。
 
 ## 1. 结论
@@ -11,7 +11,7 @@
 1. **身份入口**：`models/registry.*` 的 `Architecture` + `Identity` 是唯一的族身份表；
    `src/models/qwen3_5` 内 `Architecture::Qwen4Exp` 出现次数为 **0**（`rg -c` 已核）。
 2. **本轮搬移**（纯搬移，无语义改动）：族自己的绑定词汇、QSA 几何与选块执行、HC 四流执行、
-   MTP 草稿头的族侧绑定、逐平面导出诊断，共 6 个新文件落在 `src/models/qwen4_exp/` 下；
+   MTP 草稿头的族侧绑定、逐平面导出诊断，共 6 个新文件落在 `src/models/qwen3_8_flash/` 下；
    `qwen3_5` 侧改为通过 `models/load_rules.h` 索取"族表"，不再书写族的绑定名。
 3. **验收**：35B 同语料 PPL **9.619649**（= 9.61965，未变）；Qwen4Exp（`qwen3_8_flash_next_mtp`）
    仍能加载并出 8 个 token；`ninfer_qsa_plan_test` 通过；`ninfer_model_loading`、
@@ -25,14 +25,14 @@
 
 | 层 | 内容 | 位置 | 判据 / 证据 |
 |---|---|---|---|
-| 族专属 | 架构解析与族身份 | `qwen3_5/config.cpp`（`identity`）、`qwen4_exp/config.cpp`（`identity` + `complete`）、`registry.cpp` | `resolve_architecture` 只认 `Qwen4ExpForCausalLM/ForConditionalGeneration + qwen4_exp_text` |
-| 族专属 | 工件绑定词汇：流式残差的分组 norm、修正对、n-gram 嵌入、草稿头尾折 | **`qwen4_exp/load/text.cpp`（新）**，经 `models/load_rules.h` 的 `TextBindingRules` 表调用 | `bind_hc`/`bind_ple`/`bind_final_correction`/`mtp_norm` 的族实现全在此文件 |
-| 族专属 | PLE 磁盘层与 PLE 文本阶段 | `qwen4_exp/ple/*`、`qwen4_exp/execution/ple_layer.*` | 表/行读/哈希/预取，独立静态库 `ninfer_ple` |
-| 族专属 | PLE 表的开启与 eos | `qwen4_exp/load.cpp`（`open_ple_table`、`ple_eos_token`） | 由 `LoadPlan` 在工件仍打开时调用 |
-| 族专属 | QSA 几何与容量 | **`qwen4_exp/execution/qsa.{h,cpp}`（新）** | 24 Q 头 / 2 KV 头 / 4-token 块 / 每页 16 块，规划侧 `startup.cpp` 调它 |
-| 族专属 | QSA 选块执行 | **`qwen4_exp/execution/qsa_layer.cpp`（新）** | `TextContext::qsa_mix`、`qsa_tail_view` + 三个 QSA 诊断开关（dump/sync/meta） |
-| 族专属 | HC 四流残差执行 | **`qwen4_exp/execution/hc.cpp`（新）** | `hc_stem`、`hc_mix_into`、`hc_combine`、`final_hidden` |
-| 族专属 | 四流 MTP 草稿头的族侧绑定 | `qwen4_exp/load/text.cpp`（`mtp_norm`、`mtp_final_correction`） | `mtp/final_hc/norm` 与无注入的修正对 |
+| 族专属 | 架构解析与族身份 | `qwen3_5/config.cpp`（`identity`）、`qwen3_8_flash/config.cpp`（`identity` + `complete`）、`registry.cpp` | `resolve_architecture` 只认 `Qwen4ExpForCausalLM/ForConditionalGeneration + qwen3_8_flash_text` |
+| 族专属 | 工件绑定词汇：流式残差的分组 norm、修正对、n-gram 嵌入、草稿头尾折 | **`qwen3_8_flash/load/text.cpp`（新）**，经 `models/load_rules.h` 的 `TextBindingRules` 表调用 | `bind_hc`/`bind_ple`/`bind_final_correction`/`mtp_norm` 的族实现全在此文件 |
+| 族专属 | PLE 磁盘层与 PLE 文本阶段 | `qwen3_8_flash/ple/*`、`qwen3_8_flash/execution/ple_layer.*` | 表/行读/哈希/预取，独立静态库 `ninfer_ple` |
+| 族专属 | PLE 表的开启与 eos | `qwen3_8_flash/load.cpp`（`open_ple_table`、`ple_eos_token`） | 由 `LoadPlan` 在工件仍打开时调用 |
+| 族专属 | QSA 几何与容量 | **`qwen3_8_flash/execution/qsa.{h,cpp}`（新）** | 24 Q 头 / 2 KV 头 / 4-token 块 / 每页 16 块，规划侧 `startup.cpp` 调它 |
+| 族专属 | QSA 选块执行 | **`qwen3_8_flash/execution/qsa_layer.cpp`（新）** | `TextContext::qsa_mix`、`qsa_tail_view` + 三个 QSA 诊断开关（dump/sync/meta） |
+| 族专属 | HC 四流残差执行 | **`qwen3_8_flash/execution/hc.cpp`（新）** | `hc_stem`、`hc_mix_into`、`hc_combine`、`final_hidden` |
+| 族专属 | 四流 MTP 草稿头的族侧绑定 | `qwen3_8_flash/load/text.cpp`（`mtp_norm`、`mtp_final_correction`） | `mtp/final_hc/norm` 与无注入的修正对 |
 | 共享 | 文本工件解析（宿主侧） | `qwen3_5/config.cpp`（`text()`/`moe_text` 结构检查） | 结构字段（`hc_count`/`indexer_*`/`ple_*`）决定解析出的形状，与族名无关 |
 | 共享 | 前端（tokenizer、模板、工具调用、输出会话） | `qwen3_5/frontend/*` | 不读族身份 |
 | 共享 | Program / 事务 / KV 分层 / 状态镜像 | `qwen3_5/program/*`、`qwen3_5/state/*` | 只按 config 的层类型分派 |
@@ -62,14 +62,14 @@
 | 新文件 | 行数 | 来源 | 说明 |
 |---|---|---|---|
 | `src/models/load_rules.h` | 48 | 新增 | 族绑定词汇的接口：`block_norms`、`block_corrections`、`final_correction`、`block_ple`、`mtp_norm`、`mtp_final_correction` |
-| `src/models/qwen4_exp/load/text.h` | 14 | 新增 | 族侧 `bind_hc` 与 `binding_rules()` |
-| `src/models/qwen4_exp/load/text.cpp` | 93 | `qwen3_5/load/text.cpp` 的 `bind_hc`/`bind_ple`/HC norm 别名/final norm 别名 + `qwen3_5/load/mtp.cpp` 的 final norm | 族的绑定名只此一份 |
-| `src/models/qwen4_exp/execution/qsa.{h,cpp}` | 61 + 112 | `qwen3_5/execution/qsa.{h,cpp}` | 命名空间改为 `qwen4_exp::execution`；`startup.cpp` 三处调用改限定名 |
-| `src/models/qwen4_exp/execution/qsa_layer.cpp` | 276 | `qwen3_5/execution/text.cpp` 的 `qsa_tail_view`/`qsa_mix` + `qsa_dump_*`/`qsa_mark`/`qsa_meta_probe`/`qsa_sync_probe`/`qsa_dense_read` | 选块与稀疏 GQA 读的全部执行代码 |
-| `src/models/qwen4_exp/execution/hc.cpp` | 65 | `qwen3_5/execution/text.cpp` 的 `hc_stem`/`hc_mix_into`/`hc_combine`/`final_hidden` | 四流残差 |
+| `src/models/qwen3_8_flash/load/text.h` | 14 | 新增 | 族侧 `bind_hc` 与 `binding_rules()` |
+| `src/models/qwen3_8_flash/load/text.cpp` | 93 | `qwen3_5/load/text.cpp` 的 `bind_hc`/`bind_ple`/HC norm 别名/final norm 别名 + `qwen3_5/load/mtp.cpp` 的 final norm | 族的绑定名只此一份 |
+| `src/models/qwen3_8_flash/execution/qsa.{h,cpp}` | 61 + 112 | `qwen3_5/execution/qsa.{h,cpp}` | 命名空间改为 `qwen3_8_flash::execution`；`startup.cpp` 三处调用改限定名 |
+| `src/models/qwen3_8_flash/execution/qsa_layer.cpp` | 276 | `qwen3_5/execution/text.cpp` 的 `qsa_tail_view`/`qsa_mix` + `qsa_dump_*`/`qsa_mark`/`qsa_meta_probe`/`qsa_sync_probe`/`qsa_dense_read` | 选块与稀疏 GQA 读的全部执行代码 |
+| `src/models/qwen3_8_flash/execution/hc.cpp` | 65 | `qwen3_5/execution/text.cpp` 的 `hc_stem`/`hc_mix_into`/`hc_combine`/`final_hidden` | 四流残差 |
 | `src/models/qwen3_5/execution/diagnostics.{h,cpp}` | 18 + 125 | `text.cpp` 的 `nan_probe_tensor` + `qsa_dump_tensor`/`qsa_dump_wants_layer`/`fnv1a64` | 两侧都要用的逐平面导出，移到共享诊断单元（不是族逻辑） |
-| `src/models/qwen4_exp/{loading,execution}_sources.cmake` | 9 + 8 | 新增 | 每个族列自己的源文件；`qwen3_5/*.cmake` 不再出现 `../qwen4_exp/*` |
-| `tests/models/qwen4_exp/test_qsa_plan.cpp` | 141 | `tests/models/qwen3_5/test_qsa_plan.cpp` | 测试随实现迁移，注册从 `qwen3_5/tests.cmake` 移到 `qwen4_exp/tests.cmake` |
+| `src/models/qwen3_8_flash/{loading,execution}_sources.cmake` | 9 + 8 | 新增 | 每个族列自己的源文件；`qwen3_5/*.cmake` 不再出现 `../qwen3_8_flash/*` |
+| `tests/models/qwen3_8_flash/test_qsa_plan.cpp` | 141 | `tests/models/qwen3_5/test_qsa_plan.cpp` | 测试随实现迁移，注册从 `qwen3_5/tests.cmake` 移到 `qwen3_8_flash/tests.cmake` |
 
 `src/models/qwen3_5/execution/text.cpp` 由 3491 行降到 3055 行（−436），
 `qwen3_5/load/text.cpp` 的族绑定名全部换成族表调用。
@@ -105,12 +105,12 @@
 
 ### 4.1 预存在的红（不是本轮引入）
 
-`ninfer_qwen4_exp_config_bindings_test` 在 `plan_load` 处退出 1：
+`ninfer_qwen3_8_flash_config_bindings_test` 在 `plan_load` 处退出 1：
 `text: missing resource ple_hash_controls`。
 
-证据：`src/models/qwen4_exp/load.cpp`（含 `open_ple_table` 读取
+证据：`src/models/qwen3_8_flash/load.cpp`（含 `open_ple_table` 读取
 `text/ple_hash_controls`）在本树是**未跟踪文件**，`HEAD` 里没有；测试夹具
-`tests/models/qwen4_exp/test_config_bindings.cpp` 的 `resource(...)` 调用只有
+`tests/models/qwen3_8_flash/test_config_bindings.cpp` 的 `resource(...)` 调用只有
 tokenizer/tokenizer_config/generation_config/chat_template 四项，没有 PLE 哈希控制量
 （280 字节 = 3 个乘子 + 16 个词表尺寸 + 16 个偏移）。即：上一轮的 PLE 接线新增了这条路径，
 夹具没有同步。本轮只把该测试的 `output_gate_type` 断言改成 `gdn_gate`（否则连编译都不过），
@@ -123,13 +123,13 @@ tokenizer/tokenizer_config/generation_config/chat_template 四项，没有 PLE �
 
 | 边 | 原因 | 收口方式 |
 |---|---|---|
-| `qwen3_5/load.cpp` → `qwen4_exp/load.h` | `LoadPlan` 持 `shared_ptr<const PleTableSource>`，`ple_table()/ple_eos()` 被 `src/runtime/engine/model_instance.cpp` 读取 | 把 PLE 表移到 `LoadPlan` 的类型擦除外壳（`PleLoadHandle`），或让 runtime 从族侧取；两者都要动 `src/runtime`（不在授权面） |
-| `qwen3_5/program/planning/startup.cpp` → `qwen4_exp/execution/qsa.h` | 规划器为 indexed 层向族询价（几何、索引面、尾部状态、两个 Ops 的 scratch） | 与 5.2 的族层钩子一起收口：规划走 `FamilyPlanRules` |
-| `qwen3_5/{execution/text.cpp,execution/parameters.cpp,program/program_impl.cpp,program/storage/ple_state.cpp}` → `qwen4_exp/execution/ple_layer.h` | 共享执行/程序持有族的 `PleTextStage` 并驱动它的 window | 见 5.5 |
+| `qwen3_5/load.cpp` → `qwen3_8_flash/load.h` | `LoadPlan` 持 `shared_ptr<const PleTableSource>`，`ple_table()/ple_eos()` 被 `src/runtime/engine/model_instance.cpp` 读取 | 把 PLE 表移到 `LoadPlan` 的类型擦除外壳（`PleLoadHandle`），或让 runtime 从族侧取；两者都要动 `src/runtime`（不在授权面） |
+| `qwen3_5/program/planning/startup.cpp` → `qwen3_8_flash/execution/qsa.h` | 规划器为 indexed 层向族询价（几何、索引面、尾部状态、两个 Ops 的 scratch） | 与 5.2 的族层钩子一起收口：规划走 `FamilyPlanRules` |
+| `qwen3_5/{execution/text.cpp,execution/parameters.cpp,program/program_impl.cpp,program/storage/ple_state.cpp}` → `qwen3_8_flash/execution/ple_layer.h` | 共享执行/程序持有族的 `PleTextStage` 并驱动它的 window | 见 5.5 |
 
 ### 5.1 `src/models/qwen3_5` 仍是"共享文本引擎 + 3.5 族"
 `frontend`、`program`、`state`、`execution` 的共享部分与 3.5 族住在同一棵树里。真正的分层应是
-`models/text`（共享）+ `models/qwen3_5`（仅身份/绑定）+ `models/qwen4_exp`。本轮不做，因为
+`models/text`（共享）+ `models/qwen3_5`（仅身份/绑定）+ `models/qwen3_8_flash`。本轮不做，因为
 `Runtime`（不在授权面）直接调用 `models::qwen3_5::plan_load/materialize_model`，改树名会连带
 改 `src/runtime/engine/model_instance.cpp`。
 

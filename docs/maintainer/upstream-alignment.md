@@ -79,7 +79,7 @@
 
 | 上游内容 | 本地状态 | 影响 |
 |---|---|---|
-| `src/models/qwen4_exp/`（114 文件：config/definition/load/execution(gdn,qsa,ple,mtp)/program/session/state/parallel/wire） | **仅 12 个 PLE 文件**，模型层整层缺失 | Qwen4Exp 的权威实现不在树内；本地走的是在 `qwen3_5` 树上外挂（M1/M2），不是上游形态 |
+| `src/models/qwen3_8_flash/`（114 文件：config/definition/load/execution(gdn,qsa,ple,mtp)/program/session/state/parallel/wire） | **仅 12 个 PLE 文件**，模型层整层缺失 | Qwen4Exp 的权威实现不在树内；本地走的是在 `qwen3_5` 树上外挂（M1/M2），不是上游形态 |
 | `src/ops/softmax_attention/qsa/{indexer,sparse_gqa,prepare}` | **缺失 43 文件中的 39**（本地只有 gated_residual 之外的旧 QSA 片段） | QSA 稀疏注意力无可用内核，Qwen4Exp 的 12 个 QSA 层无法执行 |
 | `src/ops/gated_residual/{mix,norm_combine}` | 缺 17 文件（`mix/{implementation,select,up_gemv_mix}`、`norm_combine/launch.cuh`、`rtx5090/`、`dgx_spark/`） | HC 四流混合与 norm-combine 只有部分实现 |
 | `src/ops/ple/*` | 8/8 齐（本地已移植） | PLE 卷积/状态提取可用 |
@@ -90,7 +90,7 @@
 
 `model-cards/Qwen3.8-Flash-Next-NInfer/artifact-manifest.json` 给出上游 recipe 的对象统计：
 `nvfp4 96`、`bf16 916`、`q8_g32_fp16 96`、`fp32 72`、`fp8_e4m3 2`、`nf4_g16 128`、`q4_g64 1`。
-`docs/maintainer/qwen4_exp-model.md` 写明取舍：**Main routed experts 导入 NVIDIA NVFP4、允许 A4**；
+`docs/maintainer/qwen3_8_flash-model.md` 写明取舍：**Main routed experts 导入 NVIDIA NVFP4、允许 A4**；
 MTP experts Block-FP8 A8；GDN/QSA 大投影 Q8 A16；PLE 表 NF4。
 
 - NVFP4 的 A4 路径需要 FP4 张量核（SM100/SM120），4090（sm_89）没有；本地 T013/T108 已判死该路线。
@@ -149,12 +149,12 @@ MTP experts Block-FP8 A8；GDN/QSA 大投影 Q8 A16；PLE 表 NF4。
 | class | 判据 | 台账里的落级来源 |
 |---|---|---|
 | absorbed | 内容已在本地树内，或已有对表记录 | `cc3938c9`（2026-10-09 合并上游至 `81c8ce09`，1197 条）、本地提交 message 里的 `[upstream <hash>]`（移植或对表登记）、v9 各 register 判「搬入 / 跟随 / 等价」的条目 |
-| equivalent | **上游能力在本地由不同结构承担**：行为等价、对象不同（例如上游 models/common + qwen4_exp/session 层，在本机单体树里由 qwen3_5 program/engine 承担）；note 必须写清本地承载点 | 2026-11-17 新增：qwen4_exp 运行时 15 条里 12 条（§9） |
+| equivalent | **上游能力在本地由不同结构承担**：行为等价、对象不同（例如上游 models/common + qwen3_8_flash/session 层，在本机单体树里由 qwen3_5 program/engine 承担）；note 必须写清本地承载点 | 2026-11-17 新增：qwen3_8_flash 运行时 15 条里 12 条（§9） |
 | na-arch | sm_89 指令集上不成立 | 按 §2 的逐类判定：MXFP8 / NVFP4 / Block-FP8 / TMA / cluster / A16 / EP / CSF / MLA / kpool / A8-FFN |
 | na-hardware | 只有 sm_120a（RTX 5090）才有的对象 | §6.1 |
 | dead | 判死不吸收 | T001 封口池（Spark 96 / GLM 18 / TP2 18）、T013/T108（FP4-Local），以及 register 明写「不搬入 / 不跟随」的条目 |
-| todo | 待吸收，缺口已定位 | §3 的 `77c2e5e2`、§6.3 的 `qwen4_exp`/QSA/`gated_residual` 缺口、qwen4exp 挂起项（T192–T198）、§6 的 305 条内查不到落地依据者 |
-| deferred | **确实未做，且被外部条件挂起**——note 必须写出挂起条件与解锁判据；条件不出现就不开工 | 2026-11-16 新增：qwen4_exp 运行时 14 条、KDA/预算/传输/夹具类 9 条（§9） |
+| todo | 待吸收，缺口已定位 | §3 的 `77c2e5e2`、§6.3 的 `qwen3_8_flash`/QSA/`gated_residual` 缺口、qwen4exp 挂起项（T192–T198）、§6 的 305 条内查不到落地依据者 |
+| deferred | **确实未做，且被外部条件挂起**——note 必须写出挂起条件与解锁判据；条件不出现就不开工 | 2026-11-16 新增：qwen3_8_flash 运行时 14 条、KDA/预算/传输/夹具类 9 条（§9） |
 | na-doc | **上游 docs-only 提交**，本地文档集独立演进，无代码对象可吸收 | 2026-11-16 新增：原 needs-review 的 9 条上游 `docs` 提交（§9） |
 | needs-review | 规则表放不下，需人工定处置 | 证据列**留空**；2026-11-16 后该列为 0 条 |
 
@@ -171,7 +171,7 @@ MTP experts Block-FP8 A8；GDN/QSA 大投影 Q8 A16；PLE 表 NF4。
 | 主题含 `spark` / `dgx` / `glm` / `tp2` / `distributed` / `tensor-parallel` / `sharded` / `partitioned vocab` | dead | `v9-closeout-register#T214:T001` |
 | 主题含 `FP4-Local` | dead | `v9-closeout-register#T214:T013/T108` |
 | 触及 `src/ops/ple` | absorbed | `upstream-alignment#6`（8/8 已移植） |
-| 触及 `src/models/qwen4_exp` 运行时（program/execution/state/parallel） | deferred | `v9-qwen4exp-register#T192-T198`（QSA/gated_residual 算子按 §8 已移植，走 absorbed） |
+| 触及 `src/models/qwen3_8_flash` 运行时（program/execution/state/parallel） | deferred | `v9-qwen4exp-register#T192-T198`（QSA/gated_residual 算子按 §8 已移植，走 absorbed） |
 | 主题含 `mxfp8` / `nvfp4` / `block-fp8` / `tma` / `cluster` / `a16` / `csf` / `mla` / `kpool` / `a8 ffn` | na-arch | `upstream-alignment#2:perf(<area>)` |
 | `perf(linear\|moe\|swiglu\|kpool\|kda\|mhc\|rmsnorm\|embedding)`、`style(ops)` | na-arch | `upstream-alignment#2:<原行名>` |
 | `q5090` 前缀、`docs` 提交里提到的 RTX 5090 | na-hardware | `upstream-alignment#6.1` |
@@ -219,7 +219,7 @@ ok: every upstream commit up to the tip has a disposition row.
 |---|---|---|
 | `qsa/indexer/{score,select,work_map,plan,launch}`, `qsa/prepare/{kernel,norm_rope,cache}`, `qsa/sparse_gqa/{kernel,tile,prefill,simt,epilogue}` | 本地是**扁平同名**文件：`qsa/indexer_{score,select,launch}.cu(h)`、`qsa/prepare_{kernel,cache}.cuh`、`qsa/sparse_gqa_{kernel,tile,prefill,simt}.cuh`，且已进 `qsa/sources.cmake`、随 `ninfer_ops` 编译 | **已移植**，不是缺失；本地没有的是上游的 `rtx5090/`、`dgx_spark/` 两个硬件变体目录（sm_89 本来就不适用） |
 | `gated_residual/mix/*`, `norm_combine/*` | 本地 `gated_residual/mix/{launch,plan,operands,mix.cpp}` + `mix/kernel/{up_mma_mix,up_tma_mix,output,shared_layout,math}` + `kernel/{combine,norm}` | **已移植**（含 MMA 与 TMA 两条），同样缺 `rtx5090/`、`dgx_spark/` 变体 |
-| `ple/*`、`models/qwen4_exp/ple/*` | 8 + 12 文件齐 | 已移植 |
+| `ple/*`、`models/qwen3_8_flash/ple/*` | 8 + 12 文件齐 | 已移植 |
 
 因此 M4 的真缺口不是"移植内核"，而是下面三类**本地化**工作：
 
@@ -298,7 +298,7 @@ graph 重放 3 例、双请求 batch、4 档 SM 的容量/分配镜像。
 |---|---|---|---|---|
 | absorbed | 1306 | **1313** | +7 | 本轮找到本地等价物（见 9.3） |
 | dead | 151 | **155** | +4 | 多 rank / NCCL / rank 执行 / attention DP 放置 |
-| deferred | 0 | **23** | +23（新类） | qwen4_exp 运行时 14 + 其余 9；每条都带挂起条件与解锁判据 |
+| deferred | 0 | **23** | +23（新类） | qwen3_8_flash 运行时 14 + 其余 9；每条都带挂起条件与解锁判据 |
 | na-arch | 62 | **62** | 0 | 未触碰 |
 | na-doc | 0 | **9** | +9（新类） | 原 `needs-review` 的 9 条上游 docs 提交 |
 | na-hardware | 2 | **2** | 0 | 未触碰 |
@@ -330,16 +330,16 @@ graph 重放 3 例、双请求 batch、4 档 SM 的容量/分配镜像。
 
 **deferred +23**（每条 note 都写了挂起条件 + 解锁判据）
 
-- qwen4_exp 运行时 **14 条**：`f2620157`、`088e8da4`、`4f31ad4a`、`985121d4`、`afe43480`、`439e1075`、
+- qwen3_8_flash 运行时 **14 条**：`f2620157`、`088e8da4`、`4f31ad4a`、`985121d4`、`afe43480`、`439e1075`、
   `3444964f`、`1408277a`、`9cdbf221`、`5e581e92`、`2507d770`、`e07307e0`、`7131c0b9`、`f8a774f7`。
-  统一口径：上游 `src/models/qwen4_exp/` 是 75 文件整层（`infer-upstream` 工作树），本地只有 **28** 个文件
-  （`rg --files src/models/qwen4_exp` 口径：config、text_config、load（含 load/text）、execution{qsa,hc,ple_layer}、ple），
+  统一口径：上游 `src/models/qwen3_8_flash/` 是 75 文件整层（`infer-upstream` 工作树），本地只有 **28** 个文件
+  （`rg --files src/models/qwen3_8_flash` 口径：config、text_config、load（含 load/text）、execution{qsa,hc,ple_layer}、ple），
   **缺 program/、state/、startup、model、weights.h**；本地运行走的是 qwen3_5 树上的自研
   M1/M2 外挂（`v9-qwen4exp-register` §"M1/M2 已落地"、`text.cpp:541` 的 `mtp_hc_stem`）；解锁 =
   qwen4exp 工件就绪 + T013 可行性账通过 + 主路径数值缺陷（PPL 1.49e6，同 register §4）关闭，即 T192–T198 复评。
 - 其余 9 条：`2c94555b`（KDA 输入准备已在 `src/ops/linear_attention/kimi_delta_attention/chunked/prepare.cu`，
   但 ReplaySSM 只接 GDN（`include/ninfer/ops/gdn_replay.h`），KDA 无消费方——GLM5Next 已判死）、
-  `5551d9b1`（公共前端抽取，T149 不跟随，等 qwen4-exp 前端立项）、`e0114c70`/`996d9214`（qwen4_exp program 层，
+  `5551d9b1`（公共前端抽取，T149 不跟随，等 qwen4-exp 前端立项）、`e0114c70`/`996d9214`（qwen3_8_flash program 层，
   本地无该对象）、  `d4a78e03`（serving bench 无流量账，只 ops bench 有 `effective_gbs`；2026-11-17 复核后改记 `todo`：
   可移植的 2 个文件已落 —— `op_measurement --profile 0|1`、`rmsnorm/fused.cu`→`fused_rmsnorm_bench`
   的 `--alias` 与字节口径，其余 8 个文件本地无落点），`c996baa8`（标定表可用但
@@ -369,7 +369,7 @@ graph 重放 3 例、双请求 batch、4 档 SM 的容量/分配镜像。
 1. `absorbed` 只保证"内容等价"，**不保证同文件同形态**——`2cf04452`/`066714cc`/`637cf4a4` 是概念等价、无同名对象，
    合并时按语义判断，不要按路径覆盖。
 2. `dead` 的 4 条都来自多 rank 封口池；若将来单卡线要接 NCCL/rank，这 4 条与 T001 需一起复议，不是永久不可逆。
-3. `deferred` 的 23 条都带解锁判据，**判据不出现就不开工**；其中 14 条 qwen4_exp 运行时是同一条外部依赖，
+3. `deferred` 的 23 条都带解锁判据，**判据不出现就不开工**；其中 14 条 qwen3_8_flash 运行时是同一条外部依赖，
    应作为一个批次（T192–T198）处理，不要逐条 cherry-pick。
 
 ## 10. 2026-11-16 增量 64 条（`77c2e5e2..454b922f`）
@@ -413,7 +413,7 @@ graph 重放 3 例、双请求 batch、4 档 SM 的容量/分配镜像。
 | `77418cfe` 去除重复 prompt 工作与 prefill 分裂 | 本地**确有**该机制：`rewrite_execution_frontiers` 分布在 10 个文件（9 个源文件 + 1 个测试；`src/models/qwen3_5/frontend/processor.h:113/133`、`prepared_prompt.h:91`、`program/prefix_identity.*`、`program/prefill.cpp`、`planning/request_plan.cpp` 等），强制 prefill 在重写前沿分裂；上游整条删掉（69 文件，−867 行） | `src/models/qwen3_5/frontend/{processor,prepared_prompt,prompt_layout}.*`、`src/models/qwen3_5/program/prefix_identity.*` | 本地前端与 identity 结构对齐后再删；删前先量一次同会话交错 A/B（prefill 分块数） |
 | `13ebb92f` + `52e7cd7e` Jinja 生命周期/渲染开销 | 每条请求都渲染 chat template，Windows 单线程 CPU 上是真实成本。上游把异常 break/continue 换成 `loop_flow`、帧改成池化 `render_scopes`、`render()` 直写字符串，并修了捕获悬垂/迭代器关闭/`divisibleby` 零除与 INT64_MIN 取模。**本地已分叉**：`runtime.h:64` 用 `value_object` 环境、`capture_scope` 返回 `weak_ptr`（`:80`），`break_statement` 仍抛异常（`:262-279`），全树无 `scope_analysis`/`render_scopes` | `third_party/llama-jinja/jinja/{parser,runtime,value,string,json,unicode}.cpp`、`tests/text/test_jinja.cpp` | 按本地分叉重写（不能 `git show \| patch`）；先把上游新增的语义用例（宏捕获/loop 元数据/零除与 INT64_MIN 取模）在本地补齐再动结构 |
 | `0386059d` JSONL 饱和负载 | 本地并发压测的饱和夹具仍是 `long_decode_aime26_15`（`tools/bench/run_serve_concurrency.py:34`），上游换成结构化 JSONL 场景并扩容种子（`saturation_seeds`），更贴近 grammar 约束下的 decode 饱和 | `tools/bench/run_serve_concurrency.py` | 与 `54466d12` 同批改口径；否则点集与并发能力不匹配（本地 C≤8，上游无上限） |
-| `1fdb3716` 多模态前缀查找/恢复 | ① 视觉单元在部分重放时按整图计 `vision_items/vision_patches`；② 前缀短名单键不再要求 `can_checkpoint(f)`（分支可以落在 media 中间）。本地两个对象都缺：无 `src/models/glm5next`，也无 `src/models/qwen4_exp/session/`（qwen3_5 走自己的 `program/vision_control.cpp`，未触及） | qwen4_exp 运行时批次（T192–T198）内一并吸收 | qwen4_exp 工件与主路径数值缺陷关闭（同 §9 的 14 条 deferred） |
+| `1fdb3716` 多模态前缀查找/恢复 | ① 视觉单元在部分重放时按整图计 `vision_items/vision_patches`；② 前缀短名单键不再要求 `can_checkpoint(f)`（分支可以落在 media 中间）。本地两个对象都缺：无 `src/models/glm5next`，也无 `src/models/qwen3_8_flash/session/`（qwen3_5 走自己的 `program/vision_control.cpp`，未触及） | qwen3_8_flash 运行时批次（T192–T198）内一并吸收 | qwen3_8_flash 工件与主路径数值缺陷关闭（同 §9 的 14 条 deferred） |
 
 ### 10.4 特别判断的 13 条：本地现状 → 结论
 
@@ -421,7 +421,7 @@ graph 重放 3 例、双请求 batch、4 档 SM 的容量/分配镜像。
 |---|---|---|
 | `54466d12` | `types.h:23 = 8`；`scheduler.h:27-29`；无 `src/models/common` | 相关（卡吞吐上限），**deferred**；整包 651 文件不能当补丁 |
 | `3b76b98c` | 无 `context_cache/reclaim_selection.h`、`recovery_cost.h`；`resource_manager.h` 单文件 91 KB | 相关，**deferred**（先拆代价模型） |
-| `1fdb3716` | 无 `glm5next`、无 `qwen4_exp/session`；qwen3_5 有 `program/vision_control.*` 与 `prefix_identity.*` 但未被该提交触及 | **deferred**（qwen4_exp 批次） |
+| `1fdb3716` | 无 `glm5next`、无 `qwen3_8_flash/session`；qwen3_5 有 `program/vision_control.*` 与 `prefix_identity.*` 但未被该提交触及 | **deferred**（qwen3_8_flash 批次） |
 | `77418cfe` | 本地保留 `rewrite_execution_frontiers`（10 文件，`processor.h:113`） | 相关，**deferred**（删机制需先对齐前端） |
 | `8e464812` | 9 个文件与 `8e464812^` 逐字节相同（`hash-object` 全 SAME） | 相关，**todo**（可直接打） |
 | `13ebb92f` | `runtime.h:80` weak 捕获、`:262` 异常 break；与 `13ebb92f^` 全 DIFF | 相关，**deferred**（重写非搬运） |
@@ -440,7 +440,7 @@ graph 重放 3 例、双请求 batch、4 档 SM 的容量/分配镜像。
 | 组 | 条数 | 提交 | 共同解锁判据 |
 |---|---|---|---|
 | 并发容量 | 2 | `54466d12`、`0386059d` | `models/common/batch` + C/B/P/L/W 合同落地 |
-| 上下文记账 | 3 | `3b76b98c`、`e8059c32`、`1fdb3716` | `resource_manager.h` 拆出 ReclaimSelection/代价模型；qwen4_exp 批次开工 |
+| 上下文记账 | 3 | `3b76b98c`、`e8059c32`、`1fdb3716` | `resource_manager.h` 拆出 ReclaimSelection/代价模型；qwen3_8_flash 批次开工 |
 | 前端/文本 | 3 | `13ebb92f`、`52e7cd7e`、`77418cfe` | 本地 Jinja 分叉重写完成 + 前端 identity 对齐 |
 | draft/采样算子 | 8 | `2366b2a2`、`b5008303`、`6a753af3`、`ad49b325`、`31198bbd`、`dc4e789b`、`8c713a83`、`bf74f1cf` | 本地 draft 切到上游 dflash2 形态（bf16 finish / H4096 prepare / gathered 候选） |
 | 滑窗几何 | 1 | `9be36f5d` | draft 改用 16q/4kv（本地现为 32q/8kv，`sliding_window_attention.cpp:17`） |

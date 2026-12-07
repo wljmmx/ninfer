@@ -22,22 +22,22 @@ include(qwen3_5/execution_sources.cmake)
 include(qwen3_5/program_sources.cmake)
 # Each family's own loading and execution sources are listed by that family, so the shared text
 # engine never names a family's files.
-include(qwen4_exp/loading_sources.cmake)
-include(qwen4_exp/execution_sources.cmake)
+include(qwen3_8_flash/loading_sources.cmake)
+include(qwen3_8_flash/execution_sources.cmake)
 
 # port (sm_89): qwen4-exp PLE disk layer. The table/row-reader/prepare pipeline is CPU only;
 # the optional GPU staging owner still links CUDA through ninfer_core. Upstream reads through
 # io_uring (core/io) - this tree routes every row read through artifact::InputFile's
 # NO_BUFFERING overlapped reads instead.
 add_library(ninfer_ple STATIC
-  qwen4_exp/ple/table.cpp
-  qwen4_exp/ple/hash.cpp
-  qwen4_exp/ple/read_queue.cpp
-  qwen4_exp/ple/page_prefetch.cpp
-  qwen4_exp/ple/row_reader.cpp
-  qwen4_exp/ple/prepare.cpp
-  qwen4_exp/ple/gpu.cpp
-  qwen4_exp/execution/ple_layer.cpp
+  qwen3_8_flash/ple/table.cpp
+  qwen3_8_flash/ple/hash.cpp
+  qwen3_8_flash/ple/read_queue.cpp
+  qwen3_8_flash/ple/page_prefetch.cpp
+  qwen3_8_flash/ple/row_reader.cpp
+  qwen3_8_flash/ple/prepare.cpp
+  qwen3_8_flash/ple/gpu.cpp
+  qwen3_8_flash/execution/ple_layer.cpp
 )
 ninfer_internal_includes(ninfer_ple)
 target_link_libraries(ninfer_ple PUBLIC ninfer_artifact ninfer_core ninfer_ops)

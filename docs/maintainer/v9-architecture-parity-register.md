@@ -129,7 +129,7 @@
   - `ffn.cpp:1978/1982/2051/2059` 按 variant 分派（sparse MoE / routed MoE 各两处）；
   - `ffn.cpp` 127 KB 单文件，共享同一套放置、预取、CPU 兜底与图捕获逻辑（35B 热路径的主体）。
 - 上游 `9cfd5646`：抽出 `src/models/common/{bindings.cpp,bindings.h,startup.h,weights.cpp,weights.h}` + `common/{context,moe,qwen}` 三目录，把 qwen3_5 的 26 个 frontend 文件迁到 `common/qwen/frontend/`。
-- 本地：`src/models/` 只有 `qwen3_5/`（frontend 32 文件，`src/models/qwen3_5/frontend/`）与 `qwen4_exp/ple/`；无 `models/common`。
+- 本地：`src/models/` 只有 `qwen3_5/`（frontend 32 文件，`src/models/qwen3_5/frontend/`）与 `qwen3_8_flash/ple/`；无 `models/common`。
 - 判定：**功能等价、结构分叉**。
   - dense/MoE 拆分：本地文件边界更粗，但**没有第二个消费者**需要单独编译 unit；拆开反而要把共享的 expert 放置状态外置。**不跟随**，登记。
   - 公共前端抽取：本地只有一种 Qwen 前端（GLM 判死、qwen4-exp 前端未开工），抽出去没有第二个模型受益，且会动 32 个文件的 include 面与测试。**不吸收（记录）**；待 qwen4-exp 前端立项时再做（T191 前置）。

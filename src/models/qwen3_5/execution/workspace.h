@@ -237,7 +237,7 @@ MtpStemRoots mtp_stem(Allocator& allocator, const TextConfig& config, std::int32
 
 // Qwen4Exp's four-stream draft head, from the initial feature to the head's input.
 //
-// The artifact states the whole stem (docs/maintainer/qwen4_exp-model.md §2.3):
+// The artifact states the whole stem (docs/maintainer/qwen3_8_flash-model.md §2.3):
 //
 //   e        = W_fc_embedding * OffsetNorm_2560(token_embedding)
 //   v        = OffsetNorm_10240(multistream_hidden), i.e. ONE reduction over all h*count entries

@@ -1,6 +1,6 @@
 #include "models/qwen3_5/config.h"
 #include "models/qwen3_5/text_config.h"
-#include "models/qwen4_exp/text_config.h"
+#include "models/qwen3_8_flash/text_config.h"
 
 #include "artifact/schema.h"
 
@@ -239,12 +239,12 @@ VisionConfig vision(const Json& value) {
                      "patch_size", "temporal_patch_size", "spatial_merge_size",
                      "num_position_embeddings"},
                     {}, "vision config");
-    // `qwen4_exp_vision` is the name the Qwen4Exp converter writes for the same tower
+    // `qwen3_8_flash_vision` is the name the Qwen4Exp converter writes for the same tower
     // mathematics: an mmproj carries its own geometry, so the tower is family-independent and one
     // parser serves every family.
     if (value.at("model_type") != "qwen3_5_vision" &&
         value.at("model_type") != "qwen3_5_moe_vision" &&
-        value.at("model_type") != "qwen4_exp_vision") {
+        value.at("model_type") != "qwen3_8_flash_vision") {
         throw ArtifactError("unknown Vision model_type");
     }
     VisionConfig out;
@@ -410,7 +410,7 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             artifact::require_id(text_json.at("architectures").at(0), "architectures"),
             artifact::require_id(text_json.at("model_type"), "model_type"));
         out.text = text_architecture == Architecture::Qwen4Exp
-                       ? qwen4_exp::parse_text_config(text_architecture, text_json, out.mtp)
+                       ? qwen3_8_flash::parse_text_config(text_architecture, text_json, out.mtp)
                        : qwen3_5::parse_text_config(text_architecture, text_json, out.mtp);
         const auto family = ::ninfer::models::identity(out.text.architecture);
         if (family.complete != nullptr) { family.complete(out.text); }
