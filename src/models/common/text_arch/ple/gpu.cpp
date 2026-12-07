@@ -1,4 +1,4 @@
-#include "models/qwen3_8_flash/ple/gpu.h"
+#include "models/common/text_arch/ple/gpu.h"
 
 #include "core/arena.h"
 #include "core/device_scope.h"
@@ -8,7 +8,7 @@
 
 #include <stdexcept>
 
-namespace ninfer::models::qwen3_8_flash {
+namespace ninfer::models::qwen3_5 {
 
 struct PleGpuPreparation::Impl {
     struct Slot {
@@ -184,4 +184,4 @@ PlePreparationMemory PleGpuPreparation::memory() const noexcept {
     return {p.service->memory_bytes() + p.slots.size() * sizeof(Impl::Slot), bytes, bytes};
 }
 
-} // namespace ninfer::models::qwen3_8_flash
+} // namespace ninfer::models::qwen3_5

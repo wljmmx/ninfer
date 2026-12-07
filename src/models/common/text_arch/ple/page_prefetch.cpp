@@ -1,4 +1,4 @@
-#include "models/qwen3_8_flash/ple/page_prefetch.h"
+#include "models/common/text_arch/ple/page_prefetch.h"
 
 #include "artifact/file_io.h"
 
@@ -9,7 +9,7 @@
 #include <functional>
 #include <thread>
 
-namespace ninfer::models::qwen3_8_flash::ple_detail {
+namespace ninfer::models::qwen3_5::ple_detail {
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -195,4 +195,4 @@ PlePrefetchStats PagePrefetch::stats() const {
     return stats_;
 }
 
-} // namespace ninfer::models::qwen3_8_flash::ple_detail
+} // namespace ninfer::models::qwen3_5::ple_detail

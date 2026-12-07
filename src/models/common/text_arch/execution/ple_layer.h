@@ -5,9 +5,9 @@
 #include "core/tensor.h"
 #include "core/weight.h"
 #include "models/common/ple.h"
-#include "models/qwen3_8_flash/ple/gpu.h"
-#include "models/qwen3_8_flash/ple/prepare.h"
-#include "models/qwen3_8_flash/ple/table.h"
+#include "models/common/text_arch/ple/gpu.h"
+#include "models/common/text_arch/ple/prepare.h"
+#include "models/common/text_arch/ple/table.h"
 #include "ninfer/ops/linear.h"
 
 #include <array>
@@ -20,7 +20,7 @@
 #include <string>
 #include <vector>
 
-namespace ninfer::models::qwen3_8_flash {
+namespace ninfer::models::qwen3_5 {
 
 // The PLE contract (geometry, encodings, window, weights) is `models/common/ple.h`'s, so the
 // engine drives a `ple::Stage` without naming this family. What stays here is the runtime.
@@ -255,4 +255,4 @@ private:
 };
 
 
-} // namespace ninfer::models::qwen3_8_flash
+} // namespace ninfer::models::qwen3_5

@@ -1,6 +1,6 @@
 #include "models/common/text_arch/load.h"
 #include "artifact/reader.h"
-#include "models/load_rules.h"
+#include "models/common/text_arch/load/ple.h"
 #include "models/common/text_arch/expert_priority_source.h"
 #include "models/common/text_arch/load/bindings.h"
 
@@ -184,9 +184,9 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     // The PLE table is opened here, while the artifact's object tables are still reachable. The
     // source owns its own read handles, so the plan - not the caller - decides its lifetime.
     if (text.ple) {
-        out->ple_table = open_qwen4_ple_table(
+        out->ple_table = qwen3_5::loading::open_ple_table(
             reader, binder, out->pending, out->weights.text, text);
-        out->ple_eos   = qwen4_ple_eos_token(reader.directory());
+        out->ple_eos   = qwen3_5::loading::ple_eos_token(reader.directory());
     }
     out->materialization = std::move(binder).finish();
     out->info.name       = reader.directory().metadata.value(

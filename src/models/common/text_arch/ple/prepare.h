@@ -2,12 +2,12 @@
 
 #include "core/cpu/system.h"
 #include "core/memory.h"
-#include "models/qwen3_8_flash/ple/table.h"
+#include "models/common/text_arch/ple/table.h"
 
 #include <exception>
 #include <optional>
 
-namespace ninfer::models::qwen3_8_flash {
+namespace ninfer::models::qwen3_5 {
 
 struct PleReadStats {
     std::uint64_t rows         = 0; // Output row demands, including duplicates.
@@ -126,4 +126,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace ninfer::models::qwen3_8_flash
+} // namespace ninfer::models::qwen3_5

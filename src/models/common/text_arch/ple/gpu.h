@@ -2,9 +2,9 @@
 
 #include "core/device.h"
 #include "core/tensor.h"
-#include "models/qwen3_8_flash/ple/prepare.h"
+#include "models/common/text_arch/ple/prepare.h"
 
-namespace ninfer::models::qwen3_8_flash {
+namespace ninfer::models::qwen3_5 {
 
 struct PlePreparationMemory {
     std::size_t ordinary_host_bytes;
@@ -46,4 +46,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace ninfer::models::qwen3_8_flash
+} // namespace ninfer::models::qwen3_5

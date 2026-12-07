@@ -30,14 +30,14 @@ include(qwen3_8_flash/execution_sources.cmake)
 # io_uring (core/io) - this tree routes every row read through artifact::InputFile's
 # NO_BUFFERING overlapped reads instead.
 add_library(ninfer_ple STATIC
-  qwen3_8_flash/ple/table.cpp
-  qwen3_8_flash/ple/hash.cpp
-  qwen3_8_flash/ple/read_queue.cpp
-  qwen3_8_flash/ple/page_prefetch.cpp
-  qwen3_8_flash/ple/row_reader.cpp
-  qwen3_8_flash/ple/prepare.cpp
-  qwen3_8_flash/ple/gpu.cpp
-  qwen3_8_flash/execution/ple_layer.cpp
+  common/text_arch/ple/table.cpp
+  common/text_arch/ple/hash.cpp
+  common/text_arch/ple/read_queue.cpp
+  common/text_arch/ple/page_prefetch.cpp
+  common/text_arch/ple/row_reader.cpp
+  common/text_arch/ple/prepare.cpp
+  common/text_arch/ple/gpu.cpp
+  common/text_arch/execution/ple_layer.cpp
 )
 ninfer_internal_includes(ninfer_ple)
 target_link_libraries(ninfer_ple PUBLIC ninfer_artifact ninfer_core ninfer_ops)

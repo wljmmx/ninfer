@@ -3,7 +3,6 @@
 #include "models/common/text_arch/config.h"
 #include "models/qwen3_8_flash/config.h"
 #include "models/qwen3_8_flash/family.h"
-#include "models/qwen3_8_flash/load.h"
 #include "models/qwen3_8_flash/load/text.h"
 #include "models/qwen3_8_flash/text_config.h"
 
@@ -98,17 +97,6 @@ const TextBindingRules* text_binding_rules(Architecture architecture) noexcept {
 qwen3_5::TextConfig parse_qwen4_text_config(Architecture architecture, const artifact::Json& value,
                                             bool mtp) {
     return qwen3_8_flash::parse_text_config(architecture, value, mtp);
-}
-
-std::shared_ptr<const ple::TableSource>
-open_qwen4_ple_table(const artifact::Reader& reader, artifact::Binder& binder,
-                     std::span<const qwen3_5::loading::PendingWeight> pending,
-                     const qwen3_5::TextWeights& weights, const qwen3_5::TextConfig& config) {
-    return qwen3_8_flash::loading::open_ple_table(reader, binder, pending, weights, config);
-}
-
-std::int32_t qwen4_ple_eos_token(const artifact::Directory& directory) {
-    return qwen3_8_flash::loading::ple_eos_token(directory);
 }
 
 } // namespace ninfer::models

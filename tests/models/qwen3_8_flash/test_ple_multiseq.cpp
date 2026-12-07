@@ -24,7 +24,7 @@
 //      no-speculation reference - using the linear Op's own A16 criterion.
 
 
-#include "models/qwen3_8_flash/execution/ple_layer.h"
+#include "models/common/text_arch/execution/ple_layer.h"
 
 #include "artifact/reader.h"
 #include "core/weight_view.h"

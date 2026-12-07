@@ -1,4 +1,4 @@
-#include "models/qwen3_8_flash/execution/ple_layer.h"
+#include "models/common/text_arch/execution/ple_layer.h"
 
 #include "ninfer/ops/ple.h"
 #include "core/transfer.h"
@@ -13,7 +13,7 @@
 #include <string>
 #include <thread>
 
-namespace ninfer::models::qwen3_8_flash {
+namespace ninfer::models::qwen3_5 {
 namespace {
 
 void require(bool condition, const char* message) {
@@ -687,4 +687,4 @@ std::size_t PleTextStage::device_bytes() const noexcept {
 }
 
 
-} // namespace ninfer::models::qwen3_8_flash
+} // namespace ninfer::models::qwen3_5

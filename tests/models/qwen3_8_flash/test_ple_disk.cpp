@@ -1,9 +1,9 @@
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "core/nf4.h"
-#include "models/qwen3_8_flash/ple/gpu.h"
-#include "models/qwen3_8_flash/ple/hash.h"
-#include "models/qwen3_8_flash/ple/prepare.h"
+#include "models/common/text_arch/ple/gpu.h"
+#include "models/common/text_arch/ple/hash.h"
+#include "models/common/text_arch/ple/prepare.h"
 
 #include <nlohmann/json.hpp>
 

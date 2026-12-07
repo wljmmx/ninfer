@@ -1,9 +1,9 @@
-#include "models/qwen3_8_flash/ple/hash.h"
+#include "models/common/text_arch/ple/hash.h"
 
 #include <limits>
 #include <stdexcept>
 
-namespace ninfer::models::qwen3_8_flash {
+namespace ninfer::models::qwen3_5 {
 
 void ple_hash(std::span<const std::int32_t> ids, std::array<std::int32_t, 2> tail, std::int32_t eos,
               const PleHashControls& controls, std::span<std::uint32_t> output) {
@@ -37,4 +37,4 @@ void ple_hash(std::span<const std::int32_t> ids, std::array<std::int32_t, 2> tai
     }
 }
 
-} // namespace ninfer::models::qwen3_8_flash
+} // namespace ninfer::models::qwen3_5

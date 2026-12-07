@@ -1,7 +1,7 @@
-#include "models/qwen3_8_flash/ple/row_reader.h"
+#include "models/common/text_arch/ple/row_reader.h"
 
-#include "models/qwen3_8_flash/ple/read_queue.h"
-#include "models/qwen3_8_flash/ple/page_prefetch.h"
+#include "models/common/text_arch/ple/read_queue.h"
+#include "models/common/text_arch/ple/page_prefetch.h"
 
 #include <algorithm>
 #include <bit>
@@ -12,7 +12,7 @@
 #include <numeric>
 #include <stdexcept>
 
-namespace ninfer::models::qwen3_8_flash::ple_detail {
+namespace ninfer::models::qwen3_5::ple_detail {
 namespace {
 
 constexpr std::uint32_t none = std::numeric_limits<std::uint32_t>::max();
@@ -718,5 +718,5 @@ std::size_t RowReader::memory_bytes() const noexcept {
            p.buffers.size() * (sizeof(std::span<std::byte>) + sizeof(ReadCompletion));
 }
 
-} // namespace ninfer::models::qwen3_8_flash::ple_detail
+} // namespace ninfer::models::qwen3_5::ple_detail
 

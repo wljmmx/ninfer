@@ -1,4 +1,8 @@
-#include "models/qwen3_8_flash/load.h"
+#include "models/common/text_arch/load/ple.h"
+
+#include "models/common/text_arch/load.h"
+#include "models/common/text_arch/weights.h"
+#include "models/common/text_arch/ple/table.h"
 
 #include "artifact/binder.h"
 #include "artifact/reader.h"
@@ -9,9 +13,9 @@
 #include <string>
 #include <vector>
 
-namespace ninfer::models::qwen3_8_flash::loading {
+namespace ninfer::models::qwen3_5::loading {
 
-std::shared_ptr<const PleTableSource>
+std::shared_ptr<const ple::TableSource>
 open_ple_table(const artifact::Reader& reader, artifact::Binder& binder,
                std::span<const qwen3_5::loading::PendingWeight> pending,
                const qwen3_5::TextWeights& weights, const qwen3_5::TextConfig& config) {
@@ -63,4 +67,4 @@ std::int32_t ple_eos_token(const artifact::Directory& directory) {
     return static_cast<std::int32_t>(id);
 }
 
-} // namespace ninfer::models::qwen3_8_flash::loading
+} // namespace ninfer::models::qwen3_5::loading

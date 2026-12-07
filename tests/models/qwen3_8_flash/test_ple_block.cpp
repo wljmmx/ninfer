@@ -18,12 +18,12 @@
 // It also pins the load-time refusal that keeps a PLE layer from being skipped silently: an
 // artifact whose table is not the NF4/paged encoding must throw with the encoding in the message.
 
-#include "models/qwen3_8_flash/execution/ple_layer.h"
+#include "models/common/text_arch/execution/ple_layer.h"
 
 #include "artifact/reader.h"
 #include "core/nf4.h"
 #include "core/weight_view.h"
-#include "models/qwen3_8_flash/ple/hash.h"
+#include "models/common/text_arch/ple/hash.h"
 #include "ninfer/ops/gated_residual.h"
 #include "ninfer/ops/ple.h"
 #include "ops/direct_bf16_weight.h"

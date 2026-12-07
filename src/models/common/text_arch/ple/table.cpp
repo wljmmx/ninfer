@@ -1,4 +1,4 @@
-#include "models/qwen3_8_flash/ple/table.h"
+#include "models/common/text_arch/ple/table.h"
 
 #include "artifact/file_io.h"
 #include "ops/linear/q4/q4_row_decode.h"
@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace ninfer::models::qwen3_8_flash {
+namespace ninfer::models::qwen3_5 {
 namespace {
 
 std::uint64_t checked_add(std::uint64_t a, std::uint64_t b, const char* label) {
@@ -335,4 +335,4 @@ const artifact::InputFile& PleTableSource::file(std::size_t index) const {
 
 const artifact::FileBacking& PleTableSource::backing() const { return impl_->backing; }
 
-} // namespace ninfer::models::qwen3_8_flash
+} // namespace ninfer::models::qwen3_5

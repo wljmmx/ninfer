@@ -1,8 +1,8 @@
 #pragma once
 
-#include "models/qwen3_8_flash/ple/table.h"
+#include "models/common/text_arch/ple/table.h"
 
-namespace ninfer::models::qwen3_8_flash {
+namespace ninfer::models::qwen3_5 {
 
 // Produces 16 global rows per raw ID, in head order. Multiplication wraps modulo 2^64 and the
 // mixed word is reduced unsigned, exactly as llama.cpp's qwen4exp graph does. Tail is oldest
@@ -11,4 +11,4 @@ namespace ninfer::models::qwen3_8_flash {
 void ple_hash(std::span<const std::int32_t> ids, std::array<std::int32_t, 2> tail, std::int32_t eos,
               const PleHashControls& controls, std::span<std::uint32_t> output);
 
-} // namespace ninfer::models::qwen3_8_flash
+} // namespace ninfer::models::qwen3_5

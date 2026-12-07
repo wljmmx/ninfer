@@ -1,7 +1,6 @@
 #pragma once
 
 #include "artifact/schema.h"
-#include "models/common/ple.h"
 #include "models/common/text_arch/weights.h"
 
 #include <cstdint>
@@ -78,12 +77,5 @@ struct TextBindingRules {
 [[nodiscard]] qwen3_5::TextConfig parse_qwen4_text_config(Architecture architecture,
                                                           const artifact::Json& value, bool mtp);
 
-[[nodiscard]] std::shared_ptr<const ple::TableSource>
-open_qwen4_ple_table(const artifact::Reader& reader, artifact::Binder& binder,
-                     std::span<const qwen3_5::loading::PendingWeight> pending,
-                     const qwen3_5::TextWeights& weights, const qwen3_5::TextConfig& config);
-
-// The n-gram hash's before-start id, as the artifact declares it. -1 when it declares none.
-[[nodiscard]] std::int32_t qwen4_ple_eos_token(const artifact::Directory& directory);
 
 } // namespace ninfer::models

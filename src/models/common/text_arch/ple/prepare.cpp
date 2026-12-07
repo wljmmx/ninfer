@@ -1,7 +1,7 @@
-#include "models/qwen3_8_flash/ple/prepare.h"
+#include "models/common/text_arch/ple/prepare.h"
 
-#include "models/qwen3_8_flash/ple/hash.h"
-#include "models/qwen3_8_flash/ple/row_reader.h"
+#include "models/common/text_arch/ple/hash.h"
+#include "models/common/text_arch/ple/row_reader.h"
 
 #include <algorithm>
 #include <chrono>
@@ -10,7 +10,7 @@
 #include <mutex>
 #include <stdexcept>
 
-namespace ninfer::models::qwen3_8_flash {
+namespace ninfer::models::qwen3_5 {
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -392,6 +392,6 @@ std::size_t PlePrepareService::memory_bytes() const noexcept {
            p.reader.memory_bytes();
 }
 
-} // namespace ninfer::models::qwen3_8_flash
+} // namespace ninfer::models::qwen3_5
 
 

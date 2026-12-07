@@ -7,7 +7,7 @@
 // composition is never held to a bound tighter than the seams it is built from, and none of these
 // numbers was adjusted after a run.
 
-#include "models/qwen3_8_flash/execution/ple_layer.h"
+#include "models/common/text_arch/execution/ple_layer.h"
 
 #include "ops/direct_bf16_weight.h"
 #include "ops/op_tester.h"

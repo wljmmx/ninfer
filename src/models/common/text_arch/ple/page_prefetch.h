@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/prefetch.h"
-#include "models/qwen3_8_flash/ple/table.h"
+#include "models/common/text_arch/ple/table.h"
 
 #include <atomic>
 #include <cstddef>
@@ -10,7 +10,7 @@
 #include <mutex>
 #include <vector>
 
-namespace ninfer::models::qwen3_8_flash::ple_detail {
+namespace ninfer::models::qwen3_5::ple_detail {
 
 // A page that faults in from the page cache costs 1.36 us (ledger 121, 40 574 pages measured); one
 // the cache does not hold costs 74 us, and a standby page in this process's mapping measured 100 us.
@@ -107,4 +107,4 @@ private:
     PlePrefetchStats stats_{};
 };
 
-} // namespace ninfer::models::qwen3_8_flash::ple_detail
+} // namespace ninfer::models::qwen3_5::ple_detail
