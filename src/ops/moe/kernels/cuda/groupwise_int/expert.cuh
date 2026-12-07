@@ -90,13 +90,13 @@ struct IndexedExpertMatrix {
             const auto offset = ring_offsets[expert];
             if (offset != kExpertRingAbsent) {
                 return {ring.codes + offset, ring.high ? ring.high + offset : nullptr,
-                        ring.scales + offset, 0};
+                        ring.scales ? ring.scales + offset : nullptr, 0};
             }
         }
         if (host_flags != nullptr && host_flags[expert] != 0) {
             const auto offset = host_offsets[expert];
             return {host.codes + offset, host.high ? host.high + offset : nullptr,
-                    host.scales + offset, 0};
+                    host.scales ? host.scales + offset : nullptr, 0};
         }
         const auto offset = offsets[expert];
         return {planes.codes + offset, planes.high ? planes.high + offset : nullptr,

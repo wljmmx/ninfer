@@ -3640,6 +3640,7 @@ void ExpertStream::publish_split_run(std::size_t index, cudaStream_t stream, boo
         if (host_->plane_offsets(run.bank, planes, entry_bytes)) {
             for (std::size_t k = 0; k < 3; ++k) { run.host_plane[k] = planes[k].offset; }
             run.host_high_bytes = planes[1].bytes;
+            run.host_scales_bytes = planes[2].bytes;
             host_->snapshot_slots(run.bank, run.host_slots);
         } else {
             // The tier cannot describe this bank: nothing it holds is offerable, so every route the
@@ -3737,7 +3738,8 @@ void ExpertStream::publish_split_run(std::size_t index, cudaStream_t stream, boo
     if (run.host_leg) {
         view.host_codes   = host_base + run.host_plane[0];
         view.host_high    = run.host_high_bytes != 0 ? host_base + run.host_plane[1] : nullptr;
-        view.host_scales  = host_base + run.host_plane[2];
+        view.host_scales  =
+            run.host_scales_bytes != 0 ? host_base + run.host_plane[2] : nullptr;
         view.host_offsets = static_cast<const std::uint64_t*>(run.host_offsets_device->p);
         view.host_flags   = static_cast<const std::int32_t*>(run.host_flags_device->p);
     } else {
@@ -7394,10 +7396,12 @@ bool ExpertStream::ensure(const void* device_ids, std::int32_t top_k, std::int32
                     auto& dn = experts_.bank.down;
                     gu.host_codes  = host_base + host_gate_up_plane_[0];
                     gu.host_high   = planes[1].bytes != 0 ? host_base + host_gate_up_plane_[1] : nullptr;
-                    gu.host_scales = host_base + host_gate_up_plane_[2];
+                    gu.host_scales =
+                        planes[2].bytes != 0 ? host_base + host_gate_up_plane_[2] : nullptr;
                     dn.host_codes  = host_base + host_down_plane_[0];
                     dn.host_high   = planes[4].bytes != 0 ? host_base + host_down_plane_[1] : nullptr;
-                    dn.host_scales = host_base + host_down_plane_[2];
+                    dn.host_scales =
+                        planes[5].bytes != 0 ? host_base + host_down_plane_[2] : nullptr;
                     if (host_offsets_device_ == nullptr) {
                         host_offsets_device_ =
                             std::make_unique<DeviceBuffer>(count_ * sizeof(std::uint64_t));

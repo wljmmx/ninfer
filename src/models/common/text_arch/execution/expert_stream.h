@@ -749,6 +749,9 @@ private:
         // pair's.
         std::uint64_t host_plane[3] = {};
         std::uint64_t host_high_bytes = 0;
+        // Whether the tier publishes a scales plane: an entry whose scales live inside the code
+        // blocks has none, and a null plane must stay null through the offset addition below.
+        std::uint64_t host_scales_bytes = 0;
         bool host_leg = false; // this run's views carry the pinned-tier addressing
         // Ledger 294: the independent ring's third leg for THIS run. The per-expert table is owned
         // by the cache now (allocated once with the ring, Device-resident), so the stream only
