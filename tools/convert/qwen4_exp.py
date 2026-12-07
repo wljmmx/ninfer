@@ -60,7 +60,10 @@ def text_config(source):
         "ple_conv_kernel_size",
     )
     cfg = {key: _positive(raw, key) for key in keys}
-    cfg.update(architectures=["Qwen4ExpForCausalLM"], model_type="qwen3_8_flash_text")
+    # The stored config-section name is the artifact schema, and the schema is immutable data:
+    # src/models/registry.cpp resolves this architecture only when model_type is `qwen4_exp_text`
+    # (the C++ family rename to Qwen3_8Flash must not leak into written artifacts).
+    cfg.update(architectures=["Qwen4ExpForCausalLM"], model_type="qwen4_exp_text")
     for key, expected in (
         ("hidden_act", "silu"),
         ("output_gate_type", "sigmoid"),

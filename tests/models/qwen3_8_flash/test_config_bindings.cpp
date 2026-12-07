@@ -120,7 +120,9 @@ Json text_config() {
             {"split_ngram_parts", kPleParts},
             {"ple_conv_kernel_size", kConvKernel},
             {"architectures", {"Qwen4ExpForCausalLM"}},
-            {"model_type", "qwen3_8_flash_text"},
+            // The artifact schema keeps its published name; the C++ family rename to
+            // Qwen3_8Flash does not change what an artifact stores (src/models/registry.cpp).
+            {"model_type", "qwen4_exp_text"},
             {"hidden_act", "silu"},
             {"output_gate_type", "sigmoid"},
             {"tie_word_embeddings", false},

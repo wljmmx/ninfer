@@ -319,7 +319,13 @@ def text_config(metadata: dict) -> dict:
         # The binder keys off this pair (src/models/qwen3_5/config.*); the GGUF artifact is a
         # Qwen3.8-Flash-Next target, which this repo names Qwen4Exp.
         "architectures": ["Qwen4ExpForCausalLM"],
-        "model_type": "qwen3_8_flash_text",
+        # The stored config-section name is the artifact schema, and the schema is immutable data
+        # (src/models/registry.cpp: the engine accepts exactly `qwen4_exp_text` for this
+        # architecture). The C++ family was renamed to Qwen3_8Flash (P2.7/P2.9), but that rename
+        # must not leak into freshly written artifacts: v6..v15 all store `qwen4_exp_text`, and a
+        # conversion carrying the new family name is refused at load ("unsupported
+        # architecture/config pair", P103).
+        "model_type": "qwen4_exp_text",
         "hidden_size": num("hidden_size", "embedding_length"),
         "num_hidden_layers": num("block_count"),
         "num_attention_heads": num("attention.head_count"),
@@ -335,6 +341,20 @@ def text_config(metadata: dict) -> dict:
         # the two are not tied; the binder refuses a config that leaves the flag out.
         "tie_word_embeddings": pick("tie_word_embeddings") if pick("tie_word_embeddings") is not None else False,
     }
+    # llama.cpp writes the fused MTP draft head as ONE extra GGUF block: `block_count` counts it and
+    # the main GGUF carries the draft tensors under `blk.<block_count-1>` (`nextn.*` plus a copy of
+    # the layer's own tensors). Reference conversion subtracts it (`tools/convert/gguf_qwen3_5.py:
+    # 129-131`, comment `:282-283`), so a text model has `block_count - nextn_predict_layers`
+    # layers; the draft is converted as its own component (`--mtp`), never as a text layer. Without
+    # this subtraction the 35B artifact ran the draft block as a 41st text layer (P103).
+    nextn = num("nextn_predict_layers")
+    if nextn:
+        if nextn >= cfg["num_hidden_layers"]:
+            raise SystemExit(f"nextn_predict_layers {nextn} leaves no text layers in "
+                             f"{cfg['num_hidden_layers']} blocks")
+        print(f"text depth: {cfg['num_hidden_layers']} blocks - {nextn} MTP draft block(s) = "
+              f"{cfg['num_hidden_layers'] - nextn} layers")
+        cfg["num_hidden_layers"] -= nextn
     # `layer_types` is what expand_text() keys the per-layer tensor set off. The GGUFs carry it as a
     # boolean mask (`attention.recurrent_layers`: true = the SSM/linear layer), not as strings.
     # read_metadata() stores every field through plain(), which stringifies arrays: the mask arrives
@@ -351,10 +371,20 @@ def text_config(metadata: dict) -> dict:
         return list(value)
 
     recurrent = as_list(pick("attention.recurrent_layers"))
-    if recurrent and len(recurrent) == cfg["num_hidden_layers"]:
-        # The family calls its sparse-attention layers `indexed_attention` (the artifact's own
-        # spelling); `full_attention` selects a dense layer this architecture does not have.
-        cfg["layer_types"] = ["linear_attention" if bool(x) else "indexed_attention" for x in recurrent]
+    if recurrent:
+        # The mask is a GGUF block fact like `block_count`: when the MTP head is fused into the text
+        # file it covers the trailing draft block too, so trim it to the text depth before the
+        # length check (the draft block's role is `indexed_attention`, which would otherwise land
+        # in `layer_types` as a 41st text layer).
+        recurrent = recurrent[: cfg["num_hidden_layers"]]
+        if len(recurrent) == cfg["num_hidden_layers"]:
+            # The family calls its sparse-attention layers `indexed_attention` (the artifact's own
+            # spelling); `full_attention` selects a dense layer this architecture does not have.
+            cfg["layer_types"] = ["linear_attention" if bool(x) else "indexed_attention" for x in recurrent]
+    if len(cfg.get("layer_types") or []) != cfg["num_hidden_layers"]:
+        raise SystemExit(f"layer_types: {len(cfg.get('layer_types') or [])} entries for "
+                         f"{cfg['num_hidden_layers']} text layers: the GGUF carries no usable "
+                         "`attention.recurrent_layers` mask")
     # The vocabulary is not in the metadata at all (the released Qwen4 GGUFs carry only the token
     # array, 2.8M characters of it once stringified), so main() takes it from token_embd instead.
 
@@ -1792,6 +1822,12 @@ def expand_text(objs: list, layer_types: list, ple_layer_id: int = 1) -> tuple:
         if name.startswith("blk."):
             _, num, rest = name.split(".", 2)
             layer = int(num)
+            if layer >= len(layer_types):
+                # Not a text layer: the GGUF's last block is the fused MTP draft head
+                # (`nextn_predict_layers`), which text_config() already excluded from the layer
+                # count. Its tensors belong to the `mtp` component (converted with `--mtp`), never
+                # to the text model; running them as a text layer is the P103 defect.
+                continue
             full = str(layer_types[layer]).lower() not in ("linear_attention", "gdn", "mamba")
             hc = re.match(r"hc_(attn|ffn)_(down_inject|up|norm)(\.weight)?$", rest)
             if hc:

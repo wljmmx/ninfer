@@ -48,7 +48,9 @@ int main() {
           "Flash-Next resolves to its row");
 
     const auto a3b = qwen4_35b::geometry();
-    check(a3b.hidden_size == 2048 && a3b.num_hidden_layers == 41 && a3b.num_experts == 256 &&
+    // 40 text layers: the 35B GGUF's block_count is 41 because the MTP draft head is fused as a
+    // trailing block (`nextn_predict_layers=1`), and that block is a draft component, not text.
+    check(a3b.hidden_size == 2048 && a3b.num_hidden_layers == 40 && a3b.num_experts == 256 &&
               a3b.num_experts_per_tok == 8 && a3b.ple_embed_dim == 2048 && a3b.hc_lowrank == 256,
           "Qwen4-35B-A3B geometry");
     check(qwen4_35b::claims(a3b), "35B claims its own geometry");
