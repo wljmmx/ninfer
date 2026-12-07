@@ -83,15 +83,20 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
     if (context.contains("reasoning_effort")) {
         const auto& effort = context["reasoning_effort"];
         if (!effort.is_string() ||
-            (effort != "none" && effort != "minimal" && effort != "low" && effort != "medium" &&
-             effort != "high" && effort != "xhigh" && effort != "max")) {
+            (effort != "none" && effort != "off" && effort != "minimal" && effort != "low" &&
+             effort != "medium" && effort != "high" && effort != "xhigh" && effort != "max")) {
             throw std::invalid_argument("invalid reasoning_effort template parameter");
         }
-        const bool thinking = effort != "none";
+        // Two spellings carry the same meaning: the protocol's 'none' and the Qwen4 templates'
+        // 'off' (the 35B artifact spells "thinking disabled" as reasoning_effort == 'off', so its
+        // whitelist has no 'none' at all). Both must pin enable_thinking=false here; the template
+        // receives the spelling the caller used.
+        const bool thinking = effort != "none" && effort != "off";
         if (context.contains("enable_thinking") && context["enable_thinking"] != thinking) {
             throw std::invalid_argument("reasoning_effort conflicts with enable_thinking");
         }
-        // The protocol's 'none' is an explicit disable. Other efforts retain template defaults.
+        // An explicit disable is the only effort that also overrides enable_thinking; the other
+        // efforts retain the template defaults.
         if (!thinking) context["enable_thinking"] = false;
     }
     context.update(special_tokens);

@@ -195,8 +195,7 @@ _登记起点：2026-12-06；P0 八项（6 完成/1 受阻 P0.7/1 推后 P0.8）
 | P6.1 | 未开始 | decode 验收（≤200 次发射、host_submit ≤ 12 ms、wait ≥ 3 ms、24-id 逐位） | — |
 | P6.2 | 未开始 | CPU 核绑定 + 专家预取复用 PLE issue/collect | — |
 | P6.3 | 未开始 | decode 目标口径收口（当前实测 21–33 tok/s） | — |
-| P9.1 | 未开始 | 
-easoning_effort=off 缺失：src/models/qwen3_5/frontend/chat_template.cpp:84-88 白名单无 off，Qwen4 模板要求它 | — |
+| P9.1 | 完成 | `reasoning_effort` 白名单补 `off`：Qwen4 模板把「关闭思考」拼作 `off`（无 `none`），故 `off` 与 `none` 同为关闭并把 `enable_thinking` 钉为 false，模板仍收到调用者原拼写；除白名单外的渲染字节不变（`src/models/common/text_arch/frontend/chat_template.cpp:83-105`） | 单测 `test_reasoning_effort_off_parameter`（`ninfer_qwen3_5_frontend_test` EXIT=0）：`off` 接受、`none`/`medium` 语义不变、`enable_thinking=true`+`off` 拒绝、显式 `false`+`off` 接受、未知值拒绝 | 本提交 |
 | P9.2 | 未开始 | 逐 id 对拍（中英混排 / 代码块 / <tools>） | — |
 | P9.3 | 未开始 | 模板渲染字节对拍（Reasoning effort is set to X.） | — |
 | P11 | 未开始 | 三模型全回归 + 收口文档（qwen4exp-decode-campaign.md），只在单模型门禁上跑过 | — |

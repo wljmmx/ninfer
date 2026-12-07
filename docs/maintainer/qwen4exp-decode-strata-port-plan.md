@@ -59,7 +59,7 @@
 | 分词器 | 35B GGUF：`model=gpt2`、`pre=qwen4`、248,320 词、247,587 merges、`eos=248046`、`pad=248044`、`clean_spaces=false`、`add_bos=false` |
 | 预切分 | 上游 llama.cpp `llama-vocab.cpp:2586-2587` 把 `qwen4` **映射到 `QWEN35`**；其正则与本仓库 `tokenizer.cpp:30 kQwenSplitPattern` **逐字符一致** ⇒ **正则无需改** |
 | 模板 | 220 行：`<|im_start|>/<|im_end|>`、角色 `system/developer/user/assistant/tool`、`<tools>` XML 块、`reasoning_effort ∈ {xhigh,high,low,off}`、`preserve_thinking`、媒体 token |
-| **缺口** | `chat_template.cpp:84-88` 允许 `none/minimal/low/medium/high/xhigh/max`，**缺 `off`**（Qwen4 用的就是 `off`）⇒ 现会抛 `invalid reasoning_effort template parameter` |
+| **缺口** | 原 `chat_template.cpp` 白名单允许 `none/minimal/low/medium/high/xhigh/max` 而缺 `off`，Qwen4 模板只认 `off`（无 `none`）⇒ 曾抛 `invalid reasoning_effort template parameter`。**P9.1 已补**：`off` 与 `none` 同为「关闭」并把 `enable_thinking` 钉为 false，模板收到调用者原拼写；单测 `test_reasoning_effort_off_parameter` 覆盖接受/冲突/未知值三态 |
 
 ---
 
@@ -246,7 +246,7 @@ split-K / occupancy / CPU 核绑定 / 专家预取（复用 PLE 的 issue/collec
 
 | 步骤 | 内容 | 验收 |
 |---|---|---|
-| P9.1 | `reasoning_effort` 值域补 `off` | 单测覆盖 `off` |
+| P9.1 ✅ | `reasoning_effort` 值域补 `off` | 单测覆盖 `off`（2026-12-07 完成：白名单+接受/冲突/未知值三态单测全过，见登记表） |
 | P9.2 | 与参考实现逐 id 对拍：中英混排 / 代码块 / `<tools>` / 四档 effort / 媒体占位 | 每个用例 id 串完全相同 |
 | P9.3 | 模板渲染字节对拍（含 `Reasoning effort is set to X.` 系统行） | 字节级一致 |
 

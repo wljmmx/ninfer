@@ -391,7 +391,7 @@ src/models/qwen3_8_flash/      仅 Qwen4Exp（execution / program / load / state
 <summary><span class="pid">P9</span><span class="ptitle">Tokenizer / 聊天模板对齐（35B 转换前置）</span><span class="pmeta">1–2 天</span><span class="pbar" data-phase="P9"></span></summary>
 <div class="pbody">
 <ul class="tasks">
-<li data-id="P9.1"><input type="checkbox"><label><code>reasoning_effort</code> 值域补 <code>off</code>，单测覆盖</label></li>
+<li data-id="P9.1"><span class="p-evidence">已完成：白名单补 <code>off</code>（Qwen4 模板无 <code>none</code>，两者同为关闭、钉 <code>enable_thinking=false</code>，值不改写）；单测 <code>test_reasoning_effort_off_parameter</code> 6 断言全过。</span> <input type="checkbox" checked><label><code>reasoning_effort</code> 值域补 <code>off</code>，单测覆盖</label></li>
 <li data-id="P9.2"><input type="checkbox"><label>逐 id 对拍：中英混排 / 代码块 / <code>&lt;tools&gt;</code> / 四档 effort / 媒体占位</label></li>
 <li data-id="P9.3"><input type="checkbox"><label>模板渲染字节对拍（含 <code>Reasoning effort is set to X.</code> 系统行）</label></li>
 </ul>

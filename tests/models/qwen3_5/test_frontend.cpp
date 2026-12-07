@@ -2730,6 +2730,51 @@ int test_media_preparation_cancellation() {
 
 } // namespace
 
+// P9.1: the Qwen4 templates spell "thinking disabled" as reasoning_effort == 'off' (their whitelist
+// is xhigh/high/low/off and carries no 'none'), while the protocol keeps 'none'. The validator must
+// accept both spellings without rewriting the caller's value, still refuse every other name, and pin
+// enable_thinking=false for either disable so a template that derives its effort from that flag agrees.
+int test_reasoning_effort_off_parameter() {
+    const auto echo_effort = fi::CompiledChatTemplate::resolve("{{ reasoning_effort }}");
+    const std::vector<fi::ChatMessage> history{chat_message(ninfer::ChatRole::User, "question")};
+    int failures = 0;
+
+    fi::ChatRenderOptions off;
+    off.chat_template_kwargs_json = R"({"reasoning_effort":"off"})";
+    failures += check(echo_effort.render(history, off).text == "off",
+                      "the Qwen4 template's 'off' disable was rejected or rewritten");
+
+    fi::ChatRenderOptions none;
+    none.chat_template_kwargs_json = R"({"reasoning_effort":"none"})";
+    failures += check(echo_effort.render(history, none).text == "none",
+                      "the protocol's explicit 'none' changed meaning");
+
+    fi::ChatRenderOptions medium;
+    medium.chat_template_kwargs_json = R"({"reasoning_effort":"medium"})";
+    failures += check(echo_effort.render(history, medium).text == "medium",
+                      "a thinking effort stopped being passed through verbatim");
+
+    fi::ChatRenderOptions conflicting;
+    conflicting.enable_thinking           = true;
+    conflicting.chat_template_kwargs_json = R"({"reasoning_effort":"off"})";
+    failures += check(
+        throws_invalid_argument([&] { (void)echo_effort.render(history, conflicting); }),
+        "enable_thinking=true with 'off' was not refused");
+
+    fi::ChatRenderOptions explicit_off;
+    explicit_off.enable_thinking           = false;
+    explicit_off.chat_template_kwargs_json = R"({"reasoning_effort":"off"})";
+    failures += check(
+        !throws_invalid_argument([&] { (void)echo_effort.render(history, explicit_off); }),
+        "enable_thinking=false with 'off' was refused although the two agree");
+
+    fi::ChatRenderOptions unknown;
+    unknown.chat_template_kwargs_json = R"({"reasoning_effort":"off2"})";
+    failures += check(throws_invalid_argument([&] { (void)echo_effort.render(history, unknown); }),
+                      "an unknown effort slipped past the validator");
+    return failures;
+}
+
 int main() {
   try {
     const FrontendResources owned = resources();
@@ -2749,6 +2794,7 @@ int main() {
     failures += test_adjacent_tool_message_boundary();
     failures += test_literal_cache_boundary();
     failures += test_selected_template_recovery_boundary();
+    failures += test_reasoning_effort_off_parameter();
     failures += test_official_resource_guards();
     failures += test_template_file_execution();
     failures += test_tool_history_arguments();
