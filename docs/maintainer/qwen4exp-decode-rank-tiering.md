@@ -238,4 +238,6 @@ build-win\apps\ninfer.exe R:\model\qwen4exp\qwen4exp-iq3_xxs-v6.ninfer `
 
 **别名映射的硬约束**：`cudaHostRegisterMapped` 对 64,507 MiB 的 pinned 前缀被驱动拒绝（`[host] tier alias: mapped register of 64507 MiB refused; falling back to the unmapped prefix`），只有 ≤ BAR1（本机约 32 GiB）的前缀才能发布别名 ⇒ 后续静态座实验必须把 pinned prefix 压回 32 GiB（`NINFER_BUDGET_EXPERT_MB=15000` 一档），否则 `NINFER_HOST_FREEZE` 直接报 “requires a device-accessible pinned arena”。
 
+**补齐对照（17:5x 复测）**：`NINFER_TIER_ALIAS=0 NINFER_HOST_STATIC_SEATS=1`（静态座、别名关）96-token **id 与参考逐位一致**（decode 32.9 / prefill 31.7，`[host] static seats: 49024 experts pinned to fixed slots, 144 banks, refused=0`）⇒ 座位分区与 CPU 半本身没问题；错的只有「别名打开后由设备第二腿读宿主 tier 页」这一条路。结合内核腿用池数据/池表已证明正确，剩余差异只在 **tier 表的发布内容**（`host_offsets`/`host_plane` 与 fill 实际落盘位置是否同源）而不是页内容。
+
 **下一步（最小化，不再整模型盲试）**：按 AGENTS.md 的 op 契约要求写一个单层单元测试：合成 4 个专家、1 个路由落在宿主 tier，用 FP64 oracle 直接比对 host 腿 GEMM 与池腿 GEMM 的差；再逐步换成真实布局（slot_stride/plane 顺序）。可疑点按顺序：(i) 座位规划与 preheat 填充的两套分区（`plan_static_seats` 用 `cache_->resident_capacity`，preheat 用布局 `banks_[b].resident`）；(ii) `snapshot_slots` 的 seat 与 `slot_offset(seat)` 是否同源；(iii) 静态座下 publish 的 `changed` 短路是否让页/表在某一层起不同步。
