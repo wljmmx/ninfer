@@ -1,4 +1,4 @@
-#include "models/qwen3_5/frontend/tool_call_parser.h"
+#include "models/common/text_arch/frontend/tool_call_parser.h"
 #include "serve/anthropic_messages.h"
 #include "serve/generation_service.h"
 #include "serve/openai_chat.h"

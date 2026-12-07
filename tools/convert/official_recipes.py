@@ -256,7 +256,7 @@ def qwen3_8_27b_nvfp4(model, recipe, sources):
         )
 
 
-def qwen4_exp(model, recipe, sources):
+def qwen3_8_flash(model, recipe, sources):
     """Qwen4Exp text: Q4 routed experts and hash table, Q5 projections, Q8 vocabulary.
 
     The same shape the Qwen3.5 MoE recipe uses, applied to the architecture's own parameter
@@ -314,5 +314,5 @@ RECIPES = {
     "qwen3_8_27b_gguf": qwen3_8_27b_gguf,
     "qwen3_8_27b_nvfp4": qwen3_8_27b_nvfp4,
     "qwen3_6_35b_a3b": qwen3_6_35b_a3b,
-    "qwen4_exp": qwen4_exp,
+    "qwen3_8_flash": qwen3_8_flash,
 }

@@ -19,7 +19,7 @@
 // property that separates the alias from them.
 
 #include "core/tensor.h"
-#include "models/qwen3_5/execution/workspace.h"
+#include "models/common/text_arch/execution/workspace.h"
 
 #include <cstddef>
 #include <cstdint>

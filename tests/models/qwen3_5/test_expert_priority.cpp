@@ -14,10 +14,10 @@
 //      can be overridden by a table.
 //
 // Host only: no CUDA, no artifact file, no ExpertStream instance. The stream's comparator is
-// `precedes()` from models/qwen3_5/expert_priority.h - the same function every seat decision in
+// `precedes()` from models/common/text_arch/expert_priority.h - the same function every seat decision in
 // expert_stream.cpp now calls - so the ordering asserted here is the ordering the stream uses.
-#include "models/qwen3_5/expert_priority.h"
-#include "models/qwen3_5/expert_priority_source.h"
+#include "models/common/text_arch/expert_priority.h"
+#include "models/common/text_arch/expert_priority_source.h"
 
 #include <algorithm>
 #include <chrono>

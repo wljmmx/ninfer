@@ -13,12 +13,12 @@
 #include "runtime/engine/scheduler.h"
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/kv_capacity.h"
-#include "models/qwen3_5/execution/shape_class.h"
-#include "models/qwen3_5/program/program.h"
+#include "models/common/text_arch/execution/shape_class.h"
+#include "models/common/text_arch/program/program.h"
 #include "text/grammar.h"
-#include "models/qwen3_5/execution/expert_path_control.h"
-#include "models/qwen3_5/execution/ffn.h"
-#include "models/qwen3_5/execution/param_bus.h"
+#include "models/common/text_arch/execution/expert_path_control.h"
+#include "models/common/text_arch/execution/ffn.h"
+#include "models/common/text_arch/execution/param_bus.h"
 
 #include <algorithm>
 #include <array>

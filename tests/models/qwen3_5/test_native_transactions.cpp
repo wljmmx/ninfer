@@ -1,10 +1,10 @@
 #include "core/device.h"
-#include "models/qwen3_5/execution/parameters.h"
-#include "models/qwen3_5/frontend/frontend.h"
-#include "models/qwen3_5/frontend/prepared_prompt.h"
-#include "models/qwen3_5/load.h"
-#include "models/qwen3_5/program/program.h"
-#include "models/qwen3_5/program/program_impl.h"
+#include "models/common/text_arch/execution/parameters.h"
+#include "models/common/text_arch/frontend/frontend.h"
+#include "models/common/text_arch/frontend/prepared_prompt.h"
+#include "models/common/text_arch/load.h"
+#include "models/common/text_arch/program/program.h"
+#include "models/common/text_arch/program/program_impl.h"
 
 #include <algorithm>
 #include <array>

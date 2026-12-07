@@ -6,7 +6,7 @@
 #include "core/startup.h"
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/request.h"
-#include "models/qwen3_5/execution/control_plane.h"
+#include "models/common/text_arch/execution/control_plane.h"
 #include "ops/launcher/scalar.h"
 #include "runtime/engine/causal_score_core.h"
 #include "runtime/engine/engine_core.h"

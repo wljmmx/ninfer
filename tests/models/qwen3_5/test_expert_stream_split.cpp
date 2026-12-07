@@ -21,7 +21,7 @@
 // per-expert image is a detectable byte pattern.
 #include "core/expert_cache.h"
 #include "core/weight_bank.h"
-#include "models/qwen3_5/execution/expert_stream.h"
+#include "models/common/text_arch/execution/expert_stream.h"
 
 #include <cuda_runtime.h>
 

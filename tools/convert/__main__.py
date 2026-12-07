@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from .official_recipes import RECIPES
 from .pipeline import convert
 from .proposal import DEFAULT_RANKING, add_official_proposal
-from . import gguf_dflash, gguf_qwen3_5, qwen3_5, qwen4_exp
+from . import gguf_dflash, gguf_qwen3_5, qwen3_5, qwen3_8_flash
 from .gguf_qwen4exp import GGUFSource, open_source as open_gguf_source
 from .recipe import Recipe
 from .sources.gguf import open_gguf
@@ -50,7 +50,7 @@ def _builder(config):
     """Pick the architecture adapter from the checkpoint's declared architecture."""
     architectures = [str(item) for item in (config.get("architectures") or [])]
     if any(item.startswith("Qwen4Exp") for item in architectures):
-        return qwen4_exp.build_model
+        return qwen3_8_flash.build_model
     return qwen3_5.build_model
 
 
@@ -343,8 +343,8 @@ def main(argv=None):
             stack.callback(extra_builder["mtp_source"].close)
         if args.mmproj is not None:
             # An mmproj is a llama.cpp `clip` file: it describes the tower, not the text
-            # architecture, so the same reader serves both families. qwen4_exp's builder already
-            # accepts a `vision_source` (qwen4_exp.py:539, `tower = vision_source or base`); the
+            # architecture, so the same reader serves both families. qwen3_8_flash's builder already
+            # accepts a `vision_source` (qwen3_8_flash.py:539, `tower = vision_source or base`); the
             # family check that used to reject it here was the only thing blocking the conversion.
             hidden = int(base.config["text_config"]["hidden_size"])
             extra_builder["vision_source"] = gguf_qwen3_5.open_vision_source(

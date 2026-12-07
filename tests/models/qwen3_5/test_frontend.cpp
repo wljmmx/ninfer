@@ -1,12 +1,12 @@
-#include "models/qwen3_5/frontend/frontend.h"
-#include "models/qwen3_5/frontend/resources.h"
+#include "models/common/text_arch/frontend/frontend.h"
+#include "models/common/text_arch/frontend/resources.h"
 
-#include "models/qwen3_5/frontend/chat_template.h"
-#include "models/qwen3_5/frontend/digest.h"
-#include "models/qwen3_5/frontend/media_cache.h"
-#include "models/qwen3_5/frontend/processor.h"
-#include "models/qwen3_5/frontend/test_access.h"
-#include "models/qwen3_5/frontend/tokenizer.h"
+#include "models/common/text_arch/frontend/chat_template.h"
+#include "models/common/text_arch/frontend/digest.h"
+#include "models/common/text_arch/frontend/media_cache.h"
+#include "models/common/text_arch/frontend/processor.h"
+#include "models/common/text_arch/frontend/test_access.h"
+#include "models/common/text_arch/frontend/tokenizer.h"
 #include "text/unicode.h"
 
 #include <nlohmann/json.hpp>

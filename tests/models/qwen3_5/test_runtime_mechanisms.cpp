@@ -1,10 +1,10 @@
 #include "core/layout.h"
-#include "models/qwen3_5/state/decoder_state.h"
-#include "models/qwen3_5/program/speculative/mtp_alignment.h"
-#include "models/qwen3_5/program/round_buffers.h"
-#include "models/qwen3_5/program/vision_control.h"
+#include "models/common/text_arch/state/decoder_state.h"
+#include "models/common/text_arch/program/speculative/mtp_alignment.h"
+#include "models/common/text_arch/program/round_buffers.h"
+#include "models/common/text_arch/program/vision_control.h"
 
-#include "models/qwen3_5/program/prefix_identity.h"
+#include "models/common/text_arch/program/prefix_identity.h"
 #include "runtime/contract/timing.h"
 
 #include <algorithm>

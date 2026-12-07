@@ -16,10 +16,10 @@ target_include_directories(ninfer_model_runtime PRIVATE
 target_include_directories(ninfer_model_runtime SYSTEM PRIVATE
   ${PROJECT_SOURCE_DIR}/third_party/xgrammar/3rdparty/picojson)
 
-include(qwen3_5/loading_sources.cmake)
-include(qwen3_5/frontend_sources.cmake)
-include(qwen3_5/execution_sources.cmake)
-include(qwen3_5/program_sources.cmake)
+include(common/text_arch/loading_sources.cmake)
+include(common/text_arch/frontend_sources.cmake)
+include(common/text_arch/execution_sources.cmake)
+include(common/text_arch/program_sources.cmake)
 # Each family's own loading and execution sources are listed by that family, so the shared text
 # engine never names a family's files.
 include(qwen3_8_flash/loading_sources.cmake)

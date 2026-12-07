@@ -12,7 +12,7 @@
 // number could not say which one a run is paying.
 //
 // A third number is what a price uses, and it is not either leg: the whole FFN wall of a layer that
-// staged a copy (models/qwen3_5/execution/ffn.cpp, `LayerScope`, whose clock the timeline already
+// staged a copy (models/common/text_arch/execution/ffn.cpp, `LayerScope`, whose clock the timeline already
 // took). On 35B e2 the route read-back and the CPU half are the larger part of that wall, so a
 // price built from the upload turn alone came out 4x too low - measured, not assumed: the same
 // run's turn averaged 0.116 ms/layer against a 0.612 ms layer wall (report §5).

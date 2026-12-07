@@ -1,5 +1,5 @@
 #include "core/layout.h"
-#include "models/qwen3_5/state/state_image.h"
+#include "models/common/text_arch/state/state_image.h"
 
 #include <cstdint>
 #include <iostream>

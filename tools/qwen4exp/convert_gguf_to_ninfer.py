@@ -319,7 +319,7 @@ def text_config(metadata: dict) -> dict:
         # The binder keys off this pair (src/models/qwen3_5/config.*); the GGUF artifact is a
         # Qwen3.8-Flash-Next target, which this repo names Qwen4Exp.
         "architectures": ["Qwen4ExpForCausalLM"],
-        "model_type": "qwen4_exp_text",
+        "model_type": "qwen3_8_flash_text",
         "hidden_size": num("hidden_size", "embedding_length"),
         "num_hidden_layers": num("block_count"),
         "num_attention_heads": num("attention.head_count"),
@@ -359,7 +359,7 @@ def text_config(metadata: dict) -> dict:
     # array, 2.8M characters of it once stringified), so main() takes it from token_embd instead.
 
     # The binder's text config is FLAT and family-owned (`src/models/text_core.cpp` plus
-    # `src/models/qwen4_exp/text_config.cpp`): a single unknown member fails the census, so the
+    # `src/models/qwen3_8_flash/text_config.cpp`): a single unknown member fails the census, so the
     # GGUF's `qwen4exp.*` fields must be mapped onto the exact names the parser reads. Each block of
     # extras is all-or-nothing in the parser: naming one field of a group requires the whole group.
     def put(name, key, default=None):
@@ -441,7 +441,7 @@ def text_config(metadata: dict) -> dict:
     # The PLE n-gram hash marks "no history" with the model's own EOS id, and the GGUF names it
     # explicitly (`qwen4exp.ple.eos_token_id`: 248044 for the 35B - the pad token, NOT the tokenizer
     # EOS 248046). The binder's PLE loader reads the neutral text-config member `eos_token_id`
-    # (`src/models/qwen4_exp/load.cpp`), which reference artifacts carry; without this mapping the
+    # (`src/models/qwen3_8_flash/load.cpp`), which reference artifacts carry; without this mapping the
     # converted 35B artifact has no PLE table and startup stops at `text.ple_eos == -1`
     # (`src/models/common/ple_stage.cpp`).
     put("eos_token_id", "ple.eos_token_id")

@@ -1,6 +1,6 @@
 #include "core/controller_mode.h"
-#include "models/qwen3_5/execution/expert_path_control.h"
-#include "models/qwen3_5/execution/param_bus.h"
+#include "models/common/text_arch/execution/expert_path_control.h"
+#include "models/common/text_arch/execution/param_bus.h"
 
 #include <chrono>
 #include <cstdint>

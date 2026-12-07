@@ -1,7 +1,7 @@
 #include "artifact/binder.h"
 #include "artifact/fixture.h"
 #include "artifact/reader.h"
-#include "models/qwen3_5/load.h"
+#include "models/common/text_arch/load.h"
 
 #include <cuda_runtime.h>
 

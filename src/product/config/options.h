@@ -10,7 +10,7 @@
 //
 // Scope, deliberately unchanged from v8 section 12: everything here is a STARTUP value. It seeds
 // EngineOptions / request defaults once, before the engine exists. The runtime parameter bus
-// (models/qwen3_5/execution/param_bus.h) is still the single registry of record afterwards - the
+// (models/common/text_arch/execution/param_bus.h) is still the single registry of record afterwards - the
 // NINFER_* environment variables are its initial values, not this layer's, and the controller may
 // move the L2/L3 parameters at runtime. Nothing in this file re-reads the environment or writes a
 // bus parameter; a config file or flag is a launch decision, not a live control.

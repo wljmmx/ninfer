@@ -21,7 +21,7 @@
 // `total_bytes` for the exact number of the page set they asked for.
 //
 // WHICH PLANE IS WHICH. The planner writes one layer's planes in a fixed inventory
-// (`models/qwen3_5/state/decoder_state.cpp::plan_cache`): key data, value data, key scale,
+// (`models/common/text_arch/state/decoder_state.cpp::plan_cache`): key data, value data, key scale,
 // value scale. This header never assumes that order; it identifies the layout family by
 // matching each candidate `paged_kv_storage_layout()` against the layout's per-layer plane
 // bytes and dtypes, and only then names the four planes. A layout that matches no family the

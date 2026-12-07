@@ -1,6 +1,6 @@
 #include "models/registry.h"
 #include "models/load_rules.h"
-#include "models/qwen3_5/config.h"
+#include "models/common/text_arch/config.h"
 #include "models/qwen3_8_flash/config.h"
 #include "models/qwen3_8_flash/family.h"
 #include "models/qwen3_8_flash/load/text.h"

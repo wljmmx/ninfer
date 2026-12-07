@@ -47,7 +47,7 @@
 // not cover have to live on Host and be read back when a step asks for them - and a step asks for
 // every page of the history. That capability, a resident-KV leg, does not exist today: the Host KV
 // tier holds demoted extents that no attention path reads back
-// (models/qwen3_5/execution/kv_host_split_mirror.h:11), the one Host -> Device fetch lives inside
+// (models/common/text_arch/execution/kv_host_split_mirror.h:11), the one Host -> Device fetch lives inside
 // the eviction-window contract (program/storage/sequence.cpp:1226), and a KV arena smaller than the
 // context is refused outright for a model with full-attention layers
 // (program/planning/startup.cpp:1251). `resident_kv_leg` is therefore FALSE by default, A is
@@ -168,7 +168,7 @@ enum class CapacityBet : std::uint8_t {
 
 // What the controller has already measured. Negative means "not measured on this path" for every
 // field - never zero, which would read as a measurement of failure (the same convention
-// PolicySignals uses in models/qwen3_5/execution/expert_path_control.h).
+// PolicySignals uses in models/common/text_arch/execution/expert_path_control.h).
 struct CapacitySignals {
     double decode_tps    = -1.0;
     // Carried for the caller's log line. The ranking below uses the two costs a bet can move;

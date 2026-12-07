@@ -4,11 +4,11 @@
 // stream and never enters it - so it lives beside the family's identity rather than in the shared
 // text engine. The declarations stay on `TextContext` because every pass publishes these roots;
 // only the bodies are the family's.
-#include "models/qwen3_5/execution/text.h"
+#include "models/common/text_arch/execution/text.h"
 
-#include "models/qwen3_5/execution/diagnostics.h"
-#include "models/qwen3_5/execution/verify_probe.h"
-#include "models/qwen3_5/execution/workspace.h"
+#include "models/common/text_arch/execution/diagnostics.h"
+#include "models/common/text_arch/execution/verify_probe.h"
+#include "models/common/text_arch/execution/workspace.h"
 #include "ninfer/ops/gated_residual.h"
 #include "ninfer/ops/rmsnorm.h"
 

@@ -1,5 +1,5 @@
 #include "tool_decoder_test_support.h"
-#include "models/qwen3_5/frontend/tool_call_parser.h"
+#include "models/common/text_arch/frontend/tool_call_parser.h"
 
 #include <nlohmann/json.hpp>
 

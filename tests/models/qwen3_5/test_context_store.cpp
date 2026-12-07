@@ -1,10 +1,10 @@
 #include "core/device.h"
 #include "core/transfer.h"
-#include "models/qwen3_5/program/storage/host_kv_store.h"
-#include "models/qwen3_5/program/storage/kv_address_space.h"
-#include "models/qwen3_5/program/storage/state_store.h"
+#include "models/common/text_arch/program/storage/host_kv_store.h"
+#include "models/common/text_arch/program/storage/kv_address_space.h"
+#include "models/common/text_arch/program/storage/state_store.h"
 
-#include "models/qwen3_5/state/state_image.h"
+#include "models/common/text_arch/state/state_image.h"
 
 #include <cuda_runtime.h>
 

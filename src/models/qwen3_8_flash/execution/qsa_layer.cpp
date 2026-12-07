@@ -3,13 +3,13 @@
 // four-token KV blocks, and the sparse GQA read that consumes it. Its diagnostics live here too -
 // the two QSA gates compare bytes from two runs of the same prefix, so the only usable evidence is a
 // file dump plus a stream hash. A Qwen3.5 artifact has no indexed layer and never enters this file.
-#include "models/qwen3_5/execution/text.h"
+#include "models/common/text_arch/execution/text.h"
 
-#include "models/qwen3_5/execution/attention.h"
+#include "models/common/text_arch/execution/attention.h"
 #include "core/transfer.h"
-#include "models/qwen3_5/execution/diagnostics.h"
-#include "models/qwen3_5/execution/verify_probe.h"
-#include "models/qwen3_5/execution/workspace.h"
+#include "models/common/text_arch/execution/diagnostics.h"
+#include "models/common/text_arch/execution/verify_probe.h"
+#include "models/common/text_arch/execution/workspace.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/qsa.h"

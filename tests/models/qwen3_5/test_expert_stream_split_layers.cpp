@@ -24,8 +24,8 @@
 #include "core/device.h"
 #include "core/expert_cache.h"
 #include "core/weight_bank.h"
-#include "models/qwen3_5/execution/expert_stream.h"
-#include "models/qwen3_5/execution/host_expert_residency.h"
+#include "models/common/text_arch/execution/expert_stream.h"
+#include "models/common/text_arch/execution/host_expert_residency.h"
 #include "ninfer/ops/moe.h"
 #include "ops/common/cpu/avx2.h"
 

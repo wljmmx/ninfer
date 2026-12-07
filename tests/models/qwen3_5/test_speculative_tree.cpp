@@ -1,4 +1,4 @@
-#include "models/qwen3_5/execution/speculative_tree.h"
+#include "models/common/text_arch/execution/speculative_tree.h"
 
 #include <cstdint>
 #include <iostream>

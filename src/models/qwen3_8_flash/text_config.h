@@ -1,7 +1,7 @@
 #pragma once
 
 #include "artifact/schema.h"
-#include "models/qwen3_5/config.h"
+#include "models/common/text_arch/config.h"
 #include "models/registry.h"
 
 namespace ninfer::models::qwen3_8_flash {

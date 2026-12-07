@@ -6,7 +6,7 @@
 // dispatch (`int8/plan.cpp` `make_int8_kv_causal_plan`) and `Schedule::kKeyRows` is a template
 // constant of the instance that runs (`int8/instances.h`), so neither ever left the ops layer. A
 // models-side policy that wants to price a split - `decide_cpu_kv_split`
-// (models/qwen3_5/execution/cpu_path_policy.h) - therefore had no way to describe the split it was
+// (models/common/text_arch/execution/cpu_path_policy.h) - therefore had no way to describe the split it was
 // asked about. This header is that description and nothing else: no decision reads it to change
 // what a dispatch does, and nothing here is a second source of any geometry.
 //

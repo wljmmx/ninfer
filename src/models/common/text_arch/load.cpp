@@ -1,0 +1,220 @@
+#include "models/common/text_arch/load.h"
+#include "artifact/reader.h"
+#include "models/qwen3_8_flash/load.h"
+#include "models/common/text_arch/expert_priority_source.h"
+#include "models/common/text_arch/load/bindings.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <utility>
+
+namespace ninfer::models::qwen3_5 {
+
+struct LoadPlan::Impl {
+    Config config;
+    LoadOptions options;
+    ModelWeights weights;
+    std::vector<loading::PendingWeight> pending;
+    artifact::MaterializationPlan materialization;
+    FrontendResources resources;
+    InstanceInfo info;
+    std::shared_ptr<const ple::TableSource> ple_table;
+    std::int32_t ple_eos         = -1;
+    bool experts_per_object      = false;
+    ExpertPriorityTable expert_priority;
+};
+
+LoadPlan::LoadPlan(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+
+LoadPlan::~LoadPlan()                              = default;
+LoadPlan::LoadPlan(LoadPlan&&) noexcept            = default;
+LoadPlan& LoadPlan::operator=(LoadPlan&&) noexcept = default;
+
+const Config& LoadPlan::config() const { return impl_->config; }
+
+const ModelWeights& LoadPlan::weights() const { return impl_->weights; }
+
+const FrontendResources& LoadPlan::resources() const { return impl_->resources; }
+
+const artifact::MaterializationPlan& LoadPlan::materialization() const {
+    return impl_->materialization;
+}
+
+const artifact::ParameterReference& LoadPlan::parameter(WeightId id) const {
+    return impl_->pending.at(id.index).reference;
+}
+
+std::span<const WeightUse> LoadPlan::uses(WeightId id) const {
+    return impl_->pending.at(id.index).uses;
+}
+
+bool LoadPlan::experts_per_object() const { return impl_->experts_per_object; }
+
+const std::shared_ptr<const ple::TableSource>& LoadPlan::ple_table() const {
+    return impl_->ple_table;
+}
+
+std::int32_t LoadPlan::ple_eos() const { return impl_->ple_eos; }
+
+LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
+    auto out     = std::make_unique<LoadPlan::Impl>();
+    out->options = options;
+    out->config  = parse_config(reader.directory(), options);
+
+    // A window past the trained one uses the artifact's own YaRN table. The served window is a
+    // deployment choice, so --max-context selects the scaling; NINFER_ROPE_SCALING still overrides
+    // for A/B. Refusing here names the factor the request would need instead of failing later with
+    // "max_context exceeds the configured position capacity".
+    if (auto& rope = out->config.text.rope_parameters; rope && !rope->yarn && rope->yarn_declared &&
+                                                         options.requested_context != 0 &&
+                                                         std::getenv("NINFER_ROPE_SCALING") == nullptr) {
+        const auto original = rope->yarn_declared_original_max_position_embeddings;
+        if (original != 0 && options.requested_context > original) {
+            const std::uint64_t needed = (options.requested_context + original - 1) / original;
+            if (static_cast<double>(rope->yarn_declared_factor) + 1e-6 <
+                static_cast<double>(needed)) {
+                throw artifact::ArtifactError(
+                    "requested context " + std::to_string(options.requested_context) +
+                    " needs YaRN factor >= " + std::to_string(needed) +
+                    ", the artifact declares factor " +
+                    std::to_string(static_cast<double>(rope->yarn_declared_factor)));
+            }
+            enable_yarn(*rope);
+        }
+    }
+    // The rotary window this run will actually use. The artifact states what it was trained with
+    // and may carry a YaRN table; NINFER_ROPE_SCALING picks between them (native is the trained
+    // theta table and the trained capacity, yarn applies the table and multiplies the capacity by
+    // its factor). Printed so a run is never ambiguous about which window it ran.
+    if (const auto& rope = out->config.text.rope_parameters) {
+        const auto capacity = rope->scaled_position_capacity(out->config.text.max_position_embeddings);
+        std::fprintf(stderr,
+                     "[rope] scaling=%s type=%s factor=%g original_max=%u capacity=%llu "
+                     "declared=%s declared_factor=%g declared_original_max=%u\n",
+                     rope->yarn ? "yarn" : "native", rope->applied_rope_type(),
+                     static_cast<double>(rope->yarn ? rope->yarn_factor : 1.0f),
+                     rope->yarn ? rope->yarn_original_max_position_embeddings
+                                : out->config.text.max_position_embeddings,
+                     static_cast<unsigned long long>(capacity), rope->declared_rope_type.c_str(),
+                     static_cast<double>(rope->yarn_declared_factor),
+                     rope->yarn_declared_original_max_position_embeddings);
+        std::fflush(stderr);
+    }
+    // The PLE-off arm. The n-gram embedding is a config feature, so the only honest way to measure
+    // "the model without it" is to drop the layers the config names - then nothing binds, no table
+    // is opened, no block carries a PLE parameter, and the text path is the one that shipped before
+    // PLE existed. Set NINFER_PLE_OFF=1 to select that arm; it is not a tuning knob.
+    const bool ple_off = [] {
+        const char* value = std::getenv("NINFER_PLE_OFF");
+        return value != nullptr && *value != '\0' && std::strtol(value, nullptr, 10) != 0;
+    }();
+    if (ple_off && out->config.text.ple) {
+        std::fprintf(stderr, "[ple] NINFER_PLE_OFF: running without the n-gram layers\n");
+        out->config.text.ple.reset();
+    }
+    // V10-14 (upstream c996baa8): the cold-start expert prior. Resolved here because this is the one
+    // place that holds both the artifact's metadata (already parsed) and the geometry every row has to
+    // describe; the parameter mapping then hands each layer its row to the stream, which reads it only
+    // while the observed heat is tied. An artifact with no calibration and no override resolves to an
+    // empty table, and the stream keeps the id order - there is no compiled-in table to fall back to.
+    if (const auto* moe = std::get_if<MoeConfig>(&out->config.text.ffn)) {
+        auto override_file = out->options.expert_priority_file;
+        if (override_file.empty()) { override_file = expert_priority_override_path(); }
+        auto prior = resolve_expert_priority(reader.directory(), reader.path(), override_file,
+                                             out->config.text.num_hidden_layers, moe->num_experts);
+        if (prior.source != ExpertPrioritySource::None) {
+            std::fprintf(stderr,
+                         "[priority] cold-start expert prior: source=%s rows=%zu experts=%u origin=%s\n",
+                         prior.source == ExpertPrioritySource::Override ? "override" : "artifact",
+                         prior.table.layers(), static_cast<unsigned>(moe->num_experts),
+                         prior.origin.c_str());
+            std::fflush(stderr);
+        }
+        out->expert_priority = std::move(prior.table);
+    }
+    artifact::Binder binder(reader);
+    out->resources = loading::bind_resources(binder, out->config);
+    loading::Bindings bindings(binder);
+    bindings.stream_experts = options.stream_experts;
+    bindings.expert_host_copy = options.expert_host_copy;
+    const auto& text  = out->config.text;
+    out->weights.text = loading::bind_text(bindings, text, options);
+    if (out->config.vision) {
+        out->weights.vision = loading::bind_vision(bindings, *out->config.vision, text);
+    }
+    if (out->config.mtp) {
+        out->weights.mtp = loading::bind_mtp(bindings, text, out->weights.text);
+    }
+    if (out->config.draft) {
+        out->weights.draft =
+            loading::bind_draft(bindings, *out->config.draft, text, out->weights.text,
+                                std::string(options.speculative_component()));
+    }
+    if (options.proposal_enabled()) {
+        const auto& proposal = reader.directory().component("text").proposal;
+        if (!proposal) {
+            throw artifact::ArtifactError("selected proposal head is absent from artifact");
+        }
+        out->weights.proposal = loading::bind_proposal(bindings, *proposal, text, options,
+                                                       out->resources.public_token_count);
+        if (out->config.draft && out->config.draft->dflash2) {
+            const auto domain =
+                proposal->indexed ? proposal->rows : out->resources.public_token_count;
+            if (out->config.draft->dflash2->selector_top_k > domain) {
+                throw artifact::ArtifactError(
+                    "proposal domain is smaller than DFlash2 selector_top_k");
+            }
+        }
+        if (out->weights.mtp) { out->weights.mtp->output_head = out->weights.proposal->head; }
+        if (out->weights.draft) { out->weights.draft->output_head = out->weights.proposal->head; }
+    }
+    out->weights.text.output_head_use =
+        bindings.use(out->weights.text.output_head, "text/final_hidden");
+    if (out->weights.mtp) {
+        out->weights.mtp->output_head_use =
+            bindings.use(out->weights.mtp->output_head, "mtp/final_hidden");
+    }
+    if (out->weights.draft) {
+        out->weights.draft->output_head_use =
+            bindings.use(out->weights.draft->output_head,
+                         std::string(options.speculative_component()) + "/final_hidden");
+    }
+    out->experts_per_object = bindings.experts_per_object;
+    out->pending         = std::move(bindings.weights);
+    // The PLE table is opened here, while the artifact's object tables are still reachable. The
+    // source owns its own read handles, so the plan - not the caller - decides its lifetime.
+    if (text.ple) {
+        out->ple_table = qwen3_8_flash::loading::open_ple_table(
+            reader, binder, out->pending, out->weights.text, text);
+        out->ple_eos   = qwen3_8_flash::loading::ple_eos_token(reader.directory());
+    }
+    out->materialization = std::move(binder).finish();
+    out->info.name       = reader.directory().metadata.value(
+        "name", std::string(architecture_name(text.architecture)));
+    out->info.metadata_json   = reader.directory().metadata.dump();
+    out->info.provenance_json = reader.directory().provenance.dump();
+    out->info.artifact_id     = reader.artifact_id();
+    return LoadPlan(std::move(out));
+}
+
+std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
+                                         const StartupObserver* observer) {
+    if (!plan.impl_) { throw artifact::ArtifactError("load plan was already consumed"); }
+    auto data    = std::move(plan.impl_);
+    auto backing = artifact::materialize(*data->materialization.source,
+                                         std::move(data->materialization), device, observer);
+    auto bound   = loading::resolve_weights(std::move(data->pending), backing);
+    auto model = std::unique_ptr<Model>(new Model(
+        std::move(data->config), data->options, std::move(data->weights), std::move(bound),
+        std::move(data->resources), std::move(data->info), std::move(data->expert_priority),
+        std::move(backing)));
+    return model;
+}
+
+std::unique_ptr<Model> load_model(const std::filesystem::path& path, LoadOptions options,
+                                  DeviceContext& device, const StartupObserver* observer) {
+    artifact::Reader reader(path);
+    return materialize_model(plan_load(reader, options), device, observer);
+}
+
+} // namespace ninfer::models::qwen3_5

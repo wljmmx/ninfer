@@ -1,9 +1,9 @@
 #include "core/device.h"
 #include "core/transfer.h"
-#include "models/qwen3_5/load.h"
-#include "models/qwen3_5/program/execution_context.h"
-#include "models/qwen3_5/program/program_impl.h"
-#include "models/qwen3_5/program/planning/startup.h"
+#include "models/common/text_arch/load.h"
+#include "models/common/text_arch/program/execution_context.h"
+#include "models/common/text_arch/program/program_impl.h"
+#include "models/common/text_arch/program/planning/startup.h"
 
 #include <algorithm>
 #include <array>

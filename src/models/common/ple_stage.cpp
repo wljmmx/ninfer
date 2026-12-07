@@ -1,6 +1,6 @@
 #include "models/common/ple.h"
 
-#include "models/qwen3_5/execution/parameters.h"
+#include "models/common/text_arch/execution/parameters.h"
 #include "models/qwen3_8_flash/execution/ple_layer.h"
 #include "models/qwen3_8_flash/ple/prepare.h"
 #include "ninfer/types.h"

@@ -1,5 +1,5 @@
 #include "ops/op_tester.h"
-#include "models/qwen3_5/execution/visual_scatter.h"
+#include "models/common/text_arch/execution/visual_scatter.h"
 
 #include <algorithm>
 #include <cstdint>

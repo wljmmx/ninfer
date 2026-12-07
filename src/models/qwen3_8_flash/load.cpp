@@ -2,7 +2,7 @@
 
 #include "artifact/binder.h"
 #include "artifact/reader.h"
-#include "models/qwen3_5/load/bindings.h"
+#include "models/common/text_arch/load/bindings.h"
 
 #include <algorithm>
 #include <limits>

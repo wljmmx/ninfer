@@ -7,7 +7,7 @@
 // no device is touched.
 
 #include "core/weight_view.h"
-#include "models/qwen3_5/execution/parameters.h"
+#include "models/common/text_arch/execution/parameters.h"
 
 #include <cstddef>
 #include <cstdint>

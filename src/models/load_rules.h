@@ -1,6 +1,6 @@
 #pragma once
 
-#include "models/qwen3_5/weights.h"
+#include "models/common/text_arch/weights.h"
 
 #include <cstdint>
 #include <string>

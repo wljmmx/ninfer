@@ -1,7 +1,7 @@
 #include "tool_decoder_test_support.h"
-#include "models/qwen3_5/frontend/tool_contract.h"
-#include "models/qwen3_5/frontend/tool_grammar.h"
-#include "models/qwen3_5/frontend/tool_call_parser.h"
+#include "models/common/text_arch/frontend/tool_contract.h"
+#include "models/common/text_arch/frontend/tool_grammar.h"
+#include "models/common/text_arch/frontend/tool_call_parser.h"
 #include "text/grammar.h"
 
 #include <nlohmann/json.hpp>

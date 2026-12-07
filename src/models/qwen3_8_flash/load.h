@@ -1,7 +1,7 @@
 #pragma once
 
-#include "models/qwen3_5/load.h"
-#include "models/qwen3_5/weights.h"
+#include "models/common/text_arch/load.h"
+#include "models/common/text_arch/weights.h"
 #include "models/qwen3_8_flash/ple/table.h"
 
 #include <cstdint>

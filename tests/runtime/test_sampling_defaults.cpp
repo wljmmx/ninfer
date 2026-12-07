@@ -1,6 +1,6 @@
 #include "runtime/contract/sampling.h"
 
-#include "models/qwen3_5/frontend/frontend.h"
+#include "models/common/text_arch/frontend/frontend.h"
 
 #include <cmath>
 #include <iostream>

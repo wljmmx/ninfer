@@ -1,6 +1,6 @@
 #pragma once
 
-#include "models/qwen3_5/config.h"
+#include "models/common/text_arch/config.h"
 #include "models/registry.h"
 
 #include <string_view>

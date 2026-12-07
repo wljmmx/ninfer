@@ -28,8 +28,8 @@
 //
 // over the same stored codes and the same per-expert scale factors, so a wrong bank, a wrong
 // expert or a missing shared term shows up as a numeric difference rather than as a silent zero.
-#include "models/qwen3_5/execution/ffn.h"
-#include "models/qwen3_5/execution/parameters.h"
+#include "models/common/text_arch/execution/ffn.h"
+#include "models/common/text_arch/execution/parameters.h"
 
 #include "core/arena.h"
 #include "core/weight.h"

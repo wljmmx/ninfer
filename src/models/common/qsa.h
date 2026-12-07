@@ -2,7 +2,7 @@
 
 #include "core/device.h"
 #include "core/paged_kv_cache.h"
-#include "models/qwen3_5/config.h"
+#include "models/common/text_arch/config.h"
 #include "ninfer/ops/qsa.h"
 
 #include <cstddef>

@@ -1,7 +1,7 @@
 #include "models/qwen3_8_flash/text_config.h"
 
 #include "models/config_json.h"
-#include "models/qwen3_5/text_config.h"
+#include "models/common/text_arch/text_config.h"
 #include "models/qwen3_8_flash/config.h"
 #include "models/text_core.h"
 

@@ -18,7 +18,7 @@ from .sources.safetensors import SafetensorsSource, tensor_source
 def _positive(raw, key):
     value = raw.get(key)
     if type(value) is not int or value <= 0:
-        raise ValueError(f"qwen4_exp.{key}: expected positive integer")
+        raise ValueError(f"qwen3_8_flash.{key}: expected positive integer")
     return value
 
 
@@ -60,7 +60,7 @@ def text_config(source):
         "ple_conv_kernel_size",
     )
     cfg = {key: _positive(raw, key) for key in keys}
-    cfg.update(architectures=["Qwen4ExpForCausalLM"], model_type="qwen4_exp_text")
+    cfg.update(architectures=["Qwen4ExpForCausalLM"], model_type="qwen3_8_flash_text")
     for key, expected in (
         ("hidden_act", "silu"),
         ("output_gate_type", "sigmoid"),
@@ -70,7 +70,7 @@ def text_config(source):
     ):
         value = raw.get(key, expected)
         if value != expected:
-            raise ValueError(f"qwen4_exp.{key}: expected {expected!r}")
+            raise ValueError(f"qwen3_8_flash.{key}: expected {expected!r}")
         cfg[key] = value
     cfg["rms_norm_eps"] = float(raw.get("rms_norm_eps", 1e-6))
     if not isfinite(cfg["rms_norm_eps"]) or cfg["rms_norm_eps"] <= 0:
@@ -574,7 +574,7 @@ def build_model(
             raise ValueError("unsupported Qwen4Exp MTP structure")
         m.update(
             architectures=["Qwen4ExpMTP"],
-            model_type="qwen4_exp_mtp",
+            model_type="qwen3_8_flash_mtp",
             layer_types=["indexed_attention"],
         )
         records["mtp"] = {"config": m, "target": "text"}

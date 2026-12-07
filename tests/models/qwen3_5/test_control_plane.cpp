@@ -1,4 +1,4 @@
-#include "models/qwen3_5/execution/control_plane.h"
+#include "models/common/text_arch/execution/control_plane.h"
 
 #include <cstdint>
 #include <iostream>

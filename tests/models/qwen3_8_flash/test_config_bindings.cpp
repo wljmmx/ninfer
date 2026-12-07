@@ -10,10 +10,10 @@
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "core/weight_view.h"
-#include "models/qwen3_5/config.h"
-#include "models/qwen3_5/execution/parameters.h"
-#include "models/qwen3_5/load.h"
-#include "models/qwen3_5/load/bindings.h"
+#include "models/common/text_arch/config.h"
+#include "models/common/text_arch/execution/parameters.h"
+#include "models/common/text_arch/load.h"
+#include "models/common/text_arch/load/bindings.h"
 
 #include <nlohmann/json.hpp>
 

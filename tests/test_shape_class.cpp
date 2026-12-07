@@ -6,7 +6,7 @@
 // 970 = 5131), so a test that disagrees with them is a test that would have shipped the losing
 // 1024-wide merge.
 
-#include "models/qwen3_5/execution/shape_class.h"
+#include "models/common/text_arch/execution/shape_class.h"
 
 #include <array>
 #include <cstdio>

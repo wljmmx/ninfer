@@ -1,7 +1,7 @@
 #pragma once
 
 #include "models/load_rules.h"
-#include "models/qwen3_5/load/bindings.h"
+#include "models/common/text_arch/load/bindings.h"
 
 #include <string>
 

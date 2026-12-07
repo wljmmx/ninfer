@@ -1,12 +1,12 @@
 #include "core/device.h"
 #include "core/transfer.h"
-#include "models/qwen3_5/load.h"
-#include "models/qwen3_5/execution/parameters.h"
-#include "models/qwen3_5/execution/vision.h"
-#include "models/qwen3_5/program/program.h"
+#include "models/common/text_arch/load.h"
+#include "models/common/text_arch/execution/parameters.h"
+#include "models/common/text_arch/execution/vision.h"
+#include "models/common/text_arch/program/program.h"
 #include <cstdlib>
 
-#include "models/qwen3_5/frontend/prepared_prompt.h"
+#include "models/common/text_arch/frontend/prepared_prompt.h"
 
 #include <cstddef>
 #include <cstdint>

@@ -202,7 +202,7 @@ public:
     //
     // apply_controller_mode throws std::invalid_argument for a name other than
     // auto|stable|performance ("stable keeps the freeze criterion, performance spends it", see
-    // models/qwen3_5/execution/control_plane.h). apply_expert_freeze_policy throws
+    // models/common/text_arch/execution/control_plane.h). apply_expert_freeze_policy throws
     // std::invalid_argument for an out-of-range value (freeze_after 0..32, reselect_after
     // 0..256).
     struct ControllerControlState {

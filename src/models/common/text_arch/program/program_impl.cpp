@@ -1,0 +1,1148 @@
+#include "models/common/text_arch/program/program_impl.h"
+#include "models/common/text_arch/program/storage/checkpoint_tier_adapter.h"
+#include "models/common/text_arch/program/context_work.h"
+#include "models/common/text_arch/program/storage/ple_state.h"
+// The factory hands back an owning stage, so this translation unit has to see the complete type to
+// destroy the argument the move leaves behind.
+#include "models/common/ple.h"
+#include "models/common/text_arch/program/kv_tier_stats.h"
+#include "models/common/text_arch/program/execution_context.h"
+#include "models/common/text_arch/execution/linear.h"
+#include "core/startup.h"
+#include "core/device.h"
+#include "core/transfer.h"
+#include "ninfer/ops/target_logprobs.h"
+#include "ninfer/ops/logits_topk.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace ninfer::models::qwen3_5::detail {
+
+static_assert(std::is_nothrow_move_assignable_v<SpeculativeStats>);
+
+namespace {
+
+// Keep the KV-cache payload resident in L2 across prefill chunks and decode
+// rounds. SM89 (RTX 4090, 72 MiB L2) supports per-stream access-policy
+// windows: the KV pages are re-read by every subsequent chunk's attention
+// while the 16 GiB weight stream would otherwise evict them between chunks.
+// A partial hitRatio protects only a fraction of the window so the weight
+// stream keeps the remainder of the L2 set-aside for normal traffic; the
+// window is a performance hint, never a correctness dependency.
+void configure_kv_l2_residency(DeviceContext& device, const DecoderState& decoder) {
+    const auto apply_pool = [&](const PagedKVCache& cache) {
+        const auto& pool = cache.page_pool();
+        const std::size_t planes = pool.plane_count();
+        if (planes == 0) { return; }
+        const void* base = pool.plane(0).data;
+        if (base == nullptr) { return; }
+        // The page pool is one contiguous layout region; sum the plane spans
+        // and stop early if any plane turns out non-contiguous.
+        std::size_t bytes = 0;
+        for (std::size_t i = 0; i < planes; ++i) {
+            const Tensor& plane = pool.plane(i);
+            if (plane.data == nullptr ||
+                (i > 0 && static_cast<const std::byte*>(plane.data) !=
+                              static_cast<const std::byte*>(pool.plane(i - 1).data) +
+                                  pool.plane(i - 1).bytes())) {
+                return;  // Unexpected layout; keep the default L2 policy.
+            }
+            bytes += plane.bytes();
+        }
+        if (bytes == 0) { return; }
+
+        int max_window    = 0;
+        int max_persisting = 0;
+        if (cudaDeviceGetAttribute(&max_window, cudaDevAttrMaxAccessPolicyWindowSize,
+                                  device.device) != cudaSuccess ||
+            cudaDeviceGetAttribute(&max_persisting, cudaDevAttrMaxPersistingL2CacheSize,
+                                  device.device) != cudaSuccess) {
+            return;  // Access-policy windows unsupported; keep the default.
+        }
+        if (max_window <= 0) { return; }
+
+        bytes = std::min(bytes, static_cast<std::size_t>(max_window));
+
+        // Reserve an L2 set-aside sized to the window (bounded by the
+        // device's persisting maximum) so the policy has space to hold.
+        if (max_persisting > 0) {
+            const std::size_t set_aside =
+                std::min(bytes, static_cast<std::size_t>(max_persisting));
+            (void)cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, set_aside);
+        }
+
+        // hitRatio 0.5: the KV pool is written and read in page order, so
+        // protecting half of it statistically keeps the live pages hot
+        // without thrashing the streaming weight traffic out of L2.
+        cudaStreamAttrValue window{};
+        window.accessPolicyWindow.base_ptr  = const_cast<void*>(base);
+        window.accessPolicyWindow.num_bytes = bytes;
+        window.accessPolicyWindow.hitRatio = 0.5f;
+        window.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+        window.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+        (void)cudaStreamSetAttribute(device.stream, cudaStreamAttributeAccessPolicyWindow,
+                                    &window);
+        if (device.transfer_stream != nullptr && device.transfer_stream != device.stream) {
+            (void)cudaStreamSetAttribute(device.transfer_stream,
+                                         cudaStreamAttributeAccessPolicyWindow, &window);
+        }
+    };
+    apply_pool(decoder.text_kv);
+    if (const auto* backend = decoder.mtp_cache()) { apply_pool(*backend); }
+}
+
+} // namespace
+
+ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const SequencePlanImpl& plan,
+                         DeviceContext& device_in, const StartupObserver& startup_observer)
+    : parameters(parameters_in), device(device_in), capacity(plan.capacity),
+      kv_capacity(plan.kv_capacity), max_concurrency(plan.max_concurrency),
+      context_cache(plan.context_cache), prefill_chunk(plan.prefill_chunk),
+      draft_window(plan.draft_window), speculative_backend(plan.speculative_backend),
+      kv_storage(plan.kv_storage), proposal_head(plan.proposal_head),
+      draft_conf(plan.draft_conf),  // NINFER_DRAFT_CONF travels plan -> Program -> ExecutionCore
+      vision_enabled(plan.features.vision),
+      // Qwen4Exp's n-gram embedding is Host-driven: a window hashes on the Host, reads the table
+      // from disk and uploads the result, so a captured graph would replay the first window's
+      // embedding for every step. A model that declares PLE therefore runs eager, and says so once.
+      use_cuda_graph(plan.use_cuda_graph && !parameters_in.model.config().text.ple),
+      causal_scoring(plan.causal_scoring), kv_payload_bytes(plan.persistent.kv_payload_bytes),
+      kv_logical_page_groups(plan.logical_page_groups != 0 ? plan.logical_page_groups
+                                                          : plan.main_page_groups),
+      kv_resident_page_groups(plan.resident_page_groups != 0 ? plan.resident_page_groups
+                                                            : plan.main_page_groups),
+      host_kv_payload_bytes(plan.host_kv_payload_bytes),
+      graph_allowance_bytes(plan.graph_allowance_bytes), workspace_plan(plan.workspace),
+      persistent(plan.persistent.bytes), workspace_storage(plan.workspace.capacity),
+      work(DeviceSpan{workspace_storage.base(), plan.workspace.general_capacity}),
+      round_host(plan.causal_scoring
+                     ? std::nullopt
+                     : std::make_optional<PinnedHostBuffer>(sizeof(qwen3_5::PrefillRoundHost))),
+      score_logprobs_host(plan.causal_scoring ? std::make_optional<PinnedHostBuffer>(
+                                                    kCausalScoreTile * sizeof(float))
+                                              : std::nullopt),
+      score_topk_ids_host(plan.causal_scoring
+                              ? std::make_optional<PinnedHostBuffer>(
+                                    kCausalScoreTile * kScoreTopkCapacity * sizeof(std::int32_t))
+                              : std::nullopt),
+      score_topk_logprobs_host(plan.causal_scoring
+                                   ? std::make_optional<PinnedHostBuffer>(
+                                         kCausalScoreTile * kScoreTopkCapacity * sizeof(float))
+                                   : std::nullopt),
+      score_topk_log_normalizer_host(plan.causal_scoring ? std::make_optional<PinnedHostBuffer>(
+                                                               kCausalScoreTile * sizeof(float))
+                                                         : std::nullopt),
+      ordinary_host(!plan.causal_scoring && (plan.speculative_backend == SpeculativeBackend::None ||
+                                             plan.persistent.round.spec.ordinary_fallback)
+                        ? std::make_optional<PinnedHostBuffer>(
+                              sizeof(qwen3_5::OrdinaryDecodeIngress) +
+                              sizeof(qwen3_5::OrdinaryDecodeEgress))
+                        : std::nullopt),
+      mtp_host(plan.speculative_backend == SpeculativeBackend::Mtp
+                   ? std::make_optional<PinnedHostBuffer>(sizeof(qwen3_5::MtpDecodeIngress) +
+                                                          sizeof(qwen3_5::MtpDecodeEgress))
+                   : std::nullopt),
+      dflash_host(is_masked_draft_backend(plan.speculative_backend)
+                      ? std::make_optional<PinnedHostBuffer>(sizeof(qwen3_5::DFlashDecodeIngress) +
+                                                             sizeof(qwen3_5::DFlashDecodeEgress) +
+                                                             sizeof(qwen3_5::DFlashPrefillIngress))
+                      : std::nullopt),
+      context_source_ready_(device_in), context_completion_(device_in),
+      context_transfer_timers_{CudaEventTimer(device_in, device_in.transfer_stream),
+                               CudaEventTimer(device_in, device_in.transfer_stream),
+                               CudaEventTimer(device_in, device_in.transfer_stream)},
+      prefill_gpu_timer_(device_in) {
+    if (&parameters != plan.parameters || parameters.model.options() != plan.features) {
+        throw std::invalid_argument("Program parameters do not match the frozen sequence plan");
+    }
+    if (workspace_plan.general_capacity == 0 ||
+        workspace_plan.vision.has_value() != vision_enabled ||
+        causal_scoring != plan.persistent.score_hidden.has_value() ||
+        causal_scoring != (workspace_plan.causal_score != 0) ||
+        (workspace_plan.vision &&
+         workspace_plan.vision->general_capacity_bytes != workspace_plan.general_capacity)) {
+        throw std::invalid_argument("Qwen3.5 workspace plan does not match startup features");
+    }
+    // port (sm_89): Q54's third tier. Off unless a directory is named; when it is, the backend runs
+    // one self-check here so "the tier works" is a printed line rather than an assumption carried
+    // forward until the first request fails in a way nobody traces back to storage.
+    if (const char* tier_dir = std::getenv("NINFER_KV_TIER_DIR"); tier_dir != nullptr && *tier_dir) {
+        kv_tier = std::make_unique<core::DiskKvTier>(std::filesystem::path(tier_dir));
+        std::fprintf(stderr, "[kvt] tier dir=%s\n", tier_dir);
+        std::fflush(stderr);
+        // The function reports its own OK/FAIL line; the bool only serves callers that act on it.
+        (void)tier_selftest();
+    }
+    const DeviceSpan backing = persistent.alloc_bytes(plan.persistent.bytes, 256);
+    decoder      = std::make_unique<qwen3_5::DecoderState>(backing, plan.persistent.decoder);
+    state_images = std::make_unique<StateImageDevicePool>(backing, plan.persistent.state_images);
+    configure_kv_l2_residency(device_in, *decoder);
+    // Qwen4Exp's n-gram stage: one owner for the Program's lifetime, so a sequence's nine-column
+    // history and hash tail are continuous across rounds instead of restarting with each pass.
+    ple = std::make_unique<detail::PleProgramState>(
+        detail::make_ple_stage(parameters, device, prefill_chunk));
+    if (ple->present() && plan.use_cuda_graph) {
+        std::fprintf(stderr,
+                     "[ple] CUDA Graph capture stays off: PLE hashes, reads and uploads on the Host "
+                     "between launches\n");
+        std::fflush(stderr);
+    }
+    if (plan.persistent.replay_records) {
+        replay_records.emplace(backing, *plan.persistent.replay_records);
+        replay_fold.emplace(*replay_records, state_images->linear().all_layers_view());
+    }
+    if (plan.persistent.dflash) {
+        auto* local = state_images->dflash_local();
+        if (!local) { throw std::logic_error("DFlash StateImage has no local state"); }
+        dflash.emplace(backing, *plan.persistent.dflash, *local);
+    }
+    auto host_bytes = plan.context_cache.host_capacity_bytes.value();
+    // Measurement knob for the spill tier: a smaller Host arena is what makes the file tier
+    // actually take traffic, and the tier is off unless NINFER_KV_SPILL_MB is set.
+    if (const char* host_mb = std::getenv("NINFER_KV_HOST_MB"); host_mb != nullptr && *host_mb) {
+        const auto mib = std::strtoull(host_mb, nullptr, 10);
+        if (mib != 0) { host_bytes = static_cast<std::size_t>(mib) << 20; }
+    }
+    std::vector<HostKVPageLayout> layouts{
+        plan_host_kv_page_layout(decoder->text_kv.page_pool().geometry())};
+    text_host_kv_page_stride = layouts.front().page_stride;
+    if (const auto* backend = backend_kv_cache()) {
+        auto layout                 = plan_host_kv_page_layout(backend->page_pool().geometry());
+        backend_host_kv_page_stride = layout.page_stride;
+        if (layout != layouts.front()) { layouts.push_back(std::move(layout)); }
+    }
+    std::size_t minimum_stride    = state_images->host_layout().image_bytes;
+    std::size_t minimum_kv_stride = layouts.front().page_stride;
+    for (const auto& layout : layouts) {
+        minimum_stride    = std::min(minimum_stride, layout.page_stride);
+        minimum_kv_stride = std::min(minimum_kv_stride, layout.page_stride);
+    }
+    const auto checked_count = [](std::uint64_t value) {
+        if (value > std::numeric_limits<std::uint32_t>::max()) {
+            throw std::overflow_error("context resource descriptor capacity exceeds uint32");
+        }
+        return static_cast<std::uint32_t>(value);
+    };
+    // P1a: the Device pool now holds only the physical images the layout allocates
+    // (`state_images->slot_count()`), while the store has to be able to name every logical identity:
+    // each lane that may exist, plus whatever the Host tier can hold. The two numbers are passed
+    // separately on purpose - the layout's slot count is the Device side, this is the logical side -
+    // and a logical identity beyond the Device images lives as a Host replica until the engine pages
+    // it back (StateImageStore::begin_host_to_device).
+    const std::uint64_t physical_state_images =
+        static_cast<std::uint64_t>(state_images->slot_count());
+    const std::uint64_t host_state_image_slots =
+        static_cast<std::uint64_t>(host_bytes / state_images->host_layout().image_bytes);
+    if (static_cast<std::uint64_t>(plan.max_concurrency) >
+        physical_state_images + host_state_image_slots) {
+        throw std::invalid_argument(
+            "StateImages are tiered (" + std::to_string(physical_state_images) +
+            " Device image(s) + " + std::to_string(host_state_image_slots) +
+            " Host image(s)) but " + std::to_string(plan.max_concurrency) +
+            " lanes may exist: raise the Host context budget (--host-context-mib / "
+            "context_cache.host_context_mib) or NINFER_STATE_IMAGE_DEVICE_SLOTS");
+    }
+    const auto logical_states = checked_count(physical_state_images + host_state_image_slots);
+    // One immutable image can serve private replay, an explicit anchor, a public view and an
+    // exact-hit endpoint. Alias descriptors are bounded separately from physical state slots.
+    checkpoints.resize(checked_count(4ULL * logical_states + 2ULL * max_concurrency));
+    const auto address_capacity = checked_count(checkpoints.size() + max_concurrency + 2U);
+    if (host_bytes) {
+        // The arena no longer pins its budget here: extents are created as page groups arrive, so
+        // there is no byte range to report as startup progress. The [host-kv] line below reports
+        // what is actually pinned (nothing yet) and grows with the tier.
+        StartupPhaseScope phase(startup_observer, StartupPhase::HostContextPin);
+        host_context_arena = std::make_unique<HostContextArena>(host_bytes, minimum_stride);
+        host_state_images =
+            std::make_unique<HostStatePool>(*host_context_arena, state_images->host_layout());
+        // appendix FF (M3 3.2c): the policy numbers, aligned with the Host default ("8 GiB of KV bytes
+        // plus eight complete StateImages"). The retention count cannot be derived as
+        // host_bytes / image_bytes - host_bytes already contains those images on top of the 8 GiB - so
+        // it is declared, with the same default. The floor keeps the checkpoint side from starving the
+        // live side; 0 (the default) leaves every existing decision identical.
+        // The retention count extends the StateImage derivation rather than inventing a number: the
+        // context cache's device_state_slots is normalized to the concurrency by planning time, and the
+        // Host default is written for exactly that many StateImages ("8 GiB of KV bytes plus eight
+        // complete StateImages" at the default concurrency of 8). Same source, so it tracks the
+        // concurrency and --device-state-slots instead of drifting from them.
+        host_keep_snapshots_ = plan.context_cache.device_state_slots.value_or(plan.max_concurrency);
+        if (const char* keep = std::getenv("NINFER_KV_HOST_KEEP_SNAPSHOTS");
+            keep != nullptr && *keep != '\0') {
+            const long wanted = std::strtol(keep, nullptr, 10);
+            if (wanted > 0) { host_keep_snapshots_ = static_cast<std::uint32_t>(wanted); }
+        }
+        if (const char* pct = std::getenv("NINFER_KV_HOST_LIVE_FLOOR_PCT");
+            pct != nullptr && *pct != '\0') {
+            const long share = std::strtol(pct, nullptr, 10);
+            if (share > 0 && share < 100) {
+                host_context_arena->set_live_floor_bytes(
+                    host_bytes / 100ULL * static_cast<unsigned long>(share));
+            }
+        }
+        host_kv_arena      = std::make_unique<HostKVArena>(*host_context_arena, layouts);
+        {
+            // The pin count starts at zero and grows with the tier; the budget is the cap, not a
+            // pre-pin. Printed next to [kv-host] for the same reason: a plan that silently pinned
+            // (or failed to pin) what it promised must be visible before the first request.
+            constexpr double kMib = 1024.0 * 1024.0;
+            std::fprintf(stderr, "[host-kv] extents=%zu pinned=%.0f MiB budget=%.0f MiB lazy=on\n",
+                         host_context_arena->extent_count(),
+                         static_cast<double>(host_context_arena->pinned_bytes()) / kMib,
+                         static_cast<double>(host_context_arena->capacity_bytes()) / kMib);
+            std::fflush(stderr);
+        }
+        const auto extents = checked_count(host_bytes / minimum_kv_stride);
+        if (extents) {
+            host_kv_extents = std::make_unique<HostKVExtentStore>(*host_kv_arena, extents);
+            // Optional third tier: with a spill file attached, a Host extent that does not fit
+            // first gives back redundant copies (Device still holds the bytes) and retries.
+            if (const char* spill_mb = std::getenv("NINFER_KV_SPILL_MB");
+                spill_mb != nullptr && *spill_mb != '\0') {
+                const long long mib = std::strtoll(spill_mb, nullptr, 10);
+                if (mib > 0) {
+                    const char* dir = std::getenv("NINFER_KV_SPILL_DIR");
+                    const auto root = (dir != nullptr && *dir != '\0')
+                                          ? std::filesystem::path(dir)
+                                          : std::filesystem::temp_directory_path();
+                    host_kv_extents->attach_spill_file(std::make_unique<KVSpillFile>(
+                        root / "ninfer-kv-spill.bin", static_cast<std::size_t>(mib) << 20,
+                        minimum_kv_stride));
+                    if (std::getenv("NINFER_KV_SPILL_DEBUG") != nullptr) {
+                        std::fprintf(stderr, "[spill] file=%s slots=%u extent=%zu\n",
+                                     (root / "ninfer-kv-spill.bin").string().c_str(),
+                                     host_kv_extents->spill_file()->capacity_extents(),
+                                     host_kv_extents->spill_file()->extent_bytes());
+                        std::fflush(stderr);
+                    }
+                }
+            }
+        }
+        phase.complete();
+        // port (sm_89): the Host tier the residency plan pays for, priced before any page moves into
+        // it. Printed for the same reason the expert tier prints its arena: a 256K plan that silently
+        // fell back to a smaller arena would only show up as a mid-flight "Host tier is full".
+        if (host_kv_payload_bytes != 0 || kv_resident_page_groups != kv_logical_page_groups) {
+            constexpr double kMib = 1024.0 * 1024.0;
+            std::fprintf(stderr,
+                         "[kv-host] arena=%.1f MiB %s occupied=%.1f MiB reserved=%.1f MiB "
+                         "payload=%.1f MiB resident=%u/%u page(s)\n",
+                         static_cast<double>(host_context_arena->capacity_bytes()) / kMib,
+                         host_context_arena->pinned() ? "pinned" : "pageable",
+                         static_cast<double>(host_context_arena->occupied_bytes()) / kMib,
+                         static_cast<double>(host_context_arena->reserved_bytes()) / kMib,
+                         static_cast<double>(host_kv_payload_bytes) / kMib,
+                         kv_resident_page_groups, kv_logical_page_groups);
+            std::fflush(stderr);
+        }
+    }
+    // port (sm_89, V10-79): the page-in leg needs somewhere to put the page. Refuse the
+    // construction rather than the first step when the arena is tiered and no Host KV tier was
+    // priced - the step error would name the same thing, but only after a request had already been
+    // admitted.
+    //
+    // P8: the leg is now on by default, so the refusal above stays only for the run that ASKED for
+    // it explicitly (NINFER_KV_PAGE_IN set, NINFER_KV_NO_PAGE_IN unset). A default run with a
+    // declared arena and no Host budget keeps the pre-V10-79 step path instead - ProgramImpl::
+    // page_in_active() reports false from here on - and says so once, because silently promising a
+    // reader the pool does not have is how a demoted page would be read from a recycled slot.
+    const bool tiered_arena =
+        plan.persistent.decoder.text_kv.pages.spec.page_group_count <
+        plan.persistent.decoder.text_kv.execution_tables.spec.logical_page_capacity;
+    if (host_kv_extents == nullptr && tiered_arena) {
+        const char* leg = std::getenv("NINFER_KV_PAGE_IN");
+        const char* opt_out = std::getenv("NINFER_KV_NO_PAGE_IN");
+        const bool explicit_leg =
+            leg != nullptr && *leg != '\0' && std::strtol(leg, nullptr, 10) != 0 &&
+            !(opt_out != nullptr && *opt_out != '\0' && std::strtol(opt_out, nullptr, 10) != 0);
+        if (explicit_leg) {
+            throw std::invalid_argument(
+                "NINFER_KV_PAGE_IN with a KV arena smaller than the logical capacity needs a Host KV "
+                "tier to copy a page back from: set the Host context budget (serve: "
+                "--host-context-mib / context_cache.host_context_mib), or size the arena for the "
+                "whole context");
+        }
+        std::fprintf(stderr,
+                     "[kv-page-in] off: the arena is tiered (%u of %u page groups) but no Host KV "
+                     "tier was priced, so a page the Device gives back has nowhere to land. A "
+                     "request longer than the arena is refused at admission; set --host-context-mib "
+                     "to make the tiered plan servable.\n",
+                     plan.persistent.decoder.text_kv.pages.spec.page_group_count,
+                     plan.persistent.decoder.text_kv.execution_tables.spec.logical_page_capacity);
+        std::fflush(stderr);
+    }
+    state_store =
+        std::make_unique<StateImageStore>(*state_images, host_state_images.get(), logical_states);
+    // appendix FD (P3c): the descriptor table must hold one entry per LOGICAL page - the number the
+    // execution tables and the block table are sized by - not the (possibly much smaller) Device pool
+    // capacity. Tying it to the pool is what made a capped arena die with
+    // "logical KV batch materialization exceeds descriptor capacity". Without the cap the two numbers
+    // are already equal, so nothing moves by default.
+    // appendix GI: one lane's worth of descriptors is not enough. Up to max_concurrency addresses
+    // are materialized at once and each may hold execution_pages descriptors, so the table has to
+    // cover their sum. Sizing it by a single lane is what made long contexts die at high concurrency
+    // with "logical KV batch materialization exceeds descriptor capacity": measured on this machine,
+    // C=4 x 123K passes (7,700 of 11,863 descriptors) while C=8 x 123K needs 15,400 and fails, and
+    // the eight lanes fail in the same millisecond because they exhaust the table at the same point
+    // in the prefill. The host term is unchanged: it is the Host tier's own room.
+    const auto logical_pages = [&](const DeviceKVPagePool& pool, std::uint32_t execution_pages) {
+        const auto stride = plan_host_kv_page_layout(pool.geometry()).page_stride;
+        const std::uint64_t concurrent = static_cast<std::uint64_t>(execution_pages) *
+                                         static_cast<std::uint64_t>(plan.max_concurrency);
+        return checked_count(
+            std::max<std::uint64_t>(pool.capacity_pages(), concurrent) + host_bytes / stride);
+    };
+    text_kv_pages = std::make_unique<LogicalKVPageStore>(
+        decoder->text_kv.page_pool(),
+        logical_pages(decoder->text_kv.page_pool(),
+                      decoder->text_kv.execution_tables().logical_page_capacity()));
+    text_kv_addresses = std::make_unique<KVAddressSpaceStore>(
+        *text_kv_pages, decoder->text_kv.execution_tables(), address_capacity,
+        decoder->text_kv.execution_tables().logical_page_capacity());
+    if (auto* backend = backend_kv_cache()) {
+        backend_kv_pages = std::make_unique<LogicalKVPageStore>(
+            backend->page_pool(),
+            logical_pages(backend->page_pool(),
+                          backend->execution_tables().logical_page_capacity()));
+        backend_kv_addresses = std::make_unique<KVAddressSpaceStore>(
+            *backend_kv_pages, backend->execution_tables(), address_capacity,
+            backend->execution_tables().logical_page_capacity());
+    }
+
+    io = qwen3_5::RoundState(backing, plan.persistent.round);
+    if (io.mtp.has_value() != (speculative_backend == SpeculativeBackend::Mtp)) {
+        throw std::logic_error("round-state MTP extension does not match the sequence plan");
+    }
+    if (io.mtp_decode.has_value() != (speculative_backend == SpeculativeBackend::Mtp)) {
+        throw std::logic_error("MTP decode frame does not match the sequence plan");
+    }
+    // appendix FS (S-A): the frame's own spec decides, exactly as round_buffers.cpp laid it out - a
+    // masked draft that cannot cover the capacity carries the ordinary round's frame as well.
+    if (io.ordinary.has_value() !=
+        (!causal_scoring &&
+         (speculative_backend == SpeculativeBackend::None ||
+          plan.persistent.round.spec.ordinary_fallback))) {
+        throw std::logic_error("ordinary decode frame does not match the sequence plan");
+    }
+    if (io.dflash_prefill.has_value() != is_masked_draft_backend(speculative_backend)) {
+        throw std::logic_error("DFlash prefill scratch does not match the sequence plan");
+    }
+    if (io.dflash_decode.has_value() != is_masked_draft_backend(speculative_backend)) {
+        throw std::logic_error("DFlash decode frame does not match the sequence plan");
+    }
+    prefill_hidden = plan.persistent.prefill_hidden.bind(backing);
+    if (plan.persistent.score_hidden) {
+        score_hidden = plan.persistent.score_hidden->bind(backing);
+    }
+    if (plan.persistent.score_sample) {
+        score_sample = plan.persistent.score_sample->bind(backing);
+    }
+    if (plan.persistent.token_counts) {
+        token_counts = plan.persistent.token_counts->bind(backing);
+    }
+    if (plan.persistent.sampling_config) {
+        sampling_config = plan.persistent.sampling_config->bind(backing);
+    }
+    if (plan.persistent.grammar_masks) {
+        grammar_masks_device = plan.persistent.grammar_masks->bind(backing);
+        grammar_masks_host.emplace(grammar_masks_device.bytes());
+    }
+    if (is_masked_draft_backend(speculative_backend)) {
+        dflash_draft_handoff.emplace(device, draft_window * max_concurrency);
+    }
+    for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+        lane_epochs[lane]    = 1;
+        sequences[lane].lane = lane;
+    }
+    host_tokens = round_host
+                      ? &static_cast<qwen3_5::PrefillRoundHost*>(round_host->data())->sampled_token
+                      : nullptr;
+    if (ordinary_host) {
+        ordinary_host_ingress = static_cast<qwen3_5::OrdinaryDecodeIngress*>(ordinary_host->data());
+        ordinary_host_egress  = reinterpret_cast<qwen3_5::OrdinaryDecodeEgress*>(
+            static_cast<unsigned char*>(ordinary_host->data()) +
+            sizeof(qwen3_5::OrdinaryDecodeIngress));
+        *ordinary_host_ingress = {};
+        *ordinary_host_egress  = {};
+    }
+    if (mtp_host) {
+        mtp_host_ingress = static_cast<qwen3_5::MtpDecodeIngress*>(mtp_host->data());
+        mtp_host_egress  = reinterpret_cast<qwen3_5::MtpDecodeEgress*>(
+            static_cast<unsigned char*>(mtp_host->data()) + sizeof(qwen3_5::MtpDecodeIngress));
+        *mtp_host_ingress = {};
+        *mtp_host_egress  = {};
+    }
+    if (dflash_host) {
+        dflash_host_ingress = static_cast<qwen3_5::DFlashDecodeIngress*>(dflash_host->data());
+        dflash_host_egress  = reinterpret_cast<qwen3_5::DFlashDecodeEgress*>(
+            static_cast<unsigned char*>(dflash_host->data()) +
+            sizeof(qwen3_5::DFlashDecodeIngress));
+        *dflash_host_ingress        = {};
+        *dflash_host_egress         = {};
+        dflash_prefill_host_ingress = reinterpret_cast<qwen3_5::DFlashPrefillIngress*>(
+            static_cast<unsigned char*>(dflash_host->data()) +
+            sizeof(qwen3_5::DFlashDecodeIngress) + sizeof(qwen3_5::DFlashDecodeEgress));
+        *dflash_prefill_host_ingress = {};
+    }
+    CUDA_CHECK(cudaMemsetAsync(io.rope_delta.data, 0, io.rope_delta.bytes(), device.stream));
+    if (io.mtp) {
+        CUDA_CHECK(
+            cudaMemsetAsync(io.mtp->position.data, 0, io.mtp->position.bytes(), device.stream));
+    }
+    if (!causal_scoring) {
+        CUDA_CHECK(cudaMemsetAsync(token_counts.data, 0, token_counts.bytes(), device.stream));
+        CUDA_CHECK(
+            cudaMemsetAsync(sampling_config.data, 0, sampling_config.bytes(), device.stream));
+    }
+    device.synchronize();
+    if (use_cuda_graph) {
+        // Calibration input: the plan reserved graph_allowance_bytes by topology; this measures
+        // what capturing the configured set actually cost, so the two can be compared instead of
+        // the estimate being trusted silently.
+        const auto before_graphs = device_memory_snapshot(device.device);
+        StartupPhaseScope graph_phase(startup_observer, StartupPhase::CudaGraphPrepare);
+        prepare_graphs();
+        graph_phase.complete();
+        device.synchronize();
+        const auto after_graphs = device_memory_snapshot(device.device);
+        graph_prepare_increment_bytes = device_memory_growth(before_graphs, after_graphs);
+        std::fprintf(stderr, "[graph] capture measured %+.1f MiB (allowance %.1f MiB)\n",
+                     static_cast<double>(graph_prepare_increment_bytes) / 1048576.0,
+                     static_cast<double>(graph_allowance_bytes) / 1048576.0);
+        std::fflush(stderr);
+    }
+    work.reset();
+    work.reset_peak();
+    workspace_logical_peak_bytes = 0;
+}
+
+ProgramImpl::~ProgramImpl() noexcept {
+    if (device.transfer_stream != nullptr) { (void)cudaStreamSynchronize(device.transfer_stream); }
+    if (device.stream != nullptr) { (void)cudaStreamSynchronize(device.stream); }
+}
+
+std::vector<float> ProgramImpl::causal_score(PreparedPromptData&& prompt,
+                                             std::uint32_t first_target) {
+    std::vector<float> output;
+    const std::size_t scored = run_causal_score(
+        std::move(prompt), first_target,
+        [&](const Tensor& logits, std::span<const TokenId> targets, std::int32_t columns) {
+            Tensor target_ids = work.alloc(DType::I32, {columns});
+            Tensor logprobs   = work.alloc(DType::FP32, {columns});
+            core::copy_bytes(target_ids.data, targets.data(), target_ids.bytes(),
+                             core::TransferDirection::HostToDevice, device.stream);
+            ops::target_logprobs(logits, target_ids,
+                                 dimension(parameters.model.resources().public_token_count),
+                                 logprobs, device.stream);
+            core::copy_bytes(score_logprobs_host->data(), logprobs.data, logprobs.bytes(),
+                             core::TransferDirection::DeviceToHost, device.stream);
+            device.synchronize();
+            const auto* host = static_cast<const float*>(score_logprobs_host->data());
+            output.insert(output.end(), host, host + columns);
+        });
+    if (output.size() != scored) {
+        throw std::logic_error("causal score produced the wrong number of logprobs");
+    }
+    return output;
+}
+
+ScoreTopK ProgramImpl::causal_score_topk(PreparedPromptData&& prompt, std::uint32_t first_target,
+                                         std::uint32_t k) {
+    if (k == 0 || k > kScoreTopkCapacity) {
+        throw std::invalid_argument("causal score top-k must be in [1,kScoreTopkCapacity]");
+    }
+    const std::int32_t ranks  = static_cast<std::int32_t>(k);
+    const std::int32_t domain = dimension(parameters.model.resources().public_token_count);
+    if (ranks > domain) {
+        throw std::invalid_argument("causal score top-k exceeds the token domain");
+    }
+    ScoreTopK output;
+    const std::size_t scored = run_causal_score(
+        std::move(prompt), first_target,
+        [&](const Tensor& logits, std::span<const TokenId> /*targets*/, std::int32_t columns) {
+            Tensor ids            = work.alloc(DType::I32, {ranks, columns});
+            Tensor logprobs       = work.alloc(DType::FP32, {ranks, columns});
+            Tensor log_normalizer = work.alloc(DType::FP32, {columns});
+            ops::logits_topk(logits, domain, ranks, ids, logprobs, log_normalizer, device.stream);
+            core::copy_bytes(score_topk_ids_host->data(), ids.data, ids.bytes(),
+                             core::TransferDirection::DeviceToHost, device.stream);
+            core::copy_bytes(score_topk_logprobs_host->data(), logprobs.data, logprobs.bytes(),
+                             core::TransferDirection::DeviceToHost, device.stream);
+            core::copy_bytes(score_topk_log_normalizer_host->data(), log_normalizer.data,
+                             log_normalizer.bytes(), core::TransferDirection::DeviceToHost,
+                             device.stream);
+            device.synchronize();
+            const auto* host_ids = static_cast<const std::int32_t*>(score_topk_ids_host->data());
+            const auto* host_logprobs = static_cast<const float*>(score_topk_logprobs_host->data());
+            const auto* host_normalizer =
+                static_cast<const float*>(score_topk_log_normalizer_host->data());
+            const std::size_t entries = static_cast<std::size_t>(columns) * k;
+            output.ids.reserve(output.ids.size() + entries);
+            for (std::size_t i = 0; i < entries; ++i) {
+                output.ids.push_back(static_cast<std::uint32_t>(host_ids[i]));
+            }
+            output.logprobs.insert(output.logprobs.end(), host_logprobs, host_logprobs + entries);
+            output.log_normalizer.insert(output.log_normalizer.end(), host_normalizer,
+                                         host_normalizer + columns);
+        });
+    if (output.ids.size() != scored * k || output.logprobs.size() != scored * k ||
+        output.log_normalizer.size() != scored) {
+        throw std::logic_error("causal score produced an invalid top-k shape");
+    }
+    return output;
+}
+
+std::size_t ProgramImpl::run_causal_score(PreparedPromptData&& prompt, std::uint32_t first_target,
+                                          const CausalScoreTileSink& flush_tile) {
+    if (!causal_scoring || !score_hidden || !score_logprobs_host ||
+        workspace_plan.causal_score == 0) {
+        throw std::logic_error("Program was not constructed for causal scoring");
+    }
+    if (speculative_backend != SpeculativeBackend::None || vision_enabled || use_cuda_graph ||
+        context_cache.enabled) {
+        throw std::logic_error("causal scoring Program has generation-only startup features");
+    }
+    const std::size_t token_count_size = prompt.token_ids.size();
+    if (token_count_size < 2 || token_count_size > capacity) {
+        throw std::invalid_argument("causal score token count must be in [2,capacity]");
+    }
+    if (first_target == 0 || first_target >= token_count_size) {
+        throw std::invalid_argument("causal score first_target is outside the token window");
+    }
+    if (prompt.has_media()) {
+        throw std::invalid_argument("causal scoring accepts text tokens only");
+    }
+
+    const auto token_count                     = static_cast<std::uint32_t>(token_count_size);
+    const std::uint32_t predictor_count        = token_count - 1U;
+    const std::uint32_t scored_predictor_begin = first_target - 1U;
+    const std::uint32_t required_pages         = kv_pages_for_frontier(predictor_count);
+    if (required_pages == 0) { throw std::logic_error("causal score requires KV pages"); }
+
+    std::optional<StateImageHandle> state;
+    std::optional<KVAddressSpaceHandle> address;
+    // The backend (draft) half of this pass. See the allocation below: the MTP plan's frame carries
+    // MTP IO, and every MTP step requires this view to exist.
+    std::optional<KVAddressSpaceHandle> backend_address;
+    const auto cleanup = [&] {
+        bool released = true;
+        if (address) {
+            const std::int32_t row = text_kv_addresses->bound_row(*address);
+            if (text_kv_addresses->active(*address)) { text_kv_addresses->deactivate(*address); }
+            released = text_kv_addresses->release(*address) && released;
+            // appendix FF (M3 3.2c): give back every Host extent this address's demotion created, or the
+            // Host bytes stay occupied for the life of the process (the page descriptors are kept alive
+            // by their Host replicas until the extent goes).
+            release_live_host_extents(row);
+            address.reset();
+        }
+        if (backend_address && backend_kv_addresses) {
+            const std::int32_t backend_row = backend_kv_addresses->bound_row(*backend_address);
+            if (backend_kv_addresses->active(*backend_address)) {
+                backend_kv_addresses->deactivate(*backend_address);
+            }
+            released = backend_kv_addresses->release(*backend_address) && released;
+            release_live_host_extents(backend_row);
+            backend_address.reset();
+        }
+        if (state) {
+            released = state_store->release(*state) && released;
+            state.reset();
+        }
+        if (!released) { throw std::logic_error("causal score resources could not be released"); }
+    };
+
+    std::size_t emitted = 0;
+    std::vector<TokenId> staged_targets;
+    staged_targets.reserve(kCausalScoreTile);
+    std::uint32_t staged_columns = 0;
+
+    try {
+        state = state_store->reserve_reset(device.stream);
+        if (!state) { throw std::bad_alloc(); }
+        address = text_kv_addresses->create_active(required_pages, 0, device.stream);
+        if (!address) { throw std::bad_alloc(); }
+        if (text_kv_addresses->bound_row(*address) != 0) {
+            throw std::logic_error("causal score did not bind the unique Main KV row");
+        }
+        text_kv_addresses->ensure_mapped_to_tokens(*address, predictor_count, device.stream);
+        if (backend_kv_addresses) {
+            backend_address = backend_kv_addresses->create_active(required_pages, 0, device.stream);
+            if (!backend_address) { throw std::bad_alloc(); }
+            if (backend_kv_addresses->bound_row(*backend_address) != 0) {
+                throw std::logic_error("causal score did not bind the unique backend KV row");
+            }
+            backend_kv_addresses->ensure_mapped_to_tokens(*backend_address, predictor_count,
+                                                          device.stream);
+        }
+
+        const std::int32_t state_slot = state_store->physical_slot(*state);
+        const auto flush              = [&] {
+            if (staged_columns == 0) { return; }
+            if (staged_columns != staged_targets.size() || staged_columns > kCausalScoreTile) {
+                throw std::logic_error("causal score staging has an invalid shape");
+            }
+            work.reset();
+            mark_workspace_usage(workspace_plan.causal_score);
+            const auto columns = static_cast<std::int32_t>(staged_columns);
+            Tensor logits      = work.alloc(
+                DType::BF16, {dimension(parameters.model.config().text.vocab_size), columns});
+            Tensor hidden = score_hidden->slice(1, 0, columns);
+            execution::project(hidden, parameters.text.output_head, logits, work, device.stream);
+            flush_tile(logits, std::span<const TokenId>(staged_targets), columns);
+            emitted += staged_columns;
+            staged_targets.clear();
+            staged_columns = 0;
+            work.reset();
+        };
+
+        std::uint32_t cursor = 0;
+        while (cursor < predictor_count) {
+            const std::uint32_t nominal = std::min(prefill_chunk, predictor_count - cursor);
+            // The frame carries MTP IO whenever the Program runs an MTP plan, and every MTP step
+            // insists on a backend KV view - text.cpp:921 refuses the whole pass without one
+            // ("MTP prefill is not enabled", measured 2026-11-24). This scoring address used to be
+            // text-only, so the empty view walked into those paths and killed the serving worker.
+            // Allocating the backend half here is the allocation-side guarantee: the pass now has
+            // both, exactly like a bound lane.
+            execution::PrefillContext schedule_state{
+                {device, parameters, work, state_images->linear(), nullptr, io, prefill_hidden,
+                 prefill_chunk, proposal_head, ple.get(), draft_conf},
+                decoder->text_kv.execution_view(text_kv_addresses->execution_row(*address)),
+                (backend_address && backend_kv_addresses && backend_kv_cache() != nullptr)
+                    ? backend_kv_cache()->execution_view(
+                          backend_kv_addresses->execution_row(*backend_address))
+                    : qwen3_5::PagedKVCacheView{},
+                decoder->text_kv,
+                (backend_address && backend_kv_addresses) ? backend_kv_cache() : nullptr,
+                nullptr,
+                cursor,
+                nullptr,
+                nullptr,
+                state_slot,
+                state_slot,
+                0,
+                0,
+                nullptr};
+            // The chunk publishes its head-wide sample here when the frame is wider than `hidden`;
+            // the frame itself stays the four-stream residual it is for every other pass.
+            if (score_sample) { schedule_state.head_sample = &*score_sample; }
+            mark_workspace_usage(workspace_plan.text_prefill);
+            const execution::PrefillChunkResult result = execution::prefill_text_chunk(
+                schedule_state, std::span<const TokenId>(prompt.token_ids), nominal, std::nullopt,
+                false);
+            if (result.finalized || result.processed_tokens == 0 ||
+                result.processed_tokens > nominal) {
+                throw std::logic_error("causal score Prefill made invalid progress");
+            }
+            const std::uint32_t chunk_begin = cursor;
+            cursor += result.processed_tokens;
+            text_kv_addresses->commit_frontier(*address, cursor);
+            apply_kv_eviction_window(*text_kv_addresses, decoder->text_kv, *address);
+
+            std::uint32_t selected = std::max(chunk_begin, scored_predictor_begin);
+            while (selected < cursor) {
+                const std::uint32_t available = cursor - selected;
+                const std::uint32_t room      = kCausalScoreTile - staged_columns;
+                const std::uint32_t count     = std::min(available, room);
+                // From the head-wide outlet when the plan has one: a four-stream frame is count*hidden
+                // wide, and reading a `hidden`-wide staging tile out of it copies neighbouring streams
+                // into the projection. The sample is contiguous, so this is a plain block copy.
+                Tensor source =
+                    score_sample
+                        ? score_sample->slice(1, static_cast<std::int32_t>(selected - chunk_begin),
+                                              static_cast<std::int32_t>(count))
+                        : prefill_hidden.slice(1, static_cast<std::int32_t>(selected - chunk_begin),
+                                               static_cast<std::int32_t>(count));
+                Tensor destination = score_hidden->slice(
+                    1, static_cast<std::int32_t>(staged_columns), static_cast<std::int32_t>(count));
+                core::copy_bytes(destination.data, source.data, source.bytes(),
+                                 core::TransferDirection::DeviceToDevice, device.stream);
+                for (std::uint32_t column = 0; column < count; ++column) {
+                    staged_targets.push_back(prompt.token_ids[selected + column + 1U]);
+                }
+                selected += count;
+                staged_columns += count;
+                if (staged_columns == kCausalScoreTile) { flush(); }
+            }
+        }
+        flush();
+        if (emitted != token_count_size - first_target) {
+            throw std::logic_error("causal score produced the wrong number of columns");
+        }
+        cleanup();
+        return emitted;
+    } catch (...) {
+        try {
+            device.synchronize();
+        } catch (...) {}
+        work.reset();
+        try {
+            cleanup();
+        } catch (...) {}
+        throw;
+    }
+}
+
+void ProgramImpl::start_context_transfer_timer(runtime::ContextResourceClass resource) {
+    context_transfer_timers_[context_resource_index(resource)].start();
+}
+
+void ProgramImpl::stop_context_transfer_timer(runtime::ContextResourceClass resource) {
+    context_transfer_timers_[context_resource_index(resource)].record_stop();
+}
+
+runtime::ContextTransferObservation ProgramImpl::context_transfer_observation(
+    runtime::ContextResourceClass resource, runtime::ContextTransferDirection direction,
+    TransferWork work, std::uint32_t page_count, std::uint64_t state_images) const {
+    const double elapsed_ns =
+        static_cast<double>(
+            context_transfer_timers_[context_resource_index(resource)].elapsed_ms()) *
+        1'000'000.0;
+    const std::uint64_t measured_ns =
+        elapsed_ns >= static_cast<double>(std::numeric_limits<std::uint64_t>::max())
+            ? std::numeric_limits<std::uint64_t>::max()
+            : std::max<std::uint64_t>(1, static_cast<std::uint64_t>(elapsed_ns + 0.5));
+    return runtime::ContextTransferObservation{
+        .resource  = resource,
+        .direction = direction,
+        .units =
+            resource == runtime::ContextResourceClass::State ? state_images : work.payload_bytes,
+        .page_count = page_count,
+        .work       = work,
+        .elapsed_ns = measured_ns,
+    };
+}
+
+MemorySummary ProgramImpl::memory_summary() const noexcept {
+    MemorySummary out;
+    out.device          = device.device;
+    out.max_context     = capacity;
+    out.kv_capacity     = kv_capacity;
+    out.kv_cache        = kv_storage;
+    const auto& weights = parameters.model.storage_stats();
+    out.weights = ArenaMemorySummary{weights.device_capacity_bytes, weights.device_capacity_bytes,
+                                     weights.device_capacity_bytes};
+    out.sequence =
+        ArenaMemorySummary{persistent.capacity(), persistent.used(), persistent.peak_used()};
+    std::size_t active_handoff_bytes = 0;
+    for (const RequestControl& request : requests) {
+        if (request.prefill && request.prefill->vision) {
+            active_handoff_bytes =
+                std::max(active_handoff_bytes, request.prefill->vision->active_handoff_bytes());
+        }
+        if (request.replay && request.replay->vision) {
+            active_handoff_bytes =
+                std::max(active_handoff_bytes, request.replay->vision->active_handoff_bytes());
+        }
+    }
+    std::size_t active_workspace_bytes = work.used();
+    if (workspace_plan.vision && active_handoff_bytes != 0) {
+        active_workspace_bytes =
+            std::max(active_workspace_bytes,
+                     workspace_plan.vision->handoff_offset_bytes + active_handoff_bytes);
+    }
+    out.workspace = ArenaMemorySummary{workspace_storage.capacity(), active_workspace_bytes,
+                                       std::max(work.peak_used(), workspace_logical_peak_bytes)};
+    if (workspace_plan.vision) {
+        out.vision_workspace = VisionWorkspaceMemorySummary{
+            .aggregate_prompt_tokens = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(capacity, kMaximumPromptVisionTokens)),
+            .max_item_tokens        = workspace_plan.vision->max_merged_tokens,
+            .general_capacity_bytes = workspace_plan.vision->general_capacity_bytes,
+            .encode_peak_bytes      = workspace_plan.vision->encode_peak_bytes,
+            .handoff_offset_bytes   = workspace_plan.vision->handoff_offset_bytes,
+            .handoff_capacity_bytes = workspace_plan.vision->handoff_capacity_bytes,
+            .handoff_active_bytes   = active_handoff_bytes,
+            .handoff_peak_bytes     = vision_handoff_peak_bytes,
+        };
+    }
+    out.workspace_logical_peak_bytes = workspace_logical_peak_bytes;
+    out.cuda_graph_allowance_bytes   = graph_allowance_bytes;
+    if (use_cuda_graph) {
+        out.cuda_graph = GraphMemorySummary{
+            .rebuild_estimate_bytes      = graph_prepare_increment_bytes > 0
+                                               ? static_cast<std::size_t>(graph_prepare_increment_bytes)
+                                               : 0,
+            .preparation_increment_bytes = graph_prepare_increment_bytes,
+        };
+    }
+    out.kv_payload_bytes             = kv_payload_bytes;
+    // port (sm_89): the residency split, read back from the running Program. The swap counters are
+    // the same ones the tier dump prints, so a test can assert "a fetch happened" without parsing
+    // a log.
+    out.kv_logical_page_groups       = kv_logical_page_groups;
+    out.kv_resident_page_groups      = kv_resident_page_groups;
+    out.kv_host_payload_bytes        = host_kv_payload_bytes;
+    out.kv_fetched_pages             = kv_tier_stats().fetched_pages;
+    out.kv_spilled_pages             = kv_tier_stats().spilled_pages;
+    out.kv_fetched_bytes             = kv_tier_stats().fetched_bytes;
+    out.kv_spilled_bytes             = kv_tier_stats().spilled_bytes;
+    out.host_context_pinned          = host_context_arena != nullptr && host_context_arena->pinned();
+    // 13.4: the LIVE capacity edge, not the construction-time resolution. A runtime shrink moves
+    // the pool's edge (and a grow moves it back), so reporting the resolution here made the
+    // console, the monitor and the controller's own read-back all name an upper bound the pool no
+    // longer has - which is exactly the state a slow dial must never judge a step by.
+    if (text_kv_pages) { out.kv_capacity_page_groups = text_kv_pages->physical_pool().capacity_pages(); }
+    if (host_state_images) { out.host_state_occupied_slots = host_state_images->occupied(); }
+    if (host_kv_arena) { out.host_kv_occupied_bytes = host_kv_arena->occupied_bytes(); }
+    if (host_context_arena) {
+        out.host_context_capacity_bytes = host_context_arena->capacity_bytes();
+        out.host_context_occupied_bytes = host_context_arena->occupied_bytes();
+        out.host_context_reserved_bytes = host_context_arena->reserved_bytes();
+    }
+    return out;
+}
+
+void ProgramImpl::reset_memory_peaks() noexcept {
+    persistent.reset_peak();
+    work.reset_peak();
+    std::size_t active_handoff_bytes = 0;
+    for (const RequestControl& request : requests) {
+        if (request.prefill && request.prefill->vision) {
+            active_handoff_bytes =
+                std::max(active_handoff_bytes, request.prefill->vision->active_handoff_bytes());
+        }
+        if (request.replay && request.replay->vision) {
+            active_handoff_bytes =
+                std::max(active_handoff_bytes, request.replay->vision->active_handoff_bytes());
+        }
+    }
+    vision_handoff_peak_bytes    = active_handoff_bytes;
+    workspace_logical_peak_bytes = work.used();
+    if (workspace_plan.vision && active_handoff_bytes != 0) {
+        workspace_logical_peak_bytes =
+            std::max(workspace_logical_peak_bytes,
+                     workspace_plan.vision->handoff_offset_bytes + active_handoff_bytes);
+    }
+}
+
+
+bool ProgramImpl::tier_selftest() {
+    if (!kv_tier) { return false; }
+    // A synthetic pair, so the check exercises the adapter and the backend without a model, a
+    // device or a request. It answers exactly one question: can this directory hold a checkpoint
+    // and give it back unchanged. A backend that fails here would fail every real store too, and
+    // the failure would otherwise be attributed to the checkpoint path.
+    CheckpointExport kv;
+    kv.frontier   = 1;
+    kv.page_count = 1;
+    kv.page_bytes = 64;
+    kv.kv_bytes.assign(64, std::byte{0x5a});
+    CheckpointStateExport state;
+    state.image_bytes  = 32;
+    // L6-b: the state header carries this, and a zero length is refused on the way back, so the
+    // synthetic pair has to state the length it claims (the one page above covers it).
+    state.valid_tokens = 1;
+    state.layers       = 1;
+    state.hidden       = 8;
+    state.bytes.assign(32, std::byte{0x3c});
+    const core::KvBlockKey key{0x5e1f7e5712345678ULL, 1};
+    const bool ok = tier_round_trip_ok(*kv_tier, key, kv, state);
+    std::fprintf(stderr, "[kvt] tier selftest %s\n", ok ? "OK" : "FAIL");
+    std::fflush(stderr);
+    return ok;
+}
+
+std::optional<TierSource> ProgramImpl::tier_open(const RequestBasePlan& base, std::string* error) {
+    if (kv_tier == nullptr || !base.impl_) { return std::nullopt; }
+    const auto& plan = *base.impl_;
+    // Prefix reuse disabled means the operator asked for cold prefill. A disk hit must not override
+    // that: the flag exists to make exactly this kind of reuse switchable off.
+    if (!plan.allow_prefix_reuse || !plan.prompt || plan.prompt->token_ids.empty()) {
+        return std::nullopt;
+    }
+    // The payload is one main KV run and its state image. A request that also runs a draft/backend
+    // cache (MTP, DFlash) would restore the half that validates and then claim coverage for the half
+    // that does not exist -- the payload carries no backend KV and the export never produced one, so
+    // this is refused rather than half-applied.
+    if (speculative_backend != SpeculativeBackend::None) {
+        if (error != nullptr) { *error = "the third tier holds no draft/backend KV"; }
+        return std::nullopt;
+    }
+    const auto& prompt_ids = plan.prompt->token_ids;
+    // The state half of the fingerprint is needed by both the index prefilter and the import; the
+    // KV page size by the payload check below. One read of the live layout serves all three.
+    ninfer::core::fingerprint::CheckpointFingerprint want;
+    host_state_fingerprint(want);
+    // Loads, validates and imports one block. `expected_frontier` is the frontier the caller has
+    // digest evidence for (the prefix path); zero means the caller named the block by its own
+    // whole-prompt key, so the payload frontier needs no cross-check against an index entry.
+    const auto open_block = [&](const core::KvBlockKey& key, std::uint32_t expected_frontier)
+                               -> std::optional<TierSource> {
+        CheckpointExport kv;
+        CheckpointStateExport state;
+        if (!tier_load_export(*kv_tier, key, kv, state)) { return std::nullopt; }
+        if (expected_frontier != 0 && kv.frontier != expected_frontier) {
+            // The index entry and the block it names disagree: the note is stale (the block was
+            // rewritten by a later capture of the same prompt). The digest evidence names a
+            // frontier the payload does not cover, so this probe is skipped rather than trusted;
+            // with no expected_frontier there is nothing to disagree with.
+            std::fprintf(stderr,
+                          "[kvt] prefix stale: note frontier=%u, block %016llx/%u holds %u\n",
+                          expected_frontier, static_cast<unsigned long long>(key.hash), key.tokens,
+                          kv.frontier);
+            std::fflush(stderr);
+            return std::nullopt;
+        }
+        // The run has to cover text this prompt actually has. A payload from a longer prompt would
+        // make the request resume from tokens it never had.
+        if (kv.frontier == 0 || kv.frontier > prompt_ids.size()) {
+            if (error != nullptr) {
+                *error = "payload covers " + std::to_string(kv.frontier) + " of " +
+                         std::to_string(prompt_ids.size()) + " token(s)";
+            }
+            return std::nullopt;
+        }
+        // A payload that covers the whole prompt would put the request on the zero-suffix path,
+        // which samples its first token from the checkpoint's tail hidden. The tier payload has
+        // no tail hidden (the state image is the recurrent state, not the last activation), so
+        // such an import would bind and then die at "zero-suffix reuse has no target tail
+        // hidden". Refusing here turns that failure into an ordinary cold prefill, which by
+        // construction reproduces the cold run.
+        if (kv.frontier == prompt_ids.size()) {
+            if (error != nullptr) {
+                *error = "payload covers the whole prompt; a tier image carries no tail hidden";
+            }
+            return std::nullopt;
+        }
+        // And its pages have to be this process's pages. A directory left behind by another layout
+        // would be copied in at the wrong stride; the import's size check only fires when the
+        // extent is too small, and a narrower page would slip through.
+        if (want.kv_page_bytes != 0 && kv.page_bytes != want.kv_page_bytes) {
+            if (error != nullptr) {
+                *error = "payload page is " + std::to_string(kv.page_bytes) + " B, this layout uses " +
+                         std::to_string(want.kv_page_bytes) + " B";
+            }
+            return std::nullopt;
+        }
+        // Refuse only when the import cannot be paid for at all. A reserve on top of that was
+        // tried and is the wrong lever here: at this engine's 32-page pool it rejected a 10-page
+        // import with 10 free, which is the exact case this tier exists for. Pressure after the
+        // import (the request needing its next page) is handled where it already was, by the
+        // engine's reclaim before a unit, and a reclaim that cannot proceed shows up as a binding
+        // shortage instead of a silent cold run.
+        if (const auto headroom = checkpoint_pool_headroom();
+            headroom.capacity_pages != 0 && headroom.available_pages < kv.page_count) {
+            if (error != nullptr) {
+                *error = "needs " + std::to_string(kv.page_count) + " page(s); " +
+                         std::to_string(headroom.available_pages) + " of " +
+                         std::to_string(headroom.capacity_pages) + " free";
+            }
+            return std::nullopt;
+        }
+        // The tier stores the state image as one blob; the import splits it and checks the
+        // fingerprint against the layout this process has. A bare image is exactly what it
+        // expects here.
+        std::vector<std::string> shards{
+            std::string(reinterpret_cast<const char*>(state.bytes.data()), state.bytes.size())};
+        std::string why;
+        auto source = import_checkpoint_source_current_layout(kv, shards, &why, /*pin_pages=*/false);
+        if (!source) {
+            if (error != nullptr) { *error = std::move(why); }
+            return std::nullopt;
+        }
+        std::fprintf(stderr, "[kvt] reopened key=%016llx/%u frontier=%u pages=%u bytes=%zu\n",
+                     static_cast<unsigned long long>(key.hash), key.tokens, kv.frontier,
+                     kv.page_count, kv.kv_bytes.size());
+        std::fflush(stderr);
+        return source;
+    };
+    const auto key = core::KvBlockKey{core::kv_hash_tokens(prompt_ids),
+                                      static_cast<std::uint32_t>(prompt_ids.size())};
+    // Printed before the lookup, not after: a key that does not match the one a store named is a
+    // different problem from a directory that has nothing, and only this line tells them apart.
+    std::fprintf(stderr, "[kvt] lookup key=%016llx/%u\n",
+                 static_cast<unsigned long long>(key.hash), key.tokens);
+    std::fflush(stderr);
+    // port (sm_89): Q54's prefix index, read side. The whole-prompt key stays the FIRST attempt:
+    // a hit on it is byte-identical to the pre-index behaviour. Only a miss walks the notes, and
+    // the walk is longest frontier first, so a longer request consumes the deepest cached point
+    // it actually shares. The digests were computed once at plan time (one per frontier), so a
+    // probe is a lookup, not a rehash; the number of probes is bounded by the stored notes.
+    if (auto source = open_block(key, 0)) { return source; }
+    if (error != nullptr && !error->empty()) { return std::nullopt; }
+    struct PrefixCandidate {
+        std::uint32_t frontier;
+        std::uint32_t block_tokens;
+        std::uint64_t block_hash;
+        std::uint64_t digest_a;
+        std::uint64_t digest_b;
+    };
+    // Probes stay proportional to the index, and the index to the distinct stored prompts: a
+    // tier fed by a shared corpus accumulates entries, and the cap keeps one directory from
+    // turning every cold request into a directory scan. Longest first, so the cap only ever
+    // trims shorter (less valuable) candidates.
+    constexpr std::size_t kMaximumTierPrefixProbes = 64;
+    std::vector<PrefixCandidate> candidates;
+    for (const auto& note : kv_tier->prefix_notes()) {
+        ninfer::core::fingerprint::CheckpointFingerprint have;
+        const std::string bytes(reinterpret_cast<const char*>(note.fingerprint.data()),
+                                note.fingerprint.size());
+        if (!ninfer::core::fingerprint::decode(bytes, have)) { continue; }
+        std::string difference;
+        if (!ninfer::core::fingerprint::matches_state(have, want, difference) ||
+            have.kv_page_bytes != want.kv_page_bytes) {
+            continue;
+        }
+        // The identity tag is what checkpoint_matches compares in-process; the tier entry gets
+        // the same gate so a note from another engine configuration never costs a payload read.
+        if (note.identity_tag != plan.prefix_identity_tag) { continue; }
+        if (note.frontier == 0 || note.frontier > prompt_ids.size()) { continue; }
+        const PrefixCandidate candidate{note.frontier, note.block_tokens, note.block_hash,
+                                        note.digest_a, note.digest_b};
+        if (std::none_of(candidates.begin(), candidates.end(), [&](const auto& existing) {
+                return existing.frontier == candidate.frontier &&
+                       existing.block_hash == candidate.block_hash &&
+                       existing.block_tokens == candidate.block_tokens &&
+                       existing.digest_a == candidate.digest_a &&
+                       existing.digest_b == candidate.digest_b;
+            })) {
+            candidates.push_back(candidate);
+        }
+    }
+    std::sort(candidates.begin(), candidates.end(),
+              [](const PrefixCandidate& left, const PrefixCandidate& right) {
+                  return left.frontier > right.frontier;
+              });
+    if (candidates.size() > kMaximumTierPrefixProbes) { candidates.resize(kMaximumTierPrefixProbes); }
+    std::size_t probed = 0;
+    for (const auto& candidate : candidates) {
+        if (candidate.frontier > plan.prefix_digests.size()) { continue; }
+        const auto digest = plan.prefix_digests.at(candidate.frontier);
+        if (digest[0] != candidate.digest_a || digest[1] != candidate.digest_b) { continue; }
+        ++probed;
+        std::fprintf(stderr, "[kvt] prefix probe frontier=%u block=%016llx/%u\n",
+                     candidate.frontier, static_cast<unsigned long long>(candidate.block_hash),
+                     candidate.block_tokens);
+        std::fflush(stderr);
+        // Digest evidence at this frontier exists, so the import below either lands (and the
+        // request prefills only the suffix) or the tier's refusal is a refusal - not a miss.
+        if (auto source = open_block({candidate.block_hash, candidate.block_tokens},
+                                     candidate.frontier)) {
+            std::fprintf(stderr,
+                          "[kvt] prefix hit frontier=%u of %zu token(s), probe %zu of %zu "
+                          "candidate(s), %zu prefill token(s) saved\n",
+                          candidate.frontier, prompt_ids.size(), probed, candidates.size(),
+                          prompt_ids.size() - candidate.frontier);
+            std::fflush(stderr);
+            return source;
+        }
+        if (error != nullptr && !error->empty()) { return std::nullopt; }
+    }
+    std::fprintf(stderr, "[kvt] miss key=%016llx/%u (%zu candidate(s), %zu probed)\n",
+                 static_cast<unsigned long long>(key.hash), key.tokens, candidates.size(), probed);
+    std::fflush(stderr);
+    return std::nullopt;
+}
+
+} // namespace ninfer::models::qwen3_5::detail

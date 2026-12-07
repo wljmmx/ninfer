@@ -3,7 +3,7 @@
 Why this exists: when a Qwen4Exp distribution ships only as GGUF, the converter's normal input
 (Safetensors + config.json) is unavailable. This module presents a GGUF as the same duck-typed
 source the Qwen4Exp builder already consumes (`config`, `root`, `weight_map`, `describe`,
-`read_flat`), so `tools/convert/qwen4_exp.py` maps and quantizes exactly as it does for a
+`read_flat`), so `tools/convert/qwen3_8_flash.py` maps and quantizes exactly as it does for a
 Safetensors checkpoint.
 
 Three things make that non-trivial, and each is answered here rather than in the recipe:
@@ -67,7 +67,7 @@ from .gguf_views import (  # noqa: E402  (after the architecture constant, with 
 
 
 def _ple_layers(cfg: dict) -> list[int]:
-    """0-based PLE layer ids. The config carries HF's 1-based ids (qwen4_exp.text_config
+    """0-based PLE layer ids. The config carries HF's 1-based ids (qwen3_8_flash.text_config
     subtracts one); the mapping loop indexes layers from zero."""
     return [int(i) - 1 for i in (cfg.get("ple_layer_ids") or [])]
 
@@ -279,7 +279,7 @@ class GGUFSource:
                           self._direct(prefix + inject + ".weight"))
 
     def _moe(self, prefix: str, target: str, cfg: dict, hidden: int) -> None:
-        """The routed/shared FFN of one block, in the HF spelling `qwen4_exp.Builder.moe` reads."""
+        """The routed/shared FFN of one block, in the HF spelling `qwen3_8_flash.Builder.moe` reads."""
         experts = cfg["num_experts"]
         inter = cfg["moe_intermediate_size"]
         for gguf_name, suffix in (
@@ -604,7 +604,7 @@ def _need(file: GGUFFile, key: str, value):
 
 
 def build_config(file: GGUFFile, sidecar: Path | None) -> dict:
-    """Reconstruct the config.json shape qwen4_exp.text_config validates.
+    """Reconstruct the config.json shape qwen3_8_flash.text_config validates.
 
     A GGUF carries the qwen4exp hyperparameters llama.cpp writes from the HF config, so the
     geometry is recoverable. What it does not carry (the rope_parameters subtree, the raw
