@@ -1388,6 +1388,26 @@ private:
     // it once decode traffic has been seen, without a request hook the model does not have.
     std::uint32_t freeze_refresh_ = 0;
     bool thaw_on_request_ = false;
+    // P4.1b: startup-fixed pool placement (NINFER_STATIC_PLACEMENT=1). Each run's set is chosen once
+    // from the profile ranking and, unlike freeze_mode_, stays EXACT: a routed expert outside the
+    // fixed core is admitted by swapping out the coldest member the step does not route, so the CPU
+    // half's differently-rounded merge form is never engaged. The placement table is therefore
+    // published once at startup and republished only for the runs an admission changed.
+    bool static_placement_ = false;
+    std::array<std::vector<std::uint32_t>, 3> static_set_;
+    std::uint64_t static_builds_ = 0;
+    std::uint64_t static_admits_ = 0;
+    std::uint64_t static_changed_ = 0;
+    // P4.1b counters, same on both arms so the A/B report reads one number from one place: a decode
+    // step is an ensure() with tokens <= kSplitSetUpdateTokens (the warm-up chunk of prefill is the
+    // only other shape). `decode_entries_` is the expert-level placement churn the acceptance metric
+    // counts (the plan's baseline number is 607 entries/token); `decode_pubs_` is the 2 KiB table
+    // publications (plan: 123/token); `decode_expands_` is how many layers' batches actually launched
+    // a moe_expand_expert_placements (_batch) kernel.
+    bool decode_step_ = false;
+    std::uint64_t decode_pubs_ = 0;
+    std::uint64_t decode_entries_ = 0;
+    std::uint64_t decode_expands_ = 0;
     std::uint32_t freeze_members_ = 0;
     std::uint32_t freeze_present_ = 0;
     // Device set ∪ S covers the bank, and the placement that belongs to it has been published. Only

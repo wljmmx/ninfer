@@ -196,3 +196,24 @@ Strata 能到 100 t/s 靠的是**启动期固定的三条不变量**（专家地
 
 ### 5.4 与旧结论的关系
 §1/§2.5 的 host 明细、§2点七 的“churn 在池、不在 host tier”定位仍成立；§四“不能整步 capture”结论**保留但仅约束整步图**；P4.3/P4.4/P4.5 旧名目由 P4.3'/P4.4' 与回落取代。
+### 5.5 P4.1b 实测结果（2026-12-07，`NINFER_STATIC_PLACEMENT=1`，默认关）
+
+实现：`ExpertStream::ensure_split` 在首个 decode 步为每个 run 固定 `capacity[index]` 个 profile 排序专家（跳过 `split_cpu_only_`）；步内不在核心的路由以“换出该步未路由的最冷尾部成员”方式 admit，保证所有路由都走设备形态（CPU-half 归约的位差见 `f88fcf054`）；prefill 走原路径。计数器按层输出到 `[static-placement]` 行。
+
+| 指标 | 基线 | 静态落座 | 变化 |
+|---|---|---|---|
+| decode tok/s（n=9 对，96 tok，中位） | 35.90 | 37.50 | +4.5%（各对 +4.7/+3.8/+4.7/−1.1/−0.3/+3.6/+9.6/+5.0/+4.2%） |
+| `host_submit` / 步 | 27.9 ms | 26.0 ms | −6.8%（稳态 25.9→24.3） |
+| `gpu_span` / 步 | 28.5 ms | 26.8 ms | −6.0%（26.4→24.8） |
+| 放置表发布 / token（仪器） | 39.23 | 11.60 | −70% |
+| nsys 2 KiB H2D / token | 103.74 | 25.79 | −75% |
+| nsys expand 内核 / token | 23.05 | 8.18 | −64% |
+| changed placement entries / 96 tok | — | 996（含 1,926 次 admit 的换出地板） | — |
+| 96-id sha256 | `89C4…5FDE` | 同 | 逐位一致 |
+| prefill tok/s（中位） | 36.15 | 35.50 | −1.8%（prefill 路径未改，对间噪声） |
+
+注：本机基线 `host_submit` 本就 ≈26–28 ms，§5.1 引用的 44–56 ms 是另一配置的同轮口径，所以 ≤30 ms 目标在基线上已满足，静态落座只再降约 2 ms。
+
+**结构性矛盾**：`30/48` 层 decode 只发布 3 次后不再发布（publish-once 成立），但 **18/48 层的第三 run 只有 103 座**（routed union 可达 245），固定集覆盖不了 union，只能以 admit 换出，故 607→≤3、123→≤3 两条验收不可达。这是 pool 分区产能问题，不是本模式问题。出路：(a) 更大/均衡 pool 预算使所有 run ≥ routed-union（≈245 座，~1.7×），或 (b) **P4.2 host 腿发布**，让未命中不再重发 GPU 表。取 (b)：静态集让 `tier_usable` 切换干净，与 hy4 “地址固定、只翻 16 B 表”同构。
+
+决定：保持 opt-in（默认关）；默认臂 gate3 **GATE OK**（qwen4exp 23.3/ids exact、moe35b 221.4、dense27b 49.6、PPL 58.1452）；P4.2 完成后评估默认开启与 35B/dense 覆盖。

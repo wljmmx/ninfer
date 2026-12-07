@@ -431,6 +431,13 @@ void ExpertStream::init_stream_state() {
         const char* value = std::getenv("NINFER_FREEZE_THAW_REQUEST");
         return value != nullptr && value[0] != '\0' && value[0] != '0';
     }();
+    // P4.1b: the startup-fixed pool placement. A separate switch, not a value of the freeze knobs:
+    // the freeze machinery holds a set and lets the misses fall through to the CPU half, which is
+    // bit-different (f88fcf054), while this mode must admit every route to stay on the device form.
+    static_placement_ = [] {
+        const char* value = std::getenv("NINFER_STATIC_PLACEMENT");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
 }
 
 // V10-14: the cold-start prior, in the model's own form (a permutation of every logical expert id,
@@ -517,6 +524,27 @@ ExpertStream::~ExpertStream() {
     // P1: the prediction ring is this object's own Device memory too, and it is read by a kernel, so it
     // goes with the stream rather than with any host container.
     release_pred_ring();
+    // P4.1b: one line per stream, so the A/B post-processor can add the static-placement counters up
+    // over the 48 layers (144 runs) from the run log instead of a new process-wide registry. The
+    // trace switch prints it on the plain arm too, which is how the baseline's publish count for the
+    // same token count is read from the same counter.
+    const bool static_trace =
+        static_placement_ || std::getenv("NINFER_PLACEMENT_TRACE") != nullptr;
+    if (static_trace) {
+        std::fprintf(stderr,
+                     "[static-placement] bank=%u seats=%zu/%zu/%zu builds=%llu admits=%llu "
+                     "changed=%llu publishes=%llu decode_pubs=%llu decode_entries=%llu "
+                     "decode_expands=%llu\n",
+                     bank_, static_set_[0].size(), static_set_[1].size(), static_set_[2].size(),
+                     static_cast<unsigned long long>(static_builds_),
+                     static_cast<unsigned long long>(static_admits_),
+                     static_cast<unsigned long long>(static_changed_),
+                     static_cast<unsigned long long>(publish_calls_),
+                     static_cast<unsigned long long>(decode_pubs_),
+                     static_cast<unsigned long long>(decode_entries_),
+                     static_cast<unsigned long long>(decode_expands_));
+        std::fflush(stderr);
+    }
 }
 
 void ExpertStream::attach_host(std::shared_ptr<HostExpertResidency> host) noexcept {
@@ -3669,6 +3697,15 @@ void ExpertStream::publish_split_run(std::size_t index, cudaStream_t stream, boo
             std::fopen((std::string(slot_trace_env) + ".slots").c_str(), "wb");
         slot_trace_opened = true;
     }
+    // P4.1b diagnostic: a per-call header so the position-change log can be split into prefill and
+    // decode without new artifacts - the acceptance metric counts decode steps only.
+    if (trace_bank && slot_trace_file != nullptr) {
+        static std::uint64_t slot_trace_calls = 0;
+        std::fprintf(slot_trace_file, "# call %llu decode=%d\n",
+                     static_cast<unsigned long long>(++slot_trace_calls), decode_step_ ? 1 : 0);
+        std::fflush(slot_trace_file);
+    }
+    std::uint64_t changed_entries = 0; // P4.1b: expert-level churn, for the A/B report
     for (std::uint32_t expert = 0; expert < count_; ++expert) {
         // The pool wins a tie: an expert resident in both is addressed in video memory.
         //
@@ -3687,7 +3724,10 @@ void ExpertStream::publish_split_run(std::size_t index, cudaStream_t stream, boo
                 placement = ops::kExpertPlacementHost | run.host_slots[expert];
             }
         }
-        if (placement != run.placement_published[expert]) { changed = true; }
+        if (placement != run.placement_published[expert]) {
+            changed = true;
+            ++changed_entries;
+        }
         run.placement[expert] = placement;
         // Diagnostic: NINFER_SLOT_TRACE=<bank> records every placement change of one bank, so two
         // artifacts that upload identical images can be compared on what the kernel is told.
@@ -3849,6 +3889,10 @@ void ExpertStream::publish_split_run(std::size_t index, cudaStream_t stream, boo
         run.placement_published = run.placement;
         run.placement_published_once = true;
         publish_calls_ += 1;
+        if (decode_step_) {
+            ++decode_pubs_;
+            decode_entries_ += changed_entries;
+        }
         publish_bytes_ += static_cast<std::uint64_t>(count_) * sizeof(std::uint32_t);
         // The batched path's launch error is checked by the flush that issues it.
         if (!expand_group) {
@@ -3882,6 +3926,7 @@ void ExpertStream::flush_pending_expands(cudaStream_t stream) {
         runs[static_cast<std::size_t>(run_count++)] = pending.run;
     }
     if (run_count == 0) { return; }
+    if (decode_step_) { ++decode_expands_; }
     ops::moe_expand_expert_placements_batch(runs.data(), run_count, static_cast<int>(count_),
                                             stream);
     if (const auto latched = cudaGetLastError(); latched != cudaSuccess) {
@@ -3950,6 +3995,9 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     if (top_k <= 0 || tokens <= 0) {
         throw std::invalid_argument("expert stream needs a positive route grid");
     }
+    // P4.1b: the A/B counters split prefill from decode without touching either path's behavior. The
+    // warm-up prefill chunk is the only ensure() with tokens above the update threshold.
+    decode_step_ = tokens <= kSplitSetUpdateTokens;
     // ledger 134: observation only, in the body the gate/up/down artifact actually runs. Insertions
     // only - no order, no brace, no return value is touched. NINFER_ENSURE_SPLIT=1.
     struct SplProbe {
@@ -4812,6 +4860,92 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     for (std::size_t index = 0; index < split_.size(); ++index) {
         auto& set = wanted[index];
         set.reserve(capacity[index]);
+        // P4.1b: startup-fixed pool placement. A fixed set only pays if it stays exact, because the
+        // placement table is published once and nothing may move it afterwards; handing a route to
+        // the CPU half would change the merge form's rounding (f88fcf054) and is what makes the
+        // plain freeze arm unusable here. So each run keeps the same profile-ranked core for the
+        // whole run and ADMITS a route outside it by swapping out the coldest member this step does
+        // not route. Only the runs an admission touched change their table, which is exactly what
+        // the 2 KiB publish in publish_split_run() sees.
+        //
+        // Decode only: a prefill chunk routes ~8x the ids per token and would churn the fixed core
+        // every chunk, so token counts above kSplitSetUpdateTokens keep today's path untouched.
+        if (static_placement_ && !frozen_ && !static_host_seats_ && ring_slots[index] == 0 &&
+            !devroute_pred && tokens <= kSplitSetUpdateTokens) {
+            auto& fixed = static_set_[index];
+            if (fixed.empty()) {
+                if (ranked.empty()) {
+                    ranked.resize(count_);
+                    std::iota(ranked.begin(), ranked.end(), 0U);
+                    std::stable_sort(ranked.begin(), ranked.end(),
+                                     [&](std::uint32_t a, std::uint32_t b) {
+                                         return precedes(a, b, hot_score_, cold_rank_);
+                                     });
+                }
+                fixed.reserve(capacity[index]);
+                for (const auto expert : ranked) {
+                    if (fixed.size() >= capacity[index]) { break; }
+                    if (!split_cpu_only_[index].empty() &&
+                        split_cpu_only_[index][static_cast<std::size_t>(expert)] != 0) {
+                        continue; // P3: the CPU half's expert holds no seat
+                    }
+                    fixed.push_back(expert);
+                }
+                ++static_builds_;
+            }
+            set = fixed;
+            std::fill(chosen.begin(), chosen.end(), false);
+            for (const auto expert : set) { chosen[expert] = true; }
+            bool changed         = false;
+            std::uint32_t admits = 0;
+            for (std::size_t i = 0; i < values; ++i) {
+                const auto expert = static_cast<std::uint32_t>(route_ids[i]);
+                if (chosen[expert]) { continue; }
+                if (!split_cpu_only_[index].empty() && split_cpu_only_[index][expert] != 0) {
+                    chosen[expert] = true; // P3: leaves no seat, but is not an admission either
+                    continue;
+                }
+                chosen[expert] = true;
+                if (set.size() < capacity[index]) {
+                    set.push_back(expert);
+                } else {
+                    // The stored set is profile-ranked, coldest last, so the tail is the right end
+                    // to take from - unless the step itself routes a tail member.
+                    std::size_t victim = set.size();
+                    for (std::size_t k = set.size(); k-- > 0;) {
+                        const auto candidate = set[k];
+                        bool routed          = false;
+                        for (std::size_t j = 0; j < values; ++j) {
+                            if (static_cast<std::uint32_t>(route_ids[j]) == candidate) {
+                                routed = true;
+                                break;
+                            }
+                        }
+                        if (!routed) {
+                            victim = k;
+                            break;
+                        }
+                    }
+                    if (victim == set.size()) { continue; } // every member is routed this step
+                    chosen[set[victim]] = false;
+                    set[victim]         = expert;
+                }
+                ++admits;
+                changed = true;
+            }
+            if (changed) {
+                fixed = set;
+                static_admits_ += admits;
+                ++static_changed_;
+            }
+            split_prev_[index] = set;
+            if (index == 0) {
+                for (std::size_t i = 0; i < values; ++i) {
+                    if (chosen[static_cast<std::size_t>(route_ids[i])]) { ++inside_gate; }
+                }
+            }
+            continue;
+        }
         if (frozen_ && !split_frozen_[index].empty()) {
             set = split_frozen_[index];
             continue;
