@@ -1761,17 +1761,19 @@ allocate_pinned_prefix_host_arena(std::uint64_t want_bytes, std::uint64_t pin_by
         std::fflush(stderr);
         return allocate_host_arena(want_bytes, /*exact=*/true);
     }
-    const auto commit_and_register = [&](std::uint64_t offset, std::uint64_t bytes) {
+    const auto commit_and_register = [&](std::uint64_t offset, std::uint64_t bytes, bool mapped) {
         if (VirtualAlloc(static_cast<std::byte*>(reserved) + offset, static_cast<SIZE_T>(bytes),
                          MEM_COMMIT, PAGE_READWRITE) == nullptr) {
             return false;
         }
         // Portable: the pages stay locked for every context in the process, which is what makes the
-        // uploader's copy engine able to read them. NOT Mapped: a partial mapping has no single Device
-        // base, and publishing one is the failure this allocator exists to remove.
-        const cudaError_t status = cudaHostRegister(static_cast<std::byte*>(reserved) + offset,
-                                                    static_cast<std::size_t>(bytes),
-                                                    cudaHostRegisterPortable);
+        // uploader's copy engine able to read them. Mapped only when the caller asked for a Device
+        // alias of the WHOLE block (P4.6a's activation knob): a partial mapping has no single Device
+        // base, and publishing one is the failure this allocator exists to remove. A slice of the
+        // ladder is therefore never mapped.
+        const cudaError_t status = cudaHostRegister(
+            static_cast<std::byte*>(reserved) + offset, static_cast<std::size_t>(bytes),
+            cudaHostRegisterPortable | (mapped ? cudaHostRegisterMapped : 0));
         if (status != cudaSuccess) {
             (void)cudaGetLastError();
             return false;
@@ -1783,8 +1785,40 @@ allocate_pinned_prefix_host_arena(std::uint64_t want_bytes, std::uint64_t pin_by
     std::uint64_t used_slice = 0;
     int           slices = 0;
     bool          whole  = false;
-    if (pin != 0) {
-        if (commit_and_register(0, pin)) {
+    // P4.6a activation knob: NINFER_TIER_ALIAS=1 registers the whole pinned prefix as Portal+Mapped
+    // and publishes its Device base, so `HostExpertResidency` can arm the two-leg expert view
+    // (`placement_mode`) instead of keeping a CPU half that reads the routes back. `=decode` is the
+    // S3 Slice B form: the alias is registered and published the same way, but the split path is held
+    // off it until the first decode step (arm_host_placement), so prefill keeps its batched upload
+    // turn and only decode goes Device-direct. Default off, so the measured unmapped behaviour is
+    // unchanged.
+    const char* tier_alias_env = std::getenv("NINFER_TIER_ALIAS");
+    const bool alias_asked = tier_alias_env != nullptr && std::strcmp(tier_alias_env, "0") != 0;
+    if (pin != 0 && alias_asked) {
+        if (commit_and_register(0, pin, /*mapped=*/true)) {
+            pinned = pin;
+            whole  = true;
+            void* alias = nullptr;
+            if (cudaHostGetDevicePointer(&alias, reserved, 0) == cudaSuccess && alias != nullptr) {
+                block.device = alias;
+                std::fprintf(stderr, "[host] tier alias: published dev=%p over %llu MiB\n", alias,
+                             static_cast<unsigned long long>(pin >> 20));
+                std::fflush(stderr);
+            } else {
+                (void)cudaGetLastError();
+                std::fprintf(stderr, "[host] tier alias: cudaHostGetDevicePointer refused, the block "
+                                     "stays mapped but unpublished\n");
+                std::fflush(stderr);
+            }
+        } else {
+            std::fprintf(stderr, "[host] tier alias: mapped register of %llu MiB refused; falling "
+                                 "back to the unmapped prefix\n",
+                         static_cast<unsigned long long>(pin >> 20));
+            std::fflush(stderr);
+        }
+    }
+    if (pin != 0 && !whole) {
+        if (commit_and_register(0, pin, /*mapped=*/false)) {
             pinned = pin;
             whole  = true;
         } else {
@@ -1796,25 +1830,27 @@ allocate_pinned_prefix_host_arena(std::uint64_t want_bytes, std::uint64_t pin_by
             used_slice = slice;
             for (std::uint64_t offset = 0; offset < pin; offset += slice) {
                 const std::uint64_t piece = std::min(slice, pin - offset);
-                if (!commit_and_register(offset, piece)) { break; }
+                if (!commit_and_register(offset, piece, /*mapped=*/false)) { break; }
                 pinned = offset + piece;
                 ++slices;
             }
         }
     }
     block.host               = reserved;
-    block.device             = nullptr; // by construction: see the note above
+    // `block.device` keeps the alias published by the NINFER_TIER_ALIAS branch above; it is null when
+    // that knob is off or the mapped registration was refused, which is the behaviour every recorded
+    // experiment so far measured.
     block.bytes              = len;
     block.pageable           = true;
     block.pinned_bytes       = pinned;
     block.pinned_slice_bytes = whole ? 0 : used_slice;
     std::fprintf(stderr,
                  "[host] pinned prefix: pinned=%llu MiB (%llu MiB asked) / pageable=%llu MiB | "
-                 "whole=%d slices=%d | the tail is staged through the pinned slab, the alias is not "
-                 "published\n",
+                 "whole=%d slices=%d | alias=%s | the tail is staged through the pinned slab\n",
                  static_cast<unsigned long long>(pinned >> 20),
                  static_cast<unsigned long long>(pin >> 20),
-                 static_cast<unsigned long long>((len - pinned) >> 20), whole ? 1 : 0, slices);
+                 static_cast<unsigned long long>((len - pinned) >> 20), whole ? 1 : 0, slices,
+                 block.device != nullptr ? "published" : "not published");
     std::fflush(stderr);
     return block;
 #endif

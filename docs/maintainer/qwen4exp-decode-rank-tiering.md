@@ -141,3 +141,31 @@ python .temp\p37\coverage3.py
 
 环境变量：`NINFER_SPLIT_HOT_SCORE=1`（打分，默认关）、`NINFER_EXPERT_PROFILE_DUMP=<path>`（dump）、
 `NINFER_EXPERT_PROFILE=<path>`（播种，现已在 split 形态生效）、`NINFER_EXPERT_DECAY_STEPS`（半衰期，默认 256 次调用）。
+
+## 4.2 S3 Slice A 实测（P4.6a）：宿主 tier 别名发布打通
+
+**改动（唯一一处）**：`src/runtime/engine/model_instance.cpp::allocate_pinned_prefix_host_arena` 在整块 pin（`whole=1`）时改用 `cudaHostRegisterPortable | cudaHostRegisterMapped` 注册，并用 `cudaHostGetDevicePointer` 取 Device 基址写入 `HostArenaBlock.device`；`HostExpertResidency` 在首次 `arena()` 时按既有语义发布该别名（`arena_device_pending_`）。全过程由默认关闭的 `NINFER_TIER_ALIAS` 门控，未设时行为与已测配置逐字节相同。
+
+**为什么这一步就够**：两级寻址的其余部分在树里已经完整——view 侧 `ExpertMatrixDeviceView.host_codes/host_high/host_scales/host_offsets/host_flags`（`src/core/weight_bank.h:143-156`）、内核侧 `IndexedExpertMatrix::resolve()`（`src/ops/moe/kernels/cuda/groupwise_int/expert.cuh:88-104`）、发布侧 `publish_split_run`（`expert_stream.cpp:3603`，`host_base = placement_mode ? host_->arena_device_base() : nullptr`，`:3635`）、放置表展开 `expand_placements_kernel`（`expert_table.cu`）。唯一缺的是 `arena_device_base()` 返回非空，即本步。
+
+**实测（qwen4exp iq3_xxs，96-token greedy，同机交替 6 跑）**：
+
+| 臂 | decode tok/s（3 次） | 均值 | prefill tok/s | 96 id |
+|---|---|---|---|---|
+| off（默认） | 32.4 / 33.1 / 33.0 | 32.83 | 32.2 / 41.6 / 41.1 | 基准 |
+| on（`NINFER_TIER_ALIAS=1`） | 34.4 / 34.5 / 34.3 | **34.40** | 26.6 / 27.3 / 27.2 | **逐位一致（0/6 差异）** |
+
+**机制证据**：on 臂出现 `[host] arena mapped bytes=33573830656 host=… dev=0000000233000000 device_accessible=1 (preallocated)`；split 准备里 25 ms/层的 `upload-turn`（= ids 回读 + 主机算路由）降到 **0.001 ms/层**，同一份时间以 `fill=25.19 ms/层` 出现在设备侧直读（宿主行按 PCIe 逐行读）。即：主机不再读路由，代价是宿主行读取从 H2D 批拷（21.9 GB/s）变成 BAR1 直读（≈11.9 GB/s）。
+
+**代价与结论**：prefill 41.3 → 27.0 tok/s（−35%），decode +1.57 tok/s（+4.8%）。因此该旋钮**默认关**；S3 的收口方向是 Slice B——在 prefill 完成后（首个 decode token 前）再发布别名，使 prefill 走 H2D 批拷、decode 走直读。注意：本配置 off/on 两臂 id 逐位一致，说明两条腿的算术顺序不改变结果，动态发布是安全的（与 ledger 114 的 pageable 形状不同，那里别名早发会改 PPL）。
+
+**复现**：
+```powershell
+# 见 .temp/p46a/pair.ps1；两臂 env 相同，on 臂仅加
+$env:NINFER_TIER_ALIAS = "1"
+build-win\apps\ninfer.exe R:\model\qwen4exp\qwen4exp-iq3_xxs-v6.ninfer `
+  --prompt "The capital of France is" --max-new 96 --greedy --kv-dtype fp8 `
+  --max-context 2048 --print-token-ids
+```
+环境：`NINFER_UPLOAD_TURNS=8 NINFER_UPLOAD_STAGE=1 NINFER_EXPERT_LAYER_WINDOW=1 NINFER_MOE_ROW_BLOCK=64 NINFER_BUDGET_EXPERT_MB=15000 NINFER_ENSURE_SPLIT=1 NINFER_EXPERT_PROFILE=.temp\p37\profile3.bin`。
+日志：`.temp/p46a/{alias1,pair_{1..3}_{off,on}}.log`、`.temp/p46a/pair.csv`。
