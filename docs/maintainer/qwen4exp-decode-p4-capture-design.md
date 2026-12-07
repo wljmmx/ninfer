@@ -299,3 +299,51 @@ Strata 的依据：`STRATA_ARENA_PIN_GIB` Windows 默认 **29**（`docs/DETAILS.
 机器证据（记录在案，非单因果证明）：死锁前 `ninfer.exe` 私有提交 34.9 GB（几乎全是 MAPPED modified 页）、Image 3.55 GB；三次重启事件中两次伴随 WHEA-Logger id 3。剩余风险：static 臂 512-token 持续劣化（`gpu_span` 15→50 ms）与 pivot 口径仍未解释，留给 P4.2b 一并调查。
 
 下一步：P4.2b（prefill −25…−30%、pivot 出计时窗、二次请求 re-pivot）。
+
+### 5.10 P4.2d 发现：static 路线的长生成劣化来自 profile 覆盖率，不是硬件（2026-12-08，opt-in 臂）
+
+§5.9 遗留的“static 臂 512-token 持续劣化（`gpu_span` 15→50 ms）”已定位：**static 池的座位由 profile 前 `resident_capacity` 专家决定，profile 覆盖不到的路由落到 host 腿（11.88 GB/s 读），把 MoE 专家 kernel 拖慢**；`profile3.bin` 是 96-token 生成采集的，生成越过 ~120 token 后路由分布漂移，劣化开始。硬件无缺陷。
+
+**现象（同机同二进制，France 提示，`--max-new 512` 实际 212 token 后 EOS）**
+
+| 臂 | profile | prefill | decode | 首 10 窗均值 | 最小窗 | 末 6 窗均值 | 末窗 |
+|---|---|---|---|---|---|---|---|
+| 默认 | 无 | 38.6 | 34.9 | 23.4 ms | 19.7 | 20.2 ms | 20.3 ms |
+| static | `profile3.bin`（france 96） | 28.2 / 28.6 | 30.8 / 32.4 | 30.7 ms | 13.4 | **37.5 / 38.0 ms** | 37.9 ms |
+| static | `profile_long.bin`（france 256） | 27.3 | **43.8** | 20.5 ms | 12.6 | **13.2 ms（75.7 tok/s）** | 13.2 ms |
+
+`NINFER_HOST_LEG=0` 的 static 臂同样劣化（decode 25.5，末 6 窗 36.1 ms）：host 腿只是表现形式之一，取数带宽是共同瓶颈。
+
+**排除项**：运行期 GPU 2850–2865 MHz 稳定、PCIe gen4 ×16、169 W、无 throttle；WHEA 仅开机事件；`[hostd]` 计数打印在 static 路径不生效（`host_direct` 只由 `NINFER_HOST_DIRECT`/`NINFER_HOST_FREEZE` 打开，`expert_stream.cpp:6430-6431`），改用 nsys + 逐窗分析。
+
+**nsys 归因**（`prof_static.nsys-rep`，static 256 token）：kernel 总 2.30 s；`routed_swiglu_gate_up_kernel` **41.6%**（10,176 实例，avg 225.7 µs）、`routed_swiglu_down_kernel` 15.1%（avg 81.6 µs）、`ggml_linear_group_kernel` 13.5%（73.4 µs）。按 48 层 gate_up 切 token 后：gate_up **1.8→28 ms/token**、down 1.0→7.5 ms/token，其余 kernel 恒定；GPU busy 12→45 ms、空闲仅 ~1.6 ms ⇒ 慢在专家 GEMM 内部（host 读），不是提交/空闲。
+
+**根因：profile 覆盖不足**。`profile3.bin` 由 `.temp\p37\dump3.cmd` 在 exact prompt 上 `--max-new 96` 采集（`NINFER_SPLIT_HOT_SCORE=1` + `NINFER_EXPERT_PROFILE_DUMP`）；static 池 = profile 前 171.6 专家/层。用三份既有 profile 做**交叉覆盖**（rank 来自 A、路由质量来自 B，K=171，`.temp\p42b\crosscover.py`）：
+
+| rank 来自 \ mass 来自 | france96 | compiler96 | france256 |
+|---|---|---|---|
+| france96 | **99.46%**（自洽） | 93.49% | **84.34%** |
+| compiler96 | 93.78% | **99.80%** | 77.66% |
+| france256 | 98.94% | 93.25% | **99.44%** |
+
+即：用 96-token profile 的排名去覆盖同一提示 256-token 生成的路由质量，device tier 只拿到 84.34% ⇒ ~1.57 条路由/层落到 host ⇒ host 读拖慢 gate_up；而 256-token 采集的 profile 自洽 99.44%、反向覆盖 96-token 98.94%，泛化明显更好。
+
+**跨提示验证**（compiler 提示“Explain how a compiler turns a function into machine code, step by step.”，289 token 后 EOS）
+
+| 臂 | profile | prefill | decode | 最小窗 | 末 6 窗 |
+|---|---|---|---|---|---|
+| 默认 | 无 | 41.6 | 39.6 | 19.7 ms | 21.9 ms |
+| static | `profile_compiler.bin`（96） | 31.0 | 42.5 | 13.8 ms | 24.6 ms |
+| static | `profile_long.bin`（france 256） | 31.7 | 41.5 | 14.5 ms | 19.4 ms |
+
+fetch 语义下 289 ids 三臂**逐位一致**（sha256 `22C44F2A…3504`）；France 212 ids 三臂一致（`631CC9FD…EDE`）。
+
+**结论**
+1. static 路线的上限由 profile 代表性决定：匹配时稳态 **13.2 ms/token = 75.7 tok/s**（本战役目前最好），目标 100 tok/s 差 3.2 ms。
+2. 较长的采集（≥ 目标生成长度）比同提示短采集更泛化（france256 在 compiler 提示末端 19.4 vs compiler96 24.6 ms），因此 profile 采集协议应是“多提示 × 长于目标长度，归一化合并”，而不是单提示 96 token。
+3. 不能把 100 tok/s 押在“完美 profile”上：真实负载会漂移，P4.3'（层内两半 capture）与 P4.4'（host 读隐藏进 GEMM/capture）才是把 host 读从关键路径上拿掉的部件；P4.2d 同时登记为 profile 采集/自适应座位协议。
+4. §5.8 的“57.1 tok/s”口径修正：那是匹配 profile 的**前段窗口**最好值，不代表持续生成；持续生成的正确基线见上表。
+
+**工具教训**：PowerShell 里 `$env:X=''` 会留下**空字符串**变量，`std::getenv` 仍非 null ⇒ 以为“清空”实际打开了 alias/static 臂（一次 no-profile static 臂因此只跑 12.4 tok/s）。清环境必须 `Remove-Item Env:\X`。
+
+**下一步**：P4.2d（profile 采集协议，可与 P4.3' 并行）、P4.2b（prefill −25%…−30%、pivot 出窗、re-pivot），然后 P4.3'（`LayerGraphs` key 从“buffer 地址集合”改为“slot 表指针集合”，启用层内两半 capture）与 P4.4'（hy4 重叠顺序）。
