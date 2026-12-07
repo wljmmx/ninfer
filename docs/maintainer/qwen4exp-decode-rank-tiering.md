@@ -225,3 +225,17 @@ build-win\apps\ninfer.exe R:\model\qwen4exp\qwen4exp-iq3_xxs-v6.ninfer `
 4. 完成后 `ensure_static` 的 `fill_ahead` 应全部命中（0 页重读），首 token 物化成本≈0。
 
 验收仍为：96 tok greedy、ids 逐位对齐 `760 1156 369 9859 …`、decode ≥90 tok/s、三模型门禁逐位通过。
+
+## 4.3.3 第四轮（2026-12-07 17:3x–17:5x）：内核第二腿被证明正确，缺陷缩到静态座的页/表同源性
+
+**隔离实验（关键）**：临时探针 `NINFER_HOST_LEG_DEBUG=pool` 把 `view.host_{codes,high,scales}` 指回池基址，并把 `host_offsets/host_flags` 用 D2D 直接复制池表——同一条池路由因此走核内的第二腿。96-token 贪心实测 **id 与纯池路径逐位一致（MATCH=True）**，decode 31.3 / prefill 33.0 tok/s。结论：`expert.cuh:88-104` 的 host 腿寻址（plane 基址 + 每专家偏移表 + 行内 0 偏移）在真实权重上是对的；这条腿此前从没有任何测试做过数值验证（`tests/models/qwen3_5/test_expert_stream_split_layers.cpp:916-994` 只校验 mask/offset，不校验 GEMM 结果）。
+
+**仍未通过的是静态座臂**：`NINFER_TIER_ALIAS=1 NINFER_HOST_STATIC_SEATS=1` 自第 5 token 起退化（`760 1156 369 9859 728 310 2972 8317 …`，decode 31.6 / prefill 18.8）；`NINFER_EXPERT_FREEZE=0 NINFER_HOST_FREEZE=0` 同样第 5 token 起错（30.6 tok/s）⇒ 冻结/热排序不是触发点。
+
+**表一致性**：`NINFER_TABLE_CHECK` 回读 `host_offsets/host_flags/placement` 并逐专家比对 `host_offsets[e] == slot_offset(seat)`，稳态 `bad=0`；首轮 `bad=186` 是 legacy `cudaMemcpy` 与 stream 的**回读竞态**（同一二进制重跑即 0），不是真错。
+
+**本轮修掉的真实隐患**（随本提交入库）：host 与 ring 两腿此前对**未发布的 scales 平面**不判空，`nullptr + slot_offset` 会得到 1.4×10^8–3.4×10^10 这一“合法设备地址”并被当作 scale 指针——典型的静默错误、不报非法地址；split 与融合两个发布器也曾把空的 scales 平面发布成非空基址。修复后门禁 GATE OK（qwen4exp 21.9 / moe35b 222.4 / dense27b 49.4，24-id 全 exact）。
+
+**别名映射的硬约束**：`cudaHostRegisterMapped` 对 64,507 MiB 的 pinned 前缀被驱动拒绝（`[host] tier alias: mapped register of 64507 MiB refused; falling back to the unmapped prefix`），只有 ≤ BAR1（本机约 32 GiB）的前缀才能发布别名 ⇒ 后续静态座实验必须把 pinned prefix 压回 32 GiB（`NINFER_BUDGET_EXPERT_MB=15000` 一档），否则 `NINFER_HOST_FREEZE` 直接报 “requires a device-accessible pinned arena”。
+
+**下一步（最小化，不再整模型盲试）**：按 AGENTS.md 的 op 契约要求写一个单层单元测试：合成 4 个专家、1 个路由落在宿主 tier，用 FP64 oracle 直接比对 host 腿 GEMM 与池腿 GEMM 的差；再逐步换成真实布局（slot_stride/plane 顺序）。可疑点按顺序：(i) 座位规划与 preheat 填充的两套分区（`plan_static_seats` 用 `cache_->resident_capacity`，preheat 用布局 `banks_[b].resident`）；(ii) `snapshot_slots` 的 seat 与 `slot_offset(seat)` 是否同源；(iii) 静态座下 publish 的 `changed` 短路是否让页/表在某一层起不同步。
