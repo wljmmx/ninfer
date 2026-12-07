@@ -102,6 +102,11 @@
 - 预算 10.0 ms/token；当前 49.7 ms。
 - 48–51 ms 中 ≈24 ms 是提交间隙（`host_submit ≈ gpu_span`）⇒ 先打发射数。
 - 单次发射 ≈3 µs 时，2,024 次 ≈ 6 ms（吃掉 60% 预算）⇒ **发射数 ≤400，目标 ≤200**。
+- **改判（P5 实测）**：发射地板实测 **4.87 µs**、当前基线口径 **1,115 次/token** ⇒ ≈5.4 ms；
+  P5.1 合并后 **971 次/token**。且发射数不是节拍项（34.3 ms/token = 12.5 kernel + 3.7 H2D
+  + 6.7 CUDA API + 18.5 host-blocked + 9 host CPU，**2,604 次 runtime call/token**），
+  结构下限 ≈740–860 次/token ⇒ 「目标 ≤200」**撤回**，见 §P5 与
+  `docs/maintainer/qwen4exp-decode-launch-fusion.md`。
 - 激活权重 ≈1.2 GB/token（3B 激活 × 3.06 bpw）；406 GB/s 有效带宽 ⇒ ≈3.0 ms。
 - 剩余 ≈7 ms 给专家未命中、PLE 页读、注意力与发射。
 - **闸门**：P3.0 若 BAR1 直读 <4 GB/s ⇒ 停，改 P3b（保留拷贝 + 设备侧决策 + 异步）。
@@ -213,10 +218,26 @@ src/models/qwen3_8_flash/         仅 Qwen4Exp（execution / program / load / st
 | P4.2 | 整步 capture + replay，替换 `model_instance.cpp:2640-2693` 的 `every_layer` 约束 | `[graph] captured`；24-id 逐位 |
 | P4.3 | 回落路径：capture 失败仍走非图路径且 id 不变 | 断图重跑不变 |
 
-### P5 发射数压缩与融合（2–4 天）
+### P5 发射数压缩与融合（2–4 天）—— **P5.1 完成；P5.3 目标撤回**
 
-目标 2,024 → **≤200 次/token**：q/k/v/o + MLP 合并、`swiglu_pair_tail` 并入 gate_up、
-共享与路由专家同核、按 n 选 kernel。验收：nsys 计数 + 24-id 逐位。
+**P5.1 完成**：q/k/v/o（含 GDN q/k/v/z）四路输入投影合并为**一次发射**
+（`linear_group` + `ggml_linear_group_kernel`：warp 逐行、`row_of` 归约与 lane-0 bf16 写回与单矩阵核完全一致
+⇒ 逐位相同；decode 默认开，prefill（`T≠1`）不进入，`NINFER_LINEAR_GROUP=0` 回退）。
+nsys 40 步实测 **1,084.0 → 940.0 次/token（−144 = 48 层×3）**，映射当前基线 env
+（1,115 次/token）即 **971**；`ggml_linear_kernel` 204 → 12 次/token。配对 A/B n=5 全为正
+（+0.3 / +2.0 / +2.0 / +3.9 / +4.4 tok/s，中位 32.1 → 36.0；96-id 全部逐位），
+`[stage]` `host_submit` 28.1/26.4 → 24.6/24.7 ms、`gpu_span` 28.7/27.0 → 25.1/25.2 ms；
+门禁 GATE OK（22.4 / 218.4 / 49.3，PPL 58.1452、dump `e54f9cb14ec24e33`）。
+详见 `docs/maintainer/qwen4exp-decode-launch-fusion.md`。
+
+**P5.2 未做（交接）**：`swiglu_pair_tail` 并入 `routed_swiglu_gate_up`（47 次/token），改动落在
+`src/ops/moe/ggml/ggml_experts.cu`，不在本轮写域。
+
+**P5.3「≤200 次/token」撤回（改判）**：单层不可省依赖链 15–17 次 × 48 层 + 每 token 尾部
+⇒ 结构下限 **≈740–860 次/token**（不做 CUDA graph）；且发射数不是节拍项
+（34.3 ms/token = 12.5 kernel + 3.7 H2D + 6.7 CUDA API + 18.5 host-blocked + 9 host CPU，
+2,604 次 runtime call/token）⇒ 发射数不再作为 decode 验收口径，去发射数的正解是 P4.2 CUDA graph。
+（原文「2,024」是旧基线，P0 台账当前口径为 1,115 次/token。）
 
 ### P6 decode 100 tok/s 收口（持续）
 

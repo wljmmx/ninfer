@@ -190,10 +190,9 @@ _登记起点：2026-12-06；P0 八项（6 完成/1 受阻 P0.7/1 推后 P0.8）
 
 | 编号 | 状态 | 结论 / 证据 | 提交 |
 |---|---|---|---|
-| P5.1 | 未开始 | q/k/v/o 与 MLP 合并发射：1,115 次/token、下限 4.87 µs 已测（.temp/p6/launch_probe.cu），合并实现未开工 | — |
-| P5.2 | 未开始 | swiglu_pair_tail 归并（48 次/token） | — |
-| P5.3 | 未开始 | 按 n 选 kernel；
-1536 桶实测 0 次调用可删（[lin-bytes]） | — |
+| P5.1 | 完成 | **q/k/v/o（含 GDN q/k/v/z）四路输入投影合并为一次发射**：新增 `src/ops/linear/linear_group.h` + `linear.cpp` 的 `linear_group()`、`ggml_linear.cu` 的 `ggml_linear_group_kernel`（warp→(矩阵,行) 逐行同 `row_of` 归约、lane-0 bf16 写回 ⇒ 与 4 次单发射**逐位相同**；decode 默认开、`NINFER_LINEAR_GROUP=0` 回退，prefill `T≠1` 不进入），调用点 `attn_input_proj.cpp` / `gdn_input_proj.cpp` 各 3–4 行。nsys 40 步同 env 实测 **1,084.0 → 940.0 次/token（−144 = 48 层×3，−13.3%）**，`ggml_linear_kernel` 204→12 次/token、`ggml_linear_group_kernel` 48；映射基线 env **1,115 → 971 次/token**。配对 A/B n=5（同 binary 只差 env，96 token）：**+3.9 / +2.0 / +0.3 / +4.4 / +2.0 tok/s**（中位 32.1 → 36.0，约 +9~10%；96-id 全部逐位一致）；`[stage]` `host_submit` 28.1/26.4 → 24.6/24.7 ms、`gpu_span` 28.7/27.0 → 25.1/25.2 ms。门禁 **GATE OK**（qwen4exp 22.4 / moe35b 218.4 / dense27b 49.3，PPL 58.1452、dump `e54f9cb14ec24e33`） | 本提交（`feat(linear)`）；详见 `docs/maintainer/qwen4exp-decode-launch-fusion.md` |
+| P5.2 | 未做（交接） | `swiglu_pair_tail` 并入 `routed_swiglu_gate_up`（47 次/token）：改动落在 `src/ops/moe/ggml/ggml_experts.cu`（pair/tail 的 launch 与 `ggml_swiglu_pair_tail_kernel` 所在实现），不在 P5.1 写域；共享专家 gate/up + SiLU 已在 `ggml_swiglu_pair_kernel`，差的是把 tail 写回并进 gate_up epilogue | 详见 `docs/maintainer/qwen4exp-decode-launch-fusion.md` §7 |
+| P5.3 | 撤回（改判） | **「≤200 次/token」目标撤回**：单层不可省依赖链 15–17 次 × 48 层 + 尾部 ⇒ 结构下限 **≈740–860 次/token**（不做 CUDA graph）；且发射数不是节拍项（34.3 ms/token = 12.5 kernel + 3.7 H2D + 6.7 CUDA API + 18.5 host-blocked + 9 host CPU；2,604 次 runtime call/token）⇒ 发射数不再作为 decode 验收口径。P5 内剩余可降项：`expand_placements` 3→1/层（57→19 次/token，调用点在 `src/models/common/text_arch/execution/expert_stream.cpp`，他人写域未动）、1,536 桶实测 0 调用可删；去发射数的正解是 P4.2 CUDA graph | 详见 `docs/maintainer/qwen4exp-decode-launch-fusion.md` §4/§7 |
 | P6.1 | 未开始 | decode 验收（≤200 次发射、host_submit ≤ 12 ms、wait ≥ 3 ms、24-id 逐位） | — |
 | P6.2 | 未开始 | CPU 核绑定 + 专家预取复用 PLE issue/collect | — |
 | P6.3 | 未开始 | decode 目标口径收口（当前实测 21–33 tok/s） | — |

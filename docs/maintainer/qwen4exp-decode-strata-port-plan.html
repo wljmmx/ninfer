@@ -197,6 +197,7 @@ footer{margin-top:46px;padding-top:16px;border-top:1px solid var(--line);color:v
   <b>decode → 100 tok/s</b><br>
   预算 10.0 ms；当前 49.7 ms。<br>
   ① 提交间隙 ≈24 ms（<code>host_submit ≈ gpu_span</code>）→ 2,024 次发射 @3 µs ≈ 6 ms → 目标 ≤200 次。<br>
+  ①′ <b>改判（P5 实测）</b>：发射地板实测 <b>4.87 µs</b>、当前口径 1,115 次/token ⇒ ≈5.4 ms；P5.1 合并后 971。发射数不是节拍项（34.3 ms/token = 12.5 kernel + 3.7 H2D + 6.7 CUDA API + 18.5 host-blocked + 9 host CPU，2,604 次 runtime call/token），结构下限 ≈740–860 次/token ⇒ <b>「≤200」撤回</b>（见 §P5 与 <code>qwen4exp-decode-launch-fusion.md</code>）。<br>
   ② 激活权重 ≈1.2 GB/token @406 GB/s ≈ 3.0 ms。<br>
   ③ 余 ≈7 ms 给未命中 / PLE / 注意力 / 发射。<br>
   <b>闸门</b>：BAR1 直读 &lt;4 GB/s ⇒ 停，改 P3b。
@@ -340,12 +341,12 @@ src/models/qwen3_8_flash/      仅 Qwen4Exp（execution / program / load / state
 </details>
 
 <details class="phase">
-<summary><span class="pid">P5</span><span class="ptitle">发射数压缩与融合（2,024 → ≤200）</span><span class="pmeta">2–4 天</span><span class="pbar" data-phase="P5"></span></summary>
+<summary><span class="pid">P5</span><span class="ptitle">发射数压缩与融合（P5.1 完成；P5.3 撤回）</span><span class="pmeta">2–4 天</span><span class="pbar" data-phase="P5"></span></summary>
 <div class="pbody">
 <ul class="tasks">
-<li data-id="P5.1"><input type="checkbox"><label>q/k/v/o + MLP 合并发射</label></li>
-<li data-id="P5.2"><input type="checkbox"><label><code>swiglu_pair_tail</code> 并入 gate_up；共享与路由专家同核</label></li>
-<li data-id="P5.3"><input type="checkbox"><label>按 n 选 kernel；nsys 计数 ≤200 且 24-id 逐位</label></li>
+<li data-id="P5.1"><input type="checkbox" checked><label><b>完成</b>：q/k/v/o（含 GDN q/k/v/z）四路输入投影合并为一次发射（<code>linear_group</code> + <code>ggml_linear_group_kernel</code>，逐行同 <code>row_of</code> 算术 ⇒ 逐位相同；decode 默认开、prefill 不进入）。nsys 40 步实测 <b>1,084.0 → 940.0 次/token（−144 = 48 层×3）</b>，映射基线 env <b>1,115 → 971</b>，<code>ggml_linear_kernel</code> 204→12 次/token；配对 A/B n=5 全为正（+0.3/+2.0/+2.0/+3.9/+4.4 tok/s，中位 32.1→36.0，96-id 全部逐位）；<code>[stage]</code> <code>host_submit</code> 28.1/26.4→24.6/24.7 ms、<code>gpu_span</code> 28.7/27.0→25.1/25.2 ms；门禁 GATE OK（22.4/218.4/49.3，PPL 58.1452、dump <code>e54f9cb14ec24e33</code>）</label> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></li>
+<li data-id="P5.2"><input type="checkbox"><label><b>未做（交接）</b>：<code>swiglu_pair_tail</code> 并入 <code>routed_swiglu_gate_up</code>（47 次/token）——改动落在 <code>src/ops/moe/ggml/ggml_experts.cu</code>，不在 P5.1 写域</label></li>
+<li data-id="P5.3"><input type="checkbox"><label><b>目标撤回（改判）</b>：单层不可省依赖链 15–17 次 × 48 层 + 尾部 ⇒ 结构下限 <b>≈740–860 次/token</b>（不做 CUDA graph），且发射数不是节拍项（2,604 次 runtime call/token、host-blocked 18.5 ms）⇒ 「≤200」不成立；P5 内剩余可降项为 <code>expand_placements</code> 3→1/层（调用点 <code>expert_stream.cpp</code>，他人写域）与 1,536 桶删除，去发射数的正解是 P4.2 CUDA graph</label></li>
 </ul>
 </div>
 </details>
