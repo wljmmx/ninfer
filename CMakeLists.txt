@@ -1,5 +1,12 @@
 cmake_minimum_required(VERSION 3.28)
 
+# P0.7: the build must notice a header edit. CMake's Ninja generator tracks nvcc dependencies
+# through a depfile (`deps = gcc`); the default is on, but it is stated here because a build tree
+# whose depfiles were deleted (copied, cleaned, or restored from an archive) keeps stale objects
+# and silently links a binary built against an older struct layout - that is how the 35B crashed.
+set(CMAKE_DEPENDS_USE_COMPILER ON)
+set(CMAKE_CUDA_DEPFILE_FORMAT gcc)
+
 # The current implementation supports two single-GPU targets: RTX 4090 class Ada
 # devices (sm_89) and RTX 5090 class Blackwell devices (sm_120a). The target
 # selection owns the architecture and validates it before CUDA compiler detection
