@@ -771,6 +771,17 @@ private:
     // V13 P3f: "fed" now lives on ExpertCache (ring_layer_fed/mark_ring_layer_fed) - the model owns
     // several ExpertStreams, and a per-stream bitmap made each of them feed every layer.
     std::array<SplitRun, 3> split_{};
+    // port (sm_89), P5.2: the layer's three-run table expansion as one launch. Each run that changed
+    // stages its arguments here; the third run's publish flushes them together (the gate/up/down
+    // publishes happen back-to-back on one stream, before any kernel reads the tables). Off with
+    // NINFER_EXPAND_GROUP=0, which restores the per-run launches.
+    struct PendingExpand {
+        bool armed = false;
+        ops::ExpertPlacementRun run{};
+    };
+    std::array<PendingExpand, 3> pending_expand_{};
+    // Issues one batched expansion for every run a publish staged since the last flush.
+    void flush_pending_expands(cudaStream_t stream);
     static constexpr std::size_t split_index(ExpertMatrixRole role) noexcept {
         return static_cast<std::size_t>(role);
     }

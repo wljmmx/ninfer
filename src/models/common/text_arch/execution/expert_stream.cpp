@@ -3726,6 +3726,22 @@ void ExpertStream::publish_split_run(std::size_t index, cudaStream_t stream, boo
     run.host_routes     = 0; // filled by ensure_split from the routes it just placed
     run.host_leg        = tier_usable && host_resident != 0;
 
+    // P5.2: the three runs of one layer publish back-to-back on one stream, so their table
+    // expansions are one launch when NINFER_EXPAND_GROUP is not 0 (the default). Read once - this
+    // function runs per layer per run, and std::getenv walks the environment block on this platform.
+    static const bool expand_group = [] {
+        const char* value = std::getenv("NINFER_EXPAND_GROUP");
+        return value == nullptr || std::atoi(value) != 0;
+    }();
+    if (expand_group) {
+        static const bool announced = [] {
+            std::fprintf(stderr, "[experts] expand: one launch per layer's three runs "
+                                 "(NINFER_EXPAND_GROUP=0 restores per-run launches)\n");
+            return true;
+        }();
+        (void)announced;
+    }
+
     if (run.placement_device == nullptr) {
         run.placement_device   = std::make_unique<DeviceBuffer>(count_ * sizeof(std::uint32_t));
         run.placement_stage[0] = std::make_unique<PinnedHostBuffer>(count_ * sizeof(std::uint32_t));
@@ -3800,26 +3816,53 @@ void ExpertStream::publish_split_run(std::size_t index, cudaStream_t stream, boo
             throw std::runtime_error(std::string("expert split placement copy: ") +
                                      cudaGetErrorString(cudaGetLastError()));
         }
-        ops::moe_expand_expert_placements(
-            static_cast<const std::uint32_t*>(run.placement_device->p), static_cast<int>(count_),
-            cache_->slot_stride(run.bank), cache_->slot_bias(run.bank),
-            run.host_leg ? host_->stride_of_bank(run.bank) : 0,
-            run.host_leg ? host_slot_offset_table() : nullptr,
-            static_cast<std::uint64_t*>(run.offsets_device->p),
-            static_cast<std::int32_t*>(run.mask_device->p),
-            run.host_leg ? static_cast<std::uint64_t*>(run.host_offsets_device->p) : nullptr,
-            run.host_leg ? static_cast<std::int32_t*>(run.host_flags_device->p) : nullptr, stream);
+        if (expand_group) {
+            // P5.2: stage this run's expansion arguments; the third publish flushes the layer's three
+            // changed runs as one launch (after the changed block). The arguments are the single-run
+            // call's, so a flushed batch is bit-identical to the per-run expansions.
+            auto& pending = pending_expand_[index];
+            pending.run.placements =
+                static_cast<const std::uint32_t*>(run.placement_device->p);
+            pending.run.pool_slot_bytes = cache_->slot_stride(run.bank);
+            pending.run.pool_bias_bytes = cache_->slot_bias(run.bank);
+            pending.run.host_slot_bytes = run.host_leg ? host_->stride_of_bank(run.bank) : 0;
+            pending.run.host_slot_offsets = run.host_leg ? host_slot_offset_table() : nullptr;
+            pending.run.pool_offsets = static_cast<std::uint64_t*>(run.offsets_device->p);
+            pending.run.pool_mask    = static_cast<std::int32_t*>(run.mask_device->p);
+            pending.run.host_offsets =
+                run.host_leg ? static_cast<std::uint64_t*>(run.host_offsets_device->p) : nullptr;
+            pending.run.host_flags =
+                run.host_leg ? static_cast<std::int32_t*>(run.host_flags_device->p) : nullptr;
+            pending.armed = true;
+        } else {
+            ops::moe_expand_expert_placements(
+                static_cast<const std::uint32_t*>(run.placement_device->p),
+                static_cast<int>(count_), cache_->slot_stride(run.bank), cache_->slot_bias(run.bank),
+                run.host_leg ? host_->stride_of_bank(run.bank) : 0,
+                run.host_leg ? host_slot_offset_table() : nullptr,
+                static_cast<std::uint64_t*>(run.offsets_device->p),
+                static_cast<std::int32_t*>(run.mask_device->p),
+                run.host_leg ? static_cast<std::uint64_t*>(run.host_offsets_device->p) : nullptr,
+                run.host_leg ? static_cast<std::int32_t*>(run.host_flags_device->p) : nullptr,
+                stream);
+        }
         run.placement_published = run.placement;
         run.placement_published_once = true;
         publish_calls_ += 1;
         publish_bytes_ += static_cast<std::uint64_t>(count_) * sizeof(std::uint32_t);
-        if (const auto latched = cudaGetLastError(); latched != cudaSuccess) {
-            // A placement that did not reach the Device is not a slowdown: the kernels would read the
-            // previous layer's table. Refuse it here rather than compute with it.
-            throw std::runtime_error(std::string("expert split placement publish: ") +
-                                     cudaGetErrorString(latched));
+        // The batched path's launch error is checked by the flush that issues it.
+        if (!expand_group) {
+            if (const auto latched = cudaGetLastError(); latched != cudaSuccess) {
+                // A placement that did not reach the Device is not a slowdown: the kernels would read
+                // the previous layer's table. Refuse it here rather than compute with it.
+                throw std::runtime_error(std::string("expert split placement publish: ") +
+                                         cudaGetErrorString(latched));
+            }
         }
     }
+    // P5.2: the third run is the layer's last publication, so every table the layer needs is staged
+    // by now - one launch derives all three runs' tables before any kernel reads them.
+    if (expand_group && index + 1 == split_.size()) { flush_pending_expands(stream); }
 
     run.published    = true;
     run.pub_hot      = cache_->hot_generation(run.bank);
@@ -3828,6 +3871,25 @@ void ExpertStream::publish_split_run(std::size_t index, cudaStream_t stream, boo
     run.table_hot      = run.pub_hot;
     run.table_step     = run.pub_step;
     run.table_prefetch = run.pub_prefetch;
+}
+
+void ExpertStream::flush_pending_expands(cudaStream_t stream) {
+    std::array<ops::ExpertPlacementRun, ops::kExpertPlacementBatchMaxRuns> runs{};
+    int run_count = 0;
+    for (auto& pending : pending_expand_) {
+        if (!pending.armed) { continue; }
+        pending.armed = false;
+        runs[static_cast<std::size_t>(run_count++)] = pending.run;
+    }
+    if (run_count == 0) { return; }
+    ops::moe_expand_expert_placements_batch(runs.data(), run_count, static_cast<int>(count_),
+                                            stream);
+    if (const auto latched = cudaGetLastError(); latched != cudaSuccess) {
+        // Same contract as the per-run publish: a table that did not reach the Device is a wrong
+        // token waiting to happen, not a slowdown.
+        throw std::runtime_error(std::string("expert split placement publish: ") +
+                                 cudaGetErrorString(latched));
+    }
 }
 
 // The frozen pool set: this run's seats, taken from the decayed ranking once and held. The pinned

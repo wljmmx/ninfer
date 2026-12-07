@@ -301,6 +301,38 @@ void moe_expand_expert_placements(const std::uint32_t* placements, int count,
                                   std::uint64_t* host_offsets, std::int32_t* host_flags,
                                   cudaStream_t stream);
 
+// port (sm_89), P5.2: the three-run publication as one launch.
+//
+// A split layer publishes one placement word per expert for each of its three runs (gate, up, down)
+// back-to-back on one stream, before any kernel reads the tables. Three separate table expansions
+// leave the Device between three tiny grids; this entry point takes the runs as one host-side list
+// and derives all of their tables with one grid, so the layer pays one launch instead of three.
+//
+// The rules are exactly `moe_expand_expert_placements`'s - the same placement word, the same four
+// tables, the same per-run pool stride/bias and pinned-tier leg - only the run selector is folded
+// into the thread index. Each entry names one run's placement words and its four destinations; a
+// null destination is not written (the single-run contract, unchanged). `runs` is a host array read
+// while the launch parameters are filled, so no Device buffer and no extra copy are involved.
+// `run_count` above kExpertPlacementBatchMaxRuns is clamped to it; `count` is one run's logical
+// expert count and is shared by every run (the three runs of a layer always have the same count).
+// Enqueues on `stream`; no host synchronisation.
+inline constexpr int kExpertPlacementBatchMaxRuns = 3;
+
+struct ExpertPlacementRun {
+    const std::uint32_t* placements       = nullptr;
+    std::uint64_t pool_slot_bytes         = 0;
+    std::uint64_t pool_bias_bytes         = 0;
+    std::uint64_t host_slot_bytes         = 0;
+    const std::uint64_t* host_slot_offsets = nullptr;
+    std::uint64_t* pool_offsets           = nullptr;
+    std::int32_t* pool_mask               = nullptr;
+    std::uint64_t* host_offsets           = nullptr;
+    std::int32_t* host_flags              = nullptr;
+};
+
+void moe_expand_expert_placements_batch(const ExpertPlacementRun* runs, int run_count, int count,
+                                        cudaStream_t stream);
+
 // port (sm_89): stage 1 of device-side routing - the miss verdict for a predicted placement.
 //
 // The caller placed this layer's experts from a prediction and handed the router's ids to the Device

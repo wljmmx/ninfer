@@ -72,6 +72,12 @@ ninfer_add_op_test(ninfer_route_slots_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_route_slots.cpp"
   LIBRARIES ninfer_ops)
 
+# P5.2: the split layer's placement tables - the batched expansion of its three runs must be the
+# single-run expansion with the launch shared, and both must follow the documented rules.
+ninfer_add_op_test(ninfer_expert_placements_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_placements.cpp"
+  LIBRARIES ninfer_ops)
+
 
 ninfer_add_op_test(ninfer_softmax_attention_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/main.cpp"
