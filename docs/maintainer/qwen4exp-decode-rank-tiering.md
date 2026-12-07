@@ -190,3 +190,13 @@ build-win\apps\ninfer.exe R:\model\qwen4exp\qwen4exp-iq3_xxs-v6.ninfer `
 **结论**：Slice C「全静态帧」在本机同配置下证伪——33.0 tok/s 的数字与正确性不可兼得。要消掉 decode 每层的 ids 回读（11.4 ms/token 的同步，host 因此成为配速器），缺的不是静态地址映射而是**由预测驱动的异步页填充**：预测环（P4.8 已测为无暂存区空操作）→ pinned ids 暂存 → 在 GPU 算当前层时提前 fill 下一层所需页，属 P4.9 候选设计。Slice A 的 +9.4%（34.3 vs 31.6，§4.2 的 34.40±0.04 同向）保留，旋钮仍默认关。
 
 **回滚**：5 个源文件 `git checkout --`；重建 EXIT=0；`tools\gate3.ps1` EXIT=0（gates 绿）。日志：`.temp/p46a/frames_{off,alias,seats,frames,seats2,frames2}.log`。
+### 4.3.1 第二次尝试：物化补集页（仍证伪，剩两个可定位缺陷）
+
+**改动**（已回滚）：`ensure_static()` 首次调用时逐 run 物化补集 —— `held = cache_->resident_capacity(bank)`，对 `[held, 512)` 调 `host_->fill_ahead(ExpertBankId{bank}, complement)`，全部 `fill_barrier()` 后逐 run `publish_split_run(..., placement_mode=true)`；`static_frames_ready()` = `host_ && arena_device_base() && frozen_ && static_seats()`；`freeze_mode_` 由 `NINFER_HOST_STATIC_SEATS` 隐含；静态座下 `freeze_split` 跳过热度排序（用 artifact 前缀序），`env` 亦作为前缀冻结判据；`ffn.cpp` 在 `NINFER_STATIC_FRAMES=1 && columns==1` 时跳过 ids 读回与掩码。
+
+**测量**（`.temp/p46a/frames{3,4,5}.log`）：
+- `alias+seats+frames`，96 tok：decode **31.9**、prefill 20.3、ids 仍退化为 `760 1156 369 264 264 220 16 16 …`（与上一轮 seats 臂同型），日志**没有** `[s3] static frame` 行。
+- 插桩 24 tok：6 条调试行全是 prefill `columns=55 ready=0 arena=… seats=1 frozen=0`，即**帧从未在 decode 前装好**；上 `env` 前缀冻结后 decode 11.0、ids 仍乱码。
+
+**结论**：物化本身没错（fill_api 与 publisher 都对），但静态座与池集在装帧时不一致，且 `frozen_` 在首次 decode 尝试时仍为 0 —— 说明 `plan_static_seats()` 晚于首个 `freeze_split`、或 `cache_->resident_capacity()` 与布局 `banks_[b].resident` 不等（日志里 down run 的冻结集只有 103 而其它 206）。这两处对齐前，Slack C 不能开；S3 暂维持「Slice A 收益已收（+4.8%），S4 记录未闭」。
+**下一步（P4.6a 遗留）**：(i) `plan_static_seats()` 改到 attach/构造即执行（在任何 freeze 之前）；(ii) 断言冻结集大小 == 布局 held == 座位规划 held，不满足即拒开 static seats 并打印三者；(iii) 对齐后重测「物化 + 静态帧」。
