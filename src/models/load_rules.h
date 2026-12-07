@@ -1,8 +1,12 @@
 #pragma once
 
+#include "artifact/schema.h"
+#include "models/common/ple.h"
 #include "models/common/text_arch/weights.h"
 
 #include <cstdint>
+#include <memory>
+#include <span>
 #include <string>
 
 namespace ninfer::models::qwen3_5 {
@@ -12,10 +16,19 @@ struct BlockWeights;
 struct MtpWeights;
 namespace loading {
 class Bindings;
+struct PendingWeight;
 } // namespace loading
 } // namespace ninfer::models::qwen3_5
 
+namespace ninfer::artifact {
+class Binder;
+class Directory;
+class Reader;
+} // namespace ninfer::artifact
+
 namespace ninfer::models {
+
+
 
 enum class Architecture;
 
@@ -57,5 +70,20 @@ struct TextBindingRules {
 
 // The family's table, or null for a family that binds the shared vocabulary as it is.
 [[nodiscard]] const TextBindingRules* text_binding_rules(Architecture architecture) noexcept;
+
+// The Qwen4Exp text component's parser and its PLE n-gram table opener. Both live with the family
+// that owns the schema's released geometry - the shared loader must not learn a family's spellings
+// - but the shared loader is the caller, so the registry, the one seam allowed to name a family,
+// brokers these calls exactly as it brokers `text_binding_rules`.
+[[nodiscard]] qwen3_5::TextConfig parse_qwen4_text_config(Architecture architecture,
+                                                          const artifact::Json& value, bool mtp);
+
+[[nodiscard]] std::shared_ptr<const ple::TableSource>
+open_qwen4_ple_table(const artifact::Reader& reader, artifact::Binder& binder,
+                     std::span<const qwen3_5::loading::PendingWeight> pending,
+                     const qwen3_5::TextWeights& weights, const qwen3_5::TextConfig& config);
+
+// The n-gram hash's before-start id, as the artifact declares it. -1 when it declares none.
+[[nodiscard]] std::int32_t qwen4_ple_eos_token(const artifact::Directory& directory);
 
 } // namespace ninfer::models

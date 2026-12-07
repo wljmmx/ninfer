@@ -1,6 +1,6 @@
 #include "models/common/text_arch/config.h"
 #include "models/common/text_arch/text_config.h"
-#include "models/qwen3_8_flash/text_config.h"
+#include "models/load_rules.h"
 #include "models/qwen4_geometry.h"
 
 #include "artifact/schema.h"
@@ -411,7 +411,7 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             artifact::require_id(text_json.at("architectures").at(0), "architectures"),
             artifact::require_id(text_json.at("model_type"), "model_type"));
         out.text = qwen4_family(text_architecture)
-                       ? qwen3_8_flash::parse_text_config(text_architecture, text_json, out.mtp)
+                       ? parse_qwen4_text_config(text_architecture, text_json, out.mtp)
                        : qwen3_5::parse_text_config(text_architecture, text_json, out.mtp);
         // One GGUF architecture string covers every released qwen4exp model: the geometry the
         // artifact itself declares decides which family row owns it.
