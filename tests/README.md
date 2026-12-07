@@ -58,6 +58,17 @@ After building, `ctest --preset dev` runs the same CTest suite. See
 
 The chat-template reference test uses Python Jinja2.
 
+The PLE and Qwen4 family tests are gated on Windows by `tools/gate_tests.ps1`, because the engine
+binary gate (`tools/gate3.ps1`) neither compiles nor runs test targets:
+
+```powershell
+.\tools\gate_tests.ps1           # build the six targets, then run them
+.\tools\gate_tests.ps1 -NoBuild  # run the built binaries only
+```
+
+It refuses to start while any `ninfer*` process is alive, treats exit 77 as SKIP, and writes one
+log per binary under `.temp\gate-tests\`.
+
 Run a focused target for a localized change:
 
 ```bash

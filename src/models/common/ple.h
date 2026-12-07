@@ -86,10 +86,12 @@ enum class PleRowEncoding : std::uint8_t {
 [[nodiscard]] constexpr bool supported_ple_table(QType format, QuantLayout layout,
                                                  std::uint64_t width) noexcept {
     // `width` is the row width in elements: one head of the residual. A 2560-wide model reads 160, a
-    // 2048-wide one 128. Both are whole numbers of 16 (NF4 groups), 32 (IQ4_NL blocks) and 64 (q4)
-    // lanes as long as they are multiples of 32, which the reader requires anyway.
+    // 2048-wide one 128. Both are whole numbers of 16 (NF4 groups) and 32 (IQ4_NL blocks) lanes as
+    // long as they are multiples of 32, which the reader requires anyway. A q4 row_split row is
+    // padded to a whole number of 128 lanes by the artifact's own geometry (core/weight_view.cpp:
+    // `aligned(k, 128)`), so it serves any width this rule admits; there is no separate lane count
+    // to require of the declared width.
     if (width == 0 || width % 32 != 0 || width > kPleMaxRowElements) return false;
-    if (format == QType::Q4_G64_FP16 && width % 64 != 0) return false;
     return (format == QType::NF4_G16_E4M3FN && layout == QuantLayout::RowPagedG16_4K) ||
            (format == QType::Q4_G64_FP16 && layout == QuantLayout::RowSplit) ||
            (format == QType::GGML_IQ4_NL && layout == QuantLayout::GgmlBlock);

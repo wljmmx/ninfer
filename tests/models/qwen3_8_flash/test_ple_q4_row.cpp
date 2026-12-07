@@ -50,7 +50,7 @@ namespace {
 
 using Json = nlohmann::json;
 using namespace ninfer;
-using namespace ninfer::models::qwen3_8_flash;
+using namespace ninfer::models::qwen3_5;
 
 using ninfer::test::bf16_to_f32;
 using ninfer::test::f32_to_bf16;
@@ -168,6 +168,11 @@ ArtifactDir write_fixture() {
     }
     for (std::size_t i = 0; i < controls.size(); ++i)
         put_word(payload, controls_offset + 8 * i, std::bit_cast<std::uint64_t>(controls[i]), 8);
+
+    // Real artifacts frame payloads on 4096-byte boundaries (artifact/framing.h), and the paged
+    // reader's windows are 4096-byte aligned reads. A fixture that ends at its last byte would make
+    // the first window read run off the file, so pad the payload the way the container does.
+    payload.resize((payload.size() + 4095) / 4096 * 4096, std::byte{0});
 
     Json root = {
         {"components", {{"text", {{"config", Json::object()}, {"resources", Json::object()}}}}},
@@ -332,6 +337,13 @@ void check_disk_table() {
         state = service.poll(*ticket);
         if (state.status != PlePrepareStatus::Preparing) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    if (state.status == PlePrepareStatus::Failed && state.error) {
+        try {
+            std::rethrow_exception(state.error);
+        } catch (const std::exception& error) {
+            std::cerr << "  the prepare worker failed: " << error.what() << '\n';
+        }
     }
     check(state.status == PlePrepareStatus::HostReady, "the q4 window reaches the Host");
     check(state.drained, "the q4 window drained");

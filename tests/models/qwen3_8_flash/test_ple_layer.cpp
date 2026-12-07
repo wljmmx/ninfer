@@ -26,7 +26,7 @@
 namespace {
 
 using namespace ninfer;
-using namespace ninfer::models::qwen3_8_flash;
+using namespace ninfer::models::qwen3_5;
 
 using ninfer::test::bf16_to_f32;
 using ninfer::test::f32_to_bf16;

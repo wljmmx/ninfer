@@ -50,7 +50,7 @@ namespace {
 
 using Json = nlohmann::json;
 using namespace ninfer;
-using namespace ninfer::models::qwen3_8_flash;
+using namespace ninfer::models::qwen3_5;
 
 using ninfer::test::bf16_to_f32;
 using ninfer::test::f32_to_bf16;
@@ -370,16 +370,34 @@ void check_encoding_refusal() {
     } catch (const std::exception&) { admitted = false; }
     check(admitted, "the NF4 paged encoding is admitted");
 
-    // A supported encoding at the wrong width is not the reader's format either.
-    bool narrow_refused = false;
+    // A 2048-wide model's table is 128-word rows, and a table declares the shape it serves: admitting
+    // it retargets every reader in the process, which is exactly the 35B load path. Restore the
+    // 2560-wide shape afterwards because this process runs the wide fixture below.
+    check(ninfer::models::ple::ple_shape().row_elements == kPleRowElements,
+          "the process starts at the 2560-wide PLE shape");
+    bool narrow_admitted = true;
     try {
         require_supported_ple_table({.format    = QType::NF4_G16_E4M3FN,
                                      .layout    = QuantLayout::RowPagedG16_4K,
                                      .rows      = 128,
                                      .width     = 128,
                                      .parameter = "ple/table"});
+    } catch (const std::exception&) { narrow_admitted = false; }
+    check(narrow_admitted, "a 128-wide NF4 table is admitted for a 2048-wide model");
+    check(ninfer::models::ple::ple_shape().row_elements == 128, "admitting the 128-wide table retargets the shape");
+    ninfer::models::ple::set_ple_shape(kPleRowElements);
+    check(ninfer::models::ple::ple_shape().row_elements == kPleRowElements, "the 2560-wide shape is restored");
+
+    // A width that is not a whole number of 32-lane groups has no reader.
+    bool narrow_refused = false;
+    try {
+        require_supported_ple_table({.format    = QType::NF4_G16_E4M3FN,
+                                     .layout    = QuantLayout::RowPagedG16_4K,
+                                     .rows      = 128,
+                                     .width     = 136,
+                                     .parameter = "ple/table"});
     } catch (const std::invalid_argument&) { narrow_refused = true; }
-    check(narrow_refused, "a 128-wide NF4 table is refused");
+    check(narrow_refused, "a width that is not a whole number of 32-lane groups is refused");
 }
 
 void run_stack() {
