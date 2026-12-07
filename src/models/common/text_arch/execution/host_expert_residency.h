@@ -2176,6 +2176,8 @@ public:
             seat_reserved_.clear();
             seat_base_.clear();
             seat_count_.clear();
+            seat_plan_.clear();
+            seat_index_.clear();
             std::fprintf(stderr,
                          "[host] static seats: disabled by the static stripe; falling back to the "
                          "window cache\n");
@@ -2694,6 +2696,8 @@ private:
         seat_base_.assign(bank_count, 0);
         seat_count_.assign(bank_count, 0);
         seat_reserved_.assign(slot_capacity_, 0);
+        seat_plan_.assign(bank_count, {});
+        seat_index_.assign(bank_count, {});
         std::array<std::uint32_t, kMaxClasses> cursor{};
         for (std::uint32_t c = 0; c < class_count_; ++c) { cursor[c] = d_base_[c]; }
         for (std::uint32_t b = 0; b < bank_count; ++b) {
@@ -2747,6 +2751,10 @@ private:
         ++bank_generation_[bank];
     }
 
+    [[nodiscard]] bool planned_index_valid(std::uint32_t bank, std::uint32_t index) const noexcept {
+        return bank < seat_count_.size() && index < seat_count_[bank];
+    }
+
     std::uint32_t claim(std::uint32_t bank, std::uint32_t expert, bool prefetch,
                         const float* scores, bool static_fill) {
         // P4.1: static seats. A complement expert keeps the page assigned to it at construction:
@@ -2755,10 +2763,25 @@ private:
         // dynamic range below, and when that range is exactly the seats (the gate budget) there is
         // nothing to hand out - the fill gets "no slot" and the upload reads the artifact instead.
         if (static_seats_ && !prefetch && bank < seat_base_.size()) {
-            const auto held = static_cast<std::uint32_t>(
-                std::min<std::uint64_t>(banks_[bank].resident, banks_[bank].entry.count));
-            if (expert >= held && expert < banks_[bank].entry.count) {
-                const auto seat = seat_base_[bank] + (expert - held);
+            // P4.2: a bank with an explicit seat plan (profile complement, see
+            // plan_static_seat_lists) takes the expert's reserved page from that plan. The id-prefix
+            // default stays for callers that never installed one.
+            std::uint32_t seat_index = kAbsentSlot;
+            bool planned = false;
+            if (bank < seat_index_.size() && !seat_index_[bank].empty() &&
+                expert < seat_index_[bank].size() && seat_index_[bank][expert] != kAbsentSlot) {
+                seat_index = seat_index_[bank][expert];
+                planned    = true;
+            } else if (bank >= seat_index_.size() || seat_index_[bank].empty()) {
+                const auto held = static_cast<std::uint32_t>(
+                    std::min<std::uint64_t>(banks_[bank].resident, banks_[bank].entry.count));
+                if (expert >= held && expert < banks_[bank].entry.count) {
+                    seat_index = expert - held;
+                    planned    = true;
+                }
+            }
+            if (planned && planned_index_valid(bank, seat_index)) {
+                const auto seat = seat_base_[bank] + seat_index;
                 if (seat < slot_capacity_) {
                     if (slot_bank_[seat] != bank || slot_expert_[seat] != expert) {
                         if (slot_bank_[seat] != kNone) {
@@ -3011,6 +3034,38 @@ public:
     // that home run instead of a heat ranking. The plan is made in the constructor, before any
     // stream attaches, so the flag is read without the lock.
     [[nodiscard]] bool static_seats() const noexcept { return static_seats_; }
+    // P4.2: replace the id-prefix default with an explicit per-bank seat plan (typically the profile
+    // complement: the experts the Device pool does not keep). Must be called after construction and
+    // before the first fill. The bank set sizes cannot change - the seats themselves are already
+    // reserved by plan_static_seats() - only which expert owns which page.
+    bool plan_static_seat_lists(const std::vector<std::vector<std::uint32_t>>& experts) {
+        if (!static_seats_ || experts.size() != seat_base_.size()) { return false; }
+        std::vector<std::vector<std::uint32_t>> plan(experts.size());
+        std::vector<std::vector<std::uint32_t>> index(experts.size());
+        for (std::size_t b = 0; b < experts.size(); ++b) {
+            if (experts[b].size() != seat_count_[b]) { return false; }
+            index[b].assign(static_cast<std::size_t>(banks_[b].entry.count), kAbsentSlot);
+            plan[b] = experts[b];
+            for (std::uint32_t i = 0; i < experts[b].size(); ++i) {
+                const auto expert = experts[b][i];
+                if (expert >= banks_[b].entry.count || index[b][expert] != kAbsentSlot) {
+                    return false;
+                }
+                index[b][expert] = i;
+            }
+        }
+        seat_plan_  = std::move(plan);
+        seat_index_ = std::move(index);
+        return true;
+    }
+    // P4.2: whether an explicit seat plan was installed (see plan_static_seat_lists). The default
+    // id-prefix partition has no plan and answers false.
+    [[nodiscard]] bool seat_plan_installed() const noexcept { return !seat_plan_.empty(); }
+    // The experts the plan keeps in this bank's seats, in seat order (empty for the default prefix).
+    [[nodiscard]] std::span<const std::uint32_t> static_seat_experts(std::uint32_t bank) const {
+        if (bank >= seat_plan_.size()) { return {}; }
+        return std::span<const std::uint32_t>(seat_plan_[bank].data(), seat_plan_[bank].size());
+    }
     // Each stream registers its own score vector once, at attach. Borrowed, not owned.
     void attach_scores(std::uint32_t bank, const float* scores, std::uint32_t count) {
         constexpr std::uint32_t kMaxBanks = 64;
@@ -3263,6 +3318,10 @@ private:
     std::vector<std::uint32_t> seat_base_;
     std::vector<std::uint32_t> seat_count_;
     std::vector<std::uint8_t> seat_reserved_;
+    // P4.2: optional explicit seat plan (seat -> expert) and its inverse (expert -> seat index). Empty
+    // for the default id-prefix partition.
+    std::vector<std::vector<std::uint32_t>> seat_plan_;
+    std::vector<std::vector<std::uint32_t>> seat_index_;
     // Per-bank second-chance accounting: how many of the bank's band slots were ever filled, and the
     // slots a promotion handed back (reused before the bump pointer).
     std::vector<std::uint32_t> second_chance_used_;

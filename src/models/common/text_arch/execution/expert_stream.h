@@ -280,6 +280,14 @@ public:
     // run). In the split form all three have to answer yes: a single narrow run makes the layer a
     // split layer.
     [[nodiscard]] bool fully_resident() const noexcept;
+    // P4.2: true when this step should take the flat host-leg form - decode width only, startup-fixed
+    // pool placement, and a host tier the Device can address (NINFER_TIER_ALIAS=1 published). Every
+    // expert then has exactly one fixed address: a pool seat for the run's fixed core, a host slot for
+    // the complement. The placement table is a constant, so the step needs no route ids on the host:
+    // the miss the split path would upload is an address read instead, and no per-layer ranking,
+    // residency decision or set update happens. Prefill (columns > kSplitSetUpdateTokens) is false by
+    // form, which keeps the upload-turn prefill exactly on today's path.
+    [[nodiscard]] bool host_leg_decode(int columns) const noexcept;
     [[nodiscard]] bool attached() const noexcept { return cache_ != nullptr; }
     // Host half of a split tier; null when the Device pool holds every expert.
     //
@@ -1408,6 +1416,29 @@ private:
     std::uint64_t decode_pubs_ = 0;
     std::uint64_t decode_entries_ = 0;
     std::uint64_t decode_expands_ = 0;
+    // P4.2a: the permanent-partition form (see host_leg_decode()). `host_leg_built_` means the pivot
+    // published this stream's tables; `host_leg_refused_` means the tier could not hold the run's
+    // complement (or the CPU half owns a routed expert), in which case the decode stays on the
+    // ordinary split path rather than publish a constant table that names an address for an expert
+    // nothing holds.
+    bool host_leg_built_ = false;
+    bool host_leg_refused_ = false;
+    std::uint64_t host_leg_uploads_ = 0;  // experts uploaded into their fixed pool seat at that point
+    std::uint64_t host_leg_pool_ = 0;     // experts named by pool seats, summed over the runs
+    std::uint64_t host_leg_host_ = 0;     // experts named by the pinned tier, summed over the runs
+    // Phase A of the pivot: install this stream's pool sets from the tier complement and report the
+    // complement host slots they leave behind. False = the tier holds a different count than the pool
+    // can seat, in which case the whole form is refused.
+    bool pivot_install(std::vector<std::uint32_t>& hold_slots_out);
+    // Phase C of the pivot: publish this stream's three placement tables once.
+    void pivot_publish(cudaStream_t stream);
+    // Phases A..C over every attached stream: install the pool sets, hold the tier complement,
+    // materialise the pool once and publish one table per run. The first call does the work, later
+    // calls return true without touching a table (the decode's steady state).
+    bool pivot_partition(cudaStream_t stream);
+    // Drop the pivot (called by a prefill ensure): the next decode step pivots again after the
+    // dynamic prefill path has moved the pool, so a second request starts from a true partition.
+    static void pivot_reset() noexcept;
     std::uint32_t freeze_members_ = 0;
     std::uint32_t freeze_present_ = 0;
     // Device set ∪ S covers the bank, and the placement that belongs to it has been published. Only

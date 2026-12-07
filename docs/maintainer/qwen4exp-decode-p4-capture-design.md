@@ -238,3 +238,29 @@ Strata 能到 100 t/s 靠的是**启动期固定的三条不变量**（专家地
 ### 5.7 P4.2a 永久划分（P4.2 的正确形态，Strata `load_experts_tiered` 同构）
 
 启动期做一次永久划分：每 bank 的 pool = profile 前 `resident_capacity` 个、host tier = 补集（合计 24,704 + 49,024 = 73,728 = 512×144，恰好等于全部条目）；`install`/`hold_slots`/放置表各做一次并保持整个 decode 生命周期；decode 起点做一次 pivot（填充补集页面），之后零上传、零 ids 回读、表只发一次。host 腿读地址（11.88 GB/s），未命中不再有事件等待。代价是 pivot 与预填的一次性成本，必须单独测量（不得计入 decode 稳态）。验收与 P4.2 同：96-id 逐位、gate3 GATE OK、prefill 不退位、audit 0；另报 pivot ms、decode 期上传字节/token（应为 0）、host 读字节/token。
+
+### 5.8 P4.2a 实测：永久划分把稳态 decode 推到 57.1 tok/s（2026-12-07 晚，opt-in）
+
+实现（5 文件，默认路径逐位不变）：per-bank seat plan（每个非池专家钉到固定 host 槽，`host_expert_residency.h`）；预填在加载期把补集页填好（`model_instance.cpp`）；prefill→decode 边界的**一次性 pivot**（`pivot_install/pivot_publish/pivot_partition/pivot_reset`，`expert_stream.cpp`）；decode 形态 `ensure_split` 早退（`columns==1` + 静态放置 + alias 已发布 + `NINFER_HOST_LEG!=0`）⇒ 无 ids 回读、无 per-step prepare/publish；补集槽一次性 hold 到生命周期结束。env：`NINFER_STATIC_PLACEMENT=1 NINFER_TIER_ALIAS=1 NINFER_HOST_STATIC_SEATS=1`；kill switch `NINFER_HOST_LEG=0`；调试 `NINFER_PIVOT_VERIFY` / `NINFER_PLACEMENT_TRACE`。
+
+划分：**24,704 pool + 49,024 host = 73,728 = 512×144**；每 bank pool 206/206/103、host 补集 306/306/409（按 3-run 层）。pivot 一次性：16,133 个专家 / 9,916.4 MB，**1,161.8–1,172.4 ms**（install 0.7–0.8、materialise 1,156–1,170、publish 1.1–1.8）。
+
+| 指标 | static 参考（同条件 clean 对） | P4.2a |
+|---|---|---|
+| 稳态 decode tok/s | 40.2–42.9（t18 同臂 34.3） | **57.1**（trace 对 56.5/56.8/62.9） |
+| 稳态 `host_submit` | 22.6–24.4 ms | **9.8 ms** |
+| 稳态 `gpu_span` | 23.3–24.9 ms | 17.4 ms |
+| decode 上传 / token | 有 | **0** |
+| `decode_pubs` | 138 / bank 生命周期 | **6** / bank 生命周期 |
+| `decode_expands` | 90 | 2 |
+| 96-token **含** pivot | 35.9–37.7 tok/s | 33.4–34.0（−9%，盈亏平衡 ≈112 token） |
+| prefill tok/s | 33.6–40.5 | 25.7–28.1（**−30%，未修**） |
+| 96-id sha256 | `89C4…5FDE` | 同（逐位） |
+| gate3 | GATE OK 23.0/224.4/50.4 | GATE OK 22.6/221.9/49.6、PPL 58.1452、dump `e54f9cb14ec24e33` |
+| audit | 0 | 0 |
+
+未修问题与下一步：
+1. **prefill −30%**：seat-plan tier 自身带来，pivot 代码无关——同条件 `ffn` 42.06 ms/层（columns=55）对参考 26.50；池上传读盘 **SSD 9.5 GB** 对参考 RAM 16.3 GB ⇒ 假设 32 GB pinned tier 预填挤掉了 artifact 页缓存，未证。→ **P4.2b**（预填改序/页缓存友好读、fill 的 RAM/SSD 拆分、或 prefill 侧另设布局）。
+2. **pivot 1.17 s 必须在计时窗口外**：`gate3 -MaxNew 24` 的 22.6 是含 pivot 口径；decode 稳态须另立口径（把 pivot 挂到 prefill 完成回调，或 CLI 在首 token 前显式 transition）。二次请求 re-pivot 已写未验证。
+3. 遗留僵尸：一次 clean 参考臂在 preheat 挂住（`[host] arena mapped` 后无输出，非本轮代码路径），PID 50152 占 **20.9 GB** GPU，`TerminateProcess` err 5、非管理员无法清 ⇒ 需重启/驱动重置后才能继续 GPU 测量。
+4. host 读约 **11 MB/token**（路由 1.19% × 0.645 MB），由 GEMM 内 PCIe 读自然重叠（无 copy/无 sync）；per-token 字节计数器暂无（pivot 跳过 ids 回读后 decode 路由无法 dump）。

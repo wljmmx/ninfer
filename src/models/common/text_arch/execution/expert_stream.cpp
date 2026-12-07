@@ -259,6 +259,24 @@ std::uint32_t freeze_after_for_form(bool split) {
     }
     return split ? std::uint32_t{4} : std::uint32_t{0};
 }
+
+// P4.2a: the running model's streams, so the first decode step can install the permanent partition on
+// every bank in one place instead of lazily per layer. Same lifetime discipline as the request
+// boundary above: attach() registers and ~ExpertStream() removes, and the list is intentionally never
+// destroyed. The state is 0 = dynamic path, 1 = pool sets installed, 2 = fixed tables published.
+std::mutex g_pivot_mutex;
+std::vector<ExpertStream*>& pivot_streams() {
+    static auto* streams = new std::vector<ExpertStream*>();
+    return *streams;
+}
+std::uint32_t& pivot_state() {
+    static std::uint32_t state = 0;
+    return state;
+}
+const void*& pivot_owner() {
+    static const void* owner = nullptr;
+    return owner;
+}
 } // namespace
 
 void note_expert_request_begin() {
@@ -490,6 +508,18 @@ ExpertStream::~ExpertStream() {
         if (it != streams.end()) { streams.erase(it); }
         boundary_registered_ = false;
     }
+    {
+        std::lock_guard<std::mutex> guard(g_pivot_mutex);
+        auto& streams = pivot_streams();
+        const auto it = std::find(streams.begin(), streams.end(), this);
+        if (it != streams.end()) { streams.erase(it); }
+        // A model teardown invalidates the pivot: the next Engine's streams must pivot again before
+        // its decode may use the fixed form.
+        if (streams.empty()) {
+            pivot_state() = 0;
+            pivot_owner() = nullptr;
+        }
+    }
     // The profile rows are borrowed from the live streams too, and the registry is keyed by bank:
     // a second Engine reuses bank numbers, so only drop entries that point at THIS stream's row.
     std::lock_guard<std::mutex> guard(profile_mutex());
@@ -625,6 +655,8 @@ void ExpertStream::attach(ExpertCache& cache, std::uint32_t bank, const ExpertBa
         boundary_registered_ = true;
         std::lock_guard<std::mutex> guard(g_request_boundary_mutex);
         request_boundary_streams().push_back(this);
+        std::lock_guard<std::mutex> pivot_guard(g_pivot_mutex);
+        pivot_streams().push_back(this);
     }
     if (host_ != nullptr) { host_->attach_scores(bank_, hot_score_.data(), count_); }
     for (auto& key : keys_) { key.bank = bank; }
@@ -813,6 +845,8 @@ void ExpertStream::attach_split(ExpertCache& cache, std::uint32_t gate_bank,
         boundary_registered_ = true;
         std::lock_guard<std::mutex> guard(g_request_boundary_mutex);
         request_boundary_streams().push_back(this);
+        std::lock_guard<std::mutex> pivot_guard(g_pivot_mutex);
+        pivot_streams().push_back(this);
     }
     for (std::size_t index = 0; index < banks.size(); ++index) {
         attach_split_one(index, cache, banks[index], *entries[index]);
@@ -3990,6 +4024,206 @@ void ExpertStream::freeze_split(cudaStream_t stream) {
     std::fflush(stderr);
 }
 
+// P4.2a: the permanent-partition form. The pinned tier already holds, per bank, the profile
+// complement (the seat plan seats it at construction and the preheat fills exactly those pages), so
+// the pool's fixed set is not a ranking choice any more: it is the complement of what the tier holds.
+// Asking the tier - instead of re-ranking here - is what keeps the two halves disjoint and the totals
+// at 24,704 pool + 49,024 host seats. Every expert of every run then has exactly one address for the
+// rest of the run, so each run publishes one table and the decode never ranks, installs, uploads,
+// republishes or reads the route ids back. Prefill keeps today's dynamic path (tier_alias and
+// placement_mode are decode-only) and a later prefill re-arms the pivot in ensure_split().
+bool ExpertStream::host_leg_decode(int columns) const noexcept {
+    // One token per decode step is the shape this form is measured for. A prefill chunk (or a wider
+    // decode step) keeps the upload-turn path, which is also the pivot seam: the pivot happens on the
+    // first columns==1 step, after the prefill's last chunk has been announced.
+    if (columns != 1) { return false; }
+    if (!static_placement_ || host_leg_refused_ || split_.empty() || count_ == 0) { return false; }
+    if (host_ == nullptr || host_->arena_device_base() == nullptr) { return false; }
+    if (std::getenv("NINFER_SKIP_PLACEMENT") != nullptr) { return false; }
+    const char* off = std::getenv("NINFER_HOST_LEG");
+    return off == nullptr || off[0] != '0';
+}
+
+// Phase A of the pivot: install this stream's fixed pool sets and hand back the complement host
+// slots, so the caller can hold them once for the whole run. False = the tier holds a different
+// number than the pool can seat, or a routed expert lives on the CPU half; the caller then refuses
+// the whole form, because publishing a table that names an address for an expert nothing holds
+// would be a lying mask.
+bool ExpertStream::pivot_install(std::vector<std::uint32_t>& hold_slots_out) {
+    if (host_ == nullptr || split_.empty() || count_ == 0) { return false; }
+    std::vector<std::uint32_t> host_slot(count_, HostExpertResidency::kAbsentSlot);
+    std::uint64_t pool_experts = 0;
+    std::uint64_t host_experts = 0;
+    std::uint64_t uploads = 0;
+    for (std::size_t index = 0; index < split_.size(); ++index) {
+        const auto bank  = split_[index].bank;
+        const auto seats = std::min<std::size_t>(cache_->resident_capacity(bank),
+                                                 static_cast<std::size_t>(count_));
+        host_->snapshot_slots(bank, host_slot);
+        auto& set = static_set_[index];
+        set.clear();
+        set.reserve(seats);
+        std::uint32_t held = 0;
+        for (std::uint32_t expert = 0; expert < static_cast<std::uint32_t>(count_); ++expert) {
+            if (host_slot[expert] == HostExpertResidency::kAbsentSlot) {
+                set.push_back(expert);
+            } else {
+                ++held;
+                hold_slots_out.push_back(host_slot[expert]);
+            }
+        }
+        if (set.size() != seats) {
+            std::fprintf(stderr,
+                         "[pivot] bank=%u refused: the tier holds %u experts but the pool has %zu "
+                         "seats (the seat plan must seat exactly the profile complement: "
+                         "NINFER_HOST_STATIC_SEATS=1 NINFER_EXPERT_PROFILE=...)\n",
+                         bank, static_cast<unsigned>(count_) - held, seats);
+            std::fflush(stderr);
+            return false;
+        }
+        // The CPU half's experts keep no pool seat even when the prefix names them; a partition that
+        // cannot address one of them must refuse rather than publish a table with a hole.
+        if (!split_cpu_only_[index].empty()) {
+            for (const auto expert : set) {
+                if (split_cpu_only_[index][expert] != 0) {
+                    std::fprintf(stderr, "[pivot] bank=%u refused: expert %u lives on the CPU half\n",
+                                 bank, expert);
+                    std::fflush(stderr);
+                    return false;
+                }
+            }
+        }
+        (void)cache_->set_resident_experts(bank, set, static_cast<std::uint32_t>(set.size()));
+        pool_experts += set.size();
+        host_experts += held;
+        for (const auto expert : set) {
+            if (!cache_->offset(ExpertCacheKey{bank, expert}).has_value()) { ++uploads; }
+        }
+    }
+    host_leg_pool_    = pool_experts;
+    host_leg_host_    = host_experts;
+    host_leg_uploads_ = uploads;
+    return true;
+}
+
+void ExpertStream::pivot_publish(cudaStream_t stream) {
+    for (std::size_t index = 0; index < split_.size(); ++index) {
+        publish_split_run(index, stream, true);
+    }
+    flush_pending_expands(stream);
+}
+
+bool ExpertStream::pivot_partition(cudaStream_t stream) {
+    std::lock_guard<std::mutex> guard(g_pivot_mutex);
+    auto& streams = pivot_streams();
+    if (streams.empty() || cache_ == nullptr || host_ == nullptr) { return false; }
+    const auto owner = static_cast<const void*>(cache_);
+    if (pivot_state() == 2 && pivot_owner() == owner) { return true; }
+    pivot_state() = 0;
+    pivot_owner() = owner;
+    const auto began = std::chrono::steady_clock::now();
+    for (auto* s : streams) {
+        s->host_leg_refused_ = false;
+        s->host_leg_built_   = false;
+    }
+    std::vector<std::vector<std::uint32_t>> holds(streams.size());
+    std::uint64_t pool = 0;
+    std::uint64_t host = 0;
+    std::uint64_t uploads = 0;
+    for (std::size_t i = 0; i < streams.size(); ++i) {
+        auto* s = streams[i];
+        if (s->cache_ != cache_) {
+            std::fprintf(stderr, "[pivot] refused: the registered streams belong to another model\n");
+            std::fflush(stderr);
+            for (auto* other : streams) { other->host_leg_refused_ = true; }
+            return false;
+        }
+        holds[i].clear();
+        if (!s->pivot_install(holds[i])) {
+            for (auto* other : streams) { other->host_leg_refused_ = true; }
+            std::fflush(stderr);
+            return false;
+        }
+        pool += s->host_leg_pool_;
+        host += s->host_leg_host_;
+        uploads += s->host_leg_uploads_;
+    }
+    // One rotation for the whole model: from here on the complement pages are held, so no claim can
+    // move the expert behind a published host slot. Prefill's holds are cleared; decode's are not.
+    host_->begin_layer();
+    for (const auto& hold : holds) {
+        if (!hold.empty()) { host_->hold_slots(std::span<const std::uint32_t>(hold)); }
+    }
+    const auto installed = std::chrono::steady_clock::now();
+    // Phase B: materialise the pool sets once. This is the only upload of the decode partition and
+    // the only place the pivot can stall on the expert source (SSD for its cold part).
+    std::vector<ExpertCacheKey> preload;
+    for (auto* s : streams) {
+        for (std::size_t index = 0; index < s->split_.size(); ++index) {
+            const auto bank = s->split_[index].bank;
+            for (const auto expert : s->static_set_[index]) {
+                const ExpertCacheKey key{bank, expert};
+                if (!s->cache_->offset(key).has_value()) { preload.push_back(key); }
+            }
+        }
+    }
+    std::uint64_t upload_bytes = 0;
+    for (const auto& key : preload) { upload_bytes += cache_->slot_stride(key.bank); }
+    constexpr std::size_t kPivotBatch = 256;
+    for (std::size_t off = 0; off < preload.size(); off += kPivotBatch) {
+        const auto count = std::min(kPivotBatch, preload.size() - off);
+        cache_->prepare(std::span<const ExpertCacheKey>(preload).subspan(off, count), stream);
+        // The pipeline holds one turn's copies; let it land before the next batch so the waits below
+        // stay bounded by the pipeline depth, not by the batch count.
+        cache_->wait_for_progress(stream);
+    }
+    bool ready = true;
+    for (std::uint32_t turn = 0; turn < 4096; ++turn) {
+        ready = true;
+        for (auto* s : streams) {
+            for (std::size_t index = 0; index < s->split_.size(); ++index) {
+                if (s->cache_->unready_count(s->split_[index].bank, s->static_set_[index]) != 0) {
+                    ready = false;
+                }
+            }
+        }
+        if (ready) { break; }
+        cache_->wait_for_progress(stream);
+    }
+    const auto materialised = std::chrono::steady_clock::now();
+    if (!ready) {
+        std::fprintf(stderr, "[pivot] refused: not every pool expert materialised\n");
+        std::fflush(stderr);
+        for (auto* other : streams) { other->host_leg_refused_ = true; }
+        return false;
+    }
+    // Phase C: one table per run for the rest of the run.
+    for (auto* s : streams) { s->pivot_publish(stream); }
+    for (auto* s : streams) { s->host_leg_built_ = true; }
+    pivot_state() = 2;
+    const auto published = std::chrono::steady_clock::now();
+    const auto millis = [](auto from, auto to) {
+        return std::chrono::duration<double, std::milli>(to - from).count();
+    };
+    std::fprintf(stderr,
+                 "[pivot] streams=%zu pool=%llu host=%llu uploads=%zu (%.1f MB) install=%.1f ms "
+                 "materialise=%.1f ms publish=%.1f ms total=%.1f ms\n",
+                 streams.size(), static_cast<unsigned long long>(pool),
+                 static_cast<unsigned long long>(host),
+                 static_cast<std::size_t>(preload.size()),
+                 static_cast<double>(upload_bytes) / (1024.0 * 1024.0), millis(began, installed),
+                 millis(installed, materialised), millis(materialised, published),
+                 millis(began, published));
+    std::fflush(stderr);
+    return true;
+}
+
+void ExpertStream::pivot_reset() noexcept {
+    std::lock_guard<std::mutex> guard(g_pivot_mutex);
+    pivot_state() = 0;
+    pivot_owner() = nullptr;
+}
+
 bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std::int32_t tokens,
                                 cudaStream_t stream, const std::int32_t* host_ids) {
     if (top_k <= 0 || tokens <= 0) {
@@ -3998,6 +4232,10 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // P4.1b: the A/B counters split prefill from decode without touching either path's behavior. The
     // warm-up prefill chunk is the only ensure() with tokens above the update threshold.
     decode_step_ = tokens <= kSplitSetUpdateTokens;
+    // P4.2a: a prefill keeps the dynamic path and re-arms the pivot. The fixup is cheap and correct
+    // for a second request: the next decode step re-installs the fixed sets in front of the tables it
+    // publishes, so a prefill that moved the pool cannot leave a stale permanent partition behind.
+    if (!decode_step_) { pivot_reset(); }
     // ledger 134: observation only, in the body the gate/up/down artifact actually runs. Insertions
     // only - no order, no brace, no return value is touched. NINFER_ENSURE_SPLIT=1.
     struct SplProbe {
@@ -4131,7 +4369,12 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // A tier the Device can address directly (`placement_mode`) also keeps it: the alias already
     // names the routes the pool does not hold, so re-seating there only doubles the link traffic -
     // ledger 110 measured exactly that trade at 31.1 -> 29.4 tok/s on the pinned arm.
-    const bool tier_alias = host_ != nullptr && host_->arena_device_base() != nullptr &&
+    // P4.2: form gate. The alias is published for the whole run (startup), but the host-leg FORM is
+    // decode-only: prefill's upload turn needs the live ranking and the pool-only table, and taking
+    // the alias form there is the 41.3 -> 27.0 tok/s regression Slice A measured. `decode_step_` is
+    // the same predicate the static placement path uses for a decode step.
+    const bool tier_alias = decode_step_ && host_ != nullptr &&
+                            host_->arena_device_base() != nullptr &&
                             std::getenv("NINFER_SKIP_PLACEMENT") == nullptr;
     // V13-AV: on by default, to match the cache's window. `NINFER_EXPERT_LAYER_WINDOW=0` turns
     // both off; the tier alias keeps the argument below (ledger 110) either way.
@@ -4150,6 +4393,24 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     } else {
         ++gh1_no_miss_calls_;
         ++gh1_static_calls_;
+    }
+
+    // P4.2a: the permanent partition. The first decode step of the process pivots every stream once -
+    // install the pool sets, hold the tier complement, materialise the pool, publish one table per
+    // run - and later decode steps only cross this branch. The step is fully addressable by
+    // construction (the pivot refuses if it is not), so the route ids never come back to the host and
+    // no table, set or page can move for the rest of the request. A refusal must never fail the
+    // request: the pivot has only inspected and possibly installed sets, so the step simply falls
+    // through to the ordinary split path (`host_leg_refused_` then keeps every later step there too).
+    if (host_leg_decode(tokens)) {
+        if (pivot_partition(stream)) {
+            rebase_split();
+            last_cost_ = StepCost{};
+            return true;
+        }
+        std::fprintf(stderr,
+                     "[pivot] falling back to the dynamic split path for the rest of the run\n");
+        std::fflush(stderr);
     }
 
     // port (sm_89): a pinned pool holds every expert of every run from construction, so the window
@@ -4410,7 +4671,10 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
 
     // port (sm_89): whether the pinned tier can be addressed by the Device decides whether this
     // layer must re-derive its placement every time (it must: the tier churns under a still pool).
-    const bool placement_mode = host_ != nullptr && host_->arena_device_base() != nullptr &&
+    // P4.2: the host leg is a decode FORM, not a property of the run - prefill publishes the
+    // pool-only table exactly as today (Slice A: the alias form costs prefill 35%).
+    const bool placement_mode = decode_step_ && host_ != nullptr &&
+                                host_->arena_device_base() != nullptr &&
                                 std::getenv("NINFER_SKIP_PLACEMENT") == nullptr;
 
     // A layer needs nothing when every route already has a ready image in every run - and, with a
@@ -4870,8 +5134,13 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         //
         // Decode only: a prefill chunk routes ~8x the ids per token and would churn the fixed core
         // every chunk, so token counts above kSplitSetUpdateTokens keep today's path untouched.
-        if (static_placement_ && !frozen_ && !static_host_seats_ && ring_slots[index] == 0 &&
-            !devroute_pred && tokens <= kSplitSetUpdateTokens) {
+        // P4.2: a seat plan replaces the id-prefix partition, so with one installed the fixed set may
+        // follow the same profile ranking even though the tier is in static-seat mode: the pool's
+        // profile core and the tier's profile complement are then disjoint and together cover every
+        // expert id, which is what keeps every route off the CPU half.
+        const bool planned_tier = static_host_seats_ && host_ != nullptr && host_->seat_plan_installed();
+        if (static_placement_ && !frozen_ && (!static_host_seats_ || planned_tier) &&
+            ring_slots[index] == 0 && !devroute_pred && tokens <= kSplitSetUpdateTokens) {
             auto& fixed = static_set_[index];
             if (fixed.empty()) {
                 if (ranked.empty()) {
@@ -4950,7 +5219,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             set = split_frozen_[index];
             continue;
         }
-        if (static_host_seats_) {
+        if (static_host_seats_ && decode_step_) {
             // P4.6a: the same partition freeze_split() holds to. The seat plan's `held` is the
             // bank's resident capacity and claim() addresses a seat as `expert - held`, so the
             // pool's set is exactly the id prefix of that length. Routes are deliberately NOT added

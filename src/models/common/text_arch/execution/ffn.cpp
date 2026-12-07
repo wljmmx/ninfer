@@ -1856,7 +1856,13 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
     // ledger 123: the placement vote and the pool's residency are known before the router runs, so
     // the ids read-back can be issued behind it here and consumed at the point that needs the ids.
     const bool streaming                = moe.stream != nullptr;
-    const bool resident                 = !streaming || moe.stream->fully_resident();
+    // P4.2a: the permanent-partition form is the resident form for a split stream too. Once the pivot
+    // has installed the fixed partition every route of a decode step has exactly one address - a pool
+    // seat or a held tier page - so the pass can read the whole layer and add it into the residual
+    // with no route ids on the host and no CPU half. Prefill keeps the split path: host_leg_decode()
+    // is false for columns > 1, so the upload-turn prefill stays exactly on today's path.
+    const bool resident = !streaming || moe.stream->fully_resident() ||
+                          moe.stream->host_leg_decode(columns);
     static const char* const ids_switch = std::getenv("NINFER_FETCH_IDS");
     const bool ids_requested            = ids_switch == nullptr || ids_switch[0] != '0';
     static double miss_fraction         = 0.0;

@@ -1301,6 +1301,76 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
         // pageable artifact mapping. Only experts the host tier actually keeps are answered; the rest
         // still stream from the artifact.
         instance.expert_cache->attach_arena(residency.get());
+        // P4.2: seat the tier's permanent pages with the PROFILE complement instead of the artifact's
+        // id suffix. NINFER_HOST_STATIC_SEATS already reserved one page per complement expert (the
+        // page count is the same either way); this only decides which expert owns which page, so the
+        // Device pool can keep the profile's hottest experts while everything it does not keep is
+        // still addressable at a fixed Device address for decode. A bank's plan is the top
+        // `descs[b].resident` experts of its profile row; the rest, in seat order, are the tier's.
+        bool seat_plan = false;
+        if (residency->static_seats() && !descs.empty()) {
+            const char* profile_path = std::getenv("NINFER_EXPERT_PROFILE");
+            std::FILE* profile = profile_path != nullptr && *profile_path != '\0'
+                                     ? std::fopen(profile_path, "rb")
+                                     : nullptr;
+            if (profile != nullptr) {
+                const std::uint32_t experts = descs.front().entry.count;
+                std::vector<float> rows;
+                if (experts != 0) {
+                    std::fseek(profile, 0, SEEK_END);
+                    const auto bytes = static_cast<std::size_t>(std::ftell(profile));
+                    std::fseek(profile, 0, SEEK_SET);
+                    if (bytes % (static_cast<std::size_t>(experts) * sizeof(float)) == 0) {
+                        rows.resize(bytes / sizeof(float));
+                        if (!rows.empty() &&
+                            std::fread(rows.data(), sizeof(float), rows.size(), profile) !=
+                                rows.size()) {
+                            rows.clear();
+                        }
+                    }
+                }
+                std::fclose(profile);
+                const std::size_t profile_banks = experts != 0 ? rows.size() / experts : 0;
+                if (profile_banks >= descs.size()) {
+                    std::vector<std::vector<std::uint32_t>> plan(descs.size());
+                    std::vector<std::uint32_t> order(experts);
+                    bool ok = true;
+                    for (std::size_t b = 0; b < descs.size() && ok; ++b) {
+                        const float* row = rows.data() + b * experts;
+                        std::iota(order.begin(), order.end(), 0U);
+                        std::stable_sort(
+                            order.begin(), order.end(),
+                            [row](std::uint32_t a, std::uint32_t c) { return row[a] > row[c]; });
+                        const auto held = static_cast<std::size_t>(descs[b].resident);
+                        if (held > experts) { ok = false; break; }
+                        plan[b].assign(order.begin() + static_cast<std::ptrdiff_t>(held),
+                                       order.end());
+                        std::sort(plan[b].begin(), plan[b].end());
+                    }
+                    if (ok && residency->plan_static_seat_lists(plan)) {
+                        seat_plan = true;
+                        std::size_t experts_total = 0;
+                        for (const auto& list : plan) { experts_total += list.size(); }
+                        std::fprintf(stderr,
+                                     "[host] static seat plan: profile complement, %zu banks, "
+                                     "%zu experts seated from %s\n",
+                                     plan.size(), experts_total, profile_path);
+                        std::fflush(stderr);
+                    } else {
+                        std::fprintf(stderr,
+                                     "[host] static seat plan: profile complement rejected, keeping "
+                                     "the id-prefix seats\n");
+                        std::fflush(stderr);
+                    }
+                } else {
+                    std::fprintf(stderr,
+                                 "[host] static seat plan: profile %s has %zu banks, need %zu; "
+                                 "keeping the id-prefix seats\n",
+                                 profile_path, profile_banks, descs.size());
+                    std::fflush(stderr);
+                }
+            }
+        }
         // V13-AT: the preheat. Same complement walk as the ring's load-time fill below, minus the
         // ring: fill every expert the Device does not keep, then close the tier so no later ensure
         // can evict one. This is the "装载期预热、之后不淘汰" shape - after it the per-layer read leg
@@ -1315,8 +1385,17 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                 if (count <= resident) { continue; }
                 complement.clear();
                 complement.reserve(count - resident);
-                for (std::uint32_t e = resident; e < count; ++e) {
-                    complement.push_back(static_cast<std::int32_t>(e));
+                if (seat_plan) {
+                    // P4.2: the permanent pages are the profile complement's, so the fill must name
+                    // that complement (the seat plan answers each of them with its own page).
+                    for (const auto expert :
+                         residency->static_seat_experts(static_cast<std::uint32_t>(b))) {
+                        complement.push_back(static_cast<std::int32_t>(expert));
+                    }
+                } else {
+                    for (std::uint32_t e = resident; e < count; ++e) {
+                        complement.push_back(static_cast<std::int32_t>(e));
+                    }
                 }
                 try {
                     // ensure() is the parallel fill (fill_parallel above kParallelFillFloor);
@@ -1329,9 +1408,11 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                                  refused.what());
                     std::fflush(stderr);
                 }
-                for (std::uint32_t e = resident; e < count; ++e) {
+                for (const std::int32_t expert : complement) {
                     std::uint64_t bytes = 0;
-                    if (residency->arena_image(static_cast<std::uint32_t>(b), e, bytes) != nullptr) {
+                    if (residency->arena_image(
+                            static_cast<std::uint32_t>(b),
+                            static_cast<std::uint32_t>(expert), bytes) != nullptr) {
                         ++addressed;
                         filled_bytes += bytes;
                     }
