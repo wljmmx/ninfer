@@ -170,6 +170,21 @@ int q5_a16_conformance() {
     failures += run_shape("Q5_A16", ActivationCompute::A16, make_q5_g64_fp16_weight,
                           {248320, 2560, 233U, Comparison::Sampled, true, kN248320K2560});
 
+    // Qwen4-35B vocabulary head [248320,2048]: the mirror of the 2560 head above at the 35B
+    // hidden size. 248320 = 64 * 3880 has no partial row tile and K = 2048 = 32 whole 64-wide
+    // groups equals the stored padded K, so the same two shape-generic routes admit it; the
+    // token counts walk the SIMT/MMA hand-off (8 then 9), both 128-column rungs of the
+    // row-tiled MMA, and the 512-column wave with its one-column tail, every case replaying
+    // through a captured graph (how decode runs the head). This is the only full-vocabulary
+    // projection in the 35B artifact, so a route that is wrong only for K = 2048 shows up here
+    // against the FP64 oracle. Sampling keeps the oracle to 32 rows x 32 columns, inclusive of
+    // row n-1 (last row of the final 64-row tile).
+    constexpr std::array kN248320K2048{graph(1),   graph(2),   graph(7),   graph(8),   graph(9),
+                                       graph(16),  graph(17),  graph(64),  graph(127), graph(128),
+                                       graph(129), graph(511), graph(512), graph(513)};
+    failures += run_shape("Q5_A16", ActivationCompute::A16, make_q5_g64_fp16_weight,
+                          {248320, 2048, 251U, Comparison::Sampled, true, kN248320K2048});
+
     // Qwen4Exp PLE: the n-gram projection is one [12800,2560] parent - the four key streams in
     // rows [0,10240) and the shared value in [10240,12800) - so the gate reads both Op views from a
     // single Linear. 12800 = 64 * 200 and K = 2560 is 40 whole 64-wide groups, so the shape-generic
