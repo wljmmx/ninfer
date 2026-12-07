@@ -20,6 +20,10 @@
 4. 生产口径未变：打分默认关时 decode 32.9 tok/s、`NINFER_EXPERT_PROFILE` 播种时 33.5 tok/s，96 个 id 与改动前
    **逐位一致**；三模型门禁 GATE OK。把打分无条件打开会掉到 30.8 tok/s（冻结集随分数漂移，反复重排），
    所以它是“离线学习 rank”的开关，不是运行开关。
+5. **P4.6a Slice C 根因已闭（§4.3.5）**：静态座只对「池持有 id 主场」成立，而 split 默认按热度排池集 ⇒ 前缀内
+   被丢的专家「无池槽、也无座」，`missing>0` 落 CPU 半 + host-term 合并形式（舍入序列与纯设备 epilogue 不同）即数值
+   分叉。修复后 seats+alias **96-id 逐位一致**，但 decode 只有 **10.8–10.9 tok/s**（id 前缀池集把约 2/3 路由送宿主
+   腿）⇒ 静态帧正确但无收益，旋钮保留默认关；正确且较快仍是 Slice A。
 
 ## 1. 本轮改动（唯一一处代码）
 
@@ -199,6 +203,8 @@ build-win\apps\ninfer.exe R:\model\qwen4exp\qwen4exp-iq3_xxs-v6.ninfer `
 2. 静态座 `claim()` 只返回地址、**不物化页**；且 alias 下 `covered` 短路在 install/fill 之前返回（`[spl]` 里 `upload≈0.010 ms`、无 required 键）⇒ 宿主页从未载入，GEMM 读到空缺/旧数据。真正静态帧需在冻结时物化全部补集页 = **49,024 页**（≈32–49 GB pinned，接近/超过 pinned 预算 32,018 MiB），不可行；这些页在现架构里本就按路由惰性填充。
 
 **结论**：Slice C「全静态帧」在本机同配置下证伪——33.0 tok/s 的数字与正确性不可兼得。要消掉 decode 每层的 ids 回读（11.4 ms/token 的同步，host 因此成为配速器），缺的不是静态地址映射而是**由预测驱动的异步页填充**：预测环（P4.8 已测为无暂存区空操作）→ pinned ids 暂存 → 在 GPU 算当前层时提前 fill 下一层所需页，属 P4.9 候选设计。Slice A 的 +9.4%（34.3 vs 31.6，§4.2 的 34.40±0.04 同向）保留，旋钮仍默认关。
+（根因已于 §4.3.5 定位并修复：seats+alias 96-id 逐位一致，但 decode 仅 10.8–10.9 tok/s —— “正确但无收益”，
+“快与正确不可兼得”的结论仍成立。）
 
 **回滚**：5 个源文件 `git checkout --`；重建 EXIT=0；`tools\gate3.ps1` EXIT=0（gates 绿）。日志：`.temp/p46a/frames_{off,alias,seats,frames,seats2,frames2}.log`。
 ### 4.3.1 第二次尝试：物化补集页（仍证伪，剩两个可定位缺陷）
@@ -261,6 +267,10 @@ build-win\apps\ninfer.exe R:\model\qwen4exp\qwen4exp-iq3_xxs-v6.ninfer `
 
 **由此排除**：座位规划 vs preheat 分区（§4.3.3 的疑点 i）、seat 与 offset 同源（ii）、publish `changed` 短路（iii）。结合 §4.3.3 的池数据喂入实验（内核第二腿算术正确），静态座臂的残差只剩**非寻址/非页内容**的部分：路由集合在 token 5 前后发生变化后，某些本该缺席的专家仍被判为可寻址（mask/host_flags 与真实占位不同步），或 CPU 半/合并路径在换集后未重算。
 
+**§4.3.5 修正**：这条排除不成立。探针只证明了「同一映射下 表 = slot_offset(座) = 页内容」自洽，没有验证
+「该映射是否完整覆盖池里实际持有的专家」。根因正是 **池集与座位规划的分区不同源**（池 = 热度集，座 = id 前缀补集），
+已在第六轮修复。
+
 **PPL 归因更正（重要）**：上一轮把 PPL 61.818799 归给 tier 环境是错的。逐项消融（`NINFER_MOE_ROW_BLOCK=64`、`NINFER_BUDGET_EXPERT_MB=15000`、`NINFER_UPLOAD_TURNS=8`+`UPLOAD_STAGE=1`、全部清空）**全部**得到 61.818799；alias/静态座开关也不影响。真正原因是 PPL 工具口径：冻结门禁值 58.145163 需要 `--token-topk 8`，不带该开关时同一 artifact 恒为 61.818799（3,294 token）。复现命令已补入 §5。结论：PPL 在这两个口径间不可比，静态座臂的 PPL 不可用它作判据；也解释了为什么上一轮「三臂 PPL 相同」并不代表路径无差异。
 
 **冻结 + 别名的硬约束（复测）**：`NINFER_HOST_FREEZE=1` 会把 host tier 计划抬到整份 payload（64,507 MiB），`cudaHostRegisterMapped` 被驱动拒绝（> BAR1 ≈32 GiB）并回退 unmapped，随后 `error: NINFER_HOST_FREEZE requires a device-accessible pinned arena` 退出 ⇒ 「冻结池 + 静态座 + 别名」在本机结构上不可测；别名路径只能跑非冻结配置。
@@ -268,3 +278,43 @@ build-win\apps\ninfer.exe R:\model\qwen4exp\qwen4exp-iq3_xxs-v6.ninfer `
 **本轮收尾**：全部临时探针回滚（`expert_stream.cpp`/`host_expert_residency.h` 恢复 HEAD），重建 EXIT=0，`tools\gate3.ps1` **GATE OK**（qwen4exp exact 22.3 / moe35b exact 227.2 / dense27b exact 50.4）。
 
 **下一步（最小化）**：按 AGENTS.md 写单层 op 契约（4 个专家、1 条宿主 route、FP64 oracle），先证 host 腿 GEMM 数值正确；再用同样的 oracle 覆盖「换集之后」的 mask/host_flags 快照——本轮证据把缺陷指向该快照而非 GEMM 本身。
+
+## 4.3.5 第六轮（2026-12-07 19:0x–19:3x）：根因定位——池集与座位规划必须同源；修复后 96-id 逐位一致（decode 10.8–10.9）
+
+**根因（推翻 §4.3.4 的排除）**：`plan_static_seats()` 的不变量是「池持有 id 主场 `[0, held)`，座位按
+`seat_base_ + (expert - held)` 摊排补集」，其中 `held = min(banks_[b].resident, count)` 即
+`cache_->resident_capacity(bank)`。但 split 形态默认 `freeze_split` 按 `hot_score_` 排序、`ensure_split` 的 wanted
+也按热度选集 ⇒ 池集不是 id 前缀。于是 id < held 但被热度排序丢掉的专家：`claim()` 的静态分支只接
+`expert >= held`；动态分支在 `used_dynamic_` 已满时返回 `kNone` ⇒ 无池槽、无座 ⇒ `missing > 0`。实测
+（`.temp/p85/r1_trace.log`，seats+alias 8-token 臂）：prefill 每层 `addressable=494–519/550`（`[split-form]` 汇总
+541.05/550），即每层约 30–56 条路由落 CPU 半 + `moe_merge_host_term` 合并。合并路径把残余拆成
+「BF16 residual → host term → device term，各一次 RNE」，与纯设备 epilogue 的舍入序列不同；单层差异极小，但
+KV 逐 token 放大，故首差出现在 token 5。§4.3.4 的 7,776 行探针只验了「设备表 = slot_offset(座) = 页内容」在
+同一映射下自洽，没有验「映射覆盖是否完整 vs 池实际持有谁」，因此把分区不同源误判为已排除。
+
+**修复**（3 个源文件，默认路径逐字不变）：`ExpertStream::attach_host` 记
+`static_host_seats_ = host_->static_seats()`（tier 在构造期就决定了座位计划）；`freeze_split()` 在该模式下不做
+热度排序（id 序 ⇒ 前缀集）；`ensure_split()` 的 wanted 在该模式下直接取 `[0, resident_capacity(bank))`，
+不额外塞路由——路由本来就有永久座，池集与座位规划/preheat 同源，宿主页不需要重物化。
+
+**测量**（fresh env，见 §5；日志 `.temp/p85/{f1,f2}_seats_alias.log`）：
+
+- 96-id 与冻结参考**逐位一致**（`760 1156 369 9859 264 4145 3296 883 … 321 318 258`，两次运行 `MATCH=True`）。
+- run1/run2：prefill **9.5 / 9.4 tok/s**，decode **10.9 / 10.8 tok/s**（model elapsed 14.7/14.8 s，prompt 57 tok，
+  生成 96）。
+- `[split-form] addressable=550.00 of 550.00 routes/layer (host_routes=367)`（首个 prefill 采样；坏臂为
+  541.05/550、`host_routes=0`），decode `10.00/10.00`、`host_routes` 每层 4–10 ⇒ 约 2/3 的路由由宿主页就地服务，
+  host 腿成为配速项，正确静态帧的上限≈11 tok/s。前几条 prefill 层 `[spl] fill=6.8–14.3 ms/层`。
+- `tools\gate3.ps1 -Model all -Ppl`：**GATE OK**（qwen4exp 22.0 exact / moe35b 221.5 exact / dense27b 49.4 exact /
+  PPL 58.1452、dump `e54f9cb14ec24e33`）；`tools\audit_model_boundaries.ps1`：0 violations。
+
+**结论修正**：Slice C 根因不是 §4.3 点 2 的「页从未载入」，也不是 §4.3.4 的「非寻址残差」，而是**池集必须与
+座位规划同源**。修复后全静态座 + 别名配置**可以做到 96-id 逐位正确**，但 id 前缀池集把约 2/3 路由送到宿主腿，
+decode 上限≈11 tok/s，远低于 §4.3 的 ≥90 验收 —— 因此「快与正确不可兼得」仍成立，只是从「证伪」变成
+「已定位：正确配置存在，但无收益」。要拿回 §4.2 的 33–34 tok/s，池必须持有热度集；此时静态座需要按热度补集
+物化全部 49,024 页（§4.3 已论证不可行）。所以 P4.6a 旋钮保留默认关，收益路径仍是 Slice A（alias + 动态填充）
+加预测驱动异步页填充（P4.9）。
+
+**复现**：基础 env 同 §4.2，另加 `NINFER_TIER_ALIAS=1 NINFER_HOST_STATIC_SEATS=1`，96-token 命令同 §5；期望启动行
+`[host] static seats: 49024 experts pinned to fixed slots, 144 banks, refused=0`、`[host] tier alias: published … over
+32018 MiB`，且 96-id 与参考逐位一致。

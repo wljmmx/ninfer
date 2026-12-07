@@ -522,6 +522,9 @@ ExpertStream::~ExpertStream() {
 void ExpertStream::attach_host(std::shared_ptr<HostExpertResidency> host) noexcept {
     host_      = host.get();
     host_weak_ = std::move(host);
+    // P4.6a: the tier's seat plan (if it made one) fixes where the complement lives, so this stream
+    // has to keep the pool's set on the id home run the plan assumes. See static_host_seats_.
+    static_host_seats_ = host_ != nullptr && host_->static_seats();
     // Q53: the second-chance band's admission compares this bank's score against the occupant it would
     // displace, so the tier needs the ranking. The vector is allocated once in the constructor, so
     // the pointer stays valid for the stream's life. On the three-run form every run is its own tier
@@ -3834,10 +3837,17 @@ void ExpertStream::freeze_split(cudaStream_t stream) {
     if (frozen_ || cache_ == nullptr) { return; }
     std::vector<std::uint32_t> ranked(count_);
     std::iota(ranked.begin(), ranked.end(), 0U);
-    std::stable_sort(ranked.begin(), ranked.end(), [&](std::uint32_t a, std::uint32_t b) {
-        // V10-14: heat first, the cold-start prior breaking the tie, the id keeping a run reproducible.
-        return precedes(a, b, hot_score_, cold_rank_);
-    });
+    // P4.6a: on a tier with permanent host seats the seat plan already fixed the partition as
+    // "pool holds [0, held), the seats hold the rest", so the pool's set is the id prefix - ranking
+    // by heat here would leave experts below `held` that the ranking dropped with neither a pool
+    // slot nor a seat (the tier has no dynamic slack left to fill them), and the layer would fall
+    // to the CPU-half form. The ranking stays the default on every tier without a seat plan.
+    if (!static_host_seats_) {
+        std::stable_sort(ranked.begin(), ranked.end(), [&](std::uint32_t a, std::uint32_t b) {
+            // V10-14: heat first, the cold-start prior breaking the tie, the id keeping a run reproducible.
+            return precedes(a, b, hot_score_, cold_rank_);
+        });
+    }
     std::vector<ExpertCacheKey> preload;
     for (std::size_t index = 0; index < split_.size(); ++index) {
         const auto bank_seats = std::min<std::size_t>(
@@ -4742,6 +4752,30 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         set.reserve(capacity[index]);
         if (frozen_ && !split_frozen_[index].empty()) {
             set = split_frozen_[index];
+            continue;
+        }
+        if (static_host_seats_) {
+            // P4.6a: the same partition freeze_split() holds to. The seat plan's `held` is the
+            // bank's resident capacity and claim() addresses a seat as `expert - held`, so the
+            // pool's set is exactly the id prefix of that length. Routes are deliberately NOT added
+            // on top: a route the pool does not hold already has a permanent seat (that is what the
+            // plan buys), and seating it here would evict a prefix member the plan still prices a
+            // seat for - which is the hole this fixes. The prefix is also what the tier preheated,
+            // so the pages and the mapping name the same expert without a copy.
+            const auto seats = std::min<std::size_t>(
+                cache_->resident_capacity(split_[index].bank), static_cast<std::size_t>(count_));
+            set.resize(seats);
+            std::iota(set.begin(), set.end(), 0U);
+            split_prev_[index] = wanted[index];
+            if (index == 0) {
+                for (std::size_t i = 0; i < values; ++i) {
+                    const auto expert = static_cast<std::size_t>(route_ids[i]);
+                    if (expert < seats && (split_cpu_only_[index].empty() ||
+                                           split_cpu_only_[index][expert] == 0)) {
+                        ++inside_gate;
+                    }
+                }
+            }
             continue;
         }
         std::fill(chosen.begin(), chosen.end(), false);

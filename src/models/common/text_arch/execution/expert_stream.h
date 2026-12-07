@@ -1365,6 +1365,11 @@ private:
     // policy branch, so a covered layer never reached the freeze at all.
     bool freeze_mode_ = false;
     bool static_frozen_ = false;
+    // P4.6a: the attached tier planned permanent host seats (NINFER_HOST_STATIC_SEATS). Those seats
+    // cover the id complement of the pool's home run, so the pool's placement set is pinned to the id
+    // prefix - freeze_split() and ensure_split() both use the id as the key in this mode. Set in
+    // attach_host() from the residency, which decides the plan in its constructor.
+    bool static_host_seats_ = false;
     std::uint64_t freeze_clock_ = 0;
     std::uint32_t freeze_after_ = 0;
     // Re-select after this many ensure() calls in the frozen state (0 = never). The set chosen from

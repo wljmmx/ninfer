@@ -3004,6 +3004,13 @@ private:
         return score_bank_[bank][expert];
     }
 public:
+    // P4.6a: whether the seat plan partitioned the tier. plan_static_seats() gives each bank the id
+    // complement of the pool's home run as permanent pages, so `claim()` addresses a seat as
+    // `seat_base_ + (expert - held)`. That is only the right page while the pool really holds
+    // `[0, held)`; a stream attached to this tier therefore has to keep its placement set equal to
+    // that home run instead of a heat ranking. The plan is made in the constructor, before any
+    // stream attaches, so the flag is read without the lock.
+    [[nodiscard]] bool static_seats() const noexcept { return static_seats_; }
     // Each stream registers its own score vector once, at attach. Borrowed, not owned.
     void attach_scores(std::uint32_t bank, const float* scores, std::uint32_t count) {
         constexpr std::uint32_t kMaxBanks = 64;
