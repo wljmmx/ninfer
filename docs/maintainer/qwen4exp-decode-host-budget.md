@@ -393,3 +393,24 @@ fill 实际带宽 = 254 MB / 12.9 ms ≈ 19.7 GB/s  ≈ 本机单线程 memcpy �
    "每层 3.2 MB 的按需读并与其 0.24 ms 计算重叠"。
 
 验收线不变：`host_submit ≤ 12 ms` 且 `wait ≥ 3 ms`（证明 GPU 在等数据，而不是主机在驱动），24-id 逐位。
+
+## 十二、P3.7 静态落位：能装下的才是地址，装不下的仍是流
+
+P3.7 的目标是"专家地址全程不变"：池与宿主张量一次性按 rank 分配，之后任何一层都不再搬动专家，这样解码一步就不需要取宿主的字节，P4.6a 的零拷贝才成立。实现（`NINFER_PLACE_STATIC=1`，默认关闭）：
+
+- `src/core/expert_cache.cpp` 的 `Impl::set_resident` 在静态模式下**第一次调用时装好冻结集，之后每次直接返回 false**：不跑 keep/evict 扫描，不释放槽位，generation 不动，调用方看到 `moved=false` 也就不再重发表。冻结集取本层策略允许座位的 3/4（留 1/4 给当步的漏项），按专家下标等距抽样，确定性且与模型无关。
+- `src/models/qwen3_5/execution/host_expert_residency.h` 的 `plan_static_seats()` 把 `NINFER_PLACE_STATIC` 视为同时开启 `NINFER_HOST_STATIC_SEATS`：池这一半冻结了，宿另一半必须一起冻结，否则一半地址仍然是动的。
+
+实测（同一二进制，args `--max-new 96 --greedy --kv-dtype fp8 --max-context 2048`，环境 `NINFER_BUDGET_EXPERT_MB=15000` 等）：
+
+| 配置 | 24-id | decode | 结论 |
+|---|---|---|---|
+| 默认（关） | 逐位一致 | 21.8（24-token 门禁）/ 32 tok/s（96 token） | 基线未变 |
+| `PLACE_STATIC=1` | **逐位一致** | **2.9 tok/s** | 池冻结后漏项走窗口回填，`[tier-backfill] evictions=12832 seats=0` |
+| `PLACE_STATIC=1` + `FULL_PIN=1` + 21 GiB | — | **6.9 tok/s** | 别名可达（`dev==host`），但 `[preheat] tier fill … refused: every slot is in flight` |
+
+根因是容量，不是代码：宿主张量要覆盖池装不下的全部专家需要 **49,024 个 1 MiB 槽 ≈ 48 GiB**（`[budget] experts: gpu=24704 host_cache=49024 slots`），而本机的约束是 21–23 GiB。21 GiB 时张量连填满都做不到（`every slot is in flight`），`plan_static_seats` 自己就退回窗口缓存，于是"冻结的池 + 会搬家的张量"= 最坏的组合：漏项既没有稳定地址，也没有充足的搬运通道。
+
+**结论（P3.7 完成，结论为否证）**：本机在 21 GiB 上限下无法为 73,728 个专家建立静态地址空间，`PLACE_STATIC` 保持默认关闭；P4.6a 的"整步 capture + 零拷贝宿主"因此缺少前提，不能按原样开工。可走的路只有两条，都需要重新定目标：
+1. 只对"池 24,704 + 张量前 21,000"共约 **45,700（62%）** 的专家做静态地址，其余 38% 继续流式；收益上限由这 62% 决定，仍需 P4.6a 的零拷贝读出。
+2. 换更小的量化/模型使 payload ≤ 池 + 张量，也就是回到"装得下"的情形——那时 capture 本来就能开（27B 的实测就是 `host_submit=0.1 ms`）。

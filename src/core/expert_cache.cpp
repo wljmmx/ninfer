@@ -824,6 +824,13 @@ std::vector<std::uint64_t> bank_generation;
     // does, so a boundary re-placement cannot make the per-step check fail.
     std::vector<std::uint64_t> hot_gen, step_gen, prefetch_gen;
     std::vector<std::vector<std::uint32_t>> prev_hot; // sorted hot set at the last decision
+    // P3.7: static placement. When armed, a bank's resident set is decided once (stride-sampled
+    // over the bank's experts, clamped to the seats the policy already allows) and never re-seated,
+    // so every expert the pool holds keeps one slot for the whole process. A route that misses the
+    // frozen set is served by the host leg (P4.6a) instead of evicting a resident.
+    bool static_place = false;
+    std::vector<std::vector<std::uint32_t>> static_set; // bank -> frozen resident list
+    std::vector<std::uint8_t> static_ready;             // bank -> installed once
     // Q30/P6: the prediction region - slots reserved at the top of the pool, never handed to a
     // resident set. Separate from the spill ring on purpose: the ring holds exactly this step's
     // misses (C1) and is sized from the widest step (B4), while predictions belong to the NEXT layer;
@@ -2022,6 +2029,10 @@ std::vector<std::uint64_t> bank_generation;
             }
         }
     }
+    // P3.7 (NINFER_PLACE_STATIC): decide each bank's resident set once and never re-seat it, so the
+    // pool's addresses are constant for the process and the host leg can be addressed instead of
+    // evicted. Off by default: the window/hot policies stay the default for every other artifact.
+    static_place = std::getenv("NINFER_PLACE_STATIC") != nullptr;
             ring_keep_   = std::getenv("NINFER_RING_KEEP") != nullptr;
             std::vector<std::size_t> order; // non-resident banks, in id-layout order
             order.reserve(banks.size());
@@ -2689,6 +2700,35 @@ std::vector<std::uint64_t> bank_generation;
             if (!pinned_home) { (void)place_window(bank, want); }
         }
         auto& slots = slot_of[bank];
+        // P3.7: the frozen set is installed on the first call and every later request is refused.
+        // Refusing early is what keeps the addresses constant: no keep/evict scan runs, so no slot
+        // is released and no generation moves. The caller sees moved=false and does not republish.
+        if (static_place) {
+            if (static_ready.size() <= bank) {
+                static_ready.resize(bank + 1, 0);
+                static_set.resize(bank + 1);
+            }
+            if (static_ready[bank] != 0) { return false; }
+            if (static_set[bank].empty()) {
+                // Three quarters of the seats go to the frozen set; the rest stays free so a miss
+                // can still be staged for this step. P4.6a removes the need for that headroom by
+                // reading the host body in place.
+                const auto want = static_cast<std::uint32_t>(experts.size()) * 3 / 4;
+                const auto count = std::min<std::uint32_t>(want, static_cast<std::uint32_t>(slots.size()));
+                static_set[bank].reserve(count);
+                if (count >= slots.size()) {
+                    for (std::uint32_t e = 0; e < count; ++e) { static_set[bank].push_back(e); }
+                } else {
+                    for (std::uint32_t i = 0; i < count; ++i) {
+                        static_set[bank].push_back(static_cast<std::uint32_t>(
+                            (static_cast<std::uint64_t>(i) * slots.size()) / count));
+                    }
+                }
+            }
+            static_ready[bank] = 1;
+            experts = std::span<const std::uint32_t>(static_set[bank].data(), static_set[bank].size());
+            hot_count = UINT32_MAX;
+        }
         std::vector<std::uint32_t> wanted;
         wanted.reserve(experts.size());
         std::vector<bool> keep(slots.size(), false);

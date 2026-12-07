@@ -2662,6 +2662,9 @@ private:
     void plan_static_seats() {
         static const bool enabled = [] {
             const char* value = std::getenv("NINFER_HOST_STATIC_SEATS");
+        // P3.7: the pool half being frozen implies the host half is too - a static pool that still
+        // churns the tier would move half the addresses.
+        if (value == nullptr && std::getenv("NINFER_PLACE_STATIC") != nullptr) { value = "1"; }
             return value != nullptr && !(value[0] == '0' && value[1] == '\0');
         }();
         if (!enabled) { return; }
