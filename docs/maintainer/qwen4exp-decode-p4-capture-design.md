@@ -217,3 +217,24 @@ Strata 能到 100 t/s 靠的是**启动期固定的三条不变量**（专家地
 **结构性矛盾**：`30/48` 层 decode 只发布 3 次后不再发布（publish-once 成立），但 **18/48 层的第三 run 只有 103 座**（routed union 可达 245），固定集覆盖不了 union，只能以 admit 换出，故 607→≤3、123→≤3 两条验收不可达。这是 pool 分区产能问题，不是本模式问题。出路：(a) 更大/均衡 pool 预算使所有 run ≥ routed-union（≈245 座，~1.7×），或 (b) **P4.2 host 腿发布**，让未命中不再重发 GPU 表。取 (b)：静态集让 `tier_usable` 切换干净，与 hy4 “地址固定、只翻 16 B 表”同构。
 
 决定：保持 opt-in（默认关）；默认臂 gate3 **GATE OK**（qwen4exp 23.3/ids exact、moe35b 221.4、dense27b 49.6、PPL 58.1452）；P4.2 完成后评估默认开启与 35B/dense 覆盖。
+
+### 5.6 P4.2 实测：host 腿“单独发布”不成立（2026-12-07 晚）
+
+本轮实现（未提交，工作区 WIP，默认路径逐位不变）：form gate `tier_alias = decode_step_`；一次性 `build_host_leg_flat()`；profile seat plan（pool = profile 核心、host = profile 补集，`host_expert_residency.h` + `model_instance.cpp`）。正确臂 96-id 全部逐位（`89C4…5FDE`），`gate3 -Model all -Ppl` GATE OK（23.0/224.4/50.4，PPL 58.1452），audit 0 violations。
+
+| 臂 | ids | prefill tok/s | decode tok/s | 稳态 host_submit | decode_pubs |
+|---|---|---|---|---|---|
+| static only（t18，参考） | exact | 38.6 | 34.3 | 17.7–17.9 ms | 11.6/token |
+| +alias+seat plan，leg off（t16） | exact | 24.5 | 26.5 | 22.2 ms | 11.6/token |
+| +alias，无 seat plan（t17） | exact | 33.2 | 34.2 | host 腿拒绝（tier 231–328 > pool 206） | 11.6/token |
+| flat host leg engaged（t13） | **错**（`760 45531…`） | 16.0 | — | — | — |
+| static seats 无 plan（t15） | exact | 31.5 | 10.9 | — | — |
+
+三个测量到的阻塞：
+1. **正确 host 腿需要 pool∪host = 每 bank 512 的补集划分**。host tier 若按 id 后缀，与 profile 池集重叠 ⇒ 构建拒绝（t17），或缺口落 CPU-half ⇒ ids 分叉。seat plan 能造补集，但其页面在 decode 起点是冷的：12.06 GB SSD 读，prefill/decode −10/−12 tok/s。
+2. **发布一次不可达**：Device pool 装不下 48 层各自的固定集（每 bank 容量≈一层集），每层 install 重落座共享槽 ⇒ 所有正确臂的 `decode_pubs` 都是 11.6/token（t16/t17/t18 均 1,114/96 token），变的是 changed entries（30.5k→67.2k）。
+3. **上传也跳不掉**：一次性构建 + 不做 per-step prepare（t13）得到数值错误的表 ⇒ ids 回读（0.28–0.36 ms/层）在所有正确臂都留在路径上，`host_submit` 从未低于 22 ms。
+
+### 5.7 P4.2a 永久划分（P4.2 的正确形态，Strata `load_experts_tiered` 同构）
+
+启动期做一次永久划分：每 bank 的 pool = profile 前 `resident_capacity` 个、host tier = 补集（合计 24,704 + 49,024 = 73,728 = 512×144，恰好等于全部条目）；`install`/`hold_slots`/放置表各做一次并保持整个 decode 生命周期；decode 起点做一次 pivot（填充补集页面），之后零上传、零 ids 回读、表只发一次。host 腿读地址（11.88 GB/s），未命中不再有事件等待。代价是 pivot 与预填的一次性成本，必须单独测量（不得计入 decode 稳态）。验收与 P4.2 同：96-id 逐位、gate3 GATE OK、prefill 不退位、audit 0；另报 pivot ms、decode 期上传字节/token（应为 0）、host 读字节/token。
