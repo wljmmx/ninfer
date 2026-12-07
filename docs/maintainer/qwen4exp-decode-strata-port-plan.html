@@ -242,6 +242,10 @@ footer{margin-top:46px;padding-top:16px;border-top:1px solid var(--line);color:v
 <tr><td>P2.2</td><td>搬实现：<code>PleTableSource : ple::TableSource</code>、<code>PleTextStage : ple::Stage</code>，工厂迁 <code>common/ple_stage.cpp</code> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></td><td>类型耦合 <b>= 0</b>；include 剩 3 处（QSA 执行 → P2.5 / 解析+加载 → P2.6）</td></tr>
 <tr><td>P2.3</td><td>集中注册：<code>registry.h</code> 的 <code>Architecture</code> / <code>Identity</code> / <code>text_binding_rules()</code> 已是唯一派发表，不新增间接层 <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></td><td>新增架构只改一处 → <b>现状即满足</b></td></tr>
 <tr><td>P2.4</td><td>提交 <code>refactor(models): give qwen4exp its own execution engine</code>（<code>50d192393</code>） <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></td><td>模型/应用 93+8 obj 清除后重编 116 targets 绿；gate3 三模型 + PPL + 4K 全绿</td></tr>
+<tr><td>P2.5</td><td>qwen4exp 不再依赖 qwen3_5：把 QSA plan inputs（<code>qsa_geometry</code> / <code>qsa_index_blocks_per_page</code> / <code>qsa_plan_inputs</code> / <code>qsa_indexer_workspace_bytes</code> / <code>qsa_sparse_gqa_workspace_bytes</code>）搬进 <code>src/models/qwen4_exp/execution/qsa.h</code>，<code>startup.cpp</code> 改为只认中性接口</td><td>未开始（审计纠偏）</td><td></td></tr>
+<tr><td>P2.6</td><td>加载与配置派发下沉：<code>qwen3_5/config.cpp</code>、<code>load.cpp</code> 只走 <code>registry.cpp</code> 的表（<code>text_binding_rules</code> / <code>open_ple_table</code>），不再直接引用 qwen4exp 的 loader</td><td>未开始（审计纠偏）</td><td></td></tr>
+<tr><td>P2.7</td><td>引擎逻辑独立（反向 16 处 include）：<code>Config</code> / <code>TextConfig</code> / <code>Workspace</code> / <code>Diagnostics</code> / <code>TextBinding</code> / <code>Bindings</code> / <code>Attention</code> 的中性契约移到 <code>src/models/common/</code>，两个家族各自实现；qwen4exp 不再 include <code>models/qwen3_5/execution/*</code></td><td>未开始（新增）</td><td></td></tr>
+<tr><td>P2.8</td><td>调度流程独立：qwen4exp 拥有自己的 <code>program/</code> + <code>planning/</code>（层序列、PLE 窗口、QSA 计划、capture 决策），不再由 qwen3_5 的 <code>TextStage</code>/<code>Program</code> 驱动</td><td>未开始（新增）</td><td></td></tr>
 </tbody>
 </table>
 <pre><code>src/models/registry.cpp    架构名 → { 配置解析器, Program 工厂 }  ← 唯一分派点
@@ -288,6 +292,10 @@ src/models/qwen4_exp/      仅 Qwen4Exp（execution / program / load / state / p
 <li data-id="P2.2"><input type="checkbox" checked><label>P2.2 实现留在家族内，<code>qwen3_5</code> 只引用 <code>ple::</code></label></li>
 <li data-id="P2.3"><input type="checkbox" checked><label>P2.3 <code>registry</code> 单一派发表（现状即满足）</label></li>
 <li data-id="P2.4"><input type="checkbox" checked><label>提交 <code>refactor(models): give qwen4exp its own execution engine</code></label></li>
+<li data-id="P2.5"><input type="checkbox"><label>P2.5 qwen4exp 不再依赖 qwen3_5：把 QSA plan inputs（qsa_geometry / qsa_index_blocks_per_page / qsa_plan_inputs / qsa_indexer_workspace_bytes / qsa_sparse_gqa_workspace_bytes）搬进 src/models/qwen4_exp/execution/qsa.h，startup.cpp 改为只认中性接口</label></li>
+<li data-id="P2.6"><input type="checkbox"><label>P2.6 加载与配置派发下沉：qwen3_5/config.cpp、load.cpp 只走 registry.cpp 的表（text_binding_rules / open_ple_table），不再直接引用 qwen4exp 的 loader</label></li>
+<li data-id="P2.7"><input type="checkbox"><label>P2.7 引擎逻辑独立（反向 16 处 include）：Config / TextConfig / Workspace / Diagnostics / TextBinding / Bindings / Attention 的中性契约移到 src/models/common/，两个家族各自实现；qwen4exp 不再 include models/qwen3_5/execution/*</label></li>
+<li data-id="P2.8"><input type="checkbox"><label>P2.8 调度流程独立：qwen4exp 拥有自己的 program/ + planning/（层序列、PLE 窗口、QSA 计划、capture 决策），不再由 qwen3_5 的 TextStage/Program 驱动</label></li>
 </ul>
 </div>
 </details>
