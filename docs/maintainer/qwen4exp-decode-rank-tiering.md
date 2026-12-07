@@ -169,3 +169,24 @@ build-win\apps\ninfer.exe R:\model\qwen4exp\qwen4exp-iq3_xxs-v6.ninfer `
 ```
 环境：`NINFER_UPLOAD_TURNS=8 NINFER_UPLOAD_STAGE=1 NINFER_EXPERT_LAYER_WINDOW=1 NINFER_MOE_ROW_BLOCK=64 NINFER_BUDGET_EXPERT_MB=15000 NINFER_ENSURE_SPLIT=1 NINFER_EXPERT_PROFILE=.temp\p37\profile3.bin`。
 日志：`.temp/p46a/{alias1,pair_{1..3}_{off,on}}.log`、`.temp/p46a/pair.csv`。
+
+## 4.3 Slice C 实测（P4.6a）：全静态帧证伪——快的数字与正确性不可兼得
+
+**设想**：当「设备池集冻结 + 宿主 tier 永久席位覆盖补集 + 三 run 的 placement 全非 absent」同时成立时，帧是常量，decode 层不再需要路由 id 与掩码，`ensure_static()` 即整层调用。实现（已回滚，仅留记录）：`expert_stream.h` 加 `static_frames_ready()/ensure_static()` 与 `frames_full_`；`publish_split_run` 掩码循环累计 absent 数写 `frames_full_`；`freeze_mode_` 在 `NINFER_HOST_STATIC_SEATS` 下隐含开启；`ffn.cpp` 在 `NINFER_STATIC_FRAMES=1 && columns==1` 时跳过读回/掩码、改调 `ensure_static()`。
+
+**实测（96-token 贪心，v6 iq3_xxs，同机同 env，日志 `.temp/p46a/frames_*.log`）**：
+
+| 臂 | env 增量 | decode tok/s | prefill tok/s | 96 id |
+|---|---|---|---|---|
+| off | — | 31.6 | — | 基准 |
+| alias（= Slice A） | `NINFER_TIER_ALIAS=1` | 34.3 | 26.7 | 参考 |
+| seats | alias + `NINFER_HOST_STATIC_SEATS=1` | 4.6 | 21.3 | **乱码** |
+| frames | seats + `NINFER_STATIC_FRAMES=1` | 4.9 | 22.3 | **乱码** |
+
+**两处根因，逐步排除**：
+1. `freeze_split` 按 `hot_score_` 把池集换成非 id 前缀，而静态座按前缀规划（`claim()` 用 `expert - held`，`host_expert_residency.h:2761-2780`；`plan_static_seats()` 用 `banks_[b].resident` 得 held，`:2666-2725`）⇒ 映射全错。改为静态座时跳过热度排序、冻结 artifact 自身 rank 序（前缀），seats 版 4.6 → 9.8 tok/s、frames 版 4.9 → 33.0 tok/s，但 id 仍退化为 `760 1156 369 264 264 220 16 16 …`。
+2. 静态座 `claim()` 只返回地址、**不物化页**；且 alias 下 `covered` 短路在 install/fill 之前返回（`[spl]` 里 `upload≈0.010 ms`、无 required 键）⇒ 宿主页从未载入，GEMM 读到空缺/旧数据。真正静态帧需在冻结时物化全部补集页 = **49,024 页**（≈32–49 GB pinned，接近/超过 pinned 预算 32,018 MiB），不可行；这些页在现架构里本就按路由惰性填充。
+
+**结论**：Slice C「全静态帧」在本机同配置下证伪——33.0 tok/s 的数字与正确性不可兼得。要消掉 decode 每层的 ids 回读（11.4 ms/token 的同步，host 因此成为配速器），缺的不是静态地址映射而是**由预测驱动的异步页填充**：预测环（P4.8 已测为无暂存区空操作）→ pinned ids 暂存 → 在 GPU 算当前层时提前 fill 下一层所需页，属 P4.9 候选设计。Slice A 的 +9.4%（34.3 vs 31.6，§4.2 的 34.40±0.04 同向）保留，旋钮仍默认关。
+
+**回滚**：5 个源文件 `git checkout --`；重建 EXIT=0；`tools\gate3.ps1` EXIT=0（gates 绿）。日志：`.temp/p46a/frames_{off,alias,seats,frames,seats2,frames2}.log`。
