@@ -264,3 +264,38 @@ Strata 能到 100 t/s 靠的是**启动期固定的三条不变量**（专家地
 2. **pivot 1.17 s 必须在计时窗口外**：`gate3 -MaxNew 24` 的 22.6 是含 pivot 口径；decode 稳态须另立口径（把 pivot 挂到 prefill 完成回调，或 CLI 在首 token 前显式 transition）。二次请求 re-pivot 已写未验证。
 3. 遗留僵尸：一次 clean 参考臂在 preheat 挂住（`[host] arena mapped` 后无输出，非本轮代码路径），PID 50152 占 **20.9 GB** GPU，`TerminateProcess` err 5、非管理员无法清 ⇒ 需重启/驱动重置后才能继续 GPU 测量。
 4. host 读约 **11 MB/token**（路由 1.19% × 0.645 MB），由 GEMM 内 PCIe 读自然重叠（无 copy/无 sync）；per-token 字节计数器暂无（pivot 跳过 ids 回读后 decode 路由无法 dump）。
+
+### 5.9 P4.2c 锁定预算：static 臂 29,073 MiB mapped、默认臂保持全 pin（2026-12-08 凌晨，opt-in）
+
+动机：§5.8 的 static 臂以 32,018 MiB pinned prefix 启动，`[ctl] host split: free=11619 MiB | expert-arena=32018 MiB (reserve 8192 MiB) - OVERCOMMITS FREE RAM`；三小时内出现两次整机无响应（WHEA-Logger id 3 硬件事件 ×2，均需重启）和一次僵尸 CUDA 上下文（`taskkill /F` 报成功但内核对象残留、无管理员无法 `--gpu-reset`，之后任何 CUDA 初始化 0 CPU 死等）。本机 64 GB RAM 上 32 GB 锁定 + 8 GB reserve 必然挤压 WDDM 与页缓存。
+
+Strata 的依据：`STRATA_ARENA_PIN_GIB` Windows 默认 **29**（`docs/DETAILS.md:295`；`pinned.cu:1088` 把单次 `cudaHostRegister` 按预算切段，`:614` 未用段 unregister 释放），`STRATA_RESIDENT_PIN=0` 的 pageable 变体只差 −1.3…4.7%。同一 29 GiB 成为本块的锁预算。
+
+**实现**（2 文件，默认路径逐位不变）：`host_expert_residency.h::slot_bytes_for` 在 `NINFER_HOST_STATIC_SEATS` 下把槽块从 128 KiB 降到 32 KiB（49,024 座 × 每座 padding：28,034 MiB 专家字节 → 29,073 MiB 槽位，原先 128 KiB 对齐是 32,018 MiB）、`kMaxClasses` 4→8（32 KiB 块让本 artifact 出现 5 种槽宽）、`NINFER_HOST_SLOT_ALIGN_KB` 可 A/B；`model_instance.cpp::attach_expert_cache` 的 `mapped_alias = NINFER_TIER_ALIAS || NINFER_HOST_STATIC_SEATS`，仅该臂把 payload 夹到锁预算（默认 29 GiB，`NINFER_HOST_ARENA_GIB` 覆盖），默认臂继续全 pin 32,018。
+
+**三臂实测**（96 tokens，条件同 §5.8，`Start-Process -NoNewWindow -Wait` 重定向；每臂 3 次）：
+
+| 臂 | pin / payload | prefill tok/s | decode tok/s | 判定 |
+|---|---|---|---|---|
+| cap29（tier 砍到 29,696） | `pinned=29696 whole=1` | 32.8 / 33.1 / 33.3 | 30.4 / 25.3 / 30.2 | **回归**：tier 变小、命中率下降 |
+| nocap32（基线） | `pinned=32018 whole=1` | 36.2 / 37.6 / 35.7 | 31.9 / 33.0 / 32.3 | 基线 |
+| big29（payload 32,018，pin 29,696 + pageable 2,322） | `pinned=29696 / pageable=2322` | 35.6 / 36.5 / 36.7 | 31.7 / 32.5 / 32.7 | 与全 pin 持平 |
+
+结论 1：**pinned 总量本身不是节拍项**（big29 ≈ whole pin），**缩小 tier 才有害** ⇒ 29 GiB 预算只能作用在“注册映射的 payload”上，不能用来砍专家容量。
+
+结论 2（关键教训）：**默认臂的 partial-pin 在 preheat 非确定死锁**。把默认臂改成“只锁 29 GiB 前缀、其余 pageable staged”（`pin_prefix_budget`）后，第一次运行即挂死：日志停在 `[experts] host tier slots=49024 ...`，10 分钟 CPU 仅 7.92 s、没有 `[preheat] tier fill` 行；同一配置在 big29 三跑正常 ⇒ 非确定性。挂点 `model_instance.cpp:1448` `residency->ensure(...)` → `host_expert_residency.h:330-389`（block trim / `pinned_bytes` 记账；`:377 the rest is pageable and staged`）。处置：**默认路径回退全 pin 32,018**，29 GiB 只用于 alias/static 臂；partial-pin 死锁登记为已知缺陷、不再作为默认。
+
+**回归（post-revert 二进制 `build-win/apps/ninfer.exe` 2026-12-08 01:09，重启后首验）**：
+
+| 指标 | 默认臂 | static 臂（`NINFER_STATIC_PLACEMENT=1 NINFER_TIER_ALIAS=1 NINFER_HOST_STATIC_SEATS=1`） |
+|---|---|---|
+| 96-token decode | 33.3 / 34.2 tok/s | 35.8 tok/s |
+| prefill | 38.4 / 35.1 tok/s | 28.3 tok/s（已知 −25%，P4.2b） |
+| pin / mapped | `pinned=32018 whole=1` | `mapped bytes=30,486,102,016`（29,073 MiB，<29 GiB 预算）、`device_accessible=1`、seats 49,024 `refused=0` |
+| 96 ids | `760 1156 369 9859 264 4145…` | 同（逐位；ids 文本 sha256 `631CC9FD…EDE`） |
+| gate3 | GATE OK：qwen4exp 22.9、moe35b 235.8、dense27b 47.6（均 exact）、PPL 58.1452、dump `e54f9cb14ec24e33` | 同（同一二进制/默认路径） |
+| audit | 0 | 0 |
+
+机器证据（记录在案，非单因果证明）：死锁前 `ninfer.exe` 私有提交 34.9 GB（几乎全是 MAPPED modified 页）、Image 3.55 GB；三次重启事件中两次伴随 WHEA-Logger id 3。剩余风险：static 臂 512-token 持续劣化（`gpu_span` 15→50 ms）与 pivot 口径仍未解释，留给 P4.2b 一并调查。
+
+下一步：P4.2b（prefill −25…−30%、pivot 出计时窗、二次请求 re-pivot）。

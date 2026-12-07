@@ -811,8 +811,25 @@ public:
 
     // port (sm_89): R3's shape, in one place so the budget that reserves the bytes and the class
     // that uses them cannot disagree.
+    //
+    // P4.2c: the rounding block is the tier's wasted bytes per seat. At 128 KiB a 49,024-seat
+    // static plan cost 32,018 MiB of slots for 28,034 MiB of expert bytes - 3,984 MiB of padding
+    // that a box which must keep the pin under Strata's `STRATA_ARENA_PIN_GIB=29` cannot spare.
+    // The static-seat mode therefore rounds at 32 KiB (measured: the plan fits 29,696 MiB with
+    // every seat pinned); `NINFER_HOST_SLOT_ALIGN_KB` names another block for A/B. The slices
+    // pack per class, so the stride only has to hold the expert image contiguously - no copy
+    // engine alignment is involved on the mapped-read path.
     static std::uint64_t slot_bytes_for(std::uint64_t entry_bytes) {
-        constexpr std::uint64_t kBlock = 128 * 1024;
+        static const std::uint64_t kBlock = [] {
+            std::uint64_t kb = std::getenv("NINFER_HOST_STATIC_SEATS") != nullptr ? 32u : 128u;
+            if (const char* value = std::getenv("NINFER_HOST_SLOT_ALIGN_KB");
+                value != nullptr && *value != '\0') {
+                kb = std::strtoull(value, nullptr, 10);
+            }
+            if (kb < 4) { kb = 4; }
+            if (kb > 128) { kb = 128; }
+            return kb * 1024;
+        }();
         return (entry_bytes + kBlock - 1) / kBlock * kBlock;
     }
     // port (sm_89), ledger 99: what one slot per bank costs the whole tier - the sum of every bank's
@@ -2490,12 +2507,13 @@ private:
     }
 
     // port (sm_89), ledger 98: the distinct slot widths this artifact needs. A bank's image is
-    // rounded up to 128 KiB, and a bank is priced and padded at that width instead of at the widest
-    // bank's - which is the difference between asking 49024 MiB for this complement and the
-    // 32018 MiB it costs (measured; ledger 98). Four classes is the ceiling: an artifact that
-    // needed more would be a layout the per-class dynamic split below is not written for, and a
-    // silent fifth class would be a slot table that lies about its own geometry.
-    static constexpr std::uint32_t kMaxClasses = 4;
+    // rounded up to the slot block, and a bank is priced and padded at that width instead of at
+    // the widest bank's - which is the difference between asking 49024 MiB for this complement and
+    // the 32018 MiB it costs (measured; ledger 98). Eight classes is the ceiling: every table
+    // below is sized by it, and a ninth would be a slot table that lies about its own geometry.
+    // P4.2c: the 32 KiB block of the static-seat mode splits this artifact into five widths (the
+    // 128 KiB block happened to fold them into four), which is why the ceiling is eight.
+    static constexpr std::uint32_t kMaxClasses = 8;
     // Ledger 112: below this many experts a fill is pure bookkeeping - the read is a few hundred
     // kilobytes and spinning threads up would cost more than it saves.
     static constexpr std::size_t kParallelFillFloor = 32;

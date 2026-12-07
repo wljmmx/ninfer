@@ -845,7 +845,7 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
     const auto             tier      = choose_host_tier_mode(
         tier_facts, std::getenv("NINFER_EXPERT_HOST_MODE"));
     const bool residency = tier.mode == HostTierMode::pageable;
-    const auto routed_ask = [&] {
+    std::uint64_t routed_ask = [&] {
         // The freeze formula is the budget: bypass the working-set clamp, which would cut a
         // complement-sized tier (about 12 GiB here) down to 4 GiB and silently turn the static set
         // back into a churning one. An explicit override still wins, so an experiment can ask for
@@ -868,6 +868,43 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
         }
         return ask;
     }();
+    // port (sm_89): lock only what this box can lock without taking the WDDM shared budget
+    // hostage. Strata's Windows default is `STRATA_ARENA_PIN_GIB=29`, a pin-by-need prefix with a
+    // 640+160 MiB reserve (docs/DETAILS.md:295-298); the same 29 GiB is this block's lock budget.
+    //
+    // Two consumers, two rules (measured on the qwen4exp 24-id gate prompt, three runs each):
+    //  - the registered-mapped alias (static seats / `NINFER_TIER_ALIAS`) needs the WHOLE block
+    //    pinned and mapped, so the budget caps the payload itself: 32,018 -> 29,696 MiB, and the
+    //    static seat plan (49,024 slots) still fits;
+    //  - the plain upload tier keeps its whole-pin arm: a partial pin (29 GiB prefix + pageable
+    //    tail) was measured equal in throughput (decode 32.5 vs 32.3 tok/s, prefill 36.5 vs 36.2)
+    //    but its first preheat fill HUNG after `[experts] host tier` with the process idle - the
+    //    pageable-tail fill path (host_expert_residency.h:377 `the rest is pageable and staged`)
+    //    deadlocks before the first token, so the plain path stays whole-pin until that is fixed.
+    // Shrinking the payload instead was also a regression (decode 30.2, prefill 33.1) because the
+    // tier then holds fewer experts, so the budget stays out of the plain path.
+    // `NINFER_HOST_ARENA_GIB` names another budget; an explicit `NINFER_EXPERT_HOST_ARENA_MB`
+    // keeps its exact meaning and wins over it.
+    const bool mapped_alias = std::getenv("NINFER_TIER_ALIAS") != nullptr ||
+                              std::getenv("NINFER_HOST_STATIC_SEATS") != nullptr;
+    std::uint64_t lock_budget = std::uint64_t{29} << 30;
+    {
+        if (const char* budget_gib = std::getenv("NINFER_HOST_ARENA_GIB");
+            budget_gib != nullptr && *budget_gib != '\0') {
+            lock_budget = std::strtoull(budget_gib, nullptr, 10) << 30;
+        }
+        if (!residency && mapped_alias && routed_ask > lock_budget &&
+            std::getenv("NINFER_EXPERT_HOST_ARENA_MB") == nullptr) {
+            std::fprintf(stderr,
+                         "[ctl] host arena capped: %llu MiB -> %llu MiB (registered-mapped alias; "
+                         "lock budget %llu MiB, Strata STRATA_ARENA_PIN_GIB=29 Windows default)\n",
+                         static_cast<unsigned long long>(routed_ask >> 20),
+                         static_cast<unsigned long long>(lock_budget >> 20),
+                         static_cast<unsigned long long>(lock_budget >> 20));
+            std::fflush(stderr);
+            routed_ask = lock_budget;
+        }
+    }
     const auto prefetch_bytes      = readahead_bytes(requirements.banks);
     const auto second_chance_ask = second_chance_budget_bytes(requirements.banks);
     // ledger 100: ONE line that says which knob each of the two prefetch regions took its number
