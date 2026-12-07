@@ -641,9 +641,17 @@ def transcode_q8_0(obj: Obj) -> Obj:
         raise ValueError(f"{obj.id}: width {cols} is not a multiple of 32")
     groups = cols // 32
     need = rows * groups * 34
-    with open(obj.src.path, "rb", buffering=0) as f:
-        f.seek(obj.src_offset)
-        raw = f.read(need)
+    if obj.row_map is not None:
+        # A row permutation an earlier pass asked for (the fused `attn_qkv_gate` parent): the
+        # transcoder authors a fresh payload, so it has to apply the map itself; write_shard()'s
+        # row_map branch never sees this object once the blob is set.
+        raw = permuted_rows(obj)
+        if len(raw) != need:
+            raise ValueError(f"{obj.id}: permuted payload is {len(raw)} bytes, expected {need}")
+    else:
+        with open(obj.src.path, "rb", buffering=0) as f:
+            f.seek(obj.src_offset)
+            raw = f.read(need)
     if len(raw) != need:
         raise IOError(f"short read for {obj.id}")
     blocks = np.frombuffer(raw, dtype=np.uint8).reshape(rows * groups, 34)
@@ -1738,12 +1746,43 @@ def apply_gdn_tiling(objs: list, cfg: dict, layer_types: list) -> None:
                 raise ValueError(f"{obj.id}: z is {obj.shape[0]} rows, expected {v}")
             obj.row_map = list(rows)
 
+        # The 35B GGUF fuses q|k|v|z into one `attn_qkv_gate` parent. Its V and Z row blocks carry
+        # llama.cpp's tiled value-head order (llama.cpp's `_LinearAttentionVReorderBase` rewrites V
+        # before `_merge_shared_input` concatenates the tensors), so both blocks are permuted here
+        # while the q|k prefix keeps its order. The z block starts after the v block (2q + v), and
+        # q and v differ in width on this release, so the cuts follow the declared head geometry.
+        obj = by_id.get(prefix + "attn_qkv_gate.weight")
+        if obj is not None:
+            key_rows = nk * int(cfg.get("linear_key_head_dim") or dv)
+            value_rows = nv * dv
+            expected = 2 * key_rows + 2 * value_rows
+            if obj.shape[0] != expected:
+                raise ValueError(f"{obj.id}: q|k|v|z is {obj.shape[0]} rows, expected {expected}")
+            obj.row_map = (list(range(2 * key_rows))
+                           + [2 * key_rows + r for r in rows]
+                           + [2 * key_rows + value_rows + r for r in rows])
+
         # The a|b control parent is [a(48) | b(48)] rows; each half is permuted on its own.
         obj = by_id.get(prefix + "gdn_control.weight")
         if obj is not None:
             if obj.shape[0] != 2 * nv:
                 raise ValueError(f"{obj.id}: control is {obj.shape[0]} rows, expected {2 * nv}")
-            obj.row_map = list(heads) + [nv + h for h in heads]
+            control_rows = list(heads) + [nv + h for h in heads]
+            if obj.blob is not None:
+                # The fused `ssm_beta_alpha` spelling: expand_text() authored this parent as a bf16
+                # blob (beta|alpha storage order corrected there), and write_shard() takes the blob
+                # branch before the row_map branch, so a map set here would be silently dropped and
+                # the control would stay tiled. Permute the two halves of the authored payload.
+                row_bytes = len(obj.blob) // (2 * nv)
+                if row_bytes * 2 * nv != len(obj.blob):
+                    raise ValueError(f"{obj.id}: blob is not {2 * nv} whole rows")
+                src = obj.blob
+                out = bytearray(len(src))
+                for i, r in enumerate(control_rows):
+                    out[i * row_bytes:(i + 1) * row_bytes] = src[r * row_bytes:(r + 1) * row_bytes]
+                obj.blob = bytes(out)
+            else:
+                obj.row_map = control_rows
 
         # A_log: llama.cpp stores `-exp(A_log)`, the engine applies `-exp(A_log)` itself.
         obj = by_id.get(prefix + "ssm_a")
