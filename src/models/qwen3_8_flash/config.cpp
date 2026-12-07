@@ -43,7 +43,7 @@ void complete(qwen3_5::TextConfig& config) {
 
 qwen3_5::Config parse_config(const artifact::Directory& directory, const LoadOptions& options) {
     auto config = qwen3_5::parse_config(directory, options);
-    if (config.text.architecture != Architecture::Qwen4Exp) {
+    if (!qwen4_family(config.text.architecture)) {
         throw ArtifactError("Qwen4Exp loader was given a text config declaring " +
                             std::string(architecture_name(config.text.architecture)));
     }

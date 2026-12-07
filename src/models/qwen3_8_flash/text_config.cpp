@@ -38,7 +38,7 @@ GdnGateKind output_gate(const std::string& declared) {
 
 qwen3_5::TextConfig parse_text_config(Architecture architecture, const artifact::Json& value,
                                       bool mtp) {
-    if (architecture != Architecture::Qwen4Exp) {
+    if (!qwen4_family(architecture)) {
         throw ArtifactError("Qwen4Exp text parser was given " +
                             std::string(architecture_name(architecture)));
     }
