@@ -332,6 +332,7 @@ src/models/qwen3_8_flash/      仅 Qwen4Exp（execution / program / load / state
 <li data-id="P4.3"><input type="checkbox"><label>回落路径：capture 失败仍走非图路径且 id 不变</label></li>
 <li data-id="P4.6"><input type="checkbox" checked><label>主机预算分解：定位 <code>ids</code> 回读 0.28 ms/层 = 11.4 ms/token，发射地板 4.87 µs ⇒ 1,115 次/token 不可压缩；<code>host_submit ≤ 12 ms</code> 拆成 ids ≤0.05 + route 其余 ≤0.10 + ensure ≤0.05</label> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></li>
 <li data-id="P4.7"><input type="checkbox"><label>设备侧路由 stage 2：stage 1 已把 ids 降到 0.036 ms/层但 miss 重取净 −5.8 tok/s，需设备侧发起 miss 取数（验收：<code>pre</code>/<code>wait</code> 不升、tok/s &gt; 基线、24-id 逐位）</label></li>
+<li data-id="P4.8"><input type="checkbox" checked><label>把「提前交出下一层记录集」从预测环里拆出来，无条件在 decode 层间执行 —— <b>结论为否证</b>：配对实验 n=6 实测 <b>Δ = 0.00 ± 0.23 tok/s</b>（24-id 逐位）；环在无暂存区时是空操作（<code>pred_ring_write</code> 无 ring 即 return、<code>stage_predicted</code> 无 VRAM 区即早退、<code>pred_ring_begin_fetch</code> 无 ring 早退，而 decode 恒 <code>prefetch_mb=0</code>），此前 +2.1% 是冷启动臂序伪影（首跑比稳态低约 2.1 tok/s）。处置：保持 opt-in、不做无条件提前交接；并定下跨进程 A/B 协议（先丢预热 + 逐对交替 + 逐对差均值/sd，n≥6）</label> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></li>
 </ul>
 </div>
 </details>
