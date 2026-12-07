@@ -34,6 +34,14 @@ void q5_linear_add_gemv_residual_launch(const Tensor& x, const Weight& w, Tensor
     } else if (w.n == 5120 && w.k == 17408 && w.padded_shape[1] == 17408) {
         q5_rowsplit_gemv_residual_launch_kernel<5120, 17408, 16, 2, false>(xp, codes, high, scales,
                                                                            out, stream);
+    } else if (w.n == 2048 && w.k == 4096 && w.padded_shape[1] == 4096) {
+        // Qwen4-35B-A3B output projections (H = 2048; layer 40's attention output plus the 30
+        // GDN ssm_out rows). 4096 = 64 groups = 4 whole 16-group tiles, so the same warp-per-row
+        // / 8-rows-per-block / 3-stage / stage-x recipe as the 2560 row applies: 2048 = 256 x 8
+        // keeps the grid at 256 blocks (>= 2 per SM on 128 SMs), and x (8 KiB) plus the 3-deep
+        // weight buffers stay far inside the 100 KiB shared budget.
+        q5_rowsplit_gemv_residual_launch_kernel<2048, 4096, 8, 3, true>(xp, codes, high, scales,
+                                                                        out, stream);
     } else {
         throw std::invalid_argument("q5 linear_add GEMV: unsupported exact shape");
     }

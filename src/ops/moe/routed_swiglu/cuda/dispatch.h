@@ -41,5 +41,7 @@ const ShapePolicy& nvfp4_h2560_i640_e512_k10();
 const ShapePolicy& fp8_h2560_i640_e512_k10();
 // The Qwen4Exp GGML row: H=2560, I=640, E=512, K=10, experts stored as GGML block streams.
 const ShapePolicy& ggml_h2560_i640_e512_k10();
+// The Qwen4-35B-A3B GGML row: H=2048, I=512, E=256, K=8, the same block-stream storage.
+const ShapePolicy& ggml_h2048_i512_e256_k8();
 
 } // namespace ninfer::ops::detail::moe_routed

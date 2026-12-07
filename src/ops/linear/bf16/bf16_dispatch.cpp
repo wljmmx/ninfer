@@ -36,6 +36,15 @@ constexpr std::array kShapes{
     ShapeEntry{256, 2560, select_bf16_n256_k2560},
     ShapeEntry{512, 2560, select_bf16_n512_k2560},
     ShapeEntry{128, 2560, select_bf16_n128_k2560},
+    // Qwen4-35B-A3B (hidden 2048): the QSA indexer's query (4 x 128) and key (1 x 128) projections.
+    // K = 2048 is a whole number of every K tile both ladders use (512 sliced-K, 256 and 128 MMA),
+    // so the same schedules serve it; only the K stage count changes.
+    ShapeEntry{512, 2048, select_bf16_n512_k2048},
+    ShapeEntry{128, 2048, select_bf16_n128_k2048},
+    // Qwen4-35B-A3B's PLE layer-1 embedding projection [10240, 2048]. The K = 2048 ladder is exact
+    // (a whole number of 512/256/128 tiles); the decode path only needs the row tiles to divide
+    // 10240, and 10240 = 640 x 16 = 320 x 32 = 160 x 64.
+    ShapeEntry{10240, 2048, select_bf16_n10240_k2048},
 };
 } // namespace
 

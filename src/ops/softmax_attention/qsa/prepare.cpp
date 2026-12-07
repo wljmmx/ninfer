@@ -26,8 +26,15 @@ void qsa_prepare(const QsaProjectionView& p, const QsaPrepareParameters& paramet
                  Tensor& query, Tensor& index_query, DeviceExecutionView execution) {
     const int tokens = p.query.ne[2], rows = p.query.ne[3], axes = rope_positions.ne[1];
     const int kv_heads = p.key.ne[1];
-    v.require(kv_heads == 1 || kv_heads == 2, "unsupported head geometry");
-    const int query_heads = 12 * kv_heads;
+    const int query_heads = p.query.ne[1];
+    // Head geometry rows: (24 over 2) is the 12:1 Qwen4Exp pairing, (16 over 2) the 8:1
+    // Qwen4-35B-A3B pairing, and (12 over 1) the single-KV-group row. The kernel's per-warp task
+    // map is one task per query head, four index heads, one KV encode per KV head and one
+    // raw-record pass, so these pairs differ only in the derived task/CTA count; the per-head
+    // normalization and rotation are the same 256/128-value math for every pair.
+    v.require((query_heads == 24 && kv_heads == 2) || (query_heads == 16 && kv_heads == 2) ||
+                  (query_heads == 12 && kv_heads == 1),
+              "unsupported head geometry");
     v.require(tokens > 0 && rows >= 1 && rows <= 8 && (axes == 1 || axes == 3), "T/B/A");
     v.require(execution.multiprocessor_count > 0, "SM count");
     v.require(parameters.rms_epsilon > 0 && std::isfinite(parameters.rms_epsilon) &&

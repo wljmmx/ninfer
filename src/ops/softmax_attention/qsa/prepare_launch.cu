@@ -73,6 +73,7 @@ PrepareArguments prepare_arguments(const QsaProjectionView& p, const QsaPrepareP
                        p.query.ne[3],
                        rope.ne[1],
                        p.key.ne[1],
+                       p.query.ne[1],
                        params.rms_epsilon,
                        {}};
     // Default model frequencies are constructed once on Host, with no Device allocation.
@@ -102,43 +103,53 @@ PrepareArguments prepare_arguments(const QsaProjectionView& p, const QsaPrepareP
     return a;
 }
 
-template <KvCacheStorage Storage, bool BoundedPhase, bool VectorWeights, int KvHeads>
+template <KvCacheStorage Storage, bool BoundedPhase, bool VectorWeights, int QueryHeads,
+          int KvHeads>
 void submit(const PrepareArguments& args, cudaStream_t stream) {
-    constexpr int groups = PrepareGeometry<KvHeads>::groups;
+    constexpr int groups = PrepareGeometry<QueryHeads, KvHeads>::groups;
     // Short calls distribute a token's heads across CTAs; larger calls group heads across
     // tokens for memory throughput. The short-call bound also keeps tokens*groups in x.
     if (std::int64_t(args.tokens) * args.batch <= 320)
-        prepare_kernel<Storage, BoundedPhase, VectorWeights, true, KvHeads>
+        prepare_kernel<Storage, BoundedPhase, VectorWeights, true, QueryHeads, KvHeads>
             <<<dim3(args.tokens * groups, args.batch), 128, 0, stream>>>(args);
     else
-        prepare_kernel<Storage, BoundedPhase, VectorWeights, false, KvHeads>
+        prepare_kernel<Storage, BoundedPhase, VectorWeights, false, QueryHeads, KvHeads>
             <<<dim3(args.tokens, args.batch, groups), 128, 0, stream>>>(args);
 }
 
-template <KvCacheStorage Storage, int KvHeads>
+template <KvCacheStorage Storage, int QueryHeads, int KvHeads>
 void dispatch_geometry(const PrepareArguments& args, float theta, cudaStream_t stream) {
     const bool vector_weights = reinterpret_cast<std::uintptr_t>(args.wq) % 16 == 0 &&
                                 reinterpret_cast<std::uintptr_t>(args.wiq) % 8 == 0;
     // For theta>=1 every phase is bounded by the nonnegative-I32 coordinate domain.
     if (theta >= 1) {
         if (vector_weights)
-            submit<Storage, true, true, KvHeads>(args, stream);
+            submit<Storage, true, true, QueryHeads, KvHeads>(args, stream);
         else
-            submit<Storage, true, false, KvHeads>(args, stream);
+            submit<Storage, true, false, QueryHeads, KvHeads>(args, stream);
     } else {
         if (vector_weights)
-            submit<Storage, false, true, KvHeads>(args, stream);
+            submit<Storage, false, true, QueryHeads, KvHeads>(args, stream);
         else
-            submit<Storage, false, false, KvHeads>(args, stream);
+            submit<Storage, false, false, QueryHeads, KvHeads>(args, stream);
     }
 }
 
 template <KvCacheStorage Storage>
 void dispatch(const PrepareArguments& args, float theta, cudaStream_t stream) {
-    if (args.kv_heads == 1)
-        dispatch_geometry<Storage, 1>(args, theta, stream);
-    else
-        dispatch_geometry<Storage, 2>(args, theta, stream);
+    // The admitted head geometries differ only in the per-warp task count their geometry derives:
+    // QueryHeads + 4 index heads + KvHeads KV encodes + 1 raw task, four warps per CTA. The 8:1
+    // Qwen4-35B-A3B pair (16 query over 2 KV) and the 12:1 Qwen4Exp pair (24 over 2) therefore run
+    // the same kernel; prepare.cpp validates the pair before this call.
+    if (args.kv_heads == 1 && args.query_heads == 12) {
+        dispatch_geometry<Storage, 12, 1>(args, theta, stream);
+    } else if (args.kv_heads == 2 && args.query_heads == 16) {
+        dispatch_geometry<Storage, 16, 2>(args, theta, stream);
+    } else if (args.kv_heads == 2 && args.query_heads == 24) {
+        dispatch_geometry<Storage, 24, 2>(args, theta, stream);
+    } else {
+        throw std::invalid_argument("qsa_prepare: unsupported head geometry");
+    }
 }
 
 } // namespace

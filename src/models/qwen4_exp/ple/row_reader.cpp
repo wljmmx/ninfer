@@ -336,9 +336,16 @@ struct RowReader::Impl {
     void decode(std::uint32_t id) {
         auto& row = rows[id];
         std::array<std::uint16_t, kPleMaxRowElements> decoded;
+        // A row is one head of the residual, so its width is the per-model shape, not the widest
+        // supported encoding: a 2560-wide model reads 160-word rows and a 2048-wide one 128-word
+        // rows. Sizing the decode by the staging array would make the IQ4_NL block count come from
+        // 160 lanes while a 128-lane row carries four blocks, and the copy below would spill the
+        // row into its neighbour.
+        const std::size_t row_elements = ple_shape().row_elements;
         if (!row.abandoned && !row.error) {
             try {
-                decode_ple_row(row.source, std::span(row.bytes.data(), row.encoded), decoded);
+                decode_ple_row(row.source, std::span(row.bytes.data(), row.encoded),
+                               std::span(decoded.data(), row_elements));
                 cache_row(row);
             } catch (...) { row.error = std::current_exception(); }
         }
@@ -353,8 +360,8 @@ struct RowReader::Impl {
             else if (row.abandoned)
                 throw std::logic_error("active PLE row was abandoned");
             else
-                std::copy(decoded.begin(), decoded.end(),
-                          owner.output.begin() + std::size_t(t % owner_rows) * ple_shape().row_elements);
+                std::copy_n(decoded.begin(), row_elements,
+                            owner.output.begin() + std::size_t(t % owner_rows) * row_elements);
             --owner.pending;
             target.active = false;
         }

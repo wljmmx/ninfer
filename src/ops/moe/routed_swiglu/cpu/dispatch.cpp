@@ -67,13 +67,20 @@ const ShapePolicy& shape_dispatch(const RoutedSwiGLUProfile& profile) {
         break;
     }
     // GGML block streams: the experts are read in their stored encoding on this half too, so the
-    // split path can hand either side of a layer to the Host.
+    // split path can hand either side of a layer to the Host. Two rows, matching the Device half:
+    // Qwen4Exp (H=2560, I=640, E=512, K=10) and Qwen4-35B-A3B (H=2048, I=512, E=256, K=8).
     if (core::is_ggml_block(ffn.gate_up_type)) {
         if (ffn.hidden == 2560 && ffn.intermediate == 640 && profile.experts == 512 &&
             profile.top_k == 10 && core::is_ggml_block(ffn.down_type) &&
             ffn.gate_up_layout == QuantLayout::GgmlBlock &&
             ffn.down_layout == QuantLayout::GgmlBlock) {
             return ggml_h2560_i640_e512_k10();
+        }
+        if (ffn.hidden == 2048 && ffn.intermediate == 512 && profile.experts == 256 &&
+            profile.top_k == 8 && core::is_ggml_block(ffn.down_type) &&
+            ffn.gate_up_layout == QuantLayout::GgmlBlock &&
+            ffn.down_layout == QuantLayout::GgmlBlock) {
+            return ggml_h2048_i512_e256_k8();
         }
     }
     throw std::invalid_argument("routed_swiglu CPU: unsupported profile");

@@ -438,6 +438,13 @@ def text_config(metadata: dict) -> dict:
     cfg["ple_conv_dilation"] = num("ple.conv_dilation", default=3)
     layers = as_list(pick("ple.layers"))
     cfg["ple_layer_ids"] = [int(x) for x in layers] if layers else [1]
+    # The PLE n-gram hash marks "no history" with the model's own EOS id, and the GGUF names it
+    # explicitly (`qwen4exp.ple.eos_token_id`: 248044 for the 35B - the pad token, NOT the tokenizer
+    # EOS 248046). The binder's PLE loader reads the neutral text-config member `eos_token_id`
+    # (`src/models/qwen4_exp/load.cpp`), which reference artifacts carry; without this mapping the
+    # converted 35B artifact has no PLE table and startup stops at `text.ple_eos == -1`
+    # (`src/models/common/ple_stage.cpp`).
+    put("eos_token_id", "ple.eos_token_id")
     return cfg
 
 

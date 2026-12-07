@@ -32,13 +32,20 @@ struct RouteSpec {
     Q5LinearAddScheduleId schedule;
 };
 
-constexpr std::array<SupportSpec, 3> kSupports{{
+constexpr std::array<SupportSpec, 4> kSupports{{
     {5120, 6144, 6144},
     {5120, 17408, 17408},
     // Qwen4Exp (H = 2560) GDN output projection: 2560 rows over K = 6144. Every rung of
     // kK6144Routes is row-tile shaped (rows per CTA 16/32/64, rows per GEMV block 8) and
     // 2560 = 160 x 16 = 80 x 32 = 40 x 64 = 320 x 8, so the 6144 table is used unchanged.
     {2560, 6144, 6144},
+    // Qwen4-35B-A3B (H = 2048) output projections: layer 40's attn_output is Q5_K at
+    // 2048 rows over K = 4096. The K arithmetic is exact: 4096 = 16 x 256 Q5_K
+    // superblocks (the row-split plane is 64 groups x 64), 4096 % 128 == 0 (the MMA and
+    // sliced-K block K tiles are 64/128/256), and 2048 = 128 x 16 = 64 x 32 = 32 x 64,
+    // i.e. every rung's row tile (16/32/64 rows per CTA, 8 rows per GEMV block) divides
+    // it. So kK6144Routes is reused unchanged and every existing shape keeps its schedule.
+    {2048, 4096, 4096},
 }};
 
 constexpr std::array<RouteSpec, 13> kK6144Routes{{
@@ -188,7 +195,11 @@ Q5LinearAddPlan q5_linear_add_resolve_plan(const Q5LinearAddProblem& problem) {
         }
         throw std::logic_error("q5 linear_add: admitted problem has no covering route");
     };
-    return problem.k == 6144 ? resolve_from(kK6144Routes) : resolve_from(kK17408Routes);
+    // K = 4096 (Qwen4-35B-A3B output projections) is a whole number of the same K tiles
+    // the 6144 table was tuned on, so it keeps the 6144 column schedule; only the two
+    // column-count-complete tables exist and 17408 would double-count the K loop.
+    if (problem.k == 6144 || problem.k == 4096) { return resolve_from(kK6144Routes); }
+    return resolve_from(kK17408Routes);
 }
 
 std::size_t q5_linear_add_capacity_workspace_bytes(std::int32_t rows, std::int32_t k,

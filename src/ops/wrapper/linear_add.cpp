@@ -190,8 +190,12 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
 
     if (w.qtype == QType::Q5_G64_FP16) {
         require_q5(w);
+        // Qwen4-35B-A3B output projections (H = 2048): layer 40's attention output is Q5_K
+        // over K = 4096, and the 30 GDN ssm_out projections are the same geometry in q5_g64.
+        // 4096 = 16 x 256 Q5_K superblocks = 64 whole 64-wide groups, and 2048 = 64 x 32 =
+        // 32 x 64 = 16 x 128, so every row tile of the kK6144Routes rungs divides it.
         const bool supported_shape = (w.n == 5120 && w.k == 17408) || (w.n == 5120 && w.k == 6144) ||
-                                     (w.n == 2560 && w.k == 6144);
+                                     (w.n == 2560 && w.k == 6144) || (w.n == 2048 && w.k == 4096);
         if (!supported_shape) { throw std::invalid_argument("linear_add: unsupported Q5 shape"); }
         if (!aligned_to(x.data, 16) || !aligned_to(residual_out.data, 16) ||
             !aligned_to(w.qdata, 16) || !aligned_to(w.qhigh, 16) || !aligned_to(w.scales, 16)) {

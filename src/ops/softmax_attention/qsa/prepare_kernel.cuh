@@ -44,10 +44,15 @@ __device__ __forceinline__ void prepare_raw(const PrepareArguments& a, int t, in
     for (int j = 0; j < 4; ++j) out[lane + 32 * j] = __float2bfloat16_rn(pooled[j]);
 }
 
-template <int KvHeads>
+// The per-warp task map covers one query head (256 values), four index heads (128 values each),
+// one KV encode per KV head, and the raw-record pass: query_heads + 4 + KvHeads + 1 tasks, grouped
+// four to a CTA's warps. QueryHeads is a template parameter rather than 12 * KvHeads because the
+// two-group geometries on offer are 12:1 (24 query heads over 2 KV heads) and 8:1 (16 over 2): the
+// per-head math is identical, only the derived task count (31 vs 23) and CTA count change.
+template <int QueryHeads, int KvHeads>
 struct PrepareGeometry {
     static constexpr int warps       = 4;
-    static constexpr int query_heads = 12 * KvHeads;
+    static constexpr int query_heads = QueryHeads;
     static constexpr int key_task    = query_heads + 4;
     static constexpr int raw_task    = key_task + KvHeads;
     static constexpr int groups      = (raw_task + 1 + warps - 1) / warps;
@@ -59,9 +64,9 @@ struct PrepareGeometry {
 // reads immutable projections/tail, never records.
 // A carried block retains its first token's three axes even when current coordinates use A=1.
 template <KvCacheStorage Storage, bool BoundedPhase, bool VectorWeights, bool TokenMajor,
-          int KvHeads>
+          int QueryHeads, int KvHeads>
 __global__ __launch_bounds__(128) void prepare_kernel(const __grid_constant__ PrepareArguments a) {
-    using Geometry = PrepareGeometry<KvHeads>;
+    using Geometry = PrepareGeometry<QueryHeads, KvHeads>;
     const int t = TokenMajor ? blockIdx.x / Geometry::groups : blockIdx.x;
     const int b = blockIdx.y, lane = threadIdx.x % 32;
     const int group = TokenMajor ? blockIdx.x % Geometry::groups : blockIdx.z;

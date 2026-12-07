@@ -15,7 +15,11 @@ constexpr detail::qsa::ViewValidation v{"qsa_sparse_gqa"};
 // whether they are admitted (default yes, NINFER_QSA_SPARSE_GQA_QUANT_KV=0 pins bf16).
 void profile(KvCacheStorage storage, int query_heads, int kv_heads, int lo, int hi, int batch,
              QsaSparseGqaExecutionEnvelope envelope, DeviceExecutionView execution) {
-    v.require((query_heads == 24 && kv_heads == 2) || (query_heads == 12 && kv_heads == 1),
+    // The sparse kernels derive heads_per_kv() at runtime, index the launch grid by
+    // a.query_heads and split it by the request's kv_heads, so the 12:1 (24 over 2) and 8:1
+    // (16 over 2) pairings are the same math; only the per-KV-head fan-out differs.
+    v.require((query_heads == 24 && kv_heads == 2) || (query_heads == 16 && kv_heads == 2) ||
+                  (query_heads == 12 && kv_heads == 1),
               "query/KV heads");
     v.require(envelope.max_visible_tokens <= 262144, "visible-token capacity");
     // The implemented set is shared with prepare; the low-bit switch is shared with the engine.

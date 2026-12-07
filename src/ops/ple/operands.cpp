@@ -32,7 +32,7 @@ struct Columns {
 };
 
 Columns columns(const Tensor& t, int count, int outer, const char* label, Device device,
-                int features = kChannels) {
+                int features) {
     common::operand::device(t.device, device, "PLE", label);
     require(count > 0 && outer > 0 && t.dtype == DType::BF16 && t.ne[0] == features &&
                 t.ne[1] == count && t.ne[2] == outer && t.ne[3] == 1 && t.nb[0] == 2 &&
@@ -87,37 +87,44 @@ void validate_batch_extent(int batch) { require(batch >= 1 && batch <= 8, "batch
 
 } // namespace
 
+int channel_extent(const Tensor& activation) {
+    const int features = activation.ne[0];
+    require(features > 0 && features % 64 == 0 && features <= kMaxFeatures, "feature extent");
+    return features * kStreams;
+}
+
 void validate_gate(const PleProjectionView& projected, const Tensor& residual,
                    const PleGateParameters& parameters, const PleBatchView& batch,
                    const PleConvRecordWindowView& records, const Tensor& gated,
                    CudaExecutionView execution) {
     const int tokens = residual.ne[2], rows = residual.ne[3];
+    const int features = residual.ne[0], channels = channel_extent(residual);
     validate_batch_extent(rows);
     require(tokens > 0, "token extent");
     for (const Tensor* t : {&residual, &gated})
-        contiguous(*t, DType::BF16, {kFeatures, kStreams, tokens, rows}, 16, "activation",
+        contiguous(*t, DType::BF16, {features, kStreams, tokens, rows}, 16, "activation",
                    execution.device());
     for (const Tensor* t : {&parameters.norm_key, &parameters.norm_query, &parameters.norm_conv})
-        contiguous(*t, DType::BF16, {kFeatures, kStreams}, 2, "norm weight", execution.device());
+        contiguous(*t, DType::BF16, {features, kStreams}, 2, "norm weight", execution.device());
     require(std::isfinite(parameters.rms_epsilon) && parameters.rms_epsilon > 0, "norm epsilon");
     metadata(batch.valid_columns, rows, "valid columns", execution.device());
     metadata(records.offsets, rows, "record offsets", execution.device());
 
     auto key = projected.key;
-    require(key.ne[0] == kFeatures && key.ne[1] == kStreams && key.ne[2] == tokens &&
-                key.ne[3] == rows && key.nb[1] == kFeatures * 2,
+    require(key.ne[0] == features && key.ne[1] == kStreams && key.ne[2] == tokens &&
+                key.ne[3] == rows && key.nb[1] == features * 2,
             "key shape/stream stride");
-    key.ne[0]       = kChannels;
+    key.ne[0]       = channels;
     key.ne[1]       = tokens;
     key.ne[2]       = rows;
     key.ne[3]       = 1;
     key.nb[1]       = projected.key.nb[2];
     key.nb[2]       = projected.key.nb[3];
-    const auto keys = columns(key, tokens, rows, "key", execution.device());
+    const auto keys = columns(key, tokens, rows, "key", execution.device(), channels);
     const auto values =
-        columns(projected.value, tokens, rows, "value", execution.device(), kFeatures);
-    const auto record =
-        columns(records.values, records.values.ne[1], rows, "records", execution.device());
+        columns(projected.value, tokens, rows, "value", execution.device(), features);
+    const auto record = columns(records.values, records.values.ne[1], rows, "records",
+                                execution.device(), channels);
     const auto out = common::operand::range(gated.data, gated.bytes(), "PLE");
     for (const Tensor* input : {&residual, &parameters.norm_key, &parameters.norm_query,
                                 &parameters.norm_conv, &batch.valid_columns, &records.offsets})
@@ -136,26 +143,27 @@ void validate_conv(const Tensor& residual, const Tensor& gated, const Tensor& ke
                    const Tensor* norm_weight, float epsilon, const Tensor* normalized,
                    CudaExecutionView execution) {
     const int tokens = residual.ne[2], rows = residual.ne[3];
+    const int features = residual.ne[0], channels = channel_extent(residual);
     validate_batch_extent(rows);
     require(tokens > 0, "token extent");
     for (const Tensor* t : {&residual, &gated, &updated})
-        contiguous(*t, DType::BF16, {kFeatures, kStreams, tokens, rows}, 16, "activation",
+        contiguous(*t, DType::BF16, {features, kStreams, tokens, rows}, 16, "activation",
                    execution.device());
     if (updated.data == residual.data)
         for (int d = 0; d < 4; ++d)
             require(updated.nb[d] == residual.nb[d], "in-place residual strides");
-    contiguous(kernel, DType::BF16, {kChannels, 4}, 2, "convolution kernel", execution.device());
+    contiguous(kernel, DType::BF16, {channels, 4}, 2, "convolution kernel", execution.device());
     metadata(batch.valid_columns, rows, "valid columns", execution.device());
     metadata(before.slots, rows, "source slots", execution.device());
     metadata(current.offsets, rows, "record offsets", execution.device());
-    const auto history =
-        columns(before.history, kHistory, before.history.ne[2], "history", execution.device());
-    const auto records =
-        columns(current.values, current.values.ne[1], rows, "records", execution.device());
+    const auto history = columns(before.history, kHistory, before.history.ne[2], "history",
+                                 execution.device(), channels);
+    const auto records = columns(current.values, current.values.ne[1], rows, "records",
+                                 execution.device(), channels);
     if (normalized) {
-        contiguous(*normalized, DType::BF16, {kFeatures, kStreams, tokens, rows}, 16, "normalized",
+        contiguous(*normalized, DType::BF16, {features, kStreams, tokens, rows}, 16, "normalized",
                    execution.device());
-        contiguous(*norm_weight, DType::BF16, {kFeatures, kStreams}, 2, "norm weight",
+        contiguous(*norm_weight, DType::BF16, {features, kStreams}, 2, "norm weight",
                    execution.device());
         require(std::isfinite(epsilon) && epsilon > 0, "norm epsilon");
     }
@@ -184,16 +192,21 @@ void validate_extract(const PleConvStateView& before, const PleConvRecordReadVie
                       const Tensor& accepted, const PleConvStateView& after,
                       CudaExecutionView execution) {
     const int batch = accepted.ne[0];
+    const int channels = before.history.ne[0];
+    require(channels > 0 && channels % kStreams == 0 && channels % 256 == 0 &&
+                channels / kStreams <= kMaxFeatures,
+            "channel extent");
     validate_batch_extent(batch);
     metadata(accepted, batch, "accepted columns", execution.device());
     metadata(records.valid_columns, batch, "record valid columns", execution.device());
     metadata(before.slots, batch, "source slots", execution.device());
     metadata(after.slots, batch, "destination slots", execution.device());
     (void)columns(before.history, kHistory, before.history.ne[2], "source history",
-                  execution.device());
+                  execution.device(), channels);
     (void)columns(after.history, kHistory, after.history.ne[2], "destination history",
-                  execution.device());
-    (void)columns(records.values, records.values.ne[1], batch, "records", execution.device());
+                  execution.device(), channels);
+    (void)columns(records.values, records.values.ne[1], batch, "records", execution.device(),
+                  channels);
     // Only selected slots are read/written. Their cross-row and in-place relationships
     // are Device-index promises; overlapping pool descriptors alone are not an error.
 }

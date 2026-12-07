@@ -69,6 +69,28 @@ Q5Launch select_q5_v2_prefill(std::int32_t n, std::int32_t k, std::int32_t t) {
             return launch_q5_mma_r64_c128;
         }
         break;
+    // Qwen4-35B-A3B (H = 2048) output projections on the normalized prefill path, where the
+    // mixer's output is a plain linear instead of a residual add: the 30 GDN ssm_out weights are
+    // Q5_G64 [2048,4096] and layer 40's attention output is GGML_Q5_K [2048,4096]. K = 4096 is
+    // 64 whole 64-wide K groups and N = 2048 = 32 x 64 = 16 x 128, so the row-tiled MMA route
+    // (64-row tiles) and the T <= 8 SIMT route (8-row CTAs) both tile exactly; this is the same
+    // shape-generic pair the Qwen4Exp 2560x6144 GDN output takes, no new kernel instance.
+    case 4096:
+        if (n == 2048) {
+            if (t <= 8) return launch_q5_simt_r8_c4;
+            return launch_q5_mma_r64_c128;
+        }
+        break;
+    // Qwen4-35B-A3B vocabulary head [248320,2048]. K = 2048 is 32 whole 64-wide K groups, and
+    // N = 248320 = 64 * 3880 = 8 * 31040, so both shape-generic routes tile the head exactly:
+    // SIMT takes the T <= 8 end, the row-tiled MMA the rest, the same split the K = 2560 head
+    // uses. No new kernel instance is involved.
+    case 2048:
+        if (n == 248320) {
+            if (t <= 8) return launch_q5_simt_r8_c4;
+            return launch_q5_mma_r64_c128;
+        }
+        break;
     // port (sm_89): Qwen4Exp's shared expert, which the split MoE form runs on its own. The two
     // gene matrices are shape-generic routes (rows from the output, K from the activation), so no
     // new kernel instance is needed: SIMT serves the small token counts Decode and short prompts

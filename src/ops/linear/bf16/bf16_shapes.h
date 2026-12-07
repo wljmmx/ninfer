@@ -14,6 +14,15 @@ namespace ninfer::ops::detail {
 // The Qwen4Exp MoE router: hidden (2560) onto the expert count (512).
 [[nodiscard]] Bf16Launch select_bf16_n512_k2560(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n128_k2560(std::int32_t tokens);
+
+// Qwen4-35B-A3B's QSA indexer: hidden (2048) onto the 512-row query rank space and the 128-row key
+// rank space. Same ladders as the 2560 siblings; K = 2048 halves the K stages (a whole number of
+// them), so only the instance's K constant changes.
+[[nodiscard]] Bf16Launch select_bf16_n512_k2048(std::int32_t tokens);
+[[nodiscard]] Bf16Launch select_bf16_n128_k2048(std::int32_t tokens);
+// Qwen4-35B-A3B's PLE layer-1 embedding projection: hidden (2048) onto the 10240-row PLE space.
+// Same K = 2048 ladder as the indexer siblings; the row tiles 16/32/64 all divide 10240.
+[[nodiscard]] Bf16Launch select_bf16_n10240_k2048(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n324_k10240(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n320_k10240(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n10240_k320(std::int32_t tokens);

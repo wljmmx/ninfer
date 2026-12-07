@@ -1989,6 +1989,16 @@ const ShapePolicy& ggml_h2560_i640_e512_k10() {
     return policy;
 }
 
+// The same block-stream row on the hidden-2048 expert shape (Qwen4-35B-A3B): E=256, K=8, I=512. The
+// layer arithmetic is already parameterised on (TopK, Intermediate, Hidden), so this names a shape, not
+// a kernel.
+const ShapePolicy& ggml_h2048_i512_e256_k8() {
+    static const ShapePolicy policy{
+        .capacity = &GgmlLayer<8, 512, 2048>::capacity,
+        .launch   = &GgmlLayer<8, 512, 2048>::launch};
+    return policy;
+}
+
 } // namespace ninfer::ops::detail::moe_routed_cpu
 
 

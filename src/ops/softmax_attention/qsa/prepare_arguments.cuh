@@ -40,7 +40,7 @@ struct PrepareArguments {
     PrepareColumns<std::int32_t> rope_records;
     PreparePage<__nv_bfloat16> index_keys;
     PreparePage<std::uint8_t> keys, values, key_scales, value_scales;
-    int tokens, batch, axes, kv_heads;
+    int tokens, batch, axes, kv_heads, query_heads;
     float epsilon;
     double frequency[32];
     // Default-off diagnostic (NINFER_QSA_E8_DUMP): print one line per E8 subspace with the values

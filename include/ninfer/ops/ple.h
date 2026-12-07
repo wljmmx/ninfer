@@ -61,8 +61,11 @@ void ngram_embedding_lookup(const Tensor& token_ids, const Tensor& valid_columns
 /**
  * Shared PLE domain and view conventions:
  *
- * H=2560 features per stream, C=4 streams, D=H*C=10240 channels. Channel c=d+H*s
- * identifies feature d of stream s. B is in [1,8]; T (physical columns per batch row), R
+ * H features per stream, C=4 streams, D=H*C channels; channel c=d+H*s identifies feature d of
+ * stream s. Two graph widths are in service: H=2560 for the 2560-wide Qwen4Exp checkpoints
+ * (D=10240) and H=2048 for the 2048-wide Qwen4-35B-A3B (D=8192). H comes from the model's PLE
+ * table geometry and must be a whole number of 64-wide channel groups (so D tiles into 256-wide
+ * channel tiles) and at most 2560. B is in [1,8]; T (physical columns per batch row), R
  * (record columns) and each pool's S (state slots) are positive. Every positive T representable
  * by the views and available storage is supported. Matching axes agree across operands.
  *
@@ -77,9 +80,10 @@ void ngram_embedding_lookup(const Tensor& token_ids, const Tensor& valid_columns
  *   - history [D,9,S] and records [D,R,B] have contiguous features; column and slot/batch
  *     strides can retain gaps from pool slices. History columns are ordered oldest to newest.
  *
- * For example, a contiguous BF16 projection parent [12800,T*B] supplies key at byte offset 0
- * and value at byte offset 2*10240. Both use token stride 2*12800 and batch stride
- * 2*12800*T. These values illustrate a legal view, not additional stride restrictions.
+ * For example, a contiguous BF16 projection parent [5H,T*B] supplies key at byte offset 0
+ * and value at byte offset 2*H*C. For H=2560 that is [12800,T*B] with the value at 2*10240;
+ * for H=2048 it is [10240,T*B] with the value at 2*8192. Both use token stride 2*5H and batch
+ * stride 2*5H*T. These values illustrate a legal view, not additional stride restrictions.
  *
  * Every view is non-owning. Constness of a Tensor descriptor does not grant write access to
  * its data; each Op below specifies the writable regions. Host-visible shape, dtype, stride,

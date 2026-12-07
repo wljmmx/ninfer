@@ -41,9 +41,18 @@ void validate_expert_profile(const RoutedSwiGLUProfile& p) {
     const auto& f = p.ffn;
     // GGML block streams: the container carries the experts exactly as the GGUF source encoded them,
     // so gate/up and down name one of the block types and the row geometry is the bank's own. The
-    // decode happens in the kernel (ops/moe/ggml/ggml_experts.cu).
+    // decode happens in the kernel (ops/moe/ggml/ggml_experts.cu), which walks each row at runtime,
+    // so the only arithmetic requirement is that every dot row is a whole number of 32-value groups:
+    // 2048 / 32 = 64 and 512 / 32 = 16. Two rows are admitted - Qwen4Exp H=2560/I=640/E=512/K=10 and
+    // Qwen4-35B-A3B H=2048/I=512/E=256/K=8. The 35B row keeps the scalar per-route kernels: the
+    // blocked form is gated on E=512/K=10 and the int8 gate/up form on the int8-capable types, both
+    // off this geometry, so it runs the arithmetic K-quant banks already took and no supported shape's
+    // schedule moves.
     if (core::is_ggml_block(f.gate_up_type)) {
-        require(f.hidden == 2560 && f.intermediate == 640 && p.experts == 512 && p.top_k == 10,
+        require((f.hidden == 2560 && f.intermediate == 640 && p.experts == 512 &&
+                 p.top_k == 10) ||
+                    (f.hidden == 2048 && f.intermediate == 512 && p.experts == 256 &&
+                     p.top_k == 8),
                 "routed SwiGLU: unsupported GGML expert geometry");
         require(core::is_ggml_block(f.down_type) &&
                     f.gate_up_layout == QuantLayout::GgmlBlock &&
