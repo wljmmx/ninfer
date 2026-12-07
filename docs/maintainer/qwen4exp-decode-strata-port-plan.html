@@ -262,12 +262,12 @@ src/models/qwen3_8_flash/      仅 Qwen4Exp（execution / program / load / state
 <summary><span class="pid">P0</span><span class="ptitle">基线固化（含三模型 + prefill）</span><span class="pmeta">1 天</span><span class="pbar" data-phase="P0"></span></summary>
 <div class="pbody">
 <ul class="tasks">
-<li data-id="P0.1"><input type="checkbox"><label>nsys 抓单步：kernel 净耗时 vs 发射间隙，三跑 tok/s ±3%<span class="reg" title="已在 qwen4exp-decode-port-register.md 登记">已登记</span></label></li>
-<li data-id="P0.2"><input type="checkbox"><label><code>NINFER_LINEAR_BYTES=1</code> 直方图 + 逐层耗时，合计对上 2,024 次<span class="reg" title="已在 qwen4exp-decode-port-register.md 登记">已登记</span></label></li>
-<li data-id="P0.3"><input type="checkbox"><label><b>三模型门禁脚本</b>：qwen4exp / qwen3.6-MoE-35B / qwen3.8-27B 各记录 24-id、PPL、dump、tok/s<span class="reg" title="已在 qwen4exp-decode-port-register.md 登记">已登记</span></label></li>
-<li data-id="P0.4"><input type="checkbox"><label>prefill 基线：4K 的 (kernel busy, 主机腿, 空档) 三段拆分，合计 ≈2.087 s<span class="reg" title="已在 qwen4exp-decode-port-register.md 登记">已登记</span></label></li>
-<li data-id="P0.5"><input type="checkbox"><label>提交 <code>docs(decode): freeze the three-model and prefill baseline</code><span class="reg" title="已在 qwen4exp-decode-port-register.md 登记">已登记</span></label></li>
-<li data-id="P0.6"><input type="checkbox"><label><b>35B-MoE 崩溃定因</b>：<code>build-win</code> 无 <code>.d</code> 依赖文件，旧 obj 用旧结构布局读空指针 → 全量重编后 decode 225.5 tok/s<span class="reg">已登记</span></label></li>
+<li data-id="P0.1"><input type="checkbox" checked><label>nsys 抓单步：kernel 净耗时 vs 发射间隙，三跑 tok/s ±3%<span class="reg" title="已在 qwen4exp-decode-port-register.md 登记">已登记</span></label></li>
+<li data-id="P0.2"><input type="checkbox" checked><label><code>NINFER_LINEAR_BYTES=1</code> 直方图 + 逐层耗时，合计对上 2,024 次<span class="reg" title="已在 qwen4exp-decode-port-register.md 登记">已登记</span></label></li>
+<li data-id="P0.3"><input type="checkbox" checked><label><b>三模型门禁脚本</b>：qwen4exp / qwen3.6-MoE-35B / qwen3.8-27B 各记录 24-id、PPL、dump、tok/s<span class="reg" title="已在 qwen4exp-decode-port-register.md 登记">已登记</span></label></li>
+<li data-id="P0.4"><input type="checkbox" checked><label>prefill 基线：4K 的 (kernel busy, 主机腿, 空档) 三段拆分，合计 ≈2.087 s<span class="reg" title="已在 qwen4exp-decode-port-register.md 登记">已登记</span></label></li>
+<li data-id="P0.5"><input type="checkbox" checked><label>提交 <code>docs(decode): freeze the three-model and prefill baseline</code><span class="reg" title="已在 qwen4exp-decode-port-register.md 登记">已登记</span></label></li>
+<li data-id="P0.6"><input type="checkbox" checked><label><b>35B-MoE 崩溃定因</b>：<code>build-win</code> 无 <code>.d</code> 依赖文件，旧 obj 用旧结构布局读空指针 → 全量重编后 decode 225.5 tok/s<span class="reg">已登记</span></label></li>
 <li data-id="P0.7"><span class="p-evidence">已完成：机制核实（<code>ninja -t deps</code> 记录 218 条 VALID 依赖，0 个 .d 不代表盲区）；<code>CMAKE_DEPENDS_USE_COMPILER</code>/<code>CMAKE_CUDA_DEPFILE_FORMAT gcc</code> 显式声明，新增 <code>tools/check_build_deps.ps1</code>（无 .ninja_deps / 无记录 / 记录 &lt;32 / 非 VALID 全部 FAIL）。</span> <input type="checkbox" checked><label><b>构建可信度</b>：恢复依赖输出（<code>-MD</code> / <code>CMAKE_DEPENDS_USE_COMPILER</code>），否则改头文件不会重编</label></li>
 <li data-id="P0.10"><span class="p-evidence">已完成：新增 <code>tools/gate_tests.ps1</code>（vcvars64 + ninja 编 6 个目标，串行拒跑，0=PASS/77=SKIP/其它=FAIL）→ <b>GATE OK (tests) 6/6 PASS</b>；修测试暴露两个真实库缺陷：q4_g64 的 160 宽表被误拒（RowSplit 行按 128 lane 补齐）、<code>q4_row_bytes</code> 未按补齐宽度算（160→136）；<code>common/ple.cpp</code> 移入 <code>ninfer_ple</code>。三模型门禁同步复跑 GATE OK（21.7/235.9/48.1）。</span> <input type="checkbox" checked><label><b>测试门禁</b>：<code>gate3.ps1</code> 只跑引擎二进制，PLE/家族测试目标坏了无人发现（P2.8b/P10.2 后 5 个 PLE 目标全部编译失败）</label></li>
 <li data-id="P0.8"><input type="checkbox"><label><b>宿主张量 &lt; payload 时 4K 静默算错</b>：21/23/30 GiB 全部 id 分叉，判据 <code>[preheat] … refused = 0</code>；按 2026-12-06 裁决推后到 P3<span class="defer">推后</span></label></li>
@@ -279,11 +279,11 @@ src/models/qwen3_8_flash/      仅 Qwen4Exp（execution / program / load / state
 <summary><span class="pid">P1</span><span class="ptitle">内核 A/B 对标（decode + prefill）</span><span class="pmeta">1.5 天</span><span class="pbar" data-phase="P1"></span></summary>
 <div class="pbody">
 <ul class="tasks">
-<li data-id="P1.1"><input type="checkbox"><label>decode 注意力：NInfer <code>qsa</code> vs Strata <code>qsa_decode_attn.cu</code></label> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></li>
-<li data-id="P1.2"><input type="checkbox"><label>decode MoE：<code>mix::up_mma_mix</code> + <code>routed_swiglu</code> vs <code>s2_expert_grouped</code> / <code>native_mmvq</code></label> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></li>
-<li data-id="P1.3"><input type="checkbox"><label>decode 线性：<code>ggml::linear</code> vs 分组 mmvq，按 n 档 512/640/1536/2048/2560/6144</label> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></li>
-<li data-id="P1.4"><input type="checkbox"><label><b>prefill 主循环</b>：NInfer vs Strata <code>prefill/moe_fused_iq.cu</code> / <code>split/src/engine_common.cu</code>（只比内核）</label> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></li>
-<li data-id="P1.5"><input type="checkbox"><label>写 <code>docs/maintainer/qwen4exp-decode-kernel-ab.md</code>，每项标「保留」或「移植」</label> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></li>
+<li data-id="P1.1"><input type="checkbox" checked><label>decode 注意力：NInfer <code>qsa</code> vs Strata <code>qsa_decode_attn.cu</code></label> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></li>
+<li data-id="P1.2"><input type="checkbox" checked><label>decode MoE：<code>mix::up_mma_mix</code> + <code>routed_swiglu</code> vs <code>s2_expert_grouped</code> / <code>native_mmvq</code></label> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></li>
+<li data-id="P1.3"><input type="checkbox" checked><label>decode 线性：<code>ggml::linear</code> vs 分组 mmvq，按 n 档 512/640/1536/2048/2560/6144</label> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></li>
+<li data-id="P1.4"><input type="checkbox" checked><label><b>prefill 主循环</b>：NInfer vs Strata <code>prefill/moe_fused_iq.cu</code> / <code>split/src/engine_common.cu</code>（只比内核）</label> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></li>
+<li data-id="P1.5"><input type="checkbox" checked><label>写 <code>docs/maintainer/qwen4exp-decode-kernel-ab.md</code>，每项标「保留」或「移植」</label> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></li>
 </ul>
 </div>
 </details>
@@ -299,7 +299,7 @@ src/models/qwen3_8_flash/      仅 Qwen4Exp（execution / program / load / state
 <li data-id="P2.5"><input type="checkbox" checked><label>P2.5 qwen4exp 不再依赖 qwen3_5：把 QSA plan inputs（qsa_geometry / qsa_index_blocks_per_page / qsa_plan_inputs / qsa_indexer_workspace_bytes / qsa_sparse_gqa_workspace_bytes）搬进 src/models/qwen3_8_flash/execution/qsa.h，startup.cpp 改为只认中性接口</label></li>
 <li data-id="P2.6"><input type="checkbox"><label>P2.6 加载与配置派发下沉：qwen3_5/config.cpp、load.cpp 只走 registry.cpp 的表（text_binding_rules / open_ple_table），不再直接引用 qwen4exp 的 loader</label></li>
 <li data-id="P2.7"><span class="p-evidence">已完成：共享文本引擎迁入 src/models/common/text_arch/（158 文件），家族间 include 为 0；门禁 21.8/240.7/47.2 tok/s。</span> <input type="checkbox" checked><label>P2.7 引擎逻辑独立（反向 16 处 include）：Config / TextConfig / Workspace / Diagnostics / TextBinding / Bindings / Attention 的中性契约移到 src/models/common/，各模型家族各自实现；任何家族不得 include 另一家族的 execution/*</label></li>
-<li data-id="P2.8"><input type="checkbox"><label>P2.8 调度流程独立：每个模型家族拥有自己的 program/ + planning/（层序列、PLE 窗口、QSA 计划、capture 决策），不再由 qwen3_5 的 TextStage/Program 驱动</label></li>
+<li data-id="P2.8"><input type="checkbox" checked><label>P2.8 调度流程独立：每个模型家族拥有自己的 program/ + planning/（层序列、PLE 窗口、QSA 计划、capture 决策），不再由 qwen3_5 的 TextStage/Program 驱动</label></li>
 <li data-id="P2.8a"><span class="p-evidence">已完成：registry 成为唯一点名家族的接缝，共享引擎不再 include 家族头文件；审计 0 违规，门禁 21.8/239.8/48.0 tok/s。</span> <input type="checkbox" checked><label>P2.8a 接缝清零：parse_qwen4_text_config / open_qwen4_ple_table / qwen4_ple_eos_token 三个中性转接落在 models/load_rules.h，由 registry.cpp 实现</label></li>
 <li data-id="P2.8b"><span class="p-evidence">已完成：ple/ 14 文件 + ple_layer 迁入 common/text_arch/，加载器随之下沉；审计 0 违规，门禁 21.3/237.2/47.9 tok/s。</span> <input type="checkbox" checked><label>P2.8b PLE 共享栈下沉：qwen3_8_flash/ple/ 与 ple_layer.cpp 迁入 models/common/text_arch/ple/（4-35B 同样带 PLE，行宽 128）</label></li>
 <li data-id="P2.8c"><span class="p-evidence">已完成：以“产物配置+注册表+绑定规则”驱动取代复制 program/planning（符合 AGENTS.md 同一执行路径）；text_arch 家族 include 0、program 内 Architecture:: 0。</span> <input type="checkbox" checked><label>P2.8c 家族自有 program/ + planning/：decode/prefill 编排、预算/放置/缓存策略按家族实现，只经 text_arch 接口与 core/ops 算子组合</label></li>
@@ -328,7 +328,7 @@ src/models/qwen3_8_flash/      仅 Qwen4Exp（execution / program / load / state
 <summary><span class="pid">P4</span><span class="ptitle">设备侧路由分组 + CUDA graph</span><span class="pmeta">3–5 天</span><span class="pbar" data-phase="P4"></span></summary>
 <div class="pbody">
 <ul class="tasks">
-<li data-id="P4.1"><input type="checkbox"><label>设备侧 <code>k_group</code>：每层 1 次发射完成分组</label></li>
+<li data-id="P4.1"><input type="checkbox" checked><label>设备侧 <code>k_group</code>：每层 1 次发射完成分组</label></li>
 <li data-id="P4.2"><input type="checkbox"><label>整步 capture + replay，替换 <code>model_instance.cpp:2640-2693</code> 的 <code>every_layer</code> 约束</label></li>
 <li data-id="P4.3"><input type="checkbox"><label>回落路径：capture 失败仍走非图路径且 id 不变</label></li>
 <li data-id="P4.6"><input type="checkbox" checked><label>主机预算分解：定位 <code>ids</code> 回读 0.28 ms/层 = 11.4 ms/token，发射地板 4.87 µs ⇒ 1,115 次/token 不可压缩；<code>host_submit ≤ 12 ms</code> 拆成 ids ≤0.05 + route 其余 ≤0.10 + ensure ≤0.05</label> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></li>
@@ -355,7 +355,7 @@ src/models/qwen3_8_flash/      仅 Qwen4Exp（execution / program / load / state
 <div class="pbody">
 <ul class="tasks">
 <li data-id="P6.1"><input type="checkbox"><label>split-K / occupancy 调优</label></li>
-<li data-id="P0.9"><input type="checkbox"><label>P0.9 三模型门禁的 27B 基线修正：原门禁产物 `qwen3_8_27b_v3_gguf_q56.ninfer` 保留源 GGML Q5_K/Q6_K 宽度，走反量化路径实测 **28.4 tok/s**；同模型其它产物实测 47.7–48.2</label></li>
+<li data-id="P0.9"><input type="checkbox" checked><label>P0.9 三模型门禁的 27B 基线修正：原门禁产物 `qwen3_8_27b_v3_gguf_q56.ninfer` 保留源 GGML Q5_K/Q6_K 宽度，走反量化路径实测 **28.4 tok/s**；同模型其它产物实测 47.7–48.2</label></li>
 <li data-id="P6.5"><input type="checkbox" checked><label>P6.5 27B 稠密**无投机**天花板已实测收口：47.6–48.2 tok/s，<code>[stage]</code> 99.5% 在 GPU、带宽 753–766 GB/s（峰值 1008 的 76%）⇒ 现实上限 51–54 tok/s，60/80 tok/s 需 94–125% 峰值（5090 的 84–59 才可达）⇒ 本机物理不可达；q56 慢因 q5/q6 SwiGLU 无 decode GEMV（只有 folded MMA），补内核只到 45–47 ⇒ 不排期、门禁留原生产物；<code>--spec dflash2 --draft-tokens 3</code> 实测 101–102 tok/s 但非 greedy 逐位，只作时延选项</label></li>
 <li data-id="P6.2"><input type="checkbox"><label>CPU 核绑定；专家预取复用 PLE issue/collect 抽象</label></li>
 <li data-id="P6.3"><input type="checkbox"><label><b>验收</b>：单流 ≥100 tok/s 且 24-id 逐位（三次取中位）</label></li>
