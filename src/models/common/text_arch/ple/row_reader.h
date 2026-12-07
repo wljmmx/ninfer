@@ -24,6 +24,11 @@ public:
     void prioritize(std::uint32_t owner);
     void release(std::uint32_t owner);
     void pump();
+    // Strata's PleReader::set_keepalive: while rows are being asked for, one small read every
+    // `period_ms` keeps the SSD awake between windows, provided no page is queued or in flight.
+    // `period_ms` 0 disables it; `window_s` is how long after the last request it may still issue.
+    // Call from the preparation thread (the thread that pumps and waits), not concurrently.
+    void set_keepalive(double period_ms, double window_s);
     [[nodiscard]] bool runnable() const noexcept;
     void wait();
     void wake();

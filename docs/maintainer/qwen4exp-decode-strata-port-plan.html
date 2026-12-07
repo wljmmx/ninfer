@@ -317,7 +317,7 @@ src/models/qwen3_8_flash/      仅 Qwen4Exp（execution / program / load / state
 <li data-id="P3.3"><input type="checkbox"><label>接 <code>set_cold_expert_priority</code> —— 只影响命中顺序，随 P6.1 一起接</label></li>
 <li data-id="P3.4"><input type="checkbox" checked><label><b>decode 侧判定</b>（已做）：<code>host_submit=44.0/56.2 ms</code> ≈ <code>gpu_span</code>、<code>wait&lt;1 ms</code> ⇒ <b>host 是节拍器</b>；1,115 次发射 ~40 µs/次，发射以外 ~30 µs</label></li>
 <li data-id="P3.5"><input type="checkbox" checked><label><b>prefill 侧判定</b>（已做）：H2D 忙时 21.6 GB/s、占空比 7.3%，窗口空档是调度问题（P7.2/P7.3）</label></li>
-<li data-id="P3.6"><input type="checkbox"><label>PLE 对齐 Strata：页 dedup + 保活读（<code>RowReader</code> 已有 request/prioritize/cache），挪到 P9/P10 前的独立小项</label></li>
+<li data-id="P3.6"><span class="p-evidence">已完成：页排序（最多 256 个排队页的前瞻选择，先 required）与保活读（ReadQueue 专用槽，<code>NINFER_PLE_KEEPALIVE_MS</code>/<code>WINDOW_S</code> 默认关）；A/B 中性、96 id 逐位，门禁 GATE OK、审计 0 违规。</span> <input type="checkbox" checked><label>PLE 对齐 Strata：页 dedup + 保活读（<code>RowReader</code> 已有 request/prioritize/cache），挪到 P9/P10 前的独立小项</label></li>
 </ul>
 </div>
 </details>

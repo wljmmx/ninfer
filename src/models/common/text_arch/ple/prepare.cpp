@@ -20,6 +20,16 @@ std::uint64_t elapsed_ns(Clock::time_point begin) {
         std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count());
 }
 
+// Opt-in environment knob: a positive number, otherwise the fallback. Keep-alive defaults to off,
+// so an unset NINFER_PLE_KEEPALIVE_MS changes nothing.
+double env_positive(const char* name, double fallback) {
+    const char* text = std::getenv(name);
+    if (text == nullptr || *text == '\0') return fallback;
+    char* end          = nullptr;
+    const double value = std::strtod(text, &end);
+    return end != text && value > 0 ? value : fallback;
+}
+
 PlePrepareOptions checked_options(PlePrepareOptions options, std::span<const MemorySpan> outputs,
                                   std::int32_t eos) {
     // Ledger 120 A/B: the direct path is the one the mapped section serialised.
@@ -75,6 +85,10 @@ struct PlePrepareService::Impl {
     std::vector<std::thread> workers;
     std::exception_ptr fatal;
     bool stopping = false;
+    // NINFER_PLE_KEEPALIVE_MS / _WINDOW_S: opt-in keep-alive, 0 = off (the default).
+    double keepalive_ms       = 0;
+    double keepalive_window_s = 0;
+    bool keepalive_bound      = false;
 
     Impl(const ple::TableSource& table, std::int32_t eos, PlePrepareOptions options,
          std::span<const MemorySpan> outputs)
@@ -82,6 +96,8 @@ struct PlePrepareService::Impl {
           windows(this->options.windows),
           reader(table, this->options.windows, this->options.max_positions * kPleHeads,
                  this->options.io_depth, this->options.cache_bytes, this->options.io_cached) {
+        keepalive_ms       = env_positive("NINFER_PLE_KEEPALIVE_MS", 0.0);
+        keepalive_window_s = env_positive("NINFER_PLE_KEEPALIVE_WINDOW_S", 2.0);
         for (std::size_t i = 0; i < windows.size(); ++i) {
             windows[i].output = outputs[i];
             windows[i].ids.resize(this->options.max_positions);
@@ -161,6 +177,17 @@ struct PlePrepareService::Impl {
                               output + std::size_t(end) * ple_shape().embedding_elements, 0);
                 }
                 w.seal_applied = true;
+            }
+        }
+        // Keep-alive (Strata's PleReader::set_keepalive): while a window is bound one small read per
+        // period keeps the SSD awake between windows. Opt-in so the A/B is measurable on one binary;
+        // only an arm/disarm transition re-arms, so a failed keep-alive read stays disabled.
+        if (keepalive_ms > 0) {
+            bool bound = false;
+            for (const auto& w : windows) bound = bound || (w.allocated && w.bound && !w.released);
+            if (bound != keepalive_bound) {
+                reader.set_keepalive(bound ? keepalive_ms : 0.0, keepalive_window_s);
+                keepalive_bound = bound;
             }
         }
         reader.pump();

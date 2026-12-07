@@ -3,6 +3,8 @@
 #include "models/common/text_arch/ple/read_queue.h"
 #include "models/common/text_arch/ple/page_prefetch.h"
 
+#include "artifact/file_io.h"
+
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -28,6 +30,11 @@ using Clock = std::chrono::steady_clock;
 std::uint64_t since(Clock::time_point begin) {
     return static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count());
+}
+
+// Steady-clock microseconds: the keep-alive bookkeeping is Strata's, which is in microseconds.
+double now_us() {
+    return std::chrono::duration<double, std::micro>(Clock::now().time_since_epoch()).count();
 }
 
 std::uint64_t mix(std::uint64_t word) {
@@ -169,6 +176,13 @@ struct RowReader::Impl {
     // fault's hands the rest of the window to the queue (see PagePrefetch::note_page_cost).
     std::uint64_t map_probe_ns   = 0;
     std::uint32_t map_probe_pages = 0;
+    // Keep-alive (Strata's PleReader::set_keepalive): one small read per period while rows are still
+    // being asked for, so the SSD does not go to sleep between windows. `keep_us` 0 = off.
+    double keep_us        = 0;
+    double keep_window_us = 0;
+    double last_issue_us  = 0; // the last request() that asked the table for rows
+    double last_read_us   = 0; // the last read that went out, rows or keep-alive
+    std::uint64_t keep_rng = 0x9e3779b97f4a7c15ULL;
 
     Impl(const ple::TableSource& table, std::uint32_t count, std::uint32_t per_owner,
          std::uint32_t depth, std::size_t cache_bytes, bool io_cached)
@@ -184,8 +198,10 @@ struct RowReader::Impl {
           fragments(capacity(rows.size() * part_capacity)), pages(fragments.size()),
           inflight(depth, none), ready_rows(rows.size()), row_index(rows.size()),
           page_index(pages.size()), cache(cache_bytes / sizeof(CacheSet)),
-          segments(table.max_row_segments()), slab(std::size_t(depth) * read_bytes, read_bytes),
-          completions(depth) {
+          segments(table.max_row_segments()),
+          // One extra read of staging: the queue reserves its last slot for keep-alive reads.
+          slab(std::size_t(depth) * read_bytes + read_bytes, read_bytes),
+          completions(std::size_t(depth) + 1) {
         if (!depth || depth > 65535 || !table.file_count() || (cache_bytes && cache.empty()))
             throw std::invalid_argument("invalid PLE row reader resources");
         // Ledger 122: the mapping prefetcher. On by default; NINFER_PLE_PREFETCH=0 keeps every page
@@ -275,6 +291,29 @@ struct RowReader::Impl {
         if (queued) unlink_page(id);
         p.required = true;
         if (queued) queue_page(id);
+    }
+
+    // Strata's PleReader::issue sorts a batch's missed pages by offset before it queues them, so one
+    // batch leaves the SSD near-sequential. Windows here are planned one page at a time, so the
+    // ordering has to happen when the queue is drained instead: of at most kQueueLookahead queued
+    // pages, take the smallest (file, offset). The required list is searched first - that is the
+    // caller's priority, untouched - and only list membership decides the candidate set; nothing is
+    // promoted or reordered here. The bound keeps the scan cheap: a decode window's whole miss set
+    // fits, and a prefill-sized queue is sorted in windows of that many pages.
+    static constexpr std::uint32_t kQueueLookahead = 256;
+
+    std::uint32_t next_page() const {
+        std::uint32_t best = none;
+        for (unsigned list = 2; list-- > 0;) {
+            for (auto id = queue_head[list], n = 0U; id != none && n < kQueueLookahead;
+                 id = pages[id].next, ++n) {
+                if (best == none || pages[id].file < pages[best].file ||
+                    (pages[id].file == pages[best].file && pages[id].offset < pages[best].offset))
+                    best = id;
+            }
+            if (best != none) break;
+        }
+        return best;
     }
 
     bool wanted(std::uint32_t page) const {
@@ -369,13 +408,52 @@ struct RowReader::Impl {
         row.ready  = true;
     }
 
+    // Keep-alive contract, mirroring Strata's PleReader: while rows are still being asked for, the
+    // reader issues one small read every keep_us, but only with no page queued and no read in
+    // flight - it exists to keep the SSD awake between windows, not to compete with window work.
+    // When the last issue lapses past the window the device may sleep, and the next request re-arms.
+    double keepalive_due(double now) const {
+        if (keep_us <= 0 || last_issue_us <= 0 || now - last_issue_us > keep_window_us) return -1;
+        return last_read_us + keep_us;
+    }
+
+    void set_keepalive(double period_ms, double window_s) {
+        keep_us        = period_ms > 0 ? period_ms * 1000.0 : 0.0;
+        keep_window_us = window_s > 0 ? window_s * 1e6 : 0.0;
+    }
+
+    // One aligned page of the table, a different one each time, so the SSD really reads it instead
+    // of its controller's buffer. The reserved queue slot is the staging buffer.
+    void queue_keepalive() {
+        keep_rng ^= keep_rng << 13;
+        keep_rng ^= keep_rng >> 7;
+        keep_rng ^= keep_rng << 17;
+        const auto files = table.file_count();
+        if (!files) return;
+        const auto file   = std::size_t(keep_rng % files);
+        const auto& input = table.file(file);
+        const auto bytes  = input.bytes();
+        if (bytes < read_bytes) return;
+        const auto pages  = (bytes - read_bytes) / read_bytes + 1;
+        const auto offset = std::uint64_t(keep_rng % pages) * read_bytes;
+        if (queue->try_enqueue_keepalive(file, offset) == ReadAdmission::Accepted)
+            last_read_us = now_us();
+    }
+
     void pump() {
+        if (queue->take_keepalive_failure()) keep_us = 0;
         // Ledger 122: the pages the plan created since the last pump become one job, so the filler's
         // work is always ahead of the queue this pump is about to drain.
         if (prefetch && prefetch->usable()) prefetch->flush();
         const auto n = queue->poll(completions);
         for (std::size_t i = 0; i < n; ++i) {
             const auto& c = completions[i];
+            // A keep-alive read carries nothing to decode; a failed one turns keep-alive off, not
+            // the reader (the window must not notice the device took a nap).
+            if (c.keepalive) {
+                if (c.error) keep_us = 0;
+                continue;
+            }
             const auto id = inflight[c.buffer];
             if (id == none || c.tag != id) throw std::logic_error("unmatched PLE page completion");
             stats.read_bytes += c.bytes;
@@ -386,7 +464,8 @@ struct RowReader::Impl {
         for (std::uint32_t buffer = 0; buffer < buffers.size(); ++buffer) {
             if (inflight[buffer] != none) continue;
             while (queue_head[0] != none || queue_head[1] != none) {
-                const auto id     = queue_head[1] != none ? queue_head[1] : queue_head[0];
+                const auto id     = next_page();
+                if (id == none) break;
                 const auto p      = pages[id];
                 const bool needed = wanted(id);
                 unlink_page(id);
@@ -425,6 +504,16 @@ struct RowReader::Impl {
                 break;
             }
             if (skipped == 256) break;
+        }
+        // Keep-alive, at the end of a pump like Strata's PleReader: only with no page queued and no
+        // read in flight, one page every keep_us while rows are still being asked for.
+        const auto now = now_us();
+        const auto due = keepalive_due(now);
+        if (due >= 0 && now >= due && queue_head[0] == none && queue_head[1] == none &&
+            ready_begin == ready_end && queue->outstanding() == 0) {
+            bool reading = false;
+            for (const auto page : inflight) reading = reading || page != none;
+            if (!reading) queue_keepalive();
         }
         queue->submit();
         const auto decode_begin = Clock::now();
@@ -474,6 +563,8 @@ void RowReader::request(std::uint32_t owner_id, std::uint32_t destination, std::
     const auto target_id = owner_id * p.owner_rows + destination;
     auto& target         = p.targets[target_id];
     if (target.row != none) throw std::invalid_argument("PLE destination already requested");
+    // An issue is what keep-alive's window is measured from (Strata's PleReader::issue re-arms it).
+    p.last_issue_us = now_us();
     ++p.stats.rows;
     auto id = p.row_index.find(mix(row_id), [&](auto i) { return p.rows[i].id == row_id; });
     // A row this request creates still needs its pages planned; a row it joins only needs the pages
@@ -666,10 +757,18 @@ void RowReader::release(std::uint32_t id) {
 
 void RowReader::pump() { impl_->pump(); }
 
+void RowReader::set_keepalive(double period_ms, double window_s) {
+    impl_->set_keepalive(period_ms, window_s);
+}
+
 bool RowReader::runnable() const noexcept {
     const auto& p = *impl_;
+    // A due keep-alive read is work: it is how the loop comes back to issue it between windows.
+    const auto now = now_us();
+    const auto due = p.keepalive_due(now);
     return p.ready_begin != p.ready_end || ((p.queue_head[0] != none || p.queue_head[1] != none) &&
-                                            p.queue->outstanding() < p.buffers.size());
+                                            p.queue->outstanding() < p.buffers.size()) ||
+           (due >= 0 && now >= due);
 }
 
 void RowReader::wait() {
@@ -679,7 +778,16 @@ void RowReader::wait() {
     for (const auto page : impl_->inflight) busy = busy || page != none;
     busy = busy || impl_->queue_head[0] != none || impl_->queue_head[1] != none;
     const auto begin = Clock::now();
-    impl_->queue->wait();
+    // With keep-alive armed the wait is bounded by its due time, so the loop wakes up in time to
+    // issue the next read; an in-flight page read still returns through its own event first.
+    const auto now = now_us();
+    const auto due = impl_->keepalive_due(now);
+    if (due >= 0) {
+        const auto remaining = due > now ? static_cast<std::uint64_t>(due - now) : 0;
+        impl_->queue->wait_for(std::max<std::uint64_t>(1000, remaining));
+    } else {
+        impl_->queue->wait();
+    }
     if (busy) { impl_->stats.wait_ns += since(begin); }
 }
 
