@@ -99,9 +99,22 @@ dump 是 144 行 float32×512（每 bank 一行，bank 顺序）。**行分组�
 | Slice | 内容 | 验收（门禁不退位） |
 |---|---|---|
 | **S1（本轮，完成）** | split 形态 opt-in 打分；三份 profile；rank 覆盖实测；容量/缺口结论；生产口径 A/B | 打分默认关：96 id 逐位、decode 32.9 / 33.5（seed）、门禁 GATE OK、审计 0 违规 |
-| S2 | 启动时按 rank 一次性分配：设备池取每层前缀（容量来自 `resident_capacity`），宿主 arena 取补集并固定席位；`NINFER_STATIC_TIER=1` 灰度；路由缺席时回退今天路径 | 96 id 逐位；`[spl]` 的 install/required 归零、`ensure` 主机时间 ≤0.1 ms；decode ≥ 基线（不设收益门槛，S3 才算） |
-| S3 | 设备侧 `slot_of`（int32，-1 跳过）+ `body_off`（相对两级基址回绕）+ 内核按 id 查表寻址；主机不再读路由 | 24/96/4K id 逐位；门禁 GATE OK；decode 实测 ≥ 90 tok/s 才算达到 P4.6a 的预测；未达到则记录尾因 |
+| **S2（本轮，完成；结论：已在位、非收益项）** | 启动时按 rank 一次性分配其实**早就生效**：split 形态默认 `freeze_after=4`（`freeze_after_for_form`），第 4 次 `ensure_split` 后 `freeze_split` 按 `hot_score_` 排名冻结设备池；`NINFER_HOST_STATIC_SEATS=1` 实测 `[host] static seats: 49024 experts pinned to fixed slots, 144 banks, refused=0`，即宿主补集也已固定席位。本轮只做了灰度实测与结论固化（见 §4.1），没有新增分配代码 | 96 id 逐位（打分关/播种两态）；decode 不低于基线；门禁 GATE OK |
+| S3（= P4.6a） | 设备侧 `slot_of`（int32，-1 跳过）+ `body_off`（相对两级基址回绕）+ 内核按 id 查表寻址；主机不再读路由；宿主 tier 走 pinned 别名（tier-1 零拷贝）而非 CPU 半 | 24/96/4K id 逐位；门禁 GATE OK；decode 实测 ≥ 90 tok/s；未达到则记录尾因 |
 | S4 | 去掉 `ids` 回读后接 P5.1 发射融合（1,115 → ≤400） | 24/96 id 逐位；decode ≥ 100 tok/s |
+
+### 4.1 S2 灰度实测（同机同环境，96-token 贪心，profile3 播种）
+
+| 臂 | 环境 | decode tok/s | 结论 |
+|---|---|---|---|
+| A 控制 | 播种 + `NINFER_ENSURE_SPLIT=1` | 32.5 | 基线 |
+| B 静态宿主席位 | A + `NINFER_HOST_STATIC_SEATS=1` | 32.7 | +0.2（噪声内），`[host] static seats ... refused=0` |
+| C 关席位窗口 | B + `NINFER_EXPERT_LAYER_WINDOW=0` | 29.8 | −2.7，窗口关掉反而更慢 |
+| D 设备侧路由 | A + `NINFER_DEVROUTE=1` + `NINFER_EXPERT_FREEZE=1` | 31.4 | ids 回读降到 0.036 ms/层，但 miss 重取净 −1.1；印证缺的是设备侧 miss 取数（S3 的别名腿） |
+
+结论：**两级固定席位不是收益项**，它已经是现状（`[plan] ssd ... cold_range=0` 与 `[host] static seats ... refused=0`
+都在默认路径上）。`[spl]` 的 install/required 相位本身就是毫秒级小量（解码稳态 install≈0.03–0.05 ms/层、
+total≈0.1–0.2 ms/层），把它们“归零”不会改变节拍——先前验收口径写错了，S3 的验收改为 **≥90 tok/s 实测**。
 
 S2/S3 不在本轮开工：本轮先把 rank 输入与覆盖数据钉死，避免再一次“先做形态、后补依据”。
 

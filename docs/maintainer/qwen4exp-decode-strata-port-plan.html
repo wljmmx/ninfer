@@ -319,7 +319,7 @@ src/models/qwen3_8_flash/      仅 Qwen4Exp（execution / program / load / state
 <li data-id="P3.4"><input type="checkbox" checked><label><b>decode 侧判定</b>（已做）：<code>host_submit=44.0/56.2 ms</code> ≈ <code>gpu_span</code>、<code>wait&lt;1 ms</code> ⇒ <b>host 是节拍器</b>；1,115 次发射 ~40 µs/次，发射以外 ~30 µs</label></li>
 <li data-id="P3.5"><input type="checkbox" checked><label><b>prefill 侧判定</b>（已做）：H2D 忙时 21.6 GB/s、占空比 7.3%，窗口空档是调度问题（P7.2/P7.3）</label></li>
 <li data-id="P3.6"><span class="p-evidence">已完成：页排序（最多 256 个排队页的前瞻选择，先 required）与保活读（ReadQueue 专用槽，<code>NINFER_PLE_KEEPALIVE_MS</code>/<code>WINDOW_S</code> 默认关）；A/B 中性、96 id 逐位，门禁 GATE OK、审计 0 违规。</span> <input type="checkbox" checked><label>PLE 对齐 Strata：页 dedup + 保活读（<code>RowReader</code> 已有 request/prioritize/cache），挪到 P9/P10 前的独立小项</label></li>
-<li data-id="P3.7"><input type="checkbox" checked><label><b>纠偏 Slice 1</b>（已完成）：split 形态补 opt-in 打分（<code>NINFER_SPLIT_HOT_SCORE=1</code>，默认关；此前 gate/up/down 形态从不打分，dump 全零）后实测 <b>设备池 171 专家/层覆盖 99.44–99.80% 路由质量、宿主 340 专家/层补到 100%</b>，<code>cold_range=0</code>（73,728 = 24,704 + 49,024）⇒ 缺口是 rank 分配与设备侧 slot 表，不是容量；S2/S3/S4 见 <code>docs/maintainer/qwen4exp-decode-rank-tiering.md</code></label></li>
+<li data-id="P3.7"><input type="checkbox" checked><label><b>纠偏 Slice 1+2</b>（已完成）：split 形态补 opt-in 打分（<code>NINFER_SPLIT_HOT_SCORE=1</code>，默认关；此前 gate/up/down 形态从不打分，dump 全零）后实测 <b>设备池 171 专家/层覆盖 99.44–99.80% 路由质量、宿主 340 专家/层补到 100%</b>，<code>cold_range=0</code>（73,728 = 24,704 + 49,024）⇒ 缺口是 rank 分配与设备侧 slot 表，不是容量；Slice 2 灰度实测两级固定席位已在默认路径上、非收益项（32.5 / 32.7 / 29.8 / 31.4），S3（= P4.6a 设备侧寻址表）见 <code>docs/maintainer/qwen4exp-decode-rank-tiering.md</code></label></li>
 </ul>
 </div>
 </details>
