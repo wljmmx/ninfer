@@ -4159,6 +4159,33 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // that puts the fill one layer EARLY instead of one layer late. A no-op unless the signal says
     // prev, so the residual path and the default path are untouched.
     note_routes(std::span<const std::int32_t>(route_ids, values));
+    // P3.7 纠偏: the gate/up/down form never learned a hot set. Only the fused form's ensure() scored
+    // its routes (`!fully` branch), so every split-form ranking - freeze_split's frozen set, the CPU
+    // half's choice, ensure_scored's fill order - ran on an all-zero score vector, and
+    // NINFER_EXPERT_PROFILE_DUMP therefore wrote 144 all-zero rows (measured: profile.bin is 294912
+    // zero bytes). A rank tiering cannot start from that. Score here, where the routes are already on
+    // the host and with the fused form's exact rule (increment, then halve every hot_decay_period()
+    // calls); only a decode step counts, because a prefill chunk touches most experts and would wash
+    // the set out. Ranking only: no placement, no bytes, no order changes.
+    //
+    // Opt-in, because the ranking is an input to the placement: with live scores freeze_split re-ranks
+    // its frozen set as the set decays, and the first measurement of that (unconditional) form cost
+    // 33.0 -> 30.8 tok/s on this box. The switch exists to LEARN a profile offline
+    // (NINFER_SPLIT_HOT_SCORE=1 with NINFER_EXPERT_PROFILE_DUMP), not to run every decode with it.
+    const bool score_split_routes = [] {
+        const char* value = std::getenv("NINFER_SPLIT_HOT_SCORE");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    if (score_split_routes && tokens <= kSplitSetUpdateTokens) {
+        for (std::size_t i = 0; i < values; ++i) {
+            hot_score_[static_cast<std::size_t>(route_ids[i])] += 1.0F;
+        }
+        const auto decay = hot_decay_period();
+        if (decay != 0 && ++since_decay_ >= decay) {
+            for (auto& score : hot_score_) { score *= 0.5F; }
+            since_decay_ = 0;
+        }
+    }
     // S3-4: the prediction region's numerator, counted where the routes are - and only when EVERY run
     // holds the expert in its region, because a route one run cannot address is the CPU half's
     // whatever the other two hold. Until S3 this loop existed only on the fused path, so

@@ -1,0 +1,130 @@
+# Qwen4EXP decode：rank 分层与静态选址（P3.7 纠偏）
+
+本文是 P3.7「纠偏」的当前权威文档。它记录三件事：本机把 Strata 的 rank 分层逐个机制落到 NInfer 需要哪些前提；
+本轮实测到的路由分布与两级容量结论；以及按此结论重排后的 Slice 计划与验收口径。性能结论只认实测数字，
+未测的推算一律标注“估算”。
+
+## 0. 结论
+
+1. **split 形态此前根本没有 hot 集学习**。只有 fused `ensure()` 在 `!fully` 分支里给 `hot_score_` 打分
+   （`src/models/common/text_arch/execution/expert_stream.cpp:6151-6157`），gate/up/down 三 run 形态从未打分，
+   因此 `NINFER_EXPERT_PROFILE_DUMP` 在 qwen4exp 上写出的是 **144 行全零**（profile.bin = 294,912 字节全零），
+   而所有 split 排序（`freeze_split` 的冻结集、CPU half 的选择、`ensure_scored` 的填充顺序）都在全零分数上
+   退化成 `cold_rank_`/插入序。rank 分层没有可用的 rank 输入，这就是“纠偏”的第一个缺口。
+2. 补上打分后（`NINFER_SPLIT_HOT_SCORE=1`，默认关）测到真实 rank 分布：**设备池的 rank 前缀 171 个专家/层
+   覆盖 99.44–99.80% 的路由质量**；宿主张量的 rank 前缀 340 个专家/层把余下的补到 **100%**。
+   三个不同长度/题材的 profile 结论一致（见 §2）。
+3. **容量不是缺口**：`[plan] ... cold_range=0 experts (73728 - 24704 - 49024)` —— 设备池 24,704 个矩阵槽 +
+   pinned 宿主 arena 49,024 个槽 = 73,728 = 全量矩阵槽。每个 (bank, expert) 在本机都有固定住所，
+   缺的是 **rank 分配** 和 **设备侧 slot 表**，不是空间。
+4. 生产口径未变：打分默认关时 decode 32.9 tok/s、`NINFER_EXPERT_PROFILE` 播种时 33.5 tok/s，96 个 id 与改动前
+   **逐位一致**；三模型门禁 GATE OK。把打分无条件打开会掉到 30.8 tok/s（冻结集随分数漂移，反复重排），
+   所以它是“离线学习 rank”的开关，不是运行开关。
+
+## 1. 本轮改动（唯一一处代码）
+
+`src/models/common/text_arch/execution/expert_stream.cpp`，`ExpertStream::ensure_split` 里在路由校验之后、
+`note_routes` 之后插入了与 fused 路径**同一条规则的打分**：
+
+```
+hot_score_[route_ids[i]] += 1.0F;                       // 本层本步的每条路由
+if (++since_decay_ >= hot_decay_period()) {             // 默认 256 次调用
+    for (auto& score : hot_score_) { score *= 0.5F; }   // 与 fused 相同的衰减
+}
+```
+
+- 只对 decode 步计分（`tokens <= kSplitSetUpdateTokens`，与 split 形态其它 decode 判定同口径），prefill 大块
+  路由不参与，避免把热集冲散。
+- 由 `NINFER_SPLIT_HOT_SCORE=1` 开启，**默认关**。默认关时 `hot_score_` 保持构造时来自
+  `NINFER_EXPERT_PROFILE` 的种子（`expert_stream.cpp:768`），生产排序与改动前完全一致。
+- 不改变任何放置、字节或发射顺序：只影响排序输入。
+
+## 2. rank 覆盖实测（三份 profile，同机同环境）
+
+采集方式：`NINFER_SPLIT_HOT_SCORE=1` + `NINFER_EXPERT_PROFILE_DUMP=<path>`，随机贪心 96 或 256 token。
+dump 是 144 行 float32×512（每 bank 一行，bank 顺序）。**行分组实测**：同层 gate/up/down 三行的
+平均相对差为 **0.0000**（block 分组：行 3i/3i+1/3i+2），而跨层分组为 0.8153，因此按“一层三行”合并。
+
+| rank 前缀 K（专家/层） | france96 | compiler96 | france256 | top-10 每层缺失（平均） |
+|---|---|---|---|---|
+| 32  | 67.02% | 70.83% | 70.55% | 2.92–3.30 |
+| 64  | 85.06% | 88.74% | 87.28% | 1.13–1.49 |
+| 96  | 93.69% | 96.04% | 94.31% | 0.40–0.63 |
+| 128 | 97.64% | 98.81% | 97.72% | 0.12–0.24 |
+| 150 | 98.88% | 99.51% | 98.85% | 0.05–0.12 |
+| **171** | **99.46%** | **99.80%** | **99.44%** | 0.02–0.06 |
+| 192 | 99.80% | 99.91% | 99.74% | 0.01–0.03 |
+| 256 | 99.99–100% | 100% | 99.99% | ~0 |
+| 340 | 100% | 100% | 100% | 0 |
+
+扫描文件：`.temp/p37/coverage3.py`；输入 `.temp/p37/profile3.bin`、`profile_compiler.bin`、`profile_long.bin`。
+每层每 token 的路由量是 top_k=10（`[experts] ... top_k=10`），所以“top-10 每层缺失”= 10×(1−覆盖率)。
+
+**口径说明**：覆盖率按 decayed hot score 的路由质量加权，是一个 96/256 token 贪心生成窗口内的分布；
+换题材/长度结论稳定（三份表最大差 1.8 个百分点），但它不是全语料分布。S2 的验收要在至少两份新 prompt 上复测。
+
+## 3. 两级容量与“为什么 100 tok/s 缺的是主机路径”
+
+本机 decode 运行的几何（`.temp/p37/nodump1.log` 原文）：
+
+```
+[pool] SUM entry=40.0 GB slots=45.8 GB ratio=1.14
+[pool] per-bank layout over 144 bank(s), widest stride 1024.0 KiB: 24704 of 73728 experts resident
+[experts] host tier slots=49024 (49024 routed + 0 read-ahead) slot_bytes=1048576 banks=144 form=gate/up/down
+[warm] arena block taken: kind=pinned-prefix bytes=33573830656 slots=49024 pinned=32018 MiB
+[plan] ssd cap=none | cold_range=0 experts (73728 - 24704 - 49024)
+```
+
+- 全量矩阵槽 = 144 bank × 512 expert = **73,728**，载荷 40.0 GB（槽空间 45.8 GB，ratio 1.14）。
+- 设备池 = **24,704** 槽 / 14,829 MiB：每层 24,704/48 ≈ **171.6 个专家**（三矩阵同层成组）。
+- pinned 宿主 arena = **32,018 MiB** 实分配、**49,024** 个变长槽（0.5–1.0 MiB/槽，宽槽按 1 MiB 计价）：
+  每层 ≈ **340.3 个专家**。24,704 + 49,024 = 73,728，`cold_range=0`，**全量都有固定住所**。
+- 覆盖：设备前缀 171/层 ⇒ 99.4–99.8%；宿主前缀 340/层把余下补满 ⇒ 100%。
+
+每 token 的路由权重流量（估算，按 48 层 × top_k 10 × 3 矩阵 × 平均 0.54 MB/槽）≈ **780 MB**。
+今天的 32–33 tok/s 下，这部分是设备池内读 + 少量 miss 上传；主机侧每 token 的固定开销才是节拍：
+`ids` 回读 11.4 ms + `ensure` 6.4 ms + `attn/lm_head` 3.7 ms ≈ 21.5 ms，与 kernels 9.87 ms 相加 ≈ 31 ms。
+
+按 §2 的 99.5% 设备命中率，静态两级形态下：
+
+- 设备池命中读：≈ 776 MB/token，在 HBM 上（≈800–1000 GB/s）≈ **1 ms**；
+- 宿主 tier 命中读：≈ 4.2 MB/token（0.5%），按本机零拷贝读 **11.88 GB/s** ≈ **0.35 ms**；
+- kernels 实测 9.87 ms/token（含当前 gather/route 语义）。
+
+⇒ **估算 10–11 ms/token ≈ 90–100 tok/s**，前提是去掉 host 的 `ids` 回读与每层 `ensure`（主机不再需要路由）。
+这个数字是待 S3 实测验证的预测，不是结果。与 P4.6a 行的“~11 ms/token ≈ 90 tok/s”同源。
+
+## 4. Slice 计划（P3.7 纠偏 → P4.6a）
+
+| Slice | 内容 | 验收（门禁不退位） |
+|---|---|---|
+| **S1（本轮，完成）** | split 形态 opt-in 打分；三份 profile；rank 覆盖实测；容量/缺口结论；生产口径 A/B | 打分默认关：96 id 逐位、decode 32.9 / 33.5（seed）、门禁 GATE OK、审计 0 违规 |
+| S2 | 启动时按 rank 一次性分配：设备池取每层前缀（容量来自 `resident_capacity`），宿主 arena 取补集并固定席位；`NINFER_STATIC_TIER=1` 灰度；路由缺席时回退今天路径 | 96 id 逐位；`[spl]` 的 install/required 归零、`ensure` 主机时间 ≤0.1 ms；decode ≥ 基线（不设收益门槛，S3 才算） |
+| S3 | 设备侧 `slot_of`（int32，-1 跳过）+ `body_off`（相对两级基址回绕）+ 内核按 id 查表寻址；主机不再读路由 | 24/96/4K id 逐位；门禁 GATE OK；decode 实测 ≥ 90 tok/s 才算达到 P4.6a 的预测；未达到则记录尾因 |
+| S4 | 去掉 `ids` 回读后接 P5.1 发射融合（1,115 → ≤400） | 24/96 id 逐位；decode ≥ 100 tok/s |
+
+S2/S3 不在本轮开工：本轮先把 rank 输入与覆盖数据钉死，避免再一次“先做形态、后补依据”。
+
+## 5. 复现
+
+```bat
+rem 构建（必须在 VS x64 环境里）
+call H:\vs_ide\VC\Auxiliary\Build\vcvars64.bat
+ninja -C build-win -j16 ninfer
+
+rem 1) 生产口径（打分默认关）
+.temp\p37\nodump1.cmd
+
+rem 2) 学一份 profile（打分开 + dump）
+.temp\p37\dump3.cmd
+
+rem 3) 用 profile 播种（排序输入固定）
+set NINFER_EXPERT_PROFILE=<repo>\.temp\p37\profile3.bin
+build-win\apps\ninfer.exe R:\model\qwen4exp\qwen4exp-iq3_xxs-v6.ninfer --prompt "The capital of France is" --max-new 96 --greedy --kv-dtype fp8 --max-context 2048 --print-token-ids
+
+rem 4) 覆盖表
+python .temp\p37\coverage3.py
+```
+
+环境变量：`NINFER_SPLIT_HOT_SCORE=1`（打分，默认关）、`NINFER_EXPERT_PROFILE_DUMP=<path>`（dump）、
+`NINFER_EXPERT_PROFILE=<path>`（播种，现已在 split 形态生效）、`NINFER_EXPERT_DECAY_STEPS`（半衰期，默认 256 次调用）。
