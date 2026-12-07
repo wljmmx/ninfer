@@ -142,6 +142,17 @@ python .temp\p37\coverage3.py
 环境变量：`NINFER_SPLIT_HOT_SCORE=1`（打分，默认关）、`NINFER_EXPERT_PROFILE_DUMP=<path>`（dump）、
 `NINFER_EXPERT_PROFILE=<path>`（播种，现已在 split 形态生效）、`NINFER_EXPERT_DECAY_STEPS`（半衰期，默认 256 次调用）。
 
+PPL 门禁口径（58.1452）**必须带 `--token-topk 8`**：
+
+```bat
+build-win\apps\ninfer-perplexity.exe R:\model\qwen4exp\qwen4exp-iq3_xxs-v6.ninfer ^
+  --text D:\ninfer-rtx4090\n4_q1.txt --context 4096 --stride 2048 --kv-dtype fp8 --token-topk 8
+```
+
+不带 `--token-topk 8` 时同一 artifact 报 **61.818799**（3,294 token，mean_nll 4.124208），
+且与任何 `NINFER_*` tier 环境变量无关（alias、静态座、`MOE_ROW_BLOCK`、`BUDGET_EXPERT_MB`、
+`UPLOAD_TURNS` 逐项消融均为 61.818799，见 §4.3.4）⇒ 不能拿 58.1452 与 61.8188 的差来比较不同执行路径。
+
 ## 4.2 S3 Slice A 实测（P4.6a）：宿主 tier 别名发布打通
 
 **改动（唯一一处）**：`src/runtime/engine/model_instance.cpp::allocate_pinned_prefix_host_arena` 在整块 pin（`whole=1`）时改用 `cudaHostRegisterPortable | cudaHostRegisterMapped` 注册，并用 `cudaHostGetDevicePointer` 取 Device 基址写入 `HostArenaBlock.device`；`HostExpertResidency` 在首次 `arena()` 时按既有语义发布该别名（`arena_device_pending_`）。全过程由默认关闭的 `NINFER_TIER_ALIAS` 门控，未设时行为与已测配置逐字节相同。
@@ -241,3 +252,19 @@ build-win\apps\ninfer.exe R:\model\qwen4exp\qwen4exp-iq3_xxs-v6.ninfer `
 **补齐对照（17:5x 复测）**：`NINFER_TIER_ALIAS=0 NINFER_HOST_STATIC_SEATS=1`（静态座、别名关）96-token **id 与参考逐位一致**（decode 32.9 / prefill 31.7，`[host] static seats: 49024 experts pinned to fixed slots, 144 banks, refused=0`）⇒ 座位分区与 CPU 半本身没问题；错的只有「别名打开后由设备第二腿读宿主 tier 页」这一条路。结合内核腿用池数据/池表已证明正确，剩余差异只在 **tier 表的发布内容**（`host_offsets`/`host_plane` 与 fill 实际落盘位置是否同源）而不是页内容。
 
 **下一步（最小化，不再整模型盲试）**：按 AGENTS.md 的 op 契约要求写一个单层单元测试：合成 4 个专家、1 个路由落在宿主 tier，用 FP64 oracle 直接比对 host 腿 GEMM 与池腿 GEMM 的差；再逐步换成真实布局（slot_stride/plane 顺序）。可疑点按顺序：(i) 座位规划与 preheat 填充的两套分区（`plan_static_seats` 用 `cache_->resident_capacity`，preheat 用布局 `banks_[b].resident`）；(ii) `snapshot_slots` 的 seat 与 `slot_offset(seat)` 是否同源；(iii) 静态座下 publish 的 `changed` 短路是否让页/表在某一层起不同步。
+
+## 4.3.4 第五轮（2026-12-07 18:0x–18:2x）：表/页/座三重探针全部通过，PPL 归因更正
+
+**探针**（临时，`NINFER_SLOT_CMP`，已随最终树回滚）：对每个 `run.host_leg` 的 split run，在 prefill 与 decode 的每一步回读三份证据——(a) 设备侧 `host_offsets[e]`（`expand_placements_kernel` 展开后的表）、(b) `slot_offset(state_.slot_of[e])`、(c) `slot_offset(run.host_slots[e])`；再把 `view.host_codes + host_offsets[e]` 处 64 B 与 `arena + (c)` 处 64 B 逐字节比对，scales 平面同样处理。
+
+结果（8-token 运行，覆盖 run 0/1/2 与 prefill/decode 两阶段）：**7,776 行，0 MISMATCH / 0 DIFFER / 0 SEAT MOVED**。即：座位规划、`snapshot_slots`、设备表展开、别名基址与页内容在每一步都同源；`host_leg` 走的确实是「该专家那一页、那一行」的正确字节。
+
+**由此排除**：座位规划 vs preheat 分区（§4.3.3 的疑点 i）、seat 与 offset 同源（ii）、publish `changed` 短路（iii）。结合 §4.3.3 的池数据喂入实验（内核第二腿算术正确），静态座臂的残差只剩**非寻址/非页内容**的部分：路由集合在 token 5 前后发生变化后，某些本该缺席的专家仍被判为可寻址（mask/host_flags 与真实占位不同步），或 CPU 半/合并路径在换集后未重算。
+
+**PPL 归因更正（重要）**：上一轮把 PPL 61.818799 归给 tier 环境是错的。逐项消融（`NINFER_MOE_ROW_BLOCK=64`、`NINFER_BUDGET_EXPERT_MB=15000`、`NINFER_UPLOAD_TURNS=8`+`UPLOAD_STAGE=1`、全部清空）**全部**得到 61.818799；alias/静态座开关也不影响。真正原因是 PPL 工具口径：冻结门禁值 58.145163 需要 `--token-topk 8`，不带该开关时同一 artifact 恒为 61.818799（3,294 token）。复现命令已补入 §5。结论：PPL 在这两个口径间不可比，静态座臂的 PPL 不可用它作判据；也解释了为什么上一轮「三臂 PPL 相同」并不代表路径无差异。
+
+**冻结 + 别名的硬约束（复测）**：`NINFER_HOST_FREEZE=1` 会把 host tier 计划抬到整份 payload（64,507 MiB），`cudaHostRegisterMapped` 被驱动拒绝（> BAR1 ≈32 GiB）并回退 unmapped，随后 `error: NINFER_HOST_FREEZE requires a device-accessible pinned arena` 退出 ⇒ 「冻结池 + 静态座 + 别名」在本机结构上不可测；别名路径只能跑非冻结配置。
+
+**本轮收尾**：全部临时探针回滚（`expert_stream.cpp`/`host_expert_residency.h` 恢复 HEAD），重建 EXIT=0，`tools\gate3.ps1` **GATE OK**（qwen4exp exact 22.3 / moe35b exact 227.2 / dense27b exact 50.4）。
+
+**下一步（最小化）**：按 AGENTS.md 写单层 op 契约（4 个专家、1 条宿主 route、FP64 oracle），先证 host 腿 GEMM 数值正确；再用同样的 oracle 覆盖「换集之后」的 mask/host_flags 快照——本轮证据把缺陷指向该快照而非 GEMM 本身。
