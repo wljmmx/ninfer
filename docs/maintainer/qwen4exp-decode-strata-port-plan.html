@@ -341,12 +341,12 @@ src/models/qwen3_8_flash/      仅 Qwen4Exp（execution / program / load / state
 </details>
 
 <details class="phase">
-<summary><span class="pid">P5</span><span class="ptitle">发射数压缩与融合（P5.1 完成；P5.3 撤回）</span><span class="pmeta">2–4 天</span><span class="pbar" data-phase="P5"></span></summary>
+<summary><span class="pid">P5</span><span class="ptitle">发射数压缩与融合（P5.1/P5.2 完成；P5.3 撤回）</span><span class="pmeta">2–4 天</span><span class="pbar" data-phase="P5"></span></summary>
 <div class="pbody">
 <ul class="tasks">
 <li data-id="P5.1"><input type="checkbox" checked><label><b>完成</b>：q/k/v/o（含 GDN q/k/v/z）四路输入投影合并为一次发射（<code>linear_group</code> + <code>ggml_linear_group_kernel</code>，逐行同 <code>row_of</code> 算术 ⇒ 逐位相同；decode 默认开、prefill 不进入）。nsys 40 步实测 <b>1,084.0 → 940.0 次/token（−144 = 48 层×3）</b>，映射基线 env <b>1,115 → 971</b>，<code>ggml_linear_kernel</code> 204→12 次/token；配对 A/B n=5 全为正（+0.3/+2.0/+2.0/+3.9/+4.4 tok/s，中位 32.1→36.0，96-id 全部逐位）；<code>[stage]</code> <code>host_submit</code> 28.1/26.4→24.6/24.7 ms、<code>gpu_span</code> 28.7/27.0→25.1/25.2 ms；门禁 GATE OK（22.4/218.4/49.3，PPL 58.1452、dump <code>e54f9cb14ec24e33</code>）</label> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></li>
-<li data-id="P5.2"><input type="checkbox"><label><b>未做（交接）</b>：<code>swiglu_pair_tail</code> 并入 <code>routed_swiglu_gate_up</code>（47 次/token）——改动落在 <code>src/ops/moe/ggml/ggml_experts.cu</code>，不在 P5.1 写域</label></li>
-<li data-id="P5.3"><input type="checkbox"><label><b>目标撤回（改判）</b>：单层不可省依赖链 15–17 次 × 48 层 + 尾部 ⇒ 结构下限 <b>≈740–860 次/token</b>（不做 CUDA graph），且发射数不是节拍项（2,604 次 runtime call/token、host-blocked 18.5 ms）⇒ 「≤200」不成立；P5 内剩余可降项为 <code>expand_placements</code> 3→1/层（调用点 <code>expert_stream.cpp</code>，他人写域）与 1,536 桶删除，去发射数的正解是 P4.2 CUDA graph</label></li>
+<li data-id="P5.2"><input type="checkbox" checked><label><b>完成（本轮，按 census 排序先做 expand 3→1）</b>：<code>moe_expand_expert_placements_batch</code> 一次发射派生一层的 gate/up/down 三层四表（<code>expert_table.cu</code>；<code>expert_stream.cpp</code> 第三次 publish 后 flush；<code>NINFER_EXPAND_GROUP=0</code> 回退）。同 binary nsys 96 步 <b>925 → 905 次/token（−2.2%）</b>，<code>expand_placements</code> <b>38.9 → 17.6 次/token（−21.3，其余 kernel 族逐项不变）</b>；配对 A/B n=5 全正（+0.2/+0.4/+0.9/+2.2/+3.0 tok/s，中位 35.2→36.1），96-id 逐位；新增 op oracle 测试；GATE OK（23.0/223.6/49.4，PPL 58.1452、dump <code>e54f9cb14ec24e33</code>）。原名目 <code>swiglu_pair_tail</code> 并入 <code>routed_swiglu_gate_up</code>（47 次/token，<code>src/ops/moe/ggml/ggml_experts.cu</code>，本轮写域外）仍交接</label></li>
+<li data-id="P5.3"><input type="checkbox"><label><b>目标撤回（改判）</b>：单层不可省依赖链 15–17 次 × 48 层 + 尾部 ⇒ 结构下限 <b>≈740–860 次/token</b>（不做 CUDA graph），且发射数不是节拍项（2,604 次 runtime call/token、host-blocked 18.5 ms）⇒ 「≤200」不成立；P5 内剩余可降项 <code>expand_placements</code> 3→1/层已在 P5.2 轮完成，余 1,536 桶删除；去发射数的正解是 P4.2 CUDA graph</label></li>
 </ul>
 </div>
 </details>

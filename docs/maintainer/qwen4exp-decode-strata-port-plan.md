@@ -103,7 +103,8 @@
 - 48–51 ms 中 ≈24 ms 是提交间隙（`host_submit ≈ gpu_span`）⇒ 先打发射数。
 - 单次发射 ≈3 µs 时，2,024 次 ≈ 6 ms（吃掉 60% 预算）⇒ **发射数 ≤400，目标 ≤200**。
 - **改判（P5 实测）**：发射地板实测 **4.87 µs**、当前基线口径 **1,115 次/token** ⇒ ≈5.4 ms；
-  P5.1 合并后 **971 次/token**。且发射数不是节拍项（34.3 ms/token = 12.5 kernel + 3.7 H2D
+  P5.1 合并后 **971 次/token**，P5.2 轮（`expand_placements` 3→1）同 binary 实测再 **−21.3**
+  （925 → 905 次/token）。且发射数不是节拍项（34.3 ms/token = 12.5 kernel + 3.7 H2D
   + 6.7 CUDA API + 18.5 host-blocked + 9 host CPU，**2,604 次 runtime call/token**），
   结构下限 ≈740–860 次/token ⇒ 「目标 ≤200」**撤回**，见 §P5 与
   `docs/maintainer/qwen4exp-decode-launch-fusion.md`。
@@ -218,7 +219,7 @@ src/models/qwen3_8_flash/         仅 Qwen4Exp（execution / program / load / st
 | P4.2 | 整步 capture + replay，替换 `model_instance.cpp:2640-2693` 的 `every_layer` 约束 | `[graph] captured`；24-id 逐位 |
 | P4.3 | 回落路径：capture 失败仍走非图路径且 id 不变 | 断图重跑不变 |
 
-### P5 发射数压缩与融合（2–4 天）—— **P5.1 完成；P5.3 目标撤回**
+### P5 发射数压缩与融合（2–4 天）—— **P5.1/P5.2 完成；P5.3 目标撤回**
 
 **P5.1 完成**：q/k/v/o（含 GDN q/k/v/z）四路输入投影合并为**一次发射**
 （`linear_group` + `ggml_linear_group_kernel`：warp 逐行、`row_of` 归约与 lane-0 bf16 写回与单矩阵核完全一致
@@ -230,8 +231,22 @@ nsys 40 步实测 **1,084.0 → 940.0 次/token（−144 = 48 层×3）**，映�
 门禁 GATE OK（22.4 / 218.4 / 49.3，PPL 58.1452、dump `e54f9cb14ec24e33`）。
 详见 `docs/maintainer/qwen4exp-decode-launch-fusion.md`。
 
-**P5.2 未做（交接）**：`swiglu_pair_tail` 并入 `routed_swiglu_gate_up`（47 次/token），改动落在
-`src/ops/moe/ggml/ggml_experts.cu`，不在本轮写域。
+**P5.2 轮完成（本轮，按 census 排序先做 `expand_placements` 3→1）**：一层 gate/up/down 三次
+publish 的四张放置表由 `moe_expand_expert_placements_batch` **一次发射**派生（单次调用规则抽成同一
+`__device__` 行函数，批量/单发逐位一致；`expert_stream.cpp` 在第三次 publish 后 flush；
+`NINFER_EXPAND_GROUP=0` 回退）。同 binary nsys 96 步：**925 → 905 次/token（中位 −2.2%，均值
+926.4→905.4）**，`expand_placements` **38.9 → 17.6 次/token（−21.3；swiglu/linear/q5/up_mma/norm
+各 kernel 族逐项不变）**；配对 A/B n=5（同 binary 只差 env，96 token）**全为正**：
++2.2/+0.6/+0.4/+0.9/+3.0 tok/s（中位 35.2→36.1，+2.6%；P5.1 历史中位 35.9 与本轮 on 臂同量级 ⇒
+只算发射数下降，decode 不劣）；10 次 A/B + 4 次 stage 运行 96-token id 全部与 `pair_1_off.log` 逐位一致；
+`[stage]` `host_submit` 26.1/24.7 → 24.9/24.7 ms、`gpu_span` 26.6/25.2 → 25.5/25.2 ms。
+新增 op oracle 测试 `tests/ops/test_expert_placements.cpp`（host 独立复述规则：缺席/宿主/池三分支、
+表与 stride 两种宿主腿、空目标、runs 上下界；批量 vs 单发逐位）。门禁 **GATE OK**
+（qwen4exp 23.0 / moe35b 223.6 / dense27b 49.4，PPL 58.1452、dump `e54f9cb14ec24e33`），
+边界审计 **0 violation**。详见 `docs/maintainer/qwen4exp-decode-launch-fusion.md` §3.5。
+
+**P5.2 原名目仍未做（交接）**：`swiglu_pair_tail` 并入 `routed_swiglu_gate_up`（47 次/token），
+改动落在 `src/ops/moe/ggml/ggml_experts.cu`，不在本轮写域。
 
 **P5.3「≤200 次/token」撤回（改判）**：单层不可省依赖链 15–17 次 × 48 层 + 每 token 尾部
 ⇒ 结构下限 **≈740–860 次/token**（不做 CUDA graph）；且发射数不是节拍项

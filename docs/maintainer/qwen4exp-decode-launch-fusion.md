@@ -14,8 +14,9 @@
 | `ggml_linear_kernel` decode 段 | 204 → 12 次/token；新增 `ggml_linear_group_kernel` 48 次/token（48 层各一次，4 矩阵 → 1 次） |
 | decode A/B（96 token，n=5 对，同 binary 只差 env） | 全部为正：+3.9 / +2.0 / +0.3 / +4.4 / +2.0 tok/s；中位 32.1 → 36.0（+2.8~+3.2 tok/s，约 +9~10%） |
 | `[stage]`（次级指标，含 stage 插桩的另两对） | `host_submit` 中位 28.1/26.4 → 24.6/24.7 ms；`gpu_span` 28.7/27.0 → 25.1/25.2 ms；`wait` 0.5 → 0.5–0.6 ms |
-| 门禁 | **GATE OK**：qwen4exp / moe35b / dense27b id 逐位，PPL 58.1452，dump `e54f9cb14ec24e33` |
-| P5.2（`swiglu_pair_tail` 并入 gate_up，47 次/token） | **未做**：需要改 `src/ops/moe/ggml/ggml_experts.cu`，不在本轮写域，已登记交接 |
+| 门禁（P5.1 提交 `fb118574b`） | **GATE OK**：qwen4exp 22.4 / moe35b 218.4 / dense27b 49.3，id 逐位，PPL 58.1452，dump `e54f9cb14ec24e33` |
+| P5.2 轮：`expand_placements` 3→1/层（原登记在 P5.3 的「P5 内剩余可降项」） | **完成**，默认打开（`NINFER_EXPAND_GROUP=0` 回退）；同 binary nsys 96 步 **925 → 905 次/token（中位 −2.2%）**、`expand_placements` **38.9 → 17.6**（−21.3，其余 kernel 族逐项不变）；配对 A/B n=5 全正（中位 35.2 → 36.1）；96-id 逐位；新增 op oracle 测试；门禁 **GATE OK**（23.0 / 223.6 / 49.4，PPL 58.1452、dump 同）（见 §3.5） |
+| P5.2 原名目（`swiglu_pair_tail` 并入 gate_up，47 次/token） | **未做**：需要改 `src/ops/moe/ggml/ggml_experts.cu`，不在本轮写域，已登记交接 |
 | P5.3「≤200 次/token」 | **目标撤回**（改判）：依赖链下限 ≈ 720 次/token + 尾部，且发射数不是 decode 节拍项（见 §4、§5） |
 
 ## 1 基线（P0/P4 实测，非本文件重跑）
@@ -121,6 +122,63 @@ PASS ppl:      58.1452 (gate 58.1452) dump e54f9cb14ec24e33
 GATE OK
 ```
 
+### 3.5 P5.2 轮：`expand_placements` 3→1/层
+
+**设计**：一层 `gate/up/down` 三个 `SplitRun` 各自 publish 时，原来各发一次
+`expand_placements_kernel`（每次派生一张 tier 表 + 一张 host 表）。现在单次规则抽成
+`__device__ expand_placement_row`（批量与单发共用同一份逐行算术，想漂移也漂不了），
+`moe_expand_expert_placements_batch` 用一次 grid（`run_count × count` 线程）写三层 tier 表 +
+三层 host 表；`expert_stream.cpp` 在 `index + 1 == split_.size()`（第三次 publish 之后）flush。
+安全点：每 run 的参数组在 publish 时快照（放置字/目标指针/tier stride 等），flush 取走并清空；
+`tier_usable=false` 时目标为空仍然合法（kernel 不写该表）；`NINFER_EXPAND_GROUP=0` 回退逐 run 发射。
+静态座位/alias、`freeze_split`、`host_expert_residency.h` 未动。
+
+同 binary（只差 `NINFER_EXPAND_GROUP`，96 token、94 decode steps，`.temp\p52\db_baseoff` / `db_on`）：
+
+| 指标 | off | on | Δ |
+|---|---:|---:|---:|
+| nsys kernel 总数（94 steps） | 91,561 | 89,393 | −2,168 |
+| 发射/ kernel 次数 per token（中位/均值） | 925 / 926.4 | 905 / 905.4 | **−20 / −21.0** |
+| `expand_placements_kernel` per token（均值） | 38.9 | 17.6 | **−21.3** |
+| expand 连续段（<100 µs）per token | 17.73；1,667 段（size 1:469 / 2:405 / 3:793） | 17.6；1,658 段（全部 size 1） | 3→1 生效 |
+| `swiglu_pair_tail` / `routed_swiglu_gate_up` / `ggml_linear_group` / `ggml_linear` / `q5_rowsplit` / `up_mma_mix` / `norm` per token | 48.5 / 48.5 / 48.5 / 12.1 / 37.4 / 98.0 / 98.0 | 逐项相同 | 0 |
+
+配对 A/B（n=5，96 token，fresh process，两臂只差 env，`.temp\p52\p52new-*`）：
+
+| 对 | off | on | Δ |
+|---|---:|---:|---:|
+| 1 | 34.0 | 36.2 | +2.2 |
+| 2 | 35.5 | 36.1 | +0.6 |
+| 3 | 36.0 | 36.4 | +0.4 |
+| 4 | 35.2 | 36.1 | +0.9 |
+| 5 | 32.9 | 35.9 | +3.0 |
+| **中位** | **35.2** | **36.1** | **+2.6%**（均值 34.72 → 36.14） |
+
+10 次 A/B + 4 次 stage 运行的 96-token id 与 `.temp\p46a\pair_1_off.log` **逐位一致**
+（`py .temp\p52\compare_ids.py`）。`[stage]`（n=2 对）：`host_submit` 26.10/24.70 → 24.90/24.70 ms，
+`gpu_span` 26.60/25.20 → 25.50/25.20 ms；stage 组的 decode 数字（33.8/35.8 vs 31.9/35.8）噪声大，
+不作 decode 口径。
+
+**诚实结论**：21.3 × 4.87 µs ≈ 0.10 ms 的发射地板远小于 A/B 的 +0.9 tok/s（≈0.7 ms），配对 5 对全正
+但幅度小、接近噪声；on 臂中位 36.1 与 P5.1 历史中位 35.9 同量级 ⇒ 该轮只算「发射数下降、decode 不劣」，
+不宣称额外提速（与 §5 对 P5.1 的告警一致）。
+
+独立 oracle：`tests/ops/test_expert_placements.cpp` 用 host C++ 独立复述 `moe.h` 契约
+（缺席/宿主/池三分支、tier 表与 `host_slot_bytes` 两种宿主腿、空目标、`runs` 上下界与钳制、
+`kExperts=257` 覆盖 grid 尾块），并断言批量 = 三次单发逐位；EXIT=0。
+
+本轮二进制的门禁（`tools\gate3.ps1 -Model all -Ppl`，`.temp\p52\gate3.log`）：
+
+```
+PASS qwen4exp: ids exact, decode 23.0 tok/s
+PASS moe35b:   ids exact, decode 223.6 tok/s
+PASS dense27b: ids exact, decode 49.4 tok/s
+PASS ppl:      58.1452 (gate 58.1452) dump e54f9cb14ec24e33
+GATE OK
+```
+
+`tools\audit_model_boundaries.ps1`：`model boundary audit: 0 violation(s)`（`.temp\p52\audit.log`）。
+
 ## 4 P5.3「≤200 次/token」：下限推导与撤回
 
 - 现状（合并后）940 次/token = 48 层 × ≈19.6 + 每 token 尾部。
@@ -132,7 +190,9 @@ GATE OK
 - 因此「≤200 次/token」只有把整层压成 4–5 次发射才可能，而那意味着 CUDA graph（P4.2）或
   把 GDN/QSA/hc/路由/专家写成一个巨型融合核——两者都超出 P5「合并发射、不改数学」的范围。
   **结论：P5.3 的 ≤200 数值目标撤回**，改为「P5 内可再降 144 次/token（P5.2 47 + expand 88→29），
-  到 ≈780」，并把「发射数」从 decode 目标的验收口径里去掉（见 §5）。
+  到 ≈780」，并把「发射数」从 decode 目标的验收口径里去掉（见 §5）。本轮 P5.2 轮已完成其中
+  expand 3→1（同 binary 925 → 905；基线口径按同一比例约 57 → 19），剩余为 P5.2 原名目
+  47 次/token 与 1,536 桶删除。
 - 顺带记录：`[lin-bytes]` 的 1536 桶实测 0 次调用，可直接删（P5.3 的「按 n 选 kernel」残留项），
   本轮未动。
 
@@ -170,6 +230,24 @@ py .temp\p5\speed.py .temp\p5\p51ab-*.log .temp\p5\p51st-*.log
 py .temp\p5\stage_extract.py .temp\p5\p51st-*.log
 ```
 
+P5.2 轮（`expand_placements` 3→1，同 binary 只差 `NINFER_EXPAND_GROUP`，产物在 `.temp\p52\`）：
+
+```powershell
+# 6) 配对 A/B（off/on 逐对交替）、stage 对、nsys 96 步、计数与 id 对比
+pwsh -NoProfile -File .temp\p52\p52ab.ps1 -Tag p52new -Runs 5 -Arm both -MaxNew 96
+pwsh -NoProfile -File .temp\p52\p52ab.ps1 -Tag p52stage -Runs 2 -Arm both -MaxNew 96 -Stage
+pwsh -NoProfile -File .temp\p52\p52capture.ps1 -Tag baseoff -Arm off -MaxNew 96
+pwsh -NoProfile -File .temp\p52\p52capture.ps1 -Tag on      -Arm on  -MaxNew 96
+py .temp\p52\per_token.py .temp\p52\db_baseoff .temp\p52\db_on
+py .temp\p52\compare_ids.py .temp\p46a\pair_1_off.log .temp\p52\p52new-*.log .temp\p52\p52stage-*.log
+py .temp\p5\stage_extract.py .temp\p52\p52stage-*.log
+build-win\tests\ninfer_expert_placements_test.exe
+```
+
+`p52ab.ps1` 参数：`-Tag -Runs -Arm on|off|both -MaxNew -TimeoutSec -Alt -Census -Stage`；两臂基线环境
+同下，另加 `NINFER_LINEAR_GROUP=1`；`on` 臂 `NINFER_EXPAND_GROUP=1`（默认），`off` 臂显式
+`NINFER_EXPAND_GROUP=0`。`p52capture.ps1` 的 nsys 需要 CWD=`build-win`（同 `capture40.ps1`）。
+
 环境（两臂相同，只有 `NINFER_LINEAR_GROUP` 不同）：
 
 ```
@@ -185,13 +263,20 @@ NINFER_EXPERT_PROFILE=.temp\p37\profile3.bin   (+ NINFER_STAGE_TIMING=1 仅 stag
 | 项 | 归属 | 说明 |
 |---|---|---|
 | P5.2 `swiglu_pair_tail` 并入 `routed_swiglu_gate_up` | 需改 `src/ops/moe/ggml/ggml_experts.cu`（本轮写域外） | 47 次/token，当前 1,872 launch/40 步；共享专家的 gate/up 两投影 + SiLU 已在 `ggml_swiglu_pair_kernel` 里，差的是把 pair_tail 的写回并进 gate_up 的 epilogue |
-| `expand_placements` 3→1/层 | 调用点在 `src/models/common/text_arch/execution/expert_stream.cpp`（Lead 的 host-tier 写域，未动） | 57→19 次/token；`ensure()` 的 8.57 ms/层空档是 P7.2 的同一对象 |
+| ~~`expand_placements` 3→1/层~~ | **已完成（P5.2 轮，`45356c0b9`）** | 同 binary 925 → 905 次/token（`expand_placements` 38.9 → 17.6）；基线口径按同一比例约 57 → 19；`ensure()` 的 8.57 ms/层空档仍是 P7.2 的同一对象 |
 | P5.3「按 n 选 kernel」 | — | 1,536 桶 0 调用可删；`q5_rowsplit` 的 c128 变体 37 次/token 是 head/输出投影，属 P6 的 split-K 议题 |
 | 去发射数的下一步 | P4.2 CUDA graph | 整步 capture 才能把 940 次降到「一图一次」；`expert_stream.cpp` 的 `every_layer` 约束是它的前置 |
 
 ## 8 提交
 
 - `feat(linear): …`：`src/ops/linear/linear_group.h`（新）、`src/ops/linear/linear.cpp`、
-  `src/ops/linear/ggml/ggml_linear.{h,cu}`、`src/ops/wrapper/{attn_input_proj,gdn_input_proj}.cpp`。
-- `docs(plan): …`：本文件、`qwen4exp-decode-strata-port-plan.{md,html}` 的 P5 chip、
+  `src/ops/linear/ggml/ggml_linear.{h,cu}`、`src/ops/wrapper/{attn_input_proj,gdn_input_proj}.cpp`
+  （`fb118574b`）。
+- `feat(moe): …`（`45356c0b9`）：`include/ninfer/ops/moe.h`、
+  `src/ops/moe/kernels/cuda/expert_table.cu`、
+  `src/models/common/text_arch/execution/expert_stream.{h,cpp}`、
+  `tests/ops/test_expert_placements.cpp`（新）、`tests/ops/tests.cmake`。
+- `docs(plan): …`（P5.1 轮）：本文件、`qwen4exp-decode-strata-port-plan.{md,html}` 的 P5 chip、
   `qwen4exp-decode-port-register.md` 的 P5 行。
+- `docs(plan): …`（P5.2 轮）：本文件 §0/§3.5/§4/§6/§7/§8、plan md/html 的 P5.2 chip、
+  register 的 P5.2/P5.3 行。
