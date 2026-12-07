@@ -200,3 +200,28 @@ build-win\apps\ninfer.exe R:\model\qwen4exp\qwen4exp-iq3_xxs-v6.ninfer `
 
 **结论**：物化本身没错（fill_api 与 publisher 都对），但静态座与池集在装帧时不一致，且 `frozen_` 在首次 decode 尝试时仍为 0 —— 说明 `plan_static_seats()` 晚于首个 `freeze_split`、或 `cache_->resident_capacity()` 与布局 `banks_[b].resident` 不等（日志里 down run 的冻结集只有 103 而其它 206）。这两处对齐前，Slack C 不能开；S3 暂维持「Slice A 收益已收（+4.8%），S4 记录未闭」。
 **下一步（P4.6a 遗留）**：(i) `plan_static_seats()` 改到 attach/构造即执行（在任何 freeze 之前）；(ii) 断言冻结集大小 == 布局 held == 座位规划 held，不满足即拒开 static seats 并打印三者；(iii) 对齐后重测「物化 + 静态帧」。
+### 4.3.2 第三轮（2026-12-07 17:0x）：静态分支的双 GEMM 与「两套分区」
+
+**修掉的两个真缺陷**（`.temp/p46a/`）：
+
+1. **双 GEMM**：`ffn.cpp` 的常驻分支（`missing == 0`，静态路径下 `fetch.ids` 为空必然成立）跑了一次 `routed_swiglu(AddResidual)`，随后新加的静态块又跑一次 —— 同一层残差叠两遍。改成 `if (!static_frames && missing == 0)`，静态块不再重复 `ensure_static`（此前每层建两次帧）。
+2. **帧单次建立**：修后 `[s3] static frame: materialised 918–1056 complement pages in 0.063–0.100 s` 每层一次，`decode 35.6–44.4 tok/s`（此前 22.4 / 20.3），但 **ids 自首 token 起退化**（`358 0 0 …`）。
+
+**隔离实验**（96 tok，同 env，模型 `R:\model\qwen4exp\qwen4exp-iq3_xxs-v6.ninfer`）：
+
+| 臂 | decode | prefill | ids |
+|---|---|---|---|
+| `TIER_ALIAS=1`（Slice A 控制） | 33.3 | 25.7 | `760 1156 369 9859 …` 正确 |
+| `+HOST_STATIC_SEATS=1`（无帧） | 4.9 | 9.6 | `10520 25536 14970 …` 退化 |
+| `+STATIC_FRAMES=1` | 44.4 | 10.2 | `358 0 0 …` 退化 |
+| `+SEATS` 且 `SKIP_PLACEMENT=1`（关 host 腿） | 1.8 | 3.9 | 退化 |
+
+⇒ 错误不在帧的物化/发布，而在**静态座分区与 preheat 分区不同源**：`model_instance.cpp:1321-1377` 的 preheat 仍按布局估计 `banks_[b].resident` 填前缀补集 `[resident, 512)`，而 `plan_static_seats()`（`host_expert_residency.h:2740`）与 `freeze_split()` 按 `cache_->resident_capacity` 保留座位（三个 run 的补集实测 306/306/409，而布局估计给出 206/206/103）；两套映射下页地址与 `gate_up_offsets` 不同源，CPU 半与宿主腿都会读到别专家的字节。prefill `[spl] upload-turn=41–91 ms/层` 也是这一错位的症状。
+
+**决策**：探针路线到此为止。WIP 以补丁形式存 `.temp/p46a/static_frame_wip.patch`（不入库），源码回滚到 HEAD `88ef6453`，门禁 GATE OK（qwen4exp 21.7 / moe35b 235.5 / dense27b 47.9）。下一步改为**启动期一次性分区**（启动序列重写，不再探针）：
+1. `attach` 之后、任何 preheat 之前，按 profile 排名对每个 bank `install_static_order`（此时座位表为空，清表无代价）；
+2. preheat 填「该 bank 的座位顺序表」而不是前缀补集；
+3. `freeze_split` 看到座位已装且三方 held 相等时直接采用（不重排、不清表），不一致即拒开并打印三方数字；
+4. 完成后 `ensure_static` 的 `fill_ahead` 应全部命中（0 页重读），首 token 物化成本≈0。
+
+验收仍为：96 tok greedy、ids 逐位对齐 `760 1156 369 9859 …`、decode ≥90 tok/s、三模型门禁逐位通过。
