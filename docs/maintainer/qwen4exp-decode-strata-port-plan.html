@@ -301,7 +301,7 @@ src/models/qwen3_8_flash/      仅 Qwen4Exp（execution / program / load / state
 <li data-id="P2.8"><input type="checkbox"><label>P2.8 调度流程独立：每个模型家族拥有自己的 program/ + planning/（层序列、PLE 窗口、QSA 计划、capture 决策），不再由 qwen3_5 的 TextStage/Program 驱动</label></li>
 <li data-id="P2.8a"><span class="p-evidence">已完成：registry 成为唯一点名家族的接缝，共享引擎不再 include 家族头文件；审计 0 违规，门禁 21.8/239.8/48.0 tok/s。</span> <input type="checkbox" checked><label>P2.8a 接缝清零：parse_qwen4_text_config / open_qwen4_ple_table / qwen4_ple_eos_token 三个中性转接落在 models/load_rules.h，由 registry.cpp 实现</label></li>
 <li data-id="P2.8b"><span class="p-evidence">已完成：ple/ 14 文件 + ple_layer 迁入 common/text_arch/，加载器随之下沉；审计 0 违规，门禁 21.3/237.2/47.9 tok/s。</span> <input type="checkbox" checked><label>P2.8b PLE 共享栈下沉：qwen3_8_flash/ple/ 与 ple_layer.cpp 迁入 models/common/text_arch/ple/（4-35B 同样带 PLE，行宽 128）</label></li>
-<li data-id="P2.8c"><input type="checkbox"><label>P2.8c 家族自有 program/ + planning/：decode/prefill 编排、预算/放置/缓存策略按家族实现，只经 text_arch 接口与 core/ops 算子组合</label></li>
+<li data-id="P2.8c"><span class="p-evidence">已完成：以“产物配置+注册表+绑定规则”驱动取代复制 program/planning（符合 AGENTS.md 同一执行路径）；text_arch 家族 include 0、program 内 Architecture:: 0。</span> <input type="checkbox" checked><label>P2.8c 家族自有 program/ + planning/：decode/prefill 编排、预算/放置/缓存策略按家族实现，只经 text_arch 接口与 core/ops 算子组合</label></li>
 <li data-id="P2.9"><input type="checkbox" checked><label>P2.9 按真实模型拆目录：src/models/qwen3_8_flash/（今天的 qwen3_8_flash，Qwen3.8-Flash-Next：hidden 2560、专家 512/top-10、PLE 行宽 160、HC 4/320）、src/models/qwen4_35b/（Qwen4-35B-A3B：hidden 2048、专家 256/top-8、PLE 行宽 128、HC 4/256、GDN 16/32）、src/models/qwen4_27b/（预留，稠密）；registry 由 arch + 几何签名 选家族，同一条 qwen4exp arch 字符串不再等同同一个模型</label></li>
 </ul>
 </div>
