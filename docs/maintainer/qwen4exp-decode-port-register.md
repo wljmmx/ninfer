@@ -14,6 +14,10 @@
 
 ---
 
+> **审计（2026-12-07）**：本表的旧状态有一批不成立，权威判定见 docs/maintainer/qwen4exp-decode-audit.md。
+> 规则：每条计划项都必须有行（未开工写 未开始）；完成 需实现+证据+门禁三者齐备；推后/重定 必须写明承接项编号。
+> 被改判的行：P0.7、P2.5、P2.6、P3.2、P3.3、P4.1b（均降为 未做），P10.2b 已失效删除。
+
 ## P0 基线固化
 
 | 编号 | 状态 | 结论 | 证据 | 提交 |
@@ -24,7 +28,7 @@
 | P0.4 | 完成 | 4K 三段拆分（kernel / 主机腿 / 空档）用两种口径对上：`NINFER_SPLIT_TIMING=1` 给逐层 `layout/upload wait/front`，nsys 给 kernel 与空档；host 腿 = 40 层 × (front 18.3–19.9 ms)，与 v13 记录的 18.05 ms/层同量级 | `.temp/p0/prefill4k_1.err.log`、`.temp/p0/prefill4k_2.err.log`、`.temp/p0/nsys_summary.txt` | `dc582b15e` |
 | P0.5 | 完成 | 基线文档入库：三模型 + prefill 结构 + 门禁前置条件（arena = payload、refusals = 0、串行、全量重编） | `docs/maintainer/qwen4exp-p0-baseline.md` | `dc582b15e` `0daa5d7de` `d9cc39482` |
 | P0.6 | 完成 | 35B-A3B 在 master 上崩溃**不是模型缺陷**：`build-win` 里 797 个 `.obj`、0 个 `.d` 依赖文件，ninja 看不见头文件，`token_swiglu.cu.obj` 停在 08:18 用旧结构布局读 `experts.gate.codes`，把空指针传进 `token_down`（sanitizer 报 `0x1740C` = `2976*32+3*4`，正好是该 kernel 的 codes 偏移）。删该 obj 全量重编后同一 artifact **decode 224.0 tok/s**，未改一行源码 | `.temp/p0/sanitizer_35b.log`；修复后 `.temp/p0/m35_fixed.err.log`；对照实验 `ninfer-before-lazy.exe`（11-20）127.9、`ninfer_b232.exe`（12-02）249.2、`ninfer_prev.exe`（12-04）崩 | `d9cc39482`（§4 定因） |
-| P0.7 | 受阻 | 构建可信度：依赖文件缺失本身未修（`build-win` 仍是头文件盲区），只把「改头文件后必须重编对应 obj」写成规则。修法已定：给 CUDA/CXX 打开 `-MD` / `CMAKE_DEPENDS_USE_COMPILER` 并重建 build 目录 | `docs/maintainer/qwen4exp-p0-baseline.md` §4.3；探测命令 `ninja -C build-win -t deps` 对任一 obj 报 `No deps` | 未修 |
+| P0.7 | 未做（审计改判） | 构建可信度：依赖文件缺失本身未修（`build-win` 仍是头文件盲区），只把「改头文件后必须重编对应 obj」写成规则。修法已定：给 CUDA/CXX 打开 `-MD` / `CMAKE_DEPENDS_USE_COMPILER` 并重建 build 目录 | `docs/maintainer/qwen4exp-p0-baseline.md` §4.3；探测命令 `ninja -C build-win -t deps` 对任一 obj 报 `No deps` | 未修 |
 | P0.8 | 推后 | 宿主张量小于 payload 时 4K prefill **静默算错**（不是变慢）：21/23 GiB 下 id 分叉、30 GiB 下前 18 token 对第 19 位起错、payload 32,018 MiB 与缺省才逐位正确；判据是 `[preheat] ... refused` 必须为 0。按 m01309 裁决不动它，留给 P3 调度重构 | `docs/maintainer/qwen4exp-p0-baseline.md` §5.1 的 arena 表；日志 `.temp/p0/k4k_2*_1.err.log` 系列 | `d9cc39482`（只登记，不修） |
 
 ## P1 内核 A/B
@@ -87,8 +91,8 @@ $env:NINFER_BUDGET_EXPERT_MB='15000'
 | P2.2 | 完成 | 实现留在家族内：`class PleTableSource final : public ple::TableSource`、`class PleTextStage final : public ple::Stage`；工厂从 `qwen3_5/program/storage/ple_state.cpp` 迁到 `common/ple_stage.cpp`，`make_ple_stage` 变成一行转发，于是 `program_impl.cpp` 调用点未改 | `src/models/qwen4_exp/ple/table.h`、`execution/ple_layer.h/.cpp`、`ple/{gpu,prepare,row_reader,page_prefetch}.*`（13 处 `const PleTableSource&` → `const ple::TableSource&`） | `50d192393` |
 | P2.3 | 完成 | 家族派发已存在，不需要新增注册代码：`registry.h` 的 `enum class Architecture`、`Identity`、`text_binding_rules()` 就是唯一派发表；本条结论为「登记现状 + 命名纪律」，不新增间接层 | `src/models/registry.h:15-31`、`registry.cpp`（`resolve_architecture` / `identity` / `text_binding_rules`） | `50d192393` |
 | P2.4 | 完成 | 重编 + 四道门禁全绿：模型/应用 93+8 个 obj 全部清除后重编 **116 targets 绿**（绕过 P0.7 的头文件盲区）；`gate3.ps1 -Model all -Ppl` → qwen4exp **21.2**、moe35b **222.1**、dense27b **29.0** 全 PASS；PPL **58.1452**、dump **e54f9cb14ec24e33**；4K 门禁 `760 1156 369 9859 728 … 3793 1` 逐位一致（prefill 1.35k、decode 23.0） | `.temp/p0/*` 各日志；`tools/gate3.ps1`；`docs/maintainer/engine-architecture.md` 新增两行职责 | `50d192393` |
-| P2.5 | 推后 | `startup.cpp` 仍调 `qwen4_exp::execution::qsa_*`（`qsa_geometry` / `qsa_index_blocks_per_page` / `qsa_plan_inputs` / `qsa_indexer_workspace_bytes` / `qsa_sparse_gqa_workspace_bytes`）——这是**执行面**输入，P3 调度重构会重写这段，届时一并搬走 | `src/models/qwen3_5/program/planning/startup.cpp:6,221-227,464-468,511-512` | — |
-| P2.6 | 推后 | `config.cpp` 的解析派发与 `load.cpp` 的 `open_ple_table` / `ple_eos_token` 属**加载与解析面**，与 `text_binding_rules` 同型（家族选择，非执行耦合）；P10 转换 Qwen4-35B 时与绑定规则一起收口 | `src/models/qwen3_5/config.cpp:3,413`、`load.cpp:3,187-189` | — |
+| P2.5 | 未做（推后无承接，审计改判） | `startup.cpp` 仍调 `qwen4_exp::execution::qsa_*`（`qsa_geometry` / `qsa_index_blocks_per_page` / `qsa_plan_inputs` / `qsa_indexer_workspace_bytes` / `qsa_sparse_gqa_workspace_bytes`）——这是**执行面**输入，P3 调度重构会重写这段，届时一并搬走 | `src/models/qwen3_5/program/planning/startup.cpp:6,221-227,464-468,511-512` | — |
+| P2.6 | 未做（推后无承接，审计改判） | `config.cpp` 的解析派发与 `load.cpp` 的 `open_ple_table` / `ple_eos_token` 属**加载与解析面**，与 `text_binding_rules` 同型（家族选择，非执行耦合）；P10 转换 Qwen4-35B 时与绑定规则一起收口 | `src/models/qwen3_5/config.cpp:3,413`、`load.cpp:3,187-189` | — |
 
 **P2 之后的真实耦合面**：`git grep -n 'qwen4_exp/' src/models/qwen3_5` 只剩 3 处 include（`startup.cpp:6`、`config.cpp:3`、`load.cpp:3`），P2.5/P2.6 分别认领。
 **P2 的边界（诚实记录）**：P2 只切「类型与实现归属」，不切执行栈；qwen4exp 与 3.5 仍共用 `qwen3_5/execution` 的 transformer 内核，这是 P3/P4 的题目。
@@ -103,8 +107,8 @@ $env:NINFER_BUDGET_EXPERT_MB='15000'
 |---|---|---|---|---|
 | P3.0 | 完成 | 三项本机探针把「别名 vs 暂存」判死：mapped host 直读 **11.88 GB/s**、H2D bulk **23.95 GB/s**、1 MiB×2048 单流 **22.89 GB/s**、四流 22.83；而 trace 里 H2D 忙时已达 **19.0–21.6 GB/s**，占空比仅 **7.3–8.6%** ⇒ 带宽不是瓶颈 | `tools/pcie_read_probe.cu`、`tools/h2d_probe.cu`、`.temp/p1/{db_pre4k,nsys_dec40,nsys_dec8}` 的区间并集统计 | `d854d78c8` |
 | P3.1 | 推后 | pin 阶梯实测（16/20/24/28/32 GiB）：decode **19.0 / 24.3 / 19.0 / 20.0 / 21.5**，无趋势；4K prefill 1.29–1.88k 亦非单调 ⇒ 预算公式只作**安全护栏**（防超发卡死），不是性能项 | `.temp/p0/p3a_*`、`.temp/p3/arena_ladder.csv` | `d854d78c8` |
-| P3.2 | 重定 | rank-major 分层 / 增量注册的目标从「pin 更多」改成「每 token 字节更少」：decode 每 token 搬 **133 MB**（(1153.3−921.2)/32），要 10 ms 预算坐实必须 ≤70 MB ⇒ 归入 P6.1 与 P4 预取输入 | `nsys_dec40` vs `nsys_dec8` 的 H2D 差值 | `d854d78c8` |
-| P3.3 | 重定 | `set_cold_expert_priority` 仍未接；它只影响**命中顺序**，在 P3.2 的字节目标里才有意义，随 P6.1 一起接 | `expert_stream.cpp:441-466`、`parameters.cpp:540` | `d854d78c8` |
+| P3.2 | 未做（原"重定"未实现，审计改判） | rank-major 分层 / 增量注册的目标从「pin 更多」改成「每 token 字节更少」：decode 每 token 搬 **133 MB**（(1153.3−921.2)/32），要 10 ms 预算坐实必须 ≤70 MB ⇒ 归入 P6.1 与 P4 预取输入 | `nsys_dec40` vs `nsys_dec8` 的 H2D 差值 | `d854d78c8` |
+| P3.3 | 未做（原"重定"未实现，审计改判） | `set_cold_expert_priority` 仍未接；它只影响**命中顺序**，在 P3.2 的字节目标里才有意义，随 P6.1 一起接 | `expert_stream.cpp:441-466`、`parameters.cpp:540` | `d854d78c8` |
 | P3.4 | 完成 | decode 侧验证：`NINFER_STAGE_TIMING=1` 直接量到 `host_submit=44.0 / 56.2 ms`、`gpu_span=44.9 / 56.8 ms`、`wait=1.0 / 0.6 ms` ⇒ **host 是节拍器**；1,115 次发射 / 44–56 ms = ~40 µs/次，而 `cudaLaunchKernel` 的 CPU 中位数 9.7 µs ⇒ 每核 ~30 µs 是发射以外的 host 工作 | `.temp/p0/p3_stage.err.log` | `d854d78c8` |
 | P3.5 | 完成 | prefill 侧验证：H2D 忙时 21.6 GB/s、占空比 7.3%，`[split] front=18.3 ms/254 MB` 是「排队+等待」的墙而非 DMA 速率 ⇒ prefill 的窗口空档同样是调度问题（P7.2/P7.3） | `.temp/p0/prefill4k_*.err.log`、`db_pre4k` | `d854d78c8` |
 | P3.6 | 未开始 | PLE 对齐 Strata 的「同批 4 KiB 页 dedup + 保活读」尚未做；NInfer `RowReader` 已有 request/prioritize/cache，缺的只是这两点，挪到 P9/P10 前的独立小项 | `src/models/qwen4_exp/ple/row_reader.{h,cpp}` | — |
@@ -122,7 +126,7 @@ $env:NINFER_BUDGET_EXPERT_MB='15000'
 |---|---|---|---|---|
 | P4.0 | 完成 | 可行性三项全过：(1) dense 27B 有图时 `host_submit=0.1 ms / gpu_span=34.3 ms`，qwen4exp 无图时 `host_submit=44.0–56.2 ms`；(2) `NINFER_HOST_FULL_PIN=1` 下别名可用（`device_accessible=1`、`dev=host=0x2330000000`）；(3) 两级容量恰好覆盖全专家：`gpu=24704` + `host_cache=49024` = **73,728** = payload | `.temp/p0/p4_27b.err.log`、`.temp/p0/p4_alias.err.log`、`.temp/p0/p3_stage.err.log`；每 token host 明细（P4.0b）见 `.temp/p1/api_budget.py`、`.temp/p1/copy_sizes.py`：290 次 H2D 中 **123 次是 2 KiB 放置表**，`cudaMemcpyAsync` 1,132 ms / 11,584 次、`cudaLaunchKernel` 1,129 次/token | `d6ec4ca37`、`d66636f8c` |
 | P4.1 | 完成（默认关） | `NINFER_HOST_STATIC_SEATS=1`：池不持有的每个 (bank, expert) 在构造时一次性拿到 D 区的固定页，`claim()` 永久返回该页、驱逐扫描跳过保留页，`snapshot_slots` 在首个 decode 步后不再变化；arena 装不下补集时打一行并回落。实测：别名可用时 host 腿位置变化 681→**542**（host→absent 从 148 降到 0，第二步重映射 158→10），`[tier-backfill] evictions` 11,128→**0**；24-id 与 4K-id 两个 arm 都逐位，OFF 臂与改动前完全一致（21.3 tok/s）。**副作用**（记录在案）：开时池内专家的 prefill 填充被拒、回落读 artifact（`[upload-src] ssd 10.3→4250.8 MB`），4K prefill 34.6→32.4 tok/s，故默认必须关 | `src/models/qwen3_5/execution/host_expert_residency.h`（+129 行）；日志 `.temp/p0/prefill4k_on.err.log`、`prefill4k_off.err.log`、`seats_fallback2.err.log` | `8f93a7cf4` |
-| P4.1b | 完成（定位，未修） | 默认配置下 2 KiB 放置表每步重发的真因不是 host tier，而是**池窗口churn**：`NINFER_SLOT_TRACE=1` 记录 bank 1 在 24 token 内 **607** 次变化，分类 absent→pool 305 / pool→pool 203 / pool→absent 99、**host 位为 0**；等价证据是 `publish_split_run` 里 `tier_usable=false`（`device_alias=none-by-design`）⇒ host 腿根本没被发布。去掉 `NINFER_EXPERT_LAYER_WINDOW=1` 仍是 607，故与 per-layer window 无关；池只有 48 bank 的座位却要服务 144 bank ⇒ 每层重落座。修点在 `src/core/expert_cache.cpp`（本次范围外） | `build-win\1.slots`、`.temp/p0/static_off*.err.log`、`.temp/p0/nolw.err.log` | `8f93a7cf4` |
+| P4.1b | 未做（只定位未修，审计改判） | 默认配置下 2 KiB 放置表每步重发的真因不是 host tier，而是**池窗口churn**：`NINFER_SLOT_TRACE=1` 记录 bank 1 在 24 token 内 **607** 次变化，分类 absent→pool 305 / pool→pool 203 / pool→absent 99、**host 位为 0**；等价证据是 `publish_split_run` 里 `tier_usable=false`（`device_alias=none-by-design`）⇒ host 腿根本没被发布。去掉 `NINFER_EXPERT_LAYER_WINDOW=1` 仍是 607，故与 per-layer window 无关；池只有 48 bank 的座位却要服务 144 bank ⇒ 每层重落座。修点在 `src/core/expert_cache.cpp`（本次范围外） | `build-win\1.slots`、`.temp/p0/static_off*.err.log`、`.temp/p0/nolw.err.log` | `8f93a7cf4` |
 | P4.1c | 完成（否证） | 池的逐步重落座不是杠杆。同一份 profile 给 96 token 解码带来的差别在噪声内：无 profile **32.6** tok/s（`p41c_ctrl`）对 profile **32.1/32.7**（`p41c_prof`/`p41c_prof2`）；24 token 门禁 22.7 对 21.6。96 token 的 id 逐位相同。此前的 27.5 是单样本，不能当基线；「放置变更 607→797」的对比同样被噪声污染。profile 只播种分数，不改放置，所以「池每层重落座」这条假设被否证：下一个杠杆是重叠（P4.3/P5），不是减少重落座。 | `.temp/p0/p41c_ctrl.err.log` `p41c_prof.err.log` `p41c_prof2.err.log` `p41c_gate_prof.err.log` | 本条仅文档 |
 | P4.1d | 完成（分布测量） | 稳态主机时间分解（96 token，`NINFER_ENSURE_SPLIT=1` + `NINFER_STAGE_TIMING=1`）：`[stage] round` host_submit **21.1–29.0 ms**，gpu_span 21.7–29.6 ms，wait 0.5–0.6 ms；`[spl] total=0.064–0.364 ms/layer`（其中 upload 0.016–0.241、install 0.018–0.052、tail 0.020–0.069），41 层 ⇒ **约 8–15 ms/token 在 ensure_split**；另 1,115 次发射 × 10.6 µs ≈ **11 ms/token** 在发射。池加大到 21,000 MiB 得 33.4 tok/s、19,000 MiB 得 31.1（15,000 为 31.2–32.6）⇒ 命中率不是杠杆。 | `.temp/p0/p5_splitprobe.err.log`、`p5_pool19000.err.log`、`p5_pool21000.err.log` | 本条仅文档 |
 | P4.2 | 推后（结构性不可行） | **本模型无法整步 capture**：整步捕获要求每个专家都有固定地址，即全部 73,728 个专家同驻 VRAM+宿主张量。实测几何：池 24,704 槽（14,829 MiB）+ 宿主 49,024 槽（32,018 MiB）= 73,728 才刚好覆盖，而用户约束宿主张量 ≤21–23 GiB（m01196）⇒ 缺口 16,099 个专家、约 8.7 GB；`[pool] SUM entry=40.0 GB slots=45.8 GB ratio=1.14` 也说明 payload 40 GB 超出现有 15+21.5 GB。Strata 自己也在 hybrid 模式关图（`q36_engine.cu:4347 E.use_graph = false`），说明这不是移植缺失而是路线边界。P4.2/P4.3 按原设计不再执行。 | 本行 + `qwen4exp-decode-p4-capture-design.md` §四 | 本条仅文档 |
@@ -164,7 +168,6 @@ _登记起点：2026-12-06；P0 八项（6 完成/1 受阻 P0.7/1 推后 P0.8）
 |---|---|---|---|---|
 | P10.0 | 完成 | 转换器打通：词表/特殊 token/合并表/模板/PLE 哈希控制全部由 GGUF 现场合成，无需同型 artifact；配置映射改成 binder 的扁平 schema；八处格式与名字缺口逐个补齐（资源、Use 过滤、gguf_q8_0→q8_g32、GDN 融合输入、GDN 控制对、HC 对、router bf16、Use 补全） | `.temp\p10\convert35b_l.log`（916 objects / 33.85 GiB / 2 卷，EXIT=0）；`docs/maintainer/qwen4exp-35b-conversion.md` §6 | `76d9f2063` |
 | P10.2 | 完成（前半） | PLE 行宽参数化：行宽由表自身几何决定（90 B=160 词，72 B=128 词），`PleShape` 在载入时定型，`kPleChannels/kPleWidth/kPleProjectionRows` 全部改为运行期值；3.8 路径数值不变 | `[ple] table text/layers/1/ple/table: encoding ggml_iq4_nl/ggml_block_v1, 160003584 rows x 128, supported`（`.temp\p0\p10_smoke35b_v13.err.log`）；三模型门禁 `GATE OK`（22.1 / 223.6 / 29.7） | 待提交 |
-| P10.2b | 未开始 | 35B 注意力投影：引擎对 `moe` 几何只接受 **q/k/gate/v 同一个 Q8_G32 父对象**（`src/ops/weight_input.cpp:125-155`），转换器目前给的是 q+gate 一个父、k、v 各自独立，故在 layer 3 报 `input projection: unsupported multi-parent geometry`；需要把四个矩阵合成一个 q8_g32 父，或给引擎补 moe 几何的 paired 形式 | `.temp\p0\p10_smoke35b_v13.err.log` 末尾错误行 | — || P10.1 | 完成 | Qwen4-35B-A3B(UD-Q4_K_XL, 两卷 GGUF) 成功转成 v3 artifact：916 objects / 33.58 GiB / 2 卷，917 绑定全部命中，量化载荷逐字节保留（Q8_0 仅换容器为 q8_g32_fp16）。清掉七个阻塞点：资源合成(tokenizer/tokenizer_config/chat_template/generation/ple_hash_controls)、uses 过滤、输出头 bf16、GDN 融合切片、GDN A/B 顺序、注意力单父张量融合(含第 40 层 Q5_K 加宽)、扁平配置 schema。tokenizer 一致（248,044 vocab / 247,587 merges / 33 specials，六个内联标签 non-special）。 | `docs/maintainer/qwen4exp-35b-conversion.md` §5；日志 `.temp/p10/convert35b_q.log`、`.temp/p0/p10_smoke35b_v18.err.log`；artifacts `qwen4_35b_a3b_ud_q4_k_xl_v14.ninfer` | 本轮提交 |
 | P10.2 | 完成 | 混流(hc)几何改为运行期绑定：`HcGeometry hc_geometry()` + `set_hc_geometry(width, rank)`，静态上限 `kMaxWidth 2560 / kStreams 4 / kMaxRank 320`，`parameters.cpp` 在读到 `hidden_size`/`hc_lowrank` 时设置。3.8 路径保持静态实例化，门禁逐位不变（qwen4exp 22.1 / moe35b 221.4 / dense27b 29.8，GATE OK）。35B 由此越过 `hc_mix: invalid compact BF16 weight metadata`。 | 20 文件 +417/−180；`tools/gate3.ps1 -Model all` GATE OK；`.temp/p0/hc35b.err.log` | 同批提交 |
 | P10.3 | 受阻 | 35B 执行路径的下一处：`q5 linear_add: exact problem or column count is not admitted`。`src/ops/linear_add/q5/q5_linear_add_plan.cpp` 的支持表只有 `{5120,6144} {5120,17408} {2560,6144}` 三档 rows/k，第 40 层的 `attn_output`（Q5_K, 2048×4096）不在其中；q8 路径同样按 rows 枚举。这是继 PLE 行宽、hc 几何之后的第三处"按已发布模型写死"的表，需要按 (rows,k) 参数化或为 2048 行补档并做数值验证，属 P10.3 的独立工作项。 | `.temp/p0/hc35b.err.log`；`q5_linear_add_plan.cpp:37-47` | 待办 |
 | P10.3 | 受阻 | 35B 现在**能加载、能跑完**（`tokens generated ids 2349 2349 …`，EXITCODE=0，prefill 25.6 / decode 36.7 tok/s），但输出是退化的（重复 `2349`＝`https`），数值链路仍有缺陷，不能算完成。本轮把 2048 几何在量化 op 上的准入补齐：`linear_add` Q5 (2048,4096) 复用 kK6144 路由、Q5/Q8/bf16 新增 n512×k2048 / n128×k2048 / n10240×k2048 / n2048×k512 形状、MoE GGML 专家行 `h2048_i512_e256_k8`（CUDA+CPU）、QSA prepare 16/2 头几何、PLE 运行期通道宽 8192 与 IQ4_NL 128 词行；三模型门禁逐位通过（21.8 / 240.2 / 28.4，GATE OK）。 | `.temp/p0/p103_24.err.log`（退化输出）、`.temp/p103/gate3.log`（门禁）、`docs/maintainer/qwen4exp-35b-conversion.md` §5 | 同批提交 |
@@ -172,3 +175,19 @@ _登记起点：2026-12-06；P0 八项（6 完成/1 受阻 P0.7/1 推后 P0.8）
 | P3.7 | 未开始 | 静态落位 + rank 分层：池与宿主张量一次性按 rank 分配，专家地址全程不变（设备或 pinned），为 P4.6a 提供"无需每层搬家"的前提。 | 同上 §11.3(1)(2) | 待办 |
 
 | P3.7 | 完成（结论为否证） | 池与宿主张量的静态落位已实现（`NINFER_PLACE_STATIC`，默认关闭）：`expert_cache` 首次装好冻结集后拒绝再落位，`plan_static_seats` 随之冻结张量。实测 24-id 逐位一致，但 `PLACE_STATIC=1` 只有 **2.9 tok/s**、加 `FULL_PIN` 6.9 tok/s：21 GiB 张量装不下 49,024 槽的补集（`refused: every slot is in flight`），静态地址空间在本机不成立 | `.temp/p0/p37_gate.err.log`、`.temp/p0/p37_full96.err.log`；`docs/maintainer/qwen4exp-decode-host-budget.md` §12 | 待提交 |
+## 缺失行的补登记（审计要求：未开工也必须有行）
+
+| 编号 | 状态 | 结论 / 证据 | 提交 |
+|---|---|---|---|
+| P5.1 | 未开始 | q/k/v/o 与 MLP 合并发射：1,115 次/token、下限 4.87 µs 已测（.temp/p6/launch_probe.cu），合并实现未开工 | — |
+| P5.2 | 未开始 | swiglu_pair_tail 归并（48 次/token） | — |
+| P5.3 | 未开始 | 按 n 选 kernel；
+1536 桶实测 0 次调用可删（[lin-bytes]） | — |
+| P6.1 | 未开始 | decode 验收（≤200 次发射、host_submit ≤ 12 ms、wait ≥ 3 ms、24-id 逐位） | — |
+| P6.2 | 未开始 | CPU 核绑定 + 专家预取复用 PLE issue/collect | — |
+| P6.3 | 未开始 | decode 目标口径收口（当前实测 21–33 tok/s） | — |
+| P9.1 | 未开始 | 
+easoning_effort=off 缺失：src/models/qwen3_5/frontend/chat_template.cpp:84-88 白名单无 off，Qwen4 模板要求它 | — |
+| P9.2 | 未开始 | 逐 id 对拍（中英混排 / 代码块 / <tools>） | — |
+| P9.3 | 未开始 | 模板渲染字节对拍（Reasoning effort is set to X.） | — |
+| P11 | 未开始 | 三模型全回归 + 收口文档（qwen4exp-decode-campaign.md），只在单模型门禁上跑过 | — |
