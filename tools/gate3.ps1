@@ -11,7 +11,7 @@
     Models:
       qwen4exp   R:\model\qwen4exp\qwen4exp-iq3_xxs-v6.ninfer   (24 ids, fp8 KV)
       moe35b     R:\model\qwen3_6_35b_a3b\qwen3_6_35b_a3b.ninfer (16 ids, bf16 KV)
-      dense27b   R:\model\qwen3_8_27b_v3\qwen3_8_27b_v3_gguf_q56.ninfer (16 ids, fp8 KV)
+      dense27b   R:\model\qwen3_8_27b_v3\qwen3_8_27b_v3_gguf.ninfer (16 ids, fp8 KV)
 
     With -Ppl it also re-runs the qwen4exp perplexity gate and checks both the
     PPL number and the sha256 of the token-logprob dump.
@@ -76,10 +76,10 @@ $Models = [ordered]@{
     }
     dense27b = @{
         Tag      = 'dense27b'
-        Artifact = 'R:\model\qwen3_8_27b_v3\qwen3_8_27b_v3_gguf_q56.ninfer'
+        Artifact = 'R:\model\qwen3_8_27b_v3\qwen3_8_27b_v3_gguf.ninfer'
         Args     = '--prompt "The capital of France is" --max-new 16 --greedy --kv-dtype fp8 --max-context 2048 --print-token-ids'
         Env      = ''
-        Expect   = '1596 1144 310 4087 1156 579 4145 3296 25 328 760 6511 314 9338 369 3158'
+        Expect   = '1421 16561 25 328 760 6511 314 9338 369 3158 8722 57879 3296 13 14235 4087'
     }
 }
 
