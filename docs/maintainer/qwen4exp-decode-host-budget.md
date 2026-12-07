@@ -350,3 +350,46 @@ fill 实际带宽 = 254 MB / 12.9 ms ≈ 19.7 GB/s  ≈ 本机单线程 memcpy �
 **P7.3 改为"重叠"而不是"提速"**：让第 N 层的 fill 与第 N-1 层的 MoE 内核同时跑（当前是串行），
 并把 staging 轮次做成真正的环（不再等上一轮）。预期收益 0.3 s（staging）＋ 部分 fill 重叠，
 对应 1.55k → 1.9–2.2k。3,000 仍需把两段 0.45 s 的搬运全部藏进 1.0 s 内核里，那是 P7.4。
+## 十一、按 Strata 的形态重开 P3/P4（2026-12-07）
+
+用户指出"Strata 在本机可以实现该计划的目标"，核对源码后确认：我此前把 P4 判死（"capture 结构性不可行"）
+只对**"两级常驻"**成立，而 Strata 走的是另一条路——**设备侧决定，主机不参与**。
+
+### 11.1 Strata 的混合专家到底怎么做
+
+- `engine/src/qwen35/q36_engine.cu:1681 bool use_graph = true;`
+- `:1806 bool main_hybrid = false;   // some main layer is hybrid (else only the MTP block is: the decode graph stays)`
+  ⇒ 图**只在主层混合时**关闭；"只有 MTP 块在主机上"时图保留。
+- `:775 __global__ void k_group_hy(const int32_t* ids, int n_ent, int K_, int n_expert, const int32_t* slot_of, …)`
+  `:782 if (slot_of[ids[e]] >= 0) atomicAdd(&cnt[ids[e]], 1);`
+  `:789 grp_ptr[g] = (unsigned long long)(blobs + (size_t) slot_of[x] * blob);`
+  ⇒ 槽表 `slot_of_d` 在**设备上**，分组内核跳过 `-1`，地址就是 `blobs + slot*blob`。主机不读路由、不下发上传。
+- `engine/src/hy4flash/run/hy4_gpu_model.hip.h:822`：tier-1（主机驻留）专家的 `body_off` 被改写成
+  "相对 `g.d_sec4` 的（回绕）距离"，于是**内核的 `sec4 + body_off` 寻址不变**，设备直接读 pinned 主机内存。
+
+### 11.2 为什么这条路在本机能到 90 tok/s 量级
+
+按本机实测数据算账（`[layer]` 0.60–0.65 ms/层、内核 9.87 ms/token、133 MB/token、零拷贝读 11.88 GB/s）：
+
+| 量 | 数值 |
+|---|---|
+| 每层专家字节 | 8 × ~400 KB ≈ 3.2 MB |
+| 每层零拷贝读耗时 | 3.2 MB / 11.88 GB/s ≈ **0.27 ms** |
+| 每层内核耗时 | 9.87 / 41 ≈ **0.24 ms** |
+| 完全重叠后每层 | max(0.27, 0.24) ≈ 0.27 ms |
+| 每 token | 41 × 0.27 ≈ **11 ms ≈ 90 tok/s** |
+
+关键差别不是带宽，而是**串行还是重叠**：现在 133 MB 是"先拷到池、再算"，拷与算串行，再加主机每层
+0.28 ms 的路由回读，于是 31 ms → 32 tok/s。
+
+### 11.3 因此 P3/P4 的正确形态（重开）
+
+1. **静态落位**（P3）：池与宿主张量各按 rank 静态分配，`slot_of` 常驻设备；一个专家的地址在整个进程内不变
+   （设备地址或 pinned 主机地址），这正是 Strata `load_experts_tiered` 做的事。
+2. **零拷贝读**（P3）：未进池的专家**不拷**，`body_off` 指向 pinned 区；内核寻址不需要新分支。
+3. **设备侧决定**（P4）：分组/槽表全在设备上，主机不读路由 ⇒ 一步之内没有主机同步，图才可捕获
+   （`main_hybrid==false` 时 Strata 就是这么留着图的）。
+4. 之前测到的"alias 11.88 GB/s 更慢"只否定了**用 alias 替代预取大拷贝**，不否定它在解码里做
+   "每层 3.2 MB 的按需读并与其 0.24 ms 计算重叠"。
+
+验收线不变：`host_submit ≤ 12 ms` 且 `wait ≥ 3 ms`（证明 GPU 在等数据，而不是主机在驱动），24-id 逐位。
