@@ -15,6 +15,7 @@
 #include "ops/gdn_input_proj/q8/q8_gdn_input_plan.h"
 #include "ops/linear/fp8/fp8_geometry.h"
 #include "ops/linear/fp8/fp8_format.h"
+#include "ops/linear/linear_group.h"
 #include "ops/linear/nvfp4/nvfp4_layout.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
 
@@ -834,6 +835,23 @@ void gdn_input_proj(const Tensor& x, const Weight& query, const Weight& key, con
     require_matrix(qkv, qkv_rows, cols, "qkv");
     require_matrix(z, z_weight.n, cols, "z");
     require_single_parent_nonoverlap(x, qkv, z);
+    // Decode (T == 1): the whole input projection is one launch. `qkv` is one packed [rows, 1]
+    // destination, so each projection writes its own row block in place - the copy below would move
+    // exactly those bytes - and `z` is its own destination. The group runs the same per-row block
+    // reduction and the same lane-0 bf16 store as `ops::linear`, which keeps it bit-identical;
+    // `linear_group` refuses (and launches nothing) otherwise, and the form below runs as before.
+    if (cols == 1) {
+        constexpr std::size_t kElement = sizeof(std::uint16_t);
+        auto* base                     = static_cast<char*>(qkv.data);
+        Tensor q_block(qkv.data, qkv.device, DType::BF16, {query.n, 1});
+        Tensor k_block(base + std::size_t(query.n) * kElement, qkv.device, DType::BF16,
+                       {key.n, 1});
+        Tensor v_block(base + std::size_t(query.n + key.n) * kElement, qkv.device, DType::BF16,
+                       {value.n, 1});
+        const Weight* const weights[4] = {&query, &key, &value, &z_weight};
+        Tensor* const outputs[4]        = {&q_block, &k_block, &v_block, &z};
+        if (linear_group(x, weights, outputs, 4, policy, stream)) { return; }
+    }
     // A projection writes a packed [n, T] rectangle: every kernel addresses its destination as
     // `token * leading_dim + row`, with the leading dimension the projection's own row count. A row
     // window of the shared qkv parent is therefore NOT a valid destination - that parent's column

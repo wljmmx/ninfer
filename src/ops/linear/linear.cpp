@@ -4,6 +4,7 @@
 #include "ops/linear/bf16/bf16_dispatch.h"
 #include "ops/linear/fp8/fp8_dispatch.h"
 #include "ops/linear/ggml/ggml_linear.h"
+#include "ops/linear/linear_group.h"
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
 #include "ops/linear/q4/q4_dispatch.h"
 #include "ops/linear/q5/q5_dispatch.h"
@@ -203,6 +204,31 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
 void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
     validate_linear_semantics(x, w, out, LinearPolicy::A16Only);
     dispatch_linear(x, w, out, LinearPolicy::A16Only, nullptr, stream);
+}
+
+bool linear_group(const Tensor& x, const Weight* const* weights, Tensor* const* outs, int count,
+                  LinearPolicy policy, cudaStream_t stream) {
+    validate_linear_policy(policy);
+    if (count <= 0 || count > 4 || weights == nullptr || outs == nullptr) {
+        throw std::invalid_argument("linear_group: a group is one to four matrices");
+    }
+    // Prefill keeps the individual launches: the group kernel is the decode form.
+    if (x.dtype != DType::BF16 || x.ne[1] != 1) { return false; }
+    static const bool enabled =
+        std::getenv("NINFER_LINEAR_GROUP") == nullptr || std::getenv("NINFER_LINEAR_GROUP")[0] != '0';
+    if (!enabled) { return false; }
+    for (int i = 0; i < count; ++i) {
+        if (weights[i] == nullptr || outs[i] == nullptr) {
+            throw std::invalid_argument("linear_group: null group member");
+        }
+        const Weight& w    = *weights[i];
+        const Tensor& out  = *outs[i];
+        if (w.n <= 0 || w.k <= 0 || out.dtype != DType::BF16 || out.ne[0] != w.n ||
+            out.ne[1] != 1 || out.ne[2] != 1 || out.ne[3] != 1 || x.ne[0] != w.k) {
+            throw std::invalid_argument("linear_group: a member is not [N,1] = [N,K] x [K,1]");
+        }
+    }
+    return detail::ggml::launch_linear_group(x, weights, outs, count, stream);
 }
 
 } // namespace ninfer::ops

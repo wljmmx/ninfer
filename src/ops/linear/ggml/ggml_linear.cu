@@ -75,21 +75,29 @@ __global__ void ggml_linear_kernel(const std::uint8_t* weights, const __nv_bfloa
 
 // The dispatch index of each encoding. The order is this port's own; the tests name it too, so a
 // mismatch shows up as a wrong number rather than as a silent success.
-int type_index(QType format) {
+bool type_index_of(QType format, int& index) {
     switch (format) {
-    case QType::GGML_Q4_K: return 0;
-    case QType::GGML_Q5_K: return 1;
-    case QType::GGML_Q6_K: return 2;
-    case QType::GGML_Q2_0: return 3;
-    case QType::GGML_IQ4_NL: return 4;
-    case QType::GGML_IQ4_XS: return 5;
-    case QType::GGML_IQ2_XXS: return 6;
-    case QType::GGML_IQ2_XS: return 7;
-    case QType::GGML_IQ2_S: return 8;
-    case QType::GGML_IQ3_XXS: return 9;
-    case QType::GGML_IQ3_S: return 10;
-    default: throw std::invalid_argument("ggml linear: not a GGML block encoding");
+    case QType::GGML_Q4_K: index = 0; return true;
+    case QType::GGML_Q5_K: index = 1; return true;
+    case QType::GGML_Q6_K: index = 2; return true;
+    case QType::GGML_Q2_0: index = 3; return true;
+    case QType::GGML_IQ4_NL: index = 4; return true;
+    case QType::GGML_IQ4_XS: index = 5; return true;
+    case QType::GGML_IQ2_XXS: index = 6; return true;
+    case QType::GGML_IQ2_XS: index = 7; return true;
+    case QType::GGML_IQ2_S: index = 8; return true;
+    case QType::GGML_IQ3_XXS: index = 9; return true;
+    case QType::GGML_IQ3_S: index = 10; return true;
+    default: return false;
     }
+}
+
+int type_index(QType format) {
+    int index = -1;
+    if (!type_index_of(format, index)) {
+        throw std::invalid_argument("ggml linear: not a GGML block encoding");
+    }
+    return index;
 }
 
 struct Launch {
@@ -1439,6 +1447,101 @@ void launch_linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, c
         launch.weight, launch.x, launch.y, launch.k, launch.n, launch.columns, launch.row_bytes,
         launch.groups_per_block, launch.type_bytes, launch.type);
     CUDA_CHECK(cudaGetLastError());
+}
+
+// ---------------------------------------------------------------------------------------------
+// A group of projections that read the same decode row in one launch: q/k/v/o of a mixer layer, or
+// GDN's q/k/v/z. The concatenated output rows are dealt out to warps exactly as the single-matrix
+// kernel deals its own rows out, and each warp finds its matrix by subtracting the row counts in
+// order, so every output element sees the same `row_of` reduction and the same lane-0 bf16 store.
+// The entries travel in the launch parameter block: a group costs one submission and no staging.
+namespace {
+
+constexpr int kMaxLinearGroup = 4;
+
+struct LinearGroupEntry {
+    const std::uint8_t* weight;
+    __nv_bfloat16* y;
+    int n;
+    int row_bytes;
+    int groups_per_block;
+    int type_bytes;
+    int type;
+};
+
+struct LinearGroupArgs {
+    const __nv_bfloat16* x;
+    int k;
+    int count;
+    int total_rows;
+    LinearGroupEntry entries[kMaxLinearGroup];
+};
+
+__global__ void ggml_linear_group_kernel(LinearGroupArgs args) {
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (warp >= args.total_rows) { return; }
+    int index = 0;
+    int row   = warp;
+    while (index + 1 < args.count && row >= args.entries[index].n) {
+        row -= args.entries[index].n;
+        ++index;
+    }
+    const LinearGroupEntry& entry = args.entries[index];
+    const std::uint8_t* weight_row =
+        entry.weight + std::size_t(row) * std::size_t(entry.row_bytes);
+    const float acc =
+        row_of(entry.type, weight_row, args.x, args.k, entry.groups_per_block, entry.type_bytes);
+    if ((threadIdx.x & 31) == 0) { entry.y[std::size_t(row)] = __float2bfloat16(acc); }
+}
+
+} // namespace
+
+bool launch_linear_group(const Tensor& x, const Weight* const* weights, Tensor* const* outs,
+                         int count, cudaStream_t stream) {
+    if (count <= 0 || count > kMaxLinearGroup || weights == nullptr || outs == nullptr) {
+        return false;
+    }
+    // Decode only: one column means the store is y[row] and no column stride is involved.
+    if (x.ne[1] != 1 || x.dtype != DType::BF16 || x.data == nullptr) { return false; }
+    if (x.nb[0] != std::int64_t(sizeof(__nv_bfloat16))) { return false; }
+    LinearGroupArgs args{};
+    args.x     = static_cast<const __nv_bfloat16*>(x.data);
+    args.count = count;
+    int total_rows = 0;
+    for (int i = 0; i < count; ++i) {
+        const Weight& weight = *weights[i];
+        const Tensor& out    = *outs[i];
+        int type             = -1;
+        if (!type_index_of(weight.qtype, type)) { return false; }
+        if (weight.k <= 0 || weight.n <= 0 || weight.qdata == nullptr) { return false; }
+        if (i == 0) {
+            args.k = weight.k;
+        } else if (weight.k != args.k) {
+            return false;
+        }
+        const auto geometry = core::ggml_block_geometry(weight.qtype);
+        if (args.k % int(geometry.block) != 0 || geometry.block % 32 != 0) { return false; }
+        if (out.dtype != DType::BF16 || out.data == nullptr || out.ne[0] != weight.n ||
+            out.ne[1] != 1 || out.nb[0] != std::int64_t(sizeof(__nv_bfloat16))) {
+            return false;
+        }
+        LinearGroupEntry& entry = args.entries[i];
+        entry.weight           = static_cast<const std::uint8_t*>(weight.qdata);
+        entry.y                = static_cast<__nv_bfloat16*>(out.data);
+        entry.n                = weight.n;
+        entry.row_bytes        = weight.k / int(geometry.block) * int(geometry.type_bytes);
+        entry.groups_per_block = int(geometry.block) / 32;
+        entry.type_bytes       = int(geometry.type_bytes);
+        entry.type             = type;
+        total_rows += weight.n;
+    }
+    args.total_rows = total_rows;
+    if (total_rows <= 0) { return false; }
+    const int grid = (total_rows + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    kernel_census_note("ggml::linear_group", x.ne[1], static_cast<unsigned>(total_rows));
+    ggml_linear_group_kernel<<<grid, kWarpsPerBlock * 32, 0, stream>>>(args);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 
 // ---------------------------------------------------------------------------------------------

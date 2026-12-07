@@ -8,6 +8,7 @@
 #include "ops/attn_input_proj/q8/q8_attn_input_plan.h"
 #include "ops/linear/fp8/fp8_geometry.h"
 #include "ops/linear/fp8/fp8_format.h"
+#include "ops/linear/linear_group.h"
 #include "ops/linear/nvfp4/nvfp4_layout.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
 
@@ -283,6 +284,15 @@ void attn_input_proj(const Tensor& x, const Weight& query, const Weight& key, co
     require_matrix(gate_output, gate.n, cols, "gate");
     require_matrix(k, key.n, cols, "k");
     require_matrix(v, value.n, cols, "v");
+    // Decode (T == 1): the four projections read the same row, so they are one launch. The group
+    // runs the same per-row block reduction and the same lane-0 bf16 store as the four calls below,
+    // which keeps the fused form bit-identical; `linear_group` refuses (and launches nothing)
+    // whenever the group is outside that form, and the calls below then run as before.
+    if (cols == 1) {
+        const Weight* const weights[4] = {&query, &key, &gate, &value};
+        Tensor* const outputs[4]        = {&q, &k, &gate_output, &v};
+        if (linear_group(x, weights, outputs, 4, policy, stream)) { return; }
+    }
     ops::linear(x, query, q, policy, workspace, stream);
     ops::linear(x, key, k, policy, workspace, stream);
     ops::linear(x, gate, gate_output, policy, workspace, stream);
