@@ -1,4 +1,4 @@
-#include "models/qwen4_exp/execution/qsa.h"
+#include "models/common/qsa.h"
 #include "ops/softmax_attention/qsa/storage.h"
 
 #include <cstdlib>
@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace ninfer::models::qwen4_exp::execution {
+namespace ninfer::models::qsa {
 namespace {
 
 // This header is also used by the planner before any execution object exists, so it reads the
@@ -141,4 +141,4 @@ QsaPlanInputs qsa_plan_inputs(const qwen3_5::TextConfig& config, std::int32_t fi
     return inputs;
 }
 
-} // namespace ninfer::models::qwen4_exp::execution
+} // namespace ninfer::models::qsa

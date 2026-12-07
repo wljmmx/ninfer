@@ -22,7 +22,7 @@
 #include "models/qwen3_5/load.h"
 #include "models/qwen3_5/measurement.h"
 #include "models/qwen3_5/program/planning/startup.h"
-#include "models/qwen4_exp/execution/qsa.h"
+#include "models/common/qsa.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -2208,14 +2208,14 @@ namespace {
 // the way to ask for a low-bit run, so an operator who sets it is not overruled by this.
 void resolve_kv_storage(EngineOptions& options, const models::qwen3_5::TextConfig& text) {
     if (text.indexed_attention_layers == 0) { return; }
-    if (models::qwen4_exp::execution::qsa_kv_storage_admitted(options.kv_cache)) { return; }
+    if (models::qsa::qsa_kv_storage_admitted(options.kv_cache)) { return; }
     const auto requested = options.kv_cache;
     options.kv_cache     = KvCacheStorage::BFloat16;
     std::fprintf(stderr,
                  "[kv] this artifact's indexed layers do not admit '%s' on this port "
                  "(NINFER_QSA_SPARSE_GQA_QUANT_KV=0 pins bf16; unset admits every implemented "
                  "storage); using bf16 for this run\n",
-                 models::qwen4_exp::execution::qsa_kv_storage_name(requested));
+                 models::qsa::qsa_kv_storage_name(requested));
     std::fflush(stderr);
 }
 

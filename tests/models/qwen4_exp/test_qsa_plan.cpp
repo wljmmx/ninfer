@@ -1,4 +1,4 @@
-#include "models/qwen4_exp/execution/qsa.h"
+#include "models/common/qsa.h"
 #include "models/qwen3_5/config.h"
 
 #include <cstdint>
@@ -8,7 +8,7 @@
 
 using namespace ninfer;
 using namespace ninfer::models::qwen3_5;
-using namespace ninfer::models::qwen4_exp::execution;
+using namespace ninfer::models::qsa;
 
 namespace {
 

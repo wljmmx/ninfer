@@ -8,7 +8,12 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace ninfer::models::qwen4_exp::execution {
+namespace ninfer::models::qsa {
+
+// P2.5: the planning contract moved out of the qwen4exp family so the shared program can size
+// the QSA planes without depending on that family. The config argument is still the shared
+// text config; P2.7 replaces it with the neutral one that lives beside this header.
+
 
 // This family's QSA layer geometry, in the units the ops take: 24 query heads over 2 KV heads of
 // 256, four index heads of 128, and one compressed index key per four tokens. The index cache is
@@ -83,4 +88,4 @@ struct QsaPlanInputs {
                                             KvCacheStorage storage, std::uint32_t visible_tokens,
                                             DeviceExecutionView execution);
 
-} // namespace ninfer::models::qwen4_exp::execution
+} // namespace ninfer::models::qsa
