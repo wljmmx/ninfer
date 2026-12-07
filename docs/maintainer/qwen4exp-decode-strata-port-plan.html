@@ -356,7 +356,7 @@ src/models/qwen3_8_flash/      仅 Qwen4Exp（execution / program / load / state
 <ul class="tasks">
 <li data-id="P6.1"><input type="checkbox"><label>split-K / occupancy 调优</label></li>
 <li data-id="P0.9"><input type="checkbox"><label>P0.9 三模型门禁的 27B 基线修正：原门禁产物 `qwen3_8_27b_v3_gguf_q56.ninfer` 保留源 GGML Q5_K/Q6_K 宽度，走反量化路径实测 **28.4 tok/s**；同模型其它产物实测 47.7–48.2</label></li>
-<li data-id="P6.5"><input type="checkbox"><label>P6.5 27B 稠密 GGML q56 路径比原生格式慢 1.7×（28.4 vs 48.1 tok/s）。带宽账：16.63 GiB 产物 ⇒ 每 token 权重流量 16.63 GiB，4090 峰值 1008 GB/s ⇒ 理论上限约 60</label></li>
+<li data-id="P6.5"><input type="checkbox" checked><label>P6.5 27B 稠密**无投机**天花板已实测收口：47.6–48.2 tok/s，<code>[stage]</code> 99.5% 在 GPU、带宽 753–766 GB/s（峰值 1008 的 76%）⇒ 现实上限 51–54 tok/s，60/80 tok/s 需 94–125% 峰值（5090 的 84–59 才可达）⇒ 本机物理不可达；q56 慢因 q5/q6 SwiGLU 无 decode GEMV（只有 folded MMA），补内核只到 45–47 ⇒ 不排期、门禁留原生产物；<code>--spec dflash2 --draft-tokens 3</code> 实测 101–102 tok/s 但非 greedy 逐位，只作时延选项</label></li>
 <li data-id="P6.2"><input type="checkbox"><label>CPU 核绑定；专家预取复用 PLE issue/collect 抽象</label></li>
 <li data-id="P6.3"><input type="checkbox"><label><b>验收</b>：单流 ≥100 tok/s 且 24-id 逐位（三次取中位）</label></li>
 </ul>

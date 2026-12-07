@@ -77,6 +77,43 @@ not be read as a controlled A/B against the numbers above. The cold-corpus MTP4 
 23.0% on this build versus 38.5% then — report the acceptance with any decode number, because a
 draft-policy difference moves decode tok/s more than the kernels do.
 
+### 1c. Why no-speculation decode sits at 48 tok/s
+
+Every no-speculation configuration of this model on this card measures 47.5–48.1 tok/s
+(§2 table; re-measured 2026-12-07 at 47.6–48.2 on the native and GGUF artifacts over 300 generated
+tokens). The phase split says that is the card, not the engine: `[stage]` reports
+`host_submit=0.1 ms`, `gpu_span=20.8–20.9 ms`, `wait=20.8–20.9 ms`, so **99.5% of each token is GPU
+time with no host gap**, and `nvidia-smi` shows 99% memory-controller utilisation during decode.
+
+The bandwidth account: 15.59 GiB of text weights (≈15.74 GB) per token ÷ 20.9 ms = **753–766 GB/s =
+74.7–76.0% of the 1,008 GB/s peak** at 4.7 bits/weight. A useful decode kernel reaches ≈85% of
+peak, i.e. **51–54 tok/s is the realistic ceiling here**; 60 tok/s would need 944–978 GB/s
+(93.7–97% of peak) and 80 tok/s 125%, unreachable at this weight format.
+
+The 60–80 tok/s figures are RTX 5090 numbers: the 5090 page measures 84.1/76.8/69.7/59.2 tok/s at
+15.920/18.976 GiB ([Qwen3.8-27B serving performance](qwen3.8-27b.md#no-speculation-context-profile)),
+which is 1,437 GB/s at 15.92 GiB — 80% of the 5090's 1,792 GB/s, the same efficiency region this card
+reaches at 75%. Decode is weight-bandwidth bound, so at equal exactness a higher number needs fewer
+weight bytes, not a different kernel schedule.
+
+`qwen3_8_27b_v3_gguf_q56.ninfer` is slower for an unrelated reason: 39 of its 64 MLP `gate|up`
+parents were widened from q4 to q5/q6, and the q5/q6 SwiGLU path has **no decode GEMV** — only the
+folded MMA shapes (`c8/c48/c128`), while q4 has the paired-rows GEMV
+(`q4_linear_swiglu_plan.cpp:82`, `q4_linear_swiglu_gemv.cu:177`). At q5/q6 widths decode runs the
+prefill-shaped MMA, hence 29.1 tok/s at +12% bytes. Adding a q5/q6 decode GEMV is a realistic 2–3 day
+kernel add (templates: `q5_rowsplit_gemm_simt.cu:110`, `q5_small_t_mma.cu:150`, `q6_a16_simt.cu`)
+but it would lift q56 only to ≈45–47 tok/s — below the q4 gate — so it is not scheduled; the gate
+keeps the native artifact (`qwen3_8_27b_v3_gguf.ninfer`, 47.9 tok/s).
+
+Speculation is the supported way past 48 tok/s, at the cost of exact replay:
+`--spec dflash2 --draft-tokens 3` on `qwen3_8_27b_v3_gguf_dflash2.ninfer` measures **101.3 / 102.2 /
+102.2 tok/s** (three runs, greedy, 300 tokens), and `--draft-tokens 7` with INT8 KV reaches 258 tok/s
+(§1b). It is **not greedy-bit-exact**: the id sequence matches plain greedy through token 160 of 300
+and then diverges (136/300 ids differ; both texts stay coherent), because DFlash2 is an approximate
+proposal head ([§Single-request speculative
+decode](qwen3.8-27b.md#single-request-speculative-decode)). Report a speculative number with its
+acceptance rate and never as an exact-replay result.
+
 ---
 
 ## 2. Capacity · speed · precision by KV layout
