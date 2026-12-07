@@ -166,3 +166,33 @@ H2D 拷贝的尺寸分布把 290 次拆开（同一次运行的 copy 活动表�
 Strata 在同样的处境下也是关图的（`engine/src/qwen35/q36_engine.cu:4347 E.use_graph = false;   // the host takes part in every layer`），所以这不是移植缺失，而是“模型大于两段常驻”这条路线本身的边界。
 
 ⇒ 100 tok/s 只能靠减少主机工作与重叠拷贝实现（P4.6 / P5.x）：把 1,115 次发射压到 ≤200、把 ensure_split 的 8–15 ms 摊掉。dense 27B 的 capture A/B（`host_submit` 0.1 对 44 ms）仍是这条结论的对照证据。
+
+## 5 路线修正（2026-12-07，对照 Strata hy4 源码后的判定）
+
+### 5.0 判定
+Strata 能到 100 t/s 靠的是**启动期固定的三条不变量**（专家地址、运行期只翻 16 B 表项、层内两半图），不是把每步的 host 提交循环优化到底。ninfer 前几轮（P1–P5）持续优化 host 循环，方向偏；而 §四 引用的 `q36_engine.cu:4347`（Qwen3.6 引擎关图）并非 Flash-Next 的 hy4 引擎——hy4 在 hybrid 下**恰恰开图**（41 层 × 2 张 = 84 launch）。
+
+### 5.1 Strata hy4 骨架（源码位置）
+- `ExpertDev` 只有一项间接：`hy4_gpu_model.hip.h:123-130`（`body_off` 相对 `d_sec4`、`dn_off`、`tier`：0 设备 arena / 1 pinned 且 device-mapped 的宿主内存（GPU 直读、PCIe 零拷贝，实测 11.88 GB/s）/ 2 host CPU）。
+- 启动期定座：`load_experts_tiered()`（`hy4_gpu_model.hip.h:823`，注释 821-822）把每个专家的 `body_off` 改写成其最终地址相对 `d_sec4` 的绕回距离，kernel 继续用 `sec4 + body_off` 寻址、无需修改 ⇒ **“命中/未命中”只是地址不同**，tier-1 不需要 H2D、事件或槽表更新。
+- vcache（`hy4_graph.hip.h:692-1008`）：槽地址启动期固定、预热最热 tier-2、`41*512` 张 `ExpertDev` 一次性拷上设备（:777）；运行期只翻 16 B 表项（`vcache_poll_commit` :781-797），miss 在独立流异步 H2D（:994-1006）或 D2D 提升（1.4 µs，:975-987）⇒ **捕获过的图永远有效**。
+- 开图粒度（`hy4_graph.hip.h:1184` 注释）：hybrid = **84 launch = 41 层 × 2**。`cg_emit_layer_pre_hyb`（:2954-2993，attention+router+down+`k_hyb_pack` D2H）、`cg_emit_layer_gpuexp_hyb`（:2994-3008，一个 kernel 吃整层 512 专家的表），捕获点 :3209-3210，**图内绝无 host 同步**。
+- replay 顺序（:3334-3384）：`g_pre[il]` → record `ev_hyb` → `g_gpuexp[il]` → host wait `ev_hyb` → `run_hybrid_miss_layer()`。
+- 掩盖顺序（`run_hybrid_miss_layer` :2200-2477）：先 `cpu.submit()`（:2316-2338）→ pinned arena 合并段 `st2` DMA + 512 项表上设备（:2361-2422）→ 主 stream 只 `hipStreamWaitEvent(ev_pf_copy)` 后 accum GEMM（:2427-2429）→ `cpu.wait()` 后 H2D 回 `d_zcpu`（:2446-2468）→ CPU 等待窗口预取下一层（:2464-2466）→ 小缺口 `nc<=8` 直接 100% PCIe（:2291-2292）。**单层缺口代价 = max(CPU, DMA)，不是两者之和。**
+- 账：无 MTP 口径记在 `src/runtime/engine/host_arena_budget.h:55-59`：39.97 GiB pageable + 14.70 GiB VRAM cache ⇒ 命中 92.7–95.0%、**86.2–95.5 t/s**；每 token host 侧只剩 84 次 launch + 41 次事件等待 + 41 次 miss 决策，host 不在关键路径。
+
+### 5.2 ninfer 的三处走偏
+1. **槽位不是固定地址**：window 语义——池只有约 48 个 bank 的座位却要服务 144 个 bank，于是每层每步重落座。本文件 §1/§2.5 实测：每 token `cudaMemcpyAsync` 290 次/28 ms（其中 123 次是 2,048 B 放置表）、`moe_expand_expert_placements` 123 次、`cudaEventSynchronize` 29 次/24 ms（等待）、`cudaLaunchKernel` 1,129 次/12 ms；607 次位置变化全部在池侧（absent→pool 305、pool→pool 203、pool→absent 99）。
+2. **把开图等同于整步 capture**：`model_instance.cpp:2689-2723` 的 `every_layer` 判据、`layer_capture.h:7-19` 的“only when every expert resides”、`ffn.cpp:3508-3523` 把 split 路径排除 ⇒ 自己关门。而 `LayerGraphs` 已在（`ffn.cpp:1046-1133`，图键 = buffer 地址集，resize 一次全丢），只是没有按“层内两半”切。split 路径里的 `cudaStreamSynchronize`（`fetch_ids_only` `ffn.cpp:438-452`、流水 consume `ffn.cpp:463-523`）确实非法，但它天然落在两层图之间。
+3. **host 腿没发布**：kernel 第二腿早已就绪（`src/ops/moe/kernels/cuda/groupwise_int/expert.cuh:88-104` 按 `host_flags` 解引用 `host.codes + host_offsets`；契约 `src/core/weight_bank.h:143-156`），但 `publish_split_run` 的 `tier_usable` 取自 `host_->arena_device_base()`，默认 `pinned-prefix + device_alias=none-by-design` ⇒ 空指针 ⇒ 只发布池座位 ⇒ GPU 看不见 host 专家，未命中只能“0.4 MB H2D 到池槽 + 每专家事件等待”。这是“掩盖不住”的机制根源：地理上 Strata 未命中 = 读地址（11.88 GB/s，无事件），ninfer 未命中 = 拷贝+同步。按本文件几何：池覆盖 1/3 ⇒ 去重专家 ~328 个 ≈133 MB ⇒ H2D 22.9 GB/s ⇒ **5.8 ms 硬地板**，内核 9.87 ms ⇒ 串行 16 ms（62 t/s），只有完全重叠才进 10 ms。
+
+### 5.3 修正后的工作顺序与验收
+- **P4.1b 静态落座（第一优先）**：每 bank 固定 171 座位，替代每层重落座；放置表启动期发一次。验收：位置变化 607→≤3、2 KiB 发布 123→≤3、`host_submit` 44–56 → ≤30 ms（96-id 逐位、gate3 GATE OK 不变）。注：`45356c0b9` 的 expand batch 只省发射、不省“表每步都变”，保留但不当作杠杆。
+- **P4.2 发布 host 腿（重定义）**：`host_flags/host_offsets/host.codes/high/scales` 一次写满 + alias 在 decode 生命周期保持发布；未命中从“拷贝+事件”变成“读地址”。原“整步 capture 不可行”的判据保留，只约束整步图。
+- **P4.3' 层内两半 capture**：`attention+router+down+D2H` 一张图；`moe_experts(设备侧 ids, 表)` 一张图；host miss 处理放两图之间（hy4 的 84-launch 形状）。前置：`LayerGraphs` 图键从“buffer 地址集”改为“槽表指针集”，否则 resize 重捕获。
+- **P4.4' 重叠顺序**：照抄 hy4——`cpu.submit` 先发 → `st2` DMA → 主 stream wait `ev_pf_copy` → accum GEMM；CPU 等待窗口预取下一层；D2D 提升 miss。
+- 整步 capture 只在全驻留 + 零 host fetch 时保留（P4.4/P4.5 的回落），不作为目标形态。
+- 预期：P4.1b + P4.2 完成把 host 44–56 ms 压到 ≤30 ms；P4.3' + P4.4' 完成后墙 = GPU 9.87 ms + 未重叠 miss；按几何（133 MB→45–55 MB，2.0–2.4 ms）≈ **12.3 ms ≈80 tok/s**；要 100 还需把 host 读字节压到 ≤50 MB（P6.1 rank-major + 池命中率）并让 host 读与 GEMM 完全重叠——这已是优化，不是结构不通。
+
+### 5.4 与旧结论的关系
+§1/§2.5 的 host 明细、§2点七 的“churn 在池、不在 host tier”定位仍成立；§四“不能整步 capture”结论**保留但仅约束整步图**；P4.3/P4.4/P4.5 旧名目由 P4.3'/P4.4' 与回落取代。
