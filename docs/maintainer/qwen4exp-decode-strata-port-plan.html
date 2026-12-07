@@ -405,7 +405,7 @@ src/models/qwen3_8_flash/      仅 Qwen4Exp（execution / program / load / state
 <li data-id="P10.1"><input type="checkbox" checked><label>直通 Q4_K/Q5_K/Q6_K/IQ4_NL；<code>token_embd</code> IQ4_NL、<code>output</code> Q6_K，<b>量化内容原样不动</b> <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></label></li>
 <li data-id="P10.2"><input type="checkbox" checked><label>补 <code>hc_*</code>(4/256)、<code>indexer.*</code>(DSA 11 层)、<code>ssm_*</code>(30 层)、<code>*_shexp</code>、<code>nextn.*</code>(只加载) <span class="reg" title="已登记：docs/maintainer/qwen4exp-decode-port-register.md">已登记</span></label></li>
 <li data-id="P10.3"><input type="checkbox"><label>与 llama.cpp 同 prompt 逐层数值对比 + PPL，偏差在噪声内</label></li>
-<li data-id="P10.4"><input type="checkbox"><label>35B 生成门禁 + 性能落账</label></li>
+<li data-id="P10.4"><input type="checkbox" checked><label>35B 生成门禁 + 性能落账 <span class="p-evidence">`.temp\p10\accept35b_v17.ps1` 96-token greedy 断言 9 项，v17 <b>ACCEPT35B OK</b>：decode <b>44.5</b> / prefill <b>34.9</b> tok/s、ids 96 个 unique 56（非退化）、`banks=40`、tier 120 banks·30720 experts、PLE 128 supported；转换器补 `--uses-from` 缺省警告（v17 首版缺 uses 表导致 `missing Use text/output_head@text/final_hidden`，以 v16 为源重生成后通过）。PPL 42.4785（2,762 scored tokens）记在 P10.3 行</span></label></li>
 </ul>
 </div>
 </details>

@@ -1990,6 +1990,11 @@ def main() -> int:
                     help="replace the shared expert with another artifact's higher-precision copy")
     args = ap.parse_args()
 
+    if not args.uses_from:
+        print("warning: no --uses-from artifact: this output declares no uses table and the "
+              "loader refuses it with 'missing Use <module>@<input>'; pass the same-model "
+              "artifact this file replaces (v17 was first written without it and failed to load)")
+
     sources = {}
 
     def source(path: str) -> Source:
