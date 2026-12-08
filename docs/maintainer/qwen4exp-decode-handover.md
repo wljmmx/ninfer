@@ -108,7 +108,7 @@ audit 0、无残留进程、无卡死。提交 `6685e21ba`。**P4.2b 已实现�
 0. ~~提交 P4.2e~~（完成：`6685e21ba`，gate_tests 5/5）。
 1. ~~恢复后第一轮验证~~（完成，2026-12-08 19:00–19:05：默认/static 守卫行放行 + 96-id 同 sha + gate3 GATE OK + PPL + gate_tests + audit，无卡死）。
 2. **P4.2b**：pivot 移出计时窗、prefill 上传源（static 臂 SSD 9.5 GB vs 默认 0.01 GB）；验收 static prefill ≥34–36、decode 不退化、96-id 逐位。
-3. **P4.2d**：profile 采集协议（多提示 × ≥目标长度，归一合并）；验收 france/compiler 512 稳态 ≥75 tok/s 且不退化。
+3. **P4.2d**：profile 采集协议（多提示 × ≥目标长度，归一合并）；工具 `tools/qwen4exp/expert_profile.py` + 协议 §5.14 已就绪（84.34% 复现、merge in-sample 99.13%），**GPU 采集与端到端待做**；验收 france/compiler 512 稳态 ≥75 tok/s 且不退化。
 4. **P4.3''**：PLE flag 化 + T=1 window 图（详见 §6.3）；**P4.4''**：异步发射 + PLE window 读并行。
 5. 100 tok/s 收尾：P6.1 rank-major（host 读字节 ≤50 MB）、profile 命中率、prefill 3,000–3,700、35B 覆盖、P10.3 逐层对比、P11 三模型回归。
 

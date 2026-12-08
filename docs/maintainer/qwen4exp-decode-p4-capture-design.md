@@ -402,6 +402,43 @@ P4.2（发布 host 腿）已由 P4.2a 以永久划分形态覆盖：decode 期�
 
 **(c) 验证状态（2026-12-08 20:00，重启后）。** guard 臂正常退出（互斥防护生效，24-token static prefill 28.4 / decode 45.7、sha16 `A424D7AA…` 逐位）；`gate3 -Model all` **GATE OK**（22.4 / 224.5 / 49.6 exact）。**PPL 未完成**：`gate3 -Ppl` 在重跑 qwen4exp 模型臂阶段再次 wedge（僵尸 PID 13612 占 21 GiB、12 分钟无日志、`taskkill` 报成功但对象残留，与历史 07:04/12:39/16:xx 同族）⇒ 需下一次干净 boot 首跑。默认路径为 env-gated no-op，三个模型 exact ids 已证数值不变，PPL 复核作为门禁补录。`audit_model_boundaries.ps1` 0 violation；`gate_tests.ps1` 因僵尸 ninfer 进程被 Assert-Idle 拒绝启动，随 PPL 一并复核。协议：每 boot ≤2 个引擎进程；先 `nvidia-smi` 确认干净；PPL 独立 boot 首跑。
 
+### 5.14 P4.2d profile 覆盖协议与合并工具（2026-12-08 晚，工具就绪、GPU 采集待做）
+
+**问题（§5.10/§5.12 已量化）**：永久座位计划的池集合来自一份离线路由 profile；`profile3.bin`（France 提示 96 token）对**同提示 256-token 生成**的路由质量在 K=171 上只覆盖 **84.34%**（min 68.30%），未覆盖部分走 host 腿读地址，gate_up 从 1.8 拉到 28 ms/token。**单提示单长度的 profile 不是座位计划的充分输入**。
+
+**(a) 采集。** 每份 dump = `NINFER_EXPERT_PROFILE_DUMP=<path>` 进程退出时写出的 144×512 float32 路由频次矩阵（`expert_stream.cpp::dump_profiles`）。要求：
+
+- **提示族 ≥2**（对话/代码/数学等）、**生成 ≥512 token**（≥验收目标长度；profile 记录的是生成期路由，96 token 的旧 dump 只描述开头）；
+- 采集 run 与目标 static 臂同一组 decode env（`NINFER_UPLOAD_TURNS=8 NINFER_UPLOAD_STAGE=1 NINFER_EXPERT_LAYER_WINDOW=1 NINFER_MOE_ROW_BLOCK=64 NINFER_BUDGET_EXPERT_MB=15000`），并必须开 `NINFER_SPLIT_HOT_SCORE=1`——否则 `hot_score_` 不累计，dump 出全零行（`expert_stream.cpp:4558` 记录的旧坑）；
+- 命令模板（新 v6 产物）：
+
+```
+set NINFER_UPLOAD_TURNS=8 & set NINFER_UPLOAD_STAGE=1 & set NINFER_EXPERT_LAYER_WINDOW=1
+set NINFER_MOE_ROW_BLOCK=64 & set NINFER_BUDGET_EXPERT_MB=15000 & set NINFER_SPLIT_HOT_SCORE=1
+set NINFER_EXPERT_PROFILE_DUMP=.temp\p42d\prof_<tag>.bin
+build-win\apps\ninfer.exe R:\model\qwen3_8_flash_next_iq3xxs\qwen3_8_flash_next_iq3xxs_v6.ninfer ^
+  --prompt "<prompt>" --max-new 512 --greedy --kv-dtype fp8 --max-context 2048 --print-token-ids
+```
+
+**(b) 合并。** `python tools/qwen4exp/expert_profile.py merge -o .temp\p42d\merged.bin .temp\p42d\prof_a.bin .temp\p42d\prof_b.bin ...`：逐元素求和仍是路由频次矩阵，引擎 `NINFER_EXPERT_PROFILE` 的逐 bank 降序排名可直接消费；要求各 dump 形状一致（同 artifact）。
+
+**(c) 评估（验收口径）。** `expert_profile.py coverage <merged> --routes <held-out dump>... -k 171 --require 0.95`：排名来自合并 profile、质量来自**未参与合并的**路由 dump（每层 K=171 个座位的质量占该层总路由的比例）。工具同时打印 layer-merged 与 per-matrix 两种读法（本 artifact 上两者相同：gate/up/down 三行的路由频次实测一致，引擎本来就是逐 bank 排名）。
+
+**(d) 工具自检（2026-12-08，CPU-only，用已有 dump 复算）。**
+
+| 读数 | 结果 | 说明 |
+|---|---|---|
+| `profile3` vs `profile_long` 路由，K=171 | mean **84.34%** / min 68.30% | 与 §5.10 的 84.34% 逐位复现，工具的掩码/口径正确 |
+| merge(`profile3`+`profile_long`+`profile_compiler`) vs 后两者路由，K=171 | mean **99.13%** / min 86.91% | **in-sample 上界**，不能当验收证据；验收必须用未参与合并的 dump |
+
+**(e) P4.2d 验收（待 GPU）。**
+
+1. 合并 profile 对 **≥2 份未参与采集的提示**的 512-token 路由 dump：K=171 coverage **mean ≥95% 且 min ≥85%**（预检门槛；低于门槛先补采集，不跑端到端）；
+2. 端到端：France 与 compiler 两提示 **512-token 稳态 ≥75 tok/s**（尾窗口径）且不劣于 `profile_long`；96-token 门禁口径不退化；
+3. 数值：96-id sha `631CC9FD…EDE`、512-id sha `4BAF6CB2…CCA0` 逐位；
+4. `gate3 -Model all -Ppl` GATE OK。
+
+**工具**：`tools/qwen4exp/expert_profile.py`（`info` / `merge` / `coverage`，纯 CPU，不触 GPU）。
 ## 6 路线再修正（2026-12-08，对照 Strata 主引擎 verify-window graph；§5.1–§5.3 的 hy4 引用作废）
 
 ### 6.0 模型更正
