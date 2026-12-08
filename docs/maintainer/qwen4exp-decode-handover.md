@@ -12,12 +12,11 @@ qwen4exp 单流 decode 当前最好实测：**static 臂匹配 profile 时 13.2 
 dense27b 46.6–49.6 / PPL 58.1452、dump `e54f9cb14ec24e33`）。距离 100 tok/s 还差 ~3.2 ms/token。
 路线已按用户 m11486 更正：Strata 参考从 hy4（**混元4，引错**）改为**主引擎 verify-window graph**；
 新 v6 artifact 已重转并逐位验证通过（见 §1）。
-**当前阻塞不是算法，是整机卡死**：P4.2b 的 static 臂两次在启动阶段把整机挂死——主机专家层申请 29 GiB
-pinned（static 形态还是 registered-mapped）时空闲物理内存已被压到 ~11 GiB，commit/驱动内存管理死锁，
-CPU 0、日志停在 `[experts] host tier` 之后，只能硬关机。**修复已实现**：启动内存准入守卫
-（`host_arena_budget.h` 纯函数 + `model_instance.cpp` 准入 + 单测，见 `qwen4exp-decode-host-budget.md` §14），
-背不动时明确拒绝或退 pageable，不再 attempt pin；引擎已重编译、单测 `ok`。**尚未提交、尚未 GPU 实测**
-（现场仍有两个无法回收的 `ninfer.exe` 僵尸：PID 8168/42524，桌面「无法关机」）。恢复后可执行的步骤见 §5。
+**P4.2e 启动内存守卫已完成并 GPU 实测通过**（2026-12-08 重启恢复后）：默认臂守卫行
+`free phys=45504 MiB | commit=48205 MiB | allowance=33216 MiB | ask=31146 MiB` → 放行，96-id sha `631CC9FD…EDE` 逐位；
+static 臂 `46333 / 48932 / 34045 / 29073` → 放行（`static seats: 49024 … refused=0`），96-id 同 sha 逐位；
+`gate3 -Model all -Ppl` → **GATE OK**（20.9 / 217.1 / 49.4 exact，PPL 58.1452 dump `e54f9cb1…`）；`gate_tests` 5/5、
+audit 0、无残留进程、无卡死。提交 `6685e21ba`。**当前无阻塞**，按 §5/HTML 继续 P4.2b → P4.2d → P4.3''/P4.4''。
 
 ## 1 仓库 / 环境 / 产物
 
@@ -106,11 +105,8 @@ CPU 0、日志停在 `[experts] host tier` 之后，只能硬关机。**修复�
   **未提交、未 GPU 实测**（现场两个僵尸 PID 8168/42524 无法回收，桌面无法关机）。
 
 未完成（按优先级）：
-0. **提交 P4.2e**（代码 + 单测 + 本文档 + host-budget §14 + 登记册），`gate_tests` 全绿。
-1. **恢复后的第一轮验证（必须）**：确认无残留 `ninfer.exe` 且 `nvidia-smi` 干净；默认臂 96 token
-   （日志必须出现 `[ctl] host memory guard` 行且 allowance ≥ 29.97 GiB）；再 static 臂 96 token
-   （`admit_pin` 必须放行；若拒绝，先把页缓存/残留进程清理干净再试）；然后 `gate3.ps1 -Model all -Ppl`
-   （PPL 阈值 1200 s）、96-id 逐位、`gate_tests`、audit 0。
+0. ~~提交 P4.2e~~（完成：`6685e21ba`，gate_tests 5/5）。
+1. ~~恢复后第一轮验证~~（完成，2026-12-08 19:00–19:05：默认/static 守卫行放行 + 96-id 同 sha + gate3 GATE OK + PPL + gate_tests + audit，无卡死）。
 2. **P4.2b**：pivot 移出计时窗、prefill 上传源（static 臂 SSD 9.5 GB vs 默认 0.01 GB）；验收 static prefill ≥34–36、decode 不退化、96-id 逐位。
 3. **P4.2d**：profile 采集协议（多提示 × ≥目标长度，归一合并）；验收 france/compiler 512 稳态 ≥75 tok/s 且不退化。
 4. **P4.3''**：PLE flag 化 + T=1 window 图（详见 §6.3）；**P4.4''**：异步发射 + PLE window 读并行。
@@ -177,7 +173,7 @@ CPU 0、日志停在 `[experts] host tier` 之后，只能硬关机。**修复�
 - [x] 计划 HTML 同步（P4.3/P4.4 改为 P4.3''/P4.4''，新增 P12 phase）
 - [x] P4.2e 启动内存守卫：代码 + 单测（`ok`）+ 引擎重编译（17:35）+ host-budget §14
 - [x] 提交（守卫 + 文档）：`6685e21ba`
-- [ ] 恢复后第一轮 GPU 验证（默认/static 96 token + 守卫日志 + gate3 PPL + 96-id + gate_tests + audit）
+- [x] 恢复后第一轮 GPU 验证（2026-12-08 19:00：守卫放行 + 96-id 同 sha + gate3 GATE OK + PPL + gate_tests 5/5 + audit 0，无卡死）
 
 ## 9 关键决策记录（为什么是现在这条路线）
 
