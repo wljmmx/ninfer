@@ -578,3 +578,15 @@ hy4 84-launch 双图方案（§5.1–§5.3）作废；qwen4 的 Strata 参考是
 | gate3 `-Model all -Ppl` | — | **GATE OK**（qwen4exp 20.9 / moe35b 207.0 / dense27b 46.8 / PPL 58.1452 `e54f9cb1`） |
 
 `[pivot]` 实测：启动期一次划分 2.46 s（install 3.8 + materialise 2398 + publish 58.8 ms，uploads 24,704 行/14,829.5 MB）；prompt 完成后的重划分 0.44 s（uploads 10,056 行/6,694.8 MB）仍存在，因为 prefill 的 `ensure_split` 会 `pivot_reset()` 一次。剩余项：① 二次请求的 re-pivot（每次 prompt 0.44 s）未验，若 prefill 期间不需要窗口池则可跳过 reset；② 启动期划分 2.4 s 计入启动时间，与 Strata 的加载期层级安装同量级。
+## 6点九、P4.4''(a) kernel 时间削减：开工子计划（2026-12-08 晚）
+
+§6.7 的 census 把 decode 稳态 17.0–17.8 ms 切成 `GPU busy ≈ 14 ms + host 残余 ≈ 3 ms`，而窗口图臂的 inter-kernel idle 只有 1.20 ms ⇒ 先做 GPU kernel 削减，(b) 异步发射只吃残余。子计划按「收益 × 风险」排序，每项独立 A/B、独立门禁、独立登记：
+
+| 序 | 目标 | census 基线（eager / wg ms/token） | 手段（先 A/B 既有旋钮，再改 kernel） | 预期 | 验收 |
+|---|---|---|---|---|---|
+| a1 | `ggml_linear_group_kernel`（mixer q/k/v/z 四投影合发） | 3.86 / 3.86 | 先 A/B `NINFER_LINEAR_GROUP=0`（已测：wg 臂 decode 44.1 vs 45.8，**合发更快，保留**）；再改 warp 内 K 切分：一行由 2–4 warps 分块、共享内存归约，lane 的 2–3 次 `dot32` 变为 1 次；同 block 共享 `x` | 1.3–1.8× | `tests/ops/test_ggml_block_decode.cu` + 线性 oracle；96/512 ids 逐位；tail6 下降 |
+| a2 | MoE `up_mma_mix` + down 组（10 experts/layer） | 2.06 + 1.77 / 3.83 | 先 A/B `NINFER_MOE_GATE_UP_MMA`、`NINFER_GATEUP_WS`、`NINFER_MOE_DOWN_MMA`、`NINFER_EXPERT_ITEM/TILE`；再做 row-block 内 split-K/occupancy（当前 lane/row 串行 80 组） | 1.3–1.6× | 同上 + `bench/ops` 对应 bench |
+| a3 | lm_head `q5_rowsplit_gemm_simt`（248320×2560） | 1.17 / 1.17 | 16 B 向量化取数 + 4 路 ILP；q5 解包用 `dp4a` 等价形式（保持逐位：先证明 host 参考 oracle 不变） | 1.2–1.4× | `linear_topk` 测试 + ids |
+| a4 | `ggml_swiglu_pair_tail` / `bf16_a16_gemv` / `hc_mix` / `select_routes` | 0.97+0.95+0.97+0.47 | 合发/常量表/扩 occupancy（按 a1/a2 成果评估） | 1.1–1.3× | 同上 |
+
+规则：每次只改一项；改动前后在同一 96/512 运行（static+profile_long，`NINFER_WINDOW_GRAPH=1`）上取 tail6 与 ids sha；内核级改动必须先过 `tests/ops` 对应 oracle 与 `bench/ops` 基线；`gate3 -Model all -Ppl` 作为合入门禁（每项或每两项一次）；任何回归（>2%）回滚。目标：14.0 ms busy → 9.5–10.5 ms，加上 host 残余 ≈3 ms 的重叠，单 token ≈ 10–11 ms（≈90–100 tok/s）。
