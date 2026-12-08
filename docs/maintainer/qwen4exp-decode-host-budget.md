@@ -546,3 +546,28 @@ pageable 回退的 commit 是逐槽的，失败会以 `host expert arena: commit
   桌面处于"无法关机"状态；按用户要求先完成逻辑修复，不在该状态下继续 GPU 实验。
   恢复后第一件事：默认臂 + static 臂各 96 token（必须看到 `[ctl] host memory guard` 行数字），
   再 `gate3.ps1 -Ppl`，PPL 阈值 1200 s。
+
+## 十五、启动期 I/O 死锁加固（V13-AU，2026-12-08 深夜）
+
+**现象**：本机第三次整机卡死。22:15:53 启动的 512-token static 臂（与 22:0x 成功的 96 臂同二进制、同 env）在
+`[host] arena mapped bytes=30486102016 … device_accessible=1 (preallocated)` 后停止输出；13 线程停在
+Wait/UserRequest 与 EventPairLow，CPU 7.6 s 后不动，ws 34.6 GB；`taskkill /F` 返回 SUCCESS 但进程对象与 CUDA
+上下文残留（`nvidia-smi` 仍列 pid 36936、20,957/24,564 MiB），桌面只能硬关机。此前 12:39 PPL 臂、16:36 与 17:0x
+两次同形态。
+
+**根因（代码级）**：`src/artifact/file_io.cpp` 的 overlapped 读全部用 `GetOverlappedResult(…, TRUE)` 无限等待；
+`fill_entries_deep` 的早退路径把在飞读留在 `DirectReadState` 里，其析构同样无限 join。卷一旦短暂不完成 I/O，
+线程永久阻塞在驱动里 ⇒ 进程杀不掉、显存上下文不释放 ⇒ 整机只能硬关机。`[preheat]` 每次启动读 28 GB，是这条
+路径的最大用户。
+
+**修复**：① `complete_lane_read`/`complete_direct_read`/`complete_random_read` 改为有界 join：先
+`GetOverlappedResult(FALSE)`，未完成则 `WaitForSingleObject(event, timeout)`（`NINFER_IO_JOIN_TIMEOUT_MS`，
+默认 60 s，钳制 1 s–1 h）；超时 `CancelIoEx` 后抛 `ArtifactTimeoutError`。② `DirectReadState` 析构同样有界：
+cancel 后 5 s 仍不退出则**故意泄漏**该状态（内核可能还在写目标缓冲），绝不阻塞析构线程。③ `fill_entries_deep`
+遇 `ArtifactTimeoutError` 先 `cancel_lane_read` 清空在飞读再重抛（不再走 `return 0` 回退）。④ `model_instance.cpp`
+preheat 对 I/O 超时打印 `[preheat] fatal:` 并重抛（不再逐 bank 重试同一块坏死设备），并新增
+`[preheat] begin: N banks` 与每 bank `[preheat] bank i/N: rows` 进度行——下次若再停，日志最后一行即停点。
+
+**验证（截至提交）**：`ninfer` 全量重编译 EXIT=0、`audit_model_boundaries` 0 violation。**GPU 实测待重启**：
+重启后先 `NINFER_HOST_FILL_THREADS=1 NINFER_IO_JOIN_TIMEOUT_MS=15000` 跑 96 smoke → 512 →
+`gate3 -Model all -Ppl`，96/512 ids 逐位与门禁全绿后把 P4.2f 登记为完成。

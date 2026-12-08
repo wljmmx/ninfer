@@ -2,9 +2,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <mutex>
 #include <span>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace ninfer::artifact {
@@ -27,6 +30,20 @@ enum class ReadMode : std::uint8_t { Buffered, Direct };
 [[nodiscard]] ReadMode expert_read_mode(const std::filesystem::path& path,
                                         std::uint64_t artifact_bytes = 0);
 
+// V13-AU: the bounded join. Every overlapped read is joined with a timeout
+// (NINFER_IO_JOIN_TIMEOUT_MS, default 60 s, clamped to [1 s, 1 h]); a volume that stops completing
+// I/O is cancelled and reported as ArtifactTimeoutError instead of blocking the calling thread
+// forever. This host has twice produced a volume that stalled mid-read and then wedged the desktop
+// once the engine blocked in GetOverlappedResult; a stalled disk must be a clean engine error the
+// caller fails fast on, never an unkillable process.
+class ArtifactTimeoutError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+[[nodiscard]] bool is_io_timeout(const std::exception& error) noexcept;
+[[nodiscard]] unsigned io_join_timeout_ms();
+
 // State for one in-flight aligned direct read. Windows keeps a OVERLAPPED op
 // with its own manual-reset event so several reads can be issued concurrently
 // on the same FILE_FLAG_OVERLAPPED handle (NVMe queue depth); POSIX has no
@@ -47,6 +64,7 @@ private:
     void* op_       = nullptr;  // OVERLAPPED, heap-stable across the call
     void* file_     = nullptr;  // HANDLE captured at begin for abandoned joins
     bool issued_    = false;
+    bool abandoned_ = false;    // V13-AU: not even a cancel retired it; the destructor leaks instead
     bool inline_completed_ = false;
     std::uint32_t inline_bytes_ = 0;
 #else
@@ -108,6 +126,10 @@ public:
     // Joins one lane read on the handle that issued it (not on direct_file_, which one lane may not
     // own). Returns the bytes produced.
     [[nodiscard]] std::size_t complete_lane_read(DirectReadState& state) const;
+    // V13-AU: cancels one in-flight read. Best effort: an operation the driver cannot retire within
+    // five seconds is abandoned (its state is leaked on purpose, see the destructor) so a stalled
+    // disk can never block a thread that is unwinding an error.
+    void cancel_lane_read(DirectReadState& state) const;
 
     // port (sm_89): read-only view of the whole object, created on first use. A bank that lives in
     // one object can then be addressed where it already is instead of being copied into an arena

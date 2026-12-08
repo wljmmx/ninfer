@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -29,6 +30,23 @@ namespace {
                         std::to_string(static_cast<int>(::GetLastError())));
 }
 
+[[nodiscard]] unsigned read_join_timeout_ms() {
+    static const unsigned configured = [] {
+        const char* text = std::getenv("NINFER_IO_JOIN_TIMEOUT_MS");
+        if (text == nullptr) { return 60000U; }
+        const unsigned long parsed = std::strtoul(text, nullptr, 10);
+        if (parsed < 1000UL) { return 1000U; }
+        return parsed > 3600000UL ? 3600000U : static_cast<unsigned>(parsed);
+    }();
+    return configured;
+}
+
+[[noreturn]] void fail_timeout(const std::filesystem::path& path, const char* operation) {
+    throw ArtifactTimeoutError(path.string() + ": " + operation + " did not complete within " +
+                               std::to_string(read_join_timeout_ms()) +
+                               " ms; cancelled instead of blocking the load");
+}
+
 void overlapped_offset(OVERLAPPED& operation, std::uint64_t offset) {
     operation.Offset     = static_cast<DWORD>(offset & 0xffffffffULL);
     operation.OffsetHigh = static_cast<DWORD>(offset >> 32U);
@@ -50,6 +68,19 @@ off_t file_offset(std::uint64_t offset) {
 #endif
 
 } // namespace
+
+bool is_io_timeout(const std::exception& error) noexcept {
+    return dynamic_cast<const ArtifactTimeoutError*>(&error) != nullptr;
+}
+
+unsigned io_join_timeout_ms() {
+#ifdef _WIN32
+    return read_join_timeout_ms();
+#else
+    // The POSIX fallback completes inside the join; there is no overlapped queue to time out.
+    return 0U;
+#endif
+}
 
 bool volume_incurs_seek_penalty(const std::filesystem::path& path) {
 #ifdef _WIN32
@@ -296,12 +327,28 @@ DirectReadState::DirectReadState() {
 }
 
 DirectReadState::~DirectReadState() {
+    if (abandoned_) {
+        // V13-AU: a cancelled read the driver never retired. The kernel may still write the
+        // destination buffer, so the state is leaked on purpose instead of freed.
+        return;
+    }
     if (issued_ && file_ != nullptr) {
         // Never abandon an in-flight read: join it (the destination buffer is
-        // guaranteed to outlive the state) so the kernel stops touching it.
+        // guaranteed to outlive the state) so the kernel stops touching it. V13-AU: the join is
+        // bounded - a stalled volume cancels and the state is leaked rather than blocking a thread
+        // inside a destructor (which would wedge the whole process again).
+        HANDLE handle  = static_cast<HANDLE>(file_);
+        OVERLAPPED* op = static_cast<OVERLAPPED*>(op_);
+        (void)::CancelIoEx(handle, op);
+        if (::WaitForSingleObject(static_cast<HANDLE>(op_event_), 5000) != WAIT_OBJECT_0) {
+            std::fprintf(stderr,
+                         "[io] an in-flight read did not retire after cancel; leaking its state so "
+                         "the kernel never writes a freed buffer\n");
+            std::fflush(stderr);
+            return;
+        }
         DWORD received = 0;
-        (void)::GetOverlappedResult(static_cast<HANDLE>(file_), static_cast<OVERLAPPED*>(op_),
-                                   &received, TRUE);
+        (void)::GetOverlappedResult(handle, op, &received, FALSE);
         issued_ = false;
     }
     if (op_ != nullptr) { ::HeapFree(::GetProcessHeap(), 0, op_); }
@@ -378,7 +425,18 @@ std::size_t InputFile::complete_direct_read(DirectReadState& state) const {
     if (!state.issued_) { throw ArtifactError(path_.string() + ": no direct read in flight"); }
     OVERLAPPED* op      = static_cast<OVERLAPPED*>(state.op_);
     DWORD received      = 0;
-    const BOOL joined   = ::GetOverlappedResult(static_cast<HANDLE>(direct_file_), op, &received, TRUE);
+    HANDLE handle        = static_cast<HANDLE>(direct_file_);
+    BOOL joined          = ::GetOverlappedResult(handle, op, &received, FALSE);
+    if (!joined && ::GetLastError() == ERROR_IO_INCOMPLETE) {
+        if (::WaitForSingleObject(static_cast<HANDLE>(state.op_event_), read_join_timeout_ms()) !=
+            WAIT_OBJECT_0) {
+            (void)::CancelIoEx(handle, op);
+            state.issued_ = false;
+            state.abandoned_ = true;
+            fail_timeout(path_, "direct read");
+        }
+        joined = ::GetOverlappedResult(handle, op, &received, FALSE);
+    }
     state.issued_       = false;
     if (!joined) {
         const auto error = ::GetLastError();
@@ -484,7 +542,18 @@ std::size_t InputFile::complete_random_read(DirectReadState& state) const {
     if (!state.issued_) { throw ArtifactError(path_.string() + ": no random read in flight"); }
     OVERLAPPED* op      = static_cast<OVERLAPPED*>(state.op_);
     DWORD received      = 0;
-    const BOOL joined   = ::GetOverlappedResult(static_cast<HANDLE>(random_file_), op, &received, TRUE);
+    HANDLE handle        = static_cast<HANDLE>(random_file_);
+    BOOL joined          = ::GetOverlappedResult(handle, op, &received, FALSE);
+    if (!joined && ::GetLastError() == ERROR_IO_INCOMPLETE) {
+        if (::WaitForSingleObject(static_cast<HANDLE>(state.op_event_), read_join_timeout_ms()) !=
+            WAIT_OBJECT_0) {
+            (void)::CancelIoEx(handle, op);
+            state.issued_ = false;
+            state.abandoned_ = true;
+            fail_timeout(path_, "random read");
+        }
+        joined = ::GetOverlappedResult(handle, op, &received, FALSE);
+    }
     state.issued_       = false;
     if (!joined) {
         const auto error = ::GetLastError();
@@ -591,7 +660,20 @@ std::size_t InputFile::complete_lane_read(DirectReadState& state) const {
     if (!state.issued_) { throw ArtifactError(path_.string() + ": no lane read in flight"); }
     OVERLAPPED* op    = static_cast<OVERLAPPED*>(state.op_);
     DWORD received    = 0;
-    const BOOL joined = ::GetOverlappedResult(static_cast<HANDLE>(state.file_), op, &received, TRUE);
+    HANDLE handle      = static_cast<HANDLE>(state.file_);
+    BOOL joined        = ::GetOverlappedResult(handle, op, &received, FALSE);
+    if (!joined && ::GetLastError() == ERROR_IO_INCOMPLETE) {
+        // V13-AU: bounded. A volume that stops completing reads must fail the load with a clear
+        // error, not block this thread forever (that is what wedged this desktop twice).
+        if (::WaitForSingleObject(static_cast<HANDLE>(state.op_event_), read_join_timeout_ms()) !=
+            WAIT_OBJECT_0) {
+            (void)::CancelIoEx(handle, op);
+            state.issued_ = false;
+            state.abandoned_ = true;
+            fail_timeout(path_, "lane read");
+        }
+        joined = ::GetOverlappedResult(handle, op, &received, FALSE);
+    }
     state.issued_     = false;
     if (!joined) {
         const auto error = ::GetLastError();
@@ -600,6 +682,25 @@ std::size_t InputFile::complete_lane_read(DirectReadState& state) const {
         fail(path_, "complete lane read");
     }
     return received;
+}
+
+void InputFile::cancel_lane_read(DirectReadState& state) const {
+    if (!state.issued_ || state.file_ == nullptr || state.abandoned_) { return; }
+    HANDLE handle  = static_cast<HANDLE>(state.file_);
+    OVERLAPPED* op = static_cast<OVERLAPPED*>(state.op_);
+    (void)::CancelIoEx(handle, op);
+    if (::WaitForSingleObject(static_cast<HANDLE>(state.op_event_), 5000) == WAIT_OBJECT_0) {
+        DWORD received = 0;
+        (void)::GetOverlappedResult(handle, op, &received, FALSE);
+        state.issued_ = false;
+        return;
+    }
+    // The driver will not retire it: leave the bytes and the state alone. The caller is unwinding an
+    // error and the process is about to stop; leaking is the only safe answer once the kernel may
+    // still write the destination.
+    state.abandoned_ = true;
+    std::fprintf(stderr, "[io] cancel did not retire an in-flight read; abandoning it\n");
+    std::fflush(stderr);
 }
 #else
 void InputFile::begin_lane_read(unsigned lane, std::uint64_t offset,
@@ -616,6 +717,11 @@ void InputFile::begin_lane_read(unsigned lane, std::uint64_t offset,
 std::size_t InputFile::complete_lane_read(DirectReadState& state) const {
     read_exact(state.offset_, {state.destination_, state.requested_});
     return state.requested_;
+}
+
+void InputFile::cancel_lane_read(DirectReadState& state) const {
+    // Nothing is in flight: the POSIX lane read completes inside complete_lane_read.
+    (void)state;
 }
 #endif
 

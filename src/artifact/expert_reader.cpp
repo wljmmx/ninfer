@@ -185,9 +185,25 @@ std::size_t ArtifactExpertReader::fill_entries_deep(const ExpertFileEntry* const
             if (retired == in_flight.size()) { retired = 0; }
             const auto got = file(in_flight[retired].job.file_index)
                                  .complete_lane_read(*in_flight[retired].state);
-            if (got != in_flight[retired].job.bytes) { return 0; }
+            if (got != in_flight[retired].job.bytes) {
+                // Short read: drop the queued work before the caller falls back to its own copy.
+                for (auto& pending : in_flight) {
+                    file(pending.job.file_index).cancel_lane_read(*pending.state);
+                }
+                in_flight.clear();
+                return 0;
+            }
             in_flight.erase(in_flight.begin() + static_cast<std::ptrdiff_t>(retired));
         }
+    } catch (const ArtifactTimeoutError&) {
+        // V13-AU: a volume that stopped completing reads is not a fallback. Cancel what is still in
+        // flight (so no state destructor blocks on it) and let the caller fail the load with the
+        // read that stopped completing instead of retrying the same stall bank after bank.
+        for (auto& pending : in_flight) {
+            file(pending.job.file_index).cancel_lane_read(*pending.state);
+        }
+        in_flight.clear();
+        throw;
     } catch (const std::exception&) {
         // A leg that cannot drive its own reads is a fallback, not a failure: the caller rewrites
         // the entries with its own copy, so partially filled images are harmless.

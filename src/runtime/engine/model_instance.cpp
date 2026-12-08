@@ -1462,6 +1462,10 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
             const auto fill_begin = Clock::now();
             std::uint64_t rows = 0, addressed = 0, filled_bytes = 0;
             std::vector<std::int32_t> complement;
+            // V13-AU: startup fill visibility. A stalled volume used to leave an empty log and a
+            // frozen desktop; the last bank line now names where the load stopped.
+            std::fprintf(stderr, "[preheat] begin: %zu banks\n", descs.size());
+            std::fflush(stderr);
             for (std::size_t b = 0; b < descs.size(); ++b) {
                 const std::uint32_t count = descs[b].entry.count;
                 const std::uint32_t resident = descs[b].resident;
@@ -1480,6 +1484,10 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                         complement.push_back(static_cast<std::int32_t>(e));
                     }
                 }
+                std::fprintf(stderr, "[preheat] bank %zu/%zu: %zu rows%s\n", b + 1, descs.size(),
+                             complement.size(),
+                             seat_plan ? " (profile complement)" : " (id-prefix complement)");
+                std::fflush(stderr);
                 try {
                     // ensure() is the parallel fill (fill_parallel above kParallelFillFloor);
                     // ensure_scored() takes the single-lane locked path and measured 1.16 GB/s on the
@@ -1487,6 +1495,14 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                     residency->ensure(ExpertBankId{static_cast<std::uint32_t>(b)}, complement,
                                       nullptr);
                 } catch (const std::exception& refused) {
+                    if (artifact::is_io_timeout(refused)) {
+                        // V13-AU: a volume that stopped completing reads must stop the load, not be
+                        // retried bank after bank (each retry would block another minute on the same
+                        // stalled device).
+                        std::fprintf(stderr, "[preheat] fatal: %s\n", refused.what());
+                        std::fflush(stderr);
+                        throw;
+                    }
                     std::fprintf(stderr, "[preheat] tier fill bank=%zu refused: %s\n", b,
                                  refused.what());
                     std::fflush(stderr);
