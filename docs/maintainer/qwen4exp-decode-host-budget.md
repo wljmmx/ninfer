@@ -571,3 +571,4 @@ preheat 对 I/O 超时打印 `[preheat] fatal:` 并重抛（不再逐 bank 重�
 **验证（截至提交）**：`ninfer` 全量重编译 EXIT=0、`audit_model_boundaries` 0 violation。**GPU 实测待重启**：
 重启后先 `NINFER_HOST_FILL_THREADS=1 NINFER_IO_JOIN_TIMEOUT_MS=15000` 跑 96 smoke → 512 →
 `gate3 -Model all -Ppl`，96/512 ids 逐位与门禁全绿后把 P4.2f 登记为完成。
+**实测（2026-12-08 23:0x，重启恢复后）**：static+wg 96 smoke 全程 `[preheat] bank i/144` → `144/144`，`[pivot] … total=2579.9 ms`，`[graph] capture measured +29.8 MiB (allowance 12.0 MiB: exceeded by 17.8 MiB)`，`prefill 53.8 / decode 58.8 tok/s`，ids `631CC9FD…EDE` 逐位；512 臂 `prefill 55.2 / decode 61.1`、tail6 15.6 ms、ids `4BAF6CB2…CCA0` 逐位（此前同臂在 preheat 后 0 日志挂死）。`gate3 -Model all -Ppl` → **GATE OK**（22.4 / 216.5 / 42.2 exact，PPL 58.1452 dump `e54f9cb1…`）；`gate_tests` 6/6 PASS；无残留进程。代价：`NINFER_HOST_FILL_THREADS=1` 时 preheat 30.6–32.0 s（0.92–0.96 GB/s）；默认多线程待后续 A/B（修复保证任何 stall 都会以超时错误退出而不是阻塞）。
