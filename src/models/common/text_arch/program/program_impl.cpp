@@ -196,7 +196,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     // history and hash tail are continuous across rounds instead of restarting with each pass.
     ple = std::make_unique<detail::PleProgramState>(
         detail::make_ple_stage(parameters, device, prefill_chunk));
-    if (ple->present() && plan.use_cuda_graph) {
+    if (ple->present() && plan.use_cuda_graph &&
+        std::getenv("NINFER_WINDOW_GRAPH") == nullptr) {
         std::fprintf(stderr,
                      "[ple] CUDA Graph capture stays off: PLE hashes, reads and uploads on the Host "
                      "between launches\n");

@@ -496,3 +496,37 @@ hy4 84-launch 双图方案（§5.1–§5.3）作废；qwen4 的 Strata 参考是
 5. **P4.4'' 后续**：GraphLaunch 移独立线程、host 线程并行做 PLE window 读取与专家预取（对照 `STRATA_VERIFY_ASYNC_LAUNCH` 与 doorbell 服务）——不属于 P4.3'' 验收。
 
 **验收（P4.3''）**：capture 成功（无 `cudaErrorStreamCapture*`）；`[graph] ordinary decode captures whole layers` 出现；`cudaGraphLaunch/token` 48+→1；static 臂稳态 ≤13.2–13.4 ms/token 不退化；96-id `631CC9FD…EDE`、512-id `4BAF6CB2…CCA0` 逐位；`gate3 -Model all -Ppl` GATE OK。
+
+### 6.6 P4.3'' 落地、根因与实测（2026-12-08 21:00–21:40，opt-in `NINFER_WINDOW_GRAPH=1`）
+
+**代码落点**
+
+基线 = 已提交 `1a1614d29`（捕获机器、两处门禁放宽、staged PLE）；本次工作区改动 = 修复集 4 文件 +51/−10：
+
+1. `program_impl.cpp`：仅在 `NINFER_WINDOW_GRAPH` 未设置时打印 `[ple] CUDA Graph capture stays off`——捕获机器沿用已有整步图（`program/graphs.cpp::prepare_graphs` + `ordinary_batch_body`），未新写捕获器。
+2. `graphs.cpp` 捕获 staging：捕获体前 `ple->window_opened(1,false)`（`PlePassWindow` 的 pass 级标记是 Host 代码，重放不会执行）、`set_capture_embedding(true)`、`begin/await_ready`；捕获后 `window_closed()`、`set_capture_embedding(false)`。捕获前先用 family 最大 batch 预热 embedding 缓冲：首窗定尺寸，后续只 copy 进前缀，**捕获指名的地址永不移动**。
+3. `decode.cpp` 运行时 staging：`staged_ple = executable != nullptr && ple != nullptr && ple->present()`；每轮 `window_opened(1,false)` + `set_capture_embedding(true)` + `begin/await_ready` 在图 launch **之前**；launch 之后 `close_window()`（=Strata 的 host 半：hash tail 在图外按本轮 live 列推进）+ `set_capture_embedding(false)`。
+4. `ple_layer.cpp`：`ensure_ready` 的 capture embedding 缓冲改为按需增长但只增不换址（`require` 防止"已被捕获指名后尺寸变化"），`embedding_` 只改视图不改指针。
+5. 门禁：所有新增点用 `present()` 守卫——**首版漏了 `present()`，非 PLE 模型（moe35b/dense27b）在 `prepare_graphs` 里 `ple->stage()` 解引用空 `stage_`，gate3 两模型 0xC0000005 启动崩溃**；修后重跑。教训：`PleProgramState` 对非 PLE 模型存在但 `stage_` 为空，任何 `ple->stage()` 都必须先 `present()`。
+
+**根因（首版 96-id 从第 49 位漂移、512 从 49 位漂移）**
+
+捕获准备是 dry run，却留下两处真实 PLE 状态的痕迹：(a) 安装代表 TMA 镜像的 eager 预热轮关闭了一个**真实窗口**，`advance_tail` 用 dummy id 把 lane 0 的 Host 哈希尾推进成 `{eos,0}`、`started_=true`；(b) 捕获图的 warm replay 向捕获 PLE 设备历史追加一列 dummy。真实请求于是从"没人敲过的 token"起哈希——argmax 前 49 个 token 碰巧一致，之后近 tie 翻转（默认/eager 串行路径无此问题，故只有窗口图臂错）。
+修复：`prepare_graphs` 在 warm-launch 后对每条 lane `stage().reset_slot()` 并 `device.synchronize()`（捕获期无请求 ⇒ 交回干净 lane；注释里写清"capture 是 dry run 但不保证无痕"）。
+
+**实测（新 v6 工件，static+profile_long，`--max-context 2048`，96/512 两次）**
+
+| 臂 | prefill tok/s | decode tok/s（summary） | tail6 ms | 96-id | 512-id |
+|---|---|---|---|---|---|
+| eager static（对照） | 26.6（pivot 计入 prefill） | 47.3 | 17.0 | `631CC9FD…EDE` ✓ | `4BAF6CB2…CCA0` ✓ |
+| window graph | 55.3（pivot 在捕获期/不计 prefill） | 50.1 | 17.8 | `631CC9FD…EDE` ✓ | `4BAF6CB2…CCA0` ✓ |
+
+- 两臂 96/512 ids **逐位一致**；`[graph] capture measured +28.0 MiB (allowance 12.0 MiB)` 超支 16 MiB，保留 arena 并记录。
+- 稳态 stage 窗口（最后 3 轮）：wg `host_submit 2.1–7.9 / gpu_span 15.6–21.4 / wait 12.6–13.6 ms`；eager `host_submit 10.0–19.3 / gpu_span 14.5–23.4 / wait 4.1–4.5 ms` ⇒ **48+ 次 launch 压到 1 次、host_submit 降到约 1/2，但稳态 token 时间没降（17.8 vs 17.0），GPU kernel 时间成为新的墙**。
+- 与 §6.5 的 ≤13.2–13.4 ms/token 对照需注明口径：那是更短上下文/早期工件上的读数；本次 512-token 上下文下两臂 tail6 均 17 ms 上下，**同口径下窗口图未带来稳态收益**。
+- 启动成本：捕获体（dry run）内部触发了一次 `pivot_partition`（2.33 s）+ 代表图 warm 启动；prefill 完成后正式 pivot 0.44–0.46 s。启动多付约 2.3 s 是遗留项（应在启动期用已规划静态 seat 直接布局，跳过捕获内 pivot）。
+
+**验收对照（§6.5）**：capture 无 illegal sync ✓；`cudaGraphLaunch/token` 48+→1 ✓；96/512 ids 逐位 ✓；稳态不退化 ✗（同口径持平/略差）；`gate3 -Model all` 首版被非 PLE 崩溃误伤、已修后重跑；PPL 待跑。
+
+**判定与下一步**：P4.3'' 的工程价值是"捕获单元与 Strata 对齐 + PLE 状态机图外化 + host_submit 降低"，但本机瓶颈已从 launch 数转为 **GPU kernel 时间**（`gpu_span ≈ token 时间`、`wait` 只剩 4 ms）。收尾顺序：gate3/PPL 门禁 → 登记/提交（opt-in 默认关）→ P4.4'' 之前先补一步 **GPU kernel census/occupancy 分析**（96/512 两臂 busy 分布、可合并或可增占用的 kernel），否则独立发射线程只会空转。
+

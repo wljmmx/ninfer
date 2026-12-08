@@ -370,7 +370,7 @@ void ProgramImpl::prepare_graphs() {
         // is only that begin/await_ready/copy run before the capture names the embedding pointer,
         // and that the window stays open while the body is recorded.
         const auto stage_capture_ple_window = [this](std::int32_t batch_size) {
-            if (ple == nullptr) { return; }
+            if (ple == nullptr || !ple->present()) { return; }
             const auto rows = static_cast<std::size_t>(batch_size);
             std::vector<std::int32_t> ids(rows, 0);
             std::vector<std::int32_t> slots(rows, 0);
@@ -383,15 +383,28 @@ void ProgramImpl::prepare_graphs() {
             ple->stage().set_capture_embedding(true);
             ple->stage().begin(window, device.execution_view(), /*defer_ready=*/true);
             ple->stage().await_ready(device.execution_view());
+            // The body records the PLE block, which reads the Program's pass-level marker; the pass
+            // that would set it is Host code and never replays, so the marker is staged and closed
+            // here with the window. A capture is a dry run: no column enters the hash tail.
+            ple->window_opened(1, /*deferred=*/false);
             set_ple_window_preset(true);
             set_window_capture(true);
         };
         const auto release_capture_ple_window = [this] {
-            if (ple == nullptr) { return; }
+            if (ple == nullptr || !ple->present()) { return; }
             set_window_capture(false);
             set_ple_window_preset(false);
+            ple->window_closed();
             ple->stage().end(device.execution_view());
+            ple->stage().set_capture_embedding(false);
         };
+        // Every graph the family records names the same embedding address, so the capture buffer is
+        // warmed at the widest batch first; a capture below that batch copies into the wide prefix
+        // instead of re-sizing (and moving) the address an earlier capture already named.
+        if (ple != nullptr && ple->present() && ordinary_batch_limit != 0) {
+            stage_capture_ple_window(static_cast<std::int32_t>(ordinary_batch_limit));
+            release_capture_ple_window();
+        }
 
         ordinary_graphs.profiles.reserve(ordinary_profiles.size() * ordinary_batch_limit);
         for (std::uint32_t batch_size = 1; batch_size <= ordinary_batch_limit; ++batch_size) {
@@ -421,6 +434,18 @@ void ProgramImpl::prepare_graphs() {
             prepare_representative(profile.min_execution_frontier, profile.batch_size);
             device.synchronize();
             topology.executable.launch(device.stream);
+            device.synchronize();
+        }
+        // The graph session above is a dry run, but it leaves two marks on the PLE state: the eager
+        // warm round (the one that installs the representative TMA images) closes a real window, so
+        // its dummy ids advance that lane's Host hash tail, and the warm replays of the captured
+        // graphs append a dummy column to the captured PLE device history. No request exists yet,
+        // so hand every lane back pristine here - otherwise the first sequence hashes from a token
+        // nobody typed, which no gate can see and no single-model test can attribute.
+        if (ple != nullptr && ple->present()) {
+            for (std::uint32_t lane = 0; lane < ple->stage().max_batch(); ++lane) {
+                ple->stage().reset_slot(static_cast<std::int32_t>(lane), device.execution_view());
+            }
             device.synchronize();
         }
     }

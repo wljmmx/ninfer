@@ -16,14 +16,14 @@ dense27b 46.6–49.6 / PPL 58.1452、dump `e54f9cb14ec24e33`）。距离 100 tok
 `free phys=45504 MiB | commit=48205 MiB | allowance=33216 MiB | ask=31146 MiB` → 放行，96-id sha `631CC9FD…EDE` 逐位；
 static 臂 `46333 / 48932 / 34045 / 29073` → 放行（`static seats: 49024 … refused=0`），96-id 同 sha 逐位；
 `gate3 -Model all -Ppl` → **GATE OK**（20.9 / 217.1 / 49.4 exact，PPL 58.1452 dump `e54f9cb1…`）；`gate_tests` 5/5、
-audit 0、无残留进程、无卡死。提交 `6685e21ba`。**P4.2b 已实现（opt-in，§5.13）**：pivot 前移到 prefill 解析之后（`expert_stream.{h,cpp}` 自由函数 + `prefill.cpp::resolve_pending_raw` 单 lane 分支；merged 多 lane 保留旧路径），24-token gate **default 22.3 / static 56.7 tok/s、同 sha16 `A424D7AA…` 逐位**；96-token static prefill 26.0 / decode 47.9；`PLACE_STATIC`×永久划分互斥防护（同开 prefill 5.5 tok/s）。**reboot 后复核（2026-12-08 20:00）**：guard 臂（`PLACE_STATIC=1` 与永久划分同开）正常退出——互斥防护打印 `NINFER_PLACE_STATIC ignored`，24-token static **prefill 28.4 / decode 45.7**、sha16 `A424D7AA…` 逐位；`gate3 -Model all` **GATE OK**（qwen4exp 22.4 / moe35b 224.5 / dense27b 49.6 exact）。`gate3 -Ppl` 在重跑 qwen4exp 模型臂阶段再次 wedge：僵尸 PID 13612 占 21 GiB、12 分钟 0 日志、`taskkill` 报成功但对象残留 ⇒ 平台级问题、非本改动（默认路径为 env-gated no-op，三模型 exact ids 已证）。**PPL 复核待下一次干净 boot 首跑**（每 boot ≤2 个引擎进程）；工作区 4 源文件 + 4 文档按 gate3 models PASS 证据提交，PPL 门禁补录后进 P4.2d → P4.3''/P4.4''。
+audit 0、无残留进程、无卡死。提交 `6685e21ba`。**P4.2b 已实现（opt-in，§5.13）**：pivot 前移到 prefill 解析之后（`expert_stream.{h,cpp}` 自由函数 + `prefill.cpp::resolve_pending_raw` 单 lane 分支；merged 多 lane 保留旧路径），24-token gate **default 22.3 / static 56.7 tok/s、同 sha16 `A424D7AA…` 逐位**；96-token static prefill 26.0 / decode 47.9；`PLACE_STATIC`×永久划分互斥防护（同开 prefill 5.5 tok/s）。**reboot 后复核（2026-12-08 20:00）**：guard 臂（`PLACE_STATIC=1` 与永久划分同开）正常退出——互斥防护打印 `NINFER_PLACE_STATIC ignored`，24-token static **prefill 28.4 / decode 45.7**、sha16 `A424D7AA…` 逐位；`gate3 -Model all` **GATE OK**（qwen4exp 22.4 / moe35b 224.5 / dense27b 49.6 exact）。`gate3 -Ppl` 在重跑 qwen4exp 模型臂阶段再次 wedge：僵尸 PID 13612 占 21 GiB、12 分钟 0 日志、`taskkill` 报成功但对象残留 ⇒ 平台级问题、非本改动（默认路径为 env-gated no-op，三模型 exact ids 已证）。**PPL 复核待下一次干净 boot 首跑**（每 boot ≤2 个引擎进程）；工作区 4 源文件 + 4 文档按 gate3 models PASS 证据提交，PPL 门禁补录后进 P4.2d → P4.3''/P4.4''。**P4.3''（2026-12-08 21:00–21:45，opt-in `NINFER_WINDOW_GRAPH=1`）**：窗口图实现并实测——96/512 ids 与 eager 臂**逐位一致**（`631CC9FD…EDE` / `4BAF6CB2…CCA0`）、launch 48+→1、`host_submit` 10.0–19.3 → 2.1–7.9 ms；但同口径稳态 tail6 **17.8(WG) vs 17.0(eager) ms 未降**（gpu_span 15.6–21.4、wait 4–13 ms）⇒ **瓶颈已从发射转为 GPU kernel 时间**。两个根因修复：① 捕获 dry-run 污染 lane0 的 PLE Host 哈希尾/设备历史（eager warm 窗 + warm replay）→ warm 后逐 lane `reset_slot()`；② 非 PLE 模型 `ple->stage()` 空 `stage_` 解引用（gate3 moe35b/dense27b `0xC0000005`）→ 全部 `present()` 守卫。遗留：捕获期多付一次 2.33 s pivot（应改用启动期静态 seat 计划）；下一步先做 GPU kernel census/occupancy 再进 P4.4''。
 
 ## 1 仓库 / 环境 / 产物
 
 - 仓库：`H:\TeleAgentWorks\repo`（junction → `H:\TeleAgentWorks\ninfer-4090-port\infer`）。
   守卫提交 = `6685e21ba`（fix(runtime): 启动内存准入守卫；含本会话文档/登记/HTML 改动，工作区干净）。其前三条：
   `4fb98d6e6`（pivot-at-commit 否证 + prefill 上传源证据）、`322f55373`（gate3 指向新 v6）、
-  `af14b2dfa`（新 v6 PPL 验证）。
+  `af14b2dfa`（新 v6 PPL 验证）。P4 推进提交：`2b2208fc7`（P4.2b pivot 移到 prefill 解析后）、`ba65d70b4`（P4.2d profile 工具）、`1a1614d29`（P4.3'' token-window 捕获基线）；P4.3'' 修复集（PLE lane 重置 + `present()` 守卫 + 文档）见最新提交 `1ef56d783`（`fix(moe): reset PLE lanes after the token-graph capture dry run`）。
 - 构建（Windows，必须先进 vcvars64）：
   `cmd /c "call H:\vs_ide\VC\Auxiliary\Build\vcvars64.bat > nul && cmake --build build-win --target ninfer -j 12"`
   → `build-win\apps\ninfer.exe`。`build-win\apps\ninfer.map` 可用于栈地址解析。
@@ -61,13 +61,13 @@ audit 0、无残留进程、无卡死。提交 `6685e21ba`。**P4.2b 已实现�
 | P4.1b 静态落座 | 完成（opt-in） | n=9 中位 35.90→37.50（+4.5%）；`changed=1–3`、`decode_pubs=4`、`host_submit=9.8–13.6 ms`；96-id 逐位 |
 | P4.2 单独发布 host 腿 | 改判→P4.2a | 单独发布不成立（3 个阻塞）；正确形态 = 永久划分 |
 | P4.2a 永久划分 | 完成（opt-in） | 24,704 pool + 49,024 host；decode 0 上传 0 ids 回读；pivot 1.16–1.17 s；稳态 75.7 tok/s（匹配 profile） |
-| P4.2b prefill 收尾 | **待做** | static 臂 prefill −25…30%（27–28.6 vs 36–38）；pivot 需移出计时窗；二次请求 re-pivot 未验 |
+| P4.2b prefill 收尾 | 部分完成（`2b2208fc7`） | pivot 已移出 prefill 计时窗（prefill `resolve_pending_raw` 单 lane 分支调 `pivot_experts_for_decode`；merged 保留旧路径；`PLACE_STATIC`×永久划分互斥防护）；gate 24-token static 同 sha16 `A424D7AA…`。**prefill 上传源（static 臂 SSD 9.5 GB vs 默认 RAM 16.3 GB）与 prefill ≥34 待做** |
 | P4.2c 锁定预算 | 完成（opt-in） | static 臂 mapped 29,073 MiB、默认臂全 pin；`cudaHostRegisterMapped` ≤ BAR1≈32 GiB |
 | P4.2d profile 覆盖 | 发现，协议**待做** | 长生成劣化 = profile 覆盖不足：france96 profile 对 france256 生成只覆盖 84.34%；profile_long 自洽 99.44% |
-| **P4.2e 启动内存守卫** | **实现完成（待提交/待实测）** | 29 GiB pin 在空闲 RAM/commit 不足时是整机死锁源（两次硬关机）：`host_arena_budget.h` 准入算术 + `model_instance.cpp` `admit_pin`；mapped alias/命名尺寸 → 明确拒绝，plain → pageable 回退；健康 50 GiB 时 allowance 38 GiB 不改变布局；单测 13 组 `ok`、引擎重编译通过 |
+| **P4.2e 启动内存守卫** | 完成（`6685e21ba`，GPU+PPL 门禁通过） | 29 GiB pin 在空闲 RAM/commit 不足时是整机死锁源（两次硬关机）：`host_arena_budget.h` 准入算术 + `model_instance.cpp` `admit_pin`；mapped alias/命名尺寸 → 明确拒绝，plain → pageable 回退；健康 50 GiB 时 allowance 38 GiB 不改变布局；单测 13 组 `ok`、引擎重编译通过 |
 | P4.3' 每层 MoE 图 | 完成（中性） | `NINFER_LAYER_GRAPH=1` captures=48/replays=1920、ids 逐位、tail 13.3 vs 13.8 ms（无收益） |
 | 整层 strip 图 | **否证**（§5.11） | layer0 capture 内撞 `expert upload wait`（`expert_cache.cpp:647-655`）⇒ 层内不能有 host 等待 |
-| P4.3'' window graph | **新关键路径**（§6） | Strata 形态：一个 decode window（48 层×T token）一张图；图内 host 等待全用自旋 flag |
+| P4.3'' window graph | **完成（opt-in，性能中性；§6.6）** | 96/512 ids 逐位、launch 48+→1、host_submit 2–8 ms；同口径稳态 17.8 vs 17.0 ms 未降 ⇒ 瓶颈 = GPU kernel 时间。捕获 dry-run 污染 PLE lane（已修 reset_slot）；非 PLE `stage_` 空指针（已修 present 守卫）；捕获期 2.33 s pivot 遗留 |
 | P4.4'' 异步发射 + doorbell | 新（§6） | 图 launch 独立线程；PLE window 读并行；miss 服务走 copy 流 + flag |
 | P4.6a 别名/静态帧 | Slice A 完成，Slice C 正确但无收益 | alias +4.8%（默认关）；静态帧 10.9 tok/s（正确但慢）；stale 长链见登记册 |
 | P4.7 / P4.8 | 否证 | DEVROUTE stage2 无收益；预测环 +2.1% 是冷启动伪差（配对实验 Δ=0.00±0.23） |
@@ -79,6 +79,7 @@ audit 0、无残留进程、无卡死。提交 `6685e21ba`。**P4.2b 已实现�
 - 默认臂：96 tok decode 33–37、prefill 36–38；512 tok decode 35.5、尾 20.2 ms。
 - nsys static 256：kernel 总 2.30 s；`routed_swiglu_gate_up` 41.6%（10,176 实例，avg 225.7 µs）、`routed_swiglu_down` 15.1%、`ggml_linear_group` 13.5%；稳态每 token 792 kernel / 9.43 ms busy / 1,651 runtime call / 48 个 `cudaGraphLaunch`；MoE 按层图后仍是 48 次/token。
 - 每层 CPU API 分解（稳态）：`cudaLaunchKernel` 744 次 ≈3.7 ms、`cuKernelGetName` 62 µs、memset 220 µs、GraphLaunch 397–542 µs、4 次 `cudaStreamSynchronize`（其中 1 次为 round 末 5.2 ms）⇒ host 提交不是唯一墙，**window 图**把 48 次 GraphLaunch + 大部分 API 收掉。
+- P4.3'' window graph 实测（新 v6，static+profile_long，512 token）：`[graph] capture measured +28.0 MiB (allowance 12.0 MiB)`；两臂 ids 同锚；WG `host_submit 2.1–7.9 / gpu_span 15.6–21.4 / wait 12.6–13.6 ms / tail6 17.8`；eager 对照 `host_submit 10.0–19.3 / gpu_span 14.5–23.4 / wait 4.1–4.5 / tail6 17.0` ⇒ **发起/提交已不是瓶颈，GPU kernel 时间是墙**。
 - pin：默认整块 32,018 MiB 全 pin；static 臂 29,073 MiB mapped（device_accessible=1、seats 49,024 refused=0）；Strata Windows 默认 `STRATA_ARENA_PIN_GIB=29`。
 - 4090 参考：Strata 官方 bench 148.3 tok/s 是 `--spec 4 --mtp rt` 口径；无 MTP 参考 86.2–95.5 tok/s（39.97 GiB pageable + 14.70 GiB VRAM cache）。
 
@@ -102,14 +103,18 @@ audit 0、无残留进程、无卡死。提交 `6685e21ba`。**P4.2b 已实现�
   mapped alias → **拒绝**（带数字的异常）、`NINFER_EXPERT_HOST_ARENA_MB` 命名 → 拒绝、plain → pageable 回退。
   单测 `tests/runtime/test_host_arena_budget.cpp` 新增 7 组（健康/低内存/低 commit/边界/双不可测/
   仅物理/不放大）→ `ok`；`ninfer_host_arena_budget_test` + `ninfer` 重编译通过（17:35）。
-  **未提交、未 GPU 实测**（现场两个僵尸 PID 8168/42524 无法回收，桌面无法关机）。
+  已提交 `6685e21ba`，GPU 实测 + gate3/PPL 门禁通过（见 §0）。
+- **P4.3'' window graph（2026-12-08 晚，opt-in `NINFER_WINDOW_GRAPH=1`）**：在 static 臂上把「一个 decode token」的整步 body 捕获成一张图（复用 `program/graphs.cpp` 的整步机器；PLE window 在 Host 侧 staging，固定设备 emb 缓冲，图内只读地址；图 launch 后 `close_window` 推进 Host 哈希尾）。实现基线 `1a1614d29`；本会话修复集：
+  ① 捕获 dry-run 的 eager 预热窗 + warm replay 会把 lane0 的 PLE Host 哈希尾/设备历史写成 dummy id ⇒ 首版 96-id 从第 49 位漂移；修复 = warm 后逐 lane `reset_slot()`；
+  ② 非 PLE 模型（moe35b/dense27b）`ple` 对象存在但 `stage_` 为空，`ple->stage()` 空解引用 ⇒ gate3 `0xC0000005`；修复 = 所有入口 `present()` 守卫。
+  实测（新 v6、static+profile_long）：96/512 ids 与 eager 逐位（`631CC9FD…`/`4BAF6CB2…`）；launch 48+→1、host_submit 10–19→2–8 ms；稳态 tail6 17.8(WG) vs 17.0(eager) ms ⇒ **不退化也也不提速**，瓶颈转 GPU kernel。遗留：捕获期多付一次 2.33 s pivot（应用启动期静态 seat 计划跳过）。
 
 未完成（按优先级）：
 0. ~~提交 P4.2e~~（完成：`6685e21ba`，gate_tests 5/5）。
 1. ~~恢复后第一轮验证~~（完成，2026-12-08 19:00–19:05：默认/static 守卫行放行 + 96-id 同 sha + gate3 GATE OK + PPL + gate_tests + audit，无卡死）。
 2. **P4.2b**：pivot 移出计时窗、prefill 上传源（static 臂 SSD 9.5 GB vs 默认 0.01 GB）；验收 static prefill ≥34–36、decode 不退化、96-id 逐位。
 3. **P4.2d**：profile 采集协议（多提示 × ≥目标长度，归一合并）；工具 `tools/qwen4exp/expert_profile.py` + 协议 §5.14 已就绪（84.34% 复现、merge in-sample 99.13%），**GPU 采集与端到端待做**；验收 france/compiler 512 稳态 ≥75 tok/s 且不退化。
-4. **P4.3''**：PLE flag 化 + T=1 window 图（详见 §6.3）；**P4.4''**：异步发射 + PLE window 读并行。
+4. **P4.3''**：~~PLE flag 化 + T=1 window 图~~（完成 opt-in，§6.6；性能中性）；**下一步先做 GPU kernel census/occupancy 分析**（96/512 两臂 busy 分布、可合并且可增占用的 kernel），再进 **P4.4''**：异步发射 + PLE window 读并行。
 5. 100 tok/s 收尾：P6.1 rank-major（host 读字节 ≤50 MB）、profile 命中率、prefill 3,000–3,700、35B 覆盖、P10.3 逐层对比、P11 三模型回归。
 
 ## 5 可执行计划（下一会话直接照做）

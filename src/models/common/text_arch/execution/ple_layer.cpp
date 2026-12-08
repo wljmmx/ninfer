@@ -560,17 +560,21 @@ void PleTextStage::ensure_ready(CudaExecutionView execution) {
     if (capture_embedding_on_) {
         // Strata's fixed `emb_dev`: a captured body must read one address for every token, so the
         // borrowed slot's E is copied into a stage-owned buffer here, on the Host side of the graph
-        // boundary, before any capture or replay can name it.
-        if (capture_embedding_.data == nullptr) {
+        // boundary, before any capture or replay can name it. The buffer is sized by the first
+        // window that asks for it (the graph family warms it with its largest batch) and every
+        // later window copies into its prefix, so the address a capture named never moves.
+        if (capture_embedding_buffer_.bytes < embedding_.bytes()) {
+            require(capture_embedding_.data == nullptr,
+                    "the capture embedding buffer is smaller than the window after a capture named "
+                    "it");
             capture_embedding_buffer_ = DeviceBuffer(embedding_.bytes());
             capture_embedding_ = Tensor(capture_embedding_buffer_.p, embedding_.dtype,
                                         {embedding_.ne[0], embedding_.ne[1], embedding_.ne[2]});
         }
-        require(capture_embedding_.bytes() == embedding_.bytes(),
-                "the capture embedding buffer no longer matches the window");
-        core::copy_bytes(capture_embedding_.data, embedding_.data, embedding_.bytes(),
+        core::copy_bytes(capture_embedding_buffer_.p, embedding_.data, embedding_.bytes(),
                          core::TransferDirection::DeviceToDevice, execution.stream);
-        embedding_ = capture_embedding_;
+        embedding_ = Tensor(capture_embedding_buffer_.p, embedding_.dtype,
+                            {embedding_.ne[0], embedding_.ne[1], embedding_.ne[2]});
     }
     static const bool timing = std::getenv("NINFER_PLE_TIMING") != nullptr;
     if (timing) {
