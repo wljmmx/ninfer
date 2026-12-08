@@ -177,6 +177,9 @@ def build_parser() -> argparse.ArgumentParser:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--width", type=int, default=DEFAULT_WIDTH,
                         help=f"experts per bank row (default {DEFAULT_WIDTH})")
+    parser.add_argument("--ballast-gib", type=float, default=2.5,
+                        help="host ballast held for the process lifetime (default 2.5 GiB, "
+                             "see the P4.2d protocol; pass 0 to disable)")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     info = subparsers.add_parser("info", help="shape and routing totals of profile dumps")
@@ -204,6 +207,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str]) -> int:
     args = build_parser().parse_args(argv)
+    # P4.2d ballast. A dump is tiny (144x512 float32), but the runs that produce them are not:
+    # without an explicit reserve a host memory peak surfaces as a `std::bad_alloc` in the middle
+    # of a capture run and leaves a half-written dump. Holding 2.5 GiB for the whole process makes
+    # that budget explicit and fails at startup instead, on the machine that cannot back it.
+    if args.ballast_gib > 0.0:
+        ballast = bytearray(int(args.ballast_gib * (1024 ** 3)))
+        stride = 4096
+        ballast[::stride] = b"\x01" * ((len(ballast) + stride - 1) // stride)
+        # Held until main returns, i.e. across the whole merge/coverage run.
     return args.func(args)
 
 

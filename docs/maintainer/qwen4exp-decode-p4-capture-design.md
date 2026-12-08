@@ -439,6 +439,8 @@ build-win\apps\ninfer.exe R:\model\qwen3_8_flash_next_iq3xxs\qwen3_8_flash_next_
 4. `gate3 -Model all -Ppl` GATE OK。
 
 **工具**：`tools/qwen4exp/expert_profile.py`（`info` / `merge` / `coverage`，纯 CPU，不触 GPU）。
+
+**(d) 内存 ballast（2026-12-08 补记）。** 采集/合并阶段的 dump 很小（144×512 float32 = 288 KiB），但产生 dump 的采集运行不小：host 侧一次峰值会以 `std::bad_alloc` 的形式在运行中途终止，留下半写 dump，且这种失败会伪装成"profile 覆盖率异常"（见 §5.10 的 84.34% 复现路径）。协议因此要求：① 采集运行前确认空闲 RAM ≥ 目标 host tier + **2.5 GiB ballast**（`ab.ps1` 的 `freeRAM > 40000` 预检即此口径）；② 离线工具 `expert_profile.py` 默认以 `--ballast-gib 2.5` 在进程生命周期内持有并 touch 该 ballast（`--ballast-gib 0` 关闭），使"机器 backing 不足"在启动时立刻失败，而不是在 merge/coverage 中途 bad_alloc。ballast 不参与任何形状/覆盖率计算。
 ## 6 路线再修正（2026-12-08，对照 Strata 主引擎 verify-window graph；§5.1–§5.3 的 hy4 引用作废）
 
 ### 6.0 模型更正
