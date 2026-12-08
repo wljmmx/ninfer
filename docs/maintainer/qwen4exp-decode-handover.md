@@ -34,7 +34,8 @@ v6 artifact 首版重转加载失败（attention 融合几何不被引擎支持�
     dense `{6144,5120}` / MoE `{4096,2048}` 几何（`src/ops/weight_input.cpp:120-143`），Qwen4Exp 的 `{6144,512}x2560`
     必须走 separate-parent 路径。已修 converter：融合按 `FUSED_ATTENTION_GEOMETRIES` 决定、`filter_uses` 同时校验两端组件。
     **第二版（1096 objects、70.59 GiB、12 层 kept separate）已验证**：8-token smoke EXIT=0；24-token gate 24-id 逐位；
-    96-token sha256 `631CC9FD…DAEDE` 与旧 v6 逐位一致；decode 33.2 / prefill 37.9 tok/s。
+    96-token sha256 `631CC9FD…DAEDE` 与旧 v6 逐位一致；PPL **58.1452**、token-logprob dump sha256 **`e54f9cb14ec24e33…`**
+    与门禁期望一致（3,294 tokens、222.0 tok/s）；decode 33.2 / prefill 37.9 tok/s。
   - v5 参考件：`R:\model\qwen3_8_flash_next_v5\qwen3_8_flash_next_v5_e2.ninfer`（作 `--config-from/--resources-from/--uses-from`）
   - GGUF 源：`R:\model\qwen4exp\IQ3_XXS\Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-0000{1,2}-of-00002.gguf`
 - 单次运行模板：
@@ -147,7 +148,7 @@ v6 artifact 首版重转加载失败（attention 融合几何不被引擎支持�
 - [x] 源码回滚到 HEAD（strip WIP 已归档补丁 `.temp/p45/strip_wip_20261208.patch`）
 - [x] `ninfer.exe` 已按 HEAD 重新构建（`BUILD_OK`）
 - [x] §6 路线修正文档 + 登记册 P4.3/P4.4/P12 + 本交接文档
-- [x] 新 v6 加载验证（24-id 逐位、96-id sha `631CC9FD…`、decode 33.2 / prefill 37.9）
+- [x] 新 v6 加载验证（24-id 逐位、96-id sha `631CC9FD…`、PPL 58.1452 + dump `e54f9cb1…`、decode 33.2 / prefill 37.9）
 - [x] 计划 HTML 同步（P4.3/P4.4 改为 P4.3''/P4.4''，新增 P12 phase）
 - [ ] 提交（converter 修复 + 文档）
 
