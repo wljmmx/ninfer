@@ -474,3 +474,23 @@ build-win\apps\ninfer.exe R:\model\qwen3_8_flash_next_iq3xxs\qwen3_8_flash_next_
 ### 6.4 结论
 
 hy4 84-launch 双图方案（§5.1–§5.3）作废；qwen4 的 Strata 参考是 **主引擎 window graph + 图内 flag 表达所有 host 等待 + 独立发射线程 + pin 29 GiB**。ninfer 已具备其中两项半（静态座/永久划分/29 GiB 预算 + 静态腿直读），缺「window 图」「PLE flag 化」「异步发射」。这是 P4 的新关键路径。
+
+### 6.5 P4.3'' 实现规格（Strata qwen4exp token-graph 逐行对照，2026-12-08）
+
+**权威参考（`H:\TeleAgentWorks\.temp\strata-official\engine`）**
+
+- `src/program/generate.cpp:7-8`：原生 qwen4exp 引擎是 `embed_row(token) -> 48 captured layer graphs (the CPU expert pool behind the doorbell) -> lm_head(R) -> sample -> embed_row(next)`；`:954` 注释 "plan v0.3 P3 A/B: two graphs per layer instead of one per token"（`--no-token-graph` 才是逐层两图）⇒ **默认捕获单元 = 每个 token 一张图**。
+- `src/core/session.cpp:849-919` `session_capture_token`：单流 `cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal)`；每层 `block_layer_pre(...)` → （可选 device hit 路径）→ `doorbell_wait(d_flag, d_seq)` 自旋内核 → `copy_from_mapped(parts_dev, y_dev)`（**kernel 而非 memcpy node**："a copy-engine node splits the WDDM submission (measured 67 flushes/token)"）→ （可选 `moe_hit_add`）→ `block_layer_post(...)`；48 层后 `cudaStreamEndCapture` + `cudaGraphInstantiate` 一次；`TokenGraph` 存 `exec / y_src / parts_bytes`，`y_dev` 来自 `cudaHostGetDevicePointer(y_miss_host)`。
+- `src/core/session.cpp:923-985` `session_run_token`：`stage_token(g,pos,pos_base,s)` 重填 pinned 参数（图捕获的是 pinned 源指针）→ `doorbell_reset` → `cudaGraphLaunch(tg.exec, cs)` → `cudaStreamQuery` 一次刷新 WDDM → 48 层循环：自旋等 `*seq >= l+1`（每 1024 spin / 2000 µs 才 query 一次并检错，20 s 超时）→ CPU pool 写 `y_miss_host` → 内存栅栏 → `*flag = want` 放行图内 `doorbell_wait` → 末尾一次 `cudaStreamSynchronize`。**PLE staging、采样、embed_row 全在图外**。
+- `src/core/layer.cpp:1482-1560`（`block_layer_pre` 注释）与 `:1621`（`ple_stage_token`）：PLE 的 hash/gather 是 **host 操作**（qwen4exp.cpp 说明 ggml 无 int64/xor，表是 host 映射），**不能进捕获**；捕获内只有设备半 `ple_block(ple->emb_dev, bb.R, ple->hist, ple->w, po, ple->scratch, stream)` + `ple_history_advance(...)`，且只在 layer 1；每 token 由图外 `ple_issue_token` 填 `emb_host` + `ple_finish_token` 做一次 `cudaMemcpyAsync(emb_dev, emb_host, NG_N_EMBD*sizeof(float), H2D)` ⇒ **固定设备缓冲是捕获正确性的关键**。
+- 层内拆分点：pre 以 doorbell 响铃结束，post 合并 pool 结果（"moe_combine needs the pool's answer and the pool needs the router's"）。
+
+**ninfer 落点（本机 P4.3''）**
+
+1. **P4.3''a PLE 固定 emb 缓冲**：`PleTextStage` 增加固定 decode embedding 设备缓冲（`decode_emb_`，`H×max_batch` bf16）；`ensure_ready` 拿到 ticket 的 E 后把值拷入固定缓冲，`apply` 设备内核只读固定地址；`begin/ensure_ready` 固定在 graph launch **之前**，`close` 在 launch **之后**。捕获体内不得出现 `ensure_ready` 的 host 轮询（对照 Strata `ple_stage_token` 在图外）。
+2. **window graph = 现有整步机器**：`program/graphs.cpp::prepare_graphs` + `program/decode.cpp:112-119` 的 `ordinary_batch_body` 范围就是「一个 decode token」（ingress copy → `TextContext`/`ordinary_decode_batch`（含 PLE apply/commit）→ scatter → sample → egress），与 Strata window（T=1）同构，优先复用它而不是新写捕获器。
+3. **门禁放宽（两处）**：`program_impl.cpp:118` 的 `use_cuda_graph(plan.use_cuda_graph && !text.ple)` 改为「PLE 允许捕获（当 staging 已移出且固定 emb 生效）」；`program_impl.cpp:2809-2814` 的 `every_layer` 判据在 static 永久划分（P4.2a）下允许 host-leg-addressable（MoE host leg 为设备地址读，无 host sync）。两处都先挂 opt-in `NINFER_WINDOW_GRAPH=1`，验收后转默认。
+4. **嵌套图抑制**：捕获体内 `LayerGraphs`（P4.3' 的 per-layer MoE 图）不得再 launch（cudaGraphLaunch inside capture 非法）——复用 `layer_capture.h` 的 flag 机制（或直接 `graphs.enabled() && !capture_active`）。
+5. **P4.4'' 后续**：GraphLaunch 移独立线程、host 线程并行做 PLE window 读取与专家预取（对照 `STRATA_VERIFY_ASYNC_LAUNCH` 与 doorbell 服务）——不属于 P4.3'' 验收。
+
+**验收（P4.3''）**：capture 成功（无 `cudaErrorStreamCapture*`）；`[graph] ordinary decode captures whole layers` 出现；`cudaGraphLaunch/token` 48+→1；static 臂稳态 ≤13.2–13.4 ms/token 不退化；96-id `631CC9FD…EDE`、512-id `4BAF6CB2…CCA0` 逐位；`gate3 -Model all -Ppl` GATE OK。

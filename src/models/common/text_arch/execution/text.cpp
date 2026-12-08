@@ -1542,10 +1542,16 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, std::span<const std::
                 const char* value = probe_env("NINFER_PLE_DEFER");
                 return value == nullptr || value[0] != '0';
             }();
-            ple_->stage().begin(window, ctx_.execution_view(), ple_defer);
-            // `opened(..., false)` keeps the abort guard armed: this pass owns the window and
-            // close_window() ends it (ending a deferred window awaits what is left).
-            ple_window.opened(1, false);
+            if (ple_window_preset()) {
+                // The engine staged this window on the Host side of the graph boundary (Strata
+                // `ple_stage_token`): a captured body cannot begin a window, so it only reads this
+                // one. close_window is harmless without the marker: `opened` was never called.
+            } else {
+                ple_->stage().begin(window, ctx_.execution_view(), ple_defer);
+                // `opened(..., false)` keeps the abort guard armed: this pass owns the window and
+                // close_window() ends it (ending a deferred window awaits what is left).
+                ple_window.opened(1, false);
+            }
             token_ple = std::chrono::steady_clock::now();
         }
         // A decode column is one token, so the pass's live-column count is the pool's row of ones

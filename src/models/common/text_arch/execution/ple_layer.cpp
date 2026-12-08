@@ -557,6 +557,21 @@ void PleTextStage::ensure_ready(CudaExecutionView execution) {
     slot_index_.copy_from_host(window_slots_.data(), window_slots_.size() * 4);
     gpu_->upload(*ticket_, execution);
     embedding_ = gpu_->embedding(*ticket_, execution);
+    if (capture_embedding_on_) {
+        // Strata's fixed `emb_dev`: a captured body must read one address for every token, so the
+        // borrowed slot's E is copied into a stage-owned buffer here, on the Host side of the graph
+        // boundary, before any capture or replay can name it.
+        if (capture_embedding_.data == nullptr) {
+            capture_embedding_buffer_ = DeviceBuffer(embedding_.bytes());
+            capture_embedding_ = Tensor(capture_embedding_buffer_.p, embedding_.dtype,
+                                        {embedding_.ne[0], embedding_.ne[1], embedding_.ne[2]});
+        }
+        require(capture_embedding_.bytes() == embedding_.bytes(),
+                "the capture embedding buffer no longer matches the window");
+        core::copy_bytes(capture_embedding_.data, embedding_.data, embedding_.bytes(),
+                         core::TransferDirection::DeviceToDevice, execution.stream);
+        embedding_ = capture_embedding_;
+    }
     static const bool timing = std::getenv("NINFER_PLE_TIMING") != nullptr;
     if (timing) {
         const auto stats = gpu_->host().stats();
@@ -605,6 +620,12 @@ void PleTextStage::ensure_ready(CudaExecutionView execution) {
     // which is why `advance_tail` (not `begin`) moves it: the window's later columns are candidates
     // a verifier may reject.
 }
+
+void PleTextStage::await_ready(CudaExecutionView execution) { ensure_ready(execution); }
+
+void PleTextStage::set_capture_embedding(bool on) noexcept { capture_embedding_on_ = on; }
+
+bool PleTextStage::capture_embedding() const noexcept { return capture_embedding_on_; }
 
 void PleTextStage::advance_tail(std::span<const std::uint32_t> accepted) {
     if (!ticket_.has_value()) { throw std::logic_error("advance_tail has no open window"); }

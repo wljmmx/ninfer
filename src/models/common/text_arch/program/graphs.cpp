@@ -1,3 +1,5 @@
+#include "models/common/text_arch/execution/layer_capture.h"
+#include "models/common/ple.h"
 #include "models/common/text_arch/program/program_impl.h"
 #include "models/common/text_arch/program/context_work.h"
 #include "models/common/text_arch/program/execution_context.h"
@@ -363,6 +365,34 @@ void ProgramImpl::prepare_graphs() {
             std::fflush(stderr);
         }
 
+        // P4.3'': a captured ordinary round reads a PLE window staged on the near side of the graph
+        // (Strata's `ple_stage_token`). The dummy rows give the window its shape; the requirement
+        // is only that begin/await_ready/copy run before the capture names the embedding pointer,
+        // and that the window stays open while the body is recorded.
+        const auto stage_capture_ple_window = [this](std::int32_t batch_size) {
+            if (ple == nullptr) { return; }
+            const auto rows = static_cast<std::size_t>(batch_size);
+            std::vector<std::int32_t> ids(rows, 0);
+            std::vector<std::int32_t> slots(rows, 0);
+            std::vector<std::uint32_t> live(rows, 1);
+            const ple::PleStepWindow window{
+                .ids           = std::span<const std::int32_t>(ids.data(), ids.size()),
+                .slots         = std::span<const std::int32_t>(slots.data(), slots.size()),
+                .valid_columns = std::span<const std::uint32_t>(live.data(), live.size()),
+                .tokens        = 1};
+            ple->stage().set_capture_embedding(true);
+            ple->stage().begin(window, device.execution_view(), /*defer_ready=*/true);
+            ple->stage().await_ready(device.execution_view());
+            set_ple_window_preset(true);
+            set_window_capture(true);
+        };
+        const auto release_capture_ple_window = [this] {
+            if (ple == nullptr) { return; }
+            set_window_capture(false);
+            set_ple_window_preset(false);
+            ple->stage().end(device.execution_view());
+        };
+
         ordinary_graphs.profiles.reserve(ordinary_profiles.size() * ordinary_batch_limit);
         for (std::uint32_t batch_size = 1; batch_size <= ordinary_batch_limit; ++batch_size) {
             for (const GraphExecutionProfile planned : ordinary_profiles) {
@@ -375,9 +405,11 @@ void ProgramImpl::prepare_graphs() {
                     planned.topology_class * ordinary_batch_limit + (batch_size - 1U);
                 const ops::CausalAttentionExecutionEnvelope envelope{planned.min + 1,
                                                                      planned.max + 1};
+                stage_capture_ple_window(static_cast<std::int32_t>(batch_size));
                 execution::capture_ordinary_decode_batch(ordinary_state,
                                                          static_cast<std::int32_t>(batch_size),
                                                          envelope, profile.definition);
+                release_capture_ple_window();
             }
         }
     }

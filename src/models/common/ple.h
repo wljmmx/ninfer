@@ -217,6 +217,16 @@ public:
     // the first `apply` (or `end`) waits for what is left.
     virtual void begin(const PleStepWindow& window, CudaExecutionView execution,
                        bool defer_ready) = 0;
+    // The graph boundary is where Strata's `ple_stage_token` sits: a captured body cannot wait for
+    // the Host, so the engine finishes a deferred window's preparation (begin's seal, the prepare
+    // poll, the booked upload) before it captures or launches the body. Implementations that do
+    // not defer may treat this as a no-op.
+    virtual void await_ready(CudaExecutionView execution) = 0;
+    // Strata's fixed `emb_dev` in ninfer terms: with this on, a ready window points `embedding()`
+    // at a stage-owned copy, so a replayed graph reads one stable address. The copy is Host work,
+    // done inside await_ready, i.e. outside any capture.
+    virtual void set_capture_embedding(bool on) = 0;
+    [[nodiscard]] virtual bool capture_embedding() const noexcept = 0;
     // residual and normalized are BF16 [H,C,T,B] with this window's T and B; `next_norm` is the
     // norm of the block that consumes `normalized`.
     virtual void apply(std::uint32_t layer, Tensor& residual, Tensor& normalized,

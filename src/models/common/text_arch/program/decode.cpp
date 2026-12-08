@@ -1,3 +1,5 @@
+#include "models/common/text_arch/execution/layer_capture.h"
+#include "models/common/ple.h"
 #include "models/common/text_arch/execution/step_gate.h"
 #include "models/common/text_arch/program/program_impl.h"
 #include "models/common/text_arch/program/context_work.h"
@@ -13,6 +15,7 @@
 #include "ninfer/ops/scatter.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -284,6 +287,37 @@ void ProgramImpl::validate_licensed_tokens(std::span<const TokenId> tokens) cons
     }
 }
 
+// P4.3'': the graph boundary is where Strata's `ple_stage_token` sits. A captured ordinary round
+// cannot begin a PLE window (that is Host work), so the engine opens it here, waits for its
+// preparation to finish, and only then records/launches the body. The body reads the window.
+void ProgramImpl::stage_ordinary_ple_window(std::span<const std::uint32_t> lanes) {
+    if (ple == nullptr) { return; }
+    const std::int32_t batch = static_cast<std::int32_t>(lanes.size());
+    if (batch <= 0 || batch > static_cast<std::int32_t>(kMaximumConcurrency)) {
+        throw std::logic_error("ordinary decode batch state is incomplete");
+    }
+    std::array<std::int32_t, kMaximumConcurrency> ids{};
+    std::array<std::int32_t, kMaximumConcurrency> slots{};
+    std::array<std::uint32_t, kMaximumConcurrency> live{};
+    for (std::size_t row = 0; row < lanes.size(); ++row) {
+        ids[row]   = ordinary_host_ingress->tokens[row];
+        slots[row] = static_cast<std::int32_t>(active_sequence(lanes[row]).lane);
+        live[row]  = 1;
+    }
+    const ple::PleStepWindow window{
+        .ids           = std::span<const std::int32_t>(ids.data(), batch),
+        .slots         = std::span<const std::int32_t>(slots.data(), batch),
+        .valid_columns = std::span<const std::uint32_t>(live.data(), batch),
+        .tokens        = 1};
+    ple->stage().begin(window, device.execution_view(), /*defer_ready=*/true);
+    ple->stage().await_ready(device.execution_view());
+}
+
+void ProgramImpl::release_ordinary_ple_window() {
+    if (ple == nullptr) { return; }
+    ple->stage().end(device.execution_view());
+}
+
 runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
     std::span<const std::uint32_t> lanes, std::span<const runtime::RoundBudget> budgets,
     runtime::ExecutionTiming* failed_timing, runtime::TokenMaskProvider* masks) {
@@ -478,8 +512,19 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         }
         if (stage_timing) { CUDA_CHECK(cudaEventRecord(stage_begin, device.stream)); }
         latch_check("after record begin");
+        // P4.3'': the captured body reads a PLE window the engine staged on the near side of the
+        // graph (Strata `ple_stage_token`); the eager path keeps opening it inside the pass.
+        const bool staged_ple = executable != nullptr && ple != nullptr;
+        if (staged_ple) {
+            set_ple_window_preset(true);
+            stage_ordinary_ple_window(lanes);
+        }
         execution::ordinary_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
                                          envelope, executable);
+        if (staged_ple) {
+            set_ple_window_preset(false);
+            release_ordinary_ple_window();
+        }
         latch_check("after batch");
         if (stage_timing) { CUDA_CHECK(cudaEventRecord(stage_end, device.stream)); }
         latch_check("after record end");

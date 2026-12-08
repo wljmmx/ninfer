@@ -961,6 +961,11 @@ public:
                                                             runtime::ExecutionTiming*,
                                                             runtime::TokenMaskProvider*);
     void prepare_graphs();
+    // P4.3'': Strata's `ple_stage_token` at the graph boundary. The engine stages the PLE window
+    // from the Host before a captured body is recorded or replayed, and releases it after the
+    // launch, so no Host work has to happen inside the capture.
+    void stage_ordinary_ple_window(std::span<const std::uint32_t> lanes);
+    void release_ordinary_ple_window();
     void install_sampling(SequenceState& sequence, RequestControl& request,
                           const ops::SamplingConfig& config);
     void set_device_i32(Tensor& tensor, std::int32_t value);

@@ -5,6 +5,7 @@
 #include "models/common/text_arch/execution/expert_path_control.h"
 #include "models/common/text_arch/execution/cpu_path_policy.h"
 #include "models/common/text_arch/execution/host_expert_residency.h"
+#include "models/common/text_arch/execution/layer_capture.h"
 #include "models/common/text_arch/execution/step_gate.h"
 #include "models/common/text_arch/execution/verify_probe.h"
 #include "ops/moe/ggml/ggml_experts.h"
@@ -3401,7 +3402,7 @@ void streamed_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor& 
                 // and the mask contents are deliberately excluded: ensure() rewrites them through a
                 // fixed device pointer every layer.
                 auto& graphs = LayerGraphs::instance();
-                if (graphs.enabled()) {
+                if (graphs.enabled() && !window_capture()) {
                     std::uint64_t key = 1469598103934665603ULL;
                     const auto mix    = [&key](std::uint64_t value) {
                         key ^= value;
@@ -3516,7 +3517,7 @@ void streamed_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor& 
         // forbids. Only a bank that holds its whole layer is capturable. Measured on the Qwen4Exp
         // artifact: 48 banks, windows=0, `NINFER_LAYER_GRAPH` on by default, and the first scored
         // window died with cudaErrorStreamCaptureUnsupported.
-        if (graphs.enabled() && moe.stream->fully_resident()) {
+        if (graphs.enabled() && moe.stream->fully_resident() && !window_capture()) {
             // What the capture baked in is the argument list, so the key is the set of buffer
             // addresses the kernels read and write. A moved buffer changes an argument the capture
             // recorded and the graph has to be rebuilt.

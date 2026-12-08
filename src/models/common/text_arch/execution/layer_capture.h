@@ -22,3 +22,21 @@ inline void set_layer_stack_capturable(bool on) noexcept { layer_stack_capturabl
 inline bool layer_stack_capturable() noexcept { return layer_stack_capturable_flag().load(); }
 
 } // namespace ninfer::models::qwen3_5::execution
+// P4.3'': PLE staging for a captured token body (the boundary Strata's `ple_stage_token` owns).
+// The engine stages the window (begin + await_ready) before it captures or launches a body and
+// releases it after; the body then records/reads the window instead of running the Host
+// preparation. `window_capture` marks a capture of the whole token body, during which the
+// per-bank layer graphs must not start a nested capture (CUDA refuses stream capture there).
+inline std::atomic<bool>& ple_window_preset_flag() noexcept {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
+inline bool ple_window_preset() noexcept { return ple_window_preset_flag().load(); }
+inline void set_ple_window_preset(bool on) noexcept { ple_window_preset_flag().store(on); }
+
+inline std::atomic<bool>& window_capture_flag() noexcept {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
+inline bool window_capture() noexcept { return window_capture_flag().load(); }
+inline void set_window_capture(bool on) noexcept { window_capture_flag().store(on); }

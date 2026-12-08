@@ -195,6 +195,15 @@ public:
     // The open window's Device E, [H,T,B]; empty until begin.
     [[nodiscard]] const Tensor& embedding() const noexcept { return embedding_; }
 
+    // Strata `ple_stage_token`'s fixed `emb_dev`, in ninfer terms: when a captured token body
+    // consumes E, `ensure_ready` copies the window's borrowed Device E into a stage-owned buffer
+    // and `apply` reads that buffer, so a replayed graph always reads the same address. The copy
+    // itself stays outside the captured region (the engine stages the window before it captures
+    // or launches the body). Off by default; the host-driven paths keep reading the borrowed E.
+    void await_ready(CudaExecutionView execution) override;
+    void set_capture_embedding(bool on) noexcept override;
+    [[nodiscard]] bool capture_embedding() const noexcept override;
+
     // One PLE block's last gated value, recorded normalized columns and nine-column pool. The
     // numeric gates and the dump paths read these words instead of re-deriving them.
     [[nodiscard]] const Tensor& gated(std::uint32_t layer) const;
@@ -235,6 +244,11 @@ private:
     DeviceBuffer live_mask_;   // I32 [max_batch], the open window's live columns
     DeviceBuffer slot_index_;  // I32 [max_batch], the open window's history slots
     DeviceBuffer accept_mask_; // I32 [max_batch], the commit prefix (the valid columns by default)
+    // The capture-stable Device E (see set_capture_embedding): allocated on the first ready
+    // window when the feature is on, and what `apply` reads from then on.
+    bool capture_embedding_on_ = false;
+    DeviceBuffer capture_embedding_buffer_;
+    Tensor capture_embedding_;
     Device device_;
     // Per-slot hash context: the two tokens preceding each slot's next window, and whether the
     // slot has seen a window at all (a fresh sequence hashes with EOS history).

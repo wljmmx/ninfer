@@ -2855,6 +2855,12 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         const bool every_layer =
             instance->expert_cache == nullptr ||
             instance->expert_cache->all_experts_resident();
+        // P4.3'': a permanent static placement with published host seats routes every expert to a
+        // device-known address, so a captured round has no Host fetch either (the split path's
+        // stream sync never runs). The window-graph experiment (NINFER_WINDOW_GRAPH) opts in.
+        const bool window_graph_host_leg =
+            std::getenv("NINFER_WINDOW_GRAPH") != nullptr &&
+            std::getenv("NINFER_HOST_STATIC_SEATS") != nullptr;
         // text.cpp captures the whole prefill stack and has no handle on the pool, so the answer is
         // published once, here.
         models::qwen3_5::execution::set_layer_stack_capturable(every_layer);
@@ -2881,7 +2887,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         // the one tier that can actually capture (full residency). every_layer is the
         // construction-time form of "no layer needs a host fetch": with one window per bank
         // and the whole set preloaded, no route can miss.
-        if (graph_ok && !every_layer) {
+        if (graph_ok && !every_layer && !window_graph_host_leg) {
             std::fprintf(stderr,
                          "[graph] skipped: layer needs host fetch (pool cannot hold every layer; "
                          "the split path's stream sync is illegal inside a capture)\n");

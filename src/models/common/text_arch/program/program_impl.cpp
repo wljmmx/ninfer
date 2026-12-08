@@ -115,7 +115,12 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
       // Qwen4Exp's n-gram embedding is Host-driven: a window hashes on the Host, reads the table
       // from disk and uploads the result, so a captured graph would replay the first window's
       // embedding for every step. A model that declares PLE therefore runs eager, and says so once.
-      use_cuda_graph(plan.use_cuda_graph && !parameters_in.model.config().text.ple),
+      // P4.3'': with NINFER_WINDOW_GRAPH the engine stages that window on the near side of the
+      // graph (Strata `ple_stage_token`, a capture-stable `emb_dev`), which is what lets the
+      // round's body be captured at all; the experiment opts in explicitly.
+      use_cuda_graph(plan.use_cuda_graph &&
+                     (!parameters_in.model.config().text.ple ||
+                      std::getenv("NINFER_WINDOW_GRAPH") != nullptr)),
       causal_scoring(plan.causal_scoring), kv_payload_bytes(plan.persistent.kv_payload_bytes),
       kv_logical_page_groups(plan.logical_page_groups != 0 ? plan.logical_page_groups
                                                           : plan.main_page_groups),
