@@ -22,7 +22,7 @@ CPU 0、日志停在 `[experts] host tier` 之后，只能硬关机。**修复�
 ## 1 仓库 / 环境 / 产物
 
 - 仓库：`H:\TeleAgentWorks\repo`（junction → `H:\TeleAgentWorks\ninfer-4090-port\infer`）。
-  HEAD = `e3d9d73f6`（fix(runtime): 启动内存准入守卫；含本会话文档/登记/HTML 改动，工作区干净）。此前三条：
+  守卫提交 = `6685e21ba`（fix(runtime): 启动内存准入守卫；含本会话文档/登记/HTML 改动，工作区干净）。其前三条：
   `4fb98d6e6`（pivot-at-commit 否证 + prefill 上传源证据）、`322f55373`（gate3 指向新 v6）、
   `af14b2dfa`（新 v6 PPL 验证）。
 - 构建（Windows，必须先进 vcvars64）：
@@ -176,7 +176,7 @@ CPU 0、日志停在 `[experts] host tier` 之后，只能硬关机。**修复�
 - [x] 新 v6 加载验证（24-id 逐位、96-id sha `631CC9FD…`、PPL 58.1452 + dump `e54f9cb1…`、decode 33.2 / prefill 37.9）
 - [x] 计划 HTML 同步（P4.3/P4.4 改为 P4.3''/P4.4''，新增 P12 phase）
 - [x] P4.2e 启动内存守卫：代码 + 单测（`ok`）+ 引擎重编译（17:35）+ host-budget §14
-- [x] 提交（守卫 + 文档）：`e3d9d73f6`
+- [x] 提交（守卫 + 文档）：`6685e21ba`
 - [ ] 恢复后第一轮 GPU 验证（默认/static 96 token + 守卫日志 + gate3 PPL + 96-id + gate_tests + audit）
 
 ## 9 关键决策记录（为什么是现在这条路线）
