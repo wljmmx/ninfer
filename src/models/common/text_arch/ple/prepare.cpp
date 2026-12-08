@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <limits>
 #include <mutex>
@@ -80,6 +81,8 @@ struct PlePrepareService::Impl {
     const std::int32_t eos;
     const PlePrepareOptions options;
     mutable std::mutex mutex;
+    // Wakes a caller blocked in wait() as soon as a window leaves Preparing (publish or failure).
+    mutable std::condition_variable status_cv;
     std::vector<Window> windows;
     ple_detail::RowReader reader;
     std::vector<std::thread> workers;
@@ -219,7 +222,8 @@ struct PlePrepareService::Impl {
             }
         }
         reader.pump();
-        bool more = false;
+        bool more      = false;
+        bool published = false;
         for (std::uint32_t i = 0; i < windows.size(); ++i) {
             auto& w = windows[i];
             if (!w.allocated) continue;
@@ -228,19 +232,25 @@ struct PlePrepareService::Impl {
                 w.status    = PlePrepareStatus::Failed;
                 w.cancelled = true;
                 more        = true;
+                published   = true;
             }
             w.drained    = (!w.cancelled || w.cancel_applied) && (!w.bound || reader.drained(i));
             bool planned = true;
             for (std::uint32_t b = 0; b < w.batch; ++b)
                 planned &= w.planned[b] >= (w.sealed ? w.valid[b] : w.known[b]);
-            if (!w.cancelled && w.sealed && planned && !reader.pending(i))
-                w.status = PlePrepareStatus::HostReady;
+            if (!w.cancelled && w.sealed && planned && !reader.pending(i) &&
+                w.status != PlePrepareStatus::HostReady) {
+                w.status  = PlePrepareStatus::HostReady;
+                published = true;
+            }
             if (!w.cancelled && !planned) more = true;
             if (stopping && w.drained) {
                 if (w.bound) reader.release(i);
                 w.bound = w.allocated = false;
+                published = true;
             }
         }
+        if (published) status_cv.notify_all();
         return more || reader.runnable();
     }
 
@@ -266,6 +276,7 @@ struct PlePrepareService::Impl {
                 // The worker exits here. Outstanding kernel reads only target reader-owned slabs.
                 w.drained = true;
             }
+            status_cv.notify_all();
         }
     }
 };
@@ -378,11 +389,22 @@ void PlePrepareService::cancel(PleTicket ticket) {
     w.cancel_applied = bool(p.fatal);
     w.drained        = bool(p.fatal);
     p.reader.wake();
+    p.status_cv.notify_all();
 }
 
 PleWindowSnapshot PlePrepareService::poll(PleTicket ticket) const {
     std::lock_guard lock(impl_->mutex);
     return Impl::snapshot(impl_->get(ticket));
+}
+
+PleWindowSnapshot PlePrepareService::wait(PleTicket ticket, std::uint64_t timeout_us) const {
+    auto& p = *impl_;
+    std::unique_lock lock(p.mutex);
+    auto& w = p.get(ticket);
+    if (w.status == PlePrepareStatus::Preparing)
+        p.status_cv.wait_for(lock, std::chrono::microseconds(timeout_us),
+                             [&w] { return w.status != PlePrepareStatus::Preparing; });
+    return Impl::snapshot(w);
 }
 
 PleHostEmbedding PlePrepareService::embedding(PleTicket ticket) const {

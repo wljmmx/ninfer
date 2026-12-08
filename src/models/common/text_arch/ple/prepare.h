@@ -111,6 +111,9 @@ public:
     void seal(PleTicket, std::span<const std::uint32_t> valid_columns);
     void cancel(PleTicket);
     [[nodiscard]] PleWindowSnapshot poll(PleTicket) const;
+    // Blocks until the ticket leaves Preparing, or the timeout expires. Woken by the worker the
+    // moment it publishes (HostReady) or fails; the returned snapshot is what poll would say.
+    [[nodiscard]] PleWindowSnapshot wait(PleTicket, std::uint64_t timeout_us) const;
     [[nodiscard]] PleHostEmbedding embedding(PleTicket) const;
     // Requires a terminal, Host-drained window and no external users of its output.
     // Invalidates the handle immediately; worker reclamation makes its slot available again.

@@ -532,7 +532,8 @@ void PleTextStage::ensure_ready(CudaExecutionView execution) {
     };
     const auto deadline = std::chrono::steady_clock::now() + kWindowDeadline;
     for (;;) {
-        const auto state = gpu_->host().poll(*ticket_);
+        // Woken by the worker the moment it publishes; the 1 ms slice only bounds a stuck worker.
+        const auto state = gpu_->host().wait(*ticket_, 1000);
         if (state.status == PlePrepareStatus::Failed) {
             const auto error = state.error;
             ticket_.reset();
@@ -547,7 +548,6 @@ void PleTextStage::ensure_ready(CudaExecutionView execution) {
             ticket_.reset();
             throw std::runtime_error("PLE stage: the window did not reach the Host in time");
         }
-        std::this_thread::sleep_for(std::chrono::microseconds(200));
     }
     ready_ = true;
     const double ready_ms = mark();

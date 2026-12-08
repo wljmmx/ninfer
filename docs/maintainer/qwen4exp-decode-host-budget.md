@@ -572,3 +572,40 @@ preheat 对 I/O 超时打印 `[preheat] fatal:` 并重抛（不再逐 bank 重�
 重启后先 `NINFER_HOST_FILL_THREADS=1 NINFER_IO_JOIN_TIMEOUT_MS=15000` 跑 96 smoke → 512 →
 `gate3 -Model all -Ppl`，96/512 ids 逐位与门禁全绿后把 P4.2f 登记为完成。
 **实测（2026-12-08 23:0x，重启恢复后）**：static+wg 96 smoke 全程 `[preheat] bank i/144` → `144/144`，`[pivot] … total=2579.9 ms`，`[graph] capture measured +29.8 MiB (allowance 12.0 MiB: exceeded by 17.8 MiB)`，`prefill 53.8 / decode 58.8 tok/s`，ids `631CC9FD…EDE` 逐位；512 臂 `prefill 55.2 / decode 61.1`、tail6 15.6 ms、ids `4BAF6CB2…CCA0` 逐位（此前同臂在 preheat 后 0 日志挂死）。`gate3 -Model all -Ppl` → **GATE OK**（22.4 / 216.5 / 42.2 exact，PPL 58.1452 dump `e54f9cb1…`）；`gate_tests` 6/6 PASS；无残留进程。代价：`NINFER_HOST_FILL_THREADS=1` 时 preheat 30.6–32.0 s（0.92–0.96 GB/s）；默认多线程待后续 A/B（修复保证任何 stall 都会以超时错误退出而不是阻塞）。
+
+## 十六、PLE 窗口唤醒：把 `sleep_for(200µs)` 换成条件变量（P4.4a，2026-12-09 凌晨）
+
+**背景**：P4.3'' 窗口图把 `host_submit` 从 10–19 ms 降到 2–8 ms 后，eager 与 wg 臂的核间隙
+`gap=5.83 ms` 成为第一目标（§6.10 kernel 预算）。按「层边界 / kernel 前后 / host 段」切分后，
+4–5.5 ms 全部落在 `program.submit` 到第一个 kernel 之前，其中 PLE staging（窗口准备+上传）占 ~4 ms；
+kernel 之间只有 1–2 µs。
+
+**测量（临时探针，已回滚）**：`[ple-t]` 显示 decode 窗 `seal+wait` 3–6 ms；再加 worker 侧追踪
+（`[ple-w] seal->ready`）发现 **worker 本身只用 0.01–1.3 ms**（prefill 窗 3.9–7.4 ms），矛盾指向
+调用侧等待。最终一击：`[ple-t] polls=1 slept=13.055 ms` —— `ensure_ready` 的
+`std::this_thread::sleep_for(std::chrono::microseconds(200))` 在 Windows 默认计时器粒度下实际睡
+**1–15.6 ms**。PLE staging 的"3–6 ms"主要是这一觉，不是读盘、不是哈希、不是上传。
+排除项：`NINFER_PLE_DIRECT_IO=1`/关 prefetch 均中性（58.5/57.2 tok/s，基线同级）；R: 卷 4 KiB
+随机 buffered 读实测 97 µs/次，磁盘不是来源；windows 统计（rows=16/窗）与热点命中一致。
+
+**修复**：`PlePrepareService` 增加 `std::condition_variable status_cv`（tick 的状态迁移、Failed、
+停 worker、`cancel()` 都 `notify_all`），新增 `PleWindowSnapshot wait(PleTicket, timeout_us)`
+（`wait_for` 谓词：`status != Preparing`）；`ensure_ready` 改调 `gpu_->host().wait(*ticket_, 1000)`
+并删掉 200 µs 轮询。1 ms 超时只作为坏 worker 的兜底，不再是稳态路径。
+
+**实测（static 永久划分 + profile_long + 新 v6 工件）**：
+
+| 臂 | 修复前 | 修复后 | ids |
+|---|---|---|---|
+| 96-token wg | 58.0 tok/s（submit 4.6–5.0 ms） | **84.6 tok/s**（submit 0.3–0.4 ms、token 10.7–11.2 ms） | `631CC9FD…EDE` 逐位 |
+| 512-token wg | 61.1 tok/s（submit ~4.6 ms） | **96.0 tok/s**（submit 0.1–0.2 ms、token 9.3–9.9 ms） | `4BAF6CB2…CCA0` 逐位 |
+| 96-token 真 eager | 58.1/60 tok/s | **77.9 tok/s**（submit 5.8–6.4 ms） | `631CC9FD…EDE` 逐位 |
+
+门禁：`gate3.ps1 -Model all -Ppl` **GATE OK**（qwen4exp 24.0 / moe35b 230.4 / dense27b 50.8，
+PPL 58.1452 dump `e54f9cb14ec24e33`）；`gate_tests.ps1` 6/6 PASS；`audit_model_boundaries` 0 violation。
+注意 A/B 口径：`NINFER_WINDOW_GRAPH=0` 仍算"设了变量"（`getenv` 非空即开窗口图通道），真 eager 臂必须
+**不设该变量**。
+
+**剩余**：WG 臂 wg512 已达 96.0 tok/s（约 9.6 ms/token），离 100 tok/s 还差 ~3.5%；下一步按 §6.10
+预算走 kernel 时间（lin_group 1.61 ms/轮、gate_up+down 2.69 ms/轮、q5_simt 1.06 ms/轮），并补
+`NINFER_HOST_FILL_THREADS` 默认多线程 preheat A/B（当前单线程 30–32 s 只影响启动）。

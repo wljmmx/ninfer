@@ -7,9 +7,11 @@
 
 ## 0 一句话状态
 
-qwen4exp 单流 decode 当前最好实测：**static 臂匹配 profile 时 13.2 ms/token = 75.7 tok/s**（512-token 生成稳态），
+qwen4exp 单流 decode 当前最好实测：**512-token wg（窗口图）96.0 tok/s**（2026-12-09 00:1x，PLE 唤醒修复后，9.3–9.9 ms/token；96-token wg 84.6、96 真 eager 77.9），
 96-token 门禁口径 35.8 tok/s（含 pivot 摊销），**默认臂 gate3 GATE OK**（qwen4exp 21.9–23.3 / moe35b 218–240 /
-dense27b 46.6–49.6 / PPL 58.1452、dump `e54f9cb14ec24e33`）。距离 100 tok/s 还差 ~3.2 ms/token。
+dense27b 46.6–49.6 / PPL 58.1452、dump `e54f9cb14ec24e33`）。距离 100 tok/s 还差 ~0.5 ms/token。
+
+**2026-12-09 00:1x P4.4a（gap 归因第一刀）完成并门禁全绿**：`[ple-t] polls=1 slept=13.055 ms` 揭示 `ensure_ready` 的 `sleep_for(200µs)` 在本机 Windows 计时器粒度下实际睡 1–15.6 ms（worker 本身 0.01–1.3 ms）⇒ `PlePrepareService` 加条件变量 `status_cv` + `wait(PleTicket, timeout_us)`，`ensure_ready` 改事件等待。实测：96 wg 58.0→**84.6**、512 wg 61.1→**96.0** tok/s（submit 4.6–5.0→0.1–0.4 ms）、96 真 eager 58.1→**77.9**；ids 全逐位（`631CC9FD…EDE`/`4BAF6CB2…CCA0`）；`gate3 -Model all -Ppl` **GATE OK**（24.0/230.4/50.8、PPL 58.1452）、`gate_tests` 6/6、audit 0。详见 host-budget §16、登记 P4.4a。A/B 口径：`NINFER_WINDOW_GRAPH=0` 仍算设了变量（真 eager 必须不设）。
 路线已按用户 m11486 更正：Strata 参考从 hy4（**混元4，引错**）改为**主引擎 verify-window graph**；
 新 v6 artifact 已重转并逐位验证通过（见 §1）。
 **P4.2e 启动内存守卫已完成并 GPU 实测通过**（2026-12-08 重启恢复后）：默认臂守卫行
@@ -24,7 +26,7 @@ audit 0、无残留进程、无卡死。提交 `6685e21ba`。**P4.2b 已实现�
 - 仓库：`H:\TeleAgentWorks\repo`（junction → `H:\TeleAgentWorks\ninfer-4090-port\infer`）。
   守卫提交 = `6685e21ba`（fix(runtime): 启动内存准入守卫；含本会话文档/登记/HTML 改动，工作区干净）。其前三条：
   `4fb98d6e6`（pivot-at-commit 否证 + prefill 上传源证据）、`322f55373`（gate3 指向新 v6）、
-  `af14b2dfa`（新 v6 PPL 验证）。P4 推进提交：`2b2208fc7`（P4.2b pivot 移到 prefill 解析后）、`ba65d70b4`（P4.2d profile 工具）、`1a1614d29`（P4.3'' token-window 捕获基线）；P4.3'' 修复集（PLE lane 重置 + `present()` 守卫 + 文档）见最新提交 `1ef56d783`（`fix(moe): reset PLE lanes after the token-graph capture dry run`）。 后续提交：`99dddeffe`（`perf(linear): make the Q6_K decode dot branch-free`，bench 位级 PASS、96 臂 decode 45.8→55.8）、`e6a62fec4`（`fix(artifact): bound every overlapped read join and fail fast on a stalled volume`，V13-AU/P4.2f，待重启验收）。
+  `af14b2dfa`（新 v6 PPL 验证）。P4 推进提交：`2b2208fc7`（P4.2b pivot 移到 prefill 解析后）、`ba65d70b4`（P4.2d profile 工具）、`1a1614d29`（P4.3'' token-window 捕获基线）；P4.3'' 修复集（PLE lane 重置 + `present()` 守卫 + 文档）见最新提交 `1ef56d783`（`fix(moe): reset PLE lanes after the token-graph capture dry run`）。 后续提交：`99dddeffe`（`perf(linear): make the Q6_K decode dot branch-free`，bench 位级 PASS、96 臂 decode 45.8→55.8）、`a1552c803`（`fix(artifact): bound every overlapped read join and fail fast on a stalled volume`，V13-AU/P4.2f）、`46b2bf98e`（P4.2f 重启验证文档）、`d0bd6fdb4`（wg96 kernel 预算）、`eb1207a9d`（a2 范围修正/否证）。本次提交 = P4.4a（`perf(ple): wake the window waiter instead of polling with sleep`，含 host-budget §16、登记 P4.4a、HTML chip、本交接更新）。
 - 构建（Windows，必须先进 vcvars64）：
   `cmd /c "call H:\vs_ide\VC\Auxiliary\Build\vcvars64.bat > nul && cmake --build build-win --target ninfer -j 12"`
   → `build-win\apps\ninfer.exe`。`build-win\apps\ninfer.map` 可用于栈地址解析。
