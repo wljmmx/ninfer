@@ -57,7 +57,7 @@ $gate_env = 'NINFER_UPLOAD_TURNS=8;NINFER_UPLOAD_STAGE=1;NINFER_EXPERT_LAYER_WIN
 $Models = [ordered]@{
     qwen4exp = @{
         Tag      = 'qwen4exp'
-        Artifact = 'R:\model\qwen4exp\qwen4exp-iq3_xxs-v6.ninfer'
+        Artifact = 'R:\model\qwen3_8_flash_next_iq3xxs\qwen3_8_flash_next_iq3xxs_v6.ninfer'
         Args     = '--prompt "The capital of France is" --max-new 24 --greedy --kv-dtype fp8 --max-context 2048 --print-token-ids'
         Env      = $gate_env
         Expect   = '760 1156 369 9859 264 4145 3296 883 264 328 895 938 5968 1 318 7949 4816 310 381 264 82170 364 328 895'
@@ -84,7 +84,7 @@ $Models = [ordered]@{
 }
 
 $PplGate = @{
-    Artifact = 'R:\model\qwen4exp\qwen4exp-iq3_xxs-v6.ninfer'
+    Artifact = 'R:\model\qwen3_8_flash_next_iq3xxs\qwen3_8_flash_next_iq3xxs_v6.ninfer'
     Text     = 'D:\ninfer-rtx4090\n4_q1.txt'
     Expect   = 58.1452
     Sha256   = 'e54f9cb14ec24e33'
