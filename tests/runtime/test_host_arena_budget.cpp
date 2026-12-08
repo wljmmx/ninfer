@@ -8,8 +8,10 @@
 
 #include "runtime/engine/host_arena_budget.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <optional>
 
 namespace {
@@ -77,6 +79,87 @@ void test_the_answer_never_exceeds_the_candidate() {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------
+// The startup memory guard (2026-12-08). The pin the host tier asks for is the largest allocation the
+// process makes; asking for it against a machine that cannot back it is the deadlock that has
+// hard-cycled this box twice. These tests pin the arithmetic that decides whether the attempt happens
+// at all: it never invents memory, it never turns an unreadable snapshot into a refusal, and a
+// measured zero allows nothing.
+using ninfer::runtime::HostMemoryFacts;
+using ninfer::runtime::host_pin_admitted;
+using ninfer::runtime::host_pin_allowance;
+using ninfer::runtime::host_pin_guarded;
+using ninfer::runtime::host_pin_measurable;
+using ninfer::runtime::kHostGuardCommitReserve;
+using ninfer::runtime::kHostGuardPhysicalReserve;
+
+void test_a_healthy_snapshot_admits_a_29_gib_pin() {
+    HostMemoryFacts facts;
+    facts.phys_avail_bytes      = 50 * kGib;
+    facts.commit_headroom_bytes = std::uint64_t{199} * kGib;
+    check(host_pin_measurable(facts), "a measured snapshot is measurable");
+    check(host_pin_allowance(facts) == 38 * kGib, "allowance is the physical reserve");
+    check(host_pin_admitted(29 * kGib, facts), "a healthy box takes a 29 GiB pin");
+    check(!host_pin_admitted(40 * kGib, facts), "a pin past the allowance is refused");
+}
+
+void test_a_low_free_ram_snapshot_allows_nothing() {
+    HostMemoryFacts facts;
+    facts.phys_avail_bytes      = 11 * kGib; // measured on the box at the second wedge
+    facts.commit_headroom_bytes = std::uint64_t{90} * kGib;
+    check(host_pin_allowance(facts) == 0, "free RAM under the reserve allows no pin");
+    check(host_pin_guarded(29 * kGib, facts) == 0, "the guarded ask is the allowance");
+    check(!host_pin_admitted(1, facts), "a zero allowance refuses every pin");
+}
+
+void test_a_low_commit_snapshot_clamps_the_pin() {
+    HostMemoryFacts facts;
+    facts.phys_avail_bytes      = 50 * kGib;
+    facts.commit_headroom_bytes = std::uint64_t{6} * kGib; // the page file is nearly full
+    check(host_pin_allowance(facts) == 2 * kGib, "commit headroom past its reserve governs");
+    check(host_pin_guarded(29 * kGib, facts) == 2 * kGib, "the guard never asks past commit");
+    check(!host_pin_admitted(3 * kGib, facts), "a pin past commit is refused");
+}
+
+void test_the_reserves_are_exact_boundaries() {
+    HostMemoryFacts facts;
+    facts.phys_avail_bytes = kHostGuardPhysicalReserve;
+    check(host_pin_allowance(facts) == 0, "exactly the physical reserve allows nothing");
+    facts.phys_avail_bytes = kHostGuardPhysicalReserve + 1;
+    check(host_pin_allowance(facts) == 1, "one byte past the reserve is one byte");
+    facts.phys_avail_bytes      = 50 * kGib;
+    facts.commit_headroom_bytes = kHostGuardCommitReserve;
+    check(host_pin_allowance(facts) == 0, "exactly the commit reserve allows nothing");
+}
+
+void test_an_unreadable_snapshot_keeps_the_ask() {
+    HostMemoryFacts facts; // neither measurement
+    check(!host_pin_measurable(facts), "no measurement is not measurable");
+    check(host_pin_allowance(facts) == std::numeric_limits<std::uint64_t>::max(),
+          "no measurement invents no limit");
+    check(host_pin_admitted(29 * kGib, facts), "the full ask stands when the box cannot be read");
+    check(host_pin_guarded(29 * kGib, facts) == 29 * kGib, "the guarded ask is the ask");
+}
+
+void test_an_unreadable_commit_still_uses_physical_ram() {
+    HostMemoryFacts facts;
+    facts.phys_avail_bytes = 20 * kGib; // commit accounting missing
+    check(host_pin_allowance(facts) == 8 * kGib, "physical RAM alone still bounds the ask");
+    check(host_pin_admitted(8 * kGib, facts), "the boundary is admitted");
+    check(!host_pin_admitted(9 * kGib, facts), "past it is refused");
+}
+
+void test_the_guard_never_grows_the_ask() {
+    HostMemoryFacts facts;
+    facts.phys_avail_bytes      = 50 * kGib;
+    facts.commit_headroom_bytes = std::uint64_t{199} * kGib;
+    for (std::uint64_t ask = 0; ask <= 40 * kGib; ask += kGib) {
+        check(host_pin_guarded(ask, facts) <= ask, "the guard never exceeds the ask");
+        check(host_pin_guarded(ask, facts) == std::min(ask, host_pin_allowance(facts)),
+              "the guarded value is the minimum of ask and allowance");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -86,6 +169,13 @@ int main() {
     test_an_unknown_budget_keeps_the_ask();
     test_an_exact_ask_is_never_clamped();
     test_the_answer_never_exceeds_the_candidate();
+    test_a_healthy_snapshot_admits_a_29_gib_pin();
+    test_a_low_free_ram_snapshot_allows_nothing();
+    test_a_low_commit_snapshot_clamps_the_pin();
+    test_the_reserves_are_exact_boundaries();
+    test_an_unreadable_snapshot_keeps_the_ask();
+    test_an_unreadable_commit_still_uses_physical_ram();
+    test_the_guard_never_grows_the_ask();
     if (failures == 0) { std::printf("ok\n"); }
     return failures == 0 ? 0 : 1;
 }

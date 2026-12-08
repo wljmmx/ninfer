@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <optional>
 
 namespace ninfer::runtime {
@@ -178,6 +179,70 @@ inline HostTierChoice choose_host_tier_mode(const HostTierFacts& facts, const ch
                         : "auto: payload exceeds RAM; the mapped alias is still worth 2x prefill (ledger 96)";
     choice.want_bytes = usable;
     return choice;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// The startup memory guard, 2026-12-08.
+//
+// THE WEDGE THIS EXISTS FOR. Twice the box has parked on `LoadModel` while it asked for a 29-30 GiB
+// pinned host tier: free memory was already low, the mapped registration exhausted the WDDM budget,
+// and every thread of the process (and, once the desktop's own budget was gone, the desktop) stopped
+// making progress in a kernel wait. There is no reboot-free recovery; the box had to be hard-cycled.
+// The ask does not have to deadlock to be fatal - at this size it stalls long enough under commit
+// pressure that nothing can tell it apart from one. The lesson is that the pin must not be TRIED
+// against a machine that cannot back it: a clean refusal is the only acceptable failure mode.
+//
+// The rule below is deliberately arithmetic, and errs in the two directions that cannot hurt:
+//   - it never grows an ask - the guarded value is the minimum of the ask and the allowance;
+//   - it refuses only when the CURRENT snapshot proves the pin cannot be backed. A platform that
+//     cannot report its memory keeps the whole ask, because unreadable is not empty (the same rule
+//     the commit clamp above already follows).
+//
+// The reserves are not tuning knobs: 12 GiB of physical RAM is what the OS, the page cache the
+// artifact fill reads through, and the rest of the process need to stay responsive; 4 GiB of commit
+// headroom is what the staging ring, the per-layer KV pages and the loader still allocate after the
+// tier's pages are committed and locked.
+struct HostMemoryFacts {
+    std::uint64_t                phys_avail_bytes = 0;    // ullAvailPhys; 0 = not measured
+    std::optional<std::uint64_t> commit_headroom_bytes;   // nullopt = no commit accounting
+};
+
+inline constexpr std::uint64_t kHostGuardPhysicalReserve = 12ull << 30;
+inline constexpr std::uint64_t kHostGuardCommitReserve   = 4ull << 30;
+
+// The largest pinned block the snapshot supports. UINT64_MAX means "not measurable, do not clamp"
+// (see host_pin_measurable); a measured zero means nothing may be pinned at all right now.
+inline std::uint64_t host_pin_allowance(const HostMemoryFacts& facts) {
+    std::uint64_t allowance = std::numeric_limits<std::uint64_t>::max();
+    if (facts.phys_avail_bytes != 0) {
+        allowance = facts.phys_avail_bytes > kHostGuardPhysicalReserve
+                        ? facts.phys_avail_bytes - kHostGuardPhysicalReserve
+                        : 0;
+    }
+    if (facts.commit_headroom_bytes.has_value()) {
+        const std::uint64_t commit = facts.commit_headroom_bytes.value();
+        const std::uint64_t backed =
+            commit > kHostGuardCommitReserve ? commit - kHostGuardCommitReserve : 0;
+        allowance = std::min(allowance, backed);
+    }
+    return allowance;
+}
+
+inline bool host_pin_measurable(const HostMemoryFacts& facts) {
+    return facts.phys_avail_bytes != 0 || facts.commit_headroom_bytes.has_value();
+}
+
+// The guarded size: the ask clipped to what the snapshot supports, never invented beyond it.
+inline std::uint64_t host_pin_guarded(std::uint64_t bytes, const HostMemoryFacts& facts) {
+    return host_pin_measurable(facts) ? std::min(bytes, host_pin_allowance(facts)) : bytes;
+}
+
+// The caller's admission question. A REFUSAL is the case the guard exists for: the snapshot cannot
+// back the pin, so the caller must not attempt it (for a mapped static-seat tier there is no safe
+// smaller form - the seat plan owns those bytes). When the facts cannot be measured the answer is
+// true: keep the ask, and never turn an unreadable snapshot into a refusal.
+inline bool host_pin_admitted(std::uint64_t bytes, const HostMemoryFacts& facts) {
+    return !host_pin_measurable(facts) || bytes <= host_pin_allowance(facts);
 }
 
 } // namespace ninfer::runtime

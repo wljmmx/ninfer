@@ -488,3 +488,61 @@ on 臂最小 32.7——差值方向与"谁先跑"完全一致。⇒ §八 的 +3
   ③ 报告逐对差的均值与 sd，n≥6 才下结论；④ 单进程内的时间戳分解（`[stage]` / `[route]`）不受此限。
 - 复现材料：`.temp/p48_attrib.ps1`、`.temp/p48_pair.ps1`、`.temp/p48/attribution.csv`、
   `.temp/p48/pairs.csv`、`.temp/p48/*.log`。
+---
+
+## 十四、启动内存准入守卫（2026-12-08，硬性安全门）
+
+两次整机卡死的共同形态已经查清：`LoadModel` 在主机专家层上申请 **29–30 GiB 的 pinned 块**
+（static-seat 形态还是 registered-mapped，即 WDDM 共享预算也要交），而当时空闲物理内存已被
+页缓存/残留进程压到 ~11 GiB。分配路径先 `VirtualAlloc(MEM_COMMIT)` 再 `cudaHostRegisterMapped`
+整段——commit 压力下这一步把线程全部停在内核等待里（CPU 0、日志停在 `[experts] host tier` 之后），
+WDDM 预算耗尽后连桌面一起卡，**只能硬关机**。这不是第一次：上一轮 16:36 的同形态 run 也是同样位置。
+
+结论：**29 GiB 级 pin 不能在机器背不动时"试一试"**。试一次的代价是整机不可恢复，而可接受的
+失败形态只有一个——启动前按当前快照明确拒绝。修复落在两层：
+
+### 14.1 纯函数规则（`src/runtime/engine/host_arena_budget.h`）
+
+新增 `HostMemoryFacts{phys_avail_bytes(0=不可测), commit_headroom_bytes(nullopt=不可测)}`，
+两个 reserve 是硬编码常量、不是旋钮：
+
+- `kHostGuardPhysicalReserve = 12 GiB`：留给 OS、artifact fill 读穿的页缓存、进程其余部分；
+- `kHostGuardCommitReserve = 4 GiB`：留给 staging ring、逐层 KV 页、loader 在 tier 之后的分配。
+
+`host_pin_allowance(facts) = min(phys>12G?phys-12G:0, commit>4G?commit-4G:0)`；
+两个都不可测时返回 `UINT64_MAX`（**读不到不等于零，不据此拒绝**）。
+`host_pin_admitted(bytes, facts)`、`host_pin_guarded(bytes, facts)` 只做这一条算术：
+守卫值 = min(ask, allowance)，**永不放大**。
+
+### 14.2 准入点（`src/runtime/engine/model_instance.cpp`，主机层构造）
+
+快照只取一次（`current_free_host_bytes()` + `current_commit_headroom_bytes()`，日志行
+`[ctl] host memory guard: free phys=… | commit headroom=… | allowance=… | pin ask=…`），
+所有 pinned 形态（默认前缀 pin、`NINFER_HOST_PIN_GIB`、`NINFER_HOST_FULL_PIN`）共用 `admit_pin()`：
+
+| 形态 | 快照背不动时 |
+| --- | --- |
+| mapped alias（`NINFER_TIER_ALIAS` / `NINFER_HOST_STATIC_SEATS`） | **拒绝**并给出数字：seat plan 拥有那些 pinned 字节，部分 pin 是坏数据而不是更小 |
+| `NINFER_EXPERT_HOST_ARENA_MB` 显式命名 | **拒绝**（P0.3：命名的实验不得静默换尺寸） |
+| 默认 pinned（plain） | 打印一行守卫日志，改用 **pageable 块**（只占地址空间、无 Device alias），不 attempt pin |
+
+pageable 回退的 commit 是逐槽的，失败会以 `host expert arena: commit failed` 干净抛出，
+不会停在驱动里。
+
+### 14.3 为什么这是"逻辑修复"而不是调参
+
+- 守卫只**减小** ask，不改变健康机器上的任何布局：50 GiB 空闲时 allowance = 38 GiB ≥ 29.97 GiB
+  ask，static 臂照旧 49,024 个座位、`device_accessible=1`。
+- 拒绝发生在分配**之前**，因此不会再出现"提交了几十 GiB 才发现背不动"的不可恢复态。
+- 无平台快照（非 Windows 或查询失败）时行为与旧版完全一致（保留全量 ask），不会把不可测读成零。
+
+### 14.4 验证
+
+- 新增单测（`tests/runtime/test_host_arena_budget.cpp`，纯 CPU）：健康快照接受 29 GiB、拒绝 40 GiB；
+  空闲 11 GiB → allowance 0、拒绝任何 pin；commit 6 GiB → allowance 2 GiB；reserve 边界精确；
+  双不可测 → 保留全量 ask；commit 不可测时仍受物理 RAM 约束；guarded 永不放大。`ninfer_host_arena_budget_test` → `ok`。
+- 引擎全量重编译通过（`build-win\apps\ninfer.exe` 2026-12-08 17:35）。
+- **GPU 实测被阻断**：本轮两次整机卡死留下的 `ninfer.exe` 进程（PID 8168/42524）无法回收，
+  桌面处于"无法关机"状态；按用户要求先完成逻辑修复，不在该状态下继续 GPU 实验。
+  恢复后第一件事：默认臂 + static 臂各 96 token（必须看到 `[ctl] host memory guard` 行数字），
+  再 `gate3.ps1 -Ppl`，PPL 阈值 1200 s。

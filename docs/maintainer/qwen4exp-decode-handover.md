@@ -10,16 +10,21 @@
 qwen4exp 单流 decode 当前最好实测：**static 臂匹配 profile 时 13.2 ms/token = 75.7 tok/s**（512-token 生成稳态），
 96-token 门禁口径 35.8 tok/s（含 pivot 摊销），**默认臂 gate3 GATE OK**（qwen4exp 21.9–23.3 / moe35b 218–240 /
 dense27b 46.6–49.6 / PPL 58.1452、dump `e54f9cb14ec24e33`）。距离 100 tok/s 还差 ~3.2 ms/token。
-路线刚按用户 m11486 更正：Strata 参考从 hy4（**混元4，引错**）改为**主引擎 verify-window graph**；
-v6 artifact 首版重转加载失败（attention 融合几何不被引擎支持）已定位并修 converter，**正在重转第二版**；
-整层 strip capture 试验已否证。下一关键路径见 §5。
+路线已按用户 m11486 更正：Strata 参考从 hy4（**混元4，引错**）改为**主引擎 verify-window graph**；
+新 v6 artifact 已重转并逐位验证通过（见 §1）。
+**当前阻塞不是算法，是整机卡死**：P4.2b 的 static 臂两次在启动阶段把整机挂死——主机专家层申请 29 GiB
+pinned（static 形态还是 registered-mapped）时空闲物理内存已被压到 ~11 GiB，commit/驱动内存管理死锁，
+CPU 0、日志停在 `[experts] host tier` 之后，只能硬关机。**修复已实现**：启动内存准入守卫
+（`host_arena_budget.h` 纯函数 + `model_instance.cpp` 准入 + 单测，见 `qwen4exp-decode-host-budget.md` §14），
+背不动时明确拒绝或退 pageable，不再 attempt pin；引擎已重编译、单测 `ok`。**尚未提交、尚未 GPU 实测**
+（现场仍有两个无法回收的 `ninfer.exe` 僵尸：PID 8168/42524，桌面「无法关机」）。恢复后可执行的步骤见 §5。
 
 ## 1 仓库 / 环境 / 产物
 
 - 仓库：`H:\TeleAgentWorks\repo`（junction → `H:\TeleAgentWorks\ninfer-4090-port\infer`）。
-  HEAD = `e539e7e1f`（docs: strip capture 否证 + P4.1b/P4.2 验收合并），本次会话待提交：
-  （a）`tools/qwen4exp/convert_gguf_to_ninfer.py` 的 IQ4_XS/IQ3_S dequant 修复；
-  （b）本文档 + `qwen4exp-decode-p4-capture-design.md` §6 + 登记册 P4.3/P4.4/P12 + 计划 HTML。
+  HEAD = `e3d9d73f6`（fix(runtime): 启动内存准入守卫；含本会话文档/登记/HTML 改动，工作区干净）。此前三条：
+  `4fb98d6e6`（pivot-at-commit 否证 + prefill 上传源证据）、`322f55373`（gate3 指向新 v6）、
+  `af14b2dfa`（新 v6 PPL 验证）。
 - 构建（Windows，必须先进 vcvars64）：
   `cmd /c "call H:\vs_ide\VC\Auxiliary\Build\vcvars64.bat > nul && cmake --build build-win --target ninfer -j 12"`
   → `build-win\apps\ninfer.exe`。`build-win\apps\ninfer.map` 可用于栈地址解析。
@@ -60,6 +65,7 @@ v6 artifact 首版重转加载失败（attention 融合几何不被引擎支持�
 | P4.2b prefill 收尾 | **待做** | static 臂 prefill −25…30%（27–28.6 vs 36–38）；pivot 需移出计时窗；二次请求 re-pivot 未验 |
 | P4.2c 锁定预算 | 完成（opt-in） | static 臂 mapped 29,073 MiB、默认臂全 pin；`cudaHostRegisterMapped` ≤ BAR1≈32 GiB |
 | P4.2d profile 覆盖 | 发现，协议**待做** | 长生成劣化 = profile 覆盖不足：france96 profile 对 france256 生成只覆盖 84.34%；profile_long 自洽 99.44% |
+| **P4.2e 启动内存守卫** | **实现完成（待提交/待实测）** | 29 GiB pin 在空闲 RAM/commit 不足时是整机死锁源（两次硬关机）：`host_arena_budget.h` 准入算术 + `model_instance.cpp` `admit_pin`；mapped alias/命名尺寸 → 明确拒绝，plain → pageable 回退；健康 50 GiB 时 allowance 38 GiB 不改变布局；单测 13 组 `ok`、引擎重编译通过 |
 | P4.3' 每层 MoE 图 | 完成（中性） | `NINFER_LAYER_GRAPH=1` captures=48/replays=1920、ids 逐位、tail 13.3 vs 13.8 ms（无收益） |
 | 整层 strip 图 | **否证**（§5.11） | layer0 capture 内撞 `expert upload wait`（`expert_cache.cpp:647-655`）⇒ 层内不能有 host 等待 |
 | P4.3'' window graph | **新关键路径**（§6） | Strata 形态：一个 decode window（48 层×T token）一张图；图内 host 等待全用自旋 flag |
@@ -89,10 +95,23 @@ v6 artifact 首版重转加载失败（attention 融合几何不被引擎支持�
 - 登记册 P4.3/P4.4 改判、P12（artifact/路线/工具）新增；计划 HTML 新增 P12 并改写 P4.3/P4.4 chips。
 - strip 实验 WIP 补丁归档 `.temp/p45/strip_wip_20261208.patch`（22,406 B），源码已回滚到 HEAD；工作区只剩 converter 修复与文档改动。
 - 本机已重启、无残留 ninfer 进程、`ninfer.exe` 已按 HEAD 重新构建（`BUILD_OK`）。
+- **启动内存准入守卫（P4.2e，2026-12-08，本会话）**：两次整机卡死（日志停在 `[experts] host tier`、
+  29 GiB pin、空闲物理 11 GiB）的代码级修复。`src/runtime/engine/host_arena_budget.h` 新增
+  `HostMemoryFacts` / `host_pin_allowance` / `host_pin_admitted` / `host_pin_guarded`
+  （物理 reserve 12 GiB、commit reserve 4 GiB；双不可测时保留全量 ask）；`model_instance.cpp`
+  主机层构造处取一次快照并打印 `[ctl] host memory guard: …`，所有 pinned 形态统一走 `admit_pin()`：
+  mapped alias → **拒绝**（带数字的异常）、`NINFER_EXPERT_HOST_ARENA_MB` 命名 → 拒绝、plain → pageable 回退。
+  单测 `tests/runtime/test_host_arena_budget.cpp` 新增 7 组（健康/低内存/低 commit/边界/双不可测/
+  仅物理/不放大）→ `ok`；`ninfer_host_arena_budget_test` + `ninfer` 重编译通过（17:35）。
+  **未提交、未 GPU 实测**（现场两个僵尸 PID 8168/42524 无法回收，桌面无法关机）。
 
 未完成（按优先级）：
-1. ~~新 v6 第二版加载验证~~（已完成：24-id 逐位、96-id sha `631CC9FD…`、decode 33.2 / prefill 37.9）。
-2. **P4.2b**：pivot 移出计时窗（prefill 完成回调/首 token 前 transition）、预填页缓存友好、二次请求 re-pivot；验收 static prefill ≥34–36、decode 不退化、96-id 逐位。
+0. **提交 P4.2e**（代码 + 单测 + 本文档 + host-budget §14 + 登记册），`gate_tests` 全绿。
+1. **恢复后的第一轮验证（必须）**：确认无残留 `ninfer.exe` 且 `nvidia-smi` 干净；默认臂 96 token
+   （日志必须出现 `[ctl] host memory guard` 行且 allowance ≥ 29.97 GiB）；再 static 臂 96 token
+   （`admit_pin` 必须放行；若拒绝，先把页缓存/残留进程清理干净再试）；然后 `gate3.ps1 -Model all -Ppl`
+   （PPL 阈值 1200 s）、96-id 逐位、`gate_tests`、audit 0。
+2. **P4.2b**：pivot 移出计时窗、prefill 上传源（static 臂 SSD 9.5 GB vs 默认 0.01 GB）；验收 static prefill ≥34–36、decode 不退化、96-id 逐位。
 3. **P4.2d**：profile 采集协议（多提示 × ≥目标长度，归一合并）；验收 france/compiler 512 稳态 ≥75 tok/s 且不退化。
 4. **P4.3''**：PLE flag 化 + T=1 window 图（详见 §6.3）；**P4.4''**：异步发射 + PLE window 读并行。
 5. 100 tok/s 收尾：P6.1 rank-major（host 读字节 ≤50 MB）、profile 命中率、prefill 3,000–3,700、35B 覆盖、P10.3 逐层对比、P11 三模型回归。
@@ -142,6 +161,12 @@ v6 artifact 首版重转加载失败（attention 融合几何不被引擎支持�
 6. 性能测量时不要开 `NINFER_STAGE_TIMING` 之外的 fprintf 探针；`[stage] round` 只留稳态窗口，丢弃 warm-up 与 pivot 窗。
 7. A/B 协议（已定）：逐对交替、先丢一次预热、报每对差均值/sd、n≥6；不能拿冷启动首跑当基线（P4.8 教训）。
 8. 每次改动后：`gate3 -Model all -Ppl` + `gate_tests` + `audit_model_boundaries`；库移动/头文件重排必跑 `gate_tests`。提交用 Conventional Commit（`feat/perf/fix/docs/…` 小写）。
+9. **29 GiB 级 pin 不是"试试就知道"的操作（2026-12-08 两次硬关机）**：空闲物理内存低于 allowance
+   （`phys-12 GiB` 与 `commit-4 GiB` 的较小者）时，任何 pinned 请求都可能把整机挂死，且恢复需要硬关机。
+   现在引擎会在分配前拒绝（P4.2e），但**操作侧仍要守**：跑 static/mapped 臂前先确认 `Get-Process ninfer*` 为空、
+   `nvidia-smi` 干净、free 物理 ≥ 45 GiB（static 臂 allowance 需 ≥ 30 GiB），并先看日志里的
+   `[ctl] host memory guard` 行。卡死后的现场不要反复 `nvidia-smi --gpu-reset`/`taskkill`：那只清 GPU 对象，
+   CUDA 栈和残留进程仍会把下一次 init 拖死；能重启就重启，不能重启就先只做纯 CPU 工作（编译/文档/单测）。
 
 ## 8 交接检查单
 
@@ -150,7 +175,9 @@ v6 artifact 首版重转加载失败（attention 融合几何不被引擎支持�
 - [x] §6 路线修正文档 + 登记册 P4.3/P4.4/P12 + 本交接文档
 - [x] 新 v6 加载验证（24-id 逐位、96-id sha `631CC9FD…`、PPL 58.1452 + dump `e54f9cb1…`、decode 33.2 / prefill 37.9）
 - [x] 计划 HTML 同步（P4.3/P4.4 改为 P4.3''/P4.4''，新增 P12 phase）
-- [ ] 提交（converter 修复 + 文档）
+- [x] P4.2e 启动内存守卫：代码 + 单测（`ok`）+ 引擎重编译（17:35）+ host-budget §14
+- [x] 提交（守卫 + 文档）：`e3d9d73f6`
+- [ ] 恢复后第一轮 GPU 验证（默认/static 96 token + 守卫日志 + gate3 PPL + 96-id + gate_tests + audit）
 
 ## 9 关键决策记录（为什么是现在这条路线）
 

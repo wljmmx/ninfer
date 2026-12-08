@@ -887,6 +887,18 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
     // keeps its exact meaning and wins over it.
     const bool mapped_alias = std::getenv("NINFER_TIER_ALIAS") != nullptr ||
                               std::getenv("NINFER_HOST_STATIC_SEATS") != nullptr;
+    // 2026-12-08: THE STARTUP MEMORY GUARD (host_arena_budget.h carries the rule and its unit test).
+    // Twice this box has parked on LoadModel while the host tier asked for a 29-30 GiB pin: the
+    // mapped registration exhausted the WDDM shared budget, and every thread - once the desktop's own
+    // budget went with it, the desktop too - stopped in a kernel wait. That state is unrecoverable
+    // without a hard cycle, so it must not be entered: the snapshot below is taken ONCE, here, and
+    // the pinned admission further down never asks for more than it can back. Unreadable memory is
+    // not empty memory: a platform that cannot report RAM and commit keeps the whole ask.
+    HostMemoryFacts host_facts;
+    host_facts.phys_avail_bytes      = current_free_host_bytes();
+    host_facts.commit_headroom_bytes = current_commit_headroom_bytes();
+    const bool          host_guard_measurable = host_pin_measurable(host_facts);
+    const std::uint64_t host_pin_limit        = host_pin_allowance(host_facts);
     std::uint64_t lock_budget = std::uint64_t{29} << 30;
     {
         if (const char* budget_gib = std::getenv("NINFER_HOST_ARENA_GIB");
@@ -979,19 +991,84 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
             // the routed range, exactly as the pinned path does).
             host_block = allocate_pageable_host_arena(host_ask);
         } else {
-            // V13-AB: the pinned mode no longer locks (or maps) the whole block. It locks a prefix -
-            // three quarters of the grant by default, NINFER_HOST_PIN_GIB names another - and leaves
-            // the tail pageable. Two measured facts decide this: the Device alias a whole mapped block
-            // publishes is worth 397.6 tok/s against 968.6 for the same bytes uploaded, and a refused
-            // 31.6 GiB registration on a 64 GiB box is the reason Strata registers layer slices at
-            // all. `NINFER_HOST_FULL_PIN=1` keeps the old whole-block mapped arm for A/B.
+            // V13-AB: the pinned mode locks a prefix (the whole grant by default; NINFER_HOST_PIN_GIB
+            // names another) and leaves the tail pageable. Two measured facts decide this: the Device
+            // alias a mapped block publishes is worth 397.6 tok/s against 968.6 for the same bytes
+            // uploaded, and a refused 31.6 GiB registration on a 64 GiB box is the reason Strata
+            // registers layer slices at all. `NINFER_HOST_FULL_PIN=1` keeps the whole-block arm.
             const std::uint64_t layers =
                 banks_per_layer == 0
                     ? 1
                     : std::max<std::uint64_t>(1, static_cast<std::uint64_t>(requirements.banks.size()) /
                                                      banks_per_layer);
             const std::uint64_t layer_slice = host_ask / layers;
-            if (std::getenv("NINFER_HOST_FULL_PIN") != nullptr) {
+            const bool full_pin = std::getenv("NINFER_HOST_FULL_PIN") != nullptr;
+            const std::string host_guard_allowance =
+                host_guard_measurable ? std::to_string(host_pin_limit >> 20) + " MiB" : "unknown";
+            std::fprintf(stderr,
+                         "[ctl] host memory guard: free phys=%llu MiB | commit headroom=%s | "
+                         "allowance=%s | pin ask=%llu MiB (reserves 12288 + 4096 MiB)\n",
+                         static_cast<unsigned long long>(host_facts.phys_avail_bytes >> 20),
+                         host_facts.commit_headroom_bytes.has_value()
+                             ? (std::to_string(*host_facts.commit_headroom_bytes >> 20) + " MiB").c_str()
+                             : "unknown",
+                         host_guard_allowance.c_str(),
+                         static_cast<unsigned long long>(host_ask >> 20));
+            std::fflush(stderr);
+            // The one place a pin is admitted. A pin is the largest single allocation the process makes
+            // and it is committed page-file-backed memory; when this snapshot cannot back it the only
+            // safe outcomes are a pageable block (address space only, no Device alias) or a refusal.
+            // The mapped static-seat tier refuses: its seat plan owns the pinned bytes outright, so a
+            // partial pin is corrupt rather than smaller. An explicitly named size refuses too (P0.3:
+            // the caller's error must not be stepped around).
+            const auto admit_pin = [&](std::uint64_t pin_ask, const char* what) -> bool {
+                if (!host_guard_measurable || host_pin_admitted(pin_ask, host_facts)) {
+                    return true;
+                }
+                if (mapped_alias) {
+                    throw std::runtime_error(
+                        std::string("the registered-mapped host tier (") + what +
+                        ") cannot be pinned right now: free physical memory " +
+                        std::to_string(host_facts.phys_avail_bytes >> 20) + " MiB, commit headroom " +
+                        (host_facts.commit_headroom_bytes.has_value()
+                             ? std::to_string(*host_facts.commit_headroom_bytes >> 20) + " MiB"
+                             : std::string("unknown")) +
+                        ", allowance " + std::to_string(host_pin_limit >> 20) + " MiB, ask " +
+                        std::to_string(pin_ask >> 20) +
+                        " MiB. A partial pin cannot back the static seat plan; free memory (or let the "
+                        "page cache drain) and load again. Refusing now is deliberate: a pin this box "
+                        "cannot back is the deadlock that hard-cycles it.");
+                }
+                if (exact_size) {
+                    throw std::runtime_error(
+                        "NINFER_EXPERT_HOST_ARENA_MB names a pinned block of " +
+                        std::to_string(pin_ask >> 20) + " MiB that this snapshot cannot back (allowance " +
+                        std::to_string(host_pin_limit >> 20) +
+                        " MiB); refusing to run the named arm at a different size");
+                }
+                std::fprintf(stderr,
+                             "[ctl] host memory guard: %s pin of %llu MiB exceeds the allowance of %llu "
+                             "MiB - using a pageable block instead (address space only, no Device alias)\n",
+                             what, static_cast<unsigned long long>(pin_ask >> 20),
+                             static_cast<unsigned long long>(host_pin_limit >> 20));
+                std::fflush(stderr);
+                host_block = allocate_pageable_host_arena(host_ask);
+                return false;
+            };
+            std::uint64_t pin_bytes = host_ask;
+            if (!full_pin) {
+                if (const char* pin_gib = std::getenv("NINFER_HOST_PIN_GIB");
+                    pin_gib != nullptr && *pin_gib != '\0') {
+                    // 0 is a real answer here: "lock nothing", i.e. the pageable arm at this same
+                    // grant size. It is how the prefix's own contribution is measured without also
+                    // changing how many slots the tier has.
+                    pin_bytes = std::min<std::uint64_t>(std::strtoull(pin_gib, nullptr, 10) << 30,
+                                                        host_ask);
+                }
+            }
+            if (!admit_pin(pin_bytes, full_pin ? "whole-block" : "tier")) {
+                // host_block is pageable now; the pin line below reports pinned=0.
+            } else if (full_pin) {
                 try {
                     host_block = allocate_host_arena(host_ask, exact_size);
                 } catch (const std::exception& refused) {
@@ -1003,44 +1080,13 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                     host_block = allocate_pageable_host_arena(host_ask);
                 }
             } else {
-                // V13-AD: the plan's base is a SMALL pin and a BIG page: the weights live in ordinary
-                // RAM as one copy and a small staging slab (the uploader's 480 MiB pinned ring) is the
-                // only locked memory. Pinning the weights themselves was this branch's invention and
-                // it is reverted here - measured at the same 31 GiB grant: all pageable 915 tok/s,
-                // all pinned 1.27k, and the 39% is a staging-pipeline problem (memcpy vs DMA overlap),
-                // not a reason to lock 21 GiB and squeeze the page cache the fill reads through.
-                // NINFER_HOST_PIN_GIB still names a prefix for A/B; NINFER_HOST_FULL_PIN keeps the
-                // whole-block mapped arm.
-                std::uint64_t pin_bytes = 0;
-                if (const char* pin_gib = std::getenv("NINFER_HOST_PIN_GIB");
-                    pin_gib != nullptr && *pin_gib != '\0') {
-                    // 0 is a real answer here: "lock nothing", i.e. the pageable arm at this same
-                    // grant size. It is how the prefix's own contribution is measured without also
-                    // changing how many slots the tier has.
-                    const std::uint64_t gib = std::strtoull(pin_gib, nullptr, 10);
-                    pin_bytes = std::min<std::uint64_t>(gib << 30, host_ask);
-                } else {
-                    // P3t'': the uploaded bytes must leave the arena with the copy engine, so the
-                    // whole grant is locked, not a prefix of it. P3t' asked for three quarters
-                    // (`host_ask - host_ask / 4`) and left the tail pageable; with the per-slot
-                    // question the prefix was already a direct DMA source, and every byte still in
-                    // the tail crossed the host twice (fill into pageable RAM, then the driver's
-                    // staging copy out of it before the H2D). Measured on this box at the same
-                    // grant: front 20.6 -> 17.4 ms/layer (staged copies 25 % -> 0 %), prefill
-                    // 1.43k -> 1.70k tok/s, wall 9.0 -> 8.7 s, gate 24/24 and `The` first token on
-                    // every arm. The tail's pageable page-cache headroom is what the old comment
-                    // was protecting; with the pin sized by the tier's own free-RAM reserve
-                    // (`host_for_tier` already subtracted it) the box still holds ~29 GiB of page
-                    // cache for the fill reads, and the measured fill leg does not slow down.
-                    // NINFER_HOST_PIN_GIB still names any prefix for A/B, 0 included.
-                    pin_bytes = host_ask;
-                }
-                pin_bytes = std::min<std::uint64_t>(pin_bytes, host_ask);
                 host_block =
                     allocate_pinned_prefix_host_arena(host_ask, pin_bytes, layer_slice);
                 if (host_block.bytes == 0) {
                     host_block = allocate_pageable_host_arena(host_ask);
                 }
+            }
+            if (!full_pin) {
                 std::fprintf(stderr,
                              "[ctl] host tier pin: pinned=%llu MiB (%.1f of %llu layers) / "
                              "pageable=%llu MiB of %llu MiB granted\n",
