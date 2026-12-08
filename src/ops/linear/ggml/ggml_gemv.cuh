@@ -149,31 +149,31 @@ __device__ __forceinline__ float dot32(const std::uint8_t* block, int group_in_b
         }
         acc = fmaf(dg, acc_code, -mg * acc_x);
     } else if constexpr (TYPE == 2) { // Q6_K
+        // The four sub-cases of a 32-value group differ only in where the low nibble and the
+        // 2-bit high plane sit, and which of the two scale bytes applies. They used to be four
+        // branches per element; the lanes of a warp hold different groups, so a warp with two
+        // sub-cases present ran both bodies serially (measured: Q6_K rows ~311 GB/s against 905
+        // GB/s for the K-quant mixes). The selectors below are the same cases as arithmetic, so
+        // every element sees the same code, scale and fma as before.
         const float d          = half_at(block + 208);
         const int half_index   = group_in_block / 4;
         const int sub          = group_in_block % 4;
-        const std::uint8_t* ql = block + 64 * half_index;
+        const int ql_shift     = (sub >> 1) * 4;
+        const int qh_shift     = 2 * sub;
+        const std::uint8_t* ql = block + 64 * half_index + 32 * (sub & 1);
         const std::uint8_t* qh = block + 128 + 32 * half_index;
-        const std::uint8_t* sc = block + 192 + 8 * half_index;
+        const std::uint8_t* sc = block + 192 + 8 * half_index + 2 * sub;
+        const float s0         = d * float(std::int8_t(sc[0]));
+        const float s1         = d * float(std::int8_t(sc[1]));
 #pragma unroll
-        for (int l = 0; l < 32; ++l) {
-            const int is = l / 16;
-            int code;
-            float scale;
-            if (sub == 0) {
-                code  = int((ql[l + 0] & 0x0f) | (((qh[l] >> 0) & 3) << 4)) - 32;
-                scale = d * float(std::int8_t(sc[is + 0]));
-            } else if (sub == 1) {
-                code  = int((ql[l + 32] & 0x0f) | (((qh[l] >> 2) & 3) << 4)) - 32;
-                scale = d * float(std::int8_t(sc[is + 2]));
-            } else if (sub == 2) {
-                code  = int((ql[l + 0] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
-                scale = d * float(std::int8_t(sc[is + 4]));
-            } else {
-                code  = int((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
-                scale = d * float(std::int8_t(sc[is + 6]));
-            }
-            acc = fmaf(scale * float(code), bfw(xw, l), acc);
+        for (int l = 0; l < 16; ++l) {
+            const int code = int((ql[l] >> ql_shift) & 0x0f) | (((qh[l] >> qh_shift) & 3) << 4);
+            acc = fmaf(s0 * float(code - 32), bfw(xw, l), acc);
+        }
+#pragma unroll
+        for (int l = 16; l < 32; ++l) {
+            const int code = int((ql[l] >> ql_shift) & 0x0f) | (((qh[l] >> qh_shift) & 3) << 4);
+            acc = fmaf(s1 * float(code - 32), bfw(xw, l), acc);
         }
     } else if constexpr (TYPE == 3) { // Q2_0
         const float d = half_at(block);

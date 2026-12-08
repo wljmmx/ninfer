@@ -37,6 +37,7 @@ ninfer_add_op_bench(ninfer_gdn_input_proj_bench SOURCES "${CMAKE_CURRENT_LIST_DI
 ninfer_add_op_bench(ninfer_gdn_input_proj_conv_snapshot_bench
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/gdn_input_proj_conv_snapshot_bench.cu")
 ninfer_add_op_bench(ninfer_attn_input_proj_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/attn_input_proj_bench.cu")
+ninfer_add_op_bench(ninfer_linear_group_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/linear_group_bench.cu")
 ninfer_add_op_bench(ninfer_q8_linear_swiglu_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/q8_linear_swiglu_bench.cu")
 # NVFP4 kernels exist only in Blackwell (sm_120a) builds; the sm_89 dispatch rejects
 # NVFP4 weights, so the NVFP4 benches are registered only when the kernels exist.
