@@ -61,14 +61,14 @@ audit 0、无残留进程、无卡死。提交 `6685e21ba`。**P4.2b 已实现�
 | P4.1b 静态落座 | 完成（opt-in） | n=9 中位 35.90→37.50（+4.5%）；`changed=1–3`、`decode_pubs=4`、`host_submit=9.8–13.6 ms`；96-id 逐位 |
 | P4.2 单独发布 host 腿 | 改判→P4.2a | 单独发布不成立（3 个阻塞）；正确形态 = 永久划分 |
 | P4.2a 永久划分 | 完成（opt-in） | 24,704 pool + 49,024 host；decode 0 上传 0 ids 回读；pivot 1.16–1.17 s；稳态 75.7 tok/s（匹配 profile） |
-| P4.2b prefill 收尾 | 部分完成（`2b2208fc7`） | pivot 已移出 prefill 计时窗（prefill `resolve_pending_raw` 单 lane 分支调 `pivot_experts_for_decode`；merged 保留旧路径；`PLACE_STATIC`×永久划分互斥防护）；gate 24-token static 同 sha16 `A424D7AA…`。**prefill 上传源（static 臂 SSD 9.5 GB vs 默认 RAM 16.3 GB）与 prefill ≥34 待做** |
+| P4.2b prefill 收尾 | **完成（启动期划分，§6.8）** | 永久划分改在 `program_impl.cpp` 启动期安装（对标 Strata 加载期 `load_experts_tiered`），prefill/decode 全程在划分上：96 prefill **28.8/26.9→53.2**、512 prefill **26.6→52.4**、512 tail6 **14.3 ms**；96/512 ids 逐位；gate3 GATE OK（20.9/207.0/46.8、PPL 58.1452）。遗留：启动期划分 2.46 s、prompt 完成后仍有 0.44 s 重划分（prefill `ensure_split` 的 `pivot_reset`）、二次请求 re-pivot 未验 |
 | P4.2c 锁定预算 | 完成（opt-in） | static 臂 mapped 29,073 MiB、默认臂全 pin；`cudaHostRegisterMapped` ≤ BAR1≈32 GiB |
 | P4.2d profile 覆盖 | 发现，协议**待做** | 长生成劣化 = profile 覆盖不足：france96 profile 对 france256 生成只覆盖 84.34%；profile_long 自洽 99.44% |
 | **P4.2e 启动内存守卫** | 完成（`6685e21ba`，GPU+PPL 门禁通过） | 29 GiB pin 在空闲 RAM/commit 不足时是整机死锁源（两次硬关机）：`host_arena_budget.h` 准入算术 + `model_instance.cpp` `admit_pin`；mapped alias/命名尺寸 → 明确拒绝，plain → pageable 回退；健康 50 GiB 时 allowance 38 GiB 不改变布局；单测 13 组 `ok`、引擎重编译通过 |
 | P4.3' 每层 MoE 图 | 完成（中性） | `NINFER_LAYER_GRAPH=1` captures=48/replays=1920、ids 逐位、tail 13.3 vs 13.8 ms（无收益） |
 | 整层 strip 图 | **否证**（§5.11） | layer0 capture 内撞 `expert upload wait`（`expert_cache.cpp:647-655`）⇒ 层内不能有 host 等待 |
 | P4.3'' window graph | **完成（opt-in，性能中性；§6.6）** | 96/512 ids 逐位、launch 48+→1、host_submit 2–8 ms；同口径稳态 17.8 vs 17.0 ms 未降 ⇒ 瓶颈 = GPU kernel 时间。捕获 dry-run 污染 PLE lane（已修 reset_slot）；非 PLE `stage_` 空指针（已修 present 守卫）；捕获期 2.33 s pivot 遗留 |
-| P4.4'' 异步发射 + doorbell | 新（§6） | 图 launch 独立线程；PLE window 读并行；miss 服务走 copy 流 + flag |
+| P4.4'' 异步发射 + doorbell（**改判二：先削 kernel，再异步**） | 新（§6.7 实测驱动） | §6.7 census：真机 17.0–17.8 ms 中 GPU busy≈14 ms（eager 13.92 / wg 14.29）、nsys inter-kernel idle 10.63→1.20 ms ⇒ 独立发射收益上界 ≈3 ms，100 tok/s 的缺口在 kernel。顺序：(a) 削 kernel——lm_head `q5_simt`≈1.17、MoE `gate_up`+`down`≈3.83、`lin_group`≈3.86、`hc_mix`/`gemv`/`pair_tail` 各≈1 ms；(b) 再按 Strata `verify.cpp` 形态做异步发射/重叠 |
 | P4.6a 别名/静态帧 | Slice A 完成，Slice C 正确但无收益 | alias +4.8%（默认关）；静态帧 10.9 tok/s（正确但慢）；stale 长链见登记册 |
 | P4.7 / P4.8 | 否证 | DEVROUTE stage2 无收益；预测环 +2.1% 是冷启动伪差（配对实验 Δ=0.00±0.23） |
 
@@ -112,9 +112,9 @@ audit 0、无残留进程、无卡死。提交 `6685e21ba`。**P4.2b 已实现�
 未完成（按优先级）：
 0. ~~提交 P4.2e~~（完成：`6685e21ba`，gate_tests 5/5）。
 1. ~~恢复后第一轮验证~~（完成，2026-12-08 19:00–19:05：默认/static 守卫行放行 + 96-id 同 sha + gate3 GATE OK + PPL + gate_tests + audit，无卡死）。
-2. **P4.2b**：pivot 移出计时窗、prefill 上传源（static 臂 SSD 9.5 GB vs 默认 0.01 GB）；验收 static prefill ≥34–36、decode 不退化、96-id 逐位。
+2. ~~**P4.2b**~~：完成（§6.8，启动期安装永久划分；static prefill 28.8/26.6→53.2/52.4）。
 3. **P4.2d**：profile 采集协议（多提示 × ≥目标长度，归一合并）；工具 `tools/qwen4exp/expert_profile.py` + 协议 §5.14 已就绪（84.34% 复现、merge in-sample 99.13%），**GPU 采集与端到端待做**；验收 france/compiler 512 稳态 ≥75 tok/s 且不退化。
-4. **P4.3''**：~~PLE flag 化 + T=1 window 图~~（完成 opt-in，§6.6；性能中性）；**下一步先做 GPU kernel census/occupancy 分析**（96/512 两臂 busy 分布、可合并且可增占用的 kernel），再进 **P4.4''**：异步发射 + PLE window 读并行。
+4. **P4.3''** ~~PLE flag 化 + T=1 window 图~~（完成 opt-in，§6.6；性能中性）；§6.7 GPU kernel census 完成（eager/wg busy 13.92/14.29 ms、idle 10.63→1.20 ms）⇒ **下一步 P4.4''(a) kernel 时间削减**：先做 lm_head `q5_simt` GEMV、MoE `gate_up`/`down`、`lin_group` M=1 GEMM 三个最大项，再做 (b) 异步发射/重叠。
 5. 100 tok/s 收尾：P6.1 rank-major（host 读字节 ≤50 MB）、profile 命中率、prefill 3,000–3,700、35B 覆盖、P10.3 逐层对比、P11 三模型回归。
 
 ## 5 可执行计划（下一会话直接照做）

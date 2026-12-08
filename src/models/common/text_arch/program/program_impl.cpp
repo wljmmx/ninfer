@@ -7,6 +7,7 @@
 #include "models/common/ple.h"
 #include "models/common/text_arch/program/kv_tier_stats.h"
 #include "models/common/text_arch/program/execution_context.h"
+#include "models/common/text_arch/execution/expert_stream.h"
 #include "models/common/text_arch/execution/linear.h"
 #include "core/startup.h"
 #include "core/device.h"
@@ -510,6 +511,13 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             cudaMemsetAsync(sampling_config.data, 0, sampling_config.bytes(), device.stream));
     }
     device.synchronize();
+    // P4.2b: with the static placement form planned the permanent decode partition is installed
+    // once, at startup, before the first request and before the capture dry run. The reference
+    // engine installs its expert tiers at load (`load_experts_tiered`), so neither prefill nor the
+    // first decode window pays the materialisation.
+    if (ninfer::models::qwen3_5::execution::pivot_experts_for_decode(device.stream)) {
+        device.synchronize();
+    }
     if (use_cuda_graph) {
         // Calibration input: the plan reserved graph_allowance_bytes by topology; this measures
         // what capturing the configured set actually cost, so the two can be compared instead of

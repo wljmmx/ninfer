@@ -530,3 +530,51 @@ hy4 84-launch 双图方案（§5.1–§5.3）作废；qwen4 的 Strata 参考是
 
 **判定与下一步**：P4.3'' 的工程价值是"捕获单元与 Strata 对齐 + PLE 状态机图外化 + host_submit 降低"，但本机瓶颈已从 launch 数转为 **GPU kernel 时间**（`gpu_span ≈ token 时间`、`wait` 只剩 4 ms）。收尾顺序：gate3/PPL 门禁 → 登记/提交（opt-in 默认关）→ P4.4'' 之前先补一步 **GPU kernel census/occupancy 分析**（96/512 两臂 busy 分布、可合并或可增占用的 kernel），否则独立发射线程只会空转。
 
+
+## 6点七、GPU kernel census（2026-12-08 晚，P4.4'' 前置测量）
+
+目的：窗口图已把 launch 开销压掉，需先量化"稳态 17 ms/token 里 GPU 到底在算什么"，否则独立发射/重叠优化没有落点。方法：`.temp/p47/prof.ps1`（static+profile_long、nsys `--trace=cuda,nvtx --cuda-graph-trace=node`）采集 96-token 两臂，`.temp/p43/analyze.py` 以引擎自己的 NVTX `decode.ordinary_round` 为窗口做 kernel 家族归因。
+
+| 指标（nsys 口径，96 token） | eager static（`eager96`） | window graph（`wg96n`） |
+|---|---|---|
+| capture rounds / kernels | 95 / 87,765 | 95 / 89,589 |
+| avg round window | 24.72 ms | 26.53 ms |
+| **avg GPU busy** | **13.92 ms** | **14.29 ms** |
+| avg inter-kernel idle | 10.63 ms | **1.20 ms** |
+
+两臂 kernel 家族预算（ms/token，合计≈busy；两列分别 eager / wg）：
+
+| family | eager | wg | family | eager | wg |
+|---|---|---|---|---|---|
+| lin_group | 3.68 | 3.86 | routes | 0.471 | 0.469 |
+| gate_up | 2.06 | 2.06 | norm | 0.248 | 0.254 |
+| down | 1.67 | 1.77 | router | 0.217 | 0.240 |
+| q5_simt | 1.11 | 1.17 | gdn_upd | 0.218 | 0.213 |
+| hc_mix | 0.975 | 1.00 | qsa_mma | 0.123 | 0.124 |
+| gemv | 0.952 | 0.976 | sliced_mma | 0.102 | 0.090 |
+| pair_tail | 0.969 | 0.951 | gdn_ctrl | 0.097 | 0.111 |
+| linear | 0.746 | 0.744 | gdn_conv | 0.061 | 0.065 |
+| qsa_prep | 0.055 | 0.045 | rmsnorm | 0.051 | 0.049 |
+| qsa_idx | 0.047 | 0.041 | qsa_tail | 0.020 | 0.018 |
+| qsa_merge | 0.024 | 0.025 | other | 0.024 | 0.026 |
+
+结论：① 窗口图把 nsys 口径的 inter-kernel idle 从 10.6 ms 压到 1.2 ms ⇒ **发射侧已不是瓶颈**（真机 `host_submit` 2–8 ms、`wait` 12–14 ms 与该读数一致）；② 两臂 GPU busy 均 ≈14 ms/token，**真机稳态 17.0–17.8 ms 中 kernel 时间占约 14 ms**，剩余 ~3 ms 是 PLE staging 拷入、egress D2H、采样与最终同步等未计入 kernel 的项；③ 100 tok/s（≤10 ms/token）要求再削 **≥4.3 ms**，按占比依次是 `lin_group`（48 次 M=1 GEMM，≈3.86 ms）、MoE `gate_up`+`down`（≈3.83 ms）、`q5_simt`（lm_head 248,320×2560 的 5-bit 行切 GEMV，≈1.17 ms）、`hc_mix`≈1.0、`gemv`≈0.98、`pair_tail`≈0.95。
+
+口径注意：`analyze.py` 的 `kern/tok` 列是"每 round 该家族记 1 次"的计数缺陷（恒 1.00），只有 `ms/tok` 有效；WG 臂必须 `--cuda-graph-trace=node`，否则默认 trace 不记录图节点内核（首次 `wg96.sqlite` 只拍到捕获 dry-run 的 4,341 个 kernel）。
+
+**对 P4.4'' 的修订（有实测依据）**：独立发射线程 + doorbell 重叠解决的是"提交/等待"而非 kernel 时间，在 busy≈14 ms 的现状下收益上界 ≈3 ms；因此 P4.4'' 拆成两步——(a) 先做 kernel 时间削减（lm_head GEMV、MoE gate_up/down 合并或提高占用、`lin_group` M=1 批量效率），(b) 再按 Strata `verify.cpp` 的形态做异步发射/重叠，吃掉残余 host 项。顺序与验收写进 register/HTML。
+
+## 6点八、P4.2b 收尾：永久划分在启动期安装（2026-12-08 晚）
+
+§6.6 的窗口图臂暴露了一个结构性事实：WG 臂的 prefill 是 **54.9–55.3 tok/s**，而 eager static 臂只有 **26.6–28.8**——差别来自 pivot 的安装时机（WG 臂在捕获 dry-run 里触发了一次 `pivot_partition`，prefill 因此跑在永久划分上）。这与 Strata 的结构一致：参考引擎在**加载期**安装专家层级（`load_experts_tiered`），请求路径不付划分成本。于是把永久划分的安装点从"第一个 prompt 完成的 commit"前移到**Program 启动期**（`src/models/common/text_arch/program/program_impl.cpp`，启动 `device.synchronize()` 之后、`prepare_graphs()` 之前调用 `execution::pivot_experts_for_decode(device.stream)` 并再同步）。
+
+| 指标（eager static，新 v6 工件） | 改前 | 改后 |
+|---|---|---|
+| 96 token prefill | 28.8 / 26.9 tok/s | **53.2** |
+| 96 token decode | 39.0 | 39.0 |
+| 512 token prefill | 26.6 tok/s | **52.4** |
+| 512 token decode / tail6 | 47.3 / 17.0 ms | 45.3 / **14.3 ms** |
+| ids（96 / 512） | `631CC9FD…EDE` / `4BAF6CB2…CCA0` | **逐位一致** |
+| gate3 `-Model all -Ppl` | — | **GATE OK**（qwen4exp 20.9 / moe35b 207.0 / dense27b 46.8 / PPL 58.1452 `e54f9cb1`） |
+
+`[pivot]` 实测：启动期一次划分 2.46 s（install 3.8 + materialise 2398 + publish 58.8 ms，uploads 24,704 行/14,829.5 MB）；prompt 完成后的重划分 0.44 s（uploads 10,056 行/6,694.8 MB）仍存在，因为 prefill 的 `ensure_split` 会 `pivot_reset()` 一次。剩余项：① 二次请求的 re-pivot（每次 prompt 0.44 s）未验，若 prefill 期间不需要窗口池则可跳过 reset；② 启动期划分 2.4 s 计入启动时间，与 Strata 的加载期层级安装同量级。
