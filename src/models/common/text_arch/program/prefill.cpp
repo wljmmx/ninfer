@@ -1,6 +1,7 @@
 #include "models/common/text_arch/program/program_impl.h"
 #include "models/common/text_arch/program/context_work.h"
 #include "models/common/text_arch/program/execution_context.h"
+#include "models/common/text_arch/execution/expert_stream.h"
 #include "models/common/text_arch/execution/shape_class.h"
 #include "models/common/text_arch/execution/linear.h"
 #include "core/device.h"
@@ -664,6 +665,10 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
                 active_sequence(lane), requests[lane], accepted_tokens.front(),
                 terminal.front() != 0, prefix_execution_splits.front(), failed_timing));
             timing.resume_post();
+            // P4.2b: the prompt is complete. Start the permanent decode partition here, so its
+            // one-off materialisation lands between the two phases instead of inside the first
+            // decode window (a no-op unless the static placement form is planned).
+            ninfer::models::qwen3_5::execution::pivot_experts_for_decode(device.stream);
         }
         return timing.finish();
     }
@@ -692,6 +697,11 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
                 prefix_execution_splits[row], failed_timing));
             timing.resume_post();
         }
+        // P4.2b deliberately does NOT start the partition here. This branch finishes several rows
+        // at once while the remaining lanes of the same backend may still be prefilling; freezing
+        // the pool mid-batch would leave that work without a seat. The permanent partition form is
+        // single-lane only (the product form this route is measured on), and a multi-lane pass keeps
+        // the historic first-decode-step pivot.
         return timing.finish();
     }
 

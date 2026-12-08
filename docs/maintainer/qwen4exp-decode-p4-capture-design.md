@@ -387,6 +387,21 @@ P4.2（发布 host 腿）已由 P4.2a 以永久划分形态覆盖：decode 期�
 
 两臂 preheat 都是 27–28 GiB（默认 27,273 / static 28,034 MiB）、host tier 都 ~29–31 GiB pinned，但 static 臂 prefill 的上传集合更大（14.4 GB 对 11.1 GB）且几乎全部走单专家 on-demand 路径读盘；默认臂几乎全部命中页缓存。**下一刀**：读 `ExpertCache` 的 prepare/prefetch 闸门，确认 static seat 模式为何让 prefill 的 slab 预取失效（候选：`static_host_seats_` 下的 `wanted`/`plan` 集合把 prefill 的池上传挤成逐专家 miss），修完以“static 96 prefill ≥38、96-id 逐位”验收后，再评估 P4.2b 默认开。
 
+### 5.13 P4.2b 实现：pivot 前移到 prefill 解析之后（2026-12-08 晚，opt-in 臂；部分验证）
+
+**(a) 实现（3 文件，未提交）。** `expert_stream.{h,cpp}` 新增自由函数 `pivot_experts_for_decode(cudaStream_t)`：以 friend 身份走到各层 `ExpertStream::pivot_partition`，未规划 `NINFER_STATIC_PLACEMENT` 时为 no-op。调用点放在 `program/prefill.cpp::resolve_pending_raw` 的**单 lane Begin 分支**，紧跟在 `resolve_non_speculative_pending`（prompt frontier 变 Active）之后；merged 多 lane 分支**故意不调用**（同一 backend 其余 lane 可能还在 prefill，提前冻结池会让其无座，多 lane 保留首步 pivot 的旧路径）。另在 `expert_cache.cpp` 加互斥防护：`NINFER_STATIC_PLACEMENT` 在场时忽略 `NINFER_PLACE_STATIC` 并打印一行警告（P3.7 的 pool freeze 与永久划分冲突；两者同开实测 prefill 38→**5.5 tok/s**，约 7 倍退化）。
+
+**(b) 实测（24-token gate 口径：greedy/fp8/`--max-context 2048`/`--print-token-ids`；`.temp/p46/p42b_id_*`）。**
+
+| 臂 | decode tok/s | ids sha16 | 备注 |
+|---|---|---|---|
+| default（门禁参考） | 22.3 | `A424D7AA23550199` | 24-id 与 gate Expect 逐位 |
+| static（profile_long + `STATIC_PLACEMENT`/`TIER_ALIAS`/`HOST_STATIC_SEATS`） | **56.7** | `A424D7AA23550199` 同 | pivot 已不在首轮窗，数值逐位 |
+
+96-token static 臂（同 env）：summary **prefill 26.0 / decode 47.9**，`[pivot] total=1,311.5 ms`（`materialise` 1,309.5 ms、uploads 16,881/10,355 MB）打印在首个 `[stage]` 之前，日志中不再出现 `shared=13x ms/layer` 的首层尖峰。默认臂行为不变（钩子是 no-op）。
+
+**(c) 验证状态（2026-12-08 20:00，重启后）。** guard 臂正常退出（互斥防护生效，24-token static prefill 28.4 / decode 45.7、sha16 `A424D7AA…` 逐位）；`gate3 -Model all` **GATE OK**（22.4 / 224.5 / 49.6 exact）。**PPL 未完成**：`gate3 -Ppl` 在重跑 qwen4exp 模型臂阶段再次 wedge（僵尸 PID 13612 占 21 GiB、12 分钟无日志、`taskkill` 报成功但对象残留，与历史 07:04/12:39/16:xx 同族）⇒ 需下一次干净 boot 首跑。默认路径为 env-gated no-op，三个模型 exact ids 已证数值不变，PPL 复核作为门禁补录。`audit_model_boundaries.ps1` 0 violation；`gate_tests.ps1` 因僵尸 ninfer 进程被 Assert-Idle 拒绝启动，随 PPL 一并复核。协议：每 boot ≤2 个引擎进程；先 `nvidia-smi` 确认干净；PPL 独立 boot 首跑。
+
 ## 6 路线再修正（2026-12-08，对照 Strata 主引擎 verify-window graph；§5.1–§5.3 的 hy4 引用作废）
 
 ### 6.0 模型更正

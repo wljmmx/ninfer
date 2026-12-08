@@ -2032,7 +2032,21 @@ std::vector<std::uint64_t> bank_generation;
     // P3.7 (NINFER_PLACE_STATIC): decide each bank's resident set once and never re-seat it, so the
     // pool's addresses are constant for the process and the host leg can be addressed instead of
     // evicted. Off by default: the window/hot policies stay the default for every other artifact.
-    static_place = std::getenv("NINFER_PLACE_STATIC") != nullptr;
+    //
+    // P4.2b: the two fixed-set forms are mutually exclusive. P4.2a's permanent partition pins the
+    // tier to the profile complement and expects the pool to be free to seat it on the first decode
+    // step; the P3.7 freeze instead pins the pool to 3/4 of its FIRST call's routing, so the
+    // prefill window cannot be re-seated at all and every later chunk outruns it on the CPU half.
+    // Measured with both knobs on (96-token arm, 2026-12-08): prefill 2.1 s wall -> 5.5 tok/s, a
+    // 100x regression. Ignoring the freeze here keeps an env mixup from corrupting a run.
+    const bool partition = std::getenv("NINFER_STATIC_PLACEMENT") != nullptr;
+    static_place = std::getenv("NINFER_PLACE_STATIC") != nullptr && !partition;
+    if (partition && std::getenv("NINFER_PLACE_STATIC") != nullptr) {
+        std::fprintf(stderr,
+                     "[expert-cache] NINFER_PLACE_STATIC ignored: the static decode partition "
+                     "needs a free pool (P4.2b)\n");
+        std::fflush(stderr);
+    }
             ring_keep_   = std::getenv("NINFER_RING_KEEP") != nullptr;
             std::vector<std::size_t> order; // non-resident banks, in id-layout order
             order.reserve(banks.size());

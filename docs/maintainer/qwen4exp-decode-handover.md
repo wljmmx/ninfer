@@ -16,7 +16,7 @@ dense27b 46.6–49.6 / PPL 58.1452、dump `e54f9cb14ec24e33`）。距离 100 tok
 `free phys=45504 MiB | commit=48205 MiB | allowance=33216 MiB | ask=31146 MiB` → 放行，96-id sha `631CC9FD…EDE` 逐位；
 static 臂 `46333 / 48932 / 34045 / 29073` → 放行（`static seats: 49024 … refused=0`），96-id 同 sha 逐位；
 `gate3 -Model all -Ppl` → **GATE OK**（20.9 / 217.1 / 49.4 exact，PPL 58.1452 dump `e54f9cb1…`）；`gate_tests` 5/5、
-audit 0、无残留进程、无卡死。提交 `6685e21ba`。**当前无阻塞**，按 §5/HTML 继续 P4.2b → P4.2d → P4.3''/P4.4''。
+audit 0、无残留进程、无卡死。提交 `6685e21ba`。**P4.2b 已实现（opt-in，§5.13）**：pivot 前移到 prefill 解析之后（`expert_stream.{h,cpp}` 自由函数 + `prefill.cpp::resolve_pending_raw` 单 lane 分支；merged 多 lane 保留旧路径），24-token gate **default 22.3 / static 56.7 tok/s、同 sha16 `A424D7AA…` 逐位**；96-token static prefill 26.0 / decode 47.9；`PLACE_STATIC`×永久划分互斥防护（同开 prefill 5.5 tok/s）。**reboot 后复核（2026-12-08 20:00）**：guard 臂（`PLACE_STATIC=1` 与永久划分同开）正常退出——互斥防护打印 `NINFER_PLACE_STATIC ignored`，24-token static **prefill 28.4 / decode 45.7**、sha16 `A424D7AA…` 逐位；`gate3 -Model all` **GATE OK**（qwen4exp 22.4 / moe35b 224.5 / dense27b 49.6 exact）。`gate3 -Ppl` 在重跑 qwen4exp 模型臂阶段再次 wedge：僵尸 PID 13612 占 21 GiB、12 分钟 0 日志、`taskkill` 报成功但对象残留 ⇒ 平台级问题、非本改动（默认路径为 env-gated no-op，三模型 exact ids 已证）。**PPL 复核待下一次干净 boot 首跑**（每 boot ≤2 个引擎进程）；工作区 4 源文件 + 4 文档按 gate3 models PASS 证据提交，PPL 门禁补录后进 P4.2d → P4.3''/P4.4''。
 
 ## 1 仓库 / 环境 / 产物
 

@@ -1478,7 +1478,16 @@ private:
     // Whether attach() put this stream on the request-boundary registry (see
     // note_expert_request_begin). Guards against a second attach registering it twice.
     bool boundary_registered_ = false;
+    // P4.2b: the prefill->decode hand-off starts the permanent partition (see the free function).
+    friend bool pivot_experts_for_decode(cudaStream_t stream);
 };
+
+// P4.2b: start the static decode partition (P4.2a's pivot) at the moment the prompt is complete,
+// so the one-off materialisation of the pool's cold complement is paid between the prefill and the
+// decode phases instead of inside the first decode window. The layers' ExpertStreams register
+// themselves at attach(), so this is one free call from the request path; it is a no-op unless
+// NINFER_STATIC_PLACEMENT planned the form, and false when the form is refused.
+bool pivot_experts_for_decode(cudaStream_t stream);
 
 // The request boundary, as a hook the freeze policy can act on. The streams live inside the layer
 // parameters where no request-path code can see them, so they register here at attach() and the
