@@ -365,6 +365,28 @@ fetch 语义下 289 ids 三臂**逐位一致**（sha256 `22C44F2A…3504`）；F
 
 P4.2（发布 host 腿）已由 P4.2a 以永久划分形态覆盖：decode 期上传 0、ids 回读 0、表只启动期发一次、miss 走 host 地址直读；剩余是默认开启（需 P4.2b 修 prefill −25%…−30%）与 P4.2d profile 协议。默认臂不受影响（gate3 仍 GATE OK，见 §5.9）。
 
+### 5.12 P4.2b 收尾实测：pivot 挂 commit 是零收益（否证）+ prefill −30% 的第一个直接证据（2026-12-08，opt-in 臂）
+
+**(a) pivot 出计时窗：否证。** 用例：`expert_pivot.h` + `pivot_for_decode()` 挂在 Begin commit（prompt frontier Active 之后）、`NINFER_DECODE_PIVOT=0` 作 A/B 开关，static 臂 96/512 token 交替各两轮（`.temp/p46/ab_*`、`.temp/p46/ab512_*`）：
+
+| 臂 | 96 decode | 96 prefill | 512 decode | 稳态尾窗 |
+|---|---|---|---|---|
+| pivot 挂 commit（on） | 29.7 / 33.0 | 28.2 / 29.8 | 42.8 | 96: 16.7–17.3 ms；512: 13.4–14.3 ms |
+| pivot 留在首个 decode round（off） | 33.9 / 34.5 | 29.2 / 29.4 | 47.7 | 96: 14.3–15.9 ms；512: 13.5 ms |
+
+- on 臂 `[pivot]` 行出现在第一个 `[stage] round` 之前（`total=1.18–1.20 s`），off 臂仍在首个 round；**稳态尾窗两臂完全一致**（`host_submit 6.1–7.2 / gpu_span 13.3–14.3 / wait 7.0–7.4 ms`）。
+- 汇总量表未变好（on 反而更低）⇒ “把 pivot 挂 commit 就能从计时窗里拿掉 1.2 s”的假设**不成立**：decode 计时起点在 prefill/commit 边界，pivot 在 commit 也计入摘要口径，且首轮被摊薄后稳态不变。钩子已整体回滚（`git checkout` 三文件 + 删 `expert_pivot.h`），pivot 继续留在首个 decode round；P4.2b(2) 不再作为独立项推进。
+
+**(b) prefill −30%：定位到“页缓存未命中 + 18k 次单专家 on-demand 上传”。** static 96 prefill **28.0–29.8** 对默认臂 **38.1 tok/s**；`[layer]` pass1（columns=55）static `ffn` **33.5–42.3 ms/层** 对默认 **26.8–27.5**（mixer 两臂均 ~0.14，差异全在 ffn），与 P4.2b 原证据一致。`[upload-src]` 给出直接差异：
+
+| prefill 上传来源 | 默认臂 | static 臂 |
+|---|---|---|
+| cum RAM | **11,084 MB** | 4,872 MB |
+| cum SSD | **0.01 GB** | **9.54 GB** |
+| ondemand（单专家） | ~18 | **18,424** |
+
+两臂 preheat 都是 27–28 GiB（默认 27,273 / static 28,034 MiB）、host tier 都 ~29–31 GiB pinned，但 static 臂 prefill 的上传集合更大（14.4 GB 对 11.1 GB）且几乎全部走单专家 on-demand 路径读盘；默认臂几乎全部命中页缓存。**下一刀**：读 `ExpertCache` 的 prepare/prefetch 闸门，确认 static seat 模式为何让 prefill 的 slab 预取失效（候选：`static_host_seats_` 下的 `wanted`/`plan` 集合把 prefill 的池上传挤成逐专家 miss），修完以“static 96 prefill ≥38、96-id 逐位”验收后，再评估 P4.2b 默认开。
+
 ## 6 路线再修正（2026-12-08，对照 Strata 主引擎 verify-window graph；§5.1–§5.3 的 hy4 引用作废）
 
 ### 6.0 模型更正
