@@ -166,7 +166,8 @@ def dequant_matrix(obj: Obj):
     """
     import gguf  # noqa: F401  (the block layout constants are documented here, not imported)
 
-    blocks = {"Q8_0": (34, 32), "Q5_K": (176, 256), "Q4_K": (144, 256), "Q6_K": (210, 256)}
+    blocks = {"Q8_0": (34, 32), "Q5_K": (176, 256), "Q4_K": (144, 256), "Q6_K": (210, 256),
+              "IQ4_XS": (136, 256), "IQ3_S": (110, 256)}
     kind = obj.src_type
     if kind not in blocks:
         raise ValueError(f"{obj.id}: no dequantiser for {kind}")
@@ -725,27 +726,38 @@ def join_q8_planes(codes: bytes, scales: bytes) -> bytes:
 
 ATTN_FUSION = ("attn_q.weight", "attn_k.weight", "attn_v.weight")
 
+# `ops::input_projection(..., attention=true)` builds one parent only for the geometries its fused
+# forms were compiled for (`src/ops/weight_input.cpp:120-129`): dense {6144,5120}+{1024,5120} and
+# MoE {4096,2048}+{512,2048}, keyed on the *query half* (half of attn_q's rows), kv rows and width.
+# Every other geometry takes the separate-parent path (`weight_input.cpp:130-143`), which is the
+# path Qwen3.8-Flash-Next is built for: its q/k/v are {6144,512}x2560 parts and the engine runs each
+# projection on its own. Fusing a geometry the fused form does not register would bind 512x2560 q8
+# parts that no q8 kernel implements ("q8 linear: unsupported shape n=512 k=2560 t=1").
+FUSED_ATTENTION_GEOMETRIES = {(6144, 1024, 5120), (4096, 512, 2048)}
+
 
 def fuse_attention_projection(objs: list, bindings: dict) -> tuple:
     """Fold q / k / gate / v into the one contiguous Q8 parent the fused attention form reads.
 
-    `input_projection(..., attention=true)` registers a single fused MoE-geometry form and requires
-    its four logical matrices to be contiguous inside one parent: q, then k, then the output gate
-    (the second half of `attn_q` in the GGUF), then v. Qwen4Exp's released GGUF keeps `attn_k` and
-    `attn_v` in their own objects, which the engine refuses as a multi-parent geometry, so the
-    matrices are concatenated here. Every byte of the payload is the one the quantiser produced:
-    Q8_0 became q8_g32_fp16 without touching a code or a scale, and this only moves whole rows.
+    Only layers whose geometry one of the engine's fused forms registers are folded; the rest keep
+    their own objects. Every byte of a fused payload is the one the quantiser produced: Q8_0 became
+    q8_g32_fp16 without touching a code or a scale, and this only moves whole rows; wider sources are
+    widened by `encode_q8_g32` only where a fused parent demands one encoding.
     """
     by_id = {o.id: o for o in objs}
     patched = dict(bindings)
     drop = set()
     added = []
+    separate = 0
     for layer in range(512):
         prefix = f"text.blk.{layer}."
         ids = [prefix + name for name in ATTN_FUSION]
         if not all(pid in by_id for pid in ids):
             continue
         q, k, v = (by_id[pid] for pid in ids)
+        if (q.shape[0] // 2, k.shape[0], q.shape[1]) not in FUSED_ATTENTION_GEOMETRIES:
+            separate += 1
+            continue
         if any(o.fmt != "q8_g32_fp16" for o in (q, k, v)):
             # One encoding per parent. The GGUF's last layer keeps its attention in Q5_K, so those
             # four matrices are widened to q8 here and only there.
@@ -814,7 +826,7 @@ def fuse_attention_projection(objs: list, bindings: dict) -> tuple:
             at += span
         drop.update(ids)
     kept = [o for o in objs if o.id not in drop] + added
-    return kept, patched, len(added)
+    return kept, patched, len(added), separate
 
 
 def reencode_routers(objs: list) -> list:
@@ -1254,12 +1266,15 @@ def filter_uses(uses: list, components: dict, bound=()) -> list:
 
     The reference table covers every optional component (vision/mtp/dflash2) and every layer of the
     artifact it came from; an artifact that packs text only, or a smaller model, must not declare
-    permissions for a parameter it does not carry.
+    permissions for a parameter it does not carry. Both ends of an entry are checked: the loader
+    resolves `input` as a parameter too, so keeping a text parameter fed by `dflash2/final_hidden`
+    from a text-only artifact only defers the failure to load time ("missing parameter ...").
     """
+    comps = set(components)
     known = set(bound)
     out = []
     for u in uses:
-        if u["parameter"].split("/")[0] not in components and u["input"].split("/")[0] not in components:
+        if u["parameter"].split("/")[0] not in comps or u["input"].split("/")[0] not in comps:
             continue
         if known and u["parameter"] not in known:
             continue
@@ -2052,9 +2067,12 @@ def main() -> int:
     # cannot name replaced by the equivalent one it can.
     text_objs = reencode_routers(text_objs)
     text_objs, moved = reencode_unsupported(text_objs)
-    text_objs, bindings, fused_attn = fuse_attention_projection(text_objs, bindings)
+    text_objs, bindings, fused_attn, separate_attn = fuse_attention_projection(text_objs, bindings)
     if fused_attn:
         print(f"fused attention projections: {fused_attn} layers")
+    if separate_attn:
+        print(f"attention projections kept separate: {separate_attn} layers (geometry outside the "
+              "engine's fused forms)")
     if moved:
         print("re-encoded for the engine: " + ", ".join(f"{k} x{v}" for k, v in sorted(moved.items())))
     objs = list(text_objs)

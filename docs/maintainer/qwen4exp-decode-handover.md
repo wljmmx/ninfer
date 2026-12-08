@@ -1,0 +1,159 @@
+# Qwen4exp decode 移植与优化 — 交接文档（2026-12-08）
+
+> 用途：本文件是跨会话/跨执行者的**唯一交接入口**。状态、证据、可执行计划、操作规范都在这里；
+> 详细技术结论在 `qwen4exp-decode-p4-capture-design.md`（§5 历史 + **§6 当前路线**）、
+> `qwen4exp-decode-port-register.md`（逐项登记）、`qwen4exp-decode-rank-tiering.md`（静态座/profile）、
+> `qwen4exp-decode-launch-fusion.md`（P5 发射合并）、`qwen4exp-decode-strata-port-plan.html`（HTML 计划）。
+
+## 0 一句话状态
+
+qwen4exp 单流 decode 当前最好实测：**static 臂匹配 profile 时 13.2 ms/token = 75.7 tok/s**（512-token 生成稳态），
+96-token 门禁口径 35.8 tok/s（含 pivot 摊销），**默认臂 gate3 GATE OK**（qwen4exp 21.9–23.3 / moe35b 218–240 /
+dense27b 46.6–49.6 / PPL 58.1452、dump `e54f9cb14ec24e33`）。距离 100 tok/s 还差 ~3.2 ms/token。
+路线刚按用户 m11486 更正：Strata 参考从 hy4（**混元4，引错**）改为**主引擎 verify-window graph**；
+v6 artifact 首版重转加载失败（attention 融合几何不被引擎支持）已定位并修 converter，**正在重转第二版**；
+整层 strip capture 试验已否证。下一关键路径见 §5。
+
+## 1 仓库 / 环境 / 产物
+
+- 仓库：`H:\TeleAgentWorks\repo`（junction → `H:\TeleAgentWorks\ninfer-4090-port\infer`）。
+  HEAD = `e539e7e1f`（docs: strip capture 否证 + P4.1b/P4.2 验收合并），本次会话待提交：
+  （a）`tools/qwen4exp/convert_gguf_to_ninfer.py` 的 IQ4_XS/IQ3_S dequant 修复；
+  （b）本文档 + `qwen4exp-decode-p4-capture-design.md` §6 + 登记册 P4.3/P4.4/P12 + 计划 HTML。
+- 构建（Windows，必须先进 vcvars64）：
+  `cmd /c "call H:\vs_ide\VC\Auxiliary\Build\vcvars64.bat > nul && cmake --build build-win --target ninfer -j 12"`
+  → `build-win\apps\ninfer.exe`。`build-win\apps\ninfer.map` 可用于栈地址解析。
+- 门禁：
+  - `tools\gate3.ps1 -Model all -Ppl`（24-token：qwen4exp/moe35b/dense27b 三模型 + PPL；**PPL 必须带 `--token-topk 8`**，否则口径不同，见 §5.11）
+  - `tools\gate_tests.ps1`（库移动后必须跑；普通 gate3 看不见测试目标断链）
+  - `tools\audit_model_boundaries.ps1`（0 violation 才算过）
+- 模型 artifact：
+  - 默认臂（门禁用）：`R:\model\qwen4exp\qwen4exp-iq3_xxs-v6.ninfer`（71.36 GiB，旧 v6）
+  - **新 v6（本次重转，用户 m11486 指定）**：`R:\model\qwen3_8_flash_next_iq3xxs\qwen3_8_flash_next_iq3xxs_v6.ninfer` + `.part-0001/0002`。
+    首版（1072 objects、12 层 attention 融合）加载失败 `q8 linear: unsupported shape n=512 k=2560 t=1`：引擎融合形态只登记
+    dense `{6144,5120}` / MoE `{4096,2048}` 几何（`src/ops/weight_input.cpp:120-143`），Qwen4Exp 的 `{6144,512}x2560`
+    必须走 separate-parent 路径。已修 converter：融合按 `FUSED_ATTENTION_GEOMETRIES` 决定、`filter_uses` 同时校验两端组件。
+    **第二版（1096 objects、70.59 GiB、12 层 kept separate）已验证**：8-token smoke EXIT=0；24-token gate 24-id 逐位；
+    96-token sha256 `631CC9FD…DAEDE` 与旧 v6 逐位一致；decode 33.2 / prefill 37.9 tok/s。
+  - v5 参考件：`R:\model\qwen3_8_flash_next_v5\qwen3_8_flash_next_v5_e2.ninfer`（作 `--config-from/--resources-from/--uses-from`）
+  - GGUF 源：`R:\model\qwen4exp\IQ3_XXS\Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-0000{1,2}-of-00002.gguf`
+- 单次运行模板：
+  `build-win\apps\ninfer.exe <artifact> --prompt "The capital of France is" --max-new 512 --greedy --kv-dtype fp8 --max-context 2048 --print-token-ids`
+- static 臂环境（96/512 A/B 用，见 `.temp\p45\ab.ps1`）：
+  `NINFER_EXPERT_PROFILE=.temp\p37\profile_long.bin`、`NINFER_TIER_ALIAS=1`、`NINFER_HOST_STATIC_SEATS=1`、
+  `NINFER_STATIC_PLACEMENT=1`、`NINFER_HOST_ARENA_GIB=32`、`NINFER_HOST_PIN_GIB=29`、
+  `NINFER_UPLOAD_TURNS=8`、`NINFER_UPLOAD_STAGE=1`、`NINFER_EXPERT_LAYER_WINDOW=1`、
+  `NINFER_MOE_ROW_BLOCK=64`、`NINFER_BUDGET_EXPERT_MB=15000`、`NINFER_STAGE_TIMING=1`；
+  关 host 腿加 `NINFER_HOST_LEG=0`；层内 MoE 图加 `NINFER_LAYER_GRAPH=1`。
+- 临时文件全部放 `.temp\<task>\`（已 gitignore，不提交；任务结束清理可回收项）。
+
+## 2 P4 逐项现状（详见登记册）
+
+| 项 | 状态 | 一句话结论 |
+|---|---|---|
+| P4.0 | 完成 | host_submit 44–56 ms 是杠杆；别名可用；两级容量恰好全覆盖 |
+| P4.1 / P4.1c / P4.1d | 完成（默认关） | 静态座位可用；池 churn 不是杠杆；稳态 host 分解已量 |
+| P4.1b 静态落座 | 完成（opt-in） | n=9 中位 35.90→37.50（+4.5%）；`changed=1–3`、`decode_pubs=4`、`host_submit=9.8–13.6 ms`；96-id 逐位 |
+| P4.2 单独发布 host 腿 | 改判→P4.2a | 单独发布不成立（3 个阻塞）；正确形态 = 永久划分 |
+| P4.2a 永久划分 | 完成（opt-in） | 24,704 pool + 49,024 host；decode 0 上传 0 ids 回读；pivot 1.16–1.17 s；稳态 75.7 tok/s（匹配 profile） |
+| P4.2b prefill 收尾 | **待做** | static 臂 prefill −25…30%（27–28.6 vs 36–38）；pivot 需移出计时窗；二次请求 re-pivot 未验 |
+| P4.2c 锁定预算 | 完成（opt-in） | static 臂 mapped 29,073 MiB、默认臂全 pin；`cudaHostRegisterMapped` ≤ BAR1≈32 GiB |
+| P4.2d profile 覆盖 | 发现，协议**待做** | 长生成劣化 = profile 覆盖不足：france96 profile 对 france256 生成只覆盖 84.34%；profile_long 自洽 99.44% |
+| P4.3' 每层 MoE 图 | 完成（中性） | `NINFER_LAYER_GRAPH=1` captures=48/replays=1920、ids 逐位、tail 13.3 vs 13.8 ms（无收益） |
+| 整层 strip 图 | **否证**（§5.11） | layer0 capture 内撞 `expert upload wait`（`expert_cache.cpp:647-655`）⇒ 层内不能有 host 等待 |
+| P4.3'' window graph | **新关键路径**（§6） | Strata 形态：一个 decode window（48 层×T token）一张图；图内 host 等待全用自旋 flag |
+| P4.4'' 异步发射 + doorbell | 新（§6） | 图 launch 独立线程；PLE window 读并行；miss 服务走 copy 流 + flag |
+| P4.6a 别名/静态帧 | Slice A 完成，Slice C 正确但无收益 | alias +4.8%（默认关）；静态帧 10.9 tok/s（正确但慢）；stale 长链见登记册 |
+| P4.7 / P4.8 | 否证 | DEVROUTE stage2 无收益；预测环 +2.1% 是冷启动伪差（配对实验 Δ=0.00±0.23） |
+
+## 3 关键实测数字（复现锚点）
+
+- 96-token 门禁 id 锚：qwen4exp 24/96-token greedy **sha256 `631CC9FD672584F65A815A835297F5ACCBDF49E67C0ECA4625FA531AE39DAEDE`**；512-token（France，212 ids，default/static/control 三臂一致）`4BAF6CB206F8BB8D61E385690058C03E2C0EAE95827EBD990391969296C7CCA0`；289-token（compiler）`22C44F2A98BA7ADB`；static `NINFER_HOST_LEG=0` 臂不同（预期）。
+- static 臂（`profile_long.bin`，512 token）：prefill 27.3、decode 汇总 43.8、**尾 6 窗 13.2 ms = 75.7 tok/s**、min 12.6；profile3（96-token）对同提示 256+ 生成劣化到 30.8–32.4（末窗 38 ms）。
+- 默认臂：96 tok decode 33–37、prefill 36–38；512 tok decode 35.5、尾 20.2 ms。
+- nsys static 256：kernel 总 2.30 s；`routed_swiglu_gate_up` 41.6%（10,176 实例，avg 225.7 µs）、`routed_swiglu_down` 15.1%、`ggml_linear_group` 13.5%；稳态每 token 792 kernel / 9.43 ms busy / 1,651 runtime call / 48 个 `cudaGraphLaunch`；MoE 按层图后仍是 48 次/token。
+- 每层 CPU API 分解（稳态）：`cudaLaunchKernel` 744 次 ≈3.7 ms、`cuKernelGetName` 62 µs、memset 220 µs、GraphLaunch 397–542 µs、4 次 `cudaStreamSynchronize`（其中 1 次为 round 末 5.2 ms）⇒ host 提交不是唯一墙，**window 图**把 48 次 GraphLaunch + 大部分 API 收掉。
+- pin：默认整块 32,018 MiB 全 pin；static 臂 29,073 MiB mapped（device_accessible=1、seats 49,024 refused=0）；Strata Windows 默认 `STRATA_ARENA_PIN_GIB=29`。
+- 4090 参考：Strata 官方 bench 148.3 tok/s 是 `--spec 4 --mtp rt` 口径；无 MTP 参考 86.2–95.5 tok/s（39.97 GiB pageable + 14.70 GiB VRAM cache）。
+
+## 4 本会话已完成 / 未完成
+
+已完成（可交接的资产）：
+- v6 从 GGUF 重转（converter 补 IQ4_XS/IQ3_S dequant；EXIT=0，70.75 GiB/3 卷）。
+- **新 v6 首版加载失败已定位**：`q8 linear: unsupported shape n=512 k=2560 t=1` 来自 converter 无条件融合 attention
+  （`fuse_attention_projection`），而引擎融合形态只覆盖 dense/MoE 两种几何。已改：融合按几何白名单
+  （`FUSED_ATTENTION_GEOMETRIES = {(6144,1024,5120),(4096,512,2048)}`，见 `src/ops/weight_input.cpp:120-143`），
+  Qwen4Exp 保持 separate-parent；`filter_uses` 只保留 parameter 与 input 组件都在本 artifact 的 uses。
+- `docs/maintainer/qwen4exp-decode-p4-capture-design.md` §6（Strata 主引擎机制 + 新路线；§5.1–5.3 作废标注）。
+- 登记册 P4.3/P4.4 改判、P12（artifact/路线/工具）新增；计划 HTML 新增 P12 并改写 P4.3/P4.4 chips。
+- strip 实验 WIP 补丁归档 `.temp/p45/strip_wip_20261208.patch`（22,406 B），源码已回滚到 HEAD；工作区只剩 converter 修复与文档改动。
+- 本机已重启、无残留 ninfer 进程、`ninfer.exe` 已按 HEAD 重新构建（`BUILD_OK`）。
+
+未完成（按优先级）：
+1. ~~新 v6 第二版加载验证~~（已完成：24-id 逐位、96-id sha `631CC9FD…`、decode 33.2 / prefill 37.9）。
+2. **P4.2b**：pivot 移出计时窗（prefill 完成回调/首 token 前 transition）、预填页缓存友好、二次请求 re-pivot；验收 static prefill ≥34–36、decode 不退化、96-id 逐位。
+3. **P4.2d**：profile 采集协议（多提示 × ≥目标长度，归一合并）；验收 france/compiler 512 稳态 ≥75 tok/s 且不退化。
+4. **P4.3''**：PLE flag 化 + T=1 window 图（详见 §6.3）；**P4.4''**：异步发射 + PLE window 读并行。
+5. 100 tok/s 收尾：P6.1 rank-major（host 读字节 ≤50 MB）、profile 命中率、prefill 3,000–3,700、35B 覆盖、P10.3 逐层对比、P11 三模型回归。
+
+## 5 可执行计划（下一会话直接照做）
+
+**Step A 验证新 v6（10 min）**
+1. `Get-Process ninfer*` 必须为空；`nvidia-smi` 干净。
+2. 等第二版重转完成（`.temp\p46\conv_v6c.cmd` → `convert_flash_next_v6c.log`，末行 `EXIT=0`）。
+3. 跑 8-token smoke（模板见 §1）→ 看 `[ple]`/`banks=`/`generated ids` 或 `missing Use`/q8 shape 报错。
+4. 若通过：跑 96-token（France prompt、`--greedy --kv-dtype fp8 --max-context 2048 --print-token-ids`）→ 对 sha `631CC9FD…`。
+5. 记录到登记册 P12.1 行并提交（`fix(qwen4exp): keep attention parents separate outside the fused geometries`）。
+
+**Step B P4.2b prefill（半天）**
+1. 复现：static 臂 96/512 臂 prefill 27–28.6 对比默认 36–38。
+2. 先改 pivot 时机：把 `pivot_install/pivot_partition` 挂到 prefill 完成回调、首 token 前 transition；`--max-new 24` 不再含 pivot。
+3. 再查预填：`[preheat]`/`[pivot]` 的 RAM/SSD 拆分；试着按 bank 顺序 fill、限制并发、`posix_fadvise`/PageCache 预热；目标 prefill ≥34。
+4. 验收：static 96/512 prefill ≥34、decode 不退化、96-id 逐位、gate3 GATE OK。
+
+**Step C P4.3'' window graph（1–2 天，关键）**
+1. 先做 P4.3''a（PLE flag 化）：把 `ple/gpu.cpp`、`ple_state.cpp` 的 `cudaMemcpyAsync + event + synchronize` 改为 window 起点后台读 + mapped flag（对标 Strata `verify.cpp:428-435` 的 early PLE flag）；契约写进 `ple_layer.h`；用 gate3 + PPL 验证默认路径逐位。
+2. 再做 T=1 window 图：在 `decode.cpp` 的 ordinary round 里包住「48 层 body」一次 BeginCapture/EndCapture（ThreadLocal 流），**capture 内不得有** `DeviceContext::synchronize`、`expert upload wait`、H2D pageable memcpy；图键用 slot 表指针集 + PLE ring 指针 + 层号。
+3. 验收：capture 成功（`[window-graph] captures=1` 类日志）、replay 有效、96-id 逐位、稳态 ≥13.2 ms 不退化。
+
+**Step D P4.4'' 异步发射（1 天）**
+1. 把 window 图 launch 移到独立主机线程（`std::thread` + 环形队列），主线程在等待窗口里做 PLE window 读/下一 token 的路由准备。
+2. 验收：`cudaGraphLaunch`/token 48+→1–2；host_submit 不升；稳态向 10 ms 靠近；900 token 长生成不劣化（profile 协议同时上线）。
+
+**Step E 收口 100 tok/s**
+- 若 window 图后仍是 ~11–12 ms：量 host 读字节/命中率（P6.1 rank-major、pool 预算），把 host 读压到 ≤50 MB/token 并完全重叠；再评估 MTP（用户要求本机不启用 MTP 达 100，仅作对照）。
+
+## 6 Strata 源码索引（qwen4 参考）
+
+- `engine/src/core/verify.cpp`：`Verifier::capture`（BeginCapture/record_window/EndCapture/GraphUpload）、all-resident 选择（1378-1404）、doorbell 发布/flag（`doorbell_publish`/`doorbell_publish_res`/`raise_flag_b_ordered`）、PLE early flag 注释（428-435）、`STRATA_VERIFY_*` 开关。
+- `engine/third_party/strata-llama/src/models/qwen4exp.cpp`：qwen4exp 模型实现（llama.cpp 分叉；60,259 B）。
+- `engine/src/core/expert_source.cpp`（专家源/上传）、`engine/src/core/pinned.cu`（pin 预算/`arena_unregistered`）、`engine/src/program/generate.cpp`（decode 主循环）、`engine/include/strata/core/geometries/flash_next.hpp`（几何）。
+- `docs/DETAILS.md:295-298`（`STRATA_ARENA_PIN_GIB=29`、`PIN_BY_NEED`、`PARTIAL_PIN_GIB`、`RESIDENT_PIN`）；`docs/bench-results/2026-11-29-community-rtx-4090-qwen3-8-flash-next-iq3-xxs/README.md`（148.3 tok/s 含 MTP）；`docs/bench-results/2026-11-22-…-ud-iq3-xxs/README.md`（174.5）。
+- ninfer 对应锚点：`expert_stream.cpp`（`publish_split_run`/`pivot_*`/`ensure_split`）、`host_expert_residency.h` + `model_instance.cpp`（seat plan/pin/alias）、`ffn.cpp`（`LayerGraphs`/`all_resident_run`/split 分支）、`text.cpp::run_layers`（层循环/PLE apply/commit）、`decode.cpp`（ordinary round、唯一 `device.synchronize`）、`ple/gpu.cpp`、`ple_state.cpp`、`layer_capture.h`。
+
+## 7 风险与操作规范（血泪教训）
+
+1. **GPU 残留进程会把后续 CUDA init 拖死**：`Get-Process ninfer*` 非空时不要启动新 run；`Start-Process` 超时必须确认进程真的退出（`taskkill /F` 后仍可能残留内核对象）。**`ninfer --help` 也会 init CUDA**，不能当纯 CPU 探针；纯 CPU 探针用 `cmd /c echo`。机器多次「卡死-重启」的根因是残留 CUDA 上下文，不是 WHEA（事件仅开机出现）。
+2. **不要开 partial pin**：32,018 MiB tier + 29 GiB pin 前缀混用时，pageable 尾部预填会挂死（v2_def/v4 多次复现）⇒ 默认臂必须整块全 pin；只有 mapped alias 静态臂才用 29 GiB cap（P4.2c 已按此实现）。
+3. `cudaHostRegisterMapped` 只接受 ≤ BAR1≈32 GiB 的 pinned 前缀；>32 GiB 被驱动拒绝。
+4. `$env:X=''` 不是清空环境（会留下空字符串，`getenv` 仍非 null）；清环境用 `Remove-Item Env:\X`。
+5. 96-token profile（`profile3.bin`）不要用于 256+ 生成；用 `.temp\p37\profile_long.bin`，或按 P4.2d 协议重采。
+6. 性能测量时不要开 `NINFER_STAGE_TIMING` 之外的 fprintf 探针；`[stage] round` 只留稳态窗口，丢弃 warm-up 与 pivot 窗。
+7. A/B 协议（已定）：逐对交替、先丢一次预热、报每对差均值/sd、n≥6；不能拿冷启动首跑当基线（P4.8 教训）。
+8. 每次改动后：`gate3 -Model all -Ppl` + `gate_tests` + `audit_model_boundaries`；库移动/头文件重排必跑 `gate_tests`。提交用 Conventional Commit（`feat/perf/fix/docs/…` 小写）。
+
+## 8 交接检查单
+
+- [x] 源码回滚到 HEAD（strip WIP 已归档补丁 `.temp/p45/strip_wip_20261208.patch`）
+- [x] `ninfer.exe` 已按 HEAD 重新构建（`BUILD_OK`）
+- [x] §6 路线修正文档 + 登记册 P4.3/P4.4/P12 + 本交接文档
+- [x] 新 v6 加载验证（24-id 逐位、96-id sha `631CC9FD…`、decode 33.2 / prefill 37.9）
+- [x] 计划 HTML 同步（P4.3/P4.4 改为 P4.3''/P4.4''，新增 P12 phase）
+- [ ] 提交（converter 修复 + 文档）
+
+## 9 关键决策记录（为什么是现在这条路线）
+
+1. 先做静态放置 + host 腿发布（P4.1b/P4.2a）而不是直接冲 CUDA graph：demo 证明 host_submit 是杠杆（44–56 ms），且整步图在 PLE 模型上本来就不可用（`program_impl.cpp:118` ⇒ `use_cuda_graph && !ple`）。
+2. 每层 MoE 图（P4.3'）中性：层内只有 MoE 区域可 capture，48 次 GraphLaunch 依旧，说明发射数不是唯一瓶颈；真正省的是「整窗一张图」。
+3. 整层 strip 图否证：层内 PLE/专家上传等待必须先从「stream 同步」改成「图内 flag」，这是 Strata 用 doorbell 表达等待的原因；照抄 hy4 的两半图不成立（且 hy4 不是本模型）。
+4. 100 tok/s 不以「完美 profile」为前提：P4.2d 是保障，不是主路线；主路线是 window 图 + PLE flag 化 + 异步发射 + host 读压字节。

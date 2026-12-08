@@ -167,9 +167,9 @@ Strata 在同样的处境下也是关图的（`engine/src/qwen35/q36_engine.cu:4
 
 ⇒ 100 tok/s 只能靠减少主机工作与重叠拷贝实现（P4.6 / P5.x）：把 1,115 次发射压到 ≤200、把 ensure_split 的 8–15 ms 摊掉。dense 27B 的 capture A/B（`host_submit` 0.1 对 44 ms）仍是这条结论的对照证据。
 
-## 5 路线修正（2026-12-07，对照 Strata hy4 源码后的判定）
+## 5 路线修正（2026-12-07，对照 Strata hy4 源码后的判定；**§5.1–§5.3 的 hy4 路线已由 §6 作废**，§5.5–§5.11 的实测继续有效）
 
-### 5.0 判定
+### 5.0 判定（hy4 前提已被 §6 更正：hy4 = 混元4，非本模型）
 Strata 能到 100 t/s 靠的是**启动期固定的三条不变量**（专家地址、运行期只翻 16 B 表项、层内两半图），不是把每步的 host 提交循环优化到底。ninfer 前几轮（P1–P5）持续优化 host 循环，方向偏；而 §四 引用的 `q36_engine.cu:4347`（Qwen3.6 引擎关图）并非 Flash-Next 的 hy4 引擎——hy4 在 hybrid 下**恰恰开图**（41 层 × 2 张 = 84 launch）。
 
 ### 5.1 Strata hy4 骨架（源码位置）
@@ -364,3 +364,39 @@ fetch 语义下 289 ids 三臂**逐位一致**（sha256 `22C44F2A…3504`）；F
 | decode 稳态 | — | 匹配 profile 时 **13.2–13.4 ms/token ≈75–76 tok/s** | 本战役最好 |
 
 P4.2（发布 host 腿）已由 P4.2a 以永久划分形态覆盖：decode 期上传 0、ids 回读 0、表只启动期发一次、miss 走 host 地址直读；剩余是默认开启（需 P4.2b 修 prefill −25%…−30%）与 P4.2d profile 协议。默认臂不受影响（gate3 仍 GATE OK，见 §5.9）。
+
+## 6 路线再修正（2026-12-08，对照 Strata 主引擎 verify-window graph；§5.1–§5.3 的 hy4 引用作废）
+
+### 6.0 模型更正
+
+§5 的路线修正引用了 `engine/src/hy4flash/hy4_graph.hip.h` 的「层内两半图 × 84 launch」。**hy4 是混元4（Hunyuan4）模型，与本项目的 Qwen4（Qwen3.8-Flash-Next）不是同一个模型**。Qwen4 的 Strata 参考实现是 `engine/third_party/strata-llama/src/models/qwen4exp.cpp`（llama.cpp 分叉），主引擎机制在 `engine/src/core/verify.cpp`（`Verifier`）、`engine/src/core/expert_source.cpp`（专家源/上传）、`engine/src/core/pinned.cu`（pin 预算）、`engine/src/program/generate.cpp`（decode 主循环）。§5.1–§5.3 的「层内两半 capture / 重叠顺序」方案判定作废（保留为历史记录）；§5.5–§5.11 的实测与 profile/pin 结论继续有效。
+
+### 6.1 Strata 主引擎的真实机制（源码位置）
+
+- **window graph，不是整步图**：`Verifier::capture(int T)`（`verify.cpp`）在线程局部流上 `cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal)` → `record_window(T, cs_)` → `cudaStreamEndCapture` → `cudaGraphUpload`。图覆盖 **一个 window 的 T 个 token**（decode 时 T=1，投机时 T=spec+1），不是整个 decode 循环；每个 window 结束后的 host 决策（采样、是否继续投机）天然在 capture 之外。
+- **独立发射线程**：`STRATA_VERIFY_ASYNC_LAUNCH=1` 时图 launch 放到单独主机线程排队，调用线程立刻返回去服务 CPU expert doorbell（decode 主循环 `generate.cpp`）；`STRATA_VERIFY_NODES` 可 dump 图节点。
+- **全驻留 ⇒ zero-doorbell graph**：`verify.cpp:1378-1404` 只在 stage 的 `[lb_, le_)` 所有专家都驻留 VRAM cache 时选**无 doorbell 图**（无 CPU 握手、无 wait_flag）；否则选 **doorbell graph**：
+  - GPU 端发布路由：`doorbell_publish` / `doorbell_publish_res` 把 routing ids/weights 写进 pinned mapped ring（`STRATA_DOORBELL_STORE=1` 改成 store 而非 PCIe 读改写）；
+  - CPU 端服务：copy/fetch_dma 流上传 expert blob，然后 `raise_flag_b_ordered` 置位；
+  - 图内 `wait_flag_ge` 自旋等待 flagA（plan 发布）/flagB（上传完成）——**所有 host 等待都表达成图内自旋**，所以 miss 不破坏 capture，也不需要 stream 同步。
+- **PLE 的 host 等待也是图内 flag**：`verify.cpp:428-435` 注释指出 zero-doorbell window graph 里唯一的 host 等待是 **layer 1 的 wait kernel 自旋等 host 读完本 window 的 PLE 行**；`STRATA_VERIFY_EARLY_PLE_FLAG` 控制 raise 时机（CUDA 默认 0=launch 后 raise，与 layer 0 重叠；HIP 默认 2=首次 launch 前 raise）。这是 ninfer 可 capture 化的关键形态：**PLE 读取从「层内每层同步」改为「window 起点后台读 + 图内 flag 等待」**。
+- **其他图内设施**（非本阶段必需，记录备查）：`STRATA_DF_BRANCH`（图内 side stream fork/join）、`STRATA_L2_PF`（等 CPU 专家时低优先级流预取下一层 dense 权重）、`STRATA_DF_PDL`（sm_90+ PDL）、`STRATA_FUSE_WAIT`（flag 等待折进 copy kernel）。
+- **内存锁定**：Windows 默认 `STRATA_ARENA_PIN_GIB=29`（`docs/DETAILS.md:295-298`）；`STRATA_PIN_BY_NEED=1` 按 rank 注册、`STRATA_PARTIAL_PIN_GIB`（`SETTINGS.md:291`）；`STRATA_RESIDENT_PIN=0` 走 mapped 非锁定（= `--pcie-frac 0`）。⇒ ninfer 默认全 pin 32,018 MiB 偏大，已按 P4.2c 收到 29 GiB。
+- **性能口径**：4090 官方 bench（`docs/bench-results/2026-11-29-community-rtx-4090-qwen3-8-flash-next-iq3-xxs/README.md`，`--pack iq3_xxs --expert-cache auto --spec 4 --mtp rt`）decode **148.3 tok/s（126.1–182.6）**、4K prefill 3703.5；11-22 UD-IQ3_XXS 版 174.5。**两者都带 MTP**；无 MTP 参考是 4090 页表路线 39.97 GiB pageable + 14.70 GiB VRAM cache ⇒ 92.7–95.0% 命中、**86.2–95.5 tok/s**（`src/runtime/engine/host_arena_budget.h:55-59`）。hub 加载日志（11-29 excerpt）：`loading the experts into RAM (about 47 GB) and locking part of them for the GPU.` / `filling the GPU's expert cache (9111 experts, 14.76 GiB of VRAM)`。
+
+### 6.2 对 ninfer 的三条修正（取代 §5.2）
+
+1. **capture 单元选错**：ninfer 试过「每层 MoE 图」（P4.3'，中性）与「整层 strip 图」（§5.11，layer 0 因 expert 上传等待失败）；Strata 是 **window 图**（跨 48 层、T 个 token）+ 异步发射线程，图内不含任何 `cudaStreamSynchronize`。正确目标不是「一层一张图」，而是「一个 decode window 一张图」。
+2. **PLE staging 是唯一真正的 host→device 依赖**：ninfer 现在用 `cudaMemcpyAsync + event + cudaStreamSynchronize`（§5.11 的失败点），Strata 用「window 起点后台读 PLE 行 + mapped flag + 图内自旋」。前置改造 = PLE 读取异步化 + flag 化（`ple/gpu.cpp`、`ple_state.cpp` 的同步点；契约见 `src/models/common/text_arch/execution/ple_layer.h`）。
+3. **miss 的 host 服务要异步**：Strata 是 copy/fetch_dma 线程 + doorbell flag；ninfer 的 P4.2a 静态座已把 miss 变成「读 host 地址」（11.88 GB/s、无事件、无拷贝），只差「上传/等待」路径在 capture 内出现（prefill 与 pivot 期）。若 window 图覆盖的 decode 期间专家集合固定（P4.2a），图内就无上传等待 ⇒ 具备 capture 合法性的基础。
+
+### 6.3 修正后的工作顺序（取代 §5.3；P4.3/P4.4 旧名目作废）
+
+- **P4.3'' window graph 原型**（第一优先）：在 static 臂（P4.2a 形态，29 GiB pin、profile 覆盖协议）上，把「一个 decode token 的 48 层」捕获成一张图（先 T=1；ThreadLocal 流、独立发射线程放到下一步），验证：capture 成功（无 illegal sync）、replay 有效、96-id 逐位、稳态不低于当前 static 臂（13.2–13.4 ms/token ≈75–76 tok/s）。若 PLE staging 同步仍是障碍，先做 PLE flag 化（P4.3''a）再做图。
+- **P4.4'' 异步发射 + doorbell**：图 launch 移独立线程，host 线程并行做 PLE window 读取与（可选的）expert 预取；验收：每 token host 提交时间、`cudaGraphLaunch` 次数（48 层 → 1–2 次/token）、稳态 ≥ 13.2 ms 不退化后再谈 100。
+- **P4.2b prefill −25%…−30%**、**P4.2d profile 采集协议**、**P4.2c pin 预算**保持（已完成/待做状态见登记册）。
+- **收尾到 100 tok/s**：window 图 + 异步发射把 host 关键路径拿掉后，剩余是 host 读字节（P6.1 rank-major）与 profile 命中率；目标 10 ms/token 需 kernel 9.4 ms 内并让 host 读完全重叠。
+
+### 6.4 结论
+
+hy4 84-launch 双图方案（§5.1–§5.3）作废；qwen4 的 Strata 参考是 **主引擎 window graph + 图内 flag 表达所有 host 等待 + 独立发射线程 + pin 29 GiB**。ninfer 已具备其中两项半（静态座/永久划分/29 GiB 预算 + 静态腿直读），缺「window 图」「PLE flag 化」「异步发射」。这是 P4 的新关键路径。
