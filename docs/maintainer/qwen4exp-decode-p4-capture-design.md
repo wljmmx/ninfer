@@ -347,3 +347,20 @@ fetch 语义下 289 ids 三臂**逐位一致**（sha256 `22C44F2A…3504`）；F
 **工具教训**：PowerShell 里 `$env:X=''` 会留下**空字符串**变量，`std::getenv` 仍非 null ⇒ 以为“清空”实际打开了 alias/static 臂（一次 no-profile static 臂因此只跑 12.4 tok/s）。清环境必须 `Remove-Item Env:\X`。
 
 **下一步**：P4.2d（profile 采集协议，可与 P4.3' 并行）、P4.2b（prefill −25%…−30%、pivot 出窗、re-pivot），然后 P4.3'（`LayerGraphs` key 从“buffer 地址集合”改为“slot 表指针集合”，启用层内两半 capture）与 P4.4'（hy4 重叠顺序）。
+
+### 5.11 整层 strip capture 试验否证 + P4.1b/P4.2 验收合并（2026-12-08）
+
+在 P4.3' 之前先试了更简单的“整层一张图”（`LayerStripGraphs`：48 层 × 6 entries，env `NINFER_LAYER_STRIP_GRAPH` 默认关；`run()` 在 ThreadLocal 流 `cudaStreamBeginCapture` → `set_strip_capture(true)` 让 ffn 里既有的 MoE `LayerGraphs` 不再 `Launch`（嵌套 capture 非法）→ 跑整层 body → `EndCapture`/`Instantiate`/`Launch`；图键混入 hidden/residual/hc 缓冲、PLE stage ring 指针与层号）。**结果：layer 0 捕获即失败**，`work() threw: expert upload wait: operation not permitted when stream is capturing`。
+
+定位链：给 `DeviceContext::synchronize()`（`src/core/device.cu:201`）加 `cudaStreamIsCapturing` 守卫 + `RtlCaptureStackBackTrace`，用 `build-win/apps/ninfer.map` 解析 ⇒ 栈来自 `decode_ordinary_batch` 的 catch 收尾同步（`src/models/common/text_arch/program/decode.cpp:617-627`），真实异常是 layer body 内 `ExpertCache::StageTurn::wait`（`src/core/expert_cache.cpp:647-655`）的每次 expert 上传等待。**结论：只要层内还有 host 上传/等待，整层 capture 就不合法**——这正好是 hy4 把层切成两半（上传/miss 处理夹在两图之间）的原因。试验代码已回滚（补丁 `.temp/p45/p45_worklayer_wip.patch`），不作为路线。
+
+同时把 P4.1b/P4.2 的验收合并到本块（P4.2a 永久划分 + `NINFER_HOST_STATIC_SEATS` 下的实测）：
+
+| 指标 | P4.1b 验收 | 实测（static 臂，§5.10 条件） | 判定 |
+|---|---|---|---|
+| 位置变化/96 tok | 607→≤3 | `changed=1–3` | 达标 |
+| 2 KiB 放置表发布 | 123→≤3 | `decode_pubs=4` / bank 生命周期（P4.2a 前 138） | 达标 |
+| `host_submit`/步 | 44–56→≤30 ms | **9.8–13.6 ms** | 达标 |
+| decode 稳态 | — | 匹配 profile 时 **13.2–13.4 ms/token ≈75–76 tok/s** | 本战役最好 |
+
+P4.2（发布 host 腿）已由 P4.2a 以永久划分形态覆盖：decode 期上传 0、ids 回读 0、表只启动期发一次、miss 走 host 地址直读；剩余是默认开启（需 P4.2b 修 prefill −25%…−30%）与 P4.2d profile 协议。默认臂不受影响（gate3 仍 GATE OK，见 §5.9）。
