@@ -592,3 +592,11 @@ hy4 84-launch 双图方案（§5.1–§5.3）作废；qwen4 的 Strata 参考是
 规则：每次只改一项；改动前后在同一 96/512 运行（static+profile_long，`NINFER_WINDOW_GRAPH=1`）上取 tail6 与 ids sha；内核级改动必须先过 `tests/ops` 对应 oracle 与 `bench/ops` 基线；`gate3 -Model all -Ppl` 作为合入门禁（每项或每两项一次）；任何回归（>2%）回滚。目标：14.0 ms busy → 9.5–10.5 ms，加上 host 残余 ≈3 ms 的重叠，单 token ≈ 10–11 ms（≈90–100 tok/s）。
 
 **a1 结果（2026-12-08 22:0x，Q6_K 分支化解，已位级验证）**：新增 `bench/ops/linear_group_bench.cu`（实启 v6 形态：12 索引 attention 层 + 36 GDN 层，48 组/ token，位级 oracle PASS `checks=384 max_abs_error=0`）。基线 48 组/ token 热 **2,863 µs**（420 GB/s = 41.7% roofline 1008 GB/s）、cold 3,231 µs；热点是 Q6_K——27/48 组含 Q6_K，占 **81.6%** 时间（311 GB/s），无 Q6_K 组已 905 GB/s（89.8%）。`src/ops/linear/ggml/ggml_gemv.cuh` 的 `dot32<Q6_K>` 逐 lane `sub = group_in_block % 4` 四分支（循环内 int8 符号选择）改为无分支（8 组 h 符号预取 + 模板化 d 选择，整数等价、溢出安全）。修后热 **1,232 µs**（indexed 268.3 + GDN 964.0 µs；**966/980 GB/s = 95.8/97.2% roofline**）、cold 1,657 µs，oracle 仍 PASS。模型 96 臂（static+`profile_long`，`NINFER_WINDOW_GRAPH=1`）：**decode 55.8 tok/s、tail6 16.1 ms**（修前 45.8 / 17.8），ids sha `631CC9FD…EDE` 逐位；捕获 `[graph] capture measured +17.2 MiB (allowance 12.0 MiB: exceeded by 5.2 MiB; the arena keeps its reservation)`。**512 臂被第三次整机 wedge 阻断**（见 P4.2f），P4.2f 修复重启后补测。
+
+### 6.10 P4.2f 修复后基线（2026-12-08 23:0x，wg 臂 nsys node trace）
+`NINFER_IO_JOIN_TIMEOUT_MS` 修复（P4.2f）落地后，static+`profile_long`、「The capital of France is」96 token（`--max-new 96`）稳态最后 8 轮（`--cuda-graph-trace=node`，`.temp/p47/v45_wg96n.sqlite`，`budget.py`）：
+
+- 窗口 **15.57 ms**、kernel busy **9.74 ms**、gaps **5.83 ms**；模型口径 decode 58.8 tok/s（summary）、tail6 15.6 ms。
+- 每 token kernel 预算（ms，calls/token）：`ggml_linear_group` **1.645**(48)、`routed_swiglu_gate_up` **1.458**(48)、`routed_swiglu_down` **1.234**(48)、`q5_rowsplit_gemm_simt` **1.057**(37)、`hc::mix::up_mma_mix` **0.881**(97)、`bf16_a16_gemv` **0.845**(96)、`ggml_swiglu_pair_tail` **0.734**(48)、`select_routes` **0.425**(48)、`hc::norm` 0.232、`ggml_linear` 0.201(12)、`router_vector` 0.198、`gdn recurrent` 0.193、`qsa sparse_mma` 0.112(12)，其余 <0.1；合计 9.74 ms。
+- 对比 §6.7（Q6_K 修复前）：`ggml_linear_group` 3.86→1.645、MoE `gate_up+down` 3.83→**2.69**、q5 1.17→1.06；token 从 17.0–17.8 降到 15.6 ms。
+- 结论：**GPU busy 已 ≈9.7 ms，剩余 5.8 ms 是图内间隙**。a2（MoE 2.69 ms，目标 1.3–1.6×）+ a3（q5 1.06）+ a4（mix/gemv/pair_tail 2.46）需合计削 ~2.5–3.0 ms，再把 5.8 ms 间隙干到 ~1–2 ms（P4.4''(b) 异步/门铃或图结构），才有 10–11 ms/token。**下一步：a2。**
