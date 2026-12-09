@@ -90,6 +90,20 @@ a2；③ P4.2i 硬化（preheat 无界 mapped/sync 路径）。
 A/B 只看配对 Δ，今后先 warm-up 2–3 个引擎再记对；**升频状态下 canonical recipe 已达 decode 101 /
 稳态 ≈105–106 tok/s（100 tok/s 目标在升频状态达成）**。**下一步**：P4.2i 硬化（preheat 无界 mapped/sync
 路径，防多引擎测量再撞 stall）→ 之后按 §6 计划继续 kernel 优化（a2/gate_up 等）或决定收口。
+**2026-12-09 13:2x–13:3x（① P4.2i 硬化 + ② 斜坡归因第二轮）**：① **P4.2i 完成并提交 `b2322fa30`**：
+`fill_parallel` 两条无界读都处理了——cached job（跨 part chunk）改走**有界 lane 队列**（不再在 phase 3 用
+同步 `read_entry_cached`）；lane 队列读失败后的 **mapped memcpy fallback 默认拒绝**（变成干净的
+`[preheat] fatal`，`NINFER_HOST_FILL_STRICT=0` 只给常驻内存映射源留后门）。健康卷验证：512 preheat 4.20 s、
+ids `4BAF6CB2…` 逐位、fatal/cleanup 0；门禁全绿：gate3 -Model all PASS（22.6/228.5/46.3 ids exact）、
+PPL 58.1452 / dump `e54f9cb1…`、gate_tests 6/6、audit 0。② **斜坡归因第二轮**：120 ms 时钟采样+日志 tail
+的实验把那次跑成 decode 69.8（时钟全程 2850）⇒ **作废**，不能当升频证据。nsys 逐 kernel（canonical recipe、
+212 decode tokens、187k launches，前 15% vs 后 40%）：**慢点集中在 MoE 路径**——`router_vector`
+**+1.208 ms/token**（35.8→10.5 µs/次，3.4×）、`ggml_linear_group` +0.656、`routed_swiglu_down` +0.577、
+`ggml_linear_kernel` +0.165、其余 <0.35，合计 ≈ **+3.0 ms/token**（对齐 stage 窗口 12.4→9.4 ms）。
+**缩放不均匀（1.2×–3.4×）⇒ 不是纯时钟 ramp**，指向早期 token 的路由在静态座位计划里服务更差
+（host-tier 驻留/冷覆盖），与"更大 pool 缩小斜坡"一致。**下一步**：route 加 host/pool 每 token 计数确认
+（1 次引擎）→ 改 seat plan/profile 覆盖或 prompt 前缀预落座；之后按 §6 计划继续 kernel 优化（a2/gate_up）
+或决定收口。本 boot 累计 ~51 次引擎、0 stall。
 路线已按用户 m11486 更正：Strata 参考从 hy4（**混元4，引错**）改为**主引擎 verify-window graph**；
 新 v6 artifact 已重转并逐位验证通过（见 §1）。
 **P4.2e 启动内存守卫已完成并 GPU 实测通过**（2026-12-08 重启恢复后）：默认臂守卫行
