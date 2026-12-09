@@ -104,6 +104,16 @@ PPL 58.1452 / dump `e54f9cb1…`、gate_tests 6/6、audit 0。② **斜坡归因
 （host-tier 驻留/冷覆盖），与"更大 pool 缩小斜坡"一致。**下一步**：route 加 host/pool 每 token 计数确认
 （1 次引擎）→ 改 seat plan/profile 覆盖或 prompt 前缀预落座；之后按 §6 计划继续 kernel 优化（a2/gate_up）
 或决定收口。本 boot 累计 ~51 次引擎、0 stall。
+**2026-12-09 16:3x（② 收口：SM 时钟排除 + host-route 探针）**：① 新增 `NINFER_HOST_ROUTE_PROBE`
+（默认关，device 计数器 + `[stage]` 窗口 take/reset）实测：host-tier 路由占比早期 **0.6–0.8%** → 窗口 16 后
+**≈0%**，绝对量仅 20–32/3840 条/窗口 ⇒ host 驻留只解释斜坡一小部分。② 低开销时钟测量（单个
+`nvidia-smi --loop-ms=200` + 100 ms 日志 tail，无每样本 spawn）：engine-ready 已 2625 MHz、decode 首窗口
+即 **2850 MHz（最大）**且全程不升（power 176→298 W）⇒ **SM 时钟 ramp 排除**；外部 booster 两组预热实验
+作废（与 decode 竞争/触发功耗限制，decode 37–72）。剩余 = 功耗/电压/显存 P-state 瞬态 + band 捕获尖峰
+（该次窗口 7 孤立 +1.2 ms）；全程斜坡代价 ≈ **0.4–0.6 tok/s** ⇒ **P4.4g 收口，不做专项优化**（若以后要收：
+启动期预捕获所有 window-graph band + GPU 功耗状态预热）。探针代码与文档已随门禁提交：gate3 -Model all
+PASS、PPL 58.1452 / dump `e54f9cb1…`、gate_tests 6/6、audit 0。**下一步**：按计划进入 kernel 优化项
+（a2 / gate_up 等），或按"升频态 decode 101 tok/s、稳态 ≈105–106 tok/s"收口整理。
 路线已按用户 m11486 更正：Strata 参考从 hy4（**混元4，引错**）改为**主引擎 verify-window graph**；
 新 v6 artifact 已重转并逐位验证通过（见 §1）。
 **P4.2e 启动内存守卫已完成并 GPU 实测通过**（2026-12-08 重启恢复后）：默认臂守卫行

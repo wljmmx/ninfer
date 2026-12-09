@@ -862,3 +862,24 @@ ids exact）、PPL 58.1452 / dump `e54f9cb1…`、gate_tests 6/6、audit 0。
 linear_group / down）⇒ 早期 token 的路由在静态座位计划里服务得更差（host-tier 驻留/冷覆盖），与"更大
 pool 让斜坡变小"的旧观察一致。**下一步**：给 route 加 host/pool 计数（每 token 路由到 host-tier 的
 专家数）确认这一条，然后改 seat plan/profile 覆盖（或对 prompt 前缀预落座）。
+
+## 二十二、2026-12-09 16:3x：route host/pool 探针 + 斜坡归因收敛（SM 时钟已排除）
+
+**A. 新增探针 `NINFER_HOST_ROUTE_PROBE`（已提交，默认关）**：在 MoE 非 grouped kernel 里按 route 统计
+`banks.gate.host_flags[expert] != 0` 的条数（device global 计数器 + 在 `[stage]` 窗口处 take/reset，
+`ggml_experts.cu` + `program/decode.cpp`），每 8-token 窗口打印 `[host-route] window=K host=H total=T`。
+**canonical 512 实测**（单次）：窗口 2–4 的 host 路由占比 **0.60%/0.80%/0.50%**，窗口 5–15 降到
+0.1–0.3%，窗口 16 以后 **≈0%**；绝对量只有 20–32 条 / 3840 条路由（每窗口）。按 host 专家约 0.6 MB/条
+与 PCIe 带宽估算，这部分对 +3 ms/token 斜坡的贡献远小于 1/10 ⇒ **host-tier 驻留只能解释斜坡的一小部分**，
+不再是主因。
+
+**B. SM 时钟已排除（低开销测量）**：用单个 `nvidia-smi --loop-ms=200` 采样 + 100 ms 日志 tail（避免上次
+每样本 spawn 进程的干扰）跑 canonical 512：**engine-ready 时 SM 时钟已 2625 MHz，decode 第一个窗口起就是
+2850 MHz（最大）**，全程不再升；但 **power draw 从 176 W 升到 298 W**，窗口仍从 12.6 ms 衰减到 9.8 ms
+（decode 96.5）。⇒ **SM 时钟 ramp 不是斜坡原因**；剩下的候选是功耗/电压/显存 P-state 的瞬态、以及图捕获
+尖峰（该次窗口 7 出现 +1.2 ms 的孤立尖峰，与 band 边界捕获一致）。外部 booster 预热的两次尝试（摆旋
+kernel / FMA kernel）都因与 decode 竞争或触发功耗限制而作废（decode 37–72），不能作为证据。
+
+**C. 结论与取舍**：斜坡的全程代价 ≈ **0.4–0.6 tok/s（约 0.4–0.6%）**，且剩余部分来自平台瞬态与捕获尖峰，
+不是可精确归因的 kernel 工作 ⇒ **不再为斜坡做专项优化**（若以后要收，方向是"启动期预捕获所有 window-graph
+band"把捕获尖峰移出 decode，以及 GPU 侧功耗状态预热）。探针保留作后续 A/B 的诊断工具。
