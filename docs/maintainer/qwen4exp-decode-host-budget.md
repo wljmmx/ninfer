@@ -995,3 +995,18 @@ host 侧的 token 边界回合**（读采样结果 → 更新状态 → stage �
 真机 ≈0.9 ms/token，正是 §25 B 的 1.6 ms 缺口主体。⇒ 可吃的最后一块：把 token 边界做成 **device 侧
 采样 + device 侧 embedding gather**（host 只异步回读做文本输出/停止判断，滞后一拍），即 P4.4''(b) 的
 最小形态；预估 +6–10%（96 → ~102 稳态，正好把"升频态 100"变成常态 100+）。
+
+**E. token 边界 host 相位实测（2026-12-09 19:5x，`NINFER_TOKEN_PHASE=1`，1 次引擎）**：本轮在
+`decode_ordinary_batch` 增加 env-gated 分段计时（`outside` 上一轮返回→本轮进入、`ple` PLE staging、
+`launch` 图发射、`sync` 设备等待、`book` 同步后簿记），canonical 512 跑实测（26 个 8-token 窗口）：
+`outside=0.05–0.11 ms`、`ple=0.09–0.76 ms`（早期 ~0.35–0.76、稳态 ~0.10–0.20）、`launch=0.02–0.07 ms`、
+`book=0.01 ms`、`sync=10.2–13.1 ms`。⇒ **token 边界的 host 腿只有 ≈0.2–0.4 ms/token（~3%）**，其中 PLE
+staging 是主体，engine/发射/簿记都可忽略。**这否定了 §25 D 的"1.15 ms host 回合"读法**：那次 nsys gap
+普查把多 stream 上的 graph node 按 start 排序后求相邻 gap，跨 stream 的交错被误记为 GPU 空闲（该 trace
+里 decode 的 span 4.524 s 也大于真机 2.16 s）。⇒ **P4.4''(b) 最小形态（device 侧采样+gather）最多回收
+~0.4 ms（<4%），ROI 不足，退休**。真实的 gpu_span（10.5–10.8 ms tail 本次）与 kernel 中位数合计
+（≈8.2 ms）之间还有 ~2 ms，是**图内节点间隔**（单 stream 口径才能量准），除非做整图重构否则不动。
+
+**F. 本轮结论**：qwen4exp 的 kernel 侧已带宽/指令饱和、host 腿 ~0.3 ms、斜坡与 ILP 均已收口；剩余
+"图内节点间隔"需要新的测量口径（单 stream CUPTI/graph node 时间线）才有意义。P4.4 系列到此为可交付
+稳态：canonical recipe decode 96（普通态）/101（升频态）、tail 9.7–9.9 ms（最佳 9.4–9.5）。

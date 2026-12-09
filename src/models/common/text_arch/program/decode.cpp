@@ -526,6 +526,16 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         latch_check("after record begin");
         // P4.3'': the captured body reads a PLE window the engine staged on the near side of the
         // graph (Strata `ple_stage_token`); the eager path keeps opening it inside the pass.
+        // P4.4''(b) scoping (NINFER_TOKEN_PHASE): the host leg of a token is split here - the gap
+        // since the previous round returned (engine commit/emit + next-round setup), the PLE stage,
+        // the graph launch, the synchronise, and the post-sync bookkeeping.
+        const bool token_phase = std::getenv("NINFER_TOKEN_PHASE") != nullptr;
+        static Clock::time_point phase_last_return{};
+        const auto ph_entry = Clock::now();
+        const double ph_outside_ms =
+            phase_last_return == Clock::time_point{}
+                ? 0.0
+                : std::chrono::duration<double, std::milli>(ph_entry - phase_last_return).count();
         const bool staged_ple = executable != nullptr && ple != nullptr && ple->present();
         if (staged_ple) {
             set_ple_window_preset(true);
@@ -534,8 +544,10 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             ple->stage().set_capture_embedding(true);
             stage_ordinary_ple_window(lanes);
         }
+        const auto ph_after_ple = Clock::now();
         execution::ordinary_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
                                          envelope, executable);
+        const auto ph_after_launch = Clock::now();
         if (staged_ple) {
             set_ple_window_preset(false);
             release_ordinary_ple_window();
@@ -553,6 +565,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             device.synchronize();
         }
         latch_check("after sync");
+
+        const auto ph_after_sync = Clock::now();
         if (stage_timing) {
             const double wait_ms = std::chrono::duration<double, std::milli>(
                                        Clock::now() - wait_begin)
@@ -694,6 +708,30 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             request.lifecycle = Lifecycle::Pending;
             request.timings.decode_seconds += seconds;
         }
+        const auto ph_end = Clock::now();
+        if (token_phase) {
+            const auto ms = [](auto from, auto to) {
+                return std::chrono::duration<double, std::milli>(to - from).count();
+            };
+            static double sums[6] = {};
+            static std::uint64_t phase_rounds = 0;
+            sums[0] += ph_outside_ms;                    // previous return -> this entry (engine leg)
+            sums[1] += ms(ph_entry, ph_after_ple);       // PLE stage (or eager pass start)
+            sums[2] += ms(ph_after_ple, ph_after_launch); // graph launch / eager body submit
+            sums[3] += ms(ph_after_launch, ph_after_sync); // device synchronise
+            sums[4] += ms(ph_after_sync, ph_end);        // bookkeeping after the sync
+            sums[5] += ms(ph_entry, ph_end);             // whole round inside this function
+            if (++phase_rounds % 8 == 0) {
+                std::fprintf(stderr,
+                             "[tphase] outside=%.2f ple=%.2f launch=%.2f sync=%.2f book=%.2f "
+                             "round=%.2f ms\n",
+                             sums[0] / 8.0, sums[1] / 8.0, sums[2] / 8.0, sums[3] / 8.0,
+                             sums[4] / 8.0, sums[5] / 8.0);
+                std::fflush(stderr);
+                for (double& value : sums) { value = 0.0; }
+            }
+        }
+        phase_last_return = ph_end;
         return runtime::BatchedGeneratedRound{
             .tokens =
                 std::span<const TokenId>(ordinary_host_egress->sampled_tokens.data(), lanes.size()),
