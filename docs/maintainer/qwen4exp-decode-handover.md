@@ -428,6 +428,14 @@ low-fill）上跑 3 次 `--max-new 512`（实际 212 token 遇 stop-token）：
 
 ## 新项目：Qwen4-35B / q4lite 上游移植（2026-12-09 立项）
 
+- **目录边界（硬性）**：Qwen4-35B 专有代码只放 `src/models/qwen4_35b/{q4lite,frontend,load,config}` +
+  独立 `apps/ninfer-q4lite`；**不碰** `src/models/qwen3_8_flash`（Qwen3.8-Flash-Next/qwen4exp 线）。
+  聊天模板是该模型族专用：`src/models/qwen4_35b/frontend/chat_template.jinja`（从本机 GGUF
+  `tokenizer.chat_template` 提取，11,593 B，sha256 `87063dc1…`）。计划：`qwen4-35b-q4lite-port-plan.md`。
+- **S1 进行中**：v0.2.29 源码逐文件并行拉取（`.temp/strata-0229/`，4,003 文件；大包通道本机被限速，
+  raw/24 并发可用）；到齐后本机构建 q4lite 参考并复现 3090 级 165 tok/s / 3,216 prefill。
+
+
 - 上游 Strata 已从本地参照 `8db8753d5`（0.1.71）走到 **v0.2.29**（2026-12-08；文件 +1,619/−922；0.2.x 移除了
   `engine/third_party/strata-llama`）：新增
   **q4_lite 专用引擎**（143 源文件，Mode A 权重全驻留）、Qwen4 MTP 新草案层（nextn sidecar→runtime）、

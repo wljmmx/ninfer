@@ -261,6 +261,35 @@
 3. 用本机 UD-Q4_K_XL 两卷生成 trunk40/pack/MTP rt（Q4-02/03/04；无需下载模型）。
 4. 复现 3090 级参考数字并在 4090 上冲 180+/5k；然后开始 S3（接入 ninfer）。
 
+## 9. 实施目录与 S1 起始状态（2026-12-09 22:xx）
+
+**目录边界（用户要求，硬性）**：Qwen4-35B 的一切专有代码只放 **`src/models/qwen4_35b/`**，与既有
+`qwen3_8_flash`（Qwen3.8-Flash-Next / qwen4exp 产物线）完全分开：
+
+- `src/models/qwen4_35b/q4lite/`：q4lite 引擎适配副本（上游 `engine/src/q4lite/` 140 文件 + 3 头文件）；
+- `src/models/qwen4_35b/frontend/`：**家族专用**聊天模板（从本机 GGUF 的 `tokenizer.chat_template` 提取，
+  11,593 B UTF-8，sha256 `87063dc150cec939aec8dfd9cb2ffb3b812fccc99ef023d8adc847881f6f1308`），
+  不放入 common、不与其它家族共享；
+- `src/models/qwen4_35b/load/`：trunk40/pack/MTP runtime/DFlash2 pack 的转换与加载；
+- `src/models/qwen4_35b/config/`：该族运行期几何；
+- `apps/ninfer-q4lite/`：独立可执行（不链接进现有 `ninfer`）。
+详见 `docs/maintainer/qwen4-35b-q4lite-port-plan.md`。
+
+**S1 状态**：v0.2.29 源码正在逐文件并行拉取到 `.temp/strata-0229/`（4,003 个文件；raw.githubusercontent，
+24 并发，resume 支持；大包/整 tar 通道在本机被限速不可用）。首批已到 1,400+ 文件，关键文件到齐后：
+1) 本机 CUDA 13.5 + MSVC 14.52 + sm_89 构建参考 q4lite；2) 用本机 UD-Q4_K_XL 两卷生成 trunk40/pack/MTP rt；
+3) 复现 3090 级 165 tok/s / 3,216 prefill，再在 4090 上冲 180+/5,000。
+
+**首批 diff 发现（已到文件）**：
+- `engine/src/core/mtp.cpp` 在 0.2.x 是**新文件（160 KB / 3,026 行）**，包含 `fc_embedding/fc_hidden`、Q4_OPT
+  qwen4 router（256×8，一次 launch）、tree drafts、`STRATA_MTP_*` 探针；与我们 ninfer 现有 MTP
+  （`program/speculative/mtp.cpp` 24 KB + `execution/mtp.cpp` 7.6 KB，旧口径）差异很大 ⇒ Q4-50..53 需按新文件重做/适配。
+- `engine/src/core/dflash2.cpp` **+368/−113 行**：引入 `dflash2_attention_mode.hpp`、`tap_plan.hpp`、
+  taps 排序/范围检查、`BlockInput` tap 风格；`verify.cpp` **+1,745/−160 行**：tree verify/spec/scheduling 大改
+  （`spec::TreePlan`、`tree_parent`、tap style、窗口规则等）。
+- 新增头：`engine/include/strata/core/{dflash2_attention_mode.hpp,tap_plan.hpp}`、
+  `engine/include/strata/kernels/dflash2_mask.hpp`、`engine/include/strata/spec/{ubtree,pack_bpe_codec}.hpp`。
+
 ## 附：上游快照与证据
 
 - 本地 clone：`H:\TeleAgentWorks\.temp\strata-official` @ `8db8753d5`（2026-11-28）。
