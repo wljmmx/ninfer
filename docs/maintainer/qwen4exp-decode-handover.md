@@ -425,3 +425,17 @@ low-fill）上跑 3 次 `--max-new 512`（实际 212 token 遇 stop-token）：
   P10.3 35B 退化输出根因（llama.cpp 逐层对比待补）。
 
 **P2/P3/P4/P5/P6/P7 全部关闭**。证据：`.temp/p48/p11_regression.log`。
+
+## 新项目：Qwen4-35B / q4lite 上游移植（2026-12-09 立项）
+
+- 上游 Strata 已从本地参照 `8db8753d5`（0.1.71）走到 `3c18849d1`（main，0.2.x）：**2201 commits**，新增
+  **q4_lite 专用引擎**（143 源文件，Mode A 权重全驻留）、Qwen4 MTP 新草案层（nextn sidecar→runtime）、
+  Qwen4 DFlash2（RadixArk pack、`--draft-tap block-input`、sm75+ NVIDIA）、spec/ubtree/pack_bpe_codec、
+  serve/chat-template 修复、大量 kernel/调度更新。
+- **同级硬件参考**（RTX 4090 / Qwen4-35B-A3B IQ3_XXS / q4_lite 0.1.73）：decode **204.8（无 MTP）/ 257.5（MTP）**、
+  4K prefill **4,806**、16K **5,402** tok/s。用户目标 decode 180–250、prefill >5,000 与该参考一致。
+- 本机现状（默认引擎 + Q4_K_XL）：decode 36.7 / prefill 25.6；根因是 Q4_K_XL 专家 ≈18.5 GiB 放不进 24 GB。
+- 审计与逐项移植清单：`docs/maintainer/qwen4-35b-strata-port-audit.md`（Q4-01..95）。策略 **C→A**：
+  先上游源码参考构建验证 IQ3_XXS+MTP 配方，再接入 ninfer，最后 sm89/CUDA13.5 调优。
+- 依赖：IQ3_XXS trunk 下载（~13–14 GB；shard2 PLE IQ4_NL 11.52 GB 本机已有）、MTP published sidecar
+  （R: 已有）、q4lite 源码拉取（GitHub raw 逐文件，整包下载在本机网络下会 stall）。

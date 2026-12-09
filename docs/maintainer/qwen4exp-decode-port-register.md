@@ -259,3 +259,23 @@ _登记起点：2026-12-06；P0 八项（6 完成/1 受阻 P0.7/1 推后 P0.8）
 | 编号 | 状态 | 结论 / 证据 | 提交 |
 |---|---|---|---|
 | P4.9 | 完成（否证） | 4K prefill 同 boot A/B：base **1.92–1.93k tok/s（2.1 s）**、`NINFER_PREFILL_PLAN=1` 未限座 **1.67k（2.4 s，−13%）**、加限座修复后 **1.80k（2.3 s，−6%）**；first id 三臂均为 760（数值一致）。机制：计划在层末尾 D2H 40,500 id + `cudaStreamSynchronize` + 落座/预取，新增 host 腿长于它能隐藏的 attention+router 窗口；未限座时还因 seated 274–978 > cap 225 引发自我驱逐重落座。修复：`plan_next_layer` 落座前按 `resident_capacity` 限座（opt-in 路径 1.67k→1.80k，默认关） | `.temp/p48/p49*_base.log`、`p49*_plan.log`、`p49_probe.py`；host-budget §26 | 本提交 |
+
+## Q4LITE 移植项目（2026-12-09 新立项，依据 `qwen4-35b-strata-port-audit.md`）
+
+**背景**：上游 Strata 0.1.71→main（2201 commits）新增 q4_lite 专用引擎（Mode A 权重全驻留）。同级 RTX 4090
+参考实测：Qwen4-35B-A3B IQ3_XXS **decode 204.8（无 MTP）/ 257.5（MTP）tok/s、4K prefill 4,806、16K 5,402**。
+用户目标 decode 180–250、prefill >5,000 ⇒ 必须移植 q4lite 路径（默认 text_arch 引擎 + Q4_K_XL 专家 18.5 GiB
+装不进 24 GB，只能宿主流式，停留 36.7/25.6）。
+
+**移植清单**：A 前置/工具链 Q4-01..05、B pack/装载 Q4-10..14、C 引擎前向 Q4-20..27、D kernels Q4-30..42、
+E Qwen4 MTP 专有逻辑 Q4-50..53、F Qwen4 DFlash2 Q4-60..66、G spec/serve/调度 Q4-70..74、
+H chat template Q4-80..83、I sm89/CUDA13.5 优化 Q4-90..95（详见审计文档 §4）。
+
+**策略**：C→A（先用上游源码在本机构建参考二进制验证 IQ3_XXS+MTP 配方与 200+ tok/s，再把 q4lite 引擎纳入
+ninfer，最后 sm89/CUDA13.5 调优）。**S1**=拉取 q4lite 源码/工具 + 参考构建；**S2**=下载 IQ3_XXS trunk、生成
+trunk40/pack/MTP rt、复现参考数字；**S3**=接入 ninfer；**S4**=目标调优与验收。
+
+| 编号 | 状态 | 结论 / 证据 | 提交 |
+|---|---|---|---|
+| Q4-AUDIT | 完成 | 上游快照与文件 diff（2201 commits、+1666/−922）、参考目标、移植清单、策略、风险 | 本提交 |
+| Q4-01..95 | 待开始 | 见审计文档 `docs/maintainer/qwen4-35b-strata-port-audit.md` §4 | — |
