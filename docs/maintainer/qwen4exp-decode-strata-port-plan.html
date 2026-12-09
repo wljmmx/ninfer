@@ -141,12 +141,11 @@ footer{margin-top:46px;padding-top:16px;border-top:1px solid var(--line);color:v
   tail 9.7–9.9 ms（最佳 9.4–9.5 ⇒ 稳态 ≈102–106 tok/s）；4K prefill ≈1.6–1.7k（P7 未收口）。
   canonical recipe = static placement + window graph + pool 18223（ask 19000 + <code>--startup-planning-headroom-mib 256</code>）
   + low-fill（<code>NINFER_HOST_FILL_THREADS=2</code>/<code>_DEPTH=8</code>），见 handover §1。
-  <br><br><b>完成</b>：P2.5/P2.6/P2.7 引擎隔离（QSA 契约中性化、派发下沉核实、共享引擎去家族命名，2026-12-09）；P4.1–P4.4 全系列（静态落座 / 启动期永久划分 / 预算 / window graph / PLE 唤醒 / P4.2f+P4.2i 两轮 I/O 死锁加固 /
+  <br><br><b>完成</b>：<b>P2 全部关闭</b>（P2.5 QSA 契约中性化、P2.6 派发下沉核实、P2.7 共享引擎命名空间 qwen3_5→text_arch 的 228 文件机械改名、P2.8a/b/c 接缝/PLE/数据驱动流程、P2.9 registry 几何行 + 家族目录，2026-12-09）；P4.1–P4.4 全系列（静态落座 / 启动期永久划分 / 预算 / window graph / PLE 唤醒 / P4.2f+P4.2i 两轮 I/O 死锁加固 /
   斜坡与 ILP 归因）；<b>P6.5 完成</b>——q5/q6 gate|up 补 T=1 decode GEMV，27B q56 <b>29.4 → 47.1 tok/s（+60%）</b>、PPL 不变。
   <br><b>已否证/关闭</b>：host 腿单独发布、静态整帧、整层 strip 图、异步发射（window graph 已消）、device 侧采样+gather
   （host 腿实测仅 ≈0.3 ms）、三类 ILP、q56 进一步微调（带宽 82% 峰值）、"启动期预捕获 band"（prepare_graphs 已天然满足）。
-  <br><b>未完成（下一阶段）</b>：P2.8b/c、P2.9 目录拆分（<code>qwen4_35b</code> 只有 family.h、稠密 27B 仍走共享引擎）、P3 统一地址空间与 pin 预算、P7 prefill ≥3,000、
-  P8 dtype 全覆盖、P9.1 chat template、P10 Qwen4-35B 转换、P11 三模型回归验收。
+  <br><b>未完成（下一阶段）</b>：P3.2/P3.3（rank 分层字节目标 + 冷落位接线，随 P4.6a 静态可寻址一起收口）、P4.6a/P4.1b/P4.8 静态可寻址 + 预测环、P5.1–P5.3 发射合并、P6.1–P6.3 decode 验收、P7.3 prefill 重叠、P9.2/P9.3 模板对拍、P10.3 35B 退化输出、P11 三模型回归验收。
   <br>证据与复现锚点：<code>docs/maintainer/qwen4exp-decode-handover.md</code> §0/§1、
   <code>qwen4exp-decode-host-budget.md</code> §24–§25、<code>qwen4exp-decode-port-register.md</code>。
 </div>
