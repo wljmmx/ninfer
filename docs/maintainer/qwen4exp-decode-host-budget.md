@@ -663,23 +663,24 @@ addressable 统计扩到 all-resident 的 host 命中计数）。
 
 ## 十八、2026-12-09 上午续：pool 17500 的 A/B 部分结果 + preheat 卡死复发（P4.2f 缺口）
 
-**A. expert pool 17500 的 A/B（部分，n=4 对）**：在 P4.4b 默认臂上把 `NINFER_BUDGET_EXPERT_MB` 由
-16000 抬到 17500（planner 上限 = 17455；gpu experts 26156→28428、host tier payload 28282→27047 MiB、
-preheat 4.70→4.4 s）。逐对交替（先丢第 1 对，n=4 完整对）：
+**A. expert pool 17500 的 A/B（跨 3 个 boot 累计 10 对，全部为正；2026-12-09 11:0x 应用）**：在 P4.4b
+默认臂上把 `NINFER_BUDGET_EXPERT_MB` 由 16000 抬到 17500（planner 上限 = 17455；gpu experts 26156→28428、
+host tier payload 28282→27047 MiB、preheat 4.70→4.4 s）。逐对交替（每轮先丢第 1 对）：
 
-| 对 | base(16000) | big(17500) | Δ |
-|---|---|---|---|
-| 2 | 95.1 | 96.5 | +1.4 |
-| 3 | 95.0 | 96.8 | +1.8 |
-| 4 | 94.5 | 96.8 | +2.3 |
-| 5 | 94.3 | 96.2 | +1.9 |
+| 轮次（boot） | 有效对 | Δ tok/s |
+|---|---|---|
+| 12-09 上午（boot2 前） | 4 | +1.4 / +1.8 / +2.3 / +1.9（mean **+1.85 ± 0.37**） |
+| 09:0x（boot2） | 2 | +1.1 / +1.6 |
+| 10:37（boot3，HEAD db5cde7f6，5 对） | 4 | +1.5 / +1.6 / +1.1 / +0.4（mean **+1.15 ± 0.54**） |
 
-**Δ = +1.85 ± 0.37 tok/s**（四对全正）；尾部 token 9.80 vs 9.77（几乎不变），改善集中在前段窗口
+**10/10 对全部为正，累计均值 ≈ +1.4–1.5 tok/s**；尾部 token 9.90 vs 9.93（几乎不变），改善集中在前段窗口
 （13.5/12.1/12.3 → 13.1/11.6/11.8）与 prefill（69.8→74.3 tok/s）⇒ 更大 VRAM 池 = 更少 host-tier 读，
-同时削弱 §十七 F 的预热斜坡。**注意本轮绝对基线漂移**：同 env 08:03 是 97.6–97.9、08:25 是 94.3–95.1，
-所以必须继续逐对交替，Δ 仍有效。第 6 对进行中触发 B 中断；待重启后补到 n=6、96/512 ids 逐位、gate3。
-落地形态二选一（待 A/B）：让 static 臂 ask 17500（planner 按设备空余回退）；或改代码默认（现 16000 是
-CB-1 的 non-static prefill 拐点，改默认需在 non-static 臂单独 A/B）。
+同时削弱 §十七 F 的预热斜坡。**注意绝对基线随 boot 漂移**（同 env 08:03 97.6–97.9、08:25/10:37 94.3–95.1），
+所以必须逐对交替，Δ 仍有效。**应用（用户决定，2026-12-09 11:0x）**：static 臂 canonical recipe 固定
+`NINFER_BUDGET_EXPERT_MB=17500`（见 handover §1）；不改代码默认值（现 16000 是 CB-1 的 non-static prefill
+拐点，真要改默认需在 non-static 臂单独 A/B）。**遗留**：10:41 第 6 对 big 臂再次在 `[preheat] bank 105/144`
+stall 且**没有** `[preheat] fatal:`（见 §19 H，属 P4.2i），因此 2×n=6 的第二次完整 session 未跑，按累计 10 对
++ 用户决定直接应用。
 
 **B. preheat 卡死复发（P4.2f 缺口，2026-12-09 08:29）**：A/B 第 6 对在 `[preheat] bank 70/144` 后停住，
 log **没有** `[preheat] fatal:`。进程状态：tasklist 仍见 ninfer.exe PID 42844（WS 31.7 GB、466 handles），
@@ -774,6 +775,20 @@ blocking the load`——这是修复前从未出现过的行（旧行为是 work
    `631CC9FD672584F6…DAEDE` 逐位、decode 89.1；static 512 臂 ids `4BAF6CB2…CCA0` 逐位、decode 94.5；
    `gate_tests.ps1` **6/6 PASS**、`audit_model_boundaries` **0 violation**。preheat 3.84–4.26 s（盘健康），
    所有运行均自然退出、无 fatal/无残留进程。
+
+**F. 2026-12-09 10:41 preheat stall 复发：P4.2g 不覆盖的路径（P4.2i，待硬化）**：pool-17500 确认 A/B
+（HEAD `db5cde7f6`，boot3 第 19 次引擎启动）在 `[preheat] bank 105/144` 后停住，日志**没有**
+`[preheat] fatal:`——即 **P4.2g 修好的 lane-read 60 s 超时没有触发/没有走到**。进程随后进入
+terminating 僵尸（tasklist 31.7 GB WS；`Get-Process` 已找不到运行实例；GPU 上下文 22.7 GB 约 20 分钟后才释放，
+但僵尸仍占 ~21 GB 物理内存 ⇒ static 臂 pin 被 P4.2e 守卫拒绝，必须重启）。候选路径（均**无有界等待**）：
+① `fill_parallel` 的 fallback `copy_slice` 从 **memory-mapped artifact view** memcpy（`span.source` 冷页
+page-in 无超时、不可取消；进程终止也因此卡死，与早期 0xC0000409/STATUS_PROCESS_IS_TERMINATING 同形态）；
+② `ArtifactExpertReader::spans()` / `resolve()` 读 mapped 元数据引发的 page-in；③ `InputFile::read_exact`
+的同步 `ReadFile`（非 overlapped、无超时）。硬化方向：preheat 阶段禁用 mapped fallback（改为全 direct/lane
+路径并在失败时直接 fatal）、或为同步 ReadFile 改 overlapped+有界等待、或把 artifact 换到非退化盘。
+操作侧本轮已按用户要求执行：引擎全部自然退出、无杀脚本时引擎在跑；stall 后只在确认引擎无运行实例后才停掉
+挂住的驱动脚本；同一 boot 引擎启动次数 19 后出现 stall（boot1 ~25、boot2 ~6，累计读量型）。
+
 
 
 
