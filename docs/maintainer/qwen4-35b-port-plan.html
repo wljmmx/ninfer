@@ -1,0 +1,569 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Qwen4-35B-A3B — 移植与优化台账（q4lite / v17）</title>
+<style>
+:root{
+  --bg:#0d1117; --panel:#161b22; --panel2:#1c2129; --line:#30363d; --fg:#e6edf3; --dim:#9198a1;
+  --accent:#58a6ff; --ok:#3fb950; --warn:#d29922; --bad:#f85149; --purple:#bc8cff; --teal:#39c5cf;
+  --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+}
+html[data-theme="light"]{
+  --bg:#ffffff; --panel:#f6f8fa; --panel2:#eef1f4; --line:#d0d7de; --fg:#1f2328; --dim:#59636e;
+  --accent:#0969da; --ok:#1a7f37; --warn:#9a6700; --bad:#cf222e; --purple:#8250df; --teal:#1b7c83;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);
+  font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","Microsoft YaHei",sans-serif;}
+header{position:sticky;top:0;z-index:20;background:color-mix(in srgb,var(--bg) 88%,transparent);
+  backdrop-filter:blur(10px);border-bottom:1px solid var(--line);padding:10px 22px;
+  display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+header h1{font-size:16px;margin:0;font-weight:650;letter-spacing:.2px}
+.tag{font-size:12px;padding:2px 9px;border-radius:999px;border:1px solid var(--line);color:var(--dim)}
+.tag.ok{color:var(--ok);border-color:var(--ok)}
+.tag.warn{color:var(--warn);border-color:var(--warn)}
+.spacer{flex:1}
+button{background:var(--panel2);color:var(--fg);border:1px solid var(--line);border-radius:7px;
+  padding:4px 11px;font-size:13px;cursor:pointer}
+button:hover{border-color:var(--accent);color:var(--accent)}
+.wrap{max-width:1180px;margin:0 auto;padding:22px 22px 80px}
+.hero{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px 18px;margin:0 0 18px}
+.hero .row{display:flex;gap:14px;flex-wrap:wrap;margin-top:10px}
+.kpi{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:10px 14px;min-width:180px;flex:1}
+.kpi .n{font-size:20px;font-weight:650}
+.kpi .l{font-size:12px;color:var(--dim)}
+.note{background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--accent);
+  border-radius:8px;padding:10px 14px;margin:0 0 18px;font-size:14px}
+section{margin:26px 0 0}
+h2{font-size:17px;margin:0 0 10px;padding-bottom:6px;border-bottom:1px solid var(--line)}
+h2 .sub{font-size:12px;color:var(--dim);font-weight:400;margin-left:8px}
+.item{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:10px 14px;margin:8px 0;
+  display:flex;gap:12px;align-items:flex-start}
+.item input[type=checkbox]{margin:4px 0 0;accent-color:var(--ok);transform:scale(1.15)}
+.item .body{flex:1;min-width:0}
+.item .id{font-family:var(--mono);font-size:12px;color:var(--teal);margin-right:8px}
+.item .t{font-weight:600}
+.item .d{font-size:13.5px;color:var(--dim);margin-top:3px}
+.item .ev{font-size:12.5px;color:var(--fg);margin-top:4px;padding-left:10px;border-left:2px solid var(--line)}
+.item.done .t{color:var(--ok)}
+.item.wip .t{color:var(--warn)}
+.item.blocked .t{color:var(--bad)}
+.chip{font-size:11.5px;padding:1px 8px;border-radius:999px;border:1px solid var(--line);color:var(--dim);white-space:nowrap}
+.chip.done{color:var(--ok);border-color:var(--ok)}
+.chip.wip{color:var(--warn);border-color:var(--warn)}
+.chip.blocked{color:var(--bad);border-color:var(--bad)}
+table{width:100%;border-collapse:collapse;font-size:13.5px;margin:8px 0}
+th,td{border:1px solid var(--line);padding:6px 9px;text-align:left;vertical-align:top}
+th{background:var(--panel2);font-weight:600}
+code{font-family:var(--mono);font-size:.88em;background:var(--panel2);border:1px solid var(--line);
+  border-radius:4px;padding:.08em .34em}
+.progress{height:8px;background:var(--panel2);border:1px solid var(--line);border-radius:999px;overflow:hidden;margin:8px 0}
+.progress>div{height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--ok))}
+.small{font-size:12px;color:var(--dim)}
+footer{margin-top:36px;color:var(--dim);font-size:12px;border-top:1px solid var(--line);padding-top:12px}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+</style>
+</head>
+<body>
+<header>
+  <h1>Qwen4-35B-A3B · 移植与优化台账</h1>
+  <span class="tag" id="heroStatus">D0 完成 · D1 进行中</span>
+  <span class="tag ok" id="pct">0%</span>
+  <span class="spacer"></span>
+  <button id="expandAll">展开</button>
+  <button id="collapseAll">折叠</button>
+  <button id="exportBtn">导出 JSON</button>
+  <button id="resetBtn">清空进度</button>
+  <button id="themeBtn">浅色</button>
+</header>
+
+<div class="wrap">
+
+<div class="hero">
+  <div style="font-size:13px;color:var(--dim)">目标（RTX 4090 24GB / sm_89 / CUDA 13.5 / Windows）：直接把 Strata v0.2.29 的
+    q4lite 逻辑移植到本仓库，运行既有 <code>qwen4_35b_a3b_ud_q4_k_xl_v17.ninfer</code>；上游源码只作移植来源，不自建参考模型。</div>
+  <div class="row">
+    <div class="kpi"><div class="n" style="color:var(--accent)">≥180 <span style="font-size:13px">tok/s</span></div><div class="l">decode（无 MTP）</div></div>
+    <div class="kpi"><div class="n" style="color:var(--ok)">≥5,000 <span style="font-size:13px">tok/s</span></div><div class="l">prefill（4K/16K 都报）</div></div>
+    <div class="kpi"><div class="n" style="color:var(--purple)">≥250–330 <span style="font-size:13px">tok/s</span></div><div class="l">带 MTP / DFlash2（外部参考上限假设）</div></div>
+    <div class="kpi"><div class="n" style="color:var(--warn)">60.3 → 180+</div><div class="l">35B v17 当前默认 decode（prefill 140.7）</div></div>
+  </div>
+  <div class="progress"><div id="bar"></div></div>
+  <div class="small" id="counts"></div>
+</div>
+
+<div class="note">
+  <b>状态口径</b>：<span class="chip done">完成</span> = 实现 + 证据 + 门禁；<span class="chip wip">进行中</span> = 已开工、证据未齐；
+  <span class="chip">待开始</span>；<span class="chip blocked">受阻</span> = 外部条件阻塞（写明条件）。
+  <b>目录规则</b>：Qwen4-35B 专有代码只放 <code>src/models/qwen4_35b/{q4lite,frontend,load,config}</code> + 独立
+  <code>apps/ninfer-q4lite</code>；不得混入 qwen3_8_flash（qwen4exp 产物线）；聊天模板是该模型家族专用。
+  勾选状态保存在本机 localStorage（键 <code>q4lite-track-v1</code>）。
+</div>
+
+<section id="D0">
+<h2>D0 前置：家族默认配方（qwen4exp / qwen4_35b）<span class="sub">先完成，后面所有测量都默认无 env</span></h2>
+
+<div class="item done">
+  <input type="checkbox" data-id="D0.1" checked>
+  <div class="body"><div class="t"><span class="id">D0.1</span>canonical 解码配方内置为家族默认</div>
+  <div class="d"><code>model_instance.cpp::apply_family_decode_defaults()</code> 在 artifact 配置解析后、规划前生效，仅对
+  Qwen4Exp 与 Qwen4_35B：static placement / mapped host tier / 19000 MiB expert budget / window graph /
+  upload turns 8 + stage 1 / expert layer window 1 / moe row block 64 / host fill 2×8。其它家族不动。</div>
+  <div class="ev">证据：<code>158d01af5</code>；默认 <code>[defaults] family=…</code> 日志行；3.8 默认 decode 97.7–100.1 tok/s。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
+  <input type="checkbox" data-id="D0.2" checked>
+  <div class="body"><div class="t"><span class="id">D0.2</span>profile 自动发现 + 安全回退</div>
+  <div class="d">artifact 目录有 <code>expert-profile.bin</code>（或 <code>&lt;stem&gt;.profile.bin</code> / profile.bin /
+  profile_long.bin）→ 自动开 static seats；没有 → 保持动态放置（无 profile 的静态座位实测 9.6 tok/s，绝不默认开）。</div>
+  <div class="ev">证据：本机 <code>R:\model\…\expert-profile.bin</code>（3.8：294,912 B；35B：122,880 B）已放置；static seats 日志 43762 / 4224。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
+  <input type="checkbox" data-id="D0.3" checked>
+  <div class="body"><div class="t"><span class="id">D0.3</span>默认开关：<code>NINFER_FAMILY_DEFAULTS=0</code></div>
+  <div class="d">一键关闭全部家族默认，保留旧行为，用于 A/B。</div>
+  <div class="ev">证据：代码路径 + 本轮对照运行（关闭后 4K prefill 2.02k 验证了 headroom 变量）。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
+  <input type="checkbox" data-id="D0.4" checked>
+  <div class="body"><div class="t"><span class="id">D0.4</span>3.8 默认 decode 验证（100+ tok/s）</div>
+  <div class="d">无任何 env / CLI 调参，直接 <code>ninfer &lt;v6.ninfer&gt; --max-new 512 …</code>；多次 97.7 / 98.2 / 98.5 / 100.1（机器状态相关）。</div>
+  <div class="ev">证据：<code>.temp/p48/fin38_dec.log</code>、<code>rb38_def.log</code>、<code>def38_new3.log</code>；tail3 9.57–9.63 ms。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
+  <input type="checkbox" data-id="D0.5" checked>
+  <div class="body"><div class="t"><span class="id">D0.5</span>3.8 默认 4K prefill 验证（≈2k tok/s）</div>
+  <div class="d"><b>关键修正</b>：startup headroom 的默认值不能覆盖为 256 MiB——256 会让 4K prefill 从 2.02k 崩到 123–174
+  （pool 17267 / host seats 45300 vs 16499 / 46752，<code>[ffn] route</code> 17–25 → 310 ms/layer）。现默认保持框架 1024 MiB：
+  <b>decode 97.7、4K prefill 1.98k</b>（同状态 2.00–2.02k）。decode-only 可显式传 <code>--startup-planning-headroom-mib 256</code>。</div>
+  <div class="ev">证据：<code>fin38_4k.err</code>（1.98k）、<code>hr1024_4k.err</code>（2.02k）、<code>can38_4k.err</code>（256 时 249 tok/s，route 310 ms/layer）。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
+  <input type="checkbox" data-id="D0.6" checked>
+  <div class="body"><div class="t"><span class="id">D0.6</span>门禁：gate3 + PPL + gate_tests + audit</div>
+  <div class="d">家族默认改变后复跑：qwen4exp/moe35b/dense27b 24-id exact；PPL 58.1452、dump e54f9cb1…；6/6 测试；audit 0。</div>
+  <div class="ev">证据：<code>.temp/p48/p11_regression.log</code> 同类；<code>gate3.log</code>。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
+  <input type="checkbox" data-id="D0.7" checked>
+  <div class="body"><div class="t"><span class="id">D0.7</span>35B v17 默认基线（无 env）</div>
+  <div class="d">改前默认 decode 31.8；改后 <b>60.3 / 79.9</b>（64-token，机器状态）、prefill 140.7–143.6。目标 180+。</div>
+  <div class="ev">证据：<code>.temp/p48/rb35b_def.log</code>、<code>def35b_new.log</code>、<code>base35b_v17.log</code>；static seats 4224、gpu 26496/30720 slots。</div></div>
+  <span class="chip done">完成</span>
+</div>
+</section>
+
+<section id="D1">
+<h2>D1 35B 基线分解：60.3 → 180+ 的账<span class="sub">先量后定，所有后续优化以这份分解为依据</span></h2>
+
+<div class="item wip">
+  <input type="checkbox" data-id="D1.1">
+  <div class="body"><div class="t"><span class="id">D1.1</span>nsys 分解 35B v17 默认 decode</div>
+  <div class="d">window graph 开启态：每 token 的 kernel 合计、发射数、host 上传 turn、GPU 空隙；与 3.8 的同口径表对照（3.8 已知：kernel ≈8.2 ms、tail 9.6 ms、host 腿 0.3 ms）。</div>
+  <div class="ev">验收：一页 per-token 预算表（kernel / H2D / gap / host），定位 TOP3 项。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D1.2">
+  <div class="body"><div class="t"><span class="id">D1.2</span>驻留/字节账</div>
+  <div class="d">gpu 26496/30720 slots、host 4224 slots、unspecified 4224；每 token 实际 H2D 字节、专家命中率、PLE 行读字节；与上游 3090（8,056/10,240 专家、99.2% 命中）对齐口径。</div>
+  <div class="ev">验收：字节/命中表 + 与目标 180 tok/s 所需的带宽上限对照（4090 1008 GB/s）。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D1.3">
+  <div class="body"><div class="t"><span class="id">D1.3</span>3.8 vs 35B 差异表</div>
+  <div class="d">同属 qwen4exp：几何（hidden 2560/2048、48/40 层、512/256 专家 top10/top8、PLE 160/128、HC 4·320/4·256、GDN、QSA indexed 层数）、量化（Q4/Q5 混合）、MTP 块。</div>
+  <div class="ev">验收：差异表 + 每项对应“共享 / 需参数化 / 需专有移植”的判定。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D1.4">
+  <div class="body"><div class="t"><span class="id">D1.4</span>差距假设账</div>
+  <div class="d">把 60.3 → 180 拆成：host 往返/上传 turn、expert/MoE 内核效率、QSA/GDN、无 MTP；每项给可测目标与验证手段。</div>
+  <div class="ev">验收：假设表进本台账，后续每项完成时回填实测。</div></div>
+  <span class="chip">待开始</span>
+</div>
+</section>
+
+<section id="D2">
+<h2>D2 共享层复用（3.8 与 35B 同族，可直接复用）<span class="sub">先复用，不重复造</span></h2>
+
+<div class="item done">
+  <input type="checkbox" data-id="D2.1" checked>
+  <div class="body"><div class="t"><span class="id">D2.1</span>共享面清单</div>
+  <div class="d">model 装载/registry、expert stream + 静态落座 + mapped host tier、window graph、PLE 行读/预取、spec 框架、
+  MTP/DFlash2 program 骨架、调度/批处理、GGML Q4/Q5/Q6/FP8 算子、QSA/GDN 算子。</div>
+  <div class="ev">证据：审计文档 §10；P10.2 已运行期化 PLE 行宽、HC 几何、2048 形状。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item wip">
+  <input type="checkbox" data-id="D2.2">
+  <div class="body"><div class="t"><span class="id">D2.2</span>35B 默认已启用的共享机制验证</div>
+  <div class="d">确认 35B 默认走 static placement + mapped alias + window graph + PLE 读路径；逐项开关 A/B 确认收益（当前 60.3 已是改前 31.8 的 1.9×）。</div>
+  <div class="ev">验收：逐项 A/B 表（±tok/s），确认哪些机制可复用。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D2.3">
+  <div class="body"><div class="t"><span class="id">D2.3</span>差异参数化补齐</div>
+  <div class="d">检查 35B 形状上的残留硬编码：专家 stride/槽宽、QSA 16/2 头、GDN 16/32、PLE 8192 通道、HC 2048/256、MoE 行块。</div>
+  <div class="ev">验收：全链路无按 3.8 写死的几何；35B 与 3.8 各自逐位门禁。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D2.4">
+  <div class="body"><div class="t"><span class="id">D2.4</span>共享 kernel 在 35B 形状的性能表</div>
+  <div class="d">GGML Q4_K/Q5_K/Q6_K 专家 GEMM/GEMV、QSA、GDN、PLE 在 35B 几何上的实测带宽/占用率，找出与 3.8 的性能差异。</div>
+  <div class="ev">验收：形状×带宽/占用表；标出优先移植项。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D2.5">
+  <div class="body"><div class="t"><span class="id">D2.5</span>共享 spec/serve 路径在 35B 上启用</div>
+  <div class="d">复用 MTP/DFlash2 program 骨架与 batched 调度（单流先），确保后续专有内核接入时不需要重写流程。</div>
+  <div class="ev">验收：35B 单流 MTP 骨架可跑（草稿可暂时为空/直通），不走新流程。</div></div>
+  <span class="chip">待开始</span>
+</div>
+</section>
+
+<section id="D3">
+<h2>D3 专有移植（q4lite → v17 产物，不能复用）<span class="sub">性能主战场</span></h2>
+
+<div class="item">
+  <input type="checkbox" data-id="D3.1">
+  <div class="body"><div class="t"><span class="id">D3.1</span>专家权重 native-int8 repack（离线或加载期）</div>
+  <div class="d">v17 的 Q4_K(gate/up)+Q5_K(down) GGML 块 → 上游 i8 native S8_K 形态（含尺度/打包顺序/量化表）；保留 original 产物供回退。</div>
+  <div class="ev">验收：repack 后逐专家数值与 GGML 解码一致（oracle 测试）；35B 可加载。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D3.2">
+  <div class="body"><div class="t"><span class="id">D3.2</span>Mode-A 驻留与分级</div>
+  <div class="d">VRAM 池尽量全驻留（24GB 上约 8k/10.2k 专家）+ pinned host + SSD tier；与现有 HostExpertResidency/static placement 对接。</div>
+  <div class="ev">验收：驻留表 + 命中率 ≥99%；无每层重落座。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D3.3">
+  <div class="body"><div class="t"><span class="id">D3.3</span>MoE decode 内核（i8 direct / host / dev / dense）</div>
+  <div class="d">上游 q4lite 的 i8 专家内核族，按 35B 形状（H=2048, I=512, 256 experts top-8）落地；decode 主路径。</div>
+  <div class="ev">验收：单层 MoE decode 时间 vs 目标预算；96-id 逐位。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D3.4">
+  <div class="body"><div class="t"><span class="id">D3.4</span>MoE prefill 内核（tensor-core grouped / w64 / sh9）</div>
+  <div class="d">prefill 5k 目标的主力：grouped expert GEMM、KQ w64、sh9、tree verify 等。</div>
+  <div class="ev">验收：4K/16K prefill 逐层时间表；总 prefill ≥5,000 tok/s。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D3.5">
+  <div class="body"><div class="t"><span class="id">D3.5</span>dense/GEMV 与融合路径</div>
+  <div class="d">QKV/GDN 输入/输出投影、hc 混合、PLE 投影、router 头（qwen4 256×8 一次 launch）等 decode GEMV 与融合发射。</div>
+  <div class="ev">验收：每 token 发射数与 host 腿下降；带宽接近上限。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D3.6">
+  <div class="body"><div class="t"><span class="id">D3.6</span>QSA attention + indexer 内核</div>
+  <div class="d">35B：10 个全注意力层，16/2 头、head 128、indexer 2 头；batch verify / two-pass / append-groups。</div>
+  <div class="ev">验收：attention 每层时间与 QSA 正确性；逐位门禁。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D3.7">
+  <div class="body"><div class="t"><span class="id">D3.7</span>GDN 内核（30 层）</div>
+  <div class="d">conv/recurrent 更新与 tensor-core 路径（16/32 头几何）。</div>
+  <div class="ev">验收：GDN 每层时间表；与 3.8 共享部分不退化。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D3.8">
+  <div class="body"><div class="t"><span class="id">D3.8</span>PLE/engram 流式读</div>
+  <div class="d">160,003,584 × 128（IQ4_NL，72B 行，11.52 GB）：RAM/SSD tier、行缓存、issue/collect 复用；35B prefill 读放大来源。</div>
+  <div class="ev">验收：PLE 每 token 读字节/阶段耗时；prefill ≥5k 时的读带宽达标。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D3.9">
+  <div class="body"><div class="t"><span class="id">D3.9</span>KV 格式与显存</div>
+  <div class="d">fp16/int8/fp8/k8v4/q4_0（35B 10 层 × 2 KV 头 × 256）；单流先 fp8/int8；显存预算并入默认配方。</div>
+  <div class="ev">验收：格式正确性（KL/ids）+ 显存占用表。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D3.10">
+  <div class="body"><div class="t"><span class="id">D3.10</span>router / spec controller / ubtree / pack_bpe 新逻辑</div>
+  <div class="d">上游 spec 子系统更新：树计划、窗口规则、草稿策略、packed BPE 编解码。</div>
+  <div class="ev">验收：草稿路径可跑；与采样语义一致。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D3.11">
+  <div class="body"><div class="t"><span class="id">D3.11</span>装载/启动流程对接</div>
+  <div class="d">v17 对象 → q4lite 张量映射、显存预算/保留、MTP reserve、preheat/静态座位接入；<code>apps/ninfer-q4lite</code> 独立目标。</div>
+  <div class="ev">验收：默认命令可加载并跑 96-id；<code>ninfer</code> 主目标不受影响。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D3.12">
+  <div class="body"><div class="t"><span class="id">D3.12</span>batch / prefill chunk / 服务流程</div>
+  <div class="d">单流优先：prefill chunk、decode 批槽、Pipelined 读+解码；多流留到目标达成后。</div>
+  <div class="ev">验收：单流指标达标；多流不回归。</div></div>
+  <span class="chip">待开始</span>
+</div>
+</section>
+
+<section id="D4">
+<h2>D4 MTP / DFlash2 / Loop（Qwen4 新专有能力）<span class="sub">用户指定必须包含 Loop</span></h2>
+
+<div class="item">
+  <input type="checkbox" data-id="D4.1">
+  <div class="body"><div class="t"><span class="id">D4.1</span>Qwen4 MTP nextn 布局加载</div>
+  <div class="d">published sidecar（<code>mtp-Qwen4-35B-A3B-Q8_0.gguf</code>，blk.40 + nextn.*）或 artifact 内 MTP 块；把
+  fc_embedding = eh_proj[:, :N] / fc_hidden = eh_proj[:, N:]，hc_attn/hc_ffn → hyper_connection，nextn.hc_head_* →
+  hyper_connection_mixer，shexp → shared_expert，256 Q8_0 专家切 native blob（0.86 GB）。</div>
+  <div class="ev">验收：mtp runtime 目录可加载；draft 生成正确；显存 1.96 GB。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D4.2">
+  <div class="body"><div class="t"><span class="id">D4.2</span>MTP runtime + 显存预留 + stage0</div>
+  <div class="d"><code>--mtp &lt;rt&gt;</code>、草稿头预留（<code>q4_mtp_reserve</code>）、<code>STRATA_MTP_STAGE0</code> 等价（草稿头放第一卡）、<code>--spec 4 --spec-min-p 0.5</code>。</div>
+  <div class="ev">验收：MTP 开/关 A/B；接受率统计。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D4.3">
+  <div class="body"><div class="t"><span class="id">D4.3</span>MTP 草稿调度与窗口</div>
+  <div class="d">草稿数 K、min-p、OOM 收窄重试、per-slot drafting 语义；与共享 spec 骨架对接。</div>
+  <div class="ev">验收：decode 速度（MTP 收益 ≥15–27%）；ids 与贪心一致性口径（非逐位时明确说明）。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D4.4">
+  <div class="body"><div class="t"><span class="id">D4.4</span>Qwen4 DFlash2 pack 加载</div>
+  <div class="d">RadixArk Qwen4-DFlash2（81 tensors，405.4 MB q4_0 / 222.7 MB selector），DF2P v1 校验 + <code>.ok</code>。</div>
+  <div class="ev">验收：pack 校验通过；draft 路径可选启用。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D4.5">
+  <div class="body"><div class="t"><span class="id">D4.5</span>DFlash2 block-input tap</div>
+  <div class="d">Qwen4 用 <code>--draft-tap block-input</code>：post-HC-mix + GemmaRMSNorm 后、attention 前的 layer+i 输入；
+  Flash-Next 保持 output tap。</div>
+  <div class="ev">验收：tap 对齐参考；ids 一致。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D4.6">
+  <div class="body"><div class="t"><span class="id">D4.6</span>DFlash2 attention mode / mask / tree verify 内核</div>
+  <div class="d">新 <code>dflash2_attention_mode.hpp</code>、<code>dflash2_mask.hpp</code>、tree_verify_kernels；窗口验证正确性。</div>
+  <div class="ev">验收：树验证 ids 逐位；窗口 OOM 收窄逻辑。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D4.7">
+  <div class="body"><div class="t"><span class="id">D4.7</span>Loop adapter（Qwen4-35B-A3B-Loop，上游新能力）</div>
+  <div class="d"><code>STRATA_WITH_LOOP</code> / <code>q4_loop</code> / <code>--loop --loop-file --loop-passes --loop-coda</code>：
+  core 12–28 层重复 2–3 遍 + coda LoRA（Compact=compact，Balanced/Ultra=universal）；Loop 时关闭 CUDA graph；
+  状态槽/KV 行为。</div>
+  <div class="ev">验收：Loop artifact 输出与参考一致；非 Loop 模型完全不受影响。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D4.8">
+  <div class="body"><div class="t"><span class="id">D4.8</span>MTP / DFlash2 性能验收</div>
+  <div class="d">无 MTP ≥180 是底线；MTP/DFlash2 后应显著更高。外部参考：Strata v0.2.29 4090 GSQ-RCO IQ3_S 344→403（1.20×）；
+  Q4 口径先以 ≥250–330 为上限假设。</div>
+  <div class="ev">验收：MTP/DFlash2 组合的速度表 + 接受率 + 正确性口径。</div></div>
+  <span class="chip">待开始</span>
+</div>
+</section>
+
+<section id="D5">
+<h2>D5 sm89 / CUDA 13.5 调优与总验收</h2>
+
+<div class="item">
+  <input type="checkbox" data-id="D5.1">
+  <div class="body"><div class="t"><span class="id">D5.1</span>构建配置</div>
+  <div class="d">sm_89 + CUDA 13.5 + MSVC 14.52；native experts / Q6K experts / BW 开关（<code>Q4LITE_BW_Q4</code> / <code>STRATA_NV_Q4</code>）逐项 A/B；短路径构建防 cicc 崩溃。</div>
+  <div class="ev">验收：构建脚本进仓库；开关默认值有测量依据。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D5.2">
+  <div class="body"><div class="t"><span class="id">D5.2</span>发射/图/host 往返优化</div>
+  <div class="d">复用 3.8 的 window graph 与静态落座经验；35B 上验证图捕获条件（host fetch 层）、合并发射、doorbell。</div>
+  <div class="ev">验收：每 token 发射数、host 腿、GPU 空隙三指标。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D5.3">
+  <div class="body"><div class="t"><span class="id">D5.3</span>无 MTP 目标：decode ≥180、prefill ≥5,000</div>
+  <div class="d">4K 与 16K 两个 prefill 口径都报；decode 用 512-token 三次中位；逐位/正确性口径同时给出。</div>
+  <div class="ev">验收：达标数据 + 复现命令。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D5.4">
+  <div class="body"><div class="t"><span class="id">D5.4</span>带 MTP / DFlash2 目标</div>
+  <div class="d">显著高于 180；先证明 ≥250–330 假设成立，再按外部参考（小量化 403）定位 Q4 口径上限。</div>
+  <div class="ev">验收：速度表 + 接受率 + 质量口径。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D5.5">
+  <div class="body"><div class="t"><span class="id">D5.5</span>正确性门禁</div>
+  <div class="d">同产物 96-id 逐位、PPL（小语料 + 与参考对齐）、逐层数值对比（llama.cpp/上游参考，可选）、3.8 三模型门禁不退化。</div>
+  <div class="ev">验收：门禁脚本 + 日志。</div></div>
+  <span class="chip">待开始</span>
+</div>
+
+<div class="item">
+  <input type="checkbox" data-id="D5.6">
+  <div class="body"><div class="t"><span class="id">D5.6</span>文档与收口</div>
+  <div class="d">本 HTML、审计、register、handover、campaign 收口同步；保留可复现命令与证据路径。</div>
+  <div class="ev">验收：文档一致、工作区干净、每个提交有门禁说明。</div></div>
+  <span class="chip">待开始</span>
+</div>
+</section>
+
+<section id="R">
+<h2>R 参考、风险与资产</h2>
+<table>
+<tr><th>项</th><th>内容</th></tr>
+<tr><td>外部同卡参考</td><td>llama.cpp 4090 Qwen4-35B-A3B：decode ≈151.3 tok/s（tg256）、prefill ≈4,695 tok/s（pp2048）（HF
+<code>chenwainuo/Qwen4-35B-A3B-qwen4_fast</code> 对照表）；社区 Q4 4090 100+ tok/s；Strata v0.2.29：4090 GSQ-RCO
+IQ3_S 的 MTP/DFlash2 <b>344→403 tok/s</b>；Strata issue #8348（4090 24GB）：冷 prompt 读 850–1,050 tok/s。</td></tr>
+<tr><td>模型资产</td><td><code>R:\model\qwen4_35b_a3b\</code>：<code>qwen4_35b_a3b_ud_q4_k_xl_v17.ninfer</code>（+part-0001，35.7 GB）、
+UD-Q4_K_XL GGUF 两卷（shard1 24.72 GB / 911 tensors / blk.40 MTP 头；shard2 11.52 GB = PLE IQ4_NL 160003584×128）、
+<code>mtp-Qwen4-35B-A3B-Q8_0.gguf</code>（2.0 GB）、<code>mmproj-BF16.gguf</code>、<code>expert-profile.bin</code>。</td></tr>
+<tr><td>目录规则</td><td><code>src/models/qwen4_35b/{q4lite,frontend,load,config}</code> + <code>apps/ninfer-q4lite</code>；
+聊天模板来自 GGUF <code>tokenizer.chat_template</code>（11,593 B，sha256 <code>87063dc1…</code>）；不混入 qwen3_8_flash。</td></tr>
+<tr><td>R: 卷 I/O</td><td>prefill 对 I/O 状态敏感：256 MiB headroom 时 4K prefill 崩到 123–174；1024 MiB 时 1.98–2.02k。
+大量连续读写后可能降级/停顿，长会话后先重启再测 prefill。</td></tr>
+<tr><td>机器状态</td><td>同一二进制 decode 96–101 tok/s 随温度/power 波动；A/B 必须配对、报告 Δ，绝对值带状态。</td></tr>
+<tr><td>上游源码</td><td>Strata v0.2.29（tag 3f72fa2）已拉齐到 <code>.temp/strata-0229/</code>（4,002/4,003 文件，81.5 MB），只作移植来源，不入库。</td></tr>
+</table>
+</section>
+
+<footer>
+  台账版本 v1 · 2026-12-09 · 当前 HEAD <code>158d01af5</code>（D0 家族默认）· 数据：<code>.temp/p48/</code> 与
+  <code>H:\dshworkfiles\*.err</code> · 上位文档：<code>docs/maintainer/qwen4-35b-strata-port-audit.md</code>、
+  <code>qwen4-35b-q4lite-port-plan.md</code>、<code>qwen4exp-decode-handover.md</code>。
+</footer>
+</div>
+
+<script>
+(() => {
+  const KEY = 'q4lite-track-v1';
+  const boxes = Array.from(document.querySelectorAll('.item input[type=checkbox]'));
+  const saved = JSON.parse(localStorage.getItem(KEY) || '{}');
+  for (const b of boxes) { if (Object.prototype.hasOwnProperty.call(saved, b.dataset.id)) b.checked = !!saved[b.dataset.id]; }
+
+  const countsEl = document.getElementById('counts');
+  const pctEl = document.getElementById('pct');
+  const bar = document.getElementById('bar');
+  function update() {
+    const n = boxes.length;
+    const done = boxes.filter(b => b.checked).length;
+    const pct = n ? Math.round((done / n) * 100 * 10) / 10 : 0;
+    pctEl.textContent = pct + '%';
+    bar.style.width = pct + '%';
+    countsEl.textContent = '可跟踪项 ' + n + ' · 已完成 ' + done + ' · 待办 ' + (n - done);
+  }
+  function persist() {
+    const o = {};
+    for (const b of boxes) o[b.dataset.id] = b.checked;
+    localStorage.setItem(KEY, JSON.stringify(o));
+    update();
+  }
+  for (const b of boxes) {
+    b.addEventListener('change', () => {
+      const item = b.closest('.item');
+      if (item) {
+        const chip = item.querySelector('.chip');
+        if (chip) {
+          chip.className = 'chip ' + (b.checked ? 'done' : '');
+          chip.textContent = b.checked ? '完成' : '待开始';
+        }
+        item.classList.toggle('done', b.checked);
+      }
+      persist();
+    });
+  }
+  document.getElementById('expandAll').onclick = () => document.querySelectorAll('section .item').forEach(i => i.style.display = 'flex');
+  document.getElementById('collapseAll').onclick = () => document.querySelectorAll('section .item').forEach(i => i.style.display = 'none');
+  document.getElementById('resetBtn').onclick = () => {
+    localStorage.removeItem(KEY);
+    for (const b of boxes) b.checked = false;
+    update();
+  };
+  document.getElementById('exportBtn').onclick = () => {
+    const o = {};
+    for (const b of boxes) o[b.dataset.id] = b.checked;
+    const blob = new Blob([JSON.stringify({ track: o, pct: pctEl.textContent, at: new Date().toISOString() }, null, 2)],
+                          { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'qwen4-35b-port-progress.json';
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
+  document.getElementById('themeBtn').onclick = () => {
+    const light = document.documentElement.dataset.theme === 'light';
+    document.documentElement.dataset.theme = light ? '' : 'light';
+    document.getElementById('themeBtn').textContent = light ? '浅色' : '深色';
+  };
+  update();
+})();
+</script>
+</body>
+</html>

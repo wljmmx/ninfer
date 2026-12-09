@@ -422,13 +422,15 @@ moE row block 64 / host fill 2x8；若 artifact 目录存在 `expert-profile.bin
 `profile.bin` / `profile_long.bin`）则自动启用 static seats（找不到则保持动态放置，绝不启用无 profile 的
 静态座位——那会掉到 9.6 tok/s）。**`NINFER_FAMILY_DEFAULTS=0`** 关闭全部默认，便于 A/B。
 
-实测（本机，2026-12-09 23:xx）：
-- 3.8-Flash-Next（v6 artifact）：**默认 decode 100.1 tok/s**（canonical env 98.9，同一状态）；
-  PPL 门禁 58.1452 / dump `e54f9cb1…` 不变；gate3 三模型 ids 全绿。
-- 4K prefill：默认配置继承了 canonical 配方；健康 R: 状态下同配方此前实测 **2.00–2.01k tok/s**，
-  本轮连续实测 191–193（canonical-env 对照 249）⇒ 当前为 **R:/host-fill I/O 状态问题**，不是默认配方回归，
-  重启后复测。
-- Qwen4-35B-A3B v17：默认（无 env）**decode 60.3 tok/s**（改前默认 31.8），prefill 140.7（改前 23.0）。
+**startup headroom 保持框架默认 1024 MiB，不覆盖为 256**：256 在 decode 上只多 ~1.4 tok/s（100.1 vs 98.7），
+但会把 4K prefill 从 2.02k 崩到 123–174 tok/s（pool 17267 / host seats 45300 vs 16499 / 46752，
+`[ffn] route` 17–25 → 310 ms/layer）。decode-only 运行仍可显式传 `--startup-planning-headroom-mib 256`。
+
+实测（本机，2026-12-09 重启后复测）：
+- 3.8-Flash-Next（v6 artifact，无 env、无 CLI 调参）：**默认 decode 97.7–100.1 tok/s**（多次：97.7/98.2/98.5/100.1，
+  随机器状态；tail3 9.57–9.63 ms）；**默认 4K prefill 1.98–2.02k tok/s**（headroom 1024 口径，本机健康状态）。
+  PPL 门禁 58.1452 / dump `e54f9cb1…`、gate3 三模型 ids 全绿不变。
+- Qwen4-35B-A3B v17：默认（无 env）**decode 60.3–79.9 tok/s**（改前默认 31.8），prefill 140.7–143.6（改前 23.0）。
 
 ## 战役收口（2026-12-09 21:4x，P11）
 

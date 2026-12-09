@@ -2505,9 +2505,11 @@ void apply_family_decode_defaults(EngineOptions& options,
     set_env_default("NINFER_HOST_FILL_THREADS", "2");
     set_env_default("NINFER_HOST_FILL_DEPTH", "8");
     if (expert_budget_unnamed(options)) { set_env_default("NINFER_BUDGET_EXPERT_MB", "19000"); }
-    if (options.startup_planning_headroom_bytes == kDefaultStartupPlanningHeadroomBytes) {
-        options.startup_planning_headroom_bytes = 256ULL << 20;
-    }
+    // The startup allowance is NOT overridden: 256 MiB measured +1.5 tok/s on decode but
+    // collapses the 4K prefill from 2.02k to 123-174 tok/s (pool 17267 and 45300 host seats
+    // against 16499 / 46752 at the 1024 MiB default, and the [ffn] route leg went 17-25 ->
+    // 310 ms/layer). The framework default (1024 MiB) gives 98.5 decode / 2.02k prefill; a
+    // decode-only run can still pass --startup-planning-headroom-mib 256.
 
     // Static seats need the ranking of the artifact's experts. The campaign shipped one next
     // to the model; a run that names NINFER_EXPERT_PROFILE keeps its own file, and a model
@@ -2526,7 +2528,7 @@ void apply_family_decode_defaults(EngineOptions& options,
     }
     std::fprintf(stderr,
                  "[defaults] family=%s: static placement + mapped host tier + window graph + "
-                 "19000 MiB expert budget + 256 MiB startup headroom; profile %s "
+                 "19000 MiB expert budget + default startup headroom; profile %s "
                  "(NINFER_FAMILY_DEFAULTS=0 disables)\n",
                  std::string(models::architecture_name(family)).c_str(),
                  profile.empty() ? "not found - dynamic placement" : profile.c_str());
