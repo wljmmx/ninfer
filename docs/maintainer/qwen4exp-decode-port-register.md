@@ -329,3 +329,9 @@ trunk40/pack/MTP rt、复现参考数字；**S3**=接入 ninfer；**S4**=目标�
 |---|---|---|---|
 | D3.0 | 完成 | 设计：MoE 占 35B decode GPU 67.3%；引擎已有 q4_q5/q4_q6 H2048 groupwise 快路径（Qwen3.6-35B-A3B gate 225.9 tok/s 为证）；D3.1 = 把专家 GGML→native groupwise，id/shape/bindings 不变 | 本提交 |
 | D3.1 | 进行中 | 转换器 `--native-experts`（gate/up→q4_g64、down→q5_g64 row_split_k128_v1，q4 numpy 编码器已验证 payload 几何/往返误差 7%）；**崩溃根因=硬编码旧 llama-latest gguf-py**（reader/dequant 与 numpy 2.5.5 不兼容）→ 加 `NINFER_GGUF_PY` 覆盖、payload 逐对象流式落盘、8192 行分块重编码（单次临时数组 ~64 MB）；正用 clean gguf 重跑转换 | 本提交 |
+
+## Qwen4-35B D3.1 进程隔离（2026-12-10 round 2）
+
+| 编号 | 状态 | 结论 / 证据 | 提交 |
+|---|---|---|---|
+| D3.1a | 完成 | 转换器 **每专家一个子进程**（worker 模式 per-object，输出按 row_split 几何校验字节数，失败重试 ≤6 次；父进程零大数组运算）；输入 GGUF 复制到本地 H:\q4src\（R: 顺序读 36 GB 实测 203 s）。纯 numpy / 单对象 gguf / 大文件写 均通过隔离压力测试，长链崩溃判为进程态累计损坏 | 本提交 |

@@ -320,8 +320,10 @@ a:hover{text-decoration:underline}
   down→q5_g64、row_split_k128_v1；q4 numpy 编码器已验证 payload 几何与往返误差 ≈7%）。首跑崩溃的根因已定位并修复：
   转换器硬编码的旧 <code>llama-latest/gguf-py</code> 与 numpy 2.5.5 不兼容（reader 报 <code>memmap object is not
   callable</code>、大张量反量化把解释器打崩）⇒ 新增 <code>NINFER_GGUF_PY</code> 覆盖、专家 payload 逐对象流式落盘、
-  8192 行分块重编码（临时数组 ~64 MB）。正用 clean gguf 重跑 <code>qwen4_35b_a3b_q4native.ninfer</code>（v17 回退保留）；
-  完成后按 D3.3/D3.4 验收 decode/prefill 与正确性。</div>
+  8192 行分块重编码（临时数组 ~64 MB）。但长链主进程仍随机崩（累计大数组后），故进一步改成
+  <b>每专家一个子进程</b>（worker 模式 <code>--requant-one</code>，输出按 row_split 几何校验大小，失败重试最多 6 次；
+  父进程只做 I/O），并把两卷 GGUF 复制到本地 <code>H:\q4src\</code> 后重跑转换。完成后按 D3.3/D3.4 验收
+  decode/prefill 与正确性。</div>
   <span class="chip wip">进行中</span>
 </div>
 

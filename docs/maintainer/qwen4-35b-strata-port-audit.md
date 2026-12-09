@@ -478,3 +478,23 @@ decode 512 与 4K prefill 用 CLI（bench 仍受阻 D1.0），对照 v17 的 60�
 4. 转换产物仍是 `qwen4_35b_a3b_q4native.ninfer`，v17 保留回退。
 
 修复后重跑转换（clean gguf + 分块），完成后 D3.1 进行加载/性能验收（D3.3/D3.4）。
+
+### 13.2 转换器进程隔离（2026-12-10，round 2）
+
+即使换成干净 gguf（`NINFER_GGUF_PY=-`/空）、分块重编码、payload 流式落盘，主转换进程仍在处理若干专家后
+随机崩溃（3.12/3.14 均为 access violation / stack-buffer-overrun，崩溃层数 3–30 漂移）。隔离实验：
+
+- 纯 numpy 压力循环（同等形状的 max/rint/clip/astype）：稳定；
+- 单对象 gguf dequant×10 + chunked requant×10：稳定；
+- 大文件写 R:/H: 各 30 轮 142 MB：稳定；
+- 但「collect → expand_text → … → 逐专家 requant」这一条长链在累计若干次大数组后崩溃 ⇒ 判为进程态增量损坏，
+  单点复现不可靠。
+
+**修复：委托子进程**。转换器增加隐藏 worker 模式（`--requant-one <id> --requant-gguf <src> --requant-target <fmt>
+--requant-out <file>`），父进程对每个专家：
+1. 不自己做任何大数组运算，只 `subprocess.run` 调 worker（`sys.executable` + 本文件）；
+2. 校验输出文件大小 == `row_split_geometry.payload_bytes`；
+3. 子进程崩溃/大小不符则重试（最多 6 次，每次删除残文件）；
+4. 成功后 Obj 指向该 payload 文件（`Source(path, None)`），最终 writer 复制进 artifact。
+⇒ 单个子进程只活 ~10–20 s、只处理一个 142 MB payload，损坏暴露窗口最小；即使某个子进程崩掉也能自动重试。
+同时把两卷 GGUF 复制到本地 `H:\q4src\`（R: 顺序读 36 GB 实测 203 s ≈ 170 MB/s，R: 读延迟本身也会放大问题）。

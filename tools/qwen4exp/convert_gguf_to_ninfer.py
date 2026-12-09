@@ -30,6 +30,7 @@ import json
 import ast
 import os
 import struct
+import subprocess
 import sys
 import uuid
 
@@ -40,7 +41,14 @@ from dataclasses import dataclass, field
 # llama-latest snapshot is old and its reader/dequantiser are not compatible with current
 # numpy ("'memmap' object is not callable", interpreter access violations on big tensors).
 # Set it to an empty string to use the interpreter's installed gguf instead.
-GGUF_PY = os.environ.get("NINFER_GGUF_PY", r"H:\TeleAgentWorks\.temp\repos\llama-latest\gguf-py")
+_gguf_py = os.environ.get("NINFER_GGUF_PY")
+if _gguf_py is None:
+    GGUF_PY = r"H:\TeleAgentWorks\.temp\repos\llama-latest\gguf-py"
+elif _gguf_py in ("", "-"):
+    # "explicitly none": use the interpreter's installed gguf (cmd cannot set an empty var).
+    GGUF_PY = ""
+else:
+    GGUF_PY = _gguf_py
 if GGUF_PY and GGUF_PY not in sys.path:
     sys.path.insert(0, GGUF_PY)
 import gguf  # noqa: E402
@@ -2065,7 +2073,7 @@ def _quantize_chunk(values, target: str):
     return codes, scale[:, :, 0].astype(np.float16)
 
 
-def requant_object_streaming(obj, target: str, rows_per_chunk: int = 8192) -> bytes:
+def requant_object_streaming(obj, target: str, rows_per_chunk: int = 65536) -> bytes:
     """Re-encode one GGML block-stream expert bank as a q4/q5 row-split payload."""
     import gguf.quants as Q
 
@@ -2138,28 +2146,56 @@ def requant_native_experts(objs: list, out_path: str) -> tuple:
             out.append(obj)
             continue
         print(f"requant {oid}: {obj.shape} {obj.src_type} -> {target}", flush=True)
-        payload = requant_object_streaming(obj, target)
-        # A file per expert keeps the peak resident set to one dequantised matrix + one payload:
-        # holding every payload as a bytes blob reached ~22 GiB and the conversion died with an
-        # access violation once the retained set crossed ~8 GiB.
         path = os.path.join(temp_dir, f"{index:05d}.bin")
-        with open(path, "wb") as f:
-            f.write(payload)
-        print(f"requant {oid}: {len(payload)} bytes -> {os.path.basename(path)}", flush=True)
+        expected = _row_split_planes(target, int(obj.shape[0]), int(obj.shape[1]))["payload"]
+        last = None
+        for attempt in range(1, 7):
+            cmd = [sys.executable, os.path.abspath(__file__), "--requant-one", oid,
+                   "--requant-gguf", obj.src.path, "--requant-target", target,
+                   "--requant-out", path]
+            done = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            got = os.path.getsize(path) if os.path.exists(path) else -1
+            if done.returncode == 0 and got == expected:
+                last = None
+                break
+            last = (done.returncode, got)
+            print(f"requant {oid}: child attempt {attempt} failed {last}, retrying", flush=True)
+            if os.path.exists(path):
+                os.remove(path)
+        if last is not None:
+            raise RuntimeError(f"requant {oid}: no child succeeded (last {last})")
+        print(f"requant {oid}: {expected} bytes -> {os.path.basename(path)}", flush=True)
         counts[target] = counts.get(target, 0) + 1
         out.append(Obj(id=obj.id, kind="tensor", shape=list(obj.shape), fmt=target,
                        layout="row_split_k128_v1", src=Source(path, None), src_offset=0,
-                       bytes=len(payload)))
+                       bytes=expected))
     print(f"native expert payloads: {sum(counts.values())} files in {temp_dir}", flush=True)
     return out, counts
 
 
+def requant_worker(args) -> int:
+    """`--requant-one OBJECT`: re-encode one expert bank and write its payload (child mode)."""
+    import gguf as _gguf
+
+    source = Source(args.requant_gguf, _gguf.GGUFReader(args.requant_gguf))
+    targets = [o for o in collect(source, "text") if o.id == args.requant_one]
+    if len(targets) != 1:
+        print(f"requant worker: object {args.requant_one!r} not found ({len(targets)})",
+              file=sys.stderr)
+        return 2
+    payload = requant_object_streaming(targets[0], args.requant_target)
+    with open(args.requant_out, "wb") as f:
+        f.write(payload)
+    print(f"requant worker: {args.requant_one} {len(payload)} bytes", flush=True)
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Qwen4Exp GGUF -> NInfer v3")
-    ap.add_argument("--text", nargs="+", required=True)
+    ap.add_argument("--text", nargs="+")
     ap.add_argument("--dflash2", nargs="*", default=[])
     ap.add_argument("--mtp", nargs="*", default=[])
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out")
     ap.add_argument("--shard-gb", type=int, default=30)
     ap.add_argument("--config-from", default="",
                     help="artifact to copy the text component config from (same model)")
@@ -2174,10 +2210,20 @@ def main() -> int:
     ap.add_argument("--verify", action="store_true")
     ap.add_argument("--shared-from", default="",
                     help="replace the shared expert with another artifact's higher-precision copy")
+    ap.add_argument("--requant-one", default="", help=argparse.SUPPRESS)
+    ap.add_argument("--requant-gguf", default="", help=argparse.SUPPRESS)
+    ap.add_argument("--requant-target", default="", help=argparse.SUPPRESS)
+    ap.add_argument("--requant-out", default="", help=argparse.SUPPRESS)
     ap.add_argument("--native-experts", action="store_true",
                     help="re-encode the routed experts from GGML blocks to q4_g64/q5_g64 "
                          "row_split_k128_v1 (the decode MoE fast path)")
     args = ap.parse_args()
+
+    if args.requant_one:
+        return requant_worker(args)
+
+    if not args.text or not args.out:
+        ap.error("--text and --out are required")
 
     if not args.uses_from:
         print("warning: no --uses-from artifact: this output declares no uses table and the "
