@@ -458,3 +458,23 @@ GPU 预算 -33.6%）；其次 host 等待/上传 flow（~2–3 ms/token）与 H2
 **D3.3/D3.4 验收口径**：新产物加载后检查 `[experts]` 报告的 gate_up/down 类型是否变为 q4/q5 groupwise，
 decode 512 与 4K prefill 用 CLI（bench 仍受阻 D1.0），对照 v17 的 60–80 tok/s / 140 tok/s 与 3.6-35B 同几何的
 225.9 tok/s gate 成绩；正确性先看 96-id 连贯性与 PPL，必要时回退 q6-down。
+
+### 13.1 转换器崩溃根因与修复（2026-12-10 02:xx–03:xx）
+
+`--native-experts` 首次实跑时转换进程在 5–30 层之间随机崩溃：Python 3.14 报
+`Fatal Python error: _PyEval_EvalFrameDefault: Executing a cache`，venv 3.12 报
+`0xC0000005 / 0xC0000409`，且无法稳定复现到具体对象。
+
+**根因**：`tools/qwen4exp/convert_gguf_to_ninfer.py` 顶部把 **GGUF_PY 硬编码**到
+`H:\TeleAgentWorks\.temp\repos\llama-latest\gguf-py`（旧开发快照）。该 gguf 的 reader 在当前 numpy 2.5.5 上
+连元数据都读不对（`TypeError: 'memmap' object is not callable`），其 K-quant 反量化的巨型临时数组会破坏解释器
+堆（因此崩溃点随堆布局漂移）。v17 转换当年没有触发只是因为它几乎全程 passthrough、从不做全量大张量反量化。
+
+**修复（已落代码）**：
+1. `NINFER_GGUF_PY` 覆盖：设空字符串则使用解释器自带的新版 gguf（本机 venv-eval 3.12 + gguf 0.19 / numpy 2.5.5 可用）；
+2. 专家 payload **逐对象写临时文件**（`<out>.native-experts-*`），不再把 ~22 GiB 的 bytes 全留在内存；
+3. **分块重编码** `requant_object_streaming()`：按 8192 行一块反量化+量化，直接填 row-split 三个平面，
+   单次临时数组降到 ~64 MB，彻底避开大张量反量化路径；q4/q5 平面几何用 `row_split_geometry` 同款公式。
+4. 转换产物仍是 `qwen4_35b_a3b_q4native.ninfer`，v17 保留回退。
+
+修复后重跑转换（clean gguf + 分块），完成后 D3.1 进行加载/性能验收（D3.3/D3.4）。

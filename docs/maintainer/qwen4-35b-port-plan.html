@@ -316,9 +316,12 @@ a:hover{text-decoration:underline}
   <input type="checkbox" data-id="D3.1">
   <div class="body"><div class="t"><span class="id">D3.1</span>专家权重 native-int8 repack（离线或加载期）</div>
   <div class="d">v17 的 Q4_K(gate/up)+Q5_K(down) GGML 块 → 上游 i8 native S8_K 形态（含尺度/打包顺序/量化表）；保留 original 产物供回退。</div>
-  <div class="ev">验收：repack 后逐专家数值与 GGML 解码一致（oracle 测试）；35B 可加载。</div></div>  <div class="ev"><b>进行中</b>（2026-12-10）：转换器已实现 <code>--native-experts</code>（gate/up→q4_g64、
-  down→q5_g64、row_split_k128_v1；q4 numpy 编码器已验证 payload 几何与往返误差 ≈7%）；正在把本地两卷 GGUF 转成
-  <code>qwen4_35b_a3b_q4native.ninfer</code>（保留 v17 回退）。转换完成后按 D3.3/D3.4 验收 decode/prefill 与正确性。</div>
+  <div class="ev">验收：repack 后逐专家数值与 GGML 解码一致（oracle 测试）；35B 可加载。</div></div>  <div class="ev"><b>进行中</b>（2026-12-10 03:xx）：转换器已实现 <code>--native-experts</code>（gate/up→q4_g64、
+  down→q5_g64、row_split_k128_v1；q4 numpy 编码器已验证 payload 几何与往返误差 ≈7%）。首跑崩溃的根因已定位并修复：
+  转换器硬编码的旧 <code>llama-latest/gguf-py</code> 与 numpy 2.5.5 不兼容（reader 报 <code>memmap object is not
+  callable</code>、大张量反量化把解释器打崩）⇒ 新增 <code>NINFER_GGUF_PY</code> 覆盖、专家 payload 逐对象流式落盘、
+  8192 行分块重编码（临时数组 ~64 MB）。正用 clean gguf 重跑 <code>qwen4_35b_a3b_q4native.ninfer</code>（v17 回退保留）；
+  完成后按 D3.3/D3.4 验收 decode/prefill 与正确性。</div>
   <span class="chip wip">进行中</span>
 </div>
 

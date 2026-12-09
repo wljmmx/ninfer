@@ -322,3 +322,10 @@ trunk40/pack/MTP rt、复现参考数字；**S3**=接入 ninfer；**S4**=目标�
 | D2.3 | 完成 | 残留硬编码审计：默认 35B 路径全参数化（hidden 2048/40 层/256 专家 top8/PLE 128）；残留 = debug dump 宽度（`text.cpp` 2560/10240/4，`NINFER_DUMP_*` 专用）、ring opt-in 路径固定 H2560、3.8 PLE op 断言；ring 在启用前需参数化（D3.11 装载） | 本提交 |
 | D2.4 | 完成 | 35B 形状共享 kernel 性能表 = D1.1+ node 预算：MoE routed 67.3%、q8_gemv 7.2%、q5_rowsplit 4.4%、hc mix 4.0%、bf16 gemv 3.4%、routing 1.9%、GDN/QSA 2.3% ⇒ D3.3/D3.4 优先 | 本提交 |
 | D2.5 | 受阻（→D4.1） | `--spec mtp` 已走共享 spec 校验层，v17 无 MTP 组件 → `missing component mtp` 干净失败；待 D4.1 MTP nextn 装载后启用 | 本提交 |
+
+## Qwen4-35B D3 native-experts（2026-12-10）
+
+| 编号 | 状态 | 结论 / 证据 | 提交 |
+|---|---|---|---|
+| D3.0 | 完成 | 设计：MoE 占 35B decode GPU 67.3%；引擎已有 q4_q5/q4_q6 H2048 groupwise 快路径（Qwen3.6-35B-A3B gate 225.9 tok/s 为证）；D3.1 = 把专家 GGML→native groupwise，id/shape/bindings 不变 | 本提交 |
+| D3.1 | 进行中 | 转换器 `--native-experts`（gate/up→q4_g64、down→q5_g64 row_split_k128_v1，q4 numpy 编码器已验证 payload 几何/往返误差 7%）；**崩溃根因=硬编码旧 llama-latest gguf-py**（reader/dequant 与 numpy 2.5.5 不兼容）→ 加 `NINFER_GGUF_PY` 覆盖、payload 逐对象流式落盘、8192 行分块重编码（单次临时数组 ~64 MB）；正用 clean gguf 重跑转换 | 本提交 |

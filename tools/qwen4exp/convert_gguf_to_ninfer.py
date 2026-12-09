@@ -36,8 +36,12 @@ import uuid
 import numpy as np
 from dataclasses import dataclass, field
 
-GGUF_PY = r"H:\TeleAgentWorks\.temp\repos\llama-latest\gguf-py"
-if GGUF_PY not in sys.path:
+# The development checkout. NINFER_GGUF_PY lets a conversion pick another gguf-py: the
+# llama-latest snapshot is old and its reader/dequantiser are not compatible with current
+# numpy ("'memmap' object is not callable", interpreter access violations on big tensors).
+# Set it to an empty string to use the interpreter's installed gguf instead.
+GGUF_PY = os.environ.get("NINFER_GGUF_PY", r"H:\TeleAgentWorks\.temp\repos\llama-latest\gguf-py")
+if GGUF_PY and GGUF_PY not in sys.path:
     sys.path.insert(0, GGUF_PY)
 import gguf  # noqa: E402
 import gguf.quants  # noqa: E402  (dequantize, for the one site whose permutation is inside a row)
@@ -2024,7 +2028,91 @@ def expand_text(objs: list, layer_types: list, ple_layer_id: int = 1) -> tuple:
     return out, bindings
 
 
-def requant_native_experts(objs: list) -> tuple:
+_EXPERT_BLOCKS = {"Q4_K": (144, 256), "Q5_K": (176, 256), "Q6_K": (210, 256)}
+
+
+def _row_split_planes(fmt: str, rows: int, cols: int) -> dict:
+    """The `row_split_k128_v1` plane offsets for a q4/q5 matrix (see tools/artifact/layouts.py)."""
+    group = 64
+    k_pad = (cols + 127) // 128 * 128
+    groups = k_pad // group
+    base_row = groups * (group // 2)
+    high_row = 0 if fmt == "q4_g64_fp16" else groups * (group * 1 // 8)
+    scale_row = groups * 2
+    base_bytes = rows * base_row
+    high_off = (base_bytes + 255) // 256 * 256
+    scale_off = high_off + (rows * high_row + 255) // 256 * 256
+    return {
+        "rows": rows, "cols": cols, "groups": groups, "base_row": base_row,
+        "high_row": high_row, "scale_row": scale_row, "base_bytes": base_bytes,
+        "high_off": high_off, "high_bytes": rows * high_row, "scale_off": scale_off,
+        "scale_bytes": rows * scale_row,
+        "payload": scale_off + rows * scale_row,
+    }
+
+
+def _quantize_chunk(values, target: str):
+    """Symmetric per-group 4/5-bit codes and fp16 scales for one [n, cols] chunk."""
+    n, cols = values.shape
+    groups = cols // 64
+    blocks = values.reshape(n, groups, 64)
+    qmax = 7.0 if target == "q4_g64_fp16" else 15.0
+    scale = np.abs(blocks).max(axis=2, keepdims=True) / qmax
+    scale = np.where(scale > 0.0, scale, 1.0).astype(np.float32)
+    lo = -8 if target == "q4_g64_fp16" else -16
+    hi = 7 if target == "q4_g64_fp16" else 15
+    codes = np.clip(np.rint(blocks / scale), lo, hi).astype(np.int8)
+    return codes, scale[:, :, 0].astype(np.float16)
+
+
+def requant_object_streaming(obj, target: str, rows_per_chunk: int = 8192) -> bytes:
+    """Re-encode one GGML block-stream expert bank as a q4/q5 row-split payload."""
+    import gguf.quants as Q
+
+    rows, cols = int(obj.shape[0]), int(obj.shape[1])
+    block_bytes, block_weights = _EXPERT_BLOCKS[obj.src_type]
+    if cols % block_weights:
+        raise ValueError(f"{obj.id}: width {cols} is not a multiple of {block_weights}")
+    src_row_bytes = (cols // block_weights) * block_bytes
+    planes = _row_split_planes(target, rows, cols)
+    payload = bytearray(planes["payload"])
+    cols_per_group = 64
+    groups = planes["groups"]
+    qmax = 7.0 if target == "q4_g64_fp16" else 15.0
+    lo = -8 if target == "q4_g64_fp16" else -16
+    hi = 7 if target == "q4_g64_fp16" else 15
+    qtype = getattr(Q.GGMLQuantizationType, obj.src_type)
+    with open(obj.src.path, "rb", buffering=0) as src:
+        for start in range(0, rows, rows_per_chunk):
+            n = min(rows_per_chunk, rows - start)
+            src.seek(obj.src_offset + start * src_row_bytes)
+            raw = src.read(n * src_row_bytes)
+            if len(raw) != n * src_row_bytes:
+                raise IOError(f"short read for {obj.id} at row {start}")
+            blocks = np.frombuffer(raw, dtype=np.uint8).reshape(-1, block_bytes)
+            values = Q.dequantize(blocks, qtype).astype(np.float32).reshape(n, cols)
+            grouped = values.reshape(n, groups, cols_per_group)
+            scale = np.abs(grouped).max(axis=2, keepdims=True) / qmax
+            scale = np.where(scale > 0.0, scale, 1.0).astype(np.float32)
+            codes = np.clip(np.rint(grouped / scale), lo, hi).astype(np.int16)
+            unsigned = codes & 0x0F
+            base = (unsigned[:, :, 0::2] | (unsigned[:, :, 1::2] << 4)).astype(np.uint8)
+            base_off = start * planes["base_row"]
+            payload[base_off:base_off + n * planes["base_row"]] = base.reshape(n, -1).tobytes()
+            if planes["high_row"]:
+                upper = ((codes.astype(np.int32) & 0x1F) >> 4).astype(np.uint8).reshape(n, groups, 8, 8)
+                high = (upper * (1 << np.arange(8, dtype=np.uint8))).sum(-1).astype(np.uint8)
+                high_off = planes["high_off"] + start * planes["high_row"]
+                payload[high_off:high_off + n * planes["high_row"]] = high.reshape(n, -1).tobytes()
+            scales = scale[:, :, 0].astype(np.float16)
+            scale_off = planes["scale_off"] + start * planes["scale_row"]
+            payload[scale_off:scale_off + n * planes["scale_row"]] = np.ascontiguousarray(
+                scales).reshape(n, -1).view(np.uint8).tobytes()
+            del raw, blocks, values, grouped, scale, codes, base
+    return bytes(payload)
+
+
+def requant_native_experts(objs: list, out_path: str) -> tuple:
     """Re-encode the routed-expert banks from GGML blocks to the engine's native groupwise form.
 
     The decode path's fast MoE kernels consume `q4_g64_fp16` (gate/up) and `q5_g64_fp16` (down)
@@ -2034,9 +2122,13 @@ def requant_native_experts(objs: list) -> tuple:
     """
     import gguf  # noqa: F401  (dequant_matrix owns the block layouts)
 
+    import tempfile
+
     out = []
     counts = {}
-    for obj in objs:
+    temp_dir = tempfile.mkdtemp(prefix=".native-experts-",
+                                dir=os.path.dirname(os.path.abspath(out_path)) or ".")
+    for index, obj in enumerate(objs):
         oid = obj.id
         if oid.endswith((".ffn_gate_exps.weight", ".ffn_up_exps.weight")):
             target, encoder = "q4_g64_fp16", quantize_q4_row_split
@@ -2045,13 +2137,20 @@ def requant_native_experts(objs: list) -> tuple:
         else:
             out.append(obj)
             continue
-        values = dequant_matrix(obj)
-        payload = encoder(values)
-        del values
+        print(f"requant {oid}: {obj.shape} {obj.src_type} -> {target}", flush=True)
+        payload = requant_object_streaming(obj, target)
+        # A file per expert keeps the peak resident set to one dequantised matrix + one payload:
+        # holding every payload as a bytes blob reached ~22 GiB and the conversion died with an
+        # access violation once the retained set crossed ~8 GiB.
+        path = os.path.join(temp_dir, f"{index:05d}.bin")
+        with open(path, "wb") as f:
+            f.write(payload)
+        print(f"requant {oid}: {len(payload)} bytes -> {os.path.basename(path)}", flush=True)
         counts[target] = counts.get(target, 0) + 1
         out.append(Obj(id=obj.id, kind="tensor", shape=list(obj.shape), fmt=target,
-                       layout="row_split_k128_v1", src=None, src_offset=0,
-                       bytes=len(payload), blob=payload))
+                       layout="row_split_k128_v1", src=Source(path, None), src_offset=0,
+                       bytes=len(payload)))
+    print(f"native expert payloads: {sum(counts.values())} files in {temp_dir}", flush=True)
     return out, counts
 
 
@@ -2143,7 +2242,7 @@ def main() -> int:
     text_objs = reencode_routers(text_objs)
     text_objs, moved = reencode_unsupported(text_objs)
     if args.native_experts:
-        text_objs, native_counts = requant_native_experts(text_objs)
+        text_objs, native_counts = requant_native_experts(text_objs, args.out)
         print("native experts: " + ", ".join(f"{k} x{v}" for k, v in sorted(native_counts.items())))
     text_objs, bindings, fused_attn, separate_attn = fuse_attention_projection(text_objs, bindings)
     if fused_attn:
