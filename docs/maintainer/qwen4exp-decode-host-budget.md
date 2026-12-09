@@ -828,3 +828,37 @@ tail **9.40–9.53**（约 +4.5%，同一次 boot、间隔 ~40 min 持续负载�
 boot/升频状态，"100 tok/s 已达成"只在升频状态成立，不能与早期 97.x 混比；② A/B 只看配对 Δ（本轮配对
 仍有效）；③ 今后 A/B 先跑 2–3 个 warm-up 引擎再开始记对，或把全部对放在同一状态窗口内；④ 升频状态下
 canonical recipe 已到 **decode 101 / 稳态 tail 9.4–9.5 ms（≈105–106 tok/s）**。
+
+## 二十一、2026-12-09 13:2x：P4.2i host-fill 硬化 + 斜坡归因第二轮（nsys 逐 kernel）
+
+**A. P4.2i：preheat 的读全部有界化（已提交 `b2322fa30`）**：`fill_parallel` 里剩下两条无界路径：
+① `spans()` 名字不到的 job（一个 chunk 跨多个 part）走 phase 3 的 `read_entry_cached`——同步
+`ReadFile`、无超时；② 有界 lane 队列读失败后的 fallback 是从 **demand-paged mapping** memcpy——卷停住时
+是不可取消的 page fault，线程永不返回、join 永不完成，正是 10:41 那种**没有 `[preheat] fatal`** 的 wedge
+（P4.2g 只覆盖了 lane read 自己的 60 s 超时）。硬化：① cached job 也进有界 lane 队列（phase 3 只在队列
+没覆盖时补读）；② mapped memcpy fallback 默认**拒绝并抛 runtime_error**（preheat 变成干净 fatal），
+`NINFER_HOST_FILL_STRICT=0` 仅给"已知常驻的内存映射源"留后门。**验证（健康卷）**：512 canonical run
+preheat 4.20 s、ids `4BAF6CB2…`、fatal/cleanup 0；门禁全绿：gate3 -Model all PASS（22.6/228.5/46.3，
+ids exact）、PPL 58.1452 / dump `e54f9cb1…`、gate_tests 6/6、audit 0。
+
+**B. 斜坡归因第二轮：慢在 MoE 路径的早期 kernel，不是时钟**：0-② 设计的 120 ms 时钟采样 + 日志 tail
+把那次 512 跑成 decode 69.8 tok/s（时钟全程 2850）⇒ **该次测量作废**（采样线程本身干扰太大），不能作为
+升频证据。改用 nsys 逐 kernel 归因（canonical recipe，212 decode tokens，187,381 个 kernel launch）：
+把 decode 段按 launch 时间切"前 15% vs 后 40%"，按 `每 token 调用次数 × 单次差` 排序：
+
+| kernel | early | late | Δ µs/launch | calls/token | Δ ms/token |
+|---|---|---|---|---|---|
+| `router_vector`（MoE router） | 35.8 µs | 10.5 µs | **+25.3（3.4×）** | 47.8 | **+1.208** |
+| `ggml_linear_group` | 80.3 µs | 66.6 µs | +13.7 | 47.8 | +0.656 |
+| `routed_swiglu_down` | 43.3 µs | 31.2 µs | +12.1 | 47.8 | +0.577 |
+| `ggml_linear_kernel<false>` | 43.4 µs | 29.5 µs | +13.9 | 11.9 | +0.165 |
+| `recurrent_batch_update` | 9.6 µs | 5.4 µs | +4.2 | 35.8 | +0.149 |
+| `up_mma_mix` | 16.7 µs | 15.2 µs | +1.5 | 96.5 | +0.138 |
+| `bf16_a16_gemv(10240)` | 10.2 µs | 9.6 µs | +0.6 | 95.6 | +0.058 |
+| `gdn_control::gemv` | 5.2 µs | 3.6 µs | +1.6 | 35.8 | +0.057 |
+
+合计 ≈ **+3.0 ms/token**，与 stage 窗口（前段 12.4 → 尾部 9.4 ms）完全对上。**关键判据：缩放不均匀**
+（router 3.4×、linear_group 1.2×、down 1.39×）⇒ 不是纯时钟 ramp；慢点集中在 **MoE 路径**（router /
+linear_group / down）⇒ 早期 token 的路由在静态座位计划里服务得更差（host-tier 驻留/冷覆盖），与"更大
+pool 让斜坡变小"的旧观察一致。**下一步**：给 route 加 host/pool 计数（每 token 路由到 host-tier 的
+专家数）确认这一条，然后改 seat plan/profile 覆盖（或对 prompt 前缀预落座）。
