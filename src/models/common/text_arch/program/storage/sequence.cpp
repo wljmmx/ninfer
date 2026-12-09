@@ -18,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 
 namespace {
 
@@ -2194,9 +2194,9 @@ void ProgramImpl::ordered_reset(SequenceState& state) {
     work.reset();
 }
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 
 // appendix IK/IL: see the declarations in program.h.
 void install_kv_eviction_window(std::uint32_t sink_pages, std::uint32_t window_pages) {
@@ -2214,4 +2214,4 @@ bool kv_eviction_window_from_environment_enabled() noexcept {
     return detail::kv_eviction_window().enabled();
 }
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

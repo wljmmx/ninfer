@@ -30,7 +30,7 @@
 #include <string>
 #include <string_view>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 
 enum class ExpertPrioritySource : std::uint8_t {
     None,     // no table anywhere: the previous behaviour
@@ -85,4 +85,4 @@ struct ResolvedExpertPriority {
                                                              std::size_t layers,
                                                              std::size_t experts);
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <tuple>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 namespace {
 
 void validate_sampling(const ResolvedSamplingParameters& sampling) {
@@ -130,11 +130,11 @@ RequestBasePlan ProgramImpl::plan_request(PreparedPromptData&& prompt,
         if (!workspace_plan.vision) {
             throw std::logic_error("Vision prompt has no startup workspace plan");
         }
-        auto vision = std::make_shared<qwen3_5::VisionControlPlan>(
-            qwen3_5::plan_vision_control(prompt, *parameters.model.config().vision));
+        auto vision = std::make_shared<text_arch::VisionControlPlan>(
+            text_arch::plan_vision_control(prompt, *parameters.model.config().vision));
         std::uint32_t previous_end = 0;
         for (std::size_t index = 0; index < vision->items.size(); ++index) {
-            const qwen3_5::VisionItemControlPlan& item = vision->items[index];
+            const text_arch::VisionItemControlPlan& item = vision->items[index];
             const std::uint32_t begin =
                 speculative_backend == SpeculativeBackend::Mtp && item.token_begin != 0
                     ? item.token_begin - 1
@@ -468,4 +468,4 @@ void ProgramImpl::settle_unit(std::uint32_t lane) noexcept {
     }
     request.permit.reset();
 }
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

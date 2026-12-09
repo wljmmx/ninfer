@@ -1,6 +1,6 @@
 #include "models/common/text_arch/load/bindings.h"
 
-namespace ninfer::models::qwen3_5::loading {
+namespace ninfer::models::text_arch::loading {
 
 DraftWeights bind_draft(Bindings& b, const DraftConfig& config, const TextConfig& target,
                         const TextWeights& weights, const std::string& component) {
@@ -44,4 +44,4 @@ DraftWeights bind_draft(Bindings& b, const DraftConfig& config, const TextConfig
     return out;
 }
 
-} // namespace ninfer::models::qwen3_5::loading
+} // namespace ninfer::models::text_arch::loading

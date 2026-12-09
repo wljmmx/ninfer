@@ -18,7 +18,7 @@ using tool_decoder_test::finish;
 using tool_decoder_test::completed;
 
 using Json   = nlohmann::json;
-namespace fi = ninfer::models::qwen3_5::frontend;
+namespace fi = ninfer::models::text_arch::frontend;
 
 int fail(const std::string& message) {
     std::cerr << "FAIL: " << message << '\n';

@@ -48,13 +48,13 @@ namespace {
 
 std::uint64_t host_expert_arena_bytes(std::uint64_t want_bytes, bool residency);
 std::uint64_t current_free_host_bytes();
-models::qwen3_5::execution::HostArenaBlock allocate_host_arena(std::uint64_t want_bytes,
+models::text_arch::execution::HostArenaBlock allocate_host_arena(std::uint64_t want_bytes,
                                                                bool          exact);
 // port (sm_89): the pageable arm of the same decision. Declared here because the construction site
 // (where the payload is known) sits above the two allocators, which are defined together below.
-models::qwen3_5::execution::HostArenaBlock allocate_pageable_host_arena(std::uint64_t want_bytes);
+models::text_arch::execution::HostArenaBlock allocate_pageable_host_arena(std::uint64_t want_bytes);
 // V13-AB: the pinned mode's three-state form - a reserved block with a registered prefix.
-models::qwen3_5::execution::HostArenaBlock
+models::text_arch::execution::HostArenaBlock
 allocate_pinned_prefix_host_arena(std::uint64_t want_bytes, std::uint64_t pin_bytes,
                                   std::uint64_t slice_bytes);
 std::optional<std::uint64_t> current_commit_headroom_bytes();
@@ -65,11 +65,11 @@ using Clock = std::chrono::steady_clock;
 // port (sm_89): a sentinel that asks the engine to size the expert pool from free device memory.
 constexpr std::size_t kExpertCacheAuto = std::numeric_limits<std::size_t>::max();
 
-using models::qwen3_5::execution::ExpertStream;
-using models::qwen3_5::execution::RoutedMoeParameters;
+using models::text_arch::execution::ExpertStream;
+using models::text_arch::execution::RoutedMoeParameters;
 
 // port (sm_89): collect the routed banks that were declared as streamed.
-void collect_streams(const models::qwen3_5::execution::FfnParameters& ffn,
+void collect_streams(const models::text_arch::execution::FfnParameters& ffn,
                      std::vector<ExpertStream*>& out, std::uint32_t& routed_top_k) {
     if (const auto* moe = std::get_if<RoutedMoeParameters>(&ffn); moe != nullptr && moe->stream) {
         out.push_back(moe->stream.get());
@@ -209,7 +209,7 @@ struct KvLegFacts {
     // The controller's own observations, with its "not measured" sentinels preserved: policy signals
     // use -1 (and 0 for the latency proxy before a layer has run), and a zero reaching the decision
     // would read as a measurement of a perfect run.
-    auto& controller           = models::qwen3_5::execution::policy_controller();
+    auto& controller           = models::text_arch::execution::policy_controller();
     request.signals.decode_tps = controller.signals.decode_tps;
     request.signals.miss_rate  = controller.signals.no_miss_pct >= 0.0
                                      ? 1.0 - controller.signals.no_miss_pct / 100.0
@@ -298,7 +298,7 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
     // the instance, never on this stack frame.
     if (options.expert_host_copy) {
         instance.expert_host_source =
-            std::make_unique<models::qwen3_5::execution::HostExpertReader>(*instance.model);
+            std::make_unique<models::text_arch::execution::HostExpertReader>(*instance.model);
     } else {
         instance.expert_source = std::make_unique<artifact::ArtifactExpertReader>(options.artifact_path);
     }
@@ -333,9 +333,9 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
             continue;
         }
         runs[i].split = true;
-        for (const auto role : {models::qwen3_5::execution::ExpertMatrixRole::Gate,
-                                models::qwen3_5::execution::ExpertMatrixRole::Up,
-                                models::qwen3_5::execution::ExpertMatrixRole::Down}) {
+        for (const auto role : {models::text_arch::execution::ExpertMatrixRole::Gate,
+                                models::text_arch::execution::ExpertMatrixRole::Up,
+                                models::text_arch::execution::ExpertMatrixRole::Down}) {
             const auto& expert = stream->split_expert_geometry(role);
             specs.push_back({ExpertMatrixSpec{expert}, ExpertMatrixSpec{spare_matrix(expert)},
                              stream->count(), false});
@@ -529,7 +529,7 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
             // stores its experts either as row blocks of one object or as one object each.
             for (std::size_t role = 0; role < 3; ++role) {
                 const auto matrix_role =
-                    static_cast<models::qwen3_5::execution::ExpertMatrixRole>(role);
+                    static_cast<models::text_arch::execution::ExpertMatrixRole>(role);
                 std::vector<artifact::ObjectHandle> objects;
                 for (const auto object : stream->split_objects(matrix_role)) {
                     objects.push_back(artifact::ObjectHandle{object});
@@ -630,7 +630,7 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
     // and decision 5 then answers 0 - which is a result, not a switch.
     std::uint32_t region_slots = 0;
     {
-        using namespace models::qwen3_5::execution;
+        using namespace models::text_arch::execution;
         PrefetchSignals signals;
         signals.top_k       = static_cast<int>(routed_top_k);
         signals.runs_per_layer =
@@ -666,7 +666,7 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
             const auto forced = prefetch_slots_forced();
             if (core::device_prefetch_consumer_present() && forced > 0) {
                 const auto ceiling =
-                    models::qwen3_5::execution::prefetch_slot_ceiling(signals.pool_slots_per_bank);
+                    models::text_arch::execution::prefetch_slot_ceiling(signals.pool_slots_per_bank);
                 region_slots = static_cast<std::uint32_t>(std::min(forced, ceiling));
             }
             std::fprintf(stderr,
@@ -736,7 +736,7 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
         ++streamed_banks;
         widest_count = std::max<std::uint64_t>(widest_count, bank.count);
         const auto stride =
-            models::qwen3_5::execution::HostExpertResidency::slot_bytes_for(bank.entry_bytes);
+            models::text_arch::execution::HostExpertResidency::slot_bytes_for(bank.entry_bytes);
         streamed_stride_sum += stride;
         // Each bank is charged only the seats the pool gives it. Per-bank pricing means one bank may
         // be much wider than the rest, so the pool-wide number understates the narrower banks' share
@@ -931,12 +931,12 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                 ? "NINFER_PREFETCH_SLOTS"
                 : "controller(decision 5)";
         const auto host_band =
-            models::qwen3_5::execution::HostExpertResidency::prefetch_slots_from_env();
+            models::text_arch::execution::HostExpertResidency::prefetch_slots_from_env();
         std::fprintf(stderr,
                      "[ctl] prefetch knobs: device region=%u slot(s)/bank from %s | host "
                      "read-ahead=%u slot(s)/bank from %s (gate NINFER_PREFETCH=%s)\n",
                      region_slots, device_source, host_band,
-                     models::qwen3_5::execution::HostExpertResidency::prefetch_slots_source(),
+                     models::text_arch::execution::HostExpertResidency::prefetch_slots_source(),
                      std::getenv("NINFER_PREFETCH") != nullptr ? "on" : "off");
         std::fflush(stderr);
     }
@@ -954,7 +954,7 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
     }
     const bool host_tier_wanted = short_pool && !streams.empty();
     const std::uint64_t host_ask = routed_ask + prefetch_bytes + second_chance_ask;
-    models::qwen3_5::execution::HostArenaBlock host_block;
+    models::text_arch::execution::HostArenaBlock host_block;
     if (host_tier_wanted) {
         // An explicitly named size is asked for as named (P0.3: a refusal there is the caller's
         // error, not something to step around). Everything else steps down until it fits.
@@ -1308,7 +1308,7 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
     const bool any_split = std::any_of(runs.begin(), runs.end(),
                                        [](const StreamRuns& entry) { return entry.split; });
     if (host_tier_wanted) {
-        std::vector<models::qwen3_5::execution::HostExpertBankDesc> descs;
+        std::vector<models::text_arch::execution::HostExpertBankDesc> descs;
         descs.reserve(streams.size() * 3);
         // port (sm_89): the host arena describes a whole bank, but a per-expert artifact gives
         // the weight a parent of exactly one expert's rows. Scale that geometry back up to
@@ -1323,7 +1323,7 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
             if (runs[i].split) {
                 for (std::size_t role = 0; role < 3; ++role) {
                     const auto matrix_role =
-                        static_cast<models::qwen3_5::execution::ExpertMatrixRole>(role);
+                        static_cast<models::text_arch::execution::ExpertMatrixRole>(role);
                     const auto geometry = bank_geometry(
                         streams[i]->split_expert_geometry(matrix_role), streams[i]->count());
                     descs.push_back(
@@ -1348,9 +1348,9 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
         // `host_block` is handed over: the tier owns the pinned mapping from here on and gives it
         // back when it goes away (HostArenaOwner). Nothing below may free it, and a throw out of
         // this construction releases it through the owner.
-        auto residency = std::make_shared<models::qwen3_5::execution::HostExpertResidency>(
+        auto residency = std::make_shared<models::text_arch::execution::HostExpertResidency>(
             descs, files, source,
-            models::qwen3_5::execution::HostWarmBudget{
+            models::text_arch::execution::HostWarmBudget{
                 .routed_bytes = grant_routed,
                 .prefetch_bytes = grant_prefetch,
                 .second_chance_bytes = grant_second_chance},
@@ -1365,11 +1365,11 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
         // owner of the gate is the controller; an A/B arm that wants it pinned off pairs this with
         // NINFER_CONTROLLER_PREFETCH_OFF.
         if (std::getenv("NINFER_PREFETCH") != nullptr) {
-            models::qwen3_5::execution::ExpertPrefetchQueue::instance().retain();
+            models::text_arch::execution::ExpertPrefetchQueue::instance().retain();
             instance.expert_prefetch_retained = true;
             const char* initial = std::getenv("NINFER_PREFETCH");
             if (initial != nullptr && *initial != '\0' && std::strcmp(initial, "0") == 0) {
-                models::qwen3_5::execution::ExpertPrefetchQueue::instance().set_enabled(false);
+                models::text_arch::execution::ExpertPrefetchQueue::instance().set_enabled(false);
                 std::fprintf(stderr, "[experts] read-ahead attached, gate off (NINFER_PREFETCH=0)\n");
             }
         }
@@ -1715,16 +1715,16 @@ std::optional<std::uint64_t> current_commit_headroom_bytes() {
 // switch turned on an empty region. Now 32 slots ask 2928 MiB and get 32 slots a bank (4608 slots).
 std::uint64_t readahead_bytes(std::span<const ExpertBankLayout> banks) {
     const auto stride_sum =
-        models::qwen3_5::execution::HostExpertResidency::stride_sum_for(
+        models::text_arch::execution::HostExpertResidency::stride_sum_for(
             banks, [](const ExpertBankLayout& bank) { return bank.entry_bytes; });
-    return models::qwen3_5::execution::HostExpertResidency::prefetch_bytes_for(stride_sum);
+    return models::text_arch::execution::HostExpertResidency::prefetch_bytes_for(stride_sum);
 }
 
 std::uint64_t second_chance_budget_bytes(std::span<const ExpertBankLayout> banks) {
     const auto stride_sum =
-        models::qwen3_5::execution::HostExpertResidency::stride_sum_for(
+        models::text_arch::execution::HostExpertResidency::stride_sum_for(
             banks, [](const ExpertBankLayout& bank) { return bank.entry_bytes; });
-    return models::qwen3_5::execution::HostExpertResidency::second_chance_bytes_for(stride_sum);
+    return models::text_arch::execution::HostExpertResidency::second_chance_bytes_for(stride_sum);
 }
 
 // The host tier's block, allocated before its size is decided.
@@ -1757,9 +1757,9 @@ std::uint64_t second_chance_budget_bytes(std::span<const ExpertBankLayout> banks
 //
 // A measured zero headroom is not "no clamp" any more (V10-75): it is the answer that the block
 // cannot exist, and host_arena_ask() keeps it apart from "this box cannot be measured".
-models::qwen3_5::execution::HostArenaBlock allocate_host_arena(std::uint64_t want_bytes,
+models::text_arch::execution::HostArenaBlock allocate_host_arena(std::uint64_t want_bytes,
                                                                bool          exact) {
-    models::qwen3_5::execution::HostArenaBlock block;
+    models::text_arch::execution::HostArenaBlock block;
     if (want_bytes == 0) { return block; }
     const std::uint64_t                asked  = want_bytes;
     const std::optional<std::uint64_t> budget = current_commit_headroom_bytes();
@@ -1849,8 +1849,8 @@ models::qwen3_5::execution::HostArenaBlock allocate_host_arena(std::uint64_t wan
 // A reservation is address space, not RAM: a pageable block that is never filled costs nothing, and
 // a slot that is filled costs one slot. That is what makes an over-large reservation safe here and
 // an over-large cudaHostAlloc fatal.
-models::qwen3_5::execution::HostArenaBlock allocate_pageable_host_arena(std::uint64_t want_bytes) {
-    models::qwen3_5::execution::HostArenaBlock block;
+models::text_arch::execution::HostArenaBlock allocate_pageable_host_arena(std::uint64_t want_bytes) {
+    models::text_arch::execution::HostArenaBlock block;
     if (want_bytes == 0) { return block; }
 #if defined(_WIN32)
     // Round up to the allocation granularity so the range is a whole number of pages.
@@ -1916,10 +1916,10 @@ models::qwen3_5::execution::HostArenaBlock allocate_pageable_host_arena(std::uin
 //     one is ever handed to it.
 // A copy out of the registered prefix needs no staging (the driver knows those pages are locked);
 // a copy out of the tail is staged through the uploader's pinned slab.
-models::qwen3_5::execution::HostArenaBlock
+models::text_arch::execution::HostArenaBlock
 allocate_pinned_prefix_host_arena(std::uint64_t want_bytes, std::uint64_t pin_bytes,
                                   std::uint64_t slice_bytes) {
-    models::qwen3_5::execution::HostArenaBlock block;
+    models::text_arch::execution::HostArenaBlock block;
     if (want_bytes == 0) { return block; }
 #if !defined(_WIN32)
     (void)pin_bytes;
@@ -2310,11 +2310,11 @@ EngineOptions normalize_engine_options(EngineOptions options) {
     return options;
 }
 
-ModelInstance::ModelInstance(std::unique_ptr<models::qwen3_5::Model> source,
+ModelInstance::ModelInstance(std::unique_ptr<models::text_arch::Model> source,
                              const EngineOptions& options,
-                             models::qwen3_5::execution::PleTableBinding ple)
+                             models::text_arch::execution::PleTableBinding ple)
     : model(std::move(source)), parameters(*model, std::move(ple)),
-      frontend(models::qwen3_5::make_frontend(
+      frontend(models::text_arch::make_frontend(
           model->resources(), {.chat_template_path       = options.chat_template_path,
                                .grammar_cache_bytes      = options.grammar_cache_bytes,
                                .architecture             = model->config().text.architecture,
@@ -2331,7 +2331,7 @@ ModelInstance::~ModelInstance() {
     // The weak reference in each job is the safety net; this is the ordering that makes the net
     // unnecessary on the normal path.
     if (expert_prefetch_retained) {
-        models::qwen3_5::execution::ExpertPrefetchQueue::instance().release();
+        models::text_arch::execution::ExpertPrefetchQueue::instance().release();
         expert_prefetch_retained = false;
     }
 }
@@ -2380,7 +2380,7 @@ std::uint32_t ModelInstance::resize_kv_capacity(std::uint32_t target_pages) {
 void ModelInstance::set_expert_freeze_policy(std::uint32_t freeze_after,
                                              std::uint32_t reselect_after,
                                              bool thaw_on_request) {
-    models::qwen3_5::execution::ExpertStream::FreezePolicy policy;
+    models::text_arch::execution::ExpertStream::FreezePolicy policy;
     policy.freeze_after    = freeze_after;
     policy.reselect_after  = reselect_after;
     policy.thaw_on_request = thaw_on_request;
@@ -2398,14 +2398,14 @@ void ModelInstance::set_expert_freeze_policy(std::uint32_t freeze_after,
 
 bool ModelInstance::expert_freeze_armed() const noexcept {
     return std::any_of(expert_streams.begin(), expert_streams.end(),
-                       [](const models::qwen3_5::execution::ExpertStream* stream) {
+                       [](const models::text_arch::execution::ExpertStream* stream) {
                            return stream != nullptr && stream->freeze_armed();
                        });
 }
 
 bool ModelInstance::expert_frozen() const noexcept {
     return std::any_of(expert_streams.begin(), expert_streams.end(),
-                       [](const models::qwen3_5::execution::ExpertStream* stream) {
+                       [](const models::text_arch::execution::ExpertStream* stream) {
                            return stream != nullptr && stream->frozen();
                        });
 }
@@ -2422,7 +2422,7 @@ namespace {
 // port has qualified, so that is what an inadmissible request becomes - printed with the reason, and
 // only for a model that has QSA layers (no QSA layer, no QSA storage constraint). The knob is still
 // the way to ask for a low-bit run, so an operator who sets it is not overruled by this.
-void resolve_kv_storage(EngineOptions& options, const models::qwen3_5::TextConfig& text) {
+void resolve_kv_storage(EngineOptions& options, const models::text_arch::TextConfig& text) {
     if (text.indexed_attention_layers == 0) { return; }
     if (models::qsa::qsa_kv_storage_admitted(options.kv_cache)) { return; }
     const auto requested = options.kv_cache;
@@ -2470,7 +2470,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     artifact::Reader reader(options.artifact_path);
     inspect.complete();
     StartupPhaseScope binding(options.startup_observer, StartupPhase::TargetPlan);
-    auto plan = models::qwen3_5::plan_load(reader, models::load_options(options));
+    auto plan = models::text_arch::plan_load(reader, models::load_options(options));
     resolve_kv_storage(options, plan.config().text);
     // port (sm_89): a resident MoE plan that cannot fit the card is a decision, not a crash. This
     // artifact is 115 GiB with 72.4 GiB of Device-resident weights against a 24 GiB card, and the
@@ -2495,7 +2495,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
             const auto resident         = plan.materialization().device_capacity_bytes;
             EngineOptions streamed      = options;
             streamed.expert_cache_bytes = kExpertCacheAuto;
-            auto streamed_plan = models::qwen3_5::plan_load(reader, models::load_options(streamed));
+            auto streamed_plan = models::text_arch::plan_load(reader, models::load_options(streamed));
             const auto streamed_bytes = streamed_plan.materialization().device_capacity_bytes;
             std::fprintf(stderr,
                          "[budget] experts: this artifact keeps one object per expert, so no parent "
@@ -2514,7 +2514,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         if (!resident_plan_fits(resident, free_bytes, options.startup_planning_headroom_bytes)) {
             EngineOptions streamed      = options;
             streamed.expert_cache_bytes = kExpertCacheAuto;
-            auto streamed_plan = models::qwen3_5::plan_load(reader, models::load_options(streamed));
+            auto streamed_plan = models::text_arch::plan_load(reader, models::load_options(streamed));
             const auto streamed_bytes = streamed_plan.materialization().device_capacity_bytes;
             const auto to_gib         = [](std::uint64_t bytes) {
                 return static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0);
@@ -2550,7 +2550,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     const auto ple_eos   = plan.ple_eos();
     binding.complete();
     auto model =
-        models::qwen3_5::materialize_model(std::move(plan), device, &options.startup_observer);
+        models::text_arch::materialize_model(std::move(plan), device, &options.startup_observer);
     device.synchronize();
     StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
     // Qwen4Exp's n-gram embedding reads its table from disk, so its owner belongs to the
@@ -2560,7 +2560,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     // this function opened.
     auto instance = std::make_unique<ModelInstance>(
         std::move(model), options,
-        models::qwen3_5::execution::PleTableBinding{.source = ple_table, .eos = ple_eos});
+        models::text_arch::execution::PleTableBinding{.source = ple_table, .eos = ple_eos});
     frontend.complete();
     StartupPhaseScope planning(options.startup_observer, StartupPhase::TargetFinalize);
     // Diagnostics: a fault inside this phase reports only the phase name ("finalizing target"),
@@ -2573,7 +2573,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         std::fflush(stderr);
     };
     trace_step("prefill_signature");
-    const auto signature = models::qwen3_5::prefill_signature(*instance->model);
+    const auto signature = models::text_arch::prefill_signature(*instance->model);
     trace_step("resolve_context_machine_cost");
     auto context_cost    = resolve_context_machine_cost(
         {.hardware_class =
@@ -2581,7 +2581,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
             .prefill_signature = signature},
         options.context_cost.preset_path);
     trace_step("make_sequence_planner");
-    auto planner    = models::qwen3_5::make_sequence_planner(instance->parameters, device, options);
+    auto planner    = models::text_arch::make_sequence_planner(instance->parameters, device, options);
     trace_step("capacity_curve");
     auto capacity_curve = planner.capacity_curve();
     trace_step("free_device_bytes");
@@ -2632,7 +2632,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
             options.context_cache.device_state_slots.value_or(options.max_concurrency),
         std::numeric_limits<std::uint32_t>::max()));
     const std::uint32_t anchor_state_slots =
-        models::qwen3_5::detail::device_state_image_slots(logical_state_slots);
+        models::text_arch::detail::device_state_image_slots(logical_state_slots);
     // P0: the two terms the residency failure only gave as a sum. `minimum` is what the fully
     // resident curve prices at its smallest page count; `state_images` is the same layout's slot
     // bill, so the two together say whether the anchor is images or payload.
@@ -2879,7 +2879,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
             std::getenv("NINFER_HOST_STATIC_SEATS") != nullptr;
         // text.cpp captures the whole prefill stack and has no handle on the pool, so the answer is
         // published once, here.
-        models::qwen3_5::execution::set_layer_stack_capturable(every_layer);
+        models::text_arch::execution::set_layer_stack_capturable(every_layer);
         if (every_layer && instance->expert_cache != nullptr) {
             instance->expert_cache->preload_all();
         }
@@ -2891,7 +2891,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         // a host fetch inside the step) turns it off. NINFER_GRAPH_BUDGET no longer gates
         // anything; it is accepted for compatibility.
         bool graph_ok = graph_requested &&
-                        models::qwen3_5::execution::policy_controller().want_graph() &&
+                        models::text_arch::execution::policy_controller().want_graph() &&
                         std::getenv("NINFER_EXPERT_POOL_CYCLE") == nullptr;
         // port (sm_89), capture guard: a pool that cannot hold every layer still streams, and
         // on this artifact that means some layer WILL take the split path, whose host fetch
@@ -3029,11 +3029,11 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         // prompt longer than the arena run at all. Without an explicit request the plan keeps the
         // masking-free contract it was designed for. The environment must be consulted BEFORE the
         // set_environment_value() below, which is itself what the residency arm publishes.
-        const bool env_window = models::qwen3_5::kv_eviction_window_from_environment_enabled();
+        const bool env_window = models::text_arch::kv_eviction_window_from_environment_enabled();
         if (!env_window) {
             set_environment_value("NINFER_KV_EVICT_WINDOW",
                                   std::to_string(resolution.logical_page_groups));
-            models::qwen3_5::install_kv_eviction_window(0, resolution.logical_page_groups);
+            models::text_arch::install_kv_eviction_window(0, resolution.logical_page_groups);
         }
         constexpr double kMib = 1024.0 * 1024.0;
         // port (sm_89): say which slack produced the split. 512 MiB is a legal override and the arm
@@ -3068,7 +3068,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     // the host budget, the per-lane requirement and the KV dtype are all known. The environment
     // still wins when it names the contract, so every recorded experiment is reproducible.
     {
-        const bool env_named = models::qwen3_5::kv_eviction_window_from_environment_enabled();
+        const bool env_named = models::text_arch::kv_eviction_window_from_environment_enabled();
         const std::uint32_t page_tokens = capacity_curve.main_page_tokens;
         const std::uint32_t per_lane_pages =
             (page_tokens != 0 && options.max_context != 0)
@@ -3090,14 +3090,14 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         // The <2% band starts at 58% retention (appendices GV/GW/GX).
         if (retained_percent >= 58ULL) { reasons |= 2U; }
         if (sequence.host_capacity_bytes() >= host_needed) { reasons |= 4U; }
-        if (models::qwen3_5::kv_absent_pages_supported_for(options.kv_cache)) { reasons |= 8U; }
+        if (models::text_arch::kv_absent_pages_supported_for(options.kv_cache)) { reasons |= 8U; }
         const bool supported = (reasons & 8U) != 0;
         const bool wanted = env_named || options.evict_contract == EvictionContract::On ||
                             (options.evict_contract == EvictionContract::Auto &&
                              (reasons & 7U) == 7U);
         const bool effective = wanted && supported;
         if (effective && !env_named) {
-            models::qwen3_5::install_kv_eviction_window(options.evict_sink_pages,
+            models::text_arch::install_kv_eviction_window(options.evict_sink_pages,
                                                         options.evict_window_pages);
         }
         resolution.evict_contract_effective = effective ? 1U : 0U;
@@ -3112,7 +3112,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     // as one recoverable sizing miss instead of a dead startup.
     const auto before_program = device_memory_snapshot(device.device);
     try {
-        instance->program = models::qwen3_5::create_program(instance->parameters,
+        instance->program = models::text_arch::create_program(instance->parameters,
                                                            std::move(sequence), device,
                                                            options.startup_observer);
     } catch (const DeviceAllocationError& error) {
@@ -3120,7 +3120,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         // automatic part of the KV arena. An explicit capacity is never rewritten here.
         if (options.kv_capacity.mode != KvCapacityMode::Automatic) { throw; }
         auto recovery_planner =
-            models::qwen3_5::make_sequence_planner(instance->parameters, device, options);
+            models::text_arch::make_sequence_planner(instance->parameters, device, options);
         const auto& recovery_curve            = recovery_planner.capacity_curve();
         const std::uint32_t floor_pages       = recovery_curve.minimum_main_page_groups;
         const std::size_t floor_reservation   = recovery_curve.reservation_bytes(floor_pages);
@@ -3150,7 +3150,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         auto recovered_plan = std::move(recovery_planner).finalize(recovered.main_page_groups);
         options.context_cache.host_capacity_bytes = recovered_plan.host_capacity_bytes();
         instance->kv_capacity_resolution          = recovered;
-        instance->program = models::qwen3_5::create_program(instance->parameters,
+        instance->program = models::text_arch::create_program(instance->parameters,
                                                             std::move(recovered_plan), device,
                                                             options.startup_observer);
     }
@@ -3191,7 +3191,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         const std::uint64_t logical_slots =
             lanes + options.context_cache.device_state_slots.value_or(lanes);
         const std::uint64_t slots =
-            models::qwen3_5::detail::device_state_image_slots(
+            models::text_arch::detail::device_state_image_slots(
                 static_cast<std::uint32_t>(logical_slots));
         constexpr std::uint64_t kMib = 1024ULL * 1024ULL;
         std::fprintf(stderr,

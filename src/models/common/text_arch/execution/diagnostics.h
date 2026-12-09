@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <cstdlib>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 // A decode layer asks the same diagnostic switches ("is the NaN probe on?") twenty-odd times, and
 // `std::getenv` is a linear walk of the environment block: on the sm_89 port that walk was
@@ -50,4 +50,4 @@ void nan_probe_tensor(const char* tag, const Tensor& value, std::size_t layer, c
 void qsa_dump_tensor(const char* variable, const char* name, const Tensor& value, int layer,
                      std::int32_t columns, cudaStream_t stream);
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

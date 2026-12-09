@@ -17,7 +17,7 @@
 #include <utility>
 #include <variant>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 
 PendingBatch ProgramImpl::wrap_pending(std::span<const std::uint32_t> lanes,
                                        const runtime::BatchedGeneratedRound& round) {
@@ -576,4 +576,4 @@ void ProgramImpl::fail_all_cleanup() noexcept {
     // Published checkpoints belong to Runtime or ResumeState. After readers settle, their
     // owners release them; clearing this directory here would invalidate those live owners.
 }
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

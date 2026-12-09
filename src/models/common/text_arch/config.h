@@ -15,7 +15,7 @@ namespace ninfer::artifact {
 struct Directory;
 }
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 
 enum class MixerKind { FullAttention, LinearAttention, IndexedAttention };
 enum class DraftAttentionKind { FullAttention, SlidingAttention };
@@ -266,4 +266,4 @@ struct Config {
 // text mathematics and name their binding and activation vocabulary with one spelling.
 [[nodiscard]] Identity identity(Architecture architecture) noexcept;
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

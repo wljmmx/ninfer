@@ -12,7 +12,7 @@
 #include <string>
 #include <utility>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 namespace {
 namespace fi                                = frontend;
 using DecodedOutput                         = std::vector<OutputDelta>;
@@ -877,4 +877,4 @@ std::optional<std::string> OutputSession::matched_stop_string() const {
     return impl_->policy.strings[index].text;
 }
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

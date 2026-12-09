@@ -8,7 +8,7 @@
 #include <vector>
 
 namespace tool_decoder_test {
-using Decoder = ninfer::models::qwen3_5::frontend::ToolCallOutputDecoder;
+using Decoder = ninfer::models::text_arch::frontend::ToolCallOutputDecoder;
 
 inline std::string text(const std::vector<ninfer::OutputEvent>& events) {
     std::string result;
@@ -22,7 +22,7 @@ inline std::string feed(Decoder& decoder, std::string_view input) {
     return text(decoder.feed(input));
 }
 
-inline ninfer::models::qwen3_5::frontend::ParsedToolCallOutput
+inline ninfer::models::text_arch::frontend::ParsedToolCallOutput
 finish(Decoder& decoder, ninfer::FinishReason reason = ninfer::FinishReason::StopToken) {
     auto content = text(decoder.finish(reason));
     if (const auto error = decoder.error()) { std::rethrow_exception(error->exception()); }

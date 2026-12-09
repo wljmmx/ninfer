@@ -1,12 +1,12 @@
 #pragma once
 #include "models/common/text_arch/program/program.h"
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 struct MtpCausalAttentionEnvelopes;
 struct DFlashEnvelopes;
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 
 [[nodiscard]] std::vector<GraphExecutionProfile> ordinary_graph_profiles(std::uint32_t capacity);
 [[nodiscard]] std::vector<GraphExecutionProfile> mtp_graph_profiles(std::uint32_t capacity,
@@ -20,4 +20,4 @@ mtp_causal_attention_envelopes(std::uint32_t max_frontier, std::uint32_t k, std:
 [[nodiscard]] execution::DFlashEnvelopes dflash_envelopes(std::uint32_t max_frontier,
                                                           std::uint32_t k);
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

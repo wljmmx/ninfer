@@ -14,7 +14,7 @@ namespace ninfer::models::qwen3_8_flash {
 // The constraints that make a config this model's block live here too: a text config that declares
 // Qwen4Exp's architecture but not its four-stream residual is refused at parse time rather than by
 // a shape mismatch inside execution.
-[[nodiscard]] qwen3_5::TextConfig parse_text_config(Architecture architecture,
+[[nodiscard]] text_arch::TextConfig parse_text_config(Architecture architecture,
                                                     const artifact::Json& value, bool mtp);
 
 } // namespace ninfer::models::qwen3_8_flash

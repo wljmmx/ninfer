@@ -3,7 +3,7 @@
 #include "core/device.h"
 #include "models/common/text_arch/execution/parameters.h"
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 [[nodiscard]] std::size_t ffn_workspace_bytes(const FfnParameters& parameters, std::int32_t first,
                                               std::int32_t last, bool mtp = false);
@@ -37,4 +37,4 @@ void router_probe_save(const Tensor& residual);
 // first time. Safe when no graph was captured at all (it is then a no-op).
 void discard_layer_graph_captures() noexcept;
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

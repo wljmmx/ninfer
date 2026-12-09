@@ -27,7 +27,7 @@
 #include <utility>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 
 static_assert(std::is_nothrow_move_assignable_v<SpeculativeStats>);
 
@@ -133,7 +133,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
       work(DeviceSpan{workspace_storage.base(), plan.workspace.general_capacity}),
       round_host(plan.causal_scoring
                      ? std::nullopt
-                     : std::make_optional<PinnedHostBuffer>(sizeof(qwen3_5::PrefillRoundHost))),
+                     : std::make_optional<PinnedHostBuffer>(sizeof(text_arch::PrefillRoundHost))),
       score_logprobs_host(plan.causal_scoring ? std::make_optional<PinnedHostBuffer>(
                                                     kCausalScoreTile * sizeof(float))
                                               : std::nullopt),
@@ -151,17 +151,17 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
       ordinary_host(!plan.causal_scoring && (plan.speculative_backend == SpeculativeBackend::None ||
                                              plan.persistent.round.spec.ordinary_fallback)
                         ? std::make_optional<PinnedHostBuffer>(
-                              sizeof(qwen3_5::OrdinaryDecodeIngress) +
-                              sizeof(qwen3_5::OrdinaryDecodeEgress))
+                              sizeof(text_arch::OrdinaryDecodeIngress) +
+                              sizeof(text_arch::OrdinaryDecodeEgress))
                         : std::nullopt),
       mtp_host(plan.speculative_backend == SpeculativeBackend::Mtp
-                   ? std::make_optional<PinnedHostBuffer>(sizeof(qwen3_5::MtpDecodeIngress) +
-                                                          sizeof(qwen3_5::MtpDecodeEgress))
+                   ? std::make_optional<PinnedHostBuffer>(sizeof(text_arch::MtpDecodeIngress) +
+                                                          sizeof(text_arch::MtpDecodeEgress))
                    : std::nullopt),
       dflash_host(is_masked_draft_backend(plan.speculative_backend)
-                      ? std::make_optional<PinnedHostBuffer>(sizeof(qwen3_5::DFlashDecodeIngress) +
-                                                             sizeof(qwen3_5::DFlashDecodeEgress) +
-                                                             sizeof(qwen3_5::DFlashPrefillIngress))
+                      ? std::make_optional<PinnedHostBuffer>(sizeof(text_arch::DFlashDecodeIngress) +
+                                                             sizeof(text_arch::DFlashDecodeEgress) +
+                                                             sizeof(text_arch::DFlashPrefillIngress))
                       : std::nullopt),
       context_source_ready_(device_in), context_completion_(device_in),
       context_transfer_timers_{CudaEventTimer(device_in, device_in.transfer_stream),
@@ -190,7 +190,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         (void)tier_selftest();
     }
     const DeviceSpan backing = persistent.alloc_bytes(plan.persistent.bytes, 256);
-    decoder      = std::make_unique<qwen3_5::DecoderState>(backing, plan.persistent.decoder);
+    decoder      = std::make_unique<text_arch::DecoderState>(backing, plan.persistent.decoder);
     state_images = std::make_unique<StateImageDevicePool>(backing, plan.persistent.state_images);
     configure_kv_l2_residency(device_in, *decoder);
     // Qwen4Exp's n-gram stage: one owner for the Program's lifetime, so a sequence's nine-column
@@ -425,7 +425,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             backend->execution_tables().logical_page_capacity());
     }
 
-    io = qwen3_5::RoundState(backing, plan.persistent.round);
+    io = text_arch::RoundState(backing, plan.persistent.round);
     if (io.mtp.has_value() != (speculative_backend == SpeculativeBackend::Mtp)) {
         throw std::logic_error("round-state MTP extension does not match the sequence plan");
     }
@@ -471,33 +471,33 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         sequences[lane].lane = lane;
     }
     host_tokens = round_host
-                      ? &static_cast<qwen3_5::PrefillRoundHost*>(round_host->data())->sampled_token
+                      ? &static_cast<text_arch::PrefillRoundHost*>(round_host->data())->sampled_token
                       : nullptr;
     if (ordinary_host) {
-        ordinary_host_ingress = static_cast<qwen3_5::OrdinaryDecodeIngress*>(ordinary_host->data());
-        ordinary_host_egress  = reinterpret_cast<qwen3_5::OrdinaryDecodeEgress*>(
+        ordinary_host_ingress = static_cast<text_arch::OrdinaryDecodeIngress*>(ordinary_host->data());
+        ordinary_host_egress  = reinterpret_cast<text_arch::OrdinaryDecodeEgress*>(
             static_cast<unsigned char*>(ordinary_host->data()) +
-            sizeof(qwen3_5::OrdinaryDecodeIngress));
+            sizeof(text_arch::OrdinaryDecodeIngress));
         *ordinary_host_ingress = {};
         *ordinary_host_egress  = {};
     }
     if (mtp_host) {
-        mtp_host_ingress = static_cast<qwen3_5::MtpDecodeIngress*>(mtp_host->data());
-        mtp_host_egress  = reinterpret_cast<qwen3_5::MtpDecodeEgress*>(
-            static_cast<unsigned char*>(mtp_host->data()) + sizeof(qwen3_5::MtpDecodeIngress));
+        mtp_host_ingress = static_cast<text_arch::MtpDecodeIngress*>(mtp_host->data());
+        mtp_host_egress  = reinterpret_cast<text_arch::MtpDecodeEgress*>(
+            static_cast<unsigned char*>(mtp_host->data()) + sizeof(text_arch::MtpDecodeIngress));
         *mtp_host_ingress = {};
         *mtp_host_egress  = {};
     }
     if (dflash_host) {
-        dflash_host_ingress = static_cast<qwen3_5::DFlashDecodeIngress*>(dflash_host->data());
-        dflash_host_egress  = reinterpret_cast<qwen3_5::DFlashDecodeEgress*>(
+        dflash_host_ingress = static_cast<text_arch::DFlashDecodeIngress*>(dflash_host->data());
+        dflash_host_egress  = reinterpret_cast<text_arch::DFlashDecodeEgress*>(
             static_cast<unsigned char*>(dflash_host->data()) +
-            sizeof(qwen3_5::DFlashDecodeIngress));
+            sizeof(text_arch::DFlashDecodeIngress));
         *dflash_host_ingress        = {};
         *dflash_host_egress         = {};
-        dflash_prefill_host_ingress = reinterpret_cast<qwen3_5::DFlashPrefillIngress*>(
+        dflash_prefill_host_ingress = reinterpret_cast<text_arch::DFlashPrefillIngress*>(
             static_cast<unsigned char*>(dflash_host->data()) +
-            sizeof(qwen3_5::DFlashDecodeIngress) + sizeof(qwen3_5::DFlashDecodeEgress));
+            sizeof(text_arch::DFlashDecodeIngress) + sizeof(text_arch::DFlashDecodeEgress));
         *dflash_prefill_host_ingress = {};
     }
     CUDA_CHECK(cudaMemsetAsync(io.rope_delta.data, 0, io.rope_delta.bytes(), device.stream));
@@ -515,7 +515,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     // once, at startup, before the first request and before the capture dry run. The reference
     // engine installs its expert tiers at load (`load_experts_tiered`), so neither prefill nor the
     // first decode window pays the materialisation.
-    if (ninfer::models::qwen3_5::execution::pivot_experts_for_decode(device.stream)) {
+    if (ninfer::models::text_arch::execution::pivot_experts_for_decode(device.stream)) {
         device.synchronize();
     }
     if (use_cuda_graph) {
@@ -735,7 +735,7 @@ std::size_t ProgramImpl::run_causal_score(PreparedPromptData&& prompt, std::uint
                 (backend_address && backend_kv_addresses && backend_kv_cache() != nullptr)
                     ? backend_kv_cache()->execution_view(
                           backend_kv_addresses->execution_row(*backend_address))
-                    : qwen3_5::PagedKVCacheView{},
+                    : text_arch::PagedKVCacheView{},
                 decoder->text_kv,
                 (backend_address && backend_kv_addresses) ? backend_kv_cache() : nullptr,
                 nullptr,
@@ -1159,4 +1159,4 @@ std::optional<TierSource> ProgramImpl::tier_open(const RequestBasePlan& base, st
     return std::nullopt;
 }
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

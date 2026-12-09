@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 
 namespace {
 
@@ -146,7 +146,7 @@ void ProgramImpl::prepare_graphs() {
     std::vector<KVAddressSpaceHandle> text_capture_allocations;
     std::vector<KVAddressSpaceHandle> mtp_capture_allocations;
     std::vector<KVAddressSpaceHandle> dflash_capture_allocations;
-    const auto reserve_capture_rows = [&](qwen3_5::PagedKVCache& cache,
+    const auto reserve_capture_rows = [&](text_arch::PagedKVCache& cache,
                                           KVAddressSpaceStore& addresses,
                                           std::vector<KVAddressSpaceHandle>& allocations,
                                           const char* label) {
@@ -202,7 +202,7 @@ void ProgramImpl::prepare_graphs() {
         }
     };
     const auto zero_capture_pages =
-        [&](qwen3_5::PagedKVCache& cache, const KVAddressSpaceStore& addresses,
+        [&](text_arch::PagedKVCache& cache, const KVAddressSpaceStore& addresses,
             const std::vector<KVAddressSpaceHandle>& allocations, std::uint32_t batch_size) {
             std::vector<DeviceKVPageHandle> pages;
             pages.reserve(batch_size);
@@ -617,4 +617,4 @@ void ProgramImpl::prepare_graphs() {
 }
 
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

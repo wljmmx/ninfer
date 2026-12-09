@@ -13,7 +13,7 @@
 #include <set>
 #include <string>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 namespace {
 
 using artifact::ArtifactError;
@@ -412,7 +412,7 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             artifact::require_id(text_json.at("model_type"), "model_type"));
         out.text = qwen4_family(text_architecture)
                        ? parse_qwen4_text_config(text_architecture, text_json, out.mtp)
-                       : qwen3_5::parse_text_config(text_architecture, text_json, out.mtp);
+                       : text_arch::parse_text_config(text_architecture, text_json, out.mtp);
         // One GGUF architecture string covers every released qwen4exp model: the geometry the
         // artifact itself declares decides which family row owns it.
         if (qwen4_family(out.text.architecture)) {
@@ -458,4 +458,4 @@ Identity identity(Architecture architecture) noexcept {
                     .output_gate     = "silu"};
 }
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

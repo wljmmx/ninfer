@@ -5,7 +5,7 @@
 #include <stdexcept>
 #include <type_traits>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 namespace {
 
 constexpr std::size_t kArenaAlign = 256;
@@ -434,4 +434,4 @@ RoundState::RoundState(DeviceSpan backing, const RoundStateLayout& layout) {
     }
 }
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

@@ -4,7 +4,7 @@
 #include "models/common/text_arch/config.h"
 #include "models/registry.h"
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 
 // A Qwen3.5 / Qwen3.5MoE text component's keys, read into the shared text record. The keys this
 // parser accepts are the ones these two architectures declare: the shared block geometry plus
@@ -14,4 +14,4 @@ namespace ninfer::models::qwen3_5 {
 [[nodiscard]] TextConfig parse_text_config(Architecture architecture, const artifact::Json& value,
                                            bool mtp);
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

@@ -14,7 +14,7 @@
 #include <algorithm>
 #include <stdexcept>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 std::size_t gdn_projection_workspace_bytes(const GdnParameters& parameters, std::int32_t first,
                                            std::int32_t last) {
@@ -234,4 +234,4 @@ void gdn_projection_record(const Tensor& hidden, const GdnParameters& parameters
     }
 }
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

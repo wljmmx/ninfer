@@ -15,7 +15,7 @@
 #include <variant>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 using LinearParameters = ops::SingleProjectionWeight;
 
@@ -347,5 +347,5 @@ public:
     std::optional<ProposalParameters> proposal;
 };
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution
 

@@ -7,7 +7,7 @@
 #include <exception>
 #include <optional>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 
 struct PleReadStats {
     std::uint64_t rows         = 0; // Output row demands, including duplicates.
@@ -129,4 +129,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

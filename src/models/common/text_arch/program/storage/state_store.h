@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 
 class StateImageStore;
 
@@ -94,7 +94,7 @@ private:
 // Host replicas; published raw Tensor views are reconstructed only from an active Device binding.
 class StateImageStore {
 public:
-    StateImageStore(qwen3_5::StateImageDevicePool& device, qwen3_5::HostStatePool* host,
+    StateImageStore(text_arch::StateImageDevicePool& device, text_arch::HostStatePool* host,
                     std::uint32_t logical_capacity)
         : device_(&device), host_(host), objects_(logical_capacity),
           free_objects_(logical_capacity),
@@ -273,7 +273,7 @@ public:
     // class can reach the bytes. Everything needed to export a state image already existed --
     // HostStatePool::view() has been there all along -- but nothing could hand out the slot, which
     // is why the image looked unexportable.
-    [[nodiscard]] qwen3_5::HostStateSlotHandle host_slot(StateImageHandle handle) const {
+    [[nodiscard]] text_arch::HostStateSlotHandle host_slot(StateImageHandle handle) const {
         const Object& object = require(handle);
         if (!object.host_slot.has_value()) {
             throw std::logic_error("StateImage has no published Host replica");
@@ -287,7 +287,7 @@ public:
     // Only a ReservationDestination with no replicas may adopt: adopting into a live object would
     // orphan whatever it already held.
     [[nodiscard]] bool adopt_host_replica(StateImageHandle handle,
-                                          qwen3_5::HostStateSlotHandle slot) noexcept {
+                                          text_arch::HostStateSlotHandle slot) noexcept {
         if (!valid(handle) || host_ == nullptr || slot.owner != host_) { return false; }
         Object& object = objects_[handle.index_];
         if (object.role != StateImageRole::ReservedDestination || object.device_slot ||
@@ -470,7 +470,7 @@ public:
             object.source_pins == std::numeric_limits<std::uint32_t>::max()) {
             return std::nullopt;
         }
-        std::optional<qwen3_5::HostStateSlotHandle> target = host_->allocate();
+        std::optional<text_arch::HostStateSlotHandle> target = host_->allocate();
         if (!target) { return std::nullopt; }
         const std::uint64_t transfer = next_transfer();
         object.pending_host_slot     = *target;
@@ -697,9 +697,9 @@ private:
         std::uint32_t generation    = 1;
         std::uint64_t content_epoch = 0;
         std::optional<std::int32_t> device_slot;
-        std::optional<qwen3_5::HostStateSlotHandle> host_slot;
+        std::optional<text_arch::HostStateSlotHandle> host_slot;
         std::optional<std::int32_t> pending_device_slot;
-        std::optional<qwen3_5::HostStateSlotHandle> pending_host_slot;
+        std::optional<text_arch::HostStateSlotHandle> pending_host_slot;
         std::uint64_t transfer_id           = 0;
         std::uint32_t checkpoint_references = 0;
         std::uint32_t source_pins           = 0;
@@ -782,8 +782,8 @@ private:
         transfer.id_    = 0;
     }
 
-    qwen3_5::StateImageDevicePool* device_ = nullptr;
-    qwen3_5::HostStatePool* host_          = nullptr;
+    text_arch::StateImageDevicePool* device_ = nullptr;
+    text_arch::HostStatePool* host_          = nullptr;
     std::vector<Object> objects_;
     std::vector<std::uint32_t> free_objects_;
     std::vector<std::int32_t> free_device_slots_;
@@ -803,4 +803,4 @@ struct ActiveStateBinding {
     bool fork_pending = false;
 };
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

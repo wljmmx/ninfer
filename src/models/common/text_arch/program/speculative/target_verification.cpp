@@ -6,7 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 namespace {
 // Step markers for the accept phase, which is where a speculative round was measured to stop with the
@@ -82,4 +82,4 @@ void target_accept(ExecutionCore& execution, Tensor& continuation_hidden_store,
 }
 
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

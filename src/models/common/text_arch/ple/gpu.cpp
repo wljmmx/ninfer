@@ -8,7 +8,7 @@
 
 #include <stdexcept>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 
 struct PleGpuPreparation::Impl {
     struct Slot {
@@ -184,4 +184,4 @@ PlePreparationMemory PleGpuPreparation::memory() const noexcept {
     return {p.service->memory_bytes() + p.slots.size() * sizeof(Impl::Slot), bytes, bytes};
 }
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

@@ -33,7 +33,7 @@ std::vector<std::string_view> optional_keys(std::initializer_list<std::string_vi
 
 } // namespace
 
-qwen3_5::TextConfig read(const Json& value, Architecture architecture, bool mtp,
+text_arch::TextConfig read(const Json& value, Architecture architecture, bool mtp,
                          std::initializer_list<std::string_view> family_keys) {
     const std::vector<std::string_view> required{
         "architectures", "model_type", "hidden_size", "vocab_size", "num_hidden_layers",
@@ -41,7 +41,7 @@ qwen3_5::TextConfig read(const Json& value, Architecture architecture, bool mtp,
     const auto optional = optional_keys(family_keys);
     config_json::require_members(value, required, optional, "text config");
 
-    qwen3_5::TextConfig out;
+    text_arch::TextConfig out;
     out.architecture = resolve_architecture(
         config_json::architecture(value), artifact::require_id(value.at("model_type"), "model_type"));
     out.hidden_size             = dimension(value, "hidden_size");
@@ -60,14 +60,14 @@ qwen3_5::TextConfig read(const Json& value, Architecture architecture, bool mtp,
     }
     for (const auto& layer : layers) {
         if (layer == "full_attention") {
-            out.layer_types.push_back(qwen3_5::MixerKind::FullAttention);
+            out.layer_types.push_back(text_arch::MixerKind::FullAttention);
             out.compact_layer_indices.push_back(out.full_attention_layers++);
         } else if (layer == "indexed_attention") {
-            out.layer_types.push_back(qwen3_5::MixerKind::IndexedAttention);
+            out.layer_types.push_back(text_arch::MixerKind::IndexedAttention);
             out.compact_layer_indices.push_back(out.full_attention_layers++);
             ++out.indexed_attention_layers;
         } else if (layer == "linear_attention") {
-            out.layer_types.push_back(qwen3_5::MixerKind::LinearAttention);
+            out.layer_types.push_back(text_arch::MixerKind::LinearAttention);
             out.compact_layer_indices.push_back(out.linear_attention_layers++);
         } else {
             throw ArtifactError("unknown text layer_type");
@@ -83,7 +83,7 @@ qwen3_5::TextConfig read(const Json& value, Architecture architecture, bool mtp,
     if (out.linear_attention_layers || value.contains("linear_num_key_heads") ||
         value.contains("linear_key_head_dim") || value.contains("linear_num_value_heads") ||
         value.contains("linear_value_head_dim") || value.contains("linear_conv_kernel_dim")) {
-        qwen3_5::GdnConfig gdn{
+        text_arch::GdnConfig gdn{
             dimension(value, "linear_num_key_heads"), dimension(value, "linear_key_head_dim"),
             dimension(value, "linear_num_value_heads"), dimension(value, "linear_value_head_dim"),
             dimension(value, "linear_conv_kernel_dim")};
@@ -102,7 +102,7 @@ qwen3_5::TextConfig read(const Json& value, Architecture architecture, bool mtp,
         if (value.contains("intermediate_size")) {
             throw ArtifactError("MoE config carries Dense FFN width");
         }
-        qwen3_5::MoeConfig moe{dimension(value, "num_experts"),
+        text_arch::MoeConfig moe{dimension(value, "num_experts"),
                                dimension(value, "num_experts_per_tok"),
                                dimension(value, "moe_intermediate_size"),
                                dimension(value, "shared_expert_intermediate_size")};
@@ -115,7 +115,7 @@ qwen3_5::TextConfig read(const Json& value, Architecture architecture, bool mtp,
                                 "shared_expert_intermediate_size"}) {
             if (value.contains(key)) { throw ArtifactError("Dense config carries MoE fields"); }
         }
-        out.ffn = qwen3_5::DenseConfig{dimension(value, "intermediate_size")};
+        out.ffn = text_arch::DenseConfig{dimension(value, "intermediate_size")};
     }
     return out;
 }

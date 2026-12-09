@@ -10,7 +10,7 @@
 
 #include <type_traits>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 void hc_mix(const Tensor& normalized, const HcParameters::BlockForm& weights,
             WorkspaceArena& workspace, Tensor& block_input, Tensor& injection,
@@ -51,4 +51,4 @@ std::size_t hc_mix_workspace_capacity_bytes(const HcParameters::FinalForm& weigh
         weights);
 }
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

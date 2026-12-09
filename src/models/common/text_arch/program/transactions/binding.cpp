@@ -7,7 +7,7 @@
 #include <cstdio>
 #include <stdexcept>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 
 void ProgramImpl::initialize_captures(std::uint32_t lane, std::uint32_t from,
                                       std::uint32_t through) {
@@ -765,4 +765,4 @@ void ProgramImpl::complete_binding(ContextTransaction& tx, ContextProgress& out)
     out.sequence            = sequence_handle(tx.lane);
 }
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

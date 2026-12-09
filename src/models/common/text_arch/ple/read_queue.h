@@ -12,7 +12,7 @@
 #include <span>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::ple_detail {
+namespace ninfer::models::text_arch::ple_detail {
 
 enum class ReadAdmission { Accepted, Full };
 
@@ -118,4 +118,4 @@ private:
     std::size_t bytes_ = 0;
 };
 
-} // namespace ninfer::models::qwen3_5::ple_detail
+} // namespace ninfer::models::text_arch::ple_detail

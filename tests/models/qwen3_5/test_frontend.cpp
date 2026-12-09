@@ -33,8 +33,8 @@
 
 namespace {
 
-using Frontend        = ninfer::models::qwen3_5::Frontend;
-using FrontendFactory = ninfer::models::qwen3_5::FrontendTestAccess;
+using Frontend        = ninfer::models::text_arch::Frontend;
+using FrontendFactory = ninfer::models::text_arch::FrontendTestAccess;
 
 struct FrontendResources {
     std::string tokenizer_json, tokenizer_config_json, chat_template_jinja, generation_config_json;
@@ -42,27 +42,27 @@ struct FrontendResources {
 };
 
 Frontend make_frontend(const FrontendResources& source,
-                       ninfer::models::qwen3_5::FrontendOptions options) {
-    ninfer::models::qwen3_5::FrontendResources parsed{
+                       ninfer::models::text_arch::FrontendOptions options) {
+    ninfer::models::text_arch::FrontendResources parsed{
         source.tokenizer_json,           source.tokenizer_config_json,
         source.chat_template_jinja,      source.generation_config_json,
         source.preprocessor_config_json, source.video_preprocessor_config_json};
-    parsed.tokenizer = std::make_shared<const ninfer::models::qwen3_5::frontend::Tokenizer>(
-        ninfer::models::qwen3_5::frontend::TokenizerResources{
+    parsed.tokenizer = std::make_shared<const ninfer::models::text_arch::frontend::Tokenizer>(
+        ninfer::models::text_arch::frontend::TokenizerResources{
             source.tokenizer_json, source.tokenizer_config_json, source.generation_config_json});
     parsed.public_token_count = static_cast<std::uint32_t>(parsed.tokenizer->vocab_size());
-    return ninfer::models::qwen3_5::make_frontend(parsed, options);
+    return ninfer::models::text_arch::make_frontend(parsed, options);
 }
 
 Frontend make_frontend(const FrontendResources& source, bool vision = true) {
-    ninfer::models::qwen3_5::FrontendOptions options;
+    ninfer::models::text_arch::FrontendOptions options;
     options.vision_enabled = vision;
     options.max_context    = std::numeric_limits<std::uint32_t>::max();
     return make_frontend(source, options);
 }
 
-using PublishedOutput = ninfer::models::qwen3_5::PublishedOutput;
-namespace fi          = ninfer::models::qwen3_5::frontend;
+using PublishedOutput = ninfer::models::text_arch::PublishedOutput;
+namespace fi          = ninfer::models::text_arch::frontend;
 
 constexpr std::string_view kThinkingControlGuidance =
     "\n\n Considering the limited time by the user, I have to give the solution based on the "
@@ -767,14 +767,14 @@ int test_context_capacity_guard() {
 
     const Frontend counting         = make_frontend(resources(), false);
     const std::uint32_t exact_count = counting.count_tokens(input);
-    ninfer::models::qwen3_5::FrontendOptions exact_options;
+    ninfer::models::text_arch::FrontendOptions exact_options;
     exact_options.vision_enabled = false;
     exact_options.max_context    = exact_count;
     const Frontend exact         = make_frontend(resources(), exact_options);
     int failures = check(exact.prepare(input).summary().prompt_tokens == exact_count,
                          "Frontend rejected a prompt exactly at max_context");
 
-    ninfer::models::qwen3_5::FrontendOptions short_options = exact_options;
+    ninfer::models::text_arch::FrontendOptions short_options = exact_options;
     short_options.max_context                              = exact_count - 1U;
     const Frontend short_frontend = make_frontend(resources(), short_options);
     failures += check(short_frontend.count_tokens(input) == exact_count,
@@ -790,7 +790,7 @@ int test_context_capacity_guard() {
         check(throws_context_length([&] { (void)exact.prepare_tokens(std::move(exact_tokens)); }),
               "prepare_tokens accepted a token vector at max_context + 1");
 
-    ninfer::models::qwen3_5::FrontendOptions media_options = short_options;
+    ninfer::models::text_arch::FrontendOptions media_options = short_options;
     media_options.vision_enabled                           = true;
     const Frontend media_frontend = make_frontend(resources(), media_options);
     failures += check(throws_context_length([&] {
@@ -891,7 +891,7 @@ int test_selected_template_instruction_prefix() {
     const std::size_t header           = generated.text.rfind(assistant_header);
     failures += check(header != std::string::npos && generated.rewrite_checkpoint &&
                           generated.rewrite_checkpoint->kind ==
-                              ninfer::models::qwen3_5::RewriteCheckpointKind::TurnClosure &&
+                              ninfer::models::text_arch::RewriteCheckpointKind::TurnClosure &&
                           generated.rewrite_checkpoint->offset == header &&
                           generated.text.find("current diagnostics<|im_end|>\n", 0) < header,
                       "late system was not included before the generation rewrite boundary");
@@ -939,7 +939,7 @@ int test_assistant_continuation() {
     failures +=
         check(rendered.rewrite_checkpoint &&
                   rendered.rewrite_checkpoint->kind ==
-                      ninfer::models::qwen3_5::RewriteCheckpointKind::ResponseReplay &&
+                      ninfer::models::text_arch::RewriteCheckpointKind::ResponseReplay &&
                   rendered.rewrite_checkpoint->offset == expected.find("<|im_start|>assistant"),
               "assistant continuation did not retain its replayable opener boundary");
 
@@ -983,7 +983,7 @@ int test_rewrite_checkpoint_trace() {
     int failures =
         check(first_header != std::string::npos && open.rewrite_checkpoint &&
                   open.rewrite_checkpoint->kind ==
-                      ninfer::models::qwen3_5::RewriteCheckpointKind::TurnClosure &&
+                      ninfer::models::text_arch::RewriteCheckpointKind::TurnClosure &&
                   open.rewrite_checkpoint->offset == first_header,
               "tool loop did not retain the stable prefix before its first assistant turn");
     const auto initial = render_chat({tool_loop.front()});
@@ -1002,7 +1002,7 @@ int test_rewrite_checkpoint_trace() {
     const std::size_t preserved_header = preserved.text.rfind(assistant_header);
     failures += check(preserved_header != std::string::npos && preserved.rewrite_checkpoint &&
                           preserved.rewrite_checkpoint->kind ==
-                              ninfer::models::qwen3_5::RewriteCheckpointKind::ResponseReplay &&
+                              ninfer::models::text_arch::RewriteCheckpointKind::ResponseReplay &&
                           preserved.rewrite_checkpoint->offset == preserved_header &&
                           preserved.rewrite_checkpoint->recovery_offset == preserved_header &&
                           preserved.text.ends_with("<think>\n"),
@@ -1013,7 +1013,7 @@ int test_rewrite_checkpoint_trace() {
     const std::size_t nonthinking_header = nonthinking.text.rfind(assistant_header);
     failures += check(nonthinking_header != std::string::npos && nonthinking.rewrite_checkpoint &&
                           nonthinking.rewrite_checkpoint->kind ==
-                              ninfer::models::qwen3_5::RewriteCheckpointKind::ResponseReplay &&
+                              ninfer::models::text_arch::RewriteCheckpointKind::ResponseReplay &&
                           nonthinking.rewrite_checkpoint->offset == nonthinking_header &&
                           nonthinking.text.ends_with("<think>\n\n</think>\n\n"),
                       "non-thinking response replay did not checkpoint before its generation "
@@ -1025,7 +1025,7 @@ int test_rewrite_checkpoint_trace() {
     const std::size_t final_header = next.text.rfind(assistant_header);
     failures += check(final_header != std::string::npos && next.rewrite_checkpoint &&
                           next.rewrite_checkpoint->kind ==
-                              ninfer::models::qwen3_5::RewriteCheckpointKind::TurnClosure &&
+                              ninfer::models::text_arch::RewriteCheckpointKind::TurnClosure &&
                           next.rewrite_checkpoint->offset == final_header,
                       "new user turn did not move the rewrite boundary before its generation "
                       "opener");
@@ -1039,7 +1039,7 @@ int test_rewrite_checkpoint_trace() {
     failures += check(
         source.rewrite_checkpoint &&
             source.rewrite_checkpoint->kind ==
-                ninfer::models::qwen3_5::RewriteCheckpointKind::ResponseReplay &&
+                ninfer::models::text_arch::RewriteCheckpointKind::ResponseReplay &&
             branch.text.starts_with(source.text.substr(0, source.rewrite_checkpoint->offset)) &&
             !branch.text.starts_with(
                 source.text.substr(0, source.rewrite_checkpoint->offset + assistant_header.size())),
@@ -1066,7 +1066,7 @@ int test_rewrite_checkpoint_trace() {
     const std::size_t wrapped_first = wrapped.text.find(assistant_header);
     failures += check(wrapped.rewrite_checkpoint &&
                           wrapped.rewrite_checkpoint->kind ==
-                              ninfer::models::qwen3_5::RewriteCheckpointKind::TurnClosure &&
+                              ninfer::models::text_arch::RewriteCheckpointKind::TurnClosure &&
                           wrapped.rewrite_checkpoint->offset == wrapped_first,
                       "bare tool-response wrapper incorrectly advanced the real user turn");
     return failures;
@@ -1187,7 +1187,7 @@ int test_template_file_execution() {
         std::ofstream stream(file.path);
         stream << source;
     }
-    ninfer::models::qwen3_5::FrontendOptions options;
+    ninfer::models::text_arch::FrontendOptions options;
     options.vision_enabled     = false;
     options.chat_template_path = file.path;
     const auto overridden      = make_frontend(resources("{{ messages[0].content }}"), options);
@@ -1281,7 +1281,7 @@ int test_text_and_image_prepare(const Frontend& frontend) {
         check(text_data.token_ids == expected, "text frontend did not render/tokenize chat");
     failures += check(text_data.identity.rewrite_checkpoint &&
                           text_data.identity.rewrite_checkpoint->kind ==
-                              ninfer::models::qwen3_5::RewriteCheckpointKind::TurnClosure &&
+                              ninfer::models::text_arch::RewriteCheckpointKind::TurnClosure &&
                           text_data.identity.rewrite_checkpoint->frontier == 9 &&
                           text_data.identity.rewrite_checkpoint->recovery_frontier == 7 &&
                           text_data.starts_in_reasoning && !text_data.has_media(),
@@ -1302,7 +1302,7 @@ int test_text_and_image_prepare(const Frontend& frontend) {
     const auto& preserved_data                = FrontendFactory::inspect(preserved_prompt);
     failures += check(preserved_data.identity.rewrite_checkpoint &&
                           preserved_data.identity.rewrite_checkpoint->kind ==
-                              ninfer::models::qwen3_5::RewriteCheckpointKind::ResponseReplay &&
+                              ninfer::models::text_arch::RewriteCheckpointKind::ResponseReplay &&
                           preserved_data.identity.rewrite_checkpoint->frontier == 9 &&
                           preserved_data.identity.rewrite_checkpoint->frontier <
                               preserved_data.token_ids.size(),
@@ -1321,7 +1321,7 @@ int test_text_and_image_prepare(const Frontend& frontend) {
     const auto& nonthinking_data                = FrontendFactory::inspect(nonthinking_prompt);
     failures += check(nonthinking_data.identity.rewrite_checkpoint &&
                           nonthinking_data.identity.rewrite_checkpoint->kind ==
-                              ninfer::models::qwen3_5::RewriteCheckpointKind::ResponseReplay &&
+                              ninfer::models::text_arch::RewriteCheckpointKind::ResponseReplay &&
                           nonthinking_data.identity.rewrite_checkpoint->frontier == 9 &&
                           nonthinking_data.identity.rewrite_checkpoint->frontier <
                               nonthinking_data.token_ids.size() &&
@@ -1377,7 +1377,7 @@ int test_text_and_image_prepare(const Frontend& frontend) {
             prepared_data.prepare.vision_tokens == 4 && prepared_data.identity.reusable &&
             prepared_data.identity.rewrite_checkpoint &&
             prepared_data.identity.rewrite_checkpoint->kind ==
-                ninfer::models::qwen3_5::RewriteCheckpointKind::TurnClosure &&
+                ninfer::models::text_arch::RewriteCheckpointKind::TurnClosure &&
             prepared_data.identity.rewrite_checkpoint->frontier < prepared_data.token_ids.size(),
         "image frontend did not own the expected patch payload and identity");
     if (!prepared_data.vision_items.empty() &&
@@ -1857,7 +1857,7 @@ int test_video_prepare(const Frontend& frontend) {
     if (!prepared_data.vision_items.empty()) {
         const auto& item = prepared_data.vision_items.front();
         failures +=
-            check(item.modality == ninfer::models::qwen3_5::PromptModality::Video &&
+            check(item.modality == ninfer::models::text_arch::PromptModality::Video &&
                       item.grid.temporal == 1 && item.grid.height == 4 && item.grid.width == 4 &&
                       item.patch_count == 16 && item.content_digest == kGradientDigest &&
                       item.timestamps.size() == 1 && item.timestamps.front() == 0.0 &&
@@ -2133,7 +2133,7 @@ int test_reasoning_split(const Frontend& frontend) {
     return failures;
 }
 
-ninfer::models::qwen3_5::PreparedPrompt thinking_prompt(const Frontend& frontend) {
+ninfer::models::text_arch::PreparedPrompt thinking_prompt(const Frontend& frontend) {
     ninfer::ChatMessage message;
     message.role = ninfer::ChatRole::User;
     message.parts.push_back(
@@ -2577,7 +2577,7 @@ int test_media_cache_reuses_immutable_payload() {
 }
 
 int test_media_payload_outlives_frontend_cache() {
-    ninfer::models::qwen3_5::PreparedPrompt survivor;
+    ninfer::models::text_arch::PreparedPrompt survivor;
     {
         const Frontend frontend = make_frontend(resources());
         survivor                = frontend.prepare(image_input());

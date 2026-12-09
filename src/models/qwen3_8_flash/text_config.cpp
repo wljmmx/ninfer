@@ -13,11 +13,11 @@ namespace {
 using artifact::ArtifactError;
 using config_json::dimension;
 using config_json::integer;
-using qwen3_5::GdnGateKind;
-using qwen3_5::HcConfig;
-using qwen3_5::IndexerConfig;
-using qwen3_5::MultimodalTokenIds;
-using qwen3_5::PleConfig;
+using text_arch::GdnGateKind;
+using text_arch::HcConfig;
+using text_arch::IndexerConfig;
+using text_arch::MultimodalTokenIds;
+using text_arch::PleConfig;
 
 // The artifact names the activation its linear attention's output gate applies. This family's
 // mathematics is the sigmoid gate, and its registry identity states that; an artifact that names
@@ -36,13 +36,13 @@ GdnGateKind output_gate(const std::string& declared) {
 
 } // namespace
 
-qwen3_5::TextConfig parse_text_config(Architecture architecture, const artifact::Json& value,
+text_arch::TextConfig parse_text_config(Architecture architecture, const artifact::Json& value,
                                       bool mtp) {
     if (!qwen4_family(architecture)) {
         throw ArtifactError("Qwen4Exp text parser was given " +
                             std::string(architecture_name(architecture)));
     }
-    qwen3_5::TextConfig out = text_core::read(
+    text_arch::TextConfig out = text_core::read(
         value, architecture, mtp,
         {"hc_count",
          "hc_lowrank",

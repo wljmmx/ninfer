@@ -23,7 +23,7 @@
 #include <string>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 namespace {
 
 // A cache and the third tier store the image as one blob (neither has a reason to shard it), while
@@ -647,4 +647,4 @@ void ProgramImpl::verify_import_rollback(CheckpointHandle handle) {
                  clean ? "CLEAN" : "LEAKED", refused ? 0 : 1, why.c_str(), state_before, state_after,
                  pages_before, pages_after, devices_before);
 }
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

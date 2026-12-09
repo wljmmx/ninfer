@@ -8,7 +8,7 @@
 #include <span>
 #include <string>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 struct TextConfig;
 struct TextWeights;
 struct BlockWeights;
@@ -17,7 +17,7 @@ namespace loading {
 class Bindings;
 struct PendingWeight;
 } // namespace loading
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch
 
 namespace ninfer::artifact {
 class Binder;
@@ -42,29 +42,29 @@ enum class Architecture;
 struct TextBindingRules {
     // The block's two norms, when the family folds each into the correction that consumes it.
     // Called where the shared binder would bind `input_norm` and `post_attention_norm`.
-    void (*block_norms)(qwen3_5::loading::Bindings& bindings, const qwen3_5::TextConfig& config,
-                        const std::string& prefix, qwen3_5::BlockWeights& out) = nullptr;
+    void (*block_norms)(text_arch::loading::Bindings& bindings, const text_arch::TextConfig& config,
+                        const std::string& prefix, text_arch::BlockWeights& out) = nullptr;
 
     // The two low-rank corrections around those norms, written back by the residual.
-    void (*block_corrections)(qwen3_5::loading::Bindings& bindings,
-                              const qwen3_5::TextConfig& config, const std::string& prefix,
-                              qwen3_5::BlockWeights& out) = nullptr;
+    void (*block_corrections)(text_arch::loading::Bindings& bindings,
+                              const text_arch::TextConfig& config, const std::string& prefix,
+                              text_arch::BlockWeights& out) = nullptr;
 
     // The final correction the head reads, and the norm it folds.
-    void (*final_correction)(qwen3_5::loading::Bindings& bindings,
-                             const qwen3_5::TextConfig& config, qwen3_5::TextWeights& out) = nullptr;
+    void (*final_correction)(text_arch::loading::Bindings& bindings,
+                             const text_arch::TextConfig& config, text_arch::TextWeights& out) = nullptr;
 
     // The n-gram embedding a block the config names carries.
-    void (*block_ple)(qwen3_5::loading::Bindings& bindings, const qwen3_5::TextConfig& config,
-                      const std::string& prefix, qwen3_5::BlockWeights& out) = nullptr;
+    void (*block_ple)(text_arch::loading::Bindings& bindings, const text_arch::TextConfig& config,
+                      const std::string& prefix, text_arch::BlockWeights& out) = nullptr;
 
     // The draft head's norm, when the family keeps it inside the final correction.
-    void (*mtp_norm)(qwen3_5::loading::Bindings& bindings, const qwen3_5::TextConfig& config,
-                     qwen3_5::MtpWeights& out) = nullptr;
+    void (*mtp_norm)(text_arch::loading::Bindings& bindings, const text_arch::TextConfig& config,
+                     text_arch::MtpWeights& out) = nullptr;
 
     // The draft head's final correction: a low-rank pair with no injection stream.
-    void (*mtp_final_correction)(qwen3_5::loading::Bindings& bindings,
-                                 const qwen3_5::TextConfig& config, qwen3_5::MtpWeights& out) = nullptr;
+    void (*mtp_final_correction)(text_arch::loading::Bindings& bindings,
+                                 const text_arch::TextConfig& config, text_arch::MtpWeights& out) = nullptr;
 };
 
 // The family's table, or null for a family that binds the shared vocabulary as it is.
@@ -74,7 +74,7 @@ struct TextBindingRules {
 // that owns the schema's released geometry - the shared loader must not learn a family's spellings
 // - but the shared loader is the caller, so the registry, the one seam allowed to name a family,
 // brokers these calls exactly as it brokers `text_binding_rules`.
-[[nodiscard]] qwen3_5::TextConfig parse_qwen4_text_config(Architecture architecture,
+[[nodiscard]] text_arch::TextConfig parse_qwen4_text_config(Architecture architecture,
                                                           const artifact::Json& value, bool mtp);
 
 

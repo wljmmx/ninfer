@@ -3,7 +3,7 @@
 #include <limits>
 #include <stdexcept>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 
 void ple_hash(std::span<const std::int32_t> ids, std::array<std::int32_t, 2> tail, std::int32_t eos,
               const PleHashControls& controls, std::span<std::uint32_t> output) {
@@ -37,4 +37,4 @@ void ple_hash(std::span<const std::int32_t> ids, std::array<std::int32_t, 2> tai
     }
 }
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

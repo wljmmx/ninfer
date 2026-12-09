@@ -20,7 +20,7 @@
 #include <memory>
 #include <optional>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 
 using TensorLayout                              = TensorRegion;
 inline constexpr std::uint32_t kCausalScoreTile = 1024;
@@ -58,7 +58,7 @@ inline constexpr std::uint32_t kDefaultDeviceStateImages = 8;
 }
 
 struct DFlashPersistentLayout {
-    std::optional<qwen3_5::PagedKVCacheLayout> full;
+    std::optional<text_arch::PagedKVCacheLayout> full;
     TensorLayout prefill_features;
     TensorLayout prefill_positions;
     TensorLayout pending_features;
@@ -69,11 +69,11 @@ struct DFlashPersistentLayout {
 };
 
 struct PersistentLayout {
-    qwen3_5::DecoderStateLayout decoder;
-    qwen3_5::StateImageDeviceLayout state_images;
+    text_arch::DecoderStateLayout decoder;
+    text_arch::StateImageDeviceLayout state_images;
     std::optional<GdnReplayRecordLayout> replay_records;
     std::optional<DFlashPersistentLayout> dflash;
-    qwen3_5::RoundStateLayout round;
+    text_arch::RoundStateLayout round;
     TensorLayout prefill_hidden;
     std::optional<TensorLayout> score_hidden;
     // A four-stream model's prefill frame is count*hidden wide, so the scoring pass cannot read its
@@ -200,11 +200,11 @@ struct SequencePlannerImpl {
     return capacity > draft->max_position_embeddings;
 }
 
-[[nodiscard]] std::unique_ptr<qwen3_5::detail::SequencePlannerImpl>
+[[nodiscard]] std::unique_ptr<text_arch::detail::SequencePlannerImpl>
 make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContext& device,
                            const EngineOptions& options);
 [[nodiscard]] std::unique_ptr<SequencePlanImpl>
-finalize_sequence_plan_impl(std::unique_ptr<qwen3_5::detail::SequencePlannerImpl> planner,
+finalize_sequence_plan_impl(std::unique_ptr<text_arch::detail::SequencePlannerImpl> planner,
                             std::uint32_t main_page_groups, std::uint32_t resident_page_groups = 0,
                             std::size_t host_kv_payload_bytes = 0);
 
@@ -216,4 +216,4 @@ finalize_sequence_plan_impl(std::unique_ptr<qwen3_5::detail::SequencePlannerImpl
 // bytes the reservation gave back (0 when put back or when nothing changed).
 std::size_t reprice_graph_allowance(SequencePlannerImpl& planner, bool capture_graphs);
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

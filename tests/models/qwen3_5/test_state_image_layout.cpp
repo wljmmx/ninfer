@@ -7,7 +7,7 @@
 
 namespace {
 
-namespace q36 = ninfer::models::qwen3_5;
+namespace q36 = ninfer::models::text_arch;
 
 int failures = 0;
 

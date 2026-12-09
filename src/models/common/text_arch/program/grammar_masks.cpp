@@ -2,7 +2,7 @@
 #include "core/device.h"
 #include "core/transfer.h"
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 
 ops::SamplingMask ProgramImpl::bind_grammar_mask(runtime::TokenMaskProvider* provider,
                                                  std::size_t row) {
@@ -56,4 +56,4 @@ ops::SamplingMask ProgramImpl::bind_verify_mask(runtime::TokenMaskProvider* prov
     return {device_words, static_cast<std::int32_t>(words)};
 }
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

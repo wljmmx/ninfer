@@ -14,7 +14,7 @@
 #include "core/tier_checkpoint_payload.h"
 #include "models/common/text_arch/program/program.h"
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 namespace tier_adapter_detail {
 
 inline core::TierCheckpointPayload to_payload(const CheckpointExport& kv,
@@ -104,4 +104,4 @@ inline void from_payload(const core::TierCheckpointPayload& payload, CheckpointE
            back_state.hidden == state.hidden && back_state.bytes == state.bytes;
 }
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

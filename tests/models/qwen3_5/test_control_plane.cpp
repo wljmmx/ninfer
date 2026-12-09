@@ -13,7 +13,7 @@
 
 namespace {
 
-using namespace ninfer::models::qwen3_5::execution;
+using namespace ninfer::models::text_arch::execution;
 
 int failures = 0;
 

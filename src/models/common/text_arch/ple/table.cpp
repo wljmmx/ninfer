@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 namespace {
 
 std::uint64_t checked_add(std::uint64_t a, std::uint64_t b, const char* label) {
@@ -335,4 +335,4 @@ const artifact::InputFile& PleTableSource::file(std::size_t index) const {
 
 const artifact::FileBacking& PleTableSource::backing() const { return impl_->backing; }
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

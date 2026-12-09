@@ -5,7 +5,7 @@
 
 #include <span>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 // port (sm_89): expert cache source backed by the retained Host replica. Chunks produced by
 // describe_fused_expert_host carry the object index and the payload offset, so a hit copies from
@@ -85,4 +85,4 @@ private:
     const Model& model_;
 };
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

@@ -20,7 +20,7 @@
 #include <string>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 inline void verify_column_probe(const char* label, const Tensor& tensor, std::int32_t elements,
                                 std::int32_t column_stride_bytes, std::int32_t width,
@@ -117,4 +117,4 @@ inline void verify_dump(const char* label, const Tensor& tensor, std::int32_t el
     }
 }
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

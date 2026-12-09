@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 
 class KVAddressSpaceStore;
 
@@ -1674,4 +1674,4 @@ inline KVPrefixForkReservation::~KVPrefixForkReservation() {
 inline KVActivePrefixViewReservation::~KVActivePrefixViewReservation() {
     if (owner_ != nullptr) { owner_->abort_active_prefix_view(*this); }
 }
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

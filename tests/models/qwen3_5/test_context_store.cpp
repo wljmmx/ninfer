@@ -24,8 +24,8 @@
 
 namespace {
 
-namespace q36   = ninfer::models::qwen3_5;
-namespace store = ninfer::models::qwen3_5::detail;
+namespace q36   = ninfer::models::text_arch;
+namespace store = ninfer::models::text_arch::detail;
 
 int failures = 0;
 

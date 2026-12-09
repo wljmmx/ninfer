@@ -3,9 +3,9 @@
 #include <cstdint>
 #include <string_view>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 struct TextConfig;
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch
 
 namespace ninfer::models {
 
@@ -62,7 +62,7 @@ struct Identity {
     std::string_view output_gate;
     // The family's own structural requirements, run after the generic text parse. One explicit
     // entry per family; there is no discovery and no per-checkpoint registration.
-    void (*complete)(qwen3_5::TextConfig&) = nullptr;
+    void (*complete)(text_arch::TextConfig&) = nullptr;
 };
 
 [[nodiscard]] Identity identity(Architecture architecture) noexcept;

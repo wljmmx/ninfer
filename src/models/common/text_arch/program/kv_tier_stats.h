@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 
 // appendix FH (M3 3.2d): the counters behind the `kv tiers` line, in the Strata "expert tiers"
 // style - what each tier holds now, plus, since the start, what has moved between them. They live
@@ -42,4 +42,4 @@ inline KvTierStats& kv_tier_stats() noexcept {
     return stats;
 }
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

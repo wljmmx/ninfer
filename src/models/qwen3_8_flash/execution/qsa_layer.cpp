@@ -29,7 +29,7 @@
 #include <string>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 namespace {
 
 void project(const Tensor& x, const LinearParameters& parameters, Tensor& out,
@@ -93,7 +93,7 @@ ops::QsaTailStateView TextContext::qsa_tail_view(int index, const Tensor& slots)
     if (batch_text_kv_ == nullptr || !batch_text_kv_->has_qsa()) {
         throw std::logic_error("QSA tail state needs an indexed text cache");
     }
-    const qwen3_5::QsaStateSlot layer =
+    const text_arch::QsaStateSlot layer =
         batch_text_kv_->qsa_tail_layer(static_cast<std::uint32_t>(index));
     return {layer.raw_keys, layer.first_rope, slots};
 }
@@ -314,4 +314,4 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
 }
 
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

@@ -65,7 +65,7 @@
 #include <utility>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 namespace {
 
 // Closes the Program's PLE window if a pass unwinds before its normal end. The stage belongs to the
@@ -74,7 +74,7 @@ namespace {
 // verifier, which closes it through commit_verify().
 class PlePassWindow {
 public:
-    PlePassWindow(qwen3_5::detail::PleProgramState* ple, CudaExecutionView view) noexcept
+    PlePassWindow(text_arch::detail::PleProgramState* ple, CudaExecutionView view) noexcept
         : ple_(ple), view_(view) {}
     ~PlePassWindow() {
         if (armed_ && ple_ != nullptr) { ple_->abort_window(view_); }
@@ -94,7 +94,7 @@ public:
     }
 
 private:
-    qwen3_5::detail::PleProgramState* ple_ = nullptr;
+    text_arch::detail::PleProgramState* ple_ = nullptr;
     CudaExecutionView view_;
     bool armed_ = false;
 };
@@ -632,13 +632,13 @@ void DFlashFeatureSink::consume_prefill_chunk(std::int32_t tokens, bool rewrite_
 }
 
 TextContext::TextContext(DeviceContext& ctx, const execution::Parameters& weights,
-                         WorkspaceArena& work, qwen3_5::PagedKVCacheView kv,
-                         LinearAttentionStatePool& state, qwen3_5::RoundState& io,
+                         WorkspaceArena& work, text_arch::PagedKVCacheView kv,
+                         LinearAttentionStatePool& state, text_arch::RoundState& io,
                          Tensor& prefill_hidden, std::uint32_t prefill_chunk,
-                         std::uint32_t text_kv_base, qwen3_5::PagedKVCacheView mtp_kv,
-                         const qwen3_5::PagedKVCache* batch_text_kv,
-                         const qwen3_5::PagedKVCache* batch_mtp_kv,
-                         qwen3_5::detail::PleProgramState* ple)
+                         std::uint32_t text_kv_base, text_arch::PagedKVCacheView mtp_kv,
+                         const text_arch::PagedKVCache* batch_text_kv,
+                         const text_arch::PagedKVCache* batch_mtp_kv,
+                         text_arch::detail::PleProgramState* ple)
     : ctx_(ctx), parameters_(weights), config_(weights.model.config().text), work_(work), kv_(kv),
       mtp_kv_(mtp_kv), state_(state), io_(io), prefill_hidden_(prefill_hidden),
       prefill_chunk_(prefill_chunk), text_kv_base_(text_kv_base), batch_text_kv_(batch_text_kv),
@@ -2092,7 +2092,7 @@ void TextContext::prefill_batch(std::span<const std::int32_t> ids,
             static_cast<char*>(last.data) + static_cast<std::size_t>(row) * last.nb[1],
             static_cast<const char*>(source.data) +
                 static_cast<std::size_t>(
-                    models::qwen3_5::execution::prefill_batch_flat_column(column, row, width)) *
+                    models::text_arch::execution::prefill_batch_flat_column(column, row, width)) *
                 source.nb[1],
             static_cast<std::size_t>(dimension(config_.hidden_size)) * sizeof(std::uint16_t),
             core::TransferDirection::DeviceToDevice, stream);
@@ -2122,7 +2122,7 @@ void TextContext::prefill_batch(std::span<const std::int32_t> ids,
         if (hc_enabled() && mtp_frame_width() != config_.hidden_size) {
             const Tensor residual = hc_.residual.view({dimension(mtp_frame_width()), columns});
             const auto column     = valid_columns[static_cast<std::size_t>(row)] - 1;
-            const auto flat       = models::qwen3_5::execution::prefill_batch_flat_column(
+            const auto flat       = models::text_arch::execution::prefill_batch_flat_column(
                 column, row, width);
             core::copy_bytes(target->data,
                              static_cast<const char*>(residual.data) +
@@ -3619,7 +3619,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                     multimodal != nullptr || text_prefill != nullptr
                         ? prompt_t0
                         : static_cast<std::uint32_t>(t0);
-                const qwen3_5::MtpAlignmentWindow mtp_window = qwen3_5::plan_mtp_alignment_window(
+                const text_arch::MtpAlignmentWindow mtp_window = text_arch::plan_mtp_alignment_window(
                     alignment_tokens, alignment_begin, static_cast<std::uint32_t>(len));
                 const std::span<const int> alignment_ids =
                     multimodal != nullptr     ? multimodal->token_ids
@@ -3646,12 +3646,12 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                         work_.alloc(DType::BF16, {dimension(config_.hidden_size), len});
                     ops::embedding(mtp_ids, *embed_, mtp_input_embeddings, s);
                     if (vision_chunk.control != nullptr) {
-                        const qwen3_5::MtpVisualOverlap overlap = qwen3_5::shifted_visual_overlap(
+                        const text_arch::MtpVisualOverlap overlap = text_arch::shifted_visual_overlap(
                             vision_chunk.control->scatter_indices, alignment_tokens, mtp_window);
                         if (!overlap.empty()) {
                             Tensor shifted_indices = workspace::visual_scatter_indices(
                                 work_, static_cast<std::int32_t>(overlap.size()));
-                            qwen3_5::detail::scatter_shifted_visual_embeddings(
+                            text_arch::detail::scatter_shifted_visual_embeddings(
                                 mtp_input_embeddings, vision_chunk.embeddings, overlap,
                                 shifted_indices, s);
                         }
@@ -3756,7 +3756,7 @@ PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std
                         finalize_at_end);
 }
 
-PrefillChunkResult TextContext::prefill_chunk(const qwen3_5::PreparedPromptData& input,
+PrefillChunkResult TextContext::prefill_chunk(const text_arch::PreparedPromptData& input,
                                               std::uint32_t begin, std::uint32_t nominal_length,
                                               VisionPrefillSession& vision, bool finalize_at_end) {
     if (begin >= input.token_ids.size() || nominal_length == 0 ||
@@ -3770,7 +3770,7 @@ PrefillChunkResult TextContext::prefill_chunk(const qwen3_5::PreparedPromptData&
                         finalize_at_end);
 }
 
-PrefillChunkResult TextContext::prefill_chunk(const qwen3_5::PreparedPromptData& input,
+PrefillChunkResult TextContext::prefill_chunk(const text_arch::PreparedPromptData& input,
                                               std::uint32_t begin, std::uint32_t nominal_length,
                                               VisionPrefillSession& vision, bool finalize_at_end,
                                               DFlashFeatureSink& sink) {
@@ -3784,4 +3784,4 @@ PrefillChunkResult TextContext::prefill_chunk(const qwen3_5::PreparedPromptData&
                         finalize_at_end);
 }
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

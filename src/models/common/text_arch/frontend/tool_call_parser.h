@@ -12,7 +12,7 @@
 #include <string_view>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::frontend {
+namespace ninfer::models::text_arch::frontend {
 
 struct ParsedToolCallOutput {
     bool is_tool_call_response = false;
@@ -49,4 +49,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace ninfer::models::qwen3_5::frontend
+} // namespace ninfer::models::text_arch::frontend

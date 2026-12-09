@@ -34,7 +34,7 @@ bool throws_invalid(const auto& operation) {
 
 int main() {
     using ninfer::models::Architecture;
-    using ninfer::models::qwen3_5::default_sampling;
+    using ninfer::models::text_arch::default_sampling;
     int failures     = 0;
     const auto dense = default_sampling(Architecture::Qwen3_5);
     const auto moe   = default_sampling(Architecture::Qwen3_5Moe);

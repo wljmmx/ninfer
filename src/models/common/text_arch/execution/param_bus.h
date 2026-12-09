@@ -78,7 +78,7 @@
 #include <string>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 enum class ParamTier : std::uint8_t {
     L0 = 0, // frozen: geometry
@@ -633,7 +633,7 @@ inline ParamBus& param_bus() {
     return bus;
 }
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution
 
 // The bottom include completes the P2 CPU-path seam: cpu_path_policy.h needs the complete
 // ParamBus for its row registration and decision functions, and every TU that builds a bus

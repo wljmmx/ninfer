@@ -25,9 +25,9 @@
 //
 // The geometry is the model architecture's, not one checkpoint's: Qwen4Exp is the only family that
 // declares PLE today, and its config's `ple` block fixes all of the constants below.
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 class Parameters;
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution
 
 namespace ninfer::models::ple {
 
@@ -261,7 +261,7 @@ public:
 // The one place that knows which family implements `Stage`: the definition is
 // `models/common/ple_stage.cpp`, and it is the only file the engine's callers need not see.
 [[nodiscard]] std::unique_ptr<Stage>
-make_stage(const qwen3_5::execution::Parameters& parameters, const DeviceContext& context,
+make_stage(const text_arch::execution::Parameters& parameters, const DeviceContext& context,
            std::uint32_t prefill_chunk);
 
 } // namespace ninfer::models::ple

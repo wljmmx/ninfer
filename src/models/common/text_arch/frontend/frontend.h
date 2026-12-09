@@ -13,7 +13,7 @@
 #include <string_view>
 #include <vector>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 
 [[nodiscard]] ModelSamplingDefaults default_sampling(Architecture architecture);
 
@@ -93,4 +93,4 @@ private:
 
 [[nodiscard]] Frontend make_frontend(const FrontendResources& resources, FrontendOptions options);
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

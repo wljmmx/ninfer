@@ -42,7 +42,7 @@
 
 #include "models/common/text_arch/execution/span_clock.h"
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 namespace {
 
 // port (sm_89): Q68b's crossing point. One small device buffer holds the residual stream as it
@@ -1466,7 +1466,7 @@ void split_host_routed_ffn(const HostRoutedFetch& fetch, const RoutedMoeParamete
     const auto top_k  = moe.profile.routed.top_k;
     const auto stream = execution.stream;
     const auto count  = moe.stream->count();
-    using models::qwen3_5::execution::ExpertMatrixRole;
+    using models::text_arch::execution::ExpertMatrixRole;
 
     static const auto cpu_team = [] {
         static CpuTopology topology;
@@ -2118,9 +2118,9 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                     if (std::getenv("NINFER_DEVROUTE_DEBUG") != nullptr) {
                         for (const auto id : fetch.ids) {
                             if (id < 0) { continue; }
-                            for (const auto role : {models::qwen3_5::execution::ExpertMatrixRole::Gate,
-                                                    models::qwen3_5::execution::ExpertMatrixRole::Up,
-                                                    models::qwen3_5::execution::ExpertMatrixRole::Down}) {
+                            for (const auto role : {models::text_arch::execution::ExpertMatrixRole::Gate,
+                                                    models::text_arch::execution::ExpertMatrixRole::Up,
+                                                    models::text_arch::execution::ExpertMatrixRole::Down}) {
                                 const auto mask = moe.stream->split_mask_host(role);
                                 if (static_cast<std::size_t>(id) < mask.size() && mask[id] == 0) {
                                     ++devroute_still;
@@ -2308,12 +2308,12 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             // reads all three matrices from the tier, which is what makes that answer complete.
             const auto mask_begin = std::chrono::steady_clock::now();
             std::vector<std::int32_t> addressable(static_cast<std::size_t>(moe.stream->count()), 1);
-            const auto mask_of = [&](models::qwen3_5::execution::ExpertMatrixRole role) {
+            const auto mask_of = [&](models::text_arch::execution::ExpertMatrixRole role) {
                 return moe.stream->split_mask_host(role);
             };
-            for (const auto role : {models::qwen3_5::execution::ExpertMatrixRole::Gate,
-                                    models::qwen3_5::execution::ExpertMatrixRole::Up,
-                                    models::qwen3_5::execution::ExpertMatrixRole::Down}) {
+            for (const auto role : {models::text_arch::execution::ExpertMatrixRole::Gate,
+                                    models::text_arch::execution::ExpertMatrixRole::Up,
+                                    models::text_arch::execution::ExpertMatrixRole::Down}) {
                 const auto mask = mask_of(role);
                 for (std::size_t expert = 0; expert < addressable.size() && expert < mask.size();
                      ++expert) {
@@ -3848,7 +3848,7 @@ const Tensor* router_probe_input(Device device) {
     return &view;
 }
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution
 
 
 

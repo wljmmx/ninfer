@@ -15,7 +15,7 @@
 #include <unordered_map>
 #include <utility>
 
-namespace ninfer::models::qwen3_5::frontend {
+namespace ninfer::models::text_arch::frontend {
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -193,7 +193,7 @@ struct MediaPreprocessCache::Impl {
         }
     }
 
-    [[nodiscard]] std::shared_ptr<qwen3_5::PreparedMediaPayload>
+    [[nodiscard]] std::shared_ptr<text_arch::PreparedMediaPayload>
     allocate_payload(std::size_t elements, const PreparationControl& control) {
         if (elements == 0) {
             throw std::invalid_argument("prepared media patch allocation must be nonzero");
@@ -220,9 +220,9 @@ struct MediaPreprocessCache::Impl {
             state->account->changed.wait_for(lock, std::chrono::milliseconds(10));
         }
 
-        qwen3_5::PreparedMediaPayload* payload = nullptr;
+        text_arch::PreparedMediaPayload* payload = nullptr;
         try {
-            payload                 = new qwen3_5::PreparedMediaPayload();
+            payload                 = new text_arch::PreparedMediaPayload();
             payload->patches        = std::make_unique<std::uint16_t[]>(elements);
             payload->patch_elements = elements;
         } catch (...) {
@@ -231,8 +231,8 @@ struct MediaPreprocessCache::Impl {
             throw;
         }
         auto account = state->account;
-        return std::shared_ptr<qwen3_5::PreparedMediaPayload>(
-            payload, [account = std::move(account), bytes](qwen3_5::PreparedMediaPayload* value) {
+        return std::shared_ptr<text_arch::PreparedMediaPayload>(
+            payload, [account = std::move(account), bytes](text_arch::PreparedMediaPayload* value) {
                 delete value;
                 account->release(bytes);
             });
@@ -253,7 +253,7 @@ MediaPreprocessCache::MediaPreprocessCache(std::size_t capacity_bytes,
 
 MediaPreprocessCache::~MediaPreprocessCache() = default;
 
-std::shared_ptr<qwen3_5::PreparedMediaPayload>
+std::shared_ptr<text_arch::PreparedMediaPayload>
 MediaPreprocessCache::allocate_payload(std::size_t elements, const PreparationControl& control) {
     return impl_->allocate_payload(elements, control);
 }
@@ -425,4 +425,4 @@ MediaCacheStats MediaPreprocessCache::stats() const {
     return out;
 }
 
-} // namespace ninfer::models::qwen3_5::frontend
+} // namespace ninfer::models::text_arch::frontend

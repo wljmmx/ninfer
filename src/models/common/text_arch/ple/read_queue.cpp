@@ -12,7 +12,7 @@
 #include <malloc.h>
 #endif
 
-namespace ninfer::models::qwen3_5::ple_detail {
+namespace ninfer::models::text_arch::ple_detail {
 
 ReadQueue::ReadQueue(const artifact::FileBacking& backing, std::span<std::byte> slab,
                      std::uint32_t depth, std::size_t read_bytes, bool cached)
@@ -211,4 +211,4 @@ AlignedSlab::~AlignedSlab() {
 #endif
 }
 
-} // namespace ninfer::models::qwen3_5::ple_detail
+} // namespace ninfer::models::text_arch::ple_detail

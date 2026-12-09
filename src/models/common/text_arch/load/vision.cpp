@@ -1,6 +1,6 @@
 #include "models/common/text_arch/load/bindings.h"
 
-namespace ninfer::models::qwen3_5::loading {
+namespace ninfer::models::text_arch::loading {
 
 VisionWeights bind_vision(Bindings& b, const VisionConfig& config, const TextConfig& target) {
     const auto h            = config.hidden_size;
@@ -42,4 +42,4 @@ VisionWeights bind_vision(Bindings& b, const VisionConfig& config, const TextCon
     return out;
 }
 
-} // namespace ninfer::models::qwen3_5::loading
+} // namespace ninfer::models::text_arch::loading

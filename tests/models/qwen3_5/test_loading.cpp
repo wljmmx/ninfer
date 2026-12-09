@@ -11,7 +11,7 @@ namespace {
 
 using namespace ninfer;
 using namespace ninfer::models;
-namespace qwen = ninfer::models::qwen3_5;
+namespace qwen = ninfer::models::text_arch;
 using namespace ninfer::test::artifact_fixture;
 
 Json added_token(int id, const std::string& content) {

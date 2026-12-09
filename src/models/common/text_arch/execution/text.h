@@ -32,16 +32,16 @@ namespace ninfer::models::ple {
 class Stage;
 } // namespace ninfer::models::ple
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 // The Program's PLE state: the table window, the per-lane nine-column history and the hash tails.
 // It outlives every pass, so a TextContext borrows it instead of building one.
 class PleProgramState;
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail
 
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
-using Phase = qwen3_5::TextPhase;
+using Phase = text_arch::TextPhase;
 
 enum class GdnStateAction : std::uint8_t {
     UpdateInPlace,
@@ -85,13 +85,13 @@ class VisionPrefillSession;
 class TextContext {
 public:
     TextContext(DeviceContext& ctx, const execution::Parameters& weights, WorkspaceArena& work,
-                qwen3_5::PagedKVCacheView kv, LinearAttentionStatePool& state,
-                qwen3_5::RoundState& io, Tensor& prefill_hidden, std::uint32_t prefill_chunk,
+                text_arch::PagedKVCacheView kv, LinearAttentionStatePool& state,
+                text_arch::RoundState& io, Tensor& prefill_hidden, std::uint32_t prefill_chunk,
                 std::uint32_t text_kv_base,
-                qwen3_5::PagedKVCacheView mtp_kv           = qwen3_5::PagedKVCacheView(),
-                const qwen3_5::PagedKVCache* batch_text_kv = nullptr,
-                const qwen3_5::PagedKVCache* batch_mtp_kv  = nullptr,
-                qwen3_5::detail::PleProgramState* ple      = nullptr);
+                text_arch::PagedKVCacheView mtp_kv           = text_arch::PagedKVCacheView(),
+                const text_arch::PagedKVCache* batch_text_kv = nullptr,
+                const text_arch::PagedKVCache* batch_mtp_kv  = nullptr,
+                text_arch::detail::PleProgramState* ple      = nullptr);
     ~TextContext();
 
     TextContext(const TextContext&)            = delete;
@@ -157,9 +157,9 @@ public:
                                                    std::uint32_t nominal_length,
                                                    bool finalize_at_end, DFlashFeatureSink& sink);
     [[nodiscard]] PrefillChunkResult
-    prefill_chunk(const qwen3_5::PreparedPromptData& input, std::uint32_t begin,
+    prefill_chunk(const text_arch::PreparedPromptData& input, std::uint32_t begin,
                   std::uint32_t nominal_length, VisionPrefillSession& vision, bool finalize_at_end);
-    [[nodiscard]] PrefillChunkResult prefill_chunk(const qwen3_5::PreparedPromptData& input,
+    [[nodiscard]] PrefillChunkResult prefill_chunk(const text_arch::PreparedPromptData& input,
                                                    std::uint32_t begin,
                                                    std::uint32_t nominal_length,
                                                    VisionPrefillSession& vision,
@@ -363,12 +363,12 @@ private:
     const Parameters& parameters_;
     const TextConfig& config_;
     WorkspaceArena& work_;
-    qwen3_5::PagedKVCacheView kv_;
-    qwen3_5::PagedKVCacheView mtp_kv_;
-    const qwen3_5::PagedKVCache* batch_text_kv_ = nullptr;
-    const qwen3_5::PagedKVCache* batch_mtp_kv_  = nullptr;
+    text_arch::PagedKVCacheView kv_;
+    text_arch::PagedKVCacheView mtp_kv_;
+    const text_arch::PagedKVCache* batch_text_kv_ = nullptr;
+    const text_arch::PagedKVCache* batch_mtp_kv_  = nullptr;
     LinearAttentionStatePool& state_;
-    qwen3_5::RoundState& io_;
+    text_arch::RoundState& io_;
     Tensor& prefill_hidden_;
     // Borrowed from Program; every measured chunk retires before this pair is reused.
     CudaEventTimer* prefill_gpu_timer_ = nullptr;
@@ -418,7 +418,7 @@ private:
     // Program (detail::PleProgramState): its nine-column history and hash tails are sequence state,
     // so this pass borrows it and only the pass's own window bookkeeping lives beside it. A PLE
     // block that runs with no window is refused in run_layers instead of quietly skipping the layer.
-    qwen3_5::detail::PleProgramState* ple_ = nullptr;
+    text_arch::detail::PleProgramState* ple_ = nullptr;
     // The lane this pass's window names. Multi-row passes name one lane per row instead.
     std::int32_t ple_lane_ = 0;
     std::span<const std::int32_t> ple_lanes_{};
@@ -434,9 +434,9 @@ private:
     // The CPU-partial producer (default off): mirrors one layer's pages, Q/positions and the row's
     // block table for the int8 attention gate. Reused layer to layer; its buffers are host memory
     // and are only touched when the gate's knob or the mirror check arms it.
-    qwen3_5::detail::KvHostSplitMirror kv_split_mirror_;
+    text_arch::detail::KvHostSplitMirror kv_split_mirror_;
 };
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution
 
 

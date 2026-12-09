@@ -21,7 +21,7 @@
 #include <cstdint>
 #include <memory>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 
 // Owns everything an import brought in, and owns it alone. Dereference order matters: the address
 // space is released before the page store it borrows, so the fields are declared in reverse of the
@@ -43,4 +43,4 @@ struct TierSource {
     bool materialised_host_copy = false;
 };
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

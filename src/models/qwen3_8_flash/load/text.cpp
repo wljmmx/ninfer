@@ -9,10 +9,10 @@
 namespace ninfer::models::qwen3_8_flash::loading {
 namespace {
 
-using qwen3_5::BlockWeights;
-using qwen3_5::TextConfig;
-using qwen3_5::TextWeights;
-using qwen3_5::loading::Bindings;
+using text_arch::BlockWeights;
+using text_arch::TextConfig;
+using text_arch::TextWeights;
+using text_arch::loading::Bindings;
 
 // The residual is four streams, so its norms cover every stream group: the artifact's `hnorm`
 // reduction spans `count * hidden` entries at once, not one reduction per stream.
@@ -53,7 +53,7 @@ void bind_block_ple(Bindings& b, const TextConfig& config, const std::string& pr
     const auto& ple    = config.ple.value();
     const auto p       = prefix + "ple/";
     const auto streams = std::uint64_t(config.hc ? config.hc->count : 1) * ple.embed_dim;
-    qwen3_5::PleWeights weights;
+    text_arch::PleWeights weights;
     weights.key         = b.parameter(p + "key", {streams, ple.embed_dim}, {p + "embedding"});
     weights.value       = b.parameter(p + "value", {ple.embed_dim, ple.embed_dim}, {p + "embedding"});
     weights.norm_key    = b.direct(p + "norm_key", {streams});
@@ -67,22 +67,22 @@ void bind_block_ple(Bindings& b, const TextConfig& config, const std::string& pr
 
 // The draft head's own fold. Both stem terms are the artifact's, so the norm widths follow the
 // streamed residual the same way the text blocks' do.
-void bind_mtp_norm(Bindings& b, const TextConfig& config, qwen3_5::MtpWeights& out) {
+void bind_mtp_norm(Bindings& b, const TextConfig& config, text_arch::MtpWeights& out) {
     out.final_norm = b.aliased_direct("mtp/final_norm", "mtp/final_hc/norm",
                                       {stream_norm_width(config)});
 }
 
-void bind_mtp_correction(Bindings& b, const TextConfig& config, qwen3_5::MtpWeights& out) {
+void bind_mtp_correction(Bindings& b, const TextConfig& config, text_arch::MtpWeights& out) {
     out.final_hc = bind_hc(b, config, "mtp/final_hc/", false);
 }
 
 } // namespace
 
-qwen3_5::HcWeights bind_hc(Bindings& b, const TextConfig& config, const std::string& prefix,
+text_arch::HcWeights bind_hc(Bindings& b, const TextConfig& config, const std::string& prefix,
                            bool inject) {
     const auto& hc   = config.hc.value();
     const auto width = hc.stream_width(config.hidden_size);
-    qwen3_5::HcWeights out;
+    text_arch::HcWeights out;
     out.down = b.parameter(prefix + "down", {hc.lowrank, width}, {prefix + "normalized_streams"});
     out.up   = b.parameter(prefix + "up", {width, hc.lowrank}, {prefix + "lowrank_activation"});
     if (inject) {

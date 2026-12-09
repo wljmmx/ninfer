@@ -24,7 +24,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 namespace {
 
 std::size_t checked_mul(std::size_t a, std::size_t b, const char* label) {
@@ -284,7 +284,7 @@ Tensor VisionContext::bind_output(DeviceSpan backing, const VisionWorkspacePlan&
 void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpan backing,
                            const VisionWorkspacePlan& plan) const {
     if (item.control == nullptr) { throw std::invalid_argument("Vision item control is null"); }
-    const qwen3_5::VisionItemControl& control = *item.control;
+    const text_arch::VisionItemControl& control = *item.control;
     const auto patches64                      = control.patch_count;
     const auto tokens64                       = control.merged_count;
     nvtx::ScopedRange encode_range(nvtx::Name::VisionEncode, nvtx::Category::Vision,
@@ -422,7 +422,7 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
 
 VisionPrefillSession::VisionPrefillSession(
     DeviceContext& device, const execution::Parameters& parameters, DeviceSpan workspace,
-    const VisionWorkspacePlan& workspace_plan, const qwen3_5::PreparedPromptData& prompt,
+    const VisionWorkspacePlan& workspace_plan, const text_arch::PreparedPromptData& prompt,
     const VisionPrefillPlan& plan, VisionHandoffState& handoff, std::size_t& handoff_peak_bytes)
     : device_(device), workspace_(workspace), workspace_plan_(workspace_plan), prompt_(prompt),
       plan_(plan), handoff_(handoff), handoff_peak_bytes_(handoff_peak_bytes),
@@ -448,8 +448,8 @@ VisionPrefillSession::VisionPrefillSession(
             (previous_item && use.prepared_item_index <= *previous_item)) {
             throw std::invalid_argument("Vision suffix item indices are invalid or unordered");
         }
-        const qwen3_5::VisionItemControl& control = plan_.control->items[use.control_index];
-        const qwen3_5::VisionItem& source         = prompt_.vision_items[use.prepared_item_index];
+        const text_arch::VisionItemControl& control = plan_.control->items[use.control_index];
+        const text_arch::VisionItem& source         = prompt_.vision_items[use.prepared_item_index];
         if (control.scatter_indices.empty() ||
             use.end != static_cast<std::uint32_t>(control.scatter_indices.back()) + 1U ||
             (use.begin != static_cast<std::uint32_t>(control.scatter_indices.front()) &&
@@ -478,7 +478,7 @@ VisionPrefillSession::VisionPrefillSession(
     }
     if (plan_.max_merged_count != 0 &&
         std::none_of(plan_.control->items.begin(), plan_.control->items.end(),
-                     [&](const qwen3_5::VisionItemControl& item) {
+                     [&](const text_arch::VisionItemControl& item) {
                          return item.merged_count == plan_.max_merged_count;
                      })) {
         throw std::invalid_argument("Vision request workspace extent has no matching suffix item");
@@ -510,7 +510,7 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
     if (active == nullptr) {
         return VisionChunk{static_cast<std::int32_t>(end - begin), nullptr, {}};
     }
-    const qwen3_5::VisionItemControl& control = plan_.control->items[active->control_index];
+    const text_arch::VisionItemControl& control = plan_.control->items[active->control_index];
     Tensor output = VisionContext::bind_output(workspace_, workspace_plan_, control.merged_count);
 
     if (!owns_handoff() || !active_item_ || *active_item_ != active->prepared_item_index) {
@@ -550,4 +550,4 @@ double VisionPrefillSession::elapsed_seconds() const {
     return milliseconds / 1000.0;
 }
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

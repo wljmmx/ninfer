@@ -24,11 +24,11 @@
 #include <optional>
 #include <span>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
-using qwen3_5::PreparedPromptData;
+using text_arch::PreparedPromptData;
 using detail::DFlashPersistentState;
-using qwen3_5::PromptModality;
+using text_arch::PromptModality;
 
 struct ExecutionCore {
     DeviceContext& device;
@@ -36,7 +36,7 @@ struct ExecutionCore {
     WorkspaceArena& work;
     LinearAttentionStatePool& linear_attention;
     const GdnReplayRecords* replay_records;
-    qwen3_5::RoundState& io;
+    text_arch::RoundState& io;
     Tensor& prefill_hidden;
     std::uint32_t prefill_chunk;
     ProposalHead proposal_head;
@@ -52,10 +52,10 @@ struct ExecutionCore {
 // Q67/S1: one lane's place in a merged prefill pass (see prefill_row.h).
 struct PrefillContext {
     ExecutionCore execution;
-    qwen3_5::PagedKVCacheView text_kv;
-    qwen3_5::PagedKVCacheView mtp_kv;
-    const qwen3_5::PagedKVCache& text_cache;
-    const qwen3_5::PagedKVCache* mtp_cache;
+    text_arch::PagedKVCacheView text_kv;
+    text_arch::PagedKVCacheView mtp_kv;
+    const text_arch::PagedKVCache& text_cache;
+    const text_arch::PagedKVCache* mtp_cache;
     DFlashPersistentState* dflash;
     std::uint32_t text_kv_base;
     const ops::SamplingConfig* sampling;
@@ -64,7 +64,7 @@ struct PrefillContext {
     std::int32_t state_destination_slot                        = 0;
     std::uint32_t mtp_proposal_extent                          = 0;
     std::int32_t dflash_kv_table_row                           = 0;
-    qwen3_5::DFlashPrefillIngress* dflash_prefill_host_ingress = nullptr;
+    text_arch::DFlashPrefillIngress* dflash_prefill_host_ingress = nullptr;
     std::int32_t rope_delta                                    = 0;
     CudaEventTimer* prefill_gpu_timer                          = nullptr;
     // Q67/S1: empty for the single-request path, which keeps using the scalar members above and
@@ -81,30 +81,30 @@ struct PrefillContext {
 
 struct OrdinaryBatchContext {
     ExecutionCore execution;
-    const qwen3_5::PagedKVCache& text_cache;
-    qwen3_5::OrdinaryDecodeState& frame;
-    const qwen3_5::OrdinaryDecodeIngress& host_ingress;
-    qwen3_5::OrdinaryDecodeEgress& host_egress;
+    const text_arch::PagedKVCache& text_cache;
+    text_arch::OrdinaryDecodeState& frame;
+    const text_arch::OrdinaryDecodeIngress& host_ingress;
+    text_arch::OrdinaryDecodeEgress& host_egress;
     Tensor& continuation_hidden_store;
 };
 
 struct MtpBatchContext {
     ExecutionCore execution;
-    const qwen3_5::PagedKVCache& text_cache;
-    const qwen3_5::PagedKVCache& mtp_cache;
-    qwen3_5::MtpDecodeState& frame;
-    const qwen3_5::MtpDecodeIngress& host_ingress;
-    qwen3_5::MtpDecodeEgress& host_egress;
+    const text_arch::PagedKVCache& text_cache;
+    const text_arch::PagedKVCache& mtp_cache;
+    text_arch::MtpDecodeState& frame;
+    const text_arch::MtpDecodeIngress& host_ingress;
+    text_arch::MtpDecodeEgress& host_egress;
     Tensor& continuation_hidden_store;
 };
 
 struct DFlashBatchContext {
     ExecutionCore execution;
-    const qwen3_5::PagedKVCache& text_cache;
+    const text_arch::PagedKVCache& text_cache;
     DFlashPersistentState& dflash;
-    qwen3_5::DFlashDecodeState& frame;
-    const qwen3_5::DFlashDecodeIngress& host_ingress;
-    qwen3_5::DFlashDecodeEgress& host_egress;
+    text_arch::DFlashDecodeState& frame;
+    const text_arch::DFlashDecodeIngress& host_ingress;
+    text_arch::DFlashDecodeEgress& host_egress;
     Tensor& continuation_hidden_store;
     std::span<TokenId> host_drafts;
     CudaCompletionEvent& drafts_ready;
@@ -258,4 +258,4 @@ void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std
                          ops::CausalAttentionExecutionEnvelope target_envelope,
                          DecodeGraphExecutable* executable, SpeculativePhase phase);
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

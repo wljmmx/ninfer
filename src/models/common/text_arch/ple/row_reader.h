@@ -4,7 +4,7 @@
 
 #include <exception>
 
-namespace ninfer::models::qwen3_5::ple_detail {
+namespace ninfer::models::text_arch::ple_detail {
 
 // Single-threaded row preparation mechanism. Each owner borrows a contiguous BF16 output;
 // destination row i occupies [160*i,160*(i+1)). Each destination is requested at most once.
@@ -47,4 +47,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace ninfer::models::qwen3_5::ple_detail
+} // namespace ninfer::models::text_arch::ple_detail

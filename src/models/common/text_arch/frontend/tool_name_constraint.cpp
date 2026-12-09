@@ -4,7 +4,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace ninfer::models::qwen3_5::frontend {
+namespace ninfer::models::text_arch::frontend {
 namespace {
 
 // Static grammar owns syntax and value encoding. This companion recognizes only the canonical
@@ -209,4 +209,4 @@ make_tool_name_constraint(std::shared_ptr<const text::GrammarVocabulary> vocabul
     return std::make_unique<ToolNameConstraint>(std::move(vocabulary), reasoning_close,
                                                 combined_body);
 }
-} // namespace ninfer::models::qwen3_5::frontend
+} // namespace ninfer::models::text_arch::frontend

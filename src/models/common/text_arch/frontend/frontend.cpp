@@ -34,7 +34,7 @@
 #include <utility>
 #include <vector>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 namespace {
 
 using Json   = nlohmann::json;
@@ -967,4 +967,4 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

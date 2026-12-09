@@ -34,7 +34,7 @@
 #include <string>
 #include <string_view>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 // The rows param_bus.h registers: freeze_after [0..32] (0 = never freeze), freeze_reselect
 // [0..256] (0 = never re-select), freeze_thaw_on_request {0,1}. The control plane refuses a
@@ -86,4 +86,4 @@ struct ModeBundle {
     return true;
 }
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

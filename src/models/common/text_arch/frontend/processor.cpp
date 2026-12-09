@@ -24,7 +24,7 @@
 #include <utility>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::frontend {
+namespace ninfer::models::text_arch::frontend {
 namespace {
 
 [[noreturn]] void throw_decode_error(const media::decode::Error& error) {
@@ -57,7 +57,7 @@ struct Size {
 
 struct Prepared {
     VisionItem item;
-    std::shared_ptr<qwen3_5::PreparedMediaPayload> payload;
+    std::shared_ptr<text_arch::PreparedMediaPayload> payload;
 };
 
 static_assert(kPatchFeatures == static_cast<int>(kPreparedVisionPatchFeatures));
@@ -1096,4 +1096,4 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
     return output;
 }
 
-} // namespace ninfer::models::qwen3_5::frontend
+} // namespace ninfer::models::text_arch::frontend

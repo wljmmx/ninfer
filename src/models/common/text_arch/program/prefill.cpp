@@ -26,7 +26,7 @@
 #include <utility>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 namespace {
 
 DFlashFeatureSink make_dflash_prefill_sink(PrefillContext& state) {
@@ -45,7 +45,7 @@ DFlashFeatureSink make_dflash_prefill_sink(PrefillContext& state) {
             };
             // V10-12: the direction is an argument, not a cudaMemcpyKind to decode.
             core::copy_bytes(frame.ingress.data, state.dflash_prefill_host_ingress,
-                             sizeof(qwen3_5::DFlashPrefillIngress),
+                             sizeof(text_arch::DFlashPrefillIngress),
                              core::TransferDirection::HostToDevice,
                              state.execution.device.stream);
             const auto exact = static_cast<std::uint32_t>(features.ne[1]);
@@ -204,9 +204,9 @@ void sample_from_hidden(PrefillContext& state, const Tensor& hidden, std::int32_
     state.execution.work.reset();
 }
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 
 namespace {
 
@@ -243,7 +243,7 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle handle,
     grammar_dead_positions[0] = 0;
     if (requests[lane].prefill && permit.main_frontier >= requests[lane].prefill->prompt_tokens &&
         masks && masks->constrained(0)) {
-        auto& config       = static_cast<qwen3_5::PrefillRoundHost*>(round_host->data())->sampling;
+        auto& config       = static_cast<text_arch::PrefillRoundHost*>(round_host->data())->sampling;
         config             = requests[lane].sampling_host;
         config.mask        = fill_grammar_mask(masks, 0, {});
         Tensor config_lane = sampling_config.slice(1, static_cast<std::int32_t>(lane), 1);
@@ -431,7 +431,7 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
     for (std::size_t i = 0; i < built; ++i) {
         const std::uint32_t candidate = std::max(widest, rows[i].count);
         const std::int32_t width =
-            models::qwen3_5::execution::prefill_class_for(static_cast<std::int32_t>(candidate));
+            models::text_arch::execution::prefill_class_for(static_cast<std::int32_t>(candidate));
         if (static_cast<std::uint64_t>(width) * (batch + 1) > prefill_chunk) { break; }
         widest            = candidate;
         selected[batch++] = i;
@@ -472,7 +472,7 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
     }
 
     const std::int32_t width =
-        models::qwen3_5::execution::prefill_class_for(static_cast<std::int32_t>(widest));
+        models::text_arch::execution::prefill_class_for(static_cast<std::int32_t>(widest));
     const std::int32_t rows_n = static_cast<std::int32_t>(batch);
     std::vector<std::int32_t> ids(static_cast<std::size_t>(width) * batch, 0);
     std::vector<std::int32_t> positions(ids.size(), 0);
@@ -513,7 +513,7 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
         finishes[b]  = row.base + row.count >= staged.prompt_tokens;
         for (std::uint32_t t = 0; t < row.count; ++t) {
             const std::size_t at = static_cast<std::size_t>(
-                models::qwen3_5::execution::prefill_batch_flat_column(
+                models::text_arch::execution::prefill_batch_flat_column(
                     static_cast<std::int32_t>(t), static_cast<std::int32_t>(b), width));
             ids[at]       = staged.prompt.token_ids[row.base + t];
             positions[at] = static_cast<std::int32_t>(row.base + t);
@@ -668,7 +668,7 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
             // P4.2b: the prompt is complete. Start the permanent decode partition here, so its
             // one-off materialisation lands between the two phases instead of inside the first
             // decode window (a no-op unless the static placement form is planned).
-            ninfer::models::qwen3_5::execution::pivot_experts_for_decode(device.stream);
+            ninfer::models::text_arch::execution::pivot_experts_for_decode(device.stream);
         }
         return timing.finish();
     }
@@ -814,13 +814,13 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
             Tensor selected;
             Tensor destinations;
             if (speculative_backend == SpeculativeBackend::Mtp && io.mtp_decode) {
-                qwen3_5::MtpDecodeState& frame = *io.mtp_decode;
+                text_arch::MtpDecodeState& frame = *io.mtp_decode;
                 selector_tensor                = frame.current_extents.slice(0, 0, batch);
                 hidden                         = frame.target_hidden.slice(2, 0, batch);
                 selected     = frame.target_continuation_hidden.slice(1, 0, batch);
                 destinations = frame.state_destination_slots.slice(0, 0, batch);
             } else if (is_masked_draft_backend(speculative_backend) && io.dflash_decode) {
-                qwen3_5::DFlashDecodeState& frame = *io.dflash_decode;
+                text_arch::DFlashDecodeState& frame = *io.dflash_decode;
                 selector_tensor                   = frame.proposal_extents.slice(0, 0, batch);
                 hidden                            = frame.target_hidden.slice(2, 0, batch);
                 selected     = frame.target_continuation_hidden.slice(1, 0, batch);
@@ -1178,7 +1178,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         }
 
         copy_round_token();
-        std::array<TokenId, qwen3_5::kMtpDecodeMaximumDrafts> initial_drafts{};
+        std::array<TokenId, text_arch::kMtpDecodeMaximumDrafts> initial_drafts{};
         if (staged.prepare_mtp && staged.initial_mtp_extent != 0) {
             core::copy_bytes(initial_drafts.data(), io.mtp->draft_tokens.data,
                              staged.initial_mtp_extent * sizeof(TokenId),
@@ -1247,4 +1247,4 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
 }
 
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

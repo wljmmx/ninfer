@@ -10,7 +10,7 @@
 #include <cuda_runtime.h>
 #include <stdexcept>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 void mtp_bridge_and_propose(PrefillContext& state, const Tensor& next_token,
                             const Tensor& previous_hidden, std::int32_t position,
                             std::span<const std::int32_t> rope_position, bool build_proposal,
@@ -78,7 +78,7 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
             throw std::logic_error("MTP decode batch state is incomplete");
         }
 
-        qwen3_5::MtpDecodeState& frame = state.frame;
+        text_arch::MtpDecodeState& frame = state.frame;
         const std::int32_t width       = static_cast<std::int32_t>(k) + 1;
         // Two widths: the conditioning frame the draft block reads (hidden*count on a four-stream
         // model, hidden otherwise) and the head's 2560-wide sample.
@@ -96,7 +96,7 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
         const bool round = phase == SpeculativePhase::Round;
         if (phase == SpeculativePhase::Forward || round) {
             core::copy_bytes(frame.ingress.data, &state.host_ingress,
-                             sizeof(qwen3_5::MtpDecodeIngress),
+                             sizeof(text_arch::MtpDecodeIngress),
                              core::TransferDirection::HostToDevice,
                              state.execution.device.stream);
         }
@@ -345,7 +345,7 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
         }
 
         core::copy_bytes(&state.host_egress, frame.egress.data,
-                         sizeof(qwen3_5::MtpDecodeEgress),
+                         sizeof(text_arch::MtpDecodeEgress),
                          core::TransferDirection::DeviceToHost, state.execution.device.stream);
     };
 }
@@ -364,4 +364,4 @@ void mtp_decode_batch(MtpBatchContext& state, std::int32_t batch_size, std::uint
     run_prepared(state, executable, body);
 }
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

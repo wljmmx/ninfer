@@ -19,7 +19,7 @@ namespace ninfer {
 class ExpertCache;
 }
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 class ExpertStream;
 class HostExpertResidency;
 }
@@ -29,18 +29,18 @@ namespace ninfer::runtime {
 [[nodiscard]] EngineOptions normalize_engine_options(EngineOptions options);
 
 struct ModelInstance {
-    using ModelContract = models::qwen3_5::RuntimeTypes;
+    using ModelContract = models::text_arch::RuntimeTypes;
 
-    std::unique_ptr<models::qwen3_5::Model> model;
-    const models::qwen3_5::execution::Parameters parameters;
-    models::qwen3_5::Frontend frontend;
+    std::unique_ptr<models::text_arch::Model> model;
+    const models::text_arch::execution::Parameters parameters;
+    models::text_arch::Frontend frontend;
     KvCapacityResolution kv_capacity_resolution;
     // port (sm_89) / upstream 19367582: measured growth of the final Program backing beyond its
     // explicit reservation. Driver/module storage and delayed loading are signed facts, not part
     // of the plan; reported so the plan's constants can be checked against reality.
     std::int64_t startup_retained_bytes = 0;
     const std::uint32_t capacity;
-    std::unique_ptr<models::qwen3_5::Program> program;
+    std::unique_ptr<models::text_arch::Program> program;
     // port (sm_89): routed experts stream from the artifact into this shared pool.
     std::unique_ptr<artifact::ArtifactExpertReader> expert_source;
     std::unique_ptr<ExpertBlobReader> expert_host_source;
@@ -50,7 +50,7 @@ struct ModelInstance {
     // and takes a strong reference only for the length of one fill. Declared before the cache and
     // the pool so that it is destroyed after both - the cache holds a non-owning ExpertArenaSource*
     // to it, and the reader it reads through is declared above and therefore outlives it.
-    std::shared_ptr<models::qwen3_5::execution::HostExpertResidency> expert_host_residency;
+    std::shared_ptr<models::text_arch::execution::HostExpertResidency> expert_host_residency;
     std::unique_ptr<ExpertCache> expert_cache;
     // Set by attach_expert_cache from the same geometry the pool was sized from (see the accessor).
     std::uint64_t expert_step_bytes_ = 0;
@@ -67,7 +67,7 @@ struct ModelInstance {
     // ALL of them - a policy applied to bank 0 only would leave the other 39 banks on their
     // startup values - and the engine worker is the thread that writes them (the control-plane
     // contract in include/ninfer/engine.h).
-    std::vector<models::qwen3_5::execution::ExpertStream*> expert_streams;
+    std::vector<models::text_arch::execution::ExpertStream*> expert_streams;
     // port (sm_89): the one place that knows what each tier holds (1y.7). Step two only registers
     // and prints; the allocations still use their own estimates.
     core::MemoryLedger ledger;
@@ -75,8 +75,8 @@ struct ModelInstance {
     // the instance because the tiered-KV path re-reads it when the host KV owner activates.
     core::TierPlan tier_plan;
 
-    ModelInstance(std::unique_ptr<models::qwen3_5::Model> model, const EngineOptions& options,
-                  models::qwen3_5::execution::PleTableBinding ple = {});
+    ModelInstance(std::unique_ptr<models::text_arch::Model> model, const EngineOptions& options,
+                  models::text_arch::execution::PleTableBinding ple = {});
     ~ModelInstance();
     ModelInstance(const ModelInstance&)            = delete;
     ModelInstance& operator=(const ModelInstance&) = delete;

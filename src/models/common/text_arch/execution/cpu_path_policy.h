@@ -50,7 +50,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 // ---- the rows this header owns (names shared by the registration and every reader) ---------
 inline constexpr char kCpuKvPartialH24Kv4Row[] = "cpu_kv_partial_h24kv4_ns_per_tok";
@@ -1168,4 +1168,4 @@ inline CpuPathLedger& cpu_path_ledger() {
     return ledger;
 }
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

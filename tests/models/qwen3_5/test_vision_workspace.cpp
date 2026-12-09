@@ -18,7 +18,7 @@
 
 namespace {
 
-namespace qwen = ninfer::models::qwen3_5;
+namespace qwen = ninfer::models::text_arch;
 
 void require(bool condition, const char* message) {
     if (!condition) { throw std::runtime_error(message); }
@@ -127,10 +127,10 @@ void test_handoff_lifetime(ninfer::DeviceContext& device,
 } // namespace
 
 int main() {
-    namespace qwen       = ninfer::models::qwen3_5;
+    namespace qwen       = ninfer::models::text_arch;
     const char* artifact = std::getenv("NINFER_TEST_ARTIFACT");
     if (!artifact || !*artifact) { return 77; }
-    static_assert(ninfer::models::qwen3_5::kMaximumVisionItemTokens == 16384);
+    static_assert(ninfer::models::text_arch::kMaximumVisionItemTokens == 16384);
     // The current Vision route fits below 827 MiB, including arena alignment and empty-scratch
     // backing. The context growth check below protects the single-item lifetime bound.
     constexpr std::size_t kWorkspaceCeiling = 827ULL << 20;

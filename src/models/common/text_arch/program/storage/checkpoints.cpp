@@ -12,7 +12,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 namespace {
 
 bool checkpoint_releasable(const ProgramImpl& program, CheckpointHandle handle) {
@@ -816,4 +816,4 @@ std::size_t ProgramImpl::release_redundant_host(std::span<const CheckpointHandle
     return before - host_context_arena->occupied_bytes();
 }
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

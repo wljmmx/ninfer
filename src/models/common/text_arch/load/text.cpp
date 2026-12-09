@@ -8,7 +8,7 @@
 #include <set>
 #include <string>
 
-namespace ninfer::models::qwen3_5::loading {
+namespace ninfer::models::text_arch::loading {
 namespace {
 
 // The family's binding table, or a refusal: a streamed residual with no rules would bind names the
@@ -277,4 +277,4 @@ ProposalWeights bind_proposal(Bindings& b, const artifact::Proposal& proposal,
     return out;
 }
 
-} // namespace ninfer::models::qwen3_5::loading
+} // namespace ninfer::models::text_arch::loading

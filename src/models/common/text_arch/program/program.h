@@ -18,7 +18,7 @@ namespace ninfer {
 struct DeviceContext;
 }
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 namespace execution {
 class Parameters;
 }
@@ -756,5 +756,5 @@ void install_kv_eviction_window(std::uint32_t sink_pages, std::uint32_t window_p
 
 [[nodiscard]] std::unique_ptr<Program> create_program(const execution::Parameters&, SequencePlan&&,
                                                       DeviceContext&, const StartupObserver&);
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch
 

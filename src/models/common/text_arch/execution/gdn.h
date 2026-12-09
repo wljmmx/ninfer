@@ -3,7 +3,7 @@
 #include "models/common/text_arch/execution/parameters.h"
 #include "core/device.h"
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 [[nodiscard]] std::size_t gdn_projection_workspace_bytes(const GdnParameters& parameters,
                                                          std::int32_t first, std::int32_t last);
@@ -32,4 +32,4 @@ void gdn_projection_record(const Tensor& hidden, const GdnParameters& parameters
                            Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
                            Tensor& z, WorkspaceArena& workspace, cudaStream_t stream);
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

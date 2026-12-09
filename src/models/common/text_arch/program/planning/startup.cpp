@@ -36,7 +36,7 @@
 #include <utility>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 namespace {
 
 using execution::dimension;
@@ -203,7 +203,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                     "MTP Paged KV physical pages exceed int32"));
     LayoutBuilder builder;
     PersistentLayout out;
-    qwen3_5::DecoderStateSpec decoder_spec{
+    text_arch::DecoderStateSpec decoder_spec{
         .full_attention_layers     = config.full_attention_layers,
         .mtp_layers                = 1,
         .capacity                  = plan.capacity,
@@ -221,7 +221,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         const qsa::QsaGeometry geometry =
             qsa::qsa_geometry(config);
         if (geometry.layers != 0) {
-            decoder_spec.qsa = qwen3_5::QsaCacheSpec{
+            decoder_spec.qsa = text_arch::QsaCacheSpec{
                 .indexed_layers        = static_cast<std::uint32_t>(geometry.layers),
                 .index_head_dim        = geometry.index_head_dim,
                 .index_blocks_per_page = qsa::qsa_index_blocks_per_page(geometry),
@@ -230,8 +230,8 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             };
         }
     }
-    out.decoder = qwen3_5::plan_decoder_state(builder, decoder_spec);
-    qwen3_5::StateImageSpec state_image_spec{
+    out.decoder = text_arch::plan_decoder_state(builder, decoder_spec);
+    text_arch::StateImageSpec state_image_spec{
         .linear =
             {
                 .layers        = config.linear_attention_layers,
@@ -249,7 +249,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         const auto* draft =
             parameters.model.config().draft ? &*parameters.model.config().draft : nullptr;
         if (plan.features.masked_draft()) {
-            state_image_spec.dflash_local = qwen3_5::DFlashLocalStateSpec{
+            state_image_spec.dflash_local = text_arch::DFlashLocalStateSpec{
                 .layers   = draft->local_layer_count(),
                 .capacity = draft->sliding_window.value_or(0),
                 .kv_heads = dimension(draft->attention.num_key_value_heads),
@@ -257,7 +257,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             };
         }
     }
-    out.state_images = qwen3_5::plan_state_image_device_pool(builder, state_image_spec);
+    out.state_images = text_arch::plan_state_image_device_pool(builder, state_image_spec);
     if (plan.speculative_backend != SpeculativeBackend::None) {
         out.replay_records = plan_gdn_replay_records(
             builder,
@@ -296,7 +296,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                     full_geometry.planes.insert(full_geometry.planes.end(), planes.begin(),
                                                 planes.end());
                 }
-                dflash.full = qwen3_5::PagedKVCacheLayout{
+                dflash.full = text_arch::PagedKVCacheLayout{
                     .pages = plan_device_kv_page_pool(
                         builder, DeviceKVPagePoolSpec{.page_group_count = physical_pages,
                                                       .geometry = std::move(full_geometry)}),
@@ -328,8 +328,8 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         }
     }
 
-    out.round = qwen3_5::begin_round_state_layout(
-        builder, qwen3_5::RoundStateSpec{.hidden         = frame_width,
+    out.round = text_arch::begin_round_state_layout(
+        builder, text_arch::RoundStateSpec{.hidden         = frame_width,
                                          .sample_hidden  = dimension(config.hidden_size),
                                          .output_rows    = dimension(config.vocab_size),
                                          .batch_capacity = plan.max_concurrency,
@@ -354,7 +354,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                            "causal score head sample");
         }
     }
-    qwen3_5::complete_round_state_layout(builder, out.round);
+    text_arch::complete_round_state_layout(builder, out.round);
     if (!plan.causal_scoring) {
         out.grammar_masks =
             add_tensor(builder, DType::I32,
@@ -459,7 +459,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         // batch it runs at. A merged prefill pass reaches the concurrency bound through the same
         // arena as the single-lane chunk, so the prefill body has to price the rectangle too.
         const std::int32_t qsa_batch =
-            phase == qwen3_5::TextPhase::Prefill ? static_cast<std::int32_t>(plan.max_concurrency)
+            phase == text_arch::TextPhase::Prefill ? static_cast<std::int32_t>(plan.max_concurrency)
                                                  : batch_size;
         const qsa::QsaPlanInputs qsa_inputs =
             qsa_enabled
@@ -553,7 +553,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                     device_execution));
             }
         }
-        if (phase == qwen3_5::TextPhase::Verify) {
+        if (phase == text_arch::TextPhase::Verify) {
             // The verify rectangle argmaxes its columns under the per-(row, position) grammar
             // bitmap. It copies the projection's output once (`target_logits` has to stay the
             // acceptance kernel's own operand, untouched by any mask) and keeps one bitmap block
@@ -694,7 +694,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     // three-KiB shortfall the first live merge run hit.
     matrix(text_prefill, DType::I32, chunk, 3);
     matrix(text_prefill, DType::I32, 1, 4 * static_cast<std::int32_t>(plan.max_concurrency));
-    target_body(text_prefill, 1, chunk, qwen3_5::TextPhase::Prefill, GdnWorkspacePath::Prefill, 1,
+    target_body(text_prefill, 1, chunk, text_arch::TextPhase::Prefill, GdnWorkspacePath::Prefill, 1,
                 1, chunk, text_envelope);
     if (!plan.causal_scoring) {
         scratch(text_prefill,
@@ -712,7 +712,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             if (width > static_cast<std::int32_t>(plan.prefill_chunk)) { continue; }
             WorkspaceLayoutBuilder probe;
             text_common_root(probe, width);
-            target_body(probe, 1, width, qwen3_5::TextPhase::Prefill, GdnWorkspacePath::Prefill, 1,
+            target_body(probe, 1, width, text_arch::TextPhase::Prefill, GdnWorkspacePath::Prefill, 1,
                         1, width, text_envelope);
             std::fprintf(stderr, "[shape] class width=%d bytes=%zu\n", width, finish(probe));
             std::fflush(stderr);
@@ -743,7 +743,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             WorkspaceLayoutBuilder ordinary;
             matrix(ordinary, DType::BF16, dimension(config.hidden_size), batch);
             text_hc_root(ordinary, batch);
-            target_body(ordinary, batch, batch, qwen3_5::TextPhase::Verify,
+            target_body(ordinary, batch, batch, text_arch::TextPhase::Verify,
                         GdnWorkspacePath::Snapshot, batch, 1, 1, text_envelope);
             scratch(ordinary,
                     ops::sampling_workspace_capacity_bytes(
@@ -755,7 +755,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     if (plan.features.mtp()) {
         WorkspaceLayoutBuilder mtp_prefill;
         text_common_root(mtp_prefill, chunk);
-        target_body(mtp_prefill, 1, chunk, qwen3_5::TextPhase::Prefill, GdnWorkspacePath::Prefill,
+        target_body(mtp_prefill, 1, chunk, text_arch::TextPhase::Prefill, GdnWorkspacePath::Prefill,
                     1, 1, chunk, text_envelope);
         matrix(mtp_prefill, DType::I32, 1, chunk);
         if (plan.features.vision) {
@@ -787,7 +787,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             const std::int32_t aggregate = batch * verify;
             WorkspaceLayoutBuilder target;
             matrix(target, DType::BF16, mtp_frame, aggregate);
-            target_body(target, aggregate, aggregate, qwen3_5::TextPhase::Verify,
+            target_body(target, aggregate, aggregate, text_arch::TextPhase::Verify,
                         GdnWorkspacePath::ReplayRecord, batch, verify, verify, text_envelope);
 
             const auto mtp_decode_core = [&](WorkspaceLayoutBuilder& layout, std::int32_t width) {
@@ -982,7 +982,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 const std::int32_t aggregate = verify * batch;
                 WorkspaceLayoutBuilder target;
                 matrix(target, DType::BF16, dimension(config.hidden_size), aggregate);
-                target_body(target, aggregate, aggregate, qwen3_5::TextPhase::Verify,
+                target_body(target, aggregate, aggregate, text_arch::TextPhase::Verify,
                             GdnWorkspacePath::ReplayRecord, batch, verify, verify, text_envelope);
                 const std::size_t accept =
                     draft->dflash2.has_value()
@@ -1355,7 +1355,7 @@ float resolved_draft_conf(const EngineOptions& options) {
     return value;
 }
 
-std::unique_ptr<qwen3_5::detail::SequencePlannerImpl>
+std::unique_ptr<text_arch::detail::SequencePlannerImpl>
 make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContext& device,
                            const EngineOptions& options) {
     validate_target_options(parameters, device, options);
@@ -1424,7 +1424,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
     // count is untouched: --kv-capacity keeps what the caller asked for and still pages from Host.
     const std::uint32_t reachable_lanes = std::min<std::uint32_t>(
         inputs.max_concurrency,
-        qwen3_5::detail::device_state_image_slots(inputs.max_concurrency));
+        text_arch::detail::device_state_image_slots(inputs.max_concurrency));
     const std::uint32_t minimum_pages = std::max(logical_pages, reachable_lanes);
     const std::uint64_t maximum_pages64 =
         static_cast<std::uint64_t>(inputs.max_concurrency) * logical_pages;
@@ -1453,7 +1453,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
             ? minimum_pages
             : static_cast<std::uint32_t>(maximum_pages64 + automatic_ceiling);
 
-    auto planner     = std::make_unique<qwen3_5::detail::SequencePlannerImpl>();
+    auto planner     = std::make_unique<text_arch::detail::SequencePlannerImpl>();
     planner->inputs  = inputs;
     planner->minimum = build_sequence_candidate(inputs, minimum_pages, 0);
     planner->curve   = runtime::SequenceCapacityCurve{
@@ -1503,7 +1503,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
 }
 
 std::unique_ptr<SequencePlanImpl>
-finalize_sequence_plan_impl(std::unique_ptr<qwen3_5::detail::SequencePlannerImpl> planner,
+finalize_sequence_plan_impl(std::unique_ptr<text_arch::detail::SequencePlannerImpl> planner,
                             std::uint32_t main_page_groups, std::uint32_t resident_page_groups,
                             std::size_t host_kv_payload_bytes) {
     if (planner == nullptr || planner->minimum == nullptr) {
@@ -1594,4 +1594,4 @@ finalize_sequence_plan_impl(std::unique_ptr<qwen3_5::detail::SequencePlannerImpl
     return plan;
 }
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

@@ -7,7 +7,7 @@
 // the staging ring. It is a plain double behind NINFER_PARTITION, so the two translation units that
 // measure the wall can print a table that adds up without a second synchronise and without a
 // linkage dependency on ExpertStream.
-namespace ninfer::models::qwen3_5::execution::partition_detail {
+namespace ninfer::models::text_arch::execution::partition_detail {
 
 inline bool enabled_from_env() {
     static const bool on = std::getenv("NINFER_PARTITION") != nullptr;
@@ -19,4 +19,4 @@ inline double& upload_wait_ms() {
     return value;
 }
 
-} // namespace ninfer::models::qwen3_5::execution::partition_detail
+} // namespace ninfer::models::text_arch::execution::partition_detail

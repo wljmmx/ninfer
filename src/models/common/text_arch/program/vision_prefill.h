@@ -8,11 +8,11 @@
 #include <memory>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 class VisionPrefillSession;
 }
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 
 // One state per Program workspace. Only Vision encoding can replace the handoff;
 // Text and decode use the disjoint general workspace and preserve its owner.
@@ -31,10 +31,10 @@ struct VisionUseSpan {
 };
 
 struct VisionPrefillPlan {
-    std::shared_ptr<const qwen3_5::VisionControlPlan> control_plan;
-    std::shared_ptr<const qwen3_5::VisionControl> control;
+    std::shared_ptr<const text_arch::VisionControlPlan> control_plan;
+    std::shared_ptr<const text_arch::VisionControl> control;
     std::vector<VisionUseSpan> uses;
     std::size_t max_merged_count = 0;
 };
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

@@ -11,7 +11,7 @@
 #include <span>
 #include <stdexcept>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 namespace {
 
 PreparedPromptData replay_prompt(const RequestBasePlanImpl& base, const SequenceState& sequence) {
@@ -370,4 +370,4 @@ ReplayProgress ProgramImpl::advance_replay(SequenceHandle handle,
     }
 }
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

@@ -31,7 +31,7 @@ struct QsaGeometry {
 
 // The artifact's declared geometry, or a zero `layers` when this model line has no indexed mixer.
 // Every number comes from the config, so a plan can never outlive the geometry it was sized for.
-[[nodiscard]] QsaGeometry qsa_geometry(const qwen3_5::TextConfig& config);
+[[nodiscard]] QsaGeometry qsa_geometry(const text_arch::TextConfig& config);
 
 // What this family's QSA Ops will accept as the main KV cache in THIS build: the set the Op family
 // implements (ops/softmax_attention/qsa/storage.h) minus the low-bit routes the port still keeps
@@ -83,7 +83,7 @@ struct QsaPlanInputs {
 // are the layer's column interval (a prefill chunk, or a decode width) and `batch` its concurrency;
 // `visible_tokens` is the host-side upper bound on any live p+1, which both Ops use as their
 // envelope and which therefore has to be the same number at plan time and at execution time.
-[[nodiscard]] QsaPlanInputs qsa_plan_inputs(const qwen3_5::TextConfig& config, std::int32_t first,
+[[nodiscard]] QsaPlanInputs qsa_plan_inputs(const text_arch::TextConfig& config, std::int32_t first,
                                             std::int32_t last, std::int32_t batch,
                                             KvCacheStorage storage, std::uint32_t visible_tokens,
                                             DeviceExecutionView execution);

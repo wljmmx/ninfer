@@ -20,7 +20,7 @@
 #include <cstring>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 
 std::optional<CheckpointStateExport> ProgramImpl::export_state(CheckpointHandle handle) {
     if (!valid_checkpoint(handle)) { return std::nullopt; }
@@ -42,10 +42,10 @@ std::optional<CheckpointStateExport> ProgramImpl::export_state(CheckpointHandle 
         if (!state_store->host_resident(record.state)) { return std::nullopt; }
     }
 
-    const qwen3_5::HostStateSlotHandle slot = state_store->host_slot(record.state);
-    const qwen3_5::HostStateImageConstView view = host_state_images->view(slot);
+    const text_arch::HostStateSlotHandle slot = state_store->host_slot(record.state);
+    const text_arch::HostStateImageConstView view = host_state_images->view(slot);
     if (view.data == nullptr || view.layout == nullptr) { return std::nullopt; }
-    const qwen3_5::StateImageHostLayout& layout = *view.layout;
+    const text_arch::StateImageHostLayout& layout = *view.layout;
     if (layout.image_bytes == 0) { return std::nullopt; }
 
     out.image_bytes = layout.image_bytes;
@@ -82,10 +82,10 @@ bool ProgramImpl::state_bytes(StateImageHandle state, std::vector<std::byte>& ou
     out.clear();
     if (!state_store || !host_state_images) { return false; }
     if (!state_store->valid(state) || !state_store->host_resident(state)) { return false; }
-    const qwen3_5::HostStateSlotHandle slot = state_store->host_slot(state);
-    const qwen3_5::HostStateImageConstView view = host_state_images->view(slot);
+    const text_arch::HostStateSlotHandle slot = state_store->host_slot(state);
+    const text_arch::HostStateImageConstView view = host_state_images->view(slot);
     if (view.data == nullptr || view.layout == nullptr) { return false; }
     out.assign(view.data, view.data + view.layout->image_bytes);
     return true;
 }
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

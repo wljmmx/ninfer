@@ -39,13 +39,13 @@ int main() {
         DeviceBuffer dinput = to_device_bf16(token_embeddings);
         Tensor input(dinput.p, DType::BF16, {d, t});
         work.reset();
-        const auto window = models::qwen3_5::plan_mtp_alignment_window(
+        const auto window = models::text_arch::plan_mtp_alignment_window(
             static_cast<std::uint32_t>(prompt_tokens), 0, t);
-        const auto overlap = models::qwen3_5::shifted_visual_overlap(
+        const auto overlap = models::text_arch::shifted_visual_overlap(
             scatter_indices, static_cast<std::uint32_t>(prompt_tokens), window);
         Tensor destination_indices =
             work.alloc(DType::I32, {static_cast<std::int32_t>(overlap.size())});
-        models::qwen3_5::detail::scatter_shifted_visual_embeddings(input, visual, overlap,
+        models::text_arch::detail::scatter_shifted_visual_embeddings(input, visual, overlap,
                                                                    destination_indices, nullptr);
         cudaDeviceSynchronize();
 

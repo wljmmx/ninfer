@@ -45,12 +45,12 @@
 namespace {
 
 using namespace ninfer;
-using models::qwen3_5::execution::ExpertMatrixBankDesc;
-using models::qwen3_5::execution::ExpertMatrixRole;
-using models::qwen3_5::execution::ExpertStream;
-using models::qwen3_5::execution::HostExpertBankDesc;
-using models::qwen3_5::execution::HostExpertResidency;
-using models::qwen3_5::execution::HostWarmBudget;
+using models::text_arch::execution::ExpertMatrixBankDesc;
+using models::text_arch::execution::ExpertMatrixRole;
+using models::text_arch::execution::ExpertStream;
+using models::text_arch::execution::HostExpertBankDesc;
+using models::text_arch::execution::HostExpertResidency;
+using models::text_arch::execution::HostWarmBudget;
 
 // The routed geometry the operator admits (Qwen3.8-Flash-Next: H=2560, I=640, E=512, K=10).
 constexpr std::int32_t kExperts   = 512;
@@ -948,7 +948,7 @@ int main() {
                 descs, fixture.files, &reader,
                 HostWarmBudget{.routed_bytes = 36 * slot_bytes, .prefetch_bytes = 0,
                                .second_chance_bytes = 0},
-                models::qwen3_5::execution::HostArenaBlock{arena_host, arena_device, arena_bytes});
+                models::text_arch::execution::HostArenaBlock{arena_host, arena_device, arena_bytes});
             residency->materialize_arena();
             stream.attach_host(residency);
             const bool tier_placed = stream.ensure(ids_device.p, kTopK, kTokens, nullptr, nullptr);

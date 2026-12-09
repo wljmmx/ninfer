@@ -2,7 +2,7 @@
 
 #include <atomic>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 // Whether the layer stack may be recorded into a CUDA graph.
 //
@@ -21,7 +21,7 @@ inline std::atomic<bool>& layer_stack_capturable_flag() noexcept {
 inline void set_layer_stack_capturable(bool on) noexcept { layer_stack_capturable_flag().store(on); }
 inline bool layer_stack_capturable() noexcept { return layer_stack_capturable_flag().load(); }
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution
 // P4.3'': PLE staging for a captured token body (the boundary Strata's `ple_stage_token` owns).
 // The engine stages the window (begin + await_ready) before it captures or launches a body and
 // releases it after; the body then records/reads the window instead of running the Host

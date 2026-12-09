@@ -7,7 +7,7 @@
 #include <limits>
 #include <string>
 
-namespace ninfer::models::qwen3_5::frontend::detail {
+namespace ninfer::models::text_arch::frontend::detail {
 namespace {
 
 using Json = nlohmann::json;
@@ -279,4 +279,4 @@ bool parse_tokenizer_json(std::string_view text, TokenizerJson& out, std::string
     return true;
 }
 
-} // namespace ninfer::models::qwen3_5::frontend::detail
+} // namespace ninfer::models::text_arch::frontend::detail

@@ -36,7 +36,7 @@
 #include <windows.h>
 #endif
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 // Everything the host tier needs to describe one expert bank: the slot image the loader fills, the
 // plane layout the CPU kernels address through, and the geometry those views belong to.
@@ -3499,7 +3499,7 @@ private:
     std::thread fill_worker_;
 };
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution
 
 
 

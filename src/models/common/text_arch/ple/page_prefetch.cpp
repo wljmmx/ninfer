@@ -9,7 +9,7 @@
 #include <functional>
 #include <thread>
 
-namespace ninfer::models::qwen3_5::ple_detail {
+namespace ninfer::models::text_arch::ple_detail {
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -195,4 +195,4 @@ PlePrefetchStats PagePrefetch::stats() const {
     return stats_;
 }
 
-} // namespace ninfer::models::qwen3_5::ple_detail
+} // namespace ninfer::models::text_arch::ple_detail

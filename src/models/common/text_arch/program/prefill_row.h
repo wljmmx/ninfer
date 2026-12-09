@@ -12,7 +12,7 @@
 
 #include <cstdint>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 struct PrefillRow {
     std::uint32_t lane             = 0;
@@ -23,4 +23,4 @@ struct PrefillRow {
     std::int32_t state_destination = 0;
 };
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

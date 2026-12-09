@@ -16,7 +16,7 @@
 #include <span>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 class HostExpertResidency;
 
@@ -1499,7 +1499,7 @@ bool pivot_experts_for_decode(cudaStream_t stream);
 // environment variable NINFER_FREEZE_THAW_REQUEST is only the initial value, like every other knob.
 void note_expert_request_begin();
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution
 
 
 

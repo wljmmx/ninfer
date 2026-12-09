@@ -11,7 +11,7 @@
 #include <string_view>
 #include <vector>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 
 namespace frontend {
 struct ToolCallOutputContract;
@@ -171,4 +171,4 @@ public:
     [[nodiscard]] static PreparedPromptData take(PreparedPrompt&& prompt);
 };
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

@@ -11,7 +11,7 @@
 #include <mutex>
 #include <stdexcept>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -441,6 +441,6 @@ std::size_t PlePrepareService::memory_bytes() const noexcept {
            p.reader.memory_bytes();
 }
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch
 
 

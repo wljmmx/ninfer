@@ -2,7 +2,7 @@
 
 #include "models/load_rules.h"
 
-namespace ninfer::models::qwen3_5::loading {
+namespace ninfer::models::text_arch::loading {
 namespace {
 
 // The width a norm covers. A streamed residual normalizes every stream group at once, so its norms
@@ -57,4 +57,4 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& config, const TextWeights& ta
     return out;
 }
 
-} // namespace ninfer::models::qwen3_5::loading
+} // namespace ninfer::models::text_arch::loading

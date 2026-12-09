@@ -7,7 +7,7 @@
 #include <utility>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 namespace {
 
 // One read-ahead, whole: which bank it belongs to, which experts it asks for, and a weak reference
@@ -236,4 +236,4 @@ int ExpertPrefetchQueue::users() const {
     return users_;
 }
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

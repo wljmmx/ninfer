@@ -11,7 +11,7 @@
 #include <system_error>
 #include <utility>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 namespace {
 
 // The row array of one `expert_priority` document, or nullptr when the document does not carry one.
@@ -179,4 +179,4 @@ ResolvedExpertPriority resolve_expert_priority(const artifact::Directory& direct
     return out;
 }
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

@@ -13,12 +13,12 @@
 #include <string>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::loading {
+namespace ninfer::models::text_arch::loading {
 
 std::shared_ptr<const ple::TableSource>
 open_ple_table(const artifact::Reader& reader, artifact::Binder& binder,
-               std::span<const qwen3_5::loading::PendingWeight> pending,
-               const qwen3_5::TextWeights& weights, const qwen3_5::TextConfig& config) {
+               std::span<const text_arch::loading::PendingWeight> pending,
+               const text_arch::TextWeights& weights, const text_arch::TextConfig& config) {
     if (!config.ple) throw artifact::ArtifactError("PLE table requested for a model without PLE");
     const auto& ple = *config.ple;
     if (ple.layer_ids.empty()) {
@@ -27,7 +27,7 @@ open_ple_table(const artifact::Reader& reader, artifact::Binder& binder,
     // Every PLE block gathers from the same n-gram bank, so its bound object ranges must be the
     // same object set; two different tables would otherwise be read as one table's row space.
     std::vector<artifact::ObjectHandle> shards;
-    const auto collect = [&](const qwen3_5::PleWeights& w) {
+    const auto collect = [&](const text_arch::PleWeights& w) {
         if (std::size_t(w.table.index) >= pending.size())
             throw artifact::ArtifactError("PLE table binding is not in the load plan");
         const auto& reference = pending[std::size_t(w.table.index)].reference;
@@ -67,4 +67,4 @@ std::int32_t ple_eos_token(const artifact::Directory& directory) {
     return static_cast<std::int32_t>(id);
 }
 
-} // namespace ninfer::models::qwen3_5::loading
+} // namespace ninfer::models::text_arch::loading

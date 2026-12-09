@@ -20,7 +20,7 @@
 #include <string>
 #include <vector>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 
 // The PLE contract (geometry, encodings, window, weights) is `models/common/ple.h`'s, so the
 // engine drives a `ple::Stage` without naming this family. What stays here is the runtime.
@@ -269,4 +269,4 @@ private:
 };
 
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

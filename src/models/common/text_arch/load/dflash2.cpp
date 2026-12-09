@@ -1,6 +1,6 @@
 #include "models/common/text_arch/load/bindings.h"
 
-namespace ninfer::models::qwen3_5::loading {
+namespace ninfer::models::text_arch::loading {
 
 void bind_dflash2(Bindings& b, DraftWeights& weights, const DraftConfig& config,
                   const TextConfig& target) {
@@ -28,4 +28,4 @@ void bind_dflash2(Bindings& b, DraftWeights& weights, const DraftConfig& config,
                                  {target.vocab_size, extra.selector_rank})};
 }
 
-} // namespace ninfer::models::qwen3_5::loading
+} // namespace ninfer::models::text_arch::loading

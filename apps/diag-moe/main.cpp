@@ -82,10 +82,10 @@ static int run(int argc, char** argv) {
     device.bind_to_current_thread();
 
     std::printf("loading %s\n", argv[1]);
-    auto model = models::qwen3_5::load_model(argv[1], {}, device);
+    auto model = models::text_arch::load_model(argv[1], {}, device);
     const auto& blocks = model->weights().text.layers;
     if (layer >= blocks.size()) { throw std::runtime_error("layer out of range"); }
-    const auto* moe = std::get_if<models::qwen3_5::MoeWeights>(&blocks[layer].ffn);
+    const auto* moe = std::get_if<models::text_arch::MoeWeights>(&blocks[layer].ffn);
     if (!moe) { throw std::runtime_error("selected layer is dense"); }
 
     const auto count        = static_cast<std::uint32_t>(moe->experts.size());

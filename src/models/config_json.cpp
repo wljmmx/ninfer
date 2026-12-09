@@ -9,8 +9,8 @@
 #include <vector>
 namespace ninfer::models::config_json {
 
-using qwen3_5::AttentionConfig;
-using qwen3_5::RopeConfig;
+using text_arch::AttentionConfig;
+using text_arch::RopeConfig;
 
 namespace {
 

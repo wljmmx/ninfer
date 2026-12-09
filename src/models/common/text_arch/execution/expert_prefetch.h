@@ -25,7 +25,7 @@
 #include <span>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 class HostExpertResidency;
 
@@ -84,4 +84,4 @@ private:
     int users_             = 0;
 };
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

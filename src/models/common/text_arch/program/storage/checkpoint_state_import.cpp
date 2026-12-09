@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 
 std::optional<StateImageHandle> ProgramImpl::import_state(
     const std::vector<std::string>& shards, const ninfer::core::fingerprint::CheckpointFingerprint& want,
@@ -102,7 +102,7 @@ void ProgramImpl::host_state_fingerprint(ninfer::core::fingerprint::CheckpointFi
         out.kv_planes = 2;
     }
     if (!host_state_images) { return; }
-    const qwen3_5::StateImageHostLayout& layout = host_state_images->layout();
+    const text_arch::StateImageHostLayout& layout = host_state_images->layout();
     out.state_image_bytes = layout.image_bytes;
     out.state_layer_bytes = layout.linear_recurrent_layer_bytes;
     out.state_conv_bytes  = layout.linear_conv_layer_bytes * layout.spec.linear.layers;
@@ -110,4 +110,4 @@ void ProgramImpl::host_state_fingerprint(ninfer::core::fingerprint::CheckpointFi
     out.features.dflash_local = layout.spec.dflash_local.has_value();
 }
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

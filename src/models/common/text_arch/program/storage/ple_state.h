@@ -8,11 +8,11 @@
 #include <cstdint>
 #include <memory>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 class Parameters;
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 
 // Builds the PLE stage a model with `ple_layer_ids` needs: the n-gram table window, the Host
 // preparation service and one layer runtime per block that carries PLE. Null when the config
@@ -85,4 +85,4 @@ private:
     std::int32_t tokens_  = 0;
 };
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

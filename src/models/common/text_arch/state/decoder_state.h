@@ -9,7 +9,7 @@
 #include <optional>
 #include <vector>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 
 inline constexpr std::int32_t kKvInt8QuantGroup = 64;
 inline constexpr std::int32_t kKvFp8QuantGroup  = 256;
@@ -177,4 +177,4 @@ struct DecoderState {
     [[nodiscard]] const PagedKVCache* mtp_cache() const noexcept;
 };
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

@@ -9,7 +9,7 @@
 #include <memory>
 #include <string_view>
 
-namespace ninfer::models::qwen3_5::frontend {
+namespace ninfer::models::text_arch::frontend {
 
 struct MediaCacheKey {
     std::array<std::uint8_t, 32> digest{};
@@ -20,7 +20,7 @@ struct MediaCacheKey {
 
 struct PreparedMedia {
     VisionItem item;
-    std::shared_ptr<const qwen3_5::PreparedMediaPayload> payload;
+    std::shared_ptr<const text_arch::PreparedMediaPayload> payload;
 };
 
 struct MediaCacheFlight;
@@ -96,7 +96,7 @@ public:
     MediaPreprocessCache(const MediaPreprocessCache&)            = delete;
     MediaPreprocessCache& operator=(const MediaPreprocessCache&) = delete;
 
-    [[nodiscard]] std::shared_ptr<qwen3_5::PreparedMediaPayload>
+    [[nodiscard]] std::shared_ptr<text_arch::PreparedMediaPayload>
     allocate_payload(std::size_t elements, const PreparationControl& control);
 
     [[nodiscard]] MediaPreparationPermit acquire_request(const PreparationControl& control) const;
@@ -120,4 +120,4 @@ private:
 void check_preparation_control(const PreparationControl& control,
                                std::string_view stage = "preparation");
 
-} // namespace ninfer::models::qwen3_5::frontend
+} // namespace ninfer::models::text_arch::frontend

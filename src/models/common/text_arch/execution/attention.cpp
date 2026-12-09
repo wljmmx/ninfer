@@ -7,7 +7,7 @@
 #include <algorithm>
 #include <stdexcept>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 namespace {
 
 void require_rope_axes(const Tensor& positions, const RopeConfig& config) {
@@ -95,4 +95,4 @@ void text_rope(const Tensor& positions, const RopeConfig& config, Tensor& query,
               rope_scaling(config));
 }
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

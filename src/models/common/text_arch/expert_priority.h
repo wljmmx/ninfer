@@ -20,7 +20,7 @@
 #include <span>
 #include <vector>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 
 // "This expert is not in the table", and therefore loses every tie to one that is. The value a rank
 // takes for an expert the row does not name - including every expert of an empty row.
@@ -102,4 +102,4 @@ struct ExpertPriorityTable {
     return order;
 }
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

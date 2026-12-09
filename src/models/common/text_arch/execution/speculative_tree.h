@@ -20,7 +20,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 // One node per verify column. Column 0 is the anchor: the token the previous round emitted, which
 // every path continues from. It has no parent and its probability is 1 by definition.
@@ -257,4 +257,4 @@ inline float candidate_probability(const float* scores, std::int32_t candidates,
     return tree;
 }
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

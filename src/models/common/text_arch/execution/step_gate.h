@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 // port (sm_89): O1's step verdict, one mapped word for the whole model. A replay asks "did ANY layer
 // of this step drop a route", not which layer, so the answer has to be readable where the step ends -
@@ -32,4 +32,4 @@ void o1_force_fetch(bool force);
 // rather than being a separate thing a caller can forget to set.
 bool o1_skip_requested();
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

@@ -16,7 +16,7 @@
 
 namespace {
 
-using namespace ninfer::models::qwen3_5::execution;
+using namespace ninfer::models::text_arch::execution;
 
 int failures = 0;
 
@@ -35,7 +35,7 @@ void set_env(const char* name, const char* value) { (void)setenv(name, value, 1)
 // One serial/concurrent transition per test: a fresh controller over the shared thread-local bus,
 // with a recording executor standing in for the engine.
 struct Harness {
-    ninfer::models::qwen3_5::execution::PolicyController controller;
+    ninfer::models::text_arch::execution::PolicyController controller;
     std::uint32_t applied = 0;
     std::uint32_t refused  = 0;
 

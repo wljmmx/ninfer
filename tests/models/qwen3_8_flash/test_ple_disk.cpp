@@ -27,7 +27,7 @@ namespace {
 
 using Json = nlohmann::json;
 using namespace ninfer;
-using namespace ninfer::models::qwen3_5;
+using namespace ninfer::models::text_arch;
 
 int failures = 0;
 

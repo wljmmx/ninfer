@@ -3,7 +3,7 @@
 #include "core/device.h"
 #include "models/common/text_arch/execution/parameters.h"
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 [[nodiscard]] std::size_t
 attention_projection_workspace_bytes(const AttentionParameters& parameters, std::int32_t first,
@@ -17,4 +17,4 @@ void text_rope(const Tensor& positions, const RopeConfig& config, Tensor& query,
 void text_rope(const Tensor& positions, const RopeConfig& config, Tensor& query, Tensor& key,
                DeviceExecutionView execution);
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

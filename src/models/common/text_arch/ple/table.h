@@ -4,7 +4,7 @@
 
 #include <array>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 
 // The PLE contract (geometry, encodings, row source) is `models/common/ple.h`'s: the engine holds
 // and forwards a `ple::TableSource` without naming this family. What stays here is the reader that
@@ -66,4 +66,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

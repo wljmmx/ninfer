@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace ninfer::models::qwen3_5::frontend {
+namespace ninfer::models::text_arch::frontend {
 
 enum class ToolOutputErrorKind { InvalidModelOutput, ContractViolation };
 
@@ -26,4 +26,4 @@ struct ToolOutputError {
     }
 };
 
-} // namespace ninfer::models::qwen3_5::frontend
+} // namespace ninfer::models::text_arch::frontend

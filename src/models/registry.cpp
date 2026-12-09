@@ -72,7 +72,7 @@ Identity identity(Architecture architecture) noexcept {
     switch (architecture) {
     case Architecture::Qwen3_5:
     case Architecture::Qwen3_5Moe:
-        return qwen3_5::identity(architecture);
+        return text_arch::identity(architecture);
     // The 35B-A3B is the same artifact schema, binding vocabulary and mathematics as Flash-Next;
     // only its geometry differs, and the geometry is what routes it to its own family row.
     case Architecture::Qwen4Exp:
@@ -94,7 +94,7 @@ const TextBindingRules* text_binding_rules(Architecture architecture) noexcept {
     return nullptr;
 }
 
-qwen3_5::TextConfig parse_qwen4_text_config(Architecture architecture, const artifact::Json& value,
+text_arch::TextConfig parse_qwen4_text_config(Architecture architecture, const artifact::Json& value,
                                             bool mtp) {
     return qwen3_8_flash::parse_text_config(architecture, value, mtp);
 }

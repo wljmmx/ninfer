@@ -4,7 +4,7 @@
 #include "core/tensor.h"
 #include "models/common/text_arch/ple/prepare.h"
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 
 struct PlePreparationMemory {
     std::size_t ordinary_host_bytes;
@@ -46,4 +46,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

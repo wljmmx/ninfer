@@ -12,7 +12,7 @@
 #include <span>
 #include <string>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 
 struct InstanceInfo {
     std::string name;
@@ -88,4 +88,4 @@ private:
     ExpertPriorityTable expert_priority_;
 };
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

@@ -14,7 +14,7 @@ namespace {
 using tool_decoder_test::completed;
 using tool_decoder_test::feed;
 using tool_decoder_test::finish;
-namespace frontend = ninfer::models::qwen3_5::frontend;
+namespace frontend = ninfer::models::text_arch::frontend;
 using Json         = nlohmann::ordered_json;
 
 void require(bool value, const char* message) {

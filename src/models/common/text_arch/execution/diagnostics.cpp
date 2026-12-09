@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 void nan_probe_tensor(const char* tag, const Tensor& value, std::size_t layer, cudaStream_t stream) {
     if (probe_env("NINFER_NAN_PROBE") == nullptr || value.data == nullptr) { return; }
@@ -133,4 +133,4 @@ void qsa_dump_tensor(const char* variable, const char* name, const Tensor& value
                  path.c_str());
     std::fflush(stderr);
 }
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

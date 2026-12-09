@@ -50,7 +50,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 namespace {
 
 using detail::DFlashPersistentState;
@@ -554,7 +554,7 @@ void finish_dynamic_branch(ExecutionCore& execution, const Tensor& input,
                                          finish_delta, residual, scratch, execution.device.stream);
 }
 
-void propose_dflash2_batch(DFlashBatchContext& state, qwen3_5::DFlashDecodeState& frame, int batch,
+void propose_dflash2_batch(DFlashBatchContext& state, text_arch::DFlashDecodeState& frame, int batch,
                            int k, DFlashEnvelopes envelopes) {
     if (state.execution.parameters.model.config().draft->dflash2) {
         const auto& target = state.execution.parameters.model.config().text;
@@ -850,7 +850,7 @@ void propose_dflash2_batch(DFlashBatchContext& state, qwen3_5::DFlashDecodeState
     }
 }
 
-void propose_batch_impl(DFlashBatchContext& state, qwen3_5::DFlashDecodeState& frame,
+void propose_batch_impl(DFlashBatchContext& state, text_arch::DFlashDecodeState& frame,
                         std::int32_t batch_size, std::uint32_t k, DFlashEnvelopes envelopes) {
     if (state.execution.parameters.model.config().draft->dflash2) {
         nvtx::ScopedRange proposal_range(nvtx::Name::DFlashProposal, nvtx::Category::DFlash,
@@ -1069,11 +1069,11 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
         const bool timing = timer.active && !capturing;
 
         state.execution.work.reset();
-        qwen3_5::DFlashDecodeState& frame = state.frame;
+        text_arch::DFlashDecodeState& frame = state.frame;
         const std::int32_t width          = static_cast<std::int32_t>(k) + 1;
         if (phase == SpeculativePhase::Forward) {
             core::copy_bytes(frame.ingress.data, &state.host_ingress,
-                             sizeof(qwen3_5::DFlashDecodeIngress),
+                             sizeof(text_arch::DFlashDecodeIngress),
                              core::TransferDirection::HostToDevice,
                              state.execution.device.stream);
         }
@@ -1474,7 +1474,7 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
             }
         }
         core::copy_bytes(&state.host_egress, frame.egress.data,
-                         sizeof(qwen3_5::DFlashDecodeEgress),
+                         sizeof(text_arch::DFlashDecodeEgress),
                          core::TransferDirection::DeviceToHost, state.execution.device.stream);
     };
 }
@@ -1518,4 +1518,4 @@ void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std
     run_prepared(state, executable, body);
 }
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

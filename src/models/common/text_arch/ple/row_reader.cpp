@@ -14,7 +14,7 @@
 #include <numeric>
 #include <stdexcept>
 
-namespace ninfer::models::qwen3_5::ple_detail {
+namespace ninfer::models::text_arch::ple_detail {
 namespace {
 
 constexpr std::uint32_t none = std::numeric_limits<std::uint32_t>::max();
@@ -826,5 +826,5 @@ std::size_t RowReader::memory_bytes() const noexcept {
            p.buffers.size() * (sizeof(std::span<std::byte>) + sizeof(ReadCompletion));
 }
 
-} // namespace ninfer::models::qwen3_5::ple_detail
+} // namespace ninfer::models::text_arch::ple_detail
 

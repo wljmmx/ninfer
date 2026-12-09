@@ -17,7 +17,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 void TextContext::hc_stem(Tensor& embedding, std::int32_t tokens) {
     const auto& hc = config_.hc.value();
@@ -192,4 +192,4 @@ void TextContext::final_hidden(Tensor& x, Tensor& out, std::int32_t tokens) {
     }
 }
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

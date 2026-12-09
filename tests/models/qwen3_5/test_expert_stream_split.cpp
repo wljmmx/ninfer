@@ -36,9 +36,9 @@
 namespace {
 
 using namespace ninfer;
-using models::qwen3_5::execution::ExpertMatrixBankDesc;
-using models::qwen3_5::execution::ExpertMatrixRole;
-using models::qwen3_5::execution::ExpertStream;
+using models::text_arch::execution::ExpertMatrixBankDesc;
+using models::text_arch::execution::ExpertMatrixRole;
+using models::text_arch::execution::ExpertStream;
 
 constexpr std::uint32_t kExperts = 8;
 // The artifact's own routed-expert geometry (Qwen3.8-Flash-Next: H=2560, I=640), so the strides and

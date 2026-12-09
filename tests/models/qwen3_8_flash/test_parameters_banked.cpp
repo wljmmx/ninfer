@@ -19,7 +19,7 @@
 namespace {
 
 using namespace ninfer;
-namespace qwen = ninfer::models::qwen3_5::execution;
+namespace qwen = ninfer::models::text_arch::execution;
 
 // The artifact's own geometry.
 constexpr std::uint32_t kHidden      = 2560;

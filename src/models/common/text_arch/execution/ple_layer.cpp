@@ -13,7 +13,7 @@
 #include <string>
 #include <thread>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 namespace {
 
 void require(bool condition, const char* message) {
@@ -712,4 +712,4 @@ std::size_t PleTextStage::device_bytes() const noexcept {
 }
 
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

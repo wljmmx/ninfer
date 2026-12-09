@@ -32,7 +32,7 @@ extern "C" void moe_host_route_probe_enable();
 extern "C" void moe_host_route_probe_reset(cudaStream_t);
 extern "C" void moe_host_route_probe_take(unsigned long long*, unsigned long long*, cudaStream_t);
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 namespace {
 
 auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
@@ -42,7 +42,7 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
             throw std::logic_error("ordinary decode batch state is incomplete");
         }
 
-        qwen3_5::OrdinaryDecodeState& ordinary = state.frame;
+        text_arch::OrdinaryDecodeState& ordinary = state.frame;
         // port (sm_89): a token's 80-118 ms is 48 ms of layers and about 32 ms that nothing has
         // attributed yet, so the lambda's four phases are timed. `[layer]` already covers the inside of
         // `card.ordinary_decode_batch`'s layer loop; this says how the rest divides.
@@ -50,7 +50,7 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
         const auto phase_a      = std::chrono::steady_clock::now();
         // V10-12: direction named at the call site.
         core::copy_bytes(ordinary.ingress.data, &state.host_ingress,
-                         sizeof(qwen3_5::OrdinaryDecodeIngress),
+                         sizeof(text_arch::OrdinaryDecodeIngress),
                          core::TransferDirection::HostToDevice, state.execution.device.stream);
 
         TextContext card(state.execution.device, state.execution.parameters, state.execution.work,
@@ -90,7 +90,7 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
                     state.execution.work, state.execution.device.stream);
         const auto phase_e = std::chrono::steady_clock::now();
         core::copy_bytes(&state.host_egress, ordinary.egress.data,
-                         sizeof(qwen3_5::OrdinaryDecodeEgress),
+                         sizeof(text_arch::OrdinaryDecodeEgress),
                          core::TransferDirection::DeviceToHost, state.execution.device.stream);
         if (phase_timing) {
             const auto ms = [](auto from, auto to) {
@@ -151,9 +151,9 @@ void ordinary_decode_batch(OrdinaryBatchContext& state, std::int32_t batch_size,
     }
 }
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 
 namespace {} // namespace
 
@@ -255,9 +255,9 @@ void ProgramImpl::enqueue_dflash_context_append(std::span<const std::uint32_t> l
         maximum_count = std::max(maximum_count, counts[row]);
     }
 
-    qwen3_5::DFlashDecodeState& frame = *io.dflash_decode;
+    text_arch::DFlashDecodeState& frame = *io.dflash_decode;
     core::copy_bytes(frame.ingress.data, dflash_host_ingress,
-                     sizeof(qwen3_5::DFlashDecodeIngress),
+                     sizeof(text_arch::DFlashDecodeIngress),
                      core::TransferDirection::HostToDevice, device.stream);
     const auto batch                = static_cast<std::int32_t>(lanes.size());
     Tensor active_lane_tensor       = frame.active_lanes.slice(0, 0, batch);
@@ -1331,4 +1331,4 @@ runtime::ExecutionTiming ProgramImpl::resolve_non_speculative_pending(
 }
 
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

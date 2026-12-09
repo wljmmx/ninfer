@@ -2,34 +2,34 @@
 #include "models/common/text_arch/frontend/frontend.h"
 #include "models/common/text_arch/program/program.h"
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 struct RuntimeTypes {
-    using Frontend          = qwen3_5::Frontend;
-    using PreparedPrompt    = qwen3_5::PreparedPrompt;
-    using OutputSession     = qwen3_5::OutputSession;
-    using PublishedOutput   = qwen3_5::PublishedOutput;
-    using SequencePlanner   = qwen3_5::SequencePlanner;
-    using SequencePlan      = qwen3_5::SequencePlan;
-    using RequestBasePlan   = qwen3_5::RequestBasePlan;
-    using SequenceHandle    = qwen3_5::SequenceHandle;
-    using CheckpointHandle  = qwen3_5::CheckpointHandle;
-    using CheckpointSummary = qwen3_5::CheckpointSummary;
-    using SourceCandidate   = qwen3_5::SourceCandidate;
-    using ResumeState       = qwen3_5::ResumeState;
-    using ExecutionUnit     = qwen3_5::ExecutionUnit;
-    using ExecutionUnitKind = qwen3_5::ExecutionUnitKind;
-    using ContextProgress   = qwen3_5::ContextProgress;
-    using PendingBatch      = qwen3_5::PendingBatch;
-    using PrefillProgress   = qwen3_5::PrefillProgress;
-    using ReplayProgress    = qwen3_5::ReplayProgress;
-    using CommitResult      = qwen3_5::CommitResult;
-    using DiscardResult     = qwen3_5::DiscardResult;
-    using FinishResult      = qwen3_5::FinishResult;
-    using AbortResult       = qwen3_5::AbortResult;
-    using Program           = qwen3_5::Program;
+    using Frontend          = text_arch::Frontend;
+    using PreparedPrompt    = text_arch::PreparedPrompt;
+    using OutputSession     = text_arch::OutputSession;
+    using PublishedOutput   = text_arch::PublishedOutput;
+    using SequencePlanner   = text_arch::SequencePlanner;
+    using SequencePlan      = text_arch::SequencePlan;
+    using RequestBasePlan   = text_arch::RequestBasePlan;
+    using SequenceHandle    = text_arch::SequenceHandle;
+    using CheckpointHandle  = text_arch::CheckpointHandle;
+    using CheckpointSummary = text_arch::CheckpointSummary;
+    using SourceCandidate   = text_arch::SourceCandidate;
+    using ResumeState       = text_arch::ResumeState;
+    using ExecutionUnit     = text_arch::ExecutionUnit;
+    using ExecutionUnitKind = text_arch::ExecutionUnitKind;
+    using ContextProgress   = text_arch::ContextProgress;
+    using PendingBatch      = text_arch::PendingBatch;
+    using PrefillProgress   = text_arch::PrefillProgress;
+    using ReplayProgress    = text_arch::ReplayProgress;
+    using CommitResult      = text_arch::CommitResult;
+    using DiscardResult     = text_arch::DiscardResult;
+    using FinishResult      = text_arch::FinishResult;
+    using AbortResult       = text_arch::AbortResult;
+    using Program           = text_arch::Program;
     // Namespace-level, not nested in Program, so the runtime layer needs it named here to build the
     // payload an external cache hands back.
-    using CheckpointExport  = qwen3_5::CheckpointExport;
-    using CacheSessionKey   = qwen3_5::PreparedSessionKey;
+    using CheckpointExport  = text_arch::CheckpointExport;
+    using CacheSessionKey   = text_arch::PreparedSessionKey;
 };
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

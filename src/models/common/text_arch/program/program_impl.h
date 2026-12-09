@@ -37,14 +37,14 @@
 #include <variant>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 using execution::dimension;
-using PreparedPromptData = qwen3_5::PreparedPromptData;
+using PreparedPromptData = text_arch::PreparedPromptData;
 
 struct PreparedCaptureBacking {
     PrefixShortlistDigests digests;
     std::vector<TokenId> ledger;
-    qwen3_5::detail::ResidentPrefixIdentity prefix_identity;
+    text_arch::detail::ResidentPrefixIdentity prefix_identity;
 };
 
 struct CaptureGroup {
@@ -63,7 +63,7 @@ enum class MtpBridgeMode : std::uint8_t {
 struct RequestBasePlanImpl {
     std::shared_ptr<const PreparedPromptData> prompt;
     runtime::RequestPlanSummary summary;
-    qwen3_5::PreparedContextCache context_cache;
+    text_arch::PreparedContextCache context_cache;
     ops::SamplingConfig sampling;
     std::shared_ptr<const VisionControlPlan> vision_control_plan;
     std::vector<CaptureGroup> capture_groups;
@@ -168,13 +168,13 @@ struct SequenceState {
     std::uint32_t execution_frontier = 0;
     std::uint32_t ledger_frontier    = 0;
     std::vector<TokenId> ledger;
-    qwen3_5::detail::ResidentPrefixIdentity prefix_identity;
-    qwen3_5::detail::PrefixShortlistDigests prefix_digests;
+    text_arch::detail::ResidentPrefixIdentity prefix_identity;
+    text_arch::detail::PrefixShortlistDigests prefix_digests;
     std::int32_t rope_delta               = 0;
     std::uint32_t text_kv_valid           = 0;
     std::uint32_t mtp_kv_valid            = 0;
     std::uint32_t dflash_context_frontier = 0;
-    std::array<TokenId, qwen3_5::kMtpDecodeMaximumDrafts> mtp_drafts{};
+    std::array<TokenId, text_arch::kMtpDecodeMaximumDrafts> mtp_drafts{};
     std::uint32_t mtp_draft_count = 0;
     bool tail_hidden_valid        = false;
     bool endpoint_valid           = false;
@@ -248,7 +248,7 @@ struct CheckpointState {
 // to the public type simply did not arrive, which is exactly how a streamed payload was handed over
 // with `fill` set at the caller and empty at the importer. Two copies of a struct that must agree are
 // a guarantee that they will eventually disagree; the name now points at the single type.
-using CheckpointExport = ninfer::models::qwen3_5::CheckpointExport;
+using CheckpointExport = ninfer::models::text_arch::CheckpointExport;
 
 struct CheckpointSlot {
     std::optional<CheckpointState> value;
@@ -571,7 +571,7 @@ public:
     DeviceArena persistent;
     DeviceArena workspace_storage;
     WorkspaceArena work;
-    std::unique_ptr<qwen3_5::DecoderState> decoder;
+    std::unique_ptr<text_arch::DecoderState> decoder;
     std::unique_ptr<HostContextArena> host_context_arena;
     std::unique_ptr<HostKVArena> host_kv_arena;
     std::unique_ptr<LogicalKVPageStore> text_kv_pages;
@@ -581,8 +581,8 @@ public:
     std::unique_ptr<HostKVExtentStore> host_kv_extents;
     std::size_t text_host_kv_page_stride    = 0;
     std::size_t backend_host_kv_page_stride = 0;
-    std::unique_ptr<qwen3_5::StateImageDevicePool> state_images;
-    std::unique_ptr<qwen3_5::HostStatePool> host_state_images;
+    std::unique_ptr<text_arch::StateImageDevicePool> state_images;
+    std::unique_ptr<text_arch::HostStatePool> host_state_images;
     std::unique_ptr<StateImageStore> state_store;
     // Qwen4Exp's n-gram state, when the model carries PLE: one stage (table window, per-block
     // gate/convolution runtimes, the per-lane nine-column history and hash tails) for the whole
@@ -596,7 +596,7 @@ public:
     std::optional<GdnReplayRecords> replay_records;
     std::optional<ops::GdnReplayFoldPlan> replay_fold;
     std::optional<DFlashPersistentState> dflash;
-    qwen3_5::RoundState io;
+    text_arch::RoundState io;
     Tensor prefill_hidden;
     std::optional<Tensor> score_hidden;
     // The head-wide prefill outlet the scoring pass reads (see PersistentLayout::score_sample).
@@ -632,15 +632,15 @@ public:
     std::optional<PinnedHostBuffer> score_topk_log_normalizer_host;
     TokenId* host_tokens = nullptr;
     std::optional<PinnedHostBuffer> ordinary_host;
-    qwen3_5::OrdinaryDecodeIngress* ordinary_host_ingress = nullptr;
-    qwen3_5::OrdinaryDecodeEgress* ordinary_host_egress   = nullptr;
+    text_arch::OrdinaryDecodeIngress* ordinary_host_ingress = nullptr;
+    text_arch::OrdinaryDecodeEgress* ordinary_host_egress   = nullptr;
     std::optional<PinnedHostBuffer> mtp_host;
-    qwen3_5::MtpDecodeIngress* mtp_host_ingress = nullptr;
-    qwen3_5::MtpDecodeEgress* mtp_host_egress   = nullptr;
+    text_arch::MtpDecodeIngress* mtp_host_ingress = nullptr;
+    text_arch::MtpDecodeEgress* mtp_host_egress   = nullptr;
     std::optional<PinnedHostBuffer> dflash_host;
-    qwen3_5::DFlashDecodeIngress* dflash_host_ingress          = nullptr;
-    qwen3_5::DFlashDecodeEgress* dflash_host_egress            = nullptr;
-    qwen3_5::DFlashPrefillIngress* dflash_prefill_host_ingress = nullptr;
+    text_arch::DFlashDecodeIngress* dflash_host_ingress          = nullptr;
+    text_arch::DFlashDecodeEgress* dflash_host_egress            = nullptr;
+    text_arch::DFlashPrefillIngress* dflash_prefill_host_ingress = nullptr;
 
     std::size_t workspace_logical_peak_bytes = 0;
     std::size_t vision_handoff_peak_bytes    = 0;
@@ -1055,5 +1055,5 @@ public:
                         std::span<const runtime::RoundBudget> budgets,
                         runtime::ExecutionTiming* failed_timing, runtime::TokenMaskProvider* masks);
 };
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail
 

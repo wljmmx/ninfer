@@ -19,7 +19,7 @@ class PleTableSource;
 
 } // namespace ninfer::models
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 
 struct TextConfig;
 struct TextWeights;
@@ -49,4 +49,4 @@ open_ple_table(const artifact::Reader& reader, artifact::Binder& binder,
 [[nodiscard]] std::int32_t ple_eos_token(const artifact::Directory& directory);
 
 } // namespace loading
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

@@ -85,7 +85,7 @@ struct Source {
     std::vector<Handle> private_points;
 };
 
-// A checkpoint's KV prefix as raw Host bytes, mirroring qwen3_5::CheckpointExport. The fixture
+// A checkpoint's KV prefix as raw Host bytes, mirroring text_arch::CheckpointExport. The fixture
 // never moves real bytes; this shape exists so restore_from_cache compiles against the import
 // contract, and the fixture's import reads only the page count.
 struct CheckpointExport {
@@ -96,7 +96,7 @@ struct CheckpointExport {
     std::vector<std::byte> kv_bytes;
 };
 
-// Live room in the fixture's main-KV page pool, mirroring qwen3_5::CheckpointPoolHeadroom.
+// Live room in the fixture's main-KV page pool, mirroring text_arch::CheckpointPoolHeadroom.
 struct CheckpointPoolHeadroom {
     std::uint32_t capacity_pages  = 0;
     std::uint32_t available_pages = 0;

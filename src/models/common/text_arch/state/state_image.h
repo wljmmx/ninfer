@@ -15,7 +15,7 @@
 #include <optional>
 #include <vector>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 
 struct DFlashLocalStateSpec {
     std::uint32_t layers   = 0;
@@ -180,4 +180,4 @@ private:
     StateImageHostLayout host_layout_;
 };
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

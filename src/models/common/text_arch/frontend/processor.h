@@ -17,7 +17,7 @@
 #include <utility>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::frontend {
+namespace ninfer::models::text_arch::frontend {
 
 class MediaPreprocessCache;
 
@@ -108,7 +108,7 @@ struct ProcessedInput {
     std::int32_t rope_delta = 0;
     std::vector<VisionItem> vision_items;
     // One immutable row-major [raw_patches, 1536] payload per Vision item.
-    std::vector<std::shared_ptr<const qwen3_5::PreparedMediaPayload>> media_payloads;
+    std::vector<std::shared_ptr<const text_arch::PreparedMediaPayload>> media_payloads;
     std::optional<RewriteCheckpointSpec> rewrite_checkpoint;
     std::vector<std::uint32_t> rewrite_execution_frontiers;
     std::vector<std::optional<std::uint32_t>> message_boundaries;
@@ -160,4 +160,4 @@ private:
     std::shared_ptr<MediaPreprocessCache> media_cache_;
 };
 
-} // namespace ninfer::models::qwen3_5::frontend
+} // namespace ninfer::models::text_arch::frontend

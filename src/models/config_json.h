@@ -36,10 +36,10 @@ void require_members(const Json& value, std::span<const std::string_view> requir
 void refuse_keys(const Json& config, std::initializer_list<std::string_view> keys,
                  std::string_view architecture);
 
-[[nodiscard]] qwen3_5::AttentionConfig attention(const Json& value);
+[[nodiscard]] text_arch::AttentionConfig attention(const Json& value);
 
 // The RoPE subtree: partial rotary width, interleaved MRoPE sections, and - when the run asks for
 // it through NINFER_ROPE_SCALING=yarn - the YaRN table the file carries.
-[[nodiscard]] qwen3_5::RopeConfig rope(const Json& value, std::uint32_t head_dim);
+[[nodiscard]] text_arch::RopeConfig rope(const Json& value, std::uint32_t head_dim);
 
 } // namespace ninfer::models::config_json

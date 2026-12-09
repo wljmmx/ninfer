@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 std::unique_ptr<ple::Stage>
 make_ple_stage(const execution::Parameters& parameters, const DeviceContext& context,
                std::uint32_t prefill_chunk) {
@@ -79,4 +79,4 @@ void PleProgramState::reset_lane(std::int32_t lane, CudaExecutionView execution)
     stage_->reset_slot(lane, execution);
 }
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

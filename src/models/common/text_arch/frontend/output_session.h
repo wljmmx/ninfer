@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 namespace frontend {
 class Tokenizer;
 struct ToolCallOutputContract;
@@ -73,4 +73,4 @@ private:
     friend class Frontend;
 };
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

@@ -15,7 +15,7 @@
 #include <string>
 #include <utility>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 namespace {
 template <class Function>
 auto with_context(const std::string& context, Function&& function) {
@@ -1117,4 +1117,4 @@ Parameters::Parameters(const Model& source, PleTableBinding ple) : model(source)
     }
 }
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

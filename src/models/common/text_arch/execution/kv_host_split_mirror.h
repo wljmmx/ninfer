@@ -43,7 +43,7 @@
 #include <cstring>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 
 namespace cpu_partial = ninfer::ops::detail::softmax_cpu;
 
@@ -360,4 +360,4 @@ private:
     bool mirroring_           = false;
 };
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

@@ -19,7 +19,7 @@
 #include <cstdint>
 #include <span>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 inline constexpr std::int32_t kDecodeShapeClasses[] = {1, 2, 4, 8};
 // Q67/S1: the prefill ladder starts at 16, not at 128. A batch of queued prompts has to be padded up
@@ -148,4 +148,4 @@ constexpr PrefillBatchFit prefill_batch_fit(std::span<const std::uint32_t> remai
     return best;
 }
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

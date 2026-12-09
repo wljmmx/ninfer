@@ -20,7 +20,7 @@ Identity identity() noexcept {
                     .complete             = &complete};
 }
 
-void complete(qwen3_5::TextConfig& config) {
+void complete(text_arch::TextConfig& config) {
     // The residual is four streams: the embedding is expanded once, every block folds its grouped
     // normalized view to a single stream, and the correction splits the product back out. A config
     // without that structure is not this model's text block.
@@ -36,13 +36,13 @@ void complete(qwen3_5::TextConfig& config) {
         throw ArtifactError("Qwen4Exp text config: hc_lowrank must be positive");
     }
     // The routed experts are this family's FFN.
-    if (!std::holds_alternative<qwen3_5::MoeConfig>(config.ffn)) {
+    if (!std::holds_alternative<text_arch::MoeConfig>(config.ffn)) {
         throw ArtifactError("Qwen4Exp text config: the FFN must be a sparse MoE");
     }
 }
 
-qwen3_5::Config parse_config(const artifact::Directory& directory, const LoadOptions& options) {
-    auto config = qwen3_5::parse_config(directory, options);
+text_arch::Config parse_config(const artifact::Directory& directory, const LoadOptions& options) {
+    auto config = text_arch::parse_config(directory, options);
     if (!qwen4_family(config.text.architecture)) {
         throw ArtifactError("Qwen4Exp loader was given a text config declaring " +
                             std::string(architecture_name(config.text.architecture)));

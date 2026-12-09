@@ -21,7 +21,7 @@ std::int32_t positive_dimension(std::uint64_t value, const char* label) {
 
 } // namespace
 
-QsaGeometry qsa_geometry(const qwen3_5::TextConfig& config) {
+QsaGeometry qsa_geometry(const text_arch::TextConfig& config) {
     QsaGeometry geometry;
     if (config.indexed_attention_layers == 0) { return geometry; }
     if (!config.indexer || !config.attention) {
@@ -117,7 +117,7 @@ std::size_t qsa_sparse_gqa_workspace_bytes(const QsaPlanInputs& inputs) {
                                                         inputs.gqa, inputs.execution);
 }
 
-QsaPlanInputs qsa_plan_inputs(const qwen3_5::TextConfig& config, std::int32_t first,
+QsaPlanInputs qsa_plan_inputs(const text_arch::TextConfig& config, std::int32_t first,
                               std::int32_t last, std::int32_t batch, KvCacheStorage storage,
                               std::uint32_t visible_tokens, DeviceExecutionView execution) {
     if (!config.indexer) { throw std::invalid_argument("qsa plan: the layer has no indexer"); }

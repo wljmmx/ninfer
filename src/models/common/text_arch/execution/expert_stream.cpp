@@ -26,7 +26,7 @@
 #include <limits>
 #include <stdexcept>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 namespace {
 
 // One read of the switch per process: the fill path asks this on every layer, and a getenv scan
@@ -8995,7 +8995,7 @@ std::span<const std::int32_t> ExpertStream::devroute_miss_keys() const noexcept 
                                          static_cast<std::size_t>(devroute_miss_capacity_));
 }
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution
 
 
 

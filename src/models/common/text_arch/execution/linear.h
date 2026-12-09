@@ -5,7 +5,7 @@
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/linear_swiglu.h"
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 inline void project(const Tensor& input, const LinearParameters& p, Tensor& output,
                     WorkspaceArena& workspace, cudaStream_t stream) {
@@ -25,4 +25,4 @@ inline void project_swiglu(const Tensor& input, const LinearParameters& p, Tenso
     ops::linear_swiglu(input, p.weight, output, p.policy, workspace, stream);
 }
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

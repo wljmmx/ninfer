@@ -47,7 +47,7 @@ namespace {
 
 using namespace ninfer;
 using namespace ninfer::test::artifact_fixture;
-namespace qwen = ninfer::models::qwen3_5;
+namespace qwen = ninfer::models::text_arch;
 using models::Architecture;
 
 constexpr std::uint32_t kHidden           = 2560;

@@ -51,7 +51,7 @@
 
 using namespace ninfer;
 using namespace ninfer::test;
-namespace qwen = ninfer::models::qwen3_5::execution;
+namespace qwen = ninfer::models::text_arch::execution;
 namespace packed_weight = ninfer::test::quantized_weight;
 
 namespace {

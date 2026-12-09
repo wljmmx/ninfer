@@ -6,7 +6,7 @@
 
 #include <stdexcept>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 namespace {
 
 void copy_i32(const std::int32_t* source, Tensor& destination, cudaStream_t stream) {
@@ -21,7 +21,7 @@ void copy_i32(const std::int32_t* source, Tensor& destination, cudaStream_t stre
 } // namespace
 
 void scatter_shifted_visual_embeddings(Tensor& input_embeddings, const Tensor& visual_embeddings,
-                                       const qwen3_5::MtpVisualOverlap& overlap,
+                                       const text_arch::MtpVisualOverlap& overlap,
                                        Tensor& destination_indices, cudaStream_t stream) {
     if (overlap.empty() || destination_indices.dtype != DType::I32 ||
         destination_indices.ne[0] != static_cast<std::int32_t>(overlap.size())) {
@@ -34,4 +34,4 @@ void scatter_shifted_visual_embeddings(Tensor& input_embeddings, const Tensor& v
     ops::scatter(embeddings, destination_indices, input_embeddings, stream);
 }
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

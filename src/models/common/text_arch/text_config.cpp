@@ -5,7 +5,7 @@
 
 #include <string>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 
 using artifact::ArtifactError;
 
@@ -49,4 +49,4 @@ TextConfig parse_text_config(Architecture architecture, const artifact::Json& va
     return out;
 }
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

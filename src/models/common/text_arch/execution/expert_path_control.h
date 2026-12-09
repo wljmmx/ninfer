@@ -60,7 +60,7 @@
 #include <cstdint>
 #include <cstdlib>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 struct PolicySignals {
     double fetch_us             = 0.0; // host waiting for this layer's routes
@@ -1262,4 +1262,4 @@ inline PolicyController& policy_controller() {
     return state;
 }
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

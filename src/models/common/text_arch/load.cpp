@@ -8,7 +8,7 @@
 #include <cstdlib>
 #include <utility>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 
 struct LoadPlan::Impl {
     Config config;
@@ -184,9 +184,9 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     // The PLE table is opened here, while the artifact's object tables are still reachable. The
     // source owns its own read handles, so the plan - not the caller - decides its lifetime.
     if (text.ple) {
-        out->ple_table = qwen3_5::loading::open_ple_table(
+        out->ple_table = text_arch::loading::open_ple_table(
             reader, binder, out->pending, out->weights.text, text);
-        out->ple_eos   = qwen3_5::loading::ple_eos_token(reader.directory());
+        out->ple_eos   = text_arch::loading::ple_eos_token(reader.directory());
     }
     out->materialization = std::move(binder).finish();
     out->info.name       = reader.directory().metadata.value(
@@ -217,4 +217,4 @@ std::unique_ptr<Model> load_model(const std::filesystem::path& path, LoadOptions
     return materialize_model(plan_load(reader, options), device, observer);
 }
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

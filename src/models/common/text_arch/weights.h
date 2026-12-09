@@ -11,7 +11,7 @@
 #include <variant>
 #include <vector>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 
 struct WeightId {
     std::size_t index                          = std::numeric_limits<std::size_t>::max();
@@ -167,4 +167,4 @@ struct ModelWeights {
     std::optional<ProposalWeights> proposal;
 };
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

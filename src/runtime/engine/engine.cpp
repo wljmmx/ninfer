@@ -101,14 +101,14 @@ std::uint32_t resident_page_groups_of(const runtime::KvCapacityResolution& resol
 class PreparedPrompt::Impl {
 public:
     Impl(PromptSummary prompt_summary, PromptPreparationStats preparation, SamplingMode mode,
-         models::qwen3_5::PreparedPrompt prepared)
+         models::text_arch::PreparedPrompt prepared)
         : summary(std::move(prompt_summary)), prepare(std::move(preparation)), sampling_mode(mode),
           value(std::move(prepared)) {}
 
     PromptSummary summary;
     PromptPreparationStats prepare;
     SamplingMode sampling_mode = SamplingMode::Thinking;
-    models::qwen3_5::PreparedPrompt value;
+    models::text_arch::PreparedPrompt value;
 };
 
 PreparedPrompt::PreparedPrompt() noexcept                            = default;
@@ -854,8 +854,8 @@ template <class CoreState>
 
 Engine::ControllerControlState Engine::apply_controller_mode(std::string_view mode) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    models::qwen3_5::execution::ModeBundle bundle;
-    if (!models::qwen3_5::execution::parse_mode_bundle(mode, bundle)) {
+    models::text_arch::execution::ModeBundle bundle;
+    if (!models::text_arch::execution::parse_mode_bundle(mode, bundle)) {
         throw std::invalid_argument("controller mode must be auto|stable|performance");
     }
     return std::visit(
@@ -866,7 +866,7 @@ Engine::ControllerControlState Engine::apply_controller_mode(std::string_view mo
                 request.mode                = static_cast<int>(bundle.mode);
                 request.freeze_valid        = true;
                 request.freeze_keep_initial =
-                    bundle.freeze == models::qwen3_5::execution::FreezeChoice::KeepInitial;
+                    bundle.freeze == models::text_arch::execution::FreezeChoice::KeepInitial;
                 const std::uint64_t sequence = core->park_control(request);
                 const bool applied =
                     core->wait_control(sequence, std::chrono::milliseconds{1000});
@@ -887,7 +887,7 @@ Engine::ControllerControlState
 Engine::apply_expert_freeze_policy(const ExpertFreezePolicy& policy) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     std::string reason;
-    if (!models::qwen3_5::execution::freeze_policy_in_range(policy.freeze_after,
+    if (!models::text_arch::execution::freeze_policy_in_range(policy.freeze_after,
                                                             policy.reselect_after, &reason)) {
         throw std::invalid_argument(reason);
     }

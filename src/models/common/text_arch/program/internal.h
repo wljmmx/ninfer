@@ -5,15 +5,15 @@
 
 #include <cstdint>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 
 inline constexpr std::uint32_t kPrefillChunkAlignment    = 128;
 inline constexpr std::uint32_t kMaximumMtpDraftTokens    = 15;
 inline constexpr std::uint32_t kMaximumDFlashDraftTokens = 15;
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 struct ContractAccess {
     static void constraint_failed(PendingBatch& pending, std::size_t row, bool failed) {
         pending.constraint_failed_.at(row) = failed;
@@ -80,4 +80,4 @@ struct ContractAccess {
     return backend == SpeculativeBackend::DFlash ? main_frontier : 0U;
 }
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

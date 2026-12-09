@@ -17,7 +17,7 @@
 #include <span>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::text_arch::execution {
 
 using detail::VisionWorkspacePlan;
 using detail::VisionPrefillPlan;
@@ -26,7 +26,7 @@ using detail::VisionHandoffState;
 
 struct VisionItemView {
     std::span<const std::uint16_t> patches;
-    const qwen3_5::VisionItemControl* control = nullptr;
+    const text_arch::VisionItemControl* control = nullptr;
 };
 
 class VisionContext {
@@ -57,7 +57,7 @@ private:
 
 struct VisionChunk {
     std::int32_t length                       = 0;
-    const qwen3_5::VisionItemControl* control = nullptr;
+    const text_arch::VisionItemControl* control = nullptr;
     Tensor embeddings;
 };
 
@@ -65,7 +65,7 @@ class VisionPrefillSession {
 public:
     VisionPrefillSession(DeviceContext& device, const execution::Parameters& parameters,
                          DeviceSpan workspace, const VisionWorkspacePlan& workspace_plan,
-                         const qwen3_5::PreparedPromptData& prompt, const VisionPrefillPlan& plan,
+                         const text_arch::PreparedPromptData& prompt, const VisionPrefillPlan& plan,
                          VisionHandoffState& handoff, std::size_t& handoff_peak_bytes);
     ~VisionPrefillSession();
 
@@ -88,7 +88,7 @@ private:
     DeviceContext& device_;
     DeviceSpan workspace_;
     const VisionWorkspacePlan& workspace_plan_;
-    const qwen3_5::PreparedPromptData& prompt_;
+    const text_arch::PreparedPromptData& prompt_;
     const VisionPrefillPlan& plan_;
     VisionHandoffState& handoff_;
     std::size_t& handoff_peak_bytes_;
@@ -99,4 +99,4 @@ private:
     std::vector<CudaEventTimer> timers_;
 };
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::text_arch::execution

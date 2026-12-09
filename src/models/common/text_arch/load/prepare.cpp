@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace ninfer::models::qwen3_5::loading {
+namespace ninfer::models::text_arch::loading {
 namespace {
 
 // One artifact binding may hold every expert of a bank; a per-expert parameter is then the
@@ -197,4 +197,4 @@ std::vector<BoundWeight> resolve_weights(std::vector<PendingWeight>&& pending,
     return out;
 }
 
-} // namespace ninfer::models::qwen3_5::loading
+} // namespace ninfer::models::text_arch::loading

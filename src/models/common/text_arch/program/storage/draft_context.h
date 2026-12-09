@@ -8,11 +8,11 @@
 
 #include <cstdint>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 
 struct DFlashPersistentState {
     CyclicKVCache& local;
-    std::optional<qwen3_5::PagedKVCache> full;
+    std::optional<text_arch::PagedKVCache> full;
     Tensor prefill_features;
     Tensor prefill_positions;
     Tensor pending_features;
@@ -26,4 +26,4 @@ struct DFlashPersistentState {
                                  cudaStream_t stream);
 };
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

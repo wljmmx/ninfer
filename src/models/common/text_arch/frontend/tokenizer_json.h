@@ -6,7 +6,7 @@
 #include <utility>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::frontend::detail {
+namespace ninfer::models::text_arch::frontend::detail {
 
 // Maintenance note: keep large documents off the nlohmann DOM. The DOM builds one basic_json per
 // value, and on this artifact the growth of that container is what faulted at startup (an AV
@@ -85,4 +85,4 @@ struct TokenizerJson {
 // fills `error` on malformed input or an unsupported shape.
 bool parse_tokenizer_json(std::string_view text, TokenizerJson& out, std::string& error);
 
-} // namespace ninfer::models::qwen3_5::frontend::detail
+} // namespace ninfer::models::text_arch::frontend::detail

@@ -14,7 +14,7 @@ namespace {
 using Json = nlohmann::ordered_json;
 using namespace ninfer;
 using namespace ninfer::serve;
-namespace fi = ninfer::models::qwen3_5::frontend;
+namespace fi = ninfer::models::text_arch::frontend;
 
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);

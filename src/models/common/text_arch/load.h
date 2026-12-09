@@ -15,7 +15,7 @@ namespace ninfer::models::ple {
 class TableSource;
 } // namespace ninfer::models::ple
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 
 // Cold load plan borrows its Reader until materialization. Its selected Host bytes and parsed
 // resources already have owners; no Program or device allocation is needed for plan_load.
@@ -60,4 +60,4 @@ private:
                                                 LoadOptions options, DeviceContext& device,
                                                 const StartupObserver* observer = nullptr);
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

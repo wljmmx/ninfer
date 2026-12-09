@@ -14,7 +14,7 @@
 #include <cstdint>
 #include <span>
 
-namespace execution = ninfer::models::qwen3_5::execution;
+namespace execution = ninfer::models::text_arch::execution;
 
 namespace {
 

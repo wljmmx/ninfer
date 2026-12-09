@@ -16,7 +16,7 @@
 #include <map>
 #include <optional>
 
-namespace ninfer::models::qwen3_5::frontend {
+namespace ninfer::models::text_arch::frontend {
 namespace {
 using Json     = nlohmann::ordered_json;
 using Contract = ToolCallOutputContract;
@@ -200,4 +200,4 @@ compile_tool_grammar(text::GrammarCompiler& compiler, const Contract& contract,
             ? nullptr
             : make_tool_name_constraint(compiler.vocabulary(), reasoning_close, body.has_value()));
 }
-} // namespace ninfer::models::qwen3_5::frontend
+} // namespace ninfer::models::text_arch::frontend

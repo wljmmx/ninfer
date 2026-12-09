@@ -10,7 +10,7 @@
 #include <unordered_set>
 #include <utility>
 
-namespace ninfer::models::qwen3_5::frontend {
+namespace ninfer::models::text_arch::frontend {
 namespace {
 
 using Json                = nlohmann::json;
@@ -723,4 +723,4 @@ ParsedToolCallOutput parse_qwen_tool_call_output(const std::string& text, std::s
     return result;
 }
 
-} // namespace ninfer::models::qwen3_5::frontend
+} // namespace ninfer::models::text_arch::frontend

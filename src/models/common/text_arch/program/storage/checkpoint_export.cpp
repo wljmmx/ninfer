@@ -5,7 +5,7 @@
 #include <cstring>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 
 // Export copies a checkpoint's KV prefix out, page by page, from whichever replica still holds it.
 // The three cases are all real:
@@ -128,4 +128,4 @@ CheckpointPoolHeadroom ProgramImpl::checkpoint_pool_headroom() const {
                                   .available_pages = pool.available_pages()};
 }
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

@@ -718,7 +718,7 @@ private:
             remaining[queued++] = pending_.front()->prompt_summary.prompt_tokens;
         }
         if (queued <= 1) { return true; }
-        const auto fit = models::qwen3_5::execution::prefill_batch_fit(
+        const auto fit = models::text_arch::execution::prefill_batch_fit(
             std::span<const std::uint32_t>(remaining.data(), queued));
         return fit.width == 0 || fit.lanes == queued;
     }
@@ -1206,7 +1206,7 @@ private:
 
     void note_kv_residency_wait(const std::shared_ptr<Request>& request,
                                 std::uint32_t prompt_tokens, std::uint32_t request_tokens,
-                                const models::qwen3_5::Program::KvResidencyBudget& budget) {
+                                const models::text_arch::Program::KvResidencyBudget& budget) {
         ++request->residency_waits;
         // One line per request, not one per pass: a wait that lasts is reported by the queue timeout,
         // which already names the request, its prompt and the work still ahead of it.
@@ -2391,11 +2391,11 @@ public:
             request = pending_control_;
             control_pending_.store(false, std::memory_order_release);
         }
-        using models::qwen3_5::execution::param_bus;
+        using models::text_arch::execution::param_bus;
         std::string detail = "applied";
         if (request.mode >= 0) {
             const auto mode = static_cast<ninfer::ControllerMode>(request.mode);
-            models::qwen3_5::execution::policy_controller().mode = mode;
+            models::text_arch::execution::policy_controller().mode = mode;
             // The same value in the process-wide cell: the [bus] panel and every other reader
             // print the mode in force, so a control-plane change must move the cell too or the
             // two panels would name different deployments in the same process.
@@ -2435,7 +2435,7 @@ public:
     // `detail == nullptr` likewise keeps the last detail line.
     void publish_control_state(const char* detail, std::uint64_t sequence) {
         ControlState next;
-        next.mode                   = static_cast<int>(models::qwen3_5::execution::policy_controller().mode);
+        next.mode                   = static_cast<int>(models::text_arch::execution::policy_controller().mode);
         next.freeze_after           = freeze_after_;
         next.freeze_reselect        = freeze_reselect_;
         next.freeze_thaw_on_request = freeze_thaw_;
@@ -2473,14 +2473,14 @@ public:
             // A moved layout invalidates every captured layer graph - the baked offset-table
             // addresses are the exact illegal-address trap expert_cache.cpp's resize note
             // describes - so they are dropped here and the next layer captures fresh.
-            models::qwen3_5::execution::discard_layer_graph_captures();
-            models::qwen3_5::execution::param_bus().note_value("expert_pool_mb", after_mb);
+            models::text_arch::execution::discard_layer_graph_captures();
+            models::text_arch::execution::param_bus().note_value("expert_pool_mb", after_mb);
             std::fprintf(stderr,
                          "[ctl] expert pool %.0f -> %.0f MiB (controller slow dial, idle window)\n",
                          from_mb, after_mb);
             std::fflush(stderr);
         } catch (const std::exception& error) {
-            models::qwen3_5::execution::param_bus().note_value("expert_pool_mb", from_mb);
+            models::text_arch::execution::param_bus().note_value("expert_pool_mb", from_mb);
             std::fprintf(stderr,
                          "[ctl] expert pool resize refused: %s (capacity stays %.0f MiB)\n",
                          error.what(), from_mb);
@@ -2498,13 +2498,13 @@ public:
         const std::uint32_t before = instance_.program->physical_usage().capacity.main_kv_pages;
         try {
             const std::uint32_t after = resize_kv_pages_checked(target);
-            models::qwen3_5::execution::param_bus().note_value("kv_pages", after);
+            models::text_arch::execution::param_bus().note_value("kv_pages", after);
             std::fprintf(stderr,
                          "[ctl] kv pages %u -> %u (controller slow dial, idle window)\n", before,
                          after);
             std::fflush(stderr);
         } catch (const std::exception& error) {
-            models::qwen3_5::execution::param_bus().note_value("kv_pages", before);
+            models::text_arch::execution::param_bus().note_value("kv_pages", before);
             std::fprintf(stderr,
                          "[ctl] kv resize refused: %s (capacity stays %u pages)\n", error.what(),
                          before);
@@ -3812,16 +3812,16 @@ private:
         // registration and every later write are race-free by construction. Until this runs, the
         // concurrency actuator stays shadow - which is exactly right for every caller that is
         // not this engine (the single-threaded CLI, perplexity, tests).
-        models::qwen3_5::execution::param_bus().attach_applier(
+        models::text_arch::execution::param_bus().attach_applier(
             "concurrency", max_concurrency_, 1.0, static_cast<double>(max_concurrency_),
             [this](double value) { return apply_active_concurrency(value); });
-        models::qwen3_5::execution::param_bus().note_value("lanes", max_concurrency_);
+        models::text_arch::execution::param_bus().note_value("lanes", max_concurrency_);
         // 13.5: the merged prefill's executor, on the same thread and for the same reason. It is
         // attached only when the environment has not pinned the state: a pinned arm must not be
         // merged into by the controller, and without an applier the actuator stays a shadow that
         // reports what it would do.
         if (!prefill_merge_pinned_) {
-            models::qwen3_5::execution::param_bus().attach_applier(
+            models::text_arch::execution::param_bus().attach_applier(
                 "prefill_merge", prefill_merge_active() ? 1.0 : 0.0, 0.0, 1.0,
                 [this](double value) { return apply_prefill_merge(value); });
         }
@@ -3831,7 +3831,7 @@ private:
         // 1024..19456 MiB; the executor only parks a target, the worker applies it when idle.
         const double pool_mb = static_cast<double>(instance_.expert_pool_capacity() >> 20);
         if (pool_mb > 0.0) {
-            models::qwen3_5::execution::param_bus().attach_applier(
+            models::text_arch::execution::param_bus().attach_applier(
                 "expert_pool_mb", pool_mb, 1024.0, 19456.0,
                 [this](double value) { return park_expert_pool_resize(value); });
             std::fprintf(stderr, "[ctl] expert pool dial attached at %.0f MiB\n", pool_mb);
@@ -3846,7 +3846,7 @@ private:
         if (kv_edge > 0) {
             const double floor_pages =
                 std::max(16.0, static_cast<double>(kv_edge) / 4.0);
-            models::qwen3_5::execution::param_bus().attach_applier(
+            models::text_arch::execution::param_bus().attach_applier(
                 "kv_pages", static_cast<double>(kv_edge), floor_pages,
                 static_cast<double>(kv_edge),
                 [this](double value) { return park_kv_resize_pages(value); });
@@ -3857,14 +3857,14 @@ private:
         // The construction-time whole-step graph decision, mirrored for print (the [bus] row is        // no-executor by the honest register): expert_pool_pinned is set from graph_ok in
         // model_instance.cpp, and a pinned pool is exactly the state a captured decode graph
         // froze its offsets against.
-        models::qwen3_5::execution::param_bus().note_value(
+        models::text_arch::execution::param_bus().note_value(
             "graph_on", instance_.expert_pool_pinned ? 1.0 : 0.0);
         // T131: the control plane's starting view. initial_freeze_* is the policy this process
         // configured (the bus read the environment once, at construction); auto/stable's bundle
         // restores exactly this value. Publishing here also means a GET before any write answers
         // the worker's real mode instead of a guess.
         {
-            auto& bus = models::qwen3_5::execution::param_bus();
+            auto& bus = models::text_arch::execution::param_bus();
             const auto clamp_u32 = [](double value) {
                 return value <= 0.0 ? 0U : static_cast<std::uint32_t>(value);
             };
@@ -3939,12 +3939,12 @@ private:
             // The frozen flag moves on its own clock (the freeze rule installs/thaws after 32
             // layers), so the published state is refreshed on the same window beat instead of
             // only when someone writes. Cheap: one modulo and one small copy per round.
-            if (models::qwen3_5::execution::param_bus().layers() % 32 == 0) {
+            if (models::text_arch::execution::param_bus().layers() % 32 == 0) {
                 publish_control_state(nullptr, 0);
                 // 13.4: hand the KV dial this window's occupancy peak (see publish_runtime_stats)
                 // and start a fresh window. One observation per window, on the thread that owns
                 // both the controller and the pool counters.
-                models::qwen3_5::execution::policy_controller().observe_kv_pool(kv_window_peak_);
+                models::text_arch::execution::policy_controller().observe_kv_pool(kv_window_peak_);
                 kv_window_peak_ = 0.0;
             }
             std::unique_lock execution_lock(execution_mutex_);
@@ -3959,7 +3959,7 @@ private:
                     for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
                         if (slots_[lane]) { ++busy_lanes; }
                     }
-                    models::qwen3_5::execution::policy_controller().observe_lanes(busy_lanes);
+                    models::text_arch::execution::policy_controller().observe_lanes(busy_lanes);
                 }
                 set_host_work_class(HostWorkClass::Control);
                 auto boundary = begin_host_phase();
@@ -4115,7 +4115,7 @@ private:
                     set_host_work_class(HostWorkClass::Control);
                     // v8 9.3: control rounds are decode-family work for the serial rule's
                     // purposes (spec-decode tokens, one layer pass = one token).
-                    models::qwen3_5::execution::policy_controller().observe_prefill(false);
+                    models::text_arch::execution::policy_controller().observe_prefill(false);
                     run_control_batch(controls);
                     executed = true;
                 }
@@ -4163,7 +4163,7 @@ private:
                     // v8 9.3: the serial rule is decided and verified on decode measurements
                     // only; a prefill layer pass carries a whole chunk and its interval reads as
                     // a fraction-of-a-token tps. This is the decode dispatch's own marker.
-                    models::qwen3_5::execution::policy_controller().observe_prefill(false);
+                    models::text_arch::execution::policy_controller().observe_prefill(false);
                     worker_phase_ = "decode round";
                     run_decode_round(decode, cancelled);
                     executed = true;
@@ -4202,7 +4202,7 @@ private:
                 std::size_t engine_state = 0;
                 std::size_t capture_held = 0;
                 std::size_t bound_ready  = 0;
-                models::qwen3_5::execution::PrefillBatchFit fit{};
+                models::text_arch::execution::PrefillBatchFit fit{};
                 ++scheduling_pass_;
                 if (max_concurrency_ > 1) {
                     std::array<std::uint32_t, kMaximumConcurrency> remaining{};
@@ -4215,10 +4215,10 @@ private:
                         ++bound_ready;
                         remaining[queued++] = left;
                     }
-                    fit = models::qwen3_5::execution::prefill_batch_fit(
+                    fit = models::text_arch::execution::prefill_batch_fit(
                         std::span<const std::uint32_t>(remaining.data(), queued));
                     {
-                        auto& control = models::qwen3_5::execution::policy_controller();
+                        auto& control = models::text_arch::execution::policy_controller();
                         // How many requests have prefill work but no row yet: the merge's bootstrap.
                         // Counted even when no row exists yet - that is exactly the state the
                         // bootstrap exists for, and gating the observation on `queued != 0` is what
@@ -4373,7 +4373,7 @@ private:
                 {
                     const std::uint32_t turns =
                         ninfer::controller_residency_policy(
-                            models::qwen3_5::execution::policy_controller().mode)
+                            models::text_arch::execution::policy_controller().mode)
                             .decode_turns_per_prefill;
                     if (turns > 1) {
                         bool decode_waiting = false;
@@ -4446,7 +4446,7 @@ private:
                 } else if (const auto lane = scheduler_.next_prefill(prefill_slots, max_concurrency_)) {
                     // v8 9.3: prefill/replay dispatch - the layers this pass runs are prefill
                     // layers, whatever the serial rule thinks of the traffic.
-                    models::qwen3_5::execution::policy_controller().observe_prefill(true);
+                    models::text_arch::execution::policy_controller().observe_prefill(true);
                     const auto request = slots_[*lane];
                     set_host_work_class(HostWorkClass::Prefill);
                     if (request->is_replaying()) {

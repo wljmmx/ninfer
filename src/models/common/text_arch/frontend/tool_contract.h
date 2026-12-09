@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace ninfer::models::qwen3_5::frontend {
+namespace ninfer::models::text_arch::frontend {
 
 // Immutable declarations and parameter codecs shared by the grammar builder and output decoder.
 struct ToolCallOutputContract {
@@ -62,4 +62,4 @@ build_tool_call_output_contract(std::span<const std::string> tool_jsons);
 select_tool_call_contract(const std::shared_ptr<const ToolCallOutputContract>& declarations,
                           const ToolChoice& choice);
 
-} // namespace ninfer::models::qwen3_5::frontend
+} // namespace ninfer::models::text_arch::frontend

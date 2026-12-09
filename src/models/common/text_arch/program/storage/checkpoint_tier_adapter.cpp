@@ -6,7 +6,7 @@
 #include <cstdio>
 #include <vector>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 namespace {
 
 core::TierCheckpointPayload to_payload(const CheckpointExport& kv,
@@ -87,9 +87,9 @@ bool tier_round_trip_ok(core::KvTier& tier, const core::KvBlockKey& key, const C
            back_state.hidden == state.hidden && back_state.bytes == state.bytes;
 }
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch
 
-namespace ninfer::models::qwen3_5::detail {
+namespace ninfer::models::text_arch::detail {
 
 bool ProgramImpl::tier_selftest() {
     if (!kv_tier) { return false; }
@@ -115,4 +115,4 @@ bool ProgramImpl::tier_selftest() {
     return ok;
 }
 
-} // namespace ninfer::models::qwen3_5::detail
+} // namespace ninfer::models::text_arch::detail

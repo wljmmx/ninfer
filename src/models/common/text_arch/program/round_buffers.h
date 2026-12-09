@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <optional>
 
-namespace ninfer::models::qwen3_5 {
+namespace ninfer::models::text_arch {
 
 // Keep the MTP draft capacity in lockstep with kMaximumMtpDraftTokens (internal.h)
 // and the DFlash draft capacity: every std::array below derives its size from
@@ -376,4 +376,4 @@ struct RoundState {
     RoundState(DeviceSpan backing, const RoundStateLayout& layout);
 };
 
-} // namespace ninfer::models::qwen3_5
+} // namespace ninfer::models::text_arch

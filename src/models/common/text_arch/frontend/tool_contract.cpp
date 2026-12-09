@@ -12,7 +12,7 @@
 #include <string_view>
 #include <utility>
 
-namespace ninfer::models::qwen3_5::frontend {
+namespace ninfer::models::text_arch::frontend {
 namespace {
 using Json                = nlohmann::ordered_json;
 using Contract            = ToolCallOutputContract;
@@ -299,4 +299,4 @@ select_tool_call_contract(const std::shared_ptr<const ToolCallOutputContract>& d
     }
     return selected;
 }
-} // namespace ninfer::models::qwen3_5::frontend
+} // namespace ninfer::models::text_arch::frontend
