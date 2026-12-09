@@ -497,35 +497,140 @@ __device__ __forceinline__ void warp_row_dot_two(int type, const std::uint8_t* r
     vb = __shfl_sync(0xffffffffu, b, 0);
 }
 
+// Two row dots from DIFFERENT slots in flight: unlike `warp_row_dot_two` the dots do not share an
+// activation, so each keeps its own x pointer, but each lane still walks its groups in the same
+// lane order and the shuffle trees are the same, so both values are bit for bit what two serial
+// `warp_row_dot` calls produce. This is the decode down pass's ILP lever: K = intermediate = 640
+// is 20 groups over 32 lanes, so one dot is one dependent chain plus a 5-step shuffle; two slots'
+// chains interleave and the slot loop's serial depth halves. The caller folds the two values with
+// the same fused multiply adds in the same slot order (`__fmaf_rn`, matching the serial statement's
+// sm_89 SASS FFMA), so the sum is unchanged to the last bit.
+__device__ __forceinline__ void warp_row_dot_two_slots(int type, const std::uint8_t* row_a,
+                                                       const std::uint8_t* row_b,
+                                                       const __nv_bfloat16* xa,
+                                                       const __nv_bfloat16* xb, int k,
+                                                       int groups_per_block, int type_bytes,
+                                                       float& va, float& vb) {
+    const int lane   = threadIdx.x & 31;
+    const int groups = k / 32;
+    float a          = 0.0f;
+    float b          = 0.0f;
+    for (int group = lane; group < groups; group += 32) {
+        const std::size_t block = std::size_t(group / groups_per_block) * std::size_t(type_bytes);
+        a += dot32_at(type, row_a + block, group % groups_per_block,
+                      load_x32(xa + std::size_t(group) * 32));
+        b += dot32_at(type, row_b + block, group % groups_per_block,
+                      load_x32(xb + std::size_t(group) * 32));
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        a += __shfl_down_sync(0xffffffffu, a, offset);
+        b += __shfl_down_sync(0xffffffffu, b, offset);
+    }
+    va = __shfl_sync(0xffffffffu, a, 0);
+    vb = __shfl_sync(0xffffffffu, b, 0);
+}
+
 __global__ void routed_swiglu_down_kernel(const __nv_bfloat16* products, int hidden,
                                           int intermediate, ExpertBanks banks,
                                           const std::int32_t* ids, const float* coefficients,
                                           int top_k, int experts, ExpertSubsetKind subset_kind,
                                           const std::int32_t* mask, MoeEpilogue mode, void* out_any,
                                           int out_fp32, int tile,
-                                          const std::int32_t* route_index) {
+                                          const std::int32_t* route_index, int down_ilp) {
     const int token = blockIdx.y;
     const int lane  = threadIdx.x & 31;
     const int warp  = threadIdx.x >> 5;
     const int warps = blockDim.x >> 5;
     const int begin = blockIdx.x * tile;
     const int end   = min(begin + tile, hidden);
+    // Opt-in (NINFER_MOE_DOWN_ILP, decided on the host): two slots' dots in flight. Bit-exact by
+    // construction - each dot keeps warp_row_dot's lane->group map and shuffle tree, and the two
+    // values are folded with the same slot-ordered fused multiply adds the serial loop performs
+    // (`__fmaf_rn` is the FFMA the serial statement compiles to). Default off: one-binary A/B.
     for (int d = begin + warp; d < end; d += warps) {
         float acc = 0.0f;
-        for (int slot = 0; slot < top_k; ++slot) {
-            const int expert = ids[token * top_k + slot];
-            if (expert < 0 || expert >= experts || !participates(subset_kind, mask, expert)) {
-                continue;
+        if (down_ilp != 0) {
+            const std::size_t base = std::size_t(token) * std::size_t(top_k);
+            int slot = 0;
+            for (; slot + 1 < top_k; slot += 2) {
+                const int expert_a = ids[base + slot];
+                const int expert_b = ids[base + slot + 1];
+                const bool valid_a = expert_a >= 0 && expert_a < experts &&
+                                     participates(subset_kind, mask, expert_a);
+                const bool valid_b = expert_b >= 0 && expert_b < experts &&
+                                     participates(subset_kind, mask, expert_b);
+                if (!valid_a && !valid_b) { continue; }
+                if (valid_a && valid_b) {
+                    int64_t row_a          = 0;
+                    int64_t row_b          = 0;
+                    const std::uint8_t* ra = expert_base(banks.down, expert_a, row_a);
+                    const std::uint8_t* rb = expert_base(banks.down, expert_b, row_b);
+                    const std::size_t pa =
+                        route_index != nullptr ? std::size_t(route_index[base + slot]) : base + slot;
+                    const std::size_t pb =
+                        route_index != nullptr ? std::size_t(route_index[base + slot + 1])
+                                               : base + slot + 1;
+                    float va = 0.0f;
+                    float vb = 0.0f;
+                    warp_row_dot_two_slots(
+                        banks.down.type, ra + std::size_t(d) * std::size_t(row_a),
+                        rb + std::size_t(d) * std::size_t(row_b),
+                        products + pa * std::size_t(intermediate),
+                        products + pb * std::size_t(intermediate), intermediate,
+                        banks.down.groups_per_block, banks.down.type_bytes, va, vb);
+                    acc = __fmaf_rn(coefficients[base + slot], va, acc);
+                    acc = __fmaf_rn(coefficients[base + slot + 1], vb, acc);
+                    continue;
+                }
+                const int expert = valid_a ? expert_a : expert_b;
+                const int use    = valid_a ? slot : slot + 1;
+                int64_t down_row = 0;
+                const std::uint8_t* r = expert_base(banks.down, expert, down_row);
+                const std::size_t packed = route_index != nullptr
+                                               ? std::size_t(route_index[base + use])
+                                               : base + use;
+                acc = __fmaf_rn(coefficients[base + use],
+                                warp_row_dot(banks.down.type,
+                                             r + std::size_t(d) * std::size_t(down_row),
+                                             products + packed * std::size_t(intermediate),
+                                             intermediate, banks.down.groups_per_block,
+                                             banks.down.type_bytes),
+                                acc);
             }
-            int64_t down_row      = 0;
-            const std::uint8_t* r = expert_base(banks.down, expert, down_row);
-            const std::size_t row     = std::size_t(token) * top_k + slot;
-            const std::size_t packed  = route_index != nullptr ? std::size_t(route_index[row]) : row;
-            const __nv_bfloat16* src  = products + packed * std::size_t(intermediate);
-            acc += coefficients[token * top_k + slot] *
-                   warp_row_dot(banks.down.type, r + std::size_t(d) * std::size_t(down_row), src,
-                                intermediate, banks.down.groups_per_block,
-                                banks.down.type_bytes);
+            if (slot < top_k) {
+                const int expert = ids[base + slot];
+                if (expert >= 0 && expert < experts && participates(subset_kind, mask, expert)) {
+                    int64_t down_row = 0;
+                    const std::uint8_t* r = expert_base(banks.down, expert, down_row);
+                    const std::size_t packed = route_index != nullptr
+                                                   ? std::size_t(route_index[base + slot])
+                                                   : base + slot;
+                    acc = __fmaf_rn(coefficients[base + slot],
+                                    warp_row_dot(banks.down.type,
+                                                 r + std::size_t(d) * std::size_t(down_row),
+                                                 products + packed * std::size_t(intermediate),
+                                                 intermediate, banks.down.groups_per_block,
+                                                 banks.down.type_bytes),
+                                    acc);
+                }
+            }
+        } else {
+            for (int slot = 0; slot < top_k; ++slot) {
+                const int expert = ids[token * top_k + slot];
+                if (expert < 0 || expert >= experts || !participates(subset_kind, mask, expert)) {
+                    continue;
+                }
+                int64_t down_row      = 0;
+                const std::uint8_t* r = expert_base(banks.down, expert, down_row);
+                const std::size_t row     = std::size_t(token) * top_k + slot;
+                const std::size_t packed  = route_index != nullptr ? std::size_t(route_index[row]) : row;
+                const __nv_bfloat16* src  = products + packed * std::size_t(intermediate);
+                acc += coefficients[token * top_k + slot] *
+                       warp_row_dot(banks.down.type, r + std::size_t(d) * std::size_t(down_row), src,
+                                    intermediate, banks.down.groups_per_block,
+                                    banks.down.type_bytes);
+            }
         }
         if (lane != 0) { continue; }
         const std::size_t index = std::size_t(token) * std::size_t(hidden) + d;
@@ -2918,12 +3023,17 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
             }
         }
     } else {
+        // The serial pass is the reference; the ILP pass above is the opt-in arm for the A/B.
+        static const bool down_ilp = [] {
+            const char* value = std::getenv("NINFER_MOE_DOWN_ILP");
+            return value != nullptr && *value != '\0' && value[0] != '0';
+        }();
         const dim3 down_grid((hidden + tile - 1) / tile, tokens);
         kernel_census_note("ggml::routed_swiglu_down", tokens, down_grid.x * down_grid.y);
         routed_swiglu_down_kernel<<<down_grid, rows, 0, stream>>>(
             products, hidden, intermediate, banks, ids_ptr,
             static_cast<const float*>(coefficients.data), top_k, experts, subset.kind, mask_ptr,
-            mode, out.data, out.dtype == DType::FP32 ? 1 : 0, tile, nullptr);
+            mode, out.data, out.dtype == DType::FP32 ? 1 : 0, tile, nullptr, down_ilp ? 1 : 0);
         CUDA_CHECK(cudaGetLastError());
     }
     if (block_debug) {
@@ -2949,6 +3059,15 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
                 if (offsets[e + 1] > offsets[e]) { ++used; }
             }
             routed  = offsets[kGroupedShapeExperts];
+            down_mb = double(used) * double(hidden) * double(banks.down.row_bytes) / 1e6;
+        } else {
+            // Decode / small-T form: one job per route and every route names its own expert, so the
+            // job count, the expert count and the routed row count are the same number. This is the
+            // arm the decode warm-up tilt is measured on (host-budget §17 F); the old block left
+            // these at zero there, which is why its GB/s read 0.00 on every decode line.
+            routed  = tokens * top_k;
+            used    = routed;
+            actual  = routed;
             down_mb = double(used) * double(hidden) * double(banks.down.row_bytes) / 1e6;
         }
         const double down_gbs = down_ms > 0.0f ? down_mb / double(down_ms) : 0.0;
