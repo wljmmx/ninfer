@@ -661,3 +661,48 @@ addressable 统计扩到 all-resident 的 host 命中计数）。
 **decode MMA 不可行**：int8 量化 x + 不同累加/舍入 ⇒ 非逐位；8-route n-tile 在 tokens=1 时 8× 冗余。
 每项独立 A/B + 96/512 逐位 + gate3，回滚阈值仍 >2%。
 
+## 十八、2026-12-09 上午续：pool 17500 的 A/B 部分结果 + preheat 卡死复发（P4.2f 缺口）
+
+**A. expert pool 17500 的 A/B（部分，n=4 对）**：在 P4.4b 默认臂上把 `NINFER_BUDGET_EXPERT_MB` 由
+16000 抬到 17500（planner 上限 = 17455；gpu experts 26156→28428、host tier payload 28282→27047 MiB、
+preheat 4.70→4.4 s）。逐对交替（先丢第 1 对，n=4 完整对）：
+
+| 对 | base(16000) | big(17500) | Δ |
+|---|---|---|---|
+| 2 | 95.1 | 96.5 | +1.4 |
+| 3 | 95.0 | 96.8 | +1.8 |
+| 4 | 94.5 | 96.8 | +2.3 |
+| 5 | 94.3 | 96.2 | +1.9 |
+
+**Δ = +1.85 ± 0.37 tok/s**（四对全正）；尾部 token 9.80 vs 9.77（几乎不变），改善集中在前段窗口
+（13.5/12.1/12.3 → 13.1/11.6/11.8）与 prefill（69.8→74.3 tok/s）⇒ 更大 VRAM 池 = 更少 host-tier 读，
+同时削弱 §十七 F 的预热斜坡。**注意本轮绝对基线漂移**：同 env 08:03 是 97.6–97.9、08:25 是 94.3–95.1，
+所以必须继续逐对交替，Δ 仍有效。第 6 对进行中触发 B 中断；待重启后补到 n=6、96/512 ids 逐位、gate3。
+落地形态二选一（待 A/B）：让 static 臂 ask 17500（planner 按设备空余回退）；或改代码默认（现 16000 是
+CB-1 的 non-static prefill 拐点，改默认需在 non-static 臂单独 A/B）。
+
+**B. preheat 卡死复发（P4.2f 缺口，2026-12-09 08:29）**：A/B 第 6 对在 `[preheat] bank 70/144` 后停住，
+log **没有** `[preheat] fatal:`。进程状态：tasklist 仍见 ninfer.exe PID 42844（WS 31.7 GB、466 handles），
+taskkill 报"没有运行实例"；`TerminateProcess` 失败、`NtTerminateProcess` 返回
+**0xC000010A = STATUS_PROCESS_IS_TERMINATING** ⇒ 进程卡在**终止过程中的挂起内核 I/O**；GPU 上下文
+22.7/24.5 GiB 未释放（之后所有 GPU 测量不可用），R: 卷探活正常。构件盘的物理位置：R: = **ZHITAI
+TiPlus9100 2 TB 裸 NVMe**（非存储池；H: 仓库盘才是 Storage Space）。本 boot 已跑 ~25 次引擎、每次
+preheat 读 26–28 GB（约 700 GB/小时）后出现该 stall。
+
+代码缺口（`host_expert_residency.h::fill_parallel`，1386–1450）：
+1. **worker 线程异常未捕获**：P4.2f 的有界 join 在 60 s 后抛 `ArtifactTimeoutError`，它从 `deep_slice`
+   （std::thread）逃出 ⇒ `std::terminate`，主线程永远打不出 `[preheat] fatal:`——与"log 无 fatal、进程
+   以 terminate 路径结束"一致。**已实现修复（工作区未提交）**：每 worker 的第一个异常存进
+   `std::exception_ptr` 数组，join 后主线程 `std::rethrow_exception`（类型保留 ⇒ `is_io_timeout` 仍触发
+   `[preheat] fatal:`）。补丁归档 `.temp/p48/p42f-fill-failfast-wip.patch`；因僵尸进程锁住
+   `build-win\apps\ninfer.exe`，链接失败（LNK1104），**待重启后编译+实测**。
+2. 若 `CancelIoEx` 无法让驱动 retire 在飞读（`file_io.cpp:698-703` 的注释已预见到），内核 I/O 永久
+   pending ⇒ 进程终止/删除都卡死，本机不可杀、只能重启。这是平台级缺口，用户态无可靠补救；修复 (1)
+   至少让下一次 stall 留下 `[preheat] fatal:` 并走 throw 路径，而不是 `std::terminate`。
+
+操作建议：① 重启后先确认无 ninfer 进程、GPU 干净再跑；② 同一 boot 内控制引擎启动次数（A/B 用更长
+生成/更少 run），轮次间隔 ≥10 s；③ 出现 stall 先看最后一行 bank，别反复 taskkill（只会制造
+STATUS_PROCESS_IS_TERMINATING 僵尸）；④ 若复发频繁，用另一块物理盘存 artifact 做对照（H: 是 Storage
+Space、E:/G: 待查）。
+
+

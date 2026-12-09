@@ -24,6 +24,16 @@ dense27b 46.6–49.6 / PPL 58.1452、dump `e54f9cb14ec24e33`）。距离 100 tok
 是尾部稳态（9.4–9.5 ms ≈ **105–106 tok/s**）被斜坡摊薄，**斜坡是当前最大可动项**。a2 计划修正：
 ledger 224–233 是 prefill MMA（decode 不走），decode MoE 仍有余量（311 GB/s = 31% roofline；
 bit-exact 方向：down slot ILP / gate_up 2-row warp / `dot32` 向量化）。详见 host-budget §17、登记 P4.4b。
+
+**2026-12-09 上午续（P4.4c / P4.2g）**：expert pool **17500** 的逐对 A/B（n=4 对完整）**Δ=+1.85±0.37 tok/s**
+（pool 17455 vs 15758、gpu experts 28428 vs 26156、host tier 27047 vs 28282 MiB、prefill 69.8→74.3 tok/s；
+改善集中在前段窗口 ⇒ 预热斜坡减弱）⇒ 下一候选优化项，待补 n=6 + 96/512 ids + gate3。同一 A/B 第 6 对在
+`[preheat] bank 70/144` 触发**卡死复发**：进程进入 **STATUS_PROCESS_IS_TERMINATING（0xC000010A）** 僵尸
+（GPU 22.7/24.5 GiB 上下文未释放、taskkill/`TerminateProcess` 均无效，本机须重启）；缺口 =
+`fill_parallel` 的 worker 异常逃出 std::thread → `std::terminate`（P4.2f 的 fail-fast 因此打不出
+`[preheat] fatal:`）。修复已在工作区（每 worker 异常 → `exception_ptr`，join 后主线程 rethrow；类型保留），
+补丁归档 `.temp/p48/p42f-fill-failfast-wip.patch`，因僵尸锁住 `build-win\apps\ninfer.exe`（LNK1104）待
+重启后编译+实测。**当前机器 GPU 不可用，重启恢复后继续。**
 路线已按用户 m11486 更正：Strata 参考从 hy4（**混元4，引错**）改为**主引擎 verify-window graph**；
 新 v6 artifact 已重转并逐位验证通过（见 §1）。
 **P4.2e 启动内存守卫已完成并 GPU 实测通过**（2026-12-08 重启恢复后）：默认臂守卫行
@@ -148,6 +158,13 @@ audit 0、无残留进程、无卡死。提交 `6685e21ba`。**P4.2b 已实现�
    early/late；② MoE bit-exact 优化（down slot ILP → gate_up 2-row warp → `dot32<3..10>` 向量化，见 host-budget
    §17 G），每项独立 A/B + 96/512 逐位 + gate3；③ 若斜坡 = host 读/页预热，评估启动期预热（pre-touch host tier
    或预发布 seat 表）。注意 100 tok/s 的 `decode speed` 口径是**全 run 平均**（含斜坡），尾部稳态已 ~105–106。
+6. **重启恢复后先做（2026-12-09 08:29 卡死中断的续）**：① `Get-Process ninfer*` 必须为空、`nvidia-smi` 干净
+   （08:29 的僵尸 PID 42844 只能靠重启清）；② 编译工作区修复并确认 LNK1104 消失：`cmake --build build-win
+   --target ninfer -j 12`；③ 复跑 512 基线（默认 env、static+profile_long+wg）确认 97.3–98.3 同级、96/512 ids
+   逐位；④ 补 **pool 17500 A/B 至 n=6**（`.temp/p48/ab_budget.py`），过 96/512 ids + `gate3 -Model all -Ppl` +
+   `gate_tests` + audit，再决定 static 臂默认 ask 17500（改代码默认前需 non-static 臂 A/B，见 host-budget §18 A）；
+   ⑤ P4.2g 修复的 preheat 实测（人为制造 stall 或等自然复发，确认 `[preheat] fatal:` 出现且进程干净退出）。
+   运行时控制每 boot 引擎启动次数、轮次间隔 ≥10 s（R: 卷在 ~700 GB/小时读量后出现过 stall）。
 
 **Step A 验证新 v6（10 min）**
 1. `Get-Process ninfer*` 必须为空；`nvidia-smi` 干净。
@@ -198,6 +215,13 @@ audit 0、无残留进程、无卡死。提交 `6685e21ba`。**P4.2b 已实现�
    `nvidia-smi` 干净、free 物理 ≥ 45 GiB（static 臂 allowance 需 ≥ 30 GiB），并先看日志里的
    `[ctl] host memory guard` 行。卡死后的现场不要反复 `nvidia-smi --gpu-reset`/`taskkill`：那只清 GPU 对象，
    CUDA 栈和残留进程仍会把下一次 init 拖死；能重启就重启，不能重启就先只做纯 CPU 工作（编译/文档/单测）。
+10. **R: 卷（ZHITAI TiPlus9100 2 TB 裸 NVMe）的 preheat stall（2026-12-09 08:29，P4.2g）**：本 boot 约 25 次
+   引擎启动、每次 preheat 读 26–28 GB（≈700 GB/小时）后，出现 `[preheat] bank 70/144` 后停住的 stall；进程进入
+   **STATUS_PROCESS_IS_TERMINATING（0xC000010A）** 僵尸（GPU 22.7/24.5 GiB 未释放、不可杀，只能重启）。
+   操作侧：① 同一 boot 控制引擎启动次数、轮次间隔 ≥10 s；② stall 后先看日志最后一行 bank，**不要反复
+   taskkill**（只会固化僵尸状态）；③ 僵尸会锁住 `build-win\apps\ninfer.exe`（LNK1104），重启前无法重新链接；
+   ④ 若复发频繁，换一块物理盘放 artifact 做对照（H: 是 Storage Space，E:/G: 待查）；⑤ 修复（P4.2g：
+   worker 异常 → 主线程 rethrow）在重启后编译，目标是 stall 时能打印 `[preheat] fatal:` 并干净退出。
 
 ## 8 交接检查单
 
