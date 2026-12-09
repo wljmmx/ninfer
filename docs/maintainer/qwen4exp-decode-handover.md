@@ -114,6 +114,18 @@ PPL 58.1452 / dump `e54f9cb1…`、gate_tests 6/6、audit 0。② **斜坡归因
 启动期预捕获所有 window-graph band + GPU 功耗状态预热）。探针代码与文档已随门禁提交：gate3 -Model all
 PASS、PPL 58.1452 / dump `e54f9cb1…`、gate_tests 6/6、audit 0。**下一步**：按计划进入 kernel 优化项
 （a2 / gate_up 等），或按"升频态 decode 101 tok/s、稳态 ≈105–106 tok/s"收口整理。
+**2026-12-09 17:0x–17:3x（kernel 项第一轮 + P6.5 重开）**：① **口径对账**：`cur512` nsys 的 decode 段
+4.52 s vs 真机 2.16 s ⇒ profiler 把 decode 跑慢 ~2.1×，均值 kernel 时间被放大；改 **median×calls** 得
+真机稳态预算：`linear_group 1.61 ms` > `gate_up 1.20` > `down 0.90` ≈ `up_mma 0.88` > `bf16 gemv 0.80`
+> `pair_tail 0.73` > `qsa 0.55` > `q5 simt 0.53` … ≈8.0 ms + ~2 ms 间隙 = 10.2 ms（host-budget §23 A）。
+② **ILP 方向关闭**：gate/up 两行/warp（−1.8/−1.6）、linear_group GEMV 两行/warp（修行索引 bug 后逐位，
+−2.4/−2.7）、旧 down 两 slot（−0.80）三次一致回归 ⇒ 该 kernel 族满占用下不是 MLP 不足，多链寄存器/指令
+代价 > 延迟收益；后续只走 ncu/结构性改动（coalescing、一次 dequant、occupancy、tiling）。③ **P6.5 重开
+（用户改判走 GEMV/GEMM 提速）**：27B q56 96-token nsys 目标定位 —— `folded_swiglu_high_mma` **46.9%**
+（Q5/Q6 FFN 折叠 gate/up+Swiglu，1584 次×476.8 µs）、`q5_rowsplit_gemv<5120,17408,16,2>` 14.2%、
+`q4_linear_swiglu_gemv_pair` 7.5%、`q5_a16_gemv` 6.7%；q56 复测 28.3 tok/s（旧 29.1 同档）。
+下一步：给 q5/q6 MLP 的 gate|up 补 decode 形态（q4 `gemv.paired_rows` 类比）→ 再 q5_rowsplit_gemv 大
+N/K 形状 → q4/q5 a16 GEMV。本轮未提交代码（两次实验均回滚，工作区干净）。
 路线已按用户 m11486 更正：Strata 参考从 hy4（**混元4，引错**）改为**主引擎 verify-window graph**；
 新 v6 artifact 已重转并逐位验证通过（见 §1）。
 **P4.2e 启动内存守卫已完成并 GPU 实测通过**（2026-12-08 重启恢复后）：默认臂守卫行

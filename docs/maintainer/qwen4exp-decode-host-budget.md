@@ -883,3 +883,40 @@ kernel / FMA kernel）都因与 decode 竞争或触发功耗限制而作废（de
 **C. 结论与取舍**：斜坡的全程代价 ≈ **0.4–0.6 tok/s（约 0.4–0.6%）**，且剩余部分来自平台瞬态与捕获尖峰，
 不是可精确归因的 kernel 工作 ⇒ **不再为斜坡做专项优化**（若以后要收，方向是"启动期预捕获所有 window-graph
 band"把捕获尖峰移出 decode，以及 GPU 侧功耗状态预热）。探针保留作后续 A/B 的诊断工具。
+
+## 二十三、2026-12-09 17:0x：kernel 项第一轮（nsys 口径对账 + 两次 ILP 否证）+ P6.5 目标定位
+
+**A. nsys 口径对账（为什么以前的 kernel 预算偏大）**：`cur512` 的 decode 段 12.85→17.37 s = **4.52 s**，
+而真机 212 tokens 只需 ≈2.16 s ⇒ **nsys 采样本身把 decode 跑慢约 2.1×**，均值得逐核时间被整体放大。
+同一 trace 里用 **median** 更接近真机（n=10128，47.77 calls/token）：
+`linear_group 33.7 µs → 1.61 ms`、`gate_up 25.1 → 1.20`、`down 18.8 → 0.90`、`up_mma 9.1 → 0.88`、
+`bf16 gemv 8.4 → 0.80`、`pair_tail 15.3 → 0.73`、`qsa 46.1 → 0.55`、`q5 simt 14.3 → 0.53`、
+`select 8.9 → 0.42`、`router 4.1 → 0.20`、`linear 17.2 → 0.21` … 合计 ≈ **8.0 ms** + 间隙 ≈2 ms
+= 10.2 ms/token ✓。均值被两种东西拉高：① 早段/升频前的 token；② 165 次 gate_up >5×median 的离群
+（最大一次 9.4 ms，落在 band 边界/捕获附近）⇒ **以后 kernel 预算用 median×calls，或 profiler 外单测**。
+
+**B. ILP 方向第三次否证**：本轮试了 gate/up 两行/warp 与 `ggml_linear_group`（+dense GEMV）两行/warp
+（都是逐位安全的形状改动）：
+- gate/up 两行：A/B n=2 **−1.8 / −1.6 tok/s**（网格减半→占用从 ~50 降到 ~25 warps/SM）；
+- GEMV 两行：先修掉一个行索引 bug（`local1` 用了全局 row，最后一 entry 越界写→垃圾 ids），修后 ids
+  逐位，但 A/B n=2 **−2.4 / −2.7 tok/s**。
+连同旧的两 slot down ILP（−0.80），**同一结论：这一 kernel 族不是 MLP 不足**，满占用下多链的寄存器/
+指令代价大于隐藏延迟的收益 ⇒ **停止 ILP 方向**，下一步要 ncu/结构性改动（coalescing、一次 dequant、
+occupancy、tiling）。另：ncu 在 window-graph 下 `LaunchFailed`（graph node replay），profiling 用 eager 臂。
+
+**C. P6.5 目标定位（27B q56，nsys，稳态 2.5 s 窗口共 1611.6 ms 内核）**：
+
+| kernel | 占比 | n | mean |
+|---|---|---|---|
+| `folded_swiglu_high_mma_kernel`（Q5/Q6 FFN 折叠 gate/up+Swiglu） | **46.9%** | 1584 | 476.8 µs |
+| `q5_rowsplit_gemv_kernel<5120,17408,16,2>` | 14.2% | 2752 | 83.1 µs |
+| `q4_linear_swiglu_gemv_pair_kernel` | 7.5% | 1075 | 112.7 µs |
+| `q5_a16_gemv_kernel` | 6.7% | 2064 | 52.2 µs |
+| `q5_rowsplit_gemv_kernel<5120,6144,8,3>` | 4.7% | 2752 | 27.3 µs |
+| `q8_a16_sliced_k_mma_kernel` | 4.0% | 44 | 1469 µs |
+| `q4_a16_gemv_kernel` | 2.2% | 2064 | 17.5 µs |
+
+⇒ "P6.5 走提速 GGML 反量化 GEMV/GEMM" 的执行顺序：**① `folded_swiglu_high_mma` 的 tiling/带宽**
+（近一半时间，且是 `folded_swiglu_high_launch.cuh` 的 Cfg<BM,BN,THREADS,MIN_BLOCKS> 可调项）→
+② `q5_rowsplit_gemv` 的大 N/K 形状 → ③ q4/q5 a16 GEMV。GEMV ILP 已否证，后续只走
+向量化/一次 dequant/coalescing/occupancy 路线。
