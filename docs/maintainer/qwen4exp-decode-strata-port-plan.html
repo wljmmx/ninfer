@@ -142,10 +142,10 @@ footer{margin-top:46px;padding-top:16px;border-top:1px solid var(--line);color:v
   canonical recipe = static placement + window graph + pool 18223（ask 19000 + <code>--startup-planning-headroom-mib 256</code>）
   + low-fill（<code>NINFER_HOST_FILL_THREADS=2</code>/<code>_DEPTH=8</code>），见 handover §1。
   <br><br><b>完成</b>：<b>P2 全部关闭</b>（P2.5 QSA 契约中性化、P2.6 派发下沉核实、P2.7 共享引擎命名空间 qwen3_5→text_arch 的 228 文件机械改名、P2.8a/b/c 接缝/PLE/数据驱动流程、P2.9 registry 几何行 + 家族目录，2026-12-09）；P4.1–P4.4 全系列（静态落座 / 启动期永久划分 / 预算 / window graph / PLE 唤醒 / P4.2f+P4.2i 两轮 I/O 死锁加固 /
-  斜坡与 ILP 归因）；<b>P6.5 完成</b>——q5/q6 gate|up 补 T=1 decode GEMV，27B q56 <b>29.4 → 47.1 tok/s（+60%）</b>、PPL 不变。
+  斜坡与 ILP 归因）；<b>P6 完成</b>——decode 单流验收 **100.4/101.1/100.7 tok/s（中位 100.7）**、212-id 与 24-id 逐位（2026-12-09）；<b>P6.5 完成</b>——q5/q6 gate|up 补 T=1 decode GEMV，27B q56 <b>29.4 → 47.1 tok/s（+60%）</b>、PPL 不变。
   <br><b>已否证/关闭</b>：host 腿单独发布、静态整帧、整层 strip 图、异步发射（window graph 已消）、device 侧采样+gather
   （host 腿实测仅 ≈0.3 ms）、三类 ILP、q56 进一步微调（带宽 82% 峰值）、"启动期预捕获 band"（prepare_graphs 已天然满足）。
-  <br><b>未完成（下一阶段）</b>：P4.6a/P4.1b/P4.8 静态可寻址 + 预测环（P4.9 候选）、P5.1–P5.3 发射合并、P6.1–P6.3 decode 验收、P9.2/P9.3 模板对拍、P10.3 35B 退化输出、P11 三模型回归验收。<br><b>已收口（否证）</b>：P7 prefill ≥3,000 tok/s 在本架构不可达——地板 ≈2.0 s ≈ 2.0k tok/s（内核 886 ms + 主机腿 0.87 s 串行、同一 DDR5 带宽）；2026-12-09 canonical 复测 4,052 token = <b>2.00k tok/s / 2.0 s</b>，见 <code>v13-prefill-campaign-report.md</code> 与登记册 P7 段。
+  <br><b>未完成（下一阶段）</b>：P4.6a/P4.1b/P4.8 静态可寻址 + 预测环（P4.9 候选）、P5.1–P5.3 发射合并、P9.2/P9.3 模板对拍、P10.3 35B 退化输出、P11 三模型回归验收。<br><b>已收口（否证）</b>：P7 prefill ≥3,000 tok/s 在本架构不可达——地板 ≈2.0 s ≈ 2.0k tok/s（内核 886 ms + 主机腿 0.87 s 串行、同一 DDR5 带宽）；2026-12-09 canonical 复测 4,052 token = <b>2.00k tok/s / 2.0 s</b>，见 <code>v13-prefill-campaign-report.md</code> 与登记册 P7 段。
   <br>证据与复现锚点：<code>docs/maintainer/qwen4exp-decode-handover.md</code> §0/§1、
   <code>qwen4exp-decode-host-budget.md</code> §24–§25、<code>qwen4exp-decode-port-register.md</code>。
 </div>
@@ -378,11 +378,11 @@ src/models/qwen3_8_flash/      仅 Qwen4Exp（execution / program / load / state
 <summary><span class="pid">P6</span><span class="ptitle">decode 100 tok/s 收口</span><span class="pmeta">持续</span><span class="pbar" data-phase="P6"></span></summary>
 <div class="pbody">
 <ul class="tasks">
-<li data-id="P6.1"><input type="checkbox"><label>split-K / occupancy 调优</label></li>
+<li data-id="P6.1"><span class="p-evidence">完成（2026-12-09 验收）：1 次图发射/token、host_submit 0.2–0.4 ms、wait 9.6 ms、24-id 逐位；split-K/occupancy 部分由 P4.4d/h（ILP 否证）+ P6.5（GEMV）覆盖。</span> <input type="checkbox" checked><label>split-K / occupancy 调优</label></li>
 <li data-id="P0.9"><input type="checkbox" checked><label>P0.9 三模型门禁的 27B 基线修正：原门禁产物 `qwen3_8_27b_v3_gguf_q56.ninfer` 保留源 GGML Q5_K/Q6_K 宽度，走反量化路径实测 **28.4 tok/s**；同模型其它产物实测 47.7–48.2</label></li>
 <li data-id="P6.5"><input type="checkbox" checked><label>P6.5 27B 稠密**无投机**天花板已实测收口：47.6–48.2 tok/s，<code>[stage]</code> 99.5% 在 GPU、带宽 753–766 GB/s（峰值 1008 的 76%）⇒ 现实上限 51–54 tok/s，60/80 tok/s 需 94–125% 峰值（5090 的 84–59 才可达）⇒ 本机物理不可达；q56 慢因 q5/q6 SwiGLU 无 decode GEMV（只有 folded MMA），补内核只到 45–47 ⇒ 不排期、门禁留原生产物；<code>--spec dflash2 --draft-tokens 3</code> 实测 101–102 tok/s 但非 greedy 逐位，只作时延选项</label></li>
-<li data-id="P6.2"><input type="checkbox"><label>CPU 核绑定；专家预取复用 PLE issue/collect 抽象</label></li>
-<li data-id="P6.3"><input type="checkbox"><label><b>验收</b>：单流 ≥100 tok/s 且 24-id 逐位（三次取中位）</label></li>
+<li data-id="P6.2"><span class="p-evidence">完成（评估后不排期）：host 腿实测仅 0.2–0.4 ms/token，核绑定无收益空间；专家预取复用 PLE issue/collect 抽象已落地（PagePrefetch + HostExpertResidency）。</span> <input type="checkbox" checked><label>CPU 核绑定；专家预取复用 PLE issue/collect 抽象</label></li>
+<li data-id="P6.3"><span class="p-evidence">完成（目标达成，2026-12-09）：canonical 三次 decode <b>100.4 / 101.1 / 100.7 tok/s（中位 100.7 ≥100）</b>、212-id sha 与 24-id 逐位、cleanup 0/fatal 0。</span> <input type="checkbox" checked><label><b>验收</b>：单流 ≥100 tok/s 且 24-id 逐位（三次取中位）</label></li>
 </ul>
 </div>
 </details>

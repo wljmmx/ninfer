@@ -367,3 +367,21 @@ audit 0、无残留进程、无卡死。提交 `6685e21ba`。**P4.2b 已实现�
   `summary prefill speed = 2.00k tok/s`、model elapsed 2.0 s、wall 17.89 s、exit 0。再快只剩换硬件
   （≥64 GB pin 全补集 / 更高带宽）或改数值（FP8 host tier，过不了逐位门禁）。详见
   `v13-prefill-campaign-report.md` §4 与登记册 P7 段。
+
+## P6 decode 验收（2026-12-09 21:0x，重启后冷机）
+
+按 P6 口径（三次取中位、逐位）在 canonical 静态路线（pool 18223 + static placement + alias + window graph +
+low-fill）上跑 3 次 `--max-new 512`（实际 212 token 遇 stop-token）：
+
+| run | decode | tail3 | 212-id sha256 |
+|---|---|---|---|
+| 1 | **100.4 tok/s** | 9.57 ms | `4baf6cb2…` 逐位 |
+| 2 | **101.1 tok/s** | 9.57 ms | `4baf6cb2…` 逐位 |
+| 3 | **100.7 tok/s** | 9.57 ms | `4baf6cb2…` 逐位 |
+
+- **中位 100.7 tok/s ≥ 100 ⇒ P6.3 验收通过**；24-id 序列 `760 1156 … 895` 与 212-id 全部逐位；cleanup 0 / fatal 0。
+- P6.1 指标：1 次图发射/token（≤200）、`host_submit=0.2–0.4 ms`（≤12 ms）、`wait=9.6 ms`（≥3 ms）。
+- P6.2：host 腿实测 0.2–0.4 ms/token（`[tphase]`），CPU 核绑定无收益空间；专家预取复用 PLE 抽象已落地。
+- 证据：`.temp/p48/p6_acceptance.txt`、`.temp/p48/anchor_512_headroom.log`。
+- 机器状态注记：同配方早前读到 96.0 tok/s（低状态，见 host-budget §20），今日冷机三次 100.4–101.1；
+  内核与 ids 完全相同，属状态差异而非回归。
