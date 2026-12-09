@@ -178,18 +178,6 @@ a:hover{text-decoration:underline}
   <span class="chip done">完成</span>
 </div>
 
-<div class="item wip">
-  <input type="checkbox" data-id="D0.9">
-  <div class="body"><div class="t"><span class="id">D0.9</span>官方 <code>ninfer_bench</code> 首测与口径对齐（进行中）</div>
-  <div class="d">已用产品基准跑 3.8 默认：<code>pp4096 = 1454.6 ± 9.2</code>、<code>tg128 = 18.5–57.2</code>
-  （maxctx 影响巨大：maxctx=129 时 57.2，maxctx=512/8192 时 17.9/18.5）；同二进制 CLI 口径为
-  decode 91–98、4K prefill 1.98–2.02k。历史文档中 27B 的 <code>tg128 MTP0 graph = 45.7</code> 也低于 CLI，
-  因此需先对齐 bench 与 CLI 的差异（KV capacity 显式化、context cache 关闭、corpus/路由热差异），
-  再以 bench 作为后续所有 D5 指标的**唯一验收口径**。禁止再写临时测试程序。</div>
-  <div class="ev">证据：<code>.temp/p48/bench38_pp4096.log</code>、<code>bench38_p1.log</code>、<code>bench38_p512.log</code>、
-  <code>bench38_nograph.log</code>、<code>bench38_graph.log</code>；<code>docs/performance/rtx-4090-sm89-baseline.md</code>。</div></div>
-  <span class="chip wip">进行中</span>
-</div>
 </section>
 
 <section id="D1">
@@ -496,6 +484,23 @@ a:hover{text-decoration:underline}
   <div class="d">本 HTML、审计、register、handover、campaign 收口同步；保留可复现命令与证据路径。</div>
   <div class="ev">验收：文档一致、工作区干净、每个提交有门禁说明。</div></div>
   <span class="chip">待开始</span>
+</div>
+</section>
+
+<section id="D6">
+<h2>D6 收尾：官方基准口径对齐（原 D0.9，用户要求放最后）<span class="sub">全部移植与优化完成后再做</span></h2>
+
+<div class="item wip">
+  <input type="checkbox" data-id="D0.9">
+  <div class="body"><div class="t"><span class="id">D0.9</span>官方 <code>ninfer_bench</code> 首测与口径对齐（进行中）</div>
+  <div class="d">已用产品基准跑 3.8 默认：<code>pp4096 = 1454.6 ± 9.2</code>、<code>tg128 = 18.5–57.2</code>
+  （maxctx 影响巨大：maxctx=129 时 57.2，maxctx=512/8192 时 17.9/18.5）；同二进制 CLI 口径为
+  decode 91–98、4K prefill 1.98–2.02k。历史文档中 27B 的 <code>tg128 MTP0 graph = 45.7</code> 也低于 CLI，
+  因此需先对齐 bench 与 CLI 的差异（KV capacity 显式化、context cache 关闭、corpus/路由热差异），
+  再以 bench 作为后续所有 D5 指标的**唯一验收口径**。禁止再写临时测试程序。</div>
+  <div class="ev">证据：<code>.temp/p48/bench38_pp4096.log</code>、<code>bench38_p1.log</code>、<code>bench38_p512.log</code>、
+  <code>bench38_nograph.log</code>、<code>bench38_graph.log</code>；<code>docs/performance/rtx-4090-sm89-baseline.md</code>。</div></div>
+  <span class="chip wip">进行中</span>
 </div>
 </section>
 
