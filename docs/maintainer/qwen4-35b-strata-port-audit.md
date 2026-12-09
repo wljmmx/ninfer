@@ -2,38 +2,49 @@
 
 > 审计时间：2026-12-09 晚。上游仓库 `Niko1221/Strata`（public，MIT）。
 > 本地参照：`H:\TeleAgentWorks\.temp\strata-official` = `8db8753d5`（release prep 0.1.71，2026-11-28）。
-> 上游现状：`main` = `3c18849d1ec6a9d737c05a691b0f339f502da6e5`（2026-12-08，0.2.x 线）。
-> 差距：**2201 commits / 文件 +1666 −922**（本地 8,593 文件 → 上游 9,337 文件）。
+> 移植目标版本：**v0.2.29**（tag `3f72fa282604d2405e00a73c928c5076bc0c0df0`，2026-12-08；main 同日期）。
+> 差距：**文件 +1,619 −922**（0.1.71 8,593 文件 → v0.2.29 9,290 文件，树清单对比）。
+> 注意：0.2.x **移除了 `engine/third_party/strata-llama`**（llama.cpp fork，−922 的主体），q4lite 引擎是独立的。
 > 本文件是"移植什么、为什么、按什么顺序、怎么验收"的唯一清单；逐项完成后回填状态与提交号。
+
+> **修正（2026-12-09 22:xx，用户指正）**：目标产物是 **`Qwen4-35B-A3B-UD-Q4_K_XL`**（本机 R: 已有两卷 GGUF +
+> MTP sidecar + PLE IQ4_NL 表），**不是 IQ3_XXS**，不需要下载 IQ3_XXS trunk。参考跑分改用 Q4_K_XL 的同代数据：
+> - RTX 3090 24 GB（0.1.73，Q4_K_XL）：**decode 165.0 tok/s、4K prefill 3,216、16K 3,730**，`--spec 2`（无 MTP），
+>   8,056/10,240 专家驻留 VRAM（命中率 99.2%），PLE 表 10.7 GiB 在 RAM（不锁页），MTP 1.96 GB；
+> - RTX 4070 12 GB（Q4_K_XL）：decode 132.6、4K 4,194、16K 4,582（部分驻留 + RAM/SSD 流式）；
+> - RTX 5090 32 GB（Q4_K_XL，10,240/10,240 专家全驻留 = 19.92 GiB）：**decode 232.9（无 MTP）/ 293.2（MTP）、
+>   4K prefill 7,136、16K 8,409**；
+> - 本机 4090 24 GB 预期落在 3090 与 5090 之间：**decode ≈180–210（无 MTP）/ ≈220–260（MTP）**，
+>   4K prefill ≈4,000–5,000、16K ≈4,500–5,500 ⇒ 用户目标 **decode 180–250、prefill >5,000** 与参考一致（prefill 需调优/16K 口径）。
+> 上游版本以 **v0.2.29** 为准（官方 release 有 Windows CUDA13 q4lite 包 `strata-q4-lite-0.1.77-windows-x86_64-cuda-cuda13.tar.gz`，
+> 695 MB；本机 GitHub 大文件通道被限速，改用逐文件源码获取 + 本机构建）。
 
 ## 0. 结论
 
 1. **要 180–250 tok/s 的 decode，必须移植上游新的 `q4_lite` 专用引擎路径，而不是继续在默认 `text_arch` 引擎上调参。**
-   上游 0.1.71 只有 `engine/include/strata/core/geometries/q4_lite.hpp` 一个几何声明；0.1.73 起新增了整套
-   **q4lite 引擎**（`engine/src/q4lite/` 143 个源文件，`engine/include/strata/q4lite/` 3 个头文件），
-   架构是 **Mode A：所有专家常驻 VRAM** + PLE/engram 表从 GGUF shard-2 流式读 + MTP 草稿层。
-2. **同级硬件的上游参考已经存在**（同一块 RTX 4090、同一模型族、IQ3_XXS）：
-   | 项 | 无 MTP（`--spec 2`） | 有 MTP（`--spec 4 --spec-min-p 0.5 --mtp rt`） |
-   |---|---|---|
-   | short chat decode | **204.8 tok/s**（203.0–207.4） | **257.5 tok/s**（233.4–311.0） |
-   | agent decode | 202.1 tok/s | 256.0 tok/s |
-   | 4K fresh prompt | **4,773 tok/s** | 4,806 tok/s |
-   | 16K fresh prompt | 5,416 tok/s | **5,402 tok/s** |
-   | 配置 | q4_lite 几何引擎、`-DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_Q6K_EXPERTS=ON -DCMAKE_CUDA_ARCHITECTURES=89`、CUDA 13.1、VS2022；IQ3_XXS trunk（10,240 专家 = 13.2 GiB 全驻留）+ PLE IQ4_NL 流式 + `--expert-cache auto --prefill 4096 --vram-reserve-mib 700` | 同左 + `mtp_qwen4_rt.py` 生成的 MTP runtime（1.96 GB VRAM） |
-   来源：`docs/bench-results/2026-12-04-community-rtx-4090-qwen4-35b-a3b-iq3-xxs-iq3xxs/README.md`
-   （跑分日 2026-12-04，Strata 0.1.73 / PR #7774）。这直接支撑用户目标 **decode 180–250、prefill >5,000**：
-   180–250 是"无 MTP～有 MTP"区间，>5,000 对应 16K prompt 口径（4K 口径的上游值是 4,806）。
-3. **本机现状（ninfer 默认引擎 + 35B v17 UD-Q4_K_XL）离目标还很远**：decode 36.7 tok/s、prefill 25.6 tok/s
+   上游 0.1.71 只有 `engine/include/strata/core/geometries/q4_lite.hpp` 一个几何声明；0.1.73 起新增整套
+   **q4lite 引擎**（v0.2.29：`engine/src/q4lite/` 140 个源文件 + `engine/include/strata/q4lite/` 3 个头文件），
+   架构是 **Mode A：专家尽量常驻 VRAM（24 GB 卡上 8,056/10,240）+ PLE/engram 表 10.7 GiB 放 RAM 流式读 + MTP 草稿层**。
+2. **同级/同代硬件的上游参考已经存在（Q4_K_XL）**：
+   | 硬件 | decode（无 MTP） | decode（MTP） | 4K prefill | 16K prefill | 专家驻留 |
+   |---|---|---|---|---|---|
+   | RTX 3090 24 GB | **165.0** | — | 3,216 | 3,730 | 8,056/10,240（99.2% 命中） |
+   | RTX 4070 12 GB | 132.6 | — | 4,194 | 4,582 | 部分（流式） |
+   | RTX 5090 32 GB | **232.9** | **293.2** | 7,136 | 8,409 | 10,240/10,240（19.92 GiB） |
+   | **本机 4090 24 GB（预期）** | **≈180–210** | **≈220–260** | ≈4,000–5,000 | ≈4,500–5,500 | ≈8,000–9,000 |
+   来源：`docs/bench-results/2026-12-04-community-rtx-3090-qwen4-35b-a3b-ud-q4-k-xl/README.md`、
+   `2026-12-06-community-rtx-4070-qwen4-35b-a3b-ud-q4-k-xl/README.md`、`2026-12-03-community-rtx-5090-qwen4-35b-a3b/README.md`
+   （0.1.73/PR #7774；`--mtp mtp-rt`、`--spec 2/4`）。用户目标 **decode 180–250、prefill >5,000** 与这组数一致
+   （prefill >5,000 需要 4090 调优或按 16K 口径；4K 的 3090 值是 3,216、5090 是 7,136，4090 在中间）。
+3. **本机现状（ninfer 默认引擎 + 35B v17 UD-Q4_K_XL）离目标很远**：decode 36.7 tok/s、prefill 25.6 tok/s
    （登记册 P10.3 历史行）。根因不是调参：Q4_K_XL 的 10,240 个专家约 **18.5 GiB**，加 dense/attn/hc 后
-   **装不进 24 GB VRAM**，只能走宿主流式，永远到不了 200+。⇒ 目标路线必须是 **IQ3_XXS trunk（13.2 GiB 专家
-   全驻留）+ PLE 流式 + MTP**。
+   **24 GB 只能部分驻留（上游 3090 实测 8,056/10,240）**，默认引擎没有 q4lite 的 pack/流式/图路径。
 4. 用户第 2 点（Qwen4 新增 dflash2/MTP 专有逻辑）在上游都有对应更新，且和我们现有实现（基于 0.1.71 的
    Flash-Next 布局）**不兼容**：Qwen4 的 MTP 是 `blk.40 + nextn.*`（不是 Flash-Next 的 `fc_*`），DFlash2 需要
    `tap=block-input`（Qwen4/RadixArk 训练口径）与新 attention mode/mask。详见 §4.E/F。
-5. **建议策略：先"造参考"再"移植"**（§5 选项 C→A）：先用上游源码在本机 build 一个 q4_lite 参考二进制，
-   用它验证 IQ3_XXS 转换、MTP runtime、200+ tok/s 与正确性；确认配方后再把 q4lite 引擎纳入 ninfer
-   （作为新的 `ninfer-q4lite` 引擎目标或并入现有 app 层），最后做 sm89/CUDA 13.5 专项调优。
-   直接在主 `text_arch` 引擎里逐 kernel 重写（选项 B）工作量更大、且会与"全驻留"内存模型冲突，不推荐。
+5. **建议策略：先造参考再移植**（§5 选项 C→A）：先用 v0.2.29 源码在本机构建 q4lite 参考二进制，
+   用它验证 Q4_K_XL 转换、MTP runtime、180+ tok/s 与正确性；确认配方后再把 q4lite 引擎纳入 ninfer，
+   最后做 sm89/CUDA 13.5 专项调优。
 
 ## 1. 上游变化概览（0.1.71 → main）
 
@@ -102,10 +113,10 @@
 
 | 项 | 现状 | 目标 | 差距来源 |
 |---|---|---|---|
-| 35B artifact | `qwen4_35b_a3b_ud_q4_k_xl_v17.ninfer`（35.7 GB，含 911 tensors trunk+MTP blk40；专家 Q4_K gate/up + Q5_K down ≈18.5 GiB） | 需要 **IQ3_XXS trunk**（shard1 ~13–14 GB；专家 13.2 GiB 可全驻留） | 需从 HF 下载 `Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf` |
-| PLE/engram | R: 已有 `Qwen4-35B-A3B-UD-Q4_K_XL-...-00002-of-00002.gguf` = `per_layer_token_embd.weight IQ4_NL [128, 160003584]`，11.52 GB | 同一张表即可用于 IQ3_XXS 构建（UD 系列 PLE 固定 IQ4_NL 11.5 GB） | **无需额外下载 shard2**（待 IQ3_XXS shard2 是否同表确认；上游文档说 PLE 表同 Q6/Q8 量化共用） |
+| 35B artifact | **`Qwen4-35B-A3B-UD-Q4_K_XL`（目标产物，本机 R: 已有两卷 GGUF + v17 ninfer 35.7 GB）**；专家 Q4_K gate/up + Q5_K down ≈18.5 GiB ⇒ 24 GB 部分驻留 | q4lite：trunk40 视图 + pack + `expert-cache auto`（3090 参考：8,056/10,240 驻留、99.2% 命中） | 无需下载；直接用本机 GGUF 做 trunk40/pack |
+| PLE/engram | R: 已有 `Qwen4-35B-A3B-UD-Q4_K_XL-...-00002-of-00002.gguf` = `per_layer_token_embd.weight IQ4_NL [128, 160003584]`，11.52 GB | q4lite 以 `--ple-gguf` 读这张表（3090 参考：10.7 GiB 放 RAM 流式） | **无需任何下载/转换**，直接作为 `--ple-gguf` |
 | MTP | R: 已有 published `mtp-Qwen4-35B-A3B-Q8_0.gguf`（2.0 GB，blk.40+nextn）；我们的引擎 MTP 是 Flash-Next `fc_*` 逻辑，**跑不了 Qwen4 sidecar** | 用 `mtp_qwen4_rt.py` 转 rt（1.96 GB VRAM），`--mtp rt --spec 4 --spec-min-p 0.5` | 移植/更新 MTP 专有逻辑（§4.E） |
-| 引擎 | 默认 `text_arch` 宿主分层引擎：decode 36.7 / prefill 25.6（Q4_K_XL） | q4lite（全驻留） | 移植 q4lite 引擎 |
+| 引擎 | 默认 `text_arch` 宿主分层引擎：decode 36.7 / prefill 25.6（Q4_K_XL） | q4lite（部分驻留 + pack/流式 + MTP） | 移植 q4lite 引擎 |
 | 机器 | RTX 4090 24 GB、CUDA 13.5、MSVC 14.52、64 GB RAM | 与参考配置一致（CUDA 13.1/sm89 可平移） | — |
 
 ## 4. 移植清单
@@ -116,7 +127,7 @@
 ### A. 前置与工具链（P0）
 | ID | 项 | 上游来源 | 落点 | 验收 |
 |---|---|---|---|---|
-| Q4-01 | **IQ3_XXS trunk 下载与校验**：`Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf`（+确认 shard2 PLE 是否同表） | Unsloth HF | `R:\model\qwen4_35b_a3b\` | sha256、GGUF tensor 清单（专家 3.25bpw、13.2 GiB） |
+| Q4-01 | **本机 UD-Q4_K_XL 校验**：两卷 GGUF（shard1 24.72 GB / shard2 11.52 GB）+ MTP sidecar + PLE 表；确认 `general.architecture=qwen4exp`、911 tensors、blk.40 头、shard2 = `per_layer_token_embd IQ4_NL [128,160003584]` | R: 本地 | `R:\model\qwen4_35b_a3b\` | 清单与 sha（本轮已实测） |
 | Q4-02 | **trunk 切分工具**：`qwen4_split_gguf.py`（40 层 trunk、`--iq1s-as-iq1m` 可选） | `terminal/tools/qwen4_split_gguf.py` | `tools/`（我们的转换器目录） | 生成 trunk40 GGUF，tensor 数与上游一致 |
 | Q4-03 | **pack 工具**：`iq_pack.py --compat-bf16`（native expert pack + manifest） | `terminal/tools/iq_pack.py` + `qwen4_split_gguf.py` | `tools/` | 生成 pack，q4lite 能读 |
 | Q4-04 | **MTP runtime 转换**：`mtp_qwen4_rt.py` | `terminal/tools/mtp_qwen4_rt.py` | `tools/` | `mtp/rt` 目录（fc_embedding/fc_hidden/hc_* → hyper_connection、nextn.hc_head_*、shexp 专家 blob 0.86 GB） |
@@ -215,10 +226,11 @@
 | C（第一步） | 先用**上游源码**在本机 build 参考二进制（q4lite），验证 IQ3_XXS 转换、MTP rt、200+ tok/s、正确性 | 最快拿到"可复现的参考"；同时暴露本机 smoke 问题 | 二进制不作为交付 | **先做，再进入 A** |
 
 **推荐路线 C → A**：
-1. **S1**：拉取上游 q4lite 相关源码（只取需要的 143+3 文件与工具，不用整仓 tarball——本机大文件下载易 stall；
-   用 GitHub API/raw 逐文件拉，见 `.temp/strata-latest/` 的清单）→ 本机 CMake/MSVC 构建 `strata` q4_lite 目标。
-2. **S2**：下载 IQ3_XXS trunk；跑 Q4-02/03/04 工具生成 trunk40/pack/MTP rt；按 4090 报告的参数运行参考二进制，
-   复现 204.8 / 257.5 tok/s、4.8k/5.4k prefill（先在参考二进制上证明配方）。
+1. **S1**：拉取 v0.2.29 源码（本机大文件通道被限速：GitHub 大包 ~5–17 KB/s、HF 大文件 stall；
+   raw/代理逐文件可通、并行拉 engine/ + terminal/tools/ + docs）→ 本机 CMake/MSVC + CUDA 13.5 构建 q4lite 目标。
+2. **S2**：用本机 UD-Q4_K_XL 两卷 GGUF 跑 Q4-02/03/04 工具生成 trunk40/pack/MTP rt；按 3090/4070 报告的参数
+   （`--pack ... --native ... --ple-gguf ... --expert-profile ... --expert-cache auto --prefill auto --kv int8 --spec 2/4 --mtp mtp-rt`）
+   运行参考二进制，先复现 3090 级 165 tok/s / 3,216 prefill，再在 4090 上调到 180+ / 5k。
 3. **S3**：把 q4lite 引擎接入 ninfer（A 选项），按 §4 B–F 顺序移植；每步以"同 artifact 的 96-id + PPL"为门禁。
 4. **S4**：sm89/CUDA13.5 专项（§4 I）+ 我们的 window graph 经验；与参考二进制 A/B，收敛到目标区间。
 
@@ -246,8 +258,8 @@
 1. 拉取上游 q4lite 源码/工具到 `.temp/strata-q4lite-src/`（按清单逐文件，含 `engine/src/q4lite/**`、
    `engine/include/strata/{q4lite,spec,core/dflash2*,kernels/dflash2*}`、`terminal/tools/{qwen4_split_gguf,iq_pack,mtp_qwen4_rt,dflash2_pack}.py`、`docs/QWEN4_35B.md`）。
 2. 本机构建参考二进制（`-DSTRATA_GEOMETRY=q4_lite ... -DCMAKE_CUDA_ARCHITECTURES=89`）。
-3. 下载 IQ3_XXS trunk 并用 Q4-02/03/04 生成 trunk40/pack/MTP rt。
-4. 复现 4090 参考数字；然后开始 S3（接入 ninfer）。
+3. 用本机 UD-Q4_K_XL 两卷生成 trunk40/pack/MTP rt（Q4-02/03/04；无需下载模型）。
+4. 复现 3090 级参考数字并在 4090 上冲 180+/5k；然后开始 S3（接入 ninfer）。
 
 ## 附：上游快照与证据
 

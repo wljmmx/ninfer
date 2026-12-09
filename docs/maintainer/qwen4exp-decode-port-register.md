@@ -262,10 +262,10 @@ _登记起点：2026-12-06；P0 八项（6 完成/1 受阻 P0.7/1 推后 P0.8）
 
 ## Q4LITE 移植项目（2026-12-09 新立项，依据 `qwen4-35b-strata-port-audit.md`）
 
-**背景**：上游 Strata 0.1.71→main（2201 commits）新增 q4_lite 专用引擎（Mode A 权重全驻留）。同级 RTX 4090
-参考实测：Qwen4-35B-A3B IQ3_XXS **decode 204.8（无 MTP）/ 257.5（MTP）tok/s、4K prefill 4,806、16K 5,402**。
-用户目标 decode 180–250、prefill >5,000 ⇒ 必须移植 q4lite 路径（默认 text_arch 引擎 + Q4_K_XL 专家 18.5 GiB
-装不进 24 GB，只能宿主流式，停留 36.7/25.6）。
+**背景**：上游 Strata 0.1.71→main（2201 commits）新增 q4_lite 专用引擎（Mode A 权重全驻留）。**目标产物 = 本机 `Qwen4-35B-A3B-UD-Q4_K_XL`**（R: 已有两卷 GGUF + MTP sidecar + PLE IQ4_NL 表，无需下载）。
+参考（Q4_K_XL）：3090 24GB **165.0 tok/s / 4K 3,216 / 16K 3,730**（8,056/10,240 专家驻留）、4070 12GB 132.6、
+5090 32GB **232.9→293.2（MTP）/ 7,136 / 8,409**；本机 4090 预期 **decode 180–210（无 MTP）/ 220–260（MTP）、
+4K 4,000–5,000、16K 4,500–5,500**。⇒ 用户目标 decode 180–250、prefill >5,000 与参考一致。
 
 **移植清单**：A 前置/工具链 Q4-01..05、B pack/装载 Q4-10..14、C 引擎前向 Q4-20..27、D kernels Q4-30..42、
 E Qwen4 MTP 专有逻辑 Q4-50..53、F Qwen4 DFlash2 Q4-60..66、G spec/serve/调度 Q4-70..74、
