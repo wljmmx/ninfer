@@ -1653,6 +1653,56 @@ def encode_q4_row_split(codes, scales, rows: int, width: int) -> bytes:
     return bytes(payload)
 
 
+def encode_q6_row_split(codes, scales, rows: int, width: int) -> bytes:
+    """Pack `q6_g64_fp16` / `row_split_k128_v1` planes without torch.
+
+    Same container as q4/q5: base plane low nibbles, a high plane holding the two extra bits
+    per code (four codes per byte, code k contributing `high2 << (2*k)`, which is
+    `tools/artifact/codecs/row_split.py:_pack_high_bits` for bits==6), and fp16 scales.
+    """
+    group = 64
+    k_pad = (width + 127) // 128 * 128
+    groups = k_pad // group
+    if groups * group != width:
+        raise ValueError(f"q6 groups of 64 do not divide width {width}")
+    base_row = groups * (group // 2)
+    high_row = groups * (group * 2 // 8)
+    scale_row = groups * 2
+    base_bytes = rows * base_row
+    high_off = (base_bytes + 255) // 256 * 256
+    high_bytes = rows * high_row
+    scale_off = high_off + (high_bytes + 255) // 256 * 256
+    payload = bytearray(scale_off + rows * scale_row)
+
+    unsigned16 = codes.astype(np.int16) & 0x3F
+    base = (unsigned16[:, :, 0::2] | (unsigned16[:, :, 1::2] << 4)).astype(np.uint8)
+    payload[:base_bytes] = base.reshape(rows, -1).tobytes()
+
+    upper = ((codes.astype(np.int32) & 0x3F) >> 4).astype(np.uint8)
+    quads = upper.reshape(rows, groups, group // 4, 4)
+    weights = (1 << (2 * np.arange(4, dtype=np.uint8))).astype(np.uint8)
+    high = (quads * weights).sum(-1).astype(np.uint8)
+    payload[high_off:high_off + high_bytes] = high.reshape(rows, -1).tobytes()
+
+    payload[scale_off:scale_off + rows * scale_row] = np.ascontiguousarray(
+        scales, dtype=np.float16).reshape(rows, -1).view(np.uint8).tobytes()
+    return bytes(payload)
+
+
+def quantize_q6_row_split(values) -> bytes:
+    """Encode a float matrix as `q6_g64_fp16` / `row_split_k128_v1` (symmetric per-group scale)."""
+    values = np.ascontiguousarray(values, dtype=np.float32)
+    rows, width = values.shape
+    groups = width // 64
+    if groups * 64 != width:
+        raise ValueError(f"q6 groups of 64 do not divide width {width}")
+    blocks = values.reshape(rows, groups, 64)
+    scale = np.abs(blocks).max(axis=2, keepdims=True) / 31.0
+    scale = np.where(scale > 0.0, scale, 1.0).astype(np.float32)
+    codes = np.clip(np.rint(blocks / scale), -32, 31).astype(np.int8)
+    return encode_q6_row_split(codes, scale[:, :, 0].astype(np.float16), rows, width)
+
+
 def quantize_q4_row_split(values) -> bytes:
     """Encode a float matrix as `q4_g64_fp16` / `row_split_k128_v1` (symmetric per-group scale)."""
     values = np.ascontiguousarray(values, dtype=np.float32)
@@ -2134,20 +2184,42 @@ def requant_native_experts(objs: list, out_path: str) -> tuple:
 
     out = []
     counts = {}
-    temp_dir = tempfile.mkdtemp(prefix=".native-experts-",
-                                dir=os.path.dirname(os.path.abspath(out_path)) or ".")
+    # A fixed payload directory makes the conversion resumable: every completed payload is
+    # recorded in manifest.json and reused (with its target format and byte count) on a later
+    # run, so changing only the down target only re-encodes the down banks.
+    temp_dir = os.path.abspath(out_path) + ".payloads"
+    os.makedirs(temp_dir, exist_ok=True)
+    manifest_path = os.path.join(temp_dir, "manifest.json")
+    manifest = {}
+    if os.path.exists(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+        except (OSError, ValueError):
+            manifest = {}
     for index, obj in enumerate(objs):
         oid = obj.id
         if oid.endswith((".ffn_gate_exps.weight", ".ffn_up_exps.weight")):
             target, encoder = "q4_g64_fp16", quantize_q4_row_split
         elif oid.endswith(".ffn_down_exps.weight"):
-            target, encoder = "q5_g64_fp16", quantize_q5_row_split
+            # The official Qwen3.6-35B-A3B artifact stores down experts at q6; the engine's
+            # q4_q6_h2048 policy is the one that matches this row. q5 would widen nothing and
+            # lose a bit against the GGUF's Q6_K down layers.
+            target, encoder = "q6_g64_fp16", quantize_q6_row_split
         else:
             out.append(obj)
             continue
         print(f"requant {oid}: {obj.shape} {obj.src_type} -> {target}", flush=True)
         path = os.path.join(temp_dir, f"{index:05d}.bin")
         expected = _row_split_planes(target, int(obj.shape[0]), int(obj.shape[1]))["payload"]
+        cached = manifest.get(oid)
+        if (cached and cached.get("target") == target and cached.get("bytes") == expected
+                and os.path.exists(path) and os.path.getsize(path) == expected):
+            counts[target] = counts.get(target, 0) + 1
+            out.append(Obj(id=obj.id, kind="tensor", shape=list(obj.shape), fmt=target,
+                           layout="row_split_k128_v1", src=Source(path, None), src_offset=0,
+                           bytes=expected))
+            continue
         last = None
         for attempt in range(1, 7):
             cmd = [sys.executable, os.path.abspath(__file__), "--requant-one", oid,
@@ -2165,6 +2237,9 @@ def requant_native_experts(objs: list, out_path: str) -> tuple:
         if last is not None:
             raise RuntimeError(f"requant {oid}: no child succeeded (last {last})")
         print(f"requant {oid}: {expected} bytes -> {os.path.basename(path)}", flush=True)
+        manifest[oid] = {"target": target, "bytes": expected}
+        with open(manifest_path, "w", encoding="utf-8") as f:
+            json.dump(manifest, f, indent=1, sort_keys=True)
         counts[target] = counts.get(target, 0) + 1
         out.append(Obj(id=obj.id, kind="tensor", shape=list(obj.shape), fmt=target,
                        layout="row_split_k128_v1", src=Source(path, None), src_offset=0,

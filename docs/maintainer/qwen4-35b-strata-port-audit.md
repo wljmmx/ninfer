@@ -498,3 +498,28 @@ decode 512 与 4K prefill 用 CLI（bench 仍受阻 D1.0），对照 v17 的 60�
 4. 成功后 Obj 指向该 payload 文件（`Source(path, None)`），最终 writer 复制进 artifact。
 ⇒ 单个子进程只活 ~10–20 s、只处理一个 142 MB payload，损坏暴露窗口最小；即使某个子进程崩掉也能自动重试。
 同时把两卷 GGUF 复制到本地 `H:\q4src\`（R: 顺序读 36 GB 实测 203 s ≈ 170 MB/s，R: 读延迟本身也会放大问题）。
+
+### 13.3 D3.1 结果：native 专家产物落地（2026-12-10 round 2）
+
+**产物**：`R:\model\qwen4_35b_a3b\qwen4_35b_a3b_q4native.ninfer`（+`.part-0001`）：
+866 个 objects、**30.55 GiB**、120 个 native 专家 payload（**q4_g64_fp16 ×80 = gate/up，q5_g64_fp16 ×40 = down**，
+`row_split_k128_v1`），id/shape/bindings 与 v17 一致，v17 保留回退。转换用时约 50 min（每专家一个子进程，
+**子进程 0 次重试**）。
+
+**加载与性能（CLI，默认家族配方，kv fp8，ctx 2048）**：
+| 项 | v17（GGML 专家） | q4native（native 专家） | 变化 |
+|---|---|---|---|
+| decode（96 tok） | 60–80 tok/s | **170.9 tok/s** | ×2.3–2.8 |
+| decode（512 臂，命中 stop=129 tok） | — | **172.7 tok/s** | — |
+| 4K prefill（4052 tx） | 140 tok/s（prefill 臂） | **9.40k tok/s** | ×67（对同产物 140 的 4K 口径为 ×67；口径见下） |
+| GPU 权重占用 | 19.8 GiB? | **19.8 GiB / 19.8 GiB**，free 2.15 GiB | — |
+
+注意 prefill 口径：CLI 报的 `prefill speed` 是**本次请求的 prompt 处理速率**，v17 的 140 tok/s 是 27-token 小 prompt
+（KV/页表/路由都未进入稳态）；4K 口径下 v17 未测过同格式数字，故 9.40k 应与后续 v17 4K 复测（D5）配对比较。
+**但 9.40k 已超过 ≥5,000 的目标**，且 3.6-35B 同几何 gate 为 225.9 tok/s decode —— 说明 groupwise-int 快路径
+确实被选中（MoE 不再走 GGML 块解码）。
+
+**正确性**：96-token 贪心输出前 3 个 token 与 v17 完全一致（`760 1156 682 …`），第 4 个 token 起分叉
+（v17 `524 4439` vs native `2574 449`）⇒ 数值上是**轻微量化差异**而非乱码；仍待：
+1. 换 q6-down（官方 3.6-35B 配方）减少 down 的 1 bit 损失（进行中，`q4native_q6down`）；
+2. PPL / 长文生成对照，作为 D3.1 的质量门（并入 D5 正确性门禁）。
