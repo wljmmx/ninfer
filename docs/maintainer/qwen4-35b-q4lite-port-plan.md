@@ -45,6 +45,25 @@
 5. **Q4-60..66 Qwen4 DFlash2**：pack 加载、`--draft-tap block-input`、attention mode/mask、tree verify。
 6. **Q4-70..74 spec/serve/CLI**；**Q4-80..83 模板**（本家族模板）；**Q4-90..95 sm89/CUDA13.5 调优**。
 
+## 3.0 策略修订（2026-12-09 23:xx，用户明确）
+
+**不再自建参考模型/参考二进制。直接按逻辑移植到我们的项目**，运行对象是既有产物
+**`R:\model\qwen4_35b_a3b\qwen4_35b_a3b_ud_q4_k_xl_v17.ninfer`**。上游 v0.2.29 源码只作为
+**移植来源**（`.temp/strata-0229/`，不入库）；如果确实需要运行 Strata，按要求用其源码 + 安装脚本，
+不自行做 trunk40/pack/.strata 转换。
+
+**本机基线（v17 产物，2026-12-09 23:xx 实测）**：
+
+| 配置 | decode | prefill | 备注 |
+|---|---|---|---|
+| 默认 env | **31.8 tok/s** | 23.0 | 专家流式，host 腿重 |
+| canonical 静态 flags（static placement + alias + static seats + window graph + low-fill + headroom 256） | **63.0 tok/s** | 140.5 | `[stage] gpu_span≈15.6 ms/token`；VRAM pool 18900 MiB、host arena 3240 MiB、host tier 4224 槽 |
+| 上者 + 35B 64-token profile 播种 | 62.8 | 149.0 | profile 仅 64 token，近似 id 序，无额外收益 |
+
+目标仍是 **decode 180–250、prefill >5,000**：63 → 180+ 的差距来自（a）每层 host 往返/上传 turn，
+（b）expert/MoE 内核（上游 native int8 i8 路径 vs 我们的 GGML 解码），（c）QSA/GDN 内核，
+（d）无 MTP 草稿。移植按 D1–D5（§3.2）推进。
+
 ## 3.1 S1 进度（2026-12-09 22:xx）
 
 - **上游源码已就绪**：v0.2.29 全树逐文件并行拉取完成，`.temp/strata-0229/`（**4,002/4,003 文件，81.5 MB**；

@@ -261,7 +261,18 @@
 3. 用本机 UD-Q4_K_XL 两卷生成 trunk40/pack/MTP rt（Q4-02/03/04；无需下载模型）。
 4. 复现 3090 级参考数字并在 4090 上冲 180+/5k；然后开始 S3（接入 ninfer）。
 
-## 9. 实施目录与 S1 起始状态（2026-12-09 22:xx）
+## 9. 实施目录与起始状态（2026-12-09）
+
+**策略（用户明确，23:xx 修订）**：**不自建参考模型/参考二进制**；直接按逻辑把上游 kernels/flow control
+移植到本项目，运行对象是既有 **`qwen4_35b_a3b_ud_q4_k_xl_v17.ninfer`**。上游 v0.2.29 源码（`.temp/strata-0229/`）
+只作移植来源；若需运行 Strata，用其源码 + 安装脚本，不自行做 trunk40/pack/.strata 转换。
+
+**本机 v17 基线**：默认 env decode 31.8 / prefill 23.0；canonical 静态 flags（static placement + alias +
+static seats + window graph + low-fill + headroom 256）**decode 63.0 / prefill 140.5**（gpu_span≈15.6 ms/token；
+VRAM pool 18900 MiB、host arena 3240 MiB、host tier 4224 槽）；加 35B profile 播种 62.8/149.0（无额外收益）。
+⇒ 移植重点是 host 往返/上传 turn、expert/MoE native int8 内核、QSA/GDN 内核与 MTP（D1–D5）。
+
+
 
 **目录边界（用户要求，硬性）**：Qwen4-35B 的一切专有代码只放 **`src/models/qwen4_35b/`**，与既有
 `qwen3_8_flash`（Qwen3.8-Flash-Next / qwen4exp 产物线）完全分开：

@@ -426,7 +426,18 @@ low-fill）上跑 3 次 `--max-new 512`（实际 212 token 遇 stop-token）：
 
 **P2/P3/P4/P5/P6/P7 全部关闭**。证据：`.temp/p48/p11_regression.log`。
 
-## 新项目：Qwen4-35B / q4lite 上游移植（2026-12-09 立项）
+## 新项目：Qwen4-35B / q4lite 上游移植（2026-12-09 立项，23:xx 策略修订）
+
+- **策略修订（用户明确）**：不自建参考模型/参考二进制；直接按逻辑移植上游 kernels/flow control，
+  运行既有 **`qwen4_35b_a3b_ud_q4_k_xl_v17.ninfer`**。上游 v0.2.29 源码（`.temp/strata-0229/`）只作移植来源；
+  若需运行 Strata，用其源码 + 安装脚本，不自行做 trunk40/pack/.strata 转换。
+- **v17 基线**：默认 env decode 31.8 / prefill 23.0；canonical 静态 flags **decode 63.0 / prefill 140.5**
+  （gpu_span≈15.6 ms/token；VRAM pool 18900 MiB、host arena 3240 MiB、host tier 4224 槽）；
+  +35B profile 播种 62.8/149.0（无额外收益）。目标 decode 180–250、prefill >5,000。
+- 下一步 D2–D5：每层 host 往返/上传 turn、expert/MoE native int8 内核、QSA/GDN 内核、MTP（nextn）与 DFlash2、
+  sm89/CUDA13.5 调优。
+
+
 
 - **目录边界（硬性）**：Qwen4-35B 专有代码只放 `src/models/qwen4_35b/{q4lite,frontend,load,config}` +
   独立 `apps/ninfer-q4lite`；**不碰** `src/models/qwen3_8_flash`（Qwen3.8-Flash-Next/qwen4exp 线）。
