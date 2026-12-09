@@ -390,3 +390,25 @@ nsys 无法从 H: junction 启动目标，改用发布版 `R:\infer\ninfer.exe`�
 2. **host 等待/图间空隙（D2.5/D5.2）**：~2–3 ms/token 的同步/发射开销，async 化后目标 ≤0.5 ms；
 3. **H2D（D3.2）**：1.17 ms/token，命中率 95.2% → 提高到 99%+ 可省 ~0.9 ms；
 4. **MTP/DFlash2（D4）**：在无 MTP 达标后叠加，目标 decode 再 +30–80%。
+
+### D1.1 补充：node 粒度的逐 token GPU 预算（2026-12-10）
+
+`nsys --cuda-graph-trace=node` 把整步图展开成 58,676 个内核，decode 窗口内 GPU 总时间 **970.6 ms /
+64 token = 15.17 ms/token**（节点追踪自身有膨胀，比例可信、绝对值偏大）：
+
+| 内核 | 占比 | ms/token | 说明 |
+|---|---|---|---|
+| routed_swiglu_gate_up | 33.8% | 5.13 | MoE 专家门/上投影（2680 实例 = 40 层×67 次） |
+| routed_swiglu_down | 33.5% | 5.08 | MoE 下投影 |
+| q8_a16_gemv | 7.2% | 1.09 | dense GEMV 主项 |
+| q5_rowsplit_gemm_simt | 4.4% | 0.67 | 5-bit dense/投影 |
+| hc mix up_mma_mix | 4.0% | 0.61 | 超连接混合（5427 实例） |
+| bf16_a16_gemv | 3.4% | 0.51 | |
+| q8_a16_simt | 1.8% | 0.27 | |
+| routing select_routes / router_vector | 1.2% + 0.7% | 0.29 | |
+| hc norm | 1.2% | 0.18 | |
+| GDN recurrent / gdn_control / QSA | ~2.3% | 0.35 | |
+| H2D（27.7 MB/token） | — | 1.17 | 与 kernel 并发/串行取决于 flow |
+
+⇒ **MoE 两项占 67.3%**：D3.3/D3.4 的 native-int8 专家内核是 decode 达标的第一杠杆（MoE 减半即可让
+GPU 预算 -33.6%）；其次 host 等待/上传 flow（~2–3 ms/token）与 H2D 1.17 ms。

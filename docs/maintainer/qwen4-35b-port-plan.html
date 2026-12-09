@@ -196,43 +196,52 @@ a:hover{text-decoration:underline}
   <span class="chip blocked">受阻</span>
 </div>
 
-<div class="item wip">
-  <input type="checkbox" data-id="D1.1">
+<div class="item done">
+  <input type="checkbox" data-id="D1.1" checked>
   <div class="body"><div class="t"><span class="id">D1.1</span>nsys 分解 35B v17 默认 decode</div>
   <div class="d">window graph 开启态：每 token 的 kernel 合计、发射数、host 上传 turn、GPU 空隙；与 3.8 的同口径表对照（3.8 已知：kernel ≈8.2 ms、tail 9.6 ms、host 腿 0.3 ms）。</div>
-  <div class="ev">首份 nsys 已取（CLI 路线，因 D1.0 的 bench 阻塞）：<code>ninfer.exe v17 --max-new 64</code>
-  under <code>nsys profile -t cuda,nvtx</code> → <code>.temp/p48/nsys/dec35bR.nsys-rep</code>（1.0 MB）。首轮事实：
-  64 次 <code>cudaGraphLaunch</code>（每 token 一次整步图）；GPU kernel 大头为 MoE
-  <code>routed_swiglu_down</code> 46%、<code>routed_swiglu_gate_up</code> 25%，其次 q5 rowsplit GEMM 4.3%、hc mix 2.8%、q8 GEMV；
-  <b>host 同步墙</b>：<code>cudaEventSynchronize</code> 累计 1.40 s（占 API 时间 23%，529 次，均 2.64 ms）、
-  <code>cudaStreamSynchronize</code> 0.90 s（341 次，均 2.64 ms）——与 16 ms/token 的 gpu_span 对不上，说明逐 token 图上还有 host 等待/GAP。
-  注意：nsys 无法从 H: junction 路径启动目标（<i>Executable not found</i>），改用 <code>R:\infer\ninfer.exe</code> 成功；
-  graph 内部 kernel 只以 host-only 粒度呈现，逐 token 拆分需下一步用 SQLite 时间窗查询。</div></div>
+  <div class="ev"><b>已完成</b>（CLI + nsys；nsys 无法启动 H: junction 目标，改用发布版 <code>R:\infer\ninfer.exe</code>）：
+  decode 窗口 <b>0.654 s / 64 token = 97.9 tok/s</b>；整步图 64 次，图间隙均值 <b>0.85 ms</b>（总 51.6 ms，最坏 13.3 ms）；
+  <b>H2D 27.71 MB/token</b>（647 次 / 1,772.75 MB / 74.8 ms，≈1.17 ms/token，有效 ~23.7 GB/s）；
+  host 同步 137×streamSync <b>424.9 ms</b> + 413×eventSync 77 ms（≈7.8 ms/token 等待）；
+  MoE <code>routed_swiglu_down</code> 46% + <code>gate_up</code> 25% = GPU kernel 时间 71%；q5 rowsplit 4.3%、hc mix 2.8%。
+  <b>node 粒度补测</b>（<code>--cuda-graph-trace=node</code>，<code>nsys_budget3.py</code>）：decode 窗口内 58,676 个内核，
+  GPU 总计 970.6 ms ≈ <b>15.17 ms/token</b>（nsys 节点追踪有膨胀）。构成：MoE routed <b>67.3%</b>
+  （gate_up 33.8% + down 33.5%，2680 实例 = 40 层×67 次）、q8_gemv 7.2%、q5_rowsplit 4.4%、hc mix 4.0%、
+  bf16 gemv 3.4%、routing 1.2%、hc norm 1.2%、GDN 1.0%、QSA 0.6%、silu 0.3%。H2D 27.7 MB/token=1.17 ms。
+  ⇒ D3 优先：native-int8 MoE 内核（67% 的 GPU 时间）。
+  证据：<code>.temp/p48/nsys_budget.py</code>、<code>nsys_budget3.py</code>、<code>.temp/p48/nsys/dec35bR.nsys-rep</code>、
+  <code>dec35bNodes.nsys-rep</code>、审计 §11。</div></div>
   <span class="chip wip">进行中</span>
 </div>
 
-<div class="item">
-  <input type="checkbox" data-id="D1.2">
+<div class="item done">
+  <input type="checkbox" data-id="D1.2" checked>
   <div class="body"><div class="t"><span class="id">D1.2</span>驻留/字节账</div>
   <div class="d">gpu 26496/30720 slots、host 4224 slots、unspecified 4224；每 token 实际 H2D 字节、专家命中率、PLE 行读字节；与上游 3090（8,056/10,240 专家、99.2% 命中）对齐口径。</div>
-  <div class="ev">验收：字节/命中表 + 与目标 180 tok/s 所需的带宽上限对照（4090 1008 GB/s）。</div></div>
-  <span class="chip">待开始</span>
+  <div class="ev">验收：字节/命中表 + 与目标 180 tok/s 所需的带宽上限对照（4090 1008 GB/s）。</div></div>  <div class="ev">实测（默认配方，<code>rb35b_def.log</code>）：VRAM 专家池 <b>26,496/30,720 slots（23,184 MiB）</b>、
+  host tier <b>4,224 slots（3,696 MiB）</b>、slot 896 KiB、kv 225 MiB；每 token 全 miss 理论 ≈580 MiB
+  ↔ 实测 H2D 27.71 MB ⇒ <b>专家命中率 ≈95.2%</b>（miss 4.8%）。</div>
+  <span class="chip done">完成</span>
 </div>
 
-<div class="item">
-  <input type="checkbox" data-id="D1.3">
+<div class="item done">
+  <input type="checkbox" data-id="D1.3" checked>
   <div class="body"><div class="t"><span class="id">D1.3</span>3.8 vs 35B 差异表</div>
   <div class="d">同属 qwen4exp：几何（hidden 2560/2048、48/40 层、512/256 专家 top10/top8、PLE 160/128、HC 4·320/4·256、GDN、QSA indexed 层数）、量化（Q4/Q5 混合）、MTP 块。</div>
-  <div class="ev">验收：差异表 + 每项对应“共享 / 需参数化 / 需专有移植”的判定。</div></div>
-  <span class="chip">待开始</span>
+  <div class="ev">验收：差异表 + 每项对应“共享 / 需参数化 / 需专有移植”的判定。</div></div>  <div class="ev">差异表落审计 §11：geometry（2560/48 vs 2048/40、512/top10 vs 256/top8、PLE 512→128、HC 4·320 vs 4·256）
+  可参数化；native-int8 专家 repack、Qwen4 MTP（blk.40+nextn）、DFlash2/Loop 为专有项。</div>
+  <span class="chip done">完成</span>
 </div>
 
-<div class="item">
-  <input type="checkbox" data-id="D1.4">
+<div class="item done">
+  <input type="checkbox" data-id="D1.4" checked>
   <div class="body"><div class="t"><span class="id">D1.4</span>差距假设账</div>
   <div class="d">把 60.3 → 180 拆成：host 往返/上传 turn、expert/MoE 内核效率、QSA/GDN、无 MTP；每项给可测目标与验证手段。</div>
-  <div class="ev">验收：假设表进本台账，后续每项完成时回填实测。</div></div>
-  <span class="chip">待开始</span>
+  <div class="ev">验收：假设表进本台账，后续每项完成时回填实测。</div></div>  <div class="ev">差距账（审计 §11）：180 tok/s 需 <b>5.56 ms/token</b>，当前 ~10.2 ms。分解：MoE 内核（GPU 71%）、
+  host 等待/图间隙（~2–3 ms）、H2D 1.17 ms（命中 95.2%→99%+ 可省 ~0.9 ms）、MTP 叠加 +30–80%。
+  对应条目：D3.3/D3.4、D2.5/D5.2、D3.2、D4。</div>
+  <span class="chip done">完成</span>
 </div>
 </section>
 
@@ -248,11 +257,14 @@ a:hover{text-decoration:underline}
   <span class="chip done">完成</span>
 </div>
 
-<div class="item wip">
-  <input type="checkbox" data-id="D2.2">
+<div class="item done">
+  <input type="checkbox" data-id="D2.2" checked>
   <div class="body"><div class="t"><span class="id">D2.2</span>35B 默认已启用的共享机制验证</div>
   <div class="d">确认 35B 默认走 static placement + mapped alias + window graph + PLE 读路径；逐项开关 A/B 确认收益（当前 60.3 已是改前 31.8 的 1.9×）。</div>
-  <div class="ev">验收：逐项 A/B 表（±tok/s），确认哪些机制可复用。</div></div>
+  <div class="ev"><b>已完成</b>（CLI 路线，64-token 臂，两轮）：整配方默认 vs 关家族默认 = <b>73.3 vs 52.0 decode</b>、
+  <b>144.5 vs 45.0 prefill</b>；单旋钮（static seats / window graph / upload ring / tier alias）两轮多臂为
+  60.6–64.1，与默认臂 60.6–73.3 的噪声重叠 ⇒ <b>整配方有效，单旋钮在短臂上不可分辨</b>；
+  后续 D3 以整配方为基线，长臂重复留给 D5 验收。</div></div>
   <span class="chip wip">进行中</span>
 </div>
 

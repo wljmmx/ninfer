@@ -307,3 +307,10 @@ trunk40/pack/MTP rt、复现参考数字；**S3**=接入 ninfer；**S4**=目标�
 | D1.2 | 完成 | VRAM 26,496/30,720 slots（23,184 MiB）、host 4,224 slots（3,696 MiB）、slot 896 KiB；专家字节理论 580 MiB/token ↔ 实测 27.71 MB ⇒ **命中率 ≈95.2%** | 本提交 |
 | D1.3 | 完成 | 3.8 vs 35B 差异表落审计 §11（geometry 可参数化、native-int8 专家+MTP/Qwen4 专有） | 本提交 |
 | D1.4 | 完成 | 差距假设账：180 tok/s 需 5.56 ms/token；MoE 内核、host 等待、H2D、MTP 四项分解 + 对应 D3/D2/D4 条目 | 本提交 |
+
+## Qwen4-35B D2 共享层验证（2026-12-10）
+
+| 编号 | 状态 | 结论 / 证据 | 提交 |
+|---|---|---|---|
+| D2.2 | 完成（方向性） | 35B v17 CLI 两轮 A/B：整配方默认 vs 关家族默认 = **73.3 vs 52.0 decode / 144.5 vs 45.0 prefill**；单旋钮（static seats / window graph / upload ring / alias）多臂 60.6–64.1 与默认臂噪声重叠 ⇒ 整配方有效、单旋钮短臂不可分辨；D3 以整配方为基线，长臂重复留 D5 | 本提交 |
+| D1.1+ | 完成 | node 粒度逐 token GPU 预算：970.6 ms/64 = 15.17 ms/token（追踪膨胀），MoE routed 67.3%（gate_up 33.8 + down 33.5），q8_gemv 7.2%、q5_rowsplit 4.4%、hc mix 4.0%、bf16 gemv 3.4%；H2D 27.7 MB/token=1.17 ms ⇒ D3 优先 native-int8 MoE | 本提交 |
