@@ -1010,3 +1010,31 @@ staging 是主体，engine/发射/簿记都可忽略。**这否定了 §25 D 的
 **F. 本轮结论**：qwen4exp 的 kernel 侧已带宽/指令饱和、host 腿 ~0.3 ms、斜坡与 ILP 均已收口；剩余
 "图内节点间隔"需要新的测量口径（单 stream CUPTI/graph node 时间线）才有意义。P4.4 系列到此为可交付
 稳态：canonical recipe decode 96（普通态）/101（升频态）、tail 9.7–9.9 ms（最佳 9.4–9.5）。
+
+## 二十六、2026-12-09 21:0x：P4.9「预测驱动异步页填充」否证（4K prefill A/B）
+
+**实验**：canonical 路线（static placement + alias + low-fill，pool 18223）4,052-token prefill，同 boot 三次运行：
+
+| 臂 | prefill | model elapsed | first id | 说明 |
+|---|---|---|---|---|
+| base（`NINFER_PREFILL_PLAN` 未设） | **1.92–1.93k tok/s** | 2.1 s | 760 | 今天 canonical 的 4K 实测 |
+| plan 未限座（原实现） | **1.67k** | 2.4 s | 760 | −13%；`[plan]` 显示 seated 274–978 键 vs cap 225 ⇒ 计划自己在 install 里驱逐重落座 |
+| plan + 限座（本提交修复） | **1.80k** | 2.3 s | 760 | −6%；churn 消除后仍慢于 base |
+
+**机制**：in-tree 的 `NINFER_PREFILL_PLAN`（P3m/P3q）在**每层末尾**（残差最终确定后）对下一层 router 打分、D2H
+读回 40,500 个 id（162 KB）并 `cudaStreamSynchronize`，再 `plan_next_layer()` 落座/预取。它能利用的重叠窗口
+只是下一层的 attention+router（若干 ms），而它自己在层边界新增的 host 腿（D2H+sync+落座+预取）比窗口更长；
+demand 路径本来就把 tier 读藏在同一段 upload 排空之下（campaign §3.1 的「复用率 35%、成本藏在排空下」）。
+⇒ **预测填充在 prefill 上没有可回收时间**：每层 254 MB 字节不可减（4K chunk 每层路由 170–330/512 专家），
+而读、传、算三段的串行是 routing 依赖决定的，不是发射/调度形式决定的。
+
+**结论**：
+- **P4.9 完成（否证）**：4K prefill base 1.92–1.93k vs plan(capped) 1.80k ⇒ 不采用；限座修复保留在 opt-in 路径
+  （`NINFER_PREFILL_PLAN=1` 时 1.67k → 1.80k，默认关，不影响任何默认路径）。
+- **P4.6a S3（设备侧 `slot_of`/`body_off`、去掉 ids 回读）不排期**：decode 侧 window graph 已把每 token 收敛到
+  **一次图发射**，host 不再逐层读路由（host 腿实测 0.2–0.4 ms/token）；prefill 侧的等价物就是本轮否证的 P4.9。
+  Slice A（`NINFER_TIER_ALIAS=1`，+4.8%）保留，canonical recipe 使用。
+- **P7 复核（用户问「调度后 2 s 应该不是了？」）**：不是。调度形式（静态落座/别名/预测填充）都不能改变
+  「每层 254 MB、routing 依赖串行、同一 DDR5 带宽」这条因果链；4K 今天实测 **1.92–2.00k tok/s（2.0–2.1 s）**，
+  与 v13 战役推导的 ≈2.0 s 地板一致。要动它只有换硬件（≥64 GB 可 pin 主机内存 / 更高带宽）或改数值
+  （FP8 host tier，过不了逐位门禁）。

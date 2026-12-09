@@ -2718,6 +2718,16 @@ void ExpertStream::plan_next_layer(std::span<const std::int32_t> ids, std::uint3
         cache_->begin_step(std::span<const std::uint32_t>(banks.data(), split_.size()));
         for (std::size_t index = 0; index < split_.size(); ++index) {
             if (routes[index].empty()) { continue; }
+            // P4.9 fix: a 4K prefill chunk routes 170-330 experts per layer while a run's seat count
+            // can be smaller (measured: routes 274/326/978 keys against cap 225 on the canonical
+            // static partition). Seating more than capacity made the plan evict and re-seat inside
+            // its own install, and the layer's demand ensure then re-read the churned experts -
+            // +7 ms/layer of pure churn. The plan seats exactly the prefix the demand install keeps
+            // (routes first, hot-score fill after), and the demand call supplies the rest.
+            const std::size_t seat_limit = cache_->resident_capacity(banks[index]);
+            if (routes[index].size() > seat_limit) {
+                routes[index].resize(std::min(routes[index].size(), seat_limit));
+            }
             // P3q: grow this bank's window to its whole static run BEFORE freezing addresses. The
             // layer's own install asks place_window() for its demand, and a growth that cannot extend
             // in place relocates the window - evict_window() frees every seat of the bank, so every

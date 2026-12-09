@@ -396,3 +396,18 @@ low-fill）上跑 3 次 `--max-new 512`（实际 212 token 遇 stop-token）：
 - 复核门禁：`gate3 -Model all` GATE OK（23.7/221.4/48.7，ids exact）；512 锚点 decode 99.9 tok/s、
   212-id sha `4baf6cb2…` 逐位、cleanup 0 / fatal 0。
 - 依据：`docs/maintainer/qwen4exp-decode-launch-fusion.md` §0/§7/§9；登记册 P5 段。
+
+## P4 线收口与 P7 复核（2026-12-09 21:0x）
+
+- **P4.1b 完成**（静态落座，canonical recipe 使用）；**P4.6a Slice A alias 保留**（+4.8%，canonical 使用）；
+  **P4.8 否证**（预测环 Δ=0.00±0.23）；**P4.9 否证**（见下）。
+- **P4.9 4K A/B（同 boot）**：base **1.92–1.93k tok/s / 2.1 s**、plan 未限座 **1.67k / 2.4 s**、
+  plan+限座修复 **1.80k / 2.3 s**；first id 三臂均 760。机制：计划在层末 D2H 40,500 id + `cudaStreamSynchronize`
+  + 落座/预取，新增 host 腿长于可隐藏的 attention+router 窗口；未限座还因 seated 274–978 > cap 225 自我驱逐。
+  修复（按 `resident_capacity` 限座）只保留在 opt-in 路径（默认关）。
+- **P4.6a S3 不排期**：decode 侧 window graph 已把每 token 收敛到一次图发射、host 不再逐层读路由；
+  prefill 侧等价物就是本轮否证的 P4.9。
+- **P7 复核（回答「调度后 2 s 应该不是了」）**：不是。4K 今天实测 **1.92–2.00k tok/s（2.0–2.1 s）**，与 v13
+  战役的 ≈2.0 s 地板一致；调度形式改变不了「每层 254 MB × 48、routing 依赖串行、同一 DDR5 带宽」。
+  要动它只有换硬件（≥64 GB 可 pin 主机内存 / 更高带宽）或改数值（FP8 host tier，逐位门禁不允许）。
+- 门禁：`gate3 -Model all` GATE OK（23.6/220.2/49.6，ids exact）；4K 首 token 760 两臂一致。
