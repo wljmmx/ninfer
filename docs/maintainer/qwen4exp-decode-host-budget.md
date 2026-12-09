@@ -740,5 +740,34 @@ blocking the load`——这是修复前从未出现过的行（旧行为是 work
 **D. 记录**：本轮 R: 退化期间写文档/脚本为纯 CPU 工作，未再启动引擎；GPU 上下文 5.68 GiB 由僵尸占用，
 静态臂（28 GiB pin）与任何需读 R: 的运行都不可用，直到重启。
 
+**E. 同一 CPU 窗口写好的下一批代码/脚本（工作区，待重启后 A/B+门禁）**：
+1. **P4.2g 修复**（`host_expert_residency.h::fill_parallel`）：worker 异常 → `exception_ptr` → join 后主线程
+   rethrow；已编译 + 失败路径现场验证（见 A）。
+2. **MoE decode down 的 opt-in ILP item**（`NINFER_MOE_DOWN_ILP`，`ggml_experts.cu`
+   `routed_swiglu_down_kernel`）：新增 `warp_row_dot_two_slots`（两个 slot 的 dot 用各自 x 并行 in-flight，
+   每 dot 的 lane→group 映射与 shuffle 树不变），折叠仍用同序 `__fmaf_rn` ⇒ **逐位等价**；默认关，开关从
+   host 传入 kernel。预期 down 由 0.91–1.29 ms 降 1.2–1.5×（§17 G 第 1 条）。**编译通过**，A/B 脚本
+   `.temp/p48/ab_downilp.py`（base vs ILP，sha 硬门禁 + tail）。
+3. 盘不稳期的启动 A/B：`.temp/p48/ab_preload.py`（`NINFER_HOST_PRELOAD=0` lazy tier）与
+   `.temp/p48/ab_fill.py`（默认 fill vs 2 lanes × depth 8）。
+4. 全部工作区改动归档 `.temp/p48/wip-fill-fix-and-moe-down-ilp.patch`（16 KB）；成功路径门禁（96/512 ids、
+   gate3/PPL、gate_tests、audit）在重启后与 code 一起提交。
+5. **`[moe-block]` 的 decode 空字段补齐**：`ggml_experts.cu` 的 block_debug 在非 grouped 路径补上
+   `routed = used = actual = tokens*top_k` 与 down bytes ⇒ decode 行不再打 0.00 GB/s（§17 F-① 斜坡归因的
+   第一步）。编译通过。
+6. **CUDA 收尾两条 `cudaFreeHost` 噪音的核实（用户 2026-12-09 追问）**：每条正常运行日志末尾固定两行
+   `CUDA cleanup failed during cudaFreeHost: cudaErrorDevicesUnavailable: CUDA-capable device(s) is/are
+   busy or unavailable`，来自 `src/core/arena.cu` 的 `log_cuda_error`（`PinnedHostBuffer` 析构）。已核实：
+   ① 只发生在引擎收尾（summary 之后、`[tier-backfill] done`/144 条 `[static-placement]` 之前），不在请求
+   路径；② v12 文档 §201 的 compute-sanitizer memcheck 只报这类收尾 `cudaFreeHost` 错误，**没有**任何
+   Invalid global read/write ⇒ 与数值正确性无关，pinned 内存随进程退出由 OS 回收，属 teardown 噪音；
+   ③ 按 ModelInstance 成员析构顺序，最可疑的是 `ExpertCache::Impl` 的 `cover` + `staging` 两个
+   `PinnedHostBuffer`（正好两个，且其析构早于 `~HostExpertResidency`，与日志顺序吻合），但**尚未**用运行时
+   证据钉死；④ 源码无任何 `cudaDeviceReset`，"设备在此时已不可用"的机制（CUDA runtime 在 WDDM 退出期的
+   卸载顺序）未完全定因。**已加诊断**：`PinnedHostBuffer` 的 `NINFER_PIN_TRACE=1` 打印每次 pinned
+   alloc/free 的 ptr/大小/mapped/线程，失败行同时带 `(N MiB[ mapped] buffer)`；重启后跑一次即可把两条与
+   具体 buffer/线程对上，再决定修法（退出期降噪 vs 故意不 free（仓库已有先例）vs 调整析构顺序）。
+
+
 
 
