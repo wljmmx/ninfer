@@ -4,10 +4,13 @@
 #include <cuda_runtime.h>
 
 #include <cstdio>
+#include <cstdlib>
+#include <functional>
 #include <limits>
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace ninfer {
 namespace {
@@ -21,6 +24,31 @@ void log_cuda_error(const char* op, cudaError_t err) noexcept {
         std::fprintf(stderr, "CUDA cleanup failed during %s: %s: %s\n", op, cudaGetErrorName(err),
                      cudaGetErrorString(err));
     }
+}
+
+// NINFER_PIN_TRACE=1: one line per pinned buffer allocation/release with the owner's size, the
+// pointer and the calling thread. The two `CUDA cleanup failed during cudaFreeHost:
+// cudaErrorDevicesUnavailable` lines every run prints at teardown are two PinnedHostBuffer
+// destructors; this trace says which two (size/pointer) and on which thread they run, which is the
+// missing evidence for why the device is already unavailable at that point.
+bool pin_trace_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* value = std::getenv("NINFER_PIN_TRACE");
+        return value != nullptr && *value != '\0' && value[0] != '0';
+    }();
+    return enabled;
+}
+
+unsigned long long trace_thread() noexcept {
+    return static_cast<unsigned long long>(
+        std::hash<std::thread::id>{}(std::this_thread::get_id()) % 100000ULL);
+}
+
+void trace_pinned(const char* op, const void* ptr, std::size_t bytes, bool mapped) noexcept {
+    if (!pin_trace_enabled()) { return; }
+    std::fprintf(stderr, "[pin] %-6s ptr=%p %8zu MiB%s thread=%llu\n", op, ptr, bytes >> 20,
+                 mapped ? " mapped" : "", trace_thread());
+    std::fflush(stderr);
 }
 
 bool is_power_of_two(std::size_t value) { return value != 0 && (value & (value - 1)) == 0; }
@@ -279,9 +307,25 @@ PinnedHostBuffer::PinnedHostBuffer(std::size_t size_bytes, bool mapped) {
     data_   = ptr;
     size_   = size_bytes;
     mapped_ = mapped;
+    trace_pinned("alloc", data_, size_, mapped_);
 }
 
-PinnedHostBuffer::~PinnedHostBuffer() { free_pinned(data_); }
+PinnedHostBuffer::~PinnedHostBuffer() {
+    if (data_ == nullptr) { return; }
+    trace_pinned("free", data_, size_, mapped_);
+    const cudaError_t err = cudaFreeHost(data_);
+    if (err != cudaSuccess) {
+        // The size and the mapped flag are the identification this line was missing: the message is
+        // printed once per buffer, and every run prints it exactly twice.
+        std::fprintf(stderr,
+                     "CUDA cleanup failed during cudaFreeHost: %s: %s (%zu MiB%s buffer)\n",
+                     cudaGetErrorName(err), cudaGetErrorString(err), size_ >> 20,
+                     mapped_ ? " mapped" : "");
+    }
+    data_   = nullptr;
+    size_   = 0;
+    mapped_ = false;
+}
 
 PinnedHostBuffer::PinnedHostBuffer(PinnedHostBuffer&& other) noexcept
     : data_(other.data_), size_(other.size_), mapped_(other.mapped_) {

@@ -356,6 +356,16 @@ struct RouteIdsPipeline {
     int          pending     = -1;                      // slot holding an issued, unconsumed copy
     bool         enabled     = true;
 
+    // The pipeline is a `static thread_local` on the engine worker thread, so this destructor runs
+    // during thread exit - and by then the CUDA runtime's own thread-local state is already gone,
+    // which is why cudaFreeHost returns cudaErrorDevicesUnavailable. Every run printed exactly two
+    // `CUDA cleanup failed during cudaFreeHost` lines at the end of its log, one per slot. The
+    // pinned buffers are small and the process is exiting: release them without freeing, the same
+    // decision host_partial.h records for a thread-exit cudaFreeHost.
+    ~RouteIdsPipeline() {
+        for (auto& each : slot) { (void)each.release(); }
+    }
+
     void build(std::size_t want) {
         if (copy == nullptr) {
             CUDA_CHECK(cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking));
