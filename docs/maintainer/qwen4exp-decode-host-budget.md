@@ -609,3 +609,55 @@ PPL 58.1452 dump `e54f9cb14ec24e33`）；`gate_tests.ps1` 6/6 PASS；`audit_mode
 **剩余**：WG 臂 wg512 已达 96.0 tok/s（约 9.6 ms/token），离 100 tok/s 还差 ~3.5%；下一步按 §6.10
 预算走 kernel 时间（lin_group 1.61 ms/轮、gate_up+down 2.69 ms/轮、q5_simt 1.06 ms/轮），并补
 `NINFER_HOST_FILL_THREADS` 默认多线程 preheat A/B（当前单线程 30–32 s 只影响启动）。
+
+## 十七、P4.4a 之后：真基线、`FUSED_ROUTE` 否证、MoE 预热斜坡（P4.4b，2026-12-09 上午）
+
+**A. 真基线与环境修正（重要）**：§16 的 96.0 用的是 handover §1 的旧 env（`NINFER_BUDGET_EXPERT_MB=15000`、
+`NINFER_HOST_ARENA_GIB=32`、`NINFER_HOST_PIN_GIB=29`）。上一会话 0:11 的 a4 残局用的是**默认 budget 16000**
+（`[budget][split] pool=16000`、gpu=26156 experts、host tier payload 28282 MiB），本轮逐对交替证实它更快：
+旧 env 96.0–97.0（且 14 次里 3 次早期 `0xC0000409`）、默认 env **97.3–98.3（mean 97.59）**。
+⇒ handover §1 的 static env 快照更新为**不要覆盖 budget/arena/pin**；本轮全部数据用默认 env。
+
+**B. `NINFER_FUSED_ROUTE` 否证**：a4 残局（0:11）base 98.3 / fused 99.6 是单次噪声。逐对交替 n=6
+（每对顺序交替、先丢 1 对、默认 env）：Δ = **+0.03 ± 0.45 tok/s**（每对 −0.30/−0.10/−0.10/0.00/+0.90/−0.10/−0.40），
+ids 每对逐位一致（`4BAF6CB2…CCA0`）。⇒ 路由三合一在窗口图+静态臂上中性，保持 opt-in，不再投入。
+
+**C. `NINFER_HOST_FILL_THREADS`（P4.2f 遗留 A/B）关闭**：默认多线程实测 `[preheat] tier fill: 47572 rows,
+27273 MiB, 4.70 s (6.08 GB/s)`，对比单线程 30.6–32.0 s（0.92–0.96 GB/s；本轮同二进制复测 33.34 s / 0.86 GB/s）⇒ **~7×**，启动代价 ~30 s → ~4.7 s。
+本轮 ~25 次默认线程引擎运行（96/512/eager/nsys/配对）0 挂死 0 卡死；**不要再设 `FILL_THREADS=1`**。
+
+**D. 旧 env 稳定性疑点**：旧 env 臂（15000/32/29）14 次运行 3 次在 `[rope]` 后、`[ctl] host tier` 前以
+`0xC0000409`（STATUS_STACK_BUFFER_OVERRUN，`std::terminate` 路径）终止；默认 env 14/14 正常。样本太小不能定因，
+但默认 env 更稳，跑量优先默认 env。
+
+**E. 新真基线（默认 env + static + profile_long + wg，512 臂 212 ids）**：`decode speed` 97.3–98.3、
+`[stage]` tail3 token **9.4–9.5 ms**、ids `4BAF6CB2…CCA0` 逐位；`[preheat]` 4.70 s。
+新 nsys（`.temp/p48/cur512.sqlite`，`--cuda-graph-trace=node`）：稳态 window 10.6–11.2 ms（nsys 口径含
+graph launch ~0.9 ms）、kernel busy 9.3–9.8 ms、gaps 1.39 ms（first 0.34 + inter-kernel 1.01 + tail 0.05）。
+kernel 预算（ms/token，late/steady）：`lin_group` 1.767、`gate_up` 1.246、`down` 0.909、q5_rowsplit 1.015、
+`hc::mix` 0.913、`bf16_a16_gemv` 0.823、`pair_tail` 0.762、`select_routes` 0.425、`router_vector` 0.197、
+`hc::norm` 0.230、其余 <0.2；合计 9.33。与 §6.10 对照：Q6_K/P4.4a 后 MoE 已从 2.69 降到稳态 **2.16**。
+
+**F. 新发现：decode 前 ~120 token 的 MoE 预热斜坡（本轮最大可动项）**：同一 run 里 per-kernel
+early(rounds 10–40) vs late(150–180)：**gate_up 1.797→1.246（−0.55）、down 2.066→0.909（−1.16）**，其余 kernel
+全部持平（差 <0.02）。`[stage]` 窗口 token 由 12.9/11.8/12.0 单调降到第 15 窗（round≈120）的 9.4–9.5 并保持；
+`decode speed` 用全 run 平均（10.22 ms）⇒ 97.7，而尾部稳态 9.4–9.5 ms ≈ **105–106 tok/s**——**差额全部是这段斜坡**。
+eager 臂（不设 `NINFER_WINDOW_GRAPH`）同样有斜坡（14.5→10.8–11.0 ms）⇒ 与窗口图/捕获无关，是 device 侧。
+候选原因（按怀疑度）：① host-tier 专家读经 PCIe 的页/链路预热（static 臂 49k host slot 中非 profile 命中部分由
+设备按地址读）；② seat 表/expand 早期发布；③ GPU 侧页表 TLB 冷。`NINFER_HOST_LEG=0` 诊断臂在 static+wg 下直接
+`0xC0000409` 早期终止（未支持形态，勿再试）。下一步先做斜坡归因：把 host-leg 读字节/命中按 token 打印
+（`NINFER_MOE_BLOCK_DEBUG` 的 `up_jobs_gbs/down_gbs` 在 decode 是死字段，先修它；或把 `[split-form]` 的
+addressable 统计扩到 all-resident 的 host 命中计数）。
+
+**G. a2 重新开闸（此前"MoE decode 已穷举"引错 ledger）**：ledger 224–233 是 **prefill 的 tensor-core item**
+（decode `tokens=1` 根本不走 MMA，`row_block_applies` 要求 tokens≥47），decode 只调过 tile 与 gate/up 合发。
+按 `src/ops/moe/ggml/ggml_experts.cu` 的实测带宽：gate_up **366 GB/s**（36% roofline）、down **246 GB/s**（24%）、
+合计 311 GB/s（roofline 下限 0.83 ms vs 现 2.16）。位级可行的方向（均 bit-exact）：
+1. down：10 个 slot 的 dot 串行、lane 20–31 空转（K=640/32=20 组）。两个 slot 的 dot 并行 in-flight、按 slot 顺序
+   做同样的 FFMA 折叠即可保序 ⇒ 预期 1.2–1.5×；
+2. gate/up：2 个 i-row/warp（4 链）复用已有 `warp_row_dot_two`（注释保证 bit-equality）⇒ 1.1–1.25×；
+3. `dot32<3..10>` per-lane 组加载向量化（8/16 B 一次取替代 8–19 次 byte load）⇒ 1.1–1.35×，整数等价
+   （a1 Q6_K 先例：41.7%→95.8% roofline、`max_abs_error=0`）；共享头同时给 ggml_linear/linear_group，需两处 A/B。
+**decode MMA 不可行**：int8 量化 x + 不同累加/舍入 ⇒ 非逐位；8-route n-tile 在 tokens=1 时 8× 冗余。
+每项独立 A/B + 96/512 逐位 + gate3，回滚阈值仍 >2%。
+

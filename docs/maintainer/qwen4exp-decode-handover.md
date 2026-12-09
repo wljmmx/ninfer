@@ -12,6 +12,18 @@ qwen4exp 单流 decode 当前最好实测：**512-token wg（窗口图）96.0 to
 dense27b 46.6–49.6 / PPL 58.1452、dump `e54f9cb14ec24e33`）。距离 100 tok/s 还差 ~0.5 ms/token。
 
 **2026-12-09 00:1x P4.4a（gap 归因第一刀）完成并门禁全绿**：`[ple-t] polls=1 slept=13.055 ms` 揭示 `ensure_ready` 的 `sleep_for(200µs)` 在本机 Windows 计时器粒度下实际睡 1–15.6 ms（worker 本身 0.01–1.3 ms）⇒ `PlePrepareService` 加条件变量 `status_cv` + `wait(PleTicket, timeout_us)`，`ensure_ready` 改事件等待。实测：96 wg 58.0→**84.6**、512 wg 61.1→**96.0** tok/s（submit 4.6–5.0→0.1–0.4 ms）、96 真 eager 58.1→**77.9**；ids 全逐位（`631CC9FD…EDE`/`4BAF6CB2…CCA0`）；`gate3 -Model all -Ppl` **GATE OK**（24.0/230.4/50.8、PPL 58.1452）、`gate_tests` 6/6、audit 0。详见 host-budget §16、登记 P4.4a。A/B 口径：`NINFER_WINDOW_GRAPH=0` 仍算设了变量（真 eager 必须不设）。
+
+**2026-12-09 上午 P4.4b（复测与重排优先级，纯测量）**：**真基线 env 修正**——默认 budget 16000
+（不覆盖 `NINFER_BUDGET_EXPERT_MB/HOST_ARENA_GIB/HOST_PIN_GIB`）实测 **97.3–98.3（mean 97.59）**、
+`[stage]` tail3 token 9.4–9.5 ms、ids 逐位，比 handover §1 的旧 env（15000/32/29）快 ~1.5–2 tok/s
+（旧 env 14 次里 3 次早期 `0xC0000409`，默认 env 14/14 正常）。`NINFER_FUSED_ROUTE` 逐对 n=6
+**Δ=+0.03±0.45 tok/s ⇒ 否证**（a4 残局的 +1.3 是单次噪声），保持 opt-in。默认多线程 preheat
+**4.70 s (6.08 GB/s)** vs 单线程 30–32 s ⇒ P4.2f 遗留 A/B 关闭（不要再设 `FILL_THREADS=1`）。
+新 nsys（512 臂）：busy 9.3–9.8 ms、稳态 MoE 2.16 ms；**新发现 decode 前 ~120 token 的 MoE 斜坡**
+（gate_up 1.80→1.25、down 2.07→0.91 ms，其余 kernel 持平；eager 臂同样存在）⇒ `decode speed` 97.7
+是尾部稳态（9.4–9.5 ms ≈ **105–106 tok/s**）被斜坡摊薄，**斜坡是当前最大可动项**。a2 计划修正：
+ledger 224–233 是 prefill MMA（decode 不走），decode MoE 仍有余量（311 GB/s = 31% roofline；
+bit-exact 方向：down slot ILP / gate_up 2-row warp / `dot32` 向量化）。详见 host-budget §17、登记 P4.4b。
 路线已按用户 m11486 更正：Strata 参考从 hy4（**混元4，引错**）改为**主引擎 verify-window graph**；
 新 v6 artifact 已重转并逐位验证通过（见 §1）。
 **P4.2e 启动内存守卫已完成并 GPU 实测通过**（2026-12-08 重启恢复后）：默认臂守卫行
@@ -73,6 +85,7 @@ audit 0、无残留进程、无卡死。提交 `6685e21ba`。**P4.2b 已实现�
 | P4.3'' window graph | **完成（opt-in，性能中性；§6.6）** | 96/512 ids 逐位、launch 48+→1、host_submit 2–8 ms；同口径稳态 17.8 vs 17.0 ms 未降 ⇒ 瓶颈 = GPU kernel 时间。捕获 dry-run 污染 PLE lane（已修 reset_slot）；非 PLE `stage_` 空指针（已修 present 守卫）；捕获期 2.33 s pivot 遗留 |
 | P4.4'' 异步发射 + doorbell（**改判二：先削 kernel，再异步**） | 新（§6.7 实测驱动） | §6.7 census：真机 17.0–17.8 ms 中 GPU busy≈14 ms（eager 13.92 / wg 14.29）、nsys inter-kernel idle 10.63→1.20 ms ⇒ 独立发射收益上界 ≈3 ms，100 tok/s 的缺口在 kernel。顺序：(a) 削 kernel——lm_head `q5_simt`≈1.17、MoE `gate_up`+`down`≈3.83、`lin_group`≈3.86、`hc_mix`/`gemv`/`pair_tail` 各≈1 ms；(b) 再按 Strata `verify.cpp` 形态做异步发射/重叠 |
 | P4.6a 别名/静态帧 | Slice A 完成，Slice C 正确但无收益 | alias +4.8%（默认关）；静态帧 10.9 tok/s（正确但慢）；stale 长链见登记册 |
+| P4.4b 复测/重排优先级 | 发现（2026-12-09 上午；纯测量） | 真基线 env = **默认 budget 16000**（不覆盖 budget/arena/pin）→ decode **97.3–98.3**、tail3 9.4–9.5 ms、ids 逐位；旧 env（15000/32/29）96.0–97.0 且 14 次里 3 次早期 `0xC0000409`。`NINFER_FUSED_ROUTE` 逐对 n=6 **Δ=+0.03±0.45** ⇒ 否证；默认多线程 preheat **4.70 s** vs 单线程 30–32 s ⇒ P4.2f 遗留关闭。新 nsys：busy 9.3–9.8 ms、稳态 MoE 2.16 ms；**新发现 decode 前 ~120 token 的 MoE 斜坡**（gate_up 1.80→1.25、down 2.07→0.91，其余 kernel 持平；eager 同样）⇒ 97.7 与稳态 ~105–106 的差额全在斜坡；a2 重开（ledger 224–233 是 prefill MMA）。下一步：斜坡归因 + MoE bit-exact。详见 host-budget §17、登记 P4.4b |
 | P4.7 / P4.8 | 否证 | DEVROUTE stage2 无收益；预测环 +2.1% 是冷启动伪差（配对实验 Δ=0.00±0.23） |
 
 ## 3 关键实测数字（复现锚点）
@@ -121,6 +134,20 @@ audit 0、无残留进程、无卡死。提交 `6685e21ba`。**P4.2b 已实现�
 5. 100 tok/s 收尾：P6.1 rank-major（host 读字节 ≤50 MB）、profile 命中率、prefill 3,000–3,700、35B 覆盖、P10.3 逐层对比、P11 三模型回归。
 
 ## 5 可执行计划（下一会话直接照做）
+
+**Step 0 复测与 MoE 斜坡（P4.4b，已完成，2026-12-09 上午）**
+1. 真基线：默认 env（**不覆盖** `NINFER_BUDGET_EXPERT_MB/HOST_ARENA_GIB/HOST_PIN_GIB`；`FILL_THREADS` 不设）
+   + static + `profile_long` + `NINFER_WINDOW_GRAPH=1`，512 臂 → **97.3–98.3**、tail3 token 9.4–9.5 ms、ids 逐位。
+   旧 env（15000/arena32/pin29）慢 ~1.5–2 tok/s 且 14 次里 3 次早期 `0xC0000409` ⇒ 弃用。
+2. `NINFER_FUSED_ROUTE` 逐对 n=6 **Δ=+0.03±0.45 tok/s ⇒ 否证**，保持 opt-in。
+3. 默认多线程 preheat **4.70 s (6.08 GB/s)** vs 单线程 30–32 s ⇒ 不设 `FILL_THREADS=1`。
+4. 新 nsys 轨迹 `.temp/p48/cur512.sqlite`（解析脚本 `.temp/p48/an512.py`、`an_earlylate.py`、`clock_run.py`）：
+   busy 9.3–9.8 ms、gaps 1.39 ms；**decode 前 ~120 token 的 MoE 斜坡**是 97.7 与稳态 ~105–106 tok/s 的全部差额。
+5. **下一刀（按序）**：① 斜坡归因——先修 `NINFER_MOE_BLOCK_DEBUG` 在 decode 上的空 `up_jobs_gbs/down_gbs`
+   （`src/ops/moe/ggml/ggml_experts.cu:2943-2960` 只在 grouped 填），按 token 打印 host-leg 读字节/命中，对比
+   early/late；② MoE bit-exact 优化（down slot ILP → gate_up 2-row warp → `dot32<3..10>` 向量化，见 host-budget
+   §17 G），每项独立 A/B + 96/512 逐位 + gate3；③ 若斜坡 = host 读/页预热，评估启动期预热（pre-touch host tier
+   或预发布 seat 表）。注意 100 tok/s 的 `decode speed` 口径是**全 run 平均**（含斜坡），尾部稳态已 ~105–106。
 
 **Step A 验证新 v6（10 min）**
 1. `Get-Process ninfer*` 必须为空；`nvidia-smi` 干净。
