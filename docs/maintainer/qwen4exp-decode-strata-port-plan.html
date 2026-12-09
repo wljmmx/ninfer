@@ -417,8 +417,8 @@ src/models/qwen3_8_flash/      仅 Qwen4Exp（execution / program / load / state
 <div class="pbody">
 <ul class="tasks">
 <li data-id="P9.1"><span class="p-evidence">已完成：白名单补 <code>off</code>（Qwen4 模板无 <code>none</code>，两者同为关闭、钉 <code>enable_thinking=false</code>，值不改写）；单测 <code>test_reasoning_effort_off_parameter</code> 6 断言全过。</span> <input type="checkbox" checked><label><code>reasoning_effort</code> 值域补 <code>off</code>，单测覆盖</label></li>
-<li data-id="P9.2"><span class="p-evidence">未完成（受阻）：逐 id 对拍需要参考 tokenizer/模板实现，本机无 jinja2 / HF tokenizers / llama.cpp；参考资源已就位（<code>R:\model\qwen4exp\hf\tokenizer.json</code> 12.8 MB、<code>.temp/p103/chat_template_v6.jinja</code>）。</span> <input type="checkbox"><label>逐 id 对拍：中英混排 / 代码块 / <code>&lt;tools&gt;</code> / 四档 effort / 媒体占位</label></li>
-<li data-id="P9.3"><span class="p-evidence">未完成（受阻）：需 jinja2 渲染同一模板作参考后逐字节对比；P9.1（<code>reasoning_effort=off</code>）已完成并有单测。</span> <input type="checkbox"><label>模板渲染字节对拍（含 <code>Reasoning effort is set to X.</code> 系统行）</label></li>
+<li data-id="P9.2"><span class="p-evidence">可执行（2026-12-09 工具已通）：<code>pip install --no-deps jinja2 tokenizers</code> 成功（.temp/p48/pydeps），参考 tokenizer 已能编码出 id；剩余 = 引擎侧 id 导出 + 比对 harness。</span> <input type="checkbox"><label>逐 id 对拍：中英混排 / 代码块 / <code>&lt;tools&gt;</code> / 四档 effort / 媒体占位</label></li>
+<li data-id="P9.3"><span class="p-evidence">可执行（2026-12-09 工具已通）：jinja2 3.1.6 已装，HF 模板去掉 <code>{% generation %}</code> 后即可渲染；剩余 = 引擎侧字节导出 + 逐字节对比。</span> <input type="checkbox"><label>模板渲染字节对拍（含 <code>Reasoning effort is set to X.</code> 系统行）</label></li>
 </ul>
 </div>
 </details>

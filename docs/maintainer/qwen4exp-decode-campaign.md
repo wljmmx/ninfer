@@ -81,8 +81,8 @@ decode 从 20.8 到 100.5 的关键路径：window graph（每 token 一次图�
 
 | 项 | 状态 | 说明 |
 |---|---|---|
-| P9.2 逐 id 对拍（中英混排/代码块/`<tools>`/四档 effort/媒体占位） | **受阻（工具）** | 本机无参考实现（无 jinja2 / HF `tokenizers` / llama.cpp 构建）；参考资源已就位：`R:\model\qwen4exp\hf\tokenizer.json`（12,809,320 B）、`.temp/res_base_chat_template.jinja`、`.temp/p103/chat_template_v6.jinja`。装好任一参考实现即可补跑 |
-| P9.3 模板渲染字节对拍 | **受阻（同上）** | 用 jinja2 渲染同一模板作参考，逐字节对比引擎输出；P9.1（`reasoning_effort=off` 白名单）已完成并有单测 |
+| P9.2 逐 id 对拍（中英混排/代码块/`<tools>`/四档 effort/媒体占位） | **可执行（工具已通，待做 harness）** | 2026-12-09 复核：网络可用（PyPI/GitHub 均 200），`pip install --no-deps jinja2 tokenizers` 已成功装到 `.temp/p48/pydeps`（jinja2 3.1.6 / tokenizers 0.23.3），`Tokenizers.from_file(R:\model\qwen4exp\hf\tokenizer.json)` 已能编码出参考 id（示例 `Hello, 世界! …` → `9419 11 220 96748 0 687 …`）。剩余 = 引擎侧 prompt dump + Python 比对 harness（~0.5 天） |
+| P9.3 模板渲染字节对拍 | **可执行（工具已通，待做 harness）** | jinja2 3.1.6 已装；HF 模板含 transformers 专有 `{% generation %}` 标签，去掉后即可渲染（首渲染报 `unknown tag 'generation'`，已知 workaround）。参考模板资源：`R:\model\qwen4exp\hf\chat_template.jinja`（9,004 B）、`R:\model\qwen3_8_27b_v3\gguf-resources\chat_template.jinja`（9,712 B）、产物模板 `.temp/p103/chat_template_v6.jinja`（10,776 B，含 effort 别名 high/max→xhigh、minimal→low）；P9.1（`reasoning_effort=off`）已完成并有单测。剩余 = 引擎侧字节导出 + 比对（~0.5 天） |
 | P10.3 35B 退化输出根因 | **进行中** | v17 产物 96-id 非退化、PPL 42.4785；剩 llama.cpp 同 prompt 逐层数值对比（本机无构建） |
 | P4.6a S3 设备侧寻址 | 不排期 | decode 已由图收敛为一次发射，prefill 侧等价物 P4.9 已否证 |
 
