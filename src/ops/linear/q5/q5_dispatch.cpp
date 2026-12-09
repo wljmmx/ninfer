@@ -1,6 +1,7 @@
 #include "ops/linear/q5/q5_dispatch.h"
 #include "ops/linear/q5/q5_shapes.h"
 #include <array>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace ninfer::ops::detail {
@@ -45,7 +46,16 @@ Q5Launch select_q5_v2_prefill(std::int32_t n, std::int32_t k, std::int32_t t) {
         // whole number of 64-wide K tiles and 2560 % 64 == 0, so the two shape-generic routes
         // admit it: SIMT for the small token counts, the row-tiled MMA for the rest.
         if (n == 2560) {
-            if (t <= 8) return launch_q5_simt_r8_c4;
+            if (t <= 8) {
+                // The 36 per-token calls over 12 layers x {q,k,v} are latency-bound at 20 warps/SM
+                // (320 CTAs); NINFER_Q5_R4 halves the rows per CTA so the same dots run from 640
+                // CTAs. Bit-identical: only the CTA shape changes, not the per-row K order.
+                static const bool r4 = [] {
+                    const char* value = std::getenv("NINFER_Q5_R4");
+                    return value != nullptr && *value != '\0' && value[0] != '0';
+                }();
+                return r4 ? launch_q5_simt_r4_c4 : launch_q5_simt_r8_c4;
+            }
             return launch_q5_mma_r64_c128;
         }
         break;

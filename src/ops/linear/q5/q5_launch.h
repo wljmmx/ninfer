@@ -42,6 +42,7 @@ void launch_q5_mma_r64_c64(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q5_mma_r64_c128(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q5_small_t_mma(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q5_simt_r8_c4(const Tensor&, const Weight&, Tensor&, cudaStream_t);
+void launch_q5_simt_r4_c4(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q5_simt_r8_c8(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q5_simt_split2_exact(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q5_simt_split4_exact(const Tensor&, const Weight&, Tensor&, cudaStream_t);
