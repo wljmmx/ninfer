@@ -275,8 +275,10 @@
 - `apps/ninfer-q4lite/`：独立可执行（不链接进现有 `ninfer`）。
 详见 `docs/maintainer/qwen4-35b-q4lite-port-plan.md`。
 
-**S1 状态**：v0.2.29 源码正在逐文件并行拉取到 `.temp/strata-0229/`（4,003 个文件；raw.githubusercontent，
-24 并发，resume 支持；大包/整 tar 通道在本机被限速不可用）。首批已到 1,400+ 文件，关键文件到齐后：
+**S1 状态（2026-12-09 22:xx）**：v0.2.29 全树已拉到 `.temp/strata-0229/`（**4,002/4,003 文件，81.5 MB**；
+raw.githubusercontent + 24 并发；大包/整 tar 通道本机被限速不可用）。参考构建已配置（CUDA 13.5.37 / MSVC 19.52 /
+sm_89 / geometry q4_lite / 目标 `strata-q4-lite`），**编译进行中**；Windows 长对象路径会让 cicc 崩溃
+（0xC0000374/0xC0000005），已改用短路径 `H:\q4s`/`H:\q4b` 规避（同一文件 exit=0）。构建完成后：
 1) 本机 CUDA 13.5 + MSVC 14.52 + sm_89 构建参考 q4lite；2) 用本机 UD-Q4_K_XL 两卷生成 trunk40/pack/MTP rt；
 3) 复现 3090 级 165 tok/s / 3,216 prefill，再在 4090 上冲 180+/5,000。
 

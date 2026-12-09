@@ -45,6 +45,21 @@
 5. **Q4-60..66 Qwen4 DFlash2**：pack 加载、`--draft-tap block-input`、attention mode/mask、tree verify。
 6. **Q4-70..74 spec/serve/CLI**；**Q4-80..83 模板**（本家族模板）；**Q4-90..95 sm89/CUDA13.5 调优**。
 
+## 3.1 S1 进度（2026-12-09 22:xx）
+
+- **上游源码已就绪**：v0.2.29 全树逐文件并行拉取完成，`.temp/strata-0229/`（**4,002/4,003 文件，81.5 MB**；
+  唯一失败是 `engine/third_party/strata-gguf-py/gguf/py.typed` 空文件，无影响）。大包/整 tar 通道在本机被限速
+  （GitHub 大文件 ~5–17 KB/s），raw.githubusercontent + 24 并发可行。
+- **参考构建已配置**：`cmake -S engine/src/q4lite -B <build> -G Ninja -DCMAKE_BUILD_TYPE=Release
+  -DQ4LITE_CUDA_ARCH=89`，CUDA **13.5.37** + MSVC **19.52** 主机编译器，几何 `q4_lite`（版本 0.1.77），
+  目标 `strata-q4-lite`；**编译进行中**（86 个构建项）。
+- **Windows 长路径陷阱（已定位并规避）**：在 `.temp\q4lite-build`（源路径 + CMake 生成的对象路径过长）下，
+  `cicc.exe` 会以 `0xC0000374/0xC0000005` 崩溃（`nvcc error: '%CICC_PATH%\cicc' died`）；
+  把 engine 树复制到短路径（`H:\q4s\engine`、构建目录 `H:\q4b`）后同一文件编译 **exit=0**。
+  ⇒ 参考构建/后续移植构建一律使用短根路径（≤ 40 字符）。
+- 下一步：构建完成后用本机 UD-Q4_K_XL 两卷跑 `qwen4_split_gguf.py` → `iq_pack.py --compat-bf16` →
+  `mtp_qwen4_rt.py`，再运行 `strata-q4-lite` 复现 3090 级 **165 tok/s / 3,216 prefill**，随后在 4090 上冲 180+/5,000。
+
 ## 4. 里程碑与验收
 
 | 阶段 | 内容 | 验收 |
