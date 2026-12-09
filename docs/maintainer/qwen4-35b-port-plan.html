@@ -183,11 +183,31 @@ a:hover{text-decoration:underline}
 <section id="D1">
 <h2>D1 35B 基线分解：60.3 → 180+ 的账<span class="sub">先量后定，所有后续优化以这份分解为依据</span></h2>
 
+<div class="item blocked">
+  <input type="checkbox" data-id="D1.0">
+  <div class="body"><div class="t"><span class="id">D1.0</span>官方 <code>ninfer_bench</code> 跑 35B v17 的阻塞（坏分配）</div>
+  <div class="d">2026-12-10：<code>ninfer_bench --weights qwen4_35b_a3b_ud_q4_k_xl_v17.ninfer</code> 在**第一次 prefill**
+  即失败：<code>NInfer worker failed: text/layers/0 prefill columns=512: bad allocation</code>；
+  pp512/1024、maxctx 2048/4096、开/关家族默认（<code>NINFER_FAMILY_DEFAULTS=0</code>）都复现；
+  同产物走 CLI 路线（<code>ninfer.exe</code>）prefill/decode 正常。排除资源不足（free phys 53 GB / GPU 空闲）。
+  ⇒ 这是 bench 产品路线（Engine API：显式 KV capacity、context cache 关闭、预热图）在 35B 几何上的
+  **分配问题**；在 D6 口径对齐前，35B 的 D1 分解先用 CLI + nsys 取证，bench 结论单列并标注路线。</div>
+  <div class="ev">证据：<code>.temp/p48/bench35b_base1.log</code>、<code>bench35b_small.log</code>、<code>bench35b_nodefaults.log</code>。</div></div>
+  <span class="chip blocked">受阻</span>
+</div>
+
 <div class="item wip">
   <input type="checkbox" data-id="D1.1">
   <div class="body"><div class="t"><span class="id">D1.1</span>nsys 分解 35B v17 默认 decode</div>
   <div class="d">window graph 开启态：每 token 的 kernel 合计、发射数、host 上传 turn、GPU 空隙；与 3.8 的同口径表对照（3.8 已知：kernel ≈8.2 ms、tail 9.6 ms、host 腿 0.3 ms）。</div>
-  <div class="ev">验收：一页 per-token 预算表（kernel / H2D / gap / host），定位 TOP3 项。</div></div>
+  <div class="ev">首份 nsys 已取（CLI 路线，因 D1.0 的 bench 阻塞）：<code>ninfer.exe v17 --max-new 64</code>
+  under <code>nsys profile -t cuda,nvtx</code> → <code>.temp/p48/nsys/dec35bR.nsys-rep</code>（1.0 MB）。首轮事实：
+  64 次 <code>cudaGraphLaunch</code>（每 token 一次整步图）；GPU kernel 大头为 MoE
+  <code>routed_swiglu_down</code> 46%、<code>routed_swiglu_gate_up</code> 25%，其次 q5 rowsplit GEMM 4.3%、hc mix 2.8%、q8 GEMV；
+  <b>host 同步墙</b>：<code>cudaEventSynchronize</code> 累计 1.40 s（占 API 时间 23%，529 次，均 2.64 ms）、
+  <code>cudaStreamSynchronize</code> 0.90 s（341 次，均 2.64 ms）——与 16 ms/token 的 gpu_span 对不上，说明逐 token 图上还有 host 等待/GAP。
+  注意：nsys 无法从 H: junction 路径启动目标（<i>Executable not found</i>），改用 <code>R:\infer\ninfer.exe</code> 成功；
+  graph 内部 kernel 只以 host-only 粒度呈现，逐 token 拆分需下一步用 SQLite 时间窗查询。</div></div>
   <span class="chip wip">进行中</span>
 </div>
 
