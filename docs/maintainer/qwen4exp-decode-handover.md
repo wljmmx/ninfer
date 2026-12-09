@@ -83,6 +83,13 @@ token 1–24 字节恒定、GB/s early/late 无系统差异 ⇒ **没有"早期 
 确认后降级为环境瞬态；② 下一个优化项候选（按收益/风险）：q5 小 GEMV 占用率（36 次/token、约 0.5 ms、
 316 GB/s；bit-exact 方案 = 减小 kRowsPerBlock 增 CTA 数，split-K 会改归约顺序不能做）/ `gate_up` 2-row ILP /
 a2；③ P4.2i 硬化（preheat 无界 mapped/sync 路径）。
+**2026-12-09 11:5x（q5 小 GEMV CTA 宽度 + 机器状态漂移）**：① **P4.4f q5 r4 中性否证**：36 次/token
+[2560,6144] T=1 GEMV 的 CTA 宽度减半（640 vs 320，逐位不变）n=6 逐对 Δ = −0.08±0.26 tok/s ⇒ 默认关、
+代码保留。② **同 boot 机器状态漂移**：同 recipe 在 11:36 是 decode 95.7–97.1/tail 9.80–9.93，11:52
+变成 **decode 100.8–101.4 / tail 9.40–9.53**（+4.5%，持续负载 ~40 min 后升频）⇒ 绝对数必须标注状态，
+A/B 只看配对 Δ，今后先 warm-up 2–3 个引擎再记对；**升频状态下 canonical recipe 已达 decode 101 /
+稳态 ≈105–106 tok/s（100 tok/s 目标在升频状态达成）**。**下一步**：P4.2i 硬化（preheat 无界 mapped/sync
+路径，防多引擎测量再撞 stall）→ 之后按 §6 计划继续 kernel 优化（a2/gate_up 等）或决定收口。
 路线已按用户 m11486 更正：Strata 参考从 hy4（**混元4，引错**）改为**主引擎 verify-window graph**；
 新 v6 artifact 已重转并逐位验证通过（见 §1）。
 **P4.2e 启动内存守卫已完成并 GPU 实测通过**（2026-12-08 重启恢复后）：默认臂守卫行
@@ -129,7 +136,7 @@ audit 0、无残留进程、无卡死。提交 `6685e21ba`。**P4.2b 已实现�
   **不要**再覆盖 `NINFER_HOST_ARENA_GIB/HOST_PIN_GIB`（旧 32/29 配方实测慢 ~1.5–2 tok/s、且偶发早期 terminate）。
   A/B 记账：pool 17500 相对 16000 跨 3 boot 10/10 对为正（≈+1.4–1.5 tok/s，已应用）；startup-headroom
   256（pool 18223 vs 17455）逐对 n=6 **+0.60±0.37**（5 正 1 平，已应用）；新配方锚点 96 ids
-  `631CC9FD…DAEDE`、512 ids `4BAF6CB2…CCA0`、decode 512 **97.1**、cleanup/fatal 0。
+  `631CC9FD…DAEDE`、512 ids `4BAF6CB2…CCA0`、decode 512 97.1（早期状态；同 recipe 升频状态 101，见 host-budget §20 F）、cleanup/fatal 0。
   关 host 腿加 `NINFER_HOST_LEG=0`（static+wg 下不支持，会 0xC0000409）；层内 MoE 图加 `NINFER_LAYER_GRAPH=1`；
   opt-in：`NINFER_MOE_DOWN_ILP=1`（P4.4d，**已否证：n=6 −0.80±0.54**，默认关）、`NINFER_PIN_TRACE=1`。
 - 临时文件全部放 `.temp\<task>\`（已 gitignore，不提交；任务结束清理可回收项）。

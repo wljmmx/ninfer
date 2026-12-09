@@ -816,3 +816,15 @@ up GB/s 355–395、down 200–267；**early（token 1–5）与 late（21–24�
 12.9→9.8 ms 窗口斜坡更可能是 **pivot（2.4 s CPU 段）后 GPU 时钟/功耗回升**——prefill+decode 之外所有
 kernel 持平、eager 探针无 GB/s 差。下一步用 200 ms 粒度时钟采样与 stage 窗口对齐确认（1 次引擎）；确认后
 把斜坡降级为"环境瞬态"，不再作为 kernel 优化目标。
+**E. q5 小 GEMV CTA 宽度实验（P4.4f，中性 → 不采纳）**：q5 的 small-T SIMT 路线原本固定 8 rows/CTA；
+把 rows/CTA 模板化后新增 **r4（640 CTAs vs 320）** opt-in `NINFER_Q5_R4=1`，用于 Qwen4Exp GDN 的
+36 次/token [2560,6144] T=1 GEMV（行内 K 归约顺序不变 ⇒ 逐位）。低频 fill + canonical recipe，n=6 逐对：
+Δ = +0.30/−0.10/−0.20/+0.20/+0.10/−0.40/−0.40 ⇒ **mean −0.08±0.26 tok/s（中性）**，ids 每对逐位
+（`4BAF6CB2…`）⇒ 开关默认关、代码保留作 tuning 点。
+
+**F. 同一 boot 内的机器状态漂移（测量协议修正，重要）**：11:36–11:42 的 headroom A/B 同 recipe 是
+decode **95.7–97.1**、tail **9.80–9.93**；11:52–11:57 的 q5r4 A/B 同 recipe 变成 decode **100.8–101.4**、
+tail **9.40–9.53**（约 +4.5%，同一次 boot、间隔 ~40 min 持续负载）。⇒ ① 绝对 decode 数字必须标注
+boot/升频状态，"100 tok/s 已达成"只在升频状态成立，不能与早期 97.x 混比；② A/B 只看配对 Δ（本轮配对
+仍有效）；③ 今后 A/B 先跑 2–3 个 warm-up 引擎再开始记对，或把全部对放在同一状态窗口内；④ 升频状态下
+canonical recipe 已到 **decode 101 / 稳态 tail 9.4–9.5 ms（≈105–106 tok/s）**。
