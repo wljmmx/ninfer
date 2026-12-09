@@ -983,3 +983,15 @@ idle 1.2 ms、host_submit 0.1–0.2 ms）、PLE staging 已从 ~4 ms 降到 0.1�
 **C. 结论**：P4.4 系列可交付状态 = canonical recipe（pool 18223 + headroom 256 + low-fill）
 **decode 96.0（普通态）/ ≈101（升频态）**、tail 9.7–9.9 ms（最佳 9.4–9.5）；kernel 已基本带宽/指令饱和。
 下一项若继续，应做 **B 的逐段测量**（唯一有量级的缺口），否则收口整理。
+
+**D. 逐段定位：1.6 ms 缺口 = token 边界的 host 回合（2026-12-09 19:5x，零新增引擎，复用 cur512 trace）**：
+decode 段 gap 普查（187,381 kernels / 212 tokens，span 4.524 s、kernel 4.139 s、gap 0.385 s = **1.82 ms/token**）
+显示 439 个 >5 µs 的 gap（90 个 ≥1 ms）；top gap 集中在两处：
+① `sampling_group_finalize_sample_kernel` → 下一 token `gather_kernel`；
+② `gather_kernel` → 下一 token 的 `hc::norm`。
+取中位样本细看 ①：finalize 后 **+1.8 µs 有一次 32 B 的 D2H**（采样 token id/flags），随后 **1.15 ms GPU 空闲**，
+期间只有 +585/+756/+989 µs 三次 4 B H2D（控制张量），直到 +1151 µs gather 才 launch ⇒ **这 1.15 ms 是
+host 侧的 token 边界回合**（读采样结果 → 更新状态 → stage 下一 token → 发 gather）。按 nsys 扰动比例折算到
+真机 ≈0.9 ms/token，正是 §25 B 的 1.6 ms 缺口主体。⇒ 可吃的最后一块：把 token 边界做成 **device 侧
+采样 + device 侧 embedding gather**（host 只异步回读做文本输出/停止判断，滞后一拍），即 P4.4''(b) 的
+最小形态；预估 +6–10%（96 → ~102 稳态，正好把"升频态 100"变成常态 100+）。
