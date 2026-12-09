@@ -4,6 +4,7 @@
 #include "ops/linear_swiglu/q6/q6_linear_swiglu_kernels.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 
@@ -59,6 +60,13 @@ Q6LinearSwiGluPlan q6_linear_swiglu_resolve_plan(const Q6LinearSwiGluProblem& pr
         throw std::invalid_argument(
             "q5 linear_swiglu: exact problem or column count is not admitted");
     }
+    // See the q5 plan: the decode column takes the fused row GEMV (the folded MMA has no column
+    // to amortise at T=1). NINFER_Q56_SWIGLU_GEMV=0 restores the folded route for the A/B.
+    static const bool gemv_route = [] {
+        const char* value = std::getenv("NINFER_Q56_SWIGLU_GEMV");
+        return value == nullptr || *value == '\0' || std::strtol(value, nullptr, 10) != 0;
+    }();
+    if (problem.cols == 1 && gemv_route && supported_shape(problem)) { return {Q6LinearSwiGluScheduleId::GemvPair, 0}; }
     for (const RouteSpec& route : kRoutes) {
         if (problem.cols >= route.first && problem.cols <= route.last) {
             return {route.schedule, 0};
@@ -97,6 +105,9 @@ void q6_linear_swiglu_execute_plan(const Q6LinearSwiGluPlan& plan, const Tensor&
         return;
     case Q6LinearSwiGluScheduleId::MmaC128:
         q6_linear_swiglu_mma_c128_launch(x, w, out, stream);
+        return;
+    case Q6LinearSwiGluScheduleId::GemvPair:
+        q56_linear_swiglu_gemv_pair_launch(x, w, out, stream);
         return;
     }
     throw std::logic_error("q5 linear_swiglu: unknown schedule");

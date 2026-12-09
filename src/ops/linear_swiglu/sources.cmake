@@ -5,6 +5,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/q5/q5_linear_swiglu_gemm_mma.cu"
   "${CMAKE_CURRENT_LIST_DIR}/q5/q5_linear_swiglu_plan.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/q6/q6_linear_swiglu_gemm_mma.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/q56_linear_swiglu_gemv.cu"
   "${CMAKE_CURRENT_LIST_DIR}/q6/q6_linear_swiglu_plan.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4/nvfp4_linear_swiglu_decode.cu"
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4/nvfp4_linear_swiglu_small_t.cu"

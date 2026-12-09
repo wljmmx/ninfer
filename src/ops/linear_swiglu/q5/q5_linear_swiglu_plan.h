@@ -17,6 +17,7 @@ enum class Q5LinearSwiGluScheduleId {
     MmaC8,
     MmaC48,
     MmaC128,
+    GemvPair,
 };
 
 struct Q5LinearSwiGluProblem {
