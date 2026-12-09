@@ -1407,6 +1407,14 @@ public:
             }
         };
         const auto threads = std::min<std::size_t>(fill_threads_, fill_jobs_.size());
+        // V13-AU follow-up: a worker that fails must not throw out of its std::thread. The
+        // ArtifactTimeoutError raised by a stalled volume's lane read used to escape `deep_slice`
+        // and reach std::terminate, so the preheat's fail-fast print never ran and the process died
+        // with pending kernel I/O (an unkillable object on this box, STATUS_IN_PAGE_ERROR on
+        // TerminateProcess) instead of failing the load cleanly. Capture the first exception per
+        // worker and rethrow it on the calling thread after the join: the exception type survives,
+        // so `is_io_timeout` still turns it into `[preheat] fatal: ...`.
+        std::vector<std::exception_ptr> deep_failures(threads == 0 ? 1 : threads);
         // Ledger 113: the read itself is a deep queue per lane. Each worker resolves its slice into
         // (offset, slot bytes) and keeps `fill_depth_` overlapped reads in flight on handles only it
         // uses, so the device sees `threads` queues instead of one. The reads land in the tier's own
@@ -1415,38 +1423,46 @@ public:
         // the slice keeps the span memcpy below, which is exactly its right answer.
         const auto read_begin = std::chrono::steady_clock::now();
         std::atomic<std::uint64_t> deep_bytes{0};
-        const auto deep_slice = [&](std::size_t begin, std::size_t end, unsigned lane) {
-            std::vector<const ExpertFileEntry*> entries;
-            std::vector<std::byte*>             destinations;
-            entries.reserve(end - begin);
-            destinations.reserve(end - begin);
-            std::uint64_t planned = 0;
-            for (std::size_t i = begin; i < end; ++i) {
-                const auto& job = fill_jobs_[i];
-                if (job.cached) { continue; }
-                entries.push_back(&files_[index].experts[job.expert]);
-                destinations.push_back(arena_ + slot_offset_[job.slot]);
-                planned += files_[index].experts[job.expert].image_bytes;
+        const auto deep_slice = [&](std::size_t begin, std::size_t end, unsigned lane,
+                                    std::size_t worker) {
+            try {
+                std::vector<const ExpertFileEntry*> entries;
+                std::vector<std::byte*>             destinations;
+                entries.reserve(end - begin);
+                destinations.reserve(end - begin);
+                std::uint64_t planned = 0;
+                for (std::size_t i = begin; i < end; ++i) {
+                    const auto& job = fill_jobs_[i];
+                    if (job.cached) { continue; }
+                    entries.push_back(&files_[index].experts[job.expert]);
+                    destinations.push_back(arena_ + slot_offset_[job.slot]);
+                    planned += files_[index].experts[job.expert].image_bytes;
+                }
+                if (entries.empty()) { return; }
+                if (reader_->fill_entries_deep(entries.data(), destinations.data(), entries.size(),
+                                               lane, fill_depth_) == entries.size()) {
+                    deep_bytes.fetch_add(planned);
+                    return;
+                }
+                copy_slice(begin, end);
+            } catch (...) {
+                deep_failures[worker] = std::current_exception();
             }
-            if (entries.empty()) { return; }
-            if (reader_->fill_entries_deep(entries.data(), destinations.data(), entries.size(), lane,
-                                           fill_depth_) == entries.size()) {
-                deep_bytes.fetch_add(planned);
-                return;
-            }
-            copy_slice(begin, end);
         };
         if (threads <= 1 || fill_jobs_.size() < kParallelFillFloor) {
-            deep_slice(0, fill_jobs_.size(), 0);
+            deep_slice(0, fill_jobs_.size(), 0, 0);
         } else {
             std::vector<std::thread> pool;
             pool.reserve(threads);
             for (std::size_t t = 0; t < threads; ++t) {
                 const auto begin = fill_jobs_.size() * t / threads;
                 const auto end   = fill_jobs_.size() * (t + 1) / threads;
-                pool.emplace_back(deep_slice, begin, end, static_cast<unsigned>(t));
+                pool.emplace_back(deep_slice, begin, end, static_cast<unsigned>(t), t);
             }
             for (auto& thread : pool) { thread.join(); }
+        }
+        for (const auto& failure : deep_failures) {
+            if (failure != nullptr) { std::rethrow_exception(failure); }
         }
         const auto read_seconds =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - read_begin).count();
