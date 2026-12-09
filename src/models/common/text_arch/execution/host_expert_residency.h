@@ -1423,6 +1423,7 @@ public:
         // the slice keeps the span memcpy below, which is exactly its right answer.
         const auto read_begin = std::chrono::steady_clock::now();
         std::atomic<std::uint64_t> deep_bytes{0};
+        std::vector<std::uint8_t> cached_covered(fill_jobs_.size(), 0);
         const auto deep_slice = [&](std::size_t begin, std::size_t end, unsigned lane,
                                     std::size_t worker) {
             try {
@@ -1431,18 +1432,42 @@ public:
                 entries.reserve(end - begin);
                 destinations.reserve(end - begin);
                 std::uint64_t planned = 0;
+                std::size_t   mapped_jobs = 0;
                 for (std::size_t i = begin; i < end; ++i) {
                     const auto& job = fill_jobs_[i];
-                    if (job.cached) { continue; }
+                    // V13-AV: cached jobs (spans() could not name them - a chunk that spans parts)
+                    // take the same bounded lane queue as the mapped ones instead of phase 3's
+                    // synchronous buffered ReadFile, which had no timeout and could wedge the
+                    // preheat on a stalled volume without ever printing [preheat] fatal.
                     entries.push_back(&files_[index].experts[job.expert]);
                     destinations.push_back(arena_ + slot_offset_[job.slot]);
                     planned += files_[index].experts[job.expert].image_bytes;
+                    if (!job.cached) { ++mapped_jobs; }
                 }
                 if (entries.empty()) { return; }
                 if (reader_->fill_entries_deep(entries.data(), destinations.data(), entries.size(),
                                                lane, fill_depth_) == entries.size()) {
                     deep_bytes.fetch_add(planned);
+                    for (std::size_t i = begin; i < end; ++i) {
+                        if (fill_jobs_[i].cached) { cached_covered[i] = 1; }
+                    }
                     return;
+                }
+                // The lane queue gave up on this slice. A bounded failure (its own 60 s timeout)
+                // reaches the catch above; falling through here means the source could not drive
+                // this range at all. The old answer was a memcpy out of the demand-paged mapping,
+                // which is an uncancellable page fault when the volume has stopped: that is the
+                // wedge P4.2i exists for. Refuse it by default; NINFER_HOST_FILL_STRICT=0 restores
+                // the memcpy for sources whose mapping is known to be resident.
+                static const bool strict = [] {
+                    const char* value = std::getenv("NINFER_HOST_FILL_STRICT");
+                    return value == nullptr || *value == '\0' || std::strtol(value, nullptr, 10) != 0;
+                }();
+                if (strict && mapped_jobs != 0) {
+                    throw std::runtime_error(
+                        "host fill: the lane queue could not read this slice and the mapped "
+                        "memcpy fallback is disabled (NINFER_HOST_FILL_STRICT): fighting a "
+                        "stalled volume with page faults is what wedged the box");
                 }
                 copy_slice(begin, end);
             } catch (...) {
@@ -1507,10 +1532,11 @@ public:
         // Phase 3: everything the serial fill did after the bytes were in place.
         std::lock_guard<std::mutex> guard(mutex_);
         auto& s = state_[index];
-        for (const auto& job : fill_jobs_) {
+        for (std::size_t job_i = 0; job_i < fill_jobs_.size(); ++job_i) {
+            const auto& job   = fill_jobs_[job_i];
             const auto& entry = files_[index].experts[job.expert];
             ninfer::core::expert_stage_stats().read_bytes += entry.image_bytes;
-            if (job.cached) {
+            if (job.cached && cached_covered[job_i] == 0) {
                 const auto stride = slot_stride_[job.slot];
                 reader_->read_entry_cached(
                     entry, {arena_ + slot_offset_[job.slot], static_cast<std::size_t>(stride)});
