@@ -44,7 +44,21 @@ robocopy 256 MB 读也超时，Windows 无磁盘错误事件），且失败进�
 （3.5 GB WS + GPU 5.68 GiB 残留、不可杀）⇒ 仍需重启。**下一轮重启后的顺序**：① build + 1 次基线 +
 **先跑门禁**（gate3/gate_tests/audit，盘新鲜时完成）；② 盘不稳期 A/B 用 `NINFER_HOST_PRELOAD=0` lazy tier
 （`.temp/p48/ab_preload.py`）或低并发 fill（`NINFER_HOST_FILL_THREADS/DEPTH`，`.temp/p48/ab_fill.py`）；
-③ pool-17500 A/B 补到 n=6；④ 再做 MoE 斜坡/bit-exact（§17 F/G）。E: 拷贝方案保留，用户暂不采用。
+**2026-12-09 10:1x（第二次重启后，WIP 构建门禁全绿并提交）**：
+① **P4.2h 退出期 `cudaFreeHost` 噪音根因钉死并修复**：两条固定报错来自 `ffn.cpp::RouteIdsPipeline`
+（`static thread_local` 在引擎 worker 线程上，含 2 个 `PinnedHostBuffer` slot）；worker 线程退出时
+thread_local 析构，此时 CUDA runtime 的线程本地状态已拆 ⇒ `cudaErrorDevicesUnavailable`。证据：
+两条都在 worker 线程（≠主线程）、`(0 MiB buffer)`、且在主线程其它 pinned free 之前（后者全成功）⇒
+设备本身可用，只是 thread-local 析构时序。修复：析构时 `release()` 两个 slot 不 free（同
+`host_partial.h` 先例）。24/96/512/PPL 四次运行 `CUDA cleanup failed` 全 0。
+② **门禁（同一 WIP 构建）**：`gate3.ps1 -Model all` **PASS**（qwen4exp 23.2 / moe35b 236.5 /
+dense27b 46.9，ids exact）；PPL 按 gate3 的 `PplGate` 原命令/env/期望手动复跑 → **58.1452**、
+dump `e54f9cb14ec24e33…` 命中；96 臂 sha256 `631CC9FD…DAEDE` 逐位（decode 89.1）、512 臂
+`4BAF6CB2…CCA0` 逐位（decode 94.5）；`gate_tests` 6/6、audit 0。本 boot 共 8 次引擎启动、**无 stall**
+（preheat 3.84–4.26 s）。注意本 boot 稳态偏慢（512 tail ~9.9–10.2 ms，历史最好 9.4–9.5），A/B 必须逐对交替。
+③ 已提交：P4.2g fill fail-fast、P4.2h 噪音修复 + `NINFER_PIN_TRACE`、MoE down ILP opt-in（默认关，
+A/B 待跑）、`[moe-block]` decode 计数字段。**下一步**：pool-17500 A/B 补 n=6（`.temp/p48/ab_budget.py`；
+盘退化时切 `ab_preload.py`/`ab_fill.py`）→ MoE down ILP A/B（`ab_downilp.py`）→ 决定 static 臂 recipe。
 路线已按用户 m11486 更正：Strata 参考从 hy4（**混元4，引错**）改为**主引擎 verify-window graph**；
 新 v6 artifact 已重转并逐位验证通过（见 §1）。
 **P4.2e 启动内存守卫已完成并 GPU 实测通过**（2026-12-08 重启恢复后）：默认臂守卫行

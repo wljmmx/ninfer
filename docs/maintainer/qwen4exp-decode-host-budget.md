@@ -755,18 +755,25 @@ blocking the load`——这是修复前从未出现过的行（旧行为是 work
 5. **`[moe-block]` 的 decode 空字段补齐**：`ggml_experts.cu` 的 block_debug 在非 grouped 路径补上
    `routed = used = actual = tokens*top_k` 与 down bytes ⇒ decode 行不再打 0.00 GB/s（§17 F-① 斜坡归因的
    第一步）。编译通过。
-6. **CUDA 收尾两条 `cudaFreeHost` 噪音的核实（用户 2026-12-09 追问）**：每条正常运行日志末尾固定两行
-   `CUDA cleanup failed during cudaFreeHost: cudaErrorDevicesUnavailable: CUDA-capable device(s) is/are
-   busy or unavailable`，来自 `src/core/arena.cu` 的 `log_cuda_error`（`PinnedHostBuffer` 析构）。已核实：
-   ① 只发生在引擎收尾（summary 之后、`[tier-backfill] done`/144 条 `[static-placement]` 之前），不在请求
-   路径；② v12 文档 §201 的 compute-sanitizer memcheck 只报这类收尾 `cudaFreeHost` 错误，**没有**任何
-   Invalid global read/write ⇒ 与数值正确性无关，pinned 内存随进程退出由 OS 回收，属 teardown 噪音；
-   ③ 按 ModelInstance 成员析构顺序，最可疑的是 `ExpertCache::Impl` 的 `cover` + `staging` 两个
-   `PinnedHostBuffer`（正好两个，且其析构早于 `~HostExpertResidency`，与日志顺序吻合），但**尚未**用运行时
-   证据钉死；④ 源码无任何 `cudaDeviceReset`，"设备在此时已不可用"的机制（CUDA runtime 在 WDDM 退出期的
-   卸载顺序）未完全定因。**已加诊断**：`PinnedHostBuffer` 的 `NINFER_PIN_TRACE=1` 打印每次 pinned
-   alloc/free 的 ptr/大小/mapped/线程，失败行同时带 `(N MiB[ mapped] buffer)`；重启后跑一次即可把两条与
-   具体 buffer/线程对上，再决定修法（退出期降噪 vs 故意不 free（仓库已有先例）vs 调整析构顺序）。
+6. **CUDA 收尾两条 `cudaFreeHost` 噪音：根因已钉死并修复（P4.2h，2026-12-09 10:1x）**：每条正常运行
+   日志末尾固定两行 `CUDA cleanup failed during cudaFreeHost: cudaErrorDevicesUnavailable: ...`，来自
+   `src/core/arena.cu`（`PinnedHostBuffer` 析构）。诊断（`NINFER_PIN_TRACE=1` + 失败行带大小）定位到
+   **`ffn.cpp::RouteIdsPipeline`**：它有 `std::unique_ptr<PinnedHostBuffer> slot[2]`，且以
+   `static thread_local` 存在于**引擎 worker 线程**上；worker 线程退出时 thread_local 析构，此时 CUDA
+   runtime 的线程本地状态已经拆掉，`cudaFreeHost` 返回 `cudaErrorDevicesUnavailable`。证据：两条失败都在
+   **worker 线程**（pin trace 线程号 ≠ 主线程），失败行 `(0 MiB buffer)`（route-ids 缓冲 <1 MiB），且紧接在
+   主线程的其它 pinned free（480/5 MiB…）之前——后者全部成功，说明设备本身仍可用，问题只在"线程退出时
+   才析构的 thread_local"这一时序。修复：`RouteIdsPipeline` 加析构函数，在 thread 退出时 `release()` 两个
+   slot 而不 `cudaFreeHost`（小缓冲、进程/线程即将退出，OS 回收；与 `host_partial.h` 的既有先例一致）。
+   **验证**：24/96/512/PPL 四次运行日志 `CUDA cleanup failed` 计数均为 **0**；96 ids `631CC9FD…DAEDE`、
+   512 ids `4BAF6CB2…CCA0`、PPL 58.1452 不受影响。
+7. **本轮门禁（同一 WIP 构建，2026-12-09 10:1x，本 boot 共 8 次引擎启动，无 stall）**：
+   `gate3.ps1 -Model all` **PASS**（qwen4exp ids exact / decode 23.2、moe35b exact / 236.5、dense27b
+   exact / 46.9）；PPL 按 gate3 的 `PplGate` 原命令/env/期望手动复跑（为减少引擎启动）→ **58.1452**
+   （gate 58.1452，delta 0.0000%）、dump sha `e54f9cb14ec24e33…` 命中；static 96 臂 sha256
+   `631CC9FD672584F6…DAEDE` 逐位、decode 89.1；static 512 臂 ids `4BAF6CB2…CCA0` 逐位、decode 94.5；
+   `gate_tests.ps1` **6/6 PASS**、`audit_model_boundaries` **0 violation**。preheat 3.84–4.26 s（盘健康），
+   所有运行均自然退出、无 fatal/无残留进程。
 
 
 
