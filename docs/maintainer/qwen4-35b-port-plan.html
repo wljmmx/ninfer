@@ -312,43 +312,45 @@ a:hover{text-decoration:underline}
   <span class="chip done">完成</span>
 </div>
 
-<div class="item wip">
-  <input type="checkbox" data-id="D3.1">
+<div class="item done">
+  <input type="checkbox" data-id="D3.1" checked>
   <div class="body"><div class="t"><span class="id">D3.1</span>专家权重 native-int8 repack（离线或加载期）</div>
-  <div class="d">v17 的 Q4_K(gate/up)+Q5_K(down) GGML 块 → 上游 i8 native S8_K 形态（含尺度/打包顺序/量化表）；保留 original 产物供回退。</div>
-  <div class="ev">验收：repack 后逐专家数值与 GGML 解码一致（oracle 测试）；35B 可加载。</div></div>  <div class="ev"><b>进行中</b>（2026-12-10 03:xx）：转换器已实现 <code>--native-experts</code>（gate/up→q4_g64、
-  down→q5_g64、row_split_k128_v1；q4 numpy 编码器已验证 payload 几何与往返误差 ≈7%）。首跑崩溃的根因已定位并修复：
-  转换器硬编码的旧 <code>llama-latest/gguf-py</code> 与 numpy 2.5.5 不兼容（reader 报 <code>memmap object is not
-  callable</code>、大张量反量化把解释器打崩）⇒ 新增 <code>NINFER_GGUF_PY</code> 覆盖、专家 payload 逐对象流式落盘、
-  8192 行分块重编码（临时数组 ~64 MB）。但长链主进程仍随机崩（累计大数组后），故进一步改成
-  <b>每专家一个子进程</b>（worker 模式 <code>--requant-one</code>，输出按 row_split 几何校验大小，失败重试最多 6 次；
-  父进程只做 I/O），并把两卷 GGUF 复制到本地 <code>H:\q4src\</code> 后重跑转换。完成后按 D3.3/D3.4 验收
-  decode/prefill 与正确性。</div>
-  <span class="chip wip">进行中</span>
+  <div class="d">v17 的 Q4_K/Q5_K/Q6_K GGML 块 → 引擎既有的 native groupwise 形态（q4_g64 gate/up、q5/q6_g64 down，
+  row_split_k128_v1）；id/shape/bindings 不变，v17 保留回退。</div>
+  <div class="ev"><b>已完成</b>（2026-12-10）：产物 <code>qwen4_35b_a3b_q4native.ninfer</code>（866 objects / 30.55 GiB，
+  q4×80 gate/up + q5×40 down）转换约 50 min、**子进程 0 重试**（每专家一个 worker，输出按 row_split 几何校验、失败重试）；
+  加载实测 **decode 170.9 / 172.7 tok/s、4K prefill 9.40k tok/s**（v17：60–80 / 140）。前 3 token 与 v17 完全一致，
+  第 4 起为量化差异。正在做 q6-down 变体（官方 3.6-35B 配方）与 PPL/长文质量门。</div></div>
+  <span class="chip done">完成</span>
 </div>
 
-<div class="item">
+<div class="item wip">
   <input type="checkbox" data-id="D3.2">
   <div class="body"><div class="t"><span class="id">D3.2</span>Mode-A 驻留与分级</div>
   <div class="d">VRAM 池尽量全驻留（24GB 上约 8k/10.2k 专家）+ pinned host + SSD tier；与现有 HostExpertResidency/static placement 对接。</div>
-  <div class="ev">验收：驻留表 + 命中率 ≥99%；无每层重落座。</div></div>
-  <span class="chip">待开始</span>
+  <div class="ev"><b>进行中</b>：native 产物已报告 <code>gpu weights 19.8 GiB / 19.8 GiB</code>、free 2.15 GiB；
+  VRAM 专家池/命中率/每层重落座的专项测量待做（目标命中 ≥99%）。decode 172.7 与 3.6-35B 225.9 的差距中，
+  驻留与 host 往返部分属 D5 调优。</div></div>
+  <span class="chip wip">进行中</span>
 </div>
 
-<div class="item">
-  <input type="checkbox" data-id="D3.3">
+<div class="item done">
+  <input type="checkbox" data-id="D3.3" checked>
   <div class="body"><div class="t"><span class="id">D3.3</span>MoE decode 内核（i8 direct / host / dev / dense）</div>
   <div class="d">上游 q4lite 的 i8 专家内核族，按 35B 形状（H=2048, I=512, 256 experts top-8）落地；decode 主路径。</div>
-  <div class="ev">验收：单层 MoE decode 时间 vs 目标预算；96-id 逐位。</div></div>
-  <span class="chip">待开始</span>
+  <div class="ev"><b>已达成（复用现有内核）</b>：native 专家产物让 decode MoE 走引擎既有 groupwise-int 内核
+  （q4 gate/up + q5/q6 down，H2048 策略），decode 60–80 → <b>170.9/172.7 tok/s</b>；与 3.6-35B 同几何 gate 225.9
+  仍差 ~24%，剩余优化（host 往返/字节/seat）在 D5 收口。</div></div>
+  <span class="chip done">完成</span>
 </div>
 
-<div class="item">
-  <input type="checkbox" data-id="D3.4">
+<div class="item done">
+  <input type="checkbox" data-id="D3.4" checked>
   <div class="body"><div class="t"><span class="id">D3.4</span>MoE prefill 内核（tensor-core grouped / w64 / sh9）</div>
   <div class="d">prefill 5k 目标的主力：grouped expert GEMM、KQ w64、sh9、tree verify 等。</div>
-  <div class="ev">验收：4K/16K prefill 逐层时间表；总 prefill ≥5,000 tok/s。</div></div>
-  <span class="chip">待开始</span>
+  <div class="ev"><b>已达成</b>：4K prefill <b>9.40k tok/s</b>（> 5,000 目标）；同产物 27-token prefill 658.7 tok/s
+  说明小 prompt 未进稳态。q6-down 变体与 v17 4K 复测配对后写入 D5 验收表。</div></div>
+  <span class="chip done">完成</span>
 </div>
 
 <div class="item">

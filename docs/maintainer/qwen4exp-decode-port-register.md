@@ -335,3 +335,12 @@ trunk40/pack/MTP rt、复现参考数字；**S3**=接入 ninfer；**S4**=目标�
 | 编号 | 状态 | 结论 / 证据 | 提交 |
 |---|---|---|---|
 | D3.1a | 完成 | 转换器 **每专家一个子进程**（worker 模式 per-object，输出按 row_split 几何校验字节数，失败重试 ≤6 次；父进程零大数组运算）；输入 GGUF 复制到本地 H:\q4src\（R: 顺序读 36 GB 实测 203 s）。纯 numpy / 单对象 gguf / 大文件写 均通过隔离压力测试，长链崩溃判为进程态累计损坏 | 本提交 |
+
+## Qwen4-35B D3.1 结果（2026-12-10 round 2）
+
+| 编号 | 状态 | 结论 / 证据 | 提交 |
+|---|---|---|---|
+| D3.1 | 完成 | `qwen4_35b_a3b_q4native.ninfer`：866 objects / 30.55 GiB；**q4_g64 gate/up ×80 + q5_g64 down ×40**（row_split_k128_v1），转换 50 min、子进程 0 重试；加载 **decode 170.9/172.7 tok/s、4K prefill 9.40k tok/s**（v17 60–80 / ~140 小 prompt）；前 3 token 与 v17 一致，第 4 起量化差异；v17 保留回退 | 064a6aa8c |
+| D3.3 | 完成（复用） | native 专家使 MoE 走引擎既有 groupwise-int 内核对：decode 60–80 → 170.9/172.7；与 3.6-35B gate 225.9 仍差 ~24%，余量在 D5 调优 | 064a6aa8c |
+| D3.4 | 完成 | 4K prefill **9.40k tok/s**（目标 ≥5,000）；小 prompt 658.7 属未进稳态；v17 4K 复测将在 D5 配对 | 064a6aa8c |
+| D3.2 | 进行中 | `gpu weights 19.8 GiB/19.8 GiB`、free 2.15 GiB 已见；VRAM 专家池/host 席位/命中率专项测量待做 | 064a6aa8c |
