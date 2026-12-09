@@ -920,3 +920,29 @@ occupancy、tiling）。另：ncu 在 window-graph 下 `LaunchFailed`（graph no
 （近一半时间，且是 `folded_swiglu_high_launch.cuh` 的 Cfg<BM,BN,THREADS,MIN_BLOCKS> 可调项）→
 ② `q5_rowsplit_gemv` 的大 N/K 形状 → ③ q4/q5 a16 GEMV。GEMV ILP 已否证，后续只走
 向量化/一次 dequant/coalescing/occupancy 路线。
+
+## 二十四、2026-12-09 17:5x：P6.5 第一步落地——q5/q6 gate|up 的 T=1 decode GEMV（+60%）
+
+**A. 背景**：q56 的 MLP gate/up 父张量（39/64 层 q5/q6、34816×5120）只有 folded tensor-core
+路线（`folded_swiglu_high_mma`，47% decode、476 µs/次）；它的 [64×BN] tile 是为列方向复用服务的，T=1
+时唯一可复用只有一行激活，整套 dequant→shared→MMA 流水没有可摊销的列。
+
+**B. 实现**：`src/ops/linear_swiglu/q56_linear_swiglu_gemv.cu`——每 warp 一个输出行（gate 行 r、up 行
+r+17408），CTA 把激活行 stage 一次，codes/high/scales 三平面走 cp.async 流水（8 groups/tile、2 stages）；
+5/6-bit sign-extend 与 MMA atom 相同（q5 high 1 bit/value、HB=8；q6 high 2 bit/value、HB=16）。第一版
+bug：8-group tile 只有 16 个 code vector，但 32 个 lane 都 copy → 越界写共享/全局 → 输出垃圾；加
+`lane < kCodeVecs` 后修复。路由：q5/q6 plan 在 `cols==1` 且 exact problem 时选
+`linear_swiglu.q5.gemv.paired_rows`，`NINFER_Q56_SWIGLU_GEMV=0` 可关回 folded（A/B）。
+
+**C. 实测（27B q56）**：96-token 配对：decode **29.40 → 47.10 tok/s（+60%）**，ids 同 sha
+`a57139521ca6b1c8`；120-token 第二提示在 token 74 分叉（folded 走张量核求和，本 kernel 逐组求和），
+但**corpus PPL 121.8623 → 121.8623（Δ 0.0000%）** ⇒ 分叉是 near-tie 舍入、非质量退化。P6.5 原估算
+"补 q5/q6 GEMV 只到 45–47、低于 q4 门禁 47.9" 在速度上成立（47.1），但 q56 现状 29.4 → 47.1 是
+**+60% 的实际收益**，且门禁产物（原生 27B）不受影响。
+
+**D. 门禁**：gate3 -Model all PASS（qwen4exp 23.5 / moe35b 223.6 / dense27b 49.7，ids exact）；
+qwen4exp canonical 512 锚点 ids 逐位（`4BAF6CB2…`、decode 96.0、cleanup/fatal 0）；gate_tests 6/6；
+audit 0。
+
+**E. 剩余**：q5_rowsplit_gemv 的大 N/K 形状（27B q56 里 14.2%）、q4/q5 a16 GEMV；若要求"逐位一致"，
+需另找与张量核累加顺序等价的路线（当前 GEMV 在 near-tie 处会分叉）。
