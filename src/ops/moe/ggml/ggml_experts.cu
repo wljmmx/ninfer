@@ -34,6 +34,38 @@
 #include <stdexcept>
 #include <string>
 
+// P4.4g route-residency probe: counts, per MoE call, how many routed experts are served by the
+// host-tier leg (banks.gate.host_flags[expert] != 0) instead of the Device pool. The dark truth this
+// settles: the decode warm-up ramp is concentrated in the MoE kernels (router/linear_group/down), and
+// the hypothesis is that early tokens route more experts to the host tier than late ones. Device
+// globals keep the hot kernels unchanged: one branch on a device flag, and the count is only taken
+// when the host probe is armed (NINFER_HOST_ROUTE_PROBE). The take/reset live next to the symbol so
+// there is no cross-TU device-symbol linkage (this image is built without relocatable device code).
+__device__ unsigned long long g_host_route_probe_host  = 0;
+__device__ unsigned long long g_host_route_probe_total = 0;
+__device__ int                g_host_route_probe_on    = 0;
+
+extern "C" void moe_host_route_probe_enable() {
+    const int on = 1;
+    CUDA_CHECK(cudaMemcpyToSymbol(g_host_route_probe_on, &on, sizeof(on)));
+}
+
+extern "C" void moe_host_route_probe_reset(cudaStream_t stream) {
+    void* host_addr  = nullptr;
+    void* total_addr = nullptr;
+    CUDA_CHECK(cudaGetSymbolAddress(&host_addr, g_host_route_probe_host));
+    CUDA_CHECK(cudaGetSymbolAddress(&total_addr, g_host_route_probe_total));
+    CUDA_CHECK(cudaMemsetAsync(host_addr, 0, sizeof(unsigned long long), stream));
+    CUDA_CHECK(cudaMemsetAsync(total_addr, 0, sizeof(unsigned long long), stream));
+}
+
+extern "C" void moe_host_route_probe_take(unsigned long long* host, unsigned long long* total,
+                                          cudaStream_t stream) {
+    CUDA_CHECK(cudaMemcpyFromSymbol(host, g_host_route_probe_host, sizeof(*host)));
+    CUDA_CHECK(cudaMemcpyFromSymbol(total, g_host_route_probe_total, sizeof(*total)));
+    moe_host_route_probe_reset(stream);
+}
+
 namespace ninfer::ops::detail::ggml {
 namespace {
 
@@ -380,6 +412,14 @@ __global__ void routed_swiglu_gate_up_kernel(const __nv_bfloat16* x, int hidden,
     __nv_bfloat16* dst = products + std::size_t(route) * std::size_t(intermediate);
     const bool valid =
         expert >= 0 && expert < experts && participates(subset_kind, mask, expert);
+    // P4.4g probe: one lane per route counts whether this route's expert is served from the host tier.
+    // Off by default; the branch is a single device-global load.
+    if (g_host_route_probe_on != 0 && blockIdx.x == 0 && threadIdx.x == 0) {
+        const bool on_host = banks.gate.host_flags != nullptr && expert >= 0 && expert < experts &&
+                             banks.gate.host_flags[expert] != 0;
+        atomicAdd(&g_host_route_probe_total, 1ull);
+        if (on_host) { atomicAdd(&g_host_route_probe_host, 1ull); }
+    }
     const __nv_bfloat16* xt = x + std::size_t(token) * std::size_t(hidden);
     // port (sm_89): the shared-memory copy of the activation row is gone. It was measured as neutral
     // when the group was read one value at a time, and with the 64-byte group load it would make every

@@ -25,6 +25,13 @@
 #include <string>
 #include <vector>
 
+// P4.4g route-residency probe (defined in ops/moe/ggml/ggml_experts.cu): counts per MoE call how many
+// routed experts the host tier serves, so the decode warm-up ramp can be attributed to seat-plan
+// coverage instead of guessed. Armed with NINFER_HOST_ROUTE_PROBE.
+extern "C" void moe_host_route_probe_enable();
+extern "C" void moe_host_route_probe_reset(cudaStream_t);
+extern "C" void moe_host_route_probe_take(unsigned long long*, unsigned long long*, cudaStream_t);
+
 namespace ninfer::models::qwen3_5::execution {
 namespace {
 
@@ -573,6 +580,30 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                              sum_submit / kStageWindow, sum_gpu / kStageWindow,
                              sum_wait / kStageWindow,
                              (sum_submit + sum_wait) / kStageWindow);
+                // P4.4g: the same 8-token window, with the ratio of the routes the host tier served
+                // (the probe counts inside the MoE kernels; the read is free here - the step already
+                // synchronised above). Armed once on the first window, then taken and reset per
+                // window, so window k names exactly the tokens this window decoded.
+                static const bool host_route_probe = std::getenv("NINFER_HOST_ROUTE_PROBE") != nullptr;
+                static bool host_route_armed = false;
+                if (host_route_probe) {
+                    if (!host_route_armed) {
+                        moe_host_route_probe_enable();
+                        moe_host_route_probe_reset(device.stream);
+                        host_route_armed = true;
+                    } else {
+                        unsigned long long host_routes = 0, total_routes = 0;
+                        moe_host_route_probe_take(&host_routes, &total_routes, device.stream);
+                        std::fprintf(stderr,
+                                     "[host-route] window=%llu host=%llu total=%llu (%.1f%%)\n",
+                                     static_cast<unsigned long long>(rounds / kStageWindow),
+                                     host_routes, total_routes,
+                                     total_routes != 0
+                                         ? 100.0 * static_cast<double>(host_routes) /
+                                               static_cast<double>(total_routes)
+                                         : 0.0);
+                    }
+                }
                 std::fflush(stderr);
                 // port (sm_89): the census rides the same window. Its atexit hook never fired on this
                 // image, and a counter that only prints when the process is allowed to end cannot be
