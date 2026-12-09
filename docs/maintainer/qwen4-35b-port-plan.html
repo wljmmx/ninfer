@@ -301,12 +301,25 @@ a:hover{text-decoration:underline}
 <section id="D3">
 <h2>D3 专有移植（q4lite → v17 产物，不能复用）<span class="sub">性能主战场</span></h2>
 
-<div class="item">
+<div class="item done">
+  <input type="checkbox" data-id="D3.0" checked>
+  <div class="body"><div class="t"><span class="id">D3.0</span>D3 设计：native 专家路线（2026-12-10）</div>
+  <div class="d">依据 node 预算：MoE 占 GPU 67.3%，而引擎 **已有** groupwise-int 快路径与 H2048 形状策略
+  （<code>q4_q5_h2048_i512_e256_k8</code> / <code>q4_q6_…</code>），同几何的 Qwen3.6-35B-A3B 在 gate 上已是
+  <b>225.9 tok/s decode</b>。35B v17 只是专家仍为 GGML 块流，选不到快路径 ⇒ D3.1 把专家重编码为
+  q4_g64(gate/up)+q5_g64(down) row_split，id/shape/bindings 不变，直接复用现有内核（D3.3/D3.4 变成"接入+验证"）。</div>
+  <div class="ev">设计细节：审计 §13；精度回退：q6-down 编码器 + 已存在的 q4_q6 策略。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item wip">
   <input type="checkbox" data-id="D3.1">
   <div class="body"><div class="t"><span class="id">D3.1</span>专家权重 native-int8 repack（离线或加载期）</div>
   <div class="d">v17 的 Q4_K(gate/up)+Q5_K(down) GGML 块 → 上游 i8 native S8_K 形态（含尺度/打包顺序/量化表）；保留 original 产物供回退。</div>
-  <div class="ev">验收：repack 后逐专家数值与 GGML 解码一致（oracle 测试）；35B 可加载。</div></div>
-  <span class="chip">待开始</span>
+  <div class="ev">验收：repack 后逐专家数值与 GGML 解码一致（oracle 测试）；35B 可加载。</div></div>  <div class="ev"><b>进行中</b>（2026-12-10）：转换器已实现 <code>--native-experts</code>（gate/up→q4_g64、
+  down→q5_g64、row_split_k128_v1；q4 numpy 编码器已验证 payload 几何与往返误差 ≈7%）；正在把本地两卷 GGUF 转成
+  <code>qwen4_35b_a3b_q4native.ninfer</code>（保留 v17 回退）。转换完成后按 D3.3/D3.4 验收 decode/prefill 与正确性。</div>
+  <span class="chip wip">进行中</span>
 </div>
 
 <div class="item">

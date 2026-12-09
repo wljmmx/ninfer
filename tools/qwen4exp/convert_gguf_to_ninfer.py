@@ -1614,6 +1614,47 @@ def quantize_q5_row_split(values) -> bytes:
     return encode_q5_row_split(codes, scale[:, :, 0].astype(np.float16), rows, width)
 
 
+def encode_q4_row_split(codes, scales, rows: int, width: int) -> bytes:
+    """Pack `q4_g64_fp16` / `row_split_k128_v1` planes without torch.
+
+    Same row-split container as the q5 form (`tools/artifact/layouts.py:row_split_geometry`):
+    the base plane holds the low nibbles (two codes per byte, low first) and the scale plane is
+    one binary16 multiplier per 64-value group. A 4-bit format has no high plane, so the scale
+    plane starts at the first 256-aligned offset after the base plane.
+    """
+    group = 64
+    k_pad = (width + 127) // 128 * 128
+    groups = k_pad // group
+    if groups * group != width:
+        raise ValueError(f"q4 groups of 64 do not divide width {width}")
+    base_row = groups * (group // 2)
+    scale_row = groups * 2
+    base_bytes = rows * base_row
+    scale_off = (base_bytes + 255) // 256 * 256
+    payload = bytearray(scale_off + rows * scale_row)
+
+    unsigned = codes.astype(np.int16) & 0x0F
+    base = (unsigned[:, :, 0::2] | (unsigned[:, :, 1::2] << 4)).astype(np.uint8)
+    payload[:base_bytes] = base.reshape(rows, -1).tobytes()
+    payload[scale_off:scale_off + rows * scale_row] = np.ascontiguousarray(
+        scales, dtype=np.float16).reshape(rows, -1).view(np.uint8).tobytes()
+    return bytes(payload)
+
+
+def quantize_q4_row_split(values) -> bytes:
+    """Encode a float matrix as `q4_g64_fp16` / `row_split_k128_v1` (symmetric per-group scale)."""
+    values = np.ascontiguousarray(values, dtype=np.float32)
+    rows, width = values.shape
+    groups = width // 64
+    if groups * 64 != width:
+        raise ValueError(f"q4 groups of 64 do not divide width {width}")
+    blocks = values.reshape(rows, groups, 64)
+    scale = np.abs(blocks).max(axis=2, keepdims=True) / 7.0
+    scale = np.where(scale > 0.0, scale, 1.0).astype(np.float32)
+    codes = np.clip(np.rint(blocks / scale), -8, 7).astype(np.int8)
+    return encode_q4_row_split(codes, scale[:, :, 0].astype(np.float16), rows, width)
+
+
 def quantize_q8_row_split(values) -> bytes:
     """Encode a float matrix as `q8_g32_fp16` / `row_split_k128_v1`.
 
@@ -1983,6 +2024,37 @@ def expand_text(objs: list, layer_types: list, ple_layer_id: int = 1) -> tuple:
     return out, bindings
 
 
+def requant_native_experts(objs: list) -> tuple:
+    """Re-encode the routed-expert banks from GGML blocks to the engine's native groupwise form.
+
+    The decode path's fast MoE kernels consume `q4_g64_fp16` (gate/up) and `q5_g64_fp16` (down)
+    in `row_split_k128_v1`; the GGUF's Q4_K/Q5_K/Q6_K block streams take the generic GGML
+    kernels instead. The shapes and object ids stay exactly as collected - only the encoding is
+    rewritten - so the bindings and the expert offsets keep pointing at the same logical banks.
+    """
+    import gguf  # noqa: F401  (dequant_matrix owns the block layouts)
+
+    out = []
+    counts = {}
+    for obj in objs:
+        oid = obj.id
+        if oid.endswith((".ffn_gate_exps.weight", ".ffn_up_exps.weight")):
+            target, encoder = "q4_g64_fp16", quantize_q4_row_split
+        elif oid.endswith(".ffn_down_exps.weight"):
+            target, encoder = "q5_g64_fp16", quantize_q5_row_split
+        else:
+            out.append(obj)
+            continue
+        values = dequant_matrix(obj)
+        payload = encoder(values)
+        del values
+        counts[target] = counts.get(target, 0) + 1
+        out.append(Obj(id=obj.id, kind="tensor", shape=list(obj.shape), fmt=target,
+                       layout="row_split_k128_v1", src=None, src_offset=0,
+                       bytes=len(payload), blob=payload))
+    return out, counts
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Qwen4Exp GGUF -> NInfer v3")
     ap.add_argument("--text", nargs="+", required=True)
@@ -2003,6 +2075,9 @@ def main() -> int:
     ap.add_argument("--verify", action="store_true")
     ap.add_argument("--shared-from", default="",
                     help="replace the shared expert with another artifact's higher-precision copy")
+    ap.add_argument("--native-experts", action="store_true",
+                    help="re-encode the routed experts from GGML blocks to q4_g64/q5_g64 "
+                         "row_split_k128_v1 (the decode MoE fast path)")
     args = ap.parse_args()
 
     if not args.uses_from:
@@ -2067,6 +2142,9 @@ def main() -> int:
     # cannot name replaced by the equivalent one it can.
     text_objs = reencode_routers(text_objs)
     text_objs, moved = reencode_unsupported(text_objs)
+    if args.native_experts:
+        text_objs, native_counts = requant_native_experts(text_objs)
+        print("native experts: " + ", ".join(f"{k} x{v}" for k, v in sorted(native_counts.items())))
     text_objs, bindings, fused_attn, separate_attn = fuse_attention_projection(text_objs, bindings)
     if fused_attn:
         print(f"fused attention projections: {fused_attn} layers")

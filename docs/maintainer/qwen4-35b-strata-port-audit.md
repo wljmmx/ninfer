@@ -433,3 +433,28 @@ GPU 预算 -33.6%）；其次 host 等待/上传 flow（~2–3 ms/token）与 H2
 - **D2.5 共享 spec/serve 在 35B 上启用**：`--spec mtp` 已接入共享校验层，但 v17 产物没有 MTP 组件，
   报 `error: Qwen3.5 config: missing component mtp`（干净失败）。⇒ **受阻于 D4.1**（Qwen4 MTP nextn
   装载后即可用共享 spec 骨架），不阻塞其余 D3。
+
+## 13. D3 设计：native 专家编码（q4lite 内核路线的第一步，2026-12-10）
+
+**依据（D1.1+ node 预算）**：35B v17 的 decode GPU 时间 67.3% 在 MoE routed（gate_up 33.8% + down 33.5%），
+而 GGML 块解码内核每 token 只搬 27.7 MB（命中 95.2%），GPU 侧却占 ~10 ms —— 与带宽下限差 10× 以上。
+引擎里 **已经存在** 面向 groupwise-int 专家的快路径内核与形状策略：
+`q4_q5_h2048_i512_e256_k8()` / `q4_q6_h2048_i512_e256_k8()`，其验收在 **Qwen3.6-35B-A3B（同几何）** 上
+已是 gate3 的 **225.9 tok/s decode**；这正是"和 qwen3.6-35b-a3b 同级别"目标的现成实现。缺的只是
+**35B v17 的专家还是 GGML Q4_K/Q5_K/Q6_K 块流**，所以 fast path 选不到。
+
+**D3.1 实现（本轮已落代码）**：转换器新增 `--native-experts`，在对象收集/改名完成后把 routed 专家重编码：
+- `*.ffn_gate_exps.weight` / `*.ffn_up_exps.weight` → **q4_g64_fp16 / row_split_k128_v1**
+- `*.ffn_down_exps.weight` → **q5_g64_fp16 / row_split_k128_v1**
+- id、shape、bindings 全部保持不变（只换 encoding），引擎的 `shape_dispatch` 因此命中 q4_q5 H2048 策略；
+- q4 编码器为 numpy 实现（`encode_q4_row_split`/`quantize_q4_row_split`），平面几何按
+  `layouts.py:row_split_geometry`（4-bit：base plane groups×32 B + scale plane groups×2 B，无 high plane），
+  已用随机矩阵验证 payload 字节数与往返误差（q4 rel≈7%，符合 4-bit 组量化）。
+- 精度取舍：gate/up 统一 4-bit（v17 中 24 层为 Q4_K、24 层为 Q5_K，后者降 1 bit）；down 统一 5-bit
+  （v17 中 Q6_K 层降 1 bit）。若质量问题，引擎的 `q4_q6_h2048_i512_e256_k8()` 已支持 down=Q6（转换器再加
+  q6 编码即可），作为 D3.1 的质量回退项。
+- 产物：`R:\model\qwen4_35b_a3b\qwen4_35b_a3b_q4native.ninfer`（保留 v17 作为回退）。
+
+**D3.3/D3.4 验收口径**：新产物加载后检查 `[experts]` 报告的 gate_up/down 类型是否变为 q4/q5 groupwise，
+decode 512 与 4K prefill 用 CLI（bench 仍受阻 D1.0），对照 v17 的 60–80 tok/s / 140 tok/s 与 3.6-35B 同几何的
+225.9 tok/s gate 成绩；正确性先看 96-id 连贯性与 PPL，必要时回退 q6-down。
