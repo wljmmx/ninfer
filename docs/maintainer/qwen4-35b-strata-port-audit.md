@@ -345,3 +345,48 @@ default/canonical-env 实测均 191–249（`[ffn] route` 310–320 ms/layer vs 
 - 本机 35B 产物：`R:\model\qwen4_35b_a3b\`（v17 ninfer + UD-Q4_K_XL GGUF 两卷 + engram Q8_0 + mmproj + mtp sidecar）。
 - GGUF 事实（本轮实测）：shard1 911 tensors、`general.architecture=qwen4exp`、含 `blk.40.*`（MTP 头）；
   shard2 仅 `per_layer_token_embd.weight IQ4_NL [128, 160003584]`（11.52 GB）。
+
+## 11. D1 基线分解：35B v17（2026-12-10）
+
+**路线**：D1.0 的官网 `ninfer_bench` 在 35B v17 上坏分配（见台账），D1 分解改走 CLI + nsys；
+nsys 无法从 H: junction 启动目标，改用发布版 `R:\infer\ninfer.exe`（cuda/nvtx，报告
+`.temp/p48/nsys/dec35bR.nsys-rep`，SQLite 分析脚本 `.temp/p48/nsys_budget.py`）。
+
+**稳态 decode（prompt 57、max-new 64、kv fp8、maxctx 2048）**：
+- decode 窗口 **0.654 s / 64 token = 97.9 tok/s**（同口径 CLI 无 nsys 为 60–98，随机器状态）；
+- 图发射 64 次 `cudaGraphLaunch`；相邻图间隙均值 **0.85 ms**（总 51.6 ms，最坏 13.3 ms）；
+- **H2D：647 次 / 1,772.75 MB / 74.8 ms ⇒ 27.71 MB/token（≈1.17 ms/token，有效 ~23.7 GB/s）**；
+- host 同步：137×`cudaStreamSynchronize` **424.9 ms** + 413×event sync 77.0 ms
+  ⇒ ~7.8 ms/token 的等待（其中主要是等 GPU，不是 host 忙）；
+- NVTX：`decode.ordinary_round` 30×429.2 ms、`decode.ordinary.wait` 30×400.9 ms、`device.wait` 33×410.1 ms；
+  prefill 段 `prefill.chunk` 2×183.1 ms、`prefill.layer.gdn` 60×146.1 ms、`prefill.post_mixer` 80×142.9 ms；
+- GPU 内核（图外可见部分）46.6 ms；图内 kernel 以 host-only 粒度不展开。全量 kernel 统计里 MoE 两项占
+  GPU 时间 **71%**（`routed_swiglu_down` 46.0% + `routed_swiglu_gate_up` 25.0%），其后 q5 rowsplit GEMM 4.3%、
+  hc mix 2.8%、q8 GEMV ~1.7%。
+
+**D1.2 驻留/字节账**（`rb35b_def.log`，默认配方）：
+- VRAM 专家池 **26,496 / 30,720 slots（23,184 MiB）**；host tier **4,224 slots（3,696 MiB）**；unslotted 4,224；
+  slot 896 KiB；static seats 4,224 / 120 banks；kv 32 pages/225 MiB；
+- 每 token 理论全 miss 专家字节 ≈ 40 层 × top8 × 1.8125 MiB/专家（gate/up Q4_K 各 0.5625 + down Q5_K 0.6875）
+  ≈ **580 MiB**；实测 H2D 27.71 MB/token ⇒ **专家命中率 ≈95.2%**（miss ≈4.8%）。
+- 结论：带宽不是第一瓶颈；**每 token 的 GPU 图内工作量（MoE 为主）+ host 等待**才是。
+
+**D1.3 3.8 vs 35B 差异（共享/参数化/专有）**：
+| 项 | 3.8-Flash-Next | 35B-A3B | 判定 |
+|---|---|---|---|
+| hidden / 层数 | 2560 / 48 | 2048 / 40 | 参数化（已运行期化） |
+| 路由专家 / top-k | 512 / 10 | 256 / 8 | 参数化 |
+| PLE 行宽 / 表 | 512 / 160,003,584 行 | 128 / 160,003,584 行（IQ4_NL 11.52 GB） | 参数化（P10.2 已做） |
+| HC 几何 | 4·320 | 4·256 | 参数化 |
+| QSA / GDN | 有/QSA 层 | 10 全注意力层 16/2 头 + 30 GDN 层 | 共享算子、形状参数化 |
+| 专家量化 | Q4_K/Q5_K 混合（IQ3_XXS/GSQ 路线另计） | Q4_K gate/up + Q5_K down | **专有 native-int8 repack（D3.1）** |
+| MTP | Flash-Next `fc_*` 布局 | Qwen4 `blk.40 + nextn.*` | **专有（D4.1）** |
+| 词表 / 模板 | 家族模板 | 家族模板（GGUF 提取 sha 87063dc1…） | 已有 |
+| 卷积/循环/丢弃 | GDN/QSA | GDN/QSA + DFlash2/Loop | 共享骨架 + 专有入口 |
+
+**D1.4 差距假设账（97.9 → 180 tok/s 需要 10.2 ms → 5.56 ms/token）**：
+1. **MoE 内核（D3.3/D3.4）**：当前 GGML 解码 + routed_swiglu 路径占 GPU 71%；上游 native-int8 专家内核目标是
+   把 MoE 部分从 ~7 ms/token（按 46%+25% 折算）砍到 ~3.5 ms/token；
+2. **host 等待/图间空隙（D2.5/D5.2）**：~2–3 ms/token 的同步/发射开销，async 化后目标 ≤0.5 ms；
+3. **H2D（D3.2）**：1.17 ms/token，命中率 95.2% → 提高到 99%+ 可省 ~0.9 ms；
+4. **MTP/DFlash2（D4）**：在无 MTP 达标后叠加，目标 decode 再 +30–80%。

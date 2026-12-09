@@ -412,6 +412,18 @@ low-fill）上跑 3 次 `--max-new 512`（实际 212 token 遇 stop-token）：
   要动它只有换硬件（≥64 GB 可 pin 主机内存 / 更高带宽）或改数值（FP8 host tier，逐位门禁不允许）。
 - 门禁：`gate3 -Model all` GATE OK（23.6/220.2/49.6，ids exact）；4K 首 token 760 两臂一致。
 
+## Qwen4-35B D1 基线分解（2026-12-10）
+
+- D1.0：`ninfer_bench` 跑 35B v17 第一次 prefill 即 bad allocation（各尺寸、开关家族默认均复现；CLI 正常）
+  ⇒ bench 产品路线 35B 分配问题，按用户要求放到 D6 口径对齐。
+- D1.1（CLI + nsys，发布版 `R:\infer\ninfer.exe`，因 nsys 无法启动 H: junction 目标）：
+  decode 窗口 0.654 s/64 token = **97.9 tok/s**；相邻整步图间隙 0.85 ms；**H2D 27.71 MB/token（1.17 ms）**；
+  host 同步 137×stream（424.9 ms）+413×event（77 ms）；MoE `routed_swiglu_down/gate_up` 占 GPU 时间 71%。
+- D1.2：VRAM 26,496 slots（23,184 MiB）/host 4,224 slots（3,696 MiB）/slot 896 KiB；理论 580 MiB/token 全 miss
+  ↔ 实测 27.71 MB ⇒ 命中 ≈95.2%。
+- D1.3/D1.4：差异表与 180 tok/s 差距账（MoE 内核、host 等待、H2D、MTP）落审计 §11；证据
+  `.temp/p48/nsys_budget.py`、`.temp/p48/nsys/dec35bR.nsys-rep`。
+
 ## 全量构建与正式发布（2026-12-10 00:0x–00:2x）
 
 - **prefill 修复收口（D0.8）**：startup headroom 显式 < 768 MiB 时抬回 1024 MiB 并警告

@@ -297,3 +297,13 @@ trunk40/pack/MTP rt、复现参考数字；**S3**=接入 ninfer；**S4**=目标�
 | RELEASE-1 | 完成 | **正式发布到 R 盘**：`R:\infer`（product，VERSION `v1.0.0-rtx4090-2417-g393981df7`，SHA256SUMS）；`R:\infer-qa`（+diag-*+`ninfer_bench.exe`）。打包须用 pwsh 7（cmd 内 WinPS 5.1 继承 PSModulePath 后无 `Get-FileHash`）| 本提交 |
 | D0.8 | 完成 | **prefill 修复收口**：headroom <768 MiB 抬回 1024 MiB + 警告（256 MiB：decode +1.4 但 4K prefill 崩到 123–174；`NINFER_ALLOW_SMALL_HEADROOM=1` 可关）。默认 3.8 decode 97.7–100.1 / 4K prefill 1.98–2.02k | 本提交 |
 | D0.9 | 进行中 | 官方 `ninfer_bench` 首测：3.8 默认 pp4096 1454.6±9.2、tg128 18.5–57.2（maxctx 相关）；CLI 同二进制 91–98 / 1.98–2.02k；历史 27B bench tg=45.7<CLI。下一步对齐 bench 口径并以其作为 D5 唯一验收 | 本提交 |
+
+## Qwen4-35B D1 基线分解（2026-12-10）
+
+| 编号 | 状态 | 结论 / 证据 | 提交 |
+|---|---|---|---|
+| D1.0 | 受阻（非 D1 前置） | `ninfer_bench` 在 35B v17 第一次 prefill 即 `bad allocation`（pp512/1024、maxctx 2048/4096、开关家族默认均复现；CLI 同产物正常）→ bench 产品路线在 35B 几何上的分配问题，留 D6 对齐 | 本提交 |
+| D1.1 | 完成 | CLI + nsys 分解：decode 0.654 s/64 tok = **97.9 tok/s**；0.85 ms 图间隙；**H2D 27.71 MB/token（1.17 ms）**；host 同步 424.9 ms（137×stream）+77 ms（413×event）；MoE routed 内核占 GPU 71%（down 46% / gate_up 25%）| 本提交 |
+| D1.2 | 完成 | VRAM 26,496/30,720 slots（23,184 MiB）、host 4,224 slots（3,696 MiB）、slot 896 KiB；专家字节理论 580 MiB/token ↔ 实测 27.71 MB ⇒ **命中率 ≈95.2%** | 本提交 |
+| D1.3 | 完成 | 3.8 vs 35B 差异表落审计 §11（geometry 可参数化、native-int8 专家+MTP/Qwen4 专有） | 本提交 |
+| D1.4 | 完成 | 差距假设账：180 tok/s 需 5.56 ms/token；MoE 内核、host 等待、H2D、MTP 四项分解 + 对应 D3/D2/D4 条目 | 本提交 |
