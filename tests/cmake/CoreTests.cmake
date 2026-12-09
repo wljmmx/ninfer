@@ -5,7 +5,7 @@ target_include_directories(ninfer_public_api_test PRIVATE ${PROJECT_SOURCE_DIR}/
 add_test(NAME ninfer_public_api_test COMMAND ninfer_public_api_test)
 
 ninfer_add_test(ninfer_device_test       SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_device.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 
 set_tests_properties(ninfer_device_test PROPERTIES
   ENVIRONMENT_MODIFICATION "NINFER_CUDA_SYNC=unset:")
@@ -29,7 +29,7 @@ set_tests_properties(ninfer_device_sync_empty_test PROPERTIES
   ENVIRONMENT_MODIFICATION "NINFER_CUDA_SYNC=set:")
 
 ninfer_add_test(ninfer_decode_graph_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_decode_graph.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 
 ninfer_add_test(ninfer_shape_class_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_shape_class.cpp")
 
@@ -37,41 +37,41 @@ ninfer_add_test(ninfer_shape_class_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../te
 # artifact plus an independent implementation's values (tools/qwen4exp/emit_ggml_dequant_fixture.py).
 ninfer_add_test(ninfer_ggml_dequant_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../core/test_ggml_dequant.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 
 ninfer_add_test(ninfer_tensor_test       SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_tensor.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 
 ninfer_add_test(ninfer_arena_test        SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_arena.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 
 ninfer_add_test(ninfer_kv_cache_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_kv_cache.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 
 ninfer_add_test(ninfer_host_context_arena_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_host_context_arena.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 
 ninfer_add_test(ninfer_kv_spill_file_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_kv_spill_file.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 
 ninfer_add_test(ninfer_vmm_pool_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_vmm_pool.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 
 ninfer_add_test(ninfer_expert_pool_resize_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_pool_resize.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 
 ninfer_add_test(ninfer_state_store_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_state_store.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 
 ninfer_add_test(ninfer_gdn_replay_records_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_gdn_replay_records.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 
 set_tests_properties(
   ninfer_device_test
@@ -86,7 +86,7 @@ set_tests_properties(
 
 ninfer_add_test(ninfer_host_timing_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_host_timing.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 
 ninfer_add_test(ninfer_jinja_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_jinja.cpp"
@@ -96,7 +96,7 @@ add_test(NAME ninfer_chat_templates_test
   COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/text/test_chat_templates.py
           $<TARGET_FILE:ninfer_jinja_test>)
 
-ninfer_add_test(ninfer_expert_cache_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_cache.cpp" LIBRARIES ninfer_core)
+ninfer_add_test(ninfer_expert_cache_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_cache.cpp" LIBRARIES ninfer_core ninfer_artifact)
 
 # Per-bank slot pricing: 40 narrow banks plus one wide one, which is the 35B-A3B MTP shape. Covers the
 # stride/bias arithmetic the Device placement table performs, address disjointness, and the grow /
@@ -104,45 +104,45 @@ ninfer_add_test(ninfer_expert_cache_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../t
 # which stays on the flat layout).
 ninfer_add_test(ninfer_expert_cache_per_bank_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_cache_per_bank.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 
 # The KV tier protocol and the prefetch queue: both are header-only seams with no GPU dependency.
 ninfer_add_test(ninfer_kv_seam_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/kv_seam_test.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 
 # The RESP transport for the LMCache remote tier: encoding always runs, the round trip runs only
 # when NINFER_RESP_PORT points at a Redis (77 = skipped otherwise). ws2_32 arrives transitively
 # through ninfer_core (core/resp.h owns the Winsock dependency), so tests never spell it out.
 ninfer_add_test(ninfer_resp_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/resp_test.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 set_tests_properties(ninfer_resp_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # P1-b: the LMCache key format, the consecutive-prefix rule, and the Redis-backed KV tier.
 ninfer_add_test(ninfer_kv_tier_redis_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/kv_tier_redis_test.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 set_tests_properties(ninfer_kv_tier_redis_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # P1-b: chunk hashing (ours, chained) and the contiguous-prefix skip length.
 ninfer_add_test(ninfer_kv_reuse_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/kv_reuse_test.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 
 # P1-b-2d: the checkpoint payload (KV spans + state spans) the KV tier has to carry.
 ninfer_add_test(ninfer_kv_checkpoint_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/kv_checkpoint_test.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 
 # L7-b: the tail chunk that rides in the LMCache state object. Header-only and free of transport, so
 # the encode -> decode round trip runs without a server.
 ninfer_add_test(ninfer_lmcache_state_payload_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/lmcache_state_payload_test.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 
 # P1-b-2d: checkpoint blobs through the tier, keyed by content digest.
 ninfer_add_test(ninfer_checkpoint_tier_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/checkpoint_tier_test.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 set_tests_properties(ninfer_checkpoint_tier_test PROPERTIES SKIP_RETURN_CODE 77)

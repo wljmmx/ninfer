@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -94,6 +95,9 @@ struct CheckpointExport {
     std::size_t page_bytes   = 0;
     std::vector<std::uint32_t> epochs;
     std::vector<std::byte> kv_bytes;
+    // A cache record that streams its payload names a producer instead of carrying the bytes;
+    // the engine imports through this field the same way the production model does.
+    std::function<bool(std::span<std::byte>, std::string*)> fill;
 };
 
 // Live room in the fixture's main-KV page pool, mirroring text_arch::CheckpointPoolHeadroom.
@@ -236,10 +240,12 @@ struct Program {
     // fixture: the record enters as a Continuation carrying the shortlist key it must be
     // matchable by -- without the key the record is readable and never matched again -- and
     // the Device pages it holds for its whole life, which is what the headroom above counts.
+    [[nodiscard]] bool accepts_byte_records() const { return true; }
+
     [[nodiscard]] std::optional<Handle> import_checkpoint_current_layout(
         const CheckpointExport& kv, const std::vector<std::string>& state_shards,
         std::shared_ptr<const CaptureBacking> /*identity*/, const Key* key = nullptr,
-        std::string* error = nullptr) {
+        std::string* error = nullptr, bool /*pin_pages*/ = false) {
         if (key == nullptr || state_shards.empty() || kv.page_count == 0) {
             if (error) { *error = "fixture import needs a keyed, whole-prefix payload"; }
             return std::nullopt;

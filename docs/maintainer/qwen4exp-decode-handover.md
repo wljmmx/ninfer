@@ -412,6 +412,26 @@ low-fill）上跑 3 次 `--max-new 512`（实际 212 token 遇 stop-token）：
   要动它只有换硬件（≥64 GB 可 pin 主机内存 / 更高带宽）或改数值（FP8 host tier，逐位门禁不允许）。
 - 门禁：`gate3 -Model all` GATE OK（23.6/220.2/49.6，ids exact）；4K 首 token 760 两臂一致。
 
+## 全量构建与正式发布（2026-12-10 00:0x–00:2x）
+
+- **prefill 修复收口（D0.8）**：startup headroom 显式 < 768 MiB 时抬回 1024 MiB 并警告
+  （256 MiB 只换 +1.4 tok/s decode，却让 4K prefill 崩到 123–174）；`NINFER_ALLOW_SMALL_HEADROOM=1` 可关。
+  默认 3.8：decode 97.7–100.1 / 4K prefill 1.98–2.02k；35B v17：decode 60.3–79.9 / prefill 140.7–143.6。
+- **全量构建 424 个目标 EXIT=0**。修复了仓库里 **P2.7 改名遗留的构建断点**（均为既有问题，早于本项目）：
+  `tests/models/qwen3_5/tests.cmake` 与 `bench/models/qwen3_5/benchmarks.cmake` 仍引用已删除的 `qwen3_5`
+  命名空间 → 从 CMake 移除（替换件在 qwen3_8_flash）；`bench/ops/gated_delta_net_bench.cu` 仍用已移除的
+  GDN chunked 模板参数 → 关闭该微基准（微基准不随发布）；`ninfer_core` 的 expert_cache 引用
+  `artifact::DirectReadState` 导致只用 `ninfer_core` 的 21 个测试链接失败 → 测试目标补 `ninfer_artifact`。
+- **门禁**：`gate3 -Model all -Ppl` GATE OK（qwen4exp exact 73.1 / moe35b 225.9 / dense27b 49.8；
+  PPL 58.1452、dump `e54f9cb1…`）；`gate_tests` 6/6 PASS。
+- **发布**：`R:\infer`（product，4632 文件，VERSION `v1.0.0-rtx4090-2417-g393981df7`，SHA256SUMS 齐备）；
+  `R:\infer-qa`（product + diag-moe / diag-cpu-partial / diag-second-engine / `ninfer_bench.exe`，4636 文件）。
+  打包脚本需在 **pwsh 7** 下运行（cmd 里的 Windows PowerShell 5.1 继承 pwsh 7 的 PSModulePath 后
+  `Get-FileHash` 找不到）。
+- **官方基准首测（D0.9，进行中）**：3.8 默认 `ninfer_bench` `pp4096 = 1454.6 ± 9.2`、`tg128 = 18.5–57.2`
+  （maxctx 129 时 57.2；512/8192 时 17.9/18.5）；同二进制 CLI 为 decode 91–98 / 4K prefill 1.98–2.02k。
+  先对齐 bench 与 CLI 口径（显式 KV capacity、context cache 关闭、corpus 路由），再以 bench 作为 D5 唯一验收口径。
+
 ## 家族默认配方（2026-12-09 23:xx，代码内置）
 
 canonical decode 配方不再需要环境变量块：`model_instance.cpp` 在 artifact 配置解析后调用

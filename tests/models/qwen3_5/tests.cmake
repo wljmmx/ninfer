@@ -219,14 +219,14 @@ ninfer_add_test(ninfer_qwen3_5_visual_scatter_test
 # modes are pure host-side logic - no GPU, no model - so this runs in the plain test list.
 ninfer_add_test(ninfer_qwen3_5_param_bus_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_param_bus.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 
 # T131: the control plane's pure half - the three console modes and the freeze family's ranges.
 # Also host-only: the mapping is a header, and the engine-side park/apply half is covered by the
 # serve acceptance plus the live run.
 ninfer_add_test(ninfer_qwen3_5_control_plane_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_control_plane.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 
 add_test(NAME ninfer_qwen3_5_agent_continuation_real_test
   COMMAND ninfer_qwen3_5_prefix_real_test)
@@ -381,7 +381,7 @@ ninfer_add_test(ninfer_qwen3_5_tool_constraints_test
 # verifies a sequence that was never generated - so the relation is pinned before any kernel reads it.
 ninfer_add_test(ninfer_qwen3_5_speculative_tree_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_speculative_tree.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 
 add_test(NAME ninfer_qwen3_5_tool_schema_oracle_test
   COMMAND ${CMAKE_COMMAND} -E env

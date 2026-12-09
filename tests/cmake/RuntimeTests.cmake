@@ -57,21 +57,21 @@ add_test(NAME ninfer_json_schema_oracle_test
 # claims more than the Device has, and that a bigger Device never shrinks either side.
 ninfer_add_test(ninfer_capacity_bet_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_capacity_bet.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 
 # V10-82: the per-step cost of the two Host -> Device legs. Pure (core/transfer_cost.h), so the
 # shape the bet compares on - nothing owed costs nothing, more traffic never costs less, and each
 # leg is priced with its own rate - is asserted without a Device or a clock.
 ninfer_add_test(ninfer_transfer_cost_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_transfer_cost.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 
 # V10-83: the artifact read leg's probe. A source it owns (no artifact, no Device), because what it
 # pins is the failure contract: a probe that cannot read must report zero and no shape, never a
 # small number the bet would then price as traffic.
 ninfer_add_test(ninfer_transfer_rate_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_transfer_rate.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)
 
 # V10-75: the host tier's ask. Pure (runtime/engine/host_arena_budget.h), so the branch that a
 # healthy box cannot reach - a measured zero commit budget - is still under test, and "the budget
@@ -84,4 +84,4 @@ ninfer_add_test(ninfer_host_arena_budget_test
 # an independent enumeration, including the non-convex cost case a threshold rule cannot express.
 ninfer_add_test(ninfer_draft_window_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_draft_window.cpp"
-  LIBRARIES ninfer_core)
+  LIBRARIES ninfer_core ninfer_artifact)

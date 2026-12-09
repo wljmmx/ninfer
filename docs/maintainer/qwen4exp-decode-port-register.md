@@ -288,3 +288,12 @@ trunk40/pack/MTP rt、复现参考数字；**S3**=接入 ninfer；**S4**=目标�
 |---|---|---|---|
 | P4.5 | 完成（代码默认） | canonical decode 配方内置为 **Qwen4Exp 与 Qwen4_35B 家族默认**（`model_instance.cpp::apply_family_decode_defaults`）：static placement / alias / 19000 MiB budget / **startup headroom 保持框架默认 1024 MiB** / window graph / upload turns 8 + stage 1 / expert layer window 1 / moe row block 64 / host fill 2x8；artifact 目录有 `expert-profile.bin` 时自动开 static seats（无文件则动态放置）；`NINFER_FAMILY_DEFAULTS=0` 关闭。**headroom 256 教训**：decode +1.4（100.1 vs 98.7）但 4K prefill 崩到 123–174（route 310 vs 17–25 ms/layer），故不覆盖默认。重启后复测：3.8 默认 **decode 97.7–100.1 / 4K prefill 1.98–2.02k**；35B v17 默认 **decode 60.3–79.9 / prefill 140.7–143.6**（改前 31.8/23.0）；gate3+PPL 全绿（PPL 58.1452）| 本提交 |
 | Q4-TRACK | 完成 | **新建 Qwen4-35B 移植/优化跟踪台账** `docs/maintainer/qwen4-35b-port-plan.html`（D0–D5 + R，可勾选/localStorage/导出 JSON/进度百分比）；本节与审计文档为其上位证据 | 本提交 |
+
+## 全量构建 / 正式发布 / 官方基准（2026-12-10）
+
+| 编号 | 状态 | 结论 / 证据 | 提交 |
+|---|---|---|---|
+| BUILD-1 | 完成 | **全量构建 424 目标 EXIT=0**；修复 P2.7 改名遗留：移除 `tests/models/qwen3_5/tests.cmake` 与 `bench/models/qwen3_5/benchmarks.cmake` 的 include、关闭引用旧 GDN chunked 模板的 `gated_delta_net_bench`、21 个只用 `ninfer_core` 的测试补 `ninfer_artifact`（`DirectReadState` 未解析）。gate3+PPL+gate_tests 全绿（qwen4exp exact 73.1 / moe35b 225.9 / dense27b 49.8；PPL 58.1452）| 本提交 |
+| RELEASE-1 | 完成 | **正式发布到 R 盘**：`R:\infer`（product，VERSION `v1.0.0-rtx4090-2417-g393981df7`，SHA256SUMS）；`R:\infer-qa`（+diag-*+`ninfer_bench.exe`）。打包须用 pwsh 7（cmd 内 WinPS 5.1 继承 PSModulePath 后无 `Get-FileHash`）| 本提交 |
+| D0.8 | 完成 | **prefill 修复收口**：headroom <768 MiB 抬回 1024 MiB + 警告（256 MiB：decode +1.4 但 4K prefill 崩到 123–174；`NINFER_ALLOW_SMALL_HEADROOM=1` 可关）。默认 3.8 decode 97.7–100.1 / 4K prefill 1.98–2.02k | 本提交 |
+| D0.9 | 进行中 | 官方 `ninfer_bench` 首测：3.8 默认 pp4096 1454.6±9.2、tg128 18.5–57.2（maxctx 相关）；CLI 同二进制 91–98 / 1.98–2.02k；历史 27B bench tg=45.7<CLI。下一步对齐 bench 口径并以其作为 D5 唯一验收 | 本提交 |

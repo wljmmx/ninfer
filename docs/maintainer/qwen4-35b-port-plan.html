@@ -166,6 +166,30 @@ a:hover{text-decoration:underline}
   <div class="ev">证据：<code>.temp/p48/rb35b_def.log</code>、<code>def35b_new.log</code>、<code>base35b_v17.log</code>；static seats 4224、gpu 26496/30720 slots。</div></div>
   <span class="chip done">完成</span>
 </div>
+
+<div class="item done">
+  <input type="checkbox" data-id="D0.8" checked>
+  <div class="body"><div class="t"><span class="id">D0.8</span>startup headroom 守卫（prefill 修复收口）</div>
+  <div class="d">显式请求 &lt; 768 MiB 的 startup headroom 会被抬回框架默认 1024 MiB 并打印警告：
+  256 MiB 虽让 decode +1.4 tok/s，却使 4K prefill 崩到 123–174 tok/s（pool 17267 / 45300 host seats vs
+  16499 / 46752）。decode-only A/B 可用 <code>NINFER_ALLOW_SMALL_HEADROOM=1</code> 保留请求。</div>
+  <div class="ev">证据：<code>[defaults] startup headroom 256 MiB is below 768 MiB… raising it to 1024 MiB</code>；
+  默认 3.8 decode 97.7–100.1、4K prefill 1.98–2.02k；gate3+PPL 全绿。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item wip">
+  <input type="checkbox" data-id="D0.9">
+  <div class="body"><div class="t"><span class="id">D0.9</span>官方 <code>ninfer_bench</code> 首测与口径对齐（进行中）</div>
+  <div class="d">已用产品基准跑 3.8 默认：<code>pp4096 = 1454.6 ± 9.2</code>、<code>tg128 = 18.5–57.2</code>
+  （maxctx 影响巨大：maxctx=129 时 57.2，maxctx=512/8192 时 17.9/18.5）；同二进制 CLI 口径为
+  decode 91–98、4K prefill 1.98–2.02k。历史文档中 27B 的 <code>tg128 MTP0 graph = 45.7</code> 也低于 CLI，
+  因此需先对齐 bench 与 CLI 的差异（KV capacity 显式化、context cache 关闭、corpus/路由热差异），
+  再以 bench 作为后续所有 D5 指标的**唯一验收口径**。禁止再写临时测试程序。</div>
+  <div class="ev">证据：<code>.temp/p48/bench38_pp4096.log</code>、<code>bench38_p1.log</code>、<code>bench38_p512.log</code>、
+  <code>bench38_nograph.log</code>、<code>bench38_graph.log</code>；<code>docs/performance/rtx-4090-sm89-baseline.md</code>。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
 </section>
 
 <section id="D1">
@@ -491,11 +515,14 @@ UD-Q4_K_XL GGUF 两卷（shard1 24.72 GB / 911 tensors / blk.40 MTP 头；shard2
 大量连续读写后可能降级/停顿，长会话后先重启再测 prefill。</td></tr>
 <tr><td>机器状态</td><td>同一二进制 decode 96–101 tok/s 随温度/power 波动；A/B 必须配对、报告 Δ，绝对值带状态。</td></tr>
 <tr><td>上游源码</td><td>Strata v0.2.29（tag 3f72fa2）已拉齐到 <code>.temp/strata-0229/</code>（4,002/4,003 文件，81.5 MB），只作移植来源，不入库。</td></tr>
+<tr><td>正式发布</td><td><b>R:\infer</b>（product：ninfer / ninfer-serve / ninfer-perplexity，VERSION
+<code>v1.0.0-rtx4090-2417-g393981df7</code>，SHA256SUMS 齐备）；<b>R:\infer-qa</b>（product + diag-* +
+<code>ninfer_bench.exe</code>）。全量构建 424 个目标，gate3 + PPL + gate_tests 全绿。</td></tr>
 </table>
 </section>
 
 <footer>
-  台账版本 v1 · 2026-12-09 · 当前 HEAD <code>158d01af5</code>（D0 家族默认）· 数据：<code>.temp/p48/</code> 与
+  台账版本 v2 · 2026-12-10 · 发布 <code>R:\infer</code> / <code>R:\infer-qa</code>（424 目标全量构建）· 数据：<code>.temp/p48/</code> 与
   <code>H:\dshworkfiles\*.err</code> · 上位文档：<code>docs/maintainer/qwen4-35b-strata-port-audit.md</code>、
   <code>qwen4-35b-q4lite-port-plan.md</code>、<code>qwen4exp-decode-handover.md</code>。
 </footer>

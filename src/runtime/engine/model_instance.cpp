@@ -2505,11 +2505,23 @@ void apply_family_decode_defaults(EngineOptions& options,
     set_env_default("NINFER_HOST_FILL_THREADS", "2");
     set_env_default("NINFER_HOST_FILL_DEPTH", "8");
     if (expert_budget_unnamed(options)) { set_env_default("NINFER_BUDGET_EXPERT_MB", "19000"); }
-    // The startup allowance is NOT overridden: 256 MiB measured +1.5 tok/s on decode but
-    // collapses the 4K prefill from 2.02k to 123-174 tok/s (pool 17267 and 45300 host seats
-    // against 16499 / 46752 at the 1024 MiB default, and the [ffn] route leg went 17-25 ->
-    // 310 ms/layer). The framework default (1024 MiB) gives 98.5 decode / 2.02k prefill; a
-    // decode-only run can still pass --startup-planning-headroom-mib 256.
+    // The startup allowance is NOT lowered for these families: 256 MiB measured +1.5 tok/s on
+    // decode but collapses the same binary's 4K prefill from 2.02k to 123-174 tok/s (pool
+    // 17267 / 45300 host seats against 16499 / 46752 at the 1024 MiB default; the [ffn] route
+    // leg went 17-25 -> 310 ms/layer). That is a measured prefill cliff, not an opinion, so a
+    // request below 768 MiB is raised to the framework default unless the operator explicitly
+    // asks for it with NINFER_ALLOW_SMALL_HEADROOM=1 (decode-only A/B).
+    constexpr std::size_t kPrefillSafeHeadroomBytes = 768ULL << 20;
+    if (options.startup_planning_headroom_bytes < kPrefillSafeHeadroomBytes &&
+        std::getenv("NINFER_ALLOW_SMALL_HEADROOM") == nullptr) {
+        std::fprintf(stderr,
+                     "[defaults] startup headroom %llu MiB is below 768 MiB, where the measured 4K "
+                     "prefill collapses (2.02k -> 123-174 tok/s); raising it to %llu MiB "
+                     "(NINFER_ALLOW_SMALL_HEADROOM=1 keeps the request)\n",
+                     static_cast<unsigned long long>(options.startup_planning_headroom_bytes >> 20),
+                     static_cast<unsigned long long>(kDefaultStartupPlanningHeadroomBytes >> 20));
+        options.startup_planning_headroom_bytes = kDefaultStartupPlanningHeadroomBytes;
+    }
 
     // Static seats need the ranking of the artifact's experts. The campaign shipped one next
     // to the model; a run that names NINFER_EXPERT_PROFILE keeps its own file, and a model
