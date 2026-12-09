@@ -145,7 +145,7 @@ footer{margin-top:46px;padding-top:16px;border-top:1px solid var(--line);color:v
   斜坡与 ILP 归因）；<b>P5 完成</b>——发射合并（P5.1 linear_group −144/token、P5.2 expand 3→1、P5.3 撤回+残留清理；去发射数由 window graph 落地）；<b>P6 完成</b>——decode 单流验收 **100.4/101.1/100.7 tok/s（中位 100.7）**、212-id 与 24-id 逐位（2026-12-09）；<b>P6.5 完成</b>——q5/q6 gate|up 补 T=1 decode GEMV，27B q56 <b>29.4 → 47.1 tok/s（+60%）</b>、PPL 不变。
   <br><b>已否证/关闭</b>：host 腿单独发布、静态整帧、整层 strip 图、异步发射（window graph 已消）、device 侧采样+gather
   （host 腿实测仅 ≈0.3 ms）、三类 ILP、q56 进一步微调（带宽 82% 峰值）、"启动期预捕获 band"（prepare_graphs 已天然满足）。
-  <br><b>未完成（下一阶段）</b>：P9.2/P9.3 模板对拍、P10.3 35B 退化输出、P11 三模型回归验收。<br><b>P4 线已全部收口（2026-12-09）</b>：P4.1b 静态落座、P4.6a Slice A alias（canonical 使用）、P4.8 预测环否证、<b>P4.9 预测填充否证</b>（4K A/B：base 1.92–1.93k vs plan 1.80k）——调度形式不能改变「每层 254 MB、routing 串行、同一 DDR5 带宽」的因果链，见 host-budget §26。<br><b>已收口（否证）</b>：P7 prefill ≥3,000 tok/s 在本架构不可达——地板 ≈2.0 s ≈ 2.0k tok/s（内核 886 ms + 主机腿 0.87 s 串行、同一 DDR5 带宽）；2026-12-09 canonical 复测 4,052 token = <b>2.00k tok/s / 2.0 s</b>，见 <code>v13-prefill-campaign-report.md</code> 与登记册 P7 段。
+  <br><b>未完成（遗留，非本轮）</b>：P9.2/P9.3（受阻：本机无参考实现，资源已就位）、P10.3（llama.cpp 对比待补）。<br><b>战役收口（2026-12-09）</b>：P11 完成，收口文档 <code>qwen4exp-decode-campaign.md</code>；decode <b>100.5 tok/s 中位（逐位）</b>、4K prefill <b>2.01k tok/s</b>、PPL 58.1452、gate_tests 6/6、audit 0。<br><b>P4 线已全部收口（2026-12-09）</b>：P4.1b 静态落座、P4.6a Slice A alias（canonical 使用）、P4.8 预测环否证、<b>P4.9 预测填充否证</b>（4K A/B：base 1.92–1.93k vs plan 1.80k）——调度形式不能改变「每层 254 MB、routing 串行、同一 DDR5 带宽」的因果链，见 host-budget §26。<br><b>已收口（否证）</b>：P7 prefill ≥3,000 tok/s 在本架构不可达——地板 ≈2.0 s ≈ 2.0k tok/s（内核 886 ms + 主机腿 0.87 s 串行、同一 DDR5 带宽）；2026-12-09 canonical 复测 4,052 token = <b>2.00k tok/s / 2.0 s</b>，见 <code>v13-prefill-campaign-report.md</code> 与登记册 P7 段。
   <br>证据与复现锚点：<code>docs/maintainer/qwen4exp-decode-handover.md</code> §0/§1、
   <code>qwen4exp-decode-host-budget.md</code> §24–§25、<code>qwen4exp-decode-port-register.md</code>。
 </div>
@@ -417,8 +417,8 @@ src/models/qwen3_8_flash/      仅 Qwen4Exp（execution / program / load / state
 <div class="pbody">
 <ul class="tasks">
 <li data-id="P9.1"><span class="p-evidence">已完成：白名单补 <code>off</code>（Qwen4 模板无 <code>none</code>，两者同为关闭、钉 <code>enable_thinking=false</code>，值不改写）；单测 <code>test_reasoning_effort_off_parameter</code> 6 断言全过。</span> <input type="checkbox" checked><label><code>reasoning_effort</code> 值域补 <code>off</code>，单测覆盖</label></li>
-<li data-id="P9.2"><input type="checkbox"><label>逐 id 对拍：中英混排 / 代码块 / <code>&lt;tools&gt;</code> / 四档 effort / 媒体占位</label></li>
-<li data-id="P9.3"><input type="checkbox"><label>模板渲染字节对拍（含 <code>Reasoning effort is set to X.</code> 系统行）</label></li>
+<li data-id="P9.2"><span class="p-evidence">未完成（受阻）：逐 id 对拍需要参考 tokenizer/模板实现，本机无 jinja2 / HF tokenizers / llama.cpp；参考资源已就位（<code>R:\model\qwen4exp\hf\tokenizer.json</code> 12.8 MB、<code>.temp/p103/chat_template_v6.jinja</code>）。</span> <input type="checkbox"><label>逐 id 对拍：中英混排 / 代码块 / <code>&lt;tools&gt;</code> / 四档 effort / 媒体占位</label></li>
+<li data-id="P9.3"><span class="p-evidence">未完成（受阻）：需 jinja2 渲染同一模板作参考后逐字节对比；P9.1（<code>reasoning_effort=off</code>）已完成并有单测。</span> <input type="checkbox"><label>模板渲染字节对拍（含 <code>Reasoning effort is set to X.</code> 系统行）</label></li>
 </ul>
 </div>
 </details>
@@ -450,8 +450,8 @@ src/models/qwen3_8_flash/      仅 Qwen4Exp（execution / program / load / state
 </tbody>
 </table>
 <ul class="tasks">
-<li data-id="P11.1"><input type="checkbox"><label>三模型全绿，无一格退位 ⇒ 收口</label></li>
-<li data-id="P11.2"><input type="checkbox"><label>写 <code>docs/maintainer/qwen4exp-decode-campaign.md</code> 的 Outcome 节</label></li>
+<li data-id="P11.1"><span class="p-evidence">完成（2026-12-09）：三模型 GATE OK（23.1/220.6/49.4，24-id exact，PPL 58.1452/dump e54f9cb1…）、gate_tests 6/6、audit 0；512 decode 中位 100.5 tok/s；4K prefill 2.01k tok/s。</span> <input type="checkbox" checked><label>三模型全绿，无一格退位 ⇒ 收口</label></li>
+<li data-id="P11.2"><span class="p-evidence">完成：<code>docs/maintainer/qwen4exp-decode-campaign.md</code> 已写（Outcome 表、recipe、逐线状态、否证清单、限制、遗留项、复现）。</span> <input type="checkbox" checked><label>写 <code>qwen4exp-decode-campaign.md</code> 的 Outcome 节</label></li>
 </ul>
 </div>
 </details>

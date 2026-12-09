@@ -215,9 +215,9 @@ _登记起点：2026-12-06；P0 八项（6 完成/1 受阻 P0.7/1 推后 P0.8）
 | P6.2 | 完成（评估后不排期） | CPU 核绑定无收益空间：`NINFER_TOKEN_PHASE=1` 实测 token 边界 host 腿仅 `outside=0.05–0.11 ms`、`ple=0.09–0.76`（稳态 0.10–0.20）、`launch=0.02–0.07`、`book=0.01 ms`，`sync` 10–13 ms 才是主体；专家预取复用 PLE issue/collect 抽象已落地（`PagePrefetch` claims + `HostExpertResidency` 填充管线）。核绑定省不到 0.2 ms/token | host-budget §25 E | 本提交 |
 | P6.3 | 完成（目标达成） | 单流 decode **≥100 tok/s 且逐位**（三次取中位）：2026-12-09 21:0x canonical 静态路线（pool 18223 + static placement + alias + window graph + low-fill）三次运行 decode **100.4 / 101.1 / 100.7 tok/s（中位 100.7）**、tail3 9.57 ms、212-id sha256 `4baf6cb2…` 与 24-id `760 1156 … 895` 全部逐位、cleanup 0 / fatal 0。历史 96.0 是低机器状态（升频/降频差异，见 host-budget §20），同一二进制同一内核 | `.temp/p48/p6_acceptance.txt`、`anchor_512_headroom.log`（三次） | 本提交 |
 | P9.1 | 完成 | `reasoning_effort` 白名单补 `off`：Qwen4 模板把「关闭思考」拼作 `off`（无 `none`），故 `off` 与 `none` 同为关闭并把 `enable_thinking` 钉为 false，模板仍收到调用者原拼写；除白名单外的渲染字节不变（`src/models/common/text_arch/frontend/chat_template.cpp:83-105`） | 单测 `test_reasoning_effort_off_parameter`（`ninfer_qwen3_5_frontend_test` EXIT=0）：`off` 接受、`none`/`medium` 语义不变、`enable_thinking=true`+`off` 拒绝、显式 `false`+`off` 接受、未知值拒绝 | 本提交 |
-| P9.2 | 未开始 | 逐 id 对拍（中英混排 / 代码块 / <tools>） | — |
-| P9.3 | 未开始 | 模板渲染字节对拍（Reasoning effort is set to X.） | — |
-| P11 | 未开始 | 三模型全回归 + 收口文档（qwen4exp-decode-campaign.md），只在单模型门禁上跑过 | — |
+| P9.2 | 未完成（受阻：本机无参考实现） | 逐 id 对拍（中英混排 / 代码块 / `<tools>` / 四档 effort / 媒体占位）需要参考 tokenizer/模板实现；本机无 jinja2、HF `tokenizers`、llama.cpp 构建。参考资源已就位：`R:\model\qwen4exp\hf\tokenizer.json`（12,809,320 B）、`.temp/res_base_chat_template.jinja`、`.temp/p103/chat_template_v6.jinja`；装好任一参考实现即可补跑 | 资源核对（文件存在与大小）| 本提交 |
+| P9.3 | 未完成（受阻：同上） | 模板渲染字节对拍（含 `Reasoning effort is set to X.` 系统行）：参考实现 = jinja2 渲染同一 `.temp/p103/chat_template_v6.jinja`，与引擎输出逐字节对比；P9.1（`reasoning_effort=off` 白名单）已完成并有单测 `test_reasoning_effort_off_parameter` | 同 P9.2 | 本提交 |
+| P11 | 完成（2026-12-09 收口回归） | 三模型全回归 + 收口文档 `docs/maintainer/qwen4exp-decode-campaign.md`（P11.1 全绿、P11.2 Outcome 已写）。本次回归：`gate3 -Model all -Ppl` **GATE OK**（qwen4exp 23.1 / moe35b 220.6 / dense27b 49.4，24-id 全 exact；PPL **58.1452**、dump `e54f9cb14ec24e33`）；`gate_tests` **6/6 PASS**；audit **0**；canonical 512 decode 三次 **99.8 / 100.6 / 100.5（中位 100.5）**、212-id sha `4baf6cb2…` 逐位；4K prefill **2.01k tok/s** （首 token 760） | `.temp/p48/p11_regression.log`、`p11_4k.log` | 本提交 |
 
 ## P12 artifact 与路线校正（2026-12-08）
 

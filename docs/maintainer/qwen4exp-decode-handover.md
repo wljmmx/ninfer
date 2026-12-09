@@ -411,3 +411,17 @@ low-fill）上跑 3 次 `--max-new 512`（实际 212 token 遇 stop-token）：
   战役的 ≈2.0 s 地板一致；调度形式改变不了「每层 254 MB × 48、routing 依赖串行、同一 DDR5 带宽」。
   要动它只有换硬件（≥64 GB 可 pin 主机内存 / 更高带宽）或改数值（FP8 host tier，逐位门禁不允许）。
 - 门禁：`gate3 -Model all` GATE OK（23.6/220.2/49.6，ids exact）；4K 首 token 760 两臂一致。
+
+## 战役收口（2026-12-09 21:4x，P11）
+
+三模型全回归 + 收口文档已完成，详见 `docs/maintainer/qwen4exp-decode-campaign.md`：
+
+- `gate3 -Model all -Ppl` → **GATE OK**（qwen4exp 23.1 / moe35b 220.6 / dense27b 49.4，24-id 全 exact；
+  PPL **58.1452**、dump `e54f9cb14ec24e33`）；`gate_tests` **6/6 PASS**；audit **0**。
+- canonical 512 decode 三次：**99.8 / 100.6 / 100.5 tok/s（中位 100.5）**，tail3 9.57–9.63 ms，
+  212-id sha `4baf6cb2…` 三次逐位。
+- 4K prefill：**2.01k tok/s**（model elapsed 2.1 s，首 token id 760）。
+- 遗留（非本轮）：P9.2/P9.3 模板逐 id/字节对拍（受阻：本机无 jinja2/HF tokenizers/llama.cpp；参考资源已就位）、
+  P10.3 35B 退化输出根因（llama.cpp 逐层对比待补）。
+
+**P2/P3/P4/P5/P6/P7 全部关闭**。证据：`.temp/p48/p11_regression.log`。
