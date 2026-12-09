@@ -70,6 +70,19 @@ A/B 待跑）、`[moe-block]` decode 计数字段。**下一步**：pool-17500 A
 `.temp/p48/ab_downilp.py`）→ 过则默认开启并记录；② 斜坡归因（`[moe-block]` decode GB/s 已可读）；
 ③ **P4.2i 硬化**（preheat 禁 mapped fallback / sync ReadFile 改 overlapped+有界等待），否则 2×n=6 这类
 多引擎测量无法稳定完成——建议先于/并行于 ①。
+**2026-12-09 11:3x–11:4x（下一项：MoE down ILP + startup-headroom，本 boot 29 次引擎 0 stall）**：
+低并发 fill（`NINFER_HOST_FILL_THREADS=2`/`DEPTH=8`）preheat 4.06–4.36 s，与本 boot 默认 8×32 相同
+（fill 是盘带宽瓶颈）⇒ 多引擎 A/B 改用该设置。① **P4.4d MoE down ILP 否证**：n=6 逐对
+−0.50/−0.60/−0.60/−1.80/−1.10/−0.20 ⇒ **mean −0.80±0.54 tok/s（6 对全负，ids 逐位）**，开关保持默认关。
+② **P4.4e startup-headroom 应用**：ask 19000 + `--startup-planning-headroom-mib 256` ⇒ pool **18223**
+（gpu experts 29966 vs 28428），n=6 逐对 +0.70/+0.30/+1.00/+0.00/+0.80/+0.80 ⇒ **mean +0.60±0.37**
+（5 正 1 平，ids 逐位）；新 recipe 锚点 96 `631CC9FD…`、512 `4BAF6CB2…`、decode **97.1**（本 boot 最高）。
+canonical recipe 已更新（§1）。③ **斜坡归因第一轮**：eager `[moe-block]` 探针（24 token）显示 decode
+token 1–24 字节恒定、GB/s early/late 无系统差异 ⇒ **没有"早期 host 读更多"信号**；wg 臂 12.9→9.8 ms 斜坡
+更像 pivot 后 GPU 时钟/功耗回升（待 200 ms 时钟采样确认）。**下一步**：① 时钟采样确认斜坡（1 引擎）→
+确认后降级为环境瞬态；② 下一个优化项候选（按收益/风险）：q5 小 GEMV 占用率（36 次/token、约 0.5 ms、
+316 GB/s；bit-exact 方案 = 减小 kRowsPerBlock 增 CTA 数，split-K 会改归约顺序不能做）/ `gate_up` 2-row ILP /
+a2；③ P4.2i 硬化（preheat 无界 mapped/sync 路径）。
 路线已按用户 m11486 更正：Strata 参考从 hy4（**混元4，引错**）改为**主引擎 verify-window graph**；
 新 v6 artifact 已重转并逐位验证通过（见 §1）。
 **P4.2e 启动内存守卫已完成并 GPU 实测通过**（2026-12-08 重启恢复后）：默认臂守卫行
@@ -105,17 +118,20 @@ audit 0、无残留进程、无卡死。提交 `6685e21ba`。**P4.2b 已实现�
   - GGUF 源：`R:\model\qwen4exp\IQ3_XXS\Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-0000{1,2}-of-00002.gguf`
 - 单次运行模板：
   `build-win\apps\ninfer.exe <artifact> --prompt "The capital of France is" --max-new 512 --greedy --kv-dtype fp8 --max-context 2048 --print-token-ids`
-- static 臂环境（**当前 canonical recipe，2026-12-09 P4.4c 应用**；96/512 A/B 与 P4.4 基线的口径）：
+- static 臂环境（**当前 canonical recipe，2026-12-09 11:4x = P4.4c + P4.4e 应用**；96/512 A/B 与 P4.4
+  基线的口径）：
   `NINFER_EXPERT_PROFILE=.temp\p37\profile_long.bin`、`NINFER_TIER_ALIAS=1`、`NINFER_HOST_STATIC_SEATS=1`、
   `NINFER_STATIC_PLACEMENT=1`、`NINFER_UPLOAD_TURNS=8`、`NINFER_UPLOAD_STAGE=1`、
-  `NINFER_EXPERT_LAYER_WINDOW=1`、`NINFER_MOE_ROW_BLOCK=64`、`NINFER_BUDGET_EXPERT_MB=17500`、
-  `NINFER_WINDOW_GRAPH=1`、`NINFER_STAGE_TIMING=1`。**不要**再覆盖 `NINFER_HOST_ARENA_GIB/HOST_PIN_GIB`
-  （旧 32/29 配方在 P4.4b 实测慢 ~1.5–2 tok/s、且 14 次里 3 次早期 terminate）。
-  17500 的 A/B：跨 3 个 boot 共 10 对**全部为正**（累计均值约 +1.4–1.5 tok/s；最新一轮 5 对
-  +1.90/+1.50/+1.60/+1.10/+0.40）⇒ 已按用户决定直接应用为 static 臂 recipe（planner 上限 17455；
-  gpu experts 28428 vs 26156、host tier payload 27047 vs 28282 MiB、prefill 69.8→74.3 tok/s）。
+  `NINFER_EXPERT_LAYER_WINDOW=1`、`NINFER_MOE_ROW_BLOCK=64`、`NINFER_BUDGET_EXPERT_MB=19000`、
+  `NINFER_WINDOW_GRAPH=1`、`NINFER_STAGE_TIMING=1`，**CLI 加 `--startup-planning-headroom-mib 256`**
+  （planner 落 pool **18223**；vram 计划 = kv 443 + pool 18223 + safety 256 = free 18922）。多引擎 A/B
+  再用 `NINFER_HOST_FILL_THREADS=2` + `NINFER_HOST_FILL_DEPTH=8`（preheat 不变 4.1–4.4 s，本 boot 29 引擎无 stall）。
+  **不要**再覆盖 `NINFER_HOST_ARENA_GIB/HOST_PIN_GIB`（旧 32/29 配方实测慢 ~1.5–2 tok/s、且偶发早期 terminate）。
+  A/B 记账：pool 17500 相对 16000 跨 3 boot 10/10 对为正（≈+1.4–1.5 tok/s，已应用）；startup-headroom
+  256（pool 18223 vs 17455）逐对 n=6 **+0.60±0.37**（5 正 1 平，已应用）；新配方锚点 96 ids
+  `631CC9FD…DAEDE`、512 ids `4BAF6CB2…CCA0`、decode 512 **97.1**、cleanup/fatal 0。
   关 host 腿加 `NINFER_HOST_LEG=0`（static+wg 下不支持，会 0xC0000409）；层内 MoE 图加 `NINFER_LAYER_GRAPH=1`；
-  新 opt-in：`NINFER_MOE_DOWN_ILP=1`（P4.4d，默认关，待 A/B）、`NINFER_PIN_TRACE=1`（pinned alloc/free 诊断）。
+  opt-in：`NINFER_MOE_DOWN_ILP=1`（P4.4d，**已否证：n=6 −0.80±0.54**，默认关）、`NINFER_PIN_TRACE=1`。
 - 临时文件全部放 `.temp\<task>\`（已 gitignore，不提交；任务结束清理可回收项）。
 
 ## 2 P4 逐项现状（详见登记册）

@@ -789,7 +789,30 @@ page-in 无超时、不可取消；进程终止也因此卡死，与早期 0xC00
 操作侧本轮已按用户要求执行：引擎全部自然退出、无杀脚本时引擎在跑；stall 后只在确认引擎无运行实例后才停掉
 挂住的驱动脚本；同一 boot 引擎启动次数 19 后出现 stall（boot1 ~25、boot2 ~6，累计读量型）。
 
+## 二十、2026-12-09 11:3x–11:4x：MoE down ILP 否证 + startup-headroom 杠杆应用（low-fill 运行协议）
 
+**A. 运行协议：低并发 fill（本 boot 29 次引擎、0 stall）**：`NINFER_HOST_FILL_THREADS=2` +
+`NINFER_HOST_FILL_DEPTH=8` 时 preheat **4.06–4.36 s**，与默认 8×32 的 4.2–4.5 s 相同（fill 是盘带宽
+瓶颈、不是并发）。本 boot 11:28–11:44 共 **29 次引擎启动**（ILP 14 + headroom 14 + 锚点 2 + tilt 探针 1）
+**无 stall、无 `[preheat] fatal`、无 `CUDA cleanup failed`**。多引擎 A/B 默认改用这组 fill 参数（只影响启动）。
 
+**B. MoE down ILP（P4.4d）否证**：`NINFER_MOE_DOWN_ILP=1` vs base，低频 fill，n=6 逐对（14 次引擎）：
+Δ = **−0.50 / −0.60 / −0.60 / −1.80 / −1.10 / −0.20** ⇒ **mean −0.80 ± 0.54 tok/s（6 对全负）**，
+ids 每对逐位（`4BAF6CB2…CCA0`）。两个 slot 并行 dot 在这颗 SM 上反而更慢（双 x 读 + 寄存器压力 >
+shuffle 链重叠收益）⇒ 开关保持默认关，登记 P4.4d 否证，代码保留作参考。
 
+**C. startup-headroom 杠杆（已应用）**：base = ask 17500（pool 17455、默认 headroom 1024）vs head =
+ask 19000 + `--startup-planning-headroom-mib 256`（planner 落 **pool 18223**；gpu experts 29966 vs 28428、
+host tier payload 26209 vs 27047 MiB、preheat 4.07 vs 4.15 s），低频 fill，n=6 逐对：
+Δ = **+0.70/+0.30/+1.00/+0.00/+0.80/+0.80 ⇒ mean +0.60 ± 0.37 tok/s（5/6 正、1 平）**，ids 每对逐位。
+图捕获实测 16.7 MiB（超计划 allowance 4.7 MiB，但 safety 256 MiB 足够）。**应用**：static 臂 recipe 改
+`NINFER_BUDGET_EXPERT_MB=19000` + `--startup-planning-headroom-mib 256`（handover §1）；新配方锚点：
+96 ids `631CC9FD…DAEDE`（decode 92.7）、512 ids `4BAF6CB2…CCA0`（decode **97.1**）、cleanup/fatal 0。
 
+**D. 斜坡归因第一轮（`[moe-block]` eager 探针）**：eager 24-token + `NINFER_MOE_BLOCK_DEBUG=1`
+（window graph 内不能带 sync 探针）。解码 token 1 起 up/down 字节恒定（11.12 / 6.32 MB/层），token≥2 的
+up GB/s 355–395、down 200–267；**early（token 1–5）与 late（21–24）没有系统性差异**（token 0 是 prefill
+末块：55 columns、up 152.7 MB，非 decode）。⇒ eager 臂上**没有"早期 host 读更多"的信号**；wg 臂残留的
+12.9→9.8 ms 窗口斜坡更可能是 **pivot（2.4 s CPU 段）后 GPU 时钟/功耗回升**——prefill+decode 之外所有
+kernel 持平、eager 探针无 GB/s 差。下一步用 200 ms 粒度时钟采样与 stage 窗口对齐确认（1 次引擎）；确认后
+把斜坡降级为"环境瞬态"，不再作为 kernel 优化目标。
