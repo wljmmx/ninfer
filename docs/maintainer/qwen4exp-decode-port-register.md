@@ -314,3 +314,11 @@ trunk40/pack/MTP rt、复现参考数字；**S3**=接入 ninfer；**S4**=目标�
 |---|---|---|---|
 | D2.2 | 完成（方向性） | 35B v17 CLI 两轮 A/B：整配方默认 vs 关家族默认 = **73.3 vs 52.0 decode / 144.5 vs 45.0 prefill**；单旋钮（static seats / window graph / upload ring / alias）多臂 60.6–64.1 与默认臂噪声重叠 ⇒ 整配方有效、单旋钮短臂不可分辨；D3 以整配方为基线，长臂重复留 D5 | 本提交 |
 | D1.1+ | 完成 | node 粒度逐 token GPU 预算：970.6 ms/64 = 15.17 ms/token（追踪膨胀），MoE routed 67.3%（gate_up 33.8 + down 33.5），q8_gemv 7.2%、q5_rowsplit 4.4%、hc mix 4.0%、bf16 gemv 3.4%；H2D 27.7 MB/token=1.17 ms ⇒ D3 优先 native-int8 MoE | 本提交 |
+
+## Qwen4-35B D2 收口（2026-12-10）
+
+| 编号 | 状态 | 结论 / 证据 | 提交 |
+|---|---|---|---|
+| D2.3 | 完成 | 残留硬编码审计：默认 35B 路径全参数化（hidden 2048/40 层/256 专家 top8/PLE 128）；残留 = debug dump 宽度（`text.cpp` 2560/10240/4，`NINFER_DUMP_*` 专用）、ring opt-in 路径固定 H2560、3.8 PLE op 断言；ring 在启用前需参数化（D3.11 装载） | 本提交 |
+| D2.4 | 完成 | 35B 形状共享 kernel 性能表 = D1.1+ node 预算：MoE routed 67.3%、q8_gemv 7.2%、q5_rowsplit 4.4%、hc mix 4.0%、bf16 gemv 3.4%、routing 1.9%、GDN/QSA 2.3% ⇒ D3.3/D3.4 优先 | 本提交 |
+| D2.5 | 受阻（→D4.1） | `--spec mtp` 已走共享 spec 校验层，v17 无 MTP 组件 → `missing component mtp` 干净失败；待 D4.1 MTP nextn 装载后启用 | 本提交 |

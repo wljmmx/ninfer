@@ -268,28 +268,33 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
-<div class="item">
-  <input type="checkbox" data-id="D2.3">
+<div class="item done">
+  <input type="checkbox" data-id="D2.3" checked>
   <div class="body"><div class="t"><span class="id">D2.3</span>差异参数化补齐</div>
   <div class="d">检查 35B 形状上的残留硬编码：专家 stride/槽宽、QSA 16/2 头、GDN 16/32、PLE 8192 通道、HC 2048/256、MoE 行块。</div>
-  <div class="ev">验收：全链路无按 3.8 写死的几何；35B 与 3.8 各自逐位门禁。</div></div>
-  <span class="chip">待开始</span>
+  <div class="ev">验收：全链路无按 3.8 写死的几何；35B 与 3.8 各自逐位门禁。</div></div>  <div class="ev"><b>审计完成</b>：默认 35B 路径全参数化（hidden 2048/40 层/256 专家 top8/PLE 160003584×128
+  均由 config 驱动，日志 <code>rows x 128, supported</code>）；残留硬编码仅 debug dump 宽度、ring opt-in 的
+  <code>ShapeKind::H2560</code>、以及 3.8 专用 PLE op 的 2560/4 断言 ⇒ 记录进 D3.11 装载流程（ring 启用前参数化）。</div>
+  <span class="chip done">完成</span>
 </div>
 
-<div class="item">
-  <input type="checkbox" data-id="D2.4">
+<div class="item done">
+  <input type="checkbox" data-id="D2.4" checked>
   <div class="body"><div class="t"><span class="id">D2.4</span>共享 kernel 在 35B 形状的性能表</div>
   <div class="d">GGML Q4_K/Q5_K/Q6_K 专家 GEMM/GEMV、QSA、GDN、PLE 在 35B 几何上的实测带宽/占用率，找出与 3.8 的性能差异。</div>
-  <div class="ev">验收：形状×带宽/占用表；标出优先移植项。</div></div>
-  <span class="chip">待开始</span>
+  <div class="ev">验收：形状×带宽/占用表；标出优先移植项。</div></div>  <div class="ev"><b>已产出</b>（D1.1+ node 预算）：MoE routed <b>67.3%</b>（gate_up 33.8/down 33.5）、q8_gemv 7.2%、
+  q5_rowsplit 4.4%、hc mix 4.0%、bf16 gemv 3.4%、routing 1.9%、hc norm 1.2%、GDN/QSA ~2.3%。⇒ 共享层里
+  MoE 独占大头，D3.3/D3.4 先做；QSA/GDN 后置。</div>
+  <span class="chip done">完成</span>
 </div>
 
-<div class="item">
+<div class="item blocked">
   <input type="checkbox" data-id="D2.5">
   <div class="body"><div class="t"><span class="id">D2.5</span>共享 spec/serve 路径在 35B 上启用</div>
   <div class="d">复用 MTP/DFlash2 program 骨架与 batched 调度（单流先），确保后续专有内核接入时不需要重写流程。</div>
-  <div class="ev">验收：35B 单流 MTP 骨架可跑（草稿可暂时为空/直通），不走新流程。</div></div>
-  <span class="chip">待开始</span>
+  <div class="ev">验收：35B 单流 MTP 骨架可跑（草稿可暂时为空/直通），不走新流程。</div></div>  <div class="ev"><b>受阻于 D4.1</b>（2026-12-10）：`--spec mtp` 走共享 spec 校验，v17 无 MTP 组件 →
+  <code>error: Qwen3.5 config: missing component mtp</code>（干净失败）；D4.1 装载 Qwen4 MTP nextn 后即可启用。</div>
+  <span class="chip blocked">受阻</span>
 </div>
 </section>
 

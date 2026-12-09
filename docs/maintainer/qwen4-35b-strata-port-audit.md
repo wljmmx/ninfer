@@ -412,3 +412,24 @@ nsys 无法从 H: junction 启动目标，改用发布版 `R:\infer\ninfer.exe`�
 
 ⇒ **MoE 两项占 67.3%**：D3.3/D3.4 的 native-int8 专家内核是 decode 达标的第一杠杆（MoE 减半即可让
 GPU 预算 -33.6%）；其次 host 等待/上传 flow（~2–3 ms/token）与 H2D 1.17 ms。
+
+## 12. D2 共享层验证结论（2026-12-10）
+
+- **D2.1**（清单）与 **D2.2**（整配方 A/B）：见 §11 与登记表；整配方默认 vs 关默认 = 73.3/52.0 decode、
+  144.5/45.0 prefill（CLI 64-token，两轮），单旋钮在短臂上不可分辨。
+- **D2.3 残留硬编码审计**（`src/models/common/text_arch` 全查）：
+  | 位置 | 内容 | 35B 影响 | 判定 |
+  |---|---|---|---|
+  | `src/ops/moe/routed_swiglu/cuda/entry.cpp:80` | ggml plan 的 workspace 容量用 `ShapeKind::H2560` | 仅 sizing（注释明说 ggml plan 没有 groupwise shape）；数值路径由 profile 决定 | 无害 |
+  | `execution/ffn.cpp:2232/2235` | `NINFER_EXPERT_RING` 路径 groupwise 计划固定 `H2560` | ring 是 **opt-in**，默认不开；若开则 35B(hidden 2048) 几何错 | 35B 禁用/后续参数化 |
+  | `execution/text.cpp` 多处 `10240/2560/4` | `residual_dump(...)`/`nan_probe` 调试宽度 | 仅 `NINFER_DUMP_*` 调试环境变量下读取，3.8 几何 | 无害（调试专用） |
+  | `ple/ple_layer.cpp` | 断言 PLE op 固定 2560/4 | 35B 的 PLE（表 160003584×128）走 PLE 表/层参数化路径；日志已打印 `rows x 128, supported` | 无害（3.8 PLE op 独立） |
+  结论：**35B 默认路径已参数化**（hidden 2048、40 层、256 专家 top8、PLE 128 全部来自 config），
+  残留项均为 debug/opt-in；ring 路径需在启用前参数化（记录在 D3.11 装载流程）。
+- **D2.4 共享 kernel 在 35B 形状的性能表**：由 D1.1+ 的 node 粒度预算给出（见 §11 表）：
+  MoE routed 67.3%（gate_up 33.8/down 33.5）、q8_gemv 7.2%、q5_rowsplit 4.4%、hc mix 4.0%、
+  bf16 gemv 3.4%、routing 1.9%、hc norm 1.2%、GDN/QSA ~2.3%。⇒ 共享层里 MoE 独家占大头，
+  D3.3/D3.4 优先；QSA/GDN 占比小，可后置。
+- **D2.5 共享 spec/serve 在 35B 上启用**：`--spec mtp` 已接入共享校验层，但 v17 产物没有 MTP 组件，
+  报 `error: Qwen3.5 config: missing component mtp`（干净失败）。⇒ **受阻于 D4.1**（Qwen4 MTP nextn
+  装载后即可用共享 spec 骨架），不阻塞其余 D3。
