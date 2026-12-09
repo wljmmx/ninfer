@@ -303,6 +303,39 @@ sm_89 / geometry q4_lite / 目标 `strata-q4-lite`），**编译进行中**；Wi
 - 新增头：`engine/include/strata/core/{dflash2_attention_mode.hpp,tap_plan.hpp}`、
   `engine/include/strata/kernels/dflash2_mask.hpp`、`engine/include/strata/spec/{ubtree,pack_bpe_codec}.hpp`。
 
+## 10. 外部同卡参考、共享/专有拆分、Loop（2026-12-09 23:xx）
+
+**全网 RTX 4090 上 Qwen4-35B-A3B 的公开水平**（供目标定位，外部数据、口径不一）：
+- llama.cpp（Q4_K_M/UD 级，ngl 99）：**decode ≈151.3 tok/s（tg256）、prefill ≈4,695 tok/s（pp2048）**
+  （HF `chenwainuo/Qwen4-35B-A3B-qwen4_fast` 的对照表）；
+- 社区中文实测：Q4 量化 4090 **100+ tok/s** 常见（locdd 帖子）；4070 laptop 8+24 峰值 100 tok/s；
+- Strata v0.2.29 release notes：4090 上 GSQ-RCO IQ3_S 的 MTP/DFlash2 新速度 **344→403 tok/s（1.20×）**
+  （更小量化 + 新草稿；Q4_K_XL 会更低）；Strata issue #8348（4090 24GB / Balanced pack）：冷 prompt 读
+  **850–1,050 tok/s**。
+⇒ 用户目标 **无 MTP ≥180 tok/s、prefill ≥5,000** 与 llama.cpp 4090 数字（151/4.7k）同量级偏上；
+带新 MTP/DFlash2 后应显著高于 180（Strata 小量化已到 344→403，Q4 口径目标可先以 250–330 为上限假设）。
+
+**共享 / 专有拆分（任务 2）**：
+- **可直接复用（common/text_arch 已有或只需参数化）**：模型装载/配置/registry、expert stream 与静态落座/
+  mapped host tier、window graph/capture、PLE 行读/预取、采样/spec 框架、MTP/DFlash2 program 骨架、
+  调度/批处理、GGML Q4/Q5/Q6/FP8 量化算子、QSA attention 与 GDN 算子（3.8 与 35B 同属 qwen4exp 架构，
+  只是几何不同——P10.2 已把 PLE 行宽/HC 几何/2048 形状运行期化，这正是可复用面）。
+- **必须专有移植（不能复用）**：q4lite 的 **native-int8 专家 pack/内核**（我们 v17 产物是 GGML 块，
+  需要加载期/离线把专家转 native S8 形态，或把上游 i8 内核适配 GGML 解码）；q4lite 的 Mode-A 驻留/
+  batch/serve/tier 流程；Qwen4 MTP 的 **nextn/blk.40 布局**（与 Flash-Next 的 fc_* 不同）；
+  Qwen4 DFlash2（RadixArk pack、`--draft-tap block-input`、新 attention mode/mask、tree verify）；
+  Qwen4 家族专用聊天模板（已放 `src/models/qwen4_35b/frontend/`）；**Loop adapter**（见下）。
+
+**Loop（上游新能力，任务 3）**：v0.2.29 有 **looped-core adapter**（`STRATA_WITH_LOOP`、`q4_loop.*`、
+`--loop/--loop-file/--loop-passes/--loop-coda`，文档 `docs/LOOPED_ADAPTER.md`），面向 Qwen4-35B-A3B-Loop
+（核心 12–28 层重复 2–3 遍 + coda LoRA）。移植清单新增 **Q4-LOOP** 一组：loop 文件格式/加载、pass 循环
+（CUDA graph 需关闭）、coda LoRA 选择（Compact 用 compact、Balanced/Ultra 用 universal）、状态槽与
+KV 行为；验收：Loop artifact 输出与参考一致，非 Loop 模型不受影响。
+
+**4K prefill 本轮测量注意**：默认配方继承 canonical；健康 R: 状态此前 2.00–2.01k tok/s，本轮连续
+default/canonical-env 实测均 191–249（`[ffn] route` 310–320 ms/layer vs 早期 17–25），属 R:/host-fill I/O
+状态（连续大量读写后降级），重启后需复测；该项不作为默认配方回归。
+
 ## 附：上游快照与证据
 
 - 本地 clone：`H:\TeleAgentWorks\.temp\strata-official` @ `8db8753d5`（2026-11-28）。

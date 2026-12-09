@@ -281,3 +281,9 @@ trunk40/pack/MTP rt、复现参考数字；**S3**=接入 ninfer；**S4**=目标�
 | Q4-DIR | 完成 | **目录边界**：Qwen4-35B 专有代码只放 `src/models/qwen4_35b/{q4lite,frontend,load,config}`，独立 `apps/ninfer-q4lite` 目标；chat template 为该族专用（从本机 GGUF 提取，sha256 `87063dc1…`），不放入 common、不影响 qwen3_8_flash/qwen4exp 线。计划见 `qwen4-35b-q4lite-port-plan.md` | 本提交 |
 | Q4-S1 | 进行中 | v0.2.29 源码逐文件并行拉取到 `.temp/strata-0229/`（4,003 文件，raw/24 并发；大包通道限速不可用）；随后本机 CUDA13.5/sm89 构建 q4lite 参考。首批 diff：mtp.cpp 为新文件（160 KB，含 fc_embedding/fc_hidden/Q4_OPT qwen4 router/tree drafts）、dflash2.cpp +368/−113、verify.cpp +1,745/−160 | 本提交 |
 | Q4-01..95 | 待开始 | 见审计文档 `docs/maintainer/qwen4-35b-strata-port-audit.md` §4 | — |
+
+## 家族默认配方（2026-12-09 23:xx）
+
+| 编号 | 状态 | 结论 / 证据 | 提交 |
+|---|---|---|---|
+| P4.5 | 完成（代码默认） | canonical decode 配方内置为 **Qwen4Exp 与 Qwen4_35B 家族默认**（`model_instance.cpp::apply_family_decode_defaults`）：static placement / alias / 19000 MiB budget / 256 MiB headroom / window graph / upload turns 8 + stage 1 / expert layer window 1 / moe row block 64 / host fill 2x8；artifact 目录有 `expert-profile.bin` 时自动开 static seats（无边文件则动态放置）；`NINFER_FAMILY_DEFAULTS=0` 关闭。实测 3.8 默认 **decode 100.1 tok/s**（canonical env 98.9）、35B v17 默认 **60.3**（改前 31.8）；gate3+PPL 全绿。4K prefill 默认继承配方，健康 R: 状态下同配方此前 2.00–2.01k，本轮受 R:/host-fill I/O 状态影响（canonical-env 对照同样慢），待重启复测 | 本提交 |

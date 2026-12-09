@@ -412,6 +412,24 @@ low-fill）上跑 3 次 `--max-new 512`（实际 212 token 遇 stop-token）：
   要动它只有换硬件（≥64 GB 可 pin 主机内存 / 更高带宽）或改数值（FP8 host tier，逐位门禁不允许）。
 - 门禁：`gate3 -Model all` GATE OK（23.6/220.2/49.6，ids exact）；4K 首 token 760 两臂一致。
 
+## 家族默认配方（2026-12-09 23:xx，代码内置）
+
+canonical decode 配方不再需要环境变量块：`model_instance.cpp` 在 artifact 配置解析后调用
+`apply_family_decode_defaults()`，对 **Qwen4Exp（Qwen3.8-Flash-Next）** 与 **Qwen4_35B** 两个家族
+（其余家族不动）在内置：static placement / mapped host tier（alias）/ 19000 MiB expert budget /
+256 MiB startup headroom / window graph / upload turns 8 / upload stage 1 / expert layer window 1 /
+moE row block 64 / host fill 2x8；若 artifact 目录存在 `expert-profile.bin`（或 `<stem>.profile.bin` /
+`profile.bin` / `profile_long.bin`）则自动启用 static seats（找不到则保持动态放置，绝不启用无 profile 的
+静态座位——那会掉到 9.6 tok/s）。**`NINFER_FAMILY_DEFAULTS=0`** 关闭全部默认，便于 A/B。
+
+实测（本机，2026-12-09 23:xx）：
+- 3.8-Flash-Next（v6 artifact）：**默认 decode 100.1 tok/s**（canonical env 98.9，同一状态）；
+  PPL 门禁 58.1452 / dump `e54f9cb1…` 不变；gate3 三模型 ids 全绿。
+- 4K prefill：默认配置继承了 canonical 配方；健康 R: 状态下同配方此前实测 **2.00–2.01k tok/s**，
+  本轮连续实测 191–193（canonical-env 对照 249）⇒ 当前为 **R:/host-fill I/O 状态问题**，不是默认配方回归，
+  重启后复测。
+- Qwen4-35B-A3B v17：默认（无 env）**decode 60.3 tok/s**（改前默认 31.8），prefill 140.7（改前 23.0）。
+
 ## 战役收口（2026-12-09 21:4x，P11）
 
 三模型全回归 + 收口文档已完成，详见 `docs/maintainer/qwen4exp-decode-campaign.md`：

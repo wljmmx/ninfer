@@ -64,6 +64,19 @@
 （b）expert/MoE 内核（上游 native int8 i8 路径 vs 我们的 GGML 解码），（c）QSA/GDN 内核，
 （d）无 MTP 草稿。移植按 D1–D5（§3.2）推进。
 
+## 3.0b 执行序（2026-12-09 23:xx，用户三任务）
+
+- **D0 家族默认（完成）**：3.8-Flash-Next 与 Qwen4-35B 的 canonical 解码配方已内置为代码默认
+  （详见 `qwen4exp-decode-handover.md` 家族默认配方节）：3.8 默认 decode 100.1 tok/s；35B v17 默认
+  60.3（改前 31.8）；`NINFER_FAMILY_DEFAULTS=0` 可关。
+- **D2 共享层复用**：3.8 与 35B 同属 qwen4exp 架构，expert stream/静态落座/mapped tier/window graph/PLE/
+  spec 骨架/GGML 量化算子/QSA/GDN 均可复用（P10.2 已运行期化 PLE 行宽、HC 几何与 2048 形状）。
+- **D3 专有移植（不能复用）**：q4lite native-int8 专家内核与 Mode-A 驻留/流式；Qwen4 MTP nextn 布局；
+  Qwen4 DFlash2（pack/block-input tap/attention mode/tree verify）；家族聊天模板（已就位）。
+- **D4 Loop**：移植上游 looped-core adapter（Q4-LOOP：`q4_loop`、`--loop*`、coda LoRA、pass 循环与图关闭）。
+- **D5 调优**：sm89/CUDA13.5 + 目标：**无 MTP decode ≥180 tok/s、prefill ≥5,000**；带新 MTP/DFlash2 更高
+  （外部参考：llama.cpp 4090 151/4,695；Strata 0.2.29 小量化 MTP/DFlash2 344→403）。
+
 ## 3.1 S1 进度（2026-12-09 22:xx）
 
 - **上游源码已就绪**：v0.2.29 全树逐文件并行拉取完成，`.temp/strata-0229/`（**4,002/4,003 文件，81.5 MB**；

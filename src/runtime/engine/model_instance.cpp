@@ -23,6 +23,7 @@
 #include "models/common/text_arch/measurement.h"
 #include "models/common/text_arch/program/planning/startup.h"
 #include "models/common/qsa.h"
+#include "models/registry.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -2454,6 +2455,84 @@ void resolve_kv_storage(EngineOptions& options, const models::text_arch::TextCon
     return plan_bytes <= free_bytes && free_bytes - plan_bytes >= headroom_bytes;
 }
 
+// port (sm_89): the released Qwen4 decode recipe as the family default. A bare
+// `ninfer <artifact>` run used to need a whole NINFER_* block to reach the documented
+// numbers; these are the flags the decode campaign measured (static placement, the
+// mapped host tier, static seats, the one-window graph, the 8-turn upload ring, the
+// 64-row MoE block, the low-fill workers). NINFER_FAMILY_DEFAULTS=0 restores the old
+// "everything off" behaviour so an A/B can still be run from one binary.
+void set_env_default(const char* name, const char* value) {
+    if (std::getenv(name) != nullptr) { return; }
+#if defined(_WIN32)
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 0);
+#endif
+}
+
+std::string discover_expert_profile(const std::filesystem::path& artifact) {
+    std::error_code ec;
+    const auto dir = artifact.parent_path();
+    const std::filesystem::path candidates[] = {
+        dir / "expert-profile.bin",
+        dir / (artifact.stem().string() + ".profile.bin"),
+        dir / "profile.bin",
+        dir / "profile_long.bin",
+    };
+    for (const auto& candidate : candidates) {
+        if (std::filesystem::is_regular_file(candidate, ec) && !ec) { return candidate.string(); }
+        ec.clear();
+    }
+    return {};
+}
+
+void apply_family_decode_defaults(EngineOptions& options,
+                                  const models::text_arch::TextConfig& text,
+                                  const std::filesystem::path& artifact) {
+    if (const char* off = std::getenv("NINFER_FAMILY_DEFAULTS"); off != nullptr && off[0] == '0') {
+        return;
+    }
+    const auto family = text.architecture;
+    if (family != models::Architecture::Qwen4Exp && family != models::Architecture::Qwen4_35B) { return; }
+
+    set_env_default("NINFER_STATIC_PLACEMENT", "1");
+    set_env_default("NINFER_TIER_ALIAS", "1");
+    set_env_default("NINFER_UPLOAD_TURNS", "8");
+    set_env_default("NINFER_UPLOAD_STAGE", "1");
+    set_env_default("NINFER_EXPERT_LAYER_WINDOW", "1");
+    set_env_default("NINFER_MOE_ROW_BLOCK", "64");
+    set_env_default("NINFER_WINDOW_GRAPH", "1");
+    set_env_default("NINFER_HOST_FILL_THREADS", "2");
+    set_env_default("NINFER_HOST_FILL_DEPTH", "8");
+    if (expert_budget_unnamed(options)) { set_env_default("NINFER_BUDGET_EXPERT_MB", "19000"); }
+    if (options.startup_planning_headroom_bytes == kDefaultStartupPlanningHeadroomBytes) {
+        options.startup_planning_headroom_bytes = 256ULL << 20;
+    }
+
+    // Static seats need the ranking of the artifact's experts. The campaign shipped one next
+    // to the model; a run that names NINFER_EXPERT_PROFILE keeps its own file, and a model
+    // directory without one keeps the dynamic placement (never the profile-less static seat
+    // plan, which measured 9.6 tok/s).
+    std::string profile;
+    if (const char* named = std::getenv("NINFER_EXPERT_PROFILE"); named != nullptr) {
+        profile = named;
+        set_env_default("NINFER_HOST_STATIC_SEATS", "1");
+    } else {
+        profile = discover_expert_profile(artifact);
+        if (!profile.empty()) {
+            set_env_default("NINFER_EXPERT_PROFILE", profile.c_str());
+            set_env_default("NINFER_HOST_STATIC_SEATS", "1");
+        }
+    }
+    std::fprintf(stderr,
+                 "[defaults] family=%s: static placement + mapped host tier + window graph + "
+                 "19000 MiB expert budget + 256 MiB startup headroom; profile %s "
+                 "(NINFER_FAMILY_DEFAULTS=0 disables)\n",
+                 std::string(models::architecture_name(family)).c_str(),
+                 profile.empty() ? "not found - dynamic placement" : profile.c_str());
+    std::fflush(stderr);
+}
+
 ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& device) {
     // 0 = "derive from the context". The serve layer resolves it too (it builds the per-request
     // deadline from its own copy); this covers every other caller, and keeping the rule in one
@@ -2472,6 +2551,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     StartupPhaseScope binding(options.startup_observer, StartupPhase::TargetPlan);
     auto plan = models::text_arch::plan_load(reader, models::load_options(options));
     resolve_kv_storage(options, plan.config().text);
+    apply_family_decode_defaults(options, plan.config().text, options.artifact_path);
     // port (sm_89): a resident MoE plan that cannot fit the card is a decision, not a crash. This
     // artifact is 115 GiB with 72.4 GiB of Device-resident weights against a 24 GiB card, and the
     // old default (no pool, experts resident) died in cudaMalloc while "loading weights". Re-plan
