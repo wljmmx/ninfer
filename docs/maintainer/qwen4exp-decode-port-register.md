@@ -245,3 +245,11 @@ _登记起点：2026-12-06；P0 八项（6 完成/1 受阻 P0.7/1 推后 P0.8）
 | P7.2 | 完成（部分收益） | 空档优化：lazy cubin 移出首请求 + 上传重叠（wall −1.67 s）、车道 4→8（front 18.1→14.3 ms）、环每层只喂一次；剩余 `ensure` 空档被 V13-03/04 定位为串行填充 | 战役报告 §1 |
 | P7.3 | 完成 | CLI 口径加载：cubin 1.28 s 与权重上传重叠、`pin_bytes=host_ask` 后 upload 变纯 H2D（staged 25%→0%） | 战役报告 §1/§5 |
 | P7.4 | 未达成（已证否） | 验收 4K A 窗口 ≤1.35 s（≥3,000 tok/s）不可达；当前 canonical 实测 2.0 s（2.00k tok/s）= 地板 | 本次 4K 复测（`H:\dshworkfiles\p7_canonical.err`） |
+
+## P5 发射合并（2026-12-09 收口）
+
+| 编号 | 状态 | 结论 / 证据 | 提交 |
+|---|---|---|---|
+| P5.1 | 完成 | q/k/v/o（含 GDN q/k/v/z）四路输入投影合并为一次发射（`linear_group` + `ggml_linear_group_kernel`，逐行 `row_of` 算术与单发射逐位相同；decode 默认开、prefill 不进入）。nsys 40 步 **1,084.0 → 940.0 次/token（−144 = 48 层×3）**，映射基线 env **1,115 → 971**；`ggml_linear_kernel` 204→12、新增 group 48 次/token；配对 A/B n=5 全正（中位 32.1→36.0），96-id 逐位；GATE OK（22.4/218.4/49.3，PPL 58.1452、dump `e54f9cb1…`） | `fb118574b` |
+| P5.2 | 完成 | `expand_placements` 3→1/层（`moe_expand_expert_placements_batch`，`NINFER_EXPAND_GROUP=0` 回退）：同 binary nsys 96 步 **925 → 905 次/token**、`expand_placements` **38.9 → 17.6**；配对 A/B n=5 全正（中位 35.2→36.1），96-id 逐位；新增 op oracle 测试；GATE OK。原名目 `swiglu_pair_tail` 并入 routed gate_up **评估后不排期**：协作式（grid barrier）内核合并、47/940 = 5% 节点、收益上界 <1%，低于 A/B 噪声 | `45356c0b9` |
+| P5.3 | 完成（目标撤回 + 残留清理） | 「≤200 次/token」撤回：单层不可省依赖链 15–17 次 ×48 + 尾部 ⇒ 结构下限 ≈740–860，且发射数不是节拍项（2,604 runtime call/token、host-blocked 18.5 ms）；**去发射数的正解 CUDA graph 已由 window graph 落地 ⇒ decode = 每 token 一次图发射**。残留 1,536 诊断桶（0 调用）已删除 | 本提交 |

@@ -385,3 +385,14 @@ low-fill）上跑 3 次 `--max-new 512`（实际 212 token 遇 stop-token）：
 - 证据：`.temp/p48/p6_acceptance.txt`、`.temp/p48/anchor_512_headroom.log`。
 - 机器状态注记：同配方早前读到 96.0 tok/s（低状态，见 host-budget §20），今日冷机三次 100.4–101.1；
   内核与 ids 完全相同，属状态差异而非回归。
+
+## P5 发射合并收口（2026-12-09 21:0x）
+
+- **P5.1 完成**（`fb118574b`）：四路输入投影一次发射；映射基线 1,115 → 971 次/token，96-id 逐位、门禁绿。
+- **P5.2 完成**（`45356c0b9`）：`expand_placements` 3→1/层（925 → 905 次/token）；`swiglu_pair_tail`
+  并入 routed gate_up 评估后不排期（协作式内核、47/940=5% 节点、收益 <1%）。
+- **P5.3 完成（撤回+清理）**：≤200 目标撤回；1,536 诊断桶已删；去发射数的正解 CUDA graph 已由
+  window graph 落地 ⇒ **decode 每 token 一次图发射**。
+- 复核门禁：`gate3 -Model all` GATE OK（23.7/221.4/48.7，ids exact）；512 锚点 decode 99.9 tok/s、
+  212-id sha `4baf6cb2…` 逐位、cleanup 0 / fatal 0。
+- 依据：`docs/maintainer/qwen4exp-decode-launch-fusion.md` §0/§7/§9；登记册 P5 段。

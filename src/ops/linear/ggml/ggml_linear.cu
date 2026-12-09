@@ -138,13 +138,14 @@ Launch prepare(const Tensor& x, const Weight& w, Tensor& out) {
         static std::atomic<unsigned long long> bytes{0};
         static std::atomic<unsigned long long> bucket_calls[8];
         static std::atomic<unsigned long long> bucket_bytes[8];
+        // P5.3: the n1536 bucket had zero calls in every census (no artifact linear has that
+        // output width), so it is gone rather than kept as a dead diagnostic row.
         const int slot = launch.n == 512    ? 0
                          : launch.n == 640  ? 1
-                         : launch.n == 1536 ? 2
-                         : launch.n == 2048 ? 3
-                         : launch.n == 2560 ? 4
-                         : launch.n == 6144 ? 5
-                                            : 6;
+                         : launch.n == 2048 ? 2
+                         : launch.n == 2560 ? 3
+                         : launch.n == 6144 ? 4
+                                            : 5;
         const unsigned long long call = ++calls;
         const unsigned long long one  = static_cast<unsigned long long>(launch.n) *
                                        static_cast<unsigned long long>(launch.row_bytes);
@@ -152,8 +153,8 @@ Launch prepare(const Tensor& x, const Weight& w, Tensor& out) {
         ++bucket_calls[slot];
         bucket_bytes[slot] += one;
         if (call % 2000 == 0) {
-            static const char* const names[8] = {"n512",  "n640", "n1536", "n2048",
-                                                 "n2560", "n6144", "other", "-"};
+            static const char* const names[8] = {"n512", "n640", "n2048", "n2560",
+                                                 "n6144", "other", "-", "-"};
             std::fprintf(stderr, "[lin-bytes] calls=%llu bytes=%llu\n", call, total);
             for (int i = 0; i < 8; ++i) {
                 if (bucket_calls[i].load() == 0) { continue; }

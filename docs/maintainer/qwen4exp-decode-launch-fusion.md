@@ -262,9 +262,9 @@ NINFER_EXPERT_PROFILE=.temp\p37\profile3.bin   (+ NINFER_STAGE_TIMING=1 仅 stag
 
 | 项 | 归属 | 说明 |
 |---|---|---|
-| P5.2 `swiglu_pair_tail` 并入 `routed_swiglu_gate_up` | 需改 `src/ops/moe/ggml/ggml_experts.cu`（本轮写域外） | 47 次/token，当前 1,872 launch/40 步；共享专家的 gate/up 两投影 + SiLU 已在 `ggml_swiglu_pair_kernel` 里，差的是把 pair_tail 的写回并进 gate_up 的 epilogue |
+| P5.2 `swiglu_pair_tail` 并入 `routed_swiglu_gate_up` | **评估后不排期（2026-12-09）** | 47 次/token = 窗口图 940 个节点中的 5%；pair_tail 是**协作式**（grid barrier）内核，并入非协作的 routed gate_up 需要重写成两段 cooperative 巨型内核。收益上界按窗口图节点代价 ~1.6 µs/节点估 ≈0.08 ms/token（<1%），低于 P5 A/B 噪声且要把逐位门禁压在融合核上 ⇒ ROI 不足，不做（窗口图已经把发射数从验收口径里移除）|
 | ~~`expand_placements` 3→1/层~~ | **已完成（P5.2 轮，`45356c0b9`）** | 同 binary 925 → 905 次/token（`expand_placements` 38.9 → 17.6）；基线口径按同一比例约 57 → 19；`ensure()` 的 8.57 ms/层空档仍是 P7.2 的同一对象 |
-| P5.3「按 n 选 kernel」 | — | 1,536 桶 0 调用可删；`q5_rowsplit` 的 c128 变体 37 次/token 是 head/输出投影，属 P6 的 split-K 议题 |
+| P5.3「按 n 选 kernel」 | **完成（2026-12-09）** | 1,536 诊断桶实测 0 次调用，已从 `ggml_linear.cu` 的 `[lin-bytes]` 桶表删除（桶位后移，仅影响 `NINFER_LINEAR_BYTES` 诊断输出）；`q5_rowsplit` 的 c128 变体 37 次/token 是 head/输出投影，属 P6 的 split-K 议题 |
 | 去发射数的下一步 | P4.2 CUDA graph | 整步 capture 才能把 940 次降到「一图一次」；`expert_stream.cpp` 的 `every_layer` 约束是它的前置 |
 
 ## 8 提交
@@ -280,3 +280,17 @@ NINFER_EXPERT_PROFILE=.temp\p37\profile3.bin   (+ NINFER_STAGE_TIMING=1 仅 stag
   `qwen4exp-decode-port-register.md` 的 P5 行。
 - `docs(plan): …`（P5.2 轮）：本文件 §0/§3.5/§4/§6/§7/§8、plan md/html 的 P5.2 chip、
   register 的 P5.2/P5.3 行。
+
+## 9 P5 收口（2026-12-09）
+
+- **P5.1 完成**（`fb118574b`）：四路输入投影合并为一次发射，1,115 → 971 次/token（映射基线），
+  `ggml_linear_kernel` 204 → 12、新增 `ggml_linear_group_kernel` 48 次/token；96-id 逐位、门禁 GATE OK。
+- **P5.2 完成**（`45356c0b9`）：`expand_placements` 3→1/层（38.9 → 17.6 次/token，同 binary 925 → 905）。
+  原名目 `swiglu_pair_tail` 并入 routed gate_up **评估后不排期**（协作式内核合并，收益 <1%，见 §7）。
+- **P5.3 完成（目标撤回 + 残留清理）**：「≤200 次/token」不成立（结构下限 ≈740–860，且发射数不是节拍项）；
+  1,536 诊断桶已删除；去发射数的正解是 CUDA graph —— **已由 P4.3''/P4.4'' 的 window graph 落地**：
+  decode 现在是**每次 token 一次图发射**，940 个 kernel 全在图内 replay。
+- 2026-12-09 复核：`gate3 -Model all` GATE OK（qwen4exp 23.7 / moe35b 221.4 / dense27b 48.7，ids exact）；
+  canonical 512 锚点 decode 99.9 tok/s、212-id sha `4baf6cb2…` 逐位、cleanup 0 / fatal 0。
+- **结论**：P5 线的目标（降低发射/主机提交开销）已被 P5.1+P5.2 与 window graph 共同覆盖并收口，
+  不再有排期项。
