@@ -705,4 +705,40 @@ preheat 读 26–28 GB（约 700 GB/小时）后出现该 stall。
 STATUS_PROCESS_IS_TERMINATING 僵尸）；④ 若复发频繁，用另一块物理盘存 artifact 做对照（H: 是 Storage
 Space、E:/G: 待查）。
 
+## 十九、P4.2g 修复的现场验证与 R: 盘的复发形态（2026-12-09 09:0x）
+
+**A. P4.2g 修复在失败路径上验证通过**：重启后（08:58）先建好的二进制跑了 5 个引擎（1 次基线 + 4 次
+A/B），第 6 次启动在 `[preheat] bank 44/144` 之后打出
+`[preheat] fatal: R:\model\...v6.ninfer: lane read did not complete within 60000 ms; cancelled instead of
+blocking the load`——这是修复前从未出现过的行（旧行为是 worker 里 terminate，主线程无 fatal）。说明
+`fill_parallel` 的 worker 异常经 `exception_ptr` 回主线程 rethrow 的逻辑生效。日志随后
+`[tier-backfill] done …`、`warning: startup attempt failed | finalizing target | 8m 55.8s`。
+
+**B. 但仍有两件事没有解决**：
+1. **进程 teardown 依旧会卡在 pending I/O 上**：该进程（PID 41004）在 `finalizing target` 后 5 分钟仍未退出，
+   `taskkill /F` 报 SUCCESS 但对象残留（3.5 GB WS、GPU 5.68 GiB 上下文未释放），与 §十八 B 的
+   STATUS_PROCESS_IS_TERMINATING 同一形态。⇒ 修复让失败可见、避免了 std::terminate，但**"卷不 retire
+   在飞读"时进程仍不可杀**；唯一恢复仍是重启。这次 teardown 只占 3.5 GB RAM（上次 31.7 GB），因为失败发生
+   在 preheat 早期（bank 44）而不是最后。
+2. **R: 盘的退化是"累计读量"型**：本 boot 前 5 个引擎正常（每次 preheat 读 ~26 GB，共 ~130 GB）；第 6 次
+   启动时盘已经处于"读非常慢"的状态——banks 1–44 走了约 8 分钟才到 60 s 超时（不是单次突然 stall），之后
+   另一进程（robocopy，验证 E: 拷贝方案）256 MB 读也超时。期间 Windows System 日志**没有任何 disk/Ntfs/
+   stornvme 错误事件**。盘是 ZHITAI TiPlus9100 2 TB 裸 NVMe（disk 6，非存储池；E: 是 TiPro7000）。
+
+**C. 操作与代码应对（下次重启后按序做）**：
+1. **先跑门禁再跑 A/B**：重启后盘是新鲜的，先做 build + 1 次基线 + gate3/gate_tests/audit（约 4–5 个引擎），
+   再跑多引擎 A/B；这样即使之后盘退化，门禁已经拿到。
+2. **A/B 用低读量启动**：`NINFER_HOST_PRELOAD=0` 恢复 lazy tier（`model_instance.cpp:789`，注释明确是官方
+   回退开关），启动只读权重、不读 26 GB 补集；A/B 脚本 `.temp/p48/ab_preload.py`（base vs lazy，含 sha 门禁）。
+   若 lazy 的 decode 可接受，就以它作为盘不稳定期的运行形态。
+3. **低并发 fill**：`NINFER_HOST_FILL_THREADS`（1–16，默认 8）× `NINFER_HOST_FILL_DEPTH`（1–64，默认 32）
+   是现成旋钮（`host_expert_residency.h:216-226`）；A/B 脚本 `.temp/p48/ab_fill.py`（默认 vs 2×8），量
+   preheat 时间与 fatal 是否消失。
+4. 清僵尸/彻底恢复：重启；**不要**在退化后反复 taskkill 或继续读 R:（只会多造几个不可杀进程）。
+5. E: 拷贝方案（TiPro7000，635 GB 空闲）保留为最后手段；本轮按用户要求**未执行**拷贝。
+
+**D. 记录**：本轮 R: 退化期间写文档/脚本为纯 CPU 工作，未再启动引擎；GPU 上下文 5.68 GiB 由僵尸占用，
+静态臂（28 GiB pin）与任何需读 R: 的运行都不可用，直到重启。
+
+
 
