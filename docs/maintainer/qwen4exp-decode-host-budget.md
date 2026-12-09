@@ -964,3 +964,22 @@ nsys（120 token，稳态 1.9 s 窗口 1007.9 ms 内核）：
 ⇒ 除 q8 的 MMA 层外，q56 decode 已全部跑到 **73–91% 峰值带宽**；整步 17.5 GB / 21.2 ms =
 **825 GB/s（82% 峰值）**。**P6.5 的速度目标达成**：q56 47.1 tok/s ≈ 原生 q4 门禁产物 47.8–49.7 tok/s；
 剩余理论余量 ≤ +5%（把 731 GB/s 的 down 和 q8 MMA 推到 90% 上限），ROI 低，**不再排期**。
+
+## 二十五、2026-12-09 19:4x：斜坡候选 ①"预捕获 band"经核实已天然满足；qwen4exp 剩余账
+
+**A. 候选①否决（先核实再动手）**：`prepare_graphs()`（`program/graphs.cpp`）在启动期就按
+`ordinary_graph_profiles(capacity)` 的**全部** profile × batch（容量 2048、visible_offset=1 ⇒ 3 个 band：
+[0,127] / [128,511] / [512,2047]）逐个 capture 并 `install`，捕获循环里已有 PLE 窗口 staging 处理
+（`stage_capture_ple_window`）。之前把 "3 次 capture 各 4–5 ms" 记在 decode 早段是**归因错误**——它们属于
+启动期 prepare_graphs（那时 decode 期间没有任何新捕获）。⇒ "启动期预捕获所有 band"**无需实现**，该候选退休。
+
+**B. qwen4exp 剩余账（median×calls，steady）**：内核合计 ≈ **8.2 ms/token**，tail 窗口 9.8 ms ⇒ 还有
+**~1.6 ms/token（16%）** 的非内核时间。它不在下列已关项里：发射侧已有 window graph（nsys inter-kernel
+idle 1.2 ms、host_submit 0.1–0.2 ms）、PLE staging 已从 ~4 ms 降到 0.1–0.2 ms（P4.4a）、斜坡（P4.4g）
+与 ILP（P4.4h）均收口。候选只剩：图内依赖链的 kernel 间隔、图外 sampling/收尾、以及 PLE/状态拷贝等
+小段；要定位需要一次 "事件分段 ×100 token" 的逐段测量（1–2 次引擎），收益上界 ≈1.6 ms ⇒ 若吃掉一半
+≈ +4 tok/s（96 → ~100 稳态）。这是目前 qwen4exp 唯一还没归因的 ~1.6 ms。
+
+**C. 结论**：P4.4 系列可交付状态 = canonical recipe（pool 18223 + headroom 256 + low-fill）
+**decode 96.0（普通态）/ ≈101（升频态）**、tail 9.7–9.9 ms（最佳 9.4–9.5）；kernel 已基本带宽/指令饱和。
+下一项若继续，应做 **B 的逐段测量**（唯一有量级的缺口），否则收口整理。
