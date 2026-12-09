@@ -124,8 +124,7 @@ PASS、PPL 58.1452 / dump `e54f9cb1…`、gate_tests 6/6、audit 0。**下一步
 （用户改判走 GEMV/GEMM 提速）**：27B q56 96-token nsys 目标定位 —— `folded_swiglu_high_mma` **46.9%**
 （Q5/Q6 FFN 折叠 gate/up+Swiglu，1584 次×476.8 µs）、`q5_rowsplit_gemv<5120,17408,16,2>` 14.2%、
 `q4_linear_swiglu_gemv_pair` 7.5%、`q5_a16_gemv` 6.7%；q56 复测 28.3 tok/s（旧 29.1 同档）。
-下一步：给 q5/q6 MLP 的 gate|up 补 decode 形态（q4 `gemv.paired_rows` 类比）→ 再 q5_rowsplit_gemv 大
-N/K 形状 → q4/q5 a16 GEMV。本轮未提交代码（两次实验均回滚，工作区干净）。
+**2026-12-09 17:5x 已提交 `956f8dc43`：q5/q6 gate|up 的 T=1 decode GEMV** —— 新增 `q56_linear_swiglu_gemv.cu`（每 warp 一行、激活行 staged、codes/high/scales 走 cp.async；q5 HB=8 / q6 HB=16；路由 `cols==1` 且 exact problem，`NINFER_Q56_SWIGLU_GEMV=0` 关回 folded）。27B q56：decode **29.40 → 47.10 tok/s（+60%）**，96-token ids 同 `a57139521ca6b1c8`；120-token 第二提示 token 74 起分叉（张量核 vs 逐组求和），但 PPL 121.8623 两臂相同 ⇒ near-tie 舍入、非质量退化。门禁：gate3 all PASS（23.5/223.6/49.7 ids exact）、qwen4exp canonical 512 逐位（`4BAF6CB2…`, decode 96.0）、gate_tests 6/6、audit 0。**剩余 P6.5**：q5_rowsplit_gemv 大 N/K 形状（14.2%）、q4/q5 a16 GEMV；若要逐位一致需张量核等价累加路线。
 路线已按用户 m11486 更正：Strata 参考从 hy4（**混元4，引错**）改为**主引擎 verify-window graph**；
 新 v6 artifact 已重转并逐位验证通过（见 §1）。
 **P4.2e 启动内存守卫已完成并 GPU 实测通过**（2026-12-08 重启恢复后）：默认臂守卫行
