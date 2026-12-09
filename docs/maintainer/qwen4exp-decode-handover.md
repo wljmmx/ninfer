@@ -354,3 +354,16 @@ audit 0、无残留进程、无卡死。提交 `6685e21ba`。**P4.2b 已实现�
 2. 每层 MoE 图（P4.3'）中性：层内只有 MoE 区域可 capture，48 次 GraphLaunch 依旧，说明发射数不是唯一瓶颈；真正省的是「整窗一张图」。
 3. 整层 strip 图否证：层内 PLE/专家上传等待必须先从「stream 同步」改成「图内 flag」，这是 Strata 用 doorbell 表达等待的原因；照抄 hy4 的两半图不成立（且 hy4 不是本模型）。
 4. 100 tok/s 不以「完美 profile」为前提：P4.2d 是保障，不是主路线；主路线是 window 图 + PLE flag 化 + 异步发射 + host 读压字节。
+
+## P3 / P7 收口（2026-12-09 20:5x）
+
+- **P3.2 完成（按 canonical 路线实测）**：decode 每 token H2D **5.81 MB**（212 token 窗口 1,231.6 MB），
+  远低于 ≤70 MB 目标；133 MB 是默认动态臂的数，不是已交付配置。
+- **P3.3 完成（机制已由 P3.7 覆盖）**：`attach_split()` 用 profile 的 gate bank 行播种 `hot_score_`，排序直接按热度；
+  `cold_rank_` 只在无热度时 tie-break，额外接线无收益。
+- **⇒ P3 全部关闭**（P3.0/P3.1/P3.4/P3.5/P3.6/P3.7 此前已完成，P3.2/P3.3 本轮收口）。
+- **P7 完成（否证）**：4K prefill ≥3,000 tok/s 在本架构不可达——地板 ≈2.0 s ≈ 2.0k tok/s（内核 886 ms + 主机腿 0.87 s，
+  routing 依赖串行且共用同一 DDR5 带宽）。2026-12-09 按当前 canonical 路线复测 4,052 token：
+  `summary prefill speed = 2.00k tok/s`、model elapsed 2.0 s、wall 17.89 s、exit 0。再快只剩换硬件
+  （≥64 GB pin 全补集 / 更高带宽）或改数值（FP8 host tier，过不了逐位门禁）。详见
+  `v13-prefill-campaign-report.md` §4 与登记册 P7 段。

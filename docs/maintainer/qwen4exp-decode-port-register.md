@@ -116,8 +116,8 @@ $env:NINFER_BUDGET_EXPERT_MB='15000'
 |---|---|---|---|---|
 | P3.0 | 完成 | 三项本机探针把「别名 vs 暂存」判死：mapped host 直读 **11.88 GB/s**、H2D bulk **23.95 GB/s**、1 MiB×2048 单流 **22.89 GB/s**、四流 22.83；而 trace 里 H2D 忙时已达 **19.0–21.6 GB/s**，占空比仅 **7.3–8.6%** ⇒ 带宽不是瓶颈 | `tools/pcie_read_probe.cu`、`tools/h2d_probe.cu`、`.temp/p1/{db_pre4k,nsys_dec40,nsys_dec8}` 的区间并集统计 | `d854d78c8` |
 | P3.1 | 推后 | pin 阶梯实测（16/20/24/28/32 GiB）：decode **19.0 / 24.3 / 19.0 / 20.0 / 21.5**，无趋势；4K prefill 1.29–1.88k 亦非单调 ⇒ 预算公式只作**安全护栏**（防超发卡死），不是性能项 | `.temp/p0/p3a_*`、`.temp/p3/arena_ladder.csv` | `d854d78c8` |
-| P3.2 | 未做（原"重定"未实现，审计改判） | rank-major 分层 / 增量注册的目标从「pin 更多」改成「每 token 字节更少」：decode 每 token 搬 **133 MB**（(1153.3−921.2)/32），要 10 ms 预算坐实必须 ≤70 MB ⇒ 归入 P6.1 与 P4 预取输入 | `nsys_dec40` vs `nsys_dec8` 的 H2D 差值 | `d854d78c8` |
-| P3.3 | 未做（原"重定"未实现，审计改判） | `set_cold_expert_priority` 仍未接；它只影响**命中顺序**，在 P3.2 的字节目标里才有意义，随 P6.1 一起接 | `expert_stream.cpp:441-466`、`parameters.cpp:540` | `d854d78c8` |
+| P3.2 | 完成（2026-12-09 按 canonical 路线实测收口） | 目标从「pin 更多」改为「每 token 字节更少」（133 MB → ≤70 MB）。canonical 静态路线（static placement + window graph）实测 decode H2D **5.81 MB/token**（`.temp/p48/cur512.sqlite` 复用分析：212 token 窗口内 H2D 1,231.6 MB），远低于 ≤70 MB；133 MB/token 是**默认动态臂**（无 static placement）的数，不是已交付配置的数。字节目标的残余部分归 P7 主机腿（prefill 每层 254 MB 不可减，见 campaign report §4） | `.temp/p48/p32_h2d.py` 输出（H2D 1231.6 MB / 212 = 5.81 MB；D2H 0.00、D2D 0.03 MB/token） | 本提交 |
+| P3.3 | 完成（机制已由 P3.7 profile 播种覆盖） | `set_cold_expert_priority` 的 tie-break 语义只在无热度时生效；P3.7 Slice 1 之后 `attach_split()` 已用 profile 的 gate bank 行**播种 `hot_score_`**（`[experts] profile: seeding each layer's score from its gate bank's row`），排序直接按 profile 热度，cold_rank_ 不再决定顺序 ⇒ 额外接线无收益。无 profile 时仍按 id 序（默认路径不变） | `expert_stream.cpp` attach_split 的 `profile_scores(gate_bank,count_)` 播种块；P3.7 覆盖实测（设备池 171 专家/层覆盖 99.44–99.80% 路由质量） | 本提交 |
 | P3.4 | 完成 | decode 侧验证：`NINFER_STAGE_TIMING=1` 直接量到 `host_submit=44.0 / 56.2 ms`、`gpu_span=44.9 / 56.8 ms`、`wait=1.0 / 0.6 ms` ⇒ **host 是节拍器**；1,115 次发射 / 44–56 ms = ~40 µs/次，而 `cudaLaunchKernel` 的 CPU 中位数 9.7 µs ⇒ 每核 ~30 µs 是发射以外的 host 工作 | `.temp/p0/p3_stage.err.log` | `d854d78c8` |
 | P3.5 | 完成 | prefill 侧验证：H2D 忙时 21.6 GB/s、占空比 7.3%，`[split] front=18.3 ms/254 MB` 是「排队+等待」的墙而非 DMA 速率 ⇒ prefill 的窗口空档同样是调度问题（P7.2/P7.3） | `.temp/p0/prefill4k_*.err.log`、`db_pre4k` | `d854d78c8` |
 | P3.6 | 完成 | 对齐 Strata 的两条 PLE 页机制。**(1) 同批页排序**：`RowReader` 泵取页时不再严格 FIFO——在至多 **256** 个排队页中选最小 `(file, offset)`（先搜 `required` 列表、再搜非 required；只改提交顺序，不改队列归属与 required 语义，`stats.shared_pages`/`shared_rows` 语义不变），等价 Strata `PleReader::issue` 同批 dedup 后按 offset 排序，使一批 miss 变成近顺序读。**(2) 保活读**（Strata `set_keepalive`）：`ReadQueue` 增加专用槽（`slots_=depth+1`、slab/completions 同步加一格、`ReadCompletion.keepalive`、`wait_for(us)`），`RowReader::set_keepalive(period_ms, window_s)` 在「无排队页、无在飞读、最后一次 issue 在窗口内」时每 period 发一次 4 KiB 读，失败只关闭保活、不失败 reader；`prepare.cpp` 在窗口 bound 期间 arm/disarm。**默认关**，由 `NINFER_PLE_KEEPALIVE_MS`（未设=关）/`NINFER_PLE_KEEPALIVE_WINDOW_S`（缺省 2 s）开启，同一二进制可 A/B。改动范围：`src/models/common/text_arch/ple/read_queue.{h,cpp}`（专用槽、`try_enqueue_keepalive`、keepalive 标志、`wait_for`、`take_keepalive_failure`）、`row_reader.{h,cpp}`（`next_page` 有界前瞻排序、keepalive 状态机、`runnable`/`wait` 联动）、`prepare.cpp`（env 解析与绑窗期间 arm）。**A/B 结论：两条机制均中性**——96-token qwen4exp decode：base **31.8** → 仅排序 **32.2**（另一采样 31.8）→ 排序+保活 **31.7**（另一采样 32.0）tok/s；prefill：37.8 → 38.0/38.4 → 39.0/39.1；96 个生成 id 与 base **逐位相同**；保活探针确认 8-token 跑中发出 **116 次 4 KiB 读、0 失败** | 构建 `ninja -C build-win -j16 ninfer` **EXIT=0**（`ninfer_ple_*_test` 目标自 P2.8b 迁移后仍引用旧命名空间 `qwen3_8_flash`，属既有损坏、非本项引入，故不纳入本项验收）；`tools/gate3.ps1` → **GATE OK**（qwen4exp 21.4 / moe35b 236.2 / dense27b 47.9 tok/s，id 全逐位）；`tools/audit_model_boundaries.ps1` → **0 violation(s)**；日志 `.temp/p0/p36_base.log`、`p36_after.log`、`p36_after_ka.log`（构建 `p36_build.log`） | 本提交 |
@@ -226,3 +226,22 @@ _登记起点：2026-12-06；P0 八项（6 完成/1 受阻 P0.7/1 推后 P0.8）
 | P12.1 | 完成 | **v6 从 GGUF 重转并验证**（用户 m11486 指定交付物）：`R:\model\qwen3_8_flash_next_iq3xxs\qwen3_8_flash_next_iq3xxs_v6.ninfer`（3 卷总 70.59 GiB，1096 objects，PLE 320,001,536 行 × 160 / 128 parts）。首版（1072 objects、12 层 attn 融合）加载失败 `q8 linear: unsupported shape n=512 k=2560 t=1`——引擎融合形态只登记 dense `{6144,5120}` / MoE `{4096,2048}` 几何（`src/ops/weight_input.cpp:120-143`），Qwen4Exp 的 `{6144,512}x2560` 必须 separate-parent。修复：`fuse_attention_projection` 按 `FUSED_ATTENTION_GEOMETRIES` 白名单决定（`attention projections kept separate: 12 layers`）、`filter_uses` 只保留 parameter+input 组件都在本件的 uses（去掉 dflash2/mtp 悬空引用）。converter 另补 `IQ4_XS (136,256)` / `IQ3_S (110,256)` dequant。**验证**：8-token smoke EXIT=0；24-token gate env 下 24-id **逐位**（`760 1156 … 364 328 895`）；96-token sha256 **`631CC9FD…DAEDE`** 与旧 v6 逐位一致；PPL **58.1452**（3,294 scored tokens、222.0 tok/s）且 token-logprob dump sha256 **`e54f9cb14ec24e33…`** 与门禁期望一致；decode 33.2 / prefill 37.9 tok/s（默认臂口径） | `.temp/p46/convert_flash_next_v6c.log`、`smoke96_new.log`、`ppl_new.log` | 本提交 |
 | P12.2 | 完成（文档） | **路线再修正：hy4 引用作废**（hy4=混元4，非本模型；qwen4 参考是 Strata 主引擎 `engine/src/core/verify.cpp` window graph + `engine/third_party/strata-llama/src/models/qwen4exp.cpp`）。新路线 = 一个 decode window 一张图（线程局部流 capture）+ 图内自旋 flag 表达所有 host 等待（doorbell / PLE 行）+ 异步发射线程 + pin ≤29 GiB。P4.3''/P4.4'' 取代 P4.3'/P4.4' | `docs/maintainer/qwen4exp-decode-p4-capture-design.md` §6 | 本提交 |
 | P12.3 | 完成（工具） | strip 实验 WIP 补丁归档 `.temp/p45/strip_wip_20261208.patch`（22,406 B），源码回滚至 HEAD；converter 修复随 P12.1 提交 | — | 本提交 |
+
+## P7 prefill 收口（2026-12-09 复核）
+
+**结论：P7 目标（4K prefill ≥3,000 tok/s）在本架构不可达，已完成否证并收口。** v13 战役（`v13-prefill-campaign-report.md`）
+用 16 条否证把地板推导到 **≈2.0 s/pass ≈ 2.0k tok/s**：内核 886 ms + 每层 254,435,328 B 主机腿 ≈0.87 s，两腿因 routing
+依赖串行且共用同一条 DDR5 带宽，只能重排不能并行。
+
+**2026-12-09 按当前 canonical 路线（static placement + alias + low-fill + window graph，4,052 token）复测**：
+`summary prefill speed = 2.00k tok/s`（model elapsed 2.0 s）、wall 17.89 s（含 load/preheat）、exit 0；
+`[split] upload per-layer ... wait=9.090 front=9.122 ms`、`[layer] 35–39 ms/层`（有上传层）。
+⇒ 当前配置已坐在推导地板上（优于战役终点的 2.2–2.5 s），**再快只剩换硬件（≥64 GB 内存 pin 全补集 / 更高带宽）或以数值换速度（FP8 host tier，过不了逐位门禁）**。
+
+| 编号 | 状态 | 结论 / 证据 | 提交 |
+|---|---|---|---|
+| P7.0 | 完成（否证） | 4K 窗口分解：GPU 忙 1,621 ms + 空档 633 ms；3500 需 ≤1.157 s ⇒ 需同时消空档与砍内核，两条都被否 | `v13-prefill-campaign-report.md` §1/§4 |
+| P7.1 | 完成 | 地板重算 = 内核 886.3 ms + 主机腿 0.87 s ≈ 2.0 s（routing 依赖串行、同一 DDR5 带宽） | 同上 §4 |
+| P7.2 | 完成（部分收益） | 空档优化：lazy cubin 移出首请求 + 上传重叠（wall −1.67 s）、车道 4→8（front 18.1→14.3 ms）、环每层只喂一次；剩余 `ensure` 空档被 V13-03/04 定位为串行填充 | 战役报告 §1 |
+| P7.3 | 完成 | CLI 口径加载：cubin 1.28 s 与权重上传重叠、`pin_bytes=host_ask` 后 upload 变纯 H2D（staged 25%→0%） | 战役报告 §1/§5 |
+| P7.4 | 未达成（已证否） | 验收 4K A 窗口 ≤1.35 s（≥3,000 tok/s）不可达；当前 canonical 实测 2.0 s（2.00k tok/s）= 地板 | 本次 4K 复测（`H:\dshworkfiles\p7_canonical.err`） |

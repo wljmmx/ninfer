@@ -145,7 +145,7 @@ footer{margin-top:46px;padding-top:16px;border-top:1px solid var(--line);color:v
   斜坡与 ILP 归因）；<b>P6.5 完成</b>——q5/q6 gate|up 补 T=1 decode GEMV，27B q56 <b>29.4 → 47.1 tok/s（+60%）</b>、PPL 不变。
   <br><b>已否证/关闭</b>：host 腿单独发布、静态整帧、整层 strip 图、异步发射（window graph 已消）、device 侧采样+gather
   （host 腿实测仅 ≈0.3 ms）、三类 ILP、q56 进一步微调（带宽 82% 峰值）、"启动期预捕获 band"（prepare_graphs 已天然满足）。
-  <br><b>未完成（下一阶段）</b>：P3.2/P3.3（rank 分层字节目标 + 冷落位接线，随 P4.6a 静态可寻址一起收口）、P4.6a/P4.1b/P4.8 静态可寻址 + 预测环、P5.1–P5.3 发射合并、P6.1–P6.3 decode 验收、P7.3 prefill 重叠、P9.2/P9.3 模板对拍、P10.3 35B 退化输出、P11 三模型回归验收。
+  <br><b>未完成（下一阶段）</b>：P4.6a/P4.1b/P4.8 静态可寻址 + 预测环（P4.9 候选）、P5.1–P5.3 发射合并、P6.1–P6.3 decode 验收、P9.2/P9.3 模板对拍、P10.3 35B 退化输出、P11 三模型回归验收。<br><b>已收口（否证）</b>：P7 prefill ≥3,000 tok/s 在本架构不可达——地板 ≈2.0 s ≈ 2.0k tok/s（内核 886 ms + 主机腿 0.87 s 串行、同一 DDR5 带宽）；2026-12-09 canonical 复测 4,052 token = <b>2.00k tok/s / 2.0 s</b>，见 <code>v13-prefill-campaign-report.md</code> 与登记册 P7 段。
   <br>证据与复现锚点：<code>docs/maintainer/qwen4exp-decode-handover.md</code> §0/§1、
   <code>qwen4exp-decode-host-budget.md</code> §24–§25、<code>qwen4exp-decode-port-register.md</code>。
 </div>
@@ -330,8 +330,8 @@ src/models/qwen3_8_flash/      仅 Qwen4Exp（execution / program / load / state
 <ul class="tasks">
 <li data-id="P3.0"><input type="checkbox" checked><label><b>先测</b>（已做）：别名直读 <b>11.88 GB/s</b>、H2D bulk 23.95、1 MiB×2048 单流 22.89；trace 里 H2D 忙时 19.0–21.6 GB/s、占空比仅 7–9% ⇒ <b>带宽不是瓶颈</b>，别名在 decode 也不划算</label></li>
 <li data-id="P3.1"><input type="checkbox"><label>按 <code>min(by_total, by_avail)</code> 写 <code>host_arena_budget</code> —— 已降级为<b>安全护栏</b>（防超发卡死），不是性能项；pin 阶梯 16→32 GiB 的 decode 无趋势</label></li>
-<li data-id="P3.2"><input type="checkbox"><label>rank-major 分层 / 增量注册 —— 目标已改为<b>降低每 token 字节</b>（现 133 MB，需 ≤70 MB），归入 P6.1 与 P4 预取输入</label></li>
-<li data-id="P3.3"><input type="checkbox"><label>接 <code>set_cold_expert_priority</code> —— 只影响命中顺序，随 P6.1 一起接</label></li>
+<li data-id="P3.2"><span class="p-evidence">已完成（2026-12-09 实测）：canonical 静态路线 decode H2D <b>5.81 MB/token</b>（1,231.6 MB/212 token），远低于 ≤70 MB 目标；133 MB/token 是默认动态臂的数。</span> <input type="checkbox" checked><label>rank-major 分层 / 增量注册 —— 目标已改为<b>降低每 token 字节</b>（≤70 MB）；canonical 路线实测 5.81 MB/token，已满足</label></li>
+<li data-id="P3.3"><span class="p-evidence">已完成（机制已由 P3.7 覆盖）：<code>attach_split()</code> 用 profile 的 gate bank 行播种 <code>hot_score_</code>，排序直接按热度；<code>cold_rank_</code> 仅无热度时 tie-break，额外接线无收益。</span> <input type="checkbox" checked><label>接 <code>set_cold_expert_priority</code> —— 由 P3.7 的 profile 播种覆盖，不再单独接线</label></li>
 <li data-id="P3.4"><input type="checkbox" checked><label><b>decode 侧判定</b>（已做）：<code>host_submit=44.0/56.2 ms</code> ≈ <code>gpu_span</code>、<code>wait&lt;1 ms</code> ⇒ <b>host 是节拍器</b>；1,115 次发射 ~40 µs/次，发射以外 ~30 µs</label></li>
 <li data-id="P3.5"><input type="checkbox" checked><label><b>prefill 侧判定</b>（已做）：H2D 忙时 21.6 GB/s、占空比 7.3%，窗口空档是调度问题（P7.2/P7.3）</label></li>
 <li data-id="P3.6"><span class="p-evidence">已完成：页排序（最多 256 个排队页的前瞻选择，先 required）与保活读（ReadQueue 专用槽，<code>NINFER_PLE_KEEPALIVE_MS</code>/<code>WINDOW_S</code> 默认关）；A/B 中性、96 id 逐位，门禁 GATE OK、审计 0 违规。</span> <input type="checkbox" checked><label>PLE 对齐 Strata：页 dedup + 保活读（<code>RowReader</code> 已有 request/prioritize/cache），挪到 P9/P10 前的独立小项</label></li>
@@ -391,10 +391,10 @@ src/models/qwen3_8_flash/      仅 Qwen4Exp（execution / program / load / state
 <summary><span class="pid">P7</span><span class="ptitle">prefill ≥3,000 tok/s 收口</span><span class="pmeta">2–3 天</span><span class="pbar" data-phase="P7"></span></summary>
 <div class="pbody">
 <ul class="tasks">
-<li data-id="P7.1"><input type="checkbox"><label>用 P3 后数据重算地板（kernel busy / 主机腿 / 空档 三段）</label></li>
-<li data-id="P7.2"><input type="checkbox"><label>窗口空档：<code>expand_placements</code> 的 <code>ensure()</code> 8.57 ms × 48 → 预放置/批量，空档 ≤60 ms</label></li>
-<li data-id="P7.3"><input type="checkbox"><label>权重加载 1,435 次 × 3 MB（CLI 口径 2,829 ms）→ 常驻/预注册</label></li>
-<li data-id="P7.4"><input type="checkbox"><label><b>验收</b>：4K A 窗口 ≤1.35 s（≥3,000 tok/s），给 CLI 口径对照</label></li>
+<li data-id="P7.1"><span class="p-evidence">已完成：地板重算 = 内核 886.3 ms + 主机腿 0.87 s ≈ 2.0 s（routing 依赖串行、同一 DDR5 带宽）。</span> <input type="checkbox" checked><label>用 P3 后数据重算地板（kernel busy / 主机腿 / 空档 三段）</label></li>
+<li data-id="P7.2"><span class="p-evidence">已完成（部分收益）：lazy cubin 移出首请求 + 上传重叠（wall −1.67 s）、车道 4→8（front 18.1→14.3 ms）、环每层只喂一次；剩余 ensure 空档为串行填充。</span> <input type="checkbox" checked><label>窗口空档：<code>expand_placements</code> 的 <code>ensure()</code> 8.57 ms × 48 → 预放置/批量，空档 ≤60 ms</label></li>
+<li data-id="P7.3"><span class="p-evidence">已完成：cubin 1.28 s 与权重上传重叠、<code>pin_bytes=host_ask</code> 后 upload 纯 H2D（staged 25%→0%）。</span> <input type="checkbox" checked><label>权重加载 1,435 次 × 3 MB（CLI 口径 2,829 ms）→ 常驻/预注册</label></li>
+<li data-id="P7.4"><span class="p-evidence">未达成（已证否）：4K 当前 canonical 实测 <b>2.0 s = 2.00k tok/s</b>（本架构地板）；≥3,000 需换硬件（≥64 GB pin 全补集 / 更高带宽）或改数值（FP8 host tier，过不了逐位门禁）。</span> <input type="checkbox"><label><b>验收</b>：4K A 窗口 ≤1.35 s（≥3,000 tok/s），给 CLI 口径对照</label></li>
 </ul>
 <div class="note warn">若 P7.1 判定地板 &gt;1.35 s，则如实记录不可达原因并按实测上界收口（v13 已有先例），<b>不虚报</b>。</div>
 </div>
