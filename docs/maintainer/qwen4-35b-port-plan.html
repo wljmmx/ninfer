@@ -305,13 +305,41 @@ a:hover{text-decoration:underline}
   <b>down 7.63 ms</b>（244.1/32）、<b>gate/up 4.72 ms</b>（151.0/32）、q8 gemv 1.03、q5 simt 0.94、
   hc mix 0.69、bf16 gemv 0.55、其余 ~1.2 ⇒ MoE 占 12.35 ms（69%）。
   <b>H2D 关键发现</b>：16-token 与 96-token 运行的 H2D 总量**同为 22.936 GB**、耗时同为 ~0.97 s
-  ⇒ decode 期间 **零 H2D**，22.9 GB 全在 prologue 一次性装入；decode 是纯 GPU-bound，不是 PCIe-bound。</div>
+  ⇒ decode 期间 **零 H2D**，22.9 GB 全在 prologue 一次性装入（当时据此判为 GPU-bound；后由 S1.23 的
+  nvidia-smi 采样修正为 host/逐段等待受限，内核耗时解释以 S1.23 为准）。</div>
   <div class="ev"><b>效率判据</b>：每 token 触达专家权重 ≈640 MB，HBM 理论 1008 GB/s ⇒ ≈0.63 ms；
   实测 MoE 12.35 ms ⇒ 有效带宽仅 <b>~52 GB/s（HBM 的 5%）</b>，说明内核是 latency/occupancy 受限，
   不是带宽受限。目标 180 tok/s = 5.5 ms/token：MoE 需 12.35→~2.5 ms、其余 5.4→~2.5 ms。
   下一步 **S1.21**：按行内 per-lane 连续 64 B 分块 + 共享 x staging 重写 decode 专用 GGML 专家内核
   （q4_K/q5_K/q6_K 各自 decode，gate/up 与 down 各一次 launch + 有效 route 掩码），先追 MoE ≤3 ms。
   prefill 端同属内核工程，见 S1.14/S1.16（9k 需 K-quant MMA）。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
+  <input type="checkbox" data-id="S1.22" checked>
+  <div class="body"><div class="t"><span class="id">S1.22</span>decode-v2 专家内核：数值自检通过、速度 +7–18%（opt-in）</div>
+  <div class="d">实现 <code>ggml_decode_gate_up</code>/<code>ggml_decode_down</code>：warp 一行、32 lane
+  各摊一个 32 值组（整行 2 KB 连续读）、x/产品一次进 shared、down 在 CTA 内折叠 route（无 contrib/reduce）。
+  新增 <code>NINFER_V2_SELFCHECK=1</code>：逐组与已验证的 <code>dot32_at</code> 比较，发现并修复两处布局错误
+  （q5_K 的 ql 基址应为 <code>+48</code>；q6_K 的 byte_off 应为 <code>32*(qg&amp;1)</code>），修复后 0 失配。</div>
+  <div class="ev"><b>实测</b>：decode（cache 19700，48–64 tok）v2 58.4–67.9 vs base 51.4–56.7，约 <b>+7–18%</b>。
+  24-token ids 与基线逐位相同到第 22 个 token，第 23 个因 fma 顺序差 1 ULP 翻转 ⇒ 数学正确、仅累加顺序差异。
+  默认仍关闭（<code>NINFER_GGML_UP_V2</code>/<code>NINFER_GGML_DOWN_V2</code>），保留 ids 门禁基线。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
+  <input type="checkbox" data-id="S1.23" checked>
+  <div class="body"><div class="t"><span class="id">S1.23</span>decode 定性更新：GPU 空闲 98%，瓶颈是 host/逐段等待</div>
+  <div class="d">decode 期间 <code>nvidia-smi dmon -s pucvmet</code>（240 token，54 tok/s）：
+  <b>SM 2–3%、mem 7–18%、22–24 W、PCIe 收发 ~10 MB/s</b> —— GPU 基本空闲、无 H2D 流量。结合
+  <code>[stage] round</code>（host_submit 0.5 ms、wait 19 ms）与 host 线程的 <code>[pivot] materialise</code>
+  /<code>[stage-sum]</code>：每 token 的 19 ms 是 <b>host/device 逐段同步等待链</b>（每层 3 段 × 40 层 ≈
+  120 个 submit/wait 回合），不是内核吞吐或带宽。</div>
+  <div class="ev">⇒ 180 tok/s（5.5 ms/token）主攻方向改为 <b>消除逐段等待</b>：每层一次 submit、批量提交、
+  预测/环形预取（v13 的 route-driven upload 思路）；v2 内核（+15%）保留作并行收益。下一步用 nsys CUDA API
+  轨迹定位 120 次等待的具体调用点（S1.24）。</div></div>
   <span class="chip done">完成</span>
 </div>
 
