@@ -690,6 +690,28 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.43" checked>
+  <div class="body"><div class="t"><span class="id">S1.43</span>P1 规格：GR 权重与 Strata <code>FusedGrArgs</code> 完全同构，可直接移植 bf16 fused read</div>
+  <div class="d">逐 binding 核对本模型 hc 权重（每层 attn/ffn 各一套）：<br>
+  · <code>hc_*_norm.weight</code> bf16 <b>[8192]</b> = hc×n_embd（hc=4, N=2048）；<br>
+  · <code>hc_*_pair.weight</code> bf16 [260, 8192] = <b>down [256,8192]（hc_lr=256）+ inject [4,8192]</b>；<br>
+  · <code>hc_*_up.weight</code> bf16 <b>[8192, 256]</b> = [hc×n_embd, hc_lr]。<br>
+  这与 Strata <code>FusedGrArgs</code> 的 w_norm / w_down[hc_lr][hc*n_embd] / w_up[hc*n_embd][hc_lr] /
+  w_inject[hc][hc*n_embd] <b>一一对应</b>，连内存布局都相同；几何 N=2048、hc=4、hc_lr=256 与
+  q4_lite 编译常量一致 ⇒ <b>可直接移植 strata 的 bf16 fused_gr read</b>，无需重排权重。</div>
+  <div class="ev"><b>Strata 目标形态</b>（<code>fused_gr.hpp</code> 注释）：原生路径每个 gr_read 要 6 个 kernel
+  （norm、down MMVF、silu、up MMVF、gate+mean、inject MMVF），融合后 <b>2 个 kernel</b>：
+  <code>fused_gr_down</code>（R'=R+bo·2σ(inj/hc)，rs/xn，lo=silu(w_down·xn/hc)，inject=w_inject·xn）+
+  <code>fused_gr_up</code>（R←R'，mixed[d]=mean_c xn·σ(w_up·lo)）。我们每 token 现在约 240 个 GR
+  launch（norm 80 + mix up 81 + bf16 gemv down 80），融合后可降到 160（2/块×80 块）。<br>
+  <b>P1 实施</b>：新文件 <code>src/ops/gated_residual/kernel/fused_gr.cu/.cuh</code>，实现 plain bf16
+  read（fp32 累加、按组 reduce、与现有 norm/mix 数值对拍）；家庭侧在 <code>NINFER_HC_FUSED=1</code> 时
+  用两 kernel 替换 hc_combine_norm+hc_mix 序列；验收 PPL/24-id/dump 与 decode 实测。<br>
+  <b>预期</b>：GR 1.24 ms/token → ~0.5（decode +8–12%）。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
   <div class="d">同一 binary 跑仓库既有 qwen4exp 系参考 artifact

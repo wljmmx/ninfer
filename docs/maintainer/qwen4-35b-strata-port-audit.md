@@ -2081,3 +2081,36 @@ down 单层总耗时 39 µs（ncu 单 launch 18.9 µs），40 层最多省 ~0.25
 
 风险：fused_gr 原码为 Flash-Next（N=2560、hc 变量）编写，需按本模型常量重写；QSA/GDN 内核需逐项
 映射到本仓库对应实现。
+
+## 55. P1 规格：fused gated-residual（2026-12-10 round 42）
+
+### 55.1 权重同构（可零重排移植）
+
+本模型 hc 权重（每层 attention_hc / moe_hc 各一套，binding 已核对）：
+
+| 本模型对象 | 形状/格式 | Strata FusedGrArgs |
+|---|---|---|
+| `hc_*_norm.weight` | bf16 [8192] | `w_norm` (hc*n_embd) |
+| `hc_*_pair.weight` 前半 | bf16 [256,8192] | `w_down` [hc_lr][hc*n_embd] |
+| `hc_*_pair.weight` 尾部 | bf16 [4,8192] | `w_inject` [hc][hc*n_embd] |
+| `hc_*_up.weight` | bf16 [8192,256] | `w_up` [hc*n_embd][hc_lr] |
+
+几何 hc=4、N=2048、hc_lr=256 与 strata q4_lite 编译常量一致，内存布局也一致。
+
+### 55.2 融合形态
+
+Strata：每个 gr_read 原生 6 kernel → 融合 2 kernel：
+- `fused_gr_down`：R'=R+bo·2σ(inj/hc)；rs=rsqrt(mean(R'²)+eps)；xn=R'·w_norm·rs；
+  lo[k]=silu((w_down[k]·xn)/hc)；inject[c]=w_inject[c]·xn
+- `fused_gr_up`：R←R'；mixed[d]=mean_c xn[c,d]·σ(w_up[c*n_embd+d]·lo)
+
+我们现状：每 token 约 240 个 GR launch（norm 80 + mix up 81 + bf16 DownOutput 80）；融合后
+2/块 × 80 块 = 160 launch。
+
+### 55.3 P1 实施与验收
+
+1. 新文件 `src/ops/gated_residual/kernel/fused_gr.cu/.cuh`：plain bf16 read（fp32 累加、与现有
+   norm/mix 逐位/容差对拍），先单块（attn）后用；
+2. family 侧 `NINFER_HC_FUSED=1`：两 kernel 替换 hc_combine_norm+hc_mix（含 injection 顺序）；
+3. 验收：PPL 14.529463 / 24-id / dump；decode 实测（目标 GR 1.24→~0.5 ms/token）；
+4. 默认关闭，qwen4exp/参考工件路径不动。
