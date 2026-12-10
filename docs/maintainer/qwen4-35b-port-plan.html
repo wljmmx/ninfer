@@ -571,6 +571,28 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.38" checked>
+  <div class="body"><div class="t"><span class="id">S1.38</span>token_down 形态重写完成：与现内核持平（117.5 vs 116.9–117.6），PPL 门禁一致 ⇒ 差距在 groupwise-int 布局族而非 token 形态</div>
+  <div class="d">按 q4native <code>token_down</code> 形态新增
+  <code>ggml_decode_down_token_kernel&lt;T&gt;</code>（env <code>NINFER_GGML_DOWN_TOKEN=1</code>）：
+  CTA = 一个 token 的 8 行 hidden、一 warp 一路由、每半 warp 4 行累加器（Rows=8/CTA）、
+  fp32 激活寄存器、系数在路由内先乘、CTA 内 8 路归约；grid = hidden/8 = 256 CTA。</div>
+  <div class="ev"><b>A/B（interleaved，64-token decode）</b>：v2 116.9 / 117.6 vs token
+  117.5 / 117.6 ⇒ <b>持平（±0.5%）</b>；PPL 两臂均 <b>14.529463</b>，ids 与 v2 前缀 3/64
+  （归约顺序 ULP，PPL 门禁不受影响）。<br>
+  <b>结论</b>：token 形态、Rows-ILP、每路由系数全部搬过来仍不提速 ⇒ 差距不在 kernel 形状，
+  而在<b>布局族</b>。参考的 174 t/s decode / 9.40k prefill / 225.9 t/s 是 <b>groupwise-int 内核</b>
+  跑<b>重编码布局</b>（codes 与 scale/min 分平面、uint4 取字、dp4a 整型点积）；我们仍是 GGML
+  block-stream（144/176/210 B 块内交织 scale/min，逐值解包）。<b>调度面</b>：引擎已默认
+  <code>NINFER_EXPAND_GROUP=1</code>（一层三段 expand 合并为一次 launch），kernel 没有覆盖或
+  绕过调度；差距来自单次 launch 内的布局解码效率。<br>
+  <b>下一步（唯一能到 174–225 的路径）</b>：解锁 groupwise-int——q4_K 的 4-bit codes 与 (d,min)
+  <b>无损重排</b>进该布局（不重新量化），直接复用引擎既有 groupwise-int 内核；q5_K/q6_K 层需同族
+  新增 5/6-bit groupwise 编解码（或保留 block-stream 用统一 dispatch）。属布局/后端级改动。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
   <div class="d">同一 binary 跑仓库既有 qwen4exp 系参考 artifact

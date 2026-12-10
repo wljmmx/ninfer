@@ -1726,3 +1726,38 @@ MTP/DFlash2/vision 的 loader/kernel 收尾。两者均为独立大项，下一�
   （`NINFER_EXPAND_GROUP=1`，40 inst/token = 1/层）。
 - hc/gdn 侧 ~1.9 ms/token 的 330 次小内核需模型相关融合；首选 `mix up_mma` 与其
   `DownOutput` bf16 gemv 合并（预期 0.3–0.4 ms），norm 折进 mix 输入加载次之。
+
+## 46. token_down 形态重写与「差距在哪」的结论（2026-12-10 round 30）
+
+### 46.1 实现
+
+新增 `ggml_decode_down_token_kernel<T>`（env `NINFER_GGML_DOWN_TOKEN=1`）：
+CTA = 一个 token 的 8 行 hidden；一 warp 一路由（top_k=8）；每半 warp 覆盖 4 行、每 lane 负责一个
+group（k=512 → 16 groups），4 行累加器（Rows=8/CTA）；fp32 激活寄存器；路由系数写 shared 前乘；
+CTA 内 8 路归约后写 out（bf16/fp32、可加残差）。grid = hidden/8 = 256 CTA。
+
+### 46.2 A/B 与门禁
+
+| 臂 | decode（interleaved 两次） | PPL |
+|---|---|---|
+| v2（现有 down） | 116.9 / 117.6 | 14.529463 |
+| token_down | 117.5 / 117.6 | 14.529463 |
+
+⇒ **持平**；ids 与 v2 前缀 3/64（归约顺序 ULP，PPL 一致）。保留为实验臂（默认关）。
+
+### 46.3 结论
+
+把 q4native 的 token 形态、Rows-ILP、每路由系数全部搬过来仍不提速 ⇒ 差距不在 kernel 形状，
+而在**布局族**：
+- 参考 174 t/s decode / 9.40k prefill / 225.9 t/s 来自 **groupwise-int 内核** + **重编码布局**
+  （codes 与 scale/min 分平面、uint4 取字、dp4a 整型点积）；
+- 我们仍是 GGML block-stream（144/176/210 B 块内交织 scale/min，逐值解包），单次 launch 的
+  解码效率天然低一档。
+- **调度面**：引擎已默认 `NINFER_EXPAND_GROUP=1`（一层三段 expand 合并为一次 launch），
+  kernel 没有覆盖调度；40 inst/token = 1 次/层。
+
+### 46.4 下一步（唯一能到 174–225 的路径）
+
+解锁 groupwise-int：q4_K 做**无损重编码**（4-bit codes 与 (d,min) 分离重排进 groupwise 布局，
+不重新量化）；q5_K/q6_K 新增同族 5/6-bit groupwise 编解码（或保留 block-stream + 统一 dispatch）。
+这是布局/后端级改动，不是 kernel 微调。
