@@ -83,11 +83,11 @@ a:hover{text-decoration:underline}
 <div class="wrap">
 
 <div class="hero">
-  <div style="font-size:13px;color:var(--dim)">目标（RTX 4090 24GB / sm_89 / CUDA 13.5 / Windows）：直接把 Strata v0.2.29 的
+  <div style="font-size:13px;color:var(--dim)">目标（RTX 4090 24GB / sm_89 / CUDA 13.5 / Windows）：直接把 Strata engine <b>0.1.78</b>（git main 3c18849d1；参考树 <code>H:\TeleAgentWorks\.temp\strata-0178</code>）的
     q4lite 逻辑移植到本仓库，运行既有 <code>qwen4_35b_a3b_ud_q4_k_xl_v17.ninfer</code>；上游源码只作移植来源，不自建参考模型。</div>
   <div class="row">
     <div class="kpi"><div class="n" style="color:var(--accent)">≥180 <span style="font-size:13px">tok/s</span></div><div class="l">decode（无 MTP）</div></div>
-    <div class="kpi"><div class="n" style="color:var(--ok)">≥5,000 <span style="font-size:13px">tok/s</span></div><div class="l">prefill（4K/16K 都报）</div></div>
+    <div class="kpi"><div class="n" style="color:var(--ok)">≥9,000（目标 12k） <span style="font-size:13px">tok/s</span></div><div class="l">prefill（4K/16K 都报）</div></div>
     <div class="kpi"><div class="n" style="color:var(--purple)">≥250–330 <span style="font-size:13px">tok/s</span></div><div class="l">带 MTP / DFlash2（外部参考上限假设）</div></div>
     <div class="kpi"><div class="n" style="color:var(--warn)">60.3 → 180+</div><div class="l">35B v17 当前默认 decode（prefill 140.7）</div></div>
   </div>
@@ -102,6 +102,71 @@ a:hover{text-decoration:underline}
   <code>apps/ninfer-q4lite</code>；不得混入 qwen3_8_flash（qwen4exp 产物线）；聊天模板是该模型家族专用。
   勾选状态保存在本机 localStorage（键 <code>q4lite-track-v1</code>）。
 </div>
+
+<section id="S0">
+<h2>S0 基线校正与目标（2026-12-10 round 5）<span class="sub">先定口径，所有移植以 0.1.78 为准</span></h2>
+
+<div class="item done">
+  <input type="checkbox" data-id="S0.1" checked>
+  <div class="body"><div class="t"><span class="id">S0.1</span>上游版本基线：engine 0.1.78</div>
+  <div class="d">参考源码固定为 Strata **engine 0.1.78**（<code>origin/main</code>，release 提交
+  <code>3c18849d1</code>；本地参考树 <code>H:\TeleAgentWorks\.temp\strata-0178</code>，git worktree）。
+  注意：git tag <code>v0.2.29</code> 对应的是 engine <b>0.1.77</b>（旧树 <code>H:\TeleAgentWorks\repo\.temp\strata-0229</code>
+  的 CMake 也是 0.1.77），之前的文档把目录名误写成“0.2.29”，以本条为准。</div>
+  <div class="ev"><b>已完成</b>：<code>engine/CMakeLists.txt: project(strata VERSION 0.1.78)</code> 已核对；
+  0.1.77→0.1.78 的 CUDA 移植相关文件（<code>iq_kernels.cu</code>、<code>native_mmvq.cu</code>、
+  <code>prefill/moe_f16_kq.cu</code>、<code>prefill/moe_fused.cu</code>、<code>core/mtp.cpp</code>、
+  <code>core/dflash2.cpp</code>、<code>q4lite/q4_mtp.cu</code>、<code>q4lite/q4_dflash2_bw.cu</code>）
+  <code>git diff v0.2.29 origin/main</code> 为空 ⇒ 内核移植内容与 0.1.77 相同，但**引用一律以 0.1.78 树为准**。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
+  <input type="checkbox" data-id="S0.2" checked>
+  <div class="body"><div class="t"><span class="id">S0.2</span>目标更新：prefill ≥9,000（目标 12,000）；MTP+DFlash2 同包</div>
+  <div class="d">prefill 目标由 5,000 提高到 **≥9,000、尽量 12,000**（q4native 已证明 9.40k）；decode 无 MTP ≥180 不变；
+  最终 <code>qwen4_35b_a3b.ninfer</code> 必须**同时含 text + mtp + dflash2**，运行时
+  <code>--spec mtp|dflash2</code> 切换草稿头（用户 2026-12-10 指令）。</div>
+  <div class="ev"><b>已完成</b>：KPI 已改；审计 §16.1/§16.2。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
+  <input type="checkbox" data-id="S0.3" checked>
+  <div class="body"><div class="t"><span class="id">S0.3</span>Qwen4 DFlash2 源与 pack 规格（0.1.78）</div>
+  <div class="d">源：<code>H:\dshworkfiles\Qwen4-35B-A3B-Dflash2\model.safetensors</code>（BF16，81 tensors / 395,158,784 参数，
+  5 层 causal GQA 16/2×128、sliding 2048、block_size 8、taps [19,23,27,31,35]、selector rank 256 top16、conv kernel 2、
+  mask token 248077）。打包器：0.1.78 <code>terminal/tools/dflash2_pack.py</code>（DF2P v1；dtypes
+  <code>q8_0</code>/<code>q4_0</code>/<code>bf16</code>/<code>f32</code>；Qwen4 产物 81 tensors，
+  <b>405.4 MB（--q4_0）/ 222.7 MB（--q4_0 --q4_0-selector）</b>；taps 写在 pack 里由 <code>df2.tap_layers()</code> 读取）。</div>
+  <div class="ev"><b>已完成</b>：0.1.78 <code>docs/QWEN4_35B.md</code> §11/§13 与 <code>dflash2_pack.py</code> 核对；
+  与引擎现有 dflash2 组件（Flash-Next 代）差异待 D4.4–D4.6 移植。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
+  <input type="checkbox" data-id="S0.4" checked>
+  <div class="body"><div class="t"><span class="id">S0.4</span>保精度专家驻留实测：全驻留 + CUDA graph 不可兼得</div>
+  <div class="d">v17（GGUF 专家 19.91 GiB）尝试全驻留：<code>NINFER_EXPERT_CACHE_MB=24000</code> →
+  <code>vmm_pool: cuMemSetAccess failed: CUDA_ERROR_OUT_OF_MEMORY</code>；20000/20500/21000 MiB 能加载
+  （27456–28128 / 30720 experts resident）但 **graph capture = 0 B**，decode 崩到 26.6 / 11.9 / 13.7 tok/s；
+  默认 19000 MiB 时 **graph capture 7.55 MiB、decode 59.0 tok/s**（26496/30720 resident）。</div>
+  <div class="ev"><b>已完成</b>：结论 = 保精度 GGUF 专家全驻留（≈22.5 GiB 权重）会挤掉 KV/workspace/graph 预算；
+  180/9k 必须“接近全驻留 + 少量分层/预取”并压缩非专家 GPU 占用（审计 §16.4）。证据：<code>.temp/p48/v17_res_*.log</code>。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
+  <input type="checkbox" data-id="S0.5" checked>
+  <div class="body"><div class="t"><span class="id">S0.5</span>v17 decode nsys 分解：MoE gate_up+down = 75.6% GPU 时间</div>
+  <div class="d">nsys（<code>--cuda-graph-trace=node</code>）v17 32-token decode：<code>routed_swiglu_down_kernel</code> 46.9%
+  （120 instances，avg 314 µs）、<code>routed_swiglu_gate_up_kernel</code> 28.7%（avg 193 µs）⇒ GGML 专家内核是
+  D3.3 的主目标；其余为 q5/q8 MMA、hc、GDN、router 等。</div>
+  <div class="ev"><b>已完成</b>：<code>R:\tmp\ns\v17_kern_cuda_gpu_kern_sum.csv</code>；profile 1 MB / 30 tokens。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+</section>
 
 <section id="D0">
 <h2>D0 前置：家族默认配方（qwen4exp / qwen4_35b）<span class="sub">先完成，后面所有测量都默认无 env</span></h2>
@@ -338,7 +403,7 @@ a:hover{text-decoration:underline}
 <div class="item wip">
   <input type="checkbox" data-id="D3.3">
   <div class="body"><div class="t"><span class="id">D3.3</span>MoE decode 内核（保精度 native GGML 专家内核）</div>
-  <div class="d">按上游 0.2.29 的 native 专家路径移植：<code>iq_kernels.cu</code> 的 <code>NativeExpertLayout</code>
+  <div class="d">按上游 0.1.78 的 native 专家路径移植：<code>iq_kernels.cu</code> 的 <code>NativeExpertLayout</code>
   （per-expert blob = <code>[gate 行 | up 行 | down 行]</code>，原始 GGUF 块）与 <code>native_expert_grouped</code>，
   q8_1 激活契约（32 值/36B：fp16 scale + fp16 sum + int8），H2048/I512/E256/K8 几何。红线段：<b>不重编码</b>。</div>
   <div class="ev"><b>修正中</b>：此前 q4native 路线把专家重编码为引擎已有 groupwise-int 格式（q4/q5_g64），decode
@@ -352,7 +417,7 @@ a:hover{text-decoration:underline}
 <div class="item wip">
   <input type="checkbox" data-id="D3.4">
   <div class="body"><div class="t"><span class="id">D3.4</span>MoE prefill 内核（保精度 native KQ GEMM）</div>
-  <div class="d">prefill 5k 目标的主力，按上游 0.2.29 移植：<code>prefill/moe_f16_kq.cu</code>、<code>moe_f16_common.cuh</code>、
+  <div class="d">prefill 目标（9k/12k）的主力，按上游 0.1.78 移植：<code>prefill/moe_f16_kq.cu</code>、<code>moe_f16_common.cuh</code>、
   <code>moe_tc_kq_w64.cuh</code>、<code>moe_fused.cu</code>/<code>moe_p1a.cu</code>（K-quant 专家 dequant→f16 MMA /
   grouped GEMM），吃原始 GGUF 块。</div>
   <div class="ev"><b>修正中</b>：4K prefill 9.40k 是 q4native（重编码）下的数字，仅作 A/B 参考。保精度路线的
@@ -383,7 +448,7 @@ a:hover{text-decoration:underline}
 <div class="item wip">
   <input type="checkbox" data-id="D3.15">
   <div class="body"><div class="t"><span class="id">D3.15</span>MTP/DFlash2 原生量化格式与内核</div>
-  <div class="d">按 0.2.29：MTP 侧车保留 Q8_0（专家、attention、down/up、stem 均 Q8_0/BF16/F32 原样），用
+  <div class="d">按 0.1.78：MTP 侧车保留 Q8_0（专家、attention、down/up、stem 均 Q8_0/BF16/F32 原样），用
   <code>iq_kernels.cu</code> 的 native_expert_grouped（Q8_0/Q8_0）与 <code>native_mmvq.cu</code> 的 Q8_0 dense；
   DFlash2 保留 Q4_0/Q8_0 pack（<code>q4_dflash2_bw.cu</code> 等）。<b>不</b>把 Q8_0 重编码成 q8_g32/q4_g64。</div>
   <div class="ev">未开始。MTP 组件已能加载（蓝图/映射完成），但当前把 Q8_0 转成了 q8_g32 以适配已有内核，需按本条修正。</div></div>
@@ -467,7 +532,7 @@ a:hover{text-decoration:underline}
   <div class="d">published sidecar（<code>mtp-Qwen4-35B-A3B-Q8_0.gguf</code>，blk.40 + nextn.*）或 artifact 内 MTP 块；把
   fc_embedding = eh_proj[:, :N] / fc_hidden = eh_proj[:, N:]，hc_attn/hc_ffn → hyper_connection，nextn.hc_head_* →
   hyper_connection_mixer，shexp → shared_expert，256 Q8_0 专家切 native blob（0.86 GB）。</div>
-  <div class="ev"><b>已跑通，低 acceptance 待查</b>（审计 §14/§15.5）：按 0.2.29 `mtp_qwen4_rt.py` 语义建出
+  <div class="ev"><b>已跑通，低 acceptance 待查</b>（审计 §14/§15.5）：按 0.1.78 `terminal/tools/mtp_qwen4_rt.py` 语义建出
   MTP 组件并跑通 <code>--spec mtp --no-cuda-graph</code>（窗口 2：acceptance 12.1%；窗口 4：3.3%），
   norm 存 gain−1 反而更差 ⇒ 映射/运行时仍有问题，需 teacher-forcing 逐段排查。MTP 的 Q8_0 最终要按
   D3.15 保留原字节并接新内核。原蓝图（引擎 MTP bindings/侧车映射）见审计 §14。
@@ -498,8 +563,11 @@ a:hover{text-decoration:underline}
 <div class="item">
   <input type="checkbox" data-id="D4.4">
   <div class="body"><div class="t"><span class="id">D4.4</span>Qwen4 DFlash2 pack 加载</div>
-  <div class="d">RadixArk Qwen4-DFlash2（81 tensors，405.4 MB q4_0 / 222.7 MB selector），DF2P v1 校验 + <code>.ok</code>。</div>
-  <div class="ev">验收：pack 校验通过；draft 路径可选启用。</div></div>
+  <div class="d">RadixArk Qwen4-DFlash2（<b>81 tensors，405.4 MB（--q4_0）/ 222.7 MB（--q4_0 --q4_0-selector）</b>），
+  DF2P v1 校验 + <code>.ok</code>；源为 BF16 safetensors（395M、5 层 GQA、block 8、taps [19,23,27,31,35]、
+  selector rank256 top16）；打包按 0.1.78 <code>terminal/tools/dflash2_pack.py</code>。最终转换要把它与 MTP
+  一起打进同一个 <code>.ninfer</code>，运行时切换。</div>
+  <div class="ev">验收：pack 校验通过；draft 路径可选启用；MTP/DFlash2 同包切换。</div></div>
   <span class="chip">待开始</span>
 </div>
 

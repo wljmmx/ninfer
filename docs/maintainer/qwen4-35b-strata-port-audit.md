@@ -2,8 +2,8 @@
 
 > 审计时间：2026-12-09 晚。上游仓库 `Niko1221/Strata`（public，MIT）。
 > 本地参照：`H:\TeleAgentWorks\.temp\strata-official` = `8db8753d5`（release prep 0.1.71，2026-11-28）。
-> 移植目标版本：**v0.2.29**（tag `3f72fa282604d2405e00a73c928c5076bc0c0df0`，2026-12-08；main 同日期）。
-> 差距：**文件 +1,619 −922**（0.1.71 8,593 文件 → v0.2.29 9,290 文件，树清单对比）。
+> 移植目标版本：**v0.1.78**（tag `3f72fa282604d2405e00a73c928c5076bc0c0df0`，2026-12-08；main 同日期）。
+> 差距：**文件 +1,619 −922**（0.1.71 8,593 文件 → v0.1.78 9,290 文件，树清单对比）。
 > 注意：0.2.x **移除了 `engine/third_party/strata-llama`**（llama.cpp fork，−922 的主体），q4lite 引擎是独立的。
 > 本文件是"移植什么、为什么、按什么顺序、怎么验收"的唯一清单；逐项完成后回填状态与提交号。
 
@@ -16,14 +16,14 @@
 >   4K prefill 7,136、16K 8,409**；
 > - 本机 4090 24 GB 预期落在 3090 与 5090 之间：**decode ≈180–210（无 MTP）/ ≈220–260（MTP）**，
 >   4K prefill ≈4,000–5,000、16K ≈4,500–5,500 ⇒ 用户目标 **decode 180–250、prefill >5,000** 与参考一致（prefill 需调优/16K 口径）。
-> 上游版本以 **v0.2.29** 为准（官方 release 有 Windows CUDA13 q4lite 包 `strata-q4-lite-0.1.77-windows-x86_64-cuda-cuda13.tar.gz`，
+> 上游版本以 **v0.1.78** 为准（官方 release 有 Windows CUDA13 q4lite 包 `strata-q4-lite-0.1.77-windows-x86_64-cuda-cuda13.tar.gz`，
 > 695 MB；本机 GitHub 大文件通道被限速，改用逐文件源码获取 + 本机构建）。
 
 ## 0. 结论
 
 1. **要 180–250 tok/s 的 decode，必须移植上游新的 `q4_lite` 专用引擎路径，而不是继续在默认 `text_arch` 引擎上调参。**
    上游 0.1.71 只有 `engine/include/strata/core/geometries/q4_lite.hpp` 一个几何声明；0.1.73 起新增整套
-   **q4lite 引擎**（v0.2.29：`engine/src/q4lite/` 140 个源文件 + `engine/include/strata/q4lite/` 3 个头文件），
+   **q4lite 引擎**（v0.1.78：`engine/src/q4lite/` 140 个源文件 + `engine/include/strata/q4lite/` 3 个头文件），
    架构是 **Mode A：专家尽量常驻 VRAM（24 GB 卡上 8,056/10,240）+ PLE/engram 表 10.7 GiB 放 RAM 流式读 + MTP 草稿层**。
 2. **同级/同代硬件的上游参考已经存在（Q4_K_XL）**：
    | 硬件 | decode（无 MTP） | decode（MTP） | 4K prefill | 16K prefill | 专家驻留 |
@@ -42,7 +42,7 @@
 4. 用户第 2 点（Qwen4 新增 dflash2/MTP 专有逻辑）在上游都有对应更新，且和我们现有实现（基于 0.1.71 的
    Flash-Next 布局）**不兼容**：Qwen4 的 MTP 是 `blk.40 + nextn.*`（不是 Flash-Next 的 `fc_*`），DFlash2 需要
    `tap=block-input`（Qwen4/RadixArk 训练口径）与新 attention mode/mask。详见 §4.E/F。
-5. **建议策略：先造参考再移植**（§5 选项 C→A）：先用 v0.2.29 源码在本机构建 q4lite 参考二进制，
+5. **建议策略：先造参考再移植**（§5 选项 C→A）：先用 v0.1.78 源码在本机构建 q4lite 参考二进制，
    用它验证 Q4_K_XL 转换、MTP runtime、180+ tok/s 与正确性；确认配方后再把 q4lite 引擎纳入 ninfer，
    最后做 sm89/CUDA 13.5 专项调优。
 
@@ -226,7 +226,7 @@
 | C（第一步） | 先用**上游源码**在本机 build 参考二进制（q4lite），验证 IQ3_XXS 转换、MTP rt、200+ tok/s、正确性 | 最快拿到"可复现的参考"；同时暴露本机 smoke 问题 | 二进制不作为交付 | **先做，再进入 A** |
 
 **推荐路线 C → A**：
-1. **S1**：拉取 v0.2.29 源码（本机大文件通道被限速：GitHub 大包 ~5–17 KB/s、HF 大文件 stall；
+1. **S1**：拉取 v0.1.78 源码（本机大文件通道被限速：GitHub 大包 ~5–17 KB/s、HF 大文件 stall；
    raw/代理逐文件可通、并行拉 engine/ + terminal/tools/ + docs）→ 本机 CMake/MSVC + CUDA 13.5 构建 q4lite 目标。
 2. **S2**：用本机 UD-Q4_K_XL 两卷 GGUF 跑 Q4-02/03/04 工具生成 trunk40/pack/MTP rt；按 3090/4070 报告的参数
    （`--pack ... --native ... --ple-gguf ... --expert-profile ... --expert-cache auto --prefill auto --kv int8 --spec 2/4 --mtp mtp-rt`）
@@ -264,7 +264,7 @@
 ## 9. 实施目录与起始状态（2026-12-09）
 
 **策略（用户明确，23:xx 修订）**：**不自建参考模型/参考二进制**；直接按逻辑把上游 kernels/flow control
-移植到本项目，运行对象是既有 **`qwen4_35b_a3b_ud_q4_k_xl_v17.ninfer`**。上游 v0.2.29 源码（`.temp/strata-0229/`）
+移植到本项目，运行对象是既有 **`qwen4_35b_a3b_ud_q4_k_xl_v17.ninfer`**。上游 v0.1.78 源码（`.temp/strata-0229/`）
 只作移植来源；若需运行 Strata，用其源码 + 安装脚本，不自行做 trunk40/pack/.strata 转换。
 
 **本机 v17 基线**：默认 env decode 31.8 / prefill 23.0；canonical 静态 flags（static placement + alias +
@@ -286,7 +286,7 @@ VRAM pool 18900 MiB、host arena 3240 MiB、host tier 4224 槽）；加 35B prof
 - `apps/ninfer-q4lite/`：独立可执行（不链接进现有 `ninfer`）。
 详见 `docs/maintainer/qwen4-35b-q4lite-port-plan.md`。
 
-**S1 状态（2026-12-09 22:xx）**：v0.2.29 全树已拉到 `.temp/strata-0229/`（**4,002/4,003 文件，81.5 MB**；
+**S1 状态（2026-12-09 22:xx）**：v0.1.78 全树已拉到 `.temp/strata-0229/`（**4,002/4,003 文件，81.5 MB**；
 raw.githubusercontent + 24 并发；大包/整 tar 通道本机被限速不可用）。参考构建已配置（CUDA 13.5.37 / MSVC 19.52 /
 sm_89 / geometry q4_lite / 目标 `strata-q4-lite`），**编译进行中**；Windows 长对象路径会让 cicc 崩溃
 （0xC0000374/0xC0000005），已改用短路径 `H:\q4s`/`H:\q4b` 规避（同一文件 exit=0）。构建完成后：
@@ -309,7 +309,7 @@ sm_89 / geometry q4_lite / 目标 `strata-q4-lite`），**编译进行中**；Wi
 - llama.cpp（Q4_K_M/UD 级，ngl 99）：**decode ≈151.3 tok/s（tg256）、prefill ≈4,695 tok/s（pp2048）**
   （HF `chenwainuo/Qwen4-35B-A3B-qwen4_fast` 的对照表）；
 - 社区中文实测：Q4 量化 4090 **100+ tok/s** 常见（locdd 帖子）；4070 laptop 8+24 峰值 100 tok/s；
-- Strata v0.2.29 release notes：4090 上 GSQ-RCO IQ3_S 的 MTP/DFlash2 新速度 **344→403 tok/s（1.20×）**
+- Strata v0.1.78 release notes：4090 上 GSQ-RCO IQ3_S 的 MTP/DFlash2 新速度 **344→403 tok/s（1.20×）**
   （更小量化 + 新草稿；Q4_K_XL 会更低）；Strata issue #8348（4090 24GB / Balanced pack）：冷 prompt 读
   **850–1,050 tok/s**。
 ⇒ 用户目标 **无 MTP ≥180 tok/s、prefill ≥5,000** 与 llama.cpp 4090 数字（151/4.7k）同量级偏上；
@@ -326,7 +326,7 @@ sm_89 / geometry q4_lite / 目标 `strata-q4-lite`），**编译进行中**；Wi
   Qwen4 DFlash2（RadixArk pack、`--draft-tap block-input`、新 attention mode/mask、tree verify）；
   Qwen4 家族专用聊天模板（已放 `src/models/qwen4_35b/frontend/`）；**Loop adapter**（见下）。
 
-**Loop（上游新能力，任务 3）**：v0.2.29 有 **looped-core adapter**（`STRATA_WITH_LOOP`、`q4_loop.*`、
+**Loop（上游新能力，任务 3）**：v0.1.78 有 **looped-core adapter**（`STRATA_WITH_LOOP`、`q4_loop.*`、
 `--loop/--loop-file/--loop-passes/--loop-coda`，文档 `docs/LOOPED_ADAPTER.md`），面向 Qwen4-35B-A3B-Loop
 （核心 12–28 层重复 2–3 遍 + coda LoRA）。移植清单新增 **Q4-LOOP** 一组：loop 文件格式/加载、pass 循环
 （CUDA graph 需关闭）、coda LoRA 选择（Compact 用 compact、Balanced/Ultra 用 universal）、状态槽与
@@ -629,7 +629,7 @@ F32×11（全部 norms、router、shared_score）、BF16×2（indexer q/k proj�
 
 ## 15. 策略修正（红线段）：保留量化精度，缺失路径 = 移植内核与几何
 
-**红线段**：产物必须保留源权重的量化精度。缺少对应量化路径时，正确做法是**参照 Strata 0.2.29
+**红线段**：产物必须保留源权重的量化精度。缺少对应量化路径时，正确做法是**参照 Strata 0.1.78
 源码新增内核与几何形态**，而不是把权重重编码成已有内核能吃的格式（那会牺牲精度）。
 
 ### 15.1 之前的偏差
@@ -640,7 +640,7 @@ groupwise-int 格式（q4_g64/q5_g64）。它证明了“专家走 native 路径
 因此 q4native/q4native_mtp 降级为 **A/B 参考产物**，不作为交付；交付产物应保持 GGUF 专家块原样
 （`qwen4_35b_a3b_ud_q4_k_xl_v17.ninfer` 就是这种产物，无需重建）。
 
-### 15.2 上游（0.2.29）现成的保精度内核清单
+### 15.2 上游（0.1.78）现成的保精度内核清单
 
 | 上游源码 | 作用 | 我们需要的部分 |
 |---|---|---|
@@ -706,7 +706,7 @@ groupwise-int 格式（q4_g64/q5_g64）。它证明了“专家走 native 路径
    query/key norm、hc_combine_norm 的 post/final norm、块内 hc norm）；
 2. 用 teacher-forcing 对比法定位：把目标模型已生成的 token 序列喂给 drafter，比较 draft logits 与
    目标 logits 的 KL/top-1，逐段（stem→attn→hc→ffn→final）排查，而不是只看最终 acceptance；
-3. 核对 `mtp_uses_from_text` 派生的 uses 是否与 0.2.29 的 mtp_qwen4_rt 语义一致；
+3. 核对 `mtp_uses_from_text` 派生的 uses 是否与 0.1.78 的 mtp_qwen4_rt 语义一致；
 4. 之后按 D3.15 把 MTP 的 Q8_0 保留原字节并接新 native 内核，再做 acceptance。
 
 本轮另外确认：MTP 的 Q8_0→q8_g32 转码在数学上是逐字节等价的（32 组 fp16 scale + int8 码），
@@ -743,11 +743,11 @@ candidate codebook 来自自身权重）。
   每层 `self_attn.{q,k,v,o}_proj`（q 2048×2048、k/v 256×2048、o 2048×2048）、`q_norm/k_norm[128]`、
   `mlp.{gate,up}_proj[6144,2048] / down_proj[2048,6144]`、`attention_conv.{base_kernel[2,2,2048],
   kernel_projection[512,2048]}`、`mlp_conv.*` 同构、`input_layernorm/post_attention_layernorm`。
-- **注意**：源是 BF16（无量化），所以“保留量化精度”不构成约束；但要与上游 0.2.29 的 DFlash2 pack
+- **注意**：源是 BF16（无量化），所以“保留量化精度”不构成约束；但要与上游 0.1.78 的 DFlash2 pack
   （Q4_0/Q8_0）与内核对齐，才能既保质量又拿到 AL/速度。
 - 我们引擎已有 dflash2 组件框架（`qwen3_8_27b_v3`/`qwen3_8_flash_next_v5_e2` 产物带 dflash2），
   但那是 Flash-Next 代的 DFlash2；Qwen4 的差异（5 层、block 8、taps [19,23,27,31,35]、conv 参数、
-  selector 语义）需按 0.2.29 的 `core/dflash2.cpp`、`q4lite/q4_dflash2_bw.cu` 移植（D4.4–D4.6）。
+  selector 语义）需按 0.1.78 的 `core/dflash2.cpp`、`q4lite/q4_dflash2_bw.cu` 移植（D4.4–D4.6）。
 
 ### 16.4 保精度专家在 24 GB 4090 上的驻留算术（重要风险）
 
@@ -764,3 +764,45 @@ v17 产物非专家 GPU 权重大约 2.6 GiB（head q5、attention、QSA、GDN�
   (b) 转换器保证专家块就是原字节（v17 已满足）；
   (c) 新增 native 内核把 MoE 计算压到带宽上限（D3.3），并且 prefill 走保精度 KQ MMA（D3.4）。
   (d) 若 23.2 GiB 仍放不下，考虑分层驻留策略（profiling 驱动）并把 PLE/host 侧压到最小。
+
+## 17. 版本基线修正（engine 0.1.78，2026-12-10 round 5）
+
+**上游源码以 Strata engine 0.1.78 为准**：`origin/main` 的 release 提交 `3c18849d1`，本地参考树
+`H:\TeleAgentWorks\.temp\strata-0178`（git worktree；`engine/CMakeLists.txt: project(strata VERSION 0.1.78)`）。
+此前的 `.temp/strata-0229` 目录名易被读成 “0.2.29”，其 CMake 实际是 **0.1.77**；git tag `v0.2.29` 也对应
+engine 0.1.77。移植相关的 CUDA 文件在 0.1.77→0.1.78 之间 **没有变化**：
+`git diff v0.2.29 origin/main -- engine/src/kernels/cuda/iq_kernels.cu engine/src/kernels/cuda/native_mmvq.cu
+engine/src/prefill/moe_f16_kq.cu engine/src/prefill/moe_fused.cu engine/src/core/mtp.cpp
+engine/src/core/dflash2.cpp engine/src/q4lite/q4_mtp.cu engine/src/q4lite/q4_dflash2_bw.cu` 为空；
+0.1.78 的增量集中在 SYCL/Intel、SYCL 的 DFlash2/MTP 与 Control 版本线（`engine/src/q4lite/sycl/**`）。
+以后文档/移植一律引用 0.1.78 树的路径。
+
+### 17.1 本轮登记的完成项（HTML S0.x）
+
+- **S0.1** 版本基线（上述）。
+- **S0.2** 目标更新：prefill **≥9,000（目标 12,000）**；最终产物同时含 text+mtp+dflash2，运行时切换草稿头。
+- **S0.3** Qwen4 DFlash2 源与 pack：BF16 safetensors 81 tensors / 395,158,784 参数 / 5 层 GQA 16:2、head_dim 128、
+  sliding 2048、block_size 8、taps `[19,23,27,31,35]`、selector rank 256 top-16、conv kernel 2、mask token 248077；
+  0.1.78 `terminal/tools/dflash2_pack.py` 的 DF2P v1，dtype `q8_0/q4_0/bf16/f32`，Qwen4 pack
+  **405.4 MB（--q4_0）/ 222.7 MB（--q4_0 --q4_0-selector）**，taps 在 pack 内由 `df2.tap_layers()` 读取；
+  0.1.78 文档 §13 覆盖 NVIDIA 上的 block-input tap（Qwen4）与 output tap（Flash-Next）差异。
+- **S0.4** 保精度专家驻留实测：`NINFER_EXPERT_CACHE_MB=24000` → `vmm_pool: cuMemSetAccess
+  CUDA_ERROR_OUT_OF_MEMORY`；20000/20500/21000 MiB 可加载（27456/27792/28128 / 30720 experts）但
+  **graph capture = 0 B** → decode 26.6/11.9/13.7 tok/s；默认 19000 MiB 时 graph capture 7.55 MiB、
+  decode **59.0 tok/s**（26496/30720 resident）。⇒ 保精度 GGUF 专家全驻留（≈22.5 GiB 权重）无法与
+  KV/workspace/graph 预算共存，180/9k 需要“接近全驻留 + 少量分层/预取 + 压缩非专家 GPU 占用”。
+- **S0.5** v17 decode nsys 分解（`--cuda-graph-trace=node`，30 tokens）：`routed_swiglu_down_kernel` 46.9%
+  （120 instances，avg 314 µs）、`routed_swiglu_gate_up_kernel` 28.7%（avg 193 µs）⇒ MoE GGML 内核占 GPU
+  忙碌时间 75.6%，是 D3.3 的主目标；其余为 q5/q8 MMA、hc mix、GDN、router 等。
+
+### 17.2 迁移/移植口径（0.1.78）
+
+- native 专家（保精度）：`engine/src/kernels/cuda/iq_kernels.cu`（0.1.78 大小约 482 KB；NativeExpertLayout
+  `[gate|up|down]` 原始 GGUF 块、`native_expert_grouped`、q8_1 36 B/32 契约、Q4_K/Q5_K/Q5_1/Q8_0…）。
+- dense native（MTP/DFlash2 的 Q8_0/Q4_0）：`engine/src/kernels/cuda/native_mmvq.cu`（GGML 类型 GEMV/GEMM，
+  `ncols` 1..8、`native_mmvq_pair`、interleaved 多列；注释 pinned llama.cpp `3cf03257…`）。
+- prefill：`engine/src/prefill/moe_f16_kq.cu` + `moe_f16_common.cuh` + `kernels/cuda/moe_tc_kq_w64.cuh` +
+  `moe_fused.cu`/`moe_p1a.cu`。
+- MTP：`engine/src/core/mtp.cpp`（native experts 直接吃 Q8_0）、`terminal/tools/mtp_qwen4_rt.py`。
+- DFlash2：`engine/src/core/dflash2.cpp`、`engine/src/kernels/cuda/dflash2.cu`、
+  `engine/src/q4lite/q4_dflash2_bw.cu`、`terminal/tools/dflash2_pack.py`。

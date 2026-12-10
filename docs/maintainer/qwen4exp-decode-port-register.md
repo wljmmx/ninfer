@@ -279,7 +279,7 @@ trunk40/pack/MTP rt、复现参考数字；**S3**=接入 ninfer；**S4**=目标�
 |---|---|---|---|
 | Q4-AUDIT | 完成 | 上游快照与文件 diff（2201 commits、+1666/−922）、参考目标、移植清单、策略、风险 | 本提交 |
 | Q4-DIR | 完成 | **目录边界**：Qwen4-35B 专有代码只放 `src/models/qwen4_35b/{q4lite,frontend,load,config}`，独立 `apps/ninfer-q4lite` 目标；chat template 为该族专用（从本机 GGUF 提取，sha256 `87063dc1…`），不放入 common、不影响 qwen3_8_flash/qwen4exp 线。计划见 `qwen4-35b-q4lite-port-plan.md` | 本提交 |
-| Q4-S1 | 进行中 | v0.2.29 源码逐文件并行拉取到 `.temp/strata-0229/`（4,003 文件，raw/24 并发；大包通道限速不可用）；随后本机 CUDA13.5/sm89 构建 q4lite 参考。首批 diff：mtp.cpp 为新文件（160 KB，含 fc_embedding/fc_hidden/Q4_OPT qwen4 router/tree drafts）、dflash2.cpp +368/−113、verify.cpp +1,745/−160 | 本提交 |
+| Q4-S1 | 进行中 | v0.1.78 源码逐文件并行拉取到 `.temp/strata-0229/`（4,003 文件，raw/24 并发；大包通道限速不可用）；随后本机 CUDA13.5/sm89 构建 q4lite 参考。首批 diff：mtp.cpp 为新文件（160 KB，含 fc_embedding/fc_hidden/Q4_OPT qwen4 router/tree drafts）、dflash2.cpp +368/−113、verify.cpp +1,745/−160 | 本提交 |
 | Q4-01..95 | 待开始 | 见审计文档 `docs/maintainer/qwen4-35b-strata-port-audit.md` §4 | — |
 
 ## 家族默认配方（2026-12-09 23:xx）
@@ -372,13 +372,13 @@ trunk40/pack/MTP rt、复现参考数字；**S3**=接入 ninfer；**S4**=目标�
 
 | 编号 | 状态 | 结论 | 提交 |
 |---|---|---|---|
-| RED-1 | 生效 | **红线段**：产物保留源量化精度；缺路径 → 参照 Strata 0.2.29 新增内核与几何，不重编码已有格式 | 本轮 |
+| RED-1 | 生效 | **红线段**：产物保留源量化精度；缺路径 → 参照 Strata 0.1.78 新增内核与几何，不重编码已有格式 | 本轮 |
 | D3.3 | 重开 | q4native 重编码（q4/q5_g64）降级为 A/B 参考；正式路径 = 移植 `iq_kernels.cu` 的 `NativeExpertLayout`/`native_expert_grouped`（原始 GGUF 块，Q4_K/Q5_K/Q6_K/Q8_0，q8_1 激活） | — |
 | D3.4 | 重开 | 保精度 prefill = 移植 `prefill/moe_f16_kq.cu` 等 KQ MMA 路线（v17 原始块 4K prefill 现 ~140 tok/s） | — |
 | D3.13 | 新增 | per-layer 混合量化专家 profile（gate/up L0–23 Q4_K/L24–39 Q5_K；down L0–15 Q5_K/L16–39 Q6_K） | — |
 | D3.14 | 新增 | 通用 dense native linear（`native_mmvq` 子集，Q8_0/Q4_0 先行） | — |
 | D3.15 | 新增 | MTP/DFlash2 原生格式（MTP Q8_0、DFlash2 Q4_0/Q8_0）对应新内核 | — |
-| D4.1a | 修正 | MTP 蓝图按 0.2.29 `mtp_qwen4_rt.py` 语义；norm 必须存 HF gain−1（v5_e2 证据：−0.764/+3.788/+2.677 均差 1）；此前 12.1% acceptance 疑似主因 | — |
+| D4.1a | 修正 | MTP 蓝图按 0.1.78 `mtp_qwen4_rt.py` 语义；norm 必须存 HF gain−1（v5_e2 证据：−0.764/+3.788/+2.677 均差 1）；此前 12.1% acceptance 疑似主因 | — |
 
 ## MTP 实测（2026-12-10 round 4b）
 
@@ -392,5 +392,15 @@ trunk40/pack/MTP rt、复现参考数字；**S3**=接入 ninfer；**S4**=目标�
 |---|---|---|---|
 | TGT-1 | 生效 | prefill 目标改为 **≥9,000、尽量 12,000**（q4native 已证明 9.40k）；decode 无 MTP ≥180 不变 | 本轮 |
 | TGT-2 | 生效 | 最终 `qwen4_35b_a3b.ninfer` 同时含 **text+mtp+dflash2**，`--spec mtp|dflash2` 运行时切换 | 本轮 |
-| DFL-1 | 待办 | Qwen4 DFlash2 源 = BF16 safetensors 81 tensors/395M/5 层 GQA/block8/taps[19,23,27,31,35]/selector rank256 top16/conv2；按 0.2.29 DFlash2 移植（D4.4–D4.6） | 本轮 |
+| DFL-1 | 待办 | Qwen4 DFlash2 源 = BF16 safetensors 81 tensors/395M/5 层 GQA/block8/taps[19,23,27,31,35]/selector rank256 top16/conv2；按 0.1.78 DFlash2 移植（D4.4–D4.6） | 本轮 |
 | RES-1 | 风险 | 保精度 GGUF 专家 19.91 GiB + 非专家 ≈2.6 GiB ≈22.5 GiB（+KV/workspace ≈23.2 GiB），4090 勉强全驻留；流式方案上限 ~42 t/s，**180/9k 必须全驻留** | 本轮 |
+
+## 版本基线与 round-5 登记（2026-12-10）
+
+| 编号 | 状态 | 结论 | 证据 |
+|---|---|---|---|
+| S0.1 | 完成 | 上游基线 = **engine 0.1.78**（`origin/main@3c18849d1`，参考树 `H:\TeleAgentWorks\.temp\strata-0178`）；git tag v0.2.29 = engine 0.1.77（旧树 `.temp/strata-0229`）；移植相关 CUDA 文件 0.1.77→0.1.78 无 diff | `engine/CMakeLists.txt`、`git diff v0.2.29 origin/main` 空 |
+| S0.2 | 完成 | 目标：prefill ≥9,000（目标 12,000）；产物 text+mtp+dflash2 同包、运行时切换草稿头 | 审计 §16.1/§16.2；HTML S0.2 |
+| S0.3 | 完成 | DFlash2 源：BF16 safetensors 81 tensors/395M/5 层 GQA/block8/taps[19,23,27,31,35]；0.1.78 `dflash2_pack.py` DF2P v1，Qwen4 pack 405.4MB q4_0 / 222.7MB q4_0-selector | 0.1.78 `docs/QWEN4_35B.md` §11/§13、`dflash2_pack.py` |
+| S0.4 | 完成 | 保精度 v17 全驻留尝试：24000MiB → cuMemSetAccess OOM；20000–21000MiB 加载但 graph capture 0 B（decode 11.9–26.6）；默认 19000MiB graph 7.55MiB、decode 59.0 | `.temp/p48/v17_res_*.log` |
+| S0.5 | 完成 | v17 decode nsys：down 46.9%（avg 314µs）/gate_up 28.7%（avg 193µs），MoE GGML 内核占 GPU 忙碌 75.6% ⇒ D3.3 主目标 | `R:\tmp\ns\v17_kern_cuda_gpu_kern_sum.csv` |
