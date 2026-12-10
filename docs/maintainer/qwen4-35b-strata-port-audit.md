@@ -2047,3 +2047,37 @@ down 单层总耗时 39 µs（ncu 单 launch 18.9 µs），40 层最多省 ~0.25
 
 结论：GoGGML block-stream 路径仍是本模型的正式方案（120–125 t/s 平台）；native groupwise-int
 若要重启，需要家族侧 per-expert 图接线与 product 语义的独立设计，不与本 session 的共享代码混改。
+
+## 54. Strata q4_lite 对标与移植计划（2026-12-10 round 41）
+
+### 54.1 同一模型、同一量化
+
+- `strata-src/include/strata/core/geometries/q4_lite.hpp` 的 `kCompiledGeometry`：
+  hidden 2048、40 层、16:2 heads、32 GDN value heads、hc_lr 256、256 experts top-8、ff 512 —— 与本模型一致；
+- 官方 bench 模型即 `qwen4-35b-a3b-ud-q4_k_xl`（GGML q4_K 块，未重编码）；
+- RTX 5090 32G：short chat decode **232.9 t/s**（MTP 293.2）、4K prefill **7136 tok/s**；
+  RTX 4070 12G：decode **132.6**、4K prefill 4194。4090 的 180+ 属同一实现的能力范围。
+
+### 54.2 Strata 的实现要素（源码级）
+
+1. 编译期几何常量（q4_lite.hpp）→ 热内核无 plan 分发、可展开；
+2. `fused_gr.cu`（201 KB，20+ 内核）：gr_norm_multi / gr_up_multi / gr_down_multi / gr_up_wide /
+   gr_up_q32 / gr_down_v3 / gr_up_v3 / gr_norm_split(_fast) / gr_down_staged / gr_norm_fast ——
+   norm→低秩 up(256)→sigmoid gate→down→inject 融合到 1–3 launch；
+3. `native_mmvq.cu`（202 KB）：按 GGML 类型分内核的 matvec（q4_k/q5_k/q6_k/q2_0/q3_k/iq4_xs +
+   multi/wave/il/b6_rows/packed 变体）；`quantize_act.cu` 一次量化激活为 q8_1；
+4. `native_moe.cu`：pinned ggml moe-weighted-reduction（top-k combine 融合）；
+5. router_top10 / fused_gdn / qsa_* / native_ple_postops 等同样按几何特化。
+
+### 54.3 移植计划（不重编码、env-gated）
+
+| 阶段 | 内容 | 现状 → 目标 |
+|---|---|---|
+| P1 | gated-residual 融合（对标 fused_gr；N=2048/hc_lr=256 常量） | 1.24 ms/token → ~0.5（+8–12% decode） |
+| P2 | MoE decode 对标 native_mmvq/native_moe（1 launch/层、q8_1 激活共享、多行复用、combine 融合） | 3.3 → ~1.5 ms |
+| P3 | dense/attention 投影切 mmvq 风格 | 2.46 → ~1.2 ms |
+| P4 | 几何 constexpr 头，替换动态 plan | 支撑 P1–P3 |
+| P5 | 每阶段 PPL/24-id/dump + 4090 bench；新路径 env-gated，qwen4exp 与参考工件不受影响 | decode ≥180、4K prefill ≥7k |
+
+风险：fused_gr 原码为 Flash-Next（N=2560、hc 变量）编写，需按本模型常量重写；QSA/GDN 内核需逐项
+映射到本仓库对应实现。
