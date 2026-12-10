@@ -1089,3 +1089,35 @@ Rows=2/4/8 → **167.8 / 190.1 / 167.8 µs**，仍慢于默认 slot-loop 146–1
 | 19800–20000 | 512–1024 | 27312–27456 | 63–66（部分 24–29） | 172–176 | 0 MiB |
 ⇒ 当前最佳折中 cache≈19700 + hr 512–1024；再高会丢 graph capture / decode 崩溃。该参数属 D5，
 暂不改家族默认值，待与 segment 数/预取一起定稿。
+
+## 26. D3.4 预填分析：瓶颈、参考与实施设计（2026-12-10 round 10）
+
+### 26.1 nsys（最终 artifact，1303-token prompt，max-new 1）
+
+| 内核 | 占比 | 说明 |
+|---|---|---|
+| `routed_swiglu_down_kernel`（GGML item） | **50.7%** | 160 inst，avg 3.17 ms |
+| `routed_swiglu_gate_up_kernel`（GGML item） | **39.9%** | 160 inst，avg 2.49 ms |
+| QSA `sparse_gqa_mma` | 1.7% | |
+| hc mix / norm / q8 MMA / bf16 MMA / q5 gemm 等 | 其余 &lt;10% | |
+
+⇒ 预填墙速 1.02k–1.17k tok/s 的 90.6% GPU 时间是 **GGML item 专家内核**；到 9k 需要约 7× 的 MoE 预填提速。
+
+### 26.2 参考核实
+
+- **0.1.78 `prefill/moe_f16_kq.cu` 不能直接移植**：文件头注明 gfx11 only、opt-in（`STRATA_PF_F16=1` +
+  `STRATA_PF_FUSED_KQ=1`），内核使用 `__builtin_amdgcn_perm` 等 AMD 内建；它是 gufo 的 ROCm 适配版。
+- 真正的参照：
+  1. **q4native 预填**（本仓库 groupwise-int，4K 9.40k）：int8 激活 + groupwise 码的 MMA/grouped 内核；
+  2. **本引擎已有的 IQ int8-MMA grouped 预填**：`ggml_experts.cu` 的 `gate_up_mma_item`/`down_mma_item`
+     （shared 转置 staging、ldsm4/ldsm2、w64 grouped 调度、末尾 reduce），目前
+     `gate_up_mma_applies` 只允许类型 6–10（IQ 系列），且 `down_mma_applies` 只允许 Q2_0/IQ4_NL。
+
+### 26.3 实施设计（D3.4a–c）
+
+- **D3.4a**：给 MMA 路径补 K-quant 的 16 值解码：
+  q4_K/q5_K `w = d·sc·q − dmin·m`（每 32 值一组 scale/min），q6_K `w = d·sc·(q−32)`；
+  解成 int8 码 + 每组 scale/bias，min 项用激活 int8 的组内求和补齐（q4_K/q5_K），q6_K 无 min。
+- **D3.4b**：把 `gate_up_mma_applies`/`down_mma_applies` 放开到类型 0/1/2；复用 grouped 调度
+  （job = 专家 + 行 run）、w64、末尾 reduce，与 native 预填同一条路径。
+- **D3.4c**：数值对齐 item 路径（同 prompt 对比 logits/ids），然后测 4K prefill；目标 ≥9k、尽量 12k。

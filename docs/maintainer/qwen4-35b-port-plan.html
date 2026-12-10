@@ -269,6 +269,24 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.14" checked>
+  <div class="body"><div class="t"><span class="id">S1.14</span>D3.4 预填分析：瓶颈定位 + 可复用 MMA 路径 + 实施设计</div>
+  <div class="d"><b>nsys（1303-token prompt，max-new 1）</b>：prefill 总 GPU 时间约 1.0 s，
+  <code>routed_swiglu_down_kernel</code> <b>50.7%</b>（160 inst，avg 3.17 ms）、
+  <code>routed_swiglu_gate_up_kernel</code> <b>39.9%</b>（avg 2.49 ms）⇒ **GGML item 专家内核占 90.6%**，
+  其余 QSA/hc/q8 MMA 等合计 &lt;10%。墙速 1.02k–1.17k tok/s，目标 9k 需 MoE 预填约 7× 提速。</div>
+  <div class="ev"><b>参考核实</b>：0.1.78 的 <code>prefill/moe_f16_kq.cu</code> 是 <b>gfx11(AMD) opt-in</b>
+  （<code>__builtin_amdgcn_perm</code>，STRATA_PF_F16=1+STRATA_PF_FUSED_KQ=1），**不能直接移植到 CUDA**。
+  正确参照物是 q4native 的 groupwise 预填（4K 9.40k）与我们引擎**已有的 IQ int8-MMA grouped 预填**
+  （<code>gate_up_mma_item</code>/<code>down_mma_item</code> + grouped 调度 + w64 + reduce，目前只支持 IQ 类型 6–10）。
+  <b>实施设计</b>：给 MMA 路径补 K-quant 解码（q4_K/q5_K：<code>w = d·sc·q − dmin·m</code>，q6_K：
+  <code>w = d·sc·(q−32)</code>），16 值/线程解成 int8 码 + 每组 scale/bias，用激活 int8 求和补齐 min 项；
+  然后把 <code>gate_up_mma_applies</code>/<code>down_mma_applies</code> 放开到类型 0/1/2，
+  复用现有 grouped 预填调度与 epilogue。验收：预填数值对 item 路径、4K prefill ≥9k（目标 12k）。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.11" checked>
   <div class="body"><div class="t"><span class="id">S1.11</span>D1.0 修复：prefill 1024 列 bad allocation（长 prompt 解锁）</div>
   <div class="d">症状：任何首个 prefill chunk 达到 1024 列的 prompt 都在 layer 0 失败：
