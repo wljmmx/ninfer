@@ -1992,3 +1992,42 @@ down 单层总耗时 39 µs（ncu 单 launch 18.9 µs），40 层最多省 ~0.25
 - 未达预期：token 结构对墙速无贡献；gate/up 结构移植受 grid 限制，预期收益低；
 - 结论：GGML block-stream 路径的墙速天花板约在 120–125 t/s；要 174 t/s 需 native 分平面权重
   （此前已记录，需用户重新授权重编码路线）。
+
+## 52. native 编码器 + 位序自检通过（2026-12-10 round 39）
+
+步骤 1–3 完成，编码器 `tools/native_expert_encoder_probe.py` 已入库：
+
+### 52.1 位序（来自引擎 decode 原子，已核对）
+
+- q4_g64：值 i → 字节 i//2（偶低半字节/奇高半字节），`nib=(s+8)^8`，fp16 scale/64 组；
+- q5_g64：同字节对；high 8B/组，pair p → `high[p//4]`，偶值 bit `2*(p%4)`、奇值 `2*(p%4)+1`；
+  `code5=(s+16)^16`；
+- q6_g64：`codes[i//2]` 半字节；`code6=(s+32)^32` 的 2 高位写 high 平面 bit `2*i`（小端）；
+- 平面：base(32B/组) → high(q5 8B/q6 16B/组) → scale(2B/组 fp16)；k 按 128 对齐。
+
+### 52.2 位序自检（随机矩阵，往返）
+
+| 格式 | max_err | quant_step | 结论 |
+|---|---|---|---|
+| q4_g64 | 1.14e-02 | 2.32e-02 | ≤ 半 step ✅ |
+| q5_g64 | 6.04e-03 | 1.22e-02 | ✅ |
+| q6_g64 | 3.27e-03 | 6.55e-03 | ✅ |
+
+调试中发现并修复两处 Python 侧坑：scale 的 uint16/fp16 位型往返、以及 numpy uint8 在
+`(code ^ bias) - bias` 时的负值回绕（必须转 Python int）。
+
+### 52.3 真实 GGUF 张量验证（q4_K/q5_K/q6_K → native → 回转对比）
+
+| 张量 | 源类型 | bits | max_err | step | 载荷 |
+|---|---|---|---|---|---|
+| blk.0.ffn_gate_exps | q4_K | 4 | 7.38e-03 | 1.51e-02 | 1088 B（4×512） |
+| blk.15.ffn_down_exps | q5_K | 5 | 3.55e-03 | 7.57e-03 | 1344 B |
+| blk.39.ffn_down_exps | q6_K | 6 | 1.77e-03 | 3.55e-03 | 1600 B |
+
+误差均 ≤ 半量化步长 ⇒ 编码器可用于生成 native 工件。
+
+### 52.4 下一步
+
+写工件：per-expert 对象（gate/up `[512,2048]`、down `[2048,512]`，row_split_k128 三平面）+
+`text/layers/L/moe/experts/e/{gate,up,down}` bindings；其余 objects/components/resources
+（mtp/dflash2/vision、tools/videos 元数据）原样拷贝；门禁后替换唯一工件。
