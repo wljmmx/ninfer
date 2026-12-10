@@ -291,6 +291,188 @@ __device__ __forceinline__ float native_row_dot(int type, const std::uint8_t* ro
 
 // One warp per route, a band of `tile` hidden rows per CTA: the q4native / Strata down shape.
 // Shared layout: [top_k][intermediate/32] q8_1 activation blocks, then [top_k][tile] floats.
+// Multi-row warp dots for the down matrix's two encodings: the activation words of one (kbx, iqs)
+// item are loaded once and applied to every row of the band.
+template <int Rows>
+__device__ __forceinline__ void native_rows_q5(const std::uint8_t* const* rows,
+                                               const native_q8g::BlockQ81* xq, int nb, int lane,
+                                               float (&out)[Rows]) {
+    using namespace native_q8g;
+    float acc[Rows];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) acc[r] = 0.0f;
+    for (int k = lane; k < nb * Fmt<13>::ipb; k += 32) {
+        const int kbx = k / Fmt<13>::ipb;
+        const int iqs = Fmt<13>::step * (k % Fmt<13>::ipb);
+        const BlockQ81* blk = xq + kbx * (Fmt<13>::qk / 32);
+        const int bq8_offset = kQR5_K * ((iqs / 2) / (kQI8_1 / 2));
+        int u[2 * kQR5_K];
+        float d8[kQR5_K];
+#pragma unroll
+        for (int i = 0; i < kQR5_K; ++i) {
+            const BlockQ81* bq8i = blk + bq8_offset + i;
+            d8[i] = __low2float(bq8i->ds);
+            const int* q8 = reinterpret_cast<const int*>(bq8i->qs) + ((iqs / 2) % 4);
+            u[2 * i + 0] = q8[0];
+            u[2 * i + 1] = q8[4];
+        }
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const BlockQ5K* bq5 = reinterpret_cast<const BlockQ5K*>(rows[r]) + kbx;
+            const int* ql = reinterpret_cast<const int*>(bq5->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
+            const int* qh = reinterpret_cast<const int*>(bq5->qh + 4 * ((iqs / 2) % 4));
+            const int vl[2] = {ql[0], ql[4]};
+            const int vh[2] = {qh[0] >> bq8_offset, qh[4] >> bq8_offset};
+            uint16_t aux[2];
+            k_scale_min(bq5->scales, bq8_offset, aux);
+            const std::uint8_t* sc = reinterpret_cast<const std::uint8_t*>(aux);
+            const std::uint8_t* m = sc + 2;
+            float sumf_d = 0.0f;
+            float sumf_m = 0.0f;
+#pragma unroll
+            for (int i = 0; i < kQR5_K; ++i) {
+                const int vl0i = (vl[0] >> (4 * i)) & 0x0F0F0F0F;
+                const int vl1i = (vl[1] >> (4 * i)) & 0x0F0F0F0F;
+                const int vh0i = ((vh[0] >> i) << 4) & 0x10101010;
+                const int vh1i = ((vh[1] >> i) << 4) & 0x10101010;
+                const int dot1 = dp4a(vl0i | vh0i, u[2 * i + 0], dp4a(vl1i | vh1i, u[2 * i + 1], 0));
+                const int dot2 =
+                    dp4a(0x01010101, u[2 * i + 0], dp4a(0x01010101, u[2 * i + 1], 0));
+                sumf_d += d8[i] * (dot1 * sc[i]);
+                sumf_m += d8[i] * (dot2 * m[i]);
+            }
+            const float2 dm = __half22float2(bq5->dm);
+            acc[r] += dm.x * sumf_d - dm.y * sumf_m;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) out[r] = warp_sum(acc[r]);
+}
+
+template <int Rows>
+__device__ __forceinline__ void native_rows_q6(const std::uint8_t* const* rows,
+                                               const native_q8g::BlockQ81* xq, int nb, int lane,
+                                               float (&out)[Rows]) {
+    using namespace native_q8g;
+    float acc[Rows];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) acc[r] = 0.0f;
+    for (int k = lane; k < nb * Fmt<14>::ipb; k += 32) {
+        const int kbx = k / Fmt<14>::ipb;
+        const int iqs = Fmt<14>::step * (k % Fmt<14>::ipb);
+        const BlockQ81* blk = xq + kbx * (Fmt<14>::qk / 32);
+        const int bq8_offset = 2 * kQR6_K * (iqs / (kQI6_K / 2)) + (iqs % (kQI6_K / 2)) / (kQI6_K / 4);
+        int u[kQR6_K];
+        float d8[kQR6_K];
+#pragma unroll
+        for (int i = 0; i < kQR6_K; ++i) {
+            u[i] = get_int_b4(blk[bq8_offset + 2 * i].qs, iqs % kQI8_1);
+            d8[i] = __low2float(blk[bq8_offset + 2 * i].ds);
+        }
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const BlockQ6K* bq6 = reinterpret_cast<const BlockQ6K*>(rows[r]) + kbx;
+            const int scale_offset =
+                (kQI6_K / 4) * (iqs / (kQI6_K / 2)) + (iqs % (kQI6_K / 2)) / (kQI6_K / 8);
+            const int vh_shift = 2 * ((iqs % (kQI6_K / 2)) / (kQI6_K / 4));
+            const int vl = get_int_b2(bq6->ql, iqs);
+            const int vh =
+                get_int_b2(bq6->qh, (kQI6_K / 4) * (iqs / (kQI6_K / 2)) + iqs % (kQI6_K / 4)) >>
+                vh_shift;
+            const int8_t* scales = bq6->scales + scale_offset;
+            float sumf = 0.0f;
+#pragma unroll
+            for (int i = 0; i < kQR6_K; ++i) {
+                const int sc = scales[4 * i];
+                const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
+                const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
+                const int vi = __vsubss4(vil | vih, 0x20202020);
+                sumf += d8[i] * (dp4a(vi, u[i], 0) * sc);
+            }
+            acc[r] += __half2float(bq6->d) * sumf;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) out[r] = warp_sum(acc[r]);
+}
+
+template <int Rows>
+__device__ __forceinline__ void native_rows_dot(int type, const std::uint8_t* const* rows,
+                                                const native_q8g::BlockQ81* xq, int nb, int lane,
+                                                float (&out)[Rows]) {
+    if (type == 13) {
+        native_rows_q5<Rows>(rows, xq, nb, lane, out);
+    } else {
+        native_rows_q6<Rows>(rows, xq, nb, lane, out);
+    }
+}
+
+template <int Rows>
+__global__ void native_q8_down_rows_kernel(const __nv_bfloat16* products, int hidden,
+                                           int intermediate, ExpertBanks banks,
+                                           const std::int32_t* ids, const float* coefficients,
+                                           int top_k, int experts, ExpertSubsetKind subset_kind,
+                                           const std::int32_t* mask, void* out_any, int out_fp32,
+                                           int add_residual) {
+    extern __shared__ __align__(16) std::uint8_t native_down_rows_smem[];
+    auto* hq = reinterpret_cast<native_q8g::BlockQ81*>(native_down_rows_smem);
+    const int token = blockIdx.y;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int warps = blockDim.x >> 5;
+    const int h_groups = intermediate / 32;
+    for (int b = threadIdx.x; b < top_k * h_groups; b += blockDim.x) {
+        const int slot = b / h_groups;
+        const int group = b % h_groups;
+        const __nv_bfloat16* src =
+            products + (std::size_t(token) * top_k + slot) * intermediate + group * 32;
+        float vals[32];
+#pragma unroll
+        for (int k = 0; k < 32; ++k) vals[k] = __bfloat162float(src[k]);
+        native_q8g::store_q8_1(vals, hq + std::size_t(slot) * h_groups, group);
+    }
+    __syncthreads();
+    const int band = warps * Rows;
+    const int first = blockIdx.x * band + warp * Rows;
+    int64_t down_row = 0;
+    const uint8_t* base[Rows];
+    float acc[Rows];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) acc[r] = 0.0f;
+    const int nb = intermediate / native_q8g::kQK_K;
+    for (int slot = 0; slot < top_k; ++slot) {
+        const int expert = ids[token * top_k + slot];
+        if (expert < 0 || expert >= experts || !participates(subset_kind, mask, expert)) continue;
+        const std::uint8_t* expert_rows = expert_base(banks.down, expert, down_row);
+        const float coef = coefficients != nullptr ? coefficients[token * top_k + slot] : 1.0f;
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const int d = first + r;
+            base[r] = d < hidden ? expert_rows + std::size_t(d) * std::size_t(down_row) : nullptr;
+        }
+        float dots[Rows];
+        native_rows_dot<Rows>(banks.down.type, base, hq + std::size_t(slot) * h_groups, nb, lane,
+                              dots);
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) acc[r] = __fmaf_rn(coef, dots[r], acc[r]);
+    }
+    if (lane != 0) return;
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        const int d = first + r;
+        if (d >= hidden) continue;
+        const std::size_t at = std::size_t(token) * std::size_t(hidden) + d;
+        if (out_fp32) {
+            float* out_f32 = static_cast<float*>(out_any);
+            out_f32[at] = add_residual ? out_f32[at] + acc[r] : acc[r];
+        } else {
+            __nv_bfloat16* out_bf16 = static_cast<__nv_bfloat16*>(out_any);
+            out_bf16[at] = add_residual ? __float2bfloat16(__bfloat162float(out_bf16[at]) + acc[r])
+                                        : __float2bfloat16(acc[r]);
+        }
+    }
+}
+
 extern __shared__ __align__(16) std::uint8_t native_down_slot_smem[];
 
 __global__ void native_q8_down_warp_slot_kernel(const __nv_bfloat16* products, int hidden,
@@ -3417,7 +3599,36 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
             return (value != nullptr && *value != '\0') ? static_cast<int>(std::strtol(value, nullptr, 10))
                                                          : 0;
         }();
-        if (native_q8_dn && native_down_mode == 2) {
+        if (native_q8_dn && native_down_mode == 3) {
+            const int rows = std::max(1, std::min(8, native_env_int("NINFER_NATIVE_DOWN_ROWS", 4)));
+            const std::size_t rows_smem =
+                std::size_t(top_k) * std::size_t(intermediate / 32) * sizeof(native_q8g::BlockQ81);
+            const int band = (native_threads / 32) * rows;
+            const dim3 rows_grid((hidden + band - 1) / band, tokens);
+            switch (rows) {
+            case 1: native_q8_down_rows_kernel<1><<<rows_grid, native_threads, rows_smem, stream>>>(
+                        products, hidden, intermediate, banks, ids_ptr,
+                        static_cast<const float*>(coefficients.data), top_k, experts, subset.kind,
+                        mask_ptr, out.data, out.dtype == DType::FP32 ? 1 : 0,
+                        mode == MoeEpilogue::AddResidual ? 1 : 0); break;
+            case 2: native_q8_down_rows_kernel<2><<<rows_grid, native_threads, rows_smem, stream>>>(
+                        products, hidden, intermediate, banks, ids_ptr,
+                        static_cast<const float*>(coefficients.data), top_k, experts, subset.kind,
+                        mask_ptr, out.data, out.dtype == DType::FP32 ? 1 : 0,
+                        mode == MoeEpilogue::AddResidual ? 1 : 0); break;
+            case 4: native_q8_down_rows_kernel<4><<<rows_grid, native_threads, rows_smem, stream>>>(
+                        products, hidden, intermediate, banks, ids_ptr,
+                        static_cast<const float*>(coefficients.data), top_k, experts, subset.kind,
+                        mask_ptr, out.data, out.dtype == DType::FP32 ? 1 : 0,
+                        mode == MoeEpilogue::AddResidual ? 1 : 0); break;
+            case 8: native_q8_down_rows_kernel<8><<<rows_grid, native_threads, rows_smem, stream>>>(
+                        products, hidden, intermediate, banks, ids_ptr,
+                        static_cast<const float*>(coefficients.data), top_k, experts, subset.kind,
+                        mask_ptr, out.data, out.dtype == DType::FP32 ? 1 : 0,
+                        mode == MoeEpilogue::AddResidual ? 1 : 0); break;
+            default: break;
+            }
+        } else if (native_q8_dn && native_down_mode == 2) {
             const int warp_tile = native_tuning.down_tile > 0 ? native_tuning.down_tile : 8;
             const std::size_t slot_smem =
                 std::size_t(top_k) * std::size_t(intermediate / 32) * sizeof(native_q8g::BlockQ81) +

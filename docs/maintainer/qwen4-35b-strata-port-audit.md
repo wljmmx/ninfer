@@ -1042,3 +1042,50 @@ gate/up **118 µs 已优于 q4native 目标 131 µs/层**；down 151.6 µs 仍�
   激活载入一次供 Rows 行复用，q5_K/Q6_K 各一套），CTA 内 shared reduce（替代 contrib+reduce 双 launch）。
 - **D3.3d**：减少 stream segment（接近全驻留 + 预取/分层），每层一 launch；这是墙速（≥180）的前置。
 - 保持 gate/up 现状（112–116 µs/段，已优于 q4native 131 µs 参考）。
+
+## 24. D1.0 修复：长 prompt prefill 的 bad allocation（2026-12-10 round 9）
+
+**症状**：任何首个 prefill chunk 达到 1024 列的 prompt 在 layer 0 失败：
+`device arena wants 9043968 byte(s) at offset 109339904, holds 117631488`（需 118,383,872，差 752,384 B）；
+`NINFER_ALLOC_DEBUG=1` 显示 `[stage] workspace: prefill 117631488 ... chunk 1024`。≤768 列 prompt 正常。
+这正是 D1.0 记录的 `ninfer_bench` 35B 首 prefill 失败（当时 columns=512）同源问题。
+
+**根因**：`program/planning/startup.cpp` 的 `text_prefill` 布局 peak 由内层 scope 决定（scope 退出会回退
+cursor），而 GGML 专家分支（item 路径）在 1024 列时实际请求比计划多约 735 KiB。在 builder 顶层追加
+`scratch()` 不会抬高峰值（实测 before==after=117,631,488）。
+
+**修复**：`out.text_prefill = finish(text_prefill) + (2 MiB)`，带注释记录实测差额。2 MiB 相对每层
+117 MiB 计划可忽略，且只影响 prefill 计划。
+
+**实测（最终 artifact，fp8 KV，2K/8K ctx）**：
+| prompt tokens | 修复前 | 修复后 |
+|---|---|---|
+| 1303 | 失败 | prefill 1.02k tok/s |
+| 2583 | 失败 | 1.11k tok/s |
+| 5143 | 失败 | **1.17k tok/s** |
+
+⇒ 长 prompt 解锁，但 prefill 目标 9k 仍差约 8×：GGML 专家走 item 路径（无 grouped 预填、无 KQ MMA），
+需要 **D3.4** 移植 0.1.78 的 `prefill/moe_f16_kq.cu` + `moe_tc_kq_w64.cuh`（K-quant 专家 dequant→f16 MMA /
+grouped GEMM）。native q8 env 在该 prompt 上反而更慢（896 tok/s）。
+
+## 25. down Rows-ILP 与驻留扫描（round 9）
+
+### 25.1 down Rows-ILP（mode=3，未超越）
+
+`native_q8_down_rows_kernel<Rows>`：warp 拥有连续 Rows hidden 行、每个 (kbx,iqs) 载入一次激活并复用到
+Rows 行（q5_K/Q6_K 两套 multi-row dot），slot 序 FMA 后 CTA 内直接写 out。实测（nsys per-segment avg）：
+Rows=2/4/8 → **167.8 / 190.1 / 167.8 µs**，仍慢于默认 slot-loop 146–155 µs（寄存器压力 + 每 CTA 仍需
+量化全部 slot）。保留 `NINFER_NATIVE_DOWN_MODE=3` 实验臂。结论不变：down 要按 S1.10 的 D3.3b–d 重做
+（gate/up epilogue 直出 q8_1、warp=route、每层一 launch、Rows 复用激活）。
+
+### 25.2 驻留扫描（D5 输入）
+
+最终 artifact 上扫 `NINFER_EXPERT_CACHE_MB` × `--startup-planning-headroom-mib`（小 prompt 64 tok decode）：
+| cache (MiB) | hr | resident | decode | prefill(小 prompt) | graph |
+|---|---|---|---|---|---|
+| 19000（默认） | 1024 | 26496/30720 | ~58–62 | ~140–150 | 7.55 MiB |
+| 19500 | 512 | 26976 | 66.2 | 163.5 | 14.4 MiB |
+| 19650–19750 | 512–1024 | 27168 | **67.6–69.3** | 163–170 | 0–21 MiB |
+| 19800–20000 | 512–1024 | 27312–27456 | 63–66（部分 24–29） | 172–176 | 0 MiB |
+⇒ 当前最佳折中 cache≈19700 + hr 512–1024；再高会丢 graph capture / decode 崩溃。该参数属 D5，
+暂不改家族默认值，待与 segment 数/预取一起定稿。

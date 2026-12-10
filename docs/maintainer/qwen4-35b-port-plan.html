@@ -269,6 +269,46 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.11" checked>
+  <div class="body"><div class="t"><span class="id">S1.11</span>D1.0 修复：prefill 1024 列 bad allocation（长 prompt 解锁）</div>
+  <div class="d">症状：任何首个 prefill chunk 达到 1024 列的 prompt 都在 layer 0 失败：
+  <code>device arena wants 9043968 bytes at offset 109339904, holds 117631488</code>（差 752,384 B）；
+  ≤768 列正常（D1.0 记录的 <code>ninfer_bench columns=512: bad allocation</code> 同源）。根因：layer workspace
+  计划（<code>text_prefill</code>）的 peak 由内层 scope 决定，GGML 专家分支实际请求比计划多 ~735 KiB；
+  在 builder 顶部加 scratch 不会抬高峰值（scope 会回退 cursor）。修复：
+  <code>out.text_prefill = finish(text_prefill) + 2 MiB</code>（固定 slack，注释记录实测差额）。</div>
+  <div class="ev"><b>实测</b>：1303/2583/5143 token prompt 全部跑通，prefill <b>1.02k / 1.11k / 1.17k tok/s</b>
+  （此前 >768 token 直接失败）。距 prefill 目标 9k 仍差 ~8×，需 **D3.4** 的 0.1.78 KQ prefill 内核。
+  代码：<code>program/planning/startup.cpp</code>。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
+  <input type="checkbox" data-id="S1.12" checked>
+  <div class="body"><div class="t"><span class="id">S1.12</span>down Rows-ILP 实验（mode=3）：实测未超越默认，保留实验臂</div>
+  <div class="d">按 q4native <code>dot_fp32_rows</code> 的思路实现 <code>native_q8_down_rows_kernel&lt;Rows&gt;</code>：
+  warp 负责连续 Rows 个 hidden 行、每 (kbx,iqs) 只载入一次激活词元并复用到 Rows 行（q5_K/Q6_K 各一套），
+  slot 序 FMA 累加，CTA 内直接写 out，无 contrib/reduce。</div>
+  <div class="ev"><b>实测</b>（nsys per-segment avg）：Rows=2/4/8 → down 167.8–190.1 µs；仍慢于默认
+  slot-loop 的 146–155 µs。原因：多行 helper 的寄存器压力 + 每 CTA 仍需量化全部 slot，收益被抵消。
+  保留 <code>NINFER_NATIVE_DOWN_MODE=3</code> 实验臂，默认仍是 slot-loop。下一版 down 见 S1.10 的 D3.3b–d
+  （gate/up epilogue 直出 q8_1、warp=route、每层一 launch）。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
+  <input type="checkbox" data-id="S1.13" checked>
+  <div class="body"><div class="t"><span class="id">S1.13</span>驻留扫描：expert budget 19000→19700 MiB 提升 decode/prefill</div>
+  <div class="d">在最终 artifact 上扫 <code>NINFER_EXPERT_CACHE_MB</code> × <code>--startup-planning-headroom-mib</code>：
+  19000（默认）→ decode ~58–62、小 prompt prefill ~140–150；<b>19650–19750 MiB</b> 时 resident 27168/30720，
+  <b>decode 67.6–69.3、prefill 163–170</b>；再高（19800–20000）graph capture 丢失、decode 回落 63–66 乃至 24–29。
+  ⇒ 当前最佳折中：cache≈19700 + hr 512–1024。</div>
+  <div class="ev"><b>实测</b>：<code>.temp/p48/seg2_*</code>/<code>seg3_*</code> 日志。该参数属 D5 驻留调优，先记录，
+  后续与 segment 数/预取一起定稿；默认家族值暂不改。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.10" checked>
   <div class="body"><div class="t"><span class="id">S1.10</span>down 内核：0.1.78 与 q4native 源码核实 + 三种形态实测 + 重做方案</div>
   <div class="d"><b>源码核实（0.1.78 / q4native）</b>：

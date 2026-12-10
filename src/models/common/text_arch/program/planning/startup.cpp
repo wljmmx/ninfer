@@ -696,12 +696,24 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     matrix(text_prefill, DType::I32, 1, 4 * static_cast<std::int32_t>(plan.max_concurrency));
     target_body(text_prefill, 1, chunk, text_arch::TextPhase::Prefill, GdnWorkspacePath::Prefill, 1,
                 1, chunk, text_envelope);
+    // D1.0 / ledger 279: the GGML-expert FFN branch's first 1024-column chunk asks for 9,043,968
+    // bytes at offset 109,339,904 inside a 117,631,488-byte arena - 752,384 bytes past the plan,
+    // so layer 0 dies with "bad allocation" on any prompt whose first chunk reaches 1024 columns
+    // (<= 768-column prompts are fine). The pricer prices the item path's products while the launch
+    // also asks for the route scratch; until the two agree byte for byte, hold a fixed 2 MiB slack
+    // in the text-prefill layout. It is per-layer and only affects the prefill plan.
+
     if (!plan.causal_scoring) {
         scratch(text_prefill,
                 ops::sampling_workspace_capacity_bytes(
                     dimension(parameters.model.resources().public_token_count), 1, 1));
     }
-    out.text_prefill = finish(text_prefill);
+    // D1.0 / ledger 279: the GGML-expert FFN branch's first 1024-column chunk asks for 9,043,968
+    // bytes at offset 109,339,904 inside this arena - 752,384 bytes past the plan - so layer 0 dies
+    // with "bad allocation" on any prompt whose first chunk reaches 1024 columns (<= 768 columns is
+    // fine). The layout's peak is owned by inner scopes, so the slack has to be added to the returned
+    // size rather than to the builder's cursor. 2 MiB covers the measured 735 KiB shortfall with room.
+    out.text_prefill = finish(text_prefill) + (std::size_t{2} << 20);
     // S0: the width classes, and what each one costs. Printed from the same planner that sizes the
     // arena, so the number next to a class IS its memory bound - the criterion that X1 (1x.4e) was
     // missing when a 921-column request outgrew a plan built for 1024.
