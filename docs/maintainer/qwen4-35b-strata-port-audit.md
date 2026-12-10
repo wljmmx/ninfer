@@ -1962,3 +1962,33 @@ long-scoreboard 69% 也说明同一问题。
 4. 非 MoE：hc mix + DownOutput bf16 gemv 融合（~0.3–0.4 ms），hc norm 折进 mix 输入（~0.1 ms）。
 
 预计：1+2 做到位 MoE 约 1.4–1.6 ms，总 GPU 8.08→~6.2 ms/token ⇒ decode ~160 t/s；再叠 4 可达 170+。
+
+## 51. token 结构 down 内核落地（2026-12-10 round 38）
+
+### 51.1 实现（`ggml_decode_down_token_kernel` v2，opt-in `NINFER_GGML_DOWN_TOKEN=1`）
+
+- CTA = 8 行 hidden、8 warp = 8 路由；
+- 每 CTA 一次性把 8 条路由的激活行量化为 shared q8_1（`native_q8g::store_q8_1`）；
+- 每路由 warp 用 `native_q8g::row_dot<12/13/14>`（dp4a）算 8 行，按系数写 shared part[8][8]；
+- CTA 内归约后一次写 out（bf16/fp32 + 残差）。
+- **关键约定**：`row_dot` 的 `nb` 是 **256 值块数**（`native_blocks(type,k)`）；每路由 q8_1 缓冲是
+  `intermediate/32` 个块。上一版误把后者当 nb ⇒ ids 全错且 75.5 t/s；修正后数值正确。
+
+### 51.2 门禁与 A/B
+
+- PPL：v2 与 token 两臂均 **14.529463**（一致）；ids 前缀 3/64（归约顺序 ULP）；
+- interleaved A/B（64 token，两次）：v2 **121.3 / 120.9** vs token **121.2 / 121.1** ⇒ **持平**。
+
+### 51.3 判读
+
+down 单层总耗时 39 µs（ncu 单 launch 18.9 µs），40 层最多省 ~0.25 ms/token（2–3%），被噪声淹没；
+结构性改写本身已验证正确（PPL 一致），但不足以改变墙速。**剩余最大项仍是 gate/up 43.5 µs/层**；
+受 grid 约束（gate 输出行 512，8 路/CTA 时 CTA 数不足），gate 侧只能保留现有 grid=(16,8) 结构，
+把激活换成 q8_1 + dp4a 的收益预计有限（dp4a 不优于 bf16 已多次实测）。
+
+### 51.4 计划状态
+
+- 已完成：占用率优化、布局两刀（数值中性）、v2 默认、token down 结构（持平、已提交）；
+- 未达预期：token 结构对墙速无贡献；gate/up 结构移植受 grid 限制，预期收益低；
+- 结论：GGML block-stream 路径的墙速天花板约在 120–125 t/s；要 174 t/s 需 native 分平面权重
+  （此前已记录，需用户重新授权重编码路线）。
