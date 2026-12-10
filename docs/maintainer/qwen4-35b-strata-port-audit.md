@@ -2347,3 +2347,37 @@ Strata 官方 bench（同一模型、`ud-q4_k_xl`、q4_lite 几何）：5090 32G
 2. 换 ≥40 GB VRAM 的卡（512GB 内存机器上 SSD 流式仍会限制 prefill）；或
 3. 下调目标（当前生产工件 decode 116–121 t/s 已是最优稳定值）。
 
+## 67. SM89（Ada AD102）硬件特性与调优设计（2026-12-11 round 54）
+
+### 67.1 硬件事实与本仓库既有利用
+
+- 128 SM，每 SM 4 warp scheduler / 64 warps / 64K regs / 100 KB shared；L2 **72 MiB**；HBM ~1008 GB/s；
+  24 GB；FP32 82.6 TF、BF16 165 TF、INT8 330 TOPS；
+- 有 `cp.async`；**没有** TMA / bulk-async / distributed shared memory / cluster（sm_90+），因此 Strata 的
+  TMA 融合内核在本卡不可用；本仓库的 sm_89 remap（TMA→cp.async、hc mix plan）正是为此；
+- 既有 L2 利用：`program_impl.cpp` 用 `cudaLimitPersistingL2CacheSize` + access-policy window
+  （hitRatio 0.5、persisting/streaming）把 KV 页池钉在 72 MiB L2 的持久化分区，防止 16 GiB 权重流冲掉它。
+
+### 67.2 实测映射
+
+| 观测 | SM89 解释 |
+|---|---|
+| MoE gate_up/down：DRAM 33–46%、warp active 16%/31%、20 µs 中位 | 1–2 blocks/SM（8–16/64 warps），HBM 延迟 + 标量反量化指令链受限 |
+| q8 gemv：26.9 MB/launch、DRAM 80–82% | 已接近 HBM 上限，无空间 |
+| decode 622 kernels、gap 0.64 ms、kernel 7.24 ms | 序列化来自 kernel 数与单核效率，不是 launch 间隙 |
+| prefill 672 t/s、每 chunk ~890 MB SSD 流 | 容量/流式问题，与 SM89 算力无关 |
+
+### 67.3 已实现并实测
+
+1. `__ldcs` evict-first 专家组字节加载（q4_K/q5_K/q6_K）：24-id 逐位一致；decode 114.0–116.8 vs 基线 115.0 →
+   中性（专家流 19.5 GB ≫ 72 MiB L2），已回退；
+2. uint4 组加载 + float 激活表（S1.53）：DRAM 33→42–45% 但端到端回退，已回退。
+
+### 67.4 未变现的 SM89 专属方案（放宽约束后用）
+
+a. cp.async 双缓冲权重流水的 MoE 内核（目标 DRAM 60–75%，MoE 4.6→~3.2 ms/token）；
+b. int8 dp4a 反量化路径（330 TOPS）+ 按 128 SM 重调 native_q8 schedule；
+c. 2 blocks/SM × 128 线程的 MoE schedule（warp 利用率 12.5%→25%）；
+d. decode 小 GEMV 的 multi-matrix 合并（q8_simt 84 次/2.1 ms，当前每 CTA 行数导致只有 8 CTA 填不满 128 SM）；
+e. L2 persisting window 改指向热点专家子集（72 MiB 可持久化分区）。
+

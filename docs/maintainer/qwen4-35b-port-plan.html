@@ -892,6 +892,42 @@ a:hover{text-decoration:underline}
   <span class="chip blocked">受阻</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.55">
+  <div class="body"><div class="t"><span class="id">S1.55</span>SM89（AD102/RTX 4090）硬件特性 → 调优方案设计与实测</div>
+  <div class="d"><b>硬件事实</b>：128 SM × 4 warp scheduler，每 SM 64 warps / 64K 寄存器 / 100 KB shared，
+  L2 <b>72 MiB</b>，HBM ~1008 GB/s，24 GB GDDR6X；FP32 82.6 TF、BF16 TC 165 TF、INT8 330 TOPS；
+  支持 <b>cp.async</b>，<b>不支持</b> TMA/bulk-async、distributed shared memory、thread-block cluster
+  （这些是 sm_90+ 才有的能力，Strata 的 TMA 融合变体在本卡上不可用，本仓库已有 sm_89→cp.async 的
+  remap 正是这个原因）。<br>
+  <b>映射到实测瓶颈</b>：① MoE decode 内核 gate_up/down 在 ncu 下 DRAM 33–46%、warp active 16%/31%
+  （1–2 blocks/SM），属“访存延迟 + 反量化指令链”受限，不是纯带宽；② <code>q8_a16_gemv</code> 26.9 MB/launch
+  已到 DRAM 80–82%，无提升空间；③ decode 单 token 622 kernel、kernel 7.24 ms、gap 仅 0.64 ms，
+  序列化来自 kernel 数而非间隙；④ prefill 每 chunk ~890 MB 专家流（SSD ~0.6 GB/s）——与 SM89 计算无关，
+  是容量/流式问题。</div>
+  <div class="ev"><b>已按 SM89 逻辑实现并实测的项</b>：<br>
+  1. <b>L2 persisting window（既有实现，program_impl.cpp）</b>：为 KV 页池设 <code>cudaDeviceSetLimit(
+  cudaLimitPersistingL2CacheSize)</code> + <code>cudaStreamSetAttribute(accessPolicyWindow, hitRatio 0.5,
+  hitProp=Persisting, missProp=Streaming)</code>，正是利用 AD102 72 MiB L2 的可持久化分区保护 KV 不被
+  16 GiB 权重流冲掉；<br>
+  2. <b>专家流 <code>__ldcs</code> 逐字节 evict-first 提示</b>（q4_K/q5_K/q6_K 组字节）：24-id 逐位一致，
+  decode 114.0–116.8 vs 基线 115.0 → <b>中性</b>（专家流本就 19.5 GB &gt;&gt; 72 MiB L2，无可保护的复用），已回退；<br>
+  3. <b>uint4 组加载 / float 激活表</b>（S1.53）：DRAM 33→42–45%，但端到端回退，已回退。<br>
+  <b>按 SM89 特性、但受流式下限阻断而未能变现的下一批方案（按预期收益排序）</b>：<br>
+  a. MoE <b>cp.async 双缓冲权重流水</b>（sm89 无 TMA，cp.async 是唯一异步搬运原语）：gate_up/down 每 CTA
+  把 tile 行 cp.async 进 shared 再计算，用 shared 深度换 HBM 延迟；目标把 DRAM 33–46% 提到 60–75%
+  （MoE 4.6→~3.2 ms/token）；<br>
+  b. <b>int8 dp4a 反量化</b>（330 TOPS 路径）：激活量化 q8_1 后对 q4/q5 码做 dp4a，砍掉标量反量化指令链；
+  已有 native_q8 路径但 schedule 需按 128 SM 重调（当前实测更慢）；<br>
+  c. <b>2 blocks/SM + 128 线程 CTA</b>的 MoE schedule（64 warp slots/SM 的利用率从 12.5% 提到 25%）；<br>
+  d. <b>decode 小 GEMV 批量合并</b>（q8_simt 84 次/2.1 ms）：sm89 上 128 行/CTA 只有 8 CTA，改为
+  multi-matrix 单 launch 填满 128 SM；<br>
+  e. L2 persisting window 改指向“热点专家子集”（当前池按 profile 分数排布，若把命中率最高的前若干
+  MiB 放进 72 MiB 持久化窗口，可降低 decode 每条 route 的 HBM 访问）。<br>
+  以上 a–e 在 36 GB 工件/24 GB 卡上都不会改变流式下限（prefill 仍受 SSD 限制），可作放宽约束后的储备。</div></div>
+  <span class="chip blocked">受阻</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
