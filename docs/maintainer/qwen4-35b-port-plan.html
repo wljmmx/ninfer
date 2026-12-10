@@ -429,6 +429,23 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.31" checked>
+  <div class="body"><div class="t"><span class="id">S1.31</span>122 t/s 后的账：cache 上限是 graph capture 约束；MoE ~200 GB/s 待 k 切分</div>
+  <div class="d">新布局默认下（29260/30720 resident、slot 864256 B、host=0、graph capture 7.4 MiB）：
+  decode <b>122.5 tok/s</b>（V2 开）。cache 再往上 19800/20000/20200 全部在
+  <code>ffn.cpp:463 cudaStreamSynchronize</code> 报 <code>cudaErrorStreamCaptureUnsupported</code> ——
+  <b>上限是 graph capture 的约束而不是显存</b>，故 19700 是可用边界。</div>
+  <div class="ev"><b>逐核（marginal 7.87 ms/token）</b>：gate 2.03 + down 1.10 = MoE <b>3.13 ms</b>
+  （每层 ~78 µs，约 200 GB/s = HBM 的 20%）；非 MoE <b>4.74 ms</b>：GDN q8 gemv 1.09
+  （31 层 ×~35 µs ≈ 917 GB/s，<b>已 HBM 饱和</b>）、QSA q5 rowsplit simt 0.68（~460 GB/s）、
+  hc mix 0.62（88 次）、bf16 gemv 0.49（85 次）、q8 simt 0.42（120 次）、routing 0.20、hc norm 0.18
+  —— 后几项是 <b>launch-bound 小内核</b>（每次 2–8 µs）。<br>
+  <b>下一步</b>：① MoE 用 k 切分或 slot 切分将 grid 提到 ≥512 并写 partial（目标 MoE ≤1.5 ms/token）；
+  ② 小内核合并（共 ~330 次/token）；③ V2 ids 门禁后转默认。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
   <div class="d">同一 binary 跑仓库既有 qwen4exp 系参考 artifact

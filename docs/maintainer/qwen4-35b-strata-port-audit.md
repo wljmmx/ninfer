@@ -1512,3 +1512,39 @@ resident：27168 → **29260** / 30720。cache 扫描：19700 最佳（19500=115
   的批量/融合；
 - gate/up 的 `waves=0.25`（grid 偏小）与每层 3 段串行的 segment 并发；
 - v2 的 ids 门禁（logits/PPL）通过后可转默认。
+
+## 39. 122 t/s 后的账与 cache 上限（2026-12-10 round 23）
+
+### 39.1 当前配置与 wall
+
+cache 19700 + 新布局默认（slot 864256 B、29260/30720 resident、host=0、graph capture 7.4 MiB）+
+`NINFER_GGML_UP_V2=1`/`NINFER_GGML_DOWN_V2=1`：**decode 122.5 tok/s**。
+
+cache 19800/20000/20200 全部失败于
+`ffn.cpp:463 CUDA_CHECK(cudaStreamSynchronize) -> cudaErrorStreamCaptureUnsupported`：
+上限是 **graph capture 期不允许同步**这一约束，不是显存；19700 是可用边界。
+
+### 39.2 逐核（nsys marginal = 7.87 ms/token）
+
+| 族 | ms/token | 说明 |
+|---|---|---|
+| gate/up | 2.03 | 40 launch，~187 GB/s |
+| down | 1.10 | 40 launch，~214 GB/s |
+| **MoE** | **3.13** | 每层 ~78 µs，约 200 GB/s（HBM 的 20%） |
+| GDN q8 gemv | 1.09 | 31 层 × ~35 µs ≈ **917 GB/s（HBM 饱和）** |
+| QSA q5 rowsplit simt | 0.68 | 33 launch，~460 GB/s |
+| hc mix | 0.62 | 88 launch，每次 ~7 µs |
+| bf16 gemv（hc down 输出） | 0.49 | 85 launch |
+| q8 simt | 0.42 | 120 launch |
+| routing / hc norm / gdn 其他 | 0.20 / 0.18 / 0.26 | |
+| 其余 | ~0.8 | |
+| **非 MoE** | **4.74** | |
+
+### 39.3 结论与下一步
+
+- GDN 与 QSA 的两大块已接近 HBM 上限，不能再压；
+- 可压的是 **MoE（200 GB/s）** 与 **launch-bound 小内核**（hc mix/norm、bf16 gemv、routing、
+  q8 simt 合计 ~330 次/token，每次 2–8 µs）：
+  1. MoE k 切分 / slot 切分：grid 从 128/256 提到 ≥512 并写 partial（目标 MoE ≤1.5 ms/token）；
+  2. 小内核合并（模型相关的 hc/路由融合）；
+  3. V2 数值门禁（logits/PPL）通过后转默认，届时 decode 可直接用 122 t/s 档。
