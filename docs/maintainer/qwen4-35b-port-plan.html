@@ -829,6 +829,21 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.51">
+  <div class="body"><div class="t"><span class="id">S1.51</span>P2 结论（关闭全驻留路线）：cache 窗口 ≤19700，19700 即最优点；更大 pool 不但更慢还会打断 graph capture</div>
+  <div class="d">对 <code>NINFER_EXPERT_CACHE_MB</code> 做 19000→20000 扫描（64-token decode）：<br>
+  · 19400：113.4 t/s，28944 驻留，seats 242/242/241；<br>
+  · <b>19700：120.0 t/s，29260 驻留，seats 245/244/244（最优点）</b>；<br>
+  · 19800/19900：29577 驻留，但 graph decode 直接失败（capture 期 split read-back 同步）；<br>
+  · 20000：29885 驻留，capture 失败；<code>--no-cuda-graph</code> 下内核中位翻倍（见 S1.50）；<br>
+  · 19000：未出速度行（更小 pool 反而失败）。<br>
+  ⇒ pool 变大会切换 placement/寻址形态（seats 从 245/244/244 变 249/249/249、decode 期条目重建）
+  并让 MoE 内核中位 20→79 µs；<b>“更大 pool / 全驻留”不是 P2 的可行杠杆</b>，该攻击线正式关闭。
+  19700 出厂默认值就是当前硬件/工件组合的最优点。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>

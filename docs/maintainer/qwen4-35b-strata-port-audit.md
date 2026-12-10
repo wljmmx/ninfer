@@ -2259,3 +2259,21 @@ ncu（`--kernel-name regex:ggml_decode`）显示 gate_up 的 DRAM 46%、down 25%
 保持仿射寻址；B. 承认 36 GB/24 GB 的流量下限，转 P3（dense 2.5–3.3 ms 的确定性优化）并把“是否允许更小的重编码工件”
 作为可行性问题提交给用户。当前只用 env/默认路径做实验，生产工件与参考路径未受影响。
 
+## 63. cache 扫描与全驻留路线的关闭（2026-12-11 round 50）
+
+`NINFER_EXPERT_CACHE_MB` 扫描（64-token decode）：
+
+| cache | 驻留专家 | seats（gate/up/down） | decode |
+|---|---|---|---|
+| 19000 | 28313 | — | 未出速度行（失败） |
+| 19400 | 28944 | 242/242/241 | 113.4 t/s |
+| **19700** | 29260 | 245/244/244 | **120.0 t/s** |
+| 19800 | 29577 | — | graph capture 失败 |
+| 19900 | 29577 | — | graph capture 失败 |
+| 20000 | 29885 | 249/249/249 | capture 失败；（no-graph）MoE 内核中位 79 µs |
+
+结论：pool 变大触发 placement/寻址形态切换（seats 对称化、decode 期条目重建），MoE 内核中位从
+20 µs 变 79 µs，且 capture 期 split read-back 同步会直接失败。因此“更大 pool / 全驻留”攻击线关闭：
+19700（默认）已是该硬件+工件的最优点。P2 后续只做**不改 placement 的 kernel 本体优化**；
+主预算转向 P3（dense/attention 投影，q8 gemv 1.3 ms、q5 simt 0.9、q8 simt 0.5、其它 0.3）。
+
