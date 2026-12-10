@@ -1912,3 +1912,53 @@ artifact 的拷贝；门禁 PPL/24-id/dump 后替换为唯一最终工件。
 
 数值：native q4/q5/q6 是从 GGUF 反量化值再按 group-64 对称量化（q4：scale=max_abs/7；
 q5：−16..15；q6：−32..31），codes 会重新取整，误差约为 1/2 量化步长，需在门禁里量化记录。
+
+## 50. 同几何 native 参考 vs 本工件的逐核差距（2026-12-10 round 37）
+
+同一 binary、同一 cache 19700、同一 prompt，直接在 `R:\model\qwen3_6_35b_a3b\qwen3_6_35b_a3b.ninfer`
+（native groupwise-int、几何 h2048/i512/e256/40L/k8 与本模型完全相同）上实测：
+
+- decode **234.4 t/s**（本工件 118.7–119.1）
+- prefill（短 prompt）649.6；`[experts] slot=1966080 windows=40 pool=19351MiB host=0 arena=0`
+- nsys marginal **4.33 ms/token**（本工件 8.08）
+
+### 50.1 逐核对照（ms/token，inst）
+
+| 内核 | native 参考 | 本工件 | 差 |
+|---|---|---|---|
+| MoE gate/up | **0.66**（40）→ **16.5 µs/层** | 1.74（40）→ 43.5 µs/层 | **2.64× 慢** |
+| MoE down | **0.50**（37）→ **13.5 µs/层** | 1.56（40）→ 39.0 µs/层 | **2.9× 慢** |
+| MoE 小计 | **1.16** | **3.30** | **+2.14 ms（总差距 3.75 的 57%）** |
+| q8 gemv（GDN 投影） | 1.10+0.27 | 1.32+0.28 | 接近 |
+| q8 simt | 0.49（40） | 0.47（120） | 接近 |
+| q6 simt / gdn mma / kv | 0.44+0.15+0.07 | —（本模型无此层型） | 架构不同 |
+| hc mix / bf16 gemv / hc norm | 参考无（不同架构） | 0.57+0.50+0.17 | 本模型专属 |
+| routing | 0.18+0.11 | 0.18 | 接近 |
+| rmsnorm | 0.10 | —（含在 hc norm） | |
+
+**结论：差距几乎全在 MoE token 内核**（gate/up 2.64×、down 2.9×）；非 MoE 部分两边接近
+（GDN/q8 simt/routing 基本持平），本工件多出的 hc mix/bf16 gemv/hc norm 是 Qwen4 架构专属开销，
+参考模型没有对应项，不能作为"内核落后"的证据。
+
+### 50.2 为什么 token 内核快 2.8×
+
+native `token_gate_up/token_down`（`moe_cuda::groupwise_int`）吃的是 **groupwise-int 权重**
+（q4_g64/q5_g64/q6_g64：codes 与 scale 分平面、group 64），内核先 `quantize_a8` 把激活量化为 int8，
+再用 **dp4a 整型点积**，每值约 1–2 条指令、码字按 128-bit 字读取。
+
+我们的 ggml v2 内核吃 **q4_K/q5_K block-stream**：每个值都要从 144/176/210 B 块里逐位解包
+（移位/掩码 + int→float），再 bf16 FMA，每值 4–6 条指令 + 块内交织的 scale/min 读取。ncu 的
+long-scoreboard 69% 也说明同一问题。
+
+### 50.3 可继续优化的点（不改工件、不重新量化）
+
+1. **向量化解包 + dp4a**（最大杠杆，目标 MoE 3.30→~1.5 ms/token）：
+   - q4_K：128 B ql 用 `__byte_perm`/prmt 一次展开 8 个 4-bit 码到 int8，再 dp4a；
+   - q5_K：qh 的 32 个高 bit 用 uint2 载入 + multiply-mask 一次压出；
+   - 我们 `ggml_native_q8.cuh` 已有 q8_1 激活量化与 `row_dot<12/13/14>` dp4a 模板，缺的是"矢量解包喂 dp4a"这一层。
+2. **down 的 Rows-ILP 与 CTA 数**：当前 8 行/CTA（256 CTA）、每 lane 单 group；可改
+   一 warp 多行累加 + 2 blocks/SM 以上常驻，压 long-scoreboard。
+3. **gate/up 的 grid 太小**（waves 0.25）：k 切分写 partial 已验证会变慢，改用"slot 并行 + 一次多行"。
+4. 非 MoE：hc mix + DownOutput bf16 gemv 融合（~0.3–0.4 ms），hc norm 折进 mix 输入（~0.1 ms）。
+
+预计：1+2 做到位 MoE 约 1.4–1.6 ms，总 GPU 8.08→~6.2 ms/token ⇒ decode ~160 t/s；再叠 4 可达 170+。
