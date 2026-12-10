@@ -1132,8 +1132,8 @@ __global__ __launch_bounds__(256, 4) void ggml_decode_down_kernel(
     }
     __syncthreads();
     const int nvalid = *nvalid_ptr;
-    const int d0     = blockIdx.x * 8;
-    const int rows   = min(8, hidden - d0);
+    const int d0     = blockIdx.x * tile;
+    const int rows   = min(tile, hidden - d0);
     const int d      = d0 + warp;
     float acc        = 0.0f;
     if (d < d0 + rows) {
