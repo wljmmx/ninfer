@@ -89,8 +89,13 @@ void validate_expert_profile(const RoutedSwiGLUProfile& p) {
                 f.down_layout == QuantLayout::RowSplit && valid_linear_policy(f.gate_up_policy) &&
                 valid_linear_policy(f.down_policy),
             "routed SwiGLU: unsupported matrix geometry, layout or policy");
-    require((f.gate_up_type == QType::Q4_G64_FP16 &&
-             (f.down_type == QType::Q5_G64_FP16 || f.down_type == QType::Q6_G64_FP16)) ||
+    // Mixed precision keeps each layer's bit width: a q4 or q5 gate/up bank may pair with a
+    // q5 or q6 down bank (the artifact's own quantisation is decoded, never re-quantised).
+    const bool gate_ok = f.gate_up_type == QType::Q4_G64_FP16 ||
+                         f.gate_up_type == QType::Q5_G64_FP16;
+    const bool down_ok = f.down_type == QType::Q5_G64_FP16 ||
+                         f.down_type == QType::Q6_G64_FP16;
+    require((gate_ok && down_ok) ||
                 (f.gate_up_type == QType::Q8_G32_FP16 && f.down_type == QType::Q8_G32_FP16),
             "routed SwiGLU: unsupported weight profile");
 }

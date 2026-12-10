@@ -248,6 +248,8 @@ void token_launch(const Tensor& x, const RoutedSwiGLUProfile& profile, GateUp ga
         gate_codec.template operator()<Q4Codec>();
     } else if (profile.ffn.gate_up_type == QType::Q4_G64_FP16) {
         gate_codec.template operator()<Q4Codec>();
+    } else if (profile.ffn.gate_up_type == QType::Q5_G64_FP16) {
+        gate_codec.template operator()<Q5Codec>();
     } else {
         gate_codec.template operator()<Q8Codec>();
     }
