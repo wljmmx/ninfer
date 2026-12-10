@@ -1042,13 +1042,16 @@ __global__ __launch_bounds__(256, 4) void ggml_decode_down_token_kernel(
     __shared__ std::int32_t slot_list[16];
     __shared__ int nvalid_shared;
     __shared__ float part[8][8];
-    const int token = blockIdx.y;
-    const int tid   = threadIdx.x;
-    const int warp  = tid >> 5;
-    const int lane  = tid & 31;
+    __shared__ native_q8g::BlockQ81 hq[8 * 32];
+    const int token   = blockIdx.y;
+    const int tid     = threadIdx.x;
+    const int warp    = tid >> 5;
+    const int lane    = tid & 31;
+    const int h_groups = intermediate / 32;
+    constexpr int NT  = T == 0 ? 12 : (T == 1 ? 13 : 14);
     if (tid == 0) {
         int n = 0;
-        for (int slot = 0; slot < top_k && n < 16; ++slot) {
+        for (int slot = 0; slot < top_k && n < 8; ++slot) {
             const int expert = ids[token * top_k + slot];
             if (expert >= 0 && expert < experts && participates(subset_kind, mask, expert)) {
                 slot_list[n++] = slot;
@@ -1058,42 +1061,37 @@ __global__ __launch_bounds__(256, 4) void ggml_decode_down_token_kernel(
     }
     __syncthreads();
     const int nvalid = nvalid_shared;
-    const int d0     = blockIdx.x * 8;
-    const int rows   = min(8, hidden - d0);
-    const int group  = lane & 15;        // k=512 -> 16 groups, one per half-warp lane
-    const int half   = lane >> 4;        // 0: rows 0..3, 1: rows 4..7
+    // One CTA-wide pass quantises every route's activation row into shared q8_1 blocks; the
+    // per-route warps then run the dp4a row dots against them.
+    for (int i = tid; i < nvalid * h_groups; i += blockDim.x) {
+        const int route = i / h_groups;
+        const int g     = i % h_groups;
+        const int slot  = slot_list[route];
+        const __nv_bfloat16* hrow =
+            products + (std::size_t(token) * top_k + slot) * std::size_t(intermediate);
+        float vals[32];
+#pragma unroll
+        for (int j = 0; j < 32; ++j) { vals[j] = __bfloat162float(hrow[std::size_t(g) * 32 + j]); }
+        native_q8g::store_q8_1(vals, hq + std::size_t(route) * std::size_t(h_groups), g);
+    }
+    __syncthreads();
+    const int d0   = blockIdx.x * 8;
+    const int rows = min(8, hidden - d0);
+    const int nb   = native_blocks(T, intermediate);
     if (warp < 8 && warp < nvalid) {
         const int slot   = slot_list[warp];
         const int expert = ids[token * top_k + slot];
         const float coef = coefficients != nullptr ? coefficients[token * top_k + slot] : 1.0f;
-        int64_t down_row  = 0;
+        int64_t down_row = 0;
         const std::uint8_t* r = expert_base(banks.down, expert, down_row);
-        const __nv_bfloat16* hrow =
-            products + (std::size_t(token) * top_k + slot) * std::size_t(intermediate);
-        float xv[32];
-#pragma unroll
-        for (int j = 0; j < 32; ++j) {
-            xv[j] = __bfloat162float(hrow[std::size_t(group) * 32 + j]);
-        }
-        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-        for (int t = 0; t < 4; ++t) {
-            const int row = d0 + half * 4 + t;
-            if (row - d0 >= rows) { break; }
-            acc[t] = ggml_group_dot32_vals<T>(r + std::size_t(row) * std::size_t(down_row), group,
-                                              xv);
-        }
-#pragma unroll
-        for (int t = 0; t < 4; ++t) { acc[t] *= coef; }
-        const unsigned half_mask = half == 0 ? 0x0000ffffu : 0xffff0000u;
-#pragma unroll
-        for (int t = 0; t < 4; ++t) {
-            float v = acc[t];
-#pragma unroll
-            for (int off = 8; off > 0; off >>= 1) {
-                v += __shfl_down_sync(half_mask, v, off);
+        const native_q8g::BlockQ81* xq = hq + std::size_t(warp) * std::size_t(h_groups);
+        for (int i = 0; i < 8; ++i) {
+            float v = 0.0f;
+            if (i < rows) {
+                v = native_q8g::row_dot<NT>(r + std::size_t(d0 + i) * std::size_t(down_row), xq,
+                                            nb, lane);
             }
-            if ((lane & 15) == 0) { part[warp][half * 4 + t] = v; }
+            if (lane == 0) { part[warp][i] = v * coef; }
         }
     }
     __syncthreads();
