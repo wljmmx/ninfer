@@ -1025,7 +1025,7 @@ template <int T>
 __global__ void ggml_decode_gate_up_kernel(const __nv_bfloat16* x, int hidden, int intermediate,
                                            ExpertBanks banks, const std::int32_t* ids, int top_k,
                                            int experts, ExpertSubsetKind subset_kind,
-                                           const std::int32_t* mask, __nv_bfloat16* products, int debug) {
+                                           const std::int32_t* mask, __nv_bfloat16* products, int debug, int tile) {
     extern __shared__ __align__(16) std::uint8_t decode_up_smem[];
     auto* xs          = reinterpret_cast<__nv_bfloat16*>(decode_up_smem);
     const int route   = blockIdx.y;
@@ -1045,11 +1045,13 @@ __global__ void ggml_decode_gate_up_kernel(const __nv_bfloat16* x, int hidden, i
     const std::uint8_t* g = valid ? expert_base(banks.gate, expert, gate_row) : nullptr;
     const std::uint8_t* u = valid ? expert_base(banks.up, expert, up_row) : nullptr;
     __nv_bfloat16* dst = products + std::size_t(route) * std::size_t(intermediate);
-    const int begin    = blockIdx.x * 64;
-    const int end      = min(begin + 64, intermediate);
+    const int begin    = blockIdx.x * tile;
+    const int end      = min(begin + tile, intermediate);
+    const int warps    = int(blockDim.x) >> 5;
+    const int rows_w   = tile / warps;
 #pragma unroll
-    for (int t = 0; t < 8; ++t) {
-        const int i = begin + warp + 8 * t;
+    for (int t = 0; t < rows_w; ++t) {
+        const int i = begin + warp + warps * t;
         if (i >= end) { break; }
         float gv = 0.0f, uv = 0.0f;
         if (valid) {
@@ -1111,7 +1113,7 @@ __global__ void ggml_decode_down_kernel(const __nv_bfloat16* products, int hidde
                                         const std::int32_t* ids, const float* coefficients,
                                         int top_k, int experts, ExpertSubsetKind subset_kind,
                                         const std::int32_t* mask, void* out_any, int out_fp32,
-                                        int add_residual, int debug) {
+                                        int add_residual, int debug, int tile) {
     extern __shared__ __align__(16) std::uint8_t decode_down_smem[];
     auto* hs        = reinterpret_cast<__nv_bfloat16*>(decode_down_smem);
     const int token = blockIdx.y;
@@ -1123,8 +1125,8 @@ __global__ void ggml_decode_down_kernel(const __nv_bfloat16* products, int hidde
         hs[i] = products[base_in + std::size_t(i)];
     }
     __syncthreads();
-    const int d0   = blockIdx.x * 16;
-    const int rows = min(16, hidden - d0);
+    const int d0   = blockIdx.x * tile;
+    const int rows = min(tile, hidden - d0);
     const int row_a = d0 + 2 * warp;
     const int row_b = row_a + 1;
     float acc_a    = 0.0f;
@@ -3738,24 +3740,27 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
         kernel_census_note("ggml::routed_swiglu_gate_up", tokens, gate_grid.x * gate_grid.y);
         if (v2_up) {
             static const int v2_debug = std::getenv("NINFER_V2_SELFCHECK") != nullptr ? 1 : 0;
+            static const int up_tile = native_env_int("NINFER_GGML_UP_TILE", 64);
+            static const int up_threads = native_env_int("NINFER_GGML_UP_THREADS", 256);
             const std::size_t v2_smem = std::size_t(hidden) * sizeof(__nv_bfloat16);
-            const dim3 v2_grid((intermediate + 63) / 64, tokens * top_k);
+            const dim3 v2_grid((intermediate + up_tile - 1) / up_tile, tokens * top_k);
             kernel_census_note("ggml::decode_v2_gate_up", tokens, v2_grid.x * v2_grid.y);
+            const __nv_bfloat16* v2x = static_cast<const __nv_bfloat16*>(x.data);
             switch (banks.gate.type) {
             case 0:
-                ggml_decode_gate_up_kernel<0><<<v2_grid, 256, v2_smem, stream>>>(
-                    static_cast<const __nv_bfloat16*>(x.data), hidden, intermediate, banks, ids_ptr,
-                    top_k, experts, subset.kind, mask_ptr, products, v2_debug);
+                ggml_decode_gate_up_kernel<0><<<v2_grid, up_threads, v2_smem, stream>>>(
+                    v2x, hidden, intermediate, banks, ids_ptr, top_k, experts, subset.kind,
+                    mask_ptr, products, v2_debug, up_tile);
                 break;
             case 1:
-                ggml_decode_gate_up_kernel<1><<<v2_grid, 256, v2_smem, stream>>>(
-                    static_cast<const __nv_bfloat16*>(x.data), hidden, intermediate, banks, ids_ptr,
-                    top_k, experts, subset.kind, mask_ptr, products, v2_debug);
+                ggml_decode_gate_up_kernel<1><<<v2_grid, up_threads, v2_smem, stream>>>(
+                    v2x, hidden, intermediate, banks, ids_ptr, top_k, experts, subset.kind,
+                    mask_ptr, products, v2_debug, up_tile);
                 break;
             default:
-                ggml_decode_gate_up_kernel<2><<<v2_grid, 256, v2_smem, stream>>>(
-                    static_cast<const __nv_bfloat16*>(x.data), hidden, intermediate, banks, ids_ptr,
-                    top_k, experts, subset.kind, mask_ptr, products, v2_debug);
+                ggml_decode_gate_up_kernel<2><<<v2_grid, up_threads, v2_smem, stream>>>(
+                    v2x, hidden, intermediate, banks, ids_ptr, top_k, experts, subset.kind,
+                    mask_ptr, products, v2_debug, up_tile);
                 break;
             }
         } else if (native_q8_gu) {
@@ -3918,31 +3923,31 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
                              intermediate % 32 == 0;
         if (v2_down) {
             static const int v2_debug = std::getenv("NINFER_V2_SELFCHECK") != nullptr ? 1 : 0;
+            static const int dn_tile = native_env_int("NINFER_GGML_DOWN_TILE", 16);
+            static const int dn_threads = native_env_int("NINFER_GGML_DOWN_THREADS", 256);
             const std::size_t v2d_smem =
                 std::size_t(top_k) * std::size_t(intermediate) * sizeof(__nv_bfloat16);
-            const dim3 v2d_grid((hidden + 15) / 16, tokens);
+            const dim3 v2d_grid((hidden + dn_tile - 1) / dn_tile, tokens);
             kernel_census_note("ggml::decode_v2_down", tokens, v2d_grid.x * v2d_grid.y);
+            const float* v2coef = static_cast<const float*>(coefficients.data);
             switch (banks.down.type) {
             case 0:
-                ggml_decode_down_kernel<0><<<v2d_grid, 256, v2d_smem, stream>>>(
-                    products, hidden, intermediate, banks, ids_ptr,
-                    static_cast<const float*>(coefficients.data), top_k, experts, subset.kind,
-                    mask_ptr, out.data, out.dtype == DType::FP32 ? 1 : 0,
-                    mode == MoeEpilogue::AddResidual ? 1 : 0, v2_debug);
+                ggml_decode_down_kernel<0><<<v2d_grid, dn_threads, v2d_smem, stream>>>(
+                    products, hidden, intermediate, banks, ids_ptr, v2coef, top_k, experts,
+                    subset.kind, mask_ptr, out.data, out.dtype == DType::FP32 ? 1 : 0,
+                    mode == MoeEpilogue::AddResidual ? 1 : 0, v2_debug, dn_tile);
                 break;
             case 1:
-                ggml_decode_down_kernel<1><<<v2d_grid, 256, v2d_smem, stream>>>(
-                    products, hidden, intermediate, banks, ids_ptr,
-                    static_cast<const float*>(coefficients.data), top_k, experts, subset.kind,
-                    mask_ptr, out.data, out.dtype == DType::FP32 ? 1 : 0,
-                    mode == MoeEpilogue::AddResidual ? 1 : 0, v2_debug);
+                ggml_decode_down_kernel<1><<<v2d_grid, dn_threads, v2d_smem, stream>>>(
+                    products, hidden, intermediate, banks, ids_ptr, v2coef, top_k, experts,
+                    subset.kind, mask_ptr, out.data, out.dtype == DType::FP32 ? 1 : 0,
+                    mode == MoeEpilogue::AddResidual ? 1 : 0, v2_debug, dn_tile);
                 break;
             default:
-                ggml_decode_down_kernel<2><<<v2d_grid, 256, v2d_smem, stream>>>(
-                    products, hidden, intermediate, banks, ids_ptr,
-                    static_cast<const float*>(coefficients.data), top_k, experts, subset.kind,
-                    mask_ptr, out.data, out.dtype == DType::FP32 ? 1 : 0,
-                    mode == MoeEpilogue::AddResidual ? 1 : 0, v2_debug);
+                ggml_decode_down_kernel<2><<<v2d_grid, dn_threads, v2d_smem, stream>>>(
+                    products, hidden, intermediate, banks, ids_ptr, v2coef, top_k, experts,
+                    subset.kind, mask_ptr, out.data, out.dtype == DType::FP32 ? 1 : 0,
+                    mode == MoeEpilogue::AddResidual ? 1 : 0, v2_debug, dn_tile);
                 break;
             }
         } else {
