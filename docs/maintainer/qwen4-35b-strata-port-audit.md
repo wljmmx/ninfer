@@ -1690,3 +1690,39 @@ PPL 六位小数完全相同 ⇒ v2 累加顺序差异不到影响 PPL 的量级
 ② 小内核合并（hc mix 88 次、bf16 gemv 85 次、q8 simt 120 次、routing 40 次等，2–8 µs/次，
 均位于 CUDA graph 内）需要模型相关融合；④ prefill ≥9k 需要 K-quant tensor-core MMA，另加
 MTP/DFlash2/vision 的 loader/kernel 收尾。两者均为独立大项，下一批实现。
+
+## 45. 与 q4 系参考的逐核对比（2026-12-10 round 29）
+
+### 45.1 两臂条件
+
+| 项 | 35B（本 campaign artifact） | q4 系参考 `qwen3_8_flash_next_iq3xxs_v6.ninfer` |
+|---|---|---|
+| 层数 | 40 | 48 |
+| 专家内核 | GGML bf16-dot decode-v2（本 campaign 改） | groupwise/token 家族（q4 系） |
+| cache | 19700 | 17000（19700 在 capture 下报错） |
+| decode | **118.7–119.1 t/s** | 95–96 t/s |
+| marginal | **8.08 ms/token** | 10.59 ms/token |
+
+### 45.2 每层归一化（µs/层）
+
+| 族 | 35B | q4 参考 | 差 |
+|---|---|---|---|
+| MoE gate/up | 43.5 | 34.4 + pair-tail 17.9 = 52.3 | 我们更快 |
+| **MoE down** | **39.0** | **21.7** | **我们 1.8× 慢** |
+| MoE 合计 | 82.5 | 74.0 | +11.5% |
+| dense/q8 gemv | 33.0 | linear_group 37.7 + linear 8.8 | 我们更快 |
+| q5 rowsplit simt | 16.0 | 21.2 | 我们更快 |
+| hc mix | 14.3 | 19.4 | 我们更快 |
+| bf16 gemv (hc down) | 12.5 | 17.7 | 我们更快 |
+| routing | 4.5 | 15.6 | 我们更快 |
+| hc norm / gdn rec | 4.3 / 3.5 | 4.8 / 4.2 | 持平 |
+
+### 45.3 结论
+
+- **唯一落后项是 MoE down**（39 vs 21.7 µs/层）。参考的 `token_down` 形态：一 warp 一路由 ×
+  Rows 行 ILP × fp32 激活寄存器 × uint4 量化字读取；我们的 down 是 warp=一行、Rows=1、bf16
+  products。把 down 做到 22 µs/层可省 ~0.68 ms/token（≈125 t/s）。
+- MoE 侧「小内核合并」在引擎层已默认完成：一层三段 expand 合并为一次 launch
+  （`NINFER_EXPAND_GROUP=1`，40 inst/token = 1/层）。
+- hc/gdn 侧 ~1.9 ms/token 的 330 次小内核需模型相关融合；首选 `mix up_mma` 与其
+  `DownOutput` bf16 gemv 合并（预期 0.3–0.4 ms），norm 折进 mix 输入加载次之。

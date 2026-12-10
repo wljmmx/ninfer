@@ -539,6 +539,38 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.37" checked>
+  <div class="body"><div class="t"><span class="id">S1.37</span>与 q4 系参考的逐核对比：只剩 MoE down 落后（39 vs 21.7 µs/层）；小内核在引擎层已合并</div>
+  <div class="d">同一 binary、同一 cache 环境下把 qwen4exp/q4 系参考 artifact
+  <code>qwen3_8_flash_next_iq3xxs_v6.ninfer</code>（48 层、groupwise/token 内核）跑出 marginal
+  <b>10.59 ms/token</b>（decode 95–96 t/s @ cache 17000；它上不了 19700，capture 限制同前），
+  与 35B（8.08 ms/token、40 层、118.7 t/s）逐核对比。</div>
+  <div class="ev"><b>每层归一化（µs/层，括号为占各自 token 的比例）</b><br>
+  <table>
+  <tr><th>族</th><th>35B（本次优化后，40 层）</th><th>q4 系参考（48 层）</th><th>结论</th></tr>
+  <tr><td>MoE gate/up</td><td>43.5（21.5%）</td><td>34.4＋swiglu tail 17.9 = 52.3</td><td>我们更快</td></tr>
+  <tr><td><b>MoE down</b></td><td><b>39.0（19.3%）</b></td><td><b>21.7</b></td><td><b>我们慢 1.8×（唯一短板）</b></td></tr>
+  <tr><td>MoE 合计</td><td>82.5（40.8%）</td><td>74.0（33.5%）</td><td>差 11.5%，几乎全在 down</td></tr>
+  <tr><td>dense/attention q8 gemv</td><td>33.0（16.3%）</td><td>linear_group 37.7＋linear 8.8</td><td>我们更快</td></tr>
+  <tr><td>q5 rowsplit simt</td><td>16.0（7.9%）</td><td>21.2（9.6%）</td><td>我们更快</td></tr>
+  <tr><td>hc mix</td><td>14.3（7.1%）</td><td>19.4（8.8%）</td><td>我们更快</td></tr>
+  <tr><td>bf16 gemv（hc down）</td><td>12.5（6.2%）</td><td>17.7（8.0%）</td><td>我们更快</td></tr>
+  <tr><td>routing</td><td>4.5（2.3%）</td><td>15.6（7.1%）</td><td>我们更快</td></tr>
+  <tr><td>hc norm / gdn recurrent</td><td>4.3 / 3.5</td><td>4.8 / 4.2</td><td>持平</td></tr>
+  </table>
+  ⇒ <b>除 MoE down 外，我们每个族都更快</b>；把 down 打到 22 µs/层即可省 ~0.68 ms/token
+  （≈125 t/s）。参考的 token_down 设计正是我们缺的：一 warp 一路由 × Rows 行 ILP × fp32 激活
+  寄存器 × uint4 量化字读取（我们 down 现在是 warp=一行、Rows=1、bf16 products）。
+  <br><b>小内核合并</b>：MoE 侧引擎已默认「一层的三段 expand 合并为一次 launch」
+  （<code>NINFER_EXPAND_GROUP=1</code> 默认，日志 <code>[experts] expand: one launch per layer's
+  three runs</code>），故 40 inst/token = 1/层已达成。hc/gdn 侧（mix 81 次、bf16 gemv 80 次、
+  q8 simt 120 次、norm 80 次，合计 ~1.9 ms）需模型相关融合：首选把
+  <code>mix up_mma</code>（写 scratch activation）与其后的 <code>DownOutput</code> bf16 gemv
+  合成一个 kernel（省 ~0.3–0.4 ms），其次把 hc norm 折进 mix 的输入加载。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
   <div class="d">同一 binary 跑仓库既有 qwen4exp 系参考 artifact
