@@ -379,3 +379,9 @@ trunk40/pack/MTP rt、复现参考数字；**S3**=接入 ninfer；**S4**=目标�
 | D3.14 | 新增 | 通用 dense native linear（`native_mmvq` 子集，Q8_0/Q4_0 先行） | — |
 | D3.15 | 新增 | MTP/DFlash2 原生格式（MTP Q8_0、DFlash2 Q4_0/Q8_0）对应新内核 | — |
 | D4.1a | 修正 | MTP 蓝图按 0.2.29 `mtp_qwen4_rt.py` 语义；norm 必须存 HF gain−1（v5_e2 证据：−0.764/+3.788/+2.677 均差 1）；此前 12.1% acceptance 疑似主因 | — |
+
+## MTP 实测（2026-12-10 round 4b）
+
+| 编号 | 状态 | 结论 | 提交 |
+|---|---|---|---|
+| MTP-1 | 进行中 | `--spec mtp` 已跑通（关 CUDA graph）：窗口2 acceptance 12.1%（12/99、len 1.24），窗口4 3.3%（11/332、len 1.13）；norm 存“gain−1”反而更差（665→254 tok/s prefill 也异常）⇒ 存在更大映射/运行时错误，下一轮用 teacher-forcing 逐段排查；MTP Q8_0 最终保留原字节 + 新内核（D3.15） | 本轮 |

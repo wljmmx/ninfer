@@ -467,7 +467,11 @@ a:hover{text-decoration:underline}
   <div class="d">published sidecar（<code>mtp-Qwen4-35B-A3B-Q8_0.gguf</code>，blk.40 + nextn.*）或 artifact 内 MTP 块；把
   fc_embedding = eh_proj[:, :N] / fc_hidden = eh_proj[:, N:]，hc_attn/hc_ffn → hyper_connection，nextn.hc_head_* →
   hyper_connection_mixer，shexp → shared_expert，256 Q8_0 专家切 native blob（0.86 GB）。</div>
-  <div class="ev"><b>蓝图完成，待实现</b>（审计 §14）：引擎 MTP bindings 已从同族
+  <div class="ev"><b>已跑通，低 acceptance 待查</b>（审计 §14/§15.5）：按 0.2.29 `mtp_qwen4_rt.py` 语义建出
+  MTP 组件并跑通 <code>--spec mtp --no-cuda-graph</code>（窗口 2：acceptance 12.1%；窗口 4：3.3%），
+  norm 存 gain−1 反而更差 ⇒ 映射/运行时仍有问题，需 teacher-forcing 逐段排查。MTP 的 Q8_0 最终要按
+  D3.15 保留原字节并接新内核。原蓝图（引擎 MTP bindings/侧车映射）见审计 §14。
+  <br><br><b>原蓝图：</b>引擎 MTP bindings 已从同族
   <code>qwen3_8_flash_next_v5_e2.ninfer</code> 的 mtp 组件完整反推（34 bindings / 25 uses / 7 键 config，
   config 与几何无关可直接复制）；侧车 32 tensors 的逐项映射、目标格式（q8 专家/共享专家、q5 HC、q4 query/key、
   bf16 stem/norms）与 nextn 特殊项（eh_proj 列 split → fc_embedding/fc_hidden、hc_head→final_hc）已列表。

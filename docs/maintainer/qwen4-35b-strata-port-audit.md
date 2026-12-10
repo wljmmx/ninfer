@@ -683,3 +683,31 @@ groupwise-int 格式（q4_g64/q5_g64）。它证明了“专家走 native 路径
   首要疑似原因（上游 40.3%）。
 - 待办：acceptance 复测；MTP 当前与 CUDA graph 冲突（draft 的 stream sync 不能在 capture 中）需在 D4.2 解决；
   MTP 的 Q8_0 专家/attention 要按 D3.15 走新内核，不再转 q8_g32。
+
+### 15.5 MTP norm 约定实验（本轮实测）
+
+| 产物 norm 存法 | draft 窗口 | acceptance | acceptance length | 备注 |
+|---|---|---|---|---|
+| sidecar 原值（HF gain 原样） | 2 | **12.1%**（12/99） | 1.24 | 首测；此时 `--spec mtp` 可跑（关图） |
+| **HF gain − 1（引擎 offset 形式）** | 4 | **3.3%**（11/332） | 1.13 | 反而更差；prefill 也从 665→254.6 tok/s |
+
+结论：单纯按“引擎 unit-offset norm 要存 gain−1”的推断**没有解释低 acceptance**，反而变差 ⇒
+至少部分 MTP 参数的 norm 语义与推断不同（或存在更大的映射错误掩盖了 norm 影响）。上游
+`mtp_qwen4_rt.py` 是**原样存 gain**、其 Flash-Next drafter 运行时按原值用；我们的 draft 程序
+（`text.cpp::mtp_hc_stem/tail`）中：
+- `ops::rmsnorm(emb, mtp/embedding_norm, eps, true, …)` 与 `ops::rmsnorm(hidden, mtp/hidden_norm, …, true, …)`
+  明确带 `true`（unit offset）；
+- query/key norm 同样 `rmsnorm(..., true)`；
+- 但块内 `post_attention_norm` / `final_norm` 走 `ops::hc_combine_norm(...)`（hc 形态的 norm），
+  其是否加 1 需查 hc 内核实现（`qwen3_8_flash/execution/hc.cpp` + CUDA hc 内核），不能一概而论。
+
+下一轮 MTP 调试顺序：
+1. 对每个 norm 参数分别按“原值 / gain−1”两种存法做 2^k 组合（先按 op 分组：stem 两个 rmsnorm、
+   query/key norm、hc_combine_norm 的 post/final norm、块内 hc norm）；
+2. 用 teacher-forcing 对比法定位：把目标模型已生成的 token 序列喂给 drafter，比较 draft logits 与
+   目标 logits 的 KL/top-1，逐段（stem→attn→hc→ffn→final）排查，而不是只看最终 acceptance；
+3. 核对 `mtp_uses_from_text` 派生的 uses 是否与 0.2.29 的 mtp_qwen4_rt 语义一致；
+4. 之后按 D3.15 把 MTP 的 Q8_0 保留原字节并接新 native 内核，再做 acceptance。
+
+本轮另外确认：MTP 的 Q8_0→q8_g32 转码在数学上是逐字节等价的（32 组 fp16 scale + int8 码），
+但按红线段它不是最终形态（D3.15 改为保留 `ggml_q8_0` + 新内核）。
