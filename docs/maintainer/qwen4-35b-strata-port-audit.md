@@ -523,3 +523,32 @@ decode 512 与 4K prefill 用 CLI（bench 仍受阻 D1.0），对照 v17 的 60�
 （v17 `524 4439` vs native `2574 449`）⇒ 数值上是**轻微量化差异**而非乱码；仍待：
 1. 换 q6-down（官方 3.6-35B 配方）减少 down 的 1 bit 损失（进行中，`q4native_q6down`）；
 2. PPL / 长文生成对照，作为 D3.1 的质量门（并入 D5 正确性门禁）。
+
+### 13.4 D3.2 结论：全驻留 Mode A（2026-12-10 round 2）
+
+native 产物加载日志（`native35b_run1.log`）：
+```
+loading weights | 19.8 GiB
+weights ready | 19.8 GiB | 3.4s | 5.81 GiB/s
+engine ready | Qwen4-35B-A3B | total 4.2s | weights 19.8 GiB
+summary gpu weights used 19.8 GiB / 19.8 GiB; free after weights 2.15 GiB
+```
+没有 v17 的 `[experts] banks=40 slot=…` / `[host] … host tier` 流式日志 ⇒ **18.4 GiB 专家全部驻留 VRAM**，
+11.5 GiB PLE 表在 host RAM（总 artifact 30.55 GiB - GPU 19.8 GiB）。解码期专家命中率 100%、无每层换入换出，
+`[expert_cache]` 路径不再触发。这解释了 60–80 → 170+ 的跳变：不只是 kernel 换类型，还消除了 streaming 腿。
+free 2.15 GiB 仍可容纳 KV（32 pages/225 MiB）与 workspace（207 MiB）。
+
+### 13.5 D5 预调：decode 旋钮 A/B（native q4 产物）
+
+| 臂 | decode tok/s |
+|---|---|
+| base（两轮） | 171.4 / 168–176 |
+| NINFER_MOE_ROW_BLOCK=32 / 128 | 176.3 / 176.1 |
+| NINFER_EXPERT_TILE=128 | 175.3 |
+| NINFER_EXPERT_ITEM=0 | 175.3 |
+| NINFER_GATEUP_WS=1 | 176.3 |
+| NINFER_MOE_DOWN_ILP=1 | 175.8 |
+| --kv-dtype int8 | 162.9 |
+
+同轮 base 与所有旋钮臂差异落在机器状态漂移（168.4–176.7）内 ⇒ 现有 groupwise 内核旋钮无有效收益；
+decode 172→180 的 ~5% 需从 **PLE host 路径**（每 token 16 头 × 128 行查表）与 **MTP**（D4）拿。

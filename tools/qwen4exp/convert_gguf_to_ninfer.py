@@ -1674,7 +1674,7 @@ def encode_q6_row_split(codes, scales, rows: int, width: int) -> bytes:
     scale_off = high_off + (high_bytes + 255) // 256 * 256
     payload = bytearray(scale_off + rows * scale_row)
 
-    unsigned16 = codes.astype(np.int16) & 0x3F
+    unsigned16 = codes.astype(np.int16) & 0x0F
     base = (unsigned16[:, :, 0::2] | (unsigned16[:, :, 1::2] << 4)).astype(np.uint8)
     payload[:base_bytes] = base.reshape(rows, -1).tobytes()
 
@@ -2095,7 +2095,14 @@ def _row_split_planes(fmt: str, rows: int, cols: int) -> dict:
     k_pad = (cols + 127) // 128 * 128
     groups = k_pad // group
     base_row = groups * (group // 2)
-    high_row = 0 if fmt == "q4_g64_fp16" else groups * (group * 1 // 8)
+    if fmt == "q4_g64_fp16":
+        high_row = 0
+    elif fmt == "q5_g64_fp16":
+        high_row = groups * (group * 1 // 8)
+    elif fmt == "q6_g64_fp16":
+        high_row = groups * (group * 2 // 8)
+    else:
+        raise ValueError(f"row_split planes: unsupported expert format {fmt}")
     scale_row = groups * 2
     base_bytes = rows * base_row
     high_off = (base_bytes + 255) // 256 * 256
@@ -2136,9 +2143,16 @@ def requant_object_streaming(obj, target: str, rows_per_chunk: int = 65536) -> b
     payload = bytearray(planes["payload"])
     cols_per_group = 64
     groups = planes["groups"]
-    qmax = 7.0 if target == "q4_g64_fp16" else 15.0
-    lo = -8 if target == "q4_g64_fp16" else -16
-    hi = 7 if target == "q4_g64_fp16" else 15
+    if target == "q4_g64_fp16":
+        bits, qmax, lo, hi = 4, 7.0, -8, 7
+    elif target == "q5_g64_fp16":
+        bits, qmax, lo, hi = 5, 15.0, -16, 15
+    elif target == "q6_g64_fp16":
+        bits, qmax, lo, hi = 6, 31.0, -32, 31
+    else:
+        raise ValueError(f"requant: unsupported expert format {target}")
+    high_bits = bits - 4
+    mask = (1 << bits) - 1
     qtype = getattr(Q.GGMLQuantizationType, obj.src_type)
     with open(obj.src.path, "rb", buffering=0) as src:
         for start in range(0, rows, rows_per_chunk):
@@ -2157,9 +2171,16 @@ def requant_object_streaming(obj, target: str, rows_per_chunk: int = 65536) -> b
             base = (unsigned[:, :, 0::2] | (unsigned[:, :, 1::2] << 4)).astype(np.uint8)
             base_off = start * planes["base_row"]
             payload[base_off:base_off + n * planes["base_row"]] = base.reshape(n, -1).tobytes()
-            if planes["high_row"]:
-                upper = ((codes.astype(np.int32) & 0x1F) >> 4).astype(np.uint8).reshape(n, groups, 8, 8)
-                high = (upper * (1 << np.arange(8, dtype=np.uint8))).sum(-1).astype(np.uint8)
+            if high_bits:
+                upper = ((codes.astype(np.int32) & mask) >> 4).astype(np.uint8)
+                if high_bits == 1:
+                    unpacked = upper.reshape(n, groups, 8, 8)
+                    weights = (1 << np.arange(8, dtype=np.uint8)).astype(np.uint8)
+                    high = (unpacked * weights).sum(-1).astype(np.uint8)
+                else:  # 2 extra bits: four codes per byte, code k at bit 2*k
+                    unpacked = upper.reshape(n, groups, cols_per_group // 4, 4)
+                    weights = (1 << (2 * np.arange(4, dtype=np.uint8))).astype(np.uint8)
+                    high = (unpacked * weights).sum(-1).astype(np.uint8)
                 high_off = planes["high_off"] + start * planes["high_row"]
                 payload[high_off:high_off + n * planes["high_row"]] = high.reshape(n, -1).tobytes()
             scales = scale[:, :, 0].astype(np.float16)

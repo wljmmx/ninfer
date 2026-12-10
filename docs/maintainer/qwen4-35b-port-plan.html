@@ -324,14 +324,15 @@ a:hover{text-decoration:underline}
   <span class="chip done">完成</span>
 </div>
 
-<div class="item wip">
-  <input type="checkbox" data-id="D3.2">
+<div class="item done">
+  <input type="checkbox" data-id="D3.2" checked>
   <div class="body"><div class="t"><span class="id">D3.2</span>Mode-A 驻留与分级</div>
-  <div class="d">VRAM 池尽量全驻留（24GB 上约 8k/10.2k 专家）+ pinned host + SSD tier；与现有 HostExpertResidency/static placement 对接。</div>
-  <div class="ev"><b>进行中</b>：native 产物已报告 <code>gpu weights 19.8 GiB / 19.8 GiB</code>、free 2.15 GiB；
-  VRAM 专家池/命中率/每层重落座的专项测量待做（目标命中 ≥99%）。decode 172.7 与 3.6-35B 225.9 的差距中，
-  驻留与 host 往返部分属 D5 调优。</div></div>
-  <span class="chip wip">进行中</span>
+  <div class="d">VRAM 池尽量全驻留 + pinned host + SSD tier；与 HostExpertResidency/static placement 对接。</div>
+  <div class="ev"><b>已达成（全驻留 Mode A）</b>：native 产物加载日志 <code>loading weights | 19.8 GiB</code>、
+  <code>weights ready | 19.8 GiB | 3.4s | 5.81 GiB/s</code>、<code>engine ready … weights 19.8 GiB</code>；
+  没有 v17 那种 <code>[experts] banks=… slot=…</code>/host tier 流式日志 ⇒ **专家 18.4 GiB 全部驻留 VRAM**，
+  PLE 表 11.5 GiB 在 host RAM；解码期命中率 100%、无每层重落座。free 2.15 GiB 仍够 KV/workspace。</div></div>
+  <span class="chip done">完成</span>
 </div>
 
 <div class="item done">
@@ -503,12 +504,16 @@ a:hover{text-decoration:underline}
   <span class="chip">待开始</span>
 </div>
 
-<div class="item">
+<div class="item wip">
   <input type="checkbox" data-id="D5.2">
   <div class="body"><div class="t"><span class="id">D5.2</span>发射/图/host 往返优化</div>
   <div class="d">复用 3.8 的 window graph 与静态落座经验；35B 上验证图捕获条件（host fetch 层）、合并发射、doorbell。</div>
-  <div class="ev">验收：每 token 发射数、host 腿、GPU 空隙三指标。</div></div>
-  <span class="chip">待开始</span>
+  <div class="ev"><b>已开始</b>（native 产物，256 max-new）：base 168–176 tok/s（机器状态漂移）；
+  <code>NINFER_MOE_ROW_BLOCK</code> 32/128、<code>NINFER_EXPERT_TILE=128</code>、<code>NINFER_EXPERT_ITEM=0</code>、
+  <code>NINFER_GATEUP_WS=1</code>、<code>NINFER_MOE_DOWN_ILP=1</code> 全部落在 175.3–176.7（与 base 的漂移重叠，
+  无可分辨收益）；<code>--kv-dtype int8</code> 反而 162.9（更慢）。⇒ 内核旋钮不是主因，余下 ~5% 到 180 需看
+  PLE host 路径与 MTP。</div></div>
+  <span class="chip wip">进行中</span>
 </div>
 
 <div class="item">

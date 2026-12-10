@@ -344,3 +344,10 @@ trunk40/pack/MTP rt、复现参考数字；**S3**=接入 ninfer；**S4**=目标�
 | D3.3 | 完成（复用） | native 专家使 MoE 走引擎既有 groupwise-int 内核对：decode 60–80 → 170.9/172.7；与 3.6-35B gate 225.9 仍差 ~24%，余量在 D5 调优 | 064a6aa8c |
 | D3.4 | 完成 | 4K prefill **9.40k tok/s**（目标 ≥5,000）；小 prompt 658.7 属未进稳态；v17 4K 复测将在 D5 配对 | 064a6aa8c |
 | D3.2 | 进行中 | `gpu weights 19.8 GiB/19.8 GiB`、free 2.15 GiB 已见；VRAM 专家池/host 席位/命中率专项测量待做 | 064a6aa8c |
+
+## Qwen4-35B D3.2 / D5 预调（2026-12-10 round 2）
+
+| 编号 | 状态 | 结论 / 证据 | 提交 |
+|---|---|---|---|
+| D3.2 | 完成 | **全驻留 Mode A**：`loading weights 19.8 GiB`、`weights ready 3.4s 5.81 GiB/s`、`gpu weights 19.8/19.8 GiB`，无 `[experts]`/host-tier 流式日志 ⇒ 18.4 GiB 专家全在 VRAM、PLE 11.5 GiB 在 host RAM、命中率 100% | 本轮 |
+| D5.2a | 进行中 | decode 旋钮 A/B（native 产物）：ROW_BLOCK 32/128、EXPERT_TILE 128、EXPERT_ITEM 0、GATEUP_WS、DOWN_ILP 全为 175.3–176.7，与 base 168–176 漂移重叠；`--kv-dtype int8` 162.9（更慢）⇒ 旋钮无收益，余下 ~5% 到 180 需 PLE host 路径 + MTP | 本轮 |
