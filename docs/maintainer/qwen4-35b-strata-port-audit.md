@@ -1434,3 +1434,50 @@ v4 的 ids 与基线在前 2 个 token 一致、其后为 ULP 累加顺序漂移
 - 剩余差距：180 / 96.7 ≈ **1.86×**；下一步同口径处理 gate/up（grid 已 128 CTA，SM 待测）与
   非 MoE 小内核（q8 gemv 30 次/token、q5 simt 31、hc mix 81、bf16 gemv 80）。
 - 「87 tok/s / 111 tok/s」两次快读数均来自写行数或 slot 映射的 bug，已作废并记录。
+
+## 37. 占用率优化后的逐核账与 geometry 扫描（2026-12-10 round 21）
+
+### 37.1 marginal（nsys，K4/K32 相减，v2 全开）
+
+总 GPU **9.97 ms/token**（改前 14.38）：
+
+| 族 | ms/token | inst/token | 备注 |
+|---|---|---|---|
+| gate/up | 2.97 | 40 | 74 µs/层（两类型 launch 合计） |
+| down | 2.32 | 40 | 58 µs/层 |
+| **MoE** | **5.29** | | |
+| q8_a16 gemv | 1.30 | 40 | |
+| q5_rowsplit gemm simt | 0.68 | 31 | |
+| hc mix | 0.56 | 81 | |
+| bf16_a16 gemv | 0.51 | 80 | |
+| q8_a16 simt | 0.25 | 80 | |
+| hc norm | 0.17 | 80 | |
+| routing select | 0.16 | 40 | |
+| 其余 | ~0.7 | | |
+| **非 MoE** | **4.68** | | |
+
+### 37.2 geometry 扫描（v2 全开，64-token decode）
+
+| up tile/threads | down tile/threads | decode |
+|---|---|---|
+| 32 / 256 | 8 / 256 | **93.9（默认）** |
+| 16 / 128 | 8 / 256 | 93.8 |
+| 8 / 128 | 8 / 256 | 93.0 |
+| 8 / 256 | 8 / 256 | 91.7 |
+| 32 / 256 | 4 / 128 | 67.3 |
+| 8 / 128 | 4 / 128 | 67.4 |
+
+down 4 行/128 线程的退化说明 128 线程下 staging/occupancy 不匹配，默认维持 u32/256 + d8/256。
+墙速多次 93.9–96.7 tok/s。
+
+### 37.3 下一杠杆：每层 segment 数
+
+ncu 单 launch：gate 20.35 µs、down 18.88 µs。若每层 1 个 segment，MoE ≈40×39 µs ≈ **1.6 ms/token**；
+实测 5.29 ms ⇒ **每层 3 个 segment 把 MoE 放大约 3×**。
+
+segment 的来源：静态放置 `[static-placement] bank=N seats=217/217/186`。专家池统一按最宽 entry 定价
+slot（`expert_stream.cpp:227` 注释"every bank at ONE slot size"）：30720 × 917504 B = **26.25 GiB > 24 GB**，
+每层 256 个专家中 39–70 个被挤到 host tier；同一层的 8 个路由专家一旦跨 tier 就拆成多个 segment。
+
+下一步：按 bank 定价 slot（或按 bank repack 减小最宽 entry）把 seats 提到 256 ⇒ 每层一次 launch；
+预计 MoE 5.29→~2 ms、decode ~140 t/s 量级。之后再处理非 MoE 4.68 ms。

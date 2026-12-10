@@ -392,6 +392,24 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.29" checked>
+  <div class="body"><div class="t"><span class="id">S1.29</span>优化后逐核账：MoE 5.29 / 非 MoE 4.68 ms/token；下一杠杆是 segment 数</div>
+  <div class="d">占用率优化后再做 nsys marginal（K4/K32 相减，v2 全开）：总 GPU <b>9.97 ms/token</b>
+  （改前 14.38）。逐族（每 token / 每层）：gate/up <b>2.97 ms（74 µs/层）</b>、down <b>2.32 ms（58 µs/层）</b>
+  ⇒ MoE <b>5.29 ms</b>；非 MoE <b>4.68 ms</b>：q8 gemv 1.30、q5 rowsplit simt 0.68、hc mix 0.56、
+  bf16 gemv 0.51、q8 simt 0.25、hc norm 0.17、routing 0.16、其余 ~0.7。</div>
+  <div class="ev"><b>geometry 扫描</b>（均 v2 开）：u32/256+d8/256 = <b>93.9</b>（当前默认）、u16/128 93.8、
+  u8/128 93.0、u8/256 91.7；down 改 d4/128 反而掉到 67.3，故维持默认。墙速多次 93.9–96.7 tok/s。<br>
+  <b>下一杠杆（按账）</b>：ncu 单 launch gate 20.35 µs / down 18.88 µs，若每层 1 个 segment 则 MoE ≈1.6 ms/token；
+  实测 5.29 ms ⇒ <b>每层 3 个 segment 把 MoE 放大约 3×</b>。segment 源于静态放置的
+  <code>seats=217/217/186</code>：专家池统一按最宽 entry 定价 slot（30720×917504 B = 26.25 GiB &gt; 24 GB），
+  每层 256 个专家中 39–70 个被挤到 host tier，同一层 8 个路由专家跨 tier 即拆段。下一个专项：
+  按 bank 定价 slot（或按 bank repack 减小最宽 entry）把 seats 提到 256 ⇒ 每层一次 launch，
+  预计 MoE 5.29→~2 ms、decode 到 ~140 t/s 量级。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
   <div class="d">同一 binary 跑仓库既有 qwen4exp 系参考 artifact
