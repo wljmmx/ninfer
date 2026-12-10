@@ -375,6 +375,23 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.28" checked>
+  <div class="body"><div class="t"><span class="id">S1.28</span>decode-v2 占用率优化落地：down 125.7→18.9 µs（SM 4.6%→29.5%）、decode 67.8→96.7 tok/s</div>
+  <div class="d">按 S1.27 的三条杠杆实现并实测：<br>
+  · down 改 <b>8 行/CTA、warp=一行</b>（grid 256 CTA），有效 slot 列表由 thread0 一次算好，
+    warp 只做自己的行；<br>
+  · 两个 v2 内核加 <code>__launch_bounds__(256, 4)</code>（ncu：occupancy_limit_registers=4 block/SM）；<br>
+  · gate/up 行 tile 默认 64→32（grid 128 CTA），compact valid-slot staging 保留。</div>
+  <div class="ev"><b>ncu（decode 段同一 launch）</b>：down <b>125.7 → 18.88 µs</b>、DRAM 4.42→2.93 MB、
+  <b>SM 4.58% → 29.49%</b>、occupancy 2→4 block/SM —— 正好落在 S1.27 的验收线内（≤90 µs、≥25%）。
+  <b>墙速</b>（cache 19700，64 token）：base 67.8 vs v2 96.7 / 96.2（两次）⇒ <b>+42%</b>。
+  注意 v2 ids 与基线存在累加顺序导致的 ULP 漂移（第 3 个 token 起），默认仍关闭
+  （<code>NINFER_GGML_UP_V2</code>/<code>NINFER_GGML_DOWN_V2</code>）；下一步做 logits/PPL 数值门禁，
+  通过后转默认。剩余差距：180/96.7 ≈ 1.86×，下一步同样口径处理 gate/up 与非 MoE 小内核。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
   <div class="d">同一 binary 跑仓库既有 qwen4exp 系参考 artifact

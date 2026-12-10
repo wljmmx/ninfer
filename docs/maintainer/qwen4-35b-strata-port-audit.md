@@ -1404,3 +1404,33 @@ SM 与 L2 都在工作。
 口径：同一 ncu 命令；目标 down ≤90 µs/层、SM ≥25%。
 
 > 附注：同日一次"87 tok/s"的 decode 读数是 down tile 写半行（8/16）的 bug，已回退，不作为证据。
+
+## 36. decode-v2 占用率优化落地（2026-12-10 round 20）
+
+### 36.1 三刀与实测
+
+| 改动 | 内容 |
+|---|---|
+| down 网格 | 8 行/CTA（warp=一行，grid 256 CTA）；有效 slot 由 thread0 一次枚举进 shared，warp 只算自己的行 |
+| 常驻块数 | 两个 v2 内核 `__launch_bounds__(256, 4)`；ncu `launch__occupancy_limit_registers = 4 block` |
+| gate tile | 默认 64→32 行/CTA（grid 128 CTA） |
+
+ncu（decode 段，同一 launch 口径，cache 19700）：
+
+| 指标 | 改前（S1.27） | 改后 |
+|---|---|---|
+| down duration | 125.7 µs | **18.88 µs** |
+| DRAM read | 4.42 MB | 2.93 MB |
+| SM throughput | 4.58% | **29.49%** |
+| occupancy limit | 2 block/SM | **4 block/SM** |
+
+墙速（64 token decode，两次）：base **67.8** vs v2 **96.7 / 96.2 tok/s** ⇒ **+42%**。
+（一次中间版本 v3c 曾报 111 tok/s，但 ids 从第 1 个 token 就错，判定 bug 并重写为当前 v4；
+v4 的 ids 与基线在前 2 个 token 一致、其后为 ULP 累加顺序漂移。）
+
+### 36.2 状态与下一步
+
+- v2 仍为 opt-in（`NINFER_GGML_UP_V2` / `NINFER_GGML_DOWN_V2`）：需先过 logits/PPL 数值门禁再转默认。
+- 剩余差距：180 / 96.7 ≈ **1.86×**；下一步同口径处理 gate/up（grid 已 128 CTA，SM 待测）与
+  非 MoE 小内核（q8 gemv 30 次/token、q5 simt 31、hc mix 81、bf16 gemv 80）。
+- 「87 tok/s / 111 tok/s」两次快读数均来自写行数或 slot 映射的 bug，已作废并记录。
