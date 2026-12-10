@@ -252,6 +252,31 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.7" checked>
+  <div class="body"><div class="t"><span class="id">S1.7</span>D3.13：逐层混合量化在最终文件上验证通过</div>
+  <div class="d">最终 artifact 的 text 组件保留逐层不同精度（gate/up L0–23 Q4_K、L24–39 Q5_K；down L0–15 Q5_K、
+  L16–39 Q6_K），加载无“全层一致”限制；MoE op 按**每层 bank 的实际类型**选择内核：
+  默认路径走 GGML 通用内核，<code>NINFER_GGML_NATIVE_Q8=1</code> 时 L0–23（Q4_K gate/up + Q5_K down）与
+  L24–39（Q5_K gate/up + Q6_K down）全部命中对应 vec_dot 内核。</div>
+  <div class="ev"><b>实测</b>（最终文件，64 tok）：默认 decode 54.4 / prefill 136.8 → native 59.4 / 146.3；
+  nsys 可见 <code>native_q8_*</code> 内核按层类型运行。D3.13 完成。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
+  <input type="checkbox" data-id="S1.8" checked>
+  <div class="body"><div class="t"><span class="id">S1.8</span>调优尝试 1（预量化激活/products）：实测否决并回滚</div>
+  <div class="d">把 q8_1 激活与 SwiGLU products 改成每个 MoE call 预量化一次（替代每 CTA 重复量化），
+  用一次性 device scratch 避开 CUDA graph 捕获期分配。</div>
+  <div class="ev"><b>结果</b>：kernel 时间反而变差——down 176→<b>189 µs</b>、gate_up 137→<b>149 µs</b>
+  （每 call 多两次 launch，v17 每层 3 个 stream segment ⇒ +6 launch/层）；墙速 56.3 vs 58.2。
+  <b>已回滚</b>（保持提交 ed8acf0cf 的 v1 native 内核）。结论：流式 3-segment 下“多一次 launch”比冗余量化更贵，
+  下一步要按 q4native 的 **grouped/token kernel** 形态重排（单 launch 覆盖一层/一组路由），而不是小修当前网格。
+  对照目标仍为 q4native：<code>token_gate_up</code> 131 µs/层、<code>token_down</code> 90 µs/层。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.6" checked>
   <div class="body"><div class="t"><span class="id">S1.6</span>最终文件验证：4 组件齐全、逐层精度正确、text 可跑</div>
   <div class="d">解码成功：<code>components = [text, mtp, vision, dflash2]</code>，897 objects / 35.36 GiB。

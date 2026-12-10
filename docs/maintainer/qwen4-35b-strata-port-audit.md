@@ -932,3 +932,37 @@ P5 驻留/预取 + 混合精度门禁/PPL → 发布。
   `--spec mtp` → `mtp.fc_embedding.weight: unknown tensor format: ggml_q8_0`（D3.15 native Q8_0 格式/内核）；
   `--vision` → mmproj loader（D4.10，dual patch/fused QKV split/merger 4608）；
   `--spec dflash2` → DF2P pack loader + 内核（D4.4–D4.6）。
+
+## 21. 逐层混合量化验证与调优实验（2026-12-10 round 7）
+
+### 21.1 HTML 台账修复
+
+S0/S1 两节经过多次增量 patch 后出现：S0.7/S0.6/S0.5 顺序错乱、S1.6 在 S1.5 前、正文混入 markdown
+`**bold**`（页面显示星号、后续 patch 容易错位）。已整节重写（S0.1→S0.7、S1.1→S1.6 顺序、`**` 全部转 `<b>`，
+产物描述补 vision），并校验：section 顺序 S0,S1,D0–D6,R；62 items / 62 unique data-ids；无重复元素 id；
+无未闭合标签。以后每完成一项按同一结构追加（input[data-id] + body + chip）。
+
+### 21.2 D3.13 逐层混合量化：验证通过（完成）
+
+最终 artifact 的 text 逐层类型：gate/up L0–23 Q4_K、L24–39 Q5_K；down L0–15 Q5_K、L16–39 Q6_K
+（逐层字节与 GGUF 一致，见 §20.5）。加载/运行不再要求“全层一致 groupwise 类型”：
+- 默认 GGML 路径按每层 bank 的 `type` 选通用内核；
+- `NINFER_GGML_NATIVE_Q8=1` 时，native 分支对每层按 `(gate type, down type)` 命中
+  Q4_K/Q5_K/Q6_K 三套 vec_dot（`native_q8_banks` 对每层判定）。
+实测（最终文件，64 tok）：decode 54.4→59.4、prefill 136.8→146.3；nsys 中 `native_q8_*` 按层类型运行。
+
+### 21.3 调优尝试 1：预量化激活/products（否决）
+
+动机：每 CTA 重复量化（gate 4 KB/CTA ×1024 CTA；down 8 KB/CTA ×512 CTA）看似浪费。实现：
+一次性 device scratch + 两个量化 kernel（x、products），native kernels 改为读预量化 q8_1。
+结果（最终文件，32 tok nsys）：`native_q8_down` 176→**189 µs**、`native_q8_gate_up` 137→**149 µs**；
+墙速 56.3 vs 58.2 → **回滚**（scratch 也避免 CUDA graph 捕获期分配失败：改用一次性 cudaMalloc，
+首次 eager 调用时分配）。原因：v17/final 每层 3 个 stream segment，每个 MoE call 多 2 次 launch ⇒
+每层 +6 launch，launch 延迟成本超过被移除的量化读取。
+
+### 21.4 下一步（按 q4native 形态调优）
+
+1. **grouped/token kernel 重排**：仿 q4native `token_gate_up`/`token_down`（单 launch 覆盖一层或一组路由、
+   激活在 CTA 内复用、down 用 per-route 贡献 + 末尾 reduce），目标 q4native 131/90 µs/层；
+2. 前提是**减少 stream segment 数**（接近全驻留 + 预取，见 S0.4），否则每层 3 段先天 3× launch；
+3. prefill 方向：D3.4 移植 0.1.78 KQ prefill 内核（`prefill/moe_f16_kq.cu` 等），目标 ≥9k/12k。
