@@ -102,24 +102,27 @@ def decode_block(block: np.ndarray, kind: str) -> np.ndarray:
 def encode_bank(raw: bytes, shape, source_fmt: str) -> bytes:
     target, bits, block_bytes = NATIVE[source_fmt]
     n, k = int(shape[0]), int(shape[1])
-    geometry = row_split_geometry(target, shape)
-    payload = bytearray(geometry.payload_bytes)
-    base_row = geometry.base_row_bytes
+    experts = 256
+    rows_per_expert = n // experts
+    geometry = row_split_geometry(target, (rows_per_expert, k))
+    code_row = geometry.base_row_bytes
     high_row = geometry.high_row_bytes
     scale_row = geometry.scale_row_bytes
-    for start_row in range(0, n, ROW_CHUNK):
-        rows = min(ROW_CHUNK, n - start_row)
-        bpr = k // 256
-        raw_chunk = raw[start_row * bpr * block_bytes:(start_row + rows) * bpr * block_bytes]
-        x = decode_bank(raw_chunk, (rows, k), source_fmt)
+    image = rows_per_expert * (code_row + high_row + scale_row)
+    payload = bytearray(experts * image)
+    bpr = k // 256
+    for e in range(experts):
+        raw_chunk = raw[e * rows_per_expert * bpr * block_bytes:
+                        (e + 1) * rows_per_expert * bpr * block_bytes]
+        x = decode_bank(raw_chunk, (rows_per_expert, k), source_fmt)
         base, high, scale = encode_bank_planes(x, target)
-        base_off = geometry.base_offset + start_row * base_row
-        payload[base_off:base_off + len(base)] = base
+        off = e * image
+        payload[off:off + len(base)] = base
+        off += rows_per_expert * code_row
         if high_row:
-            high_off = geometry.high_offset + start_row * high_row
-            payload[high_off:high_off + len(high)] = high
-        scale_off = geometry.scale_offset + start_row * scale_row
-        payload[scale_off:scale_off + len(scale)] = scale
+            payload[off:off + len(high)] = high
+            off += rows_per_expert * high_row
+        payload[off:off + len(scale)] = scale
     return bytes(payload)
 
 
