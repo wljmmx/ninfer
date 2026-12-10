@@ -1112,7 +1112,7 @@ __global__ __launch_bounds__(256, 4) void ggml_decode_down_token_kernel(
 }
 
 template <int T>
-__global__ __launch_bounds__(256, 4) void ggml_decode_gate_up_kernel(const __nv_bfloat16* x, int hidden, int intermediate,
+__global__ __launch_bounds__(512, 2) void ggml_decode_gate_up_kernel(const __nv_bfloat16* x, int hidden, int intermediate,
                                            ExpertBanks banks, const std::int32_t* ids, int top_k,
                                            int experts, ExpertSubsetKind subset_kind,
                                            const std::int32_t* mask, __nv_bfloat16* products, int debug, int tile) {
@@ -1198,7 +1198,7 @@ __device__ __forceinline__ void ggml_row_dot_v2_pair(const std::uint8_t* row_a,
 }
 
 template <int T>
-__global__ __launch_bounds__(256, 4) void ggml_decode_down_kernel(
+__global__ __launch_bounds__(512, 2) void ggml_decode_down_kernel(
     const __nv_bfloat16* products, int hidden, int intermediate, ExpertBanks banks,
     const std::int32_t* ids, const float* coefficients, int top_k, int experts,
     ExpertSubsetKind subset_kind, const std::int32_t* mask, void* out_any, int out_fp32,

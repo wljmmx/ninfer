@@ -2228,3 +2228,15 @@ ncu（`--kernel-name regex:ggml_decode`）显示 gate_up 的 DRAM 46%、down 25%
 （19700 对照 107.6），说明"多驻留"本身不改慢路径。下一步：capture-safe 的 split read-back，
 以及用 `NINFER_HOST_ROUTE_PROBE` 把慢 launch 与 host route 一一对上，再决定 kernel 侧改造。
 
+## 61. P2 并行度 A/B 与可行性（2026-07-11 round 48）
+
+- 放宽 decode v2 内核 launch bounds 到 512 线程后 A/B（基线已回到 121.5/121.8 t/s）：
+  UP_THREADS=512 120.7、UP_TILE=16 119.4、DOWN_THREADS=512+TILE16 118.9、两者同开 113.2。
+  结论：慢 launch 不是块内并行度问题（块间 route 独立，单条慢 route 决定 launch 时长）。
+- `NINFER_HOST_ROUTE_PROBE` 与 CUDA Graph 冲突（take 需要同步），不能在 graph decode 下对账。
+- 可行性：36 GB 工件 / 24 GB 卡；专家全驻留约需 20.5 GB + dense 2.6 + KV/staging，超出 22.4 GB
+  上限约 1 GB。cache=21000 时 pool 已能容纳 30720/30720 专家，但 graph capture 在
+  `fetch_ids_only()` 的 `cudaStreamSynchronize` 上失败。
+- 下一轮：把 split read-back 改成 capture-safe，使全驻留可在 graph 下运行并复测；据结果再定
+  P2（MoE 4.6→≤1.2 ms）与 P3（dense ~3.3→1.8 ms）的投入比例。
+

@@ -798,6 +798,25 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.49">
+  <div class="body"><div class="t"><span class="id">S1.49</span>P2 并行度 A/B：512 线程无效；≥180 的可行性关键仍是“专家全驻留 + 慢 launch 尾部”</div>
+  <div class="d">把 decode v2 两个内核的 <code>__launch_bounds__(256,4)</code> 放宽到 <code>(512,2)</code> 后做 A/B
+  （cache 19700，GPU 已冷却到基线 121.5–121.8 t/s）：<br>
+  · 基线 121.5 / 121.8；<code>UP_THREADS=512</code> 120.7；<code>UP_THREADS=512,UP_TILE=16</code> 119.4；
+  <code>DOWN_THREADS=512,DOWN_TILE=16</code> 118.9；两者同时 113.2 ⇒ <b>增大 block 内并行度无收益</b>，
+  说明慢 launch 不是“块内 warps 不够”而是**单条慢 route 把整个 launch 拖长**（块间并行，不是块内）。<br>
+  <code>NINFER_HOST_ROUTE_PROBE</code> 在 graph decode 下无法完成（probe 的 take 需要同步，破坏 capture），
+  暂不能逐 launch 对账。<br>
+  <b>可行性账</b>：本工件 36 GB / 卡 24 GB，专家全驻留需 ~20.5 GB 专家 + 2.6 GB dense + KV/staging，
+  在 22.4 GB 上限内差 ~1 GB；cache=21000 的 pool 已能放满 30720 专家，但被 capture 期
+  <code>fetch_ids_only()</code> 的同步挡住。若修好 capture-safe read-back 并让全驻留成立，按 host route
+  4.8%×0.88 MB×320 route/token 估算可省 1.2–2 ms/token；否则 180 需要 P3 dense 与 MoE 本体同时压到
+  BW-bound（MoE ≤1.2 ms、dense ≤1.8 ms）才可能。下一轮优先级：capture-safe split read-back →
+  全驻留复测 → 再决定 P2/P3 的投入比例。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
