@@ -3698,9 +3698,11 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
         CUDA_CHECK(cudaGetLastError());
     } else {
         const bool native_q8_gu = native_q8_wanted(banks) && native_q8_banks(banks, hidden, intermediate);
+        // Default on (round 27 numeric gate): PPL 14.529463 identical to the legacy path and the
+        // 24-token ids prefix coincides. NINFER_GGML_UP_V2=0 opts out for the A/B.
         static const bool decode_up_v2 = [] {
             const char* value = std::getenv("NINFER_GGML_UP_V2");
-            return value != nullptr && *value != '\0' && std::strtol(value, nullptr, 10) != 0;
+            return value == nullptr || (*value != '\0' && std::strtol(value, nullptr, 10) != 0);
         }();
         const bool v2_up = decode_up_v2 && banks.gate.type >= 0 && banks.gate.type <= 2 &&
                            banks.gate.type == banks.up.type && hidden % 32 == 0 &&
@@ -3887,9 +3889,11 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
         kernel_census_note("ggml::routed_swiglu_down", tokens, down_grid.x * down_grid.y);
         // Opt-in: the route-split form measured slower (166-192 us vs 150-156 us for the slot loop),
         // because the extra launch and the reduce cost more than the saved quantisation.
+        // Default on after the round-27 numeric gate (PPL identical, 24-token ids prefix equal).
+        // NINFER_GGML_DOWN_V2=0 opts out.
         static const bool decode_down_v2 = [] {
             const char* value = std::getenv("NINFER_GGML_DOWN_V2");
-            return value != nullptr && *value != '\0' && std::strtol(value, nullptr, 10) != 0;
+            return value == nullptr || (*value != '\0' && std::strtol(value, nullptr, 10) != 0);
         }();
         const bool v2_down = decode_down_v2 && banks.down.type >= 0 && banks.down.type <= 2 &&
                              intermediate % 32 == 0;
