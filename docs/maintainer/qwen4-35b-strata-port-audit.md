@@ -1611,3 +1611,19 @@ cache 19700 + 布局默认（4 KiB slot、seat 借用）+ `NINFER_GGML_UP_V2=1`/
 ULP 漂移放大，待 logits/PPL 门禁）。
 下一步：q5 qh 的 uint2+multiply-mask 向量化（减每值指令）；或 MoE k 切分写 partial 提 grid；
 或小内核合并（hc mix 88 次、bf16 gemv 85 次、routing 40 次）。
+
+## 42. L2 预取两项实验（2026-12-10 round 26）
+
+针对 §41 的 long-scoreboard 68.8%，试了两版软件预取：
+
+| 实验 | 内容 | v2 decode |
+|---|---|---|
+| 行前预取 | gate：算当前行前 prefetch 下一行（+0/+1024/+2048 B 三条 L2 线）；down：idx==0 时 prefetch 下一行对 | **117.2**（基线 123.2） |
+| down slot 全量预取 | slot 循环前把每个有效 route 的 row-pair 前 2–3 条线全部 `prefetch.global.L2` | **121.1** |
+
+两者均无收益，已回退（工作区回到 `2bd1b30a7`）。判读：`prefetch.global.L2` 的额外指令与 cache
+竞争抵掉了收益；long-scoreboard 更有效的方向是**提高每 warp 的并行 load 数**（k 切分写 partial /
+一次取多行），而不是预取指针。
+
+当前状态不变：cache 19700 + 布局默认 + `UP_V2/DOWN_V2=1` = **123.2 t/s**（base 111.6；
+v2 ids 仅首 token 与基线相同，待 logits/PPL 门禁）。

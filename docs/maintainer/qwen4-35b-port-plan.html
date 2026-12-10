@@ -483,6 +483,24 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.34" checked>
+  <div class="body"><div class="t"><span class="id">S1.34</span>L2 预取两项实验均回退；维持 123.2 t/s</div>
+  <div class="d">针对 ncu 的 long-scoreboard 69%：<br>
+  · <b>行前预取</b>（gate 每 warp 在算当前行前 prefetch 下一行 3 条 L2 线；down 在 idx==0 时
+  prefetch 下一行对）→ v2 <b>117.2</b>（基线 123.2），更慢；<br>
+  · <b>down slot 全量预取</b>（slot 循环前把每个有效 route 的 row-pair 前几条线全部 prefetch）→
+  v2 <b>121.1</b>，仍不及基线。<br>
+  两项均 no-gain，已回退（工作区回到 <code>2bd1b30a7</code>）。</div>
+  <div class="ev"><b>判读</b>：在这个工作集下 L2 预取没有收益——<code>prefetch.global.L2</code> 的
+  额外指令与 cache 竞争把收益抵掉；long-scoreboard 的更有效解法是<b>提高每 warp 的并行 load 数
+  （k 切分写 partial / 一次取多行）</b>，而不是预取指针。<br>
+  当前状态不变：cache 19700 + 布局默认 + <code>UP_V2/DOWN_V2=1</code> = <b>123.2 t/s</b>
+  （base 111.6；ids 仅首 token 相同，待 logits/PPL 门禁）。下一步按收益：k 切分/一次多行 load；
+  小内核合并；然后 prefill K-quant MMA 与 MTP/DFlash2/vision。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
   <div class="d">同一 binary 跑仓库既有 qwen4exp 系参考 artifact
