@@ -834,3 +834,38 @@ engine/src/core/dflash2.cpp engine/src/q4lite/q4_mtp.cu engine/src/q4lite/q4_dfl
 (a) 把 native 内核接到 grouped/prefill 路径（D3.4 的 KQ prefill 内核仍在移植）；
 (b) D5 驻留/预取（S0.4 已证全驻留+graph 不可兼得，需要分层/预取）；
 (c) 继续优化 down 内核（176 µs 仍非带宽上限）与 kernel 内 x 量化的冗余（每 CTA 重复量化）。
+
+## 19. 专家尺寸核实与内核调优目标（2026-12-10 round 5b）
+
+### 19.1 尺寸核实：没有放大
+
+| 对象 | 大小 |
+|---|---|
+| 原始 GGUF shard1 | **24.72 GB = 23.02 GiB**（tensor 24.71 GB） |
+| —— 其中 40 层专家（gate/up 13.52 GB + down 8.42 GB 含 blk.40） | 21.94 GB |
+| —— 其中 trunk 40 层专家 | **21.39 GB = 19.92 GiB** |
+| —— 其中文件内 MTP 块 blk.40 专家（Q5_K gate/up/down 各 0.185 GB） | 0.556 GB |
+| —— 其余稠密/头/PLE 投影等 | 2.77 GB |
+| 原始 GGUF shard2 | 11.52 GB（PLE/engram 表） |
+| v17 产物（2 文件） | 35.74 GB；专家 **19.92 GiB**，与 GGUF 逐层字节相同 |
+| q4native 产物 | 32.80 GB；专家 17.18 GiB（重编码） |
+
+逐层对比：`blk.0–39` 的 gate/up/down/shexp 张量 GGUF `n_bytes` 与 v17 artifact `bytes` 全部相等
+（`size_audit_layers.log` 每行 diff 0.000 GB）；唯一差额 −0.556 GB 来自 trunk 视图裁掉的 `blk.40`
+MTP 块（在 sidecar 里单独发布）。**结论：专家混合量化权重没有放大；记忆中 19–20G 是 GiB 口径。**
+
+### 19.2 内核调优目标：对齐 q4native 内核级别
+
+nsys 同口径（v17 / q4native 各 32-token decode，R: 暂存二进制）：
+| 内核 | q4native（目标） | native q8.1 现状 | 备注 |
+|---|---|---|---|
+| gate/up | `token_gate_up` **131 µs/layer**（40 instances） | `native_q8_gate_up` 137 µs/**segment** | v17 每层 3 个 stream segment ⇒ ~411 µs/layer |
+| down | `token_down` **90 µs/layer** | `native_q8_down` 176 µs/**segment** | ⇒ ~528 µs/layer |
+
+即当前 native 内核按层算是目标的 3.1×/5.9×。已试“加大 tile 到 128 行/CTA”：down 306 µs、decode 46.5 tok/s
+（并行度骤降），**否决**并恢复 tile=4。下一轮调优路线（按 q4native 内核结构）：
+1. **激活/products 每层量化一次**：单独 small kernel / workspace 缓冲复用，去掉每 CTA/segment 的重复量化；
+2. **grouped token kernel 结构**：gate/up 按 route 分组、CTA 内 warp 覆盖多行并复用已量化激活；
+   down 仿 q4native `token_down` 的 per-route 贡献 + 末尾 reduce（避免 512 个 CTA 各自重复量化 products）；
+3. **流式 segment 合并**：v17 每层 3 段是 streaming 造成的先天开销；接近全驻留后段数下降，
+   kernel 时间才能对齐 q4native。

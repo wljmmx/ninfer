@@ -172,6 +172,19 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S0.7" checked>
+  <div class="body"><div class="t"><span class="id">S0.7</span>专家混合量化尺寸核实：没有放大，v17 与原 GGUF 逐层字节一致</div>
+  <div class="d">原始 GGUF shard1 <b>24.72 GB（23.02 GiB）</b> = 40 层专家 <b>21.39 GB（19.92 GiB）</b> +
+  文件内 MTP 块 <code>blk.40</code> 专家 0.556 GB + 稠密/头等 2.77 GB；shard2 11.52 GB 是 PLE 表。
+  v17 产物专家 = gate/up 12.25 GiB + down 7.67 GiB = <b>19.92 GiB</b>，且**逐层（0–39）与 GGUF 字节完全相同**
+  （唯一差 −0.556 GB 是 trunk 视图裁掉的 blk.40 MTP 专家）。q4native 重编码后 17.19 GiB。
+  ⇒ 记忆中的“19–20G”正是 **GiB 口径**的专家字节，未放大；24.72GB 是包含 dense+MTP 块的原始 GGUF 文件。</div>
+  <div class="ev"><b>证据</b>：<code>.temp/p48/size_audit.log</code> / <code>size_audit_layers.log</code>
+  （逐层 gate/up/down GGUF n_bytes vs v17 object bytes，前 40 层 diff 全 0.000 GB）。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S0.5" checked>
   <div class="body"><div class="t"><span class="id">S0.5</span>v17 decode nsys 分解：MoE gate_up+down = 75.6% GPU 时间</div>
   <div class="d">nsys（<code>--cuda-graph-trace=node</code>）v17 32-token decode：<code>routed_swiglu_down_kernel</code> 46.9%
@@ -428,6 +441,14 @@ a:hover{text-decoration:underline}
   小 prompt prefill 135.3→148.7；nsys 内核时间：down 253–314 µs→<b>176 µs</b>、gate_up 141–193 µs→<b>137 µs</b>，
   MoE 内核总时长 53.5→37.6 ms（−30%）。权重仍是 GGUF 原字节；激活改成 native 路径的 q8_1 数学（与 groupwise 路径同理），
   因此贪心 token 与 bf16 激活路径不同（S0.6 记录）。
+  <br><br><b>调优目标（q4native 内核级别）</b>：nsys 同口径下 q4native 的 groupwise 内核 =
+  <code>token_gate_up</code> <b>131 µs/layer</b>、<code>token_down</code> <b>90 µs/layer</b>（单 launch 覆盖全 8 路由）；
+  当前 native q8.1 内核 137 µs（gate_up）/176 µs（down）**每个流式 segment**，v17 每层 3 个 segment ⇒
+  每层约 411/528 µs，是目标的 3.1×/5.9×。本轮已试 <b>加大 tile 到 128 行/CTA</b>：并行度骤降
+  （down 306 µs、decode 46.5 tok/s）⇒ 否决，恢复 tile=4。下一轮调优方向：仿 q4native 的
+  <b>pre-quantized 激活 + grouped token kernel</b>（激活/products 每层量化一次进共享/全局缓冲，
+  route/row 工作块按 q4native 的 tile 布局重排），目标是单层 gate_up ≤131 µs、down ≤90 µs、
+  且 decode 墙速不再受 kernel 限制（当前仍受 v17 流式 tier 限制）。
   <br><br><b>修正背景</b>：此前 q4native 路线把专家重编码为引擎已有 groupwise-int 格式（q4/q5_g64），decode
   60–80 → 170.9/172.7 tok/s 证明了“专家走 native 路径”的价值，但<b>破坏了红线（量化精度）</b>——它只是 A/B
   参考，不是交付物。正确做法是移植上游 native 内核直接吃原始 GGUF 块：<code>iq_kernels.cu</code> 覆盖

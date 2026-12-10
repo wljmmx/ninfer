@@ -3075,14 +3075,15 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
             subset.kind, mask_ptr, products, tile, gate_bytes, up_bytes);
         CUDA_CHECK(cudaGetLastError());
     } else {
-        const dim3 gate_grid((intermediate + tile - 1) / tile, tokens * top_k);
-        kernel_census_note("ggml::routed_swiglu_gate_up", tokens, gate_grid.x * gate_grid.y);
         const bool native_q8_gu = native_q8_enabled() && native_q8_banks(banks, hidden, intermediate);
+        const int native_tile = tile;
+        const dim3 gate_grid((intermediate + native_tile - 1) / native_tile, tokens * top_k);
+        kernel_census_note("ggml::routed_swiglu_gate_up", tokens, gate_grid.x * gate_grid.y);
         if (native_q8_gu) {
             const std::size_t smem = std::size_t(hidden / 32) * sizeof(native_q8g::BlockQ81);
             native_q8_gate_up_kernel<<<gate_grid, rows, smem, stream>>>(
                 static_cast<const __nv_bfloat16*>(x.data), hidden, intermediate, banks, ids_ptr,
-                top_k, experts, subset.kind, mask_ptr, products, tile);
+                top_k, experts, subset.kind, mask_ptr, products, native_tile);
         } else {
             routed_swiglu_gate_up_kernel<<<gate_grid, rows, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(x.data), hidden, intermediate, banks, ids_ptr,
@@ -3221,10 +3222,11 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
             const char* value = std::getenv("NINFER_MOE_DOWN_ILP");
             return value != nullptr && *value != '\0' && value[0] != '0';
         }();
-        const dim3 down_grid((hidden + tile - 1) / tile, tokens);
-        kernel_census_note("ggml::routed_swiglu_down", tokens, down_grid.x * down_grid.y);
         const bool native_q8_dn =
             native_q8_enabled() && !down_ilp && native_q8_banks(banks, hidden, intermediate);
+        const int native_tile = tile;
+        const dim3 down_grid((hidden + native_tile - 1) / native_tile, tokens);
+        kernel_census_note("ggml::routed_swiglu_down", tokens, down_grid.x * down_grid.y);
         if (native_q8_dn) {
             const std::size_t smem = std::size_t(top_k) * std::size_t(intermediate / 32) *
                                      sizeof(native_q8g::BlockQ81);
@@ -3232,7 +3234,7 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
                 products, hidden, intermediate, banks, ids_ptr,
                 static_cast<const float*>(coefficients.data), top_k, experts, subset.kind, mask_ptr,
                 out.data, out.dtype == DType::FP32 ? 1 : 0,
-                mode == MoeEpilogue::AddResidual ? 1 : 0, tile);
+                mode == MoeEpilogue::AddResidual ? 1 : 0, native_tile);
         } else {
             routed_swiglu_down_kernel<<<down_grid, rows, 0, stream>>>(
                 products, hidden, intermediate, banks, ids_ptr,
