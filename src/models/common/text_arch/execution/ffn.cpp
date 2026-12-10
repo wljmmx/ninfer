@@ -1946,6 +1946,32 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                                          ": the expert pool refused this layer's placement "
                                          "(gate/up/down form)");
             }
+            static const bool weight_dump = std::getenv("NINFER_MOE_WEIGHT_DUMP") != nullptr;
+            if (weight_dump) {
+                static bool dumped = false;
+                if (!dumped) {
+                    dumped = true;
+                    auto hex = [](const char* tag, const std::byte* dev, std::uint64_t bytes,
+                                  std::uint64_t stride) {
+                        if (dev == nullptr) { std::fprintf(stderr, "[w-dump] %s: null\n", tag); return; }
+                        std::uint8_t host[96] = {};
+                        const auto n = std::size_t(std::min<std::uint64_t>(bytes, sizeof(host)));
+                        cudaMemcpy(host, dev, n, cudaMemcpyDeviceToHost);
+                        std::fprintf(stderr, "[w-dump] %s stride=%llu bytes=%llu:", tag,
+                                     static_cast<unsigned long long>(stride),
+                                     static_cast<unsigned long long>(bytes));
+                        for (std::size_t i = 0; i < n; ++i) { std::fprintf(stderr, " %02x", host[i]); }
+                        std::fprintf(stderr, "\n");
+                    };
+                    hex("gate.codes", experts.gate.codes, 64, experts.gate.code_stride);
+                    hex("gate.high", experts.gate.high, 32, experts.gate.high_stride);
+                    hex("gate.scales", experts.gate.scales, 32, experts.gate.scale_stride);
+                    hex("up.codes", experts.up.codes, 64, experts.up.code_stride);
+                    hex("down.codes", experts.bank.down.codes, 64, experts.bank.down.code_stride);
+                    hex("down.scales", experts.bank.down.scales, 32, experts.bank.down.scale_stride);
+                    std::fflush(stderr);
+                }
+            }
             ops::routed_swiglu(hidden, routed, experts, routes, ops::ExpertSubset{},
                                ops::MoeEpilogue::AddResidual, residual, arena, execution);
         } else {
