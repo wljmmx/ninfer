@@ -2296,3 +2296,18 @@ ncu（`--kernel-name regex:ggml_decode`）显示 gate_up 的 DRAM 46%、down 25%
 P3 执行：把每层形状特化的 q8/q5 GEMV 批量合并为 multi-matrix launch（提高小矩阵的并行度/带宽），
 elementwise 小核折进 GEMV epilogue；目标 token kernel 数 622→~350、dense 3.3→≤2.0 ms。
 
+## 65. P3 内核实验：向量化组加载 + float 激活表（2026-12-11 round 52）
+
+改动：`ggml_group_dot32_vals` 的 q4_K/q5_K 组字节改为 uint4 寄存器加载；gate_up 的 shared 激活表改
+float（8 KB→32 KB）；down 每 CTA 预转 top_k×intermediate 为 float 共享（16 KB）。
+
+结果：
+- 24-id 与基线逐位一致（算术顺序未变）；
+- ncu：gate_up DRAM 33% → 42–45%，单次 23.4 → 21.7 µs；
+- 端到端 decode：120–121 → **109.6–113.5 t/s**（三次一致）；判因：shared 容量增大导致每 SM 常驻块数下降
+  + 寄存器压力（w/h 数组）抵消了访存收益。
+- 已回退该文件并重编；基线与 24-id 恢复。
+
+下一轮隔离变量：只保留 uint4 组加载（维持 bf16 shared 8 KB、不做 float 转换表），再量 ncu 与端到端；
+若仍回退则回到标量实现，把 P3 预算转向“减少 launch 数量”的合并方案。
+

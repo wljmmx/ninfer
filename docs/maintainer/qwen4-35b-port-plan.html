@@ -862,6 +862,21 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.53">
+  <div class="body"><div class="t"><span class="id">S1.53</span>P3 第一次内核改造：uint4 组加载 + float 激活表 —— 数值逐位正确但性能回退，已回退</div>
+  <div class="d">按 ncu 结论（gate_up DRAM 33–46%、非纯带宽受限）实现两项改造：<br>
+  ① K-quant 组字节从 32 次单字节 LDG 改为 uint4 寄存器加载（q4_K/q5_K；q6_K 块 210 B 非 16 对齐，
+  保留标量加载，避免 misaligned）；② 激活一次性转 float 存 shared，行点积复用（gate_up 共享从 8 KB 增到
+  32 KB；down 每 CTA 把 top_k×intermediate 转 float 共享 16 KB）。<br>
+  <b>结果</b>：24-id 与基线 <b>逐位一致</b>（算术顺序未变），ncu 下 gate_up DRAM 从 33% 升到 **42–45%**、
+  单次 ~21.7 µs（原 23.4）；但端到端 decode 从 120–121 掉到 **109.6–113.5**（三次）。判断为 shared 容量
+  增大压低每 SM 常驻块数 + 寄存器压力/溢出，收益被抵消。<br>
+  已 <code>git checkout</code> 回退该文件并复编（decode 116.4，回到基线噪声区），24-id 不受影响。
+  下一轮做**隔离变体**：只保留 uint4 组加载（不扩 shared、不换 float 表），单独量 ncu 与端到端。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
