@@ -1481,3 +1481,34 @@ slot（`expert_stream.cpp:227` 注释"every bank at ONE slot size"）：30720 ×
 
 下一步：按 bank 定价 slot（或按 bank repack 减小最宽 entry）把 seats 提到 256 ⇒ 每层一次 launch；
 预计 MoE 5.29→~2 ms、decode ~140 t/s 量级。之后再处理非 MoE 4.68 ms。
+
+## 38. 池布局两刀：slot 对齐与 seat 借用（2026-12-10 round 22）
+
+### 38.1 改动
+
+1. **slot 对齐**（`core/expert_cache.cpp`）：原实现 `block = 128 KiB` 统一取整（row_split 需要）。
+   现判断 bank 是否带独立 plane（`high/scales/down_high/down_scales` 任一非空）：有 plane 用
+   128 KiB，否则（GGML 1-D 连续专家）用 **4 KiB**。entry 840 KiB 不再被抬到 896 KiB，
+   `NINFER_EXPERT_SLOT_ALIGN` 仍可覆盖。
+2. **seat 借用**：`NINFER_EXPERT_SEAT_BORROW` 在连续 bank 上默认开启（按 `capacity/sum(stride)`
+   求统一席位数）；row_split artifact 维持旧策略，env 仍可 A/B。
+
+两项都只改布局，不改任何张量值。
+
+### 38.2 实测（cache 19700，64-token decode）
+
+| 路径 | 改前 | 改后 | ids |
+|---|---|---|---|
+| base（无 v2） | 68.2 | **108.4 tok/s** | 与基线逐位相同 |
+| v2（UP/DOWN_V2） | 94.6 | **122.2–122.6 tok/s** | ULP 漂移（待数值门禁） |
+
+resident：27168 → **29260** / 30720。cache 扫描：19700 最佳（19500=115.5；19000/19800/20000
+失败或无法解码，默认维持 19700）。
+
+### 38.3 下一步
+
+- 距 180 差 **1.47×**；
+- 非 MoE 4.68 ms/token（q8 gemv 40 次、hc mix 81 次、bf16 gemv 80 次、q5 rowsplit simt 31 次）
+  的批量/融合；
+- gate/up 的 `waves=0.25`（grid 偏小）与每层 3 段串行的 segment 并发；
+- v2 的 ids 门禁（logits/PPL）通过后可转默认。

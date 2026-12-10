@@ -1793,7 +1793,30 @@ std::vector<std::uint64_t> bank_generation;
         entries.resize(flat);
         // port (sm_89): a strided bank must advance by a whole layout block. This artifact stores
         // row_split_k128 codes at 1024 bytes/row, so one block is 128 KiB.
-        constexpr std::uint64_t block = 128 * 1024;
+        // Slot-stride alignment. row_split artifacts need 128 KiB here; a 1-D GGML expert run only
+        // needs page alignment, and the padding costs about 9% of the pool (a 840 KiB entry was
+        // rounded up to 896 KiB). NINFER_EXPERT_SLOT_ALIGN overrides it for the A/B.
+        // A row_split bank keeps codes/high/scales in separate planes, so its slot stride must be a
+        // 128 KiB block; a 1-D contiguous bank (the GGML expert runs) only needs page alignment and
+        // the 128 KiB rounding costs about 9% of the pool (an 840 KiB expert becomes 896 KiB).
+        bool plane_banked = false;
+        for (const auto& bank : req.banks) {
+            if (bank.resident) { continue; }
+            if (bank.high.bytes != 0 || bank.scales.bytes != 0 || bank.down_high.bytes != 0 ||
+                bank.down_scales.bytes != 0) {
+                plane_banked = true;
+                break;
+            }
+        }
+        const std::uint64_t slot_align = [] {
+            const char* value = std::getenv("NINFER_EXPERT_SLOT_ALIGN");
+            const long parsed = value != nullptr ? std::strtol(value, nullptr, 10) : 0;
+            return parsed >= 4096 ? static_cast<std::uint64_t>(parsed) : std::uint64_t{0};
+        }();
+        const std::uint64_t block = slot_align != 0
+                                        ? slot_align
+                                        : (plane_banked ? std::uint64_t{128} * 1024
+                                                        : std::uint64_t{4} * 1024);
         slot_bytes = (req.max_entry_bytes + block - 1) / block * block;
         std::uint64_t widest_bank = 0;
         std::uint64_t layer_count = 0;
@@ -1907,9 +1930,14 @@ std::vector<std::uint64_t> bank_generation;
             // banks. So the borrow is static, class-crossing, and changes only how many live runs
             // each bank gets - stride, alignment and slot bytes stay exactly as the per-bank layout
             // already defines them.
+            // Contiguous (GGML) banks default to borrowing: equal byte shares hand an 896 KiB bank
+            // fewer seats than a 640 KiB one although routing asks every bank for the same count.
+            // A plane-banked (row_split) artifact keeps the historical policy unless env asks.
             const char* borrow_env = std::getenv("NINFER_EXPERT_SEAT_BORROW");
             const bool  seat_borrow =
-                borrow_env != nullptr && borrow_env[0] != '\0' && borrow_env[0] != '0';
+                borrow_env != nullptr && borrow_env[0] != '\0'
+                    ? borrow_env[0] != '0'
+                    : !plane_banked;
             std::uint64_t live_total = 0, max_total = 0;
             if (seat_borrow) {
                 std::uint64_t stride_sum = 0;

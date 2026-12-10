@@ -410,6 +410,25 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.30" checked>
+  <div class="body"><div class="t"><span class="id">S1.30</span>池布局两刀（数值中性）：slot 对齐 4 KiB + seat 借用 ⇒ base 68→108、v2→122 tok/s</div>
+  <div class="d">按 S1.29 的线索直接从池布局下手，两项都不改任何数值：<br>
+  · <b>slot 对齐</b>：原实现把所有 bank 的 stride 统一按 128 KiB 取整（row_split 需要）；GGML 专家是
+  1-D 连续块，只需页对齐。改为「有 plane 的 bank（row_split）才用 128 KiB，否则 4 KiB」，
+  entry 840 KiB 不再被抬到 896 KiB；<br>
+  · <b>seat 借用</b>：并发分支里按字节均分给 896 KiB bank 的席位少于 640 KiB bank，而路由对每个 bank
+  的专家需求相同；连续 bank 默认开 <code>NINFER_EXPERT_SEAT_BORROW</code> 的「按总 stride 求统一席位数」。</div>
+  <div class="ev"><b>实测</b>（cache 19700，64 token）：resident 27168→<b>29260</b>/30720；<br>
+  · base 路径（不开 v2）：68.2→<b>108.4 tok/s</b>，且 <b>ids 与基线逐位相同</b>（布局不改数学）；<br>
+  · v2 路径：94.6→<b>122.2–122.6 tok/s</b>（ids 仍为 ULP 漂移，待数值门禁）；<br>
+  · cache 扫描：19700 最佳（19500 115.5），19000/19800/20000 均失败或无法解码，默认维持 19700。<br>
+  ⇒ 距 180 还差 <b>1.47×</b>；两刀已转默认（row_split artifact 行为不变，env 仍可 A/B）。
+  下一步：非 MoE 4.68 ms（q8 gemv 40 次、hc mix 81 次、bf16 gemv 80 次）的批量/融合，
+  gate/up 的 waves=0.25 小 grid，以及 segment 并发（当前每层 3 段串行）。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
   <div class="d">同一 binary 跑仓库既有 qwen4exp 系参考 artifact
