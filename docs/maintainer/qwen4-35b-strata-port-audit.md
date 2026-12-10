@@ -2147,3 +2147,25 @@ Strata：每个 gr_read 原生 6 kernel → 融合 2 kernel：
 顺序差异，下一步实现 old-vs-fused 张量比较器（normalized/block_input/injection/residual 四张量
 max|d|）定位后再逐项对齐，然后做 PPL/24-id 全门禁与多 CTA + 向量化 down 内核提速。
 
+## 58. P1 数值对拍与优先级调整（2026-12-11 round 45）
+
+新增 `NINFER_HC_FUSED_VERIFY=1`（`fused.cu`）：同一次 `hc_fused_pair` 调用内先执行旧的
+`hc::launch(Form::CombineNorm)` + `mix::launch(Kind::Block)`，把 residual/normalized/block_input/
+injection 存到静态缓冲，再跑融合对并打印逐张量 max|d|（每进程 6 次）。
+
+修复：融合 fold 原先把 injection 当原始 logits 又做了一次 `2σ(·/4)`；本引擎的 injection tensor
+已经存的是 `2σ(dot/4)`，改为直接使用。修复后结果：
+
+| 张量 | max|d|（6 次采样） | 原因 |
+|---|---|---|
+| residual | **0**（逐位） | fold/norm 的 BF16 舍入已与旧 op 相同 |
+| normalized | 多数 0，个别 3.9e-3 | per-stream RSS 归约顺序不同，个别元素跨 bf16 边界 |
+| injection | ≤1.2e-6 | float dot 累加顺序 |
+| block_input | 1e-3~2e-3 | lo 的 dot 顺序与旧 bf16 gemv 不同 → gate ULP → bf16 边界放大 |
+
+24-id 仍不逐位（760 1156 682 后第 4 个 token 起分歧）。P1 每个 block 只省 1 个 launch
+（≈+1.5% decode），要过"逐位"门禁必须完整复刻旧 norm 的 rs 归约顺序和旧 down gemv 的 bf16 dot
+顺序——成本/收益不匹配。决定：P1 融合路径保持 env 关闭（代码保留可续），本轮起把预算转向
+P2（MoE decode 内核对标 native_mmvq/native_moe，目标 3.3 ms → ~1.5 ms），P1 的逐位复刻在
+P2/P3 收益落地后按剩余预算再评估。
+

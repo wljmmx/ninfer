@@ -53,9 +53,9 @@ __global__ __launch_bounds__(256) void gr_down_kernel(Args a) {
     float fold[kStreams];
 #pragma unroll
     for (int c = 0; c < kStreams; ++c) {
-        fold[c] = a.injection != nullptr
-                      ? 2.0F / (1.0F + __expf(-a.injection[c] / float(kStreams)))
-                      : 0.0F;
+        // The injection tensor already holds the activated coefficients (2*sigmoid), so the fold
+        // applies them directly - no second sigmoid.
+        fold[c] = a.injection != nullptr ? a.injection[c] : 0.0F;
     }
     float sums[kStreams] = {0.0F, 0.0F, 0.0F, 0.0F};
     for (int i = t; i < D; i += kThreads) {

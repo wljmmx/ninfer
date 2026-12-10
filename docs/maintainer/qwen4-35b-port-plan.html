@@ -743,6 +743,23 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.46">
+  <div class="body"><div class="t"><span class="id">S1.46</span>P1 数值对拍：residual/normalized/injection 已一致，block_input 差 1 ULP，24-id 仍不逐位</div>
+  <div class="d">新增 <code>NINFER_HC_FUSED_VERIFY</code>：同一次调用里先跑旧 <code>hc::launch(CombineNorm)+mix::launch</code>
+  存下输出，再跑融合对，逐张量打印 max|d|。修正一个真实缺陷后（injection 已是 2σ 激活值，融合 fold
+  不能再套一次 2σ）结果：<br>
+  · residual：<b>逐位相同</b>（全部 6 次采样 max|d|=0）；<br>
+  · normalized：多数逐位相同，个别调用 max|d|≈3.9e-3（rs 的归约顺序与旧 norm 不同 → 个别元素 bf16 边界）；<br>
+  · injection：max|d| ≤1e-6（float 累加顺序）；<br>
+  · block_input：max|d| 1e-3~2e-3（lo 的 dot 顺序与旧 bf16 gemv 不同，gate 差 ULP 后经 bf16 取整放大为 1 ULP）。<br>
+  结论：融合对的"语义"正确（residual/normalized 已可逐位一致），但 24-id 逐位门禁要求 rs 与 down 的
+  归约顺序完全复刻旧内核；P1 每块仅省 1 个 launch（≈+1.5% decode），复刻两条内核算法的成本/收益明显
+  不划算 ⇒ <b>P1 保持 env 关闭（WIP，可回退），把本轮预算转到 P2（MoE decode，3.3 ms → ~1.5 ms）</b>，
+  P1 的逐位复刻留到 P2/P3 之后按剩余预算再做。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
