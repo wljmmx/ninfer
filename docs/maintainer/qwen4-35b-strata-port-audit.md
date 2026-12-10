@@ -1877,3 +1877,38 @@ Step3 新 artifact 跑门禁 → Step4 测 174 t/s / 9.40k prefill。
    **tools、videos/vision、MTP、DFlash2** 元数据与资源原样保留；
 4. **单工件收尾**：通过后删除旧 artifact 与中间文件，只保留重排后的完整工件；
 5. 基准：目标 174 t/s decode / 9.40k prefill（对照 Qwen3.6-35B-A3B 225.9 t/s）。
+
+## 49. q4native 参考定位（2026-12-10 round 36）
+
+用户指出参考是「本模型（Qwen4-35B-A3B）的 q4native 量化 + groupwise-int 内核：decode 174 t/s、
+4K prefill 9.40k」，不是 qwen4exp。核实结果：
+
+### 49.1 证据一：q4native 的 nsys 记录还在
+
+`R:\tmp\ns\q4nat_kern_cuda_gpu_kern_sum.csv`：MoE 内核为
+`moe_cuda::groupwise_int::<unnamed>::token_gate_up`（40 inst）与 `token_down`（40 inst），
+另有 q5_rowsplit mma/simt、q8_a16_sliced_k_mma、hc mix/norm、bf16 gemv 等——**40 层/30 层结构与
+本模型完全一致**（Qwen4-35B-A3B），不是 qwen3.8 模型。即该参考就是本模型的 native groupwise-int 工件。
+
+### 49.2 证据二：同几何 native 工件模板仍在
+
+`R:\model\qwen3_6_35b_a3b\qwen3_6_35b_a3b.ninfer`（21.23 GB，即用户所说 Qwen3.6-35B-A3B 那套）：
+
+- config：**hidden_size=2048、num_experts=256、moe_intermediate_size=512、num_hidden_layers=40、
+  num_experts_per_tok=8** —— 与本模型几何完全相同；
+- 权重格式：`q4_g64_fp16`（95）、`q5_g64_fp16`（91）、`q6_g64_fp16`（5）、`q8_g32_fp16`（195），
+  全部 `row_split_k128_v1`；
+- 专家以 **per-expert binding** 出现：`text/layers/0/moe/experts/0/gate|up|down`；
+- 对象 id 为 `weight/NNNNNN`，无 GGML 块格式。
+
+### 49.3 结论与执行方案
+
+快内核族（token_gate_up / token_down）由 **native 格式权重**驱动；我们当前 artifact 是
+`ggml_q4_k/q5_k/q6_k`（`ggml_block_v1`）⇒ 只能走 block-stream 内核（119 t/s 档）。
+要复现 174 t/s：用 numpy 写 **GGUF → native 工件**转换器，几何/格式/绑定完全照
+qwen3_6_35b_a3b 模板（`tools/artifact/layouts.py::row_split_geometry` 直接给出
+q4_g64/q5_g64/q6_g64 的平面布局），其余组件（mtp/dflash2/vision、tools/videos 能力元数据）沿用现
+artifact 的拷贝；门禁 PPL/24-id/dump 后替换为唯一最终工件。
+
+数值：native q4/q5/q6 是从 GGUF 反量化值再按 group-64 对称量化（q4：scale=max_abs/7；
+q5：−16..15；q6：−32..31），codes 会重新取整，误差约为 1/2 量化步长，需在门禁里量化记录。
