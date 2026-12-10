@@ -1850,3 +1850,30 @@ Step3 新 artifact 跑门禁 → Step4 测 174 t/s / 9.40k prefill。
 - 收尾校验：对新工件跑 `components`/`capabilities` 与现工件逐项 diff（应只有 expert format/layout
   字段不同），再跑 PPL / 24-id / dump 门禁与视觉、工具调用冒烟；
 - 通过后删除旧 artifact 与中间文件，只保留这一份完整工件（text+mtp+dflash2+vision，含 tools/videos）。
+
+### 48.7 三种格式的重排验证（2026-12-10 round 35）
+
+`tools/repack_ggml_experts_native_probe.py`（numpy，无 torch）在真实 GGUF 专家张量上验证
+「GGML 块 → native group-32/16 平面（codes 位级保留 + fp16 scale/min）」：
+
+| 张量 | GGML 类型 | max abs Δ | mean abs Δ | 说明 |
+|---|---|---|---|---|
+| blk.0.ffn_gate_exps | q4_K | 1.23e-04 | 1.69e-05 | 非对称：scale=d·sc、min=dmin·m 存 fp16 |
+| blk.0.ffn_up_exps | q4_K | 9.18e-05 | 1.46e-05 | 同上 |
+| blk.0.ffn_down_exps | q5_K | 8.77e-05 | 1.31e-05 | 同上（额外 high 位平面） |
+| blk.15.ffn_down_exps | q5_K | 7.96e-05 | 1.27e-05 | 同上 |
+| blk.39.ffn_gate_exps | q5_K | 6.87e-05 | 1.39e-05 | 同上 |
+| blk.39.ffn_down_exps | q6_K | 3.05e-05 | 3.42e-06 | 对称：仅两组 16 值 scale 的 fp16 表示 |
+
+三种格式的 **codes 全部位级保留**，误差仅为 fp16 表示（mean abs ≈1e-5，远小于重新量化）。
+结论：Step2 的数值前提在真实数据上全部成立。
+
+### 48.8 剩余实现
+
+1. **全量转排器**：在 artifact 层把 fused 专家对象按 per-expert 重写（q4_K/q5_K 带 min 平面；
+   q6_K 带 per-16 scale），复用 `tools/repack_experts_v3.py` 的对象/绑定重排框架；
+2. **native 内核补 min**：`ExpertPlanes.mins` + q4/q5 decode `- min`（codes 不动），q6 用 per-16 scale；
+3. **门禁**：PPL（14.529463）/ 24-id / dump；components/capabilities 逐项 diff，确认
+   **tools、videos/vision、MTP、DFlash2** 元数据与资源原样保留；
+4. **单工件收尾**：通过后删除旧 artifact 与中间文件，只保留重排后的完整工件；
+5. 基准：目标 174 t/s decode / 9.40k prefill（对照 Qwen3.6-35B-A3B 225.9 t/s）。
