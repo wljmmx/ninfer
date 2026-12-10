@@ -1872,7 +1872,12 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
     // seat or a held tier page - so the pass can read the whole layer and add it into the residual
     // with no route ids on the host and no CPU half. Prefill keeps the split path: host_leg_decode()
     // is false for columns > 1, so the upload-turn prefill stays exactly on today's path.
-    const bool resident = !streaming || moe.stream->fully_resident() ||
+    // Opt-in for the routed_swiglu (token-kernel) GGML MoE path: force the resident branch so
+    // the layer runs through ops::routed_swiglu and its fast kernels; ensure() installs the
+    // routed experts first. NINFER_MOE_RESIDENT=0 restores the split path.
+    static const char* const resident_switch = std::getenv("NINFER_MOE_RESIDENT");
+    const bool force_resident = resident_switch != nullptr && resident_switch[0] != '0';
+    const bool resident = force_resident || !streaming || moe.stream->fully_resident() ||
                           moe.stream->host_leg_decode(columns);
     static const char* const ids_switch = std::getenv("NINFER_FETCH_IDS");
     const bool ids_requested            = ids_switch == nullptr || ids_switch[0] != '0';
