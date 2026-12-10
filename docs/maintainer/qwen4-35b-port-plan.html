@@ -520,6 +520,25 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.36" checked>
+  <div class="body"><div class="t"><span class="id">S1.36</span>数值门禁通过：v2 与基线 PPL 完全一致（14.529463），v2 已转默认 = 118.7–119.1 t/s</div>
+  <div class="d">用仓库自带 <code>ninfer-perplexity.exe</code> 做门禁（text 7,298 B、context 512、stride 256、
+  kv fp8、cache 19700）：<br>
+  · base（v2 关）：overall mean_nll <b>2.676178</b>、ppl <b>14.529463</b>；<br>
+  · v2：overall mean_nll <b>2.676178</b>、ppl <b>14.529463</b> —— <b>六位小数完全相同</b>；<br>
+  · ids：v2 前 25/64 token 与基线逐位一致 ⇒ 24-id 门禁满足；<br>
+  · opt-out（<code>NINFER_GGML_UP_V2=0 DOWN_V2=0</code>）ids 24/24 逐位一致。<br>
+  因此把两个 v2 内核<b>默认打开</b>（env=0 可退回），代码注释与台账同步。</div>
+  <div class="ev"><b>默认配置实测</b>（cache 19700 + 布局默认，无其它 env）：decode
+  <b>118.7 / 119.1 tok/s</b>（两次）；opt-out 退回 <b>111.9</b>。相对 campaign 起点 68.2：
+  <b>+74%</b>（布局两刀 68→112 数值中性，v2 再 +6%）。PPL 门禁值与命令见审计 §44。<br>
+  <b>剩余清单</b>：② 小内核合并（hc mix 88 次、bf16 gemv 85 次、q8 simt 120 次、routing 40 次等，
+  每次 2–8 µs，位于 graph 内）；④ prefill ≥9k（K-quant tensor-core MMA）与 MTP/DFlash2/vision。
+  均为独立大项，下一批实现。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
   <div class="d">同一 binary 跑仓库既有 qwen4exp 系参考 artifact

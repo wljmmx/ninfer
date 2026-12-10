@@ -1653,3 +1653,40 @@ down v4 内核是「warp 一行」形态，故 **tile 必须等于 warps = threa
   并行 load 的收益；MoE 的 long-scoreboard 需要「同一 warp 内更多独立 load」的设计，
   而不是跨 CTA 拆 K。
 - 下一步：小内核合并、v2 数值门禁（logits/PPL），再回到 prefill 与 MTP/DFlash2/vision。
+
+## 44. 数值门禁与 decode-v2 转默认（2026-12-10 round 28）
+
+### 44.1 门禁命令（可复现）
+
+```powershell
+# 语料：7,298 B 英文文本，写到 .temp/p48/ppl_text.txt
+$env:NINFER_EXPERT_CACHE_MB = "19700"
+build-win\apps\ninfer-perplexity.exe `
+  R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer `
+  --text .temp\p48\ppl_text.txt --context 512 --stride 256 --kv-dtype fp8 --log-level warning
+```
+
+两臂同一命令；v2 臂另加 `NINFER_GGML_UP_V2=1 NINFER_GGML_DOWN_V2=1`（转默认后可不加）。
+
+### 44.2 结果
+
+| 路径 | mean_nll | ppl | 24-id |
+|---|---|---|---|
+| base（v2 关） | 2.676178 | **14.529463** | 24/24 逐位一致 |
+| v2（开） | 2.676178 | **14.529463** | 前 25/64 逐位一致 |
+
+PPL 六位小数完全相同 ⇒ v2 累加顺序差异不到影响 PPL 的量级，门禁通过。
+`decode_up_v2`/`decode_down_v2` 已改为**默认打开**（env=0 退回），注释写明门禁依据。
+
+### 44.3 默认配置实测
+
+- 无任何 env（cache 19700 + 布局默认 + v2 默认）：decode **118.7 / 119.1 tok/s**（两次）；
+- `NINFER_GGML_UP_V2=0 NINFER_GGML_DOWN_V2=0`：decode **111.9**，24-id 逐位一致。
+
+相对 campaign 起点 68.2：**+74%**；布局两刀（68→112）数值中性，v2 再 +6%。
+
+### 44.4 剩余
+
+② 小内核合并（hc mix 88 次、bf16 gemv 85 次、q8 simt 120 次、routing 40 次等，2–8 µs/次，
+均位于 CUDA graph 内）需要模型相关融合；④ prefill ≥9k 需要 K-quant tensor-core MMA，另加
+MTP/DFlash2/vision 的 loader/kernel 收尾。两者均为独立大项，下一批实现。
