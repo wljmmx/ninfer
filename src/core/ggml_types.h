@@ -33,6 +33,7 @@ struct GgmlBlockGeometry {
     case QType::GGML_IQ2_XS: return {256, 74};
     case QType::GGML_IQ2_S: return {256, 82};
     case QType::GGML_Q2_0: return {64, 18};
+    case QType::GGML_Q8_0: return {32, 34};  // ggml's Q8_0: fp16 scale + 32 signed bytes
     default: throw std::invalid_argument("weight is not a GGML block type");
     }
 }
@@ -51,6 +52,7 @@ struct GgmlBlockGeometry {
     case QType::GGML_IQ2_XS:
     case QType::GGML_IQ2_S:
     case QType::GGML_Q2_0:
+    case QType::GGML_Q8_0:
         return true;
     default:
         return false;

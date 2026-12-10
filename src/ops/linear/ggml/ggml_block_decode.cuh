@@ -335,6 +335,12 @@ __device__ inline void decode_iq3_s(const std::uint8_t* block, float* out) {
     }
 }
 
+__device__ inline void decode_q8_0(const std::uint8_t* block, float* out) {
+    const float d = half_at(block);
+#pragma unroll
+    for (int j = 0; j < 32; ++j) out[j] = d * float(static_cast<std::int8_t>(block[2 + j]));
+}
+
 // One 32-value group of one block, written as BF16 values. The whole block is decoded first and the
 // group sliced out: a gathered row touches every block once, so the redundancy across a block's eight
 // groups costs less than carrying a second, group-only transcription of all eleven decoders would.
@@ -366,6 +372,8 @@ __device__ __forceinline__ void decode_group(const std::uint8_t* block, int grou
         decode_iq3_xxs(block, values);
     } else if constexpr (TYPE == 10) {
         decode_iq3_s(block, values);
+    } else if constexpr (TYPE == 11) {
+        decode_q8_0(block, values);
     }
     const float* src = values + 32 * group_in_block;
 #pragma unroll

@@ -47,6 +47,7 @@ __device__ __forceinline__ float row_of(int type, const std::uint8_t* row, const
     case 8: return gemv_row<8>(row, x, k, groups_per_block, type_bytes);
     case 9: return gemv_row<9>(row, x, k, groups_per_block, type_bytes);
     case 10: return gemv_row<10>(row, x, k, groups_per_block, type_bytes);
+    case 11: return gemv_row<11>(row, x, k, groups_per_block, type_bytes);
     }
     return 0.0f;
 }
@@ -88,6 +89,7 @@ bool type_index_of(QType format, int& index) {
     case QType::GGML_IQ2_S: index = 8; return true;
     case QType::GGML_IQ3_XXS: index = 9; return true;
     case QType::GGML_IQ3_S: index = 10; return true;
+    case QType::GGML_Q8_0: index = 11; return true;
     default: return false;
     }
 }

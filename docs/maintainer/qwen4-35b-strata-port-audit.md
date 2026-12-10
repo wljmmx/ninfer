@@ -1151,3 +1151,28 @@ scalar grouped 在该几何并行度不足、调度开销更大；默认保持 i
 ⇒ D3.4 的 K-quant MMA 预填（权重一次进 shared、tensor-core 摊薄每 token 计算、与传输重叠）是达标
 唯一路径；对 K-quant 用 f16 解码 + `mma_f16` 与用 int8 解码 + `mma_s8` 两条都可，选择与现有
 `gate_up_f16_item`/`down_mma_item` 骨架最接近的实现先行。
+
+## 28. GGML Q8_0 编码与 MTP 装载（2026-12-10 round 12）
+
+### 28.1 缺口
+
+最终 artifact 的 MTP 组件按侧车保留 Q8_0（34 B / 32 值：fp16 scale + 32 int8），但引擎的 artifact
+格式表没有 `ggml_q8_0`：`--spec mtp` 立即失败 `unknown tensor format: ggml_q8_0`
+（先 fc_embedding，后 attn_output / experts）。
+
+### 28.2 补齐的路径（存储字节未改，Q8_0 解码为 d*q 精确定值）
+
+- `core/weight.h`：`QType::GGML_Q8_0 = 24`；`artifact/formats.cpp`：`ggml_q8_0`；
+  `core/ggml_types.h`：几何 `{32, 34}` + `is_ggml_block`。
+- 设备解码：`ggml_block_decode.cuh` 的 `decode_q8_0` 与 `decode_group<TYPE 11>`；
+  `ggml_gemv.cuh` 的 `dot32<TYPE 11>`（`d * Σ code*x`）；dense linear 的 `type_index_of`/`row_of`
+  及 embedding gather 的 type 11 分派；`linear.cpp` 的两处 GGML 类型表。
+- 专家路径：`ggml_experts.cu` 的 engine index 11、`native_row_dot` → `row_dot<8>`、
+  `native_blocks()`（Q8_0 每块 32 值 vs K-quant 256）、bank 判定接受 Q8_0 且按 32 值对齐检查、
+  Q8_0 bank 自动启用 native q8_1 内核（不再依赖 `NINFER_GGML_NATIVE_Q8`）。
+
+### 28.3 下一缺口与修复
+
+`--spec mtp` 越过装载后报 `attn_input_proj workspace: unsupported parent qtype`：引擎 fused attention
+parent 只接受自有 `q8_g32_fp16` row_split。转换器改用 `_mtp_fused_attention` 生成 q8_g32 fused parent
+（Q8_0 → 平面转置，码值与 scale 逐字节不变），重建 final artifact v2 后验证装载/解码/ids。

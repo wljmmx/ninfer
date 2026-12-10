@@ -27,6 +27,7 @@ __device__ __forceinline__ void group_values(int type, const std::uint8_t* block
     case 8: decode_group<8>(block, group, out); break;
     case 9: decode_group<9>(block, group, out); break;
     case 10: decode_group<10>(block, group, out); break;
+    case 11: decode_group<11>(block, group, out); break;
     }
 }
 
@@ -57,6 +58,7 @@ int type_index(QType format) {
     case QType::GGML_IQ2_S: return 8;
     case QType::GGML_IQ3_XXS: return 9;
     case QType::GGML_IQ3_S: return 10;
+    case QType::GGML_Q8_0: return 11;
     default: throw std::invalid_argument("embedding: not a GGML block table");
     }
 }

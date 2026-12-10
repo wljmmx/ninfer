@@ -37,6 +37,9 @@ enum class QType : std::uint16_t {
     GGML_IQ2_XS   = 21,
     GGML_IQ2_S    = 22,
     GGML_Q2_0     = 23,
+    // port: GGML's Q8_0 (34 B / 32 values: fp16 scale + 32 int8). The MTP sidecar stores its
+    // dense and expert matrices in it; decoding is d * q, so the stored bytes are the values.
+    GGML_Q8_0     = 24,
 };
 
 enum class QuantLayout : std::uint16_t {

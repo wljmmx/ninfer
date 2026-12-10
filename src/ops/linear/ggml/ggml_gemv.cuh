@@ -292,6 +292,14 @@ __device__ __forceinline__ float dot32(const std::uint8_t* block, int group_in_b
                            acc);
             }
         }
+    } else if constexpr (TYPE == 11) { // Q8_0: one fp16 scale a 32-value group
+        const float d  = half_at(block);
+        float acc_code = 0.0f;
+#pragma unroll
+        for (int l = 0; l < 32; ++l) {
+            acc_code = fmaf(float(static_cast<std::int8_t>(block[2 + l])), bfw(xw, l), acc_code);
+        }
+        acc = d * acc_code;
     }
     return acc;
 }

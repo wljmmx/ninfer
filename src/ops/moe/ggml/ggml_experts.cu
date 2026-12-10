@@ -171,6 +171,7 @@ int type_index(QType format) {
     case QType::GGML_IQ2_S: return 8;
     case QType::GGML_IQ3_XXS: return 9;
     case QType::GGML_IQ3_S: return 10;
+    case QType::GGML_Q8_0: return 11;
     default: throw std::invalid_argument("routed swiglu: not a GGML block encoding");
     }
 }
@@ -299,6 +300,12 @@ __device__ __forceinline__ __nv_bfloat16 swiglu(float g, float u) {
 
 // ---- native q8_1 expert path (D3.3): the stored GGUF blocks dotted against q8_1 activations ----
 namespace native_q8g = native_q8;
+
+// `nb` counts the type's own encoded blocks along the dot: a K-quant super-block is 256 values,
+// GGML's Q8_0 block is 32.
+__device__ __forceinline__ int native_blocks(int type, int k) noexcept {
+    return type == 11 ? k / 32 : k / native_q8g::kQK_K;
+}
 
 __device__ __forceinline__ float native_row_dot(int type, const std::uint8_t* row,
                                                 const native_q8g::BlockQ81* xq, int nb, int lane);
@@ -453,7 +460,7 @@ __global__ void native_q8_down_rows_kernel(const __nv_bfloat16* products, int hi
     float acc[Rows];
 #pragma unroll
     for (int r = 0; r < Rows; ++r) acc[r] = 0.0f;
-    const int nb = intermediate / native_q8g::kQK_K;
+    const int nb = native_blocks(banks.down.type, intermediate);
     for (int slot = 0; slot < top_k; ++slot) {
         const int expert = ids[token * top_k + slot];
         if (expert < 0 || expert >= experts || !participates(subset_kind, mask, expert)) continue;
@@ -524,7 +531,7 @@ __global__ void native_q8_down_warp_slot_kernel(const __nv_bfloat16* products, i
         __syncwarp();
         int64_t down_row = 0;
         const std::uint8_t* r = valid ? expert_base(banks.down, expert, down_row) : nullptr;
-        const int nb = intermediate / native_q8g::kQK_K;
+        const int nb = native_blocks(banks.down.type, intermediate);
         const native_q8g::BlockQ81* hqr = hq + std::size_t(slot) * h_groups;
         for (int d = begin; d < end; ++d) {
             float v = 0.0f;
@@ -582,7 +589,7 @@ __global__ void native_q8_down_route_kernel(const __nv_bfloat16* products, int h
     const bool valid = expert >= 0 && expert < experts && participates(subset_kind, mask, expert);
     int64_t down_row = 0;
     const std::uint8_t* r = valid ? expert_base(banks.down, expert, down_row) : nullptr;
-    const int nb = intermediate / native_q8g::kQK_K;
+    const int nb = native_blocks(banks.down.type, intermediate);
     const int begin = blockIdx.x * tile;
     const int end = min(begin + tile, hidden);
     float* row_out = contrib + std::size_t(route) * std::size_t(hidden);
@@ -639,6 +646,7 @@ __device__ __forceinline__ float native_row_dot(int type, const std::uint8_t* ro
     case 0: return native_q8g::row_dot<12>(row, xq, nb, lane);  // engine index 0 = GGML_Q4_K
     case 1: return native_q8g::row_dot<13>(row, xq, nb, lane);  // engine index 1 = GGML_Q5_K
     case 2: return native_q8g::row_dot<14>(row, xq, nb, lane);  // engine index 2 = GGML_Q6_K
+    case 11: return native_q8g::row_dot<8>(row, xq, nb, lane);  // engine index 11 = GGML_Q8_0
     default: return 0.0f;
     }
 }
@@ -690,7 +698,7 @@ __global__ void native_q8_gate_up_kernel(const __nv_bfloat16* x, int hidden, int
     int64_t up_row = 0;
     const std::uint8_t* g = valid ? expert_base(banks.gate, expert, gate_row) : nullptr;
     const std::uint8_t* u = valid ? expert_base(banks.up, expert, up_row) : nullptr;
-    const int nb = hidden / native_q8g::kQK_K;
+    const int nb = native_blocks(banks.gate.type, hidden);
     for (int i = begin + warp; i < end; i += warps) {
         float gv = 0.0f;
         float uv = 0.0f;
@@ -730,7 +738,7 @@ __global__ void native_q8_down_kernel(const __nv_bfloat16* products, int hidden,
     __syncthreads();
     const int begin = blockIdx.x * tile;
     const int end = min(begin + tile, hidden);
-    const int nb = intermediate / native_q8g::kQK_K;
+    const int nb = native_blocks(banks.down.type, intermediate);
     for (int d = begin + warp; d < end; d += warps) {
         float acc = 0.0f;
         for (int slot = 0; slot < top_k; ++slot) {
@@ -794,11 +802,19 @@ const NativeQ8Tuning& native_q8_tuning() {
 }
 
 bool native_q8_banks(const ExpertBanks& banks, int hidden, int intermediate) noexcept {
-    const bool gu = (banks.gate.type == 0 || banks.gate.type == 1) &&
+    const bool q8 = banks.gate.type == 11 || banks.down.type == 11;
+    const bool gu = (banks.gate.type == 0 || banks.gate.type == 1 || banks.gate.type == 11) &&
                     banks.gate.type == banks.up.type;
-    const bool d = banks.down.type == 1 || banks.down.type == 2;
-    return gu && d && hidden % native_q8g::kQK_K == 0 && intermediate % native_q8g::kQK_K == 0 &&
+    const bool d = banks.down.type == 1 || banks.down.type == 2 || banks.down.type == 11;
+    const int unit = q8 ? 32 : native_q8g::kQK_K;
+    return gu && d && hidden % unit == 0 && intermediate % unit == 0 &&
            banks.gate.row_bytes > 0 && banks.down.row_bytes > 0;
+}
+
+// Q8_0 banks take the native q8_1 kernels even without the experiment env: it is the only path
+// with a Q8_0 decode, and it is the shape the MTP draft block runs at decode.
+bool native_q8_wanted(const ExpertBanks& banks) noexcept {
+    return native_q8_enabled() || banks.gate.type == 11 || banks.down.type == 11;
 }
 
 __global__ void routed_swiglu_kernel(const __nv_bfloat16* x, int hidden, int intermediate,
@@ -3449,7 +3465,7 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
             subset.kind, mask_ptr, products, tile, gate_bytes, up_bytes);
         CUDA_CHECK(cudaGetLastError());
     } else {
-        const bool native_q8_gu = native_q8_enabled() && native_q8_banks(banks, hidden, intermediate);
+        const bool native_q8_gu = native_q8_wanted(banks) && native_q8_banks(banks, hidden, intermediate);
         const auto& native_tuning = native_q8_tuning();
         const int native_tile = native_tuning.gate_tile > 0 ? native_tuning.gate_tile : tile;
         const int native_threads = native_q8_gu ? native_tuning.threads : rows;
@@ -3599,7 +3615,7 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
             return value != nullptr && *value != '\0' && value[0] != '0';
         }();
         const bool native_q8_dn =
-            native_q8_enabled() && !down_ilp && native_q8_banks(banks, hidden, intermediate);
+            native_q8_wanted(banks) && !down_ilp && native_q8_banks(banks, hidden, intermediate);
         const auto& native_tuning = native_q8_tuning();
         const int native_tile = native_tuning.down_tile > 0 ? native_tuning.down_tile : tile;
         const int native_threads = native_q8_dn ? native_tuning.threads : rows;

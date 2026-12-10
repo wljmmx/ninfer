@@ -2478,40 +2478,11 @@ def build_mtp_component(sidecar_path: str, text_cfg: dict) -> tuple:
     objs = []
     bindings = {}
 
-    # attention: one fused Q8_0 parent in the text artifact's row order (query, key, gate, value)
-    q = _mtp_sidecar_obj(sidecar, "blk.40.attn_q.weight")
-    k = _mtp_sidecar_obj(sidecar, "blk.40.attn_k.weight")
-    v = _mtp_sidecar_obj(sidecar, "blk.40.attn_v.weight")
-    q_rows = int(q.shape[0]) // 2
-    k_rows = int(k.shape[0])
-    v_rows = int(v.shape[0])
-    split_q = []  # two row halves of attn_q as separate throwaway views
-    q_raw = _raw_range(q)
-    q_row_bytes = (int(q.shape[1]) // 32) * 34
-    split_objs = [
-        Obj(id="mtp.tmp.q0", kind="tensor", shape=[q_rows, int(q.shape[1])], fmt="ggml_q8_0",
-            layout="ggml_block_v1", src=None, src_offset=0, bytes=q_rows * q_row_bytes,
-            blob=q_raw[: q_rows * q_row_bytes]),
-        Obj(id="mtp.tmp.q1", kind="tensor", shape=[q_rows, int(q.shape[1])], fmt="ggml_q8_0",
-            layout="ggml_block_v1", src=None, src_offset=0, bytes=q_rows * q_row_bytes,
-            blob=q_raw[q_rows * q_row_bytes:]),
-    ]
-    fused = _q8_0_concat_rows([split_objs[0], k, split_objs[1], v],
-                              "mtp.layers.0.attn_qkv.weight")
-    h_cols = int(q.shape[1])
-    at = 0
-
-    def part(name: str, rows: int) -> None:
-        nonlocal at
-        bindings[f"mtp/layers/0/attention/{name}"] = {
-            "parts": [{"object": fused.id, "range": [at, at + rows * h_cols]}]}
-        at += rows * h_cols
-
-    part("query", q_rows)
-    part("key", k_rows)
-    part("output_gate", q_rows)
-    part("value", v_rows)
-    objs.append(fused)
+    # attention: one fused q8_g32 parent in the text artifact's row order (query, key, gate,
+    # value). The engine's fused input projection reads the native plane layout, so the sidecar's
+    # Q8_0 blocks are transcoded here exactly like the text artifact's fused attention parents
+    # (byte-identical codes and scales, only the plane order changes).
+    objs.append(_mtp_fused_attention(sidecar, bindings))
 
     out = _mtp_sidecar_obj(sidecar, "blk.40.attn_output.weight")
     objs.append(_ggml_from(out, "mtp.layers.0.attn_output.weight"))

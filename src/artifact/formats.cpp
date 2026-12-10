@@ -39,6 +39,7 @@ constexpr std::array kFormats = {
     std::pair{QType::GGML_IQ2_XS, std::string_view{"ggml_iq2_xs"}},
     std::pair{QType::GGML_IQ2_S, std::string_view{"ggml_iq2_s"}},
     std::pair{QType::GGML_Q2_0, std::string_view{"ggml_q2_0"}},
+    std::pair{QType::GGML_Q8_0, std::string_view{"ggml_q8_0"}},
 };
 constexpr std::array kLayouts = {
     std::pair{QuantLayout::Contiguous, std::string_view{"contiguous_le_v1"}},
