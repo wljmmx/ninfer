@@ -2383,6 +2383,22 @@ MTP_TOP_SIDE = {
 }
 
 
+def _mtp_norm_object(obj: Obj, object_id: str) -> Obj:
+    """F32 HF gain -> bf16 artifact value in the engine's offset form (gain - 1)."""
+    elems = 1
+    for dim in obj.shape:
+        elems *= dim
+    source_bytes = elems * int(getattr(obj, "src_elem", 4) or 4)
+    with open(obj.src.path, "rb", buffering=0) as f:
+        f.seek(obj.src_offset)
+        raw = f.read(source_bytes)
+    if len(raw) != source_bytes:
+        raise IOError(f"short read for {obj.id}")
+    values = np.frombuffer(raw, dtype="<f4").astype(np.float32) - 1.0
+    return _blob_object(object_id, list(obj.shape), "bf16", "contiguous_le_v1",
+                        bf16_round(values))
+
+
 def _mtp_sidecar_obj(sidecar: dict, name: str) -> Obj:
     obj = sidecar.pop(name, None)
     if obj is None:
@@ -2445,8 +2461,11 @@ def build_mtp_component(sidecar_path: str, text_cfg: dict) -> tuple:
             values = np.frombuffer(_raw_range(obj), dtype="<f4").reshape(obj.shape)
             new = _bf16_matrix_object(object_id, values)
         elif obj.fmt == "bf16":
-            obj.id = object_id
-            new = obj
+            if target.endswith("norm"):
+                new = _mtp_norm_object(obj, object_id)
+            else:
+                obj.id = object_id
+                new = obj
         else:
             raise ValueError(f"{side_name}: unsupported MTP source format {obj.fmt}")
         objs.append(new)
@@ -2471,9 +2490,9 @@ def build_mtp_component(sidecar_path: str, text_cfg: dict) -> tuple:
         if kind == "bf16":
             new = _bf16_matrix_object(object_id, dequant_matrix(obj))
         elif obj.fmt == "bf16":
-            # read-collect already turned this F32 norm into a bf16 writer-side cast
-            obj.id = object_id
-            new = obj
+            # read-collect already turned this F32 norm into a bf16 writer-side cast; the value
+            # must still move from HF gain to the engine's offset form
+            new = _mtp_norm_object(obj, object_id)
         else:
             values = np.frombuffer(_raw_range(obj), dtype="<f4")
             new = _blob_object(object_id, [values.size], "bf16", "contiguous_le_v1",
