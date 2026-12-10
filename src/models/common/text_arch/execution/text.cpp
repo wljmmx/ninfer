@@ -3017,6 +3017,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                     }
                     Tensor residual = hc_.residual.view({width, streams, seq_width, seq_batch});
                     Tensor normalized = hc_.normalized.view({width, streams, seq_width, seq_batch});
+                    if (hc) { hc_flush_pending(); }
                     ple_->stage().apply(static_cast<std::uint32_t>(layer), residual, normalized,
                                         block.input_norm.view({width, streams}),
                                         config_.rms_norm_eps, ctx_.execution_view());

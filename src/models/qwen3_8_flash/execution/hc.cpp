@@ -19,6 +19,14 @@
 
 namespace ninfer::models::text_arch::execution {
 
+namespace {
+// One env switch for the P1 experiment; the default execution is untouched.
+bool hc_fused_enabled() {
+    static const bool enabled = std::getenv("NINFER_HC_FUSED") != nullptr;
+    return enabled;
+}
+} // namespace
+
 void TextContext::hc_stem(Tensor& embedding, std::int32_t tokens) {
     const auto& hc = config_.hc.value();
     // The stream width the artifact states, so a plan built from a different one is refused here
@@ -29,6 +37,7 @@ void TextContext::hc_stem(Tensor& embedding, std::int32_t tokens) {
     }
     const auto roots = workspace::text_hc_roots(work_, config_, tokens);
     hc_              = roots;
+    hc_fused_pending_ = false;
     // A new pass: the dump step index restarts so every stage of this pass names its own file.
     verify_dump_step() = 0;
     // The four-stream stem is the first place the artifact's embedding meets the model, so a dump
@@ -45,6 +54,27 @@ void TextContext::hc_stem(Tensor& embedding, std::int32_t tokens) {
 }
 
 void TextContext::hc_mix_into(const HcParameters& weights, std::int32_t tokens) {
+    if (hc_fused_enabled() && hc_fused_pending_ && tokens == 1 && weights.compact() &&
+        hc_pending_product_.data != nullptr) {
+        const auto width   = dimension(config_.hidden_size);
+        const auto streams = dimension(config_.hc->count);
+        Tensor residual    = hc_.residual.view({width, streams, tokens});
+        Tensor normed      = hc_.normalized.view({width, streams, tokens});
+        Tensor norm_weight = hc_pending_norm_.view({width, streams});
+        const ops::HcMixWeights mix_weights{*weights.down_fused, weights.up};
+        ops::hc_fused_pair(residual, hc_pending_product_, hc_.injection, norm_weight,
+                           config_.rms_norm_eps, mix_weights, work_, residual, normed, hc_.input,
+                           hc_.injection, ctx_.execution_view());
+        hc_fused_pending_ = false;
+        const int step = verify_dump_step()++;
+        verify_dump("hc-normalized", hc_.normalized, width * streams,
+                    static_cast<std::int32_t>(hc_.normalized.nb[1]), tokens, step, ctx_.stream);
+        verify_dump("hc-input", hc_.input, width,
+                    static_cast<std::int32_t>(hc_.input.nb[1]), tokens, step, ctx_.stream);
+        nan_probe_tensor("hc-mix-pre", hc_.input, 300, ctx_.stream);
+        return;
+    }
+    if (hc_fused_pending_) hc_flush_pending();
     const auto normalized = hc_.normalized.view({dimension(config_.hidden_size),
                                                  dimension(config_.hc->count), tokens});
     // Produces the block's single-stream input and the four coefficients its correction applies.
@@ -65,6 +95,15 @@ void TextContext::hc_mix_into(const HcParameters& weights, std::int32_t tokens) 
 
 void TextContext::hc_combine(const Tensor& product, const Tensor& norm_weight,
                              std::int32_t tokens) {
+    if (hc_fused_enabled() && mtp_ == nullptr && tokens == 1) {
+        if (hc_fused_pending_) hc_flush_pending();
+        hc_pending_product_ = product;
+        hc_pending_norm_    = norm_weight;
+        hc_pending_tokens_  = tokens;
+        hc_fused_pending_   = true;
+        return;
+    }
+    if (hc_fused_pending_) hc_flush_pending();
     const auto width   = dimension(config_.hidden_size);
     const auto streams = dimension(config_.hc->count);
     Tensor residual    = hc_.residual.view({width, streams, tokens});
@@ -146,7 +185,20 @@ void TextContext::hc_combine(const Tensor& product, const Tensor& norm_weight,
     }
 }
 
+void TextContext::hc_flush_pending() {
+    if (!hc_fused_pending_) return;
+    hc_fused_pending_ = false;
+    const auto width   = dimension(config_.hidden_size);
+    const auto streams = dimension(config_.hc->count);
+    Tensor residual    = hc_.residual.view({width, streams, hc_pending_tokens_});
+    Tensor normed      = hc_.normalized.view({width, streams, hc_pending_tokens_});
+    Tensor norm_weight = hc_pending_norm_.view({width, streams});
+    ops::hc_combine_norm(residual, hc_pending_product_, hc_.injection, norm_weight,
+                         config_.rms_norm_eps, residual, normed, ctx_.execution_view());
+}
+
 void TextContext::hc_tap_publish(std::size_t layer, std::int32_t tokens) {
+    hc_flush_pending();
     const auto width   = dimension(config_.hidden_size);
     const auto streams = dimension(config_.hc->count);
     // What a one-stream target hands its drafter is the block's raw residual, not the normalized
@@ -175,6 +227,7 @@ void TextContext::hc_tap_publish(std::size_t layer, std::int32_t tokens) {
 }
 
 void TextContext::final_hidden(Tensor& x, Tensor& out, std::int32_t tokens) {
+    if (hc_fused_pending_) hc_flush_pending();
     if (!hc_enabled()) {
         ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, true, out, ctx_.stream);
         return;

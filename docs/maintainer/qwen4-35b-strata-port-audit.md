@@ -2132,3 +2132,18 @@ Strata：每个 gr_read 原生 6 kernel → 融合 2 kernel：
 下一步：family 侧 `NINFER_HC_FUSED=1` 接线（替换 hc_combine_norm + hc_mix 三 launch），
 对拍 PPL/24-id 并实测 decode。
 
+## 57. P1 接线与首轮门禁（2026-12-11 round 44）
+
+接线（`NINFER_HC_FUSED=1`，默认关闭）：
+
+- `hc_combine` 单列时把 update+norm 挂起（`hc_pending_product_/norm_`），`hc_mix_into` 命中
+  `ops::hc_fused_pair`（gr_down 一 kernel 完成 update+norm+down；再调用 `mix::launch_up_only`
+  用既有 folded Up MMA 完成 up）→ 每块 3 launch 变 2；
+- PLE 输入前、Draft tap 发布前、`final_hidden`、重复 combine 前均 `hc_flush_pending()` 回旧 op；
+- 新增 `ops::hc_fused_pair` 公共声明与 `hc::fused::Args`（residual 读/写分离）、`mix::launch_up_only`。
+
+首轮门禁：24-id 首 token `760` 与基线一致，之后发散；decode 42 t/s（gr_down 单 CTA 受限）。
+已修正 norm 统计量与 offset-gain 顺序、PLE 前 flush；剩余怀疑为 down/up 的 BF16 舍入与累加
+顺序差异，下一步实现 old-vs-fused 张量比较器（normalized/block_input/injection/residual 四张量
+max|d|）定位后再逐项对齐，然后做 PPL/24-id 全门禁与多 CTA + 向量化 down 内核提速。
+

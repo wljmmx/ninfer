@@ -197,4 +197,22 @@ void launch(Kind kind, Operands o, Plan p, Scratch scratch, DeviceExecutionView 
         break;
     }
 }
+void launch_up_only(Kind kind, Operands o, Plan p, Scratch scratch,
+                    DeviceExecutionView execution) {
+    switch (p.up) {
+    case Up::Folded16x16:
+        folded_up<16, 16>(o, scratch, execution.stream);
+        break;
+    case Up::Folded32x32:
+        folded_up<32, 32>(o, scratch, execution.stream);
+        break;
+    case Up::TmaFolded16x64:
+        folded_up<16, 16>(o, scratch, execution.stream);
+        break;
+    case Up::TmaFolded32x64:
+        folded_up<32, 32>(o, scratch, execution.stream);
+        break;
+    }
+}
+
 } // namespace ninfer::ops::detail::hc::mix

@@ -172,6 +172,26 @@ void hc_mix(const Tensor& normalized, const HcFinalMixWeights& weights, Workspac
             Tensor& sample_hidden, DeviceExecutionView execution);
 
 /**
+ * Op: the P1 fused pair - hc_combine_norm followed by the Block-form hc_mix, as two launches.
+ *
+ * Math / indexing, per column m (single-column passes only):
+ *   R' = residual + injection * block_output;  xn = GroupedOffsetNorm(R')
+ *   lo = SiLU(down_injection[:rank] * flatten(xn) / 4)
+ *   updated_residual = R'; normalized = xn; injection_out = 2*sigmoid(b[:4] / 4)
+ *   block_input = sum_s sigmoid((up * lo)[s*width+d]) * xn[d,s] / 4
+ *
+ * Supported domain: the CombineNorm shapes/alias rules of hc_combine_norm plus the
+ * Block-form hc_mix domain, exactly one column (decode), hc geometry width <= 2048 and
+ * rank <= 256. This is the fused execution of the same artifact data; its private BF16
+ * ordering is an implementation choice and the caller gates it by PPL/ids like any other
+ * kernel variant. Workspace is sized by the hc_mix Block-form capacity query.
+ */
+void hc_fused_pair(const Tensor& residual, const Tensor& block_output, const Tensor& injection,
+                   const Tensor& next_norm_weight, float epsilon, const HcMixWeights& weights,
+                   WorkspaceArena& workspace, Tensor& updated_residual, Tensor& normalized,
+                   Tensor& block_input, Tensor& injection_out, DeviceExecutionView execution);
+
+/**
  * The same block mix with the injection rows bound as their own matrix.
  *
  * An artifact that keeps `down` and `inject` as two row regions of one quantized object cannot be

@@ -10,7 +10,6 @@
 // This keeps THIS engine's numerics on purpose: bf16 residual / normalised / lo, fp32 dot
 // accumulators, and the 0.25 scaling the existing down projection applies before its activations.
 
-#include "ops/gated_residual/kernel/combine.cuh"
 #include "ops/gated_residual/mix/operands.h"
 
 #include <cuda_bf16.h>
@@ -24,7 +23,8 @@ __device__ __forceinline__ float warp_sum_f(float v) {
 }
 
 struct Args {
-    __nv_bfloat16* residual;         // [hc * width] R, updated in place to R'
+    const __nv_bfloat16* residual_in;   // [hc * width] R before the fold
+    __nv_bfloat16* residual_out;        // [hc * width] R' (aliases residual_in in the family)
     const __nv_bfloat16* block;      // [width] previous block output
     const float* injection;          // [hc] previous injection (fold coefficient)
     const __nv_bfloat16* norm;       // [hc * width] normalisation weight
@@ -60,13 +60,16 @@ __global__ __launch_bounds__(256) void gr_down_kernel(Args a) {
     float sums[kStreams] = {0.0F, 0.0F, 0.0F, 0.0F};
     for (int i = t; i < D; i += kThreads) {
         const int c     = i / Width;
-        const float r   = __bfloat162float(a.residual[i]);
+        const float r   = __bfloat162float(a.residual_in[i]);
         const float x   = __bfloat162float(a.block[i - c * Width]);
         const float rp  = __fmaf_rn(fold[c], x, r);
-        a.residual[i]   = __float2bfloat16_rn(rp);
-        const float xn_ = rp * __bfloat162float(a.norm[i]);
-        sums[c] += xn_ * xn_;
-        xn[i] = __float2bfloat16_rn(xn_);
+        // The norm consumes the produced BF16 residual words, and its statistic is R' alone -
+        // the offset gain enters only after the inverse has been formed.
+        const auto rp_bf16 = __float2bfloat16_rn(rp);
+        a.residual_out[i]  = rp_bf16;
+        const float rv     = __bfloat162float(rp_bf16);
+        sums[c] += rv * rv;
+        xn[i] = rp_bf16;
     }
 #pragma unroll
     for (int c = 0; c < kStreams; ++c) {
@@ -82,7 +85,9 @@ __global__ __launch_bounds__(256) void gr_down_kernel(Args a) {
     }
     __syncthreads();
     for (int i = t; i < D; i += kThreads) {
-        xn[i] = __float2bfloat16_rn(__bfloat162float(xn[i]) * rs[i / Width]);
+        const float v = __bfloat162float(xn[i]) * rs[i / Width] *
+                        (1.0F + __bfloat162float(a.norm[i]));
+        xn[i]           = __float2bfloat16_rn(v);
         a.normalized[i] = xn[i];
     }
     __syncthreads();

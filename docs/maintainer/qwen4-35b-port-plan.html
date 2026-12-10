@@ -727,6 +727,22 @@ a:hover{text-decoration:underline}
   <span class="chip done">完成</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.45">
+  <div class="body"><div class="t"><span class="id">S1.45</span>P1 接线完成（env 门禁）：NINFER_HC_FUSED=1 走两 kernel 融合对，24-id 门禁未过</div>
+  <div class="d">family 侧已接线（默认关闭）：<code>hc_combine</code> 在 <code>NINFER_HC_FUSED=1</code> 且单列解码时
+  把 update+norm 挂起，<code>hc_mix_into</code> 用 <code>ops::hc_fused_pair</code>（gr_down + 既有
+  <code>folded_up</code>）一次完成；PLE/Draft tap/final_hidden 等非该 mix 的消费者先
+  <code>hc_flush_pending()</code> 走原 op。<br>
+  <b>门禁结果（未过）</b>：24-id 仅首 token 与基线一致（<code>760</code>），其后发散
+  （<code>16 67 67 …</code>）；decode 42 t/s（单 CTA gr_down 带宽受限）。已排除 norm 统计量与
+  offset-gain 顺序错误（改为 R' 统计、normalized = bf16(R'·rs·(1+w))）、PLE 前未 flush、
+  injection 读写竞争；剩余可疑点：down/up 与旧 op 的 BF16 舍入/累加顺序差异，需要
+  old-vs-fused 逐张量比较器定位。<br>
+  未通过门禁 ⇒ 该路径保持 env 关闭，不影响默认执行与 qwen4exp 参考路径。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>

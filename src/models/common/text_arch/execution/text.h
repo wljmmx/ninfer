@@ -285,6 +285,9 @@ private:
     // in `hc_.input`, which no later step of this block reads.
     void hc_tap_publish(std::size_t layer, std::int32_t tokens);
     void hc_combine(const Tensor& product, const Tensor& norm_weight, std::int32_t tokens);
+    // NINFER_HC_FUSED: the update+norm deferred into the next Block-form mix (the
+    // fused pair), flushed here when anything else reads the residual next.
+    void hc_flush_pending();
     // The last hidden the head reads: the final correction's fold, or the plain final norm.
     void final_hidden(Tensor& x, Tensor& out, std::int32_t tokens);
     void run_layers(Tensor& x, Phase phase);
@@ -425,6 +428,10 @@ private:
     // The live four-stream state of the current call. Allocated by run_layers from the same recipe
     // the workspace plan uses, so the two reserve identical bytes.
     workspace::TextHcRoots hc_{};
+    Tensor hc_pending_product_;
+    Tensor hc_pending_norm_;
+    bool hc_fused_pending_ = false;
+    std::int32_t hc_pending_tokens_ = 0;
     const LinearParameters* lm_head_            = nullptr;
     const LinearParameters* proposal_head_      = nullptr;
     const std::int32_t* proposal_head_ids_      = nullptr;
