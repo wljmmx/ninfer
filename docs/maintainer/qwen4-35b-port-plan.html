@@ -355,6 +355,8 @@ a:hover{text-decoration:underline}
   <br><b>本轮实验（均已回退）</b>：down 一 warp 两行（−7%）、gate 的 rows-ILP 重排（±0）、
   tile/threads 扫描（±0）；另一处"down tile 8 提速到 87 tok/s"的读数被查出只写了半行输出，已作废。
   当前 V2 为 opt-in、与基线持平（~66–68 tok/s），默认路径不变。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
 
 <div class="item done">
   <input type="checkbox" data-id="S1.27" checked>
@@ -370,8 +372,6 @@ a:hover{text-decoration:underline}
   ③ 同一 (行,组) 的 top_k 权重一次预取（8 个独立 load）再算。收口验收用同一 ncu 口径
   （SM% 与 duration），目标 down ≤90 µs/层、SM ≥25%。</div></div>
   <span class="chip done">完成</span>
-</div>
-  <span class="chip wip">进行中</span>
 </div>
 
 <div class="item done">
