@@ -367,3 +367,15 @@ trunk40/pack/MTP rt、复现参考数字；**S3**=接入 ninfer；**S4**=目标�
 |---|---|---|---|
 | D4.1a | 完成（调研） | MTP 组件 schema 完整反推：模板 = `qwen3_8_flash_next_v5_e2.ninfer` 的 mtp 组件（34 bindings、25 uses、7 键 config，config 几何无关可复制）；侧车 32 tensors 逐项映射与目标格式已列入审计 §14（q8_g32 专家/共享专家、q5_g64 HC、q4 query/key/index、bf16 stem/norms；nextn.eh_proj 列 split、hc_head→final_hc、hc pair range 切分）| 本轮 |
 | D4.1b | 待实现 | 转换器加 `--mtp-sidecar` + `--mtp-from`：改名/复用 hc pair/attn_q split/q8 转码 + nextn 映射 + config/uses 复制；验收 `--spec mtp` acceptance ≥20% 与 decode 提升 | — |
+
+## 策略修正：保精度优先（2026-12-10 round 4）
+
+| 编号 | 状态 | 结论 | 提交 |
+|---|---|---|---|
+| RED-1 | 生效 | **红线段**：产物保留源量化精度；缺路径 → 参照 Strata 0.2.29 新增内核与几何，不重编码已有格式 | 本轮 |
+| D3.3 | 重开 | q4native 重编码（q4/q5_g64）降级为 A/B 参考；正式路径 = 移植 `iq_kernels.cu` 的 `NativeExpertLayout`/`native_expert_grouped`（原始 GGUF 块，Q4_K/Q5_K/Q6_K/Q8_0，q8_1 激活） | — |
+| D3.4 | 重开 | 保精度 prefill = 移植 `prefill/moe_f16_kq.cu` 等 KQ MMA 路线（v17 原始块 4K prefill 现 ~140 tok/s） | — |
+| D3.13 | 新增 | per-layer 混合量化专家 profile（gate/up L0–23 Q4_K/L24–39 Q5_K；down L0–15 Q5_K/L16–39 Q6_K） | — |
+| D3.14 | 新增 | 通用 dense native linear（`native_mmvq` 子集，Q8_0/Q4_0 先行） | — |
+| D3.15 | 新增 | MTP/DFlash2 原生格式（MTP Q8_0、DFlash2 Q4_0/Q8_0）对应新内核 | — |
+| D4.1a | 修正 | MTP 蓝图按 0.2.29 `mtp_qwen4_rt.py` 语义；norm 必须存 HF gain−1（v5_e2 证据：−0.764/+3.788/+2.677 均差 1）；此前 12.1% acceptance 疑似主因 | — |

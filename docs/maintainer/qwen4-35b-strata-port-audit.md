@@ -626,3 +626,60 @@ F32×11（全部 norms、router、shared_score）、BF16×2（indexer q/k proj�
 
 **验收**：q4native 产物 + MTP 组件，`--spec mtp --draft-tokens N` 下 acceptance 应为合理值（≥20% 量级，
 若 norms plain/minus_one 选错则 acceptance 趋 0），并测量 decode（目标 MTP 后明显高于 174，向 250–330 假设靠近）。
+
+## 15. 策略修正（红线段）：保留量化精度，缺失路径 = 移植内核与几何
+
+**红线段**：产物必须保留源权重的量化精度。缺少对应量化路径时，正确做法是**参照 Strata 0.2.29
+源码新增内核与几何形态**，而不是把权重重编码成已有内核能吃的格式（那会牺牲精度）。
+
+### 15.1 之前的偏差
+
+`q4native` 系列产物把 120 个专家张量从原始 GGML 块（Q4_K/Q5_K/Q6_K）重编码为引擎已有的
+groupwise-int 格式（q4_g64/q5_g64）。它证明了“专家走 native 路径”的价值（decode 60–80 → 171–174、
+4K prefill 9.40k），但**违反红线段**：L24–39 gate/up 由 Q5_K 降 1.25 bit、L16–39 down 由 Q6_K 降 1.25 bit。
+因此 q4native/q4native_mtp 降级为 **A/B 参考产物**，不作为交付；交付产物应保持 GGUF 专家块原样
+（`qwen4_35b_a3b_ud_q4_k_xl_v17.ninfer` 就是这种产物，无需重建）。
+
+### 15.2 上游（0.2.29）现成的保精度内核清单
+
+| 上游源码 | 作用 | 我们需要的部分 |
+|---|---|---|
+| `engine/src/kernels/cuda/iq_kernels.cu`（474 KB） | native 专家路径：`NativeExpertLayout`（per-expert blob = `[gate 行 \| up 行 \| down 行]`，原始 GGUF 块）、`native_expert_grouped`（grouped entries、q8_1 激活、SwiGLU + H 再量化 + down + 加权合并）、`iq_mmvq`（Q4_K/Q5_K/Q5_1/Q8_0 稠密）、`iq_dequant_*`/`iq_quantize_q8_1` | 类型对 (Q4_K,Q5_K)、(Q4_K,Q6_K)、(Q5_K,Q6_K) at H=2048/I=512/E=256/K=8；Q8_0/Q8_0（MTP 专家） |
+| `engine/src/kernels/cuda/native_mmvq.cu`（217 KB） | 通用 GGML 类型 GEMV/GEMM（Q2_0/Q3_K/Q4_K/Q5_K/Q6_K/Q8_0/Q4_0/Q5_0/IQ4_NL/IQ4_XS），q8_1 契约，`ncols` 1..8，`native_mmvq_pair`，interleaved 多列；注释写明 pin 在 llama.cpp `3cf03257…`、sm_120 generic MMVQ | 先 Q8_0（MTP dense）、Q4_0/Q8_0（DFlash2），再 K-quant dense（shexp/HC/head 若需） |
+| `engine/src/prefill/moe_f16_kq.cu`、`moe_f16_common.cuh`、`moe_tc_kq_w64.cuh`、`moe_fused.cu`、`moe_p1a.cu`、`gemm.cu` | 保精度 prefill：K-quant 专家 dequant→f16 tensor-core MMA / grouped GEMM | 4K prefill ≥5k 的主力（v17 现状 ~140 tok/s） |
+| `engine/src/kernels/cuda/native_router.cu`、`core/native_dense.cpp`、`core/layer.cpp`（`moe_route`/`moe_shared`/`moe_combine_parts`） | native 路径的 router/共享专家/组合驱动 | 参考编排（我们已有 bf16 router/共享专家内核，可先复用） |
+| `engine/src/core/mtp.cpp`（160 KB） | MTP drafter 的 native 实现，注释明确“native expert kernels take Q8_0 unchanged” | MTP Q8_0 专家/稠密 |
+| `engine/src/q4lite/q4_moe.cu`(110 KB)、`q4_mtp.cu`、`q4_dflash2_bw.cu`(87 KB)、`q4_hc.cu`(120 KB) | q4lite 形状的调优内核 | sm89/4090 调优参考 |
+| `terminal/tools/iq_pack.py`、`qwen4_split_gguf.py` | pack 生成：量化行自包含，切分沿输出维、字节精确切片，**不重量化** | 我们的转换器同原则；MTP 侧车按原 Q8_0 字节入产物 |
+
+关键契约（与 llama.cpp 一致）：q8_1 激活 = 32 值/36 B（fp16 scale + fp16 warp sum + int8 码）；GGUF 块
+大小 Q3_K=110、Q4_K=144、Q5_K=176、Q6_K=210 B/256 值、Q8_0=34 B/32 值、Q4_0=18 B/32 值；MTP 侧车
+（`mtp-Qwen4-35B-A3B-Q8_0.gguf`）的 `blk.40.*`+`nextn.*` 中稠密/专家都是 Q8_0，BF16 仅 indexer q/k proj。
+上游 Qwen4 MTP 测量：`mtp_qwen4_rt.py` 映射 + `--spec 4` 在 3090 上 **40.3% acceptance**。
+
+### 15.3 移植工作分解（新增 D3.13–D3.15）
+
+- **D3.13 per-layer 混合量化 profile**：UD-Q4_K_XL 的专家类型逐层不同（gate/up L0–23 Q4_K / L24–39 Q5_K；
+  down L0–15 Q5_K / L16–39 Q6_K）。现有 `validate_expert_profile` 要求全层一致或 groupwise 类型；改成
+  per-layer (gu_type, d_type) 表，residency/scratch/带宽估算按层保留。
+- **D3.3（重开）decode native 专家内核**：移植 `NativeExpertLayout` + `native_expert_grouped` 的 Q4_K/Q5_K/Q6_K
+  子集（+ Q8_0/Q8_0 给 MTP），q8_1 激活契约，H2048/I512/E256/K8 几何；per-expert blob 偏移 = 原张量行偏移
+  （GGUF 专家张量本身就是 [E×I, H] 行连续，字节切片即可，无需重排/重量化）。
+- **D3.4（重开）prefill native 内核**：移植 KQ prefill（f16 MMA / grouped GEMM）路线。
+- **D3.14 通用 dense native linear**：`native_mmvq` 子集（先 Q8_0/Q4_0，再 K-quant），几何按 n_in/n_out 运行时化，
+  替换封闭 shape 表路线。
+- **D3.15 MTP/DFlash2 原生格式**：MTP 保留 Q8_0（专家 + attention + stem/hc 的上游量化），DFlash2 保留 Q4_0/Q8_0
+  pack；为它们新增对应内核，不重编码。
+- 之后 D5 调优：把上游的 rows-per-warp 表、grouped grid、q8_1 fused swiglu、B6 等针对 sm89/4090 调优并复测
+  （无 MTP decode ≥180、prefill ≥5,000；带 MTP/DFlash2 更高）。
+
+### 15.4 当前 MTP 进展与修正
+
+- 已按 `terminal/tools/mtp_qwen4_rt.py` 语义建出 MTP 组件并跑通 `--spec mtp`（不再套 3.8-Flash-Next 的
+  mtp 组件 schema；config 只留 `architectures`，uses 由本模型 attention 层派生）。
+- 发现并修正 norm 约定：3.8-Flash-Next 的 qwen4exp mtp 组件里 `mtp/embedding_norm` mean −0.764、
+  `mtp/final_hc/norm` +3.788、`query_norm` +2.677，均为“HF gain − 1”；说明 MTP norms 入产物时必须
+  存 gain−1（引擎 unit-offset norm 再 +1）。之前存原值导致 draft 块乘 (gain+1)，是 acceptance 仅 12.1% 的
+  首要疑似原因（上游 40.3%）。
+- 待办：acceptance 复测；MTP 当前与 CUDA graph 冲突（draft 的 stream sync 不能在 capture 中）需在 D4.2 解决；
+  MTP 的 Q8_0 专家/attention 要按 D3.15 走新内核，不再转 q8_g32。

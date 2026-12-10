@@ -335,23 +335,59 @@ a:hover{text-decoration:underline}
   <span class="chip done">完成</span>
 </div>
 
-<div class="item done">
-  <input type="checkbox" data-id="D3.3" checked>
-  <div class="body"><div class="t"><span class="id">D3.3</span>MoE decode 内核（i8 direct / host / dev / dense）</div>
-  <div class="d">上游 q4lite 的 i8 专家内核族，按 35B 形状（H=2048, I=512, 256 experts top-8）落地；decode 主路径。</div>
-  <div class="ev"><b>已达成（复用现有内核）</b>：native 专家产物让 decode MoE 走引擎既有 groupwise-int 内核
-  （q4 gate/up + q5/q6 down，H2048 策略），decode 60–80 → <b>170.9/172.7 tok/s</b>；与 3.6-35B 同几何 gate 225.9
-  仍差 ~24%，剩余优化（host 往返/字节/seat）在 D5 收口。</div></div>
-  <span class="chip done">完成</span>
+<div class="item wip">
+  <input type="checkbox" data-id="D3.3">
+  <div class="body"><div class="t"><span class="id">D3.3</span>MoE decode 内核（保精度 native GGML 专家内核）</div>
+  <div class="d">按上游 0.2.29 的 native 专家路径移植：<code>iq_kernels.cu</code> 的 <code>NativeExpertLayout</code>
+  （per-expert blob = <code>[gate 行 | up 行 | down 行]</code>，原始 GGUF 块）与 <code>native_expert_grouped</code>，
+  q8_1 激活契约（32 值/36B：fp16 scale + fp16 sum + int8），H2048/I512/E256/K8 几何。红线段：<b>不重编码</b>。</div>
+  <div class="ev"><b>修正中</b>：此前 q4native 路线把专家重编码为引擎已有 groupwise-int 格式（q4/q5_g64），decode
+  60–80 → 170.9/172.7 tok/s 证明了“专家走 native 路径”的价值，但<b>破坏了红线（量化精度）</b>——它只是 A/B
+  参考，不是交付物。正确做法是移植上游 native 内核直接吃原始 GGUF 块：<code>iq_kernels.cu</code> 覆盖
+  Q4_K/Q5_K/Q5_1/Q8_0（UD-Q4_K_XL 正是 gate/up Q4_K 或 Q5_K + down Q5_1/Q8_0 + Q8_0 embedding）。
+  目标：精度=GGUF 原样，decode ≥180。</div></div>
+  <span class="chip wip">进行中</span>
 </div>
 
-<div class="item done">
-  <input type="checkbox" data-id="D3.4" checked>
-  <div class="body"><div class="t"><span class="id">D3.4</span>MoE prefill 内核（tensor-core grouped / w64 / sh9）</div>
-  <div class="d">prefill 5k 目标的主力：grouped expert GEMM、KQ w64、sh9、tree verify 等。</div>
-  <div class="ev"><b>已达成</b>：4K prefill <b>9.40k tok/s</b>（> 5,000 目标）；同产物 27-token prefill 658.7 tok/s
-  说明小 prompt 未进稳态。q6-down 变体与 v17 4K 复测配对后写入 D5 验收表。</div></div>
-  <span class="chip done">完成</span>
+<div class="item wip">
+  <input type="checkbox" data-id="D3.4">
+  <div class="body"><div class="t"><span class="id">D3.4</span>MoE prefill 内核（保精度 native KQ GEMM）</div>
+  <div class="d">prefill 5k 目标的主力，按上游 0.2.29 移植：<code>prefill/moe_f16_kq.cu</code>、<code>moe_f16_common.cuh</code>、
+  <code>moe_tc_kq_w64.cuh</code>、<code>moe_fused.cu</code>/<code>moe_p1a.cu</code>（K-quant 专家 dequant→f16 MMA /
+  grouped GEMM），吃原始 GGUF 块。</div>
+  <div class="ev"><b>修正中</b>：4K prefill 9.40k 是 q4native（重编码）下的数字，仅作 A/B 参考。保精度路线的
+  4K prefill 需要移植上面的 KQ prefill 内核；移植前 v17（原始 GGUF 专家）4K prefill 仅 ~140 tok/s。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
+<div class="item wip">
+  <input type="checkbox" data-id="D3.13">
+  <div class="body"><div class="t"><span class="id">D3.13</span>per-layer 混合量化专家 profile</div>
+  <div class="d">UD-Q4_K_XL 的专家类型逐层不同（gate/up：L0–23 Q4_K、L24–39 Q5_K；down：L0–15 Q5_K、L16–39 Q6_K），
+  现有 <code>validate_expert_profile</code>/policy 只接受全层一致的 groupwise 类型。需要把 FFN/expert 剖面改成
+  per-layer（或 (gu_type, d_type) 组合表），同时保持 residency/scratch/带宽估算正确。</div>
+  <div class="ev">未开始。门槛：加载 v17 产物时逐层类型校验通过且 MoE op 按层选内核。</div></div>
+  <span class="chip wip">待开始</span>
+</div>
+
+<div class="item wip">
+  <input type="checkbox" data-id="D3.14">
+  <div class="body"><div class="t"><span class="id">D3.14</span>通用 dense native linear（GGML 类型，几何化）</div>
+  <div class="d">上游 <code>native_mmvq.cu</code> 的 GGML 类型 GEMV/GEMM（Q4_K/Q5_K/Q6_K/Q8_0/Q4_0/Q5_0/IQ4_NL…，
+  ncols 1..8，q8_1 激活、<code>native_mmvq_pair</code>、interleaved 多列），用于 MTP/DFlash2 的 Q8_0/Q4_0 等稠密张量；
+  我们的 linear op 不能只靠封闭 shape 表，需要按 n_in/n_out 运行时几何的 native 入口。</div>
+  <div class="ev">未开始。MTP 的 fc/attention 是 Q8_0，DFlash2 是 Q4_0/Q8_0，都要求这条路。</div></div>
+  <span class="chip wip">待开始</span>
+</div>
+
+<div class="item wip">
+  <input type="checkbox" data-id="D3.15">
+  <div class="body"><div class="t"><span class="id">D3.15</span>MTP/DFlash2 原生量化格式与内核</div>
+  <div class="d">按 0.2.29：MTP 侧车保留 Q8_0（专家、attention、down/up、stem 均 Q8_0/BF16/F32 原样），用
+  <code>iq_kernels.cu</code> 的 native_expert_grouped（Q8_0/Q8_0）与 <code>native_mmvq.cu</code> 的 Q8_0 dense；
+  DFlash2 保留 Q4_0/Q8_0 pack（<code>q4_dflash2_bw.cu</code> 等）。<b>不</b>把 Q8_0 重编码成 q8_g32/q4_g64。</div>
+  <div class="ev">未开始。MTP 组件已能加载（蓝图/映射完成），但当前把 Q8_0 转成了 q8_g32 以适配已有内核，需按本条修正。</div></div>
+  <span class="chip wip">待开始</span>
 </div>
 
 <div class="item">
