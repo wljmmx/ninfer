@@ -711,3 +711,56 @@ groupwise-int 格式（q4_g64/q5_g64）。它证明了“专家走 native 路径
 
 本轮另外确认：MTP 的 Q8_0→q8_g32 转码在数学上是逐字节等价的（32 组 fp16 scale + int8 码），
 但按红线段它不是最终形态（D3.15 改为保留 `ggml_q8_0` + 新内核）。
+
+## 16. 新验收目标与 MTP+DFlash2 同包（2026-12-10 round 5 用户指令）
+
+### 16.1 目标调整
+
+| 项 | 旧目标 | 新目标 |
+|---|---|---|
+| 无 MTP decode | ≥180 t/s | ≥180 t/s（不变） |
+| prefill | ≥5,000 | **≥9,000**（q4native 已证明 9.40k），**尽量 12,000** |
+| MTP/DFlash2 | 更高 | MTP/DFlash2 均需可用且更高；DFlash2 上游 AL≈4.66（greedy，SpecForge 评测） |
+
+### 16.2 产物形态
+
+最终 `qwen4_35b_a3b.ninfer` 必须**同时包含 text + mtp + dflash2** 三个组件，运行时
+`--spec mtp` 或 `--spec dflash2` 自行切换草稿头（引擎 config 已允许 MTP/DFlash 组件共存，
+`SpeculativeBackend` 选择其一）。转换器需从 MTP sidecar 与 DFlash2 safetensors 分别构建组件，
+并共享 text 的 embedding/output head（MTP 用 target 的 token_embedding/output_head；DFlash2 的
+candidate codebook 来自自身权重）。
+
+### 16.3 Qwen4 DFlash2 源与特征（`H:\dshworkfiles\Qwen4-35B-A3B-Dflash2`）
+
+- 单文件 BF16 safetensors，753.7 MB，**81 tensors / 395,158,784 参数**；`architectures=["DFlash2DraftModel"]`。
+- 5 层 causal GQA（16 q heads / 2 kv heads / head_dim 128），sliding window 2048，rms eps 1e-6，
+  rope theta 1e7、partial_rotary_factor 1.0、neox style。
+- `dflash_config`：`block_size=8`（anchor+7 proposals）、`target_layer_ids=[19,23,27,31,35]`、
+  `mask_token_id=248077`、`attention_mode="gqa"`、`conv_kernel_size=2`、`conv_group_size=16`、
+  `selector_rank=256`、`selector_top_k=16`、`output_multiplier=1.0`。
+- 张量名（safetensors）：`fc.weight[2048,10240]`、`hidden_norm[2048]`、`norm[2048]`、
+  `candidate_selector.{hidden_projection[256,2048],predecessor_codebook[248320,256],successor_codebook[248320,256]}`、
+  每层 `self_attn.{q,k,v,o}_proj`（q 2048×2048、k/v 256×2048、o 2048×2048）、`q_norm/k_norm[128]`、
+  `mlp.{gate,up}_proj[6144,2048] / down_proj[2048,6144]`、`attention_conv.{base_kernel[2,2,2048],
+  kernel_projection[512,2048]}`、`mlp_conv.*` 同构、`input_layernorm/post_attention_layernorm`。
+- **注意**：源是 BF16（无量化），所以“保留量化精度”不构成约束；但要与上游 0.2.29 的 DFlash2 pack
+  （Q4_0/Q8_0）与内核对齐，才能既保质量又拿到 AL/速度。
+- 我们引擎已有 dflash2 组件框架（`qwen3_8_27b_v3`/`qwen3_8_flash_next_v5_e2` 产物带 dflash2），
+  但那是 Flash-Next 代的 DFlash2；Qwen4 的差异（5 层、block 8、taps [19,23,27,31,35]、conv 参数、
+  selector 语义）需按 0.2.29 的 `core/dflash2.cpp`、`q4lite/q4_dflash2_bw.cu` 移植（D4.4–D4.6）。
+
+### 16.4 保精度专家在 24 GB 4090 上的驻留算术（重要风险）
+
+UD-Q4_K_XL 原始块专家 = 19.91 GiB（gate/up 6.12+6.12、down 7.67）；q4native 重编码后 17.18 GiB。
+v17 产物非专家 GPU 权重大约 2.6 GiB（head q5、attention、QSA、GDN、router 等；PLE 11.5 GB 在 host）。
+- 全驻留 GGUF 专家 ≈ 19.91 + 2.6 ≈ **22.5 GiB**，再加 KV（fp8 2048 ctx ≈ 0.22 GiB）+ workspace
+  ≈ 0.2–0.5 GiB → **≈23.0–23.2 GiB**，4090 可用约 23.5 GiB：**勉强可全驻留，但 headroom 仅 ~0.3 GiB**。
+- 若全驻留不可行，退化为部分驻留/流式：每 token 读取 8 experts/层 ≈ 1.9 MB/层 ×40 = **~0.6 GB/token**，
+  PCIe 25 GB/s → ~24 ms/token ≈ 42 t/s 上限 ⇒ **180 t/s 不能靠流式**，必须全驻留（或把 8 层左右
+  最热专家驻留 + 其余流式，命中率需 >95%）。
+- prefill 同样要求专家驻留（一轮 4K 基本遍历全部专家，流式 19.9 GiB/chunk ⇒ 5k 上限）。
+⇒ **结论：prefill ≥9k、decode ≥180 的前提是“GGUF 专家全驻留 VRAM”**；需要：
+  (a) 控制非专家 GPU 占用（head、KV、workspace、CUDA context）；
+  (b) 转换器保证专家块就是原字节（v17 已满足）；
+  (c) 新增 native 内核把 MoE 计算压到带宽上限（D3.3），并且 prefill 走保精度 KQ MMA（D3.4）。
+  (d) 若 23.2 GiB 仍放不下，考虑分层驻留策略（profiling 驱动）并把 PLE/host 侧压到最小。

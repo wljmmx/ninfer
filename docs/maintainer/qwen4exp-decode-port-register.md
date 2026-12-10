@@ -385,3 +385,12 @@ trunk40/pack/MTP rt、复现参考数字；**S3**=接入 ninfer；**S4**=目标�
 | 编号 | 状态 | 结论 | 提交 |
 |---|---|---|---|
 | MTP-1 | 进行中 | `--spec mtp` 已跑通（关 CUDA graph）：窗口2 acceptance 12.1%（12/99、len 1.24），窗口4 3.3%（11/332、len 1.13）；norm 存“gain−1”反而更差（665→254 tok/s prefill 也异常）⇒ 存在更大映射/运行时错误，下一轮用 teacher-forcing 逐段排查；MTP Q8_0 最终保留原字节 + 新内核（D3.15） | 本轮 |
+
+## 目标与产物形态更新（2026-12-10 round 5）
+
+| 编号 | 状态 | 结论 | 提交 |
+|---|---|---|---|
+| TGT-1 | 生效 | prefill 目标改为 **≥9,000、尽量 12,000**（q4native 已证明 9.40k）；decode 无 MTP ≥180 不变 | 本轮 |
+| TGT-2 | 生效 | 最终 `qwen4_35b_a3b.ninfer` 同时含 **text+mtp+dflash2**，`--spec mtp|dflash2` 运行时切换 | 本轮 |
+| DFL-1 | 待办 | Qwen4 DFlash2 源 = BF16 safetensors 81 tensors/395M/5 层 GQA/block8/taps[19,23,27,31,35]/selector rank256 top16/conv2；按 0.2.29 DFlash2 移植（D4.4–D4.6） | 本轮 |
+| RES-1 | 风险 | 保精度 GGUF 专家 19.91 GiB + 非专家 ≈2.6 GiB ≈22.5 GiB（+KV/workspace ≈23.2 GiB），4090 勉强全驻留；流式方案上限 ~42 t/s，**180/9k 必须全驻留** | 本轮 |
