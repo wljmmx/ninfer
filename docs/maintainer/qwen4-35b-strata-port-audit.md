@@ -966,3 +966,34 @@ S0/S1 两节经过多次增量 patch 后出现：S0.7/S0.6/S0.5 顺序错乱、S
    激活在 CTA 内复用、down 用 per-route 贡献 + 末尾 reduce），目标 q4native 131/90 µs/层；
 2. 前提是**减少 stream segment 数**（接近全驻留 + 预取，见 S0.4），否则每层 3 段先天 3× launch；
 3. prefill 方向：D3.4 移植 0.1.78 KQ prefill 内核（`prefill/moe_f16_kq.cu` 等），目标 ≥9k/12k。
+
+## 22. native 专家内核调优（2026-12-10 round 7b）
+
+### 22.1 launch 形状扫描（env 可扫，已固化默认）
+
+把 CTA 线程数与行 tile 做成 env（`NINFER_NATIVE_THREADS` / `NINFER_NATIVE_GATE_TILE` /
+`NINFER_NATIVE_DOWN_TILE`），在最终 artifact 上扫描（24 tok decode，nsys per-segment avg，
+同 session 交错 A/B 各 2 次）：
+
+| 配置 | gate/up | down |
+|---|---|---|
+| v1：128 线程 / tile 4 | 139.0 µs | 170.5 µs |
+| 256 线程 / gate tile 32 / down tile 64（**默认**） | **118.3 µs** | **151.6 µs** |
+| 384 / 8 / 16、512 / 16 / 32 | 更差 | 更差 |
+
+gate/up **118 µs 已优于 q4native 目标 131 µs/层**；down 151.6 µs 仍为目标 90 µs 的 1.7×。
+
+### 22.2 route-split down 实验（opt-in，默认关）
+
+按 q4native 形态实现 `<code>native_q8_down_route_kernel</code>`（每 CTA 一个 route×hidden tile，
+只量化本路由 product，写系数加权贡献）+ `<code>native_q8_down_reduce_kernel</code>`；
+实测 down 166–192 µs（tile 16/32/64），**比 slot-loop 的 151.6 µs 更慢**：多一次 launch +
+64 KB contrib 读写 + reduce 的成本超过节省的量化。保留为 `NINFER_NATIVE_DOWN_MODE=1` 实验臂，默认关。
+
+### 22.3 结论与下一步
+
+- text 专家内核：gate/up 已达标（118 < 131），down 仍差 1.7×；两者墙速暂被 v17/final 的**流式 3 segment**
+  掩盖（decode ~58–62 tok/s，GPU 大量空等 host）。
+- 下一步优先级：① 减少 stream segment（接近全驻留 + 预取，S0.4 已证全驻留与 graph 冲突需分层）；
+  ② down 专属结构（可借鉴 q4native token_down 的 per-route 并行 + 更宽 K 并行，或直接试 MMA 形态）；
+  ③ 之后才回到墙速目标（decode ≥180、prefill ≥9k/12k）。

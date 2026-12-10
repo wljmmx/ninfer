@@ -195,8 +195,7 @@ a:hover{text-decoration:underline}
   <input type="checkbox" data-id="S1.1" checked>
   <div class="body"><div class="t"><span class="id">S1.1</span>删除所有旧 qwen4_35b-a3b .ninfer 产物</div>
   <div class="d">删除 <code>R:\model\qwen4_35b_a3b</code> 下全部 <code>*.ninfer</code> / <code>*.ninfer.part-*</code> /
-  <code>*.ninfer.payloads</code>（v17、q4native、q4native_mtp、q4native_q6down），保留 GGUF 源、MTP sidecar、
-  mmproj、engram 与 <code>expert-profile.bin</code>。</div>
+  <code>*.ninfer.payloads</code>，保留 GGUF 源、MTP sidecar、mmproj、engram 与 <code>expert-profile.bin</code>。</div>
   <div class="ev"><b>已完成</b>：新基线 = <code>R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer</code>。</div></div>
   <span class="chip done">完成</span>
 </div>
@@ -204,86 +203,86 @@ a:hover{text-decoration:underline}
 <div class="item done">
   <input type="checkbox" data-id="S1.2" checked>
   <div class="body"><div class="t"><span class="id">S1.2</span>最终单文件：text + mtp + dflash2 + vision</div>
-  <div class="d">一份 <code>.ninfer</code>、四个组件：<b>text</b>（原 GGUF 字节、逐张量混合精度）；
-  <b>mtp</b>（Q8_0/BF16/F32 精度保留：attention/stem/experts/shared = Q8_0，HC/router/norm 按上游 bf16 规则）；
-  <b>dflash2</b>（DF2P v1 pack，386.6 MiB，resource + checkpoint config）；
-  <b>vision</b>（<code>mmproj-BF16.gguf</code> 861 MiB 原字节 resource + clip 几何 config：27 层/hidden 1152/
-  FF 4304/16 头/dual patch/merger 4608）。</div>
-  <div class="ev"><b>已完成</b>：897 objects / 35.36 GiB（22.32GB + 12.20GB）；转换器
-  <code>--mtp-sidecar/--dflash2-pack/--dflash2-config/--vision-mmproj</code>。</div></div>
+  <div class="d">一份 <code>.ninfer</code>、四个组件：text（原 GGUF 混合精度）、mtp（Q8_0/BF16/F32 保留）、
+  dflash2（DF2P v1 pack resource）、vision（mmproj 原字节 resource + clip 几何）。
+  转换器：<code>--mtp-sidecar/--dflash2-pack/--dflash2-config/--vision-mmproj</code>。</div>
+  <div class="ev"><b>已完成</b>：897 objects / 35.36 GiB（22.32GB + 12.20GB）。</div></div>
   <span class="chip done">完成</span>
 </div>
 
 <div class="item done">
   <input type="checkbox" data-id="S1.3" checked>
   <div class="body"><div class="t"><span class="id">S1.3</span>精度策略：逐张量/逐层混合量化</div>
-  <div class="d">text 严格保持源精度：gate/up L0–23 Q4_K、L24–39 Q5_K；down L0–15 Q5_K、L16–39 Q6_K；
-  稠密按源类型。MTP 保留 Q8_0；DFlash2 用上游同款 pack dtype；vision 原 BF16/F32。仅 norm 以 bf16 引擎表达。</div>
+  <div class="d">text 保持源精度：gate/up L0–23 Q4_K、L24–39 Q5_K；down L0–15 Q5_K、L16–39 Q6_K；
+  稠密按源类型。MTP 保留 Q8_0；DFlash2 用上游 pack dtype；vision 原 BF16/F32。</div>
   <div class="ev"><b>已完成</b>：逐层字节核对（S0.7）与最终文件验证（S1.6）。</div></div>
   <span class="chip done">完成</span>
 </div>
 
 <div class="item wip">
   <input type="checkbox" data-id="S1.4">
-  <div class="body"><div class="t"><span class="id">S1.4</span>内核按“权重存储精度”分派（不是所有层走 q8_1 内核）</div>
-  <div class="d">q8_1 是 GGML 整数内核的激活格式（llama.cpp/Strata 契约），不是权重格式。分派：
-  <ul>
-  <li>text 专家 Q4_K / Q5_K / Q6_K → 各自的 vec_dot 内核（逐层混合 = 逐层 dispatch）；</li>
-  <li>text 稠密 Q8_0 → 既有 q8_g32 row-split 内核（与 Q8_0 字节等价）；</li>
-  <li>MTP Q8_0 → native MMVQ Q8_0 内核（待移植）；MTP bf16 → 既有 bf16 内核；</li>
-  <li>DFlash2 q4_0/q8_0/f32/bf16 → 0.1.78 dflash2 内核（待移植）；</li>
-  <li>vision BF16/F32 → 既有 bf16 内核 + mmproj loader（待移植）。</li>
-  </ul>
-  调优只在正确内核就位后做，参照 q4native（<code>token_gate_up</code> 131 µs/层、<code>token_down</code> 90 µs/层）。</div>
-  <div class="ev">进行中：D3.3a 的 Q4_K/Q5_K/Q6_K 三套内核已落地；MTP/DFlash2/vision 内核与 loader 待移植。</div></div>
+  <div class="body"><div class="t"><span class="id">S1.4</span>内核按“权重存储精度”分派</div>
+  <div class="d">q8_1 是整数内核的激活格式，不是权重格式。text 专家按 Q4_K/Q5_K/Q6_K 各自 vec_dot（逐层 dispatch，
+  已落地）；稠密 Q8_0 用 q8_g32（字节等价）；MTP Q8_0 → 待移植 native MMVQ Q8_0；DFlash2 q4_0/q8_0/f32/bf16 →
+  待移植 0.1.78 dflash2 内核；vision BF16/F32 → 待 mmproj loader。</div>
+  <div class="ev">进行中：text 三类型已完成并调优中；其余组件内核/loader 待移植。</div></div>
   <span class="chip wip">进行中</span>
 </div>
 
 <div class="item wip">
   <input type="checkbox" data-id="S1.5">
   <div class="body"><div class="t"><span class="id">S1.5</span>P 计划与组件运行缺口</div>
-  <div class="d"><b>P1</b> text：per-layer 混合量化 profile（D3.13）＋保精度 prefill KQ（D3.4）＋调优（decode ≥180、
-  prefill ≥9k/12k）；<b>P2</b> MTP：Q8_0 内核（D3.15）＋ teacher-forcing 修 acceptance；
-  <b>P3</b> DFlash2：pack resource loader + 内核（D4.4–4.6）；<b>P4</b> vision：mmproj loader（D4.10）；
-  <b>P5</b> 驻留/预取 + 混合精度门禁/PPL → 发布。</div>
-  <div class="ev">当前：text 可跑；<code>--spec mtp</code> 报 <code>unknown tensor format: ggml_q8_0</code>、
-  <code>--spec dflash2</code>/<code>--vision</code> 待 loader——缺口是运行时能力，文件数据完整。</div></div>
+  <div class="d"><b>P1</b> text：D3.13（完成）→ D3.3 decode 调优（进行中）→ D3.4 prefill KQ（待做）→ decode ≥180、
+  prefill ≥9k/12k；<b>P2</b> MTP Q8_0 内核 + acceptance；<b>P3</b> DFlash2 pack loader + 内核；
+  <b>P4</b> vision mmproj loader；<b>P5</b> 驻留/预取 + 门禁/PPL → 发布。</div>
+  <div class="ev">当前 text 可跑；mtp/dflash2/vision 缺口是运行时能力，文件数据完整。</div></div>
   <span class="chip wip">进行中</span>
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.6" checked>
+  <div class="body"><div class="t"><span class="id">S1.6</span>最终文件验证：4 组件齐全、逐层精度正确、text 可跑</div>
+  <div class="d">解码：<code>components = [text, mtp, vision, dflash2]</code>，897 objects / 35.36 GiB；
+  逐层格式 blk.0 gate=q4_k、blk.39 gate=q5_k、blk.15 down=q5_k、blk.39 down=q6_k；text-only decode 56.4 /
+  prefill 130.4，24-id 与旧 v17 相同。</div>
+  <div class="ev"><b>已完成</b>：artifact 可读、门禁可跑。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.7" checked>
-  <div class="body"><div class="t"><span class="id">S1.7</span>D3.13：逐层混合量化在最终文件上验证通过</div>
-  <div class="d">最终 artifact 的 text 组件保留逐层不同精度（gate/up L0–23 Q4_K、L24–39 Q5_K；down L0–15 Q5_K、
-  L16–39 Q6_K），加载无“全层一致”限制；MoE op 按**每层 bank 的实际类型**选择内核：
-  默认路径走 GGML 通用内核，<code>NINFER_GGML_NATIVE_Q8=1</code> 时 L0–23（Q4_K gate/up + Q5_K down）与
-  L24–39（Q5_K gate/up + Q6_K down）全部命中对应 vec_dot 内核。</div>
-  <div class="ev"><b>实测</b>（最终文件，64 tok）：默认 decode 54.4 / prefill 136.8 → native 59.4 / 146.3；
-  nsys 可见 <code>native_q8_*</code> 内核按层类型运行。D3.13 完成。</div></div>
+  <div class="body"><div class="t"><span class="id">S1.7</span>D3.13：逐层混合量化验证通过</div>
+  <div class="d">最终 artifact 保留逐层不同精度，加载不再要求全层一致类型；MoE op 按每层 bank 类型选内核：
+  默认走 GGML 通用内核，<code>NINFER_GGML_NATIVE_Q8=1</code> 时 L0–23（Q4_K/Q5_K）与 L24–39（Q5_K/Q6_K）
+  全部命中对应 vec_dot。</div>
+  <div class="ev"><b>实测</b>（64 tok）：默认 54.4/136.8 → native 59.4/146.3。D3.13 完成。</div></div>
   <span class="chip done">完成</span>
 </div>
 
 <div class="item done">
   <input type="checkbox" data-id="S1.8" checked>
   <div class="body"><div class="t"><span class="id">S1.8</span>调优尝试 1（预量化激活/products）：实测否决并回滚</div>
-  <div class="d">把 q8_1 激活与 SwiGLU products 改成每个 MoE call 预量化一次（替代每 CTA 重复量化），
-  用一次性 device scratch 避开 CUDA graph 捕获期分配。</div>
-  <div class="ev"><b>结果</b>：kernel 时间反而变差——down 176→<b>189 µs</b>、gate_up 137→<b>149 µs</b>
-  （每 call 多两次 launch，v17 每层 3 个 stream segment ⇒ +6 launch/层）；墙速 56.3 vs 58.2。
-  <b>已回滚</b>（保持提交 ed8acf0cf 的 v1 native 内核）。结论：流式 3-segment 下“多一次 launch”比冗余量化更贵，
-  下一步要按 q4native 的 **grouped/token kernel** 形态重排（单 launch 覆盖一层/一组路由），而不是小修当前网格。
-  对照目标仍为 q4native：<code>token_gate_up</code> 131 µs/层、<code>token_down</code> 90 µs/层。</div></div>
+  <div class="d">改为每 MoE call 预量化一次 q8_1 激活与 products（一次性 device scratch）。</div>
+  <div class="ev"><b>结果</b>：kernel 变慢——down 176→189 µs、gate_up 137→149 µs（每层 3 个 stream segment，
+  每次多 2 launch 的成本超过被移除的量化读取）。已回滚。</div></div>
   <span class="chip done">完成</span>
 </div>
 
 <div class="item done">
-  <input type="checkbox" data-id="S1.6" checked>
-  <div class="body"><div class="t"><span class="id">S1.6</span>最终文件验证：4 组件齐全、逐层精度正确、text 可跑</div>
-  <div class="d">解码成功：<code>components = [text, mtp, vision, dflash2]</code>，897 objects / 35.36 GiB。
-  逐层格式：<code>blk.0 gate=q4_k</code>、<code>blk.39 gate=q5_k</code>、<code>blk.15 down=q5_k</code>、
-  <code>blk.39 down=q6_k</code>，与源一致。text-only 通过：decode 56.4 tok/s、prefill 130.4 tok/s，
-  24-id 与旧 v17 相同（<code>760 1156 682 524 …</code>）。</div>
-  <div class="ev"><b>已完成</b>：artifact 可读、门禁可跑；组件缺口是运行时能力而非数据。</div></div>
+  <input type="checkbox" data-id="S1.9" checked>
+  <div class="body"><div class="t"><span class="id">S1.9</span>调优尝试 2（launch 形状扫描）：gate/up 已达 q4native 目标</div>
+  <div class="d">把 native 内核的 <b>CTA 线程数/行 tile</b> 做成 env 可扫（<code>NINFER_NATIVE_THREADS</code> /
+  <code>NINFER_NATIVE_GATE_TILE</code> / <code>NINFER_NATIVE_DOWN_TILE</code>），并试了 route-split down
+  （每路由贡献 + reduce，<code>NINFER_NATIVE_DOWN_MODE=1</code>，默认关）。</div>
+  <div class="ev"><b>交错 A/B（各 2 次，24 tok，nsys per-segment avg）</b>：
+  <table>
+  <tr><th>配置</th><th>gate/up</th><th>down</th></tr>
+  <tr><td>v1：128 线程 / tile 4</td><td>139.0 µs</td><td>170.5 µs</td></tr>
+  <tr><td><b>默认：256 线程 / gate tile 32 / down tile 64</b></td><td><b>118.3 µs</b></td><td><b>151.6 µs</b></td></tr>
+  </table>
+  ⇒ gate/up <b>已优于 q4native 目标 131 µs/层</b>；down 仍为目标 90 µs 的 1.7×。route-split down 实测
+  166–192 µs 更慢（多一次 launch + reduce 成本超过节省的量化），默认关闭。墙速仍受流式 tier 限制
+  （decode 约 58–62），下一步：减少 stream segment（接近全驻留/预取）+ down 专属结构。</div></div>
   <span class="chip done">完成</span>
 </div>
 

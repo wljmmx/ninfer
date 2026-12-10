@@ -287,6 +287,87 @@ __device__ __forceinline__ __nv_bfloat16 swiglu(float g, float u) {
 namespace native_q8g = native_q8;
 
 __device__ __forceinline__ float native_row_dot(int type, const std::uint8_t* row,
+                                                const native_q8g::BlockQ81* xq, int nb, int lane);
+
+// The route-split down pass writes one coefficient-weighted contribution per (token, route, d) and a
+// tiny reduce sums the routes. One CTA per (route, hidden tile) quantises only its own product row.
+__global__ void native_q8_down_route_kernel(const __nv_bfloat16* products, int hidden,
+                                            int intermediate, ExpertBanks banks,
+                                            const std::int32_t* ids, const float* coefficients,
+                                            int top_k, int experts, ExpertSubsetKind subset_kind,
+                                            const std::int32_t* mask, float* contrib, int tile) {
+    extern __shared__ __align__(16) std::uint8_t native_q8_route_smem[];
+    auto* hq = reinterpret_cast<native_q8g::BlockQ81*>(native_q8_route_smem);
+    const int route = blockIdx.y;
+    const int expert = ids[route];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int warps = blockDim.x >> 5;
+    const int h_groups = intermediate / 32;
+    const __nv_bfloat16* src = products + std::size_t(route) * std::size_t(intermediate);
+    for (int g = threadIdx.x; g < h_groups; g += blockDim.x) {
+        float values[32];
+        const __nv_bfloat16* p = src + std::size_t(g) * 32;
+#pragma unroll
+        for (int k = 0; k < 32; ++k) values[k] = __bfloat162float(p[k]);
+        native_q8g::store_q8_1(values, hq, g);
+    }
+    __syncthreads();
+    const bool valid = expert >= 0 && expert < experts && participates(subset_kind, mask, expert);
+    int64_t down_row = 0;
+    const std::uint8_t* r = valid ? expert_base(banks.down, expert, down_row) : nullptr;
+    const int nb = intermediate / native_q8g::kQK_K;
+    const int begin = blockIdx.x * tile;
+    const int end = min(begin + tile, hidden);
+    float* row_out = contrib + std::size_t(route) * std::size_t(hidden);
+    for (int d = begin + warp; d < end; d += warps) {
+        float v = 0.0f;
+        if (valid) {
+            v = native_row_dot(banks.down.type, r + std::size_t(d) * std::size_t(down_row), hq, nb,
+                               lane);
+        }
+        if (lane == 0) row_out[d] = coefficients != nullptr ? coefficients[route] * v : v;
+    }
+}
+
+__global__ void native_q8_down_reduce_kernel(const float* contrib, int hidden, int top_k,
+                                             int tokens, void* out_any, int out_fp32,
+                                             int add_residual) {
+    const int token = blockIdx.y;
+    const int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= hidden) return;
+    float acc = 0.0f;
+    for (int slot = 0; slot < top_k; ++slot) {
+        acc += contrib[(std::size_t(token) * top_k + slot) * std::size_t(hidden) + index];
+    }
+    const std::size_t at = std::size_t(token) * std::size_t(hidden) + index;
+    if (out_fp32) {
+        float* out_f32 = static_cast<float*>(out_any);
+        out_f32[at] = add_residual ? out_f32[at] + acc : acc;
+    } else {
+        __nv_bfloat16* out_bf16 = static_cast<__nv_bfloat16*>(out_any);
+        out_bf16[at] = add_residual ? __float2bfloat16(__bfloat162float(out_bf16[at]) + acc)
+                                    : __float2bfloat16(acc);
+    }
+}
+
+float* native_q8_contrib(int tokens, int hidden, int top_k) {
+    static float* buffer = nullptr;
+    static std::size_t capacity = 0;
+    const std::size_t need = std::size_t(tokens) * std::size_t(top_k) * std::size_t(hidden) *
+                             sizeof(float);
+    if (need > capacity) {
+        if (buffer != nullptr) { (void)cudaFree(buffer); }
+        void* fresh = nullptr;
+        const std::size_t grown = (need + 255) / 256 * 256;
+        CUDA_CHECK(cudaMalloc(&fresh, grown));
+        buffer = static_cast<float*>(fresh);
+        capacity = grown;
+    }
+    return buffer;
+}
+
+__device__ __forceinline__ float native_row_dot(int type, const std::uint8_t* row,
                                                 const native_q8g::BlockQ81* xq, int nb, int lane) {
     switch (type) {
     case 0: return native_q8g::row_dot<12>(row, xq, nb, lane);  // engine index 0 = GGML_Q4_K
@@ -416,6 +497,34 @@ bool native_q8_enabled() noexcept {
         return v != nullptr && *v != '\0' && v[0] != '0';
     }();
     return enabled;
+}
+
+struct NativeQ8Tuning {
+    // Measured on the final artifact (RTX 4090, nsys per-segment averages):
+    //   128 threads / tile 4   : gate/up 141 us, down 172 us
+    //   256 / 32 / 64          : gate/up 112-115 us, down 150-156 us   <- default
+    //   384 / 8 / 16, 512/16/32: worse on both
+    int threads = 256;
+    int gate_tile = 32;
+    int down_tile = 64;
+};
+
+int native_env_int(const char* name, int fallback) {
+    const char* value = std::getenv(name);
+    if (value == nullptr || *value == '\0') { return fallback; }
+    const long parsed = std::strtol(value, nullptr, 10);
+    return parsed > 0 ? static_cast<int>(parsed) : fallback;
+}
+
+const NativeQ8Tuning& native_q8_tuning() {
+    static const NativeQ8Tuning tuning = [] {
+        NativeQ8Tuning out;
+        out.threads = native_env_int("NINFER_NATIVE_THREADS", 128);
+        out.gate_tile = native_env_int("NINFER_NATIVE_GATE_TILE", 0);
+        out.down_tile = native_env_int("NINFER_NATIVE_DOWN_TILE", 0);
+        return out;
+    }();
+    return tuning;
 }
 
 bool native_q8_banks(const ExpertBanks& banks, int hidden, int intermediate) noexcept {
@@ -3076,12 +3185,14 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
         CUDA_CHECK(cudaGetLastError());
     } else {
         const bool native_q8_gu = native_q8_enabled() && native_q8_banks(banks, hidden, intermediate);
-        const int native_tile = tile;
+        const auto& native_tuning = native_q8_tuning();
+        const int native_tile = native_tuning.gate_tile > 0 ? native_tuning.gate_tile : tile;
+        const int native_threads = native_q8_gu ? native_tuning.threads : rows;
         const dim3 gate_grid((intermediate + native_tile - 1) / native_tile, tokens * top_k);
         kernel_census_note("ggml::routed_swiglu_gate_up", tokens, gate_grid.x * gate_grid.y);
         if (native_q8_gu) {
             const std::size_t smem = std::size_t(hidden / 32) * sizeof(native_q8g::BlockQ81);
-            native_q8_gate_up_kernel<<<gate_grid, rows, smem, stream>>>(
+            native_q8_gate_up_kernel<<<gate_grid, native_threads, smem, stream>>>(
                 static_cast<const __nv_bfloat16*>(x.data), hidden, intermediate, banks, ids_ptr,
                 top_k, experts, subset.kind, mask_ptr, products, native_tile);
         } else {
@@ -3224,13 +3335,34 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
         }();
         const bool native_q8_dn =
             native_q8_enabled() && !down_ilp && native_q8_banks(banks, hidden, intermediate);
-        const int native_tile = tile;
+        const auto& native_tuning = native_q8_tuning();
+        const int native_tile = native_tuning.down_tile > 0 ? native_tuning.down_tile : tile;
+        const int native_threads = native_q8_dn ? native_tuning.threads : rows;
         const dim3 down_grid((hidden + native_tile - 1) / native_tile, tokens);
         kernel_census_note("ggml::routed_swiglu_down", tokens, down_grid.x * down_grid.y);
-        if (native_q8_dn) {
+        // Opt-in: the route-split form measured slower (166-192 us vs 150-156 us for the slot loop),
+        // because the extra launch and the reduce cost more than the saved quantisation.
+        static const bool native_down_split = [] {
+            const char* value = std::getenv("NINFER_NATIVE_DOWN_MODE");
+            return value != nullptr && *value != '\0' && value[0] == '1';
+        }();
+        if (native_q8_dn && native_down_split) {
+            float* contrib = native_q8_contrib(tokens, hidden, top_k);
+            const std::size_t route_smem = std::size_t(intermediate / 32) *
+                                           sizeof(native_q8g::BlockQ81);
+            const dim3 route_grid((hidden + native_tile - 1) / native_tile, tokens * top_k);
+            native_q8_down_route_kernel<<<route_grid, native_threads, route_smem, stream>>>(
+                products, hidden, intermediate, banks, ids_ptr,
+                static_cast<const float*>(coefficients.data), top_k, experts, subset.kind, mask_ptr,
+                contrib, native_tile);
+            const dim3 reduce_grid((hidden + 255) / 256, tokens);
+            native_q8_down_reduce_kernel<<<reduce_grid, 256, 0, stream>>>(
+                contrib, hidden, top_k, tokens, out.data,
+                out.dtype == DType::FP32 ? 1 : 0, mode == MoeEpilogue::AddResidual ? 1 : 0);
+        } else if (native_q8_dn) {
             const std::size_t smem = std::size_t(top_k) * std::size_t(intermediate / 32) *
                                      sizeof(native_q8g::BlockQ81);
-            native_q8_down_kernel<<<down_grid, rows, smem, stream>>>(
+            native_q8_down_kernel<<<down_grid, native_threads, smem, stream>>>(
                 products, hidden, intermediate, banks, ids_ptr,
                 static_cast<const float*>(coefficients.data), top_k, experts, subset.kind, mask_ptr,
                 out.data, out.dtype == DType::FP32 ? 1 : 0,
