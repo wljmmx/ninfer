@@ -1837,3 +1837,16 @@ Step3 新 artifact 跑门禁 → Step4 测 174 t/s / 9.40k prefill。
   由此确认 A 方案可行。剩余实现：全量转排器 + native 内核 min 平面（`ExpertPlanes.mins` 与
   q4/q5 decode 的 `- min` 项）+ 门禁，最后用重排后的**单一完整工件**替换现 artifact
   （text+mtp+dflash2+vision 一并嵌入），中间文件删除。
+
+### 48.6 能力保真约束（2026-12-10 round 34）
+
+用户要求：重排后的**单一最终工件**必须保留 **tools（工具调用）与 videos/vision（视觉、视频）能力**，
+以及 MTP、DFlash2、text。重排器按 `tools/repack_experts_v3.py` 的原则执行：
+
+- 只重写 expert 对象的字节（GGML 块 → native 平面）与对应 bindings；
+- **components / capabilities / resources（vision mmproj、dflash2 pack、mtp sidecar）、
+  uses-from 的参数映射、chat template、特殊 token 表、tokenizer 资源一律原样拷贝**；
+  即 tools 与 video/vision 能力由这些元数据与资源决定，不经过专家重排，不会被改动；
+- 收尾校验：对新工件跑 `components`/`capabilities` 与现工件逐项 diff（应只有 expert format/layout
+  字段不同），再跑 PPL / 24-id / dump 门禁与视觉、工具调用冒烟；
+- 通过后删除旧 artifact 与中间文件，只保留这一份完整工件（text+mtp+dflash2+vision，含 tools/videos）。
