@@ -712,6 +712,22 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.44" checked>
+  <div class="body"><div class="t"><span class="id">S1.44</span>P1 内核落地：fused GR down（combine_norm+down+inject 合一）与 fused GR up 编译通过</div>
+  <div class="d">新增 <code>src/ops/gated_residual/kernel/fused_gr.cuh/.cu</code>（已注册进
+  <code>sources.cmake</code>，<code>ninfer</code> 目标编译链接通过）：<br>
+  · <code>gr_down_kernel&lt;2048&gt;</code>：一个 CTA 处理一个 token——按 <code>update&lt;CombineNorm&gt;</code>
+  语义把上一半的 write 折进 R（R'=R+j·block），bf16 残差/归一化，按 stream 求 RMS 后 xn 驻留
+  shared（16 KB）；随后 8 个 warp 分摊 pair 矩阵（rank 256 + inject 4 行）的点积，保持引擎现有的
+  ×0.25 缩放语义：lo=bf16(a·σ(a))、injection=2σ(a)；输出 normalized/lo/injection；<br>
+  · <code>gr_up_kernel&lt;2048&gt;</code>：warp-per-column 计算 σ(w_up·lo)，逐 stream 与 xn 相乘后取均值，
+  bf16 输出 mixed —— 与现有 <code>up_mma_mix</code> 的 store 数学一致。<br>
+  几何按 hc=4、width=2048、rank≤256 实例化；未接线，下一项在 family 侧以
+  <code>NINFER_HC_FUSED=1</code> 替换 combine_norm+mix 的三 launch 序列。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
   <div class="d">同一 binary 跑仓库既有 qwen4exp 系参考 artifact

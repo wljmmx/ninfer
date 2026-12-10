@@ -2114,3 +2114,21 @@ Strata：每个 gr_read 原生 6 kernel → 融合 2 kernel：
 2. family 侧 `NINFER_HC_FUSED=1`：两 kernel 替换 hc_combine_norm+hc_mix（含 injection 顺序）；
 3. 验收：PPL 14.529463 / 24-id / dump；decode 实测（目标 GR 1.24→~0.5 ms/token）；
 4. 默认关闭，qwen4exp/参考工件路径不动。
+
+## 56. P1 内核落地（2026-12-11 round 43）
+
+新增 `src/ops/gated_residual/kernel/fused_gr.cuh` + `.cu`（`sources.cmake` 注册，ninfer 目标编译
+链接通过，未接线）：
+
+- **gr_down_kernel<2048>**（一个 CTA/token，256 threads）：R' = R + j·block（`update<CombineNorm>`
+  语义），bf16 残差/归一化，per-stream RMS（warp reduce + 8-warp shared 归约），xn 驻留
+  shared（hc*width bf16 = 16 KB），随后每 warp 一行完成 pair 矩阵（rank 256 + inject 4）点积：
+  `lo = bf16(0.25a·σ(0.25a))`、`injection = 2σ(0.25a)`（与引擎 `DownOutput` 一致）；
+  输出 normalized / lo / injection。
+- **gr_up_kernel<2048>**：warp-per-column 计算 gate = σ(w_up[c·N+d]·lo)，mean_c gate·xn →
+  bf16 mixed（与 `up_mma_mix` 的 store 数学一致）。
+
+几何：hc=4、width=2048、rank≤256 模板实例化；只覆盖本模型，其他宽度/rank 明确拒绝。
+下一步：family 侧 `NINFER_HC_FUSED=1` 接线（替换 hc_combine_norm + hc_mix 三 launch），
+对拍 PPL/24-id 并实测 decode。
+
