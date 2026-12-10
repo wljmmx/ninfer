@@ -760,6 +760,24 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.47">
+  <div class="body"><div class="t"><span class="id">S1.47</span>P2 基线：graph-node nsys 分解出 10.6 ms/token，MoE decode 占 4.64 ms 且尾部由 host-tier 路由主导</div>
+  <div class="d"><b>方法修正</b>：decode 走 CUDA Graph，nsys 必须加 <code>--cuda-graph-trace=node</code> 才能看到真实
+  per-kernel 汇总（之前默认 trace 把 graph 当黑盒，统计严重偏低）。修正后 64-token decode 的逐核账：<br>
+  · MoE decode：<code>ggml_decode_down&lt;2&gt;</code> 112.6 ms/1608 inst、<code>gate_up&lt;0&gt;</code> 72.0、<code>gate_up&lt;1&gt;</code> 67.4、
+  <code>down&lt;1&gt;</code> 45.1 ⇒ 合计 <b>4.64 ms/token（约 53%）</b>；<br>
+  · dense/attention：<code>q8_a16_gemv</code> 1.8 ms、<code>q5_rowsplit_gemv_simt</code> 0.92、<code>q8_a16_simt</code> 0.55；<br>
+  · gated residual：<code>hc mix up</code> 0.69 + <code>bf16 gemv down</code> 0.55 + <code>norm</code> 0.18 ≈ 1.42 ms；<br>
+  · 路由/GDN/其它 ≈ 0.5 ms。<br>
+  <b>关键发现（决定 P2 方向）</b>：ncu 逐 launch 显示 MoE decode 内核 <b>中位数只有 16–20 µs</b>
+  （gate_up DRAM 46%、down 25%，warps active 16%/31%），但<b>平均值 70 µs</b>、单次最大 5–10 ms ⇒ 总时间被
+  <b>尾部慢 launch</b> 支配：这些 launch 的 route 落在 1460 个 host-tier 专家上（4.8% 专家，~15 route/token），
+  每次要经 PCIe/上传读 0.88 MB。因此单纯调 tile/threads（up16/up8、dn4/dn16、thr128 均无收益）
+  不是 P2 的杠杆；<b>P2 正确目标 = 把 host-tier 路由的慢路径消掉或藏起来</b>。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>

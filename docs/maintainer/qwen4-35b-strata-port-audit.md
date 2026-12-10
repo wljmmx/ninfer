@@ -2169,3 +2169,41 @@ injection 存到静态缓冲，再跑融合对并打印逐张量 max|d|（每进
 P2（MoE decode 内核对标 native_mmvq/native_moe，目标 3.3 ms → ~1.5 ms），P1 的逐位复刻在
 P2/P3 收益落地后按剩余预算再评估。
 
+## 59. P2 基线：graph-node 分解与 MoE 尾部（2026-12-11 round 46）
+
+### 59.1 测量修正
+
+decode 全部在 CUDA Graph 里执行；`nsys profile` 默认把 graph 作为一个黑盒，kernel 汇总严重偏低。
+必须 `--cuda-graph-trace=node`。修正后的 64-token decode 逐核账（均值 = 总时间/64）：
+
+| 族 | kernel | 总时间 | 实例 | 中位/均值 |
+|---|---|---|---|---|
+| MoE decode | ggml_decode_down<2> | 112.55 ms | 1608 | 20.2 / 70 µs |
+| MoE decode | ggml_decode_gate_up<0> | 72.01 ms | 1608 | 16.7 / 45 µs |
+| MoE decode | ggml_decode_gate_up<1> | 67.36 ms | 1072 | 19.6 / 63 µs |
+| MoE decode | ggml_decode_down<1> | 45.09 ms | 1072 | 20.2 / 42 µs |
+| dense | q8_a16_gemv | 95.0+20.4 ms | 1950+660 | 33.2 / — |
+| dense | q5_rowsplit_gemv_simt | 58.6 ms | 2046 | 9.0 / 28.6 µs |
+| dense | q8_a16_simt | 34.6 ms | 7920 | 4.0 / — |
+| GR | hc mix up / bf16 gemv down / norm | 43.9 / 35.2 / 11.8 ms | 5427/5280/5360 | 6.6/6.0/2.1 µs |
+
+MoE decode 合计 **4.64 ms/token（53%）**；GR 1.42 ms；dense ~3.3 ms；其它 ~1 ms。
+
+### 59.2 决定 P2 方向的关键事实
+
+ncu（`--kernel-name regex:ggml_decode`）显示 gate_up 的 DRAM 46%、down 25%，warps active 16% 与 31%，
+但**单 launch 中位数 16–20 µs、均值 45–70 µs、最大 5–10 ms**。尾部来自 route 落在 host tier 的专家
+（1460/30720 = 4.8%，~15 route/token，每次 0.88 MB 的 PCIe/上传读）。tile/threads 调参
+（up16/up8、dn4/dn16、thr128、native_q8 及其 tuning）在端到端与 ncu 上均无收益。
+
+### 59.3 P2 执行顺序（下一轮起）
+
+1. **host-tier 路由慢路径**（最高杠杆）：A/B `NINFER_HOST_DIRECT` / `NINFER_ARENA_MANAGED` /
+   `NINFER_EXPERT_HOST_MODE` 的零拷贝读法；若无效，则在 `ggml_decode_gate_up/down` 里为
+   `host_flags[expert]` 命中者做 **warp 级合并预取**（一次 0.88 MB 连续读，别按行散读），并把
+   该 route 的 launch 拆到独立 grid.y，使 GPU 其余 route 不被单条慢 route 拖住；
+2. 之后才是 kernel 本体提效：down 改 route-parallel + fp32 partial + reduce（目标 DRAM-bound
+   ~6 µs/launch），gate_up 目标 2 blocks/SM；
+3. 目标账：MoE 4.64 → ≤1.2 ms/token（其中 host 慢路径 ≤0.3），配合 P3 dense ~3.3 → ~1.8 ms，
+   总 decode 5.5 ms 以内 → ≥180 t/s。
+
