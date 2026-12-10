@@ -297,6 +297,24 @@ a:hover{text-decoration:underline}
   <span class="chip done">完成</span>
 </div>
 
+<div class="item done">
+  <input type="checkbox" data-id="S1.20" checked>
+  <div class="body"><div class="t"><span class="id">S1.20</span>无 MTP decode 剖析：GPU 17.8 ms/token，权重有效带宽仅 ~52 GB/s</div>
+  <div class="d">最终 artifact（cache 19700）：nsys <code>--cuda-graph-trace=node</code> 32-token decode，
+  总内核 569.9 ms = <b>17.8 ms/token</b>（与 <code>[stage] gpu_span=19 ms</code> 一致）。逐项：
+  <b>down 7.63 ms</b>（244.1/32）、<b>gate/up 4.72 ms</b>（151.0/32）、q8 gemv 1.03、q5 simt 0.94、
+  hc mix 0.69、bf16 gemv 0.55、其余 ~1.2 ⇒ MoE 占 12.35 ms（69%）。
+  <b>H2D 关键发现</b>：16-token 与 96-token 运行的 H2D 总量**同为 22.936 GB**、耗时同为 ~0.97 s
+  ⇒ decode 期间 **零 H2D**，22.9 GB 全在 prologue 一次性装入；decode 是纯 GPU-bound，不是 PCIe-bound。</div>
+  <div class="ev"><b>效率判据</b>：每 token 触达专家权重 ≈640 MB，HBM 理论 1008 GB/s ⇒ ≈0.63 ms；
+  实测 MoE 12.35 ms ⇒ 有效带宽仅 <b>~52 GB/s（HBM 的 5%）</b>，说明内核是 latency/occupancy 受限，
+  不是带宽受限。目标 180 tok/s = 5.5 ms/token：MoE 需 12.35→~2.5 ms、其余 5.4→~2.5 ms。
+  下一步 **S1.21**：按行内 per-lane 连续 64 B 分块 + 共享 x staging 重写 decode 专用 GGML 专家内核
+  （q4_K/q5_K/q6_K 各自 decode，gate/up 与 down 各一次 launch + 有效 route 掩码），先追 MoE ≤3 ms。
+  prefill 端同属内核工程，见 S1.14/S1.16（9k 需 K-quant MMA）。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
 <div class="item wip">
   <input type="checkbox" data-id="S1.19">
   <div class="body"><div class="t"><span class="id">S1.19</span>MTP acceptance 11.1% → 教师强制对齐（D4.1）</div>

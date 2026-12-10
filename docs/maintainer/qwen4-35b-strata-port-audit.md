@@ -1208,3 +1208,40 @@ parent 只接受自有 `q8_g32_fp16` row_split。转换器改用 `_mtp_fused_att
 按上游 `terminal/tools/mtp_qwen4_rt.py` 的接线逐项核对：embedding/hidden norm 形式、
 fc_embedding/fc_hidden 的分割顺序、hc 注入、draft KV 的 q8/attention 约定、spec 窗口门限；
 用 teacher-forcing 对比定位首个偏差来源。acceptance 达到上游同窗口水平后再计入墙速目标。
+
+## 30. 无 MTP decode 剖析（2026-12-10 round 14）
+
+### 30.1 方法
+
+`nsys profile -t cuda --cuda-graph-trace=node`（不展开图节点时 nsys 只记到一次捕获，内核表不可用），
+最终 artifact，`NINFER_EXPERT_CACHE_MB=19700`，fp8 KV，1024 ctx，32-token decode。
+
+### 30.2 结果（32 token，总内核 569.9 ms ⇒ **17.8 ms/token**，与 `[stage] gpu_span≈19 ms` 吻合）
+
+| 内核族 | 每 token | 说明 |
+|---|---|---|
+| `routed_swiglu_down` | **7.63 ms** | 1400 inst（≈44/token），avg 174 µs / med 123 µs |
+| `routed_swiglu_gate_up` | **4.72 ms** | 1400 inst，avg 108 µs（多数 mask 段很小，med 16 µs） |
+| q8_a16 gemv / simt | 1.03 + 0.27 ms | 稠密层 |
+| q5_rowsplit gemm simt | 0.94 ms | PLE/稠密 |
+| hc mix / bf16 gemv / hc norm / routing | 0.69 / 0.55 / 0.19 / 0.18 ms | |
+| 其余 | ~1.0 ms | |
+
+⇒ MoE（down+gate）= **12.35 ms（69%）**；routing 仅 0.18 ms（先前 10.3 ms 是捕获期离群值，已排除）。
+
+### 30.3 关键发现：decode 不是 PCIe-bound
+
+16-token 与 96-token 两次 profile 的 **H2D 总量完全相同（22.936 GB，2067→2388 次，~0.97 s）**
+⇒ 22.9 GB 是 prologue 一次性装入，**decode 循环内零 H2D**。decode 是纯 GPU-bound（h2d 不在关键路径）。
+
+### 30.4 效率判据与目标差
+
+每 token 触达专家权重 ≈ 8 专家/层 × ~2 MB × 40 层 ≈ **640 MB**；HBM 理论 1008 GB/s ⇒ 0.63 ms；
+实测 MoE 12.35 ms ⇒ 有效 **~52 GB/s = HBM 的 5%**。⇒ 内核 latency/occupancy 受限，不是带宽受限，
+存在约 3–5× 的无损优化空间。
+
+目标 **180 tok/s = 5.5 ms/token**：MoE 12.35 → ~2.5 ms、非 MoE 5.4 → ~2.5 ms。
+方案（S1.21）：decode 专用 GGML 专家内核 —— 行内按 lane 连续 64 B 分块（每 warp 一行、32 lane
+覆盖 2 KB 连续段，天然 coalesced）、x 在 shared 暂存一次、q4_K/q5_K/q6_K 各自 decode、gate/up 与
+down 各一次 launch（有效 route 掩码，无效 route 直接跳过），先以 MoE ≤3 ms 为阶段性验收。
+prefill 端的同类工程见 S1.14/S1.16（K-quant MMA，9k 目标）。
