@@ -2223,10 +2223,10 @@ def requant_native_experts(objs: list, out_path: str) -> tuple:
         if oid.endswith((".ffn_gate_exps.weight", ".ffn_up_exps.weight")):
             target, encoder = "q4_g64_fp16", quantize_q4_row_split
         elif oid.endswith(".ffn_down_exps.weight"):
-            # The official Qwen3.6-35B-A3B artifact stores down experts at q6; the engine's
-            # q4_q6_h2048 policy is the one that matches this row. q5 would widen nothing and
-            # lose a bit against the GGUF's Q6_K down layers.
-            target, encoder = "q6_g64_fp16", quantize_q6_row_split
+            # The official Qwen3.6-35B-A3B artifact stores down experts at q5, and the measured
+            # 35B decode is ~3% faster with q5 than with q6 (the q4_q6 prefill path is also much
+            # slower); q6 stays available through the encoder table below for experiments.
+            target, encoder = "q5_g64_fp16", quantize_q5_row_split
         else:
             out.append(obj)
             continue
@@ -2286,6 +2286,245 @@ def requant_worker(args) -> int:
     return 0
 
 
+def _raw_range(obj: Obj) -> bytes:
+    with open(obj.src.path, "rb", buffering=0) as f:
+        f.seek(obj.src_offset)
+        return f.read(obj.bytes)
+
+
+def _blob_object(object_id: str, shape, fmt: str, layout: str, payload: bytes) -> Obj:
+    return Obj(id=object_id, kind="tensor", shape=list(shape), fmt=fmt, layout=layout,
+               src=None, src_offset=0, bytes=len(payload), blob=payload)
+
+
+def _bf16_matrix_object(object_id: str, values) -> Obj:
+    values = np.ascontiguousarray(values, dtype=np.float32)
+    return _blob_object(object_id, values.shape, "bf16", "contiguous_le_v1", bf16_round(values))
+
+
+def _q8_codes_scales(obj: Obj):
+    """Decode a GGML Q8_0 tensor into its int8 code bytes and raw fp16 scale words."""
+    rows, cols = int(obj.shape[0]), int(obj.shape[1])
+    if cols % 32:
+        raise ValueError(f"{obj.id}: width {cols} is not a multiple of 32")
+    groups = cols // 32
+    raw = _raw_range(obj)
+    if len(raw) != rows * groups * 34:
+        raise IOError(f"short read for {obj.id}")
+    blocks = np.frombuffer(raw, dtype=np.uint8).reshape(rows * groups, 34)
+    return blocks[:, 2:].reshape(rows, cols), blocks[:, :2].reshape(rows, groups * 2)
+
+
+def _q8_row_split_object(object_id: str, shape, codes, scales) -> Obj:
+    base = np.ascontiguousarray(codes).tobytes()
+    scale = np.ascontiguousarray(scales).tobytes()
+    payload = base + b"\x00" * ((256 - len(base) % 256) % 256) + scale
+    return _blob_object(object_id, shape, "q8_g32_fp16", "row_split_k128_v1", payload)
+
+
+def _mtp_fused_attention(sidecar, bindings: dict) -> Obj:
+    """attn_q + attn_k + attn_v -> one q8_g32 parent in the text artifact's row order
+    (query, key, output_gate, value), exactly as the Qwen4 text conversion fuses it."""
+    q, k, v = (sidecar.pop(name) for name in ("blk.40.attn_q.weight", "blk.40.attn_k.weight",
+                                              "blk.40.attn_v.weight"))
+    q_codes, q_scales = _q8_codes_scales(q)
+    k_codes, k_scales = _q8_codes_scales(k)
+    v_codes, v_scales = _q8_codes_scales(v)
+    query_rows = q_codes.shape[0] // 2
+    key_rows = k_codes.shape[0]
+    value_rows = v_codes.shape[0]
+    codes = np.concatenate([q_codes[:query_rows], k_codes, q_codes[query_rows:], v_codes], axis=0)
+    scales = np.concatenate([q_scales[:query_rows], k_scales, q_scales[query_rows:], v_scales],
+                            axis=0)
+    fused = _q8_row_split_object("mtp.layers.0.attn_qkv.weight", codes.shape, codes, scales)
+    h = int(q.shape[1])
+    at = 0
+
+    def part(name: str, rows: int) -> None:
+        nonlocal at
+        bindings[f"mtp/layers/0/attention/{name}"] = {
+            "parts": [{"object": fused.id, "range": [at, at + rows * h]}]}
+        at += rows * h
+
+    part("query", query_rows)
+    part("key", key_rows)
+    part("output_gate", query_rows)
+    part("value", value_rows)
+    return fused
+
+
+# sidecar tensor -> artifact parameter under mtp/layers/0/ (upstream mtp_qwen4_rt names)
+MTP_LAYER_SIDE = {
+    "blk.40.attn_q_norm.weight": "attention/query_norm",
+    "blk.40.attn_k_norm.weight": "attention/key_norm",
+    "blk.40.indexer.q_proj.weight": "attention/index_query",
+    "blk.40.indexer.k_proj.weight": "attention/index_key",
+    "blk.40.indexer.q_norm.weight": "attention/index_query_norm",
+    "blk.40.indexer.k_norm.weight": "attention/index_key_norm",
+    "blk.40.hc_attn_norm.weight": "attention_hc/norm",
+    "blk.40.hc_ffn_norm.weight": "moe_hc/norm",
+    "blk.40.ffn_gate_inp.weight": "moe/router",
+    "blk.40.ffn_gate_inp_shexp.weight": "moe/shared_score",
+    "blk.40.ffn_gate_shexp.weight": "moe/shared/gate",
+    "blk.40.ffn_up_shexp.weight": "moe/shared/up",
+    "blk.40.ffn_down_shexp.weight": "moe/shared/down",
+    "blk.40.ffn_gate_exps.weight": "moe/experts/gate",
+    "blk.40.ffn_up_exps.weight": "moe/experts/up",
+    "blk.40.ffn_down_exps.weight": "moe/experts/down",
+}
+
+# sidecar -> mtp/ top level (upstream: pre_fc_norm_* / hyper_connection_mixer.*)
+MTP_TOP_SIDE = {
+    "blk.40.nextn.enorm.weight": ("embedding_norm", "norm"),
+    "blk.40.nextn.hnorm.weight": ("hidden_norm", "norm"),
+    "blk.40.nextn.hc_head_norm.weight": ("final_hc/norm", "norm"),
+    "blk.40.nextn.hc_head_down.weight": ("final_hc/down", "bf16"),
+    "blk.40.nextn.hc_head_up.weight": ("final_hc/up", "bf16"),
+}
+
+
+def _mtp_sidecar_obj(sidecar: dict, name: str) -> Obj:
+    obj = sidecar.pop(name, None)
+    if obj is None:
+        raise ValueError(f"MTP sidecar is missing {name}")
+    return obj
+
+
+def build_mtp_component(sidecar_path: str, text_cfg: dict) -> tuple:
+    """Sidecar GGUF -> (objects, bindings, config) for the `mtp` component (one draft layer)."""
+    import gguf as _gguf
+
+    source = Source(sidecar_path, _gguf.GGUFReader(sidecar_path))
+    sidecar = {obj.id[len("mtp."):]: obj for obj in collect(source, "mtp")}
+    h = int(text_cfg["hidden_size"])
+    lowrank = int(text_cfg.get("hc_lowrank") or 0)
+    streams = int(text_cfg.get("hc_count") or 1)
+    width = h * streams
+    objs = []
+    bindings = {}
+
+    # attention: fused q8 parent (q|k|gate|v) + the separate output projection
+    objs.append(_mtp_fused_attention(sidecar, bindings))
+    out = _mtp_sidecar_obj(sidecar, "blk.40.attn_output.weight")
+    objs.append(_q8_row_split_object("mtp.layers.0.attn_output.weight", out.shape,
+                                     *_q8_codes_scales(out)))
+    bindings["mtp/layers/0/attention/output"] = {"object": "mtp.layers.0.attn_output.weight"}
+
+    # HC corrections: one bf16 parent per side, rows [lowrank | count] as the text artifact
+    for side, prefix in (("attn", "attention_hc"), ("ffn", "moe_hc")):
+        obj = _mtp_sidecar_obj(sidecar, f"blk.40.hc_{side}_down_inject.weight")
+        values = dequant_matrix(obj)
+        rows = int(values.shape[0])
+        if rows != lowrank + streams:
+            raise ValueError(f"hc_{side}_down_inject: {rows} rows is not lowrank+count")
+        pair_id = f"mtp.layers.0.{prefix}_pair.weight"
+        objs.append(_bf16_matrix_object(pair_id, values))
+        bindings[f"mtp/layers/0/{prefix}/down"] = {
+            "parts": [{"object": pair_id, "range": [0, lowrank * width]}]}
+        bindings[f"mtp/layers/0/{prefix}/inject"] = {
+            "parts": [{"object": pair_id, "range": [lowrank * width, rows * width]}]}
+        up = _mtp_sidecar_obj(sidecar, f"blk.40.hc_{side}_up.weight")
+        up_id = f"mtp.layers/0.{prefix}_up.weight"
+        objs.append(_bf16_matrix_object(up_id, dequant_matrix(up)))
+        bindings[f"mtp/layers/0/{prefix}/up"] = {"object": up_id}
+
+    # the remaining per-layer tensors
+    for side_name, target in sorted(MTP_LAYER_SIDE.items()):
+        obj = _mtp_sidecar_obj(sidecar, side_name)
+        object_id = f"mtp.{target.replace('/', '.')}.weight"
+        if obj.fmt == "ggml_q8_0":
+            if "exps" in side_name or "shexp" in side_name:
+                new = _q8_row_split_object(object_id, obj.shape, *_q8_codes_scales(obj))
+            else:
+                new = _bf16_matrix_object(object_id, dequant_matrix(obj))
+        elif obj.fmt == "ggml_bf16":
+            new = Obj(id=object_id, kind="tensor", shape=list(obj.shape), fmt="bf16",
+                      layout="contiguous_le_v1", src=obj.src, src_offset=obj.src_offset,
+                      bytes=obj.bytes)
+        elif obj.fmt == "fp32":
+            values = np.frombuffer(_raw_range(obj), dtype="<f4").reshape(obj.shape)
+            new = _bf16_matrix_object(object_id, values)
+        elif obj.fmt == "bf16":
+            obj.id = object_id
+            new = obj
+        else:
+            raise ValueError(f"{side_name}: unsupported MTP source format {obj.fmt}")
+        objs.append(new)
+        bindings[f"mtp/layers/0/{target}"] = {"object": object_id}
+
+    # the draft stem: eh_proj [h, 2h] splits along columns. bf16, not q8: the q8 linear route
+    # refuses the draft prefill shape (n=2048 k=2048 t=1024), while bf16 takes any t. This is also
+    # how the 3.8 qwen4exp MTP companion stores the same pair.
+    eh = _mtp_sidecar_obj(sidecar, "blk.40.nextn.eh_proj.weight")
+    values = dequant_matrix(eh)
+    if values.shape != (h, 2 * h):
+        raise ValueError(f"nextn.eh_proj: {values.shape} is not [h, 2h] for h={h}")
+    objs.append(_bf16_matrix_object("mtp.fc_embedding.weight", values[:, :h]))
+    objs.append(_bf16_matrix_object("mtp.fc_hidden.weight", values[:, h:]))
+    bindings["mtp/fc_embedding"] = {"object": "mtp.fc_embedding.weight"}
+    bindings["mtp/fc_hidden"] = {"object": "mtp.fc_hidden.weight"}
+
+    # the hc head (the mixer after the draft block) and the two stem norms
+    for side_name, (target, kind) in sorted(MTP_TOP_SIDE.items()):
+        obj = _mtp_sidecar_obj(sidecar, side_name)
+        object_id = f"mtp.{target.replace('/', '.')}.weight"
+        if kind == "bf16":
+            new = _bf16_matrix_object(object_id, dequant_matrix(obj))
+        elif obj.fmt == "bf16":
+            # read-collect already turned this F32 norm into a bf16 writer-side cast
+            obj.id = object_id
+            new = obj
+        else:
+            values = np.frombuffer(_raw_range(obj), dtype="<f4")
+            new = _blob_object(object_id, [values.size], "bf16", "contiguous_le_v1",
+                               bf16_round(values))
+        objs.append(new)
+        bindings[f"mtp/{target}"] = {"object": object_id}
+
+    for skipped in ("token_embd.weight", "output.weight"):
+        sidecar.pop(skipped, None)
+    if sidecar:
+        raise ValueError(f"unmapped MTP sidecar tensors: {sorted(sidecar)}")
+
+    # Only `architectures` is required; the block itself is described by the target's text
+    # config. Kept minimal on purpose - nothing is copied from the 3.8 artifact.
+    config = {"architectures": ["Qwen4ExpMTP"]}
+    return objs, bindings, config
+
+
+def mtp_uses_from_text(text_uses: list, layer: int = 3) -> list:
+    """The draft block's permissions are the target's own full-attention layer's, renamed.
+
+    Upstream keeps no separate permission table for Qwen4's draft block: the runtime reuses the
+    text block's math, so the roles (and their activation policies) follow the layer the MTP block
+    mirrors. Layer 3 is the first indexed-attention layer of Qwen4-35B-A3B.
+    """
+    prefix = f"text/layers/{layer}/"
+    out = []
+    for u in text_uses:
+        parameter = u["parameter"]
+        source = u["input"]
+        if not parameter.startswith(prefix) or not source.startswith(prefix):
+            continue
+        out.append({"parameter": "mtp/layers/0/" + parameter[len(prefix):],
+                    "input": "mtp/layers/0/" + source[len(prefix):],
+                    "activation_policy": u.get("activation_policy", "A16Only")})
+    out += [
+        # the draft head writes the target's output head: one cross-component permission
+        {"parameter": "text/output_head", "input": "mtp/final_hidden",
+         "activation_policy": "A16Only"},
+        {"parameter": "mtp/fc_embedding", "input": "mtp/normalized_embedding",
+         "activation_policy": "A16Only"},
+        {"parameter": "mtp/fc_hidden", "input": "mtp/normalized_hidden",
+         "activation_policy": "A16Only"},
+        {"parameter": "mtp/final_hc/down", "input": "mtp/final_hc/normalized_streams",
+         "activation_policy": "A16Only"},
+        {"parameter": "mtp/final_hc/up", "input": "mtp/final_hc/lowrank_activation",
+         "activation_policy": "A16Only"},
+    ]
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Qwen4Exp GGUF -> NInfer v3")
     ap.add_argument("--text", nargs="+")
@@ -2310,6 +2549,8 @@ def main() -> int:
     ap.add_argument("--requant-gguf", default="", help=argparse.SUPPRESS)
     ap.add_argument("--requant-target", default="", help=argparse.SUPPRESS)
     ap.add_argument("--requant-out", default="", help=argparse.SUPPRESS)
+    ap.add_argument("--mtp-sidecar", default="",
+                    help="Qwen4 MTP sidecar GGUF (blk.40 + nextn.*): pack it as the mtp component")
     ap.add_argument("--native-experts", action="store_true",
                     help="re-encode the routed experts from GGML blocks to q4_g64/q5_g64 "
                          "row_split_k128_v1 (the decode MoE fast path)")
@@ -2371,6 +2612,14 @@ def main() -> int:
     MERGED_EXTRA.update(plan_gdn_fusions(text_cfg))
     text_objs, bindings = expand_text(text_objs, text_cfg.get("layer_types", []),
                                       int((text_cfg.get("ple") or {}).get("layer_ids", [1])[0]))
+    mtp_objs = []
+    mtp_config = None
+    mtp_uses = []
+    if args.mtp_sidecar:
+        mtp_objs, mtp_bindings, mtp_config = build_mtp_component(args.mtp_sidecar, text_cfg)
+        bindings.update(mtp_bindings)
+        text_uses_for_mtp = load_uses(args.uses_from) if args.uses_from else []
+        mtp_uses = mtp_uses_from_text(text_uses_for_mtp, 3)
     text_objs, bindings = merge_stacked_pairs(text_objs, bindings)
     # The head has to be the row-split q5 profile `linear_topk` implements (see reencode_text_head).
     text_objs = reencode_text_head(text_objs)
@@ -2394,8 +2643,10 @@ def main() -> int:
               "engine's fused forms)")
     if moved:
         print("re-encoded for the engine: " + ", ".join(f"{k} x{v}" for k, v in sorted(moved.items())))
-    objs = list(text_objs)
+    objs = list(text_objs) + mtp_objs
     components = {"text": {"config": text_cfg}}
+    if args.mtp_sidecar:
+        components["mtp"] = {"config": mtp_config, "target": "text"}
     for flag, comp, arc in (("dflash2", "dflash2", "Qwen3_8DFlash2"),
                             ("mtp", "mtp", "Qwen3_5MTP")):
         for i, path in enumerate(getattr(args, flag)):
@@ -2452,7 +2703,12 @@ def main() -> int:
         "components": components,
         "objects": [describe(o) for o in objs],
         "bindings": bindings,
-        "uses": complete_uses(filter_uses(load_uses(args.uses_from), components, bindings), bindings) if args.uses_from else [],
+        "uses": complete_uses(
+            filter_uses(
+                (load_uses(args.uses_from) if args.uses_from else []) + mtp_uses,
+                components, set(bindings)),
+            bindings)
+        if (args.uses_from or args.mtp_sidecar) else [],
         "files": files,
         "metadata": {"name": str(read_metadata(source(args.text[0])).get("general.name", "Qwen3.8-Flash-Next")),
                      "source": "gguf", "payload_bytes": payload_bytes},

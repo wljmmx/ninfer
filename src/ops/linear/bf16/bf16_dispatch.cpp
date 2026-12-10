@@ -41,6 +41,8 @@ constexpr std::array kShapes{
     // so the same schedules serve it; only the K stage count changes.
     ShapeEntry{512, 2048, select_bf16_n512_k2048},
     ShapeEntry{128, 2048, select_bf16_n128_k2048},
+    // Qwen4-35B-A3B's MTP draft stem: two [2048, 2048] projections (fc_embedding / fc_hidden).
+    ShapeEntry{2048, 2048, select_bf16_n2048_k2048},
     // Qwen4-35B-A3B's PLE layer-1 embedding projection [10240, 2048]. The K = 2048 ladder is exact
     // (a whole number of 512/256/128 tiles); the decode path only needs the row tiles to divide
     // 10240, and 10240 = 640 x 16 = 320 x 32 = 160 x 64.

@@ -20,6 +20,9 @@ namespace ninfer::ops::detail {
 // them), so only the instance's K constant changes.
 [[nodiscard]] Bf16Launch select_bf16_n512_k2048(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n128_k2048(std::int32_t tokens);
+// Qwen4-35B-A3B's MTP draft stem (`mtp/fc_embedding` / `mtp/fc_hidden`, both [2048, 2048]). The
+// same K = 2048 ladder as the indexer sibling; only the shape key differs.
+[[nodiscard]] Bf16Launch select_bf16_n2048_k2048(std::int32_t tokens);
 // Qwen4-35B-A3B's PLE layer-1 embedding projection: hidden (2048) onto the 10240-row PLE space.
 // Same K = 2048 ladder as the indexer siblings; the row tiles 16/32/64 all divide 10240.
 [[nodiscard]] Bf16Launch select_bf16_n10240_k2048(std::int32_t tokens);

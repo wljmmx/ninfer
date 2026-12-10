@@ -8,6 +8,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n128_k2560.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n512_k2048.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n128_k2048.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/n2048_k2048.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n10240_k2048.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n48_k2560.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n96_k2560.cu"
