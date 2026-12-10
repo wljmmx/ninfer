@@ -355,6 +355,22 @@ a:hover{text-decoration:underline}
   <br><b>本轮实验（均已回退）</b>：down 一 warp 两行（−7%）、gate 的 rows-ILP 重排（±0）、
   tile/threads 扫描（±0）；另一处"down tile 8 提速到 87 tok/s"的读数被查出只写了半行输出，已作废。
   当前 V2 为 opt-in、与基线持平（~66–68 tok/s），默认路径不变。</div></div>
+
+<div class="item done">
+  <input type="checkbox" data-id="S1.27" checked>
+  <div class="body"><div class="t"><span class="id">S1.27</span>decode 段 down 内核 ncu：SM 4.58% ⇒ 内存延迟/占用率受限（非带宽、非算力）</div>
+  <div class="d">用 ncu 在 <b>decode 段</b>抓一次 <code>ggml_decode_down_kernel&lt;1&gt;</code>（跳过 prefill 的 130 个
+  launch）：<b>duration 125.7 µs</b>、DRAM read <b>4.42 MB</b>、L2 sector hit 26.1%、
+  <b>SM throughput 仅 4.58%</b>。按 4.42 MB / 125.7 µs ≈ 35 GB/s，正好对上 decode 的有效带宽；
+  但 SM 只用了 4.6%，说明内核的 CTA/warp 数不足以覆盖 HBM 延迟（每个 CTA 仅 16 行 × 有效 slot，
+  128 个 CTA、8 warp/CTA，1 CTA/SM 量级）。</div>
+  <div class="ev"><b>结论</b>：down 的 125 µs/层不是算力也不是 HBM 上限（理论 5.9 MB 只需 ~6 µs），
+  而是 <b>每 SM 并发 warp 太少、行内 load 依赖串行</b>。下一版按此三刀：① CTA 缩到 128 线程/8 行 →
+  256 CTA（2 CTA/SM，16 warp/SM）；② <code>__launch_bounds__</code> 限制寄存器让 2 block 常驻；
+  ③ 同一 (行,组) 的 top_k 权重一次预取（8 个独立 load）再算。收口验收用同一 ncu 口径
+  （SM% 与 duration），目标 down ≤90 µs/层、SM ≥25%。</div></div>
+  <span class="chip done">完成</span>
+</div>
   <span class="chip wip">进行中</span>
 </div>
 

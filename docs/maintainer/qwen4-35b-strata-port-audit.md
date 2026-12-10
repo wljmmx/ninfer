@@ -1374,3 +1374,33 @@ SM 与 L2 都在工作。
   与内核族（groupwise token kernels）+ segment 数**，不在机器或 launch 形状。
 - 下一步：按 `token_swiglu.cu` 的 `token_gate_up`/`token_down` 结构，为 K-quant 写"每层一次 launch"
   的 token 内核（Rows-ILP、uint4 载入、q6_K 补 padding 到 224 B），并同时削减 segment（驻留/预取）。
+
+## 35. decode 段 down 内核 ncu：占用率受限（2026-12-10 round 19）
+
+### 35.1 测量
+
+`ncu --kernel-name regex:ggml_decode_down --launch-skip 130 --launch-count 1`（跳过 prefill 的
+130 个 launch，取 decode 段一次 down），V2 全开、cache 19700：
+
+| 指标 | 值 |
+|---|---|
+| duration | **125.7 µs** |
+| DRAM read | **4.42 MB** |
+| L2 sector hit | 26.1% |
+| SM throughput | **4.58%** |
+
+### 35.2 判读
+
+4.42 MB / 125.7 µs ≈ 35 GB/s，与 decode 的有效带宽一致；但 SM 只跑了 4.58%——不是算力上限，
+也不是 HBM 上限（一层 8 专家 down 权重 ~5.9 MB，1 TB/s 下约 6 µs）。受限原因是
+**每 SM 并发 warp 太少 + 行内 load 依赖串行**：该 kernel 128 个 CTA × 8 warp，CTA 内每 warp
+处理 16 行中的 2 行、每个 slot 一次 32 B 载入后立刻消费，没有跨 slot/行的预取。
+
+### 35.3 下一版三刀（按此验收）
+
+1. CTA 缩到 128 线程 / 8 行（tile=8，4 warp），grid 256 CTA → 2 CTA/SM、16 warp/SM；
+2. `__launch_bounds__` 限制寄存器，保证 2 个 block 常驻；
+3. 同一 (行,组) 的 top_k 权重一次性预取到寄存器（8 个独立 load）后再算，覆盖延迟。
+口径：同一 ncu 命令；目标 down ≤90 µs/层、SM ≥25%。
+
+> 附注：同日一次"87 tok/s"的 decode 读数是 down tile 写半行（8/16）的 bug，已回退，不作为证据。
