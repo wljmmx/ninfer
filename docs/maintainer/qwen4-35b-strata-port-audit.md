@@ -1823,3 +1823,17 @@ CTA 内 8 路归约后写 out（bf16/fp32、可加残差）。grid = hidden/8 = 
 
 Step1 转排器（numpy + `tools/artifact` API + GGML 块解码）→ Step2 native 内核 min 平面 →
 Step3 新 artifact 跑门禁 → Step4 测 174 t/s / 9.40k prefill。
+
+### 48.5 A 方案可行性探针（2026-12-10 round 33）
+
+用 `.temp/p48/native_repack_probe.py` 在真实 GGUF 张量 `blk.0.ffn_gate_exps.weight`（q4_K，144 B 块）
+上验证「GGML 块 → native group-32 平面（codes + fp16 scale + fp16 min）」：
+
+- **codes 全部位级保留**（只搬 4-bit 码，不做任何取整）；
+- 唯一误差是 `d*sc`、`dmin*m` 存成 fp16 的表示误差：
+  - max |Δ| = **6.75e-05**，mean |Δ| = 1.48e-05（张量值域 ±0.10）；
+  - max 相对误差 8.8e-2（仅在近零值处），mean 相对 1.6e-3。
+- 结论：该量级远小于重新量化，PPL 门禁（当前 14.529463 六位小数）有很高概率保持一致；
+  由此确认 A 方案可行。剩余实现：全量转排器 + native 内核 min 平面（`ExpertPlanes.mins` 与
+  q4/q5 decode 的 `- min` 项）+ 门禁，最后用重排后的**单一完整工件**替换现 artifact
+  （text+mtp+dflash2+vision 一并嵌入），中间文件删除。
