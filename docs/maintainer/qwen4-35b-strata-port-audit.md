@@ -1176,3 +1176,35 @@ scalar grouped 在该几何并行度不足、调度开销更大；默认保持 i
 `--spec mtp` 越过装载后报 `attn_input_proj workspace: unsupported parent qtype`：引擎 fused attention
 parent 只接受自有 `q8_g32_fp16` row_split。转换器改用 `_mtp_fused_attention` 生成 q8_g32 fused parent
 （Q8_0 → 平面转置，码值与 scale 逐字节不变），重建 final artifact v2 后验证装载/解码/ids。
+
+## 29. final artifact v2：MTP 装载打通（2026-12-10 round 13）
+
+### 29.1 v2 重建与替换
+
+- 转换器改动：MTP fused attention parent 由 `_q8_0_concat_rows`（ggml_q8_0）改为
+  `_mtp_fused_attention`（q8_g32 row_split，码值/scale 逐字节不变）。
+- 重建：`R:\model\qwen4_35b_a3b\qwen4_35b_a3b_v2.ninfer`，897 objects / 35.36 GiB；
+  旧基线移到 `prev_v1\`，v2 已替换为 `qwen4_35b_a3b.ninfer`（+ `.part-0001`）。
+- text-only 24 ids 与旧基线**逐位相同**：`760 1156 682 524 4439 264 3296 1892 781 1066 1018 328 14556
+  3158 353 1220 5707 33744 310 264 4145 40719 13 353`。
+
+### 29.2 `--spec mtp` 首次可跑
+
+命令：`--spec mtp --draft-tokens 2 --no-cuda-graph`（27-token prompt，greedy，fp8 KV，1024 ctx）：
+
+| 指标 | 值 |
+|---|---|
+| prefill | 182.6 tok/s |
+| decode | 37.5 tok/s（无 spec 基线 58.3） |
+| mtp drafted / accepted | 9 / 1 |
+| acceptance rate / length | 11.1% / 1.20 tok/round |
+| accepted by pos | 1,0 |
+
+⇒ MTP 组件（Q8_0 专家 bank + q8_g32 fused attention + 2048/512/256/8 几何）在最终 artifact 上
+装载与运行链路已打通；当前慢于无 spec 纯属 **acceptance 过低**（D4.1），不是格式/内核缺口。
+
+### 29.3 下一步（D4.1）
+
+按上游 `terminal/tools/mtp_qwen4_rt.py` 的接线逐项核对：embedding/hidden norm 形式、
+fc_embedding/fc_hidden 的分割顺序、hc 注入、draft KV 的 q8/attention 约定、spec 窗口门限；
+用 teacher-forcing 对比定位首个偏差来源。acceptance 达到上游同窗口水平后再计入墙速目标。

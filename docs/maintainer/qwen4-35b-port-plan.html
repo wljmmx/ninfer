@@ -283,15 +283,29 @@ a:hover{text-decoration:underline}
   <span class="chip done">完成</span>
 </div>
 
-<div class="item wip">
-  <input type="checkbox" data-id="S1.18">
-  <div class="body"><div class="t"><span class="id">S1.18</span>MTP fused-attention parent → q8_g32（重建 final artifact 验证）</div>
+<div class="item done">
+  <input type="checkbox" data-id="S1.18" checked>
+  <div class="body"><div class="t"><span class="id">S1.18</span>MTP fused-attention parent → q8_g32（final artifact v2 已替换基线）</div>
   <div class="d">引擎 fused attention 的 parent 只接受自有 Q8（<code>q8_g32_fp16</code> row_split）；
   MTP 侧车原先被 <code>_q8_0_concat_rows</code> 拼成 <code>ggml_q8_0</code>，wrapper 报
   <code>attn_input_proj workspace: unsupported parent qtype</code>。转换器改用 <code>_mtp_fused_attention</code>
   生成 q8_g32 row-split fused parent（码值与 scale 逐字节保持，仅改平面顺序，与 text 融合注意力一致）。</div>
-  <div class="ev">进行中：重建 final artifact v2（<code>qwen4_35b_a3b_v2.ninfer</code>），随后用
-  <code>--spec mtp --draft-tokens 2 --no-cuda-graph</code> 验证装载/解码与 ids 门禁，再替换基线。</div></div>
+  <div class="ev"><b>已完成</b>：v2 重建（897 objects / 35.36 GiB）并替换基线（旧文件移到
+  <code>prev_v1\</code>）。text-only 24-id 与旧基线逐位相同（<code>760 1156 … 13 353</code>）；
+  <code>--spec mtp --draft-tokens 2 --no-cuda-graph</code> <b>可跑</b>：prefill 182.6 / decode 37.5 tok/s，
+  drafted 9 / accepted 1（acceptance 11.1%，length 1.20）。MTP 慢于无 spec 是 acceptance 问题，见 S1.19。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item wip">
+  <input type="checkbox" data-id="S1.19">
+  <div class="body"><div class="t"><span class="id">S1.19</span>MTP acceptance 11.1% → 教师强制对齐（D4.1）</div>
+  <div class="d">MTP 草稿块已验证可装载/可跑，但 acceptance 只有 <b>11.1%</b>（drafted 9 / accepted 1，
+  length 1.20），decode 37.5 慢于无 spec 的 58.3。需按上游 <code>terminal/tools/mtp_qwen4_rt.py</code>
+  的接线做逐位核对：embedding/hidden 的 norm 形式、fc_embedding/fc_hidden 的列分割顺序、hc 注入、
+  draft KV 的 q8/attention 约定，以及 spec 调度里的窗口/温度门限。</div>
+  <div class="ev">下一步：teacher-forcing 对比（同一 token 前缀下 draft block 输出 vs target），定位首个
+  偏差来源；接受率目标 ≥ 上游同窗口水平后再计入墙速。</div></div>
   <span class="chip wip">进行中</span>
 </div>
 
