@@ -572,3 +572,57 @@ decode 172→180 的 ~5% 需从 **PLE host 路径**（每 token 16 头 × 128 �
 3. **stage 账**：q5native 24-token 臂 `gpu_span=5.7 ms`、`wait=5.5 ms`、`token=5.9 ms` ⇒ 已是 GPU-bound
    （墙 ≈ gpu_span）。要到 180 tok/s 需 gpu_span ≤5.55 ms（−2.6%）；现有 MoE 旋钮无收益，需 D3.5/D3.6/D3.7
    （dense/HC/QSA/GDN）或 D4 MTP（+15–27%）后再复看。
+
+## 14. D4.1 设计：Qwen4 MTP nextn 组件（2026-12-10 round 2 调研完成）
+
+**事实**：本机 `R:\model\qwen3_8_flash_next_v5\qwen3_8_flash_next_v5_e2.ninfer`（同族 Qwen4Exp 高精度产物）
+带完整 **mtp 组件**，可作为 35B MTP 转换的**镜像模板**：
+- mtp config（7 键，与几何无关）：`{"architectures":["Qwen4ExpMTP"], "hybrid":true,
+  "layer_types":["indexed_attention"], "mtp_use_hidden_state_from_layer":null, "num_hidden_layers":1,
+  "rope_theta":10000000, "model_type":"qwen4_exp_mtp"}`；
+- 34 条 `mtp/...` bindings + 25 条 uses（activation_policy 全 A16Only）；
+- 引擎装载要求（`text_arch/load/mtp.cpp`）：fc_embedding{ h,h}+fc_hidden{ h,h}（分体 stem）、
+  embedding_norm{ h}、hidden_norm{ 4h}、final_hc/{norm,down,up}、`mtp/layers/0/` 块（IndexedAttention mixer：
+  attention/{query,output_gate,key,value,output,query_norm,key_norm,index_*}、attention_hc/*、moe_hc/*、
+  moe/{router,shared_score,shared/{gate,up,down},experts/{gate,up,down}}）；token_embedding/output_head
+  复用 text 的（sidecar 的 token_embd/output 不需要）。
+
+**侧车（`mtp-Qwen4-35B-A3B-Q8_0.gguf`，2.0 GB，32 tensors）**：
+Q8_0×19（attn_q/k/v/output、ffn_exps×3、shexp×3、eh_proj、hc_*_down_inject/up、token_embd、output）、
+F32×11（全部 norms、router、shared_score）、BF16×2（indexer q/k proj）。
+关键形状（collect 反转为 [rows, cols]）：`nextn.eh_proj [2048,4096]`、`nextn.hnorm [8192]`、
+`nextn.hc_head_down [256,8192]`、`nextn.hc_head_up [8192,256]`、`blk.40.hc_attn_down_inject [260,8192]`、
+`attn_q [8192,2048]`、`attn_k/v [512,2048]`、`ffn_exps` 每专家 Q8_0、`ffn_gate_inp [256,2048]`。
+
+**转换映射（35B 几何 h=2048, E=256, I=512, kv=2×256, q=16×256, idx=4/1×128, lowrank=256, hc width=8192）**：
+| 侧车 | 目标 binding | 目标格式 |
+|---|---|---|
+| nextn.eh_proj Q8_0 | 按列 split → `mtp/fc_embedding` + `mtp/fc_hidden`（各 [2048,2048]） | bf16 |
+| nextn.enorm / hnorm F32 | embedding_norm [2048] / hidden_norm [8192] | bf16（plain，draft norms 非折叠） |
+| nextn.hc_head_norm F32 | `mtp/final_hc/norm` [8192] | bf16（待 A/B：plain vs minus_one） |
+| nextn.hc_head_down/up Q8_0 | `mtp/final_hc/down` [256,8192] / `up` [8192,256] | **q5_g64 row_split**（HC op 只吃 q5） |
+| blk.40.hc_attn_*/hc_ffn_* | attention_hc/moe_hc 的 norm/up（bf16/q5）+ down_inject **pair**（q5 (260,8192)，
+  parts range: down=[0,256*8192)、inject=[256*8192,260*8192)） | bf16 + q5 row_split |
+| blk.40.attn_q Q8_0 [8192,2048] | 行 split 50/50 → attention/query [4096,2048] + attention/output_gate [4096,2048] | q4_g64 row_split |
+| blk.40.attn_k Q8_0 / attn_v Q8_0 | key / value [512,2048] | q4 / q5 row_split |
+| blk.40.attn_output Q8_0 | attention/output [4096,2048] | q5 row_split |
+| blk.40.indexer.q_proj/k_proj BF16 | index_query [512,2048] / index_key [128,2048] | q4 row_split |
+| blk.40.*_norm F32 | query_norm/key_norm/index_*_norm | bf16（**折叠**：attn_q_norm/attn_k_norm/indexer.*_norm 在
+  text 转换里是 minus_one；MTP 块沿用同一 llama.cpp 折叠规则） |
+| blk.40.ffn_gate_inp F32 | moe/router [256,2048] | bf16（plain） |
+| blk.40.ffn_gate_inp_shexp F32 | moe/shared_score [1,2048] | bf16 |
+| blk.40.ffn_{gate,up,down}_exps Q8_0 | moe/experts/{gate,up,down} | **q8_g32 row_split**（保持 Q8 码字与尺度逐字节；
+  引擎 H2048 校验允许 gate_up=Q8+down=Q8；q8_q8_h2048_i512 policy 已存在） |
+| blk.40.ffn_{gate,up,down}_shexp Q8_0 | moe/shared/{gate,up,down} | **q8_g32 row_split**（validate_shared_profile
+  对 h!=2560 强制 gate_up/down 都是 Q8_G32 row-split） |
+
+**转换器改动（下一轮实现）**：新增 `--mtp-sidecar <gguf>` + `--mtp-from <v5_e2 artifact>`：
+1. 侧车按 text 层映射规则改名 `blk.40.<suffix>` → `mtp/layers/0/<suffix>`（复用 COMMON_LAYER/FULL_LAYER/合并表）；
+2. 复用 text 转换的 hc pair 合并、attn_q 行 split、q8_0→q8_g32 转码；
+3. 新增 nextn 映射 + eh_proj 列 split（两个 bf16 对象）；
+4. q8_0→q5（HC/attn 内的 q5 项）、q8_0→q4（query/key/index）用现成 numpy row-split 编码器重新量化；
+5. mtp config 从 `--mtp-from` 的 mtp 组件复制（7 键），uses 从同一组件过滤后复制（25 条）；
+6. 组件表加 `mtp: {"config": ..., "target": "text"}`。
+
+**验收**：q4native 产物 + MTP 组件，`--spec mtp --draft-tokens N` 下 acceptance 应为合理值（≥20% 量级，
+若 norms plain/minus_one 选错则 acceptance 趋 0），并测量 decode（目标 MTP 后明显高于 174，向 250–330 假设靠近）。

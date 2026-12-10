@@ -360,3 +360,10 @@ trunk40/pack/MTP rt、复现参考数字；**S3**=接入 ninfer；**S4**=目标�
 | D3.6b | 决策 | **主产物 = q5 down**（q4 gate/up + q5 down，与官方 3.6-35B 产物编码一致）：decode 174.0/96tok、4K prefill 9.40k；**q6 down 否决**：decode 168.9 更慢、4K prefill 崩到 141 tok/s（q4_q6 预填路径 + 21.1 GiB 逼近 VRAM 上限），仅留质量对照 | 本轮 |
 | REF-1 | 完成 | 同 harness 同几何 Qwen3.6-35B（19.6 GiB，q4/q5）**223.1/235.7 tok/s** vs 本 35B q5native 162.8/174.0 ⇒ 35% 差距来自 Qwen4 架构每 token 额外工作（30 GDN + 10 QSA + HC 4 流 + PLE），非编码；stage 账 gpu_span 5.7ms ≈ token 5.9ms（GPU-bound） | 本轮 |
 | D4.1 | 进行中 | MTP nextn 组件装载开始：核对引擎 MTP 参数 schema 与 sidecar 张量名映射，决定转换器映射 vs loader 新布局分支 | 本轮 |
+
+## Qwen4-35B D4.1 蓝图（2026-12-10 round 2c）
+
+| 编号 | 状态 | 结论 / 证据 | 提交 |
+|---|---|---|---|
+| D4.1a | 完成（调研） | MTP 组件 schema 完整反推：模板 = `qwen3_8_flash_next_v5_e2.ninfer` 的 mtp 组件（34 bindings、25 uses、7 键 config，config 几何无关可复制）；侧车 32 tensors 逐项映射与目标格式已列入审计 §14（q8_g32 专家/共享专家、q5_g64 HC、q4 query/key/index、bf16 stem/norms；nextn.eh_proj 列 split、hc_head→final_hc、hc pair range 切分）| 本轮 |
+| D4.1b | 待实现 | 转换器加 `--mtp-sidecar` + `--mtp-from`：改名/复用 hc pair/attn_q split/q8 转码 + nextn 映射 + config/uses 复制；验收 `--spec mtp` acceptance ≥20% 与 decode 提升 | — |

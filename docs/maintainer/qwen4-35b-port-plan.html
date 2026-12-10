@@ -431,9 +431,11 @@ a:hover{text-decoration:underline}
   <div class="d">published sidecar（<code>mtp-Qwen4-35B-A3B-Q8_0.gguf</code>，blk.40 + nextn.*）或 artifact 内 MTP 块；把
   fc_embedding = eh_proj[:, :N] / fc_hidden = eh_proj[:, N:]，hc_attn/hc_ffn → hyper_connection，nextn.hc_head_* →
   hyper_connection_mixer，shexp → shared_expert，256 Q8_0 专家切 native blob（0.86 GB）。</div>
-  <div class="ev"><b>开始</b>（本 round）：先在引擎/转换器里核对 MTP 组件的参数 schema 与 sidecar 张量名的映射，
-  再决定「转换器加 --mtp 映射」还是「引擎 mtp loader 增加 nextn 布局分支」；D2.5 的 <code>--spec mtp</code>
-  校验层已就绪（v17/q4native 均报 <code>missing component mtp</code>）。</div></div>
+  <div class="ev"><b>蓝图完成，待实现</b>（审计 §14）：引擎 MTP bindings 已从同族
+  <code>qwen3_8_flash_next_v5_e2.ninfer</code> 的 mtp 组件完整反推（34 bindings / 25 uses / 7 键 config，
+  config 与几何无关可直接复制）；侧车 32 tensors 的逐项映射、目标格式（q8 专家/共享专家、q5 HC、q4 query/key、
+  bf16 stem/norms）与 nextn 特殊项（eh_proj 列 split → fc_embedding/fc_hidden、hc_head→final_hc）已列表。
+  下一轮实现转换器 <code>--mtp-sidecar</code> + <code>--mtp-from</code>，验收 acceptance ≥20% 与 MTP decode。</div></div>
   <span class="chip wip">进行中</span>
 </div>
 
