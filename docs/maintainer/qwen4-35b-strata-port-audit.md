@@ -1548,3 +1548,33 @@ cache 19800/20000/20200 全部失败于
   1. MoE k 切分 / slot 切分：grid 从 128/256 提到 ≥512 并写 partial（目标 MoE ≤1.5 ms/token）；
   2. 小内核合并（模型相关的 hc/路由融合）；
   3. V2 数值门禁（logits/PPL）通过后转默认，届时 decode 可直接用 122 t/s 档。
+
+## 40. v2 × native 组合与 MoE 指令构成（2026-12-10 round 24）
+
+### 40.1 组合 A/B（19700 + 新布局，64-token decode）
+
+| 组合 | decode |
+|---|---|
+| v2 双开 | **122.1** |
+| down_v2 + native up | 120.2 |
+| native only（dp4a） | 118.0 |
+| up_v2 only | 115.0 |
+| up_v2 + native down | 115.2 |
+| down_v2 only | 110.5 |
+| base（仅布局默认） | 112.5 |
+
+### 40.2 判读
+
+native 的 dp4a 每值 ~1–2 条指令、v2 的 bf16-dot 每值 ~4–5 条，但二者只差几个百分点 ⇒
+MoE 的 3.13 ms **不是单纯 ALU 上限**。检查 group dot 的指令构成后发现更具体的浪费：
+- **q5_K**：每个 lane 读 32 字节 ql **又读 32 字节 qh**（32 个高 bit 分散在 32 个字节里），
+  逐字节取位 = 每值 ~1–2 条额外指令；
+- **q4_K**：scales/min 的逐值读取与 dg/mg 计算同样按值摊开。
+
+下一步：qh 用 1 次 `uint2/uint4` 载入 + multiply-mask 把 32 个 bit 一次压出，scales 同理；
+目标把 gate+down 的每值指令减半，再评估 k 切分/slot 切分。
+
+### 40.3 当前推荐
+
+cache 19700 + 布局默认（4 KiB slot、seat 借用）+ `NINFER_GGML_UP_V2=1`/`NINFER_GGML_DOWN_V2=1`
+= **122 t/s**；ids 为 ULP 漂移，数值门禁通过后转默认（布局两刀已默认且 ids 逐位一致）。

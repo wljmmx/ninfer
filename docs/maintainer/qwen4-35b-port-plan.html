@@ -446,6 +446,24 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.32" checked>
+  <div class="body"><div class="t"><span class="id">S1.32</span>v2 × native(dp4a) 组合 A/B：v2_both 122 最优；q5 的 qh 逐字节读是下一个 ALU 目标</div>
+  <div class="d">在 19700 + 新布局下（64-token decode）：<br>
+  <code>v2_both 122.1</code>、<code>down_v2 + native_up 120.2</code>、<code>native_only 118.0</code>、
+  <code>up_v2_only 115.0</code>、<code>up_v2 + native_down 115.2</code>、<code>down_v2_only 110.5</code>、
+  base(布局默认) 112.5 ⇒ <b>v2_both 仍最优</b>，dp4a(native) 与 bf16-dot(v2) 的差距只有几个百分点。</div>
+  <div class="ev"><b>判读</b>：dp4a 把每个值的指令数从 ~4–5 降到 ~1–2，却没换来大幅提速 ⇒ MoE 的
+  3.13 ms 不是单纯 ALU 上限。逐项看<b>指令构成</b>，q5_K 的 group dot 每 lane 读 32 字节 ql
+  <b>外加 32 字节 qh</b>（高 1 bit 分散在 32 个字节里），q4_K 也有 scales/min 的逐值读取——这些
+  逐字节 load 才是每个值 ~3 条额外指令的来源。下一步：把 qh/scales 改成 1 次 uint4/uint2 载入 +
+  位压缩（32 个 bit 用 multiply-mask 一次压出），目标把 gate+down 的每值指令减半；之后再评估
+  k 切分/slot 切分提高 grid。<br>
+  当前推荐配置：cache 19700 + 布局默认 + <code>UP_V2/DOWN_V2=1</code>（122 t/s，ids 为 ULP 漂移，
+  门禁通过后转默认）。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
   <div class="d">同一 binary 跑仓库既有 qwen4exp 系参考 artifact
