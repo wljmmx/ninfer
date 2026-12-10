@@ -778,6 +778,26 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.48">
+  <div class="body"><div class="t"><span class="id">S1.48</span>P2 稳态尾部统计 + 全驻留被 graph-capture 的同步挡住</div>
+  <div class="d"><b>稳态（启动 2.5 s 后）逐核分布</b>：MoE decode 每类 ~1060 次（约 26 个 token）：<br>
+  · <code>ggml_down</code>：sum 64.9 ms，p50 20.2 µs / mean 61.2 / p90 75.6 / p99 150，&gt;100 µs 的 48 次贡献 30.7 ms（**47%**）；<br>
+  · <code>ggml_gate_up</code>：sum 54.1 ms，p50 19.4 / mean 51.0 / p90 91.3 / p99 255，&gt;100 µs 的 53 次贡献 18.8 ms（**35%**）；<br>
+  · <code>q8gemv</code>：p50 33 µs 但 27 个 &gt;100 µs 尾部（17.5 ms 在 q5simt）；<br>
+  · GR 三件套（hcup / bf16gemv / hcnorm）与 q5 主体**无尾部**（p99 8.2/7.1/2.4 µs）。<br>
+  ⇒ P2 的 MoE 时间约一半来自**慢 launch 尾部**（75–150 µs），与 host-tier route 每次 0.88 MB
+  PCIe/上传读的时延量级一致。<br>
+  <b>全驻留实验</b>：<code>NINFER_EXPERT_CACHE_MB=20000</code> → 29885/30720 驻留、host tier 仅 835；
+  <code>21000</code> → 30720/30720 全驻留、pool 20802 MiB。但 graph decode 在
+  <code>ffn.cpp:463 fetch_ids_only()</code> 的 <code>cudaStreamSynchronize</code> 处失败：
+  <code>cudaErrorStreamCaptureUnsupported</code>；<code>--no-cuda-graph</code> 下 20000 可跑但
+  速度 103.6 vs 107.6（cache 19700），说明单靠多驻留、不改慢路径没有收益。<br>
+  下一项：把 capture 里的 split read-back 改成 capture-safe（pipelined fetch / 事件等待），
+  再在全驻留下复测；同时用 <code>NINFER_HOST_ROUTE_PROBE</code> 量化 host route 与慢 launch 的对应关系。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>

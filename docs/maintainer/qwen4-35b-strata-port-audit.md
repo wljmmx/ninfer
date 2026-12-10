@@ -2207,3 +2207,24 @@ ncu（`--kernel-name regex:ggml_decode`）显示 gate_up 的 DRAM 46%、down 25%
 3. 目标账：MoE 4.64 → ≤1.2 ms/token（其中 host 慢路径 ≤0.3），配合 P3 dense ~3.3 → ~1.8 ms，
    总 decode 5.5 ms 以内 → ≥180 t/s。
 
+## 60. P2 稳态尾部统计（2026-12-11 round 47）
+
+对 graph-node nsys 的 58715 条 kernel 记录做分布统计（跳过启动 2.5 s）：
+
+| 组 | n | sum ms | p50 µs | mean µs | p90 µs | p99 µs | >100µs 次数/贡献 |
+|---|---|---|---|---|---|---|---|
+| ggml_down | 1060 | 64.9 | 20.2 | 61.2 | 75.6 | 150 | 48 / 30.7 ms |
+| ggml_gate_up | 1060 | 54.1 | 19.4 | 51.0 | 91.3 | 255 | 53 / 18.8 ms |
+| q8gemv | 1060 | 57.4 | 33.0 | 54.2 | 34.1 | 36.8 | 4 / 24.8 ms |
+| q5simt | 822 | 24.7 | 9.0 | 30.0 | 9.5 | 360 | 27 / 17.5 ms |
+| hc up / bf16 gemv / norm | 2147 each | 18.2 / 13.1 / 4.5 | 6.6 / 6.0 / 2.1 | 8.5 / 6.1 / 2.1 | ≤7.6 | ≤8.2 | ~0 |
+
+结论：MoE decode 的时间约一半集中在少数慢 launch（75–150 µs），GR 与 q5 主体没有尾部。
+慢 launch 的量级与 host-tier route 每次 0.88 MB 的证据一致。
+
+全驻留实验：`NINFER_EXPERT_CACHE_MB=20000` → 29885/30720 驻留（host 835）；`21000` → 30720/30720
+（pool 20802 MiB）。但 graph decode 在 `ffn.cpp:463 fetch_ids_only()` 的 `cudaStreamSynchronize`
+触发 `cudaErrorStreamCaptureUnsupported`；`--no-cuda-graph` 下 20000 可运行但 103.6 tok/s
+（19700 对照 107.6），说明"多驻留"本身不改慢路径。下一步：capture-safe 的 split read-back，
+以及用 `NINFER_HOST_ROUTE_PROBE` 把慢 launch 与 host route 一一对上，再决定 kernel 侧改造。
+
