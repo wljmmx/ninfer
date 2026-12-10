@@ -957,8 +957,8 @@ __device__ __forceinline__ void ggml_scale_min(int j, const std::uint8_t* q, int
 }
 
 template <int T>
-__device__ __forceinline__ float ggml_group_dot32(const std::uint8_t* row, int group,
-                                                  const __nv_bfloat16* x) noexcept {
+__device__ __forceinline__ float ggml_group_dot32_vals(const std::uint8_t* row, int group,
+                                                       const float* x) noexcept {
     const int block = group >> 3;
     const int gb    = group & 7;
     if constexpr (T == 0 || T == 1) {
@@ -976,7 +976,7 @@ __device__ __forceinline__ float ggml_group_dot32(const std::uint8_t* row, int g
         for (int l = 0; l < 32; ++l) {
             int code = (q[l] >> (4 * (gb & 1))) & 0x0f;
             if (T == 1) { code |= ((qh[l] >> gb) & 1) << 4; }
-            const float xv = __bfloat162float(x[l]);
+            const float xv = x[l];
             acc            = fmaf(float(code), xv, acc);
             sum += xv;
         }
@@ -996,7 +996,7 @@ __device__ __forceinline__ float ggml_group_dot32(const std::uint8_t* row, int g
         for (int l = 0; l < 32; ++l) {
             int code = ((ql[l + byte_off] >> shift) & 0x0f) | (((qh[l] >> (2 * qg)) & 3) << 4);
             code -= 32;
-            const float xv = __bfloat162float(x[l]);
+            const float xv = x[l];
             if (l < 16) {
                 lo = fmaf(float(code), xv, lo);
             } else {
@@ -1010,6 +1010,15 @@ __device__ __forceinline__ float ggml_group_dot32(const std::uint8_t* row, int g
 }
 
 template <int T>
+__device__ __forceinline__ float ggml_group_dot32(const std::uint8_t* row, int group,
+                                                  const __nv_bfloat16* x) noexcept {
+    float xv[32];
+#pragma unroll
+    for (int j = 0; j < 32; ++j) { xv[j] = __bfloat162float(x[j]); }
+    return ggml_group_dot32_vals<T>(row, group, xv);
+}
+
+template <int T>
 __device__ __forceinline__ float ggml_row_dot_v2(const std::uint8_t* row,
                                                  const __nv_bfloat16* x, int k,
                                                  int lane) noexcept {
@@ -1019,6 +1028,89 @@ __device__ __forceinline__ float ggml_row_dot_v2(const std::uint8_t* row,
         acc += ggml_group_dot32<T>(row, g, x + std::size_t(g) * 32);
     }
     return native_q8g::warp_sum(acc);
+}
+
+// q4native-style token_down: CTA = 8 hidden rows of one token, one warp per route. Each half warp
+// decodes four rows for its group (16 groups cover k=512), so one warp carries Rows=8 independent
+// accumulators; coefficients are applied per route before the CTA reduce.
+template <int T>
+__global__ __launch_bounds__(256, 4) void ggml_decode_down_token_kernel(
+    const __nv_bfloat16* products, int hidden, int intermediate, ExpertBanks banks,
+    const std::int32_t* ids, const float* coefficients, int top_k, int experts,
+    ExpertSubsetKind subset_kind, const std::int32_t* mask, void* out_any, int out_fp32,
+    int add_residual) {
+    __shared__ std::int32_t slot_list[16];
+    __shared__ int nvalid_shared;
+    __shared__ float part[8][8];
+    const int token = blockIdx.y;
+    const int tid   = threadIdx.x;
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    if (tid == 0) {
+        int n = 0;
+        for (int slot = 0; slot < top_k && n < 16; ++slot) {
+            const int expert = ids[token * top_k + slot];
+            if (expert >= 0 && expert < experts && participates(subset_kind, mask, expert)) {
+                slot_list[n++] = slot;
+            }
+        }
+        nvalid_shared = n;
+    }
+    __syncthreads();
+    const int nvalid = nvalid_shared;
+    const int d0     = blockIdx.x * 8;
+    const int rows   = min(8, hidden - d0);
+    const int group  = lane & 15;        // k=512 -> 16 groups, one per half-warp lane
+    const int half   = lane >> 4;        // 0: rows 0..3, 1: rows 4..7
+    if (warp < 8 && warp < nvalid) {
+        const int slot   = slot_list[warp];
+        const int expert = ids[token * top_k + slot];
+        const float coef = coefficients != nullptr ? coefficients[token * top_k + slot] : 1.0f;
+        int64_t down_row  = 0;
+        const std::uint8_t* r = expert_base(banks.down, expert, down_row);
+        const __nv_bfloat16* hrow =
+            products + (std::size_t(token) * top_k + slot) * std::size_t(intermediate);
+        float xv[32];
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            xv[j] = __bfloat162float(hrow[std::size_t(group) * 32 + j]);
+        }
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const int row = d0 + half * 4 + t;
+            if (row - d0 >= rows) { break; }
+            acc[t] = ggml_group_dot32_vals<T>(r + std::size_t(row) * std::size_t(down_row), group,
+                                              xv);
+        }
+#pragma unroll
+        for (int t = 0; t < 4; ++t) { acc[t] *= coef; }
+        const unsigned half_mask = half == 0 ? 0x0000ffffu : 0xffff0000u;
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            float v = acc[t];
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                v += __shfl_down_sync(half_mask, v, off);
+            }
+            if ((lane & 15) == 0) { part[warp][half * 4 + t] = v; }
+        }
+    }
+    __syncthreads();
+    const int i = tid;
+    if (i < 8 && d0 + i < hidden) {
+        float value = 0.0f;
+        for (int r = 0; r < 8 && r < nvalid; ++r) { value += part[r][i]; }
+        const std::size_t at = std::size_t(token) * std::size_t(hidden) + std::size_t(d0 + i);
+        if (out_fp32) {
+            float* out_f32 = static_cast<float*>(out_any);
+            out_f32[at]    = add_residual ? out_f32[at] + value : value;
+        } else {
+            __nv_bfloat16* out_bf16 = static_cast<__nv_bfloat16*>(out_any);
+            out_bf16[at] = add_residual ? __float2bfloat16(__bfloat162float(out_bf16[at]) + value)
+                                        : __float2bfloat16(value);
+        }
+    }
 }
 
 template <int T>
@@ -3897,7 +3989,39 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
         }();
         const bool v2_down = decode_down_v2 && banks.down.type >= 0 && banks.down.type <= 2 &&
                              intermediate % 32 == 0;
-        if (v2_down) {
+        static const bool down_token = [] {
+            const char* value = std::getenv("NINFER_GGML_DOWN_TOKEN");
+            return value != nullptr && *value != '\0' && std::strtol(value, nullptr, 10) != 0;
+        }();
+        if (down_token && banks.down.type >= 0 && banks.down.type <= 2 && tokens <= 2 &&
+            intermediate % 32 == 0 && top_k <= 8) {
+            static const bool dbg = false;
+            (void)dbg;
+            const dim3 grid((hidden + 7) / 8, tokens);
+            const float* tcoef = static_cast<const float*>(coefficients.data);
+            kernel_census_note("ggml::decode_down_token", tokens, grid.x * grid.y);
+            switch (banks.down.type) {
+            case 0:
+                ggml_decode_down_token_kernel<0><<<grid, 256, 0, stream>>>(
+                    products, hidden, intermediate, banks, ids_ptr, tcoef, top_k, experts,
+                    subset.kind, mask_ptr, out.data, out.dtype == DType::FP32 ? 1 : 0,
+                    mode == MoeEpilogue::AddResidual ? 1 : 0);
+                break;
+            case 1:
+                ggml_decode_down_token_kernel<1><<<grid, 256, 0, stream>>>(
+                    products, hidden, intermediate, banks, ids_ptr, tcoef, top_k, experts,
+                    subset.kind, mask_ptr, out.data, out.dtype == DType::FP32 ? 1 : 0,
+                    mode == MoeEpilogue::AddResidual ? 1 : 0);
+                break;
+            default:
+                ggml_decode_down_token_kernel<2><<<grid, 256, 0, stream>>>(
+                    products, hidden, intermediate, banks, ids_ptr, tcoef, top_k, experts,
+                    subset.kind, mask_ptr, out.data, out.dtype == DType::FP32 ? 1 : 0,
+                    mode == MoeEpilogue::AddResidual ? 1 : 0);
+                break;
+            }
+            CUDA_CHECK(cudaGetLastError());
+        } else if (v2_down) {
             static const int v2_debug = std::getenv("NINFER_V2_SELFCHECK") != nullptr ? 1 : 0;
             static const int dn_tile = native_env_int("NINFER_GGML_DOWN_TILE", 8);
             static const int dn_threads = native_env_int("NINFER_GGML_DOWN_THREADS", 256);
