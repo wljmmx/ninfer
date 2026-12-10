@@ -593,6 +593,32 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.39" checked>
+  <div class="body"><div class="t"><span class="id">S1.39</span>groupwise-int 路线核实：引擎已有本形状的 q4_q5 / q4_q6 / q8_q8 / fp8 / nvfp4 原生内核；卡在原生格式 artifact（需 torch 转换器）</div>
+  <div class="d">按「重编码后复用引擎 groupwise-int 内核」核对源码，结论是<b>路径真实存在</b>：<br>
+  · 原生 MoE 内核族在 <code>src/ops/moe/kernels/cuda/groupwise_int/</code>（token_swiglu / grouped_gate_up /
+  grouped_down / simt / quantize_a8），并且 <code>src/ops/moe/routed_swiglu/cuda/</code> 已按
+  <b>h2048_i512_e256_k8</b>（本模型几何）分格式实现：<code>q4_q5</code>、<code>q4_q6</code>、<code>q8_q8</code>、
+  <code>fp8</code>、<code>nvfp4</code>，另有 <code>h2560_i640_e512_k10</code> 形状；<br>
+  · 原生格式 = <code>QType::Q4_G64_FP16 / Q5_G64_FP16 / Q6_G64_FP16</code>（groupwise codes/high/scales
+  三平面，<code>ExpertPlanes</code>），与 q4/q5/q6 分层精度一一对应；<br>
+  · 我们的 artifact 目前是 <code>GGML_Q4_K/Q5_K/Q6_K</code>（block-stream），所以只能走 block-stream 内核，
+  这就是 174/225.9 与 119 的差距来源。</div>
+  <div class="ev"><b>阻塞项与步骤</b>：<br>
+  1. 原生格式转换器 <code>tools/convert</code>（<code>gguf_qwen4exp.py</code> + <code>official_recipes.grouped_absmax</code>）
+     依赖 <b>torch</b>，当前环境（含 <code>.temp/venv-eval</code>）没有 torch ⇒ 需先装环境；<br>
+  2. 用同一批 GGUF 分片按「每层保持 q4/q5/q6」recipe 产出原生格式专家权重；MTP/DFlash2/vision 资源沿用
+     现 artifact 的嵌入方式（转换器 flag 或后处理拷贝）；<br>
+  3. 门禁：24-id / PPL（现 14.529463）/ dump 对比现 GGUF artifact —— 重编码会有小的二次量化误差，
+     需量化测量后由用户决定是否接受；<br>
+  4. 通过后直接跑原生 groupwise-int decode/prefill，目标是 174 t/s / 9.40k prefill（对照
+     Qwen3.6-35B-A3B 225.9 t/s 同机同形状）。<br>
+  <b>决策点</b>：现有 artifact 精度是用户红线的「不重编码」；本路线必须重编码才能复用该内核族，
+  两者不可兼得，需用户明确授权后再动。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
   <div class="d">同一 binary 跑仓库既有 qwen4exp 系参考 artifact

@@ -1761,3 +1761,34 @@ CTA 内 8 路归约后写 out（bf16/fp32、可加残差）。grid = hidden/8 = 
 解锁 groupwise-int：q4_K 做**无损重编码**（4-bit codes 与 (d,min) 分离重排进 groupwise 布局，
 不重新量化）；q5_K/q6_K 新增同族 5/6-bit groupwise 编解码（或保留 block-stream + 统一 dispatch）。
 这是布局/后端级改动，不是 kernel 微调。
+
+## 47. groupwise-int 路线核实（2026-12-10 round 31）
+
+### 47.1 证据：引擎已有本形状的原生内核族
+
+- `src/ops/moe/kernels/cuda/groupwise_int/`：`token_swiglu.cu`、`grouped_gate_up*.cuh`、
+  `grouped_down.cuh`、`simt.cuh`、`quantize_a8.cuh`、`expert.cuh`（`ExpertPlanes{codes,high,scales}` +
+  `Packed/Strided/Split` 三种专家矩阵形态）。
+- `src/ops/moe/routed_swiglu/cuda/` 已按几何分格式实现：
+  **h2048_i512_e256_k8**（本模型）的 `q4_q5`、`q4_q6`、`q8_q8`、`fp8`、`nvfp4`；
+  **h2560_i640_e512_k10** 同样一套。
+- 原生权重格式：`QType::Q4_G64_FP16`(0) / `Q5_G64_FP16`(1) / `Q6_G64_FP16`(2)，
+  对应我们分层的 q4/q5/q6 精度。
+- 当前 artifact 用 `GGML_Q4_K/Q5_K/Q6_K`（`QuantLayout::GgmlBlock`），只能命中 block-stream 内核
+  ——即 174/225.9 与 119 t/s 的差距来源（审计 §46）。
+
+### 47.2 阻塞项
+
+1. 原生格式转换器 `tools/convert`（`gguf_qwen4exp.py` + `official_recipes.grouped_absmax`）
+   `import torch`；当前默认 python 与 `.temp/venv-eval` 均无 torch ⇒ 需先准备环境。
+2. 重编码会产生**二次量化误差**（从 GGML q4_K/q5_K/q6_K 解出再按原生 groupwise 复量化），
+   与用户当前「不重编码、保持各层精度」的红线冲突；是否接受需用户决策。
+   若要零误差，只能扩写原生内核去直接读 GGML block（工作量大于重编码，且收益未证）。
+
+### 47.3 决策后的执行步骤
+
+1. 准备 torch 环境；
+2. 以同批 GGUF 分片按「每层保持 q4/q5/q6」recipe 生成原生格式专家权重，MTP/DFlash2/vision 沿用当前
+   嵌入方式；
+3. 门禁：24-id / PPL（现 14.529463）/ dump 对比现 artifact，量化记录误差；
+4. 通过后跑原生 groupwise-int decode/prefill（目标 174 t/s、4K 9.40k；对照 Qwen3.6-35B-A3B 225.9）。
