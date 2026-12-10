@@ -1083,6 +1083,28 @@ __global__ void ggml_decode_gate_up_kernel(const __nv_bfloat16* x, int hidden, i
     }
 }
 
+// Two rows at once for a short-K dot: the low half of the warp owns row A's groups, the high half
+// row B's, so a 16-group row keeps every lane busy instead of idling half the warp.
+template <int T>
+__device__ __forceinline__ void ggml_row_dot_v2_pair(const std::uint8_t* row_a,
+                                                     const std::uint8_t* row_b,
+                                                     const __nv_bfloat16* x, int k, int lane,
+                                                     float& va, float& vb) noexcept {
+    const int groups  = k / 32;
+    const bool second = lane >= 16;
+    const int g0      = lane & 15;
+    float acc         = 0.0f;
+    for (int g = g0; g < groups; g += 16) {
+        acc += ggml_group_dot32<T>(second ? row_b : row_a, g, x + std::size_t(g) * 32);
+    }
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    va = __shfl_sync(0xffffffffu, acc, 0);
+    vb = __shfl_sync(0xffffffffu, acc, 16);
+}
+
 template <int T>
 __global__ void ggml_decode_down_kernel(const __nv_bfloat16* products, int hidden,
                                         int intermediate, ExpertBanks banks,
@@ -1103,7 +1125,10 @@ __global__ void ggml_decode_down_kernel(const __nv_bfloat16* products, int hidde
     __syncthreads();
     const int d0   = blockIdx.x * 16;
     const int rows = min(16, hidden - d0);
-    float acc[2]   = {0.0f, 0.0f};
+    const int row_a = d0 + 2 * warp;
+    const int row_b = row_a + 1;
+    float acc_a    = 0.0f;
+    float acc_b    = 0.0f;
     for (int slot = 0; slot < top_k; ++slot) {
         const int expert = ids[token * top_k + slot];
         if (expert < 0 || expert >= experts || !participates(subset_kind, mask, expert)) { continue; }
@@ -1111,6 +1136,8 @@ __global__ void ggml_decode_down_kernel(const __nv_bfloat16* products, int hidde
         const std::uint8_t* r = expert_base(banks.down, expert, down_row);
         const float coef = coefficients != nullptr ? coefficients[token * top_k + slot] : 1.0f;
         const __nv_bfloat16* hrow = hs + std::size_t(slot) * std::size_t(intermediate);
+        const int d_row_a = row_a - d0;
+        const int d_row_b = row_b - d0;
         if (debug != 0 && token == 0 && blockIdx.x == 0 && slot == 0 && warp == 0) {
             const std::uint8_t* r0 = r;
             const int groups       = intermediate / 32;
@@ -1127,29 +1154,38 @@ __global__ void ggml_decode_down_kernel(const __nv_bfloat16* products, int hidde
                 }
             }
         }
-#pragma unroll
-        for (int t = 0; t < 2; ++t) {
-            const int d = d0 + warp + 8 * t;
-            if (d >= d0 + rows) { continue; }
-            const float v = ggml_row_dot_v2<T>(r + std::size_t(d) * std::size_t(down_row), hrow,
-                                               intermediate, lane);
-            acc[t] = fmaf(coef, v, acc[t]);
+        float va = 0.0f, vb = 0.0f;
+        if (d_row_a < rows && d_row_b < rows) {
+            ggml_row_dot_v2_pair<T>(r + std::size_t(row_a) * std::size_t(down_row),
+                                    r + std::size_t(row_b) * std::size_t(down_row), hrow,
+                                    intermediate, lane, va, vb);
+        } else if (d_row_a < rows) {
+            va = ggml_row_dot_v2<T>(r + std::size_t(row_a) * std::size_t(down_row), hrow,
+                                    intermediate, lane);
         }
+        acc_a = fmaf(coef, va, acc_a);
+        acc_b = fmaf(coef, vb, acc_b);
     }
-    if (lane != 0) { return; }
-#pragma unroll
-    for (int t = 0; t < 2; ++t) {
-        const int d = d0 + warp + 8 * t;
-        if (d >= d0 + rows) { continue; }
-        const std::size_t at = std::size_t(token) * std::size_t(hidden) + std::size_t(d);
+    if (lane == 0 && row_a < d0 + rows) {
+        const std::size_t at = std::size_t(token) * std::size_t(hidden) + std::size_t(row_a);
         if (out_fp32) {
             float* out_f32 = static_cast<float*>(out_any);
-            out_f32[at]    = add_residual ? out_f32[at] + acc[t] : acc[t];
+            out_f32[at]    = add_residual ? out_f32[at] + acc_a : acc_a;
         } else {
             __nv_bfloat16* out_bf16 = static_cast<__nv_bfloat16*>(out_any);
-            out_bf16[at] = add_residual
-                               ? __float2bfloat16(__bfloat162float(out_bf16[at]) + acc[t])
-                               : __float2bfloat16(acc[t]);
+            out_bf16[at] = add_residual ? __float2bfloat16(__bfloat162float(out_bf16[at]) + acc_a)
+                                        : __float2bfloat16(acc_a);
+        }
+    }
+    if (lane == 16 && row_b < d0 + rows) {
+        const std::size_t at = std::size_t(token) * std::size_t(hidden) + std::size_t(row_b);
+        if (out_fp32) {
+            float* out_f32 = static_cast<float*>(out_any);
+            out_f32[at]    = add_residual ? out_f32[at] + acc_b : acc_b;
+        } else {
+            __nv_bfloat16* out_bf16 = static_cast<__nv_bfloat16*>(out_any);
+            out_bf16[at] = add_residual ? __float2bfloat16(__bfloat162float(out_bf16[at]) + acc_b)
+                                        : __float2bfloat16(acc_b);
         }
     }
 }

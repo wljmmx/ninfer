@@ -317,6 +317,36 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.24" checked>
+  <div class="body"><div class="t"><span class="id">S1.24</span>与 q4native 内核差距（目前差多少）与 down 逐行并行化实验</div>
+  <div class="d"><b>统一用 nsys marginal 法（K4/K32 两次运行相减 / 28）</b>，避免 graph 捕获期污染：
+  当前 decode 总 GPU <b>14.38 ms/token</b>（v2 全开）。逐族（每 token / 每层）：<br>
+  · <b>gate/up 3.75 ms（94 µs/层）</b>；q4native 参考 131 µs/层 ⇒ <b>已快 0.72×</b>；<br>
+  · <b>down 5.98 ms（149 µs/层）</b>；q4native 参考 90 µs/层 ⇒ <b>慢 1.66×</b>；<br>
+  · <b>MoE 合计 9.73 ms</b>；非 MoE <b>4.65 ms</b>（q8 gemv 1.00、q5 simt 0.71、hc mix 0.57、
+  bf16 gemv 0.51、q8 simt 0.25、其余 ~1.6）。<br>
+  q4native 的 wall 170.9 t/s = 5.85 ms/token：即使把 host/segment 开销清零，也需要 MoE ≈2× 提速
+  （9.73→~4.5–5 ms）而不能再靠单点微调。</div>
+  <div class="ev"><b>本轮实验</b>：down 改为「一 warp 两行、上下半 warp 各占一行」（k=512 只有 16 组，
+  原形态一半 lane 空转）——down 5.98 vs 6.42（<b>−7%</b>），总 14.38 vs 14.91（−3.5%），远小于预期。
+  原因是行内每次 dot 仍是「取一组→算一组」的串行依赖，latency 未被隐藏；下一版把同一 (行,组) 的
+  <b>全部 top_k 权重一次性预取到寄存器再算</b>（8 个独立 load 并发），target down ≤90 µs/层；
+  非 MoE 端把 q8 gemv/q5 simt/hc mix 的小 launch 合并（每 token 80–81 个小内核）。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item wip">
+  <input type="checkbox" data-id="S1.25">
+  <div class="body"><div class="t"><span class="id">S1.25</span>down 预取版 + 非 MoE 小内核合并（追赶 180 t/s）</div>
+  <div class="d">目标：MoE 9.73→≤4.5 ms/token（down 149→≤90 µs/层）、非 MoE 4.65→≤2.5 ms，
+  使 GPU 总时长 ≤7 ms，再叠加 host 开销压到 5.5 ms/token（180 t/s）。</div>
+  <div class="ev">进行中：down 内核按 (行,组) 预取 8 个 slot 的权重字到寄存器后并发计算；随后处理
+  q8 gemv（30 个/token）、q5 simt（31 个）、hc mix（81 个）、bf16 gemv（80 个）的批量/融合。
+  prefill 的 K-quant MMA（S1.14/S1.16）在此之后接续。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.22" checked>
   <div class="body"><div class="t"><span class="id">S1.22</span>decode-v2 专家内核：数值自检通过、速度 +7–18%（opt-in）</div>
   <div class="d">实现 <code>ggml_decode_gate_up</code>/<code>ggml_decode_down</code>：warp 一行、32 lane
@@ -337,9 +367,10 @@ a:hover{text-decoration:underline}
   <code>[stage] round</code>（host_submit 0.5 ms、wait 19 ms）与 host 线程的 <code>[pivot] materialise</code>
   /<code>[stage-sum]</code>：每 token 的 19 ms 是 <b>host/device 逐段同步等待链</b>（每层 3 段 × 40 层 ≈
   120 个 submit/wait 回合），不是内核吞吐或带宽。</div>
-  <div class="ev">⇒ 180 tok/s（5.5 ms/token）主攻方向改为 <b>消除逐段等待</b>：每层一次 submit、批量提交、
-  预测/环形预取（v13 的 route-driven upload 思路）；v2 内核（+15%）保留作并行收益。下一步用 nsys CUDA API
-  轨迹定位 120 次等待的具体调用点（S1.24）。</div></div>
+  <div class="ev"><b>更正</b>：该次采样从进程启动后 12 s 才开始，decode 已结束，采到的是收尾阶段。
+  重测（启动后 5 s、600-token decode）为：<b>SM 98%、功耗 149 W、PCIe RX ~10 MB/s</b> ⇒ decode 确为
+  <b>GPU-bound</b>（S1.20/§30 的判读成立）；按 1 s 的 nvidia-smi 采样分辨率无法量化空闲比例，
+  逐 token GPU 仍取 nsys marginal（14.4–14.9 ms）。主攻方向回到 <b>内核本身</b>，见 S1.24 的差距表。</div></div>
   <span class="chip done">完成</span>
 </div>
 

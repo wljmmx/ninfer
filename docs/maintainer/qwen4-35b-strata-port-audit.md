@@ -1278,3 +1278,34 @@ submit/wait 回合），不是内核吞吐、也不是带宽。§30.4 依据内�
 180 tok/s = 5.5 ms/token 的主攻方向改为消除逐段等待：每层一次 submit、批量提交、预测/环形预取
 （v13 的 route-driven upload 思路），并用 nsys CUDA API 轨迹定位 120 次等待的具体调用点（S1.24）；
 内核侧的 v2（+15%）保留为并行收益。
+
+## 32. 与 q4native 的内核差距与 down 并行化实验（2026-12-10 round 16）
+
+### 32.1 更正：decode 期间 GPU 是满载的
+
+上一轮 §31.2 的 nvidia-smi 采样从进程启动后 12 s 才开始，当时 decode 已结束，采到收尾阶段的
+SM 2–3%。重测（启动后 5 s，600-token decode）得 **SM 98%、功耗 140–149 W、显存利用率 13–19%、
+PCIe RX ~10 MB/s** ⇒ decode 为 **GPU-bound**，§30 的判读成立；§31.2 的"GPU 空闲 98%"作废。
+nvidia-smi 的 1 s 采样无法给逐 token 的空闲比例，逐 token GPU 时间继续用 nsys marginal 法。
+
+### 32.2 nsys marginal 法（K4/K32 相减 / 28，v2 全开）
+
+总 GPU **14.38 ms/token**：
+
+| 族 | 每 token | 每层 | q4native 参考 | 差距 |
+|---|---|---|---|---|
+| gate/up | 3.75 ms | **94 µs** | 131 µs | **快 0.72×** |
+| down | 5.98 ms | **149 µs** | 90 µs | **慢 1.66×** |
+| MoE 合计 | 9.73 ms | 243 µs | 221 µs | 1.10× |
+| 非 MoE | 4.65 ms | — | — | q8 gemv 1.00、q5 simt 0.71、hc mix 0.57、bf16 gemv 0.51、q8 simt 0.25、其余 ~1.6 |
+
+q4native wall 170.9 t/s = 5.85 ms/token：即使 host/segment 开销归零，也需要 MoE 从 9.73 降到
+~4.5–5 ms（约 2×），非 MoE 从 4.65 降到 ~2.5 ms，才能摸到 180 t/s。
+
+### 32.3 本轮 down 实验：一 warp 两行
+
+k=512 的 down 行只有 16 个 32 值组，原「一 warp 一行」形态让一半 lane 空转；改为上下半 warp 各占
+一行、各自规约后由 lane0/lane16 写回。实测 down 6.42→5.98 ms/token（−7%），总 14.91→14.38
+（−3.5%），远低于预期。原因：行内仍是「取一组→算一组」的串行依赖，16 组/行 × 8 slot 的
+global load latency 未被覆盖。下一版对同一 (行,组) 把 top_k 全部权重字先取到寄存器再算
+（8 个独立 load 并发），目标 down ≤90 µs/层；非 MoE 端处理每 token 80–81 次小 launch 的合并。
