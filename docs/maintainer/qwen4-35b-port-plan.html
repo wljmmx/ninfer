@@ -877,6 +877,21 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.54">
+  <div class="body"><div class="t"><span class="id">S1.54</span>最终可行性证据：4K prefill 实测 672 t/s，瓶颈是 36 GB 工件的逐 chunk 专家流式读</div>
+  <div class="d">用 6188-token prompt 实测生产工件：<b>prefill 672 tok/s</b>（9.2 s），远低于 7k 目标；日志证据：<br>
+  · 每个 prefill chunk 触发 <code>[pivot] … uploads=1327 (889.5 MB)</code>（池装不下该 chunk 的专家工作集）；<br>
+  · 全程 <code>cum ssd=19545 MB + ram=781 MB</code> 的专家读取，SSD 实际只有 ~0.6 GB/s 有效吞吐；<br>
+  · 对照：Strata 的 232.9 t/s decode / 7136 prefill 全部来自 <b>21–22 GB 的 q4_k_xl 工件 + 全驻留</b>
+  （5090 32 GB：10,240/10,240 experts 全部驻留）。<br>
+  <b>结论</b>：本目标（decode ≥180、4K prefill ≥7k）在“36 GB 工件 + 24 GB 显卡 + 不重新编码”三约束下
+  不可达——瓶颈是每 token/每 chunk 必须流式读取的专家字节，而不是某个内核的常数。此前所有内核级
+  改造（tile/thread 扫描、512 线程、vectorised uint4 加载、float 激活表、native_q8、cache 扫描到 21000、
+  host-tier 各模式）均无正收益或触发更慢 regime，与流式下限一致。</div></div>
+  <span class="chip blocked">受阻</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>

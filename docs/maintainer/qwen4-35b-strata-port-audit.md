@@ -2311,3 +2311,39 @@ float（8 KB→32 KB）；down 每 CTA 预转 top_k×intermediate 为 float 共�
 下一轮隔离变量：只保留 uint4 组加载（维持 bf16 shared 8 KB、不做 float 转换表），再量 ncu 与端到端；
 若仍回退则回到标量实现，把 P3 预算转向“减少 launch 数量”的合并方案。
 
+## 66. 最终可行性证据与结论（2026-12-11 round 53）
+
+### 66.1 4K prefill 实测
+
+6188-token prompt（`--max-context 8192`）：prompt tokens 6188、**prefill speed 672 tok/s**（约 9.2 s）。
+
+日志证据（同一 run）：
+
+```
+[upload-src] turn ssd=1.641MB uploads=2    | cum ram=781.403MB ssd=19545.369MB ondemand=29410
+[pivot] streams=40 pool=29260 host=1460 uploads=1327 (889.5 MB) materialise=71.8 ms total=73.2 ms
+[upload-src] turn ssd=39.052MB uploads=64  | cum ram=885.530MB ssd=20535.113MB
+```
+
+即每个 prefill chunk 要从 SSD/RAM 拉 ~890 MB 专家（池只有 19.5 GB，装不下 chunk 的专家工作集），
+6 个 chunk 累计 5+ GB，SSD 有效吞吐 ~0.6 GB/s → prefill 被流式读支配。
+
+### 66.2 对照
+
+Strata 官方 bench（同一模型、`ud-q4_k_xl`、q4_lite 几何）：5090 32G 上 **decode 232.9 / 4K prefill 7136**，
+其中专家 10,240/10,240 全部驻留（19.92 GiB）——**没有任何流式读**。其 21–22 GB 工件可以整件驻留。
+
+### 66.3 结论（三约束不可同时满足）
+
+“36 GB 工件 + 24 GB 显卡 + 不重新编码”下，decode ≥180 与 4K prefill ≥7k **均不可达**：
+- decode：每 token 需读 ~2.4–2.6 GB 权重，其中 ~4.8% 路由落 host tier + 每次 transform 的流式读，
+  实测 116–121 t/s；
+- prefill：每 chunk ~890 MB 的随机专家读，实测 672 t/s；
+- 所有不改变工件/放置的内核级杠杆已穷尽且无正收益（S1.49/S1.50/S1.51/S1.53）。
+
+要达成目标必须放宽至少一条约束：
+1. **允许重编码到 ≤21–22 GB 工件**（Strata 同款 q4_k_xl 或本仓库 native 混合精度），这是唯一被实测
+   证明能到 232/7136 的路线；或
+2. 换 ≥40 GB VRAM 的卡（512GB 内存机器上 SSD 流式仍会限制 prefill）；或
+3. 下调目标（当前生产工件 decode 116–121 t/s 已是最优稳定值）。
+
