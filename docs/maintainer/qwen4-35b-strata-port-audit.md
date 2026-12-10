@@ -869,3 +869,66 @@ nsys 同口径（v17 / q4native 各 32-token decode，R: 暂存二进制）：
    down 仿 q4native `token_down` 的 per-route 贡献 + 末尾 reduce（避免 512 个 CTA 各自重复量化 products）；
 3. **流式 segment 合并**：v17 每层 3 段是 streaming 造成的先天开销；接近全驻留后段数下降，
    kernel 时间才能对齐 q4native。
+
+## 20. 最终单文件与保精度内核计划（2026-12-10 round 6，用户指令）
+
+### 20.1 旧产物清理与唯一基线
+
+已删除 `R:\model\qwen4_35b_a3b` 下全部旧 `.ninfer`（v17 / q4native / q4native_mtp / q4native_q6down
+及其 payloads）。唯一基线 = **`R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer`**（本轮生成，897 objects /
+35.36 GiB，2 卷）。源保留：两份 UD-Q4_K_XL GGUF、`mtp-Qwen4-35B-A3B-Q8_0.gguf`、`mmproj-BF16.gguf`、
+engram 文件、`expert-profile.bin`、`dflash2-q4_0.pack`。
+
+### 20.2 单文件内容（四个组件）
+
+| 组件 | 内容 | 精度/格式 | 运行状态 |
+|---|---|---|---|
+| text | 40 层 qwen4exp + PLE + 资源 | **原 GGUF 逐张量混合量化**（gate/up: L0–23 Q4_K、L24–39 Q5_K；down: L0–15 Q5_K、L16–39 Q6_K；稠密 Q8_0/Q4_K/Q5_K/Q6_K/F32/BF16；PLE IQ4_NL streamed） | 可跑（现有 GGML 内核） |
+| mtp | blk.40 + nextn 映射（attention/stem/experts/shared/HC） | sidecar 原精度：Q8_0（attention/qkv 父/stem/专家/共享专家）、bf16（HC 投影、路由、shared score、norm 的引擎表达） | 待 Q8_0 内核（D3.15） |
+| dflash2 | DF2P v1 pack（81 tensors，386.6 MiB）作为 resource + checkpoint config | 上游打包精度：矩阵 q4_0、norms/conv base f32、selector codebook bf16（`--q4_0-selector` 可换 q4_0） | 待 pack loader + 内核 port（D4.4–4.6） |
+| vision | `mmproj-BF16.gguf`（861 MiB）原字节 resource + clip 几何 config（27 层、hidden 1152、FF 4304、16 头、patch 16、spatial merge 2、dual patch、merger 4608→2048） | 原 BF16/F32，未改 | 待 mmproj loader port（D4.10） |
+
+转换器新增：`--mtp-sidecar`（改为**保留 sidecar 张量精度**，不再把 Q8_0 重编码成 q8_g32）、
+`--dflash2-pack/--dflash2-config`（DF2P pack 字节精确嵌入 + config）、`--vision-mmproj`（mmproj 原字节 + clip 几何）。
+组件放在同一个 artifact 目录里，运行时 `--spec mtp|dflash2`、`--vision` 选择；text 默认不受影响。
+
+### 20.3 内核精度矩阵（“不是所有内容都量化到 q8_1”）
+
+q8_1 只是 **GGML 整数内核的激活契约**（32 值/36B，llama.cpp/Strata native 标准），不是权重格式。
+权重一律按**自身存储精度**分派内核：
+
+| 权重类型（逐层/逐张量） | 内核 | 状态 |
+|---|---|---|
+| text 专家 Q4_K | native vec_dot Q4_K + q8_1 激活 | D3.3a 已实现（A/B 通过） |
+| text 专家 Q5_K | native vec_dot Q5_K + q8_1 | D3.3a 已实现 |
+| text 专家 Q6_K | native vec_dot Q6_K + q8_1 | D3.3a 已实现 |
+| text 稠密 Q8_0 | 既有 q8_g32 row-split 内核（与 Q8_0 逐字节等价） | 已有 |
+| MTP Q8_0（attention/stem/专家/共享） | native MMVQ Q8_0（`native_mmvq.cu`/`iq_mmvq` 移植） | 待移植 |
+| MTP bf16（HC/router/norm） | 既有 bf16 内核 | 已有 |
+| DFlash2 q4_0/q8_0/f32/bf16 | 0.1.78 dflash2 内核（`kernels/cuda/dflash2.cu`、`q4lite/q4_dflash2_bw.cu`） | 待移植 |
+| vision BF16/F32 | 既有 bf16 内核 + mmproj loader | 待 loader |
+
+**调优**：等各精度内核正确后再做，参照 q4native 内核（`token_gate_up` 131 µs/层、`token_down` 90 µs/层），
+目标相等或更强；不再用“把所有专家统一成一种格式”的方式提速（那是 q4native 的 A/B 路线，已废）。
+
+### 20.4 下一步（P 序列）
+
+P1 text：D3.13 per-layer 混合量化 profile → D3.4 KQ prefill → 调优（decode ≥180、prefill ≥9k/12k）。
+P2 MTP：D3.15 Q8_0 内核 + teacher-forcing 定位 acceptance。
+P3 DFlash2：pack resource loader + 内核 + block-input tap。
+P4 vision：mmproj loader（dual patch、fused-QKV 拆分、merger 4608）。
+P5 驻留/预取 + 混合精度门禁/PPL → 发布。
+
+### 20.5 最终文件验证（本轮实测）
+
+- 目录解码：`components = [text, mtp, vision, dflash2]`；897 objects；35.36 GiB（22.32GB 入口 + 12.20GB 第二卷）。
+- 组件 resource：text = tokenizer/tokenizer_config/chat_template/generation_config/ple_hash_controls；
+  vision = mmproj（861 MiB 原字节）；dflash2 = DF2P pack（386.6 MiB）。
+- 逐层混合精度核对：`text.blk.0.ffn_gate_exps=ggml_q4_k`、`blk.39=ggml_q5_k`、
+  `blk.15.ffn_down_exps=ggml_q5_k`、`blk.39=ggml_q6_k` — 与 UD-Q4_K_XL 源一致（未重编码）。
+- text-only 运行：`loading weights 2.62 GiB`、24-id 与 v17 相同（`760 1156 682 524 …`）、
+  decode 56.4 tok/s、prefill 130.4 tok/s（v17 同量级；性能靠后续保精度内核/驻留优化）。
+- 组件运行缺口（数据完整、能力待移植）：
+  `--spec mtp` → `mtp.fc_embedding.weight: unknown tensor format: ggml_q8_0`（D3.15 native Q8_0 格式/内核）；
+  `--vision` → mmproj loader（D4.10，dual patch/fused QKV split/merger 4608）；
+  `--spec dflash2` → DF2P pack loader + 内核（D4.4–D4.6）。

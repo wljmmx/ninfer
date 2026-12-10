@@ -2399,6 +2399,57 @@ def _mtp_norm_object(obj: Obj, object_id: str) -> Obj:
                         bf16_round(values))
 
 
+def _ggml_from(obj: Obj, object_id: str) -> Obj:
+    """The same stored GGML blocks under a new id (a pure rename, bytes untouched)."""
+    return Obj(id=object_id, kind="tensor", shape=list(obj.shape), fmt=obj.fmt, layout=obj.layout,
+               src=obj.src, src_offset=obj.src_offset, bytes=obj.bytes)
+
+
+def _q8_0_concat_rows(parts: list, object_id: str) -> Obj:
+    """Concatenate Q8_0 rows of several tensors (all the same width) into one Q8_0 parent."""
+    rows = 0
+    cols = None
+    chunks = []
+    for obj in parts:
+        r, c = int(obj.shape[0]), int(obj.shape[1])
+        if cols is None:
+            cols = c
+        if c != cols:
+            raise ValueError(f"{obj.id}: width {c} does not join {cols}")
+        raw = obj.blob if obj.blob is not None else _raw_range(obj)
+        need = r * (c // 32) * 34
+        if len(raw) != need:
+            raise IOError(f"{obj.id}: q8_0 row bytes {len(raw)} != {need}")
+        chunks.append(raw)
+        rows += r
+    payload = b"".join(chunks)
+    return Obj(id=object_id, kind="tensor", shape=[rows, cols], fmt="ggml_q8_0",
+               layout="ggml_block_v1", src=None, src_offset=0, bytes=len(payload), blob=payload)
+
+
+def _q8_0_split_columns(obj: Obj, first_cols: int, id_left: str, id_right: str):
+    """Split a Q8_0 matrix along its columns (block aligned) into two Q8_0 matrices."""
+    rows, cols = int(obj.shape[0]), int(obj.shape[1])
+    if first_cols % 32 or cols % 32 or not 0 < first_cols < cols:
+        raise ValueError(f"{obj.id}: q8_0 column split needs 32-aligned interior columns")
+    raw = _raw_range(obj)
+    row_bytes = (cols // 32) * 34
+    left_bytes = (first_cols // 32) * 34
+    if len(raw) != rows * row_bytes:
+        raise IOError(f"{obj.id}: q8_0 payload {len(raw)} != {rows * row_bytes}")
+    left = bytearray()
+    right = bytearray()
+    for r in range(rows):
+        row = raw[r * row_bytes:(r + 1) * row_bytes]
+        left += row[:left_bytes]
+        right += row[left_bytes:]
+    return (Obj(id=id_left, kind="tensor", shape=[rows, first_cols], fmt="ggml_q8_0",
+                layout="ggml_block_v1", src=None, src_offset=0, bytes=len(left), blob=bytes(left)),
+            Obj(id=id_right, kind="tensor", shape=[rows, cols - first_cols], fmt="ggml_q8_0",
+                layout="ggml_block_v1", src=None, src_offset=0, bytes=len(right),
+                blob=bytes(right)))
+
+
 def _mtp_sidecar_obj(sidecar: dict, name: str) -> Obj:
     obj = sidecar.pop(name, None)
     if obj is None:
@@ -2407,7 +2458,15 @@ def _mtp_sidecar_obj(sidecar: dict, name: str) -> Obj:
 
 
 def build_mtp_component(sidecar_path: str, text_cfg: dict) -> tuple:
-    """Sidecar GGUF -> (objects, bindings, config) for the `mtp` component (one draft layer)."""
+    """Sidecar GGUF -> (objects, bindings, config) for the `mtp` component, precision preserved.
+
+    Per-tensor dtypes follow the sidecar and the upstream terminal/tools/mtp_qwen4_rt.py mapping:
+      * Q8_0 stays Q8_0 for the attention Q/K/V/O, the fused attention parent, the routed experts,
+        the shared expert and the stem (fc_embedding / fc_hidden, column split of eh_proj);
+      * the hyper-connection projections (hc_attn/hc_ffn up/down pairs, hc_head up/down) and the
+        router / shared score widen to bf16 exactly as upstream does;
+      * the norms keep the sidecar's own values as bf16 (engine representation).
+    """
     import gguf as _gguf
 
     source = Source(sidecar_path, _gguf.GGUFReader(sidecar_path))
@@ -2419,14 +2478,46 @@ def build_mtp_component(sidecar_path: str, text_cfg: dict) -> tuple:
     objs = []
     bindings = {}
 
-    # attention: fused q8 parent (q|k|gate|v) + the separate output projection
-    objs.append(_mtp_fused_attention(sidecar, bindings))
+    # attention: one fused Q8_0 parent in the text artifact's row order (query, key, gate, value)
+    q = _mtp_sidecar_obj(sidecar, "blk.40.attn_q.weight")
+    k = _mtp_sidecar_obj(sidecar, "blk.40.attn_k.weight")
+    v = _mtp_sidecar_obj(sidecar, "blk.40.attn_v.weight")
+    q_rows = int(q.shape[0]) // 2
+    k_rows = int(k.shape[0])
+    v_rows = int(v.shape[0])
+    split_q = []  # two row halves of attn_q as separate throwaway views
+    q_raw = _raw_range(q)
+    q_row_bytes = (int(q.shape[1]) // 32) * 34
+    split_objs = [
+        Obj(id="mtp.tmp.q0", kind="tensor", shape=[q_rows, int(q.shape[1])], fmt="ggml_q8_0",
+            layout="ggml_block_v1", src=None, src_offset=0, bytes=q_rows * q_row_bytes,
+            blob=q_raw[: q_rows * q_row_bytes]),
+        Obj(id="mtp.tmp.q1", kind="tensor", shape=[q_rows, int(q.shape[1])], fmt="ggml_q8_0",
+            layout="ggml_block_v1", src=None, src_offset=0, bytes=q_rows * q_row_bytes,
+            blob=q_raw[q_rows * q_row_bytes:]),
+    ]
+    fused = _q8_0_concat_rows([split_objs[0], k, split_objs[1], v],
+                              "mtp.layers.0.attn_qkv.weight")
+    h_cols = int(q.shape[1])
+    at = 0
+
+    def part(name: str, rows: int) -> None:
+        nonlocal at
+        bindings[f"mtp/layers/0/attention/{name}"] = {
+            "parts": [{"object": fused.id, "range": [at, at + rows * h_cols]}]}
+        at += rows * h_cols
+
+    part("query", q_rows)
+    part("key", k_rows)
+    part("output_gate", q_rows)
+    part("value", v_rows)
+    objs.append(fused)
+
     out = _mtp_sidecar_obj(sidecar, "blk.40.attn_output.weight")
-    objs.append(_q8_row_split_object("mtp.layers.0.attn_output.weight", out.shape,
-                                     *_q8_codes_scales(out)))
+    objs.append(_ggml_from(out, "mtp.layers.0.attn_output.weight"))
     bindings["mtp/layers/0/attention/output"] = {"object": "mtp.layers.0.attn_output.weight"}
 
-    # HC corrections: one bf16 parent per side, rows [lowrank | count] as the text artifact
+    # HC corrections: upstream widens these to bf16 (the sidecar stores them Q8_0)
     for side, prefix in (("attn", "attention_hc"), ("ffn", "moe_hc")):
         obj = _mtp_sidecar_obj(sidecar, f"blk.40.hc_{side}_down_inject.weight")
         values = dequant_matrix(obj)
@@ -2444,55 +2535,52 @@ def build_mtp_component(sidecar_path: str, text_cfg: dict) -> tuple:
         objs.append(_bf16_matrix_object(up_id, dequant_matrix(up)))
         bindings[f"mtp/layers/0/{prefix}/up"] = {"object": up_id}
 
-    # the remaining per-layer tensors
+    # the remaining per-layer tensors: keep Q8_0 as stored, cast the F32 scale/norm vectors to bf16
     for side_name, target in sorted(MTP_LAYER_SIDE.items()):
         obj = _mtp_sidecar_obj(sidecar, side_name)
         object_id = f"mtp.{target.replace('/', '.')}.weight"
         if obj.fmt == "ggml_q8_0":
             if "exps" in side_name or "shexp" in side_name:
-                new = _q8_row_split_object(object_id, obj.shape, *_q8_codes_scales(obj))
+                new = _ggml_from(obj, object_id)
+            elif target.endswith("norm"):
+                values = np.frombuffer(_raw_range(obj), dtype="<f4").reshape(-1)
+                new = _blob_object(object_id, list(obj.shape), "bf16", "contiguous_le_v1",
+                                   bf16_round(values))
             else:
-                new = _bf16_matrix_object(object_id, dequant_matrix(obj))
+                values = dequant_matrix(obj)
+                new = _bf16_matrix_object(object_id, values)
         elif obj.fmt == "ggml_bf16":
-            new = Obj(id=object_id, kind="tensor", shape=list(obj.shape), fmt="bf16",
-                      layout="contiguous_le_v1", src=obj.src, src_offset=obj.src_offset,
-                      bytes=obj.bytes)
+            new = _ggml_from(obj, object_id)
         elif obj.fmt == "fp32":
             values = np.frombuffer(_raw_range(obj), dtype="<f4").reshape(obj.shape)
             new = _bf16_matrix_object(object_id, values)
         elif obj.fmt == "bf16":
-            if target.endswith("norm"):
-                new = _mtp_norm_object(obj, object_id)
-            else:
-                obj.id = object_id
-                new = obj
+            obj.id = object_id
+            new = obj
         else:
             raise ValueError(f"{side_name}: unsupported MTP source format {obj.fmt}")
         objs.append(new)
         bindings[f"mtp/layers/0/{target}"] = {"object": object_id}
 
-    # the draft stem: eh_proj [h, 2h] splits along columns. bf16, not q8: the q8 linear route
-    # refuses the draft prefill shape (n=2048 k=2048 t=1024), while bf16 takes any t. This is also
-    # how the 3.8 qwen4exp MTP companion stores the same pair.
+    # the draft stem: eh_proj [h, 2h] splits along columns, both halves stay Q8_0
     eh = _mtp_sidecar_obj(sidecar, "blk.40.nextn.eh_proj.weight")
-    values = dequant_matrix(eh)
-    if values.shape != (h, 2 * h):
-        raise ValueError(f"nextn.eh_proj: {values.shape} is not [h, 2h] for h={h}")
-    objs.append(_bf16_matrix_object("mtp.fc_embedding.weight", values[:, :h]))
-    objs.append(_bf16_matrix_object("mtp.fc_hidden.weight", values[:, h:]))
-    bindings["mtp/fc_embedding"] = {"object": "mtp.fc_embedding.weight"}
-    bindings["mtp/fc_hidden"] = {"object": "mtp.fc_hidden.weight"}
+    if int(eh.shape[0]) != h or int(eh.shape[1]) != 2 * h:
+        raise ValueError(f"nextn.eh_proj: {eh.shape} is not [h, 2h] for h={h}")
+    left, right = _q8_0_split_columns(eh, h, "mtp.fc_embedding.weight", "mtp.fc_hidden.weight")
+    objs.append(left)
+    objs.append(right)
+    bindings["mtp/fc_embedding"] = {"object": left.id}
+    bindings["mtp/fc_hidden"] = {"object": right.id}
 
-    # the hc head (the mixer after the draft block) and the two stem norms
+    # the hc head (mixer after the block) and the two stem norms
     for side_name, (target, kind) in sorted(MTP_TOP_SIDE.items()):
         obj = _mtp_sidecar_obj(sidecar, side_name)
         object_id = f"mtp.{target.replace('/', '.')}.weight"
         if kind == "bf16":
             new = _bf16_matrix_object(object_id, dequant_matrix(obj))
         elif obj.fmt == "bf16":
-            # read-collect already turned this F32 norm into a bf16 writer-side cast; the value
-            # must still move from HF gain to the engine's offset form
-            new = _mtp_norm_object(obj, object_id)
+            obj.id = object_id
+            new = obj
         else:
             values = np.frombuffer(_raw_range(obj), dtype="<f4")
             new = _blob_object(object_id, [values.size], "bf16", "contiguous_le_v1",
@@ -2505,8 +2593,6 @@ def build_mtp_component(sidecar_path: str, text_cfg: dict) -> tuple:
     if sidecar:
         raise ValueError(f"unmapped MTP sidecar tensors: {sorted(sidecar)}")
 
-    # Only `architectures` is required; the block itself is described by the target's text
-    # config. Kept minimal on purpose - nothing is copied from the 3.8 artifact.
     config = {"architectures": ["Qwen4ExpMTP"]}
     return objs, bindings, config
 
@@ -2570,6 +2656,12 @@ def main() -> int:
     ap.add_argument("--requant-out", default="", help=argparse.SUPPRESS)
     ap.add_argument("--mtp-sidecar", default="",
                     help="Qwen4 MTP sidecar GGUF (blk.40 + nextn.*): pack it as the mtp component")
+    ap.add_argument("--dflash2-pack", default="",
+                    help="DF2P v1 pack (0.1.78 dflash2_pack.py): embed it as the dflash2 component")
+    ap.add_argument("--dflash2-config", default="",
+                    help="the DFlash2 checkpoint config.json that accompanies --dflash2-pack")
+    ap.add_argument("--vision-mmproj", default="",
+                    help="Qwen4 vision mmproj GGUF: embed it byte-exactly as the vision component")
     ap.add_argument("--native-experts", action="store_true",
                     help="re-encode the routed experts from GGML blocks to q4_g64/q5_g64 "
                          "row_split_k128_v1 (the decode MoE fast path)")
@@ -2666,6 +2758,78 @@ def main() -> int:
     components = {"text": {"config": text_cfg}}
     if args.mtp_sidecar:
         components["mtp"] = {"config": mtp_config, "target": "text"}
+    if args.vision_mmproj:
+        import gguf as _gguf
+        _reader = _gguf.GGUFReader(args.vision_mmproj)
+        _meta = {}
+        for _key, _field in _reader.fields.items():
+            if _key.startswith("GGUF."):
+                continue
+            try:
+                _meta[_key] = _field.contents()
+            except Exception:  # noqa: BLE001
+                continue
+
+        def _num(name, default=0):
+            value = _meta.get(name, default)
+            try:
+                return int(value)
+            except Exception:  # noqa: BLE001
+                return default
+
+        _vision_cfg = {
+            # The tower's own geometry, taken from the clip metadata (names kept close to the
+            # engine's VisionConfig so a loader port maps them without re-deriving anything).
+            "model_type": "qwen4_vision",
+            "depth": _num("clip.vision.block_count", 27),
+            "hidden_size": _num("clip.vision.embedding_length", 1152),
+            "intermediate_size": _num("clip.vision.feed_forward_length", 4304),
+            "num_heads": _num("clip.vision.attention.head_count", 16),
+            "patch_size": _num("clip.vision.patch_size", 16),
+            "temporal_patch_size": 2,
+            "spatial_merge_size": _num("clip.vision.spatial_merge_size", 2),
+            "num_position_embeddings": 2304,
+            "in_channels": 3,
+            "out_hidden_size": _num("clip.vision.projection_dim", 2048),
+            "projector_type": str(_meta.get("clip.projector_type", "qwen3vl_merger")),
+            "use_gelu": bool(_meta.get("clip.use_gelu", True)),
+            "image_size": _num("clip.vision.image_size", 768),
+            "norm_eps": float(_meta.get("clip.vision.attention.layer_norm_epsilon", 1e-6)),
+            "dual_patch_embedding": True,
+            "clip_metadata": {k: v for k, v in _meta.items() if isinstance(v, (int, float, bool))},
+        }
+        with open(args.vision_mmproj, "rb") as vf:
+            vision_bytes = vf.read()
+        vid = "resource/vision/mmproj"
+        objs.append(Obj(id=vid, kind="resource", shape=None, fmt=None, layout=None,
+                        src=None, src_offset=0, bytes=len(vision_bytes), blob=vision_bytes))
+        components["vision"] = {"config": _vision_cfg, "target": "text",
+                                "resources": {"mmproj": vid}}
+        print(f"embedded vision mmproj: {len(vision_bytes)/2**20:.1f} MiB, "
+              f"depth {_vision_cfg['depth']}, hidden {_vision_cfg['hidden_size']}")
+
+    if args.dflash2_pack:
+        with open(args.dflash2_pack, "rb") as pf:
+            pack_bytes = pf.read()
+        if pack_bytes[:4] != b"DF2P":
+            raise ValueError(f"{args.dflash2_pack}: not a DF2P pack")
+        pack_cfg = {}
+        index_len = int.from_bytes(pack_bytes[8:12], "little")
+        for line in pack_bytes[12:12 + index_len].decode("utf-8", "replace").splitlines():
+            fields = line.split()
+            if len(fields) >= 3 and fields[0] == "cfg":
+                pack_cfg[fields[1]] = " ".join(fields[2:])
+        checkpoint_cfg = {}
+        if args.dflash2_config:
+            with open(args.dflash2_config, "r", encoding="utf-8") as cf:
+                checkpoint_cfg = json.load(cf)
+        rid = "resource/dflash2/pack"
+        objs.append(Obj(id=rid, kind="resource", shape=None, fmt=None, layout=None,
+                        src=None, src_offset=0, bytes=len(pack_bytes), blob=pack_bytes))
+        checkpoint_cfg["pack_config"] = pack_cfg
+        components["dflash2"] = {"config": checkpoint_cfg, "target": "text",
+                                 "resources": {"pack": rid}}
+        print(f"embedded DFlash2 pack: {len(pack_bytes)/2**20:.1f} MiB, cfg {sorted(pack_cfg)}")
     for flag, comp, arc in (("dflash2", "dflash2", "Qwen3_8DFlash2"),
                             ("mtp", "mtp", "Qwen3_5MTP")):
         for i, path in enumerate(getattr(args, flag)):
@@ -2724,7 +2888,9 @@ def main() -> int:
         "bindings": bindings,
         "uses": complete_uses(
             filter_uses(
-                (load_uses(args.uses_from) if args.uses_from else []) + mtp_uses,
+                ([u for u in load_uses(args.uses_from)
+                  if u["parameter"].split("/")[0] == "text" and u["input"].split("/")[0] == "text"]
+                 if args.uses_from else []) + mtp_uses,
                 components, set(bindings)),
             bindings)
         if (args.uses_from or args.mtp_sidecar) else [],
