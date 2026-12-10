@@ -337,55 +337,26 @@ a:hover{text-decoration:underline}
 
 <div class="item wip">
   <input type="checkbox" data-id="S1.25">
-  <div class="body"><div class="t"><span class="id">S1.25</span>down 预取版 + 非 MoE 小内核合并（追赶 180 t/s）</div>
-  <div class="d">目标：MoE 9.73→≤4.5 ms/token（down 149→≤90 µs/层）、非 MoE 4.65→≤2.5 ms，
-  使 GPU 总时长 ≤7 ms，再叠加 host 开销压到 5.5 ms/token（180 t/s）。</div>
-  <div class="ev">进行中：down 内核按 (行,组) 预取 8 个 slot 的权重字到寄存器后并发计算；随后处理
-  q8 gemv（30 个/token）、q5 simt（31 个）、hc mix（81 个）、bf16 gemv（80 个）的批量/融合。
-  prefill 的 K-quant MMA（S1.14/S1.16）在此之后接续。</div></div>
+  <div class="body"><div class="t"><span class="id">S1.25</span>参考 qwen4exp(sparse_moe) 与 q4native(token_swiglu) 的既有 decode 优化</div>
+  <div class="d"><b>仓库里已有的两套 decode MoE 优化</b>：<br>
+  · <b>q4native</b>：<code>kernels/cuda/groupwise_int/token_swiglu.cu</code> 的
+  <code>token_gate_up</code>/<code>token_down</code>——每层一次 launch；CTA=(token,hidden band)；
+  8 warp = 8 route；每 warp 用 <code>dot_fp32_rows&lt;Codec,Rows,I&gt;</code>（<code>simt.cuh:115</code>）
+  一次算 Rows 行：激活 fp32 常驻寄存器、8 lane/64-group、两个 <code>float4</code> 128-bit 载入、
+  Rows 个累加器。<br>
+  · <b>qwen4exp</b>：<code>ops/sparse_moe/decode/sparse_moe_decode_kernels.cu</code>——
+  D1/D3 融合（router+gate/up）、D4 用 shared 中 [9,512] FP32 激活做 down，x 常驻 shared，
+  workspace 仅 ~18 KB，每层 2–3 次 launch。</div>
+  <div class="ev"><b>可直接借鉴/不能直接复用的部分</b>：两者的 128-bit coalesced 载入前提是
+  <b>row-split plane 布局</b>（<code>q4_g64/q5_g64/q6_g64/q8_g32</code>）；我们的 artifact 按用户红线
+  保留 <b>GGML 块流</b>。核对块几何：q4_K=144 B、q5_K=176 B 都是 16 B 的整数倍，且每 32 值组的数据区
+  （qs 32 B、q5 再加 qh 32 B）起点是 32 B 对齐 ⇒ <b>可以 uint4 载入</b>；q6_K=210 B 不是 16 B 倍数，
+  奇数块起点错位 ⇒ 需补 padding 到 224 B（数值不动，只补零）才能全 uint4 化。
+  <br><b>本轮实验（均已回退）</b>：down 一 warp 两行（−7%）、gate 的 rows-ILP 重排（±0）、
+  tile/threads 扫描（±0）；另一处"down tile 8 提速到 87 tok/s"的读数被查出只写了半行输出，已作废。
+  当前 V2 为 opt-in、与基线持平（~66–68 tok/s），默认路径不变。</div></div>
   <span class="chip wip">进行中</span>
 </div>
-
-<div class="item done">
-  <input type="checkbox" data-id="S1.22" checked>
-  <div class="body"><div class="t"><span class="id">S1.22</span>decode-v2 专家内核：数值自检通过、速度 +7–18%（opt-in）</div>
-  <div class="d">实现 <code>ggml_decode_gate_up</code>/<code>ggml_decode_down</code>：warp 一行、32 lane
-  各摊一个 32 值组（整行 2 KB 连续读）、x/产品一次进 shared、down 在 CTA 内折叠 route（无 contrib/reduce）。
-  新增 <code>NINFER_V2_SELFCHECK=1</code>：逐组与已验证的 <code>dot32_at</code> 比较，发现并修复两处布局错误
-  （q5_K 的 ql 基址应为 <code>+48</code>；q6_K 的 byte_off 应为 <code>32*(qg&amp;1)</code>），修复后 0 失配。</div>
-  <div class="ev"><b>实测</b>：decode（cache 19700，48–64 tok）v2 58.4–67.9 vs base 51.4–56.7，约 <b>+7–18%</b>。
-  24-token ids 与基线逐位相同到第 22 个 token，第 23 个因 fma 顺序差 1 ULP 翻转 ⇒ 数学正确、仅累加顺序差异。
-  默认仍关闭（<code>NINFER_GGML_UP_V2</code>/<code>NINFER_GGML_DOWN_V2</code>），保留 ids 门禁基线。</div></div>
-  <span class="chip done">完成</span>
-</div>
-
-<div class="item done">
-  <input type="checkbox" data-id="S1.23" checked>
-  <div class="body"><div class="t"><span class="id">S1.23</span>decode 定性更新：GPU 空闲 98%，瓶颈是 host/逐段等待</div>
-  <div class="d">decode 期间 <code>nvidia-smi dmon -s pucvmet</code>（240 token，54 tok/s）：
-  <b>SM 2–3%、mem 7–18%、22–24 W、PCIe 收发 ~10 MB/s</b> —— GPU 基本空闲、无 H2D 流量。结合
-  <code>[stage] round</code>（host_submit 0.5 ms、wait 19 ms）与 host 线程的 <code>[pivot] materialise</code>
-  /<code>[stage-sum]</code>：每 token 的 19 ms 是 <b>host/device 逐段同步等待链</b>（每层 3 段 × 40 层 ≈
-  120 个 submit/wait 回合），不是内核吞吐或带宽。</div>
-  <div class="ev"><b>更正</b>：该次采样从进程启动后 12 s 才开始，decode 已结束，采到的是收尾阶段。
-  重测（启动后 5 s、600-token decode）为：<b>SM 98%、功耗 149 W、PCIe RX ~10 MB/s</b> ⇒ decode 确为
-  <b>GPU-bound</b>（S1.20/§30 的判读成立）；按 1 s 的 nvidia-smi 采样分辨率无法量化空闲比例，
-  逐 token GPU 仍取 nsys marginal（14.4–14.9 ms）。主攻方向回到 <b>内核本身</b>，见 S1.24 的差距表。</div></div>
-  <span class="chip done">完成</span>
-</div>
-
-<div class="item wip">
-  <input type="checkbox" data-id="S1.19">
-  <div class="body"><div class="t"><span class="id">S1.19</span>MTP acceptance 11.1% → 教师强制对齐（D4.1）</div>
-  <div class="d">MTP 草稿块已验证可装载/可跑，但 acceptance 只有 <b>11.1%</b>（drafted 9 / accepted 1，
-  length 1.20），decode 37.5 慢于无 spec 的 58.3。需按上游 <code>terminal/tools/mtp_qwen4_rt.py</code>
-  的接线做逐位核对：embedding/hidden 的 norm 形式、fc_embedding/fc_hidden 的列分割顺序、hc 注入、
-  draft KV 的 q8/attention 约定，以及 spec 调度里的窗口/温度门限。</div>
-  <div class="ev">下一步：teacher-forcing 对比（同一 token 前缀下 draft block 输出 vs target），定位首个
-  偏差来源；接受率目标 ≥ 上游同窗口水平后再计入墙速。</div></div>
-  <span class="chip wip">进行中</span>
-</div>
-
 <div class="item done">
   <input type="checkbox" data-id="S1.15" checked>
   <div class="body"><div class="t"><span class="id">S1.15</span>35B grouped 预填实验：scalar grouped 反而更慢（已按 env 收口）</div>

@@ -1309,3 +1309,37 @@ k=512 的 down 行只有 16 个 32 值组，原「一 warp 一行」形态让一
 （−3.5%），远低于预期。原因：行内仍是「取一组→算一组」的串行依赖，16 组/行 × 8 slot 的
 global load latency 未被覆盖。下一版对同一 (行,组) 把 top_k 全部权重字先取到寄存器再算
 （8 个独立 load 并发），目标 down ≤90 µs/层；非 MoE 端处理每 token 80–81 次小 launch 的合并。
+
+## 33. 参考既有 decode MoE 优化（qwen4exp sparse_moe / q4native token_swiglu）
+
+### 33.1 仓库中已有的实现与它们的优化点
+
+- **q4native** `src/ops/moe/kernels/cuda/groupwise_int/token_swiglu.cu`：
+  `token_gate_up`/`token_down` 每层一次 launch；CTA = (token, hidden band)；8 warp = 8 个 route；
+  每 warp 调 `dot_fp32_rows<Codec, Rows, I>`（`simt.cuh:115`）——激活 fp32 常驻寄存器、
+  8 lane 覆盖 64 值组、每 lane 两个 `float4`（32 B）载入、Rows 个累加器，然后 CTA 内 reduce。
+- **qwen4exp** `src/ops/sparse_moe/decode/sparse_moe_decode_kernels.cu`：
+  D1/D3（router + gate/up）融合、D4（激活 + down）用 shared 里 [9,512] FP32 激活，
+  x 常驻 shared，workspace ~18 KB，每层 2–3 次 launch。
+- 两者能 128-bit coalesced 载入的前提都是 **row-split plane 布局**（q4_g64/q5_g64/q6_g64/q8_g32）。
+
+### 33.2 我们的 GGML 块流能借多少
+
+| 块类型 | 块字节 | 16 B 倍数 | 32 值组数据区对齐 | 能否 uint4 化 |
+|---|---|---|---|---|
+| Q4_K | 144 | 是 | qs 起点 = 16 + 32*(g/2)（32 B 对齐） | 能 |
+| Q5_K | 176 | 是 | qs 起点同上，qh 独立 32 B 对齐 | 能 |
+| Q6_K | 210 | **否** | 奇数块起点错位 | 需 padding 到 224 B（只补零） |
+
+⇒ 下一版内核：按 q4native 的 `dot_fp32_rows` 形状重写 group dot —— 激活一次读入寄存器
+（`__bfloat162float2` 向量化）、每组的 qs/qh 用 **uint4 载入 + 位运算批量解 nibble/2-bit**、
+Rows 行累加器并存；q6_K 侧在加载期补 padding（数值不变）后同样 uint4 化。
+
+### 33.3 本轮已试并回退的实验
+
+- down「一 warp 两行」：−7%（14.91→14.38 ms/token 总）；
+- gate rows-ILP 重排（group 外层 + 8 行累加器）：±0；
+- tile/threads 扫描（up 16/32/64、down 8/16）：±0，且其中一次 "down tile 8 → 87 tok/s" 的读数
+  经查是写行数减半的 bug（只写了 8/16 行），已作废并回退。
+- 结论：**瓶颈不在 launch 形状，在 group dot 的标量 nibble 解包 + 加载宽度**；这正是
+  q4native/sparse_moe 的 128-bit plane 布局 + 向量化解包要解决的问题。
