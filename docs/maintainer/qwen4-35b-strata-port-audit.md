@@ -552,3 +552,23 @@ free 2.15 GiB 仍可容纳 KV（32 pages/225 MiB）与 workspace（207 MiB）。
 
 同轮 base 与所有旋钮臂差异落在机器状态漂移（168.4–176.7）内 ⇒ 现有 groupwise 内核旋钮无有效收益；
 decode 172→180 的 ~5% 需从 **PLE host 路径**（每 token 16 头 × 128 行查表）与 **MTP**（D4）拿。
+
+### 13.6 与官方 3.6-35B 同臂对照 + q5/q6 down 决策（2026-12-10 round 2）
+
+**同 harness 对照**（同机、同 prompt、kv fp8、ctx 2048）：
+| 模型/产物 | 24-token 臂 | 96-token 臂 | 4K prefill |
+|---|---|---|---|
+| Qwen3.6-35B-A3B（官方产物，q4/q5 groupwise，19.6 GiB） | **223.1 tok/s** | **235.7 tok/s** | — |
+| Qwen4-35B-A3B q4native（q4 gate/up + **q5** down，19.8 GiB） | 162.8 | **174.0** | **9.40k tok/s** |
+| Qwen4-35B-A3B q4native_q6down（q4 + **q6** down，21.1 GiB） | 163.6 | 168.9 | **141.2 tok/s（崩塌）** |
+
+结论：
+1. **编码不是瓶颈**：同几何、同编码（q4 gate/up + q5 down）的 3.6-35B 在**同一 harness** 上 223–236 tok/s，
+   说明 35B 的 ~35% 差距来自 **Qwen4-35B 架构自身的每 token 工作**（30 层 GDN 递推 + 10 层 QSA + 每层 HC
+   4 流混合 + PLE），不是 native 化没生效。
+2. **q6 down 变体否决**：decode 168.9（比 q5 慢 ~3%），4K prefill **141 tok/s**（比 q5 的 9.40k 崩 66×）。
+   初步怀疑 q6 down 的 `q4_q6` 预填内核走通用路径 + 21.1 GiB 权重把 VRAM 压到 free<1 GiB 导致 4K prefill
+   工作区/驻留退化；**主产物定为 q5 down**（与官方 3.6-35B 产物编码一致），q6down 仅留作质量对照。
+3. **stage 账**：q5native 24-token 臂 `gpu_span=5.7 ms`、`wait=5.5 ms`、`token=5.9 ms` ⇒ 已是 GPU-bound
+   （墙 ≈ gpu_span）。要到 180 tok/s 需 gpu_span ≤5.55 ms（−2.6%）；现有 MoE 旋钮无收益，需 D3.5/D3.6/D3.7
+   （dense/HC/QSA/GDN）或 D4 MTP（+15–27%）后再复看。

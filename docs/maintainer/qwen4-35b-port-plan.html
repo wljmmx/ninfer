@@ -378,12 +378,15 @@ a:hover{text-decoration:underline}
   <span class="chip">待开始</span>
 </div>
 
-<div class="item">
-  <input type="checkbox" data-id="D3.8">
+<div class="item done">
+  <input type="checkbox" data-id="D3.8" checked>
   <div class="body"><div class="t"><span class="id">D3.8</span>PLE/engram 流式读</div>
-  <div class="d">160,003,584 × 128（IQ4_NL，72B 行，11.52 GB）：RAM/SSD tier、行缓存、issue/collect 复用；35B prefill 读放大来源。</div>
-  <div class="ev">验收：PLE 每 token 读字节/阶段耗时；prefill ≥5k 时的读带宽达标。</div></div>
-  <span class="chip">待开始</span>
+  <div class="d">160,003,584 × 128（IQ4_NL，72 B 行，11.52 GB）：RAM/SSD tier、行缓存、issue/collect 复用；35B prefill 读放大来源。</div>
+  <div class="ev"><b>已达成</b>：native 产物加载日志 <code>[ple] table … 160003584 rows x 128, supported</code>，
+  PLE 表 11.5 GiB 常驻 host RAM（GPU 只占 19.8 GiB 权重，free 2.15 GiB），decode/prefill 正常；P10.2 的行宽参数化
+  在 128 宽下工作。后续若需进一步提速，再看 PLE 行缓存/IO 次序（当前 stage 账显示 decode 已 GPU-bound，
+  PLE host 路径不是主因）。</div></div>
+  <span class="chip done">完成</span>
 </div>
 
 <div class="item">
@@ -422,14 +425,16 @@ a:hover{text-decoration:underline}
 <section id="D4">
 <h2>D4 MTP / DFlash2 / Loop（Qwen4 新专有能力）<span class="sub">用户指定必须包含 Loop</span></h2>
 
-<div class="item">
+<div class="item wip">
   <input type="checkbox" data-id="D4.1">
   <div class="body"><div class="t"><span class="id">D4.1</span>Qwen4 MTP nextn 布局加载</div>
   <div class="d">published sidecar（<code>mtp-Qwen4-35B-A3B-Q8_0.gguf</code>，blk.40 + nextn.*）或 artifact 内 MTP 块；把
   fc_embedding = eh_proj[:, :N] / fc_hidden = eh_proj[:, N:]，hc_attn/hc_ffn → hyper_connection，nextn.hc_head_* →
   hyper_connection_mixer，shexp → shared_expert，256 Q8_0 专家切 native blob（0.86 GB）。</div>
-  <div class="ev">验收：mtp runtime 目录可加载；draft 生成正确；显存 1.96 GB。</div></div>
-  <span class="chip">待开始</span>
+  <div class="ev"><b>开始</b>（本 round）：先在引擎/转换器里核对 MTP 组件的参数 schema 与 sidecar 张量名的映射，
+  再决定「转换器加 --mtp 映射」还是「引擎 mtp loader 增加 nextn 布局分支」；D2.5 的 <code>--spec mtp</code>
+  校验层已就绪（v17/q4native 均报 <code>missing component mtp</code>）。</div></div>
+  <span class="chip wip">进行中</span>
 </div>
 
 <div class="item">

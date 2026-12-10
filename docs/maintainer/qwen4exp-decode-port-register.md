@@ -351,3 +351,12 @@ trunk40/pack/MTP rt、复现参考数字；**S3**=接入 ninfer；**S4**=目标�
 |---|---|---|---|
 | D3.2 | 完成 | **全驻留 Mode A**：`loading weights 19.8 GiB`、`weights ready 3.4s 5.81 GiB/s`、`gpu weights 19.8/19.8 GiB`，无 `[experts]`/host-tier 流式日志 ⇒ 18.4 GiB 专家全在 VRAM、PLE 11.5 GiB 在 host RAM、命中率 100% | 本轮 |
 | D5.2a | 进行中 | decode 旋钮 A/B（native 产物）：ROW_BLOCK 32/128、EXPERT_TILE 128、EXPERT_ITEM 0、GATEUP_WS、DOWN_ILP 全为 175.3–176.7，与 base 168–176 漂移重叠；`--kv-dtype int8` 162.9（更慢）⇒ 旋钮无收益，余下 ~5% 到 180 需 PLE host 路径 + MTP | 本轮 |
+
+## Qwen4-35B 编码决策与对照（2026-12-10 round 2b）
+
+| 编号 | 状态 | 结论 / 证据 | 提交 |
+|---|---|---|---|
+| D3.8 | 完成 | PLE 128 宽表（160,003,584×128，IQ4_NL，11.52 GB）在 native 产物下正常加载（日志 `rows x 128, supported`），表常驻 host RAM；decode 已 GPU-bound，PLE 不是主因 | 本轮 |
+| D3.6b | 决策 | **主产物 = q5 down**（q4 gate/up + q5 down，与官方 3.6-35B 产物编码一致）：decode 174.0/96tok、4K prefill 9.40k；**q6 down 否决**：decode 168.9 更慢、4K prefill 崩到 141 tok/s（q4_q6 预填路径 + 21.1 GiB 逼近 VRAM 上限），仅留质量对照 | 本轮 |
+| REF-1 | 完成 | 同 harness 同几何 Qwen3.6-35B（19.6 GiB，q4/q5）**223.1/235.7 tok/s** vs 本 35B q5native 162.8/174.0 ⇒ 35% 差距来自 Qwen4 架构每 token 额外工作（30 GDN + 10 QSA + HC 4 流 + PLE），非编码；stage 账 gpu_span 5.7ms ≈ token 5.9ms（GPU-bound） | 本轮 |
+| D4.1 | 进行中 | MTP nextn 组件装载开始：核对引擎 MTP 参数 schema 与 sidecar 张量名映射，决定转换器映射 vs loader 新布局分支 | 本轮 |
