@@ -2277,3 +2277,22 @@ ncu（`--kernel-name regex:ggml_decode`）显示 gate_up 的 DRAM 46%、down 25%
 19700（默认）已是该硬件+工件的最优点。P2 后续只做**不改 placement 的 kernel 本体优化**；
 主预算转向 P3（dense/attention 投影，q8 gemv 1.3 ms、q5 simt 0.9、q8 simt 0.5、其它 0.3）。
 
+## 64. P3 起点：单 token kernel 时间线（2026-12-11 round 51）
+
+稳态单 token 窗口（graph-node nsys，7.88 ms）：**622 个 kernel**，kernel 合计 7242 µs，launch gap 仅 635 µs
+（其中 438 µs 是一个 gather 的尾部）。因此 decode 不是 gap 问题，而是大量小内核的效率问题。
+
+| 组 | 次数 | 合计 µs | 说明 |
+|---|---|---|---|
+| q8_a16_simt | 84 | 2099 | 每层 2+ 个小 GEMV（形状特化入口） |
+| ggml_decode_gate_up | 28 | 1088 | MoE |
+| ggml_decode_down | 28 | 959 | MoE |
+| q8_a16_gemv | 28 | 874 | ncu 26.9 MB/launch、DRAM 80–82% peak（已近最优） |
+| q5_rowsplit_gemm_simt | 23 | 559 | |
+| hc up_mma_mix / bf16 gemv / norm | 58/58/58 | 401/358/123 | GR |
+| router_vector / select_routes | 29/29 | 72/124 | |
+| silu_and_mul / scaled_add | 28/28 | 33/31 | 可折进 epilogue |
+
+P3 执行：把每层形状特化的 q8/q5 GEMV 批量合并为 multi-matrix launch（提高小矩阵的并行度/带宽），
+elementwise 小核折进 GEMV epilogue；目标 token kernel 数 622→~350、dense 3.3→≤2.0 ms。
+

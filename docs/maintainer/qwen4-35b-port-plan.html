@@ -844,6 +844,24 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.52">
+  <div class="body"><div class="t"><span class="id">S1.52</span>P3 起点：单 token 时间线 622 个 kernel / 7.24 ms，q8 simt 84 次占 2.1 ms 是最大碎片</div>
+  <div class="d">从 graph-node nsys 取稳态单 token 窗口（7.88 ms，622 个 kernel）：kernel 时间 7.24 ms、gap 仅 0.64 ms
+  ⇒ 不是 launch gap 问题，而是**内核本身的碎片化效率**。窗口内 top：<br>
+  · <code>q8_a16_simt</code>：<b>84 次 / 2099 µs</b>（每层 2+ 次的小 GEMV：n1024_k2048、n1024_k5120、n12288_k2048、
+  n2048_k4608、n2048_k512、n4608_k4608、n512_k2048 等形状特化入口）；<br>
+  · MoE：gate_up 28 次 1088 µs + down 28 次 959 µs；<br>
+  · <code>q8_a16_gemv</code> 28 次 874 µs（ncu：26.9 MB/launch，DRAM 80–82% peak，已接近最优）；<br>
+  · <code>q5_rowsplit_gemm_simt</code> 23 次 559 µs；<br>
+  · GR：hcup 58 次 401 µs + bf16 gemv 58 次 358 µs + norm 58 次 123 µs；<br>
+  · routing 29+29 次 196 µs、GDN 22 次及若干 &lt;5 µs 小核。<br>
+  ⇒ <b>P3 的可行杠杆 = 把小形状特化的 q8/q5 GEMV 按层批量合并成一次 multi-matrix launch</b>
+  （当前每个 ~25 µs 的 launch 只读 1–4 MB，远低于带宽），并把 elementwise 小核（silu/scaled_add 各 28 次、共 64 µs）
+  折进 GEMV epilogue。目标：token kernel 数 622 → ~350、dense 时间 3.3 → ≤2.0 ms。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
