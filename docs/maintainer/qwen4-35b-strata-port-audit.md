@@ -1792,3 +1792,34 @@ CTA 内 8 路归约后写 out（bf16/fp32、可加残差）。grid = hidden/8 = 
    嵌入方式；
 3. 门禁：24-id / PPL（现 14.529463）/ dump 对比现 artifact，量化记录误差；
 4. 通过后跑原生 groupwise-int decode/prefill（目标 174 t/s、4K 9.40k；对照 Qwen3.6-35B-A3B 225.9）。
+
+## 48. A 方案：GGML 块 → native 平面（带 min）的转排（2026-12-10 round 32）
+
+### 48.1 参考实现
+
+`tools/repack_experts_v3.py`：把 fused MoE 的专家对象「plane by plane」重排成 per-expert 对象，
+只改 `bindings`、**权重字节不解码**，PPL/decode-hash 做门禁。A 方案复用这套 artifact/plane
+重排骨架，新增的只是「GGML 块解码 → native 平面」这一步。
+
+### 48.2 布局事实与改动点
+
+- native：`Q4RowSplitStorage` group K=64、32B codes、2B fp16 scale，**无 min**；Q5 +8B high，
+  Q6 +16B high（`row_split_k128_v1`）。
+- GGML：q4_K/q5_K = 32 值组、6-bit 打包 scale+min（**非对称**）；q6_K 对称。
+- 改动：
+  1. `ExpertPlanes` 与 q4/q5 decode 增加 `mins` 平面（fp16），codes 不动；
+  2. 转排器按 native 平面写出专家矩阵，格式名用 groupwise 对应物，只改 bindings/对象字节；
+  3. 门禁：PPL / 24-id / dump 对比现 artifact；误差仅 `d*sc`、`dmin*m` 的 fp16 表示。
+
+### 48.3 qwen4exp 适用性
+
+- qwen4exp artifact 本身已是 native groupwise-int，转换器 `tools/convert/gguf_qwen4exp.py` 已能产出；
+- 可复用部分 = **无 torch 的「GGML 块 → native 平面（带 min）」转排器**，能给任何 GGUF 来源的
+  artifact 解锁 native 内核；
+- 本 campaign 的两项引擎级收益（4 KiB slot 对齐、seat 借用）qwen4exp 已在同一 binary 上受益
+  （§45 参考臂即改动后测量）；decode-v2 内核是 GGML 专用，不可迁移。
+
+### 48.4 执行顺序
+
+Step1 转排器（numpy + `tools/artifact` API + GGML 块解码）→ Step2 native 内核 min 平面 →
+Step3 新 artifact 跑门禁 → Step4 测 174 t/s / 9.40k prefill。

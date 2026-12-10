@@ -619,6 +619,34 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.40" checked>
+  <div class="body"><div class="t"><span class="id">S1.40</span>A 方案定稿：GGML 块 → native 三平面 + min 平面（codes 位级保留），参考 <code>tools/repack_experts_v3.py</code>；qwen4exp 可复用结论</div>
+  <div class="d"><b>已有参考</b>：仓库 <code>tools/repack_experts_v3.py</code> 就是同一类方案的成品——它把
+  fused MoE 的专家对象按「plane by plane」重排成 per-expert 对象，只改 <code>bindings</code>，
+  <b>权重字节不解码</b>，靠 PPL/decode-hash 门禁验证。我们的 A 方案沿用这套 artifact/plane 重排骨架，
+  区别只在于它需要<b>解码 GGML 块并重新排成 native 平面</b>（codes 位级保留）。<br>
+  <b>native 布局事实</b>（<code>src/ops/common/quant/integer.cuh</code>）：
+  <code>Q4RowSplitStorage</code> = group K=64、32B codes、2B fp16 scale、<b>无 min 平面（对称）</b>；
+  <code>Q5</code> 加 8B high；<code>Q6</code> 加 16B high。而 GGML <code>q4_K/q5_K</code> 是
+  <b>32 值组、6-bit 打包 scale+min 的非对称</b>量化，<code>q6_K</code> 对称。因此：<br>
+  ① 给 <code>ExpertPlanes</code> 与 q4/q5 decode 增加 <b>min 平面</b>（fp16），codes 完全不动；
+  ② 转换器把每个专家矩阵按 native 平面写出（<code>layout=row_split_k128_v1</code>，格式名用原生
+  <code>q4_k/q5_k/q6_k</code> 的 groupwise 对应物），只改 bindings 与对象字节；<br>
+  ③ 门禁：PPL（现 14.529463）/ 24-id / dump 对比现 artifact，误差只来自 <code>d*sc</code>、
+  <code>dmin*m</code> 的 fp16 表示（codes 相同）。</div>
+  <div class="ev"><b>qwen4exp 是否可参考</b>：可以且更简单——qwen4exp 家族的 artifact 本来就是
+  native groupwise-int（<code>Q4_G64_FP16</code> 等 + <code>row_split_k128_v1</code>），转换器
+  <code>tools/convert/gguf_qwen4exp.py</code> 已能产出；本方案里可复用的部分是
+  <b>「GGML 块 → native 平面（带 min）」的无 torch 转排器</b>：它能给任何 GGUF 来源的 artifact
+  解锁 native 内核，包括 qwen4exp 系的 GGUF 变体；而本 campaign 的两项数值中性收益
+  （4 KiB slot 对齐 + seat 借用）是**引擎级**改动，qwen4exp artifact 已在同一 binary 上直接受益
+  （§45 的参考臂即在该改动后测得）。decode-v2 内核是 GGML block-stream 专用，迁移到 qwen4exp 无意义。<br>
+  <b>执行顺序</b>：Step1 转排器（numpy，复用 <code>tools/artifact</code> API + GGML 块解码）→
+  Step2 native 内核 min 平面 → Step3 换 artifact 跑门禁 → Step4 测 174 t/s / 9.40k。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
   <div class="d">同一 binary 跑仓库既有 qwen4exp 系参考 artifact
