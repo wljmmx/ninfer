@@ -997,3 +997,48 @@ gate/up **118 µs 已优于 q4native 目标 131 µs/层**；down 151.6 µs 仍�
 - 下一步优先级：① 减少 stream segment（接近全驻留 + 预取，S0.4 已证全驻留与 graph 冲突需分层）；
   ② down 专属结构（可借鉴 q4native token_down 的 per-route 并行 + 更宽 K 并行，或直接试 MMA 形态）；
   ③ 之后才回到墙速目标（decode ≥180、prefill ≥9k/12k）。
+
+## 23. down 内核专项：源码核实、实测与重做方案（2026-12-10 round 8）
+
+### 23.1 0.1.78 与 q4native 的 down 实现（源码核实）
+
+**q4native（本仓库既有 groupwise-int 路径）**
+- `src/ops/moe/kernels/cuda/groupwise_int/token_swiglu.cu:93` `token_down<Shape, Codec, Down, ...>`：
+  grid work item = (token, hidden band of `Rows`)；`blockDim=256` 的 8 个 warp **每个是一个 route slot**
+  （`warp < K`，共享专家第 K 个）；每个 warp 调 `dot_fp32_rows<Codec, Rows, I>` 一次算 `Rows` 个 hidden 行；
+  结果写 `__shared__ values[Contributions][Rows]`，CTA 内 warp0/lane<Rows 汇总；
+- `src/ops/moe/kernels/cuda/groupwise_int/simt.cuh:115` `dot_fp32_rows`：
+  **fp32 激活**；32 lane = 4 lane-group × 8 lane，每 lane 用两个 `float4`（32 B）载入 8 个激活值，
+  再对 `Rows` 行循环 `Codec::load_eight` + 8 个 FMA（寄存器内 Rows 个累加器）；
+- 激活来自 `token_gate_up` 的 fp32 输出，**无每 CTA 重量化**；每层一次 launch（token 路径）。
+
+**Strata engine 0.1.78**
+- `engine/src/kernels/cuda/iq_kernels.cu:2624` `native_down_kernel<TD>`：
+  `blockIdx.x*8 + warp` = hidden 行（每 CTA 8 warp = 8 行），`blockIdx.y` 遍历专家 group；
+  `row_dot<TD>(wr, hq + e*hb, nb, lane)` 对 group 内每个 entry 累加，直接写 `out[ent_dst*H + r]`；
+- q8_1 激活由 **`swiglu_q8_1_entries_kernel`（:3383）在 gate/up 之后一次性量化**（融合 swiglu+量化），
+  down 不再量化；`native_down_multi_kernel`（:2659）按 `GRP_NC` entries 复用权重行 + shared 暂存 hq；
+- combine 由 `native_moe_combine` 单独做（每 entry 结果先落地）。
+
+**共同结论**：激活每 launch 只准备一次（fp32 或 q8_1）；warp 拥有一个 route 或一条行带；
+寄存器级 Rows-ILP；每层一个 launch；没有 3× segment 重复。
+
+### 23.2 我们的三种 down 形态实测（同 artifact，nsys per-segment avg）
+
+| 形态 | 实现 | down 时间 |
+|---|---|---|
+| A. slot-loop（默认） | 每 CTA (token, hidden tile)，warp 分行、每行串行 8 slot；per-CTA products 重量化 | **146–155 µs** |
+| B. route-split（mode=1） | 每 CTA 一个 route×hidden tile，写 contrib + 独立 reduce kernel | 166–192 µs |
+| C. warp-slot（mode=2） | q4native 形状：warp=slot、CTA 覆盖 tile 行、CTA 内 reduce | 175–190 µs |
+
+⇒ 仅改 launch 形状不能弥补与 q4native 90 µs 的差距；差距来自**每 CTA 重量化、无 Rows ILP、
+每层 3 个 stream segment**（B/C 的多一次 launch/reduce/量化开销更大）。
+
+### 23.3 down 重做方案（D3.3b–D3.3d）
+
+- **D3.3b**：gate/up kernel 的 epilogue 直接把 SwiGLU product 写成 q8_1 blocks（每层一次，无独立量化
+  kernel；写位置与 down 读取布局一致）。
+- **D3.3c**：down kernel 改为 grid=(H/Rows, tokens)、warp=route、`native_row_dot_rows<Rows>`（Rows=4/8，
+  激活载入一次供 Rows 行复用，q5_K/Q6_K 各一套），CTA 内 shared reduce（替代 contrib+reduce 双 launch）。
+- **D3.3d**：减少 stream segment（接近全驻留 + 预取/分层），每层一 launch；这是墙速（≥180）的前置。
+- 保持 gate/up 现状（112–116 µs/段，已优于 q4native 131 µs 参考）。

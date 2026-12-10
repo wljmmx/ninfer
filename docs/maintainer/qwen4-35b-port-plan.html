@@ -269,6 +269,34 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.10" checked>
+  <div class="body"><div class="t"><span class="id">S1.10</span>down 内核：0.1.78 与 q4native 源码核实 + 三种形态实测 + 重做方案</div>
+  <div class="d"><b>源码核实（0.1.78 / q4native）</b>：
+  <ul>
+  <li>q4native <code>token_down</code>（<code>src/ops/moe/kernels/cuda/groupwise_int/token_swiglu.cu:93</code>）：
+      CTA = (token, hidden band)；8 warps = 8 个 route slot；每 warp 用
+      <code>dot_fp32_rows&lt;Codec,Rows,I&gt;</code>（fp32 激活、Rows 个累加器寄存器 ILP、
+      8 lane/64-group、float4 128-bit 载入）一次算 Rows 行，再在 CTA 内 shared reduce；**每层一 launch**，
+      激活由 <code>token_gate_up</code> 以 fp32 写出，无每 CTA 重量化。</li>
+  <li>Strata 0.1.78 <code>native_down_kernel</code>（<code>iq_kernels.cu:2624</code>）：
+      grid.x = n_embd/8（8 warps = 8 hidden 行），grid.y = 专家 group；q8_1 激活由
+      <code>swiglu_q8_1_entries_kernel</code>（:3383）**在 gate/up 之后一次性**量化；
+      multi 版本按 GRP_NC entries 复用权重行；直接写每 entry 结果，之后 combine。</li>
+  <li>共同点：激活每 launch 只准备一次（fp32 或 q8_1）、warp 拥有 route 或行带、寄存器级 Rows ILP、
+      每层一 launch、无 3× segment 重复。</li>
+  </ul>
+  <b>我们的实测（同 artifact，nsys per-segment avg）</b>：slot-loop（当前默认，256 线程/down tile 64）
+  <b>146–155 µs</b>；route-split（每路由 CTA + reduce，mode=1）166–192 µs；warp-slot（q4native 形状但 q8_1
+  每 warp 量化，mode=2）175–190 µs ⇒ **仅改 launch 形状不能弥补差距**；差距在“每 CTA 重量化 + 无 Rows ILP +
+  每层 3 个 stream segment”。</div>
+  <div class="ev"><b>重做方案</b>：D3.3b gate/up epilogue 直接把 SwiGLU product 写成 q8_1（每层一次，
+  无独立 kernel）；D3.3c down 用 grid=(H/Rows, tokens)、warp=route、Rows-ILP 多行 dot、CTA 内 reduce
+  （新 helper <code>native_row_dot_rows&lt;Rows&gt;</code>）；D3.3d 减少 stream segment（接近全驻留/预取）→
+  每层一 launch。目标 q4native down 90 µs/层；当前 gate/up 已 112–116 µs（优于其 131 µs 参考）。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.9" checked>
   <div class="body"><div class="t"><span class="id">S1.9</span>调优尝试 2（launch 形状扫描）：gate/up 已达 q4native 目标</div>
   <div class="d">把 native 内核的 <b>CTA 线程数/行 tile</b> 做成 env 可扫（<code>NINFER_NATIVE_THREADS</code> /

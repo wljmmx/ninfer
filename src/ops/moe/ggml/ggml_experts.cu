@@ -289,6 +289,76 @@ namespace native_q8g = native_q8;
 __device__ __forceinline__ float native_row_dot(int type, const std::uint8_t* row,
                                                 const native_q8g::BlockQ81* xq, int nb, int lane);
 
+// One warp per route, a band of `tile` hidden rows per CTA: the q4native / Strata down shape.
+// Shared layout: [top_k][intermediate/32] q8_1 activation blocks, then [top_k][tile] floats.
+extern __shared__ __align__(16) std::uint8_t native_down_slot_smem[];
+
+__global__ void native_q8_down_warp_slot_kernel(const __nv_bfloat16* products, int hidden,
+                                                int intermediate, ExpertBanks banks,
+                                                const std::int32_t* ids, const float* coefficients,
+                                                int top_k, int experts, ExpertSubsetKind subset_kind,
+                                                const std::int32_t* mask, void* out_any, int out_fp32,
+                                                int add_residual, int tile) {
+    auto* hq = reinterpret_cast<native_q8g::BlockQ81*>(native_down_slot_smem);
+    auto* values = reinterpret_cast<float*>(native_down_slot_smem +
+                                            std::size_t(top_k) * std::size_t(intermediate / 32) *
+                                                sizeof(native_q8g::BlockQ81));
+    const int token = blockIdx.y;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int h_groups = intermediate / 32;
+    const int begin = blockIdx.x * tile;
+    const int end = min(begin + tile, hidden);
+    const int slot = warp;
+    const bool active = slot < top_k;
+    const int expert = active ? ids[token * top_k + slot] : -1;
+    const bool valid = active && expert >= 0 && expert < experts &&
+                       participates(subset_kind, mask, expert);
+    if (active) {
+        float coef = coefficients != nullptr ? coefficients[token * top_k + slot] : 1.0f;
+        // Only this route's product row is quantised, by its own warp (no cross-warp dependency).
+        for (int g = lane; g < h_groups; g += 32) {
+            const __nv_bfloat16* src =
+                products + (std::size_t(token) * top_k + slot) * intermediate + g * 32;
+            float vals[32];
+#pragma unroll
+            for (int k = 0; k < 32; ++k) vals[k] = __bfloat162float(src[k]);
+            native_q8g::store_q8_1(vals, hq + std::size_t(slot) * h_groups, g);
+        }
+        __syncwarp();
+        int64_t down_row = 0;
+        const std::uint8_t* r = valid ? expert_base(banks.down, expert, down_row) : nullptr;
+        const int nb = intermediate / native_q8g::kQK_K;
+        const native_q8g::BlockQ81* hqr = hq + std::size_t(slot) * h_groups;
+        for (int d = begin; d < end; ++d) {
+            float v = 0.0f;
+            if (valid) {
+                v = native_row_dot(banks.down.type, r + std::size_t(d) * std::size_t(down_row), hqr,
+                                   nb, lane);
+            }
+            if (lane == 0) values[std::size_t(slot) * std::size_t(tile) + (d - begin)] = coef * v;
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        for (int d = begin + lane; d < end; d += 32) {
+            float acc = 0.0f;
+            for (int sl = 0; sl < top_k; ++sl) {
+                acc += values[std::size_t(sl) * std::size_t(tile) + (d - begin)];
+            }
+            const std::size_t at = std::size_t(token) * std::size_t(hidden) + d;
+            if (out_fp32) {
+                float* out_f32 = static_cast<float*>(out_any);
+                out_f32[at] = add_residual ? out_f32[at] + acc : acc;
+            } else {
+                __nv_bfloat16* out_bf16 = static_cast<__nv_bfloat16*>(out_any);
+                out_bf16[at] = add_residual ? __float2bfloat16(__bfloat162float(out_bf16[at]) + acc)
+                                            : __float2bfloat16(acc);
+            }
+        }
+    }
+}
+
 // The route-split down pass writes one coefficient-weighted contribution per (token, route, d) and a
 // tiny reduce sums the routes. One CTA per (route, hidden tile) quantises only its own product row.
 __global__ void native_q8_down_route_kernel(const __nv_bfloat16* products, int hidden,
@@ -3342,11 +3412,23 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
         kernel_census_note("ggml::routed_swiglu_down", tokens, down_grid.x * down_grid.y);
         // Opt-in: the route-split form measured slower (166-192 us vs 150-156 us for the slot loop),
         // because the extra launch and the reduce cost more than the saved quantisation.
-        static const bool native_down_split = [] {
+        static const int native_down_mode = [] {
             const char* value = std::getenv("NINFER_NATIVE_DOWN_MODE");
-            return value != nullptr && *value != '\0' && value[0] == '1';
+            return (value != nullptr && *value != '\0') ? static_cast<int>(std::strtol(value, nullptr, 10))
+                                                         : 0;
         }();
-        if (native_q8_dn && native_down_split) {
+        if (native_q8_dn && native_down_mode == 2) {
+            const int warp_tile = native_tuning.down_tile > 0 ? native_tuning.down_tile : 8;
+            const std::size_t slot_smem =
+                std::size_t(top_k) * std::size_t(intermediate / 32) * sizeof(native_q8g::BlockQ81) +
+                std::size_t(top_k) * std::size_t(warp_tile) * sizeof(float);
+            const dim3 slot_grid((hidden + warp_tile - 1) / warp_tile, tokens);
+            native_q8_down_warp_slot_kernel<<<slot_grid, 256, slot_smem, stream>>>(
+                products, hidden, intermediate, banks, ids_ptr,
+                static_cast<const float*>(coefficients.data), top_k, experts, subset.kind, mask_ptr,
+                out.data, out.dtype == DType::FP32 ? 1 : 0,
+                mode == MoeEpilogue::AddResidual ? 1 : 0, warp_tile);
+        } else if (native_q8_dn && native_down_mode == 1) {
             float* contrib = native_q8_contrib(tokens, hidden, top_k);
             const std::size_t route_smem = std::size_t(intermediate / 32) *
                                            sizeof(native_q8g::BlockQ81);
