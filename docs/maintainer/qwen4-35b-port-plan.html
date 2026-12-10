@@ -157,6 +157,21 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S0.6" checked>
+  <div class="body"><div class="t"><span class="id">S0.6</span>D3.3a：native q8_1 专家内核第一版（A/B 通过）</div>
+  <div class="d">把 q8_1 激活契约与 Q4_K/Q5_K/Q6_K 的 llama.cpp vec_dot 移植进
+  <code>ggml_native_q8.cuh</code>，新增 <code>native_q8_gate_up/down_kernel</code> 覆盖 decode 的
+  gate/up+swiglu+down（含 AddResidual epilogue、流式 subset mask）；权重保持 GGUF 块原字节。
+  开关：<code>NINFER_GGML_NATIVE_Q8=1</code>。</div>
+  <div class="ev"><b>实测</b>（v17，96 tok，greedy，fp8 KV，2K ctx）：默认 decode 54.0 / prefill 135.3 →
+  native <b>60.3 / 148.7 tok/s</b>（+11.7%/+10%）；nsys：<code>native_q8_down</code> 176 µs（旧 253–314）、
+  <code>native_q8_gate_up</code> 137 µs（旧 141–193），MoE 内核总时长 53.5→37.6 ms。
+  说明：墙速仍受 v17 专家流式（默认 19000 MiB 预算）限制；全驻留/预取在 D5 解决。激活改为 q8_1
+  （native 路径标准，并非权重精度损失），贪心 ids 与 bf16 激活路径不同，需 PPL/门禁按 native 口径重建。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S0.5" checked>
   <div class="body"><div class="t"><span class="id">S0.5</span>v17 decode nsys 分解：MoE gate_up+down = 75.6% GPU 时间</div>
   <div class="d">nsys（<code>--cuda-graph-trace=node</code>）v17 32-token decode：<code>routed_swiglu_down_kernel</code> 46.9%
@@ -406,7 +421,14 @@ a:hover{text-decoration:underline}
   <div class="d">按上游 0.1.78 的 native 专家路径移植：<code>iq_kernels.cu</code> 的 <code>NativeExpertLayout</code>
   （per-expert blob = <code>[gate 行 | up 行 | down 行]</code>，原始 GGUF 块）与 <code>native_expert_grouped</code>，
   q8_1 激活契约（32 值/36B：fp16 scale + fp16 sum + int8），H2048/I512/E256/K8 几何。红线段：<b>不重编码</b>。</div>
-  <div class="ev"><b>修正中</b>：此前 q4native 路线把专家重编码为引擎已有 groupwise-int 格式（q4/q5_g64），decode
+  <div class="ev"><b>本轮已落地第一版内核（env 开关）</b>：新增
+  <code>ggml_native_q8.cuh</code>（q8_1 激活契约 + Q4_K/Q5_K/Q6_K 的 llama.cpp vec_dot 族，源码按 0.1.78
+  <code>iq_kernels.cu</code> 转写）+ <code>native_q8_gate_up_kernel</code>/<code>native_q8_down_kernel</code>，
+  挂在 <code>NINFER_GGML_NATIVE_Q8=1</code> 下（默认关）。A/B（v17，96 tok）：decode 54.0→<b>60.3 tok/s</b>、
+  小 prompt prefill 135.3→148.7；nsys 内核时间：down 253–314 µs→<b>176 µs</b>、gate_up 141–193 µs→<b>137 µs</b>，
+  MoE 内核总时长 53.5→37.6 ms（−30%）。权重仍是 GGUF 原字节；激活改成 native 路径的 q8_1 数学（与 groupwise 路径同理），
+  因此贪心 token 与 bf16 激活路径不同（S0.6 记录）。
+  <br><br><b>修正背景</b>：此前 q4native 路线把专家重编码为引擎已有 groupwise-int 格式（q4/q5_g64），decode
   60–80 → 170.9/172.7 tok/s 证明了“专家走 native 路径”的价值，但<b>破坏了红线（量化精度）</b>——它只是 A/B
   参考，不是交付物。正确做法是移植上游 native 内核直接吃原始 GGUF 块：<code>iq_kernels.cu</code> 覆盖
   Q4_K/Q5_K/Q5_1/Q8_0（UD-Q4_K_XL 正是 gate/up Q4_K 或 Q5_K + down Q5_1/Q8_0 + Q8_0 embedding）。

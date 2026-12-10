@@ -806,3 +806,31 @@ engine/src/core/dflash2.cpp engine/src/q4lite/q4_mtp.cu engine/src/q4lite/q4_dfl
 - MTP：`engine/src/core/mtp.cpp`（native experts 直接吃 Q8_0）、`terminal/tools/mtp_qwen4_rt.py`。
 - DFlash2：`engine/src/core/dflash2.cpp`、`engine/src/kernels/cuda/dflash2.cu`、
   `engine/src/q4lite/q4_dflash2_bw.cu`、`terminal/tools/dflash2_pack.py`。
+
+## 18. D3.3a：native q8_1 专家内核第一版（2026-12-10 round 5）
+
+**实现**（`src/ops/moe/ggml/ggml_native_q8.cuh` + `ggml_experts.cu` 内的两个 kernel）：
+- q8_1 激活契约（32 值/36 B：fp16 scale + fp16 sum + int8 码，llama.cpp 标准）；
+- Q4_K/Q5_K/Q6_K 的 `vec_dot_*_q8_1` 与 `k_scale_min` 按 0.1.78 `engine/src/kernels/cuda/iq_kernels.cu`
+  的 "Unsloth UD-Q4_K_XL experts" 段落转写（llama.cpp MIT，块布局与 dp4a 链一致）；
+- warp 每行 dot（`row_dot<Fmt>` + `warp_sum`），`native_q8_gate_up_kernel`（CTA 内先量化 x，
+  warp 每行算 gate/up 对、SwiGLU 后写 BF16 product）与 `native_q8_down_kernel`（CTA 内量化本 token
+  各 route 的 product 成 q8_1，warp 每 hidden 行按 slot 顺序 FMA 累加，支持 Write/AddResidual 与
+  流式 segment 的 subset mask）；
+- 引擎类型索引映射 0=Q4_K、1=Q5_K、2=Q6_K（不是 ggml type id）；A/B 开关 `NINFER_GGML_NATIVE_Q8=1`。
+
+**A/B（v17 产物，96 token greedy，fp8 KV，2K ctx，同机同状态）**：
+| 指标 | 默认（bf16 激活 float dot） | native q8_1 |
+|---|---|---|
+| decode | 54.0 tok/s | **60.3 tok/s**（+11.7%） |
+| 小 prompt prefill（27 tok） | 135.3 tok/s | **148.7 tok/s**（+10%） |
+| nsys `<down>` | 253–314 µs ×120 | **176 µs**（native_q8_down） |
+| nsys `<gate_up>` | 141–193 µs ×120 | **137 µs**（native_q8_gate_up） |
+| MoE 内核总时长 | 53.5 ms | **37.6 ms**（−30%） |
+
+**结论/后续**：权重精度未动（GGUF 原字节），激活按 native 路径 q8_1（与 groupwise-int 路径同性质）；
+贪心 ids 与旧 bf16 路径分叉属预期（激活量化差），门禁/PPL 需按 native 口径重定。墙速仍受 v17
+专家流式（默认 19000 MiB 预算、26496/30720 resident）限制，下一步：
+(a) 把 native 内核接到 grouped/prefill 路径（D3.4 的 KQ prefill 内核仍在移植）；
+(b) D5 驻留/预取（S0.4 已证全驻留+graph 不可兼得，需要分层/预取）；
+(c) 继续优化 down 内核（176 µs 仍非带宽上限）与 kernel 内 x 量化的冗余（每 CTA 重复量化）。
