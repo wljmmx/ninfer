@@ -1578,3 +1578,36 @@ MoE 的 3.13 ms **不是单纯 ALU 上限**。检查 group dot 的指令构成�
 
 cache 19700 + 布局默认（4 KiB slot、seat 借用）+ `NINFER_GGML_UP_V2=1`/`NINFER_GGML_DOWN_V2=1`
 = **122 t/s**；ids 为 ULP 漂移，数值门禁通过后转默认（布局两刀已默认且 ids 逐位一致）。
+
+## 41. 延迟实验与 graph 开关（2026-12-10 round 25）
+
+### 41.1 ncu：decode 段 gate 的 stall 构成
+
+| 指标 | 值 |
+|---|---|
+| long-scoreboard stall | **68.8%** |
+| math-pipe throttle | 0.7% |
+| DRAM throughput | 10.8% |
+| L1 / L2 throughput | 16.1% / 3.9% |
+| SM throughput | 7.1% |
+
+⇒ MoE 的 gate/up 是**权重 load 延迟受限**（不是 ALU、不是带宽）。
+
+### 41.2 两项 MLP 实验
+
+- **gate rows-ILP**（group 外层 + 每 warp 4 行累加器，activation 复用）：up-only 115 → 110.5，
+  合并 122 → 115 ⇒ 更慢，**已回退**到单行循环。
+- **down 一 warp 两行**（上下半 warp 各一行，128 线程 / 8 行 / CTA）：down-only 110.5 → 114.3；
+  与回退后的 gate 合并 = **123.2 tok/s**（base 111.6）。
+
+### 41.3 graph 开关
+
+- `--no-cuda-graph`：106.0（graph 约值 16%）；
+- `NINFER_LAYER_GRAPH=1`：123.5；`NINFER_GRAPH_BUDGET=62914560`：123.7 —— 无进一步收益。
+
+### 41.4 状态与下一步
+
+当前：cache 19700 + 布局默认 + v2 双开 = **123.2 tok/s**（24-token ids 与基线仅首 token 相同，
+ULP 漂移放大，待 logits/PPL 门禁）。
+下一步：q5 qh 的 uint2+multiply-mask 向量化（减每值指令）；或 MoE k 切分写 partial 提 grid；
+或小内核合并（hc mix 88 次、bf16 gemv 85 次、routing 40 次）。

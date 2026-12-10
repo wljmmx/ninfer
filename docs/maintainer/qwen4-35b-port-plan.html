@@ -464,6 +464,25 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.33" checked>
+  <div class="body"><div class="t"><span class="id">S1.33</span>延迟实验：ncu 显示 long-scoreboard 69%；gate rows-ILP 更慢已回退，down pair 保留，当前 123.2 t/s</div>
+  <div class="d">ncu 在 decode 段 gate launch 上给出：<b>long-scoreboard stall 68.8%</b>、
+  math-pipe throttle 0.7%、DRAM 10.8%、L1 16.1%、SM 7.1% ⇒ 内核是<b>权重 load 延迟受限</b>，
+  不是 ALU/带宽。据此做了两项 MLP 实验：<br>
+  · gate/up 改「group 外层 + 每 warp 4 行累加器」的 rows-ILP：up-only 从 115 掉到 110.5，
+    合并档从 122 掉到 115 ⇒ <b>更慢，已回退</b>（activation 复用抵不过寄存器压力/指令展开）；<br>
+  · down 改「一 warp 两行（上下半 warp 各一行）+ 128 线程/8 行/CTA」：down-only 114.3（优于旧 110.5），
+    与回退后的 gate 合并 = <b>123.2 tok/s</b>（base 111.6）。</div>
+  <div class="ev"><b>graph 开关</b>：<code>--no-cuda-graph</code> 106.0（graph 值 ~16%）；
+  <code>NINFER_LAYER_GRAPH=1</code> 123.5、<code>NINFER_GRAPH_BUDGET=60MiB</code> 123.7 —— 无进一步收益。
+  <b>v2 ids</b>：24-token 与基线仅首 token 相同（半 warp 归约顺序导致的 ULP 漂移放大），
+  仍需 logits/PPL 门禁后才能转默认。<br>
+  <b>下一步</b>：q5 的 qh 逐字节读取向量化（uint2 + multiply-mask）以减指令；或 MoE k 切分写 partial
+  提 grid；小内核（hc mix 88 次、bf16 gemv 85 次、routing 40 次等）合并。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
   <div class="d">同一 binary 跑仓库既有 qwen4exp 系参考 artifact

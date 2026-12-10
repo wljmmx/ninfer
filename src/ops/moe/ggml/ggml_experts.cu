@@ -957,8 +957,8 @@ __device__ __forceinline__ void ggml_scale_min(int j, const std::uint8_t* q, int
 }
 
 template <int T>
-__device__ __forceinline__ float ggml_group_dot32(const std::uint8_t* row, int group,
-                                                  const __nv_bfloat16* x) noexcept {
+__device__ __forceinline__ float ggml_group_dot32_vals(const std::uint8_t* row, int group,
+                                                       const float* x) noexcept {
     const int block = group >> 3;
     const int gb    = group & 7;
     if constexpr (T == 0 || T == 1) {
@@ -976,7 +976,7 @@ __device__ __forceinline__ float ggml_group_dot32(const std::uint8_t* row, int g
         for (int l = 0; l < 32; ++l) {
             int code = (q[l] >> (4 * (gb & 1))) & 0x0f;
             if (T == 1) { code |= ((qh[l] >> gb) & 1) << 4; }
-            const float xv = __bfloat162float(x[l]);
+            const float xv = x[l];
             acc            = fmaf(float(code), xv, acc);
             sum += xv;
         }
@@ -996,7 +996,7 @@ __device__ __forceinline__ float ggml_group_dot32(const std::uint8_t* row, int g
         for (int l = 0; l < 32; ++l) {
             int code = ((ql[l + byte_off] >> shift) & 0x0f) | (((qh[l] >> (2 * qg)) & 3) << 4);
             code -= 32;
-            const float xv = __bfloat162float(x[l]);
+            const float xv = x[l];
             if (l < 16) {
                 lo = fmaf(float(code), xv, lo);
             } else {
@@ -1007,6 +1007,15 @@ __device__ __forceinline__ float ggml_group_dot32(const std::uint8_t* row, int g
         const float s1 = float(sc[2 * qg + 1]);
         return d * (s0 * lo + s1 * hi);
     }
+}
+
+template <int T>
+__device__ __forceinline__ float ggml_group_dot32(const std::uint8_t* row, int group,
+                                                  const __nv_bfloat16* x) noexcept {
+    float xv[32];
+#pragma unroll
+    for (int j = 0; j < 32; ++j) { xv[j] = __bfloat162float(x[j]); }
+    return ggml_group_dot32_vals<T>(row, group, xv);
 }
 
 template <int T>
@@ -1022,17 +1031,19 @@ __device__ __forceinline__ float ggml_row_dot_v2(const std::uint8_t* row,
 }
 
 template <int T>
-__global__ __launch_bounds__(256, 4) void ggml_decode_gate_up_kernel(const __nv_bfloat16* x, int hidden, int intermediate,
-                                           ExpertBanks banks, const std::int32_t* ids, int top_k,
-                                           int experts, ExpertSubsetKind subset_kind,
-                                           const std::int32_t* mask, __nv_bfloat16* products, int debug, int tile) {
+__global__ __launch_bounds__(256, 4) void ggml_decode_gate_up_kernel(
+    const __nv_bfloat16* x, int hidden, int intermediate, ExpertBanks banks,
+    const std::int32_t* ids, int top_k, int experts, ExpertSubsetKind subset_kind,
+    const std::int32_t* mask, __nv_bfloat16* products, int debug, int tile) {
     extern __shared__ __align__(16) std::uint8_t decode_up_smem[];
-    auto* xs          = reinterpret_cast<__nv_bfloat16*>(decode_up_smem);
-    const int route   = blockIdx.y;
-    const int token   = route / top_k;
-    const int tid     = threadIdx.x;
-    const int warp    = tid >> 5;
-    const int lane    = tid & 31;
+    auto* xs         = reinterpret_cast<__nv_bfloat16*>(decode_up_smem);
+    const int route  = blockIdx.y;
+    const int token  = route / top_k;
+    const int tid    = threadIdx.x;
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int warps  = int(blockDim.x) >> 5;
+    const int rows_w = tile / warps;
     for (int i = tid; i < hidden; i += blockDim.x) {
         xs[i] = x[std::size_t(token) * std::size_t(hidden) + i];
     }
@@ -1047,9 +1058,6 @@ __global__ __launch_bounds__(256, 4) void ggml_decode_gate_up_kernel(const __nv_
     __nv_bfloat16* dst = products + std::size_t(route) * std::size_t(intermediate);
     const int begin    = blockIdx.x * tile;
     const int end      = min(begin + tile, intermediate);
-    const int warps    = int(blockDim.x) >> 5;
-    const int rows_w   = tile / warps;
-#pragma unroll
     for (int t = 0; t < rows_w; ++t) {
         const int i = begin + warp + warps * t;
         if (i >= end) { break; }
@@ -1060,27 +1068,6 @@ __global__ __launch_bounds__(256, 4) void ggml_decode_gate_up_kernel(const __nv_
         }
         if (lane == 0) {
             dst[i] = valid ? swiglu(gv, uv) : __float2bfloat16(0.0f);
-        }
-        if (debug != 0 && valid && route == 0 && blockIdx.x == 0 && warp == 0 && i == begin) {
-            const std::uint8_t* r0 = g;
-            const int groups       = hidden / 32;
-            int bad                = 0;
-            for (int gg = lane; gg < groups; gg += 32) {
-                const float mine = ggml_group_dot32<T>(r0, gg, xs + std::size_t(gg) * 32);
-                const std::uint8_t* blockp =
-                    r0 + std::size_t(gg / banks.gate.groups_per_block) *
-                             std::size_t(banks.gate.type_bytes);
-                const float ref = dot32_at(banks.gate.type, blockp,
-                                           gg % banks.gate.groups_per_block,
-                                           load_x32(xs + std::size_t(gg) * 32));
-                if (fabsf(mine - ref) > 1.0e-2f) {
-                    if (bad < 3) {
-                        printf("[v2chk] T=%d g=%d mine=%.6f ref=%.6f\n", T, gg, mine, ref);
-                    }
-                    ++bad;
-                }
-            }
-            if (bad != 0) { printf("[v2chk] T=%d bad_groups=%d of %d\n", T, bad, groups); }
         }
     }
 }
@@ -1134,32 +1121,52 @@ __global__ __launch_bounds__(256, 4) void ggml_decode_down_kernel(
     const int nvalid = *nvalid_ptr;
     const int d0     = blockIdx.x * tile;
     const int rows   = min(tile, hidden - d0);
-    const int d      = d0 + warp;
-    float acc        = 0.0f;
-    if (d < d0 + rows) {
-        for (int idx = 0; idx < nvalid; ++idx) {
-            const int slot   = slot_list[idx];
-            const int expert = ids[token * top_k + slot];
-            const float coef = coefficients != nullptr ? coefficients[token * top_k + slot] : 1.0f;
-            int64_t down_row = 0;
-            const std::uint8_t* r = expert_base(banks.down, expert, down_row);
-            const __nv_bfloat16* hrow =
-                products + (std::size_t(token) * top_k + slot) * std::size_t(intermediate);
-            const float v = ggml_row_dot_v2<T>(r + std::size_t(d) * std::size_t(down_row), hrow,
-                                               intermediate, lane);
-            acc = fmaf(coef, v, acc);
+    const int row_a  = d0 + 2 * warp;
+    const int row_b  = row_a + 1;
+    float acc_a      = 0.0f;
+    float acc_b      = 0.0f;
+    for (int idx = 0; idx < nvalid; ++idx) {
+        const int slot   = slot_list[idx];
+        const int expert = ids[token * top_k + slot];
+        const float coef = coefficients != nullptr ? coefficients[token * top_k + slot] : 1.0f;
+        int64_t down_row = 0;
+        const std::uint8_t* r = expert_base(banks.down, expert, down_row);
+        const __nv_bfloat16* hrow =
+            products + (std::size_t(token) * top_k + slot) * std::size_t(intermediate);
+        float va = 0.0f, vb = 0.0f;
+        if (row_a - d0 < rows && row_b - d0 < rows) {
+            ggml_row_dot_v2_pair<T>(r + std::size_t(row_a) * std::size_t(down_row),
+                                    r + std::size_t(row_b) * std::size_t(down_row), hrow,
+                                    intermediate, lane, va, vb);
+        } else if (row_a - d0 < rows) {
+            va = ggml_row_dot_v2<T>(r + std::size_t(row_a) * std::size_t(down_row), hrow,
+                                    intermediate, lane);
         }
+        acc_a = fmaf(coef, va, acc_a);
+        acc_b = fmaf(coef, vb, acc_b);
     }
-    if (lane == 0 && d < d0 + rows) {
-        const std::size_t at = std::size_t(token) * std::size_t(hidden) + std::size_t(d);
+    if (lane == 0 && row_a < d0 + rows) {
+        const std::size_t at = std::size_t(token) * std::size_t(hidden) + std::size_t(row_a);
         if (out_fp32) {
             float* out_f32 = static_cast<float*>(out_any);
-            out_f32[at]    = add_residual ? out_f32[at] + acc : acc;
+            out_f32[at]    = add_residual ? out_f32[at] + acc_a : acc_a;
         } else {
             __nv_bfloat16* out_bf16 = static_cast<__nv_bfloat16*>(out_any);
             out_bf16[at] = add_residual
-                               ? __float2bfloat16(__bfloat162float(out_bf16[at]) + acc)
-                               : __float2bfloat16(acc);
+                               ? __float2bfloat16(__bfloat162float(out_bf16[at]) + acc_a)
+                               : __float2bfloat16(acc_a);
+        }
+    }
+    if (lane == 16 && row_b < d0 + rows) {
+        const std::size_t at = std::size_t(token) * std::size_t(hidden) + std::size_t(row_b);
+        if (out_fp32) {
+            float* out_f32 = static_cast<float*>(out_any);
+            out_f32[at]    = add_residual ? out_f32[at] + acc_b : acc_b;
+        } else {
+            __nv_bfloat16* out_bf16 = static_cast<__nv_bfloat16*>(out_any);
+            out_bf16[at] = add_residual
+                               ? __float2bfloat16(__bfloat162float(out_bf16[at]) + acc_b)
+                               : __float2bfloat16(acc_b);
         }
     }
 }
@@ -3896,7 +3903,7 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
         if (v2_down) {
             static const int v2_debug = std::getenv("NINFER_V2_SELFCHECK") != nullptr ? 1 : 0;
             static const int dn_tile = native_env_int("NINFER_GGML_DOWN_TILE", 16);
-            static const int dn_threads = native_env_int("NINFER_GGML_DOWN_THREADS", 256);
+            static const int dn_threads = native_env_int("NINFER_GGML_DOWN_THREADS", 128);
             const std::size_t v2d_smem =
                 std::size_t(top_k) * std::size_t(intermediate) * sizeof(__nv_bfloat16) +
                 std::size_t(top_k + 1) * sizeof(std::int32_t);
