@@ -2240,3 +2240,22 @@ ncu（`--kernel-name regex:ggml_decode`）显示 gate_up 的 DRAM 46%、down 25%
 - 下一轮：把 split read-back 改成 capture-safe，使全驻留可在 graph 下运行并复测；据结果再定
   P2（MoE 4.6→≤1.2 ms）与 P3（dense ~3.3→1.8 ms）的投入比例。
 
+## 62. cache=20000 的寻址 regime（2026-12-11 round 49）
+
+`--no-cuda-graph` + nsys（排除 capture 干扰）对比 cache 19700 与 20000 的 MoE decode 内核：
+
+| cache | down<1/2> 合计 | down med | gate_up 合计 | gate_up med | MoE 合计 |
+|---|---|---|---|---|---|
+| 19700 | 68.8 + 58.1 ms | 20.4 / 19.7 µs | 67.1 + 44.4 ms | 16.9 / 20.3 µs | **238 ms** |
+| 20000 | 155.8 + 113.1 ms | 78.6 / 79.8 µs | 71.8 + 51.4 ms | 38.3 / 41.1 µs | **392 ms (+65%)** |
+
+更多专家驻留（29885/30720 vs 29260/30720）反而让 **内核中位耗时翻 2–4 倍**，说明 pool 变大后引擎落到了另一套
+寻址/发布形态（per-expert offset 表 indexed 视图 vs 仿射视图）——这与端到端 103.6 vs 106.2 t/s 的对照一致。
+
+因此 P2 的“全驻留 → 去 host 尾部 → 180”路线当前被三件事叠加阻断：
+1) capture 期 `fetch_ids_only()` 同步；2) pool 容量差 ~1 GB；3) 全驻留触发更慢的寻址 regime。
+
+下一步二选一（下一轮评估）：A. 追查 regime 切换条件（`pinned_`/`ring_view_on_`/bank 发布路径），争取在全驻留时
+保持仿射寻址；B. 承认 36 GB/24 GB 的流量下限，转 P3（dense 2.5–3.3 ms 的确定性优化）并把“是否允许更小的重编码工件”
+作为可行性问题提交给用户。当前只用 env/默认路径做实验，生产工件与参考路径未受影响。
+

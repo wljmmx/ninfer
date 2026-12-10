@@ -817,6 +817,18 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.50">
+  <div class="body"><div class="t"><span class="id">S1.50</span>P2 全驻留路线被“寻址 regime”卡住：cache=20000 的 MoE 内核中位数反而翻 2–4 倍</div>
+  <div class="d">用 <code>--no-cuda-graph</code> + nsys 对比两档 cache（避免 graph capture 干扰）：<br>
+  · cache 19700：down 1560 inst 68.8 ms（med 20.4 µs）、gate_up 67.1（16.9）、down 58.1（19.7）、gate_up 44.4（20.3）⇒ MoE 合计 238 ms；<br>
+  · cache 20000：down **155.8 ms（med 78.6 µs）**、gate_up 71.8（38.3）、down **113.1（79.8）**、gate_up 51.4（41.1）⇒ MoE 合计 **392 ms（+65%）**。<br>
+  即“更多专家驻留”并没有免费午餐：pool 变大后引擎切到另一套寻址/发布形态（更可能是 per-expert offset 表的 indexed 形态而非
+  仿射视图），每个 block 的中位耗时直接翻倍；这也解释了 cache=20000 端到端只有 103.6 t/s（对照 106.2）。
+  所以“全驻留 → 去尾部 → 180”的链条目前有三个卡点叠加：capture 期同步、pool 差 1 GB、以及全驻留触发更慢的寻址 regime。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
