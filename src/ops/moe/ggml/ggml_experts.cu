@@ -82,9 +82,9 @@ namespace {
 // offsets, index to packed order: `ops/moe/kernels/cuda/groupwise_int/grouping.cu`), and the row cap
 // reuses its `GroupedPlan::columns` policy (32 columns below 768, 64 at or above; the same threshold
 // list as `routed_swiglu/cuda/q4_q5/shapes/h2560_i640_e512_k10/dispatch.cpp`).
-constexpr int kGroupedFirstTokens = 47;  // the integer path's own grouped/decode threshold
-constexpr int kGroupedShapeExperts = 512;
-constexpr int kGroupedShapeTopK    = 10;
+constexpr int kGroupedFirstTokens = 47;
+constexpr int kGroupedExpertCapacity = 512;
+constexpr int kGroupedTopKCapacity = 16;  // the integer path's own grouped/decode threshold
 
 int row_block_from_env() noexcept {
     static const int value = [] {
@@ -99,9 +99,23 @@ int row_block_from_env() noexcept {
 
 // The grouping kernels are written against one (experts, top_k) shape; anything else keeps the
 // per-row item rather than reading past a table.
+// The grouped form is written for the two GGML expert geometries the artifact lines use:
+// Qwen4Exp (H=2560, E=512, K=10) and Qwen4-35B-A3B (H=2048, E=256, K=8). The 35B geometry stays
+// opt-in for now: its scalar grouped kernels measured *slower* than the item launches at prefill
+// (661 vs 1020 tok/s on a 1303-token prompt), so D3.4's K-quant MMA form has to land before the
+// grouped scheduling earns its keep there. `NINFER_GGML_GROUPED_H2048=1` enables it for that work.
 bool row_block_applies(int top_k, int experts, int tokens) noexcept {
-    return row_block_from_env() > 1 && tokens >= kGroupedFirstTokens &&
-           experts == kGroupedShapeExperts && top_k == kGroupedShapeTopK;
+    static const bool h2048_grouped = [] {
+        const char* value = std::getenv("NINFER_GGML_GROUPED_H2048");
+        return value != nullptr && *value != '\0' && std::strtol(value, nullptr, 10) != 0;
+    }();
+    const bool known_shape = (experts == 512 && top_k == 10) ||
+                             (h2048_grouped && experts == 256 && top_k == 8);
+    return row_block_from_env() > 1 && tokens >= kGroupedFirstTokens && known_shape;
+}
+
+moe_cuda::ShapeKind grouped_shape_kind(int hidden) noexcept {
+    return hidden == 2048 ? moe_cuda::ShapeKind::H2048 : moe_cuda::ShapeKind::H2560;
 }
 
 int grouped_tiles(int top_k, int tokens) noexcept {
@@ -1294,8 +1308,8 @@ __global__ void routed_swiglu_down_reduce_kernel(const float* contrib, int hidde
                                                  MoeEpilogue mode, void* out_any, int out_fp32) {
     const int token = blockIdx.x;
     const int tid   = threadIdx.x;
-    __shared__ std::int32_t columns[kGroupedShapeTopK];
-    __shared__ float weights[kGroupedShapeTopK];
+    __shared__ std::int32_t columns[kGroupedTopKCapacity];
+    __shared__ float weights[kGroupedTopKCapacity];
     if (tid < top_k) {
         columns[tid] = inverse[token * top_k + tid];
         weights[tid] = coefficients[token * top_k + tid];
@@ -3212,11 +3226,10 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
             plan.columns = block; // a job's rows: the integer path's `columns`, not a new knob
             const ExpertRoutes routes{ids, coefficients};
             const CudaExecutionView grouping{stream, 0, Device{}};
-            moe_cuda::groupwise_int::launch_group_count_scan(routes, subset, plan,
-                                                             moe_cuda::ShapeKind::H2560, groups,
-                                                             grouping, nullptr);
-            moe_cuda::groupwise_int::launch_group_index(routes, moe_cuda::ShapeKind::H2560, groups,
-                                                       grouping);
+            const auto shape_kind = grouped_shape_kind(hidden);
+            moe_cuda::groupwise_int::launch_group_count_scan(routes, subset, plan, shape_kind,
+                                                             groups, grouping, nullptr);
+            moe_cuda::groupwise_int::launch_group_index(routes, shape_kind, groups, grouping);
             if (ws != nullptr) { ws->tables_grouped = true; }
         }
     }
@@ -3685,12 +3698,12 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
         if (grouped) {
             (void)cudaMemcpyAsync(&actual, groups.info, sizeof(int), cudaMemcpyDeviceToHost, stream);
             (void)cudaStreamSynchronize(stream);
-            std::int32_t offsets[kGroupedShapeExperts + 1];
+            std::int32_t offsets[kGroupedExpertCapacity + 1];
             (void)cudaMemcpy(offsets, groups.offsets, sizeof(offsets), cudaMemcpyDeviceToHost);
-            for (int e = 0; e < kGroupedShapeExperts; ++e) {
+            for (int e = 0; e < kGroupedExpertCapacity; ++e) {
                 if (offsets[e + 1] > offsets[e]) { ++used; }
             }
-            routed  = offsets[kGroupedShapeExperts];
+            routed  = offsets[kGroupedExpertCapacity];
             down_mb = double(used) * double(hidden) * double(banks.down.row_bytes) / 1e6;
         } else {
             // Decode / small-T form: one job per route and every route names its own expert, so the

@@ -1121,3 +1121,33 @@ Rows=2/4/8 → **167.8 / 190.1 / 167.8 µs**，仍慢于默认 slot-loop 146–1
 - **D3.4b**：把 `gate_up_mma_applies`/`down_mma_applies` 放开到类型 0/1/2；复用 grouped 调度
   （job = 专家 + 行 run）、w64、末尾 reduce，与 native 预填同一条路径。
 - **D3.4c**：数值对齐 item 路径（同 prompt 对比 logits/ids），然后测 4K prefill；目标 ≥9k、尽量 12k。
+
+## 27. 预填带宽地面与 35B grouped 实验（2026-12-10 round 11）
+
+### 27.1 grouped/MMA 骨架已参数化到 H2048
+
+GGML grouped/MMA 预填原先写死 Qwen4Exp 几何（`row_block_applies` 要求 E=512/K=10、grouping 固定
+`ShapeKind::H2560`、`kGroupedShapeExperts/TopK` 常量），35B（H2048/E256/K8）从不进入 grouped 分支。
+本轮已参数化：
+- `row_block_applies` 接受两种已知几何，35B 由 `NINFER_GGML_GROUPED_H2048=1` 开启（默认关，见 27.2）；
+- grouping 传入的 `ShapeKind` 按 hidden 选择（`grouped_shape_kind`：2048→H2048，否则 H2560）；
+- 容量常量改名 `kGroupedExpertCapacity=512` / `kGroupedTopKCapacity=16`。
+
+### 27.2 scalar grouped 预填实测：更慢，默认回退 item
+
+1303-token prompt：grouped 预填 **661 tok/s** vs item **1020 tok/s**（decode 与预填数值均无回退）。
+scalar grouped 在该几何并行度不足、调度开销更大；默认保持 item 路径，grouped 仅作 D3.4 MMA 形态
+（需要 job/grouping 表）的骨架。
+
+### 27.3 预填带宽地面（关键结论）
+
+- 1303-token 预填：40 层 × 11.3 ms ≈ 906 ms GPU（nsys 90.6% 为 GGML item 专家内核）；
+- 每层专家字节 = 19.92 GiB / 40 ≈ **510 MB**（host 常驻 → PCIe）；11.3 ms/层 ⇒ ≈ **46 GB/s**，
+  已接近 host→device 传输实际上限；
+- 4K prompt 每层同样 510 MB，总 ≈ 20 GB ⇒ 传输地面 **≈435 ms → 9.4k tok/s**，与 q4native 4K 实测
+  **9.40k** 完全吻合；
+- 因此 9k/12k 的瓶颈不是带宽，而是 **item 路径随 token 线性增长的计算**（5.1K prompt 实测仅 1.17k）。
+
+⇒ D3.4 的 K-quant MMA 预填（权重一次进 shared、tensor-core 摊薄每 token 计算、与传输重叠）是达标
+唯一路径；对 K-quant 用 f16 解码 + `mma_f16` 与用 int8 解码 + `mma_s8` 两条都可，选择与现有
+`gate_up_f16_item`/`down_mma_item` 骨架最接近的实现先行。

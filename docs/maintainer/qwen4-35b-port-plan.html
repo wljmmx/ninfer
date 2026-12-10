@@ -269,6 +269,33 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.15" checked>
+  <div class="body"><div class="t"><span class="id">S1.15</span>35B grouped 预填实验：scalar grouped 反而更慢（已按 env 收口）</div>
+  <div class="d">把 35B 几何（H2048/E256/K8）接入 GGML grouped/MMA 预填的公共骨架：<code>row_block_applies</code>
+  不再写死 512/10、grouping 的 <code>ShapeKind</code> 按 hidden 选择（H2048/H2560）、
+  <code>kGroupedExpertCapacity/TopKCapacity</code> 取代形状常量。随后实测 scalar grouped 预填。</div>
+  <div class="ev"><b>实测</b>（1303-token prompt）：grouped 预填 <b>661 tok/s</b>，item 路径 <b>1020 tok/s</b>
+  ⇒ scalar grouped 在该几何更慢（并行度/调度开销），默认回退 item；grouped 由
+  <code>NINFER_GGML_GROUPED_H2048=1</code> 开启，仅供 D3.4 MMA 形态使用。默认 prefill 1.02k / decode ~55–60
+  与修复前一致（无回退）。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
+  <input type="checkbox" data-id="S1.16" checked>
+  <div class="body"><div class="t"><span class="id">S1.16</span>预填带宽地面：9k 必须消除逐 token 计算，而非加带宽</div>
+  <div class="d">核算 1303-token 预填：40 层 × 11.3 ms ≈ 906 ms GPU（nsys），每层专家字节 19.92 GiB/40 ≈
+  <b>510 MB</b>（host 常驻经 PCIe/H:），即实际约 <b>46 GB/s</b> —— 已是 host→device 传输上限附近。
+  4K prompt 每层同样 510 MB，总 ≈20 GB：传输地面 ≈ 20 GB / 46 GB/s ≈ <b>435 ms → 9.4k tok/s</b>，
+  与 q4native 4K 实测 9.40k 完全吻合。</div>
+  <div class="ev">⇒ 9k/12k 的瓶颈是 **item 路径的逐 token 计算**（1303 token 时 11.3 ms/层 ≈ 传输地面，
+  但 4K 时同一批权重只需一次传输、计算却随 token 线性增长，实测 5.1K prompt 仅 1.17k）。
+  D3.4 的 K-quant f16/int8 MMA 预填（一次加载权重、tensor-core 摊薄每 token 计算）是达标唯一路径；
+  该结论写入审计 §27。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.14" checked>
   <div class="body"><div class="t"><span class="id">S1.14</span>D3.4 预填分析：瓶颈定位 + 可复用 MMA 路径 + 实施设计</div>
   <div class="d"><b>nsys（1303-token prompt，max-new 1）</b>：prefill 总 GPU 时间约 1.0 s，
