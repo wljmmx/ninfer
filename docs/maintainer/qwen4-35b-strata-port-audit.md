@@ -2031,3 +2031,19 @@ down 单层总耗时 39 µs（ncu 单 launch 18.9 µs），40 层最多省 ~0.25
 写工件：per-expert 对象（gate/up `[512,2048]`、down `[2048,512]`，row_split_k128 三平面）+
 `text/layers/L/moe/experts/e/{gate,up,down}` bindings；其余 objects/components/resources
 （mtp/dflash2/vision、tools/videos 元数据）原样拷贝；门禁后替换唯一工件。
+
+## 53. native 重编码方案回退（2026-12-10 round 40）
+
+按用户要求：native 方案未能在本 session 内跑通（权重通路已验证正确，但 per-expert 图输出全 0，
+根因在家族侧 per-expert 图/product 接线），且改造触及共享执行代码，存在影响 qwen4exp 家族的风险。
+已执行：
+
+- 源码回退到 native 方案前的检查点 `5c39ba30a`（`operands.cpp`、`token_swiglu.cu`、`simt.cuh`、
+  `parameters.cpp`、`ffn.cpp`、`expert_stream.cpp`）；
+- 删除失败 native 工件 7 份（约 241 GB）与临时文件；删除 native 专用工具脚本；
+- 回退后验证：参考 native 工件 `qwen3_6_35b_a3b` decode **228.7 t/s**（cache 19700）恢复正常；
+  生产工件 decode **121.5 t/s**（cache 19700）与之前一致；
+- 正式工件仍为唯一 `qwen4_35b_a3b.ninfer`（含 text+mtp+dflash2+vision），未替换、未删除。
+
+结论：GoGGML block-stream 路径仍是本模型的正式方案（120–125 t/s 平台）；native groupwise-int
+若要重启，需要家族侧 per-expert 图接线与 product 语义的独立设计，不与本 session 的共享代码混改。

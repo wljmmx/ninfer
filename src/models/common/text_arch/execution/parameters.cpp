@@ -655,33 +655,6 @@ public:
         const auto& gate_parent = *gate.parts.at(0).parent;
         const auto& up_parent   = *up.parts.at(0).parent;
         const auto& down_parent = *down.parts.at(0).parent;
-        static const bool bank_debug = std::getenv("NINFER_MOE_BANK_DEBUG") != nullptr;
-        if (bank_debug) {
-            std::fprintf(stderr,
-                         "[mbank] %s fused=%d whole=%d gate=%p up=%p down=%p shape=%llux%llu "
-                         "down_shape=%llux%llu\n",
-                         banks.parameter().c_str(), banks.fused_form(), banks.whole_bank(),
-                         static_cast<const void*>(gate_parent.data),
-                         static_cast<const void*>(up_parent.data),
-                         static_cast<const void*>(down_parent.data),
-                         static_cast<unsigned long long>(gate.shape.at(0)),
-                         static_cast<unsigned long long>(gate.shape.at(1)),
-                         static_cast<unsigned long long>(down.shape.at(0)),
-                         static_cast<unsigned long long>(down.shape.at(1)));
-            const auto dump_role = [&](const char* tag, ExpertBankRole role) {
-                const auto& lay = banks.whole_bank() ? banks.layout(role)
-                                                     : describe_weight_bank(gate_parent.geometry,
-                                                                            {0, 1, 1, 1});
-                std::fprintf(stderr, "[mbank] %s count=%llu rows=%llu row_stride=%llu\n", tag,
-                             static_cast<unsigned long long>(lay.region.count),
-                             static_cast<unsigned long long>(lay.region.rows),
-                             static_cast<unsigned long long>(lay.region.row_stride));
-            };
-            dump_role("gate", ExpertBankRole::Gate);
-            dump_role("up", ExpertBankRole::Up);
-            dump_role("down", ExpertBankRole::Down);
-            std::fflush(stderr);
-        }
         // port (sm_89): exactly the fused form's rule - a bank whose parents hold bytes is resident,
         // a streamed one has none and is described from the artifact. The three banks share one
         // answer: a layer that streams any of them streams all three (the routed expert flows

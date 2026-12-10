@@ -854,13 +854,6 @@ void ExpertStream::attach_split(ExpertCache& cache, std::uint32_t gate_bank,
     // The fused view must stay empty: the operator refuses a request that names both forms at once,
     // and a leftover pointer here would be exactly that request.
     experts_.bank.gate_up = ExpertMatrixDeviceView{};
-    // The split form feeds the operator through the gate/up views; leaving them default is what
-    // made a native Qwen4Exp artifact read an empty bank. down is the same object the bank's down
-    // view names.
-    experts_.gate        = mutable_view(split_index(ExpertMatrixRole::Gate));
-    experts_.up          = mutable_view(split_index(ExpertMatrixRole::Up));
-    experts_.bank.down   = mutable_view(split_index(ExpertMatrixRole::Down));
-
     experts_.bank.count   = count_;
     experts_.bank.device  = cache.pool().device;
     // port (sm_89): the device-admitted ring is wired per run now - ensure_split() calls
@@ -918,13 +911,6 @@ void ExpertStream::rebase_split() {
         view.indexed_storage = pool;
     }
     experts_.bank.gate_up = ExpertMatrixDeviceView{};
-    // The split form feeds the operator through the gate/up views; leaving them default is what
-    // made a native Qwen4Exp artifact read an empty bank. down is the same object the bank's down
-    // view names.
-    experts_.gate        = mutable_view(split_index(ExpertMatrixRole::Gate));
-    experts_.up          = mutable_view(split_index(ExpertMatrixRole::Up));
-    experts_.bank.down   = mutable_view(split_index(ExpertMatrixRole::Down));
-
     experts_.bank.count   = count_;
     experts_.bank.device  = pool.device;
 }

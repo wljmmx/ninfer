@@ -132,27 +132,20 @@ def main() -> int:
             replace[gate_ids[L]] = None
             replace[up_ids[L]] = None
             replace[down_ids[L]] = None
-            for role, obj, rows, geo in (("gate", gu_name, I, gu_geo), ("up", gu_name, I, gu_geo),
-                                         ("down", d_name, H, d_geo)):
-                for e in range(E):
-                    if role == "gate":
-                        start = e * 2 * I
-                        count = I
-                        row_len = H
-                    elif role == "up":
-                        start = e * 2 * I + I
-                        count = I
-                        row_len = H
-                    else:
-                        start = e * H
-                        count = H
-                        row_len = I
-                    # range is [begin, end) in LOGICAL ELEMENTS, not bytes
-                    rng = [start * row_len, (start + count) * row_len]
-                    key = f"text/layers/{L}/moe/experts/{e}/{role}"
-                    new_bindings[key] = {"parts": [{"object": obj, "range": rng}]}
-            for role in ("gate", "up", "down"):
-                new_bindings.pop(f"text/layers/{L}/moe/experts/{role}", None)
+            # Fused parameter names stay; each is a parts list over the fused object so the
+            # loader assembles a split gate / up plane pair from the interleaved expert images.
+            gate_parts = []
+            up_parts = []
+            for e in range(E):
+                gate_parts.append({"object": gu_name,
+                                   "range": [e * 2 * I * H, (e * 2 * I + I) * H]})
+                up_parts.append({"object": gu_name,
+                                 "range": [(e * 2 * I + I) * H, (e + 1) * 2 * I * H]})
+            down_parts = [{"object": d_name, "range": [e * H * I, (e + 1) * H * I]}
+                          for e in range(E)]
+            new_bindings[f"text/layers/{L}/moe/experts/gate"] = {"parts": gate_parts}
+            new_bindings[f"text/layers/{L}/moe/experts/up"] = {"parts": up_parts}
+            new_bindings[f"text/layers/{L}/moe/experts/down"] = {"parts": down_parts}
         print(f"layers converted: {len(layers)}  new objects: {len(new_objects)}")
     finally:
         if args.dry_run or True:

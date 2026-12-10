@@ -22,15 +22,7 @@ struct Q4Codec {
 struct Q5Codec : Q5SimtDecodeAtom {
     static constexpr int kGroupK       = 64;
     static constexpr bool kPackedWord8 = true;
-    static constexpr bool kGateUpPackedWord8        = false;
-    static constexpr bool kGateUpSingleValuePerLane = false;
-    static __device__ __forceinline__ void load_pair(const std::uint8_t* codes,
-                                                     const std::uint8_t* high,
-                                                     const std::uint8_t* scales,
-                                                     std::int64_t group_index, int lane, float& w0,
-                                                     float& w1) {
-        common::Q5ScalarDecodeAtom::load_pair(codes, high, scales, group_index, lane, w0, w1);
-    }};
+};
 
 struct Q6Codec : Q6SimtDecodeAtom {
     static constexpr int kGroupK       = 64;
