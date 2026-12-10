@@ -501,6 +501,25 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.35" checked>
+  <div class="body"><div class="t"><span class="id">S1.35</span>更正：down tile 与线程数不变量被破坏（半行未写）；修正后 v2 = 118.8、base = 112.0，k-split 否决</div>
+  <div class="d">down v4 内核形态是「warp 一行」，因此 <b>tile 必须等于 warps=threads/32</b>
+  （256 线程→8 行）。但此前默认值一度是 <code>tile=16 + threads=128</code>，每个 band 只写了
+  前 8 行，另一半输出未写 ⇒ <b>S1.30–S1.34 的 122–123 t/s 读数无效</b>（与此前 87/111 两次
+  同类 bug 同源）。已把默认修为 <code>dn_tile=8, dn_threads=256</code>（v4 warp=row）并用
+  ids 前缀校验。</div>
+  <div class="ev"><b>修正后实测</b>（cache 19700 + 布局默认，64-token decode）：<br>
+  · <b>base（不开 v2）= 112.0 t/s，ids 与基线逐位相同（64/64）</b>；<br>
+  · <b>v2（UP/DOWN_V2）= 118.8 t/s，ids 前 25/64 与基线相同</b>（此后为 ULP 累加顺序漂移）；<br>
+  · <b>k-split</b>（K 切两半写 partial + combine，<code>NINFER_GGML_KSPLIT=1</code>，device global
+  192 KiB）：<b>80.2 t/s</b>、id 前缀 1 ⇒ 明显更慢且数值更偏，<b>否决</b>（代码保留为实验臂）。<br>
+  ⇒ 真实收益：布局两刀 +80%（68→112，ids 逐位一致），v2 再加 ~6%（→118.8）。此前 123.2 的
+  「+81%」应更正为 <b>+74%（至 118.8）</b>。下一步：小内核合并、v2 数值门禁；MoE 的
+  long-scoreboard 需要真正的 k 并行 load 设计而非 partial 拆分。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
   <div class="d">同一 binary 跑仓库既有 qwen4exp 系参考 artifact

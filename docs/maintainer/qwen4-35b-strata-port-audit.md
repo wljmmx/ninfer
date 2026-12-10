@@ -1627,3 +1627,29 @@ ULP 漂移放大，待 logits/PPL 门禁）。
 
 当前状态不变：cache 19700 + 布局默认 + `UP_V2/DOWN_V2=1` = **123.2 t/s**（base 111.6；
 v2 ids 仅首 token 与基线相同，待 logits/PPL 门禁）。
+
+## 43. 更正：down tile/threads 不变量与真实读数（2026-12-10 round 27）
+
+### 43.1 bug
+
+down v4 内核是「warp 一行」形态，故 **tile 必须等于 warps = threads/32**（256 线程 → 8 行）。
+默认值一度为 `dn_tile=16, dn_threads=128`（4 warps）：每个 16 行 band 只写了前 8 行，
+另一半输出从未写入 ⇒ **S1.30–S1.34 的 122–123 t/s 读数无效**。这是本 campaign 第三次同类
+「写行数不符」bug（前两次 87 t/s、111 t/s 已作废）。
+
+### 43.2 修正后实测（cache 19700 + 布局默认，64-token decode，ids 前缀校验）
+
+| 路径 | decode | ids 前缀 |
+|---|---|---|
+| base（无 v2） | **112.0 tok/s** | **64/64（逐位一致）** |
+| v2（UP/DOWN_V2） | **118.8 tok/s** | 25/64（其后 ULP 漂移） |
+| v2 + k-split（`NINFER_GGML_KSPLIT=1`，device global 192 KiB partial） | **80.2 tok/s** | 1/64 ⇒ **否决** |
+
+### 43.3 结论
+
+- 真实收益：布局两刀（4 KiB slot + seat 借用）68 → 112（+65%），v2 再 +6% → 118.8；
+  此前「+81%（123.2）」应更正为 **+74%（118.8）**。
+- k-split(partial 拆分) 更慢：两段 kernel + combine 的额外 launch 与 partial 流量超过了
+  并行 load 的收益；MoE 的 long-scoreboard 需要「同一 warp 内更多独立 load」的设计，
+  而不是跨 CTA 拆 K。
+- 下一步：小内核合并、v2 数值门禁（logits/PPL），再回到 prefill 与 MTP/DFlash2/vision。
