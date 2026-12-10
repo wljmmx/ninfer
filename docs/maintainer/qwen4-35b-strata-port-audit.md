@@ -1343,3 +1343,34 @@ Rows 行累加器并存；q6_K 侧在加载期补 padding（数值不变）后�
   经查是写行数减半的 bug（只写了 8/16 行），已作废并回退。
 - 结论：**瓶颈不在 launch 形状，在 group dot 的标量 nibble 解包 + 加载宽度**；这正是
   q4native/sparse_moe 的 128-bit plane 布局 + 向量化解包要解决的问题。
+
+## 34. 参考实测与方向收敛（2026-12-10 round 18）
+
+### 34.1 同引擎的 qwen4exp 系参考
+
+参考 artifact：`R:\model\qwen3_8_flash_next_iq3xxs\qwen3_8_flash_next_iq3xxs_v6.ninfer`
+（29.82 GB，groupwise/native 专家 + 既有 token 内核）。campaign gate 环境
+（`NINFER_UPLOAD_TURNS=8 UPLOAD_STAGE=1 EXPERT_LAYER_WINDOW=1 MOE_ROW_BLOCK=64
+BUDGET_EXPERT_MB=15000`）：
+
+| 项 | 值 |
+|---|---|
+| decode | **79.2 tok/s** |
+| prefill（57-token prompt） | 68.6 tok/s |
+
+同一 binary、同一机器上我们的 GGML 35B artifact：decode **67.6 tok/s**。
+
+### 34.2 ncu 单 launch（V2 down）
+
+duration 271.7 µs、SM throughput 55.1%、L2 sector hit 60.3%、DRAM read 72.6 MB。该样本是
+第一个匹配 launch（含 prefill 阶段），比例仅作量级参考；但它排除了"内核空闲/带宽为 0"的假设：
+SM 与 L2 都在工作。
+
+### 34.3 方向收敛
+
+- 本轮所有 launch 形状实验（一 warp 两行、Rows-ILP 重排、up/down tile+threads 扫描）均为 ±0 或 −7%，
+  且一次"87 tok/s"的读数是写行数减半的 bug（已回退）。
+- 同引擎参考也只有 79 t/s，而 q4native 同几何曾 170.9 t/s ⇒ 180 目标的差距主要在 **专家权重编码
+  与内核族（groupwise token kernels）+ segment 数**，不在机器或 launch 形状。
+- 下一步：按 `token_swiglu.cu` 的 `token_gate_up`/`token_down` 结构，为 K-quant 写"每层一次 launch"
+  的 token 内核（Rows-ILP、uint4 载入、q6_K 补 padding 到 224 B），并同时削减 segment（驻留/预取）。

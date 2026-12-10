@@ -357,6 +357,24 @@ a:hover{text-decoration:underline}
   当前 V2 为 opt-in、与基线持平（~66–68 tok/s），默认路径不变。</div></div>
   <span class="chip wip">进行中</span>
 </div>
+
+<div class="item done">
+  <input type="checkbox" data-id="S1.26" checked>
+  <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
+  <div class="d">同一 binary 跑仓库既有 qwen4exp 系参考 artifact
+  <code>R:\model\qwen3_8_flash_next_iq3xxs\qwen3_8_flash_next_iq3xxs_v6.ninfer</code>（29.82 GB，
+  groupwise/native 专家 + 既有 token 内核），campaign gate 环境
+  （<code>UPLOAD_TURNS=8/STAGE=1/EXPERT_LAYER_WINDOW=1/MOE_ROW_BLOCK=64/BUDGET_EXPERT_MB=15000</code>）：
+  <b>decode 79.2 tok/s</b>、prefill 68.6（短 prompt）。同机同引擎，我们的 GGML 35B artifact decode 67.6
+  ⇒ 既有"参考处理"在同一引擎上也只是 ~79 t/s 量级；而 q4native 同几何 artifact 曾 170.9 t/s
+  ⇒ 180 目标的差距主要在 <b>专家权重编码/内核族与 segment 数</b>，不在机器。</div>
+  <div class="ev"><b>ncu（V2 down 单 launch）</b>：271.7 µs、SM 55.1%、L2 hit 60.3%、DRAM read 72.6 MB
+  （该样本含 prefill 段，仅作量级参考）。<b>方向收敛</b>：不再做 launch 形状微调（本轮全 ±0），
+  直接按 <code>token_swiglu.cu</code> 的 <code>token_gate_up</code>/<code>token_down</code> 结构为 K-quant 写
+  "每层一次 launch" 的 token 内核（Rows-ILP、uint4 载入、q6_K 补 padding 到 224 B），并同步削减
+  segment（驻留/预取）。</div></div>
+  <span class="chip done">完成</span>
+</div>
 <div class="item done">
   <input type="checkbox" data-id="S1.15" checked>
   <div class="body"><div class="t"><span class="id">S1.15</span>35B grouped 预填实验：scalar grouped 反而更慢（已按 env 收口）</div>
