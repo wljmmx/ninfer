@@ -1245,3 +1245,36 @@ fc_embedding/fc_hidden 的分割顺序、hc 注入、draft KV 的 q8/attention �
 覆盖 2 KB 连续段，天然 coalesced）、x 在 shared 暂存一次、q4_K/q5_K/q6_K 各自 decode、gate/up 与
 down 各一次 launch（有效 route 掩码，无效 route 直接跳过），先以 MoE ≤3 ms 为阶段性验收。
 prefill 端的同类工程见 S1.14/S1.16（K-quant MMA，9k 目标）。
+
+## 31. decode-v2 内核与 GPU 空闲定性（2026-12-10 round 15）
+
+### 31.1 decode-v2 内核
+
+`ggml_decode_gate_up` / `ggml_decode_down`：warp 一行输出、32 lane 各摊一个 32 值组（整行编码约
+2 KB 连续读、coalesced）、x（gate/up）或该 token 的 top_k 产品行（down）一次进 shared、down 在 CTA
+内按 slot 折叠系数后直接写输出（无 contrib/reduce 额外 launch）。
+
+数值自检（`NINFER_V2_SELFCHECK=1`）：内核内逐组与已验证的 `dot32_at` 参考比较，发现并修复两处布局错误：
+- q5_K 的 ql 基址应为 `block+48`（原为 `block+16`，落在 qh 区）；
+- q6_K 的 32 值组字节偏移应为 `32*(qg&1)`（原为 `qg<2?0:32`，把 qg=1/2 弄反）。
+修复后 gate(q4_K/q5_K) 与 down(q5_K/q6_K) 自检均 0 失配。24-token ids 与基线逐位相同到第 22 个 token，
+第 23 个因 fma 顺序差 1 ULP 翻转（数学正确、仅累加顺序差异）。
+
+速度（cache 19700，48–64 token decode，多次）：v2 58.4–67.9 vs base 51.4–56.7，约 **+7–18%**。
+默认关闭（`NINFER_GGML_UP_V2` / `NINFER_GGML_DOWN_V2`），以保住既有 ids 门禁基线。
+
+### 31.2 decode 定性更新：GPU 空闲 98%（推翻 §30.4 的 GPU-bound 判读）
+
+`nvidia-smi dmon -s pucvmet` 在 240-token、约 54 tok/s 的 decode 期间采样 12 s：
+SM 利用率 **2–3%**、显存利用率 **7–18%**、功耗 **22–24 W**、PCIe 收/发 **~10 MB/s**。
+
+结合 `[stage] round`（host_submit 0.5 ms、wait 19 ms）与 host 线程的 `[pivot] materialise` /
+`[stage-sum]`：每 token 的 19 ms 是 **host/device 逐段同步等待链**（每层 3 段 × 40 层 ≈ 120 个
+submit/wait 回合），不是内核吞吐、也不是带宽。§30.4 依据内核表把 decode 判为 GPU-bound 的结论
+被这组数据修正。
+
+### 31.3 下一步
+
+180 tok/s = 5.5 ms/token 的主攻方向改为消除逐段等待：每层一次 submit、批量提交、预测/环形预取
+（v13 的 route-driven upload 思路），并用 nsys CUDA API 轨迹定位 120 次等待的具体调用点（S1.24）；
+内核侧的 v2（+15%）保留为并行收益。
