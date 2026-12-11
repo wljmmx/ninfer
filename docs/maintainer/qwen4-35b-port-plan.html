@@ -1683,6 +1683,21 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="T1.5" checked>
+  <div class="body"><div class="t"><span class="id">T1.5</span><b>mma16 相位剖面：权重解码占 64%；L2 预取中性；prefill 实为 GPU-paced</b></div>
+  <div class="d">ncu 在本机对大 smem 内核仍不可用，改用内核内 clock64 探针（已回退）：gate_up_mma16 的
+  相位 = x staging 13% / <b>权重解码 64%</b> / wmma 19% / epi 2%。解码每 layer-chunk 处理 5.37 亿个值
+  （301 MB encoded），实测 0.68 ms/launch vs 带宽下界 0.30 ms、指令下界 46 µs ⇒ <b>延迟受限</b>。
+  对下一 K block 做 `prefetch.global.L2`：探针里 wdec −8…−13%，但墙持平（3.80k），已回退。</div>
+  <div class="ev">结构发现：prefill 实际走 split 路径（每层 ids D2H + sync + ensure）。用
+  <b>NINFER_MOE_RESIDENT=1</b> 强制 resident all-route 分支后 route/ensure 归零、24-id 仍逐位一致，
+  但墙不变（f32 2.81k / mma16 3.80k）⇒ ids 回读没有净伤害，它等的是本来就要等的 GPU drain；
+  `[ffn]` 的 shared 桶 5.3–7.7 ms/layer 随 MoE 内核时间同步下降 ⇒ prefill 是 GPU/串行 paced。
+  下一步：拆 routed_swiglu 的 5–7 ms 桶；编码块 cp.async/寄存器 prefetch 解码流水线。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.92" checked>
   <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>
   <div class="d">为省 x staging 的跨 n-tile 重复，把 CTA 的 n 覆盖 32→64（两个权重相位共享 staged x）。

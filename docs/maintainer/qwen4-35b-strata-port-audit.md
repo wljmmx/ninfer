@@ -3766,3 +3766,57 @@ kernel" 的问题）看 TensorPipe 利用率、smem bank conflict、achieved occ
 prefetch 流水线、cp.async 编码块 staging，还是换 M/N 映射。
 
 基线未动：4K prefill mma16 **3.78k**（回退后复测），f32 默认路径门禁不变。
+
+## 117. mma16 的相位剖面、L2 预取（中性）与 resident 分支的发现（round 105）
+
+ncu 在本机对这些大 smem 内核仍然 "Failed to prepare kernel for profiling"（application replay
+也一样），改用内核内 `clock64` 相位计数器（临时探针，测完回退）。
+
+### 117.1 gate_up_mma16 的相位占比（1024-token chunk，每 launch 聚合）
+
+| 相位 | 周期（聚合） | 占比 |
+|---|---|---|
+| x 行 staging（global bf16→f16） | ~54 M | 13% |
+| **权重解码（encoded GGML 块→f32→f16 进 smem）** | **~255–265 M** | **64%** |
+| wmma（16×16×16 × kBlock/16 × 2 bank） | ~78 M | 19% |
+| epilogue | ~7 M | 2% |
+
+⇒ mma16 的第一瓶颈不是张量核，而是**每 pass 把专家权重从 encoded 块解码**：每 layer-chunk
+2048 CTA × 8 K block × (2 banks × 64 行 × 256 值) = **5.37 亿个值**被解码成 f16；对应 encoded
+字节 301 MB/layer-chunk。按 HBM 1008 GB/s 的纯带宽下界是 0.30 ms/launch，实测解码 ~0.68 ms
+（探针对齐 128 SM），即 **~2.3× 于带宽下界、且远高于指令下界（~46 µs）** ⇒ 解码是**延迟受限**
+（每个线程串行的字节/scale 依赖读 + 低 MLP），不是算术受限。
+
+### 117.2 否证：下一 K block 的 L2 预取（`prefetch.global.L2`）
+
+在解码循环里对 `kb+1` 的同批行发 2 条 L2 prefetch：探针里 `wdec` 从 ~255–265 M 降到
+**~237–251 M（−8…−13%）**，但 4K 墙 **3.80/3.80k（与基线 3.76–3.79k 持平）**：探针同步开销与
+预取指令成本把收益吃掉。⇒ 已回退。真正的解法要么是编码块 `cp.async` 批量进 smem 再解码，
+要么寄存器 prefetch 流水线（下一轮）。
+
+### 117.3 结构性发现：prefill 走的是 split_moe_ffn，而不是 resident 分支
+
+在 `NINFER_HOST_LEG_PREFILL=1` 下，prefill 仍走 split 路径：每层 `fetch_ids_only`（D2H 32×N ids +
+`cudaStreamSynchronize`）再 `ensure()` 做 host 放置。用 **`NINFER_MOE_RESIDENT=1`** 强制走
+resident all-route 分支（跳过 ids 回读、sync 与 ensure）后实测：
+
+| 配置（4K prefill） | split 路径（默认） | resident 分支（强制） |
+|---|---|---|
+| f32 grouped | 2.82k | 2.81k |
+| mma16 | 3.78–3.81k | 3.80–3.81k |
+| 24-id（f32） | 逐位匹配 | **逐位匹配** |
+| `[ffn]` 分桶 | route 3–5 ms/layer（GPU drain） | **route/ensure = 0**，全部记在 `shared` 5.3–7.7 ms |
+
+⇒ ①每层 ids 回读+sync 并没有额外伤害，因为它等的是本来就要等的 GPU（drain），墙由 GPU 侧决定；
+②resident 强制下 24-id 仍逐位一致 ⇒ 该分支在本 artifact 上与 split 路径数值等价；
+③`[ffn]` 的 `shared` 桶（`routed_swiglu` 调用到返回，5.3–7.7 ms/layer）随 MoE 内核时间下降
+而下降（f32→mma16 墙降 368 ms ≈ MoE 内核降幅）⇒ 这 5–7 ms 是**排空的 MoE GPU 等待 + 提交**，
+prefill 仍是 GPU/串行 paced，而不是 host 计算 paced。
+
+### 117.4 下一轮
+
+1. 在 `routed_swiglu` 的 grouped 分派里加 env 打点，拆开 `shared` 桶（提交/group 内核/等待），
+   确认 5–7 ms 里有多少是 GPU 真忙、多少是空转；
+2. 权重解码的延迟问题：编码块 **cp.async 批量 staging 到 smem 再解码**（需要小 smem 方案），
+   或寄存器 prefetch 流水线——这是 mma16 下一档（64% 相位）的唯一大杠杆；
+3. decode 180 线仍未动，下一阶段单独立项。
