@@ -366,6 +366,35 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
     if (pool_from_split) {
         core::report_device_split(split, free_bytes);
         requested = split.pool_bytes;
+    } else if (std::getenv("NINFER_ALLOW_OVERSIZED_POOL") == nullptr) {
+        // The fit ceiling is the same arithmetic the split uses for the auto pool
+        // (free - KV - startup headroom), but without the split's measured-pinned value: a caller
+        // that names 19000 MiB on a 24 GiB card is asking for more than the 16000 default and that
+        // is legitimate; a caller that names more than the device has left is the oversubscription
+        // that made WDDM page the pool back to host memory on 2026-12-11 (100% GPU at ~100 W,
+        // every kernel stalled, prefill ~100x slower, and - with the mapped host tier pinned -
+        // two hard machine crashes). Clamp to the ceiling; the escape hatch keeps an intentional
+        // oversubscription experiment possible.
+        const std::uint64_t reserved =
+            static_cast<std::uint64_t>(split.kv_bytes) + static_cast<std::uint64_t>(split.safety_bytes);
+        const std::uint64_t ceiling =
+            free_bytes > reserved ? static_cast<std::uint64_t>(free_bytes) - reserved : 0;
+        if (requested > ceiling) {
+        // A named pool is normally never second-guessed, but a pool larger than what the device can
+        // hold after the KV arena and the startup headroom makes WDDM page the pool back to host
+        // memory: 100% GPU utilisation at ~100 W, every kernel stalled, prefill ~100x slower, and -
+        // with the mapped host tier pinned as well - the machine went down twice on 2026-12-11. The
+        // auto split already leaves that headroom, so a named budget is clamped to it; the escape
+        // hatch keeps an intentional oversubscription experiment possible.
+            std::fprintf(stderr,
+                         "[budget] named expert cache %llu MiB exceeds the %llu MiB the device can "
+                         "hold after KV and the startup headroom; clamping "
+                         "(NINFER_ALLOW_OVERSIZED_POOL=1 keeps the request)\n",
+                         static_cast<unsigned long long>(requested >> 20),
+                         static_cast<unsigned long long>(ceiling >> 20));
+            std::fflush(stderr);
+            requested = static_cast<std::size_t>(ceiling);
+        }
     }
     // The VMM reservation is the growth ceiling. Reserve the auto-sized maximum even when the
     // caller pinned a smaller live pool: the L1 slow dial's upward steps then map segments from the

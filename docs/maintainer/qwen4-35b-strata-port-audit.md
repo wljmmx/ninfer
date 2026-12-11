@@ -4748,3 +4748,47 @@ opt-in 组合（`NINFER_GGML_GROUPED_MMA16=1` 及其 RT）为已记录的 f16 �
 4. decode split 扫描（`NINFER_QSA_DECODE_SPLITS` 8/16/32/64）在 19000 下为 83.2–85.3，**无差异**
    ⇒ decode 当前瓶颈不是 attention 并行度，而是专家覆盖（cache 缩小后 host 读取增多），
    后续 decode 工作应以"减少 per-token expert 读取/融合内核"为主。
+
+## 136. VRAM 超订防护落地（round 123）
+
+### 136.1 改动
+
+`expert cache sizing`（model_instance.cpp）：命名预算（`NINFER_EXPERT_CACHE_MB`）此前"绝不二次
+猜测"，因此显式的 20000 MiB 可以超过设备真实余量（weights+KV+startup headroom 之后只剩 ~18900 MiB），
+触发 §135 的 VRAM 换页/卡死。现在：
+
+```
+ceiling = free_bytes_after_weights - split.kv_bytes - split.safety_bytes
+if (requested > ceiling && !NINFER_ALLOW_OVERSIZED_POOL) clamp + 打印 [budget] 行
+```
+
+- 逃逸开关 `NINFER_ALLOW_OVERSIZED_POOL=1` 保留（有意的超订实验）；
+- 自动预算路径（`kExpertCacheAuto`）不变；split 上的 16000 默认也不变；
+- 只影响"命名预算超过真实余量"这一个原本会卡死/死机的场景。
+
+### 136.2 验证（同机、4K prompt、host-leg+MMA16 默认）
+
+| 命令 | 结果 |
+|---|---|
+| `NINFER_EXPERT_CACHE_MB=20000`（旧：>10 分钟卡死） | clamp 到 **18900 MiB**，墙 13.6 s，prefill **2.47k** |
+| `NINFER_EXPERT_CACHE_MB=24000` | clamp 到 18900 MiB，墙 12.4 s，prefill **2.66k** |
+| `NINFER_EXPERT_CACHE_MB=19000`（两次） | prefill **2.62 / 2.72k**、decode **84.2**、280-token prefill 727 |
+| PPL（clamped 20000） | **2.645703 / 14.093349**（不变） |
+| 24-token ids | `760 1156 … 471`（f16 口径确定性参照） |
+
+### 136.3 推荐配置（当前机器可安全跑）
+
+```
+NINFER_EXPERT_CACHE_MB=19000        # 或省略走 family 默认 19000；20000 会被自动 clamp 到 18900
+NINFER_HOST_LEG_PREFILL=1           # 触发 family 默认：host freeze + grouped + MMA16
+# 或显式 NINFER_GGML_GROUPED=1 NINFER_GGML_GROUPED_MMA16=1
+# prefill chunk 1024；若要回到 3.8k/114，需要先释放桌面 VRAM（浏览器等），让 20000 不再超订
+```
+
+### 136.4 未解决/下一步
+
+- 若要拿到旧健康期的 **3.8k prefill / 114 decode**：需要桌面 VRAM 回到 ~0.9 GiB（关浏览器/
+  桌面程序）或换专用机；当前 18900 的稳定值是 **2.7k / 84**；
+- decode 的 1.55×->目标 180 仍有距离：split 并行无收益（§135.3），下一步按"减少 per-token
+  专家读取/融合内核"走；
+- prefill 目标 9k：仍需要 §128.4 的大 chunk QSA 几何与 MoE 权重站定路线（数周）。
