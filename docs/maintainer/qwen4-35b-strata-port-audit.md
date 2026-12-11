@@ -2665,3 +2665,24 @@ disabled`，所以 allow_direct 不是瓶颈。合并“144 MB 常驻 + 741 t/s�
 （设备可见槽别名 + GPU host 腿读取、不 fill），属引擎级改造。WARM_DIRECT 开关保留（env 隔离、无副作用），
 记录为已试无效。
 
+## 80. upload 深度与 prefill 带宽上限（2026-12-11 round 67）
+
+upload staging A/B（default，短 4K prompt）：base 735.1 / decode 100.8；TURNS 16/32 → 730.3/730.9；
+AHEAD 8 → 730.3；PREPARE 0 → 729.0。**预填深度不是瓶颈**。
+
+prefill 带宽算术：一个 1024-token chunk 需要 ~40 层 × 256 专家 × ~1.9 MB ≈ **19.5 GB** 专家字节
+（1024 token 的 top-8 覆盖每层全部专家）。2576-token 提示要 7k t/s 需 ≤0.37 s：
+`19.5 GB × (2576/1024) / 0.37 s ≈ 132 GB/s`；单个 1024-token chunk 也需 ≈52 GB/s。
+
+可用带宽：VRAM 1 TB/s（36 GB 工件装不进 24 GB）、pinned RAM/PCIe ≈20–25 GB/s、page cache 实测
+≈5.6 GB/s、SSD 随机 ≈0.6–3 GB/s。**把整份工件钉进 RAM 并 GPU 直读也只能到 ~1050 t/s**，7k 需要
+工件 ≤ ~22 GB 且全驻留 VRAM。
+
+decode 180 需 `611 MB/token ÷ 5.55 ms ≈ 110 GB/s` 有效带宽 + 全驻留 + 内核再提速；当前 103–115。
+
+结论：三约束下两目标不可达；env/机制层（upload/fill/prefetch/freeze/warm/direct/cache/vectorise/
+threads/tiles）已系统尝试。需用户决策：重编码到 ≤21–22 GB（唯一实测可达 232/7136）、换 ≥40 GB VRAM 卡、
+或接受当前值。
+
+（default 735 prefill / 103–115 decode / 19.5 GB 文件读；warm 574 / 144 MB。）
+

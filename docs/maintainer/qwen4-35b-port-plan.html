@@ -1144,6 +1144,27 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.68">
+  <div class="body"><div class="t"><span class="id">S1.68</span>upload 深度无效 + prefill 带宽算术：7k 目标需要 ≥52 GB/s 的专家流，硬件上限 ~20–25 GB/s</div>
+  <div class="d"><b>upload 深度 A/B</b>（default 模式，短 4K prompt）：base 735.1 / decode 100.8；
+  <code>NINFER_UPLOAD_TURNS=16/32</code> 730.3/730.9；<code>UPLOAD_AHEAD=8</code> 730.3；
+  <code>UPLOAD_PREPARE=0</code> 729.0 ⇒ 预填深度不是瓶颈（噪声内）。<br>
+  <b>决定性算术</b>：prefill 每个 1024-token chunk 必须读 ~40 层 × 256 专家 × ~1.9 MB ≈ 19.5 GB
+  专家字节（1024 个 token 的 top-8 覆盖每层全部 256 个专家）。要 7k prefill，2576-token 提示需
+  ≤0.37 s ⇒ 专家流 ≈ 19.5 GB×(2576/1024)/0.37 s ≈ <b>132 GB/s</b>（单 chunk 亦需 ≈52 GB/s）。
+  可用带宽：VRAM 1 TB/s（但 36 GB 工件装不进 24 GB）、pinned RAM/PCIe ≈20–25 GB/s、page cache 实测
+  ≈5.6 GB/s、SSD 随机 ≈0.6–3 GB/s。<b>即使把整份工件钉进 RAM 并让 GPU 直读，prefill 上限也只有
+  ~1050 t/s</b>，7k 只有"工件 ≤ ~22 GB 全驻留 VRAM"时才可能。<br>
+  decode 180 需 611 MB/token ÷ 5.55 ms ≈ 110 GB/s 的有效专家带宽且 VRAM 全驻留；当前 103–115，
+  需内核效率再 ×1.6 与全驻留同时成立。<br>
+  ⇒ 在"36 GB 工件 + 24 GB 卡 + 不重新编码"三约束下，两目标均不在可达范围；所有 env/机制层面
+  （upload/fill/prefetch/freeze/warm/direct/cache/vectorise/threads/tiles）已系统尝试。需要用户决策：
+  放宽工件大小（重编码 ≤21–22 GB，唯一实测可达 232/7136 的路线）、换 ≥40 GB VRAM 卡、或接受当前
+  （default 735 prefill / 103–115 decode / 19.5 GB 文件读，或 warm 574 / 144 MB）。</div></div>
+  <span class="chip blocked">受阻</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
