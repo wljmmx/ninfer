@@ -231,20 +231,25 @@ __global__ void gate_up_grouped_kernel(const bf16* x, std::size_t x_col_elems, E
         float a0g0 = 0.0f, a0g1 = 0.0f, a0u0 = 0.0f, a0u1 = 0.0f;
         float a1g0 = 0.0f, a1g1 = 0.0f, a1u0 = 0.0f, a1u1 = 0.0f;
         for (int kt = 0; kt < hidden / kBlock; ++kt) {
-            for (int m = 0; m < mc0; ++m) {
-                const std::size_t row = std::size_t(tok0[m]) * x_col_elems +
-                                        std::size_t(kt) * kBlock;
-                for (int kk = threadIdx.x; kk < kBlock; kk += blockDim.x) {
-                    xs0[m * kTileStride + kk] = __bfloat162float(x[row + kk]);
-                }
-            }
-            if (has1) {
-                for (int m = 0; m < mc1; ++m) {
-                    const std::size_t row = std::size_t(tok1[m]) * x_col_elems +
-                                            std::size_t(kt) * kBlock;
-                    for (int kk = threadIdx.x; kk < kBlock; kk += blockDim.x) {
-                        xs1[m * kTileStride + kk] = __bfloat162float(x[row + kk]);
-                    }
+            {
+                constexpr int kVec = kBlock / 4;  // float4 groups in one K block
+                const int groups0 = mc0 * kVec;
+                const int groups  = groups0 + mc1 * kVec;
+                for (int g = threadIdx.x; g < groups; g += blockDim.x) {
+                    const bool c1 = g >= groups0;
+                    const int  r  = c1 ? g - groups0 : g;
+                    const int  m  = r / kVec;
+                    const int  q  = r - m * kVec;
+                    const bf16* src = c1
+                                          ? x + std::size_t(tok1[m]) * x_col_elems +
+                                                std::size_t(kt) * kBlock + q * 4
+                                          : x + std::size_t(tok0[m]) * x_col_elems +
+                                                std::size_t(kt) * kBlock + q * 4;
+                    float* dst = (c1 ? xs1 : xs0) + std::size_t(m) * kTileStride + q * 4;
+                    const uint2 raw = *reinterpret_cast<const uint2*>(src);
+                    const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+                    const float2 hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+                    *reinterpret_cast<float4*>(dst) = make_float4(lo.x, lo.y, hi.x, hi.y);
                 }
             }
             for (int idx = threadIdx.x; idx < 2 * kNtile * 4; idx += blockDim.x) {
@@ -399,20 +404,25 @@ __global__ void down_grouped_kernel(const bf16* gated, ExpertBank bank_d, const 
 
         float a0g = 0.0f, a0h = 0.0f, a1g = 0.0f, a1h = 0.0f;
         for (int kt = 0; kt < intermediate / kBlock; ++kt) {
-            for (int m = 0; m < mc0; ++m) {
-                const std::size_t src = std::size_t(rt0[m]) * intermediate +
-                                        std::size_t(kt) * kBlock;
-                for (int kk = threadIdx.x; kk < kBlock; kk += blockDim.x) {
-                    gs0[m * kTileStride + kk] = __bfloat162float(gated[src + kk]);
-                }
-            }
-            if (has1) {
-                for (int m = 0; m < mc1; ++m) {
-                    const std::size_t src = std::size_t(rt1[m]) * intermediate +
-                                            std::size_t(kt) * kBlock;
-                    for (int kk = threadIdx.x; kk < kBlock; kk += blockDim.x) {
-                        gs1[m * kTileStride + kk] = __bfloat162float(gated[src + kk]);
-                    }
+            {
+                constexpr int kVec = kBlock / 4;
+                const int groups0 = mc0 * kVec;
+                const int groups  = groups0 + mc1 * kVec;
+                for (int g = threadIdx.x; g < groups; g += blockDim.x) {
+                    const bool c1 = g >= groups0;
+                    const int  r  = c1 ? g - groups0 : g;
+                    const int  m  = r / kVec;
+                    const int  q  = r - m * kVec;
+                    const bf16* src = c1
+                                          ? gated + std::size_t(rt1[m]) * intermediate +
+                                                std::size_t(kt) * kBlock + q * 4
+                                          : gated + std::size_t(rt0[m]) * intermediate +
+                                                std::size_t(kt) * kBlock + q * 4;
+                    float* dst = (c1 ? gs1 : gs0) + std::size_t(m) * kTileStride + q * 4;
+                    const uint2 raw = *reinterpret_cast<const uint2*>(src);
+                    const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+                    const float2 hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+                    *reinterpret_cast<float4*>(dst) = make_float4(lo.x, lo.y, hi.x, hi.y);
                 }
             }
             for (int idx = threadIdx.x; idx < kNtile * 4; idx += blockDim.x) {

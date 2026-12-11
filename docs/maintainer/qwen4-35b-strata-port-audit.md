@@ -3364,3 +3364,45 @@ stage 一次）理论上是 next，但会再吃掉 barrier 与代码复杂度，
 
 结论：**grouped prefill 从本轮起点的 1070 → 1120–1200 tok/s；相对 735 是 1.5–1.6×；再往上要
 attention（55%）与 host 侧**，grouped 内核的边际杠杆已进入 ±10% 区间。
+
+## 108. staging 向量化（4 bf16 / 次载入）：prefill 1.47k（2026-12-11 round 93）
+
+### 108.1 依据
+
+round 92 的三段探针（按 chunk 分开统计，80 个 gate/up launch 全量）：
+
+| chunk | xs staging | decode | 点积 |
+|---|---|---|---|
+| 1024 tokens | **33%** | 23% | 44% |
+| 246 tokens | 20% | 28% | 52% |
+
+寄存器块把点积压下去之后，**x staging 又回到最大单项**。它是逐元素的：一次 2 字节 global load +
+一次 bf16→float 转换 + 一次 4 字节 smem store，每 kt 每线程要做 32 次。
+
+### 108.2 改动
+
+- gate/up 的 x staging 与 down 的 gated staging 都改成**向量化 staging**：一次 `uint2`（4 个 bf16）
+  载入 + 两个 `__bfloat1622float2` + 一次 `float4` store；kTileStride=260 floats 恰好 16 字节对齐
+  （65 个 float4），相邻线程写相邻 float4。
+- 两 chunk 的 staging 合成一个循环（`groups0 + groups1`），无额外分支成本；
+- 值不变（同一个 bf16→float 转换、同一个 smem 布局），只是每个元素的指令数从 ~3 降到 ~1。
+
+### 108.3 实测（同状态 nsys）
+
+| 项 | round 92 | round 93 |
+|---|---|---|
+| gate_up_grouped<0> / <1> 均值 | 3.42 / 3.71 ms | **2.66 / 2.81 ms**（×1.29 / ×1.32） |
+| down_grouped<2> / <1> 均值 | 0.74 / 0.68 ms | **0.52 / 0.45 ms**（×1.42 / ×1.51） |
+| prefill（2576-token，no-graph） | 1120–1180 tok/s | **1360–1470 tok/s** |
+| prefill（默认 CUDA Graph） | 1200 | **1360 tok/s** |
+| 24-id / PPL | match / 14.465805 | **match / 14.465805** |
+
+### 108.4 账
+
+同一 trace：attention **745 ms（62–65%）** > gate/up 217 ms（~19%）> down 157 ms（~14%）。
+grouped MoE 合计 374 ms/整段，已低于 attention 的 745 ms。**MoE 侧的 staging 向量化说明：本内核的
+瓶颈一直是"每元素指令数 × 复用次数"，而不是 FMA 或 HBM**；同型的下一步是把 staging 的重复
+（每 expert 的 x 被 16 个 n-tile 各 stage 一遍）也拿掉，理论收益 ~10%，但需要 n 覆盖 64 + 权重
+两相解码。
+
+grouped prefill 现在 1.36–1.47k：**相对 735 是 1.85–2.0×**；2k+ 的剩余门槛全在 attention。

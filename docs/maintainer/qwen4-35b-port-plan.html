@@ -1564,6 +1564,20 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.91" checked>
+  <div class="body"><div class="t"><span class="id">S1.91</span><b>staging 向量化（4 bf16/次）：gate/up 2.66 ms、down 0.52 ms，prefill 1.47k</b></div>
+  <div class="d">寄存器块之后 x staging 回到最大单项（1024-token chunk 上 33%/23%/44%）。staging 原来是
+  逐元素 2B load + cvt + 4B store；改为一次 uint2（4 bf16）+ 两次 __bfloat1622float2 + 一次 float4
+  store（kTileStride=260 恰 16B 对齐），gate/up 的 x 与 down 的 gated 都改。值不变。</div>
+  <div class="ev"><b>实测</b>（同状态 nsys）：gate_up 3.42/3.71→<b>2.66/2.81 ms</b>（×1.29/×1.32）、
+  down 0.74/0.68→<b>0.52/0.45 ms</b>（×1.42/×1.51）；prefill no-graph <b>1360–1470</b>、graph
+  <b>1360 tok/s</b>；24-id match、PPL 14.465805 不变。<b>账</b>：attention 745 ms（62–65%）&gt;
+  gate/up 217（19%）&gt; down 157（14%）。grouped prefill 已是 735 的 <b>1.85–2.0×</b>；
+  2k+ 的门槛全在 attention。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
   <div class="d">同一 binary 跑仓库既有 qwen4exp 系参考 artifact
