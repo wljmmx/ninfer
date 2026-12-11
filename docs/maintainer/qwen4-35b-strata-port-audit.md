@@ -3139,3 +3139,53 @@ non-grouped（token 内核）路径的值。**
 
 在用户确认之前，grouped 的验收口径按 **24-id 逐位 + PPL 14.465805 不漂移**执行；本轮的
 bank 冲突修复已满足（PPL 逐位不变）。
+
+## 103. 解码改成 4 线程/行（64 值 span）：1010 tok/s（2026-12-11 round 89b）
+
+### 103.1 依据
+
+round 89 的 clock64 计数器（诊断构建，未提交）给出 gate/up 每个 launch 的累计 cycle 拆分：
+**staging+decode 66% / 点积 34%**。解码虽然每个 CTA 只解 64 个行块，但只占 2 个 warp（64 线程），
+而其它 6 个 warp 在 barrier 上等 ⇒ 对编码行的 global 载入完全是 latency-bound。
+
+先试过"先把编码行搬到 smem 再解"：**反而慢 1.6×**（gate/up 11.7 vs HEAD 7.1 ms，同状态 nsys 对比）。
+原因是编码行 144 B 行距在 smem 上按 (144/4·r) mod 32 落 bank ⇒ 8 路冲突，解码本身也被拖慢。
+该改动已回退。
+
+### 103.2 落地
+
+每个 256 值 GGML block 天然拆成 4 个独立的 64 值 span：
+
+- Q4_K：4 个 j 迭代（scale 对 is+{0,1}，q 字节在 block+16+32j）；
+- Q5_K：同上 + qh 的 (1<<2j, 2<<2j) 位对；
+- Q6_K：两个 128 值半块，各拆成低/高 64（sc 索引 +0/+2 与 +4/+6）。
+
+新增 `decode_block_span<TYPE>(block, span, out)`，表达式与整块解码器逐项相同 ⇒ 解码值逐位一致，
+只是换了执行的线程。gate/up 用 2 bank × 32 行 × 4 span = 256 个任务铺满 256 线程；down 用
+32 行 × 4 span = 128 线程（4 warp）。
+
+### 103.3 实测
+
+| 项 | round 88（banks） | round 89b（span，nsys 同状态） |
+|---|---|---|
+| gate_up_grouped<0> 均值 | 7.10 ms | **5.12 ms** |
+| gate_up_grouped<1> 均值 | 7.51 ms | **5.39 ms** |
+| down_grouped<2> 均值 | 1.10 ms | **0.87 ms** |
+| down_grouped<1> 均值 | 1.00 ms | **0.77 ms** |
+| prefill（2576-token，no-graph） | 743.2 | **1010 tok/s** |
+| 24-id | match | **match** |
+| PPL | 14.465805 | **14.465805** |
+
+### 103.4 现在的 GPU 构成（nsys，同一 trace）
+
+attention（`sparse_gqa_mma_kernel` 两个变体）≈ **0.76 s（49%）**、gate/up ≈ **0.42 s（27%）**、
+down ≈ **0.27 s（17%）**。MoE 已经不是最大项：grouped 内核进一步优化的天花板被 attention 压住，
+2k+ 的目标需要同时动 attention（QSA）或减小其份数。
+
+### 103.5 下一步
+
+1. 重新量 dec:cmp（span 之后），若解码仍占比高，把解码提到 m-chunk 循环外（按 kt 外提，
+   acc 用寄存器/共享承接）去掉每 chunk 重复解码；
+2. 点积侧的 smem 流量：每 4 个输出共享 2 行 x + 2 行 w，考虑 2×2 或 4×4 寄存器块；
+3. 再量 2 CTA/SM 的 smem 预算档（kn=16/km=8）——banks 冲突已除，round 85 的回退结论需重测；
+4. attention（QSA）单独立项。

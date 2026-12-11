@@ -1491,6 +1491,21 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.86" checked>
+  <div class="body"><div class="t"><span class="id">S1.86</span><b>解码改 4 线程/行（64 值 span）：743 → 1010 tok/s</b></div>
+  <div class="d">clock64 计数器显示 gate/up 的 66% CTA cycle 在 staging+decode，而解码只占 2 个 warp
+  ⇒ latency-bound。每个 256 值 block 天然拆成 4 个独立 64 值 span（Q4_K 的 4 个 j 迭代、Q5_K 同 +
+  qh 位对、Q6_K 两个 128 半块各拆低/高 64），新增 <code>decode_block_span</code>，表达式与整块解码
+  逐项相同 ⇒ 值逐位一致。gate/up 256 线程全忙、down 128 线程。<b>同时否证了"编码行先搬 smem 再解"</b>：
+  144 B 行距在 smem 上 8 路 bank 冲突，实测慢 1.6×，已回退。</div>
+  <div class="ev"><b>实测</b>（同状态 nsys）：gate_up 7.10→<b>5.12 ms</b>、gate_up&lt;1&gt; 7.4→5.39、
+  down 1.10→<b>0.87 / 0.77 ms</b>；prefill 743.2→<b>1010 tok/s</b>；24-id match、PPL 14.465805 不变。
+  GPU 构成已变：attention 0.76 s（49%）&gt; gate/up 0.42 s（27%）&gt; down 0.27 s（17%）⇒ 2k+ 需要同时
+  动 QSA。下一步：dec:cmp 复测、解码按 kt 外提、点积寄存器块、2 CTA/SM 重测。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
   <div class="d">同一 binary 跑仓库既有 qwen4exp 系参考 artifact

@@ -52,6 +52,78 @@ __device__ __forceinline__ void decode_block_f32(const std::uint8_t* block, floa
     }
 }
 
+// Decode 64 of a 256-value block's values: span s covers out[64s .. 64s+63]. Same expressions and
+// order as decode_block_f32, so the values are bit-identical; four threads share the row's work.
+template <int TYPE>
+__device__ __forceinline__ void decode_block_span(const std::uint8_t* block, int span, float* out) {
+    if constexpr (TYPE == 0) {
+        const float d     = half_at(block);
+        const float mn    = half_at(block + 2);
+        const auto* scales = block + 4;
+        const auto* q      = block + 16 + std::size_t(span) * 32;
+        int sc = 0, m = 0;
+        scale_min_k4(span * 2, scales, sc, m);
+        const float d1 = d * float(sc), m1 = mn * float(m);
+        scale_min_k4(span * 2 + 1, scales, sc, m);
+        const float d2 = d * float(sc), m2 = mn * float(m);
+#pragma unroll
+        for (int l = 0; l < 32; ++l) { out[l] = d1 * float(q[l] & 0x0f) - m1; }
+#pragma unroll
+        for (int l = 0; l < 32; ++l) { out[32 + l] = d2 * float(q[l] >> 4) - m2; }
+    } else if constexpr (TYPE == 1) {
+        const float d      = half_at(block);
+        const float mn     = half_at(block + 2);
+        const auto* scales = block + 4;
+        const auto* qh     = block + 16;
+        const auto* ql     = block + 48 + std::size_t(span) * 32;
+        int sc = 0, m = 0;
+        scale_min_k4(span * 2, scales, sc, m);
+        const float d1 = d * float(sc), m1 = mn * float(m);
+        scale_min_k4(span * 2 + 1, scales, sc, m);
+        const float d2 = d * float(sc), m2 = mn * float(m);
+        const int u1 = 1 << (2 * span);
+        const int u2 = 2 << (2 * span);
+#pragma unroll
+        for (int l = 0; l < 32; ++l) {
+            out[l] = d1 * float((ql[l] & 0x0f) + ((qh[l] & u1) ? 16 : 0)) - m1;
+        }
+#pragma unroll
+        for (int l = 0; l < 32; ++l) {
+            out[32 + l] = d2 * float((ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0)) - m2;
+        }
+    } else {
+        const float d    = half_at(block + 208);
+        const int half    = span / 2;
+        const int quarter = span - half * 2;
+        const auto* ql = block + std::size_t(half) * 64;
+        const auto* qh = block + 128 + std::size_t(half) * 32;
+        const auto* sc = block + 192 + std::size_t(half) * 8;
+        if (quarter == 0) {
+#pragma unroll
+            for (int l = 0; l < 32; ++l) {
+                const int is = l / 16;
+                const int q1 =
+                    int((ql[l + 0] & 0x0f) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                const int q2 =
+                    int((ql[l + 32] & 0x0f) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                out[l]      = d * float(std::int8_t(sc[is + 0])) * float(q1);
+                out[l + 32] = d * float(std::int8_t(sc[is + 2])) * float(q2);
+            }
+        } else {
+#pragma unroll
+            for (int l = 0; l < 32; ++l) {
+                const int is = l / 16;
+                const int q3 =
+                    int((ql[l + 0] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                const int q4 =
+                    int((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                out[l]      = d * float(std::int8_t(sc[is + 4])) * float(q3);
+                out[l + 32] = d * float(std::int8_t(sc[is + 6])) * float(q4);
+            }
+        }
+    }
+}
+
 __device__ __forceinline__ const std::uint8_t* expert_row(const ExpertBank& bank, int expert,
                                                           int row) {
     const bool host = bank.host_flags != nullptr && bank.host_flags[expert] != 0;
@@ -127,16 +199,19 @@ __global__ void gate_up_grouped_kernel(const bf16* x, std::size_t x_col_elems, E
                 xs[m * kTileStride + kk] =
                     __bfloat162float(x[std::size_t(tok) * x_col_elems + kt * kBlock + kk]);
             }
-            for (int idx = threadIdx.x; idx < 2 * kNtile; idx += blockDim.x) {
-                const int part = idx / kNtile;
-                const int r    = idx - part * kNtile;
+            for (int idx = threadIdx.x; idx < 2 * kNtile * 4; idx += blockDim.x) {
+                const int part = idx / (kNtile * 4);
+                const int rem  = idx - part * (kNtile * 4);
+                const int r    = rem / 4;
+                const int span = rem - r * 4;
                 const auto* src = part == 0
                                       ? expert_row(bank_g, expert, n0 + r) +
                                             std::size_t(kt) * bank_g.type_bytes
                                       : expert_row(bank_u, expert, n0 + r) +
                                             std::size_t(kt) * bank_u.type_bytes;
-                decode_block_f32<GT>(src, (part == 0 ? wg : wu) +
-                                              std::size_t(r) * kTileStride);
+                decode_block_span<GT>(
+                    src, span,
+                    (part == 0 ? wg : wu) + std::size_t(r) * kTileStride + span * 64);
             }
             __syncthreads();
             if (debug != 0 && kt == 0 && threadIdx.x == 0) {
@@ -234,10 +309,12 @@ __global__ void down_grouped_kernel(const bf16* gated, ExpertBank bank_d, const 
                 gs[m * kTileStride + kk] = __bfloat162float(
                     gated[std::size_t(route) * intermediate + kt * kBlock + kk]);
             }
-            for (int r = threadIdx.x; r < kNtile; r += blockDim.x) {
-                const int gr = slice_base + n0 + r;
-                const auto* d = expert_row(bank_d, expert, gr) + std::size_t(kt) * bank_d.type_bytes;
-                decode_block_f32<DT>(d, wd + r * kTileStride);
+            for (int idx = threadIdx.x; idx < kNtile * 4; idx += blockDim.x) {
+                const int r    = idx / 4;
+                const int span = idx - r * 4;
+                const auto* d  = expert_row(bank_d, expert, slice_base + n0 + r) +
+                                std::size_t(kt) * bank_d.type_bytes;
+                decode_block_span<DT>(d, span, wd + r * kTileStride + span * 64);
             }
             __syncthreads();
 #pragma unroll 4
