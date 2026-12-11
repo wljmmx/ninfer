@@ -4792,3 +4792,51 @@ NINFER_HOST_LEG_PREFILL=1           # 触发 family 默认：host freeze + group
 - decode 的 1.55×->目标 180 仍有距离：split 并行无收益（§135.3），下一步按"减少 per-token
   专家读取/融合内核"走；
 - prefill 目标 9k：仍需要 §128.4 的大 chunk QSA 几何与 MoE 权重站定路线（数周）。
+
+## 137. 调优后的稳定基线、decode 内核账与剩余两条路（round 124）
+
+### 137.1 稳定配置与实测（机器安静时，三次交错重复）
+
+| 配置 | 4K prefill（3 次） |
+|---|---|
+| cache 20000（钳到 18900）+ 默认 headroom 1024 | 2980 / 2970 / 2980 |
+| cache 20000（钳到 19028）+ `--startup-planning-headroom-mib 896` | **3130 / 3140 / 3140** |
+| cache 20000（钳到 19156）+ headroom 768 | 2370 / 2620 / 2520（过紧，开始换页） |
+
+- **推荐：`--startup-planning-headroom-mib 896` + `NINFER_EXPERT_CACHE_MB=20000`（自动钳到 19028）**，
+  4K prefill **3.14k tok/s**；
+- decode 300 token：**91.2–92.0 tok/s**（graph on/off、controller-mode performance 均无差：
+  91.4 / 91.2 / 91.5 / 91.4）；
+- 门禁不变：24-id `760 1156 … 471`、PPL **2.645703 / 14.093349**。
+
+### 137.2 decode 的 GPU 账（nsys，120 token，当前配置）
+
+每 token GPU 合计 **10.8 ms**（≈92 t/s），共 70 个内核、~513 次启动：
+
+| 内核 | ms/token | 每 token 次数 |
+|---|---|---|
+| MoE gate/up（bf16 输出） | 1.63 | 24 |
+| MoE（void* 权重=host/K-quant 路径） | 1.32 | 24 |
+| MoE down（bf16 输出） | 1.18 | 16 |
+| MoE（void*） | 0.84 | 16 |
+| q8 linear | 1.00 | 30 |
+| q5 row-split simt | 0.64 | 31 |
+| bf16 operands（线性） | 0.56 | 82 |
+| LinearIdentityEpilogue ×2 | 0.49 + 0.26 | 80 + 80 |
+| 其余（q8/q5/小内核） | ~2.3 | — |
+
+⇒ decode 的 **~54% 在 MoE 专家内核**；其中 2.16 ms/token 走 "void*" 权重路径（对应非驻留专家
+从 host tier/PCIe 读），这是 cache 19028 相比 20000 掉速的主因。
+
+### 137.3 剩余两条路
+
+| 路径 | 内容 | 预期 |
+|---|---|---|
+| A（环境，最快） | 释放桌面 VRAM ~1 GiB（NVIDIA Overlay/PICO Connect/G-Menu 等后台程序），让 pool 回到 20000 | 恢复到旧健康值 **3.8k / 114**（+21% / +25%） |
+| B（代码，结构性） | 把 K-quant 专家权重在启动时**重打包成 fp8/bf16 的 VRAM 常驻副本**（20 GB → ~10 GB fp8），全部专家驻留、去掉 host 读取；内核改为 fp8 反量化 | 两个目标的主路径；decode 先去掉 2.16 ms/token + prefill 去掉 ~25% 的 host 权重读取 |
+| 其余 | prefill 大 chunk QSA 几何、MoE 权重站定、decode 碎片融合 | 数周，按 §128.4 |
+
+### 137.4 备注
+
+- 本机桌面 VRAM 占用已到 1.2 GiB（健康期 ~0.9），是 20000 pool 无法安全复现的原因；
+- 钳制逻辑（§136）保证 `NINFER_EXPERT_CACHE_MB` 超订时不会再卡死/死机。
