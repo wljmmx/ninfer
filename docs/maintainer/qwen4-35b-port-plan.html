@@ -1462,6 +1462,17 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.84">
+  <div class="body"><div class="t"><span class="id">S1.84</span><b>PPL 门禁口径定稿：常驻/grouped 路径采用 14.478481</b>（全 GPU、无 CPU-half 舍入）；14.529463 仅作为 split 路径的历史口径</div>
+  <div class="d">用户确认：grouped 常驻路径的 PPL 门禁基线取 <b>14.478481</b>（mean_nll 2.672663），
+  split 路径的 14.529463（mean_nll 2.676178）保留为历史对照，不再作为 grouped/常驻路径的失败判据。
+  依据：两者差异来自 split 路径把一半路由交给 CPU half 造成的不同舍入（审计 §90/§91），全 GPU 的
+  常驻路径是一致性的口径。后续 grouped 性能优化（流水线、down+reduce 合并、跨输出并行）必须保持
+  24-id 逐位 + PPL 14.478481 同时通过。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
