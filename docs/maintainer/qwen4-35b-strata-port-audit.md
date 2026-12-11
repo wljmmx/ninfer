@@ -3744,3 +3744,25 @@ wmma 计算串行**：1 CTA/SM、每个 K block 一次 barrier，decode 的 glob
    decode(k+1) 与 wmma(k) 重叠；目标 gate/up+down 再 ×1.3–1.5；
 2. attention 尾 chunk 的稀疏 Mma（129 ms）与 linear/HC 组（~200 ms）；
 3. decode 180 仍完全未动（92–97 tok/s），需要单独的 native/MMA 化与 host 间隔治理。
+
+## 116. 否证三连：mma16 内核的 tiling/occupancy 直觉（2026-12-11 round 104）
+
+4K prefill 基线（f32 默认 2.82k；mma16 3.76–3.79k）之上，试了三个方向，全部回退：
+
+| 实验 | 预期 | 实测（4K） |
+|---|---|---|
+| staging 深度 256→**128**（smem 84.6→43.6 KB，想 2 CTA/SM 重叠） | 2 CTA 重叠 ⇒ 更快 | **3.01–3.02k（−20%）** |
+| gate/up 列 tile 64→**32 + 128 线程**（smem 50.8 KB，2 CTA/SM） | 同上 | **3.56–3.62k（−6%）** |
+| down 列 tile 64→**128**（ctx 512 分片 4 CTA，x staging 减半） | 少 CTA、wmma 摊薄 | **3.44–3.45k（−9%）** |
+
+结论：
+- 换 stage 深度只换来**双倍 barrier**（每 pass 8→16/4）和更短的 wmma 循环，occupancy 收益没兑现；
+- 列 tile 减半虽让 2 个 CTA 同驻，但 **x 行被更多 CTA 重复 stage**（每 expert 16 CTA 而非 8），gain 被吃掉；
+- 列 tile 加宽（128）在 down 上让每 warp 背 2 个 accumulator、每 CTA 工作量翻倍，反而更慢。
+
+⇒ mma16 内核的瓶颈不是"staging 被 occupancy 掩盖"这么简单，**继续猜 tile 形状没有意义**；
+下一步必须测内核内部：ncu（`--replay-mode application` 绕过此前 grouped 内核 "failed to prepare
+kernel" 的问题）看 TensorPipe 利用率、smem bank conflict、achieved occupancy，再决定是
+prefetch 流水线、cp.async 编码块 staging，还是换 M/N 映射。
+
+基线未动：4K prefill mma16 **3.78k**（回退后复测），f32 默认路径门禁不变。

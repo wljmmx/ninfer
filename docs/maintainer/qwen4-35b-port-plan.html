@@ -1670,6 +1670,19 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="T1.4" checked>
+  <div class="body"><div class="t"><span class="id">T1.4</span><b>否证三连：mma16 的 staging 深度 / 列 tile / occupancy 直觉都不成立</b></div>
+  <div class="d">4K 基线 mma16 3.78k 上试：①staging 深度 256→128（想 2 CTA 同驻）→ <b>3.02k（−20%）</b>；
+  ②gate/up 列 tile 64→32 + 128 线程（smem 50.8KB，2 CTA）→ <b>3.62k（−6%）</b>；③down 列 tile 64→128
+  → <b>3.45k（−9%）</b>。全部回退。</div>
+  <div class="ev">原因：换深度只加 barrier；列 tile 减半让 x 行被更多 CTA 重复 stage；列 tile 加宽让每
+  warp 背 2 个 accumulator、每 CTA 工作量翻倍。⇒ 不能再猜 tile 形状，下一步用 ncu
+  （`--replay-mode application`）测 TensorPipe/smem/occupancy，再定 prefetch、cp.async staging 或换映射。
+  基线未动（3.78k），f32 默认门禁全绿。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.92" checked>
   <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>
   <div class="d">为省 x staging 的跨 n-tile 重复，把 CTA 的 n 覆盖 32→64（两个权重相位共享 staged x）。
