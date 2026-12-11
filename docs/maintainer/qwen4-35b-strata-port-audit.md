@@ -2769,3 +2769,30 @@ bf16 圆整与容器对齐；**不是 PLE/dense 升精度**。Q8_0→q8_g32_fp16
 运行时按需不加载 MTP（~0.93 GB）、staging/workspace 压缩、KV 最小化——用于把全专家驻留挤进 24 GB，
 正在以最小 staging/KV 实测。
 
+## 85. 全专家驻留首次达成与两个拦路（2026-12-11 round 72）
+
+配置：`NINFER_EXPERT_CACHE_MB=20700`、`NINFER_UPLOAD_TURNS=2`、`NINFER_UPLOAD_AHEAD=0`、
+`NINFER_PREFILL_GRAPH=0`、`--no-cuda-graph`、`--max-context 256`。
+
+日志关键行：
+
+```
+[pool] per-bank layout over 120 bank(s), widest stride 844.0 KiB: 30720 of 30720 experts resident
+[ledger] vram used=21644 MiB cap=21644 MiB | expert_pool_mb=20520 | kv_pages_mb=100 | staging_mb=1024
+[engine ready | Qwen4-35B-A3B | total 8.2s
+```
+
+即首次把全部 30720 专家驻留 VRAM。两个拦路：
+
+1. **prefill 层栈图捕获**：不关 `NINFER_PREFILL_GRAPH` 时，第一个 prefill 层即
+   `cudaEventRecord → cudaErrorStreamCaptureInvalidated`（PLE 的 host 窗口上传在捕获内记录事件）；
+   `NINFER_PREFILL_GRAPH=0` 后进程正常结束。
+2. **满驻留时输出全 0 / decode 崩塌**：24-id 全 0、decode 15–29 t/s。边界：cache 20100
+   （29885/30720）decode 92.6、20300（30205）97.8、20500（30519）29.1、20700（30720）22–25；
+   20100/20300 时 24-id 从中间开始偏离。分析：ledger 只计 pool 20520+KV100+staging1024=21644 MiB，
+   权重 2.62 GiB 与 CUDA context/workspace 在其外，合计 ≈24.3–24.6 GB > 24564 MiB，WDDM 换页是
+   最可能解释；另一可能是超过 profile 座位（29260）的静态放置正确性 bug。
+
+下一步：找到 staging 1024 MiB 的真实开关与 MTP 是否常驻（可省 ~0.93 GB）；留 ~1.5 GB 余量重测；
+若仍全 0，再查超 profile 座位的放置/寻址 bug。
+

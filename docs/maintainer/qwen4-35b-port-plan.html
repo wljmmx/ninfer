@@ -1248,6 +1248,28 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.73">
+  <div class="body"><div class="t"><span class="id">S1.73</span>全专家驻留首次达成（30720/30720）！但：prefill graph 捕获必须关闭（PLE 事件使其失效），且满驻留时输出全 0 / decode 跌到 15–29 ⇒ VRAM 余量不足</div>
+  <div class="d"><b>达成</b>：<code>NINFER_EXPERT_CACHE_MB=20700</code> + 最小 staging + <code>NINFER_PREFILL_GRAPH=0</code> 时
+  日志出现 <code>[pool] per-bank layout ... 30720 of 30720 experts resident</code>（pool 20520 MiB、
+  device cap 21644 MiB、engine ready 8.2 s）——这是本工程第一次把全部专家放进 VRAM。<br>
+  <b>拦路 1（已定位）</b>：只要 prefill 层栈图捕获开着，第一个 prefill 层就会
+  <code>cudaEventRecord → cudaErrorStreamCaptureInvalidated</code>（PLE 的 host 窗口上传在捕获里记录事件）。
+  <code>NINFER_PREFILL_GRAPH=0</code>（或 <code>NINFER_LAYER_GRAPH=0</code>）后进程正常退出。<br>
+  <b>拦路 2（未解决）</b>：满驻留时 24-id 全 0、decode 15–29 t/s；边界实测：cache 20100（29885/30720）
+  decode 92.6、20300（30205/30720）97.8、20500（30519/30720）29.1、20700（30720）22–25 ——
+  接近/达到满驻留时性能崩塌且输出错误。<br>
+  <b>分析</b>：ledger 只把 pool 20520 + KV 100 + staging 1024 = 21644 MiB 计入 device cap，但权重
+  2.62 GiB 与 CUDA context/workspace 在其之外；合计 ≈24.3–24.6 GB，超过 24564 MiB 卡容量 →
+  WDDM 换页（输出 0、decode 崩塌）是最可能解释；另一个可能是超过 profile 座位（29260）的静态放置
+  正确性 bug（20100/20300 时 24-id 从中间开始偏离）。<br>
+  <b>下一步</b>：① 找到 staging 1024 MiB 的真正开关（NINFER_UPLOAD_STAGE=0 只关 pageable 暂存，
+  ledger 仍 1024）与 MTP 权重是否常驻（若 no-MTP 基准可延迟加载可省 ~0.93 GB）；② 给满驻留留出
+  ~1.5 GB 余量后重测；③ 若有余量仍全 0，再查“超过 profile 座位”的放置/寻址 bug。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
