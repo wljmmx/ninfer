@@ -3934,3 +3934,69 @@ nvidia-smi 采样（50 ms）显示：前两个 dense chunk 期间 GPU 利用率 
    才够 180；
 3. decode 的 GPU 侧现在被 host 遮住，等 host 压到 <0.1 ms/层后再回头看内核（q8 gemv / q5
    rowsplit / ggml decode 两核）。
+
+## 120. 大 chunk 的路：QSA 稀疏路径是 9k 的结构性门槛（round 108）
+
+### 120.1 为什么盯 chunk：权重解码是"每层 pass"成本
+
+§117 探针已经证明 mma16 的 gate/up 有 64% 在**解码专家权重**，而每层 pass 的权重解码量固定
+（≈ 301 MB gate/up + 225 MB down / layer-chunk）。chunk 越大、layer-pass 越少，权重解码总量按
+pass 数线性下降：4K prompt 用 chunk 1024 要 4 个 pass，chunk 4096 只要 1 个 ⇒ 理论 4× 权重解码
+节省。q4native 的 9.40k（审计 §562 行）正是这个结构。
+
+### 120.2 chunk 尺寸实测（4K prompt，4022 token，mma16，安静机）
+
+| chunk | prefill | freeze 后 |
+|---|---|---|
+| 1024 | **3.42k** | **3.53k** |
+| 2048 | 770 | 719 |
+| 4096 | 279 | 63 |
+
+⇒ 当前实现下 chunk 一大就崩，9k 的结构性收益被吃光。
+
+### 120.3 chunk 2048 的 nsys（4 chunks→2 chunks；GPU kernel 总和 3,612 ms）
+
+| 内核 | 总量 | n |
+|---|---|---|
+| **sparse_gqa（SparseGqaArguments）** | **2,162.6 ms** | 10 |
+| sparse_gqa 另一实例 | 253.6 ms | 10 |
+| gate_up_mma16 | 217.4 + 185.7 ms | 48 + 32 |
+| down_mma16 | 218.4 ms | 192 |
+| q8_a16_mma / bf16 / hc / GDN | 各 < 70 ms | |
+
+⇒ chunk 2048 的 5.2 s 墙里，**QSA 稀疏 Mma 一个内核就用掉 2.4 s（~216 ms/层）**；其余全部加起来
+只有 ~1.2 s。结论：大 chunk 的第一步不是 MoE，而是让稀疏 QSA 与 dense 路径同量级。
+
+### 120.4 chunk 4096 的 nsys（GPU kernel 总和 28.9 s）—— 还有别的规模病
+
+| 内核 | 总量 | n | 备注 |
+|---|---|---|---|
+| q8 linear（四个形状） | 5,268 + 1,712 + 1,290 + 961 ms | 30/120/10/10 | 大 N 下 q8 线性病态变慢 |
+| Q5Mma 系列 | 3,184 ms | 30 | 同上 |
+| gate_up_mma16 | 3,051 + 1,969 ms | 96 + 64 | **routes_e=128 ⇒ 4 个 pass**，每 pass 重新解码权重 |
+| down_mma16 | 1,411 ms | 24 | |
+| down_reduce | 1,290 ms | 160 | 4096 列下 reduce 变贵 |
+| hc / GDN ControlChunk | 1,100 / 1,050 ms | 80 / 30 | |
+
+⇒ 即便 QSA 修好，chunk 4096 还要解决：q8/q5 线性在大 N 的调度病态、GDN ControlChunk、down_reduce，
+以及 **把 gate/up/down 改成"权重解码一次、route 分块内循环"**（现在 `for m0 … {for kb {decode; compute}}`
+是解码随 pass 重复的根源）。
+
+### 120.5 稀疏 QSA 的效率差与语义约束
+
+dense FullPrefix（chunk 1，1024 查询 × visible 2048）实测 **0.575 ms**；稀疏 Mma 在 chunk 2
+（1974 查询 × selected 2048）却要 **216 ms** ⇒ 每查询成本差 ~190×。已知线索：稀疏 Mma 的 CTA =
+**一个 query × 一个 kv head、64 线程**，KV 走 paged 读且不在 query 间共享（每 query 重读
+~1 MB KV），是延迟受限；dense 路径是 4 query/CTA、共享 staging 且向量化。
+
+但**不能**用 dense 替代：QSA 层的语义就是"每 query 在 visible prefix 里选 budget=2048 个 token"，
+对 visible>2048 的 chunk 换成全前缀会改变模型输出（PPL/24-id 会动）。所以必须把稀疏 Mma 本身
+做到接近 dense 的效率（共享 KV staging / 多 query 每 CTA / 更大 CTA），且选择集不变（数值等价）。
+
+### 120.6 下一轮
+
+1. 给 QSA 稀疏路径加相位探针/逐 query 计数，确认 216 ms 的来源（是内核本身还是 all_select 的
+   逐 query 回退被计入）；对比 6K prompt（chunk 1024 的稀疏 chunk 只有 1024 查询）时的量级，
+   验证 query×visible 形状依赖；
+2. 设计多 query/CTA + 共享 KV staging 的稀疏 Mma（选择集与归约顺序不变），目标 ≤2–3 ms/层；
+3. 之后再做 MoE 的"权重解码一次、route 分块"重构，把大 chunk 的权重收益拿回来。

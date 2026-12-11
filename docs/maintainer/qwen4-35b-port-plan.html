@@ -1728,6 +1728,20 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="T1.8" checked>
+  <div class="body"><div class="t"><span class="id">T1.8</span><b>大 chunk 的结构性收益被 QSA 稀疏路径挡住（chunk 2048 时它占 2.4s/3.6s）</b></div>
+  <div class="d">chunk sweep（4K prompt，mma16）：1024 <b>3.42k</b>、2048 <b>770</b>、4096 <b>279</b>；
+  freeze 下 3.53k / 719 / 63。nsys：chunk 2048 的 GPU 总和 3,612ms 里 <b>sparse_gqa 2,416ms
+  （~216ms/层）</b>，其余 &lt;1.2s；chunk 4096 的总和 28.9s 里 q8 线性 9.2s、Q5 mma 3.2s、
+  gate/up 5.0s（routes_e=128 ⇒ 4 pass，每 pass 重解码权重）、down_reduce 1.29s、GDN 1.05s。</div>
+  <div class="ev">稀疏 Mma 每查询成本比 dense 差 ~190×（dense 0.575ms/1024q vs 稀疏 216ms/1974q）；
+  根因线索：CTA=1 query×1 kv head、64 线程、paged KV 不跨 query 共享。但不能用 dense 替代（选择集
+  语义不允许）。⇒ 9k 的下一步是把稀疏 Mma 做到接近 dense（多 query/CTA + 共享 KV staging，
+  选择集不变），之后再做 MoE"解码一次、route 分块"重构。freeze 在 chunk 1024 还给 prefill +3%。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.92" checked>
   <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>
   <div class="d">为省 x staging 的跨 n-tile 重复，把 CTA 的 n 覆盖 32→64（两个权重相位共享 staged x）。
