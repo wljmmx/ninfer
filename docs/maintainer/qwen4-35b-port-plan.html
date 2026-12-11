@@ -1207,6 +1207,28 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.71">
+  <div class="body"><div class="t"><span class="id">S1.71</span>与源 GGUF 对账：专家 21.39 GB ≈ GGUF 21.9 GB；差 ~1.3 GB 来自 PLE(iq4_xs→iq4_nl) 与 dense 升精度，<b>无 1 MB 固定宽度</b></div>
+  <div class="d">解析源 GGUF（两个分片，tensor 头）与工件对账：<br>
+  · <b>专家</b>：GGUF <code>exps</code> 合计 <b>21.945 GB</b>（q5_K 9.447 + q4_K 7.248 + q6_K 5.702 混合）；
+  工件专家 <b>21.392 GB</b>（gate 6.577+up 6.577+down 8.238，q4_K/q5_K/q6_K 混合）——两者基本一致，
+  工件甚至略小；<br>
+  · <b>PLE 表</b>：GGUF <code>per_layer_token_embd.weight</code> = <b>iq4_xs</b>，
+  dims [128,160003584]，136 B/256 值 ⇒ ≈<b>10.88 GB</b>；工件转成 <b>iq4_nl</b>（18 B/32 值）⇒
+  <b>11.52 GB</b>，多 ~0.64 GB（工件格式集不含 iq4_xs）；<br>
+  · <b>dense/attention</b>：GGUF 保持 UD 混合（block.dense 1.925 GB + vocab/head 0.58 GB）；工件把
+  attention 等转成 <code>q8_g32_fp16</code>/bf16（2.62 GiB ≈ 2.81 GB），约多 0.3–0.5 GB；<br>
+  · <b>MTP</b>：GGUF q8_0 1.861 GB，工件 0.926 GB（更小）；<br>
+  · 源 GGUF 两文件 23.02+10.73=33.75 GB，工件 36.65 GB，净差约 +2.9 GB = PLE +0.64 + dense 升精度
+  + 打包对齐（4 KiB/对象，仅数 MB）——<b>不存在“固定 1 MB 最大宽度”</b>：专家池 slot stride 实测
+  0.57–0.82 MiB 且按 4 KiB 对齐，row_split 平面 256 B 对齐，对象 payload 无 1 MB 填充。<br>
+  ⇒ “Strata 同模型只有 21–22 GB”是<b>专家+dense 的驻留口径</b>，不含 10.9 GB PLE 表与 MTP；同一 GGUF
+  本身就有 PLE 表，Strata 是按需 mmap/流式读它，而我们把工件做得包含了 PLE 的完整编码。若把 PLE 改回
+  iq4_xs、dense 恢复 UD 原格式，工件可回到 ~34–35 GB，并可能给“全专家驻留”腾出关键 1–2 GB。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>

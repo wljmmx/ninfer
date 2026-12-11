@@ -2725,3 +2725,26 @@ prefill 有望从 735 跳到数千 t/s。
 因此 2.62 GiB 是模型“非专家文本权重”的正常体积，不是额外缓存；VRAM 预算为专家 20.9 GiB + 2.62 GiB +
 KV/staging，PLE 10.7 GiB 表按 window 流式读、不占常驻。
 
+## 83. 工件 vs 源 GGUF 大小对账（2026-12-11 round 70）
+
+源 GGUF（`Qwen4-35B-A3B-UD-Q4_K_XL` 两个分片，共 23.02+10.73=33.75 GB）tensor 头统计：
+
+| 类别 | GGUF | 我们的工件 |
+|---|---|---|
+| 专家（q4_K/q5_K/q6_K 混合） | **21.945 GB** | **21.392 GB**（gate 6.577+up 6.577+down 8.238） |
+| PLE 表 `per_layer_token_embd.weight` | **iq4_xs** [128,160003584] ≈ **10.88 GB** | **iq4_nl** 11.52 GB（+0.64） |
+| dense/attention（含 router/shared/norm/hc） | 1.925 GB（UD 混合）+ vocab/head 0.58 GB | q8_g32/bf16 2.62 GiB ≈ 2.81 GB（+0.3–0.5） |
+| MTP/draft | q8_0 1.861 GB | 0.926 GB（更小） |
+| 合计 | 33.75 GB（文件） | 36.65 GB |
+
+结论：
+1. **没有“固定 1 MB 最大宽度”**：专家池 slot stride 实测 0.57–0.82 MiB、4 KiB 对齐；row_split
+   平面 256 B 对齐；对象 payload 无 1 MB 填充（890 个对象对齐开销仅数 MB）。
+2. 专家体积与 GGUF 基本一致（工件 21.39 vs GGUF 21.95 GB），说明“按实际量化大小加载”。
+3. 净差 +2.9 GB 主要来自 PLE 表 iq4_xs→iq4_nl（+0.64 GB）、dense 升精度（+0.3–0.5 GB）与 MTP 编码差异。
+4. Strata 的“21–22 GB”是**驻留口径**（专家 19.92 GiB + dense），不含 PLE 10.9 GB 表与 MTP；同一 GGUF
+   自带 PLE 表，Strata 按需 mmap/流式读取，而我们的工件包含其完整编码。
+
+若把 PLE 改回 iq4_xs、dense 恢复 UD 原格式，工件可回到 ~34–35 GB，并可能给“全专家驻留”腾出关键
+1–2 GB（专家 pool ≈20520 MiB + dense 2683 + KV 291 已贴 24 GB 上限）。
+
