@@ -3705,3 +3705,42 @@ mma16 只在 env 打开时使用，作为门禁口径重定义的实测依据。
 2. 数值：f16 权重舍入是主要误差源，可试 **两次舍入补偿**（权重 tile 存 f16 + 行级残差修正）或
    bf16 输入 + f32 权重分解，目标把 Δmean_nll 压到 ≤1e-3 再谈默认化；
 3. gate/up 的 64 列 tile 可试 128 列（smem 84.5 KB，仍在 96 KB 内）与双缓冲。
+
+## 115. down 也换成 f16 tensor-core：4K prefill 3.80k、2576 3.27k（2026-12-11 round 102）
+
+### 115.1 实现
+
+`NINFER_GGML_GROUPED_MMA16=1` 现在同时切换 down：`down_mma16_kernel<DT>`。与 gate/up 同一配方：
+CTA = (expert, **64 列 hidden 分片**)、≤32 routes；每个 GGML K block 把 gated 行与 down 权重 tile
+转 f16 进 smem（行距同样 `kBlock+8 = 264 halves` 的 bank padding）；8 warp = 2 route 块 × 4 列块，
+16×16×16 wmma + f32 累加；epilogue 把 fragment tile 经 smem 直接写成 f32 `contrib`（无 SiLU 合并）。
+K = intermediate = 512（2 个 K block）；不改变后面的 `down_reduce`。
+
+### 115.2 实测（空载、交错 2 轮）
+
+| 配置 | 4K prefill | 2576 prefill | decode（2576 prompt） |
+|---|---|---|---|
+| f32（默认） | 2.82 / 2.82k | 2.41 / 2.41k | 96.6 / 97.4 |
+| **mma16（gate/up + down）** | **3.81 / 3.78k（+35%）** | **3.26 / 3.27k（+35%）** | 92.9 / 92.4（decode 不走该路径，属噪声） |
+
+nsys（4K，mma16 both）：`gate_up_mma16` **382 ms**（f32 是 713，×1.87）、`down_mma16` **339 ms**
+（f32 是 535，×1.58）；其余大项：attention 稀疏 Mma 129 ms、hc mix up_mma 77 ms、q8_a16_mma 61 ms、
+hc norm 49 ms、bf16_a16_mma 37 ms、q5 rowsplit 29 ms。
+
+### 115.3 数值
+
+- 24-id（两种 mma 同开）：`760 1156 369 9859 883 264 328 15 13 18` 前 **10 个 token 与 f32 一致**
+  （只开 gate/up 时是 6 个），第 11 个起分叉；比只开 gate/up 更接近；
+- PPL：**2.645703 / 14.093349**（只开 gate/up 是 2.645698 / 14.093274；f32 参考 2.671788 /
+  14.465805）⇒ down 的 f16 舍入相对 gate/up 可忽略，主误差源仍是 f16 权重。
+
+### 115.4 现在的账与下一步
+
+4K 墙 4022/3800 ≈ **1.06 s**（目标 9k ⇒ 0.45 s，还差 2.35×）。跟踪 GPU 里 MoE 两核仍占 ~721 ms
+（nsys 口径），attention+linear+norm+HC 等 ~400 ms。mma 内核现在的效率损失主要在**解码/staging 与
+wmma 计算串行**：1 CTA/SM、每个 K block 一次 barrier，decode 的 global 读与 f16 转换完全暴露。
+
+1. **k-block 双缓冲/流水线**（最大单项）：kCols 32 或把 stage 降到半块，使 2 stage smem 进预算，
+   decode(k+1) 与 wmma(k) 重叠；目标 gate/up+down 再 ×1.3–1.5；
+2. attention 尾 chunk 的稀疏 Mma（129 ms）与 linear/HC 组（~200 ms）；
+3. decode 180 仍完全未动（92–97 tok/s），需要单独的 native/MMA 化与 host 间隔治理。

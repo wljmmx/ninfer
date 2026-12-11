@@ -601,6 +601,99 @@ __global__ void down_grouped_kernel(const bf16* gated, ExpertBank bank_d, const 
 }
 
 // ------------------------------------------------------------------------------------------------
+// f16 tensor-core down (same opt-in as gate/up). CTA = (expert, 64 hidden columns of one slice):
+// the gated rows and the down weight K-block are staged as f16, eight warps run 16x16x16 wmma
+// with f32 accumulators, and the fragment tile is written straight to the f32 contributions the
+// reduce consumes.
+template <int DT>
+__global__ void down_mma16_kernel(const bf16* gated, ExpertBank bank_d, const std::int32_t* order,
+                                  const std::int32_t* offsets, float* contrib, int intermediate,
+                                  int top_k, int slice_base, int slice_cols) {
+    using namespace nvcuda;
+    constexpr int kRoutes = 2 * kMchunk;  // up to 32 routed rows per pass
+    constexpr int kCols   = 64;           // hidden columns per CTA
+    constexpr int kStride = kBlock + 8;   // padded f16 row stride (same bank padding as gate/up)
+
+    extern __shared__ unsigned char smem[];
+    half* xs   = reinterpret_cast<half*>(smem);
+    half* wd16 = xs + kRoutes * kStride;
+    int* meta  = reinterpret_cast<int*>(wd16 + kCols * kStride);
+    int* rt    = meta;
+
+    const int expert  = blockIdx.x;
+    const int n0      = blockIdx.y * kCols;
+    const int begin   = offsets[expert];
+    const int end     = offsets[expert + 1];
+    const int warp    = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int rb      = warp >> 2;
+    const int cb      = warp & 3;
+    const int dn_bytes = bank_d.type_bytes;
+
+    for (int m0 = begin; m0 < end; m0 += kRoutes) {
+        const int mc = min(kRoutes, end - m0);
+        for (int i = threadIdx.x; i < kRoutes; i += blockDim.x) {
+            rt[i] = i < mc ? order[m0 + i] : 0;
+        }
+        __syncthreads();
+
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> c;
+        wmma::fill_fragment(c, 0.0f);
+
+        for (int kb = 0; kb < intermediate / kBlock; ++kb) {
+            {
+                constexpr int kVec = kBlock / 4;
+                const int groups = mc * kVec;
+                for (int g = threadIdx.x; g < groups; g += blockDim.x) {
+                    const int r = g / kVec;
+                    const int q = g - r * kVec;
+                    const bf16* src = gated + std::size_t(rt[r]) * intermediate +
+                                      std::size_t(kb) * kBlock + q * 4;
+                    const uint2 raw = *reinterpret_cast<const uint2*>(src);
+                    const std::uint32_t lo = common::bf16x2_bits_to_f16x2_bits(raw.x);
+                    const std::uint32_t hi = common::bf16x2_bits_to_f16x2_bits(raw.y);
+                    *reinterpret_cast<uint2*>(xs + std::size_t(r) * kStride + q * 4) =
+                        make_uint2(lo, hi);
+                }
+            }
+            for (int idx = threadIdx.x; idx < kCols * 4; idx += blockDim.x) {
+                const int r    = idx / 4;
+                const int span = idx - r * 4;
+                const auto* src = expert_row(bank_d, expert, slice_base + n0 + r) +
+                                  std::size_t(kb) * dn_bytes;
+                float v[64];
+                decode_block_span<DT>(src, span, v);
+                half* dst = wd16 + std::size_t(r) * kStride + span * 64;
+#pragma unroll
+                for (int i = 0; i < 64; ++i) { dst[i] = __float2half(v[i]); }
+            }
+            __syncthreads();
+
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> af;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> bf;
+            for (int kt = 0; kt < kBlock / 16; ++kt) {
+                wmma::load_matrix_sync(af, xs + std::size_t(rb) * 16 * kStride + kt * 16, kStride);
+                wmma::load_matrix_sync(bf, wd16 + std::size_t(cb) * 16 * kStride + kt * 16, kStride);
+                wmma::mma_sync(c, af, bf, c);
+            }
+            __syncthreads();
+        }
+
+        float* tile = reinterpret_cast<float*>(xs) + std::size_t(warp) * 256;
+        wmma::store_matrix_sync(tile, c, 16, wmma::mem_row_major);
+        __syncwarp();
+        for (int i = lane; i < 256; i += 32) {
+            const int r   = rb * 16 + i / 16;
+            const int col = cb * 16 + i % 16;
+            if (r >= mc) { continue; }
+            contrib[std::size_t(rt[r]) * slice_cols + n0 + col] = tile[i];
+        }
+        __syncthreads();
+    }
+    (void)top_k;
+}
+
+// ------------------------------------------------------------------------------------------------
 // Epilogue: sum the route contributions in route order and add (or write) into the residual.
 __global__ void down_reduce_kernel(const float* contrib, const float* coef, bf16* residual,
                                    int slice_cols, int top_k, int slice_base, int hidden,
@@ -786,17 +879,35 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
         const int slice_cols = std::min(kDownSlice, hidden - slice_base);
         const int tiles      = (slice_cols + kNtile - 1) / kNtile;
         (void)slice_tiles;
-        const dim3 grid(experts, tiles);
-        static bool down_attr = [] {
-            (void)cudaFuncSetAttribute(
-                reinterpret_cast<const void*>(&down_grouped_kernel<DT>),
-                cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024);
-            return true;
-        }();
-        (void)down_attr;
-        down_grouped_kernel<DT><<<grid, 256, down_smem, stream>>>(
-            gated, banks.down, order, offsets, contrib, hidden, intermediate, top_k, slice_base,
-            slice_cols, tiles);
+        if (mma16 && slice_cols % 64 == 0) {
+            const int mma_tiles = slice_cols / 64;
+            const dim3 grid(experts, mma_tiles);
+            const int mma_smem = (2 * kMchunk * (kBlock + 8) + 64 * (kBlock + 8)) *
+                                     int(sizeof(half)) +
+                                 2 * kMchunk * int(sizeof(int));
+            static bool down_mma_attr = [] {
+                (void)cudaFuncSetAttribute(
+                    reinterpret_cast<const void*>(&down_mma16_kernel<DT>),
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024);
+                return true;
+            }();
+            (void)down_mma_attr;
+            down_mma16_kernel<DT><<<grid, 256, mma_smem, stream>>>(
+                gated, banks.down, order, offsets, contrib, intermediate, top_k, slice_base,
+                slice_cols);
+        } else {
+            const dim3 grid(experts, tiles);
+            static bool down_attr = [] {
+                (void)cudaFuncSetAttribute(
+                    reinterpret_cast<const void*>(&down_grouped_kernel<DT>),
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024);
+                return true;
+            }();
+            (void)down_attr;
+            down_grouped_kernel<DT><<<grid, 256, down_smem, stream>>>(
+                gated, banks.down, order, offsets, contrib, hidden, intermediate, top_k,
+                slice_base, slice_cols, tiles);
+        }
         down_reduce_kernel<<<tokens, 256, 0, stream>>>(
             contrib, coef, residual, slice_cols, top_k, slice_base, hidden, residual_col_elems,
             mode == MoeEpilogue::AddResidual ? 1 : 0);

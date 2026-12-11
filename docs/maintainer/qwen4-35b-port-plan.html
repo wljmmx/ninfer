@@ -1656,6 +1656,20 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="T1.3" checked>
+  <div class="body"><div class="t"><span class="id">T1.3</span><b>down 也 f16 tensor-core：4K prefill 2.82 → 3.80k（+35%）、2576 → 3.27k</b></div>
+  <div class="d">同一个 `NINFER_GGML_GROUPED_MMA16` 开关下新增 `down_mma16_kernel`：CTA=(expert,64 列
+  hidden 分片)、≤32 routes，每 K block 把 gated 行与 down 权重 tile 转 f16 进 smem（行距 264 halves
+  bank padding），8 warp 跑 wmma f32 累加，fragment tile 直接写 f32 contrib。K=intermediate=512。</div>
+  <div class="ev"><b>实测</b>：4K <b>3.78–3.81k</b>（+35%）、2576 <b>3.26/3.27k</b>；nsys gate_up_mma16
+  713→<b>382 ms</b>（×1.87）、down 535→<b>339 ms</b>（×1.58）。<b>数值</b>：24-id 前 <b>10 个 token</b>
+  与 f32 一致（只开 gate/up 时 6 个）；PPL <b>14.093349</b>（gate/up-only 14.093274，f32 14.465805）。
+  下一步：k-block 双缓冲流水线（decode 与 wmma 串行是当前主要损失），attention/linear/HC 组，
+  decode 180 独立立项（92–97 未动）。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.92" checked>
   <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>
   <div class="d">为省 x staging 的跨 n-tile 重复，把 CTA 的 n 覆盖 32→64（两个权重相位共享 staged x）。
