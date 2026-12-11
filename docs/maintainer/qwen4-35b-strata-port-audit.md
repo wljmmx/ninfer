@@ -4701,3 +4701,50 @@ opt-in 组合（`NINFER_GGML_GROUPED_MMA16=1` 及其 RT）为已记录的 f16 �
 1. 用安全足迹配置（§134.3）复测：预期 4K prefill ≈2.5–3.5k、decode ≈100+；
 2. 恢复 decode split 扫描（`NINFER_QSA_DECODE_SPLITS` 8/16/32/64）并落一个并行默认；
 3. 继续 §128.4 的内核路线；每一步都先量一次"空闲物理内存 / pin 是否被拒"再跑。
+
+## 135. 事故根因更正：VRAM 超订（不是宿主内存单独造成）（2026-12-11 深夜）
+
+§134 把事故归因为宿主内存压力（host tier pin ~25 GiB）。在同一台机器上继续做**专家缓存容量
+扫描**后，根因更精确：**VRAM 超订**。
+
+### 135.1 证据：同一时段、同一命令、只改 `NINFER_EXPERT_CACHE_MB`
+
+| cache | 4K prefill | 备注 |
+|---|---|---|
+| 17000 | 1.45k | VRAM 峰值 ~21.8 GB |
+| 18000 | 1.98k | |
+| **19000** | **2.62 / 2.72k（两次一致）** | 稳定 |
+| 19500 | 150（墙 37.6 s） | 临界，开始换页 |
+| 20000 | >10 分钟卡死（`[hang]`） | 超订，与两次硬死机同状态 |
+| 桌面空闲 VRAM | 1.28 GiB（旧健康期 ~0.9 GiB） | 浏览器/桌面占用增大 |
+
+盈亏：`weights 2.62 GiB + workspace ~0.18 + sequence ~0.1 + KV ~0.01 + CUDA context ~0.4 +
+桌面 1.28 ≈ 4.6 GiB`，而 24.56 GiB 总容量 − 20 GiB pool ≈ 4.56 GiB ⇒ **20 GB 的 pool 刚好越过
+容量上限**（引擎自己打印 "free after weights 19.8 GiB" 而 pool 19.96 GB 已略超）。超订后 WDDM
+把 VRAM 页换到宿主内存：GPU 显示 100% util / 2865 MHz 但只有 ~102 W（全部 stall），引擎慢
+30–100×；叠加 host tier 的 ~25 GiB pin 后系统被拖入硬死机。
+
+### 135.2 修复与实测（稳定配置：cache=19000 + host-leg）
+
+| 项 | 数值 |
+|---|---|
+| 4K prefill | **2.62 / 2.72k tok/s** |
+| decode 300 token（ctx1024） | **84.2 tok/s** |
+| 280-token prompt prefill | 727 tok/s |
+| 24-token ids | `760 1156 … 471`（f16 口径，确定性） |
+| PPL | **2.645703 / 14.093349** |
+
+旧健康期的 3.8k/114 是**桌面 VRAM 更低（~0.9 GiB）从而能开 20000 pool** 时的数字；当前桌面占用
+1.28 GiB 时 20000 不可行。要回到 3.8k/114，需要先释放桌面/浏览器的 GPU 占用，或接受 19000 的
+2.7k/84。
+
+### 135.3 结论与操作建议
+
+1. **推荐配置：`NINFER_EXPERT_CACHE_MB=19000`**（family 默认的 `NINFER_BUDGET_EXPERT_MB=19000`
+   正是这个安全值；本战役用显式 20000 是越过边界的原因）；
+2. 跑分前关掉浏览器/Office 等占 VRAM 的桌面程序，并确认 `nvidia-smi memory.used` 空闲值
+   （≥2 GiB 余量才开 20000）；
+3. 引擎侧可加一道"pool ≤ free-after-weights − 2 GiB"的钳制（后续代码工作）；
+4. decode split 扫描（`NINFER_QSA_DECODE_SPLITS` 8/16/32/64）在 19000 下为 83.2–85.3，**无差异**
+   ⇒ decode 当前瓶颈不是 attention 并行度，而是专家覆盖（cache 缩小后 host 读取增多），
+   后续 decode 工作应以"减少 per-token expert 读取/融合内核"为主。
