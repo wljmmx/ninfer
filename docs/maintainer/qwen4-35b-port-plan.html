@@ -1759,6 +1759,21 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="T1.10" checked>
+  <div class="body"><div class="t"><span class="id">T1.10</span><b>撤回 QSA chunk 悬崖（状态伪影）+ 测量协议 v2</b></div>
+  <div class="d">同一配置连续 5 次的进程墙 <b>9.4/9.5/9.6 s vs 27.2/28.9 s 双峰</b>（22.32 GiB artifact
+  的 page cache 冷/暖，启动 materialise 19.96 GiB）；后续时段环境负载再让 4K prefill 从 3.8k 掉到
+  0.1–1.0k。同一（变慢的）状态里，chunk 1024 的 QSA 内核也是 <b>24.75 ms/launch</b>（安静状态是
+  0.575 ms）⇒ round 109 的"chunk 2048 的 QSA 44× 悬崖"<b>是状态伪影，撤回</b>；"chunk 2048/4096
+  被 QSA 挡住"的结论待安静状态重测。</div>
+  <div class="ev">内核探针（`NINFER_QSA_SELECT_PROBE`）仍有效：两种宽度下 fast 路径全命中、
+  slow_ctas=0 ⇒ 假设 A（选择完整性回退）证伪；探针含 per-launch sync，只用于计数。
+  <b>协议 v2</b>：记录墙+启动段；同配置≥2 次只取快启动样本；A/B 同时段交替；跨时段不比较；
+  先跑校准配置再继续。下一轮：安静状态下用 v2 重测 chunk sweep 与 QSA，再决定大 chunk 路线。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.92" checked>
   <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>
   <div class="d">为省 x staging 的跨 n-tile 重复，把 CTA 的 n 覆盖 32→64（两个权重相位共享 staged x）。

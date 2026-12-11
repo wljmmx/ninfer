@@ -4063,3 +4063,63 @@ smem/Load 模式也一致；每 CTA 的工作量按 query×visible 只涨约 1.3
    2051 前后 `complete` 翻转）与假设 B；
 3. 按结论改：若是回退路径问题，让 `complete` 判定与 budget 边界解耦（或对 chunk 宽度自适应）；
    若是 staging 页寻址问题，改成按页批量展开。目标先让 chunk 2048 的 QSA 回到 ≤2 ms/层量级。
+
+## 122. 测量状态的陷阱：撤回"QSA chunk 宽度悬崖"，并升级测量协议（round 110）
+
+### 122.1 现象一：新进程的运行是双峰的（page cache）
+
+同一配置（2062-token prompt、chunk 1024、mma16+freeze）连续跑 5 次：
+
+| run | 进程墙 | prefill |
+|---|---|---|
+| 1 | 28.9 s | 106 t/s |
+| 2 | 9.6 s | 1.80k |
+| 3 | 27.2 s | 109 t/s |
+| 4 | 9.5 s | 1.62k |
+| 5 | 9.4 s | 1.78k |
+
+artifact 是 **22.32 GiB**（`R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer`）。双峰来自启动期
+19.96 GiB 专家池 materialise 是否命中 OS page cache：命中 ~1.5 s，未命中要读盘十几秒。
+**这些慢进程没有可比性**（prefill 只有 ~100 t/s）。
+
+### 122.2 现象二：环境负载漂移会把同一配置再压 3–5 倍
+
+同一台机器在后续时段再测：4K prompt 的 chunk 1024/2048/4096 进程墙变成 12–47 s（此前
+1.06–5.2 s），4K chunk 1024 的 prefill 从 3.8k 掉到 0.1–1.0k。系统侧有持续高 CPU 进程
+（Harness/HiMOS/chrome 等），而本引擎的 prefill 墙本就有 host 分量（§119），CPU 争用会直接放大它。
+
+### 122.3 撤回：round 109 的"QSA chunk 宽度悬崖"是状态伪影
+
+round 109 的结论是"同一个 `sparse_gqa_all_select_kernel` 在 chunk 1024 时 0.575 ms/launch、
+chunk 2048 时 25.4 ms/launch（44×）"。本轮在同一（已变慢的）机器状态里做**同状态对照**：
+
+| 当前状态，nsys QSA 内核总和 | chunk 1024 | 备注 |
+|---|---|---|
+| 本轮同状态 | **495 ms / 20 launches = 24.75 ms** | 与"chunk 2048 的 25.4 ms"同量级 |
+
+=⇒ **25 ms 不是 chunk 宽度的属性，而是机器状态的属性**（早先安静状态下同一内核 0.575 ms）。
+所以"chunk 2048/4096 被 QSA 悬崖挡住"的结论**不成立**，需要在安静状态下重测。§121 里
+"wall 标定"的 chunk 对比（3.62k vs 1.47k）同样可能被启动/负载状态污染，一并撤回待重测。
+
+仍然成立的部分：round 110 的内核探针（`NINFER_QSA_SELECT_PROBE`）显示两种宽度下 **fast 路径
+全部命中、slow_ctas=0、无逐 query 回退** ⇒ 假设 A（选择完整性回退）被证伪；探针本身每次
+launch 都要 `cudaStreamSynchronize`，对墙有强扰动，只用于计数不用于计时。
+
+### 122.4 测量协议 v2（后续所有 A/B 必须遵守）
+
+1. 每次运行记录 **进程墙 + prefill + 启动段（materialise / engine ready）**；
+2. 同一配置至少 2 次，**只取"快启动"样本**（进程墙 < 15 s @ 4K prompt，或 materialise < 3 s）；
+   慢样本直接丢弃（page cache 冷）；
+3. 每个 A/B 交替跑（A,B,A,B），并要求同一时段；跨时段比较无效；
+4. 机器负载变化时（例如 4K chunk1024 的 prefill 从 3.8k 掉到 <2k），先停下测**校准配置**，
+   校准通过再继续；
+5. 内核级结论只在**同一次 nsys 采集/同一时段**内比较；nfys 的 kernel 时长也可能随状态膨胀
+   （本轮 QSA 24.75 vs 0.575 就是例子，说明连 GPU kernel 时长都会被环境放大，不能跨时段引用）。
+
+### 122.5 下一轮
+
+1. 等机器回到安静状态，用协议 v2 重测：chunk 1024/2048/4096 的 4K prefill（这是 9k 的结构性
+   问题，必须先有可信基线）；
+2. 重测 QSA 在 chunk 2048 的真实内核时长；若确实与 chunk 1024 同量级，则大 chunk 的 4× 权重
+   摊薄可以继续推进；
+3. 把"快启动样本"判定做进仓库脚本（`.temp/p48` 工具），以后所有报告都带状态标签。
