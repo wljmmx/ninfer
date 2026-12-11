@@ -3601,3 +3601,60 @@ QSA（~16/1420）。
 测量纪律沿用 §111.2：wall 必须空载多轮；kernel 结论用 nsys 逐核；decode 的 nsys 窗口需要
 单独的"纯 decode"采集方式（本轮试过 `--delay/--duration`，startup 时长不定导致窗口仍混入
 prefill，下一轮用应用内 NVTX 标记或更晚的窗口）。
+
+## 113. D1 结果与 9k 的算术：f32 MoE 的天花板低于目标（2026-12-11 round 99）
+
+### 113.1 否证：x 行直接读 global（env `NINFER_GGML_GROUPED_XG`）
+
+gate/up 的点积段每 float4 步要 6 次 `LDS.128`（2 行权重 + 4 行 staged x）。该映射下一个 warp 的
+32 lane 只差 n、共享同一个 m，理论上 x 从 global 读是**广播**（1 个 sector）。于是试了把 x tile 从
+smem 里拿掉、点积段直接 `uint2` 读 global 的变体（`load_x4`，每步只剩 2 次 LDS + 4 次广播 global）：
+
+| 配置（空载、交错 2 轮） | staged-x（现状） | global-x |
+|---|---|---|
+| 4K prefill | **2.78 / 2.79k tok/s** | 2.64 / 2.63k |
+| 2576 prefill | **2.39 / 2.41k** | 2.32 / 2.32k |
+
+⇒ 慢 5–6%：省下的 smem 指令被 global 广播的延迟/额外转换吃掉（1 CTA/SM、8 warp 的占用下 x 读
+不完全是带宽项而是延迟项）。已回退；该实验只加在 env 开关后、默认关。
+
+### 113.2 f32 有序求和的天花板（为什么 9k 不能靠调 grouped 内核）
+
+4K prefill 现在 2.80k = 墙 1.44 s，160 个 layer-pass（4 chunk × 40 层）⇒ **9.0 ms/layer-pass**。
+按 §112.3 的 roofline 与实测：
+
+| 项 | 现状/下单层 | 说明 |
+|---|---|---|
+| MoE（f32 有序） | 4.7 ms（→ smem 下界 2.0 ms） | 1024-token chunk、每层 gate/up + down 4 slices |
+| attention | ~0.8 ms | 4K 的 nsys 里 ~165 ms/160 pass |
+| linear / norm / HC / PLE | ~2.5 ms | |
+| host 间隔 | ~1.0 ms | |
+
+即使把 MoE 打到 f32 的 smem 下界 2.0 ms、其它项也各降一半，单层仍 ~5.5 ms ⇒ 4K 墙 ≈0.9 s ⇒
+**~4.5k tok/s 是 f32-有序实现的天花板**，离 9k 还差 2×。9k 要求 MoE ≤~1.0 ms/layer-pass 且
+linear/attention 同步减半 —— 这只能来自 **tensor-core（f16/bf16 mma，f32 accumulate）**：
+4090 的 fp16/bf16 张量核 330 TFLOPS vs FP32 82.6（4×），且每输出指令数大幅下降。
+
+### 113.3 参考实现与可移植性
+
+上游 Strata 有专门的 K-quant f16 MoE prefill 内核：
+`engine/src/prefill/moe_f16_kq.cu`（gate/up Q4_K/Q5_K 权重码保持 packed 在 LDS、每 wave 读 LDS 后
+转 f16 再做 `w = q*(d·sc) − dmin·m`；down 用 Q5_1）、表与激活/工作项在 `moe_f16_common.cuh`。
+**注意：该文件在本机树是 gfx11-only**（`__builtin_amdgcn_perm` 路径，CUDA 分支是空实现），
+不能直接编译到 sm_89；NVIDIA 侧需要按 `mma.sync.aligned.m16n8k16.f32.f16.f16.f32` 重写其 staging，
+或走该树 `moe_fused.cu`/`moe_mmq.hpp` 的 CUDA 路线。工作量：一个 kernel 族（gate/up + down）、
+K-quant header→f16 的逐组解码、f16 激活 staging、f32 累加 epilogue。
+
+### 113.4 门禁影响（需要用户确认）
+
+f16 mma 改变求和顺序与中间精度 ⇒ **24-id 逐位 + PPL 14.465805 不可能同时保持**。合理的替换口径：
+- 24 个 token 的 ids 仍应与 f32 参考一致（低比特差异通常在 argmax 上不显现，但不再保证）；
+- PPL 允许受控漂移（例如 |Δ mean_nll| ≤ 1e-3 或直接重测基线），同时保留 24-id 前缀匹配作为 sanity。
+在用户确认门禁口径之前，f16 路线只做 opt-in 实验（env 开关），默认仍走 f32 路径。
+
+### 113.5 下一步（D1′）
+
+1. 在 grouped gate/up 上做 **f16 MMA 原型**（Q4_K/Q5_K → f16 smem tile → m16n8k16，f32 acc）：
+   单测数值 + 4K/2576 prefill A/B；down 随后；
+2. linear/attention 的张量核账（bf16 mma 已经是 CUDA 实现，检查是否还有非张量核的项）；
+3. decode 180：先按 §112.4 的 GPU-busy 5.1 ms/token 找 host 间隔（干净窗口），再评估 native/MMA 化。

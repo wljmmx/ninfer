@@ -1626,6 +1626,21 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="T1.1" checked>
+  <div class="body"><div class="t"><span class="id">T1.1</span><b>D1 否证 + f32 天花板：9k 必须走 tensor-core MoE</b></div>
+  <div class="d">①把 x tile 从 smem 拿掉、点积直读 global（广播）的变体实测 <b>慢 5–6%</b>
+  （4K 2.63 vs 2.78k；2576 2.32 vs 2.40k）⇒ 1 CTA/SM 下 x 读是延迟项不是带宽项，已回退。
+  ②算术：4K 现在 1.44 s/160 layer-pass = 9.0 ms/层；就算 f32 MoE 打到 smem 下界 2.0 ms、其它减半，
+  单层仍 ~5.5 ms ⇒ <b>f32-有序实现天花板 ≈4.5k</b>，9k 差 2×。</div>
+  <div class="ev">⇒ 9k 必须用 <b>f16/bf16 tensor-core（f32 accumulate）</b>：参考实现是 Strata
+  <code>engine/src/prefill/moe_f16_kq.cu</code>（本机树为 gfx11-only，需按
+  <code>mma.m16n8k16.f32.f16.f16.f32</code> 重写 staging）。<b>代价</b>：f16 mma 改变求和顺序/精度
+  ⇒ 24-id 逐位 + PPL 14.465805 不可能同时保持，需用户确认新口径（24-token ids 匹配 + PPL 受控漂移）。
+  确认前 f16 路线只做 opt-in 实验。下一步：Q4_K/Q5_K f16 MMA 的原型 kernel + A/B。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.92" checked>
   <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>
   <div class="d">为省 x staging 的跨 n-tile 重复，把 CTA 的 n 覆盖 32→64（两个权重相位共享 staged x）。
