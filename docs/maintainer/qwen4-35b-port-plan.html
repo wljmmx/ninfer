@@ -1165,6 +1165,28 @@ a:hover{text-decoration:underline}
   <span class="chip blocked">受阻</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.69">
+  <div class="body"><div class="t"><span class="id">S1.69</span>工件 36.65 GB 的构成查明：专家 21.39 GB（与 q4_k_xl UD 预期一致）+ <b>PLE 词表 11.52 GB</b> + dense/MTP/vocab ~4 GB</div>
+  <div class="d">直接读 artifact 头统计（890 个 tensor）：<br>
+  · <b>专家</b>：gate 6.577 + up 6.577 + down 8.238 = <b>21.392 GB</b>（q4_K/q5_K/q6_K 混合，
+  与 q4_k_xl UD 的“约 21 GB”预期完全一致）；<br>
+  · <b>PLE 表</b>：<code>text.per_layer_token_embd.weight</code> <b>11.520 GB</b>，shape
+  <code>[160003584, 128]</code>、<code>ggml_iq4_nl</code> —— 模型自带的 per-layer token embedding
+  （PLE/engram）大表，占工件 31%；<br>
+  · 文本 dense 2.189 GB、MTP/draft 0.926 GB、vocab/embed 0.62 GB；<br>
+  · 合计 <b>36.65 GB</b>。<br>
+  ⇒ 权重并非比 q4_k_xl 更高精度；多出来的 ~13–14 GB 主要是 PLE 表（11.5 GB）与 MTP/vocab/dense。
+  这也解释了对比口径：Strata 的 q4_lite 数字对应“专家 19.92 GiB + dense”的工件，不含 11.5 GB PLE 表。<br>
+  <b>由此重开一个被忽略的路线</b>：PLE 表按 window 行流式读取（不在 VRAM 常驻），所以 VRAM 只需要
+  <b>专家 21.39 GB + dense 2.6 GB + KV/staging</b>。全专家驻留（30720/30720）需要 pool ≈20520 MiB，
+  与 dense 2683 + KV 291 + staging 1024 相加 ≈24.3 GB，刚好卡在 24 GB 边缘——首轮 cache 20500–20900
+  测试因超预算触发 WDDM 换页而挂起（已终止）。下一项：把 staging/KV 压到最小（UPLOAD_TURNS/KV）
+  精算预算后重测全驻留；若成功，prefill 的 19.5 GB/chunk 将改由 HBM 提供（≈20 ms/chunk），
+  prefill 有望从 735 跳到数千 t/s。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>

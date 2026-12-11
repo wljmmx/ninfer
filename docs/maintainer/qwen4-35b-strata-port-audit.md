@@ -2686,3 +2686,24 @@ threads/tiles）已系统尝试。需用户决策：重编码到 ≤21–22 GB�
 
 （default 735 prefill / 103–115 decode / 19.5 GB 文件读；warm 574 / 144 MB。）
 
+## 81. 工件构成与重新打开的“全专家驻留”路线（2026-12-11 round 68）
+
+直接统计 artifact 头（890 tensor，总 36.65 GB）：
+
+| 组成 | 大小 |
+|---|---|
+| 专家 gate/up/down（q4_K/q5_K/q6_K 混合） | 6.577 + 6.577 + 8.238 = **21.392 GB** |
+| `text.per_layer_token_embd.weight`（PLE 表，`[160003584,128]` iq4_nl） | **11.520 GB** |
+| 文本 dense（attention/GDN/路由等） | 2.189 GB |
+| MTP/draft | 0.926 GB |
+| vocab/embed | 0.62 GB |
+
+即：q4_k_xl UD 的专家权重就是 ~21.4 GB（符合预期），工件 36.6 GB 多出来的主要是 **11.5 GB PLE 表**
+与 ~4 GB dense/MTP/vocab；Strata 的 232/7136 对应的是不含 11.5 GB PLE 表的工件口径。
+
+重开路线：PLE 表按 window 行流式读、不在 VRAM 常驻，则 VRAM 只需专家 21.39 GB + dense 2.6 GB + KV/staging。
+全专家驻留（30720/30720）需要 pool ≈20520 MiB；与 dense 2683 + KV 291 + staging 1024 相加 ≈24.3 GB，
+贴着 24 GB 上限。首轮 cache 20500–20900 测试超预算触发 WDDM 换页挂起（job 已终止）。下一项：压
+staging/KV 精算预算后重测全驻留；成功则 prefill 的 19.5 GB/chunk 改由 HBM 提供（≈20 ms/chunk），
+prefill 有望从 735 跳到数千 t/s。
+
