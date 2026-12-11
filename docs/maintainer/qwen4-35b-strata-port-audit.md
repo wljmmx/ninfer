@@ -4000,3 +4000,66 @@ dense FullPrefix（chunk 1，1024 查询 × visible 2048）实测 **0.575 ms**�
    验证 query×visible 形状依赖；
 2. 设计多 query/CTA + 共享 KV staging 的稀疏 Mma（选择集与归约顺序不变），目标 ≤2–3 ms/层；
 3. 之后再做 MoE 的"权重解码一次、route 分块"重构，把大 chunk 的权重收益拿回来。
+
+## 121. QSA 的 chunk 宽度悬崖：同一个内核，同形状类，成本差 40×（round 109）
+
+### 121.1 wall 标定（不含 nsys 干扰，mma16 + host freeze，安静机）
+
+固定 chunk=1024，改变 prompt 长度（全部 ASCII "fox" 句）：
+
+| prompt tokens | chunk | 墙 | prefill |
+|---|---|---|---|
+| 1,042 | 1024 | 0.48 s | 2.16k |
+| 2,062 | 1024 | 0.57 s | 3.31k |
+| 3,082 | 1024 | 0.91 s | 3.40k |
+| 4,042 | 1024 | 1.14 s | 3.55k |
+
+⇒ chunk=1024 时增加 sparse chunk 几乎不涨（3.31→3.40→3.55k），**稀疏路径在 1024-chunk 下是好的**。
+
+但同样 2,062 token 换成 chunk=2048（单个 **dense** chunk，avg visible 只有 1,024）：
+
+| 2,062 tokens | prefill | 墙 |
+|---|---|---|
+| chunk 1024（2 个 dense chunk） | 3.62k | 0.57 s |
+| **chunk 2048（1 个 dense chunk）** | **1.47k** | **1.40 s** |
+
+⇒ chunk 宽度本身触发悬崖，与 sparse/dense 无关。
+
+### 121.2 nsys 定位：同一个内核实例，成本差 44×
+
+2,062-token / 单 chunk 2048 的 nsys（GPU 总和 1,513.8 ms）：
+
+| 内核 | 总量 | n | 每层 |
+|---|---|---|---|
+| **sparse_gqa_all_select_kernel<FP8,64,4,true,InPlace>** | **715.6 ms** | 10 | **71.6 ms** |
+| 另一个 QSA 实例 | 48.1 ms | 10 | 4.8 ms |
+| gate_up_mma16 | 147.8 + 123.6 ms | 16 + 24 | — |
+| down_mma16 | 98.4 + 51.7 ms | 96 + 64 | — |
+
+对比 4K/chunk1024 的同一实例：**11.5 ms / 20 次 = 0.575 ms/launch**（1,024 查询）。
+而 chunk2048 的实例是 25.4 ms/launch（2,048 查询、平均 visible 更小）⇒ **每 launch 贵 44×**。
+同样地 sparse Mma：1024 查询的 sparse chunk ~6.5 ms/launch，2,048 查询的 sparse chunk
+**216 ms/launch（chunk 2048 的 4K prompt 里 2,162.6 ms / 10 层）**，贵 ~33×。
+
+两次运行是**同一个模板实例**（`<FP8,64,4,true,Load=2>` / `<FP8,32,2,true,InPlace,true,2>`），
+smem/Load 模式也一致；每 CTA 的工作量按 query×visible 只涨约 1.3×，墙却涨 44×。
+
+### 121.3 已知线索与待验证假设
+
+- CTA = 4 query（dense）或 1 query×1 kv head（sparse）；grid.x = queries/4 或 queries × kv_heads，
+  两个规模都远超 SM 数，不是"grid 太小"；
+- 内核用 cp.async 双缓冲 + InPlace staging，按 64-key tile 推进；每 CTA 迭代次数只差 2×；
+- 假设 A：**`work.complete`（选择是否完整）在 chunk 2048 下为 0，触发逐 query 回退路径**
+  （kernel 注释明确写了 "the all_select kernel re-checks completion per four-query group"），
+  visible=2048 正好落在 budget 边界（512 blocks × 4 = 2048），counts 可能差一；
+- 假设 B：KV 页表在 chunk 2048 下单次写入 512 个 4-token 页，staging 的页寻址/展开循环变慢；
+- 假设 C：`a.tokens` 从 1024 变 2048 改变了 per-CTA 的 positions 跨度与 `end` 计算。
+
+### 121.4 下一轮（QSA 专项，先测量后改）
+
+1. 在内核里加 env 探针：每 CTA 打印 `work.count/complete/size/tiles`、实际迭代 tile 数、以及
+   dense 快路径 vs 回退路径的命中计数（host 按 launch 汇总）；
+2. 用 1,500 / 2,048 / 2,100 token 的 prompt + chunk 2048 扫边界，验证假设 A（visible 跨
+   2051 前后 `complete` 翻转）与假设 B；
+3. 按结论改：若是回退路径问题，让 `complete` 判定与 budget 边界解耦（或对 chunk 宽度自适应）；
+   若是 staging 页寻址问题，改成按页批量展开。目标先让 chunk 2048 的 QSA 回到 ≤2 ms/层量级。

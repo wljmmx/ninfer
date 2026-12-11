@@ -1742,6 +1742,23 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="T1.9" checked>
+  <div class="body"><div class="t"><span class="id">T1.9</span><b>QSA 的 chunk 宽度悬崖：同一内核实例成本差 40×（与 dense/sparse 无关）</b></div>
+  <div class="d">wall 标定（chunk 1024 不变，改变 prompt）：1,042→2.16k、2,062→3.31k、3,082→3.40k、
+  4,042→3.55k ⇒ 1024-chunk 下加 sparse chunk 几乎不涨。但同样 2,062 token 换成 chunk 2048（单 dense
+  chunk，avg visible 仅 1,024）就掉到 <b>1.47k</b>（墙 1.40s vs 0.57s）。nsys：同一个
+  `sparse_gqa_all_select_kernel<FP8,64,4,true,InPlace>` 在 chunk1024 是 0.575ms/launch（1,024 查询），
+  在 chunk2048 是 <b>25.4ms/launch</b>（2,048 查询、平均 visible 更小）⇒ 44×；sparse Mma 同样 33×
+  （6.5ms → 216ms/launch）。</div>
+  <div class="ev">每 CTA 工作量只涨 ~1.3×、grid 两种规模都远超 SM 数、模板实例完全相同。
+  待验证假设：A) `work.complete` 在 visible=2048（budget 边界）翻转为 0，触发逐 query 回退路径；
+  B) chunk 2048 单次写 512 个 4-token 页使 staging 页寻址变慢；C) `a.tokens` 改变 end/positions 跨度。
+  <b>下一轮</b>：内核内 env 探针 + 1,500/2,048/2,100 token 边界扫描，先定位再改；目标 chunk2048 的
+  QSA ≤2ms/层，解锁大 chunk 的权重解码 4× 摊薄。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.92" checked>
   <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>
   <div class="d">为省 x staging 的跨 n-tile 重复，把 CTA 的 n 覆盖 32→64（两个权重相位共享 staged x）。
