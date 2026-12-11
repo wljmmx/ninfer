@@ -2446,3 +2446,25 @@ freeze 模式 + CUDA Graph：24-id 前 6–10 个 token 与基线一致，之后
 "SSD 流式 + GPU" 慢 1.6×，暂不能替换默认模式。下一步：**AVX2 int8 A8 内核**（对标 Strata
 `iq_avx2` 的 maddubs 路径，预期 8–16× CPU 半），再评估 default 是否切到常驻模式。
 
+## 70. AVX2 int8 A8 内核（q4_K/q5_K）与 freeze 路径测量（2026-12-11 round 57）
+
+实现（`src/ops/moe/routed_swiglu/cpu/ggml.cpp`，AVX2 guard 内）：
+
+- `a8_k_group_sums`：32 值 q4_K/q5_K 组 → `maddubs`（codes 无符号 × int8 激活）× `madd` 得到
+  `Σcode·x` 与 `Σx` 两个 int32 和；
+- `a8_k_row_avx2<Down>`：8 组循环，float 合成 `(d·sc)·Σcode·x − (dmin·m)·Σx`；gate/up 用每 256 的
+  activation scale，down 用每 32；
+- q4_K/q5_K 的 gate/up、down 表项全部改到 AVX2 行；Q6_K 暂留 decode 回退。
+
+测量（freeze + static seats，no-graph，短 4K prompt）：
+
+| 臂 | 24-id | prefill | decode |
+|---|---|---|---|
+| freeze（无 A8） | match=True | 396.0 t/s | 78.4 |
+| freeze + A8(gate/up+down) | match=True | 404.7 t/s | 73.2 |
+
+即新内核数值上正确、但**没有带来 prefill 提升**；日志中 `[a8]` 诊断行未出现，说明 CPU 半没有走到
+`ggml.cpp` 的 A8 分支（该 prefill 走 dynamic split 路径，其 CPU 半可能用另一 entry），或 CPU 半并非
+默认流式与 freeze 差距的主因。下一项：给 CPU 半/host-term 等待加计时（`NINFER_STAGE_TIMING`、
+`NINFER_CPU_TIMING`），确认占比后再决定接对内核入口或改走 GPU 直读 pinned alias。
+

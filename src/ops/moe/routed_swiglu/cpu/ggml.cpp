@@ -486,6 +486,98 @@ inline __m256i sign_bits(std::uint32_t mask) {
                            _mm256_set1_epi8(1));
 }
 
+// --------------------------------------------------------------------------------------------------
+// AVX2 int8 rows for the GGML K-quant banks (Q4_K/Q5_K). One 32-value group per step: the packed
+// nibbles become `maddubs`' unsigned operand, the int8 activation its signed one, and the group's
+// two integer sums are combined with the block's (d, sc) and (dmin, m) in float. That is the same
+// algebra the scalar fallback below performs with a full float decode, without the decode.
+inline int a8_hsum_i32(__m256i v) {
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    return hsum4_i32(s);
+}
+
+// K-quant six-bit scale/min pair (upstream's get_scale_min_k4), as raw integers.
+inline void a8_scale_min_k4(int j, const std::uint8_t* q, int& sc, int& m) {
+    if (j < 4) {
+        sc = int(q[j] & 63u);
+        m  = int(q[j + 4] & 63u);
+    } else {
+        sc = int((q[j + 4] & 0x0fu) | ((q[j - 4] >> 6) << 4));
+        m  = int((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+    }
+}
+
+// Two integer sums for one 32-value q4_K/q5_K group against the int8 activation.
+inline void a8_k_group_sums(const std::uint8_t* q, const std::uint8_t* qh, int gb,
+                            const std::int8_t* act, int& sum_cx, int& sum_x) {
+    const __m256i bytes = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q));
+    const __m256i mask  = _mm256_set1_epi8(0x0f);
+    __m256i codes       = (gb & 1) ? _mm256_and_si256(_mm256_srli_epi16(bytes, 4), mask)
+                                   : _mm256_and_si256(bytes, mask);
+    if (qh != nullptr) {
+        const __m256i high = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qh));
+        const __m256i bits = _mm256_and_si256(_mm256_srli_epi16(high, gb),
+                                              _mm256_set1_epi8(1));
+        codes = _mm256_add_epi8(codes, _mm256_slli_epi16(bits, 4));
+    }
+    const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(act));
+    const __m256i ones = _mm256_set1_epi8(1);
+    sum_cx = a8_hsum_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(codes, x),
+                                           _mm256_set1_epi16(1)));
+    sum_x  = a8_hsum_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(ones, x),
+                                           _mm256_set1_epi16(1)));
+}
+
+// One q4_K or q5_K row. `down` selects the activation scale granularity: gate/up carries one scale
+// per 256-value block, down one per 32 values.
+template <bool Down>
+inline float a8_k_row_avx2(const std::uint8_t* base, int columns, const float* act_scale,
+                           const std::int8_t* act_q, bool q5) {
+    const int block       = 256;
+    const std::size_t stride = q5 ? 176u : 144u;
+    const int blocks      = columns / block;
+    const float* row_scale = act_scale;
+    float acc              = 0.0f;
+    for (int b = 0; b < blocks; ++b) {
+        const std::uint8_t* blk = base + static_cast<std::size_t>(b) * stride;
+        const float d           = core::detail::half_at(blk);
+        const float mn          = core::detail::half_at(blk + 2);
+        const std::uint8_t* qs  = blk + (q5 ? 48 : 16);
+        const std::uint8_t* qh  = q5 ? blk + 16 : nullptr;
+        const std::int8_t* act  = act_q + 256 * b;
+        float block_sum         = 0.0f;
+        for (int g = 0; g < 8; ++g) {
+            int sc = 0, m = 0;
+            a8_scale_min_k4(g, blk + 4, sc, m);
+            int sum_cx = 0, sum_x = 0;
+            a8_k_group_sums(qs + 32 * (g >> 1), qh, g, act + 32 * g, sum_cx, sum_x);
+            const float group = (d * static_cast<float>(sc)) * static_cast<float>(sum_cx) -
+                                (mn * static_cast<float>(m)) * static_cast<float>(sum_x);
+            block_sum += Down ? group * row_scale[b * 8 + g] : group;
+        }
+        if constexpr (!Down) { block_sum *= row_scale[b]; }
+        acc += block_sum;
+    }
+    return acc;
+}
+
+inline float a8_q4k_gate_row(const std::uint8_t* base, int columns, const float* act_scale,
+                             const std::int8_t* act_q) {
+    return a8_k_row_avx2<false>(base, columns, act_scale, act_q, false);
+}
+inline float a8_q5k_gate_row(const std::uint8_t* base, int columns, const float* act_scale,
+                             const std::int8_t* act_q) {
+    return a8_k_row_avx2<false>(base, columns, act_scale, act_q, true);
+}
+inline float a8_q4k_down_row(const std::uint8_t* base, int columns, const float* act_scale,
+                             const std::int8_t* act_q) {
+    return a8_k_row_avx2<true>(base, columns, act_scale, act_q, false);
+}
+inline float a8_q5k_down_row(const std::uint8_t* base, int columns, const float* act_scale,
+                             const std::int8_t* act_q) {
+    return a8_k_row_avx2<true>(base, columns, act_scale, act_q, true);
+}
+
 enum : int { kA8Iq2Xxs = 16, kA8Iq2Xs = 17, kA8Iq3Xxs = 18, kA8Iq3S = 21, kA8Iq2S = 22 };
 
 inline bool a8_gate_format(QType format) {
@@ -810,8 +902,8 @@ inline A8RowFn a8_gate_row_fn_impl(QType format) {
     case QType::GGML_IQ3_XXS: return &a8_gate_row_dot_t<kA8Iq3Xxs, IA, GROUP, GATHER>;
     case QType::GGML_IQ3_S: return &a8_gate_row_dot_t<kA8Iq3S, IA, GROUP, GATHER>;
     case QType::GGML_IQ2_S: return &a8_gate_row_dot_t<kA8Iq2S, IA, GROUP, GATHER>;
-    case QType::GGML_Q4_K: return &a8_k_gate_row_dot_t<QType::GGML_Q4_K>;
-    case QType::GGML_Q5_K: return &a8_k_gate_row_dot_t<QType::GGML_Q5_K>;
+    case QType::GGML_Q4_K: return &a8_q4k_gate_row;
+    case QType::GGML_Q5_K: return &a8_q5k_gate_row;
     case QType::GGML_Q6_K: return &a8_k_gate_row_dot_t<QType::GGML_Q6_K>;
     default: throw std::invalid_argument("routed_swiglu CPU: no A8 kernel for this gate/up format");
     }
@@ -1008,7 +1100,9 @@ inline float a8_down_row_dot_at(const std::uint8_t* base, QType format, int colu
                                 const float* act_scale, const std::int8_t* act_q) {
     if (format == QType::GGML_Q2_0) { return a8_q2_0_dot_at(base, columns, act_scale, act_q); }
     if (format == QType::GGML_IQ4_NL) { return a8_iq4nl_dot_at(base, columns, act_scale, act_q); }
-    if (format == QType::GGML_Q4_K || format == QType::GGML_Q5_K || format == QType::GGML_Q6_K) {
+    if (format == QType::GGML_Q4_K) { return a8_q4k_down_row(base, columns, act_scale, act_q); }
+    if (format == QType::GGML_Q5_K) { return a8_q5k_down_row(base, columns, act_scale, act_q); }
+    if (format == QType::GGML_Q6_K) {
         return a8_k_block_dot_at(base, format, columns, act_scale, act_q, 32);
     }
     throw std::invalid_argument("routed_swiglu CPU: no A8 kernel for this down format");

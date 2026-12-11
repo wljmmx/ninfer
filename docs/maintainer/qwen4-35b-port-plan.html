@@ -967,6 +967,24 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.58">
+  <div class="body"><div class="t"><span class="id">S1.58</span>AVX2 int8 A8 内核（q4_K/q5_K）落地、freeze 24-id 仍逐位；但 prefill 未提速 ⇒ CPU 半不是当前瓶颈</div>
+  <div class="d">按 Strata `iq_avx2` 的 maddubs 布局实现 K-quant 的 AVX2 int8 行点积：q4_K/q5_K 的 32 值组
+  （低 4 位 nibble + q5_K 高位）作 `maddubs` 无符号操作数、int8 激活作有符号操作数，组内取两个整数和
+  （Σcode·x、Σx）后用块级 d/sc/dmin/m 与 16/32 粒度 scale 在 float 合成；gate/up（每 256 一个 scale）与
+  down（每 32 一个 scale）各一套，Q6_K 暂留 decode 回退。<br>
+  <b>结果</b>：构建通过；freeze 模式 + <code>NINFER_MOE_A8=1/NINFER_MOE_A8_DOWN=1</code> 与不开 A8 的
+  24-id 都 <b>match=True</b>（A8 量化误差未改变输出）；但 prefill <b>396.0 → 404.7 t/s</b>（噪声内），
+  decode 78.4 → 73.2。<br>
+  ⇒ 两条推论：(a) 新增 AVX2 内核没有被这条 prefill 路径有效使用（日志里连 <code>[a8]</code> 一次性
+  诊断行都没有出现，说明 CPU 半没有走到 <code>ggml.cpp</code> 的 A8 选择分支）；或 (b) CPU 半本就不是
+  freeze prefill 与默认流式差距的主因。下一项必须先给 CPU 半/动态 split 路径加计时（
+  <code>NINFER_STAGE_TIMING</code>/<code>CPU_TIMING</code>、host-term 等待），确认 CPU 占比后再决定是
+  接对内核入口还是换思路（GPU 直读 pinned alias）。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
