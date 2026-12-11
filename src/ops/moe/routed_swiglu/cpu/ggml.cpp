@@ -81,6 +81,43 @@ inline float block_dot_f32(const float* a, const float* b, int n) {
 #endif
 }
 
+// Scalar A8 fallbacks for the GGML K-quant banks (Q4_K/Q5_K/Q6_K). The warm tier's CPU half is
+// handed int8 activations, so the block is decoded with the same decoder the float leg uses and
+// dotted against them; `scale_stride` is 256 for the gate/up activation (block_q8_K) and 32 for the
+// down activation (block_q8_0). Correctness first: the CPU half owns a small share of a layer's
+// routes, and a missing kernel used to abort the whole prefill.
+inline float a8_k_block_dot_at(const std::uint8_t* base, QType format, int columns,
+                               const float* act_scale, const std::int8_t* act_q,
+                               int scale_stride) {
+    const auto geometry = core::ggml_block_geometry(format);
+    const int block     = static_cast<int>(geometry.block);
+    const auto stride   = static_cast<std::size_t>(geometry.type_bytes);
+    const auto decode   = decoder(format);
+    alignas(32) float values[256];
+    const int blocks = columns / block;
+    const int groups = block / scale_stride;
+    float acc        = 0.0f;
+    for (int b = 0; b < blocks; ++b) {
+        decode(base + static_cast<std::size_t>(b) * stride,
+               std::span<float>(values, static_cast<std::size_t>(block)));
+        for (int g = 0; g < groups; ++g) {
+            float dot = 0.0f;
+            for (int i = 0; i < scale_stride; ++i) {
+                const int at = g * scale_stride + i;
+                dot += values[at] * static_cast<float>(act_q[b * block + at]);
+            }
+            acc += dot * act_scale[b * groups + g];
+        }
+    }
+    return acc;
+}
+
+template <QType Format>
+inline float a8_k_gate_row_dot_t(const std::uint8_t* base, int columns, const float* act_scale,
+                                 const std::int8_t* act_q) {
+    return a8_k_block_dot_at(base, Format, columns, act_scale, act_q, 256);
+}
+
 // ---------------------------------------------------------------------------------------------------
 // A8 (int8 activation) — the form Strata uses, and the reason its CPU half is a class faster than the
 // float reference here. `iq_avx2_rows.inl` in strata-official: the weight grids stay UNSIGNED and the
@@ -454,7 +491,8 @@ enum : int { kA8Iq2Xxs = 16, kA8Iq2Xs = 17, kA8Iq3Xxs = 18, kA8Iq3S = 21, kA8Iq2
 inline bool a8_gate_format(QType format) {
     return format == QType::GGML_IQ2_XXS || format == QType::GGML_IQ2_XS ||
            format == QType::GGML_IQ3_XXS || format == QType::GGML_IQ3_S ||
-           format == QType::GGML_IQ2_S;
+           format == QType::GGML_IQ2_S || format == QType::GGML_Q4_K ||
+           format == QType::GGML_Q5_K || format == QType::GGML_Q6_K;
 }
 
 // The eight indices of a 32-value half, spread from ONE high-bit byte so the scalar loop does not
@@ -772,6 +810,9 @@ inline A8RowFn a8_gate_row_fn_impl(QType format) {
     case QType::GGML_IQ3_XXS: return &a8_gate_row_dot_t<kA8Iq3Xxs, IA, GROUP, GATHER>;
     case QType::GGML_IQ3_S: return &a8_gate_row_dot_t<kA8Iq3S, IA, GROUP, GATHER>;
     case QType::GGML_IQ2_S: return &a8_gate_row_dot_t<kA8Iq2S, IA, GROUP, GATHER>;
+    case QType::GGML_Q4_K: return &a8_k_gate_row_dot_t<QType::GGML_Q4_K>;
+    case QType::GGML_Q5_K: return &a8_k_gate_row_dot_t<QType::GGML_Q5_K>;
+    case QType::GGML_Q6_K: return &a8_k_gate_row_dot_t<QType::GGML_Q6_K>;
     default: throw std::invalid_argument("routed_swiglu CPU: no A8 kernel for this gate/up format");
     }
 }
@@ -967,6 +1008,9 @@ inline float a8_down_row_dot_at(const std::uint8_t* base, QType format, int colu
                                 const float* act_scale, const std::int8_t* act_q) {
     if (format == QType::GGML_Q2_0) { return a8_q2_0_dot_at(base, columns, act_scale, act_q); }
     if (format == QType::GGML_IQ4_NL) { return a8_iq4nl_dot_at(base, columns, act_scale, act_q); }
+    if (format == QType::GGML_Q4_K || format == QType::GGML_Q5_K || format == QType::GGML_Q6_K) {
+        return a8_k_block_dot_at(base, format, columns, act_scale, act_q, 32);
+    }
     throw std::invalid_argument("routed_swiglu CPU: no A8 kernel for this down format");
 }
 
@@ -1560,7 +1604,17 @@ struct GgmlLayer {
         // A8 (see the block above): off unless asked for. The gate/up leg now covers all five formats
         // this artifact carries (IQ2_XXS 9, IQ2_XS 10, IQ2_S 10, IQ3_S 13, IQ3_XXS 6 of 48 layers);
         // the down leg covers both of its own (Q2_0 30, IQ4_NL 18).
-        static const bool a8_asked = std::getenv("NINFER_MOE_A8") != nullptr;
+        static const bool a8_asked = [] {
+            const char* value = std::getenv("NINFER_MOE_A8");
+            if (value != nullptr) {
+                std::fprintf(stderr,
+                             "[a8] NINFER_MOE_A8=%s (the warm CPU half enables it); "
+                             "NINFER_MOE_A8_OFF=1 forces the float leg\n",
+                             value);
+                std::fflush(stderr);
+            }
+            return value != nullptr && std::getenv("NINFER_MOE_A8_OFF") == nullptr;
+        }();
         static const bool a8_check = std::getenv("NINFER_MOE_A8_CHECK") != nullptr;
         if (a8_check) {
             // Independent of the artifact: synthetic blocks, every format, once per process.
@@ -1586,7 +1640,9 @@ struct GgmlLayer {
         // are ported (IQ4_NL and Q2_0) and both take the same block_q8_0 activation.
         const bool a8_down =
             a8_asked && std::getenv("NINFER_MOE_A8_DOWN") != nullptr &&
-            (down.layout.format == QType::GGML_IQ4_NL || down.layout.format == QType::GGML_Q2_0);
+            (down.layout.format == QType::GGML_IQ4_NL || down.layout.format == QType::GGML_Q2_0 ||
+             down.layout.format == QType::GGML_Q4_K || down.layout.format == QType::GGML_Q5_K ||
+             down.layout.format == QType::GGML_Q6_K);
         if (a8_down) {
             down_scale.resize((static_cast<std::size_t>(Intermediate) + 31) / 32);
             down_q.resize(static_cast<std::size_t>(Intermediate));

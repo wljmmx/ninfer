@@ -2381,3 +2381,36 @@ c. 2 blocks/SM × 128 线程的 MoE schedule（warp 利用率 12.5%→25%）；
 d. decode 小 GEMV 的 multi-matrix 合并（q8_simt 84 次/2.1 ms，当前每 CTA 行数导致只有 8 CTA 填不满 128 SM）；
 e. L2 persisting window 改指向热点专家子集（72 MiB 可持久化分区）。
 
+## 68. resident-RAM（freeze）模式：CPU A8 K-quant 内核与实测（2026-12-11 round 55）
+
+### 68.1 缺口与实现
+
+warm/freeze（qwen4exp 的 resident-complement 模式）把显存放不下的专家钉在 RAM，并把它们的计算交给
+CPU 半；CPU 半在 A8 路径上只实现了 IQ2/IQ3 格式，本工件是 GGML_Q4_K/Q5_K/Q6_K，于是 prefill 直接抛
+`no A8 kernel for this gate/up format`。
+
+`src/ops/moe/routed_swiglu/cpu/ggml.cpp` 新增：
+
+- `a8_k_block_dot_at(base, format, columns, act_scale, act_q, scale_stride)`：用同一 decoder 解码
+  256 值块后与 int8 激活点积；gate/up 传 `scale_stride=256`（block_q8_K），down 传 32（block_q8_0）；
+- gate/up 表的 Q4_K/Q5_K/Q6_K 三个包装、down 表的分支、`a8_gate_format`/`a8_down` 判定扩展；
+- `NINFER_MOE_A8_OFF` 强制 float 腿 + 一次性 `[a8]` 诊断行。
+
+### 68.2 实测（同会话成对交替，短 4K 级 prompt）
+
+| 臂 | prefill | decode | 累计 SSD 读 |
+|---|---|---|---|
+| 默认（static placement + 1 GB host tier） | 22.7–52.8 t/s（I/O 波动大；早前 672–750） | 74.6–115.6 | ~20 GB |
+| freeze + CPU 半（A8 开） | **402.4 / 410.9** | 112.0 / 112.9 | **144 MB** |
+| freeze + CPU 半（A8 关） | 404.2 / 409.1 | 113.2 / 113.2 | 144 MB |
+
+结论：补上 A8 K-quant 内核后，Strata/qwen4exp 的 resident-RAM 路线在本工件上跑通，**稳态不再读文件**
+（20 GB→144 MB），prefill 在当前 I/O 状态下提升 **7–8 倍**；A8 与 float 腿同速，说明瓶颈已转到 CPU 半
+本身与 GPU/CPU 混合执行，而不是量化。
+
+### 68.3 未过门禁与下一步
+
+freeze 模式 24-id：前 10 个 token 与基线一致，之后全 0（A8 开/关相同）⇒ warm CPU 半或常驻层在
+decode 第 11 token 起输出/回写错误，需要定位（host tier 槽位刷新、CPU 半结果合并、injection/残差写回）。
+默认模式 24-id 仍逐位一致（115.6 t/s），新增内核只进入 env-gated 的 A8/warm 路径。
+

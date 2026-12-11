@@ -928,6 +928,27 @@ a:hover{text-decoration:underline}
   <span class="chip blocked">受阻</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.56">
+  <div class="body"><div class="t"><span class="id">S1.56</span>按 Strata/ qwen4exp 既有方案恢复“RAM 常驻补集”：补 CPU A8 K-quant 内核后 freeze 模式可跑，SSD 读 20 GB→144 MB</div>
+  <div class="d"><b>问题定位</b>：生产工件在 warm/freeze（qwen4exp 的 resident-complement 模式）下 prefill 直接失败：
+  <code>routed_swiglu CPU: no A8 kernel for this gate/up format</code>。原因在
+  <code>src/ops/moe/routed_swiglu/cpu/ggml.cpp</code> 的 A8 点积表只覆盖 IQ2/IQ3 格式，而本工件是
+  <b>GGML_Q4_K / Q5_K / Q6_K</b>（decode 表支持它们，A8 表不支持）。<br>
+  <b>实现</b>：新增 K-quant 的 A8 行点积（gate/up 用 block_q8_K：每 256 一个 scale；down 用 block_q8_0：
+  每 32 一个 scale），复用同一 decoder 解码后与 int8 激活点积；注册进 gate/up、down 两张表与
+  <code>a8_gate_format</code>/<code>a8_down</code> 判定；另加 <code>NINFER_MOE_A8_OFF</code> 与一次性
+  <code>[a8]</code> 诊断行。<br>
+  <b>实测（同一会话、成对交替）</b>：freeze 模式 prefill <b>402.4 / 410.9 t/s</b>
+  （A8 开/关同值 404.2 / 409.1，说明 A8 不是瓶颈），decode 112–113 t/s；日志
+  <code>cum ssd=144 MB</code>（对照默认模式 <code>cum ssd≈20 GB</code>）——Strata 文档所述
+  “resident RAM 下稳态不再读文件”在本工件上复现。<br>
+  <b>未过门禁</b>：freeze 模式 24-id 前 10 个 token 与基线一致，之后全 0（A8 开/关相同）⇒ 这是 warm
+  CPU 半/常驻层的正确性问题，不是 A8 内核问题；默认模式 24-id 仍逐位一致、decode 115.6 t/s（改动无影响）。
+  下一项：定位 freeze 解码第 11 token 起的归零（host tier 槽位刷新/CPU 半输出回写），再谈用该模式做 prefill。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
