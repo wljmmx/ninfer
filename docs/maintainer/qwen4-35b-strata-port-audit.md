@@ -4535,3 +4535,58 @@ staging 顺序**（Direct 也不超 99 KB 断言，说明 smem 不是唯一约�
 1. 用协议 v2 在安静窗口做一次最终数值快照（prefill/decode + 门禁矩阵）；
 2. 整理最终报告：目标 vs 实测、已落地组件、否证清单、剩余路径与决策点；
 3. 不再做无收益的开关扫描。
+
+## 131. 收口快照与最终报告（round 119）
+
+### 131.1 安静窗口最终快照（同一窗口，4K prompt / ctx1024 decode）
+
+| 配置 | 数值 |
+|---|---|
+| prefill，mma16（默认 freeze） | **3,820 / 3,780 tok/s**（墙 9.15 / 9.13 s） |
+| prefill，f32 grouped（对照） | 2,860 |
+| prefill，mma16 且 `NINFER_HOST_FREEZE=0` | 3,740（freeze ≈ +2%） |
+| prefill，mma16 + RT | 2,600（本轮异常，早前同窗相等；记录为噪声） |
+| decode 300 token（默认配置） | **114.0 / 115.7 tok/s** |
+| 门禁（f32 默认路径） | 24-id **逐位 = `760 1156 … 321`**；PPL **2.671788 / 14.465805** |
+
+### 131.2 目标 vs 最终实测
+
+| 目标 | 最终实测 | 差距 |
+|---|---|---|
+| prefill ≥ 9,000 tok/s @4K | **3,820** | **2.36×** |
+| decode ≥ 180 tok/s 无 MTP | **115.7** | **1.56×** |
+
+战役起点（本轮 goal 设定时的基线）：prefill 2.42k（2576-token）→ 现 3.82k@4K；decode 84–92 → 114–116。
+**目标未达成**。
+
+### 131.3 已落地组件（全部有门禁记录）
+
+| 提交 | 内容 | 效果 | 门禁 |
+|---|---|---|---|
+| `57f6f12ae`/`7a193178a` | f16 tensor-core gate/up + down（opt-in） | prefill +35% | opt-in：24-id 不同、PPL 14.093349 |
+| `5c45f7ca5` | gate/up route-inner（权重解码按 pass 摊薄） | 大 chunk 就绪 | 与 mma16 逐位相同 |
+| `fa8c81fd4` | QSA 稀疏 prefill 独立 staging | chunk2048 364→914 | 逐位相同 |
+| `2b19355ee` | host freeze family 默认（限定 host-leg 配置） | decode +7–8%（prefill +2–10%） | f32 逐位 + PPL 不变 |
+| 更早（基线内） | 本会话开始时 grouped 2.42k 等 | — | 已记录 |
+
+### 131.4 否证清单（本战役新增，全部回退）
+
+x tile 直读 global（−5–6%）；staging 深度 128 / 列 tile 32 / down 128（−6–20%）；64 行 tile；
+pass 级与整 pass 级 L2 预取（墙持平）；`NINFER_MOE_RESIDENT`（不叠加）；ids-prefetch、`O1_SKIP`、
+`O1_DEVICE`（无差）；`DEVROUTE`（−47%）；QSA 稠密 2048-query 退化的三种 staging（in-place /
+独立槽位 / direct 均救不回）；QSA 切片数 2 vs 4（位相同、无差）；MoE row-block/expert-tile
+扫描（噪声内）；decode 开关矩阵（graph/ring/predict/dmapack/hostdirect，无稳定收益）。
+
+### 131.5 剩余路径（未在剩余轮次闭合，供续作）
+
+| 方向 | 内容 | 预估 |
+|---|---|---|
+| prefill 2.36× | 大 chunk QSA 几何（多 query/CTA + 共享 KV staging，dense/sparse 两条路径都要）；MoE 权重站定核（kMaxPass=8 + 层主序执行）；非 MoE 逐核（hc/q8/GDN） | 数周 |
+| decode 1.56× | 513 次启动/token 的碎片融合：专家组 2.06 ms、QSA 1.47 ms、q8+lm_head 1.17 ms、bf16+hc 1.6 ms | 数周 |
+| 前提 | 或改变数值口径（f16/int8 权重、splits/tile 重排），否则逐位门禁排除上述大部分改动 | — |
+
+### 131.6 环境与测量纪律
+
+`protocol v2`（`.temp/p48/bench2.ps1`）：记录进程墙 + materialise，只取快启动样本，同窗交错 A/B；
+本机为共享桌面，分钟级安静/退化抖动（4K prefill 3.82k ↔ 2.3k、进程墙 9.3 s ↔ 47 s），
+nvidia-smi 在部分时段不反映本进程。

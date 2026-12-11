@@ -1889,6 +1889,19 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="T1.19" checked>
+  <div class="body"><div class="t"><span class="id">T1.19</span><b>收口快照：prefill 3,820 @4K（目标 9k，差 2.36×）/ decode 115.7（目标 180，差 1.56×）</b></div>
+  <div class="d">安静窗口同窗快照：mma16 prefill <b>3,820/3,780</b>、f32 对照 2,860、freeze off 3,740（+2%）；
+  decode <b>114.0/115.7</b>；门禁 f32 24-id 逐位 + PPL 14.465805。目标未达成。战役基线 2.42k/84–92 →
+  现在 3.82k@4K / 114–116。</div>
+  <div class="ev">已落地：mma16（+35% prefill，opt-in）、route-inner（位相同）、QSA 稀疏 staging
+  （chunk2048 364→914）、host freeze family 默认（decode +7–8%）。否证清单见审计 §131.4。
+  剩余 2.36×/1.56× 需改变数值口径或数周内核重构（大 chunk QSA 几何、decode 碎片融合），
+  非本战役剩余轮次可闭合；续作入口见 §131.5。门禁与环境纪律见 §131.6。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.92" checked>
   <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>
   <div class="d">为省 x staging 的跨 n-tile 重复，把 CTA 的 n 覆盖 32→64（两个权重相位共享 staged x）。
