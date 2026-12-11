@@ -1384,6 +1384,34 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.80">
+  <div class="body"><div class="t"><span class="id">S1.80</span>常驻 prefill 诊断 + 块式 grouped kernel 设计定稿：token 内核每层的权重流量是“每 expert 行按 route 重读”，不是 HBM 一次读</div>
+  <div class="d"><b>本轮诊断</b>：<br>
+  · row-block 扫描（cache 20000，块=64<b>最优 544.7</b>；128/256/512 = 497.5/516.7/502.8）——单纯放大 JOB 无效；<br>
+  · <code>NINFER_SPLIT_TIMING</code> 在常驻路径不输出子桶（split 路径专用），只有
+  <code>NINFER_STAGE_TIMING</code> 的 <code>[ffn] 40.3 ms/层 (route 37.9 | ensure 2.3)</code>；其中 route
+  是“上一层的 drain”，即 GPU 工作量本身 ~38 ms/层；<br>
+  · 算术定位：token 形态的 GGML MoE 对每个 route 逐行做 GEMV，同一 expert 被 ~32 个 route 重读
+  ⇒ 每层权重流量 ≈ 486 MB × ~32 ≈ 15.5 GB，4090 HBM 下 ~19 ms/层，正好接近实测的 GPU 工作量。
+  这解释了为何常驻（不再流式）仍比 split 慢：split 把一半 route 分给 CPU，GPU 侧重读次数减半。<br>
+  <b>块式 grouped kernel 设计（下一轮实现）</b>，几何 H=2048,I=512,E=256,K=8：<br>
+  ① 分组：counting sort（256 counts → prefix → 8192 assignment 的 expert 列表 + token/route 槽位），
+  ~66 KB scratch；<br>
+  ② gate/up grouped：CTA = (expert, part∈{gate,up}, N-tile=128)，K-tile=256（对齐 GGML block）：
+  将 128 行×256 值的 q4_K/q5_K 块解码到 smem 64 KB，再对 M≤64 个 route 复用（M-tile=32、
+  activation smem 16 KB），fp32 累加 → SiLU×Up → 写 <code>gated[assignment][I]</code> bf16（8192×512×2B=8 MB，
+  复用现有 products 缓冲）；<br>
+  ③ down grouped：按 H 分 4 个 512 列切片；CTA=(expert, d-tile=64)，down 权重 tile 64×512 解码到
+  smem 64 KB，对 M 个 route 复用 → 写 <code>contrib[assignment][slice]</code> fp32（8192×512×4=16 MB），
+  再跑现有 down-reduce（route 0..7 顺序确定）；<br>
+  ④ 预期：每层权重流量回到 ~486 MB（HBM ~0.6 ms）+ 计算 ~25.8 GMAC（bf16 ~2–4 ms），kernel 从 ~19 ms
+  降到 ~3–5 ms/层 ⇒ prefill 有机会从 544 跳到 2k+。<br>
+  <b>本轮未完成</b>：kernel 本体尚未落地（集成点已选定：<code>ggml_experts.cu::launch_routed_swiglu</code>
+  顶部 env 分支 + 复用 products/contrib 布局；或独立文件由 ffn resident 分支调用），下一轮按上述 tile 尺寸实现。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>

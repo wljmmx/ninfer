@@ -2920,3 +2920,30 @@ split 路径 735，必须优化常驻形态的 expert 行取数（同 expert 的
 CPU-half 舍入）；性能仍落后 split 的 735，单纯放大 job 无效 ⇒ 必须实现块式 grouped kernel（同专家
 gate/up/down 行成块取入后复用），并压缩 route 段。
 
+## 92. 常驻 prefill 诊断与块式 grouped kernel 设计（2026-12-11 round 79）
+
+### 92.1 诊断
+
+- row-block 扫描（cache 20000）：64→**544.7**、128→497.5、256→516.7、512→502.8 ⇒ 放大 JOB 无效；
+- `NINFER_SPLIT_TIMING` 在常驻路径不打印子桶（split 专用）；`NINFER_STAGE_TIMING` 给
+  `[ffn] 40.3 ms/层 (route 37.9 | ensure 2.3)`，route 是上一层 drain，即 GPU 工作量 ~38 ms/层；
+- 算术：token 形态每 route 做 GEMV，同一 expert 被 ~32 个 route 重读 ⇒ 每层权重流量
+  ≈486 MB×32 ≈ **15.5 GB** → ~19 ms/层（HBM），正好解释 GPU 工作量；split 路径把一半 route 交给 CPU，
+  GPU 重读减半，所以常驻（全 GPU）反而更慢。
+
+### 92.2 块式 grouped kernel 设计（下一轮实现）
+
+几何 H=2048、I=512、E=256、K=8，tokens≤1024（routes 8192）：
+
+1. 分组：counting sort（256 counts → prefix → assignment 列表 + token/route 槽位），scratch ≈66 KB；
+2. gate/up grouped：CTA=(expert, part∈{gate,up}, N-tile=128)，K-tile=256（对齐 GGML block）：
+   128×256 的 q4_K/q5_K 解码到 smem（bf16 64 KB），对 M≤64 个 route 复用（M-tile=32、activation
+   smem 16 KB），fp32 累加 → SiLU×Up → `gated[assignment][I]` bf16（8 MB，复用 products）；
+3. down grouped：H 分 4×512 列切片；CTA=(expert, d-tile=64)：down 权重 64×512 解码到 smem（64 KB），
+   M 个 route 复用 → `contrib[assignment][512]` fp32（16 MB/切片），再跑现有 down-reduce（route 顺序确定）；
+4. 预期：权重流量回到 ~486 MB/层（HBM ~0.6 ms）+ 计算 25.8 GMAC（bf16 2–4 ms）⇒ kernel 从 ~19 ms
+   降到 3–5 ms/层，prefill 有机会 544 → 2k+。
+
+集成点：`ggml_experts.cu::launch_routed_swiglu` 顶部 env 分支（复用 products/contrib 布局），或独立
+文件由 ffn 的 resident 分支调用；本轮只完成设计与诊断，kernel 本体留待下一轮。
+
