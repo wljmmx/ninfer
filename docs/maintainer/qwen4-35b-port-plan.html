@@ -1610,6 +1610,21 @@ a:hover{text-decoration:underline}
   <span class="chip done">完成</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="T1.0">
+  <div class="body"><div class="t"><span class="id">T1.0</span><b>目标校正与基线：prefill ≥9,000 @4K、decode ≥180 无 MTP</b></div>
+  <div class="d">用户确认的产品目标是 <b>prefill ≥9k（4K prompt）</b> 与 <b>decode ≥180（无 MTP）</b>，不是 2k。
+  空载基线：4K prefill grouped <b>2.80k tok/s</b>（token 路径 794，graph 2.81k）；decode 无 MTP
+  <b>96.4–101.7 tok/s</b>（281-token prompt、ctx 1024、max-new 200）。4K 的 nsys 逐核：MoE
+  （gate/up 713 + down 578 ms）≈ GPU 的 <b>68%</b>，attention ≈165 ms。</div>
+  <div class="ev"><b>roofline</b>（1024-token chunk/layer）：FMA 下界 gate/up 0.42、down 0.21 ms；
+  现布局的 smem 带宽下界 1.10 + 0.92 ms；现状 4.46 + 3.60 ms ⇒ MoE 距 smem 下界还有 ~4×。
+  decode：目标 5.55 ms/token，现 ~10 ms，2 s 窗口近似 GPU busy 5.1 ms/token（含 startup 尾巴）。
+  <b>计划</b>：D1 gate/up 寄存器块、D2 down 寄存器块+slice 合并、D3 decode 干净窗口+host 间隔、
+  D4 尾 chunk 稀疏 attention。门禁：24-id 逐位 + grouped PPL 14.465805。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.92" checked>
   <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>

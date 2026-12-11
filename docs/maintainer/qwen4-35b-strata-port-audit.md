@@ -3538,3 +3538,66 @@ nsys 逐核时间不受影响（仍以 nsys 为 A/B 依据）。
 注：`8210a895a`/`2bd12954e` 的 wall 收益被 host 顿挫掩盖，实为 GPU 侧收益。
 
 门禁始终未退：24-id 逐位、grouped PPL 14.465805（§102 已记录它与 14.478481 的关系，口径待用户确认）。
+
+## 112. 目标校正：prefill ≥9k @4K、decode ≥180 无 MTP —— 基线与差距（2026-12-11 round 98）
+
+用户确认的产品目标不是 2k，而是：**prefill ≥ 9,000 tok/s（4K prompt）**、**decode ≥ 180 tok/s（无 MTP）**。
+本节把两条基线量清楚，作为后续每一刀的比较基准。
+
+### 112.1 4K prefill 基线（4022-token ASCII prompt，ctx 8192，chunk 1024，max-new 1，空载）
+
+| 配置 | prefill | 墙 |
+|---|---|---|
+| grouped（no-graph） | **2,800 tok/s** | 1.4 s |
+| grouped（默认 CUDA Graph） | 2,810 tok/s | 1.4 s |
+| 常驻 token 路径（grouped 关） | 794 tok/s | 5.1 s |
+
+目标 9,000 ⇒ 还差 **3.2×**（墙要从 1.44 s 降到 0.45 s）。
+
+### 112.2 4K prefill 的 nsys 逐核（prof_4k，4 chunks × 40 layers）
+
+| 内核 | 总量 | 每次 | 说明 |
+|---|---|---|---|
+| gate_up_grouped<0>/<1> | 409.5 + 303.8 ms | 4.27 / 4.75 ms | n=96 + 64 |
+| down_grouped<2>/<1> | 400.0 + 178.0 ms | 1.04 / 0.70 ms | n=384 + 256（每 layer-chunk 4 个 slice） |
+| sparse_gqa_mma（尾 chunk 稀疏 attention） | 153.1 ms | 7.65 ms | n=20 |
+| sparse_gqa_all_select（前两 chunk dense attention） | 11.5 ms | 0.57 ms | n=20 |
+| 其余（linear/PLE/hc/routing…） | ~150 ms | | |
+
+⇒ **MoE ≈ 1.29 s ≈ 跟踪 GPU 的 68%**，attention ≈ 165 ms；9k 的第一前提是把 MoE 从当前
+每 layer-chunk ~8.1 ms（gate/up 4.46 + down 3.6）压下去。
+
+### 112.3 MoE 的两条 roofline（1024-token chunk，per layer）
+
+- FMA 下界（f32、82.6 TFLOPS）：gate/up **0.42 ms**、down 0.21 ms ⇒ 合计 0.63 ms；
+- shared-memory 带宽下界（现布局 gate/up 3 B/FMA、down 5 B/FMA，46.7 TB/s 聚合）：
+  gate/up **1.10 ms**、down 0.92 ms ⇒ 合计 ~2.0 ms；
+- 现状：gate/up 4.46、down 3.60。⇒ 距 smem 下界仍有 **~4×（gate/up）/ ~3.9×（down）**，
+  这就是 9k 的主战场：**降低 B/FMA（寄存器块）并让带宽打满（占用/批处理）**，而不是再抠指令数。
+
+### 112.4 decode 无 MTP 基线
+
+| 配置 | decode | 墙 |
+|---|---|---|
+| 281-token prompt，ctx 1024，max-new 200，`speculative backend none` | **96.4 / 101.7 tok/s** | 200 tok ≈ 2.2 s |
+
+目标 180 ⇒ 每 token 要从 ~10 ms 降到 **5.55 ms**。一次 2 s 窗口的 nsys（decode 段混入了
+startup/prefill 尾巴，仅作量级）显示 GPU busy ≈ **5.1 ms/token**、占空比约 50%：
+⇒ 即使内核不变，消除 host 间隔就能到 ~180；但要留余量，kernel 与 pacing 两侧都要动。
+decode 侧较大的内核（同一窗口，量级）：q8 gemv（~146 ms/4231 次）、q5 rowsplit simt（~90/4403）、
+hc mix/bf16 gemv（~79/~70）、ggml decode down/gate_up（~68/~59，n=3408）、q8 simt（~37）、
+QSA（~16/1420）。
+
+### 112.5 下一阶段计划（按证据排序）
+
+| 阶段 | 内容 | 验收 |
+|---|---|---|
+| D1 | MoE gate/up：4m×4n（或 8 输出）寄存器块 + 2 chunk 批处理，B/FMA 3→~2；目标 gate/up ≤2.2 ms/layer-chunk | 4K prefill ≥3.6k；24-id/PPL 不变 |
+| D2 | MoE down：同法 5→~3 B/FMA，并把 4 个 slice 的 launch/barrier 合并；目标 down ≤2.0 ms | 4K prefill ≥4.5k |
+| D3 | 解码侧：先做干净的 decode-only nsys 窗口（在 prefill→decode 边界打 NVTX 或用延迟/时长窗口），
+按逐核账治 host 间隔；目标 ≥180（GPU busy 先压到 ≤4 ms/token） | decode ≥180 |
+| D4 | attention 尾 chunk 稀疏 Mma（192 ms/layer @长 prompt，key-splits 已否证） | 长 prompt 不再掉速 |
+
+测量纪律沿用 §111.2：wall 必须空载多轮；kernel 结论用 nsys 逐核；decode 的 nsys 窗口需要
+单独的"纯 decode"采集方式（本轮试过 `--delay/--duration`，startup 时长不定导致窗口仍混入
+prefill，下一轮用应用内 NVTX 标记或更晚的窗口）。
