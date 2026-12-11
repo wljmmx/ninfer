@@ -125,7 +125,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
       // bit for bit with --no-cuda-graph). Keep the graph off in that mode until capture of the
       // split form is fixed.
       use_cuda_graph(plan.use_cuda_graph &&
-                     std::getenv("NINFER_HOST_FREEZE") == nullptr &&
+                     (std::getenv("NINFER_HOST_FREEZE") == nullptr ||
+                      std::getenv("NINFER_FREEZE_GRAPH") != nullptr) &&
                      std::getenv("NINFER_HOST_STATIC_SEATS") == nullptr &&
                      (!parameters_in.model.config().text.ple ||
                       std::getenv("NINFER_WINDOW_GRAPH") != nullptr)),

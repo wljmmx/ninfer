@@ -1308,6 +1308,23 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.76">
+  <div class="body"><div class="t"><span class="id">S1.76</span>warm 路径调优收敛：fill 线程 32 / depth 64 / prefetch 重开均无益；<code>NINFER_FREEZE_GRAPH</code> 让 graph 恢复且 24-id 通过，但 decode 67 &lt; 77（no-graph）</div>
+  <div class="d">在 arena 24500 + fill16 的 warm 配置上继续调参：<br>
+  · <code>HOST_FILL_THREADS=32</code>：prefill 625.8（倒退）；<code>FILL_DEPTH=64</code>：692.9（持平）；
+  <code>NINFER_PREFETCH=1</code>：696.8（持平）⇒ 16 线程/no-prefetch 已是局部最优；<br>
+  · 新增 <code>NINFER_FREEZE_GRAPH=1</code> 例外（program_impl：freeze 模式允许 graph）：24-id
+  <b>match=True</b>（图不再破坏正确性），但 decode <b>67.0</b>，低于 no-graph 的 77.7 ⇒ graph 在本配置没有收益，
+  保持默认关闭；<br>
+  · 同轮还有：<code>NINFER_MOE_RESIDENT=1</code> + arena24500 → prefill 696.7/decode 80.5（持平）；
+  cache 20000 + arena24500 → prefill 246.6（大倒退，池/host 计划被破坏）。<br>
+  <b>当前 warm 最优</b>：prefill <b>697.9</b>、decode <b>77.7</b>、文件读 <b>144 MB</b>、24-id match（no-graph）；
+  <b>default 仍是最快 decode</b>（103–115，graph，19.5 GB 文件读）。下一项：给 warm 配置跑 PPL/dump 门禁，
+  并评估是否值得把 warm 作为 SSD 冷缓存/低 I/O 场景的推荐配置。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
