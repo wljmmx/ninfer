@@ -3043,3 +3043,17 @@ prompt 触发 grouped 后 ids 乱码（`2 220 16 17 18 …`），长 prompt pref
 标量 256-FMA 循环 ILP 低。下一步：Ktile 128 双缓冲（smem 减半→2 CTA/SM）、f32x4/bf16x2 向量点积、
 down+reduce 合并，目标先 >735，再冲 2k+。
 
+## 98. grouped 性能迭代一（2026-12-11 round 85）
+
+正确性修好后的第一轮性能：
+
+| 配置 | prefill | decode | 24-id |
+|---|---|---|---|
+| 原（标量 dot，bf16 激活 tile） | 329.7 | 73.3 | match |
+| **float4 dot + f32 激活 tile** | **392.8** | 77.5 | match |
+| + kNtile 16/kMchunk 8（2 CTA/SM） | 376.3（回退） | 81.9 | match |
+
+结论：float4 提升 19%，但 kernel 仍是"每线程串行做完整 K=2048 点积"的 latency 链，并行度不足。下一轮
+改为 **warp 协作 K 归约**（32 lane 分担 K，shuffle 求和，对齐 token 内核 dot32），并合并 down+reduce；
+目标再提 2–4×（>735，冲 2k+）。
+

@@ -1449,6 +1449,19 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.83">
+  <div class="body"><div class="t"><span class="id">S1.83</span>grouped 首次性能迭代：float4 点积 392.8（+19%），占用率调整 376（回退）；仍低于 split 735</div>
+  <div class="d">在正确的 grouped kernel 上做第一轮性能迭代：<br>
+  · <b>float4 向量点积 + f32 激活 tile</b>：prefill <b>392.8</b>（原 329.7，+19%）、decode 77.5；<br>
+  · 缩小 tile（kNtile 16/kMchunk 8）以换取 2 CTA/SM：prefill 376.3（<b>略差，已回退</b>）；<br>
+  · 24-id 两种配置下均 match=True。<br>
+  当前 grouped 仍是每线程串行做完整 K=2048 点积（latency 链），并行度不足 → 下一步改为
+  <b>warp 协作 K 归约</b>（32 lane 分担 K，shuffle 求和，对齐 token 内核的 dot32 结构），预计可再提
+  2–4×；另可把 down+reduce 合并、gate/up 按 warp 划分 n-tile。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>

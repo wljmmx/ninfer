@@ -108,8 +108,8 @@ __global__ void gate_up_grouped_kernel(const bf16* x, std::size_t x_col_elems, E
     extern __shared__ unsigned char smem[];
     float* wg = reinterpret_cast<float*>(smem);
     float* wu = wg + kNtile * kBlock;
-    bf16* xs  = reinterpret_cast<bf16*>(wu + kNtile * kBlock);
-    float* acc = reinterpret_cast<float*>(xs + kMchunk * kBlock);
+    float* xs = wu + kNtile * kBlock;
+    float* acc = xs + kMchunk * kBlock;
     const int expert = blockIdx.x;
     const int n0     = blockIdx.y * kNtile;
     const int begin  = offsets[expert];
@@ -123,7 +123,8 @@ __global__ void gate_up_grouped_kernel(const bf16* x, std::size_t x_col_elems, E
                 const int m  = idx / kBlock;
                 const int kk = idx % kBlock;
                 const int tok = order[m0 + m] / top_k;
-                xs[m * kBlock + kk] = x[std::size_t(tok) * x_col_elems + kt * kBlock + kk];
+                xs[m * kBlock + kk] =
+                    __bfloat162float(x[std::size_t(tok) * x_col_elems + kt * kBlock + kk]);
             }
             for (int r = threadIdx.x; r < kNtile; r += blockDim.x) {
                 const auto* g = expert_row(bank_g, expert, n0 + r) + std::size_t(kt) * bank_g.type_bytes;
@@ -149,10 +150,17 @@ __global__ void gate_up_grouped_kernel(const bf16* x, std::size_t x_col_elems, E
                 const int n    = rem % kNtile;
                 if (m >= mc) { continue; }
                 const float* w = part == 0 ? wg : wu;
+                const float4* wp = reinterpret_cast<const float4*>(w + n * kBlock);
+                const float4* xp = reinterpret_cast<const float4*>(xs + m * kBlock);
                 float dot = 0.0f;
-                for (int kk = 0; kk < kBlock; ++kk) {
-                    dot = fmaf(__bfloat162float(xs[m * kBlock + kk]),
-                               w[n * kBlock + kk], dot);
+#pragma unroll
+                for (int kk = 0; kk < kBlock / 4; ++kk) {
+                    const float4 a = xp[kk];
+                    const float4 b = wp[kk];
+                    dot = fmaf(a.x, b.x, dot);
+                    dot = fmaf(a.y, b.y, dot);
+                    dot = fmaf(a.z, b.z, dot);
+                    dot = fmaf(a.w, b.w, dot);
                 }
                 acc[t] += dot;
                 if (debug != 0 && blockIdx.x == debug_expert && blockIdx.y == 0 && part == 0 &&
@@ -174,10 +182,8 @@ __global__ void gate_up_grouped_kernel(const bf16* x, std::size_t x_col_elems, E
                 printf("[grp-k0] call=%d e=%d tok=%d n0=%d m=%d xs=%.6g,%.6g,%.6g,%.6g wg=%.6g,%.6g,%.6g,%.6g "
                        "g=%.6g u=%.6g out=%.6g\n",
                        call_id, expert, order[m0 + m] / top_k, n0, m,
-                       double(__bfloat162float(xs[m * kBlock + 0])),
-                       double(__bfloat162float(xs[m * kBlock + 1])),
-                       double(__bfloat162float(xs[m * kBlock + 2])),
-                       double(__bfloat162float(xs[m * kBlock + 3])),
+                       double(xs[m * kBlock + 0]), double(xs[m * kBlock + 1]),
+                       double(xs[m * kBlock + 2]), double(xs[m * kBlock + 3]),
                        double(wg[n * kBlock + 0]),
                        double(wg[n * kBlock + 1]),
                        double(__bfloat162float(wg[n * kBlock + 2])),
@@ -201,8 +207,8 @@ __global__ void down_grouped_kernel(const bf16* gated, ExpertBank bank_d, const 
                                     int slice_tiles) {
     extern __shared__ unsigned char smem[];
     float* wd = reinterpret_cast<float*>(smem);
-    bf16* gs  = reinterpret_cast<bf16*>(wd + kNtile * kBlock);
-    float* acc = reinterpret_cast<float*>(gs + kMchunk * kBlock);
+    float* gs = wd + kNtile * kBlock;
+    float* acc = gs + kMchunk * kBlock;
     const int expert  = blockIdx.x;
     const int tile    = blockIdx.y;
     const int n0      = blockIdx.y * kNtile;
@@ -218,7 +224,8 @@ __global__ void down_grouped_kernel(const bf16* gated, ExpertBank bank_d, const 
                 const int m    = idx / kBlock;
                 const int kk   = idx % kBlock;
                 const int route = order[m0 + m];
-                gs[m * kBlock + kk] = gated[std::size_t(route) * intermediate + kt * kBlock + kk];
+                gs[m * kBlock + kk] = __bfloat162float(
+                    gated[std::size_t(route) * intermediate + kt * kBlock + kk]);
             }
             for (int r = threadIdx.x; r < kNtile; r += blockDim.x) {
                 const int gr = slice_base + n0 + r;
@@ -230,10 +237,17 @@ __global__ void down_grouped_kernel(const bf16* gated, ExpertBank bank_d, const 
                 const int m = t / kNtile;
                 const int n = t % kNtile;
                 if (m >= mc) { continue; }
+                const float4* wp = reinterpret_cast<const float4*>(wd + n * kBlock);
+                const float4* gp = reinterpret_cast<const float4*>(gs + m * kBlock);
                 float dot = 0.0f;
-                for (int kk = 0; kk < kBlock; ++kk) {
-                    dot = fmaf(__bfloat162float(gs[m * kBlock + kk]),
-                               wd[n * kBlock + kk], dot);
+#pragma unroll
+                for (int kk = 0; kk < kBlock / 4; ++kk) {
+                    const float4 a = gp[kk];
+                    const float4 b = wp[kk];
+                    dot = fmaf(a.x, b.x, dot);
+                    dot = fmaf(a.y, b.y, dot);
+                    dot = fmaf(a.z, b.z, dot);
+                    dot = fmaf(a.w, b.w, dot);
                 }
                 acc[t] += dot;
             }
@@ -300,8 +314,7 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
 
     const auto* xb = static_cast<const bf16*>(x.data);
     const std::size_t x_col_elems = x.nb[1] / sizeof(bf16);
-    const int gate_smem = 2 * kNtile * kBlock * int(sizeof(float)) +
-                         kMchunk * kBlock * int(sizeof(bf16)) +
+    const int gate_smem = (2 * kNtile * kBlock + kMchunk * kBlock) * int(sizeof(float)) +
                          2 * kMchunk * kNtile * int(sizeof(float));
     if (intermediate % kNtile == 0 && hidden % kBlock == 0) {
         const dim3 grid(experts, intermediate / kNtile);
@@ -404,8 +417,7 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
     }
 
     const int slice_tiles = kDownSlice / kNtile;
-    const int down_smem   = kNtile * kBlock * int(sizeof(float)) +
-                         kMchunk * kBlock * int(sizeof(bf16)) +
+    const int down_smem   = (kNtile * kBlock + kMchunk * kBlock) * int(sizeof(float)) +
                          kMchunk * kNtile * int(sizeof(float));
     const int* coef_i = static_cast<const int*>(nullptr);
     (void)coef_i;
@@ -418,6 +430,13 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
         const int tiles      = (slice_cols + kNtile - 1) / kNtile;
         (void)slice_tiles;
         const dim3 grid(experts, tiles);
+        static bool down_attr = [] {
+            (void)cudaFuncSetAttribute(
+                reinterpret_cast<const void*>(&down_grouped_kernel<DT>),
+                cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024);
+            return true;
+        }();
+        (void)down_attr;
         down_grouped_kernel<DT><<<grid, 256, down_smem, stream>>>(
             gated, banks.down, order, offsets, contrib, hidden, intermediate, top_k, slice_base,
             slice_cols, tiles);
