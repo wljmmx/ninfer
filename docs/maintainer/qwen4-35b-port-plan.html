@@ -1187,6 +1187,26 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.70">
+  <div class="body"><div class="t"><span class="id">S1.70</span>“dense 2.62 GiB” 是什么：非专家文本权重 + 词表/输出头，逐项 2678 MiB</div>
+  <div class="d">按对象名重组 artifact（不含专家三 bank、不含 MTP、不含 10.7 GiB PLE 表）后，与引擎日志
+  <code>weights ready | 2.62 GiB</code> 精确对上（2678.4 MiB）：<br>
+  · attention <code>attn_qkv_gate</code>（q8_g32，12288×2048）：<b>956.3 MiB</b>（~40 层 ×25.5 MiB 等）；<br>
+  · block 其它（各种 RMSNorm、hc 的 norm/up/pair、router/<code>ffn_gate_inp</code>、shared expert
+  <code>ffn_*_shexp</code>、PLE 投影等）：<b>803.8 MiB</b>；另有按名归类到 <code>ffn.exps</code> 的 167.7 MiB
+  （40 层共享专家/路由矩阵，非 256 专家 bank）；<br>
+  · <code>text.output.weight</code>（q5_g64 词表头 248320×2048）：<b>318.3 MiB</b>；<br>
+  · <code>text.token_embd.weight</code>（iq4_nl 248320×2048）：<b>272.8 MiB</b>；<br>
+  · attn_o 85.0、ple 40.0、indexer 25.0、gdn 7.5、conv 2.0 MiB。<br>
+  ⇒ “dense 2.62 GiB” 并不是额外缓存，而是模型除专家/PLE 表之外的**全部文本权重**（注意力投影、
+  共享专家/路由、norm/hc、词嵌入与输出头等），q8_g32 占 1168.8 MiB、bf16 768.9、q5 475.8、
+  iq4_nl（词表）11259 MiB（其中 10.7 GiB 是 PLE 表，不计入 2.62）。<br>
+  这也确认 VRAM 预算：专家 20.9 GiB + 上述 2.62 GiB + KV/staging 才需要挤进 24 GB；PLE 表可由
+  window 流式读，不占常驻。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>

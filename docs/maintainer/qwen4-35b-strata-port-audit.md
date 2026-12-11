@@ -2707,3 +2707,21 @@ threads/tiles）已系统尝试。需用户决策：重编码到 ≤21–22 GB�
 staging/KV 精算预算后重测全驻留；成功则 prefill 的 19.5 GB/chunk 改由 HBM 提供（≈20 ms/chunk），
 prefill 有望从 735 跳到数千 t/s。
 
+## 82. “dense 2.62 GiB”的构成（2026-12-11 round 69）
+
+引擎日志 `weights ready | 2.62 GiB` 指的是**除专家三 bank、除 MTP、除 10.7 GiB PLE 表之外的文本权重**。
+按对象名重算（总计 2678.4 MiB，精确对上 2.62 GiB）：
+
+| 组成 | MiB |
+|---|---|
+| attention `attn_qkv_gate`（q8_g32，12288×2048，~40 层 ×25.5） | 956.3 |
+| block 其它（RMSNorm、hc 的 norm/up/pair、router/`ffn_gate_inp`、shared expert `ffn_*_shexp`、PLE 投影） | 803.8 |
+| 按名归类的 `ffn.exps`（40 层共享专家/路由矩阵，非 256 专家 bank） | 167.7 |
+| `text.output.weight`（q5_g64 词表头 248320×2048） | 318.3 |
+| `text.token_embd.weight`（iq4_nl 248320×2048） | 272.8 |
+| `attn_o` / `ple` / `indexer` / `gdn` / `conv` | 85.0 / 40.0 / 25.0 / 7.5 / 2.0 |
+
+格式分布（上述 2.62 GiB 内）：q8_g32 1168.8 MiB、bf16 768.9、q5_g64 475.8、iq4_nl（词表）约 273。
+因此 2.62 GiB 是模型“非专家文本权重”的正常体积，不是额外缓存；VRAM 预算为专家 20.9 GiB + 2.62 GiB +
+KV/staging，PLE 10.7 GiB 表按 window 流式读、不占常驻。
+
