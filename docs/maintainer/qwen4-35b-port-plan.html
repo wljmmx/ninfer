@@ -1864,6 +1864,19 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="T1.17" checked>
+  <div class="body"><div class="t"><span class="id">T1.17</span><b>dense 的 2,048-query 退化不是 staging 顺序；decode 全区间 110–116</b></div>
+  <div class="d">dense 三态同窗 A/B（2,100-token，chunk 2048）：默认 in-place 1,410/1,410、独立槽位
+  1,480/1,400、direct 1,650/1,360，对照 chunk1024 2,670/2,640 ⇒ 三种 staging 都救不回来，
+  退化不是 staging 顺序（Direct 可编译，说明 smem 不是唯一约束），实验回退；稀疏路径的独立 staging
+  修复保留。decode vs ctx：512/1024/2048 → 110.1/115.5/112.5，全区间 110–116。</div>
+  <div class="ev">现状未变：prefill 3,860（安静窗）/ 2.2–2.4k（退化窗），decode 114.6–116.2；
+  门禁 f32 逐位 + PPL 14.465805。剩余差距需门禁口径决定或数周内核工作（§128.4），非剩余轮次可闭合。
+  后续：保持干净树与门禁、安静窗重测、记录稳定值。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.92" checked>
   <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>
   <div class="d">为省 x staging 的跨 n-tile 重复，把 CTA 的 n 覆盖 32→64（两个权重相位共享 staged x）。

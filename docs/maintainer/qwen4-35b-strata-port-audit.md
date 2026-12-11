@@ -4458,3 +4458,45 @@ NINFER_GGML_GROUPED=1
 NINFER_GGML_GROUPED_MMA16=1      # opt-in，f16 算术（门禁口径见 128.5）
 # prefill chunk 1024；4K prefill ≈3.8k（安静）、decode ≈115 tok/s
 ```
+
+## 129. dense 的 2,048-query 退化不是 staging 顺序；decode 与上下文长度的扫描（round 117）
+
+### 129.1 dense staging 三态（2,100-token prompt，同窗交错）
+
+给 dense FullPrefix 路径也接上 `NINFER_QSA_LOAD`（0/1=in-place、2=独立槽位、3=direct 读）：
+
+| chunk=2048（该 prompt 只有一个 dense chunk + 52-token 小 chunk） | 轮1 | 轮2 |
+|---|---|---|
+| 默认（in-place） | 1,410 | 1,410 |
+| 独立槽位 | 1,480 | 1,400 |
+| **direct 读** | 1,650 | 1,360 |
+| 对照：chunk=1024 | 2,670 | 2,640 |
+
+⇒ 三种 staging 都没有把 2,048-query 的 dense 退化救回来（1.4–1.65k vs 2.65k），**退化不是
+staging 顺序**（Direct 也不超 99 KB 断言，说明 smem 不是唯一约束）。实验已回退。
+`NINFER_QSA_LOAD` 的稀疏路径修复（§125）保留。
+
+### 129.2 decode 速度 vs 上下文长度（同窗）
+
+| max-context | decode |
+|---|---|
+| 512（max-new 100） | 110.1 |
+| 1024（max-new 300） | **115.5** |
+| 2048（max-new 300） | 112.5 |
+
+⇒ 在此范围内 decode 与上下文关系不大（注意力占比小），110–116 t/s 是当前实现的全区间水平；
+180 目标需要 §128.4 的内核工作。
+
+### 129.3 现状（与 §128 一致，未变）
+
+- prefill：安静窗 **3,860**（chunk1024+mma16）/ 退化窗 2.2–2.4k；目标 9k 差 2.3×；
+- decode：**114.6–116.2**；目标 180 差 1.55×；
+- 门禁：f32 默认路径 24-id 逐位、PPL 14.465805；mma16/RT 为已记录的 opt-in f16 偏差。
+
+### 129.4 后续（剩余轮次）
+
+1. 保持工作树干净、门禁全绿，用协议 v2 记录每次改动；
+2. 若机器给到安静窗口，重测 prefill/decode 最佳值，并尝试把 `chunk=1024 + mma16 + RT` 组合
+   的稳定值确认下来；
+3. 目标本身的剩余差距（§128.4）需要门禁口径决定（mma16 默认化 / decode 放弃逐位）或数周
+   内核工作，非本战役剩余轮次可闭合。
