@@ -1877,6 +1877,18 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="T1.18" checked>
+  <div class="body"><div class="t"><span class="id">T1.18</span><b>最后开关扫描：QSA 切片数、MoE row-block/expert-tile 全部中性 ⇒ 位相同收益已收束</b></div>
+  <div class="d">`NINFER_QSA_SLICES`（2 vs 4，切片只切输出维 ⇒ 逐位相同）decode 6 对交错：auto 114.5
+  vs 2 片 114.6；MoE 参数扫描（ROW_BLOCK 32/64/128、EXPERT_TILE 32/128）两轮方向不一致、全在噪声内。
+  实验均已回退。</div>
+  <div class="ev">收束：硬门禁下本战役可拿的位相同收益已拿完（mma16 +35% prefill opt-in、RT、QSA 稀疏
+  staging chunk2048 364→914、host freeze family 默认 decode +7–8%）。剩余 2.3×/1.55× 需改变数值口径
+  或数周内核重构。剩余轮次：安静窗最终数值快照 + 最终报告整理，不再做无收益开关扫描。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.92" checked>
   <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>
   <div class="d">为省 x staging 的跨 n-tile 重复，把 CTA 的 n 覆盖 32→64（两个权重相位共享 staged x）。
