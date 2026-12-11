@@ -258,7 +258,11 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
             static_cast<std::int32_t>(config_.indexer->selection_blocks());
         const ops::QsaIndexerExecutionEnvelope indexer_envelope{visible,
                                                                 config_.indexer->selection_blocks()};
-        const ops::QsaSparseGqaExecutionEnvelope gqa_envelope{visible};
+        const auto pass_visible =
+            active_qsa_visible_tokens_ > 0
+                ? std::min<std::uint32_t>(visible, static_cast<std::uint32_t>(active_qsa_visible_tokens_))
+                : 0u;
+        const ops::QsaSparseGqaExecutionEnvelope gqa_envelope{visible, pass_visible};
         ops::QsaBlockSelection selected{
             qsa.block_ids.view({selection_blocks, width, batch}),
             qsa.block_counts.view({width, batch}),

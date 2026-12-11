@@ -25,7 +25,12 @@ inline int sparse_gqa_direct_queries(int kv_heads) {
 inline SparseGqaPlan sparse_gqa_plan(int tokens, int batch, int kv_heads,
                                      QsaSparseGqaExecutionEnvelope envelope, int sms) {
     const auto queries = std::int64_t(tokens) * batch;
-    const auto visible = envelope.max_visible_tokens;
+    // The capacity is a promise; visible_tokens is what this pass actually reads. The dense
+    // full-prefix kernel is safe whenever the indexer's budget (2048 keys) covers the prefix, and
+    // the all_select kernel re-checks completion per four-query group anyway.
+    const auto visible = envelope.visible_tokens == 0
+                             ? envelope.max_visible_tokens
+                             : std::min(envelope.max_visible_tokens, envelope.visible_tokens);
     if (queries >= sparse_gqa_direct_queries(kv_heads))
         return visible <= 2051 ? SparseGqaPlan{64, 1, SparseGqaInstance::FullPrefix, false}
                                : SparseGqaPlan{32, 1, SparseGqaInstance::Mma, false};

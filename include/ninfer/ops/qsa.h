@@ -185,6 +185,11 @@ struct QsaSparseGqaExecutionEnvelope {
     // Host-known upper bound on p+1 over live queries. Zero permits only inert queries.
     // This resource promise does not assert that a selection is full.
     std::uint32_t max_visible_tokens = 262144;
+    // This pass's own host-known max(p+1) when the caller knows it (a prefill chunk does), else 0.
+    // The plan uses min(max_visible_tokens, visible_tokens) to choose between the dense full-prefix
+    // kernel and the generic sparse one; the workspace pricer always passes 0 so its sizing stays
+    // an upper bound over every possibly-visible prefix.
+    std::uint32_t visible_tokens = 0;
 };
 
 /** Capacity over every positive T in [min_tokens,max_tokens], with fixed storage, query/KV

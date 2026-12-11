@@ -22,6 +22,8 @@ void profile(KvCacheStorage storage, int query_heads, int kv_heads, int lo, int 
                   (query_heads == 12 && kv_heads == 1),
               "query/KV heads");
     v.require(envelope.max_visible_tokens <= 262144, "visible-token capacity");
+    v.require(envelope.visible_tokens <= envelope.max_visible_tokens,
+              "visible tokens exceed the capacity");
     // The implemented set is shared with prepare; the low-bit switch is shared with the engine.
     if (!detail::qsa::qsa_storage_supported(storage)) { detail::qsa::throw_unsupported_storage("qsa_sparse_gqa", storage); }
     const bool quantized = storage != KvCacheStorage::BFloat16;

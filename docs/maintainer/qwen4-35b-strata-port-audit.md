@@ -3437,3 +3437,61 @@ grouped 内核内**不应再走"扩大单 CTA 覆盖"的方向**；要再动只�
 共享"入手（例如每个 CTA 只 stage 自己那一份但用 L2 命中率/合并来省），这已不是布局问题而是
 计算图拆分问题。grouped 预填当前 **1360–1530 tok/s**（36–47% 的读数波动来自主机停顿桶），
 2k+ 的余量只能来自 attention（62–65%）。
+
+## 110. QSA 计划拿"容量"当前缀：dense kernel 快 14.5×；修好后墙钟被 host 侧吃掉（2026-12-11 round 95）
+
+### 110.1 发现
+
+QSA attention 是 grouped prefill 之后最大的 GPU 项（§104：745 ms / 62–65%）。其 `sparse_gqa_plan`
+用 `QsaSparseGqaExecutionEnvelope::max_visible_tokens` 选 kernel，而 `qsa_layer.cpp` 填的是
+`min(max_context, 262144)` = **解析出的容量**，不是本 pass 实际读的前缀。于是 `--max-context 8192`
+时**每个 prefill chunk 都走通用逐 query 的 `sparse_gqa_mma_kernel`**（每个 query 自己串行走 key），
+即使该 chunk 的前缀短到 indexer 预算（2048 keys = 512 个四 token 块）完全覆盖它——也就是 selection
+完整、4 queries/CTA 的 dense `sparse_gqa_all_select_kernel` 适用。
+
+同一条 1271-token prompt 的 nsys（ASCII，对照 chunk 都是 chunk2 的 Mma，未变）：
+
+| step | Mma 路径（修前） | FullPrefix 路径（容量 ≤2048 时） |
+|---|---|---|
+| chunk1（1024 tokens）的 QSA | **557.0 ms**（10 launches） | **38.3 ms**（10 launches） |
+| 该 trace 的 QSA 合计 | 784.2 ms | 148.0 ms |
+| gate/up、down（对照） | 214 / 158 ms | 210 / 150 ms |
+
+⇒ dense kernel **14.5×**，QSA 合计 5.3×。
+
+### 110.2 一个错误做法（已否证，未提交）
+
+直接按"强制都走 FullPrefix"（env 开关）跑 2576-token 的 prefill：**949 tok/s，比默认 1.44k 更慢**。
+原因：尾 chunk（positions 2048..2575，visible 2575 > 2048 预算）在 all_select kernel 里落到
+"逐 query 稀疏 fallback"分支，该分支比 Mma 慢得多。⇒ 必须**按 pass 的真实前缀**逐次选 kernel，
+不能全局一刀切。这同时验证了 all_select kernel 的 fallback 分支不能当生产路径依赖。
+
+### 110.3 落地（本次提交）
+
+`QsaSparseGqaExecutionEnvelope` 增加 `visible_tokens`（本 pass 的 host 已知 max(p+1)，0 = 未知）：
+
+- `sparse_gqa_plan` 用 `min(max_visible_tokens, visible_tokens)` 选 FullPrefix/Mma；workspace
+  计价函数仍按 0（容量）算，保持上界；
+- prefill chunk 循环本来就算好 `base_i + t0 + len`（喂 causal attention envelope），把这个数
+  bind 到 `TextContext::active_qsa_visible_tokens_`；batched prefill 入口从 host positions 取
+  max+1；qsa_layer 把它塞进 gqa envelope；
+- decode / verify / MTP 路径不 bind（=0），行为与修前完全一致。
+
+验证（nsys，1271-token ASCII prompt，ctx 8192）：chunk1 的 QSA 从 557.0 → 101.2 ms（10 次
+`sparse_gqa_all_select_kernel`），chunk2（247 queries < 256，短路径）保持 227.9 ms 的 Mma；
+两个 gate 均通过（24-id match；PPL 14.465805 不变——gate 与 PPL 本来就都走 FullPrefix 路径）。
+
+### 110.4 但墙钟没有变：prefill 已经是 host-paced
+
+修后同一性质 run 的 wall prefill 仍是 1.40–1.50k（≈修前 1.36–1.53k），而这批 run 的 GPU 总量已经从
+~1.29 s 降到 ~0.73 s。4090 上 grouped 预填的 GPU 侧已经不是瓶颈：**1.5k 的墙被 host 侧逐 layer /
+逐 chunk 的同步吃掉**（当前每层仍有 route ids D2H + ensure + 一次排空；3 chunks × 40 layers 的
+host 往返 ≈ 1.7 s）。这正是 §101/§92 记录过的 route 段与 v13 台账里"逐层串行链"的同一问题。
+
+### 110.5 下一步优先级（改）
+
+1. **host 侧逐层串行链**（现在是 2k+ 的唯一门槛）：把 route ids 的 D2H 同步下沉/合并、层间
+   attention 与 MoE 的提交不再互相排空、chunk 内一次等多层；
+2. QSA dense 路径还能再快：101.2 ms/10 launches（10.1 ms/层）仍远高于 ctx2048 时量到的 3.8 ms/层，
+   差在 KV 页/上下文容量带来的访存 gap，值得单独立项；
+3. grouped MoE（2.66+0.52 ms/层）已不是主项。

@@ -2020,6 +2020,13 @@ void TextContext::prefill_batch(std::span<const std::int32_t> ids,
         copy_first_row(d_positions, qsa.base, stream);
         zero_i32(qsa.offsets, stream);
     }
+    std::int32_t pass_visible = 0;
+    for (std::int32_t row = 0; row < batch; ++row) {
+        const std::int32_t last = positions[static_cast<std::size_t>(row) * width +
+                                            static_cast<std::size_t>(width) - 1];
+        pass_visible = std::max(pass_visible, last + 1);
+    }
+    ScopedValue<std::int32_t> qsa_visible_binding(active_qsa_visible_tokens_, pass_visible);
     ScopedValue<const Tensor*> qsa_columns_binding(active_qsa_columns_,
                                                    qsa.active ? &d_valid : nullptr);
     ScopedValue<const Tensor*> qsa_base_binding(active_qsa_base_positions_,
@@ -3464,6 +3471,12 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             const auto visible = static_cast<std::uint32_t>(base_i + t0 + len);
             const ops::CausalAttentionExecutionEnvelope chunk_envelope{visible, visible};
             ScopedEnvelope scoped_envelope(active_causal_attention_envelope_, chunk_envelope);
+            // The same host bound tells the QSA plan that this chunk's prefix is short: with a
+            // budget covering it the dense full-prefix kernel applies instead of the per-query
+            // sparse one.
+            ScopedValue<std::int32_t> qsa_visible_binding(
+                active_qsa_visible_tokens_,
+                static_cast<std::int32_t>(visible));
 
             // This chunk is one row of `len` tokens: every column is live, the record base is the
             // chunk's first absolute position and the record offset is zero. A chunk is never graph

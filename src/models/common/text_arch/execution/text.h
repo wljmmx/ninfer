@@ -388,6 +388,9 @@ private:
     // because a QSA layer takes them from the pass rather than reading device state on the host.
     const Tensor* active_qsa_columns_                                              = nullptr;
     const Tensor* active_qsa_base_positions_                                       = nullptr;
+    // This pass's host-known max(p+1); 0 means unknown (decode, captured bodies) and the QSA
+    // envelope falls back to the resolved capacity.
+    std::int32_t active_qsa_visible_tokens_                                        = 0;
     const Tensor* active_qsa_offsets_                                              = nullptr;
     // A single-lane pass publishes its two host slot integers here, so every pass hands the QSA
     // tail state its slots the same way it hands the GDN state its own.

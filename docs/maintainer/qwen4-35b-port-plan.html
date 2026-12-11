@@ -1578,6 +1578,23 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.93" checked>
+  <div class="body"><div class="t"><span class="id">S1.93</span><b>QSA 计划拿"容量"当前缀：dense kernel 快 14.5×；修后墙钟转 host-paced</b></div>
+  <div class="d">QSA 的 `sparse_gqa_plan` 用 `max_visible_tokens`（= min(max_context,262144) 的容量）
+  选 kernel，`--max-context 8192` 时每个 prefill chunk 都走逐 query 的 Mma kernel，即使前缀短到
+  indexer 预算（2048 keys）完全覆盖。修法：envelope 增加 `visible_tokens`（本 pass host 已知的
+  max(p+1)），prefill chunk 循环把已算好的 `base_i+t0+len` bind 进去；workspace 计价仍按容量、
+  保持上界；decode/verify/MTP 不改变。**否证**了"全局强制 FullPrefix"：尾 chunk 落到 all_select
+  的逐 query 稀疏 fallback，反而 949 vs 1440 tok/s。</div>
+  <div class="ev"><b>nsys</b>（1271-token ASCII）：chunk1 QSA 557.0 → <b>101.2 ms</b>（dense
+  `sparse_gqa_all_select_kernel`），该 trace QSA 784→329 ms（对照 gate/up 214→216 不变）；
+  24-id match、PPL 14.465805 不变。**但 wall prefill 仍 1.40–1.50k**，而 GPU 总量从 ~1.29 s 降到
+  ~0.73 s ⇒ **grouped 预填已 host-paced**：每层 route ids D2H + ensure + 排空的逐层串行链是 2k+
+  的新门槛（下一步）。QSA dense 路径 10.1 ms/层 vs ctx2048 时的 3.8 ms/层，仍可再挖。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.92" checked>
   <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>
   <div class="d">为省 x staging 的跨 n-tile 重复，把 CTA 的 n 覆盖 32→64（两个权重相位共享 staged x）。
