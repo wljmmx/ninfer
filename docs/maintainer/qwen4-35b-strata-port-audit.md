@@ -2511,3 +2511,20 @@ RAM 常驻（文件读 144 MB）但不能直读、要拷贝。
 即 Strata 的 mapped resident complement）。成功后拷贝消失，freeze prefill 有望 ≥700 t/s 且保持低文件读；
 备选是把 CPU 半并行化（`NINFER_A8_ROWS_PAR` 的 `kRowsPerLane` 128→32）。
 
+## 73. host fill 是 freeze 的剩余代价（2026-12-11 round 60）
+
+A/B（freeze + arena 1024 + `NINFER_PREFETCH=0`/second-chance off，short 4K prompt）：
+
+| 臂 | prefill | ensure | 文件读累计 | 24-id |
+|---|---|---|---|---|
+| freeze 基线 | 446.6 | 22.6 ms/层 | **144 MB** | match |
+| + `NINFER_SKIP_HOST_FILL=1` | **735.5** | 2.0 ms/层 | **19.7 GB** | match |
+| + `NINFER_SKIP_PLACEMENT` / `ROUTE_ALL` / `LAZY_PROMOTE` | 444–448 | 22.4–22.8 | — | — |
+| arena 1024 + `NINFER_HOST_STATIC_SEATS=1` | 446.9 | 23.1 | — | — |
+
+即：host fill 是 RAM 常驻模式的速度代价（每层把专家拷进 pinned 槽）；跳过它恢复 default 速度但重新依赖
+文件/page cache（冷缓存时就是 22–53 t/s 的病因）。arena 已≈补集、static 布置无 pivot 拒绝。
+
+下一步：把 host fill 改为一次性预载（tier 覆盖整个路由集）/并行填充/或 GPU 直读 pinned alias，
+目标 prefill ≥735 且文件读 ≤1 GB。
+

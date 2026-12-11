@@ -1023,6 +1023,21 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.61">
+  <div class="body"><div class="t"><span class="id">S1.61</span>freeze 的 22 ms/层已证实是 host fill：跳过它 → prefill 735.5，但文件读回到 19.7 GB</div>
+  <div class="d">对放置/填充类 env 做 A/B（freeze + arena 1024 + prefetch/second-chance 关，短 4K prompt）：<br>
+  · 基线：prefill 446.6，<code>ensure 22.6 ms/层</code>，文件读 <b>144 MB</b>（RAM 常驻生效）；<br>
+  · <code>NINFER_SKIP_HOST_FILL=1</code>：prefill <b>735.5</b>（≈ default 738），<code>ensure 2.0 ms/层</code>，
+  24-id <b>match=True</b>，但文件读回到 <b>19.7 GB</b>（RAM 常驻失效，退化为 page-cache 流式）；<br>
+  · <code>NINFER_SKIP_PLACEMENT</code>/<code>NINFER_ROUTE_ALL</code>/<code>NINFER_LAZY_PROMOTE</code>：无变化；<br>
+  · arena=1024 下再加 <code>NINFER_HOST_STATIC_SEATS=1</code>：无变化（无 pivot 拒绝），说明 static 布置本身正常。<br>
+  ⇒ 三方权衡已定量：<b>host fill</b>（把专家拷进 pinned RAM 槽）是 RAM 常驻的代价（22 ms/层）；跳过它速度= default
+  但重新依赖文件/page cache（冷缓存时 22–53 t/s 的病因会回来）。下一项：把 host fill 变成“一次预载/并行填充/
+  或 GPU 直读 pinned alias”，目标 prefill ≥735 且文件读 ≤1 GB。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
