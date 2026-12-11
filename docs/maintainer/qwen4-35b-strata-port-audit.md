@@ -2623,3 +2623,21 @@ prefill 差距的主体。arena 扫描（max-new 4）：1024→528.2、2048→52
 路径）；确认 ~195/层为何判 host 后，用静态 seat plan 或“池固定 + host 别名直读”把 fill 降到 ~10 MB/层，
 目标 prefill ≥700。
 
+## 78. warm 路径"fill 开/关"二选一（2026-12-11 round 65）
+
+最优 warm 配置（arena 4096 + fill16 + prefetch/second-chance 关），max-new 16，短 4K prompt：
+
+| 臂 | prefill | decode | 文件读 |
+|---|---|---|---|
+| fill 开（推荐配置） | 573.9 | 68.8–79.8 | 144 MB |
+| `NINFER_SKIP_HOST_FILL=1` | **741.9** | **100.4**（no-graph） | **19.7 GB** |
+| 同上 + `NINFER_HOST_DIRECT=1` | 739.6 | 100.6 | 19.7 GB |
+
+跳过 fill 后 warm tier 实际退化为 default 流式（默认 no-graph 为 738/99.3/19.5 GB），HOST_DIRECT 不接管；
+这就是“填了快不了、不填就流式”的二选一现状。
+
+结合 S1.65 的 172 MiB/19.53 ms/层 fill trace：要同时拿到 144 MB 常驻与 741 t/s，必须让 GPU 内核**直接读
+host 槽/artifact 映射而不做 fill**（把 Q20 host_* 寻址腿接到 warm 槽位表；当前 `allow_direct=false` 是
+人为限制）。下一项：`NINFER_WARM_DIRECT=1` 原型（warm 槽发布 device 可见别名 + host 腿读取，不 fill），
+目标 prefill ≥700 且文件读 ≤1 GB。
+

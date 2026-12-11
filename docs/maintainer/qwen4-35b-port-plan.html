@@ -1109,6 +1109,23 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.66">
+  <div class="body"><div class="t"><span class="id">S1.66</span>warm 路径当前是二选一：fill 开 = 573.9/144 MB，fill 关 = 741.9/19.7 GB；HOST_DIRECT 无影响</div>
+  <div class="d">在最优 warm 配置（arena 4096 + fill16 + prefetch/second-chance 关）上验证"跳过 host fill"的两个变体
+  （max-new 16，短 4K prompt）：<br>
+  · <code>NINFER_SKIP_HOST_FILL=1</code>：prefill <b>741.9</b>、decode <b>100.4</b>（no-graph）、
+  文件读 <b>19.7 GB</b>——与 default（738/99.3/19.5 GB）几乎一致，说明跳过 fill 后 warm tier 实际上退化为
+  default 的流式路径；<br>
+  · 再叠加 <code>NINFER_HOST_DIRECT=1</code>：739.6/100.6/19.7 GB，无变化（host alias 直读未接管该路径）。<br>
+  结合 fill trace（172 MiB/19.53 ms/层，9.25 GB/s）：warm 路径目前只能"填了再快不了 / 不填就退回流式"。
+  要同时拿到 144 MB 常驻与 741 t/s，需要**让 GPU 内核直接读 host 槽（或 artifact 映射）而不做 fill**，
+  即把 Q20 的 host_* 寻址腿接到 warm 槽位表上（<code>allow_direct=false</code> 是当前的人为限制）。
+  下一项：实现 <code>NINFER_WARM_DIRECT=1</code> 原型（warm 槽位发布 device 可见别名 + host 腿读取，
+  不 fill），预期 prefill ≥700 且文件读 ≤1 GB。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
