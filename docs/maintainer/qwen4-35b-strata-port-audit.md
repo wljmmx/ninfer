@@ -3876,3 +3876,61 @@ nvidia-smi 采样（50 ms）显示：前两个 dense chunk 期间 GPU 利用率 
    addressable=100% 的层上短路；逐层 host 相位计数，确认 6.8 ms/token 的构成；
 2. 4K prefill 的非 MoE：按 nsys 排位处理 hc mix / q8_a16_mma / q5 rowsplit / bf16 mma 组；
 3. 稀疏 attention 尾（长上下文主项）保持观察。
+
+## 119. 解码的墙 = 逐层 host 提交（`[layer]` 实测）+ host freeze 的干净收益（round 107）
+
+### 119.1 直接测量：每层 host 提交时间就是 token 墙
+
+文本层的层循环本身带 `NINFER_STAGE_TIMING` 的 `[layer] ms/layer (mixer M + ffn F)`（host 时钟，
+每 8 层打印）。解码 100 token（281-token prompt，ctx1024）：
+
+| 配置 | mixer | ffn | 合计/层 | ×40 = token 墙 | 实测 decode |
+|---|---|---|---|---|---|
+| 默认 | 0.05–0.06 ms | **0.14–0.16 ms** | **0.19–0.21 ms** | 7.6–8.4 ms | 99–104 tok/s |
+| `NINFER_HOST_FREEZE=1` | 0.05 ms | **0.07 ms** | **0.12–0.13 ms** | 4.8–5.2 ms | **108.7–109.3 tok/s** |
+
+⇒ 解码的 token 墙与"40 × 每层 host 提交时间"一致（nsys 的 GPU kernel 总和只有 5.7 ms/token）：
+**解码是 host-paced**，GPU 工作被 host 提交掩盖。这就把 180 目标的问题从"内核不够快"改写为
+"每层 host 提交要从 ~0.24 ms 降到 ≤0.139 ms"。
+
+### 119.2 `[gap]` 分桶（`NINFER_GAP_SPLIT`，打印开销会整体放大 ~15%，只看比例）
+
+`post.ffn`（`mlp_tail` 调用）占 token 墙的 ~83%，其中：
+`ffn.route` ≈ 53%（ids 回读 + `cudaStreamSynchronize`）、`ffn.ensure` ≈ 16%、`ffn.shared` ≈ 13%、
+`ffn.mask` ≈ 8%；`mixer.attn` ≈ 19%；其余 1–2%。
+
+### 119.3 host freeze 的收益与门禁
+
+`NINFER_HOST_FREEZE=1`（冻结池放置，`[freeze] ... the pool placement is held`）：
+
+| 场景 | 关闭 | 开启 |
+|---|---|---|
+| decode 300 token（ctx1024） | 103.9–104.4 t/s | **108.7–109.3 t/s（+5%）** |
+| 4K prefill（mma16） | 3.31k | **3.66k（+10.6%）** |
+| 4K context 的 decode | 78.2 t/s | **93.4 t/s（+19%）** |
+| 24-id（f32 grouped） | 逐位 `760 1156 … 321` | **逐位一致** |
+| PPL | 2.671788 / 14.465805 | **完全相同** |
+
+⇒ freeze 是**数值中性**的 host 侧收益（放置只改寻址不改算术），对 decode 和 prefill 都有效，
+长上下文 decode 更明显（避免每层 rank/publish 的重排）。它把 ffn host 从 0.14–0.16 降到
+0.07 ms/层，正是解码最大的单项。
+
+### 119.4 其它开关的否证（decode 300 token，安静机）
+
+| 开关 | decode |
+|---|---|
+| 默认 | 103.9–104.4 |
+| `NINFER_MOE_RESIDENT=1` | 107.6（与 freeze 不叠加：109.0） |
+| `NINFER_ROUTE_IDS_PREFETCH=0` 对 A/B | 103.8–104.7（无差，说明该 pipeline 不是这 4 ms 的来源） |
+| `NINFER_O1_SKIP` / `NINFER_O1_DEVICE` | 104.0–104.3（无差） |
+| `NINFER_DEVROUTE=1` | **55.4（大幅变慢，预测 miss 的重做路径）** |
+| `NINFER_EXPERT_FREEZE=2/8` | 108.7–109.2（与 `NINFER_HOST_FREEZE` 等价区间） |
+
+### 119.5 下一轮
+
+1. 把 freeze 作为推荐设置写进运行配置（默认化需要用户确认：它改变放置策略，虽然数值逐位一致）；
+2. 继续压 host：`mixer.attn` 0.05 ms/层 与 freeze 后 ffn 的 0.07 ms/层 —— 后者剩余部分是
+   `ffn.shared`（shared-expert 的 host 侧 5 个 launch）与 mask/publish；目标是每层 ≤0.139 ms
+   才够 180；
+3. decode 的 GPU 侧现在被 host 遮住，等 host 压到 <0.1 ms/层后再回头看内核（q8 gemv / q5
+   rowsplit / ggml decode 两核）。

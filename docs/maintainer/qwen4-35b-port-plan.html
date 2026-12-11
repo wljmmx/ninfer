@@ -1713,6 +1713,21 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="T1.7" checked>
+  <div class="body"><div class="t"><span class="id">T1.7</span><b>解码是 host-paced；`NINFER_HOST_FREEZE` 数值中性 +5%（长上下文 +19%）</b></div>
+  <div class="d">用层循环自带的 `[layer]` host 时钟直接测：每层 host 提交 = mixer 0.05 + ffn
+  0.14–0.16 = <b>0.19–0.21 ms</b>，×40 = token 墙（实测 99–104 tok/s），而 GPU kernel 总和只有
+  5.7 ms/token ⇒ <b>解码是 host-paced</b>。`NINFER_HOST_FREEZE=1` 把 ffn 降到 0.07 ms/层，墙
+  0.12–0.13 ms/层：decode <b>103.9→108.7–109.3（+5%）</b>、4K prefill 3.31→<b>3.66k（+10.6%）</b>、
+  4K-context decode 78.2→<b>93.4（+19%）</b>。</div>
+  <div class="ev"><b>门禁</b>：freeze 下 24-id 逐位一致、PPL 14.465805 完全相同（放置只改寻址）。
+  `[gap]` 分桶：post.ffn≈83%（route 53% / ensure 16% / shared 13% / mask 8%），mixer.attn≈19%。
+  其它开关否证：MOE_RESIDENT 107.6（不叠加）、ids-prefetch 无差、O1 无差、DEVROUTE 55.4（大跌）。
+  下一步：freeze 默认化（需用户确认）、继续压 ffn.shared 与 mask/publish；目标每层 ≤0.139 ms 达 180。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.92" checked>
   <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>
   <div class="d">为省 x staging 的跨 n-tile 重复，把 CTA 的 n 覆盖 32→64（两个权重相位共享 staged x）。
