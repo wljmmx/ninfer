@@ -3658,3 +3658,50 @@ f16 mma 改变求和顺序与中间精度 ⇒ **24-id 逐位 + PPL 14.465805 不
    单测数值 + 4K/2576 prefill A/B；down 随后；
 2. linear/attention 的张量核账（bf16 mma 已经是 CUDA 实现，检查是否还有非张量核的项）；
 3. decode 180：先按 §112.4 的 GPU-busy 5.1 ms/token 找 host 间隔（干净窗口），再评估 native/MMA 化。
+
+## 114. f16 tensor-core gate/up 原型（opt-in）：4K prefill 2.80 → 3.28k（2026-12-11 round 101）
+
+### 114.1 设计
+
+`NINFER_GGML_GROUPED_MMA16=1` 选择新的 `gate_up_mma16_kernel<GT>`（默认关，f32 路径不变）：
+
+- CTA = (expert, **64 列** intermediate)；一次 pass 处理 ≤32 条 route；
+- 每个 GGML K block：route 行按 f16 进 smem（bf16→f16 对正常值是精确的），gate/up 权重
+  先按 f32 解码、再各舍入一次到 f16；smem 行距 **kBlock+8 = 264 halves**（见 114.2）；
+- 8 warp 覆盖 2 route 块 × 4 列块，各跑 16×16×16 `wmma`（f16 输入、f32 累加），hidden 方向
+  128 个 K-step 全部累加在寄存器；
+- epilogue 在 fragment 上逐元素做 `SiLU(gate)*up`（两个 fragment 同型同布局），store 到 smem
+  后按 route 行写回 bf16 `gated`，down 路径不变。
+
+### 114.2 第一版的 16 路 bank 冲突（关键）
+
+第一版 smem 行距 256 halves = 512 B：wmma 的 fragment 读取跨行时正好落在同一 bank 周期上，
+4K prefill 实测 **2.68k（比 f32 慢 4%）**。把行距改成 `kBlock+8`（528 B，仍 16B 对齐，行间
+4 bank）后同样代码 → **3.28k**。⇒ `wmma::load_matrix_sync` 的行距必须按 bank 周期设计，
+这一步比 tile 形状本身更值钱。
+
+### 114.3 实测（空载、交错 2 轮，4K/4022-token prompt）
+
+| 配置 | 4K prefill | 2576 prefill |
+|---|---|---|
+| f32 grouped（默认） | 2.78 / 2.80k | 2.39–2.41k |
+| **mma16（opt-in）** | **3.28 / 3.28k（+17.6%）** | 2.41–2.43k |
+
+nsys（4K，mma16）：`gate_up_mma16` **401.7 ms**（n=160）vs f32 `gate_up_grouped` **713.3 ms**
+⇒ gate/up 本体 **1.78×**；整条 trace 的 down 仍是 535 ms（下一步 D2 把 down 也换成 mma16）。
+
+### 114.4 数值（这就是需要用户确认的门禁代价）
+
+- 24-id：`760 1156 369 9859 883 264` 后分叉（f32 参考是 `… 264 328 15 13 18 1 2243 …`）；
+- PPL：**2.645698 / 14.093274**（f32 参考 2.671788 / 14.465805）⇒ Δmean_nll = **−0.026**。
+
+⇒ f16 mma 把 PPL 往"更低 nll"方向移动了 1%，24-id 不再逐位。**默认仍是 f32 路径**；
+mma16 只在 env 打开时使用，作为门禁口径重定义的实测依据。
+
+### 114.5 下一步
+
+1. **D2**：down 也做 mma16（K=512、输出 hidden 分片，同样 wmma + f32 acc，contrib 直接写 f32），
+   预估 4K prefill 再 +10–15%；
+2. 数值：f16 权重舍入是主要误差源，可试 **两次舍入补偿**（权重 tile 存 f16 + 行级残差修正）或
+   bf16 输入 + f32 权重分解，目标把 Δmean_nll 压到 ≤1e-3 再谈默认化；
+3. gate/up 的 64 列 tile 可试 128 列（smem 84.5 KB，仍在 96 KB 内）与双缓冲。

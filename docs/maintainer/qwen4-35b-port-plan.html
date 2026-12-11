@@ -1641,6 +1641,21 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="T1.2" checked>
+  <div class="body"><div class="t"><span class="id">T1.2</span><b>f16 tensor-core gate/up 原型（opt-in）：4K prefill 2.80 → 3.28k</b></div>
+  <div class="d">新 `gate_up_mma16_kernel`（`NINFER_GGML_GROUPED_MMA16=1`，默认关）：CTA=(expert,64 列)，
+  每 GGML K block 把 route 行与权重 tile 转 f16 进 smem，8 warp 跑 2 route 块 × 4 列块的
+  16×16×16 wmma（f32 累加），epilogue 在 fragment 上做 SiLU(gate)*up 写回 bf16 gated。
+  <b>关键</b>：第一版 smem 行距 256 halves（512B）触发 16 路 bank 冲突、比 f32 还慢 4%；
+  行距改 kBlock+8=264 后同样代码 4K +17.6%。</div>
+  <div class="ev"><b>实测</b>：4K prefill 2.78–2.80k → <b>3.28/3.28k（+17.6%）</b>；nsys 里 gate_up
+  713→<b>402 ms</b>（×1.78），down 仍 535 ms。**数值代价**：24-id 在第 6 个 token 后分叉、PPL
+  <b>14.093274</b>（f32 14.465805，Δnll −0.026）⇒ 默认不动，作为门禁重定义的实测依据。
+  下一步 D2：down 也 mma16（预估再 +10–15%），并试减小 f16 舍入误差以争取默认化。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.92" checked>
   <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>
   <div class="d">为省 x staging 的跨 n-tile 重复，把 CTA 的 n 覆盖 32→64（两个权重相位共享 staged x）。
