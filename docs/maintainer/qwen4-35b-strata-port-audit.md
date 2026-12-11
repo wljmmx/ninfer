@@ -2815,3 +2815,23 @@ cache 20300/20700 + `NINFER_PREFILL_GRAPH=0`、短 4K prompt：
 ~20 ms 量级，prefill 才可能进入数千 t/s。下一项：定位 prefill 专家路径的选择点（ffn prefill 分支 /
 upload ring vs 常驻槽），寻找 env 或代码开关。
 
+## 87. 大 pinned host tier：prefill 697.9 / 144 MB（2026-12-11 round 74）
+
+warm/freeze 配置（`HOST_FREEZE=1`、`PREFETCH=0`、`WARM_SECOND_CHANCE_SLOTS=0`、`HOST_PREFETCH_SLOTS=0`、
+`HOST_FILL_THREADS=16`，`--no-cuda-graph`）下扫描 host arena：
+
+| arena MiB | host 槽 | prefill | decode | 文件读 |
+|---|---|---|---|---|
+| 8192 | — | 559.1 | 78.9 | 144 MB |
+| **21500** | — | **697.1** | 77.1 | 144 MB |
+| **24500** | 35200 | **697.9** | 77.7 | 144 MB |
+| 26000 | 37355 | 552.0 | 76.5 | 144 MB |
+
+arena 24500 的 host 槽位（35200）已超过全部 30720 专家，fill 预载后基本不再回填；prefill 697.9 与 default
+735 只差 5%，但文件读 144 MB vs 19.5 GB（SSD 冷缓存时 default 掉到 22–53 t/s，本配置不受影响）。
+
+否定结果：`NINFER_MOE_RESIDENT=1` 在 default cache 下 prefill 738.4（不变）；cache 20300 时 106.6（更差）。
+默认 prefill 的"每层整组专家 re-stream"是架构行为，env 关不掉。
+
+下一步：① arena 24500 下 fill trace 看剩余 fill；② 尝试在 freeze 模式恢复 graph 把 decode 77→100+。
+

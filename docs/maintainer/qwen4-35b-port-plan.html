@@ -1289,6 +1289,25 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.75">
+  <div class="body"><div class="t"><span class="id">S1.75</span>大 pinned host tier 突破：arena 21500–24500 MiB ⇒ prefill <b>697.9</b>、文件读仅 <b>144 MB</b>（default 735 但要读 19.5 GB）；decode 77</div>
+  <div class="d">在 warm/freeze 配置（<code>HOST_FREEZE=1, PREFETCH=0, WARM_SECOND_CHANCE_SLOTS=0,
+  HOST_PREFETCH_SLOTS=0, HOST_FILL_THREADS=16</code>，no-graph）下扫描 pinned host tier 大小：<br>
+  · arena 8192 → prefill 559.1，decode 78.9；<br>
+  · arena <b>21500</b> → prefill <b>697.1</b>，decode 77.1；<br>
+  · arena <b>24500</b>（host 槽 35200 ≥ 全部 30720 专家）→ prefill <b>697.9</b>，decode 77.7；<br>
+  · arena 26000 → prefill 552.0（倒退，RAM/pin 压力）。<br>
+  三档均保持 <code>cum ssd=144.281 MB</code>（default 19.5 GB）。这是目前<b>最好的稳健 prefill 组合</b>：
+  与 default 的 735 只差 5%，但文件读少 135 倍——SSD 冷缓存时 default 会掉到 22–53，而该配置不依赖 page cache。<br>
+  另外两组否定结果：<code>NINFER_MOE_RESIDENT=1</code> 在 default cache 下 prefill 738.4（不变，prefill 仍走
+  upload-turn 流式）；cache 20300 时 106.6（更差）。说明默认 prefill 的每层整组专家 re-stream 是架构行为，
+  不是开关问题。<br>
+  剩余差距 ~15 ms/层（697.9 vs 735）：下一步看 arena 24500 下的 fill trace（预载后每层还剩多少 fill），
+  以及能否在 freeze 模式恢复 graph 以把 decode 从 77 提到 100+。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
