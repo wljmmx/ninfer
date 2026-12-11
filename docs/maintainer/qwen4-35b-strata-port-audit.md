@@ -2835,3 +2835,24 @@ arena 24500 的 host 槽位（35200）已超过全部 30720 专家，fill 预载
 
 下一步：① arena 24500 下 fill trace 看剩余 fill；② 尝试在 freeze 模式恢复 graph 把 decode 77→100+。
 
+## 88. warm 路径调优收敛（2026-12-11 round 75）
+
+arena 24500 + fill16 的 warm 配置上：
+
+| 臂 | prefill | decode |
+|---|---|---|
+| 基线 | 697.9 | 77.7 |
+| `HOST_FILL_THREADS=32` | 625.8 | 78.3 |
+| `HOST_FILL_DEPTH=64` | 692.9 | 77.2 |
+| `NINFER_PREFETCH=1` | 696.8 | 79.0 |
+| `NINFER_MOE_RESIDENT=1` | 696.7 | 80.5 |
+| cache 20000 | 246.6 | 77.7 |
+| `NINFER_FREEZE_GRAPH=1`（新增例外） | — | 67.0（ids match） |
+
+结论：16 线程/no-prefetch 已是局部最优；`NINFER_FREEZE_GRAPH=1` 让 freeze 模式重新允许 graph，24-id
+通过，但 decode 67 < no-graph 77.7，无收益，默认保持关闭；cache 20000 会破坏池/host 计划（prefill 246.6）。
+
+当前 warm 最优：prefill 697.9 / decode 77.7 / 文件读 144 MB / 24-id match（no-graph）；default 仍是最快
+decode（103–115，graph，19.5 GB 文件读）。下一步：给 warm 配置跑 PPL/dump 门禁，评估其作为 SSD 冷缓存/
+低 I/O 场景的推荐配置。
+
