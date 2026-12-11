@@ -1365,6 +1365,25 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.79">
+  <div class="body"><div class="t"><span class="id">S1.79</span>PLE 确认走 page cache；常驻 prefill 门禁：24-id 通过、PPL <b>14.478481</b>（≠14.529463，差异来自不再走 CPU half 的舍入）；row-block 扫描无收益 ⇒ 需要块式 grouped kernel</div>
+  <div class="d"><b>PLE（用户第 1 项）——已满足，无需新代码</b>：表只存在于 artifact 映射（OS page cache），
+  <code>ple/row_reader.cpp</code> 按行按需读、<code>ple/page_prefetch.cpp</code> 只提前 fault 页不复制
+  （注释：<i>nothing is copied and nothing is staged</i>），<code>ple_stage</code> 只持有
+  <code>prefill_chunk×4 窗口</code> 的少量行缓冲；权重 VRAM 2.62 GiB 不含 11.52 GB PLE 表。<br>
+  <b>常驻 prefill（用户第 2 项）门禁与调优</b>（<code>NINFER_HOST_LEG_PREFILL=1</code>）：<br>
+  · 24-id：match=True；<br>
+  · PPL：<code>mean_nll 2.672663 / ppl 14.478481</code>（基线 2.676178 / 14.529463）——数值不同，原因
+  是常驻路径把全部路由放在 GPU（读池 + host leg），不再像 split 路径有一半走 CPU half 的不同舍入；<br>
+  · row-block 扫描（cache 20000）：64→<b>544.7</b>、128→497.5、256→516.7、512→502.8 ⇒ 默认 64 最好，
+  单纯放大 job 不能接近 split 的 735。<br>
+  ⇒ 下一步必须实现**块式 grouped kernel**（同专家 gate/up/down 行成块取入 smem/寄存器后复用，而不是
+  逐 job 追地址），并压缩 route 段（预热 drain）；同时就 PPL 差异做决策：把“全 GPU 常驻”的
+  14.478481 记为新的对照，或为常驻路径保留 CPU-half 舍入以复现 14.529463。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>

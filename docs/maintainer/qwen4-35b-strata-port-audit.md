@@ -2895,3 +2895,28 @@ PPL 工具以 511 列分块 prefill，freeze 的静态 seat 计划在该分块�
 split 路径 735，必须优化常驻形态的 expert 行取数（同 expert 的 gate/up/down 行成块预取 smem/寄存器再算）
 并压缩 route 段；之后复测并跑 PPL 门禁。
 
+## 91. PLE page-cache 确认与常驻 prefill 的门禁/调优（2026-12-11 round 78）
+
+### 91.1 PLE（第 1 项：放内存 page、按需读取）——已满足
+
+- `ple/TableSource` 绑定 artifact 对象，表只存在于 artifact 映射（page cache）；
+- `ple/RowReader` 按窗口行读取（io_depth/cache 可调），`ple/PagePrefetch` 只提前 fault 页
+  （注释：*nothing is copied and nothing is staged*，预算 10 MiB）；
+- `make_stage` 只分配 `prefill_chunk` 位置×4 窗口的少量行缓冲（`device_bytes` 小），11.52 GB 表不进 VRAM
+  （`weights ready | 2.62 GiB` 不含它）。无需新代码。
+
+### 91.2 常驻 prefill（第 2 项）门禁
+
+`NINFER_HOST_LEG_PREFILL=1`，cache 20000：
+
+| 门禁 | 结果 |
+|---|---|
+| 24-id | match=True |
+| PPL | `2.672663 / 14.478481`（基线 `2.676178 / 14.529463`）——数值不同：常驻路径全 GPU（池+host leg）， split 路径一半路由走 CPU half 的不同舍入 |
+| prefill | 544.7（row-block 64 最好；128/256/512 = 497.5/516.7/502.8） |
+| decode | 69–87（依 row-block） |
+
+结论：常驻 prefill 正确性在 24-id 通过；PPL 差异有明确舍入来源（需要决策是否把它作为新对照或复现
+CPU-half 舍入）；性能仍落后 split 的 735，单纯放大 job 无效 ⇒ 必须实现块式 grouped kernel（同专家
+gate/up/down 行成块取入后复用），并压缩 route 段。
+
