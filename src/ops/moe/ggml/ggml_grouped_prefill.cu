@@ -156,6 +156,10 @@ __global__ void gate_up_grouped_kernel(const bf16* x, std::size_t x_col_elems, E
             const float g = acc[m * kNtile + n];
             const float u = acc[kMchunk * kNtile + m * kNtile + n];
             const float silu = g / (1.0f + __expf(-g));
+            if (debug != 0 && route == 0 && n == 0) {
+                printf("[grp-k0] e=%d tok=%d n0=%d g=%.6g u=%.6g out=%.6g\n", expert,
+                       order[m0 + m] / top_k, n0, double(g), double(u), double(silu * u));
+            }
             gated[std::size_t(route) * intermediate + n0 + n] = __float2bfloat16(silu * u);
         }
         __syncthreads();
