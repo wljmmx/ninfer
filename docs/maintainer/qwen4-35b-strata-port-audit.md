@@ -2641,3 +2641,27 @@ host 槽/artifact 映射而不做 fill**（把 Q20 host_* 寻址腿接到 warm �
 人为限制）。下一项：`NINFER_WARM_DIRECT=1` 原型（warm 槽发布 device 可见别名 + host 腿读取，不 fill），
 目标 prefill ≥700 且文件读 ≤1 GB。
 
+## 79. WARM_DIRECT 原型：直读开关在 warm 分支不起作用（2026-12-11 round 66）
+
+`host_expert_residency.h` 增加：
+
+```cpp
+static const bool warm_direct = warm_arena && std::getenv("NINFER_WARM_DIRECT") != nullptr;
+static const bool allow_direct = getenv("NINFER_HOST_COPY") == nullptr &&
+                                 !managed_even_in_place() && (!warm_arena || warm_direct);
+```
+
+实测（freeze + arena 4096 + fill16，短 4K prompt）：
+
+| 臂 | prefill | decode | 文件读 |
+|---|---|---|---|
+| 控制 | 573.5 | 79.2 | 144 MB |
+| `WARM_DIRECT=1` | 573.2 | 79.7 | 144 MB |
+| `WARM_DIRECT=1 + SKIP_HOST_FILL=1` | 739.2 | 93.6 | 19.7 GB |
+
+`NINFER_HOST_DEBUG=1` 显示 direct 判定被评估（`[direct] bank=0 one=1 per_expert=0 count=256 base=0x1B2…`
+host 指针），但更高层的 warm 分支已决定 `CPU half reads the pinned tier, in-place artifact addressing
+disabled`，所以 allow_direct 不是瓶颈。合并“144 MB 常驻 + 741 t/s”需要重写 warm arena 的寻址路径
+（设备可见槽别名 + GPU host 腿读取、不 fill），属引擎级改造。WARM_DIRECT 开关保留（env 隔离、无副作用），
+记录为已试无效。
+

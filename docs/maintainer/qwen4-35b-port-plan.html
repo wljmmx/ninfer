@@ -1126,6 +1126,24 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.67">
+  <div class="body"><div class="t"><span class="id">S1.67</span><code>NINFER_WARM_DIRECT=1</code> 原型无效：warm 分支在更高层就决定走 CPU/槽表，直读开关不起作用</div>
+  <div class="d">实现 <code>NINFER_WARM_DIRECT=1</code>（warm arena 时允许 in-place artifact 寻址）并实测：<br>
+  · 控制：prefill 573.5 / decode 79.2 / 144 MB；<br>
+  · <code>WARM_DIRECT=1</code>：573.2 / 79.7 / 144 MB（无变化）；<br>
+  · <code>WARM_DIRECT=1 + SKIP_HOST_FILL=1</code>：739.2 / 93.6 / 19.7 GB（与不带 WARM_DIRECT 的
+  skip-fill 741.9 相同）。<br>
+  <code>NINFER_HOST_DEBUG=1</code> 显示 direct 判定确实被评估（<code>[direct] bank=0 one=1 per_expert=0
+  count=256 base=0x1B2…</code>，host 指针），但更上层已打印 <code>[warm] arena path enabled: CPU half reads
+  the pinned tier, in-place artifact addressing disabled</code>——即 warm 分支在选择 CPU/槽表路径时就屏蔽了
+  直读，不是 <code>allow_direct</code> 这一个条件能解锁的。<br>
+  ⇒ 合并“144 MB 常驻 + 741 t/s”需要重写 warm arena 的寻址路径（发布设备可见槽别名 + GPU host 腿读取 +
+  不 fill），属于引擎级改造而非开关；单轮内收益不确定。当前保留 WARM_DIRECT 开关（env 隔离、无副作用），
+  记录为“已试、无效”。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>

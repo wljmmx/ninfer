@@ -533,9 +533,15 @@ public:
             // back to in-place artifact addressing (which never fills a slot at all).
             static const bool warm_arena = std::getenv("NINFER_HOST_WARM") != nullptr ||
                                            std::getenv("NINFER_HOST_FREEZE") != nullptr;
+            // NINFER_WARM_DIRECT=1: the Q20 prototype - let a warm-arena run take the in-place
+            // artifact addressing as well, so the GPU host leg names the artifact mapping instead
+            // of a filled slot. Off by default: the warm placement is a slot table, and a run that
+            // mixes the two addressing forms must opt in explicitly.
+            static const bool warm_direct =
+                warm_arena && std::getenv("NINFER_WARM_DIRECT") != nullptr;
             static const bool allow_direct =
                 std::getenv("NINFER_HOST_COPY") == nullptr && !managed_even_in_place() &&
-                !warm_arena;
+                (!warm_arena || warm_direct);
             // port (sm_89): a fused bank keeps codes, high and scales in three runs per matrix, far
             // apart inside one object, so one per-expert offset cannot name all three. Each plane
             // gets its own table (WeightBankView::codes_offsets and friends), filled from the chunk
