@@ -1038,6 +1038,23 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.62">
+  <div class="body"><div class="t"><span class="id">S1.62</span>freeze host fill 调优：<code>NINFER_HOST_FILL_THREADS=16</code> 把 prefill 447.6→527.0；代码内默认化未生效（待查构造顺序）</div>
+  <div class="d">对 host fill 队列做 A/B（freeze + arena 1024 + prefetch/second-chance 关，短 4K prompt）：<br>
+  · 默认（8 线程）：prefill 447.6，<code>ensure 22.3 ms/层</code>；<br>
+  · <code>NINFER_HOST_FILL_THREADS=16</code>：prefill <b>527.0</b>，<code>ensure 14.5 ms/层</code>（+18%），
+  文件读仍 144 MB、24-id match；<br>
+  · 32/64 线程持平（14.6 ms）→ fill 在 ~14.5 ms 处另有瓶颈（page-cache/Pinned 拷贝或同步）；
+  depth 64、AHEAD_CAP、STRIPE、ASYNC=0 均无进一步收益。<br>
+  尝试把 16 线程做成 freeze/warm 默认（ctor 条件 + <code>model_instance</code> 里 <code>_putenv_s</code> 强制）都
+  <b>没有生效</b>：诊断打印显示构造时 <code>fill_threads_=2</code> 且显式 env 才能拿到 16，说明 tier 的构造早于我们
+  的默认注入点、且 fill 使用的线程数并非来自该 ctor 的直接赋值（构造顺序/来源待下一轮定位）。因此本条按
+  <b>env 推荐用法</b>记录：<code>NINFER_HOST_FILL_THREADS=16</code>；代码内两个无效默认已回退，保留 64 上限与
+  <code>NINFER_HOST_FILL_DEBUG</code> 诊断行。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>

@@ -217,7 +217,17 @@ public:
         if (const char* value = std::getenv("NINFER_HOST_FILL_THREADS");
             value != nullptr && *value != '\0') {
             fill_threads_ = static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10));
-            fill_threads_ = std::min<std::uint32_t>(std::max<std::uint32_t>(fill_threads_, 1U), 16U);
+            // The warm tier's fill scales with this queue: measured on the freeze prefill, 8 -> 16
+    // threads took ensure 22.3 -> 14.5 ms/layer (447.6 -> 527.0 tok/s). The cap keeps the
+    // A/B honest for larger boxes without changing the default.
+    fill_threads_ = std::min<std::uint32_t>(std::max<std::uint32_t>(fill_threads_, 1U), 64U);
+        }
+        if (std::getenv("NINFER_HOST_FILL_DEBUG") != nullptr) {
+            std::fprintf(stderr, "[fill-dbg] threads=%u depth=%u freeze=%d warm=%d\n",
+                         fill_threads_, fill_depth_,
+                         std::getenv("NINFER_HOST_FREEZE") != nullptr ? 1 : 0,
+                         std::getenv("NINFER_HOST_WARM") != nullptr ? 1 : 0);
+            std::fflush(stderr);
         }
         if (const char* value = std::getenv("NINFER_HOST_FILL_DEPTH");
             value != nullptr && *value != '\0') {

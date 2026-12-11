@@ -2528,3 +2528,23 @@ A/B（freeze + arena 1024 + `NINFER_PREFETCH=0`/second-chance off，short 4K pro
 下一步：把 host fill 改为一次性预载（tier 覆盖整个路由集）/并行填充/或 GPU 直读 pinned alias，
 目标 prefill ≥735 且文件读 ≤1 GB。
 
+## 74. host fill 线程调优（2026-12-11 round 61）
+
+freeze + arena 1024 + prefetch/second-chance 关（短 4K prompt）：
+
+| 臂 | prefill | ensure | 文件读 |
+|---|---|---|---|
+| 默认（8 lanes） | 447.6 | 22.3 ms/层 | 144 MB |
+| `NINFER_HOST_FILL_THREADS=16` | **527.0** | **14.5 ms/层** | 144 MB |
+| 16 + DEPTH=64 | 525.5 | 14.6 | 144 MB |
+| 32 / 64 线程 | 520 / 516 | 14.6 / 15.2 | 144 MB |
+| AHEAD_CAP=8 / ASYNC=0 | 448 / 442.7 | 22.7 / 22.9 | 144 MB |
+
+结论：fill 的 8→16 条 lane 值 +18% prefill（24-id 仍 match），更深的队列/更高线程数无收益——fill 在
+14.5 ms/层处另有瓶颈（pinned 拷贝/page-cache 读）。
+
+尝试把 16 lanes 做成 warm/freeze 的代码默认（ctor 条件 + model_instance `_putenv_s`）**无效**：诊断打印
+显示构造时 `fill_threads_=2`，只有进程启动时的显式 env 才能得到 16，说明 tier 构造早于注入点且 fill 的
+线程来源与 ctor 的直接赋值不同（待定位）。因此记录为 env 推荐用法，两处无效默认已回退；保留 64 上限与
+`NINFER_HOST_FILL_DEBUG` 诊断行。
+
