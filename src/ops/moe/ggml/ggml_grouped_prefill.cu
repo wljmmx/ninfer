@@ -143,6 +143,7 @@ __global__ void gate_up_grouped_kernel(const bf16* x, std::size_t x_col_elems, E
                            double(wu[0]), double(wu[1]));
                 }
             }
+#pragma unroll 4
             for (int t = threadIdx.x; t < 2 * kMchunk * kNtile; t += blockDim.x) {
                 const int part = t / (kMchunk * kNtile);
                 const int rem  = t % (kMchunk * kNtile);
@@ -233,6 +234,7 @@ __global__ void down_grouped_kernel(const bf16* gated, ExpertBank bank_d, const 
                 decode_block_f32<DT>(d, wd + r * kBlock);
             }
             __syncthreads();
+#pragma unroll 4
             for (int t = threadIdx.x; t < kMchunk * kNtile; t += blockDim.x) {
                 const int m = t / kNtile;
                 const int n = t % kNtile;
