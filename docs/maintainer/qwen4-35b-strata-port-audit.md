@@ -2414,3 +2414,35 @@ freeze 模式 24-id：前 10 个 token 与基线一致，之后全 0（A8 开/�
 decode 第 11 token 起输出/回写错误，需要定位（host tier 槽位刷新、CPU 半结果合并、injection/残差写回）。
 默认模式 24-id 仍逐位一致（115.6 t/s），新增内核只进入 env-gated 的 A8/warm 路径。
 
+## 69. freeze/常驻 RAM 模式：图路径缺陷与成对测量（2026-12-11 round 56）
+
+### 69.1 缺陷定位
+
+freeze 模式 + CUDA Graph：24-id 前 6–10 个 token 与基线一致，之后全 0；改成 `--no-cuda-graph` 后
+**default 与 freeze 都逐位匹配**。日志里的线索：
+
+```
+[pivot] bank=0 refused: the tier holds 148 experts but the pool has 245 seats
+        (the seat plan must seat exactly the profile complement: NINFER_HOST_STATIC_SEATS=1 ...)
+[pivot] falling back to the dynamic split path for the rest of the run
+```
+
+即 warm 常驻模式的 seat plan 与 pool 不一致 → 回退 dynamic split；capture 后图重放第一次 host-term
+状态 → 解码退化。与 CPU A8 内核无关（A8 开/关同现象）。
+
+### 69.2 修复
+
+`program_impl.cpp`：在 `NINFER_HOST_FREEZE` 或 `NINFER_HOST_STATIC_SEATS` 存在时自动 `use_cuda_graph=false`
+（与 `--no-cuda-graph` 等价）。修复后 freeze 24-id **match=True**，decode 68.0 t/s。
+
+### 69.3 成对实测（no-graph，短 4K 级 prompt，同会话）
+
+| 模式 | prefill | decode | 累计文件读 |
+|---|---|---|---|
+| default | 661.1 t/s | 99.3 | 19.5 GB |
+| freeze（常驻 RAM + CPU 半） | 414.1 t/s | 72.3 | **144 MB** |
+
+结论：常驻 RAM 路线确实消除文件流（20 GB → 144 MB），但当前 CPU 半（标量 decode 型 A8）比
+"SSD 流式 + GPU" 慢 1.6×，暂不能替换默认模式。下一步：**AVX2 int8 A8 内核**（对标 Strata
+`iq_avx2` 的 maddubs 路径，预期 8–16× CPU 半），再评估 default 是否切到常驻模式。
+

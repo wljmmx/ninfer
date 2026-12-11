@@ -949,6 +949,24 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.57">
+  <div class="body"><div class="t"><span class="id">S1.57</span>freeze/常驻 RAM 模式：正确性缺陷定位到 CUDA Graph × 动态 split；改为自动 eager 后 24-id 逐位一致</div>
+  <div class="d">现象：freeze 模式 24-id 前若干 token 一致后全 0，<b>关掉 CUDA Graph 后完全逐位一致</b>
+  （<code>--no-cuda-graph</code>：default 与 freeze 均 match=True）⇒ 不是 CPU A8 内核/量化问题，而是
+  warm 常驻模式在 capture 时因 seat plan 不匹配回退到 <code>dynamic split path</code>，图里重放了
+  第一次 host-term 状态，几 token 后退化。<br>
+  <b>修复（env 隔离）</b>：<code>program_impl.cpp</code> 在 <code>NINFER_HOST_FREEZE</code> /
+  <code>NINFER_HOST_STATIC_SEATS</code> 下自动关闭 CUDA Graph（与 <code>--no-cuda-graph</code> 同路径）。
+  修复后不带动图参数的 freeze 运行 24-id 也 <b>match=True</b>，decode 68.0 t/s。<br>
+  <b>成对实测（no-graph，短 4K prompt）</b>：default prefill <b>661.1</b> / decode 99.3 / 文件读
+  <b>19.5 GB</b>；freeze prefill <b>414.1</b> / decode 72.3 / 文件读 <b>144 MB</b>。
+  ⇒ 常驻 RAM 路线确实消掉了文件流（20 GB→144 MB），但当前 CPU 半（标量 decode 型 A8 内核）比
+  “SSD 流式 + GPU”慢 1.6 倍，因此还赢不了。<b>下一步是 AVX2 int8 A8 内核</b>（对标 Strata 的
+  maddubs 路径，预期 8–16×），再评估是否值得把 default 切到该模式。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>

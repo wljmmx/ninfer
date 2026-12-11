@@ -119,7 +119,14 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
       // P4.3'': with NINFER_WINDOW_GRAPH the engine stages that window on the near side of the
       // graph (Strata `ple_stage_token`, a capture-stable `emb_dev`), which is what lets the
       // round's body be captured at all; the experiment opts in explicitly.
+      // The warm/freeze resident-complement mode falls back to the dynamic split path when its
+      // seat plan does not match the pool; a captured graph replays that path's first host-term
+      // state, and the decode then degenerates to zero ids after a few tokens (round 13: ids match
+      // bit for bit with --no-cuda-graph). Keep the graph off in that mode until capture of the
+      // split form is fixed.
       use_cuda_graph(plan.use_cuda_graph &&
+                     std::getenv("NINFER_HOST_FREEZE") == nullptr &&
+                     std::getenv("NINFER_HOST_STATIC_SEATS") == nullptr &&
                      (!parameters_in.model.config().text.ple ||
                       std::getenv("NINFER_WINDOW_GRAPH") != nullptr)),
       causal_scoring(plan.causal_scoring), kv_payload_bytes(plan.persistent.kv_payload_bytes),
