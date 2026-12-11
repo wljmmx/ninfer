@@ -2981,3 +2981,20 @@ prompt 触发 grouped 后 ids 乱码（`2 220 16 17 18 …`），长 prompt pref
 - 下一步：把 verify 改成"单独 cudaStreamSynchronize 后 memcpy + 打印"的最小步骤（先打印 route0 的
   raw ids/offset/值），确认 verify 段自身无非法访问，再定位 gate/up 与 down 哪一段错。
 
+## 95. grouped kernel 对拍第一批数据（2026-12-11 round 82）
+
+修复了 verify 的崩溃根因（`bank_from` 不设置 `rows_per_expert`，改用 `intermediate * row_bytes`），
+在 280-token chunk 上拿到 host 参考 vs kernel 的第一批数据（route 0，n=0..3）：
+
+```
+[grp-verify] n=0 ref=-1.28855e-05 got=-0.0039978  (host g=0.000172423 u=-0.149451)
+[grp-verify] n=1 ref=-0.00567992  got=0.00500488  (host g=-0.0808155  u=0.146481)
+[grp-verify] n=2 ref=0.00693407   got=0.000284195 (host g=0.272159    u=0.0448854)
+[grp-verify] n=3 ref=0.00404966   got=0.0134888   (host g=-0.119641   u=-0.0719986)
+```
+
+几何/类型/步长/offsets 已全部验证正确（§94），据此判断问题收敛到 **gate/up 的输入原料**：x 的元素读取
+或权重块偏移，kernel 的 gated 与 host 用同一 expert/offset/x 首列算出的结果不一致（差值非随机量级，
+约 100–300×，指向读到了错误的 token 列或错误的块）。下一步在 verify 里增加 x[0..3]、gate/up 首 8 字节
+编码与前 4 个解码值的打印，与 kernel 内部一致化，定位到具体指针后修正。
+

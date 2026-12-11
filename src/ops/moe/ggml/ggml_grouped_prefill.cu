@@ -276,9 +276,9 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
         cudaStreamSynchronize(stream);
         std::int32_t route0_id = -1;
         cudaMemcpy(&route0_id, ids.data, sizeof(route0_id), cudaMemcpyDeviceToHost);
-        std::vector<std::uint8_t> gbuf(std::size_t(banks.gate.rows_per_expert) *
+        std::vector<std::uint8_t> gbuf(std::size_t(intermediate) *
                                        std::size_t(banks.gate.row_bytes));
-        std::vector<std::uint8_t> ubuf(std::size_t(banks.up.rows_per_expert) *
+        std::vector<std::uint8_t> ubuf(std::size_t(intermediate) *
                                        std::size_t(banks.up.row_bytes));
         std::uint64_t gate_off = 0, up_off = 0;
         cudaMemcpy(&gate_off, banks.gate.offsets + route0_id, sizeof(gate_off),
