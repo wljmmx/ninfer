@@ -2856,3 +2856,19 @@ arena 24500 + fill16 的 warm 配置上：
 decode（103–115，graph，19.5 GB 文件读）。下一步：给 warm 配置跑 PPL/dump 门禁，评估其作为 SSD 冷缓存/
 低 I/O 场景的推荐配置。
 
+## 89. PPL 门禁复核与 warm 的 PPL 阻塞（2026-12-11 round 76）
+
+按 §44 命令（`infer-perplexity.exe <artifact> --text .temp/p48/ppl_text.txt --context 512 --stride 256
+--kv-dtype fp8`）：
+
+| 配置 | 结果 |
+|---|---|
+| default（cache 19700） | `custom 1441 tokens mean_nll 2.676178 ppl 14.529463`（score 557.9 tok/s）—— 基线复核一致 |
+| warm（freeze + arena 24500） | `error: scoring ppl_text.txt window 3 failed: text/layers/0 prefill columns=511: host expert arena: one fill needs 29 slots but the dynamic stripe holds 0; raise the budget or lower the set size` |
+| warm（freeze + arena 4096） | 同上错误 |
+
+PPL 工具以 511 列分块 prefill，freeze 的静态 seat 计划在该分块下拿不到 29 个 fill 槽位，门禁未过
+（生成路径的 24-id 已 match）。⇒ warm 目前只有 24-id 门禁。下一步：为 PPL 路径调整 seat 计划/arena
+（或让 PPL 走 dynamic split 档），并建立 dump 门禁基线（仓库内没有现成 dump 命令记录，可用
+`NINFER_TOKEN_DUMP` 或等价 token/logits dump 自行生成）。
+
