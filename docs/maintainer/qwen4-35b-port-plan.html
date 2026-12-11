@@ -1774,6 +1774,21 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="T1.11" checked>
+  <div class="body"><div class="t"><span class="id">T1.11</span><b>状态校准：机器已从安静态变慢 2.2×，暂停性能结论、只做代码改造</b></div>
+  <div class="d">同一命令/二进制/env，4K prefill（chunk 1024，mma16）从 round 3–7 的 <b>3.78–3.81k</b>
+  （prefill 1.06 s）降到本轮的 <b>1.58–1.73k</b>（2.3–2.5 s），连续 3 次一致；快启动条件
+  （进程墙 6.3 s、materialise 1.4–1.5 s）满足，故非 page cache 问题。运行中采样 nvidia-smi：
+  SM 210–660 MHz、利用率 0–1%、memory.used 663 MiB、compute-apps 看不到 infer 进程 ⇒ 该机器
+  （远程/共享桌面）的 nvidia-smi 计数不反映我们的进程，不能据此判读节流。</div>
+  <div class="ev">工具：`.temp/p48/bench2.ps1`（协议 v2：记录墙/materialise、只取快启动样本、多尝试取 best）。
+  ⇒ 当前窗口连"安静基线"都不成立：**暂停性能提升/回退结论**，只做可离线验证的改造。
+  下一轮：a) 用 bench2 校准，best≥3.5k 才恢复实验；b) 先做"gate/up mma16 权重解码一次、route
+  分块内循环"的结构改造（§117 的 64% 解码账，chunk 大时按 pass 重复），先保 24-id/PPL。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.92" checked>
   <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>
   <div class="d">为省 x staging 的跨 n-tile 重复，把 CTA 的 n 覆盖 32→64（两个权重相位共享 staged x）。
