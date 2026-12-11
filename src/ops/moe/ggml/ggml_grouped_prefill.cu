@@ -93,7 +93,7 @@ template <int GT>
 __global__ void gate_up_grouped_kernel(const bf16* x, std::size_t x_col_elems, ExpertBank bank_g,
                                        ExpertBank bank_u, const std::int32_t* order,
                                        const std::int32_t* offsets, bf16* gated, int hidden,
-                                       int intermediate, int top_k) {
+                                       int intermediate, int top_k, int debug_expert, int debug) {
     extern __shared__ unsigned char smem[];
     bf16* wg  = reinterpret_cast<bf16*>(smem);
     bf16* wu  = wg + kNtile * kBlock;
@@ -121,6 +121,18 @@ __global__ void gate_up_grouped_kernel(const bf16* x, std::size_t x_col_elems, E
                 decode_block_bf16<GT>(u, wu + r * kBlock);
             }
             __syncthreads();
+            if (debug != 0 && blockIdx.x == debug_expert && blockIdx.y == 0 && threadIdx.x == 0 &&
+                kt == 0) {
+                const int route_dbg = order[m0];
+                const int tok_dbg   = route_dbg / top_k;
+                const float x_dbg =
+                    __bfloat162float(x[std::size_t(tok_dbg) * x_col_elems]);
+                printf("[grp-k] e=%d begin=%d end=%d route=%d tok=%d x0=%.6g xs0=%.6g wg0=%.6g "
+                       "wg1=%.6g wu0=%.6g\n",
+                       expert, begin, end, route_dbg, tok_dbg, double(x_dbg),
+                       double(__bfloat162float(xs[0])), double(__bfloat162float(wg[0])),
+                       double(__bfloat162float(wg[1])), double(__bfloat162float(wu[0])));
+            }
             for (int t = threadIdx.x; t < 2 * kMchunk * kNtile; t += blockDim.x) {
                 const int part = t / (kMchunk * kNtile);
                 const int rem  = t % (kMchunk * kNtile);
@@ -261,9 +273,14 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
                          2 * kMchunk * kNtile * int(sizeof(float));
     if (intermediate % kNtile == 0 && hidden % kBlock == 0) {
         const dim3 grid(experts, intermediate / kNtile);
+        const int debug_on = std::getenv("NINFER_GGML_GROUPED_VERIFY") != nullptr ? 1 : 0;
+        int debug_expert = -1;
+        if (debug_on != 0) {
+            cudaMemcpy(&debug_expert, ids.data, sizeof(debug_expert), cudaMemcpyDeviceToHost);
+        }
         gate_up_grouped_kernel<GT><<<grid, 256, gate_smem, stream>>>(
             xb, x_col_elems, banks.gate, banks.up, order, offsets, gated, hidden, intermediate,
-            top_k);
+            top_k, debug_expert, debug_on);
     } else {
         throw std::runtime_error("grouped prefill: unsupported hidden/intermediate width");
     }
@@ -315,9 +332,23 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
                     u += uv[i] * xv;
                 }
             }
+            float wg0 = 0.0f, wg1 = 0.0f, wu0 = 0.0f;
+            {
+                float v[256];
+                core::decode_ggml_q4_k(gbuf.data() + std::size_t(n) * banks.gate.row_bytes,
+                                       std::span<float>(v, 256));
+                wg0 = v[0];
+                wg1 = v[1];
+                core::decode_ggml_q4_k(ubuf.data() + std::size_t(n) * banks.up.row_bytes,
+                                       std::span<float>(v, 256));
+                wu0 = v[0];
+            }
             const float ref = (g / (1.0f + std::exp(-g))) * u;
-            std::fprintf(stderr, "[grp-verify] n=%d ref=%.6g got=%.6g (g=%.6g u=%.6g)\n", n,
-                         double(ref), double(bf(gated0[std::size_t(n)])), double(g), double(u));
+            std::fprintf(stderr,
+                         "[grp-verify] n=%d ref=%.6g got=%.6g (g=%.6g u=%.6g wg0=%.6g wg1=%.6g "
+                         "wu0=%.6g x0=%.6g)\n",
+                         n, double(ref), double(bf(gated0[std::size_t(n)])), double(g), double(u),
+                         double(wg0), double(wg1), double(wu0), double(bf(xcol[0])));
         }
         std::fflush(stderr);
     }

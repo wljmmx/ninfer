@@ -2998,3 +2998,24 @@ prompt 触发 grouped 后 ids 乱码（`2 220 16 17 18 …`），长 prompt pref
 约 100–300×，指向读到了错误的 token 列或错误的块）。下一步在 verify 里增加 x[0..3]、gate/up 首 8 字节
 编码与前 4 个解码值的打印，与 kernel 内部一致化，定位到具体指针后修正。
 
+## 96. grouped kernel 原料对拍：权重与 x 读取正确（2026-12-11 round 83）
+
+在 gate kernel 内部对 debug expert（= ids[0]）打印它实际使用的原料，并与 host 参考并排：
+
+```
+[grp-k]   e=8 begin=49 end=56 route=90 tok=11 x0=-0.026001 xs0=-0.026001
+          wg0=0.00622559 wg1=-0.0412598 wu0=-0.012146
+[grp-verify] n=0 ... wg0=0.00621605 wg1=-0.0412817 wu0=-0.0121393 x0=-0.6875
+```
+
+- kernel 的 `xs0` 与它自己读到的 `x0` 完全相等 ⇒ **x 指针/列读取正确**；
+- kernel `wg0=0.00622559` 与 host `wg0=0.00621605` 在 **bf16 舍入后完全相同**（wg 是 bf16，
+  bf16(0.00621605)=0.00622559）⇒ **权重块偏移与解码正确**；
+- host x0=-0.6875（token 0）而 kernel debug 打印的是该 expert 列表首 route（route=90 → tok=11），两者
+  本来就不是同一条路由，属预期。
+
+⇒ 原料层面（x 读、权重地址、解码）已排除。剩余可能只剩下 **route↔token 的映射（group order）** 或
+**gated 写回索引**。下一步具体测试：让 host 用 kernel 打印出的同一条 route（route=90, tok=11, e=8）
+重算，并与 kernel 该 route 的 gated 值比较；两者相等即说明"写回索引/路由顺序"错位，否则是 dot 计算本身
+与 host 参考的差异（需查累加顺序/bf16 舍入之外的因素）。
+
