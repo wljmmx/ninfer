@@ -1431,6 +1431,24 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.82">
+  <div class="body"><div class="t"><span class="id">S1.82</span><b>grouped kernel 数值修复成功</b>：两个 bug（acc 覆盖 + bf16 权重精度）修掉后 24-id 逐位 match（含图），PPL 14.478481；prefill 329.7（正确但还慢）</div>
+  <div class="d"><b>根因（两项）</b>：<br>
+  ① gate/up 与 down 的 k 循环里写的是 <code>acc[t] = dot</code> 而不是 <code>+=</code> ⇒ 只保留最后一个
+  K-block，前 7 块被丢弃（这也解释了 host 参考 g=1.7e-4 与 kernel g=0.1313 的"不可能"差异：0.1313
+  正是 kt=7 单块的贡献）；<br>
+  ② 权重 smem tile 存成 bf16 会丢精度（token 内核用 float 权重做点积）⇒ 6 个 token 后开始分叉。
+  改为 <b>f32 权重 tile</b>（smem 64KB+8KB，opt-in 96KB）后输出与基线逐位一致。<br>
+  <b>门禁</b>：24-id（短 prompt）<b>match=True</b>，带默认 CUDA Graph 也 match=True；PPL
+  <code>14.478481</code>（与常驻路径一致，差异仍来自无 CPU-half 舍入）；prefill 329.7 / decode 73.3 t/s
+  （cache 20000 + HOST_LEG_PREFILL + no-graph）。<br>
+  <b>下一步（性能）</b>：f32 tile 让 CTA 变大（96KB smem→1 CTA/SM）且标量 256-FMA 循环 ILP 低；
+  计划：Ktile 128 双缓冲（smem 减半→2 CTA/SM）、f32x4/bf16x2 向量点积、down 与 reduce 合并，目标先
+  超过 split 的 735，再冲 2k+。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>

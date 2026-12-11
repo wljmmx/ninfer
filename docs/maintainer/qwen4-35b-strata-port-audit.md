@@ -3019,3 +3019,27 @@ prompt 触发 grouped 后 ids 乱码（`2 220 16 17 18 …`），长 prompt pref
 重算，并与 kernel 该 route 的 gated 值比较；两者相等即说明"写回索引/路由顺序"错位，否则是 dot 计算本身
 与 host 参考的差异（需查累加顺序/bf16 舍入之外的因素）。
 
+## 97. grouped kernel 数值修复（2026-12-11 round 84）
+
+两个 bug：
+
+1. gate/up 与 down 的 K 循环写的是 `acc[t] = dot` 而非 `acc[t] += dot`：只保留最后一个 256 值块，前
+   7 块被丢弃。这解释了 §96 的"不可能差异"——kernel 的 g=0.1313 正好等于 kt=7 单块贡献，host 全块和
+   为 0.00017。
+2. 权重 smem tile 用 bf16 会丢精度（token 内核是 float 解码权重做点积）→ 前 6 个 token 后分叉。
+   改为 f32 tile 后与基线逐位一致。
+
+验证（cache 20000 + HOST_LEG_PREFILL=1 + NINFER_GGML_GROUPED=1）：
+
+| 项 | 结果 |
+|---|---|
+| 24-id（短 prompt，no-graph） | **match=True** |
+| 24-id（默认 CUDA Graph） | **match=True** |
+| PPL | **14.478481**（与常驻路径一致；差异来自无 CPU-half 舍入） |
+| prefill | 329.7 t/s |
+| decode | 73.3 t/s |
+
+正确性已达成；性能仍低于 split（735）与常驻非 grouped（520）：f32 tile 使 smem 96KB→1 CTA/SM，且
+标量 256-FMA 循环 ILP 低。下一步：Ktile 128 双缓冲（smem 减半→2 CTA/SM）、f32x4/bf16x2 向量点积、
+down+reduce 合并，目标先 >735，再冲 2k+。
+

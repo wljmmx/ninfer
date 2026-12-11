@@ -40,6 +40,17 @@ __device__ __forceinline__ void decode_block_bf16(const std::uint8_t* block, bf1
     for (int i = 0; i < kBlock; ++i) { dst[i] = __float2bfloat16(v[i]); }
 }
 
+template <int TYPE>
+__device__ __forceinline__ void decode_block_f32(const std::uint8_t* block, float* dst) {
+    if constexpr (TYPE == 0) {
+        decode_q4_k(block, dst);
+    } else if constexpr (TYPE == 1) {
+        decode_q5_k(block, dst);
+    } else {
+        decode_q6_k(block, dst);
+    }
+}
+
 __device__ __forceinline__ const std::uint8_t* expert_row(const ExpertBank& bank, int expert,
                                                           int row) {
     const bool host = bank.host_flags != nullptr && bank.host_flags[expert] != 0;
@@ -95,9 +106,9 @@ __global__ void gate_up_grouped_kernel(const bf16* x, std::size_t x_col_elems, E
                                        const std::int32_t* offsets, bf16* gated, int hidden,
                                        int intermediate, int top_k, int debug_expert, int debug, int call_id) {
     extern __shared__ unsigned char smem[];
-    bf16* wg  = reinterpret_cast<bf16*>(smem);
-    bf16* wu  = wg + kNtile * kBlock;
-    bf16* xs  = wu + kNtile * kBlock;
+    float* wg = reinterpret_cast<float*>(smem);
+    float* wu = wg + kNtile * kBlock;
+    bf16* xs  = reinterpret_cast<bf16*>(wu + kNtile * kBlock);
     float* acc = reinterpret_cast<float*>(xs + kMchunk * kBlock);
     const int expert = blockIdx.x;
     const int n0     = blockIdx.y * kNtile;
@@ -117,8 +128,8 @@ __global__ void gate_up_grouped_kernel(const bf16* x, std::size_t x_col_elems, E
             for (int r = threadIdx.x; r < kNtile; r += blockDim.x) {
                 const auto* g = expert_row(bank_g, expert, n0 + r) + std::size_t(kt) * bank_g.type_bytes;
                 const auto* u = expert_row(bank_u, expert, n0 + r) + std::size_t(kt) * bank_u.type_bytes;
-                decode_block_bf16<GT>(g, wg + r * kBlock);
-                decode_block_bf16<GT>(u, wu + r * kBlock);
+                decode_block_f32<GT>(g, wg + r * kBlock);
+                decode_block_f32<GT>(u, wu + r * kBlock);
             }
             __syncthreads();
             if (debug != 0 && kt == 0 && threadIdx.x == 0) {
@@ -127,8 +138,8 @@ __global__ void gate_up_grouped_kernel(const bf16* x, std::size_t x_col_elems, E
                     printf("[grp-k0i] call=%d e=%d n0=%d m=%d xs=%.6g,%.6g wg=%.6g,%.6g wu=%.6g,%.6g\n",
                            call_id, expert, n0, mm, double(__bfloat162float(xs[mm * kBlock + 0])),
                            double(__bfloat162float(xs[mm * kBlock + 1])),
-                           double(__bfloat162float(wg[0])), double(__bfloat162float(wg[1])),
-                           double(__bfloat162float(wu[0])), double(__bfloat162float(wu[1])));
+                           double(wg[0]), double(wg[1]),
+                           double(wu[0]), double(wu[1]));
                 }
             }
             for (int t = threadIdx.x; t < 2 * kMchunk * kNtile; t += blockDim.x) {
@@ -137,13 +148,18 @@ __global__ void gate_up_grouped_kernel(const bf16* x, std::size_t x_col_elems, E
                 const int m    = rem / kNtile;
                 const int n    = rem % kNtile;
                 if (m >= mc) { continue; }
-                const bf16* w = part == 0 ? wg : wu;
+                const float* w = part == 0 ? wg : wu;
                 float dot = 0.0f;
                 for (int kk = 0; kk < kBlock; ++kk) {
                     dot = fmaf(__bfloat162float(xs[m * kBlock + kk]),
-                               __bfloat162float(w[n * kBlock + kk]), dot);
+                               w[n * kBlock + kk], dot);
                 }
-                acc[t] = dot;
+                acc[t] += dot;
+                if (debug != 0 && blockIdx.x == debug_expert && blockIdx.y == 0 && part == 0 &&
+                    m == 2 && n == 0 && (kt == 0 || kt == 7) && threadIdx.x == t) {
+                    printf("[grp-part] call=%d kt=%d partial=%.6g (acc=%.6g)\n", call_id, kt,
+                           double(dot), double(acc[t]));
+                }
             }
             __syncthreads();
         }
@@ -162,8 +178,8 @@ __global__ void gate_up_grouped_kernel(const bf16* x, std::size_t x_col_elems, E
                        double(__bfloat162float(xs[m * kBlock + 1])),
                        double(__bfloat162float(xs[m * kBlock + 2])),
                        double(__bfloat162float(xs[m * kBlock + 3])),
-                       double(__bfloat162float(wg[n * kBlock + 0])),
-                       double(__bfloat162float(wg[n * kBlock + 1])),
+                       double(wg[n * kBlock + 0]),
+                       double(wg[n * kBlock + 1]),
                        double(__bfloat162float(wg[n * kBlock + 2])),
                        double(__bfloat162float(wg[n * kBlock + 3])), double(g), double(u),
                        double(silu * u));
@@ -184,8 +200,8 @@ __global__ void down_grouped_kernel(const bf16* gated, ExpertBank bank_d, const 
                                     int intermediate, int top_k, int slice_base, int slice_cols,
                                     int slice_tiles) {
     extern __shared__ unsigned char smem[];
-    bf16* wd   = reinterpret_cast<bf16*>(smem);
-    bf16* gs   = wd + kNtile * kBlock;
+    float* wd = reinterpret_cast<float*>(smem);
+    bf16* gs  = reinterpret_cast<bf16*>(wd + kNtile * kBlock);
     float* acc = reinterpret_cast<float*>(gs + kMchunk * kBlock);
     const int expert  = blockIdx.x;
     const int tile    = blockIdx.y;
@@ -207,7 +223,7 @@ __global__ void down_grouped_kernel(const bf16* gated, ExpertBank bank_d, const 
             for (int r = threadIdx.x; r < kNtile; r += blockDim.x) {
                 const int gr = slice_base + n0 + r;
                 const auto* d = expert_row(bank_d, expert, gr) + std::size_t(kt) * bank_d.type_bytes;
-                decode_block_bf16<DT>(d, wd + r * kBlock);
+                decode_block_f32<DT>(d, wd + r * kBlock);
             }
             __syncthreads();
             for (int t = threadIdx.x; t < kMchunk * kNtile; t += blockDim.x) {
@@ -217,9 +233,9 @@ __global__ void down_grouped_kernel(const bf16* gated, ExpertBank bank_d, const 
                 float dot = 0.0f;
                 for (int kk = 0; kk < kBlock; ++kk) {
                     dot = fmaf(__bfloat162float(gs[m * kBlock + kk]),
-                               __bfloat162float(wd[n * kBlock + kk]), dot);
+                               wd[n * kBlock + kk], dot);
                 }
-                acc[t] = dot;
+                acc[t] += dot;
             }
             __syncthreads();
         }
@@ -284,7 +300,8 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
 
     const auto* xb = static_cast<const bf16*>(x.data);
     const std::size_t x_col_elems = x.nb[1] / sizeof(bf16);
-    const int gate_smem = (2 * kNtile * kBlock + kMchunk * kBlock) * int(sizeof(bf16)) +
+    const int gate_smem = 2 * kNtile * kBlock * int(sizeof(float)) +
+                         kMchunk * kBlock * int(sizeof(bf16)) +
                          2 * kMchunk * kNtile * int(sizeof(float));
     if (intermediate % kNtile == 0 && hidden % kBlock == 0) {
         const dim3 grid(experts, intermediate / kNtile);
@@ -293,6 +310,13 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
         if (debug_on != 0) {
             cudaMemcpy(&debug_expert, ids.data, sizeof(debug_expert), cudaMemcpyDeviceToHost);
         }
+        static bool gate_attr = [] {
+            (void)cudaFuncSetAttribute(
+                reinterpret_cast<const void*>(&gate_up_grouped_kernel<GT>),
+                cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024);
+            return true;
+        }();
+        (void)gate_attr;
         gate_up_grouped_kernel<GT><<<grid, 256, gate_smem, stream>>>(
             xb, x_col_elems, banks.gate, banks.up, order, offsets, gated, hidden, intermediate,
             top_k, debug_expert, debug_on, this_call);
@@ -358,19 +382,31 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
                                        std::span<float>(v, 256));
                 wu0 = v[0];
             }
+            float g_block0 = 0.0f;
+            {
+                float gv[256];
+                core::decode_ggml_q4_k(gbuf.data() + std::size_t(n) * banks.gate.row_bytes,
+                                       std::span<float>(gv, 256));
+                for (int i = 0; i < 256; ++i) {
+                    g_block0 += gv[i] * bf(xcol[std::size_t(i)]);
+                }
+            }
             const float ref = (g / (1.0f + std::exp(-g))) * u;
             std::fprintf(stderr,
                          "[grp-verify] call=%d e=%d n=%d ref=%.6g got=%.6g (g=%.6g u=%.6g wg0=%.6g wg1=%.6g "
                          "wu0=%.6g x0=%.6g)\n",
                          this_call, route0_id, n, double(ref), double(bf(gated0[std::size_t(n)])), double(g),
                          double(u), double(wg0), double(wg1), double(wu0), double(bf(xcol[0])));
+            std::fprintf(stderr, "[grp-hostpart] call=%d n=%d g_block0=%.6g g_full=%.6g\n",
+                         this_call, n, double(g_block0), double(g));
         }
         std::fflush(stderr);
     }
 
     const int slice_tiles = kDownSlice / kNtile;
-    const int down_smem   = (kNtile * kBlock + kMchunk * kBlock) * int(sizeof(bf16)) +
-                          kMchunk * kNtile * int(sizeof(float));
+    const int down_smem   = kNtile * kBlock * int(sizeof(float)) +
+                         kMchunk * kBlock * int(sizeof(bf16)) +
+                         kMchunk * kNtile * int(sizeof(float));
     const int* coef_i = static_cast<const int*>(nullptr);
     (void)coef_i;
     const float* coef = static_cast<const float*>(coefficients.data);
