@@ -255,6 +255,8 @@ __global__ void down_reduce_kernel(const float* contrib, const float* coef, bf16
     }
 }
 
+int g_grp_call_counter = 0;
+
 template <int GT, int DT>
 void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int intermediate,
                   int experts, int top_k, MoeEpilogue mode, const Tensor& ids,
@@ -262,8 +264,7 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
                   cudaStream_t stream) {
     const int tokens      = static_cast<int>(x.ne[1]);
     const int assignments = tokens * top_k;
-    static int grp_call_counter = 0;
-    const int this_call = grp_call_counter++;
+    const int this_call = g_grp_call_counter++;
     const std::size_t total = grouped_prefill_workspace_bytes(top_k, intermediate, hidden, experts,
                                                              tokens);
     auto span = workspace.alloc_bytes(total, 256);
@@ -359,9 +360,9 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
             }
             const float ref = (g / (1.0f + std::exp(-g))) * u;
             std::fprintf(stderr,
-                         "[grp-verify] call=%d n=%d ref=%.6g got=%.6g (g=%.6g u=%.6g wg0=%.6g wg1=%.6g "
+                         "[grp-verify] call=%d e=%d n=%d ref=%.6g got=%.6g (g=%.6g u=%.6g wg0=%.6g wg1=%.6g "
                          "wu0=%.6g x0=%.6g)\n",
-                         this_call, n, double(ref), double(bf(gated0[std::size_t(n)])), double(g),
+                         this_call, route0_id, n, double(ref), double(bf(gated0[std::size_t(n)])), double(g),
                          double(u), double(wg0), double(wg1), double(wu0), double(bf(xcol[0])));
         }
         std::fflush(stderr);
