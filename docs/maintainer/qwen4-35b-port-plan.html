@@ -1578,6 +1578,18 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.92" checked>
+  <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>
+  <div class="d">为省 x staging 的跨 n-tile 重复，把 CTA 的 n 覆盖 32→64（两个权重相位共享 staged x）。
+  实测 gate_up 2.66/2.81 → <b>3.32/3.51 ms</b>（+25%）、prefill 1470→1230。原因：CTA 数减半 + 相位
+  串行（解码相位 1 与计算相位 0 不能重叠）、每 kt barrier 2→4；省下的 staging 只有 ~10%，净负。
+  已回退。</div>
+  <div class="ev">⇒ grouped 内核**不要再走"扩大单 CTA 覆盖"**方向；当前 1360–1530 tok/s，
+  剩余 2k+ 的余量只能来自 attention（62–65%）与 host 侧。此条为负结果登记，避免后续重试。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
   <div class="d">同一 binary 跑仓库既有 qwen4exp 系参考 artifact
