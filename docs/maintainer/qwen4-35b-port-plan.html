@@ -1902,6 +1902,17 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="T1.20" checked>
+  <div class="body"><div class="t"><span class="id">T1.20</span><b>route-inner 在钳制 pool 上生效：4K prefill 3.12k → 4.02k（+29%，超过旧健康期 3.82k）</b></div>
+  <div class="d">cache 钳到 19028 后 ~25% 专家权重每 pass 从 host 读取，RT（权重解码按 pass 摊薄）因此
+  从"打平"变成 +27%：chunk 1024 3.95–3.96k、chunk 2048 4.00–4.02k；纯默认 3.44/3.88k。
+  decode 不受影响 90–92；数值逐位不变（24-id 参照序列、PPL 14.093349）。已设为 host-leg family 默认。</div>
+  <div class="ev">推荐：NINFER_EXPERT_CACHE_MB=20000 + --prefill-chunk 2048 + --startup-planning-headroom-mib 896。
+  当前 vs 目标：prefill 4020/9000（2.24×）、decode 90–92/180（~2×）。下一步 P1 decode MoE 内核、P2 大 chunk QSA 几何。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.92" checked>
   <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>
   <div class="d">为省 x staging 的跨 n-tile 重复，把 CTA 的 n 覆盖 32→64（两个权重相位共享 staged x）。

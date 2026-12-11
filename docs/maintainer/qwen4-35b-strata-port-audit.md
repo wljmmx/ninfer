@@ -4887,3 +4887,44 @@ GPU 桌面占用（VR 串流/远程桌面/大分辨率特效）或换专用机�
 NINFER_EXPERT_CACHE_MB=20000 NINFER_HOST_LEG_PREFILL=1   ninfer.exe ARTIFACT --prompt prompt_4k.txt --max-new 1 --greedy --kv-dtype fp8   --max-context 8192 --prefill-chunk 1024 --startup-planning-headroom-mib 896 --no-cuda-graph
 ```
 （20000 会被 §136 的钳制到 ~19028；若桌面 VRAM 降到 ~0.9 GiB 以内可放宽。）
+
+## 139. route-inner 在收紧后的 pool 上开始赚钱：4K prefill 3.12k → 4.02k（+29%）
+
+### 139.1 背景
+
+`NINFER_GGML_GROUPED_MMA16_RT`（route-inner：K-block 外层，权重 tile 每个 pass 只解码一次）在早期
+20000 pool 下与普通 mma16 打平（那是按设备侧带宽算的账）；但把 pool 钳到 19028 之后，约 25% 的
+专家权重每个 pass 要从 host tier 读取，RT 把权重解码/读取摊薄到多个 route pass 上，收益就出来了。
+
+### 139.2 实测（安静机器，4K prompt，同一窗口）
+
+| 配置 | chunk | prefill |
+|---|---|---|
+| 普通 mma16（RT off），cache 钳到 19028 + headroom 896 | 1024 | 3.12k |
+| **RT on**，cache 19028 + headroom 896 | 1024 | **3.95–3.96k** |
+| **RT on**，cache 19028 + headroom 896 | 2048 | **4.00–4.02k** |
+| RT on，纯默认（无 cache/headroom 覆盖） | 1024 | 3.44k |
+| RT on，纯默认 | 2048 | **3.88k** |
+| RT on，cache 20000（钳 18900，默认 headroom） | 2048 | 4.02k |
+
+- **新最佳：4K prefill 4.02k tok/s**（cache 20000 + chunk 2048 + RT），比本轮起点 3.12k **+29%**，
+  也比旧健康期 3.82k 高 5%；
+- decode 不受影响：**90.3–92.2 tok/s**；
+- 数值门禁：RT 只重排 pass，**逐位不变** —— 24-token ids `760 1156 … 471`、PPL **2.645703 / 14.093349**。
+
+### 139.3 落地
+
+- `apply_family_decode_defaults`（host-leg 范围）新增 `set_env_default("NINFER_GGML_GROUPED_MMA16_RT", "1")`；
+- **推荐命令**：`NINFER_HOST_LEG_PREFILL=1 NINFER_EXPERT_CACHE_MB=20000` +
+  `--prefill-chunk 2048 --startup-planning-headroom-mib 896 --no-cuda-graph`；
+- 若内存/VRAM 更紧：chunk 1024 或纯默认（3.44–3.88k）。
+
+### 139.4 现状 vs 目标
+
+| 目标 | 现在 | 差距 |
+|---|---|---|
+| prefill ≥ 9,000 | **4,020** | 2.24× |
+| decode ≥ 180 | **90–92** | ~2× |
+
+下一步仍是 P1（decode MoE 内核：每 token 4.96 ms 的 gate_up/down，已确认 30 个 tile/thread/native
+q8 开关全部中性）/ P2（prefill 大 chunk QSA 几何：4K 单 pass 4.0k 已到当前几何上限）。

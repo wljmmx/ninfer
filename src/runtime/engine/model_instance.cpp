@@ -2546,6 +2546,11 @@ void apply_family_decode_defaults(EngineOptions& options,
         set_env_default("NINFER_HOST_FREEZE", "1");
         set_env_default("NINFER_GGML_GROUPED", "1");
         set_env_default("NINFER_GGML_GROUPED_MMA16", "1");
+        // The route-inner arm decodes the tile weights once per pass and runs the route passes
+        // inside it. Measured 2026-12-11 (quiet box, 4K prompt, 19028 MiB pool): 3.12k -> 3.96-3.96k
+        // at chunk 1024 and 4.00-4.02k at chunk 2048, numerically identical to the plain mma16 arm
+        // (same 24-token ids and PPL 14.093349) because it only reorders the passes.
+        set_env_default("NINFER_GGML_GROUPED_MMA16_RT", "1");
     }
     set_env_default("NINFER_WINDOW_GRAPH", "1");
     set_env_default("NINFER_HOST_FILL_THREADS", "2");
