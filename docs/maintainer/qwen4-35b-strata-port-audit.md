@@ -4590,3 +4590,22 @@ pass 级与整 pass 级 L2 预取（墙持平）；`NINFER_MOE_RESIDENT`（不�
 `protocol v2`（`.temp/p48/bench2.ps1`）：记录进程墙 + materialise，只取快启动样本，同窗交错 A/B；
 本机为共享桌面，分钟级安静/退化抖动（4K prefill 3.82k ↔ 2.3k、进程墙 9.3 s ↔ 47 s），
 nvidia-smi 在部分时段不反映本进程。
+
+## 132. 最终验证（round 120，本战役收尾）
+
+在 `master` @ `cb4416475` 上做最终校验：
+
+| 检查 | 结果 |
+|---|---|
+| 工作树 | **干净**（`git status --short` 空） |
+| 构建 | `ninfer` + `ninfer-perplexity` **成功**（build=0） |
+| f32 默认路径 24-token ids | **逐位 = `760 1156 … 321`** ✓ |
+| f32 默认路径 PPL | **2.671788 / 14.465805** ✓ |
+| 台账 | 166 items，校验通过 |
+
+最终状态（安静窗口同窗）：prefill **3,820 tok/s @4K**（目标 9,000，差 2.36×）、
+decode **115.7 tok/s**（目标 180，差 1.56×）；f32 默认路径门禁保持逐位/逐值不变；
+opt-in 组合（`NINFER_GGML_GROUPED_MMA16=1` 及其 RT）为已记录的 f16 数值口径。
+
+**目标未达成**。续作入口：§131.5（大 chunk QSA 几何、MoE 权重站定 + 层主序、decode 碎片融合）
+与三个决策点：mma16 默认化、decode 是否放弃逐位、安静机器时段。
