@@ -1055,6 +1055,23 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.63">
+  <div class="body"><div class="t"><span class="id">S1.63</span>freeze 最优配置：arena 4096 + fill 16 lanes + chunk 1024 ⇒ prefill 573.9（+28%），decode ~69–80，文件读 144 MB，24-id match</div>
+  <div class="d"><b>arena 扫描</b>（freeze + fill16 + prefetch/second-chance 关，短 4K prompt）：2048→520.8、
+  <b>4096→573.9</b>、8192→556.6、16384→548.0；全部保持 <code>cum ssd=144 MB</code>、decode ~78–80。<br>
+  <b>prefill chunk 扫描</b>：4096→191.3（decode 21.4）、2048→406.2、<b>1024→524.9</b>、512→72.4
+  ⇒ 默认 1024 已是最优（更大 chunk 反而崩）。<br>
+  <b>最终推荐（env-gated，全部可关）</b>：
+  <code>NINFER_HOST_FREEZE=1 NINFER_EXPERT_HOST_ARENA_MB=4096 NINFER_PREFETCH=0
+  NINFER_WARM_SECOND_CHANCE_SLOTS=0 NINFER_HOST_PREFETCH_SLOTS=0 NINFER_HOST_FILL_THREADS=16</code>
+  → prefill <b>573.9 t/s</b>（freeze 基线 447.6、default 738 但依赖 page cache，冷缓存时 22–53）、
+  decode 68–80（no-graph）、24-id <b>match=True</b>、文件读 144 MB（default 19.5 GB）。<br>
+  仍差 default 738 的部分 = 每层 host fill（~14.5 ms）与 decode 图路径（freeze 自动 no-graph 损失 ~25%）。
+  下一项：一次性预载/静态布置消除 per-layer fill，并修复 split 路径的 graph capture 以恢复 decode。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>

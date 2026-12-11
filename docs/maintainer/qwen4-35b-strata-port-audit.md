@@ -2548,3 +2548,39 @@ freeze + arena 1024 + prefetch/second-chance 关（短 4K prompt）：
 线程来源与 ctor 的直接赋值不同（待定位）。因此记录为 env 推荐用法，两处无效默认已回退；保留 64 上限与
 `NINFER_HOST_FILL_DEBUG` 诊断行。
 
+## 75. freeze 最优配置（2026-12-11 round 62）
+
+### 75.1 arena 扫描（freeze + fill16 + prefetch/second-chance 关）
+
+| arena MiB | prefill | decode | 文件读 |
+|---|---|---|---|
+| 2048 | 520.8 | 80.1 | 144 MB |
+| **4096** | **573.9** | 79.8 | 144 MB |
+| 8192 | 556.6 | 79.7 | 144 MB |
+| 16384 | 548.0 | 77.8 | 144 MB |
+
+### 75.2 prefill chunk 扫描（arena 1024 + fill16）
+
+| chunk | prefill | decode |
+|---|---|---|
+| 4096 | 191.3 | 21.4 |
+| 2048 | 406.2 | 23.2 |
+| **1024** | **524.9** | 79.2 |
+| 512 | 72.4 | 78.8 |
+
+### 75.3 推荐配置与门禁
+
+```
+NINFER_HOST_FREEZE=1
+NINFER_EXPERT_HOST_ARENA_MB=4096
+NINFER_PREFETCH=0
+NINFER_WARM_SECOND_CHANCE_SLOTS=0
+NINFER_HOST_PREFETCH_SLOTS=0
+NINFER_HOST_FILL_THREADS=16
+```
+实测：prefill **573.9 t/s**（freeze 基线 447.6；default 738 但依赖 page cache，冷缓存时 22–53）、
+decode 68–80 t/s（no-graph）、24-id **match=True**、累计文件读 **144 MB**（default 19.5 GB）。
+
+剩余差距：每层 host fill ~14.5 ms；freeze 模式强制 no-graph 使 decode 损失 ~25%。下一步：一次性预载/
+静态布置消除 per-layer fill + 修复 split 路径的 graph capture 以恢复 decode。
+
