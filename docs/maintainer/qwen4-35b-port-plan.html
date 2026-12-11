@@ -1833,6 +1833,21 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="T1.15" checked>
+  <div class="body"><div class="t"><span class="id">T1.15</span><b>decode 转为 GPU-bound（94–98% 利用率）：逐核账 + 开关/门禁矩阵</b></div>
+  <div class="d">默认配置下 2,000-token decode 采样：<b>util 94–98% / 2850 MHz / 225 W</b> ⇒ decode 不再
+  host-paced（§119 的结论是 early-state）。干净窗口：内核总和 1,678ms/2,000ms=84%，每 token ≈7.3ms：
+  <b>MoE 专家组 2.06ms、QSA 1.47、q8 线性 1.17、bf16 1.18、q5 0.52</b>；513 次内核启动/token。
+  开关矩阵（两轮同窗）：nograph/ring/predict/dmapack0/hostdirect 均无稳定收益（predict −10%，
+  ring+dmapack0 5 对交错均值 114.5 vs base 114.8）。</div>
+  <div class="ev"><b>门禁矩阵（HEAD）</b>：f32 默认（含 freeze）24-id 逐位、PPL 14.465805；QSA_LOAD=1、
+  FREEZE=0 均逐位一致；mma16/RT 为 opt-in 的已记录 f16 偏差（ids 不同、PPL 14.093349）。<b>现状</b>：
+  prefill 3.86k（差距 2.3×）、decode 114.6–116.2（差距 1.55×）。剩余空间需要位相同的内核重构
+  （专家组/hc 四流/QSA 融合），按周计；下一轮先评估碎片融合可行性。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.92" checked>
   <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>
   <div class="d">为省 x staging 的跨 n-tile 重复，把 CTA 的 n 覆盖 32→64（两个权重相位共享 staged x）。

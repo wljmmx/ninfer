@@ -4334,3 +4334,68 @@ chunk4（sparse，visible 4096）≈ +0.53 s ⇒ **sparse chunk 只比 dense 贵
    mixer；目标是每层 ≤0.139 ms 之外的余量；
 2. 正确性门禁全部重跑一遍（f32/MMA16/RT 组合）；
 3. prefill 的非 MoE 组（hc mix / q8 linear / GDN）需要安静窗口再做。
+
+## 127. decode 已转为 GPU-bound：逐核账与开关矩阵（round 115）
+
+### 127.1 状态：94–98% 利用率，225 W，2850 MHz
+
+默认配置（family freeze on）跑 2,000-token decode 时采样 nvidia-smi：
+`memory 23,972 MiB / util 94–98% / SM 2850 MHz / 225 W`（连续 10 个样本）。
+⇒ **decode 不再是 host-paced**（§119 的结论来自 early-state；默认 freeze 后 GPU 成为瓶颈）。
+
+### 127.2 干净的 decode GPU 窗口（`--delay=10 --duration=2`，2,000 token，ctx 4096）
+
+窗口内核总和 **1,678.2 ms / 2,000 ms = 84% 忙**；按 ~230 token/2 s 折算每 token ≈7.3 ms 内核时间：
+
+| 内核组 | ms/窗口 | 每 token | n |
+|---|---|---|---|
+| MoE 专家组（`ExpertSubsetKind` 四个实例） | 473.2 | **2.06 ms** | ~15,008 |
+| QSA decode（`SparseGqaArguments`） | 339.0 | **1.47 ms** | 1,876 |
+| q8 线性（`Q8LinearOperands`） | 268.8 | 1.17 ms | 7,504 |
+| bf16 gemv/mma（`Operands`/`LinearIdentityEpilogue`） | 272.0 | 1.18 ms | 45,024 |
+| q5 rowsplit simt | 120.7 | 0.52 ms | 5,816 |
+| SwiGLU、hc、routing、GDN 等 | 204.6 | 0.89 ms | — |
+
+窗口内约 118k 次内核启动 ≈ 513 次/token，平均 14 µs/次。
+
+### 127.3 开关矩阵（同窗、两轮；默认 freeze）
+
+| 开关 | decode（t/s） |
+|---|---|
+| 默认 | 108.8 / 114.7 |
+| `--no-cuda-graph` | 107.0 / 115.5 |
+| `NINFER_EXPERT_RING=1` | 113.9 / 113.7 |
+| `NINFER_PREFETCH_PREDICT=1` | **98.2 / 101.9（−10%）** |
+| `NINFER_DMA_PACK=0` | 115.5 / 113.7 |
+| `NINFER_HOST_DIRECT=1` | 111.0 / 114.6 |
+
+`ring + dmapack0` 叠加再测 5 对交错：base 均值 114.8 vs 叠加 114.5 —— **无收益**（噪声内）。
+结论：现有开关里没有免费的 decode 增益；180 需要**内核级**减 2 ms/token 左右（且必须逐位不变）。
+
+### 127.4 门禁矩阵（HEAD 全配置）
+
+| 配置 | 24-id vs 门禁 | PPL |
+|---|---|---|
+| f32 默认（freeze 默认开） | **逐位一致** | 2.671788 / **14.465805** |
+| `NINFER_QSA_LOAD=1`（staging 反向） | 逐位一致 | 14.465805 |
+| `NINFER_HOST_FREEZE=0` | 逐位一致 | 14.465805 |
+| mma16（opt-in） | 不同（f16 算术，已记录） | 2.645703 / 14.093349 |
+| mma16 + RT | 与 mma16 逐位相同 | 14.093349 |
+
+### 127.5 当前状态与剩余差距
+
+| 目标 | 当前最好（同窗/安静态） | 差距 |
+|---|---|---|
+| prefill ≥9k @4K | **3.86k**（mma16，chunk1024，安静窗口） | 2.3× |
+| decode ≥180 | **114.6–116.2**（默认 freeze） | 1.55×（每 token 8.7 → 5.55 ms） |
+
+decode 剩余 3.2 ms/token 需要动 MoE 专家组（2.06）、QSA（1.47）、q8（1.17）、bf16（1.18）四组之一
+以上；在"24-id 逐位"硬门禁下只能做位相同的重构（例如把 hc 四流/专家小核融合、减少 513 次
+启动/token 的碎片），工作量按周计。prefill 的 2.3× 同理。
+
+### 127.6 下一轮
+
+1. 先做**低风险位相同**的 decode 碎片融合可行性评估（hc mix 四流、expert 组内小核），先看
+   这 513 次启动/token 里有多少是同一层内可合并的；
+2. 若融合路径确认可行，从一个组开始实现并用门禁验证；
+3. 继续用协议 v2 记录现状（prefill 3.86k / decode 114.6–116.2）。
