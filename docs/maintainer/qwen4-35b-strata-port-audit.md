@@ -4840,3 +4840,50 @@ NINFER_HOST_LEG_PREFILL=1           # 触发 family 默认：host freeze + group
 
 - 本机桌面 VRAM 占用已到 1.2 GiB（健康期 ~0.9），是 20000 pool 无法安全复现的原因；
 - 钳制逻辑（§136）保证 `NINFER_EXPERT_CACHE_MB` 超订时不会再卡死/死机。
+
+## 138. 当前最优配置、无效开关与下一阶段（round 125）
+
+### 138.1 当前最优（安静机器）
+
+| 项 | 数值 |
+|---|---|
+| 4K prefill（chunk 1024，headroom 896，cache 钳到 19028） | **3.12–3.14k tok/s** |
+| 4K prefill（chunk 2048，同配置） | **3.11k**（QSA staging 修复后 2048 与 1024 等价） |
+| 4K prefill（chunk 4096） | 2.55k |
+| decode 300 token（ctx1024） | **91.2–92.0 tok/s** |
+| 门禁 | 24-id `760 1156 … 471`；PPL 2.645703 / 14.093349 |
+
+### 138.2 已测为无效的开关（本机当前状态）
+
+| 开关 | decode |
+|---|---|
+| base | 91.3 |
+| `NINFER_HOST_STATIC_SEATS=1` | 91.9 |
+| `NINFER_EXPERT_PIN=1` | 91.6 |
+| `NINFER_EXPERT_LAYER_WINDOW=0` | 91.9 |
+| prefetch 关闭（env 移除） | 91.9 |
+| CUDA Graph on / controller-mode performance | 91.4 / 91.2 / 91.5 / 91.4 |
+
+⇒ decode 的 91–92 不是这些开关能动的；瓶颈是 VRAM（pool 19028 vs 20000）与 MoE 专家内核
+（§137.2：54% GPU 时间，含 2.16 ms/token 的 host 读取路径）。
+
+### 138.3 释放桌面 VRAM 的尝试
+
+关闭 NVIDIA Overlay 5 个进程后空闲 VRAM 仍为 ~1.3 GiB（进程会重启、占用主要来自
+dwm/远程桌面/VR 串流），**不能**靠杀 overlay 回收；要回到 20000 pool，需要用户侧减少
+GPU 桌面占用（VR 串流/远程桌面/大分辨率特效）或换专用机。
+
+### 138.4 下一阶段（目标口径不变：prefill 9k、decode 180）
+
+| 阶段 | 内容 | 为什么 |
+|---|---|---|
+| P1（先做） | decode MoE 内核优化：把 gate/up/down 的 80 次 launch/token 与 host 读取路径作为主目标（融合/更大 tile/常驻专家优先），用 decode 91→? 直接检验 | decode 54% 在 MoE；每 token 10.8 ms，target 180 需 ~5.5 ms |
+| P2 | prefill 大 chunk QSA 几何（多 query/CTA + 共享 KV staging）+ MoE 权重解码复用（kMaxPass 更大） | prefill 需 2.9×，4K 单 pass 已无提升空间 |
+| P3 | 量化重打包（若 P1/P2 仍不够）：现有工具（tools/repack_experts_v3.py、fp8/nvfp4 block-scaled MoE 路径）可离线改编码；K-quant 已 ~4.5–5.5 bit，需 2-bit 级才有明显 VRAM 收益，先不做 | 精度与收益权衡 |
+
+### 138.5 复现命令（当前最优）
+
+```
+NINFER_EXPERT_CACHE_MB=20000 NINFER_HOST_LEG_PREFILL=1   ninfer.exe ARTIFACT --prompt prompt_4k.txt --max-new 1 --greedy --kv-dtype fp8   --max-context 8192 --prefill-chunk 1024 --startup-planning-headroom-mib 896 --no-cuda-graph
+```
+（20000 会被 §136 的钳制到 ~19028；若桌面 VRAM 降到 ~0.9 GiB 以内可放宽。）
