@@ -3189,3 +3189,59 @@ down ≈ **0.27 s（17%）**。MoE 已经不是最大项：grouped 内核进一�
 2. 点积侧的 smem 流量：每 4 个输出共享 2 行 x + 2 行 w，考虑 2×2 或 4×4 寄存器块；
 3. 再量 2 CTA/SM 的 smem 预算档（kn=16/km=8）——banks 冲突已除，round 85 的回退结论需重测；
 4. attention（QSA）单独立项。
+
+## 104. round 收口：grouped 预填 302 → 1010 tok/s，门禁状态与剩余构成（2026-12-11 round 90）
+
+### 104.1 本轮净收益（同 binary/同 env，2576-token 门禁 prompt）
+
+| 项 | 起点（54140437a） | 现在（6440c061c） |
+|---|---|---|
+| prefill（no-graph） | 302.4 / 396.4* | **956–1010 tok/s** |
+| prefill（默认 CUDA Graph） | 345.3 | **1000 tok/s** |
+| decode | 82.4–86 | 85–88 tok/s |
+| 24-id | match | **match** |
+| PPL | 14.465805** | **14.465805** |
+
+\* 396.4 是上轮最后一次读数；本轮同机复测 HEAD 前值为 302.4–451（wall 有 2× 桶噪声，见 104.3）。
+\** 见 §102：grouped 路径的 PPL 一直是 14.465805，不是 §100 记的 14.478481（后者属常驻 non-grouped）。
+
+同刻对照（同一轮交替跑）：常驻 non-grouped **283–297 tok/s**、split 路径历史值 **735 tok/s** ⇒
+grouped 现在是常驻 token 路径的 **~3.3×**、split 的 **~1.3×**。
+
+### 104.2 两刀的内容与证据
+
+1. **§101 32 路 smem bank 冲突**：tile 行距 256 floats 使每个 `LDS.128` 的 32 lane 同 bank；改成
+   260 floats + gate/up 两 bank 64 线程解码 ⇒ 302→743 tok/s（gate_up 21.9→11.2 ms）。
+2. **§103 四线程 span 解码**：每个 256 值 block 拆 4 个 64 值 span（Q4_K/Q5_K 的 j 迭代、Q6_K 的
+   半块低/高 64），表达式与整块解码逐项相同 ⇒ 解码值逐位一致；743→1010 tok/s
+   （同状态 nsys：gate_up 7.10/7.51→5.12/5.39 ms、down 1.10/1.00→0.87/0.77 ms）。
+   中间还否证了"编码行先搬 smem"（144 B 行距在 smem 上 8 路冲突，慢 1.6×）。
+
+### 104.3 测量口径（重要）
+
+wall 的 prefill speed 在本机有 **2× 桶噪声**：同一 binary/env/prompt 在 266–676 tok/s、GPU 功耗
+130 W vs 330 W 之间跳动（GPU 占用率读数都近 100%，clock 2865 MHz 不变）⇒ 主机侧停顿 regime。
+A/B 必须**同 regime 交错**、并以 nsys 逐核时间为准；wall 只作量级参考。本轮两次快桶读数
+955.9/978.1，一次慢桶 656.6，历史最好是 1010。
+
+### 104.4 现在的 GPU 构成（nsys，1271-token ASCII prompt，max-new 1）
+
+| kernel 族 | 时间 | 占比 |
+|---|---|---|
+| attention（`sparse_gqa_mma_kernel` 两个变体） | 760 ms | **49%** |
+| gate_up_grouped | 418 ms | 27% |
+| down_grouped | 266 ms | 17% |
+| 其它（linear/PLE/hc/decode 等） | ~110 ms | 7% |
+
+⇒ MoE grouped 已不是最大项。**2k+ 的下一步必须同时动 attention**；单靠 grouped 内核，就算把
+gate/up+down 全部再快一倍，也就 +22% 墙钟。
+
+### 104.5 下一步优先级（按证据）
+
+1. **QSA attention**（49%）：单独立项、单独门禁（24-id + PPL 14.465805）；
+2. **解码去重**：gate/up 的 dec:cmp 现在是 **49:51**（probe 实测），decode 仍按 route-chunk 重复
+   （1024-token chunk 上 2 次）；把若干个 m-chunk 合成 super-chunk、accreg 留在寄存器，可再省
+   ~12%；
+3. **dense 侧**：smem 流量 4 B/FMA 是点积段的硬约束，要再快必须 4×4/8×4 寄存器块 + 大 tile；
+4. **host 侧**：prefill 的逐 token host 往返仍是墙钟的一半，见 §92/§101 的 route 段；
+5. PPL 门禁：见 §102 的二选一，需要用户确认。

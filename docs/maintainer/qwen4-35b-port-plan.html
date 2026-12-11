@@ -1506,6 +1506,21 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.87" checked>
+  <div class="body"><div class="t"><span class="id">S1.87</span><b>round 收口：grouped 预填 302 → 1010 tok/s（24-id 逐位，PPL 14.465805 不漂移）</b></div>
+  <div class="d">两刀：①§101 的 32 路 smem bank 冲突（tile 行距 256→260 floats + 两 bank 64 线程解码）
+  302→743；②§103 的四线程 64 值 span 解码（表达式与整块解码逐项相同，值逐位一致）743→<b>1010</b>。
+  同刻对照：常驻 non-grouped 283–297、split 历史 735 ⇒ grouped 约为 token 路径 3.3×、split 1.3×。
+  wall 有 2× 主机停顿桶噪声（130 W vs 330 W、同一 binary），A/B 一律同 regime 交错并以 nsys 为准。</div>
+  <div class="ev"><b>门禁</b>：24-id match（no-graph + 默认 CUDA Graph 均 match）；PPL grouped
+  <b>14.465805</b> 逐位不变（14.478481 属 non-grouped 路径，见 S1.85/§102 的待确认项）。
+  <b>GPU 构成已反转</b>：attention <b>0.76 s（49%）</b> &gt; gate/up 0.42 s（27%）&gt; down 0.27 s（17%）
+  ⇒ 2k+ 必须同时动 QSA。下一步：QSA 立项、解码 super-chunk 去重（dec:cmp 现 49:51）、
+  4×4 寄存器块、host 逐 token 往返。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
   <div class="d">同一 binary 跑仓库既有 qwen4exp 系参考 artifact
