@@ -4928,3 +4928,43 @@ NINFER_EXPERT_CACHE_MB=20000 NINFER_HOST_LEG_PREFILL=1   ninfer.exe ARTIFACT --p
 
 下一步仍是 P1（decode MoE 内核：每 token 4.96 ms 的 gate_up/down，已确认 30 个 tile/thread/native
 q8 开关全部中性）/ P2（prefill 大 chunk QSA 几何：4K 单 pass 4.0k 已到当前几何上限）。
+
+## 140. 重建 q4native A/B 参考产物（round 127）
+
+### 140.1 为什么
+
+本轮目标（prefill ≥9k、decode ≥180）的 9k 口径直接来自 §13.3/§13.6 的 **q4native 参考产物**：
+同一台机器上它测到 **decode 170.9–174.0 tok/s、4K prefill 9.40k tok/s**（§13.3/§13.6 表），而当前
+交付产物（GGUF 原块专家，35.36 GiB）在收紧 pool 下的最好值是 **4.02k / 90–92**。两者差的就是
+"专家是否走 native groupwise 快路径、是否全驻留 VRAM"。
+
+§15 曾把 q4native 降级为 A/B 参考（红线：不得把源 K-quant 块重编码降低精度）。现在用户已明确
+允许改变数值口径（decode 放弃逐位、MMA16 默认），因此重建该 A/B 产物来验证目标口径是可接受的
+下一步；**是否作为交付产物仍由精度/质量口径决定，不是本节的结论**。
+
+### 140.2 重建方法（与 §13.3 相同）
+
+```
+python tools\qwen4exp\convert_gguf_to_ninfer.py \
+  --text Qwen4-35B-A3B-UD-Q4_K_XL-0000{1,2}-of-00002.gguf \
+  --out R:\model\qwen4_35b_a3b\_wtest\qwen4_35b_a3b_q4native.ninfer \
+  --shard-gb 30 --native-experts \
+  --uses-from R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer
+```
+
+- 120 个专家矩阵重编码：gate/up `Q4_K -> q4_g64_fp16`（80 个），down `Q5_K/Q6_K -> q5_g64_fp16`（40 个）；
+- 产物预期 30.55 GiB（866 objects，2 个文件），加载后 GPU 权重 ~19.8 GiB、free ~2.15 GiB ⇒ 全驻留，
+  无 host tier/streaming 腿；
+- 转换在本会话后台执行（每个专家子进程，历史用时约 50 min）。
+
+### 140.3 验证计划（产物就绪后）
+
+1. 加载日志确认：`gpu weights used ≈19.8 GiB`、无 `[host] pinned prefix`/`[experts] banks` 流式行；
+2. 4K prefill（4052 tx）+ decode 96/300 token，与 §13.6 的 9.40k/174 对表；
+3. 24-token ids 与 PPL：记录新的数值参照（§13.3 记录前 3 token 与 v17 一致：`760 1156 682`，第 4 个起分叉）；
+4. 若达标：把结果作为"目标口径的 A/B 证据"记录，并把"精度红线 vs 目标"的取舍交给用户决策。
+
+### 140.4 与交付路线的关系（不变）
+
+交付路线仍是 §15.3 的"保留 GGUF 块 + 移植上游 native MMVQ/MOE-f16 内核"（数周）；本次重建只解决
+"目标是否可以在这台机器上复现"的测量问题，不改变交付产物的精度口径。
