@@ -2468,3 +2468,23 @@ freeze 模式 + CUDA Graph：24-id 前 6–10 个 token 与基线一致，之后
 默认流式与 freeze 差距的主因。下一项：给 CPU 半/host-term 等待加计时（`NINFER_STAGE_TIMING`、
 `NINFER_CPU_TIMING`），确认占比后再决定接对内核入口或改走 GPU 直读 pinned alias。
 
+## 71. freeze 模式逐层计时与配置修正（2026-12-11 round 58）
+
+`NINFER_STAGE_TIMING` 给出的 1024-token chunk 逐层分解：
+
+| 配置 | [ffn] ms/层 | ensure | [mixer] | prefill |
+|---|---|---|---|---|
+| default | 25–32 | 2.0–2.2 | ple 0.1–3.6, attn 0.1–0.5 | **738.1** |
+| freeze 原配置 | 74.6 | **49.3** | ple_apply **29.1** | 397.9 |
+| freeze + PREFETCH=0/WARM_SECOND_CHANCE_SLOTS=0/HOST_PREFETCH_SLOTS=0（arena 2048） | 49–52 | 22–25 | ple 3.65 | 405.0 |
+| 同上 + arena 1024（slot 1470 ≈ 补集 1460） | 52.2 | 22.4 | — | **447.6** |
+
+原配置慢的根因：host tier 26 GB 超订 RAM（`OVERCOMMITS FREE RAM`）+ read-ahead 128 槽/层 +
+second-chance 13 GB，导致 PLE 与 host 路径被内存压力拖慢。关掉 read-ahead/second-chance 后 ple 恢复正常，
+tier 收敛到补集大小，prefill 提升到 447.6。
+
+剩余 gap ≈ 20 ms/层来自 CPU/host 半：每层约 13 个 host 专家 × gate/up/down ≈ 25 MB 从 pinned RAM 读，
+单线程约 1.1 GB/s。下一步：并行化 CPU 半（专家/行级多线程；现有 `NINFER_A8_ROWS_PAR` 团队因
+`kRowsPerLane=128` 而 512 行不可用，需要降阈值），或改 GPU 直读 pinned alias；把它压到 ~2 ms 后
+freeze 模式才有望超过默认的 738 t/s。
+

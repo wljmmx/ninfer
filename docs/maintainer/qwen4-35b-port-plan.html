@@ -985,6 +985,26 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.59">
+  <div class="body"><div class="t"><span class="id">S1.59</span>freeze 模式逐层计时：gap 从 76 ms/层缩到 20 ms/层（关 read-ahead/second-chance、arena≈补集）；prefill 397→447.6，余下是 CPU 半</div>
+  <div class="d">打开 <code>NINFER_STAGE_TIMING</code> 后拿到逐层分解（1024-token chunk）：<br>
+  · <b>default</b>：<code>[ffn] 25–32 ms/层 (route 22–30 | ensure 2.0–2.2)</code>、<code>[mixer] ple 0.1–3.6</code>
+  ⇒ prefill 738.1 t/s；<br>
+  · <b>freeze（原配置）</b>：<code>[ffn] 74.6 ms/层 (route 24.6 | ensure 49.3)</code>、
+  <code>[mixer] ple_apply 29.1</code> ⇒ 397.9——原因是 host tier 26 GB 超订 RAM（<code>OVERCOMMITS FREE RAM</code>）
+  且 read-ahead=128 槽/层、second-chance 13 GB 占满常驻区；<br>
+  · <b>freeze + <code>NINFER_PREFETCH=0</code>/<code>NINFER_WARM_SECOND_CHANCE_SLOTS=0</code>/
+  <code>NINFER_HOST_PREFETCH_SLOTS=0</code></b>：tier 降到 2048 MiB、确保还在 22–25 ms/层，ple 回到 3.65，
+  prefill 405；<br>
+  · <b>再把 arena 调到 1024 MiB</b>（slot 1470≈补集 1460）：prefill <b>447.6</b>，ensure 仍 22.4 ms/层。<br>
+  ⇒ 剩余 gap ≈ 20 ms/层 = CPU/host 半：每层约 13 个 host 专家 × gate/up/down ≈25 MB 从 pinned RAM 读出，
+  单线程 ~1.1 GB/s 正好 22 ms。下一步：把 CPU 半并行化（多线程/专家级拆分；现有
+  <code>NINFER_A8_ROWS_PAR</code> 团队因 <code>kRowsPerLane=128</code> 对 512 行不可用，需要降阈值/改粒度），或改
+  GPU 直读 pinned alias，把这条腿从 ~22 ms 压到 ~2 ms，freeze 才有机会超过默认 738。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
