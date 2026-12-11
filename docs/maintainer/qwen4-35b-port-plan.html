@@ -1090,6 +1090,25 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.65">
+  <div class="body"><div class="t"><span class="id">S1.65</span>fill trace：每层重填 <b>172 MiB / 19.5 ms</b>（≈195 个专家，9.25 GB/s）——这是 freeze 剩余 gap 的唯一大头</div>
+  <div class="d">在最优配置（arena 4096 + fill16 + prefetch/second-chance 关）打开 <code>NINFER_HOST_FILL_TRACE</code>：<br>
+  <code>[fill] read=172.21MiB/layer fill_ms=19.53 rate=9.25GB/s</code><br>
+  即每个 prefill 层都要把 ~195 个专家（≈0.88 MB each）重新填进 host 槽，9.25 GB/s × 19.5 ms；
+  ×40 层/块 = 6.9 GB/块，正是 ensure 与 prefill 差距的主体。<br>
+  同时 arena 扫描（max-new 4）：1024→528.2、2048→520.2、<b>4096→571.6</b> t/s；说明 fill 大小并不随
+  arena 线性下降——placement 每层都会把大部分专家判为 host 并重填，而不是只填补集（~11 个/层）。<br>
+  另观察到 <code>[publish] tokens=2576 reuse=1 reusable=1 context_cache=0 -> publish=0</code> 与
+  “finish produced NO checkpoint”：freeze 模式下上下文复用/检查点路径可能也被绕过，值得与 placement
+  重算一起查。<br>
+  下一项：给 placement 的 <code>moved_pool/s/d/c/p/absent</code> 加可用计数输出（<code>NINFER_PUBLISH_PROBE</code>
+  在 expert 路径未命中），确认为什么 ~195/层被判 host；随后用静态 seat plan（
+  <code>NINFER_HOST_STATIC_SEATS=1</code> + profile，或“池固定 + host 别名直读”）把 fill 降到 ~10 MB/层，
+  目标 prefill ≥700。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>

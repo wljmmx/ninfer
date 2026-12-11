@@ -2603,3 +2603,23 @@ arena 4096 + fill16 + prefetch/second-chance 关：
 下一步目标：把“144 MB 常驻”与“585 t/s 窗口行为”合并（一次性预载/静态布置消除 per-layer fill），
 并修复 split 路径的 graph capture 以恢复 decode（当前 no-graph 损失 ~25%）。
 
+## 77. fill trace：172 MiB/层，placement 每层重填大部分专家（2026-12-11 round 64）
+
+最优配置（freeze + arena 4096 + fill16 + prefetch/second-chance 关）打开 `NINFER_HOST_FILL_TRACE`：
+
+```
+[fill] read=172.21MiB/layer fill_ms=19.53 rate=9.25GB/s
+```
+
+即每层重填 ~195 个专家（≈0.88 MB/个），×40 层/块 = 6.9 GB/块；这正是 ensure（8–19 ms/层）与
+prefill 差距的主体。arena 扫描（max-new 4）：1024→528.2、2048→520.2、**4096→571.6** t/s，fill 大小
+不随 arena 线性下降，说明 placement 每层把大部分专家判为 host 并重填，而非只填补集（~11/层）。
+
+另见 `[publish] tokens=2576 reuse=1 reusable=1 context_cache=0 -> publish=0` 与
+“finish produced NO checkpoint”：freeze 模式下上下文复用/检查点路径也可能被绕过，与 placement
+重算一并排查。
+
+下一步：给 placement 的 `moved_pool/s/d/c/p/absent` 增加可用输出（`NINFER_PUBLISH_PROBE` 未命中 expert
+路径）；确认 ~195/层为何判 host 后，用静态 seat plan 或“池固定 + host 别名直读”把 fill 降到 ~10 MB/层，
+目标 prefill ≥700。
+
