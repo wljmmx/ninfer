@@ -2501,6 +2501,15 @@ void apply_family_decode_defaults(EngineOptions& options,
     set_env_default("NINFER_UPLOAD_STAGE", "1");
     set_env_default("NINFER_EXPERT_LAYER_WINDOW", "1");
     set_env_default("NINFER_MOE_ROW_BLOCK", "64");
+    // port (sm_89): the per-layer frozen expert placement. Verified numerically identical on this
+    // artifact (the 24-id gate is bit-identical and PPL stays 2.671788/14.465805 - freezing changes
+    // addressing, not arithmetic) and measured at +5% decode, +10% 4K prefill and +19% decode at a
+    // 4K context in the host-leg resident configuration. The freeze mode also implies the host tier
+    // and direct modes, so it is scoped to the configuration it was measured in; other streaming
+    // configurations keep their own defaults. NINFER_HOST_FREEZE=0 disables it.
+    if (std::getenv("NINFER_HOST_LEG_PREFILL") != nullptr) {
+        set_env_default("NINFER_HOST_FREEZE", "1");
+    }
     set_env_default("NINFER_WINDOW_GRAPH", "1");
     set_env_default("NINFER_HOST_FILL_THREADS", "2");
     set_env_default("NINFER_HOST_FILL_DEPTH", "8");

@@ -1820,6 +1820,19 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="T1.14" checked>
+  <div class="body"><div class="t"><span class="id">T1.14</span><b>host freeze 落成 family 默认（限定 host-leg 配置）：decode 107.2 → 114.6–116.2 t/s（+7–8%）</b></div>
+  <div class="d">`apply_family_decode_defaults` 在 `NINFER_HOST_LEG_PREFILL` 存在时
+  `set_env_default("NINFER_HOST_FREEZE","1")`；其它 streaming 配置不受影响，`NINFER_HOST_FREEZE=0`
+  可关闭。gate：f32 24-id <b>逐位</b>、PPL <b>14.465805</b> 完全相同；mma16 路径不变；`[freeze]` 日志可见。</div>
+  <div class="ev">同窗两轮 decode A/B：<b>116.2/114.6 vs 107.2/107.2（+7–8%）</b>；prefill 同窗 A/B 被
+  状态抖动掩盖（3.54/3.78 vs 3.68/2.24），不作结论。附带修正：增量墙显示 chunk1024 下
+  <b>sparse chunk 只比 dense 贵 ~16%</b>（2048 选中 key vs 3072/4096 全前缀），"稀疏占 70%"是 nsys
+  膨胀造成的误判。下一步：decode host 继续压（ffn.shared/mixer）；门禁重跑；prefill 非 MoE 待安静窗口。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.92" checked>
   <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>
   <div class="d">为省 x staging 的跨 n-tile 重复，把 CTA 的 n 覆盖 32→64（两个权重相位共享 staged x）。

@@ -4282,3 +4282,55 @@ chunk 只有 52 个 query（稀疏路径很便宜）⇒ **剩下的退化在 den
    受 smem 限制不能直接换 staged，考虑子块调用或其它 staging；
 2. 若 dense 修好，chunk 2048 的理论收益（MoE 权重解码 2→1 次）才会显现；
 3. 机器状态仍在抖动，所有性能结论必须同窗 A/B。
+
+## 126. host freeze 落成 family 默认（限定在已验证配置）：decode +7–8%（round 114）
+
+### 126.1 改动
+
+`apply_family_decode_defaults`（Qwen4Exp / Qwen4-35B 家族）新增：
+
+```cpp
+if (std::getenv("NINFER_HOST_LEG_PREFILL") != nullptr) {
+    set_env_default("NINFER_HOST_FREEZE", "1");
+}
+```
+
+- 只在 host-leg 常驻配置（本战役全部测量所用的配置）里生效；其它 streaming 配置保持原状
+  （freeze 模式会隐含 host tier/direct 模式，不在未验证组合里默认打开）；
+- `NINFER_HOST_FREEZE=0` 仍可关闭（`freeze_mode_` 读值，`'0'` 关闭）。
+
+### 126.2 门禁（数值中性）
+
+| 检查 | 结果 |
+|---|---|
+| f32 默认路径 24-token ids | **逐位 = 760 1156 … 321** |
+| f32 默认路径 PPL | **2.671788 / 14.465805**（与无 freeze 完全相同） |
+| mma16 路径 24-id / PPL | 与改动前完全相同（`… 18 13 15 1 2243 314 2414 2512 …` / 14.093349） |
+| `NINFER_HOST_FREEZE=0` 逃逸 | 生效，PPL 不变 |
+| freeze 生效证据 | `[freeze] budget: per bank s=7 d=8 (15 slots; the pool keeps 249, the complement is 7)` |
+
+### 126.3 同窗 A/B（decode 300 token，ctx1024，两轮交错误）
+
+| 轮 | 默认（freeze on） | `NINFER_HOST_FREEZE=0` |
+|---|---|---|
+| 1 | **116.2 t/s** | 107.2 |
+| 2 | **114.6 t/s** | 107.2 |
+
+⇒ decode **+7–8%**，两轮一致。prefill 的同窗 A/B 仍被机器状态抖动掩盖（3.54/3.78 vs 3.68/2.24），
+不作结论；早前安静窗口曾测到 +10%（4K）与 +19%（4K 上下文 decode）。
+
+### 126.4 附带修正：chunk1024 下稀疏与 dense chunk 的成本差只有 ~16%
+
+用 1,030/2,050/3,070/4,090 token 的增量墙（同一窗口）估计每个 chunk 的成本：
+chunk2（dense，visible 2048）≈ +0.45 s、chunk3（sparse，visible 3072）≈ +0.52 s、
+chunk4（sparse，visible 4096）≈ +0.53 s ⇒ **sparse chunk 只比 dense 贵 ~16%**（因为它只算
+2048 个选中 key，而 dense 算 3072/4096 个）。此前"稀疏占 4K prefill 70%"的印象来自 nsys 的
+内核时长膨胀（同一 trace 的膨胀因子可差 3 倍），**以墙为准的结论是：chunk1024 下 QSA 稀疏不是
+主要瓶颈**。
+
+### 126.5 下一轮
+
+1. decode 继续压 host：默认 freeze 后每层 host ≈0.12 ms（§119），剩余在 `ffn.shared` 与
+   mixer；目标是每层 ≤0.139 ms 之外的余量；
+2. 正确性门禁全部重跑一遍（f32/MMA16/RT 组合）；
+3. prefill 的非 MoE 组（hc mix / q8 linear / GDN）需要安静窗口再做。
