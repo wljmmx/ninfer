@@ -1229,6 +1229,25 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.72">
+  <div class="body"><div class="t"><span class="id">S1.72</span>更正 S1.71：PLE 源 GGUF <b>本来就是 IQ4_NL</b>（11.52 GB），工件逐字节一致；dense 的 Q8_0→q8_g32 是字节等价重排（尺寸不变）⇒“重编码 PLE/dense”没有可省空间</div>
+  <div class="d">用 gguf-py 重新权威解析源 GGUF（不再是手写类型表）：<br>
+  · <code>per_layer_token_embd.weight</code> = <b>IQ4_NL</b> [128,160003584] = <b>11.520 GB</b>——与工件
+  <code>ggml_iq4_nl</code> 同名同型同大小，<b>逐字节原样携带</b>；<code>token_embd.weight</code> 同为 IQ4_NL；<br>
+  · 源 GGUF 分片：24.72 + 11.52 = <b>36.24 GB</b> tensor 字节（实验总 36.228 GB）；工件两卷
+  23.97 + 14.01 = <b>37.98 GB</b>；差额 ~1.7 GB 来自 MTP 转码（mtp-Q8_0.gguf 2.01 GB 入工件 0.93 GB）、
+  dflash2 pack 0.41 GB、bf16 圆整与容器对齐，**不是 PLE/dense 被升精度**；<br>
+  · dense：源 block 2.056 + vocab/head 0.703 = 2.759 GB；工件对应 ~2.82 GB（+0.06 GB，bf16 圆整）；
+  <code>Q8_0</code> 的 1.861 GB 在工件里转成 <code>q8_g32_fp16 / row_split_k128_v1</code>，转换器说明
+  “每个 code 与 scale 字节不变”，34 B/32 值尺寸相同 ⇒ **没有尺寸收益**。<br>
+  ⇒ 因此“PLE/dense 按量化原格式”这件事<b>已经成立</b>，无需（也没有）重编码空间；S1.71 里
+  0.64 GB 的“PLE 节省”来自我手写 GGUF 类型表把 IQ4_NL 误标成 IQ4_XS，特此更正。真正的可省项只剩：
+  运行时按需不加载 MTP（约 0.93 GB，若 no-MTP 基准允许）、staging/workspace 压缩、KV 最小化——
+  这些用于把“全专家驻留”挤进 24 GB；正在用最小 staging/KV 实测。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>

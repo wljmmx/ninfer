@@ -2748,3 +2748,24 @@ KV/staging，PLE 10.7 GiB 表按 window 流式读、不占常驻。
 若把 PLE 改回 iq4_xs、dense 恢复 UD 原格式，工件可回到 ~34–35 GB，并可能给“全专家驻留”腾出关键
 1–2 GB（专家 pool ≈20520 MiB + dense 2683 + KV 291 已贴 24 GB 上限）。
 
+## 84. 更正：PLE/dense 本来就是量化原格式（2026-12-11 round 71）
+
+用 gguf-py 权威解析源 GGUF（替代 S1.71 的手写类型表）：
+
+| 项 | 源 GGUF | 工件 |
+|---|---|---|
+| `per_layer_token_embd.weight` | **IQ4_NL** [128,160003584] **11.520 GB** | `ggml_iq4_nl` 11.520 GB（逐字节一致） |
+| `token_embd.weight` | IQ4_NL 0.286 GB | `ggml_iq4_nl` 0.286 GB |
+| dense block | Q5_K/Q4_K/Q6_K/Q8_0/F32/BF16 混合 2.056 GB | 转 q8_g32（Q8_0 字节等价）+q5_g64+bf16 ~2.12 GB |
+| vocab/head | 0.703 GB | ~0.70 GB |
+| 专家 | 21.945 GB | 21.392 GB（原样携带） |
+| 分片/tensor 合计 | 24.72+11.52=36.24 GB | 23.97+14.01=37.98 GB（两卷） |
+
+工件比 GGUF 多 ~1.7 GB 的原因：MTP 转码（源 mtp-Q8_0 2.01 GB → 工件 0.93 GB）、dflash2 pack 0.41 GB、
+bf16 圆整与容器对齐；**不是 PLE/dense 升精度**。Q8_0→q8_g32_fp16 是同一编码的 row_split 重排
+（code/scale 字节不变，34 B/32 值不变），尺寸无收益。
+
+结论：“PLE/dense 按量化原格式”已经成立，没有重编码空间（S1.71 的 0.64 GB 系类型表误标）。可省项只剩：
+运行时按需不加载 MTP（~0.93 GB）、staging/workspace 压缩、KV 最小化——用于把全专家驻留挤进 24 GB，
+正在以最小 staging/KV 实测。
+
