@@ -4649,3 +4649,55 @@ opt-in 组合（`NINFER_GGML_GROUPED_MMA16=1` 及其 RT）为已记录的 f16 �
 1. 重启/静默窗口后用 protocol v2 复测基线（预期 prefill ≈3.7–3.8k、decode ≈111–116）；
 2. decode split 扫描（`NINFER_QSA_DECODE_SPLITS` 8/16/32/64，ctx 1024/4096），挑最优并行划分；
 3. 按 §128.4 继续 decode 内核工作（fuse / 并行），prefill 走大 chunk QSA 几何路线。
+
+## 134. 宿主内存压力事故：两次硬死机、诊断与安全配置建议（2026-12-11 晚）
+
+### 134.1 事件
+
+在应用户决定把 MMA16/分组设为默认后，继续跑 decode split 扫描与 serve 常驻测试期间，
+机器**硬死机两次**（用户重启）。重启后复测：同一批命令的 4K prefill 从 3.8k 掉到
+3–155 tok/s（含 280-token 小 prompt 也只有 3 tok/s），且对 host-leg / 非 host-leg / grouped /
+非 grouped 全组合一致。
+
+### 134.2 诊断（重启后、状态干净时）
+
+| 检查 | 结果 |
+|---|---|
+| GPU d2d 带宽（新进程） | **758 GB/s**（10×512 MiB） |
+| VRAM 读/写（新进程） | 806 / 877 GB/s |
+| mapped host 读（新进程） | 10.0 GB/s |
+| mapped 25 GiB 分配 | 成功，device pointer 正常 |
+| 磁盘顺序读（artifact 22.32 GiB） | **3.2 GB/s** |
+| prefill 期间磁盘读 | ≈0（峰值 24 MB/s）——**没有反复读盘** |
+| GPU 状态（引擎运行中） | 2865 MHz / 10501 MHz、util 100%、仅 ~102 W |
+| 引擎日志 | `[hang] no scheduling pass for 20.3 s`；serve 启动时
+`free physical memory 96 MiB`、请求时 `bad allocation` |
+
+⇒ GPU/磁盘硬件本身正常、运行期不读盘；**引擎侧出现宿主内存压力**：host tier 的 mapped 静态
+分区要求**整块 pinned**（`routed 1248 MiB + read-ahead 10656 MiB + second-chance 13320 MiB
+≈ 25 GiB`），加上桌面/浏览器/本会话后宿主内存余量很小，pin 之后引擎只能以 host/disk 节奏跑，
+并在极限处把系统拖死（两次硬死机都在引擎长时间运行期间）。
+
+### 134.3 安全配置建议（恢复性能前先降内存足迹）
+
+1. `NINFER_PREFETCH=0`：host ask 从 ~25 GiB 降到 ~14.6 GiB（去掉 10.6 GiB read-ahead），
+   pin 成功后仍可保留 freeze/静态分区；
+2. 降低 `NINFER_EXPERT_CACHE_MB`（例如 12000–16000）以缩小 VRAM pool 之外的宿主压力；
+3. 运行前关掉浏览器/Office 等吃内存的桌面程序；确保空闲物理内存 > host ask + 16 GiB；
+4. 若 pin 被拒（`free physical memory … MiB` 报错），不要反复重试——那正是会硬死机的状态；
+5. 建议对这台机器做一次**完整断电冷启动**并在 BIOS/Windows 侧确认内存无 ECC 报错；
+   若继续不稳定，把 host-leg 实验挪到一台干净的专用机。
+
+### 134.4 代码与门禁状态（不受事故影响）
+
+- `2691c6efa` 已提交用户决定：host-leg 配置下默认 `NINFER_GGML_GROUPED=1` +
+  `NINFER_GGML_GROUPED_MMA16=1`（f16 数值口径，PPL 14.093349），decode 逐位门禁解除；
+- `NINFER_QSA_DECODE_SPLITS` 并行实验臂已在（opt-in，未完成扫描）；
+- 硬门禁/ff32 回退路径不变；
+- 工作树干净，台账 166 items 校验通过。
+
+### 134.5 下一步（待机器稳定）
+
+1. 用安全足迹配置（§134.3）复测：预期 4K prefill ≈2.5–3.5k、decode ≈100+；
+2. 恢复 decode split 扫描（`NINFER_QSA_DECODE_SPLITS` 8/16/32/64）并落一个并行默认；
+3. 继续 §128.4 的内核路线；每一步都先量一次"空闲物理内存 / pin 是否被拒"再跑。
