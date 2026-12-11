@@ -3495,3 +3495,46 @@ host 往返 ≈ 1.7 s）。这正是 §101/§92 记录过的 route 段与 v13 �
 2. QSA dense 路径还能再快：101.2 ms/10 launches（10.1 ms/层）仍远高于 ctx2048 时量到的 3.8 ms/层，
    差在 KV 页/上下文容量带来的访存 gap，值得单独立项；
 3. grouped MoE（2.66+0.52 ms/层）已不是主项。
+
+## 111. 收口：grouped prefill 稳态 **2.42k tok/s**，门禁不变（2026-12-11 round 97）
+
+### 111.1 最终验证矩阵（空载机器，连续 3 轮 interleaved + 两个 gate）
+
+| 配置 | prefill | decode | 24-id | PPL |
+|---|---|---|---|---|
+| grouped，no-graph | **2.42k tok/s** | 84.2 | **match** | **14.465805** |
+| grouped，默认 CUDA Graph | **2.41k tok/s** | 92.4 | **match** | 14.465805 |
+| 常驻 non-grouped（对照） | 770.6 / 771.7 / 771.9 | — | match | 14.478481 |
+| grouped 三轮 repeat | 2.43k / 2.41k / 2.43k | — | — | — |
+
+⇒ grouped 常驻预填现在约为常驻 token 路径的 **3.15×**、split 路径（735）的 **3.3×**；
+prompt 2576 tokens 的 prefill 墙 = **1.1 s**。
+
+### 111.2 重要更正：早前的 1.0–1.5k 读数不是 binary 的性质
+
+同一天早些时候的 gate 读数 1.36–1.53k、甚至 1.01k，与现在同一 binary 的 2.4k 差 1.6–2.4×。
+空载重复（3 轮 × 3 次）稳定在 2.41–2.43k；慢读数出现在并行跑 nsys/ncu/构建或有其它后台负载时。
+⇒ **本机的 wall 结论必须在空载、连续、多轮下取**；此前若干 wall A/B 的"桶噪声"就是这一条，
+nsys 逐核时间不受影响（仍以 nsys 为 A/B 依据）。
+
+### 111.3 仍存在的 GPU 侧尾巴（供后续独立立项，不影响本次收口）
+
+- 长 prompt（3 chunks）的 nsys：**尾 chunk 的稀疏 QSA Mma 路径 = 1.92 s / 10 launches（192 ms/层）、
+  占整条 trace 的 56–58%**，而 dense 两 chunk 是 20.4 ms/层（同 trace 384 ms）；
+- 试过给该分支加 key-splits（plan+pricer，partial + merge）：Mma 192→197 ms，**无收益**，已回退；
+  该 kernel 的瓶颈不在链长（更像 KV gather 的访存/占用），需要 ncu 级剖析，属下一战役；
+- chunk 尺寸扫描（空载首轮）：1024 → 2.36k、2048 → 1.92k、3072 → 0.48k
+  （大 chunk 把更多 token 推进稀疏分支）⇒ **默认 1024 正确**；
+- host 侧 `[ffn]` 稳态 7.4–9.8 ms/层（route 5.5–8.1 | ensure 1.3–2.8 | mask 0.1），
+  是 wall 里 MoE 之后最大的一块。
+
+### 111.4 战役汇总（b6bd091b7 起）
+
+302.4 → **2420 tok/s**（8.0×），四个提交：
+`b6bd091b7` bank 冲突 302→743、`6440c061c` 四线程 span 解码 743→1010、
+`97d298675` 两 chunk 寄存器块 1010→1170、`e7c39dba2` down 寄存器块 1170→1200、
+`c7a49a345` staging 向量化 1200→1470、`8210a895a` token id 提升 1470→~1.1k?（见 §105 注）、
+`2bd12954e` QSA 按 pass 前缀选 kernel（attention GPU 2.4×，为 2.4k 的必要条件）。
+注：`8210a895a`/`2bd12954e` 的 wall 收益被 host 顿挫掩盖，实为 GPU 侧收益。
+
+门禁始终未退：24-id 逐位、grouped PPL 14.465805（§102 已记录它与 14.478481 的关系，口径待用户确认）。

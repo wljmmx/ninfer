@@ -1595,6 +1595,22 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.94" checked>
+  <div class="body"><div class="t"><span class="id">S1.94</span><b>收口：grouped prefill 稳态 2.42k tok/s，24-id 逐位 + PPL 14.465805 不变</b></div>
+  <div class="d">空载连续验证：grouped no-graph <b>2.42k</b>、默认 CUDA Graph <b>2.41k</b>
+  （decode 84/92），三轮 repeat 2.41–2.43k 稳定；对照常驻 non-grouped 770.6–771.9 tok/s
+  ⇒ grouped 约 token 路径 3.15×、split(735) 的 3.3×。24-id match、PPL 14.465805 不变。
+  <b>口径更正</b>：早前 1.0–1.5k 读数是并行跑 nsys/ncu/构建时的后台负载假象，同一 binary 空载即 2.4k；
+  wall 结论必须空载多轮取，A/B 仍以 nsys 逐核为准。</div>
+  <div class="ev">战役汇总（起点 302.4）：bank 冲突 302→743、span 解码 743→1010、
+  两 chunk 寄存器块 1010→1170、down 寄存器块 1170→1200、staging 向量化 1200→1470、
+  QSA 按 pass 前缀选 kernel（attention GPU 2.4×）→ 空载 2.42k。门禁全程未退。
+  <b>遗留</b>：长 prompt 尾 chunk 的稀疏 QSA Mma = 192 ms/层（占长 prompt GPU 56–58%，
+  key-splits 已试无效）；host `[ffn]` 7.4–9.8 ms/层；chunk 1024 为最优（2048→1.92k、3072→0.48k）。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.92" checked>
   <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>
   <div class="d">为省 x staging 的跨 n-tile 重复，把 CTA 的 n 覆盖 32→64（两个权重相位共享 staged x）。
