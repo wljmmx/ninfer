@@ -1535,6 +1535,21 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.89" checked>
+  <div class="body"><div class="t"><span class="id">S1.89</span><b>两个 route-chunk / 八个输出的寄存器块：gate/up 4.73 → 3.47 ms，prefill 1.17k</b></div>
+  <div class="d">点积段 50%+ 是 smem 带宽账（旧映射 4 B/FMA）。两个 route-chunk 合成一次 pass：每线程
+  持 8 个累加器（2 chunk × 2 m × gate/up），共享同一对 n 的权重行 ⇒ 3 B/FMA；权重每 kt 只解码一次
+  （解码冗余减半）；smem 99,968 B（权重 66.6 + 双 x tile 33.3 + token id），ptxas 66/119 regs、0 spill。
+  <b>数值关键</b>：第一版把 8 个 kt 折成一条连续 fmaf 链，24-id 在 token 10 分叉；恢复"每 kt 一个
+  256 值 dot 链 + kt 末 acc += dot"（每 kt 一次舍入）后 match。这条约束已写进审计 §106。</div>
+  <div class="ev"><b>实测</b>（同状态 nsys）：gate_up 4.73→<b>3.47 ms</b>（×1.36）、5.03→<b>3.93 ms</b>；
+  prefill 1070→<b>1100–1170 tok/s</b>（no-graph）、graph 模式 <b>1130</b>；24-id match、PPL 14.465805 不变。
+  <b>构成</b>：attention 742 ms（52%）&gt; gate/up 292 ms（20%）&gt; down 270 ms（19%）。
+  下一步：down 套同一套寄存器块（预估 10–20%）、x staging 跨 n-tile 去重、QSA attention。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
   <div class="d">同一 binary 跑仓库既有 qwen4exp 系参考 artifact

@@ -3285,3 +3285,49 @@ x staging 逐元素循环改为「按 m 一次取行首，再按 kk 合并读」
 - down（每 layer-chunk 4 个 slice ≈ 3.4 ms）与 gate/up 同型，同样受 smem 带宽约束；
 - 本轮之后 MoE 约占 GPU 的 44%，attention（QSA）已是 49% —— grouped 内核内的剩余杠杆都在
   ±10–15% 量级，2k+ 必须动 attention 与 host 侧。
+
+## 106. 两个 route-chunk / 八个输出的寄存器块：gate/up 3.47 ms，prefill 1.17k（2026-12-11 round 91）
+
+### 106.1 动机（§105 的账）
+
+点积段占 gate/up CTA cycle 的 50%+，而且是 smem 带宽账：旧映射下一个线程的 4 个输出只共享
+2 行 x + 2 行 w ⇒ **4 B/FMA**。把 **两个 route-chunk 合成一次 pass** 后，每个线程可以持有 8 个
+累加器（2 chunk × 2 m × gate/up），它们共享同一对 n 的 gate/up 权重行 ⇒ 每 float4 步 6 次 load
+服务 32 次 FMA = **3 B/FMA**；同时权重每个 kt 只解码一次（不再每 chunk 解一遍），解码冗余减半。
+
+### 106.2 数值约束（踩过的坑）
+
+第一版把 8 个 kt block 折成一条连续 fmaf 链，24-id 在第 10 个 token 分叉（`…18 1 2243` vs
+`…13 22 13 17 1 2243`）——旧内核是**每个 kt 先算 256 值 dot、再 `acc += dot`**（每 kt 一次
+舍入）。改成 `d0..d7` 逐 kt 归零的 dot 链、kt 末 `a += d` 后，24-id **match=True**。
+⇒ "每 kt 一次舍入" 是 grouped 路径 24-id 契约的一部分，写进这里防止再被"优化"掉。
+
+### 106.3 实现
+
+- 外层 `m0 += 2*kMchunk`；`xs0`/`xs1` 两块 x tile 同一次 staging 进 smem，一个 `__syncthreads`
+  后两块都能算；
+- 线程映射固定为 `lane_n = tid & 31`、`m_lo = tid >> 5`：一个线程负责 n 与 m_lo、m_lo+8 的
+  gate/up，两个 chunk 共 8 个输出；
+- 常见情形（mc0 == mc1 == kMchunk）走**无分支快路径**，尾块走带 guard 的慢路径；
+- smem：权重 66.6 KB + 两块 x tile 33.3 KB + token id 128 B = **99,968 B**，attribute 提到 sm_89
+  上限 101,376；ptxas：gate<0> 66 regs、gate<1> 119 regs，**0 spill**。
+
+### 106.4 实测（同状态 nsys）
+
+| 项 | round 90 | round 91 |
+|---|---|---|
+| gate_up_grouped<0> 均值 | 4.73 ms | **3.47 ms**（×1.36） |
+| gate_up_grouped<1> 均值 | 5.03 ms | **3.93 ms**（×1.28） |
+| down_grouped<2> / <1> | 0.87 / 0.83 ms | 0.90 / 0.77 ms（未动） |
+| QSA（两个变体） | 53.4 / 22.7 ms | 51.3 / 22.9 ms（未动） |
+| prefill（2576-token 门禁，no-graph） | 1070 tok/s | **1100–1170 tok/s** |
+| prefill（默认 CUDA Graph） | — | **1130 tok/s** |
+| 24-id / PPL | match / 14.465805 | **match / 14.465805** |
+
+### 106.5 剩余构成与下一步
+
+attention 742 ms（52%）> gate/up 292 ms（20%）> down 270 ms（19%）。gate/up 这刀后：
+- **down 用同一套"两 chunk / 8 输出（这里 4 输出）/ 共享 w 行 / 每 kt 一次舍入"** 预估再拿
+  10–20%（down 每 kt 只有 1 行 w，比率 6 B/FMA → 5 B/FMA）；
+- x staging 的去重（同一 token 的 x 行被 16 个 n-tile 重复 staging）与 host 侧仍是另外两项；
+- 2k+ 仍必须动 QSA attention。

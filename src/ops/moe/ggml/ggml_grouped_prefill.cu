@@ -172,7 +172,18 @@ __global__ void group_routes_kernel(const std::int32_t* ids, int assignments, in
 
 // ------------------------------------------------------------------------------------------------
 // gate/up grouped: CTA = (expert, intermediate row tile). The tile's gate and up rows are decoded
-// once per K block and reused across kMchunk routes; the SiLU product is written to `gated`.
+// once per K block and reused across two route chunks at a time; the SiLU product is written to
+// `gated`. A thread owns one n (its lane) and two m (its warp value and that +8) per chunk, so its
+// eight outputs share the two weight rows of the current kt and cost 3 B/FMA of shared-memory
+// traffic instead of 4 (probe round 90: staging 26% / decode 20% / dot 50%).
+__device__ __forceinline__ float fma4(float4 a, float4 b, float acc) noexcept {
+    acc = fmaf(a.x, b.x, acc);
+    acc = fmaf(a.y, b.y, acc);
+    acc = fmaf(a.z, b.z, acc);
+    acc = fmaf(a.w, b.w, acc);
+    return acc;
+}
+
 template <int GT>
 __global__ void gate_up_grouped_kernel(const bf16* x, std::size_t x_col_elems, ExpertBank bank_g,
                                        ExpertBank bank_u, const std::int32_t* order,
@@ -181,24 +192,59 @@ __global__ void gate_up_grouped_kernel(const bf16* x, std::size_t x_col_elems, E
     extern __shared__ unsigned char smem[];
     float* wg = reinterpret_cast<float*>(smem);
     float* wu = wg + kNtile * kTileStride;
-    float* xs = wu + kNtile * kTileStride;
-    float* acc = xs + kMchunk * kTileStride;
-    int* tok_sm = reinterpret_cast<int*>(acc + 2 * kMchunk * kNtile);
+    float* xs0 = wu + kNtile * kTileStride;
+    float* xs1 = xs0 + kMchunk * kTileStride;
+    int* tok_sm = reinterpret_cast<int*>(xs1 + kMchunk * kTileStride);
+    int* tok0 = tok_sm;
+    int* tok1 = tok_sm + kMchunk;
+
     const int expert = blockIdx.x;
     const int n0     = blockIdx.y * kNtile;
     const int begin  = offsets[expert];
     const int end    = offsets[expert + 1];
-    for (int m0 = begin; m0 < end; m0 += kMchunk) {
-        const int mc = min(kMchunk, end - m0);
-        for (int i = threadIdx.x; i < 2 * kMchunk * kNtile; i += blockDim.x) { acc[i] = 0.0f; }
-        for (int i = threadIdx.x; i < mc; i += blockDim.x) { tok_sm[i] = order[m0 + i] / top_k; }
+
+    // thread -> (n, m, m+8); every kt the thread keeps eight accumulators: two route chunks x
+    // (two m) x (gate, up) at one n, so the two decoded weight rows serve all eight dots.
+    const int lane_n   = threadIdx.x & (kNtile - 1);
+    const int m_lo     = threadIdx.x >> 5;
+    const int gt_bytes = bank_g.type_bytes;
+    const int ut_bytes = bank_u.type_bytes;
+    const float4* wgp  = reinterpret_cast<const float4*>(wg + lane_n * kTileStride);
+    const float4* wup  = reinterpret_cast<const float4*>(wu + lane_n * kTileStride);
+    const float4* x0a  = reinterpret_cast<const float4*>(xs0 + m_lo * kTileStride);
+    const float4* x0b  = reinterpret_cast<const float4*>(xs0 + (m_lo + 8) * kTileStride);
+    const float4* x1a  = reinterpret_cast<const float4*>(xs1 + m_lo * kTileStride);
+    const float4* x1b  = reinterpret_cast<const float4*>(xs1 + (m_lo + 8) * kTileStride);
+
+    for (int m0 = begin; m0 < end; m0 += 2 * kMchunk) {
+        const int mc0   = min(kMchunk, end - m0);
+        const int mc1   = min(kMchunk, max(0, end - m0 - kMchunk));
+        const bool has1 = mc1 > 0;
+        for (int i = threadIdx.x; i < mc0; i += blockDim.x) { tok0[i] = order[m0 + i] / top_k; }
+        if (has1) {
+            for (int i = threadIdx.x; i < mc1; i += blockDim.x) {
+                tok1[i] = order[m0 + kMchunk + i] / top_k;
+            }
+        }
         __syncthreads();
+
+        float a0g0 = 0.0f, a0g1 = 0.0f, a0u0 = 0.0f, a0u1 = 0.0f;
+        float a1g0 = 0.0f, a1g1 = 0.0f, a1u0 = 0.0f, a1u1 = 0.0f;
         for (int kt = 0; kt < hidden / kBlock; ++kt) {
-            for (int m = 0; m < mc; ++m) {
-                const std::size_t row = std::size_t(tok_sm[m]) * x_col_elems +
+            for (int m = 0; m < mc0; ++m) {
+                const std::size_t row = std::size_t(tok0[m]) * x_col_elems +
                                         std::size_t(kt) * kBlock;
                 for (int kk = threadIdx.x; kk < kBlock; kk += blockDim.x) {
-                    xs[m * kTileStride + kk] = __bfloat162float(x[row + kk]);
+                    xs0[m * kTileStride + kk] = __bfloat162float(x[row + kk]);
+                }
+            }
+            if (has1) {
+                for (int m = 0; m < mc1; ++m) {
+                    const std::size_t row = std::size_t(tok1[m]) * x_col_elems +
+                                            std::size_t(kt) * kBlock;
+                    for (int kk = threadIdx.x; kk < kBlock; kk += blockDim.x) {
+                        xs1[m * kTileStride + kk] = __bfloat162float(x[row + kk]);
+                    }
                 }
             }
             for (int idx = threadIdx.x; idx < 2 * kNtile * 4; idx += blockDim.x) {
@@ -208,73 +254,101 @@ __global__ void gate_up_grouped_kernel(const bf16* x, std::size_t x_col_elems, E
                 const int span = rem - r * 4;
                 const auto* src = part == 0
                                       ? expert_row(bank_g, expert, n0 + r) +
-                                            std::size_t(kt) * bank_g.type_bytes
+                                            std::size_t(kt) * gt_bytes
                                       : expert_row(bank_u, expert, n0 + r) +
-                                            std::size_t(kt) * bank_u.type_bytes;
+                                            std::size_t(kt) * ut_bytes;
                 decode_block_span<GT>(
                     src, span,
                     (part == 0 ? wg : wu) + std::size_t(r) * kTileStride + span * 64);
             }
             __syncthreads();
-            if (debug != 0 && kt == 0 && threadIdx.x == 0) {
-                for (int mm = 0; mm < mc; ++mm) {
-                    if (order[m0 + mm] != 0) { continue; }
-                    printf("[grp-k0i] call=%d e=%d n0=%d m=%d xs=%.6g,%.6g wg=%.6g,%.6g wu=%.6g,%.6g\n",
-                           call_id, expert, n0, mm, double(xs[mm * kTileStride + 0]),
-                           double(xs[mm * kTileStride + 1]),
-                           double(wg[0]), double(wg[1]),
-                           double(wu[0]), double(wu[1]));
-                }
-            }
-#pragma unroll 4
-            for (int t = threadIdx.x; t < 2 * kMchunk * kNtile; t += blockDim.x) {
-                const int part = t / (kMchunk * kNtile);
-                const int rem  = t % (kMchunk * kNtile);
-                const int m    = rem / kNtile;
-                const int n    = rem % kNtile;
-                if (m >= mc) { continue; }
-                const float* w = part == 0 ? wg : wu;
-                const float4* wp = reinterpret_cast<const float4*>(w + n * kTileStride);
-                const float4* xp = reinterpret_cast<const float4*>(xs + m * kTileStride);
-                float dot = 0.0f;
+
+            const bool m0a_ok = m_lo < mc0;
+            const bool m0b_ok = m_lo + 8 < mc0;
+            const bool m1a_ok = has1 && m_lo < mc1;
+            const bool m1b_ok = has1 && m_lo + 8 < mc1;
+            if (mc0 == kMchunk && mc1 == kMchunk) {
+                float d0g0 = 0.0f, d0g1 = 0.0f, d0u0 = 0.0f, d0u1 = 0.0f;
+                float d1g0 = 0.0f, d1g1 = 0.0f, d1u0 = 0.0f, d1u1 = 0.0f;
 #pragma unroll
                 for (int kk = 0; kk < kBlock / 4; ++kk) {
-                    const float4 a = xp[kk];
-                    const float4 b = wp[kk];
-                    dot = fmaf(a.x, b.x, dot);
-                    dot = fmaf(a.y, b.y, dot);
-                    dot = fmaf(a.z, b.z, dot);
-                    dot = fmaf(a.w, b.w, dot);
+                    const float4 gv = wgp[kk];
+                    const float4 uv = wup[kk];
+                    d0g0 = fma4(x0a[kk], gv, d0g0);
+                    d0u0 = fma4(x0a[kk], uv, d0u0);
+                    d0g1 = fma4(x0b[kk], gv, d0g1);
+                    d0u1 = fma4(x0b[kk], uv, d0u1);
+                    d1g0 = fma4(x1a[kk], gv, d1g0);
+                    d1u0 = fma4(x1a[kk], uv, d1u0);
+                    d1g1 = fma4(x1b[kk], gv, d1g1);
+                    d1u1 = fma4(x1b[kk], uv, d1u1);
                 }
-                acc[t] += dot;
-                if (debug != 0 && blockIdx.x == debug_expert && blockIdx.y == 0 && part == 0 &&
-                    m == 2 && n == 0 && (kt == 0 || kt == 7) && threadIdx.x == t) {
-                    printf("[grp-part] call=%d kt=%d partial=%.6g (acc=%.6g)\n", call_id, kt,
-                           double(dot), double(acc[t]));
+                // one rounding per kt, exactly what the per-chunk accumulator did before
+                a0g0 += d0g0; a0g1 += d0g1; a0u0 += d0u0; a0u1 += d0u1;
+                a1g0 += d1g0; a1g1 += d1g1; a1u0 += d1u0; a1u1 += d1u1;
+            } else if (m0a_ok || m0b_ok || m1a_ok || m1b_ok) {
+                float d0g0 = 0.0f, d0g1 = 0.0f, d0u0 = 0.0f, d0u1 = 0.0f;
+                float d1g0 = 0.0f, d1g1 = 0.0f, d1u0 = 0.0f, d1u1 = 0.0f;
+#pragma unroll
+                for (int kk = 0; kk < kBlock / 4; ++kk) {
+                    const float4 gv = wgp[kk];
+                    const float4 uv = wup[kk];
+                    if (m0a_ok) {
+                        const float4 xv = x0a[kk];
+                        d0g0 = fma4(xv, gv, d0g0);
+                        d0u0 = fma4(xv, uv, d0u0);
+                    }
+                    if (m0b_ok) {
+                        const float4 xv = x0b[kk];
+                        d0g1 = fma4(xv, gv, d0g1);
+                        d0u1 = fma4(xv, uv, d0u1);
+                    }
+                    if (m1a_ok) {
+                        const float4 xv = x1a[kk];
+                        d1g0 = fma4(xv, gv, d1g0);
+                        d1u0 = fma4(xv, uv, d1u0);
+                    }
+                    if (m1b_ok) {
+                        const float4 xv = x1b[kk];
+                        d1g1 = fma4(xv, gv, d1g1);
+                        d1u1 = fma4(xv, uv, d1u1);
+                    }
                 }
+                a0g0 += d0g0; a0g1 += d0g1; a0u0 += d0u0; a0u1 += d0u1;
+                a1g0 += d1g0; a1g1 += d1g1; a1u0 += d1u0; a1u1 += d1u1;
             }
             __syncthreads();
         }
-        for (int idx = threadIdx.x; idx < mc * kNtile; idx += blockDim.x) {
-            const int m = idx / kNtile;
-            const int n = idx % kNtile;
-            const int route = order[m0 + m];
-            const float g = acc[m * kNtile + n];
-            const float u = acc[kMchunk * kNtile + m * kNtile + n];
-            const float silu = g / (1.0f + __expf(-g));
-            if (debug != 0 && route == 0 && n == 0) {
-                printf("[grp-k0] call=%d e=%d tok=%d n0=%d m=%d xs=%.6g,%.6g,%.6g,%.6g wg=%.6g,%.6g,%.6g,%.6g "
-                       "g=%.6g u=%.6g out=%.6g\n",
-                       call_id, expert, order[m0 + m] / top_k, n0, m,
-                       double(xs[m * kTileStride + 0]), double(xs[m * kTileStride + 1]),
-                       double(xs[m * kTileStride + 2]), double(xs[m * kTileStride + 3]),
-                       double(wg[n * kTileStride + 0]),
-                       double(wg[n * kTileStride + 1]),
-                       double(wg[n * kTileStride + 2]),
-                       double(wg[n * kTileStride + 3]), double(g), double(u),
-                       double(silu * u));
+
+        const int out_n = n0 + lane_n;
+        const int steps = 1 + int(has1);
+        for (int c = 0; c < steps; ++c) {
+            const int base  = m0 + c * kMchunk;
+            const int mc    = c == 0 ? mc0 : mc1;
+            const float g_a = c == 0 ? a0g0 : a1g0;
+            const float u_a = c == 0 ? a0u0 : a1u0;
+            const float g_b = c == 0 ? a0g1 : a1g1;
+            const float u_b = c == 0 ? a0u1 : a1u1;
+            if (m_lo < mc) {
+                const int route = order[base + m_lo];
+                const float silu = g_a / (1.0f + __expf(-g_a));
+                gated[std::size_t(route) * intermediate + out_n] = __float2bfloat16(silu * u_a);
+                if (debug != 0 && route == 0 && lane_n == 0) {
+                    printf("[grp-k0] call=%d e=%d tok=%d n0=%d g=%.6g u=%.6g out=%.6g\n", call_id,
+                           expert, order[base + m_lo] / top_k, n0, double(g_a), double(u_a),
+                           double(silu * u_a));
+                }
             }
-            gated[std::size_t(route) * intermediate + n0 + n] = __float2bfloat16(silu * u);
+            if (m_lo + 8 < mc) {
+                const int route = order[base + m_lo + 8];
+                const float silu = g_b / (1.0f + __expf(-g_b));
+                gated[std::size_t(route) * intermediate + out_n] = __float2bfloat16(silu * u_b);
+                if (debug != 0 && route == 0 && lane_n == 0) {
+                    printf("[grp-k0] call=%d e=%d tok=%d n0=%d g=%.6g u=%.6g out=%.6g\n", call_id,
+                           expert, order[base + m_lo + 8] / top_k, n0, double(g_b), double(u_b),
+                           double(silu * u_b));
+                }
+            }
         }
         __syncthreads();
     }
@@ -401,8 +475,10 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
 
     const auto* xb = static_cast<const bf16*>(x.data);
     const std::size_t x_col_elems = x.nb[1] / sizeof(bf16);
-    const int gate_smem = (2 * kNtile * kTileStride + kMchunk * kTileStride) * int(sizeof(float)) +
-                          2 * kMchunk * kNtile * int(sizeof(float)) + kMchunk * int(sizeof(int));
+    const int gate_smem = (2 * kNtile * kTileStride + 2 * kMchunk * kTileStride) *
+                              int(sizeof(float)) +
+                          2 * kMchunk * int(sizeof(int));
+    const int gate_optin = 101376;  // sm_89 maximum dynamic shared memory per block
     if (intermediate % kNtile == 0 && hidden % kBlock == 0) {
         const dim3 grid(experts, intermediate / kNtile);
         const int debug_on = std::getenv("NINFER_GGML_GROUPED_VERIFY") != nullptr ? 1 : 0;
@@ -413,7 +489,7 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
         static bool gate_attr = [] {
             (void)cudaFuncSetAttribute(
                 reinterpret_cast<const void*>(&gate_up_grouped_kernel<GT>),
-                cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024);
+                cudaFuncAttributeMaxDynamicSharedMemorySize, gate_optin);
             return true;
         }();
         (void)gate_attr;
