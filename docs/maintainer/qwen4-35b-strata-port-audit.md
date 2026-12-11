@@ -3245,3 +3245,43 @@ gate/up+down 全部再快一倍，也就 +22% 墙钟。
 3. **dense 侧**：smem 流量 4 B/FMA 是点积段的硬约束，要再快必须 4×4/8×4 寄存器块 + 大 tile；
 4. **host 侧**：prefill 的逐 token host 往返仍是墙钟的一半，见 §92/§101 的 route 段；
 5. PPL 门禁：见 §102 的二选一，需要用户确认。
+
+## 105. x staging 的逐元素整数除法：gate/up 4.73 ms，prefill 1.07k（2026-12-11 round 90）
+
+### 105.1 更细的相位账
+
+把 round 89 的 dec/cmp 二段探针拆成三段（x staging / 编码行解码 / 点积），实测（1070-token，
+gate/up 每 launch 的累计 cycle）：**xs 26% / decode 20% / 点积 50%**。x staging 比解码本身还贵，
+而它的循环体只有两步：`order[m0+m] / top_k` 取 token、再读 `x` 的一行。
+
+### 105.2 根因
+
+`top_k` 是 kernel 的**运行期参数**，`order[m0 + m] / top_k` 因此是真 32 位整数除法（CUDA 上是一
+段 ~40–100 cycle 的调用），而它写在**逐元素**循环里：每线程每 kt 每 chunk 16 次。8192-route 的
+chunk 上累计是每次 launch 每 CTA 上千次除法——把一次合并的 2 字节读变成了几十倍算术。
+
+### 105.3 修法
+
+每个 route-chunk 开始时把 16 个 token id 算一次、放进 smem（`tok_sm[m] = order[m0+m] / top_k`），
+x staging 逐元素循环改为「按 m 一次取行首，再按 kk 合并读」。值与顺序完全不变（只是把除法提出
+循环）；smem 只加 64 B。
+
+### 105.4 实测
+
+| 项 | round 89b | round 90 |
+|---|---|---|
+| gate_up_grouped<0> 均值（nsys 同状态） | 5.12 ms | **4.73 ms** |
+| gate_up_grouped<1> 均值 | 5.39 ms | **5.03 ms** |
+| down_grouped<2> / <1> | 0.87 / 0.77 ms | 0.87 / 0.83 ms |
+| prefill（2576-token 门禁 prompt，no-graph） | 1010 tok/s | **1070 tok/s** |
+| 24-id / PPL | match / 14.465805 | **match / 14.465805** |
+
+### 105.5 结论与剩余空间
+
+- 单次除法一项 = gate/up 的 8%：**热循环里任何运行期除数都要在写代码时当作毒药**；
+- 剩下的 gate/up 构成里点积 ≈ 50%+，且是 smem 带宽账：每 4 个输出只共享 2 行 x + 2 行 w
+  ⇒ 4 B/FMA。要再快只能上寄存器块（8 输出 = 2 chunk 合并、x tile 存 bf16 ⇒ 2–3 B/FMA，
+  预估 gate/up 再 ×1.3–1.4），属于下一轮的结构性改动；
+- down（每 layer-chunk 4 个 slice ≈ 3.4 ms）与 gate/up 同型，同样受 smem 带宽约束；
+- 本轮之后 MoE 约占 GPU 的 44%，attention（QSA）已是 49% —— grouped 内核内的剩余杠杆都在
+  ±10–15% 量级，2k+ 必须动 attention 与 host 侧。

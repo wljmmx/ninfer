@@ -183,6 +183,7 @@ __global__ void gate_up_grouped_kernel(const bf16* x, std::size_t x_col_elems, E
     float* wu = wg + kNtile * kTileStride;
     float* xs = wu + kNtile * kTileStride;
     float* acc = xs + kMchunk * kTileStride;
+    int* tok_sm = reinterpret_cast<int*>(acc + 2 * kMchunk * kNtile);
     const int expert = blockIdx.x;
     const int n0     = blockIdx.y * kNtile;
     const int begin  = offsets[expert];
@@ -190,14 +191,15 @@ __global__ void gate_up_grouped_kernel(const bf16* x, std::size_t x_col_elems, E
     for (int m0 = begin; m0 < end; m0 += kMchunk) {
         const int mc = min(kMchunk, end - m0);
         for (int i = threadIdx.x; i < 2 * kMchunk * kNtile; i += blockDim.x) { acc[i] = 0.0f; }
+        for (int i = threadIdx.x; i < mc; i += blockDim.x) { tok_sm[i] = order[m0 + i] / top_k; }
         __syncthreads();
         for (int kt = 0; kt < hidden / kBlock; ++kt) {
-            for (int idx = threadIdx.x; idx < mc * kBlock; idx += blockDim.x) {
-                const int m  = idx / kBlock;
-                const int kk = idx % kBlock;
-                const int tok = order[m0 + m] / top_k;
-                xs[m * kTileStride + kk] =
-                    __bfloat162float(x[std::size_t(tok) * x_col_elems + kt * kBlock + kk]);
+            for (int m = 0; m < mc; ++m) {
+                const std::size_t row = std::size_t(tok_sm[m]) * x_col_elems +
+                                        std::size_t(kt) * kBlock;
+                for (int kk = threadIdx.x; kk < kBlock; kk += blockDim.x) {
+                    xs[m * kTileStride + kk] = __bfloat162float(x[row + kk]);
+                }
             }
             for (int idx = threadIdx.x; idx < 2 * kNtile * 4; idx += blockDim.x) {
                 const int part = idx / (kNtile * 4);
@@ -400,7 +402,7 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
     const auto* xb = static_cast<const bf16*>(x.data);
     const std::size_t x_col_elems = x.nb[1] / sizeof(bf16);
     const int gate_smem = (2 * kNtile * kTileStride + kMchunk * kTileStride) * int(sizeof(float)) +
-                          2 * kMchunk * kNtile * int(sizeof(float));
+                          2 * kMchunk * kNtile * int(sizeof(float)) + kMchunk * int(sizeof(int));
     if (intermediate % kNtile == 0 && hidden % kBlock == 0) {
         const dim3 grid(experts, intermediate / kNtile);
         const int debug_on = std::getenv("NINFER_GGML_GROUPED_VERIFY") != nullptr ? 1 : 0;
