@@ -3820,3 +3820,59 @@ prefill 仍是 GPU/串行 paced，而不是 host 计算 paced。
 2. 权重解码的延迟问题：编码块 **cp.async 批量 staging 到 smem 再解码**（需要小 smem 方案），
    或寄存器 prefetch 流水线——这是 mma16 下一档（64% 相位）的唯一大杠杆；
 3. decode 180 线仍未动，下一阶段单独立项。
+
+## 118. 预取的第三种做法（中性）+ 干净的 decode 窗口与 host 账（round 106）
+
+### 118.1 否证三：整个 pass 的编码行 L2 预热
+
+既然 64% 的 gate/up 时间在权重解码、且只预取下一个 K block 距离太短，就试了"pass 开始时把
+本 pass 会解码的全部编码行（64+64 行 × 8 个 K block ≈ 147 KB/CTA，约 1150 条 128B 线，
+256 线程每线程 ~5 条）一次性 `prefetch.global.L2`":
+
+| 指标 | 基线（无预取） | pass 级 L2 预热 |
+|---|---|---|
+| 探针 `wdec` | 255–265 M cycles | **209–223 M（−16…−20%）** |
+| 4K 墙（mma16） | 3.76–3.81k | **3.74 / 3.80k（持平）** |
+
+⇒ 解码周期确实降了，但墙不动：**gate/up 内核不再是 4K prefill 的限速项**。已回退（第三种
+解码延迟优化尝试，均对墙无效）。这反过来说明 4K prefill 的墙里，MoE 实际只占 ~1.7 ms/visit，
+其余 ~4.9 ms/visit 在 attention/linear/HC/GDN 与"层间空隙"。
+
+### 118.2 干净的 decode 窗口（nsys `--delay=6 --duration=2`，1271-token prompt，max-new 400）
+
+| 项 | 值 |
+|---|---|
+| 窗口内 GPU kernel 总和 | **1089.8 ms / 2000 ms**（未计 nsys 膨胀，即 GPU 最多 54% 忙） |
+| 每 token kernel 总和（窗口内约 192 token） | **5.7 ms** |
+| 每 token 墙 | 9.6–10.4 ms |
+| CUDA Graph 开/关（max-new 300） | **103.6 / 104.6 与 104.4 / 104.2 tok/s（无差）** |
+
+⇒ 每 token 有 **~4–5 ms 的空闲**，而且 Graph 不改变它 ⇒ 解码是 **host 侧 paced**（每层提交
+与准备），不是 GPU 忙不过来。
+
+### 118.3 解码的 host 账（`NINFER_SPLIT_TIMING` 的 `[split]` 稳态行）
+
+| 项 | 每层 |
+|---|---|
+| gate/up/down layout | **0.110 ms**（含 publish 0.043） |
+| upload：prepare + wait | 0.002 + **0.058 ms** |
+| 合计（仅这两类） | **~0.17 ms/层 ≈ 6.8 ms/token** |
+
+这与 §118.2 的 4–5 ms/token 空闲同量级（还有 routing/ensure/gather 等未计），指向解码的主要
+空间在 **per-layer 的 host 提交/布局/上传环路**，而不是 GPU 内核。下一步优先做解码 host 侧：
+把"全部路由都已 addressable"的层从 layout/fill/publish/upload 环里摘出来，并给 host 各相位
+加逐层计数。
+
+### 118.4 长上下文 prefill 的旁证（6K prompt）
+
+6022-token prompt：prefill 2.46–2.74k（比 4K 的 3.8k 低，因为 chunk 3 起进入稀疏 attention 尾）。
+nvidia-smi 采样（50 ms）显示：前两个 dense chunk 期间 GPU 利用率 40–60%，后四个稀疏 chunk
+93–96%。⇒ ①长上下文的墙回到 GPU（稀疏 attention 尾）；②4K 的早期 dense chunk 有可见空隙，
+与"MoE 不再是限速项"一致。
+
+### 118.5 下一轮
+
+1. **解码 host 侧**（目标 180 的第一刀）：`[split]` 环路的 layout/fill/publish/upload 在
+   addressable=100% 的层上短路；逐层 host 相位计数，确认 6.8 ms/token 的构成；
+2. 4K prefill 的非 MoE：按 nsys 排位处理 hc mix / q8_a16_mma / q5 rowsplit / bf16 mma 组；
+3. 稀疏 attention 尾（长上下文主项）保持观察。

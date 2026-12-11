@@ -1698,6 +1698,21 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="T1.6" checked>
+  <div class="body"><div class="t"><span class="id">T1.6</span><b>pass 级 L2 预热中性；干净的 decode 窗口显示解码是 host-paced</b></div>
+  <div class="d">①第三种解码延迟优化：pass 开始时一次性预热本 pass 全部编码行（147KB/CTA）——
+  探针 wdec 降 16–20%，但 4K 墙持平（3.74/3.80k），回退；说明 <b>gate/up 内核已不是 4K 的限速项</b>。
+  ②nsys `--delay=6 --duration=2` 干净窗口（1271-token prompt）：GPU kernel 总和 <b>1089.8ms/2000ms</b>
+  （≤54% 忙），每 token kernel 5.7ms vs 墙 9.6–10.4ms；CUDA Graph 开/关无差 ⇒ <b>解码 host-paced</b>。
+  ③`[split]` 稳态 host 账：layout 0.110ms/层 + upload 0.058ms/层 ≈ 6.8ms/token，与空闲同量级。</div>
+  <div class="ev">④6K prompt：prefill 2.46–2.74k；GPU 利用率前两 dense chunk 40–60%、后四稀疏 chunk
+  93–96% ⇒ 长上下文回到 GPU 稀疏 attention 支配，4K 的早期 chunk 才有空隙。
+  <b>下一步</b>：解码 host 侧短路 addressable=100% 层的 layout/fill/publish/upload 环路（180 目标第一刀）；
+  4K prefill 的非 MoE 组（hc mix / q8 / q5 / bf16 / attention）；稀疏 attention 尾保持观察。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.92" checked>
   <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>
   <div class="d">为省 x staging 的跨 n-tile 重复，把 CTA 的 n 覆盖 32→64（两个权重相位共享 staged x）。
