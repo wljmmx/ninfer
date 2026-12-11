@@ -1474,6 +1474,23 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.85" checked>
+  <div class="body"><div class="t"><span class="id">S1.85</span><b>grouped 预填定位 32 路 bank 冲突：302 → 743 tok/s（24-id 仍逐位）</b></div>
+  <div class="d">nsys 显示 <code>gate_up_grouped_kernel</code> 21.9 ms/launch，是 FMA 账的 40×。根因是
+  权重 tile 的行距 256 floats：bank 索引与 n 无关，compute 循环里每个 <code>LDS.128</code> 的 32 个
+  lane 落在同一 bank 组（32 路冲突）。修法：行距 260 floats（65 × float4，8-lane phase 恰好覆盖
+  32 bank）+ gate/up 两 bank 的行解码改 64 线程并行。<b>纯布局改动</b>，点积仍是同序 float4 单链。</div>
+  <div class="ev"><b>实测</b>（cache 20000 + HOST_LEG_PREFILL=1 + GROUPED=1，2576-token，no-graph）：
+  prefill <b>302.4 → 743.2 tok/s</b>；nsys 均值 gate_up 21.9→<b>11.2 ms</b>、down 2.92→<b>1.27 ms</b>；
+  24-id <b>match=True</b>；PPL 14.465805 逐位不变。<b>同时更正门禁</b>：grouped 路径的 PPL 本来就是
+  14.465805（token 内核用 warp 树归约，grouped 是有序单链），14.478481 属于常驻 non-grouped 路径；
+  §97 的旧值来自未重链的 <code>infer-perplexity.exe</code>。验收改为 24-id + PPL 14.465805 不漂移，
+  是否改回 14.478481（即复刻 token 内核的 warp 树）待用户确认。下一步：路由块拆分治负载偏斜、
+  解码再并行。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
   <div class="d">同一 binary 跑仓库既有 qwen4exp 系参考 artifact

@@ -3074,3 +3074,68 @@ split 把一半路由交给 CPU half 的不同舍入（§90/§91），全 GPU �
 后续 grouped 性能优化（解码/载入流水线、down+reduce 合并、跨输出并行、warp-K 归约）必须同时满足：
 24-id 逐位 match + PPL 14.478481。
 
+## 101. grouped prefill 的 32 路共享内存 bank 冲突（2026-12-11 round 88）
+
+### 101.1 根因
+
+nsys 对 grouped 实测（cuda_gpu_kern_sum）：`gate_up_grouped_kernel` **21.9 ms/launch**（48+32 次），
+而它的 FMA 账只有 ~0.5 ms ⇒ 40× 差距。查布局：权重 tile 的行距是 `n * kBlock` floats = n×1024 B。
+共享内存 bank = (word 地址 mod 32)，`n*256 + kk*4` 的 bank 索引对**任何 n 都相同**（256 mod 32 = 0）⇒
+compute 循环里每个 `LDS.128` 的 32 个 lane 全部落在同一 bank 组，**32 路冲突**。down 的 `wd`/`gs`
+tile 同样是 256 行距，冲突相同。
+
+### 101.2 修法（纯布局，不改数值）
+
+- tile 行距改为 `kTileStride = kBlock + 4 = 260` floats（65 × float4）：lane 步长 65 float4，
+  8-lane 的 LDS.128 phase 恰好覆盖 32 bank 各一次 ⇒ 无冲突；smem 84 KB → 87 KB，仍 1 CTA/SM。
+- gate/up 的 **两个 bank 的行解码改由 64 线程并行**（原来是 32 线程各解 gate+up 两行，1 个 warp 干活）；
+- 逐位性：点积仍是同序 float4 单链，24-id **match=True**，PPL 与修前逐位相同（14.465805）。
+
+### 101.3 实测（cache 20000 + HOST_LEG_PREFILL=1 + NINFER_GGML_GROUPED=1，2576-token prompt，no-graph）
+
+| 项 | 修前 | 修后 |
+|---|---|---|
+| prefill | 302.4 tok/s | **743.2 tok/s** |
+| gate_up_grouped（nsys 均值） | 21.9 ms | **11.2 ms** |
+| down_grouped<2> / <1>（nsys 均值） | 2.92 / 2.29 ms | **1.27 / 1.29 ms** |
+| 24-id | match | **match** |
+| PPL | 14.465805 | 14.465805（不变） |
+
+746 已高过 split 路径的 735（同口径 24-id 均 match），但注意 wall 测量本身有 2 桶噪声（同一
+binary/env 同一 prompt 在 266–676 tok/s 间跳动，GPU 功耗 130 W vs 330 W，属主机侧停顿 regime，
+见 §102.3）；A/B 一律按同 regime 交错、取多次最好值比较。
+
+### 101.4 下一步（按实测优先级）
+
+1. 路由块拆分（grid.z 按 kMchunk 切 route chunk，循环 `m0 += gridDim.z*kMchunk`）治专家热度不均：
+   nsys 里同一 kernel 的 min/median/max = 2.5/9.8/32.7 ms，负载偏斜仍是主项；
+2. 解码再并行（range-decode 让 256 线程各解 1/4 行）或把解码提到 m-chunk 循环外，去掉每 chunk 重复解码；
+3. 再细分 n-tile / 提高 CTA 数，测 2 CTA/SM 的 smem 预算档。
+
+## 102. grouped 路径 PPL 门禁的真实状态（重要更正，2026-12-11 round 88）
+
+**结论：grouped 路径的 PPL 是 2.671788 / 14.465805，不是 §100 写的 14.478481；后者是常驻
+non-grouped（token 内核）路径的值。**
+
+证据（同一 binary/同一 env/同一次会话，fresh 重链的 `ninfer-perplexity`）：
+
+| 配置 | prefill | PPL（mean_nll / ppl） |
+|---|---|---|
+| 常驻 non-grouped（graph on/off 均） | 304.6 / 301.7 | 2.672663 / **14.478481** |
+| grouped（graph on/off 均） | 345.3 / 302.4 | 2.671788 / **14.465805** |
+
+原因：token 参考路径（`ggml_decode_gate_up_kernel` = decode_up_v2，以及 down 的
+`warp_row_dot`）用 **warp 协作 K 归约**（lane→32-value group 映射 + `__shfl_down` 固定树），
+而 grouped 是**每线程有序 float4 单链**。两者末位舍入不同 ⇒ 24 token 的 argmax 恰好不敏感
+（24-id match=True），但 1441 token 的 PPL 能分辨出来。§97 当时"PPL 14.478481"是在
+`infer-perplexity.exe` 未重链（10:24 的旧产物）下测的，grouped 根本没进那条 exe。
+
+⇒ 两条路，二选一（需要用户确认）：
+1. **让 grouped 的 K 归约与 token 内核同序**：即原计划的第 4 步 warp 协作 K 归约，但必须复刻
+   `ggml_row_dot_v2` 的 lane→group 映射与 `__shfl_down` 树（不是任意树），gate/up 与 down 两处都要；
+2. **为 grouped 路径重设 PPL 基线 14.465805**（记 mean_nll 2.671788），今后 grouped 优化按
+   "不得漂移"判据。注意 14.478481 与 14.529463 的差异（CPU-half 舍入）与这 0.013 的差异
+   （归约顺序）是两回事。
+
+在用户确认之前，grouped 的验收口径按 **24-id 逐位 + PPL 14.465805 不漂移**执行；本轮的
+bank 冲突修复已满足（PPL 逐位不变）。
