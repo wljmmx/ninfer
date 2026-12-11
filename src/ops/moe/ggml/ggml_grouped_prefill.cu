@@ -93,7 +93,7 @@ template <int GT>
 __global__ void gate_up_grouped_kernel(const bf16* x, std::size_t x_col_elems, ExpertBank bank_g,
                                        ExpertBank bank_u, const std::int32_t* order,
                                        const std::int32_t* offsets, bf16* gated, int hidden,
-                                       int intermediate, int top_k, int debug_expert, int debug) {
+                                       int intermediate, int top_k, int debug_expert, int debug, int call_id) {
     extern __shared__ unsigned char smem[];
     bf16* wg  = reinterpret_cast<bf16*>(smem);
     bf16* wu  = wg + kNtile * kBlock;
@@ -157,7 +157,7 @@ __global__ void gate_up_grouped_kernel(const bf16* x, std::size_t x_col_elems, E
             const float u = acc[kMchunk * kNtile + m * kNtile + n];
             const float silu = g / (1.0f + __expf(-g));
             if (debug != 0 && route == 0 && n == 0) {
-                printf("[grp-k0] e=%d tok=%d n0=%d g=%.6g u=%.6g out=%.6g\n", expert,
+                printf("[grp-k0] call=%d e=%d tok=%d n0=%d g=%.6g u=%.6g out=%.6g\n", call_id, expert,
                        order[m0 + m] / top_k, n0, double(g), double(u), double(silu * u));
             }
             gated[std::size_t(route) * intermediate + n0 + n] = __float2bfloat16(silu * u);
@@ -254,6 +254,8 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
                   cudaStream_t stream) {
     const int tokens      = static_cast<int>(x.ne[1]);
     const int assignments = tokens * top_k;
+    static int grp_call_counter = 0;
+    const int this_call = grp_call_counter++;
     const std::size_t total = grouped_prefill_workspace_bytes(top_k, intermediate, hidden, experts,
                                                              tokens);
     auto span = workspace.alloc_bytes(total, 256);
@@ -284,7 +286,7 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
         }
         gate_up_grouped_kernel<GT><<<grid, 256, gate_smem, stream>>>(
             xb, x_col_elems, banks.gate, banks.up, order, offsets, gated, hidden, intermediate,
-            top_k, debug_expert, debug_on);
+            top_k, debug_expert, debug_on, this_call);
     } else {
         throw std::runtime_error("grouped prefill: unsupported hidden/intermediate width");
     }
@@ -349,10 +351,10 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
             }
             const float ref = (g / (1.0f + std::exp(-g))) * u;
             std::fprintf(stderr,
-                         "[grp-verify] n=%d ref=%.6g got=%.6g (g=%.6g u=%.6g wg0=%.6g wg1=%.6g "
+                         "[grp-verify] call=%d n=%d ref=%.6g got=%.6g (g=%.6g u=%.6g wg0=%.6g wg1=%.6g "
                          "wu0=%.6g x0=%.6g)\n",
-                         n, double(ref), double(bf(gated0[std::size_t(n)])), double(g), double(u),
-                         double(wg0), double(wg1), double(wu0), double(bf(xcol[0])));
+                         this_call, n, double(ref), double(bf(gated0[std::size_t(n)])), double(g),
+                         double(u), double(wg0), double(wg1), double(wu0), double(bf(xcol[0])));
         }
         std::fflush(stderr);
     }
