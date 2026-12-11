@@ -1804,6 +1804,22 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="T1.13" checked>
+  <div class="body"><div class="t"><span class="id">T1.13</span><b>chunk-2048 悬崖 = 稀疏 QSA 的 in-place staging：强制独立槽位 364 → 914 t/s</b></div>
+  <div class="d">安静窗口 protocol v2 重测：chunk 1024 3.79–3.86k、chunk 2048 589–600、chunk 4096 254–268。
+  nsys 同窗口：稀疏 Mma <b>126 ms/launch（1024q）vs 718 ms/launch（2048q）</b>。加数值中性的
+  `NINFER_QSA_LOAD`（只改 staging）后同窗口交错 A/B：chunk2048 auto 364 → 强制 in-place 496 →
+  <b>独立槽位 914 t/s（+2.5×）</b>；chunk1024 中性（3710/3700）。已把 prefill 规模默认改为独立槽位，
+  decode 保留原启发式。</div>
+  <div class="ev"><b>门禁</b>：24-id 与 PPL（2.671788/14.465805）在两种 staging 下完全相同。
+  <b>仍剩 4×</b>：chunk2048 914 vs chunk1024 3.7–3.86k，2,100-token 拆分实验（chunk2048 1750 vs
+  chunk1024 3430，且该 prompt 的稀疏 chunk 只有 52 query）⇒ 剩余退化在 <b>dense(all_select) 路径</b>：
+  2,048-query dense chunk 每 query 更慢；它固定 in-place 且独立槽位超 99KB 断言，下一步要另想办法
+  （多 query/CTA 或把 dense 拆成 1,024 子块、MoE 仍按大 chunk）。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.92" checked>
   <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>
   <div class="d">为省 x staging 的跨 n-tile 重复，把 CTA 的 n 覆盖 32→64（两个权重相位共享 staged x）。

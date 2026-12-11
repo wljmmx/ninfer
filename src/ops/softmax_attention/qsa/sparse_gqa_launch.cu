@@ -68,8 +68,21 @@ void launch(SparseGqaArguments a, SparseGqaPlan plan, int queries, DeviceExecuti
         const auto sms    = execution.multiprocessor_count;
         // In-place staging retains three CTAs/SM but adds expansion barriers. Use it when
         // that residency removes a CTA wave; otherwise the separate slot has lower latency.
+        // NINFER_QSA_LOAD: 0 = the measured heuristic (default), 1 = force in-place staging,
+        // 2 = force the separate slot. Staging order only, so the arithmetic is unchanged.
+        static const int qsa_load = [] {
+            const char* v = std::getenv("NINFER_QSA_LOAD");
+            if (v == nullptr || *v == '\0') { return 0; }
+            return static_cast<int>(std::strtol(v, nullptr, 10));
+        }();
+        // Measured on this box: the in-place route keeps three CTAs/SM but its expansion barriers
+        // dominate once the prefill grid is large - chunk 2048 measured 364 tok/s with in-place
+        // against 914 with the separate slot (chunk 1024 is neutral: 3700/3710). So prefill-sized
+        // grids take the separate slot; decode-sized grids keep the occupancy heuristic.
         const bool inplace =
-            (blocks + 3 * sms - 1) / (3 * sms) < (blocks + 2 * sms - 1) / (2 * sms);
+            qsa_load != 0 ? qsa_load == 1
+                          : (queries < 256 && (blocks + 3 * sms - 1) / (3 * sms) <
+                                                   (blocks + 2 * sms - 1) / (2 * sms));
         if (inplace)
             launch_mma<Storage, VectorCache, SparseGqaLoad::InPlace>(a, plan, queries, execution);
         else

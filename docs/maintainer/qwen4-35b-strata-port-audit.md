@@ -4224,3 +4224,61 @@ fragment）常驻寄存器，最多 kMaxPass=2 个 pass 一次解码，更多 ro
 1. 机器状态继续抖动 ⇒ 只做离线可验证的工作；
 2. 给 down mma16 做同样的 route-inner（当前 down 每层 4 个 slice × passes，chunk 2048 时 2 pass）；
 3. 大 chunk 的真瓶颈（q8 线性 9.2 s / Q5 3.2 s / GDN）需要单独剖析——但那是新的战役，先记录。
+
+## 125. 稀疏 QSA 的 chunk-2048 悬崖 = in-place staging 路线（round 113）
+
+### 125.1 安静窗口里重测：悬崖是真的
+
+`protocol v2` 只取快启动样本（4K prompt，mma16）：
+
+| chunk | prefill |
+|---|---|
+| 1024 | **3.79 / 3.86k** |
+| 2048 | **589 / 600** |
+| 4096 | 254 / 268（墙 24 s，慢启动样本） |
+
+nsys（安静态，同一窗口内两次）：
+
+| | chunk 1024（4K） | chunk 2048（4K） |
+|---|---|---|
+| `sparse_gqa_mma_kernel<FP8,32,2,true,InPlace,true,2>` | 2,528.1 ms / 20 = 126 ms | **7,181.5 ms / 10 = 718 ms** |
+| `all_select_kernel<FP8,64,4,true,InPlace>` | 254.9 ms / 20 = 12.7 ms | 600.0 ms / 10 = 60 ms |
+
+⇒ 稀疏 Mma 是主项；且同一内核在 chunk2048 下每 launch 贵 5.7×（查询数只 2×）。
+
+### 125.2 定位：staging 路线（in-place vs 独立槽位）
+
+launch 原按"in-place 保 3 CTA/SM、可能少一波"的启发式选 in-place。加
+`NINFER_QSA_LOAD`（0=自动/1=强制 in-place/2=强制独立槽位，**只改 staging，不改算术**）后，
+同一窗口内交错测（4K prompt）：
+
+| chunk | auto | 强制 in-place | **强制独立槽位（staged）** |
+|---|---|---|---|
+| 2048 | 364 | 496 | **914 t/s（+2.5×）** |
+| 1024 | 3,710 | — | 3,700（中性） |
+
+⇒ 悬崖来自 in-place 的 expansion barrier 在大 grid 下吃掉收益。**修改**：prefill 规模
+（`queries >= 256`）默认用独立槽位，decode 规模保留原启发式。
+
+### 125.3 门禁（数值中性）
+
+| 检查 | 默认（新） | 强制 in-place |
+|---|---|---|
+| 24-token ids（f32 默认路径） | `760 1156 … 321` | **逐位相同** |
+| PPL | 2.671788 / **14.465805** | 完全相同 |
+
+### 125.4 仍存在的退化（下一步）
+
+强制 staged 后 chunk2048 仍 914 t/s，而 chunk1024 是 3.7–3.86k，还有 4× 差距。用
+2,100-token prompt 拆开：chunk2048 = 1,750 t/s vs chunk1024 = 3,430 t/s，而该 prompt 的第二个
+chunk 只有 52 个 query（稀疏路径很便宜）⇒ **剩下的退化在 dense（FullPrefix/all_select）路径**：
+2,048-query 的 dense chunk 每 query 明显慢于 1,024-query。dense 路径同样被 in-place 固定
+（`constexpr load = Async ? InPlace : Direct`），但试独立槽位会超 99 KB 静态断言——需要别的办法
+（多 query/CTA、或把 dense 拆成 1,024 的子块调用，MoE 仍按大 chunk 做）。
+
+### 125.5 下一轮
+
+1. dense 路径的 2,048-query 退化：先量 nsys（同窗口）确认它是否是 in-place barrier 的同一原因；
+   受 smem 限制不能直接换 staged，考虑子块调用或其它 staging；
+2. 若 dense 修好，chunk 2048 的理论收益（MoE 权重解码 2→1 次）才会显现；
+3. 机器状态仍在抖动，所有性能结论必须同窗 A/B。
