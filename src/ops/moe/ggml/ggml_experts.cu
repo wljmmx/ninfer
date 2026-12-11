@@ -18,6 +18,7 @@
 // (itself pinned to gguf-py).
 
 #include "ops/moe/ggml/ggml_experts.h"
+#include "ops/moe/ggml/ggml_grouped_prefill.h"
 
 #include "core/device.h"
 #include "ops/common/host/kernel_census.h"
@@ -32,6 +33,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -3424,6 +3426,12 @@ bool gate_up_mma_applies(const ExpertBanks& banks, int hidden, int intermediate)
 std::size_t routed_swiglu_workspace_bytes(int top_k, int intermediate, int hidden, int experts,
                                           int tokens) {
     if (top_k <= 0 || intermediate <= 0) { return 0; }
+    // The grouped resident prefill keeps its own scratch (route lists, gated rows, down
+    // contributions). Price it in both the plan and the launch so the arena hands out one span.
+    const std::size_t grouped_prefill =
+        std::getenv("NINFER_GGML_GROUPED") != nullptr
+            ? grouped_prefill_workspace_bytes(top_k, intermediate, hidden, experts, tokens)
+            : 0;
     const std::size_t products = products_bytes(top_k, intermediate, tokens);
     // The blocked form needs its grouping tables beside the products, and the down pass its per-route
     // contributions (ledger 106) and the int8 products the mma form reads (ledger 107); priced here for
@@ -3431,7 +3439,7 @@ std::size_t routed_swiglu_workspace_bytes(int top_k, int intermediate, int hidde
     // int8 activation the mma gate/up reads (ledger 114) is priced the same way, unconditionally: the
     // pricer cannot see the bank's encoding, and one formula for both sides is what keeps the arena
     // from being asked for two spans.
-    if (!row_block_applies(top_k, experts, tokens)) { return products; }
+    if (!row_block_applies(top_k, experts, tokens)) { return std::max(products, grouped_prefill); }
     const std::size_t tables = grouped_bytes(top_k, experts, tokens);
     const std::size_t aligned = (products + tables + (kDownContribAlign - 1)) / kDownContribAlign *
                                 kDownContribAlign;
@@ -3440,7 +3448,7 @@ std::size_t routed_swiglu_workspace_bytes(int top_k, int intermediate, int hidde
                              kDownContribAlign * kDownContribAlign;
     const std::size_t x_i8 = (routed_x_i8_bytes(hidden, tokens) + kDownContribAlign - 1) /
                              kDownContribAlign * kDownContribAlign;
-    return aligned + contrib + h_i8 + x_i8;
+    return std::max(aligned + contrib + h_i8 + x_i8, grouped_prefill);
 }
 
 // P1-C (ledger 141): the streaming workspace's own size - the same carve as the one-shot form, so
@@ -3486,6 +3494,18 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
                           const Tensor& ids, const Tensor& coefficients, const SharedExpert* shared,
                           Tensor& out, MemoryArena& workspace, cudaStream_t stream,
                           MoeStreamWorkspace* ws, bool defer_reduce) {
+
+    // NINFER_GGML_GROUPED=1: the resident expert-major prefill. The token form runs one GEMV per
+    // route, so an expert's rows are re-read by every route that names it (~32x at a 1024-token
+    // chunk); the grouped form reads them once per tile and reuses the tile across the expert's
+    // routes. Opt-in, and only for the all-route form the resident prefill uses.
+    if (std::getenv("NINFER_GGML_GROUPED") != nullptr && shared == nullptr &&
+        subset.kind == ExpertSubsetKind::All && ws == nullptr && !defer_reduce &&
+        x.ne[1] >= 64 && grouped_prefill_supported(banks, hidden, intermediate, experts, top_k)) {
+        launch_grouped_prefill(x, banks, hidden, intermediate, experts, top_k, mode, ids,
+                               coefficients, out, workspace, stream);
+        return;
+    }
     if (std::getenv("NINFER_RING_PROBE") != nullptr) {
         std::fprintf(stderr, "[ring-probe] launch tokens=%d grouped=%d ws=%p defer=%d\n",
                      x.ne[1], int(row_block_applies(top_k, experts, x.ne[1])), ws != nullptr,

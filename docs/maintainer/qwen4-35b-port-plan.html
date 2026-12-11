@@ -1412,6 +1412,25 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.81">
+  <div class="body"><div class="t"><span class="id">S1.81</span>块式 grouped kernel 已落地（编译/运行/workspace 计费全部打通），但数值错误：>64-token prompt 输出乱码；24-id 只在小 prompt（未触发 grouped）通过</div>
+  <div class="d"><b>已实现</b>（<code>src/ops/moe/ggml/ggml_grouped_prefill.cu</code>，~430 行）：
+  counting-sort 路由分组 → gate/up grouped（CTA=(expert, 32 行 tile)，256 值块解码到 smem，M=16 路由复用，
+  SiLU×Up 写 <code>gated[assignment][I]</code>）→ down grouped（512 列切片，CTA=(expert, 32 行 tile)，
+  64 行×256 值解码到 smem 复用）→ 按 route 顺序的 reduce 写回 residual；workspace 在
+  <code>routed_swiglu_workspace_bytes</code> 中按 env 计价（修掉了第一次 bad_alloc）。<br>
+  <b>实测</b>（cache 20000 + HOST_LEG_PREFILL=1 + NINFER_GGML_GROUPED=1）：<br>
+  · 26-token prompt（未触发 grouped）：24-id match=True；<br>
+  · ~150-token prompt（触发 grouped）：ids <b>乱码</b>（如 <code>2 220 16 17 18 …</code>），
+  long prompt prefill 73.8 t/s（能跑但结果错误）。<br>
+  <b>待查（下一轮）</b>：① gate/up 与 down 分别用旧 token 内核交叉验证以定位是哪一段错；②
+  <code>expert_row</code> 的 host-leg/null 分支与 offset 语义（对齐 ggml_experts.cu::expert_base 的
+  fallback）；③ <code>gated/contrib</code> 的 assignment 索引与 chunk 内 token 映射；④ 先用单层/单专家
+  小 case 与 host 参考对拍。当前 grouped 仅在显式 env 下启用，默认路径不受影响。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>

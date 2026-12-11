@@ -1,0 +1,35 @@
+#pragma once
+
+#include "core/arena.h"
+#include "ops/moe/ggml/ggml_experts.h"
+#include "ninfer/ops/moe.h"
+
+#include <cstddef>
+
+// Resident, expert-major prefill for the GGML expert banks.
+//
+// The token form of this op runs one GEMV per route, so one expert's gate/up/down rows are read once
+// per route that names it (~32 times at a 1024-token chunk) - about 15 GB of weight traffic a layer
+// even when every expert is resident in VRAM. This form groups the routes by expert and reads an
+// expert's rows once per tile, reusing them across all of that expert's routes. It is the first step
+// of the Strata-style resident prefill: same address space (pool seats plus the pinned Host leg),
+// a weight traffic of one expert-set per layer instead of one per route.
+//
+// NINFER_GGML_GROUPED=1 selects it from launch_routed_swiglu; the token form stays the default.
+namespace ninfer::ops::detail::ggml {
+
+// Scratch the grouped form needs for this shape (route lists, gated rows, down contributions).
+[[nodiscard]] std::size_t grouped_prefill_workspace_bytes(int top_k, int intermediate, int hidden,
+                                                          int experts, int tokens);
+
+// True when these banks carry encodings the grouped kernels implement (Q4_K/Q5_K gate and up,
+// Q5_K/Q6_K down) and every row width is a multiple of the 256-value block.
+[[nodiscard]] bool grouped_prefill_supported(const ExpertBanks& banks, int hidden,
+                                             int intermediate, int experts, int top_k);
+
+void launch_grouped_prefill(const Tensor& x, const ExpertBanks& banks, int hidden, int intermediate,
+                            int experts, int top_k, MoeEpilogue mode, const Tensor& ids,
+                            const Tensor& coefficients, Tensor& out, MemoryArena& workspace,
+                            cudaStream_t stream);
+
+} // namespace ninfer::ops::detail::ggml

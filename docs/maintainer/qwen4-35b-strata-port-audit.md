@@ -2947,3 +2947,24 @@ gate/up/down 行成块取入后复用），并压缩 route 段。
 集成点：`ggml_experts.cu::launch_routed_swiglu` 顶部 env 分支（复用 products/contrib 布局），或独立
 文件由 ffn 的 resident 分支调用；本轮只完成设计与诊断，kernel 本体留待下一轮。
 
+## 93. 块式 grouped kernel 落地（数值待修，2026-12-11 round 80）
+
+新增 `src/ops/moe/ggml/ggml_grouped_prefill.{h,cu}` 并接入 `launch_routed_swiglu`
+（`NINFER_GGML_GROUPED=1`，仅 all-route / 非 shared / tokens>=64 / gate/up∈{Q4_K,Q5_K}、
+down∈{Q5_K,Q6_K} 时启用）：
+
+1. `group_routes_kernel`：counting sort（256 counts → prefix → atomic scatter 8192 assignments）；
+2. `gate_up_grouped_kernel<GT>`：CTA=(expert, 32 行 intermediate tile)，K-block=256 解码到 smem
+   （gate+up 各 32×256 bf16），M=16 路由复用，SiLU×Up 写 `gated[assignment][I]`；
+3. `down_grouped_kernel<DT>`：H 分 512 列切片，CTA=(expert, 32 行 tile)，64 行×256 值解码到 smem
+   复用，写 `contrib[assignment][slice]`；
+4. `down_reduce_kernel`：按 route 顺序加 coef 求和写回 residual；
+5. workspace 计价已并入 `routed_swiglu_workspace_bytes`（env 打开时取 max），修复首版 bad_alloc。
+
+实测（cache 20000 + HOST_LEG_PREFILL=1）：26-token prompt 未触发 grouped，24-id match；~150-token
+prompt 触发 grouped 后 ids 乱码（`2 220 16 17 18 …`），长 prompt prefill 73.8 t/s（可运行但结果错误）。
+
+下一轮调试：① gate/up 与 down 分别与旧 token 内核交叉验证；② `expert_row` 的 host-leg/offset
+语义对齐 `ggml_experts.cu::expert_base`；③ gated/contrib 的 assignment 索引与 chunk token 映射；
+④ 单层单专家 host 参考对拍。默认路径不变，grouped 仅在显式 env 下启用。
+
