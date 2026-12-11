@@ -157,8 +157,18 @@ __global__ void gate_up_grouped_kernel(const bf16* x, std::size_t x_col_elems, E
             const float u = acc[kMchunk * kNtile + m * kNtile + n];
             const float silu = g / (1.0f + __expf(-g));
             if (debug != 0 && route == 0 && n == 0) {
-                printf("[grp-k0] call=%d e=%d tok=%d n0=%d g=%.6g u=%.6g out=%.6g\n", call_id, expert,
-                       order[m0 + m] / top_k, n0, double(g), double(u), double(silu * u));
+                printf("[grp-k0] call=%d e=%d tok=%d n0=%d m=%d xs=%.6g,%.6g,%.6g,%.6g wg=%.6g,%.6g,%.6g,%.6g "
+                       "g=%.6g u=%.6g out=%.6g\n",
+                       call_id, expert, order[m0 + m] / top_k, n0, m,
+                       double(__bfloat162float(xs[m * kBlock + 0])),
+                       double(__bfloat162float(xs[m * kBlock + 1])),
+                       double(__bfloat162float(xs[m * kBlock + 2])),
+                       double(__bfloat162float(xs[m * kBlock + 3])),
+                       double(__bfloat162float(wg[n * kBlock + 0])),
+                       double(__bfloat162float(wg[n * kBlock + 1])),
+                       double(__bfloat162float(wg[n * kBlock + 2])),
+                       double(__bfloat162float(wg[n * kBlock + 3])), double(g), double(u),
+                       double(silu * u));
             }
             gated[std::size_t(route) * intermediate + n0 + n] = __float2bfloat16(silu * u);
         }
