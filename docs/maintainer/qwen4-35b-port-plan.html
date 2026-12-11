@@ -1848,6 +1848,22 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="T1.16" checked>
+  <div class="body"><div class="t"><span class="id">T1.16</span><b>战役状态 16/20：目标差距 2.3× / 1.55×，组件清单与三个决策点</b></div>
+  <div class="d">现状：prefill <b>3,860</b>（安静窗口，chunk1024+mma16）vs 目标 9k；decode
+  <b>114.6–116.2</b>（默认含 family freeze）vs 目标 180。已落地组件：mma16 gate/up+down（+35%）、
+  RT route-inner（位相同，大 chunk 就绪）、QSA 稀疏独立 staging（chunk2048 364→914）、host freeze
+  family 默认（decode +7–8%）。关键测量：MoE 解码占 gate/up 64%；稀疏 QSA 非 chunk1024 主瓶颈；
+  decode 已 GPU-bound（94–98%，7.3ms/token 内核）；机器状态分钟级抖动 ⇒ protocol v2。</div>
+  <div class="ev"><b>剩余路径</b>（皆受"位相同"约束）：prefill 2.3× 需大 chunk 路线的 QSA 几何修复
+  （多 query/CTA + 共享 KV staging）+ MoE 摊薄 + 非 MoE 逐核；decode 1.55× 需 513 次启动/token 的
+  碎片融合（专家组 2.06 / QSA 1.47 / q8+lm_head 1.17 / bf16+hc 1.6）；均按周计。
+  <b>决策点</b>：① mma16 默认化（+35% prefill，代价是 f16 数值门禁口径）；② decode 是否允许放弃
+  逐位门禁；③ 需要安静的独占机器时段。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.92" checked>
   <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>
   <div class="d">为省 x staging 的跨 n-tile 重复，把 CTA 的 n 覆盖 32→64（两个权重相位共享 staged x）。

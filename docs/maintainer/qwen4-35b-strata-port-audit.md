@@ -4399,3 +4399,62 @@ decode 剩余 3.2 ms/token 需要动 MoE 专家组（2.06）、QSA（1.47）、q
    这 513 次启动/token 里有多少是同一层内可合并的；
 2. 若融合路径确认可行，从一个组开始实现并用门禁验证；
 3. 继续用协议 v2 记录现状（prefill 3.86k / decode 114.6–116.2）。
+
+## 128. 战役状态（round 116 / 目标第 16 轮）：现状、已达成的组件、剩余路径与决策点
+
+### 128.1 目标 vs 现状
+
+| 目标 | 当前最好（安静窗口） | 退化窗口对照 | 差距 |
+|---|---|---|---|
+| prefill ≥9,000 @4K | **3,860 tok/s**（chunk 1024，mma16，protocol v2 快启动样本） | 2,250–2,410 | **2.3×** |
+| decode ≥180 无 MTP | **114.6–116.2 tok/s**（默认配置，含 family freeze） | 112–115 | **1.55×**（8.7 → 5.55 ms/token） |
+
+### 128.2 本战役已落地的组件（均已提交、门禁记录在案）
+
+| 提交 | 内容 | 效果 |
+|---|---|---|
+| `57f6f12ae` / `7a193178a` | f16 tensor-core gate/up 与 down（opt-in `NINFER_GGML_GROUPED_MMA16`） | 4K prefill 2.82 → **3.80k（+35%）** |
+| `5c45f7ca5` | gate/up route-inner（权重解码按 pass 摊销，`NINFER_GGML_GROUPED_MMA16_RT`） | 数值逐位一致；为 chunk>1024 的 4× 权重摊薄路径就绪 |
+| `fa8c81fd4` | QSA 稀疏 prefill 网格改用独立 staging 槽位 | chunk 2048：**364 → 914 tok/s（+2.5×）** |
+| `2b19355ee` | host freeze 落成 family 默认（限定 host-leg 配置） | decode **+7–8%**（107.2 → 114.6–116.2）；早前安静窗口 prefill +10%、4K 上下文 decode +19% |
+
+### 128.3 关键测量结论（以墙为准）
+
+1. **prefill 每层 pass 的成本结构**：4K prompt（chunk 1024）分 4 个 pass；MoE（mma16）实测
+   gate/up 共 64% 时间在权重解码（§117 探针）⇒ 大 chunk 才能摊薄；但 chunk≥1536 会触发 QSA
+   几何退化（§125）；chunk 2048 在 staging 修复后仍 4× 于 chunk 1024（§125.4）。
+2. **稀疏 QSA 不是 chunk 1024 的主要瓶颈**：增量墙显示 sparse chunk 只比 dense 贵 ~16%
+   （§126.4）——此前的 nsys 估计被内核时长膨胀误导。
+3. **decode 已 GPU-bound**（94–98% 利用率，225 W）：每 token ≈7.3 ms 内核时间，
+   MoE 专家组 2.06 / QSA 1.47 / q8 1.17 / bf16 1.18 / q5 0.52 ms（§127）。
+4. **机器状态不可控**：同一命令在安静/退化之间分钟级抖动（4K prefill 3.86k ↔ 2.3k；
+   进程墙 9.3 s ↔ 47 s；新进程 artifact 冷/暖双峰）⇒ protocol v2（§122.4）成为唯一可用的
+   测量纪律；nvidia-smi 在部分时段不反映本进程。
+
+### 128.4 剩余路径（按引擎结构，均为"位相同"约束下的工作）
+
+| 方向 | 需要做的事 | 预估 |
+|---|---|---|
+| prefill 2.3× | ①大 chunk 路线的 QSA（dense/sparse）几何修复：把多 query/CTA + 共享 KV staging 做进稠密与稀疏两条路径；②MoE 权重解码按 pass 摊薄的进一步（chunk 2048/4096 收益要等 ①）；③非 MoE 组（hc mix / q8 线性 / GDN）逐核优化 | 数周 |
+| decode 1.55× | 513 次启动/token 的碎片融合：MoE 专家组（2.06 ms）、QSA decode（1.47 ms，parallelism-starved）、q8 线性（1.17，含 lm_head 0.87）、bf16/hc（1.6） | 数周 |
+| 通用 | 每次改动必须在"24-id 逐位 + PPL 14.465805"下成立；任何改变求和顺序/精度的路线（splits、tile 大小、int8/f16 权重）都会破坏门禁 | — |
+
+### 128.5 需要用户拍板的三个决策点
+
+1. **mma16 是否默认化**：它已实测 4K prefill +35%（2.82 → 3.80k），但 f16 算术使 24-id 不同、
+   PPL 14.093349（f32 是 14.465805）。它是当前**唯一已实现的大幅 prefill 收益**；若允许
+   "24-id 匹配到前 N 个 token + PPL 受控漂移"的新门禁，它可以立刻成为默认。
+2. **decode 是否允许放弃逐位门禁**：splits/tile/精度类优化是 decode 1.55× 的主要空间；
+   逐位约束把它们全部排除。
+3. **测量环境**：需要一段独占/安静的机器时间（当前是共享桌面，分钟级抖动），否则任何
+   A/B 都只能用同窗交错且可能白做。
+
+### 128.6 当前最优运行配置（已提交行为）
+
+```
+NINFER_EXPERT_CACHE_MB=20000
+NINFER_HOST_LEG_PREFILL=1        # 同时触发 family 默认：host freeze 开
+NINFER_GGML_GROUPED=1
+NINFER_GGML_GROUPED_MMA16=1      # opt-in，f16 算术（门禁口径见 128.5）
+# prefill chunk 1024；4K prefill ≈3.8k（安静）、decode ≈115 tok/s
+```
