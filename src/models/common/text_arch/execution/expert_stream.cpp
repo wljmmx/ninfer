@@ -4046,7 +4046,16 @@ bool ExpertStream::host_leg_decode(int columns) const noexcept {
     // One token per decode step is the shape this form is measured for. A prefill chunk (or a wider
     // decode step) keeps the upload-turn path, which is also the pivot seam: the pivot happens on the
     // first columns==1 step, after the prefill's last chunk has been announced.
-    if (columns != 1) { return false; }
+    //
+    // NINFER_HOST_LEG_PREFILL=1 removes that split: the startup pivot publishes one address per
+    // expert, so a chunk can read the same partition the decode reads (VRAM seats plus the pinned
+    // Host alias) instead of re-streaming the expert bytes through the upload ring. The caller skips
+    // ensure() in that mode, so the partition is never re-armed.
+    if (columns != 1) {
+        if (!(std::getenv("NINFER_HOST_LEG_PREFILL") != nullptr && columns > 1 && host_leg_built_)) {
+            return false;
+        }
+    }
     if (!static_placement_ || host_leg_refused_ || split_.empty() || count_ == 0) { return false; }
     if (host_ == nullptr || host_->arena_device_base() == nullptr) { return false; }
     if (std::getenv("NINFER_SKIP_PLACEMENT") != nullptr) { return false; }

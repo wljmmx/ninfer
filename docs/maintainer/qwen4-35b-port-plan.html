@@ -1343,6 +1343,28 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.78">
+  <div class="body"><div class="t"><span class="id">S1.78</span>常驻 expert-grouped prefill 开关落地：prefill 直接读启动 pivot 的永久分区（29260 池 + 1460 host），跳过 ensure/上传；24-id 通过，但当前 520 t/s（cache 20000）仍慢于 split 的 735</div>
+  <div class="d"><b>实现</b>（env-gated <code>NINFER_HOST_LEG_PREFILL=1</code>）：<br>
+  · <code>expert_stream.cpp::host_leg_decode</code> 在 <code>columns&gt;1</code> 且分区已发布
+  （<code>host_leg_built_</code>）时返回 true，使 prefill 走 resident 分支；<br>
+  · <code>ffn.cpp</code> resident 分支在该模式下跳过 <code>ensure()</code>（启动 pivot 已发布
+  “每个专家恰好一个地址”的表并 materialise 了 29260 个专家，再 ensure 只是把已在 VRAM/pinned 的字节
+  重新经 upload ring 搬一遍）。<br>
+  <b>实测</b>（短 4K prompt）：<br>
+  · cache 19700（pool 29260 / host 1460）：prefill <b>313.4</b>、decode 97.7，24-id <b>match=True</b>；<br>
+  · cache 20000（29885/835）：prefill <b>519.9</b>、decode 85.9；<br>
+  · cache 20300（30205/515）：prefill 81.9、decode 27.4（VRAM 压力崩塌，route 304 ms/层）；<br>
+  · cache 20500：26.6（继续崩）。<br>
+  <b>结论</b>：功能正确、路径生效，但 GGML 的 JOB 内核对
+  “池/host 地址”逐行取数的代价高于对连续 staging ring 的取数（<code>[ffn]</code> route 段 30–38 ms/层
+  仍是大头），所以还赢不了 735 的 split 路径。下一项：优化常驻形态下的 expert 行取数（把同 expert 的
+  gate/up/down 行成块预取到 shared memory 再算，减少逐 route 地址追踪）并压缩 route 段，再复测+跑
+  PPL 门禁。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>

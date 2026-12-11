@@ -1941,7 +1941,15 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             // Today's path, unchanged: every route is addressable, so the pass reads the whole layer
             // and adds it into the residual. A pool that holds the layer is bit-identical to the
             // behaviour before the layering existed.
-            if (streaming && !moe.stream->ensure(routes.ids.data, top_k, columns, stream)) {
+            //
+            // NINFER_HOST_LEG_PREFILL=1: the startup pivot has published one address per expert and
+            // materialised every pool expert once, so ensure() would re-stream bytes that are already
+            // resident. The resident prefill skips it and reads the published partition.
+            const bool static_partition =
+                std::getenv("NINFER_HOST_LEG_PREFILL") != nullptr &&
+                moe.stream->host_leg_decode(columns);
+            if (streaming && !static_partition &&
+                !moe.stream->ensure(routes.ids.data, top_k, columns, stream)) {
                 throw std::runtime_error(moe.split->parameter +
                                          ": the expert pool refused this layer's placement "
                                          "(gate/up/down form)");

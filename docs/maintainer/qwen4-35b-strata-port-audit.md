@@ -2872,3 +2872,26 @@ PPL 工具以 511 列分块 prefill，freeze 的静态 seat 计划在该分块�
 （或让 PPL 走 dynamic split 档），并建立 dump 门禁基线（仓库内没有现成 dump 命令记录，可用
 `NINFER_TOKEN_DUMP` 或等价 token/logits dump 自行生成）。
 
+## 90. 常驻 expert-grouped prefill 开关（2026-12-11 round 77）
+
+实现 `NINFER_HOST_LEG_PREFILL=1`：
+
+1. `expert_stream.cpp::host_leg_decode`：`columns > 1` 且 `host_leg_built_`（启动 pivot 已发布永久分区）
+   时返回 true，让 prefill 进入 resident 分支。
+2. `ffn.cpp` resident 分支：该模式下跳过 `ensure()`——pivot 已发布“每专家恰好一个地址”的静态分区并
+   materialise 了全部池专家（日志 `[pivot] streams=40 pool=29260 host=1460 ... total≈1.5s`），再 ensure 只会把
+   已在 VRAM/pinned RAM 的字节重新经 upload ring 搬一遍。
+
+实测（短 4K prompt，24-id 均 match）：
+
+| cache | pool/host | prefill | decode | 备注 |
+|---|---|---|---|---|
+| 19700 | 29260/1460 | 313.4 | 97.7 | [ffn] route 段仍 30–38 ms/层 |
+| 20000 | 29885/835 | **519.9** | 85.9 | 当前最好 |
+| 20300 | 30205/515 | 81.9 | 27.4 | VRAM 压力/GDN 崩塌，route 304 ms/层 |
+| 20500 | 30519/201 | 26.6 | 26.2 | 崩塌 |
+
+结论：路径正确、生效，但 GGML JOB 内核在“池/host 地址”上逐行取数比 staging ring 连续取数慢；要超过
+split 路径 735，必须优化常驻形态的 expert 行取数（同 expert 的 gate/up/down 行成块预取 smem/寄存器再算）
+并压缩 route 段；之后复测并跑 PPL 门禁。
+
