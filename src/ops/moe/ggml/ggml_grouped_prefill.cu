@@ -1,11 +1,17 @@
 #include "ops/moe/ggml/ggml_grouped_prefill.h"
 
 #include "core/device.h"
+#include "core/ggml_dequant.h"
 #include "ops/linear/ggml/ggml_block_decode.cuh"
 
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <vector>
+#include <cstring>
+#include <span>
+#include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <stdexcept>
 
@@ -262,6 +268,60 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
         throw std::runtime_error("grouped prefill: unsupported hidden/intermediate width");
     }
 
+    // NINFER_GGML_GROUPED_VERIFY=1: host reference for the first route's gate/up before the down
+    // pass consumes them. Copies the encoded rows of the first route's expert and the first x
+    // column back, recomputes swiglu(g)*u on the hos with the same block decoders, and prints the
+    // first values side by side with `gated`.
+    if (std::getenv("NINFER_GGML_GROUPED_VERIFY") != nullptr) {
+        cudaStreamSynchronize(stream);
+        std::int32_t route0_id = -1;
+        cudaMemcpy(&route0_id, ids.data, sizeof(route0_id), cudaMemcpyDeviceToHost);
+        std::vector<std::uint8_t> gbuf(std::size_t(banks.gate.rows_per_expert) *
+                                       std::size_t(banks.gate.row_bytes));
+        std::vector<std::uint8_t> ubuf(std::size_t(banks.up.rows_per_expert) *
+                                       std::size_t(banks.up.row_bytes));
+        std::uint64_t gate_off = 0, up_off = 0;
+        cudaMemcpy(&gate_off, banks.gate.offsets + route0_id, sizeof(gate_off),
+                   cudaMemcpyDeviceToHost);
+        cudaMemcpy(&up_off, banks.up.offsets + route0_id, sizeof(up_off),
+                   cudaMemcpyDeviceToHost);
+        cudaMemcpy(gbuf.data(), banks.gate.codes + gate_off, gbuf.size(), cudaMemcpyDeviceToHost);
+        cudaMemcpy(ubuf.data(), banks.up.codes + up_off, ubuf.size(), cudaMemcpyDeviceToHost);
+        std::vector<std::uint16_t> xcol(static_cast<std::size_t>(hidden), 0);
+        cudaMemcpy(xcol.data(), x.data, xcol.size() * sizeof(std::uint16_t),
+                   cudaMemcpyDeviceToHost);
+        std::vector<std::uint16_t> gated0(static_cast<std::size_t>(intermediate), 0);
+        cudaMemcpy(gated0.data(), gated, gated0.size() * sizeof(std::uint16_t),
+                   cudaMemcpyDeviceToHost);
+        const auto bf = [](std::uint16_t b) {
+            std::uint32_t v = std::uint32_t(b) << 16;
+            float f;
+            std::memcpy(&f, &v, sizeof(f));
+            return f;
+        };
+        for (int n = 0; n < 4; ++n) {
+            float g = 0.0f, u = 0.0f;
+            for (int kb = 0; kb < hidden / 256; ++kb) {
+                float gv[256], uv[256];
+                core::decode_ggml_q4_k(
+                    gbuf.data() + std::size_t(n) * banks.gate.row_bytes + kb * 144,
+                    std::span<float>(gv, 256));
+                core::decode_ggml_q4_k(
+                    ubuf.data() + std::size_t(n) * banks.up.row_bytes + kb * 144,
+                    std::span<float>(uv, 256));
+                for (int i = 0; i < 256; ++i) {
+                    const float xv = bf(xcol[std::size_t(kb) * 256 + i]);
+                    g += gv[i] * xv;
+                    u += uv[i] * xv;
+                }
+            }
+            const float ref = (g / (1.0f + std::exp(-g))) * u;
+            std::fprintf(stderr, "[grp-verify] n=%d ref=%.6g got=%.6g (g=%.6g u=%.6g)\n", n,
+                         double(ref), double(bf(gated0[std::size_t(n)])), double(g), double(u));
+        }
+        std::fflush(stderr);
+    }
+
     const int slice_tiles = kDownSlice / kNtile;
     const int down_smem   = (kNtile * kBlock + kMchunk * kBlock) * int(sizeof(bf16)) +
                           kMchunk * kNtile * int(sizeof(float));
@@ -316,6 +376,27 @@ void launch_grouped_prefill(const Tensor& x, const ExpertBanks& banks, int hidde
                             int experts, int top_k, MoeEpilogue mode, const Tensor& ids,
                             const Tensor& coefficients, Tensor& out, MemoryArena& workspace,
                             cudaStream_t stream) {
+    if (std::getenv("NINFER_GGML_GROUPED_DEBUG") != nullptr) {
+        std::fprintf(stderr,
+                     "[grp] hidden=%d tokens=%d x_ne=%lld x_nb1=%lld ids_nb1=%lld coef_nb1=%lld "
+                     "out_nb1=%lld\n",
+                     hidden, static_cast<int>(x.ne[1]), static_cast<long long>(x.ne[0]),
+                     static_cast<long long>(x.nb[1]), static_cast<long long>(ids.nb[1]),
+                     static_cast<long long>(coefficients.nb[1]),
+                     static_cast<long long>(out.nb[1]));
+        std::fprintf(stderr,
+                     "[grp] gate type=%d rb=%d es=%llu off=%d host_off=%d hf=%d | up type=%d rb=%d | "
+                     "down type=%d rb=%d es=%llu off=%d host_off=%d hf=%d mode=%d\n",
+                     banks.gate.type, banks.gate.row_bytes,
+                     static_cast<unsigned long long>(banks.gate.expert_stride),
+                     banks.gate.offsets != nullptr, banks.gate.host_offsets != nullptr,
+                     banks.gate.host_flags != nullptr, banks.up.type, banks.up.row_bytes,
+                     banks.down.type, banks.down.row_bytes,
+                     static_cast<unsigned long long>(banks.down.expert_stride),
+                     banks.down.offsets != nullptr, banks.down.host_offsets != nullptr,
+                     banks.down.host_flags != nullptr, static_cast<int>(mode));
+        std::fflush(stderr);
+    }
     if (!grouped_prefill_supported(banks, hidden, intermediate, experts, top_k)) {
         throw std::runtime_error("grouped prefill: unsupported expert encodings");
     }

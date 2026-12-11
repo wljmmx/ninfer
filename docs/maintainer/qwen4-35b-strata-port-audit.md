@@ -2968,3 +2968,16 @@ prompt 触发 grouped 后 ids 乱码（`2 220 16 17 18 …`），长 prompt pref
 语义对齐 `ggml_experts.cu::expert_base`；③ gated/contrib 的 assignment 索引与 chunk token 映射；
 ④ 单层单专家 host 参考对拍。默认路径不变，grouped 仅在显式 env 下启用。
 
+## 94. grouped kernel 调试进展（2026-12-11 round 81）
+
+- 新增 `NINFER_GGML_GROUPED_DEBUG`：打印 `x.ne/nb`、`ids.nb[1]`、`coef.nb[1]`、`out.nb[1]` 与三个 bank 的
+  type/row_bytes/expert_stride/offsets/host_flags。实测（280-token chunk）：`x_nb1=4096=hidden*2`、
+  `ids_nb1=32=top_k*4`、`coef_nb1=32`、`out_nb1=4096`；gate type=0/up type=0/rb=1152、down type=1/rb=352、
+  offsets 非空、host_flags 为空 ⇒ **几何/类型假设全部正确**，bug 在 kernel 数据流。
+- 新增 `NINFER_GGML_GROUPED_VERIFY`：对 route 0 把该 expert 的 gate/up 编码行与 x 首列拷回 host，用
+  `core/ggml_dequant.h` 重算 `silu(g)*u` 与 `gated` 对比；该路径首次运行时因 host 直接解引用设备侧
+  offsets 而崩溃（已改为 cudaMemcpy 取 offset），但再次运行仍未打印任何 `[grp-verify]`（进程在第一层
+  MoE 后无输出退出）⇒ 验证路径本身还需要再修（或 crash 在 verify 段），不是 kernel 结果的结论。
+- 下一步：把 verify 改成"单独 cudaStreamSynchronize 后 memcpy + 打印"的最小步骤（先打印 route0 的
+  raw ids/offset/值），确认 verify 段自身无非法访问，再定位 gate/up 与 down 哪一段错。
+
