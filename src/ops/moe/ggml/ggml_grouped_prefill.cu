@@ -121,17 +121,15 @@ __global__ void gate_up_grouped_kernel(const bf16* x, std::size_t x_col_elems, E
                 decode_block_bf16<GT>(u, wu + r * kBlock);
             }
             __syncthreads();
-            if (debug != 0 && blockIdx.x == debug_expert && blockIdx.y == 0 && threadIdx.x == 0 &&
-                kt == 0) {
-                const int route_dbg = order[m0];
-                const int tok_dbg   = route_dbg / top_k;
-                const float x_dbg =
-                    __bfloat162float(x[std::size_t(tok_dbg) * x_col_elems]);
-                printf("[grp-k] e=%d begin=%d end=%d route=%d tok=%d x0=%.6g xs0=%.6g wg0=%.6g "
-                       "wg1=%.6g wu0=%.6g\n",
-                       expert, begin, end, route_dbg, tok_dbg, double(x_dbg),
-                       double(__bfloat162float(xs[0])), double(__bfloat162float(wg[0])),
-                       double(__bfloat162float(wg[1])), double(__bfloat162float(wu[0])));
+            if (debug != 0 && kt == 0 && threadIdx.x == 0) {
+                for (int mm = 0; mm < mc; ++mm) {
+                    if (order[m0 + mm] != 0) { continue; }
+                    printf("[grp-k0i] call=%d e=%d n0=%d m=%d xs=%.6g,%.6g wg=%.6g,%.6g wu=%.6g,%.6g\n",
+                           call_id, expert, n0, mm, double(__bfloat162float(xs[mm * kBlock + 0])),
+                           double(__bfloat162float(xs[mm * kBlock + 1])),
+                           double(__bfloat162float(wg[0])), double(__bfloat162float(wg[1])),
+                           double(__bfloat162float(wu[0])), double(__bfloat162float(wu[1])));
+                }
             }
             for (int t = threadIdx.x; t < 2 * kMchunk * kNtile; t += blockDim.x) {
                 const int part = t / (kMchunk * kNtile);
