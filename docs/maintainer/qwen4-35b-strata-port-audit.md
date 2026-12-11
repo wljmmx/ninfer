@@ -4169,3 +4169,58 @@ launch 都要 `cudaStreamSynchronize`，对墙有强扰动，只用于计数不�
    "每 K block 解码一次、route 分块内循环"（对 chunk 大时的 pass 重复有直接收益），先保证
    24-id/PPL 不变，性能待安静窗口再测；
 3. 记录每次实验的时间戳与状态签名（wall/materialise），写进报告。
+
+## 124. gate/up mma16 的 route-inner 变体：数值逐位一致，opt-in（round 112）
+
+### 124.1 动机
+
+§117 探针：gate/up mma16 有 64% 时间在解码专家权重。现在的循环是
+`for route-pass { for K block { stage x; decode weights; wmma } }`，所以当每个专家的 route 数
+超过 32（chunk ≥ 2048 时 routes_e = tokens/32）时，**整个权重 tile 会按 pass 重复解码**：
+
+| prefill chunk | routes_e | 旧内核的解码次数 | route-inner 的解码次数 |
+|---|---|---|---|
+| 1024 | 32 | 1 | 1（相同） |
+| 2048 | 64 | 2 | **1** |
+| 4096 | 128 | 4 | **2**（kMaxPass=2） |
+
+### 124.2 实现
+
+`NINFER_GGML_GROUPED_MMA16_RT=1` 选择新内核 `gate_up_mma16_rt_kernel<GT>`：K block 在外层，
+权重 tile 解一次；内层按 route pass 循环，每个 pass 的 wmma 累加器（gate/up 各一个 16×16 f32
+fragment）常驻寄存器，最多 kMaxPass=2 个 pass 一次解码，更多 route 用外层 super-pass。
+
+每个 route 的累加顺序不变（K block 升序、同样的 f16 权重/激活值）⇒ **数值必须逐位一致**。
+
+### 124.3 验证（门禁）
+
+| 检查 | 结果 |
+|---|---|
+| 24-token ids（chunk 1024）RT 开/关 | **逐位相同** |
+| PPL（ctx 512/stride 256）RT 开/关 | **2.645703 / 14.093349 相同** |
+| PPL（ctx 2048/stride 1024）RT 开/关 | **2.846334 / 17.224520 相同** |
+| 2,062-token prompt + chunk 2048（routes_e=64，真正走多 pass）| **24-token ids 逐位相同** |
+
+寄存器：RT 内核 208–210 regs（旧 72/119），256 线程 × 210 = 53.8k < 64k，仍 1 CTA/SM（smem 本来
+就限 1），无 spill 报告。
+
+### 124.4 性能：当前无法判定（机器状态在分钟级抖动）
+
+同一时段：4K chunk1024 校准两次得到 3.44k / 1.64k（墙 5.4 s vs 6.3 s）——机器在安静/退化之间来回。
+在此状态下的交错 A/B：
+
+| 配置 | 旧内核 | RT |
+|---|---|---|
+| chunk 2048，4K prompt | 516 / 508 | 520 / 511 |
+| chunk 4096，4K prompt | 135 / 295 | 295 / 297 |
+
+⇒ 看**同一态样本**（4096 的 old 295 vs RT 295）没有差别；chunk 2048 也没有差别。结合
+§120.3 的账（chunk 4096 时 q8 线性 9.2 s、Q5 3.2 s、GDN 1.05 s 远大于 MoE），可以解释：**大 chunk
+下 MoE 已不是主项，RT 的收益要等 q8/q5/GDN 那些规模病修掉之后才会显现**。RT 因此保持 opt-in
+（默认关），作为大 chunk 路线的正确性已就绪的部件。
+
+### 124.5 下一轮
+
+1. 机器状态继续抖动 ⇒ 只做离线可验证的工作；
+2. 给 down mma16 做同样的 route-inner（当前 down 每层 4 个 slice × passes，chunk 2048 时 2 pass）；
+3. 大 chunk 的真瓶颈（q8 线性 9.2 s / Q5 3.2 s / GDN）需要单独剖析——但那是新的战役，先记录。

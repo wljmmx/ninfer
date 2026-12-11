@@ -1789,6 +1789,21 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="T1.12" checked>
+  <div class="body"><div class="t"><span class="id">T1.12</span><b>gate/up mma16 route-inner 变体：权重解码按 pass 摊销，数值逐位一致（opt-in）</b></div>
+  <div class="d">新 `gate_up_mma16_rt_kernel<GT>`（`NINFER_GGML_GROUPED_MMA16_RT=1`，默认关）：K block 外层、
+  权重 tile 解一次；内层 route pass 循环，每 pass 的 gate/up wmma 累加器常驻寄存器（kMaxPass=2，
+  更多 route 走 super-pass）。chunk 1024/2048/4096 的专家权重解码次数 = 1/1/2（旧内核 1/2/4）。</div>
+  <div class="ev"><b>逐位一致验证</b>：24-id（chunk1024）相同；PPL ctx512 2.645703/14.093349 相同；
+  PPL ctx2048 2.846334/17.224520 相同；2,062-token + chunk 2048（真走 2 pass）24-id 相同。
+  寄存器 208–210（仍 1 CTA/SM、无 spill）。<b>性能不可判定</b>：机器状态分钟级抖动（校准两次
+  3.44k/1.64k），同态样本 old 295 vs RT 295（chunk4096）、chunk2048 也无差 ⇒ 大 chunk 下 MoE 已非
+  主项（q8 线性 9.2s、Q5 3.2s、GDN 1.05s 才是），RT 待大 chunk 其它病态修掉后再测。下一步：down
+  也做 route-inner；记录大 chunk 的真瓶颈为新战役。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.92" checked>
   <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>
   <div class="d">为省 x staging 的跨 n-tile 重复，把 CTA 的 n 覆盖 32→64（两个权重相位共享 staged x）。
