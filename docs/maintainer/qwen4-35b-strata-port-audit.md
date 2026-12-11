@@ -2488,3 +2488,26 @@ tier 收敛到补集大小，prefill 提升到 447.6。
 `kRowsPerLane=128` 而 512 行不可用，需要降阈值），或改 GPU 直读 pinned alias；把它压到 ~2 ms 后
 freeze 模式才有望超过默认的 738 t/s。
 
+## 72. freeze ensure 22 ms/层：warm arena 禁止 in-place 寻址（2026-12-11 round 59）
+
+逐层计时（freeze + prefetch/second-chance off + arena 1024）：`ensure` 恒为 18–24 ms/层，default 为 2.0–2.2。
+
+源码定位：`host_expert_residency.h` 中
+
+```cpp
+static const bool warm_arena = std::getenv("NINFER_HOST_WARM") != nullptr ||
+                               std::getenv("NINFER_HOST_FREEZE") != nullptr;
+static const bool allow_direct = std::getenv("NINFER_HOST_COPY") == nullptr &&
+                                 !managed_even_in_place() && !warm_arena;
+```
+
+注释说明 warm/freeze 的放置就是 tier 槽位表，不能回落 in-place 寻址。于是 prefill 每层都要把 host 补集
+专家拷进池槽（~33 专家 × 0.88 MB × 双向 ≈ 58 MB），PCIe 有效 ~2.6 GB/s ≈ 22 ms。
+
+两种模式各缺一半：default 可 in-place 直读（ensure 2.2 ms）但 prefill 仍从文件流 19.5 GB；freeze 有
+RAM 常驻（文件读 144 MB）但不能直读、要拷贝。
+
+下一步：为 warm arena 增加 `NINFER_WARM_DIRECT=1`（发布设备可见 host 槽别名、GPU 内核走 host_* 腿，
+即 Strata 的 mapped resident complement）。成功后拷贝消失，freeze prefill 有望 ≥700 t/s 且保持低文件读；
+备选是把 CPU 半并行化（`NINFER_A8_ROWS_PAR` 的 `kRowsPerLane` 128→32）。
+

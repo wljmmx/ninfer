@@ -1005,6 +1005,24 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.60">
+  <div class="body"><div class="t"><span class="id">S1.60</span>freeze 剩余 22 ms/层已定位到设计选择：warm arena 明确禁用 in-place 寻址（allow_direct=false）</div>
+  <div class="d">逐层计时显示 freeze 的 <code>ensure</code> 恒为 18–24 ms（default 为 2.0–2.2），对照源码：
+  <code>host_expert_residency.h:527</code> 的 <code>allow_direct</code> 在 <code>NINFER_HOST_WARM</code> 或
+  <code>NINFER_HOST_FREEZE</code> 时**强制为 false**，注释写明“freeze mode 的整个放置就是 tier 里的槽位表，
+  不能回落到 in-place artifact addressing”。于是每个 prefill 层都要把 host 补集专家
+  <b>拷进池槽</b>（~33 专家 × 0.88 MB × 双向 ≈ 58 MB/层），PCIe 有效 ~2.6 GB/s ≈ 22 ms，正好对上。<br>
+  对比：default 模式恰好能用 in-place（host 别名）读，所以 ensure 只有 2.2 ms；但它 prefill 期间仍要
+  把整个专家集搬进池（文件读 19.5 GB → SSD 流式）。<b>两条路各缺一半</b>：default 有直读、缺 RAM 常驻；
+  freeze 有 RAM 常驻、缺直读。<br>
+  <b>下一步（已登记）</b>：给 warm arena 增加“发布设备可见的 host 槽别名 + GPU 内核读 host_* 腿”的模式
+  （Strata 的 mapped resident complement 做法），env 门控为 <code>NINFER_WARM_DIRECT=1</code>；成功则
+  ensure 的拷贝消失，freeze prefill 有望从 447.6 提到 ≥700 并保持 144 MB 文件读。备选：并行化 CPU 半
+  （A8_ROWS_PAR 阈值 128→32）。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
