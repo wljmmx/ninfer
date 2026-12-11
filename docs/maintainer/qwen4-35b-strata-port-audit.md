@@ -4609,3 +4609,43 @@ opt-in 组合（`NINFER_GGML_GROUPED_MMA16=1` 及其 RT）为已记录的 f16 �
 
 **目标未达成**。续作入口：§131.5（大 chunk QSA 几何、MoE 权重站定 + 层主序、decode 碎片融合）
 与三个决策点：mma16 默认化、decode 是否放弃逐位、安静机器时段。
+
+## 133. 用户决定落地：MMA16 默认 + decode 放弃逐位（2026-12-11）
+
+### 133.1 决定与实现
+
+| 决定 | 实现 |
+|---|---|
+| **MMA16 默认** | `apply_family_decode_defaults`：当 `NINFER_HOST_LEG_PREFILL` 存在时，
+`set_env_default("NINFER_GGML_GROUPED", "1")` + `set_env_default("NINFER_GGML_GROUPED_MMA16", "1")`
+（与 host freeze 同一限定范围；`=0` 仍可回退） |
+| **decode 放弃逐位** | 数值口径放宽：decode 路径允许改变 splits/归约顺序。已加 opt-in 测量臂
+`NINFER_QSA_DECODE_SPLITS=N`（强制短路径 split 数，仅改并行划分）作为第一项 decode 并行实验 |
+| 预填数值 | MMA16 默认后：24-token ids = `760 1156 369 9859 883 264 328 15 13 18 13 15 1 2243 314 2414 2512 328 16 15 17 19 1 471`；PPL **2.645703 / 14.093349** |
+
+健康窗口内实测（同日、改动前构建）：默认配置 4K prefill **3.69k tok/s**、decode 111.5；
+即 MMA16 默认化的收益与 opt-in 时一致（+35% prefill）。
+
+### 133.2 新的门禁口径（替代原"24-id 逐位 + PPL 14.465805"）
+
+| 项 | 口径 |
+|---|---|
+| 预填/整体 PPL | **2.645703 / 14.093349**（f16 算术，MMA16 默认） |
+| 24-token ids | 记录为 `760 1156 … 471`（确定性参照，不再要求与 f32 逐位） |
+| f32 回退路径（`NINFER_GGML_GROUPED_MMA16=0`） | 仍按旧口径 24-id 逐位 + PPL 14.465805 |
+| decode | 不再要求逐位；以 PPL 与功能正确性为准 |
+
+### 133.3 环境事故（阻塞本轮剩余测量）
+
+本轮开始后约 30 分钟，机器进入病态：**所有构建（含未改动的 HEAD）** 的 prefill 从 3.7k 掉到
+3–11 tok/s、decode 从 114 掉到 17–19；`engine ready` 从 3.2 s 涨到 8.5–9.0 s、pivot materialise
+从 1.4 s 涨到 3.5 s；GPU 显示 100% util / 2865 MHz / 10501 MHz mem / 仅 ~106 W（大量 stall），
+`ninfer` 进程 CPU 时间暴涨、working set ~32 GB、page faults 4 万/s。同一环境变量、同一二进制、
+改动前后都复现 ⇒ **环境问题**（主机内存/pinned 25 GiB 与页面抖动），不是代码回归。
+因此 `NINFER_QSA_DECODE_SPLITS` 的扫描未能完成，留待环境恢复后重测。
+
+### 133.4 环境恢复后的下一步（按顺序）
+
+1. 重启/静默窗口后用 protocol v2 复测基线（预期 prefill ≈3.7–3.8k、decode ≈111–116）；
+2. decode split 扫描（`NINFER_QSA_DECODE_SPLITS` 8/16/32/64，ctx 1024/4096），挑最优并行划分；
+3. 按 §128.4 继续 decode 内核工作（fuse / 并行），prefill 走大 chunk QSA 几何路线。

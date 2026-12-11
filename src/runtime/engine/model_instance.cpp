@@ -2507,8 +2507,16 @@ void apply_family_decode_defaults(EngineOptions& options,
     // 4K context in the host-leg resident configuration. The freeze mode also implies the host tier
     // and direct modes, so it is scoped to the configuration it was measured in; other streaming
     // configurations keep their own defaults. NINFER_HOST_FREEZE=0 disables it.
+    // User decision (2026-12-11): the f16 tensor-core MoE is the default for this family. The
+    // grouped prefill path and its mma16 arm are the measured 4K-prefill recipe (+35%: 2.82k ->
+    // 3.82k tok/s); the cost is the f16 arithmetic contract, so the group's old bit-exact 24-id
+    // gate no longer applies to prefill and PPL moves from 14.465805 to 14.093349. Scoped to the
+    // host-leg resident configuration the campaign measured; NINFER_GGML_GROUPED_MMA16=0 keeps the
+    // f32 grouped kernel available for an A/B, and NINFER_GGML_GROUPED=0 leaves the token path.
     if (std::getenv("NINFER_HOST_LEG_PREFILL") != nullptr) {
         set_env_default("NINFER_HOST_FREEZE", "1");
+        set_env_default("NINFER_GGML_GROUPED", "1");
+        set_env_default("NINFER_GGML_GROUPED_MMA16", "1");
     }
     set_env_default("NINFER_WINDOW_GRAPH", "1");
     set_env_default("NINFER_HOST_FILL_THREADS", "2");

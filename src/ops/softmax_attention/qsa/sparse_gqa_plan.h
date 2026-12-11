@@ -4,6 +4,7 @@
 #include "ninfer/ops/qsa.h"
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace ninfer::ops::detail::qsa {
 
@@ -43,6 +44,18 @@ inline SparseGqaPlan sparse_gqa_plan(int tokens, int batch, int kv_heads,
     const bool simt = visible <= 64;
     if (simt) splits = std::max(1, splits / 12);
     const int tiles = std::max(1, (int(std::min(visible, 2051u)) + 31) / 32);
+    // NINFER_QSA_DECODE_SPLITS forces the split count of the short (decode) path. The split count
+    // changes the online-softmax merge order, so this is a numeric-contract arm (allowed since the
+    // 2026-12-11 decision), used to measure how much parallelism the 1-query geometry is missing.
+    static const int split_override = [] {
+        const char* v = std::getenv("NINFER_QSA_DECODE_SPLITS");
+        if (v == nullptr || *v == '\0') { return 0; }
+        return static_cast<int>(std::strtol(v, nullptr, 10));
+    }();
+    if (split_override > 0) {
+        return {32, std::max(1, std::min(split_override, tiles)),
+                simt ? SparseGqaInstance::Simt : SparseGqaInstance::Mma, true};
+    }
     return {32, std::min(splits, tiles), simt ? SparseGqaInstance::Simt : SparseGqaInstance::Mma,
             true};
 }
