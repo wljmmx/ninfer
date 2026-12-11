@@ -2796,3 +2796,22 @@ bf16 圆整与容器对齐；**不是 PLE/dense 升精度**。Q8_0→q8_g32_fp16
 下一步：找到 staging 1024 MiB 的真实开关与 MTP 是否常驻（可省 ~0.93 GB）；留 ~1.5 GB 余量重测；
 若仍全 0，再查超 profile 座位的放置/寻址 bug。
 
+## 86. 全驻留反而更慢：prefill 不读常驻池（2026-12-11 round 73）
+
+cache 20300/20700 + `NINFER_PREFILL_GRAPH=0`、短 4K prompt：
+
+| 配置 | 驻留 | prefill | decode | 文件读 |
+|---|---|---|---|---|
+| 20300 | 30205/30720 | **87.5** | 26.9 | 20.1 GB |
+| 20700 | 30720/30720 | **12.0** | 17.1 | — |
+| default 19700 | 29260/30720 | 735 | 103–115 | 19.5 GB |
+
+关键结论：把 30205/30720 专家放进 VRAM 后，prefill 仍从文件流 ~20 GB/chunk（与 default 相同），速度却
+从 735 跌到 87.5。即 **prefill 的专家字节走 upload ring/staging 路径，不读常驻池地址表**（ffn.cpp:211
+注释记录过类似现象）。全驻留只剥夺了 staging/headroom 并引入 VRAM 超额（decode 崩塌、输出全 0），
+对 prefill 无收益。
+
+转向：要让 prefill 的 MoE 从常驻 ExpertCache 槽读取，才有机会把每 chunk 的 ~3.5 s 专家流降到 HBM 的
+~20 ms 量级，prefill 才可能进入数千 t/s。下一项：定位 prefill 专家路径的选择点（ffn prefill 分支 /
+upload ring vs 常驻槽），寻找 env 或代码开关。
+

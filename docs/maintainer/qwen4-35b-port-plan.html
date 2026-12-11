@@ -1270,6 +1270,25 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.74">
+  <div class="body"><div class="t"><span class="id">S1.74</span>全驻留反而更慢：prefill 87.5（30205 驻留）/12.0（30720）t/s，文件读仍 20 GB ⇒ prefill 专家路径根本不读常驻池，而是经 upload ring 重新流式读</div>
+  <div class="d">在 cache 20300/20700 + <code>NINFER_PREFILL_GRAPH=0</code>、短 4K prompt 下实测：<br>
+  · cache 20300（30205/30720 驻留）：prefill <b>87.5</b> t/s、decode 26.9、<code>cum ssd=20.1 GB</code>；<br>
+  · cache 20700（30720/30720）：prefill <b>12.0</b> t/s、decode 17.1。<br>
+  对比 default（19700）：prefill 735、decode 103–115、文件读 19.5 GB。<br>
+  即：把 30205/30720 专家放进 VRAM 之后，prefill 仍从文件流约 **19.5–20.1 GB/chunk**（与 default 几乎相同），
+  速度却从 735 掉到 87.5——说明 <b>prefill 的专家字节走的是 upload ring/staging 路径，而不是常驻池的
+  地址表</b>（ffn.cpp:211 的注释也记录过“prefill 明明 streamed 10 GiB”）。全驻留只是拿走了 staging/
+  headroom 的空间并引入 VRAM 超额（decode 崩塌/输出全 0），对 prefill 没有收益。<br>
+  ⇒ 这是一个重要转向：**不是“把专家放进 VRAM”就能让 prefill 变快，而是要让 prefill 的 MoE 从常驻池
+  读取**。若 prefill 能用上 19–20 GB 常驻专家（HBM ≈1 TB/s），每 chunk 的专家字节时间可从 3.5 s 降到
+  ~20 ms，prefill 才有机会进入数千 t/s 区间。<br>
+  下一项：定位 prefill 专家路径的选择点（ffn 的 prefill 分支 / upload ring 与 ExpertCache 常驻槽
+  之间的切换），找 env 或代码开关让 prefill 走常驻槽；这比继续折腾驻留尺寸更值得。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
