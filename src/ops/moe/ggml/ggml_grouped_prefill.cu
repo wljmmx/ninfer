@@ -356,73 +356,119 @@ __global__ void gate_up_grouped_kernel(const bf16* x, std::size_t x_col_elems, E
 
 // ------------------------------------------------------------------------------------------------
 // down grouped: CTA = (expert, H row tile) for one 512-column slice. The tile's down rows are
-// decoded once per K block and reused across the expert's routes; contributions are written
-// route-major so the reduce below can sum them in route order, exactly.
+// decoded once per K block and reused across two route chunks at a time; contributions are written
+// route-major so the reduce below can sum them in route order, exactly. A thread owns one n and
+// two m per chunk, so its four outputs share the single decoded w row of the kt (5 B/FMA).
 template <int DT>
 __global__ void down_grouped_kernel(const bf16* gated, ExpertBank bank_d, const std::int32_t* order,
                                     const std::int32_t* offsets, float* contrib, int hidden,
                                     int intermediate, int top_k, int slice_base, int slice_cols,
                                     int slice_tiles) {
     extern __shared__ unsigned char smem[];
-    float* wd = reinterpret_cast<float*>(smem);
-    float* gs = wd + kNtile * kTileStride;
-    float* acc = gs + kMchunk * kTileStride;
-    const int expert  = blockIdx.x;
-    const int tile    = blockIdx.y;
-    const int n0      = blockIdx.y * kNtile;
-    if (blockIdx.z != 0) { return; }
-    const int begin = offsets[expert];
-    const int end   = offsets[expert + 1];
-    for (int m0 = begin; m0 < end; m0 += kMchunk) {
-        const int mc = min(kMchunk, end - m0);
-        for (int i = threadIdx.x; i < kMchunk * kNtile; i += blockDim.x) { acc[i] = 0.0f; }
+    float* wd   = reinterpret_cast<float*>(smem);
+    float* gs0  = wd + kNtile * kTileStride;
+    float* gs1  = gs0 + kMchunk * kTileStride;
+    int* route_sm = reinterpret_cast<int*>(gs1 + kMchunk * kTileStride);
+    int* rt0    = route_sm;
+    int* rt1    = route_sm + kMchunk;
+
+    const int expert   = blockIdx.x;
+    const int n0       = blockIdx.y * kNtile;
+    const int begin    = offsets[expert];
+    const int end      = offsets[expert + 1];
+    const int lane_n   = threadIdx.x & (kNtile - 1);
+    const int m_lo     = threadIdx.x >> 5;
+    const int dn_bytes = bank_d.type_bytes;
+    const float4* wdp = reinterpret_cast<const float4*>(wd + lane_n * kTileStride);
+    const float4* g0a = reinterpret_cast<const float4*>(gs0 + m_lo * kTileStride);
+    const float4* g0b = reinterpret_cast<const float4*>(gs0 + (m_lo + 8) * kTileStride);
+    const float4* g1a = reinterpret_cast<const float4*>(gs1 + m_lo * kTileStride);
+    const float4* g1b = reinterpret_cast<const float4*>(gs1 + (m_lo + 8) * kTileStride);
+
+    for (int m0 = begin; m0 < end; m0 += 2 * kMchunk) {
+        const int mc0   = min(kMchunk, end - m0);
+        const int mc1   = min(kMchunk, max(0, end - m0 - kMchunk));
+        const bool has1 = mc1 > 0;
+        for (int i = threadIdx.x; i < mc0; i += blockDim.x) { rt0[i] = order[m0 + i]; }
+        if (has1) {
+            for (int i = threadIdx.x; i < mc1; i += blockDim.x) {
+                rt1[i] = order[m0 + kMchunk + i];
+            }
+        }
         __syncthreads();
+
+        float a0g = 0.0f, a0h = 0.0f, a1g = 0.0f, a1h = 0.0f;
         for (int kt = 0; kt < intermediate / kBlock; ++kt) {
-            for (int idx = threadIdx.x; idx < mc * kBlock; idx += blockDim.x) {
-                const int m    = idx / kBlock;
-                const int kk   = idx % kBlock;
-                const int route = order[m0 + m];
-                gs[m * kTileStride + kk] = __bfloat162float(
-                    gated[std::size_t(route) * intermediate + kt * kBlock + kk]);
+            for (int m = 0; m < mc0; ++m) {
+                const std::size_t src = std::size_t(rt0[m]) * intermediate +
+                                        std::size_t(kt) * kBlock;
+                for (int kk = threadIdx.x; kk < kBlock; kk += blockDim.x) {
+                    gs0[m * kTileStride + kk] = __bfloat162float(gated[src + kk]);
+                }
+            }
+            if (has1) {
+                for (int m = 0; m < mc1; ++m) {
+                    const std::size_t src = std::size_t(rt1[m]) * intermediate +
+                                            std::size_t(kt) * kBlock;
+                    for (int kk = threadIdx.x; kk < kBlock; kk += blockDim.x) {
+                        gs1[m * kTileStride + kk] = __bfloat162float(gated[src + kk]);
+                    }
+                }
             }
             for (int idx = threadIdx.x; idx < kNtile * 4; idx += blockDim.x) {
                 const int r    = idx / 4;
                 const int span = idx - r * 4;
                 const auto* d  = expert_row(bank_d, expert, slice_base + n0 + r) +
-                                std::size_t(kt) * bank_d.type_bytes;
+                                std::size_t(kt) * dn_bytes;
                 decode_block_span<DT>(d, span, wd + r * kTileStride + span * 64);
             }
             __syncthreads();
-#pragma unroll 4
-            for (int t = threadIdx.x; t < kMchunk * kNtile; t += blockDim.x) {
-                const int m = t / kNtile;
-                const int n = t % kNtile;
-                if (m >= mc) { continue; }
-                const float4* wp = reinterpret_cast<const float4*>(wd + n * kTileStride);
-                const float4* gp = reinterpret_cast<const float4*>(gs + m * kTileStride);
-                float dot = 0.0f;
+
+            const bool ok0a = m_lo < mc0;
+            const bool ok0b = m_lo + 8 < mc0;
+            const bool ok1a = has1 && m_lo < mc1;
+            const bool ok1b = has1 && m_lo + 8 < mc1;
+            if (mc0 == kMchunk && mc1 == kMchunk) {
+                float d0a = 0.0f, d0b = 0.0f, d1a = 0.0f, d1b = 0.0f;
 #pragma unroll
                 for (int kk = 0; kk < kBlock / 4; ++kk) {
-                    const float4 a = gp[kk];
-                    const float4 b = wp[kk];
-                    dot = fmaf(a.x, b.x, dot);
-                    dot = fmaf(a.y, b.y, dot);
-                    dot = fmaf(a.z, b.z, dot);
-                    dot = fmaf(a.w, b.w, dot);
+                    const float4 wv = wdp[kk];
+                    d0a = fma4(g0a[kk], wv, d0a);
+                    d0b = fma4(g0b[kk], wv, d0b);
+                    d1a = fma4(g1a[kk], wv, d1a);
+                    d1b = fma4(g1b[kk], wv, d1b);
                 }
-                acc[t] += dot;
+                a0g += d0a; a0h += d0b; a1g += d1a; a1h += d1b;
+            } else if (ok0a || ok0b || ok1a || ok1b) {
+                float d0a = 0.0f, d0b = 0.0f, d1a = 0.0f, d1b = 0.0f;
+#pragma unroll
+                for (int kk = 0; kk < kBlock / 4; ++kk) {
+                    const float4 wv = wdp[kk];
+                    if (ok0a) { d0a = fma4(g0a[kk], wv, d0a); }
+                    if (ok0b) { d0b = fma4(g0b[kk], wv, d0b); }
+                    if (ok1a) { d1a = fma4(g1a[kk], wv, d1a); }
+                    if (ok1b) { d1b = fma4(g1b[kk], wv, d1b); }
+                }
+                a0g += d0a; a0h += d0b; a1g += d1a; a1h += d1b;
             }
             __syncthreads();
         }
-        for (int idx = threadIdx.x; idx < mc * kNtile; idx += blockDim.x) {
-            const int m = idx / kNtile;
-            const int n = idx % kNtile;
-            const int route = order[m0 + m];
-            contrib[std::size_t(route) * slice_cols + n0 + n] = acc[m * kNtile + n];
+
+        const int steps = 1 + int(has1);
+        for (int c = 0; c < steps; ++c) {
+            const int mc   = c == 0 ? mc0 : mc1;
+            const int* rt  = c == 0 ? rt0 : rt1;
+            const float va = c == 0 ? a0g : a1g;
+            const float vb = c == 0 ? a0h : a1h;
+            if (m_lo < mc) {
+                contrib[std::size_t(rt[m_lo]) * slice_cols + n0 + lane_n] = va;
+            }
+            if (m_lo + 8 < mc) {
+                contrib[std::size_t(rt[m_lo + 8]) * slice_cols + n0 + lane_n] = vb;
+            }
         }
         __syncthreads();
     }
-    (void)tile;
     (void)hidden;
     (void)slice_tiles;
 }
@@ -580,8 +626,9 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
     }
 
     const int slice_tiles = kDownSlice / kNtile;
-    const int down_smem   = (kNtile * kTileStride + kMchunk * kTileStride) * int(sizeof(float)) +
-                         kMchunk * kNtile * int(sizeof(float));
+    const int down_smem   = (kNtile * kTileStride + 2 * kMchunk * kTileStride) *
+                                int(sizeof(float)) +
+                        2 * kMchunk * int(sizeof(int));
     const int* coef_i = static_cast<const int*>(nullptr);
     (void)coef_i;
     const float* coef = static_cast<const float*>(coefficients.data);

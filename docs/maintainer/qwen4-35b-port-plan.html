@@ -1550,6 +1550,20 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="S1.90" checked>
+  <div class="body"><div class="t"><span class="id">S1.90</span><b>down 换成两 chunk 寄存器块：0.90 → 0.74 ms，prefill 1.20k（graph）</b></div>
+  <div class="d">down 与 gate/up 同型（6 B/FMA）：两个 route-chunk 一次 pass，每线程 4 个累加器共享同一
+  行 w（5 B/FMA），权重每 kt 只解码一次，route id 提 smem，整块对走无分支快路径；smem 66,688 B、
+  78/63 regs、0 spill；同样遵守 §106.2 的"每 kt 一次舍入"契约。</div>
+  <div class="ev"><b>实测</b>（同状态 nsys）：down 0.90→<b>0.74 ms</b>（×1.22）、0.77→<b>0.68 ms</b>；
+  prefill no-graph <b>1120–1180</b>、graph <b>1200 tok/s</b>；24-id match、PPL 14.465805 不变。
+  <b>构成</b>：attention 759 ms（<b>55%</b>）&gt; gate/up 283（20%）&gt; down 229（17%）。
+  剩余 grouped 内杠杆只有 x/gated staging 的跨 n-tile 重复（~10% 量级，需 n 覆盖扩到 64 + 两相解码）
+  ⇒ 2k+ 必须转向 QSA attention 与 host 侧。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>
   <div class="d">同一 binary 跑仓库既有 qwen4exp 系参考 artifact

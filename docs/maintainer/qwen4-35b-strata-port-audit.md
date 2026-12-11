@@ -3331,3 +3331,36 @@ attention 742 ms（52%）> gate/up 292 ms（20%）> down 270 ms（19%）。gate/
   10–20%（down 每 kt 只有 1 行 w，比率 6 B/FMA → 5 B/FMA）；
 - x staging 的去重（同一 token 的 x 行被 16 个 n-tile 重复 staging）与 host 侧仍是另外两项；
 - 2k+ 仍必须动 QSA attention。
+
+## 107. down 也换成两 chunk 寄存器块：down 0.90→0.74 ms，prefill 1.20k（2026-12-11 round 92）
+
+### 107.1 改动
+
+down 与 gate/up 同型（每线程一个 n、两个 m；旧映射每 float4 步 1 行 w + 2 行 gated = 6 B/FMA）。
+照 §106 的形状改：**两个 route-chunk 一次 pass**，每线程 4 个累加器共享同一行 w（5 B/FMA），
+权重每个 kt 只解码一次；route id 提到 smem（+128 B）；常见整块对走无分支快路径，尾块走 guard
+慢路径；smem 66,688 B（wd 33.3 KB + 两块 gated 33.3 KB + route id）。ptxas：down<1> 78 / down<2>
+63 regs、0 spill。数值同样保持"每 kt 一个 dot 链 + kt 末 acc += dot"（§106.2 的契约）。
+
+### 107.2 实测（同状态 nsys）
+
+| 项 | round 91 | round 92 |
+|---|---|---|
+| down_grouped<2> 均值 | 0.90 ms | **0.74 ms**（×1.22） |
+| down_grouped<1> 均值 | 0.77 ms | **0.68 ms**（×1.13） |
+| gate_up_grouped<0> / <1> | 3.47 / 3.93 ms | 3.42 / 3.71 ms（未动，状态噪声内） |
+| QSA（两个变体） | 51.3 / 22.9 ms | 53.3 / 22.6 ms（未动） |
+| prefill（2576-token，no-graph） | 1100–1170 tok/s | **1120–1180 tok/s** |
+| prefill（默认 CUDA Graph） | 1130 | **1200 tok/s** |
+| 24-id / PPL | match / 14.465805 | **match / 14.465805** |
+
+### 107.3 现在的账与天花板
+
+同一 trace：attention **759 ms（55%）** > gate/up 283 ms（20%） > down 229 ms（17%）。
+MoE 两个内核都已经落在"共享内存带宽 × 每拍 16/32 FMA"的账上；grouped 内核内剩下的结构性低效只剩
+**x / gated staging 的跨 n-tile 重复**：每个 expert 的 x 行被 16 个 n-tile 各 stage 一遍
+（down 的 gated 同理，还被 4 个 slice 再乘 4）。把 CTA 的 n 覆盖扩到 64（权重分两相解码、x 只
+stage 一次）理论上是 next，但会再吃掉 barrier 与代码复杂度，收益 ~10% 量级。
+
+结论：**grouped prefill 从本轮起点的 1070 → 1120–1200 tok/s；相对 735 是 1.5–1.6×；再往上要
+attention（55%）与 host 侧**，grouped 内核的边际杠杆已进入 ±10% 区间。
