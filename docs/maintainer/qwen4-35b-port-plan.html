@@ -1072,6 +1072,24 @@ a:hover{text-decoration:underline}
   <span class="chip wip">进行中</span>
 </div>
 
+<div class="item">
+  <input type="checkbox" data-id="S1.64">
+  <div class="body"><div class="t"><span class="id">S1.64</span>EXPERT_FREEZE 扫描：0 会把 prefill 推到 584.8 但<strong>丢失常驻</strong>（文件读回到 19.5 GB）；稳健最优点仍是 arena 4096 + fill16（573.9，144 MB）</div>
+  <div class="d"><b>freeze 窗口扫描</b>（arena 4096 + fill16 + prefetch/second-chance 关）：<br>
+  · <code>NINFER_EXPERT_FREEZE=0</code>：prefill 582.7–584.3，ensure 8.5 ms/层，decode 70–78 —— 但最终
+  <code>cum ssd=19.56 GB</code> ⇒ 实际退化成流式（page cache 供数），RAM 常驻失效；<br>
+  · <code>=1</code>：prefill 33.9（cpu 634 ms/层，路由被推到 CPU 半）；<code>=3/5/8</code>：decode 崩到 34–78；
+  <code>=16/40</code>：prefill ~585、decode 70；<br>
+  · 不设该变量（动态窗口）：prefill <b>573.9</b>、decode 68.8–79.8、<b>cum ssd=144 MB</b>、24-id match。<br>
+  <b>结论</b>：<code>EXPERT_FREEZE=0</code> 的高分是“放弃常驻、回到依赖 page cache 的流式”换来的，
+  冷缓存时会退化到 22–53 t/s；<b>稳健推荐配置</b>仍是不设 EXPERT_FREEZE：
+  <code>HOST_FREEZE=1, ARENA_MB=4096, PREFETCH=0, WARM_SECOND_CHANCE_SLOTS=0,
+  HOST_PREFETCH_SLOTS=0, HOST_FILL_THREADS=16</code> ⇒ prefill 573.9、decode ~69–80、144 MB、24-id 逐位。
+  fill>16、arena>4096 均无收益。下一步：把 144 MB 常驻与 585 t/s 的窗口收益合并（一次性预载/静态布置），
+  并修复 split 路径 graph capture 恢复 decode。</div></div>
+  <span class="chip wip">进行中</span>
+</div>
+
 <div class="item done">
   <input type="checkbox" data-id="S1.26" checked>
   <div class="body"><div class="t"><span class="id">S1.26</span>参考实测：同引擎跑 qwen4exp 系 artifact 79.2 t/s；GGML 路径 67.6 t/s</div>

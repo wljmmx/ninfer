@@ -2584,3 +2584,22 @@ decode 68–80 t/s（no-graph）、24-id **match=True**、累计文件读 **144 
 剩余差距：每层 host fill ~14.5 ms；freeze 模式强制 no-graph 使 decode 损失 ~25%。下一步：一次性预载/
 静态布置消除 per-layer fill + 修复 split 路径的 graph capture 以恢复 decode。
 
+## 76. EXPERT_FREEZE 扫描与最优配置修正（2026-12-11 round 63）
+
+arena 4096 + fill16 + prefetch/second-chance 关：
+
+| `NINFER_EXPERT_FREEZE` | prefill | decode | ensure | 最终文件读 |
+|---|---|---|---|---|
+| 0 | 582.7–584.8 | 70–78 | 8.5 ms/层 | **19.56 GB**（常驻失效） |
+| 1 | 33.9 | — | 9.4（cpu 634 ms/层） | — |
+| 3 / 5 / 8 | 126.5 / 582.9 / 586.0 | decode 34–78 | ~8.2 | — |
+| 16 / 40 | 585.3 / 586.3 | 69.9 / 70.1 | ~8.1 | — |
+| 不设（动态窗口） | **573.9** | 68.8–79.8 | 14.5 | **144 MB** |
+
+`EXPERT_FREEZE=0` 的更高 prefill 来自放弃 RAM 常驻、回到 page-cache 流式（最终 19.56 GB），冷缓存时会
+退化到 22–53 t/s。因此稳健最优仍为不设 EXPERT_FREEZE 的配置（prefill 573.9、decode 68.8–79.8、
+144 MB、24-id match）；fill>16、arena>4096 无收益。
+
+下一步目标：把“144 MB 常驻”与“585 t/s 窗口行为”合并（一次性预载/静态布置消除 per-layer fill），
+并修复 split 路径的 graph capture 以恢复 decode（当前 no-graph 损失 ~25%）。
+
