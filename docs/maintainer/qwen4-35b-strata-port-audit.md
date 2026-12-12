@@ -5649,3 +5649,35 @@ r64_t96、r48_t64、r32_t64、r96_t96、r128_t64、r128_t80、r32_t96），单�
 - 长上下文 PPL（ctx4096/stride2048）：**22.372624**，三次连测 + Slices=2 对照均为同值（确定性）；
   与改动前的 22.264098 相差 +0.5%，来自小链 tile（16 key）改变了 online-softmax 的分组累加顺序，
   属预期内的数值漂移，短上下文门禁与 id 均未受影响。
+
+## 156. 行动项 3 第一步：hc 的 32x32 folded up-mix 在 sm_89 上中性（round 142）
+
+### 156.1 结构
+
+hc（四流 hyper-connection）的 per-layer 成本在 4K prefill 里是
+`mix::up_mma_mix` 36.1ms（324 次×111µs）+ `combine_vector` 11.2 + `norm` 8.2 = **55.5ms**。
+`plan.cpp` 的 route 表是按 TMA（sm_90）机型标定的；sm_89 上 TMA 路由被重映射：
+
+- Down：TMA 系列 → `Split8x32`
+- Up：`TmaFolded16x64` → **`Folded16x16`**（`Folded32x32` 只有 token 33–64 的 route 用）
+
+4K prefill 的 columns=2048 落在 `TmaFolded16x64` route ⇒ 实际跑的是 16x16 折叠（每个 16-token
+tile 重读一次四流 Up 权重）。
+
+### 156.2 实验与结果
+
+`NINFER_HC_SM89_UP32=1` 把该 route 映射到已编译的 `Folded32x32`（权重复用×2、CTA 数÷2）：
+
+| 臂 | 4K prefill |
+|---|---|
+| 默认（16x16） | 11,300 / 11,300 |
+| 32x32 | 11,300 / 11,200 |
+
+**中性**（±0.5% 内）：说明这条 route 在 2048 token 下不是权重带宽受限（L2 已吸收），或 Down 侧
+`Split8x32` 才是主要成本。env 臂已回退。
+
+### 156.3 结论与下一步
+
+- hc 的 Up 折叠形态**不是**可调收益点；
+- 剩余方向：把 `mix+combine` 的 4 次/层 launch 合并成更少的 kernel（需改 op 层），或评估 Down 侧
+  `Split8x32` 的 split-K 参数；再往后是 MoE/GDN 长期项。
