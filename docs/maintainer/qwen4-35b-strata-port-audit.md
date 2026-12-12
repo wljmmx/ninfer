@@ -5093,3 +5093,51 @@ MIT）：`git fetch` 成功，main 从 `3c18849d1`（0.1.78）更新到 **`7db50
 - 交付产物保持 GGUF 原块（§15 红线）；上述移植全部"读原块"，不做重新量化；
 - q4native 参考产物继续保留在 `R:\model\qwen4_35b_a3b\_wtest\`，用于 12.5k/220 路线的对照；
 - Strata 源码只在外部参照路径，不复制进仓库（MIT 许可，若需 vendor 再加 LICENSE 说明）。
+
+## 143. D1 第一版（warp-CTA MMVQ decode）负结果与修正（round 130）
+
+### 143.1 实现（已回退）
+
+按上游 `native_q4_k_mmvq_kernel` 的形态给 GGML 块专家加了一个 opt-in decode 调度
+（`NINFER_GGML_MMVQ=1`）：
+
+- 激活整行每层量化一次到 q8_1 静态缓冲（不再每 CTA 重量化），符号位/dot 复用现有
+  `ggml_native_q8.cuh` 的 llama.cpp 同源 vec_dot；
+- gate/up：`grid=(intermediate/4, tokens*top_k)`、128 线程，一个 warp 负责一行 gate + 一行 up，
+  直接写 SwiGLU 产物；down：同样一行一个 warp 写 per-route 贡献，再一个小 kernel 按 top_k 归约；
+- 目标：把 decode MoE 的 4.96 ms/token 压下去。
+
+### 143.2 实测（交付产物，同窗口 A/B）
+
+| 臂 | decode |
+|---|---|
+| base（v2 标量路径） | 90.8 / 90.8 |
+| `NINFER_GGML_MMVQ=1` | **86.2 / 86.4（更慢）** |
+
+原因分析：
+1. warp-per-row 让每条 dot 只有 32 lane 的 ILP，而多出来的 CTA 并没有摊薄**每行 8 个 144 B 块**
+   的串行解码；
+2. 每层多出 quantize + combine 两次 launch 和 **5 MB/token** 的 contrib 写读流量（8 路由 ×
+   2048 float × 2 × 40 层），把收益吃掉；
+3. 真正的差距不在调度：K-quant 块解码（256 值/144 B、12 字节 scale）比 groupwise（q4_g64）每字节
+   多约 2 倍解包工作，这是精度路线的硬成本。
+
+### 143.3 修正后的判断
+
+- 现有 native q8 路径的全部变体（down mode 0–3、线程/tile 扫描）在交付产物上都是 90–91，
+  **与 v2 标量路径同速** ⇒ 精度路线的 decode 要靠"新的 grouped 解码内核形态"（上游
+  `native_gu_kernel`/`native_down_kernel` 的 group-table 设计，一个 CTA 服务一组行的多 token），
+  而不是把单行 dot 换个调度；这需要 group 表与 per-route 贡献的完整移植，下一轮做；
+- 交付产物的 decode 目标 180 与 q4native 的 179.5 是同一量级，但 K-quant 块解码的每字节成本更高，
+  **180 在精度路线可能是一个"需要新内核族"的长期目标**（这点先记录，避免把端口当速胜）；
+- q4native 路线（12.5k / 220）的差距在 groupwise 内核的调优（上游官方 3.6-35B 同几何 225.9 t/s
+  证明 groupwise 可以达到），优先级应高于 K-quant 端口。
+
+### 143.4 下一步（按用户路线）
+
+1. **q4native 12.5k/220**：先 profile q4native decode/prefill 的 groupwise 内核（当前 179.5/9.9k），
+   对照上游 `q4s_expert.cu`/`s2_expert_grouped.cu`/`native_gu_kernel` 的调度，移植/重写 groupwise
+   decode（目标 +20%）与 prefill（目标 12.5k）；
+2. **精度路线 9k/180**：先移植 prefill `moe_f16_kq.cu`（保精度 prefill，4.02k → 目标 9k 是 2.2×，
+   但 4K prefill 的 GPU 时间只占 ~25%，主要瓶颈在 host 编排，端到端要靠 prefill 主序 + 上传流水），
+   decode 侧按上述 grouped 形态重做。
