@@ -5839,3 +5839,33 @@ fp8（codes+scales 4KB 级）并用 **fp8 mma 直接消费**（或在 ldmatrix �
 
 ⇒ 稀疏 attention 在现有结构下的优化到此为止（当前 2.81ms/层 vs dense 1.27 的差距，短期内不
 再尝试）；12.5k 路线转向：hc op 融合（55.5ms）与 MoE（103ms）两个整块。
+
+## 161. 行动项 4 第一步：MoE 已有开关的扫描（round 146）
+
+4K prefill 单跑（基线同窗 11.1–11.3k）：
+
+| 开关 | prefill | 结论 |
+|---|---|---|
+| `NINFER_MOE_ROW_BLOCK=32` | 11,100 | 中性 |
+| `NINFER_MOE_ROW_BLOCK=64` | 10,900 | 中性 |
+| `NINFER_MOE_ROW_BLOCK=128` | 11,100 | 中性 |
+| `NINFER_GGML_GROUPED_H2048=1` | 10,900 | 中性 |
+| `NINFER_GGML_GROUPED_MMA=1` | **10,100（−10%）** | 更慢 |
+| `NINFER_MOE_INT8_MMA=1`（§158.1） | 中性 | 条件不满足（GGML 块专家）|
+
+⇒ q4native 的 MoE（GGML 块专家 + groupwise integer 内核）在现有开关面**没有可测收益**；`grouped_mma`
+变体更慢。MoE 的 103ms 只能从 kernel 结构（job 大小/分组策略/权重驻留）上改，属长期项。
+
+## 162. 阶段收口（round 147）
+
+四项行动全部走完可达范围：
+
+| 项 | 最终结论 |
+|---|---|
+| 1. QSA 投影 q8 schedule | closed（负结果）|
+| 2. 稀疏 attention | **+8.4%（小链）+2.6%（单切片）已提交**；多 query CTA −15%、32-key −10% 等负结果；结构上限已证（fp8 KV 需新内核族）|
+| 3. hc 三件套 | 计划层双向证伪；剩 op 层融合（未做，需改 `gated_residual` kernel 结构）|
+| 4. MoE/GDN | 开关面全部中性或更慢（§161）；kernel 结构调优属长期项 |
+
+提交态：4K prefill **11.2–11.3k**（起点 9.63–9.91k，+15%），decode 174–176.5，门禁不变
+（24-id、PPL 14.046418、长上下文 22.372624）。
