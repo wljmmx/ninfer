@@ -5502,3 +5502,39 @@ GPU kernel：2,517 次、总时长 **85.3 ms**、span 2,631 ms。
 2. 后台 fill 线程在"全驻留"产物上仍在做 1,176 次 copy + 318 次 sync：确认这些 copy 是否是
    **无用功**（全驻留时没有 host tier 需要填充），若是则关掉可减少 PCIe/CPU 争用（对 prefill 的
    影响在噪声内，但可降低机器抖动敏感性）。
+
+## 152. 真实 4K prefill 的 GPU 账（ASCII 4K prompt，当前小链构建）（round 138）
+
+之前 nsys 的 prompt 被 shell 截断到 3.9K 字符（≈1K token），所以 85ms 的 kernel 总时长是 1K
+prefill 的账。改用 ASCII 4K prompt（20,699 字符，~4022 token）重测：
+
+- **kernel 类型 83、launches 6,781、GPU 总时长 397.1 ms**；prefill wall ≈ 370–405ms ⇒ **prefill 是
+  GPU-bound（利用率 ~100%）**，"host-bound" 的说法作废。
+- API 汇总里 318 次 event sync 仍是后台 fill 线程（§151），不在关键路径。
+
+### 152.1 Top GPU 内核（4K，chunk 2048，小链几何）
+
+| 内核 | GPU ms | 次数 | 均摊 µs | 说明 |
+|---|---|---|---|---|
+| `grouped_q4_gate_up`（MoE gate/up） | **56.8** | 80 | 710 | 40 层 × 2 chunk |
+| **`sparse_gqa_mma<N16,W1>`** | **51.2** | 20 | 2,560 | QSA 稀疏 attention |
+| `q8_a16_mma` 各变体 | 43.4 + 10.9 + 9.2 + 7.2 = **70.7** | 350 | 200 | 各类 q8 投影 |
+| **`hc::mix::up_mma_mix`** | **36.1** | 324 | 111 | hc 四流修正，约 4 次/层 |
+| `grouped_integer_down`（MoE down） | **26.3** | 80 | 329 | |
+| `bf16_a16_mma`（含 epilogue） | 20.4 | 160 | 127 | |
+| `Q5Mma`（lm_head 类） | 14.6 | 60 | 244 | |
+| 另一 `SparseGqaArguments` 内核（N=64） | 13.1 | 10 | 1,306 | 另一条 QSA/dense 路径 |
+| `ControlChunk`（GDN chunked） | 13.6 | 180 | ~75 | |
+| 其余（gather/q8 小核/…） | ~75 | | | |
+
+**结构账**：MoE ≈ **92 ms（23%）**、QSA attention ≈ **64 ms（16%）**、q8 投影 ≈ 71–80 ms、hc 修正
+36 ms、GDN chunked ~20 ms、其余 ~50 ms。⇒ 12.5k 目标（0.322s）需要再砍 **~75 ms**。
+
+### 152.2 下一阶段（按 GPU 账排序）
+
+1. **QSA attention 51 ms**：小链几何已把旧 8.0→3.9ms/层，继续（多 query CTA / reduction 出 smem）
+   目标再砍一半 ⇒ −25 ms；
+2. **q8 投影 ~71 ms**：合并 launch、查是否存在可融合的相邻投影（同一 token 的 q/k/v/gate）；
+3. **hc::mix 36 ms（324 次 × 111µs）**：四流修正的 kernel 合并/调优，潜在 −10–15 ms；
+4. **MoE 92 ms**：weight-stationary / grouped 调优，长期项；
+5. GDN 的 `ControlChunk` 与其余小核 −10 ms 量级。
