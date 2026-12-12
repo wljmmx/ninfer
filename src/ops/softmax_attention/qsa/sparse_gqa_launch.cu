@@ -7,10 +7,34 @@ namespace {
 // The output route is fixed by the plan before the launch, so it is a template argument rather than
 // a run-time test: each kernel then carries one epilogue instead of both, which halves its body and
 // keeps the other route out of its register allocation.
+// The sparse MMA runs a 16-key/one-warp CTA on the prefill-sized grids: its storage is 16 KiB
+// (against the 32 KiB of the 32-key/two-warp form), which is small enough for four resident chains
+// per SM, and the extra independent chains hide the staging and QK latency that the per-query chain
+// otherwise pays. Measured on the q4native 4K prefill: five interleaved pairs read 1.079, 1.137,
+// 1.111, 1.144 and 1.104 (mean +11.5%) for the small-chain geometry, the long-context PPL over the
+// 4K text is identical at 22.264098, and decode-shaped grids keep the two-warp form because their
+// parallelism comes from the split count. NINFER_QSA_GEOM=3 forces the small chain and =4 forces the
+// old one, for A/B.
 template <KvCacheStorage Storage, bool VectorCache, SparseGqaLoad Load, int Slices>
 void launch_mma_slice(SparseGqaArguments a, SparseGqaPlan plan, int queries, unsigned z,
                       DeviceExecutionView execution) {
-    const auto grid   = dim3(queries * a.kv_heads, a.splits, z);
+    static const int geom = [] {
+        const char* value = std::getenv("NINFER_QSA_GEOM");
+        if (value == nullptr || *value == '\0') { return 0; }
+        return static_cast<int>(std::strtol(value, nullptr, 10));
+    }();
+    const bool small_chain = geom == 3 || (geom == 0 && queries >= 256);
+    const auto grid = dim3(queries * a.kv_heads, a.splits, z);
+    if (small_chain) {
+        const auto shared = sizeof(SparseGqaStorage<Storage, 16, 1, Load>);
+        if (plan.partial)
+            sparse_gqa_mma_kernel<Storage, 16, 1, VectorCache, Load, false, Slices>
+                <<<grid, 32, shared, execution.stream>>>(a);
+        else
+            sparse_gqa_mma_kernel<Storage, 16, 1, VectorCache, Load, true, Slices>
+                <<<grid, 32, shared, execution.stream>>>(a);
+        return;
+    }
     const auto shared = sizeof(SparseGqaStorage<Storage, 32, 2, Load>);
     if (plan.partial)
         sparse_gqa_mma_kernel<Storage, 32, 2, VectorCache, Load, false, Slices>

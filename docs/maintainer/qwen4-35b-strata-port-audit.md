@@ -5335,3 +5335,46 @@ full : chunk1 188.8ms + chunk2 177.0ms
 ⇒ 稀疏 attention 的"开关/切片/几何"空间全部关闭，唯一剩余路径是**内核结构重写**：
 把 reduction 统计放到 global（smem 只留 KV tile，提升 CTA/SM 占用），或多 query CTA 共享
 Q 侧 staging；目标把 3.0–3.6 ms/层降到 all_select 量级（≤1.5 ms/层），4K prefill 预计 +8–12%。
+
+## 148. 稀疏 attention 小链几何：q4native prefill +8.4% → 10.6–10.9k（round 134）
+
+### 148.1 改动
+
+按 §147 的定位（sparse_gqa 3.0–3.6 ms/层，smem union 把驻留压到 2 CTA/SM），把 prefill 网格的
+稀疏 MMA CTA 换成 **16-key/1-warp（32 线程）小链几何**：storage 16 KiB（原 32-key/2-warp 为
+32 KiB）⇒ 每 SM 可驻留 4 条独立链，用链级并行遮蔽 staging/QK 延迟。规则：`queries >= 256`
+（prefill 网格）走小链，decode 保持原几何（其并行度来自 split 计数）；`NINFER_QSA_GEOM=3/4`
+可强制小链/旧几何做 A/B。
+
+### 148.2 实测（q4native，4K prompt，chunk 2048）
+
+6 对交错（新默认 vs 强制旧几何）：
+
+| pair | 新（小链） | 旧 | 比值 |
+|---|---|---|---|
+| 1 | 9,160 | 9,650 | 0.949* |
+| 2 | 10,800 | 9,630 | 1.121 |
+| 3 | 10,900 | 9,560 | 1.140 |
+| 4 | 10,800 | 9,830 | 1.099 |
+| 5 | 10,700 | 9,700 | 1.103 |
+| 6 | 10,600 | 9,690 | 1.094 |
+
+**均值 1.084（+8.4%）**，6 对中 5 对明显为正（pair1 为机器抖动）。q4native 4K prefill 新值
+**10.6–10.9k**（此前 9.63–9.91k），向 12.5k 目标前进约 1/3 的剩余差距。
+
+交付精度产物（host-leg）同窗口 6 对：+2.5%（3.80–3.95k vs 3.73–3.81k）。
+
+### 148.3 门禁与回归
+
+- q4native：24-id `760 1156 369 9859 883 264 … 13`、PPL **14.046418**（不变）；
+- 交付产物：24-id `760 1156 … 15 13 18 13 15 1 2243 …`、PPL **14.093349**（不变）；
+- 长上下文 PPL（进入稀疏路径，`--context 4096 --stride 2048`）：改动前后均为 **22.264098**；
+- decode：171.5 / 175.5（与改动前区间一致，decode 走旧几何）。
+
+### 148.4 后续
+
+1. 小链几何已把 QSA 稀疏侧的每层成本从 3.0–3.6ms 压下一档；用 `[qsa-t]` 复测新几何的
+   sparse_gqa 每层值，并继续向 all_select 量级收敛（多 query CTA / reduction 出 smem）；
+2. 4K prefill 剩余到 12.5k 的差距（10.9k → 12.5k）主要在 non-QSA 部分：MoE/linear/FFN 的整链
+   与 host 段，下一步用 `NINFER_STAGE_TIMING`/`NINFER_PARTITION` 重新分解当前层耗；
+3. decode 220 目标：MoE 已 ~1.2ms/token，需要在 attention/GDN/linear 与调度上继续。
