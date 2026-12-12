@@ -5708,3 +5708,28 @@ hc 三件套（55.5ms）的**计划层（route/schedule）两个方向都已证�
 | 2. 稀疏 attention | 小链 +8.4%、单切片 +2.6% 已提交；多 query CTA 未做 |
 | 3. hc 三件套 | 计划层双向证伪；剩 op 层合并 |
 | 4. MoE/GDN | 长期项 |
+
+## 158. 四项行动阶段总结（round 144）
+
+### 158.1 结果一览
+
+| 行动项 | 结论 | 证据 |
+|---|---|---|
+| 1. QSA 投影 q8 schedule | **closed，负结果** | 11 个已注册 launcher 全扫 + 正反序成对 A/B，现有 `MmaR64T128` 最优（§154）|
+| 2. 稀疏 attention | **+11.3%（已提交）** | 小链几何 16-key/1-warp **+8.4%**（§148）；prefill 单切片 **+2.6%**（§155）；32-key/1-warp −10%、Slices=4 −12% 等负结果已回退 |
+| 3. hc 三件套（55.5ms） | **计划层双向证伪** | Up 32x32 中性（§156）、Down Split8x16 −5%（§157）；剩 op 层融合（改 kernel 结构）|
+| 4. MoE（103ms）/GDN（27ms） | **初步探针** | `NINFER_MOE_INT8_MMA=1` 对 GGML 块专家无效（条件不满足，中性）；MoE/GDN 的 kernel 结构与调优是长期项 |
+
+### 158.2 终态数字（提交 96dfb5f4b 之后）
+
+- q4native 4K prefill：**11.2–11.3k**（起点 9.63–9.91k，**+15%**）；
+- decode：174–176.5；
+- 门禁：24-id 不变、PPL 14.046418、长上下文 22.372624（确定性，+0.5% 数值漂移已记录）。
+
+### 158.3 剩余路线（按预期收益）
+
+1. **item 2 收尾**：多 query 稀疏 CTA（2 queries/CTA，warp 0-1/2-3 两条独立链，reduction 移出 smem）
+   —— 预计再 −20~25ms；
+2. **item 3 收尾**：`gated_residual` 的 mix+combine+norm 四 launch 融合 —— 预计 −10~15ms；
+3. **item 4**：MoE grouped kernel 调优（103ms）与 GDN chunked（27ms）；
+4. 达到 12.5k 需在以上合计再砍 ~75ms 中的大部分。
