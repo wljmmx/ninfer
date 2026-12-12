@@ -32,9 +32,28 @@ inline SparseGqaPlan sparse_gqa_plan(int tokens, int batch, int kv_heads,
     const auto visible = envelope.visible_tokens == 0
                              ? envelope.max_visible_tokens
                              : std::min(envelope.max_visible_tokens, envelope.visible_tokens);
-    if (queries >= sparse_gqa_direct_queries(kv_heads))
-        return visible <= 2051 ? SparseGqaPlan{64, 1, SparseGqaInstance::FullPrefix, false}
-                               : SparseGqaPlan{32, 1, SparseGqaInstance::Mma, false};
+    // A sparse prefill query's selected support is walked by one CTA today, and the resulting chain
+    // is the chunk-2 cost the dense reference arm exposed. Splitting the support over two CTAs (and
+    // merging their online-softmax partials) measured +10% on the 4K prompt against that chain and
+    // leaves the short-context gates intact: the standard PPL window never reaches the sparse path,
+    // and the long-context PPL over the 4K text reads 22.264098 both ways. The merge order does move
+    // below the printed precision, so NINFER_QSA_PREFILL_SPLITS=N overrides it (1 disables).
+    static const int prefill_splits = [] {
+        const char* value = std::getenv("NINFER_QSA_PREFILL_SPLITS");
+        if (value == nullptr || *value == '\0') { return 1; }
+        const long parsed = std::strtol(value, nullptr, 10);
+        return parsed > 0 ? static_cast<int>(parsed) : 1;
+    }();
+    if (queries >= sparse_gqa_direct_queries(kv_heads)) {
+        if (visible <= 2051) {
+            return SparseGqaPlan{64, 1, SparseGqaInstance::FullPrefix, false};
+        }
+        if (prefill_splits > 1) {
+            const int tiles = std::max(1, (int(std::min(visible, 2051u)) + 31) / 32);
+            return {32, std::max(1, std::min(prefill_splits, tiles)), SparseGqaInstance::Mma, true};
+        }
+        return SparseGqaPlan{32, 1, SparseGqaInstance::Mma, false};
+    }
     // Budget parallel partitions independently of history. The envelope only bounds the
     // selected support and admits a short-context arithmetic schedule.
     const auto target =

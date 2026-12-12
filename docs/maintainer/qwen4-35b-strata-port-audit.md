@@ -5233,3 +5233,36 @@ tile、4 warps、128 线程、直接读 paged cache**（与 dense 的 all_select
 |---|---|---|---|
 | q4native（R:\...\_wtest） | 9.63–9.91k（安静窗口） | 174–179.5 | 12.5k / 220 |
 | 交付精度（GGUF 原块） | 4.02k | 90–92 | 9k / 180 |
+
+## 146. 稀疏 prefill 的 split 臂：单窗口 +10%，未稳定复现（round 132 收尾）
+
+### 146.1 改动（保留为 env 臂）
+
+`sparse_gqa_plan` 的稀疏 prefill 分支新增 `NINFER_QSA_PREFILL_SPLITS=N`：把一个 query 的 selected
+support 拆到 N 个 CTA（grid.y=N），partial 输出由 `sparse_gqa_merge_kernel` 合并；N=1 即原行为
+（默认）。等价于把"一个 CTA 串行走完 2048 selected keys"的链缩短。
+
+### 146.2 实测
+
+| 窗口 | base（N=1） | N=2 | N=4 |
+|---|---|---|---|
+| 第一次交错（3 轮） | 7.78 / 7.51 / 8.04k | **8.41 / 9.07 / 8.28k（+10.4%）** | 8.22 / 8.29 / 8.38k（+6.7%） |
+| 第二次交错（3 轮） | 8.32 / 8.93 / 9.47k | 8.40 / 9.35 / 8.50k（方向不一致） | — |
+
+⇒ 第一次窗口显示 +10%，第二次窗口被机器抖动（同窗口 base 8.3–9.5k）抵消，**不能确认**。
+默认保持 N=1，臂留给安静窗口复测。
+
+### 146.3 数值
+
+- 标准 PPL（ctx512/stride256，走 dense 路径）与 24-token ids：N=1/2/4 **完全一致**
+  （q4native PPL 14.046418、ids 不变）；
+- 长上下文 PPL（`--context 4096 --stride 2048`，进入稀疏路径）：N=1/2/4 都是 **22.264098**；
+- 长 prompt 的 24-token ids：N=1 与 N=2/4 从第 14 个 token 分叉（N=2 与 N=4 彼此一致）⇒ split
+  合并顺序只影响稀疏路径的低位，量级在 PPL 打印精度以下；
+- 对照：dense 参考臂（`NINFER_QSA_FORCE_FULL=1`）的同一长上下文 PPL 是 **25.979048**，确认稀疏
+  路径确实被执行，且 dense 臂质量显著更差（再次证明 dense 语义不可交付）。
+
+### 146.4 下一步
+
+1. 安静窗口重测 N=2/4（若稳定 ≥8%，再考虑设默认 + 处理 partial workspace 67MB 的定价）；
+2. 结构性改动仍是主路径：selected support 连续化 / 多 query CTA 的稀疏 prefill（§144.4）。
