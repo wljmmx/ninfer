@@ -5325,3 +5325,13 @@ full : chunk1 188.8ms + chunk2 177.0ms
 2. 稀疏 kernel 的几何变体已全部试尽（§145），剩余按结构改：**多 query CTA**（提高每 CTA 的
    staging 复用与 warp 占用）或 selected-support 连续化；
 3. 探针保留为 env 门控，后续优化直接用它做逐 Op A/B。
+
+### 147.4 追加负结果：强制 Slices=4 更慢
+
+`NINFER_QSA_SLICES=4`（对 prefill 网格也生效的临时臂，切片只切输出维、数值不变）在 4K prefill
+上：默认 8.53k vs slices4 **7.47k/tok（−12%）**（3 对交错，另两对日志 8.36 vs 7.79、8.63 vs 7.94）。
+多切一片等于把 QK pass 重复一遍，换来的 CTA 数翻倍不足以抵消。该臂已回退。
+
+⇒ 稀疏 attention 的"开关/切片/几何"空间全部关闭，唯一剩余路径是**内核结构重写**：
+把 reduction 统计放到 global（smem 只留 KV tile，提升 CTA/SM 占用），或多 query CTA 共享
+Q 侧 staging；目标把 3.0–3.6 ms/层降到 all_select 量级（≤1.5 ms/层），4K prefill 预计 +8–12%。
