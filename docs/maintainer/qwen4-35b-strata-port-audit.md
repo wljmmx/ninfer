@@ -5538,3 +5538,39 @@ prefill 的账。改用 ASCII 4K prompt（20,699 字符，~4022 token）重测�
 3. **hc::mix 36 ms（324 次 × 111µs）**：四流修正的 kernel 合并/调优，潜在 −10–15 ms；
 4. **MoE 92 ms**：weight-stationary / grouped 调优，长期项；
 5. GDN 的 `ControlChunk` 与其余小核 −10 ms 量级。
+
+## 153. 4K GPU 账的下一级分解：q8 投影与稀疏 attention 的 shape 级数据（round 139）
+
+### 153.1 q8_a16_mma 的 shape 分解（按 grid/block 聚合）
+
+| gridX | gridY | blockX | 次数 | 合计 | 均摊 |
+|---|---|---|---|---|---|
+| **192** | **16** | 256 | **60** | **43.4 ms** | **687 µs** |
+| 144 | 16 | 256 | 20 | 10.9 | 517 µs |
+| 192 | 5 | 256 | 30 | 7.2 | 238 µs |
+| 16 | 16 | 256 | 160 | 6.0 | 37 µs |
+| 32 | 16 | 256 | 20 | 5.3 | 236 µs |
+| 64 | 16 | 256 | 80 | 3.2 | 40 µs |
+| 其余 | | | 140 | 6.2 | |
+
+- 最大单项是 `Q8A16MmaSchedule<64,128,64,64,16,2,2,...>`、grid=(192,16)、block=256 的 GEMM：
+  **60 次 = 10 QSA 层 × 3（q/k/v 输入投影）× 2 chunk**，每次 687 µs；
+- 该 GEMM 的几何（M≈2048 tokens、N≈4096、K≈2048）按 int8 mma 有效算力约 25 TFLOP/s，远低于
+  硬件上限 ⇒ 是明确的优化目标（K-split/并行度/tile 形状），潜在 −20~30 ms。
+
+### 153.2 QSA 与 hc 的细节
+
+| 内核 | ms | 次数 | 均摊 | 备注 |
+|---|---|---|---|---|
+| `sparse_gqa_mma<N16/W1>` | **51.3** | 30 | 1,711 µs | 稀疏 attention（blockX 32/64、smem 20–41 KB）|
+| `sparse_gqa_all_select` | 13.1 | 10 | 1,306 µs | chunk1 dense QSA |
+| `hc::mix::up_mma_mix` | 36.1 | 324 | 111 µs | 四流修正，4 次/层 |
+| `hc::combine_vector` | 11.2 | 160 | 70 µs | |
+| `hc::norm` | 8.2 | 322 | 25 µs | |
+
+### 153.3 更新后的行动顺序（12.5k 还差 ~75 ms）
+
+1. **QSA q/k/v 投影 GEMM 43.4 ms**：调 `Q8A16MmaSchedule` 的 tile/K-split（目标 −20~30 ms）；
+2. **稀疏 attention 51.3 ms**：多 query CTA / reduction 出 smem（目标 −20~25 ms）；
+3. hc 三件套（36.1+11.2+8.2 = 55 ms）：合并/调优（−10~15 ms）；
+4. MoE（65.9 + 31.3 + 5.6 = 103 ms）与 GDN（13.6 + 7.6 + 6.0 = 27 ms）：长期项。
