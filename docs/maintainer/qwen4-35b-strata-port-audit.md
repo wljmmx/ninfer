@@ -5822,3 +5822,20 @@ item 2 剩余工作的定量依据。indexer（13ms 总量）是另一个次目�
 3. 再评估 selected-support 连续化（把 selected 键 gather 到连续 scratch，走 dense 风格内循环）。
 
 ⇒ 至此四项行动的探索面全部走完；当前提交态保持 §155.6 的结果（4K prefill 11.2–11.3k，+15%）。
+
+### 160.5 更正：reduction 出 smem 不会提升驻留
+
+复核 `SparseGqaStorage`：`partial`（`Warps*16*256` float）与 `kv`（`2*N*256` uint16）本来就是
+**union 复用同一块内存**（N=16/Warps=1 时都是 16KB）。因此把 `partial` 移到 global **不会减小
+smem**，§160.4 的"17KB ⇒ 5–6 CTA/SM"推算是错的。
+
+当前每 CTA smem 的真实构成（小链 16/1 staged）：
+`kv 16KB（union 上限）+ raw codes/scales ~4KB + addresses/statistics union ~1KB ≈ 21KB`
+⇒ 100KB/21KB = **4 CTA/SM = 4 warps/SM（已是该几何上限）**。
+
+要把驻留提到 5–6 CTA/SM，必须把 **KV tile 本身**压到 ≤16KB：唯一可行方向是让 smem 里的 KV 保持
+fp8（codes+scales 4KB 级）并用 **fp8 mma 直接消费**（或在 ldmatrix 前就地转换），这是新的 kernel
+族（fp8 sparse attention），不是现有 kernel 的参数调整。该结论与 §146.5/§152 的"需要新内核族"一致。
+
+⇒ 稀疏 attention 在现有结构下的优化到此为止（当前 2.81ms/层 vs dense 1.27 的差距，短期内不
+再尝试）；12.5k 路线转向：hc op 融合（55.5ms）与 MoE（103ms）两个整块。
