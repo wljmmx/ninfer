@@ -1620,7 +1620,7 @@ __global__ void ggml_swiglu_pair_tail_kernel(
     __nv_bfloat16* residual, int hidden, int intermediate, int out_rows, int columns,
     int gate_row_bytes, int gate_groups, int gate_type_bytes, int gate_type, int up_row_bytes,
     int up_groups, int up_type_bytes, int up_type, int down_row_bytes, int down_groups,
-    int down_type_bytes, int down_type, const float* coefficient) {
+    int down_type_bytes, int down_type, const float* coefficient, int write) {
     const int lane = threadIdx.x & 31;
     const int warps = gridDim.x * (blockDim.x >> 5);
     const int warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -1648,7 +1648,10 @@ __global__ void ggml_swiglu_pair_tail_kernel(
             if (lane == 0) {
                 __nv_bfloat16* slot = residual + std::size_t(row) + std::size_t(column) * out_rows;
                 const float term    = __bfloat162float(__float2bfloat16(acc));
-                *slot = __float2bfloat16(__bfloat162float(*slot) + coefficient[column] * term);
+                // write form: the caller guarantees the slot starts at zero, so this is the same
+                // value as the accumulate form while letting a caller that skipped the fill run.
+                *slot = write ? __float2bfloat16(coefficient[column] * term)
+                              : __float2bfloat16(__bfloat162float(*slot) + coefficient[column] * term);
             }
         }
     }
@@ -1714,7 +1717,7 @@ bool launch_linear_scaled_add(const Tensor& x, const Weight& w, const Tensor& co
 
 bool launch_swiglu_pair_tail(const Tensor& x, const Weight& gate, const Weight& up,
                              const Weight& down, const Tensor& coefficient, Tensor& act,
-                             Tensor& residual_out, cudaStream_t stream) {
+                             Tensor& residual_out, cudaStream_t stream, bool write) {
     if (x.ne[1] != 1 || x.data == nullptr || residual_out.data == nullptr) { return false; }
     if (gate.k <= 0 || gate.n <= 0 || up.n != gate.n || up.k != gate.k) { return false; }
     if (down.k != gate.n || down.n <= 0) { return false; }
@@ -1779,7 +1782,7 @@ bool launch_swiglu_pair_tail(const Tensor& x, const Weight& gate, const Weight& 
         int(up_geometry.block) / 32, int(up_geometry.type_bytes), type_index(up.qtype),
         row_bytes_of(down, down_geometry), int(down_geometry.block) / 32,
         int(down_geometry.type_bytes), type_index(down.qtype),
-        static_cast<const float*>(coefficient.data)));
+        static_cast<const float*>(coefficient.data), write ? 1 : 0));
     return true;
 }
 

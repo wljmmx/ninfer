@@ -41,6 +41,6 @@ bool launch_linear_scaled_add(const Tensor& x, const Weight& w, const Tensor& co
 // the grid cannot be co-resident (the caller then keeps the pair).
 bool launch_swiglu_pair_tail(const Tensor& x, const Weight& gate, const Weight& up,
                              const Weight& down, const Tensor& coefficient, Tensor& act,
-                             Tensor& residual_out, cudaStream_t stream);
+                             Tensor& residual_out, cudaStream_t stream, bool write = false);
 
 } // namespace ninfer::ops::detail::ggml

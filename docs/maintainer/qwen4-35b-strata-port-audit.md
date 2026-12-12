@@ -6068,3 +6068,28 @@ layer 循环里每层有一次 `cudaMemsetAsync(product, 0)`（40 次/token，�
 
 ⇒ 行动项① 本轮**未落地**（env 臂已回退），但把阻断点定位到了 split 的 shared 尾部；这是下一步
 hc/MoE 融合改动的第一个具体切入点（同时影响 prefill 与 decode 的每层 launch 数）。
+
+## 169. 行动项① 落地：shared 尾部 write 模式 + shared-first 顺序（decode +2.4%）（round 154）
+
+### 169.1 改动
+
+1. `ggml_swiglu_pair_tail_kernel` / `launch_swiglu_pair_tail` 增加 **write 参数**：write 时存
+   `coefficient*term`，否则保持 `slot + coefficient*term`（slot 从 0 起始时两者逐位相同）；
+2. `split_moe_ffn`：对 **单列、非 streaming、split、resident** 的层，先以 write 形式写入 shared
+   expert，再让 routed 项按原 accumulate 折叠；随后跳过原 shared 块；若 cooperative 尾部拒绝
+   （几何不支持/网格不可共驻），立即补回被跳过的 product 清零，语义与旧路径一致；
+3. layer 循环：该形状下跳过每层 `cudaMemsetAsync(product)`（`NINFER_HC_PRODUCT_WRITE=0` 可关闭）。
+
+### 169.2 实测
+
+- 门禁（默认开启）：24-id 不变、PPL **14.046418**、长上下文 **22.372624**（全部逐位一致）；
+- decode 正反序 5 对：160.7→161、157.5→165.3、158→158.4、152.2→160.9、156.6→157.5，
+  **均值 +2.4%**（5/5 ≥1，两个 +5%）；
+- decode graph 节点数不变（918 / 41 memset）：说明那 41 个 memset 不是本层 product 清零，收益来自
+  **去掉一次 device 侧填充 + shared-first 的重排**（更好重叠），而非节点数；
+- prefill 不含该形状（tokens>1），行为不变。
+
+### 169.3 后续
+
+- 行动项②（route/token_swiglu 多 bank 合并 −80 节点）与③（q8 simt 细分合并 −120 节点）继续；
+- 节点数目标更新：去 ②③ 后 918→~718（memset 节点不由本次改动产生，需另行定位）。

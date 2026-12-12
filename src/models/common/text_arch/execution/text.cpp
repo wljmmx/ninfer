@@ -3149,7 +3149,21 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                 if (hc) {
                     // The FFN family adds into its residual operand, so the product starts empty; a
                     // write form would save this fill and is the next step for this path.
-                    CUDA_CHECK(cudaMemsetAsync(product.data, 0, product.bytes(), ctx_.stream));
+                    // NINFER_HC_PRODUCT_WRITE (decode only): the split MoE layer writes the shared
+                    // expert first and accumulates the routed term, so the fill is dead work.
+                    static const bool product_write = [] {
+                        const char* value = std::getenv("NINFER_HC_PRODUCT_WRITE");
+                        return value == nullptr || value[0] != '0';
+                    }();
+                    bool skip_fill = product_write && tokens == 1;
+                    if (skip_fill) {
+                        const auto* moe = std::get_if<RoutedMoeParameters>(&block.ffn);
+                        skip_fill = moe != nullptr && moe->split.has_value() &&
+                                    moe->stream == nullptr;
+                    }
+                    if (!skip_fill) {
+                        CUDA_CHECK(cudaMemsetAsync(product.data, 0, product.bytes(), ctx_.stream));
+                    }
                 }
                 gap_stamp("post.memset", layer);
                 residual_dump("ffn-input-arg", product, 2560, tokens,
