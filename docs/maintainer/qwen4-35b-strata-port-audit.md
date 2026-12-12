@@ -5036,3 +5036,60 @@ gpu weights used 19.8 GiB / 19.8 GiB ; free after weights 2.21 GiB   （全驻�
 
 ⇒ **测 180 之前先释放桌面 VRAM**（关 PICO Connect / GameViewer 串流 / NVIDIA Overlay / G-Menu，
 或换独占机），否则同一二进制会在 174–180 之间漂移；这也是 §137 里 20000 pool 无法稳定复现的同一原因。
+
+## 142. PLE host 路径优化与 Strata 最新源码 / 移植计划（round 129）
+
+### 142.1 PLE host 路径：已落地的优化
+
+`PleTextStage::ensure_ready` 每个 token 都会把三份 `[batch]` I32 元数据（live mask / accepted
+prefix / slot index）同步上传；`DeviceBuffer::copy_from_host` 是**返回前完成**的阻塞拷贝，所以
+steady-state decode 每 token 有 3 次空拷贝。改动：记住上次上传的值，窗口重复时跳过拷贝
+（`ple_layer.cpp` / `ple_layer.h`，新增 `uploaded_live_/uploaded_accept_/uploaded_slots_`）。
+
+- 数值：q4native 与交付产物的 24-token ids **完全不变**（`760 1156 369 9859 883 264 …` /
+  `760 1156 369 9859 883 264 328 15 13 18 13 15 1 2243 …`）；
+- 墙速：基准 174.3/175.2/175.1 vs 改后 175.2/174.4/174.9（同窗口，差异在噪声内）；
+  说明这 3 次阻塞拷贝不是 PLE 的主要成本。
+- PLE 总成本用 `NINFER_PLE_OFF` 诊断（数值无效，仅测速）：base 174.9 → **179.5**（+2.6%），小
+  prompt prefill 3.89k → 4.80k；成本主要在 **PLE apply 的设备内核 + prepare/upload 的等待链**，
+  不在元数据拷贝。下一步（继续 PLE 方向时）：①tiny window 的 prepare 内联（省 worker 往返）；
+  ②合并 live/accept/slot 到单块上传；③PLE apply 的 conv/norm/projection 融合。
+
+### 142.2 Strata 最新源码已拉取
+
+`H:\TeleAgentWorks\.temp\strata-0178`（origin `https://github.com/Niko1221/Strata`，public，
+MIT）：`git fetch` 成功，main 从 `3c18849d1`（0.1.78）更新到 **`7db50583b`（2026-12-09，最新 main）**。
+
+### 142.3 移植清单（保精度路线 → 9k/180）
+
+| 上游文件（7db50583b） | 作用 | 我们工程的落点 |
+|---|---|---|
+| `engine/src/kernels/cuda/native_mmvq.cu`（217 KB） | 通用 K-quant GEMV/GEMM，q8_1 激活契约，
+`native_q4_k_mmvq_kernel`/`q5_k`/`q6_k`、multi/rows 变体、rows-per-warp 调优 | 替换
+`src/ops/moe/ggml/ggml_experts.cu` 的 GGML 块解码 decode 内核；放在新文件
+`src/ops/moe/native/native_mmvq.cu(h)`，`NINFER_NATIVE_MMVQ=1` 开关 |
+| `engine/src/kernels/cuda/iq_kernels.cu`（472 KB） | `NativeExpertLayout`（per-expert blob 偏移 =
+原张量行偏移，字节切片无需重排）、`native_gu_kernel`/`native_down_kernel`（grouped decode）、
+`native_gu_swiglu_kernel` | decode 专家 grouped 调度；与现有 `sparse_moe/decode` 对齐 |
+| `engine/src/prefill/moe_f16_kq.cu` + `moe_f16_common.cuh` + `engine/src/kernels/cuda/moe_tc_kq_w64.cuh`
+| 保精度 prefill：K-quant 专家 dequant→f16 tensor-core MMA（无需重新量化） | 替换
+`ggml_grouped_prefill.cu` 的 mma16 路径（现在 mma16 走的是重新量化的 f16 专家格式） |
+| `engine/src/prefill/moe_fused.cu`、`moe_p1a.cu`、`gemm.cu`、`engine/src/prefill/prefill.cpp`
+| 上游 prefill 编排/融合调度 | 参考调度形状 |
+| `engine/src/kernels/cuda/native_qsa*.cu`、`native_router.cu`、`native_ple_postops.cu` | router/QSA/PLE
+的 native 形态 | 后续阶段（decode 220 / prefill 12.5k 的 q4native 路线） |
+
+**落地顺序**（每步都带 A/B 与门禁）：
+1. **D1 decode native MMVQ（保精度）**：先 Q4_K/Q5_K gate/up + Q5_K/Q6_K down，单列 decode；
+   验收：交付产物 decode ≥150（当前 92）；
+2. **D2 grouped decode**（iq_kernels 的 gu/down grouped 形态）+ q8_1 swiglu 融合；
+   验收：交付产物 decode ≥180；
+3. **P1 prefill moe_f16_kq**（f16 MMA + K-quant 块原地 dequant）；
+   验收：交付产物 4K prefill ≥9k（当前 4.02k）；
+4. **P2 上游调优表**（rows-per-warp、grouped grid、B6、multi）→ q4native 路线 12.5k/220。
+
+### 142.4 说明
+
+- 交付产物保持 GGUF 原块（§15 红线）；上述移植全部"读原块"，不做重新量化；
+- q4native 参考产物继续保留在 `R:\model\qwen4_35b_a3b\_wtest\`，用于 12.5k/220 路线的对照；
+- Strata 源码只在外部参照路径，不复制进仓库（MIT 许可，若需 vendor 再加 LICENSE 说明）。

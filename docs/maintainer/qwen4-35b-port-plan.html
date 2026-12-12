@@ -1926,6 +1926,19 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="T1.22" checked>
+  <div class="body"><div class="t"><span class="id">T1.22</span><b>PLE host 路径优化（元数据空拷贝跳过）+ Strata 最新源码拉取（7db50583b）+ native 移植清单</b></div>
+  <div class="d">PLE：steady-state decode 每 token 的 3 次阻塞元数据上传改为按值缓存跳过，ids 不变；
+  实测墙速 174.3-175.2 vs 175.2-174.9（噪声内），NINFER_PLE_OFF 诊断显示 PLE 总成本 2.6%
+  （decode）/23%（小 prompt prefill），成本在设备内核与 prepare/upload 等待链。
+  Strata：`git fetch` 成功，main 从 0.1.78（3c18849d1）更新到最新 7db50583b。</div>
+  <div class="ev">移植清单（§142.3）：native_mmvq.cu → decode K-quant MMVQ（保精度，目标 decode ≥180）；
+  iq_kernels.cu → grouped decode；prefill/moe_f16_kq.cu + moe_tc_kq_w64.cuh → 保精度 prefill ≥9k；
+  之后上游调优表冲 q4native 路线 12.5k/220。交付产物保持 GGUF 原块，不做重新量化。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.92" checked>
   <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>
   <div class="d">为省 x staging 的跨 n-tile 重复，把 CTA 的 n 覆盖 32→64（两个权重相位共享 staged x）。

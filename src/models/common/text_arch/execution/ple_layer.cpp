@@ -551,10 +551,28 @@ void PleTextStage::ensure_ready(CudaExecutionView execution) {
     }
     ready_ = true;
     const double ready_ms = mark();
+    // The metadata is [batch] ints and identical from one decode step to the next (same slots, one
+    // live column, same commit prefix), yet each DeviceBuffer::copy_from_host completes before it
+    // returns: three blocking uploads per token that move nothing new. The last uploaded values are
+    // remembered so a repeated window costs zero uploads; a prefill chunk or a batch change still
+    // uploads on the step where it differs.
+    const auto same = [](const auto& a, const auto& b) {
+        return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin());
+    };
+    if (!masks_uploaded_ || !same(uploaded_live_, window_live_)) {
+        live_mask_.copy_from_host(window_live_.data(), window_live_.size() * 4);
+        uploaded_live_ = window_live_;
+    }
+    if (!masks_uploaded_ || !same(uploaded_accept_, window_live_)) {
+        accept_mask_.copy_from_host(window_live_.data(), window_live_.size() * 4);
+        uploaded_accept_ = window_live_;
+    }
+    if (!masks_uploaded_ || !same(uploaded_slots_, window_slots_)) {
+        slot_index_.copy_from_host(window_slots_.data(), window_slots_.size() * 4);
+        uploaded_slots_ = window_slots_;
+    }
+    masks_uploaded_ = true;
 
-    live_mask_.copy_from_host(window_live_.data(), window_live_.size() * 4);
-    accept_mask_.copy_from_host(window_live_.data(), window_live_.size() * 4);
-    slot_index_.copy_from_host(window_slots_.data(), window_slots_.size() * 4);
     gpu_->upload(*ticket_, execution);
     embedding_ = gpu_->embedding(*ticket_, execution);
     if (capture_embedding_on_) {

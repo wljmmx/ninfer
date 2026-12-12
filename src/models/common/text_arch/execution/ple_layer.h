@@ -257,6 +257,13 @@ private:
     // The open window's ids and live columns, kept on the Host because the hash tail advances by
     // the accepted prefix of them at commit time.
     std::vector<std::int32_t> window_ids_;
+    // The metadata the Device copies of the open window currently hold. A window that repeats the
+    // previous one (every decode step: one live column, the same slot and prefix) then skips the
+    // three blocking uploads entirely.
+    std::vector<std::uint32_t> uploaded_live_;
+    std::vector<std::uint32_t> uploaded_accept_;
+    std::vector<std::int32_t> uploaded_slots_;
+    bool masks_uploaded_ = false;
     std::vector<std::uint32_t> window_live_;
     std::vector<std::int32_t> window_slots_;
     // The reader counters as of the last window, so one window's share of them can be printed.
