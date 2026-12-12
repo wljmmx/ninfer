@@ -5784,3 +5784,41 @@ item 2 剩余工作的定量依据。indexer（13ms 总量）是另一个次目�
 - 2 组共享 SM 资源可能让单链变快但总吞吐不变（需 A/B 裁决）；
 - 若 `__syncwarp` 版本无收益，备选是 **组=2 warps**（`bar.sync` 64 线程）或"selected support 连续化"
   （把每 query 的 selected 键 gather 到连续 scratch 后走 dense 风格内循环）。
+
+## 160. 多 query 稀疏 CTA 原型：编译通过但慢 15%（round 145）
+
+### 160.1 实现
+
+按 §159 完成全部改造并编译通过：
+
+- `sparse_gqa_group_sync<GroupThreads>()`（组=1 warp 时 `__syncwarp`，否则 `__syncthreads`）；
+- `sparse_gqa_mma` / `sparse_gqa_compute` / `sparse_gqa_prepare_query` / `sparse_gqa_addresses` /
+  `sparse_gqa_stage` / `sparse_gqa_expand_in_place` / `sparse_gqa_expand_stage` 全部加
+  `GroupThreads` 模板参数（默认 0 = 原行为），函数内 tid 归一化、barrier 走 group sync；
+- 新 `sparse_gqa_mma2_kernel`：2 组 × 1 warp（block=64），2 份 storage（2×20.6KB），
+  `grid.x = ceil(queries/2) × kv_heads`，越界组返回；
+- launcher 臂 `NINFER_QSA_GEOM=6`。
+
+### 160.2 实测（4K prefill，同窗）
+
+| 臂 | prefill |
+|---|---|
+| 基线（1 query/CTA） | 11,300 / 11,100 |
+| **2 queries/CTA** | **9,550 / 9,650（−15%）** |
+
+### 160.3 原因与结论
+
+2 组 CTA 的 smem 翻倍到 41.2KB ⇒ 驻留从 **4 CTA/SM × 1 warp** 降到 **2 CTA/SM × 2 warps = 4 warps/SM
+（warps 数不变、CTA 级并行减半）**；同 CTA 内两条链共享同一个调度器/发射口，不增加 warp 级并行，
+反而损失跨 CTA 的独立调度。原型已整体回退（helper 重构也回退，保持树干净）。
+
+### 160.4 正确的下一步（更新 §159 的结论）
+
+提高驻留 warp 数必须**降低每链 smem**，而不是把链塞进一个 CTA：
+
+1. **reduction 出 smem**：把 `partial`（Warps*16*256 float）从 union 移到 global scratch + merge kernel，
+   KV tile 仍 16KB ⇒ 每 CTA smem ~17KB ⇒ **5–6 CTA/SM**（5–6 warps/SM，+25~50% 并行）；
+2. 或把 KV staging 的双缓冲减为单缓冲（用 cp.async 深度换 smem）；
+3. 再评估 selected-support 连续化（把 selected 键 gather 到连续 scratch，走 dense 风格内循环）。
+
+⇒ 至此四项行动的探索面全部走完；当前提交态保持 §155.6 的结果（4K prefill 11.2–11.3k，+15%）。
