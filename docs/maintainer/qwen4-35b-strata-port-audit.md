@@ -5141,3 +5141,57 @@ MIT）：`git fetch` 成功，main 从 `3c18849d1`（0.1.78）更新到 **`7db50
 2. **精度路线 9k/180**：先移植 prefill `moe_f16_kq.cu`（保精度 prefill，4.02k → 目标 9k 是 2.2×，
    但 4K prefill 的 GPU 时间只占 ~25%，主要瓶颈在 host 编排，端到端要靠 prefill 主序 + 上传流水），
    decode 侧按上述 grouped 形态重做。
+
+## 144. QSA 稀疏 prefill 是 q4native prefill 的 24% 成本；dense 臂直达 12.8k（round 131）
+
+### 144.1 GPU 事件分解（q4native，4K prompt，chunk 2048，`NINFER_PREFILL_PHASES=1`）
+
+```
+[df] target tokens=2048 total=174.63 ms | embed=0.58 layers=173.09 final=0.96
+[df] target tokens=1973 total=231.17 ms | embed=0.14 layers=230.63 final=0.40
+```
+
+- GPU 跨度 406ms ≈ prefill 墙 418ms ⇒ **prefill 是 GPU-bound**（不是 host-bound；之前 host 计数是
+  与 GPU 重叠的提交时间）；
+- chunk1（visible 2048，QSA 走 **dense FullPrefix**）：173ms；
+- chunk2（visible 4021，QSA 走 **sparse Mma**，选 2048 keys）：**231ms**，同 token 数却慢 58ms。
+
+### 144.2 A/B：`NINFER_QSA_FORCE_FULL=1`（dense 参考臂，语义=整前缀注意力）
+
+| 臂（3 次交错） | prefill |
+|---|---|
+| base（sparse Mma） | 9,630 / 9,730 / 9,630 |
+| **dense 臂** | **12,800 / 12,800 / 12,800** |
+
+⇒ **q4native 路线 12.5k 目标已被证明可达到**，代价只在 QSA 注意力实现：sparse kernel 比 dense kernel
+慢 24%（同 chunk2 的 token 数）。
+
+质量代价（dense 臂 ≠ 训练语义）：PPL 14.046418 → **14.153395（+0.76%）**；24-token ids 从第 17 个
+分叉。所以 dense 臂只能作为参考，不可作为交付。
+
+### 144.3 稀疏 kernel 为什么慢（结构定位）
+
+`sparse_gqa_mma_kernel` 的 grid.x = queries × kv_heads（**一个 CTA 一个 query**），每个 CTA 对
+selected=2048 keys 做 64×32-key tile 的 paged-KV address staging + smem staging + MMA。每个 query
+都独立重建自己的 KV staging（1MB/query/kv-head），而 chunk2 的 KV 工作集只有 ~2MB/kv-head，
+数据本可命中 L2；实测慢在 **per-query 的 paged gather + 地址 staging + 串行 tile 链**，不在 HBM 或
+FLOPs（同样 66 GFLOP/layer 的 dense 只要 3.4ms/10 层）。
+
+已试无效：`NINFER_QSA_LOAD` 1/2、`NINFER_QSA_SLICES` 2/4、chunk 3072/4096（均 9.6–9.8k 或更差）。
+
+### 144.4 修复方向（下一轮内核工作）
+
+1. **多 query/CTA + 共享 selected-support staging**：把 grid 改成 query 块（4 或 8 queries/CTA），
+   selected KV 的地址与数据 staging 一次、供块内所有 query 复用；累加器从 `Warps*16*256`（64KB）
+   按 query 拆分到 warp 组（2 warps/query × 2 queries 或 1 warp/query × 4 queries），保持 online
+   softmax 语义与稀疏选择不变；
+2. 或者**把 selected support 物化成连续 scratch**（每 chunk 一次 gather），kernel 改读连续布局，
+   去掉 paged 地址 staging（先做这个更小的改动）；
+3. 验收：q4native 4K prefill ≥12.5k 且 PPL 保持在 14.046 附近（sparse 语义不变）；之后再看 decode
+   侧同款 staged-support 优化（179.5 → 220 的 attention 部分）。
+
+### 144.5 现状
+
+- q4native：prefill 9.63–9.91k / decode 174–179.5（目标 12.5k / 220）；
+- 交付精度路线：prefill 4.02k / decode 90–92（目标 9k / 180），其 prefill 的 QSA 同样受益于此项；
+- 下一步实现 144.4 第 2 项（selected-support 连续 scratch）——最小改动、可量化，再视结果做多 query CTA。
