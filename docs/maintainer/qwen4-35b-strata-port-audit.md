@@ -5869,3 +5869,28 @@ fp8（codes+scales 4KB 级）并用 **fp8 mma 直接消费**（或在 ldmatrix �
 
 提交态：4K prefill **11.2–11.3k**（起点 9.63–9.91k，+15%），decode 174–176.5，门禁不变
 （24-id、PPL 14.046418、长上下文 22.372624）。
+
+## 163. hc combine_norm 的融合/物化选择也是最优（round 148）
+
+### 163.1 结构
+
+`hc_combine_norm`（每层 2 次）在 2048 列（4K prefill 的 chunk）走 **materialize 路径**：
+`combine_vector`（11.2ms 总量）+ `grouped norm`（8.2ms）两个 kernel；代码注释记录该选择在
+"intermediate working set"（1824–3680 列）上测过优于融合 streaming norm。
+
+### 163.2 实验
+
+`NINFER_HC_FUSED_NORM=1` 强制走融合 streaming norm（单 kernel）：
+
+| 臂 | 4K prefill |
+|---|---|
+| 默认（物化，2 kernel） | 11,100 / 11,000 |
+| 融合（1 kernel） | 10,900 / 11,100 |
+
+**中性**（±1% 噪声内）⇒ 物化选择仍然正确；hc 的 kernel 选择层已无收益空间。
+
+### 163.3 行动项 3 最终结论
+
+hc 三件套（55.5ms）的 **route 表、split 参数、combine/norm 融合形态** 三个方向全部试过并证伪。
+要再回收时间只能做 **op 级数学融合**（把 `hc_mix` 与 `hc_combine_norm` 之间的一次 residual 读写
+合并，或把 up/down mix 与 combine 收进同一 kernel），这需要新 kernel 实现，属下一实现周期。
