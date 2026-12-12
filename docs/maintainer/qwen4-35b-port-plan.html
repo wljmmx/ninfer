@@ -1913,6 +1913,19 @@ a:hover{text-decoration:underline}
 </div>
 
 <div class="item done">
+  <input type="checkbox" data-id="T1.21" checked>
+  <div class="body"><div class="t"><span class="id">T1.21</span><b>q4native A/B 参考产物重建：4K prefill 9.81–9.91k（目标达成），decode 178.4–179.5（目标 180 的 99.4%）</b></div>
+  <div class="d">按 §140.2 命令重建 30.55 GiB 产物（866 objects，39 min），加载 19.8 GiB 全驻留（free 2.21 GiB，
+  无 host tier）。4K prefill chunk1024/2048/4096 = 9.39/9.76k、9.91/9.81k、9.18k ⇒ ≥9k 达成；
+  decode 无 MTP 300 token = 178.4–179.5（fp8/int8 KV、ctx2048–8192、PLE 旋钮全部在中性区）。
+  新数值参照：ids `760 1156 369 9859 883 … 13`、PPL 2.642367/14.046418。</div>
+  <div class="ev">交付产物（GGUF 原块 35.36 GiB）在当前池下仍 4.02k/90–92。决策点：A 接受重编码产物
+  （24-id 第 4 token 起分叉、PPL 14.046，违反 §15 保精度红线）→ 立即达标；B 保精度移植上游
+  native 专家/prefill 内核（数周）。A/B 产物在 R:\model\qwen4_35b_a3b\_wtest\，不入库。</div></div>
+  <span class="chip done">完成</span>
+</div>
+
+<div class="item done">
   <input type="checkbox" data-id="S1.92" checked>
   <div class="body"><div class="t"><span class="id">S1.92</span><b>否证：n 覆盖 64（权重两相）反而慢 25%</b></div>
   <div class="d">为省 x staging 的跨 n-tile 重复，把 CTA 的 n 覆盖 32→64（两个权重相位共享 staged x）。
