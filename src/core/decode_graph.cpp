@@ -112,6 +112,26 @@ void DecodeGraphDefinition::capture(cudaStream_t stream, const std::function<voi
                 std::fprintf(stderr,
                              "[decode-nodes] nodes=%zu kernel=%zu memset=%zu memcpy=%zu other=%zu\n",
                              count, kernels, memsets, memcpys, other);
+                if (std::getenv("NINFER_DECODE_NODES_MEMSET") != nullptr) {
+                    std::map<std::size_t, std::size_t> by_size;
+                    for (const auto& node : nodes) {
+                        cudaGraphNodeType type{};
+                        if (cudaGraphNodeGetType(node, &type) != cudaSuccess ||
+                            type != cudaGraphNodeTypeMemset) {
+                            continue;
+                        }
+                        cudaMemsetParams params{};
+                        if (cudaGraphMemsetNodeGetParams(node, &params) != cudaSuccess) {
+                            continue;
+                        }
+                        const std::size_t bytes = params.width * params.height * params.elementSize;
+                        ++by_size[bytes];
+                    }
+                    for (const auto& [bytes, n] : by_size) {
+                        std::fprintf(stderr, "[decode-nodes] memset %8zu bytes x %zu\n", bytes, n);
+                    }
+                    std::fflush(stderr);
+                }
                 // Per-family inventory: the same node count grouped by kernel name, so the fusion
                 // target is read off the graph instead of inferred from a profiler.
                 std::map<std::string, std::size_t> families;
@@ -128,7 +148,10 @@ void DecodeGraphDefinition::capture(cudaStream_t stream, const std::function<voi
                     std::string key(name);
                     const auto cut = key.find('(');
                     if (cut != std::string::npos) { key.resize(cut); }
-                    if (key.size() > 72) { key.resize(72); }
+                    if (std::getenv("NINFER_DECODE_NODES_FULL") == nullptr &&
+                        key.size() > 72) {
+                        key.resize(72);
+                    }
                     ++families[key];
                 }
                 std::vector<std::pair<std::string, std::size_t>> ranked(families.begin(),

@@ -6093,3 +6093,38 @@ hc/MoE 融合改动的第一个具体切入点（同时影响 prefill 与 decode
 
 - 行动项②（route/token_swiglu 多 bank 合并 −80 节点）与③（q8 simt 细分合并 −120 节点）继续；
 - 节点数目标更新：去 ②③ 后 918→~718（memset 节点不由本次改动产生，需另行定位）。
+
+## 170. 行动项②③：节点数下降不转化为 decode 速度（round 155）
+
+### 170.1 ② 路由融合：已有实现，−40 节点，速度中性
+
+`route.cu:232` 早就实现了单 token 的 `fused_vector_route`（router+select 一次 launch），但默认
+被 `NINFER_FUSED_ROUTE` env 门控。开它之后：
+
+- decode graph：**918 → 878 节点**（872 → 832 kernel），
+- 门禁：24-id 不变、PPL **14.046418**、长上下文 **22.372624**（逐位一致），
+- decode A/B：158.7→158.8、163.2→162.0 ⇒ **中性（0.997）**。
+
+⇒ 在 graph 开启的情况下，少 40 个 node **不改变 decode 速度**；先前 §164 的 2x 是"关 graph 时
+host 提交 1400 次 launch"，与 graph 内 node 数不是同一瓶颈。
+
+### 170.2 家族全名解码（undname），③ 的目标细化
+
+| 次数 | 家族 |
+|---|---|
+| 241 | hc：`up_mma_mix`(81) + `bf16_a16_gemv`(80，即 hc down) + `hc::norm`(80) |
+| 120 | `q8_a16_simt_kernel<Q8A16SimtSchedule<8,4,1,32,2,...>>` 两种 epilogue 变体（80+40）|
+| 80 | `router_vector`(40) + `select_routes`(40) |
+| 80 | `token_gate_up`(40) + `token_down`(40)（依赖链，不可合）|
+| 80 | `silu_and_mul`(40) + `scaled_add_bf16x8`(40)（shared 尾部 pair，依赖链）|
+| 90 | gdn 三件套 |
+| 41 memset | **40 × 4096 bytes + 1 × 4 bytes**（4096B = hidden bf16 大小，逐层一个，来源待定位；不是已去掉的 product 填充）|
+
+### 170.3 结论
+
+- ③（q8 simt 合并）按同一机制预期也是 **节点数下降、速度中性**，**不再投入**；
+- decode 的真正杠杆是减少**实际工作/依赖链**，① 的 +2.4% 正是如此（去掉一次填充 + 重排）；
+- 下一条实际工作线：定位并去掉那 **40 个 4096 字节的逐层 memset**（4096B = hidden bf16，像是某个
+  hidden 尺寸缓冲的逐层清零），以及 hc 的 2-launch mix 里可去掉的工作；
+- `NINFER_FUSED_ROUTE` 保持 opt-in（中性收益，不改变默认行为）；全名/memset 直方图探针保留
+  （`NINFER_DECODE_NODES_FULL`、`NINFER_DECODE_NODES_MEMSET`）。
