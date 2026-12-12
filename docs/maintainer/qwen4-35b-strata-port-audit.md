@@ -5403,3 +5403,43 @@ Q 侧 staging；目标把 3.0–3.6 ms/层降到 all_select 量级（≤1.5 ms/�
 QSA 各 Op 的 host 只有 ~0.5ms/层；40 层里 30 层是 GDN ⇒ **GDN 的 host mixer 约 2.6 ms/层**
 （30×2.6 ≈ 78ms，与 mixer 总量吻合）。⇒ 下一靶点：GDN prefill 的 host 路径（投影/chunked GDN
 规划与提交），其次是 indexer 0.8ms/层与稀疏 attention 剩余 3.1× 差距。
+
+## 149. GDN host 细账 + CUDA API 画像：host 大头的候选不是 GDN（round 135）
+
+### 149.1 GDN Op 级计时（新增 `NINFER_GDN_OP_TIMING=1`）
+
+在 `gdn_mix` 的 prefill 链上按 Op 组打 host 时间戳（control / proj / conv / recurrent / gated-norm /
+out；纯 host clock，无同步）。4K prefill（11.0k 窗口，90 次 layer 调用 = 2×40 + decode）：
+
+| Op 组 | 合计 | 均值 |
+|---|---|---|
+| control | 1.2 ms | 0.014 ms/层 |
+| proj | 1.3 ms | 0.014 |
+| conv | 1.0 ms | 0.011 |
+| **recurrent（chunked GDN）** | **16.1 ms** | **0.179** |
+| gated-norm | 0.7 ms | 0.008 |
+| out（linear_add） | 1.0 ms | 0.011 |
+| **合计** | **21.2 ms** | **0.236 ms/层** |
+
+⇒ GDN 每层 host 只有 **0.236 ms**，远小于 partition 的 mixer 2.0ms/层；此前"GDN ~2.6ms/层"的推断
+**被否证**。mixer 的 host 大块不在 GDN 的 Op 提交里。
+
+### 149.2 CUDA API 画像（nsys cuda_api_sum，q4native 4K prefill）
+
+| API | 调用数 | 总时长 | 中位 | 最大 |
+|---|---|---|---|---|
+| **cudaEventSynchronize** | **318** | **1.21 s** | 2.78 ms | 336 ms |
+| cudaLaunchKernel | 2,417 | 257 ms | 3.7 µs | 221 ms |
+| cudaMemcpyAsync | 1,199 | 235 ms | 4.8 µs | 220 ms |
+| cudaStreamSynchronize | 19 | 46 ms | — | 46 ms |
+| cudaMallocHost / cudaMalloc / cudaFree | 12 / 54 / 54 | 31 / 22 / 64 ms | — | 启动期为主 |
+
+318 次 event sync ≈ 80 个 layer-pass × 4 ⇒ **每层约 4 次阻塞等待**，中位 2.8 ms、含若干 200–336 ms
+的巨块（启动 + 状态抖动）。这是 mixer host 时间与部分 wall 的真正来源候选。
+
+### 149.3 下一步（替换 §148.6 的旧结论）
+
+1. 定位这 ~4 次/层 event sync 的调用点：优先查 `ffn.cpp:412` 的 route-ids D2H 管线（`consume`）、
+   pred-ring/PLE 等待，以及 `expert_stream`/`expert_cache` 的 event 路径在**全驻留产物**上是否仍被触发；
+2. 用 `NINFER_ROUTE_IDS_PIPELINE=0` 类开关（若存在）或把 `consume` 改成按层批量/避免阻塞做 A/B；
+3. GDN 的 0.236 ms/层确认无需优化；indexer 0.8ms/层与稀疏 attention 3.9ms/层仍是 GPU 侧主目标。

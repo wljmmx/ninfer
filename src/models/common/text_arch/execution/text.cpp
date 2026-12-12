@@ -2556,6 +2556,14 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     const auto& p  = std::get<GdnParameters>(w.mixer);
     cudaStream_t s = ctx_.stream;
     const int T    = x.ne[1];
+    // NINFER_GDN_OP_TIMING: the prefill mixer's host chain, one stamp per Op group. Host clock only:
+    // no sync, no order change, so the sum is the CPU time the layer's submissions cost. Every stamp
+    // starts at the layer start so a branch that skips a group reports zero rather than an epoch.
+    static const bool gdn_op_timing = std::getenv("NINFER_GDN_OP_TIMING") != nullptr;
+    std::array<std::chrono::steady_clock::time_point, 7> gdn_stamp{};
+    if (gdn_op_timing) {
+        gdn_stamp.fill(std::chrono::steady_clock::now());
+    }
 
     const auto control = workspace::gdn_control(work_, config_, T);
     Tensor h           = normalized != nullptr ? *normalized : control.hidden;
@@ -2572,6 +2580,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     }
 
     nan_probe_tensor("gdn-h-in", h, gidx, s);
+    if (gdn_op_timing) { gdn_stamp[1] = std::chrono::steady_clock::now(); }
     const bool dump_gdn = gdn_dump_wants(gidx);
     if (dump_gdn) {
         gdn_dump_plane("h", h, dimension(config_.hidden_size), T, gidx, s);
@@ -2674,6 +2683,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
             CUDA_CHECK(cudaMemsetAsync(qkv.data, 0x80, qkv.bytes(), s));
         }
         gdn_projection(h, p, qkv, z_flat, work_, s);
+    if (gdn_op_timing) { gdn_stamp[2] = std::chrono::steady_clock::now(); }
         if (dump_gdn) {
             gdn_dump_plane("qkv", qkv,
                            dimension(config_.gdn->key_width()) * 2 +
@@ -2689,6 +2699,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
         ops::causal_conv1d_silu_split(qkv, p.convolution, conv_state_in, conv_state_out, qc, kc, vc,
                                       s);
         nan_probe_tensor("gdn-kc", kc, gidx, s);
+    if (gdn_op_timing) { gdn_stamp[3] = std::chrono::steady_clock::now(); }
     }
     nan_probe_tensor("gdn-qc", qc, gidx, s);
     nan_probe_tensor("gdn-vc", vc, gidx, s);
@@ -2789,6 +2800,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
 
     // Diagnosis (NINFER_NAN_PROBE only): re-read the conv outputs after the recurrence, so a NaN
     // that only shows up here is an overwrite by the scan's own scratch rather than a conv result.
+    if (gdn_op_timing) { gdn_stamp[4] = std::chrono::steady_clock::now(); }
     nan_probe_tensor("gdn-qc-post", qc, gidx, s);
     nan_probe_tensor("gdn-vc-post", vc, gidx, s);
 
@@ -2807,6 +2819,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
         ops::sigmoid_gated_rmsnorm(o, p.norm, z, config_.rms_norm_eps, on, ctx_.execution_view());
         break;
     }
+    if (gdn_op_timing) { gdn_stamp[5] = std::chrono::steady_clock::now(); }
     // Ledger 213: the probe's base vs the tensor the kernel wrote into. If they differ, the
     // "first=0 all bad" reading is an artifact of the probe seeing a different buffer.
     if (probe_env("NINFER_PTR_CHECK") != nullptr) {
@@ -2837,6 +2850,17 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
         } else {
             ops::linear_add(gdn_out, p.output.weight, x, p.output.policy, work_, s);
         }
+    }
+    if (gdn_op_timing) {
+        gdn_stamp[6] = std::chrono::steady_clock::now();
+        const auto ms = [&](int a, int b) {
+            return std::chrono::duration<double, std::milli>(gdn_stamp[b] - gdn_stamp[a]).count();
+        };
+        std::fprintf(stderr,
+                     "[gdn-t] layer=%d host: control=%.3f proj=%.3f conv=%.3f rec=%.3f norm=%.3f "
+                     "out=%.3f total=%.3f ms" "\n",
+                     gidx, ms(0, 1), ms(1, 2), ms(2, 3), ms(3, 4), ms(4, 5), ms(5, 6), ms(0, 6));
+        std::fflush(stderr);
     }
 }
 
