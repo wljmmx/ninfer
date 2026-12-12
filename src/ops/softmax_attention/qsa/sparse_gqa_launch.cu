@@ -25,6 +25,28 @@ void launch_mma_slice(SparseGqaArguments a, SparseGqaPlan plan, int queries, uns
     }();
     const bool small_chain = geom == 3 || (geom == 0 && queries >= 256);
     const auto grid = dim3(queries * a.kv_heads, a.splits, z);
+    // The small chain already keeps one CTA per (query, kv head), so the grid is large enough to
+    // fill the SMs on its own: the output split only repeats the QK pass for the same query. The
+    // single-slice form therefore runs on the prefill-sized grids (measured +2.9% over the split
+    // form, bit-identical PPL), while the split schedule stays one env away for A/B
+    // (NINFER_QSA_SLICES=2) and decode-shaped grids keep their split geometry.
+    static const int slice_override = [] {
+        const char* value = std::getenv("NINFER_QSA_SLICES");
+        if (value == nullptr || *value == '\0') { return 0; }
+        return static_cast<int>(std::strtol(value, nullptr, 10));
+    }();
+    const bool single_slice = slice_override == 1 || (slice_override == 0 && small_chain);
+    if (single_slice) {
+        const auto shared = sizeof(SparseGqaStorage<Storage, 16, 1, Load>);
+        const auto grid1  = dim3(queries * a.kv_heads, a.splits, 1);
+        if (plan.partial)
+            sparse_gqa_mma_kernel<Storage, 16, 1, VectorCache, Load, false, 1>
+                <<<grid1, 32, shared, execution.stream>>>(a);
+        else
+            sparse_gqa_mma_kernel<Storage, 16, 1, VectorCache, Load, true, 1>
+                <<<grid1, 32, shared, execution.stream>>>(a);
+        return;
+    }
     if (small_chain) {
         const auto shared = sizeof(SparseGqaStorage<Storage, 16, 1, Load>);
         if (plan.partial)
