@@ -5195,3 +5195,41 @@ FLOPs（同样 66 GFLOP/layer 的 dense 只要 3.4ms/10 层）。
 - q4native：prefill 9.63–9.91k / decode 174–179.5（目标 12.5k / 220）；
 - 交付精度路线：prefill 4.02k / decode 90–92（目标 9k / 180），其 prefill 的 QSA 同样受益于此项；
 - 下一步实现 144.4 第 2 项（selected-support 连续 scratch）——最小改动、可量化，再视结果做多 query CTA。
+
+## 145. QSA 稀疏几何原型（N=64/4 warps/direct load）负结果（round 132）
+
+### 145.1 尝试
+
+按 §144.4 的思路先验证"换几何"：给 sparse Mma 路径加 `NINFER_QSA_GEOM=1` 原型，使用 **64-key
+tile、4 warps、128 线程、直接读 paged cache**（与 dense 的 all_select 几何相同，每 CTA 仍 1 query）。
+
+- 起初 `N=32/Warps=4` 不合法：kernel 的 `NK=N/Warps>=16` 静态断言；`N=64/Warps=4` 合法但
+  `SparseGqaLoad::Staged` 的独立 staging 槽与 64-key tile 的 storage 叠加超过 99 KiB 上限
+  （`cudaFuncSetAttribute` 返回 invalid value），故原型改用 `Direct` 读。
+
+### 145.2 实测（q4native，4K prompt，chunk 2048，同窗口交错）
+
+| 臂 | prefill |
+|---|---|
+| base（N=32/2 warps/staged） | 8,170 / 8,300 / 7,950 |
+| 原型（N=64/4 warps/direct） | **7,590 / 7,500（−8~9%）** |
+
+（该窗口机器状态较差，base 从 9.6k 掉到 8.0–8.3k；相对比较仍成立。）
+
+### 145.3 结论
+
+"照 dense 的 tile 形状改 sparse" 不成立：direct 读失去 staging 收益、64-key tile 让 CTA 数减半
+（每 query 仍需独立 gather），负 8–9%。**稠密参考臂 12.8k 的差距必须靠结构改动**：
+1. 选中 support 的 **连续化/去 paged 地址 staging**（每 query 一次 gather 到连续 scratch，再走
+   高效 attention 内循环）；
+2. 或 **多 query/CTA** 的稀疏注意力（共享 query 侧 staging 与 tile 调度，每 query 保留独立
+   selected 列表与累加器）。
+两项均为内核级重写，下一阶段实施；在此之前 prefill 的 QSA 侧没有开关级收益（
+`QSA_LOAD`、`QSA_SLICES`、chunk、几何均试过）。
+
+### 145.4 当前基线（本轮结束）
+
+| 路线 | prefill | decode 无 MTP | 目标 |
+|---|---|---|---|
+| q4native（R:\...\_wtest） | 9.63–9.91k（安静窗口） | 174–179.5 | 12.5k / 220 |
+| 交付精度（GGUF 原块） | 4.02k | 90–92 | 9k / 180 |
