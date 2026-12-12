@@ -5894,3 +5894,33 @@ fp8（codes+scales 4KB 级）并用 **fp8 mma 直接消费**（或在 ldmatrix �
 hc 三件套（55.5ms）的 **route 表、split 参数、combine/norm 融合形态** 三个方向全部试过并证伪。
 要再回收时间只能做 **op 级数学融合**（把 `hc_mix` 与 `hc_combine_norm` 之间的一次 residual 读写
 合并，或把 up/down mix 与 combine 收进同一 kernel），这需要新 kernel 实现，属下一实现周期。
+
+## 164. decode 预算断点：CUDA Graph 开关给出 2x（round 149）
+
+### 164.1 实验
+
+同一 40-token decode（q4native，静默窗外的普通窗口）：
+
+| 模式 | decode |
+|---|---|
+| 默认（whole-layer CUDA Graph） | **174.8 tok/s** |
+| `--no-cuda-graph` | **84.7 tok/s** |
+
+⇒ **decode 是 host/提交受限**：关掉 graph 后每 token 的 host 提交（40 层 × ~35 kernel ≈ 1400 次
+launch）成为瓶颈，速度直接砍半。这条 2x 说明 decode 220 的路在**减少每步 kernel 数/提交量**
+（kernel 融合、批量小 op），而不是调整单个 kernel 的配置。
+
+### 164.2 探针限制（记录）
+
+尝试在 `ordinary_decode_batch` 的 `run_layers` 前后加 CUDA event 做"设备 span vs host span"：
+默认模式下整个 step 处于 **stream capture**（`DecodeGraphDefinition::capture`）中，event 记录被
+当作 graph 节点，elapsed 恒为 0；`--no-cuda-graph` 下该路径又不经过被插桩的函数（走另一条
+verify 路径）。⇒ decode 的逐段预算需要在 **capture 内部** 或 **用 graph node 级工具**（nsys 在此
+box 上丢事件、不可靠），当前没有可用的细粒度测量，属待补能力。
+
+### 164.3 结论
+
+- decode 174.8 tok/s 与目标 220 的差距（5.72→4.55 ms/token）应通过**每步 kernel 精简/融合**获得；
+- 优先候选：把 per-layer 的 hc 三件套（4–5 launch）与 MoE 的 gather/scan 小核合并，或将多个小
+  op 收进一个 graph 内的融合 kernel；
+- 下一步实现周期从这里开始（与 prefill 的 hc/MoE 结构优化共用同一批 kernel 改动）。
