@@ -5378,3 +5378,28 @@ Q 侧 staging；目标把 3.0–3.6 ms/层降到 all_select 量级（≤1.5 ms/�
 2. 4K prefill 剩余到 12.5k 的差距（10.9k → 12.5k）主要在 non-QSA 部分：MoE/linear/FFN 的整链
    与 host 段，下一步用 `NINFER_STAGE_TIMING`/`NINFER_PARTITION` 重新分解当前层耗；
 3. decode 220 目标：MoE 已 ~1.2ms/token，需要在 attention/GDN/linear 与调度上继续。
+
+### 148.5 同窗内核级 A/B：稀疏 attention 3.9 vs 8.0 ms/层（2.06×）
+
+`NINFER_QSA_OP_TIMING`（默认小链 vs `NINFER_QSA_GEOM=4` 旧几何，同窗口两对）：
+
+| 臂 | chunk1 gqa（dense all_select） | chunk2 gqa（sparse） | chunk2 indexer |
+|---|---|---|---|
+| 小链（新默认） | 1.21 / 1.28 | **3.88 / 3.89** | 0.83 / 0.79 |
+| 旧几何 | 1.27 / 1.47 | **7.99 / 8.01** | 0.79 / 0.82 |
+
+⇒ 小链把稀疏 attention 从 ~8ms/层降到 ~3.9ms/层（**2.06×**）；与 dense 的 1.25ms/层仍有 3.1×
+差距，继续收敛靠多 query CTA / reduction 出 smem。
+
+### 148.6 干净 partition：host mixer 2.0–2.1 ms/层是新瓶颈
+
+`NINFER_PARTITION`（无 QSA sync 探针，11.0k prefill 窗口）：
+
+| chunk | block wall | host mixer | host ffn | host 合计 | residual（GPU 异步段） |
+|---|---|---|---|---|---|
+| 1（2048 tok） | 168.9 ms | 1.963 ms/层（78.5） | 0.852（34.1） | 113.0 | 55.9 ms |
+| 2（1973 tok） | 185.7 ms | 2.114 ms/层（84.6） | 0.462（18.5） | 103.5 | 82.2 ms |
+
+QSA 各 Op 的 host 只有 ~0.5ms/层；40 层里 30 层是 GDN ⇒ **GDN 的 host mixer 约 2.6 ms/层**
+（30×2.6 ≈ 78ms，与 mixer 总量吻合）。⇒ 下一靶点：GDN prefill 的 host 路径（投影/chunked GDN
+规划与提交），其次是 indexer 0.8ms/层与稀疏 attention 剩余 3.1× 差距。
