@@ -5443,3 +5443,28 @@ out；纯 host clock，无同步）。4K prefill（11.0k 窗口，90 次 layer �
    pred-ring/PLE 等待，以及 `expert_stream`/`expert_cache` 的 event 路径在**全驻留产物**上是否仍被触发；
 2. 用 `NINFER_ROUTE_IDS_PIPELINE=0` 类开关（若存在）或把 `consume` 改成按层批量/避免阻塞做 A/B；
 3. GDN 的 0.236 ms/层确认无需优化；indexer 0.8ms/层与稀疏 attention 3.9ms/层仍是 GPU 侧主目标。
+
+## 150. 事件同步线索的落实：route-ids 读回不是来源（round 136）
+
+### 150.1 先验假设
+
+§149 的 `cudaEventSynchronize` 318 次/1.21s 中位 2.78ms，最大 336ms；候选之一是每层的 route-ids
+D2H 读回（`ffn.cpp` 的 `RouteIdsPipeline::consume`）。
+
+### 150.2 实测与代码核对
+
+- 代码：`streamed_ffn` 的 early fetch 被包在 `if (!o1_skip_armed() && !moe.stream->fully_resident()
+  && !static_covered)`（ffn.cpp:2798）；q4native 全驻留 ⇒ **该读回根本不执行**。`split_moe_ffn`
+  的同类读回同样以 `!resident` 为前提。
+- A/B（4K prefill，`NINFER_FETCH_IDS=0`）：
+  - 正序 3 对：default 10,500/10,600/10,600 vs fetch0 10,700/10,700/10,800（看着 +1.5%）；
+  - **反序 2 对**：fetch0 10,800/10,900 vs default 10,800/11,000（**无差异**）。
+  ⇒ 正序收益是"后跑更热"的顺序偏置；`FETCH_IDS=0` 对全驻留产物**中性**，与代码分析一致。
+
+### 150.3 结论与下一步
+
+1. route-ids 读回**排除**；318 次 event sync 的剩余候选：PLE 窗口等待、模型加载/预热段、decode
+   路径、以及 ops 内部（如 stream-ordered 分配）。下一步给 `cudaEventSynchronize` 的调用点加
+   计数器+耗时（按调用点分桶），一次运行即可定位第一来源；
+2. **方法学教训**：任何 env A/B 必须正序+反序成对（或交替起始），否则"第二跑更热"可伪造 1–2%
+   的收益；此后的 A/B 都按正反序成对执行。
