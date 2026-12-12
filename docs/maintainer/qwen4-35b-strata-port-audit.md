@@ -6039,3 +6039,32 @@ hc_mix 的数学是瓶颈结构：
 - 用 `NINFER_DECODE_NODES=1` 复测节点数（目标 ≤630）；
 - 24-id/PPL 门禁 + 正反序 decode A/B；
 - 与 prefill 侧 hc（55.5ms）/MoE（103ms）共用同一批 kernel 改动，一改两得。
+
+## 168. 行动项①：去掉每层 product memset 的尝试——被 split 的 shared 尾部阻断（round 153）
+
+### 168.1 动机与实现
+
+layer 循环里每层有一次 `cudaMemsetAsync(product, 0)`（40 次/token，占 41 个 memset 节点：
+"FFN 家族是 accumulate 形式"）。尝试 `NINFER_HC_PRODUCT_WRITE`：
+- 层循环：当写入形式可用时跳过 memset；
+- `streamed_ffn` 的 3 个 device 侧 `MoeEpilogue::AddResidual` 改为 `Write`（其余 split/host 路径保持
+  AddResidual）。
+
+### 168.2 实测与阻断原因
+
+- 数值门禁：ids/PPL **完全一致**（14.046418）——write 形式本身在已覆盖路径上正确；
+- 但 decode graph 节点数不变（918/41 memset），调试打印显示 q4native 的 FFN 走的是
+  **`moe->split`**（`split=1 stream=0`），而 split 路径的 memset 不能跳过：
+  split 产物的 **shared expert**（`shared_gate/up/down`）在 routed 项之后用
+  `launch_swiglu_pair_tail`（cooperative，accumulate 进 residual）追加，所以 routed 项不能单独写成
+  Write 形式。
+
+### 168.3 结论与下一步
+
+去掉这 40 个 memset 需要：
+1. 给 shared 尾部（`launch_swiglu_pair_tail` 及其 pair 形式）增加 **write 形式**，并把执行顺序改为
+   **shared 先写、routed 后加**；或
+2. 用临时缓冲 + 一次合并 add（会引入新 kernel，收益抵消）。
+
+⇒ 行动项① 本轮**未落地**（env 臂已回退），但把阻断点定位到了 split 的 shared 尾部；这是下一步
+hc/MoE 融合改动的第一个具体切入点（同时影响 prefill 与 decode 的每层 launch 数）。
