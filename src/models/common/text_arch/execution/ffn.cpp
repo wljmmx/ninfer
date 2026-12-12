@@ -1879,16 +1879,23 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
     const bool force_resident = resident_switch != nullptr && resident_switch[0] != '0';
     const bool resident = force_resident || !streaming || moe.stream->fully_resident() ||
                           moe.stream->host_leg_decode(columns);
-    // NINFER_HC_PRODUCT_WRITE (A/B, decode only): the layer loop skips its zero fill for this shape
-    // and the shared expert is written first here, then the routed term adds onto it. The write is
-    // the same arithmetic as the fill-plus-accumulate because the slot starts at zero.
+    // NINFER_HC_PRODUCT_WRITE (decode only): the layer loop skips its zero fill for this shape, so
+    // the routed pass writes the product instead of adding into it. The shared expert still adds
+    // afterwards, exactly as it did, so the summation order and every rounding are unchanged.
+    static const bool hc_route_write_switch = [] {
+        const char* value = std::getenv("NINFER_HC_PRODUCT_WRITE");
+        return value == nullptr || value[0] != '0';
+    }();
+    const bool hc_route_write = hc_route_write_switch && !streaming && moe.split.has_value() &&
+                                columns == 1 && resident;
+    // NINFER_HC_PRODUCT_WRITE (A/B, decode only): the layer loop skips its zero fill for this shape,
+    // so the routed pass writes the product instead of adding into it. The shared expert still adds
+    // afterwards, exactly as before, so the summation order and every rounding are unchanged.
     static const bool hc_write_first = [] {
         const char* value = std::getenv("NINFER_HC_PRODUCT_WRITE");
         return value == nullptr || value[0] != '0';
     }();
-    const bool shared_pre_write = hc_write_first && !streaming && moe.split.has_value() &&
-                                  columns == 1 && resident;
-    bool shared_written = false;
+
     static const char* const ids_switch = std::getenv("NINFER_FETCH_IDS");
     const bool ids_requested            = ids_switch == nullptr || ids_switch[0] != '0';
     static double miss_fraction         = 0.0;
@@ -1948,21 +1955,6 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
         MemoryArena arena(MemorySpan{block.data, block.bytes, execution.device()});
         const auto& experts = streaming ? moe.stream->experts() : moe.routed;
         if (resident) {
-            // Shared expert first, in write form, so the routed pass can keep its accumulate
-            // epilogue without a preceding fill of the product (NINFER_HC_PRODUCT_WRITE).
-            if (shared_pre_write) {
-                const auto& pre_gate = moe.split->shared_gate;
-                const auto& pre_up   = moe.split->shared_up;
-                const auto& pre_down = moe.split->shared_down;
-                Tensor pre_act = workspace.alloc(DType::BF16, {intermediate, columns});
-                shared_written = ops::detail::ggml::launch_swiglu_pair_tail(
-                    hidden, pre_gate.weight, pre_up.weight, pre_down.weight, shared_coeff, pre_act,
-                    residual, stream, /*write=*/true);
-                if (!shared_written) {
-                    // The cooperative tail declined; restore the fill the layer loop skipped.
-                    CUDA_CHECK(cudaMemsetAsync(residual.data, 0, residual.bytes(), stream));
-                }
-            }
             // Today's path, unchanged: every route is addressable, so the pass reads the whole layer
             // and adds it into the residual. A pool that holds the layer is bit-identical to the
             // behaviour before the layering existed.
@@ -1980,7 +1972,9 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                                          "(gate/up/down form)");
             }
             ops::routed_swiglu(hidden, routed, experts, routes, ops::ExpertSubset{},
-                               ops::MoeEpilogue::AddResidual, residual, arena, execution);
+                               hc_route_write ? ops::MoeEpilogue::Write
+                                              : ops::MoeEpilogue::AddResidual,
+                               residual, arena, execution);
         } else {
             // Split layer. The tier's routes are the ones the pool cannot hold: fetch what the CPU
             // half needs first (it syncs), hand the ids to ensure() so the placement costs no second
@@ -2485,39 +2479,6 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
     const auto& shared_gate = moe.split->shared_gate;
     const auto& shared_up   = moe.split->shared_up;
     const auto& shared_down = moe.split->shared_down;
-    if (shared_written) {
-        // Already folded in before the routed pass; only the shared coefficient dump and the
-        // prediction hook below still need to run.
-        verify_dump("shared-coeff", shared_coeff, static_cast<std::int32_t>(columns),
-                    static_cast<std::int32_t>(columns * 4), 1, 0, stream);
-        if (predict_next != nullptr) {
-            predict_next_layer(residual, *predict_next, workspace, execution, moe.stream.get());
-        }
-        {
-            auto& control = policy_controller();
-            control.note_layer();
-            if (std::getenv("NINFER_SPLIT_TIMING") != nullptr) { control.report(); }
-        }
-        if (std::getenv("NINFER_GAP_SPLIT") != nullptr) {
-            const auto end = std::chrono::steady_clock::now();
-            const auto us  = [](auto from, auto to) {
-                return std::chrono::duration<double, std::micro>(to - from).count();
-            };
-            const auto at = static_cast<std::size_t>(moe.stream != nullptr ? moe.stream->bank_index()
-                                                                           : 0);
-            const auto line = [&](const char* name, double value) {
-                std::fprintf(stderr, "[gap] %s us=%.0f layer=%zu ffn=1\n", name, value, at);
-            };
-            line("ffn.route", us(ffn_t0, ffn_t_fetch));
-            line("ffn.ensure", us(ffn_t_fetch, ffn_t_ensure));
-            line("ffn.mask", us(ffn_t_ensure, ffn_t_mask));
-            line("ffn.device", us(ffn_t_mask, ffn_t_dev));
-            line("ffn.cpu", us(ffn_t_dev, ffn_t_gemm));
-            line("ffn.shared", us(ffn_t_gemm, end));
-            std::fflush(stderr);
-        }
-        return;
-    }
     Tensor act  = workspace.alloc(DType::BF16, {intermediate, columns});
     Tensor term = workspace.alloc(DType::BF16, {hidden_rows, columns});
     // NINFER_FUSED_MOE_TAIL takes the same tail as one cooperative launch: gate/up/SiLU, a grid-wide

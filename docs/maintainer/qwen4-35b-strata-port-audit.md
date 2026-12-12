@@ -6128,3 +6128,32 @@ host 提交 1400 次 launch"，与 graph 内 node 数不是同一瓶颈。
   hidden 尺寸缓冲的逐层清零），以及 hc 的 2-launch mix 里可去掉的工作；
 - `NINFER_FUSED_ROUTE` 保持 opt-in（中性收益，不改变默认行为）；全名/memset 直方图探针保留
   （`NINFER_DECODE_NODES_FULL`、`NINFER_DECODE_NODES_MEMSET`）。
+
+## 171. 行动项① 修正版：routed 写 + shared 后加的位相同顺序（decode ≈+1.8%，节点 918→878）（round 156）
+
+### 171.1 为什么先前版本被回退
+
+§169 的 shared-first 版本在 cooperative 尾部被拒时回退到五次 launch，但那会改变求和顺序
+（先 shared 后 routed vs 先 routed 后 shared），bf16 舍入次序不同 ⇒ **24-id 门禁漂移**，不可接受。
+
+### 171.2 最终实现（保序 + 去填充）
+
+- 层循环保持"decode 该形状跳过 product 清零"（`NINFER_HC_PRODUCT_WRITE=0` 关闭）；
+- `split_moe_ffn` 的 resident 分支把 **routed 侧 epilogue 改为 `MoeEpilogue::Write`**（product 空 ⇒
+  写形式与"清零 + accumulate"逐位相同）；
+- shared expert 仍在 routed 之后按原路径 `AddResidual` 折叠 ⇒ **求和顺序与舍入完全不变**；
+- 删除了 §169 里被拒的 shared-first/cooperative 回退代码（对本产物 shared 是 linear-quant，
+  两条 ggml 路径都不适用）。
+
+### 171.3 实测
+
+- 门禁**逐位一致**：24-id 不变、PPL **14.046418**、长上下文 **22.372624**；
+- decode graph：**918 → 878 节点**，memset **41 → 1**（40 个 4096B 的 product 清零全部消失）；
+- decode A/B（写入 vs 清零）：162.7/161.3、165.9/158.5、160.8/157.2 与反序 161.9/164.4、
+  164.2/160.2 ⇒ **均值 +1.8%**（窗口相关，逐位安全）；
+- prefill 不含该形状（tokens>1），行为不变。
+
+### 171.4 结论
+
+行动项① 以 **routed-write 保序版本**落地；节点账本降到 878，剩余 memset 只有 1 个 4 字节。
+后续可继续做 ②/③ 的实际工作削减（按 §170 结论，仅减节点无效）。
