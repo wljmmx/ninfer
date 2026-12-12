@@ -53,6 +53,54 @@ void qsa_mark(cudaStream_t stream, const char* step, int layer) {
     std::fflush(stderr);
 }
 
+// NINFER_QSA_OP_TIMING: attribute one indexed layer's mixer time to its four Ops. The host clock
+// brackets each Op's call (its planning/launch work); one event per Op on the stream gives that
+// Op's own GPU span after a single closing sync. Diagnostic only: the sync is inside the arm.
+struct QsaOpTimer {
+    std::array<cudaEvent_t, 5> events{};
+    std::array<std::chrono::steady_clock::time_point, 5> host{};
+    bool active = false;
+
+    void begin(cudaStream_t stream) {
+        static const bool on = std::getenv("NINFER_QSA_OP_TIMING") != nullptr;
+        if (!on) { return; }
+        active = true;
+        for (auto& event : events) {
+            if (event == nullptr) { (void)cudaEventCreate(&event); }
+        }
+        host[0] = std::chrono::steady_clock::now();
+        (void)cudaEventRecord(events[0], stream);
+    }
+    void mark(int step, cudaStream_t stream) {
+        if (!active) { return; }
+        host[step] = std::chrono::steady_clock::now();
+        (void)cudaEventRecord(events[step], stream);
+    }
+    void end(cudaStream_t stream, int layer) {
+        if (!active) { return; }
+        active = false;
+        (void)cudaEventSynchronize(events[4]);
+        const auto host_ms = [&](int a, int b) {
+            return std::chrono::duration<double, std::milli>(host[b] - host[a]).count();
+        };
+        const auto gpu_ms = [&](int a, int b) {
+            float ms = 0.0F;
+            return cudaEventElapsedTime(&ms, events[a], events[b]) == cudaSuccess ? ms : 0.0F;
+        };
+        std::fprintf(stderr,
+                     "[qsa-t] layer=%d host: prep=%.2f idx=%.2f gqa=%.2f tail=%.2f | gpu: prep=%.2f "
+                     "idx=%.2f gqa=%.2f tail=%.2f total=%.2f ms\n",
+                     layer, host_ms(0, 1), host_ms(1, 2), host_ms(2, 3), host_ms(3, 4),
+                     gpu_ms(0, 1), gpu_ms(1, 2), gpu_ms(2, 3), gpu_ms(3, 4), gpu_ms(0, 4));
+        std::fflush(stderr);
+    }
+};
+
+QsaOpTimer& qsa_op_timer() {
+    static thread_local QsaOpTimer timer;
+    return timer;
+}
+
 // NINFER_QSA_META: read the pass's device metadata back once per layer call. This is the one place
 // the wiring reads device state, and it exists only to attribute a fault to a bad selector.
 void qsa_meta_probe(const char* stage, int layer, const Tensor& positions, const Tensor& columns,
@@ -207,12 +255,15 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
 
     // `query` and `index_query` exactly alias their projections, which prepare admits: it is the
     // normalization and rotation of that same storage, not a second buffer.
+    auto& qsa_timer = qsa_op_timer();
+    qsa_timer.begin(s);
     Tensor prepared_query      = projected.query;
     Tensor prepared_index_query = projected.index_query;
     ops::qsa_prepare(projected, prepare_parameters, batch_view, rope, before, cache, records,
                      prepared_query, prepared_index_query, execution);
     qsa_meta_probe("after-prepare", fidx, positions, valid_columns, *active_qsa_base_positions_,
                    *active_qsa_offsets_, source_slots, destination_slots, batch, s);
+    qsa_timer.mark(1, s);
     qsa_mark(s, "prepare", fidx);
     // Same names the dense arm writes: its post-norm/post-RoPE Q and its pre-append V.
     qsa_dump_tensor("NINFER_QSA_LAYER_DUMP", "query",
@@ -253,6 +304,8 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
             kv_.layer_view(static_cast<std::uint32_t>(fidx)),
             ops::CausalAttentionExecutionEnvelope{visible, visible}, work_, dense_out, execution);
         ops::sigmoid_mul(gate_flat.view({head_dim, query_hd, T}), dense_out, s);
+        qsa_timer.mark(2, s);
+        qsa_timer.mark(3, s);
     } else {
         const auto selection_blocks =
             static_cast<std::int32_t>(config_.indexer->selection_blocks());
@@ -269,13 +322,15 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
         };
         ops::qsa_indexer(prepared_index_query, index_cache, batch_view, indexer_envelope, work_,
                          selected, execution);
-        qsa_mark(s, "indexer", fidx);
+        qsa_timer.mark(2, s);
+    qsa_mark(s, "indexer", fidx);
         // The sparse Op applies the output gate itself, so its output is already the gated
         // attention result the dense arm computes with sigmoid_mul.
         ops::qsa_sparse_gqa(prepared_query, gate_flat.view({head_dim, query_hd, width, batch}),
                             main_cache, batch_view, selected, gqa_envelope, work_, attention,
                             execution);
-        qsa_mark(s, "sparse_gqa", fidx);
+        qsa_timer.mark(3, s);
+    qsa_mark(s, "sparse_gqa", fidx);
     }
 
     // The mixer's own output per rectangle column: both arms write the same tensor, so one probe
@@ -290,6 +345,8 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
         records.raw_keys, records.rope_positions, *active_qsa_base_positions_, valid_columns};
     ops::qsa_tail_extract(before, read_records, valid_columns,
                           qsa_tail_view(fidx, destination_slots), execution);
+    qsa_timer.mark(4, s);
+    qsa_timer.end(s, fidx);
     qsa_mark(s, "tail_extract", fidx);
 
     qsa_dump_tensor("NINFER_QSA_KV_DUMP", "main_key", main_cache.k_pages, fidx, 0, s);

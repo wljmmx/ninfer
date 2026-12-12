@@ -5293,3 +5293,35 @@ support 拆到 N 个 CTA（grid.y=N），partial 输出由 `sparse_gqa_merge_ker
 `cudaFuncSetAttribute` 直接 invalid；Direct load 版本在 W4 原型里已测得更慢（−8~9%）。
 ⇒ 在现有 storage 布局下，"更大 tile / 更少 warp" 的几何变体全部走不通，稀疏 prefill 的修复
 必须动 storage/累加器结构（多 query CTA 或 selected-support 连续化），见 §144.4。
+
+## 147. QSA Op 级计时：稀疏 attention 3.0–3.6 ms/层，indexer 0.4–0.5 ms/层（round 133）
+
+### 147.1 新探针
+
+`NINFER_QSA_OP_TIMING=1`（`qsa_layer.cpp`，诊断专用，默认关闭）：在 indexed layer 的 four Ops
+（prepare / indexer / sparse_gqa / tail_extract）各记一个 CUDA event 与一个 host 时间戳，整层结束
+一次 sync 后打印 `[qsa-t] layer=N host: prep/idx/gqa/tail | gpu: prep/idx/gqa/tail/total`。
+
+### 147.2 实测（q4native，4K prompt，chunk 2048，3 个 pass 平均）
+
+| QSA layer | gpu prep | gpu indexer | **gpu sparse_gqa** | host 合计 |
+|---|---|---|---|---|
+| 0 | 0.10 | 0.58 | **3.58** | ~1.2 |
+| 1–9 | 0.02–0.03 | 0.39–0.49 | **3.00–3.59** | ~0.2 |
+
+⇒ 每个 indexed layer 的 QSA 主成本是 **sparse_gqa（attention）3.0–3.6 ms GPU** + indexer 0.4–0.5 ms；
+host 侧（规划/提交）只有 0.2–0.4 ms，**不是 host 瓶颈**。dense 参考臂里同几何的 all_select kernel
+约 0.34 ms/层（§144），即当前稀疏 kernel 比它慢约 **10–15×**——与 chunk2 实测差 73.5ms 吻合：
+
+```
+base : chunk1(dense) 190.3ms + chunk2(sparse) 250.5ms
+full : chunk1 188.8ms + chunk2 177.0ms
+```
+
+### 147.3 结论与下一步
+
+1. 4K prefill 的 QSA 罚金 = 10 layers × ~4 ms ≈ 40 ms（仅 chunk2 走稀疏），加上 indexer 的
+   ~5 ms/chunk；把稀疏 attention 做到 all_select 同级即可回收 ~45–70 ms/chunk；
+2. 稀疏 kernel 的几何变体已全部试尽（§145），剩余按结构改：**多 query CTA**（提高每 CTA 的
+   staging 复用与 warp 占用）或 selected-support 连续化；
+3. 探针保留为 env 门控，后续优化直接用它做逐 Op A/B。
