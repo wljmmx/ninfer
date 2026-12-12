@@ -5468,3 +5468,37 @@ D2H 读回（`ffn.cpp` 的 `RouteIdsPipeline::consume`）。
    计数器+耗时（按调用点分桶），一次运行即可定位第一来源；
 2. **方法学教训**：任何 env A/B 必须正序+反序成对（或交替起始），否则"第二跑更热"可伪造 1–2%
    的收益；此后的 A/B 都按正反序成对执行。
+
+## 151. 事件同步的真实归属：全部在后台 fill 线程，compute 线程很快（round 137）
+
+### 151.1 方法
+
+直接查 nsys 导出的 SQLite（`CUPTI_ACTIVITY_KIND_RUNTIME`/`KERNEL` + `StringIds`），按
+`globalTid` 归属每条 CUDA API，并统计每线程的 API 总时长、调用间隙与 GPU kernel 总时长——比
+`cuda_api_sum` 的进程级汇总可靠：
+
+| 线程 | 角色 | 关键 API | 耗时 |
+|---|---|---|---|
+| `…529564` | engine compute worker | `cudaLaunchKernel` 2,416 次；`cudaStreamSynchronize` 10 次 | API **90.2 ms**，间隙 28.6 ms，**span 118.7 ms** |
+| `…503684` | expert-cache fill/preload | **`cudaEventSynchronize` 318 次**；`cudaMemcpyAsync` 1,176 次 | sync **1,211.7 ms**，copy 234.5 ms |
+| `…529504` | loader | `cuLibraryLoadData`、1 次 221 ms launch | 启动期 |
+
+GPU kernel：2,517 次、总时长 **85.3 ms**、span 2,631 ms。
+
+### 151.2 结论（更正 §149/§150 的线索）
+
+1. **318 次 event sync 全部属于后台 fill 线程**（专家/宿主层预取线程），不在 prefill 关键路径上；
+   compute worker 线程整轮只花 90 ms API + 29 ms 间隙 = **118.7 ms**；
+2. `NINFER_HOST_FILL_ASYNC=0` / `NINFER_HOST_FILL_THREADS=1` / `NINFER_HOST_PREFETCH=0` /
+   `NINFER_DMA_BATCH=0` 的 prefill A/B 全在 10.6–11.0k 噪声内 ⇒ 该后台线程不 gate prefill；
+3. 因此 §149 的"host 等待是主因"的读数被**进程级 API 汇总误导**（它把后台线程的并行等待也加进
+   来了）；真正关键路径必须用引擎侧的分段计时（`[ffn]`/`[partition]`/`[qsa-t]`）或单线程 API
+   归属来测。
+
+### 151.3 下一步
+
+1. 用 compute worker 线程的 API 间隙 + 引擎分段计时重建 prefill 关键路径（当前唯一可信的候选是
+   GPU 依赖链与 PLE prepare 等待；需逐段计时确认）；
+2. 后台 fill 线程在"全驻留"产物上仍在做 1,176 次 copy + 318 次 sync：确认这些 copy 是否是
+   **无用功**（全驻留时没有 host tier 需要填充），若是则关掉可减少 PCIe/CPU 争用（对 prefill 的
+   影响在噪声内，但可降低机器抖动敏感性）。
