@@ -6007,3 +6007,35 @@ Top 家族（每 token 次数）：
 1. 按上表从 **hc（161）** 与 **q8 simt（120）** 开始融合（与 prefill 的 55.5ms/103ms 优化同源）；
 2. 融合后用本探针复测节点数，目标是 872 → ≤600，decode 预计 174 → 200+；
 3. `NINFER_DECODE_NODES` 探针保留（env 门控、零成本）。
+
+## 167. hc 融合设计：242/872 个节点（28%）的可行性（round 152）
+
+### 167.1 节点归属细化
+
+§166 的家族表里 `bf16_a16_gemv_kernel` 81 次与 `hc::mix::up_mma_mix_kernel` 81 次成对出现，对应
+`hc_mix` 在 decode（columns=1）走 `Down::Gemv + Up::Folded16x16` 的两次 launch；`hc::norm_kernel`
+80 次 = `hc_combine` 每层 2 次。⇒ **hc 合计 242 个节点/ token（27.8%）**，不是 §166 的 161。
+其余大头：q8 simt 120、route 80、token_swiglu 80、silu+scale_add 80、gdn 90、QSA 40。
+
+### 167.2 融合方案（tokens==1 专用）
+
+hc_mix 的数学是瓶颈结构：
+`product[rank] = D[rank, 4W] · x[4W]`，`out[W] = U[W, rank] · product + injection`。
+
+- **单 kernel 冗余 product 方案**：每个宽度 tile 的 CTA 自己算完整 product（读 D 1MB/CTA，L2 常驻
+  ~50MB 可吸收；x 仅 16KB），随后做本 tile 的 U 乘加。节点数 2→1（hc_mix 81+81 → 81），
+  估计节省 81 节点/token（~9%），代价是 L2 带宽（32MB/hc_mix ≈ 3–6µs，可接受）；
+- **hc norm 融合**：`hc_combine` 的 combine（residual += injection*product）对 token=1 已走单 kernel
+  norm，无可再合；只能与 hc_mix 跨算子融合（受算法顺序限制，不可行）；
+- 其他可合：`silu_and_mul` + `scaled_add_bf16x8`（各 40）在同一 token 链上相邻但被 down 依赖隔开，
+  不可合；`route`（80）与 `token_swiglu`（80）可考虑一次 launch 处理多 bank（需改 routing 布局）。
+
+**可落地顺序**：① hc_mix 单 kernel（−81 节点，~9%）；② route/token_swiglu 多 bank 合并（−80，
+~9%）；③ q8 simt 120 的三次小 gemm 合并（需权重拼接，~13%）。三项全做 ⇒ 872→~630，decode
+预计 174→200+。
+
+### 167.3 验收
+
+- 用 `NINFER_DECODE_NODES=1` 复测节点数（目标 ≤630）；
+- 24-id/PPL 门禁 + 正反序 decode A/B；
+- 与 prefill 侧 hc（55.5ms）/MoE（103ms）共用同一批 kernel 改动，一改两得。
