@@ -5961,3 +5961,49 @@ box 上丢事件、不可靠），当前没有可用的细粒度测量，属待�
 
 交付精度产物：`--prefill-chunk 1536`（原 2048），其余不变（host-leg、cache 20000、headroom 896、
 kv fp8、无 cuda graph）。
+
+## 166. decode 每 token 的 launch 账本：872 个 kernel / 918 个 graph 节点（round 151）
+
+### 166.1 新探针（`NINFER_DECODE_NODES=1`）
+
+decode 每步被整体 capture 成 CUDA Graph（§164），所以**图的节点数就是 host 否则需要提交的 launch
+数**。`core/decode_graph.cpp` 在 capture 成功后按节点类型统计，并用
+`cudaGraphKernelNodeGetParams` + `cudaFuncGetName` 输出**按 kernel 家族的直方图**（不依赖 nsys，
+一次运行即可）。诊断用、默认关闭。
+
+### 166.2 实测账本（q4native，单 lane decode）
+
+```
+nodes=918 kernel=872 memset=41 memcpy=5
+```
+
+Top 家族（每 token 次数）：
+
+| 次数 | kernel 家族 |
+|---|---|
+| **120** | `q8_a16_simt_kernel`（q8 小 gemm/gemv，3/层）|
+| 81 | `bf16_a16_gemv_kernel` |
+| **81** | `hc::mix::up_mma_mix_kernel` |
+| **80** | `hc::norm_kernel` |
+| 80 | route 内核 |
+| 80 | token_swiglu 内核 |
+| 40+40 | `silu_and_mul` + `scaled_add_bf16x8` |
+| 40 | `q8_a16_gemv` |
+| 31 | `q5_rowsplit_gemm_simt` |
+| 30+30+30 | gdn_control mma / gdn recurrent / rmsnorm_warp |
+| 10 各 | qsa prepare / indexer_finish / sparse_gqa_mma / q8 sliced-k |
+
+### 166.3 量化结论
+
+- 872 次 kernel/token，QR 平均每 kernel 即使只有 ~5 µs 的图内调度+依赖开销 ⇒ **~4.4 ms/token 的
+  node 开销**，与实测 5.7–6.2 ms/token 同量级；这解释了 §164 的"关 graph 掉一半"（host 提交）和
+  仍离 220 目标差 25%（图内 node 调度/依赖）的本质；
+- **hc 两项合计 161 kernel/token（18.5%）**、q8 simt 120（13.8%）是最大的可融合目标；
+- 到 220 tok/s（4.55 ms/token）需要把 node 数压到 ~600 以下或增大单 kernel 工作量（融合
+  `silu_and_mul`/`scaled_add`/`hc norm`/`q8 simt` 等小核，或把每层的小 op 合并）。
+
+### 166.4 下一步
+
+1. 按上表从 **hc（161）** 与 **q8 simt（120）** 开始融合（与 prefill 的 55.5ms/103ms 优化同源）；
+2. 融合后用本探针复测节点数，目标是 872 → ≤600，decode 预计 174 → 200+；
+3. `NINFER_DECODE_NODES` 探针保留（env 门控、零成本）。

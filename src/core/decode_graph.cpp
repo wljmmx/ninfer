@@ -1,5 +1,11 @@
 #include "core/decode_graph.h"
 
+#include <cstdlib>
+#include <map>
+#include <string>
+#include <vector>
+#include <algorithm>
+
 #include "core/device.h"
 #include "core/nvtx.h"
 
@@ -78,6 +84,65 @@ void DecodeGraphDefinition::capture(cudaStream_t stream, const std::function<voi
     }
 
     graph_ = graph;
+    // NINFER_DECODE_NODES (diagnostic): one decode step is captured as a graph, so the graph's node
+    // count is the exact number of launches the host would otherwise submit per token - the number
+    // that decides whether a step is submission bound. Printed once per process.
+    static const bool report_nodes = std::getenv("NINFER_DECODE_NODES") != nullptr;
+    static bool nodes_shown = false;
+    if (report_nodes && !nodes_shown) {
+        nodes_shown = true;
+        std::size_t count = 0;
+        if (cudaGraphGetNodes(graph_, nullptr, &count) == cudaSuccess && count > 0) {
+            std::vector<cudaGraphNode_t> nodes(count);
+            if (cudaGraphGetNodes(graph_, nodes.data(), &count) == cudaSuccess) {
+                std::size_t kernels = 0, memsets = 0, memcpys = 0, other = 0;
+                for (const auto& node : nodes) {
+                    cudaGraphNodeType type{};
+                    if (cudaGraphNodeGetType(node, &type) != cudaSuccess) {
+                        ++other;
+                        continue;
+                    }
+                    switch (type) {
+                    case cudaGraphNodeTypeKernel: ++kernels; break;
+                    case cudaGraphNodeTypeMemset: ++memsets; break;
+                    case cudaGraphNodeTypeMemcpy: ++memcpys; break;
+                    default: ++other; break;
+                    }
+                }
+                std::fprintf(stderr,
+                             "[decode-nodes] nodes=%zu kernel=%zu memset=%zu memcpy=%zu other=%zu\n",
+                             count, kernels, memsets, memcpys, other);
+                // Per-family inventory: the same node count grouped by kernel name, so the fusion
+                // target is read off the graph instead of inferred from a profiler.
+                std::map<std::string, std::size_t> families;
+                for (const auto& node : nodes) {
+                    cudaGraphNodeType type{};
+                    if (cudaGraphNodeGetType(node, &type) != cudaSuccess ||
+                        type != cudaGraphNodeTypeKernel) {
+                        continue;
+                    }
+                    cudaKernelNodeParams params{};
+                    if (cudaGraphKernelNodeGetParams(node, &params) != cudaSuccess) { continue; }
+                    const char* name = "<unnamed>";
+                    (void)cudaFuncGetName(&name, params.func);
+                    std::string key(name);
+                    const auto cut = key.find('(');
+                    if (cut != std::string::npos) { key.resize(cut); }
+                    if (key.size() > 72) { key.resize(72); }
+                    ++families[key];
+                }
+                std::vector<std::pair<std::string, std::size_t>> ranked(families.begin(),
+                                                                        families.end());
+                std::sort(ranked.begin(), ranked.end(),
+                          [](const auto& a, const auto& b) { return a.second > b.second; });
+                for (std::size_t i = 0; i < ranked.size() && i < 18; ++i) {
+                    std::fprintf(stderr, "[decode-nodes] %5zu  %s\n", ranked[i].second,
+                                 ranked[i].first.c_str());
+                }
+                std::fflush(stderr);
+            }
+        }
+    }
 }
 
 bool DecodeGraphDefinition::ready() const noexcept { return graph_ != nullptr; }
