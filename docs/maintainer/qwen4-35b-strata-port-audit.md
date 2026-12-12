@@ -5285,3 +5285,11 @@ support 拆到 N 个 CTA（grid.y=N），partial 输出由 `sparse_gqa_merge_ker
 
 **结论**：稀疏 prefill 的 split 并行不是有效杠杆；剩余路径只有 §144.4 的结构改动（selected support
 连续化 / 多 query CTA），那是内核级重写，接下来实施。
+
+### 145.5 追加：N=64/2 warps 也不可行
+
+同一原型的第二个几何（64-key tile、2 warps、NK=32）：`SparseGqaLoad::Staged` 的 raw staging
+（codes+scales，N=64 时约 32 KiB）叠加 64 KiB tile storage 与 32 KiB 统计区后超过 99 KiB 上限，
+`cudaFuncSetAttribute` 直接 invalid；Direct load 版本在 W4 原型里已测得更慢（−8~9%）。
+⇒ 在现有 storage 布局下，"更大 tile / 更少 warp" 的几何变体全部走不通，稀疏 prefill 的修复
+必须动 storage/累加器结构（多 query CTA 或 selected-support 连续化），见 §144.4。
