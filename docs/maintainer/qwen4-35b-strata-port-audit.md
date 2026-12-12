@@ -5681,3 +5681,30 @@ tile 重读一次四流 Up 权重）。
 - hc 的 Up 折叠形态**不是**可调收益点；
 - 剩余方向：把 `mix+combine` 的 4 次/层 launch 合并成更少的 kernel（需改 op 层），或评估 Down 侧
   `Split8x32` 的 split-K 参数；再往后是 MoE/GDN 长期项。
+
+## 157. 行动项 3 第二步：hc Down 换 Split8x16 更慢（round 143）
+
+sm_89 把 Down 的 TMA 路由统一映射到 `Split8x32`（表内最宽 split）。试 `NINFER_HC_SM89_DOWN16=1`
+改映射到 `Split8x16`（每 CTA 行数翻倍、并行度减半）：
+
+| 臂 | 4K prefill |
+|---|---|
+| 默认（Split8x32） | 11,300 / 11,000 |
+| Split8x16 | **10,500 / 10,600（−5%）** |
+
+⇒ 现有 `Split8x32` 已是 sm_89 上的正确选择；env 臂回退。
+
+### 157.1 行动项 3 小结
+
+hc 三件套（55.5ms）的**计划层（route/schedule）两个方向都已证伪**（Up 32x32 中性、Down 16 更慢）。
+剩余唯一路径是 **op 层合并**：把每层 4 次 launch（mix up、mix down、combine_vector、norm）收成更少
+的融合 kernel（需改 `gated_residual` 的 kernel/launch 结构）。这是下一步的实质工作。
+
+### 157.2 当前四项状态
+
+| 项 | 结果 |
+|---|---|
+| 1. QSA 投影 q8 schedule | 负结果 closed |
+| 2. 稀疏 attention | 小链 +8.4%、单切片 +2.6% 已提交；多 query CTA 未做 |
+| 3. hc 三件套 | 计划层双向证伪；剩 op 层合并 |
+| 4. MoE/GDN | 长期项 |
