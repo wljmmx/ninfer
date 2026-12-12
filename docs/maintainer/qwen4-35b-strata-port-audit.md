@@ -5025,3 +5025,14 @@ gpu weights used 19.8 GiB / 19.8 GiB ; free after weights 2.21 GiB   （全驻�
    - **B. 保持交付精度**：移植上游 native 专家/ prefill 内核（§15.3 D3.3/D3.4/D3.14，数周），在保留
      Q4_K/Q5_K/Q6_K 原块的前提下达到同样速度。
 4. 本节的 A/B 产物放在 `R:\model\qwen4_35b_a3b\_wtest\`，不进仓库；是否采纳由用户按质量口径决定。
+
+### 141.6 decode 的状态依赖（桌面 VRAM）
+
+同一产物、同一命令在不同窗口的 decode：安静窗口 **178.4–179.5**，桌面 VRAM 涨到 1.4 GiB 的窗口
+**173.8–174.4**。GPU 进程显存占用（Windows 计数器）：`dwm 2.1 GiB`、`explorer 168 MiB`、
+`GameViewerServer 160 MiB`、`NVIDIA Overlay 148+45 MiB`、`G-Menu 130 MiB`、`PICO Connect 98 MiB`、
+`csrss 153 MiB`。q4native 产物规划 `free after weights 2.21 GiB`，桌面占用升高后 WDDM 把一部分
+显存换回宿主，decode 掉 ~3%。
+
+⇒ **测 180 之前先释放桌面 VRAM**（关 PICO Connect / GameViewer 串流 / NVIDIA Overlay / G-Menu，
+或换独占机），否则同一二进制会在 174–180 之间漂移；这也是 §137 里 20000 pool 无法稳定复现的同一原因。
