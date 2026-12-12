@@ -5746,3 +5746,41 @@ hc 三件套（55.5ms）的**计划层（route/schedule）两个方向都已证�
 ⇒ QSA 总 GPU ≈ **54 ms**（占总 397ms 的 13.6%）；稀疏 attention 仍比 dense all_select 慢 2.2×。
 多 query CTA 若能把它压到 1.5–2.0ms/层，可回收 **~10–14 ms/chunk**（prefill +3~4%），这是
 item 2 剩余工作的定量依据。indexer（13ms 总量）是另一个次目标。
+
+## 159. 多 query 稀疏 CTA：实现级设计（下一阶段入口）
+
+### 159.1 目标与定量依据
+
+稀疏 attention 现为 **2.81 ms/层**（§158.4），dense all_select 为 1.27 ms/层；同几何下 2.2x 的
+差距来自"每个 query 一条链、每 tile 重读 KV"。多 query CTA 让同一 CTA 内两条独立链共享 SM 的
+指令/带宽窗口，目标 1.5–2.0 ms/层 ⇒ 回收 **10–14 ms/chunk**（prefill +3~4%）。
+
+### 159.2 现状约束（为什么必须改 threadIdx/barrier）
+
+- `sparse_gqa_mma`（`sparse_gqa_kernel.cuh:12`）与 helpers（`sparse_gqa_tile.cuh`、
+  `sparse_gqa_cache.cuh:201`）都直接用 `threadIdx.x` 与 `__syncthreads()`；
+- 小链形态是 **1 warp = 1 query**（Warps=1，NK=16），所以"2 queries/CTA"= 2 个 1-warp 组；
+- 组内同步可以用 **`__syncwarp()`** 替代 `__syncthreads()`（组就是 warp，无需 named barrier）。
+
+### 159.3 改造步骤
+
+1. 给 `sparse_gqa_mma`、`sparse_gqa_prepare_query`、`sparse_gqa_addresses`、`sparse_gqa_stage`、
+   `sparse_gqa_expand_stage` 增加模板参数 `int GroupThreads`（默认 `Warps*32`，保持现有实例不变）；
+2. 函数内统一：`const int tid = threadIdx.x % GroupThreads;`、`warp = tid / 32`；
+   所有 `__syncthreads()` → `group_sync<GroupThreads>()`，其中
+   `template <int T> __device__ void group_sync() { if constexpr (T == 32) __syncwarp(); else __syncthreads(); }`
+   （T=64 时用 `asm volatile("bar.sync %0, 64;")` 留作后续）；
+3. helpers 里的 `threadIdx.x` 全部改 `tid`（约 25 处，`sparse_gqa_tile.cuh` 的行号见 §158 记录）；
+4. 新 kernel `sparse_gqa_mma2_kernel`：`grid.x = ceil(queries/2) * kv_heads`，`block = 64`，
+   `extern __shared__` 放 **2×sizeof(SparseGqaStorage<...>)`，组 g 用 `base + g*sizeof(Storage)`，
+   `q = a.begin + (blockIdx.x / kv_heads) * 2 + g`；越界 query 组直接返回；
+5. launcher：小链 + 单切片且 `queries >= 256` 时选 2-query CTA，其余路径保持现状
+   （`NINFER_QSA_GEOM=6/7` 做 A/B 与回退）；
+6. 验收：`[qsa-t]` 看 gqa/层；正反序 prefill A/B；门禁（24-id/PPL/长上下文）；smem 检查
+   （2×20.6KB = 41.2KB ≤ 需求，1 CTA/SM 时 2 warps/SM，需实测确认不是驻留倒退）。
+
+### 159.4 风险与备选
+
+- 2 组共享 SM 资源可能让单链变快但总吞吐不变（需 A/B 裁决）；
+- 若 `__syncwarp` 版本无收益，备选是 **组=2 warps**（`bar.sync` 64 线程）或"selected support 连续化"
+  （把每 query 的 selected 键 gather 到连续 scratch 后走 dense 风格内循环）。
