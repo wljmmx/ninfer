@@ -5733,3 +5733,16 @@ hc 三件套（55.5ms）的**计划层（route/schedule）两个方向都已证�
 2. **item 3 收尾**：`gated_residual` 的 mix+combine+norm 四 launch 融合 —— 预计 −10~15ms；
 3. **item 4**：MoE grouped kernel 调优（103ms）与 GDN chunked（27ms）；
 4. 达到 12.5k 需在以上合计再砍 ~75ms 中的大部分。
+
+### 158.4 QSA 复查（单切片 + 小链之后）
+
+`NINFER_QSA_OP_TIMING`（当前提交态，4K prefill）：
+
+| chunk | gqa/层 | indexer/层 | QSA 合计/chunk |
+|---|---|---|---|
+| 1（dense all_select） | 1.27 ms | 0.54 ms | ~18.1 ms |
+| 2（sparse 小链 + 单切片） | **2.81 ms**（原 3.88） | 0.78 ms | ~35.9 ms |
+
+⇒ QSA 总 GPU ≈ **54 ms**（占总 397ms 的 13.6%）；稀疏 attention 仍比 dense all_select 慢 2.2×。
+多 query CTA 若能把它压到 1.5–2.0ms/层，可回收 **~10–14 ms/chunk**（prefill +3~4%），这是
+item 2 剩余工作的定量依据。indexer（13ms 总量）是另一个次目标。
