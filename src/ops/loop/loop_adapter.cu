@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1069,6 +1070,19 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
 }
 
 }  // namespace
+
+namespace {
+// Runtime bypass: the serve control plane flips this without touching the loaded weights, and every
+// schedule builder reads it at the moment it is asked for one. atomic so a request thread and the
+// control thread cannot tear it.
+std::atomic<bool>& bypass_cell() {
+    static std::atomic<bool> cell{false};
+    return cell;
+}
+}  // namespace
+
+void loop_set_bypass(bool bypass) { bypass_cell().store(bypass, std::memory_order_release); }
+bool loop_adapter_bypass() { return bypass_cell().load(std::memory_order_acquire); }
 
 const LoopAdapter& loop_adapter() { return g_pub; }
 

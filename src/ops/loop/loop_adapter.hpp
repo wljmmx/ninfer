@@ -136,6 +136,13 @@ void loop_lora_add_gated(const float* x, int x_ld, float* y, int y_ld, int pass,
 /// No-op if unloaded or already present on the current device.
 bool loop_adapter_replicate(std::string& err);
 
+/// Runtime switch: when false, every schedule built for a loaded adapter collapses to the stock single
+/// pass (bypass). Changed by the serve control plane at any time - no restart, no graph recapture, and no
+/// effect on the loaded weights. `loop_adapter_bypass()` is the value `build_loop_schedule` sees when the
+/// caller passes its own default; a per-request `loop_passes=1` overrides it only for that request.
+void loop_set_bypass(bool bypass);
+bool loop_adapter_bypass();
+
 /// Free GPU memory held by the global loop adapter (safe to call on shutdown).
 void loop_adapter_free();
 
