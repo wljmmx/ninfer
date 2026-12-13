@@ -135,6 +135,49 @@ __device__ __forceinline__ void decode_span_vec5k(const std::uint8_t* block, int
     }
 }
 
+// Q6_K down rows are 420 B (2 x 210 B blocks), so the 16-byte-vector form above cannot load them;
+// they are only 2-byte aligned. A 16-bit-word form still halves the load count of the scalar path
+// (53 words against ~106 byte loads per span) and keeps the same expressions.
+__device__ __forceinline__ int s8_from_word(std::uint16_t w, int half) {
+    const int b = (half == 0 ? (w & 0xFF) : (w >> 8));
+    return (b ^ 0x80) - 0x80;
+}
+
+__device__ __forceinline__ void decode_span_vec6k(const std::uint8_t* block, int span, float* out) {
+    const int half    = span / 2;
+    const int quarter = span - half * 2;
+    const auto* qlp   = reinterpret_cast<const std::uint16_t*>(block + std::size_t(half) * 64);
+    const auto* qhp   = reinterpret_cast<const std::uint16_t*>(block + 128 + std::size_t(half) * 32);
+    const auto* scp   = reinterpret_cast<const std::uint16_t*>(block + 192 + std::size_t(half) * 8);
+    const auto* dp    = reinterpret_cast<const std::uint16_t*>(block + 208);
+    const float d     = half_to_float(*dp);
+    std::uint16_t ql[32], qh[16], sc8[4];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) { ql[i] = qlp[i]; }
+#pragma unroll
+    for (int i = 0; i < 16; ++i) { qh[i] = qhp[i]; }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) { sc8[i] = scp[i]; }
+#pragma unroll
+    for (int l = 0; l < 32; ++l) {
+        const int low  = (l & 1) == 0 ? (ql[l / 2] & 0xFF) : (ql[l / 2] >> 8);
+        const int low2 = (l & 1) == 0 ? (ql[(l + 32) / 2] & 0xFF) : (ql[(l + 32) / 2] >> 8);
+        const int high = (l & 1) == 0 ? (qh[l / 2] & 0xFF) : (qh[l / 2] >> 8);
+        const int is   = l / 16;
+        if (quarter == 0) {
+            const int q1 = int((low & 0x0f) | (((high >> 0) & 3) << 4)) - 32;
+            const int q2 = int((low2 & 0x0f) | (((high >> 2) & 3) << 4)) - 32;
+            out[l]      = d * float(s8_from_word(sc8[is / 2], is & 1)) * float(q1);
+            out[l + 32] = d * float(s8_from_word(sc8[(is + 2) / 2], (is + 2) & 1)) * float(q2);
+        } else {
+            const int q3 = int((low >> 4) | (((high >> 4) & 3) << 4)) - 32;
+            const int q4 = int((low2 >> 4) | (((high >> 6) & 3) << 4)) - 32;
+            out[l]      = d * float(s8_from_word(sc8[(is + 4) / 2], (is + 4) & 1)) * float(q3);
+            out[l + 32] = d * float(s8_from_word(sc8[(is + 6) / 2], (is + 6) & 1)) * float(q4);
+        }
+    }
+}
+
 // Decode 64 of a 256-value block's values: span s covers out[64s .. 64s+63]. Same expressions and
 // order as decode_block_f32, so the values are bit-identical; four threads share the row's work.
 template <int TYPE>
@@ -146,6 +189,12 @@ __device__ __forceinline__ void decode_block_span(const std::uint8_t* block, int
             } else {
                 decode_span_vec5k(block, span, out);
             }
+            return;
+        }
+    }
+    if constexpr (TYPE == 2) {
+        if ((reinterpret_cast<std::uintptr_t>(block) & 1u) == 0) {
+            decode_span_vec6k(block, span, out);
             return;
         }
     }
