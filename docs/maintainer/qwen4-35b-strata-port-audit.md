@@ -8731,3 +8731,56 @@ precision 24-id / PPL `14.093349`；q4native 24-id / PPL `14.046418` / 长上下
 3. q4native c=8 聚合继续压带宽上限（当前 637 t/s，估上限 ~800-900 t/s）；
 4. 把并发 profile 与 c=1/c=2/c=8 数字写进 canonical-benchmark。
 
+
+## 229. KV 溢到内存（tiering）已激活；serve c=8 发现 PLE/restore 与 q4native 回退流式两个新问题（round 229）
+
+用户要求：KV 显存放不下时溢出到内存。查证与实测结果：
+
+### 229.1 KV host tier 本来就是默认开启的（只要 context cache 打开）
+
+precision serve c=8 启动日志：
+
+```
+[kv-plan] lanes=8 extra_slots=8 anchor_slots=8 state_image_bytes=64405504 state_images=515244032
+          logical_slots=16 | minimum=1527256320 maximum=1171 mode=auto tiering=1 host_kv_budget=25647575040
+[plan] device cap=20197 MiB | expert_pool_mb=17019 | kv_pages_mb=2154 ...
+```
+
+即 device KV 只留 1171 页（2154 MiB），host KV 预算 25.6 GB；`controller_mode=auto` 的 residency policy
+（`kv_host_tiering=true`，8 个物理 StateImage）默认生效。bench 之前测不到是因为它把
+`context_cache.enabled` 强制关闭。
+
+### 229.2 serve c=8 的两个新阻塞
+
+1. **PLE + restore 冲突**：请求被 park/restore（prefix reuse / checkpoint）时抛
+   `text: PLE cannot resume a restored context; the nine-column n-gram history is not part of a
+   StateImage` → 500，随后 engine 变 unavailable。这是 PLE 模型 + KV cache 恢复的已知未实现点
+   （binding.cpp:433 明确写着"carrying the pool in the checkpoint is the work that would make this
+   supported"）。
+   - 规避：`--no-prefix-reuse` 后 precision serve c=8 **8/8 请求成功**：prefill 聚合 ≈ 5,896 t/s、
+     decode 聚合 ≈ 71.8 t/s（4K prompt × 8 并发）。
+2. **q4native serve c=8 启动失败**：c=8 的 sequence/KV 让 resident 专家方案放不下，引擎回退到
+   streamed 方案（host expert arena），随后 warmup prefill（22 columns）报
+   `host expert arena: every slot is in flight`（family defaults 下）或
+   `host fill: the lane queue could not read this slice ... (NINFER_HOST_FILL_STRICT)`（fam0 下）。
+   即：**q4native 的"并发时回退流式专家"路径没有为多 lane warmup prefill 准备好 host fill/arena**。
+
+### 229.3 现状小结
+
+| 场景 | 状态 |
+|---|---|
+| bench precision c=8 | 可用（聚合 77.7，prefill 5.24k） |
+| serve precision c=8 + no-prefix-reuse | 可用（prefill 聚合 5.9k，decode 聚合 71.8） |
+| serve precision c=8 + prefix reuse | **500（PLE+restore）** |
+| serve q4native c=8 | **启动失败（回退流式后 host fill/arena 不足）** |
+| KV host tiering | 默认开启（precision c=8：device KV 2154 MiB / host budget 25.6 GB） |
+
+### 229.4 下一步
+
+1. **PLE 安全回退**：restore 请求检测到 PLE 时不要在 binding 里抛错，而是在调度层放弃 restore、冷启动
+   该请求（日志记录 decline）；这样 prefix reuse 可在 c>1 下继续用于非 PLE 前缀或直接跳过；
+2. **q4native 并发回退**：为多 lane warmup prefill 扩大/正确配置 host expert arena 与 fill 深度
+   （slots ≥ warmup 同时在飞的专家数），让 c=8 的流式回退能启动；
+3. precision c=8 prefill（5.9k 聚合）离单请求 6.9k 差 15%，继续用 tier/池/调度调；
+4. 全部门禁未变（precision 14.093349；q4native 14.046418 / 22.372624）。
+
