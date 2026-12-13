@@ -45,19 +45,19 @@ auto-enables its host-leg prefill recipe from the artifact's expert encoding.
 ```
 # precision, bench
 build-win\bench\ninfer_bench.exe --weights <precision> -p 4096 -n 128 ^
-  --kv-dtype fp8 --prefill-chunk 2048 --max-ctx 8192 -r 3 --warmup 1
+  --kv-dtype fp8 --max-ctx 8192 -r 3 --warmup 1
 
 # q4native, bench
 build-win\bench\ninfer_bench.exe --weights <q4native> -p 4096 -n 128 ^
-  --kv-dtype fp8 --prefill-chunk 2048 --max-ctx 8192 -r 3 --warmup 1
+  --kv-dtype fp8 --max-ctx 8192 -r 3 --warmup 1
 
 # CLI, 4K prompt file (4022 tokens)
 build-win\apps\ninfer.exe <artifact> --prompt (Get-Content .temp\p48\prompt_4k.txt -Raw) ^
-  --max-new 64 --greedy --kv-dtype fp8 --max-context 8192 --prefill-chunk 2048
+  --max-new 64 --greedy --kv-dtype fp8 --max-context 8192
 
 # serve, 4K prompt (fits the same flags)
 build-win\apps\ninfer-serve.exe <artifact> --max-context 8192 --kv-dtype fp8 ^
-  --prefill-chunk 2048 --port 18260 --host 127.0.0.1 --greedy --default-max-tokens 64 ^
+  --port 18260 --host 127.0.0.1 --greedy --default-max-tokens 64 ^
   --log-level warning --no-prefix-reuse
 # then one chat/completions POST with the 4K prompt and max_tokens=64
 ```
@@ -101,7 +101,7 @@ ranges below combine repeats):
 
 | artifact | bench pp4096 | bench tg128 | CLI prefill (4K) | CLI decode (4K ctx) | serve prefill (chunk) |
 |---|---|---|---|---|---|
-| precision | 5,166-5,674 | 80.6-87.6 | 5.22-5.80k | 66-70 | ~6.1k |
+| precision | **6,313**（默认 chunk 4096；chunk 2048 为 5,185） | 76.7（chunk 2048 为 80.4） | 5.24k | 66-70 | ~6.0k |
 | q4native | 10,623-11,512 | 170.9-183.7 | 8.83k | 124.5 | not measured |
 
 The q4native line meets its recorded targets in the healthy window (>=11.3k prefill, >=180 decode).

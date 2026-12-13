@@ -2576,6 +2576,13 @@ void apply_family_decode_defaults(EngineOptions& options,
         // below then sets the rest of its configuration from this one switch, so an operator no
         // longer has to know the env name to get the documented 4K prefill.
         set_env_default("NINFER_HOST_LEG_PREFILL", "1");
+        // Measured 2026-12-13 on the rebuilt binary (bench pp4096, same window, repeats): chunk
+        // 1024 -> 3.74k, 2048 -> 5.19k, 3072 -> 5.07k, **4096 -> 6.30-6.37k**, 5120 -> 6.03k,
+        // 8192 -> 5.72k. 4096 is the measured optimum for this artifact, so it becomes the default
+        // when the caller did not name a chunk and the context can hold it.
+        if (options.prefill_chunk == 1024 && options.max_context >= 4096) {
+            options.prefill_chunk = 4096;
+        }
     }
     if (std::getenv("NINFER_HOST_LEG_PREFILL") != nullptr) {
         set_env_default("NINFER_HOST_FREEZE", "1");
