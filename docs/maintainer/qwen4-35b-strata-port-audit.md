@@ -7685,3 +7685,39 @@ KV（8192 context 时 548 MiB）、dense 权重（2.62 GiB，q8 已量化）、s
 
 在 budget=21500/headroom=256/no-graph 配置下复核：24-id 逐位、PPL `14.093349`、4K ids
 `760 1156 12134 914` 全部一致（驻留/图开关只改调度与放置，不改算术）。
+
+## 203. 驻留上限的进一步探查：席位硬顶 28944，KV slack 不是杠杆（round 187）
+
+目标：把 unslotted 从 1776 降到 0（专家全驻留 VRAM）。本轮试了三类杠杆，结论：
+
+### 203.1 结果
+
+| 杠杆 | 结果 |
+|---|---|
+| `NINFER_BUDGET_EXPERT_MB` 21500→22000→23000 | `gpu=` 席位恒为 28944，unslotted 恒 1776（预算不再是杠杆） |
+| `--max-context 4096`（KV 548→493 MiB） | 席位/unslotted 不变；prefill 5.87k、decode 82.9 |
+| `NINFER_KV_RESIDENCY_SLACK_MB=512`（把 device/12 的桌面 slack 从 ~1823 压到 512） | `[plan] device cap` 不变（~20122 MiB）、expert_pool 18490→19331，但**席位仍 28944、unslotted 仍 1776**；prefill 掉到 4.4–4.6k（该 flag 文档也写明"pin 小买 KV 页但伤 prefill"），不可用 |
+| `--wddm-evictable-budget`（serve） | `[budget]` 与 `[plan]` 数字完全不变 |
+| headroom 128/0 + 预算 21000（no-graph） | 席位 29260（unslotted 1460）但 prefill 崩到 3.8–4.4k |
+
+### 203.2 解释与剩余差额
+
+- 席位上限 28944 说明约束不是"字节预算"而是"每 bank 席位 × 真实 stride"的乘积：120 banks × ~241
+  席/行；要 256/行（全驻留）需要约 **+2000–2500 MiB** 的可用设备预算，而卡片扣除 weights
+  (2.62 GiB)、KV (~548 MiB)、sequence/workspace/图 (~420 MiB) 后只剩 ~19.3–20.1 GiB；
+- headroom 低于 256 MiB 是 prefill 的硬 cliff（staging），所以不能靠它补；
+- 因此"全驻留"需要在**非专家设备占用**上再挤出 ~1–2 GiB（workspace/sequence/图 reserve、
+  或 dense 权重局部 offload），或压缩 stride（per-bank 对齐/共享）——这是下一轮的主攻方向。
+
+### 203.3 期间的最好配置（波动大，需复测）
+
+budget=21500、headroom=256、`--no-cuda-graph`：prefill 6.95–7.07k、decode 97.0–97.4（同配置本轮
+另测到 4.4–5.2k 的波动，说明窗口仍有噪声）；相对默认 5.80k/70.9 仍是 +20–22% / +37%。
+
+### 203.4 下一步
+
+1. 读 `expert_cache` 的席位定价与 `[plan] device cap` 推导，定位哪一项设备占用可以合法缩小
+   （workspace/sequence reserve、graph allowance、min runtime reservation）；
+2. 目标 unslotted=0 后重测 decode（ALU 粗算上限 ~220 t/s）；
+3. prefill 9k 仍另需降低 K-quant dequant 每值指令数；
+4. 本轮所有实验为 env/flag 组合，尚未固化默认，也未改变算术。
