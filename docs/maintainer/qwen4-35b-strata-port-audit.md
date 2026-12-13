@@ -6320,3 +6320,37 @@ GPU-bound（95%）**，此前"提交受限"的解释作废（那只在关 graph 
 ### 176.4 交付精度产物
 
 同窗测量失败（多次 0/1.07k，桌面 VRAM 2.5 GiB + host-leg 压力），本轮不作结论，留待安静窗复测。
+
+## 177. 终态复核与推荐配置（round 161）
+
+### 177.1 推荐配置（按 §175 契约：不重新量化）
+
+**q4native（精度优先、全驻留）**
+```
+ninfer qwen4_35b_a3b_q4native.ninfer   --prefill-chunk 2048 --kv-dtype fp8 --max-context 8192
+# 不传 --no-cuda-graph：layer CUDA Graph 对 prefill 是 +1.5%（§176.1）
+```
+
+**交付精度产物（GGUF 专家块保真）**
+```
+NINFER_HOST_LEG_PREFILL=1 NINFER_EXPERT_CACHE_MB=20000 ninfer qwen4_35b_a3b.ninfer   --prefill-chunk 1536 --startup-planning-headroom-mib 896 --kv-dtype fp8
+```
+
+### 177.2 提交态实测（本轮窗口，桌面 VRAM 1.5 GiB）
+
+| 项 | 结果 |
+|---|---|
+| q4native prefill（graph ON，chunk 2048） | 9.71（首跑冷）→ **11.0 / 11.3k**；chunk 细扫 1792=11.2、2304=10.9、2560=11.0、2816=11.2 |
+| q4native decode | 173.7 / 179.0 |
+| 24-id | `760 1156 369 9859 883 264 328 15 17 18 20 17 23 1 5604 303 279 2193 314 328 15 13 22 13` |
+| PPL (ctx512) | **14.046418** |
+| 长上下文 PPL (ctx4096/stride2048) | **22.372624** |
+| 交付精度 prefill | 本轮窗口测量失败（host-leg 冷缓存 1.8→3.2k；安静窗历史值 4.13k，chunk 1536）|
+
+### 177.3 剩余路线（均为 kernel 结构工程，且受 §175 契约约束）
+
+| 目标 | 现状 | 下一步 |
+|---|---|---|
+| prefill 12.5k | 11.0–11.3k；GPU 账 397ms 中 MoE 103、q8 投影 71–80、QSA 64、hc 55 | MoE 分组/job 结构、QSA fp8-KV 内核、hc up-mix 的 MMA 利用率（当前 ~41% 峰值）|
+| decode 220 | 5.43ms/token 已贴近带宽屋顶（§174） | 契约禁止重量化 ⇒ 该目标在当前 artifact 上**不可达**；保留 174–182 |
+| 交付精度 9k/180 | 4.13k / 90–92 | 保精度 moe_f16_kq 移植 + K-quant grouped decode 内核族 |
