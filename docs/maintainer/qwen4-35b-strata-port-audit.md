@@ -7967,3 +7967,35 @@ dp4a 路径只快 ~14%，有效带宽 ~58 GB/s（远低于 Strata decode_mv 的�
 3. dense：Q8_0 权重的 A8 matvec（RowSplit 布局已有 q8_a16_gemv，可加 A8 变体）；
 4. 数值：decode 契约变为 A8 激活（权重 format 不变），24-id 等 decode 门禁需重定基线；prefill 门禁不动；
 5. 记忆侧独立：A8 不降字节，180 仍要控制 host 专家流量（§205/§207）。
+
+## 210. 第一版 rule-E A8/dp4a gate-up 解码内核：数值已切换，但端到端 decode 没有变快（round 194）
+
+按 §208 的 Strata decode_mv 设计写了第一版 A8 解码内核（`NINFER_GGML_DECODE_A8=1` 切换，默认关闭）：
+
+- `a8_quantize_row`：每 32 值一个 int8 块 + `d = amax/127` + `s = d*sum(q)`；
+- `a8_group_dot<T>`：Q4_K / Q5_K / Q6_K 三种 GGML 编码的 dp4a 行块（Q4_K/Q5_K 带 min 项修正，
+  Q6_K 用 `__vsubss4(x, 0x20202020)` 做 code-32 与两段 scale）；
+- `ggml_decode_a8_gate_up_kernel<T>`：CTA 内共享 token 的 A8 图像，warp 取 R=4 行、gate/up 成对、
+  dp4a 累加（行间 ILP）。
+
+### 210.1 实测
+
+| 配置 | decode（CLI 4K prompt，max-new 32） | 备注 |
+|---|---|---|
+| 默认 v2 | 69.3–69.5 t/s | 门禁不变 |
+| A8 gate/up（初版，1 行/warp） | 69.4 | ids 变化 → A8 算术生效 |
+| A8 gate/up（R=4 行/warp） | 68.6 | 仍无收益 |
+| A8 + tile 4/8/16、threads 128/256 | 65.3–68.0 | 无收益 |
+
+nsys（8 decode token）里 A8 gate/up 两内核合计 26.5 ms / 8 token ≈ **3.3 ms/token**，比 v2 的 3.6 ms/token
+只快 ~8%（不是指令数估算的 5–8×）。这说明**端到端 decode 的瓶颈不在 gate/up 的算术**：kernel 时间缩了，
+墙钟不变 → 剩余时间在 (a) down kernel、(b) dense 线性、(c) 流式专家的 host fetch / 逐层串行等待、
+(d) 每 token 的 CPU launch 开销（全驻留不满时整步 CUDA graph 被跳过）。
+
+### 210.2 结论与下一步
+
+- A8 内核机制正确、门禁（默认路径）经复核未变（24-id、PPL 14.093349 逐位）；但只改 gate/up 不改变
+  端到端速度，说明必须同时处理 down + dense + 流式调度；
+- 下一步：先在 decode 步内做分解计时（kernel 时间 vs memcpy/host fetch vs CPU gap），确定 14.4 ms/token
+  的真实构成，再决定 A8 的替换顺序与是否需要提高驻留（§205/§207）；
+- 本轮代码为 env 关闭的试验臂（提交 `f1a...` 之后），默认行为与门禁不变。
