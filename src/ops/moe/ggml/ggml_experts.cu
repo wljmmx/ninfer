@@ -1669,11 +1669,207 @@ __global__ __launch_bounds__(512, 2) void ggml_decode_a8_down_kernel(
 }
 
 
+// ---- split-K prototype for the token gate/up pass ----------------------------------------------
+// The decode gate/up kernel is one launch of `intermediate/tile * routes` CTAs, i.e. one CTA per SM
+// on this box, and each warp walks a row's K serially: the measured 75-100 us per layer is a
+// memory-level-parallelism bound, not an instruction bound (audit 221). This prototype splits K
+// across `ksplit` CTAs per row tile (each computes f32 partial sums for its half/quarter), then a
+// combine kernel adds the partials in ascending split order and applies SiLU(g)*u. It changes the
+// decode summation order on purpose (new decode baseline must be recorded; prefill/PPL is untouched
+// because it uses the grouped path), and is env-gated for A/B.
+
+// ---- wide-load row dot (numerically identical to the scalar form) -------------------------------
+// The scalar group dot reads the 32-quant window one byte at a time inside the fmaf loop, so every
+// value waits on an L1/L2 access: this is the per-byte latency the split-K/tiling experiments could
+// not remove (audit 222). The wide form fetches the whole window with int4 loads first and then runs
+// exactly the same code/fmaf/sum sequence from registers, so the arithmetic and its order are the
+// same and the decode gate stays bit-identical.
+template <int T>
+__device__ __forceinline__ float ggml_group_dot32_wide(const std::uint8_t* row, int group,
+                                                       const __nv_bfloat16* x) noexcept {
+    float xv[32];
+#pragma unroll
+    for (int j = 0; j < 32; ++j) { xv[j] = __bfloat162float(x[j]); }
+    const int block = group >> 3;
+    const int gb    = group & 7;
+    if constexpr (T == 0 || T == 1) {
+        const int bytes          = T == 0 ? 144 : 176;
+        const std::uint8_t* base = row + std::size_t(block) * std::size_t(bytes);
+        const float d            = ggml_half_at(base);
+        const float mn           = ggml_half_at(base + 2);
+        int sc = 0, m = 0;
+        ggml_scale_min(gb, base + 4, sc, m);
+        const std::uint8_t* q = base + (T == 0 ? 16 : 48) + 32 * (gb >> 1);
+        const int4 w0 = *reinterpret_cast<const int4*>(q);
+        const int4 w1 = *reinterpret_cast<const int4*>(q + 16);
+        unsigned words[8] = {static_cast<unsigned>(w0.x), static_cast<unsigned>(w0.y),
+                             static_cast<unsigned>(w0.z), static_cast<unsigned>(w0.w),
+                             static_cast<unsigned>(w1.x), static_cast<unsigned>(w1.y),
+                             static_cast<unsigned>(w1.z), static_cast<unsigned>(w1.w)};
+        unsigned hwords[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        if constexpr (T == 1) {
+            const std::uint8_t* qh = base + 16;
+            const int4 h0 = *reinterpret_cast<const int4*>(qh);
+            const int4 h1 = *reinterpret_cast<const int4*>(qh + 16);
+            hwords[0] = static_cast<unsigned>(h0.x);
+            hwords[1] = static_cast<unsigned>(h0.y);
+            hwords[2] = static_cast<unsigned>(h0.z);
+            hwords[3] = static_cast<unsigned>(h0.w);
+            hwords[4] = static_cast<unsigned>(h1.x);
+            hwords[5] = static_cast<unsigned>(h1.y);
+            hwords[6] = static_cast<unsigned>(h1.z);
+            hwords[7] = static_cast<unsigned>(h1.w);
+        }
+        float acc = 0.0f;
+        float sum = 0.0f;
+#pragma unroll
+        for (int l = 0; l < 32; ++l) {
+            int code = static_cast<int>((words[l >> 2] >> (8 * (l & 3) + 4 * (gb & 1))) & 0x0f);
+            if constexpr (T == 1) {
+                code |= static_cast<int>((hwords[l >> 2] >> (8 * (l & 3) + gb)) & 1) << 4;
+            }
+            const float xl = xv[l];
+            acc            = fmaf(static_cast<float>(code), xl, acc);
+            sum += xl;
+        }
+        return (d * static_cast<float>(sc)) * acc - (mn * static_cast<float>(m)) * sum;
+    } else {
+        const std::uint8_t* base = row + std::size_t(block) * 210u;
+        const float d            = ggml_half_at(base + 208);
+        const int half           = gb >> 2;
+        const int qg             = gb & 3;
+        const std::uint8_t* ql   = base + 64 * half;
+        const std::uint8_t* qh   = base + 128 + 32 * half;
+        const std::int8_t* sc    = reinterpret_cast<const std::int8_t*>(base + 192 + 8 * half);
+        const int shift          = qg < 2 ? 0 : 4;
+        const int byte_off       = 32 * (qg & 1);
+        const int4 l0 = *reinterpret_cast<const int4*>(ql + byte_off);
+        const int4 l1 = *reinterpret_cast<const int4*>(ql + byte_off + 16);
+        const int4 h0 = *reinterpret_cast<const int4*>(qh);
+        const int4 h1 = *reinterpret_cast<const int4*>(qh + 16);
+        unsigned lw[8] = {static_cast<unsigned>(l0.x), static_cast<unsigned>(l0.y),
+                          static_cast<unsigned>(l0.z), static_cast<unsigned>(l0.w),
+                          static_cast<unsigned>(l1.x), static_cast<unsigned>(l1.y),
+                          static_cast<unsigned>(l1.z), static_cast<unsigned>(l1.w)};
+        unsigned hw[8] = {static_cast<unsigned>(h0.x), static_cast<unsigned>(h0.y),
+                          static_cast<unsigned>(h0.z), static_cast<unsigned>(h0.w),
+                          static_cast<unsigned>(h1.x), static_cast<unsigned>(h1.y),
+                          static_cast<unsigned>(h1.z), static_cast<unsigned>(h1.w)};
+        float lo = 0.0f, hi = 0.0f;
+#pragma unroll
+        for (int l = 0; l < 32; ++l) {
+            const int low  = static_cast<int>((lw[l >> 2] >> (8 * (l & 3) + shift)) & 0x0f);
+            const int high = static_cast<int>((hw[l >> 2] >> (8 * (l & 3) + 2 * qg)) & 0x03);
+            int code       = (low | (high << 4)) - 32;
+            const float xl = xv[l];
+            if (l < 16) {
+                lo = fmaf(static_cast<float>(code), xl, lo);
+            } else {
+                hi = fmaf(static_cast<float>(code), xl, hi);
+            }
+        }
+        const float s0 = static_cast<float>(sc[2 * qg]);
+        const float s1 = static_cast<float>(sc[2 * qg + 1]);
+        return d * (s0 * lo + s1 * hi);
+    }
+}
+
+template <int T>
+__device__ __forceinline__ float ggml_row_dot_v2_wide(const std::uint8_t* row,
+                                                      const __nv_bfloat16* x, int k,
+                                                      int lane) noexcept {
+    const int groups = k / 32;
+    float acc        = 0.0f;
+    for (int g = lane; g < groups; g += 32) {
+        acc += ggml_group_dot32_wide<T>(row, g, x + std::size_t(g) * 32);
+    }
+    return native_q8g::warp_sum(acc);
+}
+
+
+template <int T>
+__device__ __forceinline__ float ggml_row_dot_v2_range(const std::uint8_t* row,
+                                                       const __nv_bfloat16* x, int lane,
+                                                       int group_begin, int group_end) noexcept {
+    float acc = 0.0f;
+    for (int g = group_begin + lane; g < group_end; g += 32) {
+        acc += ggml_group_dot32<T>(row, g, x + std::size_t(g) * 32);
+    }
+    return native_q8g::warp_sum(acc);
+}
+
+template <int T>
+__global__ __launch_bounds__(512, 2) void ggml_decode_splitk_gate_up_kernel(
+    const __nv_bfloat16* x, int hidden, int intermediate, ExpertBanks banks,
+    const std::int32_t* ids, int top_k, int experts, ExpertSubsetKind subset_kind,
+    const std::int32_t* mask, float* partial, int tile, int ksplit) {
+    extern __shared__ __align__(16) std::uint8_t splitk_up_smem[];
+    auto* xs        = reinterpret_cast<__nv_bfloat16*>(splitk_up_smem);
+    const int route = blockIdx.y / ksplit;
+    const int split = blockIdx.y - route * ksplit;
+    const int token = route / top_k;
+    const int tid   = threadIdx.x;
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    for (int i = tid; i < hidden; i += blockDim.x) {
+        xs[i] = x[std::size_t(token) * std::size_t(hidden) + i];
+    }
+    __syncthreads();
+    const int expert = ids[route];
+    const bool valid =
+        expert >= 0 && expert < experts && participates(subset_kind, mask, expert);
+    int64_t gate_row = 0;
+    int64_t up_row   = 0;
+    const std::uint8_t* g = valid ? expert_base(banks.gate, expert, gate_row) : nullptr;
+    const std::uint8_t* u = valid ? expert_base(banks.up, expert, up_row) : nullptr;
+    const int chunk_groups = (hidden / ksplit) / 32;
+    const int group_begin  = split * chunk_groups;
+    const int group_end    = group_begin + chunk_groups;
+    const int begin        = blockIdx.x * tile;
+    const int end          = min(begin + tile, intermediate);
+    const int warps        = int(blockDim.x) >> 5;
+    const int rows_w       = tile / warps > 0 ? tile / warps : 1;
+#pragma unroll
+    for (int t = 0; t < rows_w; ++t) {
+        const int i = begin + warp + warps * t;
+        if (i >= end) { break; }
+        float gv = 0.0f, uv = 0.0f;
+        if (valid) {
+            gv = ggml_row_dot_v2_range<T>(g + std::size_t(i) * std::size_t(gate_row), xs, lane,
+                                          group_begin, group_end);
+            uv = ggml_row_dot_v2_range<T>(u + std::size_t(i) * std::size_t(up_row), xs, lane,
+                                          group_begin, group_end);
+        }
+        if (lane == 0) {
+            float* dst = partial +
+                         ((std::size_t(route) * std::size_t(intermediate) + std::size_t(i)) * 2) *
+                             std::size_t(ksplit) +
+                         std::size_t(split) * 2;
+            dst[0] = gv;
+            dst[1] = uv;
+        }
+    }
+}
+
+__global__ void ggml_decode_splitk_combine_kernel(const float* partial, int total_rows,
+                                                  int ksplit, __nv_bfloat16* products) {
+    const int idx = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx >= total_rows) { return; }
+    float g = 0.0f, u = 0.0f;
+    const float* base = partial + std::size_t(idx) * 2 * std::size_t(ksplit);
+    for (int s = 0; s < ksplit; ++s) {
+        g += base[s * 2];
+        u += base[s * 2 + 1];
+    }
+    products[std::size_t(idx)] = swiglu(g, u);
+}
+
+
 template <int T>
 __global__ __launch_bounds__(512, 2) void ggml_decode_gate_up_kernel(const __nv_bfloat16* x, int hidden, int intermediate,
                                            ExpertBanks banks, const std::int32_t* ids, int top_k,
                                            int experts, ExpertSubsetKind subset_kind,
-                                           const std::int32_t* mask, __nv_bfloat16* products, int debug, int tile) {
+                                           const std::int32_t* mask, __nv_bfloat16* products, int debug, int tile, int wide) {
     extern __shared__ __align__(16) std::uint8_t decode_up_smem[];
     auto* xs          = reinterpret_cast<__nv_bfloat16*>(decode_up_smem);
     const int route   = blockIdx.y;
@@ -1760,7 +1956,7 @@ __global__ __launch_bounds__(512, 2) void ggml_decode_down_kernel(
     const __nv_bfloat16* products, int hidden, int intermediate, ExpertBanks banks,
     const std::int32_t* ids, const float* coefficients, int top_k, int experts,
     ExpertSubsetKind subset_kind, const std::int32_t* mask, void* out_any, int out_fp32,
-    int add_residual, int debug, int tile) {
+    int add_residual, int debug, int tile, int wide) {
     extern __shared__ __align__(16) std::uint8_t decode_down_smem[];
     auto* slot_list  = reinterpret_cast<std::int32_t*>(decode_down_smem);
     auto* nvalid_ptr = slot_list + top_k;
@@ -4382,11 +4578,55 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
             static const int v2_debug = std::getenv("NINFER_V2_SELFCHECK") != nullptr ? 1 : 0;
             static const int up_tile = native_env_int("NINFER_GGML_UP_TILE", 32);
             static const int up_threads = native_env_int("NINFER_GGML_UP_THREADS", 256);
+            static const int decode_wide = native_env_int("NINFER_GGML_DECODE_WIDE", 0);
             const std::size_t v2_smem = std::size_t(hidden) * sizeof(__nv_bfloat16);
             const dim3 v2_grid((intermediate + up_tile - 1) / up_tile, tokens * top_k);
             kernel_census_note("ggml::decode_v2_gate_up", tokens, v2_grid.x * v2_grid.y);
             const __nv_bfloat16* v2x = static_cast<const __nv_bfloat16*>(x.data);
-            if (std::getenv("NINFER_GGML_DECODE_DM") != nullptr &&
+            bool up_done = false;
+            /* split-K prototype */
+            {
+                const char* splitk_env = std::getenv("NINFER_GGML_DECODE_SPLITK");
+                const int splitk = splitk_env != nullptr
+                                       ? std::max(2, std::min(8, int(std::strtol(splitk_env, nullptr, 10))))
+                                       : 0;
+                if (splitk > 1 && (banks.gate.type == 0 || banks.gate.type == 1) &&
+                    banks.gate.type == banks.up.type && hidden % (256 * splitk) == 0 &&
+                    up_tile % (up_threads / 32) == 0) {
+                    static float* splitk_partial = nullptr;
+                    static std::size_t splitk_cap = 0;
+                    const std::size_t need = std::size_t(tokens) * std::size_t(top_k) *
+                                             std::size_t(intermediate) * 2 * std::size_t(splitk) *
+                                             sizeof(float);
+                    if (need > splitk_cap) {
+                        if (splitk_partial != nullptr) { (void)cudaFree(splitk_partial); }
+                        if (cudaMalloc(reinterpret_cast<void**>(&splitk_partial), need) != cudaSuccess) {
+                            splitk_partial = nullptr;
+                            splitk_cap = 0;
+                            throw std::runtime_error("splitk partial allocation failed");
+                        }
+                        splitk_cap = need;
+                    }
+                    const std::size_t sk_smem = std::size_t(hidden) * sizeof(__nv_bfloat16);
+                    const dim3 sk_grid(v2_grid.x, tokens * top_k * splitk);
+                    const __nv_bfloat16* skx = static_cast<const __nv_bfloat16*>(x.data);
+                    if (banks.gate.type == 0) {
+                        ggml_decode_splitk_gate_up_kernel<0><<<sk_grid, up_threads, sk_smem, stream>>>(
+                            skx, hidden, intermediate, banks, ids_ptr, top_k, experts, subset.kind,
+                            mask_ptr, splitk_partial, up_tile, splitk);
+                    } else {
+                        ggml_decode_splitk_gate_up_kernel<1><<<sk_grid, up_threads, sk_smem, stream>>>(
+                            skx, hidden, intermediate, banks, ids_ptr, top_k, experts, subset.kind,
+                            mask_ptr, splitk_partial, up_tile, splitk);
+                    }
+                    const int total_rows = tokens * top_k * intermediate;
+                    ggml_decode_splitk_combine_kernel<<<(total_rows + 255) / 256, 256, 0, stream>>>(
+                        splitk_partial, total_rows, splitk, products);
+                    CUDA_CHECK(cudaGetLastError());
+                    up_done = true;
+                }
+            }
+            if (up_done) { } else if (std::getenv("NINFER_GGML_DECODE_DM") != nullptr &&
                 (banks.gate.type == 0 || banks.gate.type == 1) && hidden % 256 == 0 &&
                 !a8_env_off("NINFER_GGML_DECODE_DM_UP")) {
                 constexpr int dm_rows = kDmWarps * kDmRowsPerWarp;
@@ -4419,17 +4659,17 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
             case 0:
                 ggml_decode_gate_up_kernel<0><<<v2_grid, up_threads, v2_smem, stream>>>(
                     v2x, hidden, intermediate, banks, ids_ptr, top_k, experts, subset.kind,
-                    mask_ptr, products, v2_debug, up_tile);
+                    mask_ptr, products, v2_debug, up_tile, decode_wide);
                 break;
             case 1:
                 ggml_decode_gate_up_kernel<1><<<v2_grid, up_threads, v2_smem, stream>>>(
                     v2x, hidden, intermediate, banks, ids_ptr, top_k, experts, subset.kind,
-                    mask_ptr, products, v2_debug, up_tile);
+                    mask_ptr, products, v2_debug, up_tile, decode_wide);
                 break;
             default:
                 ggml_decode_gate_up_kernel<2><<<v2_grid, up_threads, v2_smem, stream>>>(
                     v2x, hidden, intermediate, banks, ids_ptr, top_k, experts, subset.kind,
-                    mask_ptr, products, v2_debug, up_tile);
+                    mask_ptr, products, v2_debug, up_tile, decode_wide);
                 break;
             }
         } else if (native_q8_gu) {
@@ -4628,6 +4868,7 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
             static const int v2_debug = std::getenv("NINFER_V2_SELFCHECK") != nullptr ? 1 : 0;
             static const int dn_tile = native_env_int("NINFER_GGML_DOWN_TILE", 8);
             static const int dn_threads = native_env_int("NINFER_GGML_DOWN_THREADS", 256);
+            static const int decode_wide = native_env_int("NINFER_GGML_DECODE_WIDE", 0);
             const std::size_t v2d_smem =
                 std::size_t(top_k) * std::size_t(intermediate) * sizeof(__nv_bfloat16) +
                 std::size_t(top_k + 1) * sizeof(std::int32_t);
@@ -4660,19 +4901,19 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
                 ggml_decode_down_kernel<0><<<v2d_grid, dn_threads, v2d_smem, stream>>>(
                     products, hidden, intermediate, banks, ids_ptr, v2coef, top_k, experts,
                     subset.kind, mask_ptr, out.data, out.dtype == DType::FP32 ? 1 : 0,
-                    mode == MoeEpilogue::AddResidual ? 1 : 0, v2_debug, dn_tile);
+                    mode == MoeEpilogue::AddResidual ? 1 : 0, v2_debug, dn_tile, decode_wide);
                 break;
             case 1:
                 ggml_decode_down_kernel<1><<<v2d_grid, dn_threads, v2d_smem, stream>>>(
                     products, hidden, intermediate, banks, ids_ptr, v2coef, top_k, experts,
                     subset.kind, mask_ptr, out.data, out.dtype == DType::FP32 ? 1 : 0,
-                    mode == MoeEpilogue::AddResidual ? 1 : 0, v2_debug, dn_tile);
+                    mode == MoeEpilogue::AddResidual ? 1 : 0, v2_debug, dn_tile, decode_wide);
                 break;
             default:
                 ggml_decode_down_kernel<2><<<v2d_grid, dn_threads, v2d_smem, stream>>>(
                     products, hidden, intermediate, banks, ids_ptr, v2coef, top_k, experts,
                     subset.kind, mask_ptr, out.data, out.dtype == DType::FP32 ? 1 : 0,
-                    mode == MoeEpilogue::AddResidual ? 1 : 0, v2_debug, dn_tile);
+                    mode == MoeEpilogue::AddResidual ? 1 : 0, v2_debug, dn_tile, decode_wide);
                 break;
             }
         } else {
