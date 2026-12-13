@@ -303,6 +303,13 @@ __device__ __forceinline__ __nv_bfloat16 swiglu(float g, float u) {
 // ---- native q8_1 expert path (D3.3): the stored GGUF blocks dotted against q8_1 activations ----
 namespace native_q8g = native_q8;
 
+// An A8 decode arm can be switched off individually so the warm bench can price the gate/up half
+// and the down half separately (NINFER_GGML_DECODE_A8_UP / _DOWN = 0).
+inline bool a8_env_off(const char* name) noexcept {
+    const char* value = std::getenv(name);
+    return value != nullptr && *value != '\0' && std::strtol(value, nullptr, 10) == 0;
+}
+
 // `nb` counts the type's own encoded blocks along the dot: a K-quant super-block is 256 values,
 // GGML's Q8_0 block is 32.
 __device__ __forceinline__ int native_blocks(int type, int k) noexcept {
@@ -1165,6 +1172,45 @@ __device__ __forceinline__ unsigned a8_ld_u32h(const void* p) noexcept {
     const unsigned short* q = reinterpret_cast<const unsigned short*>(p);
     return static_cast<unsigned>(q[0]) | (static_cast<unsigned>(q[1]) << 16);
 }
+__device__ __forceinline__ float a8_h2f(unsigned bits) noexcept {
+    return __half2float(__ushort_as_half(static_cast<unsigned short>(bits)));
+}
+
+__device__ __forceinline__ void a8_quantize_block32(const __nv_bfloat16* src, std::int8_t* qout,
+                                                    float* dout, float* sout) {
+    float v[32];
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        v[i] = __bfloat162float(src[i]);
+        amax = fmaxf(amax, fabsf(v[i]));
+    }
+    const bool live = amax > 0.0f;
+    const float d   = live ? amax / 127.0f : 0.0f;
+    const float id  = live ? 127.0f / amax : 0.0f;
+    int sumq        = 0;
+    int packed[8];
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        int word = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i  = 4 * w + j;
+            float r      = v[i] * id;
+            r            = r >= 0.0f ? floorf(r + 0.5f) : -floorf(-r + 0.5f);
+            r            = fminf(127.0f, fmaxf(-127.0f, r));
+            const int qi = static_cast<int>(r);
+            sumq += qi;
+            word |= (static_cast<unsigned>(qi) & 0xffu) << (8 * j);
+        }
+        packed[w] = word;
+    }
+    int* qo = reinterpret_cast<int*>(qout);
+#pragma unroll
+    for (int w = 0; w < 8; ++w) qo[w] = packed[w];
+    *dout = d;
+    *sout = d * static_cast<float>(sumq);
+}
 template <int T>
 __device__ __forceinline__ float a8_group_dot(const std::uint8_t* row, int group,
                                               const std::int8_t* xq, float dx, float sx) noexcept {
@@ -1241,6 +1287,10 @@ __device__ __forceinline__ float a8_group_dot(const std::uint8_t* row, int group
     }
 }
 
+// Strata decode_mv-shaped lane mapping: a lane owns the 16-element half `hf` of the two sub-blocks
+// (2g, 2g+1) of superblock sb, so every load is a 16-byte int4 and the two sub-blocks give two
+// independent dp4a chains; a warp iteration covers four superblocks. R gate rows and R up rows are
+// accumulated together (2R streams) so one activation load serves every stream.
 template <int T>
 __global__ __launch_bounds__(512, 2) void ggml_decode_a8_gate_up_kernel(
     const __nv_bfloat16* x, int hidden, int intermediate, ExpertBanks banks,
@@ -1261,88 +1311,140 @@ __global__ __launch_bounds__(512, 2) void ggml_decode_a8_gate_up_kernel(
         expert >= 0 && expert < experts && participates(subset_kind, mask, expert);
     int64_t gate_row = 0;
     int64_t up_row   = 0;
-    const std::uint8_t* g = valid ? expert_base(banks.gate, expert, gate_row) : nullptr;
-    const std::uint8_t* u = valid ? expert_base(banks.up, expert, up_row) : nullptr;
-    __nv_bfloat16* dst    = products + std::size_t(route) * std::size_t(intermediate);
-    const int begin       = blockIdx.x * tile;
-    const int end         = min(begin + tile, intermediate);
-    const int warps       = int(blockDim.x) >> 5;
+    const std::uint8_t* gb = valid ? expert_base(banks.gate, expert, gate_row) : nullptr;
+    const std::uint8_t* ub = valid ? expert_base(banks.up, expert, up_row) : nullptr;
+    __nv_bfloat16* dst = products + std::size_t(route) * std::size_t(intermediate);
+    const int nsb      = hidden / 256;
+    const int sbl      = lane >> 3;
+    const int hf       = (lane >> 2) & 1;
+    const int g        = lane & 3;
+    const int sh       = (g & 1) * 16;
+    const bool hi      = g >= 2;
+    const int warps    = int(blockDim.x) >> 5;
     if (warps == 0) { return; }
     const int rows_per_warp = tile / warps > 0 ? tile / warps : 1;
-    // R independent rows per warp: the gate/up dots of different rows share the group's activation
-    // image, and their dp4a chains are independent, so the row ILP hides the weight-load latency
-    // that a one-row-at-a-time loop pays in full (the Strata decode_mv shape).
     constexpr int kR = 4;
     for (int c = 0; c < rows_per_warp; c += kR) {
-        const int rows = min(kR, rows_per_warp - c);
-        const int first = begin + warp * rows_per_warp + c;
-        float gacc[kR], uacc[kR];
+        const int rows  = min(kR, rows_per_warp - c);
+        const int first = blockIdx.x * tile + warp * rows_per_warp + c;
+        float acc[2 * kR];
 #pragma unroll
-        for (int r = 0; r < kR; ++r) { gacc[r] = 0.0f; uacc[r] = 0.0f; }
-        const int groups = hidden / 32;
-        for (int gb = lane; gb < groups; gb += 32) {
-            const std::int8_t* xq = qimg + std::size_t(gb) * 32;
-            const float dx = dimg[gb];
-            const float sx = simg[gb];
+        for (int s = 0; s < 2 * kR; ++s) { acc[s] = 0.0f; }
+        for (int sb0 = 0; sb0 < nsb; sb0 += 4) {
+            const int sb = sb0 + sbl;
+            if (sb >= nsb) { continue; }
+            const int blk = 8 * sb + 2 * g;
+            const int4 qa = *reinterpret_cast<const int4*>(qimg + std::size_t(32) * blk + 16 * hf);
+            const int4 qb =
+                *reinterpret_cast<const int4*>(qimg + std::size_t(32) * (blk + 1) + 16 * hf);
+            const float2 ds = *reinterpret_cast<const float2*>(dimg + blk);
+            const float2 ss = *reinterpret_cast<const float2*>(simg + blk);
+            if (!valid) { continue; }
 #pragma unroll
-            for (int r = 0; r < kR; ++r) {
-                const int i = first + r;
-                if (r < rows && i < end && valid) {
-                    gacc[r] += a8_group_dot<T>(g + std::size_t(i) * std::size_t(gate_row), gb,
-                                               xq, dx, sx);
-                    uacc[r] += a8_group_dot<T>(u + std::size_t(i) * std::size_t(up_row), gb,
-                                               xq, dx, sx);
+            for (int s = 0; s < 2 * kR; ++s) {
+                const int r = s < kR ? s : s - kR;
+                if (r >= rows) { continue; }
+                const bool is_up = s >= kR;
+                const int i      = first + r;
+                const std::uint8_t* rowp =
+                    (is_up ? ub : gb) +
+                    std::size_t(i) * std::size_t(is_up ? up_row : gate_row);
+                const std::uint8_t* p;
+                unsigned dd, w0, w1, w2;
+                int qs0, qs1, qs2, qs3;
+                const std::uint8_t* qsv;
+                if constexpr (T == 0) {
+                    p   = rowp + std::size_t(144) * sb;
+                    dd  = *reinterpret_cast<const unsigned*>(p);
+                    w0  = *reinterpret_cast<const unsigned*>(p + 4);
+                    w1  = *reinterpret_cast<const unsigned*>(p + 8);
+                    w2  = *reinterpret_cast<const unsigned*>(p + 12);
+                    qsv = p + 16 + 32 * g + 16 * hf;
+                    const int4 q4 = *reinterpret_cast<const int4*>(qsv);
+                    qs0 = q4.x; qs1 = q4.y; qs2 = q4.z; qs3 = q4.w;
+                } else {
+                    p   = rowp + std::size_t(176) * sb;
+                    dd  = *reinterpret_cast<const unsigned*>(p);
+                    w0  = *reinterpret_cast<const unsigned*>(p + 4);
+                    w1  = *reinterpret_cast<const unsigned*>(p + 8);
+                    w2  = *reinterpret_cast<const unsigned*>(p + 12);
+                    qsv = p + 48 + 32 * g + 16 * hf;
+                    const int4 q4 = *reinterpret_cast<const int4*>(qsv);
+                    qs0 = q4.x; qs1 = q4.y; qs2 = q4.z; qs3 = q4.w;
                 }
+                const unsigned a0 = w0 >> sh, a1 = w1 >> sh, a2 = w2 >> sh;
+                const float d     = a8_h2f(dd & 0xffffu);
+                const float dmin  = a8_h2f(dd >> 16);
+                const unsigned scp =
+                    hi ? ((a2 & 0x0f0fu) | (((a0 >> 6) & 0x0303u) << 4)) : (a0 & 0x3f3fu);
+                const unsigned mnp =
+                    hi ? (((a2 >> 4) & 0x0f0fu) | (((a1 >> 6) & 0x0303u) << 4)) : (a1 & 0x3f3fu);
+                const float dsc0 = d * static_cast<float>(scp & 0xffu);
+                const float dsc1 = d * static_cast<float>((scp >> 8) & 0xffu);
+                const float mm0  = hf == 0 ? dmin * static_cast<float>(mnp & 0xffu) : 0.0f;
+                const float mm1  = hf == 0 ? dmin * static_cast<float>((mnp >> 8) & 0xffu) : 0.0f;
+                int i0, i1;
+                if constexpr (T == 0) {
+                    i0 = __dp4a(static_cast<int>(qs0 & 0x0f0f0f0fu), qa.x, 0);
+                    i0 = __dp4a(static_cast<int>(qs1 & 0x0f0f0f0fu), qa.y, i0);
+                    i0 = __dp4a(static_cast<int>(qs2 & 0x0f0f0f0fu), qa.z, i0);
+                    i0 = __dp4a(static_cast<int>(qs3 & 0x0f0f0f0fu), qa.w, i0);
+                    i1 = __dp4a(static_cast<int>((qs0 >> 4) & 0x0f0f0f0fu), qb.x, 0);
+                    i1 = __dp4a(static_cast<int>((qs1 >> 4) & 0x0f0f0f0fu), qb.y, i1);
+                    i1 = __dp4a(static_cast<int>((qs2 >> 4) & 0x0f0f0f0fu), qb.z, i1);
+                    i1 = __dp4a(static_cast<int>((qs3 >> 4) & 0x0f0f0f0fu), qb.w, i1);
+                } else {
+                    const std::uint8_t* qh = p + 16 + 16 * hf;
+                    const int4 h4 = *reinterpret_cast<const int4*>(qh);
+                    const int hbit0 = 2 * g;
+                    const int hbit1 = 2 * g + 1;
+                    const int h0 = static_cast<int>(((static_cast<unsigned>(h4.x) >> hbit0) & 0x01010101u) << 4);
+                    const int h1 = static_cast<int>(((static_cast<unsigned>(h4.y) >> hbit0) & 0x01010101u) << 4);
+                    const int h2 = static_cast<int>(((static_cast<unsigned>(h4.z) >> hbit0) & 0x01010101u) << 4);
+                    const int h3 = static_cast<int>(((static_cast<unsigned>(h4.w) >> hbit0) & 0x01010101u) << 4);
+                    const int k0 = static_cast<int>(((static_cast<unsigned>(h4.x) >> hbit1) & 0x01010101u) << 4);
+                    const int k1 = static_cast<int>(((static_cast<unsigned>(h4.y) >> hbit1) & 0x01010101u) << 4);
+                    const int k2 = static_cast<int>(((static_cast<unsigned>(h4.z) >> hbit1) & 0x01010101u) << 4);
+                    const int k3 = static_cast<int>(((static_cast<unsigned>(h4.w) >> hbit1) & 0x01010101u) << 4);
+                    i0 = __dp4a(static_cast<int>(qs0 & 0x0f0f0f0fu) | h0, qa.x, 0);
+                    i0 = __dp4a(static_cast<int>(qs1 & 0x0f0f0f0fu) | h1, qa.y, i0);
+                    i0 = __dp4a(static_cast<int>(qs2 & 0x0f0f0f0fu) | h2, qa.z, i0);
+                    i0 = __dp4a(static_cast<int>(qs3 & 0x0f0f0f0fu) | h3, qa.w, i0);
+                    i1 = __dp4a(static_cast<int>((qs0 >> 4) & 0x0f0f0f0fu) | k0, qb.x, 0);
+                    i1 = __dp4a(static_cast<int>((qs1 >> 4) & 0x0f0f0f0fu) | k1, qb.y, i1);
+                    i1 = __dp4a(static_cast<int>((qs2 >> 4) & 0x0f0f0f0fu) | k2, qb.z, i1);
+                    i1 = __dp4a(static_cast<int>((qs3 >> 4) & 0x0f0f0f0fu) | k3, qb.w, i1);
+                }
+                float a = acc[s];
+                a = __fmaf_rn(static_cast<float>(i0), __fmul_rn(dsc0, ds.x), a);
+                a = __fmaf_rn(-mm0, ss.x, a);
+                a = __fmaf_rn(static_cast<float>(i1), __fmul_rn(dsc1, ds.y), a);
+                a = __fmaf_rn(-mm1, ss.y, a);
+                acc[s] = a;
             }
+        }
+#pragma unroll
+        for (int s = 0; s < 2 * kR; ++s) {
+            float v = acc[s];
+            v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 16));
+            v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 8));
+            v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 4));
+            v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 2));
+            v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 1));
+            acc[s] = v;
         }
 #pragma unroll
         for (int r = 0; r < kR; ++r) {
-            const int i = first + r;
-            if (r < rows && i < end) {
-                float gv = valid ? native_q8g::warp_sum(gacc[r]) : 0.0f;
-                float uv = valid ? native_q8g::warp_sum(uacc[r]) : 0.0f;
-                if (lane == 0) dst[i] = valid ? swiglu(gv, uv) : __float2bfloat16(0.0f);
+            if (r < rows) {
+                const int i = first + r;
+                if (lane == 0) {
+                    dst[i] = valid ? swiglu(acc[r], acc[kR + r]) : __float2bfloat16(0.0f);
+                }
             }
         }
     }
 }
 
-
-__device__ __forceinline__ void a8_quantize_block32(const __nv_bfloat16* src, std::int8_t* qout,
-                                                    float* dout, float* sout) {
-    float v[32];
-    float amax = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 32; ++i) {
-        v[i] = __bfloat162float(src[i]);
-        amax = fmaxf(amax, fabsf(v[i]));
-    }
-    const bool live = amax > 0.0f;
-    const float d   = live ? amax / 127.0f : 0.0f;
-    const float id  = live ? 127.0f / amax : 0.0f;
-    int sumq        = 0;
-    int packed[8];
-#pragma unroll
-    for (int w = 0; w < 8; ++w) {
-        int word = 0;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int i  = 4 * w + j;
-            float r      = v[i] * id;
-            r            = r >= 0.0f ? floorf(r + 0.5f) : -floorf(-r + 0.5f);
-            r            = fminf(127.0f, fmaxf(-127.0f, r));
-            const int qi = static_cast<int>(r);
-            sumq += qi;
-            word |= (static_cast<unsigned>(qi) & 0xffu) << (8 * j);
-        }
-        packed[w] = word;
-    }
-    int* qo = reinterpret_cast<int*>(qout);
-#pragma unroll
-    for (int w = 0; w < 8; ++w) qo[w] = packed[w];
-    *dout = d;
-    *sout = d * static_cast<float>(sumq);
-}
 
 template <int T>
 __global__ __launch_bounds__(512, 2) void ggml_decode_a8_down_kernel(
@@ -4139,7 +4241,7 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
             const dim3 v2_grid((intermediate + up_tile - 1) / up_tile, tokens * top_k);
             kernel_census_note("ggml::decode_v2_gate_up", tokens, v2_grid.x * v2_grid.y);
             const __nv_bfloat16* v2x = static_cast<const __nv_bfloat16*>(x.data);
-            if (std::getenv("NINFER_GGML_DECODE_A8") != nullptr &&
+            if (std::getenv("NINFER_GGML_DECODE_A8") != nullptr && !a8_env_off("NINFER_GGML_DECODE_A8_UP") &&
                 (banks.gate.type == 0 || banks.gate.type == 1)) {
                 const __nv_bfloat16* v2x = static_cast<const __nv_bfloat16*>(x.data);
                 if (banks.gate.type == 0) {
@@ -4370,7 +4472,7 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
             const dim3 v2d_grid((hidden + dn_tile - 1) / dn_tile, tokens);
             kernel_census_note("ggml::decode_v2_down", tokens, v2d_grid.x * v2d_grid.y);
             const float* v2coef = static_cast<const float*>(coefficients.data);
-            if (std::getenv("NINFER_GGML_DECODE_A8") != nullptr &&
+            if (std::getenv("NINFER_GGML_DECODE_A8") != nullptr && !a8_env_off("NINFER_GGML_DECODE_A8_DOWN") &&
                 (banks.down.type == 1 || banks.down.type == 2) && intermediate % 32 == 0 &&
                 top_k <= 8) {
                 static const int a8_dn_tile = native_env_int("NINFER_GGML_DOWN_TILE", 8);
