@@ -7927,3 +7927,43 @@ f16 激活路径不同（输出会有可测偏差），但这正是 Strata 的�
 - 本轮只读 Strata 源码 + 做 profile/census，未改代码；
 - HEAD 6d4aadd7d + 本审计提交；
 - 下一轮开始 decode_mv 移植（Q4_K 先行，Q5_K 跟随，Q8_0 用于 dense）。
+
+## 209. native_q8(dp4a) 路径的 kernel 实测与 census 交叉验证（round 193）
+
+承接 §208，本轮把"port 已有 dp4a 机制"落成数字，确认它不是 180 的现成答案。
+
+### 209.1 kernel census（precision，40 层 × 8 decode token）
+
+- 默认路径：decode 每 token 调用 `ggml::decode_v2_gate_up` + `ggml::decode_v2_down`（40+40 次），
+  即 f16 激活 SIMT 内核；
+- `NINFER_GGML_NATIVE_Q8=1` + `NINFER_GGML_UP_V2=0` + `NINFER_GGML_DOWN_V2=0`：decode_v2 消失，改为
+  `native_q8_gate_up_kernel` / `native_q8_down_kernel`（census 不登记该家族，用 nsys 确认）。
+
+### 209.2 nsys（400-token prompt + 8 decode token，dp4a 路径）
+
+| 内核 | 时间 | 每 token |
+|---|---|---|
+| native_q8_gate_up_kernel（320 次 = 40 层×8） | 27.62 ms | **3.45 ms/token** |
+| native_q8_down_kernel（320 次） | 15.59 ms | **1.95 ms/token** |
+| 合计 MoE decode | | **~5.4 ms/token** |
+| 对比 v2 SIMT（§206） | | 6.27 ms/token（gate/up 3.6 + down 2.7） |
+
+dp4a 路径只快 ~14%，有效带宽 ~58 GB/s（远低于 Strata decode_mv 的水平）。调 `NINFER_NATIVE_THREADS`
+(128/256)、`NINFER_NATIVE_GATE_TILE`/`DOWN_TILE`(64)、`NINFER_NATIVE_DOWN_ROWS`(4/8) 的解码为
+65–70 t/s，全在噪声内。
+
+### 209.3 为什么不是现成答案
+
+- llama.cpp mmvq 形态：1 warp 一次只算 1 行，激活 image 只在 warp 内共享，没有 R-rows ILP 与预取；
+- Strata decode_mv（§208）：warp 一次算 R=4 行、gate/up 成对共享激活、下一迭代 load 提前发射；
+- 且我们的 dense 线性仍在 f16（q8_a16_gemv / bf16_a16_gemv 等），要 180 必须把 dense 也换成 A8 dp4a
+  （dense 权重 2.62 GiB/token 是 decode 的最大字节项）。
+
+### 209.4 落地计划（后续轮次）
+
+1. 新文件 `ggml_decode_a8.cu`：rule-E 激活量化 kernel（40 B/32 值）+ Q4_K/Q5_K/Q6_K 行函数
+   （dp4a、R 行/warp、gate/up 成对、预取）+ 现有 ExpertBanks 布局接线；
+2. 先用 Q4_K gate/up（L0-23）替换 v2 → 测 decode；再 Q5_K（L24-39 gate/up）、Q6_K/Q5_K down；
+3. dense：Q8_0 权重的 A8 matvec（RowSplit 布局已有 q8_a16_gemv，可加 A8 变体）；
+4. 数值：decode 契约变为 A8 激活（权重 format 不变），24-id 等 decode 门禁需重定基线；prefill 门禁不动；
+5. 记忆侧独立：A8 不降字节，180 仍要控制 host 专家流量（§205/§207）。
