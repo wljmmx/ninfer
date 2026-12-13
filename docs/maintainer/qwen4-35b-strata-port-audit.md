@@ -7081,3 +7081,38 @@ decode 省下的部分吃掉。⇒ 单 chunk 路线彻底关闭（与 decode 是
 - 下一步的候选只剩：非 MoE 237 ms（q8 69.5 / hc 48.4 / QSA 39.4 / bf16 23.4 / q5 16.3 / GDN 16.7 /
   杂项 23.9）与 MoE 内 act staging/occupancy 的进一步重排（smem 预算受限，单点实验已多次中性）；本轮
   两臂否决后没有可提交的性能改动。
+
+## 189. 路由长尾是 MoE 剩余效率的主因：单专家最多 12% 的 route（round 173）
+
+新增 `NINFER_MOE_ROUTESTATS=1`（默认关）：`group_routes_kernel` 之后 D2H 读回 offsets，打印
+per-layer 的 route 总数、单专家最大值、以及不同 cap 下的 decode 次数（`Σ ceil(routes/cap)`）。
+4K prompt、chunk 2048 / 4096（各取前 3 个 layer；window 5.4–5.8k）：
+
+| chunk | total routes | **max routes/专家** | decodes@64 | @128 | @256 | @512 |
+|---|---|---|---|---|---|---|
+| 2048 | 16,384 | **1,016 / 2,018 / 2,038** | 332–345 | 202–210 | 132–144 | 108–119 |
+| 4096 | 32,168 | **2,000 / 3,792 / 4,010** | 580–593 | 333–349 | 202–213 | 134–148 |
+
+（decodes@256 小于 256 说明有些专家的 count 在读取瞬间仍为 0/未定，统计量偏保守；趋势明确。）
+关键事实：
+
+1. **单 expert 可分到 ~12% 的全部 routes**（4,010 / 32,168），分布是极端长尾，不是均值 64/126 的均匀分布；
+2. 因此每个 layer-pass 的权重 decode 次数不是"每专家一次"，而是 `Σ ceil(routes/256)` ≈ 132–213 次：
+   chunk 2048 两个 layer-pass 合计 ≈ 276 次，chunk 4096 单 pass ≈ 208 次 —— 单 chunk 只省 ~25%
+   （不是 50%），这就是 §188.1 里单 chunk 没兑现 decode 减半的直接原因；
+3. 长尾专家的 CTA 要做 8–16 个 super-pass，而 smem 84.7 KB 把占用率钉死在 1 CTA/SM（2048 个 CTA
+   → 16 个波次）：**kernel 时长由最重 CTA 的链长决定**，总 decode 量的下降会被尾部抵消。这也解释了
+   为什么 128 列 down、单 chunk 这些"总量更少但单 CTA 更重"的臂都变慢。
+
+### 189.1 下一步：把长尾从 CTA 内部搬到 CTA 之间
+
+收益最大的剩余结构改动是 **persistent/工作队列调度**（§179.1 第 3 项）：固定 128–256 个 CTA，
+从全局 job 表领取 `(expert, column-tile, super-pass range)`，热专家拆给多个 CTA、冷专家合并，
+以 3 个代价换掉 8–16 个 super-pass 的尾链：
+
+- 热专家拆开 ⇒ 每个 CTA 的 decode 次数不变（权重按 super-pass 计），但尾链被并行化；
+- 冷专家可以拼在不同的 CTA 上，避免空转；
+- 需要 host 侧一次 offsets 读回或 device 侧 job 表（grouping 已有 `tile_counts/offsets` 可复用）。
+
+这是本会话在 MoE 上未做过的唯一结构性方向，预计可把 MoE 从 ~333 ms 压到 ≤250 ms（配合现已
+向量化的 decode，4K 预填 ≈ 7k）；之后再谈 9k 需要同时动非 MoE 的 237 ms。
