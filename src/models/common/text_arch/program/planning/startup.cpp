@@ -228,6 +228,29 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         checked_i32(static_cast<std::uint64_t>(physical_pages) + mtp_extra_pages,
                     "MTP Paged KV physical pages exceed int32"));
     LayoutBuilder builder;
+    // Loop: every extra recurrent pass re-runs the core over the same positions, so it writes its
+    // own KV for those positions. The pool is shared by all layers, so the supported form
+    // duplicates the page groups and gives each pass its own execution-table rows (the growth
+    // path mirrors row 0 into them). Cost is (T-1) x the KV payload, which the planner checks
+    // below; when that does not fit, the adapter is refused rather than aliasing KV.
+    std::uint32_t loop_kv_passes = 1;
+    {
+        const auto& loop_adapter_now = ninfer::loop::loop_adapter();
+        if (loop_adapter_now.loaded() && loop_adapter_now.num_passes >= 2) {
+            loop_kv_passes = static_cast<std::uint32_t>(loop_adapter_now.num_passes);
+        }
+    }
+    const std::uint32_t loop_kv_pages = physical_pages * loop_kv_passes;
+    const std::int32_t loop_kv_rows =
+        static_cast<std::int32_t>(plan.max_concurrency) * static_cast<std::int32_t>(loop_kv_passes);
+    const std::uint32_t loop_kv_mtp_pages =
+        static_cast<std::uint32_t>(mtp_physical_pages) * loop_kv_passes;
+    if (loop_kv_pages != physical_pages) {
+        std::fprintf(stderr,
+                     "[loop] KV: %u page group(s) (x%d passes), %d table row(s)\n",
+                     loop_kv_pages, static_cast<int>(loop_kv_passes), loop_kv_rows);
+        std::fflush(stderr);
+    }
     PersistentLayout out;
     text_arch::DecoderStateSpec decoder_spec{
         .full_attention_layers     = config.full_attention_layers,
@@ -237,9 +260,9 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         .attention_head_dim        = dimension(config.attention->head_dim),
         .kv_storage                = plan.kv_storage,
         .enable_mtp                = plan.features.mtp(),
-        .kv_table_rows             = static_cast<std::int32_t>(plan.max_concurrency),
-        .text_physical_page_groups = physical_pages,
-        .mtp_physical_page_groups  = mtp_physical_pages,
+        .kv_table_rows             = loop_kv_rows,
+        .text_physical_page_groups = loop_kv_pages,
+        .mtp_physical_page_groups  = loop_kv_mtp_pages,
     };
     {
         // QSA: the index plane and the raw-index-key tail live in the text cache's page space, so

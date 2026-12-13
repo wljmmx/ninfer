@@ -9225,3 +9225,19 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
   后续优化目标是让这些辅助操作与主计算重叠。
 - 备注：bypass 的 60.8 tok/s 低于无 adapter 时的 69.6 tok/s（窗口差异或 adapter 加载后的额外开销），
   后续用 warm bench 复核；当前 loop 关闭路径 24-id 仍逐位不变。
+
+## 249. Loop per-pass KV 规划：页组与表行按 pass 复制（round 249）
+
+问题：QSA 层在每个 pass 都会对**同一批位置**写 KV；共享页组会让 pass p 覆盖 pass 0 的 KV（数值错误，
+且后续 decode 读到被覆盖的旧 pass KV）。解决方向与成本：
+
+- 每 extra pass 复制一份 **page group**（含该页所有层的 K/V 平面）并分配独立的 execution-table 行；
+  pass p 使用 `row = lane + p*lanes`；
+- 成本 = (T-1) × 现有 KV payload（fp8、8K 上下文约 86 MB；128K 约 1.37 GB/pass）；
+- 本轮已落地**规划层**：`startup.cpp` 在 adapter 加载（T≥2）时
+  - `text_physical_page_groups = physical_pages × T`（QSA index 平面随同一页空间扩展），
+  - `kv_table_rows = max_concurrency × T`，
+  - MTP 页组同步扩展；日志：`[loop] KV: 32 page group(s) (x2 passes), 2 table row(s)`；
+- 默认路径完全不变（无 adapter 时单份 KV/单行表）；基础 24-id 逐位不变；T=2 实验路径仍正常生成。
+- 下一步：KV 增长路径把 row0 的页映射**镜像**到 pass 行（独立物理页），QSA 执行按 pass 选行；
+  然后 QSA tail/index 状态按 pass 槽位绑定（规划已含 +1 槽位/extra pass）。
