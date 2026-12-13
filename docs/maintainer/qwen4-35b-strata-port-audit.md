@@ -8494,3 +8494,32 @@ K 按 split 切给多个 CTA（grid.y = routes×split），f32 部分和写入�
 1. 让 decode 走 **grouped MMA 内核**（放宽 `tokens>=47` 条件、tokens=1 时 routes=tokens*top_k=8）：
    grouped 路径是 tensor-core 的，若可行可能直接绕开 token-path 的低效；
 2. 同时用 kernel 级微基准（同进程内计时）把 gate/up/down/dense 的真实耗时分离开，确认下一步该动哪块。
+
+## 223. 重要线索：`NINFER_FAMILY_DEFAULTS=0` 时 decode 快 32%（84→111），差在 placement/freeze 的数据通路（round 223）
+
+### 223.1 观测
+
+warm bench tg128（同会话）：
+
+| 配置 | tg128 | pp4096 | 备注 |
+|---|---|---|---|
+| 默认（family defaults） | 83.5–84.0 | 6,850 | freeze + 静态座位 + pinned budget 19000 |
+| `NINFER_FAMILY_DEFAULTS=0` | **110.3–111.9** | 未测（预填会退化） | 动态放置 + auto budget 16000 + 无 freeze/无 aux 区 |
+
+已排除的差异：
+- prefill chunk：chunk 4096 vs 2048 只差 -4.5%（83.2 vs 87.1）；
+- host aux 区（read-ahead 10656 / second-chance 13320 MiB）：`NINFER_PREFETCH=0` + `NINFER_WARM_SECOND_CHANCE_SLOTS=0` 全部 83.5–84.0，无变化；
+- static seats：`NINFER_HOST_STATIC_SEATS=0` 仍 82.8；
+- host freeze 单独关掉（新增 env `NINFER_HOST_LEG_NO_FREEZE=1`）：decode 84.0→85.7（仅 +2%），但 **prefill 6,850→4,840（-29%）**；
+- 手动把 family defaults 逐项加回 fam0 会因依赖（如 static placement 需要 profile/alias 组合）启动失败，无法简单二分。
+
+### 223.2 关键推断
+
+pinned budget 16000 + 全部 family defaults 时 decode 掉到 53（host 专家更多）；而 fam0 同样 pool=15969 却是 110 —— 差别在 **freeze 的 host 座位布局**：freeze 把 host tier 变成静态前缀，decode 命中的 host 专家通过 mapped alias 逐次读（PCIe uncached），而动态 tier 用批量 fetch/stage。
+即：**decode 的 host 专家读路径（alias vs fetch）可能是 32% 的来源**。这也解释了为什么驻留 A/B（只改 unslotted 数量）没用——两种配置都在走同一条 alias 路径。
+
+### 223.3 下一步
+
+1. 读 `expert_stream.cpp` 的 decode 路径：freeze/static seats 下 host 专家命中时是 alias 直读还是 stage；
+2. 加一个 env-gated 的 "decode 命中 host 时先 fetch 到 device slot（批量 cudaMemcpyAsync）" 分支，用 warm bench 配对 A/B；若验证 110 可达，再决定如何和 prefill 的 freeze 配方共存（per-step 切换或 decode 专用模式）；
+3. 本轮新增的 `NINFER_HOST_LEG_NO_FREEZE` 开关默认关闭，仅用于 A/B。
