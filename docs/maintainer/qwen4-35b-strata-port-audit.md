@@ -9152,3 +9152,18 @@ recurrent pass 需要的是 `1 × 基础槽位数`，而不是 12/4：
 - 实测（adapter+bypass）：`[loop] state slots: +1 image slot(s) for T=2 (1 extra pass(es) of 1 base slot(s))`，
   状态镜像不再被 12 倍放大；24-id 与 stock 逐位一致；无 adapter 时完全不变；
 - 该槽位在 forward 接线时作为"pass p 的完整状态集"使用（core 层在各自 layer 维度读写该 slot）。
+
+## 244. T=2 loop 前向 mechanics 跑通（experiment 路径）（round 244）
+
+- `run_one_layer` 改为接收 `LoopStep`：
+  - pass=0 core 前（layer == core_start-1）把 4-stream residual 捕获为 fp32 `anchor`；
+  - pass>=1：core 首 step 调 `loop_workspace_entry`，其余 core step 先捕获 residual 再调
+    `loop_cross_pass_mixer`，结果写回 HC residual 让该层在其上运行；core 末 step 后捕获 `mprev`；
+  - pass>=1 的 core 层使用 **per-pass GDN state image slot**（`set_linear_state_slots(pass, pass)`）；
+  - 新增 `loop_scratch_resize/loop_capture_residual/loop_apply_residual`（fp32 R ×3 缓冲，按 tokens 惰性分配）。
+- 三态实测：
+  - 无 env：24-id 不变；
+  - adapter 无实验开关：清晰拒绝（exit=1）；
+  - `NINFER_LOOP_EXPERIMENT=1`：**T=2 路径 exit=0，完整生成**（8 tokens），并打印明确的实验警告：
+    仅 mixer/per-pass GDN 槽位生效，LoRA/coda 钩子未接，输出不是训练后的 looped 模型。
+- 下一项：把 15 类 LoRA 钩子（bf16 输出适配）与 coda/cd_omega 接入，之后才可能与 Strata 参考数值对齐。

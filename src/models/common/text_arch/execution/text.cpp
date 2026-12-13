@@ -692,6 +692,42 @@ void TextContext::set_linear_state_slots(std::int32_t source_slot, std::int32_t 
     linear_state_destination_slot_ = destination_slot;
 }
 
+bool TextContext::loop_scratch_resize(std::int32_t tokens) {
+    if (tokens <= 0 || !hc_enabled()) { return false; }
+    const std::int32_t hd = static_cast<std::int32_t>(hc_.residual.ne[0]);
+    if (hd <= 0) { return false; }
+    if (loop_scratch_rows_ >= tokens && loop_scratch_hd_ == hd) { return true; }
+    for (float** slot : {&loop_anchor_, &loop_mprev_, &loop_work_}) {
+        if (*slot != nullptr) { (void)cudaFree(*slot); *slot = nullptr; }
+    }
+    const std::size_t bytes = std::size_t(tokens) * std::size_t(hd) * sizeof(float);
+    for (float** slot : {&loop_anchor_, &loop_mprev_, &loop_work_}) {
+        if (cudaMalloc(reinterpret_cast<void**>(slot), bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            for (float** undo : {&loop_anchor_, &loop_mprev_, &loop_work_}) {
+                if (*undo != nullptr) { (void)cudaFree(*undo); *undo = nullptr; }
+            }
+            loop_scratch_rows_ = 0;
+            loop_scratch_hd_   = 0;
+            return false;
+        }
+    }
+    loop_scratch_rows_ = tokens;
+    loop_scratch_hd_   = hd;
+    return true;
+}
+
+void TextContext::loop_capture_residual(float* dst, std::int32_t tokens) {
+    if (dst == nullptr || tokens <= 0 || hc_.residual.data == nullptr) { return; }
+    ninfer::loop::loop_residual_to_f32(hc_.residual.data, dst, loop_scratch_hd_, tokens, ctx_.stream);
+}
+
+void TextContext::loop_apply_residual(const float* src, std::int32_t tokens) {
+    if (src == nullptr || tokens <= 0 || hc_.residual.data == nullptr) { return; }
+    ninfer::loop::loop_residual_from_f32(src, hc_.residual.data, loop_scratch_hd_, tokens,
+                                        ctx_.stream);
+}
+
 void TextContext::set_gdn_state_action(GdnStateAction action,
                                        const GdnReplayRecords* replay_records) {
     if ((action == GdnStateAction::RecordForReplay) != (replay_records != nullptr)) {
@@ -2998,10 +3034,25 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
     // the output would be a different model than the one the checkpoint was folded for. The
     // runtime bypass keeps the adapter loaded for the day the wiring lands while stock T=1
     // output stays available today.
-    if (ninfer::loop::loop_adapter().loaded() && !ninfer::loop::loop_adapter_bypass()) {
+    const bool loop_experiment = std::getenv("NINFER_LOOP_EXPERIMENT") != nullptr;
+    if (ninfer::loop::loop_adapter().loaded() && !ninfer::loop::loop_adapter_bypass() &&
+        !loop_experiment) {
         throw std::logic_error(
             "loop: the adapter is loaded but this build does not drive the loop schedule yet; "
-            "set NINFER_LOOP_BYPASS=1 (or unset NINFER_LOOP_ADAPTER) for stock single-pass output");
+            "set NINFER_LOOP_BYPASS=1 (or unset NINFER_LOOP_ADAPTER) for stock single-pass output, or "
+            "NINFER_LOOP_EXPERIMENT=1 for the mechanics-only forward path (no LoRA/coda hooks yet)");
+    }
+    if (loop_experiment && ninfer::loop::loop_adapter().loaded() &&
+        !ninfer::loop::loop_adapter_bypass()) {
+        static bool told = false;
+        if (!told) {
+            told = true;
+            std::fprintf(stderr,
+                         "[loop] EXPERIMENT: workspace/cross-pass mixers + per-pass GDN slots only; the "
+                         "LoRA and coda hooks are not applied yet, so the output is not the trained "
+                         "looped model\n");
+            std::fflush(stderr);
+        }
     }
     const bool prefill = ph == Phase::Prefill;
     const auto nan_probe = [&](const char* tag, const Tensor& value, std::size_t layer) {
@@ -3050,7 +3101,32 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
             }
         }
     }
-    const auto run_one_layer = [&](std::size_t layer) {
+    const auto run_one_layer = [&](const ninfer::loop::LoopStep& step) {
+        const std::size_t layer = static_cast<std::size_t>(step.layer);
+        // Loop pass >= 1: the residual is rebuilt (or mixed) from the anchor and the previous pass's
+        // exit state, written back into the HC residual for the layer to run on, and read back after
+        // it. The core layers run on the pass's own GDN state image slot.
+        const auto& loop_adapter_now = ninfer::loop::loop_adapter();
+        const bool loop_pass = loop_experiment && loop_adapter_now.loaded() &&
+                               !ninfer::loop::loop_adapter_bypass() && step.pass >= 1;
+        const std::int32_t loop_tokens = x.ne[1];
+        if (loop_pass) {
+            if (!loop_scratch_resize(loop_tokens)) {
+                throw std::logic_error("loop: R scratch allocation failed for this pass");
+            }
+            if (step.run_workspace_entry) {
+                ninfer::loop::loop_workspace_entry(loop_anchor_, loop_mprev_, loop_work_,
+                                                   step.pass - 1, loop_tokens, ctx_.stream);
+            } else if (step.run_cross_pass_mixer) {
+                loop_capture_residual(loop_work_, loop_tokens);
+                ninfer::loop::loop_cross_pass_mixer(loop_work_, loop_mprev_, loop_work_, step.pass - 1,
+                                                    step.core_step, loop_tokens, ctx_.stream);
+            }
+            if (step.run_workspace_entry || step.run_cross_pass_mixer) {
+                loop_apply_residual(loop_work_, loop_tokens);
+            }
+            set_linear_state_slots(step.pass, step.pass);
+        }
         // port (sm_89): the layer's whole wall, host sections included. A 242-token prefill was
         // measured at 21.8 s with 36.8 ms of kernels, 1 s of tier fill and 0.8 s of upload - the rest
         // is host time that no other counter owns, so it gets one here, next to the loop it belongs
@@ -3375,6 +3451,15 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                 sum_ple = sum_attn = sum_post = 0.0;
             }
         }
+        if (loop_pass) {
+            if (step.layer + 1 == loop_adapter_now.core_end) {
+                loop_capture_residual(loop_mprev_, loop_tokens);
+            }
+            set_linear_state_slots(0, 0);
+        } else if (loop_adapter_now.loaded() && !ninfer::loop::loop_adapter_bypass() &&
+                   step.pass == 0 && step.layer + 1 == loop_adapter_now.core_start) {
+            if (loop_scratch_resize(loop_tokens)) { loop_capture_residual(loop_anchor_, loop_tokens); }
+        }
     };
     // Execute the layer stack through the loop schedule. With no adapter loaded, or with the
     // runtime bypass on, build_loop_schedule returns the stock [0, n_layers) range with pass 0,
@@ -3396,12 +3481,14 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
               return identity;
           }();
     for (const auto& step : layer_schedule) {
-        if (step.pass != 0) {
+        if (step.pass != 0 && loop_experiment) {
+            // mechanics-only path: the mixers and the per-pass GDN slot run, LoRA/coda hooks do not
+        } else if (step.pass != 0) {
             throw std::logic_error(
                 "loop: a pass >= 1 schedule step reached run_layers before the per-pass state slots "
                 "exist; the loop adapter is loaded, so this build refuses rather than runs it");
         }
-        run_one_layer(static_cast<std::size_t>(step.layer));
+        run_one_layer(step);
     }
 }
 

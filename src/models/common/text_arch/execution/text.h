@@ -288,6 +288,18 @@ private:
     // NINFER_HC_FUSED: the update+norm deferred into the next Block-form mix (the
     // fused pair), flushed here when anything else reads the residual next.
     void hc_flush_pending();
+
+    // Loop forward scratch (only allocated when a loop adapter is loaded and the runtime bypass is
+    // off). R is the four-stream residual as fp32 [tokens, hc*width]; it is the same element order
+    // the HC residual already has, so capture/apply are plain dtype conversions.
+    bool loop_scratch_resize(std::int32_t tokens);
+    void loop_capture_residual(float* dst, std::int32_t tokens);
+    void loop_apply_residual(const float* src, std::int32_t tokens);
+    float* loop_anchor_ = nullptr;
+    float* loop_mprev_  = nullptr;
+    float* loop_work_   = nullptr;
+    std::int32_t loop_scratch_rows_ = 0;
+    std::int32_t loop_scratch_hd_   = 0;
     // The last hidden the head reads: the final correction's fold, or the plain final norm.
     void final_hidden(Tensor& x, Tensor& out, std::int32_t tokens);
     void run_layers(Tensor& x, Phase phase);
