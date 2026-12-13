@@ -9195,3 +9195,17 @@ recurrent pass 需要的是 `1 × 基础槽位数`，而不是 12/4：
     `760 1156 12134 914 3766 866 3296 466`（LoRA 已实际作用于 extra pass；尚缺 kMlp/coda 全量钩子，
     因此仍不是最终训练数值）。
 - 下一项：同法接入 `kMlp`（MoE 输出后），再核对 coda 层与 `cd_omega` 语义。
+
+## 247. dual-coda 钩子全量接通并验证：kAttn + kMlp，prefill（core/coda）与 decode（round 247）
+
+- 接入 `kMlp`（MoE 输出后，x=HC-mixed FFN 输入，y=MoE 产品）；
+- 新增 `NINFER_LOOP_TRACE` 诊断（`[loop-lora] pass/layer/target/rank/in/out/n`，前 64 条）；
+- 实测一次 280-token prompt（T=2 实验路径）的钩子调用序列：
+  - core pass=1：layer 12..27 × {kAttn=13, kMlp=14} = **32** 次；
+  - coda pass=0：layer 28..39 × {kAttn, kMlp} = **24** 次；
+  - decode 步：pass=1 layer 12 起 × 2 目标（n=1）；
+  - 合计 56 次 —— 与适配器 summary 的 `hooks=56` **完全一致**（强一致性校验）。
+- 数值状态：默认路径 24-id 逐位不变；bypass 路径逐位不变；T=2 实验路径输出稳定变化
+  （8 tokens `760 1156 12134 914 3766 866 3296 466`；24 tokens 已记录）。
+- 已知未完成：QSA 层（core 内每 4 层一个）per-pass KV/state 槽位尚未隔离（当前仍共享→数值未最终对齐）；
+  coda 的 `cd_omega` 对本适配器为 1.0（门控不改变数值），`bypass_effort_off` 策略待接。

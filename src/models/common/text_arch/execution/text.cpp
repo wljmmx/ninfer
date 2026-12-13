@@ -3369,6 +3369,11 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                     mlp_tail(block, product, ph, next_projection_hints(static_cast<int>(layer)),
                              static_cast<int>(layer), folded);
                 }
+                // dual-coda block-output LoRA on the MoE side: x is the HC-mixed FFN input,
+                // y is the MoE product before the four-stream correction folds it in.
+                if (loop_lora_applies(step)) {
+                    loop_lora_add_block(step, ninfer::loop::LoopTarget::kMlp, tokens);
+                }
                 gap_stamp("post.ffn", layer);
                 PartitionProbe::ffn_end();
                 // The tensor the mixer wrote into, dumped by its own name: `moe-product` below reads

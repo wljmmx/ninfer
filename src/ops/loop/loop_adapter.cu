@@ -1921,6 +1921,17 @@ void loop_lora_add_bf16(const void* x_bf16, int x_ld, void* y_bf16, int y_ld, in
         n_tok <= 0) {
         return;
     }
+    {   // diagnostic: NINFER_LOOP_TRACE counts hook invocations per target (first 64 lines only)
+        static int traced = 0;
+        if (std::getenv("NINFER_LOOP_TRACE") != nullptr && traced < 64) {
+            ++traced;
+            std::fprintf(stderr,
+                         "[loop-lora] pass=%d layer=%lld target=%d rank=%d in=%d out=%d n=%d\n",
+                         pass, static_cast<long long>(layer), static_cast<int>(target), pair->rank,
+                         pair->in_dim, pair->out_dim, n_tok);
+            std::fflush(stderr);
+        }
+    }
     auto* cuda_stream = reinterpret_cast<cudaStream_t>(stream);
     auto& scratch     = bf16_scratch();
     if (!ensure_float(&scratch.x, &scratch.x_cap,
