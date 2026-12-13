@@ -8683,3 +8683,51 @@ q4native：c=1 184 / c>1 OOM。
 - 需要用户确认：接受"c=1 per-request 180 + c=8 聚合最大化（per-request 按带宽下降）"这一物理可达口径，
   还是要求 c=8 下 per-request 仍 180（则必须改数值契约/压缩权重表示）。
 
+
+## 228. 并发 profile 落地：q4native c=1 181.6 / c=2 聚合 234 / c=8 聚合 637；precision c=8 可跑（round 228）
+
+用户确认物理可达口径（per-request 180 在 c=1 验收；c=8 支持聚合、prefill 不明显掉速；两条线都要）。
+本轮按此实现并验证。
+
+### 228.1 根因与修复
+
+q4native 之前 c>1 启动失败的两个原因，本轮都定位并修掉：
+
+1. **chunk 4096 的工作区（831 MiB）把 24 GB 卡顶到边缘**：c=8 时 WDDM 页换导致 prefill 从
+   12.1k 崩到 185–515 t/s（c=8 wall 68.5s）；
+2. **whole-step CUDA graph 的 verify 缓冲按列数分配**，8 lane 时 `text/layers/1 verify columns=2:
+   cudaMalloc failed`。
+
+修复（`apply_family_decode_defaults`，仅当并发 >1 且调用方未显式指定时）：
+
+- **resident-expert artifact（q4native）**：`--prefill-chunk` 默认 4096→2048（工作区 831→417 MiB），
+  并默认关闭 whole-step graph（`NINFER_DECODE_GPU_GRAPH` 可覆盖）；
+- **streaming artifact（precision）**：chunk 保持 4096、graph 保持开启（关图会触发 sequence layout
+  assertion；保持原路径即可跑通）；
+- 单请求（max_concurrency=1）默认完全不变。
+
+### 228.2 无 env、纯默认测量（`ninfer_bench`，p=4096，n=64）
+
+| artifact | C | prefill t/s | per-request decode | **聚合 decode** |
+|---|---|---|---|---|
+| q4native | 1 | 12,068 | **181.6** | 179.7 |
+| q4native | 2 | 11,352 | 126.6 | **234.0** |
+| q4native | 8 | 11,524 | 93.7 | **637.0** |
+| precision | 1 | 6,900 | 84.6 | 82.7 |
+| precision | 8 | 5,243 | 10.2 | 77.7 |
+
+- q4native：**c=8 可跑且聚合 637 t/s**（≈1.9 TB/s 有效？按 1.29 GB/token 估约 820 GB/s 显存占用，
+  接近上限），prefill c=8 仅比 c=1 低 4.6% —— 满足"不明显掉速"；
+- precision：c=8 可跑，但 prefill 从 6.9k 掉到 5.24k（-24%），decode 聚合 78 仍受内核限制。
+
+### 228.3 门禁（max_concurrency=1 路径不变，逐位复验）
+
+precision 24-id / PPL `14.093349`；q4native 24-id / PPL `14.046418` / 长上下文 `22.372624` —— 全部一致。
+
+### 228.4 下一步
+
+1. precision c=8 的 prefill 掉速（5.24k）专项：池/KV/state 在并发下的缩小与 prefill 交错调度；
+2. precision per-request 180（c=1）：frozen 路径 decode 取数专项（§224/§225）；
+3. q4native c=8 聚合继续压带宽上限（当前 637 t/s，估上限 ~800-900 t/s）；
+4. 把并发 profile 与 c=1/c=2/c=8 数字写进 canonical-benchmark。
+
