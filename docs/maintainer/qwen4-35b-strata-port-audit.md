@@ -6518,3 +6518,74 @@ item 内核不在路径上**（<3 ms）。归一化后与 12/11 的 `pf4krt` 单
    复核是否环境相关；若为真实回归，它是比 MoE 更大的单项。
 4. MoE 整体账：即使 gate/up 内核完美，4K 的 MoE 856 ms + 其余 ~1.4 s GPU 账也到不了 9k；9k 需要 MoE ≤350 ms
    且 QSA/GC 同步下降，§179.1 的"结构性重排"判断维持。
+
+## 182. 复核更正：4K 交付预填的墙在 sparse QSA，不在 host tier（round 166，2026-12-13）
+
+### 182.1 §181.2 的归因不成立（先更正）
+
+§181.2 把本窗 4K 交付 wall 13–23 s 归因于 host tier 从 SSD 取专家。复核历史日志后**该归因错误**：
+
+- 历史 4.13–4.25k 的交付日志（`dz_c2.log`/`dq_1536.log`，12-12 22:0x）与今天**同配置、同 artifact、同
+  prompt（4022 tokens）、同样 `--no-cuda-graph`**，且同样有
+  `[upload-src] turn ram=0.000MB ssd=36.070MB ...`（前 4 turn 从 artifact 读，之后不再打印，因为后续 turn
+  没有 SSD 字节）；`[preheat] ... locked 0 MiB` 在历史日志里也是一样的；
+- 今天连续三次同配置运行稳定在 712–733 tok/s、wall 15.4 s（不是抖动）；手工把 artifact 读满 22.8 GB
+  （6.6 GB/s）后再跑也只到 722 tok/s，**page cache 预热不是变量**；
+- 历史 `[pivot] materialise=1348.7 ms` vs 今天 3.0 s：artifact 读取速度差异存在，但只影响启动，不解释
+  request 级 947 ms vs 5.5 s。
+
+### 182.2 异常定位：sparse QSA 内核被单独放大
+
+同一 artifact/配置下换注意力路径做对照（仅诊断，`NINFER_QSA_FORCE_FULL=1` 会把 sparse 换成 dense
+FullPrefix，数值不可交付）：
+
+| 臂 | prefill | model elapsed（request） |
+|---|---|---|
+| 默认（sparse QSA） | 712–733 tok/s（3 次稳定） | 5.5–5.6 s |
+| `NINFER_QSA_FORCE_FULL=1`（dense，诊断） | **3.80k tok/s** | **1.1 s** |
+| chunk 1024（sparse） | 1.09k | 3.7 s |
+
+⇒ **除 QSA 外的主要 prefill 预算（MoE 751 ms + 其余 ~200 ms）与历史一致**；dense 臂 3.8k ≈ 历史 4.13k 的
+量级。墙的全部异常在 sparse QSA 内核。
+
+### 182.3 kernel 账（nsys，chunk 1536、无 graph、4K）
+
+| 内核 | instances | 总时间 | 均值 |
+|---|---|---|---|
+| `sparse_gqa_mma_kernel<fp8,16,1,…,Slices=1>` | 20 | **1186.7 ms** | **59.3 ms** |
+| `sparse_gqa_all_select_kernel` | 10 | 99.4 ms | 9.9 ms |
+| `gate_up_mma16_rt<0>` / `<1>` | 72 / 48 | 251.4 / 198.2 ms | 3.49 / 4.13 ms |
+| `down_mma16<2>` / `<1>` | 288 / 192 | 200.2 / 101.3 ms | 0.70 / 0.53 ms |
+| hc up_mix / q8_a16_mma / up_mix 等 | — | ~110 ms | — |
+
+- MoE 合计 **751 ms**（与历史口径一致），其余 kernel ~250 ms；**sparse QSA 单核 1.19 s 占了整条 GPU 账的
+  一半以上**，使 4K GPU 总时长 ~2.2 s，与历史 request 947 ms 差 2.3×；
+- 历史 947 ms 的 request 在 751 ms MoE 下只给 QSA+其余留 ~200 ms ⇒ 历史 sparse QSA 应在 ~100–150 ms 量级
+  （即 **~59 ms/launch → 历史约 3–6 ms/launch，本窗慢 10–20×**）；
+- 旁证：q4native 今日 4K 仍 8.95k（其 chunk 2048 有 10 次 sparse launch；若每次 59 ms，单 QSA 就 590 ms，
+  request 不可能 450 ms）⇒ 该放大是**交付配置/本窗特有**，不是全局 GPU 退化。
+
+### 182.4 变量扫描（均未修复，窗内抖动大）
+
+| 臂 | prefill |
+|---|---|
+| 默认（`Slices=1` small chain + 独立 slot） | 712–733（另两次同路径 1.09k，窗口抖动 ±50%） |
+| `NINFER_QSA_SLICES=2` | 1.36k |
+| `NINFER_QSA_GEOM=4`（旧 32-key/2-warp 链） | 772 |
+| `NINFER_QSA_LOAD=1`（in-place staging） | 972 |
+| `NINFER_QSA_LOAD=2`（强制独立 slot） | 1.09k |
+
+⇒ geometry/staging 覆盖不能恢复；同一默认路径在重复测量中 712→1.09k 的抖动说明**本窗对 sparse QSA 的
+放大还叠加了幅度不定的环境因素**（同机同代码 12-12 22:04 之后未再修改 QSA）。
+
+### 182.5 结论与下一步
+
+1. 本窗所有 4K 交付端到端 prefill 数字**不可用**；MoE 内核 A/B 继续只认 nsys kernel 级（§181 的
+   KQ 原型数据仍有效，其 gate/up 内核时间与历史一致）；
+2. 下一轮第一优先：**定位交付配置下 sparse QSA 的 10–20× 放大**。建议顺序：
+   (a) 同窗口 nsys 对照 q4native 4K（10 次 sparse launch）的 kernel 时间，确认是否交付特有；
+   (b) 打印 `SparseGqaArguments`（selected/block_counts/splits/key_rows/vector_cache/begin）对比历史；
+   (c) 查 KV 页/`sparse` scratch 的实际设备位置（是否被分配到 host-mapped/managed 段）；
+   (d) 若确认是内核结构问题（§144.4 的 per-query KV staging），并入 §179.1 第 2 项的新内核族；
+3. 在该问题关闭前，prefill 9k 的账没有意义（MoE 751 ms + dense 其余 250 ms 已 ≈1.0 s，QSA 正常时
+   4K ≈4.1k 可达；9k 需要 MoE 与 QSA 同时减半，仍属结构性重排）。
