@@ -7162,3 +7162,59 @@ request 下限 ≈ 607 ms ⇒ **4K 预填在这套数值契约下的上限 ≈6.
 2. **重开数值契约**（int8 激活 + int8 MMA，MoE 可到 ~100 ms 级，9k–12k 可达）——需要重新定义
    24-id/PPL/长上下文门禁；
 3. 或者把 9k 移到多周内核项目（§179.1），本会话维持已验证的 +50%。
+
+## 191. 用户决策：接受 ~6.5k；非 MoE 预算复核与两个零结果（round 175）
+
+用户选择"接受 ~6.5k、保持数值契约"，目标随即改为只在非 MoE 的 ~237 ms 上做安全优化。本轮先
+把非 MoE 预算复核到 kernel 级，然后试了两个不需要新内核的候选，都是零结果。
+
+### 191.1 非 MoE 预算（健康窗 nsys，chunk 2048，request kernel 总 569 ms）
+
+| 家族 | 总时间 | launch 数 | 单次 |
+|---|---|---|---|
+| q8 线性（各变体合计） | 68.6 ms | ~510 | 0.04–0.73 ms |
+| hc（up_mma_mix 30.5 + combine_vector 11.0 + norm 5.9） | 47.6 ms | 646 | 0.07–0.13 ms |
+| QSA（dense all_select 11.9 + sparse_gqa_mma 26.4 + indexer 三件套 6.5 + 其它） | 45.6 ms | 2020 | 1.3/2.6 ms + 微内核 |
+| bf16 线性 | 24.2 ms | 498 | 0.12 ms |
+| q5 rowsplit | 15.7 ms | 91 | 0.25 ms |
+| GDN（recurrence 6.3 + prepare 5.2 + conv1d 4.3） | 16.5 ms | 360 | 0.05–0.11 ms |
+| routing/embed + norm + PLE + 杂项 | ~18 ms | — | — |
+
+其中 q8 的两个大头（各 30 次、0.71 ms/次，占 42.8 ms）是 GDN 层的两个投影 GEMM；hc 的
+`up_mma_mix` 36→30.5 ms 已在 §156 验证过 32×32 folded 版在 sm_89 中性，不再动。
+
+### 191.2 零结果 A：把 dense FullPrefix 换成 Mma/all_select（数值不一致，且无提速）
+
+nsys 里 chunk1 的 dense QSA 是 `sparse_gqa_all_select_kernel` 1.19 ms/层，而 §158 记录的
+FullPrefix 是 2.63 ms/层，$14 ms 的潜在差。新增 opt-in `NINFER_QSA_FORCE_MMA=1`（`visible≤2051`
+时走 Mma/all_select 分支），引擎侧同窗 A/B：
+
+| 臂 | prefill | QSA 首 launch |
+|---|---|---|
+| 默认 FullPrefix | 5,780 / 5,940 | 1.32–2.49 ms（波动大） |
+| FORCE_MMA（all_select） | 5,670 / 5,880 / 5,790 | 2.25 ms |
+
+⇒ 引擎侧没有提速（dense all_select 并不比 FullPrefix 快）；更关键的是 **24-id 第 5 位就分叉**
+（`760 1156 369 9859 883 328 …` vs 基线 `… 883 264 …`），证明两个 dense 内核的归约顺序不同、
+计算值不同——这是数值契约改动，不能在"保持契约"下采用。臂已回退。
+
+### 191.3 零结果 B：QSA `LOAD` / `SLICES` 不改变稀疏耗时
+
+| 臂 | qsa_sparse（chunk2 首 launch） | prefill |
+|---|---|---|
+| 默认 | 2.68–2.70 ms | 5.68–5.94k（健康窗） |
+| `NINFER_QSA_LOAD=0/2/3` | 2.70 / 2.69 / 2.70 ms | 5,940 / 5,790 / 5,680 |
+| `NINFER_QSA_SLICES=2` | 3.81 ms | 5,660 |
+
+LOAD 只影响 staging 方式、不影响该几何的耗时；SLICES=2 反而变慢。默认保持。
+
+### 191.4 小结与下一步
+
+- 数值契约内的非 MoE 剩余空间：**稀疏 QSA 内核几何**（2.7 ms/层 vs dense 1.2 ms/层，§158 的目标
+  是 ≤1.5 ms/层 ⇒ 回收 ~13 ms）与 **q8 大 GEMM**（42.8 ms，0.71 ms/次，离 int8/带宽地板仍 2–4×）
+  是仅有的两个 10 ms 级候选；hc 已多次验证无空间，bf16/q5/GDN 单次都很小；
+- 要兑现用户接受的 ~6.5k 还需 ~20–30 ms，即上述两个内核项目各拿到 30–50%；本轮没有可提交的
+  性能改动（两个臂均回退）；
+- 窗口注意：本轮相邻运行出现 3.45 → 5.94k 的摆动，健康判据仍是 `[qsa-time]` <5 ms 且同 run
+  `[moe-time]` gate/up <220 ms；门禁在任何二进制上复核仍为 24-id 逐位、PPL 14.093349、4K ids
+  `760 1156 12134 914`。
