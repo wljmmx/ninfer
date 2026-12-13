@@ -8560,3 +8560,34 @@ ensure/fetch-to-device 路径**（动态 slot 缓存），而 prefill 继续用 
 
 - 未改代码（仅诊断 env）；HEAD 仍为 `bb8c63048` 之后的干净树；
 - 下一轮从 ensure_layer 调用链开始。
+
+## 225. 配置级 hybrid 全部失败：decode 的 110 与 prefill 的 5.5–6.8k 绑定在相反的 placement 模式上（round 225）
+
+本轮尝试用纯 env 组合同时拿 fam0 的 decode 与 base 的 prefill，全部失败：
+
+| 配置 | tg128 | pp4096 |
+|---|---|---|
+| base（family defaults） | 83.2 | 5,550–6,850 |
+| `FAMILY_DEFAULTS=0`（动态放置） | **104.8–111.9** | **579–723（预填崩）** |
+| fam0 + `HOST_LEG_PREFILL=1` | 104.8 | 579（host-leg 在动态放置下不起作用） |
+| fam0 + `GGML_GROUPED*/RT` 仅分组标志 | 107.4 | 723（同样崩） |
+| `STATIC_PLACEMENT=0` + `NO_FREEZE`（保留 budget/upload 等） | **16.2（崩溃级）** | 1,941 |
+
+结论：
+1. **动态放置（ensure/fetch 取数）是 decode ~110 的来源**，但它与 prefill 的 frozen 前缀/静态表布局互斥；
+2. host-leg 的 grouped 预填必须依赖 static placement/freeze 的 host 前缀（fam0 下只开标志无效）；
+3. 只去掉 freeze 或只去掉 aux 区都无助于 decode（前几轮已证）；
+4. 因此 hybrid 必须在**代码层**实现：在 frozen/static placement（prefill 模式）下，让 **decode 步（tokens==1）**
+   改走 ensure/fetch-to-device 取数路径。
+
+### 225.1 下一步（代码级 hybrid）
+
+1. 读 ffn.cpp 的 decode ensure 调用点（1969/2090/2139/2314/2906 附近），确认 frozen 模式下实际走哪条
+   （静态表直读 vs fetch）；
+2. 加 env-gated 的 "tokens==1 时强制 fetch-to-device" 分支（只影响 decode，prefill 保持 frozen 前缀）；
+3. 判据：warm bench 配对 A/B（tg128 目标 ~110 且 pp4096 ≥5.5k），门禁按 A8 契约重定。
+
+### 225.2 状态
+
+- 本轮未改代码（纯组合实验），HEAD 仍 `f049fc363` 后的干净树；
+- 所有实验数字已记录，下一轮进入 ffn.cpp 的 ensure 路径改造。
