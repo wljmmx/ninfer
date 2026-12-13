@@ -6392,3 +6392,26 @@ helper 本身已支持 MT/NT），并给出两个新 schedule：
 多 mma 推广本身正确且内核更快，但**端到端中性**：hc up 的节省被其他 kernel 的时间或执行顺序吸收
 （prefill 各段已互相遮挡）。⇒ 不采纳（臂已回退），保留"内核级 −25%"这一事实作为后续 HC 重构的
 基础；要真正兑现，需要把 hc mix 的 down/up/norm 作为一组整体重排（减少全局往返），而非单改 up。
+
+## 179. indexer 窗口大小实验：128/256/512 会触发运行错误（已回退）（round 163）
+
+`kIndexerWindowQueries=64`（每次 indexer launch 处理的 query 数）曾用
+`NINFER_INDEXER_WINDOW` 暴露做 A/B。结果：
+
+| window | GPU chunk 合计 | 结果 |
+|---|---|---|
+| 64（默认） | 403 ms | 正常 |
+| 128 | 190.4 | **运行期错误**（后续 kernel 报错，错误在 compute stream 上延迟出现）|
+| 256 | 186 | 同上（门禁 ids/PPL 仍一致，但进程报错）|
+| 512 | 163.2 | 同上 |
+
+⇒ 运行期 workspace/容量按默认 64 定价，运行期改大会越界。该常量与 scratch 容量绑定，
+**不能作为运行期开关**；若要做，需同时重算 `qsa_indexer` 的 workspace 定价（会让 decode 的
+graph 池变大，需重新验证）。臂已回退。
+
+### 179.1 会话边界说明
+
+至此本会话"参数/调度/模板"层的优化面已全部走完；剩余五个计划项（hc down/up/norm 整组重排、
+QSA fp8-KV 内核、MoE 分组结构、交付精度 moe_f16_kq 移植、K-quant grouped decode）全部是
+**新内核实现**，需要多轮实现+验证周期。本会话已把每项的设计、量化预算与验收标准写入审计，
+可直接作为下一周期的开工依据。
