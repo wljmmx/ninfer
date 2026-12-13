@@ -158,7 +158,18 @@ public:
                std::uint64_t publication_order = UINT64_MAX) {
         prune(program);
         std::vector<SourceChoice> result;
-        if (enabled_) {
+        // Qwen4Exp keeps its PLE n-gram history outside the StateImage (Program::has_ple_history),
+        // so a resumed prefix would continue a convolution whose past it does not have. Refuse
+        // every reuse candidate and let the request prefill cold - correct, just not cached.
+        const bool ple_history = program.has_ple_history();
+        if (ple_history && !ple_history_told_) {
+            ple_history_told_ = true;
+            std::fprintf(stderr,
+                         "[prefix] PLE history is not checkpointed: retained prefixes are not "
+                         "resumed, requests prefill cold\n");
+            std::fflush(stderr);
+        }
+        if (enabled_ && !ple_history) {
             for (const auto handle : index_.matches(program, base)) {
                 if (program.checkpoint_metadata(handle).frontier > maximum_frontier) { continue; }
                 for (const auto& owner : owners_) {
@@ -192,15 +203,17 @@ public:
             }
         }
         result.push_back({.source = Source{}, .resume_owner = own_resume});
+        if (!ple_history) {
         if (const auto* waiting = find_waiting(request);
             waiting && waiting->choice.source.checkpoint &&
             contains(waiting->held, *waiting->choice.source.checkpoint)) {
             result.push_back(waiting->choice);
         }
+        }
         // Only when the local pool has nothing reusable. candidates() always appends an empty source
         // (the prefill choice) just above, so "no candidates" is never the question -- the question
         // is whether any candidate actually carries a checkpoint.
-        if (enabled_ && checkpoint_cache_ != nullptr &&
+        if (!ple_history && enabled_ && checkpoint_cache_ != nullptr &&
             std::none_of(result.begin(), result.end(),
                          [](const SourceChoice& c) { return c.source.checkpoint.has_value(); })) {
             if (auto restored = restore_from_cache(program, base)) {
@@ -2410,6 +2423,7 @@ private:
     std::unordered_map<OwnerToken, std::uint32_t> published_frontiers_;
     // V10-02: fixed at construction from NINFER_PREFIX_RETENTION, never re-read (see the reader).
     bool prefix_retention_ = false;
+    bool                                          ple_history_told_ = false;
     std::unique_ptr<core::Prefetcher> publish_worker_;
     PrefixIndex<Model> index_;
     std::vector<Owner> owners_;

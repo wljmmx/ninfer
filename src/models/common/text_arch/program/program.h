@@ -551,6 +551,11 @@ public:
     // asks this BEFORE it spends the transfer: refusing after the bytes have arrived costs the whole
     // prefix in bandwidth and answers nothing.
     [[nodiscard]] bool accepts_byte_records() const;
+    // Whether the model carries state a checkpoint cannot express. Qwen4Exp keeps its PLE n-gram
+    // history (nine normalized columns plus a two-token hash tail, keyed by lane) outside the
+    // StateImage, so resuming a captured prefix would continue a convolution whose past is missing.
+    // A true answer means reuse is refused and requests prefill cold - correct, just not cached.
+    [[nodiscard]] bool has_ple_history() const;
     // Restores a checkpoint from bytes an external cache handed back, pricing the fingerprint from
     // the live layout. Returns nullopt when the bytes do not fit this program; error says why.
     [[nodiscard]] std::optional<CheckpointHandle> import_checkpoint_current_layout(

@@ -272,6 +272,10 @@ bool Program::accepts_byte_records() const {
     return core::lmcache_accepts_spec_records();
 }
 
+bool Program::has_ple_history() const {
+    return impl_->ple != nullptr && impl_->ple->present();
+}
+
 std::optional<CheckpointHandle> Program::import_checkpoint_current_layout(
     const CheckpointExport& kv, const std::vector<std::string>& state_shards,
     std::shared_ptr<const detail::PreparedCaptureBacking> identity, const PrefixShortlistKey* key,
