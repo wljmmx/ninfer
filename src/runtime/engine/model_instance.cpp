@@ -2589,7 +2589,9 @@ void apply_family_decode_defaults(EngineOptions& options,
         }
     }
     if (std::getenv("NINFER_HOST_LEG_PREFILL") != nullptr) {
-        set_env_default("NINFER_HOST_FREEZE", "1");
+        if (std::getenv("NINFER_HOST_LEG_NO_FREEZE") == nullptr) {
+            set_env_default("NINFER_HOST_FREEZE", "1");
+        }
         set_env_default("NINFER_GGML_GROUPED", "1");
         set_env_default("NINFER_GGML_GROUPED_MMA16", "1");
         // The route-inner arm decodes the tile weights once per pass and runs the route passes
