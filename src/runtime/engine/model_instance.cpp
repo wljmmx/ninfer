@@ -22,6 +22,7 @@
 #include "models/common/text_arch/load.h"
 #include "models/common/text_arch/measurement.h"
 #include "models/common/text_arch/program/planning/startup.h"
+#include "ops/loop/loop_adapter.hpp"
 #include "models/common/qsa.h"
 #include "models/registry.h"
 
@@ -3403,6 +3404,35 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     }
     device.synchronize();
     program.complete();
+    // Loop adapter (opt-in): loaded before any decode path exists, so a malformed or
+    // mismatched checkpoint fails startup rather than a request. NINFER_LOOP_ADAPTER names
+    // the .safetensors (and its sibling .json); geometry comes from the loaded parameters.
+    // Enabling the passes themselves is refused until the forward path honours
+    // build_loop_schedule - silent single-pass output would be worse than a startup error.
+    if (const char* loop_path = std::getenv("NINFER_LOOP_ADAPTER");
+        loop_path != nullptr && *loop_path != '\0') {
+        const auto& loop_text = instance->parameters.text;
+        const std::int64_t loop_layers = static_cast<std::int64_t>(loop_text.layers.size());
+        // The block input norm is stored over the hyper-connection width (hc * D), not D: the loop
+        // adapter's geometry is one stream's width, which is what `hc * D` is divided back to here.
+        // qwen4_exp is the four-stream family; a model without final_hc is single-stream.
+        const std::int64_t loop_hc = loop_text.final_hc ? 4 : 1;
+        const std::int64_t loop_norm_width = loop_layers > 0
+            ? static_cast<std::int64_t>(loop_text.layers.front().input_norm.ne[0]) : 0;
+        const std::int64_t loop_embd = loop_hc > 0 ? loop_norm_width / loop_hc : loop_norm_width;
+        std::fprintf(stderr, "[loop] geometry layers=%lld embd=%lld hc=%lld\n",
+                     static_cast<long long>(loop_layers), static_cast<long long>(loop_embd),
+                     static_cast<long long>(loop_hc));
+        std::fflush(stderr);
+        std::string loop_summary, loop_err;
+        if (!ninfer::loop::loop_runtime_from_env(loop_layers, loop_embd, loop_hc, loop_summary,
+                                                 loop_err)) {
+            throw std::runtime_error(loop_err.empty() ? "loop: adapter configured but not loaded"
+                                                      : loop_err);
+        }
+        std::fprintf(stderr, "[loop] %s\n", loop_summary.c_str());
+        std::fflush(stderr);
+    }
     // T156 (V10-01): the sizing decision, reported where it was taken. The three ledgers are the
     // ones the automatic path priced against one budget: page groups, the StateImages the anchor
     // holds, and the workspace inside that anchor. It replaces a line that quoted a plan after the

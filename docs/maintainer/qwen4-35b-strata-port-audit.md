@@ -9040,3 +9040,18 @@ mixer_rank=entry_rank=128, lora_rank=16, alpha=32）。
 
 - 本轮仅完成蓝图与钩子点盘点；`src/ops/loop/` 已可编译（提交 01608ac4a）；
 - 下一轮开始 `run_layers` 拆层 + LoopStep 预填集成（先 bypass 零开销，再 T=2）。
+
+## 236. Loop 适配器接入引擎启动（真实 Qwen4 适配器加载成功）（round 236）
+
+- 正确权重已定位并下载：`R:\model\qwen4_35b_a3b\looped\Qwen4-35B-A3B-Loop.safetensors`
+  （147,355,424 B，SHA256 `072faae7…b7f2` 与官方 SHA256SUMS 一致），格式 `strata_dual_coda_loop_v1`，
+  metadata：`core_layers=12..27`、`coda_layers=28..39`、`r_lora=128`、`r_mix=56`；
+  （此前 HF 的 `Looped-Qwen3.8-Flash-Next/ckpt_final.safetensors` 是 v3 2560 宽/48 层模型，几何不符，
+  loader 正确拒绝——也是形状校验的验证。）
+- 引擎启动接入（`NINFER_LOOP_ADAPTER` 等 env）：在 `program.complete()` 之后按模型几何加载，
+  几何取 `model_instance` 的参数：layers=40、`input_norm` 宽度 8192÷hc4=embd 2048、hc=4；
+  加载失败即启动失败（清晰错误），未配置则完全不加载（零开销）。
+- 实测：真实适配器加载成功并打印
+  `[loop] T=2 core=[12,28) coda=12 hooks=56 mode=dual_coda cd_omega=1.000 cd_thinking=1(-2,248069)`；
+  同时 24-id 门禁与未启用 loop 时逐位一致（执行路径尚未接线，故不产生数值影响，符合预期）。
+- 下一步：`run_layers` 拆层 + `build_loop_schedule` 接线（先 T=1 bypass 零开销，再 T=2 预填/解码）。
