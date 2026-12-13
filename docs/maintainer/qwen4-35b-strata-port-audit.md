@@ -8321,3 +8321,40 @@ chunk（`options.prefill_chunk == 1024`，框架默认）且 `max_context >= 409
 - 本窗口 bench pp4096 约 7.04–7.07k（窗口不同会 ±10%，规范文档的 6.31k 是上一窗口的值）；
 - decode tg32/128 不变（83–87 区间），门禁全部逐位；
 - 距 9k 仍差 ~22–28%，剩余可行的只有"重写 kernel 映射/降低每值指令数"这类多周工程（或换表示）。
+
+## 219. 预填 chunk 4K 推广到整个 family（仅 Generation）：q4native pp4096 9.42k → 12.17k（round 203）
+
+### 219.1 发现
+
+chunk 扫描在 q4native 上重复了 precision 的结论（同窗口 bench pp4096）：2048 → 11,413；**4096 → 12,087**；
+8192 → 1,062（崩溃）。所以 4096 对整个 Qwen4 family 都是最优，而不仅是 K-quant artifact。
+
+### 219.2 实现与一个必须的 guard
+
+- `apply_family_decode_defaults`：`prefill_chunk == 1024`（框架默认）、`max_context >= 4096`、
+  **`purpose == Generation`** 时默认 chunk = 4096，两个 artifact 编码都生效；显式 flag 仍然优先；
+- guard 的来源：把 scoring 也切到 4096 后，q4native 长上下文门禁从 `22.372624` 漂到 `22.386184`
+  （mean_nll 3.107838 → 3.108444）。这违反"数值契约未变则门禁不变"，因此 chunk 默认只作用于
+  generation；perplexity/scoring 保持框架 chunk，长上下文门禁逐位复现。
+
+### 219.3 最终无 env 数字（重建后同一会话）
+
+| 入口 | precision | q4native |
+|---|---|---|
+| bench pp4096 | **6,929 ± 25.6** | **12,169 ± 24.5** |
+| bench tg128 | 84.1 ± 0.2 | **184.0 ± 0.2** |
+| CLI 4K prefill | 5.30k | 9.77k |
+| CLI 4K decode | 69.6 | 148.0 |
+
+### 219.4 门禁复验（全部逐位）
+
+- precision：24-id `760 … 471`、PPL `14.093349`、4K ids `760 1156 12134 914`；
+- q4native：24-id `760 … 13`、PPL `14.046418`、长上下文 `overall 3999 3.107838 22.372624`。
+
+### 219.5 目标达成度
+
+| 目标 | 状态 |
+|---|---|
+| (a) precision 4K prefill ≥9k + decode ≥180 | **未达成**：bench 6.93k / 84.1（CLI 5.30k / 69.6）；需内核移植（decode_mv + moe_fused），非配置可解 |
+| (b) q4native 达标 | **达成**：bench 12.17k / 184.0（CLI 9.77k / 148.0 @4K ctx），门禁逐位 |
+| (c) 三入口无 env 一致、可复现 | **达成**：规范文档 + 门禁 + 口径说明（本轮的 CLI/bench 数字可直接互相对照） |
