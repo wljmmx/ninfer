@@ -1623,10 +1623,172 @@ bool grouped_prefill_supported(const ExpertBanks& banks, int hidden, int interme
     return true;
 }
 
-void launch_grouped_prefill(const Tensor& x, const ExpertBanks& banks, int hidden, int intermediate,
-                            int experts, int top_k, MoeEpilogue mode, const Tensor& ids,
-                            const Tensor& coefficients, Tensor& out, MemoryArena& workspace,
-                            cudaStream_t stream) {
+// ------------------------------------------------------------------------------------------------
+// Prototype (audit 232): stage this layer's host-resident experts into a Device scratch arena before
+// the grouped prefill kernels run. The kernels read `host_codes + host_offsets[e]` for those routes,
+// and on this box that mapped alias measures ~8.6 GB/s while pinned host->Device DMA is closer to
+// 20 GB/s, so 10.9% of the expert bytes (2.2 GiB per 4K chunk) dominate the prefill. Staging keeps
+// the arithmetic identical (same bytes, same order) and only changes where the kernel reads them.
+//   NINFER_GGML_PREFILL_STAGE=1 enables it; the scratch arena is allocated lazily and reused.
+// ------------------------------------------------------------------------------------------------
+namespace {
+
+bool prefill_stage_on() {
+    static const bool on = [] {
+        const char* value = std::getenv("NINFER_GGML_PREFILL_STAGE");
+        return value != nullptr && *value != '\0' && value[0] != '0';
+    }();
+    return on;
+}
+
+struct PrefillStageArena {
+    void* base           = nullptr;
+    std::size_t capacity = 0;
+    std::uint64_t used   = 0;
+    std::uint64_t* table = nullptr;   // scratch host_offsets table, one entry per expert
+    std::uint64_t* mirror = nullptr;  // pinned host mirror of that table
+    bool ready           = false;
+    bool refused         = false;
+};
+
+PrefillStageArena& prefill_stage_arena() {
+    static PrefillStageArena arena;
+    return arena;
+}
+
+bool prefill_stage_ensure(PrefillStageArena& arena) {
+    if (arena.ready) { return true; }
+    if (arena.refused) { return false; }
+    constexpr std::size_t kCapacity = std::size_t{160} << 20;
+    constexpr std::size_t kTableBytes = std::size_t{1024} * sizeof(std::uint64_t) * 3;
+    if (cudaMalloc(&arena.base, kCapacity) != cudaSuccess) {
+        (void)cudaGetLastError();
+        arena.refused = true;
+        std::fprintf(stderr, "[stage] scratch arena refused (%.0f MiB) - staging off\n",
+                     double(kCapacity) / 1048576.0);
+        std::fflush(stderr);
+        return false;
+    }
+    if (cudaMalloc(reinterpret_cast<void**>(&arena.table), kTableBytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        (void)cudaFree(arena.base);
+        arena.base     = nullptr;
+        arena.refused  = true;
+        return false;
+    }
+    if (cudaMallocHost(reinterpret_cast<void**>(&arena.mirror), kTableBytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        arena.mirror = nullptr;
+    }
+    arena.capacity = kCapacity;
+    arena.ready    = true;
+    std::fprintf(stderr, "[stage] prefill expert staging on: %.0f MiB scratch\n",
+                 double(kCapacity) / 1048576.0);
+    std::fflush(stderr);
+    return true;
+}
+
+// Stages one bank. Returns false when there is nothing to stage (no host leg, empty set, no room).
+bool prefill_stage_bank(ExpertBank& bank, int experts, std::uint64_t& used, cudaStream_t stream) {
+    if (!prefill_stage_on() || bank.host_flags == nullptr || bank.host_codes == nullptr ||
+        bank.host_offsets == nullptr || bank.rows_per_expert <= 0 || bank.row_bytes <= 0) {
+        return false;
+    }
+    auto& arena = prefill_stage_arena();
+    if (!prefill_stage_ensure(arena)) { return false; }
+    if (experts <= 0 || experts > 1024) { return false; }
+    const std::size_t entry_bytes =
+        std::size_t(bank.rows_per_expert) * std::size_t(bank.row_bytes);
+    const std::uint64_t stride =
+        bank.expert_stride != 0 ? bank.expert_stride : std::uint64_t(entry_bytes);
+    // Read this layer's placement tables back once. Two small copies; the request already issued the
+    // previous layer's kernels, so the only cost is the serialisation this prototype accepts.
+    static thread_local std::vector<std::int32_t> flags;
+    static thread_local std::vector<std::uint64_t> offsets;
+    flags.resize(std::size_t(experts));
+    offsets.resize(std::size_t(experts));
+    if (cudaMemcpyAsync(flags.data(), bank.host_flags, std::size_t(experts) * sizeof(std::int32_t),
+                        cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (cudaMemcpyAsync(offsets.data(), bank.host_offsets,
+                        std::size_t(experts) * sizeof(std::uint64_t), cudaMemcpyDeviceToHost,
+                        stream) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (cudaStreamSynchronize(stream) != cudaSuccess) { return false; }
+    std::uint32_t host_count = 0;
+    for (int e = 0; e < experts; ++e) {
+        if (flags[std::size_t(e)] != 0) { ++host_count; }
+    }
+    if (host_count == 0) { return false; }
+    const std::uint64_t need = std::uint64_t(host_count) * stride;
+    if (used + need > arena.capacity) { return false; }
+    const std::uint8_t* scratch = static_cast<const std::uint8_t*>(arena.base) + used;
+    const std::uint64_t base = used;
+    used += need;
+    std::vector<std::uint64_t> table(std::size_t(experts), 0);
+    std::uint32_t k = 0;
+    for (int e = 0; e < experts; ++e) {
+        if (flags[std::size_t(e)] == 0) { continue; }
+        table[std::size_t(e)] = std::uint64_t(k) * stride;
+        const std::uint8_t* src = bank.host_codes + offsets[std::size_t(e)];
+        if (cudaMemcpyAsync(const_cast<std::uint8_t*>(scratch) + std::uint64_t(k) * stride, src,
+                            entry_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        ++k;
+    }
+    // The scratch table is a slice of the arena's table allocation; one per bank.
+    static thread_local std::uint32_t table_slot = 0;
+    std::uint64_t* table_device = arena.table + std::size_t(table_slot % 3) * std::size_t(experts);
+    table_slot++;
+    if (arena.mirror != nullptr) {
+        std::memcpy(arena.mirror + (std::size_t(table_slot - 1) % 3) * std::size_t(experts),
+                    table.data(), std::size_t(experts) * sizeof(std::uint64_t));
+        if (cudaMemcpyAsync(table_device,
+                            arena.mirror + (std::size_t(table_slot - 1) % 3) * std::size_t(experts),
+                            std::size_t(experts) * sizeof(std::uint64_t), cudaMemcpyHostToDevice,
+                            stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+    } else {
+        if (cudaMemcpyAsync(table_device, table.data(),
+                            std::size_t(experts) * sizeof(std::uint64_t), cudaMemcpyHostToDevice,
+                            stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+    }
+    (void)base;
+    bank.host_codes   = scratch;
+    bank.host_offsets = table_device;
+    return true;
+}
+
+void prefill_stage_banks(ExpertBanks& banks, int experts, cudaStream_t stream) {
+    if (!prefill_stage_on()) { return; }
+    auto& arena = prefill_stage_arena();
+    if (!prefill_stage_ensure(arena)) { return; }
+    arena.used = 0;
+    (void)prefill_stage_bank(banks.gate, experts, arena.used, stream);
+    (void)prefill_stage_bank(banks.up, experts, arena.used, stream);
+    (void)prefill_stage_bank(banks.down, experts, arena.used, stream);
+}
+
+} // namespace
+    void launch_grouped_prefill(const Tensor& x, const ExpertBanks& banks_in, int hidden,
+                              int intermediate, int experts, int top_k, MoeEpilogue mode,
+                              const Tensor& ids, const Tensor& coefficients, Tensor& out,
+                              MemoryArena& workspace, cudaStream_t stream) {
+      // Host-resident routes read a Device staging copy when NINFER_GGML_PREFILL_STAGE is on; the
+      // copy keeps the bytes and their order, so the arithmetic below is unchanged.
+      ExpertBanks banks = banks_in;
+      prefill_stage_banks(banks, experts, stream);
     if (std::getenv("NINFER_GGML_GROUPED_DEBUG") != nullptr) {
         std::fprintf(stderr,
                      "[grp] hidden=%d tokens=%d x_ne=%lld x_nb1=%lld ids_nb1=%lld coef_nb1=%lld "
