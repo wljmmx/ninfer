@@ -1754,3 +1754,99 @@ bool loop_runtime_from_env(int64_t n_layers, int64_t n_embd, int64_t hc, std::st
     return loop_adapter_load(path, passes, cd, n_layers, n_embd, hc, summary, err, thinking);
 }
 }  // namespace ninfer::loop
+namespace ninfer::loop {
+
+// ------------------------------------------------------------------------------------------------
+// 4-stream residual interop. The loop kernels take R as fp32 [N, hc*D] (row-major, element j is one
+// width value of one stream), while this port's HC residual is bf16 with the same element order
+// (d + width*s). The conversion is exact in the bf16 -> f32 direction; the reverse rounds, so the
+// startup self-test only accepts a bit-exact round trip on bf16-representable values.
+// ------------------------------------------------------------------------------------------------
+namespace {
+
+__global__ void k_residual_to_f32(const __nv_bfloat16* src, float* dst, int hd, int n) {
+    const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const long long total = static_cast<long long>(hd) * n;
+    if (idx >= total) { return; }
+    dst[idx] = __bfloat162float(src[idx]);
+}
+
+__global__ void k_residual_from_f32(const float* src, __nv_bfloat16* dst, int hd, int n) {
+    const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const long long total = static_cast<long long>(hd) * n;
+    if (idx >= total) { return; }
+    dst[idx] = __float2bfloat16(src[idx]);
+}
+
+__global__ void k_residual_roundtrip_check(const __nv_bfloat16* src, const float* back, int* bad,
+                                           int hd, int n) {
+    const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const long long total = static_cast<long long>(hd) * n;
+    if (idx >= total) { return; }
+    if (__bfloat162float(src[idx]) != back[idx]) { atomicAdd(bad, 1); }
+}
+
+}  // namespace
+
+void loop_residual_to_f32(const void* bf16, float* out, int64_t hd, int64_t n, cudaStream_t stream) {
+    if (bf16 == nullptr || out == nullptr || hd <= 0 || n <= 0) { return; }
+    const long long total = hd * n;
+    const int threads = 256;
+    const int blocks = static_cast<int>((total + threads - 1) / threads);
+    k_residual_to_f32<<<blocks, threads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(bf16), out, static_cast<int>(hd), static_cast<int>(n));
+}
+
+void loop_residual_from_f32(const float* in, void* bf16, int64_t hd, int64_t n, cudaStream_t stream) {
+    if (in == nullptr || bf16 == nullptr || hd <= 0 || n <= 0) { return; }
+    const long long total = hd * n;
+    const int threads = 256;
+    const int blocks = static_cast<int>((total + threads - 1) / threads);
+    k_residual_from_f32<<<blocks, threads, 0, stream>>>(
+        in, static_cast<__nv_bfloat16*>(bf16), static_cast<int>(hd), static_cast<int>(n));
+}
+
+bool loop_residual_roundtrip_ok(cudaStream_t stream) {
+    if (!loop_adapter().loaded()) { return true; }
+    constexpr int kHd = 4 * 8;  // a small hd is the layout question; the width is not
+    constexpr int kN  = 3;
+    __nv_bfloat16* host = nullptr;
+    if (cudaMallocHost(&host, sizeof(__nv_bfloat16) * kHd * kN) != cudaSuccess) { return false; }
+    for (int i = 0; i < kHd * kN; ++i) {
+        host[i] = __float2bfloat16(static_cast<float>(i) * 0.25f - 3.0f);
+    }
+    void* dev_bf16 = nullptr;
+    float* dev_f32 = nullptr;
+    void* dev_back = nullptr;
+    int* dev_bad = nullptr;
+    bool ok = cudaMalloc(&dev_bf16, sizeof(__nv_bfloat16) * kHd * kN) == cudaSuccess &&
+              cudaMalloc(&dev_f32, sizeof(float) * kHd * kN) == cudaSuccess &&
+              cudaMalloc(&dev_back, sizeof(__nv_bfloat16) * kHd * kN) == cudaSuccess &&
+              cudaMalloc(&dev_bad, sizeof(int)) == cudaSuccess;
+    if (ok) {
+        ok = cudaMemcpyAsync(dev_bf16, host, sizeof(__nv_bfloat16) * kHd * kN,
+                             cudaMemcpyHostToDevice, stream) == cudaSuccess;
+    }
+    if (ok) {
+        loop_residual_to_f32(dev_bf16, dev_f32, kHd, kN, stream);
+        loop_residual_from_f32(dev_f32, dev_back, kHd, kN, stream);
+        ok = cudaMemsetAsync(dev_bad, 0, sizeof(int), stream) == cudaSuccess;
+        if (ok) {
+            const long long total = static_cast<long long>(kHd) * kN;
+            k_residual_roundtrip_check<<<1, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(dev_back), dev_f32, dev_bad, kHd, kN);
+            (void)total;
+            int bad = -1;
+            ok = cudaMemcpyAsync(&bad, dev_bad, sizeof(int), cudaMemcpyDeviceToHost, stream) ==
+                     cudaSuccess &&
+                 cudaStreamSynchronize(stream) == cudaSuccess && bad == 0;
+        }
+    }
+    if (dev_bf16 != nullptr) { (void)cudaFree(dev_bf16); }
+    if (dev_f32 != nullptr) { (void)cudaFree(dev_f32); }
+    if (dev_back != nullptr) { (void)cudaFree(dev_back); }
+    if (dev_bad != nullptr) { (void)cudaFree(dev_bad); }
+    (void)cudaFreeHost(host);
+    return ok;
+}
+}  // namespace ninfer::loop

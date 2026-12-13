@@ -2896,6 +2896,11 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
                          static_cast<long long>(loop_extra_gdn),
                          static_cast<long long>(loop_extra_qsa));
             std::fflush(stderr);
+            if (!ninfer::loop::loop_residual_roundtrip_ok()) {
+                throw std::runtime_error("loop: the bf16/f32 residual interop failed its round-trip check");
+            }
+            std::fprintf(stderr, "[loop] residual interop: bf16->f32->bf16 round-trip ok\n");
+            std::fflush(stderr);
             if (static_cast<std::int64_t>(loop_plan.size()) != loop_expected) {
                 throw std::runtime_error(
                     "loop: the adapter schedule does not match the layer count of this model");

@@ -9130,3 +9130,14 @@ mixer_rank=entry_rank=128, lora_rank=16, alpha=32）。
   且 24-id 与 stock 逐位一致；未配置 adapter 时无任何变化（默认路径门禁不受影响）。
 - 下一步：把 pass>=1 的 step 映射到这些附加 slot（`LoopStep.gdn_slot/qsa_slot` +
   `set_linear_state_slots`/qsa_tail_view），并接 workspace_entry/cross_pass_mixer/LoRA 钩子。
+
+## 242. Loop 前向所需的第一块砖：bf16(4-stream) ↔ fp32 R 互操作（round 242）
+
+- 新增 `loop_residual_to_f32` / `loop_residual_from_f32` / `loop_residual_roundtrip_ok`：
+  本端 HC residual 是 bf16、元素序 `d + width*s`；loop 内核消费 fp32 R `[N, hc*D]`（同元素序），
+  转换 bf16→f32 精确、反向舍入，因此启动自检要求**位相同 round-trip**；
+- 引擎启动自检已接入（adapter 加载后）：实测
+  `[loop] residual interop: bf16->f32->bf16 round-trip ok`；24-id 与 stock 逐位一致；
+- 至此 loop 前向接线所需的"数据面"底座就绪：R 缓冲布局/转换、per-pass 槽位规划、调度、运行期开关。
+- 下一项：`run_one_layer` 中 pass>=1 的步骤序列（workspace_entry/cross_pass_mixer/LoRA 钩子），
+  使用 `LoopStep.gdn_slot/qsa_slot` 选择附加 slot；先做 T=2 预填。

@@ -148,6 +148,14 @@ bool loop_runtime_from_env(int64_t n_layers, int64_t n_embd, int64_t hc, std::st
 
 void loop_adapter_free();
 
+/// 4-stream residual interop for the forward path: R is fp32 [N, hc*D] (loop kernels), the port's HC
+/// residual is bf16 with the same element order (d + width*s). The conversion is exact bf16 -> f32;
+/// the reverse rounds, so the startup self-test below checks a bit-exact round trip.
+void loop_residual_to_f32(const void* bf16, float* out, int64_t hd, int64_t n, cudaStream_t stream);
+void loop_residual_from_f32(const float* in, void* bf16, int64_t hd, int64_t n, cudaStream_t stream);
+/// One-time startup check that the interop preserves bf16 values (true when unloaded).
+bool loop_residual_roundtrip_ok(cudaStream_t stream = nullptr);
+
 /// Advance thinking-span state by one token (vllm_looped_qwen38 `compute_thinking_token_mask` semantics with
 /// `default_thinking=False, include_end_token=False`): entering `<think>` turns gating on (inclusive of `<think>`),
 /// seeing `</think>` turns gating off immediately (exclusive of `</think>`).
