@@ -8631,3 +8631,55 @@ c=2 有合并批收益（2 token 只花 1.3× 单步），c≥4 合并批效率�
 3. 在 frozen 路径上加 decode 专用取数（ensure/fetch-to-device）并验证 110 是否可与 5.5k prefill 共存；
 4. 与用户确认 decode 目标的并发口径（per-request 180 vs 聚合 180），再定优化优先级。
 
+
+## 227. 口径与物理边界：per-request 180 + c=8 聚合 + 两条线 + 不掉速 —— 带宽上限不允许（round 227）
+
+用户明确：**180 是 per-request（单请求）**，但要支持 **c=8 聚合**；q4native 与 precision 两条线都要，
+且不能有明显的 prefill/decode 掉速。本轮把可行性算清楚。
+
+### 227.1 内存与带宽的硬边界（本卡 RTX 4090 24 GB，实测带宽 ~1 TB/s 上限）
+
+q4native（c=1，实测）：weights 19.81 GiB（专家全驻留）+ sequence 213 MiB + workspace 831.6 MiB +
+KV 85.6 MiB + 外部占用约 1.5 GiB（桌面/CUDA context）。c>1 时 sequence（每 lane 一个 StateImage）
+与 KV 按 C 线性增长：
+
+- C=2 实测：`text/layers/1 verify columns=2: cudaMalloc failed: insufficient Device memory`；
+- 估算 c=8 额外需要：state ~1.7 GiB + KV ~0.6 GiB + workspace 增量 ≈ 2.4–3.0 GiB，而 free 仅 ~1.55 GiB；
+- headless 部署（外部占用 ~0.4 GiB 而非 1.5 GiB）+ chunk 4096→2048（workspace 831→355 MiB）
+  可释放 ~1.6–1.8 GiB，**c=8 在 headless + 小 chunk 下有希望成立**；当前桌面环境无法验证。
+
+### 227.2 per-request 180 与 c=8 的带宽矛盾
+
+每 token 需要从显存读的字节（q4native）：dense 2.8 GB + routed 专家 ~0.56 GB ≈ **3.36 GB/token**；
+c=1 实测 184 t/s → 618 GB/s（已是很好的利用率）。
+
+- 若 c=8 时 per-request 仍要 180：聚合 = 8×180 = 1440 t/s → 需要 **~4.8 TB/s** 显存带宽；
+- 本卡上限 ~1 TB/s → 物理上差 **~5 倍**；
+- precision 同理（dense 2.8 + MoE 0.7 ≈ 3.5 GB/token，180×8 需要 ~5.0 TB/s）。
+
+因此：**per-request 180 只能在低并发下成立；c=8 时 per-request 必然下降到 ~聚合/8 ≈ 35–40 t/s**，
+这是显存带宽决定的，不是实现问题。能达到的是：
+- c=1：per-request 180（q4native 已达标 184；precision 需内核改造）；
+- c=8：聚合尽量接近带宽上限（~250–300 t/s），per-request 相应下降；
+- 若要 c=8 同时 per-request 180，唯一途径是降低每 token 字节数（更小权重表示=数值契约变更）。
+
+### 227.3 当前并发数据（§226）
+
+precision：c=1 84.1 / c=2 聚合 123 / c=4 101 / c=8 78.5；prefill 随 C 下降（6.54k@c2 → 5.24k@c8）。
+q4native：c=1 184 / c>1 OOM。
+
+### 227.4 可行工作项（不需要改数值契约）
+
+1. **q4native 并发内存优化**：chunk 4096→2048/1024（workspace 831→355/190 MiB）、StateImage/workspace
+   共享或按需、KV 容量策略；目标在 headless 上 c=8 可启动；
+2. **precision 并发掉速修复**：c=8 时 prefill 从 6.54k 降到 5.24k，需查共享 KV/池缩小与调度（prefill 按
+   请求分块、defer 部分请求的 prefill）；
+3. **per-request 180（precision）**：frozen 路径的 decode 取数专项（§224/§225 的 ensure/fetch 方向）；
+4. 明确验收口径：per-request 180 在 c=1 度量；c=8 度量聚合吞吐与 per-request 曲线，不承诺 per-request 180。
+
+### 227.5 状态
+
+- 本轮为可行性分析（未改代码）；HEAD `5f442e3ae` 干净；
+- 需要用户确认：接受"c=1 per-request 180 + c=8 聚合最大化（per-request 按带宽下降）"这一物理可达口径，
+  还是要求 c=8 下 per-request 仍 180（则必须改数值契约/压缩权重表示）。
+
