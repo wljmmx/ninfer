@@ -6924,3 +6924,45 @@ smem）或对长尾专家加"权重保持"特殊路径是下一档；另一条�
    `PREFILL_SPLITS=2` 的数值契约验证补上（splits 改变 online-softmax merge 顺序，需重跑 24-id/PPL /
    长 prompt ids），通过后 chunk 4096 + splits2 可能到 6.5–7k；
 3. 否则维持 chunk 2048（当前 5.8k），把精力放回 MoE decode 的下一档（§184.4）与非 MoE 的 237 ms。
+
+## 186. 引擎侧 MoE 计时：单 chunk 的单 pass 更贵，chunk 4096 路线关闭（round 170）
+
+### 186.1 新诊断 `NINFER_MOE_PREFILL_TIME=1`
+
+`launch_typed` 在 grouped 预填里加了一对 CUDA event（默认关）：每个 layer 打印
+`[moe-time] gate_up=… ms down=… ms`。它绕开 nsys（§185.2 已证明 nsys 会歪曲该 run 的 QSA/MoE），
+给的就是 MoE 两个内核的真实设备时间，用于"单 chunk 是否省一次 decode"的判定。
+
+### 186.2 实测（4K，健康窗；同一脚本内交替）
+
+| 配置 | calls | gate/up 总和 | down 总和 | prefill | QSA 首 launch |
+|---|---|---|---|---|---|
+| chunk 2048（A） | 80 | 321.1 ms | 193.7 ms | 3.81k | 2.97 ms |
+| chunk 2048（B） | 80 | **212.8 ms** | **151.5 ms** | **5.66k** | 2.70 ms |
+| chunk 4096 + splits2（A） | 40 | 387.8 ms | 162.8 ms | 1.75k | 138.9 ms |
+| chunk 4096 + splits2（B） | 40 | 378.8 ms | 169.0 ms | 1.65k | 152.7 ms |
+
+- **单 chunk 的"单 pass"并不便宜**：它每 layer 只 decode 一次权重，但 gate/up 总量 379–388 ms，
+  比两 chunk 的 213–321 ms **更高**；按 token 归一（4021 vs 2×~2000）每 token 贵 ~2.4–3.5×。
+  原因：routes/expert 从 ~64 涨到 ~126，super-pass 内 route pass 从 2 变 4，寄存器已顶到 255，
+  每个 CTA 的 4-pass 链（act staging + mma 交替）在 1 CTA/SM 下没有更多 warp 可掩盖；
+  decode 省下的那一次被这条链吃掉。**chunk 4096 路线关闭**（不再需要补 splits 的数值契约）；
+- **splits2 的 16× 修复不可复现**：§185.1 的 8.9 ms/launch 在本轮同样配置下发现在 138–153 ms/launch，
+  说明这只是同一个间歇退化窗（§182.7）的另一种表现，而不是一个可靠的 QSA 开关；
+- 健康窗内 chunk 2048 的 MoE 实测：gate/up **212.8 ms**、down **151.5 ms**，合计 **364.3 ms**
+  （与 §184 的 ~370 ms 吻合）。
+
+### 186.3 更新后的差距
+
+健康窗 request ≈ 700 ms = MoE 364 + 非 MoE ~237 + gap ~90。9k（447 ms）需要 MoE ≤210 或
+MoE ≤330 且非 MoE ≤120。单 chunk/更大 chunk 的路线已排除，剩余方向：
+1. **MoE 单 pass 内核效率**：当前每 layer-pass（~2000 tokens）gate/up 2.66 ms、down 1.9 ms；
+   routes/expert 仅 64 时寄存器却按 8 个 pass 分配（255 regs），可试"pass 数自适应模板"
+   （kMaxPass=4 的编译期版本按实际 routes 选择）或把 act staging 与 mma 的双缓冲做进来；
+2. **非 MoE 237 ms**：q8 69.5 / hc 48.4 / QSA 39.4 / bf16 23.4 / q5 16.3 / GDN 16.7 / 杂项 23.9；
+3. QSA 的间歇退化仍只能作为环境问题记录（§182.7/§186.2），不占用主线。
+
+### 186.4 落地
+
+- 诊断代码：`ggml_grouped_prefill.cu` 的 `NINFER_MOE_PREFILL_TIME`（默认关，零成本）；
+- 本轮无性能改动（单 chunk 判定为负），HEAD 的 5.65–5.83k 保持。
