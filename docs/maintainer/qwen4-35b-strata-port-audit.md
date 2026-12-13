@@ -8961,3 +8961,38 @@ staging 原型保留为 env-gated（默认关闭，不影响任何默认路径�
 1. mma16 K-quant prefill 内核优化：route/column tile、smem 双缓冲、dequant 向量化；
 2. 若内核改造短期不可得，评估 q4native 式 int8 专家内核能否用于 K-quant（需要 dequant 前置层）；
 3. 并发/服务侧目标已达成（q4native c=8、precision c=8），继续守住门禁。
+
+## 234. Loop（Strata Looped Adapter）落地启动：适配器已下载、参考实现已移植并可编译（round 234）
+
+用户要求：实现 Strata 的 Loop 功能，并且**运行期间可切换是否启用**。
+
+### 234.1 参考资料与权重
+
+- 参考实现（本地）：`strata-0229/engine/src/kernels/cuda/loop_adapter.cu`（v3，gated_workspace）
+  + `include/strata/kernels/loop_adapter.hpp`（API：LoopTarget 15 种 LoRA、LoopStep、per-pass state slots）；
+- 适配器权重（已下载）：`R:\model\qwen4_35b_a3b\looped\ckpt_final.safetensors`（280,990,961 B，268 MiB）
+  + `ckpt_final.json`：`arch=qwen4_exp`、`core_start=16 core_end=32 num_passes=4 mode=gated_workspace`、
+  `mixer_rank=128 entry_rank=128 lora_rank=16 lora_alpha=32`、`coda_lora_layers=8`、`loop_cd_thinking=true`；
+- 来源：HF `alesha-pro/Looped-Qwen3.8-Flash-Next`（268 MB 纯增量 overlay，base 权重不动）。
+
+### 234.2 本轮完成
+
+- 移植 `src/ops/loop/{loop_adapter.cu,loop_adapter.hpp,bf16_bits.hpp,f16_bits.hpp}`（namespace 改为
+  `ninfer::loop`，去掉 strata 依赖），加入 `ninfer_ops` 构建；
+- `ninfer_ops` 编译通过（CUDA + cuBLAS 已在构建里）。
+
+### 234.3 后续（按依赖顺序）
+
+1. 适配层集成点：`TextContext::run_layers`（text.cpp）需要拆成 `run_layer(il)`，加 LoopStep 流：
+   - core 前保存 anchor（layer 16 前的 4-stream residual，fp32 `[N, hc*D]`）；
+   - pass p>=1：h=anchor，逐 core layer 跑 WorkspaceEntry（pass 首个 core）/CrossPassMixer + LoRA 钩子，
+     收集 m_prev；
+   - coda（layers 32..39）LoRA + `cd_omega`（thinking 区间）；
+2. **per-pass 状态隔离**：core 层（16..31）的 GDN 状态与 QSA KV/indexer state 每 pass 一套
+   （参考 LoopStep 的 `gdn_slot`/`qsa_slot`；StateImage 需要新增 slots，预填/解码都要走）；
+3. 运行期开关：
+   - CLI：`--loop-adapter FILE`、`--loop-passes N`、`--loop-cd-omega`、`--loop-cd-thinking`、`--loop-cd-think-ids`；
+   - serve/运行时：请求字段 `loop_passes`（1 = 旁路，N = 加载的 pass 数）与引擎控制面的
+     `set_loop_bypass(bool)`（运行期间可切换全局开关），并给 KV/prefix cache 加 `loop_key` 隔离；
+4. 门禁：loop 关闭时所有现有门禁逐位不变；loop 开启时用同一 prompt 校验 T=1/T=2 输出差异符合预期
+   （有真实 adapter 后可对 Strata 参考输出）。
