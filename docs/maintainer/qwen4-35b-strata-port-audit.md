@@ -7476,3 +7476,45 @@ GPU 时间被拉长；先做任何一条小请求即可把它吸收。生产含�
 - 仍待用户决策：**是否把 q4native 作为 9k 交付基线**。若确认，建议同时（a）把"空闲后首请求"
   记为已知行为或加低频 keep-alive；（b）按附录把 serve 推荐配置与门禁写进交付说明。若要求
   K-quant 交付 artifact 在保持 14.093349 下到 9k，则 §190 的算术表明不可行。
+
+## 198. q4native 的交付配置扫描与推荐（round 182）
+
+本轮把 q4native 的 prefill chunk 与 decode 复核一遍，作为"9k 交付配置"的依据；全部在现二进制上。
+
+### 198.1 CLI 4K prefill 的 chunk 扫描（fp8 KV，单次冷进程）
+
+| chunk | 4K prefill（两次） |
+|---|---|
+| 1024 | 9.52k / 10.8k |
+| **2048** | **11.5k / 11.1k** |
+| 4096 | 11.3k / 11.5k |
+
+⇒ 2048 与 4096 等价；1024 明显更低。推荐 2048（与交付 artifact 的既有配置一致）。
+
+### 198.2 serve 生产形态（chunk 4096 单 pass 对照）
+
+| 场景 | chunk 合计 | 4K prefill |
+|---|---|---|
+| chunk 4096：首请求（warmup 后立即） | 4021 token 单 pass @333.09 ms（warmup 4096@344.40 + 486@57.82） | **12.08k** |
+| chunk 2048：首请求/稳态（§197.2） | 330.9–338 ms | 11.9–12.16k |
+
+⇒ 单 pass 与两 pass 等价（q4native 的 grouped MoE 在 4K 下已足够便宜，少一次 layer-pass 的收益
+被 QSA 单 chunk 与调度差抵消）；推荐仍用 chunk 2048。
+
+### 198.3 decode 复核
+
+CLI `--max-new 64`：prefill 11.1–11.3k、**decode 175.8–175.9 tok/s**（此前记录 174–182 区间），
+即本轮所有改动（serve warmup + 泛化）没有影响 q4native 的 decode 路径。
+
+### 198.4 推荐交付配方（q4native，待用户确认基线后写入交付说明）
+
+```
+artifact   R:\model\qwen4_35b_a3b\_wtest\qwen4_35b_a3b_q4native.ninfer
+flags      --max-context 8192 --kv-dtype fp8 --prefill-chunk 2048
+serve      (warmup 默认开启；空闲后首个请求有 ~170–310 ms 时钟爬升，可加 keep-alive)
+门禁       24-id `760 1156 369 9859 883 264 328 15 17 18 20 17 23 1 5604 303 279 2193 314 328 15 13 22 13`
+           PPL 14.046418（1441 token）| 长上下文 PPL 22.372624（ctx4096/stride2048）
+预期       4K prefill 11.9–12.16k（首请求/稳态）；decode 175.8–175.9 tok/s
+```
+
+K-quant 交付 artifact 的对照配方保持原样（PPL 14.093349，4K prefill 6.66–6.69k）。
