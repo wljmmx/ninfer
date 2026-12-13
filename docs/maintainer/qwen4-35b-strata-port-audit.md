@@ -8178,3 +8178,36 @@ graph 也就可捕获。128K 配置（KV 1832 MiB）仍会因内存不足走流�
    v2（warm bench tg128 作端到端判据）；
 2. 如果 headless/全驻留可在交付环境成立，做 embedding offload + graph 捕获验证；
 3. prefill 9k 需要另一套 MoE 预填 A8/MMA 内核（对照 Strata moe_fused_iq），与本条并行。
+
+## 215. Strata lane 映射的 A8 gate/up（16B 载入、2 sub-block/lane、成对 stream）：中性；A8 down 更慢（round 199）
+
+按 §214 的结构重写了 A8 gate/up 内核（`ggml_decode_a8_gate_up_kernel`）：
+
+- lane 映射照 Strata decode_mv：`sbl=lane>>3`、`hf=(lane>>2)&1`、`g=lane&3`；一轮 warp 迭代覆盖
+  4 个 superblock；每 lane 拥有 (2g, 2g+1) 两个 sub-block 的 16 元素半；
+- 载入全部用 int4（16B）载入（权重 qs、激活 q、qh），权重 sc/m 用 12 字节压缩表按 hi/sh 解出；
+- 8 个 stream（4 gate 行 + 4 up 行）共享一次激活载入，dp4a 后按 Strata 的顺序做 fmaf 修正；
+- 归约用 xor-butterfly（16/8/4/2/1），lane0 写 swiglu。
+另外加了 `NINFER_GGML_DECODE_A8_UP` / `_DOWN` 两个半臂开关，warm bench 可以把 gate/up 与 down 分开定价。
+
+### 215.1 warm bench（tg128，同一窗口，方差 <1%）
+
+| 配置 | tg128 | 相对 base |
+|---|---|---|
+| base（v2） | **80.13 ± 0.10** | — |
+| A8 全链路 | 75.74 ± 0.02 | -5.5% |
+| A8 gate/up only | 78.72 ± 0.85 | -1.8% |
+| A8 down only | 76.39 ± 0.13 | -4.7% |
+
+### 215.2 结论
+
+- A8 gate/up 的新结构**只是追平到 -1.8%**，没有实现 Strata 的加速；
+- A8 down（旧结构）明显更慢（-4.7%），任何默认化都应保持 down 走 v2；
+- 结合 §212/§213：decode 的墙钟里 dense ~3.6 ms 是带宽地板、gap ~3.2 ms 是未捕获 graph，
+  而 MoE 6.2 ms 的 latency/访存形态不是靠"换成 dp4a"能解决的——需要完整移植 Strata 的
+  decode_mv 内核族（含其自己的权重 packing/图像布局）并配套 graph 捕获，属于多周工程。
+
+### 215.3 现状
+
+- A8 两半仍是显式 env 的试验臂（默认关闭，默认路径门禁不变）；
+- 本轮也确认了 warm bench 是当前环境唯一可靠的 A/B 判据（nsys 窗口再次出现 qsa 108 ms 级别的异常）。
