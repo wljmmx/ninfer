@@ -2,6 +2,9 @@
 #include "ops/softmax_attention/qsa/sparse_gqa_prefill.cuh"
 #include "ops/softmax_attention/qsa/sparse_gqa_simt.cuh"
 
+#include <cstdio>
+#include <cstdlib>
+
 namespace ninfer::ops::detail::qsa {
 namespace {
 // The output route is fixed by the plan before the launch, so it is a template argument rather than
@@ -178,7 +181,98 @@ void launch_sparse_gqa(const Tensor& query, const Tensor& gate, const PagedKVBat
                           query.ne[1],
                           cache.num_kv_heads,
                           static_cast<int>(selected.block_ids.ne[0])};
+    // NINFER_QSA_TIME=1: the sparse kernel's device time as the engine itself sees it (one event
+    // pair per launch, first 22 launches). nsys and ncu disagreed by 10x on this kernel for one
+    // artifact/configuration combination (audit 182), so the launch-adjacent measurement decides
+    // which of them is describing the real run.
+    static const bool time_debug = [] {
+        const char* value = std::getenv("NINFER_QSA_TIME");
+        return value != nullptr && *value != '\0';
+    }();
+    cudaEvent_t time_begin = nullptr;
+    cudaEvent_t time_end   = nullptr;
+    if (time_debug) {
+        (void)cudaEventCreate(&time_begin);
+        (void)cudaEventCreate(&time_end);
+        (void)cudaEventRecord(time_begin, execution.stream);
+    }
     const bool vector_cache = aligned(cache.k_pages) && aligned(cache.v_pages);
+    // NINFER_QSA_ARGS=1: one artifact/configuration combination was measured with this kernel 20x
+    // slower than the same instantiation on another artifact (audit 182.6), and the launch
+    // arguments and buffer classes are the only inputs that can differ. Print them for the first
+    // six calls with the pointer classification, so the two runs can be diffed field by field.
+    // Diagnostic only: nothing here changes allocation, addressing or arithmetic.
+    static const bool args_debug = [] {
+        const char* value = std::getenv("NINFER_QSA_ARGS");
+        return value != nullptr && *value != '\0';
+    }();
+    const auto kp  = page(cache.k_pages);
+    const auto vp  = page(cache.v_pages);
+    const auto ksp = page(cache.k_scale_pages);
+    const auto vsp = page(cache.v_scale_pages);
+    if (args_debug) {
+        static int calls = 0;
+        // The first chunk of a prefill is the dense FullPrefix plan; the sparse (Mma) calls start
+        // on the next chunk, so the window has to span the first chunk's ten layers plus the Mma.
+        if (++calls <= 22) {
+            const auto cls = [](const void* p) {
+                if (p == nullptr) { return -1; }
+                cudaPointerAttributes attrs{};
+                if (cudaPointerGetAttributes(&attrs, p) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    return -2;
+                }
+                return int(attrs.type);
+            };
+            int counts[4] = {0, 0, 0, 0};
+            int valid[2]  = {0, 0};
+            int pos[2]    = {0, 0};
+            int rows[2]   = {0, 0};
+            const int n_counts = std::min(a.tokens, 4);
+            const int n_batch  = std::min(a.batch, 2);
+            if (a.counts != nullptr) {
+                (void)cudaMemcpy(counts, a.counts, std::size_t(n_counts) * sizeof(int),
+                                 cudaMemcpyDeviceToHost);
+            }
+            if (a.valid != nullptr) {
+                (void)cudaMemcpy(valid, a.valid, std::size_t(n_batch) * sizeof(int),
+                                 cudaMemcpyDeviceToHost);
+            }
+            if (a.positions != nullptr) {
+                (void)cudaMemcpy(pos, a.positions, std::size_t(n_batch) * sizeof(int),
+                                 cudaMemcpyDeviceToHost);
+            }
+            if (a.table_rows != nullptr) {
+                (void)cudaMemcpy(rows, a.table_rows, std::size_t(n_batch) * sizeof(int),
+                                 cudaMemcpyDeviceToHost);
+            }
+            std::fprintf(
+                stderr,
+                "[qsa-args] call=%d tokens=%d batch=%d qh=%d kvh=%d splits=%d key_rows=%d "
+                "selected_cap=%d table_stride=%lld begin=%lld queries=%lld vector=%d "
+                "plan={rows=%d splits=%d inst=%d partial=%d} | "
+                "key=%p/%lld/%lld/%lld c=%d value=%p/%lld/%lld/%lld c=%d "
+                "kscale=%p c=%d vscale=%p c=%d | query=%p c=%d gate=%p c=%d out=%p c=%d | "
+                "counts=[%d %d %d %d] valid=[%d %d] pos=[%d %d] rows=[%d %d]\n",
+                calls - 1, a.tokens, a.batch, a.query_heads, a.kv_heads, a.splits, a.key_rows,
+                a.selected, static_cast<long long>(a.table_stride),
+                static_cast<long long>(a.begin),
+                static_cast<long long>(std::int64_t(a.tokens) * a.batch),
+                vector_cache ? 1 : 0, plan.key_rows, plan.splits, int(plan.instance),
+                plan.partial ? 1 : 0, static_cast<const void*>(kp.data),
+                static_cast<long long>(kp.row), static_cast<long long>(kp.head),
+                static_cast<long long>(kp.page), cls(kp.data),
+                static_cast<const void*>(vp.data), static_cast<long long>(vp.row),
+                static_cast<long long>(vp.head), static_cast<long long>(vp.page), cls(vp.data),
+                static_cast<const void*>(ksp.data), cls(ksp.data),
+                static_cast<const void*>(vsp.data), cls(vsp.data),
+                static_cast<const void*>(a.query), cls(a.query),
+                static_cast<const void*>(a.gate), cls(a.gate),
+                static_cast<const void*>(a.out), cls(a.out), counts[0], counts[1], counts[2],
+                counts[3], valid[0], valid[1], pos[0], pos[1], rows[0], rows[1]);
+            std::fflush(stderr);
+        }
+    }
     const auto queries      = std::int64_t(a.tokens) * a.batch;
     // This slab only bounds grid.x (including the per-head merge); scratch/output indexing
     // stays global and T is not a semantic launch limit.
@@ -227,5 +321,25 @@ void launch_sparse_gqa(const Tensor& query, const Tensor& gate, const PagedKVBat
         }
     }
     CUDA_CHECK(cudaGetLastError());
+    if (time_debug) {
+        (void)cudaEventRecord(time_end, execution.stream);
+        (void)cudaEventSynchronize(time_end);
+        float elapsed_ms = 0.0f;
+        (void)cudaEventElapsedTime(&elapsed_ms, time_begin, time_end);
+        static int time_calls = 0;
+        if (++time_calls <= 22) {
+            std::fprintf(
+                stderr,
+                "[qsa-time] call=%d tokens=%d batch=%d queries=%lld plan={rows=%d splits=%d "
+                "inst=%d partial=%d} vector=%d ms=%.3f\n",
+                time_calls - 1, a.tokens, a.batch,
+                static_cast<long long>(std::int64_t(a.tokens) * a.batch), plan.key_rows, plan.splits,
+                int(plan.instance), plan.partial ? 1 : 0, vector_cache ? 1 : 0,
+                static_cast<double>(elapsed_ms));
+            std::fflush(stderr);
+        }
+        (void)cudaEventDestroy(time_begin);
+        (void)cudaEventDestroy(time_end);
+    }
 }
 } // namespace ninfer::ops::detail::qsa
