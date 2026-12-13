@@ -6966,3 +6966,48 @@ MoE ≤330 且非 MoE ≤120。单 chunk/更大 chunk 的路线已排除，剩�
 
 - 诊断代码：`ggml_grouped_prefill.cu` 的 `NINFER_MOE_PREFILL_TIME`（默认关，零成本）；
 - 本轮无性能改动（单 chunk 判定为负），HEAD 的 5.65–5.83k 保持。
+
+## 187. 权重 decode 的向量化：gate/up −7.6%，逐位精确（round 171，2026-12-13）
+
+### 187.1 发现
+
+SASS 统计本文件的 load 宽度：`gate_up_mma16_rt_kernel<0>` 有 3 条 `LDG.E.128` +
+12 条 `LDG.E.64` + **42 条 `LDG.E.U8`**；Q5_K 版本 74 条 U8。也就是说 `decode_block_span` 里
+`q[l] & 0x0f` 这类逐字节访问在编译后仍保留大量 1 字节 load，而每个 thread 一次要解码 64 个值
+（每 K block 128 行 × 4 span，256 thread 分两轮），依赖链里 34 次小 load 是 decode 延迟的主要来源。
+
+### 187.2 改动
+
+在 `ggml_grouped_prefill.cu` 给 Q4_K/Q5_K 加寄存器向量解码：
+
+- header（16 B：`d,dmin,scales[12]`）一次 `uint4` 载入，`scale_min_k4` 改为从寄存器字取字节；
+- Q4_K 的两个 32 字节 code 段 = 2 个 `uint4`；Q5_K 再加上 2 个 `uint4` 的 high-bit 平面；
+- 逐值表达式保持不变（`d1*float(q) - m1`，同一组 `d*sc`/`dmin*m`），所以**权重值逐位一致**；
+- Q6_K 的 down 行是 420 B（非 16 B 对齐）保留标量路径；向量路径入口检查 `block % 16 == 0`，
+  host tier 指针不齐时自动回落，结果不变。
+
+### 187.3 实测（4K、chunk 2048、健康窗、引擎侧 `NINFER_MOE_PREFILL_TIME`）
+
+| | gate/up（80 calls） | down（80 calls） | 4K prefill |
+|---|---|---|---|
+| 改前（§186 健康窗） | 212.8 ms | 151.5 ms | 5,650 / 5,830 |
+| 改后（3 次健康窗） | **195.4 / 195.9 / 197.2 ms** | 150.3 / 152.7 / 152.9 ms | **5,760 / 5,760 / 5,840** |
+
+⇒ gate/up **−7.6%**，down 中性（Q6_K 仍是标量路径）；端到端 +1–2%（在 ±3% 噪声边缘，但方向与
+引擎侧一致）。同窗口另有一次 MoE 被拖慢的运行（gate/up 443 ms、QSA 正常）——窗口还存在第三种退化
+形态（MoE host-stream 慢），测量时以同一 run 的 QSA + gate/up 双健康为判据。
+
+### 187.4 门禁
+
+- 24-id 逐位：`760 1156 369 9859 883 264 328 15 13 18 13 15 1 2243 314 2414 2512 328 16 15 17 19 1 471`；
+- PPL `overall 1441 2.645703 14.093349`；
+- 4K 长 prompt 前 4 id：`760 1156 12134 914`（与改前一致）。
+
+### 187.5 下一步
+
+1. Q6_K down（192 个 launch，down 时间的大头）可用 2 字节 load 版本（420/210 B 行只有 2 B 对齐）再
+   省一半 load 数；Q4_K/Q5_K 的 down 已走向量路径；
+2. gate/up 只剩 3 条 128-bit + 少量 U8（epilogue/边界），decode 指令数已接近下界；剩余 MoE 时间
+   主要转向 MMA 与 act staging；
+3. 三种退化形态（QSA 慢 / MoE 慢 / 全局慢）都需在测量时排除，判据：`[qsa-time]` <5 ms 且
+   同 run `[moe-time]` gate/up <220 ms。
