@@ -7218,3 +7218,51 @@ LOAD 只影响 staging 方式、不影响该几何的耗时；SLICES=2 反而变
 - 窗口注意：本轮相邻运行出现 3.45 → 5.94k 的摆动，健康判据仍是 `[qsa-time]` <5 ms 且同 run
   `[moe-time]` gate/up <220 ms；门禁在任何二进制上复核仍为 24-id 逐位、PPL 14.093349、4K ids
   `760 1156 12134 914`。
+
+## 192. 预填窗口里 72.8 ms 的一次性空洞：host-tier alias 首用发布（round 176）
+
+从 s110 的 nsys trace 里把预填窗口（首个 RT kernel 到最后一个）单独框出来：
+
+- span **645.5 ms**，kernel busy **555.1 ms**，idle **90.5 ms（14.0%）**；
+- >0.15 ms 的空洞 8 个、共 80.8 ms，其中**最大一个 72.81 ms** 出现在预填开始约 40 ms
+  （chunk1 的前几层之后），后面紧跟一个 `bf16_a16_mma_kernel`；第二个是 5.17 ms。
+
+### 192.1 定位
+
+该空洞内 CUDA runtime 调用只有一条 272 µs 的调用（`CUPTI_ACTIVITY_KIND_RUNTIME`），前 ~50 ms
+**没有任何 CUDA API** ⇒ 是纯 host 侧工作。对照源码 `host_expert_residency.h:364-369`：host tier 的
+**Device alias 在第一次 `arena()` 调用时才发布**，并且注释明确说"提前一层发布"会改变专家落位、
+实测 ppl114 **6.017490（早发布）vs 6.024313（首用发布，同样 17203 slots）**，所以这个时序是**有意保留**
+的数值契约一部分。72.8 ms 就是这个一次发布（26.5 GiB 映射/首触）在时间线上的位置。
+
+### 192.2 排除项
+
+| 臂 | prefill |
+|---|---|
+| 默认 | 5,690 / 5,900 |
+| `NINFER_LAYER_GRAPH=0` | 5,700 / 5,950 |
+| `NINFER_PREFILL_GRAPH=0` | 5,710 / 5,930 |
+
+⇒ 空洞与 CUDA graph capture 无关（graph off 中性）。`NINFER_HOST_NO_ALIAS=1` 与默认
+`NINFER_HOST_FREEZE=1` 冲突，启动即报 `NINFER_HOST_FREEZE requires a device-accessible pinned
+arena`，不可用（且会改变数值路径）。
+
+### 192.3 推论与阻塞：steady-state 测量需要修 serve
+
+如果这 72.8 ms 只在进程内第一次出现，那么**稳态（同一进程第二个 request）4K 预填应 ≈ 6.9–7.0k**，
+首 request 则是 6.07–6.29k（本轮健康样本；6.29k 为目前最好）。要验证必须在一个进程里发两次
+请求，而 `ninfer-serve` 在 delivery artifact 上第一个请求即失败：
+
+`text/layers/0 prefill columns=2048: bad allocation`（500），后续请求 503。已排除：默认 headroom
+1024 与 896、`--host-context-mib 0`、`--no-prefix-reuse` 都复现；CLI 同样 env/flags 正常。
+⇒ serve 模式与 host-leg + 该 artifact 的 workspace 规划不兼容，是独立的既有缺陷，挡住 steady-state
+测量（也挡住生产形态验证），值得单独一轮修。
+
+### 192.4 现状
+
+- 首 request 数字仍是 **6.07–6.29k**（健康窗），距用户接受的 6.5k 约 20–40 ms；
+- 本轮没有可提交的性能改动；新增结论是"最大的单项是 72.8 ms 首用发布，且被数值契约锁住"，
+  以及 serve 模式可用性缺陷；
+- 下一步优先级：①修 serve 的 workspace 分配（解锁 steady-state 与生产形态）→ 测第二 request；
+  ②若 steady-state 确认 ~6.9k，向用户说明首 request 与稳态的差别并请求 alias 时序的契约决策；
+  ③否则回到 §191.4 的稀疏 QSA / q8 内核项目。
