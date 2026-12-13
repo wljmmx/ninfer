@@ -8095,3 +8095,43 @@ A8 全链路：gate/up 3.91、down 2.43（合计 6.34）≈ v2 的 6.17 —— �
    预取、成对 gate/up），目标 MoE 6.2→1.5 ms/token；
 3. dense 的 A8 matvec（Q8_0 → dp4a，Strata 同样覆盖）；
 4. 数值：A8 decode 契约已获用户确认；整链路默认化后再统一重定 decode 门禁。
+
+## 213. 设备预算的真相 + decode 是带宽/启动开销受限（round 197）
+
+### 213.1 设备内存探针（`NINFER_DEVICE_PROBE`，本轮提交）
+
+| 时点 | free | 说明 |
+|---|---|---|
+| construct 开始 | 23036 MiB | 卡片 24563 − **外部占用 1527 MiB**（CUDA context + 桌面/其它进程，nvidia-smi 空闲时约 1145 MiB） |
+| 权重加载后 | 20348 MiB | 权重实际占 2688 MiB（= 2.62 GiB） |
+| split 前 | 20268 MiB | frontend 初始化再占 80 MiB |
+
+8K 窗口全驻留需要：expert_pool 20516 + KV 548 + headroom ≥256 = **21320 MiB**，而 split 时只有
+20268 MiB → **差约 1052 MiB**（即使用满 headroom）——这就是 unslotted 一直降不到 0 的原因。
+
+### 213.2 decode 是带宽/启动受限，不是算术受限
+
+每 token 的数据量：
+
+- dense 权重（q8_g32，全部每 token 读一遍）：2.62 GiB ≈ 2.8 GB → VRAM 带宽下 ~2.8 ms；
+- routed 专家：8/256 × 20.04 GiB ≈ 705 MB；其中 9.9%（unslotted 3032/30720）在 host alias 上
+  ≈ 70 MB → PCIe 25 GB/s 下 **≈2.8 ms**；其余 635 MB 在 VRAM ≈0.6 ms；
+- 实测 decode kernel 11.0 ms/token ≈ 2.8（dense）+ 2.8（PCIe 专家）+ ~5（down/hc/q5/launch 低效）。
+
+因此：**A8/dp4a 不降字节，只能省指令**——在带宽受限的 decode 上收益有限（与 §209/§212 实测一致）。
+decode 的两大杠杆是：
+1. **全驻留**：去 PCIe 的 ~2.8 ms/token（需 1052 MiB 设备内存）；
+2. **CUDA graph 捕获**：去 3.2–4.8 ms/token 的 CPU launch/同步 gap（需要 every_layer=true，即全驻留）。
+
+### 213.3 可行的补内存方案
+
+把 `token_embedding` 与 `output_head`（q8，各约 0.5 GiB，合计 ~1.0 GiB）改为 **Host 驻留**：
+decode 每步只需 1 行（2 KiB），prefill 也只有末位需要 logits → host 读取代价可忽略；
+设备端权重从 2688 → ~1650 MiB，split 时 free 提到 ~21380 MiB ≥ 21320，**8K 窗口可全驻留**，
+graph 也就可捕获。128K 配置（KV 1832 MiB）仍会因内存不足走流式，但能力保留。
+
+### 213.4 下一步
+
+1. 实现 embedding/output_head 的 Host 驻留（权重加载策略 + 对应 gather/logits 内核的 host 指针路径）；
+2. 验证 8K 配置 unslotted=0 且 graph 捕获（`every_layer=true`），测 decode；
+3. 若仍不足 180，再按 §212 优化 down/hc/q5 与 A8（预填则另需 A8 MoE 内核）。
