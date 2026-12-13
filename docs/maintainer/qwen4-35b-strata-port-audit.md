@@ -7999,3 +7999,42 @@ nsys（8 decode token）里 A8 gate/up 两内核合计 26.5 ms / 8 token ≈ **3
 - 下一步：先在 decode 步内做分解计时（kernel 时间 vs memcpy/host fetch vs CPU gap），确定 14.4 ms/token
   的真实构成，再决定 A8 的替换顺序与是否需要提高驻留（§205/§207）；
 - 本轮代码为 env 关闭的试验臂（提交 `f1a...` 之后），默认行为与门禁不变。
+
+## 211. 全链路 A8 解码（gate/up + down）落地：Q6_K 210B 对齐坑 + 端到端仍无收益（round 195）
+
+用户已确认 decode 采用 rule-E A8 激活（K-quant 权重不变）。本轮把 A8 扩到 down：
+
+- `a8_quantize_block32`：products 的每个 route × 32-block 量化成 rule-E 图像；
+- `ggml_decode_a8_down_kernel<T>`：Q5_K/Q6_K down 行的 dp4a 点积（半 warp 每行、32 lane 归约），
+  smem 里放 8 route × 16 block 的图像 + slot 列表；
+- 接线：`NINFER_GGML_DECODE_A8=1` 时 gate/up 与 down 同时走 A8 内核（默认关闭）。
+
+### 211.1 发现并修复的坑：Q6_K 的 210 字节块
+
+第一版 down 内核在 Q6_K（down L16-39）上触发 `cudaErrorMisalignedAddress`：ggml Q6_K 的
+super-block 是 **210 B**，block 内 ql/qh 窗口会落在 `2 mod 4` 的地址上，u32 载入非法。
+compute-sanitizer 定位到 `ggml_decode_a8_down_kernel<(int)2>` 后，把 Q6_K 的两处 u32 载入改为
+`a8_ld_u32h`（两个 u16 拼装）后修复；Q4_K(144B)/Q5_K(176B) 的 16 字节对齐不受影响。
+
+### 211.2 实测（4K prompt，warm 进程，CLI）
+
+| 配置 | decode | 备注 |
+|---|---|---|
+| v2 全链路 | 70.5 t/s | 门禁路径 |
+| A8 gate/up + down | 69.5 t/s（短 prompt 78.3） | 输出 token 与 v2 不同（A8 算术），无崩溃 |
+
+仍然没有端到端提升，与 §209/§210 的结论一致：**墙钟时间不主要在 MoE 算术**。本轮后半段遇到
+GPU 降频窗口（同一高驻留配置 prefill 从 7.07k 掉到 357–943 t/s），cross-config 的数字不可比；
+需要用 serve 的 warmup 协议重测。
+
+### 211.3 下一步
+
+1. 用 nsys sqlite 导出做 decode 步分解（kernel 时间 / memcpy+host fetch / CPU gap / 每层等待），
+   在 serve warmup 后的稳定窗口里跑；
+2. 按分解结果处理墙钟大头（大概率是流式专家的 host fetch 与逐层同步，或未捕获 graph 的 CPU 开销）；
+3. A8 数值契约已获用户确认，整链路切换后统一重定 decode 门禁基线。
+
+### 211.4 状态
+
+- 默认路径门禁仍逐位（24-id、PPL 14.093349 在 A8 代码加入前的提交已验证；A8 全程 env 开关）；
+- 提交：A8 down 内核（本审计提交前一个 commit）。
