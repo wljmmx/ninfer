@@ -2515,9 +2515,31 @@ std::string discover_expert_profile(const std::filesystem::path& artifact) {
     return {};
 }
 
+// The routed experts of a K-quant (GGML block) artifact are the one family whose prefill needs the
+// host-leg recipe: grouped prefill with the route-inner MMA16 kernels decodes each expert's K-quant
+// row once and is 7.6x faster than the token path on the 4K prompt (measured 728.9 -> 5,577.9 tok/s,
+// bench pp4096, audit 200/201). Until now that recipe required NINFER_HOST_LEG_PREFILL to be set by
+// hand; the artifacts whose experts are groupwise int8 already run resident at 11.3k and must keep
+// the default they have. The artifact's tensor formats answer which one this is.
+bool artifact_has_ggml_expert_banks(const artifact::Reader& reader,
+                                   const models::text_arch::TextConfig& text) noexcept {
+    const auto* moe = std::get_if<models::text_arch::MoeConfig>(&text.ffn);
+    if (moe == nullptr || moe->num_experts == 0) { return false; }
+    for (const auto& object : reader.directory().objects) {
+        const auto* tensor = std::get_if<artifact::TensorObject>(&object);
+        if (tensor == nullptr) { continue; }
+        if (tensor->format == "ggml_q4_k" || tensor->format == "ggml_q5_k" ||
+            tensor->format == "ggml_q6_k") {
+            return true;
+        }
+    }
+    return false;
+}
+
 void apply_family_decode_defaults(EngineOptions& options,
                                   const models::text_arch::TextConfig& text,
-                                  const std::filesystem::path& artifact) {
+                                  const std::filesystem::path& artifact,
+                                  bool ggml_expert_banks) {
     if (const char* off = std::getenv("NINFER_FAMILY_DEFAULTS"); off != nullptr && off[0] == '0') {
         return;
     }
@@ -2542,6 +2564,12 @@ void apply_family_decode_defaults(EngineOptions& options,
     // gate no longer applies to prefill and PPL moves from 14.465805 to 14.093349. Scoped to the
     // host-leg resident configuration the campaign measured; NINFER_GGML_GROUPED_MMA16=0 keeps the
     // f32 grouped kernel available for an A/B, and NINFER_GGML_GROUPED=0 leaves the token path.
+    if (ggml_expert_banks) {
+        // Auto-enable the measured host-leg prefill recipe for K-quant expert artifacts. The block
+        // below then sets the rest of its configuration from this one switch, so an operator no
+        // longer has to know the env name to get the documented 4K prefill.
+        set_env_default("NINFER_HOST_LEG_PREFILL", "1");
+    }
     if (std::getenv("NINFER_HOST_LEG_PREFILL") != nullptr) {
         set_env_default("NINFER_HOST_FREEZE", "1");
         set_env_default("NINFER_GGML_GROUPED", "1");
@@ -2616,7 +2644,9 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     StartupPhaseScope binding(options.startup_observer, StartupPhase::TargetPlan);
     auto plan = models::text_arch::plan_load(reader, models::load_options(options));
     resolve_kv_storage(options, plan.config().text);
-    apply_family_decode_defaults(options, plan.config().text, options.artifact_path);
+    const bool ggml_expert_banks = artifact_has_ggml_expert_banks(reader, plan.config().text);
+    apply_family_decode_defaults(options, plan.config().text, options.artifact_path,
+                                 ggml_expert_banks);
     // port (sm_89): a resident MoE plan that cannot fit the card is a decision, not a crash. This
     // artifact is 115 GiB with 72.4 GiB of Device-resident weights against a 24 GiB card, and the
     // old default (no pool, experts resident) died in cudaMalloc while "loading weights". Re-plan

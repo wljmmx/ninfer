@@ -7594,3 +7594,46 @@ B. **测量口径统一**：`ninfer_bench` 的 tg128（短上下文）与 CLI de
 C. **数值契约决策**：若要求 precision 线 9k/180，需要改为 int8/groupwise 专家表示（= 把
    q4native 的路线用于交付 artifact），并重新定义 precision 的门禁基线；否则 precision 线只能到
    ~7k 预填 / ~90–100 decode 的物理上限附近。
+
+## 201. 无 env 默认对齐：K-quant 精密 artifact 自动启用 host-leg 预填（round 185）
+
+### 201.1 改动
+
+`model_instance.cpp`：新增 `artifact_has_ggml_expert_banks(reader, config)`（MoE 配置存在 + 目录里
+有 `ggml_q4_k/ggml_q5_k/ggml_q6_k` 张量即判定为 K-quant 专家 artifact），并在
+`apply_family_decode_defaults` 中对这类 artifact `set_env_default("NINFER_HOST_LEG_PREFILL","1")`，
+从而级联启用既有的 host-leg 预填配方（FREEZE/GROUPED/MMA16/RT）。用户显式设置的 env 仍然优先
+（`set_env_default` 只填空），`NINFER_FAMILY_DEFAULTS=0` 仍可整体关闭。groupwise-int8 的 q4native
+专家是 `q8_g32_fp16`，不会被误判，行为不变。
+
+同时用当前源码重建了全部四个产品二进制（`ninfer` / `ninfer-serve` / `ninfer-perplexity` /
+`ninfer_bench`，均 2026-12-13 17:14），消除 §194/§200 的过期二进制问题。
+
+### 201.2 无 env 实测（ninfer_bench，pp4096/tg128，kv fp8、chunk 2048、spec=none）
+
+| artifact | 项 | 改前（无 env） | 改后（无 env） |
+|---|---|---|---|
+| 精密 K-quant | pp4096 | 728.9 ± 4.9 | **5,674.2 ± 6.8**（7.8×） |
+| 精密 K-quant | tg128 | 93.06 ± 0.51 | 87.57 ± 0.08（-5.9%，见 201.3） |
+| q4native | pp4096 | 11,323.9 ± 100.9 | **11,512.5 ± 15.5** |
+| q4native | tg128 | 181.75 ± 0.31 | **183.68 ± 0.32** |
+
+q4native 两项均保持在其目标（~11k / ≥180）之上。
+
+### 201.3 门禁与已知问题
+
+- 无 env 下精密 artifact 的门禁全部逐位一致：24-id `760 1156 369 9859 883 264 328 15 13 18 13 15 1 2243 314 2414 2512 328 16 15 17 19 1 471`、PPL `14.093349`、4K ids `760 1156 12134 914`；
+- serve 无 env 直接可用（首请求 chunk 307.77+296.14 = 603.9 ms，对应 4022 token 的 6.66k）；
+- 精密 tg128 从 93.06 降到 87.57：host-leg 配方改变了 host tier/placement 形态，对短上下文解码略负。
+  该指标离 180 目标本就极远（PCIe 上限），先记录，后续做默认 profile 时再权衡；
+- 三个入口的口径差异需统一（同一 4K prompt：CLI "prefill speed" 5.80k、serve `[df]` chunk 合计
+  6.66k、bench pp4096 5.67k；三者分母/包含项不同），交付说明必须写清（§201.4）。
+
+### 201.4 下一步
+
+1. 统一测量协议：`ninfer` 的 "prefill speed"、serve `[df] chunk`、bench `pp4096` 三者的包含项
+   （embed、首 token、graph prime）在文档与脚本里对齐；
+2. 精密线的 9k/180 仍取决于数值契约决定（§200.3）：换 int8/groupwise 专家表示可直接达到
+   q4native 的 11.5k/183.7；保持 K-quant 则物理上不可能；
+3. 如果保持 K-quant：把精力放在"无 env 默认 + 三入口一致 + 可复现脚本"上，并以 ~5.7k（bench 口径）
+   / ~6.7k（serve chunk 口径）作为精密线的记录值。
