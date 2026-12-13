@@ -8393,3 +8393,56 @@ chunk 4096 默认在 128K 下也正常（`resolved prefill chunk=4096 KV=131072 
 本轮把可交付的部分做齐：无 env 默认（§201/§217/§219）、三入口规范（canonical-benchmark.md）、
 两 artifact 门禁逐位、128K 能力保留。precision 线的 9k/180 需要一项跨会话的内核移植立项，
 不是配置/小调可以补上的（证据链 §190–218）。
+
+## 221. decode_mv 忠实移植 gate/up：warm bench 慢 6.6%；驻留 A/B 证明 decode 不是 PCIe 瓶颈（round 221）
+
+用户批准内核移植立项，本轮完成两件事：忠实移植 decode_mv 的 gate/up 结构，并给 bench 加驻留诊断旋钮。
+
+### 221.1 decode_mv gate/up 移植（env: `NINFER_GGML_DECODE_DM=1`，默认关闭）
+
+按 strata-0178 `decode_mv.cu` 的结构移植：
+- CTA=128（4 warp），`grid=(ceil(n_out/(4*R)), routes)`，`R=2`，PAIR（gate+up 成对，S=4 streams）；
+- 每 lane 映射 `sbl=lane>>3, hf=(lane>>2)&1, g=lane&3`，每轮覆盖 4 个 superblock；
+- **load/compute 分离**：每轮先装 4 个 stream 的 dd/w0-w2/qs（Q5_K 另加 qh）到寄存器，再装共享激活
+  （qa/qb/ds/ss），最后做 4×(8 dp4a + 4 fma) 与 xor-butterfly 归约；
+- 权重保持 K-quant 编码（Q4_K/Q5_K），激活用已批准的 rule-E A8 图像。
+
+warm bench（同会话 4 对交替，`-p 4096 -n 64`）：
+
+| pair | base tg64 | DM tg64 | Δ |
+|---|---|---|---|
+| 0 | 84.57 | 78.97 | -6.62% |
+| 1 | 84.41 | 78.64 | -6.84% |
+| 2 | 84.42 | 79.24 | -6.14% |
+| 3 | 83.96 | 78.39 | -6.63% |
+
+结论：忠实移植在我们的引擎里**比现有 v2 慢 6.6%**（84.34 → 78.81）。保持 env 关闭；结构与数值链已就位，
+可作为后续 MLP 改造的基线。
+
+### 221.2 关键负面证据：decode 与专家驻留无关
+
+新增 bench 旋钮 `--startup-headroom-mib`（0=引擎默认；配合 `NINFER_BUDGET_EXPERT_MB` 调驻留）：
+
+| 配置 | unslotted | tg128（两轮） |
+|---|---|---|
+| 默认（hr 1024, budget 19000） | 3351 | 83.81 / 84.05 |
+| hr 256 + budget 21500 | 2407 | 83.55 / 83.03 |
+| hr 512 + budget 21500 | 2717 | 81.18 / 80.05 |
+
+**驻留从 3351 降到 2407 unslotted，decode 不变（83.8→83.3）**。之前 CLI 看到的 70.9→97.4 是时钟窗口
+artifact，不是驻留收益。因此 decode 的瓶颈是 kernel 执行（memory-level parallelism），不是 PCIe 专家读。
+
+### 221.3 量化瓶颈：MoE decode 的有效带宽只有 ~2.5 GB/s
+
+按实测 kernel 时间折算：gate/up 每 token 9.4 MB / 3.6 ms ≈ **2.6 GB/s**；down 5.9 MB / 2.6 ms ≈ 2.3 GB/s；
+而 dense 线性是 ~580 GB/s（带宽受限）。8192 个 row-dot / 1024 warp、每 warp 串行 8 行、单行 ~450 ns，
+正好是一次 DRAM 往返 → MoE decode 是**每 warp 的 outstanding load 太少**导致的 latency-bound，
+不是指令数（指令吞吐只用了峰值的 ~3%）。
+
+### 221.4 下一步（下一轮）
+
+1. 给 decode MoE 内核做 MLP 改造（这是真正的 180 路径）：split-K 跨 warp/CTA + 宽向量载入 +
+   软件流水预取，让每 SM 的 outstanding sectors 提高一个量级；
+2. 判据仍是 warm bench tg128 的同会话配对 A/B（本轮已验证 CLI/nsys 数字不可靠）；
+3. 先用 v2 内核做 split-K 原型（不动数值：每行 K 分段累加后 f32 归约，需确认与 24-id/PPL 门禁的
+   数值一致性），成功后再把 DM 结构接到更快的数据通路上。
