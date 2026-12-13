@@ -7546,3 +7546,51 @@ K-quant 交付 artifact 的对照配方保持原样（PPL 14.093349，4K prefill
 - 空闲 >~10 s 后的第一个请求会多付 ~170–310 ms 时钟爬升（任何一次先前工作即可吸收）；
 - 稳态（连续请求）q4native 4K prefill 11.9–12.0k、首请求（启动后立即）12.16k、decode 175.9 tok/s；
 - 这是 GPU/驱动行为，不是引擎缺陷；对 K-quant 交付 artifact 影响很小（其 MoE 由 CPU/PCIe 主导）。
+
+## 200. 用户新方向：精密线 9k/180 与"无 env 默认"的基线测量（round 184）
+
+用户明确：**9k 预填目标属于精密侧（K-quant 交付 artifact）**，且精度线 decode 要到 **180 t/s（无 MTP）**；
+完成后要求"无环境变量"时精密线与 q4native 各达目标，且 `ninfer` / `ninfer-serve` / `ninfer-bench`
+三入口可复现、逻辑一致。本轮先把产品路径（`ninfer_bench`）重建并测出真实基线。
+
+### 200.1 先修一个测量前提：`ninfer_bench` 也是过期二进制
+
+`build-win/bench/ninfer_bench.exe` 的 mtime 是 **2026-12-09 23:51**，与 §194.1 的 serve 同源问题
+（源码已改到 12-13，二进制停在 12-09）。重建后（`--target ninfer_bench`）才可测。教训扩写：
+**serve/bench 这类非默认构建 target 必须在测量前重建**；后续把三个入口的构建纳入同一脚本。
+
+### 200.2 无 env 基线（`ninfer_bench`，pp4096/tg128，`--kv-dtype fp8 --prefill-chunk 2048 --max-ctx 8192`，`spec=none`）
+
+| artifact | env | pp4096 t/s | tg128 t/s |
+|---|---|---|---|
+| q4native | 无 | **11,323.9 ± 100.9** | **181.75 ± 0.31** |
+| precision (K-quant) | 无 | **728.9 ± 4.9** | **93.06 ± 0.51** |
+| precision (K-quant) | `EXPERT_CACHE_MB=20000` + `HOST_LEG_PREFILL=1` | **5,577.9 ± 33.7** | 86.80 ± 0.29 |
+
+CLI 对照（同一 precision artifact、无 env、4K prompt）：prefill **823.8 t/s**、decode **77.2 t/s**
+（decode 在 4K context 上测；bench tg128 是短上下文，两者口径不同，见 200.3）。
+
+### 200.3 三条硬结论
+
+1. **q4native 无 env 已达标**：11.3k 预填、tg128 181.75 t/s（>180），与既有记录一致；
+2. **precision 的"无 env"默认目前丢了 host-leg 配置**：prefill 0.73k，而同一环境变量组合下是 5.58k
+   （CLI 口径 6.68k）。这是可以修的默认行为问题（见 200.4 A）；
+3. **precision 自身与 9k/180 的差距不是默认问题，是表示层问题**：
+   - decode 86.8–93 t/s（4K context 77.2）≈ 每 token 要过 PCIe 读 ~275 MB 专家权重（40 层 × 8 专家
+     × ~0.86 MB）→ 25 GB/s 上限，正好对上 90–93；要到 180 需要把每 token 字节数减半（专家驻留
+     VRAM 不可行：23.97 GB artifact + 权重/KV 超过 24 GB；只能换量化表示）；
+   - prefill 的 MoE 权重解码已到指令发射地板（§190：每 layer-pass 537M 值 × ~6 指令槽 ≈ 2.4 ms，
+     80 个 layer-pass ≈ 290 ms），best-known 5.58k（产品口径）到 9k 需再快 61%。
+   ⇒ **在保持 K-quant 专家 + 现有数值契约的前提下，9k/180 不可达**；能同时达到 11.3k/181.75 的
+   正是 q4native 的 int8/groupwise 表示（即数值契约变更）。这一点需要用户明确授权，不能自行切换。
+
+### 200.4 下一步计划（不依赖数值决定的先做）
+
+A. **无 env 默认对齐**：让精密 artifact 在没有 `NINFER_*` 时自动采用 host-leg 预填配置
+   （按专家编码自动判定，而不是靠用户设 env），目标把无 env prefill 从 0.73k 提到 ~5.6–6.7k，
+   同时保证 24-id/PPL 门禁（在 host-leg env 下已逐位验证过）与三个入口一致；
+B. **测量口径统一**：`ninfer_bench` 的 tg128（短上下文）与 CLI decode（4K context）不是一回事，
+   交付说明必须写清 pp/tg 与 context 长度；三入口同一配置下的数字要能互相解释；
+C. **数值契约决策**：若要求 precision 线 9k/180，需要改为 int8/groupwise 专家表示（= 把
+   q4native 的路线用于交付 artifact），并重新定义 precision 的门禁基线；否则 precision 线只能到
+   ~7k 预填 / ~90–100 decode 的物理上限附近。
