@@ -1316,6 +1316,43 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
 
     group_routes_kernel<<<1, 256, std::size_t(experts + 1) * sizeof(int), stream>>>(
         static_cast<const std::int32_t*>(ids.data), assignments, experts, offsets, cursor, order);
+    // NINFER_MOE_ROUTESTATS=1: how many weight-decode super-passes the routing implies at a few
+    // route caps. This decides whether a bigger chunk really halves the decode work: the count is
+    // sum over experts of ceil(routes / cap), not one decode per expert, and the routing tail is
+    // what made the single-chunk case cost more than its token count suggests (audit 188.1).
+    static const bool route_stats = [] {
+        const char* value = std::getenv("NINFER_MOE_ROUTESTATS");
+        return value != nullptr && *value != '\0';
+    }();
+    if (route_stats) {
+        static int stats_calls = 0;
+        if (++stats_calls <= 4) {
+            std::vector<int> off(experts + 1);
+            (void)cudaStreamSynchronize(stream);
+            (void)cudaMemcpy(off.data(), offsets, std::size_t(experts + 1) * sizeof(int),
+                             cudaMemcpyDeviceToHost);
+            int max_routes = 0, total_routes = 0;
+            for (int e = 0; e < experts; ++e) {
+                const int r = off[e + 1] - off[e];
+                total_routes += r;
+                if (r > max_routes) { max_routes = r; }
+            }
+            const auto decodes = [&](int cap) {
+                int sum = 0;
+                for (int e = 0; e < experts; ++e) {
+                    const int r = off[e + 1] - off[e];
+                    sum += (r + cap - 1) / cap;
+                }
+                return sum;
+            };
+            std::fprintf(stderr,
+                         "[moe-routes] call=%d tokens=%d total=%d max=%d decodes@64=%d @128=%d "
+                         "@256=%d @512=%d\n",
+                         stats_calls - 1, tokens, total_routes, max_routes, decodes(64),
+                         decodes(128), decodes(256), decodes(512));
+            std::fflush(stderr);
+        }
+    }
 
     const auto* xb = static_cast<const bf16*>(x.data);
     const std::size_t x_col_elems = x.nb[1] / sizeof(bf16);
