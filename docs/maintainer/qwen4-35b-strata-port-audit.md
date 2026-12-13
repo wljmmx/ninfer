@@ -8830,3 +8830,49 @@ c=8 时 serve 的额外 state 槽（context cache 的 extra_slots=8）+ KV 让 "
 2. precision c=8 prefill 6.2k（serve）已接近单请求 6.9k，继续压；
 3. 端到端把 c=1/c=2/c=8 的 serve 曲线写进 canonical-benchmark。
 
+
+## 231. q4native serve c=8 全自动可用：resident 保住，prefill 聚合 14.7k / decode 聚合 304（round 231）
+
+### 231.1 问题链与修复
+
+q4native serve c=8 的失败链：19.8 GiB resident 专家 + 8 lane 的 StateImage/KV 让 resident 方案放不下 →
+引擎自动回退 streamed → warmup prefill 把 host arena 用尽（`every slot is in flight`）。
+
+三个修复（都只在 `max_concurrency > 1 && !ggml_expert_banks` 的 resident artifact 上生效，单请求默认不变）：
+
+1. **controller mode**：有 context cache 时默认 `performance`（4 张 Device StateImage 而不是 auto 的 8 张，
+   其余 Host replica 覆盖）。实测 anchor_slots 从 8→4，省 244 MiB；
+2. **KV residency slack**：`NINFER_KV_RESIDENCY_SLACK_MB=512`（clamp 下限）。auto 的 device/12≈2 GiB 是在
+   resident 方案测试前扣掉的，8 lane 下正好是压垮 resident 的最后一 GB；
+3. concurrency chunk 2048（resident artifact）保留（1024 会把 bench c=2/c=8 prefill 拉到 9.4k，2048 是 11.5k）。
+
+（headroom 768 MiB 的 profile 保留但目前未参与该判定。）
+
+### 231.2 结果（无 env、纯 flag 默认）
+
+q4native serve c=8：`--max-context 8192 --kv-dtype fp8 --max-concurrency 8`，8 个并发 4K prompt：
+
+| 指标 | 值 |
+|---|---|
+| 请求成功 | **8/8** |
+| prefill 聚合 | **14,733 t/s** |
+| decode 聚合 | **304.3 t/s** |
+
+（c=1 单请求 serve 正常；响应 200，4K prompt + 64 token 共 734 ms）
+
+bench 无 env 复核：
+- q4native c=1：pp4096 12,176 / tg64 183.3；
+- q4native c=8：pp4096 11,522 / 聚合 618.0；
+- precision c=1：pp4096 6,730 / tg64 83.8；
+- precision serve c=8：prefill 聚合 5,862 / decode 聚合 67.6（8/8 成功）。
+
+### 231.3 门禁（逐位）
+
+precision 24-id / PPL `14.093349`；q4native 24-id / PPL `14.046418` / 长上下文 `22.372624` —— 全部一致。
+
+### 231.4 下一步
+
+1. precision（K-quant）线的 per-request decode 仍是 84（c=1），到 180 还差 2.1×，继续 frozen-decode 取数专项；
+2. precision prefill 目标 9k（当前 bench 6.7-6.9k），继续 host-leg/grouped 配方优化；
+3. 并发曲线写入 canonical-benchmark（bench c=1/2/8、serve c=1/8，两 artifact）。
+
