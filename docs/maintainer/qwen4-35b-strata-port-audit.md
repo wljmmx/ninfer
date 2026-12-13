@@ -8784,3 +8784,49 @@ precision serve c=8 启动日志：
 3. precision c=8 prefill（5.9k 聚合）离单请求 6.9k 差 15%，继续用 tier/池/调度调；
 4. 全部门禁未变（precision 14.093349；q4native 14.046418 / 22.372624）。
 
+
+## 230. PLE 前缀复用安全回退：serve c=8 不再 500；q4native c=8 走流式回退（round 230）
+
+### 230.1 修复：PLE 模型拒绝可恢复前缀（自动，无需 --no-prefix-reuse）
+
+Qwen4Exp 的 PLE n-gram history（9 列 + 2-token hash tail，按 lane 存在 Program 的 PLE pool 里）不在
+StateImage 中；恢复前缀会从"没有过去"的卷积继续。之前的实现是在 binding 里抛
+`text: PLE cannot resume a restored context`，serve 直接 500 并随后 engine unavailable。
+
+本轮实现（提交见下）：
+
+1. `Program::has_ple_history()`（program.h/program.cpp）：转发 `impl_->ple->present()`；
+2. `ResourceManager::candidates()`：PLE 模型跳过全部 reuse 候选（含 owner resume / shared / 外部
+   restore），只保留 cold prefill 源；首次打印
+   `[prefix] PLE history is not checkpointed: retained prefixes are not resumed, requests prefill cold`。
+
+### 230.2 验证（serve c=8，prefix reuse 默认开启，无任何规避 flag）
+
+precision：8/8 请求成功（之前是 500 + engine unavailable）：
+- prefill 聚合 ≈ 6,201 t/s（8 × 4022 tokens / 5.19 s）
+- decode 聚合 ≈ 63.4 t/s（8 × 63 / 13.14 s）
+
+门禁逐位不变：precision 24-id / PPL `14.093349`；q4native 24-id / PPL `14.046418` / 长上下文 `22.372624`。
+
+### 230.3 q4native serve c=8 的新发现
+
+c=8 时 serve 的额外 state 槽（context cache 的 extra_slots=8）+ KV 让 "19.81 GiB 专家全驻留" 放不下，
+引擎**自动回退为流式专家方案**：
+
+```
+[experts] banks=40 slot=786432 windows=120 pool=17322MiB host=1 arena=5120MiB ... kept=960 layer=248
+[warm] arena block taken: kind=pinned-prefix bytes=5368709120 slots=7680 ...
+```
+
+随后 warmup/prefill 失败（`host expert arena: every slot is in flight`）。即：
+**q4native 在 c=8 下的"流式回退"路径尚不可用**（arena 槽位/填充在 warmup 的多列 prefill 上耗尽）。
+
+### 230.4 下一步
+
+1. q4native c=8 两条路：
+   a. 让它保持 **resident 方案**（减少 serve 的 extra state 槽 / controller mode 选 4 张 state image /
+      chunk 2048），或
+   b. 修好流式回退（arena 按 warmup 列数配槽、fill lane 深度）；
+2. precision c=8 prefill 6.2k（serve）已接近单请求 6.9k，继续压；
+3. 端到端把 c=1/c=2/c=8 的 serve 曲线写进 canonical-benchmark。
+
