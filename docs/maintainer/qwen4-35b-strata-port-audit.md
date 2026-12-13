@@ -7871,3 +7871,59 @@ per-token 预算不可用，故只用 precision 侧数据）。
 
 含义：§206 的判断加强——precision 解码已贴指令地板，逐值反量化的 ~4.5–6 ms/token 是表示层成本，
 不换表示（int8 激活）无法到 180 t/s。
+
+## 208. Strata 的 180 t/s decode 到底怎么做的：K-quant 权重 + rule-E 的 int8 激活图 + dp4a（round 192）
+
+用户指出 Strata 的 decode 内核不是 int8 却能做到 180 t/s。按本地参照仓 `H:\TeleAgentWorks\.temp\strata-0178`
+（v0.2.29-156，含 Qwen4/hy4flash 的实现）读了它的 decode 家族，结论如下。
+
+### 208.1 它做什么（事实，带文件与公式）
+
+1. `engine/src/hy4flash_gguf/own/decode_mv.cu`：Strata 自己的 decode matvec 家族，注释写明支持
+   **Q4_K / Q6_K / Q8_0 权重**（不是 int8 权重），对 "rule E decode activation images" 做点积；
+2. 激活侧：`own/act_quant.cuh` / `act_format.hpp` 的 rule E——每 32 值一块量化成 int8：
+   `d = amax/127`，`q = round_half_away(x/d)`，并额外存 `s = d * sum(q)`（32 个 int8 + d + s）；
+3. 计算侧：`decode_mv.cu` 里用 **dp4a_s8**（`__dp4a`，4 个 int8 乘加一条指令）做 `sum(q_w * q_x)`，
+   再乘 `d_w * sc * d_x` 修正，Q4_K 的 min 项用 `-d_w*m*s` 修正；Q6_K 用 `bias32_bytes` 把 code-32
+   转 int8 后同样 dp4a；Q8_0 每 lane 16 个 int8 同样 dp4a。
+   即：**权重仍是 K-quant 内核（不是 int8 权重），但算术是 A8 激活 + int8 dp4a**；
+4. 结构优化（这才是 180 的关键）：一个 warp 算 R 个输出行（gate/up 成对时 S=2R 个 stream 共享激活），
+   每 lane 固定负责行内一段 block，Q4_K 一次迭代覆盖 4 个 superblock、lane 负责两个 sub-block 的
+   16 个元素（4 个 dp4a），下一次迭代的 load 提前发射（prefetch），最后 xor-butterfly 归约；
+   每个输出的 bit 与 R/pairing/窗口无关（可确定性复现）。
+
+### 208.2 我们的 port 里对应的东西
+
+- port 已从 llama.cpp mmvq 移植了同类机制：`native_q8_*`（`BlockQ81` q8_1 激活 + `dp4a` +
+  `native_rows_q5/q6`），对 K-quant 银行可用；但默认被 v2 SIMT 内核遮蔽，且调优很差；
+- 实测（precision，400-token prompt + 8 decode token，nsys）：
+  - v2 SIMT：`ggml_decode_gate_up` + `ggml_decode_down` ≈ **6.27 ms/token**（MoE 部分）；
+  - 强制 native_q8 路径（`NINFER_GGML_NATIVE_Q8=1` + `NINFER_GGML_UP_V2=0`/`DOWN_V2=0`）：
+    `native_q8_gate_up_kernel` 27.62ms/320 次 = **3.45 ms/token**，`native_q8_down_kernel`
+    15.59ms/320 = **1.95 ms/token**，MoE 合计 ~5.4 ms/token；但它没经过 Strata 的 R-rows/预取优化，
+    有效带宽只有 ~58 GB/s（远低于应有值），所以整体 decode 仍只有 68–70 t/s；
+  - 调 native 线程/瓦片（threads 256、gate/down tile 64、down rows 8）解码 65–70 t/s，收益在噪声内；
+- 结论：**机制已具备，缺少 Strata decode_mv 级别的内核结构**（R 行共享激活、预取、成对 gate/up、
+  少 launch 的 grouped 形态）以及 Q5_K 变体（我们的交付 artifact 有 Q5_K）。
+
+### 208.3 数值含义
+
+rule E 是**激活量化**（每个 32-block 一个 fp32 scale），权重不重新量化；因此 decode 的算术与现在的
+f16 激活路径不同（输出会有可测偏差），但这正是 Strata 的标准 decode 路径。prefill 可以继续走 f16
+（现有 PPL 门禁是 prefill 口径，可能不变；24-token 生成是 decode 口径，ids 会变）。
+
+### 208.4 下一步（工程计划）
+
+1. 把 Strata `own_decode` 的 decode_mv 结构移植进 port 的流式 decode 路径：
+   - Q4_K/Q5_K/Q6_K 权重行的 R-rows/warp + 成对 gate/up + 预取 + xor-butterfly；
+   - Q8_0 稠密 matvec 同一 A8 路径（dense 每 token ~2.3 ms 也是大头）；
+   - 目标：MoE decode ~1–1.5 ms/token、dense ~1 ms/token → 180–250 t/s；
+2. 数值：接受 rule E（激活 int8）作为 decode 契约，重定 decode 侧门禁（prefill 门禁不动）；
+3. 记忆侧：A8 只降算术成本、不降字节；180 仍要求 PCIe 流量足够低（当前 9.9% host 专家 ≈ 2.6ms/token），
+   与 §205/§207 的驻留问题是独立的第二杠杆。
+
+### 208.5 状态
+
+- 本轮只读 Strata 源码 + 做 profile/census，未改代码；
+- HEAD 6d4aadd7d + 本审计提交；
+- 下一轮开始 decode_mv 移植（Q4_K 先行，Q5_K 跟随，Q8_0 用于 dense）。
