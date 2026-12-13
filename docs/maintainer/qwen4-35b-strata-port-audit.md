@@ -8251,3 +8251,41 @@ graph 也就可捕获。128K 配置（KV 1832 MiB）仍会因内存不足走流�
 
 当前会话内可交付的部分（无 env 默认、三入口一致性、门禁、规范文档）已完成；9k/180 属于内核移植，
 需要在后续会话按"Strata decode_mv（decode 全套）+ moe_fused_iq（prefill 专家）"立项继续。
+
+## 217. 预填 chunk 4K 默认化：pp4096 5.19k → 6.31k（+21.8%，同窗口重复验证）（round 201）
+
+### 217.1 发现
+
+`ninfer_bench` pp4096（precision，fp8，max-ctx 8192）在同窗口扫 chunk：
+
+| chunk | pp4096 | 初始工作区 |
+|---|---|---|
+| 1024 | 3.74k | 178 MiB |
+| 2048 | 5.19k | 355 MiB |
+| 3072 | 5.07k | 531 MiB |
+| **4096** | **6.31–6.37k**（重复 3 次） | 707 MiB |
+| 5120 | 6.03k | 786 MiB |
+| 8192 | 5.72k | 1024 MiB |
+
+4096 是本 artifact 的实测最优点。**代价**：预填工作区从 355→707 MiB，专家池相应变小，
+bench tg128 从 80.4 掉到 76.7（-4.6%，同窗口可重复）；这是"预填 +21.8% vs 解码 -4.6%"的取舍，
+按目标优先级（预填 9k 是 current 目标）选择 4096。
+
+### 217.2 实现
+
+`apply_family_decode_defaults`：K-quant 专家 artifact（`ggml_expert_banks`）且调用方没有显式指定
+chunk（`options.prefill_chunk == 1024`，框架默认）且 `max_context >= 4096` 时，默认 chunk = 4096。
+显式 `--prefill-chunk` 仍然生效；q4native（非 ggml 专家）不受影响。
+
+### 217.3 验证
+
+- bench precision 无 env：pp4096 **6315.6 ± 41.3**、tg128 77.2 ± 0.1（本窗口）；
+- CLI 无 env：`resolved prefill chunk=4096`，24-id/PPL/4K ids 逐位不变；
+- PPL 复测 `14.093349` 不变；
+- q4native 不受影响，长上下文门禁复现：`overall 3999 3.107838 22.372624`（context 4096/stride 2048，
+  corpus 用 `prompt_4k.txt`，与记录一致；短上下文 `overall 1441 2.642367 14.046418` 亦复现）。
+
+### 217.4 现状
+
+- 无 env precision：预填 bench 6.31k（较 5.19k +21.8%），仍低于 9k 目标；decode 76.7/87 区间；
+- 规范文档 `docs/maintainer/canonical-benchmark.md` 已同步（默认 chunk、长上下文门禁、新数字）。
