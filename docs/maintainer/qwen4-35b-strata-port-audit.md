@@ -8211,3 +8211,43 @@ graph 也就可捕获。128K 配置（KV 1832 MiB）仍会因内存不足走流�
 
 - A8 两半仍是显式 env 的试验臂（默认关闭，默认路径门禁不变）；
 - 本轮也确认了 warm bench 是当前环境唯一可靠的 A/B 判据（nsys 窗口再次出现 qsa 108 ms 级别的异常）。
+
+## 216. 无 env 一致性交付：三入口同口径清单 + 规范文档（round 200）
+
+本轮把"无 env 下三入口可复现、数字可互相解释"这件事做成可交付物：
+
+- 新建 `docs/maintainer/canonical-benchmark.md`：构建命令、两个 artifact 的规范命令、每个入口的数字语义
+  （bench pp4096 / tg128、CLI prefill/decode、serve `[df] chunk` 各测什么）、门禁命令与期望值、
+  以及 GPU 时钟窗口协议（两次背靠背取第二次；>2500 MHz 才算健康窗口；nsys 只做归因不做绝对数）；
+- 本轮实测（重建全部四个二进制后，无 env）：
+
+| artifact | bench pp4096 | bench tg128 | CLI 4K prefill | CLI 4K decode | serve 4K 预填(chunk) |
+|---|---|---|---|---|---|
+| precision | 5,166–5,674 | 80.6–87.6 | 5.22–5.80k | 66–70 | ~6.12k |
+| q4native | 10,623–11,512 | 170.9–183.7 | 8.83k | 124.5 | 未测 |
+
+- 门禁在重建后的二进制上逐位复核：precision 24-id/PPL `14.093349`；q4native 24-id/PPL `14.046418`；
+- 口径解释：serve chunk 之和（6.12k）> CLI prefill（5.22–5.80k）> bench pp4096（5.17–5.67k），差异来自
+  embed/首 token/计时窗口；CLI/serve 的 decode 是 4K context 口径，低于 bench 的短上下文 tg128。
+
+### 216.1 本轮试过又回退的默认改动
+
+- 为把无 env prefill 再推高，试过对 K-quant artifact 默认 `NINFER_BUDGET_EXPERT_MB=21500`、
+  startup headroom 1024→256、默认关 CUDA graph：
+  - headroom 256 触发已知的 prefill cliff（bench pp4096 169 tok/s、CLI 324 tok/s），**已回退**；
+  - budget 21500 在 headroom=1024 下不改变 split（pool 18708 vs 18696），无效果；
+  - 默认关 graph 在同窗口无稳定收益；
+- 结论：无 env 默认保持现状（auto host-leg 已是默认，见 §201），上述旋钮不进入默认。
+
+### 216.2 目标达成度（无 env）
+
+| 目标 | 状态 |
+|---|---|
+| (a) precision 4K prefill ≥9k + decode ≥180 | **未达成**（上限 ~7.1k / ~97；证据链 §190–215，需移植 Strata decode_mv/moe_fused 内核族，多周工程） |
+| (b) q4native 达标 | 健康窗口内达成（11.3–11.5k / 181–184；本窗口 10.6k/170.9 属时钟降级） |
+| (c) 三入口可复现、数字可解释 | **达成**（本规范的命令、口径、门禁、窗口协议均已实测核对） |
+
+### 216.3 结论
+
+当前会话内可交付的部分（无 env 默认、三入口一致性、门禁、规范文档）已完成；9k/180 属于内核移植，
+需要在后续会话按"Strata decode_mv（decode 全套）+ moe_fused_iq（prefill 专家）"立项继续。
