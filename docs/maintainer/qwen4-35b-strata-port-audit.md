@@ -8523,3 +8523,40 @@ pinned budget 16000 + 全部 family defaults 时 decode 掉到 53（host 专家�
 1. 读 `expert_stream.cpp` 的 decode 路径：freeze/static seats 下 host 专家命中时是 alias 直读还是 stage；
 2. 加一个 env-gated 的 "decode 命中 host 时先 fetch 到 device slot（批量 cudaMemcpyAsync）" 分支，用 warm bench 配对 A/B；若验证 110 可达，再决定如何和 prefill 的 freeze 配方共存（per-step 切换或 decode 专用模式）；
 3. 本轮新增的 `NINFER_HOST_LEG_NO_FREEZE` 开关默认关闭，仅用于 A/B。
+
+## 224. 动态放置的 decode 优势来自 ensure-layer 取数路径，不是 freeze（round 224）
+
+### 224.1 组合实验（warm bench，同窗口）
+
+| 配置 | tg128 | pp4096 |
+|---|---|---|
+| 默认（family defaults） | 83.2 | 5,550 |
+| 默认 + `NINFER_HOST_LEG_NO_FREEZE=1` | 82.8 | 4,821 |
+| 默认 + NO_FREEZE + `HOST_STATIC_SEATS=0` | 启动失败（mapped allocation refused） | — |
+| `NINFER_FAMILY_DEFAULTS=0` | **109.6** | 601（无 host-leg 配方，预填崩） |
+
+结论：**freeze 不是 decode 的杠杆**（关掉只让预填 -13%，decode 不动）。fam0 的 +32% decode 必须来自别处。
+
+### 224.2 诊断：两条 expert 取数路径
+
+- base（family defaults）：`NINFER_SPLIT_LAYER_TRACE` **0 条 [ensure-layer]** —— decode 走 frozen static 前缀，
+  `expert_base()` 对 host 座位直接返回 `host_codes`（mapped alias 读）；
+- fam0：decode 期间 **202 次 [ensure-layer]，host=0**，cap=256/256/256、seats≈200/199 —— 走**动态 slot 缓存 +
+  ensure 取数**路径，host_flags 全 0，意味着命中全部由 device slot 服务（miss 走 fetch）；
+- `NINFER_HOST_ROUTE_PROBE` 窗口没有打印（探测窗口条件未满足），暂无 host 命中百分比数字。
+
+### 224.3 结论与下一步
+
+dec 目标要复现 fam0 的 110，同时保留 host-leg 预填（base 5.5-6.8k），关键是把 **decode 的 routed 专家取数改成
+ensure/fetch-to-device 路径**（动态 slot 缓存），而 prefill 继续用 frozen 前缀。两者目前由启动期 placement 模式
+一次性决定（static vs dynamic），需要一次结构性改动：
+
+1. 读 `expert_stream.cpp` 的 `ensure_layer` / `publish_split_run`，确认动态路径在 decode 的完整调用链与成本；
+2. 给 frozen 模式加一条 env-gated 的 "decode 层走 ensure 取数" 分支（frozen 前缀只服务 prefill 窗口），
+   用 warm bench 配对 A/B；
+3. 若拿到 ~110，再处理它与 window graph / 静态表发布的兼容性。
+
+### 224.4 本轮状态
+
+- 未改代码（仅诊断 env）；HEAD 仍为 `bb8c63048` 之后的干净树；
+- 下一轮从 ensure_layer 调用链开始。
