@@ -6288,3 +6288,35 @@ GPU-bound（95%）**，此前"提交受限"的解释作废（那只在关 graph 
 - prefill 12.5k 目标保留：靠 kernel 形态/调度优化（MoE 103ms、q8 投影 71–80ms、hc 55.5ms、
   QSA 64ms）争取 −30~40ms；
 - 所有改动仍须满足现行门禁：24-id `760 1156 … 13`、PPL **14.046418**、长上下文 **22.372624**。
+
+## 176. prefill 应开启 CUDA Graph（+1.5%）；hc 2-stage 与 MoE env 筛选（round 160）
+
+### 176.1 prefill 默认开启 layer CUDA Graph（推荐配置变更）
+
+此前所有 prefill 基准都带 `--no-cuda-graph`（历史约定）。同窗 3 对 A/B：
+
+| pair | --no-cuda-graph | 默认（layer graph ON）|
+|---|---|---|
+| 1 | 11,000 | 11,200 |
+| 2 | 11,200 | 11,300 |
+| 3 | 11,000 | 11,200 |
+
+**均值 +1.5%（3/3 为正）**。layer graph replay 是逐位精确的（门禁 PPL/ids 一直在 graph 默认路径下
+测得：14.046418 / 22.372624），因此**推荐 prefill 不再传 `--no-cuda-graph`**。graph 下 chunk 扫描：
+1024=10.9k、1536=11.2k、2048=**11.2–11.3k**、3072=10.8k（保持 2048）。
+
+### 176.2 hc up-mix 两阶段变体：更慢
+
+`FoldedUpSchedule` 的 3 activation stages 改成 2（smem 30KB→20KB，驻留 3→5 CTA/SM，数学逐位不变）
+用 `NINFER_HC_UP2STAGE` A/B：**−1.8% / −4.5%**（10.9/10.6 vs 11.1/11.1）⇒ 该内核更需要流水深度
+而不是占用率。臂已回退。
+
+### 176.3 MoE 现有 env 再筛选（单跑，base 11.2k）
+
+`DOWN_ILP=1` 10.9、`DOWN_MMA=1` 11.1、`GATE_UP_MMA=0` 11.1、`GGML_GROUPED=1` 11.0、
+`GGML_GROUPED_H2048=1` 11.1 ⇒ 全部中性或更差。`MOE_INT8_MMA=1` 读到 11.4（+1.8%）但该路径
+**量化激活，数值改变**，按 §175 契约**不采用**。
+
+### 176.4 交付精度产物
+
+同窗测量失败（多次 0/1.07k，桌面 VRAM 2.5 GiB + host-leg 压力），本轮不作结论，留待安静窗复测。
