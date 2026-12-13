@@ -6237,3 +6237,42 @@ GPU-bound（95%）**，此前"提交受限"的解释作废（那只在关 graph 
 - GDN 的 54µs/层在 token=1 下远超"每层读 4–5 个 2048² q8 投影（≈16–20MB → 20µs）"的下限 ⇒ 存在
   **2.5x 的低效**（多 kernel 串行、matvec 内核形态、conv/recurrent/输出各一次 launch）；
 - 下一步：GDN decode 子项分解（projection / conv / recurrent / gated-norm / out-proj）与 kernel 合并。
+
+## 174. decode 已到 DRAM 带宽屋顶：GDN 子项分解与 220 的真实门槛（round 159）
+
+### 174.1 GDN 子项分解（新诊断开关，单 token）
+
+`NINFER_GDN_SKIP_{CTRL,PROJ,REC,NORM,OUT}`（仅 decode，数值无效）：
+
+| 跳过的 GDN 子项 | decode | ms/token | 子项成本 |
+|---|---|---|---|
+| —（full） | 180.0 | 5.556 | — |
+| CTRL（norm+control 投影） | 183.5 | 5.450 | 0.11 |
+| **PROJ（q/k/v/z 投影 + conv + state）** | 221.2 | **4.521** | **1.04** |
+| REC（delta-net 状态更新） | 191.3 | 5.227 | 0.33 |
+| NORM（gated norm） | 178.5 | 5.602 | ~0 |
+| OUT（输出投影） | 177.9 | 5.621 | ~0* |
+
+⇒ GDN 的 1.63ms 中 **1.04ms 是输入投影+卷积**（30 层 ≈ 34.6µs/层）。decode 时该投影已由
+`linear_group` **合并为一次 launch**（`gdn_input_proj.cpp:843`），所以不是 launch 数问题。
+*OUT 未计入：q4native 走 `w4a8_linear_add` 分支，探针只挂了 `linear_add` 分支。
+
+### 174.2 关键结论：decode 在 5.4ms 时已贴近带宽上限
+
+- 逐项成本相加 ≈ 5.5ms/token，且各项都表现为"读权重"：全模型 dense 权重约 **2.6 GiB**，每个
+  token 都要读一遍 ⇒ 2.8 GB；加上 top-8 专家 0.58 GiB ⇒ 约 **3.4 GB/token**；
+- 实测 5.43ms GPU ⇒ 有效带宽 ≈ **3.4GB/5.43ms ≈ 630 GB/s**（4090 峰值 ~1 TB/s，这里还有 KV/state/
+  注意力等额外流量，实际贴近可用带宽）；
+- ⇒ **decode 220（4.55ms）要求每 token 少读 ~15% 字节**。在现有 artifact 上，kernel 形态优化已
+  接近极限（跳项实验显示各项都近似"读多少花多少"）。
+
+### 174.3 可选路线（需要数值契约决策）
+
+| 路线 | 收益 | 代价 |
+|---|---|---|
+| **把 dense 权重（GDN/attention/hc 投影）从当前量化再压到 Q4/Q5** | dense 字节 −30~50% ⇒ decode 约 −0.8~1.2ms（**可达 220+**），prefill 同受益 | 需重新转换 artifact；**数值改变**（24-id/PPL 门禁必须重定，需用户批准）|
+| hc 权重单独降到 q8/q4 | −0.2~0.35ms（hc 0.72ms 的 30–50%）| 同上（数值改变）|
+| 仅 kernel 形态优化（不动数值） | 剩余空间 ~0.2–0.3ms | 达不到 220 |
+
+⇒ decode 220 的瓶颈已从"内核效率"转为"**artifact 字节数**"；需要一次明确的数值契约决策
+（类似之前接受 MMA16 的做法），才能在保持/重定门禁的前提下继续。

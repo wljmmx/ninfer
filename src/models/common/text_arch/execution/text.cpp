@@ -2556,6 +2556,14 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     const auto& p  = std::get<GdnParameters>(w.mixer);
     cudaStream_t s = ctx_.stream;
     const int T    = x.ne[1];
+    // NINFER_GDN_SKIP_* (diagnostic, single-token only): leave one stage of the GDN mixer out of the
+    // step so its share of the per-token GPU time is read from the decode rate. Numbers are
+    // meaningless with any of these set.
+    static const bool gdn_skip_ctrl = std::getenv("NINFER_GDN_SKIP_CTRL") != nullptr;
+    static const bool gdn_skip_proj = std::getenv("NINFER_GDN_SKIP_PROJ") != nullptr;
+    static const bool gdn_skip_rec  = std::getenv("NINFER_GDN_SKIP_REC") != nullptr;
+    static const bool gdn_skip_norm = std::getenv("NINFER_GDN_SKIP_NORM") != nullptr;
+    static const bool gdn_skip_out  = std::getenv("NINFER_GDN_SKIP_OUT") != nullptr;
     // NINFER_GDN_OP_TIMING: the prefill mixer's host chain, one stamp per Op group. Host clock only:
     // no sync, no order change, so the sum is the CPU time the layer's submissions cost. Every stamp
     // starts at the layer start so a branch that skips a group reports zero rather than an epoch.
@@ -2572,11 +2580,15 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     if (normalized != nullptr) {
         // The four-stream correction already produced the grouped norm, so only the two control
         // projections remain.
-        ops::gdn_control_proj(h, p.control, p.a_log, p.dt_bias, {g, beta}, work_,
-                              ctx_.execution_view());
+        if (!(gdn_skip_ctrl && T == 1)) {
+            ops::gdn_control_proj(h, p.control, p.a_log, p.dt_bias, {g, beta}, work_,
+                                  ctx_.execution_view());
+        }
     } else {
-        gdn_norm_control(x, w.input_norm, config_.rms_norm_eps, p, h, g, beta, work_,
-                         ctx_.execution_view());
+        if (!(gdn_skip_ctrl && T == 1)) {
+            gdn_norm_control(x, w.input_norm, config_.rms_norm_eps, p, h, g, beta, work_,
+                             ctx_.execution_view());
+        }
     }
 
     nan_probe_tensor("gdn-h-in", h, gidx, s);
@@ -2669,10 +2681,12 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                                               conv_state_out, query_out, key_out, value_out, s);
             }
         } else {
-            gdn_projection_snapshot(projection_input, p, *config_.gdn, conv_states, valid,
-                                    *active_linear_state_source_slots_,
-                                    *active_linear_state_destination_slots_, query_output,
-                                    key_output, value_output, gate_output, work_, s);
+            if (!(gdn_skip_proj && T == 1)) {
+                gdn_projection_snapshot(projection_input, p, *config_.gdn, conv_states, valid,
+                                        *active_linear_state_source_slots_,
+                                        *active_linear_state_destination_slots_, query_output,
+                                        key_output, value_output, gate_output, work_, s);
+            }
         }
     } else {
         Tensor qkv    = workspace::gdn_prefill_conv(work_, config_, T);
@@ -2767,12 +2781,14 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                 *active_linear_state_source_slots_, *active_linear_state_destination_slots_,
                 out_batch, ctx_.execution_view());
         } else {
-            ops::gated_delta_net_batch_update(
-                q_batch, k_batch, v_batch, g_batch, beta_batch,
-                static_cast<float>(
-                    1.0 / std::sqrt(static_cast<double>(config_.gdn->linear_key_head_dim))),
-                /*normalize_qk=*/true, recurrent_states, *active_linear_state_source_slots_,
-                *active_linear_state_destination_slots_, out_batch, s);
+            if (!(gdn_skip_rec && T == 1)) {
+                ops::gated_delta_net_batch_update(
+                    q_batch, k_batch, v_batch, g_batch, beta_batch,
+                    static_cast<float>(
+                        1.0 / std::sqrt(static_cast<double>(config_.gdn->linear_key_head_dim))),
+                    /*normalize_qk=*/true, recurrent_states, *active_linear_state_source_slots_,
+                    *active_linear_state_destination_slots_, out_batch, s);
+            }
         }
     } else {
         Tensor recurrent_state_in =
@@ -2813,7 +2829,9 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     // config means a wrong gate can never scale every linear-attention layer.
     switch (config_.gdn_gate) {
     case GdnGateKind::Silu:
-        ops::silu_gated_rmsnorm(o, p.norm, z, config_.rms_norm_eps, on, ctx_.execution_view());
+        if (!(gdn_skip_norm && T == 1)) {
+            ops::silu_gated_rmsnorm(o, p.norm, z, config_.rms_norm_eps, on, ctx_.execution_view());
+        }
         break;
     case GdnGateKind::Sigmoid:
         ops::sigmoid_gated_rmsnorm(o, p.norm, z, config_.rms_norm_eps, on, ctx_.execution_view());
@@ -2848,7 +2866,9 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
         } else if (ops::w4a8_supported(p.output.weight, T)) {
             ops::w4a8_linear_add(gdn_out, p.output.weight, x, work_, s);
         } else {
-            ops::linear_add(gdn_out, p.output.weight, x, p.output.policy, work_, s);
+            if (!(gdn_skip_out && T == 1)) {
+                ops::linear_add(gdn_out, p.output.weight, x, p.output.policy, work_, s);
+            }
         }
     }
     if (gdn_op_timing) {
