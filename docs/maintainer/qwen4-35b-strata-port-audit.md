@@ -7011,3 +7011,30 @@ SASS 统计本文件的 load 宽度：`gate_up_mma16_rt_kernel<0>` 有 3 条 `LD
    主要转向 MMA 与 act staging；
 3. 三种退化形态（QSA 慢 / MoE 慢 / 全局慢）都需在测量时排除，判据：`[qsa-time]` <5 ms 且
    同 run `[moe-time]` gate/up <220 ms。
+
+### 187.6 追加：Q6_K down 的 16-bit 字解码（同日）
+
+Q6_K 的 down 行是 420 B（2×210 B block），只有 2 B 对齐，不能用 16 B 向量；改用 **16-bit 字**解码
+（每 span 53 条 `LDG.E.U16` 对原来 ~106 条字节 load），表达式不变（`d * float(int8 sc) * float(q-32)`），
+入口检查 `block % 2 == 0`，不齐回落标量。SASS 确认 `down_mma16<2>` 新增 53 条 U16 load。
+
+实测（4K、chunk 2048、健康窗、引擎侧计时，7 次采样）：
+
+| 项 | 改前（§187.3） | 改后（6 次健康 + 1 次 MoE 慢） |
+|---|---|---|
+| gate/up（80 calls） | 195–197 ms | 189.9–198.1 ms（MoE 慢那次 214.3） |
+| down（80 calls） | 150–153 ms | **140.6–144.1 ms（−7%）** |
+| 4K prefill | 5,760 / 5,760 / 5,840 | **6,250 / 5,400 / 6,180 / 6,080 / 6,210 / 6,240 / 5,570** |
+
+⇒ 健康样本 **6.08–6.25k**（中位 ~6.2k），比 §187.3 的 5.76–5.84k 再 +6–7%；MoE 合计 ~331 ms
+（gate/up ~190 + down ~141）。门禁仍逐位：24-id、PPL 14.093349、4K ids `760 1156 12134 914`。
+
+### 187.7 当前账与下一步
+
+健康 request ≈ 650 ms = **MoE 331** + 非 MoE ~237 + gap ~80；9k（447 ms）还需 −200 ms。MoE 的两段
+现在都是"向量化 decode + wmma"，继续从 decode 挤的空间变小，主要候选：
+1. 每 layer-pass 的 gate/up 是 2.38 ms，而该层权重字节 302 MB 的 HBM 下界只有 ~0.3 ms ⇒ 仍在
+   10–30% 带宽利用率，**cp.async 批量 staging / 更高占用率**是下一档（smem 需要重新分配）；
+2. 非 MoE 237 ms（q8 69.5 / hc 48.4 / QSA 39.4 / bf16 23.4 / q5 16.3 / GDN 16.7 / 杂项 23.9）；
+3. 测量纪律：本轮又见第三种退化（MoE host-stream 慢：gate/up 214–443 ms 而 QSA 正常），健康判据
+   必须同时看 `[qsa-time]` 与 `[moe-time]`。
