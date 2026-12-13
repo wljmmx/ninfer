@@ -350,7 +350,14 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
     // The KV arena is planned first and already knows its exact reservation, so the pool takes
     // everything above it instead of guessing a fixed 6 GiB: on a 256K/k8v4 run that guess left
     // 3.8 GiB idle while 28% of the experts still streamed from the host.
-    std::size_t free_bytes = 0, total_bytes = 0;
+    if (std::getenv("NINFER_DEVICE_PROBE") != nullptr) {
+        std::size_t probe_free2 = 0, probe_total2 = 0;
+        (void)cudaMemGetInfo(&probe_free2, &probe_total2);
+        std::fprintf(stderr, "[probe] before split: free=%llu MiB total=%llu MiB\n",
+                     static_cast<unsigned long long>(probe_free2 >> 20),
+                     static_cast<unsigned long long>(probe_total2 >> 20));
+        std::fflush(stderr);
+    }    std::size_t free_bytes = 0, total_bytes = 0;
     if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess || free_bytes == 0) {
         throw std::runtime_error("expert cache sizing cannot read device memory");
     }
@@ -2638,7 +2645,14 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     // caller's intent is kept here and applied after attach_expert_cache().
     const bool graph_requested = options.use_cuda_graph;
     const auto start = Clock::now();
-    StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
+    if (std::getenv("NINFER_DEVICE_PROBE") != nullptr) {
+        std::size_t probe_free0 = 0, probe_total0 = 0;
+        (void)cudaMemGetInfo(&probe_free0, &probe_total0);
+        std::fprintf(stderr, "[probe] at construct start: free=%llu MiB total=%llu MiB\n",
+                     static_cast<unsigned long long>(probe_free0 >> 20),
+                     static_cast<unsigned long long>(probe_total0 >> 20));
+        std::fflush(stderr);
+    }    StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     artifact::Reader reader(options.artifact_path);
     inspect.complete();
     StartupPhaseScope binding(options.startup_observer, StartupPhase::TargetPlan);
@@ -2726,7 +2740,14 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     binding.complete();
     auto model =
         models::text_arch::materialize_model(std::move(plan), device, &options.startup_observer);
-    device.synchronize();
+        if (std::getenv("NINFER_DEVICE_PROBE") != nullptr) {
+        std::size_t probe_free = 0, probe_total = 0;
+        (void)cudaMemGetInfo(&probe_free, &probe_total);
+        std::fprintf(stderr, "[probe] after weights: free=%llu MiB total=%llu MiB\n",
+                     static_cast<unsigned long long>(probe_free >> 20),
+                     static_cast<unsigned long long>(probe_total >> 20));
+        std::fflush(stderr);
+    }device.synchronize();
     StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
     // Qwen4Exp's n-gram embedding reads its table from disk, so its owner belongs to the
     // Parameters rather than to any pass: every text context this model builds hands the same
