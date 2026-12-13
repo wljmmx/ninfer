@@ -6436,3 +6436,85 @@ QSA fp8-KV 内核、MoE 分组结构、交付精度 moe_f16_kq 移植、K-quant 
 decode 侧剩余的可优化项都在"新内核"层级，且 decode 已确认贴在 DRAM 带宽屋顶（§174）——任何
 不变的字节数优化最多带来 ~0.2–0.3ms。prefill 侧同理（§172/§178：单 kernel −25% 也被整体吸收）。
 ⇒ 下一阶段的正确投入是**五个新内核项目**之一（见 §179.1），而不是继续微调现有内核。
+
+## 181. 4K 交付预填路径复核 + K-quant packed-code gate/up 原型（round 165，2026-12-13）
+
+### 181.1 前提复核：4K 交付预填走的是 mma16/RT，不是 item 内核
+
+§26.1 的 "item 专家内核占 GPU 90.6%" 来自 2026-12-10 的 **1303-token、无 GROUPED/mma16** 配置；而
+host-leg 默认（`model_instance.cpp:2545-2553`）对 Qwen4Exp **和** Qwen4_35B 族都 `set_env_default`
+`NINFER_GGML_GROUPED=1` + `NINFER_GGML_GROUPED_MMA16=1` + `_RT=1`。今日在本机用推荐配置（4K prompt、
+chunk 1536、host-leg、graph ON）做 nsys `cuda_gpu_kern_sum`：
+
+| 内核 | instances | 总时间 | 均值/launch |
+|---|---|---|---|
+| `gate_up_mma16_rt_kernel<(int)0>`（Q4_K，L0–23） | 72 | 280.4 ms | 3.89 ms |
+| `gate_up_mma16_rt_kernel<(int)1>`（Q5_K，L24–39） | 48 | 245.9 ms | 5.12 ms |
+| `down_mma16_kernel<(int)2>`（Q6_K） | 288 | 230.8 ms | 0.80 ms |
+| `down_mma16_kernel<(int)1>`（Q5_K） | 192 | 98.7 ms | 0.51 ms |
+| `ggml_decode_*`（item 家族） | 40 | 4.1 ms | 0.10 ms |
+
+⇒ **4K 交付预填的 MoE 全部在 `ggml_grouped_prefill.cu` 的 mma16/RT 路径上（合计 855.8 ms = 0.213 ms/token），
+item 内核不在路径上**（<3 ms）。归一化后与 12/11 的 `pf4krt` 单 pass（899 token：gate/up 2.82/3.36 ms）
+一致 ⇒ 该路径的 kernel 成本没有变化。
+
+**对 D3.4 计划的修正**：§26.3 的 D3.4a/b 字面方案（放宽 `ggml_experts.cu` 的 int8 item-MMA allowlist）
+在 4K 交付配置下改的是不在路径上的代码；且 int8 路线需要量化激活，与 §175 的数值契约冲突（§176.3 已因同一
+理由否决 `NINFER_MOE_INT8_MMA`）。D3.4 的直接落点应是 **`ggml_grouped_prefill.cu` 的 mma16/RT 内核形状**：
+84,736 B smem、REG 209/208、8 warps/SM（1 CTA/SM）、无 cp.async、每 K block 整块 decode 成 f16 smem；
+§117 已测其 gate/up 相位 64% 在 encoded-block decode（延迟受限）。§142.3/§26.3 的旧口径在下一周期应替换为
+本节口径。
+
+### 181.2 本窗测量环境：host 层从 SSD 取专家，端到端 wall 不可用
+
+同日交付产物的 4K 端到端很慢且不可复现历史值：wall 13–23 s、`summary prefill speed` 321–728 tok/s
+（安静窗历史 4.13k，chunk 1536），而 **GPU kernel 总时长仍约 2.3 s**（其中 MoE 856 ms、见 181.1；
+`sparse_gqa_mma` 1007 ms/20 launch，见 181.4）。日志证据一致指向 host tier 没有 RAM 内容：
+
+```
+[upload-src] turn ram=0.000MB ssd=36.070MB uploads=64 ondemand=64 | cum ... ssd=36.070MB
+[preheat] tier fill: 2407 rows, 2407 addressable, 1601 MiB, 120 banks, 0.59 s (2.83 GB/s), locked 0 MiB
+[pivot] streams=40 pool=28313 host=2407 uploads=28313 (18911.1 MB) install=0.4 ms materialise=3065.0 ms
+```
+
+⇒ 上传源是 SSD（~2.8 GB/s），不是 pinned RAM；host 专家读取的延迟（微秒级）被计入 MoE 内核，
+单个 launch 的实例时长从 1.0 ms 抖到 219 ms，run 均值漂移 20–30%。同窗 q4native（全 VRAM 驻留、无 host 腿）
+4K prefill 仍有 8.95k（历史 11.0–11.3k），说明机器本身可用，问题在交付产物的 host 层。
+**因此本窗只能做 kernel 级 A/B（同 run 用未改动的 down 内核做控制），wall/端到端数字不可用**；
+修复 host tier（`locked 0 MiB` / `upload-src ram=0` 的成因）是恢复 4.13k 口径、把 kernel 收益端到端兑现的前置条件。
+
+### 181.3 K-quant packed-code gate/up 原型（`NINFER_GGML_GROUPED_KQ_MMA=1`，默认关）
+
+按 §113.3/§26.2 的上游思路重写 gate/up：**原始 GGML K-quant block 的 packed codes 留在 smem，每个 warp
+只把它的 `m16n8k16` A fragment 需要的 8 个值在寄存器里解码后立即 mma**（不再物化 f16 权重 tile）：
+
+- grid=(experts, I/64)，256 线程；CTA = 128 行（64 gate + 匹配的 64 up）× ≤64 routes；warp w 独占 16 行
+  （w<4 gate，w≥4 up），所有 live n8 子 tile 在寄存器累加；激活 bf16→f16 按 B-fragment 布局 staging；
+  epilogue 两块 f32 平面合成 `SiLU(g)*u` → bf16 `gated`（与旧路径同布局，down 不动）；
+- **数值：24-id 与 PPL 全部逐位一致**（`760 1156 … 1 471`；PPL 14.093349，v1/v2/v3 均一致）——
+  这是本轮最重要的正面结论：**整块内核重排可以不改数值契约**，后续内核改写不必重定门禁；
+- 资源：v1 63,232 B(Q4_K)/71,424 B(Q5_K) smem、REG 117/112、LOCAL 0（RT 基线 84,736 B、REG 209/208）。
+  Ada 的 smem/SM 是 102,400 B ⇒ 2 CTA/SM 需要 ≤~50 KB，v1 仍是 1 CTA/SM，占用率没有改善；
+- 实测（4K、chunk 1536；gate/up 家族 72+48 次 launch；OFF = 现 RT 路径，ON = 原型）：
+
+| 变体 | OFF 总/均值 | ON 总/均值 | 结论 |
+|---|---|---|---|
+| v1：整 256-block cp.async + 寄存器解码 | 632/577 ms | 711/761 ms | 服务均值慢 12–35%；但最小实例 1.03/1.02 vs 1.44/1.67 ms（设备驻留实例快 28–40%，未证实可兑现）|
+| v2：64 值 stage + 2 CTA/SM | 5.29/7.00 ms | 12.3/40.5 ms | 每 stage 的 cp.async wait 是全 CTA 停顿，2–5× 慢 |
+| v3：3×K-block 缓冲（82–94 KB）| 574/545 ms | 813/854 ms | 更慢 |
+
+⇒ **负结果**：在 host 权重流受限的窗口里，该内核是延迟受限而不是 MMA/占用受限；集中式 cp.async 取数比 RT
+的分散同步取数更不友好。原型保留在 opt-in 开关后（默认关），完整设计/快照/轨迹在
+`.temp/p48/notes_kq_kernel.md`、`kq_gate_up_prototype.patch`、`kq_*.nsys-rep`。
+
+### 181.4 下一步
+
+1. **先修 host tier**（181.2）：确认 `locked 0 MiB` 与 `upload-src ram=0` 的成因（pinned 路径 / 上传源判定），
+   恢复安静窗口的 4.13k 口径。在此之前任何 prefill 端到端结论都不可信，内核级 A/B 也必须带控制内核。
+2. 若 host 层恢复，KQ 内核的下一档：smem ≤50 KB 拿 2 CTA/SM（v2 的教训是 64 值 stage 太浅；取 128 值 stage +
+   4–6 深度 prefetch），并按行放大"每权重解码服务的 route 数"（>64）摊薄 host 权重流——注意现 RT 已是
+   64 routes/解码，真正的收益空间在把 host 流摊薄而不是占用率本身。
+3. QSA 异常：本轮 4K 的 `sparse_gqa_mma` 为 1007 ms/20 launch（§115 时代 4K 约 129 ms），必须在同一窗口
+   复核是否环境相关；若为真实回归，它是比 MoE 更大的单项。
+4. MoE 整体账：即使 gate/up 内核完美，4K 的 MoE 856 ms + 其余 ~1.4 s GPU 账也到不了 9k；9k 需要 MoE ≤350 ms
+   且 QSA/GC 同步下降，§179.1 的"结构性重排"判断维持。
