@@ -65,6 +65,8 @@ struct BenchOptions {
     int warmup      = kDefaultWarmup;
     std::optional<std::uint32_t> max_context;
     std::uint32_t prefill_chunk = kDefaultPrefillChunk;
+    // 0 = the engine default; a smaller value frees Device bytes for the expert pool (diagnostic).
+    std::uint32_t startup_headroom_mib = 0;
     KvCacheStorage kv_cache     = KvCacheStorage::BFloat16;
     SpeculativeOptions speculative;
     int device            = 0;
@@ -116,6 +118,8 @@ struct BenchEnvironment {
 
     std::uint32_t max_context   = 0;
     std::uint32_t prefill_chunk = kDefaultPrefillChunk;
+    // 0 = the engine default; a smaller value frees Device bytes for the expert pool (diagnostic).
+    std::uint32_t startup_headroom_mib = 0;
     KvCacheStorage kv_cache     = KvCacheStorage::BFloat16;
     SpeculativeOptions speculative;
     bool use_cuda_graph                            = true;

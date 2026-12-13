@@ -205,6 +205,10 @@ int main(int argc, char** argv) {
         engine_options.kv_capacity =
             ninfer::KvCapacityPolicy::explicit_capacity(static_cast<std::uint32_t>(kv_capacity));
         engine_options.prefill_chunk                     = options.prefill_chunk;
+        if (options.startup_headroom_mib != 0) {
+            engine_options.startup_planning_headroom_bytes =
+                static_cast<std::size_t>(options.startup_headroom_mib) << 20;
+        }
         engine_options.kv_cache                          = options.kv_cache;
         engine_options.context_cache.enabled             = false;
         engine_options.context_cache.device_state_slots  = 0;

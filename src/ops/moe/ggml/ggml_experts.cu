@@ -1291,6 +1291,151 @@ __device__ __forceinline__ float a8_group_dot(const std::uint8_t* row, int group
 // (2g, 2g+1) of superblock sb, so every load is a 16-byte int4 and the two sub-blocks give two
 // independent dp4a chains; a warp iteration covers four superblocks. R gate rows and R up rows are
 // accumulated together (2R streams) so one activation load serves every stream.
+// ---- Strata decode_mv port (K-quant gate/up, single-token decode) -------------------------------
+// One warp computes R=2 gate rows and the same R up rows of one route (2R streams) against the
+// rule-E activation image. Per super-block iteration the four streams' weight registers are loaded
+// first, then the shared activation words, then the dp4a arithmetic: the load/compute split is the
+// structural difference from the interleaved v2/A8 forms and is what the port is testing.
+constexpr int kDmWarps     = 4;
+constexpr int kDmBlock     = 128;
+constexpr int kDmRowsPerWarp = 2;
+
+__device__ __forceinline__ float dm_butterfly(float v) noexcept {
+    v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 16));
+    v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 8));
+    v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 4));
+    v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 2));
+    v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 1));
+    return v;
+}
+
+template <int T>
+__global__ __launch_bounds__(kDmBlock, 4) void ggml_decode_dm_gate_up_kernel(
+    const __nv_bfloat16* x, int hidden, int intermediate, ExpertBanks banks,
+    const std::int32_t* ids, int top_k, int experts, ExpertSubsetKind subset_kind,
+    const std::int32_t* mask, __nv_bfloat16* products) {
+    extern __shared__ __align__(16) std::uint8_t dm_smem[];
+    auto* qimg = reinterpret_cast<std::int8_t*>(dm_smem);
+    auto* dimg = reinterpret_cast<float*>(qimg + hidden);
+    auto* simg = dimg + hidden / 32;
+    const int route = blockIdx.y;
+    const int token = route / top_k;
+    const int lane  = int(threadIdx.x) & 31;
+    a8_quantize_row(x + std::size_t(token) * std::size_t(hidden), hidden, qimg, dimg, simg);
+    __syncthreads();
+    const int expert = ids[route];
+    const bool valid =
+        expert >= 0 && expert < experts && participates(subset_kind, mask, expert);
+    int64_t gate_row = 0;
+    int64_t up_row   = 0;
+    const std::uint8_t* gb = valid ? expert_base(banks.gate, expert, gate_row) : nullptr;
+    const std::uint8_t* ub = valid ? expert_base(banks.up, expert, up_row) : nullptr;
+    __nv_bfloat16* dst    = products + std::size_t(route) * std::size_t(intermediate);
+    const int row0 = (int(blockIdx.x) * kDmWarps + int(threadIdx.x >> 5)) * kDmRowsPerWarp;
+    if (row0 >= intermediate) { return; }
+    constexpr int R = kDmRowsPerWarp;
+    constexpr int S = 2 * R;
+    const int nsb = hidden / 256;
+    const int sbl = lane >> 3;
+    const int hf  = (lane >> 2) & 1;
+    const int g   = lane & 3;
+    const int sh  = (g & 1) * 16;
+    const bool hi = g >= 2;
+    constexpr int kBytes = T == 0 ? 144 : 176;
+    constexpr int kQsOff = T == 0 ? 16 : 48;
+    float acc[S] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int sb0 = 0; sb0 < nsb; sb0 += 4) {
+        const int sb = sb0 + sbl;
+        if (sb >= nsb) { continue; }
+        unsigned dd[S], w0[S], w1[S], w2[S];
+        int4 qs[S];
+        int4 qh[S];
+#pragma unroll
+        for (int s = 0; s < S; ++s) {
+            const int r   = s % R;
+            const int row = min(row0 + r, intermediate - 1);
+            const std::uint8_t* base = (s < R ? gb : ub) +
+                                       std::size_t(row) * std::size_t(s < R ? gate_row : up_row);
+            const std::uint8_t* p = base + std::size_t(kBytes) * sb;
+            dd[s] = *reinterpret_cast<const unsigned*>(p);
+            w0[s] = *reinterpret_cast<const unsigned*>(p + 4);
+            w1[s] = *reinterpret_cast<const unsigned*>(p + 8);
+            w2[s] = *reinterpret_cast<const unsigned*>(p + 12);
+            qs[s] = *reinterpret_cast<const int4*>(p + kQsOff + 32 * g + 16 * hf);
+            if constexpr (T == 1) {
+                qh[s] = *reinterpret_cast<const int4*>(p + 16 + 16 * hf);
+            }
+        }
+        const int blk   = 8 * sb + 2 * g;
+        const int4 qa   = *reinterpret_cast<const int4*>(qimg + std::size_t(32) * blk + 16 * hf);
+        const int4 qb   = *reinterpret_cast<const int4*>(qimg + std::size_t(32) * (blk + 1) + 16 * hf);
+        const float2 ds = *reinterpret_cast<const float2*>(dimg + blk);
+        const float2 ss = *reinterpret_cast<const float2*>(simg + blk);
+#pragma unroll
+        for (int s = 0; s < S; ++s) {
+            const unsigned a0 = w0[s] >> sh, a1 = w1[s] >> sh, a2 = w2[s] >> sh;
+            const float d    = a8_h2f(dd[s] & 0xffffu);
+            const float dmin = a8_h2f(dd[s] >> 16);
+            const unsigned scp =
+                hi ? ((a2 & 0x0f0fu) | (((a0 >> 6) & 0x0303u) << 4)) : (a0 & 0x3f3fu);
+            const unsigned mnp =
+                hi ? (((a2 >> 4) & 0x0f0fu) | (((a1 >> 6) & 0x0303u) << 4)) : (a1 & 0x3f3fu);
+            const float dsc0 = d * static_cast<float>(scp & 0xffu);
+            const float dsc1 = d * static_cast<float>((scp >> 8) & 0xffu);
+            const float mm0  = hf == 0 ? dmin * static_cast<float>(mnp & 0xffu) : 0.0f;
+            const float mm1  = hf == 0 ? dmin * static_cast<float>((mnp >> 8) & 0xffu) : 0.0f;
+            int i0, i1;
+            if constexpr (T == 0) {
+                i0 = __dp4a(static_cast<int>(qs[s].x & 0x0f0f0f0fu), qa.x, 0);
+                i0 = __dp4a(static_cast<int>(qs[s].y & 0x0f0f0f0fu), qa.y, i0);
+                i0 = __dp4a(static_cast<int>(qs[s].z & 0x0f0f0f0fu), qa.z, i0);
+                i0 = __dp4a(static_cast<int>(qs[s].w & 0x0f0f0f0fu), qa.w, i0);
+                i1 = __dp4a(static_cast<int>((qs[s].x >> 4) & 0x0f0f0f0fu), qb.x, 0);
+                i1 = __dp4a(static_cast<int>((qs[s].y >> 4) & 0x0f0f0f0fu), qb.y, i1);
+                i1 = __dp4a(static_cast<int>((qs[s].z >> 4) & 0x0f0f0f0fu), qb.z, i1);
+                i1 = __dp4a(static_cast<int>((qs[s].w >> 4) & 0x0f0f0f0fu), qb.w, i1);
+            } else {
+                const int hb0 = 2 * g;
+                const int hb1 = 2 * g + 1;
+                const int h0 = static_cast<int>(((static_cast<unsigned>(qh[s].x) >> hb0) & 0x01010101u) << 4);
+                const int h1 = static_cast<int>(((static_cast<unsigned>(qh[s].y) >> hb0) & 0x01010101u) << 4);
+                const int h2 = static_cast<int>(((static_cast<unsigned>(qh[s].z) >> hb0) & 0x01010101u) << 4);
+                const int h3 = static_cast<int>(((static_cast<unsigned>(qh[s].w) >> hb0) & 0x01010101u) << 4);
+                const int k0 = static_cast<int>(((static_cast<unsigned>(qh[s].x) >> hb1) & 0x01010101u) << 4);
+                const int k1 = static_cast<int>(((static_cast<unsigned>(qh[s].y) >> hb1) & 0x01010101u) << 4);
+                const int k2 = static_cast<int>(((static_cast<unsigned>(qh[s].z) >> hb1) & 0x01010101u) << 4);
+                const int k3 = static_cast<int>(((static_cast<unsigned>(qh[s].w) >> hb1) & 0x01010101u) << 4);
+                i0 = __dp4a(static_cast<int>(qs[s].x & 0x0f0f0f0fu) | h0, qa.x, 0);
+                i0 = __dp4a(static_cast<int>(qs[s].y & 0x0f0f0f0fu) | h1, qa.y, i0);
+                i0 = __dp4a(static_cast<int>(qs[s].z & 0x0f0f0f0fu) | h2, qa.z, i0);
+                i0 = __dp4a(static_cast<int>(qs[s].w & 0x0f0f0f0fu) | h3, qa.w, i0);
+                i1 = __dp4a(static_cast<int>((qs[s].x >> 4) & 0x0f0f0f0fu) | k0, qb.x, 0);
+                i1 = __dp4a(static_cast<int>((qs[s].y >> 4) & 0x0f0f0f0fu) | k1, qb.y, i1);
+                i1 = __dp4a(static_cast<int>((qs[s].z >> 4) & 0x0f0f0f0fu) | k2, qb.z, i1);
+                i1 = __dp4a(static_cast<int>((qs[s].w >> 4) & 0x0f0f0f0fu) | k3, qb.w, i1);
+            }
+            float a = acc[s];
+            a = __fmaf_rn(static_cast<float>(i0), __fmul_rn(dsc0, ds.x), a);
+            a = __fmaf_rn(-mm0, ss.x, a);
+            a = __fmaf_rn(static_cast<float>(i1), __fmul_rn(dsc1, ds.y), a);
+            a = __fmaf_rn(-mm1, ss.y, a);
+            acc[s] = a;
+        }
+    }
+#pragma unroll
+    for (int s = 0; s < S; ++s) { acc[s] = dm_butterfly(acc[s]); }
+    if (lane == 0) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int row = row0 + r;
+            if (row < intermediate) {
+                dst[row] = valid ? swiglu(acc[r], acc[R + r]) : __float2bfloat16(0.0f);
+            }
+        }
+    }
+}
+
+
 template <int T>
 __global__ __launch_bounds__(512, 2) void ggml_decode_a8_gate_up_kernel(
     const __nv_bfloat16* x, int hidden, int intermediate, ExpertBanks banks,
@@ -4241,7 +4386,24 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
             const dim3 v2_grid((intermediate + up_tile - 1) / up_tile, tokens * top_k);
             kernel_census_note("ggml::decode_v2_gate_up", tokens, v2_grid.x * v2_grid.y);
             const __nv_bfloat16* v2x = static_cast<const __nv_bfloat16*>(x.data);
-            if (std::getenv("NINFER_GGML_DECODE_A8") != nullptr && !a8_env_off("NINFER_GGML_DECODE_A8_UP") &&
+            if (std::getenv("NINFER_GGML_DECODE_DM") != nullptr &&
+                (banks.gate.type == 0 || banks.gate.type == 1) && hidden % 256 == 0 &&
+                !a8_env_off("NINFER_GGML_DECODE_DM_UP")) {
+                constexpr int dm_rows = kDmWarps * kDmRowsPerWarp;
+                const dim3 dm_grid((intermediate + dm_rows - 1) / dm_rows, tokens * top_k);
+                const std::size_t dm_smem =
+                    std::size_t(hidden) + std::size_t(hidden / 32) * 8;
+                const __nv_bfloat16* dmx = static_cast<const __nv_bfloat16*>(x.data);
+                if (banks.gate.type == 0) {
+                    ggml_decode_dm_gate_up_kernel<0><<<dm_grid, kDmBlock, dm_smem, stream>>>(
+                        dmx, hidden, intermediate, banks, ids_ptr, top_k, experts, subset.kind,
+                        mask_ptr, products);
+                } else {
+                    ggml_decode_dm_gate_up_kernel<1><<<dm_grid, kDmBlock, dm_smem, stream>>>(
+                        dmx, hidden, intermediate, banks, ids_ptr, top_k, experts, subset.kind,
+                        mask_ptr, products);
+                }
+            } else if (std::getenv("NINFER_GGML_DECODE_A8") != nullptr && !a8_env_off("NINFER_GGML_DECODE_A8_UP") &&
                 (banks.gate.type == 0 || banks.gate.type == 1)) {
                 const __nv_bfloat16* v2x = static_cast<const __nv_bfloat16*>(x.data);
                 if (banks.gate.type == 0) {
