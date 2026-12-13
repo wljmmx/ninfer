@@ -8591,3 +8591,43 @@ ensure/fetch-to-device 路径**（动态 slot 缓存），而 prefill 继续用 
 
 - 本轮未改代码（纯组合实验），HEAD 仍 `f049fc363` 后的干净树；
 - 所有实验数字已记录，下一轮进入 ffn.cpp 的 ensure 路径改造。
+
+## 226. 并发/连续批数据：precision 聚合 84→123(c=2)→101(c=4)→78(c=8)；q4native c>1 直接 OOM（round 226）
+
+用户指示：prefill 5.5–6.8k 的 frozen 路径的 decode 需要专项优化，并且 **q4native 与 precision 两条线都要覆盖
+并发连续批与合并批**。本轮先量出基线。
+
+### 226.1 precision：`ninfer_bench --concurrency C`（no env，r=2）
+
+| C | per-request tg t/s | batch 聚合 t/s | unslotted | KV |
+|---|---|---|---|---|
+| 1 | 84.1 | 83.8 | 3351 | 932 MiB |
+| 2 | 64.8 | **123.0（+47%）** | 3660 | 1,093 MiB |
+| 4 | 26.4 | 101.0 | 4292 | 1,414 MiB |
+| 8 | 10.1 | 78.5 | 5233 | 2,056 MiB |
+
+反推每步耗时：11.9 ms（1 token）→ 15.4 ms（2 token）→ 37.9 ms（4）→ 98.6 ms（8）。
+c=2 有合并批收益（2 token 只花 1.3× 单步），c≥4 合并批效率下降到接近线性甚至更差，聚合在 c=2 达峰 123。
+
+### 226.2 q4native：并发直接不可用
+
+- C>1 启动即失败：`text/layers/1 verify columns=2: cudaMalloc failed: insufficient Device memory`
+  （19.6 GB 专家全驻留 + 每请求 sequence/state 占用；C=1 时 pp4096 12,167 / tg128 184.0 仍然达标）；
+- 要支持连续批，q4native 需要与 precision 相同方向的 host-tier/流式专家（或缩小 per-request state），
+  这是用户点名要补的能力。
+
+### 226.3 回答用户的问题：是的，应该专项优化 frozen 路径的 decode，且批处理要一起设计
+
+理由（本轮证据）：
+1. frozen 路径 decode 84 t/s（fam0 动态路径 110），差距来自取数路径而非算力；
+2. 合并批能把聚合推到 123（c=2），但 c≥4 后逐步变差；q4native 连 c>1 都无法启动；
+3. 因此"180 t/s decode"必须先定义口径：per-request 还是 batch 聚合；两条线都要给出并发曲线。
+
+### 226.4 下一步
+
+1. nsys 分析 bench c=4 的 decode 步，定位合并批效率下降点（host fetch 串行 / 调度 gap / 内核效率）；
+2. q4native 并发最小可行方案：允许其专家走 host 流式（复用 precision 的 host-tier 机制）或降低 per-request
+   state/workspace，先让 c=2 能启动并测聚合；
+3. 在 frozen 路径上加 decode 专用取数（ensure/fetch-to-device）并验证 110 是否可与 5.5k prefill 共存；
+4. 与用户确认 decode 目标的并发口径（per-request 180 vs 聚合 180），再定优化优先级。
+
