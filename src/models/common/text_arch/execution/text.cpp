@@ -2931,6 +2931,45 @@ void TextContext::mlp_tail(const BlockParameters& weights, Tensor& x, Phase phas
     }
 }
 
+namespace {
+// NINFER_LAYER_GPU (diagnostic): one event per layer boundary. Created before any capture, recorded
+// while the decode step is captured (so they become event nodes and fire on every replay), and read
+// once after a few replays by ninfer_layer_gpu_report(). Nothing is synchronised on the hot path.
+struct LayerGpuEvents {
+    cudaEvent_t events[64] = {};
+    bool created = false;
+    bool recorded = false;
+    int layers = 0;
+    bool reported = false;
+};
+LayerGpuEvents& layer_gpu_events() {
+    static LayerGpuEvents state;
+    return state;
+}
+bool layer_gpu_enabled() {
+    static const bool on = std::getenv("NINFER_LAYER_GPU") != nullptr;
+    return on;
+}
+} // namespace
+
+extern "C" void ninfer_layer_gpu_report() {
+    if (!layer_gpu_enabled()) { return; }
+    auto& state = layer_gpu_events();
+    if (!state.created || !state.recorded || state.reported || state.layers <= 0) { return; }
+    state.reported = true;
+    (void)cudaEventSynchronize(state.events[state.layers]);
+    float total = 0.0F;
+    (void)cudaEventElapsedTime(&total, state.events[0], state.events[state.layers]);
+    std::fprintf(stderr, "[layer-gpu] layers=%d total=%.3f ms\n", state.layers,
+                 static_cast<double>(total));
+    for (int i = 0; i < state.layers; ++i) {
+        float span = 0.0F;
+        (void)cudaEventElapsedTime(&span, state.events[i], state.events[i + 1]);
+        std::fprintf(stderr, "[layer-gpu] layer=%d gpu=%.3f ms\n", i, static_cast<double>(span));
+    }
+    std::fflush(stderr);
+}
+
 template <class Tap>
 void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
     const bool prefill = ph == Phase::Prefill;
@@ -2962,6 +3001,24 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
     // single-stream view of them. The tensors are roots of the call, so they are allocated here and
     // live to its end; the plan reserves them from the same recipe in the same order.
     if (hc_enabled()) hc_stem(x, x.ne[1]);
+    {
+        auto& gpu = layer_gpu_events();
+        if (layer_gpu_enabled()) {
+            cudaStreamCaptureStatus capture_state = cudaStreamCaptureStatusNone;
+            const bool capturing =
+                cudaStreamIsCapturing(ctx_.stream, &capture_state) == cudaSuccess &&
+                capture_state != cudaStreamCaptureStatusNone;
+            if (!gpu.created && !capturing) {
+                for (auto& event : gpu.events) { (void)cudaEventCreate(&event); }
+                gpu.created = true;
+            }
+            if (gpu.created && capturing && !gpu.recorded) {
+                gpu.layers = static_cast<int>(parameters_.text.layers.size());
+                (void)cudaEventRecord(gpu.events[0], ctx_.stream);
+                gpu.recorded = true;
+            }
+        }
+    }
     for (std::size_t layer = 0; layer < parameters_.text.layers.size(); ++layer) {
         // port (sm_89): the layer's whole wall, host sections included. A 242-token prefill was
         // measured at 21.8 s with 36.8 ms of kernels, 1 s of tier fill and 0.8 s of upload - the rest
@@ -2987,6 +3044,14 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
         const auto compact  = dimension(config_.compact_layer_indices[layer]);
         const bool hc       = hc_enabled();
         const int tokens    = x.ne[1];
+        // NINFER_SKIP_HC (diagnostic, decode only): leave the four-stream mixers out of the step so
+        // their share of the per-token GPU time is read from the decode rate; meaningless numbers.
+        static const bool skip_hc = std::getenv("NINFER_SKIP_HC") != nullptr;
+        // NINFER_SKIP_MIXER (diagnostic, decode only): skip the attention/GDN projection work (the
+        // hc and FFN stages still run) to read that share of the per-token GPU time.
+        static const bool skip_mixer = std::getenv("NINFER_SKIP_MIXER") != nullptr;
+        static const bool skip_qsa = std::getenv("NINFER_SKIP_QSA") != nullptr;
+        static const bool skip_gdn = std::getenv("NINFER_SKIP_GDN") != nullptr;
         // With four streams the mixer and the FFN write their own product and the correction folds
         // it in; otherwise both add straight into the residual `x`.
         Tensor& product     = hc ? hc_.output : x;
@@ -3063,7 +3128,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                 gap_stamp("mixer.ple", layer);
                 if (full) {
                     if (hc) {
-                        hc_mix_into(*block.input_hc, tokens);
+                        if (!(skip_hc && tokens == 1)) { hc_mix_into(*block.input_hc, tokens); }
                         folded = &hc_.input;
                     }
                     gap_stamp("mixer.hc_in", layer);
@@ -3071,17 +3136,17 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                     // the indexer's selection; NINFER_QSA_FORCE_FULL keeps the old dense mixer as
                     // the reference arm of both QSA gates.
                     if (indexed && !qsa_dense_arm()) {
-                        qsa_mix(block, product, compact, ph, folded);
+                        if (!(skip_mixer && tokens == 1) && !(skip_qsa && tokens == 1)) { qsa_mix(block, product, compact, ph, folded); }
                     } else {
                         if (indexed) { note_dense_indexed_arm(); }
-                        attn_mix(block, product, compact, ph, folded);
+                        if (!(skip_mixer && tokens == 1)) { attn_mix(block, product, compact, ph, folded); }
                     }
                 } else {
                     if (hc) {
                         hc_mix_into(*block.input_hc, tokens);
                         folded = &hc_.input;
                     }
-                    gdn_mix(block, product, compact, ph, folded);
+                    if (!(skip_mixer && tokens == 1) && !(skip_gdn && tokens == 1)) { gdn_mix(block, product, compact, ph, folded); }
                 }
                 mx_attn_done = std::chrono::steady_clock::now();
                 gap_stamp("mixer.attn", layer);
@@ -3098,7 +3163,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                                   static_cast<int>(layer), ctx_.stream);
                     residual_dump("mixer-input-normed", hc_.normalized, 10240, tokens,
                                   static_cast<int>(layer), ctx_.stream);
-                    hc_combine(product, block.post_attention_norm, tokens);
+                    if (!(skip_hc && tokens == 1)) { hc_combine(product, block.post_attention_norm, tokens); }
                     residual_dump("post-mixer-combine", hc_.residual, 10240, tokens,
                                   static_cast<int>(layer), ctx_.stream);
                     residual_dump("post-mixer-normed", hc_.normalized, 10240, tokens,
@@ -3111,7 +3176,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                     nan_probe("post-combine-residual", hc_.residual, layer);
                     nan_probe("post-combine-normed", hc_.normalized, layer);
                     nan_probe("post-mixer-combine", hc_.input, layer);
-                    hc_mix_into(*block.post_attention_hc, tokens);
+                    if (!(skip_hc && tokens == 1)) { hc_mix_into(*block.post_attention_hc, tokens); }
                     folded = &hc_.input;
                     gap_stamp("mixer.combine", layer);
                 }
@@ -3168,8 +3233,14 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                 gap_stamp("post.memset", layer);
                 residual_dump("ffn-input-arg", product, 2560, tokens,
                               static_cast<int>(layer), ctx_.stream);
-                mlp_tail(block, product, ph, next_projection_hints(static_cast<int>(layer)),
-                         static_cast<int>(layer), folded);
+                // NINFER_SKIP_FFN (diagnostic, decode only): leave the FFN out of the step so its
+                // share of the per-token GPU time can be read from the decode rate. The product then
+                // holds the previous layer's bytes; the run is numerically meaningless by design.
+                static const bool skip_ffn = std::getenv("NINFER_SKIP_FFN") != nullptr;
+                if (!(skip_ffn && tokens == 1)) {
+                    mlp_tail(block, product, ph, next_projection_hints(static_cast<int>(layer)),
+                             static_cast<int>(layer), folded);
+                }
                 gap_stamp("post.ffn", layer);
                 PartitionProbe::ffn_end();
                 // The tensor the mixer wrote into, dumped by its own name: `moe-product` below reads
@@ -3232,6 +3303,12 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                                      " columns=" + std::to_string(x.ne[1]) + ": " + error.what());
         }
         gap_stamp("layer.end", layer);
+        {
+            auto& gpu = layer_gpu_events();
+            if (gpu.recorded && layer + 1 < sizeof(gpu.events) / sizeof(gpu.events[0])) {
+                (void)cudaEventRecord(gpu.events[layer + 1], ctx_.stream);
+            }
+        }
         PartitionProbe::layer_end();
         // See the note at the top of the loop: one wall per layer, and the columns it ran at, so a
         // prefill chunk and a decode step can be told apart without guessing from the average.

@@ -6202,3 +6202,38 @@ GPU 内核总时长（nsys 全量 kernel sum，ASCII 4K prefill）：
 2048 列下既不带宽受限、也不 CTA 数受限，而是受每 CTA 内部（rank 很窄的 MMA 链 + 组间
 `__syncthreads`）限制。⇒ hc 的两个"计划层"方向都到顶，必须改 kernel 结构（例如一次处理多
 token 的 K 维展开、或把 down 的活化留在 smem 供 up 直接消费）。env 臂已回退。
+
+## 173. decode 的 GPU 预算：5.43ms/token，GDN 与 FFN 各占 29/28%（round 158）
+
+### 173.1 新探针（关键能力补齐）
+
+- `NINFER_DECODE_GPU_GRAPH`：在 `DecodeGraphExecutable::launch` 前后记录 CUDA event 并同步，直接量出
+  **graph replay 的 GPU span**（首次得到可信的 decode GPU 时间；nsys 在此 box 丢事件、不可用）；
+- `NINFER_LAYER_GPU`：在 graph **capture 期间**按层记录 event（成为 graph 节点、每次 replay 触发），
+  24 步后由 `ninfer_layer_gpu_report()` 读取；
+- 分解用诊断开关（仅 decode、数值无效、默认关闭）：`NINFER_SKIP_FFN`、`NINFER_SKIP_HC`、
+  `NINFER_SKIP_MIXER`、`NINFER_SKIP_QSA`、`NINFER_SKIP_GDN`。
+
+### 173.2 结果（q4native，200/120-token decode，成对测量）
+
+| 配置 | decode | ms/token | 差值归属 |
+|---|---|---|---|
+| full | 181.5 / 181.9 | **5.50** | — |
+| skip FFN | 254.2 / 253.7 | 3.94 | **FFN = 1.58 ms（29%）** |
+| skip HC | 208.9 / 209.8 | 4.78 | **HC = 0.72 ms（13%）** |
+| skip 整个 mixer | 305 / 311 | 3.25 | mixer = 2.31 ms |
+| skip QSA | 194.5 | 5.14 | **QSA = 0.42 ms（8%）** |
+| skip GDN | 254.6 | 3.93 | **GDN = 1.63 ms（29%）** |
+
+⇒ decode 5.50 ms/token 分解：**GDN 1.63 + FFN 1.58 + HC 0.72 + QSA 0.42 + attn_mix ~0.26 +
+其余（PLE/lm_head/routing/其他）~0.95**。graph GPU span 实测 5.43 ms（wall 5.50）⇒ **decode 是
+GPU-bound（95%）**，此前"提交受限"的解释作废（那只在关 graph 时成立）。
+
+### 173.3 结论与目标
+
+- decode 220 tok/s = 4.55 ms/token ⇒ 需 −0.95 ms；
+- 最大两块：**GDN（1.63ms，30 层 = 54µs/层）** 与 **FFN/MoE（1.58ms）**；仅 GDN 一项若优化 35–40%
+  即可达标；
+- GDN 的 54µs/层在 token=1 下远超"每层读 4–5 个 2048² q8 投影（≈16–20MB → 20µs）"的下限 ⇒ 存在
+  **2.5x 的低效**（多 kernel 串行、matvec 内核形态、conv/recurrent/输出各一次 launch）；
+- 下一步：GDN decode 子项分解（projection / conv / recurrent / gated-norm / out-proj）与 kernel 合并。

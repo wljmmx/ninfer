@@ -1,5 +1,7 @@
 #include "core/decode_graph.h"
 
+extern "C" void ninfer_layer_gpu_report();
+
 #include <cstdlib>
 #include <map>
 #include <string>
@@ -229,7 +231,38 @@ void DecodeGraphExecutable::launch(cudaStream_t stream) {
     // This range executes for every replay; ranges in the captured body execute only at capture.
     nvtx::ScopedRange launch_range(nvtx::Name::CudaGraphLaunch, nvtx::Category::Graph);
     if (!ready()) { throw std::logic_error("cannot launch an empty CUDA Graph executable"); }
+    static const bool time_graph = std::getenv("NINFER_DECODE_GPU_GRAPH") != nullptr;
+    static bool launch_seen = false;
+    if (!launch_seen) {
+        launch_seen = true;
+        std::fprintf(stderr, "[decode-gpu] first launch env=%d\n", time_graph ? 1 : 0);
+        std::fflush(stderr);
+    }
+    static cudaEvent_t tg_begin = nullptr, tg_end = nullptr;
+    static double tg_sum = 0.0;
+    static std::uint64_t tg_steps = 0;
+    if (time_graph) {
+        if (tg_begin == nullptr) {
+            (void)cudaEventCreate(&tg_begin);
+            (void)cudaEventCreate(&tg_end);
+        }
+        (void)cudaEventRecord(tg_begin, stream);
+    }
     CUDA_CHECK(cudaGraphLaunch(exec_, stream));
+    if (time_graph) {
+        (void)cudaEventRecord(tg_end, stream);
+        (void)cudaEventSynchronize(tg_end);
+        float ms = 0.0F;
+        (void)cudaEventElapsedTime(&ms, tg_begin, tg_end);
+        tg_sum += ms;
+        ++tg_steps;
+        if (tg_steps == 24) { ninfer_layer_gpu_report(); }
+        if (tg_steps % 16 == 0) {
+            std::fprintf(stderr, "[decode-gpu] steps=%llu mean=%.3f ms\n",
+                         static_cast<unsigned long long>(tg_steps), tg_sum / double(tg_steps));
+            std::fflush(stderr);
+        }
+    }
 }
 
 bool DecodeGraphExecutable::ready() const noexcept { return exec_ != nullptr; }
