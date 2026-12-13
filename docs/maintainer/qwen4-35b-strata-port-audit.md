@@ -9085,3 +9085,15 @@ mixer_rank=entry_rank=128, lora_rank=16, alpha=32）。
 
 下一步：按该调度把 `run_layers` 拆成 `run_layer(il)`，预填路径先跑 T=2（不需要 per-pass 槽位的
 部分先接：anchor/mprev/workspace_entry/cross_pass_mixer + LoRA 钩子），再扩 StateImage。
+
+## 239. run_layers 拆层完成：执行由 loop schedule 驱动（round 239）
+
+- `TextContext::run_layers` 的层体已提取为 `run_one_layer(std::size_t layer)` lambda；
+- 执行顺序改由 `layer_schedule` 驱动：
+  - 未加载 adapter：identity 序列（0..n_layers-1，pass=0）——与旧 for 循环完全等价；
+  - 已加载 adapter 且 bypass：`build_loop_schedule(..., bypass=true)` → identity；
+  - 已加载且未 bypass：调度含 pass>=1 的 step，当前**明确抛错**（per-pass state slots 未落地前不得静默执行）；
+- 门禁逐位复验：precision 24-id/PPL `14.093349`、q4native 24-id/PPL `14.046418` 全部一致；
+  loop+bypass 下 24-id 与 stock 一致且打印 `schedule steps=56 (expected 56)`。
+- 这是 T=2 执行前最后一个"零数值风险"的结构改动：下一步给 StateImage 扩 +12 GDN/+4 QSA per-pass 槽位，
+  再把 pass>=1 的 step 接到 `run_workspace_entry`/`cross_pass_mixer`/LoRA 钩子。

@@ -3050,7 +3050,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
             }
         }
     }
-    for (std::size_t layer = 0; layer < parameters_.text.layers.size(); ++layer) {
+    const auto run_one_layer = [&](std::size_t layer) {
         // port (sm_89): the layer's whole wall, host sections included. A 242-token prefill was
         // measured at 21.8 s with 36.8 ms of kernels, 1 s of tier fill and 0.8 s of upload - the rest
         // is host time that no other counter owns, so it gets one here, next to the loop it belongs
@@ -3375,6 +3375,33 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                 sum_ple = sum_attn = sum_post = 0.0;
             }
         }
+    };
+    // Execute the layer stack through the loop schedule. With no adapter loaded, or with the
+    // runtime bypass on, build_loop_schedule returns the stock [0, n_layers) range with pass 0,
+    // so this is the same single pass the loop above ran. It is the seam the recurrent passes
+    // extend; a pass >= 1 step without the per-pass state slots is refused, never silently run.
+    const std::int64_t schedule_layers =
+        static_cast<std::int64_t>(parameters_.text.layers.size());
+    const bool loop_loaded = ninfer::loop::loop_adapter().loaded();
+    const auto layer_schedule = loop_loaded
+        ? ninfer::loop::build_loop_schedule(schedule_layers, 1, 0, schedule_layers,
+                                             ninfer::loop::loop_adapter_bypass())
+        : [&] {
+              std::vector<ninfer::loop::LoopStep> identity;
+              identity.reserve(parameters_.text.layers.size());
+              for (std::size_t layer = 0; layer < parameters_.text.layers.size(); ++layer) {
+                  identity.push_back(
+                      ninfer::loop::LoopStep{.layer = static_cast<std::int64_t>(layer)});
+              }
+              return identity;
+          }();
+    for (const auto& step : layer_schedule) {
+        if (step.pass != 0) {
+            throw std::logic_error(
+                "loop: a pass >= 1 schedule step reached run_layers before the per-pass state slots "
+                "exist; the loop adapter is loaded, so this build refuses rather than runs it");
+        }
+        run_one_layer(static_cast<std::size_t>(step.layer));
     }
 }
 
