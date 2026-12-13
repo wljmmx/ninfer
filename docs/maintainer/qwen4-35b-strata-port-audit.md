@@ -7266,3 +7266,48 @@ arena`，不可用（且会改变数值路径）。
 - 下一步优先级：①修 serve 的 workspace 分配（解锁 steady-state 与生产形态）→ 测第二 request；
   ②若 steady-state 确认 ~6.9k，向用户说明首 request 与稳态的差别并请求 alias 时序的契约决策；
   ③否则回到 §191.4 的稀疏 QSA / q8 内核项目。
+
+## 193. `ninfer-serve` 在 delivery artifact 上 500：序列 workspace 计划少了 host-leg 的 128 MiB（round 177）
+
+§192.3 的稳态测量需要"一个进程里发两个 4K 请求"，`ninfer-serve` 是现成的载体，但它在 delivery
+artifact 上第一个请求就失败。本轮把它定位到**规划**层。
+
+### 193.1 现象与证据
+
+- 请求报 `text/layers/0 prefill columns=2048: bad allocation`（HTTP 500，后续 503）；
+- `NINFER_ALLOC_DEBUG=1` 显示：`[alloc] device arena wants 18087936 byte(s) at offset 218678528,
+  holds 235260416`、`layer 0 prefill failed ... arena peak 234407168 of 235260416`；
+- 同一二进制的 CLI（相同 artifact/`--kv-dtype fp8`/`--max-context 8192`/`--prefill-chunk 2048`/
+  `NINFER_HOST_LEG_PREFILL=1`）的规划是 **prefill stage 371,846,656 B**；serve 只有 **235,260,416 B**。
+  用 `[stage] workspace` 对照可复现：
+
+| 进程 / env | `[stage] workspace: prefill` |
+|---|---|
+| CLI + `NINFER_HOST_LEG_PREFILL=1` | **371,846,656** |
+| CLI 不带 host-leg | 237,357,568 |
+| `ninfer-serve`（带/不带 host-leg 都一样） | **235,260,416** |
+
+差值 371,846,656 − 235,260,416 = **136,586,240 B**，其中 134,489,088 B 正是 host-leg 预填在
+`ffn.cpp:1952` 用的 `ggml::routed_swiglu_workspace_bytes`（grouped MoE 的 gated+contrib 工作区，
+2048 列时约 128 MiB）；另 2 MiB 是 `startup.cpp` 给 `text_prefill` 加的固定 slack。也就是说
+**serve 的序列计划从来没有把 host-leg 会走的那条 GGML 预填工作区算进去**。
+
+### 193.2 已排除
+
+- headroom 896 与 1024、`--host-context-mib 0`、`--no-prefix-reuse`、带/不带 `NINFER_HOST_LEG_PREFILL`
+  都复现同样的 235,260,416；CLI 在同样 env/flags 下规划 371,846,656 并正常完成 4K 预填（5.6–6.3k）；
+- 不是 graph capture（`NINFER_LAYER_GRAPH=0`/`NINFER_PREFILL_GRAPH=0` 中性，§192.2）；
+- 不是 arena 泄漏：失败发生在 layer 0 第一次 prefill 分配，arena 使用 234,407,168 B 已接近其容量。
+
+### 193.3 结论与下一步
+
+`ninfer-serve` 与本 artifact 的 host-leg 预填在**规划**上不兼容（引擎在 serve 路径里拿到的
+sequence plan 不含 GGML 专家工作区），因此 serve 形态不可用，稳态（第二请求）也无法测量。两条路：
+
+1. **修规划**：让 `routed_swiglu` 的 `capacity()`（`ops/moe/routed_swiglu/cuda/entry.cpp`）在
+   profile 支持 GGML 形状时把 GGML 工作区一起计价（或让 serve 构建 engine 前先应用 host-leg 默认
+   再规划），目标是 serve 的 `[stage] prefill` 也等于 371,846,656；
+2. **绕开 serve 做稳态测量**：新增一个 `apps/diag-prefill-steady`（复用 CLI 的 engine API，同一进程
+   连发两个不同前缀的 4K 请求，打印每请求 prefill 速度），用它验证"第二请求 ≈6.9k"的推论。
+
+两者都不改数值：①只改内存计划的容量（工作区本来就有 18 GB slack），②只加诊断程序。
