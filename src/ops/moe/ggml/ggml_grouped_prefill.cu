@@ -30,6 +30,14 @@ constexpr int kMchunk   = 16;  // routed assignments per chunk
 constexpr int kBlock    = 256; // GGML K-quant block width
 constexpr int kTileStride = kBlock + 4;  // padded row stride: conflict-free float4 tiles
 constexpr int kDownSlice = 512;
+// Route-inner gate/up: one weight decode serves kRtMaxPass route passes of kRtRoutes routes. The
+// ratio is the decode amortisation: 64 routes at 2 (the original), 128 at 4. A prefill chunk of
+// 2048 tokens gives 2048*8/256 = 64 routes per expert, so 2 is enough there and nothing changes;
+// 3072 gives 96 and 4096 gives ~126, where the larger ratio removes a whole re-decode of the
+// expert weights per layer. The per-route K accumulation order is unchanged, so this only moves
+// scheduling: the 24-token gate and PPL stay bit-identical.
+constexpr int kRtRoutes  = 2 * kMchunk;
+constexpr int kRtMaxPass = 8;
 
 // Decode one GGML block (TYPE: 0=Q4_K, 1=Q5_K, 2=Q6_K) into BF16.
 template <int TYPE>
@@ -491,9 +499,9 @@ __global__ void gate_up_mma16_rt_kernel(const bf16* x, std::size_t x_col_elems, 
                                         const std::int32_t* offsets, bf16* gated, int hidden,
                                         int intermediate, int top_k) {
     using namespace nvcuda;
-    constexpr int kRoutes  = 2 * kMchunk;  // routed rows per pass
+    constexpr int kRoutes  = kRtRoutes;  // routed rows per pass
     constexpr int kCols    = 64;           // intermediate columns per CTA
-    constexpr int kMaxPass = 2;            // route passes served by one weight decode
+    constexpr int kMaxPass = kRtMaxPass; // route passes served by one weight decode
     constexpr int kStride  = kBlock + 8;   // padded f16 row stride
 
     extern __shared__ unsigned char smem[];
@@ -1028,6 +1036,7 @@ __global__ void down_mma16_kernel(const bf16* gated, ExpertBank bank_d, const st
                                   const std::int32_t* offsets, float* contrib, int intermediate,
                                   int top_k, int slice_base, int slice_cols) {
     using namespace nvcuda;
+    constexpr int kMaxPass = kRtMaxPass; // route passes served by one weight decode
     constexpr int kRoutes = 2 * kMchunk;  // up to 32 routed rows per pass
     constexpr int kCols   = 64;           // hidden columns per CTA
     constexpr int kStride = kBlock + 8;   // padded f16 row stride (same bank padding as gate/up)
@@ -1048,32 +1057,24 @@ __global__ void down_mma16_kernel(const bf16* gated, ExpertBank bank_d, const st
     const int cb      = warp & 3;
     const int dn_bytes = bank_d.type_bytes;
 
-    for (int m0 = begin; m0 < end; m0 += kRoutes) {
-        const int mc = min(kRoutes, end - m0);
-        for (int i = threadIdx.x; i < kRoutes; i += blockDim.x) {
-            rt[i] = i < mc ? order[m0 + i] : 0;
+    for (int m0 = begin; m0 < end; m0 += kMaxPass * kRoutes) {
+        const int passes = min(kMaxPass, (end - m0 + kRoutes - 1) / kRoutes);
+        for (int i = threadIdx.x; i < kMaxPass * kRoutes; i += blockDim.x) {
+            const int p     = i / kRoutes;
+            const int r     = i - p * kRoutes;
+            const int index = m0 + p * kRoutes + r;
+            rt[i]           = index < end ? order[index] : 0;
         }
         __syncthreads();
 
-        wmma::fragment<wmma::accumulator, 16, 16, 16, float> c;
-        wmma::fill_fragment(c, 0.0f);
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> c[kMaxPass];
+#pragma unroll
+        for (int p = 0; p < kMaxPass; ++p) { wmma::fill_fragment(c[p], 0.0f); }
 
         for (int kb = 0; kb < intermediate / kBlock; ++kb) {
-            {
-                constexpr int kVec = kBlock / 4;
-                const int groups = mc * kVec;
-                for (int g = threadIdx.x; g < groups; g += blockDim.x) {
-                    const int r = g / kVec;
-                    const int q = g - r * kVec;
-                    const bf16* src = gated + std::size_t(rt[r]) * intermediate +
-                                      std::size_t(kb) * kBlock + q * 4;
-                    const uint2 raw = *reinterpret_cast<const uint2*>(src);
-                    const std::uint32_t lo = common::bf16x2_bits_to_f16x2_bits(raw.x);
-                    const std::uint32_t hi = common::bf16x2_bits_to_f16x2_bits(raw.y);
-                    *reinterpret_cast<uint2*>(xs + std::size_t(r) * kStride + q * 4) =
-                        make_uint2(lo, hi);
-                }
-            }
+            // One weight decode for every route pass of this super-pass: the down rows are the
+            // same bytes for all of them, so folding the passes inside the K loop amortises the
+            // decode exactly like the gate/up route-inner kernel does.
             for (int idx = threadIdx.x; idx < kCols * 4; idx += blockDim.x) {
                 const int r    = idx / 4;
                 const int span = idx - r * 4;
@@ -1086,27 +1087,57 @@ __global__ void down_mma16_kernel(const bf16* gated, ExpertBank bank_d, const st
                 for (int i = 0; i < 64; ++i) { dst[i] = __float2half(v[i]); }
             }
             __syncthreads();
+#pragma unroll
+            for (int p = 0; p < kMaxPass; ++p) {
+                if (p >= passes) { continue; }
+                const int base = m0 + p * kRoutes;
+                const int mc   = min(kRoutes, end - base);
+                {
+                    constexpr int kVec = kBlock / 4;
+                    const int groups = mc * kVec;
+                    for (int g = threadIdx.x; g < groups; g += blockDim.x) {
+                        const int r = g / kVec;
+                        const int q = g - r * kVec;
+                        const bf16* src = gated + std::size_t(rt[p * kRoutes + r]) * intermediate +
+                                          std::size_t(kb) * kBlock + q * 4;
+                        const uint2 raw = *reinterpret_cast<const uint2*>(src);
+                        const std::uint32_t lo = common::bf16x2_bits_to_f16x2_bits(raw.x);
+                        const std::uint32_t hi = common::bf16x2_bits_to_f16x2_bits(raw.y);
+                        *reinterpret_cast<uint2*>(xs + std::size_t(r) * kStride + q * 4) =
+                            make_uint2(lo, hi);
+                    }
+                }
+                __syncthreads();
 
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> af;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> bf;
-            for (int kt = 0; kt < kBlock / 16; ++kt) {
-                wmma::load_matrix_sync(af, xs + std::size_t(rb) * 16 * kStride + kt * 16, kStride);
-                wmma::load_matrix_sync(bf, wd16 + std::size_t(cb) * 16 * kStride + kt * 16, kStride);
-                wmma::mma_sync(c, af, bf, c);
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> af;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> bf;
+                for (int kt = 0; kt < kBlock / 16; ++kt) {
+                    wmma::load_matrix_sync(af, xs + std::size_t(rb) * 16 * kStride + kt * 16,
+                                           kStride);
+                    wmma::load_matrix_sync(bf, wd16 + std::size_t(cb) * 16 * kStride + kt * 16,
+                                           kStride);
+                    wmma::mma_sync(c[p], af, bf, c[p]);
+                }
+                __syncthreads();
+            }
+        }
+
+#pragma unroll
+        for (int p = 0; p < kMaxPass; ++p) {
+            if (p >= passes) { continue; }
+            const int base = m0 + p * kRoutes;
+            const int mc   = min(kRoutes, end - base);
+            float* tile = reinterpret_cast<float*>(xs) + std::size_t(warp) * 256;
+            wmma::store_matrix_sync(tile, c[p], 16, wmma::mem_row_major);
+            __syncwarp();
+            for (int i = lane; i < 256; i += 32) {
+                const int r   = rb * 16 + i / 16;
+                const int col = cb * 16 + i % 16;
+                if (r >= mc) { continue; }
+                contrib[std::size_t(rt[p * kRoutes + r]) * slice_cols + n0 + col] = tile[i];
             }
             __syncthreads();
         }
-
-        float* tile = reinterpret_cast<float*>(xs) + std::size_t(warp) * 256;
-        wmma::store_matrix_sync(tile, c, 16, wmma::mem_row_major);
-        __syncwarp();
-        for (int i = lane; i < 256; i += 32) {
-            const int r   = rb * 16 + i / 16;
-            const int col = cb * 16 + i % 16;
-            if (r >= mc) { continue; }
-            contrib[std::size_t(rt[r]) * slice_cols + n0 + col] = tile[i];
-        }
-        __syncthreads();
     }
     (void)top_k;
 }
@@ -1176,7 +1207,8 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
     const int gate_smem = mma16
                               ? (2 * kMchunk * (kBlock + 8) + 2 * 64 * (kBlock + 8)) *
                                         int(sizeof(half)) +
-                                    (mma16_rt ? 2 * 2 * kMchunk : 2 * kMchunk) * int(sizeof(int))
+                                    (mma16_rt ? 2 * kRtMaxPass * kRtRoutes : 2 * kRtRoutes) *
+                                        int(sizeof(int))
                               : (2 * kNtile * kTileStride + 2 * kMchunk * kTileStride) *
                                         int(sizeof(float)) +
                                     2 * kMchunk * int(sizeof(int));
@@ -1339,7 +1371,7 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
             const dim3 grid(experts, mma_tiles);
             const int mma_smem = (2 * kMchunk * (kBlock + 8) + 64 * (kBlock + 8)) *
                                      int(sizeof(half)) +
-                                 2 * kMchunk * int(sizeof(int));
+                                 kRtMaxPass * 2 * kMchunk * int(sizeof(int));
             static bool down_mma_attr = [] {
                 (void)cudaFuncSetAttribute(
                     reinterpret_cast<const void*>(&down_mma16_kernel<DT>),
