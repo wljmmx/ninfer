@@ -6864,3 +6864,63 @@ smem）或对长尾专家加"权重保持"特殊路径是下一档；另一条�
   super-pass 结构、对应 smem meta 计价；默认生效（不新增 env；该路径本就只在 grouped prefill 下使用），
   **不改变任何数值契约**；
 - 回退口径：若后续窗口发现数值或性能问题，回退 SHA 为本节提交的父提交。
+
+## 185. 单 chunk QSA 的病理定位：工作量和两 chunk 相同，慢在 splits=1 的单链（round 169）
+
+§183.3 把 chunk 4096 的 QSA 爆炸归给"全前缀 queries"，但没有区分"选中更多键"与"同样的活干得更慢"。
+新增 `NINFER_QSA_COUNTS=1`（sparse_gqa_launch.cu，默认关）后可以采样每个 query 的选中 blocks：
+
+| 配置 | counts 采样（T=4021 单 chunk / T=1973 第二 chunk） |
+|---|---|
+| chunk 2048 的第二 chunk | 全部 512（2048 keys） |
+| chunk 4096 单 chunk | `[0 0 0 1 125 251 502 512 512]` ⇒ `min(512, (position+1)/4)` |
+
+按选中 blocks 总量算：chunk 4096 = Σ min(512,(p+1)/4) ≈ 250 × 4021 ≈ 1.0M；chunk2048 第二 chunk =
+512 × 1973 ≈ 1.0M —— **两者工作量相同**，但引擎侧 launch 时间相差 50×（136–152 ms vs 2.6–3.0 ms）。
+
+### 185.1 病根在 plan 的 splits=1 单链
+
+`sparse_gqa_plan` 对 prefill 默认 `prefill_splits=1`（`plan={splits=1 partial=0}`）。在 chunk 4096 上：
+
+| 臂 | 引擎侧 QSA 时间/launch | 4K prefill |
+|---|---|---|
+| 默认（splits=1） | **136–152 ms** | 1.66k |
+| `NINFER_QSA_PREFILL_SPLITS=2`（partial=1） | **8.9 ms（16×）** | **4.56k** |
+| `NINFER_QSA_PREFILL_SPLITS=4` | 10.5 ms | 4.53k |
+| `NINFER_QSA_LOAD=1`（in-place） | 14.4 ms | 4.35k |
+
+⇒ 该内核在"一个 query 的整段 support 由一条 CTA 链走完"时是延迟受限的；把 support 拆成 2 个 CTA
+（online-softmax partial + merge）即恢复一个数量级。chunk 2048 的第二 chunk 之所以快，是因为它的
+`counts == complete`（整前缀全选，地址走 ordinal 顺序）；一旦 chunk 自身从 position 0 起（单 chunk），
+前一半 query 的 support 是"截断的全前缀"，同一条链要处理长度不同的 support，链更长。
+
+### 185.2 单 chunk 仍然不划算（本窗）
+
+即使 QSA 修到 8.9 ms/launch，`chunk 4096 + splits2` 的 4K prefill 只有 **4.56k**，低于 chunk 2048 的
+5.65–5.83k。为排除窗口因素又做了三次 nsys 对照（`chunk4096+splits2` ×2、`chunk2048` ×1）：
+
+| 运行 | QSA 总时间（nsys） | gate/up | down |
+|---|---|---|---|
+| chunk 2048（参考） | 32.3 ms（3.2/launch） | 294.8 ms | 160.3 ms |
+| chunk 4096 + splits2（两次） | **3169.7 / 3193.3 ms（~317/launch）** | 475.8 / 486.5 ms | 152 / 151.8 ms |
+
+但同一配置在引擎侧 `[qsa-time]` 只有 8.9 ms/launch ⇒ **nsys 本身把 splits2 路径拖慢了 ~35×**，其 MoE 数字
+同样不可信（该 run 整体被拖慢）。结论以引擎侧端到端为准：**chunk 2048（5.8k）> chunk 4096+splits2（4.56k）**，
+单 chunk 暂不采用；"单 pass 省一次 decode"的 MoE 收益需要在不受 nsys 干扰的窗口里用别的方式量化。
+
+### 185.3 顺带确认的两个事实
+
+1. `NINFER_QSA_ARGS` 的指针/步长字段在单 chunk 与 chunk2 之间完全一致（页步长 256/16384/32768、
+   table_stride 128、selected_cap 512、vector=1）⇒ 慢的不是内存布局或参数；
+2. nsys 与引擎侧的 QSA 时间仍会相差 10–20×（同配置 nsys 194 ms vs 引擎 8.9 ms），再次说明 **nsys 在这台
+   box 上对 QSA 窗口不可信**，QSA 相关结论只认 `[qsa-time]`；MoE 内核计时也会被退化窗放大，跨窗口的
+   kernel 对照要标 "degraded window"。
+
+### 185.4 下一步
+
+1. 在健康窗内做 chunk 4096+splits2 vs chunk 2048 的**同窗 kernel 级** MoE 对比（重跑 nsys 直到
+   `[qsa-time]` < 5 ms/launch，或直接以 `[qsa-time]` 作为窗口判据）；
+2. 若单 pass 的 MoE 确实能省下 ~1 次 decode（预期 gate/up −120 ms、down −60 ms），则再把
+   `PREFILL_SPLITS=2` 的数值契约验证补上（splits 改变 online-softmax merge 顺序，需重跑 24-id/PPL /
+   长 prompt ids），通过后 chunk 4096 + splits2 可能到 6.5–7k；
+3. 否则维持 chunk 2048（当前 5.8k），把精力放回 MoE decode 的下一档（§184.4）与非 MoE 的 237 ms。
