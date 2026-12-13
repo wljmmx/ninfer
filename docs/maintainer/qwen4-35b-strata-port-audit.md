@@ -9209,3 +9209,19 @@ recurrent pass 需要的是 `1 × 基础槽位数`，而不是 12/4：
   （8 tokens `760 1156 12134 914 3766 866 3296 466`；24 tokens 已记录）。
 - 已知未完成：QSA 层（core 内每 4 层一个）per-pass KV/state 槽位尚未隔离（当前仍共享→数值未最终对齐）；
   coda 的 `cd_omega` 对本适配器为 1.0（门控不改变数值），`bypass_effort_off` 策略待接。
+
+## 248. T=2 loop 的性能账（真实 adapter，4K prompt）（round 248）
+
+CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）：
+
+| 路径 | prefill | decode | decode t/s |
+|---|---|---|---|
+| bypass T=1 | 739 ms | 510 ms | 60.8 |
+| experiment T=2 | 984 ms | 738 ms | **43.4** |
+
+- prefill +33%、decode −29%（即 43.4 vs 60.8），与"core 层从 16 层变成 16×2、整体 40→56 层（+40%）"
+  的物理预期一致，没有异常放大；
+- 说明 loop 前向的数据面（R 捕获/写回、mixer、56 次 LoRA 钩子、f32 R 转换）开销在合理范围，
+  后续优化目标是让这些辅助操作与主计算重叠。
+- 备注：bypass 的 60.8 tok/s 低于无 adapter 时的 69.6 tok/s（窗口差异或 adapter 加载后的额外开销），
+  后续用 warm bench 复核；当前 loop 关闭路径 24-id 仍逐位不变。
