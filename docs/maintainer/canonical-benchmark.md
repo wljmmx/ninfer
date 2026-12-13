@@ -81,6 +81,14 @@ build-win\apps\ninfer-perplexity.exe <artifact> --text .temp\p48\ppl_text.txt ^
 
 Re-verified 2026-12-13 (round 15) on the rebuilt binaries.
 
+## 5b. 128K capability smoke (no env)
+
+Both artifacts still carry the 128K context target: with `--max-context 131072` the engine plans a
+2217 MiB device KV (2048 pages) and keeps the expert pool at 21007 MiB (precision,
+unslotted 5233/30720); both artifacts answer a prompt at that setting (2026-12-13 round 19). Decode
+there is slower by design (attention grows with context): precision 54.7 tok/s, q4native 171.3 tok/s
+on a short prompt.
+
 ## 6. Clock-window protocol (required)
 
 The card boosts in windows: the same command measured 8-12% apart across sessions and occasionally

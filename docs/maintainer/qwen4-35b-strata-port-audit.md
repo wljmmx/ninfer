@@ -8358,3 +8358,38 @@ chunk 扫描在 q4native 上重复了 precision 的结论（同窗口 bench pp40
 | (a) precision 4K prefill ≥9k + decode ≥180 | **未达成**：bench 6.93k / 84.1（CLI 5.30k / 69.6）；需内核移植（decode_mv + moe_fused），非配置可解 |
 | (b) q4native 达标 | **达成**：bench 12.17k / 184.0（CLI 9.77k / 148.0 @4K ctx），门禁逐位 |
 | (c) 三入口无 env 一致、可复现 | **达成**：规范文档 + 门禁 + 口径说明（本轮的 CLI/bench 数字可直接互相对照） |
+
+## 220. 128K 能力冒烟 + 最终一致性核对（round 204）
+
+### 220.1 128K 能力（无 env，`--max-context 131072`）
+
+| artifact | 计划 | 结果 |
+|---|---|---|
+| precision | KV 2048 pages / 2217 MiB；expert pool 21007 MiB（unslotted 5233/30720） | 正常启动/生成；decode 54.7（短 prompt） |
+| q4native | 同上 KV | 正常启动/生成；decode **171.3**（短 prompt，128K context） |
+
+chunk 4096 默认在 128K 下也正常（`resolved prefill chunk=4096 KV=131072 tokens`）。
+
+### 220.2 最终一致性核对（四个二进制重建于 2026-12-13 19:53）
+
+- serve 冒烟：precision（无 env）请求 439 ms、q4native 183 ms，均正常返回；
+- 门禁：precision 24-id/PPL `14.093349`/4K ids；q4native 24-id/PPL `14.046418`/长上下文
+  `overall 3999 3.107838 22.372624`——全部逐位；
+- bench/CLI 无 env 数字（同窗口）：
+  - precision pp4096 **6,929** / tg128 84.1；CLI 5.30k / 69.6
+  - q4native pp4096 **12,169** / tg128 184.0；CLI 9.77k / 148.0（4K ctx）
+  - 128K context 下 decode：precision 54.7、q4native 171.3
+
+### 220.3 目标达成度（最终）
+
+| 目标 | 状态 |
+|---|---|
+| (a) precision 无 env 4K prefill ≥9k、decode ≥180 | **未达成**（6.93k / 84.1；CLI 5.30k / 69.6）。差距来源已量化：prefill 需 Strata moe_fused 级内核（每值指令数约 2× 差距），decode 需 decode_mv 内核族 + graph 捕获；且 128K + 全专家驻留受 24 GB 物理约束（§205） |
+| (b) q4native 无 env 达标 | **达成**（12.17k / 184.0；128K 下 171.3） |
+| (c) 三入口一致、可复现 | **达成**（规范文档、口径、门禁、窗口协议、冒烟全部核对） |
+
+### 220.4 结论
+
+本轮把可交付的部分做齐：无 env 默认（§201/§217/§219）、三入口规范（canonical-benchmark.md）、
+两 artifact 门禁逐位、128K 能力保留。precision 线的 9k/180 需要一项跨会话的内核移植立项，
+不是配置/小调可以补上的（证据链 §190–218）。
