@@ -8921,3 +8921,43 @@ precision 24-id / PPL `14.093349`；q4native 24-id / PPL `14.046418` / 长上下
    ~0.39–0.42 s → **9–10k**；
 4. 判据：warm bench pp4096 配对 A/B；门禁 24-id/PPL 逐位不变（只是取数路径，算术不变）。
 
+
+## 233. 预填 staging 原型实测中性：prefill 瓶颈不是 host alias 读，是 K-quant dequant 内核的 57 GB/s（round 233）
+
+### 233.1 staging 原型（env `NINFER_GGML_PREFILL_STAGE=1`，默认关）
+
+在 `launch_grouped_prefill` 入口把 host-resident 专家拷到 Device scratch（160 MiB 惰性分配），
+再把 `host_codes/host_offsets` 指向 scratch，kernel 不改、算术不变。
+
+配对 warm bench pp4096：
+
+| 配置 | pp4096 |
+|---|---|
+| base | 6,922 / 6,897 |
+| staging | 6,866 / 6,893 |
+
+MoE 分项（`[moe-time]`，40 层 gate_up+down）：base 379.9 / 350.8 ms，staging 364.7 / 364.8 ms —— 噪声内。
+**结论：host alias 读不是 prefill 瓶颈；§232 的"0.26 s 来自 10.9% host 读"推断被本轮推翻。**
+
+### 233.2 修正后的瓶颈判断
+
+同样每 chunk 读完全部专家字节（~19.8–20.5 GiB）：
+
+| artifact | 内核 | pp4096 | 每层 MoE 有效带宽 |
+|---|---|---|---|
+| q4native | groupwise int8 MMA | 12,176 | ~134 GB/s |
+| precision | K-quant → f16 dequant + MMA16 | 6,900 | **~57 GB/s** |
+
+差距在 dequant/MMA 内核效率（2.3×），不是取数路径。要 9k 必须改 mma16 K-quant 内核本身
+（这正是 §181 内核移植目标里"预填 moe_fused 参考实现"的部分），或提高其 tile/occupancy 效率。
+
+### 233.3 保留的代码
+
+staging 原型保留为 env-gated（默认关闭，不影响任何默认路径与门禁），文档记录为负结果，
+后续 kernel 层的 staging 若需要可复用该 scratch 机制。
+
+### 233.4 下一步
+
+1. mma16 K-quant prefill 内核优化：route/column tile、smem 双缓冲、dequant 向量化；
+2. 若内核改造短期不可得，评估 q4native 式 int8 专家内核能否用于 K-quant（需要 dequant 前置层）；
+3. 并发/服务侧目标已达成（q4native c=8、precision c=8），继续守住门禁。
