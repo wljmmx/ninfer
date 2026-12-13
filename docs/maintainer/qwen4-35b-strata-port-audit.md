@@ -6766,3 +6766,38 @@ decode/调度而不是带宽。
 3. 非 MoE 的 237 ms 里 q8（69.5）、hc（48.4）、QSA（39.4）为下一梯队，合计 ~157 ms；
 4. 9k 需要 1+2 同时成立（MoE ≤330 且非 MoE ≤120）；只做其中一项最好到 5–6k。若两轮内无法同时
    推进，应在 §179.1 的五项里重新排序（MoE 分组/job 重写与 QSA fp8-KV 内核是其中两项）。
+
+### 183.7 更正：单 chunk 并不能砍 MoE decode —— route tile 上限是 64（同日追加）
+
+§183.3 推测"单 chunk（4096）能把 MoE 权重 decode 砍半"。nsys 对 chunk 4096 直接测量后该推测**不成立**：
+
+| chunk 4096（单 pass，4022 token） | 总时间 | instances |
+|---|---|---|
+| `gate_up_mma16_rt<0>`（Q4_K） | 279.9 ms | 24 |
+| `gate_up_mma16_rt<1>`（Q5_K） | 211.3 ms | 16 |
+| gate/up 合计 | **491.2 ms** | 40 |
+| down 合计（Q6_K+Q5_K） | 289.9 ms | 160 |
+| QSA sparse | **3127.2 ms / 10 launch = 312.7 ms/launch** | 10 |
+
+- chunk 2048（两 pass）gate/up = 418.9 ms / 80 launch；chunk 4096 = 491.2 ms / 40 launch。**单 pass 并没有
+  更快**：`gate_up_mma16_rt` 的权重 decode 按 `kRoutes(32) × kMaxPass(2) = 64 routes` 摊销，单 chunk 下
+  每个专家的 routes ≈ 4022×8/256 ≈ 126 > 64，于是走 **2 个 super-pass = 两次权重 decode**，总量与两个
+  chunk 的两次 decode 相同，还多付了第二个 super-pass 的尾部浪费（491 vs 419，+17%）；
+- down 同理没有收益（289.9 vs 271.4）；
+- QSA 在单 chunk（全前缀 4021 queries）这次是 **312.7 ms/launch**（比 §183.3 记录的 132–148 ms 更差），
+  单 chunk 端到端因此只有 1.6k；
+- ⇒ 要兑现"一次 decode 服务更多 routes"，必须把 `kMaxPass` 从 2 抬到 4（128 routes/decode，寄存器代价约
+  +32 regs，仍在 255 内，且每个 route 的 K 累加顺序不变 ⇒ 可保持逐位精确）。但该改动**只在 routes/expert
+  >64 时生效**（即 chunk >2048），而 chunk >2048 目前被 QSA 全前缀爆炸阻断；收益上限也只是 decode 的一半
+  （gate/up 491→~330、down 290→~220），wall 约 0.87 s ≈ 4.6k，仍不到 9k。因此它属于"QSA 修好后的
+  附带优化"，不是主攻方向。
+
+### 183.8 本轮方向调整：回到分组/流水线结构（MoE 分组 job 重写）
+
+上面两节把"配置/调度层"的余地算完了：chunk 2048 最优、单 chunk 不省 decode、环境开关无增益、packed-code
+单点内核（§181/§183.5）慢 19%。真正的差距是 MoE 695 ms vs 其带宽下界 ~37 ms（19×），而 q4native 的
+**grouped/persistent 结构**在同一台机器上把 4K MoE 做到 ~83 ms（8.4×）。所以下一阶段按 §179.1 的第 3 项
+（MoE 分组/job 结构重写）落地：保留 K-quant 权重与 §183 的 f16 数值契约，把 q4native 的
+job 表 + persistent CTA + cp.async 多级 staging + 融合 SwiGLU 结构搬到 GGML 分组预填路径。
+已按该规格启动实现（新文件 + env 开关，默认关；gate/up 先行，目标 kernel 级 gate/up 从 418.9 ms 降到
+<350 ms，24-id/PPL 逐位）。结果（正或负）会在下一节记录。
