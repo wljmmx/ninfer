@@ -8996,3 +8996,47 @@ staging 原型保留为 env-gated（默认关闭，不影响任何默认路径�
      `set_loop_bypass(bool)`（运行期间可切换全局开关），并给 KV/prefix cache 加 `loop_key` 隔离；
 4. 门禁：loop 关闭时所有现有门禁逐位不变；loop 开启时用同一 prompt 校验 T=1/T=2 输出差异符合预期
    （有真实 adapter 后可对 Strata 参考输出）。
+
+## 235. Loop 集成蓝图：Strata v3（gated_workspace）的全部钩子点已定位（round 235）
+
+参考实现为 `strata-0229` 的 v3 loop（不是 q4lite 的旧 dual_coda 版本，适配器是 HF v3 格式：
+`coda.N.linear_attn.*`、`mlp.gate`、`shared_expert.*`，sidecar json: arch=qwen4_exp, core 16..32, coda 8,
+mixer_rank=entry_rank=128, lora_rank=16, alpha=32）。
+
+### 235.1 需要移植的 API（`kernels/cuda/loop_adapter.cu` 已移植进 `src/ops/loop/`）
+
+| 函数 | 作用 |
+|---|---|
+| `build_loop_schedule(n_layers, qsa_interval, core_start, core_end, bypass)` | 生成 `LoopStep` 序列（含 per-pass `gdn_slot`/`qsa_slot`、save_anchor_before/after、save_mprev_after、run_workspace_entry、run_cross_pass_mixer、materialize_after、pending_before） |
+| `loop_workspace_entry(anchor, mprev, R, pass, T, ctx)` | pass 首个 core step：R 从 anchor 重建（4-stream RMSNorm + RMS-matched 插值 + 低秩 gate） |
+| `loop_cross_pass_mixer(R, mprev, R, pass, core_step, T, ctx)` | 每个 core step 前：4-stream grouped RMSNorm + 低秩 delta + delta_kappa |
+| `loop_lora_add(x, N, y, out, pass, layer, target, T, ctx)` | 15 种 target 的 LoRA：`kGdnQkv/Z/A/B/Out`、`kQsaQ/K/V/O`、`kMoeGate`、`kShGate/Up/Down`、`kAttn`、`kMlp`；`_f16` 变体用于 f16 输出；`loop_lora_add_gated` 用于块输出 |
+| `loop_tap_pass(stp, adapter, bypass)` | 判断该 step 是否要写 anchor/mprev/R |
+| `loop_cd_fill_omega` / `loop_think_state_after` | LoopCD-Hidden 的 per-token `cd_omega` 与 `<think>` 状态推进 |
+
+### 235.2 钩子点（Strata `prefill.cpp` 实测位置，对应我们的 `run_layers`）
+
+1. 每层 mixer 之后：GDN 路径在 `qkv / z / a / b / out` 输出后、QSA 路径在 `K / V / Q / O` 输出后；
+2. MoE 之后：router `logits`（kMoeGate）、shared expert `gate/up` 输出与 `down` 输出；
+3. 4-stream residual `R`（fp32 `[N, hc*D]`）在 core 层之间搬运：anchor 在 core_start 前、mprev 在 core_end 后；
+4. coda（32..39）LoRA 输出乘 `cd_omega[l]`（`<think>` 区间生效，`loop_cd_thinking`）；
+5. loop 开启时需要 `need_mixed_f32`：hook 的 x 输入用 f32 的 HC-mixed 块输入（我们的 hc 目前是 bf16）。
+
+### 235.3 状态与调度改造
+
+- `LoopStep::gdn_slot/qsa_slot`：core 层需要 per-pass state slot（strata 在 SessionState 里
+  `+(T-1)*12` GDN、`+(T-1)*4` QSA）；我们的 StateImage 需要扩展 `core_layers x (T-1)` 的 slots，
+  prefill/decode/verify 三处都要按 pass 选择 slot；
+- bypass（T=1）必须逐位等价当前输出（Strata 的 CUDA graph 懒捕获同理：T=1 单独 bank）；
+- KV/prefix cache 需要 `loop_key=(passes, cd_omega, cd_thinking, think_ids)` 隔离。
+
+### 235.4 运行期开关（用户要求）
+
+- CLI：`--loop-adapter FILE --loop-passes N --loop-cd-omega F --loop-cd-thinking --loop-cd-think-ids A B`；
+- serve 请求字段：`loop_passes`（1=旁路 / N=加载深度）、`loop_cd_omega`、`loop_cd_thinking`；
+- 引擎控制面：`set_loop_bypass(bool)`（运行期间切换全局开关，不重启），状态进 `engine_info`。
+
+### 235.5 状态
+
+- 本轮仅完成蓝图与钩子点盘点；`src/ops/loop/` 已可编译（提交 01608ac4a）；
+- 下一轮开始 `run_layers` 拆层 + LoopStep 预填集成（先 bypass 零开销，再 T=2）。
