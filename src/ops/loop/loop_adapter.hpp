@@ -293,6 +293,11 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
 /// No-op if no LoRA is registered for `(pass, layer, target)`.
 void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64_t layer, LoopTarget target,
                    int n_tok, void* stream);
+/// Same LoRA add for bf16 activations (this port's layer tensors): the incoming activation is
+/// converted to fp32, the delta is computed by the fp32 kernels (same order), and the result is
+/// added back through bf16 rounding. No-op when no LoRA is registered for (pass, layer, target).
+void loop_lora_add_bf16(const void* x_bf16, int x_ld, void* y_bf16, int y_ld, int pass,
+                        int64_t layer, LoopTarget target, int n_tok, void* stream);
 
 /// Same as `loop_lora_add`, reading IEEE FP16 (`uint16_t`) activations `x_f16` (used by prefill GEMM path).
 void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int pass, int64_t layer,

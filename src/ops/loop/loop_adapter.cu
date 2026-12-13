@@ -1850,3 +1850,98 @@ bool loop_residual_roundtrip_ok(cudaStream_t stream) {
     return ok;
 }
 }  // namespace ninfer::loop
+
+namespace ninfer::loop {
+
+// ------------------------------------------------------------------------------------------------
+// bf16 activation I/O for the LoRA hooks. This port's layer tensors are bf16; the loop kernels are
+// fp32. The delta itself is computed in fp32 (same kernels, same order as the f32 path), so the only
+// difference is the conversion of the incoming activation and the rounding of the added result.
+// ------------------------------------------------------------------------------------------------
+namespace {
+
+__global__ void k_bf16_to_f32_strided(const __nv_bfloat16* src, int src_ld, float* dst, int rows,
+                                      int cols) {
+    const long long total = static_cast<long long>(rows) * cols;
+    const long long idx   = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) { return; }
+    const int r = static_cast<int>(idx / cols);
+    const int c = static_cast<int>(idx % cols);
+    dst[idx]    = __bfloat162float(src[static_cast<long long>(r) * src_ld + c]);
+}
+
+__global__ void k_add_f32_to_bf16_strided(const float* src, __nv_bfloat16* dst, int dst_ld,
+                                          int rows, int cols) {
+    const long long total = static_cast<long long>(rows) * cols;
+    const long long idx   = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) { return; }
+    const int r = static_cast<int>(idx / cols);
+    const int c = static_cast<int>(idx % cols);
+    __nv_bfloat16& at = dst[static_cast<long long>(r) * dst_ld + c];
+    at = __float2bfloat16(__bfloat162float(at) + src[idx]);
+}
+
+// Scratch for the conversion: one f32 activation buffer and one f32 delta buffer, grown on demand.
+struct Bf16Scratch {
+    float* x  = nullptr;
+    float* dy = nullptr;
+    long long x_cap = 0, dy_cap = 0;
+};
+Bf16Scratch& bf16_scratch() {
+    static Bf16Scratch scratch;
+    return scratch;
+}
+
+bool ensure_float(float** ptr, long long* cap, long long want) {
+    if (*cap >= want) { return true; }
+    if (*ptr != nullptr) { (void)cudaFree(*ptr); *ptr = nullptr; *cap = 0; }
+    if (cudaMalloc(reinterpret_cast<void**>(ptr), static_cast<std::size_t>(want) * sizeof(float)) !=
+        cudaSuccess) {
+        (void)cudaGetLastError();
+        *ptr = nullptr;
+        return false;
+    }
+    *cap = want;
+    return true;
+}
+
+bool lora_bf16_pair(const char* tag, int pass, int64_t layer, LoopTarget target,
+                    const LoopLoraPair*& pair_out) {
+    (void)tag;
+    pair_out = loop_adapter().lora(pass, static_cast<int>(layer), target);
+    return pair_out != nullptr && pair_out->valid();
+}
+
+}  // namespace
+
+void loop_lora_add_bf16(const void* x_bf16, int x_ld, void* y_bf16, int y_ld, int pass,
+                        int64_t layer, LoopTarget target, int n_tok, void* stream) {
+    const LoopLoraPair* pair = nullptr;
+    if (!lora_bf16_pair("", pass, layer, target, pair) || x_bf16 == nullptr || y_bf16 == nullptr ||
+        n_tok <= 0) {
+        return;
+    }
+    auto* cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    auto& scratch     = bf16_scratch();
+    if (!ensure_float(&scratch.x, &scratch.x_cap,
+                      static_cast<long long>(n_tok) * pair->in_dim) ||
+        !ensure_float(&scratch.dy, &scratch.dy_cap,
+                      static_cast<long long>(n_tok) * pair->out_dim)) {
+        return;
+    }
+    const int threads = 256;
+    const long long in_total  = static_cast<long long>(n_tok) * pair->in_dim;
+    const long long out_total = static_cast<long long>(n_tok) * pair->out_dim;
+    k_bf16_to_f32_strided<<<static_cast<int>((in_total + threads - 1) / threads), threads, 0,
+                            cuda_stream>>>(
+        static_cast<const __nv_bfloat16*>(x_bf16), x_ld, scratch.x, n_tok, pair->in_dim);
+    (void)cudaMemsetAsync(scratch.dy, 0, static_cast<std::size_t>(out_total) * sizeof(float),
+                          cuda_stream);
+    loop_lora_add(scratch.x, pair->in_dim, scratch.dy, pair->out_dim, pass, layer, target, n_tok,
+                  stream);
+    k_add_f32_to_bf16_strided<<<static_cast<int>((out_total + threads - 1) / threads), threads, 0,
+                                cuda_stream>>>(scratch.dy, static_cast<__nv_bfloat16*>(y_bf16), y_ld,
+                                               n_tok, pair->out_dim);
+}
+
+}  // namespace ninfer::loop

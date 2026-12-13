@@ -9167,3 +9167,16 @@ recurrent pass 需要的是 `1 × 基础槽位数`，而不是 12/4：
   - `NINFER_LOOP_EXPERIMENT=1`：**T=2 路径 exit=0，完整生成**（8 tokens），并打印明确的实验警告：
     仅 mixer/per-pass GDN 槽位生效，LoRA/coda 钩子未接，输出不是训练后的 looped 模型。
 - 下一项：把 15 类 LoRA 钩子（bf16 输出适配）与 coda/cd_omega 接入，之后才可能与 Strata 参考数值对齐。
+
+## 245. LoRA 钩子的 bf16 数据面（round 245）
+
+本端层内激活是 bf16，而移植的 loop LoRA 内核消费 fp32。新增 `loop_lora_add_bf16`：
+
+- 入口按 `(pass, layer, target)` 查表，无 LoRA 直接 no-op；
+- x（bf16，可带行 stride）→ fp32 scratch → 调用 fp32 LoRA 内核（同样的 GEMM 顺序）→ delta 加回
+  bf16 y（行 stride 保留），差异仅 bf16 舍入；
+- scratch 双缓冲（x/delta）按需增长，预填大 chunk 也只占几十 MB。
+
+验证：`ninfer` 构建通过；默认路径 24-id 逐位不变；adapter+experiment 的 T=2 路径仍 exit=0。
+下一项：把钩子接到层体内（GDN qkv/z/a/b/out、QSA K/V/Q/O、MoE router、shared expert、块输出），
+再接 coda/cd_omega；接完后才做与 Strata 的数值对照。
