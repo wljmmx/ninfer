@@ -8446,3 +8446,51 @@ artifact，不是驻留收益。因此 decode 的瓶颈是 kernel 执行（memor
 2. 判据仍是 warm bench tg128 的同会话配对 A/B（本轮已验证 CLI/nsys 数字不可靠）；
 3. 先用 v2 内核做 split-K 原型（不动数值：每行 K 分段累加后 f32 归约，需确认与 24-id/PPL 门禁的
    数值一致性），成功后再把 DM 结构接到更快的数据通路上。
+
+## 222. decode MLP 改造第一轮：wide-load（位相同）中性、split-K 更慢、合法 tiling 无收益（round 222）
+
+### 222.1 重要陷阱：很多"提升"是无效配置在跳行
+
+v2 的 gate/up 与 down token 内核都有"tile 必须等于/整除 warps"的隐含约束：
+- gate/up：`rows_w = tile / warps`，`tile < warps` 时 **rows_w=0，一行都不算**；
+- down：`d = d0 + warp`，`tile > warps` 时只算前 warps 行，其余行**不计算**（旧值残留）。
+
+所以此前看到的 `UP_TILE=4`（+36%）、`DOWN_TILE=16/32/64`（+6~9%）全是**跳行造成的假加速**；
+证据：`UP_TILE=4` 下 24-id 生成全 0。已作废这些数字。
+
+合法组合（tile 为 warps 的整数倍/不超 warps）实测：up_thr512_t32 83.05、up_thr128_t8 81.84、
+dn_thr512_t8 83.69、dn_thr256_t4 83.48，对应 base 82.96–83.35 —— 全部无收益。
+
+### 222.2 split-K gate/up 原型（env: `NINFER_GGML_DECODE_SPLITK=2/4/8`）
+
+K 按 split 切给多个 CTA（grid.y = routes×split），f32 部分和写入临时 buffer，combine kernel 按 split
+升序累加后做 SiLU(g)*u。数值正确性：PPL 仍 `14.093349`（prefill 路径不变）；24-id 改变（decode 求和
+顺序变化，属已批准的 decode 数值契约变更，需记录新基线）。
+
+| 配置 | tg128（同会话配对） |
+|---|---|
+| base | 84.38 / 83.95 |
+| splitk=2 | 82.60 / 82.70（-2%） |
+| splitk=4 | 79.44（-5%） |
+| splitk=8 | 73.00（-13%） |
+
+结论：多出的 CTA 与 combine launch 抵消了并行度收益，split-K 在当前规模下是负收益。
+
+### 222.3 wide-load 行点积（env: `NINFER_GGML_DECODE_WIDE=1`）
+
+把每 32-value 窗口用 int4 预取到寄存器，再执行**逐值相同顺序**的 code/fmaf/sum —— 与标量形式逐位相同：
+
+- 门禁：24-id、4K ids、PPL `14.093349` 全部逐位不变（验证通过）；
+- 速度：base 83.64 / 83.91 vs wide 83.54 / 83.64 —— **中性**（编译器/缓存已掩盖逐字节读的延迟）。
+
+### 222.4 graph 旋钮
+
+`NINFER_LAYER_GRAPH` / `NINFER_FREEZE_GRAPH` / `NINFER_DECODE_GPU_GRAPH=0/1` 全部 83–84，无变化。
+
+### 222.5 结论与下一步
+
+结构层面（tiling/线程数/split-K/wide-load/graph）都无法把 decode 从 ~84 拉起来，说明 v2 内核耗时不是
+这些"显式"瓶颈。下一步（下一轮）：
+1. 让 decode 走 **grouped MMA 内核**（放宽 `tokens>=47` 条件、tokens=1 时 routes=tokens*top_k=8）：
+   grouped 路径是 tensor-core 的，若可行可能直接绕开 token-path 的低效；
+2. 同时用 kernel 级微基准（同进程内计时）把 gate/up/down/dense 的真实耗时分离开，确认下一步该动哪块。
