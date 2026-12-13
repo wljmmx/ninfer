@@ -6589,3 +6589,41 @@ FullPrefix，数值不可交付）：
    (d) 若确认是内核结构问题（§144.4 的 per-query KV staging），并入 §179.1 第 2 项的新内核族；
 3. 在该问题关闭前，prefill 9k 的账没有意义（MoE 751 ms + dense 其余 250 ms 已 ≈1.0 s，QSA 正常时
    4K ≈4.1k 可达；9k 需要 MoE 与 QSA 同时减半，仍属结构性重排）。
+
+### 182.6 追查（同日追加）：异常只在"交付 artifact + fp8 KV + 8192 容量 + 128 页组"组合
+
+同配置对照实验（4K prompt、chunk 1536、host-leg、无 graph；除注明外均交付 artifact）：
+
+| 臂 | prefill | request |
+|---|---|---|
+| 交付 + fp8 KV + max-context 8192（128 页组，问题组合） | 712–733 tok/s | 5.5–5.6 s |
+| 交付 + `NINFER_QSA_FORCE_FULL=1`（dense attention，诊断） | **3.80k** | 1.1 s |
+| 交付 + **`--kv-dtype bf16`**（8192，128 页组） | **3.69k** | 1.1 s |
+| 交付 + fp8 KV + **`--max-context 4096`**（64 页组） | **3.15k** | 1.3 s |
+| q4native + 默认（无 host-leg，chunk 2048） | 11.1k | 0.36 s |
+| q4native + host-leg（chunk 2048 / 1536 / 1024） | 2.26k / 2.16k / 2.10k | 1.7–1.9 s |
+| q4native + host-leg + dense / slices2 / no-static-seats | 2.36k / 2.29k / 2.31k | 1.7–1.8 s |
+
+nsys 同窗口对照（同一 kernel、同一 instantiation
+`sparse_gqa_mma_kernel<fp8,16,1,true,Load::Staged,true,Slices=1>`，block=(32)，smem=20,640，regs=255）：
+
+| 运行 | instances | 均值/launch |
+|---|---|---|
+| 交付 + host-leg（4K, chunk1536） | 20 | **59.3 ms** |
+| q4native + host-leg（4K, chunk2048） | 10 | **2.64 ms**（默认配置下同为 2.64 ms） |
+
+⇒ 本机 GPU 正常（q4native 默认 11.1k 甚至高于历史 11.2k 记录）；host-leg 本身也不慢（q4native 在
+host-leg 下 sparse 内核仍是 2.64 ms）。**慢的只有"交付 artifact + fp8 KV + max-context 8192"这一组合的
+sparse 内核**：换成 bf16 KV 或把页组从 128 降到 64 就恢复 3.2–3.7k，说明问题在 **fp8 KV 的页表/页布局与
+该内核的交互**，而不是 GPU、host tier 或 MoE。
+
+下一轮取证顺序（建议）：
+1. 在 `launch_sparse_gqa` 加 env 门控打印 `SparseGqaArguments`（tokens/kv_heads/table_rows/selected 容量/
+   block_tables stride/vector_cache）与 `cache.k_pages/v_pages` 的指针、`cudaPointerGetAttributes` 结果，
+   交付 vs q4native 各跑一次对比；
+2. 对比两产物在 8192/fp8 下的 KV `[kv-plan]`/页组数（两产物日志当前只差 expert 池大小，KV 行数为
+   439 KiB/页组一致）；
+3. 若差异在 block/页表容量，检查 `selected.block_ids.ne[0]` 与 `a.table_rows` 是否让内核把每 query 的
+   循环从 64 block 放大（例如 128 页组下 valid_columns/table 行数翻倍）；
+4. 若确认是内核在 fp8 页布局下的访存模式问题，则并入 §179.1 第 2 项（QSA fp8-KV 新内核），并同时在
+   `--max-context 4096` 的可用配置上先做 4K 验收。
