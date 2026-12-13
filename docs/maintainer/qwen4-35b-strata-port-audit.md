@@ -7849,3 +7849,25 @@ per-token 预算不可用，故只用 precision 侧数据）。
 - 精确 profile 显示 precision 解码的最大单项就是 MoE token 解码（6.27 ms/token），没有"隐藏的低效"；
 - 需要用户在"A 保 128K 放弃指标 / C 改 KV 表示 / 换 int8 专家表示 / D 补 resident-KV leg"之间做决定；
 - HEAD 50c6aa615 + 本审计提交。
+
+## 207. 解码 dot 的"激活预转换"试验：中性偏负，已回退（round 191）
+
+针对 §206 的 6.27 ms/token：把 token 解码的 `ggml_decode_gate_up_kernel` 改成 CTA 内一次性把 x
+转成 float、并预计算每个 32-value group 的 x 和，行 dot 不再逐值转换/累加（`ggml_row_dot_v2_xf`
+与 `ggml_group_dot32_xf`）。理论上每值省 ~2 条指令，且 fmaf 顺序与求和顺序保持逐位一致。
+
+实测（precision artifact，无 env）：
+
+| 项 | 改前 | 改后 |
+|---|---|---|
+| 24-id / PPL / 4K ids | 逐位 | **逐位一致** |
+| CLI 4K decode（--max-new 64） | 70.9 | 71.5（噪声内） |
+| bench tg128 | 87.57 ± 0.08 | **79.71 ± 3.36** |
+| bench pp4096 | 5674.2 ± 6.8 | 5308.6 ± 102.2 |
+
+结论：编译器已经把"同一行集合上的 x 转换/求和"提到行循环之外，手工提升只增加 smem（4→8 KB）
+与寄存器压力，解码没有收益（tg128 反而更低）；pp4096 的差异属窗口噪声（该内核不参与预填）。
+臂已 `git checkout` 回退，HEAD 回到 `1577b5f73`。
+
+含义：§206 的判断加强——precision 解码已贴指令地板，逐值反量化的 ~4.5–6 ms/token 是表示层成本，
+不换表示（int8 激活）无法到 180 t/s。
