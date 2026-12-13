@@ -8289,3 +8289,35 @@ chunk（`options.prefill_chunk == 1024`，框架默认）且 `max_context >= 409
 
 - 无 env precision：预填 bench 6.31k（较 5.19k +21.8%），仍低于 9k 目标；decode 76.7/87 区间；
 - 规范文档 `docs/maintainer/canonical-benchmark.md` 已同步（默认 chunk、长上下文门禁、新数字）。
+
+## 218. 分组预填调优的负面/无效结果，以及 KQ_MMA 路径（round 202）
+
+本轮在 chunk=4096 基础上继续调 grouped prefill 的 tile 常量，结果两组都是负面或无效：
+
+### 218.1 kCols 扫描是结构性无效（重要，已回退）
+
+试着把 route-inner gate/up 与 down 的 `kCols`（每 CTA 的列 tile）从 64 降到 32/16/48，同窗口 bench
+一度显示 pp4096 6.32k→6.90–7.77k（+9~23%）。但读代码确认这是**越界/重叠写**：RT 内核的 warp 映射是
+`rb = warp>>2, cb = warp&3`，固定 4 个 col block × 16 列 = 64 列；`kCols<64` 时 `n0 + cb*16 + i%16`
+会写到相邻 tile（甚至越界），所以"更快"是写坏了数据而不是优化。
+
+- 已把 `kCols` 全部回退为 64/64、`kRtMaxPass` 回到 8；
+- 回退后门禁逐位复核：24-id、PPL `14.093349` 不变；bench pp4096 7,039–7,070（本窗口）正常；
+- 教训记入规范：这几个常量与 warp 映射绑死，不能作为调优旋钮随便改。
+
+### 218.2 合法旋钮的 A/B
+
+| 变体 | pp4096（同窗口） | 结论 |
+|---|---|---|
+| 基线（kRtRoutes=32，kRtMaxPass=8，kCols=64/64） | 7,039–7,070 | — |
+| kMchunk 8（kRtRoutes=16） | 5,260（另一窗口） | 明显更差 |
+| kMchunk 32（kRtRoutes=64） | 启动即 `cudaErrorInvalidValue` | 共享内存超限 |
+| kRtMaxPass 4 | 7,446（vs 基线 7,721 同窗口） | -3.6%，更差 |
+| `NINFER_GGML_GROUPED_KQ_MMA=1`（packed-code TC 路径） | **4,442–4,455** | 本 artifact 上明显更差，保持关闭 |
+
+### 218.3 现状
+
+- 合法默认配置：chunk 4096（§217，+21.8% 同窗口测量）+ 原 grouped prefill 常量（64/64、pass8）；
+- 本窗口 bench pp4096 约 7.04–7.07k（窗口不同会 ±10%，规范文档的 6.31k 是上一窗口的值）；
+- decode tg32/128 不变（83–87 区间），门禁全部逐位；
+- 距 9k 仍差 ~22–28%，剩余可行的只有"重写 kernel 映射/降低每值指令数"这类多周工程（或换表示）。
