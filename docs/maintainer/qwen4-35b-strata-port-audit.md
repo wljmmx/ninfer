@@ -7038,3 +7038,46 @@ Q6_K 的 down 行是 420 B（2×210 B block），只有 2 B 对齐，不能用 1
 2. 非 MoE 237 ms（q8 69.5 / hc 48.4 / QSA 39.4 / bf16 23.4 / q5 16.3 / GDN 16.7 / 杂项 23.9）；
 3. 测量纪律：本轮又见第三种退化（MoE host-stream 慢：gate/up 214–443 ms 而 QSA 正常），健康判据
    必须同时看 `[qsa-time]` 与 `[moe-time]`。
+
+## 188. 两个候选被同窗引擎计时否决：单 chunk 与 128 列 down（round 172）
+
+### 188.1 单 chunk 在向量化 decode 之后仍然更贵（引擎侧计时，6 次）
+
+§186 的"单 chunk 单 pass 更贵"是在旧 decode 下得出的，本轮用 `NINFER_MOE_PREFILL_TIME` 在**同一批
+健康运行**里复测（QSA 10.5–14.3 ms/launch、非 139 ms 的退化窗）：
+
+| 配置 | calls | gate/up | down | prefill |
+|---|---|---|---|---|
+| chunk 2048（当前默认，同窗对照） | 80 | 190–198 ms | 140–148 ms | 6.0–6.25k |
+| chunk 4096（单 pass）× 6 次 | 40 | **256.3 / 256.9 / 257.9 / 258.4 / 258.9 / 262.7 ms** | 154–160 ms | 4.30–4.77k |
+
+单 chunk 的 decode 次数本应只有一半，但 gate/up 仍比两 chunk 高 ~35%：routes/expert 126 使每个 CTA 的
+super-pass 内 route pass 从 2 升到 4，寄存器 255、1 CTA/SM 下这条 4-pass 链（act staging + mma 交替）把
+decode 省下的部分吃掉。⇒ 单 chunk 路线彻底关闭（与 decode 是否向量化无关）。
+
+### 188.2 down 的 128 列 CTA 更慢（已回退）
+
+动机：down 的 gated 行 staging 在 `hidden/kCols` 个列 tile 间重复，把 `kCols` 64→128 可把重复减半
+（32→16 份）。实现为每 warp 两个 16 列 tile、两个累加器，smem 85.5 KB 仍 1 CTA/SM。实测（4 次健康窗）：
+
+| 项 | kCols=64（默认） | kCols=128 |
+|---|---|---|
+| gate/up（对照） | 190–198 ms | 191–194 ms |
+| down（80 calls） | **140–148 ms** | **177–181 ms** |
+| 4K prefill | 6.0–6.25k | 5.69–5.82k |
+
+寄存器从 168 升到 255（无 spill）导致 ILP 下降，抵消了 staging 减少。臂已回退。
+
+### 188.3 其余零结果
+
+- `NINFER_MOE_RESIDENT=1`（跳过每层 ids 回读与放置）在更快 MoE 下仍中性（6,030/6,130 vs 5,800/6,130；
+  MoE 时间无差）——保留 opt-in，不改默认；
+- headroom 896 vs 768 的 A/B 依旧被 QSA/MoE 间歇退化污染，无法判定。
+
+### 188.4 现状
+
+- 健康样本 4K 交付预填 **5.90–6.25k**（本轮复测窗口偏 5.9k，上一轮 6.08–6.25k）；MoE ≈ **334 ms**
+  （gate/up ~192 + down ~143），非 MoE ~237，gap ~80；
+- 下一步的候选只剩：非 MoE 237 ms（q8 69.5 / hc 48.4 / QSA 39.4 / bf16 23.4 / q5 16.3 / GDN 16.7 /
+  杂项 23.9）与 MoE 内 act staging/occupancy 的进一步重排（smem 预算受限，单点实验已多次中性）；本轮
+  两臂否决后没有可提交的性能改动。
