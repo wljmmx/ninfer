@@ -8135,3 +8135,46 @@ graph 也就可捕获。128K 配置（KV 1832 MiB）仍会因内存不足走流�
 1. 实现 embedding/output_head 的 Host 驻留（权重加载策略 + 对应 gather/logits 内核的 host 指针路径）；
 2. 验证 8K 配置 unslotted=0 且 graph 捕获（`every_layer=true`），测 decode；
 3. 若仍不足 180，再按 §212 优化 down/hc/q5 与 A8（预填则另需 A8 MoE 内核）。
+
+## 214. 用 warm bench 复核 A8 decode：比 v2 慢 7–25%，MoE 内核是 latency-bound（round 198）
+
+`ninfer_bench`（warmup=1、4096 prompt、tg128、无 env）重测，方差极小：
+
+| 配置 | tg128 | 相对 v2 |
+|---|---|---|
+| v2（默认） | **87.4 ± 0.04** | — |
+| A8 gate/up+down | 80.9 ± 0.12 | -7.4% |
+| A8 + up_tile 8 + down_tile 4 | 76.8 ± 0.39 | -12% |
+| A8 + up_tile 8 + threads 512 | 79.5 ± 0.21 | -9% |
+
+### 214.1 为什么 dp4a 反而慢：两个内核都 latency-bound
+
+- v2：gate/up 672M 值/token × ~5 ops ≈ 3.4G ops / 3.6 ms ≈ 0.9T ops/s（峰值 82T，远不是吞吐瓶颈）
+  → 32 深 fmaf 依赖链 + 每 SM 仅约 8 warp；
+- A8：gate/up 168M dp4a / 3.9 ms ≈ 43G dp4a/s（峰值约 82G）→ 同样 latency-bound：8 深 dp4a 链、
+  每 lane 串行 group、无预取；grid 只有 (intermediate/32 × routes) = 16×8 = 128 CTA/layer，
+  即 8 warp/SM（12.5% occupancy）；
+- 结论：**要 180 必须按 Strata decode_mv 的结构重写**（16B 向量载入、每 lane 覆盖 2 个 sub-block
+  的 16 元素各 4 dp4a、R 行 ILP、prefetch、每 lane 固定 share + xor-butterfly 归约），
+  仅把 fmaf 换成 dp4a 不够。
+
+### 214.2 全驻留的边界（承接 §213）
+
+- `output_head` **不能**放 Host：decode 每 token 要算全词表 logits → 每 token 读 0.5 GiB；
+  `token_embedding` 可以（每步只读 1 行 2 KiB，省 ~0.5 GiB）；
+- 8K 窗口还差 ~1052 MiB；embedding offload（~500）+ KV 换更小表示（fp8→rk4v4 约省 270）仍差 ~280；
+- 外部占用 1527 MiB 中 ~1145 是桌面进程（nvidia-smi 空闲）；**headless 部署时这部分几乎为零**，
+  8K 全驻留（21368 vs 21320 MiB）即可成立 → graph 可捕获；当前桌面环境内无法验证。
+
+### 214.3 现状判断
+
+180 t/s = 5.55 ms/token 需要：dense ~3.2（带宽地板）+ MoE ~1.0（Strata 级内核）+ gap ~1（graph）。
+目前 14.2 ms = kernel 11.0（dense 3.6 + MoE 6.2 + 其它 1.2）+ gap 3.2。两个缺口都必须补，
+其中 MoE 内核重写是纯工程（Strata 源码可对照），graph 依赖全驻留（headless 环境可满足）。
+
+### 214.4 下一步
+
+1. 按 Strata `decode_mv` 结构重写 A8 gate/up 行函数（Q4_K/Q5_K），先做单 kernel microbench 对比
+   v2（warm bench tg128 作端到端判据）；
+2. 如果 headless/全驻留可在交付环境成立，做 embedding offload + graph 捕获验证；
+3. prefill 9k 需要另一套 MoE 预填 A8/MMA 内核（对照 Strata moe_fused_iq），与本条并行。
