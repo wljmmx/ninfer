@@ -7637,3 +7637,51 @@ q4native 两项均保持在其目标（~11k / ≥180）之上。
    q4native 的 11.5k/183.7；保持 K-quant 则物理上不可能；
 3. 如果保持 K-quant：把精力放在"无 env 默认 + 三入口一致 + 可复现脚本"上，并以 ~5.7k（bench 口径）
    / ~6.7k（serve chunk 口径）作为精密线的记录值。
+
+## 202. 修正：专家权重可全驻留 VRAM；现行配置差 ~1 GiB（round 186）
+
+用户指出 §200.3 的"专家不可能全驻留 VRAM"表述不对：精密线专家权重只有 20–21 GB，放得下；PLE
+等其它内容不占显存。本轮按这个前提重测内存/驻留，得到可执行的差距。
+
+### 202.1 现行驻留状态
+
+- 专家实际字节（按 per-bank 真实 stride 估算）：L0-15 1.90 MB/专家、L16-23 2.04 MB、L24-39 2.30 MB
+  → 全量约 **20.4 GiB**（不含 dense 权重 2.62 GiB、PLE 流式表）；
+- 默认（无 env）`[budget] experts: gpu=27688 (22821 MiB) unslotted=**3032** of 30720`：约 10% 的
+  专家条目被放在 host 侧，decode/prefill 每次要过 host 路径；
+- per-bank layout 已生效（`[pool] per-bank layout over 120 bank(s), widest stride 844 KiB`），
+  所以"槽位浪费"不是主因；差额来自**设备内存预算**。
+
+### 202.2 驻留/性能扫描（CLI，4K prompt，kv fp8，chunk 2048，`--max-new 64`）
+
+| 配置 | unslotted | 4K prefill | decode |
+|---|---|---|---|
+| 无 env 默认 | 3032 | 5.80k | 70.9 |
+| budget=20500, headroom=512 | 2088 | 6.14k | 78.5 |
+| budget=21000, headroom=256（graph 开） | 1776 | 6.24k | 83.0 |
+| budget=21000, headroom=256, **--no-cuda-graph** | 1776 | 6.95k | 97.0 |
+| **budget=21500, headroom=256, --no-cuda-graph** | **1776** | **7.07k** | **97.4** |
+| budget=21000, headroom=0, no-graph | 1460 | 4.37k（prefill 崩） | 81.9 |
+| budget=21000, headroom=128, no-graph | 1460 | 3.82k（prefill 崩） | 95.8 |
+
+关键点：
+1. 把预算从 19000→21500 MiB、headroom 从 768→256，驻留从 27688 提到 28944 槽（unslotted
+   3032→1776），4K prefill 5.80k→7.07k、decode 70.9→97.4（+37%）；
+2. `--no-cuda-graph` 在驻留相同的情况下再给 prefill +12%、decode +17%（streaming 布局里 graph
+   的窗口捕获对它是负收益）；
+3. headroom <256 会让 prefill 崩（已知 cliff），所以不能再靠压低 headroom 换驻留。
+
+### 202.3 距"全驻留"的差额
+
+要让 unslotted=0 还差 **1776 个专家条目 ≈ 1.0–1.2 GiB** 设备内存。可用来源（按可用性排序）：
+KV（8192 context 时 548 MiB）、dense 权重（2.62 GiB，q8 已量化）、sequence/workspace（181+226 MiB）、
+或预算公式里的 reserve；也可能通过把 max-context 降到 4096 释放 KV（代价是 8192 能力）。下一轮：
+1. 先做"全驻留"实验（例如 max-context 4096 / 更小 KV + 现有 budget），目标 unslotted=0；
+2. 全驻留后重测 prefill/decode；decode 的 ALU 粗算约 1.01G 值/token × ~6 指令槽 ≈ 4.5 ms
+   （≈220 t/s 上限），若去掉 host 往返 + 减少每 token 启动数，180 有望；
+3. prefill 9k 仍需降低 MoE 解码的每值指令数（K-quant dequant），与"全驻留"是两个独立杠杆。
+
+### 202.4 门禁
+
+在 budget=21500/headroom=256/no-graph 配置下复核：24-id 逐位、PPL `14.093349`、4K ids
+`760 1156 12134 914` 全部一致（驻留/图开关只改调度与放置，不改算术）。
