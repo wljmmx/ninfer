@@ -101,10 +101,10 @@ ranges below combine repeats):
 
 | artifact | bench pp4096 | bench tg128 | CLI prefill (4K) | CLI decode (4K ctx) | serve prefill (chunk) |
 |---|---|---|---|---|---|
-| precision | **6,313**（默认 chunk 4096；chunk 2048 为 5,185） | 76.7（chunk 2048 为 80.4） | 5.24k | 66-70 | ~6.0k |
-| q4native | 10,623-11,512 | 170.9-183.7 | 8.83k | 124.5 | not measured |
+| precision | 6,929（默认 chunk 4096；chunk 2048 为 5,185） | 84.1 | 5.30k | 69.6 | ~6.0k |
+| q4native | **12,169**（默认 chunk 4096；chunk 2048 为 11,413） | **184.0** | 9.77k | 148.0 | not measured |
 
-The q4native line meets its recorded targets in the healthy window (>=11.3k prefill, >=180 decode).
+The q4native line meets its recorded targets with the family default chunk (`>=12.1k` prefill, `>=180` decode) in a healthy window; the pipeline also keeps its long-context gate (`22.372624`) because the chunk default is scoped to the generation purpose (CausalScoring keeps the framework chunk, whose 4096 setting moved the long-context PPL by 0.0006).
 The precision line does not meet 9k/180: the measured ceiling under the current K-quant + f16 path is
 ~7.1k prefill / ~97 decode (audit sections 190-215), and closing that gap requires porting the
 upstream decode_mv / fused prefill kernel families rather than a configuration change.
