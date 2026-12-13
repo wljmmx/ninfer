@@ -3,6 +3,9 @@
 #include "core/device.h"
 #include "core/ggml_dequant.h"
 #include "ops/linear/ggml/ggml_block_decode.cuh"
+#include "ops/common/cuda/memory.cuh"
+#include "ops/common/cuda/mma.cuh"
+#include "ops/common/cuda/pipeline.cuh"
 #include "ops/common/numeric/convert.cuh"
 
 #include <cuda_bf16.h>
@@ -615,6 +618,283 @@ __global__ void gate_up_mma16_rt_kernel(const bf16* x, std::size_t x_col_elems, 
 }
 
 // ------------------------------------------------------------------------------------------------
+// K-quant packed-code tensor-core gate/up (opt-in, NINFER_GGML_GROUPED_KQ_MMA=1). CTA = (expert,
+// 64-column tile) of the mma16 path, but the original GGML K-quant codes stay packed in shared
+// memory: the 256-value block of every weight row is staged with cp.async into a double buffer, and
+// each warp decodes only the eight values per row its `mma.m16n8k16` A fragment needs, straight
+// into registers, immediately before the MMA. Nothing is materialised as an f16 weight tile, which
+// is what the mma16 path spends 67 KB of shared memory and ~64% of its cycles on (audit 117).
+// Activations are bf16->f16 staged once per 64-value K stage in the m16n8k16 B-fragment layout.
+// Warp w owns 16 of the 128 combined weight rows (w < 4 gate, w >= 4 the matching up rows) and all
+// live 8-token sub-tiles, so the SiLU(gate)*up pairing crosses warps through one f32 shared plane
+// at the end of the pass.
+//
+// Numerics (must stay bit-identical to gate_up_mma16_rt_kernel): the weight operand is
+// __float2half(d*float(sc)*float(q) - float(mn*m)) - the exact f32 affine expression of
+// decode_block_span, same shape, same rounding - the activation bf16->f16 conversion is the same
+// helper, and the f32 accumulation is over ascending K in the same 16-value steps.
+constexpr int kKqRoutes   = 64;   // routed rows per pass: eight n8 sub-tiles
+constexpr int kKqCols     = 64;   // gate columns (and matching up columns) per CTA
+constexpr int kKqRows     = 128;  // combined weight rows: 64 gate + matching 64 up
+constexpr int kKqScalePad = 9;    // float2 per row: eight 32-value groups + one pad slot
+constexpr int kKqEpiPad   = 65;   // f32 epilogue plane row stride (64 rows x 64 tokens)
+
+template <int GT>
+constexpr int kq_gate_up_smem_bytes() {
+    constexpr int block_bytes = GT == 0 ? 144 : 176;  // Q4_K / Q5_K bytes per 256-value block
+    constexpr int act_bytes   = 2 * 8 * (kKqRoutes + 1) * 16;
+    constexpr int w_bytes     = 2 * kKqRows * block_bytes;
+    constexpr int scale_bytes = kKqRows * kKqScalePad * int(sizeof(float2));
+    constexpr int meta_bytes  = 2 * kKqRoutes * int(sizeof(int));
+    return act_bytes + w_bytes + scale_bytes + meta_bytes;
+}
+
+template <int GT>
+__global__ void __launch_bounds__(256, 2)
+gate_up_kq_mma_kernel(const bf16* x, std::size_t x_col_elems, ExpertBank bank_g, ExpertBank bank_u,
+                      const std::int32_t* order, const std::int32_t* offsets, bf16* gated,
+                      int hidden, int intermediate, int top_k) {
+    constexpr int kBlockBytes = GT == 0 ? 144 : 176;
+    constexpr int kChunks     = kBlockBytes / 16;
+    constexpr int kCodeOff    = GT == 0 ? 16 : 48;  // qs offset inside a Q4_K / Q5_K block
+    constexpr int kStride     = kKqRoutes + 1;      // uint4 per 8-value activation sub
+    constexpr int kActWords   = 8 * kStride * 4;    // 32-bit words per activation stage buffer
+
+    extern __shared__ unsigned char smem[];
+    std::uint32_t* actw = reinterpret_cast<std::uint32_t*>(smem);  // [2][8][65] uint4
+    std::uint8_t* wbuf  = smem + std::size_t(2 * kActWords) * sizeof(std::uint32_t);
+    float2* wscale      = reinterpret_cast<float2*>(wbuf + std::size_t(2 * kKqRows) * kBlockBytes);
+    int* meta           = reinterpret_cast<int*>(wscale + kKqRows * kKqScalePad);
+    int* rt             = meta;
+    int* tk             = meta + kKqRoutes;
+    float* epi          = reinterpret_cast<float*>(smem);  // [2][64][65] f32, overlays the buffers
+
+    const int expert    = blockIdx.x;
+    const int n0        = blockIdx.y * kKqCols;
+    const int begin     = offsets[expert];
+    const int end       = offsets[expert + 1];
+    const int warp      = int(threadIdx.x) >> 5;
+    const int lane      = int(threadIdx.x) & 31;
+    const int g         = lane >> 2;   // row inside the warp's 16-row fragment (and B column)
+    const int b         = lane & 3;    // K pair / C column pair
+    const int gt_bytes  = bank_g.type_bytes;
+    const int ut_bytes  = bank_u.type_bytes;
+    const int num_kb    = hidden / kBlock;
+    const int num_stage = hidden / 64;
+    const int row0      = warp * 16;
+
+    const auto act_src = [&](int st, int entry) {
+        const int token = entry >> 3;
+        const int sub   = entry & 7;
+        return reinterpret_cast<const uint4*>(x + std::size_t(tk[token]) * x_col_elems +
+                                              std::size_t(st) * 64 + sub * 8);
+    };
+    const auto act_store = [&](const uint4& raw, int buf, int entry) {
+        uint4 v;
+        v.x = common::bf16x2_bits_to_f16x2_bits(raw.x);
+        v.y = common::bf16x2_bits_to_f16x2_bits(raw.y);
+        v.z = common::bf16x2_bits_to_f16x2_bits(raw.z);
+        v.w = common::bf16x2_bits_to_f16x2_bits(raw.w);
+        // entry = token*8 + sub, stored sub-major so a B fragment load is one 4-byte word.
+        const int token = entry >> 3;
+        const int sub   = entry & 7;
+        *reinterpret_cast<uint4*>(actw + std::size_t(buf) * kActWords +
+                                  (std::size_t(sub) * kStride + token) * 4) = v;
+    };
+
+    for (int m0 = begin; m0 < end; m0 += kKqRoutes) {
+        const int mc = min(kKqRoutes, end - m0);
+        for (int i = int(threadIdx.x); i < kKqRoutes; i += int(blockDim.x)) {
+            rt[i] = i < mc ? order[m0 + i] : 0;
+            tk[i] = i < mc ? order[m0 + i] / top_k : 0;
+        }
+        __syncthreads();
+
+        float acc[8][4];
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            acc[n][0] = 0.0f;
+            acc[n][1] = 0.0f;
+            acc[n][2] = 0.0f;
+            acc[n][3] = 0.0f;
+        }
+
+        // K-block 0 into buffer 0 and activation stage 0 into buffer 0.
+        for (int idx = int(threadIdx.x); idx < kKqRows * kChunks; idx += int(blockDim.x)) {
+            const int row   = idx / kChunks;
+            const int chunk = idx - row * kChunks;
+            const std::uint8_t* src =
+                row < kKqCols
+                    ? expert_row(bank_g, expert, n0 + row) + std::size_t(chunk) * 16
+                    : expert_row(bank_u, expert, n0 + row - kKqCols) + std::size_t(chunk) * 16;
+            common::cp_async<16, Cache::cg>(
+                wbuf + std::size_t(row) * kBlockBytes + std::size_t(chunk) * 16, src);
+        }
+        common::cp_commit();
+        for (int i = 0; i < 2; ++i) {
+            act_store(*act_src(0, int(threadIdx.x) + i * 256), 0, int(threadIdx.x) + i * 256);
+        }
+        __syncthreads();
+
+        for (int st = 0; st < num_stage; ++st) {
+            const int sib = st & 3;  // 64-value stage inside the 256-value block
+            const int kb  = st >> 2; // K block
+            if (sib == 0) {
+                if (kb + 1 < num_kb) {
+                    for (int idx = int(threadIdx.x); idx < kKqRows * kChunks;
+                         idx += int(blockDim.x)) {
+                        const int row   = idx / kChunks;
+                        const int chunk = idx - row * kChunks;
+                        const std::uint8_t* src =
+                            row < kKqCols
+                                ? expert_row(bank_g, expert, n0 + row) +
+                                      std::size_t(kb + 1) * std::size_t(gt_bytes) +
+                                      std::size_t(chunk) * 16
+                                : expert_row(bank_u, expert, n0 + row - kKqCols) +
+                                      std::size_t(kb + 1) * std::size_t(ut_bytes) +
+                                      std::size_t(chunk) * 16;
+                        common::cp_async<16, Cache::cg>(
+                            wbuf + (std::size_t(((kb + 1) & 1) * kKqRows + row)) * kBlockBytes +
+                                std::size_t(chunk) * 16,
+                            src);
+                    }
+                    common::cp_commit();
+                    common::cp_wait<1>();
+                } else {
+                    common::cp_wait<0>();
+                }
+                __syncthreads();
+                const int wb = kb & 1;
+                for (int idx = int(threadIdx.x); idx < kKqRows * 8; idx += int(blockDim.x)) {
+                    const int row = idx >> 3;
+                    const int gi  = idx & 7;
+                    const std::uint8_t* blk =
+                        wbuf + (std::size_t(wb) * kKqRows + row) * kBlockBytes;
+                    int sc = 0, m = 0;
+                    scale_min_k4(gi, blk + 4, sc, m);
+                    const float d1 = half_at(blk) * float(sc);
+                    const float m1 = half_at(blk + 2) * float(m);
+                    wscale[row * kKqScalePad + gi] = make_float2(d1, m1);
+                }
+                __syncthreads();
+            }
+
+            const int cur = st & 1;
+            const int wb  = kb & 1;
+            const std::uint32_t* acw = actw + std::size_t(cur) * kActWords;
+
+            // Prefetch the next stage's activations while this stage's MMA runs; the conversion and
+            // the shared-memory store happen after the compute, so the global latency is covered.
+            uint4 nar0, nar1;
+            const bool has_next = (st + 1 < num_stage);
+            if (has_next) {
+                nar0 = *act_src(st + 1, int(threadIdx.x));
+                nar1 = *act_src(st + 1, int(threadIdx.x) + 256);
+            }
+
+            const std::uint8_t* wr0 =
+                wbuf + std::size_t(wb * kKqRows + row0 + g) * kBlockBytes;
+            const std::uint8_t* wr8 = wr0 + std::size_t(8) * kBlockBytes;
+            const std::uint8_t* qp0 = wr0 + kCodeOff + sib * 32;
+            const std::uint8_t* qp8 = wr8 + kCodeOff + sib * 32;
+            const std::uint8_t* hp0 = wr0 + 16;
+            const std::uint8_t* hp8 = wr8 + 16;
+            const int gi_base       = 2 * sib;
+
+            // Decode the 8 values (2 K pairs x 2 rows) this lane's A fragment needs.
+            const auto dec = [&](const std::uint8_t* qp, const std::uint8_t* hp, float2 s, int t,
+                                 unsigned& lo, unsigned& hi) {
+                const int off = 16 * (t & 1) + 2 * b;
+                const int sht = (t >> 1) * 4;
+                const int gi  = gi_base + (t >> 1);
+                const std::uint16_t c0 = load_u16(qp + off);
+                const std::uint16_t c1 = load_u16(qp + off + 8);
+                int v0 = (c0 >> sht) & 0x0f;
+                int v1 = (c0 >> (sht + 8)) & 0x0f;
+                int v2 = (c1 >> sht) & 0x0f;
+                int v3 = (c1 >> (sht + 8)) & 0x0f;
+                if constexpr (GT == 1) {
+                    const std::uint16_t h0 = load_u16(hp + off);
+                    const std::uint16_t h1 = load_u16(hp + off + 8);
+                    v0 += int((h0 >> gi) & 1) << 4;
+                    v1 += int((h0 >> (gi + 8)) & 1) << 4;
+                    v2 += int((h1 >> gi) & 1) << 4;
+                    v3 += int((h1 >> (gi + 8)) & 1) << 4;
+                } else {
+                    (void)hp;
+                }
+                lo = common::pack_f16x2(s.x * float(v0) - s.y, s.x * float(v1) - s.y);
+                hi = common::pack_f16x2(s.x * float(v2) - s.y, s.x * float(v3) - s.y);
+            };
+
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const int gi    = gi_base + (t >> 1);
+                const float2 s0 = wscale[(row0 + g) * kKqScalePad + gi];
+                const float2 s1 = wscale[(row0 + g + 8) * kKqScalePad + gi];
+                unsigned a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+                dec(qp0, hp0, s0, t, a0, a2);
+                dec(qp8, hp8, s1, t, a1, a3);
+#pragma unroll
+                for (int n = 0; n < 8; ++n) {
+                    if (8 * n < mc) {
+                        const std::uint32_t* pb =
+                            acw + (2 * t) * (kStride * 4) + (8 * n + g) * 4 + b;
+                        common::mma_f16(acc[n][0], acc[n][1], acc[n][2], acc[n][3], a0, a1, a2, a3,
+                                        pb[0], pb[kStride * 4]);
+                    }
+                }
+            }
+
+            if (has_next) {
+                act_store(nar0, cur ^ 1, int(threadIdx.x));
+                act_store(nar1, cur ^ 1, int(threadIdx.x) + 256);
+            }
+            __syncthreads();
+        }
+
+        // Epilogue: publish this warp's f32 accumulator tiles to the two shared planes, then pair
+        // gate with up and write the bf16 SiLU product the down pass consumes.
+        {
+            float* gpl       = epi;
+            float* upl       = epi + 64 * kKqEpiPad;
+            float* pl        = warp < 4 ? gpl : upl;
+            const int pr0    = warp < 4 ? row0 + g : row0 - 64 + g;
+            const int pr1    = pr0 + 8;
+#pragma unroll
+            for (int n = 0; n < 8; ++n) {
+                if (8 * n < mc) {
+                    const int tcol = 8 * n + 2 * b;
+                    pl[pr0 * kKqEpiPad + tcol]         = acc[n][0];
+                    pl[pr0 * kKqEpiPad + tcol + 1]     = acc[n][1];
+                    pl[pr1 * kKqEpiPad + tcol]         = acc[n][2];
+                    pl[pr1 * kKqEpiPad + tcol + 1]     = acc[n][3];
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int e     = i * 256 + int(threadIdx.x);
+            const int token = e >> 5;
+            const int col   = (e & 31) * 2;
+            if (token < mc) {
+                const float g0 = epi[col * kKqEpiPad + token];
+                const float u0 = epi[64 * kKqEpiPad + col * kKqEpiPad + token];
+                const float g1 = epi[(col + 1) * kKqEpiPad + token];
+                const float u1 = epi[64 * kKqEpiPad + (col + 1) * kKqEpiPad + token];
+                const bf16 v0  = __float2bfloat16((g0 / (1.0f + __expf(-g0))) * u0);
+                const bf16 v1  = __float2bfloat16((g1 / (1.0f + __expf(-g1))) * u1);
+                *reinterpret_cast<__nv_bfloat162*>(
+                    gated + std::size_t(rt[token]) * intermediate + n0 + col) =
+                    __halves2bfloat162(v0, v1);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
 // down grouped: CTA = (expert, H row tile) for one 512-column slice. The tile's down rows are
 // decoded once per K block and reused across two route chunks at a time; contributions are written
 // route-major so the reduce below can sum them in route order, exactly. A thread owns one n and
@@ -887,6 +1167,12 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
         const char* v = std::getenv("NINFER_GGML_GROUPED_MMA16_RT");
         return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
     }();
+    // Packed-code K-quant tensor-core gate/up (Q4_K/Q5_K), default off until the delivery gate
+    // passes. Only the gate/up pass is new; the down pass stays on the mma16 path.
+    static const bool kq_mma = [] {
+        const char* v = std::getenv("NINFER_GGML_GROUPED_KQ_MMA");
+        return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
+    }();
     const int gate_smem = mma16
                               ? (2 * kMchunk * (kBlock + 8) + 2 * 64 * (kBlock + 8)) *
                                         int(sizeof(half)) +
@@ -895,7 +1181,19 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
                                         int(sizeof(float)) +
                                     2 * kMchunk * int(sizeof(int));
     const int gate_optin = 101376;  // sm_89 maximum dynamic shared memory per block
-    if (mma16 && intermediate % 64 == 0 && hidden % kBlock == 0) {
+    if (kq_mma && intermediate % kKqCols == 0 && hidden % kBlock == 0) {
+        static bool kq_attr = [] {
+            (void)cudaFuncSetAttribute(
+                reinterpret_cast<const void*>(&gate_up_kq_mma_kernel<GT>),
+                cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024);
+            return true;
+        }();
+        (void)kq_attr;
+        const dim3 grid(experts, intermediate / kKqCols);
+        gate_up_kq_mma_kernel<GT><<<grid, 256, kq_gate_up_smem_bytes<GT>(), stream>>>(
+            xb, x_col_elems, banks.gate, banks.up, order, offsets, gated, hidden, intermediate,
+            top_k);
+    } else if (mma16 && intermediate % 64 == 0 && hidden % kBlock == 0) {
         static bool mma16_attr = [] {
             (void)cudaFuncSetAttribute(
                 reinterpret_cast<const void*>(&gate_up_mma16_kernel<GT>),
