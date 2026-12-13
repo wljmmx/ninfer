@@ -1113,6 +1113,195 @@ __global__ __launch_bounds__(256, 4) void ggml_decode_down_token_kernel(
     }
 }
 
+// ---- Strata decode_mv-shaped A8 decode (rule-E activation image + dp4a) -----------------------
+// The weights keep their GGML K-quant encoding; the token's activation row is quantised per 32
+// values into int8 with d = amax/127 and s = d * sum(q) (rule E), and the row dot runs as int32
+// dp4a products scaled by the weight's own d*sc (min term: -dmin*m*s). Opt-in until the decode
+// gate baseline is re-cut (NINFER_GGML_DECODE_A8=1).
+
+__device__ __forceinline__ void a8_quantize_row(const __nv_bfloat16* src, int k, std::int8_t* qimg,
+                                                float* dimg, float* simg) {
+    const int blocks = k / 32;
+    for (int b = threadIdx.x; b < blocks; b += blockDim.x) {
+        const __nv_bfloat16* s = src + std::size_t(b) * 32;
+        float v[32];
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            v[i] = __bfloat162float(s[i]);
+            amax = fmaxf(amax, fabsf(v[i]));
+        }
+        const bool live = amax > 0.0f;
+        const float d   = live ? amax / 127.0f : 0.0f;
+        const float id  = live ? 127.0f / amax : 0.0f;
+        int sumq        = 0;
+        int packed[8];
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            int word = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int i  = 4 * w + j;
+                float r      = v[i] * id;
+                r            = r >= 0.0f ? floorf(r + 0.5f) : -floorf(-r + 0.5f);
+                r            = fminf(127.0f, fmaxf(-127.0f, r));
+                const int qi = static_cast<int>(r);
+                sumq += qi;
+                word |= (static_cast<unsigned>(qi) & 0xffu) << (8 * j);
+            }
+            packed[w] = word;
+        }
+        int* qo = reinterpret_cast<int*>(qimg + std::size_t(b) * 32);
+#pragma unroll
+        for (int w = 0; w < 8; ++w) qo[w] = packed[w];
+        dimg[b] = d;
+        simg[b] = d * static_cast<float>(sumq);
+    }
+}
+
+template <int T>
+__device__ __forceinline__ float a8_group_dot(const std::uint8_t* row, int group,
+                                              const std::int8_t* xq, float dx, float sx) noexcept {
+    const int block = group >> 3;
+    const int gb    = group & 7;
+    float d = 0.0f, dmin = 0.0f;
+    int sc  = 0, m = 0;
+    int acc = 0;
+    if constexpr (T == 0) {
+        const std::uint8_t* base = row + std::size_t(block) * 144u;
+        d                        = ggml_half_at(base);
+        dmin                     = ggml_half_at(base + 2);
+        ggml_scale_min(gb, base + 4, sc, m);
+        const std::uint8_t* q = base + 16 + 32 * (gb >> 1);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const std::uint32_t wv = *reinterpret_cast<const std::uint32_t*>(q + 4 * i);
+            const int codes        = (gb & 1) ? static_cast<int>((wv >> 4) & 0x0f0f0f0fu)
+                                              : static_cast<int>(wv & 0x0f0f0f0fu);
+            acc = __dp4a(codes, *reinterpret_cast<const int*>(xq + 4 * i), acc);
+        }
+        return (d * static_cast<float>(sc)) * (dx * static_cast<float>(acc)) -
+               (dmin * static_cast<float>(m)) * sx;
+    } else if constexpr (T == 1) {
+        const std::uint8_t* base = row + std::size_t(block) * 176u;
+        d                        = ggml_half_at(base);
+        dmin                     = ggml_half_at(base + 2);
+        ggml_scale_min(gb, base + 4, sc, m);
+        const std::uint8_t* ql = base + 48 + 32 * (gb >> 1);
+        const std::uint8_t* qh = base + 16;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const std::uint32_t wv = *reinterpret_cast<const std::uint32_t*>(ql + 4 * i);
+            int codes              = (gb & 1) ? static_cast<int>((wv >> 4) & 0x0f0f0f0fu)
+                                              : static_cast<int>(wv & 0x0f0f0f0fu);
+            const std::uint32_t hw = *reinterpret_cast<const std::uint32_t*>(qh + 4 * i);
+            codes |= static_cast<int>(((hw >> gb) & 0x01010101u) << 4);
+            acc = __dp4a(codes, *reinterpret_cast<const int*>(xq + 4 * i), acc);
+        }
+        return (d * static_cast<float>(sc)) * (dx * static_cast<float>(acc)) -
+               (dmin * static_cast<float>(m)) * sx;
+    } else {
+        const std::uint8_t* base = row + std::size_t(block) * 210u;
+        d                        = ggml_half_at(base + 208);
+        const int half           = gb >> 2;
+        const int qg             = gb & 3;
+        const std::uint8_t* ql   = base + 64 * half;
+        const std::uint8_t* qh   = base + 128 + 32 * half;
+        const std::int8_t* scs   = reinterpret_cast<const std::int8_t*>(base + 192 + 8 * half);
+        const int shift          = qg < 2 ? 0 : 4;
+        const int boff           = 32 * (qg & 1);
+        int lo = 0, hi = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const std::uint32_t wl = *reinterpret_cast<const std::uint32_t*>(ql + boff + 4 * i);
+            const std::uint32_t wh = *reinterpret_cast<const std::uint32_t*>(qh + 4 * i);
+            int codes              = static_cast<int>(((wl >> shift) & 0x0f0f0f0fu) |
+                                         (((wh >> (2 * qg)) & 0x03030303u) << 4));
+            codes                  = __vsubss4(codes, 0x20202020);
+            lo                     = __dp4a(codes, *reinterpret_cast<const int*>(xq + 4 * i), lo);
+        }
+#pragma unroll
+        for (int i = 4; i < 8; ++i) {
+            const std::uint32_t wl = *reinterpret_cast<const std::uint32_t*>(ql + boff + 4 * i);
+            const std::uint32_t wh = *reinterpret_cast<const std::uint32_t*>(qh + 4 * i);
+            int codes              = static_cast<int>(((wl >> shift) & 0x0f0f0f0fu) |
+                                         (((wh >> (2 * qg)) & 0x03030303u) << 4));
+            codes                  = __vsubss4(codes, 0x20202020);
+            hi                     = __dp4a(codes, *reinterpret_cast<const int*>(xq + 4 * i), hi);
+        }
+        const float s0 = static_cast<float>(scs[2 * qg]);
+        const float s1 = static_cast<float>(scs[2 * qg + 1]);
+        return d * (s0 * static_cast<float>(lo) + s1 * static_cast<float>(hi));
+    }
+}
+
+template <int T>
+__global__ __launch_bounds__(512, 2) void ggml_decode_a8_gate_up_kernel(
+    const __nv_bfloat16* x, int hidden, int intermediate, ExpertBanks banks,
+    const std::int32_t* ids, int top_k, int experts, ExpertSubsetKind subset_kind,
+    const std::int32_t* mask, __nv_bfloat16* products, int tile) {
+    extern __shared__ __align__(16) std::uint8_t a8_up_smem[];
+    auto* qimg = reinterpret_cast<std::int8_t*>(a8_up_smem);
+    auto* dimg = reinterpret_cast<float*>(qimg + hidden);
+    auto* simg = dimg + hidden / 32;
+    const int route = blockIdx.y;
+    const int token = route / top_k;
+    const int warp  = int(threadIdx.x) >> 5;
+    const int lane  = int(threadIdx.x) & 31;
+    a8_quantize_row(x + std::size_t(token) * std::size_t(hidden), hidden, qimg, dimg, simg);
+    __syncthreads();
+    const int expert = ids[route];
+    const bool valid =
+        expert >= 0 && expert < experts && participates(subset_kind, mask, expert);
+    int64_t gate_row = 0;
+    int64_t up_row   = 0;
+    const std::uint8_t* g = valid ? expert_base(banks.gate, expert, gate_row) : nullptr;
+    const std::uint8_t* u = valid ? expert_base(banks.up, expert, up_row) : nullptr;
+    __nv_bfloat16* dst    = products + std::size_t(route) * std::size_t(intermediate);
+    const int begin       = blockIdx.x * tile;
+    const int end         = min(begin + tile, intermediate);
+    const int warps       = int(blockDim.x) >> 5;
+    if (warps == 0) { return; }
+    const int rows_per_warp = tile / warps > 0 ? tile / warps : 1;
+    // R independent rows per warp: the gate/up dots of different rows share the group's activation
+    // image, and their dp4a chains are independent, so the row ILP hides the weight-load latency
+    // that a one-row-at-a-time loop pays in full (the Strata decode_mv shape).
+    constexpr int kR = 4;
+    for (int c = 0; c < rows_per_warp; c += kR) {
+        const int rows = min(kR, rows_per_warp - c);
+        const int first = begin + warp * rows_per_warp + c;
+        float gacc[kR], uacc[kR];
+#pragma unroll
+        for (int r = 0; r < kR; ++r) { gacc[r] = 0.0f; uacc[r] = 0.0f; }
+        const int groups = hidden / 32;
+        for (int gb = lane; gb < groups; gb += 32) {
+            const std::int8_t* xq = qimg + std::size_t(gb) * 32;
+            const float dx = dimg[gb];
+            const float sx = simg[gb];
+#pragma unroll
+            for (int r = 0; r < kR; ++r) {
+                const int i = first + r;
+                if (r < rows && i < end && valid) {
+                    gacc[r] += a8_group_dot<T>(g + std::size_t(i) * std::size_t(gate_row), gb,
+                                               xq, dx, sx);
+                    uacc[r] += a8_group_dot<T>(u + std::size_t(i) * std::size_t(up_row), gb,
+                                               xq, dx, sx);
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < kR; ++r) {
+            const int i = first + r;
+            if (r < rows && i < end) {
+                float gv = valid ? native_q8g::warp_sum(gacc[r]) : 0.0f;
+                float uv = valid ? native_q8g::warp_sum(uacc[r]) : 0.0f;
+                if (lane == 0) dst[i] = valid ? swiglu(gv, uv) : __float2bfloat16(0.0f);
+            }
+        }
+    }
+}
+
+
 template <int T>
 __global__ __launch_bounds__(512, 2) void ggml_decode_gate_up_kernel(const __nv_bfloat16* x, int hidden, int intermediate,
                                            ExpertBanks banks, const std::int32_t* ids, int top_k,
@@ -3830,7 +4019,19 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
             const dim3 v2_grid((intermediate + up_tile - 1) / up_tile, tokens * top_k);
             kernel_census_note("ggml::decode_v2_gate_up", tokens, v2_grid.x * v2_grid.y);
             const __nv_bfloat16* v2x = static_cast<const __nv_bfloat16*>(x.data);
-            switch (banks.gate.type) {
+            if (std::getenv("NINFER_GGML_DECODE_A8") != nullptr &&
+                (banks.gate.type == 0 || banks.gate.type == 1)) {
+                const __nv_bfloat16* v2x = static_cast<const __nv_bfloat16*>(x.data);
+                if (banks.gate.type == 0) {
+                    ggml_decode_a8_gate_up_kernel<0><<<v2_grid, up_threads, v2_smem, stream>>>(
+                        v2x, hidden, intermediate, banks, ids_ptr, top_k, experts, subset.kind,
+                        mask_ptr, products, up_tile);
+                } else {
+                    ggml_decode_a8_gate_up_kernel<1><<<v2_grid, up_threads, v2_smem, stream>>>(
+                        v2x, hidden, intermediate, banks, ids_ptr, top_k, experts, subset.kind,
+                        mask_ptr, products, up_tile);
+                }
+            } else switch (banks.gate.type) {
             case 0:
                 ggml_decode_gate_up_kernel<0><<<v2_grid, up_threads, v2_smem, stream>>>(
                     v2x, hidden, intermediate, banks, ids_ptr, top_k, experts, subset.kind,
