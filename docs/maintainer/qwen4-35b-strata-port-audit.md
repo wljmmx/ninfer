@@ -9097,3 +9097,23 @@ mixer_rank=entry_rank=128, lora_rank=16, alpha=32）。
   loop+bypass 下 24-id 与 stock 一致且打印 `schedule steps=56 (expected 56)`。
 - 这是 T=2 执行前最后一个"零数值风险"的结构改动：下一步给 StateImage 扩 +12 GDN/+4 QSA per-pass 槽位，
   再把 pass>=1 的 step 接到 `run_workspace_entry`/`cross_pass_mixer`/LoRA 钩子。
+
+## 240. Loop 运行期开关接通 serve 控制面（round 240）
+
+- `Engine` 公开 API：`struct LoopControlState {loaded, bypass, passes}`、`set_loop_bypass(bool)`、
+  `loop_control_state()`（转发 `ninfer::loop::loop_set_bypass/loop_adapter_bypass`）；
+- `GenerationService` 转发；serve 控制面新增：
+  - `GET /control/state` 的 `loop` 字段：`{"loaded":true,"bypass":true,"passes":2}`；
+  - `POST /control/loop`  body `{"bypass": true|false}`（也支持 `?bypass=1`），返回新状态；
+- **不重启、不重新加载权重**，运行期切换；这是用户要求的"运行期间可修改是否启用 loop"的实现路径。
+- 实测（serve 加载真实 adapter + `NINFER_LOOP_BYPASS=1` 启动）：
+
+| 步骤 | 结果 |
+|---|---|
+| 初始 `/control/state` | `{"bypass":true,"loaded":true,"passes":2}` |
+| bypass=on 时请求 | 200 |
+| `POST /control/loop {"bypass":false}` | 成功，状态立即变 `false` |
+| bypass=off 时请求 | 500（执行路径尚未接线，guard 明确拒绝——预期） |
+| 再切回 `true` | 恢复 200 |
+
+下一步：per-pass state slots + pass>=1 钩子；完成后 `/control/loop` 打开即真正执行 T=2。

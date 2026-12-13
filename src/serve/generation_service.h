@@ -170,6 +170,15 @@ public:
         return engine_->apply_expert_freeze_policy(policy);
     }
 
+    // Loop adapter runtime switch (Engine::set_loop_bypass): the control plane forwards it,
+    // so the forward path's bypass can be changed while the server is running.
+    [[nodiscard]] ninfer::Engine::LoopControlState loop_control_state() const {
+        return engine_->loop_control_state();
+    }
+    [[nodiscard]] ninfer::Engine::LoopControlState set_loop_bypass(bool bypass) {
+        return engine_->set_loop_bypass(bypass);
+    }
+
     [[nodiscard]] ninfer::ModelSamplingDefaults sampling_defaults() const {
         return engine_->sampling_defaults();
     }

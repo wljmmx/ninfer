@@ -231,6 +231,18 @@ public:
     [[nodiscard]] ControllerControlState apply_expert_freeze_policy(const ExpertFreezePolicy&);
     [[nodiscard]] ControllerControlState controller_control_state() const;
 
+    // Loop adapter runtime switch: flips the global bypass the forward path reads. Safe to call
+    // between requests; a request in flight either observed the old value or the new one, never a
+    // half-applied state. `loaded` says an adapter is in memory, `bypass` says the stock single pass
+    // is what requests run, `passes` is the loaded recurrent depth.
+    struct LoopControlState {
+        bool loaded = false;
+        bool bypass = true;
+        int  passes = 1;
+    };
+    LoopControlState set_loop_bypass(bool bypass);
+    [[nodiscard]] LoopControlState loop_control_state() const;
+
     void reset_memory_peaks() noexcept;
 
 private:

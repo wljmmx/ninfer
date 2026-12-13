@@ -65,6 +65,10 @@ void HttpServer::register_control_routes() {
             auto out          = identity(observations_);
             out["ok"]         = true;
             out["controller"] = controller_control_json(service_->controller_control_state());
+            const auto loop_state = service_->loop_control_state();
+            out["loop"] = Json{{"loaded", loop_state.loaded},
+                                {"bypass", loop_state.bypass},
+                                {"passes", loop_state.passes}};
             res.set_header("Cache-Control", "no-store");
             res.set_content(out.dump(), "application/json");
         } catch (const std::exception& error) {
@@ -182,6 +186,55 @@ void HttpServer::register_control_routes() {
             write_control_error(res, 400, "invalid freeze policy", error.what());
         } catch (const std::exception& error) {
             write_control_error(res, 500, "freeze policy change failed", error.what());
+        }
+    });
+    // POST /control/loop {"bypass": true|false}  (also ?bypass=1)
+    // The loop adapter's runtime switch: with an adapter loaded, bypass=true keeps every request
+    // on the stock single pass; bypass=false lets the looped path run (once the forward wiring
+    // lands, the schedule is what it executes). No restart and no weights move.
+    server_.Post("/control/loop", [this](const httplib::Request& req, httplib::Response& res) {
+        if (service_ == nullptr) {
+            write_control_error(res, 503, "engine is not attached yet");
+            return;
+        }
+        bool bypass  = false;
+        bool have    = false;
+        const std::string param = req.get_param_value("bypass");
+        if (!param.empty()) {
+            bypass = param == "1" || param == "true";
+            have   = true;
+        } else if (!req.body.empty()) {
+            try {
+                const Json body = Json::parse(req.body);
+                if (!body.is_object() || !body.contains("bypass") ||
+                    !body["bypass"].is_boolean()) {
+                    write_control_error(res, 400, "body must be {\"bypass\": true|false}");
+                    return;
+                }
+                bypass = body["bypass"].get<bool>();
+                have   = true;
+            } catch (const std::exception& error) {
+                write_control_error(res, 400, "invalid JSON body", error.what());
+                return;
+            }
+        }
+        if (!have) {
+            write_control_error(res, 400, "missing bypass (true|false)");
+            return;
+        }
+        try {
+            const auto state = service_->set_loop_bypass(bypass);
+            res.set_header("Cache-Control", "no-store");
+            res.set_content(
+                Json{{"ok", true},
+                     {"loop",
+                      Json{{"loaded", state.loaded},
+                           {"bypass", state.bypass},
+                           {"passes", state.passes}}}}
+                    .dump(),
+                "application/json");
+        } catch (const std::exception& error) {
+            write_control_error(res, 500, "loop switch failed", error.what());
         }
     });
 }

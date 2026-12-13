@@ -8,6 +8,7 @@
 #include "runtime/contract/request.h"
 #include "models/common/text_arch/execution/control_plane.h"
 #include "ops/launcher/scalar.h"
+#include "ops/loop/loop_adapter.hpp"
 #include "runtime/engine/causal_score_core.h"
 #include "runtime/engine/engine_core.h"
 #include "runtime/engine/model_instance.h"
@@ -851,6 +852,26 @@ template <class CoreState>
 }
 
 } // namespace
+
+Engine::LoopControlState Engine::set_loop_bypass(bool bypass) {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    ninfer::loop::loop_set_bypass(bypass);
+    LoopControlState out;
+    const auto& adapter = ninfer::loop::loop_adapter();
+    out.loaded = adapter.loaded();
+    out.bypass = ninfer::loop::loop_adapter_bypass();
+    out.passes = adapter.num_passes;
+    return out;
+}
+
+Engine::LoopControlState Engine::loop_control_state() const {
+    LoopControlState out;
+    const auto& adapter = ninfer::loop::loop_adapter();
+    out.loaded = adapter.loaded();
+    out.bypass = ninfer::loop::loop_adapter_bypass();
+    out.passes = adapter.num_passes;
+    return out;
+}
 
 Engine::ControllerControlState Engine::apply_controller_mode(std::string_view mode) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
