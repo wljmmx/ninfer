@@ -6627,3 +6627,60 @@ sparse 内核**：换成 bf16 KV 或把页组从 128 降到 64 就恢复 3.2–3
    循环从 64 block 放大（例如 128 页组下 valid_columns/table 行数翻倍）；
 4. 若确认是内核在 fp8 页布局下的访存模式问题，则并入 §179.1 第 2 项（QSA fp8-KV 新内核），并同时在
    `--max-context 4096` 的可用配置上先做 4K 验收。
+
+### 182.7 再次更正：sparse QSA 的放大是**间歇状态**，不是 artifact/容量组合（同日追加）
+
+§182.6 的"交付 artifact + fp8 KV + 8192 容量"结论被后续重复测量推翻。加入两个 env 门控的探针后
+（见 §182.8），同一配置的 engine 侧 kernel 时间可以逐 launch 读出：
+
+| 运行（交付 artifact、fp8、ctx 8192、chunk 1536、host-leg） | QSA sparse 内核/launch | 4K prefill |
+|---|---|---|
+| 早期若干次 | **65–66 ms** | 0.7–1.7k |
+| 同一配置重复运行 | 2.02 ms / 8.76 ms（两次同配置） | **3.64k / 3.32k** |
+| bf16 KV、ctx 8192 | 1.51 ms | 3.87k |
+| fp8、ctx 4096 | 2.02 ms | 3.20k |
+| q4native、fp8、ctx 8192 | 2.64 ms | 9.73k |
+
+- 容量扫描（fp8，交付）：64/80/96 页组 = 3.20/3.27/3.27k，112/128 = 1.80/1.80k —— 看似有阈值；
+  但**同一 7168 配置重跑即恢复 3.22–3.66k**（`pool=18500/18911/18000+hr768` 三次都 3.0–3.7k）⇒
+  阈值不成立；
+- 结论：该放大是**进程/机器状态相关的间歇退化**（可 10–30×），与 artifact、KV dtype、页组数都没有
+  必然联系；§182.5/§182.6 的"交付配置特有"判断作废；
+- 对测量纪律的意义：**任何 prefill A/B 必须交错多对、报分布、且把"稀疏内核 >10 ms/launch"视为窗口
+  不可用信号**（引擎现在可以直接打印它）。历史 4.13k 的"安静窗"就是 QSA 内核处于 2–3 ms 状态。
+
+### 182.8 新增诊断探针（保留，默认关、零成本）
+
+`sparse_gqa_launch.cu` 增加两个 env 门控（与 `NINFER_DECODE_NODES` 同类诊断）：
+
+- `NINFER_QSA_ARGS=1`：前 22 次 launch 打印 `SparseGqaArguments` 全字段（tokens/batch/heads/splits/
+  key_rows/selected 容量/table stride/begin、KV 四个页面的指针与 row/head/page 步长及
+  `cudaPointerAttributes` 分类、query/gate/out 分类、counts/valid/positions/table_rows 前几项）；
+- `NINFER_QSA_TIME=1`：每 launch 用一对 CUDA event 量该 launch 的引擎侧设备时间（前 22 次打印，
+  每层一次同步）。本轮用它确认了 65 ms vs 2 ms 的真实性（nsys 与 ncu 各给过 59 ms / 5.8 ms 的
+  不一致读数）。
+
+两者都不改分配、寻址与算术；默认关。建议下一轮把 `[qsa-time]` 接到常规 prefill 账里（只保留
+阈值告警行），作为窗口健康度的第一道检查。
+
+### 182.9 回暖窗口的端到端 A/B：K-quant packed-code gate/up 原型中性
+
+窗口恢复到 QSA ~2 ms 后（4K 默认配置 3.6–3.9k），对 §181.3 的 `NINFER_GGML_GROUPED_KQ_MMA=1`
+原型做交错 A/B（4K、chunk 1536、host-leg、无 graph）：
+
+| 顺序 | off | on |
+|---|---|---|
+| 正序对 | 3,910 | 3,810（−2.6%） |
+| 反序对 | 3,620 | 3,870（+6.9%） |
+
+⇒ **中性**（两对符号相反，均值 +1.9%，窗内噪声 ±7%），与该原型 kernel 级"服务均值慢 12–35%"的
+结论一致：即便 gate/up 内核完全打平，它在 4K 墙里只占约一半，单点也到不了 9k。
+
+### 182.10 下一步（窗口可用后）
+
+1. 用 `NINFER_QSA_TIME` 做 prefill 账的第一道健康检查；QSA <10 ms/launch 才做端到端 A/B；
+2. 重做 MoE 两个内核的 kernel 级 A/B（gate/up 原型三版数据仍有效），目标不是打平而是 gate/up
+   **−30% 以上**才可能让 4K 墙从 ~1.05 s 降到 ~0.9 s；9k 仍要求 MoE 与 attention/linear 同步减半
+   （§179.1 的结构性判断不变）；
+3. sparse QSA 的间歇 10–30× 退化应作为**环境问题**记录并继续留探针观察，不再当作 artifact 问题追查；
+4. 若更高优先级的 decode/交付目标需要窗口，`NINFER_QSA_ARGS/TIME` 可用于快速判定当前窗口是否可信。
