@@ -2576,17 +2576,6 @@ void apply_family_decode_defaults(EngineOptions& options,
         // below then sets the rest of its configuration from this one switch, so an operator no
         // longer has to know the env name to get the documented 4K prefill.
         set_env_default("NINFER_HOST_LEG_PREFILL", "1");
-        // Measured 2026-12-13 on the rebuilt binary (bench pp4096, same window, repeats): chunk
-        // 1024 -> 3.74k, 2048 -> 5.19k, 3072 -> 5.07k, **4096 -> 6.30-6.37k**, 5120 -> 6.03k,
-        // 8192 -> 5.72k. 4096 is the measured optimum for this artifact, so it becomes the default
-        // when the caller did not name a chunk and the context can hold it.
-        // 4096 is also the measured optimum for the groupwise-int8 artifact (bench pp4096: chunk
-        // 2048 -> 11.41k, 4096 -> 12.09k, 8192 collapses), so the family default applies to both
-        // artifact encodings; the explicit flag still wins.
-        if (options.prefill_chunk == 1024 && options.max_context >= 4096 &&
-        options.purpose == EnginePurpose::Generation) {
-            options.prefill_chunk = 4096;
-        }
     }
     if (std::getenv("NINFER_HOST_LEG_PREFILL") != nullptr) {
         if (std::getenv("NINFER_HOST_LEG_NO_FREEZE") == nullptr) {
@@ -2601,13 +2590,24 @@ void apply_family_decode_defaults(EngineOptions& options,
         set_env_default("NINFER_GGML_GROUPED_MMA16_RT", "1");
     }
     set_env_default("NINFER_WINDOW_GRAPH", "1");
+    // Concurrency profile: the whole-step graph's verify buffers are sized by the column count,
+    // and at 8 lanes they no longer fit next to a resident 19.8 GiB expert set (measured:
+    // text/layers/1 verify columns=2: cudaMalloc failed). Eager decode keeps c=8 workable for
+    // both artifacts; single-request keeps the graph. NINFER_DECODE_GPU_GRAPH overrides.
+    if (options.max_concurrency > 1 && !ggml_expert_banks &&
+        std::getenv("NINFER_DECODE_GPU_GRAPH") == nullptr) {
+        options.use_cuda_graph = false;
+    }
     // 4096 is the measured optimum for both artifact encodings (bench pp4096: precision chunk 2048
     // -> 5.19k, 4096 -> 6.32k; groupwise-int8 chunk 2048 -> 11.41k, 4096 -> 12.09k; 8192 collapses
     // on both), so it is the family default when the caller did not name a chunk and the context can
     // hold it. An explicit --prefill-chunk still wins.
     if (options.prefill_chunk == 1024 && options.max_context >= 4096 &&
         options.purpose == EnginePurpose::Generation) {
-        options.prefill_chunk = 4096;
+        // Concurrency profile: 8 lanes measured 11.5-12.1k prefill at chunk 2048 and collapsed to
+        // 185-515 tok/s at chunk 4096 (the 831 MiB workspace sits on the edge of the 24 GB card, so
+        // WDDM pages during the prefill). Single-request keeps the 4096 chunk.
+        options.prefill_chunk = (options.max_concurrency > 1 && !ggml_expert_banks) ? 2048 : 4096;
     }
     set_env_default("NINFER_HOST_FILL_THREADS", "2");
     set_env_default("NINFER_HOST_FILL_DEPTH", "8");
