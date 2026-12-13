@@ -7804,3 +7804,48 @@ dense 权重 2.62 GiB + sequence/workspace/图 ≈ 0.41 GiB + 运行预留（eng
 - HEAD c0a751e6c + 本审计提交；未改默认、未改算术；
 - 8K 配置最好实测：**7.07k prefill / 97.4 decode**（unslotted 1776）；128K 配置：4.67k / 53.4；
 - 门禁不变：24-id、PPL 14.093349、4K ids 在实测配置下逐位一致。
+
+## 206. precision 解码的 kernel 预算：MoE token 解码 6.3 ms/token，已接近指令地板（round 190）
+
+用 nsys 对 precision artifact 的 400-token prompt + `--max-new 32` 做 kernel 级 profile（kv fp8、
+chunk 2048；q4native 同命令作对照，但其整步 CUDA graph 使 nsys 的 kernel 实例计数只记到图节点，
+per-token 预算不可用，故只用 precision 侧数据）。
+
+### 206.1 precision 解码预算（32 个 decode token，计数与 token 数吻合）
+
+| 内核族 | 总时间 | 次数 | 每 token |
+|---|---|---|---|
+| ggml MoE token 解码（gate/up T0/T1 + down T1/T2） | 200.6 ms | 2560（80/token） | **6.27 ms/token** |
+| q8 线性（gemv/mma 等） | ~73 ms | — | ~2.3 ms/token |
+| hc（mix/norm） | ~30 ms | — | ~0.9 ms/token |
+| bf16 线性 | ~25 ms | — | ~0.8 ms/token |
+| q5 rowsplit（simt） | ~24 ms | — | ~0.77 ms/token |
+| GDN / routing / QSA / 其它 | ~30 ms | — | ~0.9 ms/token |
+
+合计约 12.9–15 ms/token，与 CLI 的 77.2 t/s（4K context）、bench tg128 的 87.6 t/s 一致。
+
+### 206.2 结论：180 t/s 与 9k 预填同属"表示层"问题
+
+- MoE token 解码的算术地板：每 token 1.008G 个权重值 × ~6 指令槽 / 1.33T instr/s ≈ **4.5 ms/token**；
+  实测 6.27 ms/token 已在此地板的 ~1.4× 内，再优化最多到 ~5 ms/token（总解码 ~11 ms → ~90 t/s）；
+- 要到 **180 t/s（5.5 ms/token 总预算）**，MoE 解码必须降到 ~1–1.5 ms/token —— 这要求**不做逐值
+  f16 反量化**（改用 int8 激活 + int8 tensor core，即 q4native 的表示），属数值契约变更；
+- prefill 9k 同理（§190/§205）：K-quant 逐值反量化的指令地板决定了 ~6.7k 上限。
+
+### 206.3 汇总待决策（承接 §205）
+
+在"128K 上下文 + precision K-quant 权重 + f16 激活"三个约束同时成立时：9k prefill 与 180 decode
+都不可达；24GB 卡也放不下 128K KV + 20 GiB 专家全驻留。可行的组合只有：
+
+| 组合 | 9k prefill | 180 decode | 128K ctx | 代价 |
+|---|---|---|---|---|
+| 现表示 + 128K | ✗（≤~6.7k） | ✗（≤~95） | ✓ | 无 |
+| 换 int8/groupwise 专家表示（q4native 路线） | ✓（11.5k） | ✓（183.7） | ✓ | 数值契约变更，门禁重定 |
+| 现表示 + 全驻留 + 8K 上限 | 接近（~7k） | 接近（~110-150） | ✗ | 能力上限降低（用户已拒绝） |
+
+### 206.4 状态
+
+- 本轮未改代码/默认，只做了 profile 与账目；
+- 精确 profile 显示 precision 解码的最大单项就是 MoE token 解码（6.27 ms/token），没有"隐藏的低效"；
+- 需要用户在"A 保 128K 放弃指标 / C 改 KV 表示 / 换 int8 专家表示 / D 补 resident-KV leg"之间做决定；
+- HEAD 50c6aa615 + 本审计提交。
