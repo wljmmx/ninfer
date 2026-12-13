@@ -8876,3 +8876,48 @@ precision 24-id / PPL `14.093349`；q4native 24-id / PPL `14.046418` / 长上下
 2. precision prefill 目标 9k（当前 bench 6.7-6.9k），继续 host-leg/grouped 配方优化；
 3. 并发曲线写入 canonical-benchmark（bench c=1/2/8、serve c=1/8，两 artifact）。
 
+
+## 232. precision 4K prefill 6.9k 的瓶颈定量：host-resident 专家的 alias 读 ≈ 0.26 s（round 232）
+
+目标：precision 交付线 4K prefill 6.7–6.9k → 9k。本轮把瓶颈钉到具体环节。
+
+### 232.1 证据：与 q4native 的对照
+
+两个 artifact 4K prefill 每 chunk 都要读完全部专家字节（~19.8–20.5 GiB），量级相同；差别只有驻留方式：
+
+| artifact | 专家驻留 | pp4096 | 4K prefill wall |
+|---|---|---|---|
+| q4native | 100% Device resident | **12,176** | 0.336 s |
+| precision | 89.1% Device + 10.9% host tier（alias 读） | **6,905** | 0.593 s |
+
+差值 0.257 s。host-resident 字节 = 10.9% × 20.5 GiB ≈ 2.2 GiB；按 pinned alias 实测 ~8.6 GB/s
+（2.2 GiB / 0.26 s）——与差值完全吻合。**即 prefill 缺的 0.26 s 就是那 10.9% 专家走 PCIe alias 的读时间。**
+
+### 232.2 组成（[moe-time] + nsys，4K chunk）
+
+- MoE gate/up：210.7 ms（40 层，~5.3 ms/层）
+- MoE down：141.8 ms（~3.5 ms/层）
+- 其余（q8 mma / QSA / hc / gdn / decode 路径等）：~250–300 ms
+- 每层 gate/up+down 合计 352 ms 中，host alias 部分 ≈ 51 MB/层 ÷ 8.6 GB/s ≈ 6 ms/层??（与每层 8.8 ms 的
+  MoE 时间里占比不一致，说明 host 读与 device 读在 kernel 内重叠有限）
+
+### 232.3 已排除的 prefill 旋钮（同窗口 A/B，base 6.65–6.91k）
+
+- `NINFER_HOST_FILL_THREADS=4/8`、`NINFER_HOST_FILL_DEPTH=16`、`NINFER_RING_COMPLEMENT=0`：全部中性；
+- `NINFER_RING2`/`RING2_PIN_LAYERS`/`EXPERT_RING`/`EXPERT_SEAT_BORROW`：6.49–6.92k，噪声内；
+- CPU half（`NINFER_PREFILL_CPU_HALF`）：6.83–6.86k，与 base 同窗无差；
+- chunk：3072→5.50k、5120→6.51k、6144→6.53k，4096 仍最优；
+- expert budget 20000/21000/21500：pool 被 device cap 钉死在 18280 MiB，无变化；
+- `GGML_GROUPED_MMA16_RT=0` → 3.54k（RT 路径必须保留）。
+
+### 232.4 下一步（唯一可行方向）
+
+把 host-resident 专家在 prefill 时**批量 staging 到 device scratch**，让 kernel 从 device 读：
+
+1. 现有 `staging` 区 1024 MiB 可做双缓冲 scratch（每层 host 部分 ~51 MB）；
+2. 在 publish_split_run 前，对 host_flags 命中的 routed 专家做 `cudaMemcpyAsync`（host alias →
+   scratch），把表里的 host_codes/host_offsets 改成 scratch 地址（kernel 不改）；
+3. 预期：2.2 GiB 从 8.6 GB/s alias 读变成 ~20 GB/s DMA + 与 kernel 重叠 → 省 ~0.2 s，prefill
+   ~0.39–0.42 s → **9–10k**；
+4. 判据：warm bench pp4096 配对 A/B；门禁 24-id/PPL 逐位不变（只是取数路径，算术不变）。
+
