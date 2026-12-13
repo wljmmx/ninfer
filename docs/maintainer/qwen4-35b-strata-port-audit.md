@@ -6354,3 +6354,13 @@ NINFER_HOST_LEG_PREFILL=1 NINFER_EXPERT_CACHE_MB=20000 ninfer qwen4_35b_a3b.ninf
 | prefill 12.5k | 11.0–11.3k；GPU 账 397ms 中 MoE 103、q8 投影 71–80、QSA 64、hc 55 | MoE 分组/job 结构、QSA fp8-KV 内核、hc up-mix 的 MMA 利用率（当前 ~41% 峰值）|
 | decode 220 | 5.43ms/token 已贴近带宽屋顶（§174） | 契约禁止重量化 ⇒ 该目标在当前 artifact 上**不可达**；保留 174–182 |
 | 交付精度 9k/180 | 4.13k / 90–92 | 保精度 moe_f16_kq 移植 + K-quant grouped decode 内核族 |
+
+### 177.4 附加负结果：hc up-mix 的 warp 网格无法改形
+
+尝试给 `FoldedUpSchedule` 增加 WarpRows/WarpTokens 变体（32×8、16×16，理论上更少线程/更多每 warp 工作）。
+编译期即被内核的 `static_assert(S::kMmaRows == 1 && S::kMmaTokens == 1)` 拒绝：该内核的
+accumulate/publish 结构**假定每 warp 恰好一个 m16 行块与一个 8-token 块**，warp 形状改变需要改
+内核主体（多 mma 累加器布局），不是模板参数。臂已回退。
+
+⇒ hc up-mix（prefill 40.5ms、MMA 利用率约 41% 峰值）的改进只能走新的内核实现；本轮所有
+"参数/模板层"路径已确认走完。
