@@ -8038,3 +8038,60 @@ GPU 降频窗口（同一高驻留配置 prefill 从 7.07k 掉到 357–943 t/s�
 
 - 默认路径门禁仍逐位（24-id、PPL 14.093349 在 A8 代码加入前的提交已验证；A8 全程 env 开关）；
 - 提交：A8 down 内核（本审计提交前一个 commit）。
+
+## 212. decode 步分解（nsys sqlite，4K prompt，32 token）：11 ms kernel + ~3–4 ms CPU/host gap（round 196）
+
+用 nsys 的 sqlite 导出把 decode 阶段（最后一个 prefill-only 标记之后）拆开：
+
+| 项 | v2 | A8 全链路 |
+|---|---|---|
+| decode wall / token | **15.82 ms**（nsys 下，实际 CLI 14.2） | 16.08 ms |
+| GPU kernel busy | 352.6 ms（**11.0 ms/token**，70% wall） | 358.7 ms（11.2 ms/token） |
+| memcpy | 0.3 ms（202 次，**0.03 GiB**） | 0.3 ms |
+| idle/CPU gap | **153.4 ms（4.8 ms/token，30%）** | 155.4 ms |
+
+### 212.1 kernel 明细（每 token，v2）
+
+| 内核 | ms/token |
+|---|---|
+| ggml_decode_gate_up T0（L0-23） | 2.01 |
+| ggml_decode_gate_up T1（L24-39） | 1.59 |
+| ggml_decode_down T2（L16-39） | 1.58 |
+| q8_a16_gemv（dense 线性） | 1.27 |
+| ggml_decode_down T1（L0-15） | 0.99 |
+| q5_rowsplit_gemm_simt | 0.63 |
+| hc mix / norm | 0.72 |
+| bf16_a16_gemv | 0.51 |
+| q8_a16_simt | 0.38 |
+| routing / qsa / gdn / 其它 | ~0.8 |
+
+A8 全链路：gate/up 3.91、down 2.43（合计 6.34）≈ v2 的 6.17 —— 我们的 A8 内核目前与 v2 同速，
+说明它仍是 latency-bound（Strata 的 decode_mv 用 16B 连续载入 + 每 lane 两 sub-block + 预取；
+我们按"lane=32 值 group"的形态，指令少了但访存/依赖链没优）。
+
+### 212.2 结论
+
+1. memcpy 几乎为零（0.03 GiB）——流式专家的 host 读取不是 cudaMemcpy，而是 kernel 内的 alias
+   读（PCIe），因此混在 kernel 时间里；
+2. CPU/idle gap 4.8 ms/token（约 30%）：专家未全驻留时 every_layer=false，整步 CUDA graph 被跳过，
+   每 token 的 launch/同步开销全部暴露；
+3. 要 180 t/s（5.55 ms/token）必须同时：MoE 6.2→~1.5、dense/其余 4.8→~2.5、gap 4.8→~1，
+   这要求 (a) 8K 窗口下全驻留（可捕获 graph、去 PCIe alias 读），(b) Strata 级 A8 行函数。
+
+### 212.3 驻留差额的新线索
+
+- 8K 配置下全驻留需 expert_pool ≥ 20516 MiB（§205），当前最好 19331 MiB（budget 21500 + headroom 256），
+  差 ~1186 MiB；
+- `[budget][split] free=20268 MiB` 固定不变：卡片 24564 − 权重 2683 = 21881，**split 前已消耗 1613 MiB**
+  （sequence/workspace/context 等）；找到并迁走这部分是"全驻留 + graph"的关键；
+- KV sizing headroom（1024）经 serve `--kv-capacity auto --kv-sizing-headroom-mib 0` 实测**不改变**
+  free/split（仍 20268），因此那 1613 MiB 不是 KV sizing headroom 留下的。
+
+### 212.4 下一步
+
+1. 用 `NINFER_MEM_PROBE`/`NINFER_ALLOC_TRACE` 定位 split 前的 1613 MiB 设备占用；能迁则迁，
+   目标 expert_pool=20516 MiB（unslotted=0、graph 可捕获）；
+2. 按 Strata decode_mv 的 lane 映射重写 A8 gate/up/down 行函数（16B 连续载入、2 sub-block/lane、
+   预取、成对 gate/up），目标 MoE 6.2→1.5 ms/token；
+3. dense 的 A8 matvec（Q8_0 → dp4a，Strata 同样覆盖）；
+4. 数值：A8 decode 契约已获用户确认；整链路默认化后再统一重定 decode 门禁。
