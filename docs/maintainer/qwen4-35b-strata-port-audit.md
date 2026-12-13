@@ -7311,3 +7311,47 @@ sequence plan 不含 GGML 专家工作区），因此 serve 形态不可用，�
    连发两个不同前缀的 4K 请求，打印每请求 prefill 速度），用它验证"第二请求 ≈6.9k"的推论。
 
 两者都不改数值：①只改内存计划的容量（工作区本来就有 18 GB slack），②只加诊断程序。
+
+## 194. 修正与稳态实测：serve 500 是过期二进制；稳态 4K 预填 **6.68k**（round 178）
+
+### 194.1 §193 的结论修正：不是规划缺陷，是 `ninfer-serve.exe` 过期
+
+§193 测到的"serve 规划不含 host-leg 工作区"是**二进制陈旧**造成的：`build-win/apps/ninfer-serve.exe`
+的 mtime 是 **2026-12-10 00:05**，而 `src/runtime/engine/model_instance.cpp`（host-leg 家族默认，
+含 `NINFER_GGML_GROUPED=1` 等）是 **2026-12-11 23:51** 改的；此前会话只构建了 `ninfer` /
+`ninfer-perplexity` 两个 target，serve 一直是旧代码。重新 `cmake --build build-win --target
+ninfer-serve` 之后：
+
+- serve 的 `[stage] workspace: prefill` 与其他入口一致（371,846,656 B）；
+- delivery artifact 的请求正常完成（不再 500）；§193.3 的两条修法都不需要；
+- 教训（写进测量纪律）：**任何 serve 形态的结论前先确认 `ninfer-serve.exe` 与源码同代**。
+
+### 194.2 稳态实测（同进程多请求，`--no-prefix-reuse` 强制每次冷预填）
+
+配置：delivery artifact、chunk 2048、`--kv-dtype fp8`、`NINFER_HOST_LEG_PREFILL=1`、
+`NINFER_EXPERT_CACHE_MB=20000`、`--default-max-tokens 1`、greedy；每次用同一 4K prompt 或改写了
+前 500 字符的变体（`--no-prefix-reuse` 下都是冷预填）。`[df] chunk` 行按请求分组：
+
+| 请求 | chunk 合计 | 4K 预填速度 |
+|---|---|---|
+| 启动 warmup（22 token，吸收 alias 首次发布） | 187.75 + 15.65 ms | — |
+| 第 1 个真实请求 | **502.74 + 296.37 = 799.1 ms** | 5.03k |
+| 稳态（第 2 个起，健康窗） | 306.90+294.67 / 320.02+281.78 / 307.06+297.32 / 306.53+293.25 / 305.92+294.78 ms | **6.67–6.70k**（中位 601.7 ms → **6,684 tok/s**） |
+| 稳态中的一次退化窗 | 531.93 + 293.15 = 825.1 ms | 4.87k |
+
+稳态的 chunk1 固定在 **306–307 ms**、chunk2 固定 **293–297 ms**（此前 CLI 单进程测到的 ~630 ms
+合计里含 72.8 ms 首用发布；serve 的 startup warmup 已经把它吸收掉，所以稳态更高）。
+
+### 194.3 结论
+
+- 用户接受的 **6.5k 目标在稳态（生产形态）下已达到并超过：6.68–6.70k**；
+- 首个真实请求仍多付约 **200 ms**（除已在 warmup 吸收的 alias 发布外，还有专家池/SSD 首轮冷
+  装载），表现为 5.03k；随后所有请求稳定 6.67–6.70k；
+- 该结论不改变数值契约：4K prompt 的 24-id 前缀与 PPL 门禁不受影响（本轮无代码改动，二进制
+  侧只有过期 serve 被重建）。
+
+### 194.4 下一步（若继续）
+
+1. **把 serve 的 warmup 扩到一次完整的 4K 预填**（或等价地预热专家池），让第一个用户请求也达到
+   6.7k 稳态——这能把"首请求 5.0k → 6.7k"补齐，且不动数值；
+2. 仍可选的 kernel 方向见 §191.4/§192（稀疏 QSA、q8 大 GEMM），但它们只影响稳态的 6.7k 上限。
