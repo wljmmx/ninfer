@@ -1736,3 +1736,18 @@ void loop_cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out
 }
 
 }  // namespace ninfer::loop
+
+namespace ninfer::loop {
+bool loop_runtime_from_env(int64_t n_layers, int64_t n_embd, int64_t hc, std::string& summary,
+                           std::string& err) {
+    const char* path = std::getenv("NINFER_LOOP_ADAPTER");
+    if (path == nullptr || *path == '\0') { err.clear(); return false; }
+    int passes = 2;
+    if (const char* v = std::getenv("NINFER_LOOP_PASSES"); v != nullptr && *v != '\0') { passes = std::atoi(v); }
+    if (passes < 2) { err = "loop: NINFER_LOOP_PASSES must be 2..8"; return false; }
+    float cd = 0.0f;
+    if (const char* v = std::getenv("NINFER_LOOP_CD_OMEGA"); v != nullptr && *v != '\0') { cd = static_cast<float>(std::atof(v)); }
+    const bool thinking = std::getenv("NINFER_LOOP_CD_THINKING") != nullptr;
+    return loop_adapter_load(path, passes, cd, n_layers, n_embd, hc, summary, err, thinking);
+}
+}  // namespace ninfer::loop

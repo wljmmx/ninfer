@@ -144,6 +144,8 @@ void loop_set_bypass(bool bypass);
 bool loop_adapter_bypass();
 
 /// Free GPU memory held by the global loop adapter (safe to call on shutdown).
+bool loop_runtime_from_env(int64_t n_layers, int64_t n_embd, int64_t hc, std::string& summary, std::string& err);
+
 void loop_adapter_free();
 
 /// Advance thinking-span state by one token (vllm_looped_qwen38 `compute_thinking_token_mask` semantics with
