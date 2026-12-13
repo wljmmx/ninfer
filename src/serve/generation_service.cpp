@@ -1794,17 +1794,17 @@ void GenerationService::warmup() {
                      CacheParticipation::Disabled, DeadlinePolicy::UnboundedStartup);
     run(prepared, nullptr);
 
-    // V13-warm: one prompt-sized prefill before the server accepts requests. The host-leg
-    // configuration pays several one-time costs inside the FIRST full chunk (Device-alias first use,
-    // the host expert tier's first fill, and the graph/pool warm-up): the 22-token warmup above
-    // cannot reach them, so the first real 4K request measured 5.03k against 6.68k steady (audit
-    // 194). One chunk-length prompt here moves that cost into startup, where it is paid once
-    // instead of inside a user's request. No arithmetic changes: the request is discarded.
-    // NINFER_SERVE_WARMUP_PREFILL=0 opts out for an A/B.
+    // V13-warm: one prompt-sized prefill before the server accepts requests. The first full chunk of
+    // a request pays several one-time costs (Device-alias first use, the host expert tier's first
+    // fill, the resident expert pool's first touch, and the graph/pool warm-up) that a 22-token
+    // warmup cannot reach: the delivery/host-leg artifact's first 4K request measured 5.03k against
+    // 6.68k steady (audit 194), and the fully resident int8-expert artifact measured 7.17k against
+    // 11.9k steady (audit 196). One chunk-length prompt here moves that cost into startup, where it
+    // is paid once instead of inside a user's request. No arithmetic changes: the request is
+    // discarded and never enters the prefix cache. NINFER_SERVE_WARMUP_PREFILL=0 opts out.
     const bool prefill_warmup = [] {
         const char* value = std::getenv("NINFER_SERVE_WARMUP_PREFILL");
-        if (value != nullptr && *value != '\0' && value[0] == '0') { return false; }
-        return std::getenv("NINFER_HOST_LEG_PREFILL") != nullptr;
+        return value == nullptr || *value == '\0' || value[0] != '0';
     }();
     if (!prefill_warmup) { return; }
     const std::uint32_t chunk = options_.launch.engine.prefill_chunk;
