@@ -7721,3 +7721,42 @@ budget=21500、headroom=256、`--no-cuda-graph`：prefill 6.95–7.07k、decode 
 2. 目标 unslotted=0 后重测 decode（ALU 粗算上限 ~220 t/s）；
 3. prefill 9k 仍另需降低 K-quant dequant 每值指令数；
 4. 本轮所有实验为 env/flag 组合，尚未固化默认，也未改变算术。
+
+## 204. 128K 上下文目标下的内存账：设备 KV 吃掉 1.9 GiB，专家池只剩 17.2 GiB（round 188）
+
+用户明确：上下文目标必须保持 **128K**，不允许用降 context 换驻留。本轮按 128K 实测。
+
+### 204.1 128K 配置（precision artifact，fp8 KV，chunk 2048）
+
+CLI `--max-context 131072`：
+
+| 项 | 数值 |
+|---|---|
+| KV 页 | 2048 pages = **1893 MiB device KV**（自动规划全部驻留 Device） |
+| device cap | 20086 MiB |
+| expert_pool_mb | **17230 MiB**（8K 时是 18490–19331） |
+| gpu 席位 | 25796 / 30720 → **unslotted 4924（16%）** |
+| 4K prefill | **4.67k**（CLI 口径） |
+| decode（4K context） | **53.4 t/s** |
+
+serve 128K + 4K 请求：chunk 397.97+353.10 = 751 ms（≈5.36k），wall 1931 ms（含 64 decode token），
+启动日志同款：`expert_pool_mb=17230, kv_pages_mb=1893`。
+
+### 204.2 键盘结论
+
+1. "专家 20–21G 放得下"在 **8K 测量配置**下基本成立（unslotted 1776，差 ~1.2 GiB）；
+2. **128K 目标会把 1.9 GiB 设备内存全部用于 KV 页**，专家池被压到 17.2 GiB，unslotted 升到 16%
+   → prefill/decode 一起退（4.67k / 53.4）；
+3. 规划器自己指出唯一出路：`A not executable: no resident-KV leg (evicted pages are not read back)
+   ... only a Host-resident KV leg could take this answer` —— 即需要**把 128K 的 KV 放到 Host 侧
+   （host-resident KV leg）**，设备只留小窗口；这样设备才能同时容纳全量专家（20–21G）与 128K 能力。
+   `--kv-evict auto/on` 单独打开还不够（本轮实测仍选 C：`expert_pool_mb=19243 kv_pages_mb=0
+   achieved_pool_mb=17230`，KV 仍占 1893 MiB）。
+
+### 204.3 下一步
+
+1. 找到"host-resident KV leg"的开启条件（context cache host capacity + evict contract + 读回路径），
+   目标：128K 能力下 device kv_pages ≤ 256 MiB；
+2. 专家全驻留（unslotted→0，约 +1.2 GiB）后重测 4K prefill / decode；
+3. prefill 9k 的另一半仍是 K-quant dequant 的每值指令数（与驻留独立）；
+4. 本轮所有数字来自 env/flag 组合，未改默认、未改算术；门禁在既有配置下仍逐位一致。
