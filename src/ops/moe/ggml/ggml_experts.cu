@@ -1159,6 +1159,12 @@ __device__ __forceinline__ void a8_quantize_row(const __nv_bfloat16* src, int k,
     }
 }
 
+// Q6_K blocks are 210 B, so a block (and its ql/qh windows) can sit at 2 mod 4: the four-byte
+// loads used for the other two encodings are illegal there and read through two u16 halves.
+__device__ __forceinline__ unsigned a8_ld_u32h(const void* p) noexcept {
+    const unsigned short* q = reinterpret_cast<const unsigned short*>(p);
+    return static_cast<unsigned>(q[0]) | (static_cast<unsigned>(q[1]) << 16);
+}
 template <int T>
 __device__ __forceinline__ float a8_group_dot(const std::uint8_t* row, int group,
                                               const std::int8_t* xq, float dx, float sx) noexcept {
@@ -1213,8 +1219,8 @@ __device__ __forceinline__ float a8_group_dot(const std::uint8_t* row, int group
         int lo = 0, hi = 0;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const std::uint32_t wl = *reinterpret_cast<const std::uint32_t*>(ql + boff + 4 * i);
-            const std::uint32_t wh = *reinterpret_cast<const std::uint32_t*>(qh + 4 * i);
+            const std::uint32_t wl = a8_ld_u32h(ql + boff + 4 * i);
+            const std::uint32_t wh = a8_ld_u32h(qh + 4 * i);
             int codes              = static_cast<int>(((wl >> shift) & 0x0f0f0f0fu) |
                                          (((wh >> (2 * qg)) & 0x03030303u) << 4));
             codes                  = __vsubss4(codes, 0x20202020);
@@ -1222,8 +1228,8 @@ __device__ __forceinline__ float a8_group_dot(const std::uint8_t* row, int group
         }
 #pragma unroll
         for (int i = 4; i < 8; ++i) {
-            const std::uint32_t wl = *reinterpret_cast<const std::uint32_t*>(ql + boff + 4 * i);
-            const std::uint32_t wh = *reinterpret_cast<const std::uint32_t*>(qh + 4 * i);
+            const std::uint32_t wl = a8_ld_u32h(ql + boff + 4 * i);
+            const std::uint32_t wh = a8_ld_u32h(qh + 4 * i);
             int codes              = static_cast<int>(((wl >> shift) & 0x0f0f0f0fu) |
                                          (((wh >> (2 * qg)) & 0x03030303u) << 4));
             codes                  = __vsubss4(codes, 0x20202020);
@@ -1296,6 +1302,120 @@ __global__ __launch_bounds__(512, 2) void ggml_decode_a8_gate_up_kernel(
                 float gv = valid ? native_q8g::warp_sum(gacc[r]) : 0.0f;
                 float uv = valid ? native_q8g::warp_sum(uacc[r]) : 0.0f;
                 if (lane == 0) dst[i] = valid ? swiglu(gv, uv) : __float2bfloat16(0.0f);
+            }
+        }
+    }
+}
+
+
+__device__ __forceinline__ void a8_quantize_block32(const __nv_bfloat16* src, std::int8_t* qout,
+                                                    float* dout, float* sout) {
+    float v[32];
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        v[i] = __bfloat162float(src[i]);
+        amax = fmaxf(amax, fabsf(v[i]));
+    }
+    const bool live = amax > 0.0f;
+    const float d   = live ? amax / 127.0f : 0.0f;
+    const float id  = live ? 127.0f / amax : 0.0f;
+    int sumq        = 0;
+    int packed[8];
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        int word = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i  = 4 * w + j;
+            float r      = v[i] * id;
+            r            = r >= 0.0f ? floorf(r + 0.5f) : -floorf(-r + 0.5f);
+            r            = fminf(127.0f, fmaxf(-127.0f, r));
+            const int qi = static_cast<int>(r);
+            sumq += qi;
+            word |= (static_cast<unsigned>(qi) & 0xffu) << (8 * j);
+        }
+        packed[w] = word;
+    }
+    int* qo = reinterpret_cast<int*>(qout);
+#pragma unroll
+    for (int w = 0; w < 8; ++w) qo[w] = packed[w];
+    *dout = d;
+    *sout = d * static_cast<float>(sumq);
+}
+
+template <int T>
+__global__ __launch_bounds__(512, 2) void ggml_decode_a8_down_kernel(
+    const __nv_bfloat16* products, int hidden, int intermediate, ExpertBanks banks,
+    const std::int32_t* ids, const float* coefficients, int top_k, int experts,
+    ExpertSubsetKind subset_kind, const std::int32_t* mask, void* out_any, int out_fp32,
+    int add_residual, int tile) {
+    extern __shared__ __align__(16) std::uint8_t a8_down_smem[];
+    auto* slot_list  = reinterpret_cast<std::int32_t*>(a8_down_smem);
+    auto* nvalid_ptr = slot_list + top_k;
+    const int blocks = intermediate / 32;
+    auto* qimg       = reinterpret_cast<std::int8_t*>(nvalid_ptr + 2);
+    auto* dimg       = reinterpret_cast<float*>(qimg + std::size_t(top_k) * blocks * 32);
+    auto* simg       = dimg + std::size_t(top_k) * blocks;
+    const int token  = blockIdx.y;
+    const int tid    = threadIdx.x;
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    if (tid == 0) {
+        int n = 0;
+        for (int slot = 0; slot < top_k; ++slot) {
+            const int expert = ids[token * top_k + slot];
+            if (expert >= 0 && expert < experts && participates(subset_kind, mask, expert)) {
+                slot_list[n++] = slot;
+            }
+        }
+        *nvalid_ptr = n;
+    }
+    __syncthreads();
+    const int nvalid = *nvalid_ptr;
+    for (int idx = tid; idx < nvalid * blocks; idx += blockDim.x) {
+        const int slot = slot_list[idx / blocks];
+        const int b    = idx - (idx / blocks) * blocks;
+        const __nv_bfloat16* src =
+            products + (std::size_t(token) * top_k + slot) * std::size_t(intermediate) + b * 32;
+        a8_quantize_block32(src, qimg + std::size_t(idx) * 32, dimg + idx, simg + idx);
+    }
+    __syncthreads();
+    const int d0   = blockIdx.x * tile;
+    const int rows = min(tile, hidden - d0);
+    const int d    = d0 + warp;
+    if (d < d0 + rows) {
+        float acc = 0.0f;
+        for (int idx = 0; idx < nvalid; ++idx) {
+            const int slot   = slot_list[idx];
+            const int expert = ids[token * top_k + slot];
+            const float coef = coefficients != nullptr ? coefficients[token * top_k + slot] : 1.0f;
+            int64_t down_row = 0;
+            const std::uint8_t* r = expert_base(banks.down, expert, down_row);
+            float v               = 0.0f;
+            if (lane < blocks) {
+                v = a8_group_dot<T>(r + std::size_t(d) * std::size_t(down_row), lane,
+                                    qimg + std::size_t(idx) * blocks * 32 + std::size_t(lane) * 32,
+                                    dimg[std::size_t(idx) * blocks + lane],
+                                    simg[std::size_t(idx) * blocks + lane]);
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                v += __shfl_down_sync(0xffffffffu, v, off);
+            }
+            v   = __shfl_sync(0xffffffffu, v, 0);
+            acc = fmaf(coef, v, acc);
+        }
+        if (lane == 0) {
+            const std::size_t at = std::size_t(token) * std::size_t(hidden) + std::size_t(d);
+            if (out_fp32) {
+                float* out_f32 = static_cast<float*>(out_any);
+                out_f32[at]    = add_residual ? out_f32[at] + acc : acc;
+            } else {
+                __nv_bfloat16* out_bf16 = static_cast<__nv_bfloat16*>(out_any);
+                out_bf16[at] = add_residual
+                                   ? __float2bfloat16(__bfloat162float(out_bf16[at]) + acc)
+                                   : __float2bfloat16(acc);
             }
         }
     }
@@ -4250,7 +4370,28 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
             const dim3 v2d_grid((hidden + dn_tile - 1) / dn_tile, tokens);
             kernel_census_note("ggml::decode_v2_down", tokens, v2d_grid.x * v2d_grid.y);
             const float* v2coef = static_cast<const float*>(coefficients.data);
-            switch (banks.down.type) {
+            if (std::getenv("NINFER_GGML_DECODE_A8") != nullptr &&
+                (banks.down.type == 1 || banks.down.type == 2) && intermediate % 32 == 0 &&
+                top_k <= 8) {
+                static const int a8_dn_tile = native_env_int("NINFER_GGML_DOWN_TILE", 8);
+                const int a8_blocks = intermediate / 32;
+                const std::size_t a8_smem =
+                    std::size_t(top_k) * a8_blocks * 32 + std::size_t(top_k) * a8_blocks * 8 +
+                    (std::size_t(top_k) + 2) * sizeof(std::int32_t);
+                const dim3 a8_grid((hidden + a8_dn_tile - 1) / a8_dn_tile, tokens);
+                const float* a8coef = static_cast<const float*>(coefficients.data);
+                if (banks.down.type == 1) {
+                    ggml_decode_a8_down_kernel<1><<<a8_grid, dn_threads, a8_smem, stream>>>(
+                        products, hidden, intermediate, banks, ids_ptr, a8coef, top_k, experts,
+                        subset.kind, mask_ptr, out.data, out.dtype == DType::FP32 ? 1 : 0,
+                        mode == MoeEpilogue::AddResidual ? 1 : 0, a8_dn_tile);
+                } else {
+                    ggml_decode_a8_down_kernel<2><<<a8_grid, dn_threads, a8_smem, stream>>>(
+                        products, hidden, intermediate, banks, ids_ptr, a8coef, top_k, experts,
+                        subset.kind, mask_ptr, out.data, out.dtype == DType::FP32 ? 1 : 0,
+                        mode == MoeEpilogue::AddResidual ? 1 : 0, a8_dn_tile);
+                }
+            } else switch (banks.down.type) {
             case 0:
                 ggml_decode_down_kernel<0><<<v2d_grid, dn_threads, v2d_smem, stream>>>(
                     products, hidden, intermediate, banks, ids_ptr, v2coef, top_k, experts,
