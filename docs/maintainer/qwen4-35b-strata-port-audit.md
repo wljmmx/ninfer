@@ -6684,3 +6684,85 @@ sparse 内核**：换成 bf16 KV 或把页组从 128 降到 64 就恢复 3.2–3
    （§179.1 的结构性判断不变）；
 3. sparse QSA 的间歇 10–30× 退化应作为**环境问题**记录并继续留探针观察，不再当作 artifact 问题追查；
 4. 若更高优先级的 decode/交付目标需要窗口，`NINFER_QSA_ARGS/TIME` 可用于快速判定当前窗口是否可信。
+
+## 183. 回暖窗口的 4K 交付预填精确账：MoE 695 ms / 总 GPU 932 ms（round 167，2026-12-13）
+
+窗口在 QSA 恢复（`[qsa-time]` 2–3 ms/launch）后稳定：默认配置（host-leg、chunk 2048、graph ON、4K）
+重复测得 **3,620–4,000 tok/s**、request ~1.02 s，已回到/略超历史 4.13k 口径。
+
+### 183.1 GPU kernel 账（nsys，chunk 2048，一次完整 4K request）
+
+| 家族 | 总时间 | 占比 | instances |
+|---|---|---|---|
+| MoE gate/up `gate_up_mma16_rt`（Q4_K+Q5_K） | **418.9 ms** | 44.9% | 80 |
+| MoE down `down_mma16`（Q6_K+Q5_K） | **271.4 ms** | 29.1% | 320 |
+| MoE down reduce | 4.5 ms | 0.5% | 320 |
+| q8 linear 家族 | 69.5 ms | 7.5% | 510 |
+| hc mirror（up_mix/norm/bf16 gemv） | 48.4 ms | 5.2% | 808 |
+| QSA sparse + select | 39.4 ms | 4.2% | 40 |
+| bf16 linear | 23.4 ms | 2.5% | 306 |
+| GDN/conv | 16.7 ms | 1.8% | 390 |
+| q5 linear | 16.3 ms | 1.7% | 91 |
+| 其余（routing/embed/norm/PLE/杂项） | 23.9 ms | 2.6% | — |
+| **合计** | **932.4 ms** | 100% | 5,640 |
+
+- wall 1.02 s vs GPU 932 ms ⇒ **GPU-bound（91%）**，host gap 只有 ~90 ms；
+- **MoE 合计 694.8 ms = 74.5%**，其中 gate/up 419、down 271；这是 9k 目标的唯一主战场。
+
+### 183.2 9k 的算术（更严格）
+
+4K 的 9k = wall 447 ms。按当前非 MoE 预算（932−695 = 237 ms）不再优化时，MoE 必须 ≤210 ms，
+即 **gate/up+down 需要 3.3×**；即使非 MoE 也砍半（~120 ms），MoE 仍要 ≤330 ms（2.1×）。
+对照带宽下界：每个 4K request 的专家权重字节 = 2 个 chunk × 40 层 × 460 MB ≈ **36.8 GB**（chunk
+2048 时每层每 chunk 都触碰全部 256 专家），HBM 下界仅 ~37 ms ⇒ 现在的 695 ms 是下界的 **19×**，问题在
+decode/调度而不是带宽。
+
+### 183.3 chunk 扫描：2048 最优；单 chunk（4096）被 QSA sparse 阻断
+
+| chunk | prefill（QSA 健康时） | 备注 |
+|---|---|---|
+| 1024 | 3.84k | 4 pass |
+| 1536 | 3.2–3.9k（QSA 波动） | 历史推荐值 |
+| 1792 | 3.85k | |
+| **2048** | **3.90–4.00k** | 当前最佳 |
+| 2560 | 1.64k（该次 QSA 73 ms/launch，退化） | 不可比 |
+| 3072 | 3.1–3.7k（QSA 10 ms/launch） | 2 pass |
+| 4096 | **1.56–1.65k（QSA 132–148 ms/launch，3 次稳定）** | 单 pass |
+
+- **单 chunk 是唯一能砍掉一半 MoE 权重 decode 的结构性开关**（36.8 GB → 18.4 GB，MoE 理论可到
+  ~350 ms，wall 可到 ~0.6 s ≈ 6.2k），但被 QSA 阻断：单 chunk 时 sparse 内核要在 **全前缀
+  （positions 从 0 起、4021 queries）** 上跑，`[qsa-args]` 显示 `pos=[0 0]`、`counts=[0 0 0 1]` 开局；
+  内核侧时间 132–148 ms/launch（对比 chunk2 的 2.6–2.9 ms），即 **~50×**；
+- 结论：**先修 QSA sparse 在全前缀大批 queries 下的爆炸，才能兑现单 chunk 的 MoE −50%**。
+
+### 183.4 环境开关矩阵（chunk 2048，QSA 健康）
+
+| 配置 | prefill |
+|---|---|
+| base | 3,970 / 4,000 |
+| `NINFER_GGML_GROUPED_MMA16_RT=0`（关 route-inner） | 3,170（−20%）⇒ RT 是默认正确选择 |
+| `NINFER_GGML_GROUPED_MMA16=0`（f32 grouped） | 2,660（−33%） |
+| `NINFER_MOE_RESIDENT=1` | 4,030（+1%，噪声内，保留为可选） |
+
+### 183.5 K-quant packed-code gate/up 原型在健康窗口的 kernel 级 A/B
+
+同一窗口（QSA 健康）交替 nsys：
+
+| 臂 | gate/up 总时间 | 均值/launch |
+|---|---|---|
+| 基线 `gate_up_mma16_rt`（80 launch） | **418.9 ms** | 5.24 ms |
+| 原型 `gate_up_kq_mma`（80 launch） | **497.7 ms（+18.8%）** | 6.22 ms |
+| down（未改） | 271.4 / 272.4 ms | 对照稳定 |
+
+⇒ 之前"服务均值慢 12–35%"在健康窗口仍成立（+19%），原型确认是负结果、默认关；要让它有竞争力，
+必须按 §182.8 的下一档重做（smem ≤50 KB 拿 2 CTA/SM、128 值 stage + 4–6 深度 prefetch）。
+
+### 183.6 下一步（按收益排序）
+
+1. **QSA sparse 全前缀爆炸**（单 chunk 的前置）：目标 132 ms → ≤5 ms/launch；修好后单 chunk 的
+   MoE 权重 decode 减半，4K 预计 5.5–6.2k（配置文件改动，不动数值契约）；
+2. **MoE 内核重做**（gate/up + down）：目标 695 → ≤350 ms。带宽下界 37 ms、当前 19× 差距，主要在
+   decode/调度；packed-code + 真异步流水线 + 2 CTA/SM 是候选（v2/v3 的失败原因已记录）；
+3. 非 MoE 的 237 ms 里 q8（69.5）、hc（48.4）、QSA（39.4）为下一梯队，合计 ~157 ms；
+4. 9k 需要 1+2 同时成立（MoE ≤330 且非 MoE ≤120）；只做其中一项最好到 5–6k。若两轮内无法同时
+   推进，应在 §179.1 的五项里重新排序（MoE 分组/job 重写与 QSA fp8-KV 内核是其中两项）。
