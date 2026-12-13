@@ -6188,3 +6188,17 @@ GPU 内核总时长（nsys 全量 kernel sum，ASCII 4K prefill）：
 ### 172.4 备注
 
 本轮测量窗口桌面 VRAM 2.0–2.4 GiB（降级窗），端到端数字仅作参考；内核级 nsys 数据可用。
+
+### 172.5 追加：feature tile 变宽（32 features × 16 tokens）同样无效
+
+`NINFER_HC_UP32X16` 把 CTA 数减半（feature tile 16→32，token tiling 不变）。nsys 全量内核：
+
+| 臂 | up_mix | GPU 合计 |
+|---|---|---|
+| 基线 16x16 | 40.5 ms（324 次）| 411.9 ms |
+| 32x16（部分路由生效） | **41.9 ms**（324 次，含 16x16 残留）| 391.0 ms |
+
+⇒ 更宽 feature tile **没有**降低该内核时间；结合 §172.2 的 64-token 分块（−7%），hc up-mix 在
+2048 列下既不带宽受限、也不 CTA 数受限，而是受每 CTA 内部（rank 很窄的 MMA 链 + 组间
+`__syncthreads`）限制。⇒ hc 的两个"计划层"方向都到顶，必须改 kernel 结构（例如一次处理多
+token 的 K 维展开、或把 down 的活化留在 smem 供 up 直接消费）。env 臂已回退。
