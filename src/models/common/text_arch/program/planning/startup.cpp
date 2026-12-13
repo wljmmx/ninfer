@@ -10,6 +10,7 @@
 #include "models/common/text_arch/execution/vision.h"
 #include "models/common/text_arch/execution/workspace.h"
 #include "core/device.h"
+#include "ops/loop/loop_adapter.hpp"
 #include "core/draft_window.h"
 #include "ninfer/ops/gated_delta_net.h"
 #include "ninfer/ops/candidate_selector.h"
@@ -175,6 +176,44 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     const std::int32_t state_image_slots = checked_i32(
         device_state_image_slots(static_cast<std::uint32_t>(logical_state_image_slots)),
         "Qwen3.5 StateImage slot count exceeds int32");
+    // Loop adapter (opt-in): the recurrent core needs its own GDN/QSA state per extra pass, in
+    // the same slot space the lanes use (strata appends them after the base range). The extra
+    // slots grow every StateImage instead of adding images, so a pass never aliases a lane.
+    std::int32_t loop_linear_extra_slots = 0;
+    std::int32_t loop_qsa_extra_slots    = 0;
+    {
+        const auto& loop_adapter_now = ninfer::loop::loop_adapter();
+        if (loop_adapter_now.loaded() && loop_adapter_now.num_passes >= 2) {
+            const std::int64_t core_begin = loop_adapter_now.core_start;
+            const std::int64_t core_end   = loop_adapter_now.core_end;
+            const std::int64_t layer_count =
+                static_cast<std::int64_t>(config.layer_types.size());
+            std::int64_t core_gdn = 0, core_qsa = 0;
+            for (std::int64_t il = core_begin;
+                 il < core_end && il < layer_count; ++il) {
+                if (config.layer_types[static_cast<std::size_t>(il)] ==
+                    MixerKind::IndexedAttention) {
+                    ++core_qsa;
+                } else {
+                    ++core_gdn;
+                }
+            }
+            const std::int64_t extra_passes = loop_adapter_now.num_passes - 1;
+            loop_linear_extra_slots = checked_i32(
+                static_cast<std::uint64_t>(extra_passes * core_gdn),
+                "loop: extra GDN state slots exceed int32");
+            loop_qsa_extra_slots = checked_i32(
+                static_cast<std::uint64_t>(extra_passes * core_qsa),
+                "loop: extra QSA state slots exceed int32");
+            std::fprintf(stderr,
+                         "[loop] state slots: +%d GDN, +%d QSA per pass set (T=%d, core [%lld,%lld))\n",
+                         loop_linear_extra_slots, loop_qsa_extra_slots,
+                         loop_adapter_now.num_passes,
+                         static_cast<long long>(core_begin),
+                         static_cast<long long>(core_end));
+            std::fflush(stderr);
+        }
+    }
     const auto effective_prefill_chunk =
         static_cast<std::int32_t>(std::min(plan.prefill_chunk, plan.capacity));
     const std::uint32_t logical_pages  = page_count(plan.capacity);
@@ -226,7 +265,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                 .index_head_dim        = geometry.index_head_dim,
                 .index_blocks_per_page = qsa::qsa_index_blocks_per_page(geometry),
                 .tail_columns          = geometry.tail_columns,
-                .state_slots           = state_image_slots,
+                .state_slots           = state_image_slots + loop_qsa_extra_slots,
             };
         }
     }
@@ -240,7 +279,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                 .value_heads = (config.gdn ? dimension(config.gdn->linear_num_value_heads) : 0),
                 .value_head_dim = (config.gdn ? dimension(config.gdn->linear_value_head_dim) : 0),
                 .key_head_dim   = (config.gdn ? dimension(config.gdn->linear_key_head_dim) : 0),
-                .slot_count     = state_image_slots,
+                .slot_count     = state_image_slots + loop_linear_extra_slots,
                 .conv_dtype     = DType::BF16,
             },
         .hidden = frame_width,

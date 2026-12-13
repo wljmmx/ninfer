@@ -9117,3 +9117,16 @@ mixer_rank=entry_rank=128, lora_rank=16, alpha=32）。
 | 再切回 `true` | 恢复 200 |
 
 下一步：per-pass state slots + pass>=1 钩子；完成后 `/control/loop` 打开即真正执行 T=2。
+
+## 241. Loop per-pass state 槽位落地（+12 GDN / +4 QSA）（round 241）
+
+- Loop adapter 加载点前移到 sequence planner 之前（`make_sequence_planner` 前），这样布局规划能看到
+  adapter 已加载；
+- `startup.cpp` 规划 state 规格时按 loop core 范围统计：core [12,28) 中 **GDN 12 层 / QSA 4 层**，
+  每个额外 pass 追加 `(T-1)*12` 个 Linear Attention slot 与 `(T-1)*4` 个 QSA state slot
+  （`LinearAttentionStatePoolSpec.slot_count` 与 `QsaCacheSpec.state_slots` 同时扩展）；
+- 这些槽位加在**每个 StateImage 内部**而不是新增 image，pass 不会与 lane 别名；
+- 实测（adapter+bypass）：`[loop] state slots: +12 GDN, +4 QSA per pass set (T=2, core [12,28))`，
+  且 24-id 与 stock 逐位一致；未配置 adapter 时无任何变化（默认路径门禁不受影响）。
+- 下一步：把 pass>=1 的 step 映射到这些附加 slot（`LoopStep.gdn_slot/qsa_slot` +
+  `set_linear_state_slots`/qsa_tail_view），并接 workspace_entry/cross_pass_mixer/LoRA 钩子。
