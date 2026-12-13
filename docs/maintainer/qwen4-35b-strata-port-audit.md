@@ -9141,3 +9141,14 @@ mixer_rank=entry_rank=128, lora_rank=16, alpha=32）。
 - 至此 loop 前向接线所需的"数据面"底座就绪：R 缓冲布局/转换、per-pass 槽位规划、调度、运行期开关。
 - 下一项：`run_one_layer` 中 pass>=1 的步骤序列（workspace_entry/cross_pass_mixer/LoRA 钩子），
   使用 `LoopStep.gdn_slot/qsa_slot` 选择附加 slot；先做 T=2 预填。
+
+## 243. Loop per-pass 槽位口径修正：+1 个完整 image slot / 额外 pass（round 243）
+
+上一轮把 core 层数（12 GDN/4 QSA）当作槽位增量，但那套 ordinal 是 Strata 的**逐层平铺**布局；
+本引擎的 Linear Attention / QSA slot 空间是**每个 lane 一张完整 state image**。因此每个额外
+recurrent pass 需要的是 `1 × 基础槽位数`，而不是 12/4：
+
+- 修正后：`loop_linear_extra_slots = loop_qsa_extra_slots = state_image_slots * (T-1)`；
+- 实测（adapter+bypass）：`[loop] state slots: +1 image slot(s) for T=2 (1 extra pass(es) of 1 base slot(s))`，
+  状态镜像不再被 12 倍放大；24-id 与 stock 逐位一致；无 adapter 时完全不变；
+- 该槽位在 forward 接线时作为"pass p 的完整状态集"使用（core 层在各自 layer 维度读写该 slot）。

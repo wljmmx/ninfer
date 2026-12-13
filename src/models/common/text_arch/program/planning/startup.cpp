@@ -184,35 +184,22 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     {
         const auto& loop_adapter_now = ninfer::loop::loop_adapter();
         if (loop_adapter_now.loaded() && loop_adapter_now.num_passes >= 2) {
-            const std::int64_t core_begin = loop_adapter_now.core_start;
-            const std::int64_t core_end   = loop_adapter_now.core_end;
-            const std::int64_t layer_count =
-                static_cast<std::int64_t>(config.layer_types.size());
-            std::int64_t core_gdn = 0, core_qsa = 0;
-            for (std::int64_t il = core_begin;
-                 il < core_end && il < layer_count; ++il) {
-                if (config.layer_types[static_cast<std::size_t>(il)] ==
-                    MixerKind::IndexedAttention) {
-                    ++core_qsa;
-                } else {
-                    ++core_gdn;
-                }
-            }
+            // Our slot space is one complete state image per lane, not one entry per layer: an extra
+            // recurrent pass needs its own complete slot set, so the extras are (T-1) sets of the
+            // already-planned physical slots rather than the per-layer ordinals build_loop_schedule
+            // reports (that schedule is per-layer; the mapping to images happens where the pass runs).
             const std::int64_t extra_passes = loop_adapter_now.num_passes - 1;
             loop_linear_extra_slots = checked_i32(
-                static_cast<std::uint64_t>(extra_passes * core_gdn),
+                static_cast<std::uint64_t>(state_image_slots) *
+                    static_cast<std::uint64_t>(extra_passes),
                 "loop: extra GDN state slots exceed int32");
-            loop_qsa_extra_slots = checked_i32(
-                static_cast<std::uint64_t>(extra_passes * core_qsa),
-                "loop: extra QSA state slots exceed int32");
+            loop_qsa_extra_slots = loop_linear_extra_slots;
             std::fprintf(stderr,
-                         "[loop] state slots: +%d GDN, +%d QSA per pass set (T=%d, core [%lld,%lld))\n",
-                         loop_linear_extra_slots, loop_qsa_extra_slots,
-                         loop_adapter_now.num_passes,
-                         static_cast<long long>(core_begin),
-                         static_cast<long long>(core_end));
+                         "[loop] state slots: +%d image slot(s) for T=%d (%d extra pass(es) of %d base slot(s))\n",
+                         loop_linear_extra_slots, loop_adapter_now.num_passes,
+                         static_cast<int>(extra_passes), state_image_slots);
             std::fflush(stderr);
-        }
+    }
     }
     const auto effective_prefill_chunk =
         static_cast<std::int32_t>(std::min(plan.prefill_chunk, plan.capacity));
