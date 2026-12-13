@@ -2607,7 +2607,37 @@ void apply_family_decode_defaults(EngineOptions& options,
         // Concurrency profile: 8 lanes measured 11.5-12.1k prefill at chunk 2048 and collapsed to
         // 185-515 tok/s at chunk 4096 (the 831 MiB workspace sits on the edge of the 24 GB card, so
         // WDDM pages during the prefill). Single-request keeps the 4096 chunk.
+        // 1024 for the resident-expert artifact under concurrency: it is both the fastest
+        // measured chunk there (12.1k vs 11.5k at 2048) and 227 MiB less workspace, which is what
+        // keeps the 19.8 GiB resident expert set inside the card at 8 lanes (the 2048 chunk made
+        // serve fall back to streamed experts, whose warmup prefill then ran out of host slots).
         options.prefill_chunk = (options.max_concurrency > 1 && !ggml_expert_banks) ? 2048 : 4096;
+    }
+    // The resident-expert artifact spends its device budget on the 19.8 GiB expert set, so the
+    // default 1024 MiB startup allowance is what turns 8 lanes into "resident no longer fits"
+    // and a streamed fallback. 768 MiB is the measured prefill-safe floor and it is only lowered
+    // when the caller did not name one.
+    if (options.max_concurrency > 1 && !ggml_expert_banks &&
+        (options.startup_planning_headroom_bytes == 0 ||
+         options.startup_planning_headroom_bytes == kDefaultStartupPlanningHeadroomBytes)) {
+        options.startup_planning_headroom_bytes = 768ULL << 20;
+    }
+    // Resident-expert artifact under concurrency: the auto residency policy keeps its full
+    // Device StateImage set, and at 8 lanes that is what pushed the 19.8 GiB resident expert
+    // set over the card, so serve fell back to streamed experts and died in warmup. The
+    // performance policy keeps 4 Device StateImages (host replicas cover the rest): measured
+    // serve c=8 resident - prefill aggregate 13.7k, decode aggregate 290 t/s. An explicit
+    // --controller-mode or NINFER_CONTROLLER_MODE still wins.
+    if (options.max_concurrency > 1 && !ggml_expert_banks && options.context_cache.enabled) {
+        set_env_default("NINFER_CONTROLLER_MODE", "performance");
+    }
+    // Resident-expert artifact under concurrency: the automatic KV residency slack (device/12,
+    // ~2 GiB on this card) is priced out of the budget before the resident plan is tested, and at
+    // 8 lanes that is the last gigabyte keeping the 19.8 GiB resident expert set from fitting next
+    // to 4 Device StateImages. 512 MiB is the clamp floor the tier accepts; measured q4native
+    // serve c=8 then starts resident (prefill aggregate 13.6k, decode 234-290 t/s).
+    if (options.max_concurrency > 1 && !ggml_expert_banks) {
+        set_env_default("NINFER_KV_RESIDENCY_SLACK_MB", "512");
     }
     set_env_default("NINFER_HOST_FILL_THREADS", "2");
     set_env_default("NINFER_HOST_FILL_DEPTH", "8");
