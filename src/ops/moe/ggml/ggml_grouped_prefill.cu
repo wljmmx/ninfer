@@ -65,10 +65,90 @@ __device__ __forceinline__ void decode_block_f32(const std::uint8_t* block, floa
     }
 }
 
+// Vector-load forms of the span decoder. The scalar form compiles to one byte load per value (882
+// LDG.E.U8 in this object), which is what made the prefill weight decode latency-bound: the same
+// 144/176 bytes are touched one byte at a time in a dependent chain. The header, the Q5_K high-bit
+// plane and the two code words are instead loaded as 16-byte vectors and the values are extracted
+// with shifts, keeping the exact expressions (`d1 * float(q) - m1`, same group scales) so the
+// weights are bit-identical. Q6_K rows are 420 B in the down bank (not 16-byte aligned), so that
+// type keeps the scalar path; the caller re-checks the alignment before taking the vector form.
+__device__ __forceinline__ int header_byte(const uint4& h, int i) {
+    const std::uint32_t w = i < 4 ? h.x : i < 8 ? h.y : i < 12 ? h.z : h.w;
+    return int((w >> (8 * (i & 3))) & 0xFFu);
+}
+
+__device__ __forceinline__ void scale_min_k4_reg(int j, const uint4& h, int& sc, int& mn) {
+    // `scales` start at block byte 4; this is scale_min_k4(block + 4) with the bytes read from the
+    // header vector instead of memory.
+    if (j < 4) {
+        sc = header_byte(h, 4 + j) & 63;
+        mn = header_byte(h, 8 + j) & 63;
+    } else {
+        sc = (header_byte(h, 8 + j) & 0x0f) | ((header_byte(h, j) >> 6) << 4);
+        mn = (header_byte(h, 8 + j) >> 4) | ((header_byte(h, 4 + j) >> 6) << 4);
+    }
+}
+
+__device__ __forceinline__ void decode_span_vec4k(const std::uint8_t* block, int span, float* out) {
+    const uint4 h  = *reinterpret_cast<const uint4*>(block);
+    const float d  = half_to_float(std::uint16_t(h.x & 0xffffu));
+    const float mn = half_to_float(std::uint16_t(h.x >> 16));
+    int sc = 0, m = 0;
+    scale_min_k4_reg(span * 2, h, sc, m);
+    const float d1 = d * float(sc), m1 = mn * float(m);
+    scale_min_k4_reg(span * 2 + 1, h, sc, m);
+    const float d2 = d * float(sc), m2 = mn * float(m);
+    const uint4* qp = reinterpret_cast<const uint4*>(block + 16 + std::size_t(span) * 32);
+    const std::uint32_t qw[8] = {qp[0].x, qp[0].y, qp[0].z, qp[0].w,
+                                 qp[1].x, qp[1].y, qp[1].z, qp[1].w};
+#pragma unroll
+    for (int l = 0; l < 32; ++l) {
+        const std::uint32_t byte = (qw[l / 4] >> (8 * (l & 3))) & 0xFFu;
+        out[l]      = d1 * float(byte & 0x0f) - m1;
+        out[32 + l] = d2 * float(byte >> 4) - m2;
+    }
+}
+
+__device__ __forceinline__ void decode_span_vec5k(const std::uint8_t* block, int span, float* out) {
+    const uint4 h  = *reinterpret_cast<const uint4*>(block);
+    const float d  = half_to_float(std::uint16_t(h.x & 0xffffu));
+    const float mn = half_to_float(std::uint16_t(h.x >> 16));
+    int sc = 0, m = 0;
+    scale_min_k4_reg(span * 2, h, sc, m);
+    const float d1 = d * float(sc), m1 = mn * float(m);
+    scale_min_k4_reg(span * 2 + 1, h, sc, m);
+    const float d2 = d * float(sc), m2 = mn * float(m);
+    const uint4* hp = reinterpret_cast<const uint4*>(block + 16);
+    const std::uint32_t hw[8] = {hp[0].x, hp[0].y, hp[0].z, hp[0].w,
+                                 hp[1].x, hp[1].y, hp[1].z, hp[1].w};
+    const uint4* qp = reinterpret_cast<const uint4*>(block + 48 + std::size_t(span) * 32);
+    const std::uint32_t qw[8] = {qp[0].x, qp[0].y, qp[0].z, qp[0].w,
+                                 qp[1].x, qp[1].y, qp[1].z, qp[1].w};
+    const std::uint32_t u1 = 1u << (2 * span);
+    const std::uint32_t u2 = 2u << (2 * span);
+#pragma unroll
+    for (int l = 0; l < 32; ++l) {
+        const std::uint32_t byte = (qw[l / 4] >> (8 * (l & 3))) & 0xFFu;
+        const std::uint32_t high = (hw[l / 4] >> (8 * (l & 3))) & 0xFFu;
+        out[l]      = d1 * float((byte & 0x0f) + ((high & u1) ? 16 : 0)) - m1;
+        out[32 + l] = d2 * float((byte >> 4) + ((high & u2) ? 16 : 0)) - m2;
+    }
+}
+
 // Decode 64 of a 256-value block's values: span s covers out[64s .. 64s+63]. Same expressions and
 // order as decode_block_f32, so the values are bit-identical; four threads share the row's work.
 template <int TYPE>
 __device__ __forceinline__ void decode_block_span(const std::uint8_t* block, int span, float* out) {
+    if constexpr (TYPE == 0 || TYPE == 1) {
+        if ((reinterpret_cast<std::uintptr_t>(block) & 15u) == 0) {
+            if constexpr (TYPE == 0) {
+                decode_span_vec4k(block, span, out);
+            } else {
+                decode_span_vec5k(block, span, out);
+            }
+            return;
+        }
+    }
     if constexpr (TYPE == 0) {
         const float d     = half_at(block);
         const float mn    = half_at(block + 2);
