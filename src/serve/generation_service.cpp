@@ -1793,6 +1793,46 @@ void GenerationService::warmup() {
         prepare_impl(request, GenerationConsumerMode::Aggregate, {}, {}, {}, {},
                      CacheParticipation::Disabled, DeadlinePolicy::UnboundedStartup);
     run(prepared, nullptr);
+
+    // V13-warm: one prompt-sized prefill before the server accepts requests. The host-leg
+    // configuration pays several one-time costs inside the FIRST full chunk (Device-alias first use,
+    // the host expert tier's first fill, and the graph/pool warm-up): the 22-token warmup above
+    // cannot reach them, so the first real 4K request measured 5.03k against 6.68k steady (audit
+    // 194). One chunk-length prompt here moves that cost into startup, where it is paid once
+    // instead of inside a user's request. No arithmetic changes: the request is discarded.
+    // NINFER_SERVE_WARMUP_PREFILL=0 opts out for an A/B.
+    const bool prefill_warmup = [] {
+        const char* value = std::getenv("NINFER_SERVE_WARMUP_PREFILL");
+        if (value != nullptr && *value != '\0' && value[0] == '0') { return false; }
+        return std::getenv("NINFER_HOST_LEG_PREFILL") != nullptr;
+    }();
+    if (!prefill_warmup) { return; }
+    const std::uint32_t chunk = options_.launch.engine.prefill_chunk;
+    const std::uint32_t cap   = options_.launch.engine.max_context;
+    // One full chunk: the first chunk of any 4K request has this exact shape, and it routes enough
+    // tokens to touch every expert of every layer. Leave room for the requested output token.
+    const std::uint32_t target = std::min(chunk, cap > 32 ? cap - 32 : 0);
+    if (target < 256) { return; }
+    // ASCII at 4-5 characters per token; overshoot a little so the tokenizer's merges cannot leave
+    // the prompt short of the chunk.
+    const std::size_t chars = static_cast<std::size_t>(target) * 5;
+    std::string text;
+    text.reserve(chars + 64);
+    while (text.size() < chars) { text += "The quick brown fox jumps over the lazy dog. "; }
+    GenerationRequest prefill_request;
+    ChatTurn        long_turn;
+    long_turn.role = ChatRole::User;
+    ContentPart long_content;
+    long_content.kind     = ContentKind::Text;
+    long_content.text     = std::move(text);
+    long_content.type_raw = "text";
+    long_turn.content.push_back(std::move(long_content));
+    prefill_request.messages.push_back(std::move(long_turn));
+    prefill_request.max_tokens = 1;
+    PreparedRequest long_prepared =
+        prepare_impl(prefill_request, GenerationConsumerMode::Aggregate, {}, {}, {}, {},
+                     CacheParticipation::Disabled, DeadlinePolicy::UnboundedStartup);
+    run(long_prepared, nullptr);
 }
 
 } // namespace ninfer::serve
