@@ -9180,3 +9180,18 @@ recurrent pass 需要的是 `1 × 基础槽位数`，而不是 12/4：
 验证：`ninfer` 构建通过；默认路径 24-id 逐位不变；adapter+experiment 的 T=2 路径仍 exit=0。
 下一项：把钩子接到层体内（GDN qkv/z/a/b/out、QSA K/V/Q/O、MoE router、shared expert、块输出），
 再接 coda/cd_omega；接完后才做与 Strata 的数值对照。
+
+## 246. dual-coda LoRA 钩子接入第一处：块输出 kAttn（round 246）
+
+- 适配器是 `strata_dual_coda_loop_v1`：真正生效的 LoRA 目标是**块输出** `kAttn`（token mixer 输出后）
+  与 `kMlp`（MoE 输出后），外加 coda 层同类 LoRA；逐投影的 15 类 target 是 v3 另一条路线。
+- 已在 `run_one_layer` 接入 `kAttn`：
+  - x = HC-mixed 块输入（`hc_.input`，bf16，行宽 hidden），y = mixer 输出（`hc_.output`），
+    经 `loop_lora_add_bf16`（bf16→f32 计算、bf16 加回）；
+  - 生效范围：pass≥1 的 core 层 + coda 层（pass 0 的 prelude/core 无 LoRA，保证 T=1 位相同）；
+- 实测：
+  - 默认路径 24-id 逐位不变；
+  - adapter+experiment（T=2）24…8 tokens 输出变为
+    `760 1156 12134 914 3766 866 3296 466`（LoRA 已实际作用于 extra pass；尚缺 kMlp/coda 全量钩子，
+    因此仍不是最终训练数值）。
+- 下一项：同法接入 `kMlp`（MoE 输出后），再核对 coda 层与 `cd_omega` 语义。

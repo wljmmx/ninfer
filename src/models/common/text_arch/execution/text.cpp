@@ -3101,6 +3101,24 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
             }
         }
     }
+    // Dual-coda LoRA targets: the owner's adapter attaches block-output LoRAs (kAttn after the token
+    // mixer, kMlp after the MoE block) on every extra-pass core layer and on the coda layers. The
+    // pass-0 prelude and the pass-0 core have no LoRA, which is what makes T=1 bit-identical.
+    const auto loop_lora_applies = [&](const ninfer::loop::LoopStep& step) {
+        const auto& adapter = ninfer::loop::loop_adapter();
+        if (!loop_experiment || !adapter.loaded() || ninfer::loop::loop_adapter_bypass()) {
+            return false;
+        }
+        if (step.pass >= 1) { return true; }
+        return step.layer >= adapter.core_end;
+    };
+    const auto loop_lora_add_block = [&](const ninfer::loop::LoopStep& step,
+                                         ninfer::loop::LoopTarget target, std::int32_t tokens) {
+        if (!hc_enabled() || hc_.input.data == nullptr || hc_.output.data == nullptr) { return; }
+        const int width = static_cast<int>(dimension(config_.hidden_size));
+        ninfer::loop::loop_lora_add_bf16(hc_.input.data, width, hc_.output.data, width, step.pass,
+                                         step.layer, target, tokens, ctx_.stream);
+    };
     const auto run_one_layer = [&](const ninfer::loop::LoopStep& step) {
         const std::size_t layer = static_cast<std::size_t>(step.layer);
         // Loop pass >= 1: the residual is rebuilt (or mixed) from the anchor and the previous pass's
@@ -3258,7 +3276,10 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                 mx_attn_done = std::chrono::steady_clock::now();
                 gap_stamp("mixer.attn", layer);
                 if (hc) {
-                    nan_probe("pre-combine-residual", hc_.residual, layer);
+                    if (loop_lora_applies(step)) {
+            loop_lora_add_block(step, ninfer::loop::LoopTarget::kAttn, tokens);
+        }
+        nan_probe("pre-combine-residual", hc_.residual, layer);
                     nan_probe("pre-combine-product", hc_.output, layer);
                     residual_dump("pre-mixer-combine", hc_.residual, 10240, tokens,
                                   static_cast<int>(layer), ctx_.stream);
