@@ -3431,6 +3431,51 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
                                                       : loop_err);
         }
         std::fprintf(stderr, "[loop] %s\n", loop_summary.c_str());
+        // Validate the execution schedule against this model now, so a geometry the forward
+        // path cannot honor fails at startup instead of on the first request. The QSA interval
+        // is read from the mixer pattern (every indexed layer is a full-attention layer).
+        {
+            const auto& loop_adapter_now = ninfer::loop::loop_adapter();
+            std::int64_t loop_prev_qsa = -1, loop_qsa_interval = 1;
+            bool loop_pattern_regular = true;
+            for (std::int64_t il = 0; il < loop_layers; ++il) {
+                const auto& mixer = loop_text.layers[static_cast<std::size_t>(il)].mixer;
+                if (!std::holds_alternative<models::text_arch::execution::AttentionParameters>(mixer)) {
+                    continue;
+                }
+                if (loop_prev_qsa >= 0) {
+                    const std::int64_t step = il - loop_prev_qsa;
+                    if (loop_qsa_interval == 1) { loop_qsa_interval = step; }
+                    else if (step != loop_qsa_interval) { loop_pattern_regular = false; }
+                }
+                loop_prev_qsa = il;
+            }
+            if (!loop_pattern_regular) { loop_qsa_interval = 1; }
+            const auto loop_plan = ninfer::loop::build_loop_schedule(
+                loop_layers, loop_qsa_interval, 0, loop_layers, false);
+            const std::int64_t loop_core_len =
+                loop_adapter_now.core_end - loop_adapter_now.core_start;
+            const std::int64_t loop_expected =
+                loop_layers + (loop_adapter_now.num_passes - 1) * loop_core_len;
+            const auto loop_extra_gdn = ninfer::loop::loop_extra_gdn_slots(
+                0, loop_layers, loop_qsa_interval);
+            const auto loop_extra_qsa = ninfer::loop::loop_extra_qsa_slots(
+                0, loop_layers, loop_qsa_interval);
+            std::fprintf(stderr,
+                         "[loop] schedule steps=%lld (expected %lld) core_len=%lld "
+                         "qsa_interval=%lld extra_gdn=%lld extra_qsa=%lld\n",
+                         static_cast<long long>(loop_plan.size()),
+                         static_cast<long long>(loop_expected),
+                         static_cast<long long>(loop_core_len),
+                         static_cast<long long>(loop_qsa_interval),
+                         static_cast<long long>(loop_extra_gdn),
+                         static_cast<long long>(loop_extra_qsa));
+            std::fflush(stderr);
+            if (static_cast<std::int64_t>(loop_plan.size()) != loop_expected) {
+                throw std::runtime_error(
+                    "loop: the adapter schedule does not match the layer count of this model");
+            }
+        }
         std::fflush(stderr);
     }
     // T156 (V10-01): the sizing decision, reported where it was taken. The three ledgers are the

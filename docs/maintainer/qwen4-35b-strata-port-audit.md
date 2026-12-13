@@ -9066,3 +9066,22 @@ mixer_rank=entry_rank=128, lora_rank=16, alpha=32）。
   `loop_set_bypass()` 可由控制面后续切换）；
 - 三态实测：无 env（24-id 不变）；adapter 无 bypass（清晰拒绝，exit=1）；adapter+bypass（加载成功且
   24-id 与 base 逐位一致）。
+
+## 238. Loop 调度在真实几何上验证通过（round 238）
+
+引擎启动时（adapter 已加载）立即用模型几何构建调度并校验：
+
+```
+[loop] geometry layers=40 embd=2048 hc=4
+[loop] T=2 core=[12,28) coda=12 hooks=56 mode=dual_coda cd_omega=1.000 cd_thinking=1(-2,248069)
+[loop] schedule steps=56 (expected 56) core_len=16 qsa_interval=4 extra_gdn=12 extra_qsa=4
+```
+
+- `steps = 40 + (T-1)×core_len(16) = 56` ✓；
+- QSA 间隔由 mixer 模式推导（每 4 层一个 full-attention）= 4 ✓；
+- **extra_gdn=12 / extra_qsa=4**，与 Strata 文档 "+(T-1)*12 GDN、+(T-1)*4 QSA" 完全一致——这给出
+  StateImage 需要扩展的 per-pass 槽位数（T=2 时 +12 GDN state、+4 QSA state）；
+- 24-id 与 stock 逐位一致（bypass 路径），调度不符会在启动期报错而不是请求期。
+
+下一步：按该调度把 `run_layers` 拆成 `run_layer(il)`，预填路径先跑 T=2（不需要 per-pass 槽位的
+部分先接：anchor/mprev/workspace_entry/cross_pass_mixer + LoRA 钩子），再扩 StateImage。
