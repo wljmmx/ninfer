@@ -273,6 +273,39 @@ void launch_sparse_gqa(const Tensor& query, const Tensor& gate, const PagedKVBat
             std::fflush(stderr);
         }
     }
+    // NINFER_QSA_COUNTS=1: sample the per-query selection counts and positions across the batch.
+    // A single-chunk prefill walks sparse attention from position 0, and the launch was measured
+    // tens of times slower there than on a later chunk (audit 185); the sample separates "more
+    // keys selected per query" from "the same work done slowly".
+    static const bool counts_debug = [] {
+        const char* value = std::getenv("NINFER_QSA_COUNTS");
+        return value != nullptr && *value != '\0';
+    }();
+    if (counts_debug && a.counts != nullptr) {
+        static int count_calls = 0;
+        if (++count_calls <= 22) {
+            int counts[9] = {0};
+            int pos_s[9]  = {0};
+            const int idxs[9] = {0, 1, 2, 3, a.tokens / 8, a.tokens / 4, a.tokens / 2,
+                                 (3 * a.tokens) / 4, a.tokens - 1};
+            for (int s = 0; s < 9; ++s) {
+                const int idx = std::min(std::max(idxs[s], 0), a.tokens - 1);
+                (void)cudaMemcpy(&counts[s], a.counts + idx, sizeof(int), cudaMemcpyDeviceToHost);
+                if (a.positions != nullptr) {
+                    (void)cudaMemcpy(&pos_s[s], a.positions + idx, sizeof(int),
+                                     cudaMemcpyDeviceToHost);
+                }
+            }
+            std::fprintf(
+                stderr,
+                "[qsa-counts] call=%d tokens=%d plan_inst=%d | counts@[0,1,2,3,T/8,T/4,T/2,3T/4,"
+                "T-1]=[%d %d %d %d %d %d %d %d %d] pos=[%d %d %d %d %d %d %d %d %d]\n",
+                count_calls - 1, a.tokens, int(plan.instance), counts[0], counts[1], counts[2],
+                counts[3], counts[4], counts[5], counts[6], counts[7], counts[8], pos_s[0],
+                pos_s[1], pos_s[2], pos_s[3], pos_s[4], pos_s[5], pos_s[6], pos_s[7], pos_s[8]);
+            std::fflush(stderr);
+        }
+    }
     const auto queries      = std::int64_t(a.tokens) * a.batch;
     // This slab only bounds grid.x (including the per-head merge); scratch/output indexing
     // stays global and T is not a semantic launch limit.
