@@ -6801,3 +6801,66 @@ decode/调度而不是带宽。
 job 表 + persistent CTA + cp.async 多级 staging + 融合 SwiGLU 结构搬到 GGML 分组预填路径。
 已按该规格启动实现（新文件 + env 开关，默认关；gate/up 先行，目标 kernel 级 gate/up 从 418.9 ms 降到
 <350 ms，24-id/PPL 逐位）。结果（正或负）会在下一节记录。
+
+## 184. 权重 decode 的 super-pass 放大：4K 交付预填 4.0k → 5.8k（round 168，2026-12-13）
+
+### 184.1 根因：decode 的摊销上限只有 64/32 条 route
+
+§183 的账里 MoE 695 ms 的 70% 以上花在"每个 layer-pass 把所有专家的 encoded 权重 decode 成 f16"。
+此前 `gate_up_mma16_rt_kernel` 的摊销上限是 `kRoutes(32) × kMaxPass(2) = 64` 条 route/次 decode，
+`down_mma16_kernel` 更低（每 32 条 route 就重 decode 一次）。但 4K/chunk2048 下 routes/expert 的均值虽
+是 64，**分布极偏**：热门专家远超 64/128，这些专家的 CTA 会反复重 decode 同一份 144/176 B 行。
+把 super-pass 上限抬到 256 条 route（`kMaxPass 2→8`，gate/up 与 down 都改）后：
+
+- 每个 route 的 K 累加顺序不变（仍然 kg 递增、同一 f32 表达式），只是把更多 route 的 pass 折叠进
+  同一次权重 decode ⇒ **逐位精确**；
+- 寄存器：gate/up `REG 209→255`（无 spill，恰好到顶），down `REG 96→168`；
+- smem 仅 meta 数组增大（+768 B / +896 B），仍在 1 CTA/SM 的 96 KB 以内。
+
+### 184.2 门禁（逐位）
+
+- 24-id：实测 `760 1156 369 9859 883 264 328 15 13 18 13 15 1 2243 314 2414 2512 328 16 15 17 19 1 471`，
+  与基线**逐位一致**；
+- PPL：`overall 1441 2.645703 14.093349`，与基线一致；
+- 长 prompt（4K，chunk 2048/3072/4096）前 4 个生成 id：新旧二进制均为 `760 1156 12134 914`（改了
+  super-pass 分组、不改每条 route 的累加顺序，故长 prompt 也一致）；
+- 回归测试：短 prompt、PPL、4K prompt 三条路径都跑通，无 NaN/崩溃。
+
+### 184.3 实测
+
+kernel 级（nsys，chunk 2048，同一窗口内两臂；注意 MoE 内核时间受 host-tier 窗口影响，单次可漂 ±40%，
+故以同窗口配对/端到端为准）：
+
+| 内核 | 改前（健康窗） | 改后（同窗配对） |
+|---|---|---|
+| gate/up 合计（80 launch） | 418.9 ms | 216–367 ms（两次测量，窗口不同） |
+| down 合计（320 launch） | 271.4 ms | **147.5 ms** |
+| MoE 合计 | 694.8 ms | ~370–515 ms |
+
+端到端（4K、chunk 2048、host-leg、graph ON、`[qsa-time]` 2.7–3.0 ms 的健康窗）：
+
+| 运行 | prefill |
+|---|---|
+| run1（QSA 93.7 ms，退化窗，作废） | 2,000 |
+| run2 | **5,650** |
+| run3 | **5,750** |
+| run4 | **5,830** |
+| run5 | **5,820** |
+
+⇒ 对照改前同配置健康窗的 3,620–4,000 tok/s：**+43–48%（约 5.8k）**，也超过历史安静窗 4.13k。
+chunk 3072 在 10 ms 级 QSA 下 3.9k（若 QSA 健康预计 5.5k 左右）；chunk 4096 的全前缀 QSA 仍是
+135 ms/launch，保持不用（§183.3 的结论不变）。
+
+### 184.4 更新后的账与 9k 差距
+
+健康窗 request ≈ 700 ms：MoE ≈ 370（gate/up ~225 + down ~148）、非 MoE ≈ 237、host gap ≈ 90。
+9k（447 ms）仍要求 MoE 再降 ~2.5× 或非 MoE 同步腰斩。剩余可动的 decode 摊销：热门专家在 256
+routes/super-pass 之后仍会触发第二轮 decode（分布长尾），把 kRoutes 抬到 64（需把 kCols 降到 32 腾出
+smem）或对长尾专家加"权重保持"特殊路径是下一档；另一条是把非 MoE 的 q8/hc/QSA 压下去（237 ms）。
+
+### 184.5 落地
+
+- 代码：`ggml_grouped_prefill.cu` 的 `kRtMaxPass=8`（`kRtRoutes=2*kMchunk` 命名化）、gate/up 与 down 的
+  super-pass 结构、对应 smem meta 计价；默认生效（不新增 env；该路径本就只在 grouped prefill 下使用），
+  **不改变任何数值契约**；
+- 回退口径：若后续窗口发现数值或性能问题，回退 SHA 为本节提交的父提交。
