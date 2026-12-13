@@ -9055,3 +9055,14 @@ mixer_rank=entry_rank=128, lora_rank=16, alpha=32）。
   `[loop] T=2 core=[12,28) coda=12 hooks=56 mode=dual_coda cd_omega=1.000 cd_thinking=1(-2,248069)`；
   同时 24-id 门禁与未启用 loop 时逐位一致（执行路径尚未接线，故不产生数值影响，符合预期）。
 - 下一步：`run_layers` 拆层 + `build_loop_schedule` 接线（先 T=1 bypass 零开销，再 T=2 预填/解码）。
+
+## 237. Loop 执行安全门 + 运行期 bypass（round 237）
+
+- `TextContext::run_layers` 入口：adapter 已加载且未被 bypass 时**明确拒绝**执行，报
+  `loop: the adapter is loaded but this build does not drive the loop schedule yet; set
+  NINFER_LOOP_BYPASS=1 (or unset NINFER_LOOP_ADAPTER) ...`，避免"加载了 adapter 却静默单 pass"的
+  错误输出；
+- `NINFER_LOOP_BYPASS=1`：加载 adapter 但所有请求走 stock 单 pass（运行期开关的启动形态，
+  `loop_set_bypass()` 可由控制面后续切换）；
+- 三态实测：无 env（24-id 不变）；adapter 无 bypass（清晰拒绝，exit=1）；adapter+bypass（加载成功且
+  24-id 与 base 逐位一致）。

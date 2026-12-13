@@ -9,6 +9,7 @@
 #include "models/common/text_arch/execution/partition_counters.h"
 #include "models/common/text_arch/execution/layer_capture.h"
 #include "models/common/text_arch/execution/mtp.h"
+#include "ops/loop/loop_adapter.hpp"
 #include "models/common/text_arch/execution/shape_class.h"
 #include "models/common/text_arch/execution/workspace.h"
 
@@ -2992,6 +2993,16 @@ extern "C" void ninfer_layer_gpu_report() {
 
 template <class Tap>
 void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
+    // Loop adapter: a loaded adapter asks for T passes over the core, and this build does not
+    // drive build_loop_schedule yet. Refuse the pass instead of running a silent single pass -
+    // the output would be a different model than the one the checkpoint was folded for. The
+    // runtime bypass keeps the adapter loaded for the day the wiring lands while stock T=1
+    // output stays available today.
+    if (ninfer::loop::loop_adapter().loaded() && !ninfer::loop::loop_adapter_bypass()) {
+        throw std::logic_error(
+            "loop: the adapter is loaded but this build does not drive the loop schedule yet; "
+            "set NINFER_LOOP_BYPASS=1 (or unset NINFER_LOOP_ADAPTER) for stock single-pass output");
+    }
     const bool prefill = ph == Phase::Prefill;
     const auto nan_probe = [&](const char* tag, const Tensor& value, std::size_t layer) {
         if (probe_env("NINFER_NAN_PROBE") == nullptr || value.data == nullptr) { return; }
