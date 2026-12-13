@@ -1213,6 +1213,19 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
                                         int(sizeof(float)) +
                                     2 * kMchunk * int(sizeof(int));
     const int gate_optin = 101376;  // sm_89 maximum dynamic shared memory per block
+    // NINFER_MOE_PREFILL_TIME=1: the grouped prefill layer's device time, split into gate/up and
+    // down, read from launch-adjacent events. nsys distorts this run's sparse attention (audit
+    // 185.2), and the MoE kernels are the budget that matters here, so the split is taken without
+    // the profiler. Diagnostic only: no allocation, addressing or arithmetic changes.
+    static const bool moe_time = [] {
+        const char* value = std::getenv("NINFER_MOE_PREFILL_TIME");
+        return value != nullptr && *value != '\0';
+    }();
+    cudaEvent_t moe_ev[3] = {nullptr, nullptr, nullptr};
+    if (moe_time) {
+        for (auto& ev : moe_ev) { (void)cudaEventCreate(&ev); }
+        (void)cudaEventRecord(moe_ev[0], stream);
+    }
     if (kq_mma && intermediate % kKqCols == 0 && hidden % kBlock == 0) {
         static bool kq_attr = [] {
             (void)cudaFuncSetAttribute(
@@ -1272,6 +1285,7 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
     } else {
         throw std::runtime_error("grouped prefill: unsupported hidden/intermediate width");
     }
+    if (moe_time) { (void)cudaEventRecord(moe_ev[1], stream); }
 
     // NINFER_GGML_GROUPED_VERIFY=1: host reference for the first route's gate/up before the down
     // pass consumes them. Copies the encoded rows of the first route's expert and the first x
@@ -1398,6 +1412,21 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
         down_reduce_kernel<<<tokens, 256, 0, stream>>>(
             contrib, coef, residual, slice_cols, top_k, slice_base, hidden, residual_col_elems,
             mode == MoeEpilogue::AddResidual ? 1 : 0);
+    }
+    if (moe_time) {
+        (void)cudaEventRecord(moe_ev[2], stream);
+        (void)cudaEventSynchronize(moe_ev[2]);
+        float gate_up_ms = 0.0f, down_ms = 0.0f;
+        (void)cudaEventElapsedTime(&gate_up_ms, moe_ev[0], moe_ev[1]);
+        (void)cudaEventElapsedTime(&down_ms, moe_ev[1], moe_ev[2]);
+        static int moe_calls = 0;
+        if (++moe_calls <= 96) {
+            std::fprintf(stderr, "[moe-time] call=%d tokens=%d gate_up=%.3f ms down=%.3f ms\n",
+                         moe_calls - 1, tokens, static_cast<double>(gate_up_ms),
+                         static_cast<double>(down_ms));
+            std::fflush(stderr);
+        }
+        for (auto& ev : moe_ev) { (void)cudaEventDestroy(ev); }
     }
     CUDA_CHECK(cudaGetLastError());
 }
