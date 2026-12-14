@@ -204,3 +204,44 @@ fallback). The no-spec path is bit-exact: 24-id above and PPL 1.177825.
   packaged release documents the verified KV-tier behaviour.
 - The 4K prefill ceiling under the K-quant + f16 contract is 6.6-6.9 k tok/s on this card (the 9 k
   target was reviewed and accepted as not reachable without changing the numeric contract).
+
+## Controller memory policy (2026-12-14 round 15)
+
+The controller now makes the line/spec decision that used to be operator advice:
+
+- **auto-line (console):** `*_q4native.ninfer` with `max_context >= 20480` is launched as the
+  sibling **precision** artifact (note logged); shorter contexts keep q4native. The precision line is
+  never redirected away. Direct CLI launches are unchanged.
+- **auto-spec:** long-context precision launches drop `--spec/--draft-tokens/--proposal-head/
+  --lm-head-draft` and run no-spec: with streamed experts a DFlash2/MTP verify batch multiplies
+  host expert fills (c=4/262k p27: no-spec ~35 tok/s, MTP k=3 ~18, DFlash2 k=12 ~10). q4native short
+  launches keep the selected draft backend.
+- **`--kv-capacity auto` is fill-aware for c>1:** the first lane keeps the full `max_context`, each
+  additional lane gets 32k tokens, plus the 8/7 prefix reserve. c=4/262k → **411,968 tokens /
+  6,437 pages** (3.74 GiB runtime) and the precision expert pool rises from 10,296 to **15,128 MiB**.
+  `max_context <= 32k` is unchanged; explicit `--kv-capacity` up to c×max_context still works
+  (e.g. 1,048,576 for four full 262k lanes, at a smaller expert pool). Requests whose aggregate
+  live context exceeds the ceiling wait for pages; they are not dropped.
+- **page-in tri-state fixed:** all sites now default the demand page-in leg on (`NINFER_KV_PAGE_IN=0`
+  or `NINFER_KV_NO_PAGE_IN=1` opts out), so the capacity bet prices both transfers; precision
+  c=4/262k now prints its measured bill and chooses B (kv-first) with the pool above.
+
+Measured on this artifact (auto shared KV, c=4, max_context=262144, `rk4v4`, `--vision`, no-spec):
+
+| workload | TTFT | total | throughput |
+|---|---|---|---|
+| p27 → 117 out | 0.57 s | 3.33 s | ~35 tok/s decode |
+| p5k → 16 out | 1.5 s | 1.83 s | ~3.3k tok/s prefill |
+| p90k → 64 out | **21.1 s** | **23.0 s** | prefill **4.28k tok/s**, decode **35.9 tok/s** |
+| 4 × p20k concurrent, 64 out each | 16.6-19.7 s | 24.3-24.7 s | all complete, aggregate decode ~37 tok/s |
+| 4 × p90k concurrent, 16 out each | 79.7-83.1 s | 83.7-84.1 s | all complete (360k live tokens; aggregate prefill ~4.5k tok/s) |
+
+The earlier long-context path was not slow because a host KV copy was slow: q4native at c=4/262k
+used **23,977 / 24,564 MiB of VRAM** and WDDM-paged the resident experts/draft pack (`[kv-page-in]
+slack` reported `addressed_missing=0`; warmup 2048-token chunks took 6.5-130 s). Precision plus
+DFlash2 at the same setting spent TTFT 43-46 s and total 57.6-71.4 s for 64-107 outputs at p90k
+(~4-8 tok/s decode). Four 90k lanes are the 360k-token edge of the 24 GB card (each lane ~4 tok/s);
+single p90k and four 20k agents run at ~35-37 tok/s aggregate. `q4native` launched directly at
+c=4/262k still has no safe VRAM headroom: use the console auto-line or the precision artifact with
+no-spec for long context. See release notes round 15 and ledger §308.
+

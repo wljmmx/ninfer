@@ -1016,11 +1016,60 @@ class Launcher:
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
 
+            # Controller auto-line policy (2026-12-14): long prompts need streamed experts. A
+            # q4native artifact keeps ~20.1 GiB of resident experts on a 24 GB card, leaving no
+            # headroom for a long-context KV arena and its draft pack; Windows then pages VRAM
+            # (WDDM) and a 262k/c=4 prefill becomes minutes. When the requested context is in the
+            # long-prompt regime, route to the sibling precision artifact automatically; short
+            # contexts keep the resident-expert q4native line (fast decode). The precision line is
+            # never redirected away. An explicit direct CLI launch is untouched.
+            auto_notes: list[str] = []
+            if max_context >= 20480 and model.name.lower().endswith("_q4native.ninfer"):
+                precision_name = model.name[:-len("_q4native.ninfer")] + ".ninfer"
+                candidates = [model.with_name(precision_name)]
+                if model.parent.name.lower().endswith("_q4native"):
+                    candidates.append(
+                        model.parent.with_name(model.parent.name[:-len("_q4native")]) /
+                        precision_name)
+                sibling = next((candidate for candidate in candidates
+                                if candidate.is_file()), None)
+                if sibling is not None:
+                    auto_notes.append(
+                        f"controller auto-line: max_context {max_context} >= 20480 -> "
+                        f"{sibling} (precision, streamed experts; q4native resident experts "
+                        "cannot hold long context on 24 GB)")
+                    model = sibling
+            precision_long = (max_context >= 20480 and
+                              not model.name.lower().endswith("_q4native.ninfer"))
+            if precision_long:
+                spec_value = None
+                for i, token in enumerate(extra):
+                    if token == "--spec" and i + 1 < len(extra):
+                        spec_value = extra[i + 1]
+                        break
+                if spec_value and spec_value != "none":
+                    cleaned = []
+                    i = 0
+                    while i < len(extra):
+                        token = extra[i]
+                        if token in ("--spec", "--draft-tokens", "--proposal-head"):
+                            i += 2
+                            continue
+                        if token == "--lm-head-draft":
+                            i += 1
+                            continue
+                        cleaned.append(token)
+                        i += 1
+                    extra = cleaned
+                    auto_notes.append(
+                        f"controller auto-spec: long-context precision line streams experts; "
+                        f"dropped speculative flags --spec {spec_value} (verify batches multiply "
+                        "host expert fills; no-spec gave the stable decode)")
             # The launch form remembers one option set across models, so switching from the
             # precision artifact to a text-only build used to hand it --spec dflash2 and fail in
             # the engine ("missing component dflash2"). Resolve the draft/vision flags against
             # what the artifact actually carries; drop what it cannot serve and say so in the log.
-            notes: list[str] = []
+            notes: list[str] = list(auto_notes)
             components = artifact_components(model)
             if components is not None:
                 spec_value = None

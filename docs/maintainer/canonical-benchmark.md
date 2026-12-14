@@ -186,3 +186,15 @@ reuses the target output head and leaves it unloaded; `--proposal-head optimized
 vs optimized 35.33 / 21.71 / 15.60% (keep full on q4native). DFlash2 pack-native reads the full
 output head and is unchanged by `--proposal-head optimized` (identical acceptance); keep full for
 DFlash2. No-spec gates are unchanged (precision PPL 1.177825 / q4native 1.175399; 24-id exact).
+
+## Controller auto policy (2026-12-14 round 15)
+
+Long-context (`max_context >= 20480`) q4native console launches are auto-routed to the sibling
+precision artifact, and long-context precision runs drop speculative flags (no-spec). `--kv-capacity
+auto` is fill-aware for c>1: first lane max_context + 32k per additional lane + 8/7 reserve; c=4/262k
+= 411,968 tokens / 6,437 pages (was 1,198,400 / 18,725), precision pool 15,128 MiB (was 10,296).
+page-in tri-state now defaults on at every site, so the capacity bet prices transfers and picks
+B (kv-first). Precision c=4/262k no-spec: p90k 64 out TTFT 21.1 s / total 23.0 s (prefill 4.28k tok/s,
+decode 35.9 tok/s); 4×20k concurrent 24.7 s; 4×90k concurrent 84.1 s. q4native c=4/262k direct was
+WDDM-overcommitted (23,977/24,564 MiB; addressed_missing=0) — not a host-KV copy bottleneck.
+

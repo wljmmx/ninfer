@@ -194,3 +194,22 @@ q4native 上 optimized 与 full 基本持平（35.33/21.71/15.60 vs 34.95/22.87/
 并写 note。另：q4native 的投机 greedy 输出与 no-spec 在 24 token 内不全逐位（full/optimized 都如此），
 precision 逐位一致；见台账 §307.4。stable/auto/24GB 保护仍按 §6。
 
+## 8. 2026-12-14 23:xx：控制器自动选线与 fill-aware 共享 KV
+
+- **长 prompt（≥20k/direct max_context≥20480）自动走 precision**：console auto-line 把 q4native
+  启动自动改到 sibling precision（写出 note），短上下文仍 q4native；precision 长上下文自动去 spec
+  （verify batch 在 streamed experts 上乘 host fill）。这取代了之前“operator 按 prompt 长度手动
+  选 precision/q4native”的说明。
+- **shared KV auto 不再按 c×max_context 全预留**：第一 lane 全 max_context，每个额外 lane 32k
+  agent 预算 + 8/7 prefix 储备；c4/262k → 411,968 tokens/6,437 pages、pool 15,128MiB。max_context
+  ≤32k 不变；显式 --kv-capacity 仍可到 c×max_context；超共享上限的聚合 context 排队不丢。
+- **page-in tri-state 统一**：model_instance/decoder_state 与 sequence/startup 都默认 on
+  （NINFER_KV_PAGE_IN=0 或 NINFER_KV_NO_PAGE_IN=1 关）；capacity bet 现在真的打印并采用 A/B
+  实测传输账单，precision c4/262k 选 B(kv-first)。
+- 实测：precision c4/262k auto no-spec：p90k TTFT 21.1s/total 23.0s (64 out)，prefill 4.28k tok/s、
+  decode 35.9 tok/s；4×20k 并发 24.7s 全完；4×90k 84.1s 全完（360k live tokens）。旧：q4native
+  c4/262k 是 WDDM overcommit（23,977/24,564 MiB，warmup 6.5–130s/chunk，`addressed_missing=0`），
+  precision+DFlash2 p90k decode 4–8 tok/s。详见台账 §308、release notes round 15。
+- q4native 直连 c4/262k 仍是 resident-evict 配置，无安全 headroom；控制器/console 长上下文会换
+  precision；direct CLI 请显式用 precision + `--spec none`（或 console）。
+

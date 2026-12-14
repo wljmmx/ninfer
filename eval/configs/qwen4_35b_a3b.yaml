@@ -14,12 +14,17 @@ schema_version: 1
 #     --host 127.0.0.1 --port 11438 --model-id qwen4-35b-a3b ^
 #     --max-context 262144 --max-concurrency 8 --prefill-chunk 4096 ^
 #     --kv-dtype fp8 --kv-capacity auto --kv-residency-slack-mib auto --kv-evict auto ^
-#     --wddm-evictable-budget --spec dflash2 --draft-tokens 7 --proposal-head full ^
+#     --wddm-evictable-budget --spec none ^
 #     --thinking-budget 131072 --default-max-tokens 163840 --preserve-thinking
 #
-# For the MTP arm, use `--spec mtp --draft-tokens 3 --proposal-head optimized` (or the legacy
-# `--lm-head-draft`); DFlash2 keeps --proposal-head full (the pack-native drafter uses the full
-# output head; upstream also recommends full for DFlash2 on the 24 GB / RTX 5090 class).
+# Controller auto-line (2026-12-14): the console routes max_context >= 20480 to the precision
+# (streamed-expert) artifact and drops speculative flags for that long-context arm. Under streamed
+# experts, DFlash2/MTP verify batches multiply host expert fills: at c=4/262k, p27 decode was
+# ~35 tok/s no-spec vs ~18 MTP k=3 and ~10 DFlash2 k=12, so the stable long-context choice is
+# --spec none. Short contexts (max_context < 20480) stay on q4native + resident experts and keep
+# the chosen draft backend (DFlash2/MTP; DFlash2 uses --proposal-head full, MTP can use optimized).
+# Auto shared KV for c=4/262k is 411,968 tokens (first lane gets the full 262,144, each extra lane
+# 32k + reserve); four 90k lanes fit, full 4x262k needs an explicit --kv-capacity 1048576.
 # `--kv-dtype rk4v4` is the 262k-safe alternative used by the release console; fp8 is the upstream
 # quality parity choice. At 262k the 24 GB card relies on KV host tiering; stable mode
 # (`--controller-mode stable`) is the host-backed fallback when KV will not fit Device.
@@ -62,7 +67,7 @@ targets:
 suites:
   # Daily-config quick check:
   # --vision --kv-dtype fp8 --max-context 262144 --prefill-chunk 4096 --wddm-evictable-budget
-  # --spec dflash2 --draft-tokens 7 --proposal-head full --max-concurrency 8 --max-pending-requests 16
+  # --spec none --max-concurrency 8 --max-pending-requests 16
   gpqa_quick:
     jobs:
       - id: gpqa_diamond_quick
@@ -89,7 +94,7 @@ suites:
   # Stage A (text reasoning + instruction):
   # --no-vision --kv-dtype fp8 --max-context 262144 --prefill-chunk 4096 --wddm-evictable-budget
   # --thinking-budget 131072 --default-max-tokens 163840 --preserve-thinking
-  # --spec dflash2 --draft-tokens 7 --proposal-head full --max-concurrency 8 --max-pending-requests 16
+  # --spec none --max-concurrency 8 --max-pending-requests 16
   text_full:
     jobs:
       - id: gpqa_diamond
@@ -137,7 +142,7 @@ suites:
 
   # Stage B (multimodal vision):
   # --vision --kv-dtype fp8 --max-context 163840 --prefill-chunk 4096 --wddm-evictable-budget
-  # --no-prefix-reuse --thinking-budget 98304 --spec dflash2 --draft-tokens 7 --proposal-head full
+  # --no-prefix-reuse --thinking-budget 98304 --spec none
   # --max-concurrency 8 --max-pending-requests 16
   mmmu_pro:
     jobs:
@@ -178,7 +183,7 @@ suites:
 
   # Stage C (long-context 262K-524K):
   # --no-vision --kv-dtype fp8 --max-context 524288 --prefill-chunk 4096 --wddm-evictable-budget
-  # --no-prefix-reuse --thinking-budget 49152 --spec dflash2 --draft-tokens 7 --proposal-head full
+  # --no-prefix-reuse --thinking-budget 49152 --spec none
   # --max-concurrency 1 --max-pending-requests 4
   long_context:
     jobs:

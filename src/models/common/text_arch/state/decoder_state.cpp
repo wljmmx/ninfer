@@ -30,7 +30,18 @@ bool kv_residency_contract_active() {
     // where it applies: a page the Device does not hold is copied back from the Host tier before
     // the step that reads it, so an arena smaller than the logical capacity is legal with no
     // retention mask at all. Checked first because it does not depend on the mask knobs below.
-    if (env_number_is_set("NINFER_KV_PAGE_IN")) { return true; }
+    // P8: the leg is the default (sequence.cpp / startup.cpp); only an explicit opt-out disables it.
+    // This must be the same tri-state as the other two sites, otherwise a default-paged arena would
+    // be rejected at layout time unless a mask env happened to be set.
+    const bool opted_out = [] {
+        const char* value = std::getenv("NINFER_KV_NO_PAGE_IN");
+        return value != nullptr && *value != '\0' && std::strtol(value, nullptr, 10) != 0;
+    }();
+    const char* page_in_value = std::getenv("NINFER_KV_PAGE_IN");
+    const bool page_in_requested =
+        !opted_out && (page_in_value == nullptr || *page_in_value == '\0' ||
+                       std::strtol(page_in_value, nullptr, 10) != 0);
+    if (page_in_requested) { return true; }
     const bool releases = env_number_is_set("NINFER_KV_EVICT_RELEASE");
     // A demotion is a contract in the same sense the release switch is: it copies the bytes to the
     // Host tier first and then hands the Device page back, so the pool really does get the page

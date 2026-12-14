@@ -10785,3 +10785,76 @@ proposal head 转换链 + 两条线重转、eval 配置适配；`508943439` 仍�
 - 可选 `508943439` 非 owner 冷缓存回收尚未移植（仅多请求高压场景有感）；`--proposal-head` 吸收与
   full-vocab proposal 已闭环。
 
+## 308. 控制器自动选线 + fill-aware 共享 KV + page-in 定价修正（2026-12-14 round 15）
+
+### 308.1 定位：不是 host KV 拷贝慢，而是 VRAM overcommit / WDDM paging
+
+- q4native c=4/262k 第 2 轮实测：with vision 就绪 14.5s，`nvidia-smi` **23,977 / 24,564 MiB (97.6%)**；
+  warmup `[df] chunk tokens=2048 gpu=8.7s`（另有 6.5s–130s 的 WDDM 抖动）；`NINFER_KV_PAGE_IN_SLACK_LOG=1`
+  全部 `addressed_missing=0` → 不是 page-in 拷贝。关 vision 后自动 KV 仍把省出的显存填满
+  (`resident 3716 pages`, runtime 2.18GiB)，warmup 仍 1.16s/22tok 且 >120s 未就绪；8k c=4 也
+  23,795MiB(96.9%)，warmup 0.24–2.1s 抖动。定量：resident experts 20.1GiB + runtime ~1.9GiB +
+  CUDA/driver/draft pack 已逼近 24GB，WDDM 把权重/draft pack 换页导致 GPU 事件时间里 GPU 空转、
+  host ~185%。host KV 的 page-in 只负责已 demote 的页，不能把 full-attention 的 live 历史超过
+  Device pool（`stage_step_kv_pages` 失败时 `missing` 报错）；q4native 物理 pool 只有 1,890 pages
+  =121k token（c4）额度，90k×4=360k 本身也超过。
+- precision c=4/262k 之前慢是**专家 host fill**：pool 仅 10,296MiB（ask 25,215MiB），且 MTP/DFlash2
+  的 verify batch (T=4..13) 把 host expert fills 乘倍；`--spec` 固定，无法按请求切。关 spec、放大
+  pool 是稳定解。
+- **三处 page-in 默认不一致**：`model_instance.cpp::kv_page_in_requested()` 只在显式
+  `NINFER_KV_PAGE_IN` 时 true，而 `sequence.cpp` / `startup.cpp` 默认 true，`decoder_state.cpp`
+  也只认显式 env（靠 host residency 安装的 window env 才拿到 contract）。结果 capacity bet 认为
+  “A not executable: no resident-KV leg”，不做 A/B 传输定价，auto 实际退化为未定价的 B/C。
+  已统一为三态：默认 on，`NINFER_KV_PAGE_IN=0` 或 `NINFER_KV_NO_PAGE_IN=1` 才关。修正后 precision
+  c=4/262k 打印 transfer leg：page_in 21.2 GB/s（380KiB page ×173 copies）、expert 22.7 GB/s（840KiB
+  slot ×78 copies），capacity plan **B(kv-first) measured: slot copies cheaper than page copies**。
+- `--kv-capacity auto` 的 over-reserve：c×max_context×8/7 → c4/262k KV 18,725 pages/1,198,400 tokens
+  (8.37GiB runtime)，precision 的 pool 只剩 10,296MiB。自动共享 KV 现按 agent 填充封顶：
+  **第一 lane 保留完整 max_context，每个额外 lane 给 32k token agent 预算，再保留 8/7 prefix 储备**；
+  c4/262k → **411,968 tokens / 6,437 pages**（3.74GiB runtime），pool **15,128MiB**；c≤2 或
+  max_context≤32k 与旧公式相同（≤32k 时 = c×max_context×8/7，未变）；显式 `--kv-capacity`
+  上限仍为 c×max_context（c4/262k 可显式 1,048,576，但 pool 变小）。超过共享上限的聚合 live
+  context 排队等待页（不丢请求）；单 lane 始终能长到 max_context。启动警告在 automatic 模式改为
+  说明“短 lane 共享 arena 并发，满长 lane 超出才等”，不再误报进一步请求都排队；显式模式原保留
+  带不变。`operational_log.cpp` 新警告在 build 通过；旧警告中的 lossy retention 建议仅显式模式。
+  （注：共享 LLM prefix cache 仍按 8/7 预留，故 c4/262k 得到 411,968 而不是 360,448 token。）
+
+### 308.2 控制器策略（自动切换）
+
+- **console auto-line**（`tools/console/lmcache_console.py`）：当启动的模型是
+  `*_q4native.ninfer` 且 `max_context >= 20480`，自动换到 precision sibling（同目录优先；否则父目录
+  下把目录名 `*_q4native` 去掉后的 precision 产物），写 note；`<20480` 保持 q4native。precision
+  用户显式选择不被换走。直接 CLI 不受 console 策略影响。实测 q4native 262144/4 → precision；
+  q4native 8192/4、32768/4 → 前者保留、后者 precision。
+- **console auto-spec**：长上下文（`max_context>=20480`）precision 线自动去掉 `--spec` /
+  `--draft-tokens` / `--proposal-head` / `--lm-head-draft` 并写 note（streamed experts 下 verify
+  batch 乘 host fill；p27 c4/262k: no-spec 35 tok/s、MTP k3 ~18、DFlash2 k12 ~10）。q4native 短上下文
+  保留用户选择的 draft backend。直接 CLI 可显式 opt-in 任意 spec。
+- 引擎内置：`--kv-capacity auto` 封顶 + page-in tri-state 修正 + capacity bet 实测定价（B/kv-first），
+  即在不换产物时控制器按当前 c/max_context 自动给出适合的 split；`--spec` 仍为启动固定（引擎不运行
+  中切 backend，console 在启动前切）。
+
+### 308.3 新实测（canonical precision，auto 共享 KV，no-spec，c=4，max_context=262144，vision，rk4v4）
+
+| workload | TTFT | total | 吞吐 |
+|---|---|---|---|
+| p27, 117 out | 0.57s | 3.33s | decode ~35 tok/s |
+| p5k, 16 out | 1.5s | 1.83s | prefill ~3.3k tok/s |
+| p90k, 64 out | **21.1s** | **23.0s** | prefill **4.28k tok/s**, decode **35.9 tok/s** |
+| 4×p20k 并发, 64 out each | 16.6–19.7s | 24.3–24.7s | 全部完成；聚合 decode ~37 tok/s |
+| 4×p90k 并发, 16 out each | 79.7–83.1s | 83.7–84.1s | 360k live tokens 全部完成；聚合 prefill ~4.5k tok/s；四 lane decode 各~4 tok/s（聚合~16） |
+
+基线（同 canonical precision，old auto 1.2M KV + DFlash2 k12）：p90k TTFT 43–46s、total
+57.6s/64out 与 71.4s/107out（decode ~4–8 tok/s）；q4native c4/262k warmup 单 2048 chunk 6.5–130s。
+新策略 p27 decode 由 23→35 tok/s（no-spec）、p90k prefill 2.1k→4.28k tok/s、p90k decode 4–8→35.9。
+4×90k 是 360k token 的 edge（VRAM 24GB 上限；四 lane 共享 GPU 与 host expert fill），不把它说成
+35 tok/s；single p90k / 4×20k 达标。
+
+### 308.4 构建与门禁
+
+- build（ninfer/ninfer-serve/ninfer_bench）通过；`py_compile` console/convert 通过。
+- 短/中/长/并发实测见上；标准 PPL/24-id 门禁由 pre-push 复跑（canonical 产物未变；本轮仅引擎/console/
+  eval 注释；PPL precision 1.177825、q4native 1.175399 应不变）。官方 torch 测试仍因本机无 torch 未跑。
+- eval config 注释同步：262k 长上下文改 `--spec none`，写明 auto-line/auto-spec 与 411,968 共享 KV
+  及显式 1,048,576 的取舍；数据/重复次数未改。
+

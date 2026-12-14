@@ -229,3 +229,64 @@ unloaded and reuses the target head.
   full-domain test. (The local Python environment has no torch, so the official-converter pytest
   could not run here; the GGUF campaign path was validated end-to-end by the artifact gates above.)
 
+## Controller auto-line + fill-aware shared KV + page-in pricing (2026-12-14 round 15)
+
+The manual advice "long prompt -> precision, short -> q4native" is now a controller policy, and the
+two observed slowdowns were traced to different causes:
+
+- **q4native at c=4/262k was not copying KV from host memory; it was paging VRAM through WDDM.**
+  nvidia-smi showed 23,977 / 24,564 MiB used while Windows paged the resident expert/draft pack
+  during prefill (`[df] chunk tokens=2048` took 6.5-130 s; `[kv-page-in] slack` showed
+  `addressed_missing=0` on every step). A 20.1 GiB resident-expert artifact + 1.9 GiB runtime
+  leaves no safe headroom on a 24 GB card for long context, and host-KV page-in cannot fix it:
+  full-attention layers read the whole history every step, so the device pool must cover the live
+  context. Precision streams experts (2.9 GiB weights) and leaves ~13 GiB for the KV arena.
+- **The capacity bet was told a different page-in default than the program built.** The constructor
+ 's `kv_page_in_requested()` required `NINFER_KV_PAGE_IN` while `sequence.cpp`/`startup.cpp` had
+  the leg on by default; auto therefore refused A (no resident-KV leg), never priced the transfers,
+  and left the precision pool at 10,296 MiB. The tri-state is now identical at all sites
+  (`model_instance.cpp`, `decoder_state.cpp`, `sequence.cpp`, `startup.cpp`): default on,
+  `NINFER_KV_PAGE_IN=0` / `NINFER_KV_NO_PAGE_IN=1` opt out. Precision c=4/262k now prints the
+  measured transfer bill and picks B (kv-first) with the pool at 15,128 MiB.
+
+Controller policy introduced this round:
+
+- **Auto-line (console):** a launch of a `*_q4native.ninfer` artifact with `max_context >= 20480`
+  automatically routes to the sibling precision artifact (same dir or sibling `*_q4native` directory)
+  and logs a note. Short contexts (<20480) keep q4native. Direct CLI launches are untouched.
+- **Auto-spec:** for the long-context precision arm, the console drops `--spec/--draft-tokens/
+  --proposal-head/--lm-head-draft` (verify batches multiply host expert fills). Measured at
+  c=4/262k (auto shared KV, p27): no-spec 35 tok/s vs MTP k=3 ~18 tok/s vs DFlash2 k=12 ~10 tok/s.
+  q4native short-context launches keep the user's chosen draft backend.
+- **Fill-aware auto shared KV (`--kv-capacity auto`):** with c>1 and `max_context > 32k`, auto no
+  longer reserves `c x max_context x 8/7`; the first lane keeps the full `max_context` and each
+  additional lane gets a 32k-token agent budget, plus the 8/7 prefix reserve. c=4/262k auto is
+  **411,968 tokens / 6,437 pages** (was 1,198,400 / 18,725), KV 3.74 GiB runtime instead of 8.37.
+  `max_context <= 32k` is unchanged; explicit `--kv-capacity` up to `c x max_context` remains
+  available. Requests whose aggregate live context exceeds the shared ceiling wait for pages
+  (never dropped); one lane can always reach the full max_context. A warning now says shorter lanes
+  share the arena instead of claiming all further requests queue.
+- The capacity bet's transfer pricing is now actually exercised for precision (page-in leg
+  default), so its choice is evidence-based (B/kv-first at c=4/262k) rather than a silent fallback.
+
+Measured on the canonical precision artifact (auto shared KV, `--vision`, `rk4v4`, c=4, max_context
+262144, **no-spec** via controller policy):
+
+| workload | TTFT | total | throughput |
+|---|---|---|---|
+| single p27, 117 out | 0.57 s | 3.33 s | ~35 tok/s decode |
+| single p5k, 16 out | 1.5 s | 1.83 s | ~3.3k tok/s prefill |
+| single p90k, 64 out | 21.1 s | 23.0 s | prefill **4.28k tok/s**, decode **35.9 tok/s** |
+| 4 x p20k concurrent, 64 out each | 16.6-19.7 s | 24.3-24.7 s | all four complete, aggregate ~37 tok/s decode |
+| 4 x p90k concurrent, 16 out each | 79.7-83.1 s | 83.7-84.1 s | all four complete (360k live tokens; aggregate prefill ~4.5k tok/s) |
+
+Before this round, precision c=4/262k + DFlash2 k=12 took TTFT 43-46 s and total 57.6-71.4 s for
+64-107 outputs at p90k (~4-8 tok/s decode); q4native at the same setting stalled 130 s per 2048-token
+chunk. The 4x90k row is the 360k-token boundary of the 24 GB card (four lanes decode ~4 tok/s each,
+aggregate ~16 tok/s); single-lane p90k and four 20k agents run at ~35-37 tok/s aggregate.
+
+Note: q4native launched directly with c=4/262k remains a resident-expert configuration that nearly
+fills VRAM; use the console auto-line or the precision artifact for long context. `--kv-capacity`
+explicit 1,048,576 restores four full-length lanes on precision at the cost of a smaller expert
+pool (measured at explicit 524,288: 33 tok/s at p27 vs ~35-36 tok/s at auto 411,968).
+

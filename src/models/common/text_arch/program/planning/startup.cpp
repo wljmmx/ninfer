@@ -1560,15 +1560,35 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
     // reserve is proportional, so the ceiling has to be too: need + need/8 <= capacity means
     // capacity >= need * 8/7. Measured on the way there: an eighth on top of 512 pages gave 576, the
     // reserve then became 72, and the restore was still refused ("512 + 72 of 576").
+    // Agent-scheduling auto capacity: a shared arena does not need max_context for every lane when
+    // max_context is long. Reserving c x max_context (x 8/7 for the prefix-cache reserve) on a
+    // 24 GB card assigns ~8.5 GiB to KV at c=4, 262k and leaves the streamed-expert pool only half
+    // its ask; the controller's measured plan then fills experts on every decode step. The auto
+    // ceiling gives the first lane its full max_context and each additional lane a bounded agent
+    // budget (32k tokens). max_context <= 32k is unchanged (c x max_context); the operator can
+    // still ask for the old ceiling explicitly via --kv-capacity (validated up to c x max_context).
+    // Requests whose aggregate live context would exceed this ceiling wait for pages; they are
+    // never dropped, and one lane can always grow to the full max_context.
+    constexpr std::uint64_t kAutomaticLaneAgentTokens = 32768;
+    std::uint64_t automatic_base_pages = maximum_pages64;
+    if (options.kv_capacity.mode == KvCapacityMode::Automatic && options.max_concurrency > 1) {
+        const std::uint64_t per_lane_extra =
+            std::min<std::uint64_t>(options.max_context, kAutomaticLaneAgentTokens);
+        const std::uint64_t base_tokens =
+            static_cast<std::uint64_t>(options.max_context) +
+            static_cast<std::uint64_t>(options.max_concurrency - 1) * per_lane_extra;
+        automatic_base_pages = std::min<std::uint64_t>(
+            maximum_pages64, (base_tokens + kPagedKVPageSize - 1) / kPagedKVPageSize);
+    }
     const std::uint64_t automatic_ceiling =
-        options.kv_capacity.mode == KvCapacityMode::Automatic ? (maximum_pages64 + 6) / 7 : 0;
-    if (maximum_pages64 + automatic_ceiling > std::numeric_limits<std::uint32_t>::max()) {
+        options.kv_capacity.mode == KvCapacityMode::Automatic ? (automatic_base_pages + 6) / 7 : 0;
+    if (automatic_base_pages + automatic_ceiling > std::numeric_limits<std::uint32_t>::max()) {
         throw std::overflow_error("automatic KV page ceiling exceeds uint32");
     }
     const std::uint32_t maximum_pages =
         declared_resident_pages(minimum_pages).has_value()
             ? minimum_pages
-            : static_cast<std::uint32_t>(maximum_pages64 + automatic_ceiling);
+            : static_cast<std::uint32_t>(automatic_base_pages + automatic_ceiling);
 
     auto planner     = std::make_unique<text_arch::detail::SequencePlannerImpl>();
     planner->inputs  = inputs;

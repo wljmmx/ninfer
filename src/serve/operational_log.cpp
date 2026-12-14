@@ -605,9 +605,23 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
             }
         }
         if (lanes < engine.max_concurrency) {
-            // The advice has to fit the mode: with automatic sizing the arena is already as large
-            // as the free memory allows, so the lever is a SMALLER headroom, not `auto`.
-            const bool automatic = memory.kv_capacity_mode == KvCapacityMode::Automatic;
+            if (memory.kv_capacity_mode == KvCapacityMode::Automatic) {
+                // Fill-aware auto capacity: the shared arena is deliberately not c x max_context.
+                // The old full-length warning and its retention-band advice describe an explicit
+                // oversized arena and would mislead agent scheduling ("further requests are queued"
+                // is false for shorter lanes: they share the tokens and run together).
+                logger_->warn(
+                    "concurrency | auto shared KV {} tokens: {} full-length {}-token lane(s) fit at "
+                    "once (--max-concurrency {}); shorter lanes share the arena and run together, "
+                    "full-length lanes beyond that wait. Auto keeps max_context for the first lane "
+                    "and 32k tokens per additional lane for agent scheduling; pass an explicit "
+                    "--kv-capacity (up to {} tokens) to raise the shared ceiling.",
+                    memory.kv_capacity, lanes, memory.max_context, engine.max_concurrency,
+                    static_cast<std::uint64_t>(memory.kv_capacity_max_page_groups) *
+                        (memory.kv_capacity / memory.kv_capacity_page_groups));
+            } else {
+            // Explicit (or declared-resident) arena: the advice has to fit the mode.
+            const bool automatic = false;
             const char* const mode_advice =
                 automatic ? "The arena is already memory-sized: free device memory with a smaller "
                             "--kv-sizing-headroom-mib, or enable the eviction contract so "
@@ -653,6 +667,7 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                 "concurrency | the arena holds {} full-length {}-token lane(s) but "
                 "--max-concurrency is {}: further requests are queued, not run together.{} {}",
                 lanes, memory.max_context, engine.max_concurrency, retention_note, mode_advice);
+            }
         }
     }
     // appendix GR: a Host arena below one full preemption's spill turns the MANDATORY recovery

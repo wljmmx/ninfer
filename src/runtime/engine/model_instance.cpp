@@ -135,8 +135,17 @@ struct CapacityRebindRequest {
 // tier
 // - because it is the one under which such a page has a reader.
 bool kv_page_in_requested() {
+    // P8: the demand page-in leg is the default (storage/sequence.cpp and planning/startup.cpp). The
+    // constructor must read the same tri-state as those two sites or the capacity bet is told there is
+    // no resident-KV leg while the program builds one: it then refuses to price A/B and silently
+    // keeps the KV-first/untuned split. NINFER_KV_PAGE_IN=0 or NINFER_KV_NO_PAGE_IN=1 opts out.
+    if (const char* opt_out = std::getenv("NINFER_KV_NO_PAGE_IN");
+        opt_out != nullptr && *opt_out != '\0' && std::strtol(opt_out, nullptr, 10) != 0) {
+        return false;
+    }
     const char* value = std::getenv("NINFER_KV_PAGE_IN");
-    return value != nullptr && *value != '\0' && std::strtol(value, nullptr, 10) != 0;
+    if (value == nullptr || *value == '\0') { return true; }
+    return std::strtol(value, nullptr, 10) != 0;
 }
 
 // V10-83: the artifact read leg, as the engine reads it. `core` cannot include the artifact layer
