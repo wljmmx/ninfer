@@ -9428,3 +9428,14 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
   R 盘 GGUF 上自建 strata-0229 引擎）作为参考，列为后续可选验证项。
 - 下一轮起回到交付主线：precision 4K prefill 9k 的内核结构改造与最终 release 打包；loop 剩余小项
   （coda cd_omega/bypass_effort_off、请求级 loop_passes、loop_key）按间隙补齐。
+
+## 261. 9k 主线：grouped prefill tile 调参空间已穷尽（两负结果，round 261）
+
+- `kRtMaxPass` 8→4（减少寄存器/元数据，期望提升占用）：pp4096 **6,103**（基线 6,910）→ 更差（-12%），
+  说明 super-pass 内权重复用是当前吞吐的关键，不能减；
+- 此前 `kMchunk` 16→32（增大 route tile）：launch 失败（`cudaErrorInvalidValue`，共享内存超限）；
+- 当前 kernel 的占用约束：smem ≈ 87 KiB/CTA（xs 16.9 + wg/wu 各 33.8 + meta 2）→ **1 CTA/SM**，
+  256 线程/SM（约 12.5% 占用），wmma 利用率 ~8%、权重带宽 ~57 GB/s，两项都远低于硬件上限；
+- 要提 25%（6.9k→9k）必须做**内核结构改造**（双缓冲/异步拷贝流水、减少每 kb 的 __syncthreads，
+  或改用 dp4a/int8 解码路径），单纯调 tile 已无空间；
+- 已回退所有实验参数，重建后基线恢复（`ninfer`/`ninfer_bench` exit=0）。
