@@ -761,6 +761,22 @@ def artifact_components(path: Path) -> set[str] | None:
         return None
 
 
+def artifact_has_proposal(path: Path) -> bool:
+    """True when the text component carries the optimized proposal head (--lm-head-draft)."""
+    try:
+        with open(path, "rb") as handle:
+            magic = handle.read(8)
+            if not magic.startswith(b"NINFER"):
+                return False
+            length = int.from_bytes(handle.read(8), "little")
+            handle.read(16)
+            raw = handle.read(length)
+        directory = json.loads(raw.decode("utf-8", "replace"))
+        return "proposal" in directory.get("components", {}).get("text", {})
+    except (OSError, ValueError, MemoryError):
+        return False
+
+
 class Launcher:
     """Starts one ninfer-serve for the console, and only one.
 
@@ -1034,6 +1050,11 @@ class Launcher:
                 if "--vision" in extra and "vision" not in components:
                     extra = [token for token in extra if token != "--vision"]
                     notes.append("model has no 'vision' component; dropped --vision")
+                if "--lm-head-draft" in extra and not artifact_has_proposal(model):
+                    extra = [token for token in extra if token != "--lm-head-draft"]
+                    notes.append(
+                        "model has no optimized proposal head (text.proposal); dropped "
+                        "--lm-head-draft; the full output head is used")
             # A selected option wins over the value the page also fills in: passing the same flag
             # twice would leave the engine's parser to decide which copy counts.
             overridden = {token for token in extra if token.startswith("--")}

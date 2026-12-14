@@ -10638,3 +10638,25 @@ q4native：同 text 源 + `--shard-gb 30 --native-experts --config-from/--uses-f
 - 控制台（repo 版）：q4native + `extra_args=[--vision,--spec,dflash2,--draft-tokens,12,--lm-head-draft]`
   → `ok:true`，命令中 spec/draft 已剔除，`notes` 给出原因，引擎正常监听。
 - release `R:\infer-release` 已重打（新 q4native SHA，precision SHA 不变）；控制台脚本已更新。
+
+## 304. 仍报错：`selected proposal head is absent from artifact`（2026-12-14 round 12）
+
+控制台 19:56 的日志：q4native + 完整 preset（`--spec dflash2 --draft-tokens 12 --lm-head-draft`
++ `--vision` + 262144/4/rk4v4）已经过了“缺 dflash2”这一关，但引擎又报
+`selected proposal head is absent from artifact`。
+
+根因：**所有现有 artifact 的 text 组件都没有 `proposal`（优化草稿头）**；而控制台保存的
+preset 里带 `--lm-head-draft`（`proposal_head=optimized`）。旧产物同样没有 proposal，所以这个
+flag 一直是无效 preset，只是之前启动更早失败在 vision/dflash2 上。
+
+修复：
+- 控制台：`artifact_has_proposal()` 读 entry 目录 JSON 的 `components.text.proposal`；缺失时自动去掉
+  `--lm-head-draft`，写日志并返回 `notes`（`model has no optimized proposal head ... dropped
+  --lm-head-draft; the full output head is used`）。
+- 引擎（`load.cpp`）：错误改为明确说明 `--lm-head-draft` 需要 `text.proposal`，让调用方去掉该 flag。
+- 重打 release（console + 新 exe）——用户需**关闭旧 8099 控制台进程再运行 `R:\infer-release\console\console.cmd`**。
+
+验证（repo 版控制台 + 新 exe，完整用户 preset：q4native、262144、concurrency 4、rk4v4、vision、
+dflash2 12、lm-head-draft）：
+- launch `ok:true`，命令自动去掉 `--lm-head-draft`（保留 dflash2/vision），`notes` 说明原因；
+- 8 s 后 `running=true alive=true`，引擎正常监听（随后已 stop）。
