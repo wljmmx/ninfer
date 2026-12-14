@@ -10348,3 +10348,34 @@ causal/锚点位置/bf16 ring 等开关也都已是最优。
 AL 只有 1.92/k=7 水平，现已被真草稿取代。
 
 复现注意：仍须用 pwsh 7（PS5.1 会破坏非 ASCII argv）；`NINFER_DFLASH2_BLOCK16=1` 可强制宽块。
+
+## 297. 控制台“启动 LMCache”失效修复（2026-12-14）
+
+用户报告控制台网页启动 LMCache 无效，并问启动脚本是否真的进了 WSL 启动 lmcache。定位到三处：
+
+1. **发布包缺脚本**：`package_qwen4_a3b.ps1` 只复制 `console.html / lmcache_console.py /
+   console.cmd / README.md`，漏了 `start_lmcache.cmd` 和 `l3_lmcache.sh`。控制台的
+   `ScriptService` 找的是 `console\start_lmcache.cmd`，包里不存在，所以按钮返回
+   “script not found”。已把两个 WSL 桥接脚本加进复制列表和 manifest 的 `console` 字段。
+2. **status/stop 的 pgrep 模式不匹配**：实际进程命令行是
+   `... lmcache server --transport zmq --host 0.0.0.0 --port 6555 ...`，旧模式
+   `"lmcache server --transport zmq --port $PORT"` 中间隔着 `--host`，`status` 永远报
+   “not running”、`stop` 找不到进程。改为 `"lmcache server .*--port $PORT( |$)"`，并让
+   status 同时看监听端口；stop 先 pkill 再等端口关闭（60×0.5 s），最后用 fuser 兜底；
+   start 用 pgrep 或端口任一判断“already up”。
+3. **console.cmd 的引擎缺省端点错**：旧缺省 `tcp://10.222.222.1:6555` 在本机（WSL
+   `networkingMode=Mirrored`，实测 `127.0.0.1:6555` 可达、10.222.222.1 拒绝）不可用；改为
+   `tcp://127.0.0.1:6555`，并在注释说明 NAT 模式需覆盖。
+
+另：`l3_lmcache.sh` 必须保持 LF；用 PowerShell `WriteAllLines` 修过一次会写成 CRLF，WSL
+bash 直接报 `$'\r'` 语法错，已恢复 LF（字节级确认 CR=0）。
+
+验证（发布包 `R:\infer-release`）：
+- 包内 `console\` 含 html/py/cmd/README + **start_lmcache.cmd + l3_lmcache.sh**；
+- 从包内 python 代理调用 `POST /api/lmcache/start` → 8 s 后 `status.json` 的
+  `running=true, server_up=true`；`GET /api/lmcache.json` 返回 12 个字段；`POST
+  /api/lmcache/stop` → `stopped`，随后 `running=false, server_up=false`；
+- 从仓库直接跑 `start_lmcache.cmd status/stop/start`：not running → up on 6555（18080/metrics
+  200）→ stopped → not running，均符合预期。
+- 原点：WSL 内 `~/lmc-venv` 的 `lmcache server` 由 `l3_lmcache.sh`（nohup）启动，绑定
+  0.0.0.0:6555 / 127.0.0.1:18080，Windows 侧经镜像网络 127.0.0.1 可达；脚本确实进了 WSL。

@@ -71,6 +71,8 @@
     "console.html",
     "lmcache_console.py",
     "console.cmd",
+    "start_lmcache.cmd",
+    "l3_lmcache.sh",
     "README.md"
   ],
   "notes": [

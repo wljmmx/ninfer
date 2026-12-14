@@ -121,3 +121,12 @@ Draft windows above 7 now use a real 16-row block (anchor + 15 masks) instead of
 0..7 are the trained path (bit-identical), rows 8..15 run a second windowed-attention half with the
 first half's keys in the ring. On a 2K prefill: k=12 70.2%/AL 8.53, k=15 58.0%/AL 8.53 (vs k=7
 98.2%/AL 7.53); decode 81.5 / 71.3 vs 111.2 tok/s. `NINFER_DFLASH2_BLOCK16=1` forces the wide block.
+
+## Console LMCache fix (2026-12-14)
+
+The release console now ships `start_lmcache.cmd` and `l3_lmcache.sh` (they were missing from the
+package, so the page's "启动 LMCache" button returned "script not found"). The WSL bridge's
+status/stop process match is fixed, and `console.cmd` now defaults the engine's LMCache endpoint to
+`tcp://127.0.0.1:6555` (WSL mirrored networking; override with NINFER_LMCACHE_ENDPOINT on NAT-mode
+distros). Verified from the packaged console: start -> server_up in 8 s, /api/lmcache.json returns
+metrics, stop -> stopped.

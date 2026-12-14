@@ -36,7 +36,7 @@ CHUNK="${L3_CHUNK:-128}"
 WORKERS="${L3_WORKERS:-4}"
 L1_GB="${L3_L1_GB:-12}"
 LOG="${L3_LOG:-$ROOT/l3-lmcache.log}"
-PATTERN="lmcache server --transport zmq --port $PORT"
+PATTERN="lmcache server .*--port $PORT( |$)"
 # Bind every interface, not loopback. Measured 2026-11-21 with WSL's `networkingMode=Mirrored`: a
 # Windows client that connects to 127.0.0.1 reaches a user-space loopback proxy (`127.0.0.1 via
 # 169.254.x dev loopback0`), and a 183 MB checkpoint moves at 64 MB/s over it against 129-130 MB/s
@@ -44,20 +44,29 @@ PATTERN="lmcache server --transport zmq --port $PORT"
 # 132 MB/s) but moves the same way. Set L3_HOST to override (e.g. 127.0.0.1 for a same-distro client).
 HOST="${L3_HOST:-0.0.0.0}"
 
-up() { pgrep -f "$PATTERN" >/dev/null 2>&1; }
+up()       { pgrep -f -- "$PATTERN" >/dev/null 2>&1; }
+port_up() { ss -ltn 2>/dev/null | grep -q ":$PORT "; }
 
 case "${1:-start}" in
   status)
-    if up; then echo "up on $PORT"; else echo "not running"; fi
+    if up || port_up; then echo "up on $PORT"; else echo "not running"; fi
     exit 0
     ;;
   stop)
-    pkill -f "$PATTERN" 2>/dev/null && echo "stopped" || echo "was not running"
-    exit 0
+    if ! up && ! port_up; then echo "was not running"; exit 0; fi
+    pkill -f -- "$PATTERN" 2>/dev/null || true
+    for _ in $(seq 1 60); do
+      sleep 0.5
+      if ! up && ! port_up; then echo "stopped"; exit 0; fi
+    done
+    # A forked worker can hold the socket after the parent went away; drop whoever owns the port.
+    if command -v fuser >/dev/null 2>&1; then fuser -k "$PORT/tcp" >/dev/null 2>&1 || true; sleep 1; fi
+    if ! up && ! port_up; then echo "stopped"; exit 0; fi
+    echo "stop timed out (port $PORT still open)"; exit 1
     ;;
 esac
 
-if up; then
+if up || port_up; then
   echo "already up on $PORT"
   exit 0
 fi

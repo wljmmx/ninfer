@@ -33,12 +33,11 @@ set "EHOST=127.0.0.1"
 if not "%LAN%"=="0" set "HOST=0.0.0.0"
 if not "%LAN%"=="0" set "EHOST=0.0.0.0"
 
-rem LMCache endpoint handed to an engine the page starts. The server runs inside WSL, so Windows
-rem reaches it on the WSL address, not on 127.0.0.1 -- and that only works when the server binds
-rem every interface (`l3_lmcache.sh` does; a plain `lmcache server` binds localhost and answers
-rem "could not attach (receive failed)" from the engine). Set NINFER_LMCACHE_ENDPOINT before this
-rem script to point somewhere else.
-if not defined NINFER_LMCACHE_ENDPOINT set "NINFER_LMCACHE_ENDPOINT=tcp://10.222.222.1:6555"
+rem LMCache endpoint handed to an engine the page starts. The server runs inside WSL; with WSL's
+rem `networkingMode=Mirrored` (this box's .wslconfig) Windows reaches it on 127.0.0.1, and the
+rem server binds every interface so that works (`l3_lmcache.sh`). On a NAT-mode distro use the
+rem distro address instead (e.g. tcp://172.x.x.x:6555) or set NINFER_LMCACHE_ENDPOINT.
+if not defined NINFER_LMCACHE_ENDPOINT set "NINFER_LMCACHE_ENDPOINT=tcp://127.0.0.1:6555"
 
 echo console : http://%HOST%:%PORT%/   (engine on %EHOST%)
 echo metrics : http://%HOST%:%PORT%/api/lmcache.json
@@ -53,7 +52,6 @@ echo Press Ctrl+C to stop.
 echo.
 rem The engine talks to LMCache through the mirror-network address: 127.0.0.1 also works, but it
 rem goes through the user-mode relay, which is measurably slower for a multi-gigabyte prefix.
-if not defined NINFER_LMCACHE_ENDPOINT set "NINFER_LMCACHE_ENDPOINT=tcp://10.222.222.1:6555"
 %PY% "%HERE%lmcache_console.py" --port %PORT% --engine %ENGINE% --host %HOST% --engine-host %EHOST% --lmcache-endpoint "%NINFER_LMCACHE_ENDPOINT%"
 if errorlevel 1 (
   echo.

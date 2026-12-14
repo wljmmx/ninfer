@@ -69,7 +69,7 @@ $consoleSrc = Join-Path $Repo 'tools\console'
 $consoleDst = Join-Path $Root 'console'
 if (Test-Path $consoleSrc) {
     if (-not (Test-Path $consoleDst)) { New-Item -ItemType Directory -Path $consoleDst | Out-Null }
-    foreach ($name in @('console.html', 'lmcache_console.py', 'console.cmd', 'README.md')) {
+    foreach ($name in @('console.html', 'lmcache_console.py', 'console.cmd', 'start_lmcache.cmd', 'l3_lmcache.sh', 'README.md')) {
         $from = Join-Path $consoleSrc $name
         if (Test-Path $from) { Copy-Item $from (Join-Path $consoleDst $name) -Force }
     }
@@ -164,7 +164,7 @@ $manifest = [ordered]@{
     programs  = $programs
     runtimeDlls = @($copiedDlls.Keys | Sort-Object)
     artifacts = $entries
-    console   = @('console.html', 'lmcache_console.py', 'console.cmd', 'README.md')
+    console   = @('console.html', 'lmcache_console.py', 'console.cmd', 'start_lmcache.cmd', 'l3_lmcache.sh', 'README.md')
 
     notes     = @(
         'no environment variables are needed for the default paths',
