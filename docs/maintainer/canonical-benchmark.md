@@ -153,9 +153,16 @@ upstream decode_mv / fused prefill kernel families rather than a configuration c
 | 运行期开关 | `POST /control/loop {"passes":1|2}` 热切换（1=bypass、2=启用，其它 400） |
 | 数值参考 | 本地无 loop-capable Strata 二进制；自洽验证（确定性/与 stock 分叉）通过 |
 
-### 5. 未达标项
+### 5. 未达标项（2026-12-14 用户决策：接受）
 
 - precision 4K prefill **9k 目标未达**（当前 6.68–6.91k）：grouped prefill 的 K-quant dequant+wmma
   内核 smem 87 KiB/CTA → 1 CTA/SM、wmma 利用率 ~8%、权重带宽 ~57 GB/s；调参已穷尽
   （kMchunk=32 smem 超限、kRtMaxPass=4 -12%、512 线程资源超限），需内核重写（2 CTA/SM 设计）或
   专家权重表示变更（后者属数值契约变更，需批准）。
+
+### 6. 决策记录（2026-12-14）
+
+用户明确接受精度线 4K prefill **6.6–6.9k**（原 9k 目标不再作为发布门禁）。依据：K-quant + f16 契约下
+本机已达上限（台账 §276）；9.4k/12k 来自 int8/A8 的 q4native 线（数值契约不同）；上游 CUDA 的
+K-quant prefill 内核为 AMD-only，官方 4090 社区成绩 4.8k。发布按"q4native 12.1k / precision 6.7k"
+两条线分别记录（见 `qwen4-a3b-release-notes.md`）。

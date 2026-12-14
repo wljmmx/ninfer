@@ -1,0 +1,58 @@
+# ninfer Qwen4-35B-A3B (Strata port) — release notes
+
+Target: Windows x86_64, CUDA sm_89 (RTX 4090 24 GB). All numbers below are measured on that machine.
+
+## Deliverables
+
+| Component | Location | Notes |
+|---|---|---|
+| `ninfer.exe` | this folder | CLI generation / gates |
+| `ninfer-serve.exe` | this folder | OpenAI + Anthropic API server, control plane |
+| `ninfer_bench.exe` | this folder | warm-bench harness (prefill/decode) |
+| precision artifact `qwen4_35b_a3b.ninfer` | manifest | K-quant experts, 23,965,591,040 B |
+| q4native artifact `qwen4_35b_a3b_q4native.ninfer` | manifest | groupwise int8 experts, 21,029,565,952 B |
+| loop adapter `Qwen4-35B-A3B-Loop.safetensors` | manifest | Strata v3 dual-coda Looped adapter |
+
+The artifacts themselves are not copied into this folder on the same drive; `manifest.json` names them,
+records their size and (when packaged with `-WithChecksums`) their SHA256.
+
+## Verified behaviour
+
+- No environment variables are needed for the default paths of either artifact.
+- Precision 24-id gate: `760 1156 369 9859 883 264 328 15 13 18 13 15 1 2243 314 2414 2512 328 16 15 17 19 1 471`
+- q4native 24-id gate: `760 1156 369 9859 883 264 328 15 17 18 20 17 23 1 5604 303 279 2193 314 328 15 13 22 13`
+- PPL: precision `14.093349`, q4native `14.046418`; q4native long-context `22.372624`.
+- Loop: adapter loaded with `NINFER_LOOP_ADAPTER`; stock single pass by default. Runtime depth switch:
+  `POST /control/loop {"passes":1|2}` (1 = stock bypass, 2 = the loaded depth; anything else is refused).
+  T=1 is bit-identical to the stock model; T=2 is deterministic across runs.
+- Concurrency (serve, c=8, no flags): q4native prefill aggregate ~14,733 tok/s, decode aggregate ~304 tok/s;
+  precision prefill aggregate ~5.9k tok/s, decode aggregate ~67.6 tok/s.
+
+## Throughput summary (warm bench / single request)
+
+| artifact | pp4096 tok/s | tg128 tok/s |
+|---|---|---|
+| precision | 6.6–6.9k | 83–84 |
+| q4native | 12.0–12.2k | 183–184 |
+
+Per-request decode target (180 tok/s, no MTP, c=1) is met by q4native (183–184); the c=8 requirement is
+met in the aggregate sense (starts, aggregate throughput, no obvious prefill/decode slowdown).
+
+## Known deviations (accepted)
+
+- **Precision-line 4K prefill target 9k is not met**: the measured ceiling under the K-quant + f16
+  contract is 6.6–6.9k. The user accepted this after the evidence review (upstream CUDA K-quant prefill
+  is AMD-only; the official 4090 community result for this model is 4.8k; the 9.4k/12k figure comes from
+  the int8/A8 q4native line, whose numerics differ from the precision contract). See the ledger
+  `docs/maintainer/qwen4-35b-strata-port-audit.md` §276–§280.
+- Loop per-request depth override is engine-wide, not per request: the batched engine executes one layer
+  stack per batch, so a mixed-depth batch is not representable. Use `POST /control/loop`.
+- Coda `cd_omega` gating: the adapter API is complete (`loop_lora_add_gated_bf16`), but the loaded
+  adapter's coda gate is the identity (cd_omega = 1.0), so no runtime flag plumbing is required for it.
+
+## Gates and tooling
+
+From the repo checkout:
+- `tools\release\gate_ppl.ps1` — PPL gate harness (27B product); Qwen4 A3B gates are in the ledger.
+- `tools\release\package_qwen4_a3b.ps1` — assembles this folder and writes `manifest.json`
+  (`-WithChecksums` adds SHA256).

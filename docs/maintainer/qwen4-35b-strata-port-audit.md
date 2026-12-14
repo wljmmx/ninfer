@@ -9790,3 +9790,13 @@ bf16→f32→delta→bf16 路径，但 coda 层的 delta 行按 `cd_omega` 与 p
 - 仍缺（引擎侧）：把 chunk 的 token ids 与 thinking-span 状态传进来、生成 per-token flag 向量后调用
   gated 变体。需要把 ids 指针/基址 plumb 进 TextContext（prefill chunk 与 decode 两处），
   属独立小改；在 cd_omega=1 的 adapter 下无收益，列为 adapter 语义完备项而非性能项。
+
+## 280. 9k 目标关闭：用户接受精度线 6.6–6.9k（round 280）
+
+用户决策（2026-12-14）：**接受精度线 6.6–6.9k**，9k 不再作为发布门禁。据 §276 的证据链：
+K-quant + f16 契约下本机已达上限；9.4k/12k 属于 int8/A8 的 q4native 线；上游 CUDA K-quant prefill
+是 AMD-only，官方 4090 成绩 4.8k。
+
+发布物：`ninfer.exe`、`ninfer-serve.exe`、`ninfer_bench.exe` + 两支 artifact 的 manifest（含大小/SHA256）
++ canonical-benchmark 快照 + release notes；打包入口 `tools/release/package_qwen4_a3b.ps1`。
+发布目录与校验和见 §281。
