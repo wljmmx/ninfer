@@ -10483,3 +10483,30 @@ PPL **1.177825** 不变。
 当前 artifact 只有 mmproj 资源、没有 vision 权重，`--vision` 只能安全降级为文本；要支持图像需用
 `tools/convert/qwen4_exp.py --vision-mmproj` 把 vision 塔展开成 `vision/...` 张量后重转 artifact
 （源 GGUF/mmproj 仍在 `R:\model\qwen4_35b_a3b\`），这属于下一次转换任务（task-4 范围）。
+
+## 300. 下次转换/门禁重录清单（task-4 已更新，2026-12-14）
+
+用户确认把“vision 塔展开 + 门禁重录”列入下次转换，并要求**精度线与 q4native 两条都处理**。
+已更新共享任务板 task-4（revision 2，未开始执行；下一轮转换窗口按它做）：
+
+1. **两条产物都重转**：precision `R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer`
+   （+ `qwen4_35b_a3b_v2.ninfer.part-0001`）与 q4native
+   `R:\model\qwen4_35b_a3b_q4native\qwen4_35b_a3b_q4native.ninfer`（+ 自己的 part）。
+2. **q|gate 行序**保持已修好的按 head 反交错（text `fuse_attention_projection` + MTP
+   `_mtp_fused_attention`），几何来自 artifact config。
+3. **MTP norm 约定**：转换器与引擎只能采用一种约定（raw 或 folded+1）；若转换器改为折叠，则引擎的
+   model-version 规则改为显式 artifact marker，写清楚。
+4. **vision 塔展开**（新增项）：当前两条 artifact 都只有 `resource/vision/mmproj`、0 条
+   `vision/...` binding，`--vision` 只能警告降级为文本。下次转换用
+   `tools/convert/qwen4_exp.py --vision-mmproj` 把 vision 塔展开成真实张量（保留
+   `model_type=qwen4_vision` + `clip_metadata`，引擎 9496960ae 已接受），验收：
+   `infer-serve <artifact> --vision` 启动时不再打印 `[vision] ... disabled`，小图片请求能预处理+生成。
+5. **门禁/曲线重录**：两条线各录 PPL（现基线 precision 1.177825、q4native 1.175297）、24-id
+   （precision 规范序列 `760 1156 369 30506 … 20 33`，q4native 自己的序列）、canonical bench；
+   precision 另录 MTP k=3/5/7 与 DFlash2 pack-native k=3/5/7/12/15（1-token seed + 2K prefill）；
+   再加 vision 图片 smoke。
+6. **发布**：重打 `R:\ninfer-release`（脚本默认值已修正），manifest 用 artifact 真实引用的 part
+   文件 + 新 SHA；更新模型卡、release notes/manifest、canonical benchmark、台账。
+
+注意：原 `_wtest\backup` 的 .orig 备份已在本轮精度线清理中删除（task-4 原描述里的“原件备份”路径已失效），
+但源 GGUF/mmproj 仍在 `R:\model\qwen4_35b_a3b\`，下次重转从源重建即可。未开始任何转换动作。
