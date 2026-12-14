@@ -9631,3 +9631,31 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
   权重 67.6 KiB = 101.4 KiB，超出 smem 上限无法实现。
 - 已回退，基线恢复（6,704）。结论：在 87 KiB/smem 与 8 warp/SM 的双约束下，配对 pass 的路子不通；
   9k 必须走 warp 特化 + cp.async 的真流水化重写（多日工程）。
+
+## 272. q4native 快 prefill 的结构参照：int8 tile 内核（round 272）
+
+对比两条线的 prefill 内核实现，找到 9k 的**结构参照**：
+
+- q4native（12.1k）走 `src/ops/moe/kernels/cuda/groupwise_int/grouped_gate_up_i8_tile.cuh`：
+  - 形态：`grid=(gate 行 tile/16, jobs)`，每个 job = (expert, 32 个 routed slot 的列块)；
+  - 4 warps/block，每 warp 负责 8 个 token 列；`m16n8k32` INT8 IMMA（k=32，单指令）；
+  - **不 staging 权重**：nibble 直接从 global 解码进 mma 片段；激活按 mma 直接读（注释明说
+    "Naive on purpose: weights are decoded nibble-at-a-time straight out of global memory"）；
+  - job 列表（`job_experts/job_columns/jobs`）由**设备侧 scan 生成**，host 不读回路由 → 无逐层 D2H 同步；
+  - 速度来源：INT8 k=32 吞吐 × 无 smem staging × 高占用（大量 block）。
+- 我们的 K-quant 线走 `ggml_grouped_prefill.cu`：smem staging（87 KiB/CTA、1 CTA/SM）+ 每 kb 9 次
+  `__syncthreads` + host 逐层 route 回读 → 6.6k。
+
+### 移植方案（f16 版、不改变数值契约）
+
+按 int8 tile 内核的形态实现 **K-quant 直接片段版 gate/up**：
+
+1. `grid=(32 gate-row tile/16, jobs)`，job = (expert, 32-slot 列块)；4 warps，每 warp 8 slot 列；
+2. 用原生 `mma.sync.m16n8k16` f16 指令（替代 wmma m16n16k16），A 片段 16 gate 行 × 16 K，
+   B 片段 16 K × 8 slot；权重按 K-quant 打包字节**按片段现场解码**（复用现有 `decode_block_span`
+   的位序/缩放逻辑，保证同一 f16 值）；
+3. job 列表复用现有 device scan（我们的 `group_routes_kernel` 已产出 order/offsets，jobs 可同法生成），
+   从而**去掉 host 路由回读与逐层同步**（prefill 图形化前置条件）；
+4. 累加顺序保持升序 k16 → 与现内核逐位一致（24-id 验证）。
+
+预期：无 smem staging、无 kb 同步墙、高占用 → 有效算力数倍提升；这是当前最有把握的 9k 路径。
