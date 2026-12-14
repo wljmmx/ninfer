@@ -9357,3 +9357,18 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
 - 下一步（实现级）：在**主地址创建逻辑页**的同一处（KV append / logical_kv_store 增长点），为每个
   pass 地址创建对应的逻辑页并预留物理页，然后同批 settle 发布其 execution row 映射；随后再测 T=2
   的 prefill+32-token decode 与门禁。
+
+## 257. KV 镜像两次尝试成功定位失败点，但语义需先补课（round 257，已回滚）
+
+- 在行绑定（§255）基础上再次加 reserve/settle 镜像，并加 `[loop-kv]` 跟踪：
+  - 跟踪显示 **reserve 从未执行**、第一条事件就是 `settle lane=0 valid=281 frontier=0` 随即崩溃；
+  - 原因：prefill 的首个 execution permit 在 **binding 时**写入（`request.permit = tx.first_unit`），
+    因此 `reserve_units` 的镜像分支被 `if (requests[lane].permit) continue` 跳过；主地址在 binding 时
+    已为 prefill（+decode headroom）预留，pass 地址只按 `main_frontier` 激活，settle 到 281 时缺页 → 越界；
+- 追加 "binding 处镜像 reserve" 与 "settle frontier 按 reserved_growth_pages 夹紧" 后仍崩（激活不登记
+  reserved_growth 计数，夹紧后 frontier=0，QSA 写 pass 行时又无映射）；
+- 两次尝试均已回滚，重建后稳定：默认路径 exit=0、experiment T=2 exit=0
+  （8 tokens `760 1156 682 5158 264 1876 421 369`）。
+- 结论：KV 地址的 `activate/reserve_growth/settle_growth` 三者语义（尤其 reserved-growth 计数与
+  execution row 发布时机）必须先用一个专门小实验/单测搞清楚，再动镜像；盲目插桩只会造成两次崩溃。
+  下一轮：读 KVAddressSpaceStore 的 activate/reserve/settle 实现并写针对性诊断（不接生产路径）。
