@@ -955,8 +955,8 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
             routed_ask = lock_budget;
         }
     }
-    const auto prefetch_bytes      = readahead_bytes(requirements.banks);
-    const auto second_chance_ask = second_chance_budget_bytes(requirements.banks);
+    std::uint64_t prefetch_bytes = readahead_bytes(requirements.banks);
+    std::uint64_t second_chance_ask = second_chance_budget_bytes(requirements.banks);
     // ledger 100: ONE line that says which knob each of the two prefetch regions took its number
     // from. They used to share NINFER_PREFETCH_SLOTS, which made every host-band experiment a
     // Device experiment (32 there: pool residency 24704 -> 20096, 12.6 -> 2.4 prefill). Device =
@@ -991,7 +991,7 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
         }
     }
     const bool host_tier_wanted = short_pool && !streams.empty();
-    const std::uint64_t host_ask = routed_ask + prefetch_bytes + second_chance_ask;
+    std::uint64_t host_ask = routed_ask + prefetch_bytes + second_chance_ask;
     models::text_arch::execution::HostArenaBlock host_block;
     if (host_tier_wanted) {
         // An explicitly named size is asked for as named (P0.3: a refusal there is the caller's
@@ -1034,13 +1034,45 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
             // alias a mapped block publishes is worth 397.6 tok/s against 968.6 for the same bytes
             // uploaded, and a refused 31.6 GiB registration on a 64 GiB box is the reason Strata
             // registers layer slices at all. `NINFER_HOST_FULL_PIN=1` keeps the whole-block arm.
+            const bool full_pin = std::getenv("NINFER_HOST_FULL_PIN") != nullptr;
+            // The pin guard below admits at most `host_pin_limit` (free RAM and commit headroom less
+            // the 12+4 GiB reserves). The optional read-ahead band is most of a tight plan (10.6 of
+            // 26.9 GiB measured here), and it does not have to be resident for the static-seat plan
+            // to be valid: a smaller read-ahead grant means fewer prefetched slots a bank, exactly
+            // as a smaller routed grant means fewer seats. Trim that first and then the routed band
+            // so a box whose free RAM moved (WSL's VM, a browser, a deleted file's page cache) does
+            // not fail the whole start; the trimmed grant is what the static seat plan sizes to.
+            if (!full_pin && !exact_size && mapped_alias && host_guard_measurable &&
+                host_ask > host_pin_limit) {
+                const std::uint64_t before = host_ask;
+                const std::uint64_t room =
+                    host_pin_limit > second_chance_ask ? host_pin_limit - second_chance_ask : 0;
+                std::uint64_t routed_trim = 0;
+                if (routed_ask > room) {
+                    routed_trim    = routed_ask - room;
+                    routed_ask     = room;
+                    prefetch_bytes = 0;
+                } else if (prefetch_bytes > room - routed_ask) {
+                    prefetch_bytes = room - routed_ask;
+                }
+                host_ask = routed_ask + prefetch_bytes + second_chance_ask;
+                std::fprintf(stderr,
+                             "[ctl] host tier trimmed to fit the pin allowance: plan %llu -> %llu "
+                             "MiB (routed %llu MiB%s, aux read-ahead %llu MiB); the static seats size "
+                             "to the grant\n",
+                             static_cast<unsigned long long>(before >> 20),
+                             static_cast<unsigned long long>(host_ask >> 20),
+                             static_cast<unsigned long long>(routed_ask >> 20),
+                             routed_trim != 0 ? " (trimmed)" : "",
+                             static_cast<unsigned long long>(prefetch_bytes >> 20));
+                std::fflush(stderr);
+            }
             const std::uint64_t layers =
                 banks_per_layer == 0
                     ? 1
                     : std::max<std::uint64_t>(1, static_cast<std::uint64_t>(requirements.banks.size()) /
                                                      banks_per_layer);
             const std::uint64_t layer_slice = host_ask / layers;
-            const bool full_pin = std::getenv("NINFER_HOST_FULL_PIN") != nullptr;
             const std::string host_guard_allowance =
                 host_guard_measurable ? std::to_string(host_pin_limit >> 20) + " MiB" : "unknown";
             std::fprintf(stderr,

@@ -10510,3 +10510,46 @@ PPL **1.177825** 不变。
 
 注意：原 `_wtest\backup` 的 .orig 备份已在本轮精度线清理中删除（task-4 原描述里的“原件备份”路径已失效），
 但源 GGUF/mmproj 仍在 `R:\model\qwen4_35b_a3b\`，下次重转从源重建即可。未开始任何转换动作。
+
+## 300. 下次转换/门禁重录清单（task-4 revision 2，2026-12-14）
+
+用户确认把 vision 塔展开 + 门禁重录列入下次转换，并要求**精度线与 q4native 两条都处理**。共享任务板
+task-4（revision 2）已更新，未开始执行；下一轮转换窗口按它做：
+
+1. 两条产物都重转：precision `R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer`（+ `qwen4_35b_a3b_v2.ninfer.part-0001`）
+   与 q4native `R:\model\qwen4_35b_a3b_q4native\qwen4_35b_a3b_q4native.ninfer`（+ 自己的 part）。
+2. 保持 q|gate 按 head 反交错（text `fuse_attention_projection` + MTP `_mtp_fused_attention`），几何来自 artifact config。
+3. MTP norm 约定只留一种（raw 或 folded+1）；若转换器改为折叠，引擎改为显式 artifact marker，写清楚。
+4. **vision 塔展开**：当前两条 artifact 只有 `resource/vision/mmproj`、0 条 `vision/...` binding，`--vision`
+   只能警告降级文本。下次转换用 `tools/convert/qwen4_exp.py --vision-mmproj` 展开成真实张量（保留
+   `model_type=qwen4_vision` + `clip_metadata`，引擎 9496960ae 已接受）；验收：`infer-serve --vision`
+   不再打印 `[vision] ... disabled`，小图片请求可预处理+生成。
+5. 门禁/曲线重录（两条线各自）：PPL（现基线 precision 1.177825、q4native 1.175297）、24-id（precision
+   规范序列 `760 1156 369 30506 … 20 33`，q4native 自己的序列）、canonical bench；precision 另录 MTP
+   k=3/5/7 与 DFlash2 pack-native k=3/5/7/12/15（1-token seed + 2K prefill）；再加 vision 图片 smoke。
+6. 重打 `R:\infer-release`（脚本默认值已改为该目录），manifest 用 artifact 真实引用的 part 文件 + 新 SHA；
+   更新模型卡、release notes/manifest、canonical benchmark、台账。原 `_wtest\backup` 已在本轮清理中删除，
+   源 GGUF/mmproj 仍在 `R:\model\qwen4_35b_a3b\`，重转从源重建。
+
+## 301. 开启 WSL/LMCache 时的启动失败：host tier 按 pin allowance 自动缩容（2026-12-14）
+
+用户指出不应该用 `wsl --shutdown` 绕过启动失败；正确做法是在 WSL 运行（含 LMCache 12 GB L1）时也能启动。
+复现与根因：
+
+- WSL 干净启动时 `vmmemWSL` 仅 2.4 GiB，free 48.8 GiB，默认静态 seat 计划（mapped alias）可启动；
+- 启动 LMCache 后 `vmmemWSL` 16.5–20.6 GiB、free 30.8–34.3 GiB；引擎 host pin 公式保留
+  **12 GiB + 4 GiB**（WDDM/提交余量），`allowance = min(free, commit) - 16 GiB ≈ 18–19 GiB`，而静态 seat
+  计划的 pin ask 为 **26.8–27.0 GiB**（其中可选 read-ahead 10.6 GiB、second-chance 13.3 GiB 占大头），
+  于是 mapped static-seat 分支按设计直接 FATAL，而不是降级。
+- 旧建议（关 WSL）只是绕开这个算术，不是修复。
+
+修复：在 pinned + mapped_alias 路径上，若 `host_ask > host_pin_limit`，按 pin allowance 自动缩容：
+先裁可选 read-ahead，再按需裁 routed band（second-chance 单独保留），静态 seat 计划按裁剪后的 grant 尺寸
+生成；日志：
+`[ctl] host tier trimmed to fit the pin allowance: plan 26973 -> 18754 MiB (routed 2997 MiB, aux read-ahead 2437 MiB); the static seats size to the grant`。
+显式 `NINFER_EXPERT_HOST_ARENA_MB` / `NINFER_HOST_FULL_PIN` 仍按原语义拒绝，不被绕过。
+
+验证（WSL + LMCache 保持运行，free 34.3 GiB）：
+- `infer-serve <precision>` 自动缩容后正常 `listening on http://127.0.0.1:11442 | model Qwen4-35B-A3B`；
+- 门禁不变：24-id 逐位、PPL **1.177825**（PPL 同样打印 trim 行并通过）；
+- 不再需要 `wsl --shutdown`。
