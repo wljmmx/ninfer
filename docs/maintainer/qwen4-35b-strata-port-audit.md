@@ -9264,3 +9264,23 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
 - 编译通过，但启动 launch 报 `cudaErrorInvalidValue`（共享内存/launch 配置超出限制）；
 - 已回退，`ninfer_bench` 重建后 `pp4096 = 6,910.6 ± 12.7`，与此前 6.9k 基线一致；
 - 结论：该 tile 受 smem 上限约束，9k 目标需从内核结构（dequant 向量化/双缓冲）而非单纯加大 tile 入手。
+
+## 251. 运行期 loop 深度切换（enable/disable）完成并实测（round 251）
+
+- `Engine::LoopControlState` 增加 `active_passes`（1 = stock bypass，否则 = 已加载深度）；
+- 新增 `Engine::set_loop_passes(int)`：`1` → bypass；已加载深度（T）→ 启用；其它值 → invalid_argument
+  （adapter 的 LoRA 是按加载深度折叠的，任意深度是另一个模型）；
+- serve 控制面：
+  - `GET /control/state` 的 `loop` 增加 `active_passes`；
+  - `POST /control/loop` 既接受 `{"bypass":bool}`，也接受 `{"passes":1|T}`（`passes` 优先，非法值 400）；
+- 实测（serve + 真实 adapter + experiment）：
+
+| 操作 | 返回 |
+|---|---|
+| 初始 | `active_passes=2, bypass=false, loaded=true, passes=2` |
+| `POST {"passes":2}` | `active_passes=2` |
+| `POST {"passes":1}` | `active_passes=1, bypass=true`（请求立即回到 stock 单 pass） |
+| `POST {"passes":3}` | HTTP 400（非法深度） |
+| T=2 / T=1 请求 | 均 200 |
+
+即用户要求的"运行期间可修改是否启用 loop"已完整实现：`passes=1` 关闭、`passes=T` 开启，无需重启。

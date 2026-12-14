@@ -68,7 +68,8 @@ void HttpServer::register_control_routes() {
             const auto loop_state = service_->loop_control_state();
             out["loop"] = Json{{"loaded", loop_state.loaded},
                                 {"bypass", loop_state.bypass},
-                                {"passes", loop_state.passes}};
+                                {"passes", loop_state.passes},
+                                {"active_passes", loop_state.active_passes}};
             res.set_header("Cache-Control", "no-store");
             res.set_content(out.dump(), "application/json");
         } catch (const std::exception& error) {
@@ -206,6 +207,29 @@ void HttpServer::register_control_routes() {
         } else if (!req.body.empty()) {
             try {
                 const Json body = Json::parse(req.body);
+                if (body.is_object() && body.contains("passes")) {
+                    if (!body["passes"].is_number_integer()) {
+                        write_control_error(res, 400, "\"passes\" must be an integer");
+                        return;
+                    }
+                    try {
+                        const auto state = service_->set_loop_passes(body["passes"].get<int>());
+                        res.set_header("Cache-Control", "no-store");
+                        res.set_content(
+                            Json{{"ok", true},
+                                 {"loop",
+                                  Json{{"loaded", state.loaded},
+                                       {"bypass", state.bypass},
+                                       {"passes", state.passes},
+                                       {"active_passes", state.active_passes}}}}.dump(),
+                            "application/json");
+                    } catch (const std::invalid_argument& error) {
+                        write_control_error(res, 400, "invalid loop passes", error.what());
+                    } catch (const std::exception& error) {
+                        write_control_error(res, 500, "loop depth change failed", error.what());
+                    }
+                    return;
+                }
                 if (!body.is_object() || !body.contains("bypass") ||
                     !body["bypass"].is_boolean()) {
                     write_control_error(res, 400, "body must be {\"bypass\": true|false}");
@@ -230,7 +254,8 @@ void HttpServer::register_control_routes() {
                      {"loop",
                       Json{{"loaded", state.loaded},
                            {"bypass", state.bypass},
-                           {"passes", state.passes}}}}
+                           {"passes", state.passes},
+                           {"active_passes", state.active_passes}}}}
                     .dump(),
                 "application/json");
         } catch (const std::exception& error) {

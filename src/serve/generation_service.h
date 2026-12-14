@@ -178,6 +178,9 @@ public:
     [[nodiscard]] ninfer::Engine::LoopControlState set_loop_bypass(bool bypass) {
         return engine_->set_loop_bypass(bypass);
     }
+    [[nodiscard]] ninfer::Engine::LoopControlState set_loop_passes(int passes) {
+        return engine_->set_loop_passes(passes);
+    }
 
     [[nodiscard]] ninfer::ModelSamplingDefaults sampling_defaults() const {
         return engine_->sampling_defaults();

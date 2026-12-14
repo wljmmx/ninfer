@@ -238,8 +238,13 @@ public:
     struct LoopControlState {
         bool loaded = false;
         bool bypass = true;
-        int  passes = 1;
+        int  passes = 1;         // the depth the adapter was loaded with
+        int  active_passes = 1;  // the depth requests currently run (1 = stock bypass)
     };
+    // Runtime depth switch: 1 selects the stock single pass (bypass); the loaded depth enables the
+    // recurrent passes. Any other value is refused - the adapter LoRAs were folded for the depth it
+    // was loaded with, so an arbitrary depth is a different model.
+    LoopControlState set_loop_passes(int passes);
     LoopControlState set_loop_bypass(bool bypass);
     [[nodiscard]] LoopControlState loop_control_state() const;
 

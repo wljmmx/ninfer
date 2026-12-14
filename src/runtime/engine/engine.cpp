@@ -853,23 +853,46 @@ template <class CoreState>
 
 } // namespace
 
+Engine::LoopControlState Engine::set_loop_passes(int passes) {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    const auto& adapter = ninfer::loop::loop_adapter();
+    if (!adapter.loaded()) {
+        throw std::invalid_argument("loop: no adapter is loaded; set NINFER_LOOP_ADAPTER at startup");
+    }
+    if (passes == 1) {
+        ninfer::loop::loop_set_bypass(true);
+    } else if (passes == adapter.num_passes) {
+        ninfer::loop::loop_set_bypass(false);
+    } else {
+        throw std::invalid_argument("loop: passes must be 1 or the loaded depth");
+    }
+    Engine::LoopControlState out;
+    out.loaded        = adapter.loaded();
+    out.bypass        = ninfer::loop::loop_adapter_bypass();
+    out.passes        = adapter.num_passes;
+    out.active_passes = out.bypass ? 1 : adapter.num_passes;
+    return out;
+}
+
 Engine::LoopControlState Engine::set_loop_bypass(bool bypass) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     ninfer::loop::loop_set_bypass(bypass);
     LoopControlState out;
     const auto& adapter = ninfer::loop::loop_adapter();
-    out.loaded = adapter.loaded();
-    out.bypass = ninfer::loop::loop_adapter_bypass();
-    out.passes = adapter.num_passes;
+    out.loaded        = adapter.loaded();
+    out.bypass        = ninfer::loop::loop_adapter_bypass();
+    out.passes        = adapter.num_passes;
+    out.active_passes = out.bypass ? 1 : (adapter.loaded() ? adapter.num_passes : 1);
     return out;
 }
 
 Engine::LoopControlState Engine::loop_control_state() const {
     LoopControlState out;
     const auto& adapter = ninfer::loop::loop_adapter();
-    out.loaded = adapter.loaded();
-    out.bypass = ninfer::loop::loop_adapter_bypass();
-    out.passes = adapter.num_passes;
+    out.loaded        = adapter.loaded();
+    out.bypass        = ninfer::loop::loop_adapter_bypass();
+    out.passes        = adapter.num_passes;
+    out.active_passes = out.bypass ? 1 : (adapter.loaded() ? adapter.num_passes : 1);
     return out;
 }
 
