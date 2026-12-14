@@ -9411,3 +9411,20 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
   - T=2 4K prompt+16 decode：见日志（prefill/decode 均正常，无错误）。
 - 至此 loop 的执行面已完整：调度、mixer、LoRA、per-pass KV 行、per-pass GDN/QSA 状态槽位、运行期开关。
   剩余：数值与 Strata 参考对照、coda 语义收尾、请求级 loop_passes、以及交付目标（prefill 9k / release）。
+
+## 260. Loop 数值验证：本地参考二进制不可用 + 确定性/对照检查通过（round 260）
+
+- 检查本地是否有 loop-capable Strata 参考二进制：只有 `strata-official` 的 **0.1.70**（loop 功能在
+  0.2.x 才加入），无可用参考；`R:\model` 有 Qwen4-35B-A3B UD-Q4_K_XL GGUF（可作未来自行构建 strata-0229
+  引擎的输入），本轮不展开构建。
+- 可做的自洽验证：
+  - **确定性**：T=2 同 prompt 连跑两次，16-token ids **完全一致**
+    （`760 1156 369 9859 883 264 328 15 13 18 1 2243 13511 13 1921 3655`）；
+  - **与 stock 的差异**：T=1 bypass 在 token 11 起分叉
+    （`… 13 15 1 2243 314 2414` vs T=2 的 `… 1 2243 13511 13 1921 3655`），
+    说明 recurrent pass 真实影响输出且非随机；
+  - 默认路径 24-id 仍逐位不变（loop 关闭零影响）。
+- 结论：实现层自洽；与 Strata 的逐 token 数值对齐需要一份 loop-capable 的 Strata 构建（或未来在
+  R 盘 GGUF 上自建 strata-0229 引擎）作为参考，列为后续可选验证项。
+- 下一轮起回到交付主线：precision 4K prefill 9k 的内核结构改造与最终 release 打包；loop 剩余小项
+  （coda cd_omega/bypass_effort_off、请求级 loop_passes、loop_key）按间隙补齐。
