@@ -9659,3 +9659,22 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
 4. 累加顺序保持升序 k16 → 与现内核逐位一致（24-id 验证）。
 
 预期：无 smem staging、无 kb 同步墙、高占用 → 有效算力数倍提升；这是当前最有把握的 9k 路径。
+
+## 273. 宽路由/窄列 tile（rt64）内核：位精确、+1%，barrier 不是主因（round 273）
+
+新内核 `gate_up_mma16_rt64_kernel`（opt-in `NINFER_GGML_GROUPED_MMA16_RT64=1`）：
+
+- kRoutes=64（4 路由块）、kCols=32（2 列块）、8 warps（4×2）、kMaxPass=4 → 每个 super-pass 仍是
+  256 routed rows；smem = 64×264×2 + 2×32×264×2 + meta 4 KiB ≈ **71.6 KiB**（1 CTA/SM）；
+- 每 kb 的 barrier 数：1（解码）+ 2×passes；passes 从 ~4 降到 ~2 → **5 次 vs rt 的 9 次**；
+- 24-id **逐位一致**；warm bench（同会话）：
+
+| 路径 | pp4096 t/s |
+|---|---|
+| 基线 rt | 6,650 |
+| **rt64** | **6,732（+1.2%，±7.9 很稳）** |
+
+- 结论：barrier 减半只换来 1% → **同步墙不是主成本**；结合 rt2p（barrier 减半但权重解码翻倍 → -11%）
+  可推断 **权重解码（K-quant 逐值 dequant）本身才是主要开销**。
+- 下一步：做解码隔离实验（把 decode 输出置零只测时间）确证占比；若确证，优化方向是**按 32 值
+  子块向量化解码**（一条子块共享 d/dmin/scale，向量化 nibble→f16 转换），而不是继续动 barrier/tile。
