@@ -80,6 +80,38 @@ function Get-Sha([string]$path) {
     if (-not (Test-Path $path)) { return $null }
     return (Get-FileHash -Algorithm SHA256 -Path $path).Hash.ToLowerInvariant()
 }
+# The files a v3 artifact actually spans are listed in its directory JSON; the entry is files[0]
+# (`path` null = the entry itself) and every continuation is a sibling named by its own `path`.
+# Globbing `<entry>.part-*` is wrong: a directory may carry a stale same-prefix part the artifact
+# does not reference (qwen4_35b_a3b.ninfer.part-0001 next to the referenced
+# qwen4_35b_a3b_v2.ninfer.part-0001), and shipping that file would not reproduce the artifact.
+function Get-ArtifactFiles([string]$path) {
+    $files = @()
+    if (-not (Test-Path $path)) { return $files }
+    if (-not $path.EndsWith('.ninfer', [System.StringComparison]::OrdinalIgnoreCase)) {
+        return @($path)
+    }
+    $stream = [System.IO.File]::OpenRead($path)
+    try {
+        $reader = New-Object System.IO.BinaryReader($stream)
+        $magic = $reader.ReadBytes(8)
+        if ([System.Text.Encoding]::ASCII.GetString($magic, 0, 6) -ne 'NINFER') {
+            throw "$path is not a v3 .ninfer entry"
+        }
+        $jsonBytes = [int64]$reader.ReadUInt64()
+        [void]$reader.ReadBytes(16)
+        $raw = $reader.ReadBytes([int]$jsonBytes)
+        $directory = [System.Text.Encoding]::UTF8.GetString($raw) | ConvertFrom-Json
+        $parent = Split-Path -Parent $path
+        foreach ($record in $directory.files) {
+            if ($record.path) { $files += (Join-Path $parent $record.path) } else { $files = @($path) + $files }
+        }
+    } finally {
+        $stream.Dispose()
+    }
+    return $files
+}
+
 $artifacts = @(
     @{ role = 'precision'; path = $PrecisionArtifact },
     @{ role = 'q4native';  path = $NativeArtifact },
@@ -89,14 +121,7 @@ $entries = @()
 foreach ($a in $artifacts) {
     # A v3 artifact may span sibling part files (qwen4_35b_a3b.ninfer + .part-0001): every
     # part is named in the manifest so a copy of the folder is a complete artifact.
-    $files = @()
-    if (Test-Path $a.path) {
-        $files += $a.path
-        $dir  = Split-Path -Parent $a.path
-        $leaf = Split-Path -Leaf $a.path
-        Get-ChildItem $dir -Filter ($leaf + '.part-*') -File -ErrorAction SilentlyContinue |
-            Sort-Object Name | ForEach-Object { $files += $_.FullName }
-    }
+    $files = Get-ArtifactFiles $a.path
     $entry = [ordered]@{ role = $a.role; path = $a.path; exists = ($files.Count -gt 0) }
     if ($entry.exists) {
         if ($files.Count -eq 1) {

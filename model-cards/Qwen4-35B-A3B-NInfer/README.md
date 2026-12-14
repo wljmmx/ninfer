@@ -33,7 +33,7 @@ are one logical artifact split over two part files; there is no separate draft a
 | files | `qwen4_35b_a3b.ninfer` (23,965,591,040 B) + `qwen4_35b_a3b.ninfer.part-0001` (14,006,743,576 B) |
 | bytes | 37,972,334,616 (35.37 GiB) across the two parts |
 | sha256 | part 0000 `e97b75914d01f95ddedb305be8c9184ac9a8d3b15ca6f06152a1109e99358468` |
-| | part 0001 `8b9ca863472d4d24a1ead55bdf2bb29b6f3d3c372f5d90fdcb0ee312947699a3` |
+| | part 0001 `eeb80bc60587c48eb9a3ada6fdde6ca64b544b37245405d0fc5d8b16c3025e31` |
 | container | v3, artifact id `8db58103bb1d4e36b66de0d46ff0bf81` |
 | architecture | `Qwen4ExpForCausalLM` (`model_type: qwen4_exp_text`) |
 | name | `Qwen4-35B-A3B` |
@@ -107,8 +107,8 @@ Recorded on the sm_89 port at `0bd237d95` (RTX 4090 24 GB, Windows 11, CUDA 13.x
 
 | check | value |
 |---|---|
-| 24-id greedy | `760 1156 369 9859 883 264 328 15 13 18 13 15 1 2243 314 2414 2512 328 16 15 17 19 1 471` |
-| PPL, context 512 / stride 256 | `14.093349` |
+| 24-id greedy | `760 1156 369 30506 1092 7701 310 381 449 23513 5020 883 2548 286 2414 2512 328 48 16451 19 12 18 20 33` |
+| PPL, context 512 / stride 256 | `1.177825` |
 | 4K-context first ids | `760 1156 12134 914` |
 | bench prefill `pp4096` | 6,929 tok/s (goal window) / 6,635-6,647 (release window) |
 | bench decode `tg128` | 84.1 tok/s (goal window) / 81.6 (release window) |
@@ -147,16 +147,18 @@ far below the upstream reference. Recorded 2026-12-14 on the sm_89 runtime (`nin
 
 | backend | draft window | acceptance | acceptance length | per-position |
 |---|---|---|---|---|
-| MTP | 3 | 6.41% | 1.19 | [10,0,0] |
-| MTP | 5 | 3.01% | 1.15 | [8,0,0,0,0] |
-| MTP | 7 | 2.17% | 1.15 | [8,0,0,0,0,0,0] |
-| DFlash2 | 3 | 12.59% | 1.37 | [14,3,0] |
-| DFlash2 | 5 | 5.96% | 1.29 | [11,2,1,0,0] |
-| DFlash2 | 7 | 4.32% | 1.29 | [11,2,1,0,0,0,0] |
-| DFlash2 | 12 | 3.10% | 1.34 | [14,2,0,...] |
-| DFlash2 | 15 | 2.54% | 1.34 | [14,2,0,...] |
+| MTP | 3 | **39.53%** | 2.17 | [21,10,3] |
+| MTP | 5 | **24.11%** | 2.17 | [21,10,3,0,0] |
+| MTP | 7 | **17.44%** | 2.17 | [21,10,3,0,0,0,0] |
 
-The MTP numbers are after the model-version norm fix (the file stores the sidecar's raw norm
+The MTP numbers are the corrected conversion (2026-12-14): llama.cpp's `attn_q` carries q and the
+output gate as one head-interleaved parent, and the original artifact had been converted with global
+halves (PPL 14.09). After fixing the row order (PPL 1.18, 24-id above) MTP k=3 reaches 39.5%,
+matching the upstream Qwen4 MTP reference of 40.3%. The DFlash2 curve measured before that fix
+(target model corrupted) is obsolete; a pack-native DFlash2 port is being validated and new numbers
+will replace it.
+
+The MTP numbers are after the model-version norm fix and the q|gate row fix (the file stores the sidecar's raw norm
 weights; the runtime now applies them without the unit offset for the Qwen4 version). The DFlash2
 numbers need a derived artifact: the shipped file carries the upstream DF2P v1 pack as a raw
 resource, and the engine's parameter-based drafter reads ninfer tensors

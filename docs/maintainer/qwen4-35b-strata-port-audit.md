@@ -10192,3 +10192,26 @@ k=3 的 39.5% 已接近上游 Qwen4 MTP 参考 **40.3%**（3090，window 4）。
   该 bench corpus 上属正常衰减（27B 也只有 2），暂不作为 bug；后续可用 teacher-forcing 继续抬尾部。
 - 待办（task-4）：用修好的 converter 重建精度线与 q4native、重录门禁（PPL/24-id）、修
   package 脚本的 part 发现逻辑、重打 release、更新模型卡/台账。
+
+## 293. MTP 修复后的状态、q4native/精度线同步修复、发布打包修正（2026-12-14 round 4）
+
+- **MTP**：修复 q|gate 行序后（§291），k=3 接受率 **39.53%**（AL 2.17，per-position [21,10,3]）、
+  k=5 **24.11%**、k=7 **17.44%**；k=3 已与上游 Qwen4 MTP 参考 40.3% 持平。链式尾部对照：同 bench
+  命令 27B `--spec mtp` k=5 为 [15,11,5,2,0]（AL 2.06），35B 为 [21,10,3,0,0]（AL 2.17）——尾部
+  第 3 列以后为零属该 corpus 上的正常衰减，不是已确认 bug；后续提升尾部（teacher-forcing / 更长
+  prompt）列为可选优化，不再是“MTP 不可用”问题。
+- **q4native 同步修复**：同缺陷存在于 `_wtest\qwen4_35b_a3b_q4native.ninfer`（10 个 text fused
+  attention parent），用 `fix_mtp_qgate_rows.py --all-attention` 修复后 PPL
+  **14.046418 → 1.175297**；已替换入 `_wtest`（主文件 SHA 不变 `c654240e…dca7`，part 新 SHA
+  `a59bf5660d037d9bb8c7909f3fe686c212ac2d2dad4fa3e9a7f2928f4ea8e1b9`），原件备份
+  `_wtest\backup\qwen4_35b_a3b_q4native*`。q4native 组件只有 text（无 mtp/dflash2）。
+- **converter**：`fuse_attention_projection`（text）与 `_mtp_fused_attention` 均已改为按 head
+  反交错 q/gate；现有两个产物是修补工具修的，**下次重转**会直接产出正确行序（见 task-4）。
+- **打包脚本修正**：`tools/release/package_qwen4_a3b.ps1` 不再 glob `<main>.part-*`（那会选到
+  artifact 未引用的 `qwen4_35b_a3b.ninfer.part-0001`），改为读 v3 entry 的目录 JSON，按 artifact
+  实际引用的 files 列表（entry + `qwen4_35b_a3b_v2.ninfer.part-0001`）打包。
+- **发布包尚未重打**：dflash2 pack-native 移植正在改源码（stale-build 检查按设计拒绝），且 GPU
+  当前让给 DF2P 移植调试；待其完成后按 task-4 重打 release、更新 manifest/发布说明/模型卡。
+- 模型卡已更新新门禁：PPL **1.177825**、24-id
+  `760 1156 369 30506 1092 7701 310 381 449 23513 5020 883 2548 286 2414 2512 328 48 16451 19 12 18 20 33`，
+  precision part SHA `eeb80bc6…25e31`；q4native PPL 1.175297。

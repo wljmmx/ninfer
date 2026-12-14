@@ -18,7 +18,7 @@
       {
         "filename": "qwen4_35b_a3b.ninfer.part-0001",
         "bytes": 14006743576,
-        "sha256": "8b9ca863472d4d24a1ead55bdf2bb29b6f3d3c372f5d90fdcb0ee312947699a3"
+        "sha256": "eeb80bc60587c48eb9a3ada6fdde6ca64b544b37245405d0fc5d8b16c3025e31"
       }
     ]
   },
@@ -77,8 +77,8 @@
     "cuda_architecture": "sm_89",
     "platform": "Windows x86_64, NVIDIA RTX 4090 24 GB",
     "gates": {
-      "greedy_24_ids": "760 1156 369 9859 883 264 328 15 13 18 13 15 1 2243 314 2414 2512 328 16 15 17 19 1 471",
-      "ppl_context_512_stride_256": 14.093349,
+      "greedy_24_ids": "760 1156 369 30506 1092 7701 310 381 449 23513 5020 883 2548 286 2414 2512 328 48 16451 19 12 18 20 33",
+      "ppl_context_512_stride_256": 1.177825,
       "first_4k_ids": "760 1156 12134 914"
     },
     "bench": {
