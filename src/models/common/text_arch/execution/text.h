@@ -302,6 +302,11 @@ private:
     // Single-lane experiment: the QSA execution row a recurrent pass writes. Row = p (the planned
     // table width is max_concurrency x T and this prototype only runs max_concurrency == 1).
     const Tensor* loop_kv_row_for_pass(int pass);
+    // The per-pass GDN/QSA state slot set: one int32 tensor naming the pass's state image, bound over
+    // the round's slot tensors so both the linear-attention and the QSA mixer read the pass's state.
+    const Tensor* loop_state_slots_for_pass(int pass);
+    void* loop_state_slots_dev_    = nullptr;
+    Tensor loop_state_slots_tensor_{};
     void* loop_kv_row_dev_    = nullptr;
     Tensor loop_kv_row_tensor_{};
     std::int32_t loop_scratch_hd_   = 0;

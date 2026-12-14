@@ -717,6 +717,27 @@ bool TextContext::loop_scratch_resize(std::int32_t tokens) {
     return true;
 }
 
+const Tensor* TextContext::loop_state_slots_for_pass(int pass) {
+    if (pass <= 0) { return nullptr; }
+    if (loop_state_slots_dev_ == nullptr) {
+        if (cudaMalloc(&loop_state_slots_dev_, sizeof(std::int32_t) * 64) != cudaSuccess) {
+            (void)cudaGetLastError();
+            loop_state_slots_dev_ = nullptr;
+            return nullptr;
+        }
+    }
+    const std::int32_t slot = pass;
+    for (int i = 0; i < 64; ++i) {
+        if (cudaMemcpyAsync(static_cast<std::int32_t*>(loop_state_slots_dev_) + i, &slot,
+                            sizeof(slot), cudaMemcpyHostToDevice, ctx_.stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return nullptr;
+        }
+    }
+    loop_state_slots_tensor_ = Tensor(loop_state_slots_dev_, DType::I32, {1});
+    return &loop_state_slots_tensor_;
+}
+
 const Tensor* TextContext::loop_kv_row_for_pass(int pass) {
     if (pass <= 0) { return nullptr; }
     if (loop_kv_row_dev_ == nullptr) {
@@ -3163,6 +3184,19 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                 loop_apply_residual(loop_work_, loop_tokens);
             }
             set_linear_state_slots(step.pass, step.pass);
+        }
+        // Only a recurrent pass rebinds the slot tensors: the stock path must leave the frame's own
+        // bindings untouched (an unconditional ScopedValue nulled them and crashed every run).
+        const Tensor* loop_pass_slots = loop_pass ? loop_state_slots_for_pass(step.pass) : nullptr;
+        std::optional<ScopedValue<const Tensor*>> loop_lin_src;
+        std::optional<ScopedValue<const Tensor*>> loop_lin_dst;
+        std::optional<ScopedValue<const Tensor*>> loop_qsa_src;
+        std::optional<ScopedValue<const Tensor*>> loop_qsa_dst;
+        if (loop_pass_slots != nullptr) {
+            loop_lin_src.emplace(active_linear_state_source_slots_, loop_pass_slots);
+            loop_lin_dst.emplace(active_linear_state_destination_slots_, loop_pass_slots);
+            loop_qsa_src.emplace(active_qsa_source_slots_, loop_pass_slots);
+            loop_qsa_dst.emplace(active_qsa_destination_slots_, loop_pass_slots);
         }
         const Tensor* loop_pass_kv_row = loop_pass ? loop_kv_row_for_pass(step.pass) : nullptr;
         ScopedValue<const Tensor*> loop_row_binding(active_kv_table_rows_, loop_pass_kv_row);

@@ -9396,3 +9396,18 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
 
 性能：T=2 相对 T=1 约 1.5x 时间（56 层/40 层 = 1.4x + loop 附加），符合物理预期。
 下一轮：QSA tail/index 状态按 pass 槽位绑定（当前仍走 lane 槽位）、coda cd_omega 语义、T=2 数值与 Strata 参考对照。
+
+## 259. per-pass GDN/QSA 状态槽位绑定完成（round 259）
+
+- 新增 `TextContext::loop_state_slots_for_pass(pass)`：设备 int32 槽位张量（slot = pass，单 lane 原型）；
+- `run_one_layer` 在 loop pass 中同时绑定 `active_linear_state_source/destination_slots_` 与
+  `active_qsa_source/destination_slots_`，使 GDN 与 QSA 的 tail/index 状态都落到 **pass 自己的状态槽位**
+  （规划已在 §243 预留 extra slots）；
+- 修复一个严重问题：最初无条件构造 ScopedValue，把 frame 的槽位绑定清空 → **所有路径（含默认）崩溃**；
+  改为 `std::optional<ScopedValue>` 且仅 loop pass 时绑定后恢复；
+- 实测：
+  - 默认 24-id 逐位不变；
+  - T=2 32 tokens：`760 1156 369 9859 883 264 328 15 13 18 1 2243 13511 …`（前 ~10 与 stock 一致后发散）；
+  - T=2 4K prompt+16 decode：见日志（prefill/decode 均正常，无错误）。
+- 至此 loop 的执行面已完整：调度、mixer、LoRA、per-pass KV 行、per-pass GDN/QSA 状态槽位、运行期开关。
+  剩余：数值与 Strata 参考对照、coda 语义收尾、请求级 loop_passes、以及交付目标（prefill 9k / release）。
