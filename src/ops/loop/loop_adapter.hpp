@@ -299,6 +299,16 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
 void loop_lora_add_bf16(const void* x_bf16, int x_ld, void* y_bf16, int y_ld, int pass,
                         int64_t layer, LoopTarget target, int n_tok, void* stream);
 
+/// The bf16 twin of `loop_lora_add_gated`: same conversion path as `loop_lora_add_bf16`, but the coda
+/// layers scale their delta rows by `cd_omega` for the tokens whose `flag` entry is >0.5. A caller that
+/// passes `flag == nullptr` or a non-coda layer gets the ungated result, so this is safe to call on
+/// every hook of every layer.
+void loop_lora_add_gated_bf16(const void* x_bf16, int x_ld, void* y_bf16, int y_ld, int pass,
+                              int64_t layer, LoopTarget target, int n_tok, void* stream,
+                              const float* flag);
+/// True when the loaded adapter's coda layers have any `cd_omega` other than 1 (i.e. a flag vector can
+/// change the result). False for adapters whose coda gate is the identity, and when unloaded.
+bool loop_coda_gating_active();
 /// Same as `loop_lora_add`, reading IEEE FP16 (`uint16_t`) activations `x_f16` (used by prefill GEMM path).
 void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int pass, int64_t layer,
                        LoopTarget target, int n_tok, void* stream);

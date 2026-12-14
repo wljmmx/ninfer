@@ -1955,4 +1955,51 @@ void loop_lora_add_bf16(const void* x_bf16, int x_ld, void* y_bf16, int y_ld, in
                                                n_tok, pair->out_dim);
 }
 
+// The bf16 twin of loop_lora_add_gated: the same conversion path as loop_lora_add_bf16, with the coda
+// layers scaling their delta rows by cd_omega for the tokens whose flag entry is > 0.5. A non-coda
+// layer, a null flag, or an adapter whose coda gate is the identity falls back to the plain add.
+void loop_lora_add_gated_bf16(const void* x_bf16, int x_ld, void* y_bf16, int y_ld, int pass,
+                              int64_t layer, LoopTarget target, int n_tok, void* stream,
+                              const float* flag) {
+    const LoopLoraPair* pair = nullptr;
+    if (!lora_bf16_pair("", pass, layer, target, pair) || x_bf16 == nullptr || y_bf16 == nullptr ||
+        n_tok <= 0) {
+        return;
+    }
+    const bool coda = layer >= g_pub.core_end;
+    if (!coda || flag == nullptr || !loop_coda_gating_active() ||
+        (size_t) (layer - g_pub.core_end) >= g_pub.coda_cd.size()) {
+        loop_lora_add_bf16(x_bf16, x_ld, y_bf16, y_ld, pass, layer, target, n_tok, stream);
+        return;
+    }
+    auto* cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    auto& scratch     = bf16_scratch();
+    if (!ensure_float(&scratch.x, &scratch.x_cap,
+                      static_cast<long long>(n_tok) * pair->in_dim) ||
+        !ensure_float(&scratch.dy, &scratch.dy_cap,
+                      static_cast<long long>(n_tok) * pair->out_dim)) {
+        return;
+    }
+    const int threads = 256;
+    const long long in_total  = static_cast<long long>(n_tok) * pair->in_dim;
+    const long long out_total = static_cast<long long>(n_tok) * pair->out_dim;
+    k_bf16_to_f32_strided<<<static_cast<int>((in_total + threads - 1) / threads), threads, 0,
+                            cuda_stream>>>(
+        static_cast<const __nv_bfloat16*>(x_bf16), x_ld, scratch.x, n_tok, pair->in_dim);
+    (void)cudaMemsetAsync(scratch.dy, 0, static_cast<std::size_t>(out_total) * sizeof(float),
+                          cuda_stream);
+    loop_lora_add_gated(scratch.x, pair->in_dim, scratch.dy, pair->out_dim, pass, layer, target, n_tok,
+                        stream, flag);
+    k_add_f32_to_bf16_strided<<<static_cast<int>((out_total + threads - 1) / threads), threads, 0,
+                                cuda_stream>>>(scratch.dy, static_cast<__nv_bfloat16*>(y_bf16), y_ld,
+                                               n_tok, pair->out_dim);
+}
+
+bool loop_coda_gating_active() {
+    for (float v : g_pub.coda_cd) {
+        if (v != 1.0f) { return true; }
+    }
+    return false;
+}
+
 }  // namespace ninfer::loop

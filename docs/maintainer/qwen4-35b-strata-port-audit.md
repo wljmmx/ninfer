@@ -9777,3 +9777,16 @@ release 工具链现状：`tools/release/package_windows_release.ps1`（产品�
   manifest 记录 precision 23,965,591,040 B、q4native 21,029,565,952 B、loop adapter 147,355,424 B。
 
 发布动作本身仍等待 9k 路线决策（用户指令：全部目标达成后 release）。
+
+## 279. Loop coda 门控：bf16 gated 变体落地（round 279）
+
+补齐 adapter API 的最后一块：`loop_lora_add_gated_bf16` —— 与 `loop_lora_add_bf16` 相同的
+bf16→f32→delta→bf16 路径，但 coda 层的 delta 行按 `cd_omega` 与 per-token `flag` 缩放
+（复用已有的 f32 `loop_lora_add_gated`；非 coda 层/空 flag/identity 门控自动退化为普通 add）。
+另加 `loop_coda_gating_active()` 供调用方决定是否需要构造 flag 向量。
+
+- 门禁复核：默认 24-id 逐位不变；loop adapter + bypass(T=1) 逐位不变；T=2 正常生成；
+- 现状：当前 adapter 的 `cd_omega = 1.0`（coda 门控为恒等），因此该路径**不改变现有数值**；
+- 仍缺（引擎侧）：把 chunk 的 token ids 与 thinking-span 状态传进来、生成 per-token flag 向量后调用
+  gated 变体。需要把 ids 指针/基址 plumb 进 TextContext（prefill chunk 与 decode 两处），
+  属独立小改；在 cd_omega=1 的 adapter 下无收益，列为 adapter 语义完备项而非性能项。
