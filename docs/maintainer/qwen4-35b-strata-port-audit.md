@@ -9937,3 +9937,36 @@ KV 地址池**：请求只 activate/deactivate，不再由 KVHistory 持有；ab
   - q4native：2 个 part，总 **32,802,166,040 B**（旧记录只写了 21,029,565,952 B）；
   - loop adapter 仍为单文件 147,355,424 B；
 - 本文档其余章节中的旧目录名已同步替换为 `R:\infer-release`。
+
+## 286. KV dtype 全矩阵复核（2026-12-14，两个新模型）
+
+命令（无任何环境变量）：
+`ninfer.exe <artifact> --prompt "The capital of France is" --max-new 8 --greedy --kv-dtype <dtype> --max-context 512 --print-token-ids`
+
+### 286.1 qwen4_35b_a3b（A）
+
+| dtype | exit | 相对 bf16 |
+|---|---|---|
+| bf16 / int8 / fp8 / k8v4 / rk2v4-e8 | 0 | **逐位一致** |
+| nvfp4 / rk8v4 / rk4v4 / rk4v4-e8 / rk4v2-e8 | 0 | 第 4 位起偏离（4-bit V 有损，轨迹仍连贯） |
+
+### 286.2 qwen3.8-flash-next v5_e2（B）
+
+- **默认 thinking 模式不该用 8-token id 做门禁**：bf16 本身在两组 id 之间跳变（7 次重复 3/4 分裂，
+  placement 相同），属近 tie 的 run-level 数值不确定性；
+- **`--no-thinking` 臂（bf16 三次逐位稳定）**：**全部 10 种 dtype 与 bf16 逐位一致**，
+  包括 nvfp4 / rk8v4 / rk4v4 / rk4v4-e8 / rk2v4-e8 / rk4v2-e8；每种 storage 的 KV payload
+  字节数不同，证明没有静默回退到 bf16；
+- 旧的 E8 退化（`938 938...`）已不再复现，E8 现在是有损但连贯的 KV。
+
+### 286.3 结论与边界
+
+- **所有 `--kv-dtype` 枚举都可用**（无 dtype 导致的非零退出、无静默 bf16 回退），QSA 低比特路由
+  默认准入（`NINFER_QSA_SPARSE_GQA_QUANT_KV=0` 才 pin bf16，并打印替换日志）。
+- **有损/无损要分清**：A 的 4-bit-V 家族（nvfp4/rk8v4/rk4v4/rk4v4-e8/rk4v2-e8）与 B 在 thinking
+  模式下的 bf16 都不适合用 8-token id 当门禁；质量用 PPL。A 的无损集合 = bf16/int8/fp8/k8v4/rk2v4-e8。
+- 资源：B 需要约 29.7 GiB pinned host tier（115 GiB 工件流式），A 需要约 26.4 GiB host RAM
+  pin；A 与 B 不能同卡并发（B 的 device plan 已占 19.3 GiB）。
+- 环境边界：A 在空闲 RAM 不足时会以
+  `the registered-mapped host tier (tier) cannot be pinned right now` 拒绝启动（不是 dtype 缺陷）。
+- 日志：`.temp\dtype-matrix\`（51 份 + `FINAL-matrix.md`）。

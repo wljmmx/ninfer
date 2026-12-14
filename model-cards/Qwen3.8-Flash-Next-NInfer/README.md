@@ -74,10 +74,12 @@ ninfer-serve qwen3_8_flash_next_v5_e2.ninfer ^
   --max-concurrency 1 --max-pending-requests 16 --prefill-chunk 1024 --kv-dtype bf16
 ```
 
-`--kv-dtype bf16` is explicit on purpose: `qsa_sparse_gqa` admits bf16 and nothing else unless the
-low-bit QSA profiles are opted in with `NINFER_QSA_SPARSE_GQA_QUANT_KV=1`, and those profiles are
-covered by the operator tests (`test_sparse_gqa --kv-cache fp8|int8|nvfp4|k8v4|rk*`) rather than by
-this artifact.
+`--kv-dtype bf16` is the recorded gate baseline, not the only admitted storage. On this port the
+QSA path implements and admits every `--kv-dtype` enumerator by default (bf16, int8, fp8, nvfp4, k8v4,
+rk8v4, rk4v4, rk4v4-e8, rk2v4-e8, rk4v2-e8); `NINFER_QSA_SPARSE_GQA_QUANT_KV=0` pins a run to bf16
+and logs the substitution. Verified 2026-12-14: with `--no-thinking`, all ten dtypes reproduce the
+bf16 ids bit-exactly in an 8-token probe on a 24 GB sm_89 card (each with a different KV payload, so
+none of them silently fell back to bf16).
 
 Perplexity over a fixed corpus:
 
@@ -104,3 +106,6 @@ minute.
   upload.
 - Every field in `artifact-manifest.json` above the `geometry` block is measured from the file or
   taken from the conversion record; only `source.revision` is unknown and is left `null` on purpose.
+- Thinking mode is not a good id gate for this artifact on the port: the leading thinking tokens are
+  near-tied, so even bf16 flips between two id clusters run to run. Gate with `--no-thinking` ids or
+  with perplexity.

@@ -113,8 +113,15 @@ Recorded on the sm_89 port at `0bd237d95` (RTX 4090 24 GB, Windows 11, CUDA 13.x
 | bench prefill `pp4096` | 6,929 tok/s (goal window) / 6,635-6,647 (release window) |
 | bench decode `tg128` | 84.1 tok/s (goal window) / 81.6 (release window) |
 
-`--kv-dtype fp8` is the gated precision path; the full dtype matrix (including the `rk*` family) is
-recorded in `docs/maintainer/qwen4-35b-strata-port-audit.md`.
+## KV dtypes
+
+Every `--kv-dtype` enumerator is usable on this artifact (verified 2026-12-14, no environment
+variables, 24 GB sm_89 card). Bit-exact against bf16 in an 8-token probe: **bf16, int8, fp8, k8v4,
+rk2v4-e8**. The 4-bit-V family (**nvfp4, rk8v4, rk4v4, rk4v4-e8, rk4v2-e8**) is lossy by design and
+leaves the bf16 trajectory from token 4; it stays coherent and is judged by perplexity, not by an id
+gate. No dtype errors and no silent bf16 fallback: the KV payload bytes match the requested storage
+in every run, and `NINFER_QSA_SPARSE_GQA_QUANT_KV=0` is the only thing that pins a run to bf16 (it
+logs the substitution). `--kv-dtype fp8` remains the recorded gate baseline.
 
 ## Notes on this port
 
