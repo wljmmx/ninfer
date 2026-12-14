@@ -9678,3 +9678,26 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
   可推断 **权重解码（K-quant 逐值 dequant）本身才是主要开销**。
 - 下一步：做解码隔离实验（把 decode 输出置零只测时间）确证占比；若确证，优化方向是**按 32 值
   子块向量化解码**（一条子块共享 d/dmin/scale，向量化 nibble→f16 转换），而不是继续动 barrier/tile。
+
+## 274. 解码隔离实验：K-quant dequant 占 gate/up 的 30%（round 274）
+
+新增诊断开关 `NINFER_GGML_SKIP_DECODE=1`：rt 内核保留循环与 mma 完全不变，只跳过 K-quant 解包
+（输出按构造是垃圾，仅用于计时）。同会话 warm bench pp4096、`NINFER_MOE_PREFILL_TIME=1` 取逐层中位数：
+
+| 路径 | gate/up 每层 | down 每层 |
+|---|---|---|
+| 正常 | **5.27 ms** | 3.64 ms |
+| 跳过 decode | **3.69 ms** | 4.17 ms |
+
+- decode 占 gate/up **≈1.58 ms/层（30%）**；剩余 3.69 ms 是 mma+staging+barrier+smem 访问；
+- 无 decode 时 gate/up 有效算力 ≈ 137 GFLOP / 3.69 ms ≈ **37 TFLOP/s**（约 11% 峰值），说明
+  mma 主体效率尚可，但 decode 与 staging/同步仍吃掉大部分；
+- 对照官方 Strata 在 4090 上 Qwen4-35B-A3B（IQ3 全驻留 + q4_lite）的社区成绩：4K prefill **4,806 tok/s**、
+  16K 5,403（`docs/bench-results/2026-12-04-community-rtx-4090-qwen4-35b-a3b-iq3-xxs-iq3xxs`）；
+  我们 K-quant 精度线当前 6.6k 已高于该参考。9k 目标需要在 decode、mma/staging、非 MoE 三段同时大改。
+
+### 下一步
+
+1. 子块向量化 K-quant 解码（32 值共享 d/dmin/scale，nibble→f16 用半字节查表/向量转换），
+   目标把 decode 从 1.6 ms/层降到 0.5 ms 以内；
+2. 非 MoE 段（~240 ms/4K）与 down 段的同法隔离实验，确定下一优先项。

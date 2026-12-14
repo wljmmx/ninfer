@@ -626,7 +626,7 @@ template <int GT>
 __global__ void gate_up_mma16_rt_kernel(const bf16* x, std::size_t x_col_elems, ExpertBank bank_g,
                                         ExpertBank bank_u, const std::int32_t* order,
                                         const std::int32_t* offsets, bf16* gated, int hidden,
-                                        int intermediate, int top_k) {
+                                        int intermediate, int top_k, int skip_decode) {
     using namespace nvcuda;
     constexpr int kRoutes  = kRtRoutes;  // routed rows per pass
     constexpr int kCols    = 64;           // intermediate columns per CTA
@@ -684,7 +684,15 @@ __global__ void gate_up_mma16_rt_kernel(const bf16* x, std::size_t x_col_elems, 
                                       : expert_row(bank_u, expert, n0 + r) +
                                             std::size_t(kb) * ut_bytes;
                 float v[64];
-                decode_block_span<GT>(src, span, v);
+                if (skip_decode != 0) {
+                    // NINFER_GGML_SKIP_DECODE=1 (diagnostic): keep the loops and the mma exactly as
+                    // they are and only skip the K-quant unpack, so the share of the layer the unpack
+                    // costs shows up as the time difference. Output is garbage by construction.
+#pragma unroll
+                    for (int i = 0; i < 64; ++i) { v[i] = 0.0f; }
+                } else {
+                    decode_block_span<GT>(src, span, v);
+                }
                 half* dst = (part == 0 ? wg16 : wu16) + std::size_t(r) * kStride + span * 64;
 #pragma unroll
                 for (int i = 0; i < 64; ++i) { dst[i] = __float2half(v[i]); }
@@ -1741,9 +1749,13 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
         }
         const dim3 grid(experts, intermediate / 64);
         if (mma16_rt) {
+            static const int skip_decode_rt = [] {
+                const char* v = std::getenv("NINFER_GGML_SKIP_DECODE");
+                return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0 ? 1 : 0;
+            }();
             gate_up_mma16_rt_kernel<GT><<<grid, 256, gate_smem, stream>>>(
                 xb, x_col_elems, banks.gate, banks.up, order, offsets, gated, hidden,
-                intermediate, top_k);
+                intermediate, top_k, skip_decode_rt);
         } else {
             gate_up_mma16_kernel<GT><<<grid, 256, gate_smem, stream>>>(
                 xb, x_col_elems, banks.gate, banks.up, order, offsets, gated, hidden,
