@@ -2322,20 +2322,36 @@ def _q8_row_split_object(object_id: str, shape, codes, scales) -> Obj:
     return _blob_object(object_id, shape, "q8_g32_fp16", "row_split_k128_v1", payload)
 
 
-def _mtp_fused_attention(sidecar, bindings: dict) -> Obj:
-    """attn_q + attn_k + attn_v -> one q8_g32 parent in the text artifact's row order
-    (query, key, output_gate, value), exactly as the Qwen4 text conversion fuses it."""
+def _mtp_fused_attention(sidecar, bindings: dict, heads: int, head_dim: int) -> Obj:
+    """attn_q + attn_k + attn_v -> one q8_g32 parent in the engine's row order
+    (query, key, output_gate, value).
+
+    The MTP sidecar's `blk.40.attn_q` is head-interleaved: per head j, rows
+    [j*2*d, j*2*d+d) are q and [j*2*d+d, j*2*d+2*d) are the output gate (this is what
+    Strata's `tools/mtp_qwen4_rt.py` writes straight into `self_attn.q_proj` and reads as
+    q_full [2*head_dim, n_head]).  Unlike the main-model GGUF (whose `attn_q` the text
+    conversion cuts into global halves), the draft parent de-interleaves by head before
+    the engine's per-head query/gate views.
+    """
     q, k, v = (sidecar.pop(name) for name in ("blk.40.attn_q.weight", "blk.40.attn_k.weight",
                                               "blk.40.attn_v.weight"))
     q_codes, q_scales = _q8_codes_scales(q)
     k_codes, k_scales = _q8_codes_scales(k)
     v_codes, v_scales = _q8_codes_scales(v)
-    query_rows = q_codes.shape[0] // 2
+    block = 2 * head_dim
+    if q_codes.shape[0] != heads * block:
+        raise ValueError(f"blk.40.attn_q has {q_codes.shape[0]} rows, expected {heads * block}")
+    q_rows = np.concatenate([q_codes[h * block:h * block + head_dim] for h in range(heads)], axis=0)
+    gate_rows = np.concatenate([q_codes[h * block + head_dim:(h + 1) * block]
+                                for h in range(heads)], axis=0)
+    q_rows_s = np.concatenate([q_scales[h * block:h * block + head_dim] for h in range(heads)],
+                              axis=0)
+    gate_rows_s = np.concatenate([q_scales[h * block + head_dim:(h + 1) * block]
+                                  for h in range(heads)], axis=0)
     key_rows = k_codes.shape[0]
     value_rows = v_codes.shape[0]
-    codes = np.concatenate([q_codes[:query_rows], k_codes, q_codes[query_rows:], v_codes], axis=0)
-    scales = np.concatenate([q_scales[:query_rows], k_scales, q_scales[query_rows:], v_scales],
-                            axis=0)
+    codes = np.concatenate([q_rows, k_codes, gate_rows, v_codes], axis=0)
+    scales = np.concatenate([q_rows_s, k_scales, gate_rows_s, v_scales], axis=0)
     fused = _q8_row_split_object("mtp.layers.0.attn_qkv.weight", codes.shape, codes, scales)
     h = int(q.shape[1])
     at = 0
@@ -2482,7 +2498,7 @@ def build_mtp_component(sidecar_path: str, text_cfg: dict) -> tuple:
     # value). The engine's fused input projection reads the native plane layout, so the sidecar's
     # Q8_0 blocks are transcoded here exactly like the text artifact's fused attention parents
     # (byte-identical codes and scales, only the plane order changes).
-    objs.append(_mtp_fused_attention(sidecar, bindings))
+    objs.append(_mtp_fused_attention(sidecar, bindings, int(text_cfg["num_attention_heads"]), int(text_cfg["head_dim"])))
 
     out = _mtp_sidecar_obj(sidecar, "blk.40.attn_output.weight")
     objs.append(_ggml_from(out, "mtp.layers.0.attn_output.weight"))
@@ -2975,7 +2991,6 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
 
 
 

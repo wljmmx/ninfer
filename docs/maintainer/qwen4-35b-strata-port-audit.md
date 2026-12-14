@@ -10138,3 +10138,44 @@ causal own keys，上游 `dflash2_mask.hpp`）；bf16 linear n256_k2048/n2048_k1
   "新逻辑接受率显著提升"**尚未达成**：MTP 6.41%（k=3）、DFlash2 12.59%（k=3）仍远低于上游。
   下一步按 290.2/290.3 的 teacher-forcing 参考定位，再谈接受率收益。
 - 新增诊断开关（默认关）：`NINFER_MTP_HNORM_STREAM`、`NINFER_MTP_DRAFT_PROBE`。
+
+## 291. MTP 修复（2026-12-14 round 2）：产物 q|gate 行序错误（决定性根因）
+
+**根因（数据确认）**：llama.cpp 的 Qwen4 `attn_q.weight` 是 **head-interleaved** 的
+`(2*Q, H)` parent：每个 head j 的行 `[j*2*d, j*2*d+d)` 是 q、`[j*2*d+d, j*2*d+2*d)` 是 output
+gate（上游 `tools/mtp_qwen4_rt.py` 原样写入 `self_attn.q_proj`，运行时按 `q_full [2*head_dim,
+n_head]` 读取；仓库官方 GGUF converter 也按 head 切分）。但 campaign converter 对 **text 的
+fused attn parent 与 MTP 的 fused parent** 都按“前一半 query、后一半 gate”做了全局对半切
+（`MTP` 的函数 `_mtp_fused_attention`、text 的 `fuse_attention_projection`），于是：
+- 16 个 query head 里只有 8 个拿到真正的 q，其余拿到 gate 行；gate 同样错位；
+- 目标模型被削弱（PPL 14.09），MTP 草稿头的验证目标/条件也随之错位 → 接受率低。
+
+**修复与验证**：
+- 新工具 `tools/qwen4exp/fix_mtp_qgate_rows.py`（提交）：在副本上把 fused parent 的 q8_g32 行按
+  head 重排回 engine 行序（query head-major、key、gate head-major、value），不改目录/偏移。
+- 全量 11 个 parent（10 个 full-attention text 层 + MTP 层）修复后改写回
+  `R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer` 与其引用的 part 文件
+  `qwen4_35b_a3b_v2.ninfer.part-0001`；原件备份在 `_wtest\backup\*.orig`。
+  主文件 SHA256 不变 `e97b7591…8468`（对象都在 part 中），part 新 SHA256
+  `eeb80bc60587c48eb9a3ada6fdde6ca64b544b37245405d0fc5d8b16c3025e31`。
+- 修复前后同一命令对比（RTX 4090，`ninfer_bench -p128 -n64 -r1`）：
+
+| 指标 | 修复前 | 修复后 |
+|---|---|---|
+| PPL（512/256 fp8，1441 token） | 14.093349 | **1.177825** |
+| MTP k=3 acceptance / AL / pos | 4.94% / 1.145 / [8,0,0] | **39.53% / 2.17 / [21,10,3]** |
+| MTP k=5 | 3.01% / 1.15 | **24.11% / 2.17 / [21,10,3,0,0]** |
+| MTP k=7 | 2.17% / 1.15 | **17.44% / 2.17 / [21,10,3,0,0,0,0]** |
+
+k=3 的 39.5% 已接近上游 Qwen4 MTP 参考 **40.3%**（3090，window 4）。k>=4 时 position 3+ 仍为 0，
+说明链式第 3 步之后还有一处问题（下一步查 MTP AR 链的 conditioning/KV 更新），但“新版本逻辑接受率
+显著提升”在 k=3/5/7 上已经成立（相对修复前 6.41%/3.01%/2.17%）。
+- no-spec 24-id 因模型修正而改变（新值见下），PPL 新基线 1.177825；旧的 14.093349/旧 24-id 门禁
+  作废，需在 release/模型卡中更新：
+  `760 1156 369 30506 1092 7701 310 381 449 23513 5020 883 2548 286 2414 2512 328 48 16451 19 12 18 20 33`。
+- converter 已修 `_mtp_fused_attention`（按 head 反交错）；**text 的 fused attention 切分还是旧的
+  全局对半**，下一次重转前必须同样改成 head 反交错（本轮靠修补工具修产物，未重转）。
+- 发布包暂未重打：manifest 的 part 发现逻辑按 `<main>.part-*` glob，会挑到 artifact **并不引用**的
+  `qwen4_35b_a3b.ninfer.part-0001`（真正的 part 名来自目录 JSON：`qwen4_35b_a3b_v2.ninfer.part-0001`），
+  需要改成按目录 JSON 记录打包；且 dflash2 pack-loader 移植正在改源码，stale-build 检查按设计拒绝了
+  本次打包（等移植落地后再重打）。
