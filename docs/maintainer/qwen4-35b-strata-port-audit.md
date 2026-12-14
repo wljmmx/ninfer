@@ -9587,3 +9587,24 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
   （550 GFLOP/4K → MoE 从 380 ms 降到 60–110 ms），是 9k 的唯一可行路径；
 - 实现顺序：先做 gate/up 的 K-流水版（opt-in 环境开关 + 24-id 逐位校验），再套用到 down；
   期间默认路径保持不变。
+
+## 270. f16 激活平面 + 16B staging 实验（负结果，已回退）（round 270）
+
+思路：把 x 每层预转换成 token-major f16 平面（与 staging 用同一 `bf16x2_bits_to_f16x2_bits` 助手，
+数值逐位一致），K 循环内的 staging 从"8B load + 两次转换"变为"16B 拷贝"。
+
+实现要点（已回退）：
+- 新增 `bf16_to_f16_plane_kernel`；workspace 增加 hidden×tokens×2 字节；
+- `gate_up_mma16_rt_kernel` 的 A staging 改为 uint4 读 x16 + uint4 写 smem（kVec = kBlock/8）；
+- 修正两处对齐：动态 smem 需 `__align__(16)`，x16 区起点需 16B 对齐（workspace 偏移导致 +8 错位，
+  首次运行报 cudaErrorMisalignedAddress）。
+
+实测（同会话 warm bench pp4096）：
+
+| 路径 | pp4096 t/s |
+|---|---|
+| 基线（staging 现场转换） | 6,600–6,700 |
+| f16 平面 + 16B 拷贝 | **6,302**（-5%） |
+
+结论：staging 不是瓶颈；额外一层 f16 平面带来 3× x 读写流量与一次额外 kernel，净亏。已回退，
+基线恢复。该结果进一步支持"必须做 K 流水 + warp 特化的结构性重写，而不是换 staging 表示"。
