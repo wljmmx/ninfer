@@ -717,6 +717,25 @@ bool TextContext::loop_scratch_resize(std::int32_t tokens) {
     return true;
 }
 
+const Tensor* TextContext::loop_kv_row_for_pass(int pass) {
+    if (pass <= 0) { return nullptr; }
+    if (loop_kv_row_dev_ == nullptr) {
+        if (cudaMalloc(&loop_kv_row_dev_, sizeof(std::int32_t) * 64) != cudaSuccess) {
+            (void)cudaGetLastError();
+            loop_kv_row_dev_ = nullptr;
+            return nullptr;
+        }
+    }
+    const std::int32_t row = pass;
+    if (cudaMemcpyAsync(loop_kv_row_dev_, &row, sizeof(row), cudaMemcpyHostToDevice,
+                        ctx_.stream) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    loop_kv_row_tensor_ = Tensor(loop_kv_row_dev_, DType::I32, {1});
+    return &loop_kv_row_tensor_;
+}
+
 void TextContext::loop_capture_residual(float* dst, std::int32_t tokens) {
     if (dst == nullptr || tokens <= 0 || hc_.residual.data == nullptr) { return; }
     ninfer::loop::loop_residual_to_f32(hc_.residual.data, dst, loop_scratch_hd_, tokens, ctx_.stream);
@@ -3145,6 +3164,8 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
             }
             set_linear_state_slots(step.pass, step.pass);
         }
+        const Tensor* loop_pass_kv_row = loop_pass ? loop_kv_row_for_pass(step.pass) : nullptr;
+        ScopedValue<const Tensor*> loop_row_binding(active_kv_table_rows_, loop_pass_kv_row);
         // port (sm_89): the layer's whole wall, host sections included. A 242-token prefill was
         // measured at 21.8 s with 36.8 ms of kernels, 1 s of tier fill and 0.8 s of upload - the rest
         // is host time that no other counter owns, so it gets one here, next to the loop it belongs

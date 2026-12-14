@@ -9324,3 +9324,20 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
   - adapter+experiment T=2 exit=0 正常（输出与上一轮一致）。
 - 结论：KV 增长镜像必须与“QSA 按 pass 绑定行 + 页发布”**同时**落地并一起验证，单做镜像会破坏一致性；
   下一轮改为成对实现：先用 pass 行张量绑定 QSA（只读不写场景验证），再加增长镜像。
+
+## 255. QSA 按 pass 绑定 execution row（单 lane 实验路径）（round 255）
+
+- `TextContext::loop_kv_row_for_pass(pass)`：分配 64×int32 设备缓冲、写入 `row = pass`（本原型仅
+  `max_concurrency==1`），构造 `Tensor` 视图；
+- `run_one_layer` 在 loop pass 中通过 `ScopedValue` 绑定 `active_kv_table_rows_` 到该 pass 行，
+  QSA 的 main/index 缓存访问因此落到 **pass 自己的 KV 行**（行已在 §253 激活、按 T 规划）；
+- 实测：
+
+| 路径 | 结果 |
+|---|---|
+| 默认 24-id | `760 1156 … 1 471`（逐位不变） |
+| experiment T=2，1 token | exit=0，`760` |
+| experiment T=2，8 tokens | exit=0，`760 1156 682 5158 264 1876 421 369`（与绑定前的 `…12134 914…` 不同，说明 pass 行已实际生效） |
+
+- 已知限制：pass 行的页映射目前只到 prompt frontier（激活时），decode 增长尚未镜像；
+  越过映射的页按 absent 处理，因此数值仍非最终（下一步把增长镜像与行绑定一起验证）。

@@ -299,6 +299,11 @@ private:
     float* loop_mprev_  = nullptr;
     float* loop_work_   = nullptr;
     std::int32_t loop_scratch_rows_ = 0;
+    // Single-lane experiment: the QSA execution row a recurrent pass writes. Row = p (the planned
+    // table width is max_concurrency x T and this prototype only runs max_concurrency == 1).
+    const Tensor* loop_kv_row_for_pass(int pass);
+    void* loop_kv_row_dev_    = nullptr;
+    Tensor loop_kv_row_tensor_{};
     std::int32_t loop_scratch_hd_   = 0;
     // The last hidden the head reads: the final correction's fold, or the plain final norm.
     void final_hidden(Tensor& x, Tensor& out, std::int32_t tokens);
