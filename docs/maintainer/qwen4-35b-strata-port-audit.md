@@ -9300,3 +9300,14 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
    之后 QSA 执行按 pass 绑定对应 `kv_table_rows`。
 
 验证：默认路径 24-id 逐位不变；adapter+experiment T=2 路径正常（exit=0，输出不变）；构建通过。
+
+## 253. per-pass KV 地址激活（execution row = lane + p×max_concurrency）（round 253）
+
+- `complete_binding` 在主/backend 地址激活后，为 `binding_history->loop_passes` 的每个地址执行
+  `activate(handle, growth, row)`：
+  - `growth = growth_pages_for_tokens(handle, main_frontier)`（与主地址同 frontier）；
+  - `row = lane + (p) * max_concurrency`（表行已在 §249 按 T 扩展；`max_concurrency` 来自计划而非数组长度，
+    避免 row 越界——首次实现误用 `sequences.size()` 触发 "Paged KV execution row is out of range"，已修）；
+- 实测：默认路径不受影响（无 loop 地址）；adapter+experiment T=2 exit=0 正常；
+- 仍未做：**KV 增长镜像**（request_plan 的 reserve/settle 对 pass 地址同步）与 QSA 按 pass 绑定行；
+  在行绑定之前 pass 行只映射到 prompt frontier，decode 增长不会扩展它们。

@@ -749,6 +749,22 @@ void ProgramImpl::complete_binding(ContextTransaction& tx, ContextProgress& out)
     } else if (tx.backend_activation) {
         backend_kv_addresses->commit_activation(std::move(*tx.backend_activation), device.stream);
     }
+    // Loop: activate each extra pass KV address with its own execution row. The rows were
+    // planned T x in startup (row = lane + p * max_concurrency), so the passes never alias
+    // the main row or each other.
+    if (!tx.binding_history->loop_passes.empty()) {
+        // Rows are laid out per lane within max_concurrency (the planned table width), not per array slot.
+        const std::int32_t lanes = static_cast<std::int32_t>(max_concurrency);
+        for (std::size_t pass_index = 0; pass_index < tx.binding_history->loop_passes.size();
+             ++pass_index) {
+            auto& pass_handle = tx.binding_history->loop_passes[pass_index];
+            const auto growth = text_kv_addresses->growth_pages_for_tokens(
+                pass_handle, tx.reservation_demand.main_frontier);
+            const std::int32_t row =
+                tx.lane + static_cast<std::int32_t>(pass_index + 1) * lanes;
+            text_kv_addresses->activate(pass_handle, growth, row, device.stream);
+        }
+    }
     tx.binding_history->owner = this;
     tx.reserved_kv.reset();
     // A point follows the new view only when it belongs to the selected computation's
