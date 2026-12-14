@@ -30,11 +30,11 @@ are one logical artifact split over two part files; there is no separate draft a
 
 | | |
 |---|---|
-| files | `qwen4_35b_a3b.ninfer` (23,965,591,040 B) + `qwen4_35b_a3b.ninfer.part-0001` (14,006,743,576 B) |
-| bytes | 37,972,334,616 (35.37 GiB) across the two parts |
-| sha256 | part 0000 `e97b75914d01f95ddedb305be8c9184ac9a8d3b15ca6f06152a1109e99358468` |
-| | part 0001 `eeb80bc60587c48eb9a3ada6fdde6ca64b544b37245405d0fc5d8b16c3025e31` |
-| container | v3, artifact id `8db58103bb1d4e36b66de0d46ff0bf81` |
+| files | `qwen4_35b_a3b.ninfer` (23,965,705,728 B) + `qwen4_35b_a3b.ninfer.part-0001` (14,287,416,344 B) |
+| bytes | 38,253,122,072 (35.63 GiB) across the two parts |
+| sha256 | part 0000 `7a491ec98b7b4fe3302ea05732097757c327610afb2af3a4b92d0e44e808248c` |
+| | part 0001 `1013d57d7ebf2c5ab073fafde7e5720f7ba86a9af24e8cd8c5016cedcab6f807` |
+| container | v3, artifact id `d3866b8791e0416b89ce93f102c3cdf7` |
 | architecture | `Qwen4ExpForCausalLM` (`model_type: qwen4_exp_text`) |
 | name | `Qwen4-35B-A3B` |
 | components | text, vision, mtp, dflash2 |
@@ -61,10 +61,10 @@ sha256sum --check SHA256SUMS
 | draft | DFlash2, 5 layers, block 8, taps 19/23/27/31/35, 7 draft tokens recommended (1-15) |
 | vision | `qwen4_vision`, depth 27, hidden 1,152, image 768, patch 16 |
 
-Inventory: 2 files / 897 objects / 890 tensors / 7 resources / 1,126 bindings. Formats: bf16 497,
+Inventory: 2 files / 1,230 objects / 1,223 tensors / 7 resources / 1,567 bindings. Formats: bf16 719,
 fp32 60, `ggml_iq4_nl` 2, `ggml_q4_k` 48, `ggml_q5_k` 48, `ggml_q6_k` 24, `ggml_q8_0` 9,
-`q5_g64_fp16` 31, `q8_g32_fp16` 171; layouts `contiguous_le_v1` 557, `ggml_block_v1` 131,
-`row_split_k128_v1` 202.
+`q6_g64_fp16` 1, `q4_g64_fp16` 54, `q5_g64_fp16` 85, `q8_g32_fp16` 173; layouts
+`contiguous_le_v1` 779, `ggml_block_v1` 131, `row_split_k128_v1` 313.
 
 ## Conversion source
 
@@ -74,7 +74,10 @@ Unsloth's `Qwen4-35B-A3B-UD-Q4_K_XL` GGUF conversion of `Qwen/Qwen4-35B-A3B`
 (`RadixArk/Qwen4-35B-A3B-Dflash2`). Apache-2.0 throughout.
 
 The conversion used `tools/qwen4exp/convert_gguf_to_ninfer.py` with the GGUF blocks carried
-unchanged; the DFlash2 pack was carried with `tools/artifact/carry.py`. `source.revision` in the
+unchanged; the DFlash2 pack is embedded from `dflash2-q4_0.pack`, the MTP sidecar keeps its raw
+sidecar norms (raw convention for Qwen4-35B), and the vision tower is expanded from
+`mmproj-BF16.gguf` into `vision/...` tensors (Q6 patch, Q4 qkv, Q5 attention output, Q4/Q5 MLP,
+Q8 merger, BF16 direct tensors) so `--vision` runs the tower instead of degrading to text. `source.revision` in the
 manifest is `null`: the local downloads did not record repository revisions, and a guessed one would
 be worse than an empty one.
 
@@ -163,6 +166,10 @@ k=3 23.87% (AL 1.71), k=5 19.62%, k=7 14.65%; without context the extra rows are
 so k=12/15 stay at AL 1.92 there. On a real 2K prefill the wide block pays off: k=7 AL 7.53 (98.2%),
 k=12 **AL 8.53** (70.2%), k=15 **AL 8.53** (58.0%, all 15 positions accept), versus MTP k=7 AL 3.46
 on the same protocol. No-spec gates on this artifact: PPL 1.177825 and the 24-id above.
+
+Vision now runs from expanded tower tensors: `--vision` boots with the image tower enabled (no
+`[vision] ... disabled` warning); a 128x128 test image request returned `White` in 1.2 s (media
+prepared 107 ms, prompt 102 tokens). The same tower tensors are present in the q4native line.
 
 The MTP numbers are after the model-version norm fix and the q|gate row fix (the file stores the sidecar's raw norm
 weights; the runtime now applies them without the unit offset for the Qwen4 version). Both draft heads

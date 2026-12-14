@@ -130,3 +130,21 @@ status/stop process match is fixed, and `console.cmd` now defaults the engine's 
 `tcp://127.0.0.1:6555` (WSL mirrored networking; override with NINFER_LMCACHE_ENDPOINT on NAT-mode
 distros). Verified from the packaged console: start -> server_up in 8 s, /api/lmcache.json returns
 metrics, stop -> stopped.
+
+## Vision tensors + full reconversion (2026-12-14 round 10)
+
+Both lines were rebuilt from the source GGUF with the corrected converter and now carry the vision
+tower as real `vision/...` tensors (expanded from `mmproj-BF16.gguf`; Q6 patch / Q4 qkv / Q5 attention
+output / Q4+Q5 MLP / Q8 merger, BF16 direct tensors); `--vision` runs the image tower (128x128 smoke
+answer `White`).
+
+- precision: `qwen4_35b_a3b.ninfer` 23,965,705,728 B sha256 `7a491ec9…248c` + `qwen4_35b_a3b.ninfer.part-0001`
+  14,287,416,344 B sha256 `1013d57d…f807` (1,230 objects; 35.63 GiB; artifact id `d3866b87…cdf7`).
+  Gates unchanged: 24-id `760 1156 369 30506 … 20 33`, PPL **1.177825**; MTP k=3/5/7 at n=128
+  37.85%/18.07%/12.99%, DFlash2 1-token and 2K-prefill curves unchanged (k=7 AL 7.53, k=12/15 AL 8.53).
+- q4native: `qwen4_35b_a3b_q4native.ninfer` 21,029,680,640 B sha256 `e6218a11…1f9d` + part
+  12,956,095,000 B sha256 `9090f465…6583` (1,200 objects; 31.65 GiB); 24-id unchanged, PPL **1.175399**
+  (old 1.175297; same 24-id, minor re-encode rounding).
+- The old artifacts are archived under `R:\model\_archive\qwen4_35b_a3b_pre_vision_20261214\` and
+  `..._q4native_pre_vision_20261214\`; the canonical precision continuation is now
+  `qwen4_35b_a3b.ninfer.part-0001` (named after the entry as the converter writes it).

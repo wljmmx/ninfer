@@ -10553,3 +10553,50 @@ task-4（revision 2）已更新，未开始执行；下一轮转换窗口按它�
 - `infer-serve <precision>` 自动缩容后正常 `listening on http://127.0.0.1:11442 | model Qwen4-35B-A3B`；
 - 门禁不变：24-id 逐位、PPL **1.177825**（PPL 同样打印 trim 行并通过）；
 - 不再需要 `wsl --shutdown`。
+
+## 302. 按 task-4 重新转换：两条线 + vision 张量展开（2026-12-14 round 10）
+
+### 302.1 转换器改动
+
+- 新增 `build_vision_component`：从 `mmproj-BF16.gguf` 展开 vision 塔（27 层 / hidden 1152 / inter
+  4304 / 16 头 / patch 16 / temporal 2 / merge 2 / 2304 位置）成引擎参数：patch `q6_g64_fp16`
+  [1152,1536]（两帧 `v.patch_embd.weight{,.1}` 沿 temporal 轴堆叠）、qkv 融合 `q4_g64_fp16`
+  [3456,1152]（按元素区间拆 query/key/value 绑定）、attention output `q5_g64_fp16`、MLP
+  fc1 `q4_g64` / fc2 `q5_g64`（cols 4304 按 row_split 128 对齐 padding）、merger fc1/fc2 `q8_g32`、
+  其余 norm/bias/position 为 bf16 direct；生成 333 对象 / 441 bindings / 165 uses——形状、格式与
+  字节数同 Qwen3.8 参考产物一致（patch 1,382,400 B、qkv 2,115,072 B、fc2 3,290,112 B、merger fc1
+  22,560,768 B）。mmproj 仍作为 `resource/vision/mmproj` 保留。
+- 顺手修了两个会导致任何重转失败的潜伏 bug：`_mtp_fused_attention` 缺 `query_rows` 定义；
+  `fuse_attention_projection` 调用点用了不存在的 `cfg`（应为 `text_cfg`）。
+- q|gate：text/MTP 仍是按 head 反交错（§291/§292）；MTP norm 维持 **raw** 约定（sidecar 原值，
+  引擎对 Qwen4-35B `norm_unit_offset=false`），`_mtp_norm_object` 的 -1 路径未使用。
+
+### 302.2 转换命令（`.temp\venv-eval`，NINFER_GGUF_PY=-）
+
+precision：`convert_gguf_to_ninfer.py --text <two UD-Q4_K_XL shards> --out <staging> --shard-gb 30
+--config-from <old precision> --uses-from <old precision> --mtp-sidecar mtp-…Q8_0.gguf
+--dflash2-pack dflash2-q4_0.pack --dflash2-config <extracted dflash2 config> --vision-mmproj mmproj-BF16.gguf`
+（对象 1230、payload 35.63 GiB、2 卷；约 1 分钟）。
+q4native：同 text 源 + `--shard-gb 30 --native-experts --config-from/--uses-from <old q4native>
+--vision-mmproj`（120 个专家重编码：q4_g64 ×80、q5_g64 ×40；对象 1200、31.65 GiB；约 20 分钟）。
+
+### 302.3 新产物与门禁
+
+| 线 | 文件 | bytes | sha256 |
+|---|---|---|---|
+| precision | `qwen4_35b_a3b.ninfer` | 23,965,705,728 | `7a491ec98b7b4fe3302ea05732097757c327610afb2af3a4b92d0e44e808248c` |
+| precision | `qwen4_35b_a3b.ninfer.part-0001` | 14,287,416,344 | `1013d57d7ebf2c5ab073fafde7e5720f7ba86a9af24e8cd8c5016cedcab6f807` |
+| q4native | `qwen4_35b_a3b_q4native.ninfer` | 21,029,680,640 | `e6218a11ae4ea95a36130621d62f8b7dd35b219fba3f95969932cdcda5a41f9d` |
+| q4native | `qwen4_35b_a3b_q4native.ninfer.part-0001` | 12,956,095,000 | `9090f46582c24c5e62fbc97edc886ce8fca1f327f99db0f6a4660fa80e965583` |
+
+- precision：24-id 逐位 `760 1156 369 30506 … 20 33`、PPL **1.177825**（与旧产物一致）；
+  MTP n=128 k=3/5/7 = 37.85%/18.07%/12.99%（旧产物同协议相同；旧记录 39.53% 是 -n64 口径）；
+  DFlash2 1-token k=3/5/7/12/15 = 23.87/19.62/14.65/8.19/6.66%，2K prefill k=5/7/12/15 =
+  89.66%/98.23%/70.19%/57.95%（AL 5.33/7.53/8.53/8.53），MTP k=7 pg 36.11%/3.46——全部与旧产物逐项相同。
+- q4native：24-id 与旧一致；PPL **1.175399**（旧 1.175297，差 1e-4，24-id 相同，native 重编码舍入）。
+- **vision**：两条线 `--vision` 启动不再打印 disabled；128×128 红色圆测试图请求返回 `White`
+  （precision：media prepared 107 ms、prompt 102、output 45、1.2 s；q4native：同样返回 White）。
+- 旧产物归档：`R:\model\_archive\qwen4_35b_a3b_pre_vision_20261214\`、`…_q4native_pre_vision_20261214\`；
+  staging 已清理；release 已用新 SHA 重打 `R:\infer-release`。
+- 注意：新 precision 的续卷名按 converter 规则为 `qwen4_35b_a3b.ninfer.part-0001`（旧 `_v2` 名退役），
+  package/manifest 均按 artifact 目录 JSON 实际引用读取。

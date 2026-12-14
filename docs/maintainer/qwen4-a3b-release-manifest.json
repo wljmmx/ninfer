@@ -27,17 +27,17 @@
       "role": "precision",
       "path": "R:\\model\\qwen4_35b_a3b\\qwen4_35b_a3b.ninfer",
       "exists": true,
-      "bytes": 37972334616,
+      "bytes": 38253122072,
       "files": [
         {
           "path": "R:\\model\\qwen4_35b_a3b\\qwen4_35b_a3b.ninfer",
-          "bytes": 23965591040,
-          "sha256": "e97b75914d01f95ddedb305be8c9184ac9a8d3b15ca6f06152a1109e99358468"
+          "bytes": 23965705728,
+          "sha256": "7a491ec98b7b4fe3302ea05732097757c327610afb2af3a4b92d0e44e808248c"
         },
         {
-          "path": "R:\\model\\qwen4_35b_a3b\\qwen4_35b_a3b_v2.ninfer.part-0001",
-          "bytes": 14006743576,
-          "sha256": "eeb80bc60587c48eb9a3ada6fdde6ca64b544b37245405d0fc5d8b16c3025e31"
+          "path": "R:\\model\\qwen4_35b_a3b\\qwen4_35b_a3b.ninfer.part-0001",
+          "bytes": 14287416344,
+          "sha256": "1013d57d7ebf2c5ab073fafde7e5720f7ba86a9af24e8cd8c5016cedcab6f807"
         }
       ]
     },
@@ -45,17 +45,17 @@
       "role": "q4native",
       "path": "R:\\model\\qwen4_35b_a3b_q4native\\qwen4_35b_a3b_q4native.ninfer",
       "exists": true,
-      "bytes": 32802166040,
+      "bytes": 33985775640,
       "files": [
         {
           "path": "R:\\model\\qwen4_35b_a3b_q4native\\qwen4_35b_a3b_q4native.ninfer",
-          "bytes": 21029565952,
-          "sha256": "c654240e75010d96d78b9bf90e4f0c69f783ad3056443960abb8d44ce270dca7"
+          "bytes": 21029680640,
+          "sha256": "e6218a11ae4ea95a36130621d62f8b7dd35b219fba3f95969932cdcda5a41f9d"
         },
         {
           "path": "R:\\model\\qwen4_35b_a3b_q4native\\qwen4_35b_a3b_q4native.ninfer.part-0001",
-          "bytes": 11772600088,
-          "sha256": "a59bf5660d037d9bb8c7909f3fe686c212ac2d2dad4fa3e9a7f2928f4ea8e1b9"
+          "bytes": 12956095000,
+          "sha256": "9090f46582c24c5e62fbc97edc886ce8fca1f327f99db0f6a4660fa80e965583"
         }
       ]
     },

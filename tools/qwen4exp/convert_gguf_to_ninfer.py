@@ -2339,6 +2339,7 @@ def _mtp_fused_attention(sidecar, bindings: dict, heads: int, head_dim: int) -> 
                               axis=0)
     gate_rows_s = np.concatenate([q_scales[h * block + head_dim:(h + 1) * block]
                                   for h in range(heads)], axis=0)
+    query_rows = q_rows.shape[0]
     key_rows = k_codes.shape[0]
     value_rows = v_codes.shape[0]
     codes = np.concatenate([q_rows, k_codes, gate_rows, v_codes], axis=0)
@@ -2608,6 +2609,187 @@ def mtp_uses_from_text(text_uses: list, layer: int = 3) -> list:
     return out
 
 
+
+def build_vision_component(objs: list, bindings: dict, uses: list, reader,
+                           mmproj_path: str, text_hidden: int) -> dict:
+    """Expand an mmproj GGUF into the vision tower's engine parameters.
+
+    The Qwen4-35B-A3B delivery is the only one whose vision companion ships as an mmproj: the
+    engine's VisionWeights reads named parameters, not an mmproj blob, so the tower is expanded
+    here with the same formats the Qwen3.8/27B artifacts already use (patch Q6, qkv Q4, attention
+    output Q5, MLP Q4/Q5, merger Q8, direct tensors BF16) and with the same llama.cpp name
+    mapping (v.patch_embd frames stacked along the temporal axis, fused v.blk.N.attn_qkv split
+    into query/key/value by row ranges, v.post_ln/mm.0/mm.2 as the merger).  The raw mmproj is
+    still embedded as the component resource for provenance and for the fallback preprocessor
+    config.
+    """
+    import gguf as _gguf
+    meta = {}
+    for key, fld in reader.fields.items():
+        if key.startswith("GGUF."):
+            continue
+        try:
+            meta[key] = fld.contents()
+        except Exception:  # noqa: BLE001
+            continue
+
+    def num(key, default=0):
+        try:
+            return int(meta.get(key, default))
+        except Exception:  # noqa: BLE001
+            return default
+
+    depth = num("clip.vision.block_count", 27)
+    hidden = num("clip.vision.embedding_length", 1152)
+    intermediate = num("clip.vision.feed_forward_length", 4304)
+    heads = num("clip.vision.attention.head_count", 16)
+    patch = num("clip.vision.patch_size", 16)
+    temporal = 2
+    merge = num("clip.vision.spatial_merge_size", 2)
+    image_size = num("clip.vision.image_size", 768)
+    tokens = {t.name: t for t in reader.tensors}
+
+    def read(name):
+        t = tokens.get(name)
+        if t is None:
+            raise ValueError(f"{mmproj_path}: no tensor {name!r}")
+        kind = gguf.GGMLQuantizationType(t.tensor_type).name
+        ne = [int(x) for x in t.shape]
+        shape = tuple(reversed(ne))
+        nbytes = int(t.n_bytes)
+        with open(mmproj_path, "rb", buffering=0) as f:
+            f.seek(int(t.data_offset))
+            raw = f.read(nbytes)
+        if len(raw) != nbytes:
+            raise IOError(f"{mmproj_path}: short read {name}")
+        values = decode_float(raw, kind)
+        return np.asarray(values, dtype=np.float32).reshape(shape)
+
+    def add(bind_name: str, shape, fmt: str, layout: str, payload: bytes):
+        obj = Obj(id="vision." + bind_name.replace("/", ".").replace("_", "."), kind="tensor",
+                  shape=[int(x) for x in shape], fmt=fmt, layout=layout, src=None,
+                  src_offset=0, bytes=len(payload), blob=payload)
+        objs.append(obj)
+        return obj.id
+
+    def direct(bind_name: str, values):
+        values = np.ascontiguousarray(values, dtype=np.float32).reshape(-1)
+        oid = add(bind_name, [int(values.size)], "bf16", "contiguous_le_v1",
+                  bf16_round(values))
+        bindings[bind_name] = {"object": oid}
+        return oid
+
+    def matrix(bind_name: str, values, fmt: str):
+        values = np.ascontiguousarray(values, dtype=np.float32)
+        shape = values.shape
+        # row_split_k128_v1 pads the reduction axis to 128 on disk; the encoder wants the padded
+        # rectangle (the fc2 widths are 4304, whose last group is partial).
+        k_pad = (shape[1] + 127) // 128 * 128
+        if k_pad != shape[1]:
+            padded = np.zeros((shape[0], k_pad), dtype=np.float32)
+            padded[:, :shape[1]] = values
+            values = padded
+        if fmt == "q4_g64_fp16":
+            payload = quantize_q4_row_split(values)
+        elif fmt == "q5_g64_fp16":
+            payload = quantize_q5_row_split(values)
+        elif fmt == "q6_g64_fp16":
+            payload = quantize_q6_row_split(values)
+        elif fmt == "q8_g32_fp16":
+            codes, scales = encode_q8_g32(values)
+            payload = join_q8_planes(codes, scales)
+        else:
+            raise ValueError(f"vision: unknown format {fmt}")
+        oid = add(bind_name, shape, fmt, "row_split_k128_v1", payload)
+        bindings[bind_name] = {"object": oid}
+        return oid
+
+    # ---- patch embedding: llama.cpp stores the temporal frames as separate convs.
+    frame_names = [f"v.patch_embd.weight{'' if i == 0 else '.' + str(i)}" for i in range(temporal)]
+    frames = [read(name) for name in frame_names]                  # (h, 3, patch, patch)
+    stacked = np.stack(frames, axis=2).reshape(hidden, -1)          # (h, 3, temporal, p, p)
+    matrix("vision/patch_embedding", stacked, "q6_g64_fp16")
+    direct("vision/patch_embedding_bias", read("v.patch_embd.bias"))
+    position = read("v.position_embd.weight")
+    positions = int(position.shape[0])
+    oid = add("vision/position_embedding", position.shape, "bf16", "contiguous_le_v1",
+              bf16_round(position.reshape(-1)))
+    bindings["vision/position_embedding"] = {"object": oid}
+
+    vision_uses = [{"parameter": "vision/patch_embedding", "input": "vision/patch_input",
+                    "activation_policy": "A16Only"}]
+    for layer in range(depth):
+        p = f"vision/layers/{layer}/"
+        g = f"v.blk.{layer}."
+        direct(p + "norm1_weight", read(g + "ln1.weight"))
+        direct(p + "norm1_bias", read(g + "ln1.bias"))
+        direct(p + "norm2_weight", read(g + "ln2.weight"))
+        direct(p + "norm2_bias", read(g + "ln2.bias"))
+
+        qkv = read(g + "attn_qkv.weight")                            # (3h, h)
+        qkv_id = add(p + "attention/qkv", qkv.shape, "q4_g64_fp16", "row_split_k128_v1",
+                     quantize_q4_row_split(np.ascontiguousarray(qkv, dtype=np.float32)))
+        qkv_bias = read(g + "attn_qkv.bias").reshape(-1)             # (3h,)
+        bias_id = add(p + "attention/qkv_bias", qkv_bias.shape, "bf16", "contiguous_le_v1",
+                      bf16_round(qkv_bias))
+        for j, role in enumerate(("query", "key", "value")):
+            bindings[p + "attention/" + role] = {"parts": [{"object": qkv_id,
+                                                            "range": [j * hidden * hidden,
+                                                                      (j + 1) * hidden * hidden]}]}
+            bindings[p + "attention/" + role + "_bias"] = {"parts": [{"object": bias_id,
+                                                                      "range": [j * hidden,
+                                                                                (j + 1) * hidden]}]}
+            vision_uses.append({"parameter": p + "attention/" + role,
+                                "input": p + "attention_input",
+                                "activation_policy": "A16Only"})
+        matrix(p + "attention/output", read(g + "attn_out.weight"), "q5_g64_fp16")
+        direct(p + "attention/output_bias", read(g + "attn_out.bias"))
+        vision_uses.append({"parameter": p + "attention/output",
+                            "input": p + "attention_output", "activation_policy": "A16Only"})
+        matrix(p + "mlp/fc1", read(g + "ffn_up.weight"), "q4_g64_fp16")
+        direct(p + "mlp/fc1_bias", read(g + "ffn_up.bias"))
+        matrix(p + "mlp/fc2", read(g + "ffn_down.weight"), "q5_g64_fp16")
+        direct(p + "mlp/fc2_bias", read(g + "ffn_down.bias"))
+        vision_uses.append({"parameter": p + "mlp/fc1", "input": p + "mlp_input",
+                            "activation_policy": "A16Only"})
+        vision_uses.append({"parameter": p + "mlp/fc2", "input": p + "mlp_activation",
+                            "activation_policy": "A16Only"})
+
+    merger = hidden * merge * merge
+    direct("vision/merger/norm_weight", read("v.post_ln.weight"))
+    direct("vision/merger/norm_bias", read("v.post_ln.bias"))
+    matrix("vision/merger/fc1", read("mm.0.weight"), "q8_g32_fp16")
+    direct("vision/merger/fc1_bias", read("mm.0.bias"))
+    matrix("vision/merger/fc2", read("mm.2.weight"), "q8_g32_fp16")
+    direct("vision/merger/fc2_bias", read("mm.2.bias"))
+    vision_uses.append({"parameter": "vision/merger/fc1", "input": "vision/merger/input",
+                        "activation_policy": "A16Only"})
+    vision_uses.append({"parameter": "vision/merger/fc2", "input": "vision/merger/activation",
+                        "activation_policy": "A16Only"})
+
+    cfg = {
+        "model_type": "qwen4_vision",
+        "depth": depth,
+        "hidden_size": hidden,
+        "intermediate_size": intermediate,
+        "num_heads": heads,
+        "patch_size": patch,
+        "temporal_patch_size": temporal,
+        "spatial_merge_size": merge,
+        "num_position_embeddings": positions,
+        "in_channels": 3,
+        "out_hidden_size": text_hidden,
+        "projector_type": str(meta.get("clip.projector_type", "qwen3vl_merger")),
+        "use_gelu": bool(meta.get("clip.use_gelu", True)),
+        "image_size": image_size,
+        "norm_eps": float(meta.get("clip.vision.attention.layer_norm_epsilon", 1e-6)),
+        "dual_patch_embedding": True,
+        "clip_metadata": {k: v for k, v in meta.items() if isinstance(v, (int, float, bool))},
+    }
+    uses.extend(vision_uses)
+    return cfg
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Qwen4Exp GGUF -> NInfer v3")
     ap.add_argument("--text", nargs="+")
@@ -2724,7 +2906,7 @@ def main() -> int:
     if args.native_experts:
         text_objs, native_counts = requant_native_experts(text_objs, args.out)
         print("native experts: " + ", ".join(f"{k} x{v}" for k, v in sorted(native_counts.items())))
-    text_objs, bindings, fused_attn, separate_attn = fuse_attention_projection(text_objs, bindings, int(cfg["num_attention_heads"]), int(cfg["head_dim"]))
+    text_objs, bindings, fused_attn, separate_attn = fuse_attention_projection(text_objs, bindings, int(text_cfg["num_attention_heads"]), int(text_cfg["head_dim"]))
     if fused_attn:
         print(f"fused attention projections: {fused_attn} layers")
     if separate_attn:
@@ -2736,46 +2918,12 @@ def main() -> int:
     components = {"text": {"config": text_cfg}}
     if args.mtp_sidecar:
         components["mtp"] = {"config": mtp_config, "target": "text"}
+    vision_uses = []
     if args.vision_mmproj:
         import gguf as _gguf
         _reader = _gguf.GGUFReader(args.vision_mmproj)
-        _meta = {}
-        for _key, _field in _reader.fields.items():
-            if _key.startswith("GGUF."):
-                continue
-            try:
-                _meta[_key] = _field.contents()
-            except Exception:  # noqa: BLE001
-                continue
-
-        def _num(name, default=0):
-            value = _meta.get(name, default)
-            try:
-                return int(value)
-            except Exception:  # noqa: BLE001
-                return default
-
-        _vision_cfg = {
-            # The tower's own geometry, taken from the clip metadata (names kept close to the
-            # engine's VisionConfig so a loader port maps them without re-deriving anything).
-            "model_type": "qwen4_vision",
-            "depth": _num("clip.vision.block_count", 27),
-            "hidden_size": _num("clip.vision.embedding_length", 1152),
-            "intermediate_size": _num("clip.vision.feed_forward_length", 4304),
-            "num_heads": _num("clip.vision.attention.head_count", 16),
-            "patch_size": _num("clip.vision.patch_size", 16),
-            "temporal_patch_size": 2,
-            "spatial_merge_size": _num("clip.vision.spatial_merge_size", 2),
-            "num_position_embeddings": 2304,
-            "in_channels": 3,
-            "out_hidden_size": _num("clip.vision.projection_dim", 2048),
-            "projector_type": str(_meta.get("clip.projector_type", "qwen3vl_merger")),
-            "use_gelu": bool(_meta.get("clip.use_gelu", True)),
-            "image_size": _num("clip.vision.image_size", 768),
-            "norm_eps": float(_meta.get("clip.vision.attention.layer_norm_epsilon", 1e-6)),
-            "dual_patch_embedding": True,
-            "clip_metadata": {k: v for k, v in _meta.items() if isinstance(v, (int, float, bool))},
-        }
+        _vision_cfg = build_vision_component(objs, bindings, vision_uses, _reader,
+                                             args.vision_mmproj, int(text_cfg["hidden_size"]))
         with open(args.vision_mmproj, "rb") as vf:
             vision_bytes = vf.read()
         vid = "resource/vision/mmproj"
@@ -2783,9 +2931,9 @@ def main() -> int:
                         src=None, src_offset=0, bytes=len(vision_bytes), blob=vision_bytes))
         components["vision"] = {"config": _vision_cfg, "target": "text",
                                 "resources": {"mmproj": vid}}
-        print(f"embedded vision mmproj: {len(vision_bytes)/2**20:.1f} MiB, "
-              f"depth {_vision_cfg['depth']}, hidden {_vision_cfg['hidden_size']}")
-
+        print(f"expanded vision tower: {_vision_cfg['depth']} layers, hidden "
+              f"{_vision_cfg['hidden_size']}, {len(vision_uses)} uses, "
+              f"{len(vision_bytes)/2**20:.1f} MiB mmproj resource")
     if args.dflash2_pack:
         with open(args.dflash2_pack, "rb") as pf:
             pack_bytes = pf.read()
@@ -2868,10 +3016,10 @@ def main() -> int:
             filter_uses(
                 ([u for u in load_uses(args.uses_from)
                   if u["parameter"].split("/")[0] == "text" and u["input"].split("/")[0] == "text"]
-                 if args.uses_from else []) + mtp_uses,
+                 if args.uses_from else []) + mtp_uses + vision_uses,
                 components, set(bindings)),
             bindings)
-        if (args.uses_from or args.mtp_sidecar) else [],
+        if (args.uses_from or args.mtp_sidecar or args.vision_mmproj) else [],
         "files": files,
         "metadata": {"name": str(read_metadata(source(args.text[0])).get("general.name", "Qwen3.8-Flash-Next")),
                      "source": "gguf", "payload_bytes": payload_bytes},
