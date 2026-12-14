@@ -47,6 +47,10 @@ constexpr std::array kShapes{
     // (a whole number of 512/256/128 tiles); the decode path only needs the row tiles to divide
     // 10240, and 10240 = 640 x 16 = 320 x 32 = 160 x 64.
     ShapeEntry{10240, 2048, select_bf16_n10240_k2048},
+    // Qwen4-35B-A3B's DFlash2 draft: the K/V projections [256, 2048] and the five-tap feature
+    // projection [2048, 10240].
+    ShapeEntry{256, 2048, select_bf16_n256_k2048},
+    ShapeEntry{2048, 10240, select_bf16_n2048_k10240},
 };
 } // namespace
 

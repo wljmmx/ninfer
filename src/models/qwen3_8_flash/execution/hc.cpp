@@ -12,6 +12,7 @@
 #include "ninfer/ops/gated_residual.h"
 #include "ninfer/ops/rmsnorm.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
@@ -201,6 +202,25 @@ void TextContext::hc_tap_publish(std::size_t layer, std::int32_t tokens) {
     hc_flush_pending();
     const auto width   = dimension(config_.hidden_size);
     const auto streams = dimension(config_.hc->count);
+    // Qwen4-generation DFlash2 packs tap the NEXT layer's block input (upstream core/tap_plan.hpp:
+    // Style::BlockInput maps a requested layer r to the block input of layer r + 1 - the tensor the
+    // next block's attention consumes, after its hyper-connection mix). At the end of layer r
+    // `hc_.normalized` already holds that next block's per-stream input: hc_combine re-normalized the
+    // updated residual with the next block's input norm. Folding it through the next block's own
+    // rank pair reproduces the mix the next layer would compute, without waiting for it.
+    const auto& draft = parameters_.model.config().draft;
+    if (draft && draft->block_input_taps && layer + 1 < parameters_.text.layers.size() &&
+        std::find(draft->target_layer_ids.begin(), draft->target_layer_ids.end(), layer) !=
+            draft->target_layer_ids.end()) {
+        const auto& next = parameters_.text.layers[layer + 1];
+        if (!next.input_hc) {
+            throw std::invalid_argument(
+                "a block-input tap needs the next block's hyper-connection correction");
+        }
+        hc_mix(hc_.normalized.view({width, streams, tokens}), next.input_hc->block_form(), work_,
+               hc_.input, hc_.injection, ctx_.execution_view());
+        return;
+    }
     // What a one-stream target hands its drafter is the block's raw residual, not the normalized
     // view its own attention consumes, and not the same view taken before the FFN add. The
     // four-stream family has no single residual, so the fold stands in for it: a block's rank pair

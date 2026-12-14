@@ -74,6 +74,8 @@ void bf16_dynamic_grouped_conv_prepare_reduce_launch(DynamicConvPrepareRoute rou
                                                      Tensor& prepared, Tensor& finish,
                                                      cudaStream_t stream) {
     switch (route.hidden_rows) {
+    case 2048:
+        return launch_hidden<2048>(route, base, partial, prepared, finish, stream);
     case 2560:
         return launch_hidden<2560>(route, base, partial, prepared, finish, stream);
     case 5120:

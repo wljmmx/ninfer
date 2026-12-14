@@ -64,17 +64,22 @@ constexpr auto make_launchers(std::index_sequence<I...>) {
 }
 
 // One set per (channel count, projection input width). The 35B pair is 5120 x {4096, 17408}; the
-// Qwen3.8-Flash-Next draft is 2560 x {4096, 7680}.
+// Qwen3.8-Flash-Next draft is 2560 x {4096, 7680}; the Qwen4-35B-A3B draft is 2048 x {2048, 6144}
+// (attention output over the Q width, MLP down over the intermediate width).
 constexpr auto tiled_5120_4096  = make_launchers<5120, 4096>(std::make_index_sequence<11>{});
 constexpr auto tiled_5120_17408 = make_launchers<5120, 17408>(std::make_index_sequence<11>{});
 constexpr auto tiled_2560_4096  = make_launchers<2560, 4096>(std::make_index_sequence<11>{});
 constexpr auto tiled_2560_7680  = make_launchers<2560, 7680>(std::make_index_sequence<11>{});
+constexpr auto tiled_2048_2048  = make_launchers<2048, 2048>(std::make_index_sequence<11>{});
+constexpr auto tiled_2048_6144  = make_launchers<2048, 6144>(std::make_index_sequence<11>{});
 
 const std::array<Launch, 11>* tiled_set(std::int32_t rows, std::int32_t input_rows) {
     if (rows == 5120 && input_rows == 4096) return &tiled_5120_4096;
     if (rows == 5120 && input_rows == 17408) return &tiled_5120_17408;
     if (rows == 2560 && input_rows == 4096) return &tiled_2560_4096;
     if (rows == 2560 && input_rows == 7680) return &tiled_2560_7680;
+    if (rows == 2048 && input_rows == 2048) return &tiled_2048_2048;
+    if (rows == 2048 && input_rows == 6144) return &tiled_2048_6144;
     throw std::invalid_argument("linear dynamic grouped conv add: no tiled instance for rows=" +
                                 std::to_string(rows) + " input_rows=" +
                                 std::to_string(input_rows));
@@ -104,6 +109,9 @@ void finish_dispatch(std::int32_t rows, const Tensor& projected, const Tensor& b
                                                       residual_data, width);
     } else if (rows == 2560) {
         finish_kernel<2560><<<grid, 256, 0, stream>>>(projected_data, base_data, delta_data,
+                                                      residual_data, width);
+    } else if (rows == 2048) {
+        finish_kernel<2048><<<grid, 256, 0, stream>>>(projected_data, base_data, delta_data,
                                                       residual_data, width);
     } else {
         throw std::invalid_argument(

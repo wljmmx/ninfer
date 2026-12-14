@@ -139,20 +139,35 @@ void launch_cyclic_profile(const Tensor& k, const Tensor& v, const Tensor& posit
     const auto* lane    = static_cast<const std::int32_t*>(lanes.data);
     const int padded    = static_cast<int>(cache.padded_capacity);
 
-    const auto launch = [&]<int Threads>() {
-        constexpr int UnitsPerToken = 128;
+    const auto launch = [&]<int Heads, int Threads>() {
+        constexpr int UnitsPerToken = Heads * 128 / 8;
         const dim3 grid((plan.max_count * UnitsPerToken + Threads - 1) / Threads, k.ne[3], 1);
-        kv_cache_append_prefix_cyclic_kernel<Capacity, Threads>
+        kv_cache_append_prefix_cyclic_kernel<Capacity, Heads, Threads>
             <<<grid, Threads, 0, stream>>>(input_k, input_v, pos, count, lane, cache_k, cache_v,
                                            plan.min_count, plan.max_count, plan.tokens, padded);
         CUDA_CHECK(cudaGetLastError());
     };
-    // A half-token per CTA exposes enough independent copies for decode prefixes. At
-    // larger envelopes, one token per CTA reduces scheduling cost without serializing copies.
-    if (plan.max_count * k.ne[3] <= 128)
-        launch.template operator()<64>();
-    else
-        launch.template operator()<128>();
+    const auto launch_heads = [&]<int Heads>() {
+        // A half-token per CTA exposes enough independent copies for decode prefixes. At
+        // larger envelopes, one token per CTA reduces scheduling cost without serializing copies.
+        if (plan.max_count * k.ne[3] <= 128)
+            launch.template operator()<Heads, 64>();
+        else
+            launch.template operator()<Heads, 128>();
+    };
+    // The draft attention width is a per-checkpoint geometry: Qwen3.8-Flash-Next's draft keeps 8 K/V
+    // heads, the Qwen4-35B-A3B draft 2. The copy unit and the ring address arithmetic follow it, so
+    // the heads are a template parameter rather than the historical constant.
+    switch (k.ne[1]) {
+    case 2:
+        launch_heads.template operator()<2>();
+        return;
+    case 8:
+        launch_heads.template operator()<8>();
+        return;
+    default:
+        throw std::invalid_argument("kv_cache_append_prefix: unsupported cyclic KV head count");
+    }
 }
 
 void launch_cyclic(const Tensor& k, const Tensor& v, const Tensor& positions, const Tensor& counts,

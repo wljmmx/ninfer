@@ -139,6 +139,34 @@ logs the substitution). `--kv-dtype fp8` remains the recorded gate baseline.
 - **LMCache** (`NINFER_LMCACHE_RESTORE=1` + endpoint) attaches at startup and drops back to "cache
   off" when the endpoint is unreachable; restore is gated off for PLE models for the same reason.
 
+## Draft heads (MTP / DFlash2)
+
+Both draft components are present in the file, but on this port their measured acceptance is still
+far below the upstream reference. Recorded 2026-12-14 on the sm_89 runtime (`ninfer_bench`,
+`-p 128 -n 64 -r 1`, greedy):
+
+| backend | draft window | acceptance | acceptance length | per-position |
+|---|---|---|---|---|
+| MTP | 3 | 6.41% | 1.19 | [10,0,0] |
+| MTP | 5 | 3.01% | 1.15 | [8,0,0,0,0] |
+| MTP | 7 | 2.17% | 1.15 | [8,0,0,0,0,0,0] |
+| DFlash2 | 3 | 12.59% | 1.37 | [14,3,0] |
+| DFlash2 | 5 | 5.96% | 1.29 | [11,2,1,0,0] |
+| DFlash2 | 7 | 4.32% | 1.29 | [11,2,1,0,0,0,0] |
+| DFlash2 | 12 | 3.10% | 1.34 | [14,2,0,...] |
+| DFlash2 | 15 | 2.54% | 1.34 | [14,2,0,...] |
+
+The MTP numbers are after the model-version norm fix (the file stores the sidecar's raw norm
+weights; the runtime now applies them without the unit offset for the Qwen4 version). The DFlash2
+numbers need a derived artifact: the shipped file carries the upstream DF2P v1 pack as a raw
+resource, and the engine's parameter-based drafter reads ninfer tensors
+(`tools/convert/repack_dflash2_component.py` builds the derived file; the original is untouched).
+
+Acceptance is still below the upstream reference (MTP ~40%, DFlash2 AL ~4.66), and the no-spec
+path remains bit-exact (`--spec none`: 24-id gate and PPL 14.093349). The remaining gap is localized
+to the Qwen4 draft-block forward / draft context, not the speculative round machinery: the same
+runtime measures 31.63% MTP acceptance on the Qwen3.8-27B artifact.
+
 ## Notes on this port
 
 - Built and gated on RTX 4090 (sm_89) / Windows 11 / CUDA 13.x; the artifact is

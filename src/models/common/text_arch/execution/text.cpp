@@ -802,14 +802,27 @@ void TextContext::mtp_hc_stem(const Tensor& ids, const Tensor& hidden,
         ops::embedding(flat_ids, *embed_, emb, s);
     }
 
-    // e = OffsetNorm_2560(embedding); v = OffsetNorm_10240(multistream_hidden). The second reduction
-    // spans every h*count entry ONCE (not one reduction per stream): the artifact's `hnorm` is a
-    // 10240-wide offset norm over the whole conditioning vector.
-    ops::rmsnorm(emb, mtp_->embedding_norm, config_.rms_norm_eps, true,
+    // e = Norm(embedding); v = Norm(multistream_hidden). The hidden-input norm spans every
+    // h*count entry ONCE (one reduction over the whole conditioning vector, with the whole gamma),
+    // which is both the Flash-Next form and Strata's `--mtp-hnorm pooled` default. The alternative
+    // released form (`--mtp-hnorm stream`, llama.cpp's qwen4exp MTP graph) normalizes each stream
+    // separately with its own gamma slice; measured on this artifact it is WORSE (k=3 acceptance
+    // 0.042 vs 0.064), so pooled is the default and the stream form is only an A/B switch.
+    const bool unit_norm = mtp_->norm_unit_offset;
+    static const bool hnorm_stream_forced = std::getenv("NINFER_MTP_HNORM_STREAM") != nullptr;
+    ops::rmsnorm(emb, mtp_->embedding_norm, config_.rms_norm_eps, unit_norm,
                  roots.normalized_embedding, s);
-    Tensor flat_hidden = hidden.view({stream_width, T});
-    ops::rmsnorm(flat_hidden, mtp_->hidden_norm, config_.rms_norm_eps, true,
-                 roots.normalized_hidden, s);
+    if (!mtp_->norm_unit_offset && hnorm_stream_forced) {
+        Tensor hidden_streams     = hidden.view({hidden_width, streams, T});
+        Tensor normalized_streams = roots.normalized_hidden.view({hidden_width, streams, T});
+        ops::hc_grouped_rmsnorm(hidden_streams, mtp_->hidden_norm.view({hidden_width, streams}),
+                                config_.rms_norm_eps, normalized_streams, ctx_.execution_view(),
+                                /*unit_offset=*/false);
+    } else {
+        Tensor flat_hidden = hidden.view({stream_width, T});
+        ops::rmsnorm(flat_hidden, mtp_->hidden_norm, config_.rms_norm_eps, unit_norm,
+                     roots.normalized_hidden, s);
+    }
 
     // h_init[s] = W_fc_hidden * v[s] + e, one stream at a time. The four streams of the residual are
     // planes of ONE [h,count,T] tensor (element d + h*(s + count*m)), so a stream's slice is a
@@ -860,7 +873,7 @@ void TextContext::mtp_hc_stem(const Tensor& ids, const Tensor& hidden,
     Tensor residual   = roots.residual.view({hidden_width, streams, T});
     Tensor normalized = roots.normalized.view({hidden_width, streams, T});
     ops::hc_grouped_rmsnorm(residual, mtp_->input_norm.view({hidden_width, streams}),
-                            config_.rms_norm_eps, normalized, ctx_.execution_view());
+                            config_.rms_norm_eps, normalized, ctx_.execution_view(), unit_norm);
     hc_mix(normalized, mtp_->input_hc->block_form(), work_, roots.input, roots.injection,
            ctx_.execution_view());
 }
@@ -893,14 +906,15 @@ void TextContext::mtp_hc_tail(workspace::MtpHcRoots& roots, const Tensor& positi
     mtp_projection(roots.input, mtp_->projection, *config_.attention, q_flat, gate_flat, k_flat,
                    v_flat, work_, s);
 
-    const auto results = workspace::mtp_attention_results(work_, config_, T);
+    const auto results  = workspace::mtp_attention_results(work_, config_, T);
+    const bool unit_norm = mtp_->norm_unit_offset;
     Tensor qn =
         results.normalized_query.view({dimension(config_.attention->head_dim),
                                        dimension(config_.attention->num_attention_heads), T});
     Tensor kn = results.normalized_key.view({dimension(config_.attention->head_dim),
                                              dimension(config_.attention->num_key_value_heads), T});
-    ops::rmsnorm(q, mtp_->query_norm, config_.rms_norm_eps, true, qn, s);
-    ops::rmsnorm(k, mtp_->key_norm, config_.rms_norm_eps, true, kn, s);
+    ops::rmsnorm(q, mtp_->query_norm, config_.rms_norm_eps, unit_norm, qn, s);
+    ops::rmsnorm(k, mtp_->key_norm, config_.rms_norm_eps, unit_norm, kn, s);
     Tensor rope_for_op = active_sequence_batch_ != 0 ? rope_positions.view({T}) : rope_positions;
     text_rope(rope_for_op, *config_.rope_parameters, qn, kn, ctx_.execution_view());
 
@@ -951,7 +965,8 @@ void TextContext::mtp_hc_tail(workspace::MtpHcRoots& roots, const Tensor& positi
             work_, s);
     ops::hc_combine_norm(residual, roots.product, roots.injection,
                          mtp_->post_attention_norm.view({hidden_width, streams}),
-                         config_.rms_norm_eps, residual, normalized, ctx_.execution_view());
+                         config_.rms_norm_eps, residual, normalized, ctx_.execution_view(),
+                         unit_norm);
     hc_mix(normalized, mtp_->post_attention_hc->block_form(), work_, roots.input,
            roots.injection, ctx_.execution_view());
 
@@ -962,7 +977,7 @@ void TextContext::mtp_hc_tail(workspace::MtpHcRoots& roots, const Tensor& positi
     }
     ops::hc_combine_norm(residual, roots.product, roots.injection,
                          mtp_->final_norm.view({hidden_width, streams}), config_.rms_norm_eps,
-                         residual, normalized, ctx_.execution_view());
+                         residual, normalized, ctx_.execution_view(), unit_norm);
     hc_mix(normalized, mtp_->final_hc->final_form(), work_, mtp_hidden,
            ctx_.execution_view());
     // The next draft step conditions on the pre-final-mixer residual, which is the model's second
@@ -1185,6 +1200,8 @@ void TextContext::mtp_prefill_chunk(const Tensor& ids, const Tensor& hidden,
     cudaStream_t s     = ctx_.stream;
     auto scratch_scope = work_.scope();
     const bool hc      = mtp_hc();
+    // The draft component's gamma convention (MtpWeights::norm_unit_offset): plain for Qwen4-35B-A3B.
+    const bool unit_norm = mtp_->norm_unit_offset;
     const auto width   = dimension(config_.hidden_size);
     workspace::MtpHcTailColumn tail_column;
     Tensor x_last;
@@ -1212,7 +1229,7 @@ void TextContext::mtp_prefill_chunk(const Tensor& ids, const Tensor& hidden,
         Tensor kn =
             work_.alloc(DType::BF16, {dimension(config_.attention->head_dim),
                                       dimension(config_.attention->num_key_value_heads), T});
-        ops::rmsnorm(k, mtp_->key_norm, config_.rms_norm_eps, true, kn, s);
+        ops::rmsnorm(k, mtp_->key_norm, config_.rms_norm_eps, unit_norm, kn, s);
         text_rope(rope_positions, *config_.rope_parameters, kn, ctx_.execution_view());
         ops::kv_cache_append(kn, v, positions, mtp_kv_.layer_view(0), s);
     };
@@ -1296,7 +1313,7 @@ void TextContext::mtp_prefill_chunk(const Tensor& ids, const Tensor& hidden,
         Tensor qn =
             work_.alloc(DType::BF16, {dimension(config_.attention->head_dim),
                                       dimension(config_.attention->num_attention_heads), 1});
-        ops::rmsnorm(q, mtp_->query_norm, config_.rms_norm_eps, true, qn, s);
+        ops::rmsnorm(q, mtp_->query_norm, config_.rms_norm_eps, unit_norm, qn, s);
         Tensor last_position = positions.slice(0, T - 1, 1);
         Tensor last_rope_position;
         if (rope_positions.ne[1] == 1) {
@@ -1334,7 +1351,7 @@ void TextContext::mtp_prefill_chunk(const Tensor& ids, const Tensor& hidden,
             ops::hc_combine_norm(residual, tail_column.product, tail_column.injection,
                                  mtp_->post_attention_norm.view({width, streams}),
                                  config_.rms_norm_eps, residual, normalized,
-                                 ctx_.execution_view());
+                                 ctx_.execution_view(), unit_norm);
             hc_mix(normalized, mtp_->post_attention_hc->block_form(), work_, tail_column.input,
                    tail_column.injection, ctx_.execution_view());
             CUDA_CHECK(cudaMemsetAsync(tail_column.product.data, 0, tail_column.product.bytes(), s));
@@ -1345,7 +1362,7 @@ void TextContext::mtp_prefill_chunk(const Tensor& ids, const Tensor& hidden,
             }
             ops::hc_combine_norm(residual, tail_column.product, tail_column.injection,
                                  mtp_->final_norm.view({width, streams}), config_.rms_norm_eps,
-                                 residual, normalized, ctx_.execution_view());
+                                 residual, normalized, ctx_.execution_view(), unit_norm);
             hc_mix(normalized, mtp_->final_hc->final_form(), work_, *final_hidden,
                    ctx_.execution_view());
             if (conditioning != nullptr && conditioning->data != nullptr) {

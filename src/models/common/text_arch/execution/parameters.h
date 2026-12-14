@@ -264,6 +264,10 @@ struct MtpParameters {
     // `final_norm` above aliases `final_hc/norm` exactly as the text stack's does. Absent on the
     // Qwen3.5 single-stream form, whose fields above keep their original meaning.
     std::optional<HcParameters> input_hc, post_attention_hc, final_hc;
+    // The gamma convention of every norm above: `true` = the engine's folded form, so the ops add
+    // the unit offset; `false` = raw checkpoint gammas, applied directly. Comes from the artifact's
+    // model version through MtpWeights::norm_unit_offset.
+    bool norm_unit_offset = true;
 };
 
 struct NormParameters {

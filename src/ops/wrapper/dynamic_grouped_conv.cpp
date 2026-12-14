@@ -24,8 +24,11 @@ constexpr const char* kPrepareOp        = "dynamic grouped conv prepare";
 constexpr const char* kAddOp            = "linear dynamic grouped conv add";
 
 // The channel count is a per-checkpoint geometry with a compiled instance behind it, not a model
-// identity: the 35B draft projects 5120 channels through this Op, the Qwen3.8-Flash-Next draft 2560.
-constexpr bool rows_supported(std::int32_t rows) { return rows == 2560 || rows == 5120; }
+// identity: the 35B draft projects 5120 channels through this Op, the Qwen3.8-Flash-Next draft 2560,
+// and the Qwen4-35B-A3B draft 2048.
+constexpr bool rows_supported(std::int32_t rows) {
+    return rows == 2048 || rows == 2560 || rows == 5120;
+}
 constexpr std::int32_t groups_of(std::int32_t rows) { return rows / kGroupWidth; }
 constexpr std::int32_t coefficient_rows_of(std::int32_t rows) {
     return groups_of(rows) * kRowsPerGroup;
@@ -34,7 +37,8 @@ constexpr std::int32_t coefficient_rows_of(std::int32_t rows) {
 // shapes the routes carry bakes. The schedules tile it by 128 and by 8 columns; these are the ones
 // with an instantiated launcher.
 constexpr bool input_rows_supported(std::int32_t input_rows) {
-    return input_rows == 4096 || input_rows == 7680 || input_rows == 17408;
+    return input_rows == 2048 || input_rows == 4096 || input_rows == 6144 || input_rows == 7680 ||
+           input_rows == 17408;
 }
 
 bool aligned_to(const void* pointer, std::uintptr_t alignment) {

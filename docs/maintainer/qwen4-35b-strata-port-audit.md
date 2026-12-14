@@ -10039,3 +10039,102 @@ infer_bench\（含 §287.2 的 PLE third-tier 修复）并按
   - PLE third-tier：请求 200，日志 \declined: PLE history is not part of the third-tier payload\。
 - artifacts（manifest 记录每个 part）：precision 主文件 SHA256 \$shaPrec\；q4native 主文件
   SHA256 \$shaQ4\；loop adapter \$shaAd\。
+
+## 290. Strata 最新源码核对 + Qwen4-35B-A3B MTP/DFlash2 新版本逻辑与接受率（2026-12-14）
+
+### 290.1 上游核对
+
+- 参考树 `H:\TeleAgentWorks\.temp\strata-official`，**最新 `origin/main` = `68d642db5`（2026-12-12，
+  engine 0.1.79）**；本 port 的移植基线是 0.1.78（`3c18849d1`）。
+- Qwen4 草稿相关上游提交：`61c21fece`（Qwen4-35B DFlash2、causal block attention、prefill
+  block-input taps）、`58e819823`（Qwen4 16Q/2KV/128/2048、`--draft-tap block-input`）、
+  `a15edeefe`（>8 行 wide verify，`--lookup-max-t 12/16`）、`0645bcfe1`/`7b0dae064`
+  （2026-12-07 新版 MTP 草案层 / `MTP.strata`）、`0053c807e`（MTP.strata drafter）。
+- 0.1.78→0.1.79 之间 MTP 侧有 `engine/src/core/mtp.cpp` +220 行、`verify.cpp` +146 行；
+  DFlash2 核心未再改（Qwen4 支持已在 0.1.78 前落地）。
+- 上游 MTP 注释明确草稿层自己那套 K/V 走 **dense attention（不读 indexer 状态）**，所以
+  "draft 层没接 QSA" 不是低接受率的原因。
+
+### 290.2 MTP：根因（已修）与接受率曲线
+
+**根因（数据证明）**：产物的 MTP norm 保存的是 sidecar 的**原始 HF gamma**（未折叠），而本 port
+的 MTP 路径按引擎的 `gain-1` 约定又 +1（`(1+w)`）；sidecar 与产物逐值一致（例：hidden_norm
+0.66263 vs 0.66267、final_hc/norm 4.18073 vs 4.18068、q_norm 1.77594 vs 1.77555）。上游
+`native_qsa_rms_norm_weighted` 就是 `scale*x*gamma`，`mtp_qwen4_rt.py` 原样写值。差异来源：本产物
+由 campaign converter（`tools/qwen4exp/convert_gguf_to_ninfer.py:257`，只折叠 text）生成，而仓库官方
+converter（`tools/convert/gguf_qwen4exp.py`）会折叠所有 MTP norm。
+
+**修复（按模型版本）**：`MtpWeights::norm_unit_offset` + `MtpParameters`；`bind_mtp` 按产物
+metadata 名称选择：`Qwen4-35B*` → raw（`none`，不加 1），其余 → 现有 `unit` 行为（逐位不变）；
+加载打印 `[mtp] norm offset: none|unit ...`。ops 侧 `hc_grouped_rmsnorm`/`hc_combine_norm` 增加
+`unit_offset` 默认 true，text 块/27B/bench 全部保持原语义。
+
+**接受率（`ninfer_bench -p128 -n64 -r1`，Qwen4-35B-A3B）**：
+
+| MTP 窗口 | acceptance | AL | per-position | decode |
+|---|---|---|---|---|
+| 3（修复前） | 4.94% | 1.145 | [8,0,0] | 29.0 |
+| 3（修复后） | **6.41%** | 1.19 | [10,0,0] | 29.1 |
+| 5 | 3.01% | 1.15 | [8,0,0,0,0] | 18.2 |
+| 7 | 2.17% | 1.15 | [8,0,0,0,0,0,0] | 14.3 |
+
+修复方向正确但**离上游 ~40.3%（3090，window 4）仍差很远**，所以"新版本逻辑应显著提升"目前
+**未达成**。定位：speculative round/verify 机制本身是好的——同一运行时在
+`qwen3_8_27b_v3` 上 MTP k=3 接受率 **31.63%**（[16,10,5]）；差距在 Qwen4 的 HC 草稿块 forward：
+position-0 只有 ~10-15%，链式位置≈0，`NINFER_MTP_DRAFT_PROBE` 显示独立 top-1 一致率 ~[11,0,0]。
+已逐项核对上游语义（eh_proj 列拆分、enorm/hnorm pooled、HC 读写顺序、q/k per-head norm、sigmoid
+gate、pre-final-mixer residual、alignment_ids shift、AR cell 位置、target head）均相同；剩余首要
+嫌疑：sidecar `blk.40` 的 fused `attn_q` 行拆分（[q halves | gate halves] 借自 text converter，
+未独立验证）与 `hc_mix`/`gr_read` 的 scale 约定（如 `u = SiLU(a/4)`）。
+**下一步**：用 sidecar 权重 + `mtp_qwen4_rt.py` 语义写 numpy teacher-forcing 参考，逐段对比
+stem→attn→hc→ffn→head 的 top-1/KL，而不是继续盲调开关（`NINFER_MTP_HNORM_STREAM`、
+`NINFER_MTP_DRAFT_PROBE` 已留在树中供此用）。
+
+### 290.3 DFlash2：产物形态问题、派生产物与接受率曲线
+
+**产物问题**：`qwen4_35b_a3b.ninfer` 的 dflash2 组件是上游 **DF2P v1 raw pack**（405.4 MB，
+`resource/dflash2/pack`），**没有任何 `dflash2/*` ninfer tensor/binding**；本 port 的 DFlash2 草稿
+是参数式的（Flash-Next 布局），所以原产物根本无法用 `--spec dflash2` 加载（此前报
+`draft config: unknown member attention_bias`，修正 config 后也会缺 tensor）。上游 pack 路线要移植
+`core/dflash2.cpp` + `kernels/cuda/dflash2.cu`（约 3700 行 + native MMVQ），本轮不可行。
+
+**派生产物（原产物不动）**：`tools/convert/repack_dflash2_component.py`（stdlib+numpy，~40 s，
+提交入仓库）从 BF16 源 `H:\dshworkfiles\Qwen4-35B-A3B-Dflash2\model.safetensors` 生成 66 个
+dflash2 tensor objects（91 bindings/58 uses）：bf16 fc/QKV/context-KV/conv/norms/codebooks，
+q8_g32 gate_up / mlp down / attention output；输出
+`R:\model\qwen4_35b_a3b\_wtest\qwen4_35b_a3b_df2.ninfer`（36.0 GiB）。payload 以原偏移复制、新
+tensor 追加，原产物保持可交付。
+
+**引擎侧（全部新增分支/实例，Flash-Next 路径不动）**：Qwen4 draft config 接受；block-input tap
+（hc.cpp：tapped 层把 `hc_.normalized` 经**下一层** input_hc 折成 block input）；fused context-KV
+的 2-Linear 泛化；Qwen4 QKV 3×BF16 Linear；新增 Qwen4 block attention（16q/2kv/D128/window2048，
+causal own keys，上游 `dflash2_mask.hpp`）；bf16 linear n256_k2048/n2048_k10240、dynamic conv
+2048 行/finish/q8-add、rmsnorm_pack_tail 2048、rmsnorm_rope D128 运行时 q/kv heads、kv append
+2/8 头、linear_topk Q5 2048；`startup.cpp` 的 DFlash2 窗口上限 7→15（wide verify 已验证可跑
+12/15）。
+
+**接受率（派生产物，`-p128 -n64 -r1`）**：
+
+| DFlash2 窗口 | acceptance | AL | per-position | decode |
+|---|---|---|---|---|
+| 3 | 12.59% | 1.37 | [14,3,0] | 39.2 |
+| 5 | 5.96% | 1.29 | [11,2,1,0,0] | 25.7 |
+| 7 | 4.32% | 1.29 | [11,2,1,0,0,0,0] | 20.9 |
+| 12 | 3.10% | 1.34 | [14,2,0,...] | 13.9 |
+| 15 | 2.54% | 1.34 | [14,2,0,...] | 11.8 |
+
+上游参考 AL≈4.66；本 port AL 1.3–1.5，position 2+ 几乎不接受。该低接受率**不是 Qwen4 特有**：
+已有 Flash-Next DFlash2 port 的 window 7 也只有 0.0968，属共享 draft 质量问题。剩余假设：
+(1) block-input tap 的语义尚未端到端对拍（需 output-tap A/B + python teacher-forcing）；
+(2) 本 port 用 BF16 激活/环而上游用 FP32；
+(3) selector edge 项/conv 方向（selector 公式一致，column-0 一致率高，context 路更可疑）。
+
+### 290.4 门禁与结论
+
+- 原产物 no-spec：24-id **逐位不变**；PPL **14.093349**（custom/overall 一致）。
+- 27B no-spec 不受影响（MTP flag 仅对 Qwen4 名称生效；ops 默认 unit_offset=true）。
+- **结论（诚实）**：本轮完成了"按模型版本使用新版本逻辑"的基础设施（MTP norm 约定、Qwen4
+  DFlash2 参数化/几何/attention/tap、宽窗口 verify），并找到了 MTP 低接受率的确定根因；但
+  "新逻辑接受率显著提升"**尚未达成**：MTP 6.41%（k=3）、DFlash2 12.59%（k=3）仍远低于上游。
+  下一步按 290.2/290.3 的 teacher-forcing 参考定位，再谈接受率收益。
+- 新增诊断开关（默认关）：`NINFER_MTP_HNORM_STREAM`、`NINFER_MTP_DRAFT_PROBE`。

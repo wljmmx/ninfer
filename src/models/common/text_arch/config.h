@@ -222,6 +222,9 @@ struct DFlash2Config {
     std::uint32_t conv_group_size  = 0;
     std::uint32_t selector_rank    = 0;
     std::uint32_t selector_top_k   = 0;
+    // The trained block width (anchor plus its masks). The engine derives its own block from
+    // --draft-tokens, so this is the reference width the startup clamp is written against.
+    std::uint32_t block_size = 0;
 };
 
 struct DraftConfig {
@@ -236,6 +239,14 @@ struct DraftConfig {
     std::vector<std::uint32_t> target_layer_ids;
     std::uint32_t mask_token_id = 0;
     std::optional<DFlash2Config> dflash2;
+    // Where the target hidden-state tap is read. Flash-Next packs tap the tapped layer's completed
+    // output (folded over the hyper-connection streams); the Qwen4-generation packs (which state
+    // `is_causal` / a `dflash_config.attention_mode`) tap the NEXT layer's block input, after its
+    // hyper-connection mix. The two tensors differ only on a streamed residual.
+    bool block_input_taps = false;
+    // Qwen4-generation blocks are causal: a block key is visible only to the block rows at or
+    // after it. Flash-Next's block reads every one of its own keys.
+    bool causal_block_attention = false;
 
     [[nodiscard]] std::uint32_t local_layer_count() const noexcept {
         return static_cast<std::uint32_t>(std::count(layer_types.begin(), layer_types.end(),

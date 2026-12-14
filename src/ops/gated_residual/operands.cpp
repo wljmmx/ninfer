@@ -31,7 +31,7 @@ bool same_view(const Tensor& a, const Tensor& b) {
 
 Operands validate(Form form, const Tensor& input, const Tensor* block, const Tensor* injection,
                   const Tensor* weight, float epsilon, Tensor* residual, Tensor* normalized,
-                  DeviceExecutionView execution, const char* op) {
+                  DeviceExecutionView execution, const char* op, float norm_offset) {
     const bool expand     = form == Form::ExpandNorm;
     const auto m          = input.ne[expand ? 1 : 2];
     const auto& geometry  = hc_geometry();
@@ -64,6 +64,7 @@ Operands validate(Form form, const Tensor& input, const Tensor* block, const Ten
             normalized ? normalized->data : nullptr,
             m,
             geometry.width,
-            epsilon};
+            epsilon,
+            norm_offset};
 }
 } // namespace ninfer::ops::detail::hc

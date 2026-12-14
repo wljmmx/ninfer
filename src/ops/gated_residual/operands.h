@@ -18,9 +18,12 @@ struct Operands {
     // One stream's residual width of the loaded model (the geometry, not the compiled cap).
     std::int32_t width;
     float epsilon;
+    // Added to every gamma before it multiplies: 1 for the text blocks' folded unit-offset form,
+    // 0 for a checkpoint whose gammas are already plain (the Qwen4 draft head).
+    float norm_offset;
 };
 
 Operands validate(Form form, const Tensor& input, const Tensor* block, const Tensor* injection,
                   const Tensor* weight, float epsilon, Tensor* residual, Tensor* normalized,
-                  DeviceExecutionView execution, const char* op);
+                  DeviceExecutionView execution, const char* op, float norm_offset = 1.0F);
 } // namespace ninfer::ops::detail::hc

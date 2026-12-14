@@ -204,6 +204,10 @@ struct Program {
         return result;
     }
 
+    // The live Program exposes whether its PLE n-gram history is checkpointed; this fixture has no
+    // PLE, so reuse candidates behave exactly as before the gate was added to ResourceManager.
+    [[nodiscard]] bool has_ple_history() const noexcept { return false; }
+
     [[nodiscard]] Metadata checkpoint_metadata(Handle handle) const {
         const auto& content = contents.at(handle.index);
         require(content.alive, "cache queried a released checkpoint");

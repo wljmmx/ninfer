@@ -337,6 +337,10 @@ void launch_shape(const Tensor& hidden, const Weight& head, std::int32_t valid_r
 void linear_topk_q5_m64_launch(const Tensor& hidden, const Weight& head, std::int32_t valid_rows,
                                const LinearTopKWorkspace& workspace, cudaStream_t stream) {
     switch (hidden.ne[0]) {
+    // The Qwen4-35B-A3B draft head shares the target's 248320-row Q5 vocabulary head at hidden 2048;
+    // the K template is all that differs from the 35B width.
+    case 2048:
+        return launch_shape<2048>(hidden, head, valid_rows, workspace, stream);
     case 2560:
         return launch_shape<2560>(hidden, head, valid_rows, workspace, stream);
     case 5120:

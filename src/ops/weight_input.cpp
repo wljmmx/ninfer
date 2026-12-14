@@ -186,8 +186,11 @@ SingleProjectionWeight prepare_attn_input_proj_weights(const WeightInput& query,
             "QKV input projection: unsupported logical geometry");
     const std::array inputs{query, key, value};
     auto result = single(inputs);
-    require(result.weight.qtype == QType::Q8_G32_FP16,
-            "QKV input projection: native form requires Q8");
+    // The fused Q/K/V parent is either the Q8 native form (the packed attn-input op reads it) or a
+    // BF16 one: the Qwen4-generation DFlash2 draft keeps its three projections in one BF16 parent and
+    // runs them as three plain Linears, so the loader must be able to describe it.
+    require(result.weight.qtype == QType::Q8_G32_FP16 || result.weight.qtype == QType::BF16,
+            "QKV input projection: native form requires Q8 or BF16");
     return result;
 }
 

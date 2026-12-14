@@ -905,6 +905,9 @@ public:
         out.input_norm          = tensor(w.layer.input_norm);
         out.post_attention_norm = tensor(w.layer.post_attention_norm);
         out.final_norm          = tensor(w.final_norm);
+        // The MTP execution path applies these norms itself, so it needs the component's gamma
+        // convention alongside the tensors (see MtpWeights::norm_unit_offset).
+        out.norm_unit_offset    = w.norm_unit_offset;
         // The draft block's Q/K/gate/V are four row blocks of one fused parent on the Qwen3.5 form
         // (the mtp_split_attn_in and attn_input_proj ops read that single matrix), but Qwen4Exp keeps
         // them in their own objects - and its Q and output gate are two halves of one parent. The

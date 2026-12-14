@@ -10,8 +10,8 @@ namespace {
 template <int Rows>
 void launch_rows(const Tensor& input, const Tensor& weight, Tensor& output, cudaStream_t stream) {
     // The CTA covers the row in whole pair strides: 5120 pairs into 512 threads (5 each), 2560 into
-    // 256 (also 5 each).
-    constexpr int threads = Rows == 2560 ? 256 : 512;
+    // 256 (also 5 each), and 2048 into 256 (4 each).
+    constexpr int threads = Rows == 5120 ? 512 : 256;
     const dim3 grid(input.ne[1] - 1, input.ne[2]);
     rmsnorm_pack_tail_kernel<Rows, threads>
         <<<grid, threads, 0, stream>>>(static_cast<const __nv_bfloat162*>(input.data),
@@ -24,6 +24,8 @@ void launch_rows(const Tensor& input, const Tensor& weight, Tensor& output, cuda
 void rmsnorm_pack_tail_launch(const Tensor& input, const Tensor& weight, Tensor& output,
                               cudaStream_t stream) {
     switch (input.ne[0]) {
+    case 2048:
+        return launch_rows<2048>(input, weight, output, stream);
     case 2560:
         return launch_rows<2560>(input, weight, output, stream);
     case 5120:

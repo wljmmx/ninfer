@@ -1324,12 +1324,13 @@ std::size_t reprice_graph_allowance(SequencePlannerImpl& planner, bool capture_g
     return before > after ? before - after : 0;
 }
 
-// The DFlash2 artifact's block is eight rows (anchor plus seven masks). A draft window past seven
-// asks for a column the block was never trained on, and it measured worse: eight draft tokens gave
-// acceptance 0.0400 with 6 and 1 accepted at positions 0 and 1, seven gave 0.0968 with 8 and 4. The
-// window is clamped here because every ingress shape below - the block width, the live column count
-// and the verified extent - derives from this one number.
-constexpr std::uint32_t kDFlash2MaximumDraftTokens = 7;
+// The DFlash2 block is eight trained rows (anchor plus seven masks), but the masked verify path
+// accepts a wider window: the planner admits a masked draft window in [1,15] and the wide verify
+// commits up to 16 rows (upstream's >8-row wide-verify path, a15edeefe). The window is clamped to
+// that admitted range rather than to the trained row count so the acceptance curve can be measured
+// at 12/15 on the Qwen4 draft; the older Flash-Next path measured 8 worse than 7 (0.0400 vs
+// 0.0968), which is why this used to stop at seven.
+constexpr std::uint32_t kDFlash2MaximumDraftTokens = 15;
 
 std::uint32_t clamped_draft_window(const execution::Parameters& parameters,
                                    const EngineOptions& options) {

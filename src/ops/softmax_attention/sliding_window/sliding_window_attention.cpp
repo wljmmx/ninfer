@@ -2,6 +2,7 @@
 
 #include "core/layout.h"
 #include "ops/softmax_attention/sliding_window/launch.h"
+#include "ops/softmax_attention/sliding_window/qwen4_block_attention.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,15 +19,31 @@ constexpr std::int32_t kQHeads  = 32;
 constexpr std::int32_t kKVHeads = 8;
 constexpr float kExpectedScale  = 0.08838834764831844055f;
 
+// The Qwen4-generation DFlash2 draft is 16 query heads over 2 K/V heads; the Flash-Next draft (and
+// the DFlash v1 head) is 32 over 8. The two run different kernels: the Flash-Next geometry keeps the
+// tensor-core window kernel, the Qwen4 geometry takes the register-only causal-block kernel in
+// dflash2_qwen4_block_attention.cu.
+bool qwen4_profile(AttentionHeadGeometry geometry) {
+    return geometry.head_dim == kHeadDim && geometry.query_heads == 16 && geometry.kv_heads == 2;
+}
+
+bool flashnext_profile(AttentionHeadGeometry geometry) {
+    return geometry.head_dim == kHeadDim && geometry.query_heads == kQHeads &&
+           geometry.kv_heads == kKVHeads;
+}
+
 bool registered_window(std::uint32_t window) { return window == 2048 || window == 4096; }
 
 void require_profile(AttentionHeadGeometry geometry, std::uint32_t window, const char* op) {
-    if (!valid_attention_head_geometry(geometry) || geometry.head_dim != kHeadDim ||
-        geometry.query_heads != kQHeads || geometry.kv_heads != kKVHeads) {
+    if (!valid_attention_head_geometry(geometry) ||
+        !(flashnext_profile(geometry) || qwen4_profile(geometry))) {
         throw std::invalid_argument(std::string(op) + ": unsupported head geometry");
     }
     if (!registered_window(window)) {
         throw std::invalid_argument(std::string(op) + ": supported windows are 2048 and 4096");
+    }
+    if (qwen4_profile(geometry) && window != 2048) {
+        throw std::invalid_argument(std::string(op) + ": the Qwen4 draft block runs a 2048 window");
     }
 }
 
@@ -97,7 +114,9 @@ std::size_t sliding_window_attention_workspace_capacity_bytes(
             "sliding_window_attention workspace: invalid envelope or token interval");
     }
     // Split capacity depends on the query width. The largest width need not have the
-    // largest allocation (for example, a wider block can use fewer splits).
+    // largest allocation (for example, a wider block can use fewer splits). The Qwen4 geometry's
+    // kernel is register-only, so it owns no transient storage.
+    if (qwen4_profile(geometry)) { return 0; }
     std::size_t capacity = 0;
     for (int tokens = min_tokens; tokens <= max_tokens; ++tokens) {
         const auto plan =
@@ -138,19 +157,52 @@ void sliding_window_attention(const Tensor& q, const Tensor& query_k, const Tens
     if (batch < 1 || batch > 8) {
         throw std::invalid_argument("sliding_window_attention: B must be 1..8");
     }
-    require_shape(q, kHeadDim, kQHeads, tokens, batch, op, "q");
-    require_shape(query_k, kHeadDim, kKVHeads, tokens, batch, op, "query k");
-    require_shape(query_v, kHeadDim, kKVHeads, tokens, batch, op, "query v");
     require_shape(positions, tokens, batch, 1, 1, op, "positions");
     require_shape(valid_columns, batch, 1, 1, 1, op, "valid columns");
     require_shape(lanes, batch, 1, 1, 1, op, "lanes");
+    require_contiguous_nonnull(positions, op, "positions");
+    require_contiguous_nonnull(valid_columns, op, "valid columns");
+    require_contiguous_nonnull(lanes, op, "lanes");
+    if (!std::isfinite(scale) || std::abs(scale - kExpectedScale) > 1e-7f) {
+        throw std::invalid_argument("sliding_window_attention: scale must be 1/sqrt(128)");
+    }
+    if (envelope.min_context > envelope.max_context ||
+        envelope.max_context >
+            static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
+        throw std::invalid_argument("sliding_window_attention: invalid execution envelope");
+    }
+    if (qwen4_profile(geometry)) {
+        // The Qwen4-generation draft block: 16 query / 2 K/V heads, ring 2048, causal own keys.
+        const std::int32_t q_heads  = geometry.query_heads;
+        const std::int32_t kv_heads = geometry.kv_heads;
+        require_shape(q, kHeadDim, q_heads, tokens, batch, op, "q");
+        require_shape(query_k, kHeadDim, kv_heads, tokens, batch, op, "query k");
+        require_shape(query_v, kHeadDim, kv_heads, tokens, batch, op, "query v");
+        require_shape(out, kHeadDim, q_heads, tokens, batch, op, "out");
+        require_contiguous_nonnull(q, op, "q");
+        require_contiguous_nonnull(query_k, op, "query k");
+        require_contiguous_nonnull(query_v, op, "query v");
+        require_contiguous_nonnull(out, op, "out");
+        if (block_key != nullptr || block_value != nullptr || block_width != 0) {
+            throw std::invalid_argument(
+                std::string(op) + ": the Qwen4 block kernel reads its own rows, not planes");
+        }
+        if (context.num_kv_heads != kv_heads || context.head_dim != kHeadDim ||
+            context.capacity != window || context.padded_capacity < context.capacity ||
+            context.lane_capacity <= 0) {
+            throw std::invalid_argument(std::string(op) + ": invalid cyclic context");
+        }
+        detail::qwen4_block_attention_launch(q, query_k, query_v, positions, valid_columns, lanes,
+                                             context, window, block_causal, scale, out, stream);
+        return;
+    }
+    require_shape(q, kHeadDim, kQHeads, tokens, batch, op, "q");
+    require_shape(query_k, kHeadDim, kKVHeads, tokens, batch, op, "query k");
+    require_shape(query_v, kHeadDim, kKVHeads, tokens, batch, op, "query v");
     require_shape(out, kHeadDim, kQHeads, tokens, batch, op, "out");
     require_contiguous_nonnull(q, op, "q");
     require_contiguous_nonnull(query_k, op, "query k");
     require_contiguous_nonnull(query_v, op, "query v");
-    require_contiguous_nonnull(positions, op, "positions");
-    require_contiguous_nonnull(valid_columns, op, "valid columns");
-    require_contiguous_nonnull(lanes, op, "lanes");
     require_contiguous_nonnull(out, op, "out");
     // The block tile is the pass's own rows: the two planes travel together, are read only under
     // the causal bound, and their live prefix may not exceed the pass's own column count.
@@ -180,14 +232,6 @@ void sliding_window_attention(const Tensor& q, const Tensor& query_k, const Tens
         throw std::invalid_argument(std::string(op) + ": block width without block k/v");
     }
     validate_context(context, window, op);
-    if (envelope.min_context > envelope.max_context ||
-        envelope.max_context >
-            static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
-        throw std::invalid_argument("sliding_window_attention: invalid execution envelope");
-    }
-    if (!std::isfinite(scale) || std::abs(scale - kExpectedScale) > 1e-7f) {
-        throw std::invalid_argument("sliding_window_attention: scale must be 1/sqrt(128)");
-    }
 
     auto scope = workspace.scope();
     const auto plan =

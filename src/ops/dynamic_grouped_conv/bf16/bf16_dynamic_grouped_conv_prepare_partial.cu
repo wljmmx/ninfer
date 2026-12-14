@@ -145,6 +145,8 @@ void bf16_dynamic_grouped_conv_prepare_partial_launch(DynamicConvPrepareRoute ro
                                                       const Tensor& input, const Weight& weight,
                                                       float* partial, cudaStream_t stream) {
     switch (route.hidden_rows) {
+    case 2048:
+        return launch_hidden<2048>(route, input, weight, partial, stream);
     case 2560:
         return launch_hidden<2560>(route, input, weight, partial, stream);
     case 5120:

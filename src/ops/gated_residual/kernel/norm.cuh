@@ -72,7 +72,8 @@ __launch_bounds__(Block) __global__ void norm_kernel(Operands o, std::int64_t fi
         const auto w = __bfloat1622float2(weights[v]);
         if constexpr (Kind != Form::GroupedNorm) residual[base + d] = values_[v];
         normalized[base + d] =
-            __floats2bfloat162_rn(x.x * inverse * (1.0f + w.x), x.y * inverse * (1.0f + w.y));
+            __floats2bfloat162_rn(x.x * inverse * (o.norm_offset + w.x),
+                                  x.y * inverse * (o.norm_offset + w.y));
     }
 }
 
@@ -128,7 +129,8 @@ __launch_bounds__(kMaxWidth / 8) __global__ void norm_vector_kernel(Operands o, 
             const auto x = __bfloat1622float2(value.pair[i]);
             const auto w = __bfloat1622float2(weight.pair[i]);
             normalized.pair[i] =
-                __floats2bfloat162_rn(x.x * inverse * (1.F + w.x), x.y * inverse * (1.F + w.y));
+                __floats2bfloat162_rn(x.x * inverse * (o.norm_offset + w.x),
+                                      x.y * inverse * (o.norm_offset + w.y));
         }
         if constexpr (Kind != Form::GroupedNorm)
             static_cast<uint4*>(o.residual)[row * vectors + d] = value.packed;

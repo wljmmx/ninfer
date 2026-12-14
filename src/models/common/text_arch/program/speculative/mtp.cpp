@@ -8,9 +8,58 @@
 #include "ninfer/ops/scatter.h"
 #include "ninfer/ops/scalar.h"
 #include <cuda_runtime.h>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
+#include <vector>
 
 namespace ninfer::models::text_arch::execution {
+namespace {
+
+// NINFER_MTP_DRAFT_PROBE=1 (eager path only): the teacher-forcing view of one MTP round - each
+// draft column's token against the target's own greedy token for that column, without the
+// accepted-prefix gating `accepted_per_position` applies. A position whose standalone agreement is
+// high while the accepted count is zero points at the chain/verify bookkeeping, not the draft math.
+void mtp_draft_probe(MtpBatchContext& state, std::int32_t batch_size, std::uint32_t k) {
+    static const bool enabled = std::getenv("NINFER_MTP_DRAFT_PROBE") != nullptr;
+    if (!enabled || batch_size < 1 || k == 0) { return; }
+    auto& frame = state.frame;
+    cudaStream_t stream = state.execution.device.stream;
+    std::vector<std::int32_t> drafts(static_cast<std::size_t>(k) * batch_size);
+    std::vector<std::int32_t> tokens(static_cast<std::size_t>(k + 1) * batch_size);
+    std::vector<std::int32_t> accepted(static_cast<std::size_t>(batch_size));
+    core::copy_bytes(drafts.data(), frame.current_drafts.data, drafts.size() * sizeof(std::int32_t),
+                     core::TransferDirection::DeviceToHost, stream);
+    core::copy_bytes(tokens.data(), frame.target_argmax.data, tokens.size() * sizeof(std::int32_t),
+                     core::TransferDirection::DeviceToHost, stream);
+    core::copy_bytes(accepted.data(), frame.accepted_drafts.data,
+                     accepted.size() * sizeof(std::int32_t),
+                     core::TransferDirection::DeviceToHost, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    for (std::int32_t row = 0; row < batch_size; ++row) {
+        std::fprintf(stderr, "[mtp-draft-probe] k=%u accepted=%d drafts=[", k, accepted[row]);
+        for (std::uint32_t j = 0; j < k; ++j) {
+            std::fprintf(stderr, "%d%s", drafts[static_cast<std::size_t>(j) * batch_size + row],
+                         j + 1 == k ? "" : ",");
+        }
+        std::fprintf(stderr, "] target=[");
+        for (std::uint32_t j = 0; j < k; ++j) {
+            std::fprintf(stderr, "%d%s", tokens[static_cast<std::size_t>(j) * batch_size + row],
+                         j + 1 == k ? "" : ",");
+        }
+        std::fprintf(stderr, "] agree=[");
+        for (std::uint32_t j = 0; j < k; ++j) {
+            const bool agree =
+                drafts[static_cast<std::size_t>(j) * batch_size + row] ==
+                tokens[static_cast<std::size_t>(j) * batch_size + row];
+            std::fprintf(stderr, "%d%s", agree ? 1 : 0, j + 1 == k ? "" : ",");
+        }
+        std::fprintf(stderr, "]\n");
+    }
+    std::fflush(stderr);
+}
+} // namespace
+
 void mtp_bridge_and_propose(PrefillContext& state, const Tensor& next_token,
                             const Tensor& previous_hidden, std::int32_t position,
                             std::span<const std::int32_t> rope_position, bool build_proposal,
@@ -362,6 +411,7 @@ void mtp_decode_batch(MtpBatchContext& state, std::int32_t batch_size, std::uint
                       SpeculativePhase phase) {
     auto body = mtp_decode_batch_body(state, batch_size, k, envelopes, phase);
     run_prepared(state, executable, body);
+    if (phase == SpeculativePhase::Round) { mtp_draft_probe(state, batch_size, k); }
 }
 
 } // namespace ninfer::models::text_arch::execution

@@ -269,13 +269,83 @@ VisionConfig vision(const Json& value) {
     return out;
 }
 
+// A Qwen4-generation draft checkpoint states the block mask and attention layout inline
+// (`is_causal`, `dflash_config.attention_mode`); the Flash-Next generation states neither. That pair
+// of markers is what tells the engine that the target taps are the NEXT layer's block input (the
+// tensor the Qwen4 attention consumes, upstream core/tap_plan.hpp's Style::BlockInput) instead of a
+// layer's completed output folded over the hyper-connection streams.
+bool qwen4_generation_draft(const Json& value, const Json& config) {
+    return value.contains("is_causal") || config.contains("attention_mode");
+}
+
+// Members a released Qwen4 draft checkpoint carries on top of what the engine consumes. They are
+// validated where the engine's mathematics would silently disagree with them and accepted
+// informationally everywhere else (a rewritten converter may drop them; the pack's own index is the
+// authority for the weights).
+constexpr std::initializer_list<std::string_view> kDraftOptionalMembers{
+    "sliding_window",          "hidden_size",       "vocab_size",
+    "draft_vocab_size",        "initializer_range", "tie_word_embeddings",
+    "hidden_act",              "use_gemma_norm",    "attention_bias",
+    "attention_dropout",       "is_causal",         "use_sliding_window",
+    "max_window_layers",       "rope_theta",        "partial_rotary_factor",
+    "rope_scaling",            "rope_is_neox_style", "is_neox_style",
+    "attention_sink_bias",     "pad_token_id",      "bos_token_id",
+    "eos_token_id",            "block_size",        "num_target_layers",
+    "has_embed_tokens",        "torch_dtype",       "specforge_artifact",
+    "dtype",                   "pack_config"};
+
+std::initializer_list<std::string_view> draft_optional_members() { return kDraftOptionalMembers; }
+
+void validate_draft_flags(const Json& value, std::uint32_t hidden, std::uint32_t vocab,
+                          std::uint32_t* block_size) {
+    if (value.contains("hidden_size") && integer(value.at("hidden_size"), "draft hidden_size") != hidden) {
+        throw ArtifactError("draft hidden_size differs from the target's");
+    }
+    if (value.contains("vocab_size") &&
+        integer(value.at("vocab_size"), "draft vocab_size") != vocab) {
+        throw ArtifactError("draft vocab_size differs from the target's");
+    }
+    if (value.contains("draft_vocab_size") &&
+        integer(value.at("draft_vocab_size"), "draft_vocab_size") != vocab) {
+        throw ArtifactError("the draft vocabulary is not the target vocabulary");
+    }
+    if (flag(value, "use_gemma_norm", false)) {
+        throw ArtifactError("draft use_gemma_norm is not implemented");
+    }
+    if (flag(value, "attention_bias", false)) {
+        throw ArtifactError("draft attention_bias is not implemented");
+    }
+    if (flag(value, "has_embed_tokens", false)) {
+        throw ArtifactError("a draft with its own embedding rows is not implemented");
+    }
+    if (value.contains("rope_is_neox_style") && !flag(value, "rope_is_neox_style", true)) {
+        throw ArtifactError("only neoX-style draft RoPE is implemented");
+    }
+    if (value.contains("is_neox_style") && !flag(value, "is_neox_style", true)) {
+        throw ArtifactError("only neoX-style draft RoPE is implemented");
+    }
+    if (flag(value, "attention_sink_bias", false)) {
+        throw ArtifactError("draft attention_sink_bias is not implemented");
+    }
+    if (value.contains("is_causal") && !flag(value, "is_causal", true)) {
+        throw ArtifactError("a non-causal draft block is not implemented");
+    }
+    if (value.contains("partial_rotary_factor") &&
+        positive_float(value, "partial_rotary_factor") != 1.0F) {
+        throw ArtifactError("a partial draft rotary factor is not implemented");
+    }
+    if (value.contains("block_size")) {
+        *block_size = integer(value.at("block_size"), "draft block_size");
+    }
+}
+
 DraftConfig draft(const Json& value, const TextConfig& target, bool dflash2) {
     require_members(value,
                     {"architectures", "model_type", "intermediate_size", "num_attention_heads",
                      "num_key_value_heads", "head_dim", "num_hidden_layers",
                      "max_position_embeddings", "rms_norm_eps", "rope_parameters", "layer_types",
                      "dflash_config"},
-                    {"sliding_window"}, "draft config");
+                    draft_optional_members(), "draft config");
     if (architecture(value) != (dflash2 ? "DFlash2DraftModel" : "DFlashDraftModel") ||
         value.at("model_type") != "qwen3") {
         throw ArtifactError("draft architecture/model_type mismatch");
@@ -283,12 +353,33 @@ DraftConfig draft(const Json& value, const TextConfig& target, bool dflash2) {
     DraftConfig out;
     out.attention = attention(value);
     if (out.attention.head_dim % 2) { throw ArtifactError("draft head dimension must be even"); }
+    if (out.attention.head_dim != 128) {
+        throw ArtifactError("only head_dim 128 draft attention is implemented");
+    }
     out.intermediate_size       = dimension(value, "intermediate_size");
     out.num_hidden_layers       = dimension(value, "num_hidden_layers");
     out.max_position_embeddings = dimension(value, "max_position_embeddings");
     out.rms_norm_eps            = positive_float(value, "rms_norm_eps");
-    require_members(value.at("rope_parameters"), {"rope_theta"}, {}, "draft RoPE");
-    out.rope_theta     = positive_float(value.at("rope_parameters"), "rope_theta");
+    require_members(value.at("rope_parameters"), {"rope_theta"},
+                    {"partial_rotary_factor", "rope_type", "use_fope", "factor",
+                     "original_max_position_embeddings", "beta_fast", "beta_slow",
+                     "attention_factor", "mrope_section", "mrope_interleaved"},
+                    "draft RoPE");
+    out.rope_theta = positive_float(value.at("rope_parameters"), "rope_theta");
+    if (value.at("rope_parameters").contains("partial_rotary_factor") &&
+        positive_float(value.at("rope_parameters"), "partial_rotary_factor") != 1.0F) {
+        throw ArtifactError("a partial draft rotary factor is not implemented");
+    }
+    if (value.at("rope_parameters").contains("rope_type") &&
+        artifact::require_id(value.at("rope_parameters").at("rope_type"), "rope_type") !=
+            "default") {
+        throw ArtifactError("only the default draft RoPE table is implemented");
+    }
+    if (flag(value.at("rope_parameters"), "use_fope", false)) {
+        throw ArtifactError("draft FoPE is not implemented");
+    }
+    std::uint32_t top_block_size = 0;
+    validate_draft_flags(value, target.hidden_size, target.vocab_size, &top_block_size);
     const auto& layers = value.at("layer_types");
     if (!layers.is_array() || layers.size() != out.num_hidden_layers) {
         throw ArtifactError("draft layer_types length mismatch");
@@ -312,13 +403,27 @@ DraftConfig draft(const Json& value, const TextConfig& target, bool dflash2) {
         require_members(config,
                         {"target_layer_ids", "mask_token_id", "conv_kernel_size", "conv_group_size",
                          "selector_rank", "selector_top_k"},
-                        {}, "DFlash2 config");
+                        {"block_size", "num_target_layers", "mask_token", "attention_mode",
+                         "output_multiplier", "final_logit_softcapping", "projector_type",
+                         "attention_sink_bias", "attention_value_scale"},
+                        "DFlash2 config");
     } else {
         require_members(config, {"target_layer_ids", "mask_token_id"}, {}, "DFlash config");
     }
+    out.block_input_taps      = dflash2 && qwen4_generation_draft(value, config);
+    out.causal_block_attention = out.block_input_taps;
     const auto& taps = config.at("target_layer_ids");
     if (!taps.is_array() || taps.empty()) {
         throw ArtifactError("target_layer_ids must be nonempty");
+    }
+    // Whole-number counts the dynamic-convolution and selector kernels are written for. Stating
+    // them once here refuses a pack the draft's own ops would abort on mid-round instead.
+    if (dflash2 && (dimension(config, "conv_kernel_size") != 2 ||
+                    dimension(config, "conv_group_size") != 16 ||
+                    dimension(config, "selector_rank") != 256 ||
+                    dimension(config, "selector_top_k") != 16)) {
+        throw ArtifactError(
+            "DFlash2 runs conv_kernel 2, conv_group 16, selector rank 256 / top 16 only");
     }
     std::set<std::uint32_t> unique;
     for (const auto& tap : taps) {
@@ -326,23 +431,69 @@ DraftConfig draft(const Json& value, const TextConfig& target, bool dflash2) {
         if (index >= target.num_hidden_layers || !unique.insert(index).second) {
             throw ArtifactError("invalid target layer index");
         }
+        // A block-input tap reads the tile after the requested layer, so the requested layer must
+        // leave one behind. (An output tap cannot name the last layer either: nothing follows.)
+        if (index + 1 >= target.num_hidden_layers) {
+            throw ArtifactError("target layer index has no layer after it to tap");
+        }
         out.target_layer_ids.push_back(index);
     }
     out.mask_token_id = integer(config.at("mask_token_id"), "mask token", false);
     if (out.mask_token_id >= target.vocab_size) {
         throw ArtifactError("mask token exceeds target embedding rows");
     }
+    if (config.contains("attention_mode") &&
+        artifact::require_id(config.at("attention_mode"), "attention_mode") != "gqa") {
+        throw ArtifactError("only the GQA draft attention mode is implemented");
+    }
+    if (config.contains("output_multiplier")) {
+        const auto& multiplier = config.at("output_multiplier");
+        if (!multiplier.is_number() || multiplier.get<float>() != 1.0F) {
+            throw ArtifactError("a draft output_multiplier other than 1.0 is not implemented");
+        }
+    }
+    if (config.contains("final_logit_softcapping") &&
+        !config.at("final_logit_softcapping").is_null()) {
+        throw ArtifactError("draft final_logit_softcapping is not implemented");
+    }
+    if (config.contains("attention_value_scale") &&
+        !config.at("attention_value_scale").is_null()) {
+        throw ArtifactError("draft attention_value_scale is not implemented");
+    }
+    if (config.contains("projector_type") && !config.at("projector_type").is_null()) {
+        throw ArtifactError("a draft output projector is not implemented");
+    }
+    if (flag(config, "attention_sink_bias", false)) {
+        throw ArtifactError("draft attention_sink_bias is not implemented");
+    }
     if (dflash2) {
         DFlash2Config extra{
             dimension(config, "conv_kernel_size"), dimension(config, "conv_group_size"),
             dimension(config, "selector_rank"), dimension(config, "selector_top_k")};
+        if (config.contains("block_size")) {
+            extra.block_size = integer(config.at("block_size"), "DFlash2 block_size");
+        } else {
+            extra.block_size = top_block_size;
+        }
+        if (top_block_size != 0 && extra.block_size != 0 && top_block_size != extra.block_size) {
+            throw ArtifactError("the draft block_size members disagree");
+        }
+        // Flash-Next packs state no block size at all: the reference block is fixed by the pack's own
+        // kRows, so an absent member is legal. A stated one must fit the block path's 2..16 rows.
+        if (extra.block_size != 0 && (extra.block_size < 2 || extra.block_size > 16)) {
+            throw ArtifactError("DFlash2 block_size is outside the block's 2..16 rows");
+        }
         if (target.hidden_size % extra.conv_group_size) {
             throw ArtifactError("DFlash2 conv group does not divide hidden width");
+        }
+        if (out.attention.num_attention_heads % out.attention.num_key_value_heads) {
+            throw ArtifactError("DFlash2 query heads are not a multiple of its KV heads");
         }
         out.dflash2 = extra;
     }
     return out;
 }
+
 
 } // namespace
 

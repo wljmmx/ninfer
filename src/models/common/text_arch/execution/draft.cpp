@@ -194,6 +194,85 @@ DFlashFeatureSink batch_feature_sink_impl(DFlashBatchContext& state, const Tenso
     }
 }
 
+// The fused context materialization is a geometry contract, not a model identity: five fully local
+// layers, the D128/H8 context head, a Q8 kernel projection at the target width, and the eps the
+// fused norm uses. A Qwen4-generation draft (2 K/V heads, BF16 or a different width) takes the
+// generic per-layer path instead. The RoPE base is an argument, so drafts whose config carries
+// another base still take the fused path.
+bool dflash2_fused_context(const DraftConfig& config, const TextConfig& target,
+                           const DraftParameters& draft) {
+    if (!config.dflash2 || draft.layers.empty()) { return false; }
+    const auto& head = draft.layers.front().context_key.weight;
+    return config.num_hidden_layers == ops::kContextKVMaterializeLayers &&
+           config.local_layer_count() == ops::kContextKVMaterializeLayers &&
+           config.rms_norm_eps == 1e-6F &&
+           dimension(config.attention.key_width()) == 1024 &&
+           dimension(config.attention.num_key_value_heads) == 8 &&
+           dimension(config.attention.head_dim) == 128 && head.qtype == QType::Q8_G32_FP16 &&
+           head.k == dimension(target.hidden_size);
+}
+
+// The Qwen4-generation DFlash2 draft is the one whose target taps are block inputs; its attention is
+// 16 query / 2 K/V heads and its own rows are causal keys.
+bool qwen4_draft_geometry(const DraftConfig& config) {
+    return config.dflash2.has_value() && config.block_input_taps;
+}
+
+// A row block of a BF16 contiguous parent as a standalone Weight. The fused Q/K/V parent the draft
+// binds is one matrix; the Qwen4 path feeds its three projections through three Linears because the
+// packed Q8 three-output op is written for the Flash-Next [4096 | 1024 | 1024] row split.
+Weight bf16_row_block(const Weight& parent, std::int32_t first_row, std::int32_t rows) {
+    Weight out = parent;
+    out.n      = rows;
+    out.shape[0]        = rows;
+    out.padded_shape[0] = rows;
+    const auto offset   = static_cast<std::size_t>(first_row) *
+                        static_cast<std::size_t>(parent.k) * sizeof(std::uint16_t);
+    out.qdata = static_cast<const std::uint8_t*>(parent.qdata) + offset;
+    out.payload = out.qdata;
+    out.payload_bytes = static_cast<std::uint64_t>(rows) * static_cast<std::uint64_t>(parent.k) *
+                        sizeof(std::uint16_t);
+    return out;
+}
+
+// The draft block's Q/K/V projection. The Flash-Next draft keeps one Q8 parent whose three row
+// blocks the packed attn-input op reads; a BF16 Qwen4 parent runs three plain Linears over the same
+// rows.
+template <class State>
+void project_draft_qkv(State& state, const Tensor& input, const DraftBlockParameters& weight,
+                       Tensor& query, Tensor& key, Tensor& value, int columns) {
+    const auto& config = *state.execution.parameters.model.config().draft;
+    const auto& target = state.execution.parameters.model.config().text;
+    const auto& fused  = weight.query_key_value;
+    const std::int32_t q_rows  = query.ne[0] * query.ne[1];
+    const std::int32_t kv_rows = key.ne[0] * key.ne[1];
+    Tensor q_flat              = query.view({q_rows, columns});
+    Tensor k_flat              = key.view({kv_rows, columns});
+    Tensor v_flat              = value.view({kv_rows, columns});
+    Tensor x                   = input.view({dimension(target.hidden_size), columns});
+    if (!qwen4_draft_geometry(config)) {
+        ops::attn_input_proj(x, fused.weight, q_flat, k_flat, v_flat, state.execution.device.stream);
+        return;
+    }
+    if (fused.weight.qtype != QType::BF16 || fused.weight.layout != QuantLayout::Contiguous ||
+        fused.weight.n != q_rows + 2 * kv_rows) {
+        throw std::invalid_argument(
+            "masked draft Q/K/V: the Qwen4 path needs one BF16 contiguous fused parent (qtype=" +
+            std::to_string(static_cast<int>(fused.weight.qtype)) +
+            " layout=" + std::to_string(static_cast<int>(fused.weight.layout)) +
+            " n=" + std::to_string(fused.weight.n) +
+            " expected=" + std::to_string(q_rows + 2 * kv_rows) + ")");
+    }
+    const Weight parent = fused.weight;
+    auto scope          = state.execution.work.scope();
+    ops::linear(x, bf16_row_block(parent, 0, q_rows), q_flat, fused.policy,
+                state.execution.work, state.execution.device.stream);
+    ops::linear(x, bf16_row_block(parent, q_rows, kv_rows), k_flat, fused.policy,
+                state.execution.work, state.execution.device.stream);
+    ops::linear(x, bf16_row_block(parent, q_rows + kv_rows, kv_rows), v_flat, fused.policy,
+                state.execution.work, state.execution.device.stream);
+}
+
 template <class Context>
 void append_context_impl(Context& state, const Tensor& features, const Tensor& positions,
                          const Tensor& commit_counts, const Tensor& lanes, const Tensor& table_rows,
@@ -270,35 +349,9 @@ void append_context_impl(Context& state, const Tensor& features, const Tensor& p
                      false, context, state.execution.device.stream);
         timing.mark(AppendTiming::kContextNorm);
 
-        if (config.dflash2) {
+        const bool fused_context = dflash2_fused_context(config, target, *state.execution.parameters.draft);
+        if (fused_context) {
             std::array<ops::ContextKVMaterializeLayerView, ops::kContextKVMaterializeLayers> layers;
-            // The fused path is a geometry contract, not a model identity: five fully local
-            // layers, the D128/H8 context head, a Q8 kernel projection at the target width, and
-            // the eps the fused norm uses. The RoPE base is an argument, so drafts whose config
-            // carries another base still take this path.
-            const auto& head = state.execution.parameters.draft->layers.front().context_key.weight;
-            if (config.num_hidden_layers != layers.size() ||
-                config.local_layer_count() != layers.size() || config.rms_norm_eps != 1e-6F ||
-                dimension(config.attention.key_width()) != 1024 ||
-                dimension(config.attention.num_key_value_heads) != 8 ||
-                dimension(config.attention.head_dim) != 128 ||
-                head.qtype != QType::Q8_G32_FP16 || head.k != dimension(target.hidden_size)) {
-                const std::string text =
-                    std::string("masked draft context: config is outside the fused materialization"
-                                " contract (layers=") +
-                    std::to_string(dimension(config.num_hidden_layers)) +
-                    " local=" + std::to_string(dimension(config.local_layer_count())) +
-                    " fused=" + std::to_string(layers.size()) +
-                    " eps=" + std::to_string(static_cast<double>(config.rms_norm_eps)) +
-                    " theta=" + std::to_string(static_cast<double>(config.rope_theta)) +
-                    " hidden=" + std::to_string(dimension(target.hidden_size)) +
-                    " kv_size=" + std::to_string(dimension(config.attention.key_width())) +
-                    " kv_heads=" + std::to_string(dimension(config.attention.num_key_value_heads)) +
-                    " head_dim=" + std::to_string(dimension(config.attention.head_dim)) +
-                    " context_key_qtype=" + std::to_string(static_cast<int>(head.qtype)) +
-                    " context_key_k=" + std::to_string(head.k);
-                throw std::invalid_argument(text);
-            }
             for (int layer = 0; layer < dimension(config.num_hidden_layers); ++layer) {
                 const auto& weights = state.execution.parameters.draft->layers[layer];
                 layers[layer]       = {weights.context_key.weight, weights.context_value.weight,
@@ -312,6 +365,16 @@ void append_context_impl(Context& state, const Tensor& features, const Tensor& p
                 config.rope_theta, state.execution.work, state.execution.device.stream);
             timing.mark(AppendTiming::kContextMaterialize);
         } else {
+            // The generic path serves DFlash v1 and any DFlash2 draft the fused kernel is not
+            // written for. Its two projections run as a pair only on the registered [1024, k]
+            // Q8 geometry; the other draft geometries (the Qwen4-35B-A3B 2-K/V-head, BF16 draft)
+            // run two plain Linears per layer.
+            const bool pair = [&] {
+                const auto& context_key =
+                    state.execution.parameters.draft->layers.front().context_key.weight;
+                return !config.dflash2 && context_key.qtype == QType::Q8_G32_FP16 &&
+                       dimension(config.attention.key_width()) == 1024;
+            }();
             for (int layer = 0; layer < dimension(config.num_hidden_layers); ++layer) {
                 auto layer_scope = state.execution.work.scope();
                 const auto& weight =
@@ -338,9 +401,18 @@ void append_context_impl(Context& state, const Tensor& features, const Tensor& p
                     key_raw.view({dimension(config.attention.key_width()), layer_columns});
                 Tensor value_flat =
                     value.view({dimension(config.attention.key_width()), layer_columns});
-                ops::linear_pair(layer_context, weight.context_key.weight,
-                                 weight.context_value.weight, key_flat, value_flat,
-                                 state.execution.device.stream);
+                if (pair) {
+                    ops::linear_pair(layer_context, weight.context_key.weight,
+                                     weight.context_value.weight, key_flat, value_flat,
+                                     state.execution.device.stream);
+                } else {
+                    // Two plain Linears for a draft geometry the paired Q8 kernel is not written
+                    // for; the projection weights are independent LinearParameters either way.
+                    project(layer_context, weight.context_key, key_flat, state.execution.work,
+                            state.execution.device.stream);
+                    project(layer_context, weight.context_value, value_flat, state.execution.work,
+                            state.execution.device.stream);
+                }
                 timing.mark(AppendTiming::kLayerLinearPair);
                 Tensor key = layer_roots.key.view({dimension(config.attention.head_dim),
                                                    dimension(config.attention.num_key_value_heads),
@@ -649,14 +721,7 @@ void propose_dflash2_batch(DFlashBatchContext& state, text_arch::DFlashDecodeSta
                     Tensor value = work.alloc(
                         DType::BF16, {dimension(config.attention.head_dim),
                                       dimension(config.attention.num_key_value_heads), width, batch});
-                    Tensor query_flat =
-                        query.view({dimension(config.attention.query_width()), columns});
-                    Tensor key_flat = key.view({dimension(config.attention.key_width()), columns});
-                    Tensor value_flat =
-                        value.view({dimension(config.attention.key_width()), columns});
-                    ops::attn_input_proj(
-                        branch.prepared.view({dimension(target.hidden_size), columns}),
-                        layer.query_key_value.weight, query_flat, key_flat, value_flat, stream);
+                    project_draft_qkv(state, branch.prepared, layer, query, key, value, columns);
                     ops::rmsnorm_rope(positions, layer.query_norm, layer.key_norm, query, key,
                                       config.rope_theta, stream);
                     if (std::getenv("NINFER_DFLASH2_ROPE_PROBE") != nullptr && layer_index == 0) {

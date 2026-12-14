@@ -40,6 +40,11 @@ void hc_expand_norm(const Tensor& embedding, const Tensor& norm_weight, float ep
  *   inv[s,m] = 1 / sqrt(sum_d residual[d,s,m]^2 / 2560 + epsilon)
  *   normalized_ideal[d,s,m] = residual[d,s,m] * inv[s,m] * (1 + norm_weight[d,s]).
  *
+ * unit_offset=false applies norm_weight directly instead of `1 + norm_weight`: the Qwen4 draft
+ * head's GGUF stores its gammas already plain (the sidecar's `hnorm`/`qn` semantics), so its
+ * layers must not add the text blocks' unit offset. The default keeps every text-block caller
+ * bit-identical.
+ *
  * Supported domain / numeric:
  *   Contiguous BF16 residual/normalized [2560,4,M] and norm_weight [2560,4].
  *   Alignment, positive M/epsilon, execution and independent FP64 comparison follow
@@ -51,7 +56,8 @@ void hc_expand_norm(const Tensor& embedding, const Tensor& norm_weight, float ep
  *   Capture/replay reads current operand contents.
  */
 void hc_grouped_rmsnorm(const Tensor& residual, const Tensor& norm_weight, float epsilon,
-                        Tensor& normalized, DeviceExecutionView execution);
+                        Tensor& normalized, DeviceExecutionView execution,
+                        bool unit_offset = true);
 
 /**
  * Op: four-stream residual injection.
@@ -84,6 +90,7 @@ void hc_combine(const Tensor& residual, const Tensor& block_output, const Tensor
  *   updated_ideal = residual + injection * broadcast(block_output)
  *   residual_reference = BF16_RNE(updated_ideal)
  *   normalized_ideal = GroupedOffsetNorm_FP64(residual_reference, next_norm_weight, epsilon).
+ *   unit_offset=false makes that a direct weighted norm (see hc_grouped_rmsnorm).
  *   The complete independent oracle preserves this BF16 residual seam. Updated output is
  *   compared with updated_ideal; normalized output is compared with normalized_ideal.
  *   Normalization must consume the actual produced BF16 updated residual words, which are
@@ -100,16 +107,17 @@ void hc_combine(const Tensor& residual, const Tensor& block_output, const Tensor
  */
 void hc_combine_norm(const Tensor& residual, const Tensor& block_output, const Tensor& injection,
                      const Tensor& next_norm_weight, float epsilon, Tensor& updated_residual,
-                     Tensor& normalized, DeviceExecutionView execution);
+                     Tensor& normalized, DeviceExecutionView execution, bool unit_offset = true);
 
 /**
- * Unit-weight broadcast-add and grouped offset RMSNorm. The complete formula, BF16 residual
+ * Unit-weight broadcast-add and grouped RMSNorm. The complete formula, BF16 residual
  * seam, shapes, effects and alias rules follow the injection overload with coefficient 1.
- * This overload neither reads nor creates an injection tensor.
+ * This overload neither reads nor creates an injection tensor. unit_offset follows the
+ * injection overload.
  */
 void hc_combine_norm(const Tensor& residual, const Tensor& block_output,
                      const Tensor& next_norm_weight, float epsilon, Tensor& updated_residual,
-                     Tensor& normalized, DeviceExecutionView execution);
+                     Tensor& normalized, DeviceExecutionView execution, bool unit_offset = true);
 
 /**
  * Rebinds the mixer geometry the gated-residual Ops describe and launch: `width` is one stream's

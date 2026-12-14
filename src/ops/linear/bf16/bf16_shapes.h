@@ -26,6 +26,10 @@ namespace ninfer::ops::detail {
 // Qwen4-35B-A3B's PLE layer-1 embedding projection: hidden (2048) onto the 10240-row PLE space.
 // Same K = 2048 ladder as the indexer siblings; the row tiles 16/32/64 all divide 10240.
 [[nodiscard]] Bf16Launch select_bf16_n10240_k2048(std::int32_t tokens);
+// Qwen4-35B-A3B's DFlash2 draft K/V and context K/V projections: hidden (2048) onto 256 rows.
+[[nodiscard]] Bf16Launch select_bf16_n256_k2048(std::int32_t tokens);
+// Qwen4-35B-A3B's DFlash2 draft feature projection: 5 target taps (5 x 2048 = 10240) onto 2048.
+[[nodiscard]] Bf16Launch select_bf16_n2048_k10240(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n324_k10240(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n320_k10240(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n10240_k320(std::int32_t tokens);

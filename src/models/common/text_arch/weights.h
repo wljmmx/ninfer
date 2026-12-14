@@ -103,6 +103,12 @@ struct MtpWeights {
     // Qwen4Exp's MTP head is a full hyper-connection correction (norm + low-rank pair, no
     // injection): it folds the draft block's four residual streams into the head's single stream.
     std::optional<HcWeights> final_hc;
+    // Model-version rule for the norm weights inside this MTP component. Qwen4-35B ships the
+    // sidecar's RAW norm weights (upstream applies scale*x*gamma), while Qwen3.8-era components
+    // store the engine's folded gain-1 convention and need the +1 the norm ops add. true = folded
+    // (unit offset), false = raw. Set by bind_mtp from the artifact model version; the MTP
+    // execution path reads it for every norm it applies.
+    bool norm_unit_offset = true;
 };
 
 struct NormWeights {

@@ -20,6 +20,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/dense/context/launch.cu"
   "${CMAKE_CURRENT_LIST_DIR}/sliding_window/sliding_window_attention.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/sliding_window/launch.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/sliding_window/dflash2_qwen4_block_attention.cu"
 )
 
 target_sources(ninfer_nvfp4_non_rdc PRIVATE

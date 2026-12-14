@@ -2,6 +2,9 @@
 
 #include "models/load_rules.h"
 
+#include <cstdio>
+#include <string>
+
 namespace ninfer::models::text_arch::loading {
 namespace {
 
@@ -54,6 +57,21 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& config, const TextWeights& ta
     }
     out.token_embedding = target.token_embedding;
     out.output_head     = target.output_head;
+    // Model-version rule (2026-12-14): the Qwen4-35B artifact carries the MTP sidecar's RAW norm
+    // weights - upstream's MTP runtime applies them as scale*x*gamma with no unit offset - while
+    // the Qwen3.8-era artifacts were converted with the engine's folded gain-1 convention and need
+    // the +1 the norm ops add. The artifact model name names the version; a future converter can
+    // also write an explicit marker into the mtp component config.
+    const auto& metadata = b.binder.reader().directory().metadata;
+    const std::string model_name =
+        metadata.contains("name") && metadata.at("name").is_string()
+            ? metadata.at("name").get<std::string>()
+            : std::string{};
+    out.norm_unit_offset = model_name.rfind("Qwen4-35B", 0) != 0;
+    std::fprintf(stderr, "[mtp] norm offset: %s (raw sidecar values) for %s\n",
+                 out.norm_unit_offset ? "unit" : "none",
+                 model_name.empty() ? "<unnamed artifact>" : model_name.c_str());
+    std::fflush(stderr);
     return out;
 }
 
