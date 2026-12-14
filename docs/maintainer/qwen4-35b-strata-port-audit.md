@@ -9284,3 +9284,19 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
 | T=2 / T=1 请求 | 均 200 |
 
 即用户要求的"运行期间可修改是否启用 loop"已完整实现：`passes=1` 关闭、`passes=T` 开启，无需重启。
+
+## 252. per-pass KV 地址句柄接入 binding/释放路径（round 252）
+
+实现 QSA per-pass KV 隔离的第一步（数据面生命周期）：
+
+1. `KVHistory` 增加 `std::vector<KVAddressSpaceHandle> loop_passes`：每个 extra pass 一个独立 KV 地址
+   （随 history 一起 fork/共享；无 loop 时为空）；
+2. `binding.cpp` 冷启动路径（非 checkpoint/tier 恢复）在创建 history 时按 adapter 深度
+   创建 `num_passes-1` 个 inactive KV 地址（描述符不足会明确报错）；
+3. `sequence.cpp` 释放路径按逆序 deactivate/release 这些地址，与主 text/backend 地址同级，
+   避免泄漏；
+4. 下一步（激活/增长）：activation 为每个 pass 地址分配 execution row = `lane + p*lanes` 并
+   commit；KV 增长（request_plan 的 reserve/settle）对每个 pass 地址镜像同样的页数并 publish 映射；
+   之后 QSA 执行按 pass 绑定对应 `kv_table_rows`。
+
+验证：默认路径 24-id 逐位不变；adapter+experiment T=2 路径正常（exit=0，输出不变）；构建通过。

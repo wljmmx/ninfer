@@ -121,6 +121,9 @@ struct KVHistory {
     ProgramImpl* owner = nullptr;
     KVAddressSpaceHandle text;
     std::optional<KVAddressSpaceHandle> backend;
+    // Loop adapter: one extra KV address per recurrent pass beyond pass 0. Shared by the history, so
+    // a fork copies the handles with the rest of the directory. Empty without loop.
+    std::vector<KVAddressSpaceHandle> loop_passes;
     ~KVHistory();
 };
 
@@ -1056,4 +1059,3 @@ public:
                         runtime::ExecutionTiming* failed_timing, runtime::TokenMaskProvider* masks);
 };
 } // namespace ninfer::models::text_arch::detail
-

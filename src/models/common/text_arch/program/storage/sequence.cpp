@@ -574,6 +574,11 @@ void ProgramImpl::release_sequence_kv(SequenceState& sequence) noexcept {
     const std::int32_t backend_row = sequence.kv->backend
                                          ? backend_kv_addresses->bound_row(*sequence.kv->backend)
                                          : -1;
+    for (auto it = sequence.kv->loop_passes.rbegin(); it != sequence.kv->loop_passes.rend(); ++it) {
+        if (text_kv_addresses->active(*it)) { text_kv_addresses->deactivate(*it); }
+        (void)text_kv_addresses->release(*it);
+    }
+    sequence.kv->loop_passes.clear();
     if (sequence.kv->backend && backend_kv_addresses->active(*sequence.kv->backend)) {
         backend_kv_addresses->deactivate(*sequence.kv->backend);
     }

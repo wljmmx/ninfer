@@ -1,4 +1,5 @@
 #include "models/common/text_arch/program/program_impl.h"
+#include "ops/loop/loop_adapter.hpp"
 #include "models/common/text_arch/program/context_work.h"
 #include "core/device.h"
 
@@ -419,6 +420,18 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
             }
         } else {
             tx.binding_history          = std::make_shared<KVHistory>();
+            // Loop adapter: create one inactive KV address per extra recurrent pass. They are
+            // committed with their own rows by the activation step and grown in lockstep below.
+            if (ninfer::loop::loop_adapter().loaded() && ninfer::loop::loop_adapter().num_passes >= 2) {
+                for (int pass = 1; pass < ninfer::loop::loop_adapter().num_passes; ++pass) {
+                    auto extra = text_kv_addresses->create_inactive();
+                    if (!extra) {
+                        throw std::runtime_error(
+                            "loop: no KV address descriptor is left for a recurrent pass");
+                    }
+                    tx.binding_history->loop_passes.push_back(*extra);
+                }
+            }
             tx.binding_history->text    = tx.reserved_kv->text;
             tx.binding_history->backend = tx.reserved_kv->backend;
         }
