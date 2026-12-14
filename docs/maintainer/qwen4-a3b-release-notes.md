@@ -164,3 +164,20 @@ answer `White`).
   DFlash2 synchronize inside a step; a fully resident q4native plan previously hit
   `cudaErrorStreamCaptureUnsupported`). No-spec q4native keeps its graph.
 - Old q4native text+vision artifact archived under `R:\model\_archive\qwen4_35b_a3b_q4native_text_vision_20261214\`.
+
+## stable 重定义 + 显式 auto 修复 + q4native 24GB 保护（2026-12-14 round 13）
+
+- `--controller-mode stable` 从“关 KV 分层、KV 必须全 Device、装不下拒绝启动”改为 **host-backed**：KV host tiering 开、
+  2 张物理 StateImage（其余走 Host 副本）、KV 优先下注（专家池拿剩余并走 host tier）、1:1 prefill/decode、并发只降不升、
+  拨盘禁用、freeze 保持。实测 precision 262k/c=4 stable：startup 15.4 s、warmup 3.9 s、p27 4.3 s（`choice=B(kv-first)`,
+  pool 10,716 MiB, KV 8,137 MiB, host tier 24,133 MiB）。
+- 显式 `--controller-mode auto` 之前被 `generation_service` 的 `!= "auto"` 判定跳过，q4native c>1+context cache 时
+  family defaults 的 `NINFER_CONTROLLER_MODE=performance` 会顶掉它；现默认值改为空串（未指定），显式 auto 会先锁定。
+  实测日志 `[ctl] controller mode: auto (initial from the command line)`。
+- q4native 长 prompt 超时定位：20.1 GiB 常驻权重 + 262k/c=4 runtime/state/workspace 在 24 GB 卡上 VRAM 超订，WDDM 换页
+  （挂起时 GPU 3%/显存 6.5 GiB/51 W），长 prefill 的 4096 chunk（831 MiB workspace）触发 `materializing`/`[hang]
+  phase=prefill step`。保护：q4native c>1 强制 prefill chunk 2048（`NINFER_ALLOW_BIG_PREFILL_CHUNK=1` 可覆盖）、auto
+  物理 StateImage 上限 4；**262k/长 prompt 建议用 precision 线**（90k prompt 可完成：out64 57.6 s、out1024 71.4 s），
+  q4native 用于短/中上下文（chunk 2048 下 p27 1.4 s；90k 预填约 7 min，客户端仍会超时）。
+- 吸收上游 `9ac6919c6`：`chat_template_kwargs.reasoning_effort="off"` 在 serve 翻译层映射为 None。
+

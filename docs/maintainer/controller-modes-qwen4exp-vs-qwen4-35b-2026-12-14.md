@@ -11,6 +11,12 @@
   其余为代码路径（`src/core/controller_mode.h`、`src/core/capacity_bet.h`、`src/models/common/text_arch/execution/expert_path_control.h`、
   `src/runtime/engine/engine_core.h`、`src/runtime/engine/model_instance.cpp`）与既有日志口径。
 
+> **2026-12-14 21:xx 修订（优先于下文旧描述）**：§1 表与 §3.1/§3.2 的 stable 旧描述（“关 KV tiering / KV 全 Device /
+> 拒绝启动”）已过时。stable 现为 **host-backed**：`kv_host_tiering=true`、`device_state_images=2`（其余 StateImage 走
+> Host 副本）、`all_device_images=false`，容量下注仍 KV-first（专家池拿剩余并走 host tier）；实测 precision 262k/c=4
+> 可启动（startup 15.4 s、warmup 3.9 s、p27 4.3 s）。显式 `--controller-mode auto` 修复见 §6.2；q4native 长 prompt
+> 超时（VRAM 超订/WDDM 换页）见 §6.3。指标表以 §6.1 为准。
+
 ## 1. 三档共享策略（与模型无关）
 
 | 维度 | auto | performance | stable |
@@ -131,3 +137,47 @@
 - （上游吸收 P0）`chat_template_kwargs.reasoning_effort="off"` → None（`translate.cpp:129-141`，2 行+测试）。
 - （上游吸收 P0/P1）`--proposal-head full|optimized` 别名 + full-vocab Q4 proposal head 转换链（GGUF packer 生成 `text.proposal`）。
 - （可选）把 `expert-profile.bin` 放到 q4native 目录，仅在需要 host 静态座回退时启用；常驻路径非必需。
+
+## 6. 2026-12-14 21:xx 修订：stable host-backed、显式 auto 修复、q4native 长 prompt 超时
+
+### 6.1 stable 新策略（覆盖 §1 表旧行）
+
+| 维度 | 新 stable |
+|---|---|
+| KV host tiering | **开**（KV 页可分层到 Host，通过 page-in 读回） |
+| 物理 Device StateImage | **2**（其余 logical StateImage 走 Host 副本；`all_device_images=false`） |
+| decode:prefill | 1:1（仍为 `SerialDecodeFirst` / `decode_turns_per_prefill=1`） |
+| 容量下注 | **KV-first**（KV 先拿目标，专家池拿剩余并走 host tier；两条腿都可溢到 Host） |
+| 并发/预取/拨盘/freeze | 只降不升、prefetch≥0.10、池/KV 拨盘禁用、freeze 保持（不变） |
+
+目的：不再因“KV 必须全 Device”而拒绝启动，尽量让专家与 KV 走 Host/分层，同时保留低并发/只降不升/1:1 的可预测性。
+实测：
+- precision 262k/c=4：`--controller-mode stable` 启动成功，startup 15.4 s、warmup 3.9 s、p27 4.3 s；
+  `[plan] capacity choice=B(kv-first) | expert_pool_mb=10716 | kv_pages_mb=8137 | host tier 24,133 MiB |
+  static seats 14,671/120 banks`。
+- q4native 262k/c=4：`anchor_slots=2`、KV 2,275 页，可启动并服务 p27，但 warmup 1m16.8 s（该产物 20.1 GiB 常驻权重
+  在 262k/24 GB 上的边缘问题，见 6.3；stable 只能允许分层，不能消除常驻权重）。
+- q4native 短/中 prompt：`--controller-mode auto` 修复后 warmup ~19.7 s、p27 1.4 s（KV 1,890 页）。
+
+### 6.2 显式 `--controller-mode auto` 修复
+
+`LaunchOptions::controller_mode` 默认由 `"auto"` 改为空串（未指定）；`generation_service` 对非空值（含 `auto`）都调用
+`set_controller_mode_initial`。q4native c>1+context cache 未显式指定时仍由 family defaults 默认 performance；显式
+`auto` 现在生效。实测日志：`[ctl] controller mode: auto (initial from the command line)`，`anchor_slots=4`、
+KV 1,890 页、p27 1.4 s（此前同命令实际是 performance + 1,510 页）。
+
+### 6.3 q4native 长 prompt 超时 = 24 GB VRAM 超订（WDDM 换页），非调度器故障
+
+20:14:30 控制台日志：req#2（prompt 93,978）`materializing 1` 59 s；req#4（90,406）预填首 chunk 后
+`[hang] no scheduling pass for 20.4 s | phase=prefill step`；req#5 `[hang] ... 320.4 s`；全部 HTTP 499。
+挂起时 GPU 3%/显存 6.5 GiB/51 W（进程仍在，权重已被 WDDM 换出）。q4native `weights 20.1 GiB` + `runtime 1.92 GiB`
++ 桌面/WSL/LMCache 已在 24 GB 边缘；KV 仅 1,510/18,725 页（8.1%）驻留，6.4 GiB 在 Host；`free 3.42 GiB` 是规划口径。
+复现：同 artifact 8k 上下文 warmup 775 ms、16k >60 s；262k 下 p27/p695/p4119 可完成，p20k 卡死；chunk 4096→2048
+后 warmup 7.3 s、p20k/90k 以 ~409 tok/s 推进（host 185–200% + GPU 交替，90k 约 7 min，客户端仍会超时）；
+bench 小上下文 pp4096 9,043 tok/s、decode 187.6 tok/s；precision 262k/c=4 的 90k prompt 可完成（out64 57.6 s、
+out1024 71.4 s）。
+
+代码保护（`model_instance.cpp` family defaults）：
+- q4native（`!ggml_expert_banks`）且 c>1：prefill chunk 一律 ≤2048（`NINFER_ALLOW_BIG_PREFILL_CHUNK=1` 可覆盖）；
+- 同条件下 auto 物理 StateImage 8→4（`NINFER_STATE_IMAGE_DEVICE_SLOTS` 可覆盖；stable 仍 2）。
+建议：262k/长 prompt 用 precision；q4native 用于短/中上下文（或降 `--max-context`/并发/关不用的 vision/spec）。

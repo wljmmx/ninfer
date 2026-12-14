@@ -1492,7 +1492,11 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     // after this point the mode lives in the controller, not in the environment or the argv.
     // NINFER_CONTROLLER_MODE is the same initial-value channel for launches without the flag,
     // and it is parsed (and logged) by the mode's own first read.
-    if (!options_.launch.controller_mode.empty() && options_.launch.controller_mode != "auto") {
+    if (!options_.launch.controller_mode.empty()) {
+        // Empty means the caller did not name a mode (family defaults / NINFER_CONTROLLER_MODE then
+        // decide). An explicit --controller-mode auto must enter here too: for the resident-expert
+        // artifact the family defaults set NINFER_CONTROLLER_MODE=performance under concurrency, and
+        // skipping "auto" silently ran performance instead of the mode the operator asked for.
         (void)ninfer::set_controller_mode_initial(options_.launch.controller_mode);
     }
     engine_           = std::make_unique<ninfer::Engine>(std::move(engine_options));

@@ -6,8 +6,11 @@
 // (v8 12.4 "lambda follows the SLO mode"):
 //
 //   auto         three measured criteria live, 3% revert protection, balanced lambda.
-//   stable       the freeze criterion is kept; the concurrency actuator only lowers (static<80
-//                goes serial immediately, never rises back); the score's latency weight is 4x.
+//   stable       host-backed and predictable: the freeze criterion is kept, the concurrency actuator
+//                only lowers (static<80 goes serial immediately, never rises back), the score's
+//                latency weight is 4x, and the KV host tier stays ON with just two physical
+//                StateImages so a tight Device does not refuse startup: experts stream through the
+//                Host tier and KV pages that do not fit the Device live in the Host tier.
 //   performance  the concurrency rise is allowed to cost up to 5% before it is reverted, and the
 //                prefetch actuator re-explores after its park instead of waiting for usefulness to
 //                recover from below.
@@ -160,9 +163,14 @@ inline void set_controller_mode_runtime(ControllerMode mode) {
 //                the expert pool costs no measurable decode rate. The eight-image arm is therefore
 //                the default in every dimension measured; the environment switch still wins when
 //                set so a recorded two-image arm can be reproduced.
-//   stable       No tiering. A stable deployment does not want a plan whose worst case is a page
-//                fetch inside a step, so the KV stays fully resident and a configuration that
-//                cannot hold it is refused instead of tiered.
+//   stable       Host-backed startup, not a refusal: KV host tiering stays ON with two physical
+//                StateImages (the rest are Host replicas), so a 24 GB card can start a long-context
+//                deployment without the KV capacity rejecting it. The capacity bet keeps the KV
+//                target first and lets the expert Host tier cover the pool; the mode still sells
+//                predictability through the only-lower concurrency actuator, the 1:1 prefill/decode
+//                quota and the dial-free pool/KV edges. (Previously stable refused tiering and
+//                required the whole KV in Device; that made 262k/4-lane starts fail instead of
+//                streaming, which is the opposite of what the stable deployment is for.)
 //   performance  Tiering on with four physical StateImages: more lanes can stay Device-resident,
 //                which is what pays when requests are accepted in bursts.
 //
@@ -209,7 +217,7 @@ struct ControllerResidencyPolicy {
 controller_residency_policy(ControllerMode mode) noexcept {
     switch (mode) {
     case ControllerMode::Stable:
-        return {.kv_host_tiering = false, .device_state_images = 0, .all_device_images = true,
+        return {.kv_host_tiering = true, .device_state_images = 2, .all_device_images = false,
                 .prefill_decode_order = PrefillDecodeOrder::SerialDecodeFirst,
                 .decode_turns_per_prefill = 1};
     case ControllerMode::Performance:

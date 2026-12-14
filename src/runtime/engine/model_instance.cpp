@@ -2664,6 +2664,25 @@ void apply_family_decode_defaults(EngineOptions& options,
     if (options.max_concurrency > 1 && !ggml_expert_banks && options.context_cache.enabled) {
         set_env_default("NINFER_CONTROLLER_MODE", "performance");
     }
+    // 24 GB overcommit guard for the resident-expert artifact under concurrency. The campaign
+    // measured this artifact at 262k/c=4: weights 20.1 GiB + runtime/state/workspace left the
+    // card at the WDDM paging edge (16k context warmup already stalled, 8k was 775 ms), and a
+    // 4096-token prefill chunk's 831 MiB workspace was the last straw: warmup went from 17 s to
+    // a stalled prefill step. 2048 halves the workspace (audit 228 already chose 2048 for c>1;
+    // the console preset kept passing 4096 and defeated the family default only because the
+    // caller had "named" it). Clamp it here for the resident-expert concurrency profile; an
+    // explicit NINFER_ALLOW_BIG_PREFILL_CHUNK=1 keeps the requested chunk for A/B.
+    if (options.max_concurrency > 1 && !ggml_expert_banks &&
+        options.purpose == EnginePurpose::Generation && options.prefill_chunk > 2048 &&
+        std::getenv("NINFER_ALLOW_BIG_PREFILL_CHUNK") == nullptr) {
+        std::fprintf(stderr,
+                     "[defaults] resident-expert concurrency: prefill chunk %u -> 2048 (the 831 MiB "
+                     "workspace at 4096 overcommits a 24 GB card with resident experts; "
+                     "NINFER_ALLOW_BIG_PREFILL_CHUNK=1 keeps the request)\n",
+                     options.prefill_chunk);
+        std::fflush(stderr);
+        options.prefill_chunk = 2048;
+    }
     // Resident-expert artifact under concurrency: the automatic KV residency slack (device/12,
     // ~2 GiB on this card) is priced out of the budget before the resident plan is tested, and at
     // 8 lanes that is the last gigabyte keeping the 19.8 GiB resident expert set from fitting next
@@ -2671,6 +2690,17 @@ void apply_family_decode_defaults(EngineOptions& options,
     // serve c=8 then starts resident (prefill aggregate 13.6k, decode 234-290 t/s).
     if (options.max_concurrency > 1 && !ggml_expert_banks) {
         set_env_default("NINFER_KV_RESIDENCY_SLACK_MB", "512");
+    }
+    // Same overcommit guard for the auto policy's eight physical StateImages: on this artifact
+    // the four extra images cost ~300 MiB that the 262k/c=4 plan does not have (measured: 8
+    // images/599 MB vs 4/300 MB on a card already paging). Auto keeps its 3:1 decode quota, its
+    // 3% revert rule and its evidence-based bet; only the physical Device image count is capped
+    // to 4 for this artifact class. An explicit NINFER_STATE_IMAGE_DEVICE_SLOTS still wins and
+    // stable's two-image policy is never raised.
+    if (options.max_concurrency > 1 && !ggml_expert_banks &&
+        controller_mode() == ControllerMode::Auto &&
+        std::getenv("NINFER_STATE_IMAGE_DEVICE_SLOTS") == nullptr) {
+        set_env_default("NINFER_STATE_IMAGE_DEVICE_SLOTS", "4");
     }
     set_env_default("NINFER_HOST_FILL_THREADS", "2");
     set_env_default("NINFER_HOST_FILL_DEPTH", "8");

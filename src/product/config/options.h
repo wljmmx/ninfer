@@ -74,10 +74,13 @@ struct LaunchOptions {
     GenerationDefaults generation;
     StartupLoggingOptions logging;
     StartupProvenance provenance;
-    // v8 section 12: "auto" | "stable" | "performance". Applied through
-    // set_controller_mode_initial() before the engine exists; the environment variable
+    // v8 section 12: "auto" | "stable" | "performance". Empty means "the caller did not name a
+    // mode": the controller then takes NINFER_CONTROLLER_MODE when set, else Auto. An explicit
+    // --controller-mode auto must be distinguishable from an unset flag so it can win over the
+    // family defaults' NINFER_CONTROLLER_MODE=performance (resident-expert concurrency). Applied
+    // through set_controller_mode_initial() before the engine exists; the environment variable
     // NINFER_CONTROLLER_MODE is the equivalent channel for launches without the flag.
-    std::string controller_mode = "auto";
+    std::string controller_mode;
 };
 
 [[nodiscard]] LaunchOptions default_launch_options(EntryPoint entry);

@@ -131,8 +131,13 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
         if (!kwargs["reasoning_effort"].is_string())
             invalid_prompt_option("reasoning_effort must be a string", "reasoning_effort",
                                   "invalid_template_option");
+        // Qwen4 templates spell "thinking disabled" as reasoning_effort == "off" while the protocol
+        // enum spells it "none"; accept both in chat_template_kwargs (the template whitelist already
+        // accepts "off", the serve translation layer used to reject it before reaching the template).
+        const std::string raw_effort = kwargs["reasoning_effort"].get<std::string>();
         const auto nested =
-            parse_requested_reasoning_effort(kwargs["reasoning_effort"].get<std::string>());
+            raw_effort == "off" ? std::optional<RequestedReasoningEffort>(RequestedReasoningEffort::None)
+                                : parse_requested_reasoning_effort(raw_effort);
         if (!nested)
             invalid_prompt_option("invalid reasoning_effort", "reasoning_effort",
                                   "invalid_template_option");

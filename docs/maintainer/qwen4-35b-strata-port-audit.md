@@ -10660,3 +10660,46 @@ flag 一直是无效 preset，只是之前启动更早失败在 vision/dflash2 �
 dflash2 12、lm-head-draft）：
 - launch `ok:true`，命令自动去掉 `--lm-head-draft`（保留 dflash2/vision），`notes` 说明原因；
 - 8 s 后 `running=true alive=true`，引擎正常监听（随后已 stop）。
+
+## 306. stable 改为 host-backed、显式 auto 修复、q4native 长 prompt 超时定位（2026-12-14 round 13）
+
+### 306.1 stable 重定义（用户要求：尽量让专家和 KV 走 Host/分层，让程序能启动）
+
+旧 stable：`kv_host_tiering=false` + `all_device_images=true` + KV-first；262k/24 GB 下 KV 必须全 Device，直接拒绝启动。
+新 stable（`controller_mode.h`）：`kv_host_tiering=true`、`device_state_images=2`（其余 logical StateImage 走 Host 副本）、
+`all_device_images=false`、serial-decode-first、decode:prefill 1:1；`capacity_bet` 仍 KV-first（KV 先拿目标、专家池拿剩余，
+两条腿都可溢到 Host：KV page-in + 专家 host tier）；只降不升/prefetch≥0.10/拨盘禁用/freeze 保持不变。
+实测：precision 262k/c=4 `--controller-mode stable` → startup 15.4 s、warmup 3.9 s、p27 4.3 s；
+`[plan] capacity choice=B(kv-first) | expert_pool_mb=10716 | kv_pages_mb=8137 | host tier 24,133 MiB（trim 后）|
+static seats 14,671/120 banks`；旧 stable 会拒绝此配置。q4native 262k/c=4 stable 可启动（`anchor_slots=2`、KV 2,275 页）
+并服务 p27，但 warmup 1m16.8 s——20.1 GiB 常驻 + 262k 的 24 GB 边缘问题，stable 只能允许分层、不能消除常驻权重。
+
+### 306.2 显式 `--controller-mode auto` 被跳过（已修）
+
+`options.h` 默认 `"auto"` 与显式 `--controller-mode auto` 不可区分；`generation_service.cpp:1496` 只在 `!= "auto"` 时调
+`set_controller_mode_initial`。q4native c>1+context cache 时 family defaults 设 `NINFER_CONTROLLER_MODE=performance`，
+显式 auto 实际跑 performance。修复：默认值改空串（未指定）；`generation_service` 对非空值（含 auto）都 set initial；
+`configuration.cpp` 空值显示 "auto"。实测 `--controller-mode auto`：`[ctl] controller mode: auto (initial from the
+command line)`，`anchor_slots=4`、KV 1,890 页、p27 1.4 s。
+
+### 306.3 q4native 长 prompt 超时 = 24 GB VRAM 超订（WDDM 换页），不是调度器故障
+
+控制台 20:14:30 日志：req#2（prompt 93,978）`materializing 1` 59 s；req#4（90,406）预填首 chunk 后
+`[hang] no scheduling pass for 20.4 s | phase=prefill step`；req#5 `[hang] ... 320.4 s`；全部 HTTP 499。
+挂起时 GPU 3%/显存 6.5 GiB/51 W（进程 5.6 GiB WS，权重已被 WDDM 换出）。q4native `weights 20.1 GiB` +
+`runtime 1.92 GiB` + 桌面/WSL/LMCache 已到 24 GB 边缘；KV 仅 1,510/18,725 页（8.1%）驻留，6.4 GiB 在 host；
+`free 3.42 GiB` 是规划口径。复现：同 artifact 8k warmup 775 ms、16k >60 s 不完成；262k 下 p27/p695/p4119 可完成，
+p20k 卡死；chunk 4096→2048 后 warmup 7.3 s、p20k/90k 以 ~409 tok/s（host 185–200%/chunk + GPU 交替，90k 约 7 min）
+推进；bench 小上下文 pp4096 9,043 tok/s、decode 187.6 tok/s；precision 262k/c=4 的 90k prompt 可完成（out64 57.6 s、
+out1024 71.4 s）。结论：262k/长 prompt 用 precision；q4native 用于短/中上下文。
+代码保护（`model_instance.cpp` family defaults）：
+- q4native(`!ggml_expert_banks`) 且 c>1：prefill chunk 一律 ≤2048（`NINFER_ALLOW_BIG_PREFILL_CHUNK=1` 可覆盖；日志
+  `[defaults] resident-expert concurrency: prefill chunk 4096 -> 2048 ...`）；
+- 同条件下 auto 物理 StateImage 8→4（`NINFER_STATE_IMAGE_DEVICE_SLOTS` 可覆盖；stable 仍为 2）。
+
+### 306.4 上游 P0 吸收：`chat_template_kwargs.reasoning_effort="off"`
+
+`src/serve/translate.cpp` 对 kwargs 的 reasoning_effort 增加 `raw=="off" → RequestedReasoningEffort::None` 特判
+（上游 `9ac6919c6`；前端 `chat_template.cpp:90-96` 原本已接受 off）。待做：`--proposal-head` 别名、full-vocab Q4
+proposal head 转换链 + 两条线重转、eval 配置适配；`508943439` 仍为可选。
+

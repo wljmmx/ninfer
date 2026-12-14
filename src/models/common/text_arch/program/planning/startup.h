@@ -35,8 +35,9 @@ inline constexpr std::uint32_t kCausalScoreTile = 1024;
 // allocates this many physical Device images while the store is given the logical capacity
 // separately.
 //
-// P1c: the count is the controller's decision (core/controller_mode.h: auto 8, stable one per
-// logical slot, performance 4), not an environment switch a caller has to remember. Auto's eight is
+// P1c: the count is the controller's decision (core/controller_mode.h: auto 8, stable 2,
+// performance 4), not an environment switch a caller has to remember. Stable keeps the Host tier
+// on and only two Device images so a tight card starts instead of refusing KV capacity. Auto's eight is
 // one image per lane a --max-concurrency 8 deployment admits: the batched round then addresses
 // every admitted lane Device-resident instead of serializing into ~4 waves of two lanes (measured
 // 46 -> 81/89 tok/s aggregate at eight concurrent 200-token requests, and ~40 s -> ~3.3 s for one

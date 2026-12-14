@@ -229,7 +229,7 @@ StartupConfigurationView view(const LaunchOptions& launch, const CliOptions* cli
             value = std::uint64_t{e.media_preprocess_threads};
             break;
         case Field::ControllerMode:
-            value = launch.controller_mode;
+            value = launch.controller_mode.empty() ? std::string("auto") : launch.controller_mode;
             break;
         case Field::MaxTokens:
             value = std::uint64_t{g.max_tokens};

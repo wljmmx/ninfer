@@ -63,6 +63,8 @@
 //   stable       KV first:      kv = min(ask, budget - one slot); pool takes what is left.
 //                (one slot, not one window: a partial pool is legal here - the Host tier covers the
 //                rest of the layer, and refusing it would turn a workable run into a startup fault)
+//                The stable residency policy keeps KV host tiering ON, so both legs may spill to
+//                Host: KV pages through the page-in leg and experts through the expert Host tier.
 //   auto         KV first, gated by a coverage floor: KV gets its target only if the pool would
 //                still reach `expert_usable_ratio` of its ask; otherwise the bytes above that
 //                floor are shared in proportion to the two remaining asks. Measured evidence
@@ -499,9 +501,12 @@ plan_capacity_bet(const CapacityBetRequest& request,
     // place the two splits exist - a second copy of this arithmetic would be a second place for the
     // rules to disagree with themselves.
     const auto kv_first = [&](CapacityBetPlan& out) {
-        // stable: the KV target is met first, leaving one expert slot - a pool of one slot is still
-        // a pool (the Host tier serves the rest of the layer), and refusing it would be the startup
-        // fault this decision exists to avoid.
+        // stable (and the fallback when a resident-KV leg is absent): the KV target is met first,
+        // leaving one expert slot - a pool of one slot is still a pool (the Host tier serves the rest
+        // of the layer), and refusing it would be the startup fault this decision exists to avoid.
+        // The KV pages that do not fit the Device are backed by the Host tier (KV page-in), and the
+        // experts that do not fit stream through the expert Host tier, so "KV first" does not mean
+        // "refuse the deployment": it keeps the locality target and lets both legs spill to Host.
         const std::uint64_t reserve = std::min(budget, request.expert_slot_bytes);
         out.kv_pages_bytes          = std::min(kv, budget - reserve);
         out.expert_pool_bytes       = std::min(experts, budget - out.kv_pages_bytes);
