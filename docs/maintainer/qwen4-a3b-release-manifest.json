@@ -1,7 +1,7 @@
 {
   "product": "ninfer (Strata port, Qwen4-35B-A3B)",
   "target": "Windows x86_64, CUDA sm_89 (RTX 4090 24 GB)",
-  "builtUtc": "2026-12-14T13:25:31.8899989Z",
+  "builtUtc": "2026-12-14T13:58:43.1026123Z",
   "programs": [
     "ninfer.exe",
     "ninfer-serve.exe",
@@ -27,17 +27,17 @@
       "role": "precision",
       "path": "R:\\model\\qwen4_35b_a3b\\qwen4_35b_a3b.ninfer",
       "exists": true,
-      "bytes": 38253122072,
+      "bytes": 38523294232,
       "files": [
         {
           "path": "R:\\model\\qwen4_35b_a3b\\qwen4_35b_a3b.ninfer",
           "bytes": 23965705728,
-          "sha256": "7a491ec98b7b4fe3302ea05732097757c327610afb2af3a4b92d0e44e808248c"
+          "sha256": "b5f863741f4a18866ce1aa5a13b85852137e8be813c54aeeb237a8b3f3979a15"
         },
         {
           "path": "R:\\model\\qwen4_35b_a3b\\qwen4_35b_a3b.ninfer.part-0001",
-          "bytes": 14287416344,
-          "sha256": "1013d57d7ebf2c5ab073fafde7e5720f7ba86a9af24e8cd8c5016cedcab6f807"
+          "bytes": 14557588504,
+          "sha256": "efbabb49d5d8406220fd4c8e2bd07e477f077bea512056d1f8f8dee4551c0f53"
         }
       ]
     },
@@ -45,17 +45,17 @@
       "role": "q4native",
       "path": "R:\\model\\qwen4_35b_a3b_q4native\\qwen4_35b_a3b_q4native.ninfer",
       "exists": true,
-      "bytes": 35317109272,
+      "bytes": 35587281432,
       "files": [
         {
           "path": "R:\\model\\qwen4_35b_a3b_q4native\\qwen4_35b_a3b_q4native.ninfer",
           "bytes": 21029692928,
-          "sha256": "a5e112b625d80b4a8ee99a78a488bc03c4d455c5b9d863f610e44d68e8b0e684"
+          "sha256": "818c9416249a2f51adbf6d129a92d7adaab8c9df273e4042ae3463b2149b71ef"
         },
         {
           "path": "R:\\model\\qwen4_35b_a3b_q4native\\qwen4_35b_a3b_q4native.ninfer.part-0001",
-          "bytes": 14287416344,
-          "sha256": "9ade65186cedf3a1d4b9140c2afd58efb7b2f817ebe1411dd394f79332e2a79a"
+          "bytes": 14557588504,
+          "sha256": "f6420a9e8e28bed2404b4b89c602106c72045613d7dc67740bd6f408abf93301"
         }
       ]
     },

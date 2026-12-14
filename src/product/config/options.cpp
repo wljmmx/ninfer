@@ -98,8 +98,13 @@ CommandLine read_arguments(int argc, char** argv, EntryPoint entry) {
             continue;
         }
         const bool negative = !spec->negative_flag.empty() && flag == spec->negative_flag;
+        // --lm-head-draft is the legacy boolean spelling of --proposal-head optimized: it consumes no
+        // value even though the canonical --proposal-head spelling does. parse_field_value maps the
+        // boolean "true" to "optimized", so both spellings reach the same proposal_head value.
+        const bool legacy_boolean =
+            spec->field == Field::ProposalHead && flag == "--lm-head-draft";
         std::string argument;
-        if (spec->argument.empty() || negative) {
+        if (spec->argument.empty() || negative || legacy_boolean) {
             if (has_value) fail(std::string(flag) + " does not take a value");
             argument = negative ? "false" : "true";
         } else

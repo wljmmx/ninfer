@@ -5,6 +5,11 @@
 - 上游：`upstream/master = dc60e8e94`（2026-12-07，Neroued/ninfer），上一观察点 `7475be956`。
 - 结论先行：**两条历史同源但已深度分叉，不应 merge/rebase**；上游 186 个独有提交中绝大多数属于 NVFP4/FP8 Blackwell（RTX 5090 / DGX Spark）与 Inkling-2 线，对 4090 GGUF/sm_89 线不适用。真正值得吸收的是少量横切小项：`--proposal-head` 语义与 full-vocab Q4 proposal head 转换链、serve 的 `reasoning_effort=off`、eval 配置/文档、以及 1 个可选引擎回收改动。
 
+> **2026-12-14 22:xx 后续**：P0/P1 中 `--proposal-head full|optimized`（保留 `--lm-head-draft` 别名）、
+> full-vocab Q4 proposal head 转换链（官方 `proposal.py` full-domain + `grouped_mse`；GGUF packer 生成
+> `text.proposal`）、两条线重转与 MTP/DFlash2 复测、`eval/configs/qwen4_35b_a3b.yaml` 适配均已完成，
+> 见台账 §307 与 release notes round 14。`508943439`（非 owner 冷缓存回收）仍为可选未做项。
+
 ## 1. 仓库关系与提交计数
 
 | 项目 | 结果 | 证据 |

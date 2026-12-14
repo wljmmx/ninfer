@@ -76,8 +76,10 @@ constexpr FieldSpec kFields[] = {
      "Speculative backend."},
     {Field::DraftTokens, "speculative.draft_tokens", "--draft-tokens", "", "", "", "N",
      "Draft window; requires --spec."},
-    {Field::ProposalHead, "speculative.proposal_head", "--lm-head-draft", "", "", "", "",
-     "Optimized proposal head (requires --spec)."},
+    {Field::ProposalHead, "speculative.proposal_head", "--proposal-head", "", "", "", "full|optimized",
+     "Proposal head: full reuses the target output head, optimized loads the artifact's Q4 draft head "
+     "(requires --spec; --lm-head-draft is the legacy spelling of optimized).", Scope::Common,
+     ConfigurationUnit::None, "", "--lm-head-draft"},
     {Field::MediaCache, "media.cache_mib", "--media-cache-mib", "", "", "", "N",
      "Retained media cache in MiB (1024); 0 disables reuse.", Scope::Serve,
      ConfigurationUnit::Bytes},

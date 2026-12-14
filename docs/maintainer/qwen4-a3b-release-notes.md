@@ -181,3 +181,51 @@ answer `White`).
   q4native 用于短/中上下文（chunk 2048 下 p27 1.4 s；90k 预填约 7 min，客户端仍会超时）。
 - 吸收上游 `9ac6919c6`：`chat_template_kwargs.reasoning_effort="off"` 在 serve 翻译层映射为 None。
 
+## Full-vocabulary Q4 proposal head + `--proposal-head` CLI + eval config (2026-12-14 round 14)
+
+Both delivery artifacts were reconverted with the upstream-parity **full-vocabulary Q4 proposal head**
+(`text.proposal = {"domain":"full"}`, `proposal/head` [248,320, 2,048] `q4_g64_fp16` A16Only,
+257.7 MiB, uses `mtp/final_hidden` + `dflash2/final_hidden`; built from the dequantised source output
+head with a per-group 1D FP16 MSE scale search). It is optional at load time: `--proposal-head
+optimized` (legacy `--lm-head-draft`) selects it; the default `--proposal-head full` leaves it
+unloaded and reuses the target head.
+
+| line | files | bytes | sha256 |
+|---|---|---|---|
+| precision | `qwen4_35b_a3b.ninfer` | 23,965,705,728 | `b5f863741f4a18866ce1aa5a13b85852137e8be813c54aeeb237a8b3f3979a15` |
+| precision | `qwen4_35b_a3b.ninfer.part-0001` | 14,557,588,504 | `efbabb49d5d8406220fd4c8e2bd07e477f077bea512056d1f8f8dee4551c0f53` |
+| q4native | `qwen4_35b_a3b_q4native.ninfer` | 21,029,692,928 | `818c9416249a2f51adbf6d129a92d7adaab8c9df273e4042ae3463b2149b71ef` |
+| q4native | `qwen4_35b_a3b_q4native.ninfer.part-0001` | 14,557,588,504 | `f6420a9e8e28bed2404b4b89c602106c72045613d7dc67740bd6f408abf93301` |
+
+- Artifact ids: precision `fcef89e4872d4717b24a0f51b4afdfe3` (1,231 objects / 1,224 tensors / 7
+  resources / 1,568 bindings / 1,038 uses; 35.88 GiB); q4native `57d4c91c7402407e89e5965103d1eea1`
+  (same counts; 33.14 GiB). Old artifacts archived at
+  `R:\model\_archive\qwen4_35b_a3b_pre_proposal_20261214\` and `..._q4native_pre_proposal_20261214\`.
+- No-spec gates unchanged: precision 24-id exact, PPL **1.177825**; q4native 24-id exact, PPL
+  **1.175399**. Precision MTP-optimized 24-id exact; vision smoke `White` (1.6 s, prompt 102).
+- MTP (`-p 128 -n 128 -r 1`): precision full head 37.85% / 18.07% / 12.99% at k=3/5/7; optimized
+  Q4 head **39.66% / 22.22% / 16.02%** (AL ≈ 2.19 / 2.11 / 2.12; decode 57.2 / 36.0 / 27.8 tok/s).
+  q4native full 34.95% / 22.87% / 16.50%; optimized 35.33% / 21.71% / 15.60% (k=3 +0.4 pp, k=5/7
+  −1.2/−0.9 pp) → keep **full** on q4native unless only k=3 matters.
+- DFlash2 pack-native reads the full output head; optimized changes nothing: acceptance identical
+  (precision k=3 23.87%, k=12 8.19%; q4native k=3 24.43%, k=12 8.05%) → keep **full** for DFlash2
+  (upstream's recommendation on the 24 GB class).
+- Observation: q4native with MTP/DFlash2 is not bit-identical to no-spec at 24 greedy tokens
+  (diverges at token 9 for both full and optimized; precision spec is exact). Likely the resident
+  int8-expert verify batch kernels differ from token-decode arithmetic; no-spec gates are unaffected;
+  can be revisited as a separate q4native spec-parity item.
+- CLI: `--proposal-head full|optimized` is now canonical; `--lm-head-draft` is accepted as legacy
+  boolean for optimized. `ninfer_bench` accepts both; console exposes a `--proposal-head` selector,
+  drops optimized when no `--spec`, and drops both flags for artifacts without `text.proposal`.
+- New: full-vocabulary Q4 head linear shape `{248,320, 2,048}` for q4_g64 (reuses the 131072x2048
+  schedule; n is runtime in the kernel tiles) — fixes `q4 linear: unsupported shape` under MTP
+  optimized on sm_89.
+- New: `eval/configs/qwen4_35b_a3b.yaml` (upstream suite adapted to local flags: `--max-concurrency`
+  capped at 8, precision line for 262k, fp8 KV, DFlash2 k=7 full, thinking budgets 131072/98304/49152,
+  GPQA/AIME/IFBench/MMMU-Pro/ERQA/RealWorldQA/OpenAI-MRCR).
+- Official converter: `tools/convert/proposal.py` full-domain path (`rows=None`, no ranking, no
+  token_ids), `grouped_mse` method wired through `tools/convert/quantization/groupwise.py` and
+  `methods.py`/`recipe.py`; `--proposal` is now idempotent; `tests/convert/test_proposal.py` gains a
+  full-domain test. (The local Python environment has no torch, so the official-converter pytest
+  could not run here; the GGUF campaign path was validated end-to-end by the artifact gates above.)
+

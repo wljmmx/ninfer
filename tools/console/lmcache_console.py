@@ -797,6 +797,8 @@ class Launcher:
     OPTION_SPECS: dict = {
         "--spec": ("enum", ("none", "mtp", "dflash", "dflash2")),
         "--draft-tokens": ("int", 1, 15),
+        "--proposal-head": ("enum", ("full", "optimized")),
+        # Legacy boolean spelling of --proposal-head optimized; kept so a stored preset still works.
         "--lm-head-draft": ("flag",),
         "--no-cuda-graph": ("flag",),
         "--max-pending-requests": ("int", 1, 64),
@@ -1040,6 +1042,9 @@ class Launcher:
                         if token == "--lm-head-draft":
                             i += 1
                             continue
+                        if token == "--proposal-head":
+                            i += 2
+                            continue
                         cleaned.append(token)
                         i += 1
                     extra = cleaned
@@ -1050,11 +1055,47 @@ class Launcher:
                 if "--vision" in extra and "vision" not in components:
                     extra = [token for token in extra if token != "--vision"]
                     notes.append("model has no 'vision' component; dropped --vision")
-                if "--lm-head-draft" in extra and not artifact_has_proposal(model):
-                    extra = [token for token in extra if token != "--lm-head-draft"]
+                proposal_value = None
+                for i, token in enumerate(extra):
+                    if token == "--proposal-head" and i + 1 < len(extra):
+                        proposal_value = extra[i + 1]
+                        break
+                wants_proposal = proposal_value == "optimized" or "--lm-head-draft" in extra
+                spec_active = bool(spec_value and spec_value != "none")
+                if wants_proposal and not spec_active:
+                    cleaned = []
+                    i = 0
+                    while i < len(extra):
+                        token = extra[i]
+                        if token == "--proposal-head":
+                            i += 2
+                            continue
+                        if token == "--lm-head-draft":
+                            i += 1
+                            continue
+                        cleaned.append(token)
+                        i += 1
+                    extra = cleaned
+                    notes.append(
+                        "proposal head needs a speculative backend; dropped --proposal-head "
+                        "optimized/--lm-head-draft (no --spec mtp|dflash2)")
+                elif wants_proposal and not artifact_has_proposal(model):
+                    cleaned = []
+                    i = 0
+                    while i < len(extra):
+                        token = extra[i]
+                        if token == "--proposal-head":
+                            i += 2
+                            continue
+                        if token == "--lm-head-draft":
+                            i += 1
+                            continue
+                        cleaned.append(token)
+                        i += 1
+                    extra = cleaned
                     notes.append(
                         "model has no optimized proposal head (text.proposal); dropped "
-                        "--lm-head-draft; the full output head is used")
+                        "--proposal-head optimized/--lm-head-draft; the full output head is used")
             # A selected option wins over the value the page also fills in: passing the same flag
             # twice would leave the engine's parser to decide which copy counts.
             overridden = {token for token in extra if token.startswith("--")}

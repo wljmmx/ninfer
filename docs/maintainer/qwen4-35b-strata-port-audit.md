@@ -10703,3 +10703,85 @@ out1024 71.4 s）。结论：262k/长 prompt 用 precision；q4native 用于短/
 （上游 `9ac6919c6`；前端 `chat_template.cpp:90-96` 原本已接受 off）。待做：`--proposal-head` 别名、full-vocab Q4
 proposal head 转换链 + 两条线重转、eval 配置适配；`508943439` 仍为可选。
 
+## 307. full-vocab Q4 proposal head + `--proposal-head` CLI + eval config（2026-12-14 round 14）
+
+### 307.1 转换链（upstream `fd2710a48`/`424c733b9`/`2519b6fdc`/`2507d770a` 对应实现）
+
+- `tools/convert/proposal.py`：`add_proposal` 支持 `rows=None` 的 full domain（不读 ranking、不写
+  token_ids、`{"domain":"full"}`、`q4_g64_fp16` + `grouped_mse` + A16Only；inputs 按存在的
+  mtp/dflash/dflash2 生成）；`add_official_proposal` 对 `proposal_domain=="full"` 传 `rows=None`；
+  `__main__.py` 对 recipe 已加 proposal 的情况不再重复添加，provenance 仅在 indexed 时写 ranking。
+- `tools/convert/quantization/groupwise.py`：新增 `quantize_matrix_mse`（每组在存储的 binary16 算术下
+  比较 absmax、收缩 absmax 与两次 sum(x*k)/sum(k*k) 迭代，取 MSE 最小 scale）；`methods.py` 新增
+  `grouped_mse`，`recipe.py` 标准方法表与 import 接线。`tests/convert/test_proposal.py` 增加 full-domain
+  用例（无 token_ids、domain full、q4_g64、grouped_mse、A16Only、双 uses）。
+- `tools/qwen4exp/convert_gguf_to_ninfer.py`：`reencode_text_head` 返回去量化 head 值；
+  `build_proposal_head` 用 `quantize_q4_row_split_mse`（numpy，与官方 grouped_mse 同目标；合成
+  离群矩阵上 MSE 0.03896→0.03202）生成 `proposal.head` [248320,2048] q4_g64 row_split 258 MiB，
+  binding `proposal/head`、`text.proposal={"domain":"full"}`、uses `mtp/final_hidden` +
+  `dflash2/final_hidden`；`filter_uses` 把 `proposal/*` 归到声明它的 `text` 组件；`--no-proposal`
+  可关闭（默认在 mtp/dflash2 存在时添加）；provenance 记 `proposal_head`。
+- 本机无 torch，`tests/convert` 的 pytest 未能运行；官方 converter 逻辑按静态/单元测试编写，GGUF
+  campaign 路径以产物门禁端到端验证。
+
+### 307.2 新产物与归档
+
+| 线 | 文件 | bytes | sha256 |
+|---|---|---|---|
+| precision | `qwen4_35b_a3b.ninfer` | 23,965,705,728 | `b5f863741f4a18866ce1aa5a13b85852137e8be813c54aeeb237a8b3f3979a15` |
+| precision | `.part-0001` | 14,557,588,504 | `efbabb49d5d8406220fd4c8e2bd07e477f077bea512056d1f8f8dee4551c0f53` |
+| q4native | `qwen4_35b_a3b_q4native.ninfer` | 21,029,692,928 | `818c9416249a2f51adbf6d129a92d7adaab8c9df273e4042ae3463b2149b71ef` |
+| q4native | `.part-0001` | 14,557,588,504 | `f6420a9e8e28bed2404b4b89c602106c72045613d7dc67740bd6f408abf93301` |
+
+- precision aid `fcef89e4872d4717b24a0f51b4afdfe3`：1231 objects / 1224 tensors / 7 resources /
+  1568 bindings / 1038 uses；payload 38,522,827,288；formats q4_g64 55、row_split 314。
+- q4native aid `57d4c91c7402407e89e5965103d1eea1`：同计数；payload 35,586,814,488；formats
+  q4_g64 135、q5_g64 125、row_split 434。
+- 旧产物归档：`R:\model\_archive\qwen4_35b_a3b_pre_proposal_20261214\`、
+  `R:\model\_archive\qwen4_35b_a3b_q4native_pre_proposal_20261214\`；release `R:\infer-release`
+  已重打（manifest 新 SHA；console/bench 新脚本）。
+
+### 307.3 引擎、CLI、console、bench
+
+- CLI：`--proposal-head full|optimized` 为规范拼写（schema `--proposal-head`、argument
+  `full|optimized`）；`--lm-head-draft` 作为 legacy boolean 由 parser 特判（不吞下一个 token），
+  `parse_field_value` 把 true/false 映射 optimized/full；`speculative_options`/`load.cpp` 错误文本更新。
+- q4 shape：`src/ops/linear/q4/q4_dispatch.cpp` 新增 `{248320, 2048}` → `select_q4_n248320_k2048`，
+  复用 131072×2048 schedule（kernel 的 n 为运行时 rows；248320 为 64 行块整数倍，k=2048 填满
+  128 K tile）；修复 `--spec mtp --proposal-head optimized` 的 `q4 linear: unsupported shape`。
+- console：`OPTION_SPECS` 增 `--proposal-head` enum，保留 `--lm-head-draft` legacy；sanitizer：
+  无 spec 丢 optimized/lm-head-draft 并写 note；无 `text.proposal` 的旧产物丢 optimized 并写 note；
+  旧 localStorage 的 `--lm-head-draft` 仍可用。HTML 选项由 `--lm-head-draft` 改为
+  `--proposal-head full/optimized`。
+- `ninfer_bench`：接受 `--proposal-head full|optimized` 与 legacy `--lm-head-draft`（help 同步）。
+
+### 307.4 门禁与曲线（新产物，2026-12-14 22:2x）
+
+- 无投机：precision 24-id exact、PPL **1.177825**；q4native 24-id exact、PPL **1.175399**；
+  canonical（已换入）复跑同值。
+- precision MTP（`-p 128 -n 128 -r 1`，greedy）：full 37.85/18.07/12.99%（k=3/5/7）；
+  optimized **39.66/22.22/16.02%**（AL≈2.19/2.11/2.12；decode 57.16/36.02/27.76 tok/s）；
+  MTP optimized/legacy 24-id 与 no-spec 逐位相同。
+- q4native MTP：full 34.95/22.87/16.50%；optimized 35.33/21.71/15.60%（k=3 略升、k5/7 略降）
+  → q4native 保持 full；legacy 与 optimized 同值（35.33% k3）。
+- DFlash2（full vs optimized）：precision k=3 23.87% 两者相同、k=12 8.19% 相同；q4native k=3
+  24.43% 相同、k=12 8.05% 相同 → pack-native 读全量头，optimized 不改变 DFlash2；保持 full
+  （上游 24 GB 类推荐）。
+- **q4native 投机非逐位**：同一 24-token greedy 请求，no-spec ids `… 449 23513 4108 593 3274 …`，
+  MTP/DFlash2（full 与 optimized 均）为 `… 449 23513 2128 4108 883 …`，estate 在 token 9 分叉；
+  precision 投机逐位一致。q4native verify 批量（T>1）与 token-decode 数值不一致，属现有 q4native
+  投机路径的 parity 问题（不是 proposal 引入；full/opt 都如此）；no-spec 门禁不受影响，记为后续项。
+- vision smoke（precision 新产物）：128×128 测试图 → `White`，prompt 102、output 45、1.6 s。
+
+### 307.5 eval 配置与剩余项
+
+- `eval/configs/qwen4_35b_a3b.yaml`：上游 `qwen4_35b_a3b` 套件适配本地：targets c=8/c=8/c=1
+  （本地 `--max-concurrency` 上限 8）、`base_url http://127.0.0.1:11438/v1`、`model qwen4-35b-a3b`；
+  suites gpqa_quick/text_full/mmmu_pro/multimodal_full/long_context 保留数据集、采样、repeats；
+  启动注释换成 precision 线 + 本地 flags（`--kv-dtype fp8`、`--prefill-chunk 4096`、`--spec dflash2
+  --draft-tokens 7 --proposal-head full`、`--thinking-budget 131072/98304/49152`、
+  `--default-max-tokens 163840/131072`、`--no-prefix-reuse` 等），长上下文 524288 标注“未作为本地
+  发布门禁（262144 已验）”。已用 PyYAML 解析校验。
+- 可选 `508943439` 非 owner 冷缓存回收尚未移植（仅多请求高压场景有感）；`--proposal-head` 吸收与
+  full-vocab proposal 已闭环。
+

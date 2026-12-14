@@ -34,7 +34,8 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
     case SpeculativeBackend::None:
         if (options.draft_tokens != 0 || options.proposal_head != ProposalHead::Full) {
             throw std::invalid_argument(
-                "--draft-tokens and --lm-head-draft require --spec mtp|dflash|dflash2");
+                "--draft-tokens and --proposal-head optimized (legacy --lm-head-draft) require "
+        "--spec mtp|dflash|dflash2");
         }
         return;
     case SpeculativeBackend::Mtp:

@@ -360,7 +360,7 @@ def main(argv=None):
         )
         recipe = Recipe(model)
         _function(args.recipe)(model, recipe, sources)
-        if args.proposal:
+        if args.proposal and "proposal" not in model.components["text"]:
             add_official_proposal(recipe, ranking=args.ranking, rows=args.proposal_rows)
         if args.override:
             _function(args.override)(model, recipe, sources)
@@ -384,7 +384,7 @@ def main(argv=None):
         }
         if args.override:
             provenance["override"] = args.override
-        if args.proposal:
+        if args.proposal and "ranking" in model.components["text"].get("proposal", {"domain": "indexed"}):
             provenance["ranking"] = str(args.ranking)
         report = convert(
             model,

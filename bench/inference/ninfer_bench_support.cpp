@@ -350,8 +350,9 @@ std::string usage_text(std::string_view program) {
         << "  --spec <mtp|dflash|dflash2> speculative backend (default: none)\n"
         << "  --draft-tokens <n>         MTP 1..15; DFlash/DFlash2 1..15\n"
         << "  --draft-conf <0..1>         drop draft columns below this confidence (default 0)\n"
-        << "  --lm-head-draft             use the optimized proposal head; requires a speculative "
-           "backend\n"
+        << "  --proposal-head <full|optimized>  proposal head: full reuses the target output head, "
+           "optimized loads the artifact's Q4 draft head (default: full; legacy --lm-head-draft = "
+           "optimized)\n"
         << "  --device <id>               CUDA device ordinal (default: 0)\n"
         << "  --no-cuda-graph             use eager decode\n"
         << "  --profile-measured          bracket one measured repetition with CUDA profiler API\n"
@@ -432,7 +433,17 @@ BenchOptions parse_args(int argc, char** argv) {
         } else if (arg == "--draft-conf") {
             options.speculative.draft_conf =
                 static_cast<float>(std::atof(value("--draft-conf").c_str()));
+        } else if (arg == "--proposal-head") {
+            const std::string selected = value("--proposal-head");
+            if (selected == "full") {
+                options.speculative.proposal_head = ProposalHead::Full;
+            } else if (selected == "optimized") {
+                options.speculative.proposal_head = ProposalHead::Optimized;
+            } else {
+                throw std::invalid_argument("--proposal-head must be full or optimized");
+            }
         } else if (arg == "--lm-head-draft") {
+            // Legacy boolean spelling of --proposal-head optimized.
             options.speculative.proposal_head = ProposalHead::Optimized;
         } else if (arg == "--device") {
             options.device = parse_nonnegative(value("--device"), "device");

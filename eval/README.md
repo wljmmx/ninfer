@@ -36,7 +36,11 @@ The published Qwen3.6 reasoning runs retain their exact configurations in
 NVFP4 campaigns use their format-specific reasoning configurations and managed scripts documented
 below.
 
-[`configs/qwen3_6_35b_needle_haystack.yaml`](configs/qwen3_6_35b_needle_haystack.yaml)
+[`configs/qwen4_35b_a3b.yaml`](configs/qwen4_35b_a3b.yaml) adapts the upstream Qwen4-35B-A3B
+GPQA/AIME/IFBench/MMMU-Pro/ERQA/RealWorldQA/OpenAI-MRCR suites to this 4090 delivery line
+(`--max-concurrency` capped at 8, precision artifact for 262k, DFlash2 `--draft-tokens 7
+--proposal-head full`, thinking budgets 131072/98304/49152; long-context 524288 is not yet a
+published local gate). [`configs/qwen3_6_35b_needle_haystack.yaml`](configs/qwen3_6_35b_needle_haystack.yaml)
 defines the 35B-A3B Needle-in-a-Haystack profiles separately: `standard` preserves EvalScope's
 1K--32K, ten-length, ten-depth English/Chinese matrix (200 samples), while `native_long` evaluates
 the exact 64K, 128K, and safe 260K prompt profiles at eleven depths in both languages (66 samples).

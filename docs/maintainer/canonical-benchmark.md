@@ -175,3 +175,14 @@ K-quant prefill 内核为 AMD-only，官方 4090 社区成绩 4.8k。发布按"q
 
 与 2026-12-13 目标窗口（precision 6,929 / 84.1；q4native 12,169 / 184.0）相比整体低 ~4%：同一批
 二进制、门禁逐位不变，属于文档记录过的时钟窗口差异（§201 口径）。发布以两个窗口并列记录。
+
+## Proposal head (2026-12-14 round 14)
+
+Both delivery artifacts carry the full-vocabulary Q4 proposal head (`text.proposal={"domain":"full"}`,
+`proposal/head` [248320, 2048] `q4_g64_fp16` A16Only, 257.7 MiB). `--proposal-head full` (default)
+reuses the target output head and leaves it unloaded; `--proposal-head optimized` (legacy
+`--lm-head-draft`) selects it. MTP acceptance with `-p 128 -n 128 -r 1`: precision full 37.85 /
+18.07 / 12.99% vs optimized 39.66 / 22.22 / 16.02% at k=3/5/7; q4native full 34.95 / 22.87 / 16.50%
+vs optimized 35.33 / 21.71 / 15.60% (keep full on q4native). DFlash2 pack-native reads the full
+output head and is unchanged by `--proposal-head optimized` (identical acceptance); keep full for
+DFlash2. No-spec gates are unchanged (precision PPL 1.177825 / q4native 1.175399; 24-id exact).

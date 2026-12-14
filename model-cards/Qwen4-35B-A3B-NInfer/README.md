@@ -30,14 +30,14 @@ are one logical artifact split over two part files; there is no separate draft a
 
 | | |
 |---|---|
-| files | `qwen4_35b_a3b.ninfer` (23,965,705,728 B) + `qwen4_35b_a3b.ninfer.part-0001` (14,287,416,344 B) |
-| bytes | 38,253,122,072 (35.63 GiB) across the two parts |
-| sha256 | part 0000 `7a491ec98b7b4fe3302ea05732097757c327610afb2af3a4b92d0e44e808248c` |
-| | part 0001 `1013d57d7ebf2c5ab073fafde7e5720f7ba86a9af24e8cd8c5016cedcab6f807` |
-| container | v3, artifact id `d3866b8791e0416b89ce93f102c3cdf7` |
+| files | `qwen4_35b_a3b.ninfer` (23,965,705,728 B) + `qwen4_35b_a3b.ninfer.part-0001` (14,557,588,504 B) |
+| bytes | 38,523,294,232 (35.88 GiB) across the two parts |
+| sha256 | part 0000 `b5f863741f4a18866ce1aa5a13b85852137e8be813c54aeeb237a8b3f3979a15` |
+| | part 0001 `efbabb49d5d8406220fd4c8e2bd07e477f077bea512056d1f8f8dee4551c0f53` |
+| container | v3, artifact id `fcef89e4872d4717b24a0f51b4afdfe3` |
 | architecture | `Qwen4ExpForCausalLM` (`model_type: qwen4_exp_text`) |
 | name | `Qwen4-35B-A3B` |
-| components | text, vision, mtp, dflash2 |
+| components | text (incl. optional full-vocabulary Q4 proposal head), vision, mtp, dflash2 |
 
 Both parts must sit in the same directory; the loader resolves the sibling `.part-*` files from the
 main filename. Verify a downloaded pair with:
@@ -61,10 +61,10 @@ sha256sum --check SHA256SUMS
 | draft | DFlash2, 5 layers, block 8, taps 19/23/27/31/35, 7 draft tokens recommended (1-15) |
 | vision | `qwen4_vision`, depth 27, hidden 1,152, image 768, patch 16 |
 
-Inventory: 2 files / 1,230 objects / 1,223 tensors / 7 resources / 1,567 bindings. Formats: bf16 719,
-fp32 60, `ggml_iq4_nl` 2, `ggml_q4_k` 48, `ggml_q5_k` 48, `ggml_q6_k` 24, `ggml_q8_0` 9,
-`q6_g64_fp16` 1, `q4_g64_fp16` 54, `q5_g64_fp16` 85, `q8_g32_fp16` 173; layouts
-`contiguous_le_v1` 779, `ggml_block_v1` 131, `row_split_k128_v1` 313.
+Inventory: 2 files / 1,231 objects / 1,224 tensors / 7 resources / 1,568 bindings / 1,038 uses.
+Formats: bf16 719, fp32 60, `ggml_iq4_nl` 2, `ggml_q4_k` 48, `ggml_q5_k` 48, `ggml_q6_k` 24,
+`ggml_q8_0` 9, `q6_g64_fp16` 1, `q4_g64_fp16` 55, `q5_g64_fp16` 85, `q8_g32_fp16` 173; layouts
+`contiguous_le_v1` 779, `ggml_block_v1` 131, `row_split_k128_v1` 314.
 
 ## Conversion source
 
@@ -77,9 +77,14 @@ The conversion used `tools/qwen4exp/convert_gguf_to_ninfer.py` with the GGUF blo
 unchanged; the DFlash2 pack is embedded from `dflash2-q4_0.pack`, the MTP sidecar keeps its raw
 sidecar norms (raw convention for Qwen4-35B), and the vision tower is expanded from
 `mmproj-BF16.gguf` into `vision/...` tensors (Q6 patch, Q4 qkv, Q5 attention output, Q4/Q5 MLP,
-Q8 merger, BF16 direct tensors) so `--vision` runs the tower instead of degrading to text. `source.revision` in the
-manifest is `null`: the local downloads did not record repository revisions, and a guessed one would
-be worse than an empty one.
+Q8 merger, BF16 direct tensors) so `--vision` runs the tower instead of degrading to text. The text
+component also carries the optional full-vocabulary Q4 proposal head (`text.proposal = {"domain":
+"full"}`, `proposal/head` [248,320, 2,048] `q4_g64_fp16` A16Only, 257.7 MiB, uses
+`mtp/final_hidden` + `dflash2/final_hidden`): it is built from the dequantised source output head
+with a per-group 1D FP16 MSE scale search, and selected with `--proposal-head optimized` (legacy
+`--lm-head-draft`); the default `--proposal-head full` leaves it unloaded and reuses the target
+output head. `source.revision` in the manifest is `null`: the local downloads did not record
+repository revisions, and a guessed one would be worse than an empty one.
 
 ## Running it
 
@@ -148,16 +153,25 @@ Both draft components are present in the file and run from it directly. Measured
 sm_89 runtime (`ninfer_bench`, greedy); MTP with `-p 128 -n 64 -r 1`, DFlash2 below with both the
 1-token seed and a 2K prefill:
 
-| backend | draft window | acceptance | acceptance length | per-position |
-|---|---|---|---|---|
-| MTP | 3 | **39.53%** | 2.17 | [21,10,3] |
-| MTP | 5 | **24.11%** | 2.17 | [21,10,3,0,0] |
-| MTP | 7 | **17.44%** | 2.17 | [21,10,3,0,0,0,0] |
+MTP at `-p 128 -n 128 -r 1`, full output head vs the optimized full-vocabulary Q4 proposal head
+(`--proposal-head optimized` / legacy `--lm-head-draft`):
 
-The MTP numbers are the corrected conversion (2026-12-14): llama.cpp's `attn_q` carries q and the
-output gate as one head-interleaved parent, and the original artifact had been converted with global
-halves (PPL 14.09). After fixing the row order (PPL 1.18, 24-id above) MTP k=3 reaches 39.5%,
-matching the upstream Qwen4 MTP reference of 40.3%.
+| MTP head | draft window | acceptance | acceptance length (1 + acc*k) | decode out tok/s |
+|---|---|---|---|---|
+| full | 3 | 37.85% | 2.12 | 53.28 |
+| full | 5 | 18.07% | 1.90 | 32.94 |
+| full | 7 | 12.99% | 1.90 | 25.24 |
+| **optimized Q4** | 3 | **39.66%** | 2.19 | 57.16 |
+| **optimized Q4** | 5 | **22.22%** | 2.11 | 36.02 |
+| **optimized Q4** | 7 | **16.02%** | 2.12 | 27.76 |
+
+The optimized head improves the precision line's MTP acceptance (k=3 37.85→39.66%, k=5 18.07→
+22.22%, k=7 12.99→16.02%) and matches the upstream Qwen4 MTP reference of 40.3% within protocol
+differences. The earlier table (k=3 39.53%/k=5 24.11%/k=7 17.44%, AL 2.17, `-n 64`, full head) used
+the shorter n=64 protocol; it is kept here only as the historical corrected-conversion record.
+The MTP numbers are after the corrected q|gate row order (llama.cpp's `attn_q` carries q and the
+output gate as one head-interleaved parent; global halves gave PPL 14.09). 24-id with MTP optimized
+is bit-identical to the no-spec gate above.
 
 DFlash2 runs from the artifact's own DF2P v1 pack (no derived file), with the upstream drafter kernels
 ported. The block is no longer limited to the trained eight rows: a true 16-row block (anchor + 15
@@ -165,7 +179,11 @@ masks) runs draft windows up to 15, with the trained rows 0..7 bit-identical. On
 k=3 23.87% (AL 1.71), k=5 19.62%, k=7 14.65%; without context the extra rows are out-of-distribution,
 so k=12/15 stay at AL 1.92 there. On a real 2K prefill the wide block pays off: k=7 AL 7.53 (98.2%),
 k=12 **AL 8.53** (70.2%), k=15 **AL 8.53** (58.0%, all 15 positions accept), versus MTP k=7 AL 3.46
-on the same protocol. No-spec gates on this artifact: PPL 1.177825 and the 24-id above.
+on the same protocol. The pack-native drafter reads the full output head, so `--proposal-head
+optimized` does not change DFlash2 acceptance (measured k=3 23.87% and k=12 8.19% identical to
+full); DFlash2 therefore keeps the default `--proposal-head full`, matching upstream's recommendation
+for DFlash2 on the 24 GB card class. No-spec gates on this artifact: PPL 1.177825 and the 24-id
+above; MTP-optimized 24-id is also exact.
 
 Vision now runs from expanded tower tensors: `--vision` boots with the image tower enabled (no
 `[vision] ... disabled` warning); a 128x128 test image request returned `White` in 1.2 s (media

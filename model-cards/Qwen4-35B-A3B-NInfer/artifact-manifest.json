@@ -3,9 +3,9 @@
   "schema_version": 2,
   "artifact": {
     "filename": "qwen4_35b_a3b.ninfer",
-    "bytes": 38253122072,
+    "bytes": 38523294232,
     "container_version": 3,
-    "artifact_id": "d3866b8791e0416b89ce93f102c3cdf7",
+    "artifact_id": "fcef89e4872d4717b24a0f51b4afdfe3",
     "architecture": "Qwen4ExpForCausalLM",
     "name": "Qwen4-35B-A3B",
     "components": [
@@ -18,12 +18,12 @@
       {
         "filename": "qwen4_35b_a3b.ninfer",
         "bytes": 23965705728,
-        "sha256": "7a491ec98b7b4fe3302ea05732097757c327610afb2af3a4b92d0e44e808248c"
+        "sha256": "b5f863741f4a18866ce1aa5a13b85852137e8be813c54aeeb237a8b3f3979a15"
       },
       {
         "filename": "qwen4_35b_a3b.ninfer.part-0001",
-        "bytes": 14287416344,
-        "sha256": "1013d57d7ebf2c5ab073fafde7e5720f7ba86a9af24e8cd8c5016cedcab6f807"
+        "bytes": 14557588504,
+        "sha256": "efbabb49d5d8406220fd4c8e2bd07e477f077bea512056d1f8f8dee4551c0f53"
       }
     ]
   },
@@ -45,7 +45,21 @@
     "converter_repository": "https://github.com/wljmmx/ninfer",
     "tool": "tools/qwen4exp/convert_gguf_to_ninfer.py --text <shard1> <shard2> --shard-gb 30",
     "payload": "GGML quantisation blocks carried verbatim (ggml_q4_k / q5_k / q6_k / q8_0 / iq4_nl); no re-quantisation. Vision tower expanded from mmproj-BF16.gguf (Q6 patch / Q4 qkv / Q5 output / Q4+Q5 MLP / Q8 merger, BF16 direct tensors); MTP sidecar raw norms kept raw (engine norm_unit_offset=false for Qwen4-35B).",
-    "draft_carry": "tools/artifact/carry.py (RadixArk DFlash2 pack)"
+    "draft_carry": "tools/artifact/carry.py (RadixArk DFlash2 pack)",
+    "proposal_head": {
+      "domain": "full",
+      "rows": 248320,
+      "format": "q4_g64_fp16",
+      "layout": "row_split_k128_v1",
+      "activation_policy": "A16Only",
+      "object_bytes": 270172160,
+      "uses": [
+        "mtp/final_hidden",
+        "dflash2/final_hidden"
+      ],
+      "quantizer": "1D FP16 MSE per-group scale (grouped_mse equivalent), built from the dequantised GGUF output head",
+      "note": "optional for MTP/DFlash2; --proposal-head optimized (legacy --lm-head-draft) selects it; default full reuses text.output_head; DFlash2 pack-native uses the full head"
+    }
   },
   "geometry": {
     "num_hidden_layers": 40,
@@ -127,11 +141,11 @@
   },
   "inventory": {
     "files": 2,
-    "objects": 1230,
-    "tensors": 1223,
+    "objects": 1231,
+    "tensors": 1224,
     "resources": 7,
-    "bindings": 1567,
-    "uses": 1036,
+    "bindings": 1568,
+    "uses": 1038,
     "formats": {
       "bf16": 719,
       "fp32": 60,
@@ -140,7 +154,7 @@
       "ggml_q5_k": 48,
       "ggml_q6_k": 24,
       "ggml_q8_0": 9,
-      "q4_g64_fp16": 54,
+      "q4_g64_fp16": 55,
       "q5_g64_fp16": 85,
       "q6_g64_fp16": 1,
       "q8_g32_fp16": 173
@@ -148,11 +162,11 @@
     "layouts": {
       "contiguous_le_v1": 779,
       "ggml_block_v1": 131,
-      "row_split_k128_v1": 313
+      "row_split_k128_v1": 314
     },
     "bytes": {
-      "payload": 38252655128,
-      "file": 38253122072
+      "payload": 38522827288,
+      "file": 38523294232
     }
   }
 }

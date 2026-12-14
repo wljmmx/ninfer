@@ -181,3 +181,16 @@ out1024 71.4 s）。
 - q4native（`!ggml_expert_banks`）且 c>1：prefill chunk 一律 ≤2048（`NINFER_ALLOW_BIG_PREFILL_CHUNK=1` 可覆盖）；
 - 同条件下 auto 物理 StateImage 8→4（`NINFER_STATE_IMAGE_DEVICE_SLOTS` 可覆盖；stable 仍 2）。
 建议：262k/长 prompt 用 precision；q4native 用于短/中上下文（或降 `--max-context`/并发/关不用的 vision/spec）。
+
+## 7. 2026-12-14 22:xx 更新：proposal head 已落地
+
+两条 35B 产物现在都带 full-vocab Q4 proposal head（`text.proposal={"domain":"full"}`；`proposal/head`
+[248320,2048] q4_g64 A16Only，用 `--proposal-head optimized` 或 legacy `--lm-head-draft` 选择；默认
+`--proposal-head full` 用全量头）。因此 §2.2 表中“`--lm-head-draft` 目前被丢弃（无 text.proposal）”
+已过时：precision 的 MTP k=3/5/7 接受率从 full 的 37.85/18.07/12.99% 提升到 **39.66/22.22/16.02%**；
+q4native 上 optimized 与 full 基本持平（35.33/21.71/15.60 vs 34.95/22.87/16.50%），建议 q4native
+继续用 full；DFlash2 pack-native 读全量头，full/optimized 接受率完全相同，保持 full。
+控制台现在提供 `--proposal-head full|optimized`；无 `--spec` 或无 `text.proposal` 时自动丢弃 optimized
+并写 note。另：q4native 的投机 greedy 输出与 no-spec 在 24 token 内不全逐位（full/optimized 都如此），
+precision 逐位一致；见台账 §307.4。stable/auto/24GB 保护仍按 §6。
+

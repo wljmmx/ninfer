@@ -178,8 +178,9 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         const auto& proposal = reader.directory().component("text").proposal;
         if (!proposal) {
             throw artifact::ArtifactError(
-                "selected proposal head (--lm-head-draft) is absent from this artifact: it carries "
-                "no text.proposal component; drop --lm-head-draft to use the full output head");
+                "selected proposal head (--proposal-head optimized / legacy --lm-head-draft) is "
+                "absent from this artifact: it carries no text.proposal component; use "
+                "--proposal-head full (or drop --lm-head-draft) to reuse the full output head");
         }
         out->weights.proposal = loading::bind_proposal(bindings, *proposal, text, options,
                                                        out->resources.public_token_count);

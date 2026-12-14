@@ -1,0 +1,209 @@
+schema_version: 1
+
+# Qwen4-35B-A3B capability configuration, adapted from upstream Neroued/ninfer's
+# eval/configs/qwen4_35b_a3b.yaml to this 4090/sm_89 delivery line. The upstream file targets a
+# Blackwell NVFP4/FP8 artifact and 16/24 concurrent lanes; this line ships an UD-Q4_K_XL precision
+# artifact (streamed experts) and a q4native artifact (resident experts), caps --max-concurrency at 8,
+# and has no --ple-placement / --linear-state-dtype / --memory-headroom flags. Dataset choices,
+# sampling, repeats and the thinking budgets follow the upstream suite.
+#
+# Service start (precision line is the long-context / 262k line; q4native is for short/medium
+# context: at 262k it overcommits the 24 GB card, see docs/maintainer/qwen4-a3b-release-notes.md):
+#
+#   R:\infer-release\ninfer-serve.exe R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer ^
+#     --host 127.0.0.1 --port 11438 --model-id qwen4-35b-a3b ^
+#     --max-context 262144 --max-concurrency 8 --prefill-chunk 4096 ^
+#     --kv-dtype fp8 --kv-capacity auto --kv-residency-slack-mib auto --kv-evict auto ^
+#     --wddm-evictable-budget --spec dflash2 --draft-tokens 7 --proposal-head full ^
+#     --thinking-budget 131072 --default-max-tokens 163840 --preserve-thinking
+#
+# For the MTP arm, use `--spec mtp --draft-tokens 3 --proposal-head optimized` (or the legacy
+# `--lm-head-draft`); DFlash2 keeps --proposal-head full (the pack-native drafter uses the full
+# output head; upstream also recommends full for DFlash2 on the 24 GB / RTX 5090 class).
+# `--kv-dtype rk4v4` is the 262k-safe alternative used by the release console; fp8 is the upstream
+# quality parity choice. At 262k the 24 GB card relies on KV host tiering; stable mode
+# (`--controller-mode stable`) is the host-backed fallback when KV will not fit Device.
+#
+# Stage B (vision) uses --max-context 163840 and --no-prefix-reuse; Stage C (long context) targets
+# 262144-524288 tokens on a single lane. 262144 is the verified gate; 524288 fits the artifact's
+# 1M native context and local host KV budget but has not been published as a local gate yet.
+
+targets:
+  qwen4_text_c8:
+    protocol: openai_chat
+    base_url: http://127.0.0.1:11438/v1
+    model: qwen4-35b-a3b
+    max_concurrency: 8
+    request:
+      timeout_seconds: 86400
+      retries: 2
+      retry_interval_seconds: 10
+
+  qwen4_vision_c8:
+    protocol: openai_chat
+    base_url: http://127.0.0.1:11438/v1
+    model: qwen4-35b-a3b
+    max_concurrency: 8
+    request:
+      timeout_seconds: 86400
+      retries: 2
+      retry_interval_seconds: 10
+
+  qwen4_long_c1:
+    protocol: openai_chat
+    base_url: http://127.0.0.1:11438/v1
+    model: qwen4-35b-a3b
+    max_concurrency: 1
+    request:
+      timeout_seconds: 86400
+      retries: 2
+      retry_interval_seconds: 10
+
+suites:
+  # Daily-config quick check:
+  # --vision --kv-dtype fp8 --max-context 262144 --prefill-chunk 4096 --wddm-evictable-budget
+  # --spec dflash2 --draft-tokens 7 --proposal-head full --max-concurrency 8 --max-pending-requests 16
+  gpqa_quick:
+    jobs:
+      - id: gpqa_diamond_quick
+        backend: evalscope
+        dataset: gpqa_diamond
+        target: qwen4_text_c8
+        repeats: 1
+        generation: &official_thinking_seeded
+          temperature: 1.0
+          top_p: 0.95
+          top_k: 20
+          presence_penalty: 0.0
+          frequency_penalty: 0.0
+          max_tokens: 131072
+          seed: 42
+          extra_body:
+            min_p: 0.0
+        backend_args: &backend
+          seed: 42
+          few_shot_num: 0
+          judge_strategy: rule
+          dataset_hub: modelscope
+
+  # Stage A (text reasoning + instruction):
+  # --no-vision --kv-dtype fp8 --max-context 262144 --prefill-chunk 4096 --wddm-evictable-budget
+  # --thinking-budget 131072 --default-max-tokens 163840 --preserve-thinking
+  # --spec dflash2 --draft-tokens 7 --proposal-head full --max-concurrency 8 --max-pending-requests 16
+  text_full:
+    jobs:
+      - id: gpqa_diamond
+        backend: evalscope
+        dataset: gpqa_diamond
+        target: qwen4_text_c8
+        repeats: 4
+        generation: &official_thinking_independent
+          temperature: 1.0
+          top_p: 0.95
+          top_k: 20
+          presence_penalty: 0.0
+          frequency_penalty: 0.0
+          max_tokens: 163840
+          # Omit API seed so repeated samples draw independently.
+          extra_body:
+            min_p: 0.0
+        backend_args: *backend
+
+      - id: aime26
+        backend: evalscope
+        dataset: aime26
+        target: qwen4_text_c8
+        repeats: 3
+        generation: *official_thinking_independent
+        backend_args: *backend
+
+      - id: aime25
+        backend: evalscope
+        dataset: aime25
+        target: qwen4_text_c8
+        repeats: 3
+        generation: *official_thinking_independent
+        backend_args: *backend
+
+      - id: ifbench
+        backend: evalscope
+        dataset: ifbench
+        target: qwen4_text_c8
+        repeats: 1
+        generation:
+          <<: *official_thinking_seeded
+          max_tokens: 163840
+        backend_args: *backend
+
+  # Stage B (multimodal vision):
+  # --vision --kv-dtype fp8 --max-context 163840 --prefill-chunk 4096 --wddm-evictable-budget
+  # --no-prefix-reuse --thinking-budget 98304 --spec dflash2 --draft-tokens 7 --proposal-head full
+  # --max-concurrency 8 --max-pending-requests 16
+  mmmu_pro:
+    jobs:
+      - &mmmu_pro_job
+        id: mmmu_pro
+        backend: evalscope
+        dataset: mmmu_pro
+        target: qwen4_vision_c8
+        repeats: 1
+        generation: &official_vision
+          <<: *official_thinking_seeded
+          max_tokens: 131072
+        backend_args:
+          <<: *backend
+          dataset_args:
+            extra_params:
+              dataset_format: standard (10 options)
+
+  multimodal_full:
+    jobs:
+      - *mmmu_pro_job
+
+      - id: erqa
+        backend: evalscope
+        dataset: erqa
+        target: qwen4_vision_c8
+        repeats: 1
+        generation: *official_vision
+        backend_args: *backend
+
+      - id: real_world_qa
+        backend: evalscope
+        dataset: real_world_qa
+        target: qwen4_vision_c8
+        repeats: 1
+        generation: *official_vision
+        backend_args: *backend
+
+  # Stage C (long-context 262K-524K):
+  # --no-vision --kv-dtype fp8 --max-context 524288 --prefill-chunk 4096 --wddm-evictable-budget
+  # --no-prefix-reuse --thinking-budget 49152 --spec dflash2 --draft-tokens 7 --proposal-head full
+  # --max-concurrency 1 --max-pending-requests 4
+  long_context:
+    jobs:
+      - id: openai_mrcr
+        backend: evalscope
+        dataset: openai_mrcr
+        target: qwen4_long_c1
+        repeats: 1
+        generation:
+          <<: *official_thinking_seeded
+          max_tokens: 65536
+        backend_args:
+          <<: *backend
+          dataset_args:
+            extra_params:
+              needle_count: [8]
+              min_context_size: 262144
+              max_context_size: 524288
+
+runtime:
+  max_parallel_jobs: 1
+  runs_dir: .agent-tmp/qwen4-35b-eval/runs
+  progress:
+    enabled: true
+    refresh_seconds: 2
+    heartbeat_seconds: 60
+  samples:
+    retention: all

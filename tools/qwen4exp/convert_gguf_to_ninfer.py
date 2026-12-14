@@ -1277,7 +1277,13 @@ def filter_uses(uses: list, components: dict, bound=()) -> list:
     known = set(bound)
     out = []
     for u in uses:
-        if u["parameter"].split("/")[0] not in comps or u["input"].split("/")[0] not in comps:
+        # The proposal head lives inside the text component (`text.proposal`) but its binding is
+        # named `proposal/...` (upstream spelling), so its first path segment is not a component
+        # name: resolve it against the text component that declares the proposal domain.
+        pcomp = u["parameter"].split("/")[0]
+        if pcomp == "proposal" and "proposal" in components.get("text", {}):
+            pcomp = "text"
+        if pcomp not in comps or u["input"].split("/")[0] not in comps:
             continue
         if known and u["parameter"] not in known:
             continue
@@ -1708,6 +1714,76 @@ def quantize_q4_row_split(values) -> bytes:
     return encode_q4_row_split(codes, scale[:, :, 0].astype(np.float16), rows, width)
 
 
+def quantize_q4_row_split_mse(values, row_chunk: int = 4096) -> bytes:
+    """q4_g64 / row_split with a per-group MSE-optimal binary16 scale (upstream `grouped_mse`).
+
+    The full-vocabulary Q4 proposal head is built from the source output head; abs-max scales let a
+    single outlier pin the step for its whole 64-value group. Here each group scores a few scales
+    (abs-max, shrunken abs-max and two fixed-point updates of sum(x*k)/sum(k*k)) in the stored
+    binary16 arithmetic and keeps the one with the smallest squared reconstruction error. Codes are
+    rounded against that stored scale, so the byte-level encoder is unchanged.
+    """
+    values = np.ascontiguousarray(values, dtype=np.float32)
+    rows, width = values.shape
+    groups = width // 64
+    if groups * 64 != width:
+        raise ValueError(f"q4 groups of 64 do not divide width {width}")
+    blocks = values.reshape(rows, groups, 64)
+    codes = np.empty((rows, groups, 64), dtype=np.int8)
+    scales = np.empty((rows, groups), dtype=np.float16)
+    min_subnormal = np.float16(2.0 ** -24)
+
+    def canonical(candidate, amax):
+        scale16 = candidate.astype(np.float16)
+        under = (scale16 == 0) & (amax > 0)
+        if under.any():
+            scale16 = scale16.copy()
+            scale16[under] = min_subnormal
+        return scale16
+
+    for begin in range(0, rows, row_chunk):
+        end = min(rows, begin + row_chunk)
+        x = blocks[begin:end]
+        amax = np.abs(x).max(axis=2)
+        safe = np.where(amax > 0, amax, 1.0).astype(np.float32)
+        base = safe / 7.0
+        candidates = [base * factor for factor in (1.0, 0.95, 0.90, 0.85, 0.80, 1.05)]
+        scale = base
+        for _ in range(2):
+            k = np.clip(np.rint(x / scale[:, :, None]), -8, 7).astype(np.float32)
+            numer = (x * k).sum(axis=2)
+            denom = (k * k).sum(axis=2)
+            updated = np.where(denom > 0, numer / np.where(denom > 0, denom, 1.0), scale)
+            candidates.append(updated.astype(np.float32))
+            scale = updated.astype(np.float32)
+        best_mse = None
+        best_codes = None
+        best_scales = None
+        for candidate in candidates:
+            s16 = canonical(candidate, amax)
+            s32 = s16.astype(np.float32)
+            inv = np.where(s32 > 0, 1.0 / np.where(s32 > 0, s32, 1.0), 0.0).astype(np.float32)
+            k = np.clip(np.rint(x * inv[:, :, None]), -8, 7).astype(np.int8)
+            recon = k.astype(np.float32) * s32[:, :, None]
+            mse = ((x - recon) ** 2).sum(axis=2)
+            if best_mse is None:
+                best_mse, best_codes, best_scales = mse, k, s16
+            else:
+                better = mse < best_mse
+                best_mse = np.where(better, mse, best_mse)
+                best_codes = np.where(better[:, :, None], k, best_codes)
+                best_scales = np.where(better, s16, best_scales)
+        zero = amax == 0
+        if zero.any():
+            best_codes = best_codes.copy()
+            best_scales = best_scales.copy()
+            best_codes[zero] = 0
+            best_scales[zero] = np.float16(0.0)
+        codes[begin:end] = best_codes
+        scales[begin:end] = best_scales
+    return encode_q4_row_split(codes, scales, rows, width)
+
+
 def quantize_q8_row_split(values) -> bytes:
     """Encode a float matrix as `q8_g32_fp16` / `row_split_k128_v1`.
 
@@ -1736,15 +1812,18 @@ def quantize_q8_row_split(values) -> bytes:
                             "q8_g32_fp16", (rows, width))
 
 
-def reencode_text_head(objs: list) -> list:
-    """Encode the LM head as `q5_g64_fp16` / `row_split_k128_v1`.
+def reencode_text_head(objs: list) -> tuple:
+    """Encode the LM head as `q5_g64_fp16` / `row_split_k128_v1` and return its dequantised values.
 
     `ops::linear_topk` - the top-k head path the speculative decoder uses - implements four head
     profiles and the GGUF block formats are none of them ("unsupported head profile (qtype=14 ...)").
     The reference artifact stores this head as q5 row-split, which is the profile the engine runs, so
-    the values are dequantised from the source and re-encoded at the same 5 bits.
+    the values are dequantised from the source and re-encoded at the same 5 bits. The same values
+    feed the optional full-vocabulary Q4 proposal head (`build_proposal_head`), so the head is read
+    and dequantised once.
     """
     import gguf
+    head_values = None
     for obj in objs:
         if obj.id != "text.output.weight":
             continue
@@ -1755,12 +1834,36 @@ def reencode_text_head(objs: list) -> list:
         qtype = gguf.GGMLQuantizationType[obj.src_type]
         values = gguf.quants.dequantize(np.frombuffer(raw, dtype=np.uint8), qtype)
         values = np.asarray(values, dtype=np.float32).reshape(rows, cols)
+        head_values = values
         payload = quantize_q5_row_split(values)
         obj.blob = payload
         obj.bytes = len(payload)
         obj.fmt = "q5_g64_fp16"
         obj.layout = "row_split_k128_v1"
-    return objs
+    return objs, head_values
+
+
+def build_proposal_head(head_values, components: dict, bindings: dict) -> tuple:
+    """Add the optional full-vocabulary Q4 proposal head (upstream `--proposal` parity).
+
+    `text.proposal = {"domain": "full"}` + `proposal/head` [vocab, hidden] q4_g64/A16Only + one Use
+    per draft final-hidden input (`mtp/final_hidden`, `dflash2/final_hidden`). `--proposal-head
+    optimized` (legacy `--lm-head-draft`) reads this head; the default `full` leaves it unloaded.
+    For Qwen4 the head covers the complete vocabulary (all 248,320 rows; no ranking, no token_ids).
+    """
+    rows, width = int(head_values.shape[0]), int(head_values.shape[1])
+    payload = quantize_q4_row_split_mse(head_values)
+    obj = Obj(id="proposal.head", kind="tensor", shape=[rows, width], fmt="q4_g64_fp16",
+              layout="row_split_k128_v1", src=None, src_offset=0, bytes=len(payload),
+              blob=payload)
+    bindings["proposal/head"] = {"object": "proposal.head"}
+    components["text"]["proposal"] = {"domain": "full"}
+    uses = []
+    for comp in ("mtp", "dflash", "dflash2"):
+        if comp in components:
+            uses.append({"parameter": "proposal/head", "input": f"{comp}/final_hidden",
+                         "activation_policy": "A16Only"})
+    return [obj], uses
 
 
 def override_shared_expert(objs: list, reference: str) -> int:
@@ -2825,6 +2928,9 @@ def main() -> int:
     ap.add_argument("--native-experts", action="store_true",
                     help="re-encode the routed experts from GGML blocks to q4_g64/q5_g64 "
                          "row_split_k128_v1 (the decode MoE fast path)")
+    ap.add_argument("--no-proposal", action="store_true",
+                    help="do not add the full-vocabulary Q4 proposal head (default: add it when "
+                         "mtp/dflash2 is present; --proposal-head optimized selects it)")
     args = ap.parse_args()
 
     if args.requant_one:
@@ -2893,7 +2999,8 @@ def main() -> int:
         mtp_uses = mtp_uses_from_text(text_uses_for_mtp, 3)
     text_objs, bindings = merge_stacked_pairs(text_objs, bindings)
     # The head has to be the row-split q5 profile `linear_topk` implements (see reencode_text_head).
-    text_objs = reencode_text_head(text_objs)
+    # The dequantised head values are kept for the optional Q4 proposal head built below.
+    text_objs, head_values = reencode_text_head(text_objs)
     # After the merge, so the a|b control parent is permuted as one 96-row object rather than as two
     # halves that the merge would then copy verbatim.
     apply_gdn_tiling(text_objs, text_cfg, text_cfg.get("layer_types", []))
@@ -2974,6 +3081,18 @@ def main() -> int:
             if args.draft_config_from:
                 config = load_component_config(args.draft_config_from, name)
             components[name] = {"config": config, "target": "text"}
+    # Full-vocabulary Q4 proposal head (optional at load time: `--proposal-head optimized` reads it,
+    # the default `full` leaves it unloaded). Added when a draft head is present, matching upstream's
+    # --proposal recipe for Qwen4; the head is [vocab, hidden] q4_g64/A16Only with MSE scales.
+    proposal_objs = []
+    proposal_uses = []
+    if (not args.no_proposal and head_values is not None
+            and any(c in components for c in ("mtp", "dflash2"))):
+        proposal_objs, proposal_uses = build_proposal_head(head_values, components, bindings)
+        objs += proposal_objs
+        print(f"proposal head: {proposal_objs[0].shape} q4_g64 A16Only, "
+              f"{proposal_objs[0].bytes/2**20:.1f} MiB, uses "
+              f"{', '.join(u['input'] for u in proposal_uses)}")
     # Resources: from the same model's artifact when one exists, otherwise synthesised from the GGUF
     # (an artifact without them cannot be loaded at all).
     synthesised = {} if args.resources_from else build_resources(read_metadata(source(args.text[0])), text_cfg)
@@ -3016,16 +3135,18 @@ def main() -> int:
             filter_uses(
                 ([u for u in load_uses(args.uses_from)
                   if u["parameter"].split("/")[0] == "text" and u["input"].split("/")[0] == "text"]
-                 if args.uses_from else []) + mtp_uses + vision_uses,
+                 if args.uses_from else []) + mtp_uses + vision_uses + proposal_uses,
                 components, set(bindings)),
             bindings)
-        if (args.uses_from or args.mtp_sidecar or args.vision_mmproj) else [],
+        if (args.uses_from or args.mtp_sidecar or args.vision_mmproj or proposal_uses) else [],
         "files": files,
         "metadata": {"name": str(read_metadata(source(args.text[0])).get("general.name", "Qwen3.8-Flash-Next")),
                      "source": "gguf", "payload_bytes": payload_bytes},
         "provenance": {
             "converter": "tools/qwen4exp/convert_gguf_to_ninfer.py",
             "note": "GGML encodings preserved verbatim: format=ggml_<type>, layout=ggml_block_v1",
+            **({"proposal_head": "full-vocabulary q4_g64_fp16 A16Only (1D FP16 MSE scales)"}
+               if proposal_uses else {}),
             "sources": [{"path": p, "bytes": os.path.getsize(p)} for p in sources],
         },
     }
