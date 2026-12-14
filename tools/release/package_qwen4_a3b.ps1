@@ -1,0 +1,97 @@
+# Assemble the Qwen4-35B-A3B (A3B) delivery folder beside the 27B product release.
+#
+#   powershell -File tools\release\package_qwen4_a3b.ps1 -Root R:\infer-a3b-preview
+#   powershell -File tools\release\package_qwen4_a3b.ps1 -Root <dir> -WithChecksums
+#
+# The folder holds the three programs an operator runs, the release notes snapshot and a manifest.
+# The model artifacts themselves (tens of GiB) stay where they are: the manifest names them, records
+# their size, and (with -WithChecksums) their SHA256, so a delivery is reproducible without copying
+# the weights twice on the same drive.
+param(
+    [Parameter(Mandatory = $true)][string]$Root,
+    [string]$Repo = '',
+    [string]$Build = '',
+    [switch]$WithChecksums,
+    [string]$PrecisionArtifact = 'R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer',
+    [string]$NativeArtifact = 'R:\model\qwen4_35b_a3b\_wtest\qwen4_35b_a3b_q4native.ninfer',
+    [string]$LoopAdapter = 'R:\model\qwen4_35b_a3b\looped\Qwen4-35B-A3B-Loop.safetensors'
+)
+$ErrorActionPreference = 'Stop'
+function Write-NoBom([string]$path, [string]$text) {
+    [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))
+}
+if (-not $Repo) {
+    $here = Split-Path -Parent $MyInvocation.MyCommand.Path
+    $Repo = (Resolve-Path (Join-Path $here '..\..')).Path
+}
+if (-not $Build) { $Build = Join-Path $Repo 'build-win' }
+
+# A stale executable is worse than no release: refuse when any source file is newer than ninfer.exe.
+$exe = Join-Path $Build 'apps\ninfer.exe'
+if (-not (Test-Path $exe)) { throw "missing build output: $exe" }
+$exeTime = (Get-Item $exe).LastWriteTimeUtc
+$newest = Get-ChildItem (Join-Path $Repo 'src') -Recurse -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Extension -in '.cpp', '.cu', '.cuh', '.h', '.hpp' } |
+    Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+if ($newest -and $newest.LastWriteTimeUtc -gt $exeTime) {
+    throw "build is older than $($newest.FullName); rebuild before packaging"
+}
+
+$programs = @('ninfer.exe', 'ninfer-serve.exe', 'ninfer_bench.exe')
+
+if (-not (Test-Path $Root)) { New-Item -ItemType Directory -Path $Root | Out-Null }
+foreach ($name in $programs) {
+    $candidates = @(
+        (Join-Path $Build ("apps\" + $name)),
+        (Join-Path $Build ("bench\" + $name)),
+        (Join-Path $Build ("apps\" + ($name -replace '_', '-'))),
+        (Join-Path $Build ("bench\" + ($name -replace '_', '-')))
+    )
+    $source = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $source) { throw "cannot locate $name under $Build" }
+    # Keep each program's own file name: ninfer_bench.exe is what the harness calls.
+    Copy-Item $source (Join-Path $Root (Split-Path -Leaf $source)) -Force
+}
+
+# The release notes are the verified snapshot, not a fresh measurement: packaging never measures.
+$docs = Join-Path $Root 'docs'
+if (-not (Test-Path $docs)) { New-Item -ItemType Directory -Path $docs | Out-Null }
+$bench = Join-Path $Repo 'docs\maintainer\canonical-benchmark.md'
+if (Test-Path $bench) { Copy-Item $bench (Join-Path $docs 'canonical-benchmark.md') -Force }
+$releaseNotes = Join-Path $Repo 'docs\maintainer\qwen4-a3b-release-notes.md'
+if (Test-Path $releaseNotes) { Copy-Item $releaseNotes (Join-Path $docs 'release-notes.md') -Force }
+
+function Get-Sha([string]$path) {
+    if (-not (Test-Path $path)) { return $null }
+    return (Get-FileHash -Algorithm SHA256 -Path $path).Hash.ToLowerInvariant()
+}
+$artifacts = @(
+    @{ role = 'precision'; path = $PrecisionArtifact },
+    @{ role = 'q4native';  path = $NativeArtifact },
+    @{ role = 'loop_adapter'; path = $LoopAdapter }
+)
+$entries = @()
+foreach ($a in $artifacts) {
+    $entry = [ordered]@{ role = $a.role; path = $a.path; exists = (Test-Path $a.path) }
+    if ($entry.exists) {
+        $entry.bytes = (Get-Item $a.path).Length
+        if ($WithChecksums) { $entry.sha256 = Get-Sha $a.path }
+    }
+    $entries += ,$entry
+}
+$manifest = [ordered]@{
+    product   = 'ninfer (Strata port, Qwen4-35B-A3B)'
+    target    = 'Windows x86_64, CUDA sm_89 (RTX 4090 24 GB)'
+    builtUtc  = $exeTime.ToString('o')
+    programs  = $programs
+    artifacts = $entries
+    notes     = @(
+        'no environment variables are needed for the default paths',
+        'loop: the adapter is opt-in at startup (NINFER_LOOP_ADAPTER); runtime depth switches through POST /control/loop',
+        'the canonical benchmark snapshot in docs/ states which goals are met; numbers are warm-bench medians'
+    )
+}
+Write-NoBom (Join-Path $Root 'manifest.json') ($manifest | ConvertTo-Json -Depth 6)
+Write-Host ("packaged: {0}" -f $Root)
+Write-Host ("  programs: {0}" -f ($programs -join ', '))
+foreach ($e in $entries) { Write-Host ("  {0}: {1}" -f $e.role, $e.path) }

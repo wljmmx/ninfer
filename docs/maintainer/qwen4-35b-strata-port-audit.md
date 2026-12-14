@@ -9762,3 +9762,18 @@ release 工具链现状：`tools/release/package_windows_release.ps1`（产品�
 校验和、loop adapter 引用、`docs/maintainer/canonical-benchmark.md` 快照。
 
 **9k 决策未定前不发布**；本轮把核验结果固化，待决策后一条命令即可打包。
+
+## 278. Qwen4 A3B 打包入口脚本落地（round 278）
+
+新增 `tools/release/package_qwen4_a3b.ps1`（与 27B 产品打包并列，不改动既有脚本）：
+
+- 校验构建新鲜度（任何源文件新于 `ninfer.exe` 直接拒绝打包）；
+- 复制三个产品程序：`ninfer.exe`、`ninfer-serve.exe`、`ninfer_bench.exe`（bench 保留自带文件名，
+  因为 harness 以 `ninfer_bench.exe` 调用）；
+- 复制 `docs/maintainer/canonical-benchmark.md` 快照；若存在 release notes 也一并复制；
+- 生成 `manifest.json`：产品/目标平台、构建时间、程序列表、三支 artifact 的路径/大小，
+  `-WithChecksums` 时附 SHA256（避免同盘重复拷贝 20+ GiB 权重）；
+- 已 dry-run 到 `R:\tmp\a3b-package-preview`：三个 exe + canonical-benchmark.md + manifest 全部生成，
+  manifest 记录 precision 23,965,591,040 B、q4native 21,029,565,952 B、loop adapter 147,355,424 B。
+
+发布动作本身仍等待 9k 路线决策（用户指令：全部目标达成后 release）。
