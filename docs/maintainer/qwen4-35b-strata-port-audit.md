@@ -9454,3 +9454,24 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
   - 候选设计（下轮实施）：kCols=32、2 列块 × 2 路由块的 4-warp 映射 + 双缓冲 xs，目标 smem ≈45 KiB、
     2 CTA/SM。
 - 当前交付数值：6.68–6.91k（窗口相关），距 9k 仍有 ~30% 差距。
+
+## 263. 2-CTA/SM 内核变体（kCols=32，rt32）实现与实测（负结果，默认关闭）（round 263）
+
+- 新增 `gate_up_mma16_rt32_kernel<GT>`（128 线程、4 warp：2 路由块 × 2 列块，kCols=32、kRoutes=32）：
+  - smem = (32+32+32)×264×2B = **50,688 B ≈ 49.5 KiB** → 2 CTA/SM；
+  - 去掉了 rt 的 meta staging（rt/tk 数组），x staging 时直接 `order[base+r]/top_k` 现算，
+    每 super-pass 少一次同步与 2 KB smem；
+  - 每路由累加顺序不变（K 块升序、相同 f16 值）→ 与 rt 内核**逐位一致**（实测 24-id 相同）；
+  - 环境开关 `NINFER_GGML_GROUPED_MMA16_RT32=1`，默认关闭。
+- 同会话 bench（warm，pp4096）：
+
+| 路径 | pp4096 t/s |
+|---|---|
+| 默认（RT） | 6,531 |
+| 显式 RT 环境 | 6,641 |
+| **rt32** | **6,326**（-3~5%，不及 RT） |
+
+- 分析：2 CTA/SM 的占用收益被"列 tile 减半导致 CTA 数翻倍、x staging 与权重解码的重复工作增加"
+  抵消；当前 rt 内核的 kCols=64 单 CTA 反而是更优解。
+- 结论：rt32 保留为实验分支（默认关闭，不进入交付路径）；9k 需另寻方向（如把 x staging 与权重
+  解码真正流水化、或按 P4 的 KQ packed 路径优化）。
