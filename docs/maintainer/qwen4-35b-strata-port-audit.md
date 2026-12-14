@@ -9560,3 +9560,30 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
   或用 stream-ordered 同步点修正；在此之前以 `NINFER_PARTITION`（host 段）与 `[moe-time]`（MoE GPU）
   两组数据为准。
 - 已知可信预算：MoE GPU ~380 ms、块 wall ~620 ms、host 提交 ~370–470 ms（与 GPU 重叠）。
+
+## 269. prefill 内核 bank-conflict 假设排除（round 269）
+
+对 `gate_up_mma16_rt_kernel` 的 f16 行 stride 做 padding 扫描（同会话 warm bench pp4096）：
+
+| stride padding | pp4096 t/s |
+|---|---|
+| **+8（当前）** | **6,682** |
+| +16 | 6,627 |
+| +32 | 6,529 |
+| 0 | launch/运行失败（16B 对齐要求） |
+
+结论：+8 padding 已是最优，**bank conflict 假设排除**；微调参数空间确实已穷尽。
+
+### 内核重写设计（下一步实施）
+
+目标：把 gate/up（及 down）从"每 kb 逐 pass 两次同步"改成标准 GEMM 流水化形态，同时保持**逐位一致**：
+
+- 逐位一致的唯一约束是每个输出元素的 **K 累加顺序**（升序 16 值步长、同 f16 值）；tile 形状、CTA 划分、
+  warp 分配都可以改而不破坏它；
+- 设计草案：CTA = (expert, 64 列, 64-route 组)；8 warps（2 路由块 × 4 列块）；A/B 以 `cp.async`
+  4 级流水进 smem（B 由 K-quant 现场解码后写 smem，A 由 bf16→f16 转换后写 smem），K 循环内不再逐 pass
+  同步；权重解码与 mma 用 warp 特化（4 producer warps + 4 consumer，或 8+8 双 CTA 组）分离；
+- 预期：消除每 kb 9 次 `__syncthreads` 的暴露，把有效算力从 ~1.4 TFLOP/s 提升到 5–10 TFLOP/s
+  （550 GFLOP/4K → MoE 从 380 ms 降到 60–110 ms），是 9k 的唯一可行路径；
+- 实现顺序：先做 gate/up 的 K-流水版（opt-in 环境开关 + 24-id 逐位校验），再套用到 down；
+  期间默认路径保持不变。
