@@ -9531,3 +9531,20 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
 | host 提交 | ~400–470 ms（与 GPU 重叠） | 去掉逐层 route 回读同步（device 侧 dispatch）→ 才能 graph 化 |
 
 结论不变：9k 需要"GPU 内核 + host 提交"两条同时动，属于专项工程；当前 6.6–6.9k 稳定。
+
+## 267. 4K prefill 逐层 wall 与分段（round 267）
+
+`NINFER_STAGE_TIMING=1`（热 chunk，4096 columns）实测：
+
+- 每层 host wall ≈ **14.6–15.6 ms**（mixer 4.2–7.9 + ffn 6.9–10.4），40 层 ≈ 610 ms 与 block wall 一致；
+- ffn 段里 **shared=9.4/10.2/7.3 ms**（即为 `shared_activation` 路径占比；route/ensure/mask/device/cpu 全 0，
+  说明当前 prefill 完全走 shared 合并路径）；
+- MoE GPU 事件计时 ≈9.4 ms/layer，与 ffn host 段基本重合 → GPU 工作量受限；
+- 剩余 **≈6 ms/layer（~240 ms/4K）在 mixer 段**（QSA attention / GDN / PLE apply / post-combine），
+  下一步需要 GPU 侧子段计时（现有 `NINFER_LAYER_GPU` 只在 decode graph capture 下记录事件，prefill 不记录）。
+
+### 下一步（两件并行）
+
+1. 给 prefill 加 GPU 事件探针：layer 边界的 `layer_gpu` 扩展为“非 capture 时也记录并在 chunk 末尾报告”，
+   并在 mixer 内记录 ple/attn/post 三个边界 → 定位 6 ms/layer 的构成；
+2. 根据定位结果选点优化（QSA prefill attention kernel / GDN scan / PLE apply），与 MoE 流水化并行推进。
