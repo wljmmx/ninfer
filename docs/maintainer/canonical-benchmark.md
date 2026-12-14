@@ -166,3 +166,12 @@ upstream decode_mv / fused prefill kernel families rather than a configuration c
 本机已达上限（台账 §276）；9.4k/12k 来自 int8/A8 的 q4native 线（数值契约不同）；上游 CUDA 的
 K-quant prefill 内核为 AMD-only，官方 4090 社区成绩 4.8k。发布按"q4native 12.1k / precision 6.7k"
 两条线分别记录（见 `qwen4-a3b-release-notes.md`）。
+### 7. 2026-12-14 发布窗口复测（release build）
+
+| artifact | pp4096 | tg128 |
+|---|---|---|
+| precision | 6,635–6,647 | 81.6 |
+| q4native | 11,498–11,650 | 177.6–178.4 |
+
+与 2026-12-13 目标窗口（precision 6,929 / 84.1；q4native 12,169 / 184.0）相比整体低 ~4%：同一批
+二进制、门禁逐位不变，属于文档记录过的时钟窗口差异（§201 口径）。发布以两个窗口并列记录。
