@@ -10215,3 +10215,44 @@ k=3 的 39.5% 已接近上游 Qwen4 MTP 参考 **40.3%**（3090，window 4）。
 - 模型卡已更新新门禁：PPL **1.177825**、24-id
   `760 1156 369 30506 1092 7701 310 381 449 23513 5020 883 2548 286 2414 2512 328 48 16451 19 12 18 20 33`，
   precision part SHA `eeb80bc6…25e31`；q4native PPL 1.175297。
+
+## 294. 发布包含控制台 + DFlash2 pack-native 完成 + MTP 尾部 teacher-forcing 读数（2026-12-14 round 5）
+
+### 294.1 发布包加入网页控制台
+
+`tools/release/package_qwen4_a3b.ps1` 现在把 `tools\console`（`console.html`、`lcache_console.py` 代理、
+`console.cmd` 启动器、README）复制到 `<release>\console\`，manifest 增加 `console` 字段；同时修正了
+manifest 的 part 发现逻辑：按 v3 entry 目录 JSON 的实际 `files` 列表打包（precision 引用
+`qwen4_35b_a3b_v2.ninfer.part-0001`，不再误收未被引用的 `qwen4_35b_a3b.ninfer.part-0001`）。
+重打了 `R:\infer-release`（含 3 程序 + DLL + docs + **console**），并冒烟：
+- 包内 `infer.exe` 24-id = 修正后基线（`760 1156 369 30506 … 20 33`）；
+- 包内 `infer-serve.exe` + `console\lcache_console.py`：首页 200（151,192 B）、
+  `GET /api/control/state` 200（控制面可用）。
+启动方式：`console\console.cmd http://127.0.0.1:<serve端口>`，浏览器开 `http://127.0.0.1:8099/`。
+
+### 294.2 DFlash2：直接移植上游 DF2P pack loader 完成（原产物，无派生产物）
+
+- 上游 kernels（`engine/src/kernels/cuda/dflash2.cu` + headers）在 sm_89 构建通过；新增
+  `src/ops/dflash2/`（pack 解析/上传/context/block/select 主机驱动 + pdl host）；load/decode 管线按
+  `resource/dflash2/pack` 自动选择 pack-native，Flash-Next 参数式路径保持原分支。
+- 原产物加载行：`[dflash2] pack-native drafter: hidden=2048 layers=5 taps=5 heads=16/2 inter=6144
+  window=2048 rank=256`；不再需要 `_wtest` 派生产物。
+- 曲线（修正后原产物，-p128 -n128 -r1，fp8 KV）：
+  k=3 **23.87%**/AL 1.71/[34,16,3]；k=5 **19.62%**/AL 1.95/[33,17,8,2,2]；k=7 **14.65%**/AL 1.98；
+  k=12/15 按 DF2P 固定 8 行（anchor+7 mask）钳到 7（stderr 提示），这是参考实现的固定窗口设计。
+- 门禁（原产物 no-spec）逐位：24-id 如上、PPL **1.177825**。
+- 质量差距：上游参考 AL≈4.66；本 port 的 target argmax 在 draft 分布中的 rank 中位数 8/19/23，
+  draft top-16 命中率 57%/40%/31%，说明 drafter 运行正确但上下文略噪；后续优先做 tap A/B 与
+  proposal head 的 A16/Q8_1 对拍。
+
+### 294.3 MTP 尾部 teacher-forcing 读数
+
+- 加大样本（k=5，n=256，126 rounds）修正后的 per-position：**[82,41,13,2,0]**，即条件接受率
+  p0≈65%、p1≈50%、p2≈32%、p3≈15%（尾部不是硬 0，之前零是样本小）。k=7 同为 [82,41,13,2,0,...]。
+- 新增诊断 `NINFER_MTP_ALIGN_PROBE`：用 alignment pass（draft block 直接跑在 target 的
+  pre-final frame 上，即 teacher-forcing 视角）的每列 proposal 与 target argmax 对比。当前读数
+  存在列映射偏移（c0 22/126 而链式 first-draft 82/126），先把映射修正（col j 对应 target[j+1]）
+  再判断；已确认不是“接受内核只支持到 3”之类硬限制。
+- 结论：尾部衰减符合 MTP 自条件链的概率衰减（与 27B 同 bench 的 [15,11,5,2,0] 形态一致），
+  暂未发现可修 bug；要显著抬尾部需要模型/格式层面的改动（proposal head parity 或训练式长链），
+  不在本轮可验证范围。teacher-forcing 探针已留在树中供下一步精确定位。

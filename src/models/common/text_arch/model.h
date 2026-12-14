@@ -51,6 +51,13 @@ public:
 
     [[nodiscard]] const FrontendResources& resources() const noexcept { return resources_; }
 
+    // The artifact's `resource/dflash2/pack` object when the dflash2 component is the upstream DF2P
+    // pack (the pack-native drafter reads it through host_bytes()). Absent for the parameter-based
+    // Flash-Next DFlash2 component.
+    [[nodiscard]] const std::optional<artifact::ObjectHandle>& dflash2_pack() const noexcept {
+        return dflash2_pack_;
+    }
+
     [[nodiscard]] const InstanceInfo& info() const noexcept { return info_; }
 
     // V10-14: the model's cold-start expert prior for one text block, as the calibration states it
@@ -73,7 +80,7 @@ private:
                                                     const StartupObserver*);
     Model(Config config, LoadOptions options, ModelWeights weights, std::vector<BoundWeight> bound,
           FrontendResources resources, InstanceInfo info, ExpertPriorityTable expert_priority,
-          artifact::MaterializedArtifact backing);
+          std::optional<artifact::ObjectHandle> dflash2_pack, artifact::MaterializedArtifact backing);
 
     // Destroy all borrowers before backing. The caller keeps DeviceContext alive through cleanup.
     artifact::MaterializedArtifact backing_;
@@ -83,6 +90,7 @@ private:
     std::vector<BoundWeight> bound_;
     FrontendResources resources_;
     InstanceInfo info_;
+    std::optional<artifact::ObjectHandle> dflash2_pack_;
     // V10-14: resolved once at load (the artifact's table, overlaid by an explicit override) and read
     // per layer where the expert stream is built. Never mutated afterwards.
     ExpertPriorityTable expert_priority_;

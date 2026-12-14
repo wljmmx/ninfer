@@ -22,6 +22,7 @@ struct LoadPlan::Impl {
     std::int32_t ple_eos         = -1;
     bool experts_per_object      = false;
     ExpertPriorityTable expert_priority;
+    std::optional<artifact::ObjectHandle> dflash2_pack;
 };
 
 LoadPlan::LoadPlan(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -55,6 +56,10 @@ const std::shared_ptr<const ple::TableSource>& LoadPlan::ple_table() const {
 }
 
 std::int32_t LoadPlan::ple_eos() const { return impl_->ple_eos; }
+
+const std::optional<artifact::ObjectHandle>& LoadPlan::dflash2_pack() const {
+    return impl_->dflash2_pack;
+}
 
 LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     auto out     = std::make_unique<LoadPlan::Impl>();
@@ -137,15 +142,34 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     loading::Bindings bindings(binder);
     bindings.stream_experts = options.stream_experts;
     bindings.expert_host_copy = options.expert_host_copy;
+    // DFlash2 has two artifact encodings: the parameter-based component the Flash-Next drafter reads
+    // (`dflash2/...` tensors), and the upstream DF2P v1 pack embedded as the component's `pack`
+    // resource. The pack route binds no draft weights at all: the pack-native drafter in ops/dflash2
+    // owns them, and the resource's host bytes are kept for it. Resolve which one before any binding,
+    // because the pack route also owns its head's final-hidden use.
+    if (out->config.draft && out->config.draft->dflash2) {
+        const std::string component(options.speculative_component());
+        const auto& companion = reader.directory().component(component);
+        const auto pack       = companion.resources.find("pack");
+        if (pack != companion.resources.end()) {
+            out->config.draft->pack_native = true;
+            out->dflash2_pack              = binder.resource(component, "pack");
+            std::fprintf(stderr,
+                         "[dflash2] %s: DF2P pack artifact, the pack-native drafter runs it\n",
+                         component.c_str());
+            std::fflush(stderr);
+        }
+    }
+    const bool masked_draft_head_use = !(out->config.draft && out->config.draft->pack_native);
     const auto& text  = out->config.text;
-    out->weights.text = loading::bind_text(bindings, text, options);
+    out->weights.text = loading::bind_text(bindings, text, options, masked_draft_head_use);
     if (out->config.vision) {
         out->weights.vision = loading::bind_vision(bindings, *out->config.vision, text);
     }
     if (out->config.mtp) {
         out->weights.mtp = loading::bind_mtp(bindings, text, out->weights.text);
     }
-    if (out->config.draft) {
+    if (out->config.draft && !out->config.draft->pack_native) {
         out->weights.draft =
             loading::bind_draft(bindings, *out->config.draft, text, out->weights.text,
                                 std::string(options.speculative_component()));
@@ -207,7 +231,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
     auto model = std::unique_ptr<Model>(new Model(
         std::move(data->config), data->options, std::move(data->weights), std::move(bound),
         std::move(data->resources), std::move(data->info), std::move(data->expert_priority),
-        std::move(backing)));
+        std::move(data->dflash2_pack), std::move(backing)));
     return model;
 }
 

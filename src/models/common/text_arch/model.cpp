@@ -7,10 +7,12 @@ namespace ninfer::models::text_arch {
 
 Model::Model(Config config, LoadOptions options, ModelWeights weights,
              std::vector<BoundWeight> bound, FrontendResources resources, InstanceInfo info,
-             ExpertPriorityTable expert_priority, artifact::MaterializedArtifact backing)
+             ExpertPriorityTable expert_priority, std::optional<artifact::ObjectHandle> dflash2_pack,
+             artifact::MaterializedArtifact backing)
     : backing_(std::move(backing)), config_(std::move(config)), options_(options),
       weights_(std::move(weights)), bound_(std::move(bound)), resources_(std::move(resources)),
-      info_(std::move(info)), expert_priority_(std::move(expert_priority)) {}
+      info_(std::move(info)), dflash2_pack_(dflash2_pack),
+      expert_priority_(std::move(expert_priority)) {}
 
 Model::~Model() = default;
 

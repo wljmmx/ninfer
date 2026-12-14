@@ -105,7 +105,7 @@ private:
 [[nodiscard]] BlockWeights bind_block(Bindings& bindings, const TextConfig& config,
                                       const std::string& prefix, MixerKind mixer);
 [[nodiscard]] TextWeights bind_text(Bindings& bindings, const TextConfig& config,
-                                    const LoadOptions& options);
+                                    const LoadOptions& options, bool masked_draft_head_use);
 [[nodiscard]] VisionWeights bind_vision(Bindings& bindings, const VisionConfig& config,
                                         const TextConfig& target);
 [[nodiscard]] MtpWeights bind_mtp(Bindings& bindings, const TextConfig& config,

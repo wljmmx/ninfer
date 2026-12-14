@@ -105,3 +105,12 @@ artifact is likewise two parts (32,802,166,040 B in total). Copy both parts of a
   writes, and the SSD tier directory works on the non-PLE artifact. An intermittent
   `cudaErrorIllegalAddress` was seen once on Qwen3.8-Flash-Next with bounded-window paging and has not
   reproduced in eight consecutive runs (recorded as a watch item in the audit ledger).
+
+## Release contents: web console (2026-12-14)
+
+The release folder now carries the web console in `console\` (`console.html`, `lcache_console.py`,
+`console.cmd`, README). Start `ninfer-serve.exe` first, then `console\console.cmd http://127.0.0.1:<port>`
+and open http://127.0.0.1:8099/ . The console proxies controller state/mode, KV freeze, loop toggles and
+request monitoring to the packaged engine; it is served from the package, no repo checkout needed.
+
+Corrected gates in this release: 24-id `760 1156 369 30506 1092 7701 310 381 449 23513 5020 883 2548 286 2414 2512 328 48 16451 19 12 18 20 33`, PPL 1.177825 (precision), 1.175297 (q4native).

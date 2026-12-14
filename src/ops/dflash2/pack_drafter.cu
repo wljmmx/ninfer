@@ -1,0 +1,765 @@
+// See pack_drafter.h. The kernel layer is a verbatim vendored copy of Strata origin/main
+// (engine/src/kernels/cuda/dflash2.cu, engine 0.1.79); this file is the host driver, ported from
+// engine/src/core/dflash2.cpp but stripped to the paths this engine uses: one stream, no CUDA
+// graphs, no ring log/rebuild, no deferred or async context, no tree mode, no layer splits, no
+// target-head MMVQ (the head runs through our own linear_topk) and single-sequence only.
+#include "ops/dflash2/pack_drafter.h"
+
+#include "ops/dflash2/strata/kernels/dflash2.hpp"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cinttypes>
+#include <climits>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+namespace ninfer::dflash2 {
+namespace {
+
+namespace kernels = ::strata::kernels;
+
+constexpr int kRows   = kernels::kDf2Rows;   // 8 (anchor + 7 masks)
+constexpr int kDrafts = kRows - 1;           // 7
+constexpr int kRing   = 2064;                // ring slots per layer (window 2048 + slack)
+constexpr int kMaxLayers = 8;
+
+void check_cuda(const char* what) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        throw std::runtime_error(std::string("dflash2 pack: ") + what + ": " +
+                                 cudaGetErrorString(e));
+    }
+}
+
+int align_up(int value, int alignment) { return (value + alignment - 1) / alignment * alignment; }
+
+// ---- our-side conversion kernels (layouts differ from the reference's because the engine owns the
+// block embedding, the head and the proposal tensors) ----------------------------------------------
+
+// BF16 [tap_width, n] (tap dim fastest) -> FP32 [n][tap_width].
+__global__ void taps_to_f32_kernel(const __nv_bfloat16* src, float* dst, int tap_width, int n) {
+    const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + threadIdx.x;
+    const int total = tap_width * n;
+    if (i >= total) { return; }
+    const int row = i / tap_width;
+    const int d   = i - row * tap_width;
+    dst[i] = __bfloat162float(src[d + static_cast<std::int64_t>(tap_width) * row]);
+}
+
+// BF16 [hidden, rows] (hidden dim fastest) -> FP32 [rows][hidden]. The block's embedding.
+__global__ void embed_to_f32_kernel(const __nv_bfloat16* src, float* dst, int hidden, int rows) {
+    const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + threadIdx.x;
+    const int total = hidden * rows;
+    if (i >= total) { return; }
+    const int row = i / hidden;
+    const int c   = i - row * hidden;
+    dst[i] = __bfloat162float(src[c + static_cast<std::int64_t>(hidden) * row]);
+}
+
+// FP32 final-normed rows [rows][hidden] (row r is block row r+1) -> BF16 [hidden, rows] (hidden
+// fastest), the head's input layout.
+__global__ void normed_to_head_kernel(const float* src, __nv_bfloat16* dst, int hidden, int rows) {
+    const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + threadIdx.x;
+    const int total = hidden * rows;
+    if (i >= total) { return; }
+    const int row = i / hidden;
+    const int c   = i - row * hidden;
+    dst[c + static_cast<std::int64_t>(hidden) * row] = __float2bfloat16_rn(src[i]);
+}
+
+// The block's meta: positions[s..s+7] and the anchor token, read from our device tensors.
+__global__ void block_meta_kernel(const std::int32_t* anchor_tok, const std::int32_t* block_pos0,
+                                  std::int32_t* block_pos, std::int32_t* meta) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) { return; }
+    const std::int32_t anchor = *anchor_tok;
+    const std::int32_t s      = *block_pos0;
+    for (int i = 0; i < kRows; ++i) { block_pos[i] = s + i; }
+    meta[16] = anchor;   // df2_select's prev0
+    meta[17] = s;        // the attention's anchor position
+}
+
+// The block's input ids: anchor, then seven masks.
+__global__ void block_ids_kernel(const std::int32_t* anchor_tok, std::int32_t mask_token,
+                                 std::int32_t* ids) {
+    if (threadIdx.x >= kRows || blockIdx.x != 0) { return; }
+    ids[threadIdx.x] = threadIdx.x == 0 ? *anchor_tok : mask_token;
+}
+
+// Candidate-fastest [top_k, rows] -> row-fastest [rows][top_k] (the reference's selector layout).
+__global__ void unary_rows_f32_kernel(const float* src, float* dst, int top_k, int rows) {
+    const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + threadIdx.x;
+    if (i >= top_k * rows) { return; }
+    const int r = i % top_k;
+    const int row = i / top_k;
+    dst[i] = src[r + static_cast<std::int64_t>(top_k) * row];
+}
+
+__global__ void unary_rows_i32_kernel(const std::int32_t* src, std::int32_t* dst, int top_k,
+                                      int rows) {
+    const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + threadIdx.x;
+    if (i >= top_k * rows) { return; }
+    const int r = i % top_k;
+    const int row = i / top_k;
+    dst[i] = src[r + static_cast<std::int64_t>(top_k) * row];
+}
+
+// The accept op's proposal distribution: one-hot at the picked candidate (greedy rows).
+__global__ void proposal_q_kernel(const std::int32_t* unary_ids, const std::int32_t* drafts,
+                                  float* proposal_q, int top_k, int rows) {
+    const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + threadIdx.x;
+    if (i >= top_k * rows) { return; }
+    const int r   = i % top_k;
+    const int row = i / top_k;
+    proposal_q[i] = unary_ids[i] == drafts[row] ? 1.0f : 0.0f;
+}
+
+struct Tensor {
+    std::string name;
+    std::string dtype;
+    int rows  = 0;
+    int cols  = 0;
+    std::uint64_t off   = 0;
+    std::uint64_t bytes = 0;
+};
+
+} // namespace
+
+struct PackDrafter::Impl {
+    Geometry g;
+    std::vector<Tensor> tensors;
+    std::uint8_t* blob_ = nullptr;
+    std::uint64_t blob_bytes_ = 0;
+    int device_ = -1;
+    bool q4_ = false;
+    bool ring_bf16_ = false;
+
+    int epoch_ = 0;
+    bool started_ = false;
+    int64_t next_pos_ = -1;
+
+    // device buffers (the reference's alloc() set, minus the target-head ones)
+    std::int32_t* meta_       = nullptr;   // 32
+    std::int32_t* epoch_dev_  = nullptr;   // 1
+    std::int32_t* pos_        = nullptr;   // kRows: the block's positions
+    std::int8_t* xqp_         = nullptr;
+    float* xdp_               = nullptr;
+    std::int8_t* xqc_         = nullptr;
+    float* xdc_               = nullptr;
+    float* rt_ctx_            = nullptr;   // 2 * kRows * 128: context table, then block table
+    double* rope_inv_         = nullptr;   // 64
+    float* fcy_               = nullptr;
+    float* h_                 = nullptr;
+    float* xn_                = nullptr;
+    float* xc_                = nullptr;
+    float* dyn_               = nullptr;
+    float* q_                 = nullptr;
+    float* qn_                = nullptr;
+    float* k_                 = nullptr;
+    float* v_                 = nullptr;
+    float* kblk_              = nullptr;
+    float* ao_                = nullptr;
+    float* o_                 = nullptr;
+    float* gate_              = nullptr;
+    float* up_                = nullptr;
+    float* mlp_               = nullptr;
+    float* part_              = nullptr;
+    float* fn_                = nullptr;
+    float* hsel_              = nullptr;
+    float* taps_f32_          = nullptr;
+    float* unary_rows_        = nullptr;
+    std::int32_t* unary_tok_rows_ = nullptr;
+    std::int32_t* out_tok_    = nullptr;
+    float* out_prob_          = nullptr;
+    float* pair_scratch_      = nullptr;
+    void* kring_[kMaxLayers]  = {};
+    void* vring_[kMaxLayers]  = {};
+    void* kring_c_[kMaxLayers] = {};   // context-update view of the same rings
+    void* vring_c_[kMaxLayers] = {};
+    std::int64_t* tag_        = nullptr;
+    void* tmp_                = nullptr;   // upload scratch
+
+    [[nodiscard]] const Tensor& find(const std::string& name) const {
+        for (const Tensor& t : tensors) {
+            if (t.name == name) { return t; }
+        }
+        throw std::runtime_error("dflash2 pack: tensor " + name + " is missing");
+    }
+    [[nodiscard]] const float* f32(const std::string& name) const {
+        const Tensor& t = find(name);
+        if (t.dtype != "f32") { throw std::runtime_error("dflash2 pack: " + name + " is not f32"); }
+        return reinterpret_cast<const float*>(blob_ + t.off);
+    }
+
+    template <class T>
+    void dev(T** p, std::size_t n) {
+        if (cudaMalloc(reinterpret_cast<void**>(p), n * sizeof(T)) != cudaSuccess) {
+            throw std::runtime_error("dflash2 pack: the drafter's buffers do not fit in VRAM");
+        }
+    }
+
+    void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs,
+              int ncols, cudaStream_t stream, const std::int8_t* xq, const float* xd,
+              bool prefer_tc) {
+        kernels::Df2Mat mats[3];
+        int n = 0;
+        int n_in = 0;
+        auto o = outs.begin();
+        for (const char* name : names) {
+            const Tensor& t = find(name);
+            mats[n] = kernels::Df2Mat{blob_ + t.off, *o++, t.rows, t.dtype == "q4_0"};
+            if (n == 0) { n_in = t.cols; }
+            ++n;
+        }
+        kernels::df2_gemm(mats, n, xq, xd, n_in, ncols, stream, prefer_tc);
+    }
+
+    // Records one chunk (<= kRows rows) of context in the rings: fc, hidden_norm, then the K/V.
+    void record_context(const float* taps_chunk, const std::int32_t* positions, int n,
+                        cudaStream_t stream) {
+        const int tap_n = g.taps_width();
+        kernels::df2_quant_rows(taps_chunk, tap_n, n, xqc_, xdc_, stream);
+        gemm({"fc.weight"}, {fcy_}, n, stream, xqc_, xdc_, /*prefer_tc=*/true);
+        kernels::df2_rms_quant(fcy_, f32("hidden_norm.weight"), nullptr, n, g.hidden, g.eps, xqc_,
+                               xdc_, stream);
+        for (int l = 0; l < g.layers; ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            const std::string kp = p + "self_attn.k_proj.weight";
+            const std::string vp = p + "self_attn.v_proj.weight";
+            gemm({kp.c_str(), vp.c_str()}, {k_, v_}, n, stream, xqc_, xdc_, /*prefer_tc=*/true);
+            if (ring_bf16_) {
+                kernels::df2_kv_ring_bf16(k_, v_, f32(p + "self_attn.k_norm.weight"), positions,
+                                          rt_ctx_, static_cast<std::uint16_t*>(kring_[l]),
+                                          static_cast<std::uint16_t*>(vring_[l]), kRing, n,
+                                          g.kv_heads, g.eps, stream, tag_, epoch_dev_);
+            } else {
+                kernels::df2_kv_ring(k_, v_, f32(p + "self_attn.k_norm.weight"), positions,
+                                     rt_ctx_, static_cast<float*>(kring_[l]),
+                                     static_cast<float*>(vring_[l]), kRing, n, g.kv_heads, g.eps,
+                                     stream, tag_, epoch_dev_);
+            }
+        }
+    }
+};
+
+PackDrafter::PackDrafter() : impl_(std::make_unique<Impl>()) {}
+
+PackDrafter::~PackDrafter() {
+    Impl& i = *impl_;
+    auto fr = [](void* p) {
+        if (p != nullptr) { cudaFree(p); }
+    };
+    fr(i.blob_);
+    fr(i.meta_);
+    fr(i.epoch_dev_);
+    fr(i.pos_);
+    fr(i.xqp_);
+    fr(i.xdp_);
+    fr(i.xqc_);
+    fr(i.xdc_);
+    fr(i.rt_ctx_);
+    fr(i.rope_inv_);
+    fr(i.fcy_);
+    fr(i.h_);
+    fr(i.xn_);
+    fr(i.xc_);
+    fr(i.dyn_);
+    fr(i.q_);
+    fr(i.qn_);
+    fr(i.k_);
+    fr(i.v_);
+    fr(i.kblk_);
+    fr(i.ao_);
+    fr(i.o_);
+    fr(i.gate_);
+    fr(i.up_);
+    fr(i.mlp_);
+    fr(i.part_);
+    fr(i.fn_);
+    fr(i.hsel_);
+    fr(i.taps_f32_);
+    fr(i.unary_rows_);
+    fr(i.unary_tok_rows_);
+    fr(i.out_tok_);
+    fr(i.out_prob_);
+    fr(i.pair_scratch_);
+    fr(i.tag_);
+    fr(i.tmp_);
+    for (int l = 0; l < kMaxLayers; ++l) {
+        fr(i.kring_[l]);
+        fr(i.vring_[l]);
+    }
+}
+
+const Geometry& PackDrafter::geometry() const { return impl_->g; }
+
+bool PackDrafter::load(std::span<const std::byte> pack, int device, cudaStream_t stream,
+                       std::string& err) {
+    Impl& i = *impl_;
+    try {
+        if (pack.size() < 12) { throw std::runtime_error("the pack is shorter than its header"); }
+        const auto* bytes = reinterpret_cast<const std::uint8_t*>(pack.data());
+        if (std::memcmp(bytes, "DF2P", 4) != 0) {
+            throw std::runtime_error("not a DF2P pack");
+        }
+        std::uint32_t version = 0, index_len = 0;
+        std::memcpy(&version, bytes + 4, 4);
+        std::memcpy(&index_len, bytes + 8, 4);
+        if (version != 1) { throw std::runtime_error("not a DF2P v1 pack"); }
+        if (pack.size() < 12ull + index_len) { throw std::runtime_error("the pack's index is cut short"); }
+        const std::string index(reinterpret_cast<const char*>(bytes + 12), index_len);
+        const std::uint64_t data_off = 12ull + index_len;
+
+        int block = kRows, conv_kernel = 2, top_k = kernels::kDf2TopK;
+        std::uint64_t total = 0;
+        for (std::size_t p = 0; p < index.size();) {
+            const std::size_t q = index.find('\n', p);
+            if (q == std::string::npos) { break; }
+            const std::string line = index.substr(p, q - p);
+            p = q + 1;
+            char a[256], b[64], c[256];
+            long long v1, v2, v3, v4;
+            if (std::sscanf(line.c_str(), "cfg %63s %255s", b, c) == 2) {
+                const std::string key = b;
+                if (key == "hidden") { i.g.hidden = std::atoi(c); }
+                else if (key == "layers") { i.g.layers = std::atoi(c); }
+                else if (key == "heads") { i.g.q_heads = std::atoi(c); }
+                else if (key == "kv_heads") { i.g.kv_heads = std::atoi(c); }
+                else if (key == "head_dim") { i.g.head_dim = std::atoi(c); }
+                else if (key == "inter") { i.g.intermediate = std::atoi(c); }
+                else if (key == "window") { i.g.window = std::atoi(c); }
+                else if (key == "rope_theta") { i.g.rope_theta = static_cast<float>(std::atof(c)); }
+                else if (key == "eps") { i.g.eps = static_cast<float>(std::atof(c)); }
+                else if (key == "conv_kernel") { conv_kernel = std::atoi(c); }
+                else if (key == "block") { block = std::atoi(c); }
+                else if (key == "top_k") { top_k = std::atoi(c); }
+                else if (key == "conv_group") { i.g.group = std::atoi(c); }
+                else if (key == "rank") { i.g.rank = std::atoi(c); }
+                else if (key == "mask_token") { i.g.mask_token = std::atoi(c); }
+                else if (key == "vocab") { i.g.vocab = std::atoll(c); }
+                else if (key == "taps") {
+                    i.g.taps.clear();
+                    for (const char* r = c; *r != '\0';) {
+                        i.g.taps.push_back(std::atoi(r));
+                        while (*r != '\0' && *r != ',') { ++r; }
+                        if (*r == ',') { ++r; }
+                    }
+                }
+            } else if (std::sscanf(line.c_str(), "t %255s %63s %lld %lld %lld %lld", a, b, &v1, &v2,
+                                   &v3, &v4) == 6) {
+                if (v1 < 1 || v1 > INT_MAX || v2 < 1 || v2 > INT_MAX || v3 < 0 || v3 % 256 != 0 ||
+                    v4 <= 0) {
+                    throw std::runtime_error(std::string("invalid tensor dimensions or offset for ") + a);
+                }
+                Tensor t;
+                t.name = a;
+                t.dtype = b;
+                t.rows = static_cast<int>(v1);
+                t.cols = static_cast<int>(v2);
+                t.off = static_cast<std::uint64_t>(v3);
+                t.bytes = static_cast<std::uint64_t>(v4);
+                i.tensors.push_back(t);
+                total = std::max(total, t.off + t.bytes);
+            }
+        }
+        i.g.block = block;
+        i.g.top_k = top_k;
+        auto sorted_taps = i.g.taps;
+        std::sort(sorted_taps.begin(), sorted_taps.end());
+        if ((!sorted_taps.empty() && sorted_taps.front() < 0) ||
+            std::adjacent_find(sorted_taps.begin(), sorted_taps.end()) != sorted_taps.end()) {
+            throw std::runtime_error("target tap layers must be distinct and nonnegative");
+        }
+        const int N = i.g.hidden, L = i.g.layers, NH = i.g.q_heads, NKV = i.g.kv_heads;
+        if (i.tensors.empty() || i.g.taps.empty() || L < 1 || L > kMaxLayers ||
+            i.g.head_dim != kernels::kDf2Hd || NH < 4 || NH % 4 || NKV < 1 ||
+            (NH / 4) % NKV || N < 512 || N > 3072 || N % 512 || i.g.intermediate <= 0 ||
+            i.g.intermediate % 512 || i.g.group <= 0 || N % i.g.group ||
+            i.g.conv_stride() % 16 || i.g.window < 1 || i.g.window > kRing - 16 ||
+            conv_kernel != 2 || block != kRows || top_k != kernels::kDf2TopK || i.g.rank != 256 ||
+            i.g.vocab <= 0 || i.g.vocab > INT_MAX || i.g.mask_token < 0 ||
+            i.g.mask_token >= i.g.vocab) {
+            throw std::runtime_error("unsupported DF2P geometry");
+        }
+        if (pack.size() < data_off + total) {
+            throw std::runtime_error("the pack is shorter than its index says");
+        }
+        // Index checks (what tiling and the GEMMs assume), mirroring upstream load().
+        for (const Tensor& t : i.tensors) {
+            const bool quant = t.dtype == "q4_0" || t.dtype == "q8_0";
+            const std::uint64_t ne = static_cast<std::uint64_t>(t.rows) *
+                                     static_cast<std::uint64_t>(t.cols);
+            const bool book = t.name.find("_codebook") != std::string::npos;
+            if ((quant && !book && (t.cols % 512 || t.rows % 16)) || (quant && t.cols % 32) ||
+                t.bytes != (quant ? ne / 32 * (t.dtype == "q4_0" ? 18 : 34)
+                                  : ne * (t.dtype == "bf16" ? 2 : 4))) {
+                throw std::runtime_error("invalid storage size or tile shape for " + t.name);
+            }
+        }
+        auto matrix = [&](const std::string& name, int rows, int cols) {
+            const Tensor& t = i.find(name);
+            if ((t.dtype != "q8_0" && t.dtype != "q4_0") || t.rows != rows || t.cols != cols) {
+                throw std::runtime_error("unexpected matrix shape or type for " + name);
+            }
+        };
+        auto vector = [&](const std::string& name, int elements) {
+            const Tensor& t = i.find(name);
+            if (t.dtype != "f32" || t.rows * t.cols != elements) {
+                throw std::runtime_error("unexpected float tensor shape or type for " + name);
+            }
+        };
+        matrix("fc.weight", N, i.g.taps_width());
+        vector("hidden_norm.weight", N);
+        vector("norm.weight", N);
+        for (int l = 0; l < L; ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            for (const char* conv : {"attention_conv.", "mlp_conv."}) {
+                matrix(p + conv + "kernel_projection.weight", i.g.conv_stride(), N);
+                vector(p + conv + "base_kernel", 4 * N);
+            }
+            vector(p + "input_layernorm.weight", N);
+            vector(p + "post_attention_layernorm.weight", N);
+            vector(p + "self_attn.q_norm.weight", i.g.head_dim);
+            vector(p + "self_attn.k_norm.weight", i.g.head_dim);
+            matrix(p + "self_attn.q_proj.weight", NH * i.g.head_dim, N);
+            matrix(p + "self_attn.k_proj.weight", NKV * i.g.head_dim, N);
+            matrix(p + "self_attn.v_proj.weight", NKV * i.g.head_dim, N);
+            matrix(p + "self_attn.o_proj.weight", N, NH * i.g.head_dim);
+            matrix(p + "mlp.gate_proj.weight", i.g.intermediate, N);
+            matrix(p + "mlp.up_proj.weight", i.g.intermediate, N);
+            matrix(p + "mlp.down_proj.weight", N, i.g.intermediate);
+        }
+        matrix("candidate_selector.hidden_projection.weight", i.g.rank, N);
+        const Tensor& pred = i.find("candidate_selector.predecessor_codebook");
+        const Tensor& succ = i.find("candidate_selector.successor_codebook");
+        if ((pred.dtype != "bf16" && pred.dtype != "q4_0") || pred.dtype != succ.dtype ||
+            pred.rows != i.g.vocab || succ.rows != i.g.vocab || pred.cols != i.g.rank ||
+            succ.cols != i.g.rank) {
+            throw std::runtime_error("selector codebooks disagree with the pack geometry");
+        }
+        i.q4_ = false;
+        for (const Tensor& t : i.tensors) {
+            if (t.dtype == "q4_0") { i.q4_ = true; }
+            if (t.dtype == "q8_0" || t.dtype == "q4_0") { i.q4_ = i.q4_ || t.dtype == "q4_0"; }
+        }
+        i.device_ = device;
+
+        // Upload the matrices: GGUF blocks are tiled in place (same total bytes), direct formats are
+        // copied verbatim; Q4_0 selector codebooks stay in GGML row order (read row by row).
+        if (cudaMalloc(reinterpret_cast<void**>(&i.blob_), total) != cudaSuccess) {
+            throw std::runtime_error("the pack does not fit in device memory");
+        }
+        i.blob_bytes_ = total;
+        std::uint64_t max_bytes = 0;
+        for (const Tensor& t : i.tensors) { max_bytes = std::max(max_bytes, t.bytes); }
+        if (cudaMalloc(&i.tmp_, max_bytes) != cudaSuccess) {
+            throw std::runtime_error("upload scratch does not fit in device memory");
+        }
+        for (const Tensor& t : i.tensors) {
+            const auto* src = bytes + data_off + t.off;
+            if (t.dtype == "q8_0") {
+                if (cudaMemcpyAsync(i.tmp_, src, t.bytes, cudaMemcpyHostToDevice, stream) !=
+                    cudaSuccess) {
+                    throw std::runtime_error("weight upload failed");
+                }
+                kernels::df2_q8_tile(i.tmp_, i.blob_ + t.off,
+                                     i.blob_ + t.off + static_cast<std::uint64_t>(t.rows) *
+                                                          static_cast<std::uint64_t>(t.cols),
+                                     t.cols, static_cast<std::int64_t>(t.rows) * t.cols / 32,
+                                     stream);
+            } else if (t.dtype == "q4_0" && t.name.find("_codebook") != std::string::npos) {
+                if (cudaMemcpyAsync(i.blob_ + t.off, src, t.bytes, cudaMemcpyHostToDevice,
+                                    stream) != cudaSuccess) {
+                    throw std::runtime_error("weight upload failed");
+                }
+            } else if (t.dtype == "q4_0") {
+                if (cudaMemcpyAsync(i.tmp_, src, t.bytes, cudaMemcpyHostToDevice, stream) !=
+                    cudaSuccess) {
+                    throw std::runtime_error("weight upload failed");
+                }
+                kernels::df2_q4_tile(i.tmp_, i.blob_ + t.off,
+                                     i.blob_ + t.off + static_cast<std::uint64_t>(t.rows) *
+                                                          static_cast<std::uint64_t>(t.cols) / 2,
+                                     t.cols, static_cast<std::int64_t>(t.rows) * t.cols / 32,
+                                     stream);
+            } else if (cudaMemcpyAsync(i.blob_ + t.off, src, t.bytes, cudaMemcpyHostToDevice,
+                                       stream) != cudaSuccess) {
+                throw std::runtime_error("weight upload failed");
+            }
+        }
+        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+            throw std::runtime_error("the weight conversion did not complete");
+        }
+
+        // The drafter's buffers, sized from the pack geometry (the reference's alloc set).
+        const int B = kRows;
+        const int block_width = std::max({N, NH * i.g.head_dim, i.g.intermediate});
+        const int context_width = i.g.taps_width();
+        i.dev(&i.meta_, 32);
+        i.dev(&i.epoch_dev_, 1);
+        i.dev(&i.pos_, kRows);
+        i.dev(&i.xqp_, static_cast<std::size_t>(B) * block_width + 4096);
+        i.dev(&i.xdp_, static_cast<std::size_t>(B) * block_width / 32 + 64);
+        i.dev(&i.xqc_, static_cast<std::size_t>(B) * context_width + 4096);
+        i.dev(&i.xdc_, static_cast<std::size_t>(B) * context_width / 32 + 64);
+        i.dev(&i.rt_ctx_, 2 * B * 128);
+        i.dev(&i.rope_inv_, 64);
+        i.dev(&i.fcy_, static_cast<std::size_t>(B) * N);
+        i.dev(&i.h_, static_cast<std::size_t>(B) * N);
+        i.dev(&i.xn_, static_cast<std::size_t>(B) * N);
+        i.dev(&i.xc_, static_cast<std::size_t>(B) * N);
+        i.dev(&i.dyn_, static_cast<std::size_t>(B) * i.g.conv_stride());
+        i.dev(&i.q_, static_cast<std::size_t>(B) * NH * i.g.head_dim);
+        i.dev(&i.qn_, static_cast<std::size_t>(B) * NH * i.g.head_dim);
+        i.dev(&i.k_, static_cast<std::size_t>(B) * NKV * i.g.head_dim);
+        i.dev(&i.v_, static_cast<std::size_t>(B) * NKV * i.g.head_dim);
+        i.dev(&i.kblk_, static_cast<std::size_t>(B) * NKV * i.g.head_dim);
+        i.dev(&i.ao_, static_cast<std::size_t>(B) * NH * i.g.head_dim);
+        i.dev(&i.o_, static_cast<std::size_t>(B) * N);
+        i.dev(&i.gate_, static_cast<std::size_t>(B) * i.g.intermediate);
+        i.dev(&i.up_, static_cast<std::size_t>(B) * i.g.intermediate);
+        i.dev(&i.mlp_, static_cast<std::size_t>(B) * N);
+        i.dev(&i.part_, static_cast<std::size_t>(kernels::kDf2MaxChunks) * (NH / 4) * 32 * 130);
+        i.dev(&i.fn_, static_cast<std::size_t>(B) * N);
+        i.dev(&i.hsel_, static_cast<std::size_t>(kDrafts) * i.g.rank);
+        i.dev(&i.taps_f32_, static_cast<std::size_t>(B) * context_width);
+        i.dev(&i.unary_rows_, static_cast<std::size_t>(kDrafts) * kernels::kDf2TopK);
+        i.dev(&i.unary_tok_rows_, static_cast<std::size_t>(kDrafts) * kernels::kDf2TopK);
+        i.dev(&i.out_tok_, 16);
+        i.dev(&i.out_prob_, 16);
+        i.dev(&i.pair_scratch_, static_cast<std::size_t>(kDrafts) * kernels::kDf2TopBlocks *
+                                    kernels::kDf2TopK * 2);
+        i.dev(&i.tag_, kRing);
+        i.ring_bf16_ = kernels::df2_bf16_ring_supported();
+        const std::size_t ring_bytes = static_cast<std::size_t>(kRing) *
+                                       static_cast<std::size_t>(NKV) *
+                                       static_cast<std::size_t>(i.g.head_dim) *
+                                       (i.ring_bf16_ ? sizeof(std::uint16_t) : sizeof(float));
+        for (int l = 0; l < L; ++l) {
+            if (cudaMalloc(&i.kring_[l], ring_bytes) != cudaSuccess ||
+                cudaMalloc(&i.vring_[l], ring_bytes) != cudaSuccess) {
+                throw std::runtime_error("the drafter's K/V rings do not fit in VRAM");
+            }
+            i.kring_c_[l] = i.kring_[l];
+            i.vring_c_[l] = i.vring_[l];
+        }
+        kernels::df2_rope_inv(i.g.rope_theta, i.rope_inv_, stream);
+        cudaMemsetAsync(i.tag_, 0xff, static_cast<std::size_t>(kRing) * 8, stream);
+        cudaMemsetAsync(i.rt_ctx_, 0, 2 * B * 128 * sizeof(float), stream);
+        std::int32_t epoch0 = 0;
+        cudaMemcpyAsync(i.epoch_dev_, &epoch0, 4, cudaMemcpyHostToDevice, stream);
+        cudaMemsetAsync(i.xqp_, 0, static_cast<std::size_t>(B) * block_width + 4096, stream);
+        cudaMemsetAsync(i.xdp_, 0,
+                        (static_cast<std::size_t>(B) * block_width / 32 + 64) * sizeof(float),
+                        stream);
+        cudaMemsetAsync(i.xqc_, 0, static_cast<std::size_t>(B) * context_width + 4096, stream);
+        cudaMemsetAsync(i.xdc_, 0,
+                        (static_cast<std::size_t>(B) * context_width / 32 + 64) * sizeof(float),
+                        stream);
+        for (int l = 0; l < L; ++l) {
+            cudaMemsetAsync(i.kring_[l], 0, ring_bytes, stream);
+            cudaMemsetAsync(i.vring_[l], 0, ring_bytes, stream);
+        }
+        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+            throw std::runtime_error("the drafter's buffers did not initialize");
+        }
+        i.started_ = false;
+        i.next_pos_ = -1;
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
+void PackDrafter::begin_request(cudaStream_t stream) {
+    Impl& i = *impl_;
+    ++i.epoch_;
+    cudaMemsetAsync(i.tag_, 0xff, static_cast<std::size_t>(kRing) * 8, stream);
+    cudaMemcpyAsync(i.epoch_dev_, &i.epoch_, 4, cudaMemcpyHostToDevice, stream);
+    i.started_ = false;
+    i.next_pos_ = -1;
+}
+
+bool PackDrafter::context(const void* taps_bf16, const std::int32_t* positions, int n,
+                          cudaStream_t stream, std::string& err) {
+    Impl& i = *impl_;
+    if (n <= 0) { return true; }
+    try {
+        // The reference's context() takes pos0 from the host; our positions live on the device, so
+        // read the first one back (one small copy + sync per append call).
+        std::int32_t pos0 = 0;
+        if (cudaMemcpyAsync(&pos0, positions, 4, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            throw std::runtime_error("reading the context positions failed");
+        }
+        if (static_cast<int64_t>(pos0) != i.next_pos_) { begin_request(stream); }
+        const int tap_n = i.g.taps_width();
+        const int begin = std::max(0, n - kRing);   // rows older than the ring are dead
+        for (int r0 = begin; r0 < n; r0 += kRows) {
+            const int m = std::min(kRows, n - r0);
+            auto* const embed = static_cast<const __nv_bfloat16*>(taps_bf16);
+            const int total = tap_n * m;
+            const int threads = 256;
+            taps_to_f32_kernel<<<(total + threads - 1) / threads, threads, 0, stream>>>(
+                embed + static_cast<std::int64_t>(tap_n) * r0, i.taps_f32_, tap_n, m);
+            check_cuda("taps conversion");
+            kernels::df2_rope_table_inv(positions + r0, m, i.rope_inv_, i.rt_ctx_, stream);
+            i.record_context(i.taps_f32_, positions + r0, m, stream);
+        }
+        i.next_pos_ = static_cast<int64_t>(pos0) + n;
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
+bool PackDrafter::block(const std::int32_t* anchor_tok, const std::int32_t* block_pos0,
+                        int mask_token, const void* embedded_bf16, cudaStream_t stream,
+                        std::string& err) {
+    Impl& i = *impl_;
+    try {
+        (void)mask_token;   // the caller embeds the block rows; only the meta is built here
+        block_meta_kernel<<<1, 32, 0, stream>>>(anchor_tok, block_pos0, i.pos_, i.meta_);
+        check_cuda("block meta");
+        // The block's own rope table, then its embedding as FP32 rows.
+        kernels::df2_rope_table_inv(i.pos_, kRows, i.rope_inv_, i.rt_ctx_ + kRows * 128, stream);
+        const int total = i.g.hidden * kRows;
+        const int threads = 256;
+        embed_to_f32_kernel<<<(total + threads - 1) / threads, threads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(embedded_bf16), i.h_, i.g.hidden, kRows);
+        check_cuda("block embedding conversion");
+        const int N = i.g.hidden, NH = i.g.q_heads, NKV = i.g.kv_heads;
+        kernels::df2_rms_quant(i.h_, i.f32("layers.0.input_layernorm.weight"), i.xn_, kRows, N,
+                               i.g.eps, i.xqp_, i.xdp_, stream);
+        for (int l = 0; l < i.g.layers; ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            const float* base_a = i.f32(p + "attention_conv.base_kernel");
+            const float* base_m = i.f32(p + "mlp_conv.base_kernel");
+            const std::string akp = p + "attention_conv.kernel_projection.weight";
+            const std::string mkp = p + "mlp_conv.kernel_projection.weight";
+            const std::string qp = p + "self_attn.q_proj.weight";
+            const std::string kp = p + "self_attn.k_proj.weight";
+            const std::string vp = p + "self_attn.v_proj.weight";
+            const std::string gp = p + "mlp.gate_proj.weight";
+            const std::string up = p + "mlp.up_proj.weight";
+            const std::string op = p + "self_attn.o_proj.weight";
+            const int conv_stride = i.g.conv_stride();
+            i.gemm({akp.c_str()}, {i.dyn_}, kRows, stream, i.xqp_, i.xdp_, false);
+            kernels::df2_conv_quant(i.xn_, i.dyn_, conv_stride, base_a, kRows, N, i.g.group, i.xqp_,
+                                    i.xdp_, stream);
+            i.gemm({qp.c_str(), kp.c_str(), vp.c_str()}, {i.q_, i.k_, i.v_}, kRows, stream, i.xqp_,
+                   i.xdp_, false);
+            kernels::df2_norm_rope_qk(i.q_, i.k_, i.f32(p + "self_attn.q_norm.weight"),
+                                      i.f32(p + "self_attn.k_norm.weight"), i.rt_ctx_ + kRows * 128,
+                                      i.qn_, i.kblk_, kRows, NH, NKV, i.g.eps, stream);
+            const auto* anchor_pos = i.pos_;   // *anchor_pos == the position of block row 0
+            if (i.ring_bf16_) {
+                kernels::df2_attention_bf16(
+                    i.qn_, static_cast<const std::uint16_t*>(i.kring_[l]),
+                    static_cast<const std::uint16_t*>(i.vring_[l]), i.kblk_, i.v_, anchor_pos,
+                    kRing, i.g.window, NH, NKV, i.part_, i.xqp_, i.xdp_, stream, i.tag_, i.epoch_dev_,
+                    /*causal=*/true);
+            } else {
+                kernels::df2_attention(
+                    i.qn_, static_cast<const float*>(i.kring_[l]),
+                    static_cast<const float*>(i.vring_[l]), i.kblk_, i.v_, anchor_pos, kRing,
+                    i.g.window, NH, NKV, i.part_, i.xqp_, i.xdp_, stream, i.tag_, i.epoch_dev_,
+                    /*causal=*/true);
+            }
+            i.gemm({op.c_str()}, {i.o_}, kRows, stream, i.xqp_, i.xdp_, false);
+            kernels::df2_conv_rms_quant(i.o_, i.dyn_ + conv_stride / 2, conv_stride,
+                                        base_a + 2 * N, i.h_,
+                                        i.f32(p + "post_attention_layernorm.weight"), i.xn_, kRows,
+                                        N, i.g.group, i.g.eps, i.xqp_, i.xdp_, stream);
+            i.gemm({mkp.c_str()}, {i.dyn_}, kRows, stream, i.xqp_, i.xdp_, false);
+            kernels::df2_conv_quant(i.xn_, i.dyn_, conv_stride, base_m, kRows, N, i.g.group, i.xqp_,
+                                    i.xdp_, stream);
+            i.gemm({gp.c_str(), up.c_str()}, {i.gate_, i.up_}, kRows, stream, i.xqp_, i.xdp_, false);
+            kernels::df2_swiglu_quant(i.gate_, i.up_, kRows, i.g.intermediate, i.xqp_, i.xdp_,
+                                      stream);
+            i.gemm({(p + "mlp.down_proj.weight").c_str()}, {i.mlp_}, kRows, stream, i.xqp_, i.xdp_,
+                   false);
+            // The next layer's input norm, or the final norm whose rows the head and selector read.
+            const bool last = l + 1 >= i.g.layers;
+            const std::string next_gamma =
+                last ? std::string("norm.weight")
+                     : "layers." + std::to_string(l + 1) + ".input_layernorm.weight";
+            kernels::df2_conv_rms_quant(i.mlp_, i.dyn_ + conv_stride / 2, conv_stride,
+                                        base_m + 2 * N, i.h_, i.f32(next_gamma),
+                                        last ? i.fn_ : i.xn_, kRows, N, i.g.group, i.g.eps, i.xqp_,
+                                        i.xdp_, stream);
+            check_cuda("block forward");
+        }
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
+const float* PackDrafter::final_rows() const { return impl_->fn_; }
+
+void PackDrafter::block_ids(const std::int32_t* anchor_tok, int mask_token, std::int32_t* ids,
+                            cudaStream_t stream) const {
+    block_ids_kernel<<<1, 32, 0, stream>>>(anchor_tok, mask_token, ids);
+    check_cuda("block ids");
+}
+
+void PackDrafter::normed_to_head_input(void* head_input_bf16, int k, cudaStream_t stream) const {
+    const Impl& i = *impl_;
+    const int total = i.g.hidden * k;
+    const int threads = 256;
+    normed_to_head_kernel<<<(total + threads - 1) / threads, threads, 0, stream>>>(
+        i.fn_ + i.g.hidden, static_cast<__nv_bfloat16*>(head_input_bf16), i.g.hidden, k);
+    check_cuda("head input conversion");
+}
+
+bool PackDrafter::select(const float* unary_scores, const std::int32_t* unary_ids, int k,
+                         const std::int32_t* anchor_tok, std::int32_t* drafts, float* proposal_q,
+                         cudaStream_t stream, std::string& err) {
+    Impl& i = *impl_;
+    try {
+        if (k < 1 || k > kDrafts) { throw std::runtime_error("draft rows out of range"); }
+        const int N = i.g.hidden;
+        // The selector's projection over the final-normed mask rows, then the walk.
+        kernels::df2_quant_rows(i.fn_ + N, N, k, i.xqp_, i.xdp_, stream);
+        i.gemm({"candidate_selector.hidden_projection.weight"}, {i.hsel_}, k, stream, i.xqp_, i.xdp_,
+               false);
+        const int top_k = kernels::kDf2TopK;
+        unary_rows_f32_kernel<<<(top_k * k + 255) / 256, 256, 0, stream>>>(
+            unary_scores, i.unary_rows_, top_k, k);
+        unary_rows_i32_kernel<<<(top_k * k + 255) / 256, 256, 0, stream>>>(
+            unary_ids, i.unary_tok_rows_, top_k, k);
+        check_cuda("selector input layout");
+        const Tensor& pred = i.find("candidate_selector.predecessor_codebook");
+        const Tensor& succ = i.find("candidate_selector.successor_codebook");
+        const bool cb_q4 = pred.dtype == "q4_0";
+        kernels::df2_select(i.hsel_, i.unary_rows_, i.unary_tok_rows_,
+                            reinterpret_cast<const std::uint16_t*>(i.blob_ + pred.off),
+                            reinterpret_cast<const std::uint16_t*>(i.blob_ + succ.off), i.g.rank, k,
+                            anchor_tok, i.out_tok_, i.out_prob_, stream, cb_q4, i.pair_scratch_);
+        check_cuda("selector");
+        // The picks are the first k of the selector's output; the accept op's proposal entry is the
+        // one-hot distribution at each pick over that column's 16 candidates.
+        cudaMemcpyAsync(drafts, i.out_tok_, static_cast<std::size_t>(k) * sizeof(std::int32_t),
+                        cudaMemcpyDeviceToDevice, stream);
+        if (proposal_q != nullptr) {
+            proposal_q_kernel<<<(top_k * k + 255) / 256, 256, 0, stream>>>(
+                i.unary_tok_rows_, drafts, proposal_q, top_k, k);
+            check_cuda("proposal distribution");
+        }
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
+} // namespace ninfer::dflash2

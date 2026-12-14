@@ -8,6 +8,7 @@
 #include "ninfer/ops/scatter.h"
 #include "ninfer/ops/scalar.h"
 #include <cuda_runtime.h>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -259,6 +260,62 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
             state.execution.work.reset();
         }
         target_accept(state.execution, state.continuation_hidden_store, verify);
+
+        // NINFER_MTP_ALIGN_PROBE=<tag>: teacher-forced per-column read-out over the first rounds.
+        // The alignment pass ran the draft block over the verify window on the TARGET's pre-final
+        // frames, so column j's head output is the draft quality at that position given the window
+        // prefix (teacher forcing), not the auto-regressive chain's own frame. Cumulative agreement
+        // per column separates "tail miss is chain roll-out" from "draft quality decays".
+        if (const char* tag = std::getenv("NINFER_MTP_ALIGN_PROBE")) {
+            static std::array<std::int64_t, 32> align_agree{};
+            static std::int64_t align_rounds = 0;
+            ++align_rounds;
+            cudaStream_t s = state.execution.device.stream;
+            const auto& text_config = state.execution.parameters.model.config().text;
+            const auto vocab = dimension(text_config.vocab_size);
+            const auto hidden = dimension(text_config.hidden_size);
+            const int width = static_cast<int>(verify_ids.ne[0]);
+            void* logits_dev = nullptr;
+            void* token_dev = nullptr;
+            CUDA_CHECK(cudaMalloc(&logits_dev, static_cast<std::size_t>(vocab) *
+                                                   sizeof(std::uint16_t) * batch_size));
+            CUDA_CHECK(cudaMalloc(&token_dev, sizeof(std::int32_t) * batch_size));
+            Tensor logits(logits_dev, DType::BF16, {vocab, batch_size});
+            Tensor token(token_dev, DType::I32, {batch_size});
+            std::fprintf(stderr, "[mtp-align %s] rounds=%lld", tag,
+                         static_cast<long long>(align_rounds));
+            for (int column = 0; column < width && column < 32; ++column) {
+                auto* base = static_cast<unsigned char*>(alignment_hidden.data) +
+                             static_cast<std::size_t>(column) * hidden * batch_size *
+                                 dtype_size(DType::BF16);
+                Tensor hidden_col(base, DType::BF16, {hidden, batch_size});
+                card.mtp_propose_batch(hidden_col, logits, token);
+                std::vector<std::int32_t> token_host(static_cast<std::size_t>(batch_size));
+                std::vector<std::int32_t> target_host(static_cast<std::size_t>(batch_size));
+                CUDA_CHECK(cudaMemcpyAsync(token_host.data(), token_dev,
+                                           token_host.size() * sizeof(std::int32_t),
+                                           cudaMemcpyDeviceToHost, s));
+                const auto* targets = static_cast<const std::int32_t*>(target_tokens.data) +
+                                      static_cast<std::size_t>(column) * batch_size;
+                CUDA_CHECK(cudaMemcpyAsync(target_host.data(), targets,
+                                           target_host.size() * sizeof(std::int32_t),
+                                           cudaMemcpyDeviceToHost, s));
+                CUDA_CHECK(cudaStreamSynchronize(s));
+                for (int row = 0; row < batch_size; ++row) {
+                    align_agree[column] += token_host[static_cast<std::size_t>(row)] ==
+                                                   target_host[static_cast<std::size_t>(row)]
+                                               ? 1
+                                               : 0;
+                }
+                std::fprintf(stderr, " c%d=%lld/%lld", column,
+                             static_cast<long long>(align_agree[column]),
+                             static_cast<long long>(align_rounds * batch_size));
+            }
+            std::fputc('\n', stderr);
+            std::fflush(stderr);
+            CUDA_CHECK(cudaFree(logits_dev));
+            CUDA_CHECK(cudaFree(token_dev));
+        }
 
         // NINFER_MTP_COLUMN_PROBE=<tag>: the same per-column read-out the DFlash2 path publishes,
         // so the two backends' verify rectangles can be compared column by column on one artifact.

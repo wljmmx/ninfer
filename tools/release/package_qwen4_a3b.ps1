@@ -62,6 +62,21 @@ if (Test-Path $bench) { Copy-Item $bench (Join-Path $docs 'canonical-benchmark.m
 $releaseNotes = Join-Path $Repo 'docs\maintainer\qwen4-a3b-release-notes.md'
 if (Test-Path $releaseNotes) { Copy-Item $releaseNotes (Join-Path $docs 'release-notes.md') -Force }
 
+# The web console is part of the delivery: the frontend page, its same-origin proxy and the launcher.
+# It is served by the packaged python proxy (tools\console equivalent) and talks to the packaged
+# ninfer-serve through the engine URL on the console command line (default http://127.0.0.1:11438).
+$consoleSrc = Join-Path $Repo 'tools\console'
+$consoleDst = Join-Path $Root 'console'
+if (Test-Path $consoleSrc) {
+    if (-not (Test-Path $consoleDst)) { New-Item -ItemType Directory -Path $consoleDst | Out-Null }
+    foreach ($name in @('console.html', 'lmcache_console.py', 'console.cmd', 'README.md')) {
+        $from = Join-Path $consoleSrc $name
+        if (Test-Path $from) { Copy-Item $from (Join-Path $consoleDst $name) -Force }
+    }
+} else {
+    Write-Warning "console sources not found at $consoleSrc; the package will not contain the web console"
+}
+
 # The programs load the product's runtime DLLs (codec/curl/zmq/JPEG/... ) from their own folder, so a
 # package without them starts with STATUS_DLL_NOT_FOUND. Copy every runtime the build placed next to
 # the programs; duplicates by name take the first occurrence.
@@ -121,7 +136,7 @@ $entries = @()
 foreach ($a in $artifacts) {
     # A v3 artifact may span sibling part files (qwen4_35b_a3b.ninfer + .part-0001): every
     # part is named in the manifest so a copy of the folder is a complete artifact.
-    $files = Get-ArtifactFiles $a.path
+    $files = @(Get-ArtifactFiles $a.path)
     $entry = [ordered]@{ role = $a.role; path = $a.path; exists = ($files.Count -gt 0) }
     if ($entry.exists) {
         if ($files.Count -eq 1) {
@@ -149,6 +164,8 @@ $manifest = [ordered]@{
     programs  = $programs
     runtimeDlls = @($copiedDlls.Keys | Sort-Object)
     artifacts = $entries
+    console   = @('console.html', 'lmcache_console.py', 'console.cmd', 'README.md')
+
     notes     = @(
         'no environment variables are needed for the default paths',
         'loop: the adapter is opt-in at startup (NINFER_LOOP_ADAPTER); runtime depth switches through POST /control/loop',

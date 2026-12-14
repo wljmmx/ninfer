@@ -7,6 +7,7 @@
 #include <cuda_runtime_api.h>
 
 #include <cstdint>
+#include <memory>
 
 namespace ninfer::models::text_arch::detail {
 
@@ -16,6 +17,10 @@ struct DFlashPersistentState {
     Tensor prefill_features;
     Tensor prefill_positions;
     Tensor pending_features;
+    // The pack-native DFlash2 drafter (ops/dflash2/PackDrafter) when the artifact carries its
+    // drafter as the upstream DF2P pack. Type-erased so this header does not depend on the ops tree;
+    // draft.cpp owns the concrete type.
+    std::shared_ptr<void> pack_drafter;
 
     DFlashPersistentState(DeviceSpan backing, const DFlashPersistentLayout& layout,
                           CyclicKVCache& local_state);

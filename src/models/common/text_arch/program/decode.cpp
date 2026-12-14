@@ -269,9 +269,19 @@ void ProgramImpl::enqueue_dflash_context_append(std::span<const std::uint32_t> l
     Tensor device_counts            = frame.append_counts.slice(0, 0, batch);
 
     work.reset();
-    Tensor features =
-        work.alloc(DType::BF16, {dimension(parameters.draft->feature_projection.weight.k),
-                                 static_cast<std::int32_t>(draft_window + 1U), batch});
+    // The tap rows' width: the bound draft projection's K for the parameter-based drafter, the
+    // pack's own tap count x hidden when the artifact carries the DF2P pack (no draft parameters).
+    const std::int32_t feature_width = [&]() -> std::int32_t {
+        const auto& config = parameters.model.config();
+        if (config.draft && config.draft->pack_native) {
+            return static_cast<std::int32_t>(config.draft->target_layer_ids.size()) *
+                   static_cast<std::int32_t>(dimension(config.text.hidden_size));
+        }
+        return dimension(parameters.draft->feature_projection.weight.k);
+    }();
+    Tensor features = work.alloc(DType::BF16, {feature_width,
+                                               static_cast<std::int32_t>(draft_window + 1U),
+                                               batch});
     ops::prepare_ragged_prefix(dflash->pending_features, active_lane_tensor, device_starts,
                                device_ends, features, positions, device_counts, device.stream);
 

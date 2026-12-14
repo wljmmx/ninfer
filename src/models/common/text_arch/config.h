@@ -247,6 +247,10 @@ struct DraftConfig {
     // Qwen4-generation blocks are causal: a block key is visible only to the block rows at or
     // after it. Flash-Next's block reads every one of its own keys.
     bool causal_block_attention = false;
+    // The artifact carries the drafter as the upstream DF2P v1 pack resource instead of ninfer
+    // parameters: the pack-native drafter (ops/dflash2) runs it, and no draft weights are bound.
+    // Set at load time from the artifact's components, never from the config JSON.
+    bool pack_native = false;
 
     [[nodiscard]] std::uint32_t local_layer_count() const noexcept {
         return static_cast<std::uint32_t>(std::count(layer_types.begin(), layer_types.end(),

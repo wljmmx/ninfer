@@ -43,6 +43,9 @@ public:
     [[nodiscard]] const std::shared_ptr<const ple::TableSource>& ple_table() const;
     // The token id the n-gram hash substitutes for missing history (-1 when undeclared).
     [[nodiscard]] std::int32_t ple_eos() const;
+    // The dflash2 component's raw DF2P pack object when the artifact carries one (pack-native
+    // DFlash2); empty for a parameter-based dflash2 component.
+    [[nodiscard]] const std::optional<artifact::ObjectHandle>& dflash2_pack() const;
 
 private:
     struct Impl;

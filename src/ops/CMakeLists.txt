@@ -37,5 +37,6 @@ include("${CMAKE_CURRENT_LIST_DIR}/moe/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/normalization/rmsnorm/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/gated_residual/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/ple/sources.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/dflash2/sources.cmake")
 
 target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/loop/loop_adapter.cu")

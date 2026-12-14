@@ -154,9 +154,12 @@ far below the upstream reference. Recorded 2026-12-14 on the sm_89 runtime (`nin
 The MTP numbers are the corrected conversion (2026-12-14): llama.cpp's `attn_q` carries q and the
 output gate as one head-interleaved parent, and the original artifact had been converted with global
 halves (PPL 14.09). After fixing the row order (PPL 1.18, 24-id above) MTP k=3 reaches 39.5%,
-matching the upstream Qwen4 MTP reference of 40.3%. The DFlash2 curve measured before that fix
-(target model corrupted) is obsolete; a pack-native DFlash2 port is being validated and new numbers
-will replace it.
+matching the upstream Qwen4 MTP reference of 40.3%.
+
+DFlash2 now runs from the artifact's own DF2P v1 pack (no derived file), with the upstream drafter
+kernels ported: k=3 23.87% (AL 1.71, [34,16,3]), k=5 19.62% (AL 1.95), k=7 14.65% (AL 1.98); the
+DF2P block is fixed at eight rows, so draft windows 12/15 clamp to 7 with one log note (the
+reference design). No-spec gates on this artifact: PPL 1.177825 and the 24-id above.
 
 The MTP numbers are after the model-version norm fix and the q|gate row fix (the file stores the sidecar's raw norm
 weights; the runtime now applies them without the unit offset for the Qwen4 version). The DFlash2

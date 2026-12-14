@@ -40,6 +40,7 @@
 #include "ninfer/ops/sliding_window_attention.h"
 #include "ninfer/ops/softmax_attention.h"
 #include "ninfer/ops/speculative_round.h"
+#include "ops/dflash2/pack_drafter.h"
 
 #include <cuda_runtime.h>
 
@@ -148,9 +149,48 @@ private:
 };
 
 void require_dflash_state(const PrefillContext& state) {
-    if (state.dflash == nullptr || !state.execution.parameters.draft.has_value()) {
+    const auto& draft = state.execution.parameters.model.config().draft;
+    const bool pack_native = draft && draft->pack_native;
+    if (state.dflash == nullptr ||
+        (!pack_native && !state.execution.parameters.draft.has_value())) {
         throw std::logic_error("masked draft schedule requires its weights and state");
     }
+}
+
+// Whether this artifact's DFlash2 drafter is the upstream DF2P pack (the pack-native path) rather
+// than ninfer draft parameters (the Flash-Next path).
+bool pack_draft_native(const execution::Parameters& parameters) {
+    const auto& draft = parameters.model.config().draft;
+    return draft.has_value() && draft->pack_native;
+}
+
+// The pack-native drafter, created on first use from the artifact's `resource/dflash2/pack` host
+// bytes. It owns its device weights and rings; the engine's Parameters hold no draft weights.
+ninfer::dflash2::PackDrafter* pack_drafter_instance(DFlashPersistentState& dflash,
+                                                    ExecutionCore& execution) {
+    if (dflash.pack_drafter) {
+        return static_cast<ninfer::dflash2::PackDrafter*>(dflash.pack_drafter.get());
+    }
+    const auto& handle = execution.parameters.model.dflash2_pack();
+    if (!handle.has_value()) {
+        throw std::logic_error("pack-native DFlash2 artifact has no DF2P pack resource");
+    }
+    auto drafter = std::make_shared<ninfer::dflash2::PackDrafter>();
+    std::string error;
+    if (!drafter->load(execution.parameters.model.host_bytes(*handle),
+                       execution.device.device, execution.device.stream, error)) {
+        throw std::runtime_error("DFlash2 pack load failed: " + error);
+    }
+    std::fprintf(stderr,
+                 "[dflash2] pack-native drafter: hidden=%d layers=%d taps=%zu heads=%d/%d "
+                 "inter=%d window=%d rank=%d\n",
+                 drafter->geometry().hidden, drafter->geometry().layers,
+                 drafter->geometry().taps.size(), drafter->geometry().q_heads,
+                 drafter->geometry().kv_heads, drafter->geometry().intermediate,
+                 drafter->geometry().window, drafter->geometry().rank);
+    std::fflush(stderr);
+    dflash.pack_drafter = drafter;
+    return drafter.get();
 }
 
 DFlashPersistentState& dflash_state(PrefillContext& state) {
@@ -305,6 +345,51 @@ void append_context_impl(Context& state, const Tensor& features, const Tensor& p
             replace_local_window ? width - dimension(config.sliding_window.value_or(0)) : 0;
         const int local_width =
             replace_local_window ? dimension(config.sliding_window.value_or(0)) : width;
+        if (config.pack_native) {
+            // The pack-native drafter owns the K/V rings and every context buffer; hand it this
+            // append's tap rows and their absolute positions. An oversized prefill window keeps only
+            // the tail the ring can hold, exactly like the ring write below.
+            if (batch != 1) {
+                throw std::invalid_argument(
+                    "pack-native DFlash2 appends one sequence at a time");
+            }
+            auto* drafter = pack_drafter_instance(dflash_state(state), state.execution);
+            const Tensor local_features =
+                replace_local_window ? features.slice(1, local_offset, local_width) : features;
+            const Tensor local_positions =
+                replace_local_window ? positions.slice(0, local_offset, local_width) : positions;
+            // How many rows this append actually committed: the ragged batch's physical width is
+            // the round's rectangle, so invalid tail rows (zero taps, repeated last position) must
+            // not reach the ring. For batch 1 the envelope's min/max is the exact count where the
+            // caller knows it; the speculative forward's envelope is {0,k+1}, so read the count.
+            std::int32_t committed = -1;
+            if (envelope.min_count == envelope.max_count) {
+                committed = static_cast<std::int32_t>(envelope.min_count);
+            } else {
+                core::copy_bytes(&committed, commit_counts.data, sizeof(committed),
+                                 core::TransferDirection::DeviceToHost,
+                                 state.execution.device.stream);
+                CUDA_CHECK(cudaStreamSynchronize(state.execution.device.stream));
+            }
+            const std::int32_t live_rows =
+                std::min<std::int32_t>(committed, replace_local_window ? local_width : local_width);
+            const bool probe = std::getenv("NINFER_DFLASH2_PACK_PROBE") != nullptr;
+            if (probe) {
+                std::fprintf(stderr,
+                             "[pack-probe] append width=%d batch=%d replace=%d live=%d env=%u/%u\n",
+                             width, batch, replace_local_window ? 1 : 0, live_rows,
+                             envelope.min_count, envelope.max_count);
+                std::fflush(stderr);
+            }
+            if (live_rows <= 0) { return; }
+            std::string error;
+            if (!drafter->context(local_features.data,
+                                  static_cast<const std::int32_t*>(local_positions.data),
+                                  live_rows, state.execution.device.stream, error)) {
+                throw std::runtime_error("DFlash2 pack context append failed: " + error);
+            }
+            return;
+        }
         const ops::KVCacheAppendPrefixExecutionEnvelope local_envelope{
             replace_local_window
                 ? static_cast<std::uint32_t>(dimension(config.sliding_window.value_or(0)))
@@ -915,12 +1000,99 @@ void propose_dflash2_batch(DFlashBatchContext& state, text_arch::DFlashDecodeSta
     }
 }
 
+// The pack-native DFlash2 proposal: the upstream drafter's context/block mathematics on the pack's
+// own weights, driven from the engine's masked-block inputs. The head's top-16 and the accept
+// distribution stay ours (the artifact's own Q5 target head and the one-hot proposal entry), which is
+// the same split the reference uses: the pack owns the drafter, the target owns the head.
+void propose_dflash2_pack(DFlashBatchContext& state, text_arch::DFlashDecodeState& frame, int batch,
+                          int k) {
+    const auto& target = state.execution.parameters.model.config().text;
+    const auto& config = *state.execution.parameters.model.config().draft;
+    if (batch != 1) {
+        throw std::invalid_argument("pack-native DFlash2 drafts one sequence at a time");
+    }
+    const cudaStream_t stream = state.execution.device.stream;
+    auto& work                = state.execution.work;
+    auto* drafter             = pack_drafter_instance(dflash_state(state), state.execution);
+    const auto& geometry      = drafter->geometry();
+    const std::int32_t hidden = dimension(target.hidden_size);
+    const std::int32_t width  = geometry.block;
+    const std::int32_t mask_columns = k * batch;
+    const std::int32_t top_k        = dimension(config.dflash2->selector_top_k);
+    const std::int32_t mask_token   = dimension(config.mask_token_id);
+    const std::int32_t vocab_rows =
+        dimension(state.execution.parameters.model.resources().public_token_count);
+    Tensor anchors   = frame.anchors.slice(0, 0, batch);
+    Tensor frontiers = frame.execution_frontiers.slice(0, 0, batch);
+    const bool pack_probe = std::getenv("NINFER_DFLASH2_PACK_PROBE") != nullptr;
+    if (pack_probe) {
+        std::fprintf(stderr,
+                     "[pack-probe] propose k=%d batch=%d top_k=%d mask_cols=%d block=%d "
+                     "cand_ne=%d q_ne=%d\n",
+                     k, batch, top_k, mask_columns, width, frame.candidate_ids.ne[0],
+                     frame.proposal_q.ne[0]);
+        std::fflush(stderr);
+    }
+    work.reset();
+    // The block's ids (anchor, then masks) and their target embeddings; the drafter consumes the
+    // embedded rows exactly as the reference's block input.
+    Tensor ids = work.alloc(DType::I32, {width});
+    drafter->block_ids(static_cast<const std::int32_t*>(anchors.data), mask_token,
+                       static_cast<std::int32_t*>(ids.data), stream);
+    Tensor embedded = work.alloc(DType::BF16, {hidden, width});
+    ops::embedding(ids, state.execution.parameters.text.token_embedding, embedded, stream);
+    if (pack_probe) { std::fprintf(stderr, "[pack-probe] embedded ok\n"); std::fflush(stderr); }
+    std::string error;
+    if (!drafter->block(static_cast<const std::int32_t*>(anchors.data),
+                        static_cast<const std::int32_t*>(frontiers.data), mask_token,
+                        embedded.data, stream, error)) {
+        throw std::runtime_error("DFlash2 pack block failed: " + error);
+    }
+    if (pack_probe) { std::fprintf(stderr, "[pack-probe] block ok\n"); std::fflush(stderr); }
+    // The head: the drafter's final-normed mask rows in our layout, then the artifact's Q5 head.
+    Tensor head_input = work.alloc(DType::BF16, {hidden, mask_columns});
+    drafter->normed_to_head_input(head_input.data, k, stream);
+    Tensor candidates = frame.candidate_ids.slice(2, 0, batch).view({top_k, mask_columns});
+    Tensor scores     = work.alloc(DType::FP32, {top_k, mask_columns});
+    ops::linear_topk(head_input, state.execution.parameters.text.output_head.weight, vocab_rows,
+                     candidates, scores, work, stream);
+    if (pack_probe) {
+        std::fprintf(stderr, "[pack-probe] topk ok cand=%d head_n=%d head_k=%d\n",
+                     candidates.ne[0],
+                     state.execution.parameters.text.output_head.weight.n,
+                     state.execution.parameters.text.output_head.weight.k);
+        std::fflush(stderr);
+    }
+    // The selector walk on the pack's codebooks projects the same final-normed rows itself.
+    Tensor drafts     = frame.draft_tokens.slice(1, 0, batch).view({mask_columns});
+    Tensor proposal_q = frame.proposal_q.slice(2, 0, batch).view({top_k, mask_columns});
+    if (!drafter->select(static_cast<const float*>(scores.data),
+                         static_cast<const std::int32_t*>(candidates.data), k,
+                         static_cast<const std::int32_t*>(anchors.data),
+                         static_cast<std::int32_t*>(drafts.data),
+                         static_cast<float*>(proposal_q.data), stream, error)) {
+        throw std::runtime_error("DFlash2 pack selector failed: " + error);
+    }
+    if (pack_probe) { std::fprintf(stderr, "[pack-probe] select ok\n"); std::fflush(stderr); }
+    if (state.execution.draft_conf > 0.0F) {
+        Tensor extents = frame.proposal_extents.slice(0, 0, batch);
+        ops::speculative_draft_conf_extent(scores.view({top_k, k, batch}), extents, k,
+                                           state.execution.draft_conf, stream);
+    }
+    work.reset();
+}
+
 void propose_batch_impl(DFlashBatchContext& state, text_arch::DFlashDecodeState& frame,
                         std::int32_t batch_size, std::uint32_t k, DFlashEnvelopes envelopes) {
-    if (state.execution.parameters.model.config().draft->dflash2) {
+    const auto& draft_config = *state.execution.parameters.model.config().draft;
+    if (draft_config.dflash2) {
         nvtx::ScopedRange proposal_range(nvtx::Name::DFlashProposal, nvtx::Category::DFlash,
                                          static_cast<std::uint64_t>(k + 1U) * batch_size);
-        propose_dflash2_batch(state, frame, batch_size, k, envelopes);
+        if (draft_config.pack_native) {
+            propose_dflash2_pack(state, frame, batch_size, k);
+        } else {
+            propose_dflash2_batch(state, frame, batch_size, k, envelopes);
+        }
     } else {
         const auto& target         = state.execution.parameters.model.config().text;
         const auto& config         = *state.execution.parameters.model.config().draft;
@@ -1193,10 +1365,18 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
 
         if (phase == SpeculativePhase::Forward) {
             state.execution.work.reset();
-            Tensor compact_features = state.execution.work.alloc(
-                DType::BF16,
-                {dimension(state.execution.parameters.draft->feature_projection.weight.k), width,
-                 batch_size});
+            // The append's tap-row width: the bound draft projection's K, or the pack's own tap
+            // count x hidden when the artifact carries its drafter as the upstream DF2P pack.
+            const std::int32_t feature_width = [&]() -> std::int32_t {
+                const auto& config = state.execution.parameters.model.config();
+                if (config.draft && config.draft->pack_native) {
+                    return static_cast<std::int32_t>(config.draft->target_layer_ids.size()) *
+                           static_cast<std::int32_t>(dimension(config.text.hidden_size));
+                }
+                return dimension(state.execution.parameters.draft->feature_projection.weight.k);
+            }();
+            Tensor compact_features =
+                state.execution.work.alloc(DType::BF16, {feature_width, width, batch_size});
             ops::prepare_ragged_prefix(
                 dflash_state(state).pending_features, active_lanes, context_starts, frontiers,
                 compact_features, append_positions, append_counts, state.execution.device.stream);

@@ -888,6 +888,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     if (plan.features.masked_draft()) {
         {
             const auto* draft                  = &*parameters.model.config().draft;
+            const bool pack_draft              = draft->pack_native;
             const auto dflash_context_capacity = [&](std::int32_t width, std::int32_t batch,
                                                      bool compact_input) {
                 const auto tokens = width * batch;
@@ -897,6 +898,11 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                            dimension(config.hidden_size *
                                      std::uint64_t(draft->target_layer_ids.size())),
                            tokens);
+                }
+                if (pack_draft) {
+                    // The pack-native drafter owns its context buffers and rings outright; the
+                    // engine only converts the taps in its own scratch.
+                    return finish(layout);
                 }
                 if (draft->dflash2.has_value()) {
                     const auto local_width =
@@ -920,6 +926,22 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 WorkspaceLayoutBuilder layout;
                 const std::int32_t tokens = width * batch;
                 matrix(layout, DType::BF16, dimension(config.hidden_size), tokens);
+                if (pack_draft) {
+                    // Two plain Linears (our head and the pack's selector projection run outside the
+                    // arena; the pack drafter owns its own buffers): the block's eight embedded rows,
+                    // the head's input rectangle and its unary scores.
+                    const auto mask_columns = drafts * batch;
+                    matrix(layout, DType::I32, 8, 1);
+                    matrix(layout, DType::BF16, dimension(config.hidden_size), 8);
+                    matrix(layout, DType::BF16, dimension(config.hidden_size), mask_columns);
+                    matrix(layout, DType::FP32, dimension(draft->dflash2->selector_top_k),
+                           mask_columns);
+                    const auto& head = parameters.text.output_head;
+                    scratch(layout, ops::linear_topk_workspace_capacity_bytes(
+                                        head.weight.qtype, head.weight.n, head.weight.k,
+                                        mask_columns, mask_columns));
+                    return finish(layout);
+                }
                 if (draft->dflash2.has_value()) {
                     // The block's own K/V planes outlive every pass (one pair per draft layer), so
                     // they are allocated beside the residual and outside the per-layer scope.
@@ -1163,9 +1185,12 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         }
         break;
     case SpeculativeBackend::DFlash:
-    case SpeculativeBackend::DFlash2:
-        if (!parameters.draft || (options.speculative.backend == SpeculativeBackend::DFlash2) !=
-                                     parameters.model.config().draft->dflash2.has_value()) {
+    case SpeculativeBackend::DFlash2: {
+        const bool pack_native =
+            parameters.model.config().draft && parameters.model.config().draft->pack_native;
+        if ((!parameters.draft && !pack_native) ||
+            (options.speculative.backend == SpeculativeBackend::DFlash2) !=
+                parameters.model.config().draft->dflash2.has_value()) {
             throw std::invalid_argument(
                 "selected masked draft backend is not supported by this target");
         }
@@ -1173,6 +1198,7 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
             throw std::invalid_argument("masked draft window must be in [1,15]");
         }
         break;
+    }
     }
     // RTX 5090 (sm_120a) runs the full format matrix including NVFP4 weights and NVFP4 KV.
     // RTX 4090 (sm_89) runs every groupwise-int path plus FP8 weights (plain FP8 tensor core
@@ -1335,6 +1361,25 @@ constexpr std::uint32_t kDFlash2MaximumDraftTokens = 15;
 std::uint32_t clamped_draft_window(const execution::Parameters& parameters,
                                    const EngineOptions& options) {
     const std::uint32_t requested = options.speculative.draft_tokens;
+    // The pack-native DFlash2 drafter is the reference's fixed eight-row block: its head and
+    // selector read rows 1..7 only, so a wider window cannot be proposed from it at all. The
+    // parameter-based Flash-Next drafter keeps the [1,15] range below (its wide verify path is
+    // written for that draft).
+    const auto& draft_config = parameters.model.config().draft;
+    if (options.speculative.backend == SpeculativeBackend::DFlash2 && draft_config &&
+        draft_config->pack_native) {
+        constexpr std::uint32_t kPackDraftTokens = 7;   // kRows (8) - the anchor
+        if (requested <= kPackDraftTokens) { return requested; }
+        static const bool told = [] {
+            std::fprintf(stderr,
+                         "[dflash2] the DF2P pack's block is eight rows: draft window clamped to "
+                         "7 draft tokens (the trained width; wider windows do not exist in it)\n");
+            std::fflush(stderr);
+            return true;
+        }();
+        (void)told;
+        return kPackDraftTokens;
+    }
     if (options.speculative.backend != SpeculativeBackend::DFlash2 ||
         requested <= kDFlash2MaximumDraftTokens) {
         return requested;
