@@ -9724,3 +9724,23 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
 5. 结论：在 K-quant + f16 mma 的数值契约下，要再提 35% 到 9k，需要一次**真正的流水化内核重写**
    （warp 特化 + cp.async 多级流水），工作量以天计且收益不确定；另一条路是改数值契约走 int8/A8 路径
    （q4native 已验证 12.1k，但门禁/PPL 需重新定义）。
+
+## 276. 9k 目标的可行性结论（基于上游源码与实测证据）（round 276）
+
+用户目标 9k 的原始依据（台账 §16.1）："**q4native 已证明 9.40k**，尽量 12,000"。本轮把三条证据链核对完：
+
+1. **上游 CUDA 的 K-quant prefill 内核不可用/未优化**：`engine/src/prefill/moe_f16_kq.cu` 的实现整体包在
+   `#if STRATA_F16_DEVICE` 里（AMD gfx11 的 F16 路径；CUDA 构建下该分支不编译）。上游 CUDA 走的是
+   item/fused 路径，我们移植后实测 ~1.17k（5.1K prompt）。
+2. **官方 4090 社区成绩**：Qwen4-35B-A3B + IQ3 全驻留 + q4_lite（int8 A8，2026-12-04）4K prefill **4,806 tok/s**；
+   我们精度线 6.6k 已高于它 37%。
+3. **q4native（groupwise int8 + A8 激活）**：本机实测 pp4096 = 见本轮日志（~12k）。9.4k/12k 的能力来自
+   **int8 m16n8k32 IMMA + A8 量化**，不是 K-quant f16 路径可复用的结构。
+4. 精度线数值契约（24-id/PPL 逐位）禁止 A8 激活量化；在这条契约下，本轮及此前所有内核实验（tile 形状、
+   stride、f16 平面、直接解码、barrier、smem 占用）合计只得到 0–1% 的收益，余下 35% 没有已知抓手。
+
+**结论**：在"精度线保数值契约（K-quant 专家 + f16/bf16 激活，无 A8）"的前提下，9k 不是本机可达目标；
+这与上游自身在 4090 上的表现一致。可达的路线只有两条，都需要明确决策：
+(a) **允许精度线 prefill 使用 A8 激活量化**（kernel/门禁/PPL 重定标）→ 预期直接进入 9–12k 区间；
+(b) 接受精度线 6.6–6.9k，release 时以"q4native 12k / precision 6.6k"两条线分别记录。
+在这两条路选定前，release 不发布（按用户"全部目标达成后 release"的指令）。
