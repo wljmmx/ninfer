@@ -3049,6 +3049,90 @@ bool layer_gpu_enabled() {
 }
 } // namespace
 
+namespace {
+// NINFER_PREFILL_GPU (diagnostic): the prefill path has no capture to hang layer events on, so the
+// chunk records its own boundary events and reports one phase table after the layer loop. A step
+// marks six boundaries (begin / after PLE / after the mixer / after the correction / after the FFN /
+// layer end); the report sums each interval over the chunk. Observation only - nothing synchronises
+// until the report, and the encodings and launches are untouched.
+struct PrefillGpuEvents {
+    static constexpr int kSteps  = 64;
+    static constexpr int kMarks  = 6;
+    cudaEvent_t events[kSteps * kMarks] = {};
+    bool created = false;
+    bool enabled = false;
+    int steps    = 0;
+    bool reported = false;
+};
+PrefillGpuEvents& prefill_gpu_events() {
+    static PrefillGpuEvents state;
+    return state;
+}
+bool prefill_gpu_enabled() {
+    static const bool on = std::getenv("NINFER_PREFILL_GPU") != nullptr;
+    return on;
+}
+void prefill_gpu_begin(cudaStream_t stream) {
+    (void)stream;
+    auto& state = prefill_gpu_events();
+    if (!prefill_gpu_enabled()) { return; }
+    if (!state.created) {
+        for (auto& event : state.events) { (void)cudaEventCreate(&event); }
+        state.created = true;
+    }
+    state.reported = false;
+}
+void prefill_gpu_step_begin(cudaStream_t stream) {
+    auto& state = prefill_gpu_events();
+    if (!state.created || state.steps >= PrefillGpuEvents::kSteps) { return; }
+    cudaStreamCaptureStatus capture_state = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &capture_state) == cudaSuccess &&
+        capture_state != cudaStreamCaptureStatusNone) {
+        // Event records inside a capture become graph nodes; this probe only reports eager runs.
+        state.created = false;
+        return;
+    }
+    (void)cudaEventRecord(state.events[state.steps * PrefillGpuEvents::kMarks], stream);
+}
+void prefill_gpu_mark(int mark, cudaStream_t stream) {
+    auto& state = prefill_gpu_events();
+    if (!state.created || state.steps >= PrefillGpuEvents::kSteps) { return; }
+    (void)cudaEventRecord(state.events[state.steps * PrefillGpuEvents::kMarks + mark], stream);
+}
+void prefill_gpu_step_end(cudaStream_t stream) {
+    auto& state = prefill_gpu_events();
+    if (!state.created || state.steps >= PrefillGpuEvents::kSteps) { return; }
+    (void)cudaEventRecord(state.events[state.steps * PrefillGpuEvents::kMarks + PrefillGpuEvents::kMarks - 1], stream);
+    ++state.steps;
+}
+void prefill_gpu_report(std::int32_t tokens) {
+    auto& state = prefill_gpu_events();
+    if (!state.created || state.reported || state.steps == 0) { return; }
+    state.reported = true;
+    (void)cudaEventSynchronize(
+        state.events[state.steps * PrefillGpuEvents::kMarks - 1]);
+    double sum[PrefillGpuEvents::kMarks] = {};
+    double total = 0.0;
+    for (int step = 0; step < state.steps; ++step) {
+        for (int mark = 1; mark < PrefillGpuEvents::kMarks; ++mark) {
+            float ms = 0.0F;
+            if (cudaEventElapsedTime(
+                    &ms, state.events[step * PrefillGpuEvents::kMarks + mark - 1],
+                    state.events[step * PrefillGpuEvents::kMarks + mark]) != cudaSuccess) {
+                continue;
+            }
+            sum[mark - 1] += static_cast<double>(ms);
+            total += static_cast<double>(ms);
+        }
+    }
+    std::fprintf(stderr,
+                 "[prefill-gpu] tokens=%d steps=%d total=%.2f ms | ple=%.2f mixer=%.2f post=%.2f "
+                 "ffn=%.2f tail=%.2f\n",
+                 tokens, state.steps, total, sum[0], sum[1], sum[2], sum[3], sum[4]);
+    std::fflush(stderr);
+}
+} // namespace
+
 extern "C" void ninfer_layer_gpu_report() {
     if (!layer_gpu_enabled()) { return; }
     auto& state = layer_gpu_events();
@@ -3204,6 +3288,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
         // measured at 21.8 s with 36.8 ms of kernels, 1 s of tier fill and 0.8 s of upload - the rest
         // is host time that no other counter owns, so it gets one here, next to the loop it belongs
         // to and shared by both precisions.
+        prefill_gpu_step_begin(ctx_.stream);
         const auto layer_begin = std::chrono::steady_clock::now();
         gap_stamp("layer.begin", layer);
         PartitionProbe::layer_begin(layer);
@@ -3306,6 +3391,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                 }
                 mx_ple_done = std::chrono::steady_clock::now();
                 gap_stamp("mixer.ple", layer);
+                prefill_gpu_mark(1, ctx_.stream);
                 if (full) {
                     if (hc) {
                         if (!(skip_hc && tokens == 1)) { hc_mix_into(*block.input_hc, tokens); }
@@ -3330,6 +3416,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                 }
                 mx_attn_done = std::chrono::steady_clock::now();
                 gap_stamp("mixer.attn", layer);
+                prefill_gpu_mark(2, ctx_.stream);
                 if (hc) {
                     if (loop_lora_applies(step)) {
             loop_lora_add_block(step, ninfer::loop::LoopTarget::kAttn, tokens);
@@ -3362,6 +3449,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                     if (!(skip_hc && tokens == 1)) { hc_mix_into(*block.post_attention_hc, tokens); }
                     folded = &hc_.input;
                     gap_stamp("mixer.combine", layer);
+                    prefill_gpu_mark(3, ctx_.stream);
                 }
                 nan_probe("post-mixer", hc ? hc_.input : x, layer);
                 if (trace_stage) {
@@ -3431,6 +3519,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                 }
                 gap_stamp("post.ffn", layer);
                 PartitionProbe::ffn_end();
+                prefill_gpu_mark(4, ctx_.stream);
                 // The tensor the mixer wrote into, dumped by its own name: `moe-product` below reads
                 // `hc_.output`, and whether those are the same bytes is exactly the question a
                 // recomputation from the weights needs answered before it can compare anything.
@@ -3491,6 +3580,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                                      " columns=" + std::to_string(x.ne[1]) + ": " + error.what());
         }
         gap_stamp("layer.end", layer);
+        prefill_gpu_step_end(ctx_.stream);
         {
             auto& gpu = layer_gpu_events();
             if (gpu.recorded && layer + 1 < sizeof(gpu.events) / sizeof(gpu.events[0])) {
@@ -3888,6 +3978,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             // The stack is only capturable when no layer can take the expert split path: its host
             // fetch synchronises the stream, which a capture forbids. The engine sets this once the
             // pool exists (ExpertCache::all_experts_resident()).
+            prefill_gpu_begin(s);
             if (stack_graphs.enabled() && layer_stack_capturable()) {
                 std::uint64_t key = 1469598103934665603ULL;
                 const auto mix    = [&key](std::uintptr_t value) {
@@ -3917,6 +4008,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             }
             chunk_probe.mark(ChunkProbe::kLayers);
 
+            prefill_gpu_report(len);
             // The frame the Program keeps per column is the MTP conditioning feature: the
             // pre-final-mixer residual on a four-stream model, the head's sample otherwise. The
             // sample is still needed for the sampled token and for the checkpoint's hidden, so both

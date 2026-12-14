@@ -9548,3 +9548,15 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
 1. 给 prefill 加 GPU 事件探针：layer 边界的 `layer_gpu` 扩展为“非 capture 时也记录并在 chunk 末尾报告”，
    并在 mixer 内记录 ple/attn/post 三个边界 → 定位 6 ms/layer 的构成；
 2. 根据定位结果选点优化（QSA prefill attention kernel / GDN scan / PLE apply），与 MoE 流水化并行推进。
+
+## 268. prefill GPU 事件探针接入（NINFER_PREFILL_GPU，round 268）
+
+- `TextContext` 增加 `PrefillGpuEvents`：按 step 记录 6 个边界（step 开始 / PLE 后 / mixer 后 /
+  post-combine 后 / ffn 后 / layer 尾），chunk 末尾一次性报告各段 GPU 累计；capture 模式下自动禁用。
+- 默认关闭，不影响任何路径（24-id 复核逐位不变）。
+- 首次测量（bench pp4096）：首个 40-step 块 total=66.6 ms（mixer 49.6 / ffn 14.8 / ple 0.9 / post 1.0），
+  与"整块 GPU ~620 ms"矛盾 → 说明当前探针只看到 ctx_.stream 上的**可观测片段**，MoE/线性等大量工作
+  可能在其它 stream 或被 host 回读切断，不能直接当作全量 GPU 预算。后续需要把探针挂到所有执行 stream
+  或用 stream-ordered 同步点修正；在此之前以 `NINFER_PARTITION`（host 段）与 `[moe-time]`（MoE GPU）
+  两组数据为准。
+- 已知可信预算：MoE GPU ~380 ms、块 wall ~620 ms、host 提交 ~370–470 ms（与 GPU 重叠）。
