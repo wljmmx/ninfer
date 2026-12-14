@@ -21,7 +21,7 @@ Expected outputs: `build-win/apps/ninfer.exe`, `build-win/apps/ninfer-perplexity
 ## 2. Artifacts
 
 - precision / delivery (K-quant experts): `R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer`
-- q4native (groupwise-int8 experts): `R:\model\qwen4_35b_a3b\_wtest\qwen4_35b_a3b_q4native.ninfer`
+- q4native (groupwise-int8 experts): `R:\model\qwen4_35b_a3b_q4native\qwen4_35b_a3b_q4native.ninfer`
 
 ## 3. Semantics of each reported number
 

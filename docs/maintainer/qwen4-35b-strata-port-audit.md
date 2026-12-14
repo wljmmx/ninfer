@@ -10379,3 +10379,51 @@ bash 直接报 `$'\r'` 语法错，已恢复 LF（字节级确认 CR=0）。
   200）→ stopped → not running，均符合预期。
 - 原点：WSL 内 `~/lmc-venv` 的 `lmcache server` 由 `l3_lmcache.sh`（nohup）启动，绑定
   0.0.0.0:6555 / 127.0.0.1:18080，Windows 侧经镜像网络 127.0.0.1 可达；脚本确实进了 WSL。
+
+## 298. 控制台引擎启动路径修复 + 模型目录整理（2026-12-14 round 8）
+
+### 298.1 控制台启动引擎报路径错误（ninfer-serve.exe not found）
+
+控制台 `Launcher` 的 exe 解析写死了 `console/../.. /ninfer-serve.exe`：仓库布局下
+`tools/console` 的三级父目录是仓库根，回退到 `build-win/apps` 能找到；发布包布局
+`R:\infer-release\console` 的三级父目录变成 `R:\`，于是去找 `R:\ninfer-serve.exe` 并报错，而
+真正的二进制就在 `R:\infer-release\ninfer-serve.exe`（console 的父目录）。用户看到的正是这个错。
+
+修复：按候选列表逐个探测（`--serve-exe` 显式路径 → console 同目录 → console 父目录（发布包）
+→ 父目录/build-win/apps → 仓库根 → 仓库 build-win/apps），取第一个存在的；错误信息仍会给出探测
+起点。发布包内验证：`/api/launch/status.json` 的 exe 字段为
+`R:\infer-release\ninfer-serve.exe`。
+
+### 298.2 q4native 独立目录
+
+q4native 产物（不是精度线！）从 `R:\model\qwen4_35b_a3b\_wtest\` 移到独立目录：
+
+- 模型：`R:\model\qwen4_35b_a3b_q4native\qwen4_35b_a3b_q4native.ninfer`
+- part：`R:\model\qwen4_35b_a3b_q4native\qwen4_35b_a3b_q4native.ninfer.part-0001`（entry 目录 JSON
+  引用的就是它）
+- 移动后实测：24-id（q4native 自己的序列）正常，PPL **1.175297** 逐位不变。
+- 打脚本、canonical benchmark、发布 manifest 已改为新路径；`R:\model` 下现在一眼可分：
+  `qwen4_35b_a3b\`（精度线）与 `qwen4_35b_a3b_q4native\`（量化线）。
+
+### 298.3 精度线清理（保留有效、删除无效/错误）
+
+精度线 entry 的目录 JSON 只引用 `qwen4_35b_a3b.ninfer` + `qwen4_35b_a3b_v2.ninfer.part-0001`。
+已删除：
+
+- `qwen4_35b_a3b.ninfer.part-0001`（**未被 entry 引用**的旧 part，26.1 GB；package 脚本此前会
+  按 `<main>.part-*` 误收它，§293 已修）；
+- `_wtest\`（249.2 GB：旧 q|gate 修复前的 .orig 备份、q4fix 副本、mtpfix/qgfix/allqg_fix/
+  q4native_qgfix 中间产物、df2 派生产物、v2 part 副本、q4native payloads 中间目录）；
+- `prev_v1\`（48.4 GB：旧 v1 工件）。
+
+保留：精度 entry + v2 part、`looped\`（Loop adapter）、`mtp-…gguf` 侧车、`mmproj-BF16.gguf`、
+`dflash2-q4_0.pack`、`expert-profile.bin`、以及源 GGUF（`Qwen4-…UD-Q4_K_XL-*`、engram）——源文件
+是有效输入，未动。清理后实测精度线 24-id 逐位
+`760 1156 369 30506 1092 7701 310 381 449 23513 5020 883 2548 286 2414 2512 328 48 16451 19 12 18 20 33`、
+PPL **1.177825** 不变。
+
+### 298.4 WSL 内存占用的副作用（记录）
+
+清理后第一次 gate 失败在 host-tier pin（free 28.4 GB 但 allowance 16.1 GB）：`vmmemWSL` 仍占
+16.5 GB（LMCache 停掉后 WSL VM 不还内存，`.wslconfig` 里 `instanceIdleTimeout=-1`）。
+`wsl --shutdown` 后 free 48.4 GB，门禁恢复通过。控制台需要 LMCache 时会自动拉起 WSL。

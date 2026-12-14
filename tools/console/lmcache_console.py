@@ -1595,12 +1595,24 @@ def main() -> int:
         print(f"console page not found: {page}", file=sys.stderr)
         return 2
 
-    root = Path(__file__).resolve().parent.parent.parent
-    exe = Path(args.serve_exe) if args.serve_exe else root / "ninfer-serve.exe"
-    if not exe.is_file():
-        dev = root / "build-win" / "apps" / "ninfer-serve.exe"
-        if dev.is_file():
-            exe = dev
+    here = Path(__file__).resolve().parent
+    root = here.parent.parent
+    # The engine sits in a different place in every layout this file runs from: the release has
+    # console\ beside ninfer-serve.exe (here.parent), the repo has tools\console and the binary under
+    # build-win\apps, and a checkout that copied the console next to the release needs the same two.
+    # Try each candidate instead of assuming one depth (the packaged console used to look for
+    # R:\ninfer-serve.exe and reported a path error for a binary that was right next door).
+    candidates = []
+    if args.serve_exe:
+        candidates.append(Path(args.serve_exe))
+    candidates += [
+        here / "ninfer-serve.exe",                 # console and engine in one folder
+        here.parent / "ninfer-serve.exe",          # release: <root>\console\..\ninfer-serve.exe
+        here.parent / "build-win" / "apps" / "ninfer-serve.exe",   # release with a build tree
+        root / "ninfer-serve.exe",                 # repo root
+        root / "build-win" / "apps" / "ninfer-serve.exe",           # repo build
+    ]
+    exe = next((candidate for candidate in candidates if candidate.is_file()), candidates[0])
     roots = [Path(item) for item in args.models_root] if args.models_root else \
         [Path("R:/model"), root.parent / "model"]
     log_path = Path(args.log) if args.log else Path(__file__).resolve().parent / "console.log"

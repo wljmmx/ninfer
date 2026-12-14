@@ -14,7 +14,7 @@ param(
     [string]$Build = '',
     [switch]$WithChecksums,
     [string]$PrecisionArtifact = 'R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer',
-    [string]$NativeArtifact = 'R:\model\qwen4_35b_a3b\_wtest\qwen4_35b_a3b_q4native.ninfer',
+    [string]$NativeArtifact = 'R:\model\qwen4_35b_a3b_q4native\qwen4_35b_a3b_q4native.ninfer',
     [string]$LoopAdapter = 'R:\model\qwen4_35b_a3b\looped\Qwen4-35B-A3B-Loop.safetensors'
 )
 $ErrorActionPreference = 'Stop'
