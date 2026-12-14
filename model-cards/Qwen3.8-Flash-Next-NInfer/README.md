@@ -97,6 +97,22 @@ against `15.533755882784398` within 0.1%. It also refuses any artifact that decl
 Recorded 2026-11-19 on the sm_89 port at `5caf0f0b`; the value repeats to delta 0.000% in about a
 minute.
 
+## Cache tiers (KV paging, Host overflow, SSD, LMCache)
+
+- **KV Host overflow / device-to-host paging**: a tiered KV arena is planned and runs on the sm_89
+  runtime (`resident=629/1024` in a measured 1,024-page plan) with Host↔Device page movement. One
+  measurement round saw an intermittent `cudaErrorIllegalAddress` in the first request with a bounded
+  window; the same configuration then passed eight consecutive runs, so treat bounded-window paging
+  on this artifact as verified-but-watch. This artifact streams its experts (115 GiB) through a
+  ~29.7 GiB pinned Host tier, so do not co-run it with another large model on the same 24 GB card.
+- **PLE cache limit (by design):** the PLE n-gram history is not part of the KV state image, so
+  prefix/checkpoint resume and third-tier KV restore are declined and requests prefill cold; the
+  third tier skips storing blocks for this model.
+- **SSD spill** and **SSD tier directory** are compiled into the serving binary; the tier path is
+  verified on the non-PLE 27B artifact, while this artifact's tier store is skipped by the PLE rule.
+- **LMCache** attaches at startup; an unreachable endpoint leaves the cache off (a few seconds of
+  startup cost) and restore is gated off for PLE models.
+
 ## Notes on this port
 
 - Built and gated on RTX 4090 (sm_89) / Windows 11 / CUDA 13.5; the artifact itself is

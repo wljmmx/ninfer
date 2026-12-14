@@ -9970,3 +9970,72 @@ KV 地址池**：请求只 activate/deactivate，不再由 KVHistory 持有；ab
 - 环境边界：A 在空闲 RAM 不足时会以
   `the registered-mapped host tier (tier) cannot be pinned right now` 拒绝启动（不是 dtype 缺陷）。
 - 日志：`.temp\dtype-matrix\`（51 份 + `FINAL-matrix.md`）。
+
+## 287. KV 分页/Host 溢出/SSD/LMCache 复核（2026-12-14，两个新模型）
+
+对象：A = `qwen4_35b_a3b.ninfer`，B = `qwen3_8_flash_next_v5_e2.ninfer`。均为
+`Qwen4ExpForCausalLM`（带 PLE n-gram 历史）。所有测试用现有二进制，GPU 串行，日志在
+`.temp\kv-regress\`。
+
+### 287.1 机制结论
+
+| 机制 | A | B |
+|---|---|---|
+| VRAM KV + Host 溢出/回读 | **PASS**：tiered arena + demote + Host→Device 回读均有计数证据（`[kv-page-in] refetched=1`、`spilled_pages`/`fetched_pages`），无崩溃；窗口=4 时有损且不可重复，full-resident 对照可重复 | **PASS（复测）**：tiered plan 正确（resident=629/1024），首请求 200；曾在一轮测试中 2/2 `cudaErrorIllegalAddress`，同命令随后 8 次全部 200，未再复现（见 287.4） |
+| SSD spill 文件 | **写 PASS**：`[spill] need=82575360 freed=82575360`，生成 267 MB spill 文件；**回读未触发**（窗口契约让被地址的页保持 Device 驻留） | 未单独跑（代码与 A 相同） |
+| SSD tier 目录 | 旧代码：store PASS、restore **HTTP 500**（PLE 无法恢复）→ **已修**：现在 PLE 模型 store 跳过、restore 明确 declined 并冷跑 200 | 同 A（PLE 同族） |
+| LMCache | attach 失败时 cache off；**端到端未验证**（本机无 lmcache server，按指令未安装）；LE 外，PLE 模型的 restore 在 `resource_manager.h` 已被门禁关闭（设计如此） | 同 A |
+
+### 287.2 本轮修复（P0：KV tier 对 PLE 模型不再 500 / 不再写入脏块）
+
+`Qwen4Exp` 的 PLE 九列 n-gram 历史不在 `StateImage` 里，恢复会被 binding 拒绝
+（`PLE cannot resume a restored context`），此前表现为"store 成功、下一次进程 restore 时请求 500"。
+修复：
+
+- `program_impl.cpp::tier_open`：PLE 模型直接 `declined: PLE history is not part of the
+  third-tier payload`，请求冷跑；
+- `capture.cpp::publish_capture`：PLE 模型不再写入 third-tier（避免给共享 tier 目录留下不可用块）。
+
+验证（A）：
+- run1 请求 200，日志 `[kvt] declined: PLE history is not part of the third-tier payload`，目录只有
+  212 B 的 tier 元数据，无 158 MB checkpoint；
+- run2（新进程）请求 200，同样 declined，无 500。
+
+回归对照（非 PLE 的 27B dense）：tier store 写入 158 MB 块并 `[kvt] stored ... frontier=8 pages=1`；
+新进程 `[kvt] reopened ... frontier=8`，请求 200，延迟 1.45 s → **0.63 s**，说明 tier 路径本身未被修坏。
+
+### 287.3 其它已验证事实 / 警告
+
+- LMCache 指向不可达 endpoint：attach 在**启动时**失败并 cache off，启动多约 4.8 s（13.3 s vs 8.5 s），
+  但同一请求延迟 0.4 s（与不开 LMCache 相同）——本轮未复现代理报告中 145 s 的 submit 停顿；
+  端到端发布/恢复门禁仍需要一台真实的 lmcache server 才能验收。
+- tiered plan 上 serve 的 `--kv-evict-window/--kv-evict-sink` 会被 plan 覆盖，只有环境变量
+  `NINFER_KV_EVICT_WINDOW/_SINK` 通道生效（`model_instance.cpp:3352-3428`）——operability 注意项。
+- tiered plan 上 `NINFER_KV_EVICT_WINDOW >= logical pages` 会启动挂起（600 s 未 ready），应避免；
+  本轮未改代码，记为已知边界。
+- Host 溢出 recipe：A 需要约 26.4 GiB 空闲物理内存用于 pin；若不想 pin 整层，可用
+  `NINFER_EXPERT_CACHE_MB=19700 NINFER_EXPERT_HOST_ARENA_MB=1024 NINFER_HOST_PREFETCH_SLOTS=0`（1 GiB）。
+  B 需要约 29.7 GiB pinned host tier（115 GiB 工件流式），device plan 19.3 GiB，不能与 A 同卡并发。
+
+### 287.4 B 的间歇性 `cudaErrorIllegalAddress`（未完全归因）
+
+同一命令（tiered KV + window 16 环境变量）在一轮测试中 2/2 在首请求崩溃（`ffn.cpp:423`
+`cudaEventSynchronize` 报 illegal address），但随后同一配置连续 8 次全部 200；`CUDA_LAUNCH_BLOCKING=1`
+时也 200（指示为异步竞态）。崩溃时 CUDA graph 已被 `[graph] skipped` 关掉，所以不是 graph。
+当前结论：**间歇性、未复现**，记为 watch item；B 的 KV 分页验收暂按"可用但有一次不可复现故障"记录，
+后续若复现应优先用 compute-sanitizer 定位。
+
+## 288. 发布包重建（\R:\infer-release\，含 PLE tier 修复，2026-12-14）
+
+- 重新编译 \
+infer\/\
+infer-serve\/\
+infer_bench\（含 §287.2 的 PLE third-tier 修复）并按
+  §285 的多文件 manifest 重新打包到 **\R:\infer-release\**（\-WithChecksums\）。
+- 冒烟（打包后的二进制）：
+  - precision 24-id 逐位不变；
+  - serve c=8：16/16 OK，聚合 80.1 tok/s（32 token 请求）；
+  - serve loop：T=2 两请求 200 → 切 T=1 两请求 200；
+  - PLE third-tier：请求 200，日志 \declined: PLE history is not part of the third-tier payload\。
+- artifacts（manifest 记录每个 part）：precision 主文件 SHA256 \$shaPrec\；q4native 主文件
+  SHA256 \$shaQ4\；loop adapter \$shaAd\。

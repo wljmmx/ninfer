@@ -123,6 +123,22 @@ gate. No dtype errors and no silent bf16 fallback: the KV payload bytes match th
 in every run, and `NINFER_QSA_SPARSE_GQA_QUANT_KV=0` is the only thing that pins a run to bf16 (it
 logs the substitution). `--kv-dtype fp8` remains the recorded gate baseline.
 
+## Cache tiers (KV paging, Host overflow, SSD, LMCache)
+
+- **KV Host overflow / device-to-host paging** works on the sm_89 runtime: a tiered KV arena demotes
+  pages to the Host KV tier and fetches addressed pages back (`[kv-page-in] refetched=...`). Without a
+  bounded eviction window the step reads its whole history; with one, the window is lossy and should be
+  sized from the quality target rather than the smallest value that runs.
+- **PLE cache limit (by design):** this model keeps its PLE n-gram history outside the KV state image,
+  so prefix/checkpoint resume and third-tier KV restore are declined and every request prefills cold.
+  The third tier also skips storing blocks for this model (so a shared tier directory is not poisoned
+  with unreadable entries).
+- **SSD spill** (`NINFER_KV_SPILL_MB`/`NINFER_KV_SPILL_DIR`) and the **SSD tier directory**
+  (`NINFER_KV_TIER_DIR`) are wired; the tier path is verified on the non-PLE 27B artifact. On this
+  artifact the tier store is skipped by the PLE rule above.
+- **LMCache** (`NINFER_LMCACHE_RESTORE=1` + endpoint) attaches at startup and drops back to "cache
+  off" when the endpoint is unreachable; restore is gated off for PLE models for the same reason.
+
 ## Notes on this port
 
 - Built and gated on RTX 4090 (sm_89) / Windows 11 / CUDA 13.x; the artifact is

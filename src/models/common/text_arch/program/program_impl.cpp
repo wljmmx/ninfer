@@ -977,6 +977,15 @@ bool ProgramImpl::tier_selftest() {
 
 std::optional<TierSource> ProgramImpl::tier_open(const RequestBasePlan& base, std::string* error) {
     if (kv_tier == nullptr || !base.impl_) { return std::nullopt; }
+    // Qwen4Exp keeps its PLE n-gram history outside the StateImage, so a tier block can restore the
+    // KV half only to have binding refuse it with "PLE cannot resume a restored context". That turns
+    // a cache miss into an HTTP 500 (measured 2026-12-14: store succeeded, a fresh process reopened
+    // the block, then the request failed). Decline the tier here instead - the request prefills cold,
+    // which is exactly what the checkpoint cache already does for these models.
+    if (ple != nullptr && ple->present()) {
+        if (error != nullptr) { *error = "PLE history is not part of the third-tier payload"; }
+        return std::nullopt;
+    }
     const auto& plan = *base.impl_;
     // Prefix reuse disabled means the operator asked for cold prefill. A disk hit must not override
     // that: the flag exists to make exactly this kind of reuse switchable off.

@@ -92,3 +92,16 @@ DLLs, `manifest.json` and `docs/`.
 The manifest now lists every part of a multi-file v3 artifact: the precision artifact is
 `qwen4_35b_a3b.ninfer` + `.part-0001` (37,972,334,616 B in total, SHA256 per part), and the q4native
 artifact is likewise two parts (32,802,166,040 B in total). Copy both parts of an artifact together.
+
+## Post-release verification: cache tiers (2026-12-14)
+
+- PLE third-tier regression fixed: the KV tier no longer stores blocks for Qwen4Exp/PLE models and
+  `tier_open` declines them instead of failing the request with `PLE cannot resume a restored
+  context`. Measured: 200 on both the storing process and a freshly started process; the non-PLE 27B
+  artifact still stores and reopens its tier block (request latency 1.45 s -> 0.63 s).
+- LMCache with an unreachable endpoint leaves the cache off at startup (+~4.8 s) and does not change
+  request latency; end-to-end LMCache still needs a live server to be accepted.
+- KV host overflow (demote + Host->Device page-in) verified on Qwen4-35B-A3B; the SSD spill file
+  writes, and the SSD tier directory works on the non-PLE artifact. An intermittent
+  `cudaErrorIllegalAddress` was seen once on Qwen3.8-Flash-Next with bounded-window paging and has not
+  reproduced in eight consecutive runs (recorded as a watch item in the audit ledger).

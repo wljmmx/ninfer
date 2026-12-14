@@ -353,7 +353,11 @@ void ProgramImpl::publish_capture(ContextTransaction& tx) {
     //
     // Once per capture, not once per point: the points of a group share one KV run and one state
     // image, so writing each of them would store the same bytes two or three times.
-    if (kv_tier != nullptr && !tx.capture_points.empty() && tx.reuse_frontier > 0 &&
+    // Same PLE contract as tier_open: a block whose state image cannot carry the n-gram history must
+    // never be written, or a later process reopens it and refuses the request. The store is the only
+    // writer, so skipping it here keeps a shared tier directory clean for the models that can use it.
+    const bool ple_history = ple != nullptr && ple->present();
+    if (kv_tier != nullptr && !ple_history && !tx.capture_points.empty() && tx.reuse_frontier > 0 &&
         request.base && request.base->prompt && !request.base->prompt->token_ids.empty()) {
         const auto handle = tx.capture_points.front().first;
         // port (sm_89): keyed by the whole prompt, not by the frontier. A reader only has a prompt,
