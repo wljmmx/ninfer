@@ -47,7 +47,7 @@
 | 输出头 | 248320×2560 q5_g64，398 MiB | 248320×2048 q5_g64，318 MiB | 同 precision |
 | PLE 表 | 320,001,536×160 `ggml_iq4_nl`，**27,466 MiB** | 160,003,584×128 `ggml_iq4_nl`，10,987 MiB | 同 precision |
 | 专家矩阵（bank） | 48×3=144 banks / **73,728** 矩阵；IQ3/IQ2/IQ4 混合 GGML | 30,720 矩阵（q4_k 48 + q5_k 48 + q6_k 24） | 原生 groupwise int8：q4_g64×80 + q5_g64×40（设备常驻，无 host expert tier） |
-| artifact | 70.59 GiB / 3 卷；**text-only**（无 vision/mtp/dflash2） | 38.25 GiB / 2 卷；text+vision+mtp+dflash2 | 33.99 GiB / 2 卷；text+vision+mtp+dflash2 |
+| artifact | 70.59 GiB / 3 卷；**text-only**（无 vision/mtp/dflash2） | 38.25 GB（35.63 GiB）/ 2 卷；text+vision+mtp+dflash2 | 35.32 GB（32.89 GiB）/ 2 卷；text+vision+mtp+dflash2 |
 | profile / 静态座 | `expert-profile.bin` 294,912 B → auto 静态座 | `expert-profile.bin` 122,880 B → auto 静态座 | **目录无 profile** → 日志 `profile not found - dynamic placement` |
 | 家族默认（两者相同） | static placement、mapped host tier、window graph、19000 MiB expert budget、startup headroom 1024 MiB、upload turns 8、MoE row block 64、host-leg prefill/host freeze/grouped MMA16（GGML 专家） | 同左 | 同左（但非 GGML 专家，不设 host-leg prefill；c>1 时另有并发默认，见下） |
 | 投机/视觉 | 无 MTP/DFlash2/vision 组件（`--spec` 不可用） | MTP+DFlash2+vision；`--lm-head-draft` 目前被丢弃（无 `text.proposal`）；DFlash2 用全量头 | 同 precision；spec 启用时 graph capture 被禁用 |
@@ -117,7 +117,7 @@
 1. **模式差异**：auto=平衡/证据下注/8 图/3:1/3% 回退；performance=专家优先/4 图/8:1/5% 回退/freeze 禁用/拨盘加速/prefetch 重探；
    stable=无 KV tiering/全 logical 图/KV 优先/1:1/只降不升/拨盘禁用/prefetch≥10%。
 2. **模型差异**：qwen4exp 48 层/512 专家/73,728 矩阵/PLE 27.5 GB/70.6 GiB/仅 text/无 spec+vision/无 profile 强制 performance 规则；
-   35B precision 40 层/256 专家/30,720 矩阵/PLE 11 GB/38.25 GiB/含 vision+mtp+dflash2/profile 静态座/默认 auto；
+   35B precision 40 层/256 专家/30,720 矩阵/PLE 11 GB/38.25 GB（35.63 GiB）/含 vision+mtp+dflash2/profile 静态座/默认 auto；
    q4native 非 GGML 专家常驻 + 无 host expert tier + 无 profile（动态放置）+ c>1 默认 performance。
 3. **可行性差异**：262k 上下文 + 24 GB 下，qwen4exp/35B 的 auto/performance 依赖 KV tiering；stable 关 tiering 会拒绝。
 4. **启动 vs 运行**：切档只改运行期策略（并发/prefetch/拨盘/freeze/decode 配额）；StateImage 数、KV tiering、初始容量下注
