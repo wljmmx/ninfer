@@ -9494,3 +9494,17 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
 2. gate/up 的 rt 内核：上一轮 rt32（2 CTA/SM）证明单纯提高占用无效，需真正流水化（异步拷贝 + 双缓冲
    权重/x staging，消除每 pass 的同步墙）；
 3. 非 MoE 250–270 ms 需要逐项定位（QSA attention / linear / PLE 门控），下轮加分段计时确定。
+
+## 265. down 内核瓶颈分析（round 265）
+
+`down_mma16_kernel`（4K 下 2.8–4.2 ms/layer）结构审查：
+
+- CTA = (expert, 64 hidden cols of one 512-col slice)，8 warps（2 路由块 × 4 列块）、kMaxPass=8、
+  kRoutes=32；K 只有 **2 个 kb 迭代**（intermediate 512 / kBlock 256），每层 8192 个 CTA（≈64 波）；
+- 每 CTA ≈ 8.4 MFLOP、约 55 µs → 单 SM 有效算力 ≈150 GFLOP/s（tensor 峰值个位数百分比），
+  与 gate/up 同病：每 pass 两次 `__syncthreads` + 仅 16 个 kt 的 wmma → 同步墙主导；
+- 每层额外流量：down 写 f32 contrib 67 MB + reduce 读 67 MB ≈134 MB（~0.13 ms @1 TB/s），
+  即使融合 down+reduce 也只省 ~4% 的 down 时间，不是主因；
+- 结论：down 与 gate/up 需要同一套结构改造（异步拷贝 + 双缓冲 + 减少同步），不是独立小优化。
+- 当前 4K 预算：MoE ~380 ms（59%）、非 MoE ~260 ms（41%）；9k 需两边同时 -25~30%，
+  与 v13 计划里"内核专项 5–8 天"的估时一致。
