@@ -9701,3 +9701,26 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
 1. 子块向量化 K-quant 解码（32 值共享 d/dmin/scale，nibble→f16 用半字节查表/向量转换），
    目标把 decode 从 1.6 ms/层降到 0.5 ms 以内；
 2. 非 MoE 段（~240 ms/4K）与 down 段的同法隔离实验，确定下一优先项。
+
+## 275. Q4_K 直接写 f16 解码实验：位精确但无收益（已回退）（round 275）
+
+在 rt 内核里把 Q4_K 解码从"decode_span_vec4k → 64-float 中间数组 → __float2half 循环"改成
+**直接写共享 f16 tile**（同一表达式 `d1 * float(q & 15) - m1`，同一 group scale），以消除中间数组与一次转换循环。
+
+- 24-id **逐位一致**；
+- warm bench pp4096 = 6,675（与基线 6,650–6,700 无差别）；`[moe-time]` gate/up 5.34 ms vs 之前 5.27 ms
+  —— 无收益；
+- 结论：编译器已把中间 float 数组/转换消掉，decode 的 30% 是**纯解包算术**，不是 staging 或转换开销。
+- 已回退（保留 env 诊断 `NINFER_GGML_SKIP_DECODE`）。
+
+### 9k 可行性证据汇总（供决策）
+
+1. 本移植精度线 4K prefill：**6.6–6.7k**（bench）。
+2. 官方 Strata 在 RTX 4090、Qwen4-35B-A3B、IQ3 全驻留 + q4_lite（int8 A8，理论上比 K-quant 快）的社区成绩：
+   4K prefill **4,806 tok/s**、16K 5,403；我们的 K-quant 精度线已比它高 ~37%。
+3. decode 隔离：gate/up 5.27 ms 中 decode 1.58 ms；去掉 decode 后 37 TFLOP/s（约 11% 峰值）。
+4. 已试且无效的方向：tile 形状（rt32/rt64/rt2p/kMchunk/kRtMaxPass/512 线程）、stride padding、
+   f16 激活平面、直接解码、barrier 减半（rt64 +1%）、smem 占用（2 CTA/SM）。
+5. 结论：在 K-quant + f16 mma 的数值契约下，要再提 35% 到 9k，需要一次**真正的流水化内核重写**
+   （warp 特化 + cp.async 多级流水），工作量以天计且收益不确定；另一条路是改数值契约走 int8/A8 路径
+   （q4native 已验证 12.1k，但门禁/PPL 需重新定义）。
