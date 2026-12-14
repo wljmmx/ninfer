@@ -748,14 +748,33 @@ ATTN_FUSION = ("attn_q.weight", "attn_k.weight", "attn_v.weight")
 FUSED_ATTENTION_GEOMETRIES = {(6144, 1024, 5120), (4096, 512, 2048)}
 
 
-def fuse_attention_projection(objs: list, bindings: dict) -> tuple:
+def fuse_attention_projection(objs: list, bindings: dict, heads: int, head_dim: int) -> tuple:
     """Fold q / k / gate / v into the one contiguous Q8 parent the fused attention form reads.
 
+    llama.cpp keeps Qwen4's output gate inside `attn_q.weight` as a (2*Q, H) parent whose rows are
+    **head-interleaved**: per head j, [j*2*d, j*2*d+d) is q and [j*2*d+d, j*2*d+2*d) is the gate.
+    The engine's fused parent is [query head-major | key | gate head-major | value], so the q block is
+    de-interleaved by head here (the previous global-half split silently swapped q and gate rows).
     Only layers whose geometry one of the engine's fused forms registers are folded; the rest keep
     their own objects. Every byte of a fused payload is the one the quantiser produced: Q8_0 became
     q8_g32_fp16 without touching a code or a scale, and this only moves whole rows; wider sources are
     widened by `encode_q8_g32` only where a fused parent demands one encoding.
     """
+    block = 2 * head_dim
+
+    def deinterleave(codes_bytes, scales_bytes, rows: int, cols: int):
+        groups = cols // 32
+        codes = np.frombuffer(codes_bytes, dtype=np.int8).reshape(rows, cols)
+        scales = np.frombuffer(scales_bytes, dtype=np.uint8).reshape(rows, groups * 2)
+        q_rows = np.concatenate([codes[h * block:h * block + head_dim] for h in range(heads)])
+        gate_rows = np.concatenate([codes[h * block + head_dim:(h + 1) * block]
+                                    for h in range(heads)])
+        q_scales = np.concatenate([scales[h * block:h * block + head_dim] for h in range(heads)])
+        gate_scales = np.concatenate([scales[h * block + head_dim:(h + 1) * block]
+                                      for h in range(heads)])
+        return (q_rows.tobytes(), gate_rows.tobytes(),
+                q_scales.tobytes(), gate_scales.tobytes())
+
     by_id = {o.id: o for o in objs}
     patched = dict(bindings)
     drop = set()
@@ -770,69 +789,41 @@ def fuse_attention_projection(objs: list, bindings: dict) -> tuple:
         if (q.shape[0] // 2, k.shape[0], q.shape[1]) not in FUSED_ATTENTION_GEOMETRIES:
             separate += 1
             continue
+        q_rows, k_rows, v_rows = q.shape[0], k.shape[0], v.shape[0]
+        cols = q.shape[1]
+        half = q_rows // 2
+        if half != heads * head_dim or q_rows != 2 * half:
+            raise ValueError(f"{prefix}: attn_q rows {q_rows} are not {heads} heads x 2 x {head_dim}")
         if any(o.fmt != "q8_g32_fp16" for o in (q, k, v)):
             # One encoding per parent. The GGUF's last layer keeps its attention in Q5_K, so those
             # four matrices are widened to q8 here and only there.
             planes = []
             for o in (q, k, v):
-                rows, cols = o.shape[0], o.shape[1]
-                want = list(o.shape)
+                rows, c = o.shape[0], o.shape[1]
                 if o.fmt == "q8_g32_fp16":
-                    planes.append(split_q8_planes(o.blob, rows, cols))
+                    planes.append(split_q8_planes(o.blob, rows, c))
                 else:
                     f32 = dequant_matrix(o).astype(np.float32)
-                    planes.append(encode_q8_g32(f32.reshape(rows, cols)))
+                    planes.append(encode_q8_g32(f32.reshape(rows, c)))
             (qc, qs), (kc, ks), (vc, vs) = planes
-            q_rows, k_rows, v_rows = q.shape[0], k.shape[0], v.shape[0]
-            cols = q.shape[1]
-            half = q_rows // 2
-            row = cols
-            g = cols // 32
-            payload = join_q8_planes(
-                qc[: half * row] + kc + qc[half * row:] + vc,
-                qs[: half * g * 2] + ks + qs[half * g * 2:] + vs)
-            rows_total = q_rows + k_rows + v_rows
-            fused = Obj(id=f"{prefix}attn_qkv.weight", kind="tensor", shape=[rows_total, cols],
-                        fmt="q8_g32_fp16", layout="row_split_k128_v1", src=None, src_offset=0,
-                        bytes=len(payload), blob=payload)
-            added.append(fused)
-            at = 0
-            for span_rows, name in ((half, "query"), (k_rows, "key"), (half, "output_gate"),
-                                    (v_rows, "value")):
-                span = span_rows * row
-                patched[f"text/layers/{layer}/attention/{name}"] = {
-                    "parts": [{"object": fused.id, "range": [at, at + span]}]}
-                at += span
-            drop.update(ids)
-            continue
-        if not (q.shape[1] == k.shape[1] == v.shape[1]):
-            raise ValueError(f"{prefix}: attention projections differ in width")
-        cols = q.shape[1]
-        q_rows, k_rows, v_rows = q.shape[0], k.shape[0], v.shape[0]
-        half = q_rows // 2
-        if half != k_rows * (half // k_rows):
-            raise ValueError(f"{prefix}: attn_q is not q|gate halves of a kv-shaped block")
-        qc, qs = split_q8_planes(q.blob, q_rows, cols)
-        kc, ks = split_q8_planes(k.blob, k_rows, cols)
-        vc, vs = split_q8_planes(v.blob, v_rows, cols)
-        row = cols
-        seq = [
-            ("query", qc[: half * row], qs[: half * 2 * (cols // 32)]),
-            ("key", kc, ks),
-            ("output_gate", qc[half * row:], qs[half * 2 * (cols // 32):]),
-            ("value", vc, vs),
-        ]
-        codes = b"".join(part[1] for part in seq)
-        scales = b"".join(part[2] for part in seq)
+        else:
+            qc, qs = split_q8_planes(q.blob, q_rows, cols)
+            kc, ks = split_q8_planes(k.blob, k_rows, cols)
+            vc, vs = split_q8_planes(v.blob, v_rows, cols)
+        q_codes, g_codes, q_scales, g_scales = deinterleave(qc, qs, q_rows, cols)
+        codes = q_codes + kc + g_codes + vc
+        scales = q_scales + ks + g_scales + vs
         payload = join_q8_planes(codes, scales)
         rows_total = q_rows + k_rows + v_rows
         fused = Obj(id=f"{prefix}attn_qkv.weight", kind="tensor", shape=[rows_total, cols],
                     fmt="q8_g32_fp16", layout="row_split_k128_v1", src=None, src_offset=0,
                     bytes=len(payload), blob=payload)
         added.append(fused)
+        row = cols
         at = 0
-        for name, codes_part, _ in seq:
-            span = (len(codes_part) // row) * row
+        for span_rows, name in ((half, "query"), (k_rows, "key"), (half, "output_gate"),
+                                (v_rows, "value")):
+            span = span_rows * row
             patched[f"text/layers/{layer}/attention/{name}"] = {
                 "parts": [{"object": fused.id, "range": [at, at + span]}]}
             at += span
@@ -2733,7 +2724,7 @@ def main() -> int:
     if args.native_experts:
         text_objs, native_counts = requant_native_experts(text_objs, args.out)
         print("native experts: " + ", ".join(f"{k} x{v}" for k, v in sorted(native_counts.items())))
-    text_objs, bindings, fused_attn, separate_attn = fuse_attention_projection(text_objs, bindings)
+    text_objs, bindings, fused_attn, separate_attn = fuse_attention_projection(text_objs, bindings, int(cfg["num_attention_heads"]), int(cfg["head_dim"]))
     if fused_attn:
         print(f"fused attention projections: {fused_attn} layers")
     if separate_attn:
@@ -2991,7 +2982,6 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
 
 
 

@@ -101,6 +101,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--src", required=True)
     parser.add_argument("--out", required=True)
+    parser.add_argument("--all-attention", action="store_true",
+                        help="patch every fused attention parent (text + MTP), not only MTP")
     args = parser.parse_args()
 
     source = Artifact(args.src)
@@ -115,7 +117,11 @@ def main():
     layout = payload_layout(copy)
     targets = {}
     for name, binding in copy.directory.bindings.items():
-        if name.startswith("mtp/") and name.endswith("/attention/query"):
+        match = name.endswith("/attention/query") if args.all_attention else (
+            name.startswith("mtp/") and name.endswith("/attention/query"))
+        if not match:
+            continue
+        if True:
             targets[binding["parts"][0]["object"]] = name
     objects = {obj.id: obj for obj in copy.directory.objects}
     perm = permutation()
