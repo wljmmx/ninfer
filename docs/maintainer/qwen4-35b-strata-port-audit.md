@@ -9241,3 +9241,26 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
 - 默认路径完全不变（无 adapter 时单份 KV/单行表）；基础 24-id 逐位不变；T=2 实验路径仍正常生成。
 - 下一步：KV 增长路径把 row0 的页映射**镜像**到 pass 行（独立物理页），QSA 执行按 pass 选行；
   然后 QSA tail/index 状态按 pass 槽位绑定（规划已含 +1 槽位/extra pass）。
+
+## 250. round 16：KV 镜像实现路径盘点 + 分组 prefill tile 实验（负结果）
+
+### 250.1 QSA per-pass KV 的落地路径（已定位，下一阶段实施）
+
+- KV 地址空间模型已支持**多个 address space**（`KVAddressSpaceStore::create_active(growth_pages, execution_row, stream)`），
+  现有 backend KV 就是第二个地址空间的先例；
+- 实现方案（单序列 CLI/bench 路径先行）：
+  1. 创建主 text KV 地址（row0）后，为每个 extra pass 创建独立地址空间，execution_row = lane + p*lanes
+     （表行已在 §249 按 T 扩展）；
+  2. KV 增长沿用主地址的 reserve_growth/settle_growth 节奏，对 pass 地址做同样操作（独立物理页），
+     使同一 token 位置在 pass 行上映射到自己的页；
+  3. QSA 执行按当前 pass 绑定对应 `kv_table_rows`（pass p 行）；
+  4. QSA tail/index 状态使用 §243 预留的 per-pass image 槽位；
+  5. checkpoint/fork/prefix 路径暂不支持 loop（会明确拒绝），后续再扩展。
+- 该改动跨 program_impl/program/request_plan/binding 四处，是多轮工作量；本轮完成路径盘点与依赖确认。
+
+### 250.2 分组 prefill 的 tile 实验（负结果）
+
+尝试把 route-inner tile 的 `kMchunk` 16→32（kRtRoutes 32→64，期望提高权重解码复用）：
+- 编译通过，但启动 launch 报 `cudaErrorInvalidValue`（共享内存/launch 配置超出限制）；
+- 已回退，`ninfer_bench` 重建后 `pp4096 = 6,910.6 ± 12.7`，与此前 6.9k 基线一致；
+- 结论：该 tile 受 smem 上限约束，9k 目标需从内核结构（dequant 向量化/双缓冲）而非单纯加大 tile 入手。
