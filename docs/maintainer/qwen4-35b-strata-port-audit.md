@@ -9508,3 +9508,26 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
 - 结论：down 与 gate/up 需要同一套结构改造（异步拷贝 + 双缓冲 + 减少同步），不是独立小优化。
 - 当前 4K 预算：MoE ~380 ms（59%）、非 MoE ~260 ms（41%）；9k 需两边同时 -25~30%，
   与 v13 计划里"内核专项 5–8 天"的估时一致。
+
+## 266. 非 MoE 段与 host 提交的定量分解（round 266）
+
+用 `NINFER_PARTITION=1`（仅此开关，避免 `NINFER_MOE_PREFILL_TIME` 的逐层同步干扰）测 4K prefill：
+
+- block wall = **614–652 ms**（40 层，4096 tokens）；
+- host 提交段合计 **370–470 ms**：mixer（attention/GDN 段）167–208 ms + ffn 段 202–264 ms；
+- 块间 boundary 3–32 ms；unaccounted ≈ **197–207 ms**（chunk 末尾等待 GPU 的尾时间）。
+- 与 MoE 事件计时（gate/up+down ≈380 ms）和非 MoE 余量（≈240 ms）对照：GPU 总工作量 ≈620 ms
+  ≈ block wall，**当前 prefill 是 GPU 工作量受限**；host 提交（≈400–470 ms）已经接近 GPU 时间，
+  一旦 GPU 提速，host 提交会立刻成为下一个上限。
+- 已知 host 提交里含**逐层 router ids 的 D2H 回读 + `cudaStreamSynchronize`**
+  （`ffn.cpp:398-463/519-534`），这既是 host 时间的来源，也是 prefill 无法直接 CUDA Graph 化的原因。
+
+### 9k 的完整路径（更新）
+
+| 预算项 | 当前 | 需要 |
+|---|---|---|
+| GPU MoE | ~380 ms | 结构流水化（gate/up、down 共用方案） |
+| GPU 非 MoE | ~240 ms | 逐项定位（QSA attention / GDN / PLE）后优化 |
+| host 提交 | ~400–470 ms（与 GPU 重叠） | 去掉逐层 route 回读同步（device 侧 dispatch）→ 才能 graph 化 |
+
+结论不变：9k 需要"GPU 内核 + host 提交"两条同时动，属于专项工程；当前 6.6–6.9k 稳定。
