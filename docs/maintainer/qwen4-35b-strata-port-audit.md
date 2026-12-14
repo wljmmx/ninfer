@@ -9341,3 +9341,19 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
 
 - 已知限制：pass 行的页映射目前只到 prompt frontier（激活时），decode 增长尚未镜像；
   越过映射的页按 absent 处理，因此数值仍非最终（下一步把增长镜像与行绑定一起验证）。
+
+## 256. KV 增长镜像需要同步“逻辑页创建”，物理页预留不够（round 256）
+
+在 QSA pass 行已绑定（§255）的前提下重试增长镜像（reserve/settle 对每个 pass 地址镜像）：
+
+- 编译通过，但 adapter+experiment 仍 **访问冲突**（exit=-1073740791）；
+- 根因修正（比上轮更明确）：主地址的每 token KV 增长不仅是**物理页预留**，还有**逻辑页创建/成员登记**
+  （logical page descriptors 属于该地址）；只对 pass 地址做物理预留，settle 时其映射引用的逻辑页不存在，
+  QSA 在 pass 行上取页即越界；
+- 已回滚 `request_plan.cpp`，重建后稳定：
+  - 默认路径 exit=0；
+  - adapter+experiment exit=0（8 tokens：`760 1156 682 5158 328 16 13 15`；由于 pass 行 decode 增长
+    尚未镜像，位置 5 之后的输出不具备确定性/正确性，属预期）；
+- 下一步（实现级）：在**主地址创建逻辑页**的同一处（KV append / logical_kv_store 增长点），为每个
+  pass 地址创建对应的逻辑页并预留物理页，然后同批 settle 发布其 execution row 映射；随后再测 T=2
+  的 prefill+32-token decode 与门禁。
