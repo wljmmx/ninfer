@@ -9744,3 +9744,21 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
 (a) **允许精度线 prefill 使用 A8 激活量化**（kernel/门禁/PPL 重定标）→ 预期直接进入 9–12k 区间；
 (b) 接受精度线 6.6–6.9k，release 时以"q4native 12k / precision 6.6k"两条线分别记录。
 在这两条路选定前，release 不发布（按用户"全部目标达成后 release"的指令）。
+
+## 277. Release 前置核验矩阵（round 277）
+
+两支 artifact 与 loop 路径的门禁复核（空载、无 env 默认路径）：
+
+| 路径 | 24-id |
+|---|---|
+| precision 默认 | `760 1156 369 9859 883 264 328 15 13 18 13 15 1 2243 314 2414 2512 328 16 15 17 19 1 471` ✅ |
+| q4native 默认 | `760 1156 369 9859 883 264 328 15 17 18 20 17 23 1 5604 303 279 2193 314 328 15 13 22 13` ✅ |
+| loop adapter + bypass（T=1） | 与 precision 默认**逐位一致** ✅ |
+| loop adapter + experiment（T=2） | `760 1156 369 9859 883 264 328 15 13 18 1 2243 13511 13 1921 3655 1892 1017 579 874 2193 2574 883 1092`（确定性已验） |
+
+release 工具链现状：`tools/release/package_windows_release.ps1`（产品三程序 + 可选 QA profile）与
+`gate_ppl.ps1`/`gate_prefill_merge.ps1` 是 27B 产品的门禁；Qwen4 A3B 交付需要一条与之并列的打包入口，
+清单应包含：`ninfer.exe`、`ninfer-serve.exe`、`ninfer-bench.exe`、两支 `.ninfer` artifact 的说明与
+校验和、loop adapter 引用、`docs/maintainer/canonical-benchmark.md` 快照。
+
+**9k 决策未定前不发布**；本轮把核验结果固化，待决策后一条命令即可打包。
