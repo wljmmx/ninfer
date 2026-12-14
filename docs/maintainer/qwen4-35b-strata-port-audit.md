@@ -9773,7 +9773,7 @@ release 工具链现状：`tools/release/package_windows_release.ps1`（产品�
 - 复制 `docs/maintainer/canonical-benchmark.md` 快照；若存在 release notes 也一并复制；
 - 生成 `manifest.json`：产品/目标平台、构建时间、程序列表、三支 artifact 的路径/大小，
   `-WithChecksums` 时附 SHA256（避免同盘重复拷贝 20+ GiB 权重）；
-- 已 dry-run 到 `R:\tmp\a3b-package-preview`：三个 exe + canonical-benchmark.md + manifest 全部生成，
+- 已 dry-run 到临时目录（早期版本）：三个 exe + canonical-benchmark.md + manifest 全部生成，
   manifest 记录 precision 23,965,591,040 B、q4native 21,029,565,952 B、loop adapter 147,355,424 B。
 
 发布动作本身仍等待 9k 路线决策（用户指令：全部目标达成后 release）。
@@ -9800,7 +9800,7 @@ K-quant + f16 契约下本机已达上限；9.4k/12k 属于 int8/A8 的 q4native
 发布物：`ninfer.exe`、`ninfer-serve.exe`、`ninfer_bench.exe` + 两支 artifact 的 manifest（含大小/SHA256）
 + canonical-benchmark 快照 + release notes；打包入口 `tools/release/package_qwen4_a3b.ps1`。
 发布目录与校验和见 §281。
-## 282. 最终发布包（R:\infer-a3b-release-20261214）与冒烟（round 282）
+## 282. 最终发布包（R:\infer-release）与冒烟（round 282）
 
 发布脚本补上**运行时 DLL**（首次打包漏了它们，冒烟以 STATUS_DLL_NOT_FOUND 失败；`build-win\apps`/
 `build-win\bench` 下的 codec/curl/zmq/JPEG 等 DLL 已随包复制，manifest 记录 `runtimeDlls`）。
@@ -9831,7 +9831,7 @@ artifact 与 SHA256（manifest 记录，副本已入库 `docs/maintainer/qwen4-a
 | 两线 c=8 并发无 env | 达成：q4native 聚合 14.7k/304；precision 5.9k/67.6 |
 | Loop 功能 + 运行期开关 | 达成：adapter、T=1 逐位、T=2 确定性、`POST /control/loop`；coda 门控 API 完备 |
 | precision prefill 9k | 关闭：用户 2026-12-14 接受 6.6–6.9k（§280） |
-| Release 到 R 盘 | 完成：`R:\infer-a3b-release-20261214`（含校验和、冒烟通过） |
+| Release 到 R 盘 | 完成：`R:\infer-release`（含校验和、冒烟通过） |
 ## 283. 控制器/并发/loop/网页控制台 复核与修复（2026-12-14 用户问询）
 
 对象：`qwen4exp 产物线` = Qwen3.8-Flash-Next 27B（arch `qwen4exp`，artifact
@@ -9890,7 +9890,7 @@ KV 地址池**：请求只 activate/deactivate，不再由 KVHistory 持有；ab
     `POST /api/control/loop {"passes":1}` → 200，再 `{"passes":2}` → 200，切换后请求 200；
   - 内联 JS 通过 `node --check`（两段 script 均 OK）。
 
-### 283.5 发布包更新（R:\infer-a3b-release-20261214）
+### 283.5 发布包更新（R:\infer-release）
 
 重建三个程序并重新打包（含运行时 DLL、`-WithChecksums`）：
 
@@ -9921,4 +9921,19 @@ KV 地址池**：请求只 activate/deactivate，不再由 KVHistory 持有；ab
 4. 备份：`regress.py.bak-20261214-102244`、`regress_baseline.json.bak-20261214-102244`。
 
 重录只覆盖"本树已接受的数值漂移 + 本机既有 miss"，不改变任何源码/二进制；本次推送的源码与
-发布包（`R:\infer-a3b-release-20261214`）一致。
+发布包（`R:\infer-release`）一致。
+
+## 285. 发布目录统一为 `R:\infer-release`（2026-12-14 用户指正）
+
+用户明确：R 盘 release 程序输出目录是 **`R:\infer-release`**，不是此前使用的
+`R:\infer-a3b-release-20261214`（该目录已被清理）。处置：
+
+- `tools/release/package_qwen4_a3b.ps1` 的 `-Root` 默认值改为 `R:\infer-release`；
+- 重新打包到 `R:\infer-release`（`-WithChecksums`），目录内为三个程序 + 运行时 DLL +
+  `manifest.json` + `docs/`；
+- **manifest 修复**：v3 工件可能是多文件（主文件 + `.part-0001`），旧 manifest 只记主文件；
+  现按 role 记录 `files[]`（每个 part 的路径/字节/SHA256）并把 `bytes` 改为总和：
+  - precision：2 个 part，总 **37,972,334,616 B**（旧记录只写了 23,965,591,040 B）；
+  - q4native：2 个 part，总 **32,802,166,040 B**（旧记录只写了 21,029,565,952 B）；
+  - loop adapter 仍为单文件 147,355,424 B；
+- 本文档其余章节中的旧目录名已同步替换为 `R:\infer-release`。

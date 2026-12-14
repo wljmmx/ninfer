@@ -20,9 +20,10 @@ tags:
 
 # Qwen3.8-Flash-Next-NInfer
 
-`Qwen4ExpForCausalLM` converted to the NInfer v3 container — the only artifact in this repository
-that runs the **QSA** route (`qsa_prepare` → `qsa_indexer` → `qsa_sparse_gqa`). Twelve of its 48 text
-layers are `indexed_attention`; the rest are `linear_attention`.
+`Qwen4ExpForCausalLM` converted to the NInfer v3 container. It runs the **QSA** route
+(`qsa_prepare` → `qsa_indexer` → `qsa_sparse_gqa`); twelve of its 48 text layers are
+`indexed_attention` and the rest are `linear_attention`. The other QSA artifact in this repository is
+[Qwen4-35B-A3B-NInfer](../Qwen4-35B-A3B-NInfer/README.md) (40 layers: 30 linear + 10 indexed).
 
 Text, vision, MTP and DFlash2 draft are one file; there is no separate draft artifact to load.
 

@@ -1,0 +1,127 @@
+---
+library_name: ninfer
+pipeline_tag: image-text-to-text
+inference: false
+license: apache-2.0
+base_model: Qwen/Qwen4-35B-A3B
+base_model_relation: quantized
+tags:
+  - ninfer
+  - qwen4
+  - qwen4-exp
+  - sparse-attention
+  - qsa
+  - multimodal
+  - moe
+  - gguf
+  - cuda
+  - rtx-4090
+---
+
+# Qwen4-35B-A3B-NInfer
+
+`Qwen4ExpForCausalLM` converted to the NInfer v3 container with the GGUF quantisation payload left
+verbatim (no re-quantisation): routed experts stay `ggml_q4_k` gate/up and `ggml_q5_k`/`ggml_q6_k`
+down, the head and shared weights are `ggml_q8_0`/`q5_g64_fp16`. Forty text layers: 30
+`linear_attention` (GDN) and 10 `indexed_attention` (QSA). Text, vision, MTP and the DFlash2 draft
+are one logical artifact split over two part files; there is no separate draft artifact to load.
+
+## Artifact
+
+| | |
+|---|---|
+| files | `qwen4_35b_a3b.ninfer` (23,965,591,040 B) + `qwen4_35b_a3b.ninfer.part-0001` (14,006,743,576 B) |
+| bytes | 37,972,334,616 (35.37 GiB) across the two parts |
+| sha256 | part 0000 `e97b75914d01f95ddedb305be8c9184ac9a8d3b15ca6f06152a1109e99358468` |
+| | part 0001 `8b9ca863472d4d24a1ead55bdf2bb29b6f3d3c372f5d90fdcb0ee312947699a3` |
+| container | v3, artifact id `8db58103bb1d4e36b66de0d46ff0bf81` |
+| architecture | `Qwen4ExpForCausalLM` (`model_type: qwen4_exp_text`) |
+| name | `Qwen4-35B-A3B` |
+| components | text, vision, mtp, dflash2 |
+
+Both parts must sit in the same directory; the loader resolves the sibling `.part-*` files from the
+main filename. Verify a downloaded pair with:
+
+```bash
+sha256sum --check SHA256SUMS
+```
+
+## Geometry
+
+| | |
+|---|---|
+| text layers | 40 (30 linear_attention + 10 indexed_attention) |
+| hidden / vocab | 2,048 / 248,320 |
+| attention | 16 query heads, 2 KV heads, head_dim 256 |
+| hyper-connections | 4 streams, rank 256 |
+| experts | 256 per layer, top-8, intermediate 512, shared intermediate 512 |
+| indexer | budget 2,048 keys, 4 heads x 128, compression ratio 4 |
+| PLE | 2,048-wide per-layer embedding, n-gram 3 |
+| context | 1,048,576 positions |
+| draft | DFlash2, 5 layers, block 8, taps 19/23/27/31/35, 7 draft tokens recommended (1-15) |
+| vision | `qwen4_vision`, depth 27, hidden 1,152, image 768, patch 16 |
+
+Inventory: 2 files / 897 objects / 890 tensors / 7 resources / 1,126 bindings. Formats: bf16 497,
+fp32 60, `ggml_iq4_nl` 2, `ggml_q4_k` 48, `ggml_q5_k` 48, `ggml_q6_k` 24, `ggml_q8_0` 9,
+`q5_g64_fp16` 31, `q8_g32_fp16` 171; layouts `contiguous_le_v1` 557, `ggml_block_v1` 131,
+`row_split_k128_v1` 202.
+
+## Conversion source
+
+Unsloth's `Qwen4-35B-A3B-UD-Q4_K_XL` GGUF conversion of `Qwen/Qwen4-35B-A3B`
+(`Qwen4-35B-A3B-UD-Q4_K_XL-0000{1,2}-of-00002.gguf`, plus `mmproj-BF16.gguf` and the
+`mtp-Qwen4-35B-A3B-Q8_0.gguf` sidecar), and the RadixArk DFlash2 draft pack
+(`RadixArk/Qwen4-35B-A3B-Dflash2`). Apache-2.0 throughout.
+
+The conversion used `tools/qwen4exp/convert_gguf_to_ninfer.py` with the GGUF blocks carried
+unchanged; the DFlash2 pack was carried with `tools/artifact/carry.py`. `source.revision` in the
+manifest is `null`: the local downloads did not record repository revisions, and a guessed one would
+be worse than an empty one.
+
+## Running it
+
+From a packaged release folder (Windows x86_64, CUDA sm_89, RTX 4090 24 GB):
+
+```
+ninfer.exe qwen4_35b_a3b.ninfer --prompt "The capital of France is" --max-new 24 ^
+  --greedy --kv-dtype fp8 --max-context 8192 --print-token-ids
+```
+
+Serve:
+
+```
+ninfer-serve.exe qwen4_35b_a3b.ninfer --host 127.0.0.1 --port 11438 ^
+  --max-context 8192 --max-concurrency 8 --prefill-chunk 4096
+```
+
+The optional 56-hook Looped adapter (`Qwen4-35B-A3B-Loop.safetensors`) is loaded with
+`NINFER_LOOP_ADAPTER`; the depth is switched at runtime through `POST /control/loop`
+(`{"passes":1|2}`; 1 = stock single pass). T=1 output is bit-identical to the base model.
+
+The sibling `qwen4_35b_a3b_q4native.ninfer` (groupwise int8 experts) is a separate artifact, not a
+variant of this file.
+
+## Gates and measurements
+
+Recorded on the sm_89 port at `0bd237d95` (RTX 4090 24 GB, Windows 11, CUDA 13.x):
+
+| check | value |
+|---|---|
+| 24-id greedy | `760 1156 369 9859 883 264 328 15 13 18 13 15 1 2243 314 2414 2512 328 16 15 17 19 1 471` |
+| PPL, context 512 / stride 256 | `14.093349` |
+| 4K-context first ids | `760 1156 12134 914` |
+| bench prefill `pp4096` | 6,929 tok/s (goal window) / 6,635-6,647 (release window) |
+| bench decode `tg128` | 84.1 tok/s (goal window) / 81.6 (release window) |
+
+`--kv-dtype fp8` is the gated precision path; the full dtype matrix (including the `rk*` family) is
+recorded in `docs/maintainer/qwen4-35b-strata-port-audit.md`.
+
+## Notes on this port
+
+- Built and gated on RTX 4090 (sm_89) / Windows 11 / CUDA 13.x; the artifact is
+  architecture-neutral (the runtime is not).
+- The routed experts are larger than the 24 GB card when the full 1 M context is addressed; the
+  runtime streams experts through the host tier and pages KV to host/SSD as configured. The
+  packaged release documents the verified KV-tier behaviour.
+- The 4K prefill ceiling under the K-quant + f16 contract is 6.6-6.9 k tok/s on this card (the 9 k
+  target was reviewed and accepted as not reachable without changing the numeric contract).

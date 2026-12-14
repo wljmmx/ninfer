@@ -83,3 +83,12 @@ From the repo checkout:
 - The repository web console (`tools/console/`) now has a Loop on/off button (state read from
   `/api/control/state`, writes forwarded to `/control/loop`); previously it only had controller mode
   and freeze. The `dashboard/` monitor remains read-only by design.
+## Release folder (2026-12-14 correction)
+
+The release folder on the R: drive is **`R:\infer-release`** (renamed from the earlier
+`infer-a3b-release-*` name on the user instruction). It contains the three programs, their runtime
+DLLs, `manifest.json` and `docs/`.
+
+The manifest now lists every part of a multi-file v3 artifact: the precision artifact is
+`qwen4_35b_a3b.ninfer` + `.part-0001` (37,972,334,616 B in total, SHA256 per part), and the q4native
+artifact is likewise two parts (32,802,166,040 B in total). Copy both parts of an artifact together.

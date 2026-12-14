@@ -10,7 +10,7 @@ image, and video prompts through a local CLI or OpenAI-/Anthropic-compatible HTT
 runtime is deliberately specialized: one GPU, one resident model, and one to eight execution
 lanes fixed at startup.
 
-Five official artifacts are available. The quick-start commands use Qwen3.8-27B NVFP4; on
+Seven official artifacts are available. The quick-start commands use Qwen3.8-27B NVFP4; on
 RTX 4090 load the groupwise-int artifact instead (`qwen3_8_27b.ninfer`), because NVFP4 tensor
 core paths are Blackwell-only.
 
@@ -21,6 +21,8 @@ core paths are Blackwell-only.
 | Qwen3.8-27B | `groupwise-int` | `qwen3_8_27b.ninfer` | [Qwen3.8-27B](https://huggingface.co/neroued/Qwen3.8-27B-NInfer) |
 | Qwen3.8-27B | `nvfp4` | `qwen3_8_27b_nvfp4.ninfer` | [Qwen3.8-27B NVFP4](https://huggingface.co/neroued/Qwen3.8-27B-nvfp4-NInfer) |
 | Qwen3.6-35B-A3B | `groupwise-int` | `qwen3_6_35b_a3b.ninfer` | [Qwen3.6-35B-A3B](https://huggingface.co/neroued/Qwen3.6-35B-A3B-NInfer) |
+| Qwen3.8-Flash-Next | native `q4/q5/q8` | `qwen3_8_flash_next_v5_e2.ninfer` | [Qwen3.8-Flash-Next model card](model-cards/Qwen3.8-Flash-Next-NInfer/README.md) |
+| Qwen4-35B-A3B | GGUF `q4_k/q5_k/q6_k/q8_0` | `qwen4_35b_a3b.ninfer` (+ `.part-0001`) | [Qwen4-35B-A3B model card](model-cards/Qwen4-35B-A3B-NInfer/README.md) |
 
 Each v3 `.ninfer` artifact carries model configuration, encoded weights, logical bindings and
 frontend resources. Runtime execution uses those facts with the implemented model and Op

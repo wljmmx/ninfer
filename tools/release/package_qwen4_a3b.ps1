@@ -1,6 +1,7 @@
 # Assemble the Qwen4-35B-A3B (A3B) delivery folder beside the 27B product release.
 #
-#   powershell -File tools\release\package_qwen4_a3b.ps1 -Root R:\infer-a3b-preview
+#   powershell -File tools\release\package_qwen4_a3b.ps1            
+#   powershell -File tools\release\package_qwen4_a3b.ps1 -Root <dir> -WithChecksums
 #   powershell -File tools\release\package_qwen4_a3b.ps1 -Root <dir> -WithChecksums
 #
 # The folder holds the three programs an operator runs, the release notes snapshot and a manifest.
@@ -8,7 +9,7 @@
 # their size, and (with -WithChecksums) their SHA256, so a delivery is reproducible without copying
 # the weights twice on the same drive.
 param(
-    [Parameter(Mandatory = $true)][string]$Root,
+    [string]$Root = 'R:\infer-release',
     [string]$Repo = '',
     [string]$Build = '',
     [switch]$WithChecksums,
@@ -86,10 +87,33 @@ $artifacts = @(
 )
 $entries = @()
 foreach ($a in $artifacts) {
-    $entry = [ordered]@{ role = $a.role; path = $a.path; exists = (Test-Path $a.path) }
+    # A v3 artifact may span sibling part files (qwen4_35b_a3b.ninfer + .part-0001): every
+    # part is named in the manifest so a copy of the folder is a complete artifact.
+    $files = @()
+    if (Test-Path $a.path) {
+        $files += $a.path
+        $dir  = Split-Path -Parent $a.path
+        $leaf = Split-Path -Leaf $a.path
+        Get-ChildItem $dir -Filter ($leaf + '.part-*') -File -ErrorAction SilentlyContinue |
+            Sort-Object Name | ForEach-Object { $files += $_.FullName }
+    }
+    $entry = [ordered]@{ role = $a.role; path = $a.path; exists = ($files.Count -gt 0) }
     if ($entry.exists) {
-        $entry.bytes = (Get-Item $a.path).Length
-        if ($WithChecksums) { $entry.sha256 = Get-Sha $a.path }
+        if ($files.Count -eq 1) {
+            $entry.bytes = (Get-Item $files[0]).Length
+            if ($WithChecksums) { $entry.sha256 = Get-Sha $files[0] }
+        } else {
+            $parts = @()
+            $total = 0
+            foreach ($f in $files) {
+                $part = [ordered]@{ path = $f; bytes = (Get-Item $f).Length }
+                $total += $part.bytes
+                if ($WithChecksums) { $part.sha256 = Get-Sha $f }
+                $parts += ,$part
+            }
+            $entry.bytes = $total
+            $entry.files = $parts
+        }
     }
     $entries += ,$entry
 }
