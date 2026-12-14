@@ -420,18 +420,8 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
             }
         } else {
             tx.binding_history          = std::make_shared<KVHistory>();
-            // Loop adapter: create one inactive KV address per extra recurrent pass. They are
-            // committed with their own rows by the activation step and grown in lockstep below.
-            if (ninfer::loop::loop_adapter().loaded() && ninfer::loop::loop_adapter().num_passes >= 2) {
-                for (int pass = 1; pass < ninfer::loop::loop_adapter().num_passes; ++pass) {
-                    auto extra = text_kv_addresses->create_inactive();
-                    if (!extra) {
-                        throw std::runtime_error(
-                            "loop: no KV address descriptor is left for a recurrent pass");
-                    }
-                    tx.binding_history->loop_passes.push_back(*extra);
-                }
-            }
+            // Loop adapter: the per-pass KV addresses are engine-owned (ensure_loop_kv_pass_addresses);
+            // a request only activates/deactivates them, so no history owns a pass row.
             tx.binding_history->text    = tx.reserved_kv->text;
             tx.binding_history->backend = tx.reserved_kv->backend;
         }
@@ -648,6 +638,54 @@ void ProgramImpl::prepare_binding(ContextTransaction& tx) {
     if (tx.submitted) { context_completion_.record(device.transfer_stream); }
 }
 
+void ProgramImpl::ensure_loop_kv_pass_addresses() {
+    const auto& adapter = ninfer::loop::loop_adapter();
+    if (!adapter.loaded() || adapter.num_passes < 2) { return; }
+    const std::size_t passes = static_cast<std::size_t>(adapter.num_passes - 1);
+    const std::size_t lanes  = static_cast<std::size_t>(max_concurrency);
+    const std::size_t want   = lanes * passes;
+    if (loop_kv_pass_rows_.size() >= want) { return; }
+    loop_kv_pass_rows_.resize(want);
+    for (auto& handle : loop_kv_pass_rows_) {
+        if (handle.valid()) { continue; }
+        auto extra = text_kv_addresses->create_inactive();
+        if (!extra) {
+            throw std::runtime_error("loop: no KV address descriptor is left for a recurrent pass");
+        }
+        handle = *extra;
+    }
+}
+
+KVAddressSpaceHandle ProgramImpl::loop_kv_pass_address(std::int32_t lane, int pass) const {
+    const auto& adapter = ninfer::loop::loop_adapter();
+    if (!adapter.loaded() || adapter.num_passes < 2 || pass < 1) { return {}; }
+    const std::size_t passes = static_cast<std::size_t>(adapter.num_passes - 1);
+    const std::size_t index  = static_cast<std::size_t>(lane) * passes +
+                              static_cast<std::size_t>(pass - 1);
+    if (index >= loop_kv_pass_rows_.size()) { return {}; }
+    return loop_kv_pass_rows_[index];
+}
+
+const std::vector<KVAddressSpaceHandle>& ProgramImpl::loop_kv_pass_addresses() const noexcept {
+    return loop_kv_pass_rows_;
+}
+
+void ProgramImpl::deactivate_loop_kv_pass_addresses(std::int32_t lane) noexcept {
+    const auto& adapter = ninfer::loop::loop_adapter();
+    if (!adapter.loaded() || adapter.num_passes < 2) { return; }
+    for (int pass = 1; pass < adapter.num_passes; ++pass) {
+        const KVAddressSpaceHandle handle = loop_kv_pass_address(lane, pass);
+        if (!text_kv_addresses->valid(handle)) { continue; }
+        if (!text_kv_addresses->active(handle)) { continue; }
+        try {
+            text_kv_addresses->deactivate(handle);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[loop-kv] deactivate lane=%d pass=%d refused: %s\n",
+                         int(lane), pass, error.what());
+        }
+    }
+}
+
 void ProgramImpl::complete_binding(ContextTransaction& tx, ContextProgress& out) {
     // The route is decided by the binding plan, before any state moves: a snapshot restore and a
     // zero-history resume both skip replay, and only the source tells them apart.
@@ -749,19 +787,24 @@ void ProgramImpl::complete_binding(ContextTransaction& tx, ContextProgress& out)
     } else if (tx.backend_activation) {
         backend_kv_addresses->commit_activation(std::move(*tx.backend_activation), device.stream);
     }
-    // Loop: activate each extra pass KV address with its own execution row. The rows were
-    // planned T x in startup (row = lane + p * max_concurrency), so the passes never alias
-    // the main row or each other.
-    if (!tx.binding_history->loop_passes.empty()) {
-        // Rows are laid out per lane within max_concurrency (the planned table width), not per array slot.
+    // Loop: activate this request's per-pass KV addresses with their fixed execution rows. The rows
+    // are planned T x in startup (row = lane + pass * max_concurrency); the addresses belong to the
+    // engine, so a retried binding cannot leak a lease.
+    {
+        ensure_loop_kv_pass_addresses();
         const std::int32_t lanes = static_cast<std::int32_t>(max_concurrency);
-        for (std::size_t pass_index = 0; pass_index < tx.binding_history->loop_passes.size();
-             ++pass_index) {
-            auto& pass_handle = tx.binding_history->loop_passes[pass_index];
+        for (int pass = 1; pass < ninfer::loop::loop_adapter().num_passes; ++pass) {
+            const KVAddressSpaceHandle pass_handle = loop_kv_pass_address(tx.lane, pass);
+            if (!text_kv_addresses->valid(pass_handle)) { continue; }
+            if (text_kv_addresses->active(pass_handle)) { continue; }
             const auto growth = text_kv_addresses->growth_pages_for_tokens(
                 pass_handle, tx.reservation_demand.main_frontier);
-            const std::int32_t row =
-                tx.lane + static_cast<std::int32_t>(pass_index + 1) * lanes;
+            const std::int32_t row = tx.lane + pass * lanes;
+            if (std::getenv("NINFER_LOOP_KV_TRACE") != nullptr) {
+                std::fprintf(stderr, "[loop-kv] activate lane=%d pass=%d row=%d growth=%u\n",
+                             int(tx.lane), pass, row, growth);
+                std::fflush(stderr);
+            }
             text_kv_addresses->activate(pass_handle, growth, row, device.stream);
         }
     }

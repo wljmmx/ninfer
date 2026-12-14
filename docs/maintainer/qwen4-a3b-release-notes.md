@@ -65,3 +65,21 @@ From the repo checkout:
 - `tools\release\gate_ppl.ps1` — PPL gate harness (27B product); Qwen4 A3B gates are in the ledger.
 - `tools\release\package_qwen4_a3b.ps1` — assembles this folder and writes `manifest.json`
   (`-WithChecksums` adds SHA256).
+
+## Post-release verification (2026-12-14, controller / concurrency / loop / web console)
+
+- Controller modes (`auto` / `performance` / `stable`) are wired for both product lines (qwen4exp 27B
+  dense and qwen4-35b-a3b MoE): `POST /control/mode` applies, `GET /control/state` reports
+  `mode_live=true` and an increasing sequence. For the dense 27B the freeze policy has no routed
+  expert banks to act on, which the engine states in `detail`.
+- Concurrency c=8: 35B-A3B served 16/16 requests (128 tokens each, aggregate 95 tok/s) and the
+  packaged release served 16/16 (32 tokens, aggregate 69 tok/s); 27B served 16/16 (aggregate 222 tok/s).
+  A loop-induced c=8 regression (unconditional KV-row rebind) was found and fixed before this build.
+- Loop: available for qwen4-35b-a3b with `Qwen4-35B-A3B-Loop.safetensors`; not available for the 27B
+  line (no matching adapter; the two local candidates are rejected by shape). Runtime on/off works in
+  the packaged server: T=2 requests, switch to T=1, switch back, all 200.
+  Start the engine with `NINFER_LOOP_ADAPTER`; switching to T>=2 additionally needs
+  `NINFER_LOOP_EXPERIMENT=1` in this build.
+- The repository web console (`tools/console/`) now has a Loop on/off button (state read from
+  `/api/control/state`, writes forwarded to `/control/loop`); previously it only had controller mode
+  and freeze. The `dashboard/` monitor remains read-only by design.

@@ -1405,6 +1405,30 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._send(200, body, "text/plain; charset=utf-8")
             return
+        if path == "/api/control/state":
+            # Read side of the control plane (loop and controller state). The engine answer is
+            # forwarded unchanged; the page adopts it instead of keeping a local copy.
+            engine = getattr(self, "engine", None)
+            if engine is None:
+                self._send(503, json.dumps({"ok": False, "error": "engine collector not started"},
+                                           ensure_ascii=False).encode(), "application/json")
+                return
+            try:
+                with urllib.request.urlopen(
+                        engine.request("/control/state", method="GET", timeout=10.0),
+                        timeout=10.0) as response:
+                    payload = response.read()
+                    status = response.status
+            except urllib.error.HTTPError as exc:
+                payload = exc.read()
+                status = exc.code
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                self._send(502, json.dumps({"ok": False,
+                                            "error": "engine unreachable: " + str(exc)},
+                                           ensure_ascii=False).encode(), "application/json")
+                return
+            self._send(status, payload, "application/json")
+            return
         self._send(404, b"not found", "text/plain; charset=utf-8")
 
     # -- T131: the control plane's write path ---------------------------------
@@ -1500,6 +1524,7 @@ class Handler(BaseHTTPRequestHandler):
         routes = {
             "/api/control/mode": "/control/mode",
             "/api/control/freeze": "/control/freeze",
+            "/api/control/loop": "/control/loop",
         }
         target = routes.get(path)
         if target is None:

@@ -3282,8 +3282,12 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
             loop_qsa_src.emplace(active_qsa_source_slots_, loop_pass_slots);
             loop_qsa_dst.emplace(active_qsa_destination_slots_, loop_pass_slots);
         }
+        // Only a recurrent pass rebinds the KV row: the stock path must leave the frame's own
+        // binding in place. An unconditional null here cleared the batched decode's row table and
+        // failed the QSA metadata check on every c=8 request.
         const Tensor* loop_pass_kv_row = loop_pass ? loop_kv_row_for_pass(step.pass) : nullptr;
-        ScopedValue<const Tensor*> loop_row_binding(active_kv_table_rows_, loop_pass_kv_row);
+        std::optional<ScopedValue<const Tensor*>> loop_row_binding;
+        if (loop_pass) { loop_row_binding.emplace(active_kv_table_rows_, loop_pass_kv_row); }
         // port (sm_89): the layer's whole wall, host sections included. A 242-token prefill was
         // measured at 21.8 s with 36.8 ms of kernels, 1 s of tier fill and 0.8 s of upload - the rest
         // is host time that no other counter owns, so it gets one here, next to the loop it belongs

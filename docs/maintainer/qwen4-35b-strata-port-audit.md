@@ -9832,3 +9832,70 @@ artifact 与 SHA256（manifest 记录，副本已入库 `docs/maintainer/qwen4-a
 | Loop 功能 + 运行期开关 | 达成：adapter、T=1 逐位、T=2 确定性、`POST /control/loop`；coda 门控 API 完备 |
 | precision prefill 9k | 关闭：用户 2026-12-14 接受 6.6–6.9k（§280） |
 | Release 到 R 盘 | 完成：`R:\infer-a3b-release-20261214`（含校验和、冒烟通过） |
+## 283. 控制器/并发/loop/网页控制台 复核与修复（2026-12-14 用户问询）
+
+对象：`qwen4exp 产物线` = Qwen3.8-Flash-Next 27B（arch `qwen4exp`，artifact
+`R:\model\qwen3_8_27b_v3\qwen3_8_27b_v3.ninfer`，dense 64 层/hidden 5120/hc=1）与
+`qwen4_35b_a3b`（`R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer`，MoE 40 层/hidden 2048/hc=4）。
+
+### 283.1 控制器三档（auto / performance / stable）
+
+两侧都已接线（`POST /control/mode`，`GET /control/state` 回显 `controller.mode/mode_live/sequence`）：
+
+| 模型 | auto | performance | stable | 备注 |
+|---|---|---|---|---|
+| qwen4_35b_a3b | ✅ applied | ✅ applied（freeze 按路由） | ✅ applied | banks=40，freeze 正常 |
+| qwen4exp(27B) | ✅ applied | ✅ applied | ✅ applied（dense：无路由专家银行可冻结） | 模式登记生效，冻结策略对 dense 无对象 |
+
+两侧的 `mode_live` 均为 true、sequence 递增；行为与引擎自报一致。
+
+### 283.2 并发（c=8）实测
+
+| 模型 | 负载 | 结果 |
+|---|---|---|
+| qwen4_35b_a3b premium | 8 workers × 16 req × 128 tok | **16/16 OK**，wall 21.6 s，聚合 95.0 tok/s，p50 10.5 s |
+| qwen4_35b_a3b premium | 8 workers × 16 req × 32 tok | 16/16 OK，wall 7.4 s，聚合 69.3 tok/s（发布包复测） |
+| qwen4exp(27B) | 8 workers × 16 req × 128 tok | **16/16 OK**，wall 8.7 s，聚合 222.5 tok/s，p50 4.2 s |
+
+本轮发现并修复了一个**由 loop 工作引入的 c=8 回归**：`run_one_layer` 用无条件 `ScopedValue`
+把 `active_kv_table_rows_` 置空，批处理 decode 的 QSA 元数据校验因此失败（`QSA pass metadata does
+not match the bound batch`，所有 c=8 请求 500）。改为仅 loop pass 时绑定后，c=8 全部通过。
+
+### 283.3 Loop 功能可用性
+
+| 模型 | adapter | T=1 | T=2 | 运行中切换 |
+|---|---|---|---|---|
+| qwen4_35b_a3b | `Qwen4-35B-A3B-Loop.safetensors` ✅ | 逐位等于 stock | 确定性输出 | **✅ 已验证 200** |
+| qwen4exp(27B) | ✗ 无匹配 adapter：Qwen4 adapter 被双 coda 形状拒绝；`ckpt_final`（48 层/2560）与本模型 64 层/5120 不匹配 | — | — | — |
+
+运行中切换的**生命周期缺陷本轮已修复**：此前 pass KV 行按请求创建、重试/下一条请求绑定会触发
+`Paged KV execution row is already bound`（引擎 503）。改为**引擎自有、按 (lane,pass) 固定行的
+KV 地址池**：请求只 activate/deactivate，不再由 KVHistory 持有；abort 路径也归还行。
+实测（发布包，serve）：T=2 连续 2 请求 200 → 切 T=1 → 2 请求 200 → 切回 T=2 → 请求 200，全程无错误。
+
+注意：启动引擎时须设置 `NINFER_LOOP_ADAPTER`；当前把深度切到 T>=2 还要 `NINFER_LOOP_EXPERIMENT=1`
+（实验门），切成 T=1（关闭）不受此限。
+
+### 283.4 网页控制台
+
+- 运行期控制面本身（loop/mode/freeze）是 HTTP API：`/control/state`、`/control/mode`、
+  `/control/freeze`、`/control/loop`。
+- 仓库内真正的网页控制台是 `tools/console/console.html` + `tools/console/lmcache_console.py`
+  （`dashboard/` 是只读监控，README 明说 "no engine-control actions"）。
+- 复核结论：控制台此前**只有**控制器三档与冻结按钮，**没有 loop 开关**。本轮已补：
+  - 代理新增 `GET /api/control/state` 与 `POST /api/control/loop`；
+  - 页面新增"Loop · 循环开关"按钮与状态文字（未加载/开 T=/关 T=1），点击按引擎自报状态在
+    `passes=1` 与 `passes=loaded` 之间切换，经同源代理落到引擎 `/control/loop`；
+  - 经代理实测：`GET /api/control/state` 回 `{active_passes:2,loaded:true,...}`，
+    `POST /api/control/loop {"passes":1}` → 200，再 `{"passes":2}` → 200，切换后请求 200；
+  - 内联 JS 通过 `node --check`（两段 script 均 OK）。
+
+### 283.5 发布包更新（R:\infer-a3b-release-20261214）
+
+重建三个程序并重新打包（含运行时 DLL、`-WithChecksums`）：
+
+- precision SHA256 `e97b75914d01f95ddedb305be8c9184ac9a8d3b15ca6f06152a1109e99358468`
+- q4native SHA256 `c654240e75010d96d78b9bf90e4f0c69f783ad3056443960abb8d44ce270dca7`
+- loop adapter SHA256 `072faae7c344eaa807fa19c0e6c2a1d87bec7503452f5403be75d05e2210b7f2`
+
+发布包冒烟：24-id 逐位不变；serve c=8 16/16 OK；serve loop T=2 两请求 200、切 T=1 两请求 200。

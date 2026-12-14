@@ -2,6 +2,7 @@
 #include "models/common/text_arch/program/context_work.h"
 #include "models/common/text_arch/program/kv_tier_stats.h"
 #include "core/device.h"
+#include "ops/loop/loop_adapter.hpp"
 #include "core/transfer.h"
 
 #include <algorithm>
@@ -574,10 +575,9 @@ void ProgramImpl::release_sequence_kv(SequenceState& sequence) noexcept {
     const std::int32_t backend_row = sequence.kv->backend
                                          ? backend_kv_addresses->bound_row(*sequence.kv->backend)
                                          : -1;
-    for (auto it = sequence.kv->loop_passes.rbegin(); it != sequence.kv->loop_passes.rend(); ++it) {
-        if (text_kv_addresses->active(*it)) { text_kv_addresses->deactivate(*it); }
-        (void)text_kv_addresses->release(*it);
-    }
+    // The per-pass KV addresses belong to the engine and are reused by the next request: only their
+    // activation ends here. Releasing them would free the descriptor, not just the row.
+    deactivate_loop_kv_pass_addresses(sequence.lane);
     sequence.kv->loop_passes.clear();
     if (sequence.kv->backend && backend_kv_addresses->active(*sequence.kv->backend)) {
         backend_kv_addresses->deactivate(*sequence.kv->backend);
@@ -1006,8 +1006,19 @@ void ProgramImpl::ensure_sequence_kv_mapped(SequenceState& state, std::uint32_t 
     text_kv_addresses->ensure_mapped_to_tokens(state.kv->text, main, device.stream);
     // Loop: every recurrent pass keeps its own KV row for the same tokens, so the mirrored rows must
     // be mapped before the rows are read or the next append targets a page they do not have.
-    for (auto& pass_handle : state.kv->loop_passes) {
-        text_kv_addresses->ensure_mapped_to_tokens(pass_handle, main, device.stream);
+    {
+        const auto& adapter = ninfer::loop::loop_adapter();
+        const std::size_t pass_count =
+            adapter.loaded() && adapter.num_passes >= 2
+                ? static_cast<std::size_t>(adapter.num_passes - 1) : 0U;
+        const auto& pool = loop_kv_pass_addresses();
+        for (std::size_t pass_index = 0; pass_index < pass_count; ++pass_index) {
+            const std::size_t index =
+                static_cast<std::size_t>(state.lane) * pass_count + pass_index;
+            if (index >= pool.size()) { break; }
+            if (!text_kv_addresses->valid(pool[index])) { continue; }
+            text_kv_addresses->ensure_mapped_to_tokens(pool[index], main, device.stream);
+        }
     }
     if (state.kv->backend) {
         backend_kv_addresses->ensure_mapped_to_tokens(*state.kv->backend, backend, device.stream);

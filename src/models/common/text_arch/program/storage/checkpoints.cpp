@@ -70,6 +70,12 @@ KVHistory::~KVHistory() {
     };
     if (backend) { end_address(*owner->backend_kv_addresses, *backend); }
     end_address(*owner->text_kv_addresses, text);
+    // The recurrent-pass KV addresses live in the same history. Without this an aborted binding (or
+    // any history that ends without release_sequence_kv) leaves their execution rows leased and the
+    // next request binding fails with "Paged KV execution row is already bound".
+    for (auto it = loop_passes.rbegin(); it != loop_passes.rend(); ++it) {
+        end_address(*owner->text_kv_addresses, *it);
+    }
     if (owner->host_kv_extents) { (void)owner->host_kv_extents->release_unreferenced(); }
 }
 

@@ -414,6 +414,13 @@ public:
     [[nodiscard]] bool release_checkpoint(CheckpointHandle) noexcept;
     void reclaim_retired() noexcept;
     void refresh_history_requirements(const std::shared_ptr<KVHistory>&, bool trim_unused = false);
+    // Loop adapter: the per-pass KV addresses are engine-owned and reused across requests. A request
+    // activates them with their fixed execution rows and deactivates them at the end; a history never
+    // owns them, so a retried binding cannot leave an execution row leased.
+    void ensure_loop_kv_pass_addresses();
+    [[nodiscard]] KVAddressSpaceHandle loop_kv_pass_address(std::int32_t lane, int pass) const;
+    void deactivate_loop_kv_pass_addresses(std::int32_t lane) noexcept;
+    [[nodiscard]] const std::vector<KVAddressSpaceHandle>& loop_kv_pass_addresses() const noexcept;
     [[nodiscard]] bool revoke_snapshot(ResumeState&) noexcept;
     [[nodiscard]] runtime::ContextResourceUsage snapshot_resources(const ResumeState& paused) const;
     // Exact Host bytes freed by deleting this fixed set, with physical sharing counted once.
@@ -617,6 +624,9 @@ public:
 
     VisionHandoffState vision_handoff;
     std::array<SequenceState, kMaximumConcurrency> sequences;
+    // Loop adapter per-pass KV addresses: one per (lane, pass >= 1), created on first use and reused
+    // for every request. Rows are lane + pass * max_concurrency (the planned T x table width).
+    std::vector<KVAddressSpaceHandle> loop_kv_pass_rows_;
     std::array<RequestControl, kMaximumConcurrency> requests;
     std::array<std::uint64_t, kMaximumConcurrency> lane_epochs{};
     std::vector<CheckpointSlot> checkpoints;

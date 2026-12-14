@@ -418,6 +418,11 @@ void ProgramImpl::abort_context() noexcept {
             unwind_address(*text_kv_addresses, tx.reserved_kv->text, tx.borrow_text,
                            tx.reuse_frontier);
             tx.reserved_kv.reset();
+        // The engine-owned per-pass KV addresses end their activation with the aborted request; the
+        // descriptors stay for the next one.
+        if (tx.kind == ContextOperationKind::Bind) {
+            deactivate_loop_kv_pass_addresses(tx.lane);
+        }
         }
         if (tx.tier) {
             // Whatever the import still holds. Most of it was handed to reserved_kv / reserved_state
@@ -471,7 +476,6 @@ void ProgramImpl::abort_context() noexcept {
 }
 
 } // namespace ninfer::models::text_arch::detail
-
 
 
 
