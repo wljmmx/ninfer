@@ -9372,3 +9372,27 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
 - 结论：KV 地址的 `activate/reserve_growth/settle_growth` 三者语义（尤其 reserved-growth 计数与
   execution row 发布时机）必须先用一个专门小实验/单测搞清楚，再动镜像；盲目插桩只会造成两次崩溃。
   下一轮：读 KVAddressSpaceStore 的 activate/reserve/settle 实现并写针对性诊断（不接生产路径）。
+
+## 258. per-pass KV 镜像成功：缺的是 ensure_mapped_to_tokens（round 258）
+
+前两次崩溃的真正原因不是 reserve/settle 本身，而是漏了第三个调用：`KVAddressSpaceStore::ensure_mapped_to_tokens`。
+`activate()` 只是占用 execution row 与预留页；**逻辑页的创建与行内映射发布发生在 ensure_mapped** 里；
+主地址在 `sequence.cpp` 的 advance 中调用它，pass 地址从未调用 → 行里没有逻辑页，settle/append 即越界。
+
+本轮补全三处（成对落地）：
+
+1. `request_plan.cpp`：主地址 reserve_growth / settle_growth 同步到每个 pass 地址
+   （含 rollback：失败时恢复旧预留）；
+2. `sequence.cpp` advance：主地址 `ensure_mapped_to_tokens(main)` 之后，对每个 pass 地址做同样调用；
+3. 结果：**T=2 全链路稳定跑通**。
+
+实测（真实 Qwen4 adapter，experiment 路径）：
+
+| 路径 | 结果 |
+|---|---|
+| 默认 24-id | `760 1156 369 … 1 471` 逐位不变 |
+| T=2，32 tokens | exit=0：`760 1156 369 9859 883 264 3050 5099 5010 …`（前 6 与 stock 一致，之后按 looped 模型发散） |
+| T=2，4K prompt + 32 decode | exit=0：prefill 5.9 s（~684 t/s）、decode 38.7 tok/s |
+
+性能：T=2 相对 T=1 约 1.5x 时间（56 层/40 层 = 1.4x + loop 附加），符合物理预期。
+下一轮：QSA tail/index 状态按 pass 槽位绑定（当前仍走 lane 槽位）、coda cd_omega 语义、T=2 数值与 Strata 参考对照。

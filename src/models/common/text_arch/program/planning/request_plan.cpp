@@ -397,6 +397,7 @@ runtime::ResourceReservation ProgramImpl::reserve_units(std::span<const Executio
                                                                 : 0)}};
     }
     std::array<bool, kMaximumConcurrency> added{};
+    std::array<std::vector<std::uint32_t>, kMaximumConcurrency> old_pass_growth{};
     try {
         for (const auto& unit : units) {
             const auto lane = ContractAccess::lane(unit.sequence).value;
@@ -406,6 +407,16 @@ runtime::ResourceReservation ProgramImpl::reserve_units(std::span<const Executio
             text_kv_addresses->reserve_growth(state.kv->text,
                                               text_kv_addresses->growth_pages_for_tokens(
                                                   state.kv->text, coverage[lane].main_frontier));
+            std::vector<std::uint32_t> pass_old;
+            for (auto& pass_handle : state.kv->loop_passes) {
+                pass_old.push_back(text_kv_addresses->reserved_growth_pages(pass_handle));
+            }
+            old_pass_growth[lane] = std::move(pass_old);
+            for (auto& pass_handle : state.kv->loop_passes) {
+                text_kv_addresses->reserve_growth(
+                    pass_handle, text_kv_addresses->growth_pages_for_tokens(
+                                     pass_handle, coverage[lane].main_frontier));
+            }
             if (state.kv->backend) {
                 backend_kv_addresses->reserve_growth(
                     *state.kv->backend, backend_kv_addresses->growth_pages_for_tokens(
@@ -418,6 +429,12 @@ runtime::ResourceReservation ProgramImpl::reserve_units(std::span<const Executio
             if (!added[lane]) { continue; }
             auto& state = active_sequence(lane);
             text_kv_addresses->reserve_growth(state.kv->text, old_main[lane]);
+            for (std::size_t pass_index = 0; pass_index < state.kv->loop_passes.size(); ++pass_index) {
+                const auto restore = pass_index < old_pass_growth[lane].size()
+                                         ? old_pass_growth[lane][pass_index]
+                                         : 0U;
+                text_kv_addresses->reserve_growth(state.kv->loop_passes[pass_index], restore);
+            }
             if (state.kv->backend) {
                 backend_kv_addresses->reserve_growth(*state.kv->backend, old_backend[lane]);
             }
@@ -459,6 +476,11 @@ void ProgramImpl::settle_unit(std::uint32_t lane) noexcept {
             text_kv_addresses->settle_growth(
                 state.kv->text, state.text_kv_valid,
                 request.recovery ? request.recovery->coverage.main_frontier : 0);
+            for (auto& pass_handle : state.kv->loop_passes) {
+                text_kv_addresses->settle_growth(
+                    pass_handle, state.text_kv_valid,
+                    request.recovery ? request.recovery->coverage.main_frontier : 0);
+            }
             if (state.kv->backend) {
                 backend_kv_addresses->settle_growth(
                     *state.kv->backend, backend_kv_valid(state),

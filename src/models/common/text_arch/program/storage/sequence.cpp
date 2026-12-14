@@ -1004,6 +1004,11 @@ void ProgramImpl::ensure_sequence_kv_mapped(SequenceState& state, std::uint32_t 
         }
     }
     text_kv_addresses->ensure_mapped_to_tokens(state.kv->text, main, device.stream);
+    // Loop: every recurrent pass keeps its own KV row for the same tokens, so the mirrored rows must
+    // be mapped before the rows are read or the next append targets a page they do not have.
+    for (auto& pass_handle : state.kv->loop_passes) {
+        text_kv_addresses->ensure_mapped_to_tokens(pass_handle, main, device.stream);
+    }
     if (state.kv->backend) {
         backend_kv_addresses->ensure_mapped_to_tokens(*state.kv->backend, backend, device.stream);
     }
