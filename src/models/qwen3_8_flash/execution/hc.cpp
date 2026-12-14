@@ -13,6 +13,8 @@
 #include "ninfer/ops/rmsnorm.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
@@ -209,7 +211,17 @@ void TextContext::hc_tap_publish(std::size_t layer, std::int32_t tokens) {
     // updated residual with the next block's input norm. Folding it through the next block's own
     // rank pair reproduces the mix the next layer would compute, without waiting for it.
     const auto& draft = parameters_.model.config().draft;
-    if (draft && draft->block_input_taps && layer + 1 < parameters_.text.layers.size() &&
+    // A/B knob for the pack-native drafter's tap source. The Qwen4-generation DFlash2 pack is
+    // documented to read the NEXT block's input (after its HC mix and per-stream norm), which is the
+    // default below. NINFER_DFLASH2_TAP_STYLE=output forces the legacy output-style fold (the block's
+    // completed post-FFN residual through a rank pair) so the two sources can be compared on one
+    // artifact without rebuilding. "input"/"next" pick the pair the legacy fold runs through.
+    const char* tap_style = std::getenv("NINFER_DFLASH2_TAP_STYLE");
+    const bool force_legacy =
+        tap_style != nullptr &&
+        (std::strcmp(tap_style, "output") == 0 || std::strcmp(tap_style, "residual") == 0 ||
+         std::strcmp(tap_style, "input") == 0 || std::strcmp(tap_style, "next") == 0);
+    if (!force_legacy && draft && draft->block_input_taps && layer + 1 < parameters_.text.layers.size() &&
         std::find(draft->target_layer_ids.begin(), draft->target_layer_ids.end(), layer) !=
             draft->target_layer_ids.end()) {
         const auto& next = parameters_.text.layers[layer + 1];

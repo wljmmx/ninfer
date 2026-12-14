@@ -101,7 +101,25 @@ public:
     // (FP32 [top_k, k], candidate-fastest).
     bool select(const float* unary_scores, const std::int32_t* unary_ids, int k,
                 const std::int32_t* anchor_tok, std::int32_t* drafts, float* proposal_q,
-                cudaStream_t stream, std::string& err);
+                cudaStream_t stream, std::string& err, bool row_major_inputs = false);
+
+    // The reference's head/top-k shape for an A/B: FP32 row-major [rows][n] logits and the vendored
+    // reference `df2_topk`, writing row-major [rows][top_k] values and token ids.
+    bool topk_from_logits(const float* logits_row_major, int rows, int n,
+                          std::int32_t* ids_row_major, float* scores_row_major,
+                          cudaStream_t stream, std::string& err);
+
+    // The engine's planar BF16 head logits ([head_rows][rows]) compressed to the reference top-k's
+    // row-major FP32 [rows][public_rows] domain (rows of the head past the public domain dropped).
+    void head_logits_compact(const void* logits_bf16_planar, int rows, int head_rows,
+                             int public_rows, float* logits_f32, cudaStream_t stream) const;
+
+    // Deterministic filler proposals for the columns of a requested draft window wider than the
+    // block's seven mask rows: candidate slot r holds token r, the proposal entry is one-hot at slot
+    // 0 and the draft token is 0. Such a column is verified like any other but carries no real
+    // proposal, so it cannot accept except where the target's own argmax happens to be token 0.
+    void fill_columns(std::int32_t* candidates, float* proposal_q, std::int32_t* drafts, int first,
+                      int total, cudaStream_t stream) const;
 
 private:
     struct Impl;

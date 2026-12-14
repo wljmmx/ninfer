@@ -14,6 +14,7 @@
 #include <cinttypes>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <utility>
@@ -75,10 +76,10 @@ __global__ void normed_to_head_kernel(const float* src, __nv_bfloat16* dst, int 
 
 // The block's meta: positions[s..s+7] and the anchor token, read from our device tensors.
 __global__ void block_meta_kernel(const std::int32_t* anchor_tok, const std::int32_t* block_pos0,
-                                  std::int32_t* block_pos, std::int32_t* meta) {
+                                  std::int32_t* block_pos, std::int32_t* meta, int pos_offset) {
     if (threadIdx.x != 0 || blockIdx.x != 0) { return; }
     const std::int32_t anchor = *anchor_tok;
-    const std::int32_t s      = *block_pos0;
+    const std::int32_t s      = *block_pos0 + pos_offset;
     for (int i = 0; i < kRows; ++i) { block_pos[i] = s + i; }
     meta[16] = anchor;   // df2_select's prev0
     meta[17] = s;        // the attention's anchor position
@@ -109,6 +110,19 @@ __global__ void unary_rows_i32_kernel(const std::int32_t* src, std::int32_t* dst
     dst[i] = src[r + static_cast<std::int64_t>(top_k) * row];
 }
 
+// The reference's head/top-k shape for an A/B: BF16 logits [vocab][rows] (the engine's planar
+// linear output) widened to the reference's row-major [rows][vocab] FP32. The linear order is the
+// same (column-major per row), so this is a widening copy.
+__global__ void head_logits_compact_kernel(const __nv_bfloat16* src, float* dst, int rows,
+                                           int head_rows, int public_rows) {
+    const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + threadIdx.x;
+    const int total = rows * public_rows;
+    if (i >= total) { return; }
+    const int row = i / public_rows;
+    const int v   = i - row * public_rows;
+    dst[i] = __bfloat162float(src[static_cast<std::int64_t>(row) * head_rows + v]);
+}
+
 // The accept op's proposal distribution: one-hot at the picked candidate (greedy rows).
 __global__ void proposal_q_kernel(const std::int32_t* unary_ids, const std::int32_t* drafts,
                                   float* proposal_q, int top_k, int rows) {
@@ -117,6 +131,20 @@ __global__ void proposal_q_kernel(const std::int32_t* unary_ids, const std::int3
     const int r   = i % top_k;
     const int row = i / top_k;
     proposal_q[i] = unary_ids[i] == drafts[row] ? 1.0f : 0.0f;
+}
+
+// Structural filler columns past the block's real proposals: slot r holds token r, the proposal is
+// one-hot at slot 0 and the draft token is 0.
+__global__ void fill_columns_kernel(std::int32_t* candidates, float* proposal_q,
+                                    std::int32_t* drafts, int first, int total, int top_k) {
+    const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + threadIdx.x;
+    if (i >= top_k * total) { return; }
+    const int r   = i % top_k;
+    const int col = i / top_k;
+    if (col < first) { return; }
+    candidates[i]   = r;
+    proposal_q[i]   = r == 0 ? 1.0f : 0.0f;
+    if (r == 0) { drafts[col] = 0; }
 }
 
 struct Tensor {
@@ -138,6 +166,11 @@ struct PackDrafter::Impl {
     int device_ = -1;
     bool q4_ = false;
     bool ring_bf16_ = false;
+    // Reference knobs kept settable for A/B on the engine side; the pack's own defaults are the
+    // reference's: causal block keys on the Qwen4 geometry, a bf16 ring when the card supports it,
+    // block positions at the anchor's position.
+    bool causal_ = true;
+    int pos_offset_ = 0;
 
     int epoch_ = 0;
     bool started_ = false;
@@ -177,6 +210,7 @@ struct PackDrafter::Impl {
     std::int32_t* out_tok_    = nullptr;
     float* out_prob_          = nullptr;
     float* pair_scratch_      = nullptr;
+    std::uint32_t* topk_scratch_ = nullptr;   // the reference df2_topk's scratch words
     void* kring_[kMaxLayers]  = {};
     void* vring_[kMaxLayers]  = {};
     void* kring_c_[kMaxLayers] = {};   // context-update view of the same rings
@@ -288,6 +322,7 @@ PackDrafter::~PackDrafter() {
     fr(i.out_tok_);
     fr(i.out_prob_);
     fr(i.pair_scratch_);
+    fr(i.topk_scratch_);
     fr(i.tag_);
     fr(i.tmp_);
     for (int l = 0; l < kMaxLayers; ++l) {
@@ -534,8 +569,25 @@ bool PackDrafter::load(std::span<const std::byte> pack, int device, cudaStream_t
         i.dev(&i.out_prob_, 16);
         i.dev(&i.pair_scratch_, static_cast<std::size_t>(kDrafts) * kernels::kDf2TopBlocks *
                                     kernels::kDf2TopK * 2);
+        i.dev(&i.topk_scratch_, static_cast<std::size_t>(kDrafts) *
+                                kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
         i.dev(&i.tag_, kRing);
         i.ring_bf16_ = kernels::df2_bf16_ring_supported();
+        if (const char* ring = std::getenv("NINFER_DFLASH2_RING_BF16")) {
+            i.ring_bf16_ = ring[0] != '0';
+        }
+        // Reference attention mode: upstream's dflash2_attention_mode.hpp resolves an unset
+        // STRATA_DF2_ATTN_MODE to causal on the q4_lite geometry, which is the Qwen4-35B class.
+        if (const char* mode = std::getenv("STRATA_DF2_ATTN_MODE")) {
+            if (std::strcmp(mode, "noncausal") == 0) { i.causal_ = false; }
+            else if (std::strcmp(mode, "causal") == 0) { i.causal_ = true; }
+        }
+        if (const char* causal = std::getenv("NINFER_DFLASH2_CAUSAL")) {
+            i.causal_ = causal[0] != '0';
+        }
+        if (const char* offset = std::getenv("NINFER_DFLASH2_BLOCK_POS_OFFSET")) {
+            i.pos_offset_ = std::atoi(offset);
+        }
         const std::size_t ring_bytes = static_cast<std::size_t>(kRing) *
                                        static_cast<std::size_t>(NKV) *
                                        static_cast<std::size_t>(i.g.head_dim) *
@@ -626,7 +678,7 @@ bool PackDrafter::block(const std::int32_t* anchor_tok, const std::int32_t* bloc
     Impl& i = *impl_;
     try {
         (void)mask_token;   // the caller embeds the block rows; only the meta is built here
-        block_meta_kernel<<<1, 32, 0, stream>>>(anchor_tok, block_pos0, i.pos_, i.meta_);
+        block_meta_kernel<<<1, 32, 0, stream>>>(anchor_tok, block_pos0, i.pos_, i.meta_, i.pos_offset_);
         check_cuda("block meta");
         // The block's own rope table, then its embedding as FP32 rows.
         kernels::df2_rope_table_inv(i.pos_, kRows, i.rope_inv_, i.rt_ctx_ + kRows * 128, stream);
@@ -665,13 +717,13 @@ bool PackDrafter::block(const std::int32_t* anchor_tok, const std::int32_t* bloc
                     i.qn_, static_cast<const std::uint16_t*>(i.kring_[l]),
                     static_cast<const std::uint16_t*>(i.vring_[l]), i.kblk_, i.v_, anchor_pos,
                     kRing, i.g.window, NH, NKV, i.part_, i.xqp_, i.xdp_, stream, i.tag_, i.epoch_dev_,
-                    /*causal=*/true);
+                    i.causal_);
             } else {
                 kernels::df2_attention(
                     i.qn_, static_cast<const float*>(i.kring_[l]),
                     static_cast<const float*>(i.vring_[l]), i.kblk_, i.v_, anchor_pos, kRing,
                     i.g.window, NH, NKV, i.part_, i.xqp_, i.xdp_, stream, i.tag_, i.epoch_dev_,
-                    /*causal=*/true);
+                    i.causal_);
             }
             i.gemm({op.c_str()}, {i.o_}, kRows, stream, i.xqp_, i.xdp_, false);
             kernels::df2_conv_rms_quant(i.o_, i.dyn_ + conv_stride / 2, conv_stride,
@@ -721,9 +773,18 @@ void PackDrafter::normed_to_head_input(void* head_input_bf16, int k, cudaStream_
     check_cuda("head input conversion");
 }
 
+void PackDrafter::fill_columns(std::int32_t* candidates, float* proposal_q, std::int32_t* drafts,
+                               int first, int total, cudaStream_t stream) const {
+    const int top_k = kernels::kDf2TopK;
+    const int count = top_k * total;
+    fill_columns_kernel<<<(count + 255) / 256, 256, 0, stream>>>(candidates, proposal_q, drafts,
+                                                                 first, total, top_k);
+    check_cuda("filler columns");
+}
+
 bool PackDrafter::select(const float* unary_scores, const std::int32_t* unary_ids, int k,
                          const std::int32_t* anchor_tok, std::int32_t* drafts, float* proposal_q,
-                         cudaStream_t stream, std::string& err) {
+                         cudaStream_t stream, std::string& err, bool row_major_inputs) {
     Impl& i = *impl_;
     try {
         if (k < 1 || k > kDrafts) { throw std::runtime_error("draft rows out of range"); }
@@ -733,15 +794,21 @@ bool PackDrafter::select(const float* unary_scores, const std::int32_t* unary_id
         i.gemm({"candidate_selector.hidden_projection.weight"}, {i.hsel_}, k, stream, i.xqp_, i.xdp_,
                false);
         const int top_k = kernels::kDf2TopK;
-        unary_rows_f32_kernel<<<(top_k * k + 255) / 256, 256, 0, stream>>>(
-            unary_scores, i.unary_rows_, top_k, k);
-        unary_rows_i32_kernel<<<(top_k * k + 255) / 256, 256, 0, stream>>>(
-            unary_ids, i.unary_tok_rows_, top_k, k);
-        check_cuda("selector input layout");
+        const float* unary = unary_scores;
+        const std::int32_t* tok = unary_ids;
+        if (!row_major_inputs) {
+            unary_rows_f32_kernel<<<(top_k * k + 255) / 256, 256, 0, stream>>>(
+                unary_scores, i.unary_rows_, top_k, k);
+            unary_rows_i32_kernel<<<(top_k * k + 255) / 256, 256, 0, stream>>>(
+                unary_ids, i.unary_tok_rows_, top_k, k);
+            check_cuda("selector input layout");
+            unary = i.unary_rows_;
+            tok   = i.unary_tok_rows_;
+        }
         const Tensor& pred = i.find("candidate_selector.predecessor_codebook");
         const Tensor& succ = i.find("candidate_selector.successor_codebook");
         const bool cb_q4 = pred.dtype == "q4_0";
-        kernels::df2_select(i.hsel_, i.unary_rows_, i.unary_tok_rows_,
+        kernels::df2_select(i.hsel_, unary, tok,
                             reinterpret_cast<const std::uint16_t*>(i.blob_ + pred.off),
                             reinterpret_cast<const std::uint16_t*>(i.blob_ + succ.off), i.g.rank, k,
                             anchor_tok, i.out_tok_, i.out_prob_, stream, cb_q4, i.pair_scratch_);
@@ -751,8 +818,8 @@ bool PackDrafter::select(const float* unary_scores, const std::int32_t* unary_id
         cudaMemcpyAsync(drafts, i.out_tok_, static_cast<std::size_t>(k) * sizeof(std::int32_t),
                         cudaMemcpyDeviceToDevice, stream);
         if (proposal_q != nullptr) {
-            proposal_q_kernel<<<(top_k * k + 255) / 256, 256, 0, stream>>>(
-                i.unary_tok_rows_, drafts, proposal_q, top_k, k);
+            proposal_q_kernel<<<(top_k * k + 255) / 256, 256, 0, stream>>>(tok, drafts, proposal_q,
+                                                                          top_k, k);
             check_cuda("proposal distribution");
         }
         return true;
@@ -762,4 +829,33 @@ bool PackDrafter::select(const float* unary_scores, const std::int32_t* unary_id
     }
 }
 
+void PackDrafter::head_logits_compact(const void* logits_bf16_planar, int rows, int head_rows,
+                                      int public_rows, float* logits_f32,
+                                      cudaStream_t stream) const {
+    const int total = rows * public_rows;
+    head_logits_compact_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(logits_bf16_planar), logits_f32, rows, head_rows,
+        public_rows);
+    check_cuda("compacting the head logits");
+}
+
+bool PackDrafter::topk_from_logits(const float* logits_row_major, int rows, int n,
+                                   std::int32_t* ids_row_major, float* scores_row_major,
+                                   cudaStream_t stream, std::string& err) {
+    Impl& i = *impl_;
+    try {
+        if (rows < 1 || rows > kDrafts) { throw std::runtime_error("draft rows out of range"); }
+        kernels::df2_topk(logits_row_major, n, nullptr, rows, i.topk_scratch_, scores_row_major,
+                          ids_row_major, stream);
+        check_cuda("reference head top-k");
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
 } // namespace ninfer::dflash2
+
+
+

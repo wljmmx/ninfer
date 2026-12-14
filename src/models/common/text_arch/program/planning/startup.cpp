@@ -929,17 +929,36 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 if (pack_draft) {
                     // Two plain Linears (our head and the pack's selector projection run outside the
                     // arena; the pack drafter owns its own buffers): the block's eight embedded rows,
-                    // the head's input rectangle and its unary scores.
+                    // the head's input rectangle and its unary scores. The pack block proposes at
+                    // most seven real drafts (its trained anchor + seven masks), so the head
+                    // rectangle is sized to that; a wider requested window keeps the extra columns
+                    // as deterministic fillers.
+                    constexpr std::int32_t kPackBlockRows = 8;
                     const auto mask_columns = drafts * batch;
-                    matrix(layout, DType::I32, 8, 1);
-                    matrix(layout, DType::BF16, dimension(config.hidden_size), 8);
-                    matrix(layout, DType::BF16, dimension(config.hidden_size), mask_columns);
+                    const auto real_columns =
+                        std::min<std::int32_t>(mask_columns, kPackBlockRows - 1);
+                    matrix(layout, DType::I32, kPackBlockRows, 1);
+                    matrix(layout, DType::BF16, dimension(config.hidden_size), kPackBlockRows);
+                    matrix(layout, DType::BF16, dimension(config.hidden_size), real_columns);
                     matrix(layout, DType::FP32, dimension(draft->dflash2->selector_top_k),
-                           mask_columns);
+                           real_columns);
                     const auto& head = parameters.text.output_head;
                     scratch(layout, ops::linear_topk_workspace_capacity_bytes(
                                         head.weight.qtype, head.weight.n, head.weight.k,
-                                        mask_columns, mask_columns));
+                                        real_columns, real_columns));
+                    // NINFER_DFLASH2_PACK_HEAD=linear: the A/B arm runs the engine's plain Q5
+                    // Linear into full logits and the reference df2_topk. Its buffers are sized
+                    // here too, once, because the planner is the only place that can.
+                    if (const char* head_mode = std::getenv("NINFER_DFLASH2_PACK_HEAD");
+                        head_mode != nullptr && std::string(head_mode) == "linear") {
+                        const std::int32_t vocab = dimension(config.vocab_size);
+                        const std::int32_t top_k =
+                            dimension(draft->dflash2->selector_top_k);
+                        matrix(layout, DType::BF16, vocab, real_columns);
+                        matrix(layout, DType::FP32, real_columns * vocab, 1);
+                        matrix(layout, DType::I32, real_columns * top_k, 1);
+                        matrix(layout, DType::FP32, real_columns * top_k, 1);
+                    }
                     return finish(layout);
                 }
                 if (draft->dflash2.has_value()) {
@@ -1361,25 +1380,6 @@ constexpr std::uint32_t kDFlash2MaximumDraftTokens = 15;
 std::uint32_t clamped_draft_window(const execution::Parameters& parameters,
                                    const EngineOptions& options) {
     const std::uint32_t requested = options.speculative.draft_tokens;
-    // The pack-native DFlash2 drafter is the reference's fixed eight-row block: its head and
-    // selector read rows 1..7 only, so a wider window cannot be proposed from it at all. The
-    // parameter-based Flash-Next drafter keeps the [1,15] range below (its wide verify path is
-    // written for that draft).
-    const auto& draft_config = parameters.model.config().draft;
-    if (options.speculative.backend == SpeculativeBackend::DFlash2 && draft_config &&
-        draft_config->pack_native) {
-        constexpr std::uint32_t kPackDraftTokens = 7;   // kRows (8) - the anchor
-        if (requested <= kPackDraftTokens) { return requested; }
-        static const bool told = [] {
-            std::fprintf(stderr,
-                         "[dflash2] the DF2P pack's block is eight rows: draft window clamped to "
-                         "7 draft tokens (the trained width; wider windows do not exist in it)\n");
-            std::fflush(stderr);
-            return true;
-        }();
-        (void)told;
-        return kPackDraftTokens;
-    }
     if (options.speculative.backend != SpeculativeBackend::DFlash2 ||
         requested <= kDFlash2MaximumDraftTokens) {
         return requested;
@@ -1702,3 +1702,4 @@ finalize_sequence_plan_impl(std::unique_ptr<text_arch::detail::SequencePlannerIm
 }
 
 } // namespace ninfer::models::text_arch::detail
+

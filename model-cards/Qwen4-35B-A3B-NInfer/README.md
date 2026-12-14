@@ -157,9 +157,13 @@ halves (PPL 14.09). After fixing the row order (PPL 1.18, 24-id above) MTP k=3 r
 matching the upstream Qwen4 MTP reference of 40.3%.
 
 DFlash2 now runs from the artifact's own DF2P v1 pack (no derived file), with the upstream drafter
-kernels ported: k=3 23.87% (AL 1.71, [34,16,3]), k=5 19.62% (AL 1.95), k=7 14.65% (AL 1.98); the
-DF2P block is fixed at eight rows, so draft windows 12/15 clamp to 7 with one log note (the
-reference design). No-spec gates on this artifact: PPL 1.177825 and the 24-id above.
+kernels ported. Draft windows are no longer clamped: k=12/15 run with the pack's seven real drafts
+and deterministic filler columns (AL stays at the k=7 value; columns 7+ cannot accept, the block is
+trained for eight rows). One-token-seed numbers: k=3 23.87% (AL 1.71), k=5 19.62%, k=7 14.65%. With a
+real 2K prefill the drafter is much stronger: k=3 AL 3.88 (96.9% acceptance), k=5 AL 5.33, k=7 AL
+7.53 (98.2%), versus MTP k=7 AL 3.46 on the same protocol; the 1-token-seed AL matches external
+Qwen4-35B-A3B-DFlash2 reports (≈2.0-2.98). No-spec gates on this artifact: PPL 1.177825 and the
+24-id above.
 
 The MTP numbers are after the model-version norm fix and the q|gate row fix (the file stores the sidecar's raw norm
 weights; the runtime now applies them without the unit offset for the Qwen4 version). The DFlash2

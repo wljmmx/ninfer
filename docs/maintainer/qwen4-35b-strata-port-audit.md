@@ -10256,3 +10256,51 @@ manifest 的 part 发现逻辑：按 v3 entry 目录 JSON 的实际 `files` 列�
 - 结论：尾部衰减符合 MTP 自条件链的概率衰减（与 27B 同 bench 的 [15,11,5,2,0] 形态一致），
   暂未发现可修 bug；要显著抬尾部需要模型/格式层面的改动（proposal head parity 或训练式长链），
   不在本轮可验证范围。teacher-forcing 探针已留在树中供下一步精确定位。
+
+## 295. DFlash2 宽窗口（mask 16）与质量专项（2026-12-14 round 6）
+
+### 295.1 宽窗口：12/15 解钳（结构上限 = 7 个真草稿）
+
+- 移除 pack-native 分支的 7 垫片钳位；pack proposal 对块的真实 `min(k,7)` 列跑 head/top-k/selector，
+  第 7..k-1 列用确定性 fill（slot r→token r、one-hot、draft token 0），arena/planning 按真实列
+  尺寸分配，mask/verify 矩形支持 k+1≤16。
+- 正确性：`infer.exe --spec dflash2 --draft-tokens 3` 与 `--draft-tokens 15` 的 24-id 都与 no-spec
+  **逐 token 相同**（spec-k3/k15 日志），wide masked verify/commit 是 token-exact；Flash-Next
+  参数路径未动。
+- 曲线（1-token seed，-p128 -n128）：k3 23.87%/AL1.71；k5 19.62%/1.95；k7 14.65%/1.98；
+  **k12 8.19%/1.92；k15 6.66%/1.92**——12/15 已真正运行（不再钳位），但结构上只有 0..6 列能接受
+  （块只有 7 个真草稿，7..14 是 verify filler），所以 AL 与 k7 相同、acceptance 分母变大。
+- 真 16-row block 评估后**不做**：vendored attention kernel 固定 32 queries/qgroup（8 行×4 头，
+  own-key mask/kblk/130-float partial 都在里面），GEMM 每次最多 8 列；改成 16 行需要 64-query
+  attention + 16 列 GEMM（约 2–4 天 CUDA），且 8..15 行超出 pack 训练的 8 行分布，出不了可信草稿。
+
+### 295.2 质量专项：4.66 是 Flash-Next 口径；本 pack 在真实 prefill 下更高
+
+A/B（同协议 k=7，1-token seed，base AL 1.9844）：noncausal block keys 1.6282；f32 ring 1.9844
+（完全相同）；block pos −1 1.6203、+1 1.8028；legacy output-style tap 1.2828（**−55%**）；
+output tap via next pair 1.5238；reference-shaped head（Q5 Linear 全 logits + vendored df2_topk）
+1.9242；同协议 MTP 1.8955。结论：**block-input tap 是对的**（legacy 输出式 tap 显著更差），
+**head parity 不是差距来源**（A16 linear_topk ≈ reference-shaped head 在噪声内），参考实现的
+causal/锚点位置/bf16 ring 等开关也都已是最优。
+
+**口径修正**：4.66 是上游 Strata **Flash-Next** DFlash2 的数字，不是这个 RadixArk pack 在
+1-token seed 生成下的数字；外部 Qwen4-35B-A3B-DFlash2 部署报 AL≈2.0–2.98，与我们 1-token seed
+的 1.7–2.0 一致。真实 2K prefill（`-pg 2048,128`，同 corpus/协议）：
+
+| 配置 | acceptance | AL | per-position |
+|---|---|---|---|
+| pack DFlash2 k=3 | 96.94% | **3.88** | [33,32,30] |
+| pack DFlash2 k=5 | 89.66% | **5.33** | [24,22,21,20,17] |
+| pack DFlash2 k=7 | 98.23% | **7.53** | [17,16,16,16,16,15,15] |
+| MTP k=7（同协议） | 36.11% | 3.46 | — |
+
+即有上下文时 pack drafter **AL 7.53 > 上游参考 4.66**，且是同协议 MTP 的 2.18 倍；1-token seed
+的低 AL 是“无上下文一次生成”的固有现象，不是实现缺陷。
+
+### 295.3 门禁与复现注意
+
+- PPL `1.177825`、24-id 逐位不变；`--spec dflash2 k=3/k15` 与 no-spec 同 24-id。
+- **PowerShell 5.1 会破坏非 ASCII argv**，用 `infer.exe --prompt` 直接传中文/长 prompt 可能得到
+  不同 24-id；请用 pwsh 7、或把 prompt 写入文件再传。本轮验证均在 pwsh 7 下完成。
+- 相关 A/B 开关：`NINFER_DFLASH2_TAP_STYLE`（output/input/next）、`NINFER_DFLASH2_TAP_PAIR`、
+  `NINFER_DFLASH2_PACK_HEAD`、`NINFER_DFLASH2_BLOCK_PASSES/BLOCK_LEGACY`、若干 probe。

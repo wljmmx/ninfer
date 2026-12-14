@@ -1016,10 +1016,17 @@ void propose_dflash2_pack(DFlashBatchContext& state, text_arch::DFlashDecodeStat
     auto* drafter             = pack_drafter_instance(dflash_state(state), state.execution);
     const auto& geometry      = drafter->geometry();
     const std::int32_t hidden = dimension(target.hidden_size);
-    const std::int32_t width  = geometry.block;
+    const std::int32_t block_rows = geometry.block;   // 8: the anchor plus seven masks
     const std::int32_t mask_columns = k * batch;
-    const std::int32_t top_k        = dimension(config.dflash2->selector_top_k);
-    const std::int32_t mask_token   = dimension(config.mask_token_id);
+    // The block can produce at most block_rows-1 real drafts. A requested window wider than that
+    // keeps its width for the mask/verify rectangle: the head, top-k and selector run on the real
+    // rectangle and the structural tail is filled deterministically (candidate slot r -> token r,
+    // one-hot proposal at slot 0, draft token 0), so those columns are verified but cannot accept a
+    // real proposal.
+    const std::int32_t real_columns =
+        std::min<std::int32_t>(mask_columns, block_rows - 1);
+    const std::int32_t top_k      = dimension(config.dflash2->selector_top_k);
+    const std::int32_t mask_token = dimension(config.mask_token_id);
     const std::int32_t vocab_rows =
         dimension(state.execution.parameters.model.resources().public_token_count);
     Tensor anchors   = frame.anchors.slice(0, 0, batch);
@@ -1027,21 +1034,18 @@ void propose_dflash2_pack(DFlashBatchContext& state, text_arch::DFlashDecodeStat
     const bool pack_probe = std::getenv("NINFER_DFLASH2_PACK_PROBE") != nullptr;
     if (pack_probe) {
         std::fprintf(stderr,
-                     "[pack-probe] propose k=%d batch=%d top_k=%d mask_cols=%d block=%d "
-                     "cand_ne=%d q_ne=%d\n",
-                     k, batch, top_k, mask_columns, width, frame.candidate_ids.ne[0],
-                     frame.proposal_q.ne[0]);
+                     "[pack-probe] propose k=%d batch=%d top_k=%d mask_cols=%d real=%d block=%d\n",
+                     k, batch, top_k, mask_columns, real_columns, block_rows);
         std::fflush(stderr);
     }
     work.reset();
     // The block's ids (anchor, then masks) and their target embeddings; the drafter consumes the
     // embedded rows exactly as the reference's block input.
-    Tensor ids = work.alloc(DType::I32, {width});
+    Tensor ids = work.alloc(DType::I32, {block_rows});
     drafter->block_ids(static_cast<const std::int32_t*>(anchors.data), mask_token,
                        static_cast<std::int32_t*>(ids.data), stream);
-    Tensor embedded = work.alloc(DType::BF16, {hidden, width});
+    Tensor embedded = work.alloc(DType::BF16, {hidden, block_rows});
     ops::embedding(ids, state.execution.parameters.text.token_embedding, embedded, stream);
-    if (pack_probe) { std::fprintf(stderr, "[pack-probe] embedded ok\n"); std::fflush(stderr); }
     std::string error;
     if (!drafter->block(static_cast<const std::int32_t*>(anchors.data),
                         static_cast<const std::int32_t*>(frontiers.data), mask_token,
@@ -1049,35 +1053,87 @@ void propose_dflash2_pack(DFlashBatchContext& state, text_arch::DFlashDecodeStat
         throw std::runtime_error("DFlash2 pack block failed: " + error);
     }
     if (pack_probe) { std::fprintf(stderr, "[pack-probe] block ok\n"); std::fflush(stderr); }
-    // The head: the drafter's final-normed mask rows in our layout, then the artifact's Q5 head.
-    Tensor head_input = work.alloc(DType::BF16, {hidden, mask_columns});
-    drafter->normed_to_head_input(head_input.data, k, stream);
-    Tensor candidates = frame.candidate_ids.slice(2, 0, batch).view({top_k, mask_columns});
-    Tensor scores     = work.alloc(DType::FP32, {top_k, mask_columns});
-    ops::linear_topk(head_input, state.execution.parameters.text.output_head.weight, vocab_rows,
-                     candidates, scores, work, stream);
+    // The head and the selector walk: the drafter's final-normed mask rows in our layout, then the
+    // artifact's Q5 head, on the block's real rectangle only. The default head is our A16
+    // linear_topk; NINFER_DFLASH2_PACK_HEAD=linear instead runs the engine's plain Q5 Linear into
+    // full logits and the vendored reference `df2_topk` (the reference's head/top-k shape), so the
+    // two head paths can be A/B'd on one artifact.
+    Tensor head_input = work.alloc(DType::BF16, {hidden, real_columns});
+    drafter->normed_to_head_input(head_input.data, real_columns, stream);
+    const char* head_mode = std::getenv("NINFER_DFLASH2_PACK_HEAD");
+    const bool linear_head = head_mode != nullptr && std::strcmp(head_mode, "linear") == 0;
+    Tensor candidate_real;
+    Tensor score_real;
+    Tensor q_real = work.alloc(DType::FP32, {top_k, real_columns});
+    Tensor drafts_all = frame.draft_tokens.slice(1, 0, batch).view({mask_columns});
+    if (!linear_head) {
+        candidate_real = work.alloc(DType::I32, {top_k, real_columns});
+        score_real     = work.alloc(DType::FP32, {top_k, real_columns});
+        ops::linear_topk(head_input, state.execution.parameters.text.output_head.weight, vocab_rows,
+                         candidate_real, score_real, work, stream);
+        if (pack_probe) { std::fprintf(stderr, "[pack-probe] topk(a16) ok\n"); std::fflush(stderr); }
+        if (!drafter->select(static_cast<const float*>(score_real.data),
+                             static_cast<const std::int32_t*>(candidate_real.data), real_columns,
+                             static_cast<const std::int32_t*>(anchors.data),
+                             static_cast<std::int32_t*>(drafts_all.data),
+                             static_cast<float*>(q_real.data), stream, error)) {
+            throw std::runtime_error("DFlash2 pack selector failed: " + error);
+        }
+    } else {
+        // The reference's head/top-k shape: full logits (the engine's Q5 Linear, whose output must
+        // carry every head row), compacted to the reference's FP32 row-major [rows][public] domain,
+        // then the vendored reference `df2_topk`. Its top-k outputs are [rows][16], the same linear
+        // order our candidate/proposal tensors use.
+        const std::int32_t head_rows =
+            state.execution.parameters.text.output_head.weight.n;
+        Tensor logits = work.alloc(DType::BF16, {head_rows, real_columns});
+        project(head_input, state.execution.parameters.text.output_head, logits, work, stream);
+        Tensor logits32 =
+            work.alloc(DType::FP32, {static_cast<std::int32_t>(real_columns) * vocab_rows});
+        drafter->head_logits_compact(logits.data, real_columns, head_rows, vocab_rows,
+                                     static_cast<float*>(logits32.data), stream);
+        candidate_real = work.alloc(DType::I32, {top_k * real_columns});
+        score_real     = work.alloc(DType::FP32, {top_k * real_columns});
+        if (!drafter->topk_from_logits(static_cast<const float*>(logits32.data), real_columns,
+                                       vocab_rows, static_cast<std::int32_t*>(candidate_real.data),
+                                       static_cast<float*>(score_real.data), stream, error)) {
+            throw std::runtime_error("DFlash2 pack reference head failed: " + error);
+        }
+        if (pack_probe) { std::fprintf(stderr, "[pack-probe] topk(ref) ok\n"); std::fflush(stderr); }
+        if (!drafter->select(static_cast<const float*>(score_real.data),
+                             static_cast<const std::int32_t*>(candidate_real.data), real_columns,
+                             static_cast<const std::int32_t*>(anchors.data),
+                             static_cast<std::int32_t*>(drafts_all.data),
+                             static_cast<float*>(q_real.data), stream, error,
+                             /*row_major_inputs=*/true)) {
+            throw std::runtime_error("DFlash2 pack selector failed: " + error);
+        }
+    }
+    // Land the real rectangle in the round's tensors (both are [candidate][column] with the same
+    // candidate-fastest per-column order, so the real prefix is one contiguous copy) and fill the
+    // columns the block has no rows for.
+    Tensor candidates_all = frame.candidate_ids.slice(2, 0, batch).view({top_k, mask_columns});
+    Tensor q_all          = frame.proposal_q.slice(2, 0, batch).view({top_k, mask_columns});
+    core::copy_bytes(candidates_all.data, candidate_real.data,
+                     static_cast<std::size_t>(top_k) * real_columns * sizeof(std::int32_t),
+                     core::TransferDirection::DeviceToDevice, stream);
+    core::copy_bytes(q_all.data, q_real.data,
+                     static_cast<std::size_t>(top_k) * real_columns * sizeof(float),
+                     core::TransferDirection::DeviceToDevice, stream);
+    if (mask_columns > real_columns) {
+        drafter->fill_columns(static_cast<std::int32_t*>(candidates_all.data),
+                              static_cast<float*>(q_all.data),
+                              static_cast<std::int32_t*>(drafts_all.data), real_columns,
+                              mask_columns, stream);
+    }
     if (pack_probe) {
-        std::fprintf(stderr, "[pack-probe] topk ok cand=%d head_n=%d head_k=%d\n",
-                     candidates.ne[0],
-                     state.execution.parameters.text.output_head.weight.n,
-                     state.execution.parameters.text.output_head.weight.k);
+        std::fprintf(stderr, "[pack-probe] head+select ok real=%d\n", real_columns);
         std::fflush(stderr);
     }
-    // The selector walk on the pack's codebooks projects the same final-normed rows itself.
-    Tensor drafts     = frame.draft_tokens.slice(1, 0, batch).view({mask_columns});
-    Tensor proposal_q = frame.proposal_q.slice(2, 0, batch).view({top_k, mask_columns});
-    if (!drafter->select(static_cast<const float*>(scores.data),
-                         static_cast<const std::int32_t*>(candidates.data), k,
-                         static_cast<const std::int32_t*>(anchors.data),
-                         static_cast<std::int32_t*>(drafts.data),
-                         static_cast<float*>(proposal_q.data), stream, error)) {
-        throw std::runtime_error("DFlash2 pack selector failed: " + error);
-    }
-    if (pack_probe) { std::fprintf(stderr, "[pack-probe] select ok\n"); std::fflush(stderr); }
     if (state.execution.draft_conf > 0.0F) {
         Tensor extents = frame.proposal_extents.slice(0, 0, batch);
-        ops::speculative_draft_conf_extent(scores.view({top_k, k, batch}), extents, k,
-                                           state.execution.draft_conf, stream);
+        ops::speculative_draft_conf_extent(score_real.view({top_k, real_columns, batch}), extents,
+                                           real_columns, state.execution.draft_conf, stream);
     }
     work.reset();
 }
