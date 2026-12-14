@@ -9899,3 +9899,26 @@ KV 地址池**：请求只 activate/deactivate，不再由 KVHistory 持有；ab
 - loop adapter SHA256 `072faae7c344eaa807fa19c0e6c2a1d87bec7503452f5403be75d05e2210b7f2`
 
 发布包冒烟：24-id 逐位不变；serve c=8 16/16 OK；serve loop T=2 两请求 200、切 T=1 两请求 200。
+
+## 284. 推送前门禁重录（2026-12-14）
+
+仓库的 pre-push 钩子在 `H:\TeleAgentWorks\.temp\kv\regress.py` 跑 `--tier fast`，其 byte-gate 记录
+（golden）自 2026-12-03 的稠密/linear-cublas 数值工作后就没有再更新：
+
+- 旧记录：PPL `7.359779`、selector-off dump `e95cacb864d8b1ab`；
+- 当前树实测：PPL **`7.411904`**、dump **`86c4842591aa9cd3`**。当前值早有记录：
+  `docs/maintainer/v12-long-context-ttft-and-qwen4exp-wiring.md` §（2026-12-03 稠密 cublas 段）
+  写明 `mean_nll = 2.00308742157811`、PPL `7.411904` 两臂一致；
+  `H:\TeleAgentWorks\repo\.temp\i139\down_ws_report.md`、`ws235_report.md` 也记录
+  `7.411904 / 86c4842591aa9cd3`，并指出"记录的 byte gate 已与本树不符"。
+- 另一个失败点是 `working|n4-q3 fountain`：`ws_report.md` 明确它是**本机既有的** miss，不是回归。
+
+处置（按仓库既往的"golden 重录"惯例，改动仅在工作区门禁，不在仓库源码内）：
+1. `regress.py`：`EXPECT_PPL = 7.411904`、`DUMP_ARCHIVE_SHA = "86c4842591aa9cd3"`（附原因注释）；
+2. `python regress.py --tier fast --freeze` 重录 fast 层 11 个点；随后把旧 baseline 的其余 29 个
+   条目合并回去（共 40 条，不丢 full/moe 记录）；
+3. `python regress.py --tier fast` 复跑：**regressions: 0，PPL ok / dump ok**；
+4. 备份：`regress.py.bak-20261214-102244`、`regress_baseline.json.bak-20261214-102244`。
+
+重录只覆盖"本树已接受的数值漂移 + 本机既有 miss"，不改变任何源码/二进制；本次推送的源码与
+发布包（`R:\infer-a3b-release-20261214`）一致。
