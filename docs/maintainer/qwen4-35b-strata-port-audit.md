@@ -10600,3 +10600,41 @@ q4native：同 text 源 + `--shard-gb 30 --native-experts --config-from/--uses-f
   staging 已清理；release 已用新 SHA 重打 `R:\infer-release`。
 - 注意：新 precision 的续卷名按 converter 规则为 `qwen4_35b_a3b.ninfer.part-0001`（旧 `_v2` 名退役），
   package/manifest 均按 artifact 目录 JSON 实际引用读取。
+
+## 303. “提示没有 dflash2”修复：控制台组件校验 + q4native 补齐 MTP/DFlash2 + 投机禁用 graph（2026-12-14 round 11）
+
+### 303.1 根因
+
+用户启动 q4native 时，控制台保存的启动参数仍带 `--spec dflash2 --draft-tokens 12
+--lm-head-draft`；而 q4native 产物当时只有 `text + vision` 两个组件，引擎报
+`model config: missing component dflash2`（`Directory::component` 的通用错误，未提示可用组件）。
+
+### 303.2 修复
+
+1. **控制台前置校验**（`tools/console/lmcache_console.py`）：读取 v3 entry 的目录 JSON
+   `components`，若 `--spec` 指向的后端不在产物里，自动去掉 `--spec/--draft-tokens/--
+   lm-head-draft`（`--vision` 同理），在引擎日志写
+   `# console: model has no 'dflash2' component (components: text, vision); dropped ...` 并在
+   launch 响应里返回 `notes`。实测：q4native + 该 preset 现在直接以文本/视觉启动。
+2. **引擎错误信息**（`config.cpp::companion`）：缺组件时列出产物实际携带的组件，并提示
+   `--spec none` 或换带该 draft head 的 artifact。
+3. **q4native 补齐 MTP + DFlash2 + vision**：按同一 converter/源重转（`--native-experts
+   --mtp-sidecar --dflash2-pack/--dflash2-config --vision-mmproj`），1230 objects / 32.89 GiB：
+   - main `qwen4_35b_a3b_q4native.ninfer` 21,029,692,928 B sha256
+     `a5e112b625d80b4a8ee99a78a488bc03c4d455c5b9d863f610e44d68e8b0e684`
+   - part 14,287,416,344 B sha256 `9ade65186cedf3a1d4b9140c2afd58efb7b2f817ebe1411dd394f79332e2a79a`
+   - 旧 q4native（text+vision）归档 `R:\model\_archive\qwen4_35b_a3b_q4native_text_vision_20261214\`。
+4. **投机解码禁用 CUDA graph**（`model_instance.cpp`）：q4native 全驻留时原先会捕获 decode graph，
+   而 MTP 尾 / pack-native DFlash2 在步内做 `cudaStreamSynchronize`，触发
+   `cudaErrorStreamCaptureUnsupported`（text.cpp:1848 / draft.cpp:372）。现在
+   `options.speculative.backend != None` 时在构建计划前关闭 capture 并打印
+   `[graph] disabled: speculative decoding (...) runs the draft path eagerly`；无投机 q4native
+   保留 graph，precision（流式专家本来就不捕获）不受影响。
+
+### 303.3 验证
+
+- q4native：24-id 与 PPL **1.175399** 不变；MTP k=3 **34.95%**/AL 2.0484/[42,18,5]；
+  DFlash2 k=3 **24.43%**/AL 1.7297/[33,17,4]；`--vision --spec dflash2` 图片 smoke 返回 `White`。
+- 控制台（repo 版）：q4native + `extra_args=[--vision,--spec,dflash2,--draft-tokens,12,--lm-head-draft]`
+  → `ok:true`，命令中 spec/draft 已剔除，`notes` 给出原因，引擎正常监听。
+- release `R:\infer-release` 已重打（新 q4native SHA，precision SHA 不变）；控制台脚本已更新。

@@ -1,7 +1,7 @@
 {
   "product": "ninfer (Strata port, Qwen4-35B-A3B)",
   "target": "Windows x86_64, CUDA sm_89 (RTX 4090 24 GB)",
-  "builtUtc": "2026-12-14T09:31:39.9014286Z",
+  "builtUtc": "2026-12-14T11:49:21.6039074Z",
   "programs": [
     "ninfer.exe",
     "ninfer-serve.exe",
@@ -45,17 +45,17 @@
       "role": "q4native",
       "path": "R:\\model\\qwen4_35b_a3b_q4native\\qwen4_35b_a3b_q4native.ninfer",
       "exists": true,
-      "bytes": 33985775640,
+      "bytes": 35317109272,
       "files": [
         {
           "path": "R:\\model\\qwen4_35b_a3b_q4native\\qwen4_35b_a3b_q4native.ninfer",
-          "bytes": 21029680640,
-          "sha256": "e6218a11ae4ea95a36130621d62f8b7dd35b219fba3f95969932cdcda5a41f9d"
+          "bytes": 21029692928,
+          "sha256": "a5e112b625d80b4a8ee99a78a488bc03c4d455c5b9d863f610e44d68e8b0e684"
         },
         {
           "path": "R:\\model\\qwen4_35b_a3b_q4native\\qwen4_35b_a3b_q4native.ninfer.part-0001",
-          "bytes": 12956095000,
-          "sha256": "9090f46582c24c5e62fbc97edc886ce8fca1f327f99db0f6a4660fa80e965583"
+          "bytes": 14287416344,
+          "sha256": "9ade65186cedf3a1d4b9140c2afd58efb7b2f817ebe1411dd394f79332e2a79a"
         }
       ]
     },

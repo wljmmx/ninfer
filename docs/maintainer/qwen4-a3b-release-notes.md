@@ -148,3 +148,19 @@ answer `White`).
 - The old artifacts are archived under `R:\model\_archive\qwen4_35b_a3b_pre_vision_20261214\` and
   `..._q4native_pre_vision_20261214\`; the canonical precision continuation is now
   `qwen4_35b_a3b.ninfer.part-0001` (named after the entry as the converter writes it).
+
+## q4native now carries MTP + DFlash2; console guards unsupported draft flags (2026-12-14 round 11)
+
+- Cause of "missing component dflash2": the q4native artifact was text+vision only, while the
+  console's saved launch form still sent `--spec dflash2 --draft-tokens 12 --lm-head-draft`.
+- Console launcher now reads the artifact's components and drops draft/vision flags the artifact
+  cannot serve, logging `# console: model has no 'dflash2' component ...` and returning a note; the
+  engine's missing-component error lists the components the artifact does carry.
+- q4native was rebuilt WITH MTP + DFlash2 + vision (same component set as precision): 1,230 objects,
+  32.89 GiB; `qwen4_35b_a3b_q4native.ninfer` 21,029,692,928 B sha256 `a5e112b6…e684` +
+  `.part-0001` 14,287,416,344 B sha256 `9ade6518…a79a`. Gates: 24-id unchanged, PPL 1.175399;
+  MTP k=3 34.95%/AL 2.05; DFlash2 k=3 24.43%/AL 1.73; vision+DFlash2 smoke `White`.
+- CUDA graph capture is disabled when speculative decoding is active (the MTP tail and pack-native
+  DFlash2 synchronize inside a step; a fully resident q4native plan previously hit
+  `cudaErrorStreamCaptureUnsupported`). No-spec q4native keeps its graph.
+- Old q4native text+vision artifact archived under `R:\model\_archive\qwen4_35b_a3b_q4native_text_vision_20261214\`.

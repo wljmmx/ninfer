@@ -2727,6 +2727,18 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     validate_options(options);
     // port (sm_89): the pool layout decides whether a captured decode graph is valid, so the
     // caller's intent is kept here and applied after attach_expert_cache().
+    // Speculative decoding (MTP tail / pack-native DFlash2) runs its draft and verify steps eagerly:
+    // both paths synchronize their stream inside a step, which a capture forbids. On streamed
+    // plans the pool already skips the graph; a fully resident plan (q4native) would still capture
+    // and fail at the first draft step (cudaErrorStreamCaptureUnsupported). Disable it here, before
+    // any plan is built, so the planner never promises a graph the draft path cannot run in.
+    if (options.speculative.backend != SpeculativeBackend::None && options.use_cuda_graph) {
+        std::fprintf(stderr,
+                     "[graph] disabled: speculative decoding (%s) runs the draft path eagerly\n",
+                     options.speculative.backend == SpeculativeBackend::Mtp ? "mtp" : "dflash2");
+        std::fflush(stderr);
+        options.use_cuda_graph = false;
+    }
     const bool graph_requested = options.use_cuda_graph;
     const auto start = Clock::now();
     if (std::getenv("NINFER_DEVICE_PROBE") != nullptr) {
@@ -3283,6 +3295,17 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         bool graph_ok = graph_requested &&
                         models::text_arch::execution::policy_controller().want_graph() &&
                         std::getenv("NINFER_EXPERT_POOL_CYCLE") == nullptr;
+        // Speculative decoding runs the draft/verify path eagerly: the MTP tail and the pack-native
+        // DFlash2 drafter both synchronize their stream inside a step, which a capture forbids. On
+        // a streamed precision plan the graph was already skipped (the pool cannot hold every
+        // layer); on a fully resident q4native plan it is still requested, so disable it here.
+        if (graph_ok && options.speculative.backend != SpeculativeBackend::None) {
+            std::fprintf(stderr,
+                         "[graph] skipped: speculative decoding runs the draft path eagerly (its "
+                         "stream syncs are illegal inside a capture)\n");
+            std::fflush(stderr);
+            graph_ok = false;
+        }
         // port (sm_89), capture guard: a pool that cannot hold every layer still streams, and
         // on this artifact that means some layer WILL take the split path, whose host fetch
         // waits on cudaStreamSynchronize (ffn.cpp) - an operation a capture forbids. The budget
