@@ -9608,3 +9608,26 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
 
 结论：staging 不是瓶颈；额外一层 f16 平面带来 3× x 读写流量与一次额外 kernel，净亏。已回退，
 基线恢复。该结果进一步支持"必须做 K 流水 + warp 特化的结构性重写，而不是换 staging 表示"。
+
+## 271. 双 pass 并行（rt2p）内核实验：位精确但更慢，已回退（round 271）
+
+思路：每个 kb 一次 staging 同时装两条 pass（各 16 routes）的 A tile，8 个 warp 分成两组（每组 4 warp）
+各自对同一权重 tile 做一条 pass 的 mma → 把 K 循环里的 barrier 数对半砍。
+
+- 实现：`gate_up_mma16_rt2p_kernel`（kCols=64, kRoutes=16, 8 warps, 两组各跑一条 pass），
+  smem = (2×16+2×64)×264×2B = 84.5 KiB；opt-in `NINFER_GGML_GROUPED_MMA16_RT2P=1`。
+- 首次运行 bench p512/p1024/p2048/p4096 全部 `cudaErrorIllegalAddress`；compute-sanitizer 定位到本内核
+  `Invalid __global__ read of size 8`：最后一条 pass 可能**不满 16 routes**，staging 仍按 16 行读 `order`，
+  越过该 expert 的 assignment 末尾（最后一个 expert 时越出数组）→ 加 `index >= end` 跳过；
+- 修复后 **24-id 逐位一致**（位精确性保持），warm bench：
+
+| 路径 | pp4096 t/s |
+|---|---|
+| 基线 rt | 6,704 |
+| rt2p | **5,952（-11%）** |
+
+- 原因：kRoutes 16 → 每 super-pass 只覆盖 8×16=128 routes（rt 是 8×32=256），权重解码次数翻倍，
+  抵消了 barrier 减半的收益；而 kRoutes=32 的双 pass staging 需要 2×32 行 A tile（33.8 KiB）+
+  权重 67.6 KiB = 101.4 KiB，超出 smem 上限无法实现。
+- 已回退，基线恢复（6,704）。结论：在 87 KiB/smem 与 8 warp/SM 的双约束下，配对 pass 的路子不通；
+  9k 必须走 warp 特化 + cp.async 的真流水化重写（多日工程）。
