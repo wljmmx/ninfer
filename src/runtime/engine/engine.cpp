@@ -880,9 +880,9 @@ Engine::LoopControlState Engine::set_loop_bypass(bool bypass) {
     LoopControlState out;
     const auto& adapter = ninfer::loop::loop_adapter();
     out.loaded        = adapter.loaded();
-    out.bypass        = ninfer::loop::loop_adapter_bypass();
-    out.passes        = adapter.num_passes;
-    out.active_passes = out.bypass ? 1 : (adapter.loaded() ? adapter.num_passes : 1);
+    out.bypass        = adapter.loaded() ? ninfer::loop::loop_adapter_bypass() : true;
+    out.passes        = adapter.loaded() ? adapter.num_passes : 1;
+    out.active_passes = out.bypass ? 1 : adapter.num_passes;
     return out;
 }
 
@@ -890,9 +890,9 @@ Engine::LoopControlState Engine::loop_control_state() const {
     LoopControlState out;
     const auto& adapter = ninfer::loop::loop_adapter();
     out.loaded        = adapter.loaded();
-    out.bypass        = ninfer::loop::loop_adapter_bypass();
-    out.passes        = adapter.num_passes;
-    out.active_passes = out.bypass ? 1 : (adapter.loaded() ? adapter.num_passes : 1);
+    out.bypass        = adapter.loaded() ? ninfer::loop::loop_adapter_bypass() : true;
+    out.passes        = adapter.loaded() ? adapter.num_passes : 1;
+    out.active_passes = out.bypass ? 1 : adapter.num_passes;
     return out;
 }
 

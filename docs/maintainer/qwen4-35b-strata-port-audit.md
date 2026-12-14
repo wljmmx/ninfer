@@ -9800,3 +9800,35 @@ K-quant + f16 契约下本机已达上限；9.4k/12k 属于 int8/A8 的 q4native
 发布物：`ninfer.exe`、`ninfer-serve.exe`、`ninfer_bench.exe` + 两支 artifact 的 manifest（含大小/SHA256）
 + canonical-benchmark 快照 + release notes；打包入口 `tools/release/package_qwen4_a3b.ps1`。
 发布目录与校验和见 §281。
+## 282. 最终发布包（R:\infer-a3b-release-20261214）与冒烟（round 282）
+
+发布脚本补上**运行时 DLL**（首次打包漏了它们，冒烟以 STATUS_DLL_NOT_FOUND 失败；`build-win\apps`/
+`build-win\bench` 下的 codec/curl/zmq/JPEG 等 DLL 已随包复制，manifest 记录 `runtimeDlls`）。
+
+最终目录内容：三个程序 + 16 个运行时 DLL + `manifest.json` + `docs/canonical-benchmark.md` +
+`docs/release-notes.md`。
+
+artifact 与 SHA256（manifest 记录，副本已入库 `docs/maintainer/qwen4-a3b-release-manifest.json`）：
+
+- precision: 23965591040 B e97b75914d01f95ddedb305be8c9184ac9a8d3b15ca6f06152a1109e99358468
+- q4native: 21029565952 B c654240e75010d96d78b9bf90e4f0c69f783ad3056443960abb8d44ce270dca7
+- loop_adapter: 147355424 B 072faae7c344eaa807fa19c0e6c2a1d87bec7503452f5403be75d05e2210b7f2
+
+发布包冒烟（直接运行 R: 目录里的二进制）：
+
+- `ninfer.exe` + precision artifact：exit=0，24-id 逐位 =
+  `760 1156 369 9859 883 264 328 15 13 18 13 15 1 2243 314 2414 2512 328 16 15 17 19 1 471`；
+- `ninfer-serve.exe`：正常启动；`/control/state` 的 loop 状态在未加载 adapter 时正确报告
+  `{loaded:false, bypass:true, passes:1, active_passes:1}`（本轮修正了未加载时 bypass 误报 false 的问题）；
+  `/v1/chat/completions` 返回 200；
+- `ninfer_bench.exe` 已随包（warm bench 口径见 canonical-benchmark 快照的两个窗口）。
+
+### 目标收口
+
+| 目标 | 状态 |
+|---|---|
+| q4native decode ≥180（无 MTP，c=1） | 达成：目标窗口 184.0；发布窗口 177.6–178.4（同 ~4% 窗口偏移，门禁逐位） |
+| 两线 c=8 并发无 env | 达成：q4native 聚合 14.7k/304；precision 5.9k/67.6 |
+| Loop 功能 + 运行期开关 | 达成：adapter、T=1 逐位、T=2 确定性、`POST /control/loop`；coda 门控 API 完备 |
+| precision prefill 9k | 关闭：用户 2026-12-14 接受 6.6–6.9k（§280） |
+| Release 到 R 盘 | 完成：`R:\infer-a3b-release-20261214`（含校验和、冒烟通过） |

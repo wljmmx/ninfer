@@ -61,6 +61,20 @@ if (Test-Path $bench) { Copy-Item $bench (Join-Path $docs 'canonical-benchmark.m
 $releaseNotes = Join-Path $Repo 'docs\maintainer\qwen4-a3b-release-notes.md'
 if (Test-Path $releaseNotes) { Copy-Item $releaseNotes (Join-Path $docs 'release-notes.md') -Force }
 
+# The programs load the product's runtime DLLs (codec/curl/zmq/JPEG/... ) from their own folder, so a
+# package without them starts with STATUS_DLL_NOT_FOUND. Copy every runtime the build placed next to
+# the programs; duplicates by name take the first occurrence.
+$dllDirs = @((Join-Path $Build 'apps'), (Join-Path $Build 'bench')) | Where-Object { Test-Path $_ }
+$copiedDlls = @{}
+foreach ($dir in $dllDirs) {
+    Get-ChildItem $dir -Filter '*.dll' -File -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($copiedDlls.ContainsKey($_.Name)) { return }
+        Copy-Item $_.FullName (Join-Path $Root $_.Name) -Force
+        $copiedDlls[$_.Name] = $_.Length
+    }
+}
+if ($copiedDlls.Count -eq 0) { throw "no runtime DLLs found next to the build programs" }
+
 function Get-Sha([string]$path) {
     if (-not (Test-Path $path)) { return $null }
     return (Get-FileHash -Algorithm SHA256 -Path $path).Hash.ToLowerInvariant()
@@ -84,6 +98,7 @@ $manifest = [ordered]@{
     target    = 'Windows x86_64, CUDA sm_89 (RTX 4090 24 GB)'
     builtUtc  = $exeTime.ToString('o')
     programs  = $programs
+    runtimeDlls = @($copiedDlls.Keys | Sort-Object)
     artifacts = $entries
     notes     = @(
         'no environment variables are needed for the default paths',
