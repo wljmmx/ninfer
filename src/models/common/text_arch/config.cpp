@@ -62,7 +62,20 @@ std::string architecture(const Json& config) {
 }
 
 const artifact::Component& companion(const artifact::Directory& directory, std::string_view name) {
-    const auto& component = directory.component(name);
+    const auto found = directory.components.find(name);
+    if (found == directory.components.end()) {
+        std::string available;
+        for (const auto& entry : directory.components) {
+            if (!available.empty()) { available += ", "; }
+            available += entry.first;
+        }
+        throw ArtifactError("this artifact has no `" + std::string(name) + "` component (it carries: " +
+                            available + "); " +
+                            ((name == "dflash2" || name == "mtp")
+                                 ? "pass --spec none or pick an artifact that carries that draft head"
+                                 : "drop the flag that selects it"));
+    }
+    const auto& component = found->second;
     if (component.target != "text") {
         throw ArtifactError(std::string(name) + ": target must be text");
     }

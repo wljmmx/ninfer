@@ -745,6 +745,22 @@ class EngineCollector:
                 "snapshot": None}
 
 
+def artifact_components(path: Path) -> set[str] | None:
+    """The components a v3 .ninfer entry names in its directory JSON, or None if unreadable."""
+    try:
+        with open(path, "rb") as handle:
+            magic = handle.read(8)
+            if not magic.startswith(b"NINFER"):
+                return None
+            length = int.from_bytes(handle.read(8), "little")
+            handle.read(16)
+            raw = handle.read(length)
+        directory = json.loads(raw.decode("utf-8", "replace"))
+        return set(directory.get("components", {}))
+    except (OSError, ValueError, MemoryError):
+        return None
+
+
 class Launcher:
     """Starts one ninfer-serve for the console, and only one.
 
@@ -982,6 +998,42 @@ class Launcher:
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
 
+            # The launch form remembers one option set across models, so switching from the
+            # precision artifact to a text-only build used to hand it --spec dflash2 and fail in
+            # the engine ("missing component dflash2"). Resolve the draft/vision flags against
+            # what the artifact actually carries; drop what it cannot serve and say so in the log.
+            notes: list[str] = []
+            components = artifact_components(model)
+            if components is not None:
+                spec_value = None
+                for i, token in enumerate(extra):
+                    if token == "--spec" and i + 1 < len(extra):
+                        spec_value = extra[i + 1]
+                        break
+                if spec_value and spec_value != "none" and spec_value not in components:
+                    cleaned = []
+                    i = 0
+                    while i < len(extra):
+                        token = extra[i]
+                        if token == "--spec":
+                            i += 2
+                            continue
+                        if token == "--draft-tokens":
+                            i += 2
+                            continue
+                        if token == "--lm-head-draft":
+                            i += 1
+                            continue
+                        cleaned.append(token)
+                        i += 1
+                    extra = cleaned
+                    notes.append(
+                        f"model has no '{spec_value}' component (components: "
+                        f"{', '.join(sorted(components))}); dropped --spec {spec_value} and its "
+                        "draft flags; starting without speculative drafting")
+                if "--vision" in extra and "vision" not in components:
+                    extra = [token for token in extra if token != "--vision"]
+                    notes.append("model has no 'vision' component; dropped --vision")
             # A selected option wins over the value the page also fills in: passing the same flag
             # twice would leave the engine's parser to decide which copy counts.
             overridden = {token for token in extra if token.startswith("--")}
@@ -1025,6 +1077,8 @@ class Launcher:
             handle = open(self.log_path, "wb", buffering=0)   # one run, one log
             handle.write(f"\n===== {datetime.datetime.now().astimezone().isoformat(timespec='seconds')}"
                          f" {' '.join(argv)}\n".encode("utf-8"))
+            for note in notes:
+                handle.write(f"# console: {note}\n".encode("utf-8"))
             flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             try:
                 self.proc = subprocess.Popen(argv, cwd=str(self.exe.parent), env=env,
@@ -1040,8 +1094,11 @@ class Launcher:
             self.started_at = time.time()
             self.exit_code = None
             self.attach(f"http://127.0.0.1:{port}")
-            return {"ok": True, "pid": self.proc.pid, "port": port, "model": str(model),
-                    "command": subprocess.list2cmdline(argv)}
+            result = {"ok": True, "pid": self.proc.pid, "port": port, "model": str(model),
+                      "command": subprocess.list2cmdline(argv)}
+            if notes:
+                result["notes"] = notes
+            return result
 
     def stop(self) -> dict:
         with self.lock:
