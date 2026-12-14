@@ -114,3 +114,10 @@ and open http://127.0.0.1:8099/ . The console proxies controller state/mode, KV 
 request monitoring to the packaged engine; it is served from the package, no repo checkout needed.
 
 Corrected gates in this release: 24-id `760 1156 369 30506 1092 7701 310 381 449 23513 5020 883 2548 286 2414 2512 328 48 16451 19 12 18 20 33`, PPL 1.177825 (precision), 1.175297 (q4native).
+
+## DFlash2 true 16-row block (2026-12-14 round 7)
+
+Draft windows above 7 now use a real 16-row block (anchor + 15 masks) instead of filler columns: rows
+0..7 are the trained path (bit-identical), rows 8..15 run a second windowed-attention half with the
+first half's keys in the ring. On a 2K prefill: k=12 70.2%/AL 8.53, k=15 58.0%/AL 8.53 (vs k=7
+98.2%/AL 7.53); decode 81.5 / 71.3 vs 111.2 tok/s. `NINFER_DFLASH2_BLOCK16=1` forces the wide block.

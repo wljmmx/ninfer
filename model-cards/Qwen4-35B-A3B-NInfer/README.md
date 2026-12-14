@@ -141,9 +141,9 @@ logs the substitution). `--kv-dtype fp8` remains the recorded gate baseline.
 
 ## Draft heads (MTP / DFlash2)
 
-Both draft components are present in the file, but on this port their measured acceptance is still
-far below the upstream reference. Recorded 2026-12-14 on the sm_89 runtime (`ninfer_bench`,
-`-p 128 -n 64 -r 1`, greedy):
+Both draft components are present in the file and run from it directly. Measured 2026-12-14 on the
+sm_89 runtime (`ninfer_bench`, greedy); MTP with `-p 128 -n 64 -r 1`, DFlash2 below with both the
+1-token seed and a 2K prefill:
 
 | backend | draft window | acceptance | acceptance length | per-position |
 |---|---|---|---|---|
@@ -156,25 +156,19 @@ output gate as one head-interleaved parent, and the original artifact had been c
 halves (PPL 14.09). After fixing the row order (PPL 1.18, 24-id above) MTP k=3 reaches 39.5%,
 matching the upstream Qwen4 MTP reference of 40.3%.
 
-DFlash2 now runs from the artifact's own DF2P v1 pack (no derived file), with the upstream drafter
-kernels ported. Draft windows are no longer clamped: k=12/15 run with the pack's seven real drafts
-and deterministic filler columns (AL stays at the k=7 value; columns 7+ cannot accept, the block is
-trained for eight rows). One-token-seed numbers: k=3 23.87% (AL 1.71), k=5 19.62%, k=7 14.65%. With a
-real 2K prefill the drafter is much stronger: k=3 AL 3.88 (96.9% acceptance), k=5 AL 5.33, k=7 AL
-7.53 (98.2%), versus MTP k=7 AL 3.46 on the same protocol; the 1-token-seed AL matches external
-Qwen4-35B-A3B-DFlash2 reports (≈2.0-2.98). No-spec gates on this artifact: PPL 1.177825 and the
-24-id above.
+DFlash2 runs from the artifact's own DF2P v1 pack (no derived file), with the upstream drafter kernels
+ported. The block is no longer limited to the trained eight rows: a true 16-row block (anchor + 15
+masks) runs draft windows up to 15, with the trained rows 0..7 bit-identical. One-token-seed numbers:
+k=3 23.87% (AL 1.71), k=5 19.62%, k=7 14.65%; without context the extra rows are out-of-distribution,
+so k=12/15 stay at AL 1.92 there. On a real 2K prefill the wide block pays off: k=7 AL 7.53 (98.2%),
+k=12 **AL 8.53** (70.2%), k=15 **AL 8.53** (58.0%, all 15 positions accept), versus MTP k=7 AL 3.46
+on the same protocol. No-spec gates on this artifact: PPL 1.177825 and the 24-id above.
 
 The MTP numbers are after the model-version norm fix and the q|gate row fix (the file stores the sidecar's raw norm
-weights; the runtime now applies them without the unit offset for the Qwen4 version). The DFlash2
-numbers need a derived artifact: the shipped file carries the upstream DF2P v1 pack as a raw
-resource, and the engine's parameter-based drafter reads ninfer tensors
-(`tools/convert/repack_dflash2_component.py` builds the derived file; the original is untouched).
-
-Acceptance is still below the upstream reference (MTP ~40%, DFlash2 AL ~4.66), and the no-spec
-path remains bit-exact (`--spec none`: 24-id gate and PPL 14.093349). The remaining gap is localized
-to the Qwen4 draft-block forward / draft context, not the speculative round machinery: the same
-runtime measures 31.63% MTP acceptance on the Qwen3.8-27B artifact.
+weights; the runtime now applies them without the unit offset for the Qwen4 version). Both draft heads
+run from the shipped file: MTP from its sidecar component and DFlash2 from the artifact's own DF2P v1
+pack (the derived-artifact route in `tools/convert/repack_dflash2_component.py` is kept only as a
+fallback). The no-spec path is bit-exact: 24-id above and PPL 1.177825.
 
 ## Notes on this port
 

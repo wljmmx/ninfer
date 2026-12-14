@@ -25,8 +25,12 @@ namespace {
 
 namespace kernels = ::strata::kernels;
 
-constexpr int kRows   = kernels::kDf2Rows;   // 8 (anchor + 7 masks)
-constexpr int kDrafts = kRows - 1;           // 7
+constexpr int kRows   = kernels::kDf2Rows;   // 8: the pack's trained block rows
+constexpr int kDrafts = kRows - 1;           // 7: the pack's trained mask rows
+// Our extended block (anchor + fifteen masks). The pack trained eight rows, but the causal own-key
+// mask makes rows 0..7 independent of rows 8..15, so the wider block is a strict extension of the
+// trained one (and a request of at most seven drafts still runs the eight-row path unchanged).
+constexpr int kBlockRowsMax = 16;
 constexpr int kRing   = 2064;                // ring slots per layer (window 2048 + slack)
 constexpr int kMaxLayers = 8;
 
@@ -74,22 +78,53 @@ __global__ void normed_to_head_kernel(const float* src, __nv_bfloat16* dst, int 
     dst[c + static_cast<std::int64_t>(hidden) * row] = __float2bfloat16_rn(src[i]);
 }
 
-// The block's meta: positions[s..s+7] and the anchor token, read from our device tensors.
+// The block's meta: positions[s .. s+rows-1] and the anchor token, read from our device tensors.
 __global__ void block_meta_kernel(const std::int32_t* anchor_tok, const std::int32_t* block_pos0,
-                                  std::int32_t* block_pos, std::int32_t* meta, int pos_offset) {
+                                  std::int32_t* block_pos, std::int32_t* meta, int pos_offset,
+                                  int rows) {
     if (threadIdx.x != 0 || blockIdx.x != 0) { return; }
     const std::int32_t anchor = *anchor_tok;
     const std::int32_t s      = *block_pos0 + pos_offset;
-    for (int i = 0; i < kRows; ++i) { block_pos[i] = s + i; }
+    for (int i = 0; i < rows; ++i) { block_pos[i] = s + i; }
     meta[16] = anchor;   // df2_select's prev0
     meta[17] = s;        // the attention's anchor position
 }
 
-// The block's input ids: anchor, then seven masks.
+// The block's input ids: anchor, then masks.
 __global__ void block_ids_kernel(const std::int32_t* anchor_tok, std::int32_t mask_token,
-                                 std::int32_t* ids) {
-    if (threadIdx.x >= kRows || blockIdx.x != 0) { return; }
+                                 std::int32_t* ids, int rows) {
+    if (threadIdx.x >= rows || blockIdx.x != 0) { return; }
     ids[threadIdx.x] = threadIdx.x == 0 ? *anchor_tok : mask_token;
+}
+
+// The 16-row block's second-half trick: the first eight block rows' keys (already k-normed and
+// rotated by df2_norm_rope_qk) and their raw values are written into the K/V ring at their own
+// positions, so the second half's ordinary windowed attention sees them as committed context keys
+// (causal by position). Tags use the same epoch scheme the ring uses everywhere, so a slot is valid
+// exactly as long as it holds its own position (later context appends overwrite these slots).
+template <bool BF16>
+__global__ void block_ring_write_kernel(const float* kblk, const float* vblk,
+                                        const std::int32_t* pos, void* kring_v, void* vring_v,
+                                        int slots, int rows, int heads, int64_t* tag,
+                                        const int32_t* epoch_ptr) {
+    const int row  = static_cast<int>(blockIdx.x);
+    const int head = static_cast<int>(blockIdx.y);
+    const int d    = static_cast<int>(threadIdx.x);
+    if (row >= rows || d >= kernels::kDf2Hd) { return; }
+    const int p    = pos[row];
+    const int slot = p % slots;
+    const std::size_t off = (static_cast<std::size_t>(head) * slots + slot) * kernels::kDf2Hd + d;
+    const std::size_t src = (static_cast<std::size_t>(row) * heads + head) * kernels::kDf2Hd + d;
+    if constexpr (BF16) {
+        static_cast<std::uint16_t*>(kring_v)[off] =
+            __bfloat16_as_ushort(__float2bfloat16_rn(kblk[src]));
+        static_cast<std::uint16_t*>(vring_v)[off] =
+            __bfloat16_as_ushort(__float2bfloat16_rn(vblk[src]));
+    } else {
+        static_cast<float*>(kring_v)[off] = kblk[src];
+        static_cast<float*>(vring_v)[off] = vblk[src];
+    }
+    if (d == 0) { tag[slot] = (static_cast<std::int64_t>(*epoch_ptr) << 32) | p; }
 }
 
 // Candidate-fastest [top_k, rows] -> row-fastest [rows][top_k] (the reference's selector layout).
@@ -179,12 +214,16 @@ struct PackDrafter::Impl {
     // device buffers (the reference's alloc() set, minus the target-head ones)
     std::int32_t* meta_       = nullptr;   // 32
     std::int32_t* epoch_dev_  = nullptr;   // 1
-    std::int32_t* pos_        = nullptr;   // kRows: the block's positions
+    std::int32_t* pos_        = nullptr;   // kBlockRowsMax: the block's positions
     std::int8_t* xqp_         = nullptr;
     float* xdp_               = nullptr;
     std::int8_t* xqc_         = nullptr;
     float* xdc_               = nullptr;
-    float* rt_ctx_            = nullptr;   // 2 * kRows * 128: context table, then block table
+    float* rt_ctx_            = nullptr;   // 2 * kRows * 128: context table, then the 8-row block table
+    float* rt_blk_            = nullptr;   // kBlockRowsMax * 128: the 16-row block's table
+    float* part_hi_           = nullptr;   // second attention half's partials
+    std::int8_t* xqp_hi_      = nullptr;   // second half's quantized attention output
+    float* xdp_hi_            = nullptr;
     double* rope_inv_         = nullptr;   // 64
     float* fcy_               = nullptr;
     float* h_                 = nullptr;
@@ -253,6 +292,149 @@ struct PackDrafter::Impl {
         kernels::df2_gemm(mats, n, xq, xd, n_in, ncols, stream, prefer_tc);
     }
 
+    // The same GEMM over one eight-column half of the activation/batch rectangle: `in_n` is the
+    // reduction width, `x_begin` the first activation column (from xq/xd), `y_begin` the first
+    // output column, `ncols` at most eight. Outputs are laid out per column ([ncols][n_out]).
+    void gemm_half(std::initializer_list<const char*> names, std::initializer_list<float*> outs,
+                   int ncols, int x_begin, int y_begin, int in_n, cudaStream_t stream,
+                   const std::int8_t* xq, const float* xd, bool prefer_tc) {
+        kernels::Df2Mat mats[3];
+        int n = 0;
+        auto o = outs.begin();
+        for (const char* name : names) {
+            const Tensor& t = find(name);
+            mats[n] = kernels::Df2Mat{blob_ + t.off,
+                                      *o++ + static_cast<std::size_t>(y_begin) * t.rows,
+                                      t.rows, t.dtype == "q4_0"};
+            ++n;
+        }
+        kernels::df2_gemm(mats, n, xq + static_cast<std::size_t>(x_begin) * in_n,
+                          xd + static_cast<std::size_t>(x_begin) * (in_n / 32), in_n, ncols,
+                          stream, prefer_tc);
+    }
+
+    // A true sixteen-row block (anchor + fifteen masks). The reference's attention stage is an
+    // eight-row kernel, but a causal block means rows 0..7 cannot see rows 8..15: the first eight
+    // rows run exactly like the eight-row path, their k-normed/rotated keys and raw values are then
+    // written into the ring at their own positions, and the second eight rows run the same windowed
+    // attention with the anchor moved to row 8 (their context keys are the committed ring, which now
+    // also holds block rows 0..7; their own block keys are rows 8..15, whose causal mask is the
+    // absolute-row mask). The per-stage projections run per eight-column half because the
+    // reference's GEMMs emit at most eight columns; conv/norm/swiglu/quantize take the row count.
+    void run_block16(const std::int32_t* anchor_tok, const std::int32_t* block_pos0,
+                     const void* embedded_bf16, int rows, cudaStream_t stream) {
+        block_meta_kernel<<<1, 32, 0, stream>>>(anchor_tok, block_pos0, pos_, meta_, pos_offset_,
+                                                rows);
+        check_cuda("block meta");
+        kernels::df2_rope_table_inv(pos_, rows, rope_inv_, rt_blk_, stream);
+        {
+            const int total = g.hidden * rows;
+            embed_to_f32_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(embedded_bf16), h_, g.hidden, rows);
+            check_cuda("block embedding conversion");
+        }
+        const int N = g.hidden, NH = g.q_heads, NKV = g.kv_heads, I = g.intermediate;
+        const int q_width = NH * g.head_dim, kv_width = NKV * g.head_dim;
+        const int second = rows - kRows;   // 8
+        kernels::df2_rms_quant(h_, f32("layers.0.input_layernorm.weight"), xn_, rows, N, g.eps,
+                               xqp_, xdp_, stream);
+        for (int l = 0; l < g.layers; ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            const float* base_a = f32(p + "attention_conv.base_kernel");
+            const float* base_m = f32(p + "mlp_conv.base_kernel");
+            const std::string akp = p + "attention_conv.kernel_projection.weight";
+            const std::string mkp = p + "mlp_conv.kernel_projection.weight";
+            const std::string qp = p + "self_attn.q_proj.weight";
+            const std::string kp = p + "self_attn.k_proj.weight";
+            const std::string vp = p + "self_attn.v_proj.weight";
+            const std::string gp = p + "mlp.gate_proj.weight";
+            const std::string up = p + "mlp.up_proj.weight";
+            const std::string op = p + "self_attn.o_proj.weight";
+            const std::string dp = p + "mlp.down_proj.weight";
+            const int conv_stride = g.conv_stride();
+            // Block input convolution, then the q/k/v projections (per eight-column half).
+            gemm_half({akp.c_str()}, {dyn_}, kRows, 0, 0, N, stream, xqp_, xdp_, false);
+            gemm_half({akp.c_str()}, {dyn_}, second, kRows, kRows, N, stream, xqp_, xdp_, false);
+            kernels::df2_conv_quant(xn_, dyn_, conv_stride, base_a, rows, N, g.group, xqp_, xdp_,
+                                    stream);
+            gemm_half({qp.c_str(), kp.c_str(), vp.c_str()}, {q_, k_, v_}, kRows, 0, 0, N, stream,
+                      xqp_, xdp_, false);
+            gemm_half({qp.c_str(), kp.c_str(), vp.c_str()}, {q_, k_, v_}, second, kRows, kRows, N,
+                      stream, xqp_, xdp_, false);
+            kernels::df2_norm_rope_qk(q_, k_, f32(p + "self_attn.q_norm.weight"),
+                                      f32(p + "self_attn.k_norm.weight"), rt_blk_, qn_, kblk_,
+                                      rows, NH, NKV, g.eps, stream);
+            // Half one: rows 0..7 with the anchor at its own position, output columns 0..7.
+            if (ring_bf16_) {
+                kernels::df2_attention_bf16(
+                    qn_, static_cast<const std::uint16_t*>(kring_[l]),
+                    static_cast<const std::uint16_t*>(vring_[l]), kblk_, v_, pos_, kRing,
+                    g.window, NH, NKV, part_, xqp_, xdp_, stream, tag_, epoch_dev_, causal_);
+            } else {
+                kernels::df2_attention(
+                    qn_, static_cast<const float*>(kring_[l]),
+                    static_cast<const float*>(vring_[l]), kblk_, v_, pos_, kRing, g.window, NH,
+                    NKV, part_, xqp_, xdp_, stream, tag_, epoch_dev_, causal_);
+            }
+            check_cuda("block attention half 1");
+            // Rows 0..7 become context keys at their own positions for the second half.
+            if (ring_bf16_) {
+                block_ring_write_kernel<true><<<dim3(kRows, NKV), kernels::kDf2Hd, 0, stream>>>(
+                    kblk_, v_, pos_, kring_[l], vring_[l], kRing, kRows, NKV, tag_, epoch_dev_);
+            } else {
+                block_ring_write_kernel<false><<<dim3(kRows, NKV), kernels::kDf2Hd, 0, stream>>>(
+                    kblk_, v_, pos_, kring_[l], vring_[l], kRing, kRows, NKV, tag_, epoch_dev_);
+            }
+            check_cuda("block ring write");
+            // Half two: rows 8..15, anchor at row 8, own block keys rows 8..15.
+            if (ring_bf16_) {
+                kernels::df2_attention_bf16(
+                    qn_ + static_cast<std::size_t>(kRows) * q_width,
+                    static_cast<const std::uint16_t*>(kring_[l]),
+                    static_cast<const std::uint16_t*>(vring_[l]),
+                    kblk_ + static_cast<std::size_t>(kRows) * kv_width,
+                    v_ + static_cast<std::size_t>(kRows) * kv_width, pos_ + kRows, kRing,
+                    g.window, NH, NKV, part_hi_, xqp_hi_, xdp_hi_, stream, tag_, epoch_dev_,
+                    causal_);
+            } else {
+                kernels::df2_attention(
+                    qn_ + static_cast<std::size_t>(kRows) * q_width,
+                    static_cast<const float*>(kring_[l]),
+                    static_cast<const float*>(vring_[l]),
+                    kblk_ + static_cast<std::size_t>(kRows) * kv_width,
+                    v_ + static_cast<std::size_t>(kRows) * kv_width, pos_ + kRows, kRing,
+                    g.window, NH, NKV, part_hi_, xqp_hi_, xdp_hi_, stream, tag_, epoch_dev_,
+                    causal_);
+            }
+            check_cuda("block attention half 2");
+            gemm_half({op.c_str()}, {o_}, kRows, 0, 0, q_width, stream, xqp_, xdp_, false);
+            gemm_half({op.c_str()}, {o_}, second, 0, kRows, q_width, stream, xqp_hi_, xdp_hi_,
+                      false);
+            kernels::df2_conv_rms_quant(o_, dyn_ + conv_stride / 2, conv_stride, base_a + 2 * N,
+                                        h_, f32(p + "post_attention_layernorm.weight"), xn_, rows,
+                                        N, g.group, g.eps, xqp_, xdp_, stream);
+            gemm_half({mkp.c_str()}, {dyn_}, kRows, 0, 0, N, stream, xqp_, xdp_, false);
+            gemm_half({mkp.c_str()}, {dyn_}, second, kRows, kRows, N, stream, xqp_, xdp_, false);
+            kernels::df2_conv_quant(xn_, dyn_, conv_stride, base_m, rows, N, g.group, xqp_, xdp_,
+                                    stream);
+            gemm_half({gp.c_str(), up.c_str()}, {gate_, up_}, kRows, 0, 0, N, stream, xqp_, xdp_,
+                      false);
+            gemm_half({gp.c_str(), up.c_str()}, {gate_, up_}, second, kRows, kRows, N, stream,
+                      xqp_, xdp_, false);
+            kernels::df2_swiglu_quant(gate_, up_, rows, I, xqp_, xdp_, stream);
+            gemm_half({dp.c_str()}, {mlp_}, kRows, 0, 0, I, stream, xqp_, xdp_, false);
+            gemm_half({dp.c_str()}, {mlp_}, second, kRows, kRows, I, stream, xqp_, xdp_, false);
+            const bool last = l + 1 >= g.layers;
+            const std::string next_gamma =
+                last ? std::string("norm.weight")
+                     : "layers." + std::to_string(l + 1) + ".input_layernorm.weight";
+            kernels::df2_conv_rms_quant(mlp_, dyn_ + conv_stride / 2, conv_stride, base_m + 2 * N,
+                                        h_, f32(next_gamma), last ? fn_ : xn_, rows, N, g.group,
+                                        g.eps, xqp_, xdp_, stream);
+            check_cuda("block16 forward");
+        }
+    }
+
     // Records one chunk (<= kRows rows) of context in the rings: fc, hidden_norm, then the K/V.
     void record_context(const float* taps_chunk, const std::int32_t* positions, int n,
                         cudaStream_t stream) {
@@ -297,6 +479,7 @@ PackDrafter::~PackDrafter() {
     fr(i.xqc_);
     fr(i.xdc_);
     fr(i.rt_ctx_);
+    fr(i.rt_blk_);
     fr(i.rope_inv_);
     fr(i.fcy_);
     fr(i.h_);
@@ -314,6 +497,9 @@ PackDrafter::~PackDrafter() {
     fr(i.up_);
     fr(i.mlp_);
     fr(i.part_);
+    fr(i.part_hi_);
+    fr(i.xqp_hi_);
+    fr(i.xdp_hi_);
     fr(i.fn_);
     fr(i.hsel_);
     fr(i.taps_f32_);
@@ -531,45 +717,54 @@ bool PackDrafter::load(std::span<const std::byte> pack, int device, cudaStream_t
             throw std::runtime_error("the weight conversion did not complete");
         }
 
-        // The drafter's buffers, sized from the pack geometry (the reference's alloc set).
-        const int B = kRows;
+        // The drafter's buffers, sized from the pack geometry (the reference's alloc set): the
+        // context chunks stay at the pack's eight rows, the block covers the widest block we run.
+        const int Bctx = kRows;
+        const int Bblk = kBlockRowsMax;
         const int block_width = std::max({N, NH * i.g.head_dim, i.g.intermediate});
         const int context_width = i.g.taps_width();
+        const std::size_t act_bytes =
+            std::max<std::size_t>(static_cast<std::size_t>(Bblk) * block_width,
+                                  static_cast<std::size_t>(Bctx) * context_width);
         i.dev(&i.meta_, 32);
         i.dev(&i.epoch_dev_, 1);
-        i.dev(&i.pos_, kRows);
-        i.dev(&i.xqp_, static_cast<std::size_t>(B) * block_width + 4096);
-        i.dev(&i.xdp_, static_cast<std::size_t>(B) * block_width / 32 + 64);
-        i.dev(&i.xqc_, static_cast<std::size_t>(B) * context_width + 4096);
-        i.dev(&i.xdc_, static_cast<std::size_t>(B) * context_width / 32 + 64);
-        i.dev(&i.rt_ctx_, 2 * B * 128);
+        i.dev(&i.pos_, kBlockRowsMax);
+        i.dev(&i.xqp_, act_bytes + 4096);
+        i.dev(&i.xdp_, act_bytes / 32 + 64);
+        i.dev(&i.xqc_, static_cast<std::size_t>(Bctx) * context_width + 4096);
+        i.dev(&i.xdc_, static_cast<std::size_t>(Bctx) * context_width / 32 + 64);
+        i.dev(&i.rt_ctx_, 2 * Bctx * 128);
+        i.dev(&i.rt_blk_, Bblk * 128);
         i.dev(&i.rope_inv_, 64);
-        i.dev(&i.fcy_, static_cast<std::size_t>(B) * N);
-        i.dev(&i.h_, static_cast<std::size_t>(B) * N);
-        i.dev(&i.xn_, static_cast<std::size_t>(B) * N);
-        i.dev(&i.xc_, static_cast<std::size_t>(B) * N);
-        i.dev(&i.dyn_, static_cast<std::size_t>(B) * i.g.conv_stride());
-        i.dev(&i.q_, static_cast<std::size_t>(B) * NH * i.g.head_dim);
-        i.dev(&i.qn_, static_cast<std::size_t>(B) * NH * i.g.head_dim);
-        i.dev(&i.k_, static_cast<std::size_t>(B) * NKV * i.g.head_dim);
-        i.dev(&i.v_, static_cast<std::size_t>(B) * NKV * i.g.head_dim);
-        i.dev(&i.kblk_, static_cast<std::size_t>(B) * NKV * i.g.head_dim);
-        i.dev(&i.ao_, static_cast<std::size_t>(B) * NH * i.g.head_dim);
-        i.dev(&i.o_, static_cast<std::size_t>(B) * N);
-        i.dev(&i.gate_, static_cast<std::size_t>(B) * i.g.intermediate);
-        i.dev(&i.up_, static_cast<std::size_t>(B) * i.g.intermediate);
-        i.dev(&i.mlp_, static_cast<std::size_t>(B) * N);
+        i.dev(&i.fcy_, static_cast<std::size_t>(Bctx) * N);
+        i.dev(&i.h_, static_cast<std::size_t>(Bblk) * N);
+        i.dev(&i.xn_, static_cast<std::size_t>(Bblk) * N);
+        i.dev(&i.xc_, static_cast<std::size_t>(Bblk) * N);
+        i.dev(&i.dyn_, static_cast<std::size_t>(Bblk) * i.g.conv_stride());
+        i.dev(&i.q_, static_cast<std::size_t>(Bblk) * NH * i.g.head_dim);
+        i.dev(&i.qn_, static_cast<std::size_t>(Bblk) * NH * i.g.head_dim);
+        i.dev(&i.k_, static_cast<std::size_t>(Bblk) * NKV * i.g.head_dim);
+        i.dev(&i.v_, static_cast<std::size_t>(Bblk) * NKV * i.g.head_dim);
+        i.dev(&i.kblk_, static_cast<std::size_t>(Bblk) * NKV * i.g.head_dim);
+        i.dev(&i.ao_, static_cast<std::size_t>(Bblk) * NH * i.g.head_dim);
+        i.dev(&i.o_, static_cast<std::size_t>(Bblk) * N);
+        i.dev(&i.gate_, static_cast<std::size_t>(Bblk) * i.g.intermediate);
+        i.dev(&i.up_, static_cast<std::size_t>(Bblk) * i.g.intermediate);
+        i.dev(&i.mlp_, static_cast<std::size_t>(Bblk) * N);
         i.dev(&i.part_, static_cast<std::size_t>(kernels::kDf2MaxChunks) * (NH / 4) * 32 * 130);
-        i.dev(&i.fn_, static_cast<std::size_t>(B) * N);
-        i.dev(&i.hsel_, static_cast<std::size_t>(kDrafts) * i.g.rank);
-        i.dev(&i.taps_f32_, static_cast<std::size_t>(B) * context_width);
-        i.dev(&i.unary_rows_, static_cast<std::size_t>(kDrafts) * kernels::kDf2TopK);
-        i.dev(&i.unary_tok_rows_, static_cast<std::size_t>(kDrafts) * kernels::kDf2TopK);
+        i.dev(&i.part_hi_, static_cast<std::size_t>(kernels::kDf2MaxChunks) * (NH / 4) * 32 * 130);
+        i.dev(&i.xqp_hi_, static_cast<std::size_t>(Bctx) * NH * i.g.head_dim + 4096);
+        i.dev(&i.xdp_hi_, static_cast<std::size_t>(Bctx) * NH * i.g.head_dim / 32 + 64);
+        i.dev(&i.fn_, static_cast<std::size_t>(Bblk) * N);
+        i.dev(&i.hsel_, static_cast<std::size_t>(Bblk - 1) * i.g.rank);
+        i.dev(&i.taps_f32_, static_cast<std::size_t>(Bctx) * context_width);
+        i.dev(&i.unary_rows_, static_cast<std::size_t>(Bblk - 1) * kernels::kDf2TopK);
+        i.dev(&i.unary_tok_rows_, static_cast<std::size_t>(Bblk - 1) * kernels::kDf2TopK);
         i.dev(&i.out_tok_, 16);
         i.dev(&i.out_prob_, 16);
-        i.dev(&i.pair_scratch_, static_cast<std::size_t>(kDrafts) * kernels::kDf2TopBlocks *
+        i.dev(&i.pair_scratch_, static_cast<std::size_t>(Bblk - 1) * kernels::kDf2TopBlocks *
                                     kernels::kDf2TopK * 2);
-        i.dev(&i.topk_scratch_, static_cast<std::size_t>(kDrafts) *
+        i.dev(&i.topk_scratch_, static_cast<std::size_t>(Bblk - 1) *
                                 kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
         i.dev(&i.tag_, kRing);
         i.ring_bf16_ = kernels::df2_bf16_ring_supported();
@@ -602,16 +797,21 @@ bool PackDrafter::load(std::span<const std::byte> pack, int device, cudaStream_t
         }
         kernels::df2_rope_inv(i.g.rope_theta, i.rope_inv_, stream);
         cudaMemsetAsync(i.tag_, 0xff, static_cast<std::size_t>(kRing) * 8, stream);
-        cudaMemsetAsync(i.rt_ctx_, 0, 2 * B * 128 * sizeof(float), stream);
+        cudaMemsetAsync(i.rt_ctx_, 0, 2 * Bctx * 128 * sizeof(float), stream);
+        cudaMemsetAsync(i.rt_blk_, 0, Bblk * 128 * sizeof(float), stream);
         std::int32_t epoch0 = 0;
         cudaMemcpyAsync(i.epoch_dev_, &epoch0, 4, cudaMemcpyHostToDevice, stream);
-        cudaMemsetAsync(i.xqp_, 0, static_cast<std::size_t>(B) * block_width + 4096, stream);
-        cudaMemsetAsync(i.xdp_, 0,
-                        (static_cast<std::size_t>(B) * block_width / 32 + 64) * sizeof(float),
-                        stream);
-        cudaMemsetAsync(i.xqc_, 0, static_cast<std::size_t>(B) * context_width + 4096, stream);
+        cudaMemsetAsync(i.xqp_, 0, act_bytes + 4096, stream);
+        cudaMemsetAsync(i.xdp_, 0, (act_bytes / 32 + 64) * sizeof(float), stream);
+        cudaMemsetAsync(i.xqc_, 0, static_cast<std::size_t>(Bctx) * context_width + 4096, stream);
         cudaMemsetAsync(i.xdc_, 0,
-                        (static_cast<std::size_t>(B) * context_width / 32 + 64) * sizeof(float),
+                        (static_cast<std::size_t>(Bctx) * context_width / 32 + 64) * sizeof(float),
+                        stream);
+        cudaMemsetAsync(i.xqp_hi_, 0, static_cast<std::size_t>(Bctx) * NH * i.g.head_dim + 4096,
+                        stream);
+        cudaMemsetAsync(i.xdp_hi_, 0,
+                        (static_cast<std::size_t>(Bctx) * NH * i.g.head_dim / 32 + 64) *
+                            sizeof(float),
                         stream);
         for (int l = 0; l < L; ++l) {
             cudaMemsetAsync(i.kring_[l], 0, ring_bytes, stream);
@@ -673,12 +873,25 @@ bool PackDrafter::context(const void* taps_bf16, const std::int32_t* positions, 
 }
 
 bool PackDrafter::block(const std::int32_t* anchor_tok, const std::int32_t* block_pos0,
-                        int mask_token, const void* embedded_bf16, cudaStream_t stream,
+                        int mask_token, const void* embedded_bf16, int rows, cudaStream_t stream,
                         std::string& err) {
     Impl& i = *impl_;
+    if (rows > kRows) {
+        try {
+            if (rows > kBlockRowsMax) {
+                throw std::runtime_error("block rows out of range");
+            }
+            i.run_block16(anchor_tok, block_pos0, embedded_bf16, rows, stream);
+            return true;
+        } catch (const std::exception& e) {
+            err = e.what();
+            return false;
+        }
+    }
     try {
         (void)mask_token;   // the caller embeds the block rows; only the meta is built here
-        block_meta_kernel<<<1, 32, 0, stream>>>(anchor_tok, block_pos0, i.pos_, i.meta_, i.pos_offset_);
+        block_meta_kernel<<<1, 32, 0, stream>>>(anchor_tok, block_pos0, i.pos_, i.meta_,
+                                                i.pos_offset_, rows);
         check_cuda("block meta");
         // The block's own rope table, then its embedding as FP32 rows.
         kernels::df2_rope_table_inv(i.pos_, kRows, i.rope_inv_, i.rt_ctx_ + kRows * 128, stream);
@@ -759,8 +972,8 @@ bool PackDrafter::block(const std::int32_t* anchor_tok, const std::int32_t* bloc
 const float* PackDrafter::final_rows() const { return impl_->fn_; }
 
 void PackDrafter::block_ids(const std::int32_t* anchor_tok, int mask_token, std::int32_t* ids,
-                            cudaStream_t stream) const {
-    block_ids_kernel<<<1, 32, 0, stream>>>(anchor_tok, mask_token, ids);
+                            int rows, cudaStream_t stream) const {
+    block_ids_kernel<<<1, 32, 0, stream>>>(anchor_tok, mask_token, ids, rows);
     check_cuda("block ids");
 }
 
@@ -787,12 +1000,16 @@ bool PackDrafter::select(const float* unary_scores, const std::int32_t* unary_id
                          cudaStream_t stream, std::string& err, bool row_major_inputs) {
     Impl& i = *impl_;
     try {
-        if (k < 1 || k > kDrafts) { throw std::runtime_error("draft rows out of range"); }
+        if (k < 1 || k > kBlockRowsMax - 1) { throw std::runtime_error("draft rows out of range"); }
         const int N = i.g.hidden;
-        // The selector's projection over the final-normed mask rows, then the walk.
+        // The selector's projection over the final-normed mask rows, then the walk. The reference's
+        // GEMM emits at most eight columns, so a wider 16-row block projects in two halves.
         kernels::df2_quant_rows(i.fn_ + N, N, k, i.xqp_, i.xdp_, stream);
-        i.gemm({"candidate_selector.hidden_projection.weight"}, {i.hsel_}, k, stream, i.xqp_, i.xdp_,
-               false);
+        for (int col = 0; col < k; col += kRows) {
+            const int cols = std::min(kRows, k - col);
+            i.gemm_half({"candidate_selector.hidden_projection.weight"}, {i.hsel_}, cols, col, col,
+                        N, stream, i.xqp_, i.xdp_, false);
+        }
         const int top_k = kernels::kDf2TopK;
         const float* unary = unary_scores;
         const std::int32_t* tok = unary_ids;
@@ -856,6 +1073,8 @@ bool PackDrafter::topk_from_logits(const float* logits_row_major, int rows, int 
 }
 
 } // namespace ninfer::dflash2
+
+
 
 
 

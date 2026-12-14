@@ -928,12 +928,12 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 matrix(layout, DType::BF16, dimension(config.hidden_size), tokens);
                 if (pack_draft) {
                     // Two plain Linears (our head and the pack's selector projection run outside the
-                    // arena; the pack drafter owns its own buffers): the block's eight embedded rows,
-                    // the head's input rectangle and its unary scores. The pack block proposes at
-                    // most seven real drafts (its trained anchor + seven masks), so the head
-                    // rectangle is sized to that; a wider requested window keeps the extra columns
-                    // as deterministic fillers.
-                    constexpr std::int32_t kPackBlockRows = 8;
+                    // arena; the pack drafter owns its own buffers): the block's embedded rows,
+                    // the head's input rectangle and its unary scores. A window of at most seven
+                    // drafts runs the pack's trained eight-row block; a wider window runs the true
+                    // sixteen-row block (anchor + fifteen masks), whose extra rows are real
+                    // proposals, so the head rectangle is sized to the wider of the two.
+                    const std::int32_t kPackBlockRows = drafts > 7 ? 16 : 8;
                     const auto mask_columns = drafts * batch;
                     const auto real_columns =
                         std::min<std::int32_t>(mask_columns, kPackBlockRows - 1);
@@ -942,10 +942,20 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                     matrix(layout, DType::BF16, dimension(config.hidden_size), real_columns);
                     matrix(layout, DType::FP32, dimension(draft->dflash2->selector_top_k),
                            real_columns);
+                    if (const char* force = std::getenv("NINFER_DFLASH2_BLOCK16");
+                        force != nullptr && force[0] != '0') {
+                        matrix(layout, DType::I32, 16, 1);
+                        matrix(layout, DType::BF16, dimension(config.hidden_size), 16);
+                        matrix(layout, DType::BF16, dimension(config.hidden_size), mask_columns);
+                        matrix(layout, DType::FP32, dimension(draft->dflash2->selector_top_k),
+                               mask_columns);
+                    }
                     const auto& head = parameters.text.output_head;
+                    const auto head_columns =
+                        std::max<std::int32_t>(real_columns, batch * drafts > 7 ? mask_columns : 0);
                     scratch(layout, ops::linear_topk_workspace_capacity_bytes(
                                         head.weight.qtype, head.weight.n, head.weight.k,
-                                        real_columns, real_columns));
+                                        head_columns, head_columns));
                     // NINFER_DFLASH2_PACK_HEAD=linear: the A/B arm runs the engine's plain Q5
                     // Linear into full logits and the reference df2_topk. Its buffers are sized
                     // here too, once, because the planner is the only place that can.

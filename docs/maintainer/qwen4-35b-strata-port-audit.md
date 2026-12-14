@@ -10304,3 +10304,47 @@ causal/锚点位置/bf16 ring 等开关也都已是最优。
   不同 24-id；请用 pwsh 7、或把 prompt 写入文件再传。本轮验证均在 pwsh 7 下完成。
 - 相关 A/B 开关：`NINFER_DFLASH2_TAP_STYLE`（output/input/next）、`NINFER_DFLASH2_TAP_PAIR`、
   `NINFER_DFLASH2_PACK_HEAD`、`NINFER_DFLASH2_BLOCK_PASSES/BLOCK_LEGACY`、若干 probe。
+
+## 296. 真 16-row DFlash2 block（anchor + 15 masks）实现与接受率（2026-12-14 round 7）
+
+用户要求“参考 16-row block 重新写，大于 7 才是 DFlash2 的战场”，本轮实现并实测。
+
+### 296.1 实现（不改上游 kernel）
+
+- 利用因果性：rows 0..7 看不到 rows 8..15，**前 8 行走原训练 8-row 路径不变**；把它们的 k-norm/rope 后
+  K 与原始 V 按自己的位置写进 K/V ring，rows 8..15 再跑同一个 windowed-attention kernel（anchor 移到
+  row 8，ring = 已提交上下文 + block rows 0..7，own-key 用绝对行号 causal mask），两套 partial buffer /
+  两次 merge。每层 GEMM 按 8 列拆成两半；conv/norm/swiglu/quantize 直接吃 16 行；head/top-k/selector
+  读真实 rows 1..15（该路径不再有 filler）。
+- 改 4 个文件：`src/ops/dflash2/pack_drafter.{h,cu}`（run_block16、block-ring-write kernel、selector
+  15 行 + 拆分投影、buffer 尺寸、offset-aware GEMM）、`execution/draft.cpp`（k>7 或
+  `NINFER_DFLASH2_BLOCK16=1` 走宽块，真实列）、`planning/startup.cpp`（8/16 行 arena）。**上游
+  `dflash2_kernels.cu` 未改**。
+
+### 296.2 不变性门禁（因果性的强校验）
+
+- k=3/5/7 默认路径与改动前**逐位相同**：23.87%/AL1.7067、19.62%/AL1.9538、14.65%/AL1.9844（per-
+  position 也相同）；强制 `NINFER_DFLASH2_BLOCK16=1` 跑 k=7 同样 14.65%/1.9844/[33,16,8,2,2,1,1]；
+  2K prefill k=7 同样 98.23%/AL7.5294。训练过的前 8 行完全不受 16 行扩展影响。
+- no-spec 24-id 逐位 `760 1156 369 30506 … 20 33`；dflash2 k=3 与 k=15 的 24-id 都与 no-spec 相同；
+  PPL `overall 1441 0.163670 1.177825` 逐位。
+
+### 296.3 接受率（1-token seed 与 2K prefill）
+
+1-token seed（-p128 -n128）：k12 8.19%/AL1.9242、k15 6.66%/AL1.9242，per-position 只到第 8 列
+（无上下文时 rows≥10 是 OOD），相对 filler 版无提升——这个协议不是 16-row 的战场。
+
+2K prefill（`-pg 2048,128`，同 corpus）**16-row 真草稿**：
+
+| draft | acceptance | AL | per-position | decode |
+|---|---|---|---|---|
+| 5 | 89.66% | 5.3333 | [24,22,21,20,17] | 102.5 tok/s |
+| 7（8-row 上限） | 98.23% | 7.5294 | [17,16,16,16,16,15,15] | 111.2 tok/s |
+| **12（16-row）** | **70.19%** | **8.5333** | [15,14,14,13,12,11,9,8,6,4,4,3] | 81.5 tok/s |
+| **15（16-row）** | **57.95%** | **8.5333** | [15,13,13,13,12,11,7,7,6,4,4,3,2,2,1] | 71.3 tok/s |
+
+即：真 16-row block 在真实上下文下把 AL 从 7.53 抬到 **8.53（+1.0）**，k=15 的 15 个位置全部能接受；
+代价是墙速（111→81/71 tok/s）。k=12 是“接受率/成本”折中点，k=7 仍是墙速最快；filler 版当时
+AL 只有 1.92/k=7 水平，现已被真草稿取代。
+
+复现注意：仍须用 pwsh 7（PS5.1 会破坏非 ASCII argv）；`NINFER_DFLASH2_BLOCK16=1` 可强制宽块。

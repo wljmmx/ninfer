@@ -56,6 +56,12 @@ struct Geometry {
 
 class PackDrafter {
 public:
+    // The pack's trained block is eight rows (anchor + seven masks); the engine also runs a true
+    // sixteen-row block (anchor + fifteen masks) on it, which the causal own-key mask makes a strict
+    // extension: rows 0..7 cannot see rows 8..15. `kBlockRowsMax` is the widest block this driver
+    // runs; a request of width > 7 uses it, wider than 7 drafts cannot come from the trained block.
+    static constexpr int kBlockRowsMax = 16;
+
     PackDrafter();
     ~PackDrafter();
     PackDrafter(const PackDrafter&)            = delete;
@@ -76,16 +82,17 @@ public:
     bool context(const void* taps_bf16, const std::int32_t* positions, int n, cudaStream_t stream,
                  std::string& err);
 
-    // The block's input ids (anchor, then block-1 masks into `ids`, device I32 [block]).
-    void block_ids(const std::int32_t* anchor_tok, int mask_token, std::int32_t* ids,
+    // The block's input ids (anchor, then block-1 masks into `ids`, device I32 [rows]).
+    void block_ids(const std::int32_t* anchor_tok, int mask_token, std::int32_t* ids, int rows,
                    cudaStream_t stream) const;
 
     // The block forward for the anchor token at its own position `block_pos0` (device I32 [1], the
     // value our proposal positions row 0 holds: the last committed token's position). `embedded_bf16`
-    // holds the eight block rows' embeddings (BF16 [hidden, 8], our residual layout). After this the
-    // final-normed rows are at `final_rows()`.
+    // holds `rows` block rows' embeddings (BF16 [hidden, rows], our residual layout); `rows` is 8
+    // (the pack's trained block) or 16 (anchor + fifteen masks, not attempted by the reference).
+    // After this the final-normed rows are at `final_rows()`.
     bool block(const std::int32_t* anchor_tok, const std::int32_t* block_pos0, int mask_token,
-               const void* embedded_bf16, cudaStream_t stream, std::string& err);
+               const void* embedded_bf16, int rows, cudaStream_t stream, std::string& err);
 
     // The block's final-normed hidden rows, device FP32 [block][hidden]; row r is the block row at
     // position block_pos0 + r; rows 1..block-1 are the mask rows the head reads.

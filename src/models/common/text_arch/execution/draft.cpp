@@ -1016,14 +1016,20 @@ void propose_dflash2_pack(DFlashBatchContext& state, text_arch::DFlashDecodeStat
     auto* drafter             = pack_drafter_instance(dflash_state(state), state.execution);
     const auto& geometry      = drafter->geometry();
     const std::int32_t hidden = dimension(target.hidden_size);
-    const std::int32_t block_rows = geometry.block;   // 8: the anchor plus seven masks
     const std::int32_t mask_columns = k * batch;
-    // The block can produce at most block_rows-1 real drafts. A requested window wider than that
-    // keeps its width for the mask/verify rectangle: the head, top-k and selector run on the real
-    // rectangle and the structural tail is filled deterministically (candidate slot r -> token r,
-    // one-hot proposal at slot 0, draft token 0), so those columns are verified but cannot accept a
-    // real proposal.
-    const std::int32_t real_columns =
+    // A requested window past the pack's trained seven mask rows runs the true sixteen-row block
+    // (anchor + fifteen masks): the causal own-key mask makes rows 0..7 independent of rows 8..15,
+    // so a window of at most seven drafts keeps the trained eight-row path (bit-identical), while
+    // wider windows get real proposals from the extra rows. NINFER_DFLASH2_BLOCK16=1 forces the wide
+    // block for A/B; the structural filler path survives only if a window ever exceeds the block.
+    const bool force_block16 = [] {
+        const char* value = std::getenv("NINFER_DFLASH2_BLOCK16");
+        return value != nullptr && value[0] != '0';
+    }();
+    const bool wide_block = force_block16 || k > geometry.block - 1;
+    const std::int32_t block_rows =
+        wide_block ? ninfer::dflash2::PackDrafter::kBlockRowsMax : geometry.block;
+    const std::int32_t real_columns = std::min<std::int32_t>(mask_columns, block_rows - 1);
         std::min<std::int32_t>(mask_columns, block_rows - 1);
     const std::int32_t top_k      = dimension(config.dflash2->selector_top_k);
     const std::int32_t mask_token = dimension(config.mask_token_id);
@@ -1043,13 +1049,13 @@ void propose_dflash2_pack(DFlashBatchContext& state, text_arch::DFlashDecodeStat
     // embedded rows exactly as the reference's block input.
     Tensor ids = work.alloc(DType::I32, {block_rows});
     drafter->block_ids(static_cast<const std::int32_t*>(anchors.data), mask_token,
-                       static_cast<std::int32_t*>(ids.data), stream);
+                       static_cast<std::int32_t*>(ids.data), block_rows, stream);
     Tensor embedded = work.alloc(DType::BF16, {hidden, block_rows});
     ops::embedding(ids, state.execution.parameters.text.token_embedding, embedded, stream);
     std::string error;
     if (!drafter->block(static_cast<const std::int32_t*>(anchors.data),
                         static_cast<const std::int32_t*>(frontiers.data), mask_token,
-                        embedded.data, stream, error)) {
+                        embedded.data, block_rows, stream, error)) {
         throw std::runtime_error("DFlash2 pack block failed: " + error);
     }
     if (pack_probe) { std::fprintf(stderr, "[pack-probe] block ok\n"); std::fflush(stderr); }
@@ -1062,6 +1068,11 @@ void propose_dflash2_pack(DFlashBatchContext& state, text_arch::DFlashDecodeStat
     drafter->normed_to_head_input(head_input.data, real_columns, stream);
     const char* head_mode = std::getenv("NINFER_DFLASH2_PACK_HEAD");
     const bool linear_head = head_mode != nullptr && std::strcmp(head_mode, "linear") == 0;
+    if (linear_head && real_columns > 8) {
+        throw std::invalid_argument(
+            "NINFER_DFLASH2_PACK_HEAD=linear supports at most eight draft columns (the reference "
+            "head A/B arm); unset it for wide 16-row windows");
+    }
     Tensor candidate_real;
     Tensor score_real;
     Tensor q_real = work.alloc(DType::FP32, {top_k, real_columns});
@@ -1820,3 +1831,4 @@ void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std
 }
 
 } // namespace ninfer::models::text_arch::execution
+
