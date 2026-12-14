@@ -9311,3 +9311,16 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
 - 实测：默认路径不受影响（无 loop 地址）；adapter+experiment T=2 exit=0 正常；
 - 仍未做：**KV 增长镜像**（request_plan 的 reserve/settle 对 pass 地址同步）与 QSA 按 pass 绑定行；
   在行绑定之前 pass 行只映射到 prompt frontier，decode 增长不会扩展它们。
+
+## 254. KV 增长镜像尝试（失败，已回滚）+ 现状（round 254）
+
+- 在 `request_plan.cpp` 中把主 text KV 的 reserve/settle 同步到每个 pass 地址（保留旧 growth 以便回滚）：
+  编译通过，但 adapter+experiment 运行直接访问冲突（exit=-1073740791），prefill/decode 皆崩；
+- 原因分析（初步）：pass 地址的页预留与主地址**不是同一物理池视图**（页池按 T 放大过，但每 pass 需要
+  独立的“逻辑页→物理页”发布；在未把 pass 行接入 QSA 执行前，增长只发生在一半数据面上，settle 的
+  frontier 与映射不一致导致越界访问）；
+- 已回滚 `request_plan.cpp` 到 HEAD（保留 §252/§253 的句柄生命周期与激活），重建后：
+  - 默认路径 24-id 逐位不变；
+  - adapter+experiment T=2 exit=0 正常（输出与上一轮一致）。
+- 结论：KV 增长镜像必须与“QSA 按 pass 绑定行 + 页发布”**同时**落地并一起验证，单做镜像会破坏一致性；
+  下一轮改为成对实现：先用 pass 行张量绑定 QSA（只读不写场景验证），再加增长镜像。
