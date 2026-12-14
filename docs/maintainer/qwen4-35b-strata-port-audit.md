@@ -9439,3 +9439,18 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
 - 要提 25%（6.9k→9k）必须做**内核结构改造**（双缓冲/异步拷贝流水、减少每 kb 的 __syncthreads，
   或改用 dp4a/int8 解码路径），单纯调 tile 已无空间；
 - 已回退所有实验参数，重建后基线恢复（`ninfer`/`ninfer_bench` exit=0）。
+
+## 262. 9k 主线：512 线程 rt 变体失败（资源超限），占用分析结论（round 262）
+
+- 尝试给 `gate_up_mma16_rt_kernel` 加 512 线程（前 8 warp 做 wmma，其余参与权重解码/x staging）：
+  编译通过但 launch 报 `cudaErrorLaunchOutOfResources`（`cg/cu` 每 pass 两组 accumulator fragment
+  在 512 线程下寄存器总量超限）；
+- 已回退，重建后基线恢复：pp4096 = **6,680**（同窗口，波动范围内）。
+- 占用/结构结论（用于后续内核设计）：
+  - smem ≈ 87 KiB/CTA（xs 16.9 + wg/wu 各 33.8 + meta 2）→ 1 CTA/SM、8 warps/SM；
+  - 每 kb 有 1 + 2×passes 次 `__syncthreads`（passes≈4 时约 9×32=288 次/CTA），1 CTA/SM 下全部暴露；
+  - 提升必须同时满足：**smem ≤ 50 KiB**（2 CTA/SM）与 **寄存器不溢出**，这要求列 tile 减半
+    （kCols 64→32）+ 路由 tile 同步调整（mapping、线程数重设计），属于一次内核重写而非调参；
+  - 候选设计（下轮实施）：kCols=32、2 列块 × 2 路由块的 4-warp 映射 + 双缓冲 xs，目标 smem ≈45 KiB、
+    2 CTA/SM。
+- 当前交付数值：6.68–6.91k（窗口相关），距 9k 仍有 ~30% 差距。
