@@ -9475,3 +9475,22 @@ CLI、4K prompt、32 new tokens、adapter 已加载（fp8 KV，max-ctx 8192）�
   抵消；当前 rt 内核的 kCols=64 单 CTA 反而是更优解。
 - 结论：rt32 保留为实验分支（默认关闭，不进入交付路径）；9k 需另寻方向（如把 x staging 与权重
   解码真正流水化、或按 P4 的 KQ packed 路径优化）。
+
+## 264. 4K prefill 逐层预算分解（精度线，round 264）
+
+用 `NINFER_MOE_PREFILL_TIME=1` 在 warm bench pp4096 上取逐层 MoE 时间：
+
+- MoE（grouped prefill）：gate_up ≈ 5.2–7.1 ms + down ≈ 2.8–4.2 ms，**每层 ≈ 9–10 ms**；
+  40 层合计 ≈ **370–390 ms**；
+- 总 prefill（6,384 t/s）≈ **642 ms** → MoE 占 **~59%**，其余（attention/linear/其他）≈ **250–270 ms**；
+- 有效权重带宽：gate_up ≈ 283 MB / 6 ms ≈ 47 GB/s、down ≈ 141 MB / 3.5 ms ≈ 40 GB/s —— 均远低于
+  VRAM 上限（1 TB/s），说明 MoE 内核是**延迟/占用受限**而非带宽受限（1 CTA/SM、wmma 利用率 ~8%）。
+
+### 9k 的预算含义
+
+455 ms 总预算 ⇒ 需从 MoE 减 ~100 ms、从非 MoE 减 ~87 ms：
+
+1. down 内核（3.5 ms/layer，40 GB/s）：若提到 60+ GB/s，可省 ~1.3 ms/layer ≈ **52 ms**；
+2. gate/up 的 rt 内核：上一轮 rt32（2 CTA/SM）证明单纯提高占用无效，需真正流水化（异步拷贝 + 双缓冲
+   权重/x staging，消除每 pass 的同步墙）；
+3. 非 MoE 250–270 ms 需要逐项定位（QSA attention / linear / PLE 门控），下轮加分段计时确定。
