@@ -35,3 +35,28 @@
 2. 评估 `0053c807e` 的 Tensor-Core prefill streaming 结构，与 gate/up 的 rt 内核对照，形成 9k
    内核改造的具体方案。
 3. 以上两项并入 9k 主线；不改变数值契约（默认路径逐位）。
+
+## 细读结论：PR 3.1 / 3.2 / 3.3 的移植可行性（2026-12-14）
+
+对 `0a3511b4f`（QSA PR 3.1）`engine/src/kernels/cuda/qsa_prompt_attn.cu` +321 行逐段核对：
+
+- 新内核 `prompt_attn_i8v3_k8v4_kernel`（`STRATA_QSA_K8V4_TC`）的数据面是 **int8 K（`p.k_q` + `k_scale`）
+  与 Q4_0 V（`p.v_q4`，4-bit 解包后预缩放 FP16）**，QK^T 用 `m16n8k32` INT8 IMMA；
+- 新增的 `qsa_decode_attn.cu`（+317）同样是 k8v4 / i8 解码注意力；
+- 本移植的精度线 KV 是 **fp8-e4m3 row256**（`KvCacheStorage::Fp8E4M3Row256`），K 不是 int8、V 不是 Q4_0，
+  因此该内核**不能直接移植**；fp8 等价实现需要把 QK^T/PV 改成 fp8 MMA（Ada 支持 e4m3 mma），
+  属于数值路径变更（当前 fp8 注意力数值契约要重新验证），不建议在 9k 收口中途做。
+- `916715005`（PR 3.2 LSA zero-materialization indexer，qsa_select +921）与
+  `067400028`（PR 3.3 Ward 聚类）都落在 **q4lite 线**（q4_attn/q4_engine）与新的 LSA 选块算法上，
+  与本移植的 QSA 索引结构不同，属于研究型改动，仅作参考，不直接吸收。
+
+### 结论
+
+1. `v0.2.29 → 0.2.30` 的上游 engine 更新主要围绕**新 Q4S 格式（v6 per-expert 布局）**与非 CUDA 后端
+   （Metal/SYCL/HIP/Intel），**没有可直接吸收到我们 K-quant sm_89 精度线的内核**；
+2. 两个值得在 9k 内核改造中参考的**结构**：
+   - `0053c807e` 的 Tensor-Core prefill streaming（cp.async 流水 + 按 expert 流式，q4s_expert.cu）；
+   - `12a9fc29c` 的 PDL megakernel（减少逐层 launch/同步，可用于我们 host 提交 370–470 ms 的削减）；
+3. QSA PR 3.1/3.2/3.3 不移植（数据面/线别不匹配、属研究型选块）。
+
+9k 主线仍按自有内核改造推进；本次拉取确认"没有现成可抄的更新"。
