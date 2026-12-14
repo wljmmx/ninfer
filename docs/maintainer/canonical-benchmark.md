@@ -116,3 +116,46 @@ The q4native line meets its recorded targets with the family default chunk (`>=1
 The precision line does not meet 9k/180: the measured ceiling under the current K-quant + f16 path is
 ~7.1k prefill / ~97 decode (audit sections 190-215), and closing that gap requires porting the
 upstream decode_mv / fused prefill kernel families rather than a configuration change.
+
+## 2026-12-14 状态快照（goal 推进轮）
+
+所有数字均为本机 RTX 4090（24GB）、无环境变量（除注明 loop 实验）下的实测值；warm bench 为
+`ninfer_bench`（GPU 时钟窗口会带来 ±5-10% 波动），CLI/serve 数值仅作对照。
+
+### 1. 交付工件与门禁
+
+| artifact | 24-id | PPL(512/256) | 长上下文 PPL | 备注 |
+|---|---|---|---|---|
+| precision `qwen4_35b_a3b.ninfer` | `760 1156 369 9859 883 264 328 15 13 18 13 15 1 2243 314 2414 2512 328 16 15 17 19 1 471` | `14.093349` | — | K-quant 专家 + host-leg prefill |
+| q4native `qwen4_35b_a3b_q4native.ninfer` | `760 1156 369 9859 883 264 328 15 17 18 20 17 23 1 5604 303 279 2193 314 328 15 13 22 13` | `14.046418` | `22.372624` (4K corpus) | groupwise int8 专家，全驻留 |
+
+### 2. 单请求吞吐（bench）
+
+| artifact | pp4096 t/s | tg128 t/s | 4K-ctx CLI decode |
+|---|---|---|---|
+| precision | 6.68–6.91k | 83–84 | 69.6 |
+| q4native | 12.0–12.2k | 183–184 | 148.0 |
+
+### 3. 并发（bench 无 env / serve）
+
+| 场景 | 结果 |
+|---|---|
+| q4native bench c=8 | prefill 11.5k、decode 聚合 575–637 t/s |
+| q4native serve c=8（无 flag） | prefill 聚合 14.7k、decode 聚合 304 t/s（resident 保住） |
+| precision serve c=8 | prefill 聚合 5.9k、decode 聚合 67.6 t/s |
+
+### 4. Loop（真实 Qwen4 dual-coda adapter，T=2）
+
+| 路径 | 结果 |
+|---|---|
+| T=1 bypass | 24-id 与 stock 逐位一致 |
+| T=2 生成 | 确定性、可长期运行；4K prompt：prefill ~6.0 s、decode 32–39 t/s（T=2 ≈1.5× T=1 时间） |
+| 运行期开关 | `POST /control/loop {"passes":1|2}` 热切换（1=bypass、2=启用，其它 400） |
+| 数值参考 | 本地无 loop-capable Strata 二进制；自洽验证（确定性/与 stock 分叉）通过 |
+
+### 5. 未达标项
+
+- precision 4K prefill **9k 目标未达**（当前 6.68–6.91k）：grouped prefill 的 K-quant dequant+wmma
+  内核 smem 87 KiB/CTA → 1 CTA/SM、wmma 利用率 ~8%、权重带宽 ~57 GB/s；调参已穷尽
+  （kMchunk=32 smem 超限、kRtMaxPass=4 -12%、512 线程资源超限），需内核重写（2 CTA/SM 设计）或
+  专家权重表示变更（后者属数值契约变更，需批准）。
