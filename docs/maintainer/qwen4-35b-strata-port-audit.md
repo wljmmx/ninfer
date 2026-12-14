@@ -10427,3 +10427,59 @@ PPL **1.177825** 不变。
 清理后第一次 gate 失败在 host-tier pin（free 28.4 GB 但 allowance 16.1 GB）：`vmmemWSL` 仍占
 16.5 GB（LMCache 停掉后 WSL VM 不还内存，`.wslconfig` 里 `instanceIdleTimeout=-1`）。
 `wsl --shutdown` 后 free 48.4 GB，门禁恢复通过。控制台需要 LMCache 时会自动拉起 WSL。
+
+## 299. 控制台启动报“Qwen3.5 config / vision”错误修复 + release 目录名（2026-12-14 round 9）
+
+### 299.1 现象与根因
+
+控制台启动精度线时带 `--vision`（页面勾选项），引擎报：
+`Qwen3.5 config: vision config: unknown member clip_metadata`；修掉解析后继续报
+`missing logical parameter vision/patch_embedding`。
+
+根因有两层：
+
+1. **vision 配置解析只认 Qwen3.5 家族**：artifact 的 vision 组件 config 是
+   `model_type=qwen4_vision`，并带 `clip_metadata`、`dual_patch_embedding`、`image_size`、
+   `in_channels`、`norm_eps`、`out_hidden_size`、`projector_type`、`use_gelu` 等成员；
+   `config.cpp` 的 vision parser 只接受 `qwen3_5_vision/qwen3_5_moe_vision/qwen3_8_flash_vision`
+   且 optional 集合为空，所以直接拒绝。外层错误标签写死 `"Qwen3.5 config: "`，造成“模型被识别成
+   Qwen3.5”的错觉；实际文本家族检测是 `Qwen4ExpForCausalLM`（日志 `[defaults] family=...`）。
+2. **该 artifact 没有 vision 权重张量**：converter 用 `--vision-mmproj` 把 mmproj GGUF
+   **字节原样**嵌成 `resource/vision/mmproj`，没有展开成 `vision/...` 常量/bindings
+   （检查：artifact bindings 1126 条，`vision/` 前缀 0 条）。引擎的 vision 塔只能从参数加载，
+   没有运行时 mmproj 展开器，所以 `--vision` 在这份 artifact 上本来就不可能成功。
+
+### 299.2 修复
+
+- `config.cpp`：vision parser 接受 `qwen4_vision` / `qwen4_exp_vision`，并把上述 mmproj 附加成员
+  放进 optional 集合（解析器按既有注释只读几何，附加成员刻意不读）；外层错误标签改为
+  `"model config: "`，不再冒充 Qwen3.5。
+- `model_instance.cpp`：在建立 plan 之前用 artifact 的 `vision/...` bindings 解析 `--vision` 的
+  有效值；没有权重时打印一次
+  `[vision] the artifact declares vision but carries no vision weight tensors (only its mmproj resource); --vision is disabled for this model`
+  并清掉 `enable_vision`，让 plan、Config.vision、frontend 三者一致（否则会报
+  `loaded components do not match the requested execution options` 或解析空 preprocessor JSON）。
+- `load/resources.cpp`：为只有 mmproj 的 Qwen4 交付补默认 `preprocessor_config.json` /
+  `video_preprocessor_config.json`（16/2/2、bicubic、[0.5]^3、1/255、65536/16777216），
+  有资源的 artifact 仍优先用自己的文件（为将来带 vision 张量的 artifact 留路）。
+- `tools/release/package_qwen4_a3b.ps1` 的默认 `-Root` 由 `R:\infer-release` 改为
+  **`R:\ninfer-release`**（用户实际目录；此前每次生成都少一个 n，已手工改名）。
+
+### 299.3 验证（本机）
+
+- `infer-serve <precision> --vision ...` 现在正常启动：
+  `[vision] ... --vision is disabled for this model` → `[defaults] family=Qwen4ExpForCausalLM` →
+  `engine ready | Qwen4-35B-A3B` → `listening on http://127.0.0.1:11440 | model Qwen4-35B-A3B`。
+- no-spec 门禁不变：24-id
+  `760 1156 369 30506 1092 7701 310 381 449 23513 5020 883 2548 286 2414 2512 328 48 16451 19 12 18 20 33`、
+  PPL `1.177825`。
+- 发布包 `R:\ninfer-release` 已就地更新（用户的 8099 控制台进程未杀，避免打断；新 exe 已就位）。
+- 环境坑：`vmmemWSL` 16.5 GB 会把 host pin 的 allowance 压到 16–18 GB 导致
+  “cannot be pinned” 启动失败；`wsl --shutdown` 后 free 51 GB、加载正常。LMCache 需要时
+  由控制台再拉起 WSL。
+
+### 299.4 遗留：真正的图像输入
+
+当前 artifact 只有 mmproj 资源、没有 vision 权重，`--vision` 只能安全降级为文本；要支持图像需用
+`tools/convert/qwen4_exp.py --vision-mmproj` 把 vision 塔展开成 `vision/...` 张量后重转 artifact
+（源 GGUF/mmproj 仍在 `R:\model\qwen4_35b_a3b\`），这属于下一次转换任务（task-4 范围）。

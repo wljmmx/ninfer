@@ -239,13 +239,22 @@ VisionConfig vision(const Json& value) {
                     {"model_type", "depth", "hidden_size", "intermediate_size", "num_heads",
                      "patch_size", "temporal_patch_size", "spatial_merge_size",
                      "num_position_embeddings"},
-                    {}, "vision config");
+                    // The mmproj that supplies the tower carries these beside the geometry (the
+                    // Qwen4 converter writes the whole clip_metadata object). They are not needed
+                    // by this parser: an mmproj carries its own geometry, one parser serves every
+                    // family, so accepting them is deliberately not reading them.
+                    {"clip_metadata", "dual_patch_embedding", "image_size", "in_channels",
+                     "norm_eps", "out_hidden_size", "projector_type", "use_gelu"},
+                    "vision config");
     // `qwen3_8_flash_vision` is the name the Qwen4Exp converter writes for the same tower
     // mathematics: an mmproj carries its own geometry, so the tower is family-independent and one
-    // parser serves every family.
+    // parser serves every family. `qwen4_vision` is the name the Qwen4-35B-A3B artifact companion
+    // uses for that same tower.
     if (value.at("model_type") != "qwen3_5_vision" &&
         value.at("model_type") != "qwen3_5_moe_vision" &&
-        value.at("model_type") != "qwen3_8_flash_vision") {
+        value.at("model_type") != "qwen3_8_flash_vision" &&
+        value.at("model_type") != "qwen4_vision" &&
+        value.at("model_type") != "qwen4_exp_vision") {
         throw ArtifactError("unknown Vision model_type");
     }
     VisionConfig out;
@@ -572,7 +581,26 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         }
         const auto family = ::ninfer::models::identity(out.text.architecture);
         if (family.complete != nullptr) { family.complete(out.text); }
-        if (options.vision) { out.vision = vision(companion(directory, "vision").config); }
+        if (options.vision) {
+            // Some Qwen4 artifacts carry the vision tower only as the mmproj resource (the
+            // converter that produced this one embeds the GGUF image tower byte-for-byte and no
+            // expanded `vision/...` constants). The engine has no runtime mmproj expander, so a
+            // vision load would fail later at the first missing logical parameter. Say so once and
+            // keep the text engine usable instead of failing the whole start; an artifact that
+            // does carry the tower (any `vision/...` binding) parses as before.
+            bool vision_weights = false;
+            for (const auto& entry : directory.bindings) {
+                if (entry.first.rfind("vision/", 0) == 0) { vision_weights = true; break; }
+            }
+            if (vision_weights) {
+                out.vision = vision(companion(directory, "vision").config);
+            } else {
+                std::fprintf(stderr,
+                             "[vision] the artifact carries the mmproj resource but no vision weight "
+                             "tensors; --vision is disabled for this model (text-only start)\\n");
+                std::fflush(stderr);
+            }
+        }
         if (out.mtp) {
             const auto& config = companion(directory, "mtp").config;
             // The draft component states its own architecture and the source's structural hints; the
@@ -598,7 +626,7 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         }
         return out;
     } catch (const std::exception& error) {
-        throw ArtifactError(std::string("Qwen3.5 config: ") + error.what());
+        throw ArtifactError(std::string("model config: ") + error.what());
     }
 }
 

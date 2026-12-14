@@ -2707,6 +2707,24 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     }    StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     artifact::Reader reader(options.artifact_path);
     inspect.complete();
+    // Resolve --vision against what the artifact can actually load before any plan is built: the
+    // Qwen4 artifact declares the vision companion but carries only its mmproj resource (no
+    // `vision/...` weight tensors), and plan features, config and the frontend must all see the same
+    // effective flag. A later disable would leave the plan promising vision the config does not have.
+    if (options.enable_vision) {
+        bool vision_weights = false;
+        for (const auto& entry : reader.directory().bindings) {
+            if (entry.first.rfind("vision/", 0) == 0) { vision_weights = true; break; }
+        }
+        if (!vision_weights) {
+            std::fprintf(stderr,
+                         "[vision] the artifact declares vision but carries no vision weight tensors "
+                         "(only its mmproj resource); --vision is disabled for this model\n");
+            std::fflush(stderr);
+            options.enable_vision = false;
+        }
+    }
+
     StartupPhaseScope binding(options.startup_observer, StartupPhase::TargetPlan);
     auto plan = models::text_arch::plan_load(reader, models::load_options(options));
     resolve_kv_storage(options, plan.config().text);
@@ -2787,6 +2805,19 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     // The PLE table source is opened by the plan (it owns its read handles), so it survives both
     // the Reader above and this function: the Parameters it is installed in live as long as the
     // model. Keeping the shared_ptr here is only what carries it across materialization.
+    // An artifact may declare a vision companion config while carrying only the mmproj resource
+    // (no `vision/...` weight tensors, which the Qwen4 converter embeds verbatim). parse_config
+    // leaves Config::vision empty for it; the engine options, plan features and frontend must
+    // agree with that effective state or the frontend asks for processor JSON that was never
+    // bound. Report once and start text-only instead of failing the whole load.
+    if (options.enable_vision && !plan.config().vision) {
+        std::fprintf(stderr,
+                     "[vision] the artifact declares vision but carries no vision weight tensors "
+                     "(only its mmproj resource); --vision is disabled for this model\n");
+        std::fflush(stderr);
+        options.enable_vision = false;
+    }
+
     const auto ple_table = plan.ple_table();
     const auto ple_eos   = plan.ple_eos();
     binding.complete();

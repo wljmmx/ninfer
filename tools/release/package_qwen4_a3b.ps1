@@ -9,7 +9,7 @@
 # their size, and (with -WithChecksums) their SHA256, so a delivery is reproducible without copying
 # the weights twice on the same drive.
 param(
-    [string]$Root = 'R:\infer-release',
+    [string]$Root = 'R:\ninfer-release',
     [string]$Repo = '',
     [string]$Build = '',
     [switch]$WithChecksums,
