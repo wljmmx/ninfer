@@ -1302,3 +1302,17 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - 对比：显式window262144（同prompt）no-graph decode98.0–99.5；安全window131072下相近
   （96.2–103.9），说明上限降低未显著损害78k长文direct路径，同时避免全量prepin物理pinned
   超限。c4仍不能稳定per-lane≥100；c8/1m与完整262k/1m rolling window仍未解。
+
+## 72. 用户批准 demand-paging 专项后第一步：slot-table 改为 host/device 共享 mapped pinned 内存
+
+- `KvStreamHostTier::slot_table_host_` 从 malloc + 独立 cudaMalloc device mirror 改为单份
+  `cudaHostAllocMapped` allocation；`slot_table_device_` 通过 `cudaHostGetDevicePointer` 指向同一份
+  内存。`reset()`/`publish_mapping()` 不再做整表 `cudaMemcpy`（原c4/1m4MB/层/次），只做
+  `std::atomic_thread_fence(seq_cst)`。
+- 目的：为 rolling/demand-paging 做准备——CPU paging线程可以直接更新某个 block 的 slot映射，
+  GPU upload kernel 通过同一 device view 读取，无须每层/每页 H2D 发布整表；同时移除direct
+  fast path每层publish_mapping的4–8MB同步拷贝。
+- 验证：构建通过；c4/4096 host-tier/no-graph 短smoke 4路输出8均成功，sha16与改动前完全一致
+  （74eca728cd3cd8d1/5d16dc83b86a8de9/5e28d5990f1b9991/6e76195a93fd4588），
+  startup5.02s、decode113.6–126.8tok/s。这是 demand-paging 的基础设施一步，尚未实现按需
+  pin/evict协议本身。

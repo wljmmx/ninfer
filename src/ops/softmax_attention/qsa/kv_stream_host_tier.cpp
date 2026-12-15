@@ -103,20 +103,26 @@ KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_b
             throw std::runtime_error("kv stream host tier: cudaHostGetDevicePointer failed");
         }
         window_device_ = static_cast<std::uint8_t*>(dev);
-        slot_table_host_ = static_cast<std::int32_t*>(
-            std::malloc(static_cast<std::size_t>(n_blocks_) * sizeof(std::int32_t)));
+        // The slot table is read by GPU kernels (window upload) and updated by the host paging
+        // path; keep it in one mapped pinned allocation so both see the same entries without a
+        // per-update H2D copy.
+        if (cudaHostAlloc(reinterpret_cast<void**>(&slot_table_host_),
+                          static_cast<std::size_t>(n_blocks_) * sizeof(std::int32_t),
+                          cudaHostAllocMapped) != cudaSuccess) {
+            throw std::runtime_error("kv stream host tier: slot table allocation failed");
+        }
+        if (cudaHostGetDevicePointer(reinterpret_cast<void**>(&slot_table_device_), slot_table_host_,
+                                     0) != cudaSuccess) {
+            throw std::runtime_error("kv stream host tier: slot table device view failed");
+        }
         slot_block_ = static_cast<std::int32_t*>(
             std::malloc(static_cast<std::size_t>(window_blocks_) * sizeof(std::int32_t)));
         if (slot_table_host_ == nullptr || slot_block_ == nullptr) throw std::bad_alloc();
-        if (cudaMalloc(reinterpret_cast<void**>(&slot_table_device_), static_cast<std::size_t>(n_blocks_) *
-                                                                           sizeof(std::int32_t)) != cudaSuccess) {
-            throw std::runtime_error("kv stream host tier: slot table allocation failed");
-        }
         reset();
     } catch (...) {
-        if (slot_table_device_ != nullptr) { (void)cudaFree(slot_table_device_); slot_table_device_ = nullptr; }
+        slot_table_device_ = nullptr;
         if (window_host_ != nullptr) { (void)cudaFreeHost(window_host_); window_host_ = nullptr; }
-        if (slot_table_host_ != nullptr) { std::free(slot_table_host_); slot_table_host_ = nullptr; }
+        if (slot_table_host_ != nullptr) { (void)cudaFreeHost(slot_table_host_); slot_table_host_ = nullptr; }
         if (slot_block_ != nullptr) { std::free(slot_block_); slot_block_ = nullptr; }
         if (backing_ != nullptr) {
             if (backing_mapped_) {
@@ -135,9 +141,9 @@ KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_b
 }
 
 KvStreamHostTier::~KvStreamHostTier() {
-    if (slot_table_device_ != nullptr) (void)cudaFree(slot_table_device_);
+    slot_table_device_ = nullptr;
     if (window_host_ != nullptr) (void)cudaFreeHost(window_host_);
-    if (slot_table_host_ != nullptr) std::free(slot_table_host_);
+    if (slot_table_host_ != nullptr) (void)cudaFreeHost(slot_table_host_);
     if (slot_block_ != nullptr) std::free(slot_block_);
     if (backing_ != nullptr) {
         if (backing_mapped_) {
@@ -185,9 +191,7 @@ void KvStreamHostTier::reset() {
     std::fill_n(slot_block_, window_blocks_, -1);
     clock_ = 0;
     pinned_count_ = 0;
-    (void)cudaMemcpy(slot_table_device_, slot_table_host_,
-                     static_cast<std::size_t>(n_blocks_) * sizeof(std::int32_t),
-                     cudaMemcpyHostToDevice);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
 std::uint8_t* KvStreamHostTier::backing_block(std::uint64_t global) noexcept {
@@ -267,11 +271,9 @@ void KvStreamHostTier::flush_all() {
 }
 
 void KvStreamHostTier::publish_mapping() {
-    if (cudaMemcpy(slot_table_device_, slot_table_host_,
-                   static_cast<std::size_t>(n_blocks_) * sizeof(std::int32_t),
-                   cudaMemcpyHostToDevice) != cudaSuccess) {
-        throw std::runtime_error("kv stream host tier: mapping publish failed");
-    }
+    // The host and device views are the same mapped allocation; a release fence makes the host's
+    // slot-table stores visible before the next kernel launch. No H2D copy is needed.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
 void KvStreamHostTier::write_backing_block(std::uint64_t global, const std::uint8_t* bytes) {
