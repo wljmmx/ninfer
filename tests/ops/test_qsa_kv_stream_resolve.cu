@@ -191,6 +191,16 @@ int main() {
         CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
         float group_ms=0; CK(cudaEventElapsedTime(&group_ms,e0,e1)); group_ms/=reps;
         std::printf("10-layer grouped resolve+upload: %.3f ms\n", group_ms);
+        // round 16: warm step — the same selection is already resident in all layers (decode steps
+        // with a stable hot set): grouped resolve is all hits and upload has zero misses.
+        CK(cudaEventRecord(e0));
+        for (int r = 0; r < reps; ++r) {
+            for (int l = 0; l < nlayers; ++l) grp.layers[l].stamp = 100 + r;
+            kv_stream_resolve_layers(grp, 0);
+        }
+        CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+        float warm_ms=0; CK(cudaEventElapsedTime(&warm_ms,e0,e1)); warm_ms/=reps;
+        std::printf("10-layer grouped warm-hit step: %.3f ms\n", warm_ms);
         cudaEventDestroy(e0); cudaEventDestroy(e1); cudaFree(di); cudaFree(dc);
     }
     // round 14: grouped multi-layer path must match two independent CPU planners (different

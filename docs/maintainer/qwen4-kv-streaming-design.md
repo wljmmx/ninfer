@@ -268,3 +268,14 @@ benchmark（`test_qsa_kv_stream_resolve.cu`）：10 个 QSA 层，每层 2048 di
 - 仍未修改 `qsa_prepare`/`qsa_sparse_gqa`/`qsa_layer` 来读写 4-token host/slot 布局（这只是写路径
   的独立原语）；目标 active。
 
+## 18. round 16：warm-hit 步开销 = 0.282ms（10 层×4 lane）
+
+- 同一个 10 层 grouped 基准追加 warm-hit 测量：第一次全 miss 后 selection 已 resident，随后重复同
+  2048 blocks（只推进 stamp，不 reset）——grouped resolve 全 hit、upload 0 miss。
+  结果：**`10-layer grouped warm-hit step: 0.282 ms`**。
+- 结合 round13：全 miss 最坏步 grouped resolve+upload **3.996 ms**，warm/hot 步 **0.282 ms**。
+  目标每步 5.5–8.3 ms：实机 QSA selection 在相邻 decode 步的 overlap 决定平均成本；若多数步
+  命中率高，KV-stream 开销可远低于预算。下一步需用真实连续 decode 步的 selection dump 测
+  overlap/平均 miss（当前 dump 只覆盖单步 T=1），并完成 qsa_layer 接线。
+- 全部测试 exit 0；upload 3.603ms/12.37GB/s，resolve 0.656ms。
+

@@ -11104,3 +11104,9 @@ parity exit 0。仍无 qsa_layer/引擎接线、无独立长文实测，goal act
 grouped 10层 resolve+upload 4.017ms、upload 3.619ms/12.31GB/s、resolve 0.667ms；仍未接
 qsa_prepare/qsa_sparse_gqa/qsa_layer 真实读写，goal active。
 
+### 313.15 warm-hit grouped step 0.282ms（round 16）
+
+10层×4lane grouped 基准追加同 selection 重复步（不再 reset）：全命中+0 upload，**0.282 ms**；
+全 miss 最坏 3.996ms。目标 5.5–8.3ms/step，平均取决于真实相邻 decode 步的 selection overlap；
+需 dump 连续步实测。全部测试 exit 0；仍未接 qsa_layer/host 写读，goal active。
+
