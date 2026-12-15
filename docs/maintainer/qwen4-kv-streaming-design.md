@@ -345,3 +345,21 @@ benchmark（`test_qsa_kv_stream_resolve.cu`）：10 个 QSA 层，每层 2048 di
   claim；把每层 victim 选择从 O(misses×protected) 降到 O(n_slots+misses)。这是实机流式性能的
   关键（真实平均步 13.2ms 已超目标 8.3ms）。
 
+## 23. round 21：一次性构建 unprotected CLOCK 候选序列 → churn 13.232ms → 0.808ms
+
+- 根因（round20）：churn 时每个 miss 逐次扫描经过 ~1000 个 protected hit slots，O(misses×protected)。
+- 修复（CPU planner + GPU serial_device 同步）：
+  - 每步在 hit 标记之后，**从 hand 开始一次性构建 unprotected slots 的候选顺序**：pass0 按 circular
+    顺序取 free/ref0（并用 ref=2 标记已入列），ref1 槽在此 pass 清除 second-chance；pass1 追加
+    formal ref1 槽；最后把 ref2 清回 0。O(2·n_slots) 扫描。
+  - GPU 把该候选序列暂存在 `miss_slot[0..evict-1]`（upload 只消费前 `absent` 项，正好就是目标
+    slot 列表）；CPU 用本地 vector；victim 直接取前 absent 个，`hand` 更新为最后一个 victim+1；
+    候选不足时 overflow 无副作用。
+- 新基准（相同 10 层、每层 1135 selected、240 new、n_slots2048）：
+  **`realistic churn step: 0.808 ms`**（旧 13.232ms，~16×）；grouped all-miss 4.295ms、warm-hit
+  0.498ms、upload 3.538ms/12.60GB/s、serial resolve 0.881ms；`plan ok`、`resolve upload parity`
+  及 grouped parity 全部 exit 0。
+- 结论：真实 4-lane churn 的 KV-stream 硬件开销已从超预算降到远低于目标预算（0.8ms vs 5.5–8.3ms），
+  下一步只剩：把 QSA 层真实 selection 接入 grouped resolve、完成 host/slot 写读接线，以及真实
+  4×84k 独立长文压测/soak。
+

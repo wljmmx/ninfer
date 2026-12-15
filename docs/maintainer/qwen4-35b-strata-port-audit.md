@@ -11141,3 +11141,11 @@ CLOCK 扫描经过 ~1000 protected slots → O(misses×protected)/层；upload �
 一次性构建 unprotected CLOCK 候选序列（O(n_slots+misses)）或并行 claim，将真实步压回预算内。
 仍未接 qsa_layer/host 写读，goal active。
 
+### 313.20 precompute unprotected CLOCK order：churn 13.232ms→0.808ms（round 21）
+
+CPU planner + GPU serial_device 每步一次性构建 unprotected CLOCK 候选顺序（pass0 free/ref0 circular，
+ref1 clear second chance；pass1 formal ref1；ref2 reset；GPU 暂存 miss_slot 前段），victim 取前
+absent 项。相同 churn 基准 10层×1135 sel×240 new×n_slots2048：**0.808ms**（旧13.232ms，~16×）；
+grouped all-miss 4.295ms、warm0.498ms、upload3.538ms/12.60GB/s、serial0.881ms；plan/resolve/grouped
+parity 全 exit0。仍未接 qsa_layer/host 写读，goal active。
+

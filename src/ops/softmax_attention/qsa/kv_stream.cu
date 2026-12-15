@@ -46,42 +46,37 @@ __device__ void kv_stream_resolve_serial_device(KvStreamDeviceMap map, const std
         return;
     }
     std::int32_t hand = map.ctl[1];
-    for (int k = 0; k < absent; ++k) {
-        const std::int32_t block = map.miss_block[k];
-        std::int32_t victim = -1;
-        // Start at the rotating hand (same rule as the CPU oracle): avoids O(misses*n_slots)
-        // rescans when many slots are free.
+    // Build the unprotected CLOCK victim order once into miss_slot (used as scratch until the
+    // upload kernel consumes the first `absent` entries): pass 0 takes free/ref-0 slots in circular
+    // order, pass 1 the former ref-1 slots after second-chance was cleared. This avoids scanning
+    // the ~1000 protected hit slots for every miss (round 20 measured 13.2ms with the old loop).
+    int evict = 0;
+    for (int pass = 0; pass < 2; ++pass) {
         for (int scanned = 0; scanned < n_slots; ++scanned) {
-            const std::int32_t s = hand;
-            hand = (hand + 1) % n_slots;
-            if (map.slot_block[s] < 0 && map.slot_stamp[s] != stamp) { victim = s; break; }
-        }
-        if (victim < 0) {
-            for (int scanned = 0; scanned < 2 * n_slots; ) {
-                const std::int32_t s = hand;
-                hand = (hand + 1) % n_slots;
-                ++scanned;
-                if (map.slot_stamp[s] == stamp) { continue; }
-                if (map.slot_ref[s] != 0) { map.slot_ref[s] = 0; continue; }
-                victim = s;
-                break;
+            const int s = (hand + scanned) % n_slots;
+            if (map.slot_stamp[s] == stamp) { continue; }
+            if (pass == 0) {
+                if (map.slot_ref[s] == 0) { map.miss_slot[evict++] = s; map.slot_ref[s] = 2; }
+                else { map.slot_ref[s] = 0; }
+            } else if (map.slot_ref[s] != 2) {
+                map.miss_slot[evict++] = s;
             }
         }
-        if (victim < 0) {
-            map.ctl[0] = stamp;
-            map.ctl[1] = hand;
-            map.ctl[2] = 0;
-            map.ctl[3] = 1;
-            map.ctl[4] = hits;
-            return;
-        }
+    }
+    for (int s = 0; s < n_slots; ++s) { if (map.slot_ref[s] == 2) { map.slot_ref[s] = 0; } }
+    if (evict < absent) {
+        map.ctl[0] = stamp; map.ctl[1] = hand; map.ctl[2] = 0; map.ctl[3] = 1; map.ctl[4] = hits;
+        return;
+    }
+    for (int k = 0; k < absent; ++k) {
+        const int victim = map.miss_slot[k]; // first `absent` entries of the candidate order
         const std::int32_t old = map.slot_block[victim];
         if (old >= 0) { map.page_table[old] = -1; }
-        map.slot_block[victim] = block;
-        map.page_table[block]  = victim;
+        map.slot_block[victim] = map.miss_block[k];
+        map.page_table[map.miss_block[k]] = victim;
         map.slot_ref[victim]   = 1;
         map.slot_stamp[victim] = stamp;
-        map.miss_slot[k]       = victim;
+        hand = (victim + 1) % n_slots;
     }
     map.ctl[0] = stamp;
     map.ctl[1] = hand;

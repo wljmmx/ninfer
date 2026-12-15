@@ -75,48 +75,39 @@ public:
             out.overflow = true;
             return out;
         }
-        std::vector<int> protected_slot(static_cast<std::size_t>(config_.n_slots), 0);
-        for (std::int32_t s = 0; s < config_.n_slots; ++s) {
-            if (slot_stamp_[static_cast<std::size_t>(s)] == stamp) {
-                protected_slot[static_cast<std::size_t>(s)] = 1;
-            }
-        }
-        for (const auto block : absent) {
-            int victim = -1;
-            // A free slot is always preferred; a freshly claimed slot is protected by stamp too.
-            // Start at the rotating hand and advance it on selection: scanning from slot 0 for
-            // every miss was O(misses * n_slots) on the one-thread GPU oracle (80 ms at 2048).
+        // Build the unprotected CLOCK victim order once: free/ref-0 slots in circular order from the
+        // hand, then the former ref-1 slots (second chance cleared in pass 0), all O(n_slots).
+        std::vector<std::int32_t> evict;
+        evict.reserve(static_cast<std::size_t>(config_.n_slots));
+        for (int pass = 0; pass < 2; ++pass) {
             for (int scanned = 0; scanned < config_.n_slots; ++scanned) {
-                const int s = hand_;
-                hand_ = (hand_ + 1) % config_.n_slots;
-                if (slot_block_[static_cast<std::size_t>(s)] < 0 &&
-                    !protected_slot[static_cast<std::size_t>(s)]) { victim = s; break; }
-            }
-            if (victim < 0) {
-                // CLOCK: every unprotected slot gets one second chance (ref 1 -> 0), and the next
-                // pass evicts the first zero. Protected slots are skipped outright.
-                for (int scanned = 0; scanned < 2 * config_.n_slots; ) {
-                    const int s = hand_;
-                    hand_ = (hand_ + 1) % config_.n_slots;
-                    if (protected_slot[static_cast<std::size_t>(s)]) { ++scanned; continue; }
-                    ++scanned;
-                    if (slot_ref_[static_cast<std::size_t>(s)] != 0) {
-                        slot_ref_[static_cast<std::size_t>(s)] = 0;
-                        continue;
-                    }
-                    victim = s;
-                    break;
+                const int s = (hand_ + scanned) % config_.n_slots;
+                const auto us = static_cast<std::size_t>(s);
+                if (slot_stamp_[us] == stamp) { continue; }
+                if (pass == 0) {
+                    if (slot_ref_[us] == 0) { evict.push_back(s); slot_ref_[us] = 2; }
+                    else { slot_ref_[us] = 0; }
+                } else if (slot_ref_[us] != 2) {
+                    evict.push_back(s);
                 }
             }
-            if (victim < 0) { out.overflow = true; return out; }
-            const int old = slot_block_[static_cast<std::size_t>(victim)];
+        }
+        for (int s = 0; s < config_.n_slots; ++s) {
+            if (slot_ref_[static_cast<std::size_t>(s)] == 2) {
+                slot_ref_[static_cast<std::size_t>(s)] = 0;
+            }
+        }
+        if (evict.size() < absent.size()) { out.overflow = true; return out; }
+        for (std::size_t k = 0; k < absent.size(); ++k) {
+            const auto victim = evict[k];
+            const auto old = slot_block_[static_cast<std::size_t>(victim)];
             if (old >= 0) { page_table_[static_cast<std::size_t>(old)] = -1; }
-            slot_block_[static_cast<std::size_t>(victim)] = block;
-            page_table_[static_cast<std::size_t>(block)]  = victim;
+            slot_block_[static_cast<std::size_t>(victim)] = absent[k];
+            page_table_[static_cast<std::size_t>(absent[k])] = victim;
             slot_ref_[static_cast<std::size_t>(victim)]   = 1;
             slot_stamp_[static_cast<std::size_t>(victim)] = stamp;
-            protected_slot[static_cast<std::size_t>(victim)] = 1;
-            out.miss_blocks.push_back(block);
+            hand_ = (victim + 1) % config_.n_slots;
+            out.miss_blocks.push_back(absent[k]);
             out.miss_slots.push_back(victim);
         }
         return out;
