@@ -151,9 +151,16 @@ void qsa_prepare_streamed(const QsaProjectionView& p, const QsaPrepareParameters
               "cache storage (NINFER_QSA_SPARSE_GQA_QUANT_KV)");
     const auto layout = detail::qsa::sparse_gqa_stream_layout(cache.storage, kv_heads);
     v.require(layout.block_bytes > 0 && cache.blocks_per_row > 0, "stream cache geometry");
-    v.require(cache.host_blocks != nullptr &&
-                  reinterpret_cast<std::uintptr_t>(cache.host_blocks) % 16 == 0,
+    const bool linear_host = cache.host_blocks != nullptr;
+    const bool paged_host = cache.host_slot_table != nullptr && cache.host_window != nullptr;
+    v.require(linear_host || paged_host, "stream host storage");
+    v.require(!linear_host || reinterpret_cast<std::uintptr_t>(cache.host_blocks) % 16 == 0,
               "stream host blocks");
+    if (paged_host) {
+        v.require(reinterpret_cast<std::uintptr_t>(cache.host_window) % 16 == 0 &&
+                      reinterpret_cast<std::uintptr_t>(cache.host_slot_table) % 4 == 0,
+                  "stream host window alignment");
+    }
     v.require(cache.index_keys != nullptr &&
                   reinterpret_cast<std::uintptr_t>(cache.index_keys) % 16 == 0,
               "stream index keys");

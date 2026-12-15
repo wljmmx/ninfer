@@ -4,11 +4,13 @@
 // Encoded bytes, query outputs, records and completed index keys must all be bit-identical.
 #include "prepare_fixture.h"
 #include "ops/softmax_attention/qsa/kv_stream.h"
+#include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
 #include "ops/softmax_attention/qsa/stream_layout.h"
 
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -18,6 +20,7 @@ using namespace ninfer;
 using namespace ninfer::test;
 using namespace ninfer::test::qsa::prepare;
 using ops::detail::qsa::KvStreamHostPool;
+using ops::detail::qsa::KvStreamHostTier;
 
 namespace {
 
@@ -35,7 +38,7 @@ int mismatch_bytes(const std::uint8_t* a, const std::uint8_t* b, std::size_t n,
 }
 
 int run(DeviceContext& device, int tokens, int rows, int axes, int alias, int layout, int phase,
-        KvCacheStorage storage, int query_heads = 24) {
+        KvCacheStorage storage, int query_heads = 24, bool tiered = false) {
     Fixture f(tokens, rows, axes, alias, layout, 0, storage, query_heads);
     f.reset(phase);
     // Derive the same descriptor the production helpers use from the fixture's plane schema.
@@ -106,8 +109,20 @@ int run(DeviceContext& device, int tokens, int rows, int axes, int alias, int la
 
     // Streamed arm on a fresh copy of the same inputs.
     f.reset(phase);
-    KvStreamHostPool host(static_cast<std::uint64_t>(n_blocks), l.block_bytes);
-    std::memset(host.data(), 0xcd, host.bytes());
+    std::unique_ptr<KvStreamHostPool> host;
+    std::unique_ptr<KvStreamHostTier> tier;
+    if (tiered) {
+        tier = std::make_unique<KvStreamHostTier>(static_cast<std::uint64_t>(n_blocks), l.block_bytes);
+        const std::vector<std::uint8_t> seed(static_cast<std::size_t>(l.block_bytes), 0xcd);
+        for (std::int64_t b = 0; b < n_blocks; ++b)
+            tier->write_backing_block(static_cast<std::uint64_t>(b), seed.data());
+        for (std::int64_t b = 0; b < n_blocks; ++b)
+            (void)tier->pin_block(static_cast<std::uint64_t>(b));
+        tier->publish_mapping();
+    } else {
+        host = std::make_unique<KvStreamHostPool>(static_cast<std::uint64_t>(n_blocks), l.block_bytes);
+        std::memset(host->data(), 0xcd, host->bytes());
+    }
     std::vector<std::int32_t> table_host(static_cast<std::size_t>(n_blocks));
     for (std::int64_t i = 0; i < n_blocks; ++i) table_host[static_cast<std::size_t>(i)] = int32_t(i);
     GuardedDeviceBuffer table(static_cast<std::size_t>(n_blocks) * 4);
@@ -117,19 +132,24 @@ int run(DeviceContext& device, int tokens, int rows, int axes, int alias, int la
     GuardedDeviceBuffer direct_index(static_cast<std::size_t>(n_blocks) * 128 * 2);
     direct_index.fill(0xa5);
 
-    const ops::QsaPrepareStreamCache stream_cache{
+    ops::QsaPrepareStreamCache stream_cache{
         storage,
         kv_heads,
         blocks_per_row,
-        static_cast<std::uint8_t*>(host.device_view()),
+        tiered ? nullptr : static_cast<std::uint8_t*>(host->device_view()),
         static_cast<std::uint8_t*>(slots.data()),
         static_cast<const std::int32_t*>(table.data()),
         static_cast<std::uint8_t*>(direct_index.data()),
     };
+    if (tiered) {
+        stream_cache.host_window = const_cast<std::uint8_t*>(tier->window_device_base());
+        stream_cache.host_slot_table = tier->device_slot_table();
+    }
     ops::qsa_prepare_streamed(f.projected, f.parameters, f.batch, f.rope.view, f.before,
                               stream_cache, f.write, f.query_output, f.iq_output,
                               device.execution_view());
     device.synchronize();
+    if (tiered) tier->flush_all();
 
     const auto new_q = from_device<std::uint16_t>(f.query_output.data, f.q.host.size());
     const auto new_iq = from_device<std::uint16_t>(f.iq_output.data, f.iq.host.size());
@@ -176,7 +196,9 @@ int run(DeviceContext& device, int tokens, int rows, int axes, int alias, int la
             const int page = f.tables.at(p / 64, table_row);
             const int row = p % 64;
             const std::int64_t global = std::int64_t(table_row) * blocks_per_row + p / 4;
-            const std::uint8_t* hb = host.block(static_cast<std::uint64_t>(global));
+            const std::uint8_t* hb = tiered
+                                         ? tier->backing_block(static_cast<std::uint64_t>(global))
+                                         : host->block(static_cast<std::uint64_t>(global));
             const std::uint8_t* sb = slot_bytes.data() + global * layout_bytes;
             for (int h = 0; h < f.heads; ++h) {
                 const std::size_t ko = f.keys.index(0, row, h, page);
@@ -245,6 +267,9 @@ int main() {
         failures += run(device, 65, 1, 3, 0, 0, 2,
                         KvCacheStorage::RotatedInt4KeyInt4ValueGroup64);
         failures += run(device, 9, 1, 3, 0, 0, 0, KvCacheStorage::BFloat16, 12);
+        failures += run(device, 5, 1, 3, 0, 0, 1, KvCacheStorage::BFloat16, 24, true);
+        failures += run(device, 17, 2, 1, 3, 1, 0,
+                        KvCacheStorage::RotatedInt4KeyInt4ValueGroup64, 24, true);
         std::cout << "QSA streamed prepare: " << (failures ? "FAIL" : "PASS") << '\n';
         return failures ? 1 : 0;
     } catch (const std::exception& e) {

@@ -1064,3 +1064,19 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   与 tier backing pattern 一致。全部 PASS。
 - 仍未接入 `qsa_layer`（prepare 写路径是下一关键）；目前只是可直接替换 legacy
   `kv_stream_resolve_qsa_step` 的纯 Op 层桥接，便于后续逐层切换调试。
+
+## 57. round 54：prepare streamed fork 支持 host-tier 窗口重映射并 parity 通过
+
+- `QsaPrepareStreamCache` 新增 `host_window` / `host_slot_table`；`PrepareArguments` 同步新增
+  `stream_host_window`/`stream_host_slot_table`，由 prepare_launch 透传。
+- `prepare_kv_streamed` 在提供了 host remap 时：`host_slot = stream_host_slot_table[global]`，
+  `host_slot>=0` 才写 `stream_host_window + host_slot*block_bytes`；否则跳过 host write（保留
+  slot write-through）。未提供 remap 时保持旧线性 `stream_host_blocks` 路径。
+- prepare 公共校验允许 host remap 模式（`host_slot_table && host_window`，host_blocks 可空），
+  并检查窗口16B/表4B对齐；旧线性路径校验不变。
+- `test_qsa_streamed_prepare.cpp` 新增 `tiered` 参数：用 `KvStreamHostTier` 全量 backing 初始化
+  0xcd、pin所有块并publish映射，prepare 通过 `window_device_base()+device_slot_table()` 写入；
+  完成后 `flush_all` 校验 host 字节与旧paged参考 bit-identical；BF16与rk4v4各加一例。
+  测试 PASS（全部12 cases，含新增2例）。
+- 这证明 prepare 内核可在 pinned window 地址上工作；仍未在 qsa_layer 中按 host-known block Ids
+  pin 目标块并 flush，所以尚未切到1m热路径；下一步需要 host-side position/block-id 通道。

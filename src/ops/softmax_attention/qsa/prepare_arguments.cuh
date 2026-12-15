@@ -70,6 +70,8 @@ struct PrepareArguments {
     // authoritative; `stream_slots` is the optional write-through destination when the block is
     // currently resident. `stream_index_keys` is the direct GPU-resident [block][128] BF16 plane.
     std::uint8_t* stream_host_blocks = nullptr;
+    std::uint8_t* stream_host_window = nullptr;
+    const std::int32_t* stream_host_slot_table = nullptr;
     std::uint8_t* stream_slots = nullptr;
     const std::int32_t* stream_slot_table = nullptr;
     __nv_bfloat16* stream_index_keys = nullptr;

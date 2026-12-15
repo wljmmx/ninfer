@@ -161,6 +161,8 @@ PrepareArguments prepare_stream_arguments(const QsaProjectionView& p,
     if (const char* dump = std::getenv("NINFER_QSA_E8_DUMP"); dump != nullptr && *dump != '\0')
         a.e8_dump = 1;
     a.stream_host_blocks = cache.host_blocks;
+    a.stream_host_window = cache.host_window;
+    a.stream_host_slot_table = cache.host_slot_table;
     a.stream_slots = cache.device_slots;
     a.stream_slot_table = cache.slot_table;
     a.stream_index_keys = reinterpret_cast<__nv_bfloat16*>(cache.index_keys);

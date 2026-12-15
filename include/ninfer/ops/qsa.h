@@ -139,6 +139,11 @@ struct QsaPrepareStreamCache {
     std::uint8_t* device_slots = nullptr;
     const std::int32_t* slot_table = nullptr;
     std::uint8_t* index_keys = nullptr;
+    // Phase B host tier: when host_slot_table/host_window are set, host main KV writes target the
+    // pinned window block mapped by host_slot_table[global]; missing entries skip the host write.
+    // host_blocks may be null in this mode.
+    std::uint8_t* host_window = nullptr;
+    const std::int32_t* host_slot_table = nullptr;
 };
 
 struct QsaRawRecordWriteView {

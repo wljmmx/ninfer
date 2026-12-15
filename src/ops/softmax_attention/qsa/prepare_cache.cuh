@@ -351,7 +351,14 @@ __device__ __forceinline__ void prepare_kv_streamed(const PrepareArguments& a, i
     const int row = a.table_rows[b], within = p & 3;
     const std::int64_t block = std::int64_t(row) * a.stream_blocks_per_row + (p >> 2);
     const auto& l = a.stream_layout;
-    std::uint8_t* host = a.stream_host_blocks + block * l.block_bytes;
+    std::uint8_t* host = nullptr;
+    if (a.stream_host_slot_table != nullptr && a.stream_host_window != nullptr) {
+        const int host_slot = a.stream_host_slot_table[block];
+        if (host_slot >= 0)
+            host = a.stream_host_window + std::int64_t(host_slot) * l.block_bytes;
+    } else {
+        host = a.stream_host_blocks + block * l.block_bytes;
+    }
     std::uint8_t* slot = nullptr;
     if (a.stream_slot_table != nullptr && a.stream_slots != nullptr) {
         const int physical = a.stream_slot_table[block];
@@ -384,7 +391,7 @@ __device__ __forceinline__ void prepare_kv_streamed(const PrepareArguments& a, i
                 reinterpret_cast<__half*>(value_at(base))[lane + 32 * j] =
                     __float2half_rn(__bfloat162float(raw_value[lane + 32 * j]));
         };
-        write(host);
+        if (host != nullptr) write(host);
         if (slot != nullptr) write(slot);
     } else {
         float values[8];
@@ -404,7 +411,7 @@ __device__ __forceinline__ void prepare_kv_streamed(const PrepareArguments& a, i
                                              scratch);
             }
         };
-        write_key(host);
+        if (host != nullptr) write_key(host);
         if (slot != nullptr) write_key(slot);
 #pragma unroll
         for (int j = 0; j < 8; ++j) values[j] = __bfloat162float(raw_value[lane + 32 * j]);
@@ -418,7 +425,7 @@ __device__ __forceinline__ void prepare_kv_streamed(const PrepareArguments& a, i
                                                scratch);
             }
         };
-        write_value(host);
+        if (host != nullptr) write_value(host);
         if (slot != nullptr) write_value(slot);
     }
 }
