@@ -6,8 +6,23 @@
 #include "core/weight.h"
 
 #include <cuda_runtime.h>
+#include <algorithm>
+#include <cstdlib>
 
 namespace ninfer::ops {
+
+// Maximum visible-token envelope the QSA ops are compiled to address. The default stays at
+// 262144 for the legacy path; NINFER_QSA_VISIBLE_TOKENS is an opt-in experimental ceiling up to
+// 1M used while the streamed index/workspace memory architecture is being upgraded.
+inline constexpr std::uint32_t kQsaMaxVisibleTokens = 1048576U;
+inline std::uint32_t qsa_visible_token_ceiling() {
+    const char* value = std::getenv("NINFER_QSA_VISIBLE_TOKENS");
+    if (value == nullptr || *value == '\0') return 262144U;
+    char* end = nullptr;
+    const long parsed = std::strtol(value, &end, 10);
+    if (end == value || parsed <= 0) return 262144U;
+    return static_cast<std::uint32_t>(std::min<long>(parsed, kQsaMaxVisibleTokens));
+}
 
 /**
  * Op: qsa_input_proj

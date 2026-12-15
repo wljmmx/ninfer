@@ -21,6 +21,18 @@ void launch_score(IndexerArguments a, DeviceExecutionView execution) {
     kernel<<<workers, threads, bytes, execution.stream>>>(a);
 }
 
+// Keep the original 262k register footprint for the default path; only the opt-in >262k ceiling
+// pays the larger per-thread candidate array needed by the 1M compile-time bound.
+template <int Partition>
+void launch_finish(IndexerArguments a, int grid, DeviceExecutionView execution) {
+    if (a.columns <= kIndexerLegacyMaxBlocks)
+        indexer_finish_kernel<Partition, kIndexerLegacyMaxBlocks>
+            <<<grid, 256, 0, execution.stream>>>(a);
+    else
+        indexer_finish_kernel<Partition, kIndexerMaxBlocks>
+            <<<grid, 256, 0, execution.stream>>>(a);
+}
+
 template <bool VectorCache, bool Streamed = false>
 void launch_score(IndexerArguments a, DeviceExecutionView execution) {
     if (a.width <= 4)
@@ -74,8 +86,7 @@ void launch_indexer(const Tensor& query, const QsaIndexCacheView& cache, const Q
             launch_score<false>(a, execution);
         indexer_partition_kernel<kIndexerPartition>
             <<<select_workers, 256, 0, execution.stream>>>(a);
-        indexer_finish_kernel<kIndexerPartition>
-            <<<a.width * a.batch, 256, 0, execution.stream>>>(a);
+        launch_finish<kIndexerPartition>(a, a.width * a.batch, execution);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -114,8 +125,7 @@ void launch_indexer_streamed(const Tensor& query, const QsaIndexerStreamCache& c
         launch_score<true, true>(a, execution);
         indexer_partition_kernel<kIndexerPartition>
             <<<select_workers, 256, 0, execution.stream>>>(a);
-        indexer_finish_kernel<kIndexerPartition>
-            <<<a.width * a.batch, 256, 0, execution.stream>>>(a);
+        launch_finish<kIndexerPartition>(a, a.width * a.batch, execution);
     }
     CUDA_CHECK(cudaGetLastError());
 }

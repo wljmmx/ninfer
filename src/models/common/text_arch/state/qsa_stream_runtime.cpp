@@ -62,9 +62,10 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
         throw std::invalid_argument(
             "QSA stream runtime: streamed fork supports only bf16 and rk4v4 KV storage");
 
-    // The QSA Ops cap their visible-token envelope at 262144; blocks_per_row matches the old
-    // logical page capacity times 16 so every legal selection/tail block fits in one row.
-    const std::uint64_t visible_cap = std::min<std::uint64_t>(max_context, 262144U);
+    // Default ceiling stays 262144; the opt-in NINFER_QSA_VISIBLE_TOKENS experiment extends the
+    // same one-row block-id geometry up to 1M so the index/workspace architecture can be measured.
+    const std::uint64_t visible_cap =
+        std::min<std::uint64_t>(max_context, ops::qsa_visible_token_ceiling());
     blocks_per_row_ = static_cast<std::int64_t>((visible_cap + 3U) / 4U);
     block_bytes_ = ops::detail::qsa::sparse_gqa_stream_layout(storage, kv_heads).block_bytes;
     if (blocks_per_row_ <= 0 || block_bytes_ == 0) {

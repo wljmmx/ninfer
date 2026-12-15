@@ -11378,3 +11378,18 @@ MTP warmup FATAL来自host_expert_residency.h host-fill strict分支。设 `NINF
 decode **110.8 tok/s**、accepted37/74=50.0%、TTFT1.1s。同轮 no-spec160.2、DFlash2 k12
 157.6tok/s accepted44/201=21.9%。均<200；spec eager verify比no-spec更慢，需优化。
 next：做1m ceiling opt-in实验与索引/workspace内存方案，不可直接全局改常量（c4/8会OOM）。
+
+### 313.39 round38：opt-in 1M ceiling 已实现并实测（c1通过、c2部分、c4 host-pool OOM）
+
+新增 env `NINFER_QSA_VISIBLE_TOKENS`（默认262144，最高1048576）；qsa.h/visible helper、
+runtime/layer/startup 共用；indexer maxblocks扩1M但finish kernel保留 `partition_kernel<…,LegacyMaxBlocks>`
+（262k 32-items）与1M 128-items双模板dispatch，默认路径性能足迹不变；sparse_gqa envelope放宽到
+kQsaMaxVisibleTokens。重编 indexer/layer/GQA 三个 parity test 全PASS。
+
+实测 RK4v4、max_context=maxkv1,048,576、slots32768、env VISIBLE=1048576：
+- c1 ready9.0s，blocks_per_row262144/n_blocks262144，host5440MiB/index640MiB，KV16384/16384页，
+  runtime1.67GiB；361-token prompt max-new1成功 TTFT147ms、prefill2.48k。
+- c2 ready9.5s，host10880MiB/index1280MiB；KV2,097,152只resident20069/32768页（~1.22路full-1m）。
+- c4 启动失败：`kv stream host pool: cudaHostAllocMapped failed`（host pool21760MiB pinned分配失败）。
+=> 1m寻址/内核envelope打通到c1；c2/4/8 full-1m需把全量host pool改为host分层/可分页窗口，
+并把GPU direct index keys（c4/1m2.5GiB、c8/1m5GiB）压缩/分页；c4 OOM证明必需。

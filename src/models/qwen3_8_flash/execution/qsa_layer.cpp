@@ -331,7 +331,7 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
     // actually address: a decode pass binds its tables through `batch_text_kv_` and leaves `kv_`
     // empty, and a zero envelope would let the Ops size nothing and then score live blocks.
     const auto visible =
-        std::min<std::uint32_t>(batch_text_kv_->max_context(), 262144U);
+        std::min<std::uint32_t>(batch_text_kv_->max_context(), ops::qsa_visible_token_ceiling());
     if (visible == 0) { throw std::logic_error("QSA envelope needs a resolved cache capacity"); }
     Tensor attention   = qsa.attention.view({head_dim, query_hd, width, batch});
     // The read-only dense Op takes one execution row's own table, which only a single-lane pass

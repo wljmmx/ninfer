@@ -22,7 +22,7 @@ void profile(KvCacheStorage storage, int query_heads, int kv_heads, int lo, int 
     v.require((query_heads == 24 && kv_heads == 2) || (query_heads == 16 && kv_heads == 2) ||
                   (query_heads == 12 && kv_heads == 1),
               "query/KV heads");
-    v.require(envelope.max_visible_tokens <= 262144, "visible-token capacity");
+    v.require(envelope.max_visible_tokens <= kQsaMaxVisibleTokens, "visible-token capacity");
     v.require(envelope.visible_tokens <= envelope.max_visible_tokens,
               "visible tokens exceed the capacity");
     // The implemented set is shared with prepare; the low-bit switch is shared with the engine.

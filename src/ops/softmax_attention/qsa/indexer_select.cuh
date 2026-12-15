@@ -146,7 +146,7 @@ __launch_bounds__(256) void indexer_partition_kernel(const __grid_constant__ Ind
     }
 }
 
-template <int Partition>
+template <int Partition, int MaxBlocks>
 __global__
 __launch_bounds__(256) void indexer_finish_kernel(const __grid_constant__ IndexerArguments a) {
     __shared__ IndexerRadixStorage radix;
@@ -162,7 +162,7 @@ __launch_bounds__(256) void indexer_finish_kernel(const __grid_constant__ Indexe
     const int count =
         (parts - 1) * a.selected + min(a.selected, visible - (parts - 1) * Partition);
     const auto* input   = a.candidates + std::int64_t(slot) * a.partitions * a.selected;
-    constexpr int Items = (kIndexerMaxBlocks / Partition) * kIndexerSelectedMax / 256;
+    constexpr int Items = (MaxBlocks / Partition) * kIndexerSelectedMax / 256;
     std::uint64_t keys[Items];
 #pragma unroll
     for (int j = 0; j < Items; ++j) {

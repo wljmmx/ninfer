@@ -808,3 +808,30 @@ goal 保持 active（未满足 decode 性能门槛，不能宣称生产可用）
   spec 反而比 no-spec 慢，需优化后才有200可能。
 - next：先做 1m ceiling 的 opt-in 实验开关与 workspace/索引内存方案（不能直接全局改常量，否则
   c4/8 立即OOM）；同时保留上述 strict-fill 诊断日志。
+
+## 41. round 38：opt-in 1M ceiling 落地；c1/1m 启动+短生成通过，c2部分容量，c4 host pinned 分配失败
+
+已实现实验开关 `NINFER_QSA_VISIBLE_TOKENS`（默认仍262144；允许最高1,048,576）：
+
+- `include/ninfer/ops/qsa.h` 新增 `kQsaMaxVisibleTokens=1048576` 与 `qsa_visible_token_ceiling()`；
+  runtime/qsa_layer/startup plan 三处 cap 改为读同一 env 值；
+- `indexer_plan.h` 把 `kIndexerMaxVisibleTokens` 扩到1M，并保留 `kIndexerLegacyVisibleTokens/
+  LegacyMaxBlocks=262144/65536`；`indexer_select.cuh` 的 finish kernel 改为
+  `template<Partition, MaxBlocks>`，默认262k仍用旧32-items/thread 实例（避免默认性能回退），
+  >262k才用新128-items实例；`indexer_launch.cu` 按 `a.columns` dispatch；`sparse_gqa.cpp`
+  visible 检查改为 `kQsaMaxVisibleTokens`（默认由调用者env ceiling限制）。
+- 回归：重编 `ninfer_qsa_streamed_indexer_test`、`layer_test`、`gqa_test` 全部 PASS（含
+  fallback cases），默认262k行为不变。
+- 实测（RK4v4, c=1, max_context=maxkv=1,048,576, slots32768, NINFER_QSA_VISIBLE_TOKENS=1048576）：
+  启动9.0s ready；`[qsa-stream] blocks_per_row=262144 n_blocks=262144 host_total=5440MiB
+  slots=680MiB index=640MiB`；KV 1,048,576 tokens、pages16384/16384 resident、runtime1.67GiB；
+  361-token prompt max-new1 成功，TTFT147ms、prefill2.48k（说明1m寻址/索引envelope路径能跑通）。
+- c2/1m opt-in 启动 ready（9.5s）：host_total10880MiB、index1280MiB、blocks_per_row262144、
+  n_blocks524288；但 KV capacity2,097,152只 resident **20069/32768 pages**
+  （=1,284,416 tokens，约1.22路full-1m），即2路1m全长并发尚未满足。
+- c4/1m opt-in 启动在 runtime 阶段失败：
+  `FATAL ... | initializing runtime | kv stream host pool: cudaHostAllocMapped failed`
+  （host pool21760MiB pinned分配失败；与预期 host pinned/GPU内存压力一致）。
+- 结论：1m 的「寻址/内核 envelope」路径已打通到c1并能短生成；要满足 c2/4/8 长稳1m，下一步必须
+  把全量 `KvStreamHostPool` 改为 host 分层/可分页窗口（并处理 pinned上限/工作集上传）以及把
+  GPU direct index keys（c4/1m2.5GiB、c8/1m5GiB）压缩/分页；当前c4直接OOM确认这条架构路是必需。

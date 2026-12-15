@@ -488,10 +488,11 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     const bool qsa_dense_probe = std::getenv("NINFER_QSA_FORCE_FULL") != nullptr;
     const bool qsa_read_probe  = std::getenv("NINFER_QSA_DENSE_READ") != nullptr;
     const bool qsa_enabled     = config.indexed_attention_layers != 0;
-    // The QSA Ops bound a live p+1 at 262144 (qsa.h's visible-token ceiling), so the envelope is
-    // the resolved capacity clamped to that - the same number execution passes.
-    constexpr std::uint32_t kQsaVisibleCeiling = 262144;
-    const std::uint32_t qsa_visible = std::min(plan.capacity, kQsaVisibleCeiling);
+    // The QSA Ops bound a live p+1 at the configured visible ceiling (default 262144; opt-in up to
+    // 1M via NINFER_QSA_VISIBLE_TOKENS), so the envelope is the resolved capacity clamped to the
+    // same number execution passes.
+    const std::uint32_t qsa_visible =
+        std::min(plan.capacity, ops::qsa_visible_token_ceiling());
     const auto add_scratch = [&](WorkspaceLayoutBuilder& layout,
                                  const execution::LinearParameters& p, int first, int last) {
         scratch(layout, std::max(ops::linear_add_workspace_capacity_bytes(
@@ -1732,4 +1733,3 @@ finalize_sequence_plan_impl(std::unique_ptr<text_arch::detail::SequencePlannerIm
 }
 
 } // namespace ninfer::models::text_arch::detail
-

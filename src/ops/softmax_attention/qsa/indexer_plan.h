@@ -7,7 +7,9 @@
 
 namespace ninfer::ops::detail::qsa {
 
-inline constexpr int kIndexerMaxVisibleTokens = 262144;
+inline constexpr int kIndexerLegacyVisibleTokens = 262144;
+inline constexpr int kIndexerLegacyMaxBlocks     = kIndexerLegacyVisibleTokens / 4;
+inline constexpr int kIndexerMaxVisibleTokens = static_cast<int>(kQsaMaxVisibleTokens);
 inline constexpr int kIndexerMaxBlocks        = kIndexerMaxVisibleTokens / 4;
 inline constexpr int kIndexerWindowQueries    = 64;
 inline constexpr int kIndexerPartition        = 4096;
