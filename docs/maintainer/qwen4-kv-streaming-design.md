@@ -134,3 +134,16 @@ K/V 约 21,760B）：512 blocks × 21,760B ≈ **11.1 MB/query/step**；4 lane �
   `qsa_prepare` 写 host / resident 写 slot、`qsa_layer` 的 indexer→resolve→sparse_gqa 接线仍未
   实现；目标未达成、goal active。
 
+## 8. round 6：并行向量化 host→device block 上传与吞吐测量
+
+- `kv_stream_upload_missed` 从单线程 reference 改为**每个 miss 一个 CTA ×256 线程**，按 `ctl[2]`
+  的 miss 数运行（grid=n_slots；超出 miss 的 CTA 立即返回，无需 host 读 ctl，可留在 capture）；
+  block_bytes 16B 对齐时走 `uint4` 向量复制，否则字节 loop。上传与 resolve 同一 stream 顺序执行。
+- 新增基准（`test_qsa_kv_stream_resolve.cu`）：2048 distinct 4-token blocks ×21,760B = **44.6MB**
+  pinned/mapped UVA host → device slots（等价于 4 lane×512 blocks/层×10 层的单步总传输预算），
+  20 次平均 **3.615 ms = 12.33 GB/s**（256B/byte-loop 版为 6.083ms/7.33GB/s）。
+  目标 per-lane 120–180 tok/s 的每步预算 5.5–8.3ms；纯上传 3.6ms，剩余 2–4.7ms 需要
+  attention/专家/并行 resolve 与上传重叠；这是后续性能核的关键约束。
+- 单测仍通过：`qsa_kv_stream_plan_test: ok`、`qsa_kv_stream_resolve_serial: ok (upload parity)`；
+  仍仅是单层/上传切片，host 4-token KV 池与 qsa_layer 接线未实现，goal active。
+

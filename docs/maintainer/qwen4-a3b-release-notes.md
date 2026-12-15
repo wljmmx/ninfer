@@ -408,3 +408,11 @@ extended the resolve parity test with a 4-block upload content check; test passe
 (`qsa_kv_stream_resolve_serial: ok (upload parity)`). Still a single-thread reference copy, not wired
 into the engine; independent-lane target remains unmet and goal active.
 
+## KV-stream parallel block upload slice (2026-12-15 round 6)
+
+`kv_stream_upload_missed` now launches one 256-thread CTA per possible miss slot and copies 16B
+aligned blocks with uint4 (byte fallback). Benchmark 2048 blocks × 21,760B = 44.6MB pinned UVA host
+→ device slots: **3.615 ms (12.33 GB/s)** vs 6.083 ms/7.33 GB/s byte loop. Target per-step budget is
+5.5–8.3 ms; upload alone is 3.6 ms, so performance kernel still needs overlap. Tests pass
+(plan ok / resolve upload parity). Host 4-token pool + engine wiring still pending; goal active.
+

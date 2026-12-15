@@ -103,14 +103,20 @@ __global__ void kv_stream_upload_missed_kernel(KvStreamDeviceMap map,
                                                const std::uint8_t* host_blocks_device,
                                                std::uint8_t* device_slots,
                                                std::uint64_t block_bytes) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) { return; }
-    const std::int32_t misses = map.ctl[2];
-    for (int k = 0; k < misses; ++k) {
-        const std::int32_t block = map.miss_block[k];
-        const std::int32_t slot  = map.miss_slot[k];
-        const auto* src = host_blocks_device + std::uint64_t(block) * block_bytes;
-        auto* dst = device_slots + std::uint64_t(slot) * block_bytes;
-        for (std::uint64_t i = 0; i < block_bytes; ++i) { dst[i] = src[i]; }
+    const std::int32_t k = blockIdx.x;
+    if (k >= map.ctl[2]) { return; }
+    const std::int32_t block = map.miss_block[k];
+    const std::int32_t slot  = map.miss_slot[k];
+    const auto* src = host_blocks_device + std::uint64_t(block) * block_bytes;
+    auto* dst = device_slots + std::uint64_t(slot) * block_bytes;
+    if ((block_bytes & 15U) == 0 && (reinterpret_cast<std::uintptr_t>(src) & 15U) == 0 &&
+        (reinterpret_cast<std::uintptr_t>(dst) & 15U) == 0) {
+        const auto* s4 = reinterpret_cast<const uint4*>(src);
+        auto* d4 = reinterpret_cast<uint4*>(dst);
+        const std::uint64_t n4 = block_bytes / 16U;
+        for (std::uint64_t i = threadIdx.x; i < n4; i += blockDim.x) { d4[i] = s4[i]; }
+    } else {
+        for (std::uint64_t i = threadIdx.x; i < block_bytes; i += blockDim.x) { dst[i] = src[i]; }
     }
 }
 
@@ -119,8 +125,10 @@ __global__ void kv_stream_upload_missed_kernel(KvStreamDeviceMap map,
 void kv_stream_upload_missed(const KvStreamDeviceMap& map, const std::uint8_t* host_blocks_device,
                              std::uint8_t* device_slots, std::uint64_t block_bytes,
                              cudaStream_t stream) {
-    kv_stream_upload_missed_kernel<<<1, 1, 0, stream>>>(map, host_blocks_device, device_slots,
-                                                       block_bytes);
+    // One CTA per possible miss slot; CTAs past ctl[2] return immediately. The kernel is launched
+    // with the known capacity so no host read of ctl[2] is needed and it can stay inside a capture.
+    kv_stream_upload_missed_kernel<<<static_cast<unsigned>(map.n_slots), 256, 0, stream>>>(
+        map, host_blocks_device, device_slots, block_bytes);
 }
 
 } // namespace ninfer::ops::detail::qsa

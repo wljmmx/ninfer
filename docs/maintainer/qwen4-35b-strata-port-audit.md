@@ -11029,3 +11029,11 @@ device slots；按 miss_block/miss_slot 复制 block_bytes，单线程 reference
 完全一致；构建通过，运行 `qsa_kv_stream_resolve_serial: ok (upload parity)`（exit 0）。仍未接引擎
 host 4-token pool、qsa_prepare/qsa_layer/CLOCK 性能核，目标未达成、goal active。
 
+### 313.5 并行向量化上传与 44.6MB/步基准（round 6）
+
+`kv_stream_upload_missed` 改为 grid=n_slots CTA×256 线程、`uint4` 16B 对齐向量 copy（尾部字节
+loop）；新增基准 2048 blocks×21,760B=44.6MB pinned UVA→device slots：20 次平均 **3.615 ms
+(12.33 GB/s)**，old byte-loop 6.083ms/7.33GB/s。目标 120–180 tok/s 步预算 5.5–8.3ms，上传占
+3.6ms，需与 attention/resolve 重叠；单测仍过（plan ok / resolve upload parity）。host 池/引擎接线
+未做，goal active。
+
