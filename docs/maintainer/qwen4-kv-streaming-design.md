@@ -941,3 +941,16 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 同轮 no-spec 256 输出为177.6 tok/s、TTFT95.7ms。**DFlash2 k6 单路短上下文已满足 ≥200 门槛**；
 但 MTP（full/optimized k3）仍远低于200，且262k~1m长上下文下 spec 性能尚未验证。
 另外 MTP full/optimized 在 strict默认下仍会 warmup FATAL（strict0才可启动），该缺陷仍待修。
+
+## 48. round 45：DFlash2 k6 单路78k长文 decode 212.7 tok/s（≥200）
+
+- 配置：c1、max_context262144、kv-capacity262144、rk4v4、streamed on、slots32768、prompt
+  78,004 tokens、max-new64、`--spec dflash2 --draft-tokens 6 --lm-head-draft`，默认strict。
+- 实测：startup5.53s；TTFT **17.9s**，total18.2s；prefill4.38k tok/s；**decode 212.7 tok/s**；
+  accepted **42/126 = 33.3%**；输出64 tokens正常。
+- 启动账：`[qsa-stream] layers=10 blocks_per_row=65536 n_blocks=65536 n_slots=32768
+  host_total=1360MiB slots=680MiB index=160MiB`；KV 4096/4096 pages resident、runtime652.8MiB；
+  `kv-tier` 日志显示WDDM evictable预算不足的警告（free2.04GiB下），但本run完成无错误。
+- 至此 DFlash2 k6 单路已在 **4k 短上下文 362.3 tok/s** 和 **78k 长上下文 212.7 tok/s** 两档
+  超过≥200；MTP（full/optimized k3）仍87–111 tok/s、默认strict warmup FATAL未修；1m/c2/c4/c8
+  spec 长稳未验；无MTP decode≥100 仍未达（c4/84k95、c8/32k76）。

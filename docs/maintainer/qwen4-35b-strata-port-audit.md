@@ -11453,3 +11453,13 @@ k12 173.2（44/201=21.9%）；MTP full k3 110.8（37/74=50.0%）；MTP optimized
 accepted204/302=67.5%、TTFT98.4ms、total804ms；no-spec同256输出177.6tok/s、TTFT95.7ms。
 => DFlash2 k6单路短上下文首次达到≥200；MTP仍低、默认strict下MTP warmup FATAL未修；
 262k~1m长上下文spec性能未验证。已记录设计§47。
+
+### 313.45 round45：DFlash2 k6 单路78k长文 212.7tok/s（≥200）
+
+c1/max_context262144/kv262144/streamed/slots32768、prompt78,004 tokens、max-new64、
+`--spec dflash2 --draft-tokens6 --lm-head-draft`默认strict：startup5.53s、TTFT17.9s、
+total18.2s、prefill4.38k、**decode212.7tok/s**、accepted42/126=33.3%、64输出正常。
+qsa-stream blocks_per_row65536,n_blocks65536,host1360MiB,slots680MiB,index160MiB；
+KV4096/4096 resident/runtime652.8MiB；日志有WDDM evictable预算不足warning但run完成无错误。
+=> DFlash2 k6单路在4k短(362.3)与78k长(212.7)两档均≥200。MTP仍低/warmup strict FATAL；
+1m/c2/c4/c8 spec长稳未验；无MTP≥100 c4/84k95、c8/32k76仍未达。
