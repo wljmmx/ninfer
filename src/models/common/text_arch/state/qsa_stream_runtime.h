@@ -19,7 +19,8 @@ namespace ninfer::models::text_arch {
 // index-key plane [global block][128 BF16] consumed by the streamed indexer.
 struct QsaStreamLayerRuntime {
     QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_t n_slots,
-                          std::uint64_t block_bytes, bool tiered = false);
+                          std::uint64_t block_bytes, bool tiered = false,
+                          std::uint64_t tier_window_blocks = 0);
     ~QsaStreamLayerRuntime();
 
     QsaStreamLayerRuntime(const QsaStreamLayerRuntime&) = delete;

@@ -28,25 +28,35 @@ std::int64_t env_positive(const char* name) {
     return static_cast<std::int64_t>(parsed);
 }
 
-std::uint64_t tier_window_blocks(std::uint64_t n_blocks) {
+std::uint64_t tier_window_blocks(std::uint64_t n_blocks, std::int32_t table_rows) {
+    (void)table_rows;
     const auto requested = env_positive("NINFER_QSA_HOST_TIER_WINDOW");
     if (requested > 0) return static_cast<std::uint64_t>(requested);
-    // Automatically cover the complete default 262k c4 geometry (262144 blocks total, 5.7GiB
-    // pinned across 10 layers, measured to fit). Larger geometries keep the bounded 32768 window;
-    // callers can opt into a larger window with NINFER_QSA_HOST_TIER_WINDOW when host memory allows
-    // (c8/1m with a 262144 window failed cudaHostAllocMapped).
-    return n_blocks <= 262144 ? n_blocks : 32768U;
+    // Automatically cover only the default 262k c4 geometry (262144 blocks total, 5.7GiB pinned
+    // across 10 layers, measured to fit). Larger geometries keep the bounded 32768 window: c4/1m
+    // with a 262144 window either failed the pinned mapping or failed warmup cudaMalloc.
+    if (n_blocks <= 262144) return n_blocks;
+    return 32768U;
+}
+
+std::uint64_t next_tier_window(std::uint64_t current) {
+    for (const std::uint64_t candidate : {std::uint64_t(262144), std::uint64_t(131072),
+                                          std::uint64_t(65536), std::uint64_t(32768)}) {
+        if (candidate < current) return candidate;
+    }
+    return 0;
 }
 
 } // namespace
 
 QsaStreamLayerRuntime::QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_t n_slots,
-                                             std::uint64_t block_bytes, bool tiered)
+                                             std::uint64_t block_bytes, bool tiered,
+                                             std::uint64_t tier_window_blocks)
     : host(tiered ? nullptr
                   : std::make_unique<ops::detail::qsa::KvStreamHostPool>(n_blocks, block_bytes)),
       host_tier(tiered ? std::make_unique<ops::detail::qsa::KvStreamHostTier>(
                              n_blocks, block_bytes,
-                             tier_window_blocks(n_blocks))
+                             tier_window_blocks)
                        : nullptr),
       state(std::make_unique<ops::detail::qsa::KvStreamDeviceState>(
           static_cast<std::int32_t>(n_blocks), n_slots, block_bytes)) {
@@ -112,9 +122,27 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
 
     layers_.reserve(indexed_layers);
     const bool host_tiered = env_positive("NINFER_QSA_HOST_TIER") > 0;
-    for (std::uint32_t layer = 0; layer < indexed_layers; ++layer)
-        layers_.push_back(std::make_unique<QsaStreamLayerRuntime>(
-            static_cast<std::uint64_t>(n_blocks_), n_slots_, block_bytes_, host_tiered));
+    std::uint64_t attempt_window = tier_window_blocks(static_cast<std::uint64_t>(n_blocks_), table_rows);
+    for (std::uint32_t layer = 0; layer < indexed_layers; ++layer) {
+        for (;;) {
+            try {
+                layers_.push_back(std::make_unique<QsaStreamLayerRuntime>(
+                    static_cast<std::uint64_t>(n_blocks_), n_slots_, block_bytes_, host_tiered,
+                    attempt_window));
+                break;
+            } catch (const std::exception& error) {
+                if (!host_tiered || attempt_window <= 32768) throw;
+                const std::uint64_t next = next_tier_window(attempt_window);
+                std::fprintf(stderr,
+                             "[qsa-stream] host-tier window=%llu failed on layer=%u (%s); "
+                             "retrying with window=%llu\n",
+                             static_cast<unsigned long long>(attempt_window), layer, error.what(),
+                             static_cast<unsigned long long>(next));
+                std::fflush(stderr);
+                attempt_window = next;
+            }
+        }
+    }
     std::fprintf(stderr,
                  "[qsa-stream] layers=%u blocks_per_row=%lld n_blocks=%lld n_slots=%d "
                  "block_bytes=%llu host_tiered=%d host_total_mib=%.1f slots_total_mib=%.1f index_total_mib=%.1f\n",

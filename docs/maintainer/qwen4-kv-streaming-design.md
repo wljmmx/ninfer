@@ -1224,3 +1224,18 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - c4/1m在window32768下仍可覆盖<=16k visible的direct fast path（已测16k），更大上下文会
   走host-driven fallback；需要真正的分层/分region窗口与更稳的host内存预算，而不是简单
   把window放大到262144。
+
+## 66. round 63：host-tier window 分配失败重试（显式大窗口降级）；c4/1m自动放大仍因warmup显存失败回退
+
+- `QsaStreamRuntime` 构造新增 window 分配 retry：若带 window 的
+  `QsaStreamLayerRuntime` 构造抛异常（典型 `cudaHostAllocMapped failed`），自动沿
+  262144→131072→65536→32768 降级并按层继续；只对 host tier 且 window>32768 生效，失败路径
+  打 `[qsa-stream] host-tier window=... failed ... retrying with window=...`。
+- 试验：把自动规则扩为 c2/c4 1m 也默认262144。一次启动 `cudaHostAllocMapped` 通过，但在
+  warmup `text/layers/1 prefill columns=1162: cudaMalloc failed: insufficient Device memory`
+  失败（说明5.7GiB host window映射/GPU压力仍影响后续warmup分配）；同配置另一次直接
+  `cudaHostAllocMapped failed`。故自动候选仍保持只对 n_blocks<=262144（c4/262k）放大，
+  大几何默认32768；显式 env window 仍可用，并受新增 retry 保护。
+- 验证：安全默认下 c4/1m host-tier/no-graph 启动 ready6.0s，`host_tiered=1 n_blocks=1048576`；
+  c4/1m `window=262144` 的资源不可靠（stalled/分配失败），仍需分region窗口而非单一大
+  pinned window。
