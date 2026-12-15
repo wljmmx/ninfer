@@ -1415,6 +1415,24 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
     导致海量按需请求/淘汰（c4/262k78k同窗口已完成但pager served达76–107万/layer）。
   - window8192+demand：运行>150s未完成，hostpin total升到约2.2–2.5s/layer，host CPU使用
     455%（退避前）；更大window仍不能消除同步等待。
-  - 结论：rolling/demand功能已验证，但性能受“prepare每层sync+deman上传大量请求/淘汰”串行链
-    限制；要达到1m可用必须去掉prepare sync（epoch/in-flight保护）并减少/批量pager事务，
-    或按需预取selected working set，不能只调window大小。
+- 结论：rolling/demand功能已验证，但性能受“prepare每层sync+deman上传大量请求/淘汰”串行链
+  限制；要达到1m可用必须去掉prepare sync（epoch/in-flight保护）并减少/批量pager事务，
+  或按需预取selected working set，不能只调window大小。
+
+## 78. round 72：尝试slot protection + 条件sync，去除prepare sync后decode严重回退，已回退
+
+- 实现尝试：
+  - `slot_protected_` 位图：hostpin prepare在mutex内 `pin_block_protected` 原子 pin并保护目标
+    slot；
+  - pager的`pin_block_pager`避开protected slots + state==2的GPU响应slot，避免evict正在拷贝的
+    block；
+  - `evictable_slots()`统计free+非保护+非响应slot；hostpin仅在
+    `new_needed + pager_reserve(256) > evictable_slots()`时sync+clear protection；pager在
+    “all slots in flight”时重试sleep20us。
+- 实测c4/8k window1024/demand：
+  - 第一版保护无预留时服务直接异常退出（连接远程关闭，log无FATAL——pager线程抛异常终止）；
+  - 加reserve/retry后4路8输出完成、文本连贯，但 **decode降到6.4–17.4tok/s**（此前window1024
+    demand/hostpin为~90–104tok/s）；decodewait达0.36–1.0s。保护把大量slots锁住，pager只能
+    在少数evictable slots上反复evict/flush/自旋重试，性能不可接受。
+- 该实验已全部回退到df8022a0d（qsa_layer/host_tier source checkout），并重建ninfer-serve。
+  结论：需要更好的epoch/region保护或批量pager协议，不能以逐slot protection+重试作为生产方案。
