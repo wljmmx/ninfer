@@ -363,3 +363,12 @@ benchmark（`test_qsa_kv_stream_resolve.cu`）：10 个 QSA 层，每层 2048 di
   下一步只剩：把 QSA 层真实 selection 接入 grouped resolve、完成 host/slot 写读接线，以及真实
   4×84k 独立长文压测/soak。
 
+## 24. round 22：`KvStreamHostPool` 在真实单层目标 geometry 下验证
+
+- 单测用 C++ `KvStreamHostPool(262144, 2176)`（4 lane×65,536 blocks ×2,176B = **570,425,344 B**，
+  约544MiB，即 Qwen4 262k 的每层 host 池）实际构造/写首尾字节/读回/析构，`n_blocks/block_bytes/
+  bytes/device_view` 断言通过；10 层合计5.704GB 的容量可行性已由 round19 的 cudart 分配实测覆盖。
+- 性能保持：realistic churn **0.804 ms**、grouped all-miss 4.235ms、warm 0.498ms、upload
+  3.572ms/12.48GB/s、serial resolve 0.880ms；全部 parity 测试 exit 0。
+- 仍未接 qsa_layer/host 写读；下一步进入 QSA execution 接线。
+

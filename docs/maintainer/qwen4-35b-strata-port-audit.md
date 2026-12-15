@@ -11149,3 +11149,8 @@ absent 项。相同 churn 基准 10层×1135 sel×240 new×n_slots2048：**0.808
 grouped all-miss 4.295ms、warm0.498ms、upload3.538ms/12.60GB/s、serial0.881ms；plan/resolve/grouped
 parity 全 exit0。仍未接 qsa_layer/host 写读，goal active。
 
+### 313.21 真实单层 host pool geometry 的 C++ 测试（round 22）
+
+`KvStreamHostPool(262144,2176)`（570,425,344B，Qwen4 262k 单层 host 池）构造/首尾写入/读出/析构通过；
+churn 0.804ms、grouped4.235ms、warm0.498ms、upload3.572ms；全部测试 exit0。仍未接 qsa_layer，goal active。
+

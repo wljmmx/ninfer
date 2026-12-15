@@ -271,6 +271,16 @@ int main() {
         for(int r=0;r<reps;++r) for(int l=0;l<nlayers;++l) cudaFree(di[r][l]);
         for(int l=0;l<nlayers;++l) cudaFree(dc[l]); cudaEventDestroy(e0); cudaEventDestroy(e1);
     }
+    // round 22: exercise KvStreamHostPool at the actual Qwen4 target geometry for one layer:
+    // 4 lanes x 65536 4-token blocks x 2176 B = 570,425,344 B (~544 MiB).
+    {
+        KvStreamHostPool big(262144, 2176);
+        assert(big.n_blocks() == 262144 && big.block_bytes() == 2176);
+        assert(big.bytes() == 570425344ULL);
+        big.block(0)[0] = 0x11; big.block(262143)[2175] = 0x22;
+        assert(big.data()[0] == 0x11 && big.block(262143)[2175] == 0x22);
+        assert(big.device_view() != nullptr);
+    }
     std::puts("qsa_kv_stream_resolve_serial: ok (upload parity)");
     return 0;
 }
