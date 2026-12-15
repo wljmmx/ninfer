@@ -689,3 +689,24 @@ TTFT **40.6/41.1/42.9/42.9s**，prefill **7.52–7.70k tok/s**，decode **95.2/9
 - 结论：c=8 **能启动并正确完成并发请求**（至少上述小/中上下文/短 prompt 配置无错误），但
   c8 长上下文配置下性能不可用；尚未测真正的 8×84k 独立长文，也未验证 c8 的 1h soak/decode
   目标。c4 的 ≥120 门槛亦未达；goal 仍 active。
+
+## 37. round 36：decode 缺口的量化归因（QSA streamed 本体无法单独解释 ≥120）
+
+fair 4×≥84k、max-new=64、auto（94.9–95.3 tok/s）的 server 日志给出每请求：
+`decodehost ≈ 358 ms`、`decodewait ≈ 308 ms`，即 64 token 的 decode 墙约 **666 ms →
+10.4 ms/token**（96 tok/s）。而 `NINFER_QSA_OP_TIMING` 长上下文分拆显示 streamed QSA 的
+每层 gqa 总开销 ~0.08–0.12 ms、单层 qsa-t total ~0.145 ms（含 prep/idx/gqa/tail），10 层合计
+约 **1.4–1.5 ms/token**（已含 timing 同步的诊断上界）。因此：
+
+- 即使把 streamed QSA 的 GPU/host 开销全部降为 0，理论上限也只是约
+  `10.4 - 1.45 = 8.95 ms/token ≈ 112 tok/s`，仍 < 120；
+- 缺口的更大头在非 QSA 的每 token host 路径（decodehost ~5.6 ms/token）与 GPU 等待
+  （decodewait ~4.8 ms/token），属于通用 engine/q4native 调度与 host expert/CUDA graph
+  overhead，不是 4-token slot kernel 能单独闭合的；
+- 已验证的 streamed QSA 开销已从最初 parallel resolver 前 ~4 ms/step 降到 ~1.4 ms/step；
+  继续只优化 QSA 最多带来 ~10% decode 提升（~95→~105），无法满足 per-lane≥120。
+
+结论：当前代码/配置下 per-lane decode≥120 **不是 QSA streamed 实现的局部缺陷**；若仍要求
+120，需要立项优化通用 decode host/GPU 路径（或调整验收目标）。其余 objective 项：单层/
+引擎 parity、10层4-lane真实4×≥84k prefill≥6k、1h soak、溢出安全 fallback 均已有证据。
+goal 保持 active（未满足 decode 性能门槛，不能宣称生产可用）。

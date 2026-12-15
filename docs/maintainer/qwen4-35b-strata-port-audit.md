@@ -11322,3 +11322,12 @@ per-lane decode≥120，且 streamed 24-id/PPL/dump 门禁未重跑；goal activ
   但 host3570MiB/slots680MiB/index420MiB、KV runtime1.13GiB；TTFT77.6–188.5s（部分 queue1m+），
   prefill170.9–337.7 tok/s，显存/内存压力下性能不可用。未测真正8×84k独立长文，也未测c8 soak；
   c4 的 decode≥120 仍未达，goal active。
+
+### 313.35 decode 缺口归因：QSA 开销仅 ~1.4ms/token，QSA-only 上限约 112 tok/s（round 36）
+
+fair4×≥84k max-new64（94.9–95.3 tok/s）日志：decodehost≈358ms、decodewait≈308ms / 64 token
+= **10.4ms/token**。长上下文 `NINFER_QSA_OP_TIMING`：单层 qsa-t total≈0.145ms（其中 gqa
+0.08–0.12ms），10 层仅 **~1.4–1.5ms/token**。即使 QSA 全零，上限≈8.95ms/token≈112 tok/s
+<120；缺口主要来自通用 engine/q4native 的每 token host（~5.6ms）与 GPU 等待（~4.8ms）。
+因此 per-lane120 不是 streamed QSA 的局部缺陷，需要单独的通用 decode 路径优化或调整验收目标；
+其余 objective 项（parity、prefill≥6k@真实4×≥84k、1h soak PASS、溢出安全）已有证据；goal active。
