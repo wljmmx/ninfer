@@ -11045,3 +11045,10 @@ loop）；新增基准 2048 blocks×21,760B=44.6MB pinned UVA→device slots：2
 `qsa_kv_stream_resolve_serial: ok (upload parity)`。仍未挂到 PagedKVCache/qsa_prepare/qsa_layer；
 goal active。
 
+### 313.7 KvStreamDeviceState RAII（round 8）
+
+`kv_stream.{h,cu}` 新增 `KvStreamDeviceState`（拥有 per-layer page_table/slot_block/ref/stamp/
+seen_stamp/ctl/miss arrays + n_slots×block_bytes slots，reset 冷态，RAII 移动/析构）；单测追加
+16 blocks/4 slots 冷态断言，resolve/upload parity/benchmark 一起通过（3.651ms/12.21GB/s）。
+QSA execution/PagedKVCache/写路径接线仍未做，goal active。
+

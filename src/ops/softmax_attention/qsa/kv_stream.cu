@@ -180,3 +180,62 @@ KvStreamHostPool& KvStreamHostPool::operator=(KvStreamHostPool&& other) noexcept
 
 } // namespace ninfer::ops::detail::qsa
 
+namespace ninfer::ops::detail::qsa {
+
+KvStreamDeviceState::KvStreamDeviceState(std::int32_t n_blocks, std::int32_t n_slots,
+                                         std::uint64_t block_bytes)
+    : block_bytes_(block_bytes) {
+    if (n_blocks <= 0 || n_slots <= 0 || n_slots > n_blocks || block_bytes == 0) {
+        throw std::invalid_argument("kv stream device state: invalid geometry");
+    }
+    map_.n_blocks = n_blocks;
+    map_.n_slots  = n_slots;
+    const std::size_t nb = std::size_t(n_blocks), ns = std::size_t(n_slots);
+    auto alloc = [](std::int32_t** p, std::size_t count) {
+        if (cudaMalloc(reinterpret_cast<void**>(p), count * sizeof(std::int32_t)) != cudaSuccess) {
+            throw std::runtime_error("kv stream device state: cudaMalloc map failed");
+        }
+    };
+    alloc(&map_.page_table, nb); alloc(&map_.slot_block, ns); alloc(&map_.slot_ref, ns);
+    alloc(&map_.slot_stamp, ns); alloc(&map_.seen_stamp, nb); alloc(&map_.ctl, 8);
+    alloc(&map_.miss_block, ns); alloc(&map_.miss_slot, ns);
+    if (cudaMalloc(reinterpret_cast<void**>(&slots_), std::size_t(n_slots) * block_bytes) != cudaSuccess) {
+        throw std::runtime_error("kv stream device state: cudaMalloc slots failed");
+    }
+    reset(nullptr);
+}
+
+KvStreamDeviceState::~KvStreamDeviceState() {
+    auto free_one = [](void* p) { if (p != nullptr) { (void)cudaFree(p); } };
+    free_one(map_.page_table); free_one(map_.slot_block); free_one(map_.slot_ref);
+    free_one(map_.slot_stamp); free_one(map_.seen_stamp); free_one(map_.ctl);
+    free_one(map_.miss_block); free_one(map_.miss_slot); free_one(slots_);
+}
+
+KvStreamDeviceState::KvStreamDeviceState(KvStreamDeviceState&& other) noexcept
+    : map_(other.map_), slots_(other.slots_), block_bytes_(other.block_bytes_) {
+    other.map_ = {};
+    other.slots_ = nullptr;
+    other.block_bytes_ = 0;
+}
+
+KvStreamDeviceState& KvStreamDeviceState::operator=(KvStreamDeviceState&& other) noexcept {
+    if (this != &other) {
+        this->~KvStreamDeviceState();
+        new (this) KvStreamDeviceState(std::move(other));
+    }
+    return *this;
+}
+
+void KvStreamDeviceState::reset(cudaStream_t stream) {
+    const std::int32_t n_blocks = map_.n_blocks, n_slots = map_.n_slots;
+    (void)cudaMemsetAsync(map_.page_table, 0xFF, std::size_t(n_blocks) * 4, stream);
+    (void)cudaMemsetAsync(map_.slot_block, 0xFF, std::size_t(n_slots) * 4, stream);
+    (void)cudaMemsetAsync(map_.slot_ref, 0, std::size_t(n_slots) * 4, stream);
+    (void)cudaMemsetAsync(map_.slot_stamp, 0, std::size_t(n_slots) * 4, stream);
+    (void)cudaMemsetAsync(map_.seen_stamp, 0, std::size_t(n_blocks) * 4, stream);
+    (void)cudaMemsetAsync(map_.ctl, 0, 8 * 4, stream);
+}
+
+} // namespace ninfer::ops::detail::qsa
+

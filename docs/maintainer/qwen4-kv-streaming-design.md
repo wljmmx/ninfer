@@ -160,3 +160,16 @@ K/V 约 21,760B）：512 blocks × 21,760B ≈ **11.1 MB/query/step**；4 lane �
 - 尚未接入 `PagedKVCache`/`qsa_prepare`/`qsa_layer`；下一步把 host pool 挂到 QSA execution 并将
   selection→resolve→upload→sparse_gqa 串起来（先用单层测试验证 attention 数值 parity）。goal active。
 
+## 10. round 8：`KvStreamDeviceState` RAII（per-layer 设备 map + slots）
+
+- `kv_stream.h/cu` 新增 `KvStreamDeviceState(n_blocks, n_slots, block_bytes)`：
+  cudaMalloc 拥有 page_table[n_blocks]、slot_block/slot_ref/slot_stamp/miss_block/miss_slot[n_slots]、
+  seen_stamp[n_blocks]、ctl[8] 与 n_slots×block_bytes 的设备 K/V slot 存储；`map()` 返回
+  `KvStreamDeviceMap`，`slots()`、`reset(stream)` 把 page_table/slot_block 置 -1、ref/stamp/seen/ctl 清零；
+  RAII 移动/析构释放全部 allocation。这是 `qsa_layer` 每个 indexed 层将持有的设备半边。
+- 单测追加 16 blocks/4 slots/64B 的 `KvStreamDeviceState` 冷态断言（page_table/slot_block=-1，
+  ctl=0，slots 非空），与之前的 resolve/upload/benchmark 一起通过：
+  `upload 2048 blocks x 21760B: 3.651 ms (12.21 GB/s)`、
+  `qsa_kv_stream_resolve_serial: ok (upload parity)`（exit 0）。
+- 仍未接入 QSA execution / PagedKVCache / host prepare 写路径；goal active。
+

@@ -108,6 +108,19 @@ int main() {
         std::printf("upload 2048 blocks x 21760B: %.3f ms (%.2f GB/s)\n", elapsed_ms, (double(nb)*bb)/(elapsed_ms*1e6));
         cudaEventDestroy(e0); cudaEventDestroy(e1); cudaFree(ds); cudaFree(pt); cudaFree(sb); cudaFree(sr); cudaFree(ss); cudaFree(seen); cudaFree(ctl); cudaFree(mb); cudaFree(ms); cudaFree(di); cudaFree(dc);
     }
+    // round 8: RAII device state owns map arrays + slots and resets to cold state.
+    {
+        KvStreamDeviceState st(16, 4, 64);
+        auto m = st.map();
+        std::vector<std::int32_t> hpt(16), hsb(4), hctl(8);
+        CK(cudaMemcpy(hpt.data(), m.page_table, 16 * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hsb.data(), m.slot_block, 4 * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hctl.data(), m.ctl, 8 * 4, cudaMemcpyDeviceToHost));
+        for (int i = 0; i < 16; ++i) assert(hpt[i] == -1);
+        for (int i = 0; i < 4; ++i) assert(hsb[i] == -1);
+        for (int i = 0; i < 8; ++i) assert(hctl[i] == 0);
+        assert(st.n_slots() == 4 && st.block_bytes() == 64 && st.slots() != nullptr);
+    }
     std::puts("qsa_kv_stream_resolve_serial: ok (upload parity)");
     return 0;
 }

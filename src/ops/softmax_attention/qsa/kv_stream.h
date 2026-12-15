@@ -68,4 +68,31 @@ private:
     std::uint64_t block_bytes_ = 0;
 };
 
+
+// RAII owner of one layer's device half of the 4-token KV stream: page_table/slot_block/slot_ref/
+// slot_stamp/seen_stamp/ctl/miss arrays plus the n_slots x block_bytes device K/V slot storage.
+// `reset()` puts the residency map in the cold state (all slots free, ctl zero). This is the object
+// qsa_layer will hold per indexed layer; the host authority is `KvStreamHostPool`.
+class KvStreamDeviceState {
+public:
+    KvStreamDeviceState(std::int32_t n_blocks, std::int32_t n_slots, std::uint64_t block_bytes);
+    ~KvStreamDeviceState();
+    KvStreamDeviceState(const KvStreamDeviceState&)            = delete;
+    KvStreamDeviceState& operator=(const KvStreamDeviceState&) = delete;
+    KvStreamDeviceState(KvStreamDeviceState&&) noexcept;
+    KvStreamDeviceState& operator=(KvStreamDeviceState&&) noexcept;
+
+    [[nodiscard]] KvStreamDeviceMap map() const noexcept { return map_; }
+    [[nodiscard]] std::uint8_t* slots() noexcept { return slots_; }
+    [[nodiscard]] const std::uint8_t* slots() const noexcept { return slots_; }
+    [[nodiscard]] std::int32_t n_slots() const noexcept { return map_.n_slots; }
+    [[nodiscard]] std::uint64_t block_bytes() const noexcept { return block_bytes_; }
+    void reset(cudaStream_t stream = nullptr);
+
+private:
+    KvStreamDeviceMap map_{};
+    std::uint8_t* slots_ = nullptr;
+    std::uint64_t block_bytes_ = 0;
+};
+
 } // namespace ninfer::ops::detail::qsa

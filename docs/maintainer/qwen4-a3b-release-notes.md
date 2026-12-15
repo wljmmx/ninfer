@@ -423,3 +423,9 @@ in `src/ops/softmax_attention/qsa/kv_stream.{h,cu}`; upload benchmark now uses i
 write view and device view share the allocation: 3.610 ms / 12.34 GB/s for 44.6 MB, parity test
 passes. Not yet wired into PagedKVCache/qsa_prepare/qsa_layer; goal active.
 
+## KV-stream device state RAII (2026-12-15 round 8)
+
+Added `KvStreamDeviceState` (per-layer device page_table/slot maps/ctl/miss arrays + slot K/V buffer,
+cold reset, RAII). Test adds cold-state assertions; resolve/upload parity + 44.6MB benchmark pass
+(3.651 ms / 12.21 GB/s). Still not wired into QSA execution/PagedKVCache; goal active.
+
