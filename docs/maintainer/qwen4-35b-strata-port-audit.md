@@ -11408,3 +11408,15 @@ qsa_index_绑定；qsa_layer non-streamed分支才访问它。释放重复显存
 仍未解决：c8/1m host pool43.5GiB pinned超限，需host分层/可分页；c2/c4/1m仅短生成启动，
 未做真实1m长文/长稳；GPU index c4/1m2.5GiB、c8/1m5GiB未压缩/分页。next: host pool paging+
 index压缩。
+
+### 313.41 round40：c8/1m host-pool仍失败；managed尝试失败回退；c4/1m 16k预填极慢
+
+- c8/1m，即使 slots=4096，仍在 runtime 阶段 `kv stream host pool: cudaHostAllocMapped failed`；
+  free RAM42.1GiB vs host_total43520MiB，确认是主机 pinned/容量问题，不是slots/GPU index。
+- 临时env-gated `NINFER_QSA_HOST_MANAGED=1`（cudaMallocManaged替代cudaHostAllocMapped）尝试：
+  c8/1m 48s后仍 `cudaMallocManaged failed`；实验代码已回退（kv_stream.h/.cu checkout），负结果。
+- c4/1m（已能启动）跑4路约16k-token prompts：启动20.1s；prefill每30s才2048 token
+  (`throughput prefill~409tok/s (2048tok)`+`[hang] no scheduling pass for20s`+`[prefill-reject]`),
+  有效聚合~68tok/s，5分钟未完成已中止。证明1m visible envelope使indexer(columns262144)每chunk
+  扫描/workspace代价不可接受；TTFT放宽也不可用，必须压缩/分块/层次化indexer。
+- next：host KV分层/分页窗口；index keys压缩+分块扫描；不能只扩ceiling。

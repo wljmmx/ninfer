@@ -855,3 +855,21 @@ goal 保持 active（未满足 decode 性能门槛，不能宣称生产可用）
 - 尚未解决：c8/1m 的 host pool43.5GiB pinned 仍超当前主机 free/limit（需 host 分层/可分页
   窗口）；c2/c4/1m 只做了短生成启动验证，尚未做真实1m长文 prefill/decode/长稳；GPU index
   c4/1m 2.5GiB、c8/1m5GiB 尚未压缩/分页。下一步仍是 host pool paging + index压缩。
+
+## 43. round 40：c8/1m host pool 失败定位（非 slots）；managed host内存尝试失败；c4/1m 16k预填暴露 1m envelope 的索引开销
+
+- c8/1m（env visible=1m, max_context1m, kvcap8,388,608）启动：即使把 slots 降到4096，仍在
+  runtime 阶段 `kv stream host pool: cudaHostAllocMapped failed`；free RAM 42.1GiB，而
+  host_total=43520MiB，确认不是 slots/索引显存，而是全量 pinned host pool 超过主机 pinned/可用内存。
+- 试过 env-gated `NINFER_QSA_HOST_MANAGED=1`（把 host pool 改为 cudaMallocManaged，保持同一
+  UVA 线性视图）：c8/1m 启动约48s后仍 `cudaMallocManaged failed`；c4 未再验证。该实验代码
+  已回退（git checkout kv_stream.h/.cu），不留在产品路径，属于负结果：managed 无法解决43.5GiB
+  主机侧容量问题。
+- c4/1m 配置（已可用启动）跑4路约16k-token prompt（64000 chars）：启动20.1s；
+  prefill 日志每30s才完成2048 token，`throughput | prefill ~409 tok/s (2048 tok)` 后紧跟
+  20s `[hang] no scheduling pass for 20s | phase=prefill step` 和 `[prefill-reject] batch a=1 b=4`，
+  有效聚合仅约68 tok/s；5分钟仍未完成16k prompt，已中止。说明1m visible envelope 让 indexer
+  workspace/扫描代价（columns262144）在 prefill 每个chunk都巨大，即使TTFT放宽也不可用；
+  必须对 indexer 做分块/层次化/压缩索引，不能只扩 ceiling。
+- 下一步架构拆解：host KV 不能全量 pinned（需 host 分层/分页窗口），index keys 必须压缩+分块
+  扫描（GPU5GiB at c8/1m BF16不可容纳，且1m envelope扫描耗时不可接受）。
