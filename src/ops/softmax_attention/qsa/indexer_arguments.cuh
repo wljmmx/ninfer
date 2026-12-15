@@ -15,6 +15,9 @@ struct IndexerArguments {
     std::uint64_t* candidates;
     std::int32_t *ids, *counts;
     int tokens, batch, begin, width, columns, partitions, selected;
+    // Streamed index cache only: number of 4-token key blocks in one table row. The legacy paged
+    // route resolves its physical page through `tables` and leaves this field unused.
+    std::int64_t blocks_per_row = 0;
 
     __device__ std::int64_t column(int slot) const {
         return begin + slot % width + std::int64_t(slot / width) * tokens;
@@ -28,6 +31,19 @@ struct IndexerArguments {
     __device__ const __nv_bfloat16* key(int b, int g) const {
         const int page = tables[g / 16 + std::int64_t(table_rows[b]) * table_stride];
         return keys + (g % 16) * key_row_stride + std::int64_t(page) * key_page_stride;
+    }
+
+    // One block is a feature-contiguous BF16 row of 128 values. Streamed keys have no page table:
+    // table rows are independent address spaces and block g is already the 4-token block ordinal.
+    template <bool Streamed>
+    __device__ const __nv_bfloat16* key_at(int b, int g) const {
+        if constexpr (Streamed) {
+            const std::int64_t block =
+                std::int64_t(table_rows[b]) * blocks_per_row + std::int64_t(g);
+            return keys + block * 128;
+        } else {
+            return key(b, g);
+        }
     }
 };
 

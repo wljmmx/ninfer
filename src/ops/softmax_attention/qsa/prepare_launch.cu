@@ -1,6 +1,7 @@
 #include "ops/softmax_attention/qsa/launch.h"
 #include "ops/softmax_attention/qsa/prepare_kernel.cuh"
 #include "ops/softmax_attention/qsa/storage.h"
+#include "ops/softmax_attention/qsa/sparse_gqa_stream.h"
 
 #include <array>
 #include <cmath>
@@ -103,6 +104,71 @@ PrepareArguments prepare_arguments(const QsaProjectionView& p, const QsaPrepareP
     return a;
 }
 
+PrepareArguments prepare_stream_arguments(const QsaProjectionView& p,
+                                          const QsaPrepareParameters& params,
+                                          const QsaBatchView& batch, const Tensor& rope,
+                                          const QsaTailStateView& before,
+                                          const QsaPrepareStreamCache& cache,
+                                          QsaRawRecordWriteView records, Tensor& q,
+                                          Tensor& iq) {
+    PrepareArguments a{};
+    const auto bf = [](const Tensor& t) {
+        return static_cast<const __nv_bfloat16*>(t.data);
+    };
+    const auto i32 = [](const Tensor& t) {
+        return static_cast<const std::int32_t*>(t.data);
+    };
+    a.q = bf(p.query);
+    a.k = bf(p.key);
+    a.v = bf(p.value);
+    a.iq = bf(p.index_query);
+    a.ik = bf(p.index_key);
+    a.wq = bf(params.query_norm);
+    a.wk = bf(params.key_norm);
+    a.wiq = bf(params.index_query_norm);
+    a.wik = bf(params.index_key_norm);
+    a.out_q = static_cast<__nv_bfloat16*>(q.data);
+    a.out_iq = static_cast<__nv_bfloat16*>(iq.data);
+    a.positions = i32(batch.positions);
+    a.rope = i32(rope);
+    a.valid = i32(batch.valid_columns);
+    a.table_rows = i32(batch.table_rows);
+    a.slots = i32(before.slots);
+    a.offsets = i32(records.offsets);
+    a.tail = prepare_columns<const __nv_bfloat16>(before.raw_keys);
+    a.first_rope = prepare_columns<const std::int32_t>(before.first_rope);
+    a.raw_records = prepare_columns<__nv_bfloat16>(records.raw_keys);
+    a.rope_records = prepare_columns<std::int32_t>(records.rope_positions);
+    a.tokens = p.query.ne[2];
+    a.batch = p.query.ne[3];
+    a.axes = rope.ne[1];
+    a.kv_heads = p.key.ne[1];
+    a.query_heads = p.query.ne[1];
+    a.epsilon = params.rms_epsilon;
+    for (int i = 0; i < 32; ++i)
+        a.frequency[i] = std::pow(double(params.rope_theta), -double(i) / 32);
+    a.e8_dump_row = -1;
+    a.e8_dump_plane = -1;
+    a.e8_dump_head = -1;
+    a.v_trace_t = -1;
+    a.v_trace_head = -1;
+    if (const char* row = std::getenv("NINFER_QSA_E8_ROW"); row != nullptr)
+        a.e8_dump_row = std::atoi(row);
+    if (const char* plane = std::getenv("NINFER_QSA_E8_PLANE"); plane != nullptr)
+        a.e8_dump_plane = std::atoi(plane);
+    if (const char* head = std::getenv("NINFER_QSA_E8_HEAD"); head != nullptr)
+        a.e8_dump_head = std::atoi(head);
+    if (const char* dump = std::getenv("NINFER_QSA_E8_DUMP"); dump != nullptr && *dump != '\0')
+        a.e8_dump = 1;
+    a.stream_host_blocks = cache.host_blocks;
+    a.stream_slots = cache.device_slots;
+    a.stream_slot_table = cache.slot_table;
+    a.stream_index_keys = reinterpret_cast<__nv_bfloat16*>(cache.index_keys);
+    a.stream_blocks_per_row = cache.blocks_per_row;
+    a.stream_layout = sparse_gqa_stream_layout(cache.storage, cache.num_kv_heads);
+    return a;
+}
+
 template <KvCacheStorage Storage, bool BoundedPhase, bool VectorWeights, int QueryHeads,
           int KvHeads>
 void submit(const PrepareArguments& args, cudaStream_t stream) {
@@ -115,6 +181,47 @@ void submit(const PrepareArguments& args, cudaStream_t stream) {
     else
         prepare_kernel<Storage, BoundedPhase, VectorWeights, false, QueryHeads, KvHeads>
             <<<dim3(args.tokens, args.batch, groups), 128, 0, stream>>>(args);
+}
+
+template <KvCacheStorage Storage, bool BoundedPhase, bool VectorWeights, int QueryHeads,
+          int KvHeads>
+void submit_streamed(const PrepareArguments& args, cudaStream_t stream) {
+    constexpr int groups = PrepareGeometry<QueryHeads, KvHeads>::groups;
+    if (std::int64_t(args.tokens) * args.batch <= 320)
+        prepare_kernel<Storage, BoundedPhase, VectorWeights, true, QueryHeads, KvHeads, true>
+            <<<dim3(args.tokens * groups, args.batch), 128, 0, stream>>>(args);
+    else
+        prepare_kernel<Storage, BoundedPhase, VectorWeights, false, QueryHeads, KvHeads, true>
+            <<<dim3(args.tokens, args.batch, groups), 128, 0, stream>>>(args);
+}
+
+template <KvCacheStorage Storage, int QueryHeads, int KvHeads>
+void dispatch_geometry_streamed(const PrepareArguments& args, float theta, cudaStream_t stream) {
+    const bool vector_weights = reinterpret_cast<std::uintptr_t>(args.wq) % 16 == 0 &&
+                                reinterpret_cast<std::uintptr_t>(args.wiq) % 8 == 0;
+    if (theta >= 1) {
+        if (vector_weights)
+            submit_streamed<Storage, true, true, QueryHeads, KvHeads>(args, stream);
+        else
+            submit_streamed<Storage, true, false, QueryHeads, KvHeads>(args, stream);
+    } else {
+        if (vector_weights)
+            submit_streamed<Storage, false, true, QueryHeads, KvHeads>(args, stream);
+        else
+            submit_streamed<Storage, false, false, QueryHeads, KvHeads>(args, stream);
+    }
+}
+
+template <KvCacheStorage Storage>
+void dispatch_streamed(const PrepareArguments& args, float theta, cudaStream_t stream) {
+    if (args.kv_heads == 1 && args.query_heads == 12)
+        dispatch_geometry_streamed<Storage, 12, 1>(args, theta, stream);
+    else if (args.kv_heads == 2 && args.query_heads == 16)
+        dispatch_geometry_streamed<Storage, 16, 2>(args, theta, stream);
+    else if (args.kv_heads == 2 && args.query_heads == 24)
+        dispatch_geometry_streamed<Storage, 24, 2>(args, theta, stream);
+    else
+        throw std::invalid_argument("qsa_prepare_streamed: unsupported head geometry");
 }
 
 template <KvCacheStorage Storage, int QueryHeads, int KvHeads>
@@ -344,6 +451,37 @@ void launch_prepare(const QsaProjectionView& projected, const QsaPrepareParamete
     CUDA_CHECK(cudaGetLastError());
     e8_trace_flush(sink, execution.stream);
     v_trace_flush(v_sink, execution.stream);
+}
+
+void launch_prepare_streamed(const QsaProjectionView& projected,
+                             const QsaPrepareParameters& parameters, const QsaBatchView& batch,
+                             const Tensor& rope_positions, const QsaTailStateView& before,
+                             const QsaPrepareStreamCache& cache, QsaRawRecordWriteView records,
+                             Tensor& query, Tensor& index_query, DeviceExecutionView execution) {
+    auto args = prepare_stream_arguments(projected, parameters, batch, rope_positions, before,
+                                         cache, records, query, index_query);
+    if (const char* entry = std::getenv("NINFER_QSA_PREP_ENTRY");
+        entry != nullptr && *entry != '0') {
+        void* counter = nullptr;
+        CUDA_CHECK(cudaGetSymbolAddress(&counter, g_prep_entry_count));
+        args.prep_entry_count = static_cast<int*>(counter);
+        args.prep_entry_n = 8;
+        if (const char* n = std::getenv("NINFER_QSA_PREP_ENTRY_N"); n != nullptr)
+            args.prep_entry_n = std::atoi(n);
+    }
+    switch (cache.storage) {
+    case KvCacheStorage::BFloat16:
+        dispatch_streamed<KvCacheStorage::BFloat16>(args, parameters.rope_theta, execution.stream);
+        break;
+    case KvCacheStorage::RotatedInt4KeyInt4ValueGroup64:
+        dispatch_streamed<KvCacheStorage::RotatedInt4KeyInt4ValueGroup64>(
+            args, parameters.rope_theta, execution.stream);
+        break;
+    default:
+        throw std::invalid_argument(
+            "qsa_prepare_streamed: streamed prepare fork does not implement this KV storage");
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace ninfer::ops::detail::qsa

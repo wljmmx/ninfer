@@ -112,6 +112,20 @@ struct QsaCacheView {
     QsaIndexCacheView index;
 };
 
+// Streamed prepare fork: main K/V/scales go to the authoritative pinned host 4-token blocks and,
+// for currently resident blocks, through to the matching device slots. Index keys go directly to
+// a GPU-resident [block][128] BF16 pool. All pointers are Device-visible; slot_table/device_slots
+// may both be null when there is no write-through target.
+struct QsaPrepareStreamCache {
+    KvCacheStorage storage = KvCacheStorage::BFloat16;
+    std::int32_t num_kv_heads = 0;
+    std::int64_t blocks_per_row = 0;
+    std::uint8_t* host_blocks = nullptr;
+    std::uint8_t* device_slots = nullptr;
+    const std::int32_t* slot_table = nullptr;
+    std::uint8_t* index_keys = nullptr;
+};
+
 struct QsaRawRecordWriteView {
     Tensor raw_keys;       // BF16 [128,R,B].
     Tensor rope_positions; // I32 [3,R,B].
@@ -180,6 +194,19 @@ struct QsaIndexerExecutionEnvelope {
 void qsa_indexer(const Tensor& index_query, const QsaIndexCacheView& cache,
                  const QsaBatchView& batch, QsaIndexerExecutionEnvelope envelope,
                  WorkspaceArena& workspace, QsaBlockSelection& out, DeviceExecutionView execution);
+
+// Streamed QSA indexer: index keys are stored directly per 4-token block, without a page table.
+// `keys` points to Device BF16 [rows * blocks_per_row][128] and `blocks_per_row` is the fixed row
+// stride (>= ceil(max_visible_tokens / 4)). Indexing reads only complete historical blocks.
+struct QsaIndexerStreamCache {
+    const std::uint8_t* keys = nullptr;
+    std::int64_t blocks_per_row = 0;
+};
+
+void qsa_indexer_streamed(const Tensor& index_query, const QsaIndexerStreamCache& cache,
+                          const QsaBatchView& batch, QsaIndexerExecutionEnvelope envelope,
+                          WorkspaceArena& workspace, QsaBlockSelection& out,
+                          DeviceExecutionView execution);
 
 struct QsaSparseGqaExecutionEnvelope {
     // Host-known upper bound on p+1 over live queries. Zero permits only inert queries.
@@ -276,6 +303,12 @@ void qsa_sparse_gqa_streamed(const Tensor& query, const Tensor& output_gate,
                              const QsaBlockSelection& selected,
                              QsaSparseGqaExecutionEnvelope envelope, WorkspaceArena& workspace,
                              Tensor& out, DeviceExecutionView execution);
+
+void qsa_prepare_streamed(const QsaProjectionView& projected,
+                          const QsaPrepareParameters& parameters, const QsaBatchView& batch,
+                          const Tensor& rope_positions, const QsaTailStateView& before,
+                          const QsaPrepareStreamCache& cache, QsaRawRecordWriteView records,
+                          Tensor& query, Tensor& index_query, DeviceExecutionView execution);
 
 /**
  * Op: qsa_prepare

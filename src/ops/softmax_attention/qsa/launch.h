@@ -17,6 +17,12 @@ void launch_prepare(const QsaProjectionView& projected, const QsaPrepareParamete
                     QsaRawRecordWriteView records, Tensor& query, Tensor& index_query,
                     DeviceExecutionView execution);
 
+void launch_prepare_streamed(const QsaProjectionView& projected,
+                             const QsaPrepareParameters& parameters, const QsaBatchView& batch,
+                             const Tensor& rope_positions, const QsaTailStateView& before,
+                             const QsaPrepareStreamCache& cache, QsaRawRecordWriteView records,
+                             Tensor& query, Tensor& index_query, DeviceExecutionView execution);
+
 void launch_tail_extract(const QsaTailStateView& before, const QsaRawRecordReadView& records,
                          const Tensor& accepted, QsaTailStateView after,
                          DeviceExecutionView execution);

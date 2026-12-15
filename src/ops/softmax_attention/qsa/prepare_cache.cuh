@@ -331,4 +331,96 @@ __device__ __forceinline__ void prepare_kv(const PrepareArguments& a, int head, 
     }
 }
 
+// Streamed main-cache writer: always writes the authoritative pinned host 4-token block and, when
+// the block is currently resident, refreshes the same slot so a later hit cannot observe a stale
+// partial block. The encoded byte layout comes from PrepareArguments::stream_layout, the exact
+// layout consumed by the streamed sparse-GQA kernel. Query/index-key normalization stays in the
+// original prepare tasks; this function only forks the main-cache destination.
+template <KvCacheStorage Storage, int KvHeads>
+__device__ __forceinline__ void prepare_kv_streamed(const PrepareArguments& a, int head, int t,
+                                                    int b, int lane, float2 sc,
+                                                    float* scratch = nullptr) {
+    const auto m = t + std::int64_t(b) * a.tokens;
+    const int p = a.positions[m];
+    if (a.prep_entry_count != nullptr && lane == 0) {
+        const int slot = atomicAdd(a.prep_entry_count, 1);
+        if (slot < a.prep_entry_n)
+            printf("[prep-stream] t=%d head=%d live=%d tokens=%d batch=%d m=%lld p=%d valid=%d\n",
+                   t, head, int(t < a.valid[b]), a.tokens, a.batch, (long long)m, p, a.valid[b]);
+    }
+    const int row = a.table_rows[b], within = p & 3;
+    const std::int64_t block = std::int64_t(row) * a.stream_blocks_per_row + (p >> 2);
+    const auto& l = a.stream_layout;
+    std::uint8_t* host = a.stream_host_blocks + block * l.block_bytes;
+    std::uint8_t* slot = nullptr;
+    if (a.stream_slot_table != nullptr && a.stream_slots != nullptr) {
+        const int physical = a.stream_slot_table[block];
+        if (physical >= 0) slot = a.stream_slots + std::int64_t(physical) * l.block_bytes;
+    }
+    const auto key_at = [&](std::uint8_t* base) {
+        return base + l.key_offset + std::int64_t(head) * l.key_head +
+               std::int64_t(within) * l.key_row;
+    };
+    const auto value_at = [&](std::uint8_t* base) {
+        return base + l.value_offset + std::int64_t(head) * l.value_head +
+               std::int64_t(within) * l.value_row;
+    };
+    const auto key_scale_at = [&](std::uint8_t* base) {
+        return base + l.key_scale_offset + std::int64_t(head) * l.key_scale_head +
+               std::int64_t(within) * l.key_scale_row;
+    };
+    const auto value_scale_at = [&](std::uint8_t* base) {
+        return base + l.value_scale_offset + std::int64_t(head) * l.value_scale_head +
+               std::int64_t(within) * l.value_scale_row;
+    };
+    const auto* raw_key   = a.k + (m * KvHeads + head) * 256;
+    const auto* raw_value = a.v + (m * KvHeads + head) * 256;
+    if constexpr (Storage == KvCacheStorage::BFloat16) {
+        const auto write = [&](std::uint8_t* base) {
+            prepare_head<256>(raw_key, a.wk, reinterpret_cast<__nv_bfloat16*>(key_at(base)),
+                              a.epsilon, sc, lane);
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                reinterpret_cast<__half*>(value_at(base))[lane + 32 * j] =
+                    __float2half_rn(__bfloat162float(raw_value[lane + 32 * j]));
+        };
+        write(host);
+        if (slot != nullptr) write(slot);
+    } else {
+        float values[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) values[j] = __bfloat162float(raw_key[lane + 32 * j]);
+        norm_rotate<256>(values, a.wk, a.epsilon, sc, lane);
+        normalized_hadamard_d256_inplace(values, lane);
+        constexpr auto key_storage =
+            Storage == KvCacheStorage::Fp8KeyNvfp4Value ? KvCacheStorage::Fp8E4M3Row256 : Storage;
+        constexpr auto value_storage =
+            Storage == KvCacheStorage::Fp8KeyNvfp4Value ? KvCacheStorage::Nvfp4Group16 : Storage;
+        const auto write_key = [&](std::uint8_t* base) {
+            if constexpr (kPrepareRk<Storage>) {
+                store_rk_key<Storage>(values, key_at(base), key_scale_at(base), lane);
+            } else {
+                store_quantized<key_storage>(values, key_at(base), key_scale_at(base), lane,
+                                             scratch);
+            }
+        };
+        write_key(host);
+        if (slot != nullptr) write_key(slot);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) values[j] = __bfloat162float(raw_value[lane + 32 * j]);
+        if constexpr (value_storage == KvCacheStorage::Nvfp4Group16)
+            normalized_hadamard_d256_inplace(values, lane);
+        const auto write_value = [&](std::uint8_t* base) {
+            if constexpr (kPrepareRk<Storage>) {
+                store_rk_value<Storage>(values, value_at(base), value_scale_at(base), lane);
+            } else {
+                store_quantized<value_storage>(values, value_at(base), value_scale_at(base), lane,
+                                               scratch);
+            }
+        };
+        write_value(host);
+        if (slot != nullptr) write_value(slot);
+    }
+}
+
 } // namespace ninfer::ops::detail::qsa

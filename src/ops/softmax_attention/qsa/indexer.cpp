@@ -3,18 +3,25 @@
 #include "ops/softmax_attention/qsa/validation.h"
 
 namespace ninfer::ops {
+namespace detail::qsa {
+void launch_indexer_streamed(const Tensor& query, const QsaIndexerStreamCache& cache,
+                             const QsaBatchView& batch, IndexerPlan plan,
+                             const IndexerWorkspace& scratch, QsaBlockSelection& out,
+                             DeviceExecutionView execution);
+}
 namespace {
 constexpr detail::qsa::ViewValidation v{"qsa_indexer"};
+constexpr detail::qsa::ViewValidation stream_v{"qsa_indexer_streamed"};
 
-void profile(int lo, int hi, int batch, QsaIndexerExecutionEnvelope envelope,
-             DeviceExecutionView execution) {
-    v.require(lo > 0 && hi >= lo && batch >= 1 && batch <= 8, "T/B interval");
-    v.require(envelope.max_visible_tokens <= detail::qsa::kIndexerMaxVisibleTokens,
-              "visible-token capacity");
-    v.require(envelope.selected_blocks > 0 &&
-                  envelope.selected_blocks <= detail::qsa::kIndexerSelectedMax,
-              "selected blocks must lie in (0, kIndexerSelectedMax]");
-    v.require(execution.multiprocessor_count > 0, "SM count");
+void profile(const detail::qsa::ViewValidation& check, int lo, int hi, int batch,
+             QsaIndexerExecutionEnvelope envelope, DeviceExecutionView execution) {
+    check.require(lo > 0 && hi >= lo && batch >= 1 && batch <= 8, "T/B interval");
+    check.require(envelope.max_visible_tokens <= detail::qsa::kIndexerMaxVisibleTokens,
+                  "visible-token capacity");
+    check.require(envelope.selected_blocks > 0 &&
+                      envelope.selected_blocks <= detail::qsa::kIndexerSelectedMax,
+                  "selected blocks must lie in (0, kIndexerSelectedMax]");
+    check.require(execution.multiprocessor_count > 0, "SM count");
 }
 
 } // namespace
@@ -23,7 +30,7 @@ std::size_t qsa_indexer_workspace_capacity_bytes(std::int32_t min_tokens, std::i
                                                  std::int32_t batch_size,
                                                  QsaIndexerExecutionEnvelope envelope,
                                                  DeviceExecutionView execution) {
-    profile(min_tokens, max_tokens, batch_size, envelope, execution);
+    profile(v, min_tokens, max_tokens, batch_size, envelope, execution);
     // The allocation grows monotonically with T until the bounded window is full.
     WorkspaceLayoutBuilder layout;
     detail::qsa::allocate_indexer_workspace(
@@ -38,7 +45,7 @@ void qsa_indexer(const Tensor& query, const QsaIndexCacheView& cache, const QsaB
                  QsaIndexerExecutionEnvelope envelope, WorkspaceArena& workspace,
                  QsaBlockSelection& out, DeviceExecutionView execution) {
     const int tokens = query.ne[2], rows = query.ne[3];
-    profile(tokens, tokens, rows, envelope, execution);
+    profile(v, tokens, tokens, rows, envelope, execution);
     v.dense(query, DType::BF16, {128, 4, tokens, rows}, 16, "query");
     v.dense(batch.positions, DType::I32, {tokens, rows, 1, 1}, 4, "positions");
     v.metadata(batch.valid_columns, rows, "valid columns");
@@ -70,5 +77,46 @@ void qsa_indexer(const Tensor& query, const QsaIndexCacheView& cache, const QsaB
             v.require(!v.overlap(*work, *dst), "workspace/output overlap");
     }
     detail::qsa::launch_indexer(query, cache, batch, plan, scratch, out, execution);
+}
+
+void qsa_indexer_streamed(const Tensor& query, const QsaIndexerStreamCache& cache,
+                          const QsaBatchView& batch, QsaIndexerExecutionEnvelope envelope,
+                          WorkspaceArena& workspace, QsaBlockSelection& out,
+                          DeviceExecutionView execution) {
+    const int tokens = query.ne[2], rows = query.ne[3];
+    profile(stream_v, tokens, tokens, rows, envelope, execution);
+    stream_v.dense(query, DType::BF16, {128, 4, tokens, rows}, 16, "query");
+    stream_v.dense(batch.positions, DType::I32, {tokens, rows, 1, 1}, 4, "positions");
+    stream_v.metadata(batch.valid_columns, rows, "valid columns");
+    stream_v.metadata(batch.table_rows, rows, "table rows");
+    stream_v.require(cache.keys != nullptr &&
+                         detail::qsa::ViewValidation::aligned(cache.keys, 16),
+                     "stream keys");
+    stream_v.require(cache.blocks_per_row > 0 &&
+                         cache.blocks_per_row >=
+                             (std::int64_t(envelope.max_visible_tokens) + 3) / 4,
+                     "stream key row capacity");
+    const int selected = static_cast<int>(out.block_ids.ne[0]);
+    stream_v.dense(out.block_ids, DType::I32, {selected, tokens, rows, 1}, 4, "block ids");
+    stream_v.dense(out.block_counts, DType::I32, {tokens, rows, 1, 1}, 4, "block counts");
+    const Tensor* inputs[]{&query, &batch.positions, &batch.valid_columns, &batch.table_rows};
+    stream_v.require(!stream_v.overlap(out.block_ids, out.block_counts), "output overlap");
+    for (const auto* dst : {&out.block_ids, &out.block_counts})
+        for (const auto* src : inputs)
+            stream_v.require(!stream_v.overlap(*dst, *src), "output/input overlap");
+    stream_v.require(selected == static_cast<int>(envelope.selected_blocks),
+                     "block-id width agrees with the envelope's selected blocks");
+    const auto plan    = detail::qsa::indexer_plan(tokens, rows, envelope.max_visible_tokens,
+                                                   selected);
+    auto scope         = workspace.scope();
+    const auto scratch = detail::qsa::allocate_indexer_workspace(workspace, plan, rows);
+    for (const auto* work : {&scratch.scores, &scratch.candidates}) {
+        if (!work->data) continue;
+        for (const auto* src : inputs)
+            stream_v.require(!stream_v.overlap(*work, *src), "workspace/input overlap");
+        for (const auto* dst : {&out.block_ids, &out.block_counts})
+            stream_v.require(!stream_v.overlap(*work, *dst), "workspace/output overlap");
+    }
+    detail::qsa::launch_indexer_streamed(query, cache, batch, plan, scratch, out, execution);
 }
 } // namespace ninfer::ops

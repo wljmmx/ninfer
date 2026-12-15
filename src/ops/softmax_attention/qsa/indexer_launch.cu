@@ -4,11 +4,11 @@
 
 namespace ninfer::ops::detail::qsa {
 namespace {
-template <int QueryTile, bool VectorCache>
+template <int QueryTile, bool VectorCache, bool Streamed>
 void launch_score(IndexerArguments a, DeviceExecutionView execution) {
     constexpr int threads = QueryTile > 16 ? QueryTile * 8 : 128;
     constexpr int bytes   = (QueryTile * 4 + kIndexerKeyTile) * 128 * sizeof(__nv_bfloat16);
-    constexpr auto kernel = indexer_score_mma_kernel<QueryTile, VectorCache>;
+    constexpr auto kernel = indexer_score_mma_kernel<QueryTile, VectorCache, Streamed>;
     if constexpr (bytes >= 48 * 1024) {
         static const auto status =
             cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
@@ -21,16 +21,16 @@ void launch_score(IndexerArguments a, DeviceExecutionView execution) {
     kernel<<<workers, threads, bytes, execution.stream>>>(a);
 }
 
-template <bool VectorCache>
+template <bool VectorCache, bool Streamed = false>
 void launch_score(IndexerArguments a, DeviceExecutionView execution) {
     if (a.width <= 4)
-        launch_score<4, VectorCache>(a, execution);
+        launch_score<4, VectorCache, Streamed>(a, execution);
     else if (a.width <= 8)
-        launch_score<8, VectorCache>(a, execution);
+        launch_score<8, VectorCache, Streamed>(a, execution);
     else if (a.width <= 16)
-        launch_score<16, VectorCache>(a, execution);
+        launch_score<16, VectorCache, Streamed>(a, execution);
     else
-        launch_score<32, VectorCache>(a, execution);
+        launch_score<32, VectorCache, Streamed>(a, execution);
 }
 } // namespace
 
@@ -72,6 +72,46 @@ void launch_indexer(const Tensor& query, const QsaIndexCacheView& cache, const Q
             launch_score<true>(a, execution);
         else
             launch_score<false>(a, execution);
+        indexer_partition_kernel<kIndexerPartition>
+            <<<select_workers, 256, 0, execution.stream>>>(a);
+        indexer_finish_kernel<kIndexerPartition>
+            <<<a.width * a.batch, 256, 0, execution.stream>>>(a);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_indexer_streamed(const Tensor& query, const QsaIndexerStreamCache& cache,
+                             const QsaBatchView& batch, IndexerPlan plan,
+                             const IndexerWorkspace& scratch, QsaBlockSelection& out,
+                             DeviceExecutionView execution) {
+    const auto i32 = [](const Tensor& t) { return static_cast<const std::int32_t*>(t.data); };
+    IndexerArguments a{};
+    a.query          = static_cast<const __nv_bfloat16*>(query.data);
+    a.keys           = reinterpret_cast<const __nv_bfloat16*>(cache.keys);
+    a.positions      = i32(batch.positions);
+    a.valid          = i32(batch.valid_columns);
+    a.table_rows     = i32(batch.table_rows);
+    a.scores         = static_cast<float*>(scratch.scores.data);
+    a.candidates     = static_cast<std::uint64_t*>(scratch.candidates.data);
+    a.ids            = static_cast<std::int32_t*>(out.block_ids.data);
+    a.counts         = static_cast<std::int32_t*>(out.block_counts.data);
+    a.tokens         = query.ne[2];
+    a.batch          = query.ne[3];
+    a.begin          = 0;
+    a.width          = plan.window_tokens;
+    a.columns        = plan.columns;
+    a.partitions     = plan.partitions;
+    a.selected       = plan.selected;
+    a.blocks_per_row = cache.blocks_per_row;
+    // Public validation requires a 16-byte-aligned Device pointer and the direct layout has a
+    // 256-byte block stride, so every key row is a valid 16-byte cp.async source.
+    for (std::int64_t begin = 0; begin < a.tokens; begin += plan.window_tokens) {
+        a.begin                  = int(begin);
+        a.width                  = std::min(plan.window_tokens, a.tokens - a.begin);
+        const int waves          = a.width > 32 ? 4 : 2;
+        const int select_workers = std::max(
+            1, std::min(waves * execution.multiprocessor_count, a.width * a.batch * a.partitions));
+        launch_score<true, true>(a, execution);
         indexer_partition_kernel<kIndexerPartition>
             <<<select_workers, 256, 0, execution.stream>>>(a);
         indexer_finish_kernel<kIndexerPartition>

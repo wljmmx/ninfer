@@ -7,7 +7,7 @@ namespace ninfer::ops::detail::qsa {
 
 __device__ __forceinline__ int indexer_swizzle(int row, int d) { return d ^ ((row & 7) << 3); }
 
-template <int QueryTile, bool VectorCache>
+template <int QueryTile, bool VectorCache, bool Streamed = false>
 __global__ __launch_bounds__((QueryTile > 16 ? QueryTile * 8 : 128)) void indexer_score_mma_kernel(
     const __grid_constant__ IndexerArguments a) {
     static_assert(QueryTile == 4 || QueryTile == 8 || QueryTile == 16 || QueryTile == 32);
@@ -44,7 +44,7 @@ __global__ __launch_bounds__((QueryTile > 16 ? QueryTile * 8 : 128)) void indexe
             const int row = chunk / 16, d = (chunk % 16) * 8;
             auto* dst = ks + row * 128 + indexer_swizzle(row, d);
             if (g0 + row < length) {
-                const auto* src = a.key(b, g0 + row) + d;
+                const auto* src = a.key_at<Streamed>(b, g0 + row) + d;
                 if constexpr (VectorCache)
                     cp_async<16, Cache::cg>(dst, src);
                 else {

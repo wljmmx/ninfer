@@ -33,3 +33,11 @@ ninfer_add_op_test(ninfer_qsa_batch_test
 ninfer_add_op_test(ninfer_qsa_streamed_gqa_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_streamed_gqa.cpp"
   LIBRARIES ninfer_ops)
+
+ninfer_add_op_test(ninfer_qsa_streamed_indexer_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_streamed_indexer.cpp"
+  LIBRARIES ninfer_ops)
+
+ninfer_add_op_test(ninfer_qsa_streamed_prepare_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_streamed_prepare.cpp"
+  LIBRARIES ninfer_ops)

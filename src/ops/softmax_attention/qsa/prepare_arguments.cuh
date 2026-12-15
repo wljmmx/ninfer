@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ops/softmax_attention/qsa/stream_layout.h"
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cstdint>
@@ -64,5 +66,14 @@ struct PrepareArguments {
     ninfer::ops::E8TraceRecord* trace_out = nullptr;
     int* trace_count         = nullptr;
     int trace_capacity       = 0;
+    // Streamed prepare fork (null/false on the original 64-token paged cache). The host pool is
+    // authoritative; `stream_slots` is the optional write-through destination when the block is
+    // currently resident. `stream_index_keys` is the direct GPU-resident [block][128] BF16 plane.
+    std::uint8_t* stream_host_blocks = nullptr;
+    std::uint8_t* stream_slots = nullptr;
+    const std::int32_t* stream_slot_table = nullptr;
+    __nv_bfloat16* stream_index_keys = nullptr;
+    std::int64_t stream_blocks_per_row = 0;
+    SparseGqaStreamLayout stream_layout{};
 };
 } // namespace ninfer::ops::detail::qsa

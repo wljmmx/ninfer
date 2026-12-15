@@ -10,7 +10,7 @@ __device__ __forceinline__ int coordinate(const PrepareArguments& a, int t, int 
     return a.rope[t + std::int64_t(a.tokens) * ((a.axes == 1 ? 0 : axis) + a.axes * b)];
 }
 
-template <bool BoundedPhase>
+template <bool BoundedPhase, bool Streamed = false>
 __device__ __forceinline__ void prepare_raw(const PrepareArguments& a, int t, int b, int lane,
                                             std::int64_t m) {
     const int record = a.offsets[b] + t;
@@ -38,8 +38,15 @@ __device__ __forceinline__ void prepare_raw(const PrepareArguments& a, int t, in
         first < base ? *a.first_rope.at(axis, slot) : coordinate(a, first - base, b, axis);
     const float2 sc = prepare_sincos<BoundedPhase>(a.frequency[lane], rho);
     norm_rotate<128>(pooled, a.wik, a.epsilon, sc, lane);
-    const int page = a.tables[p / 64 + std::int64_t(a.table_rows[b]) * a.table_stride];
-    auto* out      = a.index_keys.at((p / 4) % 16, 0, page);
+    __nv_bfloat16* out;
+    if constexpr (Streamed) {
+        const std::int64_t block =
+            std::int64_t(a.table_rows[b]) * a.stream_blocks_per_row + (p / 4);
+        out = a.stream_index_keys + block * 128;
+    } else {
+        const int page = a.tables[p / 64 + std::int64_t(a.table_rows[b]) * a.table_stride];
+        out            = a.index_keys.at((p / 4) % 16, 0, page);
+    }
 #pragma unroll
     for (int j = 0; j < 4; ++j) out[lane + 32 * j] = __float2bfloat16_rn(pooled[j]);
 }
@@ -64,7 +71,7 @@ struct PrepareGeometry {
 // reads immutable projections/tail, never records.
 // A carried block retains its first token's three axes even when current coordinates use A=1.
 template <KvCacheStorage Storage, bool BoundedPhase, bool VectorWeights, bool TokenMajor,
-          int QueryHeads, int KvHeads>
+          int QueryHeads, int KvHeads, bool Streamed = false>
 __global__ __launch_bounds__(128) void prepare_kernel(const __grid_constant__ PrepareArguments a) {
     using Geometry = PrepareGeometry<QueryHeads, KvHeads>;
     const int t = TokenMajor ? blockIdx.x / Geometry::groups : blockIdx.x;
@@ -87,8 +94,19 @@ __global__ __launch_bounds__(128) void prepare_kernel(const __grid_constant__ Pr
         vector_head<128, VectorWeights>(a.iq + offset, a.wiq, a.out_iq + offset, a.epsilon,
                                         coefficients, lane, live);
     } else if (live && task < Geometry::raw_task) {
-        if constexpr (Storage == KvCacheStorage::Nvfp4Group16 ||
-                      Storage == KvCacheStorage::Fp8KeyNvfp4Value) {
+        if constexpr (Streamed) {
+            if constexpr (Storage == KvCacheStorage::Nvfp4Group16 ||
+                          Storage == KvCacheStorage::Fp8KeyNvfp4Value) {
+                __shared__ float scratch[KvHeads][256];
+                prepare_kv_streamed<Storage, KvHeads>(
+                    a, task - Geometry::key_task, t, b, lane, coefficients[lane],
+                    scratch[task - Geometry::key_task]);
+            } else {
+                prepare_kv_streamed<Storage, KvHeads>(a, task - Geometry::key_task, t, b, lane,
+                                                      coefficients[lane]);
+            }
+        } else if constexpr (Storage == KvCacheStorage::Nvfp4Group16 ||
+                             Storage == KvCacheStorage::Fp8KeyNvfp4Value) {
             __shared__ float scratch[KvHeads][256];
             prepare_kv<Storage, KvHeads>(a, task - Geometry::key_task, t, b, lane,
                                          coefficients[lane], scratch[task - Geometry::key_task]);
@@ -97,7 +115,7 @@ __global__ __launch_bounds__(128) void prepare_kernel(const __grid_constant__ Pr
                                          coefficients[lane]);
         }
     } else if (live && task == Geometry::raw_task) {
-        prepare_raw<BoundedPhase>(a, t, b, lane, m);
+        prepare_raw<BoundedPhase, Streamed>(a, t, b, lane, m);
     }
 }
 
