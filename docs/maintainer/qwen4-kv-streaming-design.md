@@ -966,3 +966,16 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - 因此目前无MTP≥100的实测：c1 155.9、c2 114–116 达标（78k/262k配置）；c4/84k 94.9–95.3、
   c8/32k 75.8–77.1 未达；c4/c8 的262k~1m长稳仍未测。DFlash2 k6单路4k362.3/78k212.7已≥200；
   MTP仍87–111且strict warmup FATAL；1m/c8 host paging仍阻塞。
+
+## 50. round 47：c4 在 262k配置 + 4路77–85k prompt 实测 decode 102.7–106.2（本次≥100）
+
+- 配置：c4、max_context262144、kv-capacity1,048,576、slots32768、rk4v4、streamed on、
+  prompts76,968/78,004/84,047/85,421 tokens、max-new64、no-spec。
+- 实测 startup6.03s；TTFT50.0–53.4s；prefill5.12–7.54k tok/s（lane2/3约5.1–5.3k）；
+  **decode 102.7 / 105.1 / 105.5 / 106.2 tok/s**，本轮4 lane均≥100；总延迟53.8–54.1s。
+- 启动账：`[qsa-stream] host_total=5440MiB slots=680MiB index=640MiB`；KV16384/16384 pages
+  resident、runtime741.1MiB、free2.21GiB。注意此前 fair4×84k（maxctx86016、不同prompt组合）
+  的稳态为94.9–95.3 tok/s，说明短64-token测量/负载有5–10%波动；c4≥100仍需多次重复+长稳
+  测试才能作为稳定达标结论，当前只能记录「本次达标」。
+- c8/32k仍75.8–77.1未达；c8@262k~1m长稳与host paging/1m仍未解决；spec/DFlash2单路≥200
+  仍只有DFlash2 k6（4k362.3/78k212.7），MTP仍低/默认strict FATAL。

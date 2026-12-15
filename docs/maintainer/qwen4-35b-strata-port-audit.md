@@ -11472,3 +11472,12 @@ c2同配置两路76,968/78,004：startup5.53s、TTFT24.7/25.0s、prefill5.15/7.7
 decode114.4/115.6tok/s均≥100，KV8192/8192 resident runtime718.1MiB，host2720MiB slots680MiB
 index320MiB。=> 无MTP实测c1 155.9/c2 114–116达100（78k/262k）；c4/84k94.9–95.3、
 c8/32k75.8–77.1未达；1m/c4/c8长稳未测；DFlash2 k6单路两档≥200；MTP仍低/默认strict FATAL。
+
+### 313.47 round47：c4 在262k配置+77–85k prompts 本轮decode102.7–106.2（≥100）
+
+c4、max_context262144、kv-capacity1,048,576、slots32768、no-spec、prompts76968/78004/84047/85421、
+max-new64：startup6.03s、TTFT50.0–53.4s、prefill5.12–7.54k、decode
+**102.7/105.1/105.5/106.2tok/s** 本轮均≥100；total53.8–54.1s。host5440MiB/slots680MiB/
+index640MiB，KV16384/16384 resident/runtime741.1MiB/free2.21GiB。此前fair4×84k(maxctx86016)
+稳态94.9–95.3，说明64-token测量/不同prompt有5–10%波动，c4≥100仍需重复和长稳验证；
+c8/32k75.8–77.1仍低；1m host paging与c8长稳未解；DFlash2 k6单路≥200，MTP仍低/默认strict FATAL。
