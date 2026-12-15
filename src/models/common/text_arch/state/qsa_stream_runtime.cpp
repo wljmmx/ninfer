@@ -32,10 +32,11 @@ std::uint64_t tier_window_blocks(std::uint64_t n_blocks, std::int32_t table_rows
     (void)table_rows;
     const auto requested = env_positive("NINFER_QSA_HOST_TIER_WINDOW");
     if (requested > 0) return static_cast<std::uint64_t>(requested);
-    // Automatically cover only the default 262k c4 geometry (262144 blocks total, 5.7GiB pinned
-    // across 10 layers, measured to fit). Larger geometries keep the bounded 32768 window: c4/1m
-    // with a 262144 window either failed the pinned mapping or failed warmup cudaMalloc.
-    if (n_blocks <= 262144) return n_blocks;
+    // Keep the auto window under ~2.85GiB pinned across 10 layers (131072 blocks/layer): a full
+    // 262144-block window touches ~5.7GiB and was measured to exhaust the ~4GiB physical pinned
+    // budget when prepinned. This still covers the default c4/262k fast path up to ~131k tokens;
+    // larger visible ranges fall back to the lazy host-driven path instead of over-pinning.
+    if (n_blocks <= 262144) return std::min<std::uint64_t>(n_blocks, 131072U);
     return 32768U;
 }
 

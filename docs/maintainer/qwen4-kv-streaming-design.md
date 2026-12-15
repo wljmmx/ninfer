@@ -1266,3 +1266,15 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - 这证明 c8/1m 从“仅启动”推进到“实际8路生成可完成”；但当前direct fast path只覆盖
   visible范围很小的前缀（total_rows8×visible_blocks<=32768 → visible约≤16k），长prompt会落回
   host-driven慢路径；性能/长稳/1m全段仍远未达。
+
+## 69. round 66：自动window上限降到131072 blocks（约2.85GB pinned总预算）；c4/262k 16k仍快
+
+- 根据 round64 的~4GB物理pinned上限，把默认自动window从“n_blocks≤262144时取n_blocks”改为
+  `n_blocks<=262144 时取 min(n_blocks,131072)`，其他几何仍32768；显式env window仍可覆盖
+  （有降级retry）。理由：262144 blocks/layer全touch为5.7GB，会超过主机pinned可触摸额度；
+  131072 blocks/layer×10层≈2.85GB，留出安全余量。
+- 验证 c4/max_context262144/kv1048576/slots32768、host-tier/no-graph、未设window env，
+  4路约15.8–16.9k prompts、max-new16：startup5.56s、TTFT7.7–8.4s、total8.5–8.6s、
+  prefill7.69–8.07k tok/s、decode **97.5–106.4 tok/s**（2 lane≥100、2 lane97.5），outputs16无错误。
+- 该安全上限避免在上下文增长到>181k tokens后把262k全window逐步touch到5.7GB而失败；超出
+  fast path范围会走lazy host-driven fallback。完整262k/1m仍需rolling/region-tiered window。
