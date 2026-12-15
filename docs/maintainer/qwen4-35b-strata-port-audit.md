@@ -10976,3 +10976,19 @@ proposal head 转换链 + 两条线重转、eval 配置适配；`508943439` 仍�
   image 槽、动态 KV）与中文 PLE 路径；decode 聚合 >400 若按聚合口径已超 120–180，但单 lane 约
   108–133，未全过 120。详见 `docs/maintainer/qwen4-kv-prefix-merge-reuse.md`。
 
+## 313. 独立 4 lane 的精确 KV 流式：QSA selection 测量与设计起点（2026-12-15 round 19）
+
+- 用户澄清：4 条独立长文、per-lane decode 120–180、prefill ≥6k；49a74733a 的前缀复用不适用。
+  独立 KV 只能做 host-authoritative paged streaming（Strata `--kv-resident` 思路），不能合并不同 lane
+  的 K/V。本轮加诊断 `NINFER_QSA_SELECTION_DUMP`（qsa_layer.cpp，indexer 后、sparse_gqa 前 dump
+  block_ids/block_counts；默认关）；实测 6,818-token real wikitext、q4native、chunk2048、layer0：
+  每 query 选 512 个 4-token block；最后一个 prefill chunk（context 1703 blocks/106 个 64-token 页）
+  选中 **101/106 页（95.2%）**；decode T=1 选中 **72/72 页（100%）** → 64-token page 粒度流式不可行
+  （≈1.5GiB/步/lane），必须 4-token block 粒度（Strata kv_stream page=4 cells）。按 4-token block
+  计每 query ~11.1MB 跨10层 K/V，4 lane ~44.6MB/step；120–180 tok/s 目标 5.5–8.3ms/step，PCIe
+  16–20GB/s 传输 2.2–2.8ms，理论可行但需 GPU resolve 核 + slot CLOCK 复用 + host 权威池。
+- 设计文档：`docs/maintainer/qwen4-kv-streaming-design.md`（组件、布局、resolve、接入点、风险）。
+  当前尚无 4-token host block pool / resolve 实现；goal active；下一步先在 ops/qsa 单层 harness 做
+  512-block host→device 上传与 selection parity，再接 10 层/4 lane/真实 4×84k 压测。现有门禁
+  （precision PPL 1.177825 / q4native 1.175399 / e2 1.175366，24-id）不变。
+

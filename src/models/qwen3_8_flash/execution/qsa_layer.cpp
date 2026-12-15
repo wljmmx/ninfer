@@ -323,6 +323,14 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
         ops::qsa_indexer(prepared_index_query, index_cache, batch_view, indexer_envelope, work_,
                          selected, execution);
         qsa_timer.mark(2, s);
+        // KV-streaming feasibility diagnostic (2026-12-15): the selected block ids/counts are the
+        // exact read set the sparse read will use. Dump them under the existing layer/T gate so a
+        // host can measure how many 4-token blocks (and how many 64-token pages contain them) a
+        // step actually reads. The dense arm above has no selection and dumps nothing.
+        qsa_dump_tensor("NINFER_QSA_SELECTION_DUMP", "block_ids", qsa.block_ids, fidx,
+                        width * batch, s);
+        qsa_dump_tensor("NINFER_QSA_SELECTION_DUMP", "block_counts", qsa.block_counts, fidx,
+                        width * batch, s);
     qsa_mark(s, "indexer", fidx);
         // The sparse Op applies the output gate itself, so its output is already the gated
         // attention result the dense arm computes with sigmoid_mul.

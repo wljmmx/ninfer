@@ -378,3 +378,17 @@ pool (measured at explicit 524,288: 33 tok/s at p27 vs ~35-36 tok/s at auto 411,
   `docs/maintainer/qwen4-kv-prefix-merge-reuse.md`, audit §312. Console long-context auto-line stays
   precision; explicit q4native launch with the flags above exercises the reuse path.
 
+## Independent-lane exact KV streaming design start (2026-12-15 round 19)
+
+User clarified the target is four independent long documents, per-lane no-MTP decode 120–180 and
+prefill ≥6k; shared-prefix KV reuse (round 18) does not help them. Added an opt-in diagnostic
+`NINFER_QSA_SELECTION_DUMP=<dir>` (qsa_layer.cpp after indexer, before sparse_gqa) and measured a
+6,818-token real wikitext prompt on q4native: each query selects 512 4-token blocks; the last
+prefill chunk's 512 blocks touch **101/106 64-token pages (95.2%)**, and a decode step touches
+**72/72 pages (100%)** — so 64-token-page streaming is infeasible (≈1.5 GiB/step/lane); exact
+streaming must use 4-token blocks (Strata `kv_stream` page = 4 cells). At that granularity the
+selected K/V is ≈11.1 MB/query/step across the 10 QSA layers, ≈44.6 MB/step for four lanes, which
+is 2.2–2.8 ms at 16–20 GB/s PCIe and could fit the 120–180 tok/s budget with a GPU resolve kernel.
+Design: `docs/maintainer/qwen4-kv-streaming-design.md`, audit §313. No 4-token host block pool /
+resolve kernel is implemented yet; target not claimed.
+

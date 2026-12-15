@@ -1,0 +1,68 @@
+# Qwen4-35B 独立 4 lane 的精确 KV 流式设计（2026-12-15 round 19 起步）
+
+目标：RTX 4090 24GB、模型精度不变、4 条互不相同长文，c=4 / max_context=262k / no-MTP，
+per-lane decode ≥120–180、prefill ≥6k、长时间稳定。前缀合并复用（commit 49a74733a）只服务共享前缀，
+对独立提示无效；独立 prompt 的 K/V 不能去重，只能做**存储层分页流式复用**：全量 K/V 保存在
+pinned host RAM，显存只保留一个小型设备页池，每步把 QSA indexer 选中的页从 host 上传到复用的
+设备 slot（Strata `kv_stream.hpp`/`--kv-resident` 的模型）。
+
+## 1. 关键测量：64-token 页粒度不可行，必须 4-token block 粒度
+
+用本轮新增的 `NINFER_QSA_SELECTION_DUMP=<dir>` + `NINFER_QSA_DUMP_LAYER=0`（q4native，6,818-token
+wikitext 实际 prompt，chunk2048）导出 `block_ids` [512,T] 与 `block_counts` [T]（layer0，最后一个
+prefill chunk / decode step）：QSA 每 query 选 **512 个 4-token block**（2048 tokens）。
+- T=672（最后 prefill chunk，context 1703 blocks = 6808 tokens = 106 个 64-token 页）：unique
+  selected blocks 512，**unique 64-token pages 101 / 106（95.2%）**。
+- T=1（decode 步）：unique blocks 512，**unique pages 72 / 72（100%）**。
+- 另一个 T=486 行：512 blocks，72/72 页（100%）。
+所以按现有 64-token `kPagedKVPageSize` 做“只上传选中页”几乎要上传全部 KV 页；84k context 下
+每步每 lane 约 1.5 GiB 页面，完全不可能达到 120 tok/s。**必须把设备池搬到 4-token block 粒度**
+（与 Strata 一致：`kv_stream` 的 page = 4 cells = one indexer block）。
+
+按 4-token block 计（本模型 main KV page group 348,160B/64 tokens → 每 block 跨 10 个 QSA 层的
+K/V 约 21,760B）：512 blocks × 21,760B ≈ **11.1 MB/query/step**；4 lane ≈ **44.6 MB/step**。
+目标 per-lane 120–180 tok/s 对应每步 5.5–8.3 ms；PCIe 4.0 x16 实测约 16–20 GB/s 时传输占
+2.2–2.8 ms，加上 QSA attention 与调度，理论上有机会落在目标区间——这是唯一可行的精确路线。
+
+（当前 dump 是诊断用：`src/models/qwen3_8_flash/execution/qsa_layer.cpp` 在 `qsa_indexer` 后、
+`qsa_sparse_gqa` 前调用 `qsa_dump_tensor`，只在 `NINFER_QSA_SELECTION_DUMP` 设置时动作，不影响
+正常路径。结果：`block_ids_layer0_T*.bin` / `block_counts_layer0_T*.bin`。）
+
+## 2. 需要落地的组件
+
+1. **4-token block 权威 host KV 池**（10 个 indexed_attention 层；K/V 布局与 QSA `k|v` 格式一致，
+   rk4v4；每 lane 每 block 21,760B；262k token/lane → 65,536 blocks ×21,760 ≈1.43 GiB/lane，
+   4 lane ~5.7 GiB pinned host RAM；当前 host 46GB 足够）。现有 host_kv_arena 是 64-token 页布局，
+   需为 QSA 增设 4-token block 布局（或复用 Strata `KvHostPools` 的 `[block][kv_head][page_size][head_dim]`
+   + `KvStreamMap`）。
+2. **小型设备 block slot 池与 residency map**：`page_table[block] -> slot` 或 -1（device），
+   `slot_block[]/slot_stamp[]/slot_ref[]` CLOCK 复用；每 lane 需 ≥ 单步选中 block 数（512）的
+   冗余（建议 ~1024 slots/lane/layer 或按吞吐调）；4 lane ×10 层 ×1024 ×21,760B ≈ 890 MiB
+   设备（另 K/V scales/indexer 页）；加上 20.1 GiB experts + state/workspace 可望落在 24GB 内。
+3. **每层 resolve**：QSA indexer 输出 `block_ids` 后、`qsa_sparse_gqa` 前执行 `kv_stream_resolve`：
+   - 遍历 512 ids，resident block 打 epoch/ref；miss 进 miss list；
+   - CLOCK 选 victim slot（不复用本步仍被其他 query/lane 引用的 slot），重映射 page_table；
+   - 从 host 拷贝 missed 4-token blocks 到 slots（可异步/预取；capture-safe，需进 CUDA graph）。
+   - 4 lane 分组：`kv_stream_resolve_groups`（最多 8 组一次 launch/copy），复用同一组 slot。
+   参考 `H:\TeleAgentWorks\.temp\strata-official\engine\include\strata\kernels\kv_stream.hpp`
+   与 `engine/src/kernels/kv_stream.cu`。
+4. **宿主为唯一副本 + 写入路径**：qsa_prepare append 当前 token 的 K/V 同时写 host block；若该
+   block 当前 resident 再同步写设备 slot（防止 stale）。需要 tail state（3 raw columns）+ indexer
+   keys 一并纳入 host/stream layout（indexer keys 也按 4-token block 存）。
+5. **engine/planner 接线**：q4native 在 c4/262k 下 `kv_arena_tiered` 但不再要求“full-attention
+   每步读全历史”；QSA 读集合由 selection 给出；容量规划用 4-token slots 估算，不再用 64-token
+   page-in 的整历史 bound（当前 `sequence.cpp` 的 admission 会拒绝读集>device pool）。
+6. **门槛**：先做 1 层/1 lane host block pool + resolve parity unit（对随机 selection 与全驻留
+   attention bit/容差对比）；再接 10 层/4 lane；真实 wikitext+zhwiki 4×~84k c4 no-MTP 压测；
+   每 lane ≥120、prefill ≥6k、1h soak；再跑 24-id/PPL/dump 门禁（精度不变；rk4v4 原样）。
+
+## 3. 当前状态 / 下一步最先做
+
+- 本轮已完成 selection 诊断与密度测量（证据如上）；现有代码仍无 4-token host block pool /
+  resolve 核；目标尚未达成，goal 保持 active。
+- 第一实现切片：在 `ops/softmax_attention/qsa` 增加 `kv_stream` 数据结构与 CUDA resolve kernel，
+  先在 **单层单独 harness** 验证：512 selected blocks（512/512 唯一）、host→device upload 正确、
+  64-token page 与 4-token block 的差异；再接入 `qsa_layer.cpp` 的 indexer→sparse_gqa 之间。
+- 风险：CUDA graph capture 内不能有 host sync；resolve 必须纯 GPU（Strata 方案）；44.6MB/step
+  的 PCIe 传输需与 attention/专家重叠；每 lane 实际选中 block 随 layer 不同（dump 只取 layer0，
+  需对 10 层统计峰值/并集，决定 slot 池大小）。
