@@ -1193,3 +1193,20 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   524288 blocks、c4/1m需1048576 blocks，当前主机内存上不可同时all-pinned，需要自动分层窗口。
 - 下一步：按 (table_rows, max_context, 可用host预算) 自动选择/分层window；超出时按region
   pin/异步upload，避免全量fallback；c8/262k与1m全段长稳仍待。
+
+## 64. round 61：host-tier 默认 window 按几何自动放大到覆盖 c4/262k；c4/262k 16k 实测8.5s
+
+- `qsa_stream_runtime.cpp` 新的默认 window 规则（无 env 时）：
+  - `n_blocks <= 262144`：window = n_blocks（覆盖 c4/262k 全段=262144 blocks；10层共5.7GiB pinned，
+    已实测可分配）
+  - 更大几何（c8/262k n_blocks524288、c4/1m1,048,576、c8/1m2,097,152）：保持32768，避免
+    c8/1m 用262144窗口时 cudaHostAllocMapped 失败（本次实测该失败并回退）
+  - ENV `NINFER_QSA_HOST_TIER_WINDOW` 仍可显式覆盖。
+- 验证：
+  - c8/maxctx1m/visible1m/kv8388608/host-tier/no-graph 启动仍 ready7.1s，n_blocks2097152、
+    index5120MiB、KV131072/131072 pages resident。
+  - c4/maxctx262144/kv1048576/slots32768/host-tier/no-graph、4路约15.8–16.9k prompts，
+    **未设置 window env**（自动262144）：startup6.55s、TTFT7.4–8.5s、total8.5–8.6s、
+    prefill7.84–8.07k tok/s、decode92.3–98.5tok/s，4路16输出无错误。
+  - 相比之前 c4/262k 默认window32768的fallback/异常波动，现在默认自动走direct fast path；
+    decode仍略低于100（~92–99），需进一步优化/window/调度。

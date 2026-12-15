@@ -28,6 +28,16 @@ std::int64_t env_positive(const char* name) {
     return static_cast<std::int64_t>(parsed);
 }
 
+std::uint64_t tier_window_blocks(std::uint64_t n_blocks) {
+    const auto requested = env_positive("NINFER_QSA_HOST_TIER_WINDOW");
+    if (requested > 0) return static_cast<std::uint64_t>(requested);
+    // Automatically cover the complete default 262k c4 geometry (262144 blocks total, 5.7GiB
+    // pinned across 10 layers, measured to fit). Larger geometries keep the bounded 32768 window;
+    // callers can opt into a larger window with NINFER_QSA_HOST_TIER_WINDOW when host memory allows
+    // (c8/1m with a 262144 window failed cudaHostAllocMapped).
+    return n_blocks <= 262144 ? n_blocks : 32768U;
+}
+
 } // namespace
 
 QsaStreamLayerRuntime::QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_t n_slots,
@@ -36,10 +46,7 @@ QsaStreamLayerRuntime::QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_
                   : std::make_unique<ops::detail::qsa::KvStreamHostPool>(n_blocks, block_bytes)),
       host_tier(tiered ? std::make_unique<ops::detail::qsa::KvStreamHostTier>(
                              n_blocks, block_bytes,
-                             env_positive("NINFER_QSA_HOST_TIER_WINDOW") > 0
-                                 ? static_cast<std::uint64_t>(
-                                       env_positive("NINFER_QSA_HOST_TIER_WINDOW"))
-                                 : 0)
+                             tier_window_blocks(n_blocks))
                        : nullptr),
       state(std::make_unique<ops::detail::qsa::KvStreamDeviceState>(
           static_cast<std::int32_t>(n_blocks), n_slots, block_bytes)) {
