@@ -651,3 +651,19 @@ TTFT **40.6/41.1/42.9/42.9s**，prefill **7.52–7.70k tok/s**，decode **95.2/9
   max-new=16、slots=32768；每 cycle 4 并发请求，日志写
   `.temp/qsa_stream/soak/summary.jsonl`，结果写 `soak/result.json`）。本轮结束时尚未满 1h，结果
   pending，不能据此宣称通过；per-lane decode≥120 也未达。
+
+## 35. round 34：1h soak 通过；slots 16k 负结果；decode 仍 ~95
+
+- 1h soak **完成并 PASS**：`elapsed_s=3614.6`（requested 3600），**76 cycles**、**304 requests**
+  （每 cycle 4 独立 lane；prompt tokens 84,091–85,248；max-new=16；slots=32768；
+  `max_context=86016`、`kv-capacity=344064`、`kv-dtype=rk4v4`）。`failed_cycles=0`，304 请求无
+  error/503/400；server 结束时仍 alive（用 CTRL_BREAK 正常停机，`server_exit=1` 是中断码不是崩溃）；
+  server.log 中 FATAL/CUDA error/out of memory/ERROR 计数均为 **0**。每请求总延迟 45.82–50.49s
+  （均值47.51s），长稳无崩溃，末期延迟较初期约 +4s（需后续判断是否 thermal/长稳退化）。
+  结果文件：`.temp/qsa_stream/soak/result.json`；明细 `.temp/qsa_stream/soak/summary.jsonl`。
+  注意该 soak 评测的是截至 `e466be88d` / `c90e214c0` 的代码，max-new=16、slots=32768。
+- 负结果：改成 slots=16384 再跑同一 fair 4×≥84k、max-new=64：decode **94.8–95.7 tok/s**（与
+  slots=32768 的94.9–95.3基本无差），但 prefill 掉到 **5.32–6.83k tok/s**（部分 lane 触发 host
+  fallback，慢路径），说明 32k slots 下限/默认选择合理，减 slots 不能解 decode 问题。
+- 当前仍未满足的唯一显式性能门槛：**per-lane decode ≥120 tok/s**（稳态约95）；此外
+  streamed 模式 24-id/PPL/dump 最终门禁尚未重跑。goal 仍 active，不能宣称生产可用。

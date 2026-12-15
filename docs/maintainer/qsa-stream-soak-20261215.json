@@ -1,0 +1,41 @@
+{
+  "date": "2026-12-15",
+  "commit": "e466be88d",
+  "config": {
+    "model": "qwen4_35b_a3b_q4native.ninfer",
+    "kv_dtype": "rk4v4",
+    "max_context": 86016,
+    "max_concurrency": 4,
+    "prefill_chunk": 2048,
+    "kv_capacity": 344064,
+    "qsa_stream_slots": 32768,
+    "max_new_tokens": 16
+  },
+  "result": {
+    "soak": "PASS",
+    "elapsed_s": 3614.6,
+    "requested_s": 3600,
+    "cycles": 76,
+    "failed_cycles": 0,
+    "server_alive_at_end": true,
+    "server_exit": 1
+  },
+  "requests": 304,
+  "cycles": 76,
+  "failed_cycles": 0,
+  "prompt_tokens_min": 84091,
+  "prompt_tokens_max": 85248,
+  "completion_tokens": [
+    16
+  ],
+  "request_seconds_min": 45.822,
+  "request_seconds_max": 50.485,
+  "request_seconds_mean": 47.514,
+  "errors": 0,
+  "evidence": [
+    "docs/maintainer/qwen4-kv-streaming-design.md §34–35",
+    "docs/maintainer/qwen4-35b-strata-port-audit.md §313.32–313.33",
+    ".temp/qsa_stream/soak/summary.jsonl",
+    ".temp/qsa_stream/soak/server.log"
+  ]
+}

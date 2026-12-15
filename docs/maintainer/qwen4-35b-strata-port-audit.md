@@ -11297,3 +11297,15 @@ resident，QSA runtime 924.1MiB，host 1785MiB/slots680MiB/index210MiB。
 已后台启动 1h soak（`.temp/qsa_stream/soak/summary.jsonl`，循环 fair 4×≥84k prompt、
 max-new16、slots32768、每次4并发）——本轮结束时未满1h，结果 pending；per-lane decode≥120
 仍未达到，不能宣称生产可用，goal active。
+
+### 313.33 1h soak PASS（76 cycles/304 requests）；slots16k 负结果（round 34）
+
+1h soak 完成：`elapsed_s=3614.6`、76 cycles、304 requests（每 cycle fair 4 lane、
+84,091–85,248 prompt tokens、max-new16、slots32768、kv-capacity344064、max_context86016、
+rk4v4）。`failed_cycles=0`；summary 中304请求无 error/503/400，FATAL/CUDA error/OOM/ERROR
+均为0；server 结束时 alive，正常 CTRL_BREAK 停机的 exit=1 非崩溃。单请求总延迟 45.82–50.49s
+（均值47.51s），末期约比初期高4s（长稳退化/thermal待析）。结果见 `.temp/qsa_stream/soak/`。
+
+负结果：slots=16384 + fair4×≥84k + max-new64：decode 94.8–95.7 tok/s（无改善），prefill
+5.32–6.83k（部分 lane host fallback，慢路径），故 slots32768 是当前合理下限。仍差
+per-lane decode≥120，且 streamed 24-id/PPL/dump 门禁未重跑；goal active。
