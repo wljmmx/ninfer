@@ -1255,3 +1255,14 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   host-tier在c4/262k只pin当前visible范围（78k prompt约1.7GB pinned）可运行，但不能覆盖到
   完整262k；更大上下文必须分region/窗口滚动，而不是固定全量window。该prepin实验已全部回退
   （runtime/qsa_layer/host_tier source restore到0694e7905）。
+
+## 68. round 65：c8/1m host-tier 首次实际生成8路成功（短prompt，max-new4）
+
+- 配置：c8、max_context1,048,576、kv-capacity8,388,608、visible1m、slots32768、host-tier、
+  `--no-cuda-graph`；8路prompt361–430 tokens、max-new4。
+- 实测：startup7.55s；8个请求全部完成4输出，无错误；TTFT0.53–2.3s（含queue）、
+  total1.2–2.3s；decode 51.7–78.3 tok/s；KV pages131072/131072 resident、runtime1.00GiB、
+  index5120MiB、host_tiered=1。
+- 这证明 c8/1m 从“仅启动”推进到“实际8路生成可完成”；但当前direct fast path只覆盖
+  visible范围很小的前缀（total_rows8×visible_blocks<=32768 → visible约≤16k），长prompt会落回
+  host-driven慢路径；性能/长稳/1m全段仍远未达。
