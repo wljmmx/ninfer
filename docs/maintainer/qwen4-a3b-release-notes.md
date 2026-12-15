@@ -429,3 +429,10 @@ Added `KvStreamDeviceState` (per-layer device page_table/slot maps/ctl/miss arra
 cold reset, RAII). Test adds cold-state assertions; resolve/upload parity + 44.6MB benchmark pass
 (3.651 ms / 12.21 GB/s). Still not wired into QSA execution/PagedKVCache; goal active.
 
+## KV-stream resolve hand optimization (2026-12-15 round 11)
+
+Free-slot search in `KvStreamPlanner` and `kv_stream_resolve_serial` now starts at the rotating hand
+instead of slot 0. At 2048 distinct blocks/n_slots=2048 the serial resolve drops from **80.297ms to
+0.674ms**; upload benchmark 3.232ms (13.79GB/s); plan/resolve parity tests pass. Still not wired into
+QSA/model; goal active.
+

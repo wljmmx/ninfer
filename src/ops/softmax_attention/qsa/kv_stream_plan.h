@@ -84,7 +84,11 @@ public:
         for (const auto block : absent) {
             int victim = -1;
             // A free slot is always preferred; a freshly claimed slot is protected by stamp too.
-            for (int s = 0; s < config_.n_slots; ++s) {
+            // Start at the rotating hand and advance it on selection: scanning from slot 0 for
+            // every miss was O(misses * n_slots) on the one-thread GPU oracle (80 ms at 2048).
+            for (int scanned = 0; scanned < config_.n_slots; ++scanned) {
+                const int s = hand_;
+                hand_ = (hand_ + 1) % config_.n_slots;
                 if (slot_block_[static_cast<std::size_t>(s)] < 0 &&
                     !protected_slot[static_cast<std::size_t>(s)]) { victim = s; break; }
             }

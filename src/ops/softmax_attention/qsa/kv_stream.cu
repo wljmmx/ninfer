@@ -50,7 +50,11 @@ __global__ void kv_stream_resolve_serial_kernel(KvStreamDeviceMap map, const std
     for (int k = 0; k < absent; ++k) {
         const std::int32_t block = map.miss_block[k];
         std::int32_t victim = -1;
-        for (int s = 0; s < n_slots; ++s) {
+        // Start at the rotating hand (same rule as the CPU oracle): avoids O(misses*n_slots)
+        // rescans when many slots are free.
+        for (int scanned = 0; scanned < n_slots; ++scanned) {
+            const std::int32_t s = hand;
+            hand = (hand + 1) % n_slots;
             if (map.slot_block[s] < 0 && map.slot_stamp[s] != stamp) { victim = s; break; }
         }
         if (victim < 0) {

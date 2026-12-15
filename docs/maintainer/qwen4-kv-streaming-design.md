@@ -202,3 +202,15 @@ protected stamp 检查、每线程最多重试），必须保持 same-step 不�
 resolve 在一个 launch 处理（`kKvResolveMaxGroups`）。下一步实现并对照 serial/CPU oracle 做
 collection parity，再测 10 层/步的实际 resolve+upload 时间。
 
+## 13. round 11：free-slot 搜索用 rotating hand，serial resolve 80.3ms → 0.674ms
+
+- round10 的 80ms 来源不是 CLOCK 本身，而是每个 miss 从 slot 0 起线性找 free slot（2048×2048
+  global-memory 循环）。CPU planner 与 GPU serial kernel 都改为**从 `hand_`/ctl[1] 开始扫描
+  free slot，命中即把 hand 推进到该 slot 的下一个**（与 CLOCK hand 同步）。这改变了 victim 顺序
+  但保持 same-step protected/stamp 语义；CPU 与 GPU 同步修改后 parity 仍逐项通过。
+- 基准（2048 distinct blocks / n_slots=2048 全 miss）：`resolve_serial` **0.674 ms**（旧 80.297ms，
+  ~119×）；upload 3.232ms（13.79GB/s，受运行波动）；单测 `plan ok` / `resolve upload parity`
+  通过（exit 0）。
+- 结论：在单线程 oracle 上 resolve 不再是瓶颈；但性能版本仍需并行化 10 层×4 lane 的 resolve，
+  并需把 host 权威 KV 池接入 qsa_prepare/sparse_gqa。当前仍未接入模型，goal active。
+

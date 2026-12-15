@@ -11067,3 +11067,11 @@ parity)`。QSA 层仍读写原 64-token KV cache，未接入 host pool；goal ac
 Strata kv_stream resolve（1024 threads、atomic miss/claim/victim、grouped 4 lane）实现并行核并做
 collection parity。未接引擎，goal active。
 
+### 313.10 free-slot hand cursor 优化：serial resolve 80.3ms → 0.674ms（round 11）
+
+CPU `KvStreamPlanner` 与 CUDA `kv_stream_resolve_serial` 的 free-slot 搜索由每次从 slot0 扫改为从
+rotating hand 开始、找到即推进 hand（与 CLOCK hand 一致）；same-step protected/stamp 语义不变。
+CPU/GPU 同步改，parity 单测仍过。2048 distinct blocks/n_slots=2048 全 miss 基准：
+`resolve_serial 0.674 ms`（旧 80.297ms）、`upload 3.232ms/13.79GB/s`；plan ok / resolve upload
+parity exit 0。仍无 qsa_layer/引擎接线、无独立长文实测，goal active。
+
