@@ -11331,3 +11331,24 @@ fair4×≥84k max-new64（94.9–95.3 tok/s）日志：decodehost≈358ms、deco
 <120；缺口主要来自通用 engine/q4native 的每 token host（~5.6ms）与 GPU 等待（~4.8ms）。
 因此 per-lane120 不是 streamed QSA 的局部缺陷，需要单独的通用 decode 路径优化或调整验收目标；
 其余 objective 项（parity、prefill≥6k@真实4×≥84k、1h soak PASS、溢出安全）已有证据；goal active。
+
+### 313.36 新需求评估：262k默认/1m最大、c2/4/8≥100、TTFT≤5s、MTP/DFlash2≥200 当前不可行
+
+2026-12-15 新需求实测/账本：
+
+1) 262k启动：c2/c4/c8 都ready；host_total 2720/5440/10880MiB，index 320/640/1280MiB；
+   c8/262k capacity2,097,152只resident20435/32768页。1m：runtime/ops把visible cap在262144，
+   c2/max_context1m虽ready但`blocks_per_row=65536,n_blocks=131072`（仍是262k寻址）；解除cap后
+   所需 host pinned c2/c4/c8=10.9/21.8/43.5GiB、GPU index=1.28/2.56/5.12GiB；主机总RAM
+   63.7GiB/free41.9GiB，GPU权重~20.1GiB；c4/1m、c8/1m物理装不下（需分页/多卡/压缩索引）。
+2) TTFT：真实4×≥84k c4=45.5–45.7s（7.34–7.53k/lane，聚合~30k/s）。262k≤5s需≥52.4k/s/lane；
+   c4×262k需≥210k/s聚合（7×），c8×1m需≥1.68M/s（56×）。单4090+当前结构不可达。
+3) decode：实测c4/84k 94.9–95.3、c8/32k75.8–77.1；c4/84k host+wait10.4ms/token而QSA仅
+   ~1.4–1.5ms，QSA全零上限也仅~112tok/s（84k），262k~1m更低；100×c2/4/8不成立。
+4) spec单路(c1,4k,361 prompt,64 out)：no-spec163.9/169.6tok/s；`--spec mtp --draft-tokens3`
+   两次在text/layers/0 warmup FATAL（streamed下host fill lane queue读不到slice），无法启动；
+   `--spec dflash2 --draft-tokens12 --lm-head-draft`可用，173.5/177.4tok/s，accepted44/201=21.9%，
+   仍<200且eager/no-graph。需先修MTP streamed warmup并大幅优化spec。
+
+结论：上述新指标整体不可同时满足；需要用户放宽上下文/并发/TTFT目标或提供更大显存/多卡，
+并为索引分页、prefill重写、MTP修复、DFlash2 verify优化立项。未更新goal（原goal已blocked）。

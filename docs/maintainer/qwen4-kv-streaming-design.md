@@ -710,3 +710,56 @@ fair 4×≥84k、max-new=64、auto（94.9–95.3 tok/s）的 server 日志给出
 120，需要立项优化通用 decode host/GPU 路径（或调整验收目标）。其余 objective 项：单层/
 引擎 parity、10层4-lane真实4×≥84k prefill≥6k、1h soak、溢出安全 fallback 均已有证据。
 goal 保持 active（未满足 decode 性能门槛，不能宣称生产可用）。
+
+## 38. 新需求（2026-12-15）：262k 默认 / 1m 最大；c=2/4/8 长稳无MTP≥100；TTFT≤5s；MTP/DFlash2 单路≥200
+
+新需求与当前实测/物理账本差距如下（**当前不可交付；需要重新定义范围或做架构级改造**）：
+
+### 38.1 上下文
+- 262k 配置启动已实测：c2/c4/c8 均 ready，`[qsa-stream] blocks_per_row=65536`，
+  host_total=2720/5440/10880MiB，index_total=320/640/1280MiB；c8/262k 的 KV capacity
+  2,097,152 只 resident **20,435/32,768 pages**（不足以8路全长并发）。
+- 1m 目前没有实现：`qsa_stream_runtime.cpp` 的 `visible_cap=min(max_context,262144)`、
+  `qsa_layer.cpp` 的 visible 也 cap 262144。实测 c2 max_context=1,048,576 启动成功后
+  `[qsa-stream] blocks_per_row=65536 n_blocks=131072`，与262k相同，>262k不可寻址。
+- 若解除 cap，按当前线性布局（10 layer、2176B/4-token block）所需：
+
+| 配置 | host pinned pool | GPU direct index keys |
+|---|---:|---:|
+| c2/1m | 10,880 MiB | 1,280 MiB |
+| c4/1m | 21,760 MiB | 2,560 MiB |
+| c8/1m | 43,520 MiB | 5,120 MiB |
+
+  主机总 RAM 63.7GiB、当时 free 41.9GiB：c8/1m 仅 pinned pool 43.5GiB 已超过 free，另有
+  q4native host tier 等。GPU 侧 q4native 常驻权重已 ~20.1GiB，c4/1m 的 index2.5GiB + slots680MiB
+  + KV runtime 已把 24GiB 卡顶满；c8/1m 物理不可装。1m 支持需要先把 index/page 表移出 GPU 或
+  改为可分页索引、压缩/稀疏索引、多卡或大显存机，并解决位置编码扩展；不是参数开关。
+
+### 38.2 TTFT≤5s
+- 真实 4×≥84k c4 的 TTFT 已经 **45.5–45.7s**（prefill7.34–7.53k tok/s/lane，聚合~30k/s）。
+- 262k 单路在5s内需 ≥52.4k tok/s/lane；1m 需 ≥210k tok/s/lane。c4×262k 全部TTFT≤5s
+  需 ≥210k tok/s 聚合（当前~30k 的7倍）；c8×1m 需 ≥1.68M tok/s（当前~56倍）。
+  单张4090 + 当前MoE/稀疏attention结构无可能靠调参达到；需算法/内核/MQ或放宽目标。
+
+### 38.3 并发 decode（无MTP≥100 tok/s/lane）
+- 实测锚点：c4/84k no-MTP **94.9–95.3**；c8/32k **75.8–77.1**；c8/86k配置的短prompt
+  预填已TTFT77–188s（decode未测）；c2/262k、c4/262k、1m长文未做完整长稳实测（按内存/索引
+  账，c4/1m不可装、c8/262k边缘）。
+- c4/84k 的 host+wait=10.4ms/token，QSA 10层仅~1.4–1.5ms；即使 QSA 全零上限~112tok/s，
+  到262k/1m只会更差，无法保证100。c8更低。故“c2/4/8 在262k~1m长稳≥100”当前不成立。
+
+### 38.4 MTP / DFlash2 单路≥200（max_context=4096,c=1,streamed on，prompt361,max-new64）
+两次实测：
+- no-spec decode **163.9 / 169.6 tok/s**（本身已低于200）。
+- `--spec mtp --draft-tokens 3` 两次 warmup 均在
+  `text/layers/0 prefill columns=22: host fill: the lane queue could not read this slice ... NINFER_HOST_FILL_STRICT`
+  FATAL，streamed+MTP 当前无法启动服务；需先修复此缺陷。
+- `--spec dflash2 --draft-tokens12 --lm-head-draft` 可启动，decode **173.5 / 177.4 tok/s**，
+  accepted **44/201=21.9%**；eager 路径+低接受率+无 graph，仍低于200。
+  q4native 的 spec 另有历史观察：24 greedy tokens 与 no-spec 非bit-identical（精度问题需单独复核）。
+
+### 结论/需要的决策
+这套新指标（默认262k/最大1m、c2/4/8长稳、TTFT≤5s、无MTP≥100、MTP/DFlash2单路≥200）在单张
+4090（24GiB，主机64GiB）+ 当前q4native产物上**整体不可同时满足**；1m×c4/8在显存/主机内存
+账上已经不可能。需要用户选择：放宽上下文/并发/TTFT目标，或提供更大显存/多卡并单独立项做
+索引分页、prefill重写、MTP修复和DFlash2 verify优化。未做新目标前不宣称生产可用。
