@@ -1237,5 +1237,21 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   `cudaHostAllocMapped failed`。故自动候选仍保持只对 n_blocks<=262144（c4/262k）放大，
   大几何默认32768；显式 env window 仍可用，并受新增 retry 保护。
 - 验证：安全默认下 c4/1m host-tier/no-graph 启动 ready6.0s，`host_tiered=1 n_blocks=1048576`；
-  c4/1m `window=262144` 的资源不可靠（stalled/分配失败），仍需分region窗口而非单一大
-  pinned window。
+ c4/1m `window=262144` 的资源不可靠（stalled/分配失败），仍需分region窗口而非单一大
+ pinned window。
+
+## 67. round 64：尝试全量prepin以使host-tier路径可capture——在c4/262k第7层失败，确认pinned物理触摸上限
+
+- 新增 `KvStreamHostTier::all_blocks_pinned()/prepin_all()`，`QsaStreamLayerRuntime` 在
+  window==n_blocks 时启动即pin全部blocks并publish mapping；qsa_layer 加 all-pinned shortcut：
+  prepare直接用固定host_window/host_slot_table，不做metadata/pin/flush，用于尝试恢复CUDA graph
+  capture。
+- 实测 c4/maxctx262k/kv1,048,576/slots32768/host-tier + 默认window262144（无no-graph env）：
+  specine输出前7层 `host-tier prepin all blocks=262144` 都完成，但 **layer7** 的
+  `cudaHostAllocMapped failed`；retry降级到131072/65536/32768仍继续失败，startup FATAL。
+  此前“仅分配window不touch”的显式window262144 run可启动，但当prepin真实memcpy触摸570MiB×7层
+  ≈4GB pinned后失败——确认主机pinned可触摸额度约4GB级，不是20GB free physical。
+- 因此：c4/262k窗口虽然虚拟分配成功，不能全量prepin；全窗口触摸会在7层左右失败。正常lazy
+  host-tier在c4/262k只pin当前visible范围（78k prompt约1.7GB pinned）可运行，但不能覆盖到
+  完整262k；更大上下文必须分region/窗口滚动，而不是固定全量window。该prepin实验已全部回退
+  （runtime/qsa_layer/host_tier source restore到0694e7905）。
