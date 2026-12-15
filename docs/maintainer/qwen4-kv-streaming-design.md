@@ -330,3 +330,18 @@ benchmark（`test_qsa_kv_stream_resolve.cu`）：10 个 QSA 层，每层 2048 di
   Windows pinned 上限。下一步把该 host pool 分配/生命周期挂到 QSA execution（按层分配，启动一次），
   并将 qsa_prepare 写 host + 设备 slot 写路径接入。
 
+## 22. round 20：真实 churn（1135 selected / 240 new per layer）步耗时 13.2ms → 新瓶颈
+
+- 按 round18 的真实 4-lane 统计构造 churn 基准：10 层，每层 1135 selected blocks（union），每步
+  240 个新 blocks（其余命中），n_slots=2048；选择缓冲在计时前全部生成/拷贝，事件只测
+  grouped `kv_stream_resolve_layers`（resolve+upload）。
+- 结果：**`10-layer c4 realistic churn step: 13.232 ms`**，明显高于 all-miss worst-case 4.0ms！
+  原因定位：all-miss 时 slot 全空闲（free-slot hand 搜索 O(n_slots)）；churn 时每层约 895 个
+  hit 的 slot 带 `slot_stamp==stamp` 被保护，每个 miss 的 CLOCK victim 扫描要从 hand 走出
+  大量 protected slots 才能找到可淘汰 slot（约 240 misses × ~1000 protected 扫描/层），单线程
+  serial_device 在每层 CTA 上被这个 O(misses×protected) 支配；upload 只有5.2MB≈0.4ms。
+- 结论：下一步必须优化 serial/grouped victim selection——每步先一次性构建 unprotected 的
+  CLOCK 候选序列（O(n_slots) 扫描，miss 依次取，处理 ref second-chance），或直接并行 CLOCK
+  claim；把每层 victim 选择从 O(misses×protected) 降到 O(n_slots+misses)。这是实机流式性能的
+  关键（真实平均步 13.2ms 已超目标 8.3ms）。
+

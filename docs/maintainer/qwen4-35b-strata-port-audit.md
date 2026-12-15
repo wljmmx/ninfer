@@ -11133,3 +11133,11 @@ cudart cudaHostAllocMapped + cudaHostGetDevicePointer 逐层分配：每层 n_bl
 view 同址（UVA），释放成功；本机 63.7GB RAM / free44.4GB。容量/分配可行；仍无引擎接线、无真实
 4×84k 压测/soak，goal active。
 
+### 313.19 realistic churn 13.232ms → victim selection O(misses×protected)（round 20）
+
+新 churn 基准（10层，1135 selected/层，240 new/层，n_slots2048，计时仅 grouped resolve+upload）：
+**13.232 ms/step**，高于 all-miss 4.0ms。根因：hit slots 被 slot_stamp==stamp 保护，每个 miss 的
+CLOCK 扫描经过 ~1000 protected slots → O(misses×protected)/层；upload 仅≈0.4ms。下一步需每步
+一次性构建 unprotected CLOCK 候选序列（O(n_slots+misses)）或并行 claim，将真实步压回预算内。
+仍未接 qsa_layer/host 写读，goal active。
+

@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <vector>
 #include <memory>
+#include <random>
 #include <cstdint>
 
 using namespace ninfer::ops::detail::qsa;
@@ -245,6 +246,30 @@ int main() {
         bool outside=false; try { kv_stream_store_host_block(hp, 8, dsrc, 0); } catch (const std::out_of_range&) { outside=true; }
         assert(outside);
         cudaFree(dsrc);
+    }
+    // round 20: realistic churn benchmark — 10 layers, union 1135 blocks/layer, 240 new blocks per
+    // step (round 18 measurements), n_slots=2048. Selection buffers for all timed steps are built
+    // and copied BEFORE the timed region so the GPU event measures only resolve+upload.
+    {
+        const int nlayers=10, nb=4096, ns=2048, nsel=1135, nnew=240, reps=10; const std::uint64_t bb=2176;
+        std::vector<std::unique_ptr<KvStreamHostPool>> hp; std::vector<std::unique_ptr<KvStreamDeviceState>> st;
+        for(int l=0;l<nlayers;++l){ hp.push_back(std::make_unique<KvStreamHostPool>(nb,bb)); st.push_back(std::make_unique<KvStreamDeviceState>(nb,ns,bb)); }
+        std::mt19937 rng(12345); std::vector<std::vector<std::int32_t>> cur(nlayers);
+        for(int l=0;l<nlayers;++l){ cur[l].resize(nsel); for(int i=0;i<nsel;++i) cur[l][i]=i; std::shuffle(cur[l].begin(),cur[l].end(),rng); }
+        std::vector<std::vector<std::vector<int32_t>>> steps(reps, std::vector<std::vector<int32_t>>(nlayers));
+        for(int r=0;r<reps;++r){ for(int l=0;l<nlayers;++l){ for(int k=0;k<nnew;++k) cur[l][nsel-1-k]=(nb-1)-((r*nnew+k+l*7)%(nb-nsel)); std::shuffle(cur[l].begin(),cur[l].end(),rng); steps[r][l]=cur[l]; } }
+        KvStreamLayerGroup grp{}; grp.n_layers=nlayers; grp.n_q=1; grp.cap=nsel; grp.block_bytes=bb;
+        std::vector<std::vector<int32_t*>> di(reps, std::vector<int32_t*>(nlayers)); std::vector<int32_t*> dc(nlayers);
+        for(int l=0;l<nlayers;++l){ int32_t c=nsel; CK(cudaMalloc(&dc[l],4)); CK(cudaMemcpy(dc[l],&c,4,cudaMemcpyHostToDevice)); }
+        for(int r=0;r<reps;++r) for(int l=0;l<nlayers;++l){ CK(cudaMalloc(&di[r][l],nsel*4)); CK(cudaMemcpy(di[r][l],steps[r][l].data(),nsel*4,cudaMemcpyHostToDevice)); }
+        auto bind=[&](int r){ for(int l=0;l<nlayers;++l){ grp.layers[l].map=st[l]->map(); grp.layers[l].ids=di[r][l]; grp.layers[l].counts=dc[l]; grp.layers[l].host_blocks_device=hp[l]->device_view(); grp.layers[l].device_slots=st[l]->slots(); grp.layers[l].stamp=r+1; } };
+        bind(0); kv_stream_resolve_layers(grp,0); CK(cudaDeviceSynchronize());
+        cudaEvent_t e0,e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1)); CK(cudaEventRecord(e0));
+        for(int r=1;r<reps;++r){ bind(r); kv_stream_resolve_layers(grp,0); }
+        CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1)); float ms=0; CK(cudaEventElapsedTime(&ms,e0,e1)); ms/=(reps-1);
+        std::printf("10-layer c4 realistic churn step (1135 sel/layer, 240 new/layer): %.3f ms\n", ms);
+        for(int r=0;r<reps;++r) for(int l=0;l<nlayers;++l) cudaFree(di[r][l]);
+        for(int l=0;l<nlayers;++l) cudaFree(dc[l]); cudaEventDestroy(e0); cudaEventDestroy(e1);
     }
     std::puts("qsa_kv_stream_resolve_serial: ok (upload parity)");
     return 0;
