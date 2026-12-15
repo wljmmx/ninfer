@@ -295,3 +295,27 @@ precision (falls back to precision when absent); `max_context < 20480` stays q4n
 "Route precision for long context" text in the section above describes the pre-e2 interim policy;
 e2 supersedes it for long context when present.
 
+### Real-text validation (2026-12-15): native e2 NOT the default for long context
+
+The synthetic `"hello " * N` measurements above were re-tested with real wikitext+zhwiki long prompts
+(70% English / 30% Chinese tokens, calibrated 4.079 and 1.438 chars/token, unique marker at 70% depth)
+at c=4 / max_context 262k / auto KV / no-spec / chunk 4096:
+
+- real mixed QA (20,326 / 45,538 / 64,222 / 85,939 tokens): e2 wall **355.6 s**, TTFT
+  137 / 254 / 317 / 355 s; precision wall **79.4 s**, TTFT 30 / 57 / 71 / 79 s.
+- real 4×~84k, 128 out: e2 wall **509.7 s**, TTFT 8m11–8m26, prefill 629–664 tok/s, decode
+  33.8–40.5 tok/s/lane; precision wall **124.2 s**, TTFT 1m52–1m54, prefill 2.75–2.95k tok/s,
+  decode 12.8–13.0 tok/s/lane. e2 peak GPU 23,860/24,564 MiB; requests complete and server survives
+  70 s idle, but TTFT 8.5 minutes is not usable.
+- Cause: real routing sends almost every expert per 4096-token chunk; e2's host complement
+  (10,800/30,720 experts, ~35%) runs the CPU split half, and the q5 down generic BF16 path limits
+  aggregate prefill to ~819 tok/s even at c=4. `"hello "` only touched a few hot experts and kept
+  them in the GPU pool — synthetic numbers were routing-reuse artefacts. Precision's GGML host-leg
+  reaches ~2.9k tok/s aggregate on the same real data.
+
+**Decision: controller auto-line reverted to precision for max_context >= 20480**; native e2 stays an
+explicit artifact (`--model .../_e2.ninfer` still works, chunk 4096 auto-selected when chosen) and is
+not the automatic long-context choice until the CPU split path is optimized. Full data:
+`docs/maintainer/qwen4-native-e2-real-long-context-validation.md`. 24-id/PPL gates unchanged
+(e2 24-id = precision; PPL 1.175366 vs 1.175399).
+

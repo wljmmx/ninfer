@@ -334,3 +334,26 @@ pool (measured at explicit 524,288: 33 tok/s at p27 vs ~35-36 tok/s at auto 411,
   audit §310 updated. Use native e2 for long context; precision remains the fallback and p5k/short
   prefill winner.
 
+## Real-text validation corrects native e2 policy (2026-12-15 round 17)
+
+- 用 `eval/corpora/perplexity-1m/data/{wikitext,zhwiki}` 真实中英文长文（70/30 token；标定
+  wikitext 4.079、zhwiki 1.438 chars/token；70% 深度插唯一标记）在 c=4/262k、auto KV、rk4v4、
+  no-spec、chunk 4096 复测 native e2（warm server，请求体 thinking:false 但 server 仍按默认
+  preserve-thinking，16/128 输出被 thinking 占满，本轮只比吞吐）：
+  * 混合 QA（20,326/45,538/64,222/85,939 tokens）：e2 wall **355.6s**（TTFT 137/254/317/355s）；
+    precision wall **79.4s**（TTFT 30/57/71/79s）。
+  * 真实 4×~84k、128 out：e2 wall **509.7s**、TTFT **8m11–8m26**、prefill 629–664 tok/s、decode
+    33.8–40.5 tok/s/lane；precision wall **124.2s**、TTFT **1m52–1m54**、prefill 2.75–2.95k tok/s、
+    decode 12.8–13.0 tok/s/lane。e2 GPU 峰值 23,860/24,564 MiB，全部请求完成，70s idle 后 server
+    存活、无 dial resize —— 稳定但性能不可用。
+  * 根因：真实文本 4096-token chunk 每层路由几乎所有 256 专家；e2 host complement（10,800/30,720
+    槽，35%）走 CPU split 半边，q5 down 为通用 BF16，throughput 长期 ~819 tok/s aggregate；
+    之前 `"hello "` 重复只路由少数热专家留在 GPU pool，5k tok/s 是路由复用假象。precision 真实
+    文本 host-leg prefill ~2.9k tok/s aggregate。
+- **控制器已改回**：console 长上下文 auto-line 重新 `q4native -> precision`（不再自动选 e2）；
+  e2 仍为显式可用产物并保留 auto-chunk 4096，release manifest role `e2` 保留。评估配置长上下文
+  启动改回 precision；model card/分析文档/工程文档/台账 §311 更新。
+- 结论：当前真实 c=4 长上下文用 precision（4×84k total ~2m4，稳定）；native e2 需先补 q5 CPU
+  split 快路/CPU 线程或改 host-leg 后才能作为默认。详细见
+  `docs/maintainer/qwen4-native-e2-real-long-context-validation.md`。
+

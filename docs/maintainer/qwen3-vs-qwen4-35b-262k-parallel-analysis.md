@@ -134,3 +134,15 @@ alias 默认仅 `ggml_expert_banks`；`NINFER_STATIC_PLACEMENT=0` 生效；Q5_G6
 原始 Qwen3.6 对照结论不变：32 GiB 全 resident 的 1,094 tok/s 是硬件容量结果；但现在 24 GB 4090 上
 native e2 已在 c4/262k 明显超过 precision（尤其 4×90k 55.9s vs 84.1s），同时仍远低于 32 GiB 常驻。
 
+## 7. 2026-12-15 11:xx 再次修正：真实文本下 native e2 不成立，precision 重新成为长上下文首选
+
+§6 的 e2 优势是在 `"hello " * N` 上测得，**真实文本复测推翻了它**（详见
+`qwen4-native-e2-real-long-context-validation.md`）：真实 wikitext/zhwiki 上 4096-token chunk 路由
+几乎所有 256 专家，e2 的 host complement（10,800/30,720，35%）必须由 CPU split 半边计算，q5 down
+走通用 BF16，throughput 恒 ~819 tok/s aggregate。真实混合 QA（20/45/64/86k tokens）e2 wall 355.6s
+vs precision 79.4s；真实 4×~84k/128 out e2 wall 509.7s、TTFT 8m11–8m26 vs precision 124.2s、
+TTFT 1m52–1m54。e2 可完成（GPU峰 23,860/24,564MiB、idle 70s存活）但 TTFT 8.5 分钟不可用；decode
+33.8–40.5 vs precision 12.8–13.0 的快仅对 >~7.8k 输出才有意义。**控制器长上下文 auto-line 已退回
+`q4native -> precision`，e2 保留显式/实验产物。** 之前 §5/§6 的 synthetic 数字只对路由复用 hot-set
+情形成立，不能作为真实长上下文容量/性能结论。
+

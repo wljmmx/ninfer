@@ -1016,51 +1016,32 @@ class Launcher:
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
 
-            # Controller auto-line policy (2026-12-15): long prompts use the native e2 artifact (one
-            # q4_g64/q5_g64 object per expert per bank; the loader streams the host complement and
-            # keeps the device pool for the hot set). It beats precision at c4/262k (p90k 19.0s vs
-            # 23.0s, 4x20k 19.9s vs 24.7s, 4x90k 55.9s vs 84.1s) and avoids the resident q4native
-            # 20.1 GiB WDDM overcommit. Precision remains the fallback when no e2 sibling exists.
-            # Short contexts keep q4native. Direct CLI launches are unchanged.
+            # Controller auto-line policy (2026-12-15 after real-data validation): long prompts need
+            # streamed experts. q4native keeps ~20.1 GiB resident experts on a 24 GB card, leaving no
+            # headroom for a long-context KV arena (WDDM paging: 262k/c4 prefill becomes minutes).
+            # Route q4native launches in the long regime to the sibling precision artifact (GGML
+            # host-leg; real-text c4/84k TTFT 112 s vs e2 491 s). Native e2 was measured on real
+            # wikitext+zhwiki too: real routing fills the host complement CPU half and collapses
+            # prefill to ~640 tok/s aggregate (4x84k total 8m30 vs precision 2m4); it stays an
+            # explicit/experimental artifact, NOT the automatic long-context choice. Short contexts
+            # stay q4native; explicit precision/e2 launches are never redirected.
             auto_notes: list[str] = []
-            if max_context >= 20480:
-                lower = model.name.lower()
-                is_q4native = lower.endswith("_q4native.ninfer")
-                is_e2 = "_e2" in lower
-                if is_q4native or not is_e2:
-                    base = (model.name[:-len("_q4native.ninfer")] if is_q4native
-                            else model.name[:-len(".ninfer")])
-                    e2_name = base + "_e2.ninfer"
-                    e2_candidates = [model.with_name(e2_name)]
-                    parent = model.parent
-                    if is_q4native and parent.name.lower().endswith("_q4native"):
-                        e2_candidates.append(
-                            parent.with_name(parent.name[:-len("_q4native")] + "_e2") / e2_name)
-                    elif not is_q4native:
-                        e2_candidates.append(parent.with_name(parent.name + "_e2") / e2_name)
-                    e2_sibling = next((candidate for candidate in e2_candidates
-                                       if candidate.is_file()), None)
-                    if e2_sibling is not None and e2_sibling != model:
-                        auto_notes.append(
-                            f"controller auto-line: max_context {max_context} >= 20480 -> "
-                            f"{e2_sibling} (native e2, per-expert q4_g64/q5_g64 streamed experts; "
-                            "q4native resident experts cannot hold long context on 24 GB)")
-                        model = e2_sibling
-                if model.name.lower().endswith("_q4native.ninfer"):
-                    precision_name = model.name[:-len("_q4native.ninfer")] + ".ninfer"
-                    candidates = [model.with_name(precision_name)]
-                    if model.parent.name.lower().endswith("_q4native"):
-                        candidates.append(
-                            model.parent.with_name(model.parent.name[:-len("_q4native")]) /
-                            precision_name)
-                    sibling = next((candidate for candidate in candidates
-                                    if candidate.is_file()), None)
-                    if sibling is not None:
-                        auto_notes.append(
-                            f"controller auto-line: max_context {max_context} >= 20480 -> "
-                            f"{sibling} (precision, streamed experts; no native e2 sibling found; "
-                            "q4native resident experts cannot hold long context on 24 GB)")
-                        model = sibling
+            if max_context >= 20480 and model.name.lower().endswith("_q4native.ninfer"):
+                precision_name = model.name[:-len("_q4native.ninfer")] + ".ninfer"
+                candidates = [model.with_name(precision_name)]
+                if model.parent.name.lower().endswith("_q4native"):
+                    candidates.append(
+                        model.parent.with_name(model.parent.name[:-len("_q4native")]) /
+                        precision_name)
+                sibling = next((candidate for candidate in candidates
+                                if candidate.is_file()), None)
+                if sibling is not None:
+                    auto_notes.append(
+                        f"controller auto-line: max_context {max_context} >= 20480 -> "
+                        f"{sibling} (precision, streamed experts; real-text validation shows "
+                        "precision beats native e2; q4native resident experts cannot hold long "
+                        "context on 24 GB)")
+                    model = sibling
             if "_e2" in model.name.lower():
                 # Native e2 streams the host complement; the resident q4native chunk clamp does not
                 # apply and 4096 was the measured best (p5k 3.36 s vs 4.48 s at 1024). Keep the

@@ -10922,3 +10922,31 @@ proposal head 转换链 + 两条线重转、eval 配置适配；`508943439` 仍�
   长上下文启动改 e2；release manifest 增 role `e2`。重复：q4native 短上下文直连仍 resident 20.1GiB，
   长上下文由 console auto-line 选 e2。
 
+## 311. 真实长上下文 c=4 复测：native e2 prefill 崩塌，长上下文决策退回 precision（2026-12-15 round 17）
+
+- 真实语料：`eval/corpora/perplexity-1m/data/{wikitext,zhwiki}/00..03.txt`，70% 英文/30% 中文 token，
+  标定 wikitext 4.079 chars/token、zhwiki 1.438；每条 70% 深度插唯一维护窗口标记；c=4/262k、
+  auto shared KV 411,968、rk4v4、vision、no-spec、chunk 4096、warm server，`thinking:false` 请求
+  字段未被 server 采纳（日志仍默认 preserve thinking，16/128 都到 output limit、content 空），
+  因此本轮只评价吞吐/资源。
+- 真实混合 QA（20,326/45,538/64,222/85,939 tokens）：e2 wall **355.6s**，TTFT 2m17/4m14/5m17/5m55，
+  per-request prefill 517–612 tok/s；precision wall **79.4s**，TTFT 30/57/71/79s，prefill aggregate
+  ~2.5–3.3k tok/s。precision 快 4.5×。
+- 真实 4×~84k（80,612/81,961/83,621/80,333 tokens）、128 out：e2 wall **509.7s**，TTFT
+  8m10.7–8m26.5，prefill 628.9–663.9 tok/s/per req，decode 33.8–40.5 tok/s/lane，GPU 峰值
+  23,860/24,564MiB；precision wall **124.2s**，TTFT 1m51.9–1m54.3，prefill 2.75–2.95k tok/s，
+  decode 12.8–13.0 tok/s/lane。e2 两 wave 之间 idle 70s server 存活、无 dial resize、无 OOM/FATAL，
+  但 4×84k TTFT ~8.5 分钟不可用。**稳定但性能不可接受；precision 稳定且 4.1× 快。**
+- 原因：真实 4096-token chunk 每层路由近全部 256 experts；e2 的 host complement 10,800/30,720 槽
+  （~35%）由 CPU split 半边计算（q4 gate/up int16、q5 down 通用 BF16），throughput 恒 ~819 tok/s
+  aggregate（与 lanes 无关）；synthetic `"hello "` 只路由固定热专家留在 GPU pool → 5k tok/s 是
+  路由复用假象。e2 decode 单 lane 快 ~3×（33.8–40.5 vs 12.8–13）只对 >~7.8k 输出才有机会追平总
+  wall，不抵消 prefill 4.3× 差距。precision 的 GGML host-leg CPU 路径 + 映射/prefetch 真实文本
+  能到 ~2.9k tok/s。
+- 决策/改动：`tools/console/lmcache_console.py` 长上下文 auto-line 改回 `q4native -> precision`；
+  e2 不自动选（显式启动仍可用，选 e2 时 auto-chunk 4096 保留）；model card 加真实复测更正节；
+  release notes round 17；eval 配置长上下文恢复 precision；新文档
+  `docs/maintainer/qwen4-native-e2-real-long-context-validation.md`。产物/内核未变，precision PPL
+  1.177825、q4native 1.175399、e2 PPL 1.175366 门禁不变。后续要走 native e2：先补 q5 CPU int8/int16
+  快路、多线程 CPU split 或改 host-leg，并用真实长文验收（目标接近 precision ~2.9k tok/s）。
+

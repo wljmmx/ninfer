@@ -38,7 +38,7 @@ below.
 
 [`configs/qwen4_35b_a3b.yaml`](configs/qwen4_35b_a3b.yaml) adapts the upstream Qwen4-35B-A3B
 GPQA/AIME/IFBench/MMMU-Pro/ERQA/RealWorldQA/OpenAI-MRCR suites to this 4090 delivery line
-(`--max-concurrency` capped at 8, native e2 artifact for 262k with the controller's long-context
+(`--max-concurrency` capped at 8, precision artifact for 262k with the controller's long-context
 no-spec policy (DFlash2/MTP are slower under streamed experts; q4native + draft stays for short
 contexts), fill-aware auto shared KV 411,968 tokens, thinking budgets 131072/98304/49152;
 long-context 524288 is not yet a published local gate). [`configs/qwen3_6_35b_needle_haystack.yaml`](configs/qwen3_6_35b_needle_haystack.yaml)

@@ -228,3 +228,17 @@ precision 逐位一致；见台账 §307.4。stable/auto/24GB 保护仍按 §6�
   4×p20k 64out 19.9s vs 24.7s；4×p90k 16out 55.9s vs 84.1s；p5k 3.36s vs 1.83s（precision 仅在此短中段
   prefill 更快）。e2 startup ~35–38s、warmup ~5.5–6s；MTP3 p27 2.56s/117 ≈ no-spec；DFlash2 6.14s/83。
 
+## 10. 2026-12-15 11:xx：真实长上下文复测，native e2 退回显式实验路线
+
+真实 wikitext+zhwiki c=4/262k（auto KV, no-spec, chunk 4096）：混合 QA（20/45/64/86k tokens）e2 wall
+355.6s vs precision **79.4s**；4×~84k/128 out e2 wall **509.7s**、TTFT 8m11–8m26、prefill
+~640 tok/s aggregate，precision wall **124.2s**、TTFT 1m52–1m54、prefill 2.75–2.95k tok/s aggregate。
+e2 decode 33.8–40.5 tok/s/lane 快于 precision 12.8–13.0，但 prefill 慢 4.3×，正常输出长度下 total
+更慢。e2 稳定完成（GPU峰 23,860/24,564MiB、idle 70s 存活），但性能不可用。
+
+原因：真实 4096-token chunk 路由几乎所有专家，e2 host complement ~35% 走 CPU split（q5 down 通用
+BF16），~819 tok/s aggregate；synthetic `"hello "` 只路由热专家留在 GPU，之前 5k tok/s 是路由复用
+假象。**console 长上下文 auto-line 已改回 `q4native -> precision`**；e2 显式启动仍可用且 auto-chunk
+4096；放弃 e2 作为默认，直到补 CPU split 快路/线程或 host-leg 并用真实长文复测（见新文档
+`qwen4-native-e2-real-long-context-validation.md`）。precision 4×84k total ~2m4，是当前推荐。
+
