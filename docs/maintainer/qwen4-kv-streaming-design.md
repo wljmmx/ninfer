@@ -1278,3 +1278,16 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   prefill7.69–8.07k tok/s、decode **97.5–106.4 tok/s**（2 lane≥100、2 lane97.5），outputs16无错误。
 - 该安全上限避免在上下文增长到>181k tokens后把262k全window逐步touch到5.7GB而失败；超出
   fast path范围会走lazy host-driven fallback。完整262k/1m仍需rolling/region-tiered window。
+
+## 70. round 67：c8/262k host-tier 8路约16k prompts 全部完成
+
+- c8/max_context262144/kv-capacity2,097,152/slots32768/host-tier/no-graph，未设visible env；
+  prompt15,793–17,308 tokens、max-new16、8路并发。
+- startup5.02s；8个请求全部完成16输出（脚本仅打印时一个线程因Windows GBK控制台编码抛
+  UnicodeEncodeError，不影响server完成；日志确认req#1..8都done）；first4 TTFT8.0–9.0s、
+  next4 TTFT38.0–39.0s（queue约9s + engine29s）；decode76.7–94.1 tok/s；prefill多数
+  6.7–8.1k/lane（一条lane报告828.8 tok/s需谨慎）。
+- 启动账：`[qsa-stream] n_blocks=524288 n_slots=32768 host_tiered=1 host_total_mib=10880
+  slots=680 index=1280`；KV32768/32768 pages resident、runtime787.2MiB、free2.08GiB。
+- 此几何满足 `rows8*ceil(15.8k/4)≈32k <= window32768` 的direct fast path边界；更大上下文
+  仍超window回退。decode仍<100；并发queue使部分TTFT增大；1m/c4/8长稳未达。
