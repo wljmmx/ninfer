@@ -1080,3 +1080,26 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   测试 PASS（全部12 cases，含新增2例）。
 - 这证明 prepare 内核可在 pinned window 地址上工作；仍未在 qsa_layer 中按 host-known block Ids
   pin 目标块并 flush，所以尚未切到1m热路径；下一步需要 host-side position/block-id 通道。
+
+## 58. round 55：env-gated host tier 接入运行时，c4/1m 4×16k prompt首次端到端跑完（但极慢）
+
+- 新增 env `NINFER_QSA_HOST_TIER=1`（默认off，旧pinned路径保持）与可选
+  `NINFER_QSA_HOST_TIER_WINDOW`；`QsaStreamLayerRuntime` 持有 `KvStreamHostTier`。
+- `KvStreamHostTier` backing 对 >=512MiB 的 pool 自动改用磁盘临时文件映射（Windows
+  CreateFile+DeleteOnClose+CreateFileMapping+MapViewOfFile；可用 `NINFER_QSA_HOST_TIER_FILE=0`
+  禁用），避免 c4/1m 的22.8GB backing 直接 commit 导致 bad_alloc；小测试仍 malloc。
+- qsa_layer 的 tier prepare 路径：从 device 读回 positions/valid/table_rows（cudaMemcpyAsync+
+  stream sync），去重算出每个写 token 的 global block，pin 到窗口、publish mapping，用
+  host_window+host_slot_table 调 prepare；kernel stream sync 后 flush 目标 blocks 回 backing。
+- tier resolver 路径调用 `kv_stream_resolve_qsa_host_step`；sparse GQA 接收 window device
+  view 作为 fallback pointer（host step 对 overflow 抛错，正常选中集须全在 slots）。
+- 实测 c4/4096 host-tier + `--no-cuda-graph`：4 requests 完成（输出8），startup4.5s；
+  因 tier 路径含每层 sync，必须禁用 graph；outputs可作为路径冒烟（q4native本身跨run hash有波动）。
+- **c4/1m（max_context1m, kv-capacity4m, visible1m）4×约16k-token prompts host-tier +
+  no-graph：startup10.5s，4路全部完成（每路16输出，无FATAL/CUDA错误），但总耗时
+  **285.9–286.3s**、TTFT **253.7–285.7s**（4m13.7–4m45.7s）、prefill **228.9–232.7 tok/s**、
+  decode **30.3–50.7 tok/s**。此前同配置pinned版本prefill~68tok/s且20s hang未完成；host tier
+  使其能跑完，但 per-layer host metadata sync + backing cold读写导致性能不可用，需要下一阶段
+  消除同步/异步 staging。
+- 仍待：c8/1m GPU index(5.12GiB)在24GiB卡上仍会OOM（host tier只解决host pool）；需index压缩；
+  需要优化 host tier 的 sync/readback 与 prepare/upload 重叠，才能回到100/200目标。

@@ -81,6 +81,9 @@ private:
     std::uint64_t block_bytes_ = 0;
     std::uint64_t window_blocks_ = 0;
     std::uint8_t* backing_ = nullptr;
+    void* backing_mapping_ = nullptr;
+    void* backing_file_ = nullptr;
+    bool backing_mapped_ = false;
     std::uint8_t* window_host_ = nullptr;
     std::uint8_t* window_device_ = nullptr;
     std::int32_t* slot_table_host_ = nullptr;

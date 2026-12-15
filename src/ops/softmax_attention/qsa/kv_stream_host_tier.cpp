@@ -2,9 +2,19 @@
 
 #include <cuda_runtime.h>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <limits>
 #include <new>
 #include <stdexcept>
@@ -32,8 +42,58 @@ KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_b
     block_bytes_ = block_bytes;
     window_blocks_ = window_blocks;
     try {
-        backing_ = static_cast<std::uint8_t*>(std::malloc(backing_bytes()));
-        if (backing_ == nullptr) throw std::bad_alloc();
+        const char* file_env = std::getenv("NINFER_QSA_HOST_TIER_FILE");
+        const bool use_file_mapping =
+            backing_bytes() >= (512ULL << 20) &&
+            (file_env == nullptr || *file_env == '\0' || std::strcmp(file_env, "0") != 0);
+#ifdef _WIN32
+        if (use_file_mapping) {
+            // The c4/c8 1m backing would otherwise commit 21-43 GiB of pageable RAM and fail with
+            // bad_alloc when OS free memory is low. An actual disk-file mapping keeps the same
+            // CPU linear pointer while only resident pages consume physical RAM and no commit
+            // charge is taken for the cold tail.
+            const std::uint64_t bytes = backing_bytes();
+            wchar_t dir[MAX_PATH]; wchar_t path[MAX_PATH + 96];
+            const DWORD dir_len = GetTempPathW(MAX_PATH, dir);
+            static std::atomic<unsigned long> serial{0};
+            const unsigned long n = serial.fetch_add(1, std::memory_order_relaxed);
+            if (dir_len == 0 || dir_len >= MAX_PATH ||
+                swprintf(path, MAX_PATH + 96, L"%sninfer_qsa_tier_%lu_%lu.bin", dir,
+                         static_cast<unsigned long>(GetCurrentProcessId()), n) <= 0)
+                throw std::runtime_error("kv stream host tier: temp path failed");
+            HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+                                      nullptr, CREATE_ALWAYS,
+                                      FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+            if (file == INVALID_HANDLE_VALUE)
+                throw std::runtime_error("kv stream host tier: backing file create failed");
+            LARGE_INTEGER size{}; size.QuadPart = static_cast<LONGLONG>(bytes);
+            if (!SetFilePointerEx(file, size, nullptr, FILE_BEGIN) || !SetEndOfFile(file)) {
+                (void)CloseHandle(file);
+                throw std::runtime_error("kv stream host tier: backing file resize failed");
+            }
+            void* mapping = CreateFileMappingW(file, nullptr, PAGE_READWRITE,
+                static_cast<DWORD>(bytes >> 32), static_cast<DWORD>(bytes & 0xffffffffULL), nullptr);
+            if (mapping == nullptr) {
+                (void)CloseHandle(file);
+                throw std::runtime_error("kv stream host tier: CreateFileMapping failed");
+            }
+            void* view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0,
+                                       static_cast<SIZE_T>(bytes));
+            if (view == nullptr) {
+                (void)CloseHandle(mapping);
+                (void)CloseHandle(file);
+                throw std::runtime_error("kv stream host tier: MapViewOfFile failed");
+            }
+            backing_ = static_cast<std::uint8_t*>(view);
+            backing_mapping_ = mapping;
+            backing_file_ = file;
+            backing_mapped_ = true;
+        } else
+#endif
+        {
+            backing_ = static_cast<std::uint8_t*>(std::malloc(backing_bytes()));
+            if (backing_ == nullptr) throw std::bad_alloc();
+        }
         if (cudaHostAlloc(reinterpret_cast<void**>(&window_host_), window_bytes(),
                           cudaHostAllocMapped) != cudaSuccess) {
             throw std::runtime_error("kv stream host tier: cudaHostAllocMapped failed");
@@ -58,7 +118,18 @@ KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_b
         if (window_host_ != nullptr) { (void)cudaFreeHost(window_host_); window_host_ = nullptr; }
         if (slot_table_host_ != nullptr) { std::free(slot_table_host_); slot_table_host_ = nullptr; }
         if (slot_block_ != nullptr) { std::free(slot_block_); slot_block_ = nullptr; }
-        if (backing_ != nullptr) { std::free(backing_); backing_ = nullptr; }
+        if (backing_ != nullptr) {
+            if (backing_mapped_) {
+#ifdef _WIN32
+                (void)UnmapViewOfFile(backing_);
+                if (backing_mapping_ != nullptr) (void)CloseHandle(static_cast<HANDLE>(backing_mapping_));
+                if (backing_file_ != nullptr) (void)CloseHandle(static_cast<HANDLE>(backing_file_));
+#endif
+            } else {
+                std::free(backing_);
+            }
+            backing_ = nullptr;
+        }
         throw;
     }
 }
@@ -68,17 +139,32 @@ KvStreamHostTier::~KvStreamHostTier() {
     if (window_host_ != nullptr) (void)cudaFreeHost(window_host_);
     if (slot_table_host_ != nullptr) std::free(slot_table_host_);
     if (slot_block_ != nullptr) std::free(slot_block_);
-    if (backing_ != nullptr) std::free(backing_);
+    if (backing_ != nullptr) {
+        if (backing_mapped_) {
+#ifdef _WIN32
+            (void)UnmapViewOfFile(backing_);
+            if (backing_mapping_ != nullptr) (void)CloseHandle(static_cast<HANDLE>(backing_mapping_));
+            if (backing_file_ != nullptr) (void)CloseHandle(static_cast<HANDLE>(backing_file_));
+#endif
+        } else {
+            std::free(backing_);
+        }
+    }
 }
 
 KvStreamHostTier::KvStreamHostTier(KvStreamHostTier&& other) noexcept
     : n_blocks_(other.n_blocks_), block_bytes_(other.block_bytes_),
       window_blocks_(other.window_blocks_), backing_(other.backing_),
+      backing_mapping_(other.backing_mapping_), backing_file_(other.backing_file_),
+      backing_mapped_(other.backing_mapped_),
       window_host_(other.window_host_), window_device_(other.window_device_),
       slot_table_host_(other.slot_table_host_), slot_table_device_(other.slot_table_device_),
       slot_block_(other.slot_block_), clock_(other.clock_) {
     other.n_blocks_ = other.block_bytes_ = other.window_blocks_ = 0;
     other.backing_ = nullptr;
+    other.backing_mapping_ = nullptr;
+    other.backing_file_ = nullptr;
+    other.backing_mapped_ = false;
     other.window_host_ = other.window_device_ = nullptr;
     other.slot_table_host_ = other.slot_table_device_ = nullptr;
     other.slot_block_ = nullptr;

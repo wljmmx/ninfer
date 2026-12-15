@@ -1,6 +1,7 @@
 #include "models/common/text_arch/state/qsa_stream_runtime.h"
 
 #include "ops/softmax_attention/qsa/kv_stream.h"
+#include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
 #include "ops/softmax_attention/qsa/sparse_gqa_stream.h"
 
 #include <cstdlib>
@@ -30,8 +31,16 @@ std::int64_t env_positive(const char* name) {
 } // namespace
 
 QsaStreamLayerRuntime::QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_t n_slots,
-                                             std::uint64_t block_bytes)
-    : host(std::make_unique<ops::detail::qsa::KvStreamHostPool>(n_blocks, block_bytes)),
+                                             std::uint64_t block_bytes, bool tiered)
+    : host(tiered ? nullptr
+                  : std::make_unique<ops::detail::qsa::KvStreamHostPool>(n_blocks, block_bytes)),
+      host_tier(tiered ? std::make_unique<ops::detail::qsa::KvStreamHostTier>(
+                             n_blocks, block_bytes,
+                             env_positive("NINFER_QSA_HOST_TIER_WINDOW") > 0
+                                 ? static_cast<std::uint64_t>(
+                                       env_positive("NINFER_QSA_HOST_TIER_WINDOW"))
+                                 : 0)
+                       : nullptr),
       state(std::make_unique<ops::detail::qsa::KvStreamDeviceState>(
           static_cast<std::int32_t>(n_blocks), n_slots, block_bytes)) {
     std::size_t bytes = 0;
@@ -95,15 +104,17 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
     kv_heads_ = kv_heads;
 
     layers_.reserve(indexed_layers);
+    const bool host_tiered = env_positive("NINFER_QSA_HOST_TIER") > 0;
     for (std::uint32_t layer = 0; layer < indexed_layers; ++layer)
         layers_.push_back(std::make_unique<QsaStreamLayerRuntime>(
-            static_cast<std::uint64_t>(n_blocks_), n_slots_, block_bytes_));
+            static_cast<std::uint64_t>(n_blocks_), n_slots_, block_bytes_, host_tiered));
     std::fprintf(stderr,
                  "[qsa-stream] layers=%u blocks_per_row=%lld n_blocks=%lld n_slots=%d "
-                 "block_bytes=%llu host_total_mib=%.1f slots_total_mib=%.1f index_total_mib=%.1f\n",
+                 "block_bytes=%llu host_tiered=%d host_total_mib=%.1f slots_total_mib=%.1f index_total_mib=%.1f\n",
                  indexed_layers, static_cast<long long>(blocks_per_row_),
                  static_cast<long long>(n_blocks_), n_slots_,
                  static_cast<unsigned long long>(block_bytes_),
+                 host_tiered ? 1 : 0,
                  double(indexed_layers) * double(n_blocks_) * double(block_bytes_) / 1048576.0,
                  double(indexed_layers) * double(n_slots_) * double(block_bytes_) / 1048576.0,
                  double(indexed_layers) * double(n_blocks_) * 128.0 * 2.0 / 1048576.0);

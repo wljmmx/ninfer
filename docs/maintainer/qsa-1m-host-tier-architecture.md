@@ -93,3 +93,10 @@ Round 20 addendum: `kv_stream_upload_missed_host` bridges a resolver-produced mi
 host tier (stream sync, ctl/miss-list readback, overflow/window checks, upload_blocks_to_device,
 copy sync). Unit test `ninfer_qsa_kv_stream_host_upload_test` passes; qsa_layer integration and
 prepare write path remain to be done.
+Round 23 addendum: env-gated `NINFER_QSA_HOST_TIER=1` is now wired through runtime/qsa_layer
+(tiered prepare via host_window/host_slot_table with per-call device metadata readback+pin+flush;
+tiered resolver via kv_stream_resolve_qsa_host_step). `KvStreamHostTier` uses a disk temp-file
+mapping for >=512MiB backing (avoids c4/1m 22.8GB commit bad_alloc). With `--no-cuda-graph`:
+c4/4k smoke passes; c4/1m four ~16k prompts complete (16 tokens each, no errors) in ~286s,
+TTFT254-286s, prefill229-233tok/s, decode30-51tok/s — functional prototype but unusable perf
+due per-layer syncs/cold I/O. c8/1m still needs GPU index compression (5.12GiB).

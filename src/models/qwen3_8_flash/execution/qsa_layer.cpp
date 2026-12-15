@@ -1,6 +1,8 @@
 // This family's indexed mixer: the same Q/K/V/gate projection the dense mixer runs plus the two
 #include "ops/softmax_attention/qsa/kv_stream.h"
+#include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
 #include "models/common/text_arch/state/qsa_stream_runtime.h"
+#include <algorithm>
 #include <array>
 #include <memory>
 // indexer matrices, then prepare (the only writer of both caches), the indexer's block selection over
@@ -300,18 +302,69 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
     Tensor prepared_query      = projected.query;
     Tensor prepared_index_query = projected.index_query;
     if (streamed) {
-        const ops::QsaPrepareStreamCache stream_prepare{
+        ops::QsaPrepareStreamCache stream_prepare{
             stream_runtime->storage(),
             stream_runtime->kv_heads(),
             stream_runtime->blocks_per_row(),
-            static_cast<std::uint8_t*>(stream_layer->host->device_view()),
+            stream_layer->tiered()
+                ? nullptr
+                : static_cast<std::uint8_t*>(stream_layer->host->device_view()),
             stream_layer->state->slots(),
             stream_layer->state->map().page_table,
             stream_layer->index_keys,
         };
-        ops::qsa_prepare_streamed(projected, prepare_parameters, batch_view, rope, before,
-                                  stream_prepare, records, prepared_query, prepared_index_query,
-                                  execution);
+        if (stream_layer->tiered()) {
+            auto* tier = stream_layer->host_tier.get();
+            std::vector<std::int32_t> pos(static_cast<std::size_t>(width) * batch);
+            std::vector<std::int32_t> valid(static_cast<std::size_t>(batch));
+            std::vector<std::int32_t> table_rows(static_cast<std::size_t>(batch));
+            if (cudaMemcpyAsync(pos.data(), batch_view.positions.data, pos.size() * 4,
+                                cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+                cudaMemcpyAsync(valid.data(), batch_view.valid_columns.data, valid.size() * 4,
+                                cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+                cudaMemcpyAsync(table_rows.data(), batch_view.table_rows.data,
+                                table_rows.size() * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess)
+                throw std::runtime_error("qsa_layer host-tier prepare: metadata read failed");
+            if (cudaStreamSynchronize(s) != cudaSuccess)
+                throw std::runtime_error("qsa_layer host-tier prepare: metadata sync failed");
+            std::vector<std::int32_t> blocks;
+            blocks.reserve(pos.size());
+            for (int b = 0; b < batch; ++b) {
+                const int tr = table_rows[static_cast<std::size_t>(b)];
+                for (int t = 0; t < width; ++t) {
+                    if (t >= valid[static_cast<std::size_t>(b)]) break;
+                    const int p = pos[static_cast<std::size_t>(b) * width + t];
+                    if (p < 0) continue;
+                    const std::int64_t block =
+                        std::int64_t(tr) * stream_runtime->blocks_per_row() + (p / 4);
+                    if (block < 0 || block >= 2147483647LL)
+                        throw std::runtime_error("qsa_layer host-tier prepare: block id out of range");
+                    blocks.push_back(static_cast<std::int32_t>(block));
+                }
+            }
+            std::sort(blocks.begin(), blocks.end());
+            blocks.erase(std::unique(blocks.begin(), blocks.end()), blocks.end());
+            if (blocks.size() > tier->window_blocks())
+                throw std::runtime_error(
+                    "qsa_layer host-tier prepare: target blocks exceed pinned window");
+            for (const std::int32_t block : blocks)
+                (void)tier->pin_block(static_cast<std::uint64_t>(block));
+            tier->publish_mapping();
+            stream_prepare.host_window =
+                const_cast<std::uint8_t*>(tier->window_device_base());
+            stream_prepare.host_slot_table = tier->device_slot_table();
+            ops::qsa_prepare_streamed(projected, prepare_parameters, batch_view, rope, before,
+                                      stream_prepare, records, prepared_query, prepared_index_query,
+                                      execution);
+            if (cudaStreamSynchronize(s) != cudaSuccess)
+                throw std::runtime_error("qsa_layer host-tier prepare: kernel sync failed");
+            for (const std::int32_t block : blocks)
+                tier->flush_block(static_cast<std::uint64_t>(block));
+        } else {
+            ops::qsa_prepare_streamed(projected, prepare_parameters, batch_view, rope, before,
+                                      stream_prepare, records, prepared_query, prepared_index_query,
+                                      execution);
+        }
     } else {
         ops::qsa_prepare(projected, prepare_parameters, batch_view, rope, before, cache, records,
                          prepared_query, prepared_index_query, execution);
@@ -410,13 +463,20 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
             static const bool stream_timing =
                 std::getenv("NINFER_QSA_STREAM_TIMING") != nullptr;
             cudaEvent_t resolve_begin = nullptr, resolve_mid = nullptr, resolve_end = nullptr;
-            if (stream_timing) {
+            if (stream_layer->tiered()) {
+                ops::detail::qsa::kv_stream_resolve_qsa_host_step(
+                    *stream_layer->state, *stream_layer->host_tier,
+                    static_cast<const std::int32_t*>(selected.block_ids.data),
+                    static_cast<const std::int32_t*>(selected.block_counts.data),
+                    static_cast<const std::int32_t*>(batch_view.positions.data),
+                    static_cast<const std::int32_t*>(batch_view.valid_columns.data),
+                    static_cast<const std::int32_t*>(batch_view.table_rows.data), width, batch,
+                    stream_runtime->blocks_per_row(), selection_blocks, s);
+            } else if (stream_timing) {
                 (void)cudaEventCreate(&resolve_begin);
                 (void)cudaEventCreate(&resolve_mid);
                 (void)cudaEventCreate(&resolve_end);
                 (void)cudaEventRecord(resolve_begin, s);
-            }
-            if (stream_timing) {
                 const auto map = stream_layer->state->map();
                 ops::detail::qsa::kv_stream_resolve_qsa_serial(
                     map, static_cast<const std::int32_t*>(selected.block_ids.data),
@@ -462,7 +522,10 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                 stream_runtime->blocks_per_row(),
                 stream_layer->state->map().page_table,
                 stream_layer->state->slots(),
-                static_cast<const std::uint8_t*>(stream_layer->host->device_view()),
+                stream_layer->tiered()
+                    ? static_cast<const std::uint8_t*>(
+                          stream_layer->host_tier->window_device_base())
+                    : static_cast<const std::uint8_t*>(stream_layer->host->device_view()),
             };
             ops::qsa_sparse_gqa_streamed(prepared_query, gated_query, stream_gqa, batch_view,
                                          selected, gqa_envelope, work_, attention, execution);

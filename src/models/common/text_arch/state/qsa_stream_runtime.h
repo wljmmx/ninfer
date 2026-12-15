@@ -9,6 +9,7 @@
 namespace ninfer::ops::detail::qsa {
 class KvStreamHostPool;
 class KvStreamDeviceState;
+class KvStreamHostTier;
 } // namespace ninfer::ops::detail::qsa
 
 namespace ninfer::models::text_arch {
@@ -18,15 +19,17 @@ namespace ninfer::models::text_arch {
 // index-key plane [global block][128 BF16] consumed by the streamed indexer.
 struct QsaStreamLayerRuntime {
     QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_t n_slots,
-                          std::uint64_t block_bytes);
+                          std::uint64_t block_bytes, bool tiered = false);
     ~QsaStreamLayerRuntime();
 
     QsaStreamLayerRuntime(const QsaStreamLayerRuntime&) = delete;
     QsaStreamLayerRuntime& operator=(const QsaStreamLayerRuntime&) = delete;
 
     std::unique_ptr<ops::detail::qsa::KvStreamHostPool> host;
+    std::unique_ptr<ops::detail::qsa::KvStreamHostTier> host_tier;
     std::unique_ptr<ops::detail::qsa::KvStreamDeviceState> state;
     std::uint8_t* index_keys = nullptr;
+    [[nodiscard]] bool tiered() const noexcept { return host_tier != nullptr; }
 };
 
 // Program-owned streamed QSA runtime, attached to the text PagedKVCache. Allocation happens when
