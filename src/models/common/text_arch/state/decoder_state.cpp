@@ -228,9 +228,11 @@ PagedKVCache::PagedKVCache(DeviceSpan backing, const PagedKVCacheLayout& layout)
             throw std::runtime_error("QSA decode column fill failed");
         }
         qsa_ = q;
-        qsa_stream_ = std::make_unique<QsaStreamRuntime>(
-            q.spec.indexed_layers, max_context_, kv_heads_, layer_storage_.storage,
-            execution_tables_.row_count());
+        if (q.spec.indexed_layers == layers_) {
+            qsa_stream_ = std::make_unique<QsaStreamRuntime>(
+                q.spec.indexed_layers, max_context_, kv_heads_, layer_storage_.storage,
+                execution_tables_.row_count());
+        }
     }
 }
 

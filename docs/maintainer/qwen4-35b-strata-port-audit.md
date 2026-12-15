@@ -11188,3 +11188,49 @@ logical page 选中 blocks 必须位于同一 physical page 的固定 row。页�
 block_tables 且 prepare/indexer 同表，复杂且仍需新核。结论：必须新 streamed 分支；本轮无内核
 改动，goal active。
 
+### 313.26 QSA streamed kernel/prepare/indexer 模板分叉与单层 bit-exact parity（round 28）
+
+已实作并入库：`1304183c3` sparse_gqa 模板级 Streamed 分叉 + 2176B rk4v4 slot layout +
+`qsa_sparse_gqa_streamed`；`0ce5c8221` `qsa_prepare_streamed`（host authoritative 4-token block +
+resident write-through + 直接 GPU index-key plane）与 `qsa_indexer_streamed`；`4560abd8a` 单层
+全链 parity test。QSA-native resolver 修正 query-major selection、table_row*blocks_per_row+g
+复合块 id、live query partial-tail 自动入队、设备侧 epoch（graph replay 安全）。
+
+Release 测试全 PASS（旧/新输出或编码逐字相同）：`ninfer_qsa_streamed_gqa_test` 7 cases
+（BF16/rk4v4、Mma/Simt/FullPrefix、T=1/5/17/65/257、B=1/2、padded、partial tail）；
+`ninfer_qsa_streamed_prepare_test` 9 cases（host+slot write-through、K/V/scales、完成 index keys、
+q/iq/records 全比）；`ninfer_qsa_streamed_indexer_test` 5 cases（history 2,051..262,144、
+multi-row/不同 pattern）；`ninfer_qsa_streamed_layer_test` 7 cases（dense 两 lane 复合 table_row、
+全链 query/selection/attention bit-identical）。依旧默认 64-token paged 路径不回归（template
+默认 Streamed=false）。
+
+### 313.27 QSA streamed engine opt-in 接线 + paged main KV 解耦（round 29）
+
+`0f42291b7` 新增 `QsaStreamRuntime`（per indexed layer host pool/device state/direct index keys），
+挂 `PagedKVCache` 构造期、`NINFER_QSA_STREAMED=1` 才使能；`qsa_layer` 的真实路径改为
+prepare_streamed→indexer_streamed→`kv_stream_resolve_qsa_step`→sparse_gqa_streamed。旧 paged
+main K/V/scales 在「全部 attention 层都是 indexed」时替换为每层 256B/page dummy plane（保住
+page handles/table/sequence capacity 且容量账保持 affine），旧 `layer_view` 在 streamed 模式拒绝；
+`PagedKVCache::qsa_stream_enabled()` / `Program::kv_streamed_qsa()` 仅在全部层 streamed 时让
+engine 的旧 whole-history KV residency admission 与 ensure guard 跳过。混合模型自动回落旧路径。
+
+### 313.28 真实 q4native 4 lane 长文实测：并发跑通，但未达生产门槛（round 29）
+
+- c4/maxctx4096 小上下文 smoke：4 独立 prompt on/off 同配对 run 逐 lane sha16 相同（off arm
+  跨进程已知 host-fill warmup 偶有双 hash，数值权威是上述 op tests）；on 臂短上下文 decode
+  约 54–61 tok/s（off 约106–141）。说明真实 engine 已走流式分支但性能未优化。
+- 加 dummy plane 前的 4×86k 长文：KV tier `resident=2564`，只放行 2 个 prefill；另 2 个在
+  `[admit] waits for KV residency ... resident_tokens=164096` 后 202s/308s queue timeout→HTTP503；
+  2 active lane TTFT 10m26s/10m48s、prefill 250/254 tok/s。
+- 加 dummy plane（每层 256B/page、10 层）后，`--max-context 86016 --max-concurrency 4
+  --prefill-chunk 2048 --kv-capacity 344064 NINFER_QSA_STREAM_SLOTS=32768`：
+  4 独立 prompt 同时启动并全部完成，token 数 **76,968 / 78,004 / 84,047 / 85,421**，TTFT
+  **189.9 / 193.0 / 199.8 / 200.0 s**，每请求 prefill **1.59–1.67k tok/s**；无503/400/CUDA错误。
+  `[kv-tier] declared=5376 logical=5376 resident=5376 host_payload=0`；
+  `[qsa-stream] blocks_per_row=21504 n_blocks=86016 n_slots=32768 block_bytes=2176
+  host_total_mib=1785 slots_total_mib=680 index_total_mib=210`；capacity runtime 924.1 MiB、
+  free 1.96 GiB。**真实 4×84k 独立长文/c4 并发已跑通，但 prefill ~1.6k tok/s 远低于≥6k；**
+  `max_tokens=1`，decode≥120/180 与 1h soak 尚未通过；不能称生产可用，goal 仍 active。
+- 已知待办：并行化 resolver（当前单线程/层，长文 prefill union 大）、加 overflow/-1 slot
+  保护（当前 32768 slots 的 default 尚无 device-side fail/fallback）、删除/复用未用的旧
+  page-major `qsa_.index`（210MiB@84k c4）、streamed 模式补 24-id/PPL/dump 门禁与长 decode/1h soak。
