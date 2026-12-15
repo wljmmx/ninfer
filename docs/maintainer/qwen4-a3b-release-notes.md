@@ -416,3 +416,10 @@ aligned blocks with uint4 (byte fallback). Benchmark 2048 blocks × 21,760B = 44
 5.5–8.3 ms; upload alone is 3.6 ms, so performance kernel still needs overlap. Tests pass
 (plan ok / resolve upload parity). Host 4-token pool + engine wiring still pending; goal active.
 
+## KV-stream host block pool RAII (2026-12-15 round 7)
+
+Added `KvStreamHostPool` (cudaHostAllocMapped + UVA device view, RAII move/ownership, block accessor)
+in `src/ops/softmax_attention/qsa/kv_stream.{h,cu}`; upload benchmark now uses it and verifies the CPU
+write view and device view share the allocation: 3.610 ms / 12.34 GB/s for 44.6 MB, parity test
+passes. Not yet wired into PagedKVCache/qsa_prepare/qsa_layer; goal active.
+

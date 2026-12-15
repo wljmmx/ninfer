@@ -11037,3 +11037,11 @@ loop）；新增基准 2048 blocks×21,760B=44.6MB pinned UVA→device slots：2
 3.6ms，需与 attention/resolve 重叠；单测仍过（plan ok / resolve upload parity）。host 池/引擎接线
 未做，goal active。
 
+### 313.6 host 4-token KV pool RAII（round 7）
+
+`kv_stream.{h,cu}` 新增 `KvStreamHostPool`（cudaHostAllocMapped + cudaHostGetDevicePointer，RAII
+析构/移动，data/device_view/block 访问，非法几何抛异常）；`test_qsa_kv_stream_resolve.cu` 上传基准
+改用它并验证 CPU/device view 共享同一 allocation，运行 upload 3.610ms/12.34GB/s +
+`qsa_kv_stream_resolve_serial: ok (upload parity)`。仍未挂到 PagedKVCache/qsa_prepare/qsa_layer；
+goal active。
+

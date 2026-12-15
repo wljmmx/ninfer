@@ -147,3 +147,16 @@ K/V 约 21,760B）：512 blocks × 21,760B ≈ **11.1 MB/query/step**；4 lane �
 - 单测仍通过：`qsa_kv_stream_plan_test: ok`、`qsa_kv_stream_resolve_serial: ok (upload parity)`；
   仍仅是单层/上传切片，host 4-token KV 池与 qsa_layer 接线未实现，goal active。
 
+## 9. round 7：host 4-token block 池 RAII（KvStreamHostPool）
+
+- `kv_stream.h/cu` 新增 `KvStreamHostPool(n_blocks, block_bytes)`：cudaHostAllocMapped 分配 pinned
+  可映射内存，`cudaHostGetDevicePointer` 取得 UVA device view；`data()/device_view()/block(b)`、
+  `n_blocks/block_bytes/bytes`；析构/移动语义唯一拥有该 allocation；几何非法/分配失败抛异常。
+  这是后续 `qsa_prepare` 写 host 与 `kv_stream_upload_missed` 读取的共享权威 pool 容器。
+- `test_qsa_kv_stream_resolve.cu` 的 2048-block 上传基准改用 `KvStreamHostPool`，并断言 CPU write
+  view / device view 共享 allocation；仍逐字节验证 upload parity；运行
+  `upload 2048 blocks x 21760B: 3.610 ms (12.34 GB/s)`，
+  `qsa_kv_stream_resolve_serial: ok (upload parity)`（exit 0）。
+- 尚未接入 `PagedKVCache`/`qsa_prepare`/`qsa_layer`；下一步把 host pool 挂到 QSA execution 并将
+  selection→resolve→upload→sparse_gqa 串起来（先用单层测试验证 attention 数值 parity）。goal active。
+

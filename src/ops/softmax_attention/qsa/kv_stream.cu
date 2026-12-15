@@ -1,6 +1,8 @@
 #include "ops/softmax_attention/qsa/kv_stream.h"
 
 #include <cuda_runtime.h>
+#include <stdexcept>
+#include <string>
 
 namespace ninfer::ops::detail::qsa {
 namespace {
@@ -132,3 +134,49 @@ void kv_stream_upload_missed(const KvStreamDeviceMap& map, const std::uint8_t* h
 }
 
 } // namespace ninfer::ops::detail::qsa
+
+namespace ninfer::ops::detail::qsa {
+
+KvStreamHostPool::KvStreamHostPool(std::uint64_t n_blocks, std::uint64_t block_bytes)
+    : n_blocks_(n_blocks), block_bytes_(block_bytes) {
+    if (n_blocks == 0 || block_bytes == 0 || n_blocks > (UINT64_MAX / block_bytes)) {
+        throw std::invalid_argument("kv stream host pool: invalid geometry");
+    }
+    const std::size_t bytes = static_cast<std::size_t>(n_blocks * block_bytes);
+    void* host = nullptr;
+    if (cudaHostAlloc(&host, bytes, cudaHostAllocMapped) != cudaSuccess) {
+        throw std::runtime_error("kv stream host pool: cudaHostAllocMapped failed");
+    }
+    void* dev = nullptr;
+    if (cudaHostGetDevicePointer(&dev, host, 0) != cudaSuccess) {
+        cudaFreeHost(host);
+        throw std::runtime_error("kv stream host pool: cudaHostGetDevicePointer failed");
+    }
+    data_        = static_cast<std::uint8_t*>(host);
+    device_view_ = static_cast<std::uint8_t*>(dev);
+}
+
+KvStreamHostPool::~KvStreamHostPool() {
+    if (data_ != nullptr) { (void)cudaFreeHost(data_); }
+}
+
+KvStreamHostPool::KvStreamHostPool(KvStreamHostPool&& other) noexcept
+    : data_(other.data_), device_view_(other.device_view_), n_blocks_(other.n_blocks_),
+      block_bytes_(other.block_bytes_) {
+    other.data_ = other.device_view_ = nullptr;
+    other.n_blocks_ = other.block_bytes_ = 0;
+}
+
+KvStreamHostPool& KvStreamHostPool::operator=(KvStreamHostPool&& other) noexcept {
+    if (this != &other) {
+        if (data_ != nullptr) { (void)cudaFreeHost(data_); }
+        data_ = other.data_; device_view_ = other.device_view_;
+        n_blocks_ = other.n_blocks_; block_bytes_ = other.block_bytes_;
+        other.data_ = other.device_view_ = nullptr;
+        other.n_blocks_ = other.block_bytes_ = 0;
+    }
+    return *this;
+}
+
+} // namespace ninfer::ops::detail::qsa
+

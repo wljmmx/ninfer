@@ -37,4 +37,35 @@ void kv_stream_resolve_serial(const KvStreamDeviceMap& map, const std::int32_t* 
 void kv_stream_upload_missed(const KvStreamDeviceMap& map, const std::uint8_t* host_blocks_device,
                              std::uint8_t* device_slots, std::uint64_t block_bytes, cudaStream_t stream);
 
+
+// RAII owner for the pinned, device-mapped host 4-token KV block pool. cudaHostAllocMapped gives the
+// UVA device view that `kv_stream_upload_missed` copies from; `data()` is the CPU write view used by
+// qsa_prepare / host append. Zero-copy UVA is the same HostKv layout Strata streams from. Throws
+// std::runtime_error on allocation failure; no copy/move aliasing of the CUDA allocation.
+class KvStreamHostPool {
+public:
+    KvStreamHostPool(std::uint64_t n_blocks, std::uint64_t block_bytes);
+    ~KvStreamHostPool();
+    KvStreamHostPool(const KvStreamHostPool&)            = delete;
+    KvStreamHostPool& operator=(const KvStreamHostPool&) = delete;
+    KvStreamHostPool(KvStreamHostPool&&) noexcept;
+    KvStreamHostPool& operator=(KvStreamHostPool&&) noexcept;
+
+    [[nodiscard]] std::uint8_t* data() noexcept { return data_; }
+    [[nodiscard]] const std::uint8_t* data() const noexcept { return data_; }
+    [[nodiscard]] std::uint8_t* device_view() noexcept { return device_view_; }
+    [[nodiscard]] const std::uint8_t* device_view() const noexcept { return device_view_; }
+    [[nodiscard]] std::uint64_t n_blocks() const noexcept { return n_blocks_; }
+    [[nodiscard]] std::uint64_t block_bytes() const noexcept { return block_bytes_; }
+    [[nodiscard]] std::uint64_t bytes() const noexcept { return n_blocks_ * block_bytes_; }
+    [[nodiscard]] std::uint8_t* block(std::uint64_t b) noexcept { return data_ + b * block_bytes_; }
+    [[nodiscard]] const std::uint8_t* block(std::uint64_t b) const noexcept { return data_ + b * block_bytes_; }
+
+private:
+    std::uint8_t* data_        = nullptr;
+    std::uint8_t* device_view_ = nullptr;
+    std::uint64_t n_blocks_    = 0;
+    std::uint64_t block_bytes_ = 0;
+};
+
 } // namespace ninfer::ops::detail::qsa

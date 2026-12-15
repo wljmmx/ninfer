@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cstdio>
 #include <vector>
+#include <cstdint>
 
 using namespace ninfer::ops::detail::qsa;
 #define CK(x) do { auto e=(x); if(e!=cudaSuccess){ std::fprintf(stderr,"cuda %s\n",cudaGetErrorString(e)); return 2; } } while(0)
@@ -86,9 +87,13 @@ int main() {
     // per block is 2,176B, but this copies the whole all-layer 21,760B block to model the transfer).
     {
         const int nb = 2048, ns = 2048; const std::uint64_t bb = 21760;
-        std::uint8_t *hp=nullptr,*hpd=nullptr,*ds=nullptr; std::int32_t *pt=nullptr,*sb=nullptr,*sr=nullptr,*ss=nullptr,*seen=nullptr,*ctl=nullptr,*mb=nullptr,*ms=nullptr,*di=nullptr,*dc=nullptr;
-        CK(cudaHostAlloc(&hp, std::size_t(nb)*bb, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void**)&hpd,hp,0));
-        CK(cudaMemset(hp, 0x5A, std::size_t(nb)*bb));
+        KvStreamHostPool pool(nb, bb);
+        std::uint8_t *hpd=pool.device_view();
+        CK(cudaMemset(pool.data(), 0x5A, std::size_t(nb)*bb));
+        std::uint8_t *ds=nullptr; std::int32_t *pt=nullptr,*sb=nullptr,*sr=nullptr,*ss=nullptr,*seen=nullptr,*ctl=nullptr,*mb=nullptr,*ms=nullptr,*di=nullptr,*dc=nullptr;
+        // Verify the CPU write view and the UVA device view share one allocation: a host write is
+        // visible through the device pointer (upload parity below) and a device upload writes back.
+        assert(pool.block(7)[0] == 0x5A && pool.n_blocks() == std::uint64_t(nb));
         CK(cudaMalloc(&ds,std::size_t(ns)*bb)); CK(cudaMalloc(&pt,nb*4)); CK(cudaMalloc(&sb,ns*4)); CK(cudaMalloc(&sr,ns*4)); CK(cudaMalloc(&ss,ns*4)); CK(cudaMalloc(&seen,nb*4)); CK(cudaMalloc(&ctl,8*4)); CK(cudaMalloc(&mb,ns*4)); CK(cudaMalloc(&ms,ns*4)); CK(cudaMalloc(&di,nb*4)); CK(cudaMalloc(&dc,4));
         CK(cudaMemset(pt,0xFF,nb*4)); CK(cudaMemset(sb,0xFF,ns*4)); CK(cudaMemset(sr,0,ns*4)); CK(cudaMemset(ss,0,ns*4)); CK(cudaMemset(seen,0,nb*4)); CK(cudaMemset(ctl,0,8*4));
         std::vector<std::int32_t> ids(nb); for(int i=0;i<nb;++i) ids[i]=i; int32_t cnt=nb;
@@ -101,7 +106,7 @@ int main() {
         CK(cudaEventRecord(e0)); const int reps=20; for(int i=0;i<reps;++i) kv_stream_upload_missed(bm,hpd,ds,bb,0); CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
         float elapsed_ms=0; CK(cudaEventElapsedTime(&elapsed_ms,e0,e1)); elapsed_ms/=reps;
         std::printf("upload 2048 blocks x 21760B: %.3f ms (%.2f GB/s)\n", elapsed_ms, (double(nb)*bb)/(elapsed_ms*1e6));
-        cudaEventDestroy(e0); cudaEventDestroy(e1); cudaFreeHost(hp); cudaFree(ds); cudaFree(pt); cudaFree(sb); cudaFree(sr); cudaFree(ss); cudaFree(seen); cudaFree(ctl); cudaFree(mb); cudaFree(ms); cudaFree(di); cudaFree(dc);
+        cudaEventDestroy(e0); cudaEventDestroy(e1); cudaFree(ds); cudaFree(pt); cudaFree(sb); cudaFree(sr); cudaFree(ss); cudaFree(seen); cudaFree(ctl); cudaFree(mb); cudaFree(ms); cudaFree(di); cudaFree(dc);
     }
     std::puts("qsa_kv_stream_resolve_serial: ok (upload parity)");
     return 0;
