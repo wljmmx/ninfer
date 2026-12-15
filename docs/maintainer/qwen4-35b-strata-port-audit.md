@@ -11171,3 +11171,12 @@ resident slot）、qsa_indexer/qsa_sparse_gqa_streamed（4-token slot table 读�
 需 host/slot 布局）、qsa_layer 用 grouped resolve；先做单层单 lane 旧/新数值 parity。本轮仅完成
 接线点核对/分叉设计，尚未写 streamed kernel；goal active。
 
+### 313.24 sparse_gqa 硬编码16 blocks/page，需新建 streamed kernel 分支（round 25）
+
+`sparse_gqa_launch.cu` 第159–183行：直接 page(cache.k_pages/v_pages/scales)、i32(block_tables)，
+行距 `nb[1]/4`、block 数 `ne[0]`；内核按 block/16 page 表 + block%16 行寻址，`QsaIndexCacheView`
+同 page-major；`PagedKVBatchLayerView` 无 page_tokens 可插拔。当前代码没有可用的4-token
+streamed kernel；需新增 `qsa_sparse_gqa_streamed`/`qsa_indexer_streamed`（或 fork 模板），读取
+4-token slot table / host index keys，并在 prepare 写 host/slot；先单层数值 parity。本轮只确认
+该分叉点，未写 streamed kernel；goal active。
+

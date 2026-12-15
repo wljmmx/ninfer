@@ -417,3 +417,22 @@ benchmark（`test_qsa_kv_stream_resolve.cu`）：10 个 QSA 层，每层 2048 di
   max abs/rel 误差门限），再接 10 层/4 lane，再做真实 4×84k 压测。本轮只完成接线点核对和
   分叉设计，尚未写 `qsa_prepare_streamed`/`qsa_sparse_gqa_streamed` 代码。
 
+## 27. round 25：sparse_gqa 内核硬编码 page 寻址，必须新 streamed kernel（已确认）
+
+- 核对 `sparse_gqa_launch.cu`：`SparseGqaArguments` 直接传 `page(cache.k_pages)` 的四组 Tensor
+  视图（data + nb[1..3]）与 `i32(cache.block_tables)`，第172行传 `cache.block_tables.nb[1] / 4`
+  作行距参数、第183行 `selected.block_ids.ne[0]` 作 S；内核以 `block_id / 16` page 表 +
+  `block_id % 16` row 寻址（`QsaIndexCacheView.keys` 同为 [128,16,1,G] page-major）。
+- `PagedKVBatchLayerView` 无 page_tokens/可插拔 view；`KVPageGeometry.page_tokens` 默认64，但
+  QSA sparse kernel 的 block→page 映射是编译期常量 16 blocks/page，不能把 device slot table
+  (2048 个 4-token slot) 直接伪装成 `block_tables`（否则 page_table[g/16] 指向的物理页需同时
+  容纳 16 个 blocks）。因此必须写新的 **streamed sparse_gqa / indexer kernel branch**：
+  - 4-token block slot table 替代 `block_tables[g/16]`；K/V/scales/index keys 从
+    `KvStreamDeviceState::slots()` 以 4-token block 为行读取；
+  - indexer 扫历史全 blocks 时从 host/slot 的 4-token index keys 读取（需把 index planes 纳入
+    block_bytes布局/另行 compact host view）；
+  - prepare 新路径写 host+resident slot（`kv_stream_store_host_block`/UVA写 kernel）。
+- 本轮未改稀疏内核源码，只确认它不是小 patch 能完成；需要新建 streamed kernel 分支（可从
+  `sparse_gqa_launch.cu` 模板 fork 或新增 `qsa_sparse_gqa_streamed` + `qsa_indexer_streamed`），
+  先做单层数值 parity，再接 qsa_layer grouped resolve/真实 4×84k 压测。goal active。
+
