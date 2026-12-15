@@ -1291,3 +1291,14 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   slots=680 index=1280`；KV32768/32768 pages resident、runtime787.2MiB、free2.08GiB。
 - 此几何满足 `rows8*ceil(15.8k/4)≈32k <= window32768` 的direct fast path边界；更大上下文
   仍超window回退。decode仍<100；并发queue使部分TTFT增大；1m/c4/8长稳未达。
+
+## 71. round 68：安全自动window(131072)下 c4/262k + 4路77–85k prompts 长文验证
+
+- c4/max_context262144/kv1048576/slots32768/host-tier/no-graph，未设window env（自动
+  131072），4路76,968/78,004/85,421/84,047 prompts、max-new64。
+- 实测 startup5.53s；TTFT46.0–49.4s；prefill6.54–6.71k tok/s；decode
+  **96.2 / 96.9 / 102.7 / 103.9 tok/s**（2 lane<100、2 lane≥100）；total49.6–50.0s；
+  4路output64无错误。KV16384/16384 resident、runtime741.1MiB、free2.13GiB。
+- 对比：显式window262144（同prompt）no-graph decode98.0–99.5；安全window131072下相近
+  （96.2–103.9），说明上限降低未显著损害78k长文direct路径，同时避免全量prepin物理pinned
+  超限。c4仍不能稳定per-lane≥100；c8/1m与完整262k/1m rolling window仍未解。
