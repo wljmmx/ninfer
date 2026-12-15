@@ -11154,3 +11154,11 @@ parity 全 exit0。仍未接 qsa_layer/host 写读，goal active。
 `KvStreamHostPool(262144,2176)`（570,425,344B，Qwen4 262k 单层 host 池）构造/首尾写入/读出/析构通过；
 churn 0.804ms、grouped4.235ms、warm0.498ms、upload3.572ms；全部测试 exit0。仍未接 qsa_layer，goal active。
 
+### 313.22 QSA layer 真实 selection→resolve_step 探针接线（round 23）
+
+qsa_layer.cpp env-gated `NINFER_QSA_KV_STREAM_PROBE`：每层 host/device state（4096/2048/2176B）+
+`qsa_indexer` 真实 block_ids/block_counts 指针调用 `kv_stream_resolve_step`（slot 尚未被
+sparse_gqa 读）。precision prompt997/16out：off req0.87s sha a557d5b7764a6a77；on req0.96s **sha
+相同**、无错误；ready ~10–11s。真实层 selection 布局/指针接线验证通过，仍未切 prepare/sparse_gqa
+4-token 读写；goal active。
+

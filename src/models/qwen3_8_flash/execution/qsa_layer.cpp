@@ -1,4 +1,7 @@
 // This family's indexed mixer: the same Q/K/V/gate projection the dense mixer runs plus the two
+#include "ops/softmax_attention/qsa/kv_stream.h"
+#include <array>
+#include <memory>
 // indexer matrices, then prepare (the only writer of both caches), the indexer's block selection over
 // four-token KV blocks, and the sparse GQA read that consumes it. Its diagnostics live here too -
 // the two QSA gates compare bytes from two runs of the same prefix, so the only usable evidence is a
@@ -134,6 +137,29 @@ void qsa_meta_probe(const char* stage, int layer, const Tensor& positions, const
 bool qsa_dense_read() {
     static const bool dense = std::getenv("NINFER_QSA_DENSE_READ") != nullptr;
     return dense;
+}
+} // namespace
+
+namespace {
+struct KvStreamProbeLayer {
+    std::unique_ptr<ninfer::ops::detail::qsa::KvStreamHostPool> host;
+    std::unique_ptr<ninfer::ops::detail::qsa::KvStreamDeviceState> state;
+    std::int32_t stamp = 0;
+    KvStreamProbeLayer()
+        : host(std::make_unique<ninfer::ops::detail::qsa::KvStreamHostPool>(4096, 2176)),
+          state(std::make_unique<ninfer::ops::detail::qsa::KvStreamDeviceState>(4096, 2048, 2176)) {}
+};
+void qsa_kv_stream_probe(int fidx, const ops::QsaBlockSelection& selected, std::int32_t n_q,
+                         cudaStream_t stream) {
+    static std::array<std::unique_ptr<KvStreamProbeLayer>, 16> layers;
+    static std::once_flag init;
+    std::call_once(init, [] { for (auto& l : layers) l = std::make_unique<KvStreamProbeLayer>(); });
+    if (fidx < 0 || fidx >= 16 || n_q <= 0) { return; }
+    auto& l = *layers[static_cast<std::uint32_t>(fidx)];
+    l.stamp += 1;
+    ninfer::ops::detail::qsa::kv_stream_resolve_step(
+        *l.state, *l.host, static_cast<const std::int32_t*>(selected.block_ids.data),
+        static_cast<const std::int32_t*>(selected.block_counts.data), n_q, 512, l.stamp, stream);
 }
 } // namespace
 
@@ -335,6 +361,9 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                         width * batch, s);
         qsa_dump_tensor("NINFER_QSA_SELECTION_DUMP", counts_name.c_str(), qsa.block_counts, fidx,
                         width * batch, s);
+        if (std::getenv("NINFER_QSA_KV_STREAM_PROBE") != nullptr) {
+            qsa_kv_stream_probe(fidx, selected, width * batch, s);
+        }
     qsa_mark(s, "indexer", fidx);
         // The sparse Op applies the output gate itself, so its output is already the gated
         // attention result the dense arm computes with sigmoid_mul.

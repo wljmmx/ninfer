@@ -372,3 +372,21 @@ benchmark（`test_qsa_kv_stream_resolve.cu`）：10 个 QSA 层，每层 2048 di
   3.572ms/12.48GB/s、serial resolve 0.880ms；全部 parity 测试 exit 0。
 - 仍未接 qsa_layer/host 写读；下一步进入 QSA execution 接线。
 
+## 25. round 23：QSA layer 真实接线探针（env-gated，输出不变）
+
+- `qsa_layer.cpp` 加 include `kv_stream.h` 与 `qsa_kv_stream_probe`（仅 `NINFER_QSA_KV_STREAM_PROBE` 设置时
+  启用）：每层懒初始化 `KvStreamHostPool(4096,2176)` + `KvStreamDeviceState(4096,2048,2176)`（10 层
+  共约 89MB host + 44.6MB device），在 `qsa_indexer` 的**真实 selection 指针** `selected.block_ids.data` /
+  `block_counts.data`（n_q=width*batch, cap512）之后、`qsa_sparse_gqa` 之前调用
+  `kv_stream_resolve_step`。slot 尚未被 attention 读取，所以不影响数值/输出；用于验证真实 QSA 层
+  的 selection 布局/指针接线并测探针开销。
+- 实测（precision，maxctx32768 c1，prompt997 tokens，16 out，enable_thinking:false）：
+  probe off：ready 11.29s，req 0.87s，content sha `a557d5b7764a6a77`；
+  probe on：ready 10.47s，req 0.96s，**content sha 完全相同 `a557d5b7764a6a77`**（无错误）。
+  说明真实 QSA layer 的 indexer→resolve_step→upload 指针/布局接线成功，且不改变模型输出。
+- q4native 在 c1/小 ctx 的 host-fill warmup 失败是已知的独立启动问题（same off/on），探针验证用
+  precision 完成。
+- 仍未把 `qsa_prepare`/`qsa_sparse_gqa` 的 K/V 读写切换到 4-token host/slot 布局；下一步在此探针
+  基础上增加 prepare 写 host（`kv_stream_store_host_block`）和 sparse_gqa 的 slot K/V view，
+  然后拍真实 4×84k 压测。goal active。
+
