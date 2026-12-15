@@ -11082,3 +11082,11 @@ parity exit 0。仍无 qsa_layer/引擎接线、无独立长文实测，goal act
 预算 5.5–8.3ms，尚未计 attention/experts ⇒ 单线程逐层 resolve 不达标；必须并行/grouped resolve
 （或双缓冲重叠+并行）把 resolve 降至 1–2ms。serial oracle/parity 保留；目标未达成、goal active。
 
+### 313.12 grouped 10-layer resolve+upload 3.982ms（round 13）
+
+`KvStreamLayerStep`/`KvStreamLayerGroup` + `kv_stream_resolve_layers`（每个 layer 一个单线程 CTA
+并行调用同一 `kv_stream_resolve_serial_device`，然后每层上传 kernel）；10 层×2048 blocks×2,176B：
+逐层 serial 9.585ms → grouped **3.982ms**；upload 3.489ms/12.77GB/s，resolve 0.659ms；parity 仍过。
+目标 5.5–8.3ms/step，grouped 留 1.5–4.3ms 给 attention/experts。尚未接 qsa_layer/host 写入；
+目标未达成、goal active。
+

@@ -104,4 +104,27 @@ void kv_stream_resolve_step(KvStreamDeviceState& state, const KvStreamHostPool& 
                             const std::int32_t* ids, const std::int32_t* counts, std::int32_t n_q,
                             std::int32_t cap, std::int32_t stamp, cudaStream_t stream);
 
+
+// Up to 16 independent layers resolved in one kernel launch: block l (one thread) runs the serial
+// planner for layer l against its own map, so layers execute concurrently on different SMs; host
+// uploads then launch per layer on the same stream. This is the grouped form qsa_layer will use
+// across the indexed layers (Strata kv_stream_resolve_groups).
+inline constexpr int kKvStreamLayerMax = 16;
+struct KvStreamLayerStep {
+    KvStreamDeviceMap map{};
+    const std::int32_t* ids = nullptr;
+    const std::int32_t* counts = nullptr;
+    const std::uint8_t* host_blocks_device = nullptr;
+    std::uint8_t* device_slots = nullptr;
+    std::int32_t stamp = 0;
+};
+struct KvStreamLayerGroup {
+    KvStreamLayerStep layers[kKvStreamLayerMax]{};
+    std::int32_t n_layers = 0;
+    std::int32_t n_q = 0;
+    std::int32_t cap = 0;
+    std::uint64_t block_bytes = 0;
+};
+void kv_stream_resolve_layers(const KvStreamLayerGroup& group, cudaStream_t stream);
+
 } // namespace ninfer::ops::detail::qsa

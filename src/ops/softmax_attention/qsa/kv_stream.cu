@@ -7,10 +7,9 @@
 namespace ninfer::ops::detail::qsa {
 namespace {
 
-__global__ void kv_stream_resolve_serial_kernel(KvStreamDeviceMap map, const std::int32_t* ids,
+__device__ void kv_stream_resolve_serial_device(KvStreamDeviceMap map, const std::int32_t* ids,
                                                 const std::int32_t* counts, std::int32_t n_q,
                                                 std::int32_t cap, std::int32_t stamp) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) { return; }
     const std::int32_t n_blocks = map.n_blocks;
     const std::int32_t n_slots  = map.n_slots;
     std::int32_t hits           = 0;
@@ -91,6 +90,20 @@ __global__ void kv_stream_resolve_serial_kernel(KvStreamDeviceMap map, const std
     map.ctl[4] = hits;
 }
 
+__global__ void kv_stream_resolve_serial_kernel(KvStreamDeviceMap map, const std::int32_t* ids,
+                                                const std::int32_t* counts, std::int32_t n_q,
+                                                std::int32_t cap, std::int32_t stamp) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) { return; }
+    kv_stream_resolve_serial_device(map, ids, counts, n_q, cap, stamp);
+}
+
+__global__ void kv_stream_resolve_layers_kernel(KvStreamLayerGroup group) {
+    const int l = static_cast<int>(blockIdx.x);
+    if (threadIdx.x != 0 || l >= group.n_layers) { return; }
+    const auto& s = group.layers[l];
+    kv_stream_resolve_serial_device(s.map, s.ids, s.counts, group.n_q, group.cap, s.stamp);
+}
+
 } // namespace
 
 void kv_stream_resolve_serial(const KvStreamDeviceMap& map, const std::int32_t* ids,
@@ -98,6 +111,21 @@ void kv_stream_resolve_serial(const KvStreamDeviceMap& map, const std::int32_t* 
                               std::int32_t stamp, cudaStream_t stream) {
     (void)cap;
     kv_stream_resolve_serial_kernel<<<1, 1, 0, stream>>>(map, ids, counts, n_q, cap, stamp);
+}
+
+void kv_stream_resolve_layers(const KvStreamLayerGroup& group, cudaStream_t stream) {
+    if (group.n_layers <= 0 || group.n_layers > kKvStreamLayerMax) {
+        throw std::invalid_argument("kv stream layers: invalid layer count");
+    }
+    if (group.block_bytes == 0 || group.n_q <= 0 || group.cap <= 0) {
+        throw std::invalid_argument("kv stream layers: invalid geometry");
+    }
+    kv_stream_resolve_layers_kernel<<<static_cast<unsigned>(group.n_layers), 1, 0, stream>>>(group);
+    for (int l = 0; l < group.n_layers; ++l) {
+        const auto& s = group.layers[l];
+        kv_stream_upload_missed(s.map, s.host_blocks_device, s.device_slots, group.block_bytes,
+                                stream);
+    }
 }
 
 } // namespace ninfer::ops::detail::qsa

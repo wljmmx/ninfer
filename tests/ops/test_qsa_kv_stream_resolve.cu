@@ -170,6 +170,27 @@ int main() {
         CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
         float layer_ms=0; CK(cudaEventElapsedTime(&layer_ms,e0,e1)); layer_ms/=reps;
         std::printf("10-layer 4-lane step (2048 blocks/layer x 2176B): %.3f ms\n", layer_ms);
+        // round 13: grouped resolve across the 10 layers in one kernel launch (one CTA/thread per
+        // layer) + per-layer uploads, same workload.
+        KvStreamLayerGroup grp{};
+        grp.n_layers = nlayers; grp.n_q = 1; grp.cap = nb; grp.block_bytes = lb;
+        for (int l = 0; l < nlayers; ++l) {
+            grp.layers[l].map = st[l]->map();
+            grp.layers[l].ids = di; grp.layers[l].counts = dc;
+            grp.layers[l].host_blocks_device = hp[l]->device_view();
+            grp.layers[l].device_slots = st[l]->slots();
+        }
+        for (int l = 0; l < nlayers; ++l) st[l]->reset(nullptr);
+        CK(cudaDeviceSynchronize());
+        CK(cudaEventRecord(e0));
+        for (int r = 0; r < reps; ++r) {
+            for (int l = 0; l < nlayers; ++l) st[l]->reset(nullptr);
+            for (int l = 0; l < nlayers; ++l) grp.layers[l].stamp = r + 1;
+            kv_stream_resolve_layers(grp, 0);
+        }
+        CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+        float group_ms=0; CK(cudaEventElapsedTime(&group_ms,e0,e1)); group_ms/=reps;
+        std::printf("10-layer grouped resolve+upload: %.3f ms\n", group_ms);
         cudaEventDestroy(e0); cudaEventDestroy(e1); cudaFree(di); cudaFree(dc);
     }
     std::puts("qsa_kv_stream_resolve_serial: ok (upload parity)");

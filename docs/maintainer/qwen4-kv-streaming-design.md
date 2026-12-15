@@ -228,3 +228,19 @@ benchmark（`test_qsa_kv_stream_resolve.cu`）：10 个 QSA 层，每层 2048 di
   按层串行**（或至少 grouped 多 lane/层 resolve + 重叠上传，目标把 resolve 总成本压到 1–2ms）。
 - 实测开销分布是后续并行核的验收基线：10 层总 resolve+upload 9.595ms。
 
+## 15. round 13：grouped 多层的 resolve+upload = 3.982ms（10 层×4 lane 最坏切片）
+
+- 新增 `KvStreamLayerStep` / `KvStreamLayerGroup`（最多 16 层；每层自己的 map/ids/counts/
+  host device view/device slots/stamp）与 `kv_stream_resolve_layers(group, stream)`：
+  - `kv_stream_resolve_layers_kernel<<<n_layers,1>>>`：**每层一个 CTA（单线程）并行**执行同一
+    `kv_stream_resolve_serial_device`（各层独立 map/selection，不共享 slot）；
+  - 随后在同一 stream 对每层启动并行 `kv_stream_upload_missed` kernel（3.2ms 总传输）。
+  - 通过将 global `serial_device` 从旧 kernel 抽出，单层 serial kernel 与 grouped kernel 共用同一
+    已与 CPU oracle parity 的代码。
+- 10 层×4 lane 基准（每层 2048 distinct blocks×2,176B，10 次平均）：
+  逐层 serial `9.585 ms` → **`10-layer grouped resolve+upload: 3.982 ms`**；upload 单测 3.489ms /
+  12.77GB/s，resolve_serial 单层 0.659ms；plan/resolve parity 测试仍 exit 0。
+  目标单步预算 5.5–8.3ms：grouped 硬件开销 3.98ms 留出 **1.5–4.3ms** 给 QSA attention/专家；下一步
+  是把 qsa_layer 的 10 层 selection 接到该 grouped API，并测真实模型步时。
+- 仍未接 QSA execution / host 写入路径；目标未达成、goal active。
+
