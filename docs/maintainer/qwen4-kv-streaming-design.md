@@ -910,3 +910,16 @@ goal 保持 active（未满足 decode 性能门槛，不能宣称生产可用）
   证明全量pinned host pool不可依赖，必须改 host分层/可分页。
 - 下一步：实现 host KV 分层/可分页（只将工作集/活跃块放在 pinned UVA，冷块在pageable/
   文件式后备）；这是c8/1m启动、c4/1m prefill与长稳的共同阻塞。
+
+## 46. round 43：host-tier 架构设计与现有基础设施调研
+
+调研了旧 paged KV 已有 `HostKVArena`/`KVSpillFile`/`HostKVExtentStore`（64-token page extents，
+CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallback 都需要 4-token block
+的 GPU 可见线性 UVA 指针，不能直接接入稀疏 page/file store。已在
+`docs/maintainer/qsa-1m-host-tier-architecture.md` 记录分阶段设计：
+- Phase A：固定 pinned working window + global→window remap table + pageable/file backing；
+- Phase B：prepare 改用 device staging/D2H，upload 走 pinned staging/CPU/async copy；
+- Phase C：GPU index keys 量化/压缩（c8/1m 5.12GiB→需降到≦~2.56GiB）+ 分块 indexer；
+- 验收加入默认262k/最大1m c2/c4/c8启动不依赖OS free RAM、1h长稳和无MTP/spec门槛。
+本轮无产品代码变更；下一步从 Phase A 的 `KvStreamHostPool` 重映射层 + prepare/upload 测试
+开始。

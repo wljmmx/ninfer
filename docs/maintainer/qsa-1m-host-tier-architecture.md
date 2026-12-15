@@ -1,0 +1,81 @@
+# QSA streamed 1m host tier architecture — working design (2026-12-15)
+
+## Hard problem
+
+On RTX 4090 24GiB + 64GiB host with `q4native` (~20.1GiB GPU weights), the streamed QSA runtime
+currently allocates:
+
+- host authority: `layers=10 * table_rows * ceil(context/4) * 2176` bytes (full pinned UVA)
+- GPU direct index keys: `layers=10 * table_rows * ceil(context/4) * 128 * 2` bytes
+- GPU slot pool: 32768 blocks * 2176 B * 10 = 680 MiB (fixed)
+
+At 1m: c2 host 10,880 MiB / index 1,280 MiB; c4 21,760 / 2,560; c8 43,520 / 5,120.
+Measured:
+- c4/1m can start after removing old page-major QSA index planes, but 4x16k prefill stalls at
+  ~68 tok/s aggregate with 20s scheduling gaps; c1/1m 3717-token prompt is normal
+  (TTFT489ms/prefill7.65k/decode174). No-graph and managed-host variants do not help.
+- c8/1m fails `cudaHostAllocMapped` for the 43.5GiB pool; even slots=4096 and a temporary
+  `cudaMallocManaged` host-pool experiment fail.
+- Pinned host allocation is OS-memory-state dependent: c2/1m previously succeeded at free≈42GiB
+  and later failed when free fell to≈21GiB.
+- Host paging is therefore required for c4/c8 at1m and likely for c4/1m prefill latency.
+
+## Existing reusable infrastructure (old paged path)
+
+- `src/core/host_context_arena.*`, `host_kv_arena.*` — pinned page-extent arena.
+- `src/core/kv_spill_file.*` — page-group spill file with LRU slots.
+- `src/models/common/text_arch/program/storage/host_kv_store.h` — logical page → host extent /
+  spill policy.
+These operate on 64-token page groups and assume callers copy pages through CPU / normal GPU
+paged paths. QSA streamed kernels require a GPU-visible **linear UVA pointer for each 4-token
+block** in `qsa_prepare_streamed`, `kv_stream_upload_missed` and the host fallback in
+`sparse_gqa_tile.cuh`/`sparse_gqa_simt.cuh`. They cannot directly consume a sparse page/file store
+without a mapping layer.
+
+## Proposed design (phased)
+
+### Phase A — pinned working window + remap table
+- Replace full `KvStreamHostPool` linear allocation with:
+  - `std::vector<Block>` pageable backing (file-backed/mmap optional) holding all n_blocks *
+    block_bytes.
+  - a fixed pinned UVA window of W blocks per layer (e.g. W=32768 →68MiB/layer, 680MiB total)
+    with an LRU mapping global_block→window_slot.
+- Host block access in Ops takes `(pinned_base, mapped_slot_table[global])`. If a required block
+  is not in the window, CPU loads it from backing and writes mapping; no GPU kernel may
+  dereference an unmapped global block.
+- This needs changes to prepare/upload loaders and the sparse fallback pointer selection.
+
+### Phase B — remove direct host writes from prepare/upload
+- `qsa_prepare_streamed` must not write pageable host memory via GPU. Options:
+  - write new KV rows to a per-layer device staging buffer, then asynchronous D2H to pageable
+    backing / file; or
+  - write directly to a pinned staging block for the current partial block and spill on block
+    completion.
+- `kv_stream_upload_missed` must consume blocks through a pinned staging copy (CPU/async
+  `cudaMemcpyAsync`), not arbitrary UVA host addresses. Resolver's miss list needs either a
+  small readback per step or a host-driven staging protocol; the readback cost must be measured
+  against the no-MTP ≥100 tok/s target.
+
+### Phase C — GPU index memory and scan cost
+- GPU direct index keys are BF16 [n_blocks][128]: 2.5GiB at c4/1m, 5GiB at c8/1m. Even with
+  Phase A/B, c8/1m requires reducing this below ~2.5GiB (empirically c4/1m fits with 2.56GiB
+  index). Candidate: quantized index keys (e.g. int8/FP8 with per-block scale, or 4-bit packed
+  + scale) with an indexer kernel dequantizing into shared BF16 before MMA; this changes top-k
+  selection and requires PPL/selection quality validation. Alternative: chunked/spilled index
+  scan is bandwidth-bound (5.4GB/step at c8/1m) and cannot meet 100 tok/s.
+- 1m prefill indexer columns=262144 also needs chunked/hierarchical scan; fixed envelope scans
+  even early chunks unless prefill uses host-known pass_visible (experiment was neutral because
+  host pressure dominated).
+
+## Acceptance gates to add
+1. `NINFER_QSA_HOST_MANAGED` experiment is not a product path; remove/avoid.
+2. Default 262k, max 1m c2/c4/c8 startup must not depend on OS free physical RAM; allocation
+   failure must be explanatory, not silent truncation (visible-ceiling guard already added).
+3. Long-run (≥1h) c2/c4/c8 at 262k and 1m; no host OOM/page thrash.
+4. No-MTP ≥100 tok/s per lane at262k~1m; MTP/DFlash2 single-lane ≥200 at supported shapes.
+5. Keep parity/soak evidence; no production claim before all gates.
+
+## Current status (round 11)
+No new product code in this round; the next implementable step is Phase A but it requires
+cross-cutting changes to qsa prepare/upload kernels and tests. The old paged HostKVArena/SpillFile
+cannot be wired in with a one-line change.
