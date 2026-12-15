@@ -40,7 +40,7 @@ struct SparseGqaStorage : SparseGqaRaw<Storage, N, Load == SparseGqaLoad::Staged
     };
 };
 
-template <KvCacheStorage Storage, int N, int Warps, SparseGqaLoad Load>
+template <KvCacheStorage Storage, int N, int Warps, SparseGqaLoad Load, bool Streamed = false>
 __device__ void
 sparse_gqa_addresses(const SparseGqaArguments& a, SparseGqaStorage<Storage, N, Warps, Load>& s,
                      SparseGqaWork work, std::int64_t q, int head, int start, int end) {
@@ -51,9 +51,18 @@ sparse_gqa_addresses(const SparseGqaArguments& a, SparseGqaStorage<Storage, N, W
         const int g          = ordinal < work.count
                                    ? (work.count == work.complete ? ordinal : a.ids[q * a.selected + ordinal])
                                    : work.complete;
-        const int table_row  = a.table_rows[q / a.tokens];
-        const int page       = a.tables[std::int64_t(table_row) * a.table_stride + g / 16],
-                  row        = 4 * (g % 16);
+        const int table_row = a.table_rows[q / a.tokens];
+        int page, row;
+        if constexpr (Streamed) {
+            // The streamed branch addresses a 4-token block directly. Its residency map is keyed by
+            // the table row as well as the logical block so independent lanes with the same g do
+            // not alias one another. The slot block itself holds [head][4 tokens][plane].
+            page = a.stream_slots[std::int64_t(table_row) * a.stream_block_stride + g];
+            row  = 0;
+        } else {
+            page = a.tables[std::int64_t(table_row) * a.table_stride + g / 16];
+            row  = 4 * (g % 16);
+        }
         s.addresses.key[i]   = page * a.key.page + head * a.key.head + row * a.key.row;
         s.addresses.value[i] = page * a.value.page + head * a.value.head + row * a.value.row;
         if constexpr (kSparseQuantized<Storage>) {

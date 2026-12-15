@@ -29,6 +29,18 @@ void kv_stream_resolve_serial(const KvStreamDeviceMap& map, const std::int32_t* 
                               const std::int32_t* counts, std::int32_t n_q, std::int32_t cap,
                               std::int32_t stamp, cudaStream_t stream);
 
+// QSA-native resolver (the form qsa_layer calls after qsa_indexer). `ids` is query-major
+// `[q][cap]` (the same memory layout as selected.block_ids) and carries local logical blocks.
+// `table_row`, `width`, `valid` and `positions` are read on device; each live query's partial
+// tail block is added to the read set automatically. The epoch is advanced on device from
+// ctl[0], so a CUDA graph replay gets a fresh epoch without a host-side counter.
+void kv_stream_resolve_qsa_serial(const KvStreamDeviceMap& map, const std::int32_t* ids,
+                                  const std::int32_t* counts, const std::int32_t* positions,
+                                  const std::int32_t* valid, const std::int32_t* table_rows,
+                                  std::int32_t tokens, std::int32_t batch,
+                                  std::int64_t blocks_per_row, std::int32_t cap,
+                                  cudaStream_t stream);
+
 // Upload the missed 4-token blocks produced by `kv_stream_resolve_serial` into the slots the same
 // call chose. `host_blocks_device` is the device-side (UVA) view of the pinned host block pool;
 // `device_slots` is `n_slots * block_bytes`. The copy is issued on `stream` after the resolve, so
@@ -103,6 +115,15 @@ private:
 void kv_stream_resolve_step(KvStreamDeviceState& state, const KvStreamHostPool& host,
                             const std::int32_t* ids, const std::int32_t* counts, std::int32_t n_q,
                             std::int32_t cap, std::int32_t stamp, cudaStream_t stream);
+
+// QSA-native composition of the resolver and miss upload. All geometry is read on device except
+// the fixed launch sizes; no host synchronisation is needed between indexer and sparse attention.
+void kv_stream_resolve_qsa_step(KvStreamDeviceState& state, const KvStreamHostPool& host,
+                                const std::int32_t* ids, const std::int32_t* counts,
+                                const std::int32_t* positions, const std::int32_t* valid,
+                                const std::int32_t* table_rows, std::int32_t tokens,
+                                std::int32_t batch, std::int64_t blocks_per_row,
+                                std::int32_t cap, cudaStream_t stream);
 
 
 // Up to 16 independent layers resolved in one kernel launch: block l (one thread) runs the serial

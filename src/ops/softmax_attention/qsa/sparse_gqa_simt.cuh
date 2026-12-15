@@ -2,7 +2,7 @@
 #include "ops/softmax_attention/qsa/sparse_gqa_kernel.cuh"
 
 namespace ninfer::ops::detail::qsa {
-template <KvCacheStorage Storage, int Warps, bool Vector>
+template <KvCacheStorage Storage, int Warps, bool Vector, bool Streamed = false>
 __launch_bounds__(Warps * 32) __global__ void sparse_gqa_simt_kernel(SparseGqaArguments a) {
     const auto q   = a.begin + blockIdx.x / a.query_heads;
     const int head = blockIdx.x % a.query_heads, kvh = head / a.heads_per_kv(),
@@ -27,7 +27,16 @@ __launch_bounds__(Warps * 32) __global__ void sparse_gqa_simt_kernel(SparseGqaAr
         const int g        = ordinal < work.count
                                  ? (work.count == work.complete ? ordinal : a.ids[q * a.selected + ordinal])
                                  : work.complete;
-        const int physical = table[g / 16], row = 4 * (g % 16) + j % 4;
+        int physical, row;
+        if constexpr (Streamed) {
+            physical = a.stream_slots[std::int64_t(a.table_rows[q / a.tokens]) *
+                                          a.stream_block_stride +
+                                      g];
+            row      = j % 4;
+        } else {
+            physical = table[g / 16];
+            row      = 4 * (g % 16) + j % 4;
+        }
         const auto* kp = a.key.data + physical * a.key.page + kvh * a.key.head + row * a.key.row;
         const auto* vp =
             a.value.data + physical * a.value.page + kvh * a.value.head + row * a.value.row;

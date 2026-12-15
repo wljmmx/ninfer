@@ -27,6 +27,12 @@ struct SparseGqaArguments {
     // Head geometry is (24,2) or (12,1): twelve query heads share one KV head.
     int query_heads, kv_heads;
     int selected;  // blocks kept per query; also the row stride of `ids`
+    // Streamed QSA fork only: per-layer residency map from a collision-free logical block id
+    // (table_row * stream_block_stride + g) to a device slot. The plane strides then describe one
+    // 4-token slot block and `row` is zero at the block base; sparse_gqa_stage adds the token row
+    // inside that block. Null on the original 64-token paged route.
+    const int* stream_slots = nullptr;
+    std::int64_t stream_block_stride = 0;
 
     __device__ int heads_per_kv() const { return query_heads / kv_heads; }
 

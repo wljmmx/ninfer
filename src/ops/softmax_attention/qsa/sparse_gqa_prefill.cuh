@@ -4,7 +4,7 @@
 namespace ninfer::ops::detail::qsa {
 
 template <KvCacheStorage Storage, int N, int Queries, bool Vector,
-          SparseGqaLoad Load = SparseGqaLoad::Direct>
+          SparseGqaLoad Load = SparseGqaLoad::Direct, bool Streamed = false>
 __device__ __forceinline__ void
 sparse_gqa_all_select(SparseGqaArguments a, SparseGqaStorage<Storage, N, Queries, Load>& s,
                       std::int64_t first, int head, std::uint16_t* qs) {
@@ -29,7 +29,8 @@ sparse_gqa_all_select(SparseGqaArguments a, SparseGqaStorage<Storage, N, Queries
     constexpr float scale = kLog2E / 16;
     const SparseGqaWork work{end / 4, end / 4, end, 0, 1};
     if (end) {
-        sparse_gqa_addresses<Storage>(a, s, work, last - 1, head, 0, end);
+        sparse_gqa_addresses<Storage, N, Queries, Load, Streamed>(a, s, work, last - 1, head, 0,
+                                                                   end);
         sparse_gqa_stage<Storage, N, Queries, Vector, true>(a, s, 0, end);
         cp_commit();
     }
@@ -57,7 +58,8 @@ sparse_gqa_all_select(SparseGqaArguments a, SparseGqaStorage<Storage, N, Queries
         __syncthreads();
         sparse_gqa_expand_stage<Storage, false>(s);
         if (start + N < end) {
-            sparse_gqa_addresses<Storage>(a, s, work, last - 1, head, start + N, end);
+            sparse_gqa_addresses<Storage, N, Queries, Load, Streamed>(a, s, work, last - 1, head,
+                                                                       start + N, end);
             sparse_gqa_stage<Storage, N, Queries, Vector, true>(a, s, start + N, end);
             cp_commit();
         }
@@ -129,7 +131,7 @@ sparse_gqa_all_select(SparseGqaArguments a, SparseGqaStorage<Storage, N, Queries
 }
 
 template <KvCacheStorage Storage, int N, int Queries, bool Vector,
-          SparseGqaLoad Load = SparseGqaLoad::Direct>
+          SparseGqaLoad Load = SparseGqaLoad::Direct, bool Streamed = false>
 __launch_bounds__(Queries * 32) __global__ void sparse_gqa_all_select_kernel(SparseGqaArguments a) {
     extern __shared__ __align__(16) unsigned char smem[];
     auto& s          = *reinterpret_cast<SparseGqaStorage<Storage, N, Queries, Load>*>(smem);
@@ -148,14 +150,15 @@ __launch_bounds__(Queries * 32) __global__ void sparse_gqa_all_select_kernel(Spa
         smem + (sizeof(SparseGqaStorage<Storage, N, Queries, Load>) + 15) / 16 * 16);
     if (sparse_gqa_all_selected<Queries>(a, first)) {
         if (blockIdx.z == 0)
-            sparse_gqa_all_select<Storage, N, Queries, Vector, Load>(a, s, first, head, qs);
+            sparse_gqa_all_select<Storage, N, Queries, Vector, Load, Streamed>(a, s, first, head,
+                                                                                qs);
         return;
     }
 #pragma unroll 1
     for (int i = 0; i < Queries && first + i < total; ++i) {
         // The plan gives FullPrefix no partial workspace, so this route always owns its rows.
-        sparse_gqa_compute<Storage, N, Queries, Vector, Load, true, Slices>(a, s, first + i, head, 0,
-                                                                           d_base);
+        sparse_gqa_compute<Storage, N, Queries, Vector, Load, true, Slices, Streamed>(
+            a, s, first + i, head, 0, d_base);
         __syncthreads();
     }
 }

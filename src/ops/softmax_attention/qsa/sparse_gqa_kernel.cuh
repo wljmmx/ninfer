@@ -8,7 +8,8 @@
 namespace ninfer::ops::detail::qsa {
 
 template <KvCacheStorage Storage, int N, int Warps, bool VectorCache,
-          SparseGqaLoad Load = SparseGqaLoad::Direct, bool Direct = false, int Slices = 1>
+          SparseGqaLoad Load = SparseGqaLoad::Direct, bool Direct = false, int Slices = 1,
+          bool Streamed = false>
 __device__ __forceinline__ void sparse_gqa_mma(SparseGqaArguments a,
                                                SparseGqaStorage<Storage, N, Warps, Load>& s,
                                                std::int64_t q, int head, int split, int d_base) {
@@ -60,7 +61,7 @@ __device__ __forceinline__ void sparse_gqa_mma(SparseGqaArguments a,
     Bf16KvSoftmaxRow state[2];
     constexpr float scale = kLog2E / 16.0f;
     const int gid = lane >> 2, lid = lane & 3;
-    sparse_gqa_addresses<Storage>(a, s, work, q, head, start, end);
+    sparse_gqa_addresses<Storage, N, Warps, Load, Streamed>(a, s, work, q, head, start, end);
     sparse_gqa_stage<Storage, N, Warps, VectorCache, true>(a, s, start, end);
 
     cp_commit();
@@ -87,7 +88,8 @@ __device__ __forceinline__ void sparse_gqa_mma(SparseGqaArguments a,
         __syncthreads();
         sparse_gqa_expand_stage<Storage, false>(s);
         if (k0 + N < end) {
-            sparse_gqa_addresses<Storage>(a, s, work, q, head, k0 + N, end);
+            sparse_gqa_addresses<Storage, N, Warps, Load, Streamed>(a, s, work, q, head, k0 + N,
+                                                                    end);
             sparse_gqa_stage<Storage, N, Warps, VectorCache, true>(a, s, k0 + N, end);
             cp_commit();
         }
@@ -212,12 +214,12 @@ __device__ __forceinline__ void sparse_gqa_mma(SparseGqaArguments a,
 }
 
 template <KvCacheStorage Storage, int N, int Warps, bool VectorCache, SparseGqaLoad Load,
-          bool Direct, int Slices>
+          bool Direct, int Slices, bool Streamed = false>
 __device__ __forceinline__ void sparse_gqa_compute(SparseGqaArguments a,
                                                    SparseGqaStorage<Storage, N, Warps, Load>& s,
                                                    std::int64_t q, int head, int split, int d_base) {
-    sparse_gqa_mma<Storage, N, Warps, VectorCache, Load, Direct, Slices>(a, s, q, head, split,
-                                                                        d_base);
+    sparse_gqa_mma<Storage, N, Warps, VectorCache, Load, Direct, Slices, Streamed>(
+        a, s, q, head, split, d_base);
     if constexpr (kSparseRotatedValue<Storage>) {
         if constexpr (Direct) {
             // MMA's reduction leaves only warp zero writing s.partial. Every warp returns
@@ -242,11 +244,12 @@ __device__ __forceinline__ bool sparse_gqa_all_selected(const SparseGqaArguments
 }
 
 template <KvCacheStorage Storage, int N, int Warps, bool VectorCache,
-          SparseGqaLoad Load = SparseGqaLoad::Direct, bool Direct = false, int Slices = 1>
+          SparseGqaLoad Load = SparseGqaLoad::Direct, bool Direct = false, int Slices = 1,
+          bool Streamed = false>
 __launch_bounds__(Warps * 32) __global__ void sparse_gqa_mma_kernel(SparseGqaArguments a) {
     extern __shared__ __align__(16) unsigned char smem[];
     auto& s = *reinterpret_cast<SparseGqaStorage<Storage, N, Warps, Load>*>(smem);
-    sparse_gqa_compute<Storage, N, Warps, VectorCache, Load, Direct, Slices>(
+    sparse_gqa_compute<Storage, N, Warps, VectorCache, Load, Direct, Slices, Streamed>(
         a, s, a.begin + blockIdx.x / a.kv_heads, blockIdx.x % a.kv_heads, blockIdx.y,
         static_cast<int>(blockIdx.z) * kSparseSgqaColumnsPerSlice<Slices>);
 }

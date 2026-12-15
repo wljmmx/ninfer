@@ -1,6 +1,8 @@
 #include "ops/softmax_attention/qsa/sparse_gqa_plan.h"
 #include "ops/softmax_attention/qsa/sparse_gqa_prefill.cuh"
 #include "ops/softmax_attention/qsa/sparse_gqa_simt.cuh"
+#include "ops/softmax_attention/qsa/sparse_gqa_stream.h"
+#include "core/paged_kv_storage.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -18,7 +20,7 @@ namespace {
 // 4K text is identical at 22.264098, and decode-shaped grids keep the two-warp form because their
 // parallelism comes from the split count. NINFER_QSA_GEOM=3 forces the small chain and =4 forces the
 // old one, for A/B.
-template <KvCacheStorage Storage, bool VectorCache, SparseGqaLoad Load, int Slices>
+template <KvCacheStorage Storage, bool VectorCache, SparseGqaLoad Load, int Slices, bool Streamed>
 void launch_mma_slice(SparseGqaArguments a, SparseGqaPlan plan, int queries, unsigned z,
                       DeviceExecutionView execution) {
     static const int geom = [] {
@@ -43,37 +45,37 @@ void launch_mma_slice(SparseGqaArguments a, SparseGqaPlan plan, int queries, uns
         const auto shared = sizeof(SparseGqaStorage<Storage, 16, 1, Load>);
         const auto grid1  = dim3(queries * a.kv_heads, a.splits, 1);
         if (plan.partial)
-            sparse_gqa_mma_kernel<Storage, 16, 1, VectorCache, Load, false, 1>
+            sparse_gqa_mma_kernel<Storage, 16, 1, VectorCache, Load, false, 1, Streamed>
                 <<<grid1, 32, shared, execution.stream>>>(a);
         else
-            sparse_gqa_mma_kernel<Storage, 16, 1, VectorCache, Load, true, 1>
+            sparse_gqa_mma_kernel<Storage, 16, 1, VectorCache, Load, true, 1, Streamed>
                 <<<grid1, 32, shared, execution.stream>>>(a);
         return;
     }
     if (small_chain) {
         const auto shared = sizeof(SparseGqaStorage<Storage, 16, 1, Load>);
         if (plan.partial)
-            sparse_gqa_mma_kernel<Storage, 16, 1, VectorCache, Load, false, Slices>
+            sparse_gqa_mma_kernel<Storage, 16, 1, VectorCache, Load, false, Slices, Streamed>
                 <<<grid, 32, shared, execution.stream>>>(a);
         else
-            sparse_gqa_mma_kernel<Storage, 16, 1, VectorCache, Load, true, Slices>
+            sparse_gqa_mma_kernel<Storage, 16, 1, VectorCache, Load, true, Slices, Streamed>
                 <<<grid, 32, shared, execution.stream>>>(a);
         return;
     }
     const auto shared = sizeof(SparseGqaStorage<Storage, 32, 2, Load>);
     if (plan.partial)
-        sparse_gqa_mma_kernel<Storage, 32, 2, VectorCache, Load, false, Slices>
+        sparse_gqa_mma_kernel<Storage, 32, 2, VectorCache, Load, false, Slices, Streamed>
             <<<grid, 64, shared, execution.stream>>>(a);
     else
-        sparse_gqa_mma_kernel<Storage, 32, 2, VectorCache, Load, true, Slices>
+        sparse_gqa_mma_kernel<Storage, 32, 2, VectorCache, Load, true, Slices, Streamed>
             <<<grid, 64, shared, execution.stream>>>(a);
 }
 
-template <KvCacheStorage Storage, bool VectorCache, SparseGqaLoad Load>
+template <KvCacheStorage Storage, bool VectorCache, SparseGqaLoad Load, bool Streamed>
 void launch_mma(SparseGqaArguments a, SparseGqaPlan plan, int queries,
                 DeviceExecutionView execution) {
     if constexpr (!kSparseSlicedValue<Storage>) {
-        launch_mma_slice<Storage, VectorCache, Load, 1>(a, plan, queries, 1u, execution);
+        launch_mma_slice<Storage, VectorCache, Load, 1, Streamed>(a, plan, queries, 1u, execution);
         return;
     }
     // An extra slice repeats the QK pass but shortens each block's chain, so it only pays while the
@@ -87,12 +89,12 @@ void launch_mma(SparseGqaArguments a, SparseGqaPlan plan, int queries,
     const auto splits = std::min(a.splits, tiles);
     const auto blocks = std::int64_t(queries) * a.kv_heads * splits;
     if (blocks < execution.multiprocessor_count)
-        launch_mma_slice<Storage, VectorCache, Load, 4>(a, plan, queries, 4u, execution);
+        launch_mma_slice<Storage, VectorCache, Load, 4, Streamed>(a, plan, queries, 4u, execution);
     else
-        launch_mma_slice<Storage, VectorCache, Load, 2>(a, plan, queries, 2u, execution);
+        launch_mma_slice<Storage, VectorCache, Load, 2, Streamed>(a, plan, queries, 2u, execution);
 }
 
-template <KvCacheStorage Storage, bool VectorCache>
+template <KvCacheStorage Storage, bool VectorCache, bool Streamed>
 void launch(SparseGqaArguments a, SparseGqaPlan plan, int queries, DeviceExecutionView execution) {
     // rk planes keep codes and scales in separate regions, so the packed-row staging routes do not
     // describe them; the direct read path decodes straight from the two planes.
@@ -101,7 +103,8 @@ void launch(SparseGqaArguments a, SparseGqaPlan plan, int queries, DeviceExecuti
     constexpr unsigned Z = kSparseSlicedValue<Storage> ? 2u : 1u;
     if (plan.instance == SparseGqaInstance::FullPrefix) {
         constexpr auto load   = Async ? SparseGqaLoad::InPlace : SparseGqaLoad::Direct;
-        constexpr auto kernel = sparse_gqa_all_select_kernel<Storage, 64, 4, VectorCache, load>;
+        constexpr auto kernel =
+            sparse_gqa_all_select_kernel<Storage, 64, 4, VectorCache, load, Streamed>;
         constexpr int bytes =
             (sizeof(SparseGqaStorage<Storage, 64, 4, load>) + 15) / 16 * 16 + 4 * 16 * 256 * 2;
         static_assert(bytes <= 99 * 1024);
@@ -110,7 +113,7 @@ void launch(SparseGqaArguments a, SparseGqaPlan plan, int queries, DeviceExecuti
         CUDA_CHECK(status);
         kernel<<<dim3((queries + 3) / 4 * a.kv_heads, 1, Z), 128, bytes, execution.stream>>>(a);
     } else if (plan.instance == SparseGqaInstance::Simt) {
-        sparse_gqa_simt_kernel<Storage, 8, VectorCache>
+        sparse_gqa_simt_kernel<Storage, 8, VectorCache, Streamed>
             <<<dim3(queries * a.query_heads, a.splits), 256, 0, execution.stream>>>(a);
     } else if constexpr (Async) {
         const auto blocks = std::int64_t(queries) * a.kv_heads * a.splits;
@@ -133,16 +136,62 @@ void launch(SparseGqaArguments a, SparseGqaPlan plan, int queries, DeviceExecuti
                           : (queries < 256 && (blocks + 3 * sms - 1) / (3 * sms) <
                                                    (blocks + 2 * sms - 1) / (2 * sms));
         if (inplace)
-            launch_mma<Storage, VectorCache, SparseGqaLoad::InPlace>(a, plan, queries, execution);
+            launch_mma<Storage, VectorCache, SparseGqaLoad::InPlace, Streamed>(a, plan, queries,
+                                                                              execution);
         else
-            launch_mma<Storage, VectorCache, SparseGqaLoad::Staged>(a, plan, queries, execution);
+            launch_mma<Storage, VectorCache, SparseGqaLoad::Staged, Streamed>(a, plan, queries,
+                                                                            execution);
     } else {
-        launch_mma<Storage, VectorCache, SparseGqaLoad::Direct>(a, plan, queries, execution);
+        launch_mma<Storage, VectorCache, SparseGqaLoad::Direct, Streamed>(a, plan, queries,
+                                                                          execution);
     }
     if (plan.partial)
         sparse_gqa_merge_kernel<Storage><<<queries * a.query_heads, 128, 0, execution.stream>>>(a);
 }
 } // namespace
+
+SparseGqaStreamLayout sparse_gqa_stream_layout(KvCacheStorage storage, std::int32_t kv_heads) {
+    if (kv_heads <= 0) { throw std::invalid_argument("sparse GQA stream layout: KV heads"); }
+    const auto formats = paged_kv_storage_layout(storage, 256);
+    const auto data_bytes = [](const PagedKVVectorLayout& p) -> std::uint64_t {
+        return std::uint64_t(p.data_leading_extent) * dtype_size(p.data_dtype);
+    };
+    const auto scale_bytes = [](const PagedKVVectorLayout& p) -> std::uint64_t {
+        return p.has_scale() ? std::uint64_t(p.scale_leading_extent) * dtype_size(p.scale_dtype)
+                             : 0;
+    };
+    const auto align16 = [](std::uint64_t n) { return (n + 15U) & ~std::uint64_t(15U); };
+    const auto key_row = data_bytes(formats.key), value_row = data_bytes(formats.value);
+    const auto key_scale_row = scale_bytes(formats.key);
+    const auto value_scale_row = scale_bytes(formats.value);
+    const std::uint64_t heads = static_cast<std::uint64_t>(kv_heads);
+    const std::uint64_t key_plane = heads * 4U * key_row;
+    const std::uint64_t value_plane = heads * 4U * value_row;
+    const std::uint64_t key_scale_plane = heads * 4U * key_scale_row;
+    const std::uint64_t value_scale_plane = heads * 4U * value_scale_row;
+    SparseGqaStreamLayout l;
+    l.key_offset = 0;
+    l.value_offset = static_cast<std::int64_t>(align16(key_plane));
+    l.key_scale_offset = static_cast<std::int64_t>(
+        align16(static_cast<std::uint64_t>(l.value_offset) + value_plane));
+    l.value_scale_offset = static_cast<std::int64_t>(
+        align16(static_cast<std::uint64_t>(l.key_scale_offset) + key_scale_plane));
+    l.block_bytes = align16(static_cast<std::uint64_t>(l.value_scale_offset) +
+                            value_scale_plane);
+    l.key_row = static_cast<std::int64_t>(key_row);
+    l.key_head = static_cast<std::int64_t>(4U * key_row);
+    l.key_page = static_cast<std::int64_t>(l.block_bytes);
+    l.value_row = static_cast<std::int64_t>(value_row);
+    l.value_head = static_cast<std::int64_t>(4U * value_row);
+    l.value_page = static_cast<std::int64_t>(l.block_bytes);
+    l.key_scale_row = static_cast<std::int64_t>(key_scale_row);
+    l.key_scale_head = static_cast<std::int64_t>(4U * key_scale_row);
+    l.key_scale_page = static_cast<std::int64_t>(l.block_bytes);
+    l.value_scale_row = static_cast<std::int64_t>(value_scale_row);
+    l.value_scale_head = static_cast<std::int64_t>(4U * value_scale_row);
+    l.value_scale_page = static_cast<std::int64_t>(l.block_bytes);
+    return l;
+}
 
 void launch_sparse_gqa(const Tensor& query, const Tensor& gate, const PagedKVBatchLayerView& cache,
                        const QsaBatchView& batch, const QsaBlockSelection& selected,
@@ -314,9 +363,9 @@ void launch_sparse_gqa(const Tensor& query, const Tensor& gate, const PagedKVBat
         const int n         = int(std::min<std::int64_t>(slab, queries - a.begin));
         const auto dispatch = [&]<KvCacheStorage Storage>() {
             if (vector_cache)
-                launch<Storage, true>(a, plan, n, execution);
+                launch<Storage, true, false>(a, plan, n, execution);
             else
-                launch<Storage, false>(a, plan, n, execution);
+                launch<Storage, false, false>(a, plan, n, execution);
         };
         switch (cache.storage) {
         case KvCacheStorage::BFloat16:
@@ -374,5 +423,80 @@ void launch_sparse_gqa(const Tensor& query, const Tensor& gate, const PagedKVBat
         (void)cudaEventDestroy(time_begin);
         (void)cudaEventDestroy(time_end);
     }
+}
+
+void launch_sparse_gqa_streamed(const Tensor& query, const Tensor& gate,
+                                const QsaSparseGqaStreamCache& cache, const QsaBatchView& batch,
+                                const QsaBlockSelection& selected, SparseGqaPlan plan,
+                                const SparseGqaWorkspace& scratch, Tensor& out,
+                                DeviceExecutionView execution) {
+    const auto i32 = [](const Tensor& t) { return static_cast<const int*>(t.data); };
+    const auto layout = sparse_gqa_stream_layout(cache.storage, cache.num_kv_heads);
+    if (layout.block_bytes == 0 || cache.num_slots <= 0 || cache.blocks_per_row <= 0 ||
+        cache.slot_table == nullptr || cache.slot_data == nullptr) {
+        throw std::invalid_argument("qsa_sparse_gqa_streamed: invalid stream cache view");
+    }
+    const auto page = [&](const void* data, std::int64_t row, std::int64_t head,
+                          std::int64_t stride) {
+        return SparseGqaPage{static_cast<const std::uint8_t*>(data), row, head, stride};
+    };
+    const auto plane = [&](std::int64_t offset, bool present, std::int64_t row,
+                           std::int64_t head, std::int64_t stride) -> SparseGqaPage {
+        return present ? page(cache.slot_data + offset, row, head, stride) : SparseGqaPage{};
+    };
+    const bool key_scale = layout.key_scale_row != 0, value_scale = layout.value_scale_row != 0;
+    SparseGqaArguments a{static_cast<const __nv_bfloat16*>(query.data),
+                         static_cast<const __nv_bfloat16*>(gate.data),
+                         static_cast<__nv_bfloat16*>(out.data),
+                         plane(layout.key_offset, true, layout.key_row, layout.key_head,
+                               layout.key_page),
+                         plane(layout.value_offset, true, layout.value_row, layout.value_head,
+                               layout.value_page),
+                         plane(layout.key_scale_offset, key_scale, layout.key_scale_row,
+                               layout.key_scale_head, layout.key_scale_page),
+                         plane(layout.value_scale_offset, value_scale, layout.value_scale_row,
+                               layout.value_scale_head, layout.value_scale_page),
+                         i32(batch.positions),
+                         i32(batch.valid_columns),
+                         i32(batch.table_rows),
+                         nullptr,
+                         i32(selected.block_ids),
+                         i32(selected.block_counts),
+                         0,
+                         static_cast<float*>(scratch.numerator.data),
+                         static_cast<float*>(scratch.maximum.data),
+                         static_cast<float*>(scratch.sum.data),
+                         query.ne[2],
+                         query.ne[3],
+                         plan.splits,
+                         plan.key_rows,
+                         0,
+                         query.ne[1],
+                         cache.num_kv_heads,
+                         static_cast<int>(selected.block_ids.ne[0]),
+                         cache.slot_table,
+                         cache.blocks_per_row};
+    const auto vector_cache = reinterpret_cast<std::uintptr_t>(cache.slot_data) % 16 == 0 &&
+                              layout.block_bytes % 16 == 0 && layout.key_row % 16 == 0 &&
+                              layout.value_row % 16 == 0 && layout.key_page % 16 == 0 &&
+                              layout.value_page % 16 == 0;
+    const auto dispatch = [&]<KvCacheStorage Storage>() {
+        if (vector_cache)
+            launch<Storage, true, true>(a, plan, int(query.ne[2]) * int(query.ne[3]), execution);
+        else
+            launch<Storage, false, true>(a, plan, int(query.ne[2]) * int(query.ne[3]), execution);
+    };
+    switch (cache.storage) {
+    case KvCacheStorage::BFloat16:
+        dispatch.template operator()<KvCacheStorage::BFloat16>();
+        break;
+    case KvCacheStorage::RotatedInt4KeyInt4ValueGroup64:
+        dispatch.template operator()<KvCacheStorage::RotatedInt4KeyInt4ValueGroup64>();
+        break;
+    default:
+        throw std::invalid_argument(
+            "qsa_sparse_gqa_streamed: streamed kernel fork does not implement this KV storage");
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 } // namespace ninfer::ops::detail::qsa

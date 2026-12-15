@@ -255,6 +255,28 @@ void qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate,
                     const QsaBlockSelection& selected, QsaSparseGqaExecutionEnvelope envelope,
                     WorkspaceArena& workspace, Tensor& out, DeviceExecutionView execution);
 
+// Streamed QSA sparse attention (2026-12-15): a per-layer device slot pool holds 4-token blocks;
+// `slot_table` maps a collision-free logical block id (table_row * blocks_per_row + g) to its
+// slot. `slot_data` is `num_slots * qsa_sparse_gqa_stream_block_bytes(storage, num_kv_heads)`
+// bytes with the K/V/scales [head][4 tokens][row] slot layout. All pointers are Device-visible.
+struct QsaSparseGqaStreamCache {
+    KvCacheStorage storage = KvCacheStorage::BFloat16;
+    std::int32_t num_kv_heads = 0;
+    std::int32_t num_slots = 0;
+    std::int64_t blocks_per_row = 0;
+    const std::int32_t* slot_table = nullptr;
+    const std::uint8_t* slot_data = nullptr;
+};
+
+[[nodiscard]] std::uint64_t qsa_sparse_gqa_stream_block_bytes(KvCacheStorage storage,
+                                                              std::int32_t num_kv_heads);
+
+void qsa_sparse_gqa_streamed(const Tensor& query, const Tensor& output_gate,
+                             const QsaSparseGqaStreamCache& cache, const QsaBatchView& batch,
+                             const QsaBlockSelection& selected,
+                             QsaSparseGqaExecutionEnvelope envelope, WorkspaceArena& workspace,
+                             Tensor& out, DeviceExecutionView execution);
+
 /**
  * Op: qsa_prepare
  *

@@ -7,37 +7,9 @@
 namespace ninfer::ops::detail::qsa {
 namespace {
 
-__device__ void kv_stream_resolve_serial_device(KvStreamDeviceMap map, const std::int32_t* ids,
-                                                const std::int32_t* counts, std::int32_t n_q,
-                                                std::int32_t cap, std::int32_t stamp) {
-    const std::int32_t n_blocks = map.n_blocks;
-    const std::int32_t n_slots  = map.n_slots;
-    std::int32_t hits           = 0;
-    std::int32_t absent        = 0;
-    // Pass 1: mark seen ids, touch resident hits, collect absent ids in miss_block (bounded).
-    for (int q = 0; q < n_q; ++q) {
-        const std::int32_t n = counts[q];
-        for (int i = 0; i < n; ++i) {
-            const std::int32_t id = ids[i * n_q + q];
-            if (id < 0 || id >= n_blocks) { continue; } // callers validate; do not corrupt the map
-            if (map.seen_stamp[id] == stamp) { continue; }
-            map.seen_stamp[id] = stamp;
-            const std::int32_t slot = map.page_table[id];
-            if (slot >= 0) {
-                map.slot_stamp[slot] = stamp;
-                map.slot_ref[slot]   = 1;
-                ++hits;
-            } else if (absent < n_slots) {
-                map.miss_block[absent] = id;
-                ++absent;
-            } else {
-                // More distinct ids than slots: the CPU oracle reports overflow and leaves the
-                // residency intact. We still need to consume all ids to keep seen_stamp complete
-                // for this epoch; absent stays capped and overflow is recorded below.
-                ++absent;
-            }
-        }
-    }
+__device__ void kv_stream_claim_misses(KvStreamDeviceMap map, std::int32_t absent,
+                                       std::int32_t hits, std::int32_t stamp) {
+    const std::int32_t n_slots = map.n_slots;
     if (absent > n_slots) {
         map.ctl[0] = stamp;
         map.ctl[2] = 0;
@@ -85,11 +57,93 @@ __device__ void kv_stream_resolve_serial_device(KvStreamDeviceMap map, const std
     map.ctl[4] = hits;
 }
 
+__device__ void kv_stream_resolve_serial_device(KvStreamDeviceMap map, const std::int32_t* ids,
+                                                const std::int32_t* counts, std::int32_t n_q,
+                                                std::int32_t cap, std::int32_t stamp) {
+    const std::int32_t n_blocks = map.n_blocks;
+    const std::int32_t n_slots  = map.n_slots;
+    std::int32_t hits           = 0;
+    std::int32_t absent        = 0;
+    // Pass 1: mark seen ids, touch resident hits, collect absent ids in miss_block (bounded).
+    for (int q = 0; q < n_q; ++q) {
+        const std::int32_t n = counts[q];
+        for (int i = 0; i < n; ++i) {
+            const std::int32_t id = ids[i * n_q + q];
+            if (id < 0 || id >= n_blocks) { continue; } // callers validate; do not corrupt the map
+            if (map.seen_stamp[id] == stamp) { continue; }
+            map.seen_stamp[id] = stamp;
+            const std::int32_t slot = map.page_table[id];
+            if (slot >= 0) {
+                map.slot_stamp[slot] = stamp;
+                map.slot_ref[slot]   = 1;
+                ++hits;
+            } else if (absent < n_slots) {
+                map.miss_block[absent] = id;
+                ++absent;
+            } else {
+                // More distinct ids than slots: the CPU oracle reports overflow and leaves the
+                // residency intact. We still need to consume all ids to keep seen_stamp complete
+                // for this epoch; absent stays capped and overflow is recorded below.
+                ++absent;
+            }
+        }
+    }
+    kv_stream_claim_misses(map, absent, hits, stamp);
+}
+
+// QSA selection metadata: ids are query-major [q][cap], logical ids are per table row, and a
+// partial tail block (g = floor((p+1)/4), only when (p+1)%4 != 0) is part of the read set even
+// though the indexer never selects it. This is the resolver contract the real QSA layer uses.
+__device__ void kv_stream_resolve_qsa_serial_device(
+    KvStreamDeviceMap map, const std::int32_t* ids, const std::int32_t* counts,
+    const std::int32_t* positions, const std::int32_t* valid, const std::int32_t* table_rows,
+    std::int32_t tokens, std::int32_t batch, std::int64_t blocks_per_row, std::int32_t cap,
+    std::int32_t stamp) {
+    std::int32_t hits = 0, absent = 0;
+    const int n_q = tokens * batch;
+    for (int q = 0; q < n_q; ++q) {
+        const int b = q / tokens, t = q % tokens;
+        if (t >= valid[b]) { continue; }
+        const std::int64_t base = std::int64_t(table_rows[b]) * blocks_per_row;
+        const auto visit = [&](std::int64_t logical) {
+            if (logical < 0 || logical >= blocks_per_row) { return; }
+            const std::int64_t id = base + logical;
+            if (id < 0 || id >= map.n_blocks || map.seen_stamp[id] == stamp) { return; }
+            map.seen_stamp[id] = stamp;
+            const std::int32_t slot = map.page_table[id];
+            if (slot >= 0) {
+                map.slot_stamp[slot] = stamp;
+                map.slot_ref[slot]   = 1;
+                ++hits;
+            } else if (absent < map.n_slots) {
+                map.miss_block[absent++] = static_cast<std::int32_t>(id);
+            } else {
+                ++absent;
+            }
+        };
+        const int p = positions[q];
+        if (((p + 1) & 3) != 0) visit(p >> 2);
+        const int count = counts[q];
+        for (int i = 0; i < count; ++i) visit(ids[std::int64_t(q) * cap + i]);
+    }
+    kv_stream_claim_misses(map, absent, hits, stamp);
+}
+
 __global__ void kv_stream_resolve_serial_kernel(KvStreamDeviceMap map, const std::int32_t* ids,
                                                 const std::int32_t* counts, std::int32_t n_q,
                                                 std::int32_t cap, std::int32_t stamp) {
     if (threadIdx.x != 0 || blockIdx.x != 0) { return; }
     kv_stream_resolve_serial_device(map, ids, counts, n_q, cap, stamp);
+}
+
+__global__ void kv_stream_resolve_qsa_kernel(
+    KvStreamDeviceMap map, const std::int32_t* ids, const std::int32_t* counts,
+    const std::int32_t* positions, const std::int32_t* valid, const std::int32_t* table_rows,
+    std::int32_t tokens, std::int32_t batch, std::int64_t blocks_per_row, std::int32_t cap) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) { return; }
+    const std::int32_t stamp = map.ctl[0] + 1;
+    kv_stream_resolve_qsa_serial_device(map, ids, counts, positions, valid, table_rows, tokens,
+                                        batch, blocks_per_row, cap, stamp);
 }
 
 __global__ void kv_stream_resolve_layers_kernel(KvStreamLayerGroup group) {
@@ -106,6 +160,19 @@ void kv_stream_resolve_serial(const KvStreamDeviceMap& map, const std::int32_t* 
                               std::int32_t stamp, cudaStream_t stream) {
     (void)cap;
     kv_stream_resolve_serial_kernel<<<1, 1, 0, stream>>>(map, ids, counts, n_q, cap, stamp);
+}
+
+void kv_stream_resolve_qsa_serial(const KvStreamDeviceMap& map, const std::int32_t* ids,
+                                  const std::int32_t* counts, const std::int32_t* positions,
+                                  const std::int32_t* valid, const std::int32_t* table_rows,
+                                  std::int32_t tokens, std::int32_t batch,
+                                  std::int64_t blocks_per_row, std::int32_t cap,
+                                  cudaStream_t stream) {
+    if (tokens <= 0 || batch <= 0 || blocks_per_row <= 0 || cap <= 0) {
+        throw std::invalid_argument("kv stream QSA resolve: invalid geometry");
+    }
+    kv_stream_resolve_qsa_kernel<<<1, 1, 0, stream>>>(
+        map, ids, counts, positions, valid, table_rows, tokens, batch, blocks_per_row, cap);
 }
 
 void kv_stream_resolve_layers(const KvStreamLayerGroup& group, cudaStream_t stream) {
@@ -281,6 +348,24 @@ void kv_stream_resolve_step(KvStreamDeviceState& state, const KvStreamHostPool& 
     kv_stream_upload_missed(state.map(), host.device_view(), state.slots(), host.block_bytes(), stream);
 }
 
+void kv_stream_resolve_qsa_step(KvStreamDeviceState& state, const KvStreamHostPool& host,
+                                const std::int32_t* ids, const std::int32_t* counts,
+                                const std::int32_t* positions, const std::int32_t* valid,
+                                const std::int32_t* table_rows, std::int32_t tokens,
+                                std::int32_t batch, std::int64_t blocks_per_row,
+                                std::int32_t cap, cudaStream_t stream) {
+    if (host.block_bytes() != state.block_bytes()) {
+        throw std::invalid_argument("kv stream QSA step: host block_bytes differs from device state");
+    }
+    if (host.n_blocks() < static_cast<std::uint64_t>(state.map().n_blocks)) {
+        throw std::invalid_argument("kv stream QSA step: host pool has fewer blocks than the map");
+    }
+    kv_stream_resolve_qsa_serial(state.map(), ids, counts, positions, valid, table_rows, tokens,
+                                 batch, blocks_per_row, cap, stream);
+    kv_stream_upload_missed(state.map(), host.device_view(), state.slots(), host.block_bytes(),
+                            stream);
+}
+
 } // namespace ninfer::ops::detail::qsa
 
 namespace ninfer::ops::detail::qsa {
@@ -298,4 +383,3 @@ void kv_stream_store_host_block(KvStreamHostPool& host, std::int32_t block,
 }
 
 } // namespace ninfer::ops::detail::qsa
-

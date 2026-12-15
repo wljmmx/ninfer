@@ -1,6 +1,7 @@
 #include "ninfer/ops/qsa.h"
 #include "ops/softmax_attention/qsa/indexer_plan.h"
 #include "ops/softmax_attention/qsa/sparse_gqa_plan.h"
+#include "ops/softmax_attention/qsa/sparse_gqa_stream.h"
 #include "ops/softmax_attention/qsa/storage.h"
 #include "ops/softmax_attention/qsa/validation.h"
 
@@ -117,5 +118,60 @@ void qsa_sparse_gqa(const Tensor& query, const Tensor& gate, const PagedKVBatchL
     }
     detail::qsa::launch_sparse_gqa(query, gate, cache, batch, selected, plan, scratch, out,
                                    execution);
+}
+
+std::uint64_t qsa_sparse_gqa_stream_block_bytes(KvCacheStorage storage,
+                                                std::int32_t num_kv_heads) {
+    return detail::qsa::sparse_gqa_stream_layout(storage, num_kv_heads).block_bytes;
+}
+
+void qsa_sparse_gqa_streamed(const Tensor& query, const Tensor& gate,
+                             const QsaSparseGqaStreamCache& cache, const QsaBatchView& batch,
+                             const QsaBlockSelection& selected,
+                             QsaSparseGqaExecutionEnvelope envelope, WorkspaceArena& workspace,
+                             Tensor& out, DeviceExecutionView execution) {
+    const int tokens = query.ne[2], rows = query.ne[3];
+    const int query_heads = query.ne[1], kv_heads = cache.num_kv_heads;
+    profile(cache.storage, query_heads, kv_heads, tokens, tokens, rows, envelope, execution);
+    v.dense(query, DType::BF16, {256, query_heads, tokens, rows}, 16, "query");
+    v.dense(gate, DType::BF16, {256, query_heads, tokens, rows}, 16, "gate");
+    v.dense(out, DType::BF16, {256, query_heads, tokens, rows}, 16, "output");
+    const auto layout = detail::qsa::sparse_gqa_stream_layout(cache.storage, kv_heads);
+    v.require(layout.block_bytes > 0 && cache.num_slots > 0, "stream slot geometry");
+    v.require(cache.blocks_per_row >= (std::int64_t(envelope.max_visible_tokens) + 3) / 4,
+              "stream block rows cover the visible-token envelope");
+    v.require(cache.slot_table != nullptr &&
+                  reinterpret_cast<std::uintptr_t>(cache.slot_table) % 4 == 0,
+              "stream slot table");
+    v.require(cache.slot_data != nullptr &&
+                  reinterpret_cast<std::uintptr_t>(cache.slot_data) % 16 == 0,
+              "stream slot data");
+    v.dense(batch.positions, DType::I32, {tokens, rows, 1, 1}, 4, "positions");
+    v.metadata(batch.valid_columns, rows, "valid columns");
+    v.metadata(batch.table_rows, rows, "table rows");
+    const int selected_blocks = static_cast<int>(selected.block_ids.ne[0]);
+    v.require(selected_blocks > 0 && selected_blocks <= detail::qsa::kIndexerSelectedMax,
+              "selected blocks must lie in (0, kIndexerSelectedMax]");
+    v.dense(selected.block_ids, DType::I32, {selected_blocks, tokens, rows, 1}, 4, "block ids");
+    v.dense(selected.block_counts, DType::I32, {tokens, rows, 1, 1}, 4, "block counts");
+    const Tensor* inputs[]{&query,             &gate,
+                           &batch.positions,   &batch.valid_columns,
+                           &batch.table_rows,  &selected.block_ids,
+                           &selected.block_counts};
+    for (const auto* input : inputs)
+        v.require(!v.overlap(out, *input), "output/input overlap");
+    const auto plan = detail::qsa::sparse_gqa_plan(tokens, rows, kv_heads, envelope,
+                                                   execution.multiprocessor_count);
+    auto scope = workspace.scope();
+    const auto scratch = detail::qsa::allocate_sparse_gqa_workspace(workspace, tokens, rows,
+                                                                    query_heads, plan);
+    for (const auto* work : {&scratch.numerator, &scratch.maximum, &scratch.sum}) {
+        if (!work->data) continue;
+        v.require(!v.overlap(*work, out), "workspace/output overlap");
+        for (const auto* input : inputs)
+            if (input->data) v.require(!v.overlap(*work, *input), "workspace/input overlap");
+    }
+    detail::qsa::launch_sparse_gqa_streamed(query, gate, cache, batch, selected, plan, scratch,
+                                            out, execution);
 }
 } // namespace ninfer::ops
