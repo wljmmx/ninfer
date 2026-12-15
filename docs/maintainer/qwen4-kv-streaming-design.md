@@ -563,3 +563,35 @@ streamed sparse_gqa/indexer/prepare 分支（或完整实现上述动态 packing
 - 在 dummy plane 后重新构建并完成 24-id/PPL/dump 门禁（当前尚未在 streamed 模式跑）；1h soak；
   更长 decode（≥120 步）实测 per-lane tok/s；必要时把 4×84k 的 prompt token 精确对齐到均 ≥84k。
 - `NINFER_QSA_STREAM_SLOTS` 当前建议 32768（84k 目标）；262k 目标需要更大 slots 或有溢出保护。
+
+## 31. round 30：resolver 并行化 + upload worker-pool，短上下文 decode 回到 ≥120（2026-12-15 19:20–19:28）
+
+- 用 `NINFER_QSA_OP_TIMING=1` 实测发现 c4/短上下文每层 `gqa`（resolve+upload+attention）约
+  **0.90–0.97 ms**；其中单线程 `kv_stream_resolve_qsa_serial_device` 每层两遍扫 `n_slots`
+  （4096 slots 时 ~0.9ms；32768 slots 会更糟）是主因。`kv_stream_resolve_qsa_parallel_kernel`
+  用 1 CTA×256 线程：
+  1) atomicExch `seen_stamp` 并行去重/标记 hit；
+  2) 并行收集 absent（bounded miss_block）；
+  3) 并行构建 unprotected CLOCK 候选序（pass0 free/ref0 + clear ref1，pass1 former ref1）；
+  4) 并行 claim 前 absent 个 victim，原子计数 overflow 时不改 map；
+  5) epoch 仍由设备 `ctl[0]+1` 推进。
+  另把 `kv_stream_upload_missed` 的 grid 从 `n_slots` 个 CTA 改为
+  `min(n_slots,256)` 个固定 worker（每个 worker 循环 `k<ctl[2]`），消除大量空 CTA。
+- 新测试 `tests/ops/test_qsa_kv_stream_qsa_resolve.cu`（target
+  `ninfer_qsa_kv_stream_qsa_resolve_test`）覆盖 query-major ids、table_row*blocks_per_row+g、
+  partial tail（p=5/6/12/13 等）、两遍 hit、CLOCK 1-miss eviction、24 ids>8 slots overflow
+  map 不变、overflow 后恢复、slot 数据逐字节等于 host；PASS。
+- 现有 streamed tests 在新 resolver 下全 PASS（layer 7 cases / gqa 7 cases）；改完后
+  `NINFER_QSA_OP_TIMING` 短上下文每层 gqa 约 **0.04–0.06 ms**（10 层合计约 0.5ms）。
+- q4native c4/maxctx4096 短 smoke 重测（on 臂）：4 lane 并发 decode **120.1 / 126.7 / 126.9 /
+  137.3 tok/s**，prefill **4.95–5.89k tok/s**；4 个输出 sha16 与之前配对 run 完全相同
+  （`6e76195a93fd4588` / `5d16dc83b86a8de9` / `5e28d5990f1b9991` / `22ca126d1f2e2479`）。
+  这只证明短上下文性能恢复，不能替代 84k/长 decode/1h soak 门槛。
+
+- 同一天再次跑 4 lane 长文（`max-new=16`、`max_context=86016`、`kv-capacity=344064`、
+  `NINFER_QSA_STREAM_SLOTS=32768`、4 prompts 76,968/78,004/85,421/84,047 tokens）：
+  TTFT **39.9 / 40.9 / 42.7 / 42.8 s**，每请求 prefill **7.72 / 7.75 / 7.62 / 7.53k tok/s**
+  （**≥6k 门槛已达到**），但 decode **79.5 / 79.8 / 80.0 / 80.2 tok/s**（**仍低于 per-lane ≥120**），
+  输出各 16 tokens 正常（无 503/400/CUDA 错误），总计 41–43s。`[qsa-stream]` 内存账同前
+  （host 1785MiB/slots680MiB/index210MiB，KV 5376/5376 all resident）。
+  本轮未做 1h soak、长 decode 的性能根因仍未拆解；goal 仍 active，不能称生产可用。

@@ -68,6 +68,10 @@ ninfer_add_op_test(ninfer_qsa_kv_stream_resolve_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_kv_stream_resolve.cu"
   LIBRARIES ninfer_ops)
 
+ninfer_add_op_test(ninfer_qsa_kv_stream_qsa_resolve_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_kv_stream_qsa_resolve.cu"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_candidate_selector_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_candidate_selector.cpp"
   LIBRARIES ninfer_ops)

@@ -11234,3 +11234,24 @@ engine 的旧 whole-history KV residency admission 与 ensure guard 跳过。混
 - 已知待办：并行化 resolver（当前单线程/层，长文 prefill union 大）、加 overflow/-1 slot
   保护（当前 32768 slots 的 default 尚无 device-side fail/fallback）、删除/复用未用的旧
   page-major `qsa_.index`（210MiB@84k c4）、streamed 模式补 24-id/PPL/dump 门禁与长 decode/1h soak。
+
+### 313.29 并行 QSA resolver + upload worker-pool：短上下文 decode 120–137 tok/s（round 30）
+
+`NINFER_QSA_OP_TIMING=1` 实测 short c4 每层 gqa≈0.90–0.97ms；根因是单线程
+`kv_stream_resolve_qsa_serial_device` 两遍扫描全部 n_slots（另有 upload 每 slot 一 CTA 的空转）。
+新增 `kv_stream_resolve_qsa_parallel_kernel`（1CTA×256：atomicExch seen_stamp 并行去重；
+并行收集 bounded miss；并行构建 unprotected CLOCK candidate；并行 claim victim；设备 epoch），
+`kv_stream_resolve_qsa_serial` 改调它；`kv_stream_upload_missed` grid 改为
+`min(n_slots,256)` worker 循环。新单测 `ninfer_qsa_kv_stream_qsa_resolve_test`：
+query-major/table_row 复合id/partial-tail、hit+eviction、overflow map不变与恢复、slot data
+parity 全 PASS。既有 streamed layer/GQA tests 在新 resolver 下仍 PASS。
+
+结果：short c4 per-layer gqa 0.90ms→0.04–0.06ms；q4native c4/maxctx4096 短 smoke on 臂
+decode **120.1/126.7/126.9/137.3 tok/s**、prefill **4.95–5.89k tok/s**，输出 sha16 与该配对
+run 一致（`6e76195a93fd4588`/`5d16dc83b86a8de9`/`5e28d5990f1b9991`/`22ca126d1f2e2479`）。
+这仍未覆盖 84k 长上下文 decode、≥6k prefill（84k 目标）、1h soak，goal active。
+
+补测（parallel resolver 后，`max-new=16`, 4×长文 76,968/78,004/85,421/84,047 tokens，
+max_context=86016, kv-capacity=344064, slots=32768）：TTFT 39.9/40.9/42.7/42.8s，每请求
+prefill **7.53–7.75k tok/s**（达到≥6k），decode **79.5–80.2 tok/s**（仍低于 per-lane≥120），
+各输出16 tokens 正常、无错误；1h soak 未跑，仍不可称生产可用。

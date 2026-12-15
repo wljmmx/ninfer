@@ -1,5 +1,6 @@
 #include "ops/softmax_attention/qsa/kv_stream.h"
 
+#include <algorithm>
 #include <cuda_runtime.h>
 #include <stdexcept>
 #include <string>
@@ -146,6 +147,125 @@ __global__ void kv_stream_resolve_qsa_kernel(
                                         batch, blocks_per_row, cap, stamp);
 }
 
+// One-CTA parallel QSA resolver. The single-thread reference spent ~0.9 ms per layer scanning the
+// candidate/CLOCK list two times even at a 4096-slot pool (and would spend ~7 ms at 32768).
+// Marking selections, collecting deduplicated misses and building the unprotected CLOCK candidate
+// order are independent per id/slot, so 256 threads do them with atomics and __syncthreads. The
+// first `absent` candidates are then claimed in parallel; all writes are to distinct ids/slots.
+__global__ __launch_bounds__(256) void kv_stream_resolve_qsa_parallel_kernel(
+    KvStreamDeviceMap map, const std::int32_t* ids, const std::int32_t* counts,
+    const std::int32_t* positions, const std::int32_t* valid, const std::int32_t* table_rows,
+    std::int32_t tokens, std::int32_t batch, std::int64_t blocks_per_row, std::int32_t cap) {
+    __shared__ int s_stamp, s_hits, s_absent, s_candidates, s_hand;
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        s_stamp = map.ctl[0] + 1;
+        s_hand = map.ctl[1];
+        s_hits = 0;
+        s_absent = 0;
+        s_candidates = 0;
+    }
+    __syncthreads();
+    const int stamp = s_stamp;
+    const int n_blocks = map.n_blocks, n_slots = map.n_slots;
+    const int n_q = tokens * batch;
+
+    // Pass 1: deduplicate ids with atomic exchange on seen_stamp; mark hits and emit bounded misses.
+    for (int q = tid; q < n_q; q += blockDim.x) {
+        const int b = q / tokens, t = q % tokens;
+        if (t >= valid[b]) continue;
+        const std::int64_t base = std::int64_t(table_rows[b]) * blocks_per_row;
+        const auto visit = [&](std::int64_t logical) {
+            if (logical < 0 || logical >= blocks_per_row) return;
+            const std::int64_t id = base + logical;
+            if (id < 0 || id >= n_blocks) return;
+            if (atomicExch(map.seen_stamp + id, stamp) == stamp) return;
+            const std::int32_t slot = map.page_table[id];
+            if (slot >= 0) {
+                map.slot_stamp[slot] = stamp;
+                map.slot_ref[slot] = 1;
+                atomicAdd(&s_hits, 1);
+            } else {
+                const int index = atomicAdd(&s_absent, 1);
+                if (index < n_slots) map.miss_block[index] = static_cast<std::int32_t>(id);
+            }
+        };
+        const int p = positions[q];
+        if (((p + 1) & 3) != 0) visit(p >> 2);
+        const int count = counts[q];
+        for (int i = 0; i < count; ++i) visit(ids[std::int64_t(q) * cap + i]);
+    }
+    __syncthreads();
+    if (tid == 0) map.ctl[0] = stamp;
+    const int absent = s_absent, hits = s_hits;
+    if (absent > n_slots) {
+        if (tid == 0) {
+            map.ctl[2] = 0;
+            map.ctl[3] = 1;
+            map.ctl[4] = hits;
+        }
+        return;
+    }
+
+    // Pass 2: build the unprotected CLOCK candidate order once, in parallel. Pass 0 queues free/ref0
+    // slots and clears ref1 (second chance); pass 1 queues those former ref1 slots.
+    for (int s = tid; s < n_slots; s += blockDim.x) {
+        if (map.slot_stamp[s] == stamp) continue;
+        if (map.slot_ref[s] == 0) {
+            if (atomicCAS(map.slot_ref + s, 0, 2) == 0) {
+                const int index = atomicAdd(&s_candidates, 1);
+                if (index < n_slots) map.miss_slot[index] = s;
+            }
+        } else {
+            map.slot_ref[s] = 0;
+        }
+    }
+    __syncthreads();
+    for (int s = tid; s < n_slots; s += blockDim.x) {
+        if (map.slot_stamp[s] == stamp) continue;
+        if (map.slot_ref[s] != 2) {
+            const int index = atomicAdd(&s_candidates, 1);
+            if (index < n_slots) map.miss_slot[index] = s;
+        }
+    }
+    __syncthreads();
+    const int candidates = s_candidates;
+    if (candidates < absent) {
+        for (int s = tid; s < n_slots; s += blockDim.x) {
+            if (map.slot_stamp[s] != stamp && map.slot_ref[s] == 2) map.slot_ref[s] = 0;
+        }
+        if (tid == 0) {
+            map.ctl[1] = s_hand;
+            map.ctl[2] = 0;
+            map.ctl[3] = 1;
+            map.ctl[4] = hits;
+        }
+        return;
+    }
+
+    // Claim the first `absent` victims: victim slots and absent block ids are both unique.
+    for (int k = tid; k < absent; k += blockDim.x) {
+        const int victim = map.miss_slot[k];
+        const int block = map.miss_block[k];
+        const int old = map.slot_block[victim];
+        if (old >= 0) map.page_table[old] = -1;
+        map.slot_block[victim] = block;
+        map.page_table[block] = victim;
+        map.slot_ref[victim] = 1;
+        map.slot_stamp[victim] = stamp;
+    }
+    __syncthreads();
+    for (int s = tid; s < n_slots; s += blockDim.x) {
+        if (map.slot_stamp[s] != stamp && map.slot_ref[s] == 2) map.slot_ref[s] = 0;
+    }
+    if (tid == 0) {
+        map.ctl[1] = absent > 0 ? (map.miss_slot[absent - 1] + 1) % n_slots : s_hand;
+        map.ctl[2] = absent;
+        map.ctl[3] = 0;
+        map.ctl[4] = hits;
+    }
+}
+
 __global__ void kv_stream_resolve_layers_kernel(KvStreamLayerGroup group) {
     const int l = static_cast<int>(blockIdx.x);
     if (threadIdx.x != 0 || l >= group.n_layers) { return; }
@@ -171,7 +291,7 @@ void kv_stream_resolve_qsa_serial(const KvStreamDeviceMap& map, const std::int32
     if (tokens <= 0 || batch <= 0 || blocks_per_row <= 0 || cap <= 0) {
         throw std::invalid_argument("kv stream QSA resolve: invalid geometry");
     }
-    kv_stream_resolve_qsa_kernel<<<1, 1, 0, stream>>>(
+    kv_stream_resolve_qsa_parallel_kernel<<<1, 256, 0, stream>>>(
         map, ids, counts, positions, valid, table_rows, tokens, batch, blocks_per_row, cap);
 }
 
@@ -199,20 +319,26 @@ __global__ void kv_stream_upload_missed_kernel(KvStreamDeviceMap map,
                                                const std::uint8_t* host_blocks_device,
                                                std::uint8_t* device_slots,
                                                std::uint64_t block_bytes) {
-    const std::int32_t k = blockIdx.x;
-    if (k >= map.ctl[2]) { return; }
-    const std::int32_t block = map.miss_block[k];
-    const std::int32_t slot  = map.miss_slot[k];
-    const auto* src = host_blocks_device + std::uint64_t(block) * block_bytes;
-    auto* dst = device_slots + std::uint64_t(slot) * block_bytes;
-    if ((block_bytes & 15U) == 0 && (reinterpret_cast<std::uintptr_t>(src) & 15U) == 0 &&
-        (reinterpret_cast<std::uintptr_t>(dst) & 15U) == 0) {
-        const auto* s4 = reinterpret_cast<const uint4*>(src);
-        auto* d4 = reinterpret_cast<uint4*>(dst);
-        const std::uint64_t n4 = block_bytes / 16U;
-        for (std::uint64_t i = threadIdx.x; i < n4; i += blockDim.x) { d4[i] = s4[i]; }
-    } else {
-        for (std::uint64_t i = threadIdx.x; i < block_bytes; i += blockDim.x) { dst[i] = src[i]; }
+    // The grid is a fixed small worker pool: on warm steps ctl[2] is zero and launching one CTA per
+    // possible slot (32768 at the 86k target) cost ~0.5-0.8ms per layer just to exit. Workers loop
+    // over the actual miss count on device, so capture still needs no host readback.
+    const std::int32_t misses = map.ctl[2];
+    for (std::int32_t k = blockIdx.x; k < misses; k += gridDim.x) {
+        const std::int32_t block = map.miss_block[k];
+        const std::int32_t slot  = map.miss_slot[k];
+        const auto* src = host_blocks_device + std::uint64_t(block) * block_bytes;
+        auto* dst = device_slots + std::uint64_t(slot) * block_bytes;
+        if ((block_bytes & 15U) == 0 && (reinterpret_cast<std::uintptr_t>(src) & 15U) == 0 &&
+            (reinterpret_cast<std::uintptr_t>(dst) & 15U) == 0) {
+            const auto* s4 = reinterpret_cast<const uint4*>(src);
+            auto* d4 = reinterpret_cast<uint4*>(dst);
+            const std::uint64_t n4 = block_bytes / 16U;
+            for (std::uint64_t i = threadIdx.x; i < n4; i += blockDim.x) { d4[i] = s4[i]; }
+        } else {
+            for (std::uint64_t i = threadIdx.x; i < block_bytes; i += blockDim.x) {
+                dst[i] = src[i];
+            }
+        }
     }
 }
 
@@ -221,9 +347,10 @@ __global__ void kv_stream_upload_missed_kernel(KvStreamDeviceMap map,
 void kv_stream_upload_missed(const KvStreamDeviceMap& map, const std::uint8_t* host_blocks_device,
                              std::uint8_t* device_slots, std::uint64_t block_bytes,
                              cudaStream_t stream) {
-    // One CTA per possible miss slot; CTAs past ctl[2] return immediately. The kernel is launched
-    // with the known capacity so no host read of ctl[2] is needed and it can stay inside a capture.
-    kv_stream_upload_missed_kernel<<<static_cast<unsigned>(map.n_slots), 256, 0, stream>>>(
+    // Fixed worker pool, no host read of ctl[2]: workers loop over the device-side miss count.
+    constexpr int kMaxUploadBlocks = 256;
+    const int blocks = std::min(map.n_slots, kMaxUploadBlocks);
+    kv_stream_upload_missed_kernel<<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
         map, host_blocks_device, device_slots, block_bytes);
 }
 
