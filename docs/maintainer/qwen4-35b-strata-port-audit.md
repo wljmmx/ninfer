@@ -11010,3 +11010,14 @@ page_table slot residency、stamp/ref、hand、same-step protected slots、CLOCK
 victim 抢、CLOCK、slot↔block 一致性、overflow 无副作用、去重。GPU resolve 核 / host 4-token KV
 池 / qsa_layer 接线尚未实现，goal 保持 active。
 
+### 313.3 串行 CUDA resolve kernel + parity（round 4）
+
+`src/ops/softmax_attention/qsa/kv_stream.{h,cu}` 新增 `KvStreamDeviceMap` 与
+`kv_stream_resolve_serial`（GPU 单线程实现：去重、seen stamp、absent 收集、same-step slot_stamp
+保护、CLOCK ref/hand、miss_block/miss_slot、ctl epoch/hand/misses/overflow/hits；overflow 不改
+residency）；`qsa/sources.cmake` 加入 kv_stream.cu。`tests/ops/test_qsa_kv_stream_resolve.cu` +
+target `ninfer_qsa_kv_stream_resolve_test` 用 5 步选择与 CPU `KvStreamPlanner` 逐项对照
+page_table/slot_block/miss lists/hits/overflow；构建通过，运行 `qsa_kv_stream_resolve_serial: ok`
+（exit 0）。仍是单线程 correctness oracle，未接 host 4-token KV pool / 异步上传 / qsa_layer；目标
+未达成、goal active。
+

@@ -102,3 +102,21 @@ K/V 约 21,760B）：512 blocks × 21,760B ≈ **11.1 MB/query/step**；4 lane �
   在 `ops/softmax_attention/qsa` 实现/kv_stream.cu 并与 CPU planner 逐项对照，再接入
   `qsa_layer.cpp` indexer 与 sparse_gqa 之间。目标仍未达成、goal active。
 
+## 6. round 4：串行 CUDA resolve kernel + CPU oracle parity 已通过
+
+- 新增 `src/ops/softmax_attention/qsa/kv_stream.h` / `kv_stream.cu`：
+  `KvStreamDeviceMap`（page_table、slot_block、slot_ref、slot_stamp、seen_stamp、ctl[8]、miss_block、
+  miss_slot、n_blocks/n_slots）；`kv_stream_resolve_serial(map, ids, counts, n_q, cap, stamp, stream)`
+  在 GPU 上以单线程执行与 CPU planner 相同的算法：pass1 去重/命中更新/收集 absent（bounded miss_block），
+  absent>n_slots 时 ctl[3]=overflow 且不改 residency；否则按 same-step slot_stamp 保护 + CLOCK
+  选 victim（slot_ref second-chance）、更新 page_table/slot_block、写 miss_slot/ctl（epoch/hand/
+  misses/overflow/hits）；ids 布局 [selection_blocks, tokens] = ids[i*n_q + q]。
+- `src/ops/softmax_attention/qsa/sources.cmake` 加入 kv_stream.cu。
+- 新单测 `tests/ops/test_qsa_kv_stream_resolve.cu`（target `ninfer_qsa_kv_stream_resolve_test`）：
+  5 步（冷 miss、全 hit、跨 step 大量 miss 触发 CLOCK、same-step 保护、overflow 无副作用）逐步与
+  `KvStreamPlanner` 对照 page_table/slot_block/miss_blocks/miss_slots/hits/overflow；构建通过，
+  运行 `qsa_kv_stream_resolve_serial: ok`（exit 0）。
+- 这一步仍是**单线程** correctness reference，不是性能版本；host 4-token KV 池、异步 copy 上传、
+  qsa_layer indexer→sparse_gqa 接线和真实模型压测仍未实现。下一步把 serial kernel 换成并行
+  mark/claim/CLOCK + 从 pinned host 拷贝 missed blocks，并在单层 harness 对照本 oracle。
+

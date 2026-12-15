@@ -392,3 +392,12 @@ is 2.2–2.8 ms at 16–20 GB/s PCIe and could fit the 120–180 tok/s budget wi
 Design: `docs/maintainer/qwen4-kv-streaming-design.md`, audit §313. No 4-token host block pool /
 resolve kernel is implemented yet; target not claimed.
 
+## KV-stream resolve kernel slice (2026-12-15 round 4)
+
+Added `src/ops/softmax_attention/qsa/kv_stream.{h,cu}`: `KvStreamDeviceMap` + single-thread CUDA
+`kv_stream_resolve_serial` (residency map, CLOCK ref/hand, same-step protected slots, overflow
+without mutation, miss_block/miss_slot/ctl) and `ninfer_qsa_kv_stream_resolve_test` which checks it
+step-by-step against the CPU `KvStreamPlanner` on 5 steps; test passes
+(`qsa_kv_stream_resolve_serial: ok`, exit 0). Serial correctness reference only: no host 4-token KV
+pool, async upload, qsa_layer wiring, or independent-lane throughput test yet; goal active.
+

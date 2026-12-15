@@ -1,0 +1,59 @@
+#include "ops/softmax_attention/qsa/kv_stream.h"
+#include "ops/softmax_attention/qsa/kv_stream_plan.h"
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cassert>
+#include <cstdio>
+#include <vector>
+
+using namespace ninfer::ops::detail::qsa;
+#define CK(x) do { auto e=(x); if(e!=cudaSuccess){ std::fprintf(stderr,"cuda %s\n",cudaGetErrorString(e)); return 2; } } while(0)
+
+int main() {
+    const int n_blocks = 64, n_slots = 12;
+    std::vector<int32_t> page_table(n_blocks, -1), slot_block(n_slots, -1), slot_ref(n_slots, 0), slot_stamp(n_slots, 0);
+    std::vector<int32_t> seen(n_blocks, 0), ctl(8, 0), miss_block(n_slots, 0), miss_slot(n_slots, 0);
+    int32_t *d_pt=nullptr,*d_sb=nullptr,*d_ref=nullptr,*d_ss=nullptr,*d_seen=nullptr,*d_ctl=nullptr,*d_mb=nullptr,*d_ms=nullptr;
+    CK(cudaMalloc(&d_pt, n_blocks*4)); CK(cudaMalloc(&d_sb,n_slots*4)); CK(cudaMalloc(&d_ref,n_slots*4));
+    CK(cudaMalloc(&d_ss,n_slots*4)); CK(cudaMalloc(&d_seen,n_blocks*4)); CK(cudaMalloc(&d_ctl,8*4));
+    CK(cudaMalloc(&d_mb,n_slots*4)); CK(cudaMalloc(&d_ms,n_slots*4));
+    KvStreamPlanner cpu({n_blocks,n_slots});
+    KvStreamDeviceMap map{d_pt,d_sb,d_ref,d_ss,d_seen,d_ctl,d_mb,d_ms,n_blocks,n_slots};
+    CK(cudaMemcpy(d_pt,page_table.data(),n_blocks*4,cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_sb,slot_block.data(),n_slots*4,cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_ref,slot_ref.data(),n_slots*4,cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_ss,slot_stamp.data(),n_slots*4,cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_seen,seen.data(),n_blocks*4,cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_ctl,ctl.data(),8*4,cudaMemcpyHostToDevice));
+    auto run_step = [&](std::vector<std::vector<int32_t>> q, int stamp, bool expect_overflow) -> int {
+        const int n_q=q.size(); int cap=0; for(auto&r:q) cap=std::max(cap,(int)r.size());
+        std::vector<int32_t> ids(cap*n_q,0), counts(n_q,0);
+        for(int qi=0;qi<n_q;++qi){ counts[qi]=q[qi].size(); for(int i=0;i<(int)q[qi].size();++i) ids[i*n_q+qi]=q[qi][i]; }
+        int32_t *d_ids=nullptr,*d_cnt=nullptr; CK(cudaMalloc(&d_ids,ids.size()*4)); CK(cudaMalloc(&d_cnt,n_q*4));
+        CK(cudaMemcpy(d_ids,ids.data(),ids.size()*4,cudaMemcpyHostToDevice)); CK(cudaMemcpy(d_cnt,counts.data(),n_q*4,cudaMemcpyHostToDevice));
+        kv_stream_resolve_serial(map,d_ids,d_cnt,n_q,cap,stamp,0); CK(cudaDeviceSynchronize());
+        cudaFree(d_ids); cudaFree(d_cnt);
+        auto p=cpu.plan(q);
+        std::vector<int32_t> hpt(n_blocks),hsb(n_slots),hss(n_slots),href(n_slots),hctl(8),hmb(n_slots),hms(n_slots);
+        CK(cudaMemcpy(hpt.data(),d_pt,n_blocks*4,cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hsb.data(),d_sb,n_slots*4,cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hss.data(),d_ss,n_slots*4,cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(href.data(),d_ref,n_slots*4,cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hctl.data(),d_ctl,8*4,cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hmb.data(),d_mb,n_slots*4,cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hms.data(),d_ms,n_slots*4,cudaMemcpyDeviceToHost));
+        assert((hctl[3]!=0)==p.overflow); assert(p.overflow==expect_overflow); assert(hctl[4]==p.hits);
+        for(int b=0;b<n_blocks;++b) assert(hpt[b]==cpu.slot_of(b));
+        for(int s=0;s<n_slots;++s) assert(hsb[s]==cpu.block_at(s));
+        if(!p.overflow){ assert(hctl[2]==p.misses()); for(int i=0;i<p.misses();++i){ assert(hmb[i]==p.miss_blocks[i]); assert(hms[i]==p.miss_slots[i]); } }
+        // compare stamp/hand against the CPU internal state indirectly through next steps (page table enough)
+        return 0;
+    };
+    if(run_step({{0,3,7,7,9}},1,false)!=0) return 2;
+    if(run_step({{0,3,7}},2,false)!=0) return 2;
+    if(run_step({{1,2,4,5,6,8,10,11,12,13,14,15,16,17}},3,false)!=0) return 2;
+    if(run_step({{0,1,2,3,4,5,6,7,8,9,10,11}},4,false)!=0) return 2;
+    if(run_step({{0,20,21,22,23,24,25,26,27,28,29,30,31,32}},5,true)!=0) return 2;
+    std::puts("qsa_kv_stream_resolve_serial: ok");
+    return 0;
+}

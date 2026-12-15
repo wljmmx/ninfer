@@ -62,6 +62,12 @@ ninfer_add_op_test(ninfer_qsa_kv_stream_plan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_kv_stream_plan.cpp"
   LIBRARIES ninfer_ops)
 
+# Serial GPU reference for the 4-token-block QSA KV-stream residency planner; parity against
+# the CPU oracle (kv_stream_plan.h).
+ninfer_add_op_test(ninfer_qsa_kv_stream_resolve_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_kv_stream_resolve.cu"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_candidate_selector_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_candidate_selector.cpp"
   LIBRARIES ninfer_ops)
