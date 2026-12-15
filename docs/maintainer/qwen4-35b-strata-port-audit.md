@@ -11365,3 +11365,16 @@ TTFT≤5s撤下硬门槛，改为记录基线/持续优化（真实4×≥84k c4�
 QSA仅~1.4–1.5ms而总10.4ms/token）；修复streamed+MTP warmup FATAL并优化DFlash2 verify
 （当前单路4k173.5–177.4tok/s、acceptance21.9%）到≥200。探针日志见`.temp/qsa_stream/ctx_probe_*.log`
 与`spec_smoke_*.log`。将按新目标继续，不再以原goal blocked作为结束。
+
+### 313.38 round37（新goal）：1m四处cap清点；MTP strict-fill=0可启动110.8tok/s
+
+1m cap位置：qsa_stream_runtime visible_cap=min(max_context,262144)、qsa_layer visible min(...262144)、
+startup kQsaVisibleCeiling=262144、qsa indexer_plan kIndexerMaxVisibleTokens=262144 + sparse_gqa
+envelope检查；indexer_select per-thread candidate数组按kIndexerMaxBlocks/Partition编译期定长
+（扩1m会16→64 partitions，items 4×，寄存器/workspace需重评）。c2/maxctx1m启动日志仍65536/131072。
+
+MTP warmup FATAL来自host_expert_residency.h host-fill strict分支。设 `NINFER_HOST_FILL_STRICT=0`
+后 `--spec mtp --draft-tokens3` c1/4k/361prompt/64out streamed on：startup15.75s、
+decode **110.8 tok/s**、accepted37/74=50.0%、TTFT1.1s。同轮 no-spec160.2、DFlash2 k12
+157.6tok/s accepted44/201=21.9%。均<200；spec eager verify比no-spec更慢，需优化。
+next：做1m ceiling opt-in实验与索引/workspace内存方案，不可直接全局改常量（c4/8会OOM）。

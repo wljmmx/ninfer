@@ -786,3 +786,25 @@ goal 保持 active（未满足 decode 性能门槛，不能宣称生产可用）
      实测173.5–177.4 tok/s（accepted21.9%），要≥200需优化 verify/draft/eager路径。
 - 记录本轮探针/冒烟日志：`.temp/qsa_stream/ctx_probe_*.log`、`spec_smoke_*.log`。后续工作按
   「1m内存架构 → MTP修复/DFlash2优化 → decode host/GPU优化」推进；TTFT只作报告不设5s拒绝线。
+
+## 40. round 37（新 goal）：1m 的四处硬 cap 清点；MTP strict-fill 绕过可启动但仅110.8 tok/s
+
+- 1m 不支持的直接原因清点为四处：
+  1. `src/models/common/text_arch/state/qsa_stream_runtime.cpp`: `visible_cap = min(max_context,262144)`；
+  2. `src/models/qwen3_8_flash/execution/qsa_layer.cpp`: `visible = min(batch_text_kv_->max_context(),262144)`；
+  3. `src/models/common/text_arch/program/planning/startup.cpp`: `kQsaVisibleCeiling=262144` 用于
+     QSA plan/workspace；
+  4. `src/ops/softmax_attention/qsa/{indexer_plan.h,indexer.cpp,sparse_gqa.cpp,indexer_select.cuh}`:
+     `kIndexerMaxVisibleTokens=262144`/`sparse_gqa envelope<=262144`，且 indexer select 的 per-thread
+     candidate 数组按 `kIndexerMaxBlocks/Partition` 编译期定长（扩到1m需从16→64 partitions/4×
+     per-thread items，需重新评估寄存器和 workspace）。
+  当前 c2/max_context1m 启动日志仍是 `blocks_per_row=65536 n_blocks=131072`，证明 cap 未解除。
+- MTP warmup FATAL 来源：`host_expert_residency.h` 的 host-fill strict 分支
+  （`NINFER_HOST_FILL_STRICT` 默认拒绝 lane-queue 读不到时走 mapped memcpy）。设置
+  `NINFER_HOST_FILL_STRICT=0` 后 `--spec mtp --draft-tokens3`（c1/4k/361prompt/64out, streamed on）
+  可启动并完成：startup15.75s、decode **110.8 tok/s**、accepted **37/74=50.0%**、TTFT1.1s。
+  同轮 no-spec **160.2 tok/s**；DFlash2 k12 **157.6 tok/s**、accepted44/201=21.9%。均远<200。
+  说明 MTP streamed 不是永久不能启动，但 strict-fill 默认配置需修复/解释，且 eager verify 路径下
+  spec 反而比 no-spec 慢，需优化后才有200可能。
+- next：先做 1m ceiling 的 opt-in 实验开关与 workspace/索引内存方案（不能直接全局改常量，否则
+  c4/8 立即OOM）；同时保留上述 strict-fill 诊断日志。
