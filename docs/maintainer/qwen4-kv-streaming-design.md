@@ -990,3 +990,18 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - 结合上一次102.7–106.2与公平fair4×84k的94.9–95.3：c4 decode在约95–107区间波动，当前
   不能声称「c4 per-lane稳定≥100」。需要查明host调度波动（decodehost336–414ms）并做
   ≥10分钟重复/长稳统计；1m host paging仍未做。
+
+## 52. round 49：Phase A host-tier scaffold 落地并通过单测（尚未接入热路径）
+
+用户批准架构改造阶段并恢复目标；新增 `kv_stream_host_tier.{h,cpp}`：
+- `backing_`：全量 block 的 pageable CPU authority（malloc，未做文件spill策略）；
+- `window_host_/window_device_`：有限 pinned UVA working window，默认 min(n_blocks,32768) blocks；
+- `slot_table_host_` + device mirror `slot_table_device_`、`slot_block_`、clock 替换；
+  `pin_block(global)` 将 block 从 backing 载入窗口（先 flush/evict victim 回 backing）；
+  `flush_block/flush_all`、`publish_mapping()`、`write_backing_block` 等 API；
+- 新单测 `test_qsa_stream_host_tier.cpp` 注册为 `ninfer_qsa_stream_host_tier_test`，覆盖
+  mapping、窗口内容、时钟淘汰、eviction flush、device table mirror、window device view、
+  repin restore，全部 PASS。
+- 当前 runtime/ops 仍使用旧的 pinned `KvStreamHostPool`，尚未把新 tier 接入 prepare/upload/
+  sparse fallback；下一步 Phase B 需要 device-staged prepare 与 host-driven upload/prefetch，
+  以及把 `host_data`/slot table 传给 kernel 重映射，才能解决 c8/1m 启动与 c4/1m prefill 压力。

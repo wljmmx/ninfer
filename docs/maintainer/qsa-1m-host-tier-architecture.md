@@ -75,7 +75,13 @@ without a mapping layer.
 4. No-MTP ≥100 tok/s per lane at262k~1m; MTP/DFlash2 single-lane ≥200 at supported shapes.
 5. Keep parity/soak evidence; no production claim before all gates.
 
-## Current status (round 11)
-No new product code in this round; the next implementable step is Phase A but it requires
-cross-cutting changes to qsa prepare/upload kernels and tests. The old paged HostKVArena/SpillFile
-cannot be wired in with a one-line change.
+## Current status (round 18)
+Phase A scaffold landed in `src/ops/softmax_attention/qsa/kv_stream_host_tier.{h,cpp}`:
+- pageable backing for all n_blocks (CPU malloc, not yet file-backed/spill-policy);
+- bounded pinned UVA working window (default min(n_blocks,32768)) + CPU slot table and device mirror;
+- pin/flush/evict mapping with clock replacement, flush writes window back to backing;
+- `device_slot_table()` + `window_device_base()` for future kernel remapping;
+- unit test `tests/ops/softmax_attention/qsa/test_qsa_stream_host_tier.cpp` (registered as
+  `ninfer_qsa_stream_host_tier_test`) verifies mapping, eviction, flush, device table/window view.
+Not yet wired into QSA prepare/upload/sparse kernels; that requires Phase B device staging and
+host-driven async upload/prefetch. Existing pinned pool remains the production path for now.

@@ -11482,6 +11482,16 @@ index640MiB，KV16384/16384 resident/runtime741.1MiB/free2.21GiB。此前fair4×
 稳态94.9–95.3，说明64-token测量/不同prompt有5–10%波动，c4≥100仍需重复和长稳验证；
 c8/32k75.8–77.1仍低；1m host paging与c8长稳未解；DFlash2 k6单路≥200，MTP仍低/默认strict FATAL。
 
+### 313.49 round49：Phase A host-tier scaffold 落地，单测PASS（未接线）
+
+用户批准架构改造并恢复目标。新增 `src/ops/softmax_attention/qsa/kv_stream_host_tier.{h,cpp}`：
+pageable backing + bounded pinned UVA window(default min(n_blocks,32768)) + CPU/device slot map +
+clock eviction/flush/pin/flush_all/publish_mapping/write_backing_block API。
+`tests/ops/softmax_attention/qsa/test_qsa_stream_host_tier.cpp` 注册为
+`ninfer_qsa_stream_host_tier_test`，测试 mapping/window contents/eviction flush/device table mirror/
+window device view/repin restore 全部PASS。尚未接入 prepare/upload/sparse fallback；旧 pinned
+`KvStreamHostPool`仍是生产热路径。下一步Phase B device-staged prepare + host-driven upload/prefetch。
+
 ### 313.48 round48：c4复测99.5/98.6/104.8/107.4，per-lane≥100不稳定
 
 同c4/maxctx262144/kv1048576/slots32768/no-spec同4prompt(max-new64)第二次：

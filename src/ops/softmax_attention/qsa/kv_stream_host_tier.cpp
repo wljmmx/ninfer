@@ -1,0 +1,195 @@
+#include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <new>
+#include <stdexcept>
+#include <utility>
+
+namespace ninfer::ops::detail::qsa {
+
+KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_bytes,
+                                   std::uint64_t window_blocks) {
+    if (n_blocks == 0 || block_bytes == 0 ||
+        n_blocks > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) ||
+        n_blocks > std::numeric_limits<std::uint64_t>::max() / block_bytes) {
+        throw std::invalid_argument("kv stream host tier: invalid geometry");
+    }
+    if (window_blocks == 0) window_blocks = std::min<std::uint64_t>(n_blocks, 32768);
+    if (window_blocks > n_blocks) window_blocks = n_blocks;
+    if (window_blocks > std::numeric_limits<std::uint64_t>::max() / block_bytes) {
+        throw std::overflow_error("kv stream host tier: window too large");
+    }
+    if (n_blocks > std::numeric_limits<std::size_t>::max() / block_bytes) {
+        throw std::overflow_error("kv stream host tier: backing too large");
+    }
+    n_blocks_ = n_blocks;
+    block_bytes_ = block_bytes;
+    window_blocks_ = window_blocks;
+    try {
+        backing_ = static_cast<std::uint8_t*>(std::malloc(backing_bytes()));
+        if (backing_ == nullptr) throw std::bad_alloc();
+        if (cudaHostAlloc(reinterpret_cast<void**>(&window_host_), window_bytes(),
+                          cudaHostAllocMapped) != cudaSuccess) {
+            throw std::runtime_error("kv stream host tier: cudaHostAllocMapped failed");
+        }
+        void* dev = nullptr;
+        if (cudaHostGetDevicePointer(&dev, window_host_, 0) != cudaSuccess) {
+            throw std::runtime_error("kv stream host tier: cudaHostGetDevicePointer failed");
+        }
+        window_device_ = static_cast<std::uint8_t*>(dev);
+        slot_table_host_ = static_cast<std::int32_t*>(
+            std::malloc(static_cast<std::size_t>(n_blocks_) * sizeof(std::int32_t)));
+        slot_block_ = static_cast<std::int32_t*>(
+            std::malloc(static_cast<std::size_t>(window_blocks_) * sizeof(std::int32_t)));
+        if (slot_table_host_ == nullptr || slot_block_ == nullptr) throw std::bad_alloc();
+        if (cudaMalloc(reinterpret_cast<void**>(&slot_table_device_), static_cast<std::size_t>(n_blocks_) *
+                                                                           sizeof(std::int32_t)) != cudaSuccess) {
+            throw std::runtime_error("kv stream host tier: slot table allocation failed");
+        }
+        reset();
+    } catch (...) {
+        if (slot_table_device_ != nullptr) { (void)cudaFree(slot_table_device_); slot_table_device_ = nullptr; }
+        if (window_host_ != nullptr) { (void)cudaFreeHost(window_host_); window_host_ = nullptr; }
+        if (slot_table_host_ != nullptr) { std::free(slot_table_host_); slot_table_host_ = nullptr; }
+        if (slot_block_ != nullptr) { std::free(slot_block_); slot_block_ = nullptr; }
+        if (backing_ != nullptr) { std::free(backing_); backing_ = nullptr; }
+        throw;
+    }
+}
+
+KvStreamHostTier::~KvStreamHostTier() {
+    if (slot_table_device_ != nullptr) (void)cudaFree(slot_table_device_);
+    if (window_host_ != nullptr) (void)cudaFreeHost(window_host_);
+    if (slot_table_host_ != nullptr) std::free(slot_table_host_);
+    if (slot_block_ != nullptr) std::free(slot_block_);
+    if (backing_ != nullptr) std::free(backing_);
+}
+
+KvStreamHostTier::KvStreamHostTier(KvStreamHostTier&& other) noexcept
+    : n_blocks_(other.n_blocks_), block_bytes_(other.block_bytes_),
+      window_blocks_(other.window_blocks_), backing_(other.backing_),
+      window_host_(other.window_host_), window_device_(other.window_device_),
+      slot_table_host_(other.slot_table_host_), slot_table_device_(other.slot_table_device_),
+      slot_block_(other.slot_block_), clock_(other.clock_) {
+    other.n_blocks_ = other.block_bytes_ = other.window_blocks_ = 0;
+    other.backing_ = nullptr;
+    other.window_host_ = other.window_device_ = nullptr;
+    other.slot_table_host_ = other.slot_table_device_ = nullptr;
+    other.slot_block_ = nullptr;
+    other.clock_ = 0;
+}
+
+KvStreamHostTier& KvStreamHostTier::operator=(KvStreamHostTier&& other) noexcept {
+    if (this != &other) {
+        this->~KvStreamHostTier();
+        new (this) KvStreamHostTier(std::move(other));
+    }
+    return *this;
+}
+
+void KvStreamHostTier::reset() {
+    std::fill_n(slot_table_host_, n_blocks_, -1);
+    std::fill_n(slot_block_, window_blocks_, -1);
+    clock_ = 0;
+    (void)cudaMemcpy(slot_table_device_, slot_table_host_,
+                     static_cast<std::size_t>(n_blocks_) * sizeof(std::int32_t),
+                     cudaMemcpyHostToDevice);
+}
+
+std::uint8_t* KvStreamHostTier::backing_block(std::uint64_t global) noexcept {
+    return backing_ + global * block_bytes_;
+}
+
+const std::uint8_t* KvStreamHostTier::backing_block(std::uint64_t global) const noexcept {
+    return backing_ + global * block_bytes_;
+}
+
+std::uint8_t* KvStreamHostTier::window_block(std::uint64_t slot) noexcept {
+    return window_host_ + slot * block_bytes_;
+}
+
+const std::uint8_t* KvStreamHostTier::window_block(std::uint64_t slot) const noexcept {
+    return window_host_ + slot * block_bytes_;
+}
+
+const std::uint8_t* KvStreamHostTier::window_device_base() const noexcept {
+    return window_device_;
+}
+
+const std::int32_t* KvStreamHostTier::device_slot_table() const noexcept {
+    return slot_table_device_;
+}
+
+std::int32_t KvStreamHostTier::slot_of(std::uint64_t global) const noexcept {
+    return global < n_blocks_ ? slot_table_host_[global] : -1;
+}
+
+std::uint32_t KvStreamHostTier::allocate_slot() {
+    const std::uint64_t start = clock_++ % window_blocks_;
+    for (std::uint64_t i = 0; i < window_blocks_; ++i) {
+        const std::uint64_t s = (start + i) % window_blocks_;
+        if (slot_block_[s] < 0) return static_cast<std::uint32_t>(s);
+    }
+    return static_cast<std::uint32_t>(start);
+}
+
+void KvStreamHostTier::release_slot(std::uint32_t slot) {
+    const std::int32_t old = slot_block_[slot];
+    if (old < 0) return;
+    std::memcpy(backing_block(static_cast<std::uint64_t>(old)), window_block(slot), block_bytes_);
+    slot_table_host_[old] = -1;
+    slot_block_[slot] = -1;
+}
+
+std::int32_t KvStreamHostTier::pin_block(std::uint64_t global) {
+    if (global >= n_blocks_) throw std::out_of_range("kv stream host tier: block id");
+    const std::int32_t existing = slot_table_host_[global];
+    if (existing >= 0) return existing;
+    const std::uint32_t slot = allocate_slot();
+    release_slot(slot);
+    std::memcpy(window_block(slot), backing_block(global), block_bytes_);
+    slot_block_[slot] = static_cast<std::int32_t>(global);
+    slot_table_host_[global] = static_cast<std::int32_t>(slot);
+    return static_cast<std::int32_t>(slot);
+}
+
+void KvStreamHostTier::flush_block(std::uint64_t global) {
+    if (global >= n_blocks_) throw std::out_of_range("kv stream host tier: block id");
+    const std::int32_t slot = slot_table_host_[global];
+    if (slot < 0) return;
+    std::memcpy(backing_block(global), window_block(static_cast<std::uint64_t>(slot)), block_bytes_);
+}
+
+void KvStreamHostTier::flush_all() {
+    for (std::uint64_t s = 0; s < window_blocks_; ++s) {
+        const std::int32_t global = slot_block_[s];
+        if (global >= 0) {
+            std::memcpy(backing_block(static_cast<std::uint64_t>(global)), window_block(s),
+                        block_bytes_);
+        }
+    }
+}
+
+void KvStreamHostTier::publish_mapping() {
+    if (cudaMemcpy(slot_table_device_, slot_table_host_,
+                   static_cast<std::size_t>(n_blocks_) * sizeof(std::int32_t),
+                   cudaMemcpyHostToDevice) != cudaSuccess) {
+        throw std::runtime_error("kv stream host tier: mapping publish failed");
+    }
+}
+
+void KvStreamHostTier::write_backing_block(std::uint64_t global, const std::uint8_t* bytes) {
+    if (global >= n_blocks_) throw std::out_of_range("kv stream host tier: block id");
+    std::memcpy(backing_block(global), bytes, block_bytes_);
+    const std::int32_t slot = slot_table_host_[global];
+    if (slot >= 0) {
+        std::memcpy(window_block(static_cast<std::uint64_t>(slot)), bytes, block_bytes_);
+    }
+}
+
+} // namespace ninfer::ops::detail::qsa
