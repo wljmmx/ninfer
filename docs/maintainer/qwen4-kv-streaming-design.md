@@ -1358,3 +1358,22 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - 限制：hostpin路径每层开始时仍sync一次（防止window竞争），尚未做到完全异步prepare；
   但已去掉每层metadata D2H与prepare后sync/flush。下一步需把prepare窗口更新做epoch/
   protection避免sync，并验证长上下文。
+
+## 75. round 69：rolling/demand window1024 8k-token 4路验证；c4/1m mid-capture回退过慢
+
+- c4/maxctx16384/kv65536/slots4096、window=1024、demand=1、stats=1、no-graph、
+  4路7,299/7,701/8,575/8,296-token prompts、max-new8（visible约8k ≫ window1024，必须滚动
+  淘汰/pin）：
+  - 4路全部8输出，文本连贯（`# Robert Boulter...`/`It looks like the text you've shared`等）；
+  - TTFT4.2–4.8s、total4.7–4.9s、prefill6.68–7.04k tok/s、decode89.7–104.4tok/s、
+    prepare2.54–3.86ms；`direct=hostpin` 170条；
+  - pager日志 `[qsa-host-demand] served=11764…13347 ... window=1024`（每层上万个按需pin/evict），
+    确认滚动窗口在真实长prompt上反复pin/evict而非静态覆盖。
+- 另试c4/maxctx1m/kv4,194,304/slots32768、window1024/demand/4路约16k prompts：运行>240s
+  仍未完成，日志显示 chunk期间layer prepare ~900ms且格式是旧metadata fallback，不是
+  direct=hostpin；伴随 `[prefill-reject] mid_capture a=16844 b=16851`：行长度不均导致
+  部分chunk进入 **单行prefill路径**，该路径尚未绑定host positions/table_rows host spans，
+  因此仍走device readback+per-layer sync，拖慢整个1m滚动run；已kill该测试。
+- 结论：rolling demand+hostpin 在多行merged prefill的8k尺度已验证；下一步需给单行prefill
+  路径补host table_rows/positions（或提供host qsa table_row）以消除mid-capture回退，再重测
+  c4/1m长prompt。
