@@ -1210,3 +1210,17 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
     prefill7.84–8.07k tok/s、decode92.3–98.5tok/s，4路16输出无错误。
   - 相比之前 c4/262k 默认window32768的fallback/异常波动，现在默认自动走direct fast path；
     decode仍略低于100（~92–99），需进一步优化/window/调度。
+
+## 65. round 62：扩大window到c2/c4 1m的自动规则不稳定，已回退到安全几何规则
+
+- 尝试把 host-tier 默认 window 规则扩为：`table_rows<=4` 且 n_blocks>262144 也默认
+  window=262144（c4/1m需 pinned570MiB/layer×10=5.7GiB）。一次显式 `NINFER_QSA_HOST_TIER_WINDOW=262144`
+  c4/1m启动成功(ready7.5s)，但随后同几何自动window的 c4/1m 4×16k run 在启动阶段
+  `kv stream host tier: cudaHostAllocMapped failed`（runtime555ms FAIL）；说明5.7GiB pinned
+  window在c4/1m/当前free RAM状态下不能稳定保证（OS/文件映射/pinned碎片影响）。
+- 已回退该规则，保留安全默认：仅 `n_blocks<=262144` 自动window=n_blocks（c4/262k全段），
+  其他几何默认32768（c8/1m启动ready7.1s已验证）；环境变量显式窗口仍可用于实验，但生产
+  不能假定5.7GiB额外pinned一定可分配。
+- c4/1m在window32768下仍可覆盖<=16k visible的direct fast path（已测16k），更大上下文会
+  走host-driven fallback；需要真正的分层/分region窗口与更稳的host内存预算，而不是简单
+  把window放大到262144。
