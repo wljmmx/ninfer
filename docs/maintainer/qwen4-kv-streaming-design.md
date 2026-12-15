@@ -1377,3 +1377,28 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - 结论：rolling demand+hostpin 在多行merged prefill的8k尺度已验证；下一步需给单行prefill
   路径补host table_rows/positions（或提供host qsa table_row）以消除mid-capture回退，再重测
   c4/1m长prompt。
+
+## 76. round 70：单行prefill host metadata补齐；修正hostpin resolver绕过demand的bug；c4/262k 78k经window1024滚动完成
+
+- 单行prefill host metadata：
+  - `PrefillContext` 末尾新增 `text_kv_table_row_host`（不破坏既有positional aggregate init）；
+    `ProgramImpl::advance_prefill_raw` 用 `text_kv_addresses->bound_row(sequence.kv->text)` 填充；
+  - `prefill_text_chunk` 调 `card.set_qsa_table_row_host(...)`；
+  - TextContext 单行prefill chunk内构造 host positions `base_i+t0+i`、valid=len、
+    table_rows={qsa_table_row_host_} 并绑定 active_qsa_positions_host_/active_valid_columns_host_/
+    active_qsa_table_rows_host_。这样 mid-capture 单行chunk也能direct=hostpin。
+- 发现并修复路由bug：hostpin分支曾把 `tier_window_direct=true`，导致resolver走无demand的
+  window upload（host_slot<0只置ctl[3]），pager served=0；现在只有conservative全量
+  prepin分支设置direct=true，hostpin分支走demand upload。
+- 验证1：c4/maxctx4096/window1024/demand/no-graph 2k prompts：pager served=7/layer，
+  4路输出连贯（TTFT0.27–1.2s、decode101.4–135.3tok/s）。
+- 验证2：c4/maxctx262144/kv1048576/slots32768/window1024/demand/no-graph，4路
+  76,968–85,421-token prompts max-new4（mid-capture单行路径已命中hostpin）：
+  startup5.05s；4路全部4输出、文本连贯（`Clayton K`/`I've read both`等）；
+  TTFT59.0–63.3s、total59.7–63.4s、prefill5.01–5.23k tok/s、decode98.0–130.9tok/s；
+  `direct=hostpin` 1800条；10层 pager `served=766,460…1,074,947`（每层近百万次按需
+  pin/evict，window仅1024 blocks=2.2MB/layer）。对比window131072 static direct：TTFT46–49.4s、
+  prefill6.54–6.71k、decode96.2–103.9；rolling window1024已能完成但pager请求量极大、
+  prefill慢约25%，说明应使用更大window+demand而非极小window。
+- 仍未达成：1m长稳/全段、c8长prompt、MTP≥200、长稳1h；还需数值parity（当前输出文本连贯
+  但hash随run变化，未做固定seed对照）。

@@ -3945,6 +3945,19 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             ScopedValue<std::int32_t> qsa_visible_binding(
                 active_qsa_visible_tokens_,
                 static_cast<std::int32_t>(visible));
+            std::vector<std::int32_t> qsa_chunk_positions_host(static_cast<std::size_t>(len));
+            for (int i = 0; i < len; ++i)
+                qsa_chunk_positions_host[static_cast<std::size_t>(i)] = base_i + t0 + i;
+            const std::array<std::int32_t, 1> qsa_chunk_valid_host{len};
+            const std::array<std::int32_t, 1> qsa_chunk_table_rows_host{qsa_table_row_host_};
+            ScopedValue<std::span<const std::int32_t>> qsa_chunk_positions_binding(
+                active_qsa_positions_host_,
+                std::span<const std::int32_t>(qsa_chunk_positions_host));
+            ScopedValue<std::span<const std::int32_t>> qsa_chunk_valid_binding(
+                active_valid_columns_host_, std::span<const std::int32_t>(qsa_chunk_valid_host));
+            ScopedValue<std::span<const std::int32_t>> qsa_chunk_table_rows_binding(
+                active_qsa_table_rows_host_,
+                std::span<const std::int32_t>(qsa_chunk_table_rows_host));
 
             // This chunk is one row of `len` tokens: every column is live, the record base is the
             // chunk's first absolute position and the record offset is zero. A chunk is never graph

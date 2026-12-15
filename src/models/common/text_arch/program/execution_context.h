@@ -77,6 +77,7 @@ struct PrefillContext {
     // generation pass, which keeps its own scratch sample; the causal-scoring pass names the
     // persistent buffer it scores from, because its frame carries the 10240-wide residual instead.
     Tensor* head_sample = nullptr;
+    std::int32_t text_kv_table_row_host = 0;
 };
 
 struct OrdinaryBatchContext {

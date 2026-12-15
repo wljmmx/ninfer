@@ -152,6 +152,7 @@ public:
                                                    std::uint32_t begin,
                                                    std::uint32_t nominal_length,
                                                    bool finalize_at_end);
+    void set_qsa_table_row_host(std::int32_t row) noexcept { qsa_table_row_host_ = row; }
     [[nodiscard]] PrefillChunkResult prefill_chunk(std::span<const int> full_ids,
                                                    std::uint32_t begin,
                                                    std::uint32_t nominal_length,
@@ -437,6 +438,7 @@ private:
     // QSA host-tier conservative pre-pin without a per-layer device readback.
     std::span<const std::int32_t> active_qsa_positions_host_{};
     std::span<const std::int32_t> active_qsa_table_rows_host_{};
+    std::int32_t qsa_table_row_host_ = 0;
     GdnStateAction gdn_state_action_          = GdnStateAction::UpdateInPlace;
     const GdnReplayRecords* replay_records_   = nullptr;
     std::int64_t prefill_split_frontier_      = -1;

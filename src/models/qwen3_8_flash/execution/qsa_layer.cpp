@@ -419,7 +419,6 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                                           stream_prepare, records, prepared_query,
                                           prepared_index_query, execution);
                 stream_layer->tier_window_dirty = true;
-                tier_window_direct = true;
                 if (std::getenv("NINFER_QSA_HOST_TIER_STATS") != nullptr) {
                     const auto tier_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - tier_t0).count();

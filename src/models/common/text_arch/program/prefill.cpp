@@ -111,6 +111,7 @@ PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const Tok
     card.set_head_sample_output(state.head_sample);
     card.set_prefill_split_frontier(split_frontier ? static_cast<std::int64_t>(*split_frontier)
                                                    : -1);
+    card.set_qsa_table_row_host(state.text_kv_table_row_host);
     const std::span<const int> prompt(ids.data(), ids.size());
     if (state.dflash != nullptr) {
         DFlashFeatureSink sink = make_dflash_prefill_sink(state);
@@ -980,6 +981,8 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             {},
             static_cast<std::int32_t>(sequence.lane)};
         schedule_state.prefill_gpu_timer = &prefill_gpu_timer_;
+        schedule_state.text_kv_table_row_host =
+            text_kv_addresses->bound_row(sequence.kv->text);
 
         if (staged.mtp_bridge == MtpBridgeMode::BeforeSuffix) {
             if (staged.cursor != staged.base || staged.base == 0 ||
