@@ -244,3 +244,15 @@ benchmark（`test_qsa_kv_stream_resolve.cu`）：10 个 QSA 层，每层 2048 di
   是把 qsa_layer 的 10 层 selection 接到该 grouped API，并测真实模型步时。
 - 仍未接 QSA execution / host 写入路径；目标未达成、goal active。
 
+## 16. round 14：grouped resolve 与 CPU oracle 逐层 parity 通过
+
+- `test_qsa_kv_stream_resolve.cu` 追加两独立层（`KvStreamDeviceState(32,8,64)` ×2，不同 selection
+  {1,4,9,20} / {2,4,7,11,25}，各自 CPU `KvStreamPlanner`），调用 `kv_stream_resolve_layers` 后逐项
+  对照 page_table / slot_block / ctl misses / hits —— 两层全部一致，说明 grouped kernel 与各层
+  独立 planner 语义相同（每层独立 map/slot，不互相污染）。
+- 性能保持：10 层×4 lane grouped resolve+upload 3.98–4.38 ms（运行波动），upload ~3.6–3.8ms
+  (11.7–13.8GB/s)，单层 resolve 0.66–0.68ms；所有 plan/resolve/upload/grouped parity 测试 exit 0。
+- 下一步仍未变：将 QSA layer 的 selected block_ids 真正按组送入 `kv_stream_resolve_layers` 并让
+  `qsa_prepare`/`qsa_sparse_gqa` 读写 host/slot 4-token KV；当前仍是库级基件 + oracle 验收，目标
+  active。
+

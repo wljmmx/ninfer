@@ -11090,3 +11090,10 @@ parity exit 0。仍无 qsa_layer/引擎接线、无独立长文实测，goal act
 目标 5.5–8.3ms/step，grouped 留 1.5–4.3ms 给 attention/experts。尚未接 qsa_layer/host 写入；
 目标未达成、goal active。
 
+### 313.13 grouped resolve 两层 parity（round 14）
+
+`test_qsa_kv_stream_resolve.cu` 加 2 独立层（selection 不同、各自 CPU planner）调用
+`kv_stream_resolve_layers` 后比对 page_table/slot_block/ctl misses/hits 全一致；grouped 10层 benchmark
+4.0–4.4ms、upload 3.6–3.8ms、单层 resolve 0.66–0.68ms；全部测试 exit 0。仍未接 QSA 层 host/slot
+读写，goal active。
+

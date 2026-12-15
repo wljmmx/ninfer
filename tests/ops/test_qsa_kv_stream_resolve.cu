@@ -193,6 +193,37 @@ int main() {
         std::printf("10-layer grouped resolve+upload: %.3f ms\n", group_ms);
         cudaEventDestroy(e0); cudaEventDestroy(e1); cudaFree(di); cudaFree(dc);
     }
+    // round 14: grouped multi-layer path must match two independent CPU planners (different
+    // selections) slot-for-slot and miss-list-for-miss-list.
+    {
+        KvStreamDeviceState s0(32, 8, 64), s1(32, 8, 64);
+        KvStreamHostPool h0(32, 64), h1(32, 64);
+        for (int b=0;b<32;++b) for(int i=0;i<64;++i){ h0.block(b)[i]=std::uint8_t((b*3+i)&0xFF); h1.block(b)[i]=std::uint8_t((b*5+i+1)&0xFF); }
+        KvStreamPlanner c0({32,8}), c1({32,8});
+        std::vector<std::vector<int32_t>> q0={{1,4,9,20}}, q1={{2,4,7,11,25}};
+        std::int32_t *i0=nullptr,*n0=nullptr,*i1=nullptr,*n1=nullptr;
+        CK(cudaMalloc(&i0,16)); CK(cudaMalloc(&n0,4)); CK(cudaMalloc(&i1,20)); CK(cudaMalloc(&n1,4));
+        std::vector<int32_t> a0=q0[0], b1=q1[0]; int32_t cnt0=4, cnt1=5;
+        CK(cudaMemcpy(i0,a0.data(),16,cudaMemcpyHostToDevice)); CK(cudaMemcpy(n0,&cnt0,4,cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(i1,b1.data(),20,cudaMemcpyHostToDevice)); CK(cudaMemcpy(n1,&cnt1,4,cudaMemcpyHostToDevice));
+        KvStreamLayerGroup grp{}; grp.n_layers=2; grp.n_q=1; grp.cap=5; grp.block_bytes=64;
+        grp.layers[0]={s0.map(),i0,n0,h0.device_view(),s0.slots(),1};
+        grp.layers[1]={s1.map(),i1,n1,h1.device_view(),s1.slots(),1};
+        kv_stream_resolve_layers(grp,0); CK(cudaDeviceSynchronize());
+        auto p0=c0.plan(q0), p1=c1.plan(q1);
+        std::vector<int32_t> pt0(32),pt1(32), sb0(8),sb1(8), ctl0(8),ctl1(8);
+        CK(cudaMemcpy(pt0.data(),s0.map().page_table,32*4,cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(pt1.data(),s1.map().page_table,32*4,cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(sb0.data(),s0.map().slot_block,8*4,cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(sb1.data(),s1.map().slot_block,8*4,cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(ctl0.data(),s0.map().ctl,8*4,cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(ctl1.data(),s1.map().ctl,8*4,cudaMemcpyDeviceToHost));
+        for(int b=0;b<32;++b){ assert(pt0[b]==c0.slot_of(b)); assert(pt1[b]==c1.slot_of(b)); }
+        for(int s=0;s<8;++s){ assert(sb0[s]==c0.block_at(s)); assert(sb1[s]==c1.block_at(s)); }
+        assert(ctl0[2]==p0.misses() && ctl1[2]==p1.misses());
+        assert(ctl0[4]==p0.hits && ctl1[4]==p1.hits);
+        cudaFree(i0);cudaFree(n0);cudaFree(i1);cudaFree(n1);
+    }
     std::puts("qsa_kv_stream_resolve_serial: ok (upload parity)");
     return 0;
 }
