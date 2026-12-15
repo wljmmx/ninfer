@@ -10992,3 +10992,12 @@ proposal head 转换链 + 两条线重转、eval 配置适配；`508943439` 仍�
   512-block host→device 上传与 selection parity，再接 10 层/4 lane/真实 4×84k 压测。现有门禁
   （precision PPL 1.177825 / q4native 1.175399 / e2 1.175366，24-id）不变。
 
+### 313.1 全层 selection 统计（round 2）
+
+同 6,818-token real prompt `NINFER_QSA_DUMP_LAYER=-1` 导出 10 个 QSA 层：T=667 最后 prefill chunk
+每层 512 distinct blocks、触及 64-token 页 68–93/106；decode T=1 每层 512 blocks、触及 66–72/72 页；
+跨层 union T=1 996 blocks（各层 K/V 独立，slot 不能跨层合并）。设备 slot 池最坏 4 lane×512=
+2048 slots/layer，每 block/layer ~2,176B → 10 层约 **44.6 MiB** 设备池；host 全量 4 lane×262k×5,440B
+≈5.7GiB pinned RAM；传输仍约 44.6MB/step。容量模型成立，下一步进入 ops/qsa 4-token host block
+pool + resolve kernel 实现（见 qwen4-kv-streaming-design.md §4）。
+

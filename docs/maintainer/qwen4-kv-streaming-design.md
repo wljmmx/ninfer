@@ -66,3 +66,22 @@ K/V 约 21,760B）：512 blocks × 21,760B ≈ **11.1 MB/query/step**；4 lane �
 - 风险：CUDA graph capture 内不能有 host sync；resolve 必须纯 GPU（Strata 方案）；44.6MB/step
   的 PCIe 传输需与 attention/专家重叠；每 lane 实际选中 block 随 layer 不同（dump 只取 layer0，
   需对 10 层统计峰值/并集，决定 slot 池大小）。
+
+## 4. 全 10 个 QSA 层的 selection 统计（round 2 追加）
+
+同一 6,818-token 真实 prompt、q4native，`NINFER_QSA_DUMP_LAYER=-1` 同时导出 10 个 indexed 层：
+
+- 最后一个 prefill chunk（T=667，context 1703 blocks = 106 个 64-token 页）：**每层独立选 512 个
+  block**；各层 unique blocks 全部 512；各层触及的 64-token 页 **68–93 / 106**。跨 10 层 union block
+  1058（但各层 K/V 独立，不能跨层合并 slot）。
+- decode 步 T=1（context 1144 blocks = 72 个 64-token 页）：每层 512 blocks；各层触及 pages **66–72 / 72**；
+  跨层 union block 996。
+- **slot 池估算**：每个 layer 的 slot 只存本层 K/V；一个 step 4 lane 最坏需要 4×512=**2048 distinct
+  slots/layer**（若 4 lane 恰好各选不同 512 blocks）。每 block 本层 K/V 约 2,176B（page group 348,160B
+  ÷64 tokens ×4 tokens ÷10 layers）；10 layers ×2048 slots ×2,176B ≈ **44.6 MiB 设备 slot 池**（不含
+  indexer key 的少量 overhead）——非常小，足够给 20.1GiB experts 与 workspace 留出余量。
+  host 全量（4 lane ×262,144 tokens ×5,440B/token）≈ **5.7 GiB pinned RAM**（host 46GB 够）。
+- 页面/传输预算仍是 **44.6MB/step**（4 lane × 512 blocks ×全 10 层 21,760B），与 §1 一致。
+- 结论：4-token block 粒度 + 每层 2048 个 slot 的共享设备池在容量上成立；下一步实现该 slot 池与
+  resolve 核。当前仅完成统计/设计，无实现。
+
