@@ -667,3 +667,25 @@ TTFT **40.6/41.1/42.9/42.9s**，prefill **7.52–7.70k tok/s**，decode **95.2/9
   fallback，慢路径），说明 32k slots 下限/默认选择合理，减 slots 不能解 decode 问题。
 - 当前仍未满足的唯一显式性能门槛：**per-lane decode ≥120 tok/s**（稳态约95）；此外
   streamed 模式 24-id/PPL/dump 最终门禁尚未重跑。goal 仍 active，不能宣称生产可用。
+
+## 36. round 35：c=8 可行性实测（代码支持，但高阶上下文性能显著变差）
+
+- 代码/运行域：`max_concurrency` 允许 [1,8]；QSA runtime 的 n_blocks =
+  `table_rows(8) * blocks_per_row`，c8/86k 为 172,032，32-bit id 安全；host pool/slots/index
+  按 8 row 线性扩大。因此 c=8 不是 c=4 硬编码，8 lane 能进入同一条 streamed 路径。
+- **c8 / max_context=4096 / --kv-capacity auto**（8 独立短 prompt，~318–363 tokens，max-new8）：
+  startup 4.83s，8 个请求全部同时启动并完成、无错误；`[qsa-stream] layers=10 blocks_per_row=1024
+  n_blocks=8192 n_slots=8192 host=170MiB slots=170MiB index=20MiB`；
+  TTFT 84–960ms，prefill **4.31–4.93k tok/s**，decode **99.4–125.4 tok/s**。
+- **c8 / max_context=32768 / --kv-capacity 262144 / slots=32768**（8 个约4.6–5.5k token 的短 prompt，
+  max-new8）：startup 6.07s，8 个请求全部完成（后4个约 queue3s），无错误；`[qsa-stream]
+  blocks_per_row=8192 n_blocks=65536 n_slots=32768 host=1360MiB slots=680MiB index=160MiB`；
+  prefill **6.38–9.49k tok/s**，decode **75.8–77.1 tok/s**（4 个同时?日志逐请求可见排队）。
+- **c8 / max_context=86016 / --kv-capacity 688128 / slots=32768**（8 个约4.6–5.5k token 短 prompt，
+  max-new1）：启动成功且8个都完成无错误，但 `[qsa-stream] n_blocks=172032 host_total=3570MiB
+  slots=680MiB index_total=420MiB`，KV runtime1.13GiB；TTFT骤升到 **77.6–188.5s**（部分 lane
+  queue 1m17s–1m39s），prefill仅 **170.9–337.7 tok/s**，说明 c8 在该长上下文显存配置下内存压力
+  使性能严重恶化。
+- 结论：c=8 **能启动并正确完成并发请求**（至少上述小/中上下文/短 prompt 配置无错误），但
+  c8 长上下文配置下性能不可用；尚未测真正的 8×84k 独立长文，也未验证 c8 的 1h soak/decode
+  目标。c4 的 ≥120 门槛亦未达；goal 仍 active。

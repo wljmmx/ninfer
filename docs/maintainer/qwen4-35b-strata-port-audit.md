@@ -11309,3 +11309,16 @@ rk4v4）。`failed_cycles=0`；summary 中304请求无 error/503/400，FATAL/CUD
 负结果：slots=16384 + fair4×≥84k + max-new64：decode 94.8–95.7 tok/s（无改善），prefill
 5.32–6.83k（部分 lane host fallback，慢路径），故 slots32768 是当前合理下限。仍差
 per-lane decode≥120，且 streamed 24-id/PPL/dump 门禁未重跑；goal active。
+
+### 313.34 c=8 实测：小/中上下文可运行，长上下文配置性能崩塌（round 35）
+
+代码支持 max_concurrency 1..8，c8/86k n_blocks=8*21504=172032（32-bit安全）；8 lane 实测：
+
+- max_context4096/kv auto：8 个 ~318–363 token prompt 全部并发完成，无错误；startup4.83s；
+  host170MiB/slots170MiB/index20MiB；TTFT84–960ms，prefill4.31–4.93k，decode99.4–125.4 tok/s。
+- max_context32768/--kv-capacity262144/slots32768：8 个 ~4.6–5.5k prompt 全部完成（后4个约 queue3s）；
+  host1360MiB/slots680MiB/index160MiB；prefill6.38–9.49k，decode75.8–77.1 tok/s。
+- max_context86016/--kv-capacity688128/slots32768：启动成功、8 个 ~4.6–5.5k 短 prompt 都完成无错误，
+  但 host3570MiB/slots680MiB/index420MiB、KV runtime1.13GiB；TTFT77.6–188.5s（部分 queue1m+），
+  prefill170.9–337.7 tok/s，显存/内存压力下性能不可用。未测真正8×84k独立长文，也未测c8 soak；
+  c4 的 decode≥120 仍未达，goal active。
