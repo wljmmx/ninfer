@@ -11443,3 +11443,13 @@ index压缩。
   OS cache/驱动占用使全量pinned host pool极不稳定 → 必须host分层/分页。
 - c1 QSA_OP_TIMING显示单层gpu ~0.1ms，但timing event sync在graph capture中会导致
   cudaErrorStreamCaptureInvalidated（需--no-cuda-graph配合）。next: 实现host KV分层/分页。
+
+### 313.44 round44：DFlash2 k6 单路4k 362.3tok/s（已≥200）；MTP仅87–111
+
+c1/maxctx4096/streamed/prompt361的draft-window sweep（strict0，64输出）：
+no-spec162.9；DFlash2 k3 203.0（accept38/73=52.1%）、k6 301.8（49/78=62.8%）、
+k12 173.2（44/201=21.9%）；MTP full k3 110.8（37/74=50.0%）；MTP optimized k3+lm-head-draft
+87.0（38/75=50.7%）。DFlash2 k6默认strict（不设strict0）256输出复测：decode **362.3tok/s**、
+accepted204/302=67.5%、TTFT98.4ms、total804ms；no-spec同256输出177.6tok/s、TTFT95.7ms。
+=> DFlash2 k6单路短上下文首次达到≥200；MTP仍低、默认strict下MTP warmup FATAL未修；
+262k~1m长上下文spec性能未验证。已记录设计§47。

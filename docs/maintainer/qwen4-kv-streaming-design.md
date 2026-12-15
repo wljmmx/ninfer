@@ -923,3 +923,21 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - 验收加入默认262k/最大1m c2/c4/c8启动不依赖OS free RAM、1h长稳和无MTP/spec门槛。
 本轮无产品代码变更；下一步从 Phase A 的 `KvStreamHostPool` 重映射层 + prepare/upload 测试
 开始。
+
+## 47. round 44：DFlash2 k6 单路 4k 短上下文首次达到 ≥200（362.3 tok/s）；MTP仍低
+
+在 c1、max_context4096、streamed on、prompt361 tokens、DFlash2 pack-native 下做 draft window sweep
+（`NINFER_HOST_FILL_STRICT=0`，64 output）：
+
+- no-spec：162.9 tok/s
+- DFlash2 k3：**203.0 tok/s**，accepted38/73=52.1%
+- DFlash2 k6：**301.8 tok/s**，accepted49/78=62.8%
+- DFlash2 k12：173.2 tok/s，accepted44/201=21.9%
+- MTP full k3（strict0）：110.8 tok/s，accepted37/74=50.0%
+- MTP optimized k3（strict0，`--lm-head-draft`）：**87.0 tok/s**，accepted38/75=50.7%（更慢）
+
+对 DFlash2 k6 用默认 host-fill strict（不设 NINFER_HOST_FILL_STRICT）在相同c1/4k、max-output
+256 复测：decode **362.3 tok/s**、accepted **204/302=67.5%**、TTFT98.4ms、total804ms；
+同轮 no-spec 256 输出为177.6 tok/s、TTFT95.7ms。**DFlash2 k6 单路短上下文已满足 ≥200 门槛**；
+但 MTP（full/optimized k3）仍远低于200，且262k~1m长上下文下 spec 性能尚未验证。
+另外 MTP full/optimized 在 strict默认下仍会 warmup FATAL（strict0才可启动），该缺陷仍待修。
