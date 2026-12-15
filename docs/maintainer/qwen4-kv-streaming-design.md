@@ -1034,3 +1034,21 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   PASS。
 - 该 API 目前仍是独立 helper，未接入 `qsa_layer`/resolver；下一步要处理 miss-list readback
   或 device staging，以及 prepare 写路径；注意 async copy 未完成前不可再 pin/flush 同一个 window。
+
+## 55. round 52：Phase B host-driven missed upload 接入 kv_stream 并单测通过
+
+- 新增 `kv_stream_upload_missed_host(KvStreamDeviceState&, KvStreamHostTier&, stream)`：
+  - synchronize 当前 stream
+  - 读取 ctl[2] misses / ctl[3] overflow（明确 overflow 抛错）
+  - 把 miss_block/miss_slot 小列表读回 host，校验范围
+  - 调 `KvStreamHostTier::upload_blocks_to_device` pin miss blocks 到 bounded window 并
+    queue pinned→device slot 的 async H2D copy；最后同步，确保窗口在下次 pin 前可安全替换
+  - miss count 超过 n_slots 或 window_blocks 显式抛 runtime_error
+- 新单测 `test_qsa_kv_stream_host_upload.cpp`（注册 `ninfer_qsa_kv_stream_host_upload_test`）：
+  - 构造8 blocks/8 slots/16B block、window4、ctl miss{5,7}→slots{2,5}，上传后校验 slot 字节
+  - overflow=1 必须抛错且 slots 不变
+  - miss数>window（5>4）必须抛错
+  - misses=0 为 no-op
+  全部 PASS。
+- 尚未把该函数接入 `qsa_layer`（需要把每层 host pool 替换为 per-layer host tier 并处理
+  prepare 写路径），因此仍不是可运行的1m产品路径；但 host-driven resolver→upload 桥已可用。

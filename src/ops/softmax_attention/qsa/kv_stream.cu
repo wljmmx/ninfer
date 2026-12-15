@@ -1,9 +1,11 @@
 #include "ops/softmax_attention/qsa/kv_stream.h"
+#include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
 
 #include <algorithm>
 #include <cuda_runtime.h>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace ninfer::ops::detail::qsa {
 namespace {
@@ -351,6 +353,45 @@ void kv_stream_upload_missed(const KvStreamDeviceMap& map, const std::uint8_t* h
     const int blocks = std::min(map.n_slots, kMaxUploadBlocks);
     kv_stream_upload_missed_kernel<<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
         map, host_blocks_device, device_slots, block_bytes);
+}
+
+void kv_stream_upload_missed_host(KvStreamDeviceState& state, KvStreamHostTier& host,
+                                  cudaStream_t stream) {
+    const KvStreamDeviceMap map = state.map();
+    if (cudaStreamSynchronize(stream) != cudaSuccess)
+        throw std::runtime_error("kv stream host upload: resolver synchronize failed");
+    std::int32_t ctl[8]{};
+    if (cudaMemcpy(ctl, map.ctl, sizeof(ctl), cudaMemcpyDeviceToHost) != cudaSuccess)
+        throw std::runtime_error("kv stream host upload: ctl read failed");
+    if (ctl[3] != 0)
+        throw std::runtime_error("kv stream host upload: resolver overflow; cannot upload");
+    const std::int32_t misses = ctl[2];
+    if (misses <= 0) return;
+    if (misses > map.n_slots || static_cast<std::uint64_t>(misses) > host.window_blocks())
+        throw std::runtime_error(
+            "kv stream host upload: miss count exceeds destination slots or pinned window");
+    std::vector<std::int32_t> miss_block(static_cast<std::size_t>(misses));
+    std::vector<std::int32_t> miss_slot(static_cast<std::size_t>(misses));
+    if (cudaMemcpy(miss_block.data(), map.miss_block,
+                   static_cast<std::size_t>(misses) * sizeof(std::int32_t),
+                   cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(miss_slot.data(), map.miss_slot,
+                   static_cast<std::size_t>(misses) * sizeof(std::int32_t),
+                   cudaMemcpyDeviceToHost) != cudaSuccess)
+        throw std::runtime_error("kv stream host upload: miss-list read failed");
+    std::vector<std::uint64_t> globals(static_cast<std::size_t>(misses));
+    for (std::int32_t i = 0; i < misses; ++i) {
+        if (miss_block[i] < 0 || static_cast<std::uint64_t>(miss_block[i]) >= host.n_blocks() ||
+            miss_slot[i] < 0 || miss_slot[i] >= map.n_slots)
+            throw std::runtime_error("kv stream host upload: miss entry out of range");
+        globals[static_cast<std::size_t>(i)] = static_cast<std::uint64_t>(miss_block[i]);
+    }
+    host.upload_blocks_to_device(globals.data(), miss_slot.data(),
+                                 static_cast<std::size_t>(misses), state.slots(), stream);
+    // upload_blocks_to_device queues async copies from its pinned window; keep the window mapping
+    // stable until those copies finish before the caller pins the next layer's misses.
+    if (cudaStreamSynchronize(stream) != cudaSuccess)
+        throw std::runtime_error("kv stream host upload: copy synchronize failed");
 }
 
 } // namespace ninfer::ops::detail::qsa

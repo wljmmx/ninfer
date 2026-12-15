@@ -9,6 +9,8 @@
 // not fast; a parallel/CLOCK kernel replaces it once the contract is locked by parity tests.
 namespace ninfer::ops::detail::qsa {
 
+class KvStreamHostTier;
+
 struct KvStreamDeviceMap {
     std::int32_t* page_table = nullptr; // [n_blocks] block -> slot, or -1
     std::int32_t* slot_block = nullptr; // [n_slots] slot -> block, or -1
@@ -106,6 +108,13 @@ private:
     std::uint8_t* slots_ = nullptr;
     std::uint64_t block_bytes_ = 0;
 };
+
+// Host-driven Phase B upload: synchronize the resolver, read the small miss list to the host,
+// pin each block into the bounded host-tier window, and queue pinned-host->device-slot copies.
+// This is the bridge used while the old full-pinned host pool is being retired. It synchronizes
+// `stream` and fails explicitly on resolver overflow or when misses exceed the pinned window.
+void kv_stream_upload_missed_host(KvStreamDeviceState& state, KvStreamHostTier& host,
+                                  cudaStream_t stream);
 
 
 // One QSA layer's per-step KV-stream call: run the residency planner over the selected 4-token

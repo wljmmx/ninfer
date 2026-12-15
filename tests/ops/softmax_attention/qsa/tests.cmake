@@ -49,3 +49,7 @@ ninfer_add_op_test(ninfer_qsa_streamed_layer_test
 ninfer_add_op_test(ninfer_qsa_stream_host_tier_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_stream_host_tier.cpp"
   LIBRARIES ninfer_ops)
+
+ninfer_add_op_test(ninfer_qsa_kv_stream_host_upload_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_kv_stream_host_upload.cpp"
+  LIBRARIES ninfer_ops)

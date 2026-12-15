@@ -89,3 +89,7 @@ Round 19 addendum: `KvStreamHostTier::upload_blocks_to_device` now pins a select
 queues pinned-host -> device-slot cudaMemcpyAsync (count must fit the window); unit test verifies
 uploaded slot bytes and rejects an over-window batch. Still a standalone helper, not wired into
 resolver/qsa_layer yet.
+Round 20 addendum: `kv_stream_upload_missed_host` bridges a resolver-produced miss list to the
+host tier (stream sync, ctl/miss-list readback, overflow/window checks, upload_blocks_to_device,
+copy sync). Unit test `ninfer_qsa_kv_stream_host_upload_test` passes; qsa_layer integration and
+prepare write path remain to be done.
