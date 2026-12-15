@@ -394,6 +394,23 @@ void kv_stream_upload_missed_host(KvStreamDeviceState& state, KvStreamHostTier& 
         throw std::runtime_error("kv stream host upload: copy synchronize failed");
 }
 
+void kv_stream_resolve_qsa_host_step(KvStreamDeviceState& state, KvStreamHostTier& host,
+                                     const std::int32_t* ids, const std::int32_t* counts,
+                                     const std::int32_t* positions, const std::int32_t* valid,
+                                     const std::int32_t* table_rows, std::int32_t tokens,
+                                     std::int32_t batch, std::int64_t blocks_per_row,
+                                     std::int32_t cap, cudaStream_t stream) {
+    if (host.block_bytes() != state.block_bytes())
+        throw std::invalid_argument(
+            "kv stream QSA host step: host block_bytes differs from device state");
+    if (host.n_blocks() < static_cast<std::uint64_t>(state.map().n_blocks))
+        throw std::invalid_argument(
+            "kv stream QSA host step: host tier has fewer blocks than the map");
+    kv_stream_resolve_qsa_serial(state.map(), ids, counts, positions, valid, table_rows, tokens,
+                                 batch, blocks_per_row, cap, stream);
+    kv_stream_upload_missed_host(state, host, stream);
+}
+
 } // namespace ninfer::ops::detail::qsa
 
 namespace ninfer::ops::detail::qsa {

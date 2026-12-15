@@ -116,6 +116,15 @@ private:
 void kv_stream_upload_missed_host(KvStreamDeviceState& state, KvStreamHostTier& host,
                                   cudaStream_t stream);
 
+// Resolver + host-driven upload step for the Phase B host tier (same inputs as the legacy
+// kv_stream_resolve_qsa_step, but the miss list is consumed through kv_stream_upload_missed_host).
+void kv_stream_resolve_qsa_host_step(KvStreamDeviceState& state, KvStreamHostTier& host,
+                                     const std::int32_t* ids, const std::int32_t* counts,
+                                     const std::int32_t* positions, const std::int32_t* valid,
+                                     const std::int32_t* table_rows, std::int32_t tokens,
+                                     std::int32_t batch, std::int64_t blocks_per_row,
+                                     std::int32_t cap, cudaStream_t stream);
+
 
 // One QSA layer's per-step KV-stream call: run the residency planner over the selected 4-token
 // blocks on `state` and upload the missed blocks from `host` into the chosen device slots, in order

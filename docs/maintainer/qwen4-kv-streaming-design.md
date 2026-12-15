@@ -1052,3 +1052,15 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   全部 PASS。
 - 尚未把该函数接入 `qsa_layer`（需要把每层 host pool 替换为 per-layer host tier 并处理
   prepare 写路径），因此仍不是可运行的1m产品路径；但 host-driven resolver→upload 桥已可用。
+
+## 56. round 53：resolver + host-driven upload 组合入口 `kv_stream_resolve_qsa_host_step`
+
+- 新增 `kv_stream_resolve_qsa_host_step(state, host_tier, ids, counts, positions, valid,
+  table_rows, tokens, batch, blocks_per_row, cap, stream)`：校验 block_bytes/n_blocks 后调用
+  resolver，再接 `kv_stream_upload_missed_host`。
+- 单测 `test_qsa_kv_stream_host_upload.cpp` 增加端到端用例：reset state，构造 device
+  positions{5}/valid{1}/table_rows{0}/ids{0}/counts{1}，blocks_per_row8，调用 host step；
+  验证 tail block1 与 selected block0 均被 resolver 选中并由 host tier 上传到 slot，逐字节
+  与 tier backing pattern 一致。全部 PASS。
+- 仍未接入 `qsa_layer`（prepare 写路径是下一关键）；目前只是可直接替换 legacy
+  `kv_stream_resolve_qsa_step` 的纯 Op 层桥接，便于后续逐层切换调试。

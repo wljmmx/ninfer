@@ -89,6 +89,38 @@ int main() {
         if (!set_misses({}, {}, 0)) return fail("setup zero");
         kv_stream_upload_missed_host(state, host, 0);
 
+        // End-to-end resolver -> host-driven upload with the device metadata inputs.
+        state.reset(nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) return fail("reset synchronize");
+        std::int32_t* d_pos = nullptr; std::int32_t* d_valid = nullptr;
+        std::int32_t* d_rows = nullptr; std::int32_t* d_ids = nullptr; std::int32_t* d_counts = nullptr;
+        if (cudaMalloc(&d_pos, 4) != cudaSuccess || cudaMalloc(&d_valid, 4) != cudaSuccess ||
+            cudaMalloc(&d_rows, 4) != cudaSuccess || cudaMalloc(&d_ids, 8) != cudaSuccess ||
+            cudaMalloc(&d_counts, 4) != cudaSuccess)
+            return fail("resolver metadata alloc");
+        const std::int32_t pos[1] = {5}, valid[1] = {1}, rows_data[1] = {0};
+        const std::int32_t id[2] = {0, -1}, count[1] = {1};
+        if (cudaMemcpy(d_pos, pos, 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_valid, valid, 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_rows, rows_data, 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_ids, id, 8, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_counts, count, 4, cudaMemcpyHostToDevice) != cudaSuccess)
+            return fail("resolver metadata copy");
+        kv_stream_resolve_qsa_host_step(state, host, d_ids, d_counts, d_pos, d_valid, d_rows,
+                                        1, 1, 8, 1, 0);
+        std::vector<std::int32_t> pt(n);
+        if (cudaMemcpy(pt.data(), state.map().page_table, n * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+            return fail("resolver page table download");
+        if (cudaMemcpy(got.data(), state.slots(), got.size(), cudaMemcpyDeviceToHost) != cudaSuccess)
+            return fail("resolver slots download");
+        for (std::int32_t b : {0, 1}) {
+            if (pt[b] < 0) return fail("resolver block not resident");
+            const auto p = pattern(b, bytes);
+            if (std::memcmp(got.data() + std::size_t(pt[b]) * bytes, p.data(), bytes) != 0)
+                return fail("resolver slot contents");
+        }
+        cudaFree(d_pos); cudaFree(d_valid); cudaFree(d_rows); cudaFree(d_ids); cudaFree(d_counts);
+
         std::cout << "QSA kv stream host upload: PASS\n";
         return 0;
     } catch (const std::exception& e) {
