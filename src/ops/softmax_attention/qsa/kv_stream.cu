@@ -288,3 +288,19 @@ void kv_stream_resolve_step(KvStreamDeviceState& state, const KvStreamHostPool& 
 
 } // namespace ninfer::ops::detail::qsa
 
+namespace ninfer::ops::detail::qsa {
+
+void kv_stream_store_host_block(KvStreamHostPool& host, std::int32_t block,
+                                const std::uint8_t* device_src, cudaStream_t stream) {
+    if (block < 0 || static_cast<std::uint64_t>(block) >= host.n_blocks()) {
+        throw std::out_of_range("kv stream store host block: block outside the pool");
+    }
+    if (cudaMemcpyAsync(host.block(static_cast<std::uint64_t>(block)), device_src,
+                        static_cast<std::size_t>(host.block_bytes()), cudaMemcpyDeviceToHost,
+                        stream) != cudaSuccess) {
+        throw std::runtime_error("kv stream store host block: cudaMemcpyAsync failed");
+    }
+}
+
+} // namespace ninfer::ops::detail::qsa
+

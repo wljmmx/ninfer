@@ -224,6 +224,18 @@ int main() {
         assert(ctl0[4]==p0.hits && ctl1[4]==p1.hits);
         cudaFree(i0);cudaFree(n0);cudaFree(i1);cudaFree(n1);
     }
+    // round 15: write-path helper: device staging block -> pinned/mapped host pool block (D2H).
+    {
+        KvStreamHostPool hp(8, 256);
+        std::uint8_t* dsrc = nullptr; CK(cudaMalloc(&dsrc, 256));
+        std::vector<std::uint8_t> pat(256); for (int i=0;i<256;++i) pat[i]=std::uint8_t((i*29+7)&0xFF);
+        CK(cudaMemcpy(dsrc, pat.data(), 256, cudaMemcpyHostToDevice));
+        kv_stream_store_host_block(hp, 3, dsrc, 0); CK(cudaStreamSynchronize(0));
+        for (int i=0;i<256;++i) assert(hp.block(3)[i]==pat[i]);
+        bool outside=false; try { kv_stream_store_host_block(hp, 8, dsrc, 0); } catch (const std::out_of_range&) { outside=true; }
+        assert(outside);
+        cudaFree(dsrc);
+    }
     std::puts("qsa_kv_stream_resolve_serial: ok (upload parity)");
     return 0;
 }

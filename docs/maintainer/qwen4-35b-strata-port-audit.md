@@ -11097,3 +11097,10 @@ parity exit 0。仍无 qsa_layer/引擎接线、无独立长文实测，goal act
 4.0–4.4ms、upload 3.6–3.8ms、单层 resolve 0.66–0.68ms；全部测试 exit 0。仍未接 QSA 层 host/slot
 读写，goal active。
 
+### 313.14 D2H store_host_block 写路径原语（round 15）
+
+`kv_stream_store_host_block(host, block, device_src, stream)` 实现 device staging→pinned host 块
+`cudaMemcpyAsync`（越界抛 out_of_range）；单测验证 block 3 内容逐字节一致、block 8 越界抛异常。
+grouped 10层 resolve+upload 4.017ms、upload 3.619ms/12.31GB/s、resolve 0.667ms；仍未接
+qsa_prepare/qsa_sparse_gqa/qsa_layer 真实读写，goal active。
+

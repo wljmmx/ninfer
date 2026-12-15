@@ -256,3 +256,15 @@ benchmark（`test_qsa_kv_stream_resolve.cu`）：10 个 QSA 层，每层 2048 di
   `qsa_prepare`/`qsa_sparse_gqa` 读写 host/slot 4-token KV；当前仍是库级基件 + oracle 验收，目标
   active。
 
+## 17. round 15：写入路径 helper：device staging block → pinned host block（D2H）
+
+- `kv_stream.h/cu` 新增 `kv_stream_store_host_block(host, block, device_src, stream)`：
+  校验 block 在 host 池内后，`cudaMemcpyAsync(host.block(block), device_src, block_bytes,
+  cudaMemcpyDeviceToHost, stream)`，为 `qsa_prepare` 未来把每个 4-token block 写入 host 权威池
+  的写路径提供最小 D2H 原语（越界抛 out_of_range）。
+- 单测追加：`KvStreamHostPool(8,256)` + `cudaMalloc` 设备 staging pattern → store_host_block(3)
+  → sync → 逐字节验证 host block 3 == pattern；block=8 抛 out_of_range。
+  测试仍 exit 0：grouped 10层 resolve+upload 4.017ms、upload 3.619ms/12.31GB/s、resolve 0.667ms。
+- 仍未修改 `qsa_prepare`/`qsa_sparse_gqa`/`qsa_layer` 来读写 4-token host/slot 布局（这只是写路径
+  的独立原语）；目标 active。
+

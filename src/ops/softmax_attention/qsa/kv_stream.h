@@ -127,4 +127,12 @@ struct KvStreamLayerGroup {
 };
 void kv_stream_resolve_layers(const KvStreamLayerGroup& group, cudaStream_t stream);
 
+
+// Write-path helper for qsa_prepare: copy one 4-token block from a device source (e.g. the append
+// kernel's staging buffer) into the pinned host pool. This is the host-authoritative side of a
+// token append; a future qsa_prepare writes the device-resident slot too when the block is hot.
+// `device_src` must be block_bytes long and device-accessible. D2H is queued on `stream`.
+void kv_stream_store_host_block(KvStreamHostPool& host, std::int32_t block,
+                                const std::uint8_t* device_src, cudaStream_t stream);
+
 } // namespace ninfer::ops::detail::qsa
