@@ -835,3 +835,23 @@ goal 保持 active（未满足 decode 性能门槛，不能宣称生产可用）
 - 结论：1m 的「寻址/内核 envelope」路径已打通到c1并能短生成；要满足 c2/4/8 长稳1m，下一步必须
   把全量 `KvStreamHostPool` 改为 host 分层/可分页窗口（并处理 pinned上限/工作集上传）以及把
   GPU direct index keys（c4/1m2.5GiB、c8/1m5GiB）压缩/分页；当前c4直接OOM确认这条架构路是必需。
+
+## 42. round 39：streamed 模式移除未使用的旧 page-major QSA index planes；c2/c4 1m 启动恢复
+
+- 修改 `decoder_state.cpp`：streamed_qsa 时 `plan_cache` 只分配 QSA tail planes（streamed 仍
+  依赖 before/after tail state），不再分配旧的 page-major `q.index`；constructor 对 streamed
+  要求 `q.index` 为空并跳过 `qsa_index_` binding。旧 page-major index 在 streamed 模式完全
+  不被访问（qsa_layer 的 non-streamed 分支才 build index_cache）。
+- 释放的重复显存约在 c4/1m=2.5GiB、c8/1m=5GiB（262k/c4约0.64GiB；短上下文 c4 4k smoke
+  runtime 377.9→366.5MiB，输出正常）。
+- 重编 serve 后 c4/4k smoke 正常（4 lane 输出正常、TTFT77–762ms、decode105–126 tok/s）。
+- opt-in 1m 实测变化：
+  - c2/1m：启动9.3s ready；`pages 32768/32768 resident`（KV 2,097,152 tokens=2×1m 全量
+    resident）；host10880MiB/index1280MiB/runtime778MiB/free2.04GiB。
+  - c4/1m：启动22.1s ready（此前在 host pool 分配失败）；`blocks_per_row=262144 n_blocks=1048576
+    host_total=21760MiB slots=680MiB index=2560MiB`，KV65,536/65,536 pages resident、runtime862MiB；
+    随后4路短prompt（323–417 token，max-new4）全部成功，lane0–2 TTFT1.8s、lane3 queue后再
+    2.5s，decode91–130tok/s（短生成非性能结论）。
+- 尚未解决：c8/1m 的 host pool43.5GiB pinned 仍超当前主机 free/limit（需 host 分层/可分页
+  窗口）；c2/c4/1m 只做了短生成启动验证，尚未做真实1m长文 prefill/decode/长稳；GPU index
+  c4/1m 2.5GiB、c8/1m5GiB 尚未压缩/分页。下一步仍是 host pool paging + index压缩。

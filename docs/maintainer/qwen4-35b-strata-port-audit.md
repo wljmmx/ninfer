@@ -11393,3 +11393,18 @@ kQsaMaxVisibleTokens。重编 indexer/layer/GQA 三个 parity test 全PASS。
 - c4 启动失败：`kv stream host pool: cudaHostAllocMapped failed`（host pool21760MiB pinned分配失败）。
 => 1m寻址/内核envelope打通到c1；c2/4/8 full-1m需把全量host pool改为host分层/可分页窗口，
 并把GPU direct index keys（c4/1m2.5GiB、c8/1m5GiB）压缩/分页；c4 OOM证明必需。
+
+### 313.40 round39：streamed 去掉旧 page-major QSA index planes；c2/c4/1m启动恢复
+
+`decoder_state.cpp` plan_cache 在 streamed_qsa 时跳过 `q.index` 旧page-major分配（tail
+keys/rope仍保留供streamed tail_extract），constructor要求在streamed时q.index为空并跳过
+qsa_index_绑定；qsa_layer non-streamed分支才访问它。释放重复显存 c4/1m≈2.5GiB、c8/1m≈5GiB。
+重编serve；c4/4k smoke全正常（输出/解码/预填）。opt-in1m复测：
+- c2/1m ready9.3s，KV pages **32768/32768 resident**（2,097,152 tokens =2×1m全量），host10880MiB/
+  index1280MiB/runtime778MiB/free2.04GiB。
+- c4/1m ready22.1s（之前cudaHostAllocMapped失败已消失）；host21760MiB/slots680MiB/index2560MiB，
+  KV65536/65536 all resident，runtime862MiB；4路短prompt(323-417tok,max-new4)全成功，
+  lane0-2 TTFT1.8s、lane3 queue后2.5s，decode91–130tok/s（短生成）。
+仍未解决：c8/1m host pool43.5GiB pinned超限，需host分层/可分页；c2/c4/1m仅短生成启动，
+未做真实1m长文/长稳；GPU index c4/1m2.5GiB、c8/1m5GiB未压缩/分页。next: host pool paging+
+index压缩。

@@ -143,11 +143,16 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
         for (std::uint32_t layer = 0; layer < qsa->indexed_layers; ++layer) {
             // One index block per four tokens, sixteen blocks to a page, page-major, every layer
             // in the main cache's own page count so a page id means the same row everywhere.
-            q.index.push_back(builder.add_tensor(
-                DType::BF16,
-                {qsa->index_head_dim, qsa->index_blocks_per_page, 1,
-                 static_cast<std::int32_t>(physical_page_groups)},
-                256, "QSA index plane " + std::to_string(layer)));
+            // The streamed path keeps its own direct GPU index-key plane; allocating the old
+            // page-major index planes here would duplicate that memory (2.5GiB at c4/1m, 5GiB at
+            // c8/1m) and is especially fatal on a 24GiB card.
+            if (!streamed_qsa) {
+                q.index.push_back(builder.add_tensor(
+                    DType::BF16,
+                    {qsa->index_head_dim, qsa->index_blocks_per_page, 1,
+                     static_cast<std::int32_t>(physical_page_groups)},
+                    256, "QSA index plane " + std::to_string(layer)));
+            }
             q.tail_keys.push_back(builder.add_tensor(
                 DType::BF16, {qsa->index_head_dim, qsa->tail_columns, qsa->state_slots}, 256,
                 "QSA tail keys " + std::to_string(layer)));
@@ -199,21 +204,26 @@ PagedKVCache::PagedKVCache(DeviceSpan backing, const PagedKVCacheLayout& layout)
     }
     if (layout.qsa) {
         const QsaCacheLayout& q = *layout.qsa;
-        if (q.index.size() != q.spec.indexed_layers ||
-            q.tail_keys.size() != q.spec.indexed_layers ||
+        if (q.tail_keys.size() != q.spec.indexed_layers ||
             q.tail_rope.size() != q.spec.indexed_layers) {
             throw std::invalid_argument("QSA cache plane inventory is inconsistent");
         }
         // The index planes are addressed by the main cache's own block table, so they must hold
         // exactly the physical pages that table can name.
-        if (q.index.front().shape[3] != static_cast<std::int32_t>(pages_.construction_capacity_pages())) {
+        if (!streamed_qsa_ &&
+            (q.index.size() != q.spec.indexed_layers ||
+             q.index.front().shape[3] !=
+                 static_cast<std::int32_t>(pages_.construction_capacity_pages()))) {
             throw std::invalid_argument("QSA index plane page count differs from the main cache");
+        }
+        if (streamed_qsa_ && !q.index.empty()) {
+            throw std::invalid_argument("streamed QSA cache must not allocate page-major index planes");
         }
         qsa_index_.reserve(q.spec.indexed_layers);
         qsa_tail_keys_.reserve(q.spec.indexed_layers);
         qsa_tail_rope_.reserve(q.spec.indexed_layers);
         for (std::uint32_t layer = 0; layer < q.spec.indexed_layers; ++layer) {
-            qsa_index_.push_back(q.index[layer].bind(backing));
+            if (!streamed_qsa_) qsa_index_.push_back(q.index[layer].bind(backing));
             qsa_tail_keys_.push_back(q.tail_keys[layer].bind(backing));
             qsa_tail_rope_.push_back(q.tail_rope[layer].bind(backing));
         }
