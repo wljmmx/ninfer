@@ -297,3 +297,22 @@ benchmark（`test_qsa_kv_stream_resolve.cu`）：10 个 QSA 层，每层 2048 di
 - 结论：真实 selection overlap 支持 4-token KV streaming 的可行性；下一步用 4 lane 真实
   selection 做一次完整 grouped resolve+upload 模拟，并进入 qsa_layer/host 写读接线。
 
+## 20. round 18：真实 4 条独立 prompt 并发的 selection union 实测
+
+- 服务 q4native、max_context32768、c=4、4 个**互不相同** wikitext prompt（各约 6.8k tokens）、
+  max_tokens 10、enable_thinking:false；`NINFER_QSA_DUMP_LAYER=-1` 导出所有 layer 的每步
+  selection（940 文件；prefill chunk T=2048 等与 decode T=1/2/3 分开识别）。decode 调用随
+  并发完成后 batch 宽度从 3→2→1 变化（dump 的 T = width×batch）。
+- 4 lane 同时活跃时（decode T=3 的 60 个调用）每层 selection union 平均 **1134.7 blocks**
+  （< n_slots=2048；最大 1187）；整个运行（含 lane 完成后的 T=1/2）union avg 725.8、max1187。
+  - 相邻调用 union 的新增 union blocks 平均：整体 **240.2/layer/call**（T=1 189.6、T=2 249.2、
+    T=3 309.8）；min52 max672。
+  - 对全部 10 层按新增 union×2,176B 估算：**平均上传 ≈5.23 MB/step**（不是单 lane×4 的21.7MB；
+    独立 lane 的 top-k 有显著重叠），12.3GB/s 下约 0.4ms；最坏观测单次 new 672/layer→
+    672×10×2176B≈14.6MB→约1.2ms。加上 grouped resolve，平均硬件开销远低于 5.5–8.3ms 预算。
+- 修正：round17 的 4-lane 估算按 4×单lane 独立选择（假设零重叠）偏保守；真实 4 prompt 的
+  union 平均 725–1135 blocks/layer，而不是 2048。slot 池 2048/layer 仍足够（max 1187），但需
+  留出更多余量（建议 2048 保持）。
+- 仍未接 qsa_layer 的真实 host/slot 写读；下一步是把该 union/overlap 规模用于 grouped resolve
+  的 slot 池大小和上传预取设计，并完成真实写入/读取 parity。
+

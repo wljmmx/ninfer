@@ -11118,3 +11118,11 @@ selection dump 加序号；6,818-token real wikitext、q4native、10 层、10-to
 resolve 随 miss 降低 ≈0.2–0.4ms → 硬件合计约 2–3ms/step，在 5.5–8.3ms 预算内。仍需 4-lane 实测
 union/冲突并接 qsa_layer 写读；goal active。
 
+### 313.17 真实 4 条独立 prompt 并发 selection union（round 18）
+
+q4native c4 maxctx32768、4 互不相同 6.8k wikitext prompt、10-token decode、all-layer dump：
+同时活跃 decode T=3 的每层 selection union 平均 1134.7 blocks（max1187 <2048 slots）；全程
+union avg725.8；相邻 union 新增 avg 240.2/layer/call（min52 max672）；10 层新增×2176B 平均上传
+≈5.23MB/step（最坏14.6MB），远低于 round17 的4×假设21.7MB（lane 间 top-k 重叠）。grouped
+resolve+upload 预算更宽裕。仍无 qsa_layer 写读接线，goal active。
+
