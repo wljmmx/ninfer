@@ -316,3 +316,17 @@ benchmark（`test_qsa_kv_stream_resolve.cu`）：10 个 QSA 层，每层 2048 di
 - 仍未接 qsa_layer 的真实 host/slot 写读；下一步是把该 union/overlap 规模用于 grouped resolve
   的 slot 池大小和上传预取设计，并完成真实写入/读取 parity。
 
+## 21. round 19：目标规模 host 权威 KV 池分配实测（5.7GiB pinned/mapped）
+
+- 目标 geometry：每 lane 262,144 tokens = 65,536 个 4-token block，4 lane → n_blocks=262,144；
+  每 block 跨 10 个 QSA 层的 K/V slice 2,176B → 每层 pool 570,425,344 B（约544MiB），10 层共
+  **5.704 GB（约5.31GiB）**（planning 时与之前 5.7GiB 估算一致；值按 2,176B 实测 slice）。
+- 用 cudart 直接 `cudaHostAlloc(..., cudaHostAllocMapped)` + `cudaHostGetDevicePointer` 逐层分配：
+  10 层全部成功，总计 5.704GB，用时 **0.74s**；host 与 device view 地址相同（UVA 直接映射，本机
+  Windows/UVA 成立）。释放成功。说明 host 权威 KV 池在本机 RAM/pin 限制内可行（本机 63.7GB RAM，
+  测试前 free 44.4GB）；此测试不占 GPU 显存。
+- 剩余风险：当前 5.7GB 只是 host pool；GPU 端还需 ~20.1GiB experts + 设备 slot 池（2048 slots/layer
+  ×2,176B×10≈44.6MiB）+ state/workspace（~2–3GiB）→ 需在真实引擎接线后核对 24GB 总占用与
+  Windows pinned 上限。下一步把该 host pool 分配/生命周期挂到 QSA execution（按层分配，启动一次），
+  并将 qsa_prepare 写 host + 设备 slot 写路径接入。
+

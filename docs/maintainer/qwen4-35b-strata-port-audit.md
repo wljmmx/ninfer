@@ -11126,3 +11126,10 @@ union avg725.8；相邻 union 新增 avg 240.2/layer/call（min52 max672）；10
 ≈5.23MB/step（最坏14.6MB），远低于 round17 的4×假设21.7MB（lane 间 top-k 重叠）。grouped
 resolve+upload 预算更宽裕。仍无 qsa_layer 写读接线，goal active。
 
+### 313.18 目标规模 pinned host KV 池分配成功（round 19）
+
+cudart cudaHostAllocMapped + cudaHostGetDevicePointer 逐层分配：每层 n_blocks=262,144（4 lane×
+65,536 4-token blocks）×2,176B=570,425,344B；10 层共 **5.704GB**，0.74s 全部成功，host/device
+view 同址（UVA），释放成功；本机 63.7GB RAM / free44.4GB。容量/分配可行；仍无引擎接线、无真实
+4×84k 压测/soak，goal active。
+
