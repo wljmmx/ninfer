@@ -1005,3 +1005,20 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - 当前 runtime/ops 仍使用旧的 pinned `KvStreamHostPool`，尚未把新 tier 接入 prepare/upload/
   sparse fallback；下一步 Phase B 需要 device-staged prepare 与 host-driven upload/prefetch，
   以及把 `host_data`/slot table 传给 kernel 重映射，才能解决 c8/1m 启动与 c4/1m prefill 压力。
+
+## 53. round 50：Phase A 单测补 GPU-view 写入验证；Phase B 接入点分析
+
+- `test_qsa_stream_host_tier` 增加经 `window_device_base()` 的 GPU/UVA 写入路径（cudaMemcpy
+  H2D 到 mapped device pointer）→ `flush_block` 回 backing → eviction/repin 恢复校验，单测仍 PASS。
+- 接入点分析（写入架构文档）：
+  - `prepare_cache.cuh::prepare_kv_streamed` 直接以 `stream_host_blocks + global*block_bytes`
+    向 pinned host 写 KV；接 tier 需要把 global block 映射到 pinned window slot，并处理窗口替换，
+    且 CPU 必须在 kernel 前 pin 目标块，kernel 后 flush。当前 qsa_layer 无 host-known positions，
+    需要新增 host-side position/block-id 通道或在 device 上 staging。
+  - `kv_stream_upload_missed` 目前直接在 GPU 读 host_blocks_device；接 tier 需要 host-driven
+    miss-list readback + 从 backing pin 到窗口再 H2D（或 device staging/cudaMemcpyAsync），
+    这是 decode 路径的关键延迟项，需 benchmark。
+  - sparse fallback 仅在 resolver overflow/slots不足时读 host；正常 n_slots=32768 > 单步 selection
+    并集，可先要求 overflow 时失败/重试，避免让 sparse kernel 读未 pin 的 cold block。
+- 尚未改热路径；下一轮优先实现 host-driven upload API + 小规模单元测试，再决定 prepare 的
+  host position 通道。

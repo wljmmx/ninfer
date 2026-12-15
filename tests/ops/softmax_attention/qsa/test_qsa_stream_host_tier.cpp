@@ -54,7 +54,10 @@ int main() {
 
         std::vector<std::uint8_t> edited = p3;
         edited[0] ^= 0xa5;
-        std::memcpy(tier.window_block(0), edited.data(), bytes);
+        // Simulate a GPU/kernel write through the mapped window's device address.
+        if (cudaMemcpy(const_cast<std::uint8_t*>(tier.window_device_base()), edited.data(), bytes,
+                       cudaMemcpyHostToDevice) != cudaSuccess)
+            return fail("device window write");
         tier.flush_block(3);
         if (std::memcmp(tier.backing_block(3), edited.data(), bytes) != 0)
             return fail("flush edited block");
