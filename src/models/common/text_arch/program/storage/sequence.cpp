@@ -690,6 +690,10 @@ bool ProgramImpl::kv_arena_tiered() const noexcept {
     return residency_device_page_capacity() < kv_logical_page_groups;
 }
 
+bool ProgramImpl::kv_streamed_qsa() const noexcept {
+    return decoder != nullptr && decoder->text_kv.qsa_stream_enabled();
+}
+
 // P8: is the leg actually able to run here? The request (default on) is only half the answer: the
 // leg copies a page back from a Host tier, so without one there is nothing to copy from and the
 // step path has to stay the pre-V10-79 one. Every caller asks this instead of the environment, so
@@ -947,7 +951,7 @@ void ProgramImpl::ensure_sequence_kv_mapped(SequenceState& state, std::uint32_t 
     // letting attention read a block-table entry whose Device replica was already given back.
     // This is the LAST line of defence: the Runtime refuses such a request before it grants a unit
     // (see kv_residency_token_limit()), because a refusal thrown out of a step fails every lane.
-    if (kv_arena_tiered() && main != 0) {
+    if (kv_arena_tiered() && main != 0 && !kv_streamed_qsa()) {
         const std::uint32_t page_tokens = static_cast<std::uint32_t>(kPagedKVPageSize);
         // port (sm_89, V10-84): under read-set pricing the step does not address its history - it
         // addresses sink + the newest window + the selector's keep set, and the pages its own

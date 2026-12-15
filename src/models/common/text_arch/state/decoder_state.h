@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -62,6 +63,9 @@ struct PagedKVCacheLayout {
     std::int32_t kv_heads     = 0;
     PagedKVStorageLayout layer_storage;
     std::optional<QsaCacheLayout> qsa;
+    // Streamed QSA uses a small dummy main-cache plane inventory: page handles/table capacity stay
+    // available to the sequence engine, while K/V live in the 4-token-block stream authority.
+    bool streamed_qsa = false;
 
     [[nodiscard]] std::size_t payload_bytes() const noexcept {
         return pages.payload_bytes() + (qsa ? qsa->payload_bytes() : 0);
@@ -76,6 +80,7 @@ struct QsaStateSlot {
 };
 
 class PagedKVCache;
+class QsaStreamRuntime;
 
 class PagedKVCacheView {
 public:
@@ -101,6 +106,7 @@ private:
 class PagedKVCache {
 public:
     PagedKVCache(DeviceSpan backing, const PagedKVCacheLayout& layout);
+    ~PagedKVCache();
 
     PagedKVCache(const PagedKVCache&)            = delete;
     PagedKVCache& operator=(const PagedKVCache&) = delete;
@@ -137,6 +143,15 @@ public:
     // The physical page count the index plane and the main cache share.
     [[nodiscard]] std::uint32_t qsa_pages() const noexcept;
 
+    // Program-owned streamed-QSA runtime (null on caches without indexed layers). When enabled it
+    // owns the per-layer host KV pool, device residency state and direct GPU index-key plane used
+    // by qsa_mix; when disabled the existing 64-token paged path remains in effect.
+    [[nodiscard]] QsaStreamRuntime* qsa_stream_runtime() noexcept { return qsa_stream_.get(); }
+    [[nodiscard]] const QsaStreamRuntime* qsa_stream_runtime() const noexcept {
+        return qsa_stream_.get();
+    }
+    [[nodiscard]] bool qsa_stream_enabled() const noexcept;
+
 private:
     friend class PagedKVCacheView;
     [[nodiscard]] PagedKVLayerView layer_view(std::uint32_t layer, Tensor block_table,
@@ -155,6 +170,8 @@ private:
     std::vector<Tensor> qsa_tail_keys_;  // bound per indexed layer
     std::vector<Tensor> qsa_tail_rope_;  // bound per indexed layer
     Tensor qsa_decode_columns_;
+    std::unique_ptr<QsaStreamRuntime> qsa_stream_;
+    bool streamed_qsa_ = false;
 };
 
 struct DecoderStateLayout {

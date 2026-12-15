@@ -659,6 +659,9 @@ public:
     // unit as `kv_residency_token_limit()`, and 0 when the lane is empty or read-set pricing is
     // not active.
     [[nodiscard]] bool kv_read_priced() const noexcept;
+    // True when the QSA streamed runtime is active and every full-attention layer is using it;
+    // the paged main KV planes are then not a read set for admission purposes.
+    [[nodiscard]] bool kv_streamed_qsa() const noexcept;
     [[nodiscard]] std::uint32_t kv_read_set_lane_tokens(std::uint32_t lane) const noexcept;
     // Q67/S1: name each lane's place in a merged prefill pass (build only; nothing executes).
     std::size_t prefill_batch_rows(std::span<const std::uint32_t> lanes,
@@ -762,4 +765,3 @@ void install_kv_eviction_window(std::uint32_t sink_pages, std::uint32_t window_p
 [[nodiscard]] std::unique_ptr<Program> create_program(const execution::Parameters&, SequencePlan&&,
                                                       DeviceContext&, const StartupObserver&);
 } // namespace ninfer::models::text_arch
-

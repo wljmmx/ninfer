@@ -1,5 +1,6 @@
 // This family's indexed mixer: the same Q/K/V/gate projection the dense mixer runs plus the two
 #include "ops/softmax_attention/qsa/kv_stream.h"
+#include "models/common/text_arch/state/qsa_stream_runtime.h"
 #include <array>
 #include <memory>
 // indexer matrices, then prepare (the only writer of both caches), the indexer's block selection over
@@ -264,14 +265,27 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
         p.query_norm, p.key_norm, indexer.query_norm, indexer.key_norm,
         config_.rms_norm_eps, config_.rope_parameters->rope_theta,
     };
+    auto* stream_runtime =
+        const_cast<text_arch::QsaStreamRuntime*>(batch_text_kv_->qsa_stream_runtime());
+    const bool streamed = stream_runtime != nullptr && stream_runtime->enabled();
+    text_arch::QsaStreamLayerRuntime* stream_layer = nullptr;
+    if (streamed) {
+        stream_layer = &stream_runtime->layer(static_cast<std::uint32_t>(fidx));
+    }
     // One cache view for both planes: the index plane is addressed through the main cache's own
-    // block table, which prepare itself requires to be the identical tensor.
-    PagedKVBatchLayerView main_cache = batch_text_kv_->batch_layer_view(static_cast<std::uint32_t>(fidx));
-    const ops::QsaIndexCacheView index_cache{
-        batch_text_kv_->qsa_index_layer(static_cast<std::uint32_t>(fidx)),
-        main_cache.block_tables,
-    };
-    const ops::QsaCacheView cache{main_cache, index_cache};
+    // block table, which prepare itself requires to be the identical tensor. Streamed mode has no
+    // paged main K/V planes; its authority is the per-layer host/slot view above.
+    PagedKVBatchLayerView main_cache{};
+    ops::QsaIndexCacheView index_cache{};
+    ops::QsaCacheView cache{};
+    if (!streamed) {
+        main_cache = batch_text_kv_->batch_layer_view(static_cast<std::uint32_t>(fidx));
+        index_cache = {
+            batch_text_kv_->qsa_index_layer(static_cast<std::uint32_t>(fidx)),
+            main_cache.block_tables,
+        };
+        cache = {main_cache, index_cache};
+    }
     const ops::QsaRawRecordWriteView records{
         qsa.record_keys.view({index_hd, width, batch}),
         qsa.record_rope.view({3, width, batch}),
@@ -285,8 +299,23 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
     qsa_timer.begin(s);
     Tensor prepared_query      = projected.query;
     Tensor prepared_index_query = projected.index_query;
-    ops::qsa_prepare(projected, prepare_parameters, batch_view, rope, before, cache, records,
-                     prepared_query, prepared_index_query, execution);
+    if (streamed) {
+        const ops::QsaPrepareStreamCache stream_prepare{
+            stream_runtime->storage(),
+            stream_runtime->kv_heads(),
+            stream_runtime->blocks_per_row(),
+            static_cast<std::uint8_t*>(stream_layer->host->device_view()),
+            stream_layer->state->slots(),
+            stream_layer->state->map().page_table,
+            stream_layer->index_keys,
+        };
+        ops::qsa_prepare_streamed(projected, prepare_parameters, batch_view, rope, before,
+                                  stream_prepare, records, prepared_query, prepared_index_query,
+                                  execution);
+    } else {
+        ops::qsa_prepare(projected, prepare_parameters, batch_view, rope, before, cache, records,
+                         prepared_query, prepared_index_query, execution);
+    }
     qsa_meta_probe("after-prepare", fidx, positions, valid_columns, *active_qsa_base_positions_,
                    *active_qsa_offsets_, source_slots, destination_slots, batch, s);
     qsa_timer.mark(1, s);
@@ -308,8 +337,8 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
     // The read-only dense Op takes one execution row's own table, which only a single-lane pass
     // carries; a batch traversal binds its tables through `batch_text_kv_` instead, so it stays on
     // the sparse arm even under the switch.
-    const bool dense_read = qsa_dense_read() && batch == 1 && kv_.valid();
-    if (qsa_dense_read() && !dense_read) {
+    const bool dense_read = !streamed && qsa_dense_read() && batch == 1 && kv_.valid();
+    if (!streamed && qsa_dense_read() && !dense_read) {
         static const bool told = [] {
             std::fprintf(stderr,
                          "[qsa] NINFER_QSA_DENSE_READ has no read-only row for this pass; the "
@@ -346,8 +375,17 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
             qsa.block_ids.view({selection_blocks, width, batch}),
             qsa.block_counts.view({width, batch}),
         };
-        ops::qsa_indexer(prepared_index_query, index_cache, batch_view, indexer_envelope, work_,
-                         selected, execution);
+        if (streamed) {
+            const ops::QsaIndexerStreamCache stream_index{
+                static_cast<const std::uint8_t*>(stream_layer->index_keys),
+                stream_runtime->blocks_per_row(),
+            };
+            ops::qsa_indexer_streamed(prepared_index_query, stream_index, batch_view,
+                                      indexer_envelope, work_, selected, execution);
+        } else {
+            ops::qsa_indexer(prepared_index_query, index_cache, batch_view, indexer_envelope,
+                             work_, selected, execution);
+        }
         qsa_timer.mark(2, s);
         // KV-streaming feasibility diagnostic (2026-12-15): the selected block ids/counts are the
         // exact read set the sparse read will use. Dump them under the existing layer/T gate so a
@@ -361,15 +399,36 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                         width * batch, s);
         qsa_dump_tensor("NINFER_QSA_SELECTION_DUMP", counts_name.c_str(), qsa.block_counts, fidx,
                         width * batch, s);
-        if (std::getenv("NINFER_QSA_KV_STREAM_PROBE") != nullptr) {
+        if (!streamed && std::getenv("NINFER_QSA_KV_STREAM_PROBE") != nullptr) {
             qsa_kv_stream_probe(fidx, selected, width * batch, s);
         }
     qsa_mark(s, "indexer", fidx);
         // The sparse Op applies the output gate itself, so its output is already the gated
         // attention result the dense arm computes with sigmoid_mul.
-        ops::qsa_sparse_gqa(prepared_query, gate_flat.view({head_dim, query_hd, width, batch}),
-                            main_cache, batch_view, selected, gqa_envelope, work_, attention,
-                            execution);
+        const Tensor gated_query = gate_flat.view({head_dim, query_hd, width, batch});
+        if (streamed) {
+            ops::detail::qsa::kv_stream_resolve_qsa_step(
+                *stream_layer->state, *stream_layer->host,
+                static_cast<const std::int32_t*>(selected.block_ids.data),
+                static_cast<const std::int32_t*>(selected.block_counts.data),
+                static_cast<const std::int32_t*>(batch_view.positions.data),
+                static_cast<const std::int32_t*>(batch_view.valid_columns.data),
+                static_cast<const std::int32_t*>(batch_view.table_rows.data), width, batch,
+                stream_runtime->blocks_per_row(), selection_blocks, s);
+            const ops::QsaSparseGqaStreamCache stream_gqa{
+                stream_runtime->storage(),
+                stream_runtime->kv_heads(),
+                stream_layer->state->n_slots(),
+                stream_runtime->blocks_per_row(),
+                stream_layer->state->map().page_table,
+                stream_layer->state->slots(),
+            };
+            ops::qsa_sparse_gqa_streamed(prepared_query, gated_query, stream_gqa, batch_view,
+                                         selected, gqa_envelope, work_, attention, execution);
+        } else {
+            ops::qsa_sparse_gqa(prepared_query, gated_query, main_cache, batch_view, selected,
+                                gqa_envelope, work_, attention, execution);
+        }
         qsa_timer.mark(3, s);
     qsa_mark(s, "sparse_gqa", fidx);
     }
@@ -390,11 +449,15 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
     qsa_timer.end(s, fidx);
     qsa_mark(s, "tail_extract", fidx);
 
-    qsa_dump_tensor("NINFER_QSA_KV_DUMP", "main_key", main_cache.k_pages, fidx, 0, s);
-    qsa_dump_tensor("NINFER_QSA_KV_DUMP", "main_value", main_cache.v_pages, fidx, 0, s);
-    qsa_dump_tensor("NINFER_QSA_KV_DUMP", "main_key_scale", main_cache.k_scale_pages, fidx, 0, s);
-    qsa_dump_tensor("NINFER_QSA_KV_DUMP", "main_value_scale", main_cache.v_scale_pages, fidx, 0, s);
-    qsa_dump_tensor("NINFER_QSA_KV_DUMP", "index_key", index_cache.keys, fidx, 0, s);
+    if (!streamed) {
+        qsa_dump_tensor("NINFER_QSA_KV_DUMP", "main_key", main_cache.k_pages, fidx, 0, s);
+        qsa_dump_tensor("NINFER_QSA_KV_DUMP", "main_value", main_cache.v_pages, fidx, 0, s);
+        qsa_dump_tensor("NINFER_QSA_KV_DUMP", "main_key_scale", main_cache.k_scale_pages, fidx, 0,
+                        s);
+        qsa_dump_tensor("NINFER_QSA_KV_DUMP", "main_value_scale", main_cache.v_scale_pages, fidx, 0,
+                        s);
+        qsa_dump_tensor("NINFER_QSA_KV_DUMP", "index_key", index_cache.keys, fidx, 0, s);
+    }
     // The coverage check: after this call the written index blocks and the raw-key tail must tile
     // 0..p with no hole. The tail plane is dumped whole so the check can address the row's slot.
     qsa_dump_tensor("NINFER_QSA_KV_DUMP", "tail_keys",

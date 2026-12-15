@@ -1,0 +1,120 @@
+#include "models/common/text_arch/state/qsa_stream_runtime.h"
+
+#include "ops/softmax_attention/qsa/kv_stream.h"
+#include "ops/softmax_attention/qsa/sparse_gqa_stream.h"
+
+#include <cstdlib>
+#include <cstdio>
+#include <limits>
+#include <stdexcept>
+#include <string>
+
+namespace ninfer::models::text_arch {
+namespace {
+
+bool streamed_enabled() {
+    const char* value = std::getenv("NINFER_QSA_STREAMED");
+    return value != nullptr && *value != '\0' && std::string(value) != "0";
+}
+
+std::int64_t env_positive(const char* name) {
+    const char* value = std::getenv(name);
+    if (value == nullptr || *value == '\0') return 0;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(value, &end, 10);
+    if (end == value || *end != '\0' || parsed <= 0)
+        throw std::invalid_argument(std::string(name) + ": expected a positive integer");
+    return static_cast<std::int64_t>(parsed);
+}
+
+} // namespace
+
+QsaStreamLayerRuntime::QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_t n_slots,
+                                             std::uint64_t block_bytes)
+    : host(std::make_unique<ops::detail::qsa::KvStreamHostPool>(n_blocks, block_bytes)),
+      state(std::make_unique<ops::detail::qsa::KvStreamDeviceState>(
+          static_cast<std::int32_t>(n_blocks), n_slots, block_bytes)) {
+    std::size_t bytes = 0;
+    if (n_blocks > std::numeric_limits<std::size_t>::max() / (128U * 2U))
+        throw std::overflow_error("QSA stream runtime: index-key plane is too large");
+    bytes = static_cast<std::size_t>(n_blocks) * 128U * 2U;
+    if (cudaMalloc(reinterpret_cast<void**>(&index_keys), bytes) != cudaSuccess)
+        throw std::runtime_error("QSA stream runtime: index-key allocation failed");
+    if (cudaMemset(index_keys, 0, bytes) != cudaSuccess) {
+        (void)cudaFree(index_keys);
+        index_keys = nullptr;
+        throw std::runtime_error("QSA stream runtime: index-key clear failed");
+    }
+}
+
+QsaStreamLayerRuntime::~QsaStreamLayerRuntime() {
+    if (index_keys != nullptr) (void)cudaFree(index_keys);
+}
+
+QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t max_context,
+                                   std::int32_t kv_heads, KvCacheStorage storage,
+                                   std::int32_t table_rows) {
+    if (!streamed_enabled() || indexed_layers == 0) return;
+    if (max_context == 0 || kv_heads <= 0 || table_rows <= 0)
+        throw std::invalid_argument("QSA stream runtime: invalid cache geometry");
+    if (storage != KvCacheStorage::BFloat16 &&
+        storage != KvCacheStorage::RotatedInt4KeyInt4ValueGroup64)
+        throw std::invalid_argument(
+            "QSA stream runtime: streamed fork supports only bf16 and rk4v4 KV storage");
+
+    // The QSA Ops cap their visible-token envelope at 262144; blocks_per_row matches the old
+    // logical page capacity times 16 so every legal selection/tail block fits in one row.
+    const std::uint64_t visible_cap = std::min<std::uint64_t>(max_context, 262144U);
+    blocks_per_row_ = static_cast<std::int64_t>((visible_cap + 3U) / 4U);
+    block_bytes_ = ops::detail::qsa::sparse_gqa_stream_layout(storage, kv_heads).block_bytes;
+    if (blocks_per_row_ <= 0 || block_bytes_ == 0) {
+        blocks_per_row_ = 0;
+        throw std::invalid_argument("QSA stream runtime: invalid stream block geometry");
+    }
+    if (table_rows > std::numeric_limits<std::int32_t>::max() / blocks_per_row_)
+        blocks_per_row_ = 0;
+    if (blocks_per_row_ == 0)
+        throw std::overflow_error("QSA stream runtime: block-id capacity overflows I32");
+    n_blocks_ = static_cast<std::int64_t>(table_rows) * blocks_per_row_;
+    if (n_blocks_ > std::numeric_limits<std::int32_t>::max())
+        throw std::overflow_error("QSA stream runtime: block-id capacity overflows I32");
+
+    std::int64_t requested = env_positive("NINFER_QSA_STREAM_SLOTS");
+    if (requested == 0) requested = std::min<std::int64_t>(n_blocks_, 32768);
+    requested = std::min(requested, n_blocks_);
+    n_slots_ = static_cast<std::int32_t>(requested);
+    storage_ = storage;
+    kv_heads_ = kv_heads;
+
+    layers_.reserve(indexed_layers);
+    for (std::uint32_t layer = 0; layer < indexed_layers; ++layer)
+        layers_.push_back(std::make_unique<QsaStreamLayerRuntime>(
+            static_cast<std::uint64_t>(n_blocks_), n_slots_, block_bytes_));
+    std::fprintf(stderr,
+                 "[qsa-stream] layers=%u blocks_per_row=%lld n_blocks=%lld n_slots=%d "
+                 "block_bytes=%llu host_total_mib=%.1f slots_total_mib=%.1f index_total_mib=%.1f\n",
+                 indexed_layers, static_cast<long long>(blocks_per_row_),
+                 static_cast<long long>(n_blocks_), n_slots_,
+                 static_cast<unsigned long long>(block_bytes_),
+                 double(indexed_layers) * double(n_blocks_) * double(block_bytes_) / 1048576.0,
+                 double(indexed_layers) * double(n_slots_) * double(block_bytes_) / 1048576.0,
+                 double(indexed_layers) * double(n_blocks_) * 128.0 * 2.0 / 1048576.0);
+    // KvStreamDeviceState's constructor resets its map on the default stream. Do not let graph
+    // capture or the compute stream race that first reset.
+    if (cudaDeviceSynchronize() != cudaSuccess)
+        throw std::runtime_error("QSA stream runtime: initial map reset failed");
+}
+
+QsaStreamRuntime::~QsaStreamRuntime() = default;
+
+QsaStreamLayerRuntime& QsaStreamRuntime::layer(std::uint32_t index) {
+    if (index >= layers_.size()) throw std::out_of_range("QSA stream runtime: layer index");
+    return *layers_[index];
+}
+
+const QsaStreamLayerRuntime& QsaStreamRuntime::layer(std::uint32_t index) const {
+    if (index >= layers_.size()) throw std::out_of_range("QSA stream runtime: layer index");
+    return *layers_[index];
+}
+
+} // namespace ninfer::models::text_arch

@@ -1,4 +1,5 @@
 #include "models/common/text_arch/state/decoder_state.h"
+#include "models/common/text_arch/state/qsa_stream_runtime.h"
 
 #include <array>
 #include <limits>
@@ -58,6 +59,11 @@ bool kv_residency_contract_active() {
     return (releases || demotes) && retains;
 }
 
+bool streamed_qsa_requested() {
+    const char* value = std::getenv("NINFER_QSA_STREAMED");
+    return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+}
+
 } // namespace
 
 PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std::uint32_t capacity,
@@ -70,6 +76,8 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
         throw std::invalid_argument("Paged KV cache geometry is invalid");
     }
     const PagedKVStorageLayout layer_storage = paged_kv_storage_layout(storage, head_dim);
+    const bool streamed_qsa =
+        qsa != nullptr && qsa->indexed_layers == layers && streamed_qsa_requested();
 
     const std::uint32_t logical_pages = page_count(capacity);
     if (physical_page_groups < logical_pages && !kv_residency_contract_active()) {
@@ -80,19 +88,32 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
     }
 
     KVPageGeometry geometry;
-    geometry.planes.reserve(static_cast<std::size_t>(layers) * layer_storage.planes_per_layer());
-    for (std::uint32_t layer = 0; layer < layers; ++layer) {
-        geometry.planes.push_back(
-            {layer_storage.key.data_dtype, layer_storage.key.data_leading_extent, kv_heads, 256});
-        geometry.planes.push_back({layer_storage.value.data_dtype,
-                                   layer_storage.value.data_leading_extent, kv_heads, 256});
-        if (layer_storage.key.has_scale()) {
-            geometry.planes.push_back({layer_storage.key.scale_dtype,
-                                       layer_storage.key.scale_leading_extent, kv_heads, 256});
-        }
-        if (layer_storage.value.has_scale()) {
-            geometry.planes.push_back({layer_storage.value.scale_dtype,
-                                       layer_storage.value.scale_leading_extent, kv_heads, 256});
+    if (streamed_qsa) {
+        // One tiny dummy plane per full-attention layer keeps page handles, execution tables and
+        // sequence capacity accounting intact while freeing the unused paged K/V payload. The real
+        // K/V/scales live in QsaStreamRuntime's 4-token-block host/slot layout. Each page group is
+        // 4*64=256 bytes (already arena-aligned), so the capacity curve stays exactly affine.
+        geometry.planes.reserve(layers);
+        for (std::uint32_t layer = 0; layer < layers; ++layer)
+            geometry.planes.push_back({DType::U8, 4, 1, 256});
+    } else {
+        geometry.planes.reserve(static_cast<std::size_t>(layers) * layer_storage.planes_per_layer());
+        for (std::uint32_t layer = 0; layer < layers; ++layer) {
+            geometry.planes.push_back(
+                {layer_storage.key.data_dtype, layer_storage.key.data_leading_extent, kv_heads,
+                 256});
+            geometry.planes.push_back(
+                {layer_storage.value.data_dtype, layer_storage.value.data_leading_extent, kv_heads,
+                 256});
+            if (layer_storage.key.has_scale()) {
+                geometry.planes.push_back({layer_storage.key.scale_dtype,
+                                           layer_storage.key.scale_leading_extent, kv_heads, 256});
+            }
+            if (layer_storage.value.has_scale()) {
+                geometry.planes.push_back({layer_storage.value.scale_dtype,
+                                           layer_storage.value.scale_leading_extent, kv_heads,
+                                           256});
+            }
         }
     }
     PagedKVCacheLayout layout{
@@ -107,6 +128,7 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
         .kv_heads      = kv_heads,
         .layer_storage = layer_storage,
     };
+    layout.streamed_qsa = streamed_qsa;
     if (qsa != nullptr) {
         if (qsa->indexed_layers == 0 || qsa->index_head_dim <= 0 ||
             qsa->index_blocks_per_page != kPagedKVPageSize / 4 || qsa->tail_columns <= 0 ||
@@ -168,9 +190,11 @@ DecoderStateLayout plan_decoder_state(LayoutBuilder& builder, const DecoderState
 PagedKVCache::PagedKVCache(DeviceSpan backing, const PagedKVCacheLayout& layout)
     : pages_(backing, layout.pages), execution_tables_(backing, layout.execution_tables, pages_),
       layers_(layout.layers), max_context_(layout.max_context), kv_heads_(layout.kv_heads),
-      layer_storage_(layout.layer_storage) {
-    if (pages_.plane_count() !=
-        static_cast<std::size_t>(layers_) * layer_storage_.planes_per_layer()) {
+      layer_storage_(layout.layer_storage), streamed_qsa_(layout.streamed_qsa) {
+    const std::size_t expected_planes =
+        streamed_qsa_ ? static_cast<std::size_t>(layers_)
+                      : static_cast<std::size_t>(layers_) * layer_storage_.planes_per_layer();
+    if (pages_.plane_count() != expected_planes) {
         throw std::invalid_argument("Paged KV layer plane inventory is inconsistent");
     }
     if (layout.qsa) {
@@ -204,7 +228,16 @@ PagedKVCache::PagedKVCache(DeviceSpan backing, const PagedKVCacheLayout& layout)
             throw std::runtime_error("QSA decode column fill failed");
         }
         qsa_ = q;
+        qsa_stream_ = std::make_unique<QsaStreamRuntime>(
+            q.spec.indexed_layers, max_context_, kv_heads_, layer_storage_.storage,
+            execution_tables_.row_count());
     }
+}
+
+PagedKVCache::~PagedKVCache() = default;
+
+bool PagedKVCache::qsa_stream_enabled() const noexcept {
+    return qsa_stream_ != nullptr && qsa_stream_->enabled();
 }
 
 namespace {
@@ -269,6 +302,10 @@ PagedKVLayerView PagedKVCache::layer_view(std::uint32_t layer, Tensor block_tabl
                                          Tensor page_score, Tensor page_score_peak,
                                          Tensor page_score_recent) const {
     if (layer >= layers_) { throw std::out_of_range("Paged KV layer is out of range"); }
+    if (streamed_qsa_) {
+        throw std::logic_error(
+            "Paged KV main planes are unavailable in streamed QSA mode; use the stream authority");
+    }
     const std::size_t stride        = layer_storage_.planes_per_layer();
     const std::size_t base          = static_cast<std::size_t>(layer) * stride;
     const std::size_t k_scale_index = base + 2;

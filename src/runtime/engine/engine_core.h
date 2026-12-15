@@ -2991,13 +2991,18 @@ private:
                     const std::uint32_t resident_limit =
                         instance_.program->kv_residency_token_limit();
                     const std::uint32_t prompt_tokens = request->base_plan->summary().prompt_tokens;
+                    // Streamed QSA lanes hold their K/V in the 4-token-block stream authority and
+                    // never read the old paged main KV planes. Its whole-history residency share
+                    // therefore must not gate admission of the four independent long prompts.
+                    const bool streamed_qsa = instance_.program->kv_streamed_qsa();
                     // port (sm_89, V10-84): with the page-in leg on, a prompt LONGER than the arena
                     // is not the impossibility it used to be - the step addresses sink + newest
                     // window + the selector's keep set, and a page the Device does not hold is
                     // copied back. So this whole-history pre-flight does not apply; the aggregate
                     // question below (which prices the read set) is the one that decides.
                     const bool read_priced = instance_.program->kv_read_priced();
-                    if (!read_priced && resident_limit != 0 && prompt_tokens > resident_limit) {
+                    if (!streamed_qsa && !read_priced && resident_limit != 0 &&
+                        prompt_tokens > resident_limit) {
                         {
                             std::lock_guard lock(queue_mutex_);
                             std::erase(pending_, request);
@@ -3012,7 +3017,7 @@ private:
                     // add this request's own page-rounded prompt + step, and refuse here when the
                     // sum does not fit the live pool edge. Without this, two legal requests could
                     // each reserve against the whole pool and then pause each other forever.
-                    if (resident_limit != 0) {
+                    if (!streamed_qsa && resident_limit != 0) {
                         const auto budget = instance_.program->kv_residency_budget();
                         const std::uint32_t request_tokens =
                             instance_.program->kv_residency_request_tokens(prompt_tokens);
@@ -4685,4 +4690,3 @@ private:
 } // namespace ninfer::runtime
 
 #include "runtime/engine/engine_metrics.inl"
-

@@ -219,6 +219,8 @@ std::uint32_t Program::kv_residency_request_tokens(std::uint32_t prompt_tokens) 
 
 bool Program::kv_read_priced() const noexcept { return impl_->read_set_fixed_pages() != 0; }
 
+bool Program::kv_streamed_qsa() const noexcept { return impl_->kv_streamed_qsa(); }
+
 std::uint32_t Program::kv_read_set_lane_tokens(std::uint32_t lane) const noexcept {
     return impl_->read_set_lane_tokens(lane);
 }
@@ -500,4 +502,3 @@ std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
 }
 
 } // namespace ninfer::models::text_arch
-

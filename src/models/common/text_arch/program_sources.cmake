@@ -1,6 +1,7 @@
 target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/measurement.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/state/decoder_state.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/state/qsa_stream_runtime.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/state/state_image.cpp"
 
   "${CMAKE_CURRENT_LIST_DIR}/program/program.cpp"
@@ -39,4 +40,3 @@ target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/program/speculative/mtp.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/speculative/target_verification.cpp"
 )
-

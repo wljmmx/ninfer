@@ -871,6 +871,10 @@ public:
     // edge is the authority, so a DECLARED arena (NINFER_KV_EVICT_CAPACITY) is tiered even though
     // the plan's two page counts are equal.
     [[nodiscard]] bool kv_arena_tiered() const noexcept;
+    // Streamed QSA keeps K/V in its own 4-token-block host/slot authority and no longer reads the
+    // old paged main KV planes. The paged pool remains for capacity accounting/history tables, but
+    // its whole-history residency rule must not reject or defer otherwise legal lanes.
+    [[nodiscard]] bool kv_streamed_qsa() const noexcept;
 
     // The last page-in pass, per address space: addressed pages with no Device replica, how many
     // were copied back, and how many had to be given back to make room. Indexed by space because
