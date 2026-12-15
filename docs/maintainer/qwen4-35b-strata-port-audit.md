@@ -11352,3 +11352,16 @@ fair4×≥84k max-new64（94.9–95.3 tok/s）日志：decodehost≈358ms、deco
 
 结论：上述新指标整体不可同时满足；需要用户放宽上下文/并发/TTFT目标或提供更大显存/多卡，
 并为索引分页、prefill重写、MTP修复、DFlash2 verify优化立项。未更新goal（原goal已blocked）。
+
+### 313.37 用户决策：保留硬件、TTFT放宽、1m不可取消；架构级改造目标（2026-12-15）
+
+用户确认「保留现有硬件，调整验收目标」并补充「ttft可以放宽，1m上下文不可以」。保留硬目标：
+默认262k、最大1m必须可用；c2/4/8 在262k~1m长稳、无MTP单路≥100；MTP/DFlash2单路≥200。
+TTFT≤5s撤下硬门槛，改为记录基线/持续优化（真实4×≥84k c4当前45.5–45.7s）。
+
+必须做架构改造：1m 扩展 `visible_cap` 与位置编码；将 index keys（c8/1m现需5.12GiB GPU）
+压缩/分页/分层流式化（如4-bit量化索引），将全量 pinned host KV（c8/1m现需43.5GiB host）
+改为 host 分层/可分页窗口，仅工作集驻GPU slots；通用 decode host/GPU 优化（当前c4/84k
+QSA仅~1.4–1.5ms而总10.4ms/token）；修复streamed+MTP warmup FATAL并优化DFlash2 verify
+（当前单路4k173.5–177.4tok/s、acceptance21.9%）到≥200。探针日志见`.temp/qsa_stream/ctx_probe_*.log`
+与`spec_smoke_*.log`。将按新目标继续，不再以原goal blocked作为结束。

@@ -763,3 +763,26 @@ goal 保持 active（未满足 decode 性能门槛，不能宣称生产可用）
 4090（24GiB，主机64GiB）+ 当前q4native产物上**整体不可同时满足**；1m×c4/8在显存/主机内存
 账上已经不可能。需要用户选择：放宽上下文/并发/TTFT目标，或提供更大显存/多卡并单独立项做
 索引分页、prefill重写、MTP修复和DFlash2 verify优化。未做新目标前不宣称生产可用。
+
+## 39. 用户决策（2026-12-15）：保留现有硬件；TTFT可放宽；**1m 上下文不可取消**
+
+用户选择「保留现有硬件，调整验收目标」，并明确补充「ttft可以放宽，1m上下文不可以」。因此
+更新后的硬目标为：
+
+- **保留**：默认 KV 上下文 262k；**最大 1m 上下文必须可用**（不能从验收中删除）；并发
+  c=2/4/8 在 262k~1m 长时稳定；无 MTP 单路 decode **≥100 tok/s**；开启 MTP/DFlash2 后单路
+  decode **≥200 tok/s**。
+- **放宽**：TTFT≤5s 不再作为硬门槛；记录 prefill/TTFT 基线并持续优化（当前真实4×≥84k c4
+  TTFT=45.5–45.7s）。
+- 因此需要架构级改造，当前已量到的阻断：
+  1. 1m 被 runtime/ops 的 `visible_cap=min(max_context,262144)` 截断，需扩展寻址与位置编码支持；
+  2. 当前线性 host pool/GPU direct index 在1m时：c2=10.9GiB/1.28GiB、c4=21.8GiB/2.56GiB、
+     c8=43.5GiB/5.12GiB（host/GPU）。需要把 index keys 做压缩/分页（例如4-bit量化 + 分层/
+     分块流式索引）并把 KV 从全量 pinned 线性池改为 host 分层/可分页窗口，只把工作集放进
+     24GiB GPU 与32k slots；c8/1m 还需控制 pinned host 预算（当前 host 43.5GiB 超 free41.9GiB）。
+  3. no-MTP c4/84k 实测95 tok/s、c8/32k76；QSA全部开销仅~1.4–1.5ms/token，需通用 decode
+     host/GPU 路径优化（10.4ms/token中host ~5.6ms、GPU wait ~4.8ms）才有机会到100。
+  4. MTP streamed warmup 在 `text/layers/0` host-fill FATAL 两次，需先修；DFlash2 k12 单路4k
+     实测173.5–177.4 tok/s（accepted21.9%），要≥200需优化 verify/draft/eager路径。
+- 记录本轮探针/冒烟日志：`.temp/qsa_stream/ctx_probe_*.log`、`spec_smoke_*.log`。后续工作按
+  「1m内存架构 → MTP修复/DFlash2优化 → decode host/GPU优化」推进；TTFT只作报告不设5s拒绝线。
