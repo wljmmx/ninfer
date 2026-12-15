@@ -1118,3 +1118,21 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - 仍未做 c8/1m 实际生成/长稳；c4/1m 4×16k 的 host-tier 运行虽完成但仅约229tok/s prefill/
   30–51tok/s decode（~286s），瓶颈是 host-driven upload 的逐层同步与 cold backing I/O；
   下一步需异步/device-staged upload 与更热working window，不能宣称性能可用。
+
+## 60. round 57：host-tier 性能剖析——每次layer的同步/读回主导，不是传输字节
+
+新增 env `NINFER_QSA_HOST_TIER_STATS=1` 统计（仅诊断输出，默认关闭）：
+- `[qsa-host-prepare] layer=… tokens=… blocks=… window=… total=…ms`
+- `[qsa-host-upload] misses=… window=… block_bytes=… bytes=…`
+
+实测 c4/1m host-tier/no-graph、4路约2k-token prompt（脚本输出total1.6–7.1s/lane）：
+- 170条 prepare 统计：target blocks min1/max512，prepare total **min0.31 / avg47.4 / max189.5ms**
+  （tokens出现2048、2042等；短PLE warmup22tokens为2ms左右）。
+- 90条 upload统计：misses min1/avg192.2/max512；**总传输仅0.04GB**，却夹在每层
+  synchronize/D2H metadata读取与 upload同步中。故带宽并非瓶颈；层次化的 host同步与
+  prepare metadata readback是主因（典型prepare 10ms级以上 × 每token多layer）。
+- c1/1m host-tier 3717-token prompt仍仅TTFT514ms/decode118，说明单lane小上下文同步次数少且
+  很快；c4/1m 16k时许多 chunks×layers 累积成分钟级。
+- 优化方向确定：把 positions/valid/table_rows host-known元数据从引擎传入（避免每层D2H sync），
+  prepare 用异步 device staging / event保护 flush，host-driven upload 改异步/批量；
+  c8/1m启动已经成功(ready7.0s, index5120MiB, pages131072/131072 resident)，下一步也需实测生成。

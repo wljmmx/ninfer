@@ -4,6 +4,7 @@
 #include "models/common/text_arch/state/qsa_stream_runtime.h"
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <memory>
 // indexer matrices, then prepare (the only writer of both caches), the indexer's block selection over
 // four-token KV blocks, and the sparse GQA read that consumes it. Its diagnostics live here too -
@@ -314,6 +315,7 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
             stream_layer->index_keys,
         };
         if (stream_layer->tiered()) {
+            const auto tier_t0 = std::chrono::steady_clock::now();
             auto* tier = stream_layer->host_tier.get();
             std::vector<std::int32_t> pos(static_cast<std::size_t>(width) * batch);
             std::vector<std::int32_t> valid(static_cast<std::size_t>(batch));
@@ -360,6 +362,16 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                 throw std::runtime_error("qsa_layer host-tier prepare: kernel sync failed");
             for (const std::int32_t block : blocks)
                 tier->flush_block(static_cast<std::uint64_t>(block));
+            if (std::getenv("NINFER_QSA_HOST_TIER_STATS") != nullptr) {
+                const auto tier_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tier_t0).count();
+                std::fprintf(stderr,
+                             "[qsa-host-prepare] layer=%d tokens=%d blocks=%zu window=%llu "
+                             "total=%.2fms\n",
+                             fidx, width * batch, blocks.size(),
+                             static_cast<unsigned long long>(tier->window_blocks()), tier_ms);
+                std::fflush(stderr);
+            }
         } else {
             ops::qsa_prepare_streamed(projected, prepare_parameters, batch_view, rope, before,
                                       stream_prepare, records, prepared_query, prepared_index_query,

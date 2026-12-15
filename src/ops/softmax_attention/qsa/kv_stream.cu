@@ -388,6 +388,12 @@ void kv_stream_upload_missed_host(KvStreamDeviceState& state, KvStreamHostTier& 
     }
     host.upload_blocks_to_device(globals.data(), miss_slot.data(),
                                  static_cast<std::size_t>(misses), state.slots(), stream);
+    if (std::getenv("NINFER_QSA_HOST_TIER_STATS") != nullptr) {
+        std::fprintf(stderr, "[qsa-host-upload] misses=%d window=%llu block_bytes=%llu bytes=%llu\n",
+                     misses, static_cast<unsigned long long>(host.window_blocks()),
+                     static_cast<unsigned long long>(host.block_bytes()),
+                     static_cast<unsigned long long>(misses) * host.block_bytes());
+    }
     // upload_blocks_to_device queues async copies from its pinned window; keep the window mapping
     // stable until those copies finish before the caller pins the next layer's misses.
     if (cudaStreamSynchronize(stream) != cudaSuccess)
