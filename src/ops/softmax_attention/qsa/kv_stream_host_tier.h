@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <cuda_runtime.h>
 
 namespace ninfer::ops::detail::qsa {
 
@@ -57,6 +59,14 @@ public:
 
     // Copy the CPU slot table to the device mirror used by future streamed kernels.
     void publish_mapping();
+
+    // Phase B helper: host-driven upload of selected blocks into device slots.  Each global block
+    // is pinned (evicting/flushing a window victim if needed), then an async H2D copy is queued
+    // from its pinned window slot to device_slots[slot].  count must fit in the pinned window;
+    // the caller must not call pin_block/flush while the queued copies are still in flight.
+    void upload_blocks_to_device(const std::uint64_t* globals, const std::int32_t* slots,
+                                 std::size_t count, std::uint8_t* device_slots,
+                                 cudaStream_t stream = nullptr);
 
     // Test/setup helper: seed a backing block.  If the block is already pinned the caller should
     // write window_block instead; this helper updates both views for convenience.

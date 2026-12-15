@@ -85,3 +85,7 @@ Phase A scaffold landed in `src/ops/softmax_attention/qsa/kv_stream_host_tier.{h
   `ninfer_qsa_stream_host_tier_test`) verifies mapping, eviction, flush, device table/window view.
 Not yet wired into QSA prepare/upload/sparse kernels; that requires Phase B device staging and
 host-driven async upload/prefetch. Existing pinned pool remains the production path for now.
+Round 19 addendum: `KvStreamHostTier::upload_blocks_to_device` now pins a selected batch and
+queues pinned-host -> device-slot cudaMemcpyAsync (count must fit the window); unit test verifies
+uploaded slot bytes and rejects an over-window batch. Still a standalone helper, not wired into
+resolver/qsa_layer yet.

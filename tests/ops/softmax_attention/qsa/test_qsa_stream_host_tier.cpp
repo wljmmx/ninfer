@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <stdexcept>
 #include <vector>
 
 using ninfer::ops::detail::qsa::KvStreamHostTier;
@@ -75,6 +76,34 @@ int main() {
             if (std::memcmp(tier.backing_block(b), p.data(), bytes) != 0)
                 return fail("unmapped backing intact");
         }
+
+        // Phase B helper: pin selected blocks and queue pinned-host -> device slot copies.
+        std::uint8_t* device_slots = nullptr;
+        if (cudaMalloc(reinterpret_cast<void**>(&device_slots), 4 * bytes) != cudaSuccess)
+            return fail("device slots allocation");
+        const std::uint64_t globals[3] = {4, 5, 6};
+        const std::int32_t slots[3] = {3, 0, 2};
+        tier.upload_blocks_to_device(globals, slots, 3, device_slots, 0);
+        if (cudaStreamSynchronize(0) != cudaSuccess) return fail("upload synchronize");
+        std::vector<std::uint8_t> downloaded(4 * bytes);
+        if (cudaMemcpy(downloaded.data(), device_slots, downloaded.size(),
+                       cudaMemcpyDeviceToHost) != cudaSuccess)
+            return fail("upload download");
+        for (std::size_t i = 0; i < 3; ++i) {
+            const auto p = pattern(globals[i], bytes);
+            if (std::memcmp(downloaded.data() + static_cast<std::size_t>(slots[i]) * bytes,
+                            p.data(), bytes) != 0)
+                return fail("uploaded slot contents");
+        }
+        bool threw = false;
+        try {
+            const std::uint64_t too_many[4] = {0, 1, 2, 4};
+            tier.upload_blocks_to_device(too_many, slots, 4, device_slots, 0);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        if (!threw) return fail("upload batch exceeding window must be rejected");
+        cudaFree(device_slots);
         std::cout << "QSA stream host tier: PASS\n";
         return 0;
     } catch (const std::exception& e) {

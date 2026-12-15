@@ -1022,3 +1022,15 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
     并集，可先要求 overflow 时失败/重试，避免让 sparse kernel 读未 pin 的 cold block。
 - 尚未改热路径；下一轮优先实现 host-driven upload API + 小规模单元测试，再决定 prepare 的
   host position 通道。
+
+## 54. round 51：Phase B host-driven upload helper 落地并单测通过
+
+- `KvStreamHostTier::upload_blocks_to_device(globals, slots, count, device_slots, stream)`：
+  - 对每个 global block 调 `pin_block`（必要时淘汰并在 backing 前 flush victim）；
+  - 从 pinned window host pointer 对目标 device slot 发起 async H2D `cudaMemcpyAsync`；
+  - 要求 count≤window_blocks（超窗显式抛 invalid_argument，避免 pin 过程中覆盖未完成copy源）。
+- 单测新增：构造 device_slots、上传 globals{4,5,6} 到 slots{3,0,2}、同步后D2H校验每个slot字节
+  与backing pattern一致；并验证超过 window 的 upload batch 被拒绝。`ninfer_qsa_stream_host_tier_test`
+  PASS。
+- 该 API 目前仍是独立 helper，未接入 `qsa_layer`/resolver；下一步要处理 miss-list readback
+  或 device staging，以及 prepare 写路径；注意 async copy 未完成前不可再 pin/flush 同一个 window。

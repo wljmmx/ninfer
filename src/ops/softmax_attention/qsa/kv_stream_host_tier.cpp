@@ -9,6 +9,7 @@
 #include <new>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace ninfer::ops::detail::qsa {
 
@@ -189,6 +190,33 @@ void KvStreamHostTier::write_backing_block(std::uint64_t global, const std::uint
     const std::int32_t slot = slot_table_host_[global];
     if (slot >= 0) {
         std::memcpy(window_block(static_cast<std::uint64_t>(slot)), bytes, block_bytes_);
+    }
+}
+
+void KvStreamHostTier::upload_blocks_to_device(const std::uint64_t* globals,
+                                               const std::int32_t* slots, std::size_t count,
+                                               std::uint8_t* device_slots, cudaStream_t stream) {
+    if (count == 0) return;
+    if (globals == nullptr || slots == nullptr || device_slots == nullptr) {
+        throw std::invalid_argument("kv stream host tier: upload missing pointer");
+    }
+    if (count > window_blocks_) {
+        throw std::invalid_argument(
+            "kv stream host tier: upload batch exceeds pinned working window");
+    }
+    std::vector<std::uint32_t> pinned_slots(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (slots[i] < 0) throw std::invalid_argument("kv stream host tier: negative upload slot");
+        pinned_slots[i] = static_cast<std::uint32_t>(pin_block(globals[i]));
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto* source = window_host_ + std::uint64_t(pinned_slots[i]) * block_bytes_;
+        auto* destination =
+            device_slots + std::uint64_t(static_cast<std::uint32_t>(slots[i])) * block_bytes_;
+        if (cudaMemcpyAsync(destination, source, block_bytes_, cudaMemcpyHostToDevice, stream) !=
+            cudaSuccess) {
+            throw std::runtime_error("kv stream host tier: upload copy failed");
+        }
     }
 }
 
