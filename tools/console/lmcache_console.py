@@ -1061,6 +1061,15 @@ class Launcher:
                             f"{sibling} (precision, streamed experts; no native e2 sibling found; "
                             "q4native resident experts cannot hold long context on 24 GB)")
                         model = sibling
+            if "_e2" in model.name.lower():
+                # Native e2 streams the host complement; the resident q4native chunk clamp does not
+                # apply and 4096 was the measured best (p5k 3.36 s vs 4.48 s at 1024). Keep the
+                # controller's choice explicit in the log.
+                if prefill_chunk != 4096:
+                    auto_notes.append(
+                        f"controller auto-chunk: native e2 prefill_chunk {prefill_chunk} -> 4096 "
+                        "(measured best; host-complement streaming)")
+                    prefill_chunk = 4096
             streamed_long = (max_context >= 20480 and
                              not model.name.lower().endswith("_q4native.ninfer"))
             if streamed_long:
