@@ -10858,3 +10858,29 @@ proposal head 转换链 + 两条线重转、eval 配置适配；`508943439` 仍�
 - eval config 注释同步：262k 长上下文改 `--spec none`，写明 auto-line/auto-spec 与 411,968 共享 KV
   及显式 1,048,576 的取舍；数据/重复次数未改。
 
+## 309. 对照 Qwen3.6-35B-A3B：为什么 24GB 上 Qwen4 262k/c4 不能照搬“不掉速并行”（2026-12-15）
+
+- 上游 Qwen3.6-35B-A3B 的 C=4/262k MTP3 语料是 **RTX 5090 32 GiB、全权重常驻**：artifact 21.23 GiB，
+  INT8 KV，实际 KV capacity 734,336 tokens，free 1.06 GiB，aggregate decode 1,094.1 tok/s，avg batch
+  3.45，MTP acceptance 71.7%；长上下文无投机 C=1 260k decode 213 tok/s。它也不是 4×262k 满驻留
+  （734,336 < 1,048,576）。
+- 本机 4090 上 Qwen3.6-35B e2（每专家对象、gate_up q4_g64 + down q5_g64、10,240 专家、2.49GB 常驻）
+  在 c4/262k auto no-spec int8 KV 实测：pool 14,630MiB + host 4,292MiB，unslotted 2,440/10,240；
+  p27 decode 55.2 tok/s；p5k prefill 204 tok/s（TTFT 20.1s）；4×p20k wall 294.1s。**4090 24GB 上
+  Qwen3.6 35B 自己也不是不掉速并行**；其 236 tok/s（8k）需要 pool 19,456MiB 全驻留，32k 已降到 45.4。
+- Qwen4 与 Qwen3.6 35B 同为 40 层（10 full/30 GDN）、256 experts top8、hidden 2048，每专家字节相同
+  （1,802,240 B）；差别是 Qwen4 另有 PLE 10.7GB host 表、QSA indexer，且 Qwen4 q4native **没有 e2
+  每专家布局**：120 个 fused q4_g64/q5_g64 矩阵（30,720 矩阵槽，ask ~20,182MiB；precision GGML
+  ask 25,215MiB）全常驻 20.1GiB → c4/262k 与 KV/runtime 超 24GB → WDDM paging（§308 已证实
+  addressed_missing=0）；不是 host KV 拷贝慢。
+- 本轮试做 Qwen4 e2：扩展 `tools/repack_experts_v3.py`（Qwen4 单对象 fused binding、跳过 MTP
+  GGML q8、自定义 raw kept-object 规划），把 120 个主 text 专家对象拆为 30,720 个 per-expert 对象，
+  产出实验 artifact 31,831 objects / 35,600,954,112 B（已归到
+  `R:\model\_archive\qwen4_35b_a3b_e2_experimental_20261215\`）。补 `split.cpp` 的 Q5_G64 CPU
+  split gate/up/down 路径（`row_all_tokens<5>`）后，`NINFER_HOST_FREEZE=1` 可启动：startup 60.3s、
+  warmup 26.8s、p27 64out 4.79s（~35 tok/s decode），pool 15.6GiB / host 6.64GiB、unslotted
+  9,960/30,720，慢在 q5 CPU 通用 BF16 路径且 native e2 默认未开 freeze/prefetch。
+- 结论：Qwen4 precision 在 4090 上当前更快（p5k ~3.3k、p90k 4.28k prefill、35.9 decode）；要达到
+  Qwen3.6 32GB 的 1,094 tok/s 需要 ≥32GB 显存或继续做 native e2 CPU 快路（上限约为 4090 上 Qwen3.6
+  e2 的 p27 55/p5k 204，而不是 32GB 级）。详细对照见 `docs/maintainer/qwen3-vs-qwen4-35b-262k-parallel-analysis.md`。
+

@@ -32,7 +32,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools.artifact.framing import HEADER, PAYLOAD_ALIGNMENT  # noqa: E402
-from tools.artifact.layouts import encoded_size, row_split_geometry  # noqa: E402
+from tools.artifact.layouts import align_up, encoded_size, row_split_geometry  # noqa: E402
 from tools.artifact.reader import Artifact  # noqa: E402
 from tools.artifact.schema import (  # noqa: E402
     ResourceSpec,
@@ -73,30 +73,40 @@ def planes_of(shape, fmt: str, layout: str):
 def synthesize_expert_bindings(description: dict) -> int:
     """Fan a fused expert binding out into one binding per expert.
 
-    The Qwen3.5 MoE adapter writes `experts/<i>/<role>`, one binding per expert; the Qwen4Exp
-    adapter writes one binding per (layer, matrix) over a bank holding every expert's rows. Both
-    load - the binder tries the per-expert name and falls back to the fused one - but only the
-    per-expert form names the blocks this tool splits, so a fused artifact fans out first.
-
-    The ranges are exact row blocks of the same object: every expert owns `rows/experts` rows, and
-    the object's row-split layout is row-major over that block, which is what the split below
-    copies plane by plane.
+    The Qwen3.5 MoE adapter writes `experts/<i>/<role>`, one binding per expert with a `parts`
+    list; the Qwen4Exp adapter writes one simple one-object binding per (layer, matrix) over a bank
+    holding every expert's rows. Only the per-expert form names the blocks repack_experts_v3 splits,
+    so both forms fan out first. Qwen4's MTP sidecar experts are GGML q8 fused banks and stay fused
+    (this tool only splits row_split_k128_v1 objects); the main text experts are native q4_g64/q5_g64.
     """
     config = description.get("components", {}).get("text", {}).get("config", {})
     experts = int(config.get("num_experts") or 0)
     if experts <= 0:
         return 0
     bindings = description["bindings"]
+    objects = {obj["id"]: obj for obj in description.get("objects", [])}
     added = 0
     fanned: dict[str, tuple[list[str], str, str]] = {}
     for name, binding in list(bindings.items()):
         match = FUSED_EXPERT_BINDING.match(name)
         if match is None:
             continue
-        parts = binding["parts"]
-        if len(parts) != 1:
-            raise SystemExit(f"{name}: fused expert weight spans several objects")
-        begin, end = parts[0]["range"]
+        if "parts" in binding:
+            parts = binding["parts"]
+            if len(parts) != 1:
+                raise SystemExit(f"{name}: fused expert weight spans several objects")
+            begin, end = parts[0]["range"]
+            object_id = parts[0]["object"]
+        else:
+            if "object" not in binding:
+                raise SystemExit(f"{name}: fused expert weight has no object")
+            obj = objects.get(binding["object"])
+            if obj is None or len(obj.get("shape", [])) != 2:
+                raise SystemExit(f"{name}: fused expert object shape is missing")
+            begin, end = 0, int(obj["shape"][0]) * int(obj["shape"][1])
+            object_id = binding["object"]
+        if objects.get(object_id, {}).get("layout") != "row_split_k128_v1":
+            continue
         total = end - begin
         if total % experts:
             raise SystemExit(f"{name}: {total} elements do not divide into {experts} experts")
@@ -105,14 +115,12 @@ def synthesize_expert_bindings(description: dict) -> int:
         for expert in range(experts):
             per_expert = f"{match.group('prefix')}{expert}/{match.group('role')}"
             bindings[per_expert] = {
-                "parts": [{"object": parts[0]["object"],
+                "parts": [{"object": object_id,
                            "range": [begin + expert * block, begin + (expert + 1) * block]}]
             }
             names.append(per_expert)
             added += 1
         fanned[name] = (names, match.group("prefix"), match.group("role"))
-        # The fused object is split away below, so the fused binding that names it cannot survive:
-        # every reader that resolves this matrix now goes through the per-expert names.
         del bindings[name]
 
     # `uses` names parameters, so every entry that named a fused expert bank has to name the experts
@@ -202,25 +210,48 @@ def main() -> int:
                     "parts": [{"object": new_id, "range": [begin - shift, end - shift]}]
                 }
 
-    kept = [
-        ResourceSpec(obj["id"], obj["bytes"], obj["encoding"])
-        if obj["kind"] == "resource"
-        else TensorSpec(obj["id"], tuple(obj["shape"]), obj["format"], obj["layout"])
-        for obj in description["objects"]
-        if obj["id"] not in grouped
-    ]
-    planned = plan_objects(kept + specs)
+    # The official Python layout registry only knows the native NInfer formats; Qwen4 campaign
+    # artifacts also carry GGML block tensors (vision/PLE/MTP q8) that are copied untouched here.
+    # Lay the output out sequentially ourselves (256-byte object alignment, as the campaign writer
+    # used) instead of plan_objects() re-validating every kept tensor's format/layout. The directory
+    # still names the original format/layout bytes, and the writer's parse_directory does not decode
+    # them; the engine's reader remains the authority for those kept objects.
+    ALIGN = 256
+    objects_out = []
+    offset = 0
+    for obj in description["objects"]:
+        if obj["id"] in grouped:
+            continue
+        offset = align_up(offset, ALIGN)
+        kept_obj = dict(obj)
+        kept_obj["offset"] = offset
+        objects_out.append(kept_obj)
+        offset += int(obj["bytes"])
+    for spec in specs:
+        offset = align_up(offset, ALIGN)
+        size = encoded_size(spec.layout, spec.format, spec.shape)
+        objects_out.append({
+            "id": spec.id,
+            "kind": "tensor",
+            "shape": list(spec.shape),
+            "format": spec.format,
+            "layout": spec.layout,
+            "offset": offset,
+            "bytes": size,
+        })
+        offset += size
+    planned = objects_out
     print(f"objects: {len(description['objects'])} -> {len(planned)} (split {len(specs)})")
 
     directory_description = {
         "components": description["components"],
-        "objects": [obj.to_json() for obj in planned],
+        "objects": planned,
         "bindings": bindings,
         "uses": description["uses"],
         "metadata": description.get("metadata", {}),
         "provenance": description.get("provenance", {}),
     }
-    payload = planned[-1].offset + planned[-1].bytes
+    payload = offset
     if args.dry_run:
         print(f"payload bytes: {description['files'][0]['payload_bytes']} -> {payload}")
         return 0
@@ -240,15 +271,15 @@ def main() -> int:
             handle.write(HEADER.pack(MAGIC, len(encoded), uuid.uuid4().bytes))
             handle.write(encoded)
             for obj in planned:
-                handle.seek(payload_offset + obj.offset)
-                if obj.id in splits:
-                    for offset, size in splits[obj.id]:
+                handle.seek(payload_offset + int(obj["offset"]))
+                if obj["id"] in splits:
+                    for offset, size in splits[obj["id"]]:
                         for chunk in reader.iter_range(offset, size):
                             handle.write(chunk)
                 else:
-                    source = objects[obj.id]
-                    if obj.bytes != source["bytes"]:
-                        raise SystemExit(f"{obj.id}: size changed without a split")
+                    source = objects[obj["id"]]
+                    if int(obj["bytes"]) != int(source["bytes"]):
+                        raise SystemExit(f"{obj['id']}: size changed without a split")
                     for chunk in reader.iter_range(source["offset"], source["bytes"]):
                         handle.write(chunk)
             handle.flush()

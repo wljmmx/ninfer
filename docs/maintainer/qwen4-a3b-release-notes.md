@@ -290,3 +290,19 @@ fills VRAM; use the console auto-line or the precision artifact for long context
 explicit 1,048,576 restores four full-length lanes on precision at the cost of a smaller expert
 pool (measured at explicit 524,288: 33 tok/s at p27 vs ~35-36 tok/s at auto 411,968).
 
+## Qwen3.6-35B 对照检查（2026-12-15）：24GB 上为何不能照搬“并行不掉速”
+
+- 上游 Qwen3.6-35B 的 C=4/262k MTP3 数据是 **RTX 5090 32 GiB 全权重常驻**：artifact 21.23 GiB、INT8 KV、
+  实际 KV 734,336 tokens、free 1.06 GiB、aggregate decode 1,094.1 tok/s、avg batch 3.45、MTP acc 71.7%；
+  长上下文 C=1 260k decode 213 tok/s。它不是 24GB 流式方案。
+- 本机 4090 Qwen3.6-35B e2（per-expert 对象、native q4/q5）c4/262k auto no-spec 实测：pool 14,630MiB +
+  host 4,292MiB，unslotted 2,440/10,240；p27 decode 55.2 tok/s；p5k prefill 204 tok/s / TTFT 20.1s；
+  4×p20k wall 294.1s。**4090 上的 Qwen3.6 35B 也不快**；236 tok/s 需 19,456MiB 全驻留（8k）。
+- Qwen4 q4native 缺 e2 每专家布局（fused 20.1GiB 常驻 → 262k/c4 WDDM）；precision 的 GGML host-leg
+  当前在 4090 上更快（p90k 4.28k prefill / 35.9 decode；4×20k 24.7s）。
+- 试做 Qwen4 e2（`repack_experts_v3.py` 扩展 + `split.cpp` Q5_G64 CPU 路径）：实验 artifact 31,831
+  objects / 35,600,954,112 B；`NINFER_HOST_FREEZE=1` 可启动但 p27 64out 4.79s（~35 tok/s）、startup 60s，
+  q5 CPU 通用 BF16 慢，且 native e2 默认未开 freeze/prefetch；未纳入发布/控制器，归档至
+  `R:\model\_archive\qwen4_35b_a3b_e2_experimental_20261215\`。
+- 详细：`docs/maintainer/qwen3-vs-qwen4-35b-262k-parallel-analysis.md`、台账 §309。
+

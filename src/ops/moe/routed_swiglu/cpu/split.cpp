@@ -98,6 +98,9 @@ struct Matrix {
 int code_bits(QType format) {
     switch (format) {
     case QType::Q4_G64_FP16: return 4;
+    // Qwen4 q4native / e2 keeps the down matrix at Q5 (the upstream quant choice); Qwen3.6 e2's
+    // gate_up/down CPU form already supported Q5, but this split gate/up/down form only had 4/6.
+    case QType::Q5_G64_FP16: return 5;
     case QType::Q6_G64_FP16: return 6;
     default:
         throw std::invalid_argument(
@@ -975,6 +978,9 @@ void run_expert(Work& w, Scratch& s, const CpuWorkerContext* worker,
         } else if (w.gate_bits == 4) {
             row_all_tokens<4>(gate_row, w.hidden, s.inputs.data(), count, s.gate.data());
             row_all_tokens<4>(up_row, w.hidden, s.inputs.data(), count, s.up.data());
+        } else if (w.gate_bits == 5) {
+            row_all_tokens<5>(gate_row, w.hidden, s.inputs.data(), count, s.gate.data());
+            row_all_tokens<5>(up_row, w.hidden, s.inputs.data(), count, s.up.data());
         } else {
             row_all_tokens<6>(gate_row, w.hidden, s.inputs.data(), count, s.gate.data());
             row_all_tokens<6>(up_row, w.hidden, s.inputs.data(), count, s.up.data());
@@ -1063,6 +1069,8 @@ void run_expert(Work& w, Scratch& s, const CpuWorkerContext* worker,
         } else if (false) { /* four-bit down arm retired on this artifact */
             row_all_tokens_q4_q8(down_row, w.intermediate, s.down_even.data(), s.down_odd.data(),
                                  s.down_sum.data(), s.q6_scale.data(), count, s.down.data());
+        } else if (w.down_bits == 5) {
+            row_all_tokens<5>(down_row, w.intermediate, s.activations.data(), count, s.down.data());
         } else if (w.down_bits == 6) {
             row_all_tokens<6>(down_row, w.intermediate, s.activations.data(), count, s.down.data());
         } else {
