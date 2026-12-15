@@ -11075,3 +11075,10 @@ CPU/GPU 同步改，parity 单测仍过。2048 distinct blocks/n_slots=2048 全 
 `resolve_serial 0.674 ms`（旧 80.297ms）、`upload 3.232ms/13.79GB/s`；plan ok / resolve upload
 parity exit 0。仍无 qsa_layer/引擎接线、无独立长文实测，goal active。
 
+### 313.11 10 层×4 lane per-step 预算实测（round 12）
+
+新增 10 层 QSA 层（每层 2048 distinct blocks、2,176B block slice、10 次 reset+resolve_step）基准：
+**9.595 ms/step**（resolve_serial 0.666ms/层×10≈6.6ms + upload 44.6MB≈3.2ms）。目标 120–180 tok/s
+预算 5.5–8.3ms，尚未计 attention/experts ⇒ 单线程逐层 resolve 不达标；必须并行/grouped resolve
+（或双缓冲重叠+并行）把 resolve 降至 1–2ms。serial oracle/parity 保留；目标未达成、goal active。
+

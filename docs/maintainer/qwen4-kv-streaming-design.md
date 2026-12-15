@@ -214,3 +214,17 @@ collection parity，再测 10 层/步的实际 resolve+upload 时间。
 - 结论：在单线程 oracle 上 resolve 不再是瓶颈；但性能版本仍需并行化 10 层×4 lane 的 resolve，
   并需把 host 权威 KV 池接入 qsa_prepare/sparse_gqa。当前仍未接入模型，goal active。
 
+## 14. round 12：10 层×4 lane 的每步 resolve+upload 预算实测
+
+benchmark（`test_qsa_kv_stream_resolve.cu`）：10 个 QSA 层，每层 2048 distinct selected blocks
+（4 lane×512），每层 block slice 2,176B，每步 10 次 `kv_stream_resolve_step`（serial resolve +
+并行上传；每次先 reset 冷态），10 次平均：
+
+- **`10-layer 4-lane step: 9.595 ms`**（其中 resolve_serial 2048 blocks ≈0.666ms/层×10≈6.6ms，
+  upload 44.6MB≈3.2ms）；
+- 目标 120–180 tok/s 单步预算 5.5–8.3ms：**当前连 resolve+upload 都超 120 的 8.3ms 预算**，还没算
+  attention/experts。若把 upload 与下一层 resolve 双缓冲重叠，约 6.7ms，再叠加 attention/expert
+  时间仍会超目标。结论：**下一步必须把 resolve 并行化/合并成一次 kernel，不能沿用单线程 oracle
+  按层串行**（或至少 grouped 多 lane/层 resolve + 重叠上传，目标把 resolve 总成本压到 1–2ms）。
+- 实测开销分布是后续并行核的验收基线：10 层总 resolve+upload 9.595ms。
+

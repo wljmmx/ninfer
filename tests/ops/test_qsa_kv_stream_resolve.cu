@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cstdio>
 #include <vector>
+#include <memory>
 #include <cstdint>
 
 using namespace ninfer::ops::detail::qsa;
@@ -143,6 +144,33 @@ int main() {
         CK(cudaMemcpy(slots.data(), st.slots(), slots.size(), cudaMemcpyDeviceToHost));
         for (int b : {2,5,9,17,3}) { int slot = hpt[b]; assert(slot >= 0); for (int i=0;i<128;++i) assert(slots[slot*128+i]==hp.block(b)[i]); }
         cudaFree(di); cudaFree(dc);
+    }
+    // round 12: realistic all-10-QSA-layer per-step budget at c=4: each layer has 2048 distinct
+    // selected blocks (4 x 512) of its own 2,176B per-layer K/V slice -> 10 resolve_steps.
+    {
+        const int nlayers = 10, nb = 2048, ns = 2048; const std::uint64_t lb = 2176;
+        std::vector<std::unique_ptr<KvStreamHostPool>> hp; std::vector<std::unique_ptr<KvStreamDeviceState>> st;
+        for (int l = 0; l < nlayers; ++l) { hp.push_back(std::make_unique<KvStreamHostPool>(nb, lb)); st.push_back(std::make_unique<KvStreamDeviceState>(nb, ns, lb)); }
+        std::vector<std::int32_t> ids(nb), counts = {nb};
+        for (int i = 0; i < nb; ++i) ids[i] = i;
+        int32_t *di=nullptr,*dc=nullptr; CK(cudaMalloc(&di,nb*4)); CK(cudaMalloc(&dc,4));
+        CK(cudaMemcpy(di,ids.data(),nb*4,cudaMemcpyHostToDevice)); CK(cudaMemcpy(dc,counts.data(),4,cudaMemcpyHostToDevice));
+        cudaEvent_t e0,e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+        // warm once, then reset device states (host patterns are arbitrary) and time 20 steps.
+        for (int l = 0; l < nlayers; ++l) kv_stream_resolve_step(*st[l], *hp[l], di, dc, 1, nb, 1, 0);
+        CK(cudaDeviceSynchronize());
+        for (int l = 0; l < nlayers; ++l) st[l]->reset(nullptr);
+        CK(cudaDeviceSynchronize());
+        CK(cudaEventRecord(e0));
+        const int reps = 10;
+        for (int r = 0; r < reps; ++r) {
+            for (int l = 0; l < nlayers; ++l) st[l]->reset(nullptr);
+            for (int l = 0; l < nlayers; ++l) kv_stream_resolve_step(*st[l], *hp[l], di, dc, 1, nb, r + 2, 0);
+        }
+        CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+        float layer_ms=0; CK(cudaEventElapsedTime(&layer_ms,e0,e1)); layer_ms/=reps;
+        std::printf("10-layer 4-lane step (2048 blocks/layer x 2176B): %.3f ms\n", layer_ms);
+        cudaEventDestroy(e0); cudaEventDestroy(e1); cudaFree(di); cudaFree(dc);
     }
     std::puts("qsa_kv_stream_resolve_serial: ok (upload parity)");
     return 0;
