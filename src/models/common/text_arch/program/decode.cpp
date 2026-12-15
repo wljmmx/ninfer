@@ -78,6 +78,8 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
             tokens,
             std::span<const std::int32_t>(state.host_ingress.tokens.data(),
                                           static_cast<std::size_t>(batch_size)),
+            std::span<const std::int32_t>(state.host_ingress.cache_positions.data(),
+                                          static_cast<std::size_t>(batch_size)),
             cache_positions, rope_positions, kv_rows, state_sources, state_destinations, envelope,
             hidden, logits);
         const auto phase_c = std::chrono::steady_clock::now();

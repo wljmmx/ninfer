@@ -165,6 +165,7 @@ public:
                                                    VisionPrefillSession& vision,
                                                    bool finalize_at_end, DFlashFeatureSink& sink);
     void ordinary_decode_batch(const Tensor& ids, std::span<const std::int32_t> host_ids,
+                               std::span<const std::int32_t> host_cache_positions,
                                const Tensor& cache_positions,
                                const Tensor& rope_positions, const Tensor& kv_table_rows,
                                const Tensor& linear_state_source_slots,
@@ -431,6 +432,9 @@ private:
     std::span<const std::int32_t> active_linear_state_source_slots_host_{};
     std::span<const std::int32_t> active_linear_state_destination_slots_host_{};
     std::span<const std::int32_t> active_valid_columns_host_{};
+    // Ordinary decode's host ingress already carries this batch's cache positions; expose it for
+    // QSA host-tier conservative pre-pin without a per-layer device readback.
+    std::span<const std::int32_t> active_qsa_positions_host_{};
     GdnStateAction gdn_state_action_          = GdnStateAction::UpdateInPlace;
     const GdnReplayRecords* replay_records_   = nullptr;
     std::int64_t prefill_split_frontier_      = -1;
@@ -470,5 +474,4 @@ private:
 };
 
 } // namespace ninfer::models::text_arch::execution
-
 

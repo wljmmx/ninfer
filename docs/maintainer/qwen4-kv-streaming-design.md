@@ -1160,3 +1160,22 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - 仍待：decode (active_qsa_visible_tokens_=0) 仍走 host-driven upload 同步路径，decode约60–69tok/s；
   visible范围超过window的更大上下文（如c4 >32k tokens）会落回慢 fallback；c8/1m生成未测；
   需要扩大/分层window或device-staged upload，才能把1m全段/长稳做到≥100tok/s。
+
+## 62. round 59：decode 主机位置元数据接入，decode tier prepare 从47ms→0.3ms
+
+- `TextContext::ordinary_decode_batch` 新增 `host_cache_positions` span（decode.cpp 从
+  `state.host_ingress.cache_positions` 取 batch 前缀），内部绑定到新成员
+  `active_qsa_positions_host_`。
+- qsa_layer tier prepare：width==1 且 host positions 可用时，直接取 max(p+1) 为
+  `pass_visible_host`（不再每层 D2H readback positions/valid/table_rows）；若
+  `table_rows*ceil(visible/4)<=window_blocks`，decode/prefill 都走保守预pin + GPU window upload
+  的 direct 路径，不再 host-driven sync。
+- 实测 c4/1m/no-graph、4路约2k-token prompt（NINFER_QSA_HOST_TIER_STATS=1）：
+  全部 **290条 prepare 都是 direct=1**；decode 每条 token 的 prepare total
+  **0.25–0.37ms/layer**（此前 host-driven 峰值/均值高至47ms/layer）；4条请求输出4，
+  decode 69.9–115.6 tok/s，prefill1.10–1.17k tok/s。
+- 同16k prompt复测波动大（一次17.5s快，一次59.8s、prefill1.0–1.2k、decode37–46），
+  说明 host-tier direct 性能受主机/文件映射状态影响明显；还不能宣称稳定。
+- 当前 fast path 仅当 `table_rows*ceil(visible/4)<=window_blocks`（c4 262k需 window约1M blocks、
+  c8 262k需2M blocks，远超当前32768）；超出仍走旧 host-driven慢路径。下一步需扩大/分层
+  window或改变pin粒度，并做重复基准；c8/1m生成性能未测。

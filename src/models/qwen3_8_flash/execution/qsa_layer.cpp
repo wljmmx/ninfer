@@ -318,7 +318,14 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
         if (stream_layer->tiered()) {
             const auto tier_t0 = std::chrono::steady_clock::now();
             auto* tier = stream_layer->host_tier.get();
-            const int pass_visible_host = active_qsa_visible_tokens_;
+            int pass_visible_host = active_qsa_visible_tokens_;
+            if (width == 1 &&
+                active_qsa_positions_host_.size() >= static_cast<std::size_t>(batch)) {
+                for (int b = 0; b < batch; ++b) {
+                    const int p = active_qsa_positions_host_[static_cast<std::size_t>(b)];
+                    if (p >= 0) pass_visible_host = std::max(pass_visible_host, p + 1);
+                }
+            }
             const std::uint64_t visible_blocks =
                 pass_visible_host > 0 ? (static_cast<std::uint64_t>(pass_visible_host) + 3) / 4 : 0;
             const std::uint64_t total_rows = stream_runtime->table_rows();
