@@ -11021,3 +11021,11 @@ page_table/slot_block/miss lists/hits/overflow；构建通过，运行 `qsa_kv_s
 （exit 0）。仍是单线程 correctness oracle，未接 host 4-token KV pool / 异步上传 / qsa_layer；目标
 未达成、goal active。
 
+### 313.4 host block → device slot 上传 parity（round 5）
+
+`kv_stream.{h,cu}` 加 `kv_stream_upload_missed`（UVA pinned/mapped host block pool 的 device view →
+device slots；按 miss_block/miss_slot 复制 block_bytes，单线程 reference）。`test_qsa_kv_stream_resolve.cu`
+用 `cudaHostAllocMapped` 64×256B + slots 验证 4 个 miss block 40..43 的 slot 字节与 host pattern
+完全一致；构建通过，运行 `qsa_kv_stream_resolve_serial: ok (upload parity)`（exit 0）。仍未接引擎
+host 4-token pool、qsa_prepare/qsa_layer/CLOCK 性能核，目标未达成、goal active。
+

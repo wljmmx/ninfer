@@ -95,3 +95,32 @@ void kv_stream_resolve_serial(const KvStreamDeviceMap& map, const std::int32_t* 
 }
 
 } // namespace ninfer::ops::detail::qsa
+
+namespace ninfer::ops::detail::qsa {
+namespace {
+
+__global__ void kv_stream_upload_missed_kernel(KvStreamDeviceMap map,
+                                               const std::uint8_t* host_blocks_device,
+                                               std::uint8_t* device_slots,
+                                               std::uint64_t block_bytes) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) { return; }
+    const std::int32_t misses = map.ctl[2];
+    for (int k = 0; k < misses; ++k) {
+        const std::int32_t block = map.miss_block[k];
+        const std::int32_t slot  = map.miss_slot[k];
+        const auto* src = host_blocks_device + std::uint64_t(block) * block_bytes;
+        auto* dst = device_slots + std::uint64_t(slot) * block_bytes;
+        for (std::uint64_t i = 0; i < block_bytes; ++i) { dst[i] = src[i]; }
+    }
+}
+
+} // namespace
+
+void kv_stream_upload_missed(const KvStreamDeviceMap& map, const std::uint8_t* host_blocks_device,
+                             std::uint8_t* device_slots, std::uint64_t block_bytes,
+                             cudaStream_t stream) {
+    kv_stream_upload_missed_kernel<<<1, 1, 0, stream>>>(map, host_blocks_device, device_slots,
+                                                       block_bytes);
+}
+
+} // namespace ninfer::ops::detail::qsa

@@ -29,4 +29,12 @@ void kv_stream_resolve_serial(const KvStreamDeviceMap& map, const std::int32_t* 
                               const std::int32_t* counts, std::int32_t n_q, std::int32_t cap,
                               std::int32_t stamp, cudaStream_t stream);
 
+// Upload the missed 4-token blocks produced by `kv_stream_resolve_serial` into the slots the same
+// call chose. `host_blocks_device` is the device-side (UVA) view of the pinned host block pool;
+// `device_slots` is `n_slots * block_bytes`. The copy is issued on `stream` after the resolve, so
+// it must be called on that stream before any attention reads the slots. One-thread reference copy
+// (correctness/perf baseline); a coalesced copy replaces it once parity is locked.
+void kv_stream_upload_missed(const KvStreamDeviceMap& map, const std::uint8_t* host_blocks_device,
+                             std::uint8_t* device_slots, std::uint64_t block_bytes, cudaStream_t stream);
+
 } // namespace ninfer::ops::detail::qsa

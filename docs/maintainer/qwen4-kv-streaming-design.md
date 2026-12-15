@@ -120,3 +120,17 @@ K/V 约 21,760B）：512 blocks × 21,760B ≈ **11.1 MB/query/step**；4 lane �
   qsa_layer indexer→sparse_gqa 接线和真实模型压测仍未实现。下一步把 serial kernel 换成并行
   mark/claim/CLOCK + 从 pinned host 拷贝 missed blocks，并在单层 harness 对照本 oracle。
 
+## 7. round 5：pinned/mapped host 4-token block → device slot 上传 + parity
+
+- `kv_stream.h/cu` 新增 `kv_stream_upload_missed(map, host_blocks_device, device_slots, block_bytes,
+  stream)`：在 resolve 同一 stream 之后，单线程 reference kernel 读 `ctl[2]` misses，按
+  `miss_block[k]` 从 pinned/mapped（UVA）host block pool 的 device view 复制 `block_bytes` 到
+  `device_slots[miss_slot[k]]`。用于先验证 host 权威 KV block → 设备 slot 的数据通路。
+- 单测 `test_qsa_kv_stream_resolve.cu` 追加：`cudaHostAllocMapped` 64×256B host blocks、`cudaHostGetDevicePointer`
+  device view、`cudaMalloc` n_slots×256B slots；resolve 选 4 个 miss block 40..43 后调用 upload，
+  同步后断言每个 slot 的内容与对应 host block 的 256B pattern 完全一致。构建通过，运行
+  `qsa_kv_stream_resolve_serial: ok (upload parity)`（exit 0）。
+- 仍是单线程 reference copy，不是性能版本；host 池的 CUDA 分配/engine `PagedKVCache` 接线、
+  `qsa_prepare` 写 host / resident 写 slot、`qsa_layer` 的 indexer→resolve→sparse_gqa 接线仍未
+  实现；目标未达成、goal active。
+

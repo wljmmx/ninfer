@@ -54,6 +54,33 @@ int main() {
     if(run_step({{1,2,4,5,6,8,10,11,12,13,14,15,16,17}},3,false)!=0) return 2;
     if(run_step({{0,1,2,3,4,5,6,7,8,9,10,11}},4,false)!=0) return 2;
     if(run_step({{0,20,21,22,23,24,25,26,27,28,29,30,31,32}},5,true)!=0) return 2;
-    std::puts("qsa_kv_stream_resolve_serial: ok");
+    // round 5: pinned/mapped host 4-token block upload for the last non-overflow step.
+    constexpr int kBlockBytes = 256;
+    std::uint8_t* h_blocks = nullptr; std::uint8_t* d_blocks_view = nullptr; std::uint8_t* d_slots = nullptr;
+    CK(cudaHostAlloc(&h_blocks, std::size_t(n_blocks) * kBlockBytes, cudaHostAllocMapped));
+    CK(cudaHostGetDevicePointer((void**)&d_blocks_view, h_blocks, 0));
+    for (int b = 0; b < n_blocks; ++b) for (int i = 0; i < kBlockBytes; ++i) h_blocks[b * kBlockBytes + i] = std::uint8_t((b * 37 + i) & 0xFF);
+    CK(cudaMalloc(&d_slots, std::size_t(n_slots) * kBlockBytes));
+    CK(cudaMemset(d_slots, 0xEE, std::size_t(n_slots) * kBlockBytes));
+    // step with misses: blocks 40..43, slots pre-filled pattern per CPU plan
+    const int stamp = 6;
+    std::vector<int32_t> ids = {40, 41, 42, 43, 43}, counts = {5};
+    int32_t *d_ids = nullptr, *d_cnt = nullptr;
+    CK(cudaMalloc(&d_ids, 5 * 4)); CK(cudaMalloc(&d_cnt, 4));
+    CK(cudaMemcpy(d_ids, ids.data(), 5 * 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(d_cnt, counts.data(), 4, cudaMemcpyHostToDevice));
+    kv_stream_resolve_serial(map, d_ids, d_cnt, 1, 5, stamp, 0);
+    kv_stream_upload_missed(map, d_blocks_view, d_slots, kBlockBytes, 0);
+    CK(cudaDeviceSynchronize());
+    cudaFree(d_ids); cudaFree(d_cnt);
+    std::vector<std::uint8_t> hts(std::size_t(n_slots) * kBlockBytes);
+    std::vector<std::int32_t> hpt(n_blocks);
+    CK(cudaMemcpy(hts.data(), d_slots, hts.size(), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(hpt.data(), d_pt, n_blocks * 4, cudaMemcpyDeviceToHost));
+    for (int b = 40; b <= 43; ++b) {
+        int slot = hpt[b]; assert(slot >= 0);
+        for (int i = 0; i < kBlockBytes; ++i) assert(hts[slot * kBlockBytes + i] == std::uint8_t((b * 37 + i) & 0xFF));
+    }
+    cudaFreeHost(h_blocks); cudaFree(d_slots);
+    std::puts("qsa_kv_stream_resolve_serial: ok (upload parity)");
     return 0;
 }

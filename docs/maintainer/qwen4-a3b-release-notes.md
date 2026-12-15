@@ -401,3 +401,10 @@ step-by-step against the CPU `KvStreamPlanner` on 5 steps; test passes
 (`qsa_kv_stream_resolve_serial: ok`, exit 0). Serial correctness reference only: no host 4-token KV
 pool, async upload, qsa_layer wiring, or independent-lane throughput test yet; goal active.
 
+## KV-stream host-block upload slice (2026-12-15 round 5)
+
+Added `kv_stream_upload_missed` (pinned/mapped UVA host 4-token blocks → device slot array) and
+extended the resolve parity test with a 4-block upload content check; test passes
+(`qsa_kv_stream_resolve_serial: ok (upload parity)`). Still a single-thread reference copy, not wired
+into the engine; independent-lane target remains unmet and goal active.
+
