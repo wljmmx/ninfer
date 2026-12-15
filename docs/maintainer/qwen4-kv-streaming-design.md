@@ -595,3 +595,22 @@ streamed sparse_gqa/indexer/prepare 分支（或完整实现上述动态 packing
   输出各 16 tokens 正常（无 503/400/CUDA 错误），总计 41–43s。`[qsa-stream]` 内存账同前
   （host 1785MiB/slots680MiB/index210MiB，KV 5376/5376 all resident）。
   本轮未做 1h soak、长 decode 的性能根因仍未拆解；goal 仍 active，不能称生产可用。
+
+## 32. round 31：decode resolver 再优化到 <0.02 ms/层；长 decode 仍 95–99 tok/s（2026-12-15 19:33–19:41）
+
+加 `NINFER_QSA_STREAM_TIMING` 分开测 resolve/upload/attention（env-gated，只读诊断）后发现：
+parallel resolver 首版长上下文仍约 **0.33–0.41ms/层**（upload 仅 0.006–0.04ms，attention ~0.05–0.07ms），
+根因是 pass1 只按 query 并行——T=1/B=4 decode 时只有 4 个线程各自串行扫 512 ids。两处修改：
+
+1. pass1 展平 `n_q*cap` 个物化 id 到 256 线程（每个线程约 8 ids），partial tail 单独并行遍历 q；
+2. victim selection 不再做两遍 O(n_slots) CLOCK 全表扫描/清除 second-chance，而是从 hand
+   并行取前 `absent` 个未被本步保护且已存在的 slot，取够即停（一次遍历通常几十项）；
+   slot 的最终数据/映射一致性不变，overflow 仍不改 map，resolver test 仍 PASS。
+
+`NINFER_QSA_STREAM_TIMING` 实测长上下文 decode：resolve **0.009–0.016ms/层**、upload
+**0.006–0.012ms/层**，gqa 总计约 0.08–0.12ms/层（含 attention 0.05–0.09ms）。q4native
+4 lane、77–85k token 长文、`max-new=64` 干净测（不启 timing）：
+TTFT **40.6/41.1/42.9/42.9s**，prefill **7.52–7.70k tok/s**，decode **95.2/96.8/99.4/99.4 tok/s**。
+较上一版 16-token 的 79.5–80.2 有明显提升，但**全部仍低于 per-lane ≥120**；该 4 lane
+长上下文稳态 decode 仍未达标，1h soak 未跑。注意同机旧 paged 路径在自动 admission 下只能
+同时跑 2 lane 长文（117–127 tok/s），不能直接作为 4 lane 120 的对比臂。

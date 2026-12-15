@@ -407,14 +407,54 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
         // attention result the dense arm computes with sigmoid_mul.
         const Tensor gated_query = gate_flat.view({head_dim, query_hd, width, batch});
         if (streamed) {
-            ops::detail::qsa::kv_stream_resolve_qsa_step(
-                *stream_layer->state, *stream_layer->host,
-                static_cast<const std::int32_t*>(selected.block_ids.data),
-                static_cast<const std::int32_t*>(selected.block_counts.data),
-                static_cast<const std::int32_t*>(batch_view.positions.data),
-                static_cast<const std::int32_t*>(batch_view.valid_columns.data),
-                static_cast<const std::int32_t*>(batch_view.table_rows.data), width, batch,
-                stream_runtime->blocks_per_row(), selection_blocks, s);
+            static const bool stream_timing =
+                std::getenv("NINFER_QSA_STREAM_TIMING") != nullptr;
+            cudaEvent_t resolve_begin = nullptr, resolve_mid = nullptr, resolve_end = nullptr;
+            if (stream_timing) {
+                (void)cudaEventCreate(&resolve_begin);
+                (void)cudaEventCreate(&resolve_mid);
+                (void)cudaEventCreate(&resolve_end);
+                (void)cudaEventRecord(resolve_begin, s);
+            }
+            if (stream_timing) {
+                const auto map = stream_layer->state->map();
+                ops::detail::qsa::kv_stream_resolve_qsa_serial(
+                    map, static_cast<const std::int32_t*>(selected.block_ids.data),
+                    static_cast<const std::int32_t*>(selected.block_counts.data),
+                    static_cast<const std::int32_t*>(batch_view.positions.data),
+                    static_cast<const std::int32_t*>(batch_view.valid_columns.data),
+                    static_cast<const std::int32_t*>(batch_view.table_rows.data), width, batch,
+                    stream_runtime->blocks_per_row(), selection_blocks, s);
+                (void)cudaEventRecord(resolve_mid, s);
+                ops::detail::qsa::kv_stream_upload_missed(
+                    map, stream_layer->host->device_view(), stream_layer->state->slots(),
+                    stream_layer->host->block_bytes(), s);
+                (void)cudaEventRecord(resolve_end, s);
+                (void)cudaEventSynchronize(resolve_end);
+                float resolve_ms = 0.0f, upload_ms = 0.0f;
+                (void)cudaEventElapsedTime(&resolve_ms, resolve_begin, resolve_mid);
+                (void)cudaEventElapsedTime(&upload_ms, resolve_mid, resolve_end);
+                std::int32_t ctl[5]{};
+                (void)cudaMemcpy(ctl, map.ctl, sizeof(ctl), cudaMemcpyDeviceToHost);
+                std::fprintf(stderr,
+                             "[qsa-stream-t] layer=%d resolve=%.3f ms upload=%.3f ms misses=%d "
+                             "hits=%d overflow=%d\n",
+                             fidx, static_cast<double>(resolve_ms),
+                             static_cast<double>(upload_ms), ctl[2], ctl[4], ctl[3]);
+                std::fflush(stderr);
+                (void)cudaEventDestroy(resolve_begin);
+                (void)cudaEventDestroy(resolve_mid);
+                (void)cudaEventDestroy(resolve_end);
+            } else {
+                ops::detail::qsa::kv_stream_resolve_qsa_step(
+                    *stream_layer->state, *stream_layer->host,
+                    static_cast<const std::int32_t*>(selected.block_ids.data),
+                    static_cast<const std::int32_t*>(selected.block_counts.data),
+                    static_cast<const std::int32_t*>(batch_view.positions.data),
+                    static_cast<const std::int32_t*>(batch_view.valid_columns.data),
+                    static_cast<const std::int32_t*>(batch_view.table_rows.data), width, batch,
+                    stream_runtime->blocks_per_row(), selection_blocks, s);
+            }
             const ops::QsaSparseGqaStreamCache stream_gqa{
                 stream_runtime->storage(),
                 stream_runtime->kv_heads(),

@@ -170,30 +170,41 @@ __global__ __launch_bounds__(256) void kv_stream_resolve_qsa_parallel_kernel(
     const int n_blocks = map.n_blocks, n_slots = map.n_slots;
     const int n_q = tokens * batch;
 
-    // Pass 1: deduplicate ids with atomic exchange on seen_stamp; mark hits and emit bounded misses.
-    for (int q = tid; q < n_q; q += blockDim.x) {
+    // Pass 1: flatten query-major ids across all threads. One thread per query made T=1/B=4 decode
+    // process all 2048 selections in four threads (~0.33ms/layer); flattening leaves ~8 ids/thread.
+    const auto visit_global = [&](std::int64_t id) {
+        if (id < 0 || id >= n_blocks) return;
+        if (atomicExch(map.seen_stamp + id, stamp) == stamp) return;
+        const std::int32_t slot = map.page_table[id];
+        if (slot >= 0) {
+            map.slot_stamp[slot] = stamp;
+            map.slot_ref[slot] = 1;
+            atomicAdd(&s_hits, 1);
+        } else {
+            const int index = atomicAdd(&s_absent, 1);
+            if (index < n_slots) map.miss_block[index] = static_cast<std::int32_t>(id);
+        }
+    };
+    const int total_ids = n_q * cap;
+    for (int item = tid; item < total_ids; item += blockDim.x) {
+        const int q = item / cap, i = item % cap;
+        if (i >= counts[q]) continue;
         const int b = q / tokens, t = q % tokens;
         if (t >= valid[b]) continue;
         const std::int64_t base = std::int64_t(table_rows[b]) * blocks_per_row;
-        const auto visit = [&](std::int64_t logical) {
-            if (logical < 0 || logical >= blocks_per_row) return;
-            const std::int64_t id = base + logical;
-            if (id < 0 || id >= n_blocks) return;
-            if (atomicExch(map.seen_stamp + id, stamp) == stamp) return;
-            const std::int32_t slot = map.page_table[id];
-            if (slot >= 0) {
-                map.slot_stamp[slot] = stamp;
-                map.slot_ref[slot] = 1;
-                atomicAdd(&s_hits, 1);
-            } else {
-                const int index = atomicAdd(&s_absent, 1);
-                if (index < n_slots) map.miss_block[index] = static_cast<std::int32_t>(id);
-            }
-        };
+        const std::int64_t logical = ids[item];
+        if (logical >= 0 && logical < blocks_per_row)
+            visit_global(base + logical);
+    }
+    // Partial tail blocks are one per live query (never part of the indexer's selected ids).
+    for (int q = tid; q < n_q; q += blockDim.x) {
+        const int b = q / tokens, t = q % tokens;
+        if (t >= valid[b]) continue;
         const int p = positions[q];
-        if (((p + 1) & 3) != 0) visit(p >> 2);
-        const int count = counts[q];
-        for (int i = 0; i < count; ++i) visit(ids[std::int64_t(q) * cap + i]);
+        if (((p + 1) & 3) == 0) continue;
+        const std::int64_t logical = p >> 2;
+        if (logical < 0 || logical >= blocks_per_row) continue;
+        visit_global(std::int64_t(table_rows[b]) * blocks_per_row + logical);
     }
     __syncthreads();
     if (tid == 0) map.ctl[0] = stamp;
@@ -207,33 +218,21 @@ __global__ __launch_bounds__(256) void kv_stream_resolve_qsa_parallel_kernel(
         return;
     }
 
-    // Pass 2: build the unprotected CLOCK candidate order once, in parallel. Pass 0 queues free/ref0
-    // slots and clears ref1 (second chance); pass 1 queues those former ref1 slots.
-    for (int s = tid; s < n_slots; s += blockDim.x) {
+    // Pass 2: collect only the `absent` unprotected victims needed this step, in parallel from the
+    // hand, then stop. This replaces the old O(2*n_slots) scan and avoids tens of thousands of
+    // shared atomics on a 32768-slot pool; a victim not selected this step is not protected by it
+    // and its second-chance bit is irrelevant once it is chosen.
+    const int hand = s_hand;
+    for (int scanned = 0; scanned < n_slots; scanned += blockDim.x) {
+        if (s_candidates >= absent) break;
+        const int s = (hand + tid + scanned) % n_slots;
         if (map.slot_stamp[s] == stamp) continue;
-        if (map.slot_ref[s] == 0) {
-            if (atomicCAS(map.slot_ref + s, 0, 2) == 0) {
-                const int index = atomicAdd(&s_candidates, 1);
-                if (index < n_slots) map.miss_slot[index] = s;
-            }
-        } else {
-            map.slot_ref[s] = 0;
-        }
-    }
-    __syncthreads();
-    for (int s = tid; s < n_slots; s += blockDim.x) {
-        if (map.slot_stamp[s] == stamp) continue;
-        if (map.slot_ref[s] != 2) {
-            const int index = atomicAdd(&s_candidates, 1);
-            if (index < n_slots) map.miss_slot[index] = s;
-        }
+        const int index = atomicAdd(&s_candidates, 1);
+        if (index < n_slots) map.miss_slot[index] = s;
     }
     __syncthreads();
     const int candidates = s_candidates;
     if (candidates < absent) {
-        for (int s = tid; s < n_slots; s += blockDim.x) {
-            if (map.slot_stamp[s] != stamp && map.slot_ref[s] == 2) map.slot_ref[s] = 0;
-        }
         if (tid == 0) {
             map.ctl[1] = s_hand;
             map.ctl[2] = 0;
@@ -255,9 +254,6 @@ __global__ __launch_bounds__(256) void kv_stream_resolve_qsa_parallel_kernel(
         map.slot_stamp[victim] = stamp;
     }
     __syncthreads();
-    for (int s = tid; s < n_slots; s += blockDim.x) {
-        if (map.slot_stamp[s] != stamp && map.slot_ref[s] == 2) map.slot_ref[s] = 0;
-    }
     if (tid == 0) {
         map.ctl[1] = absent > 0 ? (map.miss_slot[absent - 1] + 1) % n_slots : s_hand;
         map.ctl[2] = absent;

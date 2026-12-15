@@ -11255,3 +11255,17 @@ run 一致（`6e76195a93fd4588`/`5d16dc83b86a8de9`/`5e28d5990f1b9991`/`22ca126d1
 max_context=86016, kv-capacity=344064, slots=32768）：TTFT 39.9/40.9/42.7/42.8s，每请求
 prefill **7.53–7.75k tok/s**（达到≥6k），decode **79.5–80.2 tok/s**（仍低于 per-lane≥120），
 各输出16 tokens 正常、无错误；1h soak 未跑，仍不可称生产可用。
+
+### 313.30 resolver 再优化（展平 ids + 单遍取 victim）；长 decode 95–99 tok/s（round 31）
+
+`NINFER_QSA_STREAM_TIMING` 分拆显示首版 parallel resolver 长上下文 0.33–0.41ms/层（upload
+仅 0.006–0.04ms、attention 0.05–0.07ms）：T=1/B=4 时 pass1 仅 4 线程各串行扫 512 ids。
+改为展平 `n_q*cap` 到 256 线程（~8 ids/thread）+ tail 单独遍历；victim selection 改为从 hand
+并行取前 absent 个未保护 slot 即停，去掉两遍 O(n_slots) 全表 + second-chance 标记。
+`ninfer_qsa_kv_stream_qsa_resolve_test` 与全部 streamed layer/GQA/prepare/indexer tests 仍 PASS。
+实测长上下文 decode resolve **0.009–0.016ms/层**、upload 0.006–0.012ms/层。
+
+q4native 4 lane、76,968/78,004/85,421/84,047-token prompts、`max-new=64`：
+TTFT 40.6/41.1/42.9/42.9s，prefill **7.52–7.70k tok/s**（≥6k），decode
+**95.2/96.8/99.4/99.4 tok/s**（仍 < per-lane ≥120）；无错误。旧 paged 对比臂在 auto admission
+仅同时跑 2 个长 lane：decode 117–127 tok/s，不能作为 4 lane 同条件。1h soak 未跑，goal active。
