@@ -11481,3 +11481,11 @@ max-new64：startup6.03s、TTFT50.0–53.4s、prefill5.12–7.54k、decode
 index640MiB，KV16384/16384 resident/runtime741.1MiB/free2.21GiB。此前fair4×84k(maxctx86016)
 稳态94.9–95.3，说明64-token测量/不同prompt有5–10%波动，c4≥100仍需重复和长稳验证；
 c8/32k75.8–77.1仍低；1m host paging与c8长稳未解；DFlash2 k6单路≥200，MTP仍低/默认strict FATAL。
+
+### 313.48 round48：c4复测99.5/98.6/104.8/107.4，per-lane≥100不稳定
+
+同c4/maxctx262144/kv1048576/slots32768/no-spec同4prompt(max-new64)第二次：
+startup6.53s、TTFT40.8–43.2s、prefill7.47–7.67k、decode99.5/98.6/104.8/107.4tok/s（lane0/1<100，
+平均~102.6）；total43.5–43.8s、KV16384/16384、runtime741.1MiB。结合前次102.7–106.2与
+fair84k的94.9–95.3，c4在95–107波动，不能声称稳定≥100。需查host调度波动并做长稳统计；
+1m host paging仍未做。

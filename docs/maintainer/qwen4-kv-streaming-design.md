@@ -979,3 +979,14 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   测试才能作为稳定达标结论，当前只能记录「本次达标」。
 - c8/32k仍75.8–77.1未达；c8@262k~1m长稳与host paging/1m仍未解决；spec/DFlash2单路≥200
   仍只有DFlash2 k6（4k362.3/78k212.7），MTP仍低/默认strict FATAL。
+
+## 51. round 48：c4 复测 99.5/98.6/104.8/107.4—— lane波动使≥100仍不稳定
+
+- 同 c4/maxctx262144/kv1048576/slots32768/no-spec、同4 prompt（76,968/78,004/85,421/84,047）、
+  max-new64第二次运行：startup6.53s；TTFT40.8–43.2s（比上一次50–53s快，说明host负载波动）；
+  prefill7.47–7.67k；**decode99.5 / 98.6 / 104.8 / 107.4 tok/s**；lane0/1（前两个prompt）低于100，
+  lane2/3高于100；平均约102.6但按per-lane≥100不通过。总时间43.5–43.8s；KV16384/16384
+  resident/runtime741.1MiB。
+- 结合上一次102.7–106.2与公平fair4×84k的94.9–95.3：c4 decode在约95–107区间波动，当前
+  不能声称「c4 per-lane稳定≥100」。需要查明host调度波动（decodehost336–414ms）并做
+  ≥10分钟重复/长稳统计；1m host paging仍未做。
