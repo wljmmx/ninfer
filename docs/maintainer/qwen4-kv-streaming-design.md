@@ -390,3 +390,30 @@ benchmark（`test_qsa_kv_stream_resolve.cu`）：10 个 QSA 层，每层 2048 di
   基础上增加 prepare 写 host（`kv_stream_store_host_block`）和 sparse_gqa 的 slot K/V view，
   然后拍真实 4×84k 压测。goal active。
 
+## 26. round 24（用户授权后）：真实 QSA 读写路径接线点确认
+
+用户已明确允许执行该方案计划。对 `qsa` Ops 的真实读写路径核对：
+
+- `QsaCacheView.main` 是 `PagedKVBatchLayerView`（64-token page K/V/scales/block_tables）；`qsa.sparse_gqa_launch.cu`
+  直接 `page(cache.k_pages)`/`page(cache.v_pages)` + `cache.block_tables`，并按
+  `block_tables[g/16, table_row]`、`row g%16` 定位 4-token block g。`QsaIndexCacheView.keys`
+  [128,16,1,G] 同为 page-major + 同一个 `block_tables`。
+- `qsa_indexer` 也需要 `index.keys`/`block_tables` 扫全部 block scores（selected block ids 是
+  `[S,T,B]`）；`qsa_prepare` 写入同样的 main 64-token pages + index keys。
+- 因此 4-token 流式不能只改 slot 池：需要新增/改造三处视图与 kernel：
+  1. `qsa_prepare_streamed`：将当前 token 的 main K/V/scales 与 index keys 按 4-token block 写入
+     `KvStreamHostPool`（`kv_stream_store_host_block` 或 kernel 直接写 UVA host view），并把
+     resident block 同步写 `KvStreamDeviceState::slots()`；
+  2. `qsa_indexer`/`qsa_sparse_gqa_streamed`：按 4-token block slot table 读取（K/V 与 index keys
+     都在 4-token slot 中，block bytes 2,176B 已包含跨10层全部 planes；需核实/更新
+     `KvStreamHostPool` block_bytes 定义以包含 index planes）；slot residency 由 grouped
+     resolve 维护；indexer 对历史全部 blocks 的索引扫描需要从 host/slot 读取（或为 index keys
+     单独保留紧凑 host 视图，避免把全量 index keys 留 GPU）；
+  3. `qsa_layer` 每步在 indexer 后用 `kv_stream_resolve_layers` 上传被选中的 4-token blocks，再让
+     streamed sparse_gqa 从 slot 读取；同时 `qsa_prepare` 的位置写入路径、tail state 与
+     C++ `PagedKVBatchLayerView` 的 `kPagedKVPageSize=64` 假设要替换/旁路。
+- 工作量/风险：这是一个新的 QSA 方案/布局分叉（不是修改几个已有宏）；需要先做 1 层、单 lane
+  的 parity harness（旧64-token KV vs 新4-token host/slot 流式 attention，同 selection/同输入，
+  max abs/rel 误差门限），再接 10 层/4 lane，再做真实 4×84k 压测。本轮只完成接线点核对和
+  分叉设计，尚未写 `qsa_prepare_streamed`/`qsa_sparse_gqa_streamed` 代码。
+

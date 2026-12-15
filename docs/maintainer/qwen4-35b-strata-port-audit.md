@@ -11162,3 +11162,12 @@ sparse_gqa 读）。precision prompt997/16out：off req0.87s sha a557d5b7764a6a7
 相同**、无错误；ready ~10–11s。真实层 selection 布局/指针接线验证通过，仍未切 prepare/sparse_gqa
 4-token 读写；goal active。
 
+### 313.23 用户授权后：QSA 4-token 流式读写分叉点确认（round 24）
+
+核对 qsa 真实 Ops：main 是 64-token `PagedKVBatchLayerView`（k_pages/v_pages/scales/block_tables），
+sparse_gqa 用 block_tables[g/16] + g%16；index.keys [128,16,1,G] 同 table；prepare 也写该布局。
+4-token 流式需新增 qsa_prepare_streamed（main K/V/scales+index keys 写 host UVA 4-token block +
+resident slot）、qsa_indexer/qsa_sparse_gqa_streamed（4-token slot table 读取；全历史 index scan
+需 host/slot 布局）、qsa_layer 用 grouped resolve；先做单层单 lane 旧/新数值 parity。本轮仅完成
+接线点核对/分叉设计，尚未写 streamed kernel；goal active。
+
