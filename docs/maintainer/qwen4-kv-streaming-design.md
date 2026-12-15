@@ -954,3 +954,15 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - 至此 DFlash2 k6 单路已在 **4k 短上下文 362.3 tok/s** 和 **78k 长上下文 212.7 tok/s** 两档
   超过≥200；MTP（full/optimized k3）仍87–111 tok/s、默认strict warmup FATAL未修；1m/c2/c4/c8
   spec 长稳未验；无MTP decode≥100 仍未达（c4/84k95、c8/32k76）。
+
+## 49. round 46：无MTP c1/78k=155.9、c2/78k=114–116（c2≥100）；c4仍95、c8仍76
+
+- c1、max_context262144、kv-capacity262144、slots32768、prompt78,004、max-new64、no-spec：
+  startup5.03s、TTFT9.9s、prefill7.89k tok/s、**decode155.9 tok/s**、output64正常；KV
+  4096/4096 pages resident、runtime595.7MiB。
+- c2 同配置（两路76,968/78,004 tokens）：startup5.53s、TTFT24.7/25.0s、prefill5.15/7.79k、
+  **decode114.4/115.6 tok/s**（均≥100）、output64正常；`[qsa-stream] host2720MiB slots680MiB
+  index320MiB`，KV8192/8192 pages resident、runtime718.1MiB。
+- 因此目前无MTP≥100的实测：c1 155.9、c2 114–116 达标（78k/262k配置）；c4/84k 94.9–95.3、
+  c8/32k 75.8–77.1 未达；c4/c8 的262k~1m长稳仍未测。DFlash2 k6单路4k362.3/78k212.7已≥200；
+  MTP仍87–111且strict warmup FATAL；1m/c8 host paging仍阻塞。

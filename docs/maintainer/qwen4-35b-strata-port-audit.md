@@ -11463,3 +11463,12 @@ qsa-stream blocks_per_row65536,n_blocks65536,host1360MiB,slots680MiB,index160MiB
 KV4096/4096 resident/runtime652.8MiB；日志有WDDM evictable预算不足warning但run完成无错误。
 => DFlash2 k6单路在4k短(362.3)与78k长(212.7)两档均≥200。MTP仍低/warmup strict FATAL；
 1m/c2/c4/c8 spec长稳未验；无MTP≥100 c4/84k95、c8/32k76仍未达。
+
+### 313.46 round46：无MTP c1/78k155.9、c2/78k114–116（c2≥100达成）
+
+c1/maxctx262144/kv262144/slots32768/prompt78004/max-new64/no-spec：startup5.03s、TTFT9.9s、
+prefill7.89k、decode155.9tok/s，KV4096/4096 resident runtime595.7MiB。
+c2同配置两路76,968/78,004：startup5.53s、TTFT24.7/25.0s、prefill5.15/7.79k、
+decode114.4/115.6tok/s均≥100，KV8192/8192 resident runtime718.1MiB，host2720MiB slots680MiB
+index320MiB。=> 无MTP实测c1 155.9/c2 114–116达100（78k/262k）；c4/84k94.9–95.3、
+c8/32k75.8–77.1未达；1m/c4/c8长稳未测；DFlash2 k6单路两档≥200；MTP仍低/默认strict FATAL。
