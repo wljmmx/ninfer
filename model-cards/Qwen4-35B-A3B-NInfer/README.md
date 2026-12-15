@@ -319,3 +319,22 @@ not the automatic long-context choice until the CPU split path is optimized. Ful
 `docs/maintainer/qwen4-native-e2-real-long-context-validation.md`. 24-id/PPL gates unchanged
 (e2 24-id = precision; PPL 1.175366 vs 1.175399).
 
+## KV prefix merge/reuse (2026-12-15 round 18)
+
+Qwen4 PLE n-gram history (144 KiB + hash tail per lane) is now carried as a checkpoint sidecar, so
+local prefix checkpoints can be resumed exactly for Qwen4 (previously every request prefilled cold).
+Checkpoints captured at prompt boundaries and at request detach (continuation) both carry the
+snapshot; the destination lane imports it in `start_binding`. External tier/LMCache PLE restore is
+still refused because that payload has no sidecar. `enable_thinking:false` (not `thinking:false`) is
+the OpenAI request field used for deterministic output comparison.
+
+Shared-prefix q4native c=4 / max_context 262k / `--kv-capacity 262144`, chunk 4096 with
+`NINFER_ALLOW_BIG_PREFILL_CHUNK=1`, no spec: 84k English prefix prime **7.01k prefill** (11.7s);
+four suffix requests all hit `cached=81,482 (100.0%, checkpoint)`, wall **2.23s**, TTFT 108–163ms,
+decode **107.7–133.4 tok/s/lane**, GPU peak 24,027/24,564 MiB. 20k prefix prime 7.78k, 4 suffix
+wall 1.27s. Real mixed 84k (30% zhwiki) prime 34.6s / 2.33k prefill, suffix cached 80,565, wall
+2.14s, decode 91.7–135.9. Cold/reuse content is bit-equal in the 84k test; gates unchanged
+(q4native 24-id / PPL 1.175399). Headroom is ~0.5 GiB (WDDM jitter; repeat English prime 34.3s) and
+Chinese cold prefill is below 6k — strict stable 6k/120–180 targets are not yet fully passed; see
+`docs/maintainer/qwen4-kv-prefix-merge-reuse.md` and audit §312.
+

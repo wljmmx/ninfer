@@ -61,6 +61,12 @@ std::optional<CheckpointHandle> ProgramImpl::detach_checkpoint(SequenceState& st
                                                          backend_kv_valid(state));
         backend_kv_addresses->deactivate(*state.kv->backend);
     }
+    std::shared_ptr<const ::ninfer::models::ple::PleSlotSnapshot> ple_snapshot;
+    if (ple != nullptr && ple->present()) {
+        ple_snapshot = std::make_shared<::ninfer::models::ple::PleSlotSnapshot>(
+            ple->stage().export_slot(static_cast<std::int32_t>(state.lane),
+                                     device.execution_view()));
+    }
     checkpoints[handle->index].value =
         CheckpointState{.kv                = state.kv,
                         .state             = state.state.read,
@@ -70,7 +76,8 @@ std::optional<CheckpointHandle> ProgramImpl::detach_checkpoint(SequenceState& st
                         .frontier          = frontier,
                         .backend_frontier  = backend_kv_valid(state),
                         .rope_delta        = state.rope_delta,
-                        .tail_hidden_valid = state.tail_hidden_valid};
+                        .tail_hidden_valid = state.tail_hidden_valid,
+                        .ple               = ple_snapshot};
     checkpoints[handle->index].reserved = false;
     state.kv.reset();
     state.state       = {};

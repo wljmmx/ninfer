@@ -165,11 +165,11 @@ public:
         if (ple_history && !ple_history_told_) {
             ple_history_told_ = true;
             std::fprintf(stderr,
-                         "[prefix] PLE history is not checkpointed: retained prefixes are not "
-                         "resumed, requests prefill cold\n");
+                         "[prefix] PLE history sidecar enabled: local checkpoints carry the "
+                         "nine-column n-gram state and hash tail; external tier restore stays off\n");
             std::fflush(stderr);
         }
-        if (enabled_ && !ple_history) {
+        if (enabled_) {
             for (const auto handle : index_.matches(program, base)) {
                 if (program.checkpoint_metadata(handle).frontier > maximum_frontier) { continue; }
                 for (const auto& owner : owners_) {
@@ -203,12 +203,10 @@ public:
             }
         }
         result.push_back({.source = Source{}, .resume_owner = own_resume});
-        if (!ple_history) {
         if (const auto* waiting = find_waiting(request);
             waiting && waiting->choice.source.checkpoint &&
             contains(waiting->held, *waiting->choice.source.checkpoint)) {
             result.push_back(waiting->choice);
-        }
         }
         // Only when the local pool has nothing reusable. candidates() always appends an empty source
         // (the prefill choice) just above, so "no candidates" is never the question -- the question

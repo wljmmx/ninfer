@@ -241,6 +241,9 @@ struct CheckpointState {
     std::uint32_t backend_frontier = 0;
     std::int32_t rope_delta        = 0;
     bool tail_hidden_valid         = false;
+    // PLE n-gram history + hash tail of the captured lane at `frontier`. Qwen4Exp keeps these
+    // outside the StateImage; carrying the 144 KiB sidecar lets a local prefix reuse be exact.
+    std::shared_ptr<const ::ninfer::models::ple::PleSlotSnapshot> ple;
 };
 
 // What a checkpoint export hands back: the Host bytes of its KV prefix, page by page, with the

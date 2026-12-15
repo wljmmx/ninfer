@@ -331,6 +331,11 @@ void ProgramImpl::publish_capture(ContextTransaction& tx) {
         tx.binding_history->owner = this;
         tx.reserved_kv.reset();
     }
+    std::shared_ptr<const ::ninfer::models::ple::PleSlotSnapshot> ple_snapshot;
+    if (ple != nullptr && ple->present()) {
+        ple_snapshot = std::make_shared<::ninfer::models::ple::PleSlotSnapshot>(
+            ple->stage().export_slot(static_cast<std::int32_t>(tx.lane), device.execution_view()));
+    }
     for (const auto& [handle, role] : tx.capture_points) {
         state_store->retain_checkpoint_reference(source_state);
         checkpoints[handle.index].value = CheckpointState{
@@ -342,7 +347,8 @@ void ProgramImpl::publish_capture(ContextTransaction& tx) {
             .frontier          = tx.reuse_frontier,
             .backend_frontier  = tx.backend_frontier,
             .rope_delta        = state.rope_delta,
-            .tail_hidden_valid = true};
+            .tail_hidden_valid = true,
+            .ple               = ple_snapshot};
         checkpoints[handle.index].reserved = false;
     }
     // port (sm_89): Q54. This is the moment the content is in place - the loop above gave every

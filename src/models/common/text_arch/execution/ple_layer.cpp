@@ -254,6 +254,55 @@ void PleLayerRuntime::commit(const Tensor& accepted_columns, const Tensor& valid
                            {history_, slots}, execution);
 }
 
+::ninfer::models::ple::PleSlotSnapshot PleTextStage::export_slot(std::int32_t slot, CudaExecutionView execution) {
+    require(slot >= 0 && std::uint32_t(slot) < slots_, "the slot is outside the history pool");
+    if (ticket_.has_value()) throw std::logic_error("PLE export_slot needs a closed window");
+    ::ninfer::models::ple::PleSlotSnapshot out;
+    out.tail    = tail_[std::size_t(slot)];
+    out.started = started_[std::size_t(slot)];
+    out.valid   = true;
+    for (std::uint32_t layer = 0; layer < layers_.size(); ++layer) {
+        if (!has_layer(layer)) { continue; }
+        const Tensor& hist = history(layer);
+        const std::size_t bytes = static_cast<std::size_t>(hist.nb[2]);
+        const std::size_t at    = out.history.size();
+        out.history.resize(at + bytes);
+        const auto* src = static_cast<const std::uint8_t*>(hist.data) +
+                          std::size_t(slot) * bytes;
+        CUDA_CHECK(cudaMemcpyAsync(out.history.data() + at, src, bytes, cudaMemcpyDeviceToHost,
+                                   execution.stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(execution.stream));
+    return out;
+}
+
+void PleTextStage::import_slot(std::int32_t slot, const ::ninfer::models::ple::PleSlotSnapshot& snapshot,
+                               CudaExecutionView execution) {
+    require(slot >= 0 && std::uint32_t(slot) < slots_, "the slot is outside the history pool");
+    if (!snapshot.valid) throw std::invalid_argument("PLE import_slot needs a valid snapshot");
+    if (ticket_.has_value()) throw std::logic_error("PLE import_slot needs a closed window");
+    std::size_t expected = 0;
+    for (std::uint32_t layer = 0; layer < layers_.size(); ++layer) {
+        if (has_layer(layer)) expected += static_cast<std::size_t>(history(layer).nb[2]);
+    }
+    if (snapshot.history.size() != expected) {
+        throw std::invalid_argument("PLE import_slot geometry does not match this stage");
+    }
+    std::size_t at = 0;
+    for (std::uint32_t layer = 0; layer < layers_.size(); ++layer) {
+        if (!has_layer(layer)) { continue; }
+        Tensor& hist = history(layer);
+        const std::size_t bytes = static_cast<std::size_t>(hist.nb[2]);
+        auto* dst = static_cast<std::uint8_t*>(hist.data) + std::size_t(slot) * bytes;
+        CUDA_CHECK(cudaMemcpyAsync(dst, snapshot.history.data() + at, bytes, cudaMemcpyHostToDevice,
+                                   execution.stream));
+        at += bytes;
+    }
+    tail_[std::size_t(slot)]    = snapshot.tail;
+    started_[std::size_t(slot)] = snapshot.started;
+    CUDA_CHECK(cudaStreamSynchronize(execution.stream));
+}
+
 void PleLayerRuntime::reset_slot(std::int32_t slot, CudaExecutionView execution) {
     require(slot >= 0 && std::uint32_t(slot) < slots_, "the slot is outside the history pool");
     // The pool is [D,9,S], so one slot's nine columns are one contiguous run of nb[2] bytes. Zeroing
@@ -417,6 +466,11 @@ const Tensor& PleTextStage::records(std::uint32_t layer) const {
 }
 
 const Tensor& PleTextStage::history(std::uint32_t layer) const {
+    if (!has_layer(layer)) throw std::invalid_argument("PLE stage: this block has no PLE layer");
+    return layers_[layer]->history();
+}
+
+Tensor& PleTextStage::history(std::uint32_t layer) {
     if (!has_layer(layer)) throw std::invalid_argument("PLE stage: this block has no PLE layer");
     return layers_[layer]->history();
 }

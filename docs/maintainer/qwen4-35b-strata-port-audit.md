@@ -10950,3 +10950,29 @@ proposal head 转换链 + 两条线重转、eval 配置适配；`508943439` 仍�
   1.177825、q4native 1.175399、e2 PPL 1.175366 门禁不变。后续要走 native e2：先补 q5 CPU int8/int16
   快路、多线程 CPU split 或改 host-leg，并用真实长文验收（目标接近 precision ~2.9k tok/s）。
 
+## 312. KV 前缀合并复用：PLE history sidecar + detach checkpoint + 精确复用（2026-12-15 round 18）
+
+- 用户要求在 4090 24GB、精度不变、c=4/kv262k 下以 KV 合并复用达标。此前 Qwen4 PLE n-gram
+  history（`ple_layer_ids=[1]`，9 列 BF16 `[H*C,9,slots]`，144KiB/slot + 2-token hash tail）不在
+  StateImage；`Program::has_ple_history()` 让 ResourceManager 禁用全部本地 prefix reuse，
+  `binding.cpp` 对 restored context 抛 `PLE cannot resume a restored context` → 共享前缀各 lane
+  冷 prefill 并各自占 KV。
+- 本轮：`ple.h` 加 `PleSlotSnapshot` 与 `Stage::export_slot/import_slot`；`PleTextStage` 用 D2H/H2D
+  拷贝全部 PLE 层的一个 lane slot + tail/started（Qwen4 144KiB+8B；加 mutable `history(layer)`）。
+  `CheckpointState` 增 `shared_ptr<const PleSlotSnapshot> ple` 侧车；`publish_capture()` **与**
+  `detach_checkpoint()`（完成后 continuation，84k 首次命中来源）都捕获；`start_binding()` 对本地
+  source 把 snapshot 导入目标 lane 后继续；external tier/LMCache 仍拒 PLE（无 sidecar）。去掉
+  ResourceManager 本地候选的 PLE 门禁（external restore 仍仅非 PLE）。
+- 精确性：84k q4native 冷 vs prime+reuse 同 suffix、`enable_thinking:false`、greedy 64 out：
+  content sha256 相同 `ceffc3a49e55deb9`。q4native 24-id/PPL **1.175399** 不变；precision/e2 门禁不变。
+- 实测（q4native，显式 `--max-context 262144 --max-concurrency 4 --prefill-chunk 4096
+  --kv-dtype rk4v4 --kv-capacity 262144 --controller-mode auto`，环境
+  `NINFER_ALLOW_BIG_PREFILL_CHUNK=1`）：84k 英文共享前缀 prime 81,488 tok 11.7s（prefill 7.01k）；
+  4 suffix 命中 `cached=81,482 (100.0%, checkpoint)`，wall 2.23s、TTFT 108–163ms（1 条 queue1.4s）、
+  decode 107.7–133.4 tok/s/lane、GPU峰值24,027/24,564MiB。20k 共享前缀 prime 7.78k、4 suffix
+  wall 1.27s、decode 111.8–137.3。84k 混合（30% zhwiki）prime 34.6s（2.33k）、suffix 80,565 cached、
+  wall 2.14s、decode 91.7–135.9、峰值24,032MiB。另一轮同 84k 英文 prime 冷 prefill 34.3s（2.4k）
+  → 0.5GiB 余量下 WDDM 抖动，严格稳定 ≥6k 尚未达成，需要继续压 VRAM（chunk2048 捕获、state
+  image 槽、动态 KV）与中文 PLE 路径；decode 聚合 >400 若按聚合口径已超 120–180，但单 lane 约
+  108–133，未全过 120。详见 `docs/maintainer/qwen4-kv-prefix-merge-reuse.md`。
+

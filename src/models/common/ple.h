@@ -179,6 +179,17 @@ struct PleLayerWeights {
     float rms_epsilon = 1e-6F;
 };
 
+// PLE n-gram history for one lane, captured with a KV checkpoint so a prefix can be resumed without
+// restarting the nine-column convolution or the two-token hash tail. The bytes are the stage's
+// concatenated per-layer [channels, history, slots] slot slices (BF16); tail/started are the Host
+// hash state. Small (Qwen4-35B: 144 KiB + 8 B), so a checkpoint can carry it as a sidecar.
+struct PleSlotSnapshot {
+    std::vector<std::byte> history;
+    std::array<std::int32_t, 2> tail{};
+    bool started = false;
+    bool valid   = false;
+};
+
 // One column window of a text pass, as the PLE stage consumes it. `ids` is token-fastest
 // ([tokens*batch]) and `slots` names the history slot of every row: a row's slot must identify
 // its sequence, because the nine-column convolution history and the two-token hash tail live
@@ -242,6 +253,11 @@ public:
     // Advances each slot's two-token hash tail by the prefix the pool just advanced by. `accepted`
     // is the Host form of the per-row accepted-column counts; empty means "the live columns".
     virtual void advance_tail(std::span<const std::uint32_t> accepted) = 0;
+    // Checkpoint support (2026-12-15): copy one lane's full PLE n-gram history + hash tail out and
+    // back, so a restored KV prefix can continue the convolution instead of starting at zero.
+    virtual PleSlotSnapshot export_slot(std::int32_t slot, CudaExecutionView execution) = 0;
+    virtual void import_slot(std::int32_t slot, const PleSlotSnapshot& snapshot,
+                             CudaExecutionView execution) = 0;
 
     [[nodiscard]] virtual std::span<const std::uint32_t> window_live() const noexcept = 0;
     [[nodiscard]] virtual std::int32_t window_batch() const noexcept                 = 0;

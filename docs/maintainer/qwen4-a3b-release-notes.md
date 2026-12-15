@@ -357,3 +357,24 @@ pool (measured at explicit 524,288: 33 tok/s at p27 vs ~35-36 tok/s at auto 411,
   split 快路/CPU 线程或改 host-leg 后才能作为默认。详细见
   `docs/maintainer/qwen4-native-e2-real-long-context-validation.md`。
 
+## KV prefix merge/reuse for Qwen4 (2026-12-15 round 18)
+
+- Qwen4 PLE n-gram history is now checkpointed as a 144 KiB+8B per-lane sidecar (`PleSlotSnapshot`):
+  captured in `publish_capture()` and `detach_checkpoint()`, restored in `start_binding()` into the
+  destination lane. Local prefix reuse is enabled for PLE models; external tier/LMCache restore of
+  PLE checkpoints remains refused (no sidecar in third-tier payload). Exactness checked: 84k
+  q4native cold vs prime+reuse identical content for greedy 64 out with `enable_thinking:false`
+  (sha256 prefix `ceffc3a49e55deb9`); q4native 24-id/PPL 1.175399 and precision/e2 gates unchanged.
+- Measured q4native c=4/max_context 262k/kv-capacity 262144, chunk 4096 (`NINFER_ALLOW_BIG_PREFILL_CHUNK=1`):
+  shared 84k English prefix — prime 81,488 tok 11.7s (**7.01k prefill**), four suffix requests all hit
+  `cached=81,482 (100.0%, checkpoint)`, wall **2.23s**, TTFT 108–163ms (one queue 1.4s), decode
+  **107.7–133.4 tok/s/lane**, GPU peak 24,027/24,564 MiB. 20k prefix: prime 7.78k, 4 suffix wall
+  1.27s, decode 111.8–137.3. Shared 84k mixed (30% zhwiki): prime 34.6s (2.33k), suffix cached
+  80,565, wall 2.14s, decode 91.7–135.9, peak 24,032 MiB.
+- Caveat: only ~0.5 GiB VRAM headroom leaves WDDM jitter (same English 84k prime also measured 34.3s
+  /2.4k once), mixed Chinese cold prefill <6k, and per-lane decode 108–133 is short of a strict 120
+  floor on some lanes. Aggregate decode is >400 tok/s; no 1h soak yet. This is a major KV-reuse step
+  toward the target, not a claim that strict 6k/120–180 long-run targets are fully passed. Details:
+  `docs/maintainer/qwen4-kv-prefix-merge-reuse.md`, audit §312. Console long-context auto-line stays
+  precision; explicit q4native launch with the flags above exercises the reuse path.
+

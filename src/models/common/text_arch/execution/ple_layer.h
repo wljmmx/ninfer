@@ -174,6 +174,9 @@ public:
     // `begin`: a verify rectangle's ids include candidates nobody accepted. `accepted` is the Host
     // form of the per-row accepted-column counts; an empty span means "the window's live columns".
     void advance_tail(std::span<const std::uint32_t> accepted);
+    ::ninfer::models::ple::PleSlotSnapshot export_slot(std::int32_t slot, CudaExecutionView execution) override;
+    void import_slot(std::int32_t slot, const ::ninfer::models::ple::PleSlotSnapshot& snapshot,
+                     CudaExecutionView execution) override;
 
     // The open window's live columns, as the Host counts `begin` was given.
     [[nodiscard]] std::span<const std::uint32_t> window_live() const noexcept {
@@ -209,6 +212,7 @@ public:
     [[nodiscard]] const Tensor& gated(std::uint32_t layer) const;
     [[nodiscard]] const Tensor& records(std::uint32_t layer) const;
     [[nodiscard]] const Tensor& history(std::uint32_t layer) const;
+    [[nodiscard]] Tensor& history(std::uint32_t layer);
 
     [[nodiscard]] std::uint32_t max_tokens() const noexcept { return max_tokens_; }
 

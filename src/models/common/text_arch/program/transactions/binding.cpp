@@ -429,16 +429,20 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
                                 : tx.tier ? !state_store->device_resident(*tx.tier->state)
                                           : false;
         // Qwen4Exp's n-gram history is not part of a StateImage: the nine normalized columns and
-        // the two-token hash tail live in the Program's PLE pool, keyed by lane. A request that
-        // resumes a captured prefix or imports a tier image would therefore continue a convolution
-        // whose past it does not have, and quietly start it at zero. Refusing names the missing
-        // piece; carrying the pool in the checkpoint is the work that would make this supported.
+        // the two-token hash tail live in the Program's PLE pool, keyed by lane. Local checkpoints
+        // now carry a PLE slot snapshot; a third-tier/tier image still does not, so refuse only
+        // that case. The snapshot is imported into the destination lane before any forward runs.
+        std::shared_ptr<const ::ninfer::models::ple::PleSlotSnapshot> ple_snapshot;
         if (ple != nullptr && ple->present() &&
             (source.has_value() || tx.borrow_state || tx.tier)) {
-            throw std::invalid_argument(
-                "text: PLE cannot resume a restored context; the nine-column n-gram history is not "
-                "part of a StateImage (run the request cold, or carry the PLE pool in the "
-                "checkpoint)");
+            if (source.has_value()) { ple_snapshot = checkpoint(*source).ple; }
+            if (!ple_snapshot) {
+                throw std::invalid_argument(
+                    "text: PLE cannot resume this restored context; the checkpoint carries no PLE "
+                    "n-gram history snapshot (third-tier/tier images do not carry it yet)");
+            }
+            ple->stage().import_slot(static_cast<std::int32_t>(lane), *ple_snapshot,
+                                     device.execution_view());
         }
         tx.reserved_state     = tx.borrow_state ? std::optional(checkpoint(*source).state)
                                 // The import's own image is the destination. It is already published
