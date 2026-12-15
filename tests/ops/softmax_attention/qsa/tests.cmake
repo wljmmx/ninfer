@@ -41,3 +41,7 @@ ninfer_add_op_test(ninfer_qsa_streamed_indexer_test
 ninfer_add_op_test(ninfer_qsa_streamed_prepare_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_streamed_prepare.cpp"
   LIBRARIES ninfer_ops)
+
+ninfer_add_op_test(ninfer_qsa_streamed_layer_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_streamed_layer.cpp"
+  LIBRARIES ninfer_ops)
