@@ -85,3 +85,20 @@ K/V 约 21,760B）：512 blocks × 21,760B ≈ **11.1 MB/query/step**；4 lane �
 - 结论：4-token block 粒度 + 每层 2048 个 slot 的共享设备池在容量上成立；下一步实现该 slot 池与
   resolve 核。当前仅完成统计/设计，无实现。
 
+## 5. 第一实现切片已完成：CPU reference CLOCK planner + 单测（round 3）
+
+- 新增 `src/ops/softmax_attention/qsa/kv_stream_plan.h`（header-only，无 CUDA 依赖）：
+  `KvStreamPlanner({n_blocks, n_slots})` 维护 `page_table[block] -> slot/-1`、`slot_block`、`slot_ref`、
+  `slot_stamp`、CLOCK `hand`；`plan(queries)` 接收每个 query 的 4-token selected block ids，先对
+  resident block 打 stamp/ref，再为 absent blocks 生成 miss 列表；victim 选择跳过**本步所有
+  query 使用/已领取的 slot**（`protected_slot`），CLOCK 给每个未保护 slot 一次 second-chance，再
+  淘汰 ref==0；返回 `miss_blocks/miss_slots/hits/overflow`；调用 distinct blocks > n_slots 时
+  overflow 且不改 residency map。此即后续 CUDA `kv_stream_resolve` 的 CPU oracle。
+- 新增单测 `tests/ops/test_qsa_kv_stream_plan.cpp`（CMake target
+  `ninfer_qsa_kv_stream_plan_test`）：覆盖冷 miss、全 hit、same-step 保护不被抢、CLOCK 淘汰、
+  slot↔block 一致性、overflow 无副作用、query 内/跨 query 去重；构建通过，运行
+  `qsa_kv_stream_plan_test: ok`（exit 0）。
+- 尚未实现：GPU 内核、host 4-token KV 池、slot 分配器 CUDA 数组、engine 接线；下一步按此 oracle
+  在 `ops/softmax_attention/qsa` 实现/kv_stream.cu 并与 CPU planner 逐项对照，再接入
+  `qsa_layer.cpp` indexer 与 sparse_gqa 之间。目标仍未达成、goal active。
+

@@ -11001,3 +11001,12 @@ proposal head 转换链 + 两条线重转、eval 配置适配；`508943439` 仍�
 ≈5.7GiB pinned RAM；传输仍约 44.6MB/step。容量模型成立，下一步进入 ops/qsa 4-token host block
 pool + resolve kernel 实现（见 qwen4-kv-streaming-design.md §4）。
 
+### 313.2 第一实现切片：KV-stream CLOCK planner（round 3）
+
+`src/ops/softmax_attention/qsa/kv_stream_plan.h` 新增 host reference `KvStreamPlanner`（n_blocks/n_slots，
+page_table slot residency、stamp/ref、hand、same-step protected slots、CLOCK victim、overflow 不写）；
+`tests/ops/test_qsa_kv_stream_plan.cpp` + CMake target `ninfer_qsa_kv_stream_plan_test`，构建通过并
+运行 `qsa_kv_stream_plan_test: ok`（exit 0）。覆盖：cold 3 miss、重复全 hit、same-step 请求块不被
+victim 抢、CLOCK、slot↔block 一致性、overflow 无副作用、去重。GPU resolve 核 / host 4-token KV
+池 / qsa_layer 接线尚未实现，goal 保持 active。
+
