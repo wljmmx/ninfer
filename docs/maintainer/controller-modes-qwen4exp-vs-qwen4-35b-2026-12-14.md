@@ -213,3 +213,18 @@ precision 逐位一致；见台账 §307.4。stable/auto/24GB 保护仍按 §6�
 - q4native 直连 c4/262k 仍是 resident-evict 配置，无安全 headroom；控制器/console 长上下文会换
   precision；direct CLI 请显式用 precision + `--spec none`（或 console）。
 
+## 9. 2026-12-15 10:xx：native e2 路线落地
+
+- Qwen4 有了 Qwen3.6 式 e2 产物：`R:\model\qwen4_35b_a3b_e2\qwen4_35b_a3b_e2.ninfer`（35,600,954,112 B，
+  SHA `c1722bc0fe41ed386e23a022fe75e985919c6f502980beb3e27a4f051b700a3c`，30,720 per-expert 主专家，
+  native q4_g64 gate/up + q5_g64 down，31,831 objects）。
+- 引擎：Qwen4 family defaults 对 per-expert e2 **跳过**（static placement/pivot/mapped alias 仅
+  `ggml_expert_banks`；`NINFER_STATIC_PLACEMENT=0` 真正 off）；Q5_G64 split CPU 半边已补；e2 不再需
+  `NINFER_FAMILY_DEFAULTS=0`/`NINFER_HOST_FREEZE=1`；推荐 chunk 4096。24-id 与 precision 逐位一致，
+  PPL 1.175366 vs 1.175399。
+- 控制器：console auto-line 长上下文（`max_context>=20480`）优先 sibling `_e2.ninfer`（q4native/precision
+  启动都先找 e2，找不到 fallback precision）；短上下文仍旧 q4native；长上下文自动去 spec。
+- c4/262k 实测 native e2 vs precision：p27 2.49s vs 3.33s；p90k 19.0s vs 23.0s（TTFT 17.9 vs 21.1）；
+  4×p20k 64out 19.9s vs 24.7s；4×p90k 16out 55.9s vs 84.1s；p5k 3.36s vs 1.83s（precision 仅在此短中段
+  prefill 更快）。e2 startup ~35–38s、warmup ~5.5–6s；MTP3 p27 2.56s/117 ≈ no-spec；DFlash2 6.14s/83。
+

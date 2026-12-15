@@ -10,19 +10,23 @@ schema_version: 1
 # Service start (precision line is the long-context / 262k line; q4native is for short/medium
 # context: at 262k it overcommits the 24 GB card, see docs/maintainer/qwen4-a3b-release-notes.md):
 #
-#   R:\infer-release\ninfer-serve.exe R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer ^
+#   R:\infer-release\ninfer-serve.exe R:\model\qwen4_35b_a3b_e2\qwen4_35b_a3b_e2.ninfer ^
 #     --host 127.0.0.1 --port 11438 --model-id qwen4-35b-a3b ^
 #     --max-context 262144 --max-concurrency 8 --prefill-chunk 4096 ^
 #     --kv-dtype fp8 --kv-capacity auto --kv-residency-slack-mib auto --kv-evict auto ^
 #     --wddm-evictable-budget --spec none ^
 #     --thinking-budget 131072 --default-max-tokens 163840 --preserve-thinking
 #
-# Controller auto-line (2026-12-14): the console routes max_context >= 20480 to the precision
-# (streamed-expert) artifact and drops speculative flags for that long-context arm. Under streamed
-# experts, DFlash2/MTP verify batches multiply host expert fills: at c=4/262k, p27 decode was
-# ~35 tok/s no-spec vs ~18 MTP k=3 and ~10 DFlash2 k=12, so the stable long-context choice is
-# --spec none. Short contexts (max_context < 20480) stay on q4native + resident experts and keep
-# the chosen draft backend (DFlash2/MTP; DFlash2 uses --proposal-head full, MTP can use optimized).
+# Controller auto-line (2026-12-15, native e2): the console routes max_context >= 20480 to the
+# native e2 artifact (30,720 per-expert q4_g64 gate/up + q5_g64 down objects; loader streams the
+# host complement) and drops speculative flags for that long-context arm. Precision is the fallback
+# when no e2 sibling exists; short contexts (<20480) stay on q4native + resident experts and keep the
+# chosen draft backend (DFlash2 uses --proposal-head full; MTP can use optimized). Native e2 c4/262k
+# measured: p90k 64 out TTFT 17.9 s / total 19.0 s (precision 21.1/23.0); 4x20k 64 out 19.9 s
+# (precision 24.7 s); 4x90k 16 out 55.9 s (precision 84.1 s); p5k prefill is the one case where
+# precision wins (1.83 s vs 3.36 s). Under native e2/streamed experts MTP/DFlash2 verify batches do
+# not beat no-spec at p27 (MTP3 2.56s/117, DFlash2 6.14s/83) -> --spec none for the long arm.
+# The launch command above therefore uses the e2 artifact. Native e2 needs no family env override.
 # Auto shared KV for c=4/262k is 411,968 tokens (first lane gets the full 262,144, each extra lane
 # 32k + reserve); four 90k lanes fit, full 4x262k needs an explicit --kv-capacity 1048576.
 # `--kv-dtype rk4v4` is the 262k-safe alternative used by the release console; fp8 is the upstream

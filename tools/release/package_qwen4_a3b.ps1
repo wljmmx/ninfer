@@ -15,6 +15,7 @@ param(
     [switch]$WithChecksums,
     [string]$PrecisionArtifact = 'R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer',
     [string]$NativeArtifact = 'R:\model\qwen4_35b_a3b_q4native\qwen4_35b_a3b_q4native.ninfer',
+    [string]$E2Artifact = 'R:\model\qwen4_35b_a3b_e2\qwen4_35b_a3b_e2.ninfer',
     [string]$LoopAdapter = 'R:\model\qwen4_35b_a3b\looped\Qwen4-35B-A3B-Loop.safetensors'
 )
 $ErrorActionPreference = 'Stop'
@@ -130,6 +131,7 @@ function Get-ArtifactFiles([string]$path) {
 $artifacts = @(
     @{ role = 'precision'; path = $PrecisionArtifact },
     @{ role = 'q4native';  path = $NativeArtifact },
+    @{ role = 'e2';        path = $E2Artifact },
     @{ role = 'loop_adapter'; path = $LoopAdapter }
 )
 $entries = @()

@@ -2588,15 +2588,36 @@ bool artifact_has_ggml_expert_banks(const artifact::Reader& reader,
 void apply_family_decode_defaults(EngineOptions& options,
                                   const models::text_arch::TextConfig& text,
                                   const std::filesystem::path& artifact,
-                                  bool ggml_expert_banks) {
+                                  bool ggml_expert_banks, bool per_expert_objects = false) {
     if (const char* off = std::getenv("NINFER_FAMILY_DEFAULTS"); off != nullptr && off[0] == '0') {
         return;
     }
     const auto family = text.architecture;
     if (family != models::Architecture::Qwen4Exp && family != models::Architecture::Qwen4_35B) { return; }
+    if (per_expert_objects) {
+        // Native e2 (one q4_g64/q5_g64 object per expert per bank) is a streaming artifact, not the
+        // fused resident-expert q4native line these defaults were measured for. The resident
+        // profile's static-placement pivot preloads the whole pool from the artifact while holding
+        // the host complement and the first prefill dies "every slot is in flight"; its chunk-2048
+        // concurrency clamp also drops the e2 prefill from ~1.7k to ~0.7k tok/s. Keep standard
+        // framework defaults for e2 and let the family defaults apply only to ggml/fused banks.
+        std::fprintf(stderr,
+                     "[defaults] family=Qwen4ExpForCausalLM: per-expert native experts (e2); "
+                     "resident-expert family defaults skipped (native e2 streams the complement).\n");
+        std::fflush(stderr);
+        return;
+    }
 
-    set_env_default("NINFER_STATIC_PLACEMENT", "1");
-    set_env_default("NINFER_TIER_ALIAS", "1");
+    // Static placement + mapped tier alias are the GGML/host-leg resident recipe (precision and
+    // Flash-Next). A native e2 (per-expert q4_g64/q5_g64 objects) artifact must NOT pivot its
+    // device pool at startup: its host tier is the complement (not a mapped staging arena), and
+    // the first-start pivot preloads every pool expert from the artifact while every host slot is
+    // held, which makes the first prefill fail with "every slot is in flight". Scope these two
+    // defaults to ggml_expert_banks; carry the rest of the family defaults for both encodings.
+    if (ggml_expert_banks) {
+        set_env_default("NINFER_STATIC_PLACEMENT", "1");
+        set_env_default("NINFER_TIER_ALIAS", "1");
+    }
     set_env_default("NINFER_UPLOAD_TURNS", "8");
     set_env_default("NINFER_UPLOAD_STAGE", "1");
     set_env_default("NINFER_EXPERT_LAYER_WINDOW", "1");
@@ -2812,8 +2833,15 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     auto plan = models::text_arch::plan_load(reader, models::load_options(options));
     resolve_kv_storage(options, plan.config().text);
     const bool ggml_expert_banks = artifact_has_ggml_expert_banks(reader, plan.config().text);
+    bool per_expert_objects = false;
+    for (const auto& entry : reader.directory().bindings) {
+        if (entry.first.find("/experts/0/gate") != std::string::npos) {
+            per_expert_objects = true;
+            break;
+        }
+    }
     apply_family_decode_defaults(options, plan.config().text, options.artifact_path,
-                                 ggml_expert_banks);
+                                 ggml_expert_banks, per_expert_objects);
     // port (sm_89): a resident MoE plan that cannot fit the card is a decision, not a crash. This
     // artifact is 115 GiB with 72.4 GiB of Device-resident weights against a 24 GiB card, and the
     // old default (no pool, experts resident) died in cudaMalloc while "loading weights". Re-plan

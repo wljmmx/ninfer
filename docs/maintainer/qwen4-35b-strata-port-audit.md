@@ -10884,3 +10884,41 @@ proposal head 转换链 + 两条线重转、eval 配置适配；`508943439` 仍�
   Qwen3.6 32GB 的 1,094 tok/s 需要 ≥32GB 显存或继续做 native e2 CPU 快路（上限约为 4090 上 Qwen3.6
   e2 的 p27 55/p5k 204，而不是 32GB 级）。详细对照见 `docs/maintainer/qwen3-vs-qwen4-35b-262k-parallel-analysis.md`。
 
+## 310. native e2 路线落地：30,720 per-expert native 对象 + family defaults 修复 + 控制器选 e2（2026-12-15 round 16）
+
+- 接续 §309 的 Qwen3.6 对照。将 `R:\model\qwen4_35b_a3b_e2\qwen4_35b_a3b_e2.ninfer`
+  （35,600,954,112 B，SHA `c1722bc0fe41ed386e23a022fe75e985919c6f502980beb3e27a4f051b700a3c`，
+  artifact id `c6818c6c3f2644e18020eac1176afa90`，31,831 objects / 32,168 bindings / 31,638 uses，
+  payload 35,586,814,488）从 q4native 的 120 个 fused 主 text 专家 bank 拆为 30,720 个 per-expert
+  native 对象（gate/up q4_g64 557,056B，down q5_g64 688,128B；MTP 3 个 GGML q8 bank 保留 fused）；
+  字节逐位拷贝，proposal 仍为 full。模型卡已加表。
+- **根因之一（引擎 family defaults）**：native e2 的 per-expert binding 触发 `ExpertStream`，但
+  `apply_family_decode_defaults` 的 Qwen4 resident-expert 默认仍设置 `NINFER_STATIC_PLACEMENT=1`；
+  `pivot_experts_for_decode` 在 env 非空（连 "0" 也算）时启动 pivot，预加载 20,760 设备池专家
+  同时占满 9,960 host complement，首 prefill 报 `host expert arena: every slot is in flight`
+  （带 freeze 时改报 q5 CPU 缺 kernel）。修复：
+  * `apply_family_decode_defaults(... per_expert_objects)`：出现 `/experts/0/gate` per-expert
+    binding 时打印 `per-expert native experts (e2); resident-expert family defaults skipped` 并
+    return（不再需要 `NINFER_FAMILY_DEFAULTS=0`；chunk 4096 保持，e2 p5k 3.36s vs clamp 2048 的
+    7.53s / p27 2.96s）；
+  * static placement/tier alias 默认仅在 `ggml_expert_banks` 时设（precision/Flash-Next 保留）；
+  * `pivot_experts_for_decode` 把 `NINFER_STATIC_PLACEMENT=0` 当 off；不再 pivot preload。
+  * Q5_G64 split CPU kernel（`row_all_tokens<5>`，70d5447c8 已加，本轮 e2 依赖）：q4native down 是
+    q5_g64，Qwen4 split CPU 半边此前只接受 q4/q6；e2 的 host complement 不再 freeze，走 q5 通道路径。
+- **门禁**：e2 24-id（greedy fp8 ctx1024）`760 1156 369 30506 1092 7701 310 381 449 23513 5020 593
+  3274 4108 883 2548 286 2414 3376 48 16451 19 12 18` — 与 precision 逐位一致；PPL e2 **1.175366**，
+  precision/q4native **1.175399**（Δ −0.000033 ≈0.003%，PPL 非逐位：host 上 q5 CPU 通用算术；24-id 逐位）。
+- **控制器**：console auto-line `max_context>=20480` 时优先 sibling `_e2.ninfer`（同目录或
+  `qwen4_35b_a3b_e2` 目录；q4native/precision 都先找），找不到 fallback precision；短上下文保留
+  q4native；长上下文 streamed（e2/precision）自动去掉 `--spec` 等（实测 MTP3 p27 2.56s/117，
+  DFlash2 k12 6.14s/83，均不优于 no-spec）；dummy-exe 策略测试 4 例通过。
+- **实测**（c4/max_context 262144，auto 共享 KV 411,968 tokens，rk4v4，vision，no-spec，chunk 4096，
+  canonical e2）：p27 117 out total **2.49s**（TTFT 0.60s，decode ~62 tok/s；precision 3.33s/~35）；
+  p5k 16 out total 3.36s（TTFT 2.9s；precision 1.83s — e2 唯一输项）；p90k 64 out **TTFT 17.9s /
+  total 19.0s**（precision 21.1/23.0）；4×p20k 64out wall **19.9s**（precision 24.7s）；4×p90k 16out
+  wall **55.9s**（precision 84.1s；全部完成）。e2 startup 35–38s、warmup 5.5–6s。
+- **文档/发布**：model card 新 artifact 表 + 对照；release notes round 16；分析文档 §6 更新
+  （§4 的 09:2x freeze 原型结论已被推翻）；controller doc §9；[eval 配置](../eval/configs/qwen4_35b_a3b.yaml)
+  长上下文启动改 e2；release manifest 增 role `e2`。重复：q4native 短上下文直连仍 resident 20.1GiB，
+  长上下文由 console auto-line 选 e2。
+

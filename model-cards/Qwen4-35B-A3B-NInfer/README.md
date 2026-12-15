@@ -245,3 +245,53 @@ single p90k and four 20k agents run at ~35-37 tok/s aggregate. `q4native` launch
 c=4/262k still has no safe VRAM headroom: use the console auto-line or the precision artifact with
 no-spec for long context. See release notes round 15 and ledger §308.
 
+## Native e2 artifact (2026-12-15 round 16) — promoted for long context
+
+`R:\model\qwen4_35b_a3b_e2\qwen4_35b_a3b_e2.ninfer` is the Qwen3.6-style e2 repack of q4native:
+the 120 fused main-text expert banks are split into **30,720 per-expert objects** (each keeps the
+artifact's native `q4_g64_fp16` gate/up and `q5_g64_fp16` down encoding bit-for-bit); MTP's 3 GGML q8
+expert banks stay fused and are not split. The loader's per-expert `ExpertStream` then pages the
+host complement instead of pinning 20.1 GiB resident — the native e2 route chosen to replace the
+resident q4native path at long context.
+
+| | |
+|---|---|
+| file | `qwen4_35b_a3b_e2.ninfer` |
+| bytes | 35,600,954,112 (33.16 GiB) |
+| sha256 | `c1722bc0fe41ed386e23a022fe75e985919c6f502980beb3e27a4f051b700a3c` |
+| artifact id | `c6818c6c3f2644e18020eac1176afa90` |
+| inventory | 31,831 objects / 31,824 tensors / 7 resources / 32,168 bindings / 31,638 uses; payload 35,586,814,488 B |
+| formats | bf16 719, fp32 60, `ggml_iq4_nl` 2, `ggml_q8_0` 9, `q4_g64_fp16` 20,535, `q5_g64_fp16` 10,325, `q6_g64_fp16` 1, `q8_g32_fp16` 173; layouts contiguous 779, ggml_block 11, row_split 31,034 |
+| components | text (incl. full proposal head), vision, mtp, dflash2 |
+
+Gates on this e2 file: **24-id identical to precision** (greedy, fp8 KV, max-context 1024):
+`760 1156 369 30506 1092 7701 310 381 449 23513 5020 593 3274 4108 883 2548 286 2414 3376 48 16451 19 12 18`;
+PPL **1.175366** vs precision/q4native **1.175399** (Δ −0.000033, ~0.003%, from the q5 CPU half's
+generic arithmetic on host-resident experts; 24-id is exact). A Q5_G64 split-expert CPU kernel was
+added (`src/ops/moe/routed_swiglu/cpu/split.cpp`) because q4native's down matrix is q5 and the
+Qwen4 split CPU half previously accepted only q4/q6.
+
+The Qwen4 family defaults (resident-expert concurrency chunk 2048, static-placement pivot, mapped
+tier alias) are **skipped for per-expert objects** (`apply_family_decode_defaults` prints
+`per-expert native experts (e2); resident-expert family defaults skipped`). Static placement and
+tier alias defaults are now scoped to `ggml_expert_banks`; `NINFER_STATIC_PLACEMENT=0` is honored by
+the pivot. No `NINFER_HOST_FREEZE` is needed on the promoted path.
+
+Native e2 vs precision (c=4, max_context 262,144, auto shared KV 411,968 tokens, rk4v4, vision,
+no-spec, chunk 4096; warm server, canonical artifacts):
+
+| workload | native e2 | precision |
+|---|---|---|
+| p27 → 117 out | total 2.49 s (TTFT 0.60 s, ~62 tok/s decode) | total 3.33 s (~35 tok/s) |
+| p5k → 16 out | total 3.36 s (TTFT 2.9 s) | total 1.83 s (TTFT 1.5 s) — precision wins short/medium prefill |
+| p90k → 64 out | **TTFT 17.9 s, total 19.0 s** | TTFT 21.1 s, total 23.0 s |
+| 4 × p20k concurrent, 64 out each | **wall 19.9 s**, TTFT 17.1–18.7 s | wall 24.7 s, TTFT 16.6–19.7 s |
+| 4 × p90k concurrent, 16 out each | **wall 55.9 s** (TTFT 53.7–55.6 s), all four complete | wall 84.1 s |
+
+Native e2 startup is ~35–38 s, warmup ~5.5–6 s (chunk 4096). MTP k=3 at p27 gave 2.56 s/117 out
+(≈no-spec); DFlash2 k=12 gave 6.14 s/83 out — so long-context auto-spec still drops speculative
+flags. Console auto-line for `max_context >= 20480` now prefers the native e2 sibling of q4native /
+precision (falls back to precision when absent); `max_context < 20480` stays q4native. The earlier
+"Route precision for long context" text in the section above describes the pre-e2 interim policy;
+e2 supersedes it for long context when present.
+

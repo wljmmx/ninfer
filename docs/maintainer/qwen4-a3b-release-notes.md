@@ -306,3 +306,31 @@ pool (measured at explicit 524,288: 33 tok/s at p27 vs ~35-36 tok/s at auto 411,
   `R:\model\_archive\qwen4_35b_a3b_e2_experimental_20261215\`。
 - 详细：`docs/maintainer/qwen3-vs-qwen4-35b-262k-parallel-analysis.md`、台账 §309。
 
+## Native e2 promoted for long context (2026-12-15 round 16)
+
+- New canonical artifact `R:\model\qwen4_35b_a3b_e2\qwen4_35b_a3b_e2.ninfer`, 35,600,954,112 B,
+  SHA-256 `c1722bc0fe41ed386e23a022fe75e985919c6f502980beb3e27a4f051b700a3c`, artifact id
+  `c6818c6c3f2644e18020eac1176afa90`: q4native's 120 fused main-text expert banks split into
+  30,720 per-expert native objects (31,831 objects total; MTP's 3 GGML q8 banks stay fused).
+  q4native/precision artifacts and SHAs are unchanged.
+- Gates: 24-id identical to precision (`760 1156 369 30506 … 16451 19 12 18`); PPL **1.175366** vs
+  1.175399 (Δ −0.000033, q5 CPU-half arithmetic; not bit-identical PPL, 24-id exact).
+- Engine fixes: `apply_family_decode_defaults` skips Qwen4 resident-expert defaults for per-expert
+  objects (prints note); static placement/tier alias defaults only for `ggml_expert_banks`;
+  `pivot_experts_for_decode` honors `NINFER_STATIC_PLACEMENT=0`. Native e2 no longer needs
+  `NINFER_FAMILY_DEFAULTS=0` or `NINFER_HOST_FREEZE=1`. Recommended chunk 4096. Q5 split-expert
+  CPU kernel from the previous prototype commit (70d5447c8) is what makes the host complement
+  expressible for q4native's q5 down.
+- Console auto-line: `max_context >= 20480` q4native/precision launches prefer the native e2 sibling
+  (fallback precision), and drop speculative flags for the long-context streamed line. Short contexts
+  still use q4native. Dummy-exe policy test verified all paths.
+- c=4/262k auto/no-spec measurements (warm server, rk4v4, vision, chunk 4096): native e2 p27 117 out
+  total **2.49 s** (~62 tok/s decode; precision 3.33 s/~35); p90k 64 out TTFT **17.9 s** / total
+  **19.0 s** (precision 21.1/23.0); **4×p20k 64 out wall 19.9 s** (precision 24.7 s); **4×p90k 16 out
+  wall 55.9 s** (precision 84.1 s; all four complete). p5k single prefill is the one loss: e2 3.36 s
+  vs precision 1.83 s. MTP3 p27 2.56 s/117; DFlash2 k12 6.14 s/83 → keep no-spec for long streamed.
+  Startup ~35–38 s, warmup 5.5–6 s.
+- Release manifest now includes role `e2`; model card has the new artifact table; analysis doc and
+  audit §310 updated. Use native e2 for long context; precision remains the fallback and p5k/short
+  prefill winner.
+

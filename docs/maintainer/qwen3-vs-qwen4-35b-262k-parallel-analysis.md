@@ -76,7 +76,7 @@ down 688,128 B = 1,802,240 B（相同）。
 - Qwen4 的 fused expert binding 是单对象、无 `parts`，新增解析；MTP 的 3 个 GGML q8 fused expert bank
   不拆（`ggml_block_v1` 不是 row_split）；主 text 的 **120 个 q4_g64/q5_g64 矩阵对象拆成 30,720 个
   per-expert 对象**，产出 `31,831 objects`、`35,600,954,112 B` 的实验 artifact
-  （`R:\model\_archive\qwen4_35b_a3b_e2_experimental_20261215\qwen4_35b_a3b_e2.ninfer`）。
+  （`R:\model\qwen4_35b_a3b_e2\qwen4_35b_a3b_e2.ninfer`）。
 - 直接跑会暴露第二个缺口：Qwen4 的 split gate/up/down CPU 半边只支持 q4/q6（`split.cpp::code_bits`），
   q4native 的 down 是 **q5_g64**；`NINFER_HOST_FREEZE=1` 后走到 CPU 半边的 q5 专家报
   `routed_swiglu CPU: the split expert form has no kernel for this code width`。已补 `row_all_tokens<5>`
@@ -104,3 +104,33 @@ down 688,128 B = 1,802,240 B（相同）。
 4. 若要在 24 GB 上继续挖 Qwen4 的 native 流式：优先补 **q5/q4 CPU 快路 + native e2 family defaults
    （host freeze/prefetch）**，以及把 expert slot 从“每矩阵 3 槽”向 Qwen3.6 的 gate_up fused 靠拢；
    预期上限是 Qwen3.6 e2 的 4090 水平，而不是 32GB 的 1,094 tok/s。
+
+## 6. 2026-12-15 10:xx 更新：native e2 已落地并优于 precision（覆盖 §4 的临时结论）
+
+§4 的 09:2x 原型（`NINFER_HOST_FREEZE=1`，p27 4.79s、约35 tok/s）**已被推翻**：随后定位到根因是
+Qwen4 `apply_family_decode_defaults` 仍给 per-expert e2 设置 resident-expert 的 static placement
+（pivot 在启动预加载 20,760 设备专家，host 9,960 槽全被 complement 占用 → 首 prefill
+“every slot is in flight”）。修复后（per-expert 对象跳过 family defaults；static placement/tier
+alias 默认仅 `ggml_expert_banks`；`NINFER_STATIC_PLACEMENT=0` 生效；Q5_G64 CPU split 路径已在
+70d5447c8 加入），e2 **不需要** `NINFER_FAMILY_DEFAULTS=0` 或 `NINFER_HOST_FREEZE=1`：
+
+- 产物已提升为 canonical：`R:\model\qwen4_35b_a3b_e2\qwen4_35b_a3b_e2.ninfer`，35,600,954,112 B，
+  SHA `c1722bc0fe41ed386e23a022fe75e985919c6f502980beb3e27a4f051b700a3c`，artifact id
+  `c6818c6c3f2644e18020eac1176afa90`，31,831 objects（30,720 per-expert 主专家；MTP 3 个 GGML q8
+  bank 保持 fused），`text.proposal` full。
+- 门禁：24-id 与 precision 逐位一致；PPL **1.175366** vs precision/q4native **1.175399**（Δ −0.000033；
+  PPL 非逐位，q5 host CPU 通用算术）。
+- c4/262k auto shared KV 411,968 tokens、rk4v4、vision、no-spec、chunk 4096、warm server：
+  * p27 → 117 out：**total 2.49 s**（TTFT 0.60 s，decode ~62 tok/s），precision 3.33 s/~35；
+  * p5k → 16 out：e2 3.36 s（TTFT 2.9 s），precision 1.83 s（TTFT 1.5 s）—— **唯一 e2 输项（中短 prefill）**；
+  * p90k → 64 out：e2 **TTFT 17.9 s / total 19.0 s**，precision 21.1/23.0；
+  * 4×p20k 并发（64 out each）：e2 **wall 19.9 s**，precision 24.7 s；
+  * 4×p90k 并发（16 out each）：e2 **wall 55.9 s**（TTFT 53.7–55.6 s，全部完成），precision 84.1 s。
+- MTP3 k=3 p27：2.56 s/117 out（≈no-spec）；DFlash2 k=12：6.14 s/83 out（慢）→ 长上下文仍自动去 spec。
+- 控制器：console auto-line 在 `max_context>=20480` 时 q4native/precision 启动都优先 sibling
+  `_e2.ninfer`，找不到才 fallback precision；短上下文保持 q4native。e2 startup 约 35–38 s、warmup
+  5.5–6 s。**native e2 现为长上下文首选；precision 退为 fallback / p5k 短中段 prefill 优选项。**
+
+原始 Qwen3.6 对照结论不变：32 GiB 全 resident 的 1,094 tok/s 是硬件容量结果；但现在 24 GB 4090 上
+native e2 已在 c4/262k 明显超过 precision（尤其 4×90k 55.9s vs 84.1s），同时仍远低于 32 GiB 常驻。
+

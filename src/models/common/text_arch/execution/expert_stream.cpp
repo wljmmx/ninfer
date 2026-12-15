@@ -4242,7 +4242,10 @@ bool ExpertStream::pivot_partition(cudaStream_t stream) {
 // materialises the pool once and publishes one table per run. Doing it here means the first decode
 // step finds pivot_state()==2 and pays nothing.
 bool pivot_experts_for_decode(cudaStream_t stream) {
-    if (std::getenv("NINFER_STATIC_PLACEMENT") == nullptr) { return false; }
+    const char* placement = std::getenv("NINFER_STATIC_PLACEMENT");
+    if (placement == nullptr || *placement == '\0' || std::strtol(placement, nullptr, 10) == 0) {
+        return false;
+    }
     auto& streams = pivot_streams();
     if (streams.empty()) { return false; }
     return streams.front()->pivot_partition(stream);
