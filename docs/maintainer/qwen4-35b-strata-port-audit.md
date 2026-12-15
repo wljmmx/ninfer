@@ -11110,3 +11110,11 @@ qsa_prepare/qsa_sparse_gqa/qsa_layer 真实读写，goal active。
 全 miss 最坏 3.996ms。目标 5.5–8.3ms/step，平均取决于真实相邻 decode 步的 selection overlap；
 需 dump 连续步实测。全部测试 exit 0；仍未接 qsa_layer/host 写读，goal active。
 
+### 313.16 真实连续 decode 步 QSA selection overlap（round 17）
+
+selection dump 加序号；6,818-token real wikitext、q4native、10 层、10-token decode（14 个 T=1）：
+相邻步平均命中 262.4/512、平均新增 249.6 blocks/layer/step（min44 max507；各层 avg_new
+233–261）。按 4 独立 lane 推算平均上传 ≈21.7MB/step（最坏44.6MB）、12.3GB/s ≈1.8ms；grouped
+resolve 随 miss 降低 ≈0.2–0.4ms → 硬件合计约 2–3ms/step，在 5.5–8.3ms 预算内。仍需 4-lane 实测
+union/冲突并接 qsa_layer 写读；goal active。
+

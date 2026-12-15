@@ -279,3 +279,21 @@ benchmark（`test_qsa_kv_stream_resolve.cu`）：10 个 QSA 层，每层 2048 di
   overlap/平均 miss（当前 dump 只覆盖单步 T=1），并完成 qsa_layer 接线。
 - 全部测试 exit 0；upload 3.603ms/12.37GB/s，resolve 0.656ms。
 
+## 19. round 17：真实连续 decode 步的 selection overlap 实测（关键）
+
+- `NINFER_QSA_SELECTION_DUMP` 文件名加入 per-layer 调用序号 `s<N>`（qsa_layer.cpp 静态计数器），
+  同一真实 wikitext prompt（6,818 tokens）、q4native、10 个 QSA 层、10-token decode 导出每步
+  `block_ids_s*_layer*_T1.bin`（共 480 个文件，14 个 T=1 调用含 warmup/步进）。
+- 实际相邻 decode 步（layer 间分别统计，512 blocks/query）：
+  - 平均命中 **262.4** blocks，平均新增/miss **249.6** blocks/layer/step（min 44，max 507）；
+  - 各层 avg_new：233.2–261.2，差别不大；命中率约 51%。
+- 对 4 独立 lane 的预算推算（假设各 lane 独立、每层同分布，block/layer 2,176B）：
+  每步平均上传 **4×249.6×10×2,176B ≈21.7 MB**（全 miss 最坏是 44.6MB），
+  12.3GB/s 上传约 **1.8 ms**；10 层 grouped resolve 随 miss 数下降，约 0.2–0.4ms。
+  加上全 10 层 grouped resolve 的 warm/partial 成本，平均硬件开销约 **2–3ms/step**，在目标
+  5.5–8.3ms 预算内，留 2.5–6ms 给 QSA attention/expert；这比之前全 miss 最坏估算乐观。
+- 注意：当前 dump 是单 lane（实际 4 lane 需各自 selection 并集/污染）；41% misses 仍要求平均
+  upload 与 attention/expert 重叠，且全 miss 步（max new 507）仍接近 worst-case 4ms。
+- 结论：真实 selection overlap 支持 4-token KV streaming 的可行性；下一步用 4 lane 真实
+  selection 做一次完整 grouped resolve+upload 模拟，并进入 qsa_layer/host 写读接线。
+

@@ -327,9 +327,13 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
         // exact read set the sparse read will use. Dump them under the existing layer/T gate so a
         // host can measure how many 4-token blocks (and how many 64-token pages contain them) a
         // step actually reads. The dense arm above has no selection and dumps nothing.
-        qsa_dump_tensor("NINFER_QSA_SELECTION_DUMP", "block_ids", qsa.block_ids, fidx,
+        static std::uint32_t selection_dump_seq[64] = {};
+        const std::uint32_t seq = selection_dump_seq[static_cast<std::uint32_t>(fidx) & 63U]++;
+        const std::string ids_name = "block_ids_s" + std::to_string(seq);
+        const std::string counts_name = "block_counts_s" + std::to_string(seq);
+        qsa_dump_tensor("NINFER_QSA_SELECTION_DUMP", ids_name.c_str(), qsa.block_ids, fidx,
                         width * batch, s);
-        qsa_dump_tensor("NINFER_QSA_SELECTION_DUMP", "block_counts", qsa.block_counts, fidx,
+        qsa_dump_tensor("NINFER_QSA_SELECTION_DUMP", counts_name.c_str(), qsa.block_counts, fidx,
                         width * batch, s);
     qsa_mark(s, "indexer", fidx);
         // The sparse Op applies the output gate itself, so its output is already the gated
