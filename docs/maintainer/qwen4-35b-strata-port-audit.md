@@ -11180,3 +11180,11 @@ streamed kernel；需新增 `qsa_sparse_gqa_streamed`/`qsa_indexer_streamed`（�
 4-token slot table / host index keys，并在 prepare 写 host/slot；先单层数值 parity。本轮只确认
 该分叉点，未写 streamed kernel；goal active。
 
+### 313.25 64-token kernel 不能靠局部 page 打包复用（round 27）
+
+核对了 sparse_gqa_tile.cuh:55-63 / simt.cuh:30-39：page=tables[g/16], row=4*(g%16) 固定；每
+logical page 选中 blocks 必须位于同一 physical page 的固定 row。页覆盖95–100%时一页对一页无
+显存收益；多 logical page 共享 physical page 需 residue-disjoint 动态重排+每次 selection 改
+block_tables 且 prepare/indexer 同表，复杂且仍需新核。结论：必须新 streamed 分支；本轮无内核
+改动，goal active。
+

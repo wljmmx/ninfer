@@ -436,3 +436,21 @@ benchmark（`test_qsa_kv_stream_resolve.cu`）：10 个 QSA 层，每层 2048 di
   `sparse_gqa_launch.cu` 模板 fork 或新增 `qsa_sparse_gqa_streamed` + `qsa_indexer_streamed`），
   先做单层数值 parity，再接 qsa_layer grouped resolve/真实 4×84k 压测。goal active。
 
+## 28. round 27：为何不能复用 64-token kernel 做“局部 page 打包”
+
+进一步核对 `sparse_gqa_tile.cuh:55-63` / `sparse_gqa_simt.cuh:30-39`：内核用
+`page = tables[table_row*stride + g/16]`、`row = 4*(g%16)` 取 K/V/scales 地址，也就是说
+**每个 logical page 的所有 selected 4-token blocks 必须落在同一 physical page 的各自固定 row
+(g%16)**。因此：
+
+- 若把一个 physical 64-token page 分配给一个 logical page（只存它选中的 blocks），页覆盖率实测
+  95–100% → 设备占用几乎不下降；
+- 若让多个 logical pages 共享同一 physical page，要求它们的 selected block residue 集合互不相交，
+  并且每次 selection 变化都要重算/重写 block_tables（host 读回 selection）与 prepare 的目标页；
+  这不是现成 page table 能表达，且仍需 streamed prepare/读写核；
+- 当前 `qsa_prepare` 在 append 时也按 block_tables 选 physical page，改写 page table 会同时影响
+  KV 写入路径与 index keys（同 block table）。
+结论与 round 26 一致：不能通过现有 kernel/表的“小改”实现精确 4-token 流式；必须新增
+streamed sparse_gqa/indexer/prepare 分支（或完整实现上述动态 packing + prepare，复杂度更高）。
+本轮只确认该不可能性与设计约束，未改内核；goal active。
+
