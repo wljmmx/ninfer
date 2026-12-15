@@ -892,3 +892,21 @@ goal 保持 active（未满足 decode 性能门槛，不能宣称生产可用）
   实测 max_context=1m 无 env 启动4.4s内干净FATAL，不再进入非法寻址。
 - 结论：host KV 分层/分页是c4/1m（prefill性能）与c8/1m（启动内存）共同的前置；必须先做，
   然后才是 indexer 扫描/压缩优化。
+
+## 45. round 42：c4/1m prefill停顿不是 graph、managed也不能解；c1/1m短prompt快（0.5s/7.65k prefill）
+
+- 关闭CUDA graph（`--no-cuda-graph`）重跑 c4/1m 4路16k prompt：启动38.6s，但 prefill 仍每
+  30s 才2048 token、20s `[hang] no scheduling pass`、host CPU300–500%，有效仍约68 tok/s；
+  graph不是根因。
+- 再次opt-in试 `NINFER_QSA_HOST_MANAGED=1` 跑同 c4/1m 16k：启动29.1s，prefill模式完全相同
+  （token吞吐/20s gaps不变）；managed不能解决，已回退。
+- 对照 c1/1m（同上1m visible/host5440MiB/index640MiB）3717-token prompt：启动6.5s、
+  TTFT489ms、total506ms、prefill7.65k tok/s、decode174 tok/s，正常。说明1m envelope在单路
+  短/中 prompt 可用，c4/1m 的停顿只在多路/大上下文与内存压力下出现（host pool21.25GiB+4lane
+  KV/workspace），不是单层QSA Op慢（c1 timing单层gpu~0.1ms，但注意 timing event sync在
+  capture中会触发cudaErrorStreamCaptureInvalidated，需配--no-cuda-graph）。
+- 复测 c2/1m 启动时（此前free42GiB成功）因主机free降到~21GiB后在host pool分配再次
+  `cudaHostAllocMapped failed`；反复探测后OS standby/cache/驱动占用使pinned分配极其脆弱，
+  证明全量pinned host pool不可依赖，必须改 host分层/可分页。
+- 下一步：实现 host KV 分层/可分页（只将工作集/活跃块放在 pinned UVA，冷块在pageable/
+  文件式后备）；这是c8/1m启动、c4/1m prefill与长稳的共同阻塞。

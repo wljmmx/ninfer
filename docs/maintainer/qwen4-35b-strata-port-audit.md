@@ -11431,3 +11431,15 @@ index压缩。
   实测无env的max_context1m在4.4s内FATAL提示设置NINFER_QSA_VISIBLE_TOKENS，不再出现
   之前非法寻址导致的cudaErrorIllegalAddress。commit待记录。
 - 下一步：host KV分层/分页为c4/1m prefill性能与c8/1m启动共同前置。
+
+### 313.43 round42：c4/1m停顿与graph/managed无关；c1/1m短prompt正常0.5s
+
+- `--no-cuda-graph` c4/1m 4×16k prefill仍每30s 2048token+20s no scheduling pass+host CPU300–500%，
+  有效~68tok/s → graph非根因。
+- 再次opt-in `NINFER_QSA_HOST_MANAGED=1`：启动29.1s，prefill模式不变；已回退。
+- 对照 c1/1m 3717-token prompt：启动6.5s、TTFT489ms、total506ms、prefill7.65k、decode174；
+  说明1m envelope单路短/中prompt正常，c4/1m停顿是多路+内存压力。
+- c2/1m重测时主机free降到~21GiB后再次cudaHostAllocMapped failed（此前free42GiB成功）；
+  OS cache/驱动占用使全量pinned host pool极不稳定 → 必须host分层/分页。
+- c1 QSA_OP_TIMING显示单层gpu ~0.1ms，但timing event sync在graph capture中会导致
+  cudaErrorStreamCaptureInvalidated（需--no-cuda-graph配合）。next: 实现host KV分层/分页。
