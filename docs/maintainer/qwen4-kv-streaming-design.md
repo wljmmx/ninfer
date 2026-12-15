@@ -1337,3 +1337,24 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - 仍待：prepare fallback目前仍做metadata D2H readback + stream sync + flush，因而大上下文
   prefill仍会被每层prepare sync串行化；下一步让prepare目标block pin也可异步/主机预算直接
   pin，并扩展window/rolling策略与长稳验证。
+
+## 74. demand prepare侧：host-known positions/table_rows直接pin目标block（去D2H readback）
+
+- TextContext 增加 `active_qsa_table_rows_host_`；`prefill_batch` 绑定 host positions/table_rows
+  spans，`ordinary_decode_batch` 新增 host_kv_table_rows参数并绑定。
+- qsa_layer tier fallback 在 demand_enabled 且 host positions/valid/table_rows 足够时，不再
+  cudaMemcpyAsync positions/valid/table_rows D2H；直接在host计算目标global blocks、pin/
+  publish、launch prepare，标记direct=hostpin（Stats env有该行）。
+- 正确性注意：第一版仅在 `tier_window_dirty && new_needed>free_slots` 时才sync，仿真
+  window1024出现一lane输出乱码（`#t your #elf toght,`），说明 CPU pin/替换window entry与
+  前一趟GPU upload/prepare仍在flight存在竞争；已改为 **在hostpin之前只要tier_window_dirty
+  就 cudaStreamSynchronize(s)**，再pin+launch prepare（prepare后不立即sync/flush）。修正后同测试
+  4路输出恢复连贯，lane2/lane1 hash与旧demand run一致。
+- 修正后实测：c4/maxctx4096/kv16384/slots4096/window1024/demand=1/no-graph、约1.9–2.2k
+  prompts max-new8：startup5.03s、4路8输出无错误；TTFT0.53–1.2s、total1.1–1.3s、
+  prepare1.46–1.71ms、decode98.7–120.7tok/s；统计有160条 `direct=hostpin`；pager日志
+  `[qsa-host-demand] served=103/135/167/199/231 ... window=1024`，确认同时走了hostpin
+  prepare与GPU demand upload两种按需路径。
+- 限制：hostpin路径每层开始时仍sync一次（防止window竞争），尚未做到完全异步prepare；
+  但已去掉每层metadata D2H与prepare后sync/flush。下一步需把prepare窗口更新做epoch/
+  protection避免sync，并验证长上下文。

@@ -1536,6 +1536,7 @@ void TextContext::mtp_forward_ar_step(const Tensor& token, const Tensor& previou
 
 void TextContext::ordinary_decode_batch(const Tensor& ids, std::span<const std::int32_t> host_ids,
                                         std::span<const std::int32_t> host_cache_positions,
+                                        std::span<const std::int32_t> host_kv_table_rows,
                                         const Tensor& cache_positions,
                                         const Tensor& rope_positions, const Tensor& kv_table_rows,
                                         const Tensor& linear_state_source_slots,
@@ -1550,6 +1551,9 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, std::span<const std::
     require_tensor_shape(cache_positions, DType::I32, {batch}, "ordinary decode cache positions");
     if (host_cache_positions.size() < static_cast<std::size_t>(batch)) {
         throw std::invalid_argument("ordinary decode host cache positions are short");
+    }
+    if (host_kv_table_rows.size() < static_cast<std::size_t>(batch)) {
+        throw std::invalid_argument("ordinary decode host KV table rows are short");
     }
     require_tensor_shape(rope_positions, DType::I32, {batch}, "ordinary decode RoPE positions");
     require_tensor_shape(kv_table_rows, DType::I32, {batch}, "ordinary decode KV rows");
@@ -1583,6 +1587,8 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, std::span<const std::
         ScopedPositions cache_binding(active_cache_positions_, cache_positions);
         ScopedValue<std::span<const std::int32_t>> qsa_positions_host_binding(
             active_qsa_positions_host_, host_cache_positions);
+        ScopedValue<std::span<const std::int32_t>> qsa_table_rows_host_binding(
+            active_qsa_table_rows_host_, host_kv_table_rows);
         ScopedPositions rope_binding(active_rope_positions_, rope_positions);
         ScopedEnvelope envelope_binding(active_causal_attention_envelope_, envelope);
         ScopedValue<const Tensor*> kv_binding(active_kv_table_rows_, &kv_table_rows);
@@ -2109,6 +2115,10 @@ void TextContext::prefill_batch(std::span<const std::int32_t> ids,
         active_linear_state_destination_slots_host_, state_destination_slots);
     ScopedValue<std::span<const std::int32_t>> valid_host_binding(active_valid_columns_host_,
                                                                   valid_columns);
+    ScopedValue<std::span<const std::int32_t>> qsa_positions_host_binding(active_qsa_positions_host_,
+                                                                          positions);
+    ScopedValue<std::span<const std::int32_t>> qsa_table_rows_host_binding(
+        active_qsa_table_rows_host_, kv_table_rows);
 
     Tensor x = work_.alloc(DType::BF16, {dimension(config_.hidden_size), columns});
     ops::embedding(d_ids.view({columns}), *embed_, x, stream);
