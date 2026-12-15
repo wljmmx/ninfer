@@ -355,6 +355,49 @@ void kv_stream_upload_missed(const KvStreamDeviceMap& map, const std::uint8_t* h
         map, host_blocks_device, device_slots, block_bytes);
 }
 
+namespace {
+__global__ void kv_stream_upload_missed_window_kernel(
+    KvStreamDeviceMap map, const std::int32_t* host_slot_table,
+    const std::uint8_t* host_window_device, std::uint8_t* device_slots,
+    std::uint64_t block_bytes) {
+    const std::int32_t misses = map.ctl[2];
+    for (std::int32_t k = blockIdx.x; k < misses; k += gridDim.x) {
+        const std::int32_t block = map.miss_block[k];
+        const std::int32_t slot = map.miss_slot[k];
+        const std::int32_t host_slot = host_slot_table[block];
+        if (host_slot < 0) {
+            map.ctl[3] = 1;
+            continue;
+        }
+        const auto* src = host_window_device + std::uint64_t(host_slot) * block_bytes;
+        auto* dst = device_slots + std::uint64_t(slot) * block_bytes;
+        if ((block_bytes & 15U) == 0 && (reinterpret_cast<std::uintptr_t>(src) & 15U) == 0 &&
+            (reinterpret_cast<std::uintptr_t>(dst) & 15U) == 0) {
+            const auto* s4 = reinterpret_cast<const uint4*>(src);
+            auto* d4 = reinterpret_cast<uint4*>(dst);
+            const std::uint64_t n4 = block_bytes / 16U;
+            for (std::uint64_t i = threadIdx.x; i < n4; i += blockDim.x) d4[i] = s4[i];
+        } else {
+            for (std::uint64_t i = threadIdx.x; i < block_bytes; i += blockDim.x)
+                dst[i] = src[i];
+        }
+    }
+}
+} // namespace
+
+void kv_stream_upload_missed_window(const KvStreamDeviceMap& map,
+                                    const std::int32_t* host_slot_table,
+                                    const std::uint8_t* host_window_device,
+                                    std::uint8_t* device_slots, std::uint64_t block_bytes,
+                                    cudaStream_t stream) {
+    if (host_slot_table == nullptr || host_window_device == nullptr) {
+        throw std::invalid_argument("kv stream window upload: missing host window pointers");
+    }
+    const int blocks = std::min(map.n_slots, 256);
+    kv_stream_upload_missed_window_kernel<<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
+        map, host_slot_table, host_window_device, device_slots, block_bytes);
+}
+
 void kv_stream_upload_missed_host(KvStreamDeviceState& state, KvStreamHostTier& host,
                                   cudaStream_t stream) {
     const KvStreamDeviceMap map = state.map();

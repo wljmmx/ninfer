@@ -1136,3 +1136,27 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - 优化方向确定：把 positions/valid/table_rows host-known元数据从引擎传入（避免每层D2H sync），
   prepare 用异步 device staging / event保护 flush，host-driven upload 改异步/批量；
   c8/1m启动已经成功(ready7.0s, index5120MiB, pages131072/131072 resident)，下一步也需实测生成。
+
+## 61. round 58：保守 prefill 预 pin 区间 + GPU window upload fast path，c4/1m 16k 从286s降到17.5s
+
+关键优化（env host-tier 路径）：
+- 当 pass 有 host-known `active_qsa_visible_tokens_` 且
+  `table_rows * ceil(visible_tokens/4) <= window_blocks` 时，prefill 不再读回 positions/valid：
+  直接为所有 table row 的 `g=0..ceil(visible/4)-1` 预 pin 全部可能 block，publish mapping；
+  prepare 在窗口上异步写入，**不立即 sync/flush**，用 `tier_window_dirty` 跟踪；仅当后续 pin
+  需要超过 free_slots 时才 stream sync 后再 pin（release_slot 会在淘汰时把 victim flush 回
+  backing）。超出 window 的 fallback 仍走旧 metadata readback/host-driven 路径并在切换前 sync。
+- 新增纯 GPU `kv_stream_upload_missed_window`：worker kernel 对每个 miss block 查
+  `device_slot_table`，从 `window_device_base + slot*block_bytes` 拷贝到 device slot；
+  host_slot<0 时置 ctl[3]（不访问非法内存），无需 host readback/sync。
+- qsa_layer tier resolver：conservative prefill 用 `kv_stream_resolve_qsa_serial` +
+  `kv_stream_upload_missed_window`；非保守/decode 保留 `kv_stream_resolve_qsa_host_step`。
+
+实测（c4/maxctx1m/visible1m/slots32768/host-tier/no-graph，4路约15.8–16.9k tokens，max-new16）：
+- 优化前：总耗时285.9–286.3s、TTFT253.7–285.7s、prefill228.9–232.7tok/s、decode30.3–50.7tok/s。
+- 优化后：startup5.54s；**总耗时17.5–17.8s、TTFT15.2–17.6s、prefill3.71–3.88k tok/s、
+  decode59.9–69.2 tok/s**；4路全部16输出、无错误（lane hash仍受q4native run波动影响）。
+  c4/4096 host-tier短smoke也正常。
+- 仍待：decode (active_qsa_visible_tokens_=0) 仍走 host-driven upload 同步路径，decode约60–69tok/s；
+  visible范围超过window的更大上下文（如c4 >32k tokens）会落回慢 fallback；c8/1m生成未测；
+  需要扩大/分层window或device-staged upload，才能把1m全段/长稳做到≥100tok/s。

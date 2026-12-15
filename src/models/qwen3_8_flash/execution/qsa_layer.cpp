@@ -302,6 +302,7 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
     qsa_timer.begin(s);
     Tensor prepared_query      = projected.query;
     Tensor prepared_index_query = projected.index_query;
+    bool tier_window_direct = false;
     if (streamed) {
         ops::QsaPrepareStreamCache stream_prepare{
             stream_runtime->storage(),
@@ -317,6 +318,55 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
         if (stream_layer->tiered()) {
             const auto tier_t0 = std::chrono::steady_clock::now();
             auto* tier = stream_layer->host_tier.get();
+            const int pass_visible_host = active_qsa_visible_tokens_;
+            const std::uint64_t visible_blocks =
+                pass_visible_host > 0 ? (static_cast<std::uint64_t>(pass_visible_host) + 3) / 4 : 0;
+            const std::uint64_t total_rows = stream_runtime->table_rows();
+            const bool conservative =
+                pass_visible_host > 0 && total_rows > 0 &&
+                total_rows <= tier->window_blocks() &&
+                visible_blocks <= tier->window_blocks() / total_rows;
+            if (conservative) {
+                std::uint64_t new_needed = 0;
+                for (std::uint64_t r = 0; r < total_rows; ++r)
+                    for (std::uint64_t g = 0; g < visible_blocks; ++g)
+                        if (tier->slot_of(r * static_cast<std::uint64_t>(stream_runtime->blocks_per_row()) + g) < 0)
+                            ++new_needed;
+                if (stream_layer->tier_window_dirty && new_needed > tier->free_slots()) {
+                    if (cudaStreamSynchronize(s) != cudaSuccess)
+                        throw std::runtime_error("qsa_layer host-tier prepare: prior sync failed");
+                    stream_layer->tier_window_dirty = false;
+                }
+                for (std::uint64_t r = 0; r < total_rows; ++r)
+                    for (std::uint64_t g = 0; g < visible_blocks; ++g)
+                        (void)tier->pin_block(
+                            r * static_cast<std::uint64_t>(stream_runtime->blocks_per_row()) + g);
+                tier->publish_mapping();
+                stream_prepare.host_window =
+                    const_cast<std::uint8_t*>(tier->window_device_base());
+                stream_prepare.host_slot_table = tier->device_slot_table();
+                ops::qsa_prepare_streamed(projected, prepare_parameters, batch_view, rope, before,
+                                          stream_prepare, records, prepared_query,
+                                          prepared_index_query, execution);
+                stream_layer->tier_window_dirty = true;
+                tier_window_direct = true;
+                if (std::getenv("NINFER_QSA_HOST_TIER_STATS") != nullptr) {
+                    const auto tier_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - tier_t0).count();
+                    std::fprintf(stderr,
+                                 "[qsa-host-prepare] layer=%d tokens=%d blocks=%llu window=%llu "
+                                 "total=%.2fms direct=1\n",
+                                 fidx, width * batch,
+                                 static_cast<unsigned long long>(total_rows * visible_blocks),
+                                 static_cast<unsigned long long>(tier->window_blocks()), tier_ms);
+                    std::fflush(stderr);
+                }
+            } else {
+            if (stream_layer->tier_window_dirty) {
+                if (cudaStreamSynchronize(s) != cudaSuccess)
+                    throw std::runtime_error("qsa_layer host-tier prepare: prior dirty sync failed");
+                stream_layer->tier_window_dirty = false;
+            }
             std::vector<std::int32_t> pos(static_cast<std::size_t>(width) * batch);
             std::vector<std::int32_t> valid(static_cast<std::size_t>(batch));
             std::vector<std::int32_t> table_rows(static_cast<std::size_t>(batch));
@@ -371,6 +421,7 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                              fidx, width * batch, blocks.size(),
                              static_cast<unsigned long long>(tier->window_blocks()), tier_ms);
                 std::fflush(stderr);
+            }
             }
         } else {
             ops::qsa_prepare_streamed(projected, prepare_parameters, batch_view, rope, before,
@@ -476,14 +527,30 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                 std::getenv("NINFER_QSA_STREAM_TIMING") != nullptr;
             cudaEvent_t resolve_begin = nullptr, resolve_mid = nullptr, resolve_end = nullptr;
             if (stream_layer->tiered()) {
-                ops::detail::qsa::kv_stream_resolve_qsa_host_step(
-                    *stream_layer->state, *stream_layer->host_tier,
-                    static_cast<const std::int32_t*>(selected.block_ids.data),
-                    static_cast<const std::int32_t*>(selected.block_counts.data),
-                    static_cast<const std::int32_t*>(batch_view.positions.data),
-                    static_cast<const std::int32_t*>(batch_view.valid_columns.data),
-                    static_cast<const std::int32_t*>(batch_view.table_rows.data), width, batch,
-                    stream_runtime->blocks_per_row(), selection_blocks, s);
+                if (tier_window_direct) {
+                    ops::detail::qsa::kv_stream_resolve_qsa_serial(
+                        stream_layer->state->map(),
+                        static_cast<const std::int32_t*>(selected.block_ids.data),
+                        static_cast<const std::int32_t*>(selected.block_counts.data),
+                        static_cast<const std::int32_t*>(batch_view.positions.data),
+                        static_cast<const std::int32_t*>(batch_view.valid_columns.data),
+                        static_cast<const std::int32_t*>(batch_view.table_rows.data), width, batch,
+                        stream_runtime->blocks_per_row(), selection_blocks, s);
+                    ops::detail::qsa::kv_stream_upload_missed_window(
+                        stream_layer->state->map(),
+                        stream_layer->host_tier->device_slot_table(),
+                        stream_layer->host_tier->window_device_base(),
+                        stream_layer->state->slots(), stream_layer->host_tier->block_bytes(), s);
+                } else {
+                    ops::detail::qsa::kv_stream_resolve_qsa_host_step(
+                        *stream_layer->state, *stream_layer->host_tier,
+                        static_cast<const std::int32_t*>(selected.block_ids.data),
+                        static_cast<const std::int32_t*>(selected.block_counts.data),
+                        static_cast<const std::int32_t*>(batch_view.positions.data),
+                        static_cast<const std::int32_t*>(batch_view.valid_columns.data),
+                        static_cast<const std::int32_t*>(batch_view.table_rows.data), width, batch,
+                        stream_runtime->blocks_per_row(), selection_blocks, s);
+                }
             } else if (stream_timing) {
                 (void)cudaEventCreate(&resolve_begin);
                 (void)cudaEventCreate(&resolve_mid);

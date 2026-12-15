@@ -159,7 +159,7 @@ KvStreamHostTier::KvStreamHostTier(KvStreamHostTier&& other) noexcept
       backing_mapped_(other.backing_mapped_),
       window_host_(other.window_host_), window_device_(other.window_device_),
       slot_table_host_(other.slot_table_host_), slot_table_device_(other.slot_table_device_),
-      slot_block_(other.slot_block_), clock_(other.clock_) {
+      slot_block_(other.slot_block_), clock_(other.clock_), pinned_count_(other.pinned_count_) {
     other.n_blocks_ = other.block_bytes_ = other.window_blocks_ = 0;
     other.backing_ = nullptr;
     other.backing_mapping_ = nullptr;
@@ -169,6 +169,7 @@ KvStreamHostTier::KvStreamHostTier(KvStreamHostTier&& other) noexcept
     other.slot_table_host_ = other.slot_table_device_ = nullptr;
     other.slot_block_ = nullptr;
     other.clock_ = 0;
+    other.pinned_count_ = 0;
 }
 
 KvStreamHostTier& KvStreamHostTier::operator=(KvStreamHostTier&& other) noexcept {
@@ -183,6 +184,7 @@ void KvStreamHostTier::reset() {
     std::fill_n(slot_table_host_, n_blocks_, -1);
     std::fill_n(slot_block_, window_blocks_, -1);
     clock_ = 0;
+    pinned_count_ = 0;
     (void)cudaMemcpy(slot_table_device_, slot_table_host_,
                      static_cast<std::size_t>(n_blocks_) * sizeof(std::int32_t),
                      cudaMemcpyHostToDevice);
@@ -231,6 +233,7 @@ void KvStreamHostTier::release_slot(std::uint32_t slot) {
     std::memcpy(backing_block(static_cast<std::uint64_t>(old)), window_block(slot), block_bytes_);
     slot_table_host_[old] = -1;
     slot_block_[slot] = -1;
+    if (pinned_count_ > 0) --pinned_count_;
 }
 
 std::int32_t KvStreamHostTier::pin_block(std::uint64_t global) {
@@ -242,6 +245,7 @@ std::int32_t KvStreamHostTier::pin_block(std::uint64_t global) {
     std::memcpy(window_block(slot), backing_block(global), block_bytes_);
     slot_block_[slot] = static_cast<std::int32_t>(global);
     slot_table_host_[global] = static_cast<std::int32_t>(slot);
+    ++pinned_count_;
     return static_cast<std::int32_t>(slot);
 }
 

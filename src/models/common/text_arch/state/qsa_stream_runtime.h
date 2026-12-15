@@ -29,6 +29,7 @@ struct QsaStreamLayerRuntime {
     std::unique_ptr<ops::detail::qsa::KvStreamHostTier> host_tier;
     std::unique_ptr<ops::detail::qsa::KvStreamDeviceState> state;
     std::uint8_t* index_keys = nullptr;
+    bool tier_window_dirty = false;
     [[nodiscard]] bool tiered() const noexcept { return host_tier != nullptr; }
 };
 
@@ -52,6 +53,11 @@ public:
         return static_cast<std::uint32_t>(layers_.size());
     }
     [[nodiscard]] std::int64_t blocks_per_row() const noexcept { return blocks_per_row_; }
+    [[nodiscard]] std::uint64_t table_rows() const noexcept {
+        return blocks_per_row_ > 0 ? static_cast<std::uint64_t>(n_blocks_) /
+                                         static_cast<std::uint64_t>(blocks_per_row_)
+                                   : 0;
+    }
     [[nodiscard]] std::uint64_t block_bytes() const noexcept { return block_bytes_; }
     [[nodiscard]] std::int64_t n_blocks() const noexcept { return n_blocks_; }
     [[nodiscard]] std::int32_t n_slots() const noexcept { return n_slots_; }

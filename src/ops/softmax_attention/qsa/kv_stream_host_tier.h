@@ -52,6 +52,9 @@ public:
     // table entry is cleared; the requested block is copied from backing into the window.
     [[nodiscard]] std::int32_t pin_block(std::uint64_t global);
     [[nodiscard]] std::int32_t slot_of(std::uint64_t global) const noexcept;
+    [[nodiscard]] std::uint64_t free_slots() const noexcept {
+        return window_blocks_ - pinned_count_;
+    }
 
     // Copy a mapped block's pinned bytes back to pageable backing (keeps the mapping).
     void flush_block(std::uint64_t global);
@@ -90,6 +93,7 @@ private:
     std::int32_t* slot_table_device_ = nullptr;
     std::int32_t* slot_block_ = nullptr;
     std::uint64_t clock_ = 0;
+    std::uint64_t pinned_count_ = 0;
 };
 
 } // namespace ninfer::ops::detail::qsa

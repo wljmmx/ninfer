@@ -105,3 +105,8 @@ Round 24 addendum: host tier + disk backing lets c8/1m startup succeed (ready7.0
 where the old pinned pool failed cudaHostAllocMapped. c1/1m 3717-token prompt with host tier is
 fast (TTFT514ms, prefill7.28k, decode118.1). c4/1m 16k prefill remains slow (per-layer syncs/
 cold upload) and is the next optimization target.
+Round 26 addendum: conservative prefill pre-pin range + GPU window upload fast path now avoids
+per-layer host readback/sync when `table_rows*ceil(visible/4)<=window_blocks`: c4/1m four~16k
+prompts improved from~286s total to17.5–17.8s, TTFT15.2–17.6s, prefill3.71–3.88k, decode59.9–69.2.
+New `kv_stream_upload_missed_window` reads host_slot_table/window on GPU; dirty window blocks are
+flushed on eviction; fallback host-driven path remains for decode/oversized visible ranges.

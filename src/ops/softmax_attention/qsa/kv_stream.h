@@ -116,6 +116,16 @@ private:
 void kv_stream_upload_missed_host(KvStreamDeviceState& state, KvStreamHostTier& host,
                                   cudaStream_t stream);
 
+// GPU-only upload through the host tier's pinned window (no host readback/sync): each miss block
+// is looked up in host_slot_table and copied from host_window + slot*block_bytes. A negative
+// mapping raises ctl[3] instead of dereferencing invalid memory. Used by the conservative prefill
+// path where all possible target blocks of the visible prefix were pre-pinned.
+void kv_stream_upload_missed_window(const KvStreamDeviceMap& map,
+                                    const std::int32_t* host_slot_table,
+                                    const std::uint8_t* host_window_device,
+                                    std::uint8_t* device_slots, std::uint64_t block_bytes,
+                                    cudaStream_t stream);
+
 // Resolver + host-driven upload step for the Phase B host tier (same inputs as the legacy
 // kv_stream_resolve_qsa_step, but the miss list is consumed through kv_stream_upload_missed_host).
 void kv_stream_resolve_qsa_host_step(KvStreamDeviceState& state, KvStreamHostTier& host,
