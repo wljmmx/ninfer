@@ -27,24 +27,38 @@ __launch_bounds__(Warps * 32) __global__ void sparse_gqa_simt_kernel(SparseGqaAr
         const int g        = ordinal < work.count
                                  ? (work.count == work.complete ? ordinal : a.ids[q * a.selected + ordinal])
                                  : work.complete;
-        int physical, row;
+        std::int64_t physical;
+        int row;
+        const std::uint8_t *key_base = a.key.data, *value_base = a.value.data;
+        const std::uint8_t *key_scale_base = a.key_scale.data,
+                           *value_scale_base = a.value_scale.data;
         if constexpr (Streamed) {
-            physical = a.stream_slots[std::int64_t(a.table_rows[q / a.tokens]) *
-                                          a.stream_block_stride +
-                                      g];
-            row      = j % 4;
+            const std::int64_t global =
+                std::int64_t(a.table_rows[q / a.tokens]) * a.stream_block_stride + g;
+            const int slot = a.stream_slots[global];
+            physical = slot >= 0 ? std::int64_t(slot) : global;
+            if (slot < 0) {
+                key_base = a.host_key.data;
+                value_base = a.host_value.data;
+                if constexpr (kSparseQuantized<Storage>) {
+                    key_scale_base = a.host_key_scale.data;
+                    value_scale_base = a.host_value_scale.data;
+                }
+            }
+            row = j % 4;
         } else {
             physical = table[g / 16];
             row      = 4 * (g % 16) + j % 4;
         }
-        const auto* kp = a.key.data + physical * a.key.page + kvh * a.key.head + row * a.key.row;
+        const auto* kp =
+            key_base + physical * a.key.page + kvh * a.key.head + row * a.key.row;
         const auto* vp =
-            a.value.data + physical * a.value.page + kvh * a.value.head + row * a.value.row;
+            value_base + physical * a.value.page + kvh * a.value.head + row * a.value.row;
         float keys[8], values[8];
         if constexpr (kSparseQuantized<Storage>) {
-            const auto* ks = a.key_scale.data + physical * a.key_scale.page +
+            const auto* ks = key_scale_base + physical * a.key_scale.page +
                              kvh * a.key_scale.head + row * a.key_scale.row;
-            const auto* vs = a.value_scale.data + physical * a.value_scale.page +
+            const auto* vs = value_scale_base + physical * a.value_scale.page +
                              kvh * a.value_scale.head + row * a.value_scale.row;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {

@@ -462,6 +462,7 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                 stream_runtime->blocks_per_row(),
                 stream_layer->state->map().page_table,
                 stream_layer->state->slots(),
+                static_cast<const std::uint8_t*>(stream_layer->host->device_view()),
             };
             ops::qsa_sparse_gqa_streamed(prepared_query, gated_query, stream_gqa, batch_view,
                                          selected, gqa_envelope, work_, attention, execution);

@@ -134,7 +134,7 @@ int compare_outputs(const void* a, const void* b, std::size_t bytes, const std::
 }
 
 int run(DeviceContext& device, int tokens, int batch, int history, bool padded, int cap,
-        float magnitude, KvCacheStorage storage, int query_heads) {
+        float magnitude, KvCacheStorage storage, int query_heads, bool host_fallback = false) {
     Fixture f(tokens, batch, history, padded, storage, false, query_heads);
     f.reset(0, cap, magnitude);
     const auto bytes = workspace_bytes(storage, query_heads, tokens, batch, f.envelope,
@@ -182,6 +182,24 @@ int run(DeviceContext& device, int tokens, int batch, int history, bool padded, 
         static_cast<const std::int32_t*>(f.batch.table_rows.data), tokens, batch, blocks_per_row,
         static_cast<std::int32_t>(f.selected.block_ids.ne[0]), device.stream);
     device.synchronize();
+    if (host_fallback) {
+        // Simulate every selected/tail block missing from the slot map (what a resolver overflow
+        // leaves behind): the streamed kernel must read the authoritative host blocks directly.
+        std::vector<std::int32_t> pt(static_cast<std::size_t>(n_blocks));
+        if (cudaMemcpy(pt.data(), state.map().page_table, pt.size() * 4,
+                       cudaMemcpyDeviceToHost) != cudaSuccess) {
+            std::cerr << "host-fallback map read failed\n";
+            return 1;
+        }
+        // Alternate resident and missing slots so one call exercises both absolute-pointer kinds.
+        for (std::size_t i = 0; i < pt.size(); i += 2) pt[i] = -1;
+        if (cudaMemcpy(state.map().page_table, pt.data(), pt.size() * 4,
+                       cudaMemcpyHostToDevice) != cudaSuccess) {
+            std::cerr << "host-fallback map write failed\n";
+            return 1;
+        }
+        device.synchronize();
+    }
 
     const ops::QsaSparseGqaStreamCache stream_cache{
         storage,
@@ -190,6 +208,7 @@ int run(DeviceContext& device, int tokens, int batch, int history, bool padded, 
         blocks_per_row,
         state.map().page_table,
         state.slots(),
+        static_cast<const std::uint8_t*>(host.device_view()),
     };
     f.out.fill(0xa5);
     GuardedDeviceBuffer stream_scratch(std::max<std::size_t>(bytes, 256));
@@ -204,7 +223,7 @@ int run(DeviceContext& device, int tokens, int batch, int history, bool padded, 
         "streamed GQA parity storage=" + std::to_string(int(storage)) +
         " T=" + std::to_string(tokens) + " B=" + std::to_string(batch) +
         " history=" + std::to_string(history) + " padded=" + std::to_string(int(padded)) +
-        " cap=" + std::to_string(cap);
+        " cap=" + std::to_string(cap) + " host_fallback=" + std::to_string(int(host_fallback));
     int failures = compare_outputs(reference.data(), streamed.data(), output_bytes, label);
     failures += reference_scratch.verify_guards(label);
     failures += stream_scratch.verify_guards(label);
@@ -238,6 +257,11 @@ int main() {
                         KvCacheStorage::RotatedInt4KeyInt4ValueGroup64, 24);
         failures += run(device, 1, 1, 8195, false, 512, 1.0F, KvCacheStorage::BFloat16, 24);
         failures += run(device, 17, 1, 8195, true, 17, 1.0F, KvCacheStorage::BFloat16, 24);
+        // slot=-1 fallback: all blocks missing in the device map must still produce identical
+        // attention from the authoritative host blocks (MMA/quantized and SIMT/bf16 paths).
+        failures += run(device, 17, 1, 8195, true, 17, 1.0F,
+                        KvCacheStorage::RotatedInt4KeyInt4ValueGroup64, 24, true);
+        failures += run(device, 5, 1, 64, false, 7, 1.0F, KvCacheStorage::BFloat16, 24, true);
         std::cout << "QSA streamed GQA: " << (failures ? "FAIL" : "PASS") << '\n';
         return failures ? 1 : 0;
     } catch (const std::exception& e) {

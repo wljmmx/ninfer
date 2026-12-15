@@ -223,9 +223,12 @@ __global__ __launch_bounds__(256) void kv_stream_resolve_qsa_parallel_kernel(
     // shared atomics on a 32768-slot pool; a victim not selected this step is not protected by it
     // and its second-chance bit is irrelevant once it is chosen.
     const int hand = s_hand;
-    for (int scanned = 0; scanned < n_slots; scanned += blockDim.x) {
+    // Enumerate each slot index exactly once: `scanned` is a permutation of [0,n_slots) rotated by
+    // hand. (Indexing by tid + k*blockDim modulo n_slots can repeat when n_slots is not coprime to
+    // blockDim - e.g. n_slots=66 produced duplicate victims and corrupted the map.)
+    for (int scanned = tid; scanned < n_slots; scanned += blockDim.x) {
         if (s_candidates >= absent) break;
-        const int s = (hand + tid + scanned) % n_slots;
+        const int s = (hand + scanned) % n_slots;
         if (map.slot_stamp[s] == stamp) continue;
         const int index = atomicAdd(&s_candidates, 1);
         if (index < n_slots) map.miss_slot[index] = s;

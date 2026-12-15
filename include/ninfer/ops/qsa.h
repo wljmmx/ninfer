@@ -293,6 +293,10 @@ struct QsaSparseGqaStreamCache {
     std::int64_t blocks_per_row = 0;
     const std::int32_t* slot_table = nullptr;
     const std::uint8_t* slot_data = nullptr;
+    // Authoritative pinned/UVA host blocks with the same slot layout. If a selected block is not
+    // resident (slot_table maps it to -1, e.g. after a resolver overflow), the streamed sparse
+    // kernel reads that block directly from here instead of dereferencing an invalid slot.
+    const std::uint8_t* host_data = nullptr;
 };
 
 [[nodiscard]] std::uint64_t qsa_sparse_gqa_stream_block_bytes(KvCacheStorage storage,

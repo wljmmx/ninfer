@@ -11269,3 +11269,17 @@ q4native 4 lane、76,968/78,004/85,421/84,047-token prompts、`max-new=64`：
 TTFT 40.6/41.1/42.9/42.9s，prefill **7.52–7.70k tok/s**（≥6k），decode
 **95.2/96.8/99.4/99.4 tok/s**（仍 < per-lane ≥120）；无错误。旧 paged 对比臂在 auto admission
 仅同时跑 2 个长 lane：decode 117–127 tok/s，不能作为 4 lane 同条件。1h soak 未跑，goal active。
+
+### 313.31 非驻留 slot 的 host-UVA fallback；修复 victim 扫描非互素重复（round 32）
+
+`QsaSparseGqaStreamCache.host_data` + `SparseGqaArguments` host plane 描述加入；streamed MMA
+地址数组/SIMT 改为绝对指针：`slot>=0` 走 device slot，`slot=-1` 直接用 host block 的 UVA
+同布局地址（精确但慢），不再解引用 -1。新增 GQA parity 把约一半全局块的 page_table 置 -1，
+混合 slot/host 指针的 rk4v4 MMA 与 BF16 SIMT 均与旧 paged 输出 bit-identical；全 host fallback
+的完整层链 7 cases 也 bit-identical。
+
+另修复 victim 扫描在 n_slots 与 256 非互素时的重复/漏枚举（B=2 layer test n_slots=66 暴露：
+旧 `(hand+tid+k*256)%n_slots` 重复 claim 导致 slot!=host）；改为
+`for(scanned=tid; scanned<n_slots; scanned+=blockDim) s=(hand+scanned)%n_slots` 的旋转置换。
+修复后 layer/GQA/resolver parity tests 全 PASS。真实 c4 短 smoke 支路正常；长文重测/1h soak
+与 per-lane≥120 仍未完成，goal active。

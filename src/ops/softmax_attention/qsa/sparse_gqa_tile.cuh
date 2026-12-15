@@ -31,7 +31,8 @@ struct SparseGqaStorage : SparseGqaRaw<Storage, N, Load == SparseGqaLoad::Staged
     // space as reduction statistics, preserving the three-CTA allocation for 32-key tiles.
     union {
         struct {
-            std::int64_t key[N / 4], value[N / 4], key_scale[N / 4], value_scale[N / 4];
+            const std::uint8_t *key[N / 4], *value[N / 4], *key_scale[N / 4],
+                *value_scale[N / 4];
         } addresses;
 
         struct {
@@ -52,24 +53,60 @@ sparse_gqa_addresses(const SparseGqaArguments& a, SparseGqaStorage<Storage, N, W
                                    ? (work.count == work.complete ? ordinal : a.ids[q * a.selected + ordinal])
                                    : work.complete;
         const int table_row = a.table_rows[q / a.tokens];
-        int page, row;
         if constexpr (Streamed) {
             // The streamed branch addresses a 4-token block directly. Its residency map is keyed by
             // the table row as well as the logical block so independent lanes with the same g do
             // not alias one another. The slot block itself holds [head][4 tokens][plane].
-            page = a.stream_slots[std::int64_t(table_row) * a.stream_block_stride + g];
-            row  = 0;
+            const std::int64_t global =
+                std::int64_t(table_row) * a.stream_block_stride + g;
+            const int slot = a.stream_slots[global];
+            if (slot >= 0) {
+                const std::int64_t offset = std::int64_t(slot) * a.key.page +
+                                            std::int64_t(head) * a.key.head;
+                s.addresses.key[i] =
+                    a.key.data + offset;
+                s.addresses.value[i] =
+                    a.value.data + std::int64_t(slot) * a.value.page +
+                    std::int64_t(head) * a.value.head;
+                if constexpr (kSparseQuantized<Storage>) {
+                    s.addresses.key_scale[i] =
+                        a.key_scale.data + std::int64_t(slot) * a.key_scale.page +
+                        std::int64_t(head) * a.key_scale.head;
+                    s.addresses.value_scale[i] =
+                        a.value_scale.data + std::int64_t(slot) * a.value_scale.page +
+                        std::int64_t(head) * a.value_scale.head;
+                }
+            } else {
+                // Overflow/eviction residue: read the authoritative host block directly through
+                // UVA rather than dereferencing slot -1. This path is slow by design but exact.
+                s.addresses.key[i] =
+                    a.host_key.data + global * a.host_key.page +
+                    std::int64_t(head) * a.host_key.head;
+                s.addresses.value[i] =
+                    a.host_value.data + global * a.host_value.page +
+                    std::int64_t(head) * a.host_value.head;
+                if constexpr (kSparseQuantized<Storage>) {
+                    s.addresses.key_scale[i] =
+                        a.host_key_scale.data + global * a.host_key_scale.page +
+                        std::int64_t(head) * a.host_key_scale.head;
+                    s.addresses.value_scale[i] =
+                        a.host_value_scale.data + global * a.host_value_scale.page +
+                        std::int64_t(head) * a.host_value_scale.head;
+                }
+            }
         } else {
-            page = a.tables[std::int64_t(table_row) * a.table_stride + g / 16];
-            row  = 4 * (g % 16);
-        }
-        s.addresses.key[i]   = page * a.key.page + head * a.key.head + row * a.key.row;
-        s.addresses.value[i] = page * a.value.page + head * a.value.head + row * a.value.row;
-        if constexpr (kSparseQuantized<Storage>) {
-            s.addresses.key_scale[i] =
-                page * a.key_scale.page + head * a.key_scale.head + row * a.key_scale.row;
-            s.addresses.value_scale[i] =
-                page * a.value_scale.page + head * a.value_scale.head + row * a.value_scale.row;
+            const int page = a.tables[std::int64_t(table_row) * a.table_stride + g / 16];
+            const int row = 4 * (g % 16);
+            s.addresses.key[i] = a.key.data + page * a.key.page + head * a.key.head +
+                                 row * a.key.row;
+            s.addresses.value[i] = a.value.data + page * a.value.page + head * a.value.head +
+                                   row * a.value.row;
+            if constexpr (kSparseQuantized<Storage>) {
+                s.addresses.key_scale[i] = a.key_scale.data + page * a.key_scale.page +
+                                           head * a.key_scale.head + row * a.key_scale.row;
+                s.addresses.value_scale[i] = a.value_scale.data + page * a.value_scale.page +
+                                              head * a.value_scale.head + row * a.value_scale.row;
+            }
         }
     }
     __syncthreads();
@@ -100,7 +137,7 @@ __device__ void sparse_gqa_stage(const SparseGqaArguments& a,
             const int row = i / (Codec::code_bytes / 16), d = i % (Codec::code_bytes / 16) * 16;
             auto* dst = codes + row * Row + d;
             if (start + row < end)
-                cp_async<16>(dst, plane.data + addresses[row / 4] + row % 4 * plane.row + d);
+                cp_async<16>(dst, addresses[row / 4] + row % 4 * plane.row + d);
             else
                 store_vec(dst, make_int4(0, 0, 0, 0));
         }
@@ -111,8 +148,7 @@ __device__ void sparse_gqa_stage(const SparseGqaArguments& a,
             if (row < N) {
                 auto* dst = scales + row * ScaleRow;
                 if (start + row < end) {
-                    const auto* src =
-                        scale_plane.data + scale_addresses[row / 4] + row % 4 * scale_plane.row;
+                    const auto* src = scale_addresses[row / 4] + row % 4 * scale_plane.row;
                     if (scale_plane.row == 2 && reinterpret_cast<std::uintptr_t>(src) % 4 == 0 &&
                         start + row + 1 < end)
                         cp_async<4>(dst, src);
@@ -133,8 +169,7 @@ __device__ void sparse_gqa_stage(const SparseGqaArguments& a,
             if (row < N) {
                 auto* dst = scales + row * ScaleRow;
                 if (start + row < end) {
-                    const auto* src =
-                        scale_plane.data + scale_addresses[row / 4] + row % 4 * scale_plane.row;
+                    const auto* src = scale_addresses[row / 4] + row % 4 * scale_plane.row;
                     if (reinterpret_cast<std::uintptr_t>(src) % Bytes == 0)
                         cp_async<Bytes>(dst, src);
                     else {
@@ -163,14 +198,14 @@ __device__ void sparse_gqa_stage(const SparseGqaArguments& a,
             if (start + row >= end)
                 store_vec(dst, make_int4(0, 0, 0, 0));
             else {
-                const auto* src = plane.data + addresses[row / 4] + row % 4 * plane.row;
+                const auto* src = addresses[row / 4] + row % 4 * plane.row;
                 if constexpr (!kSparseQuantized<Storage> && Vector)
                     cp_async<16>(dst, src + 2 * d);
                 else {
                     const std::uint8_t* scales = nullptr;
                     if constexpr (kSparseQuantized<Storage>)
                         scales =
-                            scale_plane.data + scale_addresses[row / 4] + row % 4 * scale_plane.row;
+                            scale_addresses[row / 4] + row % 4 * scale_plane.row;
                     store_vec(dst, sparse_gqa_expand<Storage, Key, Vector>(src, scales, d));
                 }
             }

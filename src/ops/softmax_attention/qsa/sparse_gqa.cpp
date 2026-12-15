@@ -146,6 +146,9 @@ void qsa_sparse_gqa_streamed(const Tensor& query, const Tensor& gate,
     v.require(cache.slot_data != nullptr &&
                   reinterpret_cast<std::uintptr_t>(cache.slot_data) % 16 == 0,
               "stream slot data");
+    v.require(cache.host_data != nullptr &&
+                  reinterpret_cast<std::uintptr_t>(cache.host_data) % 16 == 0,
+              "stream host data");
     v.dense(batch.positions, DType::I32, {tokens, rows, 1, 1}, 4, "positions");
     v.metadata(batch.valid_columns, rows, "valid columns");
     v.metadata(batch.table_rows, rows, "table rows");

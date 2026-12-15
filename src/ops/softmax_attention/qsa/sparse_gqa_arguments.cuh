@@ -7,8 +7,8 @@
 namespace ninfer::ops::detail::qsa {
 
 struct SparseGqaPage {
-    const std::uint8_t* data;
-    std::int64_t row, head, page; // Byte strides for both data and scale planes.
+    const std::uint8_t* data = nullptr;
+    std::int64_t row = 0, head = 0, page = 0; // Byte strides for both data and scale planes.
 };
 
 struct SparseGqaWork {
@@ -33,6 +33,9 @@ struct SparseGqaArguments {
     // inside that block. Null on the original 64-token paged route.
     const int* stream_slots = nullptr;
     std::int64_t stream_block_stride = 0;
+    // Same plane strides as key/value/key_scale/value_scale, but pointing at the authoritative
+    // host block pool. Used only by the Streamed fork when a block's slot is -1 (host fallback).
+    SparseGqaPage host_key, host_value, host_key_scale, host_value_scale;
 
     __device__ int heads_per_kv() const { return query_heads / kv_heads; }
 

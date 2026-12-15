@@ -433,7 +433,7 @@ void launch_sparse_gqa_streamed(const Tensor& query, const Tensor& gate,
     const auto i32 = [](const Tensor& t) { return static_cast<const int*>(t.data); };
     const auto layout = sparse_gqa_stream_layout(cache.storage, cache.num_kv_heads);
     if (layout.block_bytes == 0 || cache.num_slots <= 0 || cache.blocks_per_row <= 0 ||
-        cache.slot_table == nullptr || cache.slot_data == nullptr) {
+        cache.slot_table == nullptr || cache.slot_data == nullptr || cache.host_data == nullptr) {
         throw std::invalid_argument("qsa_sparse_gqa_streamed: invalid stream cache view");
     }
     const auto page = [&](const void* data, std::int64_t row, std::int64_t head,
@@ -443,6 +443,10 @@ void launch_sparse_gqa_streamed(const Tensor& query, const Tensor& gate,
     const auto plane = [&](std::int64_t offset, bool present, std::int64_t row,
                            std::int64_t head, std::int64_t stride) -> SparseGqaPage {
         return present ? page(cache.slot_data + offset, row, head, stride) : SparseGqaPage{};
+    };
+    const auto host_plane = [&](std::int64_t offset, bool present, std::int64_t row,
+                                std::int64_t head, std::int64_t stride) -> SparseGqaPage {
+        return present ? page(cache.host_data + offset, row, head, stride) : SparseGqaPage{};
     };
     const bool key_scale = layout.key_scale_row != 0, value_scale = layout.value_scale_row != 0;
     SparseGqaArguments a{static_cast<const __nv_bfloat16*>(query.data),
@@ -475,7 +479,16 @@ void launch_sparse_gqa_streamed(const Tensor& query, const Tensor& gate,
                          cache.num_kv_heads,
                          static_cast<int>(selected.block_ids.ne[0]),
                          cache.slot_table,
-                         cache.blocks_per_row};
+                         cache.blocks_per_row,
+                         host_plane(layout.key_offset, true, layout.key_row, layout.key_head,
+                                    layout.key_page),
+                         host_plane(layout.value_offset, true, layout.value_row,
+                                    layout.value_head, layout.value_page),
+                         host_plane(layout.key_scale_offset, key_scale, layout.key_scale_row,
+                                    layout.key_scale_head, layout.key_scale_page),
+                         host_plane(layout.value_scale_offset, value_scale,
+                                    layout.value_scale_row, layout.value_scale_head,
+                                    layout.value_scale_page)};
     const auto vector_cache = reinterpret_cast<std::uintptr_t>(cache.slot_data) % 16 == 0 &&
                               layout.block_bytes % 16 == 0 && layout.key_row % 16 == 0 &&
                               layout.value_row % 16 == 0 && layout.key_page % 16 == 0 &&

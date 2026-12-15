@@ -237,6 +237,43 @@ int run(DeviceContext& device, int tokens, int rows, int axes, int phase, int al
         static_cast<const std::int32_t*>(f.batch.table_rows.data), tokens, rows, blocks_per_row,
         512, device.execution_view().stream);
     WorkspaceArena gqa_arena(std::max<std::size_t>(256, gqa_workspace));
+    if (std::getenv("QSA_CHECK_SLOTS") != nullptr) {
+        const auto dbg_ids = buffers.ids.download();
+        const auto dbg_counts = buffers.counts.download();
+        std::vector<std::int32_t> pt(static_cast<std::size_t>(n_blocks));
+        std::vector<std::uint8_t> sb(static_cast<std::size_t>(n_blocks) * layout_desc.block_bytes);
+        cudaMemcpy(pt.data(), state.map().page_table, pt.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(sb.data(), state.slots(), sb.size(), cudaMemcpyDeviceToHost);
+        int missing = 0, mismatch = 0, checked = 0;
+        for (int q = 0; q < tokens * rows; ++q) {
+            const int b = q / tokens, t = q % tokens;
+            if (t >= f.valid.at(b)) continue;
+            const int tr = f.table_rows.at(b), p = f.positions.at(t, b);
+            std::vector<int> gs;
+            if (((p + 1) & 3) != 0) gs.push_back(p / 4);
+            for (int i = 0; i < dbg_counts[q]; ++i) gs.push_back(dbg_ids[q * 512 + i]);
+            for (int g : gs) {
+                const int global = tr * blocks_per_row + g;
+                const int slot = pt[global];
+                if (slot < 0) {
+                    ++missing;
+                    continue;
+                }
+                ++checked;
+                if (std::memcmp(sb.data() + std::size_t(slot) * layout_desc.block_bytes,
+                                host.block(global), layout_desc.block_bytes) != 0)
+                    ++mismatch;
+            }
+        }
+        std::cerr << "[slot-check] checked=" << checked << " missing=" << missing
+                  << " mismatch=" << mismatch << '\n';
+    }
+    if (std::getenv("QSA_FORCE_HOST_FALLBACK") != nullptr) {
+        cudaMemsetAsync(state.map().page_table, 0xff,
+                        static_cast<std::size_t>(n_blocks) * sizeof(std::int32_t),
+                        device.execution_view().stream);
+        device.synchronize();
+    }
     const ops::QsaSparseGqaStreamCache stream_cache{
         storage,
         f.heads,
@@ -244,6 +281,7 @@ int run(DeviceContext& device, int tokens, int rows, int axes, int phase, int al
         blocks_per_row,
         state.map().page_table,
         state.slots(),
+        static_cast<const std::uint8_t*>(host.device_view()),
     };
     ops::qsa_sparse_gqa_streamed(f.query_output, buffers.gate.view, stream_cache, f.batch,
                                  selected, gqa_env, gqa_arena, buffers.attention.view,

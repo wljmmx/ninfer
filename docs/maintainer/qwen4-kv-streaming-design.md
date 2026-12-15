@@ -614,3 +614,22 @@ TTFT **40.6/41.1/42.9/42.9s**，prefill **7.52–7.70k tok/s**，decode **95.2/9
 较上一版 16-token 的 79.5–80.2 有明显提升，但**全部仍低于 per-lane ≥120**；该 4 lane
 长上下文稳态 decode 仍未达标，1h soak 未跑。注意同机旧 paged 路径在自动 admission 下只能
 同时跑 2 lane 长文（117–127 tok/s），不能直接作为 4 lane 120 的对比臂。
+
+## 33. round 32：非驻留 slot 的 host 直读 fallback + victim 扫描置换修复（2026-12-15 19:45–19:58）
+
+- **overflow 正确性 fallback**：`QsaSparseGqaStreamCache` 增加 `host_data`（pinned/UVA host pool
+  device view）；`SparseGqaArguments` 增加同 stride 的 `host_key/value/key_scale/value_scale`
+  page 描述。streamed MMA tile 的地址数组和 SIMT 寻址改为**绝对指针**：`slot>=0` 用 device slot
+  指针，`slot<0`（resolver overflow 或未驻留）直接用 `host_data + global_block*block_bytes` 的
+  同布局 host block，经 UVA 读取；stage 不再统一加 `plane.data`。这使溢出/缺 slot 时不再读
+  slot -1，输出仍精确（慢路径，按块走 PCIe）；正常驻留路径保持零额外数据拷贝。
+- 新 GQA parity cases 在 resolver 后将约一半（按奇偶全局块）page_table 置 -1，混合 slot 指针与
+  host 指针同调验证；rk4v4 MMA 与 BF16 SIMT 两种路径均与旧 paged 输出 **bit-identical**。
+  全 host fallback 的完整 single-layer 链（7 cases）也逐位相同。
+- 同时抓到并修复一个潜在多 lane 数据破坏：victim 扫描原用
+  `(hand + tid + k*blockDim) % n_slots`，当 `n_slots` 与 256 不互素（如 B=2 layer test 的 66 slots）
+  会重复/漏扫 slot，导致同一 victim 被多个 miss claim；现改为按 `scanned=tid; scanned<n_slots;
+   scanned+=blockDim` 的旋转置换 `(hand+scanned)%n_slots`，每个 slot 恰好枚举一次。修复后
+  `ninfer_qsa_streamed_layer_test` 7 cases 全 PASS，resolver invariant test 仍 PASS。
+- 真实 c4/maxctx4096 短 smoke 在 fallback 改动后仍正常（4 lane 并发、输出正常）；全量长文
+  再测与性能仍未做。仍需 per-lane decode≥120、1h soak、最终 24-id/PPL/dump 门禁。
