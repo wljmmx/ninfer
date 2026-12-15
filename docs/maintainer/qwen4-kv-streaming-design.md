@@ -1402,3 +1402,19 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   prefill慢约25%，说明应使用更大window+demand而非极小window。
 - 仍未达成：1m长稳/全段、c8长prompt、MTP≥200、长稳1h；还需数值parity（当前输出文本连贯
   但hash随run变化，未做固定seed对照）。
+
+## 77. round 71：pager空闲退避；c4/1m 16k在window1024/8192下仍过慢（每层hostpin sync等待海量分页）
+
+- Pager线程原来无请求时 `std::this_thread::yield()` 紧循环；10层pager会占满多核，探测到
+  `host 455%` CPU使用。改为无请求时 `sleep_for(50us)` 退避（有请求时继续连续服务，避免
+  每请求延时），减少对模型/host-expert线程的CPU抢占。
+- 小规模c4/window1024/demand smoke仍通过：4路8输出、TTFT0.90–1.4s、decode111.7–129.3tok/s。
+- 负结果：c4/maxctx1m/kv4,194,304/slots32768、visible1m、4路约16k prompts：
+  - window1024+demand+hostpin：运行>180s未完成，吞吐日志仅~409tok/s；hostpin `total`约
+    875–973ms/layer，说明每层 hostpin 前的sync在等待上一层的demand upload；window仅1024
+    导致海量按需请求/淘汰（c4/262k78k同窗口已完成但pager served达76–107万/layer）。
+  - window8192+demand：运行>150s未完成，hostpin total升到约2.2–2.5s/layer，host CPU使用
+    455%（退避前）；更大window仍不能消除同步等待。
+  - 结论：rolling/demand功能已验证，但性能受“prepare每层sync+deman上传大量请求/淘汰”串行链
+    限制；要达到1m可用必须去掉prepare sync（epoch/in-flight保护）并减少/批量pager事务，
+    或按需预取selected working set，不能只调window大小。

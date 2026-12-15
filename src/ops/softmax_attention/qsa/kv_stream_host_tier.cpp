@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -48,7 +49,9 @@ struct KvStreamHostTier::Pager {
                 request->state = 2;
                 std::atomic_thread_fence(std::memory_order_seq_cst);
             }
-            if (!any) std::this_thread::yield();
+            // Ten tiers have independent pagers. An idle spin-wait steals CPU cores from the
+            // model/host-expert threads; back off to a short sleep when no mailbox is active.
+            if (!any) std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
     }
 };
