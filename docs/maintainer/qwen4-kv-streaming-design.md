@@ -1179,3 +1179,17 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - 当前 fast path 仅当 `table_rows*ceil(visible/4)<=window_blocks`（c4 262k需 window约1M blocks、
   c8 262k需2M blocks，远超当前32768）；超出仍走旧 host-driven慢路径。下一步需扩大/分层
   window或改变pin粒度，并做重复基准；c8/1m生成性能未测。
+
+## 63. round 60：c4/262k配置用 window=262144 全段覆盖 fast path，decode 98–99.5、prefill 5.4–5.7k
+
+- 设置 `NINFER_QSA_HOST_TIER=1`、`NINFER_QSA_HOST_TIER_WINDOW=262144`、`--no-cuda-graph`，
+  c4/max_context262144/kv-capacity1,048,576/slots32768、4路76,968–85,421-token prompts、
+  max-new64、visible=262144。
+- 实测 startup6.55s；4路全部完成64输出无错误；TTFT56.8–59.0s、prefill5.41–5.65k tok/s、
+  **decode98.0–99.5 tok/s**；total59.4–59.6s。
+- host tier pinned window 262144 blocks/layer 的可行性得到验证（c4/262k n_blocks=262144，
+  window可覆盖全段；TTFT/吞吐比pinned默认无graph路径差一些：pinned默认c4/262k 98.6–107.4）。
+  这证明 enlarged window 能覆盖默认262k的c4；但 window需显式env（默认仍32768），且c8/262k需
+  524288 blocks、c4/1m需1048576 blocks，当前主机内存上不可同时all-pinned，需要自动分层窗口。
+- 下一步：按 (table_rows, max_context, 可用host预算) 自动选择/分层window；超出时按region
+  pin/异步upload，避免全量fallback；c8/262k与1m全段长稳仍待。
