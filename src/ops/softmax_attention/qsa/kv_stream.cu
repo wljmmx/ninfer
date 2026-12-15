@@ -398,6 +398,74 @@ void kv_stream_upload_missed_window(const KvStreamDeviceMap& map,
         map, host_slot_table, host_window_device, device_slots, block_bytes);
 }
 
+namespace {
+__global__ void kv_stream_upload_missed_window_demand_kernel(
+    KvStreamDeviceMap map, const std::int32_t* host_slot_table,
+    const std::uint8_t* host_window_device, KvStreamPageRequest* page_requests,
+    std::uint8_t* device_slots, std::uint64_t block_bytes) {
+    __shared__ std::int32_t shared_slot;
+    const std::int32_t misses = map.ctl[2];
+    for (std::int32_t k = blockIdx.x; k < misses; k += gridDim.x) {
+        const std::int32_t block = map.miss_block[k];
+        const std::int32_t dst_slot = map.miss_slot[k];
+        if (threadIdx.x == 0) {
+            std::int32_t host_slot = host_slot_table[block];
+            if (host_slot < 0 && page_requests != nullptr) {
+                volatile KvStreamPageRequest* request = &page_requests[blockIdx.x];
+                request->block = block;
+                request->slot = -1;
+                __threadfence_system();
+                request->state = 1;
+                __threadfence_system();
+                for (;;) {
+                    if (request->state == 2) break;
+                    __nanosleep(64);
+                }
+                __threadfence_system();
+                host_slot = request->slot;
+                request->state = 0;
+                __threadfence_system();
+            }
+            shared_slot = host_slot;
+        }
+        __syncthreads();
+        const std::int32_t host_slot = shared_slot;
+        if (host_slot < 0) {
+            if (threadIdx.x == 0) map.ctl[3] = 1;
+            __syncthreads();
+            continue;
+        }
+        const auto* src = host_window_device + std::uint64_t(host_slot) * block_bytes;
+        auto* dst = device_slots + std::uint64_t(dst_slot) * block_bytes;
+        if ((block_bytes & 15U) == 0 && (reinterpret_cast<std::uintptr_t>(src) & 15U) == 0 &&
+            (reinterpret_cast<std::uintptr_t>(dst) & 15U) == 0) {
+            const auto* s4 = reinterpret_cast<const uint4*>(src);
+            auto* d4 = reinterpret_cast<uint4*>(dst);
+            const std::uint64_t n4 = block_bytes / 16U;
+            for (std::uint64_t i = threadIdx.x; i < n4; i += blockDim.x) d4[i] = s4[i];
+        } else {
+            for (std::uint64_t i = threadIdx.x; i < block_bytes; i += blockDim.x)
+                dst[i] = src[i];
+        }
+        __syncthreads();
+    }
+}
+} // namespace
+
+void kv_stream_upload_missed_window_demand(const KvStreamDeviceMap& map,
+                                           const std::int32_t* host_slot_table,
+                                           const std::uint8_t* host_window_device,
+                                           KvStreamPageRequest* page_requests,
+                                           std::uint8_t* device_slots, std::uint64_t block_bytes,
+                                           cudaStream_t stream) {
+    if (host_slot_table == nullptr || host_window_device == nullptr || page_requests == nullptr) {
+        throw std::invalid_argument("kv stream demand upload: missing window/mailbox pointers");
+    }
+    const int blocks = std::min(map.n_slots, 256);
+    kv_stream_upload_missed_window_demand_kernel<<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
+        map, host_slot_table, host_window_device, page_requests, device_slots, block_bytes);
+}
+
 void kv_stream_upload_missed_host(KvStreamDeviceState& state, KvStreamHostTier& host,
                                   cudaStream_t stream) {
     const KvStreamDeviceMap map = state.map();

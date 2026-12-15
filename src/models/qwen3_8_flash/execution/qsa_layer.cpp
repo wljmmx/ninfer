@@ -549,14 +549,31 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                         stream_layer->host_tier->window_device_base(),
                         stream_layer->state->slots(), stream_layer->host_tier->block_bytes(), s);
                 } else {
-                    ops::detail::qsa::kv_stream_resolve_qsa_host_step(
-                        *stream_layer->state, *stream_layer->host_tier,
-                        static_cast<const std::int32_t*>(selected.block_ids.data),
-                        static_cast<const std::int32_t*>(selected.block_counts.data),
-                        static_cast<const std::int32_t*>(batch_view.positions.data),
-                        static_cast<const std::int32_t*>(batch_view.valid_columns.data),
-                        static_cast<const std::int32_t*>(batch_view.table_rows.data), width, batch,
-                        stream_runtime->blocks_per_row(), selection_blocks, s);
+                    if (stream_layer->host_tier->demand_paging_enabled()) {
+                        ops::detail::qsa::kv_stream_resolve_qsa_serial(
+                            stream_layer->state->map(),
+                            static_cast<const std::int32_t*>(selected.block_ids.data),
+                            static_cast<const std::int32_t*>(selected.block_counts.data),
+                            static_cast<const std::int32_t*>(batch_view.positions.data),
+                            static_cast<const std::int32_t*>(batch_view.valid_columns.data),
+                            static_cast<const std::int32_t*>(batch_view.table_rows.data), width,
+                            batch, stream_runtime->blocks_per_row(), selection_blocks, s);
+                        ops::detail::qsa::kv_stream_upload_missed_window_demand(
+                            stream_layer->state->map(),
+                            stream_layer->host_tier->device_slot_table(),
+                            stream_layer->host_tier->window_device_base(),
+                            stream_layer->host_tier->page_requests_device(),
+                            stream_layer->state->slots(), stream_layer->host_tier->block_bytes(), s);
+                    } else {
+                        ops::detail::qsa::kv_stream_resolve_qsa_host_step(
+                            *stream_layer->state, *stream_layer->host_tier,
+                            static_cast<const std::int32_t*>(selected.block_ids.data),
+                            static_cast<const std::int32_t*>(selected.block_counts.data),
+                            static_cast<const std::int32_t*>(batch_view.positions.data),
+                            static_cast<const std::int32_t*>(batch_view.valid_columns.data),
+                            static_cast<const std::int32_t*>(batch_view.table_rows.data), width,
+                            batch, stream_runtime->blocks_per_row(), selection_blocks, s);
+                    }
                 }
             } else if (stream_timing) {
                 (void)cudaEventCreate(&resolve_begin);

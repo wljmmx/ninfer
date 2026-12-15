@@ -10,6 +10,7 @@
 namespace ninfer::ops::detail::qsa {
 
 class KvStreamHostTier;
+struct KvStreamPageRequest;
 
 struct KvStreamDeviceMap {
     std::int32_t* page_table = nullptr; // [n_blocks] block -> slot, or -1
@@ -125,6 +126,17 @@ void kv_stream_upload_missed_window(const KvStreamDeviceMap& map,
                                     const std::uint8_t* host_window_device,
                                     std::uint8_t* device_slots, std::uint64_t block_bytes,
                                     cudaStream_t stream);
+
+// Demand-paging variant: when a miss block is not currently mapped, the CTA asks the CPU pager
+// via its mapped mailbox to pin it (and evict/flush a victim), then copies from the new slot.
+// No host stream synchronization or miss-list readback is involved. page_requests must point to
+// at least min(n_slots,256) mailboxes; the upload grid is capped to that many CTAs.
+void kv_stream_upload_missed_window_demand(const KvStreamDeviceMap& map,
+                                           const std::int32_t* host_slot_table,
+                                           const std::uint8_t* host_window_device,
+                                           KvStreamPageRequest* page_requests,
+                                           std::uint8_t* device_slots, std::uint64_t block_bytes,
+                                           cudaStream_t stream);
 
 // Resolver + host-driven upload step for the Phase B host tier (same inputs as the legacy
 // kv_stream_resolve_qsa_step, but the miss list is consumed through kv_stream_upload_missed_host).

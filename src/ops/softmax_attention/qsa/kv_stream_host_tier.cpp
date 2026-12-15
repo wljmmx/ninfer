@@ -17,11 +17,41 @@
 #include <cwchar>
 #include <limits>
 #include <new>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 #include <vector>
 
 namespace ninfer::ops::detail::qsa {
+
+struct KvStreamHostTier::Pager {
+    KvStreamHostTier* tier = nullptr;
+    std::recursive_mutex mutex;
+    std::atomic<bool> stop{false};
+    std::thread worker;
+    std::uint64_t served = 0;
+
+    void run() {
+        constexpr int kSlots = 256;
+        while (!stop.load(std::memory_order_relaxed)) {
+            bool any = false;
+            for (int i = 0; i < kSlots; ++i) {
+                volatile KvStreamPageRequest* request = &tier->requests_host_[i];
+                if (request->state != 1) continue;
+                any = true;
+                const std::int32_t block = request->block;
+                const std::int32_t slot = tier->pin_block(static_cast<std::uint64_t>(block));
+                request->slot = slot;
+                ++served;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                request->state = 2;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+            }
+            if (!any) std::this_thread::yield();
+        }
+    }
+};
 
 KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_bytes,
                                    std::uint64_t window_blocks) {
@@ -118,12 +148,36 @@ KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_b
         slot_block_ = static_cast<std::int32_t*>(
             std::malloc(static_cast<std::size_t>(window_blocks_) * sizeof(std::int32_t)));
         if (slot_table_host_ == nullptr || slot_block_ == nullptr) throw std::bad_alloc();
+        if (cudaHostAlloc(reinterpret_cast<void**>(&requests_host_),
+                          sizeof(KvStreamPageRequest) * 256U, cudaHostAllocMapped) != cudaSuccess) {
+            throw std::runtime_error("kv stream host tier: request mailbox allocation failed");
+        }
+        std::memset(static_cast<void*>(requests_host_), 0, sizeof(KvStreamPageRequest) * 256U);
+        void* request_dev = nullptr;
+        if (cudaHostGetDevicePointer(&request_dev, requests_host_, 0) != cudaSuccess) {
+            throw std::runtime_error("kv stream host tier: request mailbox device view failed");
+        }
+        requests_device_ = static_cast<KvStreamPageRequest*>(request_dev);
         reset();
+        pager_ = std::make_unique<Pager>();
+        pager_->tier = this;
+        const char* demand = std::getenv("NINFER_QSA_HOST_TIER_DEMAND");
+        if (demand != nullptr && *demand != '\0' && std::strcmp(demand, "0") != 0) {
+            demand_enabled_ = true;
+            pager_->worker = std::thread([this] { pager_->run(); });
+        }
     } catch (...) {
+        if (pager_) {
+            pager_->stop.store(true);
+            if (pager_->worker.joinable()) pager_->worker.join();
+            pager_.reset();
+        }
         slot_table_device_ = nullptr;
         if (window_host_ != nullptr) { (void)cudaFreeHost(window_host_); window_host_ = nullptr; }
         if (slot_table_host_ != nullptr) { (void)cudaFreeHost(slot_table_host_); slot_table_host_ = nullptr; }
         if (slot_block_ != nullptr) { std::free(slot_block_); slot_block_ = nullptr; }
+        requests_device_ = nullptr;
+        if (requests_host_ != nullptr) { (void)cudaFreeHost(requests_host_); requests_host_ = nullptr; }
         if (backing_ != nullptr) {
             if (backing_mapped_) {
 #ifdef _WIN32
@@ -141,10 +195,23 @@ KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_b
 }
 
 KvStreamHostTier::~KvStreamHostTier() {
+    if (pager_) {
+        pager_->stop.store(true, std::memory_order_relaxed);
+        if (pager_->worker.joinable()) pager_->worker.join();
+        if (std::getenv("NINFER_QSA_HOST_TIER_STATS") != nullptr) {
+            std::fprintf(stderr, "[qsa-host-demand] served=%llu window=%llu\n",
+                         static_cast<unsigned long long>(pager_->served),
+                         static_cast<unsigned long long>(window_blocks_));
+            std::fflush(stderr);
+        }
+        pager_.reset();
+    }
     slot_table_device_ = nullptr;
     if (window_host_ != nullptr) (void)cudaFreeHost(window_host_);
     if (slot_table_host_ != nullptr) (void)cudaFreeHost(slot_table_host_);
     if (slot_block_ != nullptr) std::free(slot_block_);
+    requests_device_ = nullptr;
+    if (requests_host_ != nullptr) { (void)cudaFreeHost(requests_host_); requests_host_ = nullptr; }
     if (backing_ != nullptr) {
         if (backing_mapped_) {
 #ifdef _WIN32
@@ -165,7 +232,10 @@ KvStreamHostTier::KvStreamHostTier(KvStreamHostTier&& other) noexcept
       backing_mapped_(other.backing_mapped_),
       window_host_(other.window_host_), window_device_(other.window_device_),
       slot_table_host_(other.slot_table_host_), slot_table_device_(other.slot_table_device_),
-      slot_block_(other.slot_block_), clock_(other.clock_), pinned_count_(other.pinned_count_) {
+      slot_block_(other.slot_block_), clock_(other.clock_), pinned_count_(other.pinned_count_),
+      requests_host_(other.requests_host_), requests_device_(other.requests_device_),
+      pager_(std::move(other.pager_)), demand_enabled_(other.demand_enabled_) {
+    if (pager_) pager_->tier = this;
     other.n_blocks_ = other.block_bytes_ = other.window_blocks_ = 0;
     other.backing_ = nullptr;
     other.backing_mapping_ = nullptr;
@@ -174,6 +244,9 @@ KvStreamHostTier::KvStreamHostTier(KvStreamHostTier&& other) noexcept
     other.window_host_ = other.window_device_ = nullptr;
     other.slot_table_host_ = other.slot_table_device_ = nullptr;
     other.slot_block_ = nullptr;
+    other.requests_host_ = nullptr;
+    other.requests_device_ = nullptr;
+    other.demand_enabled_ = false;
     other.clock_ = 0;
     other.pinned_count_ = 0;
 }
@@ -241,6 +314,7 @@ void KvStreamHostTier::release_slot(std::uint32_t slot) {
 }
 
 std::int32_t KvStreamHostTier::pin_block(std::uint64_t global) {
+    std::lock_guard<std::recursive_mutex> lock(pager_->mutex);
     if (global >= n_blocks_) throw std::out_of_range("kv stream host tier: block id");
     const std::int32_t existing = slot_table_host_[global];
     if (existing >= 0) return existing;
@@ -254,6 +328,7 @@ std::int32_t KvStreamHostTier::pin_block(std::uint64_t global) {
 }
 
 void KvStreamHostTier::flush_block(std::uint64_t global) {
+    std::lock_guard<std::recursive_mutex> lock(pager_->mutex);
     if (global >= n_blocks_) throw std::out_of_range("kv stream host tier: block id");
     const std::int32_t slot = slot_table_host_[global];
     if (slot < 0) return;
@@ -261,6 +336,7 @@ void KvStreamHostTier::flush_block(std::uint64_t global) {
 }
 
 void KvStreamHostTier::flush_all() {
+    std::lock_guard<std::recursive_mutex> lock(pager_->mutex);
     for (std::uint64_t s = 0; s < window_blocks_; ++s) {
         const std::int32_t global = slot_block_[s];
         if (global >= 0) {

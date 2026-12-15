@@ -1316,3 +1316,24 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   （74eca728cd3cd8d1/5d16dc83b86a8de9/5e28d5990f1b9991/6e76195a93fd4588），
   startup5.02s、decode113.6–126.8tok/s。这是 demand-paging 的基础设施一步，尚未实现按需
   pin/evict协议本身。
+
+## 73. demand-paging 本体第一版：GPU mailbox + CPU pager 线程，实际served 177次
+
+- `KvStreamHostTier` 增加256个 `KvStreamPageRequest` mailbox（cudaHostAllocMapped共享
+  host/device view）；`NINFER_QSA_HOST_TIER_DEMAND=1` 时启动CPU pager线程轮询mailbox：
+  GPU worker 置 state=1/block，pager 调 `pin_block`（含victim flush/backing→window拷贝），
+  写回 slot 并置 state=2，GPU `__threadfence_system` 后读取拷贝。pager与pin/flush用
+  recursive_mutex 串行化，slot table是上一提交的共享mapped表，无需每页H2D发布。
+- `kv_stream_upload_missed_window_demand` kernel：每个CTA thread0在host_slot<0时发起mailbox请求
+  并自旋（__nanosleep），其余线程在共享slot上同步；未知映射仍置ctl[3]，不越界访问。
+- qsa_layer 非conservative resolver分支在 demand_enabled 时改走：
+  `kv_stream_resolve_qsa_serial` → `kv_stream_upload_missed_window_demand`，不再调用
+  `kv_stream_resolve_qsa_host_step` 的 stream sync/miss-list readback。
+- 实测（强迫非conservative）：c4/maxctx4096/kv16384/slots4096、window=1024、demand=1、
+  no-graph、4路约1.9–2.2k prompts max-new8：startup5.03s；4路全部8输出无死锁；
+  TTFT0.76–1.3s、total0.94–1.4s、prepare1.08–2.10ms、decode84.3–104.7tok/s；
+  server destructor日志 `[qsa-host-demand] served=7/177 ... window=1024`（多层served7、
+  两层served177），确认GPU真的触发按需pin/evict而非仅走direct fast path。
+- 仍待：prepare fallback目前仍做metadata D2H readback + stream sync + flush，因而大上下文
+  prefill仍会被每层prepare sync串行化；下一步让prepare目标block pin也可异步/主机预算直接
+  pin，并扩展window/rolling策略与长稳验证。

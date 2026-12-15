@@ -2,9 +2,20 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <cuda_runtime.h>
 
 namespace ninfer::ops::detail::qsa {
+
+// One per-CTA host paging mailbox in mapped pinned memory. GPU upload workers set block and
+// state=1, then spin until the CPU pager writes slot and state=2. state returns to 0 after the
+// worker consumed the response. The host pager thread polls all mailboxes.
+struct KvStreamPageRequest {
+    volatile std::int32_t state;
+    volatile std::int32_t block;
+    volatile std::int32_t slot;
+    volatile std::int32_t reserved;
+};
 
 // Phase A scaffold for the 1m host-KV architecture.
 //
@@ -47,6 +58,10 @@ public:
     [[nodiscard]] const std::uint8_t* window_block(std::uint64_t slot) const noexcept;
     [[nodiscard]] const std::uint8_t* window_device_base() const noexcept;
     [[nodiscard]] const std::int32_t* device_slot_table() const noexcept;
+    [[nodiscard]] KvStreamPageRequest* page_requests_device() const noexcept {
+        return requests_device_;
+    }
+    [[nodiscard]] bool demand_paging_enabled() const noexcept { return demand_enabled_; }
 
     // Ensure global is in the pinned window.  A victim is flushed to its backing block and its
     // table entry is cleared; the requested block is copied from backing into the window.
@@ -76,6 +91,7 @@ public:
     void write_backing_block(std::uint64_t global, const std::uint8_t* bytes);
 
 private:
+    struct Pager;
     [[nodiscard]] std::uint32_t allocate_slot();
     void release_slot(std::uint32_t slot);
     void reset();
@@ -94,6 +110,10 @@ private:
     std::int32_t* slot_block_ = nullptr;
     std::uint64_t clock_ = 0;
     std::uint64_t pinned_count_ = 0;
+    KvStreamPageRequest* requests_host_ = nullptr;
+    KvStreamPageRequest* requests_device_ = nullptr;
+    std::unique_ptr<Pager> pager_;
+    bool demand_enabled_ = false;
 };
 
 } // namespace ninfer::ops::detail::qsa
