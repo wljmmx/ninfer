@@ -121,6 +121,24 @@ int main() {
         for (int i = 0; i < 8; ++i) assert(hctl[i] == 0);
         assert(st.n_slots() == 4 && st.block_bytes() == 64 && st.slots() != nullptr);
     }
+    // round 9: end-to-end per-layer step API composes device state + host pool + resolve + upload.
+    {
+        KvStreamDeviceState st(32, 8, 128);
+        KvStreamHostPool hp(32, 128);
+        for (int b = 0; b < 32; ++b) for (int i = 0; i < 128; ++i) hp.block(b)[i] = std::uint8_t((b * 13 + i) & 0xFF);
+        std::vector<int32_t> ids = {2, 5, 9, 17, 3, 2}, counts = {4, 2};
+        int32_t *di = nullptr, *dc = nullptr;
+        CK(cudaMalloc(&di, ids.size()*4)); CK(cudaMalloc(&dc, counts.size()*4));
+        CK(cudaMemcpy(di, ids.data(), ids.size()*4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(dc, counts.data(), counts.size()*4, cudaMemcpyHostToDevice));
+        kv_stream_resolve_step(st, hp, di, dc, 2, 4, 1, 0);
+        CK(cudaDeviceSynchronize());
+        std::vector<int32_t> hpt(32), hsb(8); std::vector<std::uint8_t> slots(8*128);
+        CK(cudaMemcpy(hpt.data(), st.map().page_table, 32*4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hsb.data(), st.map().slot_block, 8*4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(slots.data(), st.slots(), slots.size(), cudaMemcpyDeviceToHost));
+        for (int b : {2,5,9,17,3}) { int slot = hpt[b]; assert(slot >= 0); for (int i=0;i<128;++i) assert(slots[slot*128+i]==hp.block(b)[i]); }
+        cudaFree(di); cudaFree(dc);
+    }
     std::puts("qsa_kv_stream_resolve_serial: ok (upload parity)");
     return 0;
 }

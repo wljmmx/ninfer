@@ -239,3 +239,20 @@ void KvStreamDeviceState::reset(cudaStream_t stream) {
 
 } // namespace ninfer::ops::detail::qsa
 
+namespace ninfer::ops::detail::qsa {
+
+void kv_stream_resolve_step(KvStreamDeviceState& state, const KvStreamHostPool& host,
+                            const std::int32_t* ids, const std::int32_t* counts, std::int32_t n_q,
+                            std::int32_t cap, std::int32_t stamp, cudaStream_t stream) {
+    if (host.block_bytes() != state.block_bytes()) {
+        throw std::invalid_argument("kv stream step: host block_bytes differs from device state");
+    }
+    if (host.n_blocks() < static_cast<std::uint64_t>(state.map().n_blocks)) {
+        throw std::invalid_argument("kv stream step: host pool has fewer blocks than the map");
+    }
+    kv_stream_resolve_serial(state.map(), ids, counts, n_q, cap, stamp, stream);
+    kv_stream_upload_missed(state.map(), host.device_view(), state.slots(), host.block_bytes(), stream);
+}
+
+} // namespace ninfer::ops::detail::qsa
+

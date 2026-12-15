@@ -95,4 +95,13 @@ private:
     std::uint64_t block_bytes_ = 0;
 };
 
+
+// One QSA layer's per-step KV-stream call: run the residency planner over the selected 4-token
+// blocks on `state` and upload the missed blocks from `host` into the chosen device slots, in order
+// on `stream`. The caller then launches `qsa_sparse_gqa` against the state's slot buffer/map.
+// This is the composition qsa_layer will invoke between qsa_indexer and qsa_sparse_gqa.
+void kv_stream_resolve_step(KvStreamDeviceState& state, const KvStreamHostPool& host,
+                            const std::int32_t* ids, const std::int32_t* counts, std::int32_t n_q,
+                            std::int32_t cap, std::int32_t stamp, cudaStream_t stream);
+
 } // namespace ninfer::ops::detail::qsa

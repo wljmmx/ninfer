@@ -11052,3 +11052,11 @@ seen_stamp/ctl/miss arrays + n_slots×block_bytes slots，reset 冷态，RAII �
 16 blocks/4 slots 冷态断言，resolve/upload parity/benchmark 一起通过（3.651ms/12.21GB/s）。
 QSA execution/PagedKVCache/写路径接线仍未做，goal active。
 
+### 313.8 per-layer resolve_step 组合 API（round 9）
+
+`kv_stream.{h,cu}` 加 `kv_stream_resolve_step(state, host, ids, counts, n_q, cap, stamp, stream)`：
+校验 block_bytes/block count 后在同一 stream 执行 resolve_serial + upload_missed。单测追加
+`KvStreamDeviceState(32,8,128)` + `KvStreamHostPool(32,128)`、2 query resolve_step 后逐字节验证
+5 个 block 的 slot 内容；运行 upload 3.583ms/12.44GB/s + `qsa_kv_stream_resolve_serial: ok (upload
+parity)`。QSA 层仍读写原 64-token KV cache，未接入 host pool；goal active。
+

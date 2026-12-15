@@ -173,3 +173,18 @@ K/V 约 21,760B）：512 blocks × 21,760B ≈ **11.1 MB/query/step**；4 lane �
   `qsa_kv_stream_resolve_serial: ok (upload parity)`（exit 0）。
 - 仍未接入 QSA execution / PagedKVCache / host prepare 写路径；goal active。
 
+## 11. round 9：per-layer `kv_stream_resolve_step` 组合 API + 端到端单测
+
+- `kv_stream.h/cu` 新增 `kv_stream_resolve_step(state, host, ids, counts, n_q, cap, stamp, stream)`：
+  校验 host/device block_bytes 与 block 数匹配后，依次在同一个 stream 调用
+  `kv_stream_resolve_serial`（residency/CLOCK/miss 计划）与 `kv_stream_upload_missed`
+  （host device view → state slots）。这是 `qsa_layer.cpp` 将插在 `qsa_indexer` 与
+  `qsa_sparse_gqa` 之间的单层调用形态。
+- 单测追加端到端：`KvStreamDeviceState(32,8,128)` + `KvStreamHostPool(32,128)`，2 个 query
+  （counts 4/2，含重复 block 2），resolve_step 后同步，逐字节验证 5 个 distinct block
+  (2,5,9,17,3) 的设备 slot 内容等于 host block pattern；运行通过：
+  `upload 2048 blocks x 21760B: 3.583 ms (12.44 GB/s)`、
+  `qsa_kv_stream_resolve_serial: ok (upload parity)`（exit 0）。
+- 仍未修改 `qsa_prepare`/`qsa_sparse_gqa` 来读写 host 池与 slot K/V；下一轮进入 QSA 层接线与
+  单层 attention parity。goal active。
+
