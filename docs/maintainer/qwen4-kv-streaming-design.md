@@ -633,3 +633,21 @@ TTFT **40.6/41.1/42.9/42.9s**，prefill **7.52–7.70k tok/s**，decode **95.2/9
   `ninfer_qsa_streamed_layer_test` 7 cases 全 PASS，resolver invariant test 仍 PASS。
 - 真实 c4/maxctx4096 短 smoke 在 fallback 改动后仍正常（4 lane 并发、输出正常）；全量长文
   再测与性能仍未做。仍需 per-lane decode≥120、1h soak、最终 24-id/PPL/dump 门禁。
+
+## 34. round 33：真正 4×≥84k prompts 的 prefill 达 7.2–7.5k；decode 94.9–95.3；1h soak 启动
+
+为满足「4×84k 独立长文」的 prompt 长度门槛，按不同语料 tokenizer 密度调整四路字符截断：
+
+- 实测四路 prompt tokens = **84,091 / 84,442 / 84,525 / 85,248**（全部≥84k，总计 338,306；
+  `max_context=86016`, `c=4`, `kv-capacity=344064`, `max-new=64`, slots=32768）。
+- 该 fair 4×84k 配置：TTFT **45.5–45.7s**，每请求 prefill **7.34–7.53k tok/s**，
+  decode **94.9–95.3 tok/s**（auto controller）。控制组 `--controller-mode performance`：
+  TTFT 45.5–46.1s，prefill 7.29–7.48k，decode **93.3–96.5 tok/s**，没有改善，仍 <120。
+  `max-new=1` 同 fair prompts：TTFT 46.3–46.4s，prefill 7.21–7.40k，全部成功；无 503/400/CUDA错误。
+- 启动账：`[kv-tier] declared=5376 logical=5376 resident=5376 host_payload=0`，
+  `[qsa-stream] layers=10 blocks_per_row=21504 n_blocks=86016 n_slots=32768 block_bytes=2176
+  host_total_mib=1785 slots_total_mib=680 index_total_mib=210`，runtime 924.1MiB，free ~1.96–2.11GiB。
+- 已启动一个 **1h 后台 soak**（脚本 `scratch/qsa_stream_soak.py`，循环同一 fair 4×≥84k 配置、
+  max-new=16、slots=32768；每 cycle 4 并发请求，日志写
+  `.temp/qsa_stream/soak/summary.jsonl`，结果写 `soak/result.json`）。本轮结束时尚未满 1h，结果
+  pending，不能据此宣称通过；per-lane decode≥120 也未达。

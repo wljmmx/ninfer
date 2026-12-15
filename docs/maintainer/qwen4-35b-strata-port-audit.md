@@ -11283,3 +11283,17 @@ TTFT 40.6/41.1/42.9/42.9s，prefill **7.52–7.70k tok/s**（≥6k），decode
 `for(scanned=tid; scanned<n_slots; scanned+=blockDim) s=(hand+scanned)%n_slots` 的旋转置换。
 修复后 layer/GQA/resolver parity tests 全 PASS。真实 c4 短 smoke 支路正常；长文重测/1h soak
 与 per-lane≥120 仍未完成，goal active。
+
+### 313.32 真正的 4×≥84k prompt 实测；1h soak 已后台启动（round 33）
+
+按语料 tokenizer 密度调整四路字符截断后，实测 prompt tokens =
+**84,091 / 84,442 / 84,525 / 85,248**（全部≥84k；合计338,306；max_context86016、c4、
+kv-capacity344064、slots32768、max-new64）：TTFT **45.5–45.7s**，prefill **7.34–7.53k tok/s**
+（≥6k），decode **94.9–95.3 tok/s**（<per-lane≥120）。`--controller-mode performance` 对照：
+prefill 7.29–7.48k、decode **93.3–96.5 tok/s**（无改善）。max-new1 fair 同配置全部成功
+（TTFT46.3–46.4s、prefill7.21–7.40k），无503/400/CUDA错误。内存账同前：KV 5376/5376 all
+resident，QSA runtime 924.1MiB，host 1785MiB/slots680MiB/index210MiB。
+
+已后台启动 1h soak（`.temp/qsa_stream/soak/summary.jsonl`，循环 fair 4×≥84k prompt、
+max-new16、slots32768、每次4并发）——本轮结束时未满1h，结果 pending；per-lane decode≥120
+仍未达到，不能宣称生产可用，goal active。
