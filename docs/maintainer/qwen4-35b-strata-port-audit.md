@@ -11420,3 +11420,14 @@ index压缩。
   有效聚合~68tok/s，5分钟未完成已中止。证明1m visible envelope使indexer(columns262144)每chunk
   扫描/workspace代价不可接受；TTFT放宽也不可用，必须压缩/分块/层次化indexer。
 - next：host KV分层/分页窗口；index keys压缩+分块扫描；不能只扩ceiling。
+
+### 313.42 round41：动态indexer envelope无效回退；max_context>ceiling硬保护已加
+
+- 尝试 prefill indexer envelope 用 host-known pass_visible 取代固定1m（decode保持固定），
+  默认c4 smoke结果一致；但c4/1m配置4×16k-token prefill仍约68tok/s aggregate、每30s 2048
+  token+20s `no scheduling pass`，host CPU200–300%/GPU空闲，说明主因是21.25GiB pinned host
+  pool造成的host内存压力而非仅indexer扫描。实验已回退。
+- 安全修复保留：QsaStreamRuntime构造检查 max_context > qsa_visible_token_ceiling() 即抛错；
+  实测无env的max_context1m在4.4s内FATAL提示设置NINFER_QSA_VISIBLE_TOKENS，不再出现
+  之前非法寻址导致的cudaErrorIllegalAddress。commit待记录。
+- 下一步：host KV分层/分页为c4/1m prefill性能与c8/1m启动共同前置。

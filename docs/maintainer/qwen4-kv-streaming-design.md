@@ -873,3 +873,22 @@ goal 保持 active（未满足 decode 性能门槛，不能宣称生产可用）
   必须对 indexer 做分块/层次化/压缩索引，不能只扩 ceiling。
 - 下一步架构拆解：host KV 不能全量 pinned（需 host 分层/分页窗口），index keys 必须压缩+分块
   扫描（GPU5GiB at c8/1m BF16不可容纳，且1m envelope扫描耗时不可接受）。
+
+## 44. round 41：动态 prefill indexer envelope 试验无效；max_context>ceiling 增加硬保护
+
+- 实验：prefill chunk 有 host-known `pass_visible`（text.cpp 的 active_qsa_visible_tokens_），
+  试着把 `QsaIndexerExecutionEnvelope.max_visible_tokens` 从固定1m改为 `pass_visible`（decode
+  保持固定 envelope），以避免每个chunk按262144 columns扫描。短上下文 c4 smoke 输出正常
+  （hashes与基线一致）；但 c4/1m 配置的4路约16k-token prompt仍每30s推进2048 token+
+  `[hang] no scheduling pass for 20s`，有效仍约68 tok/s aggregate，没有改善。日志中host CPU
+  200–300%、GPU空闲20s，说明主要卡点是 host 内存/pinned page压力（21.25GiB pinned host pool
+  接近主机可用内存）而非单纯indexer扫描；该实验代码已回退。
+- 配置安全隐患修复：此前测 `max_context=1m` 但未设置 NINFER_QSA_VISIBLE_TOKENS（visible
+  ceiling=262144）会以65536 blocks/row运行却在更大上下文请求后出现
+  `cudaErrorIllegalAddress`。现在 `QsaStreamRuntime` 构造时检查
+  `max_context > qsa_visible_token_ceiling()` 直接抛清晰 invalid_argument，拒绝启动：
+  `QSA stream runtime: max_context exceeds the visible-token ceiling (1048576 > 262144);
+  set NINFER_QSA_VISIBLE_TOKENS up to 1048576 before requesting >262k context...`。
+  实测 max_context=1m 无 env 启动4.4s内干净FATAL，不再进入非法寻址。
+- 结论：host KV 分层/分页是c4/1m（prefill性能）与c8/1m（启动内存）共同的前置；必须先做，
+  然后才是 indexer 扫描/压缩优化。

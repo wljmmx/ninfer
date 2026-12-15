@@ -64,8 +64,15 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
 
     // Default ceiling stays 262144; the opt-in NINFER_QSA_VISIBLE_TOKENS experiment extends the
     // same one-row block-id geometry up to 1M so the index/workspace architecture can be measured.
-    const std::uint64_t visible_cap =
-        std::min<std::uint64_t>(max_context, ops::qsa_visible_token_ceiling());
+    const std::uint32_t visible_ceiling = ops::qsa_visible_token_ceiling();
+    if (max_context > visible_ceiling) {
+        throw std::invalid_argument(
+            "QSA stream runtime: max_context exceeds the visible-token ceiling (" +
+            std::to_string(max_context) + " > " + std::to_string(visible_ceiling) +
+            "); set NINFER_QSA_VISIBLE_TOKENS up to 1048576 before requesting >262k context, "
+            "otherwise block addressing would exceed the allocated index/host geometry");
+    }
+    const std::uint64_t visible_cap = max_context;
     blocks_per_row_ = static_cast<std::int64_t>((visible_cap + 3U) / 4U);
     block_bytes_ = ops::detail::qsa::sparse_gqa_stream_layout(storage, kv_heads).block_bytes;
     if (blocks_per_row_ <= 0 || block_bytes_ == 0) {
