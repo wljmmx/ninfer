@@ -188,3 +188,17 @@ K/V 约 21,760B）：512 blocks × 21,760B ≈ **11.1 MB/query/step**；4 lane �
 - 仍未修改 `qsa_prepare`/`qsa_sparse_gqa` 来读写 host 池与 slot K/V；下一轮进入 QSA 层接线与
   单层 attention parity。goal active。
 
+## 12. round 10：serial resolve 性能基准（必须并行化）
+
+在 2048 distinct blocks（4 lane×512 blocks，全部 miss、n_slots=2048）的最坏切片上测：
+- **`kv_stream_resolve_serial`：80.297 ms**（单线程：去重 pass + 2048 次 CLOCK victim 扫描约
+  8M 次循环）；
+- `upload 2048 blocks x 21760B`：3.652 ms（12.20 GB/s）。
+目标每步预算 5.5–8.3 ms，serial resolve 单层就 80ms，**性能版必须用并行 mark/claim/CLOCK
+（Strata `kv_stream_resolve` 的 1024-thread 方案）**；当前 serial kernel 仅 correctness oracle。
+并行化设计要点：mark/resident-hit 可并行（每 id 一线程，原子写 seen_stamp/slot_stamp/ref）；
+miss 收集用 block 级 atomicAdd 到 miss list；victim 选择用并行 CLOCK（atomic CAS 占 slot、
+protected stamp 检查、每线程最多重试），必须保持 same-step 不抢；4 lane 可按 Strata grouped
+resolve 在一个 launch 处理（`kKvResolveMaxGroups`）。下一步实现并对照 serial/CPU oracle 做
+collection parity，再测 10 层/步的实际 resolve+upload 时间。
+

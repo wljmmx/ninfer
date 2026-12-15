@@ -11060,3 +11060,10 @@ QSA execution/PagedKVCache/写路径接线仍未做，goal active。
 5 个 block 的 slot 内容；运行 upload 3.583ms/12.44GB/s + `qsa_kv_stream_resolve_serial: ok (upload
 parity)`。QSA 层仍读写原 64-token KV cache，未接入 host pool；goal active。
 
+### 313.9 serial resolve 基准 = 80.3ms → 必须并行化（round 10）
+
+2048 distinct blocks / n_slots=2048 全 miss：`kv_stream_resolve_serial` 80.297 ms；upload 3.652ms
+(12.20GB/s)。目标步预算 5.5–8.3ms，serial resolve 不可用于性能路径；正确性 oracle 保留，下一步按
+Strata kv_stream resolve（1024 threads、atomic miss/claim/victim、grouped 4 lane）实现并行核并做
+collection parity。未接引擎，goal active。
+

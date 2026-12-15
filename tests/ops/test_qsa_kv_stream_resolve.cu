@@ -106,6 +106,11 @@ int main() {
         CK(cudaEventRecord(e0)); const int reps=20; for(int i=0;i<reps;++i) kv_stream_upload_missed(bm,hpd,ds,bb,0); CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
         float elapsed_ms=0; CK(cudaEventElapsedTime(&elapsed_ms,e0,e1)); elapsed_ms/=reps;
         std::printf("upload 2048 blocks x 21760B: %.3f ms (%.2f GB/s)\n", elapsed_ms, (double(nb)*bb)/(elapsed_ms*1e6));
+        // round 10: cost of the serial resolve planner at the same 2048-distinct-block worst case.
+        CK(cudaMemset(pt,0xFF,nb*4)); CK(cudaMemset(sb,0xFF,ns*4)); CK(cudaMemset(sr,0,ns*4)); CK(cudaMemset(ss,0,ns*4)); CK(cudaMemset(seen,0,nb*4)); CK(cudaMemset(ctl,0,8*4));
+        CK(cudaEventRecord(e0)); kv_stream_resolve_serial(bm,di,dc,1,nb,1,0); CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+        float resolve_ms=0; CK(cudaEventElapsedTime(&resolve_ms,e0,e1));
+        std::printf("resolve_serial 2048 distinct blocks: %.3f ms\n", resolve_ms);
         cudaEventDestroy(e0); cudaEventDestroy(e1); cudaFree(ds); cudaFree(pt); cudaFree(sb); cudaFree(sr); cudaFree(ss); cudaFree(seen); cudaFree(ctl); cudaFree(mb); cudaFree(ms); cudaFree(di); cudaFree(dc);
     }
     // round 8: RAII device state owns map arrays + slots and resets to cold state.
