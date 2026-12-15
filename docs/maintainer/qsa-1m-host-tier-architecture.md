@@ -100,3 +100,8 @@ mapping for >=512MiB backing (avoids c4/1m 22.8GB commit bad_alloc). With `--no-
 c4/4k smoke passes; c4/1m four ~16k prompts complete (16 tokens each, no errors) in ~286s,
 TTFT254-286s, prefill229-233tok/s, decode30-51tok/s — functional prototype but unusable perf
 due per-layer syncs/cold I/O. c8/1m still needs GPU index compression (5.12GiB).
+Round 24 addendum: host tier + disk backing lets c8/1m startup succeed (ready7.0s, n_blocks
+2,097,152, index_total5120MiB, KV pages131072/131072 resident, runtime1.00GiB, free2.16GiB)
+where the old pinned pool failed cudaHostAllocMapped. c1/1m 3717-token prompt with host tier is
+fast (TTFT514ms, prefill7.28k, decode118.1). c4/1m 16k prefill remains slow (per-layer syncs/
+cold upload) and is the next optimization target.

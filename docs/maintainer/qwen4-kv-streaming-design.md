@@ -1103,3 +1103,18 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   消除同步/异步 staging。
 - 仍待：c8/1m GPU index(5.12GiB)在24GiB卡上仍会OOM（host tier只解决host pool）；需index压缩；
   需要优化 host tier 的 sync/readback 与 prepare/upload 重叠，才能回到100/200目标。
+
+## 59. round 56：host-tier 下 c1/1m短prompt仍快；c8/1m启动首次成功（此前 pinned OOM）
+
+- c1/maxctx1m/streamed/host-tier/no-graph、3717-token prompt：startup5.53s、TTFT514ms、
+  total539ms、prefill7.28k、decode118.1 tok/s，正常；说明 tier 路径本身对小 batch 短/中 prompt
+  开销很小（与 pinned c1 的0.5s相当）。
+- c8/maxctx1m/kv-capacity8,388,608/visible1m/host-tier/no-graph 启动：**ready 7.0s**；
+  `[qsa-stream] layers=10 blocks_per_row=262144 n_blocks=2097152 n_slots=32768 host_tiered=1
+  host_total_mib=43520.0 slots_total_mib=680.0 index_total_mib=5120.0`；
+  `capacity | KV 8,388,608 tokens ... pages 131,072/131,072 resident ... runtime1.00GiB free2.16GiB`。
+  此前同配置 pinned host pool 直接 `cudaHostAllocMapped failed`；host tier 用 bounded window+disk
+  backing 后 c8/1m **首次启动成功**，说明 host pool 容量阻塞已解除（GPU 侧 index 5.12GiB 本次也装下）。
+- 仍未做 c8/1m 实际生成/长稳；c4/1m 4×16k 的 host-tier 运行虽完成但仅约229tok/s prefill/
+  30–51tok/s decode（~286s），瓶颈是 host-driven upload 的逐层同步与 cold backing I/O；
+  下一步需异步/device-staged upload 与更热working window，不能宣称性能可用。
