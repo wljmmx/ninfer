@@ -1436,3 +1436,22 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
     在少数evictable slots上反复evict/flush/自旋重试，性能不可接受。
 - 该实验已全部回退到df8022a0d（qsa_layer/host_tier source checkout），并重建ninfer-serve。
   结论：需要更好的epoch/region保护或批量pager协议，不能以逐slot protection+重试作为生产方案。
+
+## 79. round 73：pager退避后重测更大window仍慢——demand请求/同步链是根本瓶颈
+
+- 重测 c4/maxctx1m/visible1m/kv4,194,304/slots32768、4路约16k prompts、
+  window8192+demand+no-graph（已含50us空闲退避）：>120s未完成；startup21.06s；吞吐日志
+  持续约 **408 tok/s**，host CPU使用344–462%，并出现 `[hang] no scheduling pass for20.5s |
+  phase=prefill step | waiting=0 | prefilling=4`；kill测试。
+- 重测 c4/maxctx262144/kv1,048,576/slots32768、4路76–85k prompts、
+  window32768+demand+no-graph：>150s未完成；日志出现大量重复
+  `[prefill-reject] mid_capture a=76961 b=76968`（最后一lane尾7token），
+  吞吐持续约409–410 tok/s、host92–106%；kill测试。
+- 对比：同c4/262k78k用window131072 **无demand** static direct 46–49.4s完成；window1024
+  demand+hostpin 59–63s完成；但更大window8192/32768 demand反而在尾chunk/更大配置卡在
+  ~409tok/s。说明性能问题不是window大小本身，而是：
+  1) hostpin prepare仍在每层sync等待上一层demand upload；
+  2) pager逐mailbox/逐block pin+evict+flush吞吐不足、且会与hostpin串行；
+  3) 单行尾chunk的mid_capture路径/调度重复放大了问题。
+- 下一步必须是协议级改造（批量pager/region epoch/无每层sync），简单调window或pager退避
+  无法达到1m性能目标。
