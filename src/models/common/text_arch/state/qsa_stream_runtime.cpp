@@ -30,6 +30,11 @@ int index_key_bits_enabled() {
     return 0;
 }
 
+bool index_coarse_enabled() {
+    const char* value = std::getenv("NINFER_QSA_INDEX_COARSE");
+    return value != nullptr && *value != '\0' && std::string(value) != "0";
+}
+
 std::int64_t env_positive(const char* name) {
     const char* value = std::getenv(name);
     if (value == nullptr || *value == '\0') return 0;
@@ -103,11 +108,39 @@ QsaStreamLayerRuntime::QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_
             throw std::runtime_error("QSA stream runtime: index-key scale clear failed");
         }
     }
+    if (index_coarse_enabled()) {
+        if (bits != 8 || (n_blocks & 3U) != 0)
+            throw std::invalid_argument(
+                "QSA stream runtime: coarse index needs int8 keys and blocks_per_row % 4 == 0");
+        const std::uint64_t coarse_blocks = n_blocks / 4;
+        if (coarse_blocks > std::numeric_limits<std::size_t>::max() / 128U)
+            throw std::overflow_error("QSA stream runtime: coarse index plane is too large");
+        const std::size_t coarse_bytes = static_cast<std::size_t>(coarse_blocks) * 128U;
+        if (cudaMalloc(reinterpret_cast<void**>(&index_coarse_keys), coarse_bytes) != cudaSuccess)
+            throw std::runtime_error("QSA stream runtime: coarse index allocation failed");
+        if (cudaMemset(index_coarse_keys, 0, coarse_bytes) != cudaSuccess) {
+            (void)cudaFree(index_coarse_keys);
+            index_coarse_keys = nullptr;
+            throw std::runtime_error("QSA stream runtime: coarse index clear failed");
+        }
+        const std::size_t coarse_scale_bytes =
+            static_cast<std::size_t>(coarse_blocks) * sizeof(float);
+        if (cudaMalloc(reinterpret_cast<void**>(&index_coarse_scales), coarse_scale_bytes) !=
+            cudaSuccess)
+            throw std::runtime_error("QSA stream runtime: coarse index scale allocation failed");
+        if (cudaMemset(index_coarse_scales, 0, coarse_scale_bytes) != cudaSuccess) {
+            (void)cudaFree(index_coarse_scales);
+            index_coarse_scales = nullptr;
+            throw std::runtime_error("QSA stream runtime: coarse index scale clear failed");
+        }
+    }
 }
 
 QsaStreamLayerRuntime::~QsaStreamLayerRuntime() {
     if (index_keys != nullptr) (void)cudaFree(index_keys);
     if (index_key_scales != nullptr) (void)cudaFree(index_key_scales);
+    if (index_coarse_keys != nullptr) (void)cudaFree(index_coarse_keys);
+    if (index_coarse_scales != nullptr) (void)cudaFree(index_coarse_scales);
 }
 
 QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t max_context,
@@ -189,6 +222,11 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                  double(indexed_layers) * double(n_blocks_) *
                      (index_bits == 0 ? 256.0 : (index_bits == 4 ? 80.0 : 132.0)) /
                      1048576.0);
+    const bool coarse_index = index_coarse_enabled() && index_bits == 8;
+    if (coarse_index)
+        std::fprintf(stderr,
+                     "[qsa-stream] coarse_index_total_mib=%.1f superblock_leaf_blocks=4\n",
+                     double(indexed_layers) * double(n_blocks_ / 4) * 132.0 / 1048576.0);
     if (host_tiered) {
         const auto mode = ninfer::controller_mode();
         const auto policy = ninfer::qsa_host_tier_policy(mode);
@@ -212,7 +250,8 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                                                  ? (128ULL * 2ULL)
                                                  : (index_bits == 4 ? (64ULL + 16ULL)
                                                                     : (128ULL + 4ULL));
-            const std::uint64_t per_layer = nb * index_unit + ns * block_bytes_ +
+            const std::uint64_t coarse_unit = coarse_index ? (nb / 4ULL) * (128ULL + 4ULL) : 0ULL;
+            const std::uint64_t per_layer = nb * index_unit + coarse_unit + ns * block_bytes_ +
                                             nb * (2ULL * 4ULL) + ns * (3ULL * 4ULL);
             const std::uint64_t streamed_bytes = per_layer * indexed_layers;
             std::fprintf(stderr,

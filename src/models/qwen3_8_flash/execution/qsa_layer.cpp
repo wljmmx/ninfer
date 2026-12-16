@@ -329,6 +329,8 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
         };
         stream_prepare.index_key_scales = stream_layer->index_key_scales;
         stream_prepare.index_key_bits = stream_layer->index_key_bits;
+        stream_prepare.index_coarse_keys = stream_layer->index_coarse_keys;
+        stream_prepare.index_coarse_scales = stream_layer->index_coarse_scales;
         if (stream_layer->tiered()) {
             const auto tier_t0 = std::chrono::steady_clock::now();
             auto* tier = stream_layer->host_tier.get();

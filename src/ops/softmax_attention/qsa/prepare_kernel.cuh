@@ -92,6 +92,43 @@ __device__ __forceinline__ void prepare_raw(const PrepareArguments& a, int t, in
                     static_cast<std::int8_t>(max(-127, min(127, q)));
             }
             if (lane == 0) a.stream_index_scales[block] = scale;
+            if (a.stream_coarse_index_scales != nullptr &&
+                a.stream_coarse_index_keys_q8 != nullptr && (block & 3) == 3) {
+                // Every fourth leaf completes a 16-token superblock. Its coarse Q8 key is the mean
+                // of the four dequantized leaf keys, so a coarse dot product approximates the mean
+                // leaf score while using a quarter of the device memory.
+                __syncwarp();
+                float average[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float sum = 0.0F;
+#pragma unroll
+                    for (int leaf = 0; leaf < 4; ++leaf) {
+                        const std::int64_t from = block - leaf;
+                        sum += static_cast<float>(a.stream_index_keys_q8[from * 128 + lane + 32 * j]) *
+                               a.stream_index_scales[from];
+                    }
+                    average[j] = 0.25F * sum;
+                }
+                float coarse_amax = 0.0F;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) coarse_amax = fmaxf(coarse_amax, fabsf(average[j]));
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1)
+                    coarse_amax = fmaxf(coarse_amax,
+                                        __shfl_xor_sync(0xffffffffu, coarse_amax, off));
+                const float coarse_scale =
+                    coarse_amax > 0.0F ? coarse_amax / 127.0F : 0.0F;
+                const float coarse_inv = coarse_amax > 0.0F ? 127.0F / coarse_amax : 0.0F;
+                auto* coarse = a.stream_coarse_index_keys_q8 + (block >> 2) * 128;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int q = __float2int_rn(average[j] * coarse_inv);
+                    coarse[lane + 32 * j] =
+                        static_cast<std::int8_t>(max(-127, min(127, q)));
+                }
+                if (lane == 0) a.stream_coarse_index_scales[block >> 2] = coarse_scale;
+            }
         } else {
             __nv_bfloat16* out = a.stream_index_keys + block * 128;
 #pragma unroll

@@ -146,6 +146,10 @@ struct QsaPrepareStreamCache {
     // Quantized index-key format when index_key_scales is set: 8 (int8), 4 (packed int4, two
     // signed nibbles per byte, even value in the low nibble), or 1 (float8 E4M3).
     std::uint8_t index_key_bits = 0;
+    // Optional hierarchical index: one Q8 superblock key per four consecutive leaf blocks
+    // (16 tokens). Only used with index_key_bits == 8 and blocks_per_row % 4 == 0.
+    std::uint8_t* index_coarse_keys = nullptr;
+    float* index_coarse_scales = nullptr;
     // Phase B host tier: when host_slot_table/host_window are set, host main KV writes target the
     // pinned window block mapped by host_slot_table[global]; missing entries skip the host write.
     // host_blocks may be null in this mode.

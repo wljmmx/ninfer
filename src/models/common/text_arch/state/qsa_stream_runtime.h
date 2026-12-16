@@ -32,6 +32,8 @@ struct QsaStreamLayerRuntime {
     std::uint8_t* index_keys = nullptr;
     float* index_key_scales = nullptr;
     std::uint8_t index_key_bits = 0; // 0 = BF16, 8 = int8, 4 = packed int4
+    std::uint8_t* index_coarse_keys = nullptr;
+    float* index_coarse_scales = nullptr;
     [[nodiscard]] bool tiered() const noexcept { return host_tier != nullptr; }
 };
 

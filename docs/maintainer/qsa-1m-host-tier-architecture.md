@@ -201,3 +201,10 @@ Round 91 addendum — c8 Q8 cannot be rescued by chunk/slots:
   (2084 MiB) and c8 Q4g32 (2444 MiB). GPU index must fall to ≲1.6 GiB at c8, so the next
   implementation is hierarchical (coarse superblock keys ~660 MiB on GPU + high-precision
   refinement of candidate child blocks, original Q8 keys held on host).
+
+Round 92 addendum — coarse superblock keys built:
+- `NINFER_QSA_INDEX_COARSE=1` (Q8 only, blocks_per_row % 4 == 0): runtime allocates
+  `n_blocks/4` superblock keys (128B int8 + float scale; c8 660 MiB, c4 330 MiB). In prepare,
+  when leaf `block&3==3` the warp averages the four dequantized leaf keys and Q8-quantizes the
+  mean into the coarse slot. c4/4k Q8+COARSE smoke is identical hashes to Q8; not yet consumed by
+  the indexer (next: coarse screen + leaf refinement).

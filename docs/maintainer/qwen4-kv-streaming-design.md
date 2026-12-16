@@ -1895,3 +1895,23 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
     取最终 top-512；以 **候选召回率≥99% / PPL≤BF16+0.2%** 为门槛。
 - 本轮未写层级代码（只做探底与决策）；下一步实现 coarse superblock key + refine 的
   单元/质量实验。目标仍 active。
+
+## 99. round 92：层级索引第一步 —— coarse superblock key 构造落地（`NINFER_QSA_INDEX_COARSE=1`）
+
+- **代码**（默认off）：
+  - `QsaPrepareStreamCache` 新增 `index_coarse_keys` / `index_coarse_scales`；
+    `PrepareArguments`、`prepare_launch`、`qsa_layer` 透传。
+  - `QsaStreamLayerRuntime` 在 `NINFER_QSA_INDEX_COARSE=1` 且 `key_bits==8`、`blocks_per_row%4==0`
+    时分配 coarse plane：`n_coarse=n_blocks/4`，每块 128B int8 + 1 float scale；
+    c8/1m 的 coarse plane = 10层×524,288×132B = **660MiB**（c4 330MiB），日志多一行
+    `[qsa-stream] coarse_index_total_mib=... superblock_leaf_blocks=4`，并计入
+    `streamed_device_mib`。
+  - `prepare_kernel` 的 Q8 分支：当 `(block&3)==3`（第4个 leaf 完成一个16-token superblock）时，
+    用 `__syncwarp` 后在warp内读取该 superblock 的4个 leaf Q8 key 及 scale，反量化求平均
+    （128维逐元素均值），再对均值做 Q8 对称量化（amax/127）写入 coarse key/scale。
+    coarse key = mean(dequantized leaf keys)，使得 coarse 点积 ≈ 4个leaf的平均分。
+- **已验证**：c4/4k host-tier smoke（Q8+COARSE）正常，4路hash与Q8原路径一致
+  （6067…/5d16…/5e28…/74eca…），`coarse_index_total_mib=1.3`、`streamed_device_mib` 90.9→92.2。
+  coarse key 目前**尚未被 indexer 使用**（只构造与分配）；下一步：coarse 粗筛（用现有
+  streamed indexer 把 positions 调整成 superblock 可见数 / blocks_per_row=superblocks_per_row）
+  + 候选内leaf精排，先测候选召回率/PPL，再接入主路径。
