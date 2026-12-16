@@ -1084,6 +1084,29 @@ class Launcher:
                         f"controller auto-spec: long-context streamed line (q4native 128k+/"
                         f"native e2/precision); dropped speculative flags --spec {spec_value} (verify batches "
                         "multiply host expert fills; no-spec gave the stable decode)")
+            if (max_context >= 131072 and
+                    model.name.lower().endswith("_q4native.ninfer") and
+                    "--no-cuda-graph" not in extra):
+                # The long-context streamed-QSA c8/1m validation command runs eager; with CUDA
+                # graph enabled the same 8-lane 1m launch did not reach listening in 80 s (stalls
+                # in warmup after the PLE window), while --no-cuda-graph reaches listening in ~8 s.
+                extra.append("--no-cuda-graph")
+                auto_notes.append(
+                    "controller auto-graph: streamed QSA long-context (q4native >=128k) runs eager; "
+                    "added --no-cuda-graph (validated c8 1m command)")
+            if (max_context >= 131072 and
+                    model.name.lower().endswith("_q4native.ninfer") and
+                    "--vision" in extra):
+                # The old console form kept --vision from the precision/multimodal recipe. On the
+                # streamed-QSA c8/1m footprint the vision runtime costs ~430 MiB: with it
+                # streamed_device free_after is 0.0 MiB and an 8-lane wave took 271 s
+                # (WDDM slow regime); without it free_after rises to 171 MiB and the same wave
+                # finishes in 9 s. The validated c8 1m command did not use --vision.
+                extra = [token for token in extra if token != "--vision"]
+                auto_notes.append(
+                    "controller auto-vision: streamed QSA long-context (q4native >=128k) has no "
+                    "device headroom for the ~430 MiB vision runtime; dropped --vision "
+                    "(validated c8 1m text command)")
             # The launch form remembers one option set across models, so switching from the
             # precision artifact to a text-only build used to hand it --spec dflash2 and fail in
             # the engine ("missing component dflash2"). Resolve the draft/vision flags against

@@ -428,3 +428,15 @@ Round 119 fix — console must launch the right model:
   selection with a sibling q4native maps back to q4native; long-context q4native (>=131072) drops
   speculative flags (dflash2 draft12 hung at warmup); e2 remains legacy QSA. E2E console POST
   with precision -> status model q4native and listening.
+
+Round 120 correction — match the actual c8/1m soak command, don't just change routing:
+- The 300-wave soak used q4native, max-context1048576, c8, chunk2048, rk4v4,
+  --kv-capacity 8388608, --no-cuda-graph, no --vision, no spec.
+- Console's legacy form sent --kv-capacity auto (legacy auto cap 1,460,544 tokens only),
+  --vision (~430MiB; free_after 0 and 8-lane wave 271s vs 9s without it), graph on (c8/1m launch
+  not listening in 80s) and had spec flags. model_instance now converts auto kv capacity to
+  explicit max_concurrency*max_context whenever controller-owned streamed QSA is active (plan is
+  the validated explicit plan: minimum785103616, device1078704896, free_after201MiB with console
+  extras). Console auto-adds --no-cuda-graph and drops --vision for q4native long-context, besides
+  the earlier no-spec/q4native-route fixes.
+- E2E console c8/1m wave: capacity 8,388,608 tokens /131072 pages, ok=8/8, wall 9.0s.

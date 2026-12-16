@@ -2459,3 +2459,46 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
     `[qsa-stream] n_slots32768 host_tiered=1 index330(Q8)`。
   - q4native + `--spec dflash2 --draft-tokens 12`：120s未到listening且日志`[hang] phase=prefill step`，
     所以 console 的long-context auto-spec drop是必要的。
+
+## 127. round 120：纠正根因 —— 用长稳 c8 测试命令对照；auto capacity / --vision / graph / spec 都不是 c8 测试配置
+
+- **实际长稳 c8 测试用的模型和命令**（`H:\dshworkfiles\.scratch\qsa_soak_c8.py`，300波2400请求那次）：
+  - 模型：`R:\model\qwen4_35b_a3b_q4native\qwen4_35b_a3b_q4native.ninfer`
+  - 环境（QSA_AUTO=1 自动profile；QSA_PREFIX_REUSE=1；QSA_NO_TELEMETRY=1）：
+    `NINFER_QSA_STREAMED=1`、`NINFER_QSA_VISIBLE_TOKENS=1048576`、`NINFER_QSA_HOST_TIER_STATS=1`；
+    Q8/COARSE/LEAF_HOST/HOST_TIER/SLOTS8192/SI4 由 model_instance auto profile 自动设置；
+    不传 `--no-prefix-reuse`。
+  - 参数：`infer-serve.exe <q4native> --host 127.0.0.1 --port <port> --max-context 1048576
+    --max-concurrency 8 --prefill-chunk 2048 --kv-dtype rk4v4 --kv-capacity 8388608
+    --preserve-thinking --default-max-tokens 8 --controller-mode auto --no-cuda-graph`
+    （8388608 = 8 × 1048576；`--no-cuda-graph`；没有 `--vision`、没有 `--spec`）。
+  - 300波×8=2400/2400成功，2432.6s（40.5min）。控制器集成后同一命令不收 env 也可用；
+    当前 build 复跑2波=16/16成功。
+- **为什么控制台不能等价复现（与上一轮路由问题不同的第二个真问题）**：
+  1. 旧 console form 带 `--kv-capacity auto`：legacy auto agent cap 是
+     `max_context + (lanes-1)*32k` +1/7reserve = 1,460,544 tokens（1m c8），不是8×1m的
+     8,388,608。kv-plan `maximum=22821` pages而不是131072。
+  2. 旧 console form 带 `--vision`：vision runtime 吃掉 ~430MiB Device。同一 c8/1m 配置
+     `--vision` 时 `streamed_device free_after=0.0`、8-lane wave 271.4s（慢态）；去掉后
+     free_after201MiB、同样8请求 wave **9.0s**。c8 测试从来没有 `--vision`。
+  3. 旧 form 有 `--spec dflash2 --draft-tokens 12`，c8测试是 no-spec；实测draft12 warmup hang。
+  4. console默认 cuda_graph=true，c8测试用 `--no-cuda-graph`；带graph+新auto容量时启动80s
+     未到listening，no-graph约8–10s。
+- **修复（本轮代码）**：
+  - `model_instance.cpp`：当 controller streamed QSA 启用且 `--kv-capacity auto` 时，把
+    kv_capacity 转成 **explicit `max_concurrency * max_context`**（与c8测试完全一致），日志
+    `[qsa-stream] automatic kv capacity -> explicit 8388608 tokens`。先试了在planner改auto
+    ceiling，得到 `mode=auto` plan minimum多429MB/free_after0仍慢，已回退；最终是model_instance
+    显式化，和验证过的 explicit 路径同一份计划（minimum785103616、device1078704896）。
+  - `tools/console/lmcache_console.py`：对 q4native 长上下文 (≥131072) 自动补
+    `--no-cuda-graph`、自动去掉旧form带来的 `--vision`（均写 console note）；已有 q4native
+    不再重定向到 precision、long-context 去 spec。
+- **端到端验证（console server POST，legacy表单含 --vision/--kv-capacity auto，q4native,maxctx1m,c8,
+  chunk2048,rk4v4）**：
+  - notes: kept q4native / auto-graph added / auto-vision dropped；command 无 `--vision`，有
+    `--no-cuda-graph`。
+  - 日志 `[qsa-stream] automatic kv capacity -> explicit 8388608 tokens`；
+    `capacity | KV 8,388,608 tokens ... pages131,072/131,072`；
+    `streamed_device_mib=990.9 free_after_mib=201.0`；`listening on http://127.0.0.1:11438`。
+  - 通过console启动的engine实际发8并发请求（prompts 7.5k–8.9k tokens, max_new8）：
+    **wall9.0s, ok=8/8**（每请求6.4–9.0s，completion8）。

@@ -456,7 +456,7 @@ Verified on RTX 4090 24 GB + q4native: controller default c8 1m 300 waves x8 = 2
 in 40.5 minutes (avg 8.09 s/wave, no errors); default 262k c8 30 waves 240/240; c1 decode 107.1
 tok/s (1m, 16k prompt) / 101.5 tok/s (262k); DFlash2 k6 265.5 tok/s; MTP5 204.1–204.5 tok/s;
 927,469-token prompt succeeds with the default 2048 prefill chunk. See
-`docs/maintainer/qwen4-kv-streaming-design.md` §112–§126 for per-run evidence and limitations
+`docs/maintainer/qwen4-kv-streaming-design.md` §112–§127 for per-run evidence and limitations
 (MTP5 has a small margin; hierarchy parity is measured as PPL/recall, not bit-identical selection).
 
 ### Console launcher correction (2026-12-16)
@@ -469,3 +469,11 @@ The console now keeps q4native for long contexts (and maps an already-persisted 
 selection back to the sibling q4native), where controller-enabled streamed QSA starts and listens
 normally. Long-context q4native launches drop speculative flags (no-spec streamed path); native
 e2 stays legacy paged QSA by default.
+
+The validated c8/1m command also used `--kv-capacity 8*1048576` and `--no-cuda-graph`, without
+`--vision`. The console's legacy form instead sends `--kv-capacity auto`, `--vision` and CUDA
+graph on. In this release an automatic kv-capacity on controller-owned streamed QSA is converted
+to explicit `max_concurrency * max_context` (so the console gets the full 8,388,608-token KV
+capacity), and the long-context q4native console path adds `--no-cuda-graph` while dropping
+`--vision` (its ~430 MiB runtime pushed streamed_device free_after to 0 and a c8 wave to 271 s;
+without it the same wave is 9.0 s). End-to-end via the console: 8-lane 1m wave ok=8/8, wall 9.0 s.
