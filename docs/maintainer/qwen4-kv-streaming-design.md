@@ -1480,3 +1480,17 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - 当前controller接线仅控制启动/构造策略（与既有controller mode read-once语义一致）；
   后续协议级重构（批量pager/双缓冲/epoch）若新增动态控制，也需要按此三档定义不同行为并
   走同一policy/控制器，而不是只留环境变量。
+
+## 81. round 74：controller三档在1m几何上的启动验证
+
+- 使用host-tier/no-graph、max_context1m、visible1m、slots32768启动探针：
+  - stable / c8 / kv8,388,608：ready22.1s；log
+    `[qsa-policy] controller=stable window_cap=65536 large_cap=65536 demand=0 pager_idle_us=250`；
+    n_blocks2,097,152、index5120MiB；window65536*layers≈1.42GiB pinned成功。
+  - performance / c4 / kv4,194,304：ready20.6s；log
+    `[qsa-policy] controller=performance window_cap=131072 large_cap=131072 demand=1 pager_idle_us=10`；
+    window131072*layers≈2.85GiB pinned成功。
+  - performance / c8 / kv8,388,608：ready9.5s；同performance policy；c8大几何下
+    131072 window也成功启动（n_blocks2,097,152、index5120MiB）。
+- 结论：新controller三档策略至少在启动/资源分配层面可用，且确实按模式改变window cap、
+  demand paging开关与pager idle退避；性能档131072在c4/c8 1m几何均未触发pinned分配失败。
