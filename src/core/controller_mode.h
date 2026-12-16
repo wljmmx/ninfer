@@ -221,7 +221,7 @@ controller_residency_policy(ControllerMode mode) noexcept {
                 .prefill_decode_order = PrefillDecodeOrder::SerialDecodeFirst,
                 .decode_turns_per_prefill = 1};
     case ControllerMode::Performance:
-        return {.kv_host_tiering = true, .device_state_images = 4, .all_device_images = false,
+        return {.kv_host_tiering = true, .device_state_images = 8, .all_device_images = false,
                 .prefill_decode_order = PrefillDecodeOrder::MixedBatchAggressive,
                 .decode_turns_per_prefill = 8};
     case ControllerMode::Auto: break;

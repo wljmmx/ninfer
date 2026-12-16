@@ -1578,3 +1578,19 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   decode_turns_per_prefill=8、MixedBatchAggressive 等与host-tier/长上下文交互（需后续
   单独诊断）；当前不能把performance模式称为加速档。controller=auto的QSA窗口/demand策略仍需
   在真实1m长上下文继续验证。
+
+## 87. round 80：performance模式device_state_images 4→8，c4/1m16k prefill/ TTF大幅改善
+
+- 根据round79定位，修改 `controller_residency_policy(Performance)` 的
+  `device_state_images=4` → `8`（与auto相同），其他performance设置（MixedBatchAggressive,
+  decode_turns_per_prefill=8, QSA window/idle policy）保留。目的：c4并发随4 lanes正好用完
+  4 images，无checkpoint/fork余量，host-tier/长上下文每pass触发state image reload。
+- 复测同配置 performance + c4/1m/visible1m/kv4,194,304/slots32768/host-tier/no-graph、
+  4路约16k prompts：
+  - 修改前：TTFT1m7–1m21s、prefill775–896tok/s；
+  - 修改后：startup6.54s、TTFT18.9–25.5s、total20.3–25.6s、prefill2.53–3.04k tok/s、
+    decode56.6–92.0tok/s；资源账 `state_images=515,244,032B` (8 images)、runtime1.08GiB。
+  - 改善明显但仍慢于auto static direct（TTFT7.7–8.4s、prefill7.7–8.1k @16k c4/262k）；
+    且lane0/lane1输出仍完全相同（hash711e56e82cb724a4/同一head），需进一步诊断
+    performance模式MixedBatch/decode调度或状态选择，不能宣称performance模式正确可用。
+- 该修改已保留（controller性能模式有实际改善），但需后续单独验证性能模式数值parity。
