@@ -284,3 +284,11 @@ Round 100 addendum — chunk256 also passes:
   That is ~35% faster than chunk128 (6m49.3 s, 2.27k tok/s). chunk512 still hit resolver overflow
   at ~536k. Recommended workaround for >524k-token prompts is chunk256 until the resolver can
   resolve in query groups.
+
+Round 101 addendum — window262144 alternative:
+- Same 927,469-token prompt with default chunk2048 and NINFER_QSA_HOST_TIER_WINDOW=262144:
+  completes (conservative direct path for the whole 927k prefix), TTFT/total 6m22.3 s,
+  prefill 2.43k tok/s, output `The` (b344…). It pins ~5.44 GiB of host window and re-pins the
+  whole visible prefix every pass, so it is slower than chunk256 (4m24.6 s, 3.51k tok/s).
+- Feasible 1m-prompt configurations: chunk256 (best), chunk128, or chunk2048+window262144;
+  all still work around the unbatched demand resolver.

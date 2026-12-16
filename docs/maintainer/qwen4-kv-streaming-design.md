@@ -2101,3 +2101,19 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   `NINFER_QSA_INDEX_COARSE=1` + device leaf（c1）或 LEAF_HOST（c8）；其它默认/auto。
 - 仍未解决：这是配置性workaround而不是resolver本身可分批；1m长文prefill 4.4分钟仍慢；
   长稳（小时级）、MTP≥200、完整parity未完成。不能称生产可用。
+
+## 108. round 101：`HOST_TIER_WINDOW=262144` 可整段 conservative（默认chunk2048）但更慢
+
+- 927,469-token prompt、c1、1m、Q8+COARSE device-leaf、slots32768、**默认 chunk2048**，
+  设 `NINFER_QSA_HOST_TIER_WINDOW=262144`：**成功**（不再进 demand/resolver overflow）。
+  TTFT/total **6m22.3s**、prefill **2.43k tok/s**（submit3m21s devwait3m00s），
+  output `The` hash b344d80e24a36799。
+- 代价：window=262144 blocks/layer=10×262144×2176≈5.44GiB pinned host；每pass重新
+  pin_blocks 整段可见前缀很贵，带来devwait 3分钟。比 `chunk256`(4m24.6s/3.51k)慢，也慢于
+  理论上的demand分页。
+- 结论：1m长文有三种可行配置：
+  ① chunk256（最快，4m24.6s，推荐）；
+  ② chunk128（6m49s）；
+  ③ 默认chunk2048 + window262144（6m22s，5.4GiB pinned）。
+  都只是绕开“单pass union>n_slots时demand resolver直接overflow”的限制；
+  真正的修复（分批resolve/GQA或自动缩chunk）仍未实现。
