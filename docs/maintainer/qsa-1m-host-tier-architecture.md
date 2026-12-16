@@ -231,3 +231,14 @@ Round 94 addendum — race fix + deterministic refine + PPL:
   alone changed the atomic-order range (7.208–7.229) vs deterministic 7.504789.
 - Leaf Q8 keys are still on device in this prototype (coarse adds 660 MiB at c8); moving leaf keys
   to host for candidate-only reads is required before c8 memory is addressed.
+
+Round 95 addendum — mapped-host leaf keys:
+- `NINFER_QSA_INDEX_LEAF_HOST=1` (with COARSE=1) allocates the leaf index keys and scales with
+  cudaHostAllocMapped; c8 streamed_device drops 3484→1503.8 MiB (coarse 660 MiB stays on GPU,
+  host pinned leaf 2640 MiB).
+- c8 1m 8×~8k prompts: repeat run all 8 lanes 3.97–9.03 s (vs 62–64 s Q8 flat); one earlier run
+  had 4 lanes complete 3.86–4.80 s and 4 lanes fail with HTTP 500 sample_from_hidden requires
+  BF16 [hidden,1] right after a tiny tail pass — intermittent, must be investigated.
+- c1 1m ~16k prompt: host-leaf hierarchy decode 88.5 tok/s (<100), device-leaf hierarchy 109.7,
+  flat Q8 112.2. Host candidate reads hurt decode; c1 should keep leaf on device.
+- All hierarchy flags remain opt-in experiments; default BF16/Q8 flat, goal still active.

@@ -7,6 +7,7 @@
 
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -32,6 +33,11 @@ int index_key_bits_enabled() {
 
 bool index_coarse_enabled() {
     const char* value = std::getenv("NINFER_QSA_INDEX_COARSE");
+    return value != nullptr && *value != '\0' && std::string(value) != "0";
+}
+
+bool index_leaf_host_enabled() {
+    const char* value = std::getenv("NINFER_QSA_INDEX_LEAF_HOST");
     return value != nullptr && *value != '\0' && std::string(value) != "0";
 }
 
@@ -83,16 +89,29 @@ QsaStreamLayerRuntime::QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_
           static_cast<std::int32_t>(n_blocks), n_slots, block_bytes)) {
     const int bits = index_key_bits_enabled();
     index_key_bits = static_cast<std::uint8_t>(bits);
+    // The hierarchical path keeps only the superblock plane on the device; the full-resolution
+    // leaf keys and their scales live in mapped host memory and are read by the refinement only
+    // for its candidate blocks.
+    const bool host_leaf = index_coarse_enabled() && index_leaf_host_enabled();
     const std::size_t per_block = bits == 0 ? (128U * 2U) : (bits == 4 ? 64U : 128U);
     if (n_blocks > std::numeric_limits<std::size_t>::max() / per_block)
         throw std::overflow_error("QSA stream runtime: index-key plane is too large");
     const std::size_t bytes = static_cast<std::size_t>(n_blocks) * per_block;
-    if (cudaMalloc(reinterpret_cast<void**>(&index_keys), bytes) != cudaSuccess)
-        throw std::runtime_error("QSA stream runtime: index-key allocation failed");
-    if (cudaMemset(index_keys, 0, bytes) != cudaSuccess) {
-        (void)cudaFree(index_keys);
-        index_keys = nullptr;
-        throw std::runtime_error("QSA stream runtime: index-key clear failed");
+    if (host_leaf) {
+        void* mapped = nullptr;
+        if (cudaHostAlloc(&mapped, bytes, cudaHostAllocMapped) != cudaSuccess)
+            throw std::runtime_error("QSA stream runtime: host index-key allocation failed");
+        index_keys = static_cast<std::uint8_t*>(mapped);
+        index_keys_host = true;
+        std::memset(index_keys, 0, bytes);
+    } else {
+        if (cudaMalloc(reinterpret_cast<void**>(&index_keys), bytes) != cudaSuccess)
+            throw std::runtime_error("QSA stream runtime: index-key allocation failed");
+        if (cudaMemset(index_keys, 0, bytes) != cudaSuccess) {
+            (void)cudaFree(index_keys);
+            index_keys = nullptr;
+            throw std::runtime_error("QSA stream runtime: index-key clear failed");
+        }
     }
     if (bits != 0) {
         if (n_blocks > std::numeric_limits<std::size_t>::max() / sizeof(float))
@@ -100,12 +119,21 @@ QsaStreamLayerRuntime::QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_
         const std::size_t scale_count =
             static_cast<std::size_t>(n_blocks) * (bits == 4 ? 4U : 1U);
         const std::size_t scale_bytes = scale_count * sizeof(float);
-        if (cudaMalloc(reinterpret_cast<void**>(&index_key_scales), scale_bytes) != cudaSuccess)
-            throw std::runtime_error("QSA stream runtime: index-key scale allocation failed");
-        if (cudaMemset(index_key_scales, 0, scale_bytes) != cudaSuccess) {
-            (void)cudaFree(index_key_scales);
-            index_key_scales = nullptr;
-            throw std::runtime_error("QSA stream runtime: index-key scale clear failed");
+        if (host_leaf) {
+            void* mapped = nullptr;
+            if (cudaHostAlloc(&mapped, scale_bytes, cudaHostAllocMapped) != cudaSuccess)
+                throw std::runtime_error("QSA stream runtime: host index-key scale allocation failed");
+            index_key_scales = static_cast<float*>(mapped);
+            index_key_scales_host = true;
+            std::memset(index_key_scales, 0, scale_bytes);
+        } else {
+            if (cudaMalloc(reinterpret_cast<void**>(&index_key_scales), scale_bytes) != cudaSuccess)
+                throw std::runtime_error("QSA stream runtime: index-key scale allocation failed");
+            if (cudaMemset(index_key_scales, 0, scale_bytes) != cudaSuccess) {
+                (void)cudaFree(index_key_scales);
+                index_key_scales = nullptr;
+                throw std::runtime_error("QSA stream runtime: index-key scale clear failed");
+            }
         }
     }
     if (index_coarse_enabled()) {
@@ -137,8 +165,10 @@ QsaStreamLayerRuntime::QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_
 }
 
 QsaStreamLayerRuntime::~QsaStreamLayerRuntime() {
-    if (index_keys != nullptr) (void)cudaFree(index_keys);
-    if (index_key_scales != nullptr) (void)cudaFree(index_key_scales);
+    if (index_keys != nullptr) (void)(index_keys_host ? cudaFreeHost(index_keys) : cudaFree(index_keys));
+    if (index_key_scales != nullptr)
+        (void)(index_key_scales_host ? cudaFreeHost(index_key_scales)
+                                     : cudaFree(index_key_scales));
     if (index_coarse_keys != nullptr) (void)cudaFree(index_coarse_keys);
     if (index_coarse_scales != nullptr) (void)cudaFree(index_coarse_scales);
 }
@@ -223,10 +253,14 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                      (index_bits == 0 ? 256.0 : (index_bits == 4 ? 80.0 : 132.0)) /
                      1048576.0);
     const bool coarse_index = index_coarse_enabled() && index_bits == 8;
-    if (coarse_index)
+    if (coarse_index && index_leaf_host_enabled())
         std::fprintf(stderr,
                      "[qsa-stream] coarse_index_total_mib=%.1f superblock_leaf_blocks=4\n",
                      double(indexed_layers) * double(n_blocks_ / 4) * 132.0 / 1048576.0);
+    if (coarse_index)
+        std::fprintf(stderr,
+                     "[qsa-stream] leaf_index_host=1 mapped_pinned_leaf_mib=%.1f\n",
+                     double(indexed_layers) * double(n_blocks_) * 132.0 / 1048576.0);
     if (host_tiered) {
         const auto mode = ninfer::controller_mode();
         const auto policy = ninfer::qsa_host_tier_policy(mode);
@@ -251,7 +285,9 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                                                  : (index_bits == 4 ? (64ULL + 16ULL)
                                                                     : (128ULL + 4ULL));
             const std::uint64_t coarse_unit = coarse_index ? (nb / 4ULL) * (128ULL + 4ULL) : 0ULL;
-            const std::uint64_t per_layer = nb * index_unit + coarse_unit + ns * block_bytes_ +
+            const std::uint64_t leaf_unit =
+                (coarse_index && index_leaf_host_enabled()) ? 0ULL : nb * index_unit;
+            const std::uint64_t per_layer = leaf_unit + coarse_unit + ns * block_bytes_ +
                                             nb * (2ULL * 4ULL) + ns * (3ULL * 4ULL);
             const std::uint64_t streamed_bytes = per_layer * indexed_layers;
             std::fprintf(stderr,

@@ -1983,3 +1983,32 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   必须把 leaf Q8 key 移到 host（仅refine候选按需读取），GPU只留 coarse 660MiB。
 - 现状：层级仍为 `NINFER_QSA_INDEX_COARSE=1` 实验路径，默认BF16/Q8 flat；质量/显存目标未
   完成，不能称生产可用。
+
+## 102. round 95：leaf Q8 key 移到 host（`NINFER_QSA_INDEX_LEAF_HOST=1`）→ c8/1m prefill 从62s降到4–9s
+
+- **实现**：`QsaStreamLayerRuntime` 在 `NINFER_QSA_INDEX_COARSE=1` + 新env
+  `NINFER_QSA_INDEX_LEAF_HOST=1` 时，leaf `index_keys` 与 `index_key_scales` 改用
+  `cudaHostAlloc(..., cudaHostAllocMapped)` 分配并清零（UVA下设备可直接访问），析构用
+  `cudaFreeHost`；coarse keys/scale 仍 cudaMalloc 在device。未设LEAF_HOST时行为同前
+  （leaf/coarse都在device）。新增日志 `leaf_index_host=1 mapped_pinned_leaf_mib=...`；
+  `streamed_device_mib` 扣除host leaf。
+- **显存/日志**（c8 1m，Q8+COARSE+LEAF_HOST）：`coarse_index_total_mib=660.0`、
+  `leaf_index_host=1 mapped_pinned_leaf_mib=2640.0`、`streamed_device_mib=1503.8`
+  （Q8 flat 时3484MiB）。GPU只剩coarse+slots+maps。
+- **实测**（1m geometry, host-tier, auto, no-graph, slots32768, default window/expert）：
+  - **c8 8×~8k prompts**：第1次 run 4 lane完成 3.86–4.80s，另4 lane在~4.9s收到
+    HTTP 500 `sample_from_hidden requires BF16 [hidden,1]`；紧接着 repeat **8路全部完成
+    3.97–9.03s**。对比 Q8 flat 62–64s、Q4 11–21s。**prefill已大幅解阻**，但500偶发故障
+    需排查（失败前日志出现 `tokens=2048 w=1024 b=2 vis=1 blocks=8` 的尾pass，然后
+    worker failed: sample_from_hidden requires BF16 [hidden,1]；这是否与层级或host-leaf
+    相关尚不确定）。
+  - **c1 1m ~16k prompt decode32**：COARSE+LEAF_HOST → TTFT2.9s、prefill5.52k、decode
+    **88.5 tok/s（<100）**；COARSE + device leaf（不设LEAF_HOST）→ TTFT2.2s、prefill7.34k、
+    decode **109.7 tok/s**；c1 8k prompt LEAF_HOST → decode102.0（刚好过线）。
+    说明 host leaf 的 refine 读取会拉低 decode（每token最多2048候选×128B×10层≈2.6MB
+    PCIe零散读）；c1 可用 device-leaf 层级/或 flat Q8（116）。
+- **建议配置**：c1/小显存几何用 `COARSE=1`（leaf在device，不加LEAF_HOST）→ 质量与≥100
+  decode都OK；c8/大几何用 `COARSE=1 + LEAF_HOST=1` 解显存/吞吐。仍全部为实验开关，
+  默认BF16/Q8 flat。
+- **下一步**：①查清/规避上述 HTTP500（c8首次run 4失败）；②降低 host leaf decode开销
+  （候选按block排序/合并读取、预取、只取top-N缩小候选等）；③做c8长文/长稳与c2矩阵。
