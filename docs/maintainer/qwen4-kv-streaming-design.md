@@ -2578,3 +2578,8 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   尚需找到dflash开启后的性能退化来源（已确认不是单个报错；单lane c1 4k dflash 305.5tok/s正常，
   c1 1m vision+dflash一次测得17.8s/428tok/s prefill，提示高context+vision+dflash的内存/时钟状态
   或merge被禁用后的prefill效率仍需优化）。
+- **后续对照（round123末）**：同样 vision-only c8/1m auto profile(slots4096/SI2) 在当前GPU窗口也
+  60s内未完成（wave_timeout）；nospec slots2048/SI2 wave 20.7s但ok0（另有错误）。
+  说明 c8/1m + vision 的慢态是**状态依赖**（此前healthy窗口同配置9.7s），不是只由dflash引入；
+  当前vision使Device余量从~223MiB降到0，容易落入慢态。下一步必须为vision场景再挤~200MiB
+  Device余量或把vision内存lazy化，才能稳定。
