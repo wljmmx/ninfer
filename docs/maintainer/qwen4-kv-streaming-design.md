@@ -1594,3 +1594,16 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
     且lane0/lane1输出仍完全相同（hash711e56e82cb724a4/同一head），需进一步诊断
     performance模式MixedBatch/decode调度或状态选择，不能宣称performance模式正确可用。
 - 该修改已保留（controller性能模式有实际改善），但需后续单独验证性能模式数值parity。
+
+## 88. round 81：performance模式改成auto同款residency调度反而更慢；重复lane输出仍未解
+
+- 尝试把performance的`PrefillDecodeOrder::MixedBatchAggressive`改为`MixedBatch`、
+  `decode_turns_per_prefill 8→3`（device_state_images仍8，其余performance/QSA策略不变）。
+- 复测同c4/1m16k prompts：startup7.04s，TTFT **50.2–65.7s**、total59.1–65.8s、prefill
+  829.9–1,160tok/s、decode66.7–85.7tok/s——比保留MixedBatchAggressive+decode_turns8的
+  round52结果（TTFT18.9–25.5s）明显更慢；且lane0/lane1仍输出完全相同
+  (`711e56e82cb724a4`/同一head)。
+- 该调度修改没有改善任何问题且显著退化，已回退到commit84b8f822a的performance策略并重建server。
+- 结论：performance模式问题似乎不只在residency调度；仍有其他按controller_mode分叉的引擎
+  policy（如host-expert/prefetch/eviction）或并发输出隔离bug，需要独立系统诊断；当前保留
+  round52的device_state_images8作为相对最好版本，但不能宣称performance可用。
