@@ -2782,6 +2782,13 @@ void apply_family_decode_defaults(EngineOptions& options,
         }
         if (options.enable_vision && options.max_concurrency >= 8)
             set_env_default("NINFER_STATE_IMAGE_DEVICE_SLOTS", "2");
+        if (options.enable_vision) {
+            // At the 1m ceiling the vision encode workspace is planned for 16k merged tokens
+            // (~430 MiB more than the text plan). Cap the planned item to 4096 merged tokens in
+            // the streamed scene so vision stays enabled while the c8 footprint keeps headroom;
+            // larger image items are rejected by request planning.
+            set_env_default("NINFER_VISION_MAX_MERGED_TOKENS", "4096");
+        }
     }
     // Same overcommit guard for the auto policy's eight physical StateImages: on this artifact
     // the four extra images cost ~300 MiB that the 262k/c=4 plan does not have (measured: 8

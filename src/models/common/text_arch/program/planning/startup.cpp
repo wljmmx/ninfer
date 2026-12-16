@@ -1129,8 +1129,20 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                   out.dflash_context, out.dflash_round, out.causal_score});
     out.capacity = out.general_capacity;
     if (plan.features.vision) {
-        const std::uint32_t merged = static_cast<std::uint32_t>(
+        std::uint32_t merged = static_cast<std::uint32_t>(
             std::min<std::uint64_t>(plan.capacity, kMaximumVisionItemTokens));
+        // The vision encode workspace is sized for the largest image item; at a long max_context
+        // that reservation competes with the streamed-QSA/drafter footprint. A bounded override
+        // keeps the vision capability while fitting a memory-constrained concurrent scene; an
+        // image whose merged token count exceeds the bound is rejected by request planning.
+        if (const char* cap = std::getenv("NINFER_VISION_MAX_MERGED_TOKENS")) {
+            const long parsed = std::strtol(cap, nullptr, 10);
+            if (parsed > 0 && parsed < static_cast<long>(merged)) {
+                merged = static_cast<std::uint32_t>(parsed);
+                std::fprintf(stderr, "[vision] workspace max merged tokens capped to %u (env)\n",
+                             merged);
+            }
+        }
         out.vision = execution::VisionContext::plan_workspace(
             *parameters.model.config().vision, *parameters.vision, merged, out.general_capacity);
         out.capacity = std::max(out.capacity, out.vision->capacity_bytes);

@@ -2583,3 +2583,20 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   说明 c8/1m + vision 的慢态是**状态依赖**（此前healthy窗口同配置9.7s），不是只由dflash引入；
   当前vision使Device余量从~223MiB降到0，容易落入慢态。下一步必须为vision场景再挤~200MiB
   Device余量或把vision内存lazy化，才能稳定。
+
+## 131. round 124：vision workspace merged-token cap4096 → c8/1m vision+dflash2 8/8可完成，但仍慢
+
+- 发现430MiB vision增量主要来自 **vision encode workspace plan**：不带vision时
+  `[stage] workspace prefill=437062656`；带vision时 `max_merged_tokens=min(max_context,16384)`
+  的vision workspace把总容量推高（Device接近上限）。
+- 新增 startup.cpp 环境 `NINFER_VISION_MAX_MERGED_TOKENS`：限制 vision workspace 规划的最大
+  merged token；超出该界的更大图片由 request planning 拒绝（`vision item exceeds ...`）。
+  `model_instance` 在 streamed profile + `--vision` 时未显式指定则默认设为 **4096**。
+  日志 `[vision] workspace max merged tokens capped to 4096 (env)`。
+- 结果（q4native，1m，c8，chunk2048，rk4v4，auto，`--vision --spec dflash2 --draft-tokens 12`，
+  自动 profile slots4096/SI2/vcap4096）：
+  - 单 wave：一次 **8/8，wall40.3s**；复跑 **8/8，wall88.1s**；
+  - 连续5-wave soak：wave1/2/3 均 **8/8**（122.1s / 120.9s / 172.5s），wave4 180s超时。
+  - 全部正确返回（无500），但速度远慢于无vision的8s wave，且波动大。
+- 原因/限制：SI2使同时active lane只有2；DFlash2合并prefill被禁用走单lane；高内存余量紧。
+  所以“c8全成功”已达成，但“稳定可用”的性能/时延还不达标；未打包release。
