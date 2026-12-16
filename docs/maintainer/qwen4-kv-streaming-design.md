@@ -1494,3 +1494,21 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
     131072 window也成功启动（n_blocks2,097,152、index5120MiB）。
 - 结论：新controller三档策略至少在启动/资源分配层面可用，且确实按模式改变window cap、
   demand paging开关与pager idle退避；性能档131072在c4/c8 1m几何均未触发pinned分配失败。
+
+## 82. round 75：slot dirty-bit避免只读victim回写；短smoke正常，rolling window小窗口仍慢
+
+- `KvStreamHostTier` 新增 `slot_dirty_` 位图：
+  - `pin_block` 从backing载入后标记clean；
+  - qsa_layer 的三条prepare tier路径（conservative/hostpin/旧metadata fallback）在pin每个
+    目标block后调用 `mark_dirty_global(block)`，表示GPU prepare将写入；
+  - `release_slot` 仅在dirty时memcpy回backing，跳过大部分只读QSA selected blocks的无效
+    flush；`flush_block/flush_all` 显式调用仍会回写并清dirty。
+- 验证：`ninfer_qsa_stream_host_tier_test` PASS；c4/window1024/demand短smoke（2k prompts）
+  4路输出8，TTFT0.62–1.4s、decode97.2–121.7tok/s、prepare1.06–1.26ms，健康。
+- 但c4/8k window1024/demand两次测试仍为：
+  - 第一次total7.4–9.7s、prefill3.84–4.48k、decode6.4–13.5tok/s；
+  - 第二次total5.6–8.8s、prefill4.65–5.43k、decode7.0–14.2tok/s；
+  - 该配置在round40未做dirty前曾4.7–4.9s/decode~90–104，说明rolling小窗口的性能非常敏感，
+    dirty跳过只读回写并未消除活跃pager/同步瓶颈（也可能受主机状态波动影响）；不能宣称改善。
+- 结论：dirty-bit是正确性无关的带宽优化与基础，真正的1m性能仍需协议级重构（双缓冲/批量
+  pager/epoch）；本项不改变当前未达标的结论。

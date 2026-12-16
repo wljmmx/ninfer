@@ -409,8 +409,10 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                             "qsa_layer host-tier prepare: dirty sync failed");
                     stream_layer->tier_window_dirty = false;
                 }
-                for (const std::int32_t block : blocks)
+                for (const std::int32_t block : blocks) {
                     (void)tier->pin_block(static_cast<std::uint64_t>(block));
+                    tier->mark_dirty_global(static_cast<std::uint64_t>(block));
+                }
                 tier->publish_mapping();
                 stream_prepare.host_window =
                     const_cast<std::uint8_t*>(tier->window_device_base());

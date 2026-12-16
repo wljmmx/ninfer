@@ -152,7 +152,10 @@ KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_b
         }
         slot_block_ = static_cast<std::int32_t*>(
             std::malloc(static_cast<std::size_t>(window_blocks_) * sizeof(std::int32_t)));
-        if (slot_table_host_ == nullptr || slot_block_ == nullptr) throw std::bad_alloc();
+        slot_dirty_ = static_cast<std::uint8_t*>(
+            std::calloc(static_cast<std::size_t>(window_blocks_), sizeof(std::uint8_t)));
+        if (slot_table_host_ == nullptr || slot_block_ == nullptr || slot_dirty_ == nullptr)
+            throw std::bad_alloc();
         if (cudaHostAlloc(reinterpret_cast<void**>(&requests_host_),
                           sizeof(KvStreamPageRequest) * 256U, cudaHostAllocMapped) != cudaSuccess) {
             throw std::runtime_error("kv stream host tier: request mailbox allocation failed");
@@ -192,6 +195,7 @@ KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_b
         if (window_host_ != nullptr) { (void)cudaFreeHost(window_host_); window_host_ = nullptr; }
         if (slot_table_host_ != nullptr) { (void)cudaFreeHost(slot_table_host_); slot_table_host_ = nullptr; }
         if (slot_block_ != nullptr) { std::free(slot_block_); slot_block_ = nullptr; }
+        if (slot_dirty_ != nullptr) { std::free(slot_dirty_); slot_dirty_ = nullptr; }
         requests_device_ = nullptr;
         if (requests_host_ != nullptr) { (void)cudaFreeHost(requests_host_); requests_host_ = nullptr; }
         if (backing_ != nullptr) {
@@ -226,6 +230,7 @@ KvStreamHostTier::~KvStreamHostTier() {
     if (window_host_ != nullptr) (void)cudaFreeHost(window_host_);
     if (slot_table_host_ != nullptr) (void)cudaFreeHost(slot_table_host_);
     if (slot_block_ != nullptr) std::free(slot_block_);
+    if (slot_dirty_ != nullptr) std::free(slot_dirty_);
     requests_device_ = nullptr;
     if (requests_host_ != nullptr) { (void)cudaFreeHost(requests_host_); requests_host_ = nullptr; }
     if (backing_ != nullptr) {
@@ -248,7 +253,8 @@ KvStreamHostTier::KvStreamHostTier(KvStreamHostTier&& other) noexcept
       backing_mapped_(other.backing_mapped_),
       window_host_(other.window_host_), window_device_(other.window_device_),
       slot_table_host_(other.slot_table_host_), slot_table_device_(other.slot_table_device_),
-      slot_block_(other.slot_block_), clock_(other.clock_), pinned_count_(other.pinned_count_),
+      slot_block_(other.slot_block_), slot_dirty_(other.slot_dirty_),
+      clock_(other.clock_), pinned_count_(other.pinned_count_),
       requests_host_(other.requests_host_), requests_device_(other.requests_device_),
       pager_(std::move(other.pager_)), demand_enabled_(other.demand_enabled_),
       pager_idle_us_(other.pager_idle_us_) {
@@ -261,6 +267,7 @@ KvStreamHostTier::KvStreamHostTier(KvStreamHostTier&& other) noexcept
     other.window_host_ = other.window_device_ = nullptr;
     other.slot_table_host_ = other.slot_table_device_ = nullptr;
     other.slot_block_ = nullptr;
+    other.slot_dirty_ = nullptr;
     other.requests_host_ = nullptr;
     other.requests_device_ = nullptr;
     other.demand_enabled_ = false;
@@ -279,6 +286,7 @@ KvStreamHostTier& KvStreamHostTier::operator=(KvStreamHostTier&& other) noexcept
 void KvStreamHostTier::reset() {
     std::fill_n(slot_table_host_, n_blocks_, -1);
     std::fill_n(slot_block_, window_blocks_, -1);
+    std::fill_n(slot_dirty_, window_blocks_, std::uint8_t(0));
     clock_ = 0;
     pinned_count_ = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -324,7 +332,11 @@ std::uint32_t KvStreamHostTier::allocate_slot() {
 void KvStreamHostTier::release_slot(std::uint32_t slot) {
     const std::int32_t old = slot_block_[slot];
     if (old < 0) return;
-    std::memcpy(backing_block(static_cast<std::uint64_t>(old)), window_block(slot), block_bytes_);
+    if (slot_dirty_[slot] != 0) {
+        std::memcpy(backing_block(static_cast<std::uint64_t>(old)), window_block(slot),
+                    block_bytes_);
+        slot_dirty_[slot] = 0;
+    }
     slot_table_host_[old] = -1;
     slot_block_[slot] = -1;
     if (pinned_count_ > 0) --pinned_count_;
@@ -338,10 +350,19 @@ std::int32_t KvStreamHostTier::pin_block(std::uint64_t global) {
     const std::uint32_t slot = allocate_slot();
     release_slot(slot);
     std::memcpy(window_block(slot), backing_block(global), block_bytes_);
+    slot_dirty_[slot] = 0;
     slot_block_[slot] = static_cast<std::int32_t>(global);
     slot_table_host_[global] = static_cast<std::int32_t>(slot);
     ++pinned_count_;
     return static_cast<std::int32_t>(slot);
+}
+
+void KvStreamHostTier::mark_dirty_global(std::uint64_t global) noexcept {
+    std::lock_guard<std::recursive_mutex> lock(pager_->mutex);
+    if (global >= n_blocks_) return;
+    const std::int32_t slot = slot_table_host_[global];
+    if (slot >= 0 && static_cast<std::uint64_t>(slot) < window_blocks_)
+        slot_dirty_[static_cast<std::uint64_t>(slot)] = 1;
 }
 
 void KvStreamHostTier::flush_block(std::uint64_t global) {
@@ -350,6 +371,7 @@ void KvStreamHostTier::flush_block(std::uint64_t global) {
     const std::int32_t slot = slot_table_host_[global];
     if (slot < 0) return;
     std::memcpy(backing_block(global), window_block(static_cast<std::uint64_t>(slot)), block_bytes_);
+    slot_dirty_[static_cast<std::uint64_t>(slot)] = 0;
 }
 
 void KvStreamHostTier::flush_all() {
@@ -359,6 +381,7 @@ void KvStreamHostTier::flush_all() {
         if (global >= 0) {
             std::memcpy(backing_block(static_cast<std::uint64_t>(global)), window_block(s),
                         block_bytes_);
+            slot_dirty_[s] = 0;
         }
     }
 }

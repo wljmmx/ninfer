@@ -67,6 +67,7 @@ public:
     // table entry is cleared; the requested block is copied from backing into the window.
     [[nodiscard]] std::int32_t pin_block(std::uint64_t global);
     [[nodiscard]] std::int32_t slot_of(std::uint64_t global) const noexcept;
+    void mark_dirty_global(std::uint64_t global) noexcept;
     [[nodiscard]] std::uint64_t free_slots() const noexcept {
         return window_blocks_ - pinned_count_;
     }
@@ -108,6 +109,7 @@ private:
     std::int32_t* slot_table_host_ = nullptr;
     std::int32_t* slot_table_device_ = nullptr;
     std::int32_t* slot_block_ = nullptr;
+    std::uint8_t* slot_dirty_ = nullptr;
     std::uint64_t clock_ = 0;
     std::uint64_t pinned_count_ = 0;
     KvStreamPageRequest* requests_host_ = nullptr;
