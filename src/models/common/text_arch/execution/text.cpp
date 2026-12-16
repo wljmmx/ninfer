@@ -2283,6 +2283,9 @@ void TextContext::prefill_batch(std::span<const std::int32_t> ids,
     CUDA_CHECK(cudaStreamSynchronize(stream));
     if (dflash_sink != nullptr && dflash_consume) {
         dflash_consume(dflash_features, d_positions, d_valid);
+        if (std::getenv("NINFER_DFLASH_BATCH_SYNC") != nullptr) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
     }
     if (prefill_gpu_timer_ != nullptr) { prefill_gpu_timer_->record_stop(); }
     work_.reset();

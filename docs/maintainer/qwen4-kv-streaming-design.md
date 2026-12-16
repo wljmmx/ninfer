@@ -2804,3 +2804,15 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
 - 短prompt merged（c8/1m配置，~<2048 tokens）稳定8/8；长prompt merged在17次merged后非法访存。
   仍待做：用强制merge、无spec有vision等对照确认是否generic merged QSA问题，或在pack context
   每次512-token append后插check_cuda/日志定位哪个kernel最先出错。尚未改行为，release未打包。
+
+## 144. round 5：consume 后同步未抓到错误，崩溃点变为MoE route（异步错误/通用merged路径）
+
+- 在 `TextContext::prefill_batch` 的 `dflash_consume(...)` 后加入
+  `NINFER_DFLASH_BATCH_SYNC` 诊断同步（CUDA_CHECK(cudaStreamSynchronize)）。
+- 强制merged长prompt（c8/1m vision+dflash2）再次运行：`merged=36`，wave 38s后只有3/8成功；
+  同步检查没有在 consume 处报错；错误现在出现在
+  `src/ops/moe/kernels/cuda/routing/route.cu:257 CUDA_CHECK(cudaGetLastError()) failed: cudaErrorIllegalAddress`。
+  之前无sync时在FFN `scaled_add.cu:30` 报错；错误报到点随执行位置移动，说明是更早的异步非法访存，
+  不是 pack-native context 自身能直接抓到的同步错误。
+- 仍需区分是dflash merge sink引入的越界还是generic merged prefill+streamed QSA长prompt本来就会越界；
+  下一步可禁用consume做对照/对work arena做canary。当前未修复，release未打包，目标active。
