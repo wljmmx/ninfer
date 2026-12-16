@@ -2849,3 +2849,10 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
 - 下一步：需在较快GPU窗口复测并优化merged prefill（当前512-column row cap导致大量passes，QSA
   host-tier path开销大）；若无法优于单lane active4/SI4发布配置，可不启用该merged路径。
   目标保持active，release未重新打包。
+
+## 148. round 10：QSA slot绑定修复只是延迟/降低崩溃频率，并未消除
+- 重新在较后窗口重跑强制merged长prompt（c8/1m vision+dflash2）：
+  `merged=15, done=0, errors=1, wall60.8s`；错误出现在
+  `src/ops/linear/q8/q8_mma_launch.cuh:31 CUDA_CHECK(cudaGetLastError()) failed cudaErrorIllegalAddress`。
+- 之前merged27/45两跑没有报错只是未触发/未到出错时点；该修复不能算根治。仍需按异步错误
+  定位最先出错kernel并修复；当前 merged长prompt仍不可用，release不更新，目标active。
