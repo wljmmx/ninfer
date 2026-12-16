@@ -342,3 +342,9 @@ Round 107 addendum — 16384 slots for the 8-lane 1m profile:
   streamed_device to 1161.9 MiB.
 - With 16384 slots: 20 waves x8 = 160/160 in 167.5 s (8.0–8.1 s/wave); 40 waves x8 = 320/320 in
   328.8 s; c8 1m 8×16k prompts 8/8 20.83–25.16 s. Still a 5.5-minute soak, not hour-scale.
+
+Round 108 addendum — automatic profile soak:
+- QSA_AUTO=1 soak sets only STREAMED + VISIBLE_TOKENS; model_instance defaults produce slots=16384,
+  host_tiered=1, Q8 index (2640), coarse 660, leaf-host (2640), anchor_slots=8,
+  streamed_device 1161.9 MiB. c8 10 waves 80/80 in 87.3 s; 30 waves 240/240 in 247.7 s
+  (~8.0–8.9 s/wave); c4 40/40 46.4 s; c2 20/20 25.8 s. Requires --no-prefix-reuse.

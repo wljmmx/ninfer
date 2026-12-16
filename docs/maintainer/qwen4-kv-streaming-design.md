@@ -2238,3 +2238,18 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   - c8 1m 8×~16k prompts、slots16384：**8/8成功 20.83–25.16s**。
 - 说明：slots减少让host→device paging稍多，但在此负载下更快更稳；需要继续用更长soak验证
   （320请求/5.5分钟仍非小时级）。
+
+## 115. round 108：自动 1m profile 本身的长稳验证 —— c8 30波240请求全过
+
+- soak 脚本加 `QSA_AUTO=1`：只设 `NINFER_QSA_STREAMED=1` + `NINFER_QSA_VISIBLE_TOKENS`，不设
+  host tier / Q8 / COARSE / LEAF_HOST / SLOTS / state image（全交由 model_instance 的自动
+  profile），仍需 `--no-prefix-reuse`（CLI，脚本写死）。日志确认自动生效：
+  `host_tiered=1, index_total_mib=2640(Q8), coarse=660, leaf_index_host=1(2640), n_slots=16384,
+  anchor_slots=8, streamed_device_mib=1161.9`。
+- **c8 1m、~8.9k prompt、max_new8**：
+  - 10波×8=80：80/80成功，87.3s，每波8.0–8.9s。
+  - **30波×8=240：240/240成功，247.7s，每波8.01–8.9s**。
+  - c4 auto profile：10波×4=40/40（46.4s，~4.03s/波）。
+  - c2 auto profile：10波×2=20/20（25.8s，~2.1s/波）。
+- 累计 auto profile soak：c8 320（10+30 waves）+ c4 40 + c2 20，共380请求全部成功。
+  加上显式配置的320请求 c8 soak，近期 c8 1m 共 ~640+ 请求成功。
