@@ -2840,3 +2840,12 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
   且 **无任何 illegal error（errors=0）**；窗口较慢，120s只完成2/8（TTFT约1m2s）后测试超时。
   与修复前 merged=15~17 即非法访存相比，长prompt崩溃已消失；仍需在较快窗口验证完整8/8与吞吐，
   并跑c1 4k dflash2_k6回归，确认后再更新release。
+
+## 147. round 8：QSA slot绑定修复后长prompt不再崩溃，但merged吞吐仍慢
+- 同修复后配置重试强制merged c8/1m vision+dflash2长prompt（180s上限）：
+  `merged=45`、`errors=0`（无illegal/HTTP错误），但只完成4/8（TTFT 2m4s~2m13s，engine-wall约1m）。
+- 日志throughput不显示prefill tok/s（每次短512-column pass的进度在5s窗口未形成吞吐），说明
+  merged长prompt目前非常慢；但长prompt非法访存问题在两次运行（merged=27/45）中均未复现，修复有效。
+- 下一步：需在较快GPU窗口复测并优化merged prefill（当前512-column row cap导致大量passes，QSA
+  host-tier path开销大）；若无法优于单lane active4/SI4发布配置，可不启用该merged路径。
+  目标保持active，release未重新打包。
