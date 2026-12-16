@@ -1,5 +1,6 @@
 #include "models/common/text_arch/state/qsa_stream_runtime.h"
 
+#include "core/controller_mode.h"
 #include "ops/softmax_attention/qsa/kv_stream.h"
 #include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
 #include "ops/softmax_attention/qsa/sparse_gqa_stream.h"
@@ -32,12 +33,15 @@ std::uint64_t tier_window_blocks(std::uint64_t n_blocks, std::int32_t table_rows
     (void)table_rows;
     const auto requested = env_positive("NINFER_QSA_HOST_TIER_WINDOW");
     if (requested > 0) return static_cast<std::uint64_t>(requested);
-    // Keep the auto window under ~2.85GiB pinned across 10 layers (131072 blocks/layer): a full
-    // 262144-block window touches ~5.7GiB and was measured to exhaust the ~4GiB physical pinned
-    // budget when prepinned. This still covers the default c4/262k fast path up to ~131k tokens;
-    // larger visible ranges fall back to the lazy host-driven path instead of over-pinning.
-    if (n_blocks <= 262144) return std::min<std::uint64_t>(n_blocks, 131072U);
-    return 32768U;
+    // The controller owns the deployment policy: stable uses a smaller bounded window, auto
+    // keeps the proven c4/262k cap while bounding large 1m geometries, performance spends the
+    // safe ~2.85GiB pinned budget (131072 blocks/layer) for every geometry. A full 262144-block
+    // window touches ~5.7GiB and exhausts the measured ~4GiB physical pinned budget.
+    const auto policy = ninfer::qsa_host_tier_policy(ninfer::controller_mode());
+    const std::uint64_t cap = n_blocks <= 262144
+                                  ? policy.window_cap_blocks
+                                  : policy.large_geometry_window_cap_blocks;
+    return std::min<std::uint64_t>(n_blocks, cap);
 }
 
 std::uint64_t next_tier_window(std::uint64_t current) {
@@ -154,6 +158,17 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                  double(indexed_layers) * double(n_blocks_) * double(block_bytes_) / 1048576.0,
                  double(indexed_layers) * double(n_slots_) * double(block_bytes_) / 1048576.0,
                  double(indexed_layers) * double(n_blocks_) * 128.0 * 2.0 / 1048576.0);
+    if (host_tiered) {
+        const auto mode = ninfer::controller_mode();
+        const auto policy = ninfer::qsa_host_tier_policy(mode);
+        std::fprintf(stderr,
+                     "[qsa-policy] controller=%s window_cap=%llu large_cap=%llu "
+                     "demand=%d pager_idle_us=%u\n",
+                     ninfer::controller_mode_name(mode),
+                     static_cast<unsigned long long>(policy.window_cap_blocks),
+                     static_cast<unsigned long long>(policy.large_geometry_window_cap_blocks),
+                     policy.demand_paging ? 1 : 0, policy.pager_idle_sleep_us);
+    }
     // KvStreamDeviceState's constructor resets its map on the default stream. Do not let graph
     // capture or the compute stream race that first reset.
     if (cudaDeviceSynchronize() != cudaSuccess)

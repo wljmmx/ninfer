@@ -114,6 +114,7 @@ private:
     KvStreamPageRequest* requests_device_ = nullptr;
     std::unique_ptr<Pager> pager_;
     bool demand_enabled_ = false;
+    std::uint32_t pager_idle_us_ = 50;
 };
 
 } // namespace ninfer::ops::detail::qsa

@@ -1455,3 +1455,28 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   3) 单行尾chunk的mid_capture路径/调度重复放大了问题。
 - 下一步必须是协议级改造（批量pager/region epoch/无每层sync），简单调window或pager退避
   无法达到1m性能目标。
+
+## 80. 控制器接线：QSA host-tier rolling/demand-paging 策略随 auto/stable/performance 变化
+
+- 按用户要求新增 `ninfer::qsa_host_tier_policy(ControllerMode)`（core/controller_mode.h）：
+  - `stable`：window_cap=65536 blocks（large_geometry同样65536，降低pinned压力），
+    **demand_paging=false**（不启动pager，rolling miss走既有host-driven同步路径），
+    pager_idle_us=250（若env强制开启pager时更保守）。
+  - `auto`：window_cap=131072（n_blocks<=262144），large_geometry_cap=32768，
+    demand_paging=true（默认开启demand），pager_idle_us=50，沿用已验证的安全pinned预算。
+  - `performance`：window_cap=131072，large_geometry_cap=131072（c4/c8 1m也用131072，
+    约2.85GiB pinned总额），demand_paging=true，pager_idle_us=10（更低mailbox延迟）。
+- 接线点：
+  - `qsa_stream_runtime.cpp::tier_window_blocks()` 从 `controller_mode()` 取policy选择window cap；
+  - `KvStreamHostTier` 构造从同policy决定是否启动pager/空闲sleep；保留显式env覆盖
+    `NINFER_QSA_HOST_TIER_WINDOW`、`NINFER_QSA_HOST_TIER_DEMAND`、
+    `NINFER_QSA_HOST_TIER_PAGER_IDLE_US`；
+  - runtime启动日志新增 `[qsa-policy] controller=... window_cap=... large_cap=... demand=...
+    pager_idle_us=...`。
+- 启动探针验证（host-tier/no-graph，c4短几何）三档均ready：
+  - auto: `window_cap=131072 large_cap=32768 demand=1 pager_idle_us=50`
+  - stable: `window_cap=65536 large_cap=65536 demand=0 pager_idle_us=250`
+  - performance: `window_cap=131072 large_cap=131072 demand=1 pager_idle_us=10`
+- 当前controller接线仅控制启动/构造策略（与既有controller mode read-once语义一致）；
+  后续协议级重构（批量pager/双缓冲/epoch）若新增动态控制，也需要按此三档定义不同行为并
+  走同一policy/控制器，而不是只留环境变量。

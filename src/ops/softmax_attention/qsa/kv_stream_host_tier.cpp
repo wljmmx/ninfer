@@ -1,4 +1,5 @@
 #include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
+#include "core/controller_mode.h"
 
 #include <cuda_runtime.h>
 
@@ -51,7 +52,8 @@ struct KvStreamHostTier::Pager {
             }
             // Ten tiers have independent pagers. An idle spin-wait steals CPU cores from the
             // model/host-expert threads; back off to a short sleep when no mailbox is active.
-            if (!any) std::this_thread::sleep_for(std::chrono::microseconds(50));
+            if (!any)
+                std::this_thread::sleep_for(std::chrono::microseconds(tier->pager_idle_us_));
         }
     }
 };
@@ -164,9 +166,20 @@ KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_b
         reset();
         pager_ = std::make_unique<Pager>();
         pager_->tier = this;
+        const auto controller_policy = ninfer::qsa_host_tier_policy(ninfer::controller_mode());
+        demand_enabled_ = controller_policy.demand_paging;
+        pager_idle_us_ = controller_policy.pager_idle_sleep_us;
         const char* demand = std::getenv("NINFER_QSA_HOST_TIER_DEMAND");
-        if (demand != nullptr && *demand != '\0' && std::strcmp(demand, "0") != 0) {
-            demand_enabled_ = true;
+        if (demand != nullptr && *demand != '\0')
+            demand_enabled_ = std::strcmp(demand, "0") != 0;
+        const char* idle = std::getenv("NINFER_QSA_HOST_TIER_PAGER_IDLE_US");
+        if (idle != nullptr && *idle != '\0') {
+            char* end = nullptr;
+            const unsigned long parsed = std::strtoul(idle, &end, 10);
+            if (end != idle && *end == '\0' && parsed <= 100000UL)
+                pager_idle_us_ = static_cast<std::uint32_t>(parsed);
+        }
+        if (demand_enabled_) {
             pager_->worker = std::thread([this] { pager_->run(); });
         }
     } catch (...) {
@@ -237,7 +250,8 @@ KvStreamHostTier::KvStreamHostTier(KvStreamHostTier&& other) noexcept
       slot_table_host_(other.slot_table_host_), slot_table_device_(other.slot_table_device_),
       slot_block_(other.slot_block_), clock_(other.clock_), pinned_count_(other.pinned_count_),
       requests_host_(other.requests_host_), requests_device_(other.requests_device_),
-      pager_(std::move(other.pager_)), demand_enabled_(other.demand_enabled_) {
+      pager_(std::move(other.pager_)), demand_enabled_(other.demand_enabled_),
+      pager_idle_us_(other.pager_idle_us_) {
     if (pager_) pager_->tier = this;
     other.n_blocks_ = other.block_bytes_ = other.window_blocks_ = 0;
     other.backing_ = nullptr;

@@ -231,4 +231,34 @@ controller_residency_policy(ControllerMode mode) noexcept {
             .decode_turns_per_prefill = 3};
 }
 
+// KV-stream host-tier rolling/demand-paging controls follow the same deployment mode.
+//   stable       conservative bounded pinned window, synchronous host-driven misses (no pager)
+//                and slower idle polling: correctness/predictability over throughput.
+//   auto         balanced pinned window; demand paging on for rolling misses; medium idle backoff.
+//   performance large pinned window under the measured ~4GiB physical budget, demand paging on,
+//                and tight pager idle backoff so mailbox latency stays low.
+// Environment overrides (NINFER_QSA_HOST_TIER_WINDOW / _DEMAND / _PAGER_IDLE_US) remain explicit
+// operator channels for experiments.
+struct QsaHostTierControllerPolicy {
+    std::uint64_t window_cap_blocks                = 131072;
+    std::uint64_t large_geometry_window_cap_blocks = 32768;
+    bool          demand_paging                    = true;
+    std::uint32_t pager_idle_sleep_us              = 50;
+};
+
+[[nodiscard]] inline constexpr QsaHostTierControllerPolicy
+qsa_host_tier_policy(ControllerMode mode) noexcept {
+    switch (mode) {
+    case ControllerMode::Stable:
+        return {.window_cap_blocks = 65536, .large_geometry_window_cap_blocks = 65536,
+                .demand_paging = false, .pager_idle_sleep_us = 250};
+    case ControllerMode::Performance:
+        return {.window_cap_blocks = 131072, .large_geometry_window_cap_blocks = 131072,
+                .demand_paging = true, .pager_idle_sleep_us = 10};
+    case ControllerMode::Auto: break;
+    }
+    return {.window_cap_blocks = 131072, .large_geometry_window_cap_blocks = 32768,
+            .demand_paging = true, .pager_idle_sleep_us = 50};
+}
+
 } // namespace ninfer
