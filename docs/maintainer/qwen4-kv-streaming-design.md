@@ -1622,3 +1622,16 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   （或主机状态波动），而非性能模式本身失效。
 - 仍需对host-tier开启时的performance模式做受控A/B（相同主机状态、固定window/demand/idle
   环境），并继续协议级重构；不能仅凭此前观察把performance标为不可用。
+
+## 90. round 83：auto c4/1m16k host-tier受控对照也卡~409tok/s，A/B受主机/调度状态干扰仍未定论
+
+- 在performance、auto相同参数（c4/maxctx1m/visible1m/kv4,194,304/slots32768/host-tier/no-graph、
+  QSA mode on）下补做auto对照：
+  - startup9.55s，运行>120s未完成已kill；
+  - 日志吞吐409–410tok/s、host356–363%、出现`[prefill-reject] batch a=1 b=4`，
+    与之前慢例同型；运行期间`%TEMP%\ninfer_qsa_tier_*.bin`10个/21.2GB、free physical13.4GB。
+  - performance此前同c4/1m16k为18.9–25.5s（设备state_images8）；但主机/调度状态不同，不能直接
+    归因于performance控制器本身。
+- 结论：auto/performance的host-tier1m16k A/B仍受主机内存/temp backing/调度路径（batch vs
+  mid_capture）交互影响；需要更严格控制变量的测试（同一主机free、固定temp清理、固定window/
+  demand/idle、记录prefill路径/served）后再判定。当前不下performance不可用的定论。
