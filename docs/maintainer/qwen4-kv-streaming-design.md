@@ -2270,3 +2270,17 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   - 默认262k c4：4/4成功；host_tiered=1、Q8+COARSE、leaf host、streamed_device786.2MiB。
   - 默认262k c1 16 prompt：成功；TTFT1.0s/prefill7.33k/**decode101.5 tok/s**；
     streamed_device791.9MiB（device leaf）。
+
+## 117. round 110：100波 auto-profile soak 中途掉入慢态（无错误但 8s→63s→151s/波）
+
+- 在 16384 slots 的自动 profile c8 1m soak（QSA_AUTO=1, no-prefix-reuse, max_new8, ~8.9k prompt,
+  slots=16384 auto、host_tier/Q8/COARSE/leaf-host/SI8均自动）跑100波：
+  - wave 0–5：每波 7.96–8.03s（正常）。
+  - **wave 6：63.55s；wave 7：150.66s**（TTFT 39.6→127.7s）；之后仍slow，手动停止。
+  - **所有请求仍成功（无error）**，但吞吐掉约20倍；监测：GPU mem used 23802MiB/free 337MiB，
+    util99%，power≈115W（WDDM/低功耗慢态特征）。
+- 这与更早的 30波 fast(247.7s) / 40波 fast(328.8s) 同配置矛盾 → 说明**慢态是状态依赖/偶发的**，
+  不单由 slots/配置决定。可能因素：设备内存余量接近0、WDDM/驱动内存碎片或外部GPU状态；
+  尚无稳定对策。
+- **结论**：c2/c4/c8 的短时（数百请求/分钟级）soak 通过，但“长时稳定”仍未达成——必须能
+  避免/恢复这类 mid-run 20× 降速。生产可用性仍不满足，目标保持 active。

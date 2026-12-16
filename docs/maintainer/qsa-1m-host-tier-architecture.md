@@ -356,3 +356,11 @@ Round 109 addendum — automatic profile also covers the default 262k ceiling:
 - Minimal-env default 262k checks: c8 8×8k prompts 8/8 (7.00–9.07 s; host_tiered=1, index 660 Q8,
   coarse 165, leaf-host 660, anchor_slots=8, streamed_device 888.8 MiB with slots 32768);
   c4 4/4 (786.2 MiB); c1 16-token decode 101.5 tok/s (791.9 MiB, device leaf).
+
+Round 110 addendum — intermittent slow regime still hits the auto profile:
+- A 100-wave auto-profile c8 1m soak (16384 slots auto, no-prefix-reuse) ran waves 0–5 at
+  7.96–8.03 s, then wave 6 took 63.55 s and wave 7 150.66 s. Requests still succeeded with no
+  errors; GPU used 23802 MiB / free 337 MiB, util 99%, power ~115 W. Same config had previously
+  passed 30 waves in 247.7 s (and explicit-profile 40 waves in 328.8 s).
+- The slow regime is state-dependent/intermittent; root cause not yet found. "Long-time stable"
+  is not established; goal stays active.
