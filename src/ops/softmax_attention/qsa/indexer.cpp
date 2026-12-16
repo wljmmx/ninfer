@@ -92,6 +92,9 @@ void qsa_indexer_streamed(const Tensor& query, const QsaIndexerStreamCache& cach
     stream_v.require(cache.keys != nullptr &&
                          detail::qsa::ViewValidation::aligned(cache.keys, 16),
                      "stream keys");
+    if (cache.key_scales != nullptr)
+        stream_v.require(detail::qsa::ViewValidation::aligned(cache.key_scales, 4),
+                         "stream key scales");
     stream_v.require(cache.blocks_per_row > 0 &&
                          cache.blocks_per_row >=
                              (std::int64_t(envelope.max_visible_tokens) + 3) / 4,

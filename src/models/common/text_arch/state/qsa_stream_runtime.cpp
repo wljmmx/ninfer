@@ -19,6 +19,11 @@ bool streamed_enabled() {
     return value != nullptr && *value != '\0' && std::string(value) != "0";
 }
 
+bool index_q8_enabled() {
+    const char* value = std::getenv("NINFER_QSA_INDEX_Q8");
+    return value != nullptr && *value != '\0' && std::string(value) != "0";
+}
+
 std::int64_t env_positive(const char* name) {
     const char* value = std::getenv(name);
     if (value == nullptr || *value == '\0') return 0;
@@ -65,10 +70,11 @@ QsaStreamLayerRuntime::QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_
                        : nullptr),
       state(std::make_unique<ops::detail::qsa::KvStreamDeviceState>(
           static_cast<std::int32_t>(n_blocks), n_slots, block_bytes)) {
-    std::size_t bytes = 0;
-    if (n_blocks > std::numeric_limits<std::size_t>::max() / (128U * 2U))
+    const bool q8 = index_q8_enabled();
+    const std::size_t per_block = q8 ? 128U : (128U * 2U);
+    if (n_blocks > std::numeric_limits<std::size_t>::max() / per_block)
         throw std::overflow_error("QSA stream runtime: index-key plane is too large");
-    bytes = static_cast<std::size_t>(n_blocks) * 128U * 2U;
+    const std::size_t bytes = static_cast<std::size_t>(n_blocks) * per_block;
     if (cudaMalloc(reinterpret_cast<void**>(&index_keys), bytes) != cudaSuccess)
         throw std::runtime_error("QSA stream runtime: index-key allocation failed");
     if (cudaMemset(index_keys, 0, bytes) != cudaSuccess) {
@@ -76,10 +82,23 @@ QsaStreamLayerRuntime::QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_
         index_keys = nullptr;
         throw std::runtime_error("QSA stream runtime: index-key clear failed");
     }
+    if (q8) {
+        if (n_blocks > std::numeric_limits<std::size_t>::max() / sizeof(float))
+            throw std::overflow_error("QSA stream runtime: index-key scales are too large");
+        const std::size_t scale_bytes = static_cast<std::size_t>(n_blocks) * sizeof(float);
+        if (cudaMalloc(reinterpret_cast<void**>(&index_key_scales), scale_bytes) != cudaSuccess)
+            throw std::runtime_error("QSA stream runtime: index-key scale allocation failed");
+        if (cudaMemset(index_key_scales, 0, scale_bytes) != cudaSuccess) {
+            (void)cudaFree(index_key_scales);
+            index_key_scales = nullptr;
+            throw std::runtime_error("QSA stream runtime: index-key scale clear failed");
+        }
+    }
 }
 
 QsaStreamLayerRuntime::~QsaStreamLayerRuntime() {
     if (index_keys != nullptr) (void)cudaFree(index_keys);
+    if (index_key_scales != nullptr) (void)cudaFree(index_key_scales);
 }
 
 QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t max_context,
@@ -124,6 +143,7 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
     n_slots_ = static_cast<std::int32_t>(requested);
     storage_ = storage;
     kv_heads_ = kv_heads;
+    const bool q8_index = index_q8_enabled();
 
     layers_.reserve(indexed_layers);
     const bool host_tiered = env_positive("NINFER_QSA_HOST_TIER") > 0;
@@ -157,7 +177,8 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                  host_tiered ? 1 : 0,
                  double(indexed_layers) * double(n_blocks_) * double(block_bytes_) / 1048576.0,
                  double(indexed_layers) * double(n_slots_) * double(block_bytes_) / 1048576.0,
-                 double(indexed_layers) * double(n_blocks_) * 128.0 * 2.0 / 1048576.0);
+                 double(indexed_layers) * double(n_blocks_) * (q8_index ? 132.0 : 256.0) /
+                     1048576.0);
     if (host_tiered) {
         const auto mode = ninfer::controller_mode();
         const auto policy = ninfer::qsa_host_tier_policy(mode);
@@ -171,14 +192,14 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
     }
     {
         // QSA streamed allocations live outside the persistent KV/StateImage layout the startup
-        // planner prices. On the 1m/c4 geometry (10 layers) the BF16 index-key plane alone is
-        // 2.5 GiB on top of a 24 GiB card already holding ~20 GiB of weights; report what is left
-        // so an overcommit is visible before WDDM starts paging the device pools back to host.
+        // planner prices. Report the plane size and the driver's reported free count: on this card
+        // the count is 0 for both thrashing and healthy runs, so it is a record, not a verdict.
         std::size_t free_device = 0, total_device = 0;
         if (cudaMemGetInfo(&free_device, &total_device) == cudaSuccess) {
             const std::uint64_t nb = static_cast<std::uint64_t>(n_blocks_);
             const std::uint64_t ns = static_cast<std::uint64_t>(n_slots_);
-            const std::uint64_t per_layer = nb * (128ULL * 2ULL) + ns * block_bytes_ +
+            const std::uint64_t index_unit = q8_index ? (128ULL + 4ULL) : (128ULL * 2ULL);
+            const std::uint64_t per_layer = nb * index_unit + ns * block_bytes_ +
                                             nb * (2ULL * 4ULL) + ns * (3ULL * 4ULL);
             const std::uint64_t streamed_bytes = per_layer * indexed_layers;
             std::fprintf(stderr,
@@ -187,14 +208,6 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                          static_cast<double>(streamed_bytes) / 1048576.0,
                          static_cast<double>(free_device) / 1048576.0);
             std::fflush(stderr);
-            if (free_device < (512ULL << 20)) {
-                std::fprintf(stderr,
-                             "[qsa-stream] WARNING: only %llu MiB device memory left after the "
-                             "streamed QSA allocation; WDDM paging of device pools (100%% GPU at "
-                             "~100 W, much slower prefill) is likely\n",
-                             static_cast<unsigned long long>(free_device >> 20));
-                std::fflush(stderr);
-            }
         }
     }
     // KvStreamDeviceState's constructor resets its map on the default stream. Do not let graph

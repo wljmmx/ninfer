@@ -327,6 +327,7 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
             stream_layer->state->map().page_table,
             stream_layer->index_keys,
         };
+        stream_prepare.index_key_scales = stream_layer->index_key_scales;
         if (stream_layer->tiered()) {
             const auto tier_t0 = std::chrono::steady_clock::now();
             auto* tier = stream_layer->host_tier.get();
@@ -564,10 +565,11 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
             qsa.block_counts.view({width, batch}),
         };
         if (streamed) {
-            const ops::QsaIndexerStreamCache stream_index{
+            ops::QsaIndexerStreamCache stream_index{
                 static_cast<const std::uint8_t*>(stream_layer->index_keys),
                 stream_runtime->blocks_per_row(),
             };
+            stream_index.key_scales = stream_layer->index_key_scales;
             ops::qsa_indexer_streamed(prepared_index_query, stream_index, batch_view,
                                       indexer_envelope, work_, selected, execution);
         } else {

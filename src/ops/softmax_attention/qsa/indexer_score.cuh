@@ -7,10 +7,11 @@ namespace ninfer::ops::detail::qsa {
 
 __device__ __forceinline__ int indexer_swizzle(int row, int d) { return d ^ ((row & 7) << 3); }
 
-template <int QueryTile, bool VectorCache, bool Streamed = false>
+template <int QueryTile, bool VectorCache, bool Streamed = false, bool Quantized = false>
 __global__ __launch_bounds__((QueryTile > 16 ? QueryTile * 8 : 128)) void indexer_score_mma_kernel(
     const __grid_constant__ IndexerArguments a) {
     static_assert(QueryTile == 4 || QueryTile == 8 || QueryTile == 16 || QueryTile == 32);
+    static_assert(!Quantized || Streamed);
     constexpr int Threads   = QueryTile > 16 ? QueryTile * 8 : 128;
     constexpr int KeyGroups = QueryTile > 16 ? 1 : 16 / QueryTile;
     constexpr int WarpKeys  = kIndexerKeyTile / KeyGroups;
@@ -44,12 +45,22 @@ __global__ __launch_bounds__((QueryTile > 16 ? QueryTile * 8 : 128)) void indexe
             const int row = chunk / 16, d = (chunk % 16) * 8;
             auto* dst = ks + row * 128 + indexer_swizzle(row, d);
             if (g0 + row < length) {
-                const auto* src = a.key_at<Streamed>(b, g0 + row) + d;
-                if constexpr (VectorCache)
-                    cp_async<16, Cache::cg>(dst, src);
-                else {
+                if constexpr (Quantized) {
+                    const std::int64_t block =
+                        std::int64_t(a.table_rows[b]) * a.blocks_per_row + (g0 + row);
+                    const float scale = a.key_scales[block];
+                    const auto* src = reinterpret_cast<const std::int8_t*>(a.keys) + block * 128 + d;
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) dst[j] = src[j];
+                    for (int j = 0; j < 8; ++j)
+                        dst[j] = __float2bfloat16_rn(static_cast<float>(src[j]) * scale);
+                } else {
+                    const auto* src = a.key_at<Streamed>(b, g0 + row) + d;
+                    if constexpr (VectorCache)
+                        cp_async<16, Cache::cg>(dst, src);
+                    else {
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) dst[j] = src[j];
+                    }
                 }
             } else
                 store_vec(dst, make_int4(0, 0, 0, 0));

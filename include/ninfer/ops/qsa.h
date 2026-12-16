@@ -139,6 +139,10 @@ struct QsaPrepareStreamCache {
     std::uint8_t* device_slots = nullptr;
     const std::int32_t* slot_table = nullptr;
     std::uint8_t* index_keys = nullptr;
+    // Optional symmetric-int8 index-key mode: when set, index_keys holds [block][128] int8
+    // quantized values and this array holds one float scale per block (dequant = q * scale).
+    // Null keeps the original BF16 streamed index-key plane.
+    float* index_key_scales = nullptr;
     // Phase B host tier: when host_slot_table/host_window are set, host main KV writes target the
     // pinned window block mapped by host_slot_table[global]; missing entries skip the host write.
     // host_blocks may be null in this mode.
@@ -216,11 +220,14 @@ void qsa_indexer(const Tensor& index_query, const QsaIndexCacheView& cache,
                  WorkspaceArena& workspace, QsaBlockSelection& out, DeviceExecutionView execution);
 
 // Streamed QSA indexer: index keys are stored directly per 4-token block, without a page table.
-// `keys` points to Device BF16 [rows * blocks_per_row][128] and `blocks_per_row` is the fixed row
-// stride (>= ceil(max_visible_tokens / 4)). Indexing reads only complete historical blocks.
+// Without key_scales, `keys` points to Device BF16 [rows * blocks_per_row][128] and
+// `blocks_per_row` is the fixed row stride (>= ceil(max_visible_tokens / 4)). With key_scales
+// non-null, `keys` holds [block][128] int8 and key_scales one float per block (dequant = q*scale).
+// Indexing reads only complete historical blocks.
 struct QsaIndexerStreamCache {
     const std::uint8_t* keys = nullptr;
     std::int64_t blocks_per_row = 0;
+    const float* key_scales = nullptr;
 };
 
 void qsa_indexer_streamed(const Tensor& index_query, const QsaIndexerStreamCache& cache,

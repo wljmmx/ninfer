@@ -18,6 +18,9 @@ struct IndexerArguments {
     // Streamed index cache only: number of 4-token key blocks in one table row. The legacy paged
     // route resolves its physical page through `tables` and leaves this field unused.
     std::int64_t blocks_per_row = 0;
+    // Streamed int8 index-key mode only (non-null): one float dequant scale per 4-token block;
+    // `keys` is then a byte plane of 128 signed values per block instead of 128 BF16 values.
+    const float* key_scales = nullptr;
 
     __device__ std::int64_t column(int slot) const {
         return begin + slot % width + std::int64_t(slot / width) * tokens;

@@ -166,6 +166,8 @@ PrepareArguments prepare_stream_arguments(const QsaProjectionView& p,
     a.stream_slots = cache.device_slots;
     a.stream_slot_table = cache.slot_table;
     a.stream_index_keys = reinterpret_cast<__nv_bfloat16*>(cache.index_keys);
+    a.stream_index_keys_q8 = reinterpret_cast<std::int8_t*>(cache.index_keys);
+    a.stream_index_scales = cache.index_key_scales;
     a.stream_blocks_per_row = cache.blocks_per_row;
     a.stream_layout = sparse_gqa_stream_layout(cache.storage, cache.num_kv_heads);
     return a;

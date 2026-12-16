@@ -75,6 +75,11 @@ struct PrepareArguments {
     std::uint8_t* stream_slots = nullptr;
     const std::int32_t* stream_slot_table = nullptr;
     __nv_bfloat16* stream_index_keys = nullptr;
+    // Optional symmetric-int8 index-key plane: when stream_index_scales is non-null, completed
+    // blocks are written as 128 int8 values into stream_index_keys_q8 with one float scale per
+    // block in stream_index_scales (dequant = q*scale). Null keeps the BF16 plane above.
+    std::int8_t* stream_index_keys_q8 = nullptr;
+    float* stream_index_scales = nullptr;
     std::int64_t stream_blocks_per_row = 0;
     SparseGqaStreamLayout stream_layout{};
 };

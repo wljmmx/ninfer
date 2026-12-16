@@ -146,3 +146,16 @@ Round 85 correction — 1m slow case = WDDM overcommit, not n_slots/GQA:
   window/pager/controller tuning cannot stabilize 1m while the streams themselves overcommit VRAM.
 - Added `[qsa-stream] streamed_device_mib=... free_after_mib=...` logging plus a WDDM-paging
   warning when post-allocation free device memory is below 512 MiB.
+
+Round 86 addendum — INT8 index keys (`NINFER_QSA_INDEX_Q8=1`, default off):
+- prepare writes symmetric int8 blocks (128 values, per-block float scale = amax/127); the
+  streamed indexer dequantizes during the key-tile load and keeps the same BF16 MMA/selection.
+- Device index plane shrinks 2560→1320 MiB (+40 MiB scales) at c4/1m; `streamed_device_mib`
+  3324→2084 MiB. c4/1m~8k prompts now finish in 4.45–5.89 s; ~16k prompts in 29.9–37.1 s
+  (previously >120 s / stuck ~409 tok/s), with default expert budget and window/slots defaults.
+- Short-context smoke passes with coherent text; BF16 runs also vary across runs (so the hash
+  comparison alone cannot attribute a change to quantization) — fixed-seed/unit parity and PPL
+  validation still required. The earlier `free_after_mib<512 => WDDM paging`
+  warning was removed: Q8 runs report free_after=0 and are fast, so that number is not a verdict.
+- Remaining gap: ~2k aggregate prefill at 1m 16k prompts vs 7k+ at 16k ctx; decode/MTP/DFlash2
+  and soak untested.

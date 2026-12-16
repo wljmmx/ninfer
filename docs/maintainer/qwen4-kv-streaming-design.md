@@ -1736,3 +1736,33 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   等，逐块scale，indexer在加载tile时反量化再参加bf16 MMA；prepare写量化key）；其次是
   slots/maps与workspace(437MiB)。在这些压缩落地前，任何pager/window/controller调参都
   无法稳定避开WDDM；`slots`调小也可以短期释放显存但长期1m上下文会overflow。
+
+## 93. round 86：INT8 索引 key 落地（`NINFER_QSA_INDEX_Q8=1`）
+
+- **实现**：streamed QSA index-key plane支持可选对称int8量化（env默认off保持BF16路径）：
+  - `QsaPrepareStreamCache::index_key_scales`；`prepare_raw` 在块完成时（p%4==3）对128个
+    normalized pooled值做warp amax归约，`scale=amax/127`，写 `int8 q=round(v*inv)` 到
+    `stream_index_keys_q8[block*128 + idx]`，lane0写 `stream_index_scales[block]`。
+  - `QsaIndexerStreamCache::key_scales` 非空时启用 `Quantized`模板分支：indexer_score载入
+    tile时读int8字节×scale反量化为BF16写入共享内存，之后仍走原BF16 MMA/selection。
+  - `QsaStreamLayerRuntime` 在env开启时分配 `n_blocks*128` int8 + `n_blocks*4B` float scale
+    （替代 BF16 的 `n_blocks*256B`）；`index_total_mib`/`streamed_device_mib` 日志按实际
+    132B/block计算。`NINFER_QSA_INDEX_Q8`为实验开关（默认0=BF16原路径）。
+  - BF16路径仍保留（未改默认），`qsa_streamed_indexer_test` BF16 parity仍PASS。
+- **显存**（c4/1m/10层）：index plane 2560MiB → **1320MiB**（+40MiB scale）；整体
+  `streamed_device_mib` 3324→**2084MiB**，节省 **1.24GiB**。
+- **实测**（4路、max_new=1、maxctx1m、visible1m、host-tier、auto、window32768、slots32768、
+  no-graph、默认expert预算、无timing）：
+  - ~8k prompts：4.45–5.89s 全部完成（Q8前：37–48s，见round84/85的慢例；更早>120s）。
+  - ~16k prompts：29.9–37.1s 全部完成（Q8前：>120s、吞吐日志卡~409tok/s）。
+  - 4路短上下文(`c4` smoke, maxctx4096)：4路完成、输出文本连贯。hash观察不足以定
+    parity：BF16路径本身在相邻run间也会变化（例如lane3曾从74eca…变22ca…；本轮BF16-run
+    也出现lane0=6067…），所以量化对top-k的影响需固定seed/确定性的单层测试与PPL验证。
+  - 说明：round85的"free_after_mib<512 → WDDM"假设被本轮部分否定：Q8 run的
+    `free_after_mib=0.0` 仍然很快（4.5s），说明 `cudaMemGetInfo` 的free数在该机器上不能
+    直接当换页判据。Q8带来的1.24GiB显存节省与提速相关，但根因尚需更严格归因。已删除
+    `[qsa-stream] WARNING`（避免误报），保留 `streamed_device_mib=... free_after_mib=...`
+    信息日志。
+- **仍远未达标**：1m 16k prompts 30–37s ≈1.8–2.1k tok/s aggregate，仍不到16k-ctx的7k+；
+  decode/MTP/DFlash2/长稳未测。下一步：(1) 加 Q8 的显式测试与PPL/parity验证，(2) 测decode
+  与262k–1m矩阵，(3) 继续查Q8后剩余慢点（gpu timing）以及是否还能用int4或进一步压缩。

@@ -38,17 +38,37 @@ __device__ __forceinline__ void prepare_raw(const PrepareArguments& a, int t, in
         first < base ? *a.first_rope.at(axis, slot) : coordinate(a, first - base, b, axis);
     const float2 sc = prepare_sincos<BoundedPhase>(a.frequency[lane], rho);
     norm_rotate<128>(pooled, a.wik, a.epsilon, sc, lane);
-    __nv_bfloat16* out;
     if constexpr (Streamed) {
         const std::int64_t block =
             std::int64_t(a.table_rows[b]) * a.stream_blocks_per_row + (p / 4);
-        out = a.stream_index_keys + block * 128;
+        if (a.stream_index_scales != nullptr) {
+            float amax = 0.0F;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) amax = fmaxf(amax, fabsf(pooled[j]));
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+            const float scale = amax > 0.0F ? amax / 127.0F : 0.0F;
+            const float inv   = amax > 0.0F ? 127.0F / amax : 0.0F;
+            auto* q8 = a.stream_index_keys_q8 + block * 128;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int q = __float2int_rn(pooled[j] * inv);
+                q8[lane + 32 * j] =
+                    static_cast<std::int8_t>(max(-127, min(127, q)));
+            }
+            if (lane == 0) a.stream_index_scales[block] = scale;
+        } else {
+            __nv_bfloat16* out = a.stream_index_keys + block * 128;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) out[lane + 32 * j] = __float2bfloat16_rn(pooled[j]);
+        }
     } else {
         const int page = a.tables[p / 64 + std::int64_t(a.table_rows[b]) * a.table_stride];
-        out            = a.index_keys.at((p / 4) % 16, 0, page);
-    }
+        __nv_bfloat16* out = a.index_keys.at((p / 4) % 16, 0, page);
 #pragma unroll
-    for (int j = 0; j < 4; ++j) out[lane + 32 * j] = __float2bfloat16_rn(pooled[j]);
+        for (int j = 0; j < 4; ++j) out[lane + 32 * j] = __float2bfloat16_rn(pooled[j]);
+    }
 }
 
 // The per-warp task map covers one query head (256 values), four index heads (128 values each),

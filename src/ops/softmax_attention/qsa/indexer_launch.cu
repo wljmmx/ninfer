@@ -4,11 +4,11 @@
 
 namespace ninfer::ops::detail::qsa {
 namespace {
-template <int QueryTile, bool VectorCache, bool Streamed>
-void launch_score(IndexerArguments a, DeviceExecutionView execution) {
+template <int QueryTile, bool VectorCache, bool Streamed, bool Quantized = false>
+void launch_score_tile(IndexerArguments a, DeviceExecutionView execution) {
     constexpr int threads = QueryTile > 16 ? QueryTile * 8 : 128;
     constexpr int bytes   = (QueryTile * 4 + kIndexerKeyTile) * 128 * sizeof(__nv_bfloat16);
-    constexpr auto kernel = indexer_score_mma_kernel<QueryTile, VectorCache, Streamed>;
+    constexpr auto kernel = indexer_score_mma_kernel<QueryTile, VectorCache, Streamed, Quantized>;
     if constexpr (bytes >= 48 * 1024) {
         static const auto status =
             cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
@@ -33,16 +33,16 @@ void launch_finish(IndexerArguments a, int grid, DeviceExecutionView execution) 
             <<<grid, 256, 0, execution.stream>>>(a);
 }
 
-template <bool VectorCache, bool Streamed = false>
+template <bool VectorCache, bool Streamed = false, bool Quantized = false>
 void launch_score(IndexerArguments a, DeviceExecutionView execution) {
     if (a.width <= 4)
-        launch_score<4, VectorCache, Streamed>(a, execution);
+        launch_score_tile<4, VectorCache, Streamed, Quantized>(a, execution);
     else if (a.width <= 8)
-        launch_score<8, VectorCache, Streamed>(a, execution);
+        launch_score_tile<8, VectorCache, Streamed, Quantized>(a, execution);
     else if (a.width <= 16)
-        launch_score<16, VectorCache, Streamed>(a, execution);
+        launch_score_tile<16, VectorCache, Streamed, Quantized>(a, execution);
     else
-        launch_score<32, VectorCache, Streamed>(a, execution);
+        launch_score_tile<32, VectorCache, Streamed, Quantized>(a, execution);
 }
 } // namespace
 
@@ -114,6 +114,8 @@ void launch_indexer_streamed(const Tensor& query, const QsaIndexerStreamCache& c
     a.partitions     = plan.partitions;
     a.selected       = plan.selected;
     a.blocks_per_row = cache.blocks_per_row;
+    a.key_scales     = cache.key_scales;
+    const bool quantized = cache.key_scales != nullptr;
     // Public validation requires a 16-byte-aligned Device pointer and the direct layout has a
     // 256-byte block stride, so every key row is a valid 16-byte cp.async source.
     for (std::int64_t begin = 0; begin < a.tokens; begin += plan.window_tokens) {
@@ -122,7 +124,10 @@ void launch_indexer_streamed(const Tensor& query, const QsaIndexerStreamCache& c
         const int waves          = a.width > 32 ? 4 : 2;
         const int select_workers = std::max(
             1, std::min(waves * execution.multiprocessor_count, a.width * a.batch * a.partitions));
-        launch_score<true, true>(a, execution);
+        if (quantized)
+            launch_score<true, true, true>(a, execution);
+        else
+            launch_score<true, true, false>(a, execution);
         indexer_partition_kernel<kIndexerPartition>
             <<<select_workers, 256, 0, execution.stream>>>(a);
         launch_finish<kIndexerPartition>(a, a.width * a.batch, execution);
