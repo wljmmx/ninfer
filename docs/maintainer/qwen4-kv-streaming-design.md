@@ -2502,3 +2502,32 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
     `streamed_device_mib=990.9 free_after_mib=201.0`；`listening on http://127.0.0.1:11438`。
   - 通过console启动的engine实际发8并发请求（prompts 7.5k–8.9k tokens, max_new8）：
     **wall9.0s, ok=8/8**（每请求6.4–9.0s，completion8）。
+
+## 128. round 121：撤回自动去掉 vision/spec —— 图像和 DFlash 是必需能力；DFlash2 pack 单序列限制确认
+
+- 用户明确要求图像（`--vision`）与 DFlash 必须保留；上一轮 console 的
+  auto-vision drop / q4native auto-spec drop 是错误的绕过参数。已撤回：
+  - 删除 auto-vision drop；`--vision` 原样传给引擎；
+  - q4native 长上下文不再自动去掉 `--spec/--draft-tokens`（只有非q4native的旧streamed_long去spec保留）。
+  - 保留：q4native不被重定向到precision、auto-graph补`--no-cuda-graph`、auto KV capacity→explicit。
+- **单路 vision+DFlash2可用**：q4native, max_context1m, max_concurrency1, chunk2048,rk4v4,
+  console extras, `--vision --spec dflash2 --draft-tokens 12` → 启动 listening；真实请求
+  prompt7538/max_new8：**wall2.5s, ok=1/1**。
+- **c8 并发 + DFlash2 pack 不兼容（硬限制）**：同样的 vision+dflash2 配置以 c8 启动成功后，
+  第一批8并发请求在decode round全部HTTP500：
+  `pack-native DFlash2 appends one sequence at a time`。
+  源码 `src/ops/dflash2/pack_drafter.h` 明确 "Single sequence (the bench/CLI path).
+  Batch > 1 is refused"；`draft.cpp`的 append 与 propose 都要求 batch==1。因此 c1 可加速的
+  DFlash2 不能直接用于多序列并发batch；要同时要 c8 与 DFlash2 加速，需要实现多序列drafter
+  state/ring（或另一种批处理架构），不是参数问题。
+- **未保留的实验（均已回退，不在树内）**：
+  - 在`decode_raw`把pack-native batch>1 fallback到ordinary decode → 触发
+    `ordinary batch execution requires the ordinary backend`；放开守卫后进程崩溃（minidump），
+    已回退并删dump。
+  - 用scheduler把pack-native decode membership限制为1（内部env）→ 无异常但vision+dflash
+    配置下prefill极慢（409 tok/s、TTFT>51s），调整slots4096/2048+SI2仍未改善；不作为交付。
+- **vision-only c8（无spec）**：默认profile（slots8192/SI4）+vision时 free_after0.0，8并发
+  text wave 271.4s（slow）；改 `NINFER_QSA_STREAM_SLOTS=4096` + `NINFER_STATE_IMAGE_DEVICE_SLOTS=2`
+  后同一wave **9.7s ok=8/8**（free_after0但仍快）。这是可用于“开图+c8无spec”的操作员选项；
+  自动应用尚未加入默认profile。
+- 状态：vision与dflash选项已恢复，不再静默删除；**c8并发+dflash2加速仍是未解决阻塞**。

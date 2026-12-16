@@ -467,13 +467,16 @@ artifact. With the streamed QSA release that is no longer the right route: preci
 (console startup failed with "registered-mapped host tier (tier) cannot be pinned right now").
 The console now keeps q4native for long contexts (and maps an already-persisted precision
 selection back to the sibling q4native), where controller-enabled streamed QSA starts and listens
-normally. Long-context q4native launches drop speculative flags (no-spec streamed path); native
-e2 stays legacy paged QSA by default.
+normally. `--vision` and `--spec/--draft-tokens` are kept as requested; native e2 stays legacy
+paged QSA by default.
 
-The validated c8/1m command also used `--kv-capacity 8*1048576` and `--no-cuda-graph`, without
-`--vision`. The console's legacy form instead sends `--kv-capacity auto`, `--vision` and CUDA
-graph on. In this release an automatic kv-capacity on controller-owned streamed QSA is converted
-to explicit `max_concurrency * max_context` (so the console gets the full 8,388,608-token KV
-capacity), and the long-context q4native console path adds `--no-cuda-graph` while dropping
-`--vision` (its ~430 MiB runtime pushed streamed_device free_after to 0 and a c8 wave to 271 s;
-without it the same wave is 9.0 s). End-to-end via the console: 8-lane 1m wave ok=8/8, wall 9.0 s.
+The validated c8/1m command used `--kv-capacity 8*1048576` and `--no-cuda-graph`; the console's
+legacy form sends `--kv-capacity auto` and CUDA graph on. An automatic kv-capacity on
+controller-owned streamed QSA is converted to explicit `max_concurrency * max_context` (so the
+console gets the full 8,388,608-token KV capacity), and the long-context q4native console path
+adds `--no-cuda-graph`. `--vision` and speculative flags are NOT dropped: single-lane
+q4native 1m with `--vision --spec dflash2 --draft-tokens 12` starts and serves a 7538-token
+request in 2.5 s. Limitation: pack-native DFlash2 is single-sequence only (`Batch > 1 is
+refused`); with max_concurrency>1 a concurrent batch currently fails at decode
+(`pack-native DFlash2 appends one sequence at a time`). Vision-only c8 is usable with
+NINFER_QSA_STREAM_SLOTS=4096 and NINFER_STATE_IMAGE_DEVICE_SLOTS=2 (8-lane text wave 9.7 s).

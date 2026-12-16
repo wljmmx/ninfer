@@ -440,3 +440,14 @@ Round 120 correction — match the actual c8/1m soak command, don't just change 
   extras). Console auto-adds --no-cuda-graph and drops --vision for q4native long-context, besides
   the earlier no-spec/q4native-route fixes.
 - E2E console c8/1m wave: capacity 8,388,608 tokens /131072 pages, ok=8/8, wall 9.0s.
+
+Round 121 addendum — vision/DFlash are required, so auto-drop is reverted:
+- Console keeps `--vision` and `--spec/--draft-tokens` for long-context q4native (no auto-vision
+  or auto-spec drop). Single-lane 1m vision+dflash2 draft12: listening + 7538-token prompt /
+  max_new8 in 2.5 s.
+- Hard limit: dflash2 pack-native is single-sequence (`pack_drafter.h`: Batch > 1 refused);
+  c8 concurrent with it throws `pack-native DFlash2 appends one sequence at a time`. Ordinary
+  decode fallback and scheduler serialization were tried and reverted (crash / slow prefill).
+  c8 concurrent with DFlash2 acceleration requires multi-sequence drafter work (unresolved).
+- Vision-only c8 text wave with NINFER_QSA_STREAM_SLOTS=4096 + SI2 runs 9.7 s ok=8/8; with
+  default 8192/SI4 it was 271.4 s (slow regime) because vision costs ~430 MiB.
