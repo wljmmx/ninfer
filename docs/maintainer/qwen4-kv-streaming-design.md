@@ -2659,3 +2659,17 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   chunk512 + active4/SI4：TTFT1m11.7s起，更慢。**更小chunk带来的额外chunk开销大于它省的
   workspace内存收益**，不是解法。
 - 当前仍保留vision cap4096（无害，只限制超大image item），默认chunk仍建议2048。
+
+## 135. round 131：再降 slots 会非法访存；active1/SI1 串行也没有更快
+
+- `NINFER_QSA_STREAM_SLOTS=1024`（vision c8/1m dflash，active2/SI2，chunk2048）：
+  8请求 wave 37.8s但全失败，日志
+  `src/core/device.cu:201 CUDA_CHECK(cudaStreamSynchronize(stream)) failed: cudaErrorIllegalAddress`。
+  **slots1024 不可用/不安全**（可能是QSA stream最小slot几何边界），不要作为交付配置；slots2048之前
+  可运行但没解决慢态。
+- controller active=1 + SI1（把剩余7请求完全排队）：
+  `[ctl] engine active concurrency: 1 of 8`；逐个请求engine-wall 15.9/17.9/16.5/18.9/19.6/20.1s，
+  120s内完成6/8（TTFT依次约15.9/33.9/50.5/69.5/89.2/109.5s）。比active2/SI2最佳40s慢约3倍，
+  只是更可预测，不解决目标。
+- 综合：active2/SI2仍是当前最好；资源杠杆（SI3/4、chunk512、slots1024、active1）均已实测失败或更差。
+  下一步只剩结构性改动：DFlash merged prefill的流式特征消费/不保留整段缓冲。
