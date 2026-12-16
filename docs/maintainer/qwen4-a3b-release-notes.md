@@ -456,5 +456,16 @@ Verified on RTX 4090 24 GB + q4native: controller default c8 1m 300 waves x8 = 2
 in 40.5 minutes (avg 8.09 s/wave, no errors); default 262k c8 30 waves 240/240; c1 decode 107.1
 tok/s (1m, 16k prompt) / 101.5 tok/s (262k); DFlash2 k6 265.5 tok/s; MTP5 204.1–204.5 tok/s;
 927,469-token prompt succeeds with the default 2048 prefill chunk. See
-`docs/maintainer/qwen4-kv-streaming-design.md` §112–§124 for per-run evidence and limitations
+`docs/maintainer/qwen4-kv-streaming-design.md` §112–§126 for per-run evidence and limitations
 (MTP5 has a small margin; hierarchy parity is measured as PPL/recall, not bit-identical selection).
+
+### Console launcher correction (2026-12-16)
+
+The console's old long-context auto-line redirected `_q4native.ninfer` to the sibling precision
+artifact. With the streamed QSA release that is no longer the right route: precision's
+22.8 GiB weights leave no commit headroom for its 13.3 GiB registered-mapped expert host tier
+(console startup failed with "registered-mapped host tier (tier) cannot be pinned right now").
+The console now keeps q4native for long contexts (and maps an already-persisted precision
+selection back to the sibling q4native), where controller-enabled streamed QSA starts and listens
+normally. Long-context q4native launches drop speculative flags (no-spec streamed path); native
+e2 stays legacy paged QSA by default.

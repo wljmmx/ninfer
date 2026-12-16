@@ -417,3 +417,14 @@ Round 118 fix — e2 is a scene where streamed stays off by default:
   overrides (e2+streamed with profile env was measured bad allocation, so not recommended).
 - Console-command verification on repo build: e2, maxctx262144, c4, chunk4096, rk4v4,
   kv-capacity auto, wddm-evictable-budget, vision, no QSA env -> starts and listens.
+
+Round 119 fix — console must launch the right model:
+- The old console log (previous release in R: recycle bin) shows the stable startup was the
+  q4native artifact at maxctx262144/c4/chunk4096/rk4v4. A 2026-12-15 console auto-line was
+  redirecting q4native long-context launches to the precision artifact, which now fails at the
+  registered-mapped host-tier pin (commit headroom < 4 GiB after 22.8 GiB precision weights; ask
+  13320 MiB), independent of QSA streamed (same failure with NINFER_QSA_STREAMED=0).
+- tools/console/lmcache_console.py: q4native is kept for long contexts; a persisted precision
+  selection with a sibling q4native maps back to q4native; long-context q4native (>=131072) drops
+  speculative flags (dflash2 draft12 hung at warmup); e2 remains legacy QSA. E2E console POST
+  with precision -> status model q4native and listening.

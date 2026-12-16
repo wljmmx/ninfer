@@ -2419,3 +2419,43 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   kv-capacity auto, wddm-evictable-budget, vision），不带任何QSA env：启动成功，
   `listening on http://127.0.0.1:<port> | model Qwen4-35B-A3B | auth disabled`。
   q4native controller auto@262k 仍正常走 streamed（上轮验证不变）。
+
+## 126. round 119：恢复控制台稳定启动 —— 查旧日志为 q4native；控制台误把长上下文 q4native 路由到 precision
+
+- **旧控制台日志（R:\回收站中已删除的旧release）**：`$ROKEUAD\console\console.log`
+  2026-12-14T20:14:30 的启动命令是：
+  `R:\model\qwen4_35b_a3b_q4native\qwen4_35b_a3b_q4native.ninfer`
+  `--host 0.0.0.0 --port 11438 --max-context 262144 --max-concurrency 4 --prefill-chunk 4096
+  --kv-dtype rk4v4 --spec dflash2 --draft-tokens 12 --max-pending-requests 16 --controller-mode
+  auto --kv-capacity auto --kv-residency-slack-mib auto --kv-evict auto --wddm-evictable-budget
+  --preserve-thinking --default-max-tokens 32768 --vision`
+  并成功输出 `listening on http://0.0.0.0:11438`（该旧log随后请求有hang，且 `NINFER_CONTROLLER_MODE`
+  把模式覆盖为performance；所以参数只作历史证据，不照搬spec）。
+- **16:49 控制台失败日志**：实际命令行模型已变成 **precision**
+  `R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer`（--max-context262144,c4,chunk2048,rk4v4,
+  kv-capacity auto, wddm-evictable-budget, vision），失败在
+  `the registered-mapped host tier (tier) cannot be pinned right now: free physical memory
+  18172 MiB, commit headroom 885 MiB, allowance 0 MiB, ask 13320 MiB`。**与QSA streamed无关**：
+  显式 `NINFER_QSA_STREAMED=0` 同命令仍同样失败。precision weights 22.8GiB、host-leg static
+  placement 的 pinned host tier 13.3GiB 在64GB主机上装不下（WDDM Device alloc也计commit）。
+- **根因（console 自动policy）**：`tools/console/lmcache_console.py` 自2026-12-15起有
+  “max_context≥20480 且选择 `_q4native.ninfer` → 自动换同目录/兄弟目录的 precision `.ninfer`”
+  的 auto-line。现在 streamed QSA 升级后 q4native 已经是262k/1m的已验证生产产物，这条重定向
+  反而把稳定模型换成了启动不了的precision。
+- **修复（tools/console/lmcache_console.py）**：
+  1. 删除 q4native→precision 重定向；长上下文 **_q4native 保持 q4native**。
+  2. 反向纠正：若控制台表单/旧状态仍带 precision（非e2）且max_context≥20480、存在sibling
+     `_q4native.ninfer`，则自动改回 q4native并写 console note（precision host tier pin不了）。
+  3. `streamed_long` 增加 q4native@max_context≥131072：**长上下文q4native自动去掉
+     `--spec/--draft-tokens`**（流式路径用 no-spec；实测带 `--spec dflash2 --draft-tokens 12`
+     的q4native启动在warmup `[hang] no scheduling pass... phase=prefill step`，不能到达listening）。
+  4. e2 仍走上一轮修复：引擎默认 legacy QSA，controller not streamed。
+- **验证**：
+  - 用旧控制台页面持久化的 precision 请求（model precision,maxctx262144,c4,chunk2048,rk4v4,
+    extra含--kv-capacity auto...--vision）POST到新的repo console server：
+    返回 `model=...q4native...`，note=`controller auto-line: precision host tier cannot be pinned... -> q4native`，
+    随后日志出现 `listening on http://127.0.0.1:11438 | model Qwen4-35B-A3B`，`running=True alive=True`。
+  - 直接以q4native + 旧console args（前面参数不含spec）启动：`listening=True`，
+    `[qsa-stream] n_slots32768 host_tiered=1 index330(Q8)`。
+  - q4native + `--spec dflash2 --draft-tokens 12`：120s未到listening且日志`[hang] phase=prefill step`，
+    所以 console 的long-context auto-spec drop是必要的。

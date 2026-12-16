@@ -1016,32 +1016,37 @@ class Launcher:
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
 
-            # Controller auto-line policy (2026-12-15 after real-data validation): long prompts need
-            # streamed experts. q4native keeps ~20.1 GiB resident experts on a 24 GB card, leaving no
-            # headroom for a long-context KV arena (WDDM paging: 262k/c4 prefill becomes minutes).
-            # Route q4native launches in the long regime to the sibling precision artifact (GGML
-            # host-leg; real-text c4/84k TTFT 112 s vs e2 491 s). Native e2 was measured on real
-            # wikitext+zhwiki too: real routing fills the host complement CPU half and collapses
-            # prefill to ~640 tok/s aggregate (4x84k total 8m30 vs precision 2m4); it stays an
-            # explicit/experimental artifact, NOT the automatic long-context choice. Short contexts
-            # stay q4native; explicit precision/e2 launches are never redirected.
+            # Controller auto-line policy (2026-12-16 after streamed-QSA validation): q4native is
+            # the validated long-context artifact. Its streamed QSA runtime is controller-enabled
+            # from 128k upward, so the old redirect to the precision artifact is retired:
+            # precision's host-leg static placement asks for a ~13.3 GiB registered-mapped host
+            # tier, which cannot be pinned after its 22.8 GiB weights on this 64 GB box
+            # ("registered-mapped host tier (tier) cannot be pinned right now ... commit headroom
+            # 0 ... ask 13320 MiB"). q4native at 262k/c4 reaches ready + listening in ~6 s in
+            # this release. The console page may still carry the precision path from the old
+            # auto-line: if a precision artifact is named in the long regime and its sibling
+            # q4native exists, go back to q4native. Native e2 stays explicit/experimental.
             auto_notes: list[str] = []
-            if max_context >= 20480 and model.name.lower().endswith("_q4native.ninfer"):
-                precision_name = model.name[:-len("_q4native.ninfer")] + ".ninfer"
-                candidates = [model.with_name(precision_name)]
-                if model.parent.name.lower().endswith("_q4native"):
-                    candidates.append(
-                        model.parent.with_name(model.parent.name[:-len("_q4native")]) /
-                        precision_name)
-                sibling = next((candidate for candidate in candidates
-                                if candidate.is_file()), None)
-                if sibling is not None:
+            if max_context >= 20480:
+                lower_name = model.name.lower()
+                if lower_name.endswith("_q4native.ninfer"):
                     auto_notes.append(
-                        f"controller auto-line: max_context {max_context} >= 20480 -> "
-                        f"{sibling} (precision, streamed experts; real-text validation shows "
-                        "precision beats native e2; q4native resident experts cannot hold long "
-                        "context on 24 GB)")
-                    model = sibling
+                        f"controller auto-line: q4native kept for max_context {max_context} "
+                        "(streamed QSA default from 128k; validated 262k/1m path)")
+                elif "_e2" not in lower_name and lower_name.endswith(".ninfer"):
+                    q4_name = model.name[:-len(".ninfer")] + "_q4native.ninfer"
+                    candidates = [model.with_name(q4_name)]
+                    if not model.parent.name.lower().endswith("_q4native"):
+                        candidates.append(
+                            model.parent.with_name(model.parent.name + "_q4native") / q4_name)
+                    sibling = next((candidate for candidate in candidates
+                                    if candidate.is_file()), None)
+                    if sibling is not None:
+                        auto_notes.append(
+                            f"controller auto-line: precision host tier cannot be pinned on this "
+                            f"box after 22.8 GiB weights; max_context {max_context} -> "
+                            f"{sibling} (q4native + controller-enabled streamed QSA)")
+                        model = sibling
             if "_e2" in model.name.lower():
                 # Native e2 streams the host complement; the resident q4native chunk clamp does not
                 # apply and 4096 was the measured best (p5k 3.36 s vs 4.48 s at 1024). Keep the
@@ -1051,8 +1056,10 @@ class Launcher:
                         f"controller auto-chunk: native e2 prefill_chunk {prefill_chunk} -> 4096 "
                         "(measured best; host-complement streaming)")
                     prefill_chunk = 4096
-            streamed_long = (max_context >= 20480 and
-                             not model.name.lower().endswith("_q4native.ninfer"))
+            streamed_long = ((max_context >= 20480 and
+                              not model.name.lower().endswith("_q4native.ninfer")) or
+                             (max_context >= 131072 and
+                              model.name.lower().endswith("_q4native.ninfer")))
             if streamed_long:
                 spec_value = None
                 for i, token in enumerate(extra):
@@ -1074,8 +1081,8 @@ class Launcher:
                         i += 1
                     extra = cleaned
                     auto_notes.append(
-                        f"controller auto-spec: long-context streamed-expert line (native e2/"
-                        f"precision); dropped speculative flags --spec {spec_value} (verify batches "
+                        f"controller auto-spec: long-context streamed line (q4native 128k+/"
+                        f"native e2/precision); dropped speculative flags --spec {spec_value} (verify batches "
                         "multiply host expert fills; no-spec gave the stable decode)")
             # The launch form remembers one option set across models, so switching from the
             # precision artifact to a text-only build used to hand it --spec dflash2 and fail in
