@@ -1559,3 +1559,22 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
     **108,745**（过多prefetch把window thrash放大），因此performance也保留2。
 - 结论：连续块run prefetch能减少少量事务，但对大window/1m慢例（~408tok/s）仍未验证能解决；
   继续需要region批量与双缓冲/epoch。
+
+## 86. round 79：performance控制器模式在c4/1m16k direct路径上异常慢，非QSA window问题
+
+- 在controller=performance下重测c4/maxctx1m/visible1m/kv4,194,304/slots32768/
+  host-tier/no-graph、4路约16k prompts：
+  - 第一次（performance large window cap131072，direct conservative路径）：
+    startup7.04s，但TTFT1m8.5–1m21.6s、total1m11.7–1m21.9s、prefill775–862tok/s、
+    decode54.8–74.4tok/s。
+  - 尝试把performance large_geometry_window_cap从131072降到32768（与auto相同）后重测：
+    startup6.55s，仍TTFT1m7.3–1m20.0s、total1m11.0–1m20.1s、prefill802.8–896.5tok/s、
+    decode50.0–90.8tok/s；且lane0/lane1输出hash/文本相同（`711e56e82cb724a4`/同一head），
+    提示performance模式可能存在更严重的状态/调度问题。
+  - 由于降低window cap未带来改善，该未验证的policy修改已回退（保持performance
+    large_geometry_cap=131072与round46验证一致），并重建server。
+- 结论：performance mode慢并非QSA window/pinned大小导致，而更可能来自
+  controller_residency_policy(Performance) 的 device_state_images=4、
+  decode_turns_per_prefill=8、MixedBatchAggressive 等与host-tier/长上下文交互（需后续
+  单独诊断）；当前不能把performance模式称为加速档。controller=auto的QSA窗口/demand策略仍需
+  在真实1m长上下文继续验证。
