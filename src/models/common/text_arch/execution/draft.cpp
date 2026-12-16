@@ -1868,6 +1868,29 @@ void dflash_append_context(PrefillContext& state, const Tensor& features, const 
     append_context_impl(state, features, positions, commit_counts, lanes, table_rows, envelope);
 }
 
+void dflash_append_prefill_batch(DFlashAppendContext& state, const Tensor& features,
+                                 const Tensor& positions, const Tensor& counts) {
+    const auto& config = *state.execution.parameters.model.config().draft;
+    if (!config.pack_native) {
+        throw std::logic_error("merged DFlash prefill consume requires the pack-native drafter");
+    }
+    const std::int32_t batch = features.ne[2];
+    if (features.dtype != DType::BF16 || features.ne[1] <= 0 || batch <= 0 ||
+        batch > static_cast<std::int32_t>(kMaximumConcurrency) ||
+        positions.dtype != DType::I32 || positions.ne[0] != features.ne[1] ||
+        positions.ne[1] != batch || counts.dtype != DType::I32 || counts.ne[0] != batch) {
+        throw std::invalid_argument("merged DFlash prefill consume inputs are invalid");
+    }
+    // Pack-native append only validates these metadata tensors; it takes the feature rows, positions
+    // and per-row counts directly.
+    Tensor scratch_i32 = state.execution.work.alloc(DType::I32, {batch * 2});
+    Tensor lanes      = scratch_i32.slice(0, 0, batch);
+    Tensor table_rows = scratch_i32.slice(0, batch, batch);
+    append_context_impl(state, features, positions, counts, lanes, table_rows,
+                        ops::KVCacheAppendPrefixExecutionEnvelope{
+                            0U, static_cast<std::uint32_t>(features.ne[1])});
+}
+
 void capture_dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size,
                                  std::uint32_t k, DFlashEnvelopes envelopes,
                                  ops::CausalAttentionExecutionEnvelope target_envelope,

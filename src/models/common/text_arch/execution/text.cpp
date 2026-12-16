@@ -2061,7 +2061,10 @@ void TextContext::prefill_batch(std::span<const std::int32_t> ids,
                                 std::int32_t batch,
                                 ops::CausalAttentionExecutionEnvelope envelope,
                                 std::span<std::int32_t> next_tokens,
-                                std::span<Tensor* const> tail_hidden_rows) {
+                                std::span<Tensor* const> tail_hidden_rows,
+                                DFlashFeatureSink* dflash_sink,
+                                std::function<void(const Tensor&, const Tensor&, const Tensor&)>
+                                    dflash_consume) {
     if (width <= 0 || batch <= 0 || batch > static_cast<std::int32_t>(kMaximumConcurrency)) {
         throw std::invalid_argument("prefill batch shape is outside the supported domain");
     }
@@ -2178,7 +2181,30 @@ void TextContext::prefill_batch(std::span<const std::int32_t> ids,
         ple_->stage().begin(window, ctx_.execution_view());
         ple_window.opened(width, false);
     }
-    run_layers(x, Phase::Verify);
+    Tensor dflash_features;
+    Tensor dflash_row_lanes;
+    if (dflash_sink != nullptr) {
+        if (dflash_sink->layers.empty() || dflash_sink->layers.size() > 32) {
+            throw std::invalid_argument("text: prefill batch DFlash sink has no layer taps");
+        }
+        const std::int32_t feature_width =
+            dimension(config_.hidden_size) * static_cast<std::int32_t>(dflash_sink->layers.size());
+        dflash_features = work_.alloc(DType::BF16, {feature_width, width, batch});
+        dflash_row_lanes = work_.alloc(DType::I32, {batch});
+        std::vector<std::int32_t> row_lanes(lane_count);
+        for (std::int32_t row = 0; row < batch; ++row) { row_lanes[row] = row; }
+        copy_i32(row_lanes.data(), dflash_row_lanes, stream);
+        dflash_sink->batch_features      = &dflash_features;
+        dflash_sink->batch_lanes         = &dflash_row_lanes;
+        dflash_sink->batch_valid_columns = &d_valid;
+        dflash_sink->batch_width         = width;
+        dflash_sink->batch_size          = batch;
+        dflash_sink->begin(x);
+        run_layers(x, Phase::Verify, *dflash_sink);
+        dflash_sink->capture_positions(d_positions, stream);
+    } else {
+        run_layers(x, Phase::Verify);
+    }
     ple_window.close();
     // Prefill only needs the token that follows each row's last prompt token, so the projection runs
     // over one column per row instead of the whole rectangle: a [vocab, width, batch] logits tensor
@@ -2255,6 +2281,9 @@ void TextContext::prefill_batch(std::span<const std::int32_t> ids,
     core::copy_bytes(next_tokens.data(), tokens.data, lane_count * sizeof(std::int32_t),
                      core::TransferDirection::DeviceToHost, stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (dflash_sink != nullptr && dflash_consume) {
+        dflash_consume(dflash_features, d_positions, d_valid);
+    }
     if (prefill_gpu_timer_ != nullptr) { prefill_gpu_timer_->record_stop(); }
     work_.reset();
 }

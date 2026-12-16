@@ -2739,3 +2739,24 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
    auto profile（active4/SI4）跑5-wave soak，确认全8/8且prefill不再逐lane；再更新release。
 
 当前状态：仅方案确认，尚未改运行时代码或重新打包。
+
+## 140. round 1（流式 merged-prefill 目标）：capture/consume 代码已打底，尚未触发 merged pass
+
+- 已改：
+  - `TextContext::prefill_batch` 新增可选 `DFlashFeatureSink* dflash_sink` 与 consume 回调；在
+    `run_layers(x, Phase::Verify, *sink)` 前分配 work arena 内 `[feature_width,width,batch]` 临时
+    feature tensor（当前只支持 packed-native），调用 `sink.begin(x)`/`capture_positions(d_positions)`；
+    rows使用compact 0..batch-1 lane索引，所以特征是紧凑row-major，不需要ragged compaction。
+  - `DFlashAppendContext` 新增 `dflash_append_prefill_batch`（draft.cpp）：校验后用 dummy lanes/
+    table_rows + `KVCacheAppendPrefixExecutionEnvelope{0,width}` 调 pack-native
+    `append_context_impl`，按 device counts 消费每个row。
+  - `PrefillBatchPass` 携带可选 sink/callback；`advance_prefill_batch` 对 pack-native DFlash
+    不再拒绝，capped 每row 512、总columns≤min(prefill_chunk,1024)，并构造 DFlashFeatureSink
+    （layers=target_layer_ids）及 DFlashAppendContext lanes（rows[selected[b]].lane）。
+  - DFlash v1 非pack-native仍拒绝 `masked_draft_context`。
+- 编译通过（ninfer-serve），c8 4k vision+dflash2 仍 8/8 **1.3–1.4s**（两次）。
+- 但日志没有任何 `[prefill-merged]`：`prefill-reject lane_count a=1 b=0` 持续出现；
+  即使设置 `NINFER_PREFILL_BATCH_EXEC=1` + `NINFER_PREFILL_ADMIT_FIRST=1` 也只看到 lane_count=1，
+  merged sink 的代码路径尚未被实际执行。c8 1m 一次测试仍在慢窗口（150s只完成6个），不能作为
+  新路径的证据。下一步需先查engine调度/准入为何 `advance_prefill_batch` 每次只有1条
+  `prefill_remaining>0`（可能progress owner/admission pacing），再验证sink正确性。

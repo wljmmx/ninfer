@@ -188,6 +188,10 @@ struct PrefillBatchPass {
     std::span<const std::int32_t> ple_slots;
     std::int32_t width = 0;
     std::int32_t batch = 0;
+    // Optional DFlash merged-prefill feature capture: a batch sink whose features/positions are
+    // consumed before TextContext resets its work arena.
+    DFlashFeatureSink* dflash_sink = nullptr;
+    std::function<void(const Tensor&, const Tensor&, const Tensor&)> dflash_consume;
 };
 
 void prefill_batch_pass(PrefillContext& state, const PrefillBatchPass& pass,
@@ -252,6 +256,11 @@ void dflash_append_context(PrefillContext& state, const Tensor& features, const 
                            const Tensor& commit_counts, const Tensor& lanes,
                            const Tensor& table_rows,
                            ops::KVCacheAppendPrefixExecutionEnvelope envelope);
+// Consumes one merged-prefill rectangle of compact [feature,width,batch] target features into the
+// pack-native drafter: positions carry each row's absolute prompt positions, counts its live
+// columns. Called before TextContext resets the work arena that holds the transient features.
+void dflash_append_prefill_batch(DFlashAppendContext& state, const Tensor& features,
+                                 const Tensor& positions, const Tensor& counts);
 void capture_dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size,
                                  std::uint32_t k, DFlashEnvelopes envelopes,
                                  ops::CausalAttentionExecutionEnvelope target_envelope,

@@ -90,7 +90,7 @@ void prefill_batch_pass(PrefillContext& state, const PrefillBatchPass& pass,
     card.prefill_batch(pass.ids, pass.positions, pass.rope_positions, pass.valid_columns,
                        pass.kv_table_rows, pass.state_source_slots, pass.state_destination_slots,
                        pass.ple_slots, pass.width, pass.batch, envelope, next_tokens,
-                       tail_hidden_rows);
+                       tail_hidden_rows, pass.dflash_sink, pass.dflash_consume);
 }
 
 PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const TokenId> ids,
@@ -382,11 +382,13 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
         reject("lane_count", lane_count, 0);
         return std::nullopt;
     }
-    // Masked-draft backends (DFlash/DFlash2) need a per-sequence target-hidden context append
-    // (pack drafter taps / DFlash context cache). The merged prefill batch pass has no DFlash
-    // feature sink yet, so it would leave dflash_context_frontier and the drafter rings behind the
-    // prompt. Route these backends through the single-lane chunk path until merge learns that sink.
-    if (is_masked_draft_backend(speculative_backend)) {
+    // The pack-native DFlash2 drafter can consume a merged pass through its compact batch feature
+    // sink. DFlash v1 (non pack-native) and other masked backends still have no merged-pass sink.
+    const auto& draft_config = parameters.model.config().draft;
+    const bool dflash_merged =
+        is_masked_draft_backend(speculative_backend) && draft_config &&
+        draft_config->pack_native;
+    if (is_masked_draft_backend(speculative_backend) && !dflash_merged) {
         reject("masked_draft_context", 1, 0);
         return std::nullopt;
     }
@@ -397,6 +399,14 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
     if (built < 2) {
         reject("built", built, lane_count);
         return std::nullopt;
+    }
+    if (dflash_merged) {
+        // The DFlash batch tap plane is sized for this short rectangle. Capping the per-row chunk
+        // keeps the transient [feature,width,batch] buffer in the existing work arena and leaves
+        // the general prefill workspace budget untouched.
+        for (std::size_t i = 0; i < built; ++i) {
+            rows[i].count = std::min<std::uint32_t>(rows[i].count, 512U);
+        }
     }
 
     // Narrow path only: no capture group on the horizon, no MTP bridge, no vision. Each of those has
@@ -437,11 +447,13 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
     std::array<std::size_t, kMaximumConcurrency> selected{};
     std::size_t batch    = 0;
     std::uint32_t widest = 0;
+    const std::uint32_t column_budget =
+        dflash_merged ? std::min<std::uint32_t>(prefill_chunk, 1024U) : prefill_chunk;
     for (std::size_t i = 0; i < built; ++i) {
         const std::uint32_t candidate = std::max(widest, rows[i].count);
         const std::int32_t width =
             models::text_arch::execution::prefill_class_for(static_cast<std::int32_t>(candidate));
-        if (static_cast<std::uint64_t>(width) * (batch + 1) > prefill_chunk) { break; }
+        if (static_cast<std::uint64_t>(width) * (batch + 1) > column_budget) { break; }
         widest            = candidate;
         selected[batch++] = i;
     }
@@ -541,7 +553,7 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
         {},
         decoder->text_kv,
         decoder->mtp_cache(),
-        nullptr,
+        dflash ? &*dflash : nullptr,
         0,
         nullptr,
         nullptr,
@@ -553,8 +565,28 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
         0,
         &prefill_gpu_timer_};
 
+    std::optional<execution::DFlashFeatureSink> dflash_sink;
+    std::optional<execution::DFlashAppendContext> dflash_append_state;
+    if (dflash_merged) {
+        dflash_sink.emplace();
+        dflash_sink->layers = std::span<const std::uint32_t>(draft_config->target_layer_ids);
+        dflash_append_state.emplace(execution::DFlashAppendContext{schedule_state.execution,
+                                                                   *dflash});
+        for (std::size_t b = 0; b < batch; ++b) {
+            dflash_append_state->lanes[b] =
+                static_cast<std::int32_t>(rows[selected[b]].lane);
+        }
+    }
     execution::PrefillBatchPass pass{ids, positions, rope, valid, kv_rows, src, dst, ple_slots,
                                      width, rows_n};
+    if (dflash_sink) {
+        pass.dflash_sink = &*dflash_sink;
+        auto* append_state = &*dflash_append_state;
+        pass.dflash_consume = [append_state](const Tensor& features, const Tensor& positions,
+                                             const Tensor& counts) {
+            execution::dflash_append_prefill_batch(*append_state, features, positions, counts);
+        };
+    }
     mark_workspace_usage(workspace_plan.text_prefill);
     execution::prefill_batch_pass(schedule_state, pass,
                                   ops::CausalAttentionExecutionEnvelope{visible, visible},
