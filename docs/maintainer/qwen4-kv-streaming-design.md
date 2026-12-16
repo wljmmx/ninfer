@@ -1873,3 +1873,25 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   降bit，而走**算法层级索引**：HISA 式「粗层（pooled superblock）粗筛 + 原FP8/INT8 key
   精排」两阶段（HISA arXiv:2603.28458；LIGER arXiv:2612.17562 的 low-bit screen + native
   score refinement），或 Q4 只做粗筛、精排用高精度 key。先做候选召回率/PPL，再谈显存。
+
+## 98. round 91：c8/1m Q8 的显存杠杆探底 —— chunk/slots 都救不了，确认需要层级索引
+
+目标：在不用 Q4 的前提下让 c8/1m 跑快（Q8 在 c4 已可达，c8 仍慢）：
+
+- c8 1m 8×~8k prompts，Q8，默认(32768 slots, chunk2048)：62–64s（streamed 3484MiB）。
+- 今天补测：
+  - `QSA_PREFILL_CHUNK=1024`（同一Q8配置）：**86.0–309.8s**（更慢；workspace变小但prefill
+    pass数翻倍、仍超commit）。
+  - `NINFER_QSA_STREAM_SLOTS=8192`：streamed_device=2970.9MiB（index仍2640），**85–140s**
+    （小slots导致更多host↔device paging，没救）。
+  - 之前数据点：c4 Q8 streamed 2084MiB 快(≈10–12s 16k prompts)；c8 Q4 group32
+    streamed 2444MiB 快(11.4–21.4s)；c8 Q8 3484 慢、2971 慢。
+- **结论**：c8/1m 的瓶颈仍是 GPU 内存（streamed_device 约需 ≲2.5GiB，即 index key ≤~1.6GiB），
+  把 slots/workspace 改小既不够也伤性能。Q8 index 在 c8 固定 2640MiB → 必须把常驻 GPU 的
+  index key 减半以上。**这只能靠层级索引**（粗层常驻GPU + 高精度精排按候选读取）：
+  - GPU 粗层：16–32 token superblock pooled key（Q8 时为 c8 约 **660MiB**，甚至330MiB）
+    粗筛 top-S superblock；
+  - 精排：候选 superblock 内的子 block 用原 Q8 key（可放 host 2.64GB，只读候选）重算分数，
+    取最终 top-512；以 **候选召回率≥99% / PPL≤BF16+0.2%** 为门槛。
+- 本轮未写层级代码（只做探底与决策）；下一步实现 coarse superblock key + refine 的
+  单元/质量实验。目标仍 active。

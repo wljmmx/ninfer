@@ -194,3 +194,10 @@ Round 90 addendum — FP8 E4M3 indexer tried and rejected:
   Q8 int8 remains the only near-lossless format (8.063648, +0.12%).
 - Next lever is algorithmic hierarchy (HISA/LIGER-style coarse superblock screen + high-precision
   key refinement), not lower-bit keys. FP8 stays opt-in only.
+
+Round 91 addendum — c8 Q8 cannot be rescued by chunk/slots:
+- Q8 c8 1m 8×8k prompts: default 62–64 s; chunk1024 86–310 s; slots8192
+  (streamed_device 2971 MiB, index still 2640) 85–140 s. Fast reference points: c4 Q8
+  (2084 MiB) and c8 Q4g32 (2444 MiB). GPU index must fall to ≲1.6 GiB at c8, so the next
+  implementation is hierarchical (coarse superblock keys ~660 MiB on GPU + high-precision
+  refinement of candidate child blocks, original Q8 keys held on host).
