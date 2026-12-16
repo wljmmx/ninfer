@@ -2827,3 +2827,16 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
   因此根因不在pack-native特征捕获/append代码，而是generic merged prefill + streamed QSA的
   长prompt/短矩形(512)多次chunk路径（与QSA state/reserve或kernel边界有关），需要单独修
   generic merged，原sink目标暂被这个前置bug阻塞；release未重新打包，目标保持active。
+
+## 146. round 7：发现并修复 prefill_batch 未绑定 QSA source/destination state slots
+- 根因线索：`TextContext::prefill_batch` 为QSA设置了columns/base/offsets，但**没有像single-lane
+  prefill和verify那样绑定 `active_qsa_source_slots_` / `active_qsa_destination_slots_`**；
+  这两个指针在batch路径保持nullptr，而QSA长上下文进入tail-state/streamed路径后会用到它们，
+  导致异步illegal access（报到点随后续kernel漂移）。
+- 修复：在batch prefill绑定它们到已有的逐行 `d_src` / `d_dst` device tensors（与GDN共享同一
+  每行state slots）：
+  `qsa_source_binding(active_qsa_source_slots_, qsa.active ? &d_src : nullptr)` 与destination同理。
+- 复测：强制merged、c8/1m vision+dflash2长prompt（capture/consume启用）运行到 **merged=27**
+  且 **无任何 illegal error（errors=0）**；窗口较慢，120s只完成2/8（TTFT约1m2s）后测试超时。
+  与修复前 merged=15~17 即非法访存相比，长prompt崩溃已消失；仍需在较快窗口验证完整8/8与吞吐，
+  并跑c1 4k dflash2_k6回归，确认后再更新release。

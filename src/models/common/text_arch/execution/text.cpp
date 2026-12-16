@@ -2146,6 +2146,12 @@ void TextContext::prefill_batch(std::span<const std::int32_t> ids,
                                                 qsa.active ? &qsa.base : nullptr);
     ScopedValue<const Tensor*> qsa_offsets_binding(active_qsa_offsets_,
                                                    qsa.active ? &qsa.offsets : nullptr);
+    // QSA layers take their tail-state source/destination slots from the pass exactly as GDN does.
+    // The merged prefill rectangle already carries per-row src/dst tensors; bind them here too.
+    ScopedValue<const Tensor*> qsa_source_binding(active_qsa_source_slots_,
+                                                  qsa.active ? &d_src : nullptr);
+    ScopedValue<const Tensor*> qsa_destination_binding(active_qsa_destination_slots_,
+                                                       qsa.active ? &d_dst : nullptr);
     if (prefill_gpu_timer_ != nullptr) { prefill_gpu_timer_->start(); }
     PlePassWindow ple_window(ple_, ctx_.execution_view());
     if (ple_) {
