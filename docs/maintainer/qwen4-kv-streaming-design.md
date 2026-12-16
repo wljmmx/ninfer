@@ -2760,3 +2760,18 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
   merged sink 的代码路径尚未被实际执行。c8 1m 一次测试仍在慢窗口（150s只完成6个），不能作为
   新路径的证据。下一步需先查engine调度/准入为何 `advance_prefill_batch` 每次只有1条
   `prefill_remaining>0`（可能progress owner/admission pacing），再验证sink正确性。
+
+## 141. round 2：先查调度——连快速无vision对照也没有 merged prefill
+
+- 统计 `q4native_c8_1m_novision_nospec_control3.log.err`（该对照 **8/8 wall8.7s**、prefill 6.10k
+  tok/s）：`prefill-merged=0`，`prefill-reject=88`，前几条都是 `lane_count a=0/1`。
+  说明近期serve路径中 `advance_prefill_batch` 实际从未成功合并，快速无vision波是靠单lane
+  prefill速度，不是merged。
+- 我们的新DFlash sink测试同样0次 `prefill-merged`；即使 `NINFER_PREFILL_BATCH_EXEC=1` +
+  `NINFER_PREFILL_ADMIT_FIRST=1` 仍只得到 lane_count=1。因此当前瓶颈在更上层调度：
+  `advance_prefill_batch` 只在 `!scheduler_.progress_owner()` 时调用，而长期prefill期间
+  progress owner/context transaction/准入节奏让同时处于 `Lifecycle::Prefilling` 且
+  `prefill_remaining>0` 的lane数最多1；没有两条lane同时ready，sink capture/consume永远不执行。
+- 结论：单靠给DFlash补sink不能恢复性能；需要同时改engine调度，让多个lane在无progress owner
+  的窗口同时保持已绑定Prefilling（或放宽merged尝试条件），然后才能验证本轮的sink代码。
+  代码保留在提交cd83ffe26（默认路径未启用、不影响单路/现有c8）；release未重新打包，目标active。
