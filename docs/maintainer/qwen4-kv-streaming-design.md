@@ -2600,3 +2600,27 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   - 全部正确返回（无500），但速度远慢于无vision的8s wave，且波动大。
 - 原因/限制：SI2使同时active lane只有2；DFlash2合并prefill被禁用走单lane；高内存余量紧。
   所以“c8全成功”已达成，但“稳定可用”的性能/时延还不达标；未打包release。
+
+## 132. round 125：控制器 active-lane 准入上限（c 仍是最大值，超出队列化）
+
+- 现状核对：`PolicyController`已有 concurrency actuator（`param_bus "concurrency"` →
+  `EngineCore::apply_active_concurrency` → `effective_concurrency()/free_lane()`，超过 limit
+  的请求留在 pending）；`ControllerResidencyPolicy` 也有 `PrefillDecodeOrder`
+  （stable=SerialDecodeFirst / auto=MixedBatch / performance=MixedBatchAggressive）与
+  `decode_turns_per_prefill`。但此前压测里 **没有** `[ctl] engine concurrency:` 日志；实际
+  active=2 是 `state images=2` 的副作用。另外 masked-draft 目前禁 merged prefill，所以
+  MixedBatch 顺序策略对 DFlash 路径没有生效。
+- 新增 `NINFER_CONTROLLER_ACTIVE_CONCURRENCY`（EngineCore构造时读，范围[1,max]），把初始
+  active lane上限交给控制器准入；`.max_concurrency`/buffers/state images 仍按c配置，超出
+  limit的请求不分配lane、留在正常pending队列。`model_instance` 在 streamed profile +
+  `--vision` 且 max_concurrency>2 时默认设为 **2**（显式env优先）。
+  日志：`[ctl] engine active concurrency: 2 of 8 (memory-tight scene)`。
+- 验证：c8/1m q4native `--vision --spec dflash2 --draft-tokens 12`，vcap4096：
+  - 控制器确实输出 active concurrency 2/8，c=8保持，8个请求均被接受；
+  - 默认SI2 profile：wave可8/8（此前40.3s/88.1s/122–172s，波动大）；
+  - 为测试controller cap能否替代stepped state images，设SI4：仍出现慢态，90s内只完成4/8
+    （TTFT19.9s/23.1s/47.3s/54.9s），说明SI2省下的~129MiB memory headroom对稳定性也重要；
+    不能只靠queue cap解决。
+- 结论：队列化已显式接入控制器并生效；但DFlash2的merged prefill feature sink仍缺，
+  prefill/decode顺序策略无法用于它；高内存下仍需SI2+slots4096+vcap4096才可能完成8/8，
+  速度波动未解决，目标保持active，不打包release。

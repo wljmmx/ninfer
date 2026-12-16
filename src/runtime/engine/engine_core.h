@@ -132,6 +132,22 @@ public:
             options.max_pending_requests == 0 || pending_timeout_.count() <= 0) {
             throw std::invalid_argument("Engine core bounds are invalid");
         }
+        // Controller-owned initial lane cap for a memory-tight scene: c is the configured maximum
+        // and buffers stay sized for it, but admission is bounded to the active limit. Requests
+        // beyond it remain in the normal pending queue until a lane below the limit frees up. The
+        // existing concurrency actuator can still lower/raise this through the parameter bus.
+        if (const char* cap = std::getenv("NINFER_CONTROLLER_ACTIVE_CONCURRENCY")) {
+            char* end = nullptr;
+            const long lanes = std::strtol(cap, &end, 10);
+            if (end != cap && lanes >= 1 && lanes <= static_cast<long>(max_concurrency_)) {
+                active_concurrency_.store(static_cast<std::uint32_t>(lanes),
+                                          std::memory_order_relaxed);
+                std::fprintf(stderr,
+                             "[ctl] engine active concurrency: %u of %u (memory-tight scene)\n",
+                             static_cast<std::uint32_t>(lanes), max_concurrency_);
+                std::fflush(stderr);
+            }
+        }
         // 13.5: the merged prefill starts from the environment's answer when one was given, and off
         // otherwise - the controller turns it on from the measured fit, never from a default. "Off
         // unless asked" is what keeps the single-request paths (CLI, perplexity, the tests' per-lane

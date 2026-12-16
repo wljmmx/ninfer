@@ -2788,6 +2788,12 @@ void apply_family_decode_defaults(EngineOptions& options,
             // the streamed scene so vision stays enabled while the c8 footprint keeps headroom;
             // larger image items are rejected by request planning.
             set_env_default("NINFER_VISION_MAX_MERGED_TOKENS", "4096");
+            if (options.max_concurrency > 2) {
+                // c is the configured maximum (buffers/state images sized for it); a memory-tight
+                // vision scene runs at two active lanes through the controller's admission gate.
+                // Excess requests stay queued in pending until a lane below the limit is free.
+                set_env_default("NINFER_CONTROLLER_ACTIVE_CONCURRENCY", "2");
+            }
         }
     }
     // Same overcommit guard for the auto policy's eight physical StateImages: on this artifact
