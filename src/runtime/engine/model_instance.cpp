@@ -2732,6 +2732,14 @@ void apply_family_decode_defaults(EngineOptions& options,
     const bool qsa_stream_profile =
         qsa_streamed_enabled(controller_mode(), options.max_context);
     if (qsa_stream_profile) {
+        // A max_context above the 262k default is exactly the opt-in 1m scene: let the compiled
+        // visible-token envelope follow it automatically instead of requiring another env flag.
+        if (options.max_context > 262144U &&
+            std::getenv("NINFER_QSA_VISIBLE_TOKENS") == nullptr) {
+            const std::uint32_t ceiling =
+                std::min<std::uint32_t>(options.max_context, 1048576U);
+            set_env_default("NINFER_QSA_VISIBLE_TOKENS", std::to_string(ceiling).c_str());
+        }
         set_env_default("NINFER_QSA_HOST_TIER", "1");
         bool q8 = std::getenv("NINFER_QSA_INDEX_Q8") != nullptr;
         const bool q4 = std::getenv("NINFER_QSA_INDEX_Q4") != nullptr;

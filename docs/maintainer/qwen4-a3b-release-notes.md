@@ -436,3 +436,22 @@ instead of slot 0. At 2048 distinct blocks/n_slots=2048 the serial resolve drops
 0.674ms**; upload benchmark 3.232ms (13.79GB/s); plan/resolve parity tests pass. Still not wired into
 QSA/model; goal active.
 
+## 2026-12-16 production build — streamed QSA controller defaults
+
+This build ships the finished streamed QSA path. `NINFER_QSA_STREAMED` is now owned by the controller:
+
+- auto enables streaming from 128k context, stable from 262k, performance from 64k; below the
+  threshold the legacy paged QSA path stays active. `NINFER_QSA_STREAMED=0/1` remains an explicit
+  override.
+- When the controller enables streaming, the proven profile is automatic: host tier, Q8 index keys,
+  coarse superblock hierarchy, host-leaf keys at >=4 lanes, 8192 stream slots + 4 state images at
+  8 lanes. A max_context above 262k also raises the visible-token envelope to min(max_context,1m),
+  so the 1m scene needs no extra environment flag.
+- Default prefix reuse works; `--no-prefix-reuse` is no longer required.
+
+Verified on RTX 4090 24 GB + q4native: controller default c8 1m 300 waves x8 = 2400/2400 requests
+in 40.5 minutes (avg 8.09 s/wave, no errors); default 262k c8 30 waves 240/240; c1 decode 107.1
+tok/s (1m, 16k prompt) / 101.5 tok/s (262k); DFlash2 k6 265.5 tok/s; MTP5 204.1–204.5 tok/s;
+927,469-token prompt succeeds with the default 2048 prefill chunk. See
+`docs/maintainer/qwen4-kv-streaming-design.md` §112–§124 for per-run evidence and limitations
+(MTP5 has a small margin; hierarchy parity is measured as PPL/recall, not bit-identical selection).

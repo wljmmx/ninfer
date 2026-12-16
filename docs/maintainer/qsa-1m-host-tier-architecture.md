@@ -404,3 +404,6 @@ Round 117 addendum — NINFER_QSA_STREAMED is controller-owned:
   (n_slots8192, host tier/Q8/coarse/leaf-host auto); auto@4096 legacy with no qsa-stream log
   (DFlash2 k6 383.4 tok/s); stable@262k c8 8/8 (anchor_slots2); performance@262k c8 8/8
   (anchor_slots8).
+- Also auto-raises NINFER_QSA_VISIBLE_TOKENS to min(max_context,1048576) when unset and
+  max_context>262144 under a controller-enabled streamed scene. No-env auto@1m c8 8/8:
+  n_blocks2097152, n_slots8192, anchor_slots4, leaf-host2640, streamed_device990.9 MiB.

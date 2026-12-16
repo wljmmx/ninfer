@@ -2390,3 +2390,9 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   - **stable + 262k**：c8 8/8成功；`anchor_slots=2`、host_tiered=1、n_slots8192、streamed_device375.9。
   - **performance + 262k**：c8 8/8成功；`anchor_slots=8`、host_tiered=1、n_slots8192、streamed_device375.9。
 - env 仍可显式覆盖（`NINFER_QSA_STREAMED=0` 关、`=1` 开），用于AB/调试。
+- 同轮补全：当控制器启用streamed且 `options.max_context>262144` 时，若未显式设
+  `NINFER_QSA_VISIBLE_TOKENS`，`model_instance` 自动把它设为
+  `min(max_context,1048576)`（即1m场景不再需要额外env）。
+  **无任何QSA env、auto、max_context=1048576、c8**：8/8成功；日志
+  `n_blocks=2097152 n_slots=8192 anchor_slots=4 host_tiered=1 index2640(Q8) coarse660
+  leaf_index_host2640 streamed_device990.9`。默认1m场景由控制器自动开启streamed。
