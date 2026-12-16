@@ -2288,3 +2288,14 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   GPU used/free在每波后稳定在 **23812/327MiB**（偶23844/295），与slow时的23802/337MiB
   几乎一样 → **不是显存泄漏/用量增长**，更像状态依赖的WDDM/功率/系统状态。
   另单独重跑 `ninfer_qsa_streamed_indexer_test`（BF16 streamed parity）PASS。
+
+## 118. round 111：30波遥测确认healthy态 clocks/power，与slow态对照
+
+- 新 soak 每波后采样 `nvidia-smi` memory used/free, clocks.sm, clocks.mem, power.draw, temp：
+  **auto profile c8 1m，30波×8=240请求全过**（249.8s，max_wave 8.94s，avg 8.1s）。
+  - sm clock 2835–2850MHz，mem 10251MHz（全程稳定），平均功耗 **310.3W**，峰值温度 **60.7°C**，
+    GPU used/free ~23814/325MiB。
+  - 对照之前slow run：util99%但**功耗仅~115W**（没有记录到clock）；低功率+满util符合
+    “时钟/功率状态塌陷”的特征（canonical-benchmark.md §6 记录过同类clock-window collapse），
+    而非我们内核/显存泄漏。尚缺slow态的实时clock采样来确认。
+- 继续在后台跑100波遥测soak以尝试捕获slow态并记录其clocks。
