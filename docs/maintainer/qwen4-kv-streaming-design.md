@@ -2792,3 +2792,15 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
   drafter ring回绕/分块append或work buffer生命周期。下一步需定位scaled_add调用点（drafter
   context / append path）和跨2048窗口时的buffer边界。当前sink只能用短prompt，未交付；
   release未重新打包，目标active。
+
+## 143. round 4：scaled_add崩溃点定位为FFN shared expert输出，归因仍未定
+
+- `src/ops/launcher/scaled_add.cu:30` 的 `ops::scaled_add` 只有两处模型调用：
+  `execution/ffn.cpp:2510/2519`（shared expert term 累加到 residual）。因此错误是异步kernel
+  传到FFN下一层时被CHECK捕获，根因可能是更早的pack context / attention kernel，也可能是
+  merged QSA长prompt自身的out-of-bounds。
+- 对照：强制merged、无vision无spec的c8/1m/no-vision wave **8/8 wall8.6s**，但日志 `merged=0`
+  （该波没有实际走merged，不能作为merged安全的对照）。
+- 短prompt merged（c8/1m配置，~<2048 tokens）稳定8/8；长prompt merged在17次merged后非法访存。
+  仍待做：用强制merge、无spec有vision等对照确认是否generic merged QSA问题，或在pack context
+  每次512-token append后插check_cuda/日志定位哪个kernel最先出错。尚未改行为，release未打包。
