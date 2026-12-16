@@ -2284,3 +2284,7 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   尚无稳定对策。
 - **结论**：c2/c4/c8 的短时（数百请求/分钟级）soak 通过，但“长时稳定”仍未达成——必须能
   避免/恢复这类 mid-run 20× 降速。生产可用性仍不满足，目标保持 active。
+- **补充诊断**：slow事件后立刻再跑12波（每波采样nvidia-smi）：全部8.01–8.99s、无slow；
+  GPU used/free在每波后稳定在 **23812/327MiB**（偶23844/295），与slow时的23802/337MiB
+  几乎一样 → **不是显存泄漏/用量增长**，更像状态依赖的WDDM/功率/系统状态。
+  另单独重跑 `ninfer_qsa_streamed_indexer_test`（BF16 streamed parity）PASS。
