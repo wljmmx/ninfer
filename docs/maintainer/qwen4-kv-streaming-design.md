@@ -2117,3 +2117,23 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   ③ 默认chunk2048 + window262144（6m22s，5.4GiB pinned）。
   都只是绕开“单pass union>n_slots时demand resolver直接overflow”的限制；
   真正的修复（分批resolve/GQA或自动缩chunk）仍未实现。
+
+## 109. round 102：长稳 soak 发现 prefix-reuse 耗尽 pinned host → `--no-prefix-reuse` 10波80请求全过
+
+- 新 scratch soak（`qsa_soak_c8.py`）：**单进程 server**、c8 1m、每波8个并发请求、每请求~8.9k
+  prompt tokens + max_new8、Q8+COARSE+LEAF_HOST+SI8+host-tier auto+no-graph。每波重新发8个
+  **相同**的 prompts（server prefix_reuse 默认 true）。
+- **默认（prefix reuse on）**：前8波=64个请求全成功（每波约30.3–31.1s）；第9波（wave8）
+  8个请求全部 `WinError 10054`，随后 server 退出；尾日日志：
+  `[host-context] pinned 64 MiB extent refused (cudaMallocHost failed: cudaErrorAlreadyMapped...)`
+  反复出现后 `src/ops/launcher/scalar.cu:11: CUDA_CHECK(cudaGetLastError()) failed:
+  cudaErrorAlreadyMapped: resource already mapped`，server死亡。
+  → 长稳瓶颈是**host pinned内存耗尽/碎片**：prefix-reuse把host context/前缀缓存越积越多，
+  叠加我们 leaf-host 2.64GB pinned + host-tier window 680MB + state images后耗尽；
+  `cudaErrorAlreadyMapped`是随后被掩盖的launch错误。
+- **`--no-prefix-reuse`**（同一 soak 其余配置完全不变）：**10波 ×8 = 80个请求全部成功**
+  （总190.5s），每波17.9–19.2s（甚至比复用时的30s快），无任何错误/日志拒绝。
+  → 推荐 c8/1m + LEAF_HOST 的长跑配置加上 **`--no-prefix-reuse`**（或其他缓解host pinned
+  用量的方法）。这也说明之前的并发500（sample_from_hidden）与本次 pinned exhaustion 是
+  不同的故障；SI=8 后的 4 次 run + 本次 10 波无500。
+- 该 soak 仅~3分钟/80请求，不是小时级；下一步继续20+波/更长时间并测不同prompt混合。

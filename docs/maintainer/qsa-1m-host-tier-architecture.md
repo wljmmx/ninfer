@@ -292,3 +292,14 @@ Round 101 addendum — window262144 alternative:
   whole visible prefix every pass, so it is slower than chunk256 (4m24.6 s, 3.51k tok/s).
 - Feasible 1m-prompt configurations: chunk256 (best), chunk128, or chunk2048+window262144;
   all still work around the unbatched demand resolver.
+
+Round 102 addendum — c8 soak and prefix reuse:
+- Single-process soak (c8, 1m, ~8.9k prompt, max_new=8, Q8+COARSE+LEAF_HOST+SI8): with prefix reuse
+  on, 8 waves (64 requests) passed, wave 9 got 8x WinError 10054 and the server died:
+  `[host-context] pinned 64 MiB extent refused ... cudaErrorAlreadyMapped` then
+  `scalar.cu:11 CUDA_CHECK(cudaGetLastError()) failed: cudaErrorAlreadyMapped`. Host pinned memory
+  is exhausted by accumulating prefix contexts on top of the 2.64 GiB leaf-host plane and the
+  host-tier window.
+- With `--no-prefix-reuse`: 10 waves x 8 = 80 requests all succeeded in 190.5 s
+  (17.9–19.2 s per wave, faster than the 30 s prefix-reuse waves). Recommended for c8 long runs.
+  Still only a 3-minute soak, not hourly evidence.
