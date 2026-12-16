@@ -364,3 +364,10 @@ Round 110 addendum — intermittent slow regime still hits the auto profile:
   passed 30 waves in 247.7 s (and explicit-profile 40 waves in 328.8 s).
 - The slow regime is state-dependent/intermittent; root cause not yet found. "Long-time stable"
   is not established; goal stays active.
+
+Round 112 addendum — 100-wave telemetry soak healthy:
+- With per-wave nvidia-smi telemetry, the auto profile (c8 1m, slots16384, no-prefix-reuse)
+  completed 100 waves x8 = 800/800 requests in 814.4 s (13.6 min), 8.0–8.98 s/wave. SM clock
+  stayed 2835–2850 MHz, power 288.6–327 W (avg 312.1), temp <=62 C, GPU used/free ~23830/305 MiB.
+  The earlier non-telemetry slow run drew only ~115 W; sampling may help keep boost clocks, or it
+  was simply a healthy state window. Still no deterministic slow-state trigger/recovery.

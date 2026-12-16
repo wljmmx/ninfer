@@ -2299,3 +2299,15 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
     “时钟/功率状态塌陷”的特征（canonical-benchmark.md §6 记录过同类clock-window collapse），
     而非我们内核/显存泄漏。尚缺slow态的实时clock采样来确认。
 - 继续在后台跑100波遥测soak以尝试捕获slow态并记录其clocks。
+
+## 119. round 112：100波遥测 auto-profile soak —— 800请求全过 / 814.4s（13.6分钟）healthy
+
+- 最终结果（QSA_AUTO=1，c8 1m，~8.9k prompt，max_new8，auto slots16384、no-prefix-reuse）：
+  **100波×8=800请求全部成功，总814.4s（13.6分钟）**，每波 8.0–8.98s；
+  全程 sm clock **2835–2850MHz**、mem 10251MHz、power **288.6–327W（avg312.1）**、
+  峰值温度 **62°C**、GPU used/free≈23830/305MiB。
+- 这是目前最长的单进程 c8 1m soak；未出现此前非遥测 run 的 wave6/7 slow态
+  （那次的功耗只有~115W）。本轮每波一次的 nvidia-smi 采样可能与保持boost/clock有关，
+  也可能是状态偶然；但至少证明在healthy clock window下自动profile可连续800请求不掉速。
+- 结合此前：auto-profile c8 累计 800 + 240 + 80 + 80等数百~千请求；c4/c2 也通过。
+  仍缺：慢态的确定性触发/恢复方法（若生产端进入低功耗状态）、严格单层/整层parity。
