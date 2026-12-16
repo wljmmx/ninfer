@@ -334,3 +334,11 @@ Round 106 addendum — automatic 1m profile:
 - Minimal-env checks: c8 1m 8×8k prompts 8/8 (9.56–11.92 s) with host_tiered=1, index 2640(Q8),
   coarse 660, leaf_index_host 2640, anchor_slots=8; c1 1m 16k prompt decode 107.1 tok/s
   (Q8+COARSE device leaf, no leaf-host). Also fixed two swapped diagnostic conditions.
+
+Round 107 addendum — 16384 slots for the 8-lane 1m profile:
+- A 40-wave soak at 32768 slots flipped into WDDM slow state from wave 0 (~2m12 TTFT, 410 tok/s,
+  no errors): streamed_device 1503.8 MiB with free_after 0. Auto profile now defaults
+  NINFER_QSA_STREAM_SLOTS=16384 for max_concurrency>=8 (explicit env wins), lowering
+  streamed_device to 1161.9 MiB.
+- With 16384 slots: 20 waves x8 = 160/160 in 167.5 s (8.0–8.1 s/wave); 40 waves x8 = 320/320 in
+  328.8 s; c8 1m 8×16k prompts 8/8 20.83–25.16 s. Still a 5.5-minute soak, not hour-scale.

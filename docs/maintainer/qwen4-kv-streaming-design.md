@@ -2223,3 +2223,18 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
     anchor_slots=8；**8/8成功 9.56–11.92s**。c1 1m 16k prompt：Q8+COARSE device leaf、
     host_tiered=1；TTFT2.2s/prefill7.34k/**decode107.1 tok/s**；日志
     `coarse_index_total_mib=82.5` 且无leaf-host行（符合预期）。
+
+## 114. round 107：8-lane 1m 默认降 slots 到16384 → 40波320请求全过、每波8s
+
+- 现象：在 32768 slots（streamed_device 1503.8MiB, free_after=0）上的一次40波 soak 进入
+  **WDDM 慢态**：从wave0起 TTFT≈2m12s、prefill≈410 tok/s（32请求12分钟），无报错但不可用。
+  相同配置在另一些时段 wave 17.9–30s → 明显状态依赖。
+- 对策：8-lane 1m auto profile 中 `NINFER_QSA_STREAM_SLOTS` 未显式指定时默认 **16384**
+  （`model_instance.cpp`；显式env仍优先）。streamed_device **1503.8→1161.9MiB**（slots 340 vs
+  680MiB），释放~340MiB给driver/其他分配。
+- 验证（c8 1m、Q8+COARSE+LEAF_HOST+SI8、no-prefix-reuse、max_new8、CHARS33000）：
+  - 20波×8=160请求：**160/160成功**，总167.5s，每波8.0–8.1s。
+  - 40波×8=320请求：**320/320成功**，总328.8s，每波~8.0s（近期最长的c8单进程soak）。
+  - c8 1m 8×~16k prompts、slots16384：**8/8成功 20.83–25.16s**。
+- 说明：slots减少让host→device paging稍多，但在此负载下更快更稳；需要继续用更长soak验证
+  （320请求/5.5分钟仍非小时级）。

@@ -2744,6 +2744,12 @@ void apply_family_decode_defaults(EngineOptions& options,
         if (q8 && !q4 && !fp8) set_env_default("NINFER_QSA_INDEX_COARSE", "1");
         if (q8 && !q4 && !fp8 && options.max_concurrency >= 4)
             set_env_default("NINFER_QSA_INDEX_LEAF_HOST", "1");
+        // 8-lane 1m: the 32768-slot default left the card at ~0 free bytes and occasionally
+        // flipped into the WDDM slow regime (~2m/wave). With the hierarchical host-leaf path the
+        // 16384-slot footprint (streamed_device 1162 vs 1504 MiB) ran 20 waves in 168s instead of
+        // 327s with no errors, so prefer it when the operator did not name a slot count.
+        if (options.max_concurrency >= 8)
+            set_env_default("NINFER_QSA_STREAM_SLOTS", "16384");
     }
     // Same overcommit guard for the auto policy's eight physical StateImages: on this artifact
     // the four extra images cost ~300 MiB that the 262k/c=4 plan does not have (measured: 8
