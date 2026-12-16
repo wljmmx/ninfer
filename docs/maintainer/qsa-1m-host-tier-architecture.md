@@ -326,3 +326,11 @@ Round 105 addendum — adaptive demand-resolver fallback:
 - 927,469-token prompt, c1, 1m, Q8+COARSE device leaf, slots32768, default chunk2048 (no WINDOW):
   succeeds, TTFT/total 4m9.1 s, prefill 3.73k tok/s, output `The` (b344…). The overflow no longer
   aborts the default-chunk long prompt.
+
+Round 106 addendum — automatic 1m profile:
+- With controller auto and NINFER_QSA_STREAMED + NINFER_QSA_VISIBLE_TOKENS>262144, model_instance
+  now defaults host-tier, Q8 index keys, coarse hierarchy, leaf-host for max_concurrency>=4
+  (device leaf for c1), and 8 state images for 8-lane auto. Explicit env values win.
+- Minimal-env checks: c8 1m 8×8k prompts 8/8 (9.56–11.92 s) with host_tiered=1, index 2640(Q8),
+  coarse 660, leaf_index_host 2640, anchor_slots=8; c1 1m 16k prompt decode 107.1 tok/s
+  (Q8+COARSE device leaf, no leaf-host). Also fixed two swapped diagnostic conditions.

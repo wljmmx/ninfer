@@ -2204,3 +2204,22 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   的维度语义（{D...,T,B} / {T,B,1,1} / {S,T,B,1} / {T,B,1,1}）。
 - **回归**：改动后 c8 1m soak（no-prefix-reuse，3波×8，max_new8）24/24 成功；
   每波墙钟 29.2–30.2s（此前同配置曾测 17.9–19.2s，说明波时钟有±~40%波动，不影响正确性）。
+
+## 113. round 106：1m 自动 profile —— 只设 STREAMED+VISIBLE_TOKENS 即启用推荐组合
+
+- `model_instance.cpp` 在 controller=auto 下检测 `NINFER_QSA_STREAMED` 且
+  `NINFER_QSA_VISIBLE_TOKENS>262144` 时，自动设置未被显式指定的环境：
+  - `NINFER_QSA_HOST_TIER=1`；
+  - 未指定 `NINFER_QSA_INDEX_Q8/Q4/FP8` 时设 `NINFER_QSA_INDEX_Q8=1`；
+    Q8 生效（且非Q4/FP8）时设 `NINFER_QSA_INDEX_COARSE=1`；
+  - `max_concurrency>=4` 时设 `NINFER_QSA_INDEX_LEAF_HOST=1`（c1保持device leaf）；
+  - state image计数：auto默认从4改为：`max_concurrency>=8 && 1m profile ? 8 : 4`。
+  - 已显式设置的 env 永远优先（set_env_default）。
+  - 目的：1m 部署不再需要手动记 6 个开关；c1保留 device leaf 以保 decode≥100。
+- 同步修正 `qsa_stream_runtime.cpp` 里之前两行诊断条件写反的问题
+  （`coarse_index_total_mib` 应在coarse时打印；`leaf_index_host` 应只在leaf host时打印）。
+- **实测（只设 STREAMED + VISIBLE_TOKENS=1048576 + no-graph + auto，其它全未设）**：
+  - c8 1m 8×~8k prompts：日志 host_tiered=1、index_total 2640(Q8)、coarse 660、leaf_host=1 2640、
+    anchor_slots=8；**8/8成功 9.56–11.92s**。c1 1m 16k prompt：Q8+COARSE device leaf、
+    host_tiered=1；TTFT2.2s/prefill7.34k/**decode107.1 tok/s**；日志
+    `coarse_index_total_mib=82.5` 且无leaf-host行（符合预期）。

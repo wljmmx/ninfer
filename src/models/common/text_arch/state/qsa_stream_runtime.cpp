@@ -253,11 +253,11 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                      (index_bits == 0 ? 256.0 : (index_bits == 4 ? 80.0 : 132.0)) /
                      1048576.0);
     const bool coarse_index = index_coarse_enabled() && index_bits == 8;
-    if (coarse_index && index_leaf_host_enabled())
+    if (coarse_index)
         std::fprintf(stderr,
                      "[qsa-stream] coarse_index_total_mib=%.1f superblock_leaf_blocks=4\n",
                      double(indexed_layers) * double(n_blocks_ / 4) * 132.0 / 1048576.0);
-    if (coarse_index)
+    if (coarse_index && index_leaf_host_enabled())
         std::fprintf(stderr,
                      "[qsa-stream] leaf_index_host=1 mapped_pinned_leaf_mib=%.1f\n",
                      double(indexed_layers) * double(n_blocks_) * 132.0 / 1048576.0);

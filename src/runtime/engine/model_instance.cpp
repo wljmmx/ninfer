@@ -2721,6 +2721,30 @@ void apply_family_decode_defaults(EngineOptions& options,
     if (options.max_concurrency > 1 && !ggml_expert_banks) {
         set_env_default("NINFER_KV_RESIDENCY_SLACK_MB", "512");
     }
+    // 1m streamed-QSA automatic profile. The 1m visible ceiling is opt-in through
+    // NINFER_QSA_VISIBLE_TOKENS; once requested under the auto controller, make the proven
+    // production combination the default instead of requiring six more flags:
+    //   int8 index keys + coarse superblock screen + host tier; leaf keys on mapped host for
+    //   multi-concurrency (>=4 lanes) where the device index plane does not fit; 8 device state
+    //   images for 8-lane auto below. Any explicit NINFER_QSA_* value still wins.
+    const char* qsa_visible_env = std::getenv("NINFER_QSA_VISIBLE_TOKENS");
+    const long qsa_visible =
+        qsa_visible_env != nullptr ? std::strtol(qsa_visible_env, nullptr, 10) : 0L;
+    const bool qsa_1m_profile = std::getenv("NINFER_QSA_STREAMED") != nullptr &&
+                                qsa_visible > 262144 && controller_mode() == ControllerMode::Auto;
+    if (qsa_1m_profile) {
+        set_env_default("NINFER_QSA_HOST_TIER", "1");
+        bool q8 = std::getenv("NINFER_QSA_INDEX_Q8") != nullptr;
+        const bool q4 = std::getenv("NINFER_QSA_INDEX_Q4") != nullptr;
+        const bool fp8 = std::getenv("NINFER_QSA_INDEX_FP8") != nullptr;
+        if (!q8 && !q4 && !fp8) {
+            set_env_default("NINFER_QSA_INDEX_Q8", "1");
+            q8 = true;
+        }
+        if (q8 && !q4 && !fp8) set_env_default("NINFER_QSA_INDEX_COARSE", "1");
+        if (q8 && !q4 && !fp8 && options.max_concurrency >= 4)
+            set_env_default("NINFER_QSA_INDEX_LEAF_HOST", "1");
+    }
     // Same overcommit guard for the auto policy's eight physical StateImages: on this artifact
     // the four extra images cost ~300 MiB that the 262k/c=4 plan does not have (measured: 8
     // images/599 MB vs 4/300 MB on a card already paging). Auto keeps its 3:1 decode quota, its
@@ -2730,7 +2754,8 @@ void apply_family_decode_defaults(EngineOptions& options,
     if (options.max_concurrency > 1 && !ggml_expert_banks &&
         controller_mode() == ControllerMode::Auto &&
         std::getenv("NINFER_STATE_IMAGE_DEVICE_SLOTS") == nullptr) {
-        set_env_default("NINFER_STATE_IMAGE_DEVICE_SLOTS", "4");
+        set_env_default("NINFER_STATE_IMAGE_DEVICE_SLOTS",
+                        qsa_1m_profile && options.max_concurrency >= 8 ? "8" : "4");
     }
     set_env_default("NINFER_HOST_FILL_THREADS", "2");
     set_env_default("NINFER_HOST_FILL_DEPTH", "8");
