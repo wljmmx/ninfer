@@ -260,3 +260,9 @@ Round 97 addendum — state-image count as the likely lever:
   c8 262k 8×8k two runs 8/8 (7.01–8.84 s, 6.83–9.00 s); c8 1m 8×8k two runs 8/8
   (7.81–9.86 s, 7.55–20.41 s). No 500 in these 4 runs; prior default-4 runs had 2 failures.
   Hypothesis supported but needs longer soak.
+
+Round 98 addendum — matrix with state images=8 (Q8+COARSE+LEAF_HOST, 1m):
+- c8 8×16k prompts max_new=8: 8/8 success, total 63.3–70.2 s, TTFT ≈60 s, per-lane decode
+  70.8–76.2 tok/s; c2 2×16k: 2/2 5.32–5.70 s; c4 4×16k: 4/4 10.34–12.04 s.
+- No HTTP500 in six c8/c2/c4 runs since SI=8 (default-4 had ~2/6 c8 failures). Longer soak,
+  real 1m-token prompts, MTP≥200, strict layer parity remain open.

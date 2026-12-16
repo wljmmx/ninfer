@@ -2051,3 +2051,18 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
     仍需更多长稳验证，但这是第一个可复现的缓解杠杆。
 - **建议**：c8 并发时同时设 `NINFER_STATE_IMAGE_DEVICE_SLOTS=8`（配置层面，不需要改默认）。
   也可以作为后续是否把Qwen4家族默认从4改8的依据（需要检查其它内存预算）。
+
+## 105. round 98：state-image=8 下 c2/c4/c8 矩阵扩测 —— 旧500未再出现，c8 加 decode 仍稳定
+
+（全部 Q8+COARSE+LEAF_HOST、1m geometry、host-tier、auto、no-graph、slots32768、SI=8）
+
+- **c8 1m 8×~16k prompts, max_new=8**：**8/8 成功**；每请求 total **63.3–70.2s**
+  （TTFT≈1m，prefill 1.88–1.91k tok/s/lane → 聚合约15k），每 lane decode **70.8–76.2 tok/s**
+  （8路共享GPU，不是单路门槛）。无 HTTP500。
+- **c2 1m 2×~16k prompts, max_new=1**：2/2 成功，**5.32–5.70s**。
+- **c4 1m 4×~16k prompts, max_new=1**：4/4 成功，**10.34–12.04s**。
+- 自设 `NINFER_STATE_IMAGE_DEVICE_SLOTS=8` 以来，累计 c8 262k 2次、c8 1m 8k 2次、
+  c8 1m 16k(max8) 1次、c2/c4 各1次 → **没有再出现 HTTP500**（默认4时约2/6 c8 run失败）。
+  缓解假设得到更多支持，但还不是小时级soak。
+- **仍未做**：小时级 long-run；真实1m长度prompt（目前最大16k token prompt + 1m容量几何）；
+  MTP≥200仍189（DFlash2 k6 4k=268已过）；完整单层/整层数值parity；完整验收仍缺。
