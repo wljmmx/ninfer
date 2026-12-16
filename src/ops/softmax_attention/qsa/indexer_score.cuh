@@ -50,7 +50,7 @@ __global__ __launch_bounds__((QueryTile > 16 ? QueryTile * 8 : 128)) void indexe
                 if constexpr (Quantized4) {
                     const std::int64_t block =
                         std::int64_t(a.table_rows[b]) * a.blocks_per_row + (g0 + row);
-                    const float scale = a.key_scales[block];
+                    const float scale = a.key_scales[block * 4 + (d >> 5)];
                     const auto* src = a.keys + block * 64 + d / 2;
                     const std::uint32_t packed =
                         *reinterpret_cast<const std::uint32_t*>(src);

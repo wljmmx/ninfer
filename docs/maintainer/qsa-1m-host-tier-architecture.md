@@ -176,3 +176,12 @@ Round 88 addendum — packed INT4 index keys (`NINFER_QSA_INDEX_Q4=1`, supersede
 - c8 1m 8×8k prompts: all 8 lanes 11.8–25.8 s (Q8 62–64 s) → c8/1m prefill unblocked.
 - c4 1m 4×16k prompts: 7.81–8.76 s (matches ~16k-ctx baseline); c1 1m 8k decode 123.2 tok/s.
 - Quality/PPL/top-k parity for INT4 not yet measured; opt-in only; not production.
+
+Round 89 addendum — quality gate:
+- Context4096/stride2048 wikitext00 PPL (streamed QSA, rk4v4): BF16 8.053885; Q8 8.063648
+  (+0.12%); Q4 per-block 8.661252 (+7.5%); Q4 group32 8.407379 (+4.4%); group16 8.467139 (reverted).
+  The context512 PPL is identical for all (complete selection — quantization not exercised).
+- Q4 now uses one scale per 32-value group (4 scales/block): index 80 B/block, c8 index 1600 MiB,
+  streamed_device 2444 MiB. c8 1m 8×8k repeat 11.4–21.4 s, but a preceding run hit a 119 s outlier;
+  still occasionally slow. Q8 is the near-lossless candidate; Q4 remains an experimental opt-in and
+  cannot be treated as parity.

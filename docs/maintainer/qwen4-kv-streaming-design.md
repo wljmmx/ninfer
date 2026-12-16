@@ -1822,3 +1822,32 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   （BF16自身跨run也波动）。Q4同样为env开关，默认BF16；在parity/质量证据出来前不能称生产可用。
 - **下一步**：Q4/Q8逐层top-k overlap与PPL测量、c2与262k矩阵、1h长稳、MTP（4k档189仍<200）、
   是否自动对1m geometry启用Q4。
+
+## 96. round 89：Q4/Q8 的 PPL 质量门；Q4 改 32-value group scale
+
+- **PPL**（streamed QSA、host-tier、`rk4v4`、`--context 4096 --stride 2048`，wikitext
+  `eval/corpora/perplexity-1m/data/wikitext/00.txt` 65,328 tokens，`ninfer-perplexity`）：
+
+  | index key | mean_nll | PPL | 相对BF16 |
+  |---|---|---|---|
+  | BF16 (baseline) | 2.086155 | **8.053885** | — |
+  | Q8 (per-block scale) | 2.087366 | **8.063648** | +0.12% |
+  | Q4 per-block amax | 2.158859 | **8.661252** | +7.5% |
+  | Q4 group32 (4 scales/block) | 2.129110 | **8.407379** | +4.4% |
+  | Q4 group16 (8 scales/block) | 2.136193 | 8.467139 | +5.1%（更差，已回退） |
+
+  - context512（`.temp/p48/ppl_text.txt`）下三种 PPL都是 1.178090：因为
+    blocks_per_row=128 < selected=512，indexer走complete（全选），量化没有参与选择——该门
+    不能用于评估量化质量，需要4096上下文这类非complete场景。
+  - **结论：Q8在此点上接近无损（+0.12%）；Q4即使按32-group缩放仍+4.4% PPL退化**，不能
+    当“parity”；Q4只能保留为实验开关，不能默认启用。Q8可作候选，但c8/1m内存仍不够。
+- **Q4 32-group scale 采用**：prepare对每个pooled[j]（=特征组 j，32个lane为组内32值）
+  warp归约 amax → 4个scale/block（`stream_index_scales[block*4+j]`）；indexer按
+  `key_scales[block*4 + (d>>5)]` 反量化。index从68→80B/block（c8 index_total 1360→1600MiB，
+  streamed_device 2204→2444MiB）。4k c4 smoke这一run的4路hash与BF16基线全同
+  （74eca…/5d16…/5e28…/6e76…），但BF16自身跨run会波动，只能作为正向迹象。
+- **group32 Q4 性能复测**：c8 1m 8×8k prompts 第一次 run 出现一lane 119s（其余9.6–28s），
+  紧接着 repeat 为 **11.4–21.4s**（8路全完成）→ 仍偶发慢状态，需后续稳定化；c4 1m smoke正常。
+- **路线判断**：Q8是当前唯一“质量近无损”的压缩；但c8/1m需要再省约1.3GB，才可能用Q8。
+  继续压缩Q4质量需要更好的量化（affine/asymmetric、importance-weighted等），或为Q8找
+  其他显存来源（slots/maps/workspace、expert/权重布局）。在此之前1m的Q4速度不能作为交付。

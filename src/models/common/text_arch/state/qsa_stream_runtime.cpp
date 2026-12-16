@@ -91,7 +91,9 @@ QsaStreamLayerRuntime::QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_
     if (bits != 0) {
         if (n_blocks > std::numeric_limits<std::size_t>::max() / sizeof(float))
             throw std::overflow_error("QSA stream runtime: index-key scales are too large");
-        const std::size_t scale_bytes = static_cast<std::size_t>(n_blocks) * sizeof(float);
+        const std::size_t scale_count =
+            static_cast<std::size_t>(n_blocks) * (bits == 4 ? 4U : 1U);
+        const std::size_t scale_bytes = scale_count * sizeof(float);
         if (cudaMalloc(reinterpret_cast<void**>(&index_key_scales), scale_bytes) != cudaSuccess)
             throw std::runtime_error("QSA stream runtime: index-key scale allocation failed");
         if (cudaMemset(index_key_scales, 0, scale_bytes) != cudaSuccess) {
@@ -184,7 +186,7 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                  double(indexed_layers) * double(n_blocks_) * double(block_bytes_) / 1048576.0,
                  double(indexed_layers) * double(n_slots_) * double(block_bytes_) / 1048576.0,
                  double(indexed_layers) * double(n_blocks_) *
-                     (index_bits == 0 ? 256.0 : (index_bits == 8 ? 132.0 : 68.0)) /
+                     (index_bits == 0 ? 256.0 : (index_bits == 8 ? 132.0 : 80.0)) /
                      1048576.0);
     if (host_tiered) {
         const auto mode = ninfer::controller_mode();
@@ -207,7 +209,7 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
             const std::uint64_t ns = static_cast<std::uint64_t>(n_slots_);
             const std::uint64_t index_unit = index_bits == 0
                                                  ? (128ULL * 2ULL)
-                                                 : (index_bits == 8 ? (128ULL + 4ULL) : (64ULL + 4ULL));
+                                                 : (index_bits == 8 ? (128ULL + 4ULL) : (64ULL + 16ULL));
             const std::uint64_t per_layer = nb * index_unit + ns * block_bytes_ +
                                             nb * (2ULL * 4ULL) + ns * (3ULL * 4ULL);
             const std::uint64_t streamed_bytes = per_layer * indexed_layers;
