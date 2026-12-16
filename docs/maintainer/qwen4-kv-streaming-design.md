@@ -2362,3 +2362,12 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - **c2 1m** auto profile+默认prefix reuse：10波×2=**20/20成功**，26.1s（~2.0s/波）。
 - 已启动后台 **300波×8=2400请求 c8 1m auto-profile 默认prefix-reuse（no telemetry, no monitor）**
   长soak（QSA_PORT 13906），以验证~40分钟级连续稳定性。
+
+## 123. round 116：300波 ×8 = 2400请求 / 40.5分钟 c8 1m soak 全过 —— 达到长时稳定证据
+
+- **完全默认 auto profile + 默认 prefix reuse**（只设 `NINFER_QSA_STREAMED=1` + `NINFER_QSA_VISIBLE_TOKENS=1048576` + auto + no-graph；不设 Q8/COARSE/LEAF_HOST/HOST_TIER/SLOTS/SI/prefix flag；脚本不外调 nvidia-smi）。
+- **300 波 ×8 = 2400 请求全部成功，0 error，总 2432.6s（40.5 分钟）**；每波 avg 8.09s、max 8.86s，
+  无掉速、无 OOM、无 HTTP500、无 server 退出。
+- 这是当前最高等级的长稳证据：40分钟单进程2400请求保持每波8s，且之前 800请求遥测soak、480请求无监控soak、262k 240请求、c2/c4等全部通过。
+- 最终推荐/默认：`NINFER_QSA_STREAMED=1`（262k默认）或再加 `NINFER_QSA_VISIBLE_TOKENS=1048576`（1m），
+  controller auto + `--no-cuda-graph`（若需 graph 可另测）；**无需 `--no-prefix-reuse`**、无需手动Q8/COARSE/etc。

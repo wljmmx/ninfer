@@ -388,3 +388,9 @@ Round 114 addendum — slow regime no longer reproduced after headroom increase:
   all (QSA_NO_TELEMETRY=1), another 60 waves x8 = 480/480 in 491.7 s (8.0–8.16 s/wave).
 - The earlier slow regime occurred only with the old 16384-slot/SI8 defaults (~300 MiB free).
   Since lowering to 8192/SI4, many long soaks (30/40/60/60 waves) have not reproduced it.
+
+Round 116 addendum — 300-wave (2400-request) soak with default auto profile + prefix reuse:
+- Only NINFER_QSA_STREAMED + NINFER_QSA_VISIBLE_TOKENS=1048576 + controller auto; no
+  --no-prefix-reuse, no index/tier/slot/state overrides, no telemetry/monitor.
+- 300 waves x8 = 2400/2400 requests succeeded in 2432.6 s (40.5 min), avg 8.09 s/wave, max 8.86 s;
+  no errors/OOM/HTTP500/exit. Final long-run evidence.
