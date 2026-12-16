@@ -313,6 +313,19 @@ void project_draft_qkv(State& state, const Tensor& input, const DraftBlockParame
                 state.execution.work, state.execution.device.stream);
 }
 
+inline std::int32_t append_pack_lane(const PrefillContext& state, std::int32_t row) {
+    if (!state.rows.empty()) {
+        return static_cast<std::int32_t>(state.rows[static_cast<std::size_t>(row)].lane);
+    }
+    return state.lane;
+}
+inline std::int32_t append_pack_lane(const DFlashAppendContext& state, std::int32_t row) {
+    return state.lanes[static_cast<std::size_t>(row)];
+}
+inline std::int32_t append_pack_lane(const DFlashBatchContext& state, std::int32_t row) {
+    return state.host_ingress.active_lanes[static_cast<std::size_t>(row)];
+}
+
 template <class Context>
 void append_context_impl(Context& state, const Tensor& features, const Tensor& positions,
                          const Tensor& commit_counts, const Tensor& lanes, const Tensor& table_rows,
@@ -349,44 +362,57 @@ void append_context_impl(Context& state, const Tensor& features, const Tensor& p
             // The pack-native drafter owns the K/V rings and every context buffer; hand it this
             // append's tap rows and their absolute positions. An oversized prefill window keeps only
             // the tail the ring can hold, exactly like the ring write below.
-            if (batch != 1) {
-                throw std::invalid_argument(
-                    "pack-native DFlash2 appends one sequence at a time");
+            if (batch > ninfer::dflash2::PackDrafter::kMaxSequences) {
+                throw std::invalid_argument("pack-native DFlash2 batch exceeds kMaxSequences");
             }
             auto* drafter = pack_drafter_instance(dflash_state(state), state.execution);
             const Tensor local_features =
                 replace_local_window ? features.slice(1, local_offset, local_width) : features;
             const Tensor local_positions =
                 replace_local_window ? positions.slice(0, local_offset, local_width) : positions;
-            // How many rows this append actually committed: the ragged batch's physical width is
-            // the round's rectangle, so invalid tail rows (zero taps, repeated last position) must
-            // not reach the ring. For batch 1 the envelope's min/max is the exact count where the
-            // caller knows it; the speculative forward's envelope is {0,k+1}, so read the count.
-            std::int32_t committed = -1;
+            // How many rows this append actually committed per sequence: the ragged batch's
+            // physical width is the round's rectangle, so invalid tail rows (zero taps, repeated
+            // last position) must not reach a ring. For a uniform envelope min==max is the exact
+            // count; the speculative forward's envelope is {0,k+1}, so read the per-row counts.
+            std::array<std::int32_t, ninfer::dflash2::PackDrafter::kMaxSequences> committed{};
             if (envelope.min_count == envelope.max_count) {
-                committed = static_cast<std::int32_t>(envelope.min_count);
+                committed.fill(static_cast<std::int32_t>(envelope.min_count));
             } else {
-                core::copy_bytes(&committed, commit_counts.data, sizeof(committed),
-                                 core::TransferDirection::DeviceToHost,
-                                 state.execution.device.stream);
+                CUDA_CHECK(cudaMemcpyAsync(
+                    committed.data(), commit_counts.data,
+                    static_cast<std::size_t>(batch) * sizeof(std::int32_t),
+                    cudaMemcpyDeviceToHost, state.execution.device.stream));
                 CUDA_CHECK(cudaStreamSynchronize(state.execution.device.stream));
             }
-            const std::int32_t live_rows =
-                std::min<std::int32_t>(committed, replace_local_window ? local_width : local_width);
             const bool probe = std::getenv("NINFER_DFLASH2_PACK_PROBE") != nullptr;
-            if (probe) {
-                std::fprintf(stderr,
-                             "[pack-probe] append width=%d batch=%d replace=%d live=%d env=%u/%u\n",
-                             width, batch, replace_local_window ? 1 : 0, live_rows,
-                             envelope.min_count, envelope.max_count);
-                std::fflush(stderr);
-            }
-            if (live_rows <= 0) { return; }
-            std::string error;
-            if (!drafter->context(local_features.data,
-                                  static_cast<const std::int32_t*>(local_positions.data),
-                                  live_rows, state.execution.device.stream, error)) {
-                throw std::runtime_error("DFlash2 pack context append failed: " + error);
+            const auto* feat_base = static_cast<const std::uint8_t*>(local_features.data);
+            const auto* pos_base =
+                static_cast<const std::int32_t*>(local_positions.data);
+            const std::size_t feat_row_bytes =
+                static_cast<std::size_t>(dimension(local_features.ne[0])) *
+                static_cast<std::size_t>(width) * 2U;  // BF16 rows, batch is the slowest axis
+            for (std::int32_t row = 0; row < batch; ++row) {
+                const std::int32_t live_rows = std::min<std::int32_t>(committed[row], local_width);
+                if (probe) {
+                    std::fprintf(stderr,
+                                 "[pack-probe] append row=%d lane=%d width=%d batch=%d replace=%d "
+                                 "live=%d env=%u/%u\n",
+                                 row, append_pack_lane(state, row), width, batch,
+                                 replace_local_window ? 1 : 0, live_rows, envelope.min_count,
+                                 envelope.max_count);
+                    std::fflush(stderr);
+                }
+                if (live_rows <= 0) { continue; }
+                std::string error;
+                const std::int32_t pack_lane = append_pack_lane(state, row);
+                if (!drafter->bind_sequence(pack_lane, state.execution.device.stream, error)) {
+                    throw std::runtime_error("DFlash2 pack sequence bind failed: " + error);
+                }
+                if (!drafter->context(feat_base + static_cast<std::size_t>(row) * feat_row_bytes,
+                                      pos_base + static_cast<std::size_t>(row) * width, live_rows,
+                                      state.execution.device.stream, error)) {
+                    throw std::runtime_error("DFlash2 pack context append failed: " + error);
+                }
             }
             return;
         }
@@ -1004,13 +1030,11 @@ void propose_dflash2_batch(DFlashBatchContext& state, text_arch::DFlashDecodeSta
 // own weights, driven from the engine's masked-block inputs. The head's top-16 and the accept
 // distribution stay ours (the artifact's own Q5 target head and the one-hot proposal entry), which is
 // the same split the reference uses: the pack owns the drafter, the target owns the head.
-void propose_dflash2_pack(DFlashBatchContext& state, text_arch::DFlashDecodeState& frame, int batch,
-                          int k) {
+void propose_dflash2_pack_one(DFlashBatchContext& state, text_arch::DFlashDecodeState& frame,
+                              int k) {
     const auto& target = state.execution.parameters.model.config().text;
     const auto& config = *state.execution.parameters.model.config().draft;
-    if (batch != 1) {
-        throw std::invalid_argument("pack-native DFlash2 drafts one sequence at a time");
-    }
+    constexpr int batch = 1;
     const cudaStream_t stream = state.execution.device.stream;
     auto& work                = state.execution.work;
     auto* drafter             = pack_drafter_instance(dflash_state(state), state.execution);
@@ -1147,6 +1171,38 @@ void propose_dflash2_pack(DFlashBatchContext& state, text_arch::DFlashDecodeStat
                                            real_columns, state.execution.draft_conf, stream);
     }
     work.reset();
+}
+
+// Generate pack-native proposals for every active row. The drafter's block/select kernels are
+// single-sequence (one block rectangle); each row binds its own lane rings and writes its own
+// [candidate][column] slice of the round tensors. The scratch workspace is reset between rows.
+void propose_dflash2_pack(DFlashBatchContext& state, text_arch::DFlashDecodeState& frame, int batch,
+                          int k) {
+    if (batch <= 0 || batch > ninfer::dflash2::PackDrafter::kMaxSequences) {
+        throw std::invalid_argument("pack-native DFlash2 batch is outside kMaxSequences");
+    }
+    const cudaStream_t stream = state.execution.device.stream;
+    auto* drafter             = pack_drafter_instance(dflash_state(state), state.execution);
+    std::array<std::int32_t, ninfer::dflash2::PackDrafter::kMaxSequences> lanes{};
+    CUDA_CHECK(cudaMemcpyAsync(lanes.data(), frame.active_lanes.data,
+                               static_cast<std::size_t>(batch) * sizeof(std::int32_t),
+                               cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    for (int row = 0; row < batch; ++row) {
+        text_arch::DFlashDecodeState row_frame = frame;
+        row_frame.anchors             = frame.anchors.slice(0, row, 1);
+        row_frame.execution_frontiers = frame.execution_frontiers.slice(0, row, 1);
+        row_frame.active_lanes        = frame.active_lanes.slice(0, row, 1);
+        row_frame.proposal_extents    = frame.proposal_extents.slice(0, row, 1);
+        row_frame.draft_tokens        = frame.draft_tokens.slice(1, row, 1);
+        row_frame.candidate_ids       = frame.candidate_ids.slice(2, row, 1);
+        row_frame.proposal_q          = frame.proposal_q.slice(2, row, 1);
+        std::string bind_error;
+        if (!drafter->bind_sequence(lanes[static_cast<std::size_t>(row)], stream, bind_error)) {
+            throw std::runtime_error("DFlash2 pack sequence bind failed: " + bind_error);
+        }
+        propose_dflash2_pack_one(state, row_frame, k);
+    }
 }
 
 void propose_batch_impl(DFlashBatchContext& state, text_arch::DFlashDecodeState& frame,
@@ -1831,4 +1887,3 @@ void dflash_decode_batch(DFlashBatchContext& state, std::int32_t batch_size, std
 }
 
 } // namespace ninfer::models::text_arch::execution
-

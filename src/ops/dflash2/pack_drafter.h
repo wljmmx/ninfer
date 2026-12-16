@@ -13,8 +13,9 @@
 //   select   the head's top-16 comes from our own `linear_topk` (the target's Q8/Q5 head); the
 //            pack's selector codebooks then walk left to right exactly as upstream `df2_select`
 //
-// Single sequence (the bench/CLI path). Batch > 1 is refused with a message rather than silently
-// drafting for one row.
+// Multi-sequence lanes: each engine lane binds its own drafter sequence (state, epoch, tag array and
+// K/V rings). Scratch buffers are shared by the sequential calls; only per-sequence state and rings
+// are replicated, allocated lazily on first bind. The CLI/bench path uses sequence 0.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -61,6 +62,7 @@ public:
     // extension: rows 0..7 cannot see rows 8..15. `kBlockRowsMax` is the widest block this driver
     // runs; a request of width > 7 uses it, wider than 7 drafts cannot come from the trained block.
     static constexpr int kBlockRowsMax = 16;
+    static constexpr int kMaxSequences  = 8;
 
     PackDrafter();
     ~PackDrafter();
@@ -75,6 +77,10 @@ public:
 
     // A new request: bumps the ring epoch and clears the tags so stale slots are invisible.
     void begin_request(cudaStream_t stream);
+
+    // Select the sequence state used by the following context/begin_request/block/select calls.
+    // Sequence indices are engine lanes in [0, kMaxSequences); rings are allocated lazily.
+    bool bind_sequence(int sequence, cudaStream_t stream, std::string& err);
 
     // The context update: n rows of target taps (our sink layout: BF16 [taps*hidden, n], hidden-dim
     // fastest) at the absolute positions `positions` (device I32 [n]). Rows older than the ring are

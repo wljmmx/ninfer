@@ -2531,3 +2531,34 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   后同一wave **9.7s ok=8/8**（free_after0但仍快）。这是可用于“开图+c8无spec”的操作员选项；
   自动应用尚未加入默认profile。
 - 状态：vision与dflash选项已恢复，不再静默删除；**c8并发+dflash2加速仍是未解决阻塞**。
+
+## 129. round 122：开始多序列 DFlash2 pack 实现 —— per-lane drafter state/KV ring 已落地（部分）
+
+- **PackDrafter multi-sequence（`pack_drafter.h/.cu`）**：
+  - `kMaxSequences=8`；每个 sequence 独立 `epoch_[]` / `next_pos_[]` / `started_[]`、每sequence
+    的 tag 数组、epoch device cell、K/V rings（按需 lazy cudaMalloc；c1 仍只分配 seq0 ~10MiB）。
+  - 新增 `bind_sequence(sequence, stream, err)`；`context/begin_request/block/select` 使用当前绑定
+    的 sequence。`epoch_dev_`/`tag_`/`kring_[]`保持为当前绑定sequence的指针，热路径kernel不变。
+- **draft.cpp**：
+  - `DFlashAppendContext` 新增 `lanes[8]`；`enqueue_dflash_context_append` 填入每行 lane。
+  - `append_context_impl` pack_native 支持 batch>1：按行取 contiguous feature/position 行，逐行
+    `bind_sequence(lane)` + `drafter->context(...)`；PreFillContext 用 `rows[row].lane`（否则 state.lane）。
+  - `propose_dflash2_pack` 支持 batch>1：读取 frame.active_lanes[0..batch) 一次；对每行构造
+    row-sliced DFlashDecodeState（anchors/frontiers/proposal_extents/draft_tokens/candidate_ids/
+    proposal_q），每行 bind 后调用 `propose_dflash2_pack_one`（原单行实现，batch=1 view）。
+- **merged prefill**：DFlash/DFlash2 需要逐序列 target-hidden context append，而 merged prefill batch
+  pass 无 DFlash feature sink；`advance_prefill_batch` 现在对 `is_masked_draft_backend` 直接
+  reject `masked_draft_context`（走单lane prefill，context append 正常）。另补齐 merged路径的
+  `dflash_context_frontier=staged.cursor`（该路径对masked backend已不再进入）。
+- **已验证**：
+  - c1 4k q4native `--spec dflash2_k6`（无 vision）：decode **305.5 tok/s**，accepted **49/78**；
+    与refactor前（265.5，49/78）一致（说明bind/seq修复正确）。
+  - c8 4k q4native + `--vision --spec dflash2 --draft-tokens 12`：**8/8成功 wall1.7s**；
+    各lane dflash2 accepted 5/84..12/23不等，decode 37.9–175.7 tok/s。多序列 propose/append
+    不再抛 `one sequence at a time`，也不再是 `not decode-ready`。
+- **仍未完成**：c8/1m + vision + dflash2 仍慢（slots4096/SI2 + 8×8k prompt wave timed out >120s；
+  首个请求TTFT43.5s、prefill315 tok/s，疑似 Device余量进入WDDM慢态；无spec的vision c8在
+  slots4096/SI2下9.7s）。下一步需找回 ~430MiB(vision)+dflash pack/多seq rings的内存余量或改成
+  host-backed coarse index等；目标未完成，不打包发布。
+- 失败尝试（不在树内）：ordinary decode fallback 崩溃；scheduler截断decode membership会
+  `DFlash batch row is not decode-ready`；均已revert。

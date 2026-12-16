@@ -114,6 +114,8 @@ struct DFlashBatchContext {
 struct DFlashAppendContext {
     ExecutionCore execution;
     DFlashPersistentState& dflash;
+    // Engine lanes of this append's rows; each selects its own pack-native drafter rings.
+    std::array<std::int32_t, 8> lanes{};
 };
 
 struct MtpCausalAttentionEnvelopes {

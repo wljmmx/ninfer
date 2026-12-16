@@ -382,6 +382,14 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
         reject("lane_count", lane_count, 0);
         return std::nullopt;
     }
+    // Masked-draft backends (DFlash/DFlash2) need a per-sequence target-hidden context append
+    // (pack drafter taps / DFlash context cache). The merged prefill batch pass has no DFlash
+    // feature sink yet, so it would leave dflash_context_frontier and the drafter rings behind the
+    // prompt. Route these backends through the single-lane chunk path until merge learns that sink.
+    if (is_masked_draft_backend(speculative_backend)) {
+        reject("masked_draft_context", 1, 0);
+        return std::nullopt;
+    }
 
     std::array<execution::PrefillRow, kMaximumConcurrency> rows{};
     const std::size_t built =
@@ -580,6 +588,9 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
         const PrefixReusePath reused_path = staged.reuse;
         staged.cursor += row.count;
         sequence.text_kv_valid = staged.cursor;
+        if (is_masked_draft_backend(speculative_backend)) {
+            sequence.dflash_context_frontier = staged.cursor;
+        }
         commit_sequence_kv(sequence, sequence.text_kv_valid, backend_kv_valid(sequence));
         if (!finishes[b]) { continue; }
         if (staged.cursor != prompt_tokens) {

@@ -207,13 +207,15 @@ struct PackDrafter::Impl {
     bool causal_ = true;
     int pos_offset_ = 0;
 
-    int epoch_ = 0;
-    bool started_ = false;
-    int64_t next_pos_ = -1;
+    int bound_ = 0;
+    int epoch_[PackDrafter::kMaxSequences] = {};
+    bool started_[PackDrafter::kMaxSequences] = {};
+    int64_t next_pos_[PackDrafter::kMaxSequences] = {};
 
     // device buffers (the reference's alloc() set, minus the target-head ones)
     std::int32_t* meta_       = nullptr;   // 32
-    std::int32_t* epoch_dev_  = nullptr;   // 1
+    std::int32_t* epoch_dev_base_ = nullptr;   // kMaxSequences cells
+    std::int32_t* epoch_dev_  = nullptr;       // &epoch_dev_base_[bound_]
     std::int32_t* pos_        = nullptr;   // kBlockRowsMax: the block's positions
     std::int8_t* xqp_         = nullptr;
     float* xdp_               = nullptr;
@@ -250,11 +252,15 @@ struct PackDrafter::Impl {
     float* out_prob_          = nullptr;
     float* pair_scratch_      = nullptr;
     std::uint32_t* topk_scratch_ = nullptr;   // the reference df2_topk's scratch words
-    void* kring_[kMaxLayers]  = {};
+    void* kring_all_[PackDrafter::kMaxSequences][kMaxLayers]  = {};
+    void* vring_all_[PackDrafter::kMaxSequences][kMaxLayers]  = {};
+    void* kring_[kMaxLayers]  = {};   // current sequence's rings (bound_)
     void* vring_[kMaxLayers]  = {};
     void* kring_c_[kMaxLayers] = {};   // context-update view of the same rings
     void* vring_c_[kMaxLayers] = {};
-    std::int64_t* tag_        = nullptr;
+    std::size_t ring_bytes_ = 0;
+    std::int64_t* tag_base_   = nullptr;  // kMaxSequences * kRing
+    std::int64_t* tag_        = nullptr;  // bound sequence's tag array
     void* tmp_                = nullptr;   // upload scratch
 
     [[nodiscard]] const Tensor& find(const std::string& name) const {
@@ -472,7 +478,7 @@ PackDrafter::~PackDrafter() {
     };
     fr(i.blob_);
     fr(i.meta_);
-    fr(i.epoch_dev_);
+    fr(i.epoch_dev_base_);
     fr(i.pos_);
     fr(i.xqp_);
     fr(i.xdp_);
@@ -509,11 +515,13 @@ PackDrafter::~PackDrafter() {
     fr(i.out_prob_);
     fr(i.pair_scratch_);
     fr(i.topk_scratch_);
-    fr(i.tag_);
+    fr(i.tag_base_);
     fr(i.tmp_);
-    for (int l = 0; l < kMaxLayers; ++l) {
-        fr(i.kring_[l]);
-        fr(i.vring_[l]);
+    for (int s = 0; s < PackDrafter::kMaxSequences; ++s) {
+        for (int l = 0; l < kMaxLayers; ++l) {
+            fr(i.kring_all_[s][l]);
+            fr(i.vring_all_[s][l]);
+        }
     }
 }
 
@@ -727,7 +735,8 @@ bool PackDrafter::load(std::span<const std::byte> pack, int device, cudaStream_t
             std::max<std::size_t>(static_cast<std::size_t>(Bblk) * block_width,
                                   static_cast<std::size_t>(Bctx) * context_width);
         i.dev(&i.meta_, 32);
-        i.dev(&i.epoch_dev_, 1);
+        i.dev(&i.epoch_dev_base_, PackDrafter::kMaxSequences);
+        i.epoch_dev_ = i.epoch_dev_base_;
         i.dev(&i.pos_, kBlockRowsMax);
         i.dev(&i.xqp_, act_bytes + 4096);
         i.dev(&i.xdp_, act_bytes / 32 + 64);
@@ -766,7 +775,8 @@ bool PackDrafter::load(std::span<const std::byte> pack, int device, cudaStream_t
                                     kernels::kDf2TopK * 2);
         i.dev(&i.topk_scratch_, static_cast<std::size_t>(Bblk - 1) *
                                 kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
-        i.dev(&i.tag_, kRing);
+        i.dev(&i.tag_base_, static_cast<std::size_t>(kRing) * PackDrafter::kMaxSequences);
+        i.tag_ = i.tag_base_;
         i.ring_bf16_ = kernels::df2_bf16_ring_supported();
         if (const char* ring = std::getenv("NINFER_DFLASH2_RING_BF16")) {
             i.ring_bf16_ = ring[0] != '0';
@@ -783,24 +793,27 @@ bool PackDrafter::load(std::span<const std::byte> pack, int device, cudaStream_t
         if (const char* offset = std::getenv("NINFER_DFLASH2_BLOCK_POS_OFFSET")) {
             i.pos_offset_ = std::atoi(offset);
         }
-        const std::size_t ring_bytes = static_cast<std::size_t>(kRing) *
-                                       static_cast<std::size_t>(NKV) *
-                                       static_cast<std::size_t>(i.g.head_dim) *
-                                       (i.ring_bf16_ ? sizeof(std::uint16_t) : sizeof(float));
+        i.ring_bytes_ = static_cast<std::size_t>(kRing) *
+                        static_cast<std::size_t>(NKV) *
+                        static_cast<std::size_t>(i.g.head_dim) *
+                        (i.ring_bf16_ ? sizeof(std::uint16_t) : sizeof(float));
         for (int l = 0; l < L; ++l) {
-            if (cudaMalloc(&i.kring_[l], ring_bytes) != cudaSuccess ||
-                cudaMalloc(&i.vring_[l], ring_bytes) != cudaSuccess) {
+            if (cudaMalloc(&i.kring_all_[0][l], i.ring_bytes_) != cudaSuccess ||
+                cudaMalloc(&i.vring_all_[0][l], i.ring_bytes_) != cudaSuccess) {
                 throw std::runtime_error("the drafter's K/V rings do not fit in VRAM");
             }
-            i.kring_c_[l] = i.kring_[l];
-            i.vring_c_[l] = i.vring_[l];
+            i.kring_[l]   = i.kring_all_[0][l];
+            i.vring_[l]   = i.vring_all_[0][l];
+            i.kring_c_[l] = i.kring_all_[0][l];
+            i.vring_c_[l] = i.vring_all_[0][l];
         }
         kernels::df2_rope_inv(i.g.rope_theta, i.rope_inv_, stream);
-        cudaMemsetAsync(i.tag_, 0xff, static_cast<std::size_t>(kRing) * 8, stream);
+        cudaMemsetAsync(i.tag_base_, 0xff,
+                        static_cast<std::size_t>(kRing) * 8 * PackDrafter::kMaxSequences, stream);
         cudaMemsetAsync(i.rt_ctx_, 0, 2 * Bctx * 128 * sizeof(float), stream);
         cudaMemsetAsync(i.rt_blk_, 0, Bblk * 128 * sizeof(float), stream);
-        std::int32_t epoch0 = 0;
-        cudaMemcpyAsync(i.epoch_dev_, &epoch0, 4, cudaMemcpyHostToDevice, stream);
+        std::int32_t epoch0[PackDrafter::kMaxSequences] = {};
+        cudaMemcpyAsync(i.epoch_dev_base_, epoch0, sizeof(epoch0), cudaMemcpyHostToDevice, stream);
         cudaMemsetAsync(i.xqp_, 0, act_bytes + 4096, stream);
         cudaMemsetAsync(i.xdp_, 0, (act_bytes / 32 + 64) * sizeof(float), stream);
         cudaMemsetAsync(i.xqc_, 0, static_cast<std::size_t>(Bctx) * context_width + 4096, stream);
@@ -814,14 +827,18 @@ bool PackDrafter::load(std::span<const std::byte> pack, int device, cudaStream_t
                             sizeof(float),
                         stream);
         for (int l = 0; l < L; ++l) {
-            cudaMemsetAsync(i.kring_[l], 0, ring_bytes, stream);
-            cudaMemsetAsync(i.vring_[l], 0, ring_bytes, stream);
+            cudaMemsetAsync(i.kring_all_[0][l], 0, i.ring_bytes_, stream);
+            cudaMemsetAsync(i.vring_all_[0][l], 0, i.ring_bytes_, stream);
         }
         if (cudaStreamSynchronize(stream) != cudaSuccess) {
             throw std::runtime_error("the drafter's buffers did not initialize");
         }
-        i.started_ = false;
-        i.next_pos_ = -1;
+        for (int s = 0; s < PackDrafter::kMaxSequences; ++s) {
+            i.epoch_[s]   = 0;
+            i.started_[s] = false;
+            i.next_pos_[s] = -1;
+        }
+        i.bound_ = 0;
         return true;
     } catch (const std::exception& e) {
         err = e.what();
@@ -831,11 +848,63 @@ bool PackDrafter::load(std::span<const std::byte> pack, int device, cudaStream_t
 
 void PackDrafter::begin_request(cudaStream_t stream) {
     Impl& i = *impl_;
-    ++i.epoch_;
+    ++i.epoch_[i.bound_];
     cudaMemsetAsync(i.tag_, 0xff, static_cast<std::size_t>(kRing) * 8, stream);
-    cudaMemcpyAsync(i.epoch_dev_, &i.epoch_, 4, cudaMemcpyHostToDevice, stream);
-    i.started_ = false;
-    i.next_pos_ = -1;
+    cudaMemcpyAsync(i.epoch_dev_, &i.epoch_[i.bound_], 4, cudaMemcpyHostToDevice, stream);
+    i.started_[i.bound_] = false;
+    i.next_pos_[i.bound_] = -1;
+}
+
+bool PackDrafter::bind_sequence(int sequence, cudaStream_t stream, std::string& err) {
+    Impl& i = *impl_;
+    if (sequence < 0 || sequence >= kMaxSequences) {
+        err = "dflash2 pack: sequence index out of range";
+        return false;
+    }
+    try {
+        if (sequence != i.bound_) {
+            if (i.kring_all_[sequence][0] == nullptr) {
+                // Lazy per-sequence ring allocation: the drafter's 5 layers x (K+V) ring is
+                // ~10 MiB at the 2048-token window; keep c1 at one copy and allocate others only
+                // when a concurrent lane actually uses DFlash2.
+                for (int l = 0; l < i.g.layers; ++l) {
+                    if (cudaMalloc(&i.kring_all_[sequence][l], i.ring_bytes_) != cudaSuccess ||
+                        cudaMalloc(&i.vring_all_[sequence][l], i.ring_bytes_) != cudaSuccess) {
+                        throw std::runtime_error("the drafter's per-sequence K/V rings do not fit in VRAM");
+                    }
+                    if (cudaMemsetAsync(i.kring_all_[sequence][l], 0, i.ring_bytes_, stream) != cudaSuccess ||
+                        cudaMemsetAsync(i.vring_all_[sequence][l], 0, i.ring_bytes_, stream) != cudaSuccess) {
+                        throw std::runtime_error("the drafter's per-sequence K/V ring init failed");
+                    }
+                }
+                std::int32_t epoch0 = 0;
+                if (cudaMemcpyAsync(i.epoch_dev_base_ + sequence, &epoch0, 4,
+                                    cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                    throw std::runtime_error("the drafter's per-sequence epoch init failed");
+                }
+                if (cudaMemsetAsync(i.tag_base_ + static_cast<std::size_t>(sequence) * kRing,
+                                    0xff, static_cast<std::size_t>(kRing) * 8, stream) != cudaSuccess) {
+                    throw std::runtime_error("the drafter's per-sequence tag init failed");
+                }
+                i.epoch_[sequence]    = 0;
+                i.started_[sequence]  = false;
+                i.next_pos_[sequence] = -1;
+            }
+            i.bound_ = sequence;
+        }
+        i.epoch_dev_ = i.epoch_dev_base_ + sequence;
+        i.tag_       = i.tag_base_ + static_cast<std::size_t>(sequence) * kRing;
+        for (int l = 0; l < i.g.layers; ++l) {
+            i.kring_[l]   = i.kring_all_[sequence][l];
+            i.vring_[l]   = i.vring_all_[sequence][l];
+            i.kring_c_[l] = i.kring_all_[sequence][l];
+            i.vring_c_[l] = i.vring_all_[sequence][l];
+        }
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
 }
 
 bool PackDrafter::context(const void* taps_bf16, const std::int32_t* positions, int n,
@@ -850,7 +919,7 @@ bool PackDrafter::context(const void* taps_bf16, const std::int32_t* positions, 
             cudaStreamSynchronize(stream) != cudaSuccess) {
             throw std::runtime_error("reading the context positions failed");
         }
-        if (static_cast<int64_t>(pos0) != i.next_pos_) { begin_request(stream); }
+        if (static_cast<int64_t>(pos0) != i.next_pos_[i.bound_]) { begin_request(stream); }
         const int tap_n = i.g.taps_width();
         const int begin = std::max(0, n - kRing);   // rows older than the ring are dead
         for (int r0 = begin; r0 < n; r0 += kRows) {
@@ -864,7 +933,7 @@ bool PackDrafter::context(const void* taps_bf16, const std::int32_t* positions, 
             kernels::df2_rope_table_inv(positions + r0, m, i.rope_inv_, i.rt_ctx_, stream);
             i.record_context(i.taps_f32_, positions + r0, m, stream);
         }
-        i.next_pos_ = static_cast<int64_t>(pos0) + n;
+        i.next_pos_[i.bound_] = static_cast<int64_t>(pos0) + n;
         return true;
     } catch (const std::exception& e) {
         err = e.what();
@@ -1073,8 +1142,4 @@ bool PackDrafter::topk_from_logits(const float* logits_row_major, int rows, int 
 }
 
 } // namespace ninfer::dflash2
-
-
-
-
 

@@ -294,6 +294,9 @@ void ProgramImpl::enqueue_dflash_context_append(std::span<const std::uint32_t> l
                                           prefill_hidden, prefill_chunk, proposal_head,
                                           ple.get(), draft_conf},
                                          *dflash};
+    for (std::size_t i = 0; i < lanes.size(); ++i) {
+        state.lanes[i] = static_cast<std::int32_t>(lanes[i]);
+    }
     mark_workspace_usage(workspace_plan.dflash_context);
     execution::dflash_append_context(state, features, positions, device_counts,
                                      state_destination_tensor, table_rows,
@@ -1025,6 +1028,16 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
             sequence.ledger.size() != sequence.ledger_frontier ||
             sequence.prefix_identity.size() != sequence.ledger_frontier ||
             sequence.prefix_digests.size() != sequence.ledger_frontier) {
+            std::fprintf(stderr,
+                         "[dflash-ready] row=%zu lane=%u frontier=%u capacity=%u text_valid=%u "
+                         "dflash_context=%u width=%u ledger_frontier=%u ledger_size=%zu "
+                         "prefix_identity=%zu prefix_digests=%zu lifecycle=%d budget=%u\n",
+                         row, lane, sequence.execution_frontier, capacity, sequence.text_kv_valid,
+                         sequence.dflash_context_frontier, width, sequence.ledger_frontier,
+                         sequence.ledger.size(), sequence.prefix_identity.size(),
+                         sequence.prefix_digests.size(), static_cast<int>(request.lifecycle),
+                         budgets[row].generated_tokens_remaining);
+            std::fflush(stderr);
             throw std::logic_error("DFlash batch row is not decode-ready");
         }
         const std::uint32_t max_by_budget = budgets[row].generated_tokens_remaining > 1
