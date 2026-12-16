@@ -21,6 +21,9 @@ struct IndexerArguments {
     // Streamed int8 index-key mode only (non-null): one float dequant scale per 4-token block;
     // `keys` is then a byte plane of 128 signed values per block instead of 128 BF16 values.
     const float* key_scales = nullptr;
+    // Quantized key width used with key_scales: 8 (one signed byte per value) or 4 (two signed
+    // nibbles per byte, even value in the low nibble).
+    int key_bits = 8;
 
     __device__ std::int64_t column(int slot) const {
         return begin + slot % width + std::int64_t(slot / width) * tokens;

@@ -41,7 +41,27 @@ __device__ __forceinline__ void prepare_raw(const PrepareArguments& a, int t, in
     if constexpr (Streamed) {
         const std::int64_t block =
             std::int64_t(a.table_rows[b]) * a.stream_blocks_per_row + (p / 4);
-        if (a.stream_index_scales != nullptr) {
+        if (a.stream_index_scales != nullptr && a.stream_index_bits == 4) {
+            float amax = 0.0F;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) amax = fmaxf(amax, fabsf(pooled[j]));
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+            const float scale = amax > 0.0F ? amax / 7.0F : 0.0F;
+            const float inv   = amax > 0.0F ? 7.0F / amax : 0.0F;
+            auto* q4 = reinterpret_cast<std::uint8_t*>(a.stream_index_keys_q8) + block * 64;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int q     = max(-7, min(7, __float2int_rn(pooled[j] * inv)));
+                const int other = __shfl_xor_sync(0xffffffffu, q, 1);
+                if ((lane & 1) == 0) {
+                    q4[(lane >> 1) + 16 * j] =
+                        static_cast<std::uint8_t>((q & 0xF) | ((other & 0xF) << 4));
+                }
+            }
+            if (lane == 0) a.stream_index_scales[block] = scale;
+        } else if (a.stream_index_scales != nullptr) {
             float amax = 0.0F;
 #pragma unroll
             for (int j = 0; j < 4; ++j) amax = fmaxf(amax, fabsf(pooled[j]));

@@ -19,9 +19,14 @@ bool streamed_enabled() {
     return value != nullptr && *value != '\0' && std::string(value) != "0";
 }
 
-bool index_q8_enabled() {
-    const char* value = std::getenv("NINFER_QSA_INDEX_Q8");
-    return value != nullptr && *value != '\0' && std::string(value) != "0";
+int index_key_bits_enabled() {
+    const auto on = [](const char* name) {
+        const char* value = std::getenv(name);
+        return value != nullptr && *value != '\0' && std::string(value) != "0";
+    };
+    if (on("NINFER_QSA_INDEX_Q4")) return 4;
+    if (on("NINFER_QSA_INDEX_Q8")) return 8;
+    return 0;
 }
 
 std::int64_t env_positive(const char* name) {
@@ -70,8 +75,9 @@ QsaStreamLayerRuntime::QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_
                        : nullptr),
       state(std::make_unique<ops::detail::qsa::KvStreamDeviceState>(
           static_cast<std::int32_t>(n_blocks), n_slots, block_bytes)) {
-    const bool q8 = index_q8_enabled();
-    const std::size_t per_block = q8 ? 128U : (128U * 2U);
+    const int bits = index_key_bits_enabled();
+    index_key_bits = static_cast<std::uint8_t>(bits);
+    const std::size_t per_block = bits == 0 ? (128U * 2U) : (bits == 8 ? 128U : 64U);
     if (n_blocks > std::numeric_limits<std::size_t>::max() / per_block)
         throw std::overflow_error("QSA stream runtime: index-key plane is too large");
     const std::size_t bytes = static_cast<std::size_t>(n_blocks) * per_block;
@@ -82,7 +88,7 @@ QsaStreamLayerRuntime::QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_
         index_keys = nullptr;
         throw std::runtime_error("QSA stream runtime: index-key clear failed");
     }
-    if (q8) {
+    if (bits != 0) {
         if (n_blocks > std::numeric_limits<std::size_t>::max() / sizeof(float))
             throw std::overflow_error("QSA stream runtime: index-key scales are too large");
         const std::size_t scale_bytes = static_cast<std::size_t>(n_blocks) * sizeof(float);
@@ -143,7 +149,7 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
     n_slots_ = static_cast<std::int32_t>(requested);
     storage_ = storage;
     kv_heads_ = kv_heads;
-    const bool q8_index = index_q8_enabled();
+    const int index_bits = index_key_bits_enabled();
 
     layers_.reserve(indexed_layers);
     const bool host_tiered = env_positive("NINFER_QSA_HOST_TIER") > 0;
@@ -177,7 +183,8 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                  host_tiered ? 1 : 0,
                  double(indexed_layers) * double(n_blocks_) * double(block_bytes_) / 1048576.0,
                  double(indexed_layers) * double(n_slots_) * double(block_bytes_) / 1048576.0,
-                 double(indexed_layers) * double(n_blocks_) * (q8_index ? 132.0 : 256.0) /
+                 double(indexed_layers) * double(n_blocks_) *
+                     (index_bits == 0 ? 256.0 : (index_bits == 8 ? 132.0 : 68.0)) /
                      1048576.0);
     if (host_tiered) {
         const auto mode = ninfer::controller_mode();
@@ -198,7 +205,9 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
         if (cudaMemGetInfo(&free_device, &total_device) == cudaSuccess) {
             const std::uint64_t nb = static_cast<std::uint64_t>(n_blocks_);
             const std::uint64_t ns = static_cast<std::uint64_t>(n_slots_);
-            const std::uint64_t index_unit = q8_index ? (128ULL + 4ULL) : (128ULL * 2ULL);
+            const std::uint64_t index_unit = index_bits == 0
+                                                 ? (128ULL * 2ULL)
+                                                 : (index_bits == 8 ? (128ULL + 4ULL) : (64ULL + 4ULL));
             const std::uint64_t per_layer = nb * index_unit + ns * block_bytes_ +
                                             nb * (2ULL * 4ULL) + ns * (3ULL * 4ULL);
             const std::uint64_t streamed_bytes = per_layer * indexed_layers;

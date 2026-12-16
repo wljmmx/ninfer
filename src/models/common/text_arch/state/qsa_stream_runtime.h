@@ -31,6 +31,7 @@ struct QsaStreamLayerRuntime {
     std::unique_ptr<ops::detail::qsa::KvStreamDeviceState> state;
     std::uint8_t* index_keys = nullptr;
     float* index_key_scales = nullptr;
+    std::uint8_t index_key_bits = 0; // 0 = BF16, 8 = int8, 4 = packed int4
     [[nodiscard]] bool tiered() const noexcept { return host_tier != nullptr; }
 };
 

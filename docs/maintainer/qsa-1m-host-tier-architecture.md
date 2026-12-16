@@ -169,3 +169,10 @@ Round 87 addendum — Q8 measured matrix:
 - DFlash2 k6 c1 4k prompt361 max_new64: 268.1 tok/s (>=200), accepted 49/78. MTP3 same config:
   189.0 tok/s (<200), accepted 38/75; no strict-fill warmup FATAL in this Q8/host-tier run.
 - Q8 path is still an env opt-in and needs numeric parity/PPL validation.
+
+Round 88 addendum — packed INT4 index keys (`NINFER_QSA_INDEX_Q4=1`, supersedes Q8 when both set):
+- two signed nibbles per byte (even value in low nibble), per-block scale amax/7, same
+  dequant-in-indexer design. index_total: c4 680 MiB, c8 1360 MiB; streamed_device 1444 / 2204 MiB.
+- c8 1m 8×8k prompts: all 8 lanes 11.8–25.8 s (Q8 62–64 s) → c8/1m prefill unblocked.
+- c4 1m 4×16k prompts: 7.81–8.76 s (matches ~16k-ctx baseline); c1 1m 8k decode 123.2 tok/s.
+- Quality/PPL/top-k parity for INT4 not yet measured; opt-in only; not production.

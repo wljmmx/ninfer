@@ -1798,3 +1798,27 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   （本轮 Q8/host-tier 配置下可启动）。MTP仍是缺口。
 - **未完成**：Q8数值parity/PPL未做（仅smoke与运行正确性）；c2矩阵未测；长稳未测；
   c8/1m与MTP≥200未达。Q8仍为 `NINFER_QSA_INDEX_Q8=1` 实验开关，默认BF16。
+
+## 95. round 88：INT4 索引 key（`NINFER_QSA_INDEX_Q4=1`）——c8/1m 解阻、c4 16k 恢复8s级
+
+- **实现**（在Q8的同一套 `key_scales` API上扩展 `key_bits`）：
+  - prepare 每个块：amax warp归约，`scale=amax/7`，`q=round(v*7/amax)` clamp到[-7,7]，
+    偶lane把本lane值(low nibble)与 `__shfl_xor(...,1)` 的邻lane值(high nibble)打包为
+    64字节/块（`stream_index_keys_q8` 复用为字节指针）；lane0写scale。
+  - indexer_score 新增 `Quantized4` 分支：每thread读4字节(`uint32`)→8个nibble→符号扩展→
+    `bf16(q*scale)`写共享内存，后续BF16 MMA不变。`QsaIndexerStreamCache::key_bits`(8默认/4)、
+    `QsaPrepareStreamCache::index_key_bits`、`IndexerArguments::key_bits`透传；
+    `NINFER_QSA_INDEX_Q4` 优先于 `Q8`。
+- **显存**：c4(10层, n_blocks=1,048,576) index_total 2560→1320(Q8)→**680MiB**(Q4)，
+  streamed_device **1443.8MiB**；c8(n_blocks=2,097,152) index **1360MiB**，
+  streamed_device **2203.8MiB**（Q8为3484MiB）。
+- **实测**（1m geometry, maxctx1m/visible1m, host-tier, auto, no-graph, default窗口/slots/expert）：
+  - **c8 1m 8×~8k prompts**：8路全部完成，耗时 **11.8–25.8s**；Q8同配置 62–64s。
+  - **c4 1m 4×~16k prompts**：**7.81–8.76s** 全部完成；Q8同配置 10–12s（另有一次29–37s状态）。
+    已与 16k-ctx 的 7.7–8.4s基线接近。
+  - **c1 1m 8k prompt decode32**：TTFT1.0s、prefill7.32k、decode **123.2 tok/s**（Q8 116.3）。
+  - 4k c4 smoke（host-tier window1024）：4路输出连贯；`index_total_mib=2.7`。
+- **仍未量化验证**：INT4比INT8精度更低，top-k选择与PPL尚未与BF16对照；smoke hash不能当parity
+  （BF16自身跨run也波动）。Q4同样为env开关，默认BF16；在parity/质量证据出来前不能称生产可用。
+- **下一步**：Q4/Q8逐层top-k overlap与PPL测量、c2与262k矩阵、1h长稳、MTP（4k档189仍<200）、
+  是否自动对1m geometry启用Q4。
