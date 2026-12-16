@@ -2673,3 +2673,10 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   只是更可预测，不解决目标。
 - 综合：active2/SI2仍是当前最好；资源杠杆（SI3/4、chunk512、slots1024、active1）均已实测失败或更差。
   下一步只剩结构性改动：DFlash merged prefill的流式特征消费/不保留整段缓冲。
+
+## 136. round 132：去掉 eviction 控制台 extras 仍慢
+
+- 去掉 `--wddm-evictable-budget --kv-residency-slack-mib auto --kv-evict auto` 三个console extras，
+  其余同上（chunk2048、auto profile slots4096/active2/SI2、`--vision --spec dflash2 --draft-tokens 12`）：
+  90s wave 超时，只有1个请求完成（TTFT 1m6.0s）；free_after仍0。说明慢态不是这些eviction flags
+  引起，也不是它们能修的；默认console参数可保留。
