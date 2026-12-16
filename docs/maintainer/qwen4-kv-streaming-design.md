@@ -2336,3 +2336,17 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
     也在wave9 OOM。**8192+SI4 (free715) 是关键。**
 - **结论**：`--no-prefix-reuse` 不再是必需；默认前缀复用下自动profile c8 1m可连续240–320
   请求成功。此前“需显式 --no-prefix-reuse”的建议已被本轮替换。
+
+## 121. round 114：降低设备占用后默认前缀复用 soak 再无慢态（无监控60波480请求）
+
+- **带外部监控**（背景每5s nvidia-smi，非每波同步）：QSA_AUTO+prefix reuse默认，
+  60波×8=**480/480成功**，490.6s；监控101个采样中所有active时段power≥200W、sm最高2850MHz，
+  无慢态（只有首尾idle采样<200W）。
+- **完全无遥测/无监控**（QSA_NO_TELEMETRY=1，脚本不外调nvidia-smi，后台无监视）：
+  同样默认auto profile+prefix reuse，60波×8=**480/480成功**，491.7s（~8.2分钟），
+  每波 8.0–8.16s，无掉速。
+- 对照：慢态只出现在旧默认 slots16384/SI8（free_after0、GPU free~300MiB）时；
+  改为 slots8192/SI4（free718MiB）之后连续多次长 soak（30波250s、40波331s、60波491s x2）
+  全部掉速未再现。**目前证据支持：留足Device余量（~700MiB）可避免该慢态**。
+- 当前默认自动profile（只设 STREAMED + VISIBLE_TOKENS(1m时)）无需任何 prefix/其他flag；
+  c8 1m 默认prefix reuse 480请求8.2分钟稳定 + c4/c2通过。

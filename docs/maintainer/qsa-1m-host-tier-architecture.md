@@ -381,3 +381,10 @@ Round 113 addendum — prefix reuse no longer requires --no-prefix-reuse:
   With prefix reuse ON (no --no-prefix-reuse): c8 1m auto profile 30 waves x8 = 240/240 (250.2s),
   explicit 8192/SI4 40 waves x8 = 320/320 (330.7s); c8 262k 10 waves 80/80; c4 1m 10 waves 40/40.
   slots16384+SI4/SI8 or 8192+SI8 OOMed; the combination 8192+SI4 is the fix.
+
+Round 114 addendum — slow regime no longer reproduced after headroom increase:
+- With slots8192/SI4 (free ~718 MiB), default prefix reuse: 60 waves x8 = 480/480 in 490.6 s with
+  an external 5 s GPU monitor (active samples all >=200 W) and, with no monitor or telemetry at
+  all (QSA_NO_TELEMETRY=1), another 60 waves x8 = 480/480 in 491.7 s (8.0–8.16 s/wave).
+- The earlier slow regime occurred only with the old 16384-slot/SI8 defaults (~300 MiB free).
+  Since lowering to 8192/SI4, many long soaks (30/40/60/60 waves) have not reproduced it.
