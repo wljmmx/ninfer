@@ -1529,3 +1529,15 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   这确认pager活跃延迟是rolling小窗口性能的关键修复之一，而不是window大小问题。
 - 仍有：c4/1m大上下文/更大window demand在hostpin sync与海量事务上仍会慢；需继续做协议级
   批量/双缓冲重构与长稳验证。
+
+## 84. round 77：清理kill测试残留的临时backing文件后复测window8192 demand仍>120s
+
+- 发现被kill的host-tier进程临时文件（`%TEMP%\ninfer_qsa_tier_*.bin`，DELETE_ON_CLOSE在强制结束前
+  仍占用）累计10个/21.2GB，使主机free physical从~19.4GB降到12.3GB、下一次startup升到37.1s；
+  确认相关ninfer-serve进程退出后清理了这些文件（removed=0因OS已回收，free恢复19.4GB）。
+- 在干净内存下重测c4/maxctx1m/visible1m/kv4,194,304/slots32768、4路约16k prompts、
+  window8192+demand+no-graph（包含round76 pager热轮询修复）：
+  startup12.54s（较37.1s恢复），但运行仍>120s未完成（吞吐日志仍~408tok/s），已kill。
+- 结论：round76的hot-pager修复能把8k/window1024 rolling小测从decode6–14恢复到83–114tok/s，
+  但不能解决更大window/1m配置下的根本瓶颈；大上下文需要真正的批量pager/双缓冲/epoch改造，
+  且测试后需确认killed server的临时backing文件被OS回收再测，避免误判。
