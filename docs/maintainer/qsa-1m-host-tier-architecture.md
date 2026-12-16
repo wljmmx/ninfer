@@ -407,3 +407,13 @@ Round 117 addendum — NINFER_QSA_STREAMED is controller-owned:
 - Also auto-raises NINFER_QSA_VISIBLE_TOKENS to min(max_context,1048576) when unset and
   max_context>262144 under a controller-enabled streamed scene. No-env auto@1m c8 8/8:
   n_blocks2097152, n_slots8192, anchor_slots4, leaf-host2640, streamed_device990.9 MiB.
+
+Round 118 fix — e2 is a scene where streamed stays off by default:
+- Native per-expert e2 artifacts skip the family QSA profile (apply_family_decode_defaults
+  returns early for per_expert_objects). Controller auto@262k had enabled streamed there,
+  causing console startup failure: "kv stream host pool: cudaHostAllocMapped failed" /
+  "kv stream device state: cudaMalloc slots failed". model_instance now sets
+  NINFER_QSA_STREAMED=0 by default for per-expert e2 before family defaults; explicit =1 still
+  overrides (e2+streamed with profile env was measured bad allocation, so not recommended).
+- Console-command verification on repo build: e2, maxctx262144, c4, chunk4096, rk4v4,
+  kv-capacity auto, wddm-evictable-budget, vision, no QSA env -> starts and listens.

@@ -2396,3 +2396,26 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   **无任何QSA env、auto、max_context=1048576、c8**：8/8成功；日志
   `n_blocks=2097152 n_slots=8192 anchor_slots=4 host_tiered=1 index2640(Q8) coarse660
   leaf_index_host2640 streamed_device990.9`。默认1m场景由控制器自动开启streamed。
+
+## 125. round 118：修复控制台启动报错（e2 场景不应默认启用 streamed）
+
+- **现象**：从 R:\infer-release\console 的控制台页面启动
+  `qwen4_35b_a3b_e2.ninfer`（max-context262144,c4,controller auto,kv-capacity auto,wddm...）
+  启动失败：
+  - 控制台launch/status日志：
+    `FATAL server failed during startup | kv stream host pool: cudaHostAllocMapped failed`；
+  - 本地复现同一命令行（改端口）：
+    `FATAL server failed during startup | kv stream device state: cudaMalloc slots failed` /
+    `bad allocation`（取决于当时内存状态）。
+- **原因**：e2 是 per-expert native artifact，`apply_family_decode_defaults()` 对
+  `per_expert_objects` 提前 return，**跳过 QSA auto profile**（host tier/Q8/COARSE/LEAF_HOST/
+  slots8192等）。而新的控制器默认对 auto+262k（≥128k）启用了 streamed → 没有 host tier，
+  走整块 pinned `KvStreamHostPool` / 小显存直接失败。q4native 不受影响（会走完整profile）。
+- **修复**：在 model_instance 检测到 `per_expert_objects`（e2）时，在调用 family defaults 前
+  `set_env_default("NINFER_QSA_STREAMED", "0")` → e2 场景默认回到 legacy paged QSA，不启用
+  streamed。显式 `NINFER_QSA_STREAMED=1` 仍可覆盖（实验用；本轮实测e2+streamed profile仍
+  bad allocation，不推荐）。
+- **验证**：用控制台 status 记录的完整命令行（e2, maxctx262144,c4,chunk4096,rk4v4,
+  kv-capacity auto, wddm-evictable-budget, vision），不带任何QSA env：启动成功，
+  `listening on http://127.0.0.1:<port> | model Qwen4-35B-A3B | auth disabled`。
+  q4native controller auto@262k 仍正常走 streamed（上轮验证不变）。

@@ -2878,6 +2878,12 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
             break;
         }
     }
+    // Native per-expert e2 artefacts skip the QSA streamed profile defaults (the family block
+    // returns early for them). Streaming QSA without that profile fails startup on e2
+    // ("kv stream host pool: cudaHostAllocMapped failed" / "kv stream device state: cudaMalloc
+    // slots failed"), so the e2 scene keeps the legacy paged QSA default. An explicit
+    // NINFER_QSA_STREAMED=1 still overrides this scene default for experiments.
+    if (per_expert_objects) set_env_default("NINFER_QSA_STREAMED", "0");
     apply_family_decode_defaults(options, plan.config().text, options.artifact_path,
                                  ggml_expert_banks, per_expert_objects);
     // port (sm_89): a resident MoE plan that cannot fit the card is a decision, not a crash. This

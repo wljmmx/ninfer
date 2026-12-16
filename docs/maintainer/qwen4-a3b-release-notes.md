@@ -443,6 +443,9 @@ This build ships the finished streamed QSA path. `NINFER_QSA_STREAMED` is now ow
 - auto enables streaming from 128k context, stable from 262k, performance from 64k; below the
   threshold the legacy paged QSA path stays active. `NINFER_QSA_STREAMED=0/1` remains an explicit
   override.
+- The native per-expert `e2` artifact is a scene where streamed QSA stays OFF by default (its
+  family profile skips the QSA defaults; the console-configured e2 launch now starts and listens).
+  `NINFER_QSA_STREAMED=1` still overrides for experiments.
 - When the controller enables streaming, the proven profile is automatic: host tier, Q8 index keys,
   coarse superblock hierarchy, host-leaf keys at >=4 lanes, 8192 stream slots + 4 state images at
   8 lanes. A max_context above 262k also raises the visible-token envelope to min(max_context,1m),
