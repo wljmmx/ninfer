@@ -36,6 +36,8 @@ struct KvStreamHostTier::Pager {
 
     void run() {
         constexpr int kSlots = 256;
+        std::uint64_t idle_spins = 0;
+        auto last_active = std::chrono::steady_clock::now();
         while (!stop.load(std::memory_order_relaxed)) {
             bool any = false;
             for (int i = 0; i < kSlots; ++i) {
@@ -50,10 +52,31 @@ struct KvStreamHostTier::Pager {
                 request->state = 2;
                 std::atomic_thread_fence(std::memory_order_seq_cst);
             }
+            if (any) {
+                idle_spins = 0;
+                last_active = std::chrono::steady_clock::now();
+                continue;
+            }
             // Ten tiers have independent pagers. An idle spin-wait steals CPU cores from the
-            // model/host-expert threads; back off to a short sleep when no mailbox is active.
-            if (!any)
-                std::this_thread::sleep_for(std::chrono::microseconds(tier->pager_idle_us_));
+            // model/host-expert threads; stay hot (yield) while work is arriving, and sleep only
+            // after a long quiet period. Sleeping 50us on Windows often quantizes to a millisecond
+            // and adds that latency to every layer/token handshake.
+            ++idle_spins;
+            if ((idle_spins & 1023U) == 0) {
+                const auto quiet = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - last_active).count();
+                if (quiet >= 500) {
+                    std::this_thread::sleep_for(
+                        std::chrono::microseconds(tier->pager_idle_us_));
+                    idle_spins = 0;
+                    continue;
+                }
+            }
+            if (idle_spins < 1000000ULL) {
+                std::this_thread::yield();
+            } else {
+                std::this_thread::yield();
+            }
         }
     }
 };

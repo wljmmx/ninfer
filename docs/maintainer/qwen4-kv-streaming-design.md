@@ -1512,3 +1512,20 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
     dirty跳过只读回写并未消除活跃pager/同步瓶颈（也可能受主机状态波动影响）；不能宣称改善。
 - 结论：dirty-bit是正确性无关的带宽优化与基础，真正的1m性能仍需协议级重构（双缓冲/批量
   pager/epoch）；本项不改变当前未达标的结论。
+
+## 83. round 76：pager改为“活跃热轮询 + 仅长空闲休眠”，修复Windows sleep量化导致的decode回退
+
+- 原因定位：round42起无请求直接 `sleep_for(pager_idle_sleep_us)`（50us/250us/10us）；Windows
+  scheduler通常把sleep量化为毫秒级，rolling/decode每个mailbox handshake因此额外等待~1ms，
+  造成8k window1024 demand decode从~90–104跌到6–14tok/s。
+- 新策略（`KvStreamHostTier::Pager::run`）：
+  - 有请求服务后重置 `last_active=steady_clock::now()`，继续连续轮询；
+  - 无请求时按 `yield()` 热轮询；每1024次检查一次经过时间，只有 quiet>=500ms 才
+    `sleep_for(pager_idle_us)`；
+  - 空闲退出sleep后继续hot轮询，不再每个请求间隔触发毫秒sleep。
+- 验证 c4/window1024/demand/no-graph、4路约7.3–8.6k prompts（同round47慢例）：
+  startup5.02s；4路全部8输出连贯；TTFT4.2–5.2s；total4.9–5.3s；
+  prefill5.46–6.86k tok/s；decode **83.3–113.8tok/s**（此前7–14）；prepare2.36–2.94ms。
+  这确认pager活跃延迟是rolling小窗口性能的关键修复之一，而不是window大小问题。
+- 仍有：c4/1m大上下文/更大window demand在hostpin sync与海量事务上仍会慢；需继续做协议级
+  批量/双缓冲重构与长稳验证。
