@@ -2775,3 +2775,20 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
 - 结论：单靠给DFlash补sink不能恢复性能；需要同时改engine调度，让多个lane在无progress owner
   的窗口同时保持已绑定Prefilling（或放宽merged尝试条件），然后才能验证本轮的sink代码。
   代码保留在提交cd83ffe26（默认路径未启用、不影响单路/现有c8）；release未重新打包，目标active。
+
+## 142. round 3：merged DFlash sink 确实被触发；短prompt成功，跨2048窗口的长prompt非法访存
+
+- 更正上节：加 `NINFER_MERGE_PROBE` 的 `[merge-state]` 诊断后计数，4k c8 在强制
+  `NINFER_PREFILL_BATCH_EXEC=1` + `NINFER_PREFILL_ADMIT_FIRST=1` 时 **merged=4** 且8/8 wall1.3s；
+  之前“merged=0”是未强制/未计数的组合，不能说明sink没跑。首次merge尝试时其他lane尚未
+  Prefilling（lane lifecycles为0），所以前几次仍报lane_count=1，之后同波形成batch。
+- 小上下文：c8/4k vision+dflash2（强制merge）8/8 **1.3s**、merged4，capture/consume路径工作。
+- 大上下文短prompt（max_context1m但prompt chars3000，约<2048 ring window，强制merge）：
+  **merged=8，8/8 wall4.4s**，无错误。说明batch特征捕获+逐row append的基础正确性通过。
+- 大上下文长prompt（chars33000，约8k tokens，需要ring wrap；强制merge）：
+  `merged=17` 后 **cudaErrorIllegalAddress**，位置
+  `src/ops/launcher/scaled_add.cu:30 CUDA_CHECK(cudaGetLastError())`；wave失败。
+  同配置单lane（不强制merge）长prompt可工作，因此问题集中在 merged 路径下长prompt的
+  drafter ring回绕/分块append或work buffer生命周期。下一步需定位scaled_add调用点（drafter
+  context / append path）和跨2048窗口时的buffer边界。当前sink只能用短prompt，未交付；
+  release未重新打包，目标active。

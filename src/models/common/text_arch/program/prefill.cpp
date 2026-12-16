@@ -379,6 +379,17 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
         lanes[lane_count++] = lane;
     }
     if (lane_count < 2) {
+        if (std::getenv("NINFER_MERGE_PROBE") != nullptr) {
+            for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+                const RequestControl& r = requests[lane];
+                std::fprintf(stderr,
+                             "[merge-state] lane=%u lifecycle=%d prefill=%d cursor=%u prompt=%u\n",
+                             lane, static_cast<int>(r.lifecycle), r.prefill ? 1 : 0,
+                             r.prefill ? r.prefill->cursor : 0U,
+                             r.prefill ? r.prefill->prompt_tokens : 0U);
+            }
+            std::fflush(stderr);
+        }
         reject("lane_count", lane_count, 0);
         return std::nullopt;
     }
