@@ -1950,3 +1950,36 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   c) 退到 low-bit screen + refine：Q4 full-resolution GPU key（c8仅1360MiB）取 top-M 候选，
      再用 host 上的 Q8 key 精排（需独立于512的M）。
 - 层级原型质量未达标（recall<99%），不接入默认路径；默认仍 BF16/Q8 flat。
+
+## 101. round 94：修正 coarse key 竞态 → 召回回到 98–99.8%；c16k 层级 PPL 反优于 flat（需更多验证）
+
+- **修正**：上一轮coarse key在 `(block&3)==3` 的warp里读取同launch其它CTA还没写完的3个leaf
+  key → 数据竞争/不确定（上一轮16k recall 77%就是这个假象）。现在在16-token superblock
+  末尾线程直接对 `a.ik`/`a.tail` 的**16个raw index projection**做均值（1/16）、bf16取舍、
+  用 `coarse_first=p-15` 的rope重新 `norm_rotate`，再做Q8量化；不再读其它leaf写。
+  （`prepare_kernel.cuh` `stream_coarse_index_keys_q8` 分支。）
+- **refine确定化**：候选数组从atomicAdd改为确定顺序 `i = coarse_rank*4 + child`（超界leaf
+  记 INT_MAX，键=0 永不入选）；refine kernel的最终 id 顺序现在固定。修正后两次相同dump
+  选择集合一致。
+- **召回（确定性coarse，c1 / 15924-token prompt / 与flat Q8 selection dumps比）**：
+  T1581尾 pass **97.78%**（min per-query 89.3%），前面 T2048 passes 99.78%/99.11%/98.84%，
+  更早的短visible pass 100%；不再出现77%。目标≥99%“平均”在later pass略低，仍非严格parity。
+- **PPL（streamed QSA、host-tier、rk4v4、wikitext00 65328 tok、context16384/stride8192）**：
+
+  | 配置 | PPL |
+  |---|---:|
+  | BF16 index flat | 7.701007 |
+  | Q8 index flat（两次相同） | 7.687510 |
+  | Q8 + COARSE 层级（确定性修正后两次相同） | **7.504789** |
+  | 同层级 env 但 context4096（跳过层级） | 8.063648 = Q8 flat 完全一致 |
+
+  - 意外：层级 selection（recall~98%，未严格parity）在 c16k PPL 上比 flat **低约2.4%**（更好）。
+    这是held-out PPL的单点结果，尚不能解释为一般性优势——可能是coarse平均抑制了长上下文
+    indexer的尖峰选择，也可能是实现/累积顺序差异；需要更多语料/上下文/Benchmark复核。
+  - 确定化前（atomic候选顺序）同配置 PPL 在 7.208–7.229 波动（3次）；确定化后 7.504789
+    两次稳定。说明最终id顺序会影响sparse GQA的FP累加 → 对PPL有可观影响；不能把7.2–7.5的
+    差异全部当成纯质量信号。
+- **显存**：coarse plane c8 660MiB仍与 leaf Q8 2640MiB同在device（原型）；要解决c8显存，下一步
+  必须把 leaf Q8 key 移到 host（仅refine候选按需读取），GPU只留 coarse 660MiB。
+- 现状：层级仍为 `NINFER_QSA_INDEX_COARSE=1` 实验路径，默认BF16/Q8 flat；质量/显存目标未
+  完成，不能称生产可用。

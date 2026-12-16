@@ -46,25 +46,23 @@ __global__ __launch_bounds__(256) void indexer_refine_kernel(
     }
     __shared__ int candidates[kRefineMaxCandidates];
     __shared__ float scores[kRefineMaxCandidates];
-    __shared__ int candidate_count;
     __shared__ IndexerRadixStorage radix;
-    if (tid == 0) candidate_count = 0;
-    __syncthreads();
     const auto* coarse = a.coarse_ids + std::int64_t(column) * a.selected;
-    for (int i = tid; i < coarse_count; i += Threads) {
-        const int superblock = coarse[i];
-        for (int child = 0; child < 4; ++child) {
-            const int leaf = superblock * 4 + child;
-            if (leaf >= leaf_visible) continue;
-            const int at = atomicAdd(&candidate_count, 1);
-            if (at < kRefineMaxCandidates) candidates[at] = leaf;
-        }
+    // Deterministic candidate order: i = coarse rank * 4 + child. Leaves past the visible prefix
+    // keep INT_MAX and get a zero selection key, so they can never outrank a real candidate.
+    const int count = coarse_count * 4;
+    for (int i = tid; i < count; i += Threads) {
+        const int leaf = coarse[i >> 2] * 4 + (i & 3);
+        candidates[i] = leaf < leaf_visible ? leaf : INT_MAX;
     }
     __syncthreads();
-    const int count = candidate_count;
     const __nv_bfloat16* q = a.query + std::int64_t(column) * 512;
     for (int index = warp; index < count; index += Warps) {
         const int leaf = candidates[index];
+        if (leaf == INT_MAX) {
+            if (lane == 0) scores[index] = 0.0F;
+            continue;
+        }
         const std::int64_t block =
             std::int64_t(a.table_rows[b]) * a.blocks_per_row + leaf;
         const float scale = a.key_scales[block];

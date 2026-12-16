@@ -94,25 +94,39 @@ __device__ __forceinline__ void prepare_raw(const PrepareArguments& a, int t, in
             if (lane == 0) a.stream_index_scales[block] = scale;
             if (a.stream_coarse_index_scales != nullptr &&
                 a.stream_coarse_index_keys_q8 != nullptr && (block & 3) == 3) {
-                // Every fourth leaf completes a 16-token superblock. Its coarse Q8 key is the mean
-                // of the four dequantized leaf keys, so a coarse dot product approximates the mean
-                // leaf score while using a quarter of the device memory.
-                __syncwarp();
-                float average[4];
+                // Every fourth leaf completes a 16-token superblock. Recompute the pooled
+                // representation directly from the 16 raw index projections: the other leaf keys
+                // belong to different CTAs of this same launch and may not be written yet.
+                const int coarse_first = p - 15;
+                const int coarse_slot = coarse_first < base ? a.slots[b] : 0;
+                float coarse_pooled[4]{};
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    float sum = 0.0F;
+                for (int j = 0; j < 16; ++j) {
+                    const int token = coarse_first + j;
+                    const auto* raw =
+                        token < base
+                            ? a.tail.at(0, token - (base - base % 4), coarse_slot)
+                            : a.ik + (std::int64_t(b) * a.tokens + token - base) * 128;
 #pragma unroll
-                    for (int leaf = 0; leaf < 4; ++leaf) {
-                        const std::int64_t from = block - leaf;
-                        sum += static_cast<float>(a.stream_index_keys_q8[from * 128 + lane + 32 * j]) *
-                               a.stream_index_scales[from];
-                    }
-                    average[j] = 0.25F * sum;
+                    for (int c = 0; c < 4; ++c)
+                        coarse_pooled[c] +=
+                            (1.0F / 16.0F) * __bfloat162float(raw[lane + 32 * c]);
                 }
+#pragma unroll
+                for (int c = 0; c < 4; ++c)
+                    coarse_pooled[c] =
+                        __bfloat162float(__float2bfloat16_rn(coarse_pooled[c]));
+                const float coarse_rho =
+                    coarse_first < base
+                        ? *a.first_rope.at(lane % 3, coarse_slot)
+                        : coordinate(a, coarse_first - base, b, lane % 3);
+                const float2 coarse_trig =
+                    prepare_sincos<BoundedPhase>(a.frequency[lane], coarse_rho);
+                norm_rotate<128>(coarse_pooled, a.wik, a.epsilon, coarse_trig, lane);
                 float coarse_amax = 0.0F;
 #pragma unroll
-                for (int j = 0; j < 4; ++j) coarse_amax = fmaxf(coarse_amax, fabsf(average[j]));
+                for (int c = 0; c < 4; ++c)
+                    coarse_amax = fmaxf(coarse_amax, fabsf(coarse_pooled[c]));
 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1)
                     coarse_amax = fmaxf(coarse_amax,
@@ -123,7 +137,7 @@ __device__ __forceinline__ void prepare_raw(const PrepareArguments& a, int t, in
                 auto* coarse = a.stream_coarse_index_keys_q8 + (block >> 2) * 128;
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const int q = __float2int_rn(average[j] * coarse_inv);
+                    const int q = __float2int_rn(coarse_pooled[j] * coarse_inv);
                     coarse[lane + 32 * j] =
                         static_cast<std::int8_t>(max(-127, min(127, q)));
                 }

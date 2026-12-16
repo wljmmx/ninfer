@@ -219,3 +219,15 @@ Round 93 addendum — coarse screen + leaf refine prototype and recall:
 - Conclusion: mean-of-4 coarse keys with a 512-superblock budget are not enough. Next: larger
   coarse candidate budget (separate from kIndexerSelectedMax=512), stronger coarse summaries, or
   low-bit full-resolution screen + Q8 host-key refinement.
+
+Round 94 addendum — race fix + deterministic refine + PPL:
+- The coarse key was racing with other CTAs' leaf-key writes. Now it is computed directly from the
+  16 raw index projections (mean, bf16, norm_rotate with the superblock's first rope) then Q8.
+  Candidate expansion is deterministic (rank*4+child, out-of-range leaf = INT_MAX/zero key).
+- Recall at 15.9k prompt is now 97.78–99.78% per pruned pass (min per-query 89.3%), not 77%.
+- PPL context16384/stride8192 wikitext00: BF16 7.701007, Q8 flat 7.687510 (stable twice),
+  Q8+COARSE 7.504789 (stable twice). At context4096 hierarchy is skipped and equals flat Q8
+  exactly (8.063648). The improvement is surprising and needs more corpora/benchmarks; id order
+  alone changed the atomic-order range (7.208–7.229) vs deterministic 7.504789.
+- Leaf Q8 keys are still on device in this prototype (coarse adds 660 MiB at c8); moving leaf keys
+  to host for candidate-only reads is required before c8 memory is addressed.
