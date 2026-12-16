@@ -627,6 +627,19 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
             static const bool stream_timing =
                 std::getenv("NINFER_QSA_STREAM_TIMING") != nullptr;
             cudaEvent_t resolve_begin = nullptr, resolve_mid = nullptr, resolve_end = nullptr;
+            const ops::QsaSparseGqaStreamCache stream_gqa{
+                stream_runtime->storage(),
+                stream_runtime->kv_heads(),
+                stream_layer->state->n_slots(),
+                stream_runtime->blocks_per_row(),
+                stream_layer->state->map().page_table,
+                stream_layer->state->slots(),
+                stream_layer->tiered()
+                    ? static_cast<const std::uint8_t*>(
+                          stream_layer->host_tier->window_device_base())
+                    : static_cast<const std::uint8_t*>(stream_layer->host->device_view()),
+            };
+            bool gqa_done = false;
             if (stream_layer->tiered()) {
                 if (qsa_tier_timing) (void)cudaEventRecord(qsa_tier_ev0, s);
                 if (tier_window_direct) {
@@ -654,8 +667,64 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                             static_cast<const std::int32_t*>(batch_view.valid_columns.data),
                             static_cast<const std::int32_t*>(batch_view.table_rows.data), width,
                             batch, stream_runtime->blocks_per_row(), selection_blocks, s);
-                        ops::detail::qsa::kv_stream_upload_missed_batch(
-                            *stream_layer->state, *stream_layer->host_tier, s);
+                        if (!ops::detail::qsa::kv_stream_resolver_overflow(*stream_layer->state,
+                                                                           s)) {
+                            ops::detail::qsa::kv_stream_upload_missed_batch(
+                                *stream_layer->state, *stream_layer->host_tier, s);
+                        } else {
+                            // One pass's selected-block union can exceed the device slot pool at
+                            // long context. Retry in single-row token groups and halve the group
+                            // whenever the resolver still overflows. Each accepted group is
+                            // uploaded and consumed by sparse GQA immediately, so the next group
+                            // may evict its slots.
+                            std::int32_t group = 256;
+                            for (int sb = 0; sb < batch; ++sb) {
+                                for (std::int32_t t0 = 0; t0 < width;) {
+                                    const std::int32_t len = std::min(group, width - t0);
+                                    Tensor q_sub =
+                                        prepared_query.slice(3, sb, 1).slice(2, t0, len);
+                                    Tensor gate_sub =
+                                        gated_query.slice(3, sb, 1).slice(2, t0, len);
+                                    Tensor out_sub =
+                                        attention.slice(3, sb, 1).slice(2, t0, len);
+                                    Tensor pos_sub = batch_view.positions.slice(1, sb, 1)
+                                                         .slice(0, t0, len);
+                                    Tensor valid_sub =
+                                        batch_view.valid_columns.slice(0, sb, 1);
+                                    Tensor rows_sub = batch_view.table_rows.slice(0, sb, 1);
+                                    Tensor ids_sub = selected.block_ids.slice(2, sb, 1)
+                                                         .slice(1, t0, len);
+                                    Tensor counts_sub = selected.block_counts.slice(1, sb, 1)
+                                                            .slice(0, t0, len);
+                                    ops::QsaBatchView sub_batch{pos_sub, valid_sub, rows_sub};
+                                    ops::QsaBlockSelection sub_selected{ids_sub, counts_sub};
+                                    ops::detail::qsa::kv_stream_resolve_qsa_serial(
+                                        stream_layer->state->map(),
+                                        static_cast<const std::int32_t*>(ids_sub.data),
+                                        static_cast<const std::int32_t*>(counts_sub.data),
+                                        static_cast<const std::int32_t*>(pos_sub.data),
+                                        static_cast<const std::int32_t*>(valid_sub.data),
+                                        static_cast<const std::int32_t*>(rows_sub.data), len, 1,
+                                        stream_runtime->blocks_per_row(), selection_blocks, s);
+                                    if (ops::detail::qsa::kv_stream_resolver_overflow(
+                                            *stream_layer->state, s)) {
+                                        if (len <= 64)
+                                            throw std::runtime_error(
+                                                "QSA demand resolver overflow even at a 64-query "
+                                                "group");
+                                        group = std::max<std::int32_t>(64, len / 2);
+                                        continue;
+                                    }
+                                    ops::detail::qsa::kv_stream_upload_missed_batch(
+                                        *stream_layer->state, *stream_layer->host_tier, s);
+                                    ops::qsa_sparse_gqa_streamed(
+                                        q_sub, gate_sub, stream_gqa, sub_batch, sub_selected,
+                                        gqa_envelope, work_, out_sub, execution);
+                                    t0 += len;
+                                }
+                            }
+                            gqa_done = true;
+                        }
                     } else {
                         ops::detail::qsa::kv_stream_resolve_qsa_host_step(
                             *stream_layer->state, *stream_layer->host_tier,
@@ -711,20 +780,10 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                     static_cast<const std::int32_t*>(batch_view.table_rows.data), width, batch,
                     stream_runtime->blocks_per_row(), selection_blocks, s);
             }
-            const ops::QsaSparseGqaStreamCache stream_gqa{
-                stream_runtime->storage(),
-                stream_runtime->kv_heads(),
-                stream_layer->state->n_slots(),
-                stream_runtime->blocks_per_row(),
-                stream_layer->state->map().page_table,
-                stream_layer->state->slots(),
-                stream_layer->tiered()
-                    ? static_cast<const std::uint8_t*>(
-                          stream_layer->host_tier->window_device_base())
-                    : static_cast<const std::uint8_t*>(stream_layer->host->device_view()),
-            };
-            ops::qsa_sparse_gqa_streamed(prepared_query, gated_query, stream_gqa, batch_view,
-                                         selected, gqa_envelope, work_, attention, execution);
+            if (!gqa_done) {
+                ops::qsa_sparse_gqa_streamed(prepared_query, gated_query, stream_gqa, batch_view,
+                                             selected, gqa_envelope, work_, attention, execution);
+            }
             if (qsa_tier_timing) (void)cudaEventRecord(qsa_tier_ev2, s);
         } else {
             ops::qsa_sparse_gqa(prepared_query, gated_query, main_cache, batch_view, selected,

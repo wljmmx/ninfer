@@ -151,6 +151,11 @@ void kv_stream_upload_missed_window_range(const KvStreamDeviceMap& map, std::int
 void kv_stream_upload_missed_batch(KvStreamDeviceState& state, KvStreamHostTier& host,
                                    cudaStream_t stream);
 
+// Synchronizes `stream` and returns whether the last resolver call overflowed the slot list.
+// The residency map is left unchanged on overflow, so the caller may retry the same queries in
+// smaller query groups.
+[[nodiscard]] bool kv_stream_resolver_overflow(KvStreamDeviceState& state, cudaStream_t stream);
+
 // Resolver + host-driven upload step for the Phase B host tier (same inputs as the legacy
 // kv_stream_resolve_qsa_step, but the miss list is consumed through kv_stream_upload_missed_host).
 void kv_stream_resolve_qsa_host_step(KvStreamDeviceState& state, KvStreamHostTier& host,

@@ -516,6 +516,12 @@ void kv_stream_upload_missed_batch(KvStreamDeviceState& state, KvStreamHostTier&
     }
 }
 
+bool kv_stream_resolver_overflow(KvStreamDeviceState& state, cudaStream_t stream) {
+    if (cudaStreamSynchronize(stream) != cudaSuccess)
+        throw std::runtime_error("kv stream resolver overflow check: synchronize failed");
+    return state.host_ctl()[3] != 0;
+}
+
 void kv_stream_resolve_qsa_host_step(KvStreamDeviceState& state, KvStreamHostTier& host,
                                      const std::int32_t* ids, const std::int32_t* counts,
                                      const std::int32_t* positions, const std::int32_t* valid,

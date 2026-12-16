@@ -317,3 +317,12 @@ Round 104 addendum — MTP draft tuning at the 4k gate:
 - Overall: most numeric targets now have passing points, but hour-scale soak and strict layer
   parity are still missing, the 1m real-text path needs chunk256 workaround, and all upgrades remain
   env opt-in. Goal left active; not production-ready.
+
+Round 105 addendum — adaptive demand-resolver fallback:
+- `kv_stream_resolver_overflow()` probes ctl[3] after a synchronized resolve. On overflow,
+  qsa_layer retries per single batch-row token group (start 256, halve down to 64 on further
+  overflow), using sliced contiguous views of query/gate/attention/positions/ids/counts and running
+  resolve → upload → sparse GQA for each group before advancing.
+- 927,469-token prompt, c1, 1m, Q8+COARSE device leaf, slots32768, default chunk2048 (no WINDOW):
+  succeeds, TTFT/total 4m9.1 s, prefill 3.73k tok/s, output `The` (b344…). The overflow no longer
+  aborts the default-chunk long prompt.

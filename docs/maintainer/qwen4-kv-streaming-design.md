@@ -2179,3 +2179,26 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   但仍有：小时级soak未做、严格单层/整层parity未完成（Q8 PPL+0.12%，层级PPL c16k反优但
   选择集合不同）、1m真实长文需chunk256的resolver workaround、以及所有新优化都是env开关
   而非默认——因此**不满足生产可用声明**，goal保持active。
+
+## 112. round 105（继续修复）：demand resolver overflow 自动分批 —— 默认 chunk2048 可跑 927k prompt
+
+- **修复**：`qsa_layer` 的 demand-paging 路径原来对 `width*batch` 个 queries 一次性
+  `kv_stream_resolve_qsa_serial`；当 selected-block union>n_slots 时
+  `kv_stream_upload_missed_batch` 抛 `resolver overflow`。现在：
+  1. 新 `kv_stream_resolver_overflow(state, stream)`（`kv_stream.h/.cu`）：同步后读
+     `host_ctl()[3]`，不抛异常；
+  2. 全量 resolve 后先探测 overflow。未溢出则走原路径；
+  3. 溢出则**按单 batch-row + token group 重试**：默认 group=256；group内构造
+     `prepared_query/gated_query/attention/positions/block_ids/block_counts/valid/table_rows`
+     的 sliced views（`Tensor::slice`，batch维切片后 dim2 token 连续），调 resolver（tokens=len,
+     batch=1），若还溢出则 group 减半（最小64）；成功后立即 `upload_missed_batch` +
+     `qsa_sparse_gqa_streamed` 处理该 group，再处理下一 group；`gqa_done` 跳过原单次全量GQA。
+     group间允许后组驱逐前组slots（前组已被消费）。
+  4. 主路径其它逻辑（direct/host-step/non-tiered）不变。
+- **验证**：927,469-token prompt、c1、1m、Q8+COARSE device-leaf、slots32768、host-tier auto、
+  **默认 `--prefill-chunk 2048`**、不设 WINDOW：**成功**。
+  TTFT/total **4m9.1s**、prefill **3.73k tok/s**（比之前 chunk256 的4m24.6s还快），
+  output `The` hash `b344d80e24a36799`。不再抛 resolver overflow。
+- 生效范围：目前先在 c1/batch=1（及 batch>1 按single-row group循环）的 demand branch 生效；
+  注意 group切片要求 query/gate/attention/positions/block_ids/block_counts/valid/table_rows
+  的维度语义（{D...,T,B} / {T,B,1,1} / {S,T,B,1} / {T,B,1,1}）。
