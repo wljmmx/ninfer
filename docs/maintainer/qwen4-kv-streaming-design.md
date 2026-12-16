@@ -2032,3 +2032,22 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   prefill状态有关，但**尚不能归因**于coarse/leaf-host内核。必须查清才能谈并发长稳。
 - 小结论：对用户交付配置，仍在实验开关下——c1用 device-leaf层级（或flat Q8）可保≥100 decode，
   c8 1m用 host-leaf层级可将prefill降到4–25s。长稳/偶发500、c2矩阵、完整parity仍未完成。
+
+## 104. round 97：HTTP500 疑似根因与规避 —— c8 显式设 `NINFER_STATE_IMAGE_DEVICE_SLOTS=8`
+
+- **线索**：`model_instance.cpp:2732` 对Qwen4家族 `set_env_default("NINFER_STATE_IMAGE_DEVICE_SLOTS","4")`，
+  所以 auto 模式即便 max_concurrency=8 也只有 **4 个 device state image（anchor_slots=4,
+  state_images=257,622,016B）**，8条lane的状态必须在device/host之间轮流驻留；失败点
+  (`prefill.cpp:1156-1163` zero-suffix reuse的 `sample_from_hidden(sequence.tail_hidden,...)`)
+  的 `tail_hidden` 正是 `state_images->continuation_hidden_slot(...)` 的view
+  (`sequence.cpp:543-546`)，当状态图被demote/refresh时可能出现无效view。这是一个与层级
+  调度时序相关的合理假设，但尚未代码级证明。
+- **验证**：在 c8 层级(COARSE+LEAF_HOST)运行时显式设 `NINFER_STATE_IMAGE_DEVICE_SLOTS=8`
+  （此时 `anchor_slots=8, state_images=515,244,032B`，GPU多花~245MiB；`streamed_device_mib`
+  的QSA部分不变仍是888.8(262k)/1503.8(1m)）：
+  - c8 **262k** 8×8k prompts：**连续2次 run 8/8 成功**（7.01–8.84s、6.83–9.00s）。
+  - c8 **1m** 8×8k prompts：**连续2次 run 8/8 成功**（7.81–9.86s、7.55–20.41s）。
+  - 之前不设时（默认4）：c8 1m和262k共出现过2次 4/8 HTTP500。设8后目前4/4 run无500。
+    仍需更多长稳验证，但这是第一个可复现的缓解杠杆。
+- **建议**：c8 并发时同时设 `NINFER_STATE_IMAGE_DEVICE_SLOTS=8`（配置层面，不需要改默认）。
+  也可以作为后续是否把Qwen4家族默认从4改8的依据（需要检查其它内存预算）。

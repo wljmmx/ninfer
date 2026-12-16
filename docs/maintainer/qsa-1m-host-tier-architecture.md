@@ -250,3 +250,13 @@ Round 96 addendum — more concurrency points:
   "sample_from_hidden requires BF16 [hidden,1]" at ~4.6 s, retry 8/8 (3.96–8.83 s); flat Q8
   control 8/8 (3.96–8.66 s). The intermittent 500 follows a tiny tail pass and remains
   unexplained — a blocker for concurrent-stability claims.
+
+Round 97 addendum — state-image count as the likely lever:
+- `model_instance.cpp` defaults `NINFER_STATE_IMAGE_DEVICE_SLOTS=4` for this family, so an 8-lane
+  c8 run has only 4 device state images (anchor_slots=4) and demotes/reloads states. The failing
+  zero-suffix path samples `sequence.tail_hidden`, which is a view of the state image's
+  continuation hidden slot — a plausible invalidation point.
+- Setting `NINFER_STATE_IMAGE_DEVICE_SLOTS=8` (anchor_slots=8, state_images 515 MB, +245 MiB):
+  c8 262k 8×8k two runs 8/8 (7.01–8.84 s, 6.83–9.00 s); c8 1m 8×8k two runs 8/8
+  (7.81–9.86 s, 7.55–20.41 s). No 500 in these 4 runs; prior default-4 runs had 2 failures.
+  Hypothesis supported but needs longer soak.
