@@ -93,7 +93,8 @@ void qsa_indexer_streamed(const Tensor& query, const QsaIndexerStreamCache& cach
                          detail::qsa::ViewValidation::aligned(cache.keys, 16),
                      "stream keys");
     if (cache.key_scales != nullptr)
-        stream_v.require(cache.key_bits == 4 || cache.key_bits == 8, "stream key bits");
+        stream_v.require(cache.key_bits == 4 || cache.key_bits == 8 || cache.key_bits == 1,
+                         "stream key bits");
     if (cache.key_scales != nullptr)
         stream_v.require(detail::qsa::ViewValidation::aligned(cache.key_scales, 4),
                          "stream key scales");

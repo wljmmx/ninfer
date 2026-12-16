@@ -80,7 +80,7 @@ struct PrepareArguments {
     // block in stream_index_scales (dequant = q*scale). Null keeps the BF16 plane above.
     std::int8_t* stream_index_keys_q8 = nullptr;
     float* stream_index_scales = nullptr;
-    int stream_index_bits = 0; // 0 = BF16, 8 = int8, 4 = packed int4
+    int stream_index_bits = 0; // 0 = BF16, 8 = int8, 4 = packed int4, 1 = float8 E4M3
     std::int64_t stream_blocks_per_row = 0;
     SparseGqaStreamLayout stream_layout{};
 };

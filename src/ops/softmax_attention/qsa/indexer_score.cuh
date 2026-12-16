@@ -2,18 +2,20 @@
 
 #include "ops/softmax_attention/qsa/indexer_arguments.cuh"
 #include "ops/common/cuda/mma.cuh"
+#include "ops/common/quant/fp8.cuh"
 
 namespace ninfer::ops::detail::qsa {
 
 __device__ __forceinline__ int indexer_swizzle(int row, int d) { return d ^ ((row & 7) << 3); }
 
 template <int QueryTile, bool VectorCache, bool Streamed = false, bool Quantized = false,
-          bool Quantized4 = false>
+          bool Quantized4 = false, bool QuantizedFp8 = false>
 __global__ __launch_bounds__((QueryTile > 16 ? QueryTile * 8 : 128)) void indexer_score_mma_kernel(
     const __grid_constant__ IndexerArguments a) {
     static_assert(QueryTile == 4 || QueryTile == 8 || QueryTile == 16 || QueryTile == 32);
     static_assert(!Quantized || Streamed);
     static_assert(!Quantized4 || Streamed);
+    static_assert(!QuantizedFp8 || Streamed);
     constexpr int Threads   = QueryTile > 16 ? QueryTile * 8 : 128;
     constexpr int KeyGroups = QueryTile > 16 ? 1 : 16 / QueryTile;
     constexpr int WarpKeys  = kIndexerKeyTile / KeyGroups;
@@ -68,6 +70,14 @@ __global__ __launch_bounds__((QueryTile > 16 ? QueryTile * 8 : 128)) void indexe
 #pragma unroll
                     for (int j = 0; j < 8; ++j)
                         dst[j] = __float2bfloat16_rn(static_cast<float>(src[j]) * scale);
+                } else if constexpr (QuantizedFp8) {
+                    const std::int64_t block =
+                        std::int64_t(a.table_rows[b]) * a.blocks_per_row + (g0 + row);
+                    const float scale = a.key_scales[block];
+                    const auto* src = a.keys + block * 128 + d;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        dst[j] = __float2bfloat16_rn(common::decode_e4m3(src[j]) * scale);
                 } else {
                     const auto* src = a.key_at<Streamed>(b, g0 + row) + d;
                     if constexpr (VectorCache)

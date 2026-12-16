@@ -25,6 +25,7 @@ int index_key_bits_enabled() {
         return value != nullptr && *value != '\0' && std::string(value) != "0";
     };
     if (on("NINFER_QSA_INDEX_Q4")) return 4;
+    if (on("NINFER_QSA_INDEX_FP8")) return 1;
     if (on("NINFER_QSA_INDEX_Q8")) return 8;
     return 0;
 }
@@ -77,7 +78,7 @@ QsaStreamLayerRuntime::QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_
           static_cast<std::int32_t>(n_blocks), n_slots, block_bytes)) {
     const int bits = index_key_bits_enabled();
     index_key_bits = static_cast<std::uint8_t>(bits);
-    const std::size_t per_block = bits == 0 ? (128U * 2U) : (bits == 8 ? 128U : 64U);
+    const std::size_t per_block = bits == 0 ? (128U * 2U) : (bits == 4 ? 64U : 128U);
     if (n_blocks > std::numeric_limits<std::size_t>::max() / per_block)
         throw std::overflow_error("QSA stream runtime: index-key plane is too large");
     const std::size_t bytes = static_cast<std::size_t>(n_blocks) * per_block;
@@ -186,7 +187,7 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                  double(indexed_layers) * double(n_blocks_) * double(block_bytes_) / 1048576.0,
                  double(indexed_layers) * double(n_slots_) * double(block_bytes_) / 1048576.0,
                  double(indexed_layers) * double(n_blocks_) *
-                     (index_bits == 0 ? 256.0 : (index_bits == 8 ? 132.0 : 80.0)) /
+                     (index_bits == 0 ? 256.0 : (index_bits == 4 ? 80.0 : 132.0)) /
                      1048576.0);
     if (host_tiered) {
         const auto mode = ninfer::controller_mode();
@@ -209,7 +210,8 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
             const std::uint64_t ns = static_cast<std::uint64_t>(n_slots_);
             const std::uint64_t index_unit = index_bits == 0
                                                  ? (128ULL * 2ULL)
-                                                 : (index_bits == 8 ? (128ULL + 4ULL) : (64ULL + 16ULL));
+                                                 : (index_bits == 4 ? (64ULL + 16ULL)
+                                                                    : (128ULL + 4ULL));
             const std::uint64_t per_layer = nb * index_unit + ns * block_bytes_ +
                                             nb * (2ULL * 4ULL) + ns * (3ULL * 4ULL);
             const std::uint64_t streamed_bytes = per_layer * indexed_layers;

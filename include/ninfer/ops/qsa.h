@@ -143,8 +143,8 @@ struct QsaPrepareStreamCache {
     // quantized values and this array holds one float scale per block (dequant = q * scale).
     // Null keeps the original BF16 streamed index-key plane.
     float* index_key_scales = nullptr;
-    // Quantized index-key width when index_key_scales is set: 8 (default) or 4. INT4 packs two
-    // signed nibbles per byte (even value in the low nibble).
+    // Quantized index-key format when index_key_scales is set: 8 (int8), 4 (packed int4, two
+    // signed nibbles per byte, even value in the low nibble), or 1 (float8 E4M3).
     std::uint8_t index_key_bits = 0;
     // Phase B host tier: when host_slot_table/host_window are set, host main KV writes target the
     // pinned window block mapped by host_slot_table[global]; missing entries skip the host write.
@@ -231,7 +231,7 @@ struct QsaIndexerStreamCache {
     const std::uint8_t* keys = nullptr;
     std::int64_t blocks_per_row = 0;
     const float* key_scales = nullptr;
-    // Quantized width used with key_scales: 8 (default) or 4 (two signed nibbles per byte).
+    // Quantized format used with key_scales: 8 (int8), 4 (packed int4), or 1 (float8 E4M3).
     std::uint8_t key_bits = 8;
 };
 

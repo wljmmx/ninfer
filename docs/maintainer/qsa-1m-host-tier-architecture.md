@@ -185,3 +185,12 @@ Round 89 addendum — quality gate:
   streamed_device 2444 MiB. c8 1m 8×8k repeat 11.4–21.4 s, but a preceding run hit a 119 s outlier;
   still occasionally slow. Q8 is the near-lossless candidate; Q4 remains an experimental opt-in and
   cannot be treated as parity.
+
+Round 90 addendum — FP8 E4M3 indexer tried and rejected:
+- Added experimental `NINFER_QSA_INDEX_FP8=1` (key_bits=1; 132 B/block, same as Q8). Per-block
+  amax/448-scaled E4M3 gave PPL 10.045252 (+24.7% vs BF16 8.053885) at context 4096/stride 2048.
+  Following the vLLM Qwen4 comment ("plain e4m3 without scales: Q and compressed K are RMSNormed
+  before quantization") and writing a direct E4M3 cast gave 9.481286 (+17.7%) — still bad.
+  Q8 int8 remains the only near-lossless format (8.063648, +0.12%).
+- Next lever is algorithmic hierarchy (HISA/LIGER-style coarse superblock screen + high-precision
+  key refinement), not lower-bit keys. FP8 stays opt-in only.

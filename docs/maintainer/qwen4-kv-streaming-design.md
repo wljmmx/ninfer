@@ -1851,3 +1851,25 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - **路线判断**：Q8是当前唯一“质量近无损”的压缩；但c8/1m需要再省约1.3GB，才可能用Q8。
   继续压缩Q4质量需要更好的量化（affine/asymmetric、importance-weighted等），或为Q8找
   其他显存来源（slots/maps/workspace、expert/权重布局）。在此之前1m的Q4速度不能作为交付。
+
+## 97. round 90：FP8 E4M3 indexer 实测（否定）——Q8 仍是唯一 near-lossless 方案
+
+- 动机：vLLM 的 Qwen4 QSA 实现有 `--attention-config.indexer_kv_dtype fp8`（其代码注释：
+  "Plain e4m3 without scales: Q and the compressed K are RMSNormed before quantization, and
+  the logits kernels dot fp8 x fp8 directly"）。于是新增实验开关
+  `NINFER_QSA_INDEX_FP8=1`（`key_bits=1`，128B/block + 1 float scale/block，同Q8大小），
+  prepare 写E4M3、indexer 的 `QuantizedFp8` 分支读E4M3再量化为BF16参与原BF16 MMA。
+- **PPL**（同一 4096/2048 wikitext00 门，streamed QSA + rk4v4）：
+  - 自建 per-block amax/448 scale 的 E4M3：**PPL 10.045252**（比BF16 +24.7%）——不可接受。
+  - 按 vLLM 注释的 "plain e4m3 无scale"（norm_rotate 后直接转E4M3，scale=1）：
+    **PPL 9.481286**（+17.7%）——仍不可接受。
+  - 对照：BF16 8.053885；Q8 int8-per-block 8.063648（+0.12%）；Q4 group32 8.407379（+4.4%）。
+  - 复跑第一次结果一致（10.045252）；`index_total_mib=1.3` 证实走的是FP8路径。
+- **结论**：至少在“只量化存储的K、query仍BF16”的这个实现里，E4M3（3-bit尾数、~6%相对
+  误差）会明显扰动 ReLU indexer 的 top-512；vLLM 同时把 Q/K 都转 FP8 并用 fp8×fp8 MMA，
+  其官方用法没有在本仓库复现出无损结果。**FP8 E4M3 不作为默认/交付；保留为
+  `NINFER_QSA_INDEX_FP8=1` 实验路径**（默认仍BF16）。
+- **路线更新**：既然 Q8 是唯一 near-lossless 压缩，而 c8/1m Q8 还差~1.3GiB，下一步不再
+  降bit，而走**算法层级索引**：HISA 式「粗层（pooled superblock）粗筛 + 原FP8/INT8 key
+  精排」两阶段（HISA arXiv:2603.28458；LIGER arXiv:2612.17562 的 low-bit screen + native
+  score refinement），或 Q4 只做粗筛、精排用高精度 key。先做候选召回率/PPL，再谈显存。

@@ -3,6 +3,7 @@
 #include "ops/softmax_attention/qsa/norm_rope.cuh"
 #include "ops/softmax_attention/qsa/prepare_arguments.cuh"
 #include "ops/softmax_attention/qsa/prepare_cache.cuh"
+#include "ops/common/quant/fp8.cuh"
 
 namespace ninfer::ops::detail::qsa {
 
@@ -65,6 +66,15 @@ __device__ __forceinline__ void prepare_raw(const PrepareArguments& a, int t, in
                 }
                 if (lane == 0) a.stream_index_scales[block * 4 + j] = scale;
             }
+        } else if (a.stream_index_scales != nullptr && a.stream_index_bits == 1) {
+            // vLLM's Qwen4 QSA path stores plain e4m3 without scales: both index queries and
+            // compressed keys are RMSNormed before the direct cast. The model's norm_rotate
+            // output is already normalized, so keep the scale at one.
+            auto* q8 = reinterpret_cast<std::uint8_t*>(a.stream_index_keys_q8) + block * 128;
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                q8[lane + 32 * j] = common::fp8_quant_code(pooled[j], 1.0F);
+            if (lane == 0) a.stream_index_scales[block] = 1.0F;
         } else if (a.stream_index_scales != nullptr) {
             float amax = 0.0F;
 #pragma unroll
