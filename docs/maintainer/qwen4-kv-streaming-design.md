@@ -1699,3 +1699,40 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   当前瓶颈证据转向GQA在1m geometry/n_slots较大时的异常变慢和overflow路径；下一步优先
   (1) 查清n_slots=32768 GQA为何比16384慢（WDDM/显存、slot分布、fallback计数），
   (2) 对overflow显式检测/拒绝，(3) 再做双缓冲/多region或eviction策略才有意义。
+
+## 92. round 85：1m 慢例根因＝QSA streamed 设备显存超额触发 WDDM 分页（n_slots 只是噪声）
+
+- **n_slots cliff 被复测否定**：同一脚本/参数顺序跑 24576→32768→24576→32768，结果
+  24576: 14–16.6s 然后 **117–156s**；32768: 33–55s 然后 **7.7–13s**。同样的slots既有快也有慢，
+  与slots无因果关系；round84的“cliff”只是当时的系统状态。fast/slow run的路径、blocks、vis序列
+  完全相同（全部 `direct=1` conservative，无hostpin/batch行）。
+- **WDDM 过载签名**：telemetry（每2s）在慢run显示 GPU utilization 99–100%、SM clock 2865MHz、
+  温度~38°C、功耗~100W、显存used≈24084MiB/total24564MiB、free≈55MiB、reserved≈426MiB；
+  一个CPU线程(%CPU≈1core)在等待；吞吐每30s才2048 tok（~409tok/s的“5s窗口”假象）。
+  与 `model_instance.cpp` 里既有的WDDM overcommit注释完全一致（“100% GPU at ~100 W, every
+  kernel stalled, prefill ~100x slower”）。快run同配置 GPU util 99%、clocks 2850MHz、显存
+  used≈24068MiB（有~500MiB余量）→ 7–8s完成。**是否触发WDDM换页由启动时剩余的几百MiB决定，
+  微小的系统占用变化就会翻转。**
+- **显存账（1m geometry, c4, 10层, window32768）**：
+  - `NINFER_DEVICE_PROBE=1`：construct start free 23036MiB；weights 19.8GiB加载后
+    **free 2175MiB**。
+  - `NINFER_DUMP_SEQUENCE_PLAN=1`：persistent 340.8MiB + **workspace 437.1MiB** = 777.9MiB；
+    tiered后的runtime reservation=**861.9MiB**（kv-tier device=903,738,368）。
+  - QsaStreamRuntime（`[qsa-stream]`）：BF16 index_keys 10×1048576×128×2 = **2560MiB**；
+    device slots 10×32768×2176 = **680MiB**；state maps≈80MiB → **约3320MiB**。
+  - 2175 − 861.9 = **1313MiB** 可用，但 QSA streamed 需要 3320MiB → **超额约2.0GiB**。
+    262k geometry 只有 index_keys 640MiB + slots 680MiB = 1320MiB，刚好压线，所以262k一直
+    能跑；1m 必然进入WDDM换页。**这就是1m慢例的根本原因，不是 pager/GQA kernel/索引计算本身。**
+  - 已在 QsaStreamRuntime 构造末尾加日志：
+    `[qsa-stream] streamed_device_mib=... free_after_mib=...`；free_after<512MiB时打印
+    WDDM paging WARNING。
+- **试过的临时办法（未采用）**：`NINFER_EXPERT_CACHE_MB=16000` 确实把 weights 从19.8GiB降到
+  2.62GiB、产生 device expert pool 15977MiB + host arena 6320MiB，free after weights=20348MiB，
+  减去 kv861/pool15977后剩约3430MiB可容QSA。但 ~900-token 4路 prompts 已经要4–14s（host
+  expert streaming代价），8k prompt跑到vis=2048后进程异常退出（客户端connection reset，log
+  无FATAL）；不可作为方案。`NINFER_BUDGET_EXPERT_MB=16000` 无效果。
+- **结论/下一步**：要让1m streamed QSA可用，必须把QSA streamed的设备占用从~3.3GB降到
+  ≤~1.3GB（或给权重/预算让出≥2GB）。最大杠杆是 index_keys 2.56GB：需要量化/压缩（INT8/FP4
+  等，逐块scale，indexer在加载tile时反量化再参加bf16 MMA；prepare写量化key）；其次是
+  slots/maps与workspace(437MiB)。在这些压缩落地前，任何pager/window/controller调参都
+  无法稳定避开WDDM；`slots`调小也可以短期释放显存但长期1m上下文会overflow。

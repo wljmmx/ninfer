@@ -169,6 +169,34 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                      static_cast<unsigned long long>(policy.large_geometry_window_cap_blocks),
                      policy.demand_paging ? 1 : 0, policy.pager_batch_blocks);
     }
+    {
+        // QSA streamed allocations live outside the persistent KV/StateImage layout the startup
+        // planner prices. On the 1m/c4 geometry (10 layers) the BF16 index-key plane alone is
+        // 2.5 GiB on top of a 24 GiB card already holding ~20 GiB of weights; report what is left
+        // so an overcommit is visible before WDDM starts paging the device pools back to host.
+        std::size_t free_device = 0, total_device = 0;
+        if (cudaMemGetInfo(&free_device, &total_device) == cudaSuccess) {
+            const std::uint64_t nb = static_cast<std::uint64_t>(n_blocks_);
+            const std::uint64_t ns = static_cast<std::uint64_t>(n_slots_);
+            const std::uint64_t per_layer = nb * (128ULL * 2ULL) + ns * block_bytes_ +
+                                            nb * (2ULL * 4ULL) + ns * (3ULL * 4ULL);
+            const std::uint64_t streamed_bytes = per_layer * indexed_layers;
+            std::fprintf(stderr,
+                         "[qsa-stream] streamed_device_mib=%.1f free_after_mib=%.1f"
+                         " (weights and runtime already resident)\n",
+                         static_cast<double>(streamed_bytes) / 1048576.0,
+                         static_cast<double>(free_device) / 1048576.0);
+            std::fflush(stderr);
+            if (free_device < (512ULL << 20)) {
+                std::fprintf(stderr,
+                             "[qsa-stream] WARNING: only %llu MiB device memory left after the "
+                             "streamed QSA allocation; WDDM paging of device pools (100%% GPU at "
+                             "~100 W, much slower prefill) is likely\n",
+                             static_cast<unsigned long long>(free_device >> 20));
+                std::fflush(stderr);
+            }
+        }
+    }
     // KvStreamDeviceState's constructor resets its map on the default stream. Do not let graph
     // capture or the compute stream race that first reset.
     if (cudaDeviceSynchronize() != cudaSuccess)

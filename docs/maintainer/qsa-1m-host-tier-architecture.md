@@ -128,3 +128,21 @@ Round 84 (2026-12-16) addendum — mapped miss-list batch pager, mailbox removed
   6–9s; 32768 -> 38–48s）。同时 `NINFER_QSA_VISIBLE_TOKENS=1m` 下 use pass_visible for the
   indexer envelope（dynenv）把 indexer 从30–38ms降到~1–4ms，4x8k 1m geometry 从超时到
   38–48s完成，但仍未达7–8k prefill目标。下一步是查GQA/n_slots与overflow host-fallback。
+
+Round 85 correction — 1m slow case = WDDM overcommit, not n_slots/GQA:
+- Repeating slots 24576/32768 in sequence gave slow and fast runs for BOTH values (24576 117–156s
+  then later fast; 32768 33–55s then 7.7–13s). The round-84 “n_slots cliff” was system-state noise.
+- Device memory account at 1m/c4: after 19.8GiB weights only 2175 MiB free (NINFER_DEVICE_PROBE);
+  kv runtime reservation 861.9 MiB (persistent 340.8 + workspace 437.1 etc) leaves ~1313 MiB,
+  while `QsaStreamRuntime` allocates ~3320 MiB: index_keys BF16 2560 MiB + slots 680 MiB + maps
+  ~80 MiB. That is ~2 GiB over the card. Slow runs show GPU util 99%, ~100 W, ~2865 MHz, memory.used
+  ~24084/24564 MiB with free ~55 MiB: textbook WDDM paging. Fast runs are the same code with
+  ~500 MiB leftover. 262k geometry only needs ~1320 MiB -> usually fits, which is why it worked.
+- `NINFER_EXPERT_CACHE_MB=16000` frees device memory (weights 2.62GiB + pool 15977 + host arena 6320)
+  but the host-expert streaming cost made ~900-token 4-lane prompts 4–14 s and an 8k run aborted;
+  not adopted. `NINFER_BUDGET_EXPERT_MB` had no effect on this artifact path.
+- Next required step: shrink streamed QSA device footprint by ≥2 GiB, primarily the index-key plane
+  (quantize/pack INT8/FP4 with per-block scale, dequant in the indexer tile load). Host-tier
+  window/pager/controller tuning cannot stabilize 1m while the streams themselves overcommit VRAM.
+- Added `[qsa-stream] streamed_device_mib=... free_after_mib=...` logging plus a WDDM-paging
+  warning when post-allocation free device memory is below 512 MiB.
