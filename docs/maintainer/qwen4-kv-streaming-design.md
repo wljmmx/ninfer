@@ -1915,3 +1915,38 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   coarse key 目前**尚未被 indexer 使用**（只构造与分配）；下一步：coarse 粗筛（用现有
   streamed indexer 把 positions 调整成 superblock 可见数 / blocks_per_row=superblocks_per_row）
   + 候选内leaf精排，先测候选召回率/PPL，再接入主路径。
+
+## 100. round 93：层级索引「粗筛 + 精排」原型与召回实测（尚未达标，需更强粗筛或更大候选预算）
+
+- **实现**（都在 `NINFER_QSA_INDEX_COARSE=1` 实验路径下，默认off）：
+  - `QsaIndexerStreamCache` 增加 `coarse_keys/coarse_scales` 与 `visible_shift`；
+    `IndexerArguments::visible()` 支持 shift=2（superblock 可见数=ceil(leaf_blocks/4)）。
+  - `qsa_indexer_streamed`：当 `max_visible` 的 superblock 数 > selected（确实会剪枝）时：
+    1) 复用 flat indexer 打分/选择 coarse key（`blocks_per_row/4`、`visible_shift=2`、
+       envelope.max_visible_tokens/4、selected 512），把 top-512 superblock id 写到 out；
+    2) 调 `launch_indexer_refine`（新 `indexer_refine.cuh`）：每个 query 一个 256-thread block，
+       最多把 512×4=2048 个候选 leaf 从 coarse 展开（过滤掉 ≥leaf_visible 的）；每 warp 一个候选，
+       用原 Q8 leaf key 计算 `sum_h ReLU(dot(q_h, dequant(k)))`（key 先 `__float2bfloat16_rn`，
+       与 indexer_score 的bf16 tile一致），再做 `indexer_select_topk<8>` 出最终 top-512。
+  - 若 `max_visible/16 <= selected`（不会剪枝）直接走 flat leaf indexer（不再过coarse），
+    保证短/中上下文与 flat Q8 完全一致（c1 4k smoke 恢复正常 hash 6e76…）。
+- **召回实测**（c1, Q8, max_new1, host-tier window1024, 对比 flat Q8 selection dumps 的
+  各自 count 内 id 集合；`recall = |∩| / count_sum`）：
+
+  | 场景 | 剪枝 pass | 结果 |
+  |---|---|---|
+  | maxctx8192, prompt 3717 tok（coarse 233<512，全选） | — | 跳过层级，与 flat 完全一致（经skip） |
+  | maxctx16384, prompt 9281 tok | T1082 尾段等 | **recall 98.49%**（min 92.4%） |
+  | maxctx32768, prompt 15924 tok | T1581/T5/T2 | **recall 76.9–78.3%**（min 64.5%） |
+  | 2-leaf coarse（8-token superblock）@9281 tok | T1082 等 | **recall 46.6–80.5%**，更差，已回退为4-leaf |
+
+  （9k 时 coarse superblock 总数为 580，top-512 保留了 88% 的 superblock，所以98.5%是
+  “近全选”的假象；16k 时 996 个里选512，recall 掉到77%。）
+- **结论**：mean-of-4-leaf 的 coarse key + top-512 superblock 预算**不够**；top-512 的 leaf 会
+  分布在被平均分压低的 superblock 里。需要以下之一（下一步）：
+  a) 更大的 coarse 候选预算（S=1024 或更多）：kIndexerSelectedMax 是512且 finish 的
+     register 数组随它增长，不能直接改大；需要单独的 coarse 粗筛/选择路径；
+  b) 更强的粗筛摘要：superblock 内多样化代表 / 均值+最大值复合分 / 组归一化后再平均；
+  c) 退到 low-bit screen + refine：Q4 full-resolution GPU key（c8仅1360MiB）取 top-M 候选，
+     再用 host 上的 Q8 key 精排（需独立于512的M）。
+- 层级原型质量未达标（recall<99%），不接入默认路径；默认仍 BF16/Q8 flat。

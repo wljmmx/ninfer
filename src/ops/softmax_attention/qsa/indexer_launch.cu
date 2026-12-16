@@ -1,6 +1,7 @@
 #include "ninfer/ops/qsa.h"
 #include "ops/softmax_attention/qsa/indexer_score.cuh"
 #include "ops/softmax_attention/qsa/indexer_select.cuh"
+#include "ops/softmax_attention/qsa/indexer_refine.cuh"
 
 namespace ninfer::ops::detail::qsa {
 namespace {
@@ -124,6 +125,7 @@ void launch_indexer_streamed(const Tensor& query, const QsaIndexerStreamCache& c
     a.blocks_per_row = cache.blocks_per_row;
     a.key_scales     = cache.key_scales;
     a.key_bits       = cache.key_bits;
+    a.visible_shift  = cache.visible_shift;
     const bool quantized = cache.key_scales != nullptr;
     // Public validation requires a 16-byte-aligned Device pointer and the direct layout has a
     // 256-byte block stride, so every key row is a valid 16-byte cp.async source.
@@ -145,6 +147,29 @@ void launch_indexer_streamed(const Tensor& query, const QsaIndexerStreamCache& c
             <<<select_workers, 256, 0, execution.stream>>>(a);
         launch_finish<kIndexerPartition>(a, a.width * a.batch, execution);
     }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_indexer_refine(const Tensor& query, const QsaIndexerStreamCache& cache,
+                           const QsaBatchView& batch, int selected, QsaBlockSelection& out,
+                           DeviceExecutionView execution) {
+    const auto i32 = [](const Tensor& t) { return static_cast<const std::int32_t*>(t.data); };
+    IndexerRefineArguments a{};
+    a.query          = static_cast<const __nv_bfloat16*>(query.data);
+    a.keys           = cache.keys;
+    a.key_scales     = cache.key_scales;
+    a.positions      = i32(batch.positions);
+    a.valid          = i32(batch.valid_columns);
+    a.table_rows     = i32(batch.table_rows);
+    a.coarse_ids     = static_cast<const std::int32_t*>(out.block_ids.data);
+    a.out_ids        = static_cast<std::int32_t*>(out.block_ids.data);
+    a.counts         = static_cast<std::int32_t*>(out.block_counts.data);
+    a.tokens         = query.ne[2];
+    a.batch          = query.ne[3];
+    a.selected       = selected;
+    a.blocks_per_row = cache.blocks_per_row;
+    const int columns = a.tokens * a.batch;
+    indexer_refine_kernel<256><<<columns, 256, 0, execution.stream>>>(a);
     CUDA_CHECK(cudaGetLastError());
 }
 } // namespace ninfer::ops::detail::qsa

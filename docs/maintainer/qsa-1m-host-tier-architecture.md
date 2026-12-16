@@ -208,3 +208,14 @@ Round 92 addendum — coarse superblock keys built:
   when leaf `block&3==3` the warp averages the four dequantized leaf keys and Q8-quantizes the
   mean into the coarse slot. c4/4k Q8+COARSE smoke is identical hashes to Q8; not yet consumed by
   the indexer (next: coarse screen + leaf refinement).
+
+Round 93 addendum — coarse screen + leaf refine prototype and recall:
+- `indexer_refine.cuh` scores up to 2048 leaf candidates (512 coarse superblocks x 4) with the
+  original Q8 leaf keys and radix-selects top-512; hierarchy is skipped (flat leaf path) when
+  max coarse visible <= selected.
+- Recall vs flat Q8 selection (c1, count-normalized id set overlap): 9.3k-token prompt 98.49%
+  (but coarse visible 580, top-512 keeps 88% — nearly all); 15.9k-token prompt only 76.9–78.3%
+  (min 64.5%). A 2-leaf coarse variant was much worse (46.6–80.5% at 9.3k) and was reverted.
+- Conclusion: mean-of-4 coarse keys with a 512-superblock budget are not enough. Next: larger
+  coarse candidate budget (separate from kIndexerSelectedMax=512), stronger coarse summaries, or
+  low-bit full-resolution screen + Q8 host-key refinement.

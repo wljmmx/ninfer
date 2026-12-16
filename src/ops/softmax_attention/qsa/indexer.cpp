@@ -8,6 +8,9 @@ void launch_indexer_streamed(const Tensor& query, const QsaIndexerStreamCache& c
                              const QsaBatchView& batch, IndexerPlan plan,
                              const IndexerWorkspace& scratch, QsaBlockSelection& out,
                              DeviceExecutionView execution);
+void launch_indexer_refine(const Tensor& query, const QsaIndexerStreamCache& cache,
+                           const QsaBatchView& batch, int selected, QsaBlockSelection& out,
+                           DeviceExecutionView execution);
 }
 namespace {
 constexpr detail::qsa::ViewValidation v{"qsa_indexer"};
@@ -112,6 +115,26 @@ void qsa_indexer_streamed(const Tensor& query, const QsaIndexerStreamCache& cach
             stream_v.require(!stream_v.overlap(*dst, *src), "output/input overlap");
     stream_v.require(selected == static_cast<int>(envelope.selected_blocks),
                      "block-id width agrees with the envelope's selected blocks");
+    const std::uint32_t coarse_visible_max = (envelope.max_visible_tokens + 15) / 16;
+    if ((cache.coarse_keys != nullptr || cache.coarse_scales != nullptr) &&
+        coarse_visible_max > static_cast<std::uint32_t>(selected)) {
+        stream_v.require(cache.coarse_keys != nullptr && cache.coarse_scales != nullptr &&
+                             cache.key_scales != nullptr && cache.key_bits == 8 &&
+                             cache.visible_shift == 0 && (cache.blocks_per_row & 3) == 0,
+                         "hierarchical index cache");
+        QsaIndexerStreamCache coarse{};
+        coarse.keys           = cache.coarse_keys;
+        coarse.blocks_per_row = cache.blocks_per_row / 4;
+        coarse.key_scales     = cache.coarse_scales;
+        coarse.key_bits       = 8;
+        coarse.visible_shift  = 2;
+        const QsaIndexerExecutionEnvelope coarse_envelope{
+            static_cast<std::uint32_t>(envelope.max_visible_tokens / 4),
+            envelope.selected_blocks};
+        qsa_indexer_streamed(query, coarse, batch, coarse_envelope, workspace, out, execution);
+        detail::qsa::launch_indexer_refine(query, cache, batch, selected, out, execution);
+        return;
+    }
     const auto plan    = detail::qsa::indexer_plan(tokens, rows, envelope.max_visible_tokens,
                                                    selected);
     auto scope         = workspace.scope();

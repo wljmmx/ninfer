@@ -23,6 +23,8 @@ struct IndexerArguments {
     const float* key_scales = nullptr;
     // Quantized key format used with key_scales: 8 (int8), 4 (packed int4), or 1 (float8 E4M3).
     int key_bits = 8;
+    // 0 = leaf blocks (4 tokens); 2 = superblocks (ceil(leaf blocks / 4)) used by the coarse pass.
+    int visible_shift = 0;
 
     __device__ std::int64_t column(int slot) const {
         return begin + slot % width + std::int64_t(slot / width) * tokens;
@@ -30,7 +32,13 @@ struct IndexerArguments {
 
     __device__ int visible(int slot) const {
         const int t = begin + slot % width, b = slot / width;
-        return t < valid[b] ? (positions[t + std::int64_t(b) * tokens] + 1) / 4 : 0;
+        if (t >= valid[b]) return 0;
+        int blocks = (positions[t + std::int64_t(b) * tokens] + 1) / 4;
+        if (visible_shift > 0) {
+            const int round = (1 << visible_shift) - 1;
+            blocks           = (blocks + round) >> visible_shift;
+        }
+        return blocks;
     }
 
     __device__ const __nv_bfloat16* key(int b, int g) const {

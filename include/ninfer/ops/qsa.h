@@ -237,6 +237,14 @@ struct QsaIndexerStreamCache {
     const float* key_scales = nullptr;
     // Quantized format used with key_scales: 8 (int8), 4 (packed int4), or 1 (float8 E4M3).
     std::uint8_t key_bits = 8;
+    // Optional two-level screening: Q8 superblock keys (one per four leaf blocks). Non-null
+    // enables coarse superblock screening followed by exact leaf refinement of the candidates;
+    // the leaf cache then has to be int8 (key_bits == 8).
+    const std::uint8_t* coarse_keys = nullptr;
+    const float* coarse_scales = nullptr;
+    // Indexer visible-block granularity shift: 0 = leaf block (default), 2 = superblock
+    // (ceil(leaf blocks / 4)). Only internal coarse calls set this.
+    int visible_shift = 0;
 };
 
 void qsa_indexer_streamed(const Tensor& index_query, const QsaIndexerStreamCache& cache,

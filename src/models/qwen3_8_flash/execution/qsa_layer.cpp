@@ -574,6 +574,8 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
             };
             stream_index.key_scales = stream_layer->index_key_scales;
             stream_index.key_bits = stream_layer->index_key_bits;
+            stream_index.coarse_keys = stream_layer->index_coarse_keys;
+            stream_index.coarse_scales = stream_layer->index_coarse_scales;
             ops::qsa_indexer_streamed(prepared_index_query, stream_index, batch_view,
                                       indexer_envelope, work_, selected, execution);
         } else {
