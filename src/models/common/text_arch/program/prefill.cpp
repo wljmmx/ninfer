@@ -590,7 +590,7 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
     }
     execution::PrefillBatchPass pass{ids, positions, rope, valid, kv_rows, src, dst, ple_slots,
                                      width, rows_n};
-    if (dflash_sink) {
+    if (dflash_sink && std::getenv("NINFER_DFLASH_BATCH_NO_CAPTURE") == nullptr) {
         pass.dflash_sink = &*dflash_sink;
         auto* append_state = &*dflash_append_state;
         pass.dflash_consume = [append_state](const Tensor& features, const Tensor& positions,

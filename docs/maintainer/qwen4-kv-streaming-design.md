@@ -2816,3 +2816,14 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
   不是 pack-native context 自身能直接抓到的同步错误。
 - 仍需区分是dflash merge sink引入的越界还是generic merged prefill+streamed QSA长prompt本来就会越界；
   下一步可禁用consume做对照/对work arena做canary。当前未修复，release未打包，目标active。
+
+## 145. round 6：禁用 DFlash capture/consume 后 merged 长 prompt 仍崩溃 → 通用 merged 路径问题
+- prefill.cpp 加诊断开关 `NINFER_DFLASH_BATCH_NO_CAPTURE`：设后仍允许 dflash merged与512-row cap，
+  但不挂 `pass.dflash_sink`/`dflash_consume`（不执行我们的DFlash capture/consume代码）。
+- 强制merged（NINFER_PREFILL_BATCH_EXEC=1 + ADMIT_FIRST=1）、c8/1m vision+dflash2长prompt：
+  `merged=15`，wave 60.8s后 **0/8成功**，错误变为
+  `src/ops/rmsnorm/launch.cu:219 CUDA_CHECK(cudaGetLastError()) failed: cudaErrorIllegalAddress`。
+  即完全禁用DFlash sink后，merged长prompt依然异步非法访存（只是报到点又漂移到rmsnorm）。
+  因此根因不在pack-native特征捕获/append代码，而是generic merged prefill + streamed QSA的
+  长prompt/短矩形(512)多次chunk路径（与QSA state/reserve或kernel边界有关），需要单独修
+  generic merged，原sink目标暂被这个前置bug阻塞；release未重新打包，目标保持active。
