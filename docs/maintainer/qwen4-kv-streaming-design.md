@@ -2680,3 +2680,13 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   其余同上（chunk2048、auto profile slots4096/active2/SI2、`--vision --spec dflash2 --draft-tokens 12`）：
   90s wave 超时，只有1个请求完成（TTFT 1m6.0s）；free_after仍0。说明慢态不是这些eviction flags
   引起，也不是它们能修的；默认console参数可保留。
+
+## 137. round 133：300s宽容超时的soak第1波仍未完成
+
+- c8/1m vision+dflash2，auto profile（active2/SI2/slots4096/chunk2048），8-wave脚本把每波
+  timeout从180s放宽到300s：**wave1到300s仍未完成8/8**，只完成4个（约21:01:42到21:05:22），
+  TTFT分别约1m30s、4m14s、4m17s等；之后脚本中止并结束engine。
+- throughput 5s仍显示 `prefill 409.x tok/s (2048 tok) | running 2 (prefill 2)`；即高context+
+  vision+dflash2下的慢态不是“再等久一点”即可变成可用：单prompt prefill从~1.5k tok/s跌到
+  ~410tok/s。此窗口之前40.3s的wave属于更快GPU窗口，不能作为稳定交付依据。
+- 因此当前配置不满足“稳定可用”，release不能以此打包为通过；目标保持active。
