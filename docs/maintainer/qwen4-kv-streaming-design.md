@@ -2137,3 +2137,22 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   用量的方法）。这也说明之前的并发500（sample_from_hidden）与本次 pinned exhaustion 是
   不同的故障；SI=8 后的 4 次 run + 本次 10 波无500。
 - 该 soak 仅~3分钟/80请求，不是小时级；下一步继续20+波/更长时间并测不同prompt混合。
+
+## 110. round 103：`--no-prefix-reuse` 下 c2/c4/c8 1m soak 全过（c8 20波160请求 / 327s）
+
+- 同一 soak 脚本/配置（1m geometry、Q8+COARSE+LEAF_HOST+SI8+host-tier auto+no-graph，
+  `--no-prefix-reuse`，每波并发发送 CHARS=33000 的 prompts、max_new=8）：
+
+  | 并发 | 波数×请求 | 结果 | 每波墙钟 | 总时长 |
+  |---|---|---|---|---|
+  | c2 | 10×2=20 | **20/20成功** | 2.08–2.47s | 26.5s |
+  | c4 | 10×4=40 | **40/40成功** | 3.99–4.70s | 46.4s |
+  | c8 | 20×8=160 | **160/160成功** | 17.4–19.0s | 326.9s |
+
+  - 加上上轮 c8 10波80请求，`--no-prefix-reuse` 后累计 c8 **240/240**、c2 20/20、c4 40/40
+    全部成功；无HTTP500、无pinned exhaustion、无server崩溃。
+  - 提示词长度约7.5–9k tokens/请求；1m是 max_context/visible 几何，不是每请求1m文本。
+- **长稳结论（暂时）**：在 `--no-prefix-reuse` 下，单进程连续数百请求的c2/c4/c8 1m soak
+  通过，是迄今最好的稳定性证据（c8 5.5分钟连续）。仍未做小时级/多样混合请求。
+- 仍缺：MTP≥200（MTP3 189；DFlash2 k6 268已过）、完整单层/整层数值parity、小时级soak、
+  1m真实长文默认chunk的resolver分批修复。

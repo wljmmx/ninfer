@@ -303,3 +303,10 @@ Round 102 addendum — c8 soak and prefix reuse:
 - With `--no-prefix-reuse`: 10 waves x 8 = 80 requests all succeeded in 190.5 s
   (17.9–19.2 s per wave, faster than the 30 s prefix-reuse waves). Recommended for c8 long runs.
   Still only a 3-minute soak, not hourly evidence.
+
+Round 103 addendum — multi-concurrency soak (no-prefix-reuse):
+- c2 10 waves x2 = 20/20 (26.5 s, 2.08–2.47 s/wave); c4 10x4 = 40/40 (46.4 s, ~4 s/wave);
+  c8 20x8 = 160/160 (326.9 s, 17.4–19.0 s/wave). With the earlier c8 10-wave run, c8 is 240/240
+  since no-prefix-reuse. No HTTP500, no pinned exhaustion, no server death.
+- Prompts are ~7.5–9k tokens each; 1m is the max-context geometry, not per-request text length.
+- Still pending: hour-scale/diverse-request soak, MTP≥200, strict layer parity, batched resolver.
