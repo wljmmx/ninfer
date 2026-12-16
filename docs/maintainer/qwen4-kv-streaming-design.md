@@ -1635,3 +1635,67 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - 结论：auto/performance的host-tier1m16k A/B仍受主机内存/temp backing/调度路径（batch vs
   mid_capture）交互影响；需要更严格控制变量的测试（同一主机free、固定temp清理、固定window/
   demand/idle、记录prefill路径/served）后再判定。当前不下performance不可用的定论。
+
+## 91. round 84：协议级第一步——mapped miss-list 批量 pager + 动态 prefill indexer envelope
+
+用户决策仍是继续1m目标、不降低门槛。本轮把 demand paging 从“每CTA mailbox + 后台pager线程”
+改为“mapped miss-list 批量 pager”，并重做了1m慢例的证据定位。
+
+- **mapped miss-list 批量 pager**（`kv_stream.{h,cu}`、`kv_stream_host_tier.{h,cpp}`、
+  `qsa_layer.cpp`）：
+  - `KvStreamDeviceState` 的 `ctl`/`miss_block`/`miss_slot` 改为 `cudaHostAllocMapped`，GPU
+    resolver写、host同步后直接读，不再 `cudaMemcpy`。
+  - 删除256个 `KvStreamPageRequest` mailbox、`kv_stream_upload_missed_window_demand` 和
+    `KvStreamHostTier::Pager` 线程；host-tier回到单调度线程。
+  - 新 `kv_stream_upload_missed_batch`：stream sync 一次 → 读 mapped miss list → 按
+    `pager_batch_blocks` 分批 `pin_blocks` → 每批一次 `kv_stream_upload_missed_window_range`
+    kernel → `record_window_release`。新增 range kernel是原window kernel的 `[first,count)` 版本。
+  - 事件 fence：`record_window_release(cudaStream_t)` 记录在最后读取window的kernel之后，
+    `pin_blocks` 仅在需要淘汰时 `wait_window_release`，不再每层 `cudaStreamSynchronize`。
+    `KvStreamHostTier` 新增 `window_release_` event、`slot_guard_`/`pin_epoch_`，删除
+    `tier_window_dirty` 状态与旧的每层sync判定。
+  - **发现并修复正确性bug**：批量 `pin_block` 在window满（或free零散）时可能把本批刚pin进去的
+    块当victim淘汰，导致upload/attention读到-1映射。修复为pin前一次性reserve所需free slots，
+    显式淘汰victim并跳过本批已映射块（`slot_guard_`）；`upload_blocks_to_device` 也改走
+    `pin_blocks`。新增单测：full-window incoming batch 含已映射成员不得被同批pin淘汰；mapped
+    miss list 16 misses / 4-block window跨4个batch的range upload + host view可读 + overflow
+    拒绝。
+  - 控制器三档策略同步改为新协议：`stable` demand=0 batch_blocks=1；`auto` demand=1
+    batch_blocks=8192；`performance` demand=1 batch_blocks=16384（`qsa-policy`日志改为
+    `batch_blocks=`）；旧 `pager_idle_sleep_us/prefetch_blocks` 字段删除。
+- **8k/c4/window1024 demand复测**（maxctx16384, slots4096, no-graph, host-tier）：
+  4路输出全部连贯；TTFT 3.4–4.6s、prefill 7.2–7.7k、decode 115–129。此前同脚本run
+  restart同窗口为TTFT3.9–5.2s/prefill5.75–6.77k/decode74–114。修完上述pin bug后连续
+  run均正常；该档小幅改善，不代表1m。
+- **1m慢例再定位（重要修正）**：c4/maxctx1m/visible1m（`NINFER_QSA_VISIBLE_TOKENS=1048576`）
+  + slots32768 + window8192 的4路~16k prompts 在 `[qsa-host-prepare] direct=1` 的conservative
+  静态路径上运行，日志blocks=2048→8192逐档增长，**并没有走demand/mailbox**；`qsa-t`显示
+  `gpu gqa`（包含了resolver+upload+GQA整段）120–245ms/layer，而 `gpu idx` 仅0.6ms。
+  因此此前“根因=逐mailbox/逐block pager”的判断不完整，至少这个慢例不是pager线程造成的。
+- **动态 prefill indexer envelope（再次试验，保留）**：`qsa_layer` 在 `pass_visible>=width` 时
+  把 `QsaIndexerExecutionEnvelope.max_visible_tokens` 从固定1m/262k改为pass_visible（decode/
+  异常小visible回退capacity）。短上下文4k smoke 4路hash与基线一致（74eca…/5d16…/5e28…/6e76…）。
+  1m geometry 8k prompt（slots32768/window1024）下 `gpu idx` 从30–38ms降到~1–4ms；
+  4路从“每pass约30s、超时”变为37.7–48.0s完成（prefill 680–891tok/s）。仍远慢于16k ctx的
+  7.4k tok/s，不达标。
+- **新的主嫌疑：n_slots与GQA**：同配置 dynenv、window32768、1m geometry 4×8k 下，
+  `slots=16384` → TTFT 5.75–8.65s；`slots=24576` → 6.29–8.65s；`slots=32768` →
+  37.7–48.0s。`qsa-tier-t` 把resolver+upload与GQA分开：resolve+upload avg~1.2ms，GQA随
+  visible增长（vis2048→~14–28ms、4096→~66–162ms、6144→~140–166、8192→~165–167；两次
+  timing运行略有差异）。host侧gqa段也观察到~125–153ms（含batch sync/等待，需继续拆）。
+  推测与GPU内存/WDDM换页或slot分布有关，尚未定论；这解释了为什么window/限流策略一直
+  调不动这个慢例。`slots=4096`（1m geometry）前面很快但在最后batch=2小pass上
+  `cudaErrorIllegalAddress`：resolver miss超过slot容量时 `ctl[3]=1`，conservative路径未检查
+  overflow，随后GQA读 `slot<0` 的host fallback（window基址按global索引越界）。这是既有的
+  overflow正确性缺口，需在下一轮显式检查/拒绝并探明n_slots阈值。
+- **evidence artifacts**（repo `.temp/qsa_stream/`，ignored）：`c4_batch_window1024_8k_*`、
+  `c4_batch_window1024_8k_run4_*.log`、`c4_1m8k_window1024_dynenv*_summary.log`、
+  `c4_1m8k_dynenv_window32768_summary.log`、`c4_1m8k_dynenv_slots{16384,24576,4096}_summary.log`、
+  `c4_1m8k_window1024_dynenv_hostgqa_summary.log`、`timing`相关full log。
+- **诊断开关**：`NINFER_QSA_TIER_TIMING`（tiered resolve+upload / GQA分段时间）、
+  `NINFER_QSA_SEL_STATS`（indexer counts统计，会额外sync）、`NINFER_QSA_HOST_TIER_STATS`
+  的prepare行增加`w= b= vis=`。仅诊断，默认off。
+- **结论**：批量pager修好并去掉了后台线程/mailbox，8k rolling改善；但1m16k仍未达，
+  当前瓶颈证据转向GQA在1m geometry/n_slots较大时的异常变慢和overflow路径；下一步优先
+  (1) 查清n_slots=32768 GQA为何比16384慢（WDDM/显存、slot分布、fallback计数），
+  (2) 对overflow显式检测/拒绝，(3) 再做双缓冲/多region或eviction策略才有意义。

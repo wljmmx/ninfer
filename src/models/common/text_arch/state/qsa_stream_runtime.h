@@ -30,7 +30,6 @@ struct QsaStreamLayerRuntime {
     std::unique_ptr<ops::detail::qsa::KvStreamHostTier> host_tier;
     std::unique_ptr<ops::detail::qsa::KvStreamDeviceState> state;
     std::uint8_t* index_keys = nullptr;
-    bool tier_window_dirty = false;
     [[nodiscard]] bool tiered() const noexcept { return host_tier != nullptr; }
 };
 

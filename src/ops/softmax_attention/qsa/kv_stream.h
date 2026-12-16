@@ -10,7 +10,6 @@
 namespace ninfer::ops::detail::qsa {
 
 class KvStreamHostTier;
-struct KvStreamPageRequest;
 
 struct KvStreamDeviceMap {
     std::int32_t* page_table = nullptr; // [n_blocks] block -> slot, or -1
@@ -102,10 +101,18 @@ public:
     [[nodiscard]] const std::uint8_t* slots() const noexcept { return slots_; }
     [[nodiscard]] std::int32_t n_slots() const noexcept { return map_.n_slots; }
     [[nodiscard]] std::uint64_t block_bytes() const noexcept { return block_bytes_; }
+    // Host views of the mapped-pinned miss list and control block. Valid after the stream has
+    // synchronized; the resolver writes them from the device view in map().
+    [[nodiscard]] const std::int32_t* host_ctl() const noexcept { return ctl_host_; }
+    [[nodiscard]] const std::int32_t* host_miss_block() const noexcept { return miss_block_host_; }
+    [[nodiscard]] const std::int32_t* host_miss_slot() const noexcept { return miss_slot_host_; }
     void reset(cudaStream_t stream = nullptr);
 
 private:
     KvStreamDeviceMap map_{};
+    std::int32_t* ctl_host_ = nullptr;
+    std::int32_t* miss_block_host_ = nullptr;
+    std::int32_t* miss_slot_host_ = nullptr;
     std::uint8_t* slots_ = nullptr;
     std::uint64_t block_bytes_ = 0;
 };
@@ -127,16 +134,22 @@ void kv_stream_upload_missed_window(const KvStreamDeviceMap& map,
                                     std::uint8_t* device_slots, std::uint64_t block_bytes,
                                     cudaStream_t stream);
 
-// Demand-paging variant: when a miss block is not currently mapped, the CTA asks the CPU pager
-// via its mapped mailbox to pin it (and evict/flush a victim), then copies from the new slot.
-// No host stream synchronization or miss-list readback is involved. page_requests must point to
-// at least min(n_slots,256) mailboxes; the upload grid is capped to that many CTAs.
-void kv_stream_upload_missed_window_demand(const KvStreamDeviceMap& map,
-                                           const std::int32_t* host_slot_table,
-                                           const std::uint8_t* host_window_device,
-                                           KvStreamPageRequest* page_requests,
-                                           std::uint8_t* device_slots, std::uint64_t block_bytes,
-                                           cudaStream_t stream);
+// Range upload through the pinned window: copies miss entries [first, first+count) using the
+// host slot table. count < 0 means the whole list (first ignored), the direct/pre-pinned path.
+void kv_stream_upload_missed_window_range(const KvStreamDeviceMap& map, std::int32_t first,
+                                          std::int32_t count,
+                                          const std::int32_t* host_slot_table,
+                                          const std::uint8_t* host_window_device,
+                                          std::uint8_t* device_slots, std::uint64_t block_bytes,
+                                          cudaStream_t stream);
+
+// Mapped miss-list batch pager (the demand path). Synchronizes the stream once, reads the
+// resolver's miss list from mapped pinned memory, pins each batch into the host window and
+// launches one upload-range kernel per batch. Slots are reused only after the previous batch's
+// window-release event (recorded on `stream` by the tier) completes. Leaves device slots valid
+// for the sparse-GQA launch that follows on `stream`; throws on resolver overflow.
+void kv_stream_upload_missed_batch(KvStreamDeviceState& state, KvStreamHostTier& host,
+                                   cudaStream_t stream);
 
 // Resolver + host-driven upload step for the Phase B host tier (same inputs as the legacy
 // kv_stream_resolve_qsa_step, but the miss list is consumed through kv_stream_upload_missed_host).

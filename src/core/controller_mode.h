@@ -232,19 +232,19 @@ controller_residency_policy(ControllerMode mode) noexcept {
 }
 
 // KV-stream host-tier rolling/demand-paging controls follow the same deployment mode.
-//   stable       conservative bounded pinned window, synchronous host-driven misses (no pager)
-//                and slower idle polling: correctness/predictability over throughput.
-//   auto         balanced pinned window; demand paging on for rolling misses; medium idle backoff.
-//   performance large pinned window under the measured ~4GiB physical budget, demand paging on,
-//                and tight pager idle backoff so mailbox latency stays low.
-// Environment overrides (NINFER_QSA_HOST_TIER_WINDOW / _DEMAND / _PAGER_IDLE_US) remain explicit
+//   stable       conservative bounded pinned window and host-driven misses only (no batch pager):
+//                correctness/predictability over throughput.
+//   auto         balanced pinned window; the mapped miss-list batch pager handles rolling misses
+//                in moderate (8192-block) transactions.
+//   performance large pinned window under the measured ~4GiB physical budget, demand paging on
+//                with the largest (16384-block) batch transactions.
+// Environment overrides (NINFER_QSA_HOST_TIER_WINDOW / _DEMAND / _BATCH_BLOCKS) remain explicit
 // operator channels for experiments.
 struct QsaHostTierControllerPolicy {
     std::uint64_t window_cap_blocks                = 131072;
     std::uint64_t large_geometry_window_cap_blocks = 32768;
     bool          demand_paging                    = true;
-    std::uint32_t pager_idle_sleep_us              = 50;
-    std::uint32_t pager_prefetch_blocks            = 2;
+    std::uint32_t pager_batch_blocks               = 8192;
 };
 
 [[nodiscard]] inline constexpr QsaHostTierControllerPolicy
@@ -252,17 +252,14 @@ qsa_host_tier_policy(ControllerMode mode) noexcept {
     switch (mode) {
     case ControllerMode::Stable:
         return {.window_cap_blocks = 65536, .large_geometry_window_cap_blocks = 65536,
-                .demand_paging = false, .pager_idle_sleep_us = 250,
-                .pager_prefetch_blocks = 1};
+                .demand_paging = false, .pager_batch_blocks = 1};
     case ControllerMode::Performance:
         return {.window_cap_blocks = 131072, .large_geometry_window_cap_blocks = 131072,
-                .demand_paging = true, .pager_idle_sleep_us = 10,
-                .pager_prefetch_blocks = 2};
+                .demand_paging = true, .pager_batch_blocks = 16384};
     case ControllerMode::Auto: break;
     }
     return {.window_cap_blocks = 131072, .large_geometry_window_cap_blocks = 32768,
-            .demand_paging = true, .pager_idle_sleep_us = 50,
-            .pager_prefetch_blocks = 2};
+            .demand_paging = true, .pager_batch_blocks = 8192};
 }
 
 } // namespace ninfer

@@ -104,6 +104,28 @@ int main() {
         }
         if (!threw) return fail("upload batch exceeding window must be rejected");
         cudaFree(device_slots);
+
+        // A full-window pin batch that contains an already-mapped block must never evict that
+        // block to make room for another member of the same batch (its mapping would vanish
+        // before the prepare/upload kernel reads it).
+        {
+            constexpr std::uint64_t n2 = 8, bytes2 = 16, window2 = 4;
+            KvStreamHostTier t2(n2, bytes2, window2);
+            for (std::uint64_t b = 0; b < n2; ++b) {
+                const auto p = pattern(b, bytes2);
+                t2.write_backing_block(b, p.data());
+            }
+            for (std::uint64_t b = 0; b < window2; ++b) (void)t2.pin_block(b);
+            const std::uint64_t batch[3] = {0, 4, 5};
+            t2.pin_blocks(batch, 3);
+            if (t2.slot_of(0) < 0) return fail("batch pin evicted an already mapped member");
+            const auto p0 = pattern(0, bytes2);
+            if (std::memcmp(t2.window_block(static_cast<std::uint64_t>(t2.slot_of(0))),
+                            p0.data(), bytes2) != 0)
+                return fail("batch pin lost mapped member contents");
+            if (t2.slot_of(4) < 0 || t2.slot_of(5) < 0) return fail("batch pin missing new members");
+        }
+
         std::cout << "QSA stream host tier: PASS\n";
         return 0;
     } catch (const std::exception& e) {

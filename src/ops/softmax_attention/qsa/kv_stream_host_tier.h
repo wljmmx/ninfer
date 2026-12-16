@@ -2,20 +2,10 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
+#include <vector>
 #include <cuda_runtime.h>
 
 namespace ninfer::ops::detail::qsa {
-
-// One per-CTA host paging mailbox in mapped pinned memory. GPU upload workers set block and
-// state=1, then spin until the CPU pager writes slot and state=2. state returns to 0 after the
-// worker consumed the response. The host pager thread polls all mailboxes.
-struct KvStreamPageRequest {
-    volatile std::int32_t state;
-    volatile std::int32_t block;
-    volatile std::int32_t slot;
-    volatile std::int32_t reserved;
-};
 
 // Phase A scaffold for the 1m host-KV architecture.
 //
@@ -26,9 +16,12 @@ struct KvStreamPageRequest {
 //   * a bounded pinned/UVA working window (window_blocks x block_bytes), plus
 //   * a global block -> window slot table and its device mirror.
 //
-// It is deliberately not wired into prepare/upload/sparse kernels yet.  Those callers still
-// need device-staged prepare and host-driven upload; the class is the first testable Phase A
-// building block (mapping, eviction/flush, device table publication).
+// Demand paging is a batch protocol owned by the single scheduling thread: the GPU resolver
+// writes its miss list into mapped pinned memory, the host reads it after one stream
+// synchronization, pins the misses in batches, and one upload-range kernel per batch copies
+// them into the device slots. A window-release CUDA event guards slot reuse: host pinning must
+// only evict a victim after the last kernel that read the window has completed. The old
+// per-block CTA mailbox / background pager thread is gone.
 class KvStreamHostTier {
 public:
     KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_bytes,
@@ -58,14 +51,20 @@ public:
     [[nodiscard]] const std::uint8_t* window_block(std::uint64_t slot) const noexcept;
     [[nodiscard]] const std::uint8_t* window_device_base() const noexcept;
     [[nodiscard]] const std::int32_t* device_slot_table() const noexcept;
-    [[nodiscard]] KvStreamPageRequest* page_requests_device() const noexcept {
-        return requests_device_;
-    }
     [[nodiscard]] bool demand_paging_enabled() const noexcept { return demand_enabled_; }
+    [[nodiscard]] std::uint32_t pager_batch_blocks() const noexcept {
+        return pager_batch_blocks_;
+    }
 
     // Ensure global is in the pinned window.  A victim is flushed to its backing block and its
     // table entry is cleared; the requested block is copied from backing into the window.
     [[nodiscard]] std::int32_t pin_block(std::uint64_t global);
+    // Pin an arbitrary batch of distinct blocks. If the window does not have enough free slots
+    // the previous upload kernels must have released the slots: wait for the recorded
+    // window-release event (or synchronize `stream` when no event was recorded yet) before
+    // evicting victims. This is the host side of the mapped miss-list batch pager.
+    void pin_blocks(const std::uint64_t* globals, std::size_t count,
+                    cudaStream_t stream = nullptr);
     [[nodiscard]] std::int32_t slot_of(std::uint64_t global) const noexcept;
     void mark_dirty_global(std::uint64_t global) noexcept;
     [[nodiscard]] std::uint64_t free_slots() const noexcept {
@@ -78,6 +77,12 @@ public:
 
     // Copy the CPU slot table to the device mirror used by future streamed kernels.
     void publish_mapping();
+
+    // Window-release fence. Record after the last kernel that reads this tier's pinned window;
+    // wait before host pinning needs to evict a mapped slot. Both are host-thread calls; the
+    // event belongs to one stream and the caller must use that same stream throughout.
+    void record_window_release(cudaStream_t stream);
+    void wait_window_release(cudaStream_t stream);
 
     // Phase B helper: host-driven upload of selected blocks into device slots.  Each global block
     // is pinned (evicting/flushing a window victim if needed), then an async H2D copy is queued
@@ -92,7 +97,6 @@ public:
     void write_backing_block(std::uint64_t global, const std::uint8_t* bytes);
 
 private:
-    struct Pager;
     [[nodiscard]] std::uint32_t allocate_slot();
     void release_slot(std::uint32_t slot);
     void reset();
@@ -112,12 +116,15 @@ private:
     std::uint8_t* slot_dirty_ = nullptr;
     std::uint64_t clock_ = 0;
     std::uint64_t pinned_count_ = 0;
-    KvStreamPageRequest* requests_host_ = nullptr;
-    KvStreamPageRequest* requests_device_ = nullptr;
-    std::unique_ptr<Pager> pager_;
     bool demand_enabled_ = false;
-    std::uint32_t pager_idle_us_ = 50;
-    std::uint32_t pager_prefetch_blocks_ = 1;
+    std::uint32_t pager_batch_blocks_ = 8192;
+    cudaEvent_t window_release_ = nullptr;
+    bool window_release_pending_ = false;
+    // Slot-protection marks for a single pin_blocks() call: a victim chosen while making room
+    // must never be a block of the same incoming batch (that block would silently lose its
+    // mapping before the upload kernel reads it).
+    std::vector<std::uint64_t> slot_guard_;
+    std::uint64_t pin_epoch_ = 0;
 };
 
 } // namespace ninfer::ops::detail::qsa

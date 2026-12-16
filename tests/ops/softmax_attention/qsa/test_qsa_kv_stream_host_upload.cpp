@@ -121,6 +121,68 @@ int main() {
         }
         cudaFree(d_pos); cudaFree(d_valid); cudaFree(d_rows); cudaFree(d_ids); cudaFree(d_counts);
 
+        // Mapped miss-list batch pager: 16 misses through a 4-block window exercises four
+        // upload-range batches. Later pins evict slots from earlier batches, which is legal only
+        // after the tier's recorded window-release event has completed.
+        {
+            constexpr std::uint64_t nb = 16, ns = 16, w = 4, bb = 64;
+            KvStreamDeviceState bstate(static_cast<std::int32_t>(nb),
+                                       static_cast<std::int32_t>(ns), bb);
+            KvStreamHostTier bh(nb, bb, w);
+            for (std::uint64_t b = 0; b < nb; ++b) {
+                const auto p = pattern(b + 100, bb);
+                bh.write_backing_block(b, p.data());
+            }
+            if (cudaMemset(bstate.slots(), 0xa5, ns * bb) != cudaSuccess)
+                return fail("batch slot init");
+            std::int32_t ctl[8]{};
+            ctl[0] = 1;
+            ctl[2] = 16;
+            ctl[3] = 0;
+            std::vector<std::int32_t> mb(16), ms(16);
+            for (int i = 0; i < 16; ++i) {
+                mb[static_cast<std::size_t>(i)] = 15 - i;
+                ms[static_cast<std::size_t>(i)] = i;
+            }
+            const auto bmap = bstate.map();
+            if (cudaMemcpy(bmap.ctl, ctl, sizeof(ctl), cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(bmap.miss_block, mb.data(), mb.size() * 4, cudaMemcpyHostToDevice) !=
+                    cudaSuccess ||
+                cudaMemcpy(bmap.miss_slot, ms.data(), ms.size() * 4, cudaMemcpyHostToDevice) !=
+                    cudaSuccess)
+                return fail("batch miss-list setup");
+            kv_stream_upload_missed_batch(bstate, bh, 0);
+            std::vector<std::uint8_t> batch_got(ns * bb);
+            if (cudaMemcpy(batch_got.data(), bstate.slots(), batch_got.size(),
+                           cudaMemcpyDeviceToHost) != cudaSuccess)
+                return fail("batch slots download");
+            for (int i = 0; i < 16; ++i) {
+                const auto p = pattern(100 + 15 - i, bb);
+                if (std::memcmp(batch_got.data() + std::size_t(i) * bb, p.data(), bb) != 0)
+                    return fail("batch uploaded slot contents");
+            }
+            // The host view of the mapped control block must observe the device-side writes.
+            if (bstate.host_miss_block()[0] != 15 || bstate.host_ctl()[2] != 16)
+                return fail("mapped miss-list host view");
+            // Zero misses records a release point and returns.
+            ctl[2] = 0;
+            ctl[3] = 0;
+            if (cudaMemcpy(bmap.ctl, ctl, sizeof(ctl), cudaMemcpyHostToDevice) != cudaSuccess)
+                return fail("batch zero ctl");
+            kv_stream_upload_missed_batch(bstate, bh, 0);
+            // Resolver overflow must be rejected before any host pinning/copy.
+            ctl[3] = 1;
+            if (cudaMemcpy(bmap.ctl, ctl, sizeof(ctl), cudaMemcpyHostToDevice) != cudaSuccess)
+                return fail("batch overflow ctl");
+            bool batch_threw = false;
+            try {
+                kv_stream_upload_missed_batch(bstate, bh, 0);
+            } catch (const std::runtime_error&) {
+                batch_threw = true;
+            }
+            if (!batch_threw) return fail("batch overflow must throw");
+        }
+
         std::cout << "QSA kv stream host upload: PASS\n";
         return 0;
     } catch (const std::exception& e) {

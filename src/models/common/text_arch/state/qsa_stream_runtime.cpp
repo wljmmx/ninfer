@@ -163,12 +163,11 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
         const auto policy = ninfer::qsa_host_tier_policy(mode);
         std::fprintf(stderr,
                      "[qsa-policy] controller=%s window_cap=%llu large_cap=%llu "
-                     "demand=%d pager_idle_us=%u prefetch_blocks=%u\n",
+                     "demand=%d batch_blocks=%u\n",
                      ninfer::controller_mode_name(mode),
                      static_cast<unsigned long long>(policy.window_cap_blocks),
                      static_cast<unsigned long long>(policy.large_geometry_window_cap_blocks),
-                     policy.demand_paging ? 1 : 0, policy.pager_idle_sleep_us,
-                     policy.pager_prefetch_blocks);
+                     policy.demand_paging ? 1 : 0, policy.pager_batch_blocks);
     }
     // KvStreamDeviceState's constructor resets its map on the default stream. Do not let graph
     // capture or the compute stream race that first reset.

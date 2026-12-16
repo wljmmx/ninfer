@@ -12,83 +12,17 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <limits>
 #include <new>
-#include <mutex>
 #include <stdexcept>
-#include <thread>
 #include <utility>
 #include <vector>
 
 namespace ninfer::ops::detail::qsa {
-
-struct KvStreamHostTier::Pager {
-    KvStreamHostTier* tier = nullptr;
-    std::recursive_mutex mutex;
-    std::atomic<bool> stop{false};
-    std::thread worker;
-    std::uint64_t served = 0;
-
-    void run() {
-        constexpr int kSlots = 256;
-        std::uint64_t idle_spins = 0;
-        auto last_active = std::chrono::steady_clock::now();
-        while (!stop.load(std::memory_order_relaxed)) {
-            bool any = false;
-            for (int i = 0; i < kSlots; ++i) {
-                volatile KvStreamPageRequest* request = &tier->requests_host_[i];
-                if (request->state != 1) continue;
-                any = true;
-                const std::int32_t block = request->block;
-                std::int32_t slot = -1;
-                const std::uint32_t prefetch =
-                    static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                        tier->pager_prefetch_blocks_, tier->window_blocks_));
-                for (std::uint32_t d = 0; d < prefetch; ++d) {
-                    const std::uint64_t b = static_cast<std::uint64_t>(block) + d;
-                    if (b >= tier->n_blocks_) break;
-                    const std::int32_t s = tier->pin_block(b);
-                    if (d == 0) slot = s;
-                }
-                request->slot = slot;
-                ++served;
-                std::atomic_thread_fence(std::memory_order_seq_cst);
-                request->state = 2;
-                std::atomic_thread_fence(std::memory_order_seq_cst);
-            }
-            if (any) {
-                idle_spins = 0;
-                last_active = std::chrono::steady_clock::now();
-                continue;
-            }
-            // Ten tiers have independent pagers. An idle spin-wait steals CPU cores from the
-            // model/host-expert threads; stay hot (yield) while work is arriving, and sleep only
-            // after a long quiet period. Sleeping 50us on Windows often quantizes to a millisecond
-            // and adds that latency to every layer/token handshake.
-            ++idle_spins;
-            if ((idle_spins & 1023U) == 0) {
-                const auto quiet = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - last_active).count();
-                if (quiet >= 500) {
-                    std::this_thread::sleep_for(
-                        std::chrono::microseconds(tier->pager_idle_us_));
-                    idle_spins = 0;
-                    continue;
-                }
-            }
-            if (idle_spins < 1000000ULL) {
-                std::this_thread::yield();
-            } else {
-                std::this_thread::yield();
-            }
-        }
-    }
-};
 
 KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_bytes,
                                    std::uint64_t window_blocks) {
@@ -109,6 +43,7 @@ KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_b
     block_bytes_ = block_bytes;
     window_blocks_ = window_blocks;
     try {
+        slot_guard_.assign(static_cast<std::size_t>(window_blocks_), std::uint64_t(0));
         const char* file_env = std::getenv("NINFER_QSA_HOST_TIER_FILE");
         const bool use_file_mapping =
             backing_bytes() >= (512ULL << 20) &&
@@ -188,56 +123,29 @@ KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_b
             std::calloc(static_cast<std::size_t>(window_blocks_), sizeof(std::uint8_t)));
         if (slot_table_host_ == nullptr || slot_block_ == nullptr || slot_dirty_ == nullptr)
             throw std::bad_alloc();
-        if (cudaHostAlloc(reinterpret_cast<void**>(&requests_host_),
-                          sizeof(KvStreamPageRequest) * 256U, cudaHostAllocMapped) != cudaSuccess) {
-            throw std::runtime_error("kv stream host tier: request mailbox allocation failed");
-        }
-        std::memset(static_cast<void*>(requests_host_), 0, sizeof(KvStreamPageRequest) * 256U);
-        void* request_dev = nullptr;
-        if (cudaHostGetDevicePointer(&request_dev, requests_host_, 0) != cudaSuccess) {
-            throw std::runtime_error("kv stream host tier: request mailbox device view failed");
-        }
-        requests_device_ = static_cast<KvStreamPageRequest*>(request_dev);
         reset();
-        pager_ = std::make_unique<Pager>();
-        pager_->tier = this;
         const auto controller_policy = ninfer::qsa_host_tier_policy(ninfer::controller_mode());
         demand_enabled_ = controller_policy.demand_paging;
-        pager_idle_us_ = controller_policy.pager_idle_sleep_us;
-        pager_prefetch_blocks_ = controller_policy.pager_prefetch_blocks;
+        pager_batch_blocks_ = controller_policy.pager_batch_blocks;
         const char* demand = std::getenv("NINFER_QSA_HOST_TIER_DEMAND");
         if (demand != nullptr && *demand != '\0')
             demand_enabled_ = std::strcmp(demand, "0") != 0;
-        const char* idle = std::getenv("NINFER_QSA_HOST_TIER_PAGER_IDLE_US");
-        if (idle != nullptr && *idle != '\0') {
+        const char* batch = std::getenv("NINFER_QSA_HOST_TIER_BATCH_BLOCKS");
+        if (batch != nullptr && *batch != '\0') {
             char* end = nullptr;
-            const unsigned long parsed = std::strtoul(idle, &end, 10);
-            if (end != idle && *end == '\0' && parsed <= 100000UL)
-                pager_idle_us_ = static_cast<std::uint32_t>(parsed);
+            const unsigned long parsed = std::strtoul(batch, &end, 10);
+            if (end != batch && *end == '\0' && parsed >= 1UL && parsed <= 1048576UL)
+                pager_batch_blocks_ = static_cast<std::uint32_t>(
+                    std::min<unsigned long>(parsed, static_cast<unsigned long>(window_blocks_)));
         }
-        const char* prefetch = std::getenv("NINFER_QSA_HOST_TIER_PREFETCH_BLOCKS");
-        if (prefetch != nullptr && *prefetch != '\0') {
-            char* end = nullptr;
-            const unsigned long parsed = std::strtoul(prefetch, &end, 10);
-            if (end != prefetch && *end == '\0' && parsed >= 1UL && parsed <= 16UL)
-                pager_prefetch_blocks_ = static_cast<std::uint32_t>(parsed);
-        }
-        if (demand_enabled_) {
-            pager_->worker = std::thread([this] { pager_->run(); });
-        }
+        pager_batch_blocks_ = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            std::max<std::uint32_t>(pager_batch_blocks_, 1U), window_blocks_));
     } catch (...) {
-        if (pager_) {
-            pager_->stop.store(true);
-            if (pager_->worker.joinable()) pager_->worker.join();
-            pager_.reset();
-        }
         slot_table_device_ = nullptr;
         if (window_host_ != nullptr) { (void)cudaFreeHost(window_host_); window_host_ = nullptr; }
         if (slot_table_host_ != nullptr) { (void)cudaFreeHost(slot_table_host_); slot_table_host_ = nullptr; }
         if (slot_block_ != nullptr) { std::free(slot_block_); slot_block_ = nullptr; }
         if (slot_dirty_ != nullptr) { std::free(slot_dirty_); slot_dirty_ = nullptr; }
-        requests_device_ = nullptr;
-        if (requests_host_ != nullptr) { (void)cudaFreeHost(requests_host_); requests_host_ = nullptr; }
         if (backing_ != nullptr) {
             if (backing_mapped_) {
 #ifdef _WIN32
@@ -255,24 +163,15 @@ KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_b
 }
 
 KvStreamHostTier::~KvStreamHostTier() {
-    if (pager_) {
-        pager_->stop.store(true, std::memory_order_relaxed);
-        if (pager_->worker.joinable()) pager_->worker.join();
-        if (std::getenv("NINFER_QSA_HOST_TIER_STATS") != nullptr) {
-            std::fprintf(stderr, "[qsa-host-demand] served=%llu window=%llu\n",
-                         static_cast<unsigned long long>(pager_->served),
-                         static_cast<unsigned long long>(window_blocks_));
-            std::fflush(stderr);
-        }
-        pager_.reset();
+    if (window_release_ != nullptr) {
+        (void)cudaEventDestroy(window_release_);
+        window_release_ = nullptr;
     }
     slot_table_device_ = nullptr;
     if (window_host_ != nullptr) (void)cudaFreeHost(window_host_);
     if (slot_table_host_ != nullptr) (void)cudaFreeHost(slot_table_host_);
     if (slot_block_ != nullptr) std::free(slot_block_);
     if (slot_dirty_ != nullptr) std::free(slot_dirty_);
-    requests_device_ = nullptr;
-    if (requests_host_ != nullptr) { (void)cudaFreeHost(requests_host_); requests_host_ = nullptr; }
     if (backing_ != nullptr) {
         if (backing_mapped_) {
 #ifdef _WIN32
@@ -295,11 +194,10 @@ KvStreamHostTier::KvStreamHostTier(KvStreamHostTier&& other) noexcept
       slot_table_host_(other.slot_table_host_), slot_table_device_(other.slot_table_device_),
       slot_block_(other.slot_block_), slot_dirty_(other.slot_dirty_),
       clock_(other.clock_), pinned_count_(other.pinned_count_),
-      requests_host_(other.requests_host_), requests_device_(other.requests_device_),
-      pager_(std::move(other.pager_)), demand_enabled_(other.demand_enabled_),
-      pager_idle_us_(other.pager_idle_us_),
-      pager_prefetch_blocks_(other.pager_prefetch_blocks_) {
-    if (pager_) pager_->tier = this;
+      demand_enabled_(other.demand_enabled_),
+      pager_batch_blocks_(other.pager_batch_blocks_),
+      window_release_(other.window_release_), window_release_pending_(other.window_release_pending_),
+      slot_guard_(std::move(other.slot_guard_)), pin_epoch_(other.pin_epoch_) {
     other.n_blocks_ = other.block_bytes_ = other.window_blocks_ = 0;
     other.backing_ = nullptr;
     other.backing_mapping_ = nullptr;
@@ -309,11 +207,12 @@ KvStreamHostTier::KvStreamHostTier(KvStreamHostTier&& other) noexcept
     other.slot_table_host_ = other.slot_table_device_ = nullptr;
     other.slot_block_ = nullptr;
     other.slot_dirty_ = nullptr;
-    other.requests_host_ = nullptr;
-    other.requests_device_ = nullptr;
     other.demand_enabled_ = false;
     other.clock_ = 0;
     other.pinned_count_ = 0;
+    other.window_release_ = nullptr;
+    other.window_release_pending_ = false;
+    other.pin_epoch_ = 0;
 }
 
 KvStreamHostTier& KvStreamHostTier::operator=(KvStreamHostTier&& other) noexcept {
@@ -384,7 +283,6 @@ void KvStreamHostTier::release_slot(std::uint32_t slot) {
 }
 
 std::int32_t KvStreamHostTier::pin_block(std::uint64_t global) {
-    std::lock_guard<std::recursive_mutex> lock(pager_->mutex);
     if (global >= n_blocks_) throw std::out_of_range("kv stream host tier: block id");
     const std::int32_t existing = slot_table_host_[global];
     if (existing >= 0) return existing;
@@ -398,8 +296,75 @@ std::int32_t KvStreamHostTier::pin_block(std::uint64_t global) {
     return static_cast<std::int32_t>(slot);
 }
 
+void KvStreamHostTier::pin_blocks(const std::uint64_t* globals, std::size_t count,
+                                  cudaStream_t stream) {
+    if (count == 0) return;
+    if (globals == nullptr) throw std::invalid_argument("kv stream host tier: pin batch is null");
+    ++pin_epoch_;
+    std::size_t new_needed = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (globals[i] >= n_blocks_)
+            throw std::out_of_range("kv stream host tier: block id");
+        const std::int32_t slot = slot_table_host_[globals[i]];
+        if (slot < 0)
+            ++new_needed;
+        else
+            slot_guard_[static_cast<std::size_t>(slot)] = pin_epoch_;
+    }
+    // A victim slot may still be read by a previously launched upload/prepare kernel. Only wait
+    // when the batch would actually evict: if the window still has enough free slots the pins
+    // touch entries no in-flight kernel can observe.
+    if (new_needed > free_slots()) {
+        wait_window_release(stream);
+        // Reserve every needed slot *before* pinning any block of this batch. allocate_slot()
+        // falls back to its rotating clock start when no free slot remains; if free slots were
+        // scattered, that fallback can land on a slot this same batch just filled and silently
+        // evict it before the upload kernel runs. Explicit victims (never a current-batch block)
+        // leave enough free slots for all incoming pins to take the free-slot path.
+        std::size_t need = new_needed - free_slots();
+        std::size_t released = 0;
+        for (std::uint64_t i = 0; i < window_blocks_ && released < need; ++i) {
+            const std::uint64_t s = (clock_ + i) % window_blocks_;
+            if (slot_block_[s] < 0) continue;
+            if (slot_guard_[static_cast<std::size_t>(s)] == pin_epoch_) continue;
+            release_slot(static_cast<std::uint32_t>(s));
+            ++released;
+        }
+        if (released < need)
+            throw std::logic_error("kv stream host tier: unable to reserve pin batch slots");
+    }
+    for (std::size_t i = 0; i < count; ++i) (void)pin_block(globals[i]);
+    // The host and device views are one mapped allocation; order the host stores before the
+    // caller launches the upload-range kernel on the GPU.
+    publish_mapping();
+}
+
+void KvStreamHostTier::record_window_release(cudaStream_t stream) {
+    if (window_release_ == nullptr) {
+        if (cudaEventCreateWithFlags(&window_release_, cudaEventDisableTiming) != cudaSuccess)
+            throw std::runtime_error("kv stream host tier: window-release event create failed");
+    }
+    if (cudaEventRecord(window_release_, stream) != cudaSuccess)
+        throw std::runtime_error("kv stream host tier: window-release event record failed");
+    window_release_pending_ = true;
+}
+
+void KvStreamHostTier::wait_window_release(cudaStream_t stream) {
+    if (window_release_pending_ && window_release_ != nullptr) {
+        cudaError_t status = cudaEventQuery(window_release_);
+        if (status == cudaErrorNotReady) status = cudaEventSynchronize(window_release_);
+        if (status != cudaSuccess)
+            throw std::runtime_error("kv stream host tier: window-release event wait failed");
+        window_release_pending_ = false;
+        return;
+    }
+    // No event recorded yet: fall back to the old full-stream fence so an eviction never races
+    // a prepare/upload kernel that has not been bracketed by record_window_release.
+    if (cudaStreamSynchronize(stream) != cudaSuccess)
+        throw std::runtime_error("kv stream host tier: window-release stream sync failed");
+}
+
 void KvStreamHostTier::mark_dirty_global(std::uint64_t global) noexcept {
-    std::lock_guard<std::recursive_mutex> lock(pager_->mutex);
     if (global >= n_blocks_) return;
     const std::int32_t slot = slot_table_host_[global];
     if (slot >= 0 && static_cast<std::uint64_t>(slot) < window_blocks_)
@@ -407,7 +372,6 @@ void KvStreamHostTier::mark_dirty_global(std::uint64_t global) noexcept {
 }
 
 void KvStreamHostTier::flush_block(std::uint64_t global) {
-    std::lock_guard<std::recursive_mutex> lock(pager_->mutex);
     if (global >= n_blocks_) throw std::out_of_range("kv stream host tier: block id");
     const std::int32_t slot = slot_table_host_[global];
     if (slot < 0) return;
@@ -416,7 +380,6 @@ void KvStreamHostTier::flush_block(std::uint64_t global) {
 }
 
 void KvStreamHostTier::flush_all() {
-    std::lock_guard<std::recursive_mutex> lock(pager_->mutex);
     for (std::uint64_t s = 0; s < window_blocks_; ++s) {
         const std::int32_t global = slot_block_[s];
         if (global >= 0) {
@@ -453,13 +416,14 @@ void KvStreamHostTier::upload_blocks_to_device(const std::uint64_t* globals,
         throw std::invalid_argument(
             "kv stream host tier: upload batch exceeds pinned working window");
     }
-    std::vector<std::uint32_t> pinned_slots(count);
     for (std::size_t i = 0; i < count; ++i) {
         if (slots[i] < 0) throw std::invalid_argument("kv stream host tier: negative upload slot");
-        pinned_slots[i] = static_cast<std::uint32_t>(pin_block(globals[i]));
     }
+    std::vector<std::uint64_t> batch(globals, globals + count);
+    pin_blocks(batch.data(), count, stream);
     for (std::size_t i = 0; i < count; ++i) {
-        const auto* source = window_host_ + std::uint64_t(pinned_slots[i]) * block_bytes_;
+        const auto* source = window_host_ +
+                             std::uint64_t(slot_table_host_[globals[i]]) * block_bytes_;
         auto* destination =
             device_slots + std::uint64_t(static_cast<std::uint32_t>(slots[i])) * block_bytes_;
         if (cudaMemcpyAsync(destination, source, block_bytes_, cudaMemcpyHostToDevice, stream) !=

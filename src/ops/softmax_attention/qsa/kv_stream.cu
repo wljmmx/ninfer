@@ -356,14 +356,16 @@ void kv_stream_upload_missed(const KvStreamDeviceMap& map, const std::uint8_t* h
 }
 
 namespace {
-__global__ void kv_stream_upload_missed_window_kernel(
-    KvStreamDeviceMap map, const std::int32_t* host_slot_table,
-    const std::uint8_t* host_window_device, std::uint8_t* device_slots,
-    std::uint64_t block_bytes) {
-    const std::int32_t misses = map.ctl[2];
-    for (std::int32_t k = blockIdx.x; k < misses; k += gridDim.x) {
-        const std::int32_t block = map.miss_block[k];
-        const std::int32_t slot = map.miss_slot[k];
+__global__ void kv_stream_upload_missed_window_range_kernel(
+    KvStreamDeviceMap map, std::int32_t first, std::int32_t count,
+    const std::int32_t* host_slot_table, const std::uint8_t* host_window_device,
+    std::uint8_t* device_slots, std::uint64_t block_bytes) {
+    const std::int32_t total = count < 0 ? map.ctl[2] : count;
+    const std::int32_t begin = count < 0 ? 0 : first;
+    for (std::int32_t k = blockIdx.x; k < total; k += gridDim.x) {
+        const std::int32_t idx = begin + k;
+        const std::int32_t block = map.miss_block[idx];
+        const std::int32_t slot = map.miss_slot[idx];
         const std::int32_t host_slot = host_slot_table[block];
         if (host_slot < 0) {
             map.ctl[3] = 1;
@@ -385,85 +387,32 @@ __global__ void kv_stream_upload_missed_window_kernel(
 }
 } // namespace
 
+void kv_stream_upload_missed_window_range(const KvStreamDeviceMap& map, std::int32_t first,
+                                          std::int32_t count,
+                                          const std::int32_t* host_slot_table,
+                                          const std::uint8_t* host_window_device,
+                                          std::uint8_t* device_slots, std::uint64_t block_bytes,
+                                          cudaStream_t stream) {
+    if (host_slot_table == nullptr || host_window_device == nullptr) {
+        throw std::invalid_argument("kv stream window upload: missing host window pointers");
+    }
+    if (count < -1 || first < 0) {
+        throw std::invalid_argument("kv stream window upload: invalid miss range");
+    }
+    if (count == 0) return;
+    const int blocks = count < 0 ? std::min(map.n_slots, 256) : std::min(count, 256);
+    if (blocks <= 0) return;
+    kv_stream_upload_missed_window_range_kernel<<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
+        map, first, count, host_slot_table, host_window_device, device_slots, block_bytes);
+}
+
 void kv_stream_upload_missed_window(const KvStreamDeviceMap& map,
                                     const std::int32_t* host_slot_table,
                                     const std::uint8_t* host_window_device,
                                     std::uint8_t* device_slots, std::uint64_t block_bytes,
                                     cudaStream_t stream) {
-    if (host_slot_table == nullptr || host_window_device == nullptr) {
-        throw std::invalid_argument("kv stream window upload: missing host window pointers");
-    }
-    const int blocks = std::min(map.n_slots, 256);
-    kv_stream_upload_missed_window_kernel<<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
-        map, host_slot_table, host_window_device, device_slots, block_bytes);
-}
-
-namespace {
-__global__ void kv_stream_upload_missed_window_demand_kernel(
-    KvStreamDeviceMap map, const std::int32_t* host_slot_table,
-    const std::uint8_t* host_window_device, KvStreamPageRequest* page_requests,
-    std::uint8_t* device_slots, std::uint64_t block_bytes) {
-    __shared__ std::int32_t shared_slot;
-    const std::int32_t misses = map.ctl[2];
-    for (std::int32_t k = blockIdx.x; k < misses; k += gridDim.x) {
-        const std::int32_t block = map.miss_block[k];
-        const std::int32_t dst_slot = map.miss_slot[k];
-        if (threadIdx.x == 0) {
-            std::int32_t host_slot = host_slot_table[block];
-            if (host_slot < 0 && page_requests != nullptr) {
-                volatile KvStreamPageRequest* request = &page_requests[blockIdx.x];
-                request->block = block;
-                request->slot = -1;
-                __threadfence_system();
-                request->state = 1;
-                __threadfence_system();
-                for (;;) {
-                    if (request->state == 2) break;
-                    __nanosleep(64);
-                }
-                __threadfence_system();
-                host_slot = request->slot;
-                request->state = 0;
-                __threadfence_system();
-            }
-            shared_slot = host_slot;
-        }
-        __syncthreads();
-        const std::int32_t host_slot = shared_slot;
-        if (host_slot < 0) {
-            if (threadIdx.x == 0) map.ctl[3] = 1;
-            __syncthreads();
-            continue;
-        }
-        const auto* src = host_window_device + std::uint64_t(host_slot) * block_bytes;
-        auto* dst = device_slots + std::uint64_t(dst_slot) * block_bytes;
-        if ((block_bytes & 15U) == 0 && (reinterpret_cast<std::uintptr_t>(src) & 15U) == 0 &&
-            (reinterpret_cast<std::uintptr_t>(dst) & 15U) == 0) {
-            const auto* s4 = reinterpret_cast<const uint4*>(src);
-            auto* d4 = reinterpret_cast<uint4*>(dst);
-            const std::uint64_t n4 = block_bytes / 16U;
-            for (std::uint64_t i = threadIdx.x; i < n4; i += blockDim.x) d4[i] = s4[i];
-        } else {
-            for (std::uint64_t i = threadIdx.x; i < block_bytes; i += blockDim.x)
-                dst[i] = src[i];
-        }
-        __syncthreads();
-    }
-}
-} // namespace
-
-void kv_stream_upload_missed_window_demand(const KvStreamDeviceMap& map,
-                                           const std::int32_t* host_slot_table,
-                                           const std::uint8_t* host_window_device,
-                                           KvStreamPageRequest* page_requests,
-                                           std::uint8_t* device_slots, std::uint64_t block_bytes,
-                                           cudaStream_t stream) {
-    if (host_slot_table == nullptr || host_window_device == nullptr || page_requests == nullptr) {
-        throw std::invalid_argument("kv stream demand upload: missing window/mailbox pointers");
-    }
-    const int blocks = std::min(map.n_slots, 256);
-    kv_stream_upload_missed_window_demand_kernel<<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
-        map, host_slot_table, host_window_device, page_requests, device_slots, block_bytes);
+    kv_stream_upload_missed_window_range(map, 0, -1, host_slot_table, host_window_device,
+                                          device_slots, block_bytes, stream);
 }
 
 void kv_stream_upload_missed_host(KvStreamDeviceState& state, KvStreamHostTier& host,
@@ -471,9 +420,9 @@ void kv_stream_upload_missed_host(KvStreamDeviceState& state, KvStreamHostTier& 
     const KvStreamDeviceMap map = state.map();
     if (cudaStreamSynchronize(stream) != cudaSuccess)
         throw std::runtime_error("kv stream host upload: resolver synchronize failed");
-    std::int32_t ctl[8]{};
-    if (cudaMemcpy(ctl, map.ctl, sizeof(ctl), cudaMemcpyDeviceToHost) != cudaSuccess)
-        throw std::runtime_error("kv stream host upload: ctl read failed");
+    // The control block and miss arrays live in mapped pinned memory: after the stream
+    // synchronizes the host reads the same bytes the resolver wrote, with no D2H copies.
+    const std::int32_t* ctl = state.host_ctl();
     if (ctl[3] != 0)
         throw std::runtime_error("kv stream host upload: resolver overflow; cannot upload");
     const std::int32_t misses = ctl[2];
@@ -481,15 +430,8 @@ void kv_stream_upload_missed_host(KvStreamDeviceState& state, KvStreamHostTier& 
     if (misses > map.n_slots || static_cast<std::uint64_t>(misses) > host.window_blocks())
         throw std::runtime_error(
             "kv stream host upload: miss count exceeds destination slots or pinned window");
-    std::vector<std::int32_t> miss_block(static_cast<std::size_t>(misses));
-    std::vector<std::int32_t> miss_slot(static_cast<std::size_t>(misses));
-    if (cudaMemcpy(miss_block.data(), map.miss_block,
-                   static_cast<std::size_t>(misses) * sizeof(std::int32_t),
-                   cudaMemcpyDeviceToHost) != cudaSuccess ||
-        cudaMemcpy(miss_slot.data(), map.miss_slot,
-                   static_cast<std::size_t>(misses) * sizeof(std::int32_t),
-                   cudaMemcpyDeviceToHost) != cudaSuccess)
-        throw std::runtime_error("kv stream host upload: miss-list read failed");
+    const std::int32_t* miss_block = state.host_miss_block();
+    const std::int32_t* miss_slot = state.host_miss_slot();
     std::vector<std::uint64_t> globals(static_cast<std::size_t>(misses));
     for (std::int32_t i = 0; i < misses; ++i) {
         if (miss_block[i] < 0 || static_cast<std::uint64_t>(miss_block[i]) >= host.n_blocks() ||
@@ -497,7 +439,7 @@ void kv_stream_upload_missed_host(KvStreamDeviceState& state, KvStreamHostTier& 
             throw std::runtime_error("kv stream host upload: miss entry out of range");
         globals[static_cast<std::size_t>(i)] = static_cast<std::uint64_t>(miss_block[i]);
     }
-    host.upload_blocks_to_device(globals.data(), miss_slot.data(),
+    host.upload_blocks_to_device(globals.data(), miss_slot,
                                  static_cast<std::size_t>(misses), state.slots(), stream);
     if (std::getenv("NINFER_QSA_HOST_TIER_STATS") != nullptr) {
         std::fprintf(stderr, "[qsa-host-upload] misses=%d window=%llu block_bytes=%llu bytes=%llu\n",
@@ -509,6 +451,69 @@ void kv_stream_upload_missed_host(KvStreamDeviceState& state, KvStreamHostTier& 
     // stable until those copies finish before the caller pins the next layer's misses.
     if (cudaStreamSynchronize(stream) != cudaSuccess)
         throw std::runtime_error("kv stream host upload: copy synchronize failed");
+}
+
+void kv_stream_upload_missed_batch(KvStreamDeviceState& state, KvStreamHostTier& host,
+                                   cudaStream_t stream) {
+    if (host.block_bytes() != state.block_bytes())
+        throw std::invalid_argument(
+            "kv stream batch upload: host block_bytes differs from device state");
+    if (host.n_blocks() < static_cast<std::uint64_t>(state.map().n_blocks))
+        throw std::invalid_argument("kv stream batch upload: host tier has fewer blocks than map");
+    if (cudaStreamSynchronize(stream) != cudaSuccess)
+        throw std::runtime_error("kv stream batch upload: resolver synchronize failed");
+    const KvStreamDeviceMap map = state.map();
+    const std::int32_t* ctl = state.host_ctl();
+    if (ctl[3] != 0)
+        throw std::runtime_error("kv stream batch upload: resolver overflow; cannot upload");
+    const std::int32_t misses = ctl[2];
+    if (misses < 0 || misses > map.n_slots)
+        throw std::runtime_error("kv stream batch upload: miss count out of range");
+    if (misses == 0) {
+        // The stream is synchronized at this point, so the window is free as of now. Record that
+        // point so the next layer's host pinning can evict without a second full stream sync.
+        host.record_window_release(stream);
+        return;
+    }
+    const std::int32_t* miss_block = state.host_miss_block();
+    const std::int32_t* miss_slot = state.host_miss_slot();
+    for (std::int32_t i = 0; i < misses; ++i) {
+        if (miss_block[i] < 0 || static_cast<std::uint64_t>(miss_block[i]) >= host.n_blocks() ||
+            miss_slot[i] < 0 || miss_slot[i] >= map.n_slots) {
+            throw std::runtime_error("kv stream batch upload: miss entry out of range");
+        }
+    }
+    const std::uint64_t window = host.window_blocks();
+    if (window == 0) throw std::runtime_error("kv stream batch upload: empty pinned window");
+    const std::size_t batch_cap = static_cast<std::size_t>(
+        std::min<std::uint64_t>(window, host.pager_batch_blocks()));
+    if (batch_cap == 0) throw std::runtime_error("kv stream batch upload: zero batch capacity");
+    std::vector<std::uint64_t> globals(batch_cap);
+    std::size_t batches = 0;
+    for (std::int64_t begin = 0; begin < misses; begin += static_cast<std::int64_t>(batch_cap)) {
+        const std::int32_t count = static_cast<std::int32_t>(std::min<std::int64_t>(
+            static_cast<std::int64_t>(batch_cap), static_cast<std::int64_t>(misses) - begin));
+        for (std::int32_t i = 0; i < count; ++i)
+            globals[static_cast<std::size_t>(i)] =
+                static_cast<std::uint64_t>(miss_block[begin + i]);
+        // Host pins may evict only after the previous batch's upload kernel has released the
+        // window; the tier checks its recorded event internally.
+        host.pin_blocks(globals.data(), static_cast<std::size_t>(count), stream);
+        kv_stream_upload_missed_window_range(map, static_cast<std::int32_t>(begin), count,
+                                              host.device_slot_table(), host.window_device_base(),
+                                              state.slots(), host.block_bytes(), stream);
+        host.record_window_release(stream);
+        ++batches;
+    }
+    if (std::getenv("NINFER_QSA_HOST_TIER_STATS") != nullptr) {
+        std::fprintf(stderr,
+                     "[qsa-host-batch] misses=%d batches=%zu batch_cap=%zu window=%llu "
+                     "bytes=%llu\n",
+                     misses, batches, batch_cap,
+                     static_cast<unsigned long long>(host.window_blocks()),
+                     static_cast<unsigned long long>(misses) * host.block_bytes());
+        std::fflush(stderr);
+    }
 }
 
 void kv_stream_resolve_qsa_host_step(KvStreamDeviceState& state, KvStreamHostTier& host,
@@ -591,9 +596,26 @@ KvStreamDeviceState::KvStreamDeviceState(std::int32_t n_blocks, std::int32_t n_s
             throw std::runtime_error("kv stream device state: cudaMalloc map failed");
         }
     };
+    auto alloc_mapped = [](std::int32_t** device, std::int32_t** host, std::size_t count) {
+        void* h = nullptr;
+        if (cudaHostAlloc(&h, count * sizeof(std::int32_t), cudaHostAllocMapped) != cudaSuccess)
+            throw std::runtime_error("kv stream device state: mapped allocation failed");
+        void* d = nullptr;
+        if (cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) {
+            (void)cudaFreeHost(h);
+            throw std::runtime_error("kv stream device state: mapped device view failed");
+        }
+        *host = static_cast<std::int32_t*>(h);
+        *device = static_cast<std::int32_t*>(d);
+    };
     alloc(&map_.page_table, nb); alloc(&map_.slot_block, ns); alloc(&map_.slot_ref, ns);
-    alloc(&map_.slot_stamp, ns); alloc(&map_.seen_stamp, nb); alloc(&map_.ctl, 8);
-    alloc(&map_.miss_block, ns); alloc(&map_.miss_slot, ns);
+    alloc(&map_.slot_stamp, ns); alloc(&map_.seen_stamp, nb);
+    // The resolver's control block and miss list are written on device and read by the host
+    // batch pager right after a stream synchronization: keep them in mapped pinned memory so
+    // no D2H copies are needed.
+    alloc_mapped(&map_.ctl, &ctl_host_, 8);
+    alloc_mapped(&map_.miss_block, &miss_block_host_, ns);
+    alloc_mapped(&map_.miss_slot, &miss_slot_host_, ns);
     if (cudaMalloc(reinterpret_cast<void**>(&slots_), std::size_t(n_slots) * block_bytes) != cudaSuccess) {
         throw std::runtime_error("kv stream device state: cudaMalloc slots failed");
     }
@@ -603,13 +625,20 @@ KvStreamDeviceState::KvStreamDeviceState(std::int32_t n_blocks, std::int32_t n_s
 KvStreamDeviceState::~KvStreamDeviceState() {
     auto free_one = [](void* p) { if (p != nullptr) { (void)cudaFree(p); } };
     free_one(map_.page_table); free_one(map_.slot_block); free_one(map_.slot_ref);
-    free_one(map_.slot_stamp); free_one(map_.seen_stamp); free_one(map_.ctl);
-    free_one(map_.miss_block); free_one(map_.miss_slot); free_one(slots_);
+    free_one(map_.slot_stamp); free_one(map_.seen_stamp); free_one(slots_);
+    if (ctl_host_ != nullptr) (void)cudaFreeHost(ctl_host_);
+    if (miss_block_host_ != nullptr) (void)cudaFreeHost(miss_block_host_);
+    if (miss_slot_host_ != nullptr) (void)cudaFreeHost(miss_slot_host_);
 }
 
 KvStreamDeviceState::KvStreamDeviceState(KvStreamDeviceState&& other) noexcept
-    : map_(other.map_), slots_(other.slots_), block_bytes_(other.block_bytes_) {
+    : map_(other.map_), ctl_host_(other.ctl_host_), miss_block_host_(other.miss_block_host_),
+      miss_slot_host_(other.miss_slot_host_), slots_(other.slots_),
+      block_bytes_(other.block_bytes_) {
     other.map_ = {};
+    other.ctl_host_ = nullptr;
+    other.miss_block_host_ = nullptr;
+    other.miss_slot_host_ = nullptr;
     other.slots_ = nullptr;
     other.block_bytes_ = 0;
 }

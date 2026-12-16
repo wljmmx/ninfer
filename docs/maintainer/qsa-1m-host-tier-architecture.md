@@ -110,3 +110,21 @@ per-layer host readback/sync when `table_rows*ceil(visible/4)<=window_blocks`: c
 prompts improved from~286s total to17.5–17.8s, TTFT15.2–17.6s, prefill3.71–3.88k, decode59.9–69.2.
 New `kv_stream_upload_missed_window` reads host_slot_table/window on GPU; dirty window blocks are
 flushed on eviction; fallback host-driven path remains for decode/oversized visible ranges.
+
+Round 84 (2026-12-16) addendum — mapped miss-list batch pager, mailbox removed:
+- `KvStreamHostTier` no longer starts a background pager or exposes 256 GPU mailboxes. The
+  resolver's `ctl`/`miss_block`/`miss_slot` now live in mapped pinned memory; after one stream sync
+  `kv_stream_upload_missed_batch` pins each batch (new `pin_blocks`, pre-reserving victims and
+  guarding already-mapped members of the same batch) and launches a range upload kernel per batch
+  (`kv_stream_upload_missed_window_range`). A window-release event is recorded after the last
+  reading kernel; `pin_blocks` waits only when it must evict. `tier_window_dirty` was removed.
+- Controller policy: stable demand=0/batch=1, auto demand=1/batch=8192, performance
+  demand=1/batch=16384. Old idle-us/prefetch fields and env knobs (`_PAGER_IDLE_US`,
+  `_PREFETCH_BLOCKS`) are gone; `NINFER_QSA_HOST_TIER_BATCH_BLOCKS` overrides the batch size.
+- The previous batch-pin bug (evicting an already-mapped member of the incoming batch -> -1
+  host-slot during upload -> corrupted outputs on some lanes) is fixed and covered by unit tests.
+- 1m慢例复查：`[qsa-tier-t]`（`NINFER_QSA_TIER_TIMING=1`）显示 resolve+upload ~1.2ms，
+  GQA本身随visible增长且受n_slots影响（1m几何8k prompt: slots 16384 -> 6–9s; 24576 ->
+  6–9s; 32768 -> 38–48s）。同时 `NINFER_QSA_VISIBLE_TOKENS=1m` 下 use pass_visible for the
+  indexer envelope（dynenv）把 indexer 从30–38ms降到~1–4ms，4x8k 1m geometry 从超时到
+  38–48s完成，但仍未达7–8k prefill目标。下一步是查GQA/n_slots与overflow host-fallback。
