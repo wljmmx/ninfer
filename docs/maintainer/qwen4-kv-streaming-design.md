@@ -1766,3 +1766,35 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - **仍远未达标**：1m 16k prompts 30–37s ≈1.8–2.1k tok/s aggregate，仍不到16k-ctx的7k+；
   decode/MTP/DFlash2/长稳未测。下一步：(1) 加 Q8 的显式测试与PPL/parity验证，(2) 测decode
   与262k–1m矩阵，(3) 继续查Q8后剩余慢点（gpu timing）以及是否还能用int4或进一步压缩。
+
+## 94. round 87：Q8 下的 c1 decode、spec 与 c4/c8 矩阵；1m 8k/16k 已接近常规速度
+
+配置：host-tier/Q8=1/auto/no-graph，maxctx=1m、visible=1m；prompt 由 `qsa_stream_84k.py`
+（wikitext 字符数）生成。除非另说 slots=32768、window 用 auto 的 large cap=32768、prefill_chunk=2048。
+
+- **c1 1m 无MTP decode 首次稳定≥100**（温度0, `--default-max-tokens` 32/16）：
+  - prompt 7,538（chars33000）：TTFT 1.0s、prefill **7.35k**、decode **116.3 tok/s**。
+  - prompt 15,924（chars64000）：TTFT 2.1s、prefill **7.53k**、decode **112.2 tok/s**。
+  - prompt 78,004（chars330000）：TTFT 14.9s、prefill **5.26k**、decode **118.6 tok/s**。
+  - 说明该配置下Q8把c1 1m从“WDDM慢”恢复到正常；decode在8k→78k上下文基本不降。
+- **Q8 1m timing（8k prompts）**：280个QSA layer-call，`gpu gqa` avg **6.6ms** / max74ms，
+  `gpu idx` avg0.64ms，tier resolve+upload avg **1.13ms**；总qsa gqa ~1.85s，和总4.9–6.0s吻合。
+  即Q8后GQA不再出现“随visible增长到165ms/layer”的情况，当前剩余时间主要是常规计算/其他层。
+  **注意复测方差**：同一16k-prompt Q8 run前一次29.9–37.1s、后一次10.3–11.7s；带 `QSA_TIMING`
+  的完整run 11.4–11.8s（450 layer-calls，gqa avg9.0ms/max86、idx0.69、gqa合计4.05s）。
+  29–37s那次大概率仍是暂时性内存/系统状态，不能当Q8常态。
+- **c4 1m 16k-prompts + max_new=8**：TTFT 31.8–35.9s（4 lane并发，单lane prefill
+  1.85k tok/s → 聚合约7.4k）、decode **69.2–104.5 tok/s**（4路并行时各lane差异大）。
+  说明聚合prefill已恢复到和c1相近的~7.4k，但单lane并发TTFT/decode仍需优化。
+- **c8 1m 8k-prompts**：启动成功（n_blocks=2,097,152, n_slots=32768, Q8 index_total=2640MiB,
+  streamed_device_mib=3483.8, free_after=0），但4路→8路 run 需 **62.6–64s** 才完成首token。
+  c8比c4多出约1.3GiB index，仍然撞显存/换页，**c8/1m 不可用**。要过c8：还需砍≥1.3GiB，
+  下一步只能继续压缩（INT4 index ≈1320MiB；或slots/其他）或把c8的专家/权重部分上host。
+- **DFlash2 k6（c1, maxctx4096, prompt361, max_new64, Q8/host-tier）**：decode **268.1 tok/s**、
+  accepted 49/78=62.8%、TTFT109ms → **≥200达标**（这是此前objective指定的4k修复档）。
+  同配置1m geometry/8k prompt 下 DFlash2 k6 = **155.0 tok/s**（accepted 19/66=28.8%），未达200。
+- **MTP3（同4k c1/prompt361/max_new64）**：decode **189.0 tok/s**、accepted 38/75=50.7%、
+  TTFT102ms；比之前110.8大幅提升但仍**<200**。没有出现此前strict-fill warmup FATAL
+  （本轮 Q8/host-tier 配置下可启动）。MTP仍是缺口。
+- **未完成**：Q8数值parity/PPL未做（仅smoke与运行正确性）；c2矩阵未测；长稳未测；
+  c8/1m与MTP≥200未达。Q8仍为 `NINFER_QSA_INDEX_Q8=1` 实验开关，默认BF16。

@@ -159,3 +159,13 @@ Round 86 addendum — INT8 index keys (`NINFER_QSA_INDEX_Q8=1`, default off):
   warning was removed: Q8 runs report free_after=0 and are fast, so that number is not a verdict.
 - Remaining gap: ~2k aggregate prefill at 1m 16k prompts vs 7k+ at 16k ctx; decode/MTP/DFlash2
   and soak untested.
+
+Round 87 addendum — Q8 measured matrix:
+- c1 1m (Q8): 7.5k/15.9k/78k prompts → decode 116.3 / 112.2 / 118.6 tok/s, prefill 7.35k / 7.53k
+  / 5.26k, TTFT 1.0 / 2.1 / 14.9 s. c1 no-MTP ≥100 is met on these points.
+- c4 1m 16k prompts max_new8: TTFT 31.8–35.9 s, aggregated prefill ~7.4k, per-lane decode
+  69.2–104.5 tok/s. c8 1m 8k prompts is still ~63 s (streamed_device 3484 MiB; another ~1.3 GiB
+  reduction needed before c8/1m is usable).
+- DFlash2 k6 c1 4k prompt361 max_new64: 268.1 tok/s (>=200), accepted 49/78. MTP3 same config:
+  189.0 tok/s (<200), accepted 38/75; no strict-fill warmup FATAL in this Q8/host-tier run.
+- Q8 path is still an env opt-in and needs numeric parity/PPL validation.
