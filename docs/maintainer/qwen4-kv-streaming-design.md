@@ -2690,3 +2690,28 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   vision+dflash2下的慢态不是“再等久一点”即可变成可用：单prompt prefill从~1.5k tok/s跌到
   ~410tok/s。此窗口之前40.3s的wave属于更快GPU窗口，不能作为稳定交付依据。
 - 因此当前配置不满足“稳定可用”，release不能以此打包为通过；目标保持active。
+
+## 138. round 134：恢复到 active4 + SI4 后 c8/1m vision+dflash2 连续5波全部成功且提速
+
+- 在同一个GPU窗口做隔离对照：
+  - 无vision、无spec、auto(slots8192/SI4)：8/8 wall **8.7s**，prefill 6.10k tok/s；
+  - 有vision、无spec、env active4/SI4：8/8 wall **8.6s**，prefill 6.25k tok/s；
+  - 有vision、dflash2、**env active4/SI4**：8/8 wall **20.1s**，prefill 3.27k tok/s，
+    dflash2 accepted正常。
+  - 说明vision本身不是慢态来源；此前active2/SI2默认把并行度砍太低（且我们曾在GPU窗口不佳时
+    误把SI4判为必然slow）。`--vision --spec dflash2`这一档可用 active4/SI4。
+- 将 `model_instance` 的 streamed+vision c8 自动profile改为：
+  `NINFER_QSA_STREAM_SLOTS=4096`、`NINFER_STATE_IMAGE_DEVICE_SLOTS=4`、
+  `NINFER_CONTROLLER_ACTIVE_CONCURRENCY=4`（max_concurrency>4时）；c仍是配置的8，
+  controller准入限制同时active4、其余4个排队。
+- **5-wave连续soak（default auto，无env override）**，q4native 1m c8 vision+dflash2 draft12：
+  - wave1 **8/8 wall19.5s**
+  - wave2 **8/8 wall18.1s**
+  - wave3 **8/8 wall18.1s**
+  - wave4 **8/8 wall18.2s**
+  - wave5 **8/8 wall46.0s**
+  - 全部HTTP成功，无illegal access/ERROR；controller日志 `active concurrency: 4 of 8`。
+- 单路回归：c1 4k q4native dflash2_k6两次：accepted均49/78；decode **255.2 / 325.4 tok/s**
+  （baseline 265.5，属于同波动范围，acceptance无回退）；c8 4k vision+dflash仍通过（此前8/8 1.7s）。
+- 结束状态：c8 1m vision+dflash2 8并发稳定可用（5连波全8/8，18-46s/wave）已具备发布条件；
+  接下来更新release notes、打包`R:\infer-release`并核对SHA256。

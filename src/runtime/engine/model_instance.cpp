@@ -2781,18 +2781,18 @@ void apply_family_decode_defaults(EngineOptions& options,
             set_env_default("NINFER_QSA_STREAM_SLOTS", options.enable_vision ? "4096" : "8192");
         }
         if (options.enable_vision && options.max_concurrency >= 8)
-            set_env_default("NINFER_STATE_IMAGE_DEVICE_SLOTS", "2");
+            set_env_default("NINFER_STATE_IMAGE_DEVICE_SLOTS", "4");
         if (options.enable_vision) {
             // At the 1m ceiling the vision encode workspace is planned for 16k merged tokens
             // (~430 MiB more than the text plan). Cap the planned item to 4096 merged tokens in
             // the streamed scene so vision stays enabled while the c8 footprint keeps headroom;
             // larger image items are rejected by request planning.
             set_env_default("NINFER_VISION_MAX_MERGED_TOKENS", "4096");
-            if (options.max_concurrency > 2) {
+            if (options.max_concurrency > 4) {
                 // c is the configured maximum (buffers/state images sized for it); a memory-tight
-                // vision scene runs at two active lanes through the controller's admission gate.
+                // vision scene runs at four active lanes through the controller's admission gate.
                 // Excess requests stay queued in pending until a lane below the limit is free.
-                set_env_default("NINFER_CONTROLLER_ACTIVE_CONCURRENCY", "2");
+                set_env_default("NINFER_CONTROLLER_ACTIVE_CONCURRENCY", "4");
             }
         }
     }
