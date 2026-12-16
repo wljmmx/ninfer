@@ -480,3 +480,36 @@ request in 2.5 s. Limitation: pack-native DFlash2 is single-sequence only (`Batc
 refused`); with max_concurrency>1 a concurrent batch currently fails at decode
 (`pack-native DFlash2 appends one sequence at a time`). Vision-only c8 is usable with
 NINFER_QSA_STREAM_SLOTS=4096 and NINFER_STATE_IMAGE_DEVICE_SLOTS=2 (8-lane text wave 9.7 s).
+
+## 2026-12-16 — pack-native DFlash2 multi-sequence + vision c8 profile
+
+This build removes the DFlash2 multi-sequence limitation above while keeping `--vision` and
+`--spec dflash2 --draft-tokens 12` enabled.
+
+- `PackDrafter` now owns per-sequence state for up to 8 lanes: epoch/next_pos/started, per-sequence
+  tag planes and K/V rings (allocated lazily per sequence; c1 still only allocates seq0).
+- `append_context_impl` and `propose_dflash2_pack` accept batch>1: each row binds its engine lane's
+  drafter sequence, appends its own context and proposes into its own frame slice.
+- Masked-draft backends (DFlash/DFlash2) stay on the single-lane prefill path (merged prefill has no
+  DFlash feature sink yet). The controller therefore limits the streamed `--vision` c8 scene to
+  active concurrency 4 of the configured max 8; excess requests stay queued in pending via the
+  normal admission gate (c remains the configured maximum).
+- Streamed `--vision` c8 auto profile: 4096 stream slots, 4 device state images,
+  `NINFER_CONTROLLER_ACTIVE_CONCURRENCY=4`, and `NINFER_VISION_MAX_MERGED_TOKENS=4096`
+  (larger single-image plans are rejected by request planning). Explicit environment overrides win.
+
+Verified on RTX 4090 24 GB + q4native:
+
+- c8/1m, `--vision --spec dflash2 --draft-tokens 12`, default auto profile, 5 consecutive 8-request
+  waves: **8/8 every wave**, walls **19.5 s / 18.1 s / 18.1 s / 18.2 s / 46.0 s**. Controller log:
+  `engine active concurrency: 4 of 8 (memory-tight scene)`; no HTTP errors.
+- c8/4k, same vision+DFlash2 flags: **8/8 in 1.7 s** (previous wave measurement).
+- c1/4k, q4native `--spec dflash2_k6`: accepted **49/78 (62.8%)** both runs, decode **255.2 / 325.4
+  tok/s** (baseline 265.5 tok/s, same GPU-clock variance; acceptance unchanged, no single-lane
+  regression).
+
+Limitations: DFlash2 prefill remains single-lane (no DFlash sink in merged prefill); the c8 vision
+profile runs four active lanes at a time with the remaining four queued. Wave latency still follows
+GPU clock windows (18–46 s observed in the release soak), and extreme Windows WDDM low-clock windows
+can slow prefill to ~0.4k tok/s. See `docs/maintainer/qwen4-kv-streaming-design.md` §129–§138 for
+the full evidence and rejected tuning experiments (SI3, smaller chunks, slots1024 illegal access).
