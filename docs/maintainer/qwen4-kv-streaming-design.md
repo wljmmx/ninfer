@@ -1607,3 +1607,18 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - 结论：performance模式问题似乎不只在residency调度；仍有其他按controller_mode分叉的引擎
   policy（如host-expert/prefetch/eviction）或并发输出隔离bug，需要独立系统诊断；当前保留
   round52的device_state_images8作为相对最好版本，但不能宣称performance可用。
+
+## 89. round 82：隔离测试修正performance诊断——重复lane输出并非performance专属，host-tier关闭时performance很快
+
+- 用同一4路16k prompts、maxctx262144、QSA mode=off（无streamed/host-tier）做对照：
+  - controller=performance：startup5.03s，TTFT7.4–8.2s、total7.7–8.3s、prefill7.90–8.23k、
+    decode112.2–133.7tok/s；但lane0/lane1仍同为hash `711e56e82cb724a4`/同一head；
+  - controller=auto（同样mode off）：startup4.52s、TTFT7.2–8.1s、prefill8.09–8.33k、
+    decode89.9–117.6tok/s；lane0/lane1 **同样**同为 `711e56e82cb724a4`/同一head。
+- 修正前两轮结论：lane0/lane1同输出并非performance模式/我们controller接线引入的独有bug，
+  在auto且无streamed/host-tier的默认路径也复现；可能是两个prompt内容/采样/既有路径行为，
+  不能作为performance模式状态隔离bug的证据。performance mode在无host-tier时性能正常
+  (7.7–8.3s)，host-tier开启时慢18.9–25.5s更可能是host-tier与performance调度/内存策略交互
+  （或主机状态波动），而非性能模式本身失效。
+- 仍需对host-tier开启时的performance模式做受控A/B（相同主机状态、固定window/demand/idle
+  环境），并继续协议级重构；不能仅凭此前观察把performance标为不可用。
