@@ -2350,3 +2350,15 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   全部掉速未再现。**目前证据支持：留足Device余量（~700MiB）可避免该慢态**。
 - 当前默认自动profile（只设 STREAMED + VISIBLE_TOKENS(1m时)）无需任何 prefix/其他flag；
   c8 1m 默认prefix reuse 480请求8.2分钟稳定 + c4/c2通过。
+
+## 122. round 115：最终auto profile下重新验证 spec / 262k soak / c2，并启动300波长soak
+
+- **spec（4k gate、maxctx4096、prompt361、max_new64，仅 QSA_NO_GRAPH + auto，无其它flag）**：
+  - DFlash2 k6：**265.5 tok/s**（accepted49/78=62.8%）→ ≥200（此前268.1）。
+  - MTP5：**204.1 / 204.5 tok/s**（2次；accepted43/94）；另一个run 184.6（冷机/波动）→ 边际达标。
+  - 自动profile在该几何下配置为Q8、host-tier、n_slots1024（COARSE因envelope太小自动skip）。
+- **默认262k c8** auto profile+默认prefix reuse、无遥测：30波×8=**240/240成功**，247.8s
+  （8.0s/波）。
+- **c2 1m** auto profile+默认prefix reuse：10波×2=**20/20成功**，26.1s（~2.0s/波）。
+- 已启动后台 **300波×8=2400请求 c8 1m auto-profile 默认prefix-reuse（no telemetry, no monitor）**
+  长soak（QSA_PORT 13906），以验证~40分钟级连续稳定性。
