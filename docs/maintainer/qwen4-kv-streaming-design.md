@@ -1541,3 +1541,21 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - 结论：round76的hot-pager修复能把8k/window1024 rolling小测从decode6–14恢复到83–114tok/s，
   但不能解决更大window/1m配置下的根本瓶颈；大上下文需要真正的批量pager/双缓冲/epoch改造，
   且测试后需确认killed server的临时backing文件被OS回收再测，避免误判。
+
+## 85. round 78：pager按请求批量预取连续block（run prefetch），减少mailbox事务
+
+- `QsaHostTierControllerPolicy` 新增 `pager_prefetch_blocks`：
+  - stable=1（demand关闭）
+  - auto=2、performance=2（window/idle/demand仍保持三档差异）
+  - env `NINFER_QSA_HOST_TIER_PREFETCH_BLOCKS=1..16` 可显式覆盖；启动 `[qsa-policy]` 日志
+    增加 `prefetch_blocks=...`。
+- Pager处理一个请求block时，除请求block外额外pin连续 `prefetch-1` 个block（不超过n_blocks/
+  window_blocks）；后续GPU worker若命中相邻block，直接读共享host slot table，不再发mailbox。
+- c4/8k/window1024/demand/stats测试（同round76配置）：
+  - prefetch=2（auto）：4路8输出，TTFT3.9–5.2s、total4.6–5.3s、prefill5.75–6.77k、
+    decode74.4–113.9tok/s；10层pager served总和 **93,842**（此前无prefetch单层约
+    11,764–13,347、10层总和约117k–133k，约降25%事务）。
+  - prefetch=4（强制性能）：total4.6–5.3s、decode73.8–117.8tok/s，但served总和升到
+    **108,745**（过多prefetch把window thrash放大），因此performance也保留2。
+- 结论：连续块run prefetch能减少少量事务，但对大window/1m慢例（~408tok/s）仍未验证能解决；
+  继续需要region批量与双缓冲/epoch。

@@ -244,6 +244,7 @@ struct QsaHostTierControllerPolicy {
     std::uint64_t large_geometry_window_cap_blocks = 32768;
     bool          demand_paging                    = true;
     std::uint32_t pager_idle_sleep_us              = 50;
+    std::uint32_t pager_prefetch_blocks            = 2;
 };
 
 [[nodiscard]] inline constexpr QsaHostTierControllerPolicy
@@ -251,14 +252,17 @@ qsa_host_tier_policy(ControllerMode mode) noexcept {
     switch (mode) {
     case ControllerMode::Stable:
         return {.window_cap_blocks = 65536, .large_geometry_window_cap_blocks = 65536,
-                .demand_paging = false, .pager_idle_sleep_us = 250};
+                .demand_paging = false, .pager_idle_sleep_us = 250,
+                .pager_prefetch_blocks = 1};
     case ControllerMode::Performance:
         return {.window_cap_blocks = 131072, .large_geometry_window_cap_blocks = 131072,
-                .demand_paging = true, .pager_idle_sleep_us = 10};
+                .demand_paging = true, .pager_idle_sleep_us = 10,
+                .pager_prefetch_blocks = 2};
     case ControllerMode::Auto: break;
     }
     return {.window_cap_blocks = 131072, .large_geometry_window_cap_blocks = 32768,
-            .demand_paging = true, .pager_idle_sleep_us = 50};
+            .demand_paging = true, .pager_idle_sleep_us = 50,
+            .pager_prefetch_blocks = 2};
 }
 
 } // namespace ninfer

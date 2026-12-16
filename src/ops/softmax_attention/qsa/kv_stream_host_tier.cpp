@@ -45,7 +45,16 @@ struct KvStreamHostTier::Pager {
                 if (request->state != 1) continue;
                 any = true;
                 const std::int32_t block = request->block;
-                const std::int32_t slot = tier->pin_block(static_cast<std::uint64_t>(block));
+                std::int32_t slot = -1;
+                const std::uint32_t prefetch =
+                    static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                        tier->pager_prefetch_blocks_, tier->window_blocks_));
+                for (std::uint32_t d = 0; d < prefetch; ++d) {
+                    const std::uint64_t b = static_cast<std::uint64_t>(block) + d;
+                    if (b >= tier->n_blocks_) break;
+                    const std::int32_t s = tier->pin_block(b);
+                    if (d == 0) slot = s;
+                }
                 request->slot = slot;
                 ++served;
                 std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -195,6 +204,7 @@ KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_b
         const auto controller_policy = ninfer::qsa_host_tier_policy(ninfer::controller_mode());
         demand_enabled_ = controller_policy.demand_paging;
         pager_idle_us_ = controller_policy.pager_idle_sleep_us;
+        pager_prefetch_blocks_ = controller_policy.pager_prefetch_blocks;
         const char* demand = std::getenv("NINFER_QSA_HOST_TIER_DEMAND");
         if (demand != nullptr && *demand != '\0')
             demand_enabled_ = std::strcmp(demand, "0") != 0;
@@ -204,6 +214,13 @@ KvStreamHostTier::KvStreamHostTier(std::uint64_t n_blocks, std::uint64_t block_b
             const unsigned long parsed = std::strtoul(idle, &end, 10);
             if (end != idle && *end == '\0' && parsed <= 100000UL)
                 pager_idle_us_ = static_cast<std::uint32_t>(parsed);
+        }
+        const char* prefetch = std::getenv("NINFER_QSA_HOST_TIER_PREFETCH_BLOCKS");
+        if (prefetch != nullptr && *prefetch != '\0') {
+            char* end = nullptr;
+            const unsigned long parsed = std::strtoul(prefetch, &end, 10);
+            if (end != prefetch && *end == '\0' && parsed >= 1UL && parsed <= 16UL)
+                pager_prefetch_blocks_ = static_cast<std::uint32_t>(parsed);
         }
         if (demand_enabled_) {
             pager_->worker = std::thread([this] { pager_->run(); });
@@ -280,7 +297,8 @@ KvStreamHostTier::KvStreamHostTier(KvStreamHostTier&& other) noexcept
       clock_(other.clock_), pinned_count_(other.pinned_count_),
       requests_host_(other.requests_host_), requests_device_(other.requests_device_),
       pager_(std::move(other.pager_)), demand_enabled_(other.demand_enabled_),
-      pager_idle_us_(other.pager_idle_us_) {
+      pager_idle_us_(other.pager_idle_us_),
+      pager_prefetch_blocks_(other.pager_prefetch_blocks_) {
     if (pager_) pager_->tier = this;
     other.n_blocks_ = other.block_bytes_ = other.window_blocks_ = 0;
     other.backing_ = nullptr;

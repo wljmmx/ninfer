@@ -117,6 +117,7 @@ private:
     std::unique_ptr<Pager> pager_;
     bool demand_enabled_ = false;
     std::uint32_t pager_idle_us_ = 50;
+    std::uint32_t pager_prefetch_blocks_ = 1;
 };
 
 } // namespace ninfer::ops::detail::qsa
