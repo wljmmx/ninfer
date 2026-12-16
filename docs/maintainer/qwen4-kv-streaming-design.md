@@ -2644,3 +2644,18 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   不作为稳定结论。
 - 继续保留：vision+streamed默认 active limit2、SI2、slots4096、vision cap4096；controller
   队列化已验证生效，剩余核心目标是恢复可负担的 merged prefill/降低逐lane prefill时延。
+
+## 134. round 130：workspace total实测；改小prefill chunk不是解法
+
+- `startup.cpp`的 `NINFER_ALLOC_DEBUG` 增补 `[stage] workspace total=... text=... vision_cap=...`
+  输出。实测 c8/1m vision、slots4096/active auto：
+  - chunk2048：**total 453,872,641B（432.9MiB）**，text=437,095,424，vision_cap=453,872,641；
+  - chunk512：**total 216,662,017B（206.6MiB）**，text=126,651,904，vision_cap=216,662,017。
+  - 即chunk减到512可省约237MiB workspace，但vision workspace并不大（chunk2048时只比text高16.8MiB）；
+    此前推测vision ~430MiB主要来自workspace的判断**不成立**，主要来自vision weights/runtime。
+    `NINFER_VISION_MAX_MERGED_TOKENS` cap4096对chunk2048总容量影响很小（仅cap边界），之前c8能完成
+    更可能是GPU窗口因素，不能把cap当关键内存修复。
+- chunk512 + active2/SI2：同样90s超时（TTFT22.9/26.0/45.5s只完成3/8），比chunk2048慢；
+  chunk512 + active4/SI4：TTFT1m11.7s起，更慢。**更小chunk带来的额外chunk开销大于它省的
+  workspace内存收益**，不是解法。
+- 当前仍保留vision cap4096（无害，只限制超大image item），默认chunk仍建议2048。

@@ -1147,6 +1147,12 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             *parameters.model.config().vision, *parameters.vision, merged, out.general_capacity);
         out.capacity = std::max(out.capacity, out.vision->capacity_bytes);
     }
+    if (std::getenv("NINFER_ALLOC_DEBUG") != nullptr) {
+        std::fprintf(stderr, "[stage] workspace total=%zu text=%zu vision_cap=%zu\n",
+                     out.capacity, out.general_capacity,
+                     out.vision ? out.vision->capacity_bytes : 0U);
+        std::fflush(stderr);
+    }
     return out;
 }
 
