@@ -2624,3 +2624,7 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - 结论：队列化已显式接入控制器并生效；但DFlash2的merged prefill feature sink仍缺，
   prefill/decode顺序策略无法用于它；高内存下仍需SI2+slots4096+vcap4096才可能完成8/8，
   速度波动未解决，目标保持active，不打包release。
+- 追加尝试 active=3/SI3（controller cap3）：仍90s超时，前3个请求TTFT24.3/26.5/32.8s，
+  说明增加第3个state image（+64MiB）就重新落入高内存慢态；当前最佳仍是 **active2 + SI2 +
+  slots4096 + vcap4096**（8/8但40–172s波动）。队列化本身正确（c8全接受），瓶颈是DFlash路径
+  没有merged prefill导致的逐lane prefill和内存余量。
