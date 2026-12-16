@@ -2012,3 +2012,23 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   默认BF16/Q8 flat。
 - **下一步**：①查清/规避上述 HTTP500（c8首次run 4失败）；②降低 host leaf decode开销
   （候选按block排序/合并读取、预取、只取top-N缩小候选等）；③做c8长文/长稳与c2矩阵。
+
+## 103. round 96：host-leaf 层级路径的更多并发点与偶发 HTTP500 记录
+
+- **c8 1m 8×~8k prompts (Q8+COARSE+LEAF_HOST)** 追加3次 run：全部 8/8 成功
+  （3.49–8.95s、3.51–8.91s，以及上一轮的3.97–9.03s）；即该配置近期 4 run 中仅首轮出现过
+  4个请求 HTTP500，其后3次全成功。**仍不能判定500已消失**。
+- **c8 1m 8×~16k prompts (同配置)**：**8/8 全部成功，11.47–24.49s**（Q8 flat 在该规模会
+  WDDM慢到分钟级）。显存/吞吐在更大 prefill 上保持。
+- **c4 1m 4×~16k prompts (同配置)**：4/4 成功，**10.42–12.14s**（与 Q8 flat 最好值10.3–11.7
+  同档，未体现明显加速）。
+- **c8 262k(默认几何) 8×~8k prompts**：
+  - hier+leafhost 第一次 run：4/8成功(3.91–4.61s)、4/8 HTTP500；再跑一次 **8/8成功
+    3.96–8.83s**。
+  - flat Q8 对照：**8/8成功 3.96–8.66s**。
+  → 500错误 (`sample_from_hidden requires BF16 [hidden,1]`, prefill.cpp:192) 在层级路径
+  偶发出现，flat对照这一次未出现；失败总发生在部分请求完成、其余请求进入尾pass之后
+  （日志可见 `tokens=2048 w=1024 b=2 vis=1 blocks=8` 这类尾pass），怀疑与并发调度/混合
+  prefill状态有关，但**尚不能归因**于coarse/leaf-host内核。必须查清才能谈并发长稳。
+- 小结论：对用户交付配置，仍在实验开关下——c1用 device-leaf层级（或flat Q8）可保≥100 decode，
+  c8 1m用 host-leaf层级可将prefill降到4–25s。长稳/偶发500、c2矩阵、完整parity仍未完成。

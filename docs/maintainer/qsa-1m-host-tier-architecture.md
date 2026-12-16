@@ -242,3 +242,11 @@ Round 95 addendum — mapped-host leaf keys:
 - c1 1m ~16k prompt: host-leaf hierarchy decode 88.5 tok/s (<100), device-leaf hierarchy 109.7,
   flat Q8 112.2. Host candidate reads hurt decode; c1 should keep leaf on device.
 - All hierarchy flags remain opt-in experiments; default BF16/Q8 flat, goal still active.
+
+Round 96 addendum — more concurrency points:
+- c8 1m 8×16k prompts (host-leaf hierarchy): 8/8 success 11.47–24.49 s; three further 8×8k runs
+  all 8/8 success (3.49–9.03 s). c4 1m 4×16k: 4/4 10.42–12.14 s.
+- c8 262k (default geometry) 8×8k: hierarchy+leaf-host one run 4/8 success with HTTP 500
+  "sample_from_hidden requires BF16 [hidden,1]" at ~4.6 s, retry 8/8 (3.96–8.83 s); flat Q8
+  control 8/8 (3.96–8.66 s). The intermittent 500 follows a tiny tail pass and remains
+  unexplained — a blocker for concurrent-stability claims.
