@@ -2715,3 +2715,27 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   （baseline 265.5，属于同波动范围，acceptance无回退）；c8 4k vision+dflash仍通过（此前8/8 1.7s）。
 - 结束状态：c8 1m vision+dflash2 8并发稳定可用（5连波全8/8，18-46s/wave）已具备发布条件；
   接下来更新release notes、打包`R:\infer-release`并核对SHA256。
+
+## 139. 后续：DFlash 流式 merged-prefill 特征消费实现方案（进行中）
+
+目标：去掉 `advance_prefill_batch` 的 `masked_draft_context` 拒绝，让 DFlash/DFlash2 也能 merged
+prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
+
+1. **短矩形窗口**：masked-draft 的 merged pass 使用较小的有效宽度（如512，而不是chunk2048）。
+   在此宽度下 text prefill workspace 约126MiB；临时 batch 特征缓冲只按 `width × active_batch`
+   分配（4行约42MiB、8行约84MiB，均为 `feature_width=10240` BF16），可放在现有 work arena
+   内，无需把总容量涨到2048宽度的335MiB。
+2. **capture**：复用已有 `DFlashFeatureSink` batch 能力（`batch_features`、`batch_lanes`、
+   `batch_valid_columns`、`batch_width`、`batch_size`、`layers`）；在 `TextContext::prefill_batch`
+   的 `run_layers` 前 `sink.begin(x)`，传 `run_layers(x, Phase::Verify, sink)`，之后
+   `sink.capture_positions(d_positions)`。buffer 用 compact row 索引（0..batch-1）做 lanes，
+   使特征本来就是 [feature_width,width,batch] 连续布局，不再需要 `prepare_ragged_prefix`。
+3. **consume**：`prefill.cpp` 传入 DFlashAppendContext（同类 lane 数组+PrefillContext.execution）；
+   在 `prefill_batch` 的 `work_.reset()` 前回调 `dflash_append_prefill_batch`：构造
+   positions=[width,batch]（row.base+col）和 commit_counts=[batch]（row.count），直接调用
+   pack-native 的 `append_context_impl`（envelope {0,width} 强制按 row count）。
+   DFlash v1 非pack-nate路径可先保持禁用，仅放开pack-native DFlash2。
+4. **验证**：c1 4k dflash2_k6 accepted/速度无回退；c8 4k vision+dflash；c8 1m vision+dflash默认
+   auto profile（active4/SI4）跑5-wave soak，确认全8/8且prefill不再逐lane；再更新release。
+
+当前状态：仅方案确认，尚未改运行时代码或重新打包。
