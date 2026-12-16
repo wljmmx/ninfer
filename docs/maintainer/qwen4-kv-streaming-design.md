@@ -2253,3 +2253,20 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   - c2 auto profile：10波×2=20/20（25.8s，~2.1s/波）。
 - 累计 auto profile soak：c8 320（10+30 waves）+ c4 40 + c2 20，共380请求全部成功。
   加上显式配置的320请求 c8 soak，近期 c8 1m 共 ~640+ 请求成功。
+
+## 116. round 109：自动 profile 扩到默认 262k —— 只设 STREAMED=1 即可（否则c8默认会 cudaHostAlloc 失败）
+
+- 发现：只设 `NINFER_QSA_STREAMED=1`（不设 VISIBLE_TOKENS、host tier等）时，c8 默认262k几何
+  host_tiered=0，走整块 pinned KvStreamHostPool，启动即失败
+  `kv stream host pool: cudaHostAllocMapped failed`。c4 默认虽能启动（host pool 5.4GiB），
+  但不稳且无推荐保护。
+- 修复：把 `model_instance.cpp` 的 qsa_stream_profile 触发条件从
+  `STREAMED && VISIBLE_TOKENS>262144` 改为 **`STREAMED && controller=Auto`**（覆盖默认262k和
+  1m）。同样自动补 host tier / Q8 / COARSE / >=4 lanes LEAF_HOST / >=8 lanes slots16384+SI8。
+- **验证（全部只设 STREAMED + auto + no-graph，其余未设）**：
+  - 默认262k c8 8×~8k prompts：**8/8成功 7.00–9.07s**；host_tiered=1、index660(Q8)、
+    coarse165、leaf_index_host(660)、anchor_slots=8、streamed_device=888.8MiB/free368.1
+    （该 runner 显式传了 slots32768；实际auto默认slots16384时设备更小）。
+  - 默认262k c4：4/4成功；host_tiered=1、Q8+COARSE、leaf host、streamed_device786.2MiB。
+  - 默认262k c1 16 prompt：成功；TTFT1.0s/prefill7.33k/**decode101.5 tok/s**；
+    streamed_device791.9MiB（device leaf）。

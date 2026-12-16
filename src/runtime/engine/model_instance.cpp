@@ -2721,18 +2721,15 @@ void apply_family_decode_defaults(EngineOptions& options,
     if (options.max_concurrency > 1 && !ggml_expert_banks) {
         set_env_default("NINFER_KV_RESIDENCY_SLACK_MB", "512");
     }
-    // 1m streamed-QSA automatic profile. The 1m visible ceiling is opt-in through
-    // NINFER_QSA_VISIBLE_TOKENS; once requested under the auto controller, make the proven
-    // production combination the default instead of requiring six more flags:
+    // Streamed-QSA automatic profile for both the default 262k ceiling and the opt-in 1m ceiling
+    // (NINFER_QSA_VISIBLE_TOKENS). Under the auto controller, make the proven production
+    // combination the default instead of requiring six more flags:
     //   int8 index keys + coarse superblock screen + host tier; leaf keys on mapped host for
     //   multi-concurrency (>=4 lanes) where the device index plane does not fit; 8 device state
     //   images for 8-lane auto below. Any explicit NINFER_QSA_* value still wins.
-    const char* qsa_visible_env = std::getenv("NINFER_QSA_VISIBLE_TOKENS");
-    const long qsa_visible =
-        qsa_visible_env != nullptr ? std::strtol(qsa_visible_env, nullptr, 10) : 0L;
-    const bool qsa_1m_profile = std::getenv("NINFER_QSA_STREAMED") != nullptr &&
-                                qsa_visible > 262144 && controller_mode() == ControllerMode::Auto;
-    if (qsa_1m_profile) {
+    const bool qsa_stream_profile = std::getenv("NINFER_QSA_STREAMED") != nullptr &&
+                                    controller_mode() == ControllerMode::Auto;
+    if (qsa_stream_profile) {
         set_env_default("NINFER_QSA_HOST_TIER", "1");
         bool q8 = std::getenv("NINFER_QSA_INDEX_Q8") != nullptr;
         const bool q4 = std::getenv("NINFER_QSA_INDEX_Q4") != nullptr;
@@ -2761,7 +2758,7 @@ void apply_family_decode_defaults(EngineOptions& options,
         controller_mode() == ControllerMode::Auto &&
         std::getenv("NINFER_STATE_IMAGE_DEVICE_SLOTS") == nullptr) {
         set_env_default("NINFER_STATE_IMAGE_DEVICE_SLOTS",
-                        qsa_1m_profile && options.max_concurrency >= 8 ? "8" : "4");
+                        qsa_stream_profile && options.max_concurrency >= 8 ? "8" : "4");
     }
     set_env_default("NINFER_HOST_FILL_THREADS", "2");
     set_env_default("NINFER_HOST_FILL_DEPTH", "8");

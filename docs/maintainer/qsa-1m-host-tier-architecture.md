@@ -348,3 +348,11 @@ Round 108 addendum — automatic profile soak:
   host_tiered=1, Q8 index (2640), coarse 660, leaf-host (2640), anchor_slots=8,
   streamed_device 1161.9 MiB. c8 10 waves 80/80 in 87.3 s; 30 waves 240/240 in 247.7 s
   (~8.0–8.9 s/wave); c4 40/40 46.4 s; c2 20/20 25.8 s. Requires --no-prefix-reuse.
+
+Round 109 addendum — automatic profile also covers the default 262k ceiling:
+- Default 262k with only STREAMED enabled previously took the no-host-tier path
+  (KvStreamHostPool cudaHostAlloc 10.9 GiB at c8) and failed startup. The auto-profile trigger is
+  now STREAMED && controller=Auto (not only VISIBLE>262144).
+- Minimal-env default 262k checks: c8 8×8k prompts 8/8 (7.00–9.07 s; host_tiered=1, index 660 Q8,
+  coarse 165, leaf-host 660, anchor_slots=8, streamed_device 888.8 MiB with slots 32768);
+  c4 4/4 (786.2 MiB); c1 16-token decode 101.5 tok/s (791.9 MiB, device leaf).
