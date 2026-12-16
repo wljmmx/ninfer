@@ -266,3 +266,14 @@ Round 98 addendum — matrix with state images=8 (Q8+COARSE+LEAF_HOST, 1m):
   70.8–76.2 tok/s; c2 2×16k: 2/2 5.32–5.70 s; c4 4×16k: 4/4 10.34–12.04 s.
 - No HTTP500 in six c8/c2/c4 runs since SI=8 (default-4 had ~2/6 c8 failures). Longer soak,
   real 1m-token prompts, MTP≥200, strict layer parity remain open.
+
+Round 99 addendum — real 927k-token prompt at c1/1m:
+- With default prefill_chunk=2048 the run fails at visible≈526k with `kv stream batch upload:
+  resolver overflow; cannot upload`: the conservative direct path only covers visible_blocks up to
+  the pinned window (131072 blocks = 524288 tokens); past that, the demand resolver's union of
+  selected blocks over a 2048-query pass exceeds n_slots=32768. slots=65536 and chunk=512 still
+  overflowed at ~536k.
+- With `QSA_PREFILL_CHUNK=128` + slots32768 + device-leaf hierarchy, prompt 927,469 tokens completed:
+  TTFT/total 6m49.3s, prefill 2.27k tok/s, output `The` (hash b344…). This is the first real
+  near-1M-token prompt completion. Prefill is slow and chunk128 is mandatory >524k tokens until
+  the resolver is made to resolve/upload in smaller query groups.

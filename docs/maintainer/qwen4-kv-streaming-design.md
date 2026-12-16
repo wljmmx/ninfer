@@ -2066,3 +2066,26 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   缓解假设得到更多支持，但还不是小时级soak。
 - **仍未做**：小时级 long-run；真实1m长度prompt（目前最大16k token prompt + 1m容量几何）；
   MTP≥200仍189（DFlash2 k6 4k=268已过）；完整单层/整层数值parity；完整验收仍缺。
+
+## 106. round 99：真实 927k-token prompt 在 c1/1m 上跑通 —— 需 `prefill_chunk=128`；默认2048在~524k以上 resolver overflow
+
+- 新增测试：把 wikitext 文本重复拼到 CHARS=3,950,000 → 服务端报 **prompt_tokens=927,469**
+  （单路 c1、maxctx1m、visible=1m、Q8+COARSE device-leaf、host-tier auto、slots32768、no-graph）。
+  - **默认 `--prefill-chunk 2048`**：跑到 visible≈526,336 时失败：
+    `text/layers/3 prefill columns=2048: kv stream batch upload: resolver overflow; cannot upload`
+    （耗时约161s，HTTP500）。
+    日志显示到 vis=524288 仍走 conservative direct=1（window=131072 blocks 正好覆盖全部可见
+    blocks）；vis=526336 时 visible_blocks=131584 > window 131072 → 转 demand 路径，而一个
+    2048-query pass 的 selected-block union > n_slots(32768) → resolver overflow。
+  - 尝试 `slots=65536`：仍在 vis≈536,064 附近 overflow（还导致 startup free_after=0, streamed
+    device 1800MiB）；`chunk=512` + slots32768 仍在 vis≈536,064 overflow。
+  - **`QSA_PREFILL_CHUNK=128` + slots32768 + device-leaf 层级：成功**。
+    `prompt 927,469 | output1 | TTFT/total 6m49.3s | prefill 2.27k tok/s | phases submit 4m35s
+    devwait 2m13s`；输出 `The`，hash b344d80e24a36799（与短prompt同Leading token）。
+    chunk128把每个 pass 的 queries 限制到128 → union≤128×512=65536；实际union落在32768 slots内。
+- **意义**：首次证明 streamed QSA + 层级索引 + host-tier 可以在 1m 容量几何上处理 ~927k
+  真实 token prompt（非仅短prompt+大容量）。**代价** prefill 6m49s（2.27k tok/s），TTFT很长；
+  且默认chunk2048需要改动才能超过524288 tokens（resolver union overflow是真实瓶颈）。
+- **下一步**：更好的 demand resolver（按query子块分批resolve，或自适应把chunk切小/把union
+  分批upload，而不是整个pass一次性放不下就报错）；提高长prompt prefill速度；
+  之后才谈"1m可用/生产"。
