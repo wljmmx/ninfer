@@ -2202,3 +2202,5 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - 生效范围：目前先在 c1/batch=1（及 batch>1 按single-row group循环）的 demand branch 生效；
   注意 group切片要求 query/gate/attention/positions/block_ids/block_counts/valid/table_rows
   的维度语义（{D...,T,B} / {T,B,1,1} / {S,T,B,1} / {T,B,1,1}）。
+- **回归**：改动后 c8 1m soak（no-prefix-reuse，3波×8，max_new8）24/24 成功；
+  每波墙钟 29.2–30.2s（此前同配置曾测 17.9–19.2s，说明波时钟有±~40%波动，不影响正确性）。
