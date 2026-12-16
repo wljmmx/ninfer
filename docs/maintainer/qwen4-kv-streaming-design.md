@@ -2628,3 +2628,19 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   说明增加第3个state image（+64MiB）就重新落入高内存慢态；当前最佳仍是 **active2 + SI2 +
   slots4096 + vcap4096**（8/8但40–172s波动）。队列化本身正确（c8全接受），瓶颈是DFlash路径
   没有merged prefill导致的逐lane prefill和内存余量。
+
+## 133. round 129：DFlash merged-prefill sink 的内存可行性（未实施）
+
+- 核对 `TextContext::prefill_batch` / `run_layers`：`DFlashFeatureSink` 已有batch模式，
+  但 decode 用的持久缓冲 `pending_features` 形状是
+  `[hidden*taps=10240, draft_window+1=13, max_concurrency=8]`（约2.1MiB Device）。
+  merged prefill 的矩形宽度由 prompt chunk 决定（chunk2048），若要把8行整段特征留到 pass
+  结束后再append，需要约 `10240*2048*8*2 = 335MiB` 的新缓冲，会把当前本来就0的Device余量
+  再次耗尽。因此“给 prefill_batch_pass 接上 sink”不是免费修复，需另做流式/分块特征消费或
+  其他不保留整段的方法；本轮未改代码。
+- `NINFER_ALLOC_DEBUG=1` 探针：c8/1m 无vision时 text prefill workspace=437,095,424 B；
+  `NINFER_VISION_MAX_MERGED_TOKENS=16384` 与4096 的该行相同（debug只打印text_prefill各段，
+  vision总capacity未打印）。cap1024的一次启动在loading weights阶段OOM，属于残留状态/波动，
+  不作为稳定结论。
+- 继续保留：vision+streamed默认 active limit2、SI2、slots4096、vision cap4096；controller
+  队列化已验证生效，剩余核心目标是恢复可负担的 merged prefill/降低逐lane prefill时延。
