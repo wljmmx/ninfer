@@ -298,6 +298,10 @@ PinnedHostBuffer::PinnedHostBuffer(std::size_t size_bytes, bool mapped) {
     const cudaError_t err =
         mapped ? cudaHostAlloc(&ptr, size_bytes, cudaHostAllocMapped) : cudaMallocHost(&ptr, size_bytes);
     if (err != cudaSuccess) {
+        // cudaHostAlloc/cudaMallocHost failures stay latched in the runtime's last-error slot.
+        // The host-context arena deliberately degrades a refused pinned extent to pageable memory
+        // and continues, so the handled refusal must not poison the next CUDA_CHECK in the engine.
+        (void)cudaGetLastError();
         throw std::runtime_error(cuda_error_message(mapped ? "cudaHostAlloc failed"
                                                            : "cudaMallocHost failed",
                                                     err) +

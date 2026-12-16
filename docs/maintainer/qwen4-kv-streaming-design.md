@@ -2311,3 +2311,28 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   也可能是状态偶然；但至少证明在healthy clock window下自动profile可连续800请求不掉速。
 - 结合此前：auto-profile c8 累计 800 + 240 + 80 + 80等数百~千请求；c4/c2 也通过。
   仍缺：慢态的确定性触发/恢复方法（若生产端进入低功耗状态）、严格单层/整层parity。
+
+## 120. round 113：修掉 `--no-prefix-reuse` 的必需性 —— auto profile 默认前缀复用20/30/40波全过
+
+- **为什么之前会崩**：auto streaming c8 默认（slots16384 + SI8, streamed_device ~1161.9MiB）
+  下，prefix reuse 累积的 host-context/前缀状态会再吃几十~百MiB Device；wave8前后
+  `cudaMalloc failed: insufficient Device memory`，并且之前还有 `cudaMallocHost ... cudaErrorAlreadyMapped`
+  的**sticky CUDA error**污染后续 CUDA_CHECK（导致server退出）。
+- **两项修复**：
+  1. `arena.cu` PinnedHostBuffer 在 `cudaHostAlloc/cudaMallocHost` 失败后先
+     `cudaGetLastError()` 清掉粘滞错误再抛异常（host-context arena 会降级为 pageable 而非
+     让后续 CUDA_CHECK 崩）；`kv_stream_resolver_overflow` 等原有处理不变。
+  2. 8-lane auto profile默认再降设备占用：`NINFER_QSA_STREAM_SLOTS=8192`、
+     `NINFER_STATE_IMAGE_DEVICE_SLOTS=4`（原来16384/8）。实测 streamed_device
+     **990.9MiB, free_after199MiB**，GPU整体 used/free约 **23421/718MiB**（留出prefix上下文空间）。
+- **验证（默认prefix reuse，不传 `--no-prefix-reuse`）**：
+  - c8 1m auto profile（QSA_AUTO=1，无任何force/flag）：**30波×8=240请求全过**（250.2s，
+    8.1s/波；sm2835–2850MHz、power320–350W、temp<63°C；free~718MiB恒定；nm=8192，
+    anchor_slots=4 state_images=257MB）。
+  - c8 1m slots8192+SI4 40波×8=**320请求全过**（330.7s）。
+  - c8 262k auto profile prefix reuse10波×8=80/80（87.1s，free1562MiB）。
+  - c4 1m auto profile prefix reuse10波×4=40/40（39.2s，free778MiB）。
+  - 对照：同样 prefix reuse 下不改slots(16384)+SI8 在wave8 OOM；slots8192+SI8（free470）
+    也在wave9 OOM。**8192+SI4 (free715) 是关键。**
+- **结论**：`--no-prefix-reuse` 不再是必需；默认前缀复用下自动profile c8 1m可连续240–320
+  请求成功。此前“需显式 --no-prefix-reuse”的建议已被本轮替换。

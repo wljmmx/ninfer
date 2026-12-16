@@ -371,3 +371,13 @@ Round 112 addendum — 100-wave telemetry soak healthy:
   stayed 2835–2850 MHz, power 288.6–327 W (avg 312.1), temp <=62 C, GPU used/free ~23830/305 MiB.
   The earlier non-telemetry slow run drew only ~115 W; sampling may help keep boost clocks, or it
   was simply a healthy state window. Still no deterministic slow-state trigger/recovery.
+
+Round 113 addendum — prefix reuse no longer requires --no-prefix-reuse:
+- Prefix reuse at 16384 slots/SI8 filled Device memory by wave 8 (`cudaMalloc failed: insufficient
+  Device memory`) and a refused cudaMallocHost left a sticky cudaErrorAlreadyMapped that poisoned
+  later CUDA_CHECKs. PinnedHostBuffer now clears the latched error before rethrowing so the arena
+  can fall back to pageable backing.
+- Auto 8-lane defaults changed to 8192 stream slots and 4 state images, leaving ~718 MiB free.
+  With prefix reuse ON (no --no-prefix-reuse): c8 1m auto profile 30 waves x8 = 240/240 (250.2s),
+  explicit 8192/SI4 40 waves x8 = 320/320 (330.7s); c8 262k 10 waves 80/80; c4 1m 10 waves 40/40.
+  slots16384+SI4/SI8 or 8192+SI8 OOMed; the combination 8192+SI4 is the fix.
