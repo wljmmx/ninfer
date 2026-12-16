@@ -2722,14 +2722,15 @@ void apply_family_decode_defaults(EngineOptions& options,
         set_env_default("NINFER_KV_RESIDENCY_SLACK_MB", "512");
     }
     // Streamed-QSA automatic profile for both the default 262k ceiling and the opt-in 1m ceiling
-    // (NINFER_QSA_VISIBLE_TOKENS). Under the auto controller, make the proven production
-    // combination the default instead of requiring six more flags:
+    // (NINFER_QSA_VISIBLE_TOKENS). The controller decides whether the scene uses streamed storage
+    // (auto: from 128k, stable: from 262k, performance: from 64k; NINFER_QSA_STREAMED overrides),
+    // then the proven combination becomes the default instead of requiring six more flags:
     //   int8 index keys + coarse superblock screen + host tier; leaf keys on mapped host for
     //   multi-concurrency (>=4 lanes) where the device index plane does not fit; the existing
     //   4-image auto default plus 8192 slots at 8 lanes leave room for prefix reuse.
     //   Any explicit NINFER_QSA_* value still wins.
-    const bool qsa_stream_profile = std::getenv("NINFER_QSA_STREAMED") != nullptr &&
-                                    controller_mode() == ControllerMode::Auto;
+    const bool qsa_stream_profile =
+        qsa_streamed_enabled(controller_mode(), options.max_context);
     if (qsa_stream_profile) {
         set_env_default("NINFER_QSA_HOST_TIER", "1");
         bool q8 = std::getenv("NINFER_QSA_INDEX_Q8") != nullptr;

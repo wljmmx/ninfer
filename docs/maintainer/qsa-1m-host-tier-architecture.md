@@ -394,3 +394,13 @@ Round 116 addendum — 300-wave (2400-request) soak with default auto profile + 
   --no-prefix-reuse, no index/tier/slot/state overrides, no telemetry/monitor.
 - 300 waves x8 = 2400/2400 requests succeeded in 2432.6 s (40.5 min), avg 8.09 s/wave, max 8.86 s;
   no errors/OOM/HTTP500/exit. Final long-run evidence.
+
+Round 117 addendum — NINFER_QSA_STREAMED is controller-owned:
+- qsa_streamed_default(mode,max_context): auto >=128k, stable >=262k, performance >=64k; below
+  the threshold the legacy paged QSA path stays default. NINFER_QSA_STREAMED unset = controller
+  default, "0" = force off, any other non-empty value = force on.
+- plan_cache, QsaStreamRuntime and the model_instance QSA auto-profile all call
+  qsa_streamed_enabled(controller_mode(), max_context). No-env checks: auto@262k c8 8/8 streamed
+  (n_slots8192, host tier/Q8/coarse/leaf-host auto); auto@4096 legacy with no qsa-stream log
+  (DFlash2 k6 383.4 tok/s); stable@262k c8 8/8 (anchor_slots2); performance@262k c8 8/8
+  (anchor_slots8).

@@ -2371,3 +2371,22 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - 这是当前最高等级的长稳证据：40分钟单进程2400请求保持每波8s，且之前 800请求遥测soak、480请求无监控soak、262k 240请求、c2/c4等全部通过。
 - 最终推荐/默认：`NINFER_QSA_STREAMED=1`（262k默认）或再加 `NINFER_QSA_VISIBLE_TOKENS=1048576`（1m），
   controller auto + `--no-cuda-graph`（若需 graph 可另测）；**无需 `--no-prefix-reuse`**、无需手动Q8/COARSE/etc。
+
+## 124. round 117：`NINFER_QSA_STREAMED` 接入控制器 —— 按 mode/上下文默认启用或关闭
+
+- `controller_mode.h` 新增：
+  - `qsa_streamed_env_override()`：env 未设返回-1（走控制器默认），`"0"` 强制关，其它非空强制开；
+  - `qsa_streamed_default(mode, max_context)`：**auto ≥128k、stable ≥262k、performance ≥64k** 默认开，
+    小上下文默认关（保留 legacy paged QSA 快路径）；
+  - `qsa_streamed_enabled(mode, max_context)`：env 显式覆盖优先，否则用上述默认。
+- `decoder_state.cpp::plan_cache`、`QsaStreamRuntime` 构造函数、`model_instance.cpp` 的 QSA
+  auto profile 触发全部统一调用 `qsa_streamed_enabled(controller_mode(), context)`。
+  - model_instance 的 QSA 默认profile（host tier/Q8/COARSE/leaf-host/8-lane slots8192）现在在
+    控制器默认启用 streamed 的 stable/performance 场景下也自动生效，不必再设 env。
+- 实测（不设 `NINFER_QSA_STREAMED`/任何QSA env，仅 `--no-cuda-graph`）：
+  - **auto + 262k**：c8 8/8成功；日志 `[qsa-stream] n_slots=8192 host_tiered=1 index_total660(Q8)
+    coarse165 leaf_index_host660 streamed_device375.9` → 控制器默认已启用streamed+Q8层级。
+  - **auto + 4096**：无 `[qsa-stream]` 日志（legacy paged路径）；DFlash2 k6 decode **383.4 tok/s**。
+  - **stable + 262k**：c8 8/8成功；`anchor_slots=2`、host_tiered=1、n_slots8192、streamed_device375.9。
+  - **performance + 262k**：c8 8/8成功；`anchor_slots=8`、host_tiered=1、n_slots8192、streamed_device375.9。
+- env 仍可显式覆盖（`NINFER_QSA_STREAMED=0` 关、`=1` 开），用于AB/调试。

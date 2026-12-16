@@ -40,8 +40,10 @@ struct QsaStreamLayerRuntime {
 };
 
 // Program-owned streamed QSA runtime, attached to the text PagedKVCache. Allocation happens when
-// the cache is constructed (before graph capture). NINFER_QSA_STREAMED enables it; an unset or
-// zero value leaves the existing paged QSA path byte-for-byte active. NINFER_QSA_STREAM_SLOTS can
+// the cache is constructed (before graph capture). The controller mode and max_context decide
+// the default (see qsa_streamed_default in controller_mode.h); NINFER_QSA_STREAMED overrides it
+// explicitly (0 = off, any other non-empty value = on). Below the mode threshold the existing
+// paged QSA path stays active. NINFER_QSA_STREAM_SLOTS can
 // override the per-layer slot count; the default is min(n_blocks, 32768), large enough for the
 // measured long-context prefill unions (up to ~11k at 44k tokens) while keeping device memory
 // bounded for a 4-lane 262k cache.

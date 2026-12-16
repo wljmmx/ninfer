@@ -262,4 +262,35 @@ qsa_host_tier_policy(ControllerMode mode) noexcept {
             .demand_paging = true, .pager_batch_blocks = 8192};
 }
 
+// Streamed-QSA storage is a deployment-scene decision, not an operator-only env switch.
+//   stable       only at the 262k default ceiling and above; when the Device can no longer hold
+//                the context, the predictable host-backed streamed layout is the fallback.
+//   auto         from 128k upward: the balanced large-context default.
+//   performance  from 64k upward: take the streamed/host-tier path sooner for large prefill.
+// Below these ceilings the legacy paged QSA layout stays the default (small contexts do not need
+// the streamed runtime's host allocations). NINFER_QSA_STREAMED remains an explicit operator
+// override: unset = controller default, "0" = force off, any other non-empty value = force on.
+[[nodiscard]] inline int qsa_streamed_env_override() noexcept {
+    const char* value = std::getenv("NINFER_QSA_STREAMED");
+    if (value == nullptr || *value == '\0') return -1;
+    return (value[0] == '0' && value[1] == '\0') ? 0 : 1;
+}
+
+[[nodiscard]] inline constexpr bool
+qsa_streamed_default(ControllerMode mode, std::uint32_t max_context) noexcept {
+    switch (mode) {
+    case ControllerMode::Stable: return max_context >= 262144U;
+    case ControllerMode::Performance: return max_context >= 65536U;
+    case ControllerMode::Auto: break;
+    }
+    return max_context >= 131072U;
+}
+
+[[nodiscard]] inline bool
+qsa_streamed_enabled(ControllerMode mode, std::uint32_t max_context) noexcept {
+    const int override_value = qsa_streamed_env_override();
+    if (override_value >= 0) return override_value != 0;
+    return qsa_streamed_default(mode, max_context);
+}
+
 } // namespace ninfer

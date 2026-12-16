@@ -1,5 +1,6 @@
 #include "models/common/text_arch/state/decoder_state.h"
 #include "models/common/text_arch/state/qsa_stream_runtime.h"
+#include "core/controller_mode.h"
 
 #include <array>
 #include <limits>
@@ -59,11 +60,6 @@ bool kv_residency_contract_active() {
     return (releases || demotes) && retains;
 }
 
-bool streamed_qsa_requested() {
-    const char* value = std::getenv("NINFER_QSA_STREAMED");
-    return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
-}
-
 } // namespace
 
 PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std::uint32_t capacity,
@@ -77,7 +73,8 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
     }
     const PagedKVStorageLayout layer_storage = paged_kv_storage_layout(storage, head_dim);
     const bool streamed_qsa =
-        qsa != nullptr && qsa->indexed_layers == layers && streamed_qsa_requested();
+        qsa != nullptr && qsa->indexed_layers == layers &&
+        qsa_streamed_enabled(controller_mode(), capacity);
 
     const std::uint32_t logical_pages = page_count(capacity);
     if (physical_page_groups < logical_pages && !kv_residency_contract_active()) {

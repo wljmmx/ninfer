@@ -15,11 +15,6 @@
 namespace ninfer::models::text_arch {
 namespace {
 
-bool streamed_enabled() {
-    const char* value = std::getenv("NINFER_QSA_STREAMED");
-    return value != nullptr && *value != '\0' && std::string(value) != "0";
-}
-
 int index_key_bits_enabled() {
     const auto on = [](const char* name) {
         const char* value = std::getenv(name);
@@ -176,7 +171,7 @@ QsaStreamLayerRuntime::~QsaStreamLayerRuntime() {
 QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t max_context,
                                    std::int32_t kv_heads, KvCacheStorage storage,
                                    std::int32_t table_rows) {
-    if (!streamed_enabled() || indexed_layers == 0) return;
+    if (!qsa_streamed_enabled(controller_mode(), max_context) || indexed_layers == 0) return;
     if (max_context == 0 || kv_heads <= 0 || table_rows <= 0)
         throw std::invalid_argument("QSA stream runtime: invalid cache geometry");
     if (storage != KvCacheStorage::BFloat16 &&
