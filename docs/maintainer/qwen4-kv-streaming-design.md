@@ -2562,3 +2562,19 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   host-backed coarse index等；目标未完成，不打包发布。
 - 失败尝试（不在树内）：ordinary decode fallback 崩溃；scheduler截断decode membership会
   `DFlash batch row is not decode-ready`；均已revert。
+
+## 130. round 123：vision c8 自动缩 slots/SI；coarse-host 实验失败；c8/1m vision+dflash 仍未达速度
+
+- `model_instance` auto profile：当 `--vision` 且 max_concurrency≥8 时，自动使用
+  `NINFER_QSA_STREAM_SLOTS=4096` + `NINFER_STATE_IMAGE_DEVICE_SLOTS=2`（此前验证：
+  vision无spec的 c8/1m 8×8k wave **9.7s，8/8**；默认8192/SI4+vision曾271s）。
+- 尝试 coarse index 平面放 host UVA（`NINFER_QSA_INDEX_COARSE_HOST`，释放660MiB Device）：
+  实现了 mapped host coarse keys/scales，日志 `coarse_index_host=1 mapped_coarse_mib=660`；
+  但 c8/1m vision+dflash 的 TTFT反而到 **1m13s**，更慢，疑因 indexer 频繁从host读取。
+  **该实验已回退，不在树内**。
+- 当前状态（`--vision --spec dflash2 --draft-tokens 12`，q4native，1m，c8，auto profile）：
+  c8 4k：8/8、1.7s（已过）；c8/1m：多次重试仍只有少数请求在90s内完成
+  （TTFT约43.7s–55s，prefill约315–430 tok/s，远慢于无spec的9.7s），wave超时。
+  尚需找到dflash开启后的性能退化来源（已确认不是单个报错；单lane c1 4k dflash 305.5tok/s正常，
+  c1 1m vision+dflash一次测得17.8s/428tok/s prefill，提示高context+vision+dflash的内存/时钟状态
+  或merge被禁用后的prefill效率仍需优化）。

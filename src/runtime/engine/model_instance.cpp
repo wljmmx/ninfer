@@ -2777,8 +2777,11 @@ void apply_family_decode_defaults(EngineOptions& options,
         // 8192 slots + 4 state images leave ~715 MiB free and passed 40 waves with prefix reuse
         // on (320 requests) and 20 waves with it off, so prefer them unless the operator named
         // either count.
-        if (options.max_concurrency >= 8)
-            set_env_default("NINFER_QSA_STREAM_SLOTS", "8192");
+        if (options.max_concurrency >= 8) {
+            set_env_default("NINFER_QSA_STREAM_SLOTS", options.enable_vision ? "4096" : "8192");
+        }
+        if (options.enable_vision && options.max_concurrency >= 8)
+            set_env_default("NINFER_STATE_IMAGE_DEVICE_SLOTS", "2");
     }
     // Same overcommit guard for the auto policy's eight physical StateImages: on this artifact
     // the four extra images cost ~300 MiB that the 262k/c=4 plan does not have (measured: 8
