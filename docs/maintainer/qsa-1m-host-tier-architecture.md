@@ -277,3 +277,10 @@ Round 99 addendum — real 927k-token prompt at c1/1m:
   TTFT/total 6m49.3s, prefill 2.27k tok/s, output `The` (hash b344…). This is the first real
   near-1M-token prompt completion. Prefill is slow and chunk128 is mandatory >524k tokens until
   the resolver is made to resolve/upload in smaller query groups.
+
+Round 100 addendum — chunk256 also passes:
+- Same 927,469-token prompt (c1, 1m, Q8+COARSE device leaf, slots32768) with
+  QSA_PREFILL_CHUNK=256: TTFT/total 4m24.6 s, prefill 3.51k tok/s, output `The` (b344…).
+  That is ~35% faster than chunk128 (6m49.3 s, 2.27k tok/s). chunk512 still hit resolver overflow
+  at ~536k. Recommended workaround for >524k-token prompts is chunk256 until the resolver can
+  resolve in query groups.

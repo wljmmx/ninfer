@@ -2089,3 +2089,15 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
 - **下一步**：更好的 demand resolver（按query子块分批resolve，或自适应把chunk切小/把union
   分批upload，而不是整个pass一次性放不下就报错）；提高长prompt prefill速度；
   之后才谈"1m可用/生产"。
+
+## 107. round 100：`prefill_chunk=256` 也能过 927k prompt，TTFT 降到 4m24.6s
+
+- 同一 927,469-token prompt、c1、1m geometry、Q8+COARSE device-leaf、slots32768：
+  `QSA_PREFILL_CHUNK=256` **成功**：TTFT/total **4m24.6s**、prefill **3.51k tok/s**
+  （phases submit2m59.5s devwait1m24.6s），输出 `The` hash b344d80e24a36799。
+  对比 chunk128 的6m49.3s/2.27k → **chunk256快约35%**，是目前的推荐折中：
+  chunk512/2048在~536k仍resolver overflow，chunk256通过（union瓶颈的经验边界）。
+- 目前实际1m长文配置：`QSA_PREFILL_CHUNK=256`（>524k tokens必须）+ `NINFER_QSA_INDEX_Q8=1`
+  `NINFER_QSA_INDEX_COARSE=1` + device leaf（c1）或 LEAF_HOST（c8）；其它默认/auto。
+- 仍未解决：这是配置性workaround而不是resolver本身可分批；1m长文prefill 4.4分钟仍慢；
+  长稳（小时级）、MTP≥200、完整parity未完成。不能称生产可用。
