@@ -2156,3 +2156,26 @@ CPU恢复/正常GPU paged路径），但 QSA streamed 的 prepare/upload/fallbac
   通过，是迄今最好的稳定性证据（c8 5.5分钟连续）。仍未做小时级/多样混合请求。
 - 仍缺：MTP≥200（MTP3 189；DFlash2 k6 268已过）、完整单层/整层数值parity、小时级soak、
   1m真实长文默认chunk的resolver分批修复。
+
+## 111. round 104（末轮）：MTP draft=5 达到 ~200 tok/s（边际达标）；DFlash2 k6=268 明确达标
+
+- 同4k修复档配置（c1、maxctx4096、prompt361、max_new64、Q8、host-tier window1024、auto、
+  no-graph，不开层级）调 MTP draft tokens：
+
+  | spec | decode tok/s | accepted |
+  |---|---:|---|
+  | mtp2 | 198.0 | 36/54 (66.7%) |
+  | mtp3 | 189.0 | 38/75 (50.7%) |
+  | mtp4 | 183.9 | 42/80 (52.5%) |
+  | **mtp5** | **200.0 / 201.2 / 200.6（3次）** | 43/94 (45.7%) |
+  | DFlash2 k6 | **268.1** | 49/78 (62.8%) |
+
+  → MTP draft5 边际达到 ≥200（三次 200.0–201.2，窗口内稳定），但余量很小；DFlash2 k6
+  268.1 达标更稳。MTP3/4 未达。
+- **末轮状态**：硬件指标层面已见
+  ①KV默认262k/c8通过，②1m容量下c1真实927k prompt通过（chunk256）、c8 1m并发通过（层级+LEAF_HOST+SI8+no-prefix-reuse），
+  ③c1 no-MTP decode 109.7–118.6≥100，④DFlash2 268/MTP5~200≥200，
+  ⑤c2/c4/c8无prefix-reuse soak 20/40/240请求全过。
+  但仍有：小时级soak未做、严格单层/整层parity未完成（Q8 PPL+0.12%，层级PPL c16k反优但
+  选择集合不同）、1m真实长文需chunk256的resolver workaround、以及所有新优化都是env开关
+  而非默认——因此**不满足生产可用声明**，goal保持active。

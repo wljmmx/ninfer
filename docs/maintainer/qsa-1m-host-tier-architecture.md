@@ -310,3 +310,10 @@ Round 103 addendum — multi-concurrency soak (no-prefix-reuse):
   since no-prefix-reuse. No HTTP500, no pinned exhaustion, no server death.
 - Prompts are ~7.5–9k tokens each; 1m is the max-context geometry, not per-request text length.
 - Still pending: hour-scale/diverse-request soak, MTP≥200, strict layer parity, batched resolver.
+
+Round 104 addendum — MTP draft tuning at the 4k gate:
+- MTP draft2 198.0, draft3 189.0, draft4 183.9, **draft5 200.0 / 201.2 / 200.6 tok/s**
+  (accepted 43/94). DFlash2 k6 268.1. So MTP5 marginally meets ≥200; DFlash2 passes comfortably.
+- Overall: most numeric targets now have passing points, but hour-scale soak and strict layer
+  parity are still missing, the 1m real-text path needs chunk256 workaround, and all upgrades remain
+  env opt-in. Goal left active; not production-ready.
