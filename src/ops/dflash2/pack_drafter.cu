@@ -919,7 +919,16 @@ bool PackDrafter::context(const void* taps_bf16, const std::int32_t* positions, 
             cudaStreamSynchronize(stream) != cudaSuccess) {
             throw std::runtime_error("reading the context positions failed");
         }
-        if (static_cast<int64_t>(pos0) != i.next_pos_[i.bound_]) { begin_request(stream); }
+        const std::int64_t previous_pos = i.next_pos_[i.bound_];
+        const bool begins_request = static_cast<std::int64_t>(pos0) != previous_pos;
+        if (n > 64 && std::getenv("NINFER_DFLASH2_PACK_CONTEXT_PROBE") != nullptr) {
+            std::fprintf(stderr, "[pack-ctx] seq=%d n=%d pos0=%d prev=%lld begin=%d epoch=%d started=%d\n",
+                         i.bound_, n, pos0, static_cast<long long>(previous_pos),
+                         begins_request ? 1 : 0,
+                         i.epoch_[i.bound_], i.started_[i.bound_] ? 1 : 0);
+            std::fflush(stderr);
+        }
+        if (begins_request) { begin_request(stream); }
         const int tap_n = i.g.taps_width();
         const int begin = std::max(0, n - kRing);   // rows older than the ring are dead
         for (int r0 = begin; r0 < n; r0 += kRows) {
@@ -1142,4 +1151,3 @@ bool PackDrafter::topk_from_logits(const float* logits_row_major, int rows, int 
 }
 
 } // namespace ninfer::dflash2
-

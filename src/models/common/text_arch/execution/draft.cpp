@@ -402,6 +402,59 @@ void append_context_impl(Context& state, const Tensor& features, const Tensor& p
                                  envelope.max_count);
                     std::fflush(stderr);
                 }
+                if (std::getenv("NINFER_DFLASH2_FEATURE_HASH") != nullptr && live_rows > 0) {
+                    const std::size_t feature_row_bytes =
+                        static_cast<std::size_t>(dimension(local_features.ne[0])) * 2U;
+                    const std::size_t hash_bytes =
+                        feature_row_bytes * static_cast<std::size_t>(live_rows);
+                    std::vector<std::uint8_t> host_bytes(hash_bytes);
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        host_bytes.data(),
+                        feat_base + static_cast<std::size_t>(row) * feat_row_bytes, hash_bytes,
+                        cudaMemcpyDeviceToHost, state.execution.device.stream));
+                    CUDA_CHECK(cudaStreamSynchronize(state.execution.device.stream));
+                    std::uint64_t hash = 1469598103934665603ULL;
+                    for (const std::uint8_t byte : host_bytes) {
+                        hash ^= byte;
+                        hash *= 1099511628211ULL;
+                    }
+                    std::fprintf(stderr,
+                                 "[feat-hash] batch=%d lane=%d width=%d live=%d bytes=%zu hash=%016llx\n",
+                                 batch, append_pack_lane(state, row), width, live_rows, hash_bytes,
+                                 static_cast<unsigned long long>(hash));
+                    std::fflush(stderr);
+                    // Per-token feature hashes: the two arms chunk a prompt differently (single-lane
+                    // stops at its capture frontiers, merged caps a row at 1024 columns), so whole
+                    // append digests cannot be compared across arms. One line per token lets the two
+                    // logs be aligned by absolute position instead.
+                    if (const char* per_token = std::getenv("NINFER_DFLASH2_FEATURE_HASH_TOKENS")) {
+                        if (per_token[0] != '0') {
+                            std::vector<std::int32_t> token_positions(
+                                static_cast<std::size_t>(live_rows));
+                            CUDA_CHECK(cudaMemcpyAsync(
+                                token_positions.data(),
+                                pos_base + static_cast<std::size_t>(row) * width,
+                                static_cast<std::size_t>(live_rows) * sizeof(std::int32_t),
+                                cudaMemcpyDeviceToHost, state.execution.device.stream));
+                            CUDA_CHECK(cudaStreamSynchronize(state.execution.device.stream));
+                            for (std::int32_t t = 0; t < live_rows; ++t) {
+                                std::uint64_t token_hash = 1469598103934665603ULL;
+                                const std::uint8_t* token_bytes =
+                                    host_bytes.data() + static_cast<std::size_t>(t) * feature_row_bytes;
+                                for (std::size_t b = 0; b < feature_row_bytes; ++b) {
+                                    token_hash ^= token_bytes[b];
+                                    token_hash *= 1099511628211ULL;
+                                }
+                                std::fprintf(stderr,
+                                             "[feat-tok] lane=%d pos=%d hash=%016llx\n",
+                                             append_pack_lane(state, row),
+                                             static_cast<int>(token_positions[static_cast<std::size_t>(t)]),
+                                             static_cast<unsigned long long>(token_hash));
+                            }
+                            std::fflush(stderr);
+                        }
+                    }
+                }
                 if (live_rows <= 0) { continue; }
                 std::string error;
                 const std::int32_t pack_lane = append_pack_lane(state, row);
