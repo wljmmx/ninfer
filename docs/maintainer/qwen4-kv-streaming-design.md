@@ -2917,7 +2917,8 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
 - 验证（修复后同配置）：
   - 无 vision 8 lanes 长 prompt 强制 merged：**8/8**，wall 19.4s 与 5.3s（两个窗口两次）；
     修复前同一运行 3.3s 时 2/8 后 `cudaErrorIllegalAddress`。
-  - 有 vision 8 lanes 同配置：**8/8**，wall 110.8s（慢窗口，仍全完成、无 CUDA 错误）。
+  - 有 vision 8 lanes 同配置：**8/8** 两次，wall 110.8s（慢窗口）与 53.2s（较快窗口，
+    各 lane 15.3–53.2s），均全完成、无 CUDA 错误。
   - `NINFER_QSA_HOST_TIER_STATS` 抽样：tail pass 的 vis 从 1 变为真实 prompt 长度
     （3609/3617/3631/3633/3667/3693）；不再出现 vis=1 的 1024-wide merged pass。
   - `max_tokens=1` 的混合 pass 复现配置（无 vision，8 lanes，chars12000，强制 merged）：
@@ -2926,6 +2927,11 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
     seq0 tail537 + seq1@1024、seq1@2048 + seq2@0、seq1 tail527 + seq2@1024），mixed pass
     之后请求继续完成（57.2s/75.9s/95.9s）；修复前同配置在第 3 个 mixed pass 处崩溃。
     该运行属慢窗口，不作性能数据，只作 mixed-pass 不再越界的证据。
+  - `ninfer.exe` 已一起重链；短 prompt（"The capital of France is"、fp8、max_context 2048）
+    greedy 24 token 正常输出 ids（`760 1156 682 …`）。这不是 canonical 400-char gate prompt，
+    未当作 24-id/PPL 门禁结果。
+  - 同窗口 A/B（默认 vs 强制 merged，vision，8 lanes 长 prompt）：默认臂一次进入慢窗口
+    （120s 0/8 完成，只有 pack-ctx 记录），未得到可比较的时延，性能结论仍待快窗口复测。
 - 诊断代码保留（默认关）：`NINFER_DFLASH2_FEATURE_HASH`（整段 FNV）、
   `NINFER_DFLASH2_FEATURE_HASH_TOKENS=1`（按 token FNV，position 从 device positions 读回）、
   `NINFER_DFLASH2_PACK_CONTEXT_PROBE`（PackDrafter::context 的 seq/n/pos0/prev/begin/epoch）。
