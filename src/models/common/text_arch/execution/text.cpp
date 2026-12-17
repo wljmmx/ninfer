@@ -2135,8 +2135,20 @@ void TextContext::prefill_batch(std::span<const std::int32_t> ids,
     }
     std::int32_t pass_visible = 0;
     for (std::int32_t row = 0; row < batch; ++row) {
+        // A ragged merged row leaves the rectangle columns past its live count zero-filled in the
+        // positions span, so the last physical column is not that row's prefix frontier. Read the
+        // last live column instead: a tail row (e.g. base 3072, live 559, width 1024) merged next
+        // to a full row (base 1024, live 1024) used to contribute only its zero padding, leaving
+        // pass_visible at the other row's 2048 while this row's queries sit at positions 3072+.
+        // The QSA indexer is then sized for 512 blocks while those queries need 908, and its score
+        // writes run past the plan columns -> cudaErrorIllegalAddress (saw it in
+        // launch_indexer_streamed after the first merged pair completed and lane reuse mixed a
+        // fresh request with a continuing one).
+        const std::int32_t live = valid_columns[static_cast<std::size_t>(row)];
+        if (live <= 0) { continue; }
+        const std::int32_t last_column = std::min(live, width) - 1;
         const std::int32_t last = positions[static_cast<std::size_t>(row) * width +
-                                            static_cast<std::size_t>(width) - 1];
+                                            static_cast<std::size_t>(last_column)];
         pass_visible = std::max(pass_visible, last + 1);
     }
     ScopedValue<std::int32_t> qsa_visible_binding(active_qsa_visible_tokens_, pass_visible);

@@ -2888,3 +2888,43 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
   **每token并不比单lane慢，甚至略快**。此前将merged与无vision无spec快窗口的55s控制直接比较不成立；
   当前慢主要来自GPU/vision+dflash慢窗口而非merged本身。下一步需同窗口A/B：默认单lane vs强制merged
   各一波，确认merged实际收益后再决定默认。
+
+## 153. 根因定位：混合进度 merged row 的 QSA indexer visible 过小 -> 越界；修复后 8-lane 长 prompt 不再非法访存
+
+- 复现（2026-12-17，无 vision，`--spec dflash2 --draft-tokens 12 --no-cuda-graph`，强制 merged
+  `NINFER_PREFILL_BATCH_EXEC=1 NINFER_PREFILL_ADMIT_FIRST=1`，8 lanes，prompt 3.5–3.7k）：
+  前两个 lane 的 4 个 merged pass 完成后 req#1/#2 done；紧接着第二对 lane 跑 3 个 pass 后
+  `cudaErrorIllegalAddress`（`grouped_swiglu.cu:266`；加 `CUDA_LAUNCH_BLOCKING=1` 后报在
+  `qsa/indexer_launch.cu:150 launch_indexer_streamed`，即 streamed QSA indexer）。
+  `NINFER_DFLASH_BATCH_NO_CAPTURE=1`（capture/consume 都不做）同样在第二对 lane 崩，说明
+  **不是** DFlash sink/consume，是 generic merged prefill。4-lane 同配置 4/4 正常；
+  8-lane 才会在前一对 lane 结束、lane 被新请求复用后合并「fresh row + 继续中的 row」。
+- 首个坏 pass 的形态（`NINFER_QSA_HOST_TIER_STATS=1` + `NINFER_DFLASH2_PACK_CONTEXT_PROBE=1`）：
+  一个 mixed pass 是 seq0(new, base 0) + seq2(continue, base 2048)，`vis=3072`，该 pass 自己
+  成功；下一个 pass `w=1024 b=2 vis=2048` 在 layer 0 的 indexer 崩溃。按 positions：
+  row A base=1024 live=1024（最后一列 2047 -> 2048）；row B base=3072 live=559（tail，
+  width=1024 的 padding 列 positions=0）。`text.cpp` 的 `pass_visible` 取每行**最后一列**
+  （`positions[row*width + width - 1]`）加一：row B 只贡献 1，pass_visible=2048。
+  QSA indexer 的 `max_visible_tokens=pass_visible` -> columns=512 blocks；但 row B 的 query
+  在 positions 3072..3630，需要 908 blocks -> `indexer_score` 的
+  `scores[slot * columns + g]` 写越界 -> 异步 illegal address（由下一个 kernel 的 CHECK 报出）。
+- 修复（`text.cpp` `TextContext::prefill_batch`）：`pass_visible` 改为按每行
+  `valid_columns` 读最后一列有效 position：
+  `last = positions[row*width + min(live,width) - 1]`。tail 行现在给出 3631 而不是 1，
+  indexer 按 3631 visible 分配（960 columns），不再越界；QSA host-tier prepare 的
+  `visible_blocks` 也随之变正确（此前 tail pass 的 vis=1 只 pin 1 block/row，却因
+  `pass_visible < width` 回退到 1M capacity 的 indexer，是同一处的隐性错配）。
+- 验证（修复后同配置）：
+  - 无 vision 8 lanes 长 prompt 强制 merged：**8/8**，wall 19.4s 与 5.3s（两个窗口两次）；
+    修复前同一运行 3.3s 时 2/8 后 `cudaErrorIllegalAddress`。
+  - 有 vision 8 lanes 同配置：**8/8**，wall 110.8s（慢窗口，仍全完成、无 CUDA 错误）。
+  - `NINFER_QSA_HOST_TIER_STATS` 抽样：tail pass 的 vis 从 1 变为真实 prompt 长度
+    （3609/3617/3631/3633/3667/3693）；不再出现 vis=1 的 1024-wide merged pass。
+  - `max_tokens=1` 的混合 pass 复现配置：修复后一次慢窗口运行 120s 只完成 2 个 merged pass
+    （超时），未见 CUDA 错误；仅作记录，不算完整验证。
+- 诊断代码保留（默认关）：`NINFER_DFLASH2_FEATURE_HASH`（整段 FNV）、
+  `NINFER_DFLASH2_FEATURE_HASH_TOKENS=1`（按 token FNV，position 从 device positions 读回）、
+  `NINFER_DFLASH2_PACK_CONTEXT_PROBE`（PackDrafter::context 的 seq/n/pos0/prev/begin/epoch）。
+  per-token hash 对照：第一段 1024（同形状）bitwise 相同；形状不同（batch1 width1249 vs
+  batch2 width1024）从 position 10 起就有差异 -> 说明 hash 只适合同形状对照，不能把不同
+  分段/宽度的差异当 bug。运行脚本 `.temp/qsa_stream/run_wave.py`（gitignored）。
