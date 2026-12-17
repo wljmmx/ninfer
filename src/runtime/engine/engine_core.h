@@ -4448,6 +4448,14 @@ private:
                     // Q67/S1: one merged pass carried several lanes' chunks. Every row that finished
                     // owns a pending token, and committing a multi-row pending is the same call the
                     // decode batch uses.
+                    for (std::size_t row = 0; row < merged->processed_count; ++row) {
+                        auto& request = slots_[merged->processed_lanes[row]];
+                        if (request != nullptr) {
+                            request->computed_prompt_tokens += merged->processed_tokens[row];
+                            cumulative_stats_.computed_prefill_tokens +=
+                                merged->processed_tokens[row];
+                        }
+                    }
                     for (std::size_t row = 0; row < merged->count; ++row) {
                         if (auto& request = slots_[merged->lanes[row]]; request != nullptr) {
                             request->begin = merged->summaries[row];

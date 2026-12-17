@@ -676,6 +676,11 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
     }
 
     result.progress.processed_prompt_tokens = processed;
+    for (std::size_t b = 0; b < batch; ++b) {
+        result.processed_lanes[b]  = rows[selected[b]].lane;
+        result.processed_tokens[b] = rows[selected[b]].count;
+        ++result.processed_count;
+    }
     if (result.count != 0) {
         result.progress.complete = true;
         const runtime::BatchedGeneratedRound round{

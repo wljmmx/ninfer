@@ -673,6 +673,9 @@ public:
         PrefillProgress progress;
         std::array<std::uint32_t, kMaximumConcurrency> lanes{};
         std::array<runtime::BeginSummary, kMaximumConcurrency> summaries{};
+        std::array<std::uint32_t, kMaximumConcurrency> processed_lanes{};
+        std::array<std::uint32_t, kMaximumConcurrency> processed_tokens{};
+        std::size_t processed_count = 0;
         std::size_t count = 0;
     };
     [[nodiscard]] std::optional<MergedPrefillResult> advance_prefill_batch();
