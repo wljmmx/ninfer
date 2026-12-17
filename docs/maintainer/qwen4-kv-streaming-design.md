@@ -2879,3 +2879,12 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
 - 开启sink时同形状 pass wall_ms=9.3-15s；关闭sink几乎不变（9.35/10.37s）。说明DFlash capture/consume
   不是慢源；慢在 generic merged prefill（QSA/常规层batch路径）本身，与之前illegal access同属
   generic merged + streamed QSA前置问题。当前merged路径不可用，目标active。
+
+## 152. 同等慢窗口基线：单lane vision+dflash也极慢，merged每token并不更慢
+- 同窗口单lane基线（不强制merge、NINFER_STAGE_TIMING=1、c8/1m vision+dflash2、单请求8k prompt）：
+  wall=51s，1/1完成；columns=2048层计时也有mixer attn 185ms/layer、ffn 606ms/layer等尖峰。
+- 紧接其后的同窗口强制merged逐pass计时：rows=2 width=1024 columns=2048 wall_ms=4600.4/8222.5/14841.9。
+  单lane8k约需4个2048-chunk，51s/4≈12.7s per2048 tokens；merged每pass处理2048 tokens约9-10s，
+  **每token并不比单lane慢，甚至略快**。此前将merged与无vision无spec快窗口的55s控制直接比较不成立；
+  当前慢主要来自GPU/vision+dflash慢窗口而非merged本身。下一步需同窗口A/B：默认单lane vs强制merged
+  各一波，确认merged实际收益后再决定默认。
