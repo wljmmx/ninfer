@@ -3164,3 +3164,15 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
 - 重建后的默认验证：`default_si1`（不带 SI env，仅 diagnostics env） → state_images=74891264
   （SI1 生效）、35.17s 完成、free=965.3、gqa max63.6/avg25.9；`default_si1_2` 35.55s。
   门禁：24-id 逐位一致；PPL overall 1441 0.161607 1.175399 一致。
+
+### 163.1 Console reboot 后没有带 --vision，SI1 默认需不依赖 vision（2026-12-17 23:43）
+
+- 用户重启 console 后实际 argv **无 --vision**（vision false），因此 163 中要求 enable_vision 的 SI1
+  默认没有生效：`state_images=299565056`（4），free_after=1156.4，n_slots=8192。
+- 该 no-vision console 下 100,875 token 请求（62 tools, max_new 2048）TTFT 75.1s / prefill 1.36k tok/s，
+  中间有 409 tok/s 窗口 → 仍是慢态。
+- 另做 no-vision 95,594 探针：SI4 **50.52s** 完成（free 991.3），SI1 **49.08s** 完成（free 1195.2，
+  gqa max108/avg42）→ SI1 对 no-vision 至少无害，慢窗存在时 SI1 更安全。
+- 修改 `model_instance.cpp`：SI1 默认条件去掉 `enable_vision`，改为
+  `max_concurrency >= 4 && max_context >= 262144`（其它 <262k 及无 vision c8 仍按原逻辑）。
+  重新跑 24-id / PPL 门禁不变。

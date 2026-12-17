@@ -2817,8 +2817,11 @@ void apply_family_decode_defaults(EngineOptions& options,
         // 35.5-48.8 s; SI=1 alone (no coarse-host) was fast 35.5 s, while coarse-host alone
         // with the default 4 images was slow (60 s timeout) -> the image count is the cause.
         // Keep 4 below the streamed/262k scene; use 1 for vision at >=262144 and c>=4.
-        if (options.enable_vision && options.max_concurrency >= 4 &&
-            options.max_context >= 262144U)
+        // The user's console now starts without --vision (config lost on reboot): the
+        // 262k/c4 no-vision scene also benefits from the same 1-image profile (measured
+        // 49.1 s vs 50.5 s with 4; the slow state was observed after reboot at 4).
+        // Apply 1 to every streamed >=262144 c>=4 profile, vision or not.
+        if (options.max_concurrency >= 4 && options.max_context >= 262144U)
             set_env_default("NINFER_STATE_IMAGE_DEVICE_SLOTS", "1");
         else if (options.enable_vision && options.max_concurrency >= 8)
             set_env_default("NINFER_STATE_IMAGE_DEVICE_SLOTS", "4");

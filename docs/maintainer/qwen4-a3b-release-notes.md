@@ -76,6 +76,10 @@ intermittent GPU slow window at the 1M-context streamed-QSA scene.
   (content 51/reasoning 510). Gates: 24-id identical, PPL 1.175399 unchanged.
 - Re-run of the 100k synthetic prompt hit the known prefill slow window again (409 tok/s/100W) and was
 
+### Addendum 23:50 — the rebooted console starts without --vision
+
+The StateImages=1 default now applies to every streamed >=262144 c>=4 profile (vision or not): the user's restarted console omitted --vision, so vision 4 images still applied and a 100,875-token request had TTFT 75s with 409 tok/s windows; broadening the default makes the current console pick SI1 (state_images=74891264). No-vision probes: SI4 50.5s vs SI1 49.1s, both fast. Gates unchanged.
+
 ### Addendum 23:20 — slow window fixed for vision 262k/c4: Device StateImages 1
 
 After a reboot the slower vision scene still timed out (5/5 with 4 Device StateImages). A post-reboot A/B kept everything equal and only changed STATE_IMAGE_DEVICE_SLOTS:
