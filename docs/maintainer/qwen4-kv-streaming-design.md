@@ -2930,6 +2930,16 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
   - `ninfer.exe` 已一起重链；短 prompt（"The capital of France is"、fp8、max_context 2048）
     greedy 24 token 正常输出 ids（`760 1156 682 …`）。这不是 canonical 400-char gate prompt，
     未当作 24-id/PPL 门禁结果。
+  - 结构门禁（修复后二进制，CLI 均重链）：
+    - q4native 24-id gate：prompt = 当前 audit 文档首 400 字符（归一化空白；prompt tokens=281，
+      fp8 KV，max_context 1024，greedy，`--print-token-ids`）→
+      `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`，
+      与 12-15 记录 `.temp/p48/s3987_q4_24id.log` **逐位一致**（注意：release notes 里的旧
+      `760 1156 369 …` 属于更早的 400 字符 prompt，当前文档首段已变，不能直接用）。
+    - q4native PPL gate（`.temp/p48/ppl_text.txt`，context 512 / stride 256，fp8 KV）：
+      `overall 1441 0.161607 1.175399`，与 12-15 记录 `.temp/p48/s3988_q4_ppl.log` **一致**。
+    - 这两项门禁是 max_context=1024 / fp8 KV，QSA streamed 关闭，覆盖的是普通路径的数值
+      基线（也确认了本次 text.cpp 改动没有影响它们）；merged/streamed 路径的门禁尚需另立基线。
   - 同窗口 A/B（默认 vs 强制 merged，vision，8 lanes 长 prompt）：默认臂一次进入慢窗口
     （120s 0/8 完成，只有 pack-ctx 记录），未得到可比较的时延，性能结论仍待快窗口复测。
     无 vision 的默认臂同样慢窗口（120s 2/8），但其 pack-ctx 分布为 1024x10 + 510/559x1 →
