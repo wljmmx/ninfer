@@ -2772,6 +2772,17 @@ void apply_family_decode_defaults(EngineOptions& options,
         if (q8 && !q4 && !fp8) set_env_default("NINFER_QSA_INDEX_COARSE", "1");
         if (q8 && !q4 && !fp8 && options.max_concurrency >= 4)
             set_env_default("NINFER_QSA_INDEX_LEAF_HOST", "1");
+        // 1m geometry (2026-12-17): the coarse superblock index plane is ~660 MiB of Device memory
+        // at max_context > 262144. Measured on the 8-lane, 1M scene: startup free_after = 0.0 and
+        // the streamed sparse-GQA kernel flips into a 10-100x slow state (one pass 2.9 ms on one
+        // layer, 160 ms on the next; power 102 W vs 290 W); 512k/262k (free 347/646) stay fast,
+        // and holding 300 MiB from another process at 512k reproduces the slow state (free -> 0),
+        // releasing it restores the fast window. Moving the coarse plane to mapped pinned host
+        // memory raises free_after to ~458 MiB (no vision) and removes the slow state (8/8 runs);
+        // under vision it leaves ~252 MiB, so the 1m vision scene also drops Device StateImages
+        // to 2 (~386 MiB free, 6/6 runs fast). Explicit env still wins.
+        if (options.max_context > 262144U && q8 && !q4 && !fp8)
+            set_env_default("NINFER_QSA_INDEX_COARSE_HOST", "1");
         // 8-lane 1m: 32768 slots left the card at ~0 free bytes (WDDM slow regime), and 16384
         // still ran out during prefix-reuse sessions (prefix contexts hold extra Device memory).
         // 8192 slots + 4 state images leave ~715 MiB free and passed 40 waves with prefix reuse
@@ -2780,8 +2791,13 @@ void apply_family_decode_defaults(EngineOptions& options,
         if (options.max_concurrency >= 8) {
             set_env_default("NINFER_QSA_STREAM_SLOTS", options.enable_vision ? "4096" : "8192");
         }
+        // At the 1m ceiling vision leaves ~252 MiB free even with the coarse plane on host
+        // (borderline: 2 fast runs, 1 slow). Two Device StateImages raise it to ~386 MiB but
+        // 1 of 4 runs still showed an 88 ms gqa; one Device StateImage leaves ~447 MiB and
+        // 4/4 runs stayed fast (max gqa 4.6-4.8 ms). 262k and below keep the proven 4.
         if (options.enable_vision && options.max_concurrency >= 8)
-            set_env_default("NINFER_STATE_IMAGE_DEVICE_SLOTS", "4");
+            set_env_default("NINFER_STATE_IMAGE_DEVICE_SLOTS",
+                            options.max_context > 262144U ? "1" : "4");
         if (options.enable_vision) {
             // At the 1m ceiling the vision encode workspace is planned for 16k merged tokens
             // (~430 MiB more than the text plan). Cap the planned item to 4096 merged tokens in

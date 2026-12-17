@@ -3041,3 +3041,18 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
   3.68→3.30 GiB），已 revert，不在本提交。
 - 状态：这是经实测的 1M 缓解/修复配置；**默认仍是 opt-in env**，未在 auto profile 默认启用，
   24-id/PPL 门禁也未在该配置下重跑（非流式门禁不受影响）。
+
+## 158. 把慢窗口修复设为 1M auto profile 默认（2026-12-17）：COARSE_HOST + vision 1M SI=1；默认无 env 复验 + 门禁重跑
+
+- `model_instance.cpp` 的 streamed QSA auto profile：
+  - `max_context > 262144` 且 Q8（非 Q4/FP8）→ 默认 `NINFER_QSA_INDEX_COARSE_HOST=1`；
+  - vision 且 c>=8：1M 下 `NINFER_STATE_IMAGE_DEVICE_SLOTS` 由 4 改为 1（262k 及以下保持 4）；
+  - 显式 env 仍优先。
+- 默认（不设修复 env）复验，1M、8-lane、chars12000、forced merged：
+  - 无 vision：def1m_1..3 **3/3 8/8**，wall 4.84–4.89s；
+  - 有 vision（SI=1 默认后）：defv2_1..4 **4/4 8/8**，wall 4.84–4.88s，maxgqa 4.66–8.15ms。
+  - 之前 SI=2 时：defv_1..3 的 TTFT 9.1 / 1.1 / 10.0s，defvt_1..4 中 1 次 maxgqa 87.65ms →
+    free 386MiB 仍临界；SI=1 时 free_after 446.6MiB，4/4 快（显式 SI=1 的 vsi1 也 4/4 快）。
+- 重链 ninfer.exe / ninfer-perplexity.exe 并重跑门禁：
+  - 24-id：`760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18` 与基线一致；
+  - PPL：overall 1441 0.161607 1.175399 一致（非流式、max_context 1024/fp8，不受默认影响）。
