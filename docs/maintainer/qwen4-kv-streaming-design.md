@@ -2981,3 +2981,28 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
   慢窗问题**未解决**。性能实验须用 `[qsa-tier-t]` 的 gqa（快窗 <~10 ms）作窗口可用判据并重试。
 - 诊断代码（默认关）：`NINFER_QSA_FALLBACK_PROBE`；改动 sparse_gqa_arguments.cuh、
   sparse_gqa_launch.cu、sparse_gqa_tile.cuh、sparse_gqa_simt.cuh。
+
+## 155. 慢窗口与显存余量强相关（同日追加）：512k/262k 8/8 快，1M free_after=0 仍频繁慢
+
+- 外部剖析工具：本机有 ncu 2026.4.0、nsys 2026.5.2、wpr/xperf + GPUView；但 ncu/nsys 都需要
+  额外显存，本 1M 配置启动后 free_after=0 装不下 —— ncu 报
+  `Insufficient free memory for SW counter` / `Allocation failed!`，nsys 下 warmup
+  直接 `cudaMalloc failed: insufficient Device memory`（layer1 prefill columns=2048）。
+  （ncu 失败时在 %TEMP% 留下一个 22.4GB 临时文件，已删除，C 盘恢复到 57.6GB。）
+- 同一 8-lane / chars12000 / no-vision / forced-merged 负载，只改 `--max-context`：
+  | max_context | streamed_device_mib | free_after_mib | 结果 |
+  |---|---|---|---|
+  | 262144 | 375.9 | 646.2 | 4/4 快（wall 4.9–6.8s，max gqa 5.3–5.5ms）|
+  | 524288 | 580.9 | 346.8 | 8/8 快（wall 4.9–5.1s，max gqa 4.4–14.6ms）|
+  | 1048576 | 990.9 | 0.0 | 多次尝试多数慢（ready 超时 / wave 超时 / gqa 数百 ms）|
+- 1M 下试图人为腾空间，均未变快：
+  - `NINFER_QSA_STREAM_SLOTS=4096`（8192→4096）：4/4 仍慢；
+  - `--max-concurrency 4`：streamed_device 1093.8、free 0.0 → 3/3 慢；
+  - slots=2048 + `NINFER_STATE_IMAGE_DEVICE_SLOTS=2`：862.7MiB、free 58.9 → 4 次仍慢
+    （含 maxgqa 329ms）；
+  - `NINFER_QSA_INDEX_COARSE=0`：leaf-host 依赖 coarse，leaf index 回到 device →
+    streamed_device 2970.9MiB → 4/4 慢。
+- 结论：慢窗口与「启动后可用显存余量」强相关（free≥~347MiB 的 512k/262k 全快；
+  free 0–59MiB 的 1M 全慢）。尚不能证明因果（也可能是 n_blocks / 索引数组大小相关）。
+  下一步：在 512k 下用另一 CUDA 程序先占 ~300MB 显存做因果测试；或在 1M 下找到真正能腾
+  ≥300MiB 且不改语义的配置改动。
