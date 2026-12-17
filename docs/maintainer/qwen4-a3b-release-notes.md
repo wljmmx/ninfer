@@ -43,6 +43,19 @@ intermittent GPU slow window at the 1M-context streamed-QSA scene.
 - The 1M fixes are tuned to the 8-lane streaming scene; a longer soak of the new default has
   not yet been recorded. The slow-window thresholds (free_after >= ~350 MiB) are empirical.
 - Artifacts are unchanged; see manifest.json for paths/sizes/SHA256.
+### Addendum 16:26 — console 262k/c4/vision default also covered
+
+- The same slow-window class reappeared when the console launched this release at
+  `--max-context 262144 --max-concurrency 4 --prefill-chunk 1024 --vision`: it fell back to the
+  runtime default `n_slots = 32768` (680 MiB of slot storage at 262k) with 4 StateImages →
+  `free_after` 0–137 MiB, prefill 409 tok/s, 102 W, hang lines (100k-token prompt: TTFT 1m22.8s,
+  cancelled at 7m25s). This was **not** `max_concurrency >= 8`, so the 1M defaults did not apply.
+- Fix: the `NINFER_QSA_STREAM_SLOTS` default cap (vision 4096 / non-vision 8192) now applies to
+  `max_concurrency >= 4`, not only `>= 8`. Rebuilt binaries in this package (16:15–16:26).
+  Measured on the exact console args: n_slots=4096, streamed_device 188.0 MiB, free_after
+  532–614 MiB; 4-lane 3.6k-token waves 4/4 in 2.37–2.40 s (max gqa 4.69–5.41 ms); a
+  95,594-token single prompt completed with TTFT 67.0 s / 1.43k tok/s.
+- Re-run gates after rebuild: 24-id identical to the sequence above, PPL 1.175399 unchanged.
 
 
 Target: Windows x86_64, CUDA sm_89 (RTX 4090 24 GB). All numbers below are measured on that machine.

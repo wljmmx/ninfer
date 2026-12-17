@@ -3072,3 +3072,22 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
     状态波动但仍全快）；no-vision 默认（不 forced merge）8/8 4.85s（free_after 442.3MiB）。
     日志确认 coarse_index_host=1、state_images=74891264（SI=1）；
   - `ninfer_bench.exe --help` 正常。
+
+## 160. Console 262k/c4/vision 配置也落入零余量慢窗；默认 slots 上限放宽到 c>=4
+
+- 2026-12-17 16:05 console 实际启动：`R:\infer-a3b-release-20261217\ninfer-serve.exe ... --max-context 262144
+  --max-concurrency 4 --prefill-chunk 1024 --kv-dtype rk4v4 --spec dflash2 --draft-tokens 12
+  --vision --no-cuda-graph`。启动日志：`blocks_per_row=65536 n_blocks=262144 n_slots=32768
+  slots_total_mib=680.0`、`state_images=299565056`、`streamed_device_mib=786.2 free_after_mib=0.0`
+  → 慢窗：prefill 409.4 tok/s，`[hang] no scheduling pass for 20.5 s`，GPU 99% / 102–104W / 2880MHz。
+  req#4 prompt 100,396 tokens → TTFT 1m22.8s、total 7m25.2s、output 0、HTTP 499；req#3 708 tokens
+  TTFT 3.6s（prefill 194.6 tok/s）；重启后 16:18 再启动仍是 n_slots=32768、free_after=137.2，同样慢。
+- 原因：上一轮默认只给 `max_concurrency >= 8` 设了 `NINFER_QSA_STREAM_SLOTS` 上限；c4 时用运行期默认
+  `min(n_blocks,32768)=32768`（262k 下 680MiB）。且 `COARSE_HOST`/SI=1 默认只在 1M 或 c>=8 场景生效。
+- 修复：model_instance.cpp 里把该 slots 上限默认放宽到 `max_concurrency >= 4`（vision 4096 /
+  非 vision 8192；c1/c2 维持原默认）。重建 build-win 全部程序。实测（console 同参数）：
+  `n_slots=4096`、`streamed_device_mib=188.0`、`free_after_mib=532.7–613.9`；4-lane chars12000
+  wave 4/4 完成，wall 2.37–2.40s，max gqa 4.69–5.41ms；单条 95,594-token prompt 的 TTFT 67.0s
+  （prefill 1.43k tok/s，decode 94.8 tok/s；其中 maxgqa~124.7ms，长上下文 attention 自身仍重）。
+- 重建后门禁：24-id 与基线逐位一致，PPL 1.175399 一致。已重打包进 R:\infer-a3b-release-20261217
+  （ninfer-serve.exe 16:15、ninfer.exe/bench/perplexity 16:26）并重生成 SHA256SUMS。
