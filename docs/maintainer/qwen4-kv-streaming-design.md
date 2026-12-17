@@ -2932,6 +2932,9 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
     未当作 24-id/PPL 门禁结果。
   - 同窗口 A/B（默认 vs 强制 merged，vision，8 lanes 长 prompt）：默认臂一次进入慢窗口
     （120s 0/8 完成，只有 pack-ctx 记录），未得到可比较的时延，性能结论仍待快窗口复测。
+    无 vision 的默认臂同样慢窗口（120s 2/8），但其 pack-ctx 分布为 1024x10 + 510/559x1 →
+    默认策略本身也在自动 merged，并不是可用的「单 lane 对照」；要量合并收益需显式关
+    merge 的对照（目前没有 pin OFF 的 env；`NINFER_PREFILL_BATCH_EXEC` 只 pin ON）。
 - 诊断代码保留（默认关）：`NINFER_DFLASH2_FEATURE_HASH`（整段 FNV）、
   `NINFER_DFLASH2_FEATURE_HASH_TOKENS=1`（按 token FNV，position 从 device positions 读回）、
   `NINFER_DFLASH2_PACK_CONTEXT_PROBE`（PackDrafter::context 的 seq/n/pos0/prev/begin/epoch）。
