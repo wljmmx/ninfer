@@ -3105,3 +3105,38 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
   total 63.76s），无溢出；4-lane 3.6k wave 4/4 wall 2.4s。
 - 门禁重跑：24-id 逐位一致，PPL 1.175399 一致。重打包 R:\infer-a3b-release-20261217（16:37+），
   重新生成 SHA256SUMS，并再次通过 console API 重启。
+
+## 162. Qwen4 模板 reasoning close 无换行：grammar 的 exact framing 不匹配 → tools+thinking 时 `</think>` 不切通道、tool_call 重复 (2026-12-17)
+
+- 依据 Strata 上游 latest（origin/main `4f07a6b18`, 2026-12-16）`terminal/serve/qwen4_dialect.py`：
+  - Qwen4-35B-A3B 是专用模板：Thinking ON 的生成 prompt 以 `<think>` 结束（**无换行**），关闭为
+    `<think></think>`；历史 assistant 轮是 `<think>REASONING</think>CONTENT`，**都没有换行**；
+    `reasoning_effort` 只接受 `xhigh/high/low/off`（`medium` 在 upstream 映射为 `high`；raw 进模板会报错）。
+    模板识别 = `is_qwen4_template(source)` 的两个签名 `Reasoning effort is set to` 与
+    `<function={function-name}>`（27B/Qwen3.8 用 `\n</think>\n\n` canonical，必须分开处理）。
+    上游 serve 没有 grammar decoder（`terminal/serve/structured.py`），没有这个冲突；本地 ninfer 的
+    XGrammar 路径多出一个假设。
+- 本地 bug：`output_session.cpp` 的 `exact_reasoning_framing = grammar != nullptr` 让**所有**带 grammar 的
+  请求都只认 `kCanonicalReasoningCloseSerialization = "\n</think>\n\n"`；Qwen4 自然输出
+  `</think><tool_call>`（无换行）时永远不切出 reasoning，`content=0`、`tool_calls=0`，DSH 收不到可执行调用。
+  `tool_constraints` 默认 `Basic`（`include/ninfer/types.h:471`），所以带 tools 的请求必然 grammar。
+- 现场（session-71cf…，turn 37）：`model/selection` 16:05:52 为 high（16:05:41 medium 被模板 400 拒：
+  supported `xhigh, high, low, off`；request/header seq 2220 config reasoningEffort=high）；没有 thinking budget。
+  `assistant/message` 只有一个 reasoning block（46,186 字符 / 22,459 tokens）：`...build log.</think><tool_call>`
+  后 22 个 `<tool_call>`（反复 ptxas sm_75 探针）直到用户 abort；该 turn 没有 tool/call 事件。
+- 小复现（同一 live 配置，max_tokens 128）：
+  - tools + high：content 0 / reasoning 483 / tool_calls 0，`get_weather` 重复 8 次；tools+low 同；
+  - 无 tools + high：reasoning 382 + content 170（正常切通道）；
+  - tools + off/none：模板 400。→ 触发条件是 **tools(grammar) + thinking**，不是模型复读/不是 DFlash2。
+- 修复（qwen4 专属）：
+  - `CompiledChatTemplate::resolve` 用 upstream 两个签名检测 Qwen4，存 `qwen4_plain_think_close()`；
+  - `Frontend::make_output_session` 对 Qwen4 把 tool grammar 的 close 传 `kThinkClose`（不是 canonical），
+    并通过 `exact_reasoning_framing=false` 传给 OutputSession；other models 保持 canonical 不变；
+  - `OutputSession` ctor 加 bool 参数，`state/semantic.exact_reasoning_framing = grammar != nullptr && flag`。
+- 验证（重建 build-win 后，同一 get_weather 用例）：
+  - tools+high：reasoning 5 delta/25 字符（`I'll just call that tool.`），`tool_calls` 5 delta，
+    finish_reason=tool_calls，content 0 → 正确；
+  - tools+low 同样正确；no-tools+high 仍 content 51/reasoning 510 正常；
+  - gate：24-id 逐位一致，PPL `overall 1441 0.161607 1.175399` 一致。
+  - 另：修后重跑 100k 合成 prompt 时，prefill 又落入已知慢窗（409 tok/s、100W），已中止；
+    慢窗是独立未解决问题，不用于本修复的验收。

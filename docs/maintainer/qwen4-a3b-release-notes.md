@@ -56,6 +56,26 @@ intermittent GPU slow window at the 1M-context streamed-QSA scene.
   532–614 MiB; 4-lane 3.6k-token waves 4/4 in 2.37–2.40 s (max gqa 4.69–5.41 ms); a
   95,594-token single prompt completed with TTFT 67.0 s / 1.43k tok/s.
 - Re-run gates after rebuild: 24-id identical to the sequence above, PPL 1.175399 unchanged.
+### Addendum 17:40 — Qwen4 template reasoning close (Strata qwen4_dialect parity)
+
+- Strata upstream origin/main `4f07a6b18` (`terminal/serve/qwen4_dialect.py`) documents Qwen4-35B-A3B as a
+  separate template: thinking ON ends the prompt with `<think>` (no newline), history turns are
+  `<think>REASONING</think>CONTENT` with no newlines, and efforts are xhigh/high/low/off. Its signature is
+  `Reasoning effort is set to` + `<function={function-name}>`; 27B/Qwen3.8 keep the canonical
+  `\n</think>\n\n` framing.
+- Bug: ninfer's XGrammar path used `exact_reasoning_framing = grammar != nullptr`, requiring the canonical
+  close even for Qwen4. With tools (default `tool_constraints=Basic`) + thinking enabled, the model's
+  `</think><tool_call>` never closed reasoning: `content=0`, `tool_calls=0`, reasoning contained repeated
+  `<tool_call>` markup (session turn 37: 46k chars / 22,459 tokens until abort; turn 37 had zero tool/call
+  events). `reasoning_effort=high` confirmed by model/selection and request/header seq 2220; no thinking
+  budget was set (not a thinking-limit failure).
+- Fix (Qwen4 only): detect the Qwen4 template via the upstream signatures, pass `kThinkClose` to the tool
+  grammar and pass `exact_reasoning_framing=false` for Qwen4; all other models keep canonical. After rebuild:
+  tools+high small test → reasoning 25 chars, **tool_calls streamed, finish_reason=tool_calls** (previously
+  content 0/reasoning 483 repeating get_weather/tool_calls 0); tools+low same; no-tools+high still splits
+  (content 51/reasoning 510). Gates: 24-id identical, PPL 1.175399 unchanged.
+- Re-run of the 100k synthetic prompt hit the known prefill slow window again (409 tok/s/100W) and was
+  stopped; that is a separate open issue.
 ### Addendum 16:40 — c4..7 slots=8192 (4096 overflowed at long-context decode verify)
 
 - The 16:26 build gave c4 vision `NINFER_QSA_STREAM_SLOTS=4096`: prefill became fast (95k prompt TTFT 55–67 s)

@@ -67,7 +67,8 @@ private:
                   std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens,
                   std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output,
                   std::unique_ptr<text::GrammarSession> grammar = {},
-                  std::string_view continuation = {}, bool combined = false);
+                  std::string_view continuation = {}, bool combined = false,
+                  bool exact_reasoning_framing = true);
     std::unique_ptr<Impl> impl_;
 
     friend class Frontend;

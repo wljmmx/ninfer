@@ -400,7 +400,7 @@ public:
          std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens_,
          std::shared_ptr<const fi::ToolCallOutputContract> tool_call_output_,
          std::unique_ptr<text::GrammarSession> grammar_, std::string_view continuation,
-         bool combined_)
+         bool combined_, bool exact_reasoning_framing_)
         : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)),
           thinking_control_tokens(std::move(thinking_control_tokens_)),
           preserve_special(output.raw || output.preserve_special_tokens),
@@ -412,10 +412,10 @@ public:
             throw std::invalid_argument("thinking budget must be positive");
         }
         state.in_reasoning               = split_reasoning;
-        state.exact_reasoning_framing    = grammar != nullptr;
+        state.exact_reasoning_framing    = grammar != nullptr && exact_reasoning_framing_;
         prefix_execution.tracking        = starts_in_reasoning;
         semantic.budget                  = thinking.budget;
-        semantic.exact_reasoning_framing = grammar != nullptr;
+        semantic.exact_reasoning_framing = grammar != nullptr && exact_reasoning_framing_;
         // Semantic counting is independent of budget and presentation: an unlimited thinking turn
         // still reports its model-origin tokens, and the presentation decoder keeps its own
         // reasoning count for the stream.
@@ -505,11 +505,13 @@ OutputSession::OutputSession(
     bool starts_in_reasoning, ThinkingControlOptions thinking,
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens,
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output,
-    std::unique_ptr<text::GrammarSession> grammar, std::string_view continuation, bool combined)
+    std::unique_ptr<text::GrammarSession> grammar, std::string_view continuation, bool combined,
+    bool exact_reasoning_framing)
     : impl_(std::make_unique<Impl>(std::move(tokenizer), std::move(policy), output,
                                    starts_in_reasoning, thinking,
                                    std::move(thinking_control_tokens), std::move(tool_call_output),
-                                   std::move(grammar), continuation, combined)) {}
+                                   std::move(grammar), continuation, combined,
+                                   exact_reasoning_framing)) {}
 
 bool OutputSession::constrained() const noexcept { return impl_ && impl_->grammar != nullptr; }
 

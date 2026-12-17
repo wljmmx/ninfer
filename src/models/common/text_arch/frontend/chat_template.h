@@ -145,13 +145,22 @@ public:
     [[nodiscard]] RenderedChat render(const std::vector<ChatMessage>& messages,
                                       ChatRenderOptions options         = {},
                                       const PreparationControl& control = {}) const;
+    // Qwen4-35B-A3B (the new family): its template writes the generation prompt as
+    // `assistant\n<think>` and history as `<think>REASONING</think>CONTENT` with NO newlines
+    // around the close marker (Strata serve/qwen4_dialect.py, checked against the official
+    // template). The generic Qwen3.8/27B template uses `<think>\n...\n</think>\n\n` instead;
+    // a constrained decode must not require the canonical newline-decorated close here.
+    [[nodiscard]] bool qwen4_plain_think_close() const noexcept { return qwen4_plain_think_close_; }
 
 private:
-    CompiledChatTemplate(text::JinjaTemplate compiled, nlohmann::ordered_json special_tokens)
-        : compiled_(std::move(compiled)), special_tokens_(std::move(special_tokens)) {}
+    CompiledChatTemplate(text::JinjaTemplate compiled, nlohmann::ordered_json special_tokens,
+                         bool qwen4_plain_think_close)
+        : compiled_(std::move(compiled)), special_tokens_(std::move(special_tokens)),
+          qwen4_plain_think_close_(qwen4_plain_think_close) {}
 
     text::JinjaTemplate compiled_;
     nlohmann::ordered_json special_tokens_;
+    bool qwen4_plain_think_close_ = false;
 };
 
 } // namespace ninfer::models::text_arch::frontend

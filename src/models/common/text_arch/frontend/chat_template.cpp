@@ -167,8 +167,13 @@ bool ChatMessage::has_media() const noexcept {
 
 CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source, std::string source_name,
                                                    Json special_tokens) {
+    // Same two signatures as Strata's serve/qwen4_dialect.py::is_qwen4_template: the effort
+    // header and the Qwen3-coder XML tool-call form together identify Qwen4-35B-A3B.
+    const bool qwen4_plain_think_close =
+        source.find("Reasoning effort is set to") != std::string_view::npos &&
+        source.find("<function={function-name}>") != std::string_view::npos;
     return CompiledChatTemplate(text::JinjaTemplate(std::string(source), std::move(source_name)),
-                                std::move(special_tokens));
+                                std::move(special_tokens), qwen4_plain_think_close);
 }
 
 RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messages,

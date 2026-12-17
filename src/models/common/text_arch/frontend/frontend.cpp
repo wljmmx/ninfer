@@ -933,8 +933,11 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                "one output language");
         }
         try {
+            const bool qwen4_plain_think_close = impl_->chat_template.qwen4_plain_think_close();
             const auto close = prompt.data_->starts_in_reasoning
-                                   ? fi::kCanonicalReasoningCloseSerialization
+                                   ? (qwen4_plain_think_close
+                                          ? kThinkClose
+                                          : fi::kCanonicalReasoningCloseSerialization)
                                    : std::string_view{};
             if (tool_constraint) {
                 for (const auto& tool : tool_contract->tools) {
@@ -959,10 +962,13 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                error.what());
         }
     }
+    const bool exact_reasoning_framing =
+        matcher != nullptr && !impl_->chat_template.qwen4_plain_think_close();
     return OutputSession(impl_->tokenizer, std::move(policy), output,
                          prompt.data_->starts_in_reasoning, thinking,
                          impl_->thinking_control_tokens, std::move(tool_contract),
-                         std::move(matcher), prompt.data_->continuation_content, combined);
+                         std::move(matcher), prompt.data_->continuation_content, combined,
+                         exact_reasoning_framing);
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }
