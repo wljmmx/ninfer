@@ -2806,10 +2806,22 @@ void apply_family_decode_defaults(EngineOptions& options,
         // At the 1m ceiling vision leaves ~252 MiB free even with the coarse plane on host
         // (borderline: 2 fast runs, 1 slow). Two Device StateImages raise it to ~386 MiB but
         // 1 of 4 runs still showed an 88 ms gqa; one Device StateImage leaves ~447 MiB and
-        // 4/4 runs stayed fast (max gqa 4.6-4.8 ms). 262k and below keep the proven 4.
-        if (options.enable_vision && options.max_concurrency >= 8)
-            set_env_default("NINFER_STATE_IMAGE_DEVICE_SLOTS",
-                            options.max_context > 262144U ? "1" : "4");
+        // 4/4 runs stayed fast (max gqa 4.6-4.8 ms).
+        //
+        // 2026-12-17 22:xx (after a reboot): the console scene MAX_CONTEXT=262144,
+        // max_concurrency=4, vision also needs the single-image profile. With the auto default
+        // 4 images (state_images=299565056) it timed out 5/5 at 95,594 prompt tokens: the
+        // sparse_gqa_mma_kernel pass at visible=47104 jumped from 58.7 ms (fast run) to
+        // 680.7 ms odd avg 155 ms and stayed 310-326 ms, then throughput 409 tok/s.
+        // With STATE_IMAGE_DEVICE_SLOTS=1 (state_images=74891264) 4/4 runs finished in
+        // 35.5-48.8 s; SI=1 alone (no coarse-host) was fast 35.5 s, while coarse-host alone
+        // with the default 4 images was slow (60 s timeout) -> the image count is the cause.
+        // Keep 4 below the streamed/262k scene; use 1 for vision at >=262144 and c>=4.
+        if (options.enable_vision && options.max_concurrency >= 4 &&
+            options.max_context >= 262144U)
+            set_env_default("NINFER_STATE_IMAGE_DEVICE_SLOTS", "1");
+        else if (options.enable_vision && options.max_concurrency >= 8)
+            set_env_default("NINFER_STATE_IMAGE_DEVICE_SLOTS", "4");
         if (options.enable_vision) {
             // At the 1m ceiling the vision encode workspace is planned for 16k merged tokens
             // (~430 MiB more than the text plan). Cap the planned item to 4096 merged tokens in

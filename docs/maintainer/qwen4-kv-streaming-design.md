@@ -3140,3 +3140,27 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
   - gate：24-id 逐位一致，PPL `overall 1441 0.161607 1.175399` 一致。
   - 另：修后重跑 100k 合成 prompt 时，prefill 又落入已知慢窗（409 tok/s、100W），已中止；
     慢窗是独立未解决问题，不用于本修复的验收。
+
+## 163. 慢窗真正杠杆：vision 262k/c4 的 Device StateImages 4→1（重启后 A/B，2026-12-17 23:10）
+
+- 22:44:34 重启后（uptime 25min）同配置仍慢：`rb_vision1`（vision、262k、c4、chunk1024、
+  slots8192、SI4）60s timeout，`free_after=937.3`，gqa max 472.1ms/avg 119.9，从 pass6 起就 190–220ms；
+  `rb_vision2`（同 SI4）60s timeout，free=746.8，gqa max 207/avg109。→ 重启/驱动状态不是原因。
+- 重启后 A/B（同一 95,594 token prompt、同参数，只换 SI=STATE_IMAGE_DEVICE_SLOTS）：
+  - `rb_vision_head2`（SI1 + coarse host）：37.22s 完成，free=1048.3，gqa max 94.15/avg27.8
+  - `rb_si1_only`（**只 SI1**，coarse 仍 device）：35.53s 完成，free=967.9，gqa max70.9/avg26.1
+  - `rb_coarse_only`（**只 coarse host**，SI4）：60s timeout，gqa max193/avg50.1
+  - `rb_vision_head`（SI1+coarse）：38.76s 完成，free=1020.8，gqa max67.9/avg26.6
+  → **StateImages 1 是有效项，coarse host 单独不解决**。之前 pre-reboot 同样：SI4 vision 慢
+  （probe_vision1 60s timeout，probe_vision2 60s timeout），SI1+coarse 快（probe_vision_head 48.77s）。
+  SI4 vision 共 5/5 慢；SI1 共 4/4 快（另 built default 2/2 快）。
+- 快速结果与数据无关再次对齐：之前 probe_vision_head（SI1）vs probe_vision2（SI4）在同一 pass27
+  gqa 58.7 vs 680.7ms，counts/ slot_misses 逐 pass 完全相同（slot_misses 594438/621110/…）；
+  现在仅改 SI 就从 60s timeout 变 35.5s 完成。→ 根因在 **Device StateImage 分配数量如何改变
+  GPU 执行/内存状态**（具体 microarch 机理未测到），不是 selection/fallback/显存余量/时钟。
+- 修改 `model_instance.cpp` qsa auto profile：vision && max_concurrency>=4 && max_context>=262144
+  → `NINFER_STATE_IMAGE_DEVICE_SLOTS=1`（之前是 c>=8 且仅 >262144 才 1；262k c4 用默认 4）。
+  其它（<262k、无vision）保持 4。
+- 重建后的默认验证：`default_si1`（不带 SI env，仅 diagnostics env） → state_images=74891264
+  （SI1 生效）、35.17s 完成、free=965.3、gqa max63.6/avg25.9；`default_si1_2` 35.55s。
+  门禁：24-id 逐位一致；PPL overall 1441 0.161607 1.175399 一致。

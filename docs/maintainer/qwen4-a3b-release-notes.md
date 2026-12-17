@@ -75,6 +75,14 @@ intermittent GPU slow window at the 1M-context streamed-QSA scene.
   content 0/reasoning 483 repeating get_weather/tool_calls 0); tools+low same; no-tools+high still splits
   (content 51/reasoning 510). Gates: 24-id identical, PPL 1.175399 unchanged.
 - Re-run of the 100k synthetic prompt hit the known prefill slow window again (409 tok/s/100W) and was
+
+### Addendum 23:20 — slow window fixed for vision 262k/c4: Device StateImages 1
+
+After a reboot the slower vision scene still timed out (5/5 with 4 Device StateImages). A post-reboot A/B kept everything equal and only changed STATE_IMAGE_DEVICE_SLOTS:
+- SI=1 (+/- coarse host): 35.5–38.8 s for the 95,594-token prompt, gqa max 68–94 ms.
+- SI=4 (coarse host only): 60 s timeout, gqa max 193 ms; SI=4 default: 60 s timeout, gqa max 472 ms.
+With identical selection counts and slot_misses per pass (previous round), only the image count changed the outcome. model_instance.cpp now defaults to NINFER_STATE_IMAGE_DEVICE_SLOTS=1 for vision with max_concurrency>=4 and max_context>=262144 (was only c>=8 at >262144). Built default repeats: 35.17 s / 35.55 s with state_images=74891264; 24-id and PPL gates unchanged.
+
   stopped; that is a separate open issue.
 ### Addendum 16:40 — c4..7 slots=8192 (4096 overflowed at long-context decode verify)
 
