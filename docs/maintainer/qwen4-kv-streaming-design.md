@@ -2856,3 +2856,14 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
   `src/ops/linear/q8/q8_mma_launch.cuh:31 CUDA_CHECK(cudaGetLastError()) failed cudaErrorIllegalAddress`。
 - 之前merged27/45两跑没有报错只是未触发/未到出错时点；该修复不能算根治。仍需按异步错误
   定位最先出错kernel并修复；当前 merged长prompt仍不可用，release不更新，目标active。
+
+## 149. 重设计：临时特征预算纳入workspace plan，merged改width1024/batch2/full2048 columns
+- WorkspacePlan新增 `dflash_prefill_features`，在vision handoff规划前把
+  `feature_width(10240)*prefill_chunk(2048)*2 +64KiB` 计入general_capacity（约42MiB），
+  使work arena足以容纳临时batch tap plane；vision handoff随后移。
+- prefill.cpp masked-draft row cap 512→1024，column_budget=prefill_chunk(2048)，因此merged
+  pass由 rows=2,width=512 提升为 **rows=2,width=1024,columns=2048**（pass数减半）。
+- 复测（强制merged c8/1m vision+dflash2长prompt，120s）：merged=10 done=2 errors=0（改前
+  同窗口merged=4 done=0）；仍远慢于单lane对照（同窗口无vision基线8/8在55.6s完成）。
+  说明拓宽后仍存在merged路径严重变慢（host QSA batch path或512→1024不是唯一瓶颈）。下一步需
+  对merged pass做逐阶段计时，判断慢在QSA attention/host-tier还是其他layer；目标active。

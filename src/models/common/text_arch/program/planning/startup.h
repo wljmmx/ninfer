@@ -107,6 +107,7 @@ struct WorkspacePlan {
     std::size_t dflash_round     = 0;
     std::size_t causal_score     = 0;
     std::size_t general_capacity = 0;
+    std::size_t dflash_prefill_features = 0;
     std::optional<VisionWorkspacePlan> vision;
     std::size_t capacity = 0;
 };

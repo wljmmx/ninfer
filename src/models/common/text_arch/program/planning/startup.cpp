@@ -1127,6 +1127,19 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     out.general_capacity =
         std::max({out.text_prefill, out.ordinary_round, out.mtp_prefill, out.mtp_round,
                   out.dflash_context, out.dflash_round, out.causal_score});
+    // DFlash merged prefill keeps its compact [feature,width,batch] tap plane transient inside the
+    // general work arena. Reserve it in the general budget (before vision handoff placement) so
+    // masked-draft merged passes can use the full prefill_chunk columns instead of a tiny 512-wide
+    // rectangle. Only pack-native multi-sequence scenes allocate this plane.
+    if (const auto& draft = parameters.model.config().draft;
+        draft && draft->pack_native && plan.max_concurrency > 1 && plan.prefill_chunk > 0) {
+        const std::size_t feature_width =
+            static_cast<std::size_t>(dimension(parameters.model.config().text.hidden_size)) *
+            draft->target_layer_ids.size();
+        out.dflash_prefill_features =
+            feature_width * static_cast<std::size_t>(plan.prefill_chunk) * 2U;
+        out.general_capacity += out.dflash_prefill_features + 65536U;
+    }
     out.capacity = out.general_capacity;
     if (plan.features.vision) {
         std::uint32_t merged = static_cast<std::uint32_t>(

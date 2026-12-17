@@ -416,7 +416,7 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
         // keeps the transient [feature,width,batch] buffer in the existing work arena and leaves
         // the general prefill workspace budget untouched.
         for (std::size_t i = 0; i < built; ++i) {
-            rows[i].count = std::min<std::uint32_t>(rows[i].count, 512U);
+            rows[i].count = std::min<std::uint32_t>(rows[i].count, 1024U);
         }
     }
 
@@ -458,8 +458,7 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
     std::array<std::size_t, kMaximumConcurrency> selected{};
     std::size_t batch    = 0;
     std::uint32_t widest = 0;
-    const std::uint32_t column_budget =
-        dflash_merged ? std::min<std::uint32_t>(prefill_chunk, 1024U) : prefill_chunk;
+    const std::uint32_t column_budget = prefill_chunk;
     for (std::size_t i = 0; i < built; ++i) {
         const std::uint32_t candidate = std::max(widest, rows[i].count);
         const std::int32_t width =
