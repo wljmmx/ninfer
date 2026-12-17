@@ -2872,3 +2872,10 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
 - `NINFER_PREFILL_BATCH_TIMING=1` 在 prefill_batch_pass 前后测墙钟，样例（强制merged c8/1m vision+dflash2长prompt）：
   rows=2 width=1024 columns=2048 wall_ms=9313.8 / 10261.7 / 15072.2；35s内merged=6 errors=0。
 - 同样2048 tokens单lane约1.8s量级，merged pass慢5-8倍；需对照NO_CAPTURE测sink开销与QSA batch层开销。
+
+## 151. NO_CAPTURE对照计时：merged pass慢与DFlash sink无关
+- `NINFER_DFLASH_BATCH_NO_CAPTURE=1` + `NINFER_PREFILL_BATCH_TIMING=1` 强制merged长prompt 35s采样：
+  rows=2 width=1024 columns=2048 wall_ms=9354.9 / 10367.2，merged=4 errors=0。
+- 开启sink时同形状 pass wall_ms=9.3-15s；关闭sink几乎不变（9.35/10.37s）。说明DFlash capture/consume
+  不是慢源；慢在 generic merged prefill（QSA/常规层batch路径）本身，与之前illegal access同属
+  generic merged + streamed QSA前置问题。当前merged路径不可用，目标active。
