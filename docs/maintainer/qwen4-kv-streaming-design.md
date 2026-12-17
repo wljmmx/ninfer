@@ -2920,8 +2920,12 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
   - 有 vision 8 lanes 同配置：**8/8**，wall 110.8s（慢窗口，仍全完成、无 CUDA 错误）。
   - `NINFER_QSA_HOST_TIER_STATS` 抽样：tail pass 的 vis 从 1 变为真实 prompt 长度
     （3609/3617/3631/3633/3667/3693）；不再出现 vis=1 的 1024-wide merged pass。
-  - `max_tokens=1` 的混合 pass 复现配置：修复后一次慢窗口运行 120s 只完成 2 个 merged pass
-    （超时），未见 CUDA 错误；仅作记录，不算完整验证。
+  - `max_tokens=1` 的混合 pass 复现配置（无 vision，8 lanes，chars12000，强制 merged）：
+    修复后 100s 慢窗口运行 **5/8 完成**（另 3 个 timeout，非 CUDA 错误），期间 12 个 merged
+    pass、26 条 pack-ctx，反复出现「继续中的 row + 新请求 fresh row」混合（seq0@2048 + seq1@0、
+    seq0 tail537 + seq1@1024、seq1@2048 + seq2@0、seq1 tail527 + seq2@1024），mixed pass
+    之后请求继续完成（57.2s/75.9s/95.9s）；修复前同配置在第 3 个 mixed pass 处崩溃。
+    该运行属慢窗口，不作性能数据，只作 mixed-pass 不再越界的证据。
 - 诊断代码保留（默认关）：`NINFER_DFLASH2_FEATURE_HASH`（整段 FNV）、
   `NINFER_DFLASH2_FEATURE_HASH_TOKENS=1`（按 token FNV，position 从 device positions 读回）、
   `NINFER_DFLASH2_PACK_CONTEXT_PROBE`（PackDrafter::context 的 seq/n/pos0/prev/begin/epoch）。
