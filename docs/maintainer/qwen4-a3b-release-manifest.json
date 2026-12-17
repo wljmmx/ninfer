@@ -1,7 +1,7 @@
 {
   "product": "ninfer (Strata port, Qwen4-35B-A3B)",
   "target": "Windows x86_64, CUDA sm_89 (RTX 4090 24 GB)",
-  "builtUtc": "2026-12-17T08:39:46.2865564Z",
+  "builtUtc": "2026-12-17T09:34:02.5501884Z",
   "programs": [
     "ninfer.exe",
     "ninfer-serve.exe",
