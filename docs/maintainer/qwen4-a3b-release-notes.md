@@ -1,5 +1,50 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-17 — QSA 1M slow-window + merged-prefill fix release
+
+Build: branch `qsa-host-tier-batch-pager`, commit `7b216e906` (on top of `9cbe3500f`).
+Programs rebuilt 2026-12-17: `ninfer.exe`, `ninfer-serve.exe`, `ninfer_bench.exe`.
+This release fixes the two defects found in the DFlash2 merged-prefill campaign and the
+intermittent GPU slow window at the 1M-context streamed-QSA scene.
+
+### Fixes
+
+1. **Merged prefill QSA indexer OOB** (`b9275d049`, text.cpp): `TextContext::prefill_batch`
+   computed `pass_visible` from each row's last *physical* rectangle column. A ragged tail row
+   leaves its padding columns at position 0, so a mixed-progress merged pass (e.g. row A
+   base=1024/live=1024 + row B base=3072/live=559) sized the streamed indexer for 2048 tokens
+   while row B's queries sat at positions 3072..3630: score writes ran past the plan columns
+   (`cudaErrorIllegalAddress` in `launch_indexer_streamed`). Now the last live column is read
+   via `valid_columns`. Repro before fix: 8-lane 3.6k-token prompts, 2/8 then crash; after fix
+   8/8 (also bit-identical feature hashes on same-shape short runs).
+2. **GPU slow window at 1M** (`f56bb0fbe`, `7b216e906`): slow state was the streamed sparse GQA
+   kernel doing the same work 10-100x slower with power ~102 W instead of ~290 W when device
+   memory headroom was 0. Moved the QSA streamed coarse superblock index plane (~660 MiB at 1M)
+   to mapped pinned host memory (`NINFER_QSA_INDEX_COARSE_HOST=1`) and, under vision at 1M,
+   set Device StateImages to 1. The 1M auto profile now applies both by default.
+   - no vision 1M default: free_after 457.9 MiB; 8-lane long-prompt tests 8/8 (3/3 runs,
+     wall 4.84-4.89 s; a default non-forced run also 8/8 5.02 s)
+   - vision 1M default: free_after 446.6 MiB; 8/8 (4/4 runs, wall 4.84-4.88 s, max gqa
+     4.66-8.15 ms; a default non-forced run 8/8 5.31 s)
+   - explicit env still wins; 262k and below keep the previous profile (Device StateImages 4).
+3. Diagnostics (env-gated, off by default): `NINFER_DFLASH2_FEATURE_HASH_TOKENS`,
+   `NINFER_DFLASH2_PACK_CONTEXT_PROBE`, `NINFER_QSA_FALLBACK_PROBE`.
+
+### Gates (rebuilt CLIs, same as baseline)
+
+- q4native 24-id (audit-doc first-400-char prompt, fp8, max_context 1024, greedy):
+  `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`
+- q4native PPL: `overall 1441 0.161607 1.175399`
+- Both gates run with streaming off (max_context 1024 / fp8), i.e. they confirm the ordinary
+  numeric path is unchanged; the 1M streamed scene is covered by the 8-lane server tests above.
+
+### Known limits
+
+- The 1M fixes are tuned to the 8-lane streaming scene; a longer soak of the new default has
+  not yet been recorded. The slow-window thresholds (free_after >= ~350 MiB) are empirical.
+- Artifacts are unchanged; see manifest.json for paths/sizes/SHA256.
+
+
 Target: Windows x86_64, CUDA sm_89 (RTX 4090 24 GB). All numbers below are measured on that machine.
 
 ## Deliverables

@@ -3056,3 +3056,19 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
 - 重链 ninfer.exe / ninfer-perplexity.exe 并重跑门禁：
   - 24-id：`760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18` 与基线一致；
   - PPL：overall 1441 0.161607 1.175399 一致（非流式、max_context 1024/fp8，不受默认影响）。
+
+## 159. R 盘发布包 `R:\infer-a3b-release-20261217`（2026-12-17）
+
+- 用 `tools\release\package_qwen4_a3b.ps1 -Root R:\infer-a3b-release-20261217 -WithChecksums`
+  从当前 build-win 生成；程序 ninfer.exe（453205504B，15:51）、ninfer-serve.exe（454909952B，15:50）、
+  ninfer_bench.exe（452562432B，15:55）；13 个运行时 DLL；console；docs（含 2026-12-17 版
+  release notes）。另写 `SHA256SUMS.txt`（25 个文件）。manifest 已同步到
+  `docs/maintainer/qwen4-a3b-release-manifest.json`。旧 `R:\infer-release` 未动，留作回滚。
+- 直接从 R 目录冒烟（不是 build-win）：
+  - `R:\...\ninfer.exe` 24-id 门禁：`760 1156 682 8194 1092 7701 310 381 449 23513 4108 593
+    3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`，与基线逐位一致；
+  - `R:\...\ninfer-serve.exe`：vision 8-lane chars12000 forced merged **3/3 次 8/8**（wall
+    6.76 / 4.83 / 4.89s，maxgqa 4.63–4.82ms；free_after 240.7 / 471.4 / 399.1MiB —— 随系统
+    状态波动但仍全快）；no-vision 默认（不 forced merge）8/8 4.85s（free_after 442.3MiB）。
+    日志确认 coarse_index_host=1、state_images=74891264（SI=1）；
+  - `ninfer_bench.exe --help` 正常。
