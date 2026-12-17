@@ -598,10 +598,18 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
         };
     }
     mark_workspace_usage(workspace_plan.text_prefill);
+    const auto batch_started = Clock::now();
     execution::prefill_batch_pass(schedule_state, pass,
                                   ops::CausalAttentionExecutionEnvelope{visible, visible},
                                   next_tokens, std::span<Tensor* const>(tails.data(), batch));
     device.synchronize();
+    if (std::getenv("NINFER_PREFILL_BATCH_TIMING") != nullptr) {
+        const double wall_ms =
+            std::chrono::duration<double, std::milli>(Clock::now() - batch_started).count();
+        std::fprintf(stderr, "[prefill-merged-time] rows=%zu width=%d columns=%zu wall_ms=%.1f\n",
+                     batch, width, static_cast<std::size_t>(width) * batch, wall_ms);
+        std::fflush(stderr);
+    }
 
     if (std::getenv("NINFER_MERGE_PROBE") != nullptr) {
         std::fprintf(stderr, "[merge-probe] batch=%zu width=%d visible=%u", batch, width, visible);

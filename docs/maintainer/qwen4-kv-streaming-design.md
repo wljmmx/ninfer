@@ -2867,3 +2867,8 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
   同窗口merged=4 done=0）；仍远慢于单lane对照（同窗口无vision基线8/8在55.6s完成）。
   说明拓宽后仍存在merged路径严重变慢（host QSA batch path或512→1024不是唯一瓶颈）。下一步需
   对merged pass做逐阶段计时，判断慢在QSA attention/host-tier还是其他layer；目标active。
+
+## 150. 逐pass计时：width1024 merged pass wall 9-15秒，确认主瓶颈不在矩形大小
+- `NINFER_PREFILL_BATCH_TIMING=1` 在 prefill_batch_pass 前后测墙钟，样例（强制merged c8/1m vision+dflash2长prompt）：
+  rows=2 width=1024 columns=2048 wall_ms=9313.8 / 10261.7 / 15072.2；35s内merged=6 errors=0。
+- 同样2048 tokens单lane约1.8s量级，merged pass慢5-8倍；需对照NO_CAPTURE测sink开销与QSA batch层开销。
