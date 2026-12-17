@@ -3006,3 +3006,17 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
   free 0–59MiB 的 1M 全慢）。尚不能证明因果（也可能是 n_blocks / 索引数组大小相关）。
   下一步：在 512k 下用另一 CUDA 程序先占 ~300MB 显存做因果测试；或在 1M 下找到真正能腾
   ≥300MiB 且不改语义的配置改动。
+
+## 156. 因果测试：512k 下外部占 300MiB 显存 → 立刻慢窗；释放后恢复快窗
+
+- 工具：自写 `hold_vram.exe`（源码 `.temp/qsa_stream/hold_vram.cu`，gitignored）在启动前
+  cudaMalloc 300 MiB 并持有 40s。
+- 512k 基线（无 holder）：free_after 346.8–349.2 MiB，9/9 快（最后 control：8/8，4.85s，
+  maxgqa 5.76ms）。
+- 512k + holder 300MiB（`causal1`）：streamed_device 同为 580.9，但 **free_after 0.0** →
+  wave 25s **0/8** 完成，maxgqa **400.73 ms**（慢窗）。holder 释放后同一配置恢复 8/8、4.85s。
+- 这是**因果证据**：慢窗口由 device 显存余量不足触发（不是 context/n_blocks 本身）：
+  1M 的 free_after=0 长期处于该状态；256k/512k 有 ≥347MiB 余量时快。
+- 真正修复方向：让 1M 配置启动时保留 ≥~350MiB 显存余量，或找可释放 ≥300MiB 的分配。
+  已试 slots4096（free 0）、slots2048+SI2（free 58.9，仍慢）不够；COARSE=0 让 leaf index
+  回 device（+2.6GB）不可行。
