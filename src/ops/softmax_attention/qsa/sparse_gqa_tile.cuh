@@ -79,6 +79,9 @@ sparse_gqa_addresses(const SparseGqaArguments& a, SparseGqaStorage<Storage, N, W
             } else {
                 // Overflow/eviction residue: read the authoritative host block directly through
                 // UVA rather than dereferencing slot -1. This path is slow by design but exact.
+                if (a.debug_fallback_reads != nullptr) {
+                    atomicAdd(a.debug_fallback_reads, 1ULL);
+                }
                 s.addresses.key[i] =
                     a.host_key.data + global * a.host_key.page +
                     std::int64_t(head) * a.host_key.head;

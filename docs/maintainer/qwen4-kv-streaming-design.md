@@ -2951,3 +2951,33 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
   per-token hash 对照：第一段 1024（同形状）bitwise 相同；形状不同（batch1 width1249 vs
   batch2 width1024）从 position 10 起就有差异 -> 说明 hash 只适合同形状对照，不能把不同
   分段/宽度的差异当 bug。运行脚本 `.temp/qsa_stream/run_wave.py`（gitignored）。
+
+## 154. 慢窗口复核（2026-12-17）：不是「小数据缺专用内核」，是 streamed sparse GQA 的同工作量 10–100× 退化
+
+- 假设核实（NINFER_STAGE_TIMING + NINFER_QSA_OP_TIMING + NINFER_QSA_TIER_TIMING，同 run 内对照）：
+  - 慢窗口期间**小 pass 正常**：22-token prefill、1-token 与 13-token decode 的 `[layer]`
+    0.19–0.51 ms/layer（mixer attn 0.06–0.44 ms），与快窗口同量级；不是小数据缺专用内核。
+  - 慢的是 2048-column merged prefill 的 mixer attn：同 run `[qsa-t]` 的 `gqa` 从快窗的
+    1–5 ms 跳到 24–313 ms（逐层不同；同一个 vis=3072 pass 内 layer3=2.87 ms 而
+    layer5=159.69 ms），而 `prep`/`idx` 只有 ~0.4–1.5 ms。
+  - `[qsa-tier-t]`：resolve+upload 仅 1.4–1.7 ms，慢的是随后的 sparse GQA kernel
+    （gqa=24–314 ms）→ 不是 host-tier pager/upload。
+  - `[qsa-sel]`：慢层与快层 counts_sum 完全相同（visible=3072：2048 queries、
+    counts_sum=655104、max=512、full=0），plan 也相同 → 不是选中了更多 block。
+  - 新增 `NINFER_QSA_FALLBACK_PROBE`（本次加入；streamed sparse_gqa 的 `slot < 0` host UVA
+    fallback 分支 atomicAdd 计数，每个 launch 后打印 `[qsa-fallback] ... slot_misses=N`）：
+    慢窗口 gqa=66–91 ms 时 **slot_misses=0** → 不是 slot<0 host fallback（该路径按设计很慢）。
+  - GPU 状态：慢窗 util 99–100%，SM clock 2865–2880 MHz（与快窗同），mem clock 10251 MHz，
+    温度 34–44℃，功耗 **101–134 W**；快窗油耗 266–303 W。Windows GPU Engine 计数显示
+    ninfer-serve 自身占 94–96%，并非别的进程抢占（GameViewerServer 常驻 21–37%，idle 也
+    21–24%）。
+  - 降低设备占用试验：无 vision 下 `NINFER_QSA_STREAM_SLOTS=4096`（n_slots 8192→4096）
+    4 次尝试全部仍落在慢窗（18 s ready 超时），未见改善。
+- 结论：不是 kernel-shape / 小数据专用内核缺失；是同一个 sparse GQA 内核在相同数据、相同
+  plan 下于某些 GPU/驱动状态下变慢 10–100×（SM 看似忙但功耗只有正常 1/3，像在等内存）。
+  与此前 audit §182.7 的「间歇退化窗」是同一现象；本次把它定位到 streamed sparse GQA
+  kernel 本体，并排除了 host-fallback 与选块量两个可修方向。
+- 仍未找到确定性触发/恢复方法（同一配置快慢窗随机出现，甚至同一 pass 逐层快慢交替）；
+  慢窗问题**未解决**。性能实验须用 `[qsa-tier-t]` 的 gqa（快窗 <~10 ms）作窗口可用判据并重试。
+- 诊断代码（默认关）：`NINFER_QSA_FALLBACK_PROBE`；改动 sparse_gqa_arguments.cuh、
+  sparse_gqa_launch.cu、sparse_gqa_tile.cuh、sparse_gqa_simt.cuh。

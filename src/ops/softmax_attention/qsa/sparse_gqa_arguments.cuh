@@ -36,6 +36,9 @@ struct SparseGqaArguments {
     // Same plane strides as key/value/key_scale/value_scale, but pointing at the authoritative
     // host block pool. Used only by the Streamed fork when a block's slot is -1 (host fallback).
     SparseGqaPage host_key, host_value, host_key_scale, host_value_scale;
+    // Diagnostic (NINFER_QSA_FALLBACK_PROBE): counts streamed-fork block addresses that took the
+    // slot < 0 host fallback instead of a resident device slot. Null in normal runs.
+    unsigned long long* debug_fallback_reads = nullptr;
 
     __device__ int heads_per_kv() const { return query_heads / kv_heads; }
 

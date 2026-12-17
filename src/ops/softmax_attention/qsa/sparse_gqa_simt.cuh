@@ -38,6 +38,9 @@ __launch_bounds__(Warps * 32) __global__ void sparse_gqa_simt_kernel(SparseGqaAr
             const int slot = a.stream_slots[global];
             physical = slot >= 0 ? std::int64_t(slot) : global;
             if (slot < 0) {
+                if (a.debug_fallback_reads != nullptr) {
+                    atomicAdd(a.debug_fallback_reads, 1ULL);
+                }
                 key_base = a.host_key.data;
                 value_base = a.host_value.data;
                 if constexpr (kSparseQuantized<Storage>) {

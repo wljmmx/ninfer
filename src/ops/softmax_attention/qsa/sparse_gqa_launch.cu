@@ -489,6 +489,23 @@ void launch_sparse_gqa_streamed(const Tensor& query, const Tensor& gate,
                          host_plane(layout.value_scale_offset, value_scale,
                                     layout.value_scale_row, layout.value_scale_head,
                                     layout.value_scale_page)};
+    // Diagnostic (NINFER_QSA_FALLBACK_PROBE): how many block addresses in a streamed GQA launch
+    // take the slot < 0 host fallback (UVA reads, "slow by design"). A non-zero count in a slow
+    // window would blame the residency map; zero keeps the suspicion on the kernel/machine state.
+    unsigned long long* fallback_probe = nullptr;
+    if (std::getenv("NINFER_QSA_FALLBACK_PROBE") != nullptr) {
+        static unsigned long long* counter = nullptr;
+        if (counter == nullptr &&
+            cudaMalloc(reinterpret_cast<void**>(&counter), sizeof(unsigned long long)) != cudaSuccess) {
+            counter = nullptr;
+            (void)cudaGetLastError();
+        }
+        if (counter != nullptr) {
+            (void)cudaMemsetAsync(counter, 0, sizeof(unsigned long long), execution.stream);
+            a.debug_fallback_reads = counter;
+            fallback_probe = counter;
+        }
+    }
     const auto vector_cache = reinterpret_cast<std::uintptr_t>(cache.slot_data) % 16 == 0 &&
                               layout.block_bytes % 16 == 0 && layout.key_row % 16 == 0 &&
                               layout.value_row % 16 == 0 && layout.key_page % 16 == 0 &&
@@ -511,5 +528,16 @@ void launch_sparse_gqa_streamed(const Tensor& query, const Tensor& gate,
             "qsa_sparse_gqa_streamed: streamed kernel fork does not implement this KV storage");
     }
     CUDA_CHECK(cudaGetLastError());
+    if (fallback_probe != nullptr) {
+        unsigned long long fallback_reads = 0;
+        if (cudaStreamSynchronize(execution.stream) == cudaSuccess &&
+            cudaMemcpy(&fallback_reads, fallback_probe, sizeof(fallback_reads),
+                       cudaMemcpyDeviceToHost) == cudaSuccess) {
+            std::fprintf(stderr,
+                         "[qsa-fallback] tokens=%d batch=%d queries=%d slot_misses=%llu\n",
+                         query.ne[2], query.ne[3], query.ne[2] * query.ne[3], fallback_reads);
+            std::fflush(stderr);
+        }
+    }
 }
 } // namespace ninfer::ops::detail::qsa
