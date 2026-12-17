@@ -36,6 +36,14 @@ bool index_leaf_host_enabled() {
     return value != nullptr && *value != '\0' && std::string(value) != "0";
 }
 
+// Opt-in: put the superblock (coarse) index plane in mapped pinned host memory. At 1M context
+// it is 660 MiB of device memory; moving it to host leaves the device headroom that the
+// streamed sparse GQA kernel needs (measured: free_after 0 -> 10-100x slow state).
+bool index_coarse_host_enabled() {
+    const char* value = std::getenv("NINFER_QSA_INDEX_COARSE_HOST");
+    return value != nullptr && *value != '\0' && std::string(value) != "0";
+}
+
 std::int64_t env_positive(const char* name) {
     const char* value = std::getenv(name);
     if (value == nullptr || *value == '\0') return 0;
@@ -139,22 +147,48 @@ QsaStreamLayerRuntime::QsaStreamLayerRuntime(std::uint64_t n_blocks, std::int32_
         if (coarse_blocks > std::numeric_limits<std::size_t>::max() / 128U)
             throw std::overflow_error("QSA stream runtime: coarse index plane is too large");
         const std::size_t coarse_bytes = static_cast<std::size_t>(coarse_blocks) * 128U;
-        if (cudaMalloc(reinterpret_cast<void**>(&index_coarse_keys), coarse_bytes) != cudaSuccess)
-            throw std::runtime_error("QSA stream runtime: coarse index allocation failed");
-        if (cudaMemset(index_coarse_keys, 0, coarse_bytes) != cudaSuccess) {
-            (void)cudaFree(index_coarse_keys);
-            index_coarse_keys = nullptr;
-            throw std::runtime_error("QSA stream runtime: coarse index clear failed");
+        index_coarse_host = index_coarse_host_enabled();
+        if (index_coarse_host) {
+            void* mapped = nullptr;
+            if (cudaHostAlloc(&mapped, coarse_bytes, cudaHostAllocMapped) != cudaSuccess)
+                throw std::runtime_error("QSA stream runtime: coarse index host allocation failed");
+            index_coarse_keys = static_cast<std::uint8_t*>(mapped);
+            std::memset(index_coarse_keys, 0, coarse_bytes);
+        } else {
+            if (cudaMalloc(reinterpret_cast<void**>(&index_coarse_keys), coarse_bytes) !=
+                cudaSuccess)
+                throw std::runtime_error("QSA stream runtime: coarse index allocation failed");
+            if (cudaMemset(index_coarse_keys, 0, coarse_bytes) != cudaSuccess) {
+                (void)cudaFree(index_coarse_keys);
+                index_coarse_keys = nullptr;
+                throw std::runtime_error("QSA stream runtime: coarse index clear failed");
+            }
         }
         const std::size_t coarse_scale_bytes =
             static_cast<std::size_t>(coarse_blocks) * sizeof(float);
-        if (cudaMalloc(reinterpret_cast<void**>(&index_coarse_scales), coarse_scale_bytes) !=
-            cudaSuccess)
-            throw std::runtime_error("QSA stream runtime: coarse index scale allocation failed");
-        if (cudaMemset(index_coarse_scales, 0, coarse_scale_bytes) != cudaSuccess) {
-            (void)cudaFree(index_coarse_scales);
-            index_coarse_scales = nullptr;
-            throw std::runtime_error("QSA stream runtime: coarse index scale clear failed");
+        if (index_coarse_host) {
+            void* mapped = nullptr;
+            if (cudaHostAlloc(&mapped, coarse_scale_bytes, cudaHostAllocMapped) != cudaSuccess) {
+                (void)cudaFreeHost(index_coarse_keys);
+                index_coarse_keys = nullptr;
+                throw std::runtime_error(
+                    "QSA stream runtime: coarse index scale host allocation failed");
+            }
+            index_coarse_scales = static_cast<float*>(mapped);
+            std::memset(index_coarse_scales, 0, coarse_scale_bytes);
+        } else {
+            if (cudaMalloc(reinterpret_cast<void**>(&index_coarse_scales), coarse_scale_bytes) !=
+                cudaSuccess)
+                throw std::runtime_error("QSA stream runtime: coarse index scale allocation failed");
+            if (cudaMemset(index_coarse_scales, 0, coarse_scale_bytes) != cudaSuccess) {
+                (void)cudaFree(index_coarse_scales);
+                index_coarse_scales = nullptr;
+                throw std::runtime_error("QSA stream runtime: coarse index scale clear failed");
+            }
+        }
+        if (index_coarse_host) {
+            std::fprintf(stderr, "[qsa-stream] coarse_index_host=1 (mapped pinned host memory)\n");
+            std::fflush(stderr);
         }
     }
 }
@@ -164,8 +198,11 @@ QsaStreamLayerRuntime::~QsaStreamLayerRuntime() {
     if (index_key_scales != nullptr)
         (void)(index_key_scales_host ? cudaFreeHost(index_key_scales)
                                      : cudaFree(index_key_scales));
-    if (index_coarse_keys != nullptr) (void)cudaFree(index_coarse_keys);
-    if (index_coarse_scales != nullptr) (void)cudaFree(index_coarse_scales);
+    if (index_coarse_keys != nullptr)
+        (void)(index_coarse_host ? cudaFreeHost(index_coarse_keys) : cudaFree(index_coarse_keys));
+    if (index_coarse_scales != nullptr)
+        (void)(index_coarse_host ? cudaFreeHost(index_coarse_scales)
+                                 : cudaFree(index_coarse_scales));
 }
 
 QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t max_context,

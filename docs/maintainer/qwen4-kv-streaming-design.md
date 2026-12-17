@@ -3020,3 +3020,24 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
 - 真正修复方向：让 1M 配置启动时保留 ≥~350MiB 显存余量，或找可释放 ≥300MiB 的分配。
   已试 slots4096（free 0）、slots2048+SI2（free 58.9，仍慢）不够；COARSE=0 让 leaf index
   回 device（+2.6GB）不可行。
+
+## 157. 慢窗口修复（1M）：coarse index 660MiB 迁 mapped pinned host（+vision 下 SI=2）→ free_after 386–458MiB，恢复快窗
+
+- 根因（§155/§156）：慢窗由 device 显存余量不足触发；1M 配置启动后 free_after=0.0，长期处于
+  慢窗；512k/262k（free 347/646）快；512k 外部占 300MiB（free→0）立刻慢、释放即恢复。
+- 修复手段：`NINFER_QSA_INDEX_COARSE_HOST=1`（本轮新增，默认关）把 QSA streamed 的 coarse
+  superblock index plane（1M Q8：10 层共 ~660MiB device）改为 cudaHostAllocMapped 的 host
+  内存；destructor 对应 cudaFreeHost；启动打印 `[qsa-stream] coarse_index_host=1`。改动只在
+  qsa_stream_runtime.cpp/.h。
+- 实测：
+  | 配置（1M, 8-lane, chars12000, forced merged）| free_after | 结果 |
+  |---|---|---|
+  | no-vision + COARSE_HOST | 457.9 MiB | **8/8 次** 全 8/8 完成（wall 4.87–5.04s，max gqa 4.4–15.8ms）|
+  | vision + COARSE_HOST | 252.5 MiB | 2 次快（16.1 / 11.15s）+ 1 次慢（6/8 in 60s，max gqa 226.9ms）|
+  | vision + COARSE_HOST + `NINFER_STATE_IMAGE_DEVICE_SLOTS=2` | 386.5 MiB | **6/6 次** 全 8/8（wall 4.83–4.93s，max gqa 5.36–10.79ms）|
+  - 对比：无 COARSE_HOST 的 1M 基线 free_after=0.0，本轮多次尝试多数慢（ready 超时 / gqa 数百 ms）。
+  - decode 速度与基线同量级（约 47–77 tok/s，同波动）。
+- 上一轮把 `kMinDwmHeadroom` 512→896 MiB 的实验无效果（free_after 仍 0.0，只改变 budget 显示
+  3.68→3.30 GiB），已 revert，不在本提交。
+- 状态：这是经实测的 1M 缓解/修复配置；**默认仍是 opt-in env**，未在 auto profile 默认启用，
+  24-id/PPL 门禁也未在该配置下重跑（非流式门禁不受影响）。

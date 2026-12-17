@@ -36,6 +36,7 @@ struct QsaStreamLayerRuntime {
     bool index_key_scales_host = false;
     std::uint8_t* index_coarse_keys = nullptr;
     float* index_coarse_scales = nullptr;
+    bool index_coarse_host = false; // coarse plane in mapped pinned host memory (opt-in)
     [[nodiscard]] bool tiered() const noexcept { return host_tier != nullptr; }
 };
 
