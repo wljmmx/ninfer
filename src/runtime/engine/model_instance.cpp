@@ -2794,8 +2794,14 @@ void apply_family_decode_defaults(EngineOptions& options,
         // 10-100x slow window (prefill 409 tok/s, 102 W, hang lines). The c>=8 scenes already
         // used these caps; apply them to every streamed auto profile (c1/c2 keep the large
         // pool default below four lanes).
+        // 2026-12-17 16:34: vision + c4 with 4096 slots made a 100k-context decode verify
+        // (13 columns) overflow the resolver ("QSA demand resolver overflow even at a 64-query
+        // group", HTTP 500 after ~2 min of generation; 13 queries x 512 selected blocks can be
+        // up to 6656 > 4096). c4..7 get 8192; c>=8 vision keeps the 4096 profile that was
+        // validated for the 1m silhouette (free_after 446 MiB there).
         if (options.max_concurrency >= 4) {
-            set_env_default("NINFER_QSA_STREAM_SLOTS", options.enable_vision ? "4096" : "8192");
+            const bool vision_large_team = options.enable_vision && options.max_concurrency >= 8;
+            set_env_default("NINFER_QSA_STREAM_SLOTS", vision_large_team ? "4096" : "8192");
         }
         // At the 1m ceiling vision leaves ~252 MiB free even with the coarse plane on host
         // (borderline: 2 fast runs, 1 slow). Two Device StateImages raise it to ~386 MiB but

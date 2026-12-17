@@ -3091,3 +3091,17 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
   （prefill 1.43k tok/s，decode 94.8 tok/s；其中 maxgqa~124.7ms，长上下文 attention 自身仍重）。
 - 重建后门禁：24-id 与基线逐位一致，PPL 1.175399 一致。已重打包进 R:\infer-a3b-release-20261217
   （ninfer-serve.exe 16:15、ninfer.exe/bench/perplexity 16:26）并重生成 SHA256SUMS。
+
+## 161. c4..7 slots=4096 在 100k 上下文 decode verify 溢出 → 改为 8192
+
+- 16:26 默认把 c4 vision 的 slots 降到 4096 后，prefill 已恢复快（95k prompt TTFT 55–67s），
+  但 16:34:48 在长 decode 阶段报：`NInfer worker failed: text/layers/23 verify columns=13:
+  QSA demand resolver overflow even at a 64-query group` → req#5 HTTP 500（此前 16:32:15 req#3 已被
+  HTTP 499 取消，16:32:16 的新消息 req#5 含 164 条消息/100,641 token，已包含新消息）。
+- 原因：verify 13 个 query 每个最多选 512 block，并集可达 6656 > 4096；子组循环到 64 query（实际 13）仍溢出。
+- 修复：c4..7 默认 `NINFER_QSA_STREAM_SLOTS=8192`（c>=8 vision 仍 4096，c>=8 non-vision 8192）。
+  实测 262k/c4/vision：n_slots=8192，streamed_device=273.4MiB，free_after=544.4MiB；
+  单条 95,594-token prompt + 64/1024 token decode 均完成（TTFT 54.7–58.4s，1024-token 运行
+  total 63.76s），无溢出；4-lane 3.6k wave 4/4 wall 2.4s。
+- 门禁重跑：24-id 逐位一致，PPL 1.175399 一致。重打包 R:\infer-a3b-release-20261217（16:37+），
+  重新生成 SHA256SUMS，并再次通过 console API 重启。

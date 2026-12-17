@@ -56,6 +56,18 @@ intermittent GPU slow window at the 1M-context streamed-QSA scene.
   532–614 MiB; 4-lane 3.6k-token waves 4/4 in 2.37–2.40 s (max gqa 4.69–5.41 ms); a
   95,594-token single prompt completed with TTFT 67.0 s / 1.43k tok/s.
 - Re-run gates after rebuild: 24-id identical to the sequence above, PPL 1.175399 unchanged.
+### Addendum 16:40 — c4..7 slots=8192 (4096 overflowed at long-context decode verify)
+
+- The 16:26 build gave c4 vision `NINFER_QSA_STREAM_SLOTS=4096`: prefill became fast (95k prompt TTFT 55–67 s)
+  but a long decode later failed with HTTP 500: `QSA demand resolver overflow even at a 64-query
+  group` (text/layers/23 verify columns=13, 16:34:48, after ~2 min of generation). With 13 verify
+  queries x up to 512 selected blocks the union can exceed 4096 slots.
+- Corrected default: c4..7 streamed auto profile uses `NINFER_QSA_STREAM_SLOTS=8192` (c>=8 vision
+  keeps 4096, c>=8 non-vision 8192). At 262k/c4/vision: n_slots=8192, streamed_device 273.4 MiB,
+  free_after 544.4 MiB. Validation: 95,594-token prompt + 1024-token decode completed
+  (TTFT 54.7–58.4 s, total 63.76 s), no resolver overflow; a 4-lane 3.6k wave was 4/4 in 2.4 s.
+- Programs rebuilt 16:40 (ninfer-serve 16:37, other CLIs/bench 16:41). Gates re-run: 24-id identical,
+  PPL 1.175399 unchanged.
 
 
 Target: Windows x86_64, CUDA sm_89 (RTX 4090 24 GB). All numbers below are measured on that machine.
