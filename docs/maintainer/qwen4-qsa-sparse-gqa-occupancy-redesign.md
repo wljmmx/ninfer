@@ -382,3 +382,17 @@ ncu skip170 `sparse_gqa_mma_kernel<6,16,1,1,Direct,...>`, same metrics:
   leaves a persistent slow state; (b) Windows performance counters show no dramatic page-in
   signature and only ~100MB adapter committed difference; no smoking gun for WDDM paging.
 - State remains slow after these tests; holder is stopped, no server running.
+
+## 18. Correction to §17 (12:05): the holder had NOT been stopped
+
+- The "stop holder" command at 12:02 read an empty `holder.pid`, printed no "holder stopped"
+  (missed), and the hold process 50384 (started 12:00:13) stayed alive. So the "fast_sysmon"
+  run after the supposed stop was still running under the 600MB holder: it also timed out 90s.
+  Its Windows counters (dedicated 23830, shared 4428) were NOT a fast baseline.
+- I then found hold 50384 alive, killed it, confirmed GPU memory used dropped to 872MB. The next
+  run with the same 95,594 prompt completed **50.81s** (`free_after=1271.5`).
+- Therefore §17's claims ("holder release does not immediately restore fast", "no paging
+  signature") are **withdrawn**: the holder wasn't released. The earlier observation still
+  stands: with holder the state can become slow; removing it (while process is genuinely stopped)
+  restores fast. No Windows-counter fast baseline has been collected yet (the second sample was
+  still slow).
