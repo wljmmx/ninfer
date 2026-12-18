@@ -80,3 +80,18 @@ and startup. Do not enable unbounded freeze (startup fails).
 - The canonical short-context benchmark (`max-ctx 8192`, no env) still met target after all
   current changes (prefill 11,939.84, decode 182.10).
 - Goal persisted in session goal `goal-19c6d3fc-f179-41dd-8171-ef238b596576`.
+
+## Approved plan (user decision, 2026-12-18 23:00)
+
+Option 1 (device-side frozen hot-set; miss stays on existing upload/host tier, no host CPU half) is
+the priority to complete first. Option 2 (q4native host-side A8 compute kernels) is explicitly in
+the plan as the next track. Option 3 (lower target / bigger GPU / switch to precision) is out of scope.
+
+Progress so far on option 1:
+- q4native's gate/up/down split path now feeds controller coverage/fetch/upload/miss (committed);
+  decode cost measured: ~0.37-0.40ms/layer route fetch (~15-16ms/token), 8-27% coverage.
+- Existing freeze_split gate triggers (with device_static_freeze condition, per-stream clock
+  FREEZE=16) but crashes 0xC0000005 after `[freeze] bank=120 state=frozen ...`; so option 1 needs
+  a NEW frozen-set path whose misses fall back to existing upload, not reuse freeze_split as-is.
+Next implementation step for option 1: add explicit per-layer top-k device hot set selection +
+frozen flag + upload-miss fallback; never call the host-complement-dependent freeze_split path.
