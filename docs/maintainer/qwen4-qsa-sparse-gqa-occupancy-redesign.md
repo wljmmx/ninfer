@@ -1018,3 +1018,16 @@ Console launched the new release (`--kv-capacity auto`, max_context262144, c4, v
   family defaults; precision host-leg path retains its own defaults. No reallocation of those at
   runtime. The controller mode now only influences dynamic actuators (concurrency/prefill scheduling,
   freeze policy, prefetch/dials) while memory baseline is common.
+
+## 54. 21:50 q4native host-freeze/prefetch attempt: naive enablement fails (host arena too large)
+
+- On top of the working expert-cache17000 auto config, set NINFER_HOST_FREEZE=1 and
+  NINFER_PREFETCH=1. Startup failed:
+  `[experts] pool=16851MiB ... arena=35851MiB (routed=11839 prefetch=10672 second-chance=13340)`
+  `[freeze] budget: per bank s=134 d=8 ...`
+  `FATAL ... NINFER_HOST_FREEZE requires a device-accessible pinned arena; the mapped allocation was refused (see [host] arena mapped ... device_accessible=0)`
+  (prefetch lock read-ahead 128 slots/bank; arena jumped from 4492 to 35851MiB).
+- So q4native event/freeze/prefetch cannot be enabled by family defaults alone: host freeze
+  changes the host tier to mapped/device-accessible and the full-complement budget refuses on this
+  64GB box. Need a bounded freeze S/D or a host-arena resize policy before enabling. Still unwired.
+- No server/holder left; no source change this round.
