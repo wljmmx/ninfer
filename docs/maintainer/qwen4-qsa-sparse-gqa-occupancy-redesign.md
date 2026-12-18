@@ -370,3 +370,15 @@ ncu skip170 `sparse_gqa_mma_kernel<6,16,1,1,Direct,...>`, same metrics:
 - This all points to an **external/system memory-management / paging state** rather than the QSA
   kernel's own slot fallback (which is zero at the same launch). Needs system-level observation
   (WDDM paging counters / GPU page faults) rather than more kernel-argument knobs.
+
+## 17. 12:00–12:05 system counters and persistence after releasing holder
+
+- With 600MB holder: 95k probe timeout at90s (slow). Windows counters sampled during it:
+  GPU adapter dedicated ≈23960 MB, shared ≈4516→4553 MB; host Available 39.7GB.
+  Pages Input/sec spikes 0–4294, Page Faults 12k–66k — same order as normal.
+- Stopped holder, waited ~2s, started same probe: **still 90s timeout** (slow persisted).
+  During that second run: dedicated ≈23830–23845 MB, shared 4428 MB.
+- So (a) releasing the holder does NOT immediately restore fast; the memory-pressure trigger
+  leaves a persistent slow state; (b) Windows performance counters show no dramatic page-in
+  signature and only ~100MB adapter committed difference; no smoking gun for WDDM paging.
+- State remains slow after these tests; holder is stopped, no server running.
