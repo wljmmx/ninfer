@@ -1252,3 +1252,11 @@ than global top-N of decayed scores.
 - Best no-spec/single-lane decode so far 58.1; still far below150–180 and prefill still1.1k.
 - Even with window graph opted in, no step-change. Coverage/host-fetch and the 13ms model/host
   cost remain.
+
+## 72. 23:14 prefill chunk 4096 does not raise 262k q4native prefill
+
+- `--prefill-chunk 4096` (canonical q4native bench uses4096 and gets~12k), no-spec, 12k+16,
+  auto/expert cache17000: wall11.36s, TTFT10.9s, **prefill1.10k** (same as chunk1024),
+  decode33.7 (16-token likely noisy), 11.3s.
+- So chunk size is not the prefill lever at262k; streaming host upload path limits prefill to
+  ~1.1k regardless. 7k still needs host upload/bandwidth redesign (or host compute).
