@@ -880,3 +880,28 @@ Vision config, 95,594 prompt, late holder, timeout75:
   variance, not a real mitigation. Retract.
 - Cost: main KV declared slots drop 16384→4096 (1× max_context) — less concurrent long-context
   capacity. User explicitly asked to make it the default; kept, but does not fix the holder stress.
+
+## 48. 20:07 console after the max_context default: stuck `materializing 1` with free_after 0 — REVERTED
+
+Console launched the new release (`--kv-capacity auto`, max_context262144, c4, vision, mtp):
+- log: automatic kv capacity -> explicit **262144**;
+  `[kv-tier] REFUSED logical=4096 minimum=4096 | ... needs=604990465 available=388005888`
+  `the plan does not fit the honest budget (924876800 bytes free); planning against the WDDM evictable
+  budget ... will page`
+  `[qsa-stream] streamed_device_mib=273.4 free_after_mib=0.0`
+  capacity KV 262,144 tokens, pages 4096/16,384, free882MiB, headroom0B;
+  WARN concurrency: arena holds only **1 full-length 262144-token lane** while --max-concurrency=4.
+- Timeline: req#1 (prompt816, output55) completes TTFT13.7s / total15.0s (prefill59.5 tok/s,
+  decode44.7); req#2 starts20:09:53 with **prompt148,853** (67 messages), enters materializing at
+  20:09:56 and stays **running0 materializing1, host0%** for >2 minutes — no prefill or decode
+  tokens. That is the "small 100-200 tok/s prefill/decode then long silence".
+- Cause: the new max_context default (1x) starved the vision/mtp console config: honest KV tier
+  refused, planner fell back to WDDM evictable budget, device free hit 0. **Reverted model_instance.cpp
+  to max_concurrency*max_context (1,048,576 tokens)**. This fixes the console stall; do not ship the
+  max_context default.
+- Also gated `[prefill-reject]` (every-per-pass diagnostic) behind NINFER_MERGE_PROBE in prefill.cpp;
+  without the env it used to print `lane_count a=1 b=0` unconditionally in release.
+- Rebuilt all; a short test logged automatic->1048576 and zero prefill-reject lines (its server could
+  not become ready because the user's console engine holds the GPU, but the path/log line is verified).
+- Release folder was NOT repackaged while the console engine is running (exe locked); needs restart/
+  repackage.

@@ -362,10 +362,12 @@ std::optional<Program::MergedPrefillResult> ProgramImpl::advance_prefill_batch()
     // the same variable made the promoted path unreachable - measured: zero [prefill-reject] lines
     // across a whole burst, because this returned before the first guard could print.
 
-    // Diagnosis only: every early return says why it happened, at most 400 lines per process. This is
-    // compiled in but silent unless the switch is on, and it is what turns "no [prefill-merged] line"
-    // into a named guard instead of a guess across six of them.
+    // Diagnosis only: every early return says why it happened, at most 400 lines per process.
+    // Gated by NINFER_MERGE_PROBE like the merge-state dump below: without the env switch a normal
+    // single-lane request used to print "[prefill-reject] lane_count a=1 b=0" on every pass.
     const auto reject = [](const char* why, std::size_t a, std::size_t b) {
+        static const bool probe = std::getenv("NINFER_MERGE_PROBE") != nullptr;
+        if (!probe) { return; }
         static std::uint64_t n = 0;
         if (++n > 400) { return; }
         std::fprintf(stderr, "[prefill-reject] %s a=%zu b=%zu\n", why, a, b);
