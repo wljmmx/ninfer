@@ -194,3 +194,34 @@ ncu (`launch-skip 200`, 95,594 prompt, ncu clocks ~2.4-2.5GHz):
   same visible tokens), resolver overflow/hit counts, and why greedy is reproducible only at
   8192; after correctness is established, consider 16384 only as a fast-state optimization
   (it cannot address the pressure slow window).
+
+## 8. 10:42–10:48 follow-up: low-free trigger and per-layer sync lead did not hold
+
+- With 300MB held (`free_after` 648), a run with `NINFER_QSA_FALLBACK_PROBE=1` completed 50.8s
+  (fallback probe adds a cudaStreamSynchronize after every layer's GQA). Hypothesis: per-layer
+  sync/draining prevents the slow window.
+- Added an env-only `NINFER_QSA_PER_LAYER_SYNC` (cudaStreamSynchronize after streamed GQA) and
+  rebuilt. In the next sequence with the same 300MB holder: `pressure_nosync` = 51.02s and
+  `pressure_layersync` = 50.86s — **baseline was already fast again**. So the holder→slow
+  trigger is not reliable either; the slow window flips on/off by itself. The sync lead
+  cannot be confirmed.
+- Comparator run with the same fallback probe in fast state: 540 lines, total slot_misses
+  235,406,296 (230 zero); the 300MB probe run: 550 lines, 235,502,156 (240 zero), 50.8s.
+  But the probe itself perturbs the state (it includes a per-layer sync), so it cannot be
+  used to compare fast/slow slot_misses. Need a non-perturbing counter (e.g. device-side
+  atomic counters read at request end, no stream sync).
+- Diagnostic patch reverted after test. Default remains Direct/8192.
+
+## 9. Next concrete step
+
+The slow window is not currently attributable to a deterministic config knob:
+- low-free holder sometimes triggers it and sometimes the same holder is fast;
+- slots16k/n_slots or occupancy fixes do not remove the (once-triggered) slow state;
+- the only correlation is the sysmem sectors/time scaling, but that measurement came from
+  ncu runs with fixed skip200 whose launch sequence may differ between states.
+
+To stop guessing: add a **non-synchronizing per-pass/per-layer telemetry**: device atomic
+counters for slot hit/miss, sysmem reads and GQA duration accumulated per pass, copied only
+once at request end. Use that to compare the exact same visible token pass in fast vs slow
+without a cudaStreamSynchronize inside the loop. Then correlate the onset of the 4x sysmem
+read with the resolver state; only after that pick the fix (capacity/policy/schedule).
