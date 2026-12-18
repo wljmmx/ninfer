@@ -1110,3 +1110,21 @@ q4native, 95,594 prompt +64 output, auto + expert cache17000, vision+mtp7:
   top-k slots (and misses continue through the existing upload path) before it can help.
 - Still also need observe_fetch/upload/misses for split path (current report still shows 0);
   coverage was the hardware gate. Not yet wired.
+
+## 60. 22:44 split-path controller signals are now real; decode bottleneck identified
+
+After wiring observe_fetch/observe_upload/observe_misses in split_moe_ffn, 12k prompt +64 out
+(NINFER_SPLIT_TIMING=1, auto, expert cache17000) reports e.g.:
+`fetch=395us upload=30us/exp read=0us/exp miss=2.97 | cov static=25% no_miss=25% capt=0% capt_ready=25%`
+`fetch=367us ... miss=2.01 | cov static=27% no_miss=27% ...`
+
+- **fetch ~0.37–0.40 ms per layer × 40 layers = ~15–16ms per token** — this is the dominant
+  decode cost (decode ~45 tok/s = ~22ms/token).
+- upload ~30us/expert × miss2–3/layer ×40 = ~2.4–3.6ms/token.
+- Coverage only 25–27% (capturable0%; pool holds122 of256 per bank) → layers are not covered →
+  must read routes back from host (the sync fetch). To reach 150–180 tok/s the per-layer route
+  readback has to disappear for most layers, which requires a frozen/covered device hot set
+  (or a device-only routing path), not just fewer uploads.
+- This confirms direction A: pin per-layer top-k in the device pool so covered layers can use the
+  static_fast path (no route readback) and misses still go through upload. Current
+  NINFER_EXPERT_STATIC/FREEZE=4 only had ~27% coverage and still fetched every layer.

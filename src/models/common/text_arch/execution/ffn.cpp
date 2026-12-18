@@ -2544,6 +2544,11 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             control.observe_coverage(rates.static_pct, rates.no_miss_pct, rates.capturable_pct,
                                      rates.capt_free_pct, rates.capt_ready_pct);
             control.observe_freeze_state(moe.stream->frozen());
+            const auto cost = moe.stream->last_cost();
+            control.observe_fetch(
+                std::chrono::duration<double, std::milli>(ffn_t_fetch - ffn_t0).count() * 1000.0);
+            control.observe_upload(cost.upload_ms * 1000.0, cost.uploaded);
+            control.observe_misses(cost.uploaded);
         }
         control.note_layer();
         if (std::getenv("NINFER_SPLIT_TIMING") != nullptr) { control.report(); }
@@ -3892,6 +3897,5 @@ const Tensor* router_probe_input(Device device) {
 }
 
 } // namespace ninfer::models::text_arch::execution
-
 
 
