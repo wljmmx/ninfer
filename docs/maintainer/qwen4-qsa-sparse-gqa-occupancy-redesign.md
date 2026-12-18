@@ -1231,3 +1231,15 @@ than global top-N of decayed scores.
   single-lane with O1 skip is ~14-16ms/token → 56-64 tok/s.
 - To reach150-180 (5.5-6.7ms/token) both the ~14ms model GPU time and host submit must shrink
   substantially; the device hot-set/fetch removal alone cannot do it.
+
+## 70. 23:12 CUDA graph test: skipped because split path needs host fetch
+
+- Added `--cuda-graph` option to the scratch run_wave harness (normally always passes
+  `--no-cuda-graph`) and ran no-spec single-lane + O1 skip 12k+64:
+  - config shows cuda_graph=true [default]
+  - `[graph] skipped: layer needs host fetch (pool cannot hold every layer; the split path's
+    stream sync is illegal inside a capture)`
+  - host_submit 12.4–17.2ms, gpu_span 12.8–17.5ms, decode53.7, wall12.2s.
+- So the "分层图" cannot be turned on until host fetch is gone: the graph skip message ties the
+  two. This reinforces that hotset coverage is the gate for graph, and graph alone without
+  fixing coverage cannot help.
