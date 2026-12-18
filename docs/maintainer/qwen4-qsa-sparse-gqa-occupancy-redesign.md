@@ -295,3 +295,28 @@ state. Need next: non-perturbing per-pass telemetry and compare the exact same v
   What remains unanswered is why the resolver leaves 4x more blocks as slot<0 at the same pass;
   the next measurement must be stream-ordered (not host-mapped live read) and at a matched
   visible/pass index.
+
+## 14. 11:25 decisive check: slot fallback counts are the SAME in fast and slow; slow is NOT more host fallback
+
+- After fixing visibility with `__threadfence_system()` in the kernel when `debug_fallback_reads` is set
+  and volatile host reads of the mapped counter, the counts became readable without per-layer sync.
+- Launch-index matched fallback totals (`NINFER_QSA_FALLBACK_COUNT=1`; one launch per layer/pass
+  in tier_window_direct):
+  | index | fast | slow (600MB holder) |
+  |---:|---:|---:|
+  | 165 | 0 | 0 |
+  | 200 | 0 | 0 |
+  | 220 | 1,495,646 | 1,488,930 |
+  | 250 | 12,168,792 | 12,178,022 |
+  | 278 | 24,964,018 | 25,004,160 |
+  - fast 550 launches in 75.4s (counter overhead), total 235,026,782; slow 279 launches in 90s
+    timeout, total 25,004,160 at the same launch index. **Identical miss trajectory.**
+- So the slow window is NOT caused by more slots<0 / host fallback. This also invalidates the
+  earlier inference that the ncu skip200 sysmem difference (14.9M vs 60.2M/111M) was causal:
+  those ncu samples were not launch-index matched (ncu itself changes timing), and the counter says
+  the same launch index has the same fallback count.
+- The `debug_fallback_reads` counter only counts misses in `sparse_gqa_addresses` (slot<0). If ncu
+  still reports high sysmem at a matching index, it must come from another host-mapped access in
+  the kernel (stream_slots, etc.) or ncu replay perturbation — must verify by ncu with the counter
+  enabled in the same run.
+- Instrumentation reverted; default untouched.
