@@ -586,3 +586,23 @@ avoiding the slow window (nor necessary at the moment).
   -> The slow state is **not a global GPU/clock/memory bandwidth degradation**; simple memory
   kernels run normally. It is specific to the big QSA/gate_up kernels (large/random working set).
 - Holder stopped after test. Default remains R0; docs only.
+
+## 31. 16:12 SAME slow/fast sysmem explosion in grouped_q4_gate_up (unrelated to QSA code)
+
+ncu skip200 of `grouped_q4_gate_up<SwiGLUShape<2048,512,256,8>,...>` (old Direct, 95k prompt):
+
+| metric | fast (holder off) | slow (holder600) | ratio |
+|---|---:|---:|---:|
+| gpu time | 855.94 us | 143.34 ms | **167.5×** |
+| sysmem aperture total | 6,699 | 48,392,654 | **7223×** |
+| sysmem op_read | 6,370 | 11,558,411 | 1815× |
+| sysmem op_write | 5 | **36,782,515** | — |
+| lts read sectors | 48,616,528 | 92,483,502 | 1.90× |
+| dram bytes read | 205.14 MB | 467.24 MB | 2.28× |
+
+- This kernel has nothing to do with QSA slot fallback or the streamed pointer layout, yet exhibits the
+  same order-of-magnitude sysmem aperture explosion, and it is **write-dominated** (36.8M writes).
+- Together with QSA (68.6M read +42M write) this strongly points to a **GPU-wide memory-aperture /
+  page-table behaviour for large kernels under this state**, not a QSA-specific access bug.
+- Tiny probe_add unaffected (13.66us slow vs14.62us fast), so not global bandwidth/clock.
+- Holder stopped after the fast baseline; old Direct was used for both arms.
