@@ -640,3 +640,28 @@ With the slow window active (old Direct timeout60, free_after302.7), ran a new t
   or "any random access". Any explanation must involve what these two kernels do (tensor-core
   GEMM, shared-memory staging) and why sysmem aperture write sectors explode only there.
 - holder stopped; docs only.
+
+## 34. 16:40 per-process GPU memory counter: slow state moves ~250-306MB of ninfer-serve from Dedicated to Shared
+
+Windows `GPU Process Memory(pid_<ninfer>)` sampled during the request (same config: host_total_mib 5440, window_cap131072, slots8192, R0? old Direct for slow1/fast; slow2 default? both fine):
+
+| run | Dedicated | Shared | Total Committed | free_after |
+|---|---:|---:|---:|---:|
+| fast (pid46484) | 21.909 GB | 3.115 GB | 25.024 GB | 1219.1 |
+| slow1 (pid27260, old Direct) | **21.603** | **3.422** | 25.024 | 392.5 |
+| slow2 (pid14992, old Direct) | **21.665** | **3.359** | 25.024 | 322.4 |
+
+- Total is identical; **Dedicated falls by 306MB (slow1) / 244MB (slow2), Shared rises by the same
+  amount**. `host_total_mib` stays 5440.0 in all runs, so this is not a larger host-tier allocation.
+- This is direct evidence that in the slow state WDDM has moved ~250-306MB of the CUDA process's
+  allocations from dedicated VRAM to **shared GPU memory (system RAM)**. It fits the huge
+  sysmem aperture read/write sectors and the PCIe-speed (~10-15GB/s) sysmem traffic measured by
+  ncu; it also explains why generic probe/TLB-contrived tests are not affected (their buffers are
+  not migrated).
+- Earlier "WDDM paging rejected" was based on Windows page-in counters and adapter totals; those
+  did not show per-process Dedicated→Shared movement. **WDDM shared-memory migration is back as the
+  leading root mechanism.** Exact migrated allocation unknown; its size ~= streamed_device_mib273.4
+  or index_total330 (could be QSA state), but gate_up is also slow so effect may be broader/context.
+- holder stopped after slow2. Next: compare per-process counters in the slow state of R0 default vs
+  old Direct, and see which allocation gets migrated by changing allocations (e.g. slots count /
+  host window) to stop the migration or pin the working set.
