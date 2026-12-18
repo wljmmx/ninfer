@@ -794,3 +794,15 @@ Same server process, keep-alive, identical 95,594 prompt sent three times:
   servers were new processes.)
 - Next: ask user to reboot/re-log or confirm setting requires restart; if after reboot still slow,
   fallback policy is ruled out. holder killed, no server left.
+
+## 43. 19:06 AFTER REBOOT with Sysmem Fallback Policy active (both DBs value1): slow window STILL occurs
+
+- System uptime 0.14h. nvdrsdb0.bin and nvdrsdb1.bin both have 0x10ECECC9 value **1**.
+- Same-process A/B/C, fresh server after reboot, 95,594 prompt, timeout75:
+  - A before holder: **40.3s complete**
+  - B after starting holder600: **75.0s timeout (still slow)**
+  - C after killing holder: **38.2s complete**
+- So even after a reboot with Prefer No Sysmem Fallback active in both DB copies, the holder slow window
+  persists. The CUDA Sysmem Fallback Policy is **not** the cause (or does not govern this path).
+- Note fast times dropped after reboot (A40.3/C38.2 vs 48-51 before), but holder still triggers slow.
+- holder/server cleaned. docs only.
