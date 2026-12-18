@@ -731,3 +731,17 @@ Both with `--late-hold-mb 600` (server allocated first, then holder):
   see whether it is still slow. If yes, this state is causally sufficient; if no, the shift is
   only a marker.
 - No holder/server left after this test.
+
+## 39. 17:35 DECISIVE: sticky Dedicated→Shared shift is NOT causal — same process runs fast after holder kill
+
+Same running server process, no restart:
+- before holder: Ded21.807 / Shr3.115
+- add holder600: Ded21.558 / Shr3.365
+- kill holder, wait3s: **Ded21.558 / Shr3.365 still shifted**
+- immediately send 95,594 prompt in that SAME process: **54.1s complete (fast)**, no timeout.
+So while the sticky Shared residency state persists, the slow window disappears once the holder is gone.
+=> The Dedicated→Shared shift is an epiphenomenon/marker, not sufficient to cause slow.
+=> The causal factor is something that is present WHILE the holder is alive (or at that moment) and gone after killing it, not the sticky memory placement.
+- Earlier 15:20 sweep also showed holder600 (free308) fast while 16:10 holder600 slow — so live VRAM pressure is a trigger only in some state/timing; the sticky metric does not explain that.
+- WDDM-migration-as-root and "reserve enough VRAM" are both unsupported now. Root remains open.
+- server/holder were cleaned up after this test.
