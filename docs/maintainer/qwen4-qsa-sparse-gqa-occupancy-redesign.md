@@ -1138,3 +1138,17 @@ So the top-N static set does not cover the actual decode routes; route readback 
 Root cause still the same: pool holds122 of256 experts per bank, no frozen set reaches full coverage,
 so static_fast path (skip fetch) is never taken. Needs an explicit per-layer top-k hot set (A) rather
 than global top-N of decayed scores.
+
+## 62. 22:52 tried to enable device-only freeze via NINFER_EXPERT_STATIC + FREEZE (no HOST_FREEZE); freeze still never fired
+
+- Found that the split path's freeze clock is gated on `freeze_mode_` (NINFER_HOST_FREEZE). Added an
+  experimental `device_static_freeze = NINFER_EXPERT_STATIC && !NINFER_HOST_FREEZE` condition in
+  ensure_split(), built and ran 12k+64 (NINFER_EXPERT_STATIC=1, NINFER_EXPERT_FREEZE=820,
+  NINFER_SPLIT_TIMING=1): **no `[freeze] ...` lines, no change** (wall11.32s; coverage still
+  8–27%, fetch 275–670us, miss1–8.6).
+- ensure_split() returns early before the freeze clock via `host_leg_decode()/pivot_partition()` or
+  the pinned/host-leg fully-resident branch, so the freeze never runs on this q4native+host-tier
+  configuration. Enabling device-only frozen hot-set needs a new explicit path (not just this
+  condition) or a profile-driven pinned set; patch reverted.
+- Still same conclusion: q4native coverage 8–27%, per-layer route fetch 0.3–0.4ms is the decode
+  bottleneck; provide explicit per-layer top-k device hot set next.
