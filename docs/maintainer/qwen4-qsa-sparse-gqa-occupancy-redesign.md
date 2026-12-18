@@ -1204,3 +1204,18 @@ than global top-N of decayed scores.
   - TTFT10.9s, prefill1.10k, **decode55.1 tok/s**, wall12.0s.
 - Slightly higher decode than no-spec+O1 (54.1) and baseline51.6, but coverage actually lower than
   the 53% O1-only run and far from 100%. No path yet reaches the target.
+
+## 68. 23:08 O1 skip step gate in no-spec single-lane: steps=64 dirty=0 routes=0, decode still 54
+
+- The q4_o1_skip_nospec run log shows:
+  `[o1t] step gate on (mapped ...)`
+  `[o1t] steps=64 dirty=0 routes=0`
+  i.e. the step gate was on, every step was clean by its counter (no replay), and yet decode was
+  only54.1 (fetch reported145–174us/layer).
+- With 64 tokens ~18.5ms/token total, reported fetch ~145us×40=5.8ms; the remaining ~12ms is NOT
+  route fetch/upload. So even fully removing the fetch leg cannot by itself reach 150–180 at this
+  262k streamed configuration; there is another ~12ms/token of decode cost (attention / QSA
+  window / graph disabled / expert path).
+- This strengthens that the target needs more than the top-k hot-set: it also needs the other
+  decode cost accounted and reduced (e.g. graph/attention/QSA/streaming path), and explains why
+  O1 skip alone (54 vs 51.6) did not move the needle.
