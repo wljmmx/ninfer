@@ -708,3 +708,26 @@ Both with `--late-hold-mb 600` (server allocated first, then holder):
   migration from it alone. The host-window-size lever is not a slow-window fix (it changes path to
   demand, fast-state 38s).
 - holder killed. docs only.
+
+## 38. 17:20 ETW blocked; within-process counters show the Dedicated→Shared shift is STICKY after holder removal
+
+- Windows ETW attempt: `wpr -start GPU -filemode` fails "Failed to enable the policy to profile
+  system performance"; xperf -on gives invalid NT Kernel Logger; account is Administrators but
+  deny-only/not elevated. WDDM ETW not available from this session.
+- 1s counter series during a late-holder slow run: from the first sample at request start through
+  75s, Dedicated=21.603GB and Shared=3.422GB are completely flat. The shift is already present
+  before the slow prefill begins; it does not grow with time.
+- Same running server process (no restart), short request then keep-alive:
+  | moment | Dedicated | Shared |
+  | before holder | 21.807 GB | 3.115 GB |
+  | after starting holder600 | 21.558 GB | 3.365 GB |
+  | 3s after killing holder | **21.558 GB** | **3.365 GB** (no restoration) |
+- So adding holder while a process is alive moves ~250MB from Dedicated to Shared and it **does
+  not move back within the process after pressure is gone**. New processes launched after holder
+  stop start at the fast values (21.9/3.1) and run fast. This explains why stop-holder + new server
+  appeared to "recover instantly".
+- This makes the sticky per-process Shared residency state a strong causal candidate for slow.
+  Next: within the SAME process, after killing holder, send a 95k request (keep-alive longer) to
+  see whether it is still slow. If yes, this state is causally sufficient; if no, the shift is
+  only a marker.
+- No holder/server left after this test.
