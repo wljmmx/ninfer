@@ -535,3 +535,24 @@ slow sample earlier (with 600MB holder, 90s timeout):
   - package_qwen4_a3b rebuilt to R:\infer-a3b-release-20261217, SHA256SUMS 27 lines, manifest committed.
 - R0 stays the default 16x1 prefill fix (occupancy20.83%, regs168, spill0, kernel 43.15→37.02ms, wall 51.4→48.6s).
   Not a fix for the slow window (see earlier sections).
+
+## 28. 15:20 VRAM-headroom sweep with R0 default
+
+All 95,594 prompt, timeout60, default (R0 SingleKV+InPlace), holder increased:
+
+| holder | free_after | result |
+|---:|---:|---:|
+| 0 | 1237.7 MB | 55.83s complete |
+| 200 MB | 710.3 MB | 49.28s complete |
+| 300 MB | 602.7 MB | 49.96s complete |
+| 400 MB | 519.1 MB | 49.75s complete |
+| 500 MB | 403.8 MB | 49.64s complete |
+| 600 MB | 308.5 MB | 49.56s complete |
+
+Then **old Direct** (`NINFER_QSA_SINGLE_KV=0`) under holder600 (free_after291.7) also
+**51.83s complete**. So at this moment headroom down to ~292MB does NOT induce slow for either
+path; the window is simply off now. Cannot attribute the sweep's fast results to R0.
+Prior slow episodes had free355.8/310.8/656 timeout, and even a fast run at free964.9 earlier;
+the relation is not monotonic/predictive. "Reserve enough VRAM" is not sufficient to guarantee
+avoiding the slow window (nor necessary at the moment).
+- holder was killed; no server left. Default remains R0.
