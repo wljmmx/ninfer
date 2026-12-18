@@ -997,3 +997,24 @@ Console launched the new release (`--kv-capacity auto`, max_context262144, c4, v
   no static seats (no profile), q4native default no host tier (now expert cache adds one pinned
   prefix region only, no S/D/C/P or C). Precision GGML gets host-leg/host-freeze defaults; e2
   returns early from family defaults and does not get them. Still to do.
+
+## 53. 21:40 all three modes startable with one common expert cache; runtime mode switch works but only policy state
+
+- `normalize_engine_options`: expert cache now 17000 MiB for ALL streamed-QSA controllers
+  (was auto17000/stable16000/perf0). This makes the expert-cache allocation mode-invariant:
+  a runtime mode switch needs no resize for it.
+- `qsa_host_tier_policy(Stable)` changed to auto's bounded window/pager
+  (window131072, large32768, demand=1, batch8192). The old stable 65536/no-demand policy caused
+  `kv stream host upload: resolver overflow; cannot upload` at 95k. Stable now completes:
+  110.38s, TTFT110.3, prefill867.2 tok/s, decode13.0 (output2). Auto 110.41s/866.7/12.3;
+  performance 110.67s/864.8/12.0. All three near-identical on 95k.
+- Runtime API test (server started auto):
+  POST /control/mode performance -> 202 queued; stable -> 200 applied; auto -> 200 applied;
+  /control/state shows mode=auto, mode_live=true, sequence3, freeze armed=false, banks40.
+  So the policy mode switches live. It does NOT change expert cache/KV/StateImage allocations;
+  with the unified expert cache the big expert/KV split is now invariant across all three modes.
+  StateImage count (stable2 vs auto/perf4 for q4native) is still startup-only; not resized.
+- Still not done: freeze/prefetch/static-seat/C-S warm tier wiring for q4native/e2; e2 defaults skip
+  family defaults; precision host-leg path retains its own defaults. No reallocation of those at
+  runtime. The controller mode now only influences dynamic actuators (concurrency/prefill scheduling,
+  freeze policy, prefetch/dials) while memory baseline is common.

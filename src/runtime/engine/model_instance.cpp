@@ -2322,18 +2322,18 @@ EngineOptions normalize_engine_options(EngineOptions options) {
     // the resident-expert default spends the whole honest budget before the KV planner, which
     // then falls back to the WDDM evictable budget (free_after -> 0, slow window). Let the
     // controller mode choose the priority before plan_load() sees expert_cache_bytes:
-    //   stable  -> prefer the KV 1GiB headroom: stream experts at a 16000 MiB cache;
-    //   auto/performance -> 17000 MiB expert cache, measured: free_after 1280.1 MiB and the
+    //   all modes -> 17000 MiB expert cache, measured: free_after 1280.1 MiB and the
     //              95k console-like request completes (auto 110.4s, performance 114.5s;
     //              the resident plan timed out). A larger 18000 MiB left only 160.7 MiB free
     //              even though it completed 108.6s, so 17000 is the max safe common value.
+    // Using ONE expert-cache value for all modes also makes POST /control/mode memory-invariant:
+    // switching mode cannot require a resize (the allocation is not mode-dependent).
     // An explicit NINFER_EXPERT_CACHE_MB still wins.
     if (options.expert_cache_bytes == 0 && options.max_concurrency >= 2 &&
         std::getenv("NINFER_EXPERT_CACHE_MB") == nullptr &&
         qsa_streamed_enabled(controller_mode(), options.max_context)) {
         const ControllerMode mode = controller_mode();
-        const std::size_t cache_mib = mode == ControllerMode::Stable ? std::size_t{16000}
-                                                                     : std::size_t{17000};
+        const std::size_t cache_mib = std::size_t{17000};
         options.expert_cache_bytes = cache_mib << 20;
         std::fprintf(stderr,
                      "[defaults] streamed-QSA controller=%s: expert cache -> %zu MiB "

@@ -251,8 +251,11 @@ struct QsaHostTierControllerPolicy {
 qsa_host_tier_policy(ControllerMode mode) noexcept {
     switch (mode) {
     case ControllerMode::Stable:
-        return {.window_cap_blocks = 65536, .large_geometry_window_cap_blocks = 65536,
-                .demand_paging = false, .pager_batch_blocks = 1};
+        // Stable shares auto's bounded host-tier window/pager so 262k/c=4 long-context requests
+        // are servable (with the old 65536/no-demand policy they died in kv stream host upload:
+        // "resolver overflow"). Predictability remains in the serial-decode / no-rise rules.
+        return {.window_cap_blocks = 131072, .large_geometry_window_cap_blocks = 32768,
+                .demand_paging = true, .pager_batch_blocks = 8192};
     case ControllerMode::Performance:
         return {.window_cap_blocks = 131072, .large_geometry_window_cap_blocks = 131072,
                 .demand_paging = true, .pager_batch_blocks = 16384};
