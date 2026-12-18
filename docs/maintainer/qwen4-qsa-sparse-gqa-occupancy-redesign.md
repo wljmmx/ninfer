@@ -606,3 +606,15 @@ ncu skip200 of `grouped_q4_gate_up<SwiGLUShape<2048,512,256,8>,...>` (old Direct
   page-table behaviour for large kernels under this state**, not a QSA-specific access bug.
 - Tiny probe_add unaffected (13.66us slow vs14.62us fast), so not global bandwidth/clock.
 - Holder stopped after the fast baseline; old Direct was used for both arms.
+
+## 32. 16:15 resource-usage check: slow gate_up has only STACK 56B / REG80, not the QSA 504B stack
+
+cuobjdump --dump-resource-usage on build-win/apps/ninfer-serve.exe:
+- old Direct sparse_gqa_mma_kernel<6,16,1,1,Load0,Direct1,Slices1,Streamed1,SingleKV0>: **REG255 STACK504**
+- R0 default sparse singleKV variant <...SingleKV1>: **REG168 STACK504**
+- slow gate_up template <SwiGLUShape<2048,512,256,8>, SplitExpertMatrix<StridedExpertMatrix>, 8,64,2,...>:
+  **REG80 STACK56** SHARED32768; (other gate_up variants STACK0-16, REG168).
+- So the two slow kernels do NOT share a large local/stack memory allocation (56B vs504B).
+  Local-memory spill is not the common cause. (QSA's 504B stack is also present in fast state.)
+- Slow gate_up sysmem explosion (table in §31) remains the strongest clue that the issue is a
+  system-level memory-aperture/page-table behaviour affecting multiple large kernels.
