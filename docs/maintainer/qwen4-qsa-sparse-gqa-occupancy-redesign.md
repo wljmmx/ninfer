@@ -966,3 +966,34 @@ Console launched the new release (`--kv-capacity auto`, max_context262144, c4, v
 - **performance**: unchanged (resident experts) — still exposed to the WDDM fallback/slow window;
   not validated for this config.
 - Build all passed. This is the verified auto-mode mitigation; stable/performance follow-up.
+
+## 52. 21:20 controller defaults + mode benchmarks (q4native console-like, vision+mtp7)
+
+- Fix: performance mode now also gets 17000 MiB expert cache (same as auto); stable 16000 MiB.
+  Measured 18000MiB: completes108.57s but free_after only160.7MiB, so 17000 is the
+  largest tested safe value. perf default no env: log controller=performance expert cache17000,
+  free_after1229.9, 110.67s complete.
+- **95,594 prompt, output 2** (first prefill):
+  | mode | wall | TTFT | prefill | decode |
+  |---|---:|---:|---:|---:|
+  | auto | 110.41s | 110.3s | 866.7 tok/s | 12.3 tok/s (1 decode step; noisy) |
+  | performance | 110.67s | 110.6s | 864.8 tok/s | 12.0 tok/s (noisy) |
+  | stable | 69.19s then HTTP500 | — | prefill 818 tok/s before fail | — |
+  stable error: `text/layers/3 prefill columns=2048: kv stream host upload: resolver overflow;
+  cannot upload` (same with expert cache16000/17000, and with ec0 it times out160) — stable broken
+  on this 95k config, not introduced by this route.
+- **11,965 prompt, output 64** (steadier decode):
+  | mode | wall | TTFT | prefill | decode |
+  |---|---:|---:|---:|---:|
+  | auto | 12.32s | 10.9s | 1.10k tok/s | **45.1 tok/s** |
+  | performance | 12.14s | 10.9s | 1.10k tok/s | **50.5 tok/s** (MTP accepted 39/159 24%) |
+- Runtime switch: we did NOT implement resizing expert cache/KV on `POST /control/mode`; the
+  controller mode switch only updates policy_controller().mode + freeze policy. With auto/perf
+  both using17000 the split is stable across those switches; stable starts16000. The startup-only
+  default remains a gap for true mode->allocation mapping.
+- Feature wiring audit (q4native): static/no_miss/capt_ready measured and fed to controller;
+  graph actuator shadow and console uses --no-cuda-graph; freeze unarmed (NINFER_HOST_FREEZE only
+  ggml_expert_banks; fused freeze_after default0), prefetch gate off / region0 / second-chance0,
+  no static seats (no profile), q4native default no host tier (now expert cache adds one pinned
+  prefix region only, no S/D/C/P or C). Precision GGML gets host-leg/host-freeze defaults; e2
+  returns early from family defaults and does not get them. Still to do.
