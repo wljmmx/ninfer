@@ -745,3 +745,36 @@ So while the sticky Shared residency state persists, the slow window disappears 
 - Earlier 15:20 sweep also showed holder600 (free308) fast while 16:10 holder600 slow — so live VRAM pressure is a trigger only in some state/timing; the sticky metric does not explain that.
 - WDDM-migration-as-root and "reserve enough VRAM" are both unsupported now. Root remains open.
 - server/holder were cleaned up after this test.
+
+## 40. 17:30 definitive same-process A/B/C: holder is causal and reversible
+
+Same server process, keep-alive, identical 95,594 prompt sent three times:
+| arm | holder | result |
+|---|---|---|
+| A_before_holder | none | **49.3s complete** |
+| B_with_holder | holder600 started after A | **75.0s timeout** |
+| C_after_kill | holder killed, same process | **51.5s complete** |
+
+- This is the first clean causal A/B: adding holder to the same process makes the very next
+  identical request slow; killing it makes the next request fast again. (Counter shift remains
+  sticky; §39.)
+- So live VRAM pressure from the holder is the trigger; paging/memory-aperture behaviour while
+  the pressure is present is the mechanism. Headroom still not a simple threshold (earlier fast
+  at free~308), but in a given process the holder is reliably on/off.
+
+## 41. 18:00 NEW LEAD: NVIDIA "CUDA - Sysmem Fallback Policy" (setting 0x10ECECC9)
+
+- NVIDIA driver 546.01+ has a CUDA Sysmem Fallback feature: under VRAM pressure CUDA allocations
+  can spill into system RAM and the workload becomes massively slow; NVIDIA Control Panel has
+  "CUDA - Sysmem Fallback Policy" -> "Prefer No Sysmem Fallback" (value 1) to disable.
+  This matches the slow-window symptoms exactly.
+- `C:\ProgramData\NVIDIA Corporation\Drs\nvdrsdb{0,1}.bin` contains the record for setting
+  0x10ECECC9 (type 0x1002) with value **2** (driver default, fallback allowed).
+- Tried NVAPI (nvapi64.dll QueryInterface + DRS): Initialize/CreateSession/LoadSettings all OK,
+  but GetSetting for 0x10ECECC9 returns -160 NOT_FOUND in Base/Global; SetSetting(1) also -160.
+  Known setting ids also -160 via our struct, so the wrapper's Set/Get path may not be valid on
+  this driver; DRS EnumProfiles crashed.
+- NVIDIA Profile Inspector v3.0.2.1 downloaded to .temp/npi but its exe requires elevation
+  (Start-Process fails "requires elevation"); WPR/xperf ETW also blocked (not elevated).
+- Next: need a way to set 0x10ECECC9=1 (Control Panel / elevated NPI), then repeat A/B/C.
+  If B becomes fast (or fails OOM instead of slowing), Sysmem Fallback is root cause.
