@@ -503,3 +503,16 @@ slow sample earlier (with 600MB holder, 90s timeout):
   sample it, and R0 improves fast-state occupancy/walltime; but there is no evidence it causes
   the slow window. Reverting to32x2 would lose the +11.5% prefill win. Keep 16x1 default and
   R0 as an env-gated fast-path optimization; slow-window cause remains open.
+
+## 26. 14:48 attempted to make R0 default — discovered nondeterministic greedy output, reverted
+
+- Changed the env default so R0 SingleKV+InPlace (=2) is used whenever NINFER_QSA_SINGLE_KV is
+  unset (with explicit GEOM/SLICES still keeping old path). Rebuilt.
+- Default R0: 48.74s (8 tokens, greedy temp0) → "The user is presenting a long list of".
+- `NINFER_QSA_SINGLE_KV=0` old Direct: 51.37s → "The user has given a long list of" (same as
+  earlier four Direct runs).
+- Two immediate default R0 repeats: both "The user has given a long list of" (same as Direct).
+  So R0 run #1 differed from R0 runs #2/#3 -> **R0 path is nondeterministic**.
+- This looks like a race in the new single-buffer InPlace pipeline (shared K/V reuse/sync), not a
+  deterministic rounding-order difference; cannot ship as default until fixed.
+- Reverted the default switch; R0 remains env-gated =2. Need rerun racecheck/add-sync analysis.
