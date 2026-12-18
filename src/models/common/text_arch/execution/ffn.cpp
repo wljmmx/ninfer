@@ -2534,6 +2534,17 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
     // NINFER_SPLIT_TIMING switch the fused path uses; report() itself is read-only.
     {
         auto& control = policy_controller();
+        if (moe.stream != nullptr) {
+            // The gate/up/down split path (q4native / e2 / precision) also has GH1 rates, but this
+            // block previously only advanced layers; with NINFER_SPLIT_TIMING it printed
+            // `cov static=n/a no_miss=n/a capt=n/a capt_ready=n/a` for every report. Feed the same
+            // coverage and freeze state the streamed_ffn path feeds so the panel and every
+            // controller rule (freeze/graph) see real data on this path too.
+            const auto rates = moe.stream->gh1_rates();
+            control.observe_coverage(rates.static_pct, rates.no_miss_pct, rates.capturable_pct,
+                                     rates.capt_free_pct, rates.capt_ready_pct);
+            control.observe_freeze_state(moe.stream->frozen());
+        }
         control.note_layer();
         if (std::getenv("NINFER_SPLIT_TIMING") != nullptr) { control.report(); }
     }
@@ -3881,7 +3892,6 @@ const Tensor* router_probe_input(Device device) {
 }
 
 } // namespace ninfer::models::text_arch::execution
-
 
 
 

@@ -1090,3 +1090,23 @@ q4native, 95,594 prompt +64 output, auto + expert cache17000, vision+mtp7:
 - Not close to 7k / 150-180. Still needs a new partial-resident design (or host-side q4native
   compute kernels) to approach the goal.
 - No server/holder left; docs only.
+
+## 59. 22:40 found and fixed the q4native wiring gap: split path never fed GH1 coverage to controller
+
+- q4native uses the gate/up/down `split_moe_ffn` path (moe->split), NOT streamed_ffn. In that path
+  `PolicyController` only got `note_layer()`/report: `NINFER_SPLIT_TIMING` runs printed
+  `cov static=n/a no_miss=n/a capt=n/a capt_ready=n/a` for all 46 reports, so the controller had
+  no static/no-miss/capt/freeze signal for q4native (previous audit claim "metrics measured" was
+  wrong for this path).
+- Fix in ffn.cpp split block: `observe_coverage(rates.static_pct, no_miss_pct, capturable_pct,
+  capt_free_pct, capt_ready_pct)` + `observe_freeze_state(stream->frozen())` from the same
+  `gh1_rates()` as streamed_ffn. Rebuilt ninfer-serve, ran 12k prompt +64 out with
+  NINFER_SPLIT_TIMING=1:
+  - real values now: cov static/no_miss 8–24%, capt 0%, capt_free/capt_ready 8–24%;
+  - the controller sees the actual (low) coverage; this explains why the 32-clean-layer
+    NINFER_FREEZE_RULE never triggered.
+- Consequence for A design: a device frozen hot-set cannot be conditional on a fully covered
+  window (no_miss is only ~8–24% with expert cache17000). It must explicitly choose/pin per-layer
+  top-k slots (and misses continue through the existing upload path) before it can help.
+- Still also need observe_fetch/upload/misses for split path (current report still shows 0);
+  coverage was the hardware gate. Not yet wired.
