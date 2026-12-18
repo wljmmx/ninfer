@@ -413,3 +413,15 @@ slow sample earlier (with 600MB holder, 90s timeout):
 - Windows perf counters do not support WDDM paging as the mechanism. The slow-state ncu still has
   42M sysmem write sectors with zero fallback and zero atomics; no clearer provenance yet.
 - Fast 50.85s confirms state recovered once holder is really gone.
+
+## 20. 12:50–13:00 shared-usage attribution: fast run's 4.1GB shared is the QSA host window, not WDDM spill
+
+- At idle, GPU Process Memory shared top = 846.6MB (pid35248, desktop/browser), rest <=16MB.
+- holder.exe 600MB alone: Adapter dedicated 802→1721MB (+919MB incl context), shared 908→984MB (+76MB
+  only).
+- During the 50.85s fast run, Adapter shared was 4098→4170MB (=host QSA window/mapped allocations,
+  it drops when the server exits). So the shared counter is not evidence of WDDM page-out.
+- The slow sample's shared 4516→4553 vs fast 4098 can be host-allocation variance/window size, not
+  proof of VRAM spill. Windows page counters had no slow signature.
+- Root cause still not identified; keep looking for what produces slow's 111M sysmem aperture
+  sectors (68.6M read + 42M write) with fallback=0, atom=0, and normal GPU clocks.
