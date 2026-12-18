@@ -679,3 +679,17 @@ Windows `GPU Process Memory(pid_<ninfer>)` sampled during the request (same conf
 - This substantially supports the WDDM shared-memory residency mechanism behind the sysmem
   aperture traffic. Need next: prevent/pin residency or identify which allocation is moved.
 - holder killed after run; run_wave.py scratch modified only (untracked).
+
+## 36. 17:10 attempts to prevent the slow/migration: slots4096 and no-wddm-budget both still slow
+
+Both with `--late-hold-mb 600` (server allocated first, then holder):
+- `NINFER_QSA_STREAM_SLOTS=4096`: streamed_device_mib 273.4 → **188.0** (saves85MB),
+  free_after at startup 1386.7 (more than baseline1219), still **90.00s timeout**.
+  -> reducing the QSA slab does not avoid slow.
+- `--no-wddm-budget` (omit --wddm-evictable-budget so planner no longer assumes WDDM can evict
+  background VRAM): still **90.02s timeout**. This flag only affects free-memory accounting, not
+  allocation evictability; not the cause.
+- holder killed after each test. No source change (scratch run_wave.py gained --no-wddm-budget).
+- Caveats for the WDDM-migration theory: per-process Shared Usage could also count touched pages
+  of our 5.4GB cudaHostAllocMapped window, and Dedicated↓+Shared↑ need not prove migration is
+  causal (could be a consequence of more host-tier activity). Need a direct allocation-level probe.
