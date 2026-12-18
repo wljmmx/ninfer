@@ -1075,3 +1075,18 @@ Console launched the new release (`--kv-capacity auto`, max_context262144, c4, v
 - Conclusion: q4native long-context high-speed path needs a native host-side/decode kernel or a
   different partial-resident design; toggling current freeze/profile routes only hits missing
   kernels or resource caps. Goal remains active.
+
+## 58. 22:33 device-side static set + freeze (no host freeze): tiny gain, still far from target
+
+q4native, 95,594 prompt +64 output, auto + expert cache17000, vision+mtp7:
+| env | prefill | decode | wall | free_after |
+|---|---:|---:|---:|---:|
+| baseline auto | 866.7 | 45-50 | 110.4s | ~1268 |
+| NINFER_EXPERT_STATIC=1 | 901.1 | 42.4 | 107.65s | 1290.1 |
+| + NINFER_EXPERT_FREEZE=4 | 906.0 | 46.2 | 106.96s | 937.7 |
+
+- The device top-N static set / freeze does not require host freeze and starts cleanly (no A8
+  CPU kernel path), but only ~4% prefill gain and no decode gain (42-46 vs 45-50).
+- Not close to 7k / 150-180. Still needs a new partial-resident design (or host-side q4native
+  compute kernels) to approach the goal.
+- No server/holder left; docs only.
