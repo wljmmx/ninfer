@@ -267,3 +267,31 @@ the slow-window root cause. The only consistent facts remain: sparse_gqa_mma / g
 slow ~40x together, and a 4x grow of sysmem read sectors/time scaling (fast vs slow ncu at
 skip200); with slot16k, R0 occupancy and these bypass/sync arms all failing to remove the slow
 state. Need next: non-perturbing per-pass telemetry and compare the exact same visible pass.
+
+## 12. 11:08 slow-state check: host-mapped atomic counter cannot be read coherently without a sync
+
+- Added env `NINFER_QSA_FALLBACK_COUNT`: device atomicAdd to a cudaHostAllocMapped counter, read from
+  host per launch with no cudaStreamSynchronize. Fast run: 550 launches, total 235,154,532 (
+  fallback begins after launch ~210). Slow run (600MB holder, 90s timeout): 166 launches, host saw
+  total=0 everywhere — looked like "zero fallback".
+- ncu at skip170 in the same slow state then showed:
+  `gpu__time_duration=254.86ms, lts__t_sectors_aperture_sysmem=111,329,087,
+   lts__t_sectors_op_read=181,622,106, dram__bytes_read=377.62MB`.
+  So the early slow launch has >60% sysmem of read sectors. The host-side read of mapped atomics
+  was stale/incoherent without a system fence / sync; **the counter method was invalid**.
+- Diagnostic added/reverted. Reliable options: cudaMemcpyAsync (stream-ordered) the counter into a
+  ring at pass boundary and only read after a natural request sync; or use `__threadfence_system`
+  + volatile in the kernel. The ncu skip170 sample points again at sysmem traffic, not at a
+  no-fallback slow state.
+- Note ncu duration under instrumentation (255ms at skip170) vs nsys pass17 ~15ms means ncu's
+  replay changes state/timing; do not compare absolute; only relative counters.
+
+## 13. Slow window state at 11:18
+
+- 600MB holder now reliably reproduces the early slow state again (90s timeout); fbcount and ncu
+  skip170 both ran in it. Holder stopped, default config untouched.
+- Best-supported cause remains: sparse_gqa_mma's host-window (UVA/sysmem) reads dominate the
+  slow launch; at skip200 fast-vs-slow ncu the 4x sysmem jump and duration×4 matched.
+  What remains unanswered is why the resolver leaves 4x more blocks as slot<0 at the same pass;
+  the next measurement must be stream-ordered (not host-mapped live read) and at a matched
+  visible/pass index.
