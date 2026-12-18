@@ -1031,3 +1031,12 @@ Console launched the new release (`--kv-capacity auto`, max_context262144, c4, v
   changes the host tier to mapped/device-accessible and the full-complement budget refuses on this
   64GB box. Need a bounded freeze S/D or a host-arena resize policy before enabling. Still unwired.
 - No server/holder left; no source change this round.
+
+## 55. 22:05 target check: canonical q4native bench still meets 150-180 decode / >=7k prefill
+
+`ninfer_bench.exe --weights q4native -p 4096 -n 128 --kv-dtype fp8 --max-ctx 8192 -r3 --warmup1` (no env):
+- pp4096: **11,939.84 ±13.58 tok/s**
+- tg128: **182.10 ±1.13 tok/s** (output/engine)
+- max-ctx 8192 -> qsa_streamed_enabled(auto,8192)=false, so the new expert-cache/streamed-QSA defaults are NOT applied; the target path is unchanged.
+- The 262k console streaming path is far below target (prefill ~0.87-1.1k, decode 45-50) because of expert streaming; the target is the short-context canonical path.
+- For comparison, with max_context8192 + vision+mtp7 via run_wave we saw 299.6 prefill/46.8 decode for 6,009 prompt (a different, heavier serve config), not the canonical benchmark.
