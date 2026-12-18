@@ -615,3 +615,8 @@ profile runs four active lanes at a time with the remaining four queued. Wave la
 GPU clock windows (18–46 s observed in the release soak), and extreme Windows WDDM low-clock windows
 can slow prefill to ~0.4k tok/s. See `docs/maintainer/qwen4-kv-streaming-design.md` §129–§138 for
 the full evidence and rejected tuning experiments (SI3, smaller chunks, slots1024 illegal access).
+
+
+### Addendum 08:45 — resolver overflow retry goes below 64 queries
+
+The 2026-12-18 08:09 console failure (prefill columns=1947: QSA demand resolver overflow even at a 64-query group, HTTP 500 at 133,938-token context) is fixed in qsa_layer.cpp: the overflow retry now keeps halving down to a single query (throws only when len<=1) instead of throwing at len<=64. Validated with NINFER_QSA_STREAM_SLOTS=1024 and a 23,825-token prompt (11.2s, normal output-limit completion); 24-id and PPL unchanged. The separate slow window (multiple 409 tok/s / ~120W episodes during 07:29–08:09) was monitored but is not explained by this fix; the 08:09 failure happened in a fast cache-hit sequence, not in a slow window.

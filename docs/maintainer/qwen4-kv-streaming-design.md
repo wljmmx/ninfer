@@ -3176,3 +3176,20 @@ prefill，同时不新增 335MiB 常驻缓冲。设计要点（待落地）：
 - 修改 `model_instance.cpp`：SI1 默认条件去掉 `enable_vision`，改为
   `max_concurrency >= 4 && max_context >= 262144`（其它 <262k 及无 vision c8 仍按原逻辑）。
   重新跑 24-id / PPL 门禁不变。
+
+## 164. 08:09 console 失败：resolver 64-query 下限 → 单 query 分组（2026-12-18 08:09）
+
+- 07:29–08:09 console 会话中 req#22 在 `text/layers/19 prefill columns=1947` 报
+  `QSA demand resolver overflow even at a 64-query group` → HTTP 500（3.3s 即失败，不是慢窗超时）。
+- 直接原因：`qsa_layer.cpp` 的 demand-paging overflow 重试从 group=256 起，但 `len<=64` 就直接 throw。
+  8192 slots 在 133,938-token 上下文的一次 prefill 里，64→1 的单 query union 才 ≤ selection_blocks+1；
+  现在 `len==1` 才 throw，group 继续 max(1,len/2) 折半（代码改动 qsa_layer.cpp 约 709–727）。
+  这同时覆盖 decode verify 宽度<64（旧 4096-slot 100k decode 溢出同类问题）。
+- 验证：`NINFER_QSA_STREAM_SLOTS=1024` + 23,825-token prompt 走 overflow 路径，11.2s 正常
+  `output limit` 完成（旧代码在 64 就 throw）；24-id / PPL 门禁不变。
+- 慢窗：monitor2_gpu.csv 中 07:32–07:33:52、07:38:40–07:40:59、07:42:09–07:43:20、
+  07:45:03–07:46:39、07:47:54–07:48:27 等多次 GPU~100% / 功耗110–135W / 409 tok/s 的窗；
+  08:09 失败前 req#21 是 checkpoint 100% 命中 348ms 快请求，失败不是慢窗。慢窗根因依旧未定。
+- 新的排除：fresh server + 同 config 的 95,594 prompt 用 max_tokens=32768 是快 prefill
+  (3.28k→2.86k→2.05k→1.64k tok/s, 55s) → 不是 max_tokens/输出预算；slots=32768 对真实
+  100,875-token tools prompt TTFT 7m26s、226 tok/s（更慢，free 425）→ 不是 slots 小。

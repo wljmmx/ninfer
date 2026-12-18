@@ -708,11 +708,20 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                                         stream_runtime->blocks_per_row(), selection_blocks, s);
                                     if (ops::detail::qsa::kv_stream_resolver_overflow(
                                             *stream_layer->state, s)) {
-                                        if (len <= 64)
+                                        // The previous floor of 64 queries still overflowed off
+                                        // the 8192-slot pool at a 133,938-token console context
+                                        // (prefill columns=1947, layers/19 -> HTTP 500). A
+                                        // single query selects at most `selection_blocks`+1
+                                        // (512+1) blocks, so keep halving down to one query
+                                        // instead of failing: each accepted group is uploaded and
+                                        // consumed by sparse GQA before the next group can evict
+                                        // its slots. This also covers decode verify widths < 64
+                                        // (e.g. 13 columns at 4096 slots).
+                                        if (len <= 1)
                                             throw std::runtime_error(
-                                                "QSA demand resolver overflow even at a 64-query "
+                                                "QSA demand resolver overflow at a single-query "
                                                 "group");
-                                        group = std::max<std::int32_t>(64, len / 2);
+                                        group = std::max<std::int32_t>(1, len / 2);
                                         continue;
                                     }
                                     ops::detail::qsa::kv_stream_upload_missed_batch(
