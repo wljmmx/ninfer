@@ -1179,3 +1179,9 @@ than global top-N of decayed scores.
   wall11.32s. So the existing region-split isn't the needed per-layer top-k frozen path either;
   its hot region still comes from global decayed score and only covers ~25%.
 - Next: need explicit per-layer top-k set selection and a frozen-but-upload-miss implementation.
+
+## 65. 23:05 O1 skip/replay switch does not bypass route fetch for q4native at current coverage
+
+- Tested NINFER_O1_SKIP=1 (12k+64, auto/expert cache17000, NINFER_SPLIT_TIMING=1).
+- Identical to baseline: cov static/no_miss 12–24%, fetch212–349us, miss1–2.6, wall11.56s.
+- No skip/replay lines; coverage far below what the O1 predict gate needs, so route readback remains.
