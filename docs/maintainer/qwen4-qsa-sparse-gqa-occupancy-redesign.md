@@ -454,3 +454,26 @@ slow sample earlier (with 600MB holder, 90s timeout):
   hit ncu replay). The file only has 704 bytes of this error. Source-level attribution is not
   available through this path on this machine.
 - Holder stopped; repo clean.
+
+## 23. IMPORTANT scheduling/method correction (14:30): the first 20 matched sparse_gqa_mma launches are 32x2 warmup, not 16x1 prefill
+
+- ncu `--launch-skip` counts only launches matching the kernel filter. We filtered
+  `sparse_gqa_mma_kernel` (all templates), so **20 warmup/decode 32x2 kernels come first**:
+  nsys slow trace sorted by time: 20× `sparse_gqa_mma_kernel<6,32,2,1,Direct,false,Slices4,Streamed>`
+  then 233× the 16x1 prefill kernel. First 16x1 launch is global-index 20.
+  Therefore global `--launch-skip 170` = 16x1 prefill pass 15 (0-based), not pass 17;
+  global 200 = pass 18. (Matches: skip200 fast 43ms ≈ nsys prefill pass18 39ms.)
+- Corrected nsys 16x1 per-pass durations: passes 0–14 4.4ms; pass15 15.5; 16 31.2; 17 35.3;
+  18 46.5; 19 52.8; 20 55.8; **pass21 444.1**, pass22 486.4, pass23 285ms (capture ends).
+  Earlier "slow onset pass17" was off by two due to the 32x2 prefix.
+- ncu SourceCounters IS usable on this machine: tiny probe works; and with global `--launch-skip 20`
+  it profiled the 32x2 template (5 passes, output valid; branch efficiency99.76%).
+- But with **exact regex for the 16x1 template** (no 32x2) at its very first launch, SourceCounters
+  fails: `Failed to prepare kernel for profiling / Unknown error on device 0`. The same happened
+  at global skip170 and with application replay. So this is **specific to the 16x1 (1-warp, block32)**
+  kernel, not skip/page/option misuse. The 32x2 (2-warp, block64) template is sampleable.
+- Hypothesis to test next: PC sampling/SourceCounters requires >1 warp per block (or something
+  about this 16x1 instance); could profile a SourceCounters-capable geometry (e.g. 32x2 via
+  NINFER_QSA_GEOM=4) to get instruction-level stalls for the slow phenomenon.
+- Comparisons fast/slow at the same global skip170 remain launch-index matched (both include the
+  20 warmup 32x2), only the pass label was wrong (pass15 not17).
