@@ -477,3 +477,16 @@ slow sample earlier (with 600MB holder, 90s timeout):
   NINFER_QSA_GEOM=4) to get instruction-level stalls for the slow phenomenon.
 - Comparisons fast/slow at the same global skip170 remain launch-index matched (both include the
   20 warmup 32x2), only the pass label was wrong (pass15 not17).
+
+## 24. 14:45 SourceCounters retry on GEOM=4 32x2 prefill: still fails (kernel-instance dependent)
+
+- After the launch-skip correction, tried the sampleable 32x2 geometry for the actual prefill:
+  `NINFER_QSA_GEOM=4` + `--launch-skip 170` (slow region) and skip20 (first prefill pass).
+  Both fail: `Failed to prepare kernel for profiling / Unknown error on device 0`.
+- SourceCounters succeeded only on the tiny 32x2 warmup launch (grid=(2,32,4), 64 blocks,
+  Slices4 partial) and the vector-add probe; it fails on the large 16x1 prefill and on the
+  GEOM4 32x2 prefill (Slices2 direct, grid large), at both first and late passes.
+- So the failure is not the skip index, not fast/slow state, and not the template
+  (32x2 vs16x1) alone; it is specific to the larger prefill launch instance (likely an ncu
+  prepare/replay resource limit). ncu section metrics still work on those kernels; SourceCounters
+  / PC sampling does not.
