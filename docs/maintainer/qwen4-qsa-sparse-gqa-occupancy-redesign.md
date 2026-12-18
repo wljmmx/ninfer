@@ -1040,3 +1040,21 @@ Console launched the new release (`--kv-capacity auto`, max_context262144, c4, v
 - max-ctx 8192 -> qsa_streamed_enabled(auto,8192)=false, so the new expert-cache/streamed-QSA defaults are NOT applied; the target path is unchanged.
 - The 262k console streaming path is far below target (prefill ~0.87-1.1k, decode 45-50) because of expert streaming; the target is the short-context canonical path.
 - For comparison, with max_context8192 + vision+mtp7 via run_wave we saw 299.6 prefill/46.8 decode for 6,009 prompt (a different, heavier serve config), not the canonical benchmark.
+
+## 56. 22:20 bounded host-freeze experiment (S=8/D=8) maps but crashes
+
+- Added experimental NINFER_WARM_DYNAMIC_SLOTS knob to cap freeze_d; with
+  NINFER_HOST_FREEZE=1, PREFETCH=0, PRELOAD=0, EXPERT_HOST_ARENA_MB=4000,
+  S=8/D=8, prefetch/second-chance slots=0, NINFER_TIER_ALIAS=1:
+  - `[freeze] budget per bank s=8 d=8 (16 slots; pool keeps122, complement134)`
+  - `[host] arena mapped bytes=4194041856 ... device_accessible=1` (mapped alias works at4GB)
+  - free_after=1182.6
+  - then the server dies: rc=3221226505 (0xC0000005) after
+    `[freeze] bank=120 state=frozen gate/up/down sets=122/122/122` during startup.
+  - Without TIER_ALIAS the same bounded setup fails with the old device-accessible refused;
+    with S/D < complement the frozen path is not valid (uncovered routes). So bounded freeze
+    cannot be made to work by just capping S/D: freeze needs the full complement in host.
+- Full complement host_want=35.8GiB > the 29GiB mapped/pinned allowance on this 64GB box;
+  map was refused at35.8GiB. Therefore host-freeze for q4native cannot be enabled on this
+  hardware with the current full-complement design.
+- Experimental NINFER_WARM_DYNAMIC_SLOTS patch reverted from model_instance.cpp; release unchanged.
