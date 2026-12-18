@@ -841,3 +841,23 @@ After reboot, fresh server per data point, 95k prompt, late holder, timeout75:
 - SLOTS4096 frees 89MB (free1075) but does not give enough margin: after holder100 free~948,
   still timeout. Need larger savings (or no holder) if "keep >=1GB after pressure" is the rule.
 - This matches the console-style vision configuration being vulnerable to occasional slow windows.
+
+## 46. 19:35 MITIGATION FOUND: --kv-capacity 262144 makes vision config tolerate much more holder pressure
+
+Vision config, 95,594 prompt, late holder, timeout75:
+| config | base | +100MB | +300MB | +600MB |
+|---|---:|---:|---:|---:|
+| default (kv_capacity auto=1,048,576 tokens) | 34.96s | **75s timeout** | - | - |
+| **--kv-capacity 262144** (min allowed = max_context) | 37.15s | **38.68s** | **41.03s** | 75s timeout |
+
+- Explicit `--kv-capacity 262144` (instead of auto max_concurrency*max_context=1,048,576) cuts the
+  shared Main KV capacity to 1×max_context. It raises the pressure the vision config tolerates
+  from <100MB to between300 and600MB. Default vision+100 timed out; with kvcap262144, 100 and300
+  complete (38-41s).
+- Trade-off: fast baseline 34.96→37.15s (~6% slower) and total KV capacity for concurrent long
+  requests drops from4× to1× max_context. holder600 still times out.
+- Note free_after_mib printed at startup was not stable across processes in these runs
+  (kvcap base745.6 vs kvcap+hold100 990.4; same config), so the exact headroom number is not a
+  reliable predictor; outcomes above are the evidence.
+- Next: consider making kv-capacity=262144 (or intermediate) the served/console default for the
+  262144-context vision config, and validate 4-lane normal use + correctness gates.
