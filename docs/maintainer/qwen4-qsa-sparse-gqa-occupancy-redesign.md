@@ -1243,3 +1243,12 @@ than global top-N of decayed scores.
 - So the "分层图" cannot be turned on until host fetch is gone: the graph skip message ties the
   two. This reinforces that hotset coverage is the gate for graph, and graph alone without
   fixing coverage cannot help.
+
+## 71. 23:13 NINFER_WINDOW_GRAPH + cuda graph + single-lane O1 skip: decode58.1, no large gain
+
+- `--cuda-graph` (omit --no-cuda-graph) + NINFER_WINDOW_GRAPH=1 + NINFER_O1_SKIP=1 + --spec none,
+  12k+64: wall12.0s, TTFT10.9s, prefill1.10k, decode58.1.
+- stage timings: host_submit12.3–14.3ms, gpu_span12.7–14.7ms, wait0.4ms. Still ~13ms/token.
+- Best no-spec/single-lane decode so far 58.1; still far below150–180 and prefill still1.1k.
+- Even with window graph opted in, no step-change. Coverage/host-fetch and the 13ms model/host
+  cost remain.
