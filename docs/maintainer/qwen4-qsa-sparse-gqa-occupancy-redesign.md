@@ -665,3 +665,17 @@ Windows `GPU Process Memory(pid_<ninfer>)` sampled during the request (same conf
 - holder stopped after slow2. Next: compare per-process counters in the slow state of R0 default vs
   old Direct, and see which allocation gets migrated by changing allocations (e.g. slots count /
   host window) to stop the migration or pin the working set.
+
+## 35. 16:45 late-holder test: pressure added AFTER server/model load still causes slow + even larger Dedicated→Shared shift
+
+- Added `--late-hold-mb` to run_wave.py: server starts with NO holder (allocations made with free VRAM),
+  becomes ready, then hold.exe600 starts, then 95k request.
+- Result: **90.02s timeout** (slow again); per-process counters at 15s into request:
+  Dedicated **21.501GB**, Shared **3.523GB**, Total 25.025GB (fast baseline 21.909/3.115/25.024).
+  Dedicated->Shared shift = **408MB**, larger than the 244-306MB before-holder slow runs.
+- So allocation-time pressure is not required; WDDM migrates these pages after the process is
+  already running. Strong dose-direction correlation: fast shift0, slow runs shift244/306MB,
+  late-hold slow shift408MB.
+- This substantially supports the WDDM shared-memory residency mechanism behind the sysmem
+  aperture traffic. Need next: prevent/pin residency or identify which allocation is moved.
+- holder killed after run; run_wave.py scratch modified only (untracked).
