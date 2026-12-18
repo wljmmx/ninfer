@@ -320,3 +320,28 @@ state. Need next: non-perturbing per-pass telemetry and compare the exact same v
   the kernel (stream_slots, etc.) or ncu replay perturbation — must verify by ncu with the counter
   enabled in the same run.
 - Instrumentation reverted; default untouched.
+
+## 15. 11:30 matched skip-170 ncu: 12.5x sysmem traffic with ZERO counted slot fallback
+
+Both states, `--launch-skip 170 --launch-count 1` on `sparse_gqa_mma_kernel<6,16,1,1,Direct,...>`:
+(`NINFER_QSA_FALLBACK_COUNT` telemetry gave total=0 at launch 170 in *both* fast and slow.)
+
+| metric | fast | slow (600MB holder) | ratio |
+|---|---:|---:|---:|
+| gpu__time_duration.sum | 15.92 ms | 254.86 ms | 16.0× |
+| lts__t_sectors_aperture_sysmem | 8,938,013 | 111,329,087 | 12.5× |
+| lts__t_sectors_op_read | 132,922,675 | 181,622,106 | 1.37× |
+| dram__bytes_read | 61.29 MB | 377.62 MB | 6.16× |
+| `debug_fallback_reads` (launch-index matched) | 0 | 0 | — |
+
+So **the slow state has a huge sysmem-traffic explosion at a launch where the slot<0 host-KV
+fallback counter is exactly zero**. The earlier "4× sysmem from slot fallback" story is therefore
+not correct. `lts__t_sectors_aperture_sysmem` here must include another sysmem aperture source:
+GPU page-table walks / UVA system allocations or another host-mapped structure read by the kernel
+(possible: TLB/page-table walks; not visible via the slot fallback counter). Fast skip170 itself
+has 8.94M sysmem sectors with zero fallback, so page-table/aperture traffic exists even fast.
+- skip200 vs skip170 differ completely (fast 43.15 vs 15.92ms); never compare non-matched skips.
+- Do not treat "fallback miss" as sysmem; measure them separately.
+- Next: identify the other sysmem aperture accessor in this kernel (e.g. via ncu memory tables /
+  address sampling or by lowering the working-set span) and test whether it is GPU page-table
+  walk / WDDM paging under pressure rather than data fallback.
