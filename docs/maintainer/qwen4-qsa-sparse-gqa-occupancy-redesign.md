@@ -1152,3 +1152,20 @@ than global top-N of decayed scores.
   condition) or a profile-driven pinned set; patch reverted.
 - Still same conclusion: q4native coverage 8–27%, per-layer route fetch 0.3–0.4ms is the decode
   bottleneck; provide explicit per-layer top-k device hot set next.
+
+## 63. 22:54 device-only static freeze actually fires at FREEZE=16 → server crashes (0xC0000005)
+
+- Corrected the clock: NINFER_EXPERT_FREEZE counts per-stream ensure_split calls (bank0 gets 1 per
+  layer; 12k prompt has 12 prefill chunks + decode, so FREEZE=16 is the decode boundary; FREEZE=820
+  was unreachable).
+- Added a diagnostic + `device_static_freeze = NINFER_EXPERT_STATIC && !NINFER_HOST_FREEZE` gate in
+  ensure_split, built, ran 12k+64 (auto, expert cache17000):
+  - `[freeze] bank=120 state=frozen gate/up/down sets=122/122/122` appears
+  - then server dies `rc=3221226505 (0xC0000005)` before ready; coverage collapsed 0% in the
+    surviving reports.
+- So the existing freeze_split path itself is unsafe once the device set is frozen with only
+  122/256 experts/bank and a bounded host tier; it apparently expects the host complement to
+  serve frozen misses (or some invariant), not the normal upload path. This matches the earlier
+  bounded-host-freeze crash. Device-only freeze cannot simply reuse freeze_split.
+- Experimental gate + diagnostic reverted from expert_stream.cpp. Goal remains active: need new
+  partial-resident hot-set implementation with explicit miss→upload in the frozen state.
