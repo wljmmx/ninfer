@@ -396,3 +396,20 @@ ncu skip170 `sparse_gqa_mma_kernel<6,16,1,1,Direct,...>`, same metrics:
   stands: with holder the state can become slow; removing it (while process is genuinely stopped)
   restores fast. No Windows-counter fast baseline has been collected yet (the second sample was
   still slow).
+
+## 19. 12:50 genuine fast-state Windows counters (holder truly absent)
+
+fast_sysmon2 (95k prompt, 50.85s complete; sampled during prefill):
+- GPU adapter dedicated 23172–23220 MB; shared 4098→4170 MB; host Available MBytes 39121→38003 then 51132 after exit.
+- Pages Input/sec 3.5k–12.2k, Page Reads/sec 20–123, Page Faults 19k–61k.
+
+slow sample earlier (with 600MB holder, 90s timeout):
+- dedicated 23946–23973 MB; shared 4516→4553 MB; host Available ~39.7GB.
+- Pages Input/sec 0–4.3k, Page Reads/sec 0–40, Page Faults 12k–66k.
+
+- The dedicated +740 MB is consistent with the 600MB holder (+ measure noise); shared is +420 MB in
+  slow (4516 vs4098). But there is no distinct page-in/page-fault signature: fast actually shows
+  more Pages Input/sec than slow.
+- Windows perf counters do not support WDDM paging as the mechanism. The slow-state ncu still has
+  42M sysmem write sectors with zero fallback and zero atomics; no clearer provenance yet.
+- Fast 50.85s confirms state recovered once holder is really gone.
