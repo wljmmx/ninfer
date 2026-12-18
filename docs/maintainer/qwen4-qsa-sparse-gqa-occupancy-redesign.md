@@ -552,7 +552,7 @@ All 95,594 prompt, timeout60, default (R0 SingleKV+InPlace), holder increased:
 Then **old Direct** (`NINFER_QSA_SINGLE_KV=0`) under holder600 (free_after291.7) also
 **51.83s complete**. So at this moment headroom down to ~292MB does NOT induce slow for either
 path; the window is simply off now. Cannot attribute the sweep's fast results to R0.
-Prior slow episodes had free355.8/310.8/656 timeout, and even a fast run at free964.9 earlier;
+Prior slow episodes had free355.8/310.8/656 timeout, and a slow run at free964.9 earlier;
 the relation is not monotonic/predictive. "Reserve enough VRAM" is not sufficient to guarantee
 avoiding the slow window (nor necessary at the moment).
 - holder was killed; no server left. Default remains R0.
