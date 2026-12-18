@@ -1196,3 +1196,11 @@ than global top-N of decayed scores.
   the previous step was fully clean; with MTP/c4 lanes and coverage24% it cannot arm.
 - Single-lane coverage reaches53% but still only about half the steps, so fetch remains
   145–174us/layer and decode is 54 not 150. Also prefill is only1.02k vs7k target.
+
+## 67. 23:07 static top-N freeze in single-lane no-spec: coverage45–46%, decode55.1
+
+- `NINFER_EXPERT_STATIC=1` + `NINFER_O1_SKIP=1`, `--spec none`, 12k+64, auto/expert cache17000:
+  - cov static/no_miss **45–46%**, fetch150–151us, miss0.16–0.20
+  - TTFT10.9s, prefill1.10k, **decode55.1 tok/s**, wall12.0s.
+- Slightly higher decode than no-spec+O1 (54.1) and baseline51.6, but coverage actually lower than
+  the 53% O1-only run and far from 100%. No path yet reaches the target.
