@@ -345,3 +345,28 @@ has 8.94M sysmem sectors with zero fallback, so page-table/aperture traffic exis
 - Next: identify the other sysmem aperture accessor in this kernel (e.g. via ncu memory tables /
   address sampling or by lowering the working-set span) and test whether it is GPU page-table
   walk / WDDM paging under pressure rather than data fallback.
+
+## 16. 11:40 sysmem breakdown: slow state has 68.6M read + 42.0M WRITE sysmem sectors (fallback counter 0)
+
+ncu skip170 `sparse_gqa_mma_kernel<6,16,1,1,Direct,...>`, same metrics:
+
+| sysmem aperture metric | slow (600MB hold) | fast (just after releasing hold) |
+|---|---:|---:|
+| gpu time | 255.04 ms | **5.60 ms** |
+| lookup_hit | 44,122,574 | 40,613 |
+| lookup_miss | 66,892,947 | 0 |
+| op_read | 68,557,799 | 33,591 |
+| **op_write** | **41,971,491** | 5 |
+| op_atom / op_red | 0 / 0 | 0 / 0 |
+
+- The slow kernel has almost as many **sysmem writes** as reads (42M sectors!). The kernel only
+  writes attention `out` (device) and optional debug atomic (disabled here), so this is not a
+  normal data-read symptom: likely page-table/WDDM paging/eviction accounting or some other
+  memory-management write to host memory.
+- An earlier skip170 fast sample in the same session was 15.92ms / 8.94M sectors; right after
+  stopping the holder, the same skip170 became 5.60ms / 40k sectors. So "fast" itself is graded:
+  the machine passes through intermediate states (15.9ms) down to the fully-fast 5.6ms.
+  Comparing only two endpoints (43ms "fast" vs255ms "slow") obscured this.
+- This all points to an **external/system memory-management / paging state** rather than the QSA
+  kernel's own slot fallback (which is zero at the same launch). Needs system-level observation
+  (WDDM paging counters / GPU page faults) rather than more kernel-argument knobs.
