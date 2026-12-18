@@ -20,11 +20,18 @@ struct SparseGqaRaw<Storage, N, true> {
     alignas(16) std::uint8_t scales[N * std::max(K::scale_bytes, V::scale_bytes)];
 };
 
-template <KvCacheStorage Storage, int N, int Warps, SparseGqaLoad Load = SparseGqaLoad::Direct>
+template <KvCacheStorage Storage, int N, int Warps, SparseGqaLoad Load = SparseGqaLoad::Direct,
+          bool SingleKV = false>
 struct SparseGqaStorage : SparseGqaRaw<Storage, N, Load == SparseGqaLoad::Staged> {
+    static constexpr int kKvWords = (SingleKV ? 1 : 2) * N * 256;
+    // For a one-warp non-rotated direct kernel partial is never touched (it only feeds the
+    // Warps>1 merge and the rotated-value inverse epilogue). Keeping its old 16 KB in the union
+    // would alone prevent SingleKV from shrinking the allocation.
+    static constexpr int kPartialWords =
+        (Warps > 1 || kSparseRotatedValue<Storage>) ? Warps * 16 * 256 : 1;
     union {
-        std::uint16_t kv[2 * N * 256];
-        float partial[Warps * 16 * 256];
+        std::uint16_t kv[kKvWords];
+        float partial[kPartialWords];
     };
 
     // Address staging ends before warp reduction. The four address planes fit the same
@@ -41,10 +48,12 @@ struct SparseGqaStorage : SparseGqaRaw<Storage, N, Load == SparseGqaLoad::Staged
     };
 };
 
-template <KvCacheStorage Storage, int N, int Warps, SparseGqaLoad Load, bool Streamed = false>
+template <KvCacheStorage Storage, int N, int Warps, SparseGqaLoad Load, bool Streamed = false,
+          bool SingleKV = false>
 __device__ void
-sparse_gqa_addresses(const SparseGqaArguments& a, SparseGqaStorage<Storage, N, Warps, Load>& s,
-                     SparseGqaWork work, std::int64_t q, int head, int start, int end) {
+sparse_gqa_addresses(const SparseGqaArguments& a,
+                     SparseGqaStorage<Storage, N, Warps, Load, SingleKV>& s, SparseGqaWork work,
+                     std::int64_t q, int head, int start, int end) {
     const int i = threadIdx.x;
     if (i < N / 4 && start + i * 4 < end) {
         const int ordinal = start / 4 + i;
@@ -115,15 +124,16 @@ sparse_gqa_addresses(const SparseGqaArguments& a, SparseGqaStorage<Storage, N, W
     __syncthreads();
 }
 
-template <KvCacheStorage Storage, int N, int Warps, bool Vector, bool Key, SparseGqaLoad Load>
+template <KvCacheStorage Storage, int N, int Warps, bool Vector, bool Key, SparseGqaLoad Load,
+          bool SingleKV = false>
 __device__ void sparse_gqa_stage(const SparseGqaArguments& a,
-                                 SparseGqaStorage<Storage, N, Warps, Load>& s, int start, int end,
-                                 int column_base = 0, int columns = 256) {
+                                 SparseGqaStorage<Storage, N, Warps, Load, SingleKV>& s, int start,
+                                 int end, int column_base = 0, int columns = 256) {
     using Codec      = SparseGqaCodec<Storage, Key>;
     const auto plane = Key ? a.key : a.value, scale_plane = Key ? a.key_scale : a.value_scale;
     const auto* addresses       = Key ? s.addresses.key : s.addresses.value;
     const auto* scale_addresses = Key ? s.addresses.key_scale : s.addresses.value_scale;
-    auto* decoded               = s.kv + (Key ? 0 : N * 256);
+    auto* decoded               = s.kv + ((Key || SingleKV) ? 0 : N * 256);
     if constexpr (Load != SparseGqaLoad::Direct) {
         static_assert(kSparseQuantized<Storage> && Vector);
         constexpr int Row = Load == SparseGqaLoad::InPlace ? Codec::packed_row : Codec::code_bytes;
@@ -245,10 +255,12 @@ __device__ __forceinline__ void sparse_gqa_expand_in_place(std::uint16_t* dst,
         sparse_gqa_expand_in_place<Storage, Key, N, Warps, Begin + Rows>(dst, raw);
 }
 
-template <KvCacheStorage Storage, bool Key, int N, int Warps, SparseGqaLoad Load>
-__device__ void sparse_gqa_expand_stage(SparseGqaStorage<Storage, N, Warps, Load>& s) {
+template <KvCacheStorage Storage, bool Key, int N, int Warps, SparseGqaLoad Load,
+          bool SingleKV = false>
+__device__ void
+sparse_gqa_expand_stage(SparseGqaStorage<Storage, N, Warps, Load, SingleKV>& s) {
     using Codec = SparseGqaCodec<Storage, Key>;
-    auto* dst   = s.kv + (Key ? 0 : N * 256);
+    auto* dst   = s.kv + ((Key || SingleKV) ? 0 : N * 256);
     if constexpr (Load == SparseGqaLoad::InPlace) {
         constexpr int Row = Codec::packed_row;
         auto* raw         = reinterpret_cast<std::uint8_t*>(dst) + N * (512 - Row);

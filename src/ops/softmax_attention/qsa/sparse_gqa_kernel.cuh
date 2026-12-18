@@ -9,14 +9,14 @@ namespace ninfer::ops::detail::qsa {
 
 template <KvCacheStorage Storage, int N, int Warps, bool VectorCache,
           SparseGqaLoad Load = SparseGqaLoad::Direct, bool Direct = false, int Slices = 1,
-          bool Streamed = false>
+          bool Streamed = false, bool SingleKV = false>
 __device__ __forceinline__ void sparse_gqa_mma(SparseGqaArguments a,
-                                               SparseGqaStorage<Storage, N, Warps, Load>& s,
+                                               SparseGqaStorage<Storage, N, Warps, Load, SingleKV>& s,
                                                std::int64_t q, int head, int split, int d_base) {
     constexpr int NK = N / Warps, QKNt = NK / 8, PVKs = NK / 16;
     static_assert(NK >= 16 && NK % 16 == 0);
     auto* ks      = s.kv;
-    auto* vs      = s.kv + N * 256;
+    auto* vs      = SingleKV ? s.kv : s.kv + N * 256;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid / 32;
     const int rpk = a.heads_per_kv();
     const auto work = a.work(q);
@@ -61,17 +61,20 @@ __device__ __forceinline__ void sparse_gqa_mma(SparseGqaArguments a,
     Bf16KvSoftmaxRow state[2];
     constexpr float scale = kLog2E / 16.0f;
     const int gid = lane >> 2, lid = lane & 3;
-    sparse_gqa_addresses<Storage, N, Warps, Load, Streamed>(a, s, work, q, head, start, end);
-    sparse_gqa_stage<Storage, N, Warps, VectorCache, true>(a, s, start, end);
+    sparse_gqa_addresses<Storage, N, Warps, Load, Streamed, SingleKV>(a, s, work, q, head, start,
+                                                                       end);
+    sparse_gqa_stage<Storage, N, Warps, VectorCache, true, Load, SingleKV>(a, s, start, end);
 
     cp_commit();
     for (int k0 = start; k0 < end; k0 += N) {
         cp_wait<0>();
         __syncthreads();
         sparse_gqa_expand_stage<Storage, true>(s);
-        sparse_gqa_stage<Storage, N, Warps, VectorCache, false>(a, s, k0, end, d_base * 8,
-                                                                Cols * 8);
-        cp_commit();
+        if constexpr (!SingleKV) {
+            sparse_gqa_stage<Storage, N, Warps, VectorCache, false, Load, SingleKV>(
+                a, s, k0, end, d_base * 8, Cols * 8);
+            cp_commit();
+        }
         float score[QKNt][4] = {};
 #pragma unroll
         for (int n = 0; n < QKNt; ++n) {
@@ -84,14 +87,28 @@ __device__ __forceinline__ void sparse_gqa_mma(SparseGqaArguments a,
                 sparse_gqa_qk<Storage>(score[n], qf[k], bf);
             }
         }
-        cp_wait<0>();
-        __syncthreads();
-        sparse_gqa_expand_stage<Storage, false>(s);
-        if (k0 + N < end) {
-            sparse_gqa_addresses<Storage, N, Warps, Load, Streamed>(a, s, work, q, head, k0 + N,
-                                                                    end);
-            sparse_gqa_stage<Storage, N, Warps, VectorCache, true>(a, s, k0 + N, end);
+        if constexpr (SingleKV) {
+            // K is still live in kv during the QK loop; finish every ldmatrix read before the
+            // V tile reuses the same 8 KB. This is the deliberate cost of the single-buffer
+            // layout: it halves shared memory (5 -> 8 blocks/SM) and loses the K/V overlap.
+            __syncthreads();
+            sparse_gqa_stage<Storage, N, Warps, VectorCache, false, Load, SingleKV>(
+                a, s, k0, end, d_base * 8, Cols * 8);
             cp_commit();
+            cp_wait<0>();
+            __syncthreads();
+            sparse_gqa_expand_stage<Storage, false>(s);
+        } else {
+            cp_wait<0>();
+            __syncthreads();
+            sparse_gqa_expand_stage<Storage, false>(s);
+            if (k0 + N < end) {
+                sparse_gqa_addresses<Storage, N, Warps, Load, Streamed, SingleKV>(
+                    a, s, work, q, head, k0 + N, end);
+                sparse_gqa_stage<Storage, N, Warps, VectorCache, true, Load, SingleKV>(
+                    a, s, k0 + N, end);
+                cp_commit();
+            }
         }
         float maximum[2] = {-CUDART_INF_F, -CUDART_INF_F};
 #pragma unroll
@@ -135,6 +152,15 @@ __device__ __forceinline__ void sparse_gqa_mma(SparseGqaArguments a,
             }
         }
         __syncthreads();
+        if constexpr (SingleKV) {
+            if (k0 + N < end) {
+                sparse_gqa_addresses<Storage, N, Warps, Load, Streamed, SingleKV>(
+                    a, s, work, q, head, k0 + N, end);
+                sparse_gqa_stage<Storage, N, Warps, VectorCache, true, Load, SingleKV>(
+                    a, s, k0 + N, end);
+                cp_commit();
+            }
+        }
     }
     state[0].finish();
     state[1].finish();
@@ -214,11 +240,11 @@ __device__ __forceinline__ void sparse_gqa_mma(SparseGqaArguments a,
 }
 
 template <KvCacheStorage Storage, int N, int Warps, bool VectorCache, SparseGqaLoad Load,
-          bool Direct, int Slices, bool Streamed = false>
+          bool Direct, int Slices, bool Streamed = false, bool SingleKV = false>
 __device__ __forceinline__ void sparse_gqa_compute(SparseGqaArguments a,
-                                                   SparseGqaStorage<Storage, N, Warps, Load>& s,
+                                                   SparseGqaStorage<Storage, N, Warps, Load, SingleKV>& s,
                                                    std::int64_t q, int head, int split, int d_base) {
-    sparse_gqa_mma<Storage, N, Warps, VectorCache, Load, Direct, Slices, Streamed>(
+    sparse_gqa_mma<Storage, N, Warps, VectorCache, Load, Direct, Slices, Streamed, SingleKV>(
         a, s, q, head, split, d_base);
     if constexpr (kSparseRotatedValue<Storage>) {
         if constexpr (Direct) {
@@ -245,11 +271,15 @@ __device__ __forceinline__ bool sparse_gqa_all_selected(const SparseGqaArguments
 
 template <KvCacheStorage Storage, int N, int Warps, bool VectorCache,
           SparseGqaLoad Load = SparseGqaLoad::Direct, bool Direct = false, int Slices = 1,
-          bool Streamed = false>
-__launch_bounds__(Warps * 32) __global__ void sparse_gqa_mma_kernel(SparseGqaArguments a) {
+          bool Streamed = false, bool SingleKV = false>
+// With the single-KV storage (R0) 8.32 KB/CTA allows 10 blocks/SM, but the 255-register
+// allocation caps it at 8. Ask the compiler for 10 blocks/SM (<=204 registers/thread) so the
+// shared-memory gain is not left on the table; ncu must confirm spill requests stay zero.
+__launch_bounds__(Warps * 32, SingleKV ? 10 : 1) __global__ void
+sparse_gqa_mma_kernel(SparseGqaArguments a) {
     extern __shared__ __align__(16) unsigned char smem[];
-    auto& s = *reinterpret_cast<SparseGqaStorage<Storage, N, Warps, Load>*>(smem);
-    sparse_gqa_compute<Storage, N, Warps, VectorCache, Load, Direct, Slices, Streamed>(
+    auto& s = *reinterpret_cast<SparseGqaStorage<Storage, N, Warps, Load, SingleKV>*>(smem);
+    sparse_gqa_compute<Storage, N, Warps, VectorCache, Load, Direct, Slices, Streamed, SingleKV>(
         a, s, a.begin + blockIdx.x / a.kv_heads, blockIdx.x % a.kv_heads, blockIdx.y,
         static_cast<int>(blockIdx.z) * kSparseSgqaColumnsPerSlice<Slices>);
 }

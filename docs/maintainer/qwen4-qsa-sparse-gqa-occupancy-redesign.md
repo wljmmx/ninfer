@@ -130,3 +130,43 @@ aperture reads; the controller's residency/evict policy is the lever.
    comparison (the sparse path is not covered by the short gates).
 4. Only after R0/R1 pass: wire the new layout behind the default; keep the old Direct path
    fallback for A/B.
+
+## 6. R0 prototype results (2026-12-18 10:20)
+
+Implemented behind env only (default stays original Direct, 16.5 KB):
+`NINFER_QSA_SINGLE_KV=1` single-buffer Direct, `=2` single-buffer + InPlace cp.async,
+`=3` single-buffer + Staged (compile variant). The shared layout is now
+
+```
+SparseGqaStorage<..., SingleKV=true>: kv[N*256] (8192 B) + addresses 128 B = 8.32 KB
+```
+
+`partial[Warps*16*256]` is only allocated for Warps>1 or rotated-value storage; for Warps=1/rk4v4
+it was a dead 16 KB union member that prevented any shared reduction. The kernel now runs
+K-tile -> QK -> (sync) -> V-tile in the same buffer -> softmax/PV, and stages the next K after PV.
+`__launch_bounds__(32, 10)` is used only when SingleKV=true; the compiler picked **168 regs/thread**
+with **Local/Shared Memory Spilling Requests = 0**.
+
+ncu (`launch-skip 200`, 95,594 prompt, ncu clocks ~2.4-2.5GHz):
+
+| path | Duration | regs | shared/CTA | achieved occ | active warps/sched | No Eligible | long scoreboard | wall (greedy max8) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Direct (baseline) | 43.15 ms | 255 | 16.51 KB | 10.19% | 1.24 | 96.22% | 29.6 cyc | 51.43-51.45s |
+| SingleKV Direct (`=1`) | 43.13 ms | 255 | 8.32 KB | 15.77% | 1.89 | 96.40% | 43.5 cyc | 51.37s |
+| SingleKV Direct + min10 | 43.22 ms | **168** | 8.32 KB | **19.84%** | **2.41** | 96.45% | 49.1 cyc | 51.67s |
+| **SingleKV + InPlace (`=2`)** | **37.02 ms** | **168** | **8.32 KB** | **19.86%** | **2.40** | 96.85% | 57.5 cyc | **48.83-49.05s** |
+| + PREFILL_SPLITS=2 | — | — | — | — | — | — | — | 48.66s (noise) |
+
+- Occupancy goal reached: 10.42% -> 20.83% theoretical (active warps/scheduler 1.24 -> 2.40),
+  registers 255 -> 168 without spill. This confirms the assessment: register reduction only pays
+  after shared gets below the next block-limit threshold.
+- However No Eligible is still ~96.9% and long-scoreboard cycles per issued instruction are still
+  high: at this point one must not expect more warps alone to save wall. SingleKV Direct raised
+  `lts__t_sectors_aperture_sysmem` to 17.41M (from 14.92M) while `lts__t_sectors_op_read` rose
+  139.5M -> 181.7M (L1 hit dropped) so its 43ms stayed flat. With InPlace the kernel drops to
+  37.0ms / wall 48.8s (about -14% kernel, -4.7% wall); overall memory throughput 17.09 GB/s.
+- Numeric smoke: greedy `max_new=8` produced the same reasoning prefix with Direct and SingleKV
+  InPlace. 24-id and PPL gates (short path, default Direct) unchanged. Full long-context PPL /
+  token-id equivalence of the env path is still pending before considering it as default.
+- Next: reduce sysmem bytes (slot hit rate) on top of the 2.4 warps/scheduler; occupancy is no
+  longer the primary limiter. No Eligible being 96.9% at 2.4 warps/scheduler is the signal.

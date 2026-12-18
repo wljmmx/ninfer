@@ -94,6 +94,21 @@ void launch_mma(SparseGqaArguments a, SparseGqaPlan plan, int queries,
         launch_mma_slice<Storage, VectorCache, Load, 2, Streamed>(a, plan, queries, 2u, execution);
 }
 
+// R0 single-buffer experiment: the K and V planes time-share one N*256 shared tile. This only
+// instantiates for the 16-key/1-warp/single-slice small-chain geometry selected above.
+template <KvCacheStorage Storage, bool VectorCache, SparseGqaLoad Load, bool Streamed>
+void launch_mma_single_kv(SparseGqaArguments a, SparseGqaPlan plan, int queries,
+                          DeviceExecutionView execution) {
+    const auto shared = sizeof(SparseGqaStorage<Storage, 16, 1, Load, true>);
+    const auto grid1  = dim3(queries * a.kv_heads, a.splits, 1);
+    if (plan.partial)
+        sparse_gqa_mma_kernel<Storage, 16, 1, VectorCache, Load, false, 1, Streamed, true>
+            <<<grid1, 32, shared, execution.stream>>>(a);
+    else
+        sparse_gqa_mma_kernel<Storage, 16, 1, VectorCache, Load, true, 1, Streamed, true>
+            <<<grid1, 32, shared, execution.stream>>>(a);
+}
+
 template <KvCacheStorage Storage, bool VectorCache, bool Streamed>
 void launch(SparseGqaArguments a, SparseGqaPlan plan, int queries, DeviceExecutionView execution) {
     // rk planes keep codes and scales in separate regions, so the packed-row staging routes do not
@@ -141,6 +156,29 @@ void launch(SparseGqaArguments a, SparseGqaPlan plan, int queries, DeviceExecuti
         else
             launch_mma<Storage, VectorCache, SparseGqaLoad::Staged, Streamed>(a, plan, queries,
                                                                             execution);
+    } else if constexpr (Streamed && kSparseQuantized<Storage> && VectorCache &&
+                         !kSparseRotatedValue<Storage>) {
+        // R0 A/B: NINFER_QSA_SINGLE_KV=1 sends the prefill small-chain path through the
+        // single-buffer 8.3 KB storage with the synchronous Direct loader; =2 additionally
+        // uses the cp.async InPlace loader (same 8.3 KB footprint). Default stays the
+        // original 16.5 KB Direct path.
+        static const int single_kv = [] {
+            const char* v = std::getenv("NINFER_QSA_SINGLE_KV");
+            return v != nullptr && *v != '\0' ? static_cast<int>(std::strtol(v, nullptr, 10))
+                                              : 0;
+        }();
+        if (single_kv == 1 && plan.instance == SparseGqaInstance::Mma && queries >= 256)
+            launch_mma_single_kv<Storage, VectorCache, SparseGqaLoad::Direct, Streamed>(
+                a, plan, queries, execution);
+        else if (single_kv == 2 && plan.instance == SparseGqaInstance::Mma && queries >= 256)
+            launch_mma_single_kv<Storage, VectorCache, SparseGqaLoad::InPlace, Streamed>(
+                a, plan, queries, execution);
+        else if (single_kv == 3 && plan.instance == SparseGqaInstance::Mma && queries >= 256)
+            launch_mma_single_kv<Storage, VectorCache, SparseGqaLoad::Staged, Streamed>(
+                a, plan, queries, execution);
+        else
+            launch_mma<Storage, VectorCache, SparseGqaLoad::Direct, Streamed>(a, plan, queries,
+                                                                              execution);
     } else {
         launch_mma<Storage, VectorCache, SparseGqaLoad::Direct, Streamed>(a, plan, queries,
                                                                           execution);
