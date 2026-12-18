@@ -1185,3 +1185,14 @@ than global top-N of decayed scores.
 - Tested NINFER_O1_SKIP=1 (12k+64, auto/expert cache17000, NINFER_SPLIT_TIMING=1).
 - Identical to baseline: cov static/no_miss 12–24%, fetch212–349us, miss1–2.6, wall11.56s.
 - No skip/replay lines; coverage far below what the O1 predict gate needs, so route readback remains.
+
+## 66. 23:06 O1 skip works only in single-lane/no-spec-ish shape; coverage 53%, decode54 tok/s — still far
+
+- NINFER_O1_SKIP=1 with `--spec none` (12k prompt+64, auto/expert cache17000):
+  - cov static/no_miss **53%**, capt0, fetch145–174us, miss0.10–0.33
+  - wall12.96s, TTFT11.8s, prefill1.02k, **decode54.1 tok/s**
+  - vs no-spec baseline 51.6 tok/s — a small gain.
+- Reason O1 skip didn't change the MTP/c4 run: decode.cpp arms o1 only when `lanes.size()==1` and
+  the previous step was fully clean; with MTP/c4 lanes and coverage24% it cannot arm.
+- Single-lane coverage reaches53% but still only about half the steps, so fetch remains
+  145–174us/layer and decode is 54 not 150. Also prefill is only1.02k vs7k target.
