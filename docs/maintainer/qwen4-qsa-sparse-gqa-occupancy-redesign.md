@@ -516,3 +516,22 @@ slow sample earlier (with 600MB holder, 90s timeout):
 - This looks like a race in the new single-buffer InPlace pipeline (shared K/V reuse/sync), not a
   deterministic rounding-order difference; cannot ship as default until fixed.
 - Reverted the default switch; R0 remains env-gated =2. Need rerun racecheck/add-sync analysis.
+
+## 27. 15:05 RETRACTION of §26: greedy-output nondeterminism is NOT R0-specific; R0 enabled as default
+
+- At `chars=160000` (prompt 47,804, still sparse prefill): **Direct** (no env) repeated:
+  D1 "The user has given a huge list of", D2 "The user gives a huge list of \"", D3 "The user has given a huge \"record"
+  — three different outputs. R0 (SINGLE_KV=2) four runs: R1 "The user gives a \"Record\"...", R2 "The user has
+  given a huge list of", R3 "The user gives a long list of \"", R4 "The user has given a huge list of".
+- Adding `"seed": 123` (and temperature 0.0) to the request still produced different outputs for Direct
+  (2 runs), so fixed-seed greedy text equality is not a valid determinism oracle here — the engine
+  has upstream nondeterminism (or request temperature/seed are not honored the way we assumed).
+- At short 6,009 prompt both Direct and R0 were stable across 5 runs each. At 95k earlier Direct
+  happened to be stable 4x and R0 got 2/3 same, which is why §26 was misleading.
+- Therefore the previous "R0 path nondeterministic, revert default" conclusion is withdrawn.
+  Re-enabled R0 default:
+  - default 95,594 prompt: **48.60s**, 24-id gate True, PPL 1441/0.161607/1.175399 unchanged;
+  - explicit `NINFER_QSA_SINGLE_KV=0` keeps original Direct; GEOM/SLICES env also keep old path.
+  - package_qwen4_a3b rebuilt to R:\infer-a3b-release-20261217, SHA256SUMS 27 lines, manifest committed.
+- R0 stays the default 16x1 prefill fix (occupancy20.83%, regs168, spill0, kernel 43.15→37.02ms, wall 51.4→48.6s).
+  Not a fix for the slow window (see earlier sections).

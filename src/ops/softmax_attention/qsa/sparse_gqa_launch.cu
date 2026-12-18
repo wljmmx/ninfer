@@ -158,14 +158,18 @@ void launch(SparseGqaArguments a, SparseGqaPlan plan, int queries, DeviceExecuti
                                                                             execution);
     } else if constexpr (Streamed && kSparseQuantized<Storage> && VectorCache &&
                          !kSparseRotatedValue<Storage>) {
-        // R0 A/B: NINFER_QSA_SINGLE_KV=1 sends the prefill small-chain path through the
-        // single-buffer 8.3 KB storage with the synchronous Direct loader; =2 additionally
-        // uses the cp.async InPlace loader (same 8.3 KB footprint). Default stays the
-        // original 16.5 KB Direct path.
+        // R0 is the default for the streamed rk4v4 prefill small-chain path: one 8.3 KB K/V
+        // buffer so theoretical occupancy goes 10.4% -> 20.8% (168 regs, no spill), with the
+        // cp.async InPlace loader (ncu 43.15 -> 37.02 ms, wall 51.4 -> 48.8 s at 95k).
+        // NINFER_QSA_SINGLE_KV=0 restores the original 16.5 KB Direct path for A/B;
+        // explicit GEOM/SLICES ablations also keep the original path.
         static const int single_kv = [] {
             const char* v = std::getenv("NINFER_QSA_SINGLE_KV");
-            return v != nullptr && *v != '\0' ? static_cast<int>(std::strtol(v, nullptr, 10))
-                                              : 0;
+            if (v != nullptr && *v != '\0') return static_cast<int>(std::strtol(v, nullptr, 10));
+            if (std::getenv("NINFER_QSA_GEOM") != nullptr ||
+                std::getenv("NINFER_QSA_SLICES") != nullptr)
+                return 0;
+            return 2;
         }();
         if (single_kv == 1 && plan.instance == SparseGqaInstance::Mma && queries >= 256)
             launch_mma_single_kv<Storage, VectorCache, SparseGqaLoad::Direct, Streamed>(
