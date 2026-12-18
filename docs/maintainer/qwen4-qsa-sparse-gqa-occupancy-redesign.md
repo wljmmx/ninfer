@@ -648,8 +648,8 @@ Windows `GPU Process Memory(pid_<ninfer>)` sampled during the request (same conf
 | run | Dedicated | Shared | Total Committed | free_after |
 |---|---:|---:|---:|---:|
 | fast (pid46484) | 21.909 GB | 3.115 GB | 25.024 GB | 1219.1 |
-| slow1 (pid27260, old Direct) | **21.603** | **3.422** | 25.024 | 392.5 |
-| slow2 (pid14992, old Direct) | **21.665** | **3.359** | 25.024 | 322.4 |
+| slow1 (pid27260, R0 default) | **21.603** | **3.422** | 25.024 | 392.5 |
+| slow2 (pid14992, R0 default) | **21.665** | **3.359** | 25.024 | 322.4 |
 
 - Total is identical; **Dedicated falls by 306MB (slow1) / 244MB (slow2), Shared rises by the same
   amount**. `host_total_mib` stays 5440.0 in all runs, so this is not a larger host-tier allocation.
