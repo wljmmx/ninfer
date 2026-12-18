@@ -2738,18 +2738,22 @@ void apply_family_decode_defaults(EngineOptions& options,
         // The resolver's auto path also keeps ~430 MiB more device anchor than the explicit
         // 131072-page plan (free_after 0 vs +222.8 MiB, which flipped into the slow regime on
         // the console's 8-lane wave). For controller-owned streamed QSA, size automatic capacity
-        // exactly like the validated command: explicit max_concurrency * max_context.
+        // Default to ONE max_context (not max_concurrency * max_context). At 262k/c4 the old
+        // 4x capacity (1,048,576 tokens) left the vision profile on the pressure cliff: a
+        // 100MB holder timed out (75s). Explicit --kv-capacity 262144 tolerated 100/300MB
+        // holders (38.7/41.0s vs 75s timeout); make that one-context capacity the default so
+        // callers no longer need to pass --kv-capacity. Explicit capacity values still win.
         if (options.kv_capacity.mode == KvCapacityMode::Automatic) {
-            const std::uint64_t full_tokens = static_cast<std::uint64_t>(options.max_concurrency) *
-                                              static_cast<std::uint64_t>(options.max_context);
-            if (full_tokens > 0 &&
-                full_tokens <= std::numeric_limits<std::uint32_t>::max()) {
+            const std::uint64_t default_tokens =
+                static_cast<std::uint64_t>(options.max_context);
+            if (default_tokens > 0 &&
+                default_tokens <= std::numeric_limits<std::uint32_t>::max()) {
                 options.kv_capacity =
-                    KvCapacityPolicy::explicit_capacity(static_cast<std::uint32_t>(full_tokens));
+                    KvCapacityPolicy::explicit_capacity(static_cast<std::uint32_t>(default_tokens));
                 std::fprintf(stderr,
                              "[qsa-stream] automatic kv capacity -> explicit %llu tokens "
-                             "(max_concurrency * max_context for streamed QSA)\n",
-                             static_cast<unsigned long long>(full_tokens));
+                             "(max_context for streamed QSA)\n",
+                             static_cast<unsigned long long>(default_tokens));
                 std::fflush(stderr);
             }
         }

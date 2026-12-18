@@ -861,3 +861,22 @@ Vision config, 95,594 prompt, late holder, timeout75:
   reliable predictor; outcomes above are the evidence.
 - Next: consider making kv-capacity=262144 (or intermediate) the served/console default for the
   262144-context vision config, and validate 4-lane normal use + correctness gates.
+
+## 47. 19:50 default changed to max_context; 262144 mitigation claim retracted
+
+- Code: src/runtime/engine/model_instance.cpp automatic kv capacity in streamed QSA now uses
+  **options.max_context** instead of max_concurrency*max_context. For 262k/c4 this becomes 262144
+  without any --kv-capacity flag (log: "automatic kv capacity -> explicit 262144 tokens (max_context
+  for streamed QSA)"). Explicit --kv-capacity still wins.
+- Validation: no-flag vision baseline **35.34s**, 4-lane short wave 4/4 3.85s, 24-id True, PPL
+  1441/0.161607/1.175399.
+- BUT holder stress still slow with the new default: late-holder100 **75.04 timeout** (twice:
+  free_after 895.2 / 843.2), holder300 **75.01 timeout** (free801.2). Earlier explicit
+  `--kv-capacity 262144` at hold100/300 completed 38.68/41.03 (free990/1040) — those runs simply
+  happened at higher-free state. kv-plan comparison proves the config effect is tiny:
+  old auto 1048576: declared/logical16384, device=767,520,769 bytes;
+  new default262144: declared/logical4096, device=736,063,489 bytes → **saves only ~31.46MB**
+  (explicit-262144 run has the identical kv-plan). So the earlier "mitigation found" was state
+  variance, not a real mitigation. Retract.
+- Cost: main KV declared slots drop 16384→4096 (1× max_context) — less concurrent long-context
+  capacity. User explicitly asked to make it the default; kept, but does not fix the holder stress.
