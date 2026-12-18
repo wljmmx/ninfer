@@ -1058,3 +1058,20 @@ Console launched the new release (`--kv-capacity auto`, max_context262144, c4, v
   map was refused at35.8GiB. Therefore host-freeze for q4native cannot be enabled on this
   hardware with the current full-complement design.
 - Experimental NINFER_WARM_DYNAMIC_SLOTS patch reverted from model_instance.cpp; release unchanged.
+
+## 57. 22:27 q4native expert profile/static seats: host CPU route has no A8 kernel
+
+- Generated a q4native routing profile with NINFER_EXPERT_PROFILE_DUMP during a 95k+64 request
+  (file 125,952 bytes). Rerun with NINFER_EXPERT_PROFILE=...:
+  - preheat / profile complement works, free_after_mib=1279.3, but warmup fails:
+    `routed_swiglu CPU: no A8 kernel for this gate/up format | phase=prefill step ...`
+  - So static seats / static freeze route sends some routed experts to the host CPU half, and
+    q4native's groupwise-int8 gate/up has no A8 CPU kernel (only the GGML host-leg has one).
+    This is another blocker for using freeze/static seats on q4native.
+- Also tested NINFER_FREEZE_RULE=1 (device top-k measured rule, does not require host freeze):
+  95k+64 out, wall108.59s, prefill892.8 tok/s, decode43.9 tok/s — no measurable decode
+  improvement over auto (45.1), freeze rule never became armed (no [freeze] lines). Still far
+  from the 150–180 target.
+- Conclusion: q4native long-context high-speed path needs a native host-side/decode kernel or a
+  different partial-resident design; toggling current freeze/profile routes only hits missing
+  kernels or resource caps. Goal remains active.
