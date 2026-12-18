@@ -246,3 +246,24 @@ read with the resolver state; only after that pick the fix (capacity/policy/sche
   When slow appears, the first test is this env arm: if the 4x sysmem collapse goes away, the
   direct-window branch's no-overflow-check is the slow-window root cause.
 - Code is env gated (default unchanged) in qsa_layer.cpp.
+
+## 11. Slow state reproduced again (holder600, free≈356); both new hypotheses failed
+
+Sequence at 10:54–11:02 with 600MB held:
+1. baseline (default): 90s timeout.
+2. `NINFER_QSA_NO_TIER_WINDOW_DIRECT=1` (demand/grouped path): 120s timeout.
+   -> the tier_window_direct overflow/no-upload path is NOT the slow-window cause.
+3. `NINFER_QSA_FALLBACK_PROBE=1` (per-layer probe sync + fallback atomics): 94.25s completed
+   (still far from 51s fast, but completed).
+4. After holder restart, baseline again 90s timeout.
+5. `NINFER_QSA_PER_LAYER_SYNC=1` (pure cudaStreamSynchronize after GQA, no probe): 120s timeout.
+   -> the fallback probe's improvement is not explained by per-layer sync; could be its
+   atomics/readback or a spontaneous state flip. Not a fix.
+6. Diagnostic per-layer-sync patch reverted; `no_tier_window_direct` env gate remains committed
+   from the previous turn (default off).
+
+Conclusion: neither the tier_window_direct overflow handling nor per-layer stream draining is
+the slow-window root cause. The only consistent facts remain: sparse_gqa_mma / grouped_q4_gate_up
+slow ~40x together, and a 4x grow of sysmem read sectors/time scaling (fast vs slow ncu at
+skip200); with slot16k, R0 occupancy and these bypass/sync arms all failing to remove the slow
+state. Need next: non-perturbing per-pass telemetry and compare the exact same visible pass.
