@@ -926,3 +926,21 @@ Console launched the new release (`--kv-capacity auto`, max_context262144, c4, v
   not actually enforced through kv-tier/streamed-QSA. Need fix that accounting.
 - Code change is in working tree/committed; release NOT repackaged (do not ship this ineffective
   change until automatic budget is fixed).
+
+## 50. 20:43 Expert-side spill IS the missing lever (user was right): NINFER_EXPERT_CACHE_MB=17000 → free_after 1267.9MB, no WDDM fallback
+
+- Qt console-like config (vision, mtp7, auto KV capacity, no wddm budget), 95k prompt:
+  - `NINFER_BUDGET_EXPERT_MB=17000` alone: **no effect** (free 913MB, REFUSED, fallback, timeout120) —
+    because the expert cache was not streaming (expert_cache_bytes=0); lowering a split budget does not
+    spill resident expert weights.
+  - `NINFER_EXPERT_CACHE_MB=17000` (enables expert streaming): **works**:
+    [plan] capacity plan choice B(kv-first), expert_pool_mb≈16851, kv_pages 806, staging 768,
+    host expert tier slots6282, 25206/31488 experts resident.
+    **`free_after_mib=1267.9`**, no [kv-tier] REFUSED, no "planning against WDDM evictable budget",
+    `capacity KV 411,968 tokens auto ... headroom1.00 GiB`,
+    **95,594 request completes in 110.20s** (previously timeout120).
+- This validates the user's point: the "impossible 1GiB" was only under the fixed resident-expert
+  setting. MoE expert weights CAN be spilled to the host tier to make room for KV's 1GiB headroom.
+  Cost: prefill 110s (expert streaming); needs tuning expert cache size per controller mode.
+- Next: wire a controller-mode policy (stable/auto/performance) to choose expert cache streaming
+  (weight priority) vs KV priority; tune values (17000 gave headroom 1268MB) and package.
