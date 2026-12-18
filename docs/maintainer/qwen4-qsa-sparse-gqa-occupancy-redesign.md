@@ -425,3 +425,21 @@ slow sample earlier (with 600MB holder, 90s timeout):
   proof of VRAM spill. Windows page counters had no slow signature.
 - Root cause still not identified; keep looking for what produces slow's 111M sysmem aperture
   sectors (68.6M read + 42M write) with fallback=0, atom=0, and normal GPU clocks.
+
+## 21. 13:00 pointer audit + same-run ncu with counter: another sign the slow state is timing-sensitive
+
+- `NINFER_QSA_PTR_AUDIT` (cudaPointerGetAttributes on every SparseGqaArguments pointer) in fast and
+  600MB-holder slow runs is identical: query/gate/out/key/value/scale/positions/valid/table_rows/
+  ids/counts/stream_slots/numerator/maximum/sum are all `type=2` (device); host_key/host_value are
+  type=1 (expected host window); tables null. There is no other host-mapped pointer in the kernel.
+- Same-run ncu skip170 with `NINFER_QSA_FALLBACK_COUNT=1` (thus __threadfence_system active),
+  holder600 (free_after 109.6): gpu duration **82.72ms**, sysmem 10,838,118 sectors,
+  sysmem op_write 10,451, read152,767,008; fbcount total=0 at launch170; the run **completed**
+  119s (holder300s expired 13:04:44, 3s before wave end 13:04:47).
+  Earlier plain skip170 slow was 255.04ms / 111,329,087 sysmem / 41,971,491 writes.
+  So the counter/fence instrumentation (or holder expiry near end) changed the state/metrics again.
+- Both pointer audit and fallback-count instrumentation are reverted. No host pointer explains
+  sysmem; the slow state is not a deterministic code path and is sensitive to instrumentation.
+- Next: need a controlled way to freeze the slow state (e.g. longer-lived holder with explicit expiry
+  bookkeeping so it never expires mid-run) and then acquire ncu source-level/pc-sampling to see the
+  sysmem instructions. Do not trust single-arm numbers without verifying holder lifetime.
