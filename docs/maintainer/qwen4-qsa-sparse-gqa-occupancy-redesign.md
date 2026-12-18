@@ -944,3 +944,25 @@ Console launched the new release (`--kv-capacity auto`, max_context262144, c4, v
   Cost: prefill 110s (expert streaming); needs tuning expert cache size per controller mode.
 - Next: wire a controller-mode policy (stable/auto/performance) to choose expert cache streaming
   (weight priority) vs KV priority; tune values (17000 gave headroom 1268MB) and package.
+
+## 51. 20:50 Controller-mode expert-cache defaults wired (auto17000 / stable16000 / performance unchanged)
+
+- In normalize_engine_options(), before plan_load(): when expert_cache_bytes==0, no
+  NINFER_EXPERT_CACHE_MB env, max_concurrency>=2 and qsa_streamed_enabled:
+    stable  -> 16000 MiB expert cache
+    auto    -> 17000 MiB expert cache
+    performance -> unchanged (0, experts resident; throughput-first)
+  Explicit NINFER_EXPERT_CACHE_MB still wins. Setting expert_cache_bytes only in
+  apply_family_decode_defaults failed startup ("loaded components do not match the requested
+  execution options") because plan_load had already seen the old value; moved to normalize.
+- **auto console-like (vision, mtp7, no flags/env, no-wddm-budget), 95k prompt**:
+  `[defaults] streamed-QSA controller=auto: expert cache -> 17000 MiB`;
+  `free_after_mib=1280.1`; no REFUSED / no WDDM fallback; **110.41s complete**.
+  (Previously default auto timed out120 with free0/REFUSED.)
+- **stable same test**: expert cache ->16000 MiB, free_after 2012.3, but request fails at layer3
+  with HTTP500 `kv stream host upload: resolver overflow; cannot upload`. With
+  NINFER_EXPERT_CACHE_MB=0 (old resident behavior) it times out at160s — stable was already
+  unusable on this 95k config, now fails differently/faster. Needs separate stable-mode fix.
+- **performance**: unchanged (resident experts) — still exposed to the WDDM fallback/slow window;
+  not validated for this config.
+- Build all passed. This is the verified auto-mode mitigation; stable/performance follow-up.
