@@ -1169,3 +1169,13 @@ than global top-N of decayed scores.
   bounded-host-freeze crash. Device-only freeze cannot simply reuse freeze_split.
 - Experimental gate + diagnostic reverted from expert_stream.cpp. Goal remains active: need new
   partial-resident hot-set implementation with explicit miss→upload in the frozen state.
+
+## 64. 23:05 NINFER_EXPERT_REGIONS=1 (hot region + spill ring upload) does not move coverage
+
+- Tested existing region-split path (`NINFER_EXPERT_REGIONS=1`, top decayed-score hot region +
+  spill ring for this step's misses; no frozen_/host-complement), 12k prompt+64, auto/expert cache17000,
+  NINFER_SPLIT_TIMING=1.
+- Result identical to baseline: cov static/no_miss 25–27%, capt 0, fetch372–645us, miss2–8.6.
+  wall11.32s. So the existing region-split isn't the needed per-layer top-k frozen path either;
+  its hot region still comes from global decayed score and only covers ~25%.
+- Next: need explicit per-layer top-k set selection and a frozen-but-upload-miss implementation.
