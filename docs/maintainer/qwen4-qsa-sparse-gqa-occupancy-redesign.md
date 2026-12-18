@@ -1219,3 +1219,15 @@ than global top-N of decayed scores.
 - This strengthens that the target needs more than the top-k hot-set: it also needs the other
   decode cost accounted and reduced (e.g. graph/attention/QSA/streaming path), and explains why
   O1 skip alone (54 vs 51.6) did not move the needle.
+
+## 69. 23:11 STAGE_TIMING breakdown for no-spec single-lane + O1 skip
+
+- 12k prompt+64, auto/expert cache17000, `--spec none`, `NINFER_O1_SKIP=1`, `NINFER_STAGE_TIMING=1`:
+  - `[stage] round: host_submit=15.7ms gpu_span=16.1ms wait=0.4ms (token16.1ms)`
+  - `[phase] prep=0.0 model=13.4-14.1ms scatter=0.0 sample=0.0 egress=0.0`
+  - decode56.4 tok/s (was54.1 without stage timing); wall11.76s, prefill1.13k.
+- So the remaining ~12-14ms/token is mostly GPU model time (13-14ms) and host submission
+  (~13-16ms, overlapping GPU span); expert fetch is only ~5.8ms. At 262k setting, even no-spec
+  single-lane with O1 skip is ~14-16ms/token → 56-64 tok/s.
+- To reach150-180 (5.5-6.7ms/token) both the ~14ms model GPU time and host submit must shrink
+  substantially; the device hot-set/fetch removal alone cannot do it.
