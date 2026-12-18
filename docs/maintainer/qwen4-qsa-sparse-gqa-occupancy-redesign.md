@@ -490,3 +490,16 @@ slow sample earlier (with 600MB holder, 90s timeout):
   (32x2 vs16x1) alone; it is specific to the larger prefill launch instance (likely an ncu
   prepare/replay resource limit). ncu section metrics still work on those kernels; SourceCounters
   / PC sampling does not.
+
+## 25. 14:37 test "is 16x1 prefill the cause?" — R0 singleKV under holder600 completed, but baseline also completed
+
+- holder600 (free_after310.8): `NINFER_QSA_SINGLE_KV=2` (R0 8.3KB single-buffer+InPlace,
+  occupancy20.8%) **50.96s complete**.
+- Immediately after with same holder: default 16x1 **50.95s complete** (free_after296.9).
+  -> the slow window was not active at that moment; no conclusion about R0 vs16x1 in slow.
+- Earlier actual slow-state A/B (holder300, 09:25): default 16x1 timeout90; **GEOM=4 (32x2
+  old geometry) also timeout90**. So the 16x1 small_chain geometry is not uniquely responsible.
+- Current position: 16x1 is problematic for occupancy (10.4%) and ncu SourceCounters can't
+  sample it, and R0 improves fast-state occupancy/walltime; but there is no evidence it causes
+  the slow window. Reverting to32x2 would lose the +11.5% prefill win. Keep 16x1 default and
+  R0 as an env-gated fast-path optimization; slow-window cause remains open.
