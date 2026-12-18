@@ -693,3 +693,18 @@ Both with `--late-hold-mb 600` (server allocated first, then holder):
 - Caveats for the WDDM-migration theory: per-process Shared Usage could also count touched pages
   of our 5.4GB cudaHostAllocMapped window, and Dedicated↓+Shared↑ need not prove migration is
   causal (could be a consequence of more host-tier activity). Need a direct allocation-level probe.
+
+## 37. 17:15 host-tier window size controls Shared Usage; shrinking it does NOT prevent slow
+
+- `NINFER_QSA_HOST_TIER=0` fails startup ("expected a positive integer") — cannot disable that way.
+- Fast no-holder run with `NINFER_QSA_HOST_TIER_WINDOW=32768` (vs default 131072):
+  Dedicated21.905GB (same), **Shared1.123GB** (vs3.115), Total23.028GB (vs25.024), wall **38.17s**
+  (matches the earlier no-tier-direct fast path ~37.9s). So the per-process **Shared counter largely
+  tracks the host-tier window allocation/commit** (difference ~2GB); it is NOT pure WDDM spill.
+- But with `--late-hold-mb 600` + window32768: **90.02s timeout again** (free_after at startup1250).
+  So freeing ~2GB of host-window Shared memory does not avoid the slow state.
+- Implication: §34's slow-state Dedicated↓/Shared↑ (total unchanged, host_total fixed) is still
+  interesting but the Shared counter is dominated by host-window accounting; cannot conclude WDDM
+  migration from it alone. The host-window-size lever is not a slow-window fix (it changes path to
+  demand, fast-state 38s).
+- holder killed. docs only.
