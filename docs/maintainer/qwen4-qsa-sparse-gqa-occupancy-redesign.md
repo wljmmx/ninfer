@@ -618,3 +618,25 @@ cuobjdump --dump-resource-usage on build-win/apps/ninfer-serve.exe:
   Local-memory spill is not the common cause. (QSA's 504B stack is also present in fast state.)
 - Slow gate_up sysmem explosion (table in §31) remains the strongest clue that the issue is a
   system-level memory-aperture/page-table behaviour affecting multiple large kernels.
+
+## 33. 16:20 controlled random-read microbench in slow state: NOT a generic large-working-set/TLB effect
+
+With the slow window active (old Direct timeout60, free_after302.7), ran a new tlb_probe.exe:
+- seq_read: grid-strided sequential XOR over a contiguous cudaMalloc buffer
+- rnd_read: 4096×256 threads, 64 pseudo-random 16B loads each, over the whole buffer
+- buffer 1GB / 4GB / 16GB.
+
+| alloc | fast seq | fast rnd | slow seq | slow rnd |
+|---:|---:|---:|---:|---:|
+| 1GB | 1.406ms | 10.053ms | 1.269ms | 8.394ms |
+| 4GB | 4.706ms | 8.558ms | 5.938ms | 8.602ms |
+| 16GB | 19.195ms | 9.508ms | 19.467ms | 9.747ms |
+
+- Random 16B loads over 16GB are ~9.7ms in slow vs ~9.5ms fast; sequential 16GB ~19.5 vs19.2ms.
+  → generic random/virtual-address/TLB load behaviour is **not** degraded in slow state. The TLB-walk
+  hypothesis for ordinary big buffers is not supported.
+- Slow-state idle clocks SM2625/MEM10251MHz; PCIe Gen4 x16. (Between kernels; not proof for run time.)
+- Thus the slow state is specific to the actual QSA/gate_up kernels, not simply "big working set"
+  or "any random access". Any explanation must involve what these two kernels do (tensor-core
+  GEMM, shared-memory staging) and why sysmem aperture write sectors explode only there.
+- holder stopped; docs only.
