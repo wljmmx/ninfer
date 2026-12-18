@@ -905,3 +905,24 @@ Console launched the new release (`--kv-capacity auto`, max_context262144, c4, v
   not become ready because the user's console engine holds the GPU, but the path/log line is verified).
 - Release folder was NOT repackaged while the console engine is running (exe locked); needs restart/
   repackage.
+
+## 49. 20:22 removed the streamed-QSA automatic→explicit capacity override; automatic STILL overcommits
+
+- Removed the block in model_instance.cpp that converted KvCapacityMode::Automatic to explicit
+  max_concurrency*max_context. Built all.
+- Console-like test (vision, mtp7, no-wddm-budget, run_wave): kv_capacity auto;
+  `[kv-plan] ... maximum=6437 mode=auto`;
+  `[kv-tier] REFUSED logical=6437 ... anchor_fixed=604990465 | needs=604990465 available=0`
+  then "does not fit honest budget (914976768 bytes free); planning against WDDM evictable budget";
+  `[qsa-stream] free_after_mib=0.0`;
+  `[capacity] KV 411,968 tokens, auto | pages 6,437/6,437 | runtime806.4MiB | free872.6MiB | headroom1.00GiB`.
+  The 95k request **timed out at120s**.
+- Tried `--kv-sizing-headroom-mib 2048`: startup warmup failed with
+  "host fill: the lane queue could not read this slice ... (NINFER_HOST_FILL_STRICT)" after the
+  same REFUSED/fallback (free_after0).
+- So leaving Automatic is necessary but **not sufficient**: the automatic planner picked 411,968
+  tokens (6437 pages) while the tier's fixed anchor needs604,990,465 available0 — its budget
+  accounting does not reserve room for the tier anchor/1GiB after all. The headroom is printed but
+  not actually enforced through kv-tier/streamed-QSA. Need fix that accounting.
+- Code change is in working tree/committed; release NOT repackaged (do not ship this ineffective
+  change until automatic budget is fixed).

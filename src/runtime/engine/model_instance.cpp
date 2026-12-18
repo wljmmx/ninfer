@@ -2732,27 +2732,12 @@ void apply_family_decode_defaults(EngineOptions& options,
     const bool qsa_stream_profile =
         qsa_streamed_enabled(controller_mode(), options.max_context);
     if (qsa_stream_profile) {
-        // Streamed QSA keeps KV in the bounded slot/host-block runtime, so the legacy
-        // agent-scheduling auto cap (one max_context lane + 32k per extra lane) would give a
-        // c=8 1m long-context soak only 1,460,544 tokens instead of the tested 8*1,048,576.
-        // The resolver's auto path also keeps ~430 MiB more device anchor than the explicit
-        // 131072-page plan (free_after 0 vs +222.8 MiB, which flipped into the slow regime on
-        // the console's 8-lane wave). For controller-owned streamed QSA, size automatic capacity
-        // exactly like the validated command: explicit max_concurrency * max_context.
-        if (options.kv_capacity.mode == KvCapacityMode::Automatic) {
-            const std::uint64_t full_tokens = static_cast<std::uint64_t>(options.max_concurrency) *
-                                              static_cast<std::uint64_t>(options.max_context);
-            if (full_tokens > 0 &&
-                full_tokens <= std::numeric_limits<std::uint32_t>::max()) {
-                options.kv_capacity =
-                    KvCapacityPolicy::explicit_capacity(static_cast<std::uint32_t>(full_tokens));
-                std::fprintf(stderr,
-                             "[qsa-stream] automatic kv capacity -> explicit %llu tokens "
-                             "(max_concurrency * max_context for streamed QSA)\n",
-                             static_cast<unsigned long long>(full_tokens));
-                std::fflush(stderr);
-            }
-        }
+        // Leave KvCapacityMode::Automatic intact. The old override set an explicit
+        // max_concurrency*max_context here, which bypassed the automatic planner and its
+        // kv_sizing_headroom_mib (default 1 GiB). At the vision+mtp console config that produced
+        // [kv-tier] REFUSED on the honest budget, free_after_mib=0.0, and a request stuck in
+        // materializing for minutes. Automatic lets plan_context_capacity subtract the headroom
+        // and choose the largest capacity that fits, so loading keeps ~1 GiB of device headroom.
         // A max_context above the 262k default is exactly the opt-in 1m scene: let the compiled
         // visible-token envelope follow it automatically instead of requiring another env flag.
         if (options.max_context > 262144U &&
