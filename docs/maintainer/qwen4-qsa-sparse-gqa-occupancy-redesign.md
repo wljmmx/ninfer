@@ -170,3 +170,27 @@ ncu (`launch-skip 200`, 95,594 prompt, ncu clocks ~2.4-2.5GHz):
   token-id equivalence of the env path is still pending before considering it as default.
 - Next: reduce sysmem bytes (slot hit rate) on top of the 2.4 warps/scheduler; occupancy is no
   longer the primary limiter. No Eligible being 96.9% at 2.4 warps/scheduler is the signal.
+
+## 7. R2 lead: slots=16384 is 30% faster in fast state but does not fix pressure slow and changes greedy output
+
+- `NINFER_QSA_STREAM_SLOTS=16384` (Direct, no R0) 95,594 prompt: 35.72s and 35.98s
+  (greedy max8, temperature=0) vs slots=8192 baseline 51.37 / 51.36 / 51.18s. With
+  SingleKV=2+InPlace + slots16384: 34.66s (vs 48.8s at 8192). ~-30% wall.
+- Why: 8192 forces the resolver-overflow sub-group path (multiple `sparse_gqa_mma_kernel`
+  launches per layer/pass); 16384 keeps more of each selected union resident, so fewer
+  grouped launches and fewer sysmem reads. **Do not compare ncu skip-200 across slot
+  counts**: launch counts per pass change, so skip200 at 16k landed on a 4.76ms early-pass
+  launch (33,671 sysmem sectors, 138.2M read sectors) while at 8192 skip200 is a 43ms / 14.9M
+  sysmem launch. Must compare by visible context/pass, not by skip index.
+- NOT adopted: two identical greedy runs at slots=16384 gave different reasoning
+  ("The user gives a \"Record 1..." vs "The user has given a huge list of..."), whereas
+  three slots=8192 runs were identical ("The user has given a long list of..."). SingleKV=2
+  at 8192 matched the 8192 greedy output. So the 16k win is currently entangled with an
+  output-correctness/nondeterminism bug (candidate: full-union parallel resolver /
+  extra slot assignment path); do not use until verified.
+- Under 300 MB VRAM pressure (free_after 479.5) slots=16384 still times out at 120s (8192:
+  90s at free 656). So more slots does not fix the low-free slow window.
+- Next: inspect whether the 16k path changes selection/logits (compare per-layer QSA output at
+  same visible tokens), resolver overflow/hit counts, and why greedy is reproducible only at
+  8192; after correctness is established, consider 16384 only as a fast-state optimization
+  (it cannot address the pressure slow window).
