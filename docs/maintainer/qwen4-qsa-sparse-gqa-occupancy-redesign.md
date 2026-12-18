@@ -778,3 +778,19 @@ Same server process, keep-alive, identical 95,594 prompt sent three times:
   (Start-Process fails "requires elevation"); WPR/xperf ETW also blocked (not elevated).
 - Next: need a way to set 0x10ECECC9=1 (Control Panel / elevated NPI), then repeat A/B/C.
   If B becomes fast (or fails OOM instead of slowing), Sysmem Fallback is root cause.
+
+## 42. 17:39 user set CUDA Sysmem Fallback Policy to Prefer No Sysmem Fallback; slow window STILL occurs
+
+- Verified nvdrsdb0.bin (active: nvdrssel.bin=0, modified17:39) record 0x10ECECC9 type0x1002 **value1**.
+  nvdrsdb1.bin still has old value2 (not active).
+- New server started AFTER the change; same-process A/B/C with 95,594 prompt, timeout75:
+  - A before holder: **48.4s complete**
+  - B after starting holder600: **75.0s timeout (still slow)**
+  - C after killing holder: **49.3s complete**
+- Also another new server started WITH holder600 already present: **60.0s timeout** (still slow).
+- So with the setting at Prefer No Sysmem Fallback (as active in db0), the slow window is unchanged.
+  Either the setting needs a driver/OS restart to take effect for CUDA, or this slow mechanism is not
+  the CUDA Sysmem Fallback allocation feature. (NVIDIA guidance says restart the application; our
+  servers were new processes.)
+- Next: ask user to reboot/re-log or confirm setting requires restart; if after reboot still slow,
+  fallback policy is ruled out. holder killed, no server left.
