@@ -1128,3 +1128,13 @@ After wiring observe_fetch/observe_upload/observe_misses in split_moe_ffn, 12k p
 - This confirms direction A: pin per-layer top-k in the device pool so covered layers can use the
   static_fast path (no route readback) and misses still go through upload. Current
   NINFER_EXPERT_STATIC/FREEZE=4 only had ~27% coverage and still fetched every layer.
+
+## 61. 22:47 with controller wiring: expert static/freeze still only 8–24% decode coverage
+
+q4native, 12k prompt +64, NINFER_SPLIT_TIMING=1, auto, expert cache17000,
+`NINFER_EXPERT_STATIC=1 NINFER_EXPERT_FREEZE=4`:
+last decode reports: cov static/no_miss **8–24%**, capt0, fetch 209–350us, upload 19–35us/exp, miss1.05–6.75.
+So the top-N static set does not cover the actual decode routes; route readback remains every layer.
+Root cause still the same: pool holds122 of256 experts per bank, no frozen set reaches full coverage,
+so static_fast path (skip fetch) is never taken. Needs an explicit per-layer top-k hot set (A) rather
+than global top-N of decayed scores.
