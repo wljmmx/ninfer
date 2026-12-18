@@ -823,3 +823,21 @@ After reboot, fresh server per data point, 95k prompt, late holder, timeout75:
   still, after reboot "keep ~1GB free" would have avoided the tested slow points. This reopens the
   "reserve enough VRAM" mitigation, but not as a proven guarantee.
 - All holders killed; no server left. docs only.
+
+## 45. 19:20 vision config is at the cliff; slots4096 (+89MB) not enough
+
+| run (95k, vision unless noted) | startup free before late holder | late holder | result |
+|---|---:|---:|---|
+| no-vision 0 | 1273.6 | 0 | 34.9s |
+| no-vision 250 | 1266.7 | 250 | 34.9s |
+| no-vision 300 | 1257.8 | 300 | 75 timeout /64.2s |
+| **vision 0** | **992.6** | 0 | 34.96s fast |
+| **vision 100** | 966.2 | 100 | **75.01s timeout** |
+| vision + SLOTS4096 0 | 1075.5 | 0 | 41.04s fast |
+| vision + SLOTS4096 100 | 1048.7 | 100 | **75.04s timeout** |
+
+- Vision baseline already uses ~281MB more, leaving only ~993MB free — right at the ~1GB cliff.
+  Adding just 100MB holder tips it into timeout.
+- SLOTS4096 frees 89MB (free1075) but does not give enough margin: after holder100 free~948,
+  still timeout. Need larger savings (or no holder) if "keep >=1GB after pressure" is the rule.
+- This matches the console-style vision configuration being vulnerable to occasional slow windows.
