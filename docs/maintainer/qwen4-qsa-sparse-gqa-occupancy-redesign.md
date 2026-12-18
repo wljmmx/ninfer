@@ -1,0 +1,132 @@
+# QSA sparse-GQA: register, occupancy and long-scoreboard redesign (2026-12-18)
+
+## 1. What ncu actually shows now
+
+Target: `sparse_gqa_mma_kernel<Storage=6(rk4v4), N=16, Warps=1, VectorCache=1,
+Load=Direct, Direct=true, Slices=1, Streamed=true>`, `grid=(4096,1,1)`, `block=(32,1,1)`.
+
+| metric | fast (skip 200) | slow (300MB held, skip 200) |
+|---|---:|---:|
+| registers / thread | 255 | (same kernel; launch report collected on fast) |
+| local-memory spilling requests | **0** | **0** |
+| shared-memory spilling requests | **0** | **0** |
+| block limit registers | 8 | — |
+| block limit shared memory | **5** | — |
+| achieved occupancy | 10.19% (1.24 warps/scheduler) | — (same launch geometry) |
+| No Eligible | 96.22% | 99.20% |
+| warp cycles / issued instruction | 32.68 | 156.06 |
+| long-scoreboard stall | 29.6 cycles (90.7%) | 152.3 (~97.6%) |
+| L1 hit / L2 hit | 64.71% / 84.20% | 63.65% / 80.74% |
+| duration (ncu clock-locked) | 43.15 ms | 205.08 ms |
+| `lts__t_sectors_aperture_sysmem` | 14.9 M | **60.2 M (4.03×)** |
+| `lts__t_sectors_op_read` | 139.5 M | 157.2 M |
+| sysmem bytes / duration | 477 MB / 34.77 ms = 13.7 GB/s | 1926 MB / 137.04 ms = 14.1 GB/s |
+| DRAM read bytes | 105.9 MB | 207.7 MB |
+
+### Conclusions
+
+1. **255 registers is not a spill problem.** ncu reports 0 local and 0 shared spill requests
+   in the fast, slow, Staged and InPlace reports. The slow window also has the same occupancy,
+   same kernel launch and no spill increase. Its distinguishing measurement is the 4.03×
+   growth of sysmem sectors; duration scales almost exactly with sysmem bytes at ~14 GB/s.
+2. **The occupancy limiter is shared memory, not registers.** `Block Limit Registers=8` vs
+   `Block Limit Shared Mem=5`. With 1 warp per CTA this gives 5 warps/SM -> 1.24 active
+   warps/scheduler. Register cap of 250 still gives block limit 8, i.e. **no occupancy change
+   whatsoever**. A `-maxrregcount 250`-style change would only risk lower ILP/recompute.
+3. `long scoreboard` is the wait on L1TEX loads; its 4× growth in the slow sample comes from
+   the sysmem (host KV) share going 10.7% -> 38.3% of all read sectors, not from register
+   spills or a new L1/L2 cache-thrash pattern (hit rates change <4 points).
+
+## 2. Occupancy arithmetic for a redesign
+
+Ada SM: 102.4 KB shared-memory configuration, 64K registers (approximate block limits seen
+by ncu: `floor(65536 / (32 * R))`).
+
+Current: `SparseGqaStorage<Storage,16,1,Direct>` = 16,512 B = union `kv[2*16*256]` 16,384 B
+plus the 128 B address/statistics union. With the ~1 KB/block reservation and allocation
+granularity ncu sees 5 blocks/SM. To raise warps **the shared per-CTA footprint must drop**:
+
+| per-CTA shared (dynamic) | floor by shared | floor by regs at 255 | warps/SM | active warps/scheduler |
+|---:|---:|---:|---:|---:|
+| 16.5 KB (now) | 5 | 8 | 5 | 1.24 |
+| ≤ ~16.0 KB | 6 | 8 | 6 | 1.5 |
+| ~12.4 KB (half V, Slices=2) | 7 | 8 | 7 | 1.75 |
+| **~8.3 KB (K/V single shared buffer)** | ~10 | 8 | 8 | **2.0** |
+| same 8.3 KB + regs ≤204 | ~10 | 10 | 10 | **2.5** |
+| same 8.3 KB + regs ≤128 | ~10 | 16 | 10 | 2.5 |
+
+Therefore register reduction only becomes useful **after** the shared-memory block. The
+right number is not "under 250": to unlock the next occupancy step after an 8-block shared
+redesign, cap at **≤204 registers** (block-limit 10); at 128 it would be 16 but shared caps
+~10. Use `__launch_bounds__(32, 10)` / explicit cap only as an A/B; reject if any local
+spill request appears in ncu.
+
+## 3. Proposed redesign (full, not a hotfix)
+
+### R0 (recommended first): time-multiplex K and V in one 8.3 KB shared buffer
+
+- Replace `SparseGqaStorage::kv[2*N*256]` with **one** `kv[N*256]` (8,192 B). `addresses`
+  union (128 B) stays: ~8.32 KB dynamic shared.
+- Per 16-key tile:
+  1. cp.async/InPlace load the rk4v4 K code+scale of the tile into the shared tail and
+     expand to `kv` (existing `Load=InPlace` code path already builds for rk4v4 and has the
+     same 16.5 KB footprint today; move to the half buffer after the layout change).
+  2. QK pass (`ldmatrix` + `sparse_gqa_qk`) as today.
+  3. cp.async/InPlace load the V tile into the **same** `kv` buffer, expand.
+  4. softmax + PV pass as today.
+- This removes the K-next prefetch overlap of the current loop, but raises resident warps
+  from 5 to 8 per SM (No Eligible should drop from 96%). The loss of one prefetch slot is
+  the price; ncu A/B will decide. If overlap is still needed, a second stage must be paid
+  for out of the same 8.3 KB budget (e.g. half-tile 8-key stage), not by going back to
+  16.5 KB.
+- After R0 passes, try `__launch_bounds__(32,10)` to cap **≤204 regs**, checking ncu
+  `Local Memory Spilling Requests == 0` and the 24-id/PPL gates. Do not force 128 unless
+  ncu confirms no spill; 128 is where shared would finally stop binding.
+
+### R1 (smaller step, can be parallel): Slices=2 with a half-width V buffer
+
+- The kernel already passes `column_base`/`columns=Cols*8` for the V stage, but allocates
+  V for all 256 columns (8 KB). Make the V half of `kv` width `N*Cols*8*2` (4 KB for
+  Slices=2) and adapt the V row stride/swizzle to the 128-column slice.
+- Shared = K 8 KB + V 4 KB + address128 B = ~12.4 KB → 7 blocks/SM (1.75 warps/scheduler,
+  +40%). The QK pass is repeated for the 2 slices (compute throughput is only 4% today, so
+  this is cheap); the softmax/PV work per CTA halves.
+- Smaller code change and keeps the K-prefetch pipeline intact. It does not fix occupancy
+  by itself but is a useful stepping stone.
+
+### R2: sysmem/residency fix is still required independently
+
+The fast→slow transition is a 4× increase in `lts__t_sectors_aperture_sysmem` at nearly the
+same L1/L2 hit rates. Even perfect occupancy will not remove those bytes; the two fixes
+are orthogonal. Add counters at the same `launch-skip 200` for:
+- `kv_stream_resolve_qsa_serial` hits/misses and which slots were claimed/evicted;
+- `lts__t_sectors_aperture_sysmem` per pass.
+
+Target: why the slot map yields 4× more host reads under the same 95k prompt and same
+kernel invocation (free-VRAM pressure path). The ncu results point to the guest→sysmem
+aperture reads; the controller's residency/evict policy is the lever.
+
+## 4. Experiments rejected/kept from 2026-12-18
+
+- **Staged rk4v4** (`NINFER_QSA_RK_STAGED=1`, cp.async to s.codes/s.scales): 49.04 s vs
+  Direct control 51.37 s; ncu 35.87 ms vs 43.15 ms; occupancy stayed 10.42%, long scoreboard
+  31.6 vs 29.6 cycles. Only a few percent from copy overlap, **not a solution**.
+- **InPlace rk4v4** (`=2`, cp.async into the tail of the same 16.5 KB `kv`): 49.20 s;
+  ncu 38.38 ms; occupancy 10.42% (same block limit). Not a solution.
+- **`NINFER_QSA_GEOM=4`** (32-key/2-warp): still timed out (90 s) in the reproducible slow
+  state.
+- **`NINFER_QSA_PREFILL_SPLITS=2`**: 51.15 s after a 90 s timeout, but the next default
+  baseline also dropped to 51.37 s → the slow window ended between runs; not attributable.
+- The experimental `NINFER_QSA_RK_STAGED` switch is not committed; default remains Direct.
+
+## 5. Acceptance criteria for R0
+
+1. ncu fast-state (skip200): theoretical/achieved occupancy ≥16% and active warps/scheduler
+   ≥2; No Eligible < 85% (from 96.2%); long-scoreboard cycles per issued instruction
+   halved or better. No local/shared spill requests.
+2. Same 95,594 prompt: wall ≤49 s at fast state; in the 300 MB-pressure slow state it
+   must not collapse to a 90 s timeout (compare same skip with sysmem counters before/after).
+3. Long-context correctness: 24-id gate, PPL gate, plus a streamed long-context output
+   comparison (the sparse path is not covered by the short gates).
+4. Only after R0/R1 pass: wire the new layout behind the default; keep the old Direct path
+   fallback for A/B.
