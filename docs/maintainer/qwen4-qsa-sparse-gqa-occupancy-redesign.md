@@ -806,3 +806,20 @@ Same server process, keep-alive, identical 95,594 prompt sent three times:
   persists. The CUDA Sysmem Fallback Policy is **not** the cause (or does not govern this path).
 - Note fast times dropped after reboot (A40.3/C38.2 vs 48-51 before), but holder still triggers slow.
 - holder/server cleaned. docs only.
+
+## 44. 19:10 post-reboot pressure threshold: holder0/200/250 fast, holder300 slow (graded)
+
+After reboot, fresh server per data point, 95k prompt, late holder, timeout75:
+| late holder | startup free_after (before holder) | wall |
+|---:|---:|---:|
+| 0 | 1273.6 | 34.9s |
+| 200 | 1260.0 | 34.9s |
+| 250 | 1266.7 | 34.92s |
+| 300 | 1257.8 | first run timeout75; repeat **64.18s complete** (slow but not timeout) |
+
+- In the clean post-reboot state the response is **graded and has a threshold between 250 and 300MB
+  extra pressure**: free after holder ~1000MB is fine, ~950MB slows (partial).
+- Earlier (pre-reboot) at 15:20 holder600 with free308 was fast, so this threshold was not universal;
+  still, after reboot "keep ~1GB free" would have avoided the tested slow points. This reopens the
+  "reserve enough VRAM" mitigation, but not as a proven guarantee.
+- All holders killed; no server left. docs only.
