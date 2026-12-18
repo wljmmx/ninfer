@@ -574,3 +574,15 @@ avoiding the slow window (nor necessary at the moment).
 - Headroom sweep (section 28) with R0 default: even free291.7MB old-Direct was fast 51.83s at
   15:20, so the slow window is currently OFF, which makes any further slow-state verification
   impossible right now. R0 remains default.
+
+## 30. 16:00 slow window returned after idle: R0 does NOT fix it; tiny probe unaffected
+
+- After ~33min idle, holder600 reproduced slow:
+  - old Direct (`NINFER_QSA_SINGLE_KV=0`): **60.01s timeout** (free_after269.3)
+  - default R0 SingleKV+InPlace: **60.02s timeout** (free_after293.2)
+  -> **R0 does not fix the slow window.** (Useful clean A/B in the same slow state.)
+- Tiny sequential `probe_add` (1M floats, 4096x256) under holder600 slow: ncu 13.66us,
+  sysmem 384 sectors. After releasing holder: 14.62us, 386 sectors. Unchanged.
+  -> The slow state is **not a global GPU/clock/memory bandwidth degradation**; simple memory
+  kernels run normally. It is specific to the big QSA/gate_up kernels (large/random working set).
+- Holder stopped after test. Default remains R0; docs only.
