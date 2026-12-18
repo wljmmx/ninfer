@@ -556,3 +556,21 @@ Prior slow episodes had free355.8/310.8/656 timeout, and a slow run at free964.9
 the relation is not monotonic/predictive. "Reserve enough VRAM" is not sufficient to guarantee
 avoiding the slow window (nor necessary at the moment).
 - holder was killed; no server left. Default remains R0.
+
+## 29. 15:25–15:35 QSA selection determinism check at 47,804 prompt (R0 default)
+
+- Two identical runs with NINFER_QSA_SELECTION_DUMP for layer0, split dump dirs.
+  Dump sequences differed because of small chunks: run1 s0..: T22,1,13,1162,1,2048...;
+  run2: T22,1,13,13,1162,1,2048... (run2 had one extra T13 before the 1162). So **the scheduler's
+  chunk sequence is not identical between runs** (or the dump includes draft/decode layer0 calls;
+  T13 looks like a draft verify width) — 62 vs66 files.
+- After aligning only T2048 prefill dumps by numeric seq (run1 s5..s27 vs run2 s6..s28):
+  **22 of 23 block_ids hashes identical, only ordinal0 differed**. So QSA selection itself is
+  mostly deterministic; the earlier "selection nondeterminism" idea is not supported globally.
+  The single differing first T2048 chunk likely follows the shifted T13 chunk boundary.
+- This scheduling/chunk variation is a plausible source of the different greedy prefixes at
+  47,804 context. It is NOT yet linked to the slow window: nsys slow 16x1 trace showed 10
+  equal-width calls per pass at constant grid4096 from pass0 to pass23 (no width schedule change).
+- Headroom sweep (section 28) with R0 default: even free291.7MB old-Direct was fast 51.83s at
+  15:20, so the slow window is currently OFF, which makes any further slow-state verification
+  impossible right now. R0 remains default.
