@@ -443,3 +443,14 @@ slow sample earlier (with 600MB holder, 90s timeout):
 - Next: need a controlled way to freeze the slow state (e.g. longer-lived holder with explicit expiry
   bookkeeping so it never expires mid-run) and then acquire ncu source-level/pc-sampling to see the
   sysmem instructions. Do not trust single-arm numbers without verifying holder lifetime.
+
+## 22. 14:00 source-level ncu attempt failed
+
+- Holder600 (1200s) reproduced slow again: ncu SourceCounters at skip170 blocked the run to
+  300s timeout and reported:
+  `==ERROR== Failed to profile "sparse_gqa_mma_kernel" in process ...`
+  `==ERROR== An error occurred while trying to profile.`
+  (with SourceCounters/import-source/page source; same old Nsight Compute failure that earlier
+  hit ncu replay). The file only has 704 bytes of this error. Source-level attribution is not
+  available through this path on this machine.
+- Holder stopped; repo clean.
