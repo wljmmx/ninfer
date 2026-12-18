@@ -225,3 +225,24 @@ counters for slot hit/miss, sysmem reads and GQA duration accumulated per pass, 
 once at request end. Use that to compare the exact same visible token pass in fast vs slow
 without a cudaStreamSynchronize inside the loop. Then correlate the onset of the 4x sysmem
 read with the resolver state; only after that pick the fix (capacity/policy/schedule).
+
+## 10. New lead (10:50): tier_window_direct ignores resolver overflow -> all selected KV becomes host fallback
+
+- For 95,594 visible at c4/262k: window=131072, total_rows=4 -> per-row allowance 32768 blocks;
+  visible_blocks=23899 <=32768 -> `conservative=true` -> **tier_window_direct path**:
+  `resolve_qsa_serial` followed directly by `kv_stream_upload_missed_window` (no overflow check).
+- The resolver (parallel kernel) on `absent > n_slots` sets ctl[3]=1 and ctl[2]=0 (does not claim).
+  `kv_stream_upload_missed_window` then uploads zero blocks. So when the selected union exceeds
+  8192, **all misses stay slot=-1 and are read directly from the mapped host window (sysmem)**.
+  The demand-paging branch below does handle this with group halving + upload; so bypassing
+  tier_window_direct is a candidate fix for the 4x sysmem / slow window.
+- Env test `NINFER_QSA_NO_TIER_WINDOW_DIRECT=1` (forces conservative=false so the demand
+  branch is used): 95,594 prompt wall **37.89s / 37.84s** (deterministic) vs 51.37s baseline.
+  Gap is likely the same effect as slots=16384 (keeping the union resident instead of all-host).
+  Greedy max8 output differed from tier_window_direct ("...a \"Record\"" vs "...a long list of"),
+  so long-context correctness must be checked before enabling. The two demand runs agree with
+  each other. Could be grouped-merge numeric order change, or a defect in the grouped path.
+- Still not verified against the actual slow state (holder no longer triggers it at this moment).
+  When slow appears, the first test is this env arm: if the 4x sysmem collapse goes away, the
+  direct-window branch's no-overflow-check is the slow-window root cause.
+- Code is env gated (default unchanged) in qsa_layer.cpp.

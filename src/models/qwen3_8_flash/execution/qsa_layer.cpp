@@ -349,7 +349,11 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                 pass_visible_host > 0 && total_rows > 0 &&
                 total_rows <= tier->window_blocks() &&
                 visible_blocks <= tier->window_blocks() / total_rows;
-            if (conservative) {
+            static const bool no_tier_window_direct = [] {
+                const char* v = std::getenv("NINFER_QSA_NO_TIER_WINDOW_DIRECT");
+                return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
+            }();
+            if (conservative && !no_tier_window_direct) {
                 // Pin the whole visible prefix. pin_blocks() waits only when it must evict and then
                 // reserves free slots so a victim is never a block of the same incoming batch.
                 std::vector<std::uint64_t> pins;
