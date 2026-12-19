@@ -2223,3 +2223,31 @@ arithmetic".
 - Round-3 experiments also showed warmup tokens vary between runs in this mode (the internal
   warmup samples), and some hash changes track the A/B switches one-for-one (reproducible), so the
   A/B deltas above are real, not run-to-run noise.
+
+## 113. 15:12 O1 replay round 4: whole streamed-QSA device state snapshot (incl. slot payloads) equals the cold-map reset - QSA state is not the residual leak
+
+- Added a debug arm (`NINFER_O1_QSA_FULL_STATE=1`): `QsaStreamRuntime::replay_snapshot_bytes /
+  copy_replay_snapshot_to / copy_replay_snapshot_from` snapshot and restore **all** streamed-QSA
+  device state per layer - the residency map arrays (page_table / seen_stamp / slot_block /
+  slot_ref / slot_stamp / ctl / miss_block / miss_slot) **and** the slot payloads
+  (n_slots x block_bytes = 17.8 MiB per layer, ~178 MiB total for 10 layers). `ProgramImpl::
+  o1_qsa_stream_snapshot` is the DeviceBuffer; taken with the other snapshots and used instead of
+  `reset_replay_state` when the env is set.
+- Result (4000 chars, `--no-vision`, 64 new, profile, state slots=2, O1 graph,
+  `NINFER_O1_FORCE_REPLAY=1`): sha `4bc1b213...` (265 chars) - **exactly the same hash as the
+  cold-map reset arm** (`4bc1b213...`, from #112). So the whole streamed-QSA state (map + payloads)
+  is fully accounted for by the cold reset; it is NOT the remaining leak.
+- Eager (no `--cuda-graph`) + O1 env + FORCE_REPLAY also does not match baseline
+  (`1251fb8b...`, 246 chars; note only 37 steps were armed there because without a captured graph
+  the arm only rises after a clean step - not a clean isolation, recorded as-is).
+- `prepare_kernel.cuh` coarse-index width-1 OOB tail read: analysed the layout - `a.tail.at(0,
+  c, slot)` with c in [-12, 2] reads 48 bytes before the layer's tail_keys tensor. Both the
+  preceding `page_score_recent` (layer 0) and the previous layer's `tail_rope` (layer > 0) end
+  less than 48 bytes into their own data, so the read lands inside the 256-byte alignment padding
+  that `plan_cache`'s builder leaves between tensors (176 / 232 bytes of padding). It reads
+  uninitialised/static padding, not mutable state per step - it is still an out-of-bounds read
+  worth guarding, but it is not the replay leak (deterministic, same bytes in baseline).
+- Gate still NOT met: forced replay with every leak fix so far is `4bc1b213...` vs baseline
+  `839c71ae...`. Remaining candidates after ruling out QSA stream state: leaf/coarse `index_keys`
+  planes at block boundaries, paged-KV page metadata (`page_score*` planes - updated by attention,
+  not restored), or another non-StateImage device buffer. Continue with FORCE_REPLAY.

@@ -84,6 +84,12 @@ public:
     // makes the replay's resolver upload the read set again from the host-tier window, whose
     // bytes are authoritative.
     void reset_replay_state(cudaStream_t stream);
+    // Debug/full-state arm: snapshot and restore the whole streamed-QSA device state per layer -
+    // the residency map arrays AND the slot payloads (n_slots x block_bytes each). Used to test
+    // whether the cold-map reset leaves a correctness gap; 16-byte aligned per array, same order.
+    [[nodiscard]] std::size_t replay_snapshot_bytes() const noexcept;
+    void copy_replay_snapshot_to(void* destination, cudaStream_t stream) const;
+    void copy_replay_snapshot_from(const void* source, cudaStream_t stream);
 
 private:
     std::vector<std::unique_ptr<QsaStreamLayerRuntime>> layers_;

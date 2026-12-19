@@ -347,6 +347,89 @@ void QsaStreamRuntime::reset_replay_state(cudaStream_t stream) {
     }
 }
 
+namespace {
+constexpr std::size_t replay_snap_aligned(std::size_t value) noexcept {
+    return (value + 15U) & ~std::size_t{15};
+}
+void replay_snap_copy(void* destination, const void* source, std::size_t bytes,
+                      cudaStream_t stream, const char* what) {
+    if (bytes == 0) { return; }
+    if (cudaMemcpyAsync(destination, source, bytes, cudaMemcpyDeviceToDevice, stream) !=
+        cudaSuccess) {
+        throw std::runtime_error(std::string("QSA stream replay snapshot copy failed: ") + what);
+    }
+}
+} // namespace
+
+std::size_t QsaStreamRuntime::replay_snapshot_bytes() const noexcept {
+    std::size_t total = 0;
+    for (const auto& layer : layers_) {
+        if (layer == nullptr || layer->state == nullptr) { continue; }
+        const auto map = layer->state->map();
+        const std::size_t blocks = static_cast<std::size_t>(map.n_blocks) * sizeof(std::int32_t);
+        const std::size_t slots  = static_cast<std::size_t>(map.n_slots) * sizeof(std::int32_t);
+        const std::size_t payload = static_cast<std::size_t>(map.n_slots) * layer->state->block_bytes();
+        total = replay_snap_aligned(total + blocks);
+        total = replay_snap_aligned(total + blocks);
+        total = replay_snap_aligned(total + slots);
+        total = replay_snap_aligned(total + slots);
+        total = replay_snap_aligned(total + slots);
+        total = replay_snap_aligned(total + 8U * sizeof(std::int32_t));
+        total = replay_snap_aligned(total + slots);
+        total = replay_snap_aligned(total + slots);
+        total = replay_snap_aligned(total + payload);
+    }
+    return total;
+}
+
+void QsaStreamRuntime::copy_replay_snapshot_to(void* destination, cudaStream_t stream) const {
+    auto* out = static_cast<std::byte*>(destination);
+    std::size_t offset = 0;
+    for (const auto& layer : layers_) {
+        if (layer == nullptr || layer->state == nullptr) { continue; }
+        const auto map = layer->state->map();
+        const std::size_t blocks = static_cast<std::size_t>(map.n_blocks) * sizeof(std::int32_t);
+        const std::size_t slots  = static_cast<std::size_t>(map.n_slots) * sizeof(std::int32_t);
+        const std::size_t payload =
+            static_cast<std::size_t>(map.n_slots) * layer->state->block_bytes();
+        const std::pair<void*, std::size_t> arrays[] = {
+            {map.page_table, blocks}, {map.seen_stamp, blocks},
+            {map.slot_block, slots},  {map.slot_ref, slots},
+            {map.slot_stamp, slots},  {map.ctl, 8U * sizeof(std::int32_t)},
+            {map.miss_block, slots},  {map.miss_slot, slots},
+            {layer->state->slots(), payload},
+        };
+        for (const auto& [pointer, bytes] : arrays) {
+            replay_snap_copy(out + offset, pointer, bytes, stream, "snapshot");
+            offset = replay_snap_aligned(offset + bytes);
+        }
+    }
+}
+
+void QsaStreamRuntime::copy_replay_snapshot_from(const void* source, cudaStream_t stream) {
+    const auto* in = static_cast<const std::byte*>(source);
+    std::size_t offset = 0;
+    for (const auto& layer : layers_) {
+        if (layer == nullptr || layer->state == nullptr) { continue; }
+        const auto map = layer->state->map();
+        const std::size_t blocks = static_cast<std::size_t>(map.n_blocks) * sizeof(std::int32_t);
+        const std::size_t slots  = static_cast<std::size_t>(map.n_slots) * sizeof(std::int32_t);
+        const std::size_t payload =
+            static_cast<std::size_t>(map.n_slots) * layer->state->block_bytes();
+        const std::pair<void*, std::size_t> arrays[] = {
+            {map.page_table, blocks}, {map.seen_stamp, blocks},
+            {map.slot_block, slots},  {map.slot_ref, slots},
+            {map.slot_stamp, slots},  {map.ctl, 8U * sizeof(std::int32_t)},
+            {map.miss_block, slots},  {map.miss_slot, slots},
+            {layer->state->slots(), payload},
+        };
+        for (const auto& [pointer, bytes] : arrays) {
+            replay_snap_copy(pointer, in + offset, bytes, stream, "restore");
+            offset = replay_snap_aligned(offset + bytes);
+        }
+    }
+}
+
 
 QsaStreamLayerRuntime& QsaStreamRuntime::layer(std::uint32_t index) {
     if (index >= layers_.size()) throw std::out_of_range("QSA stream runtime: layer index");

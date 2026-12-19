@@ -543,6 +543,23 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                     // PLE history/tail/started are per-lane state outside StateImage; the skipped
                     // body's PLE blocks advance the device convolution history, so snapshot the
                     // lane here (window closed) and import it back before the eager replay.
+                    static const bool o1_qsa_full_state =
+                        std::getenv("NINFER_O1_QSA_FULL_STATE") != nullptr;
+                    if (o1_qsa_full_state) {
+                        auto* stream_runtime = decoder->text_kv.qsa_stream_runtime();
+                        if (stream_runtime != nullptr && stream_runtime->enabled()) {
+                            const std::size_t state_bytes = stream_runtime->replay_snapshot_bytes();
+                            if (state_bytes != 0) {
+                                if (!o1_qsa_stream_snapshot ||
+                                    o1_qsa_stream_snapshot->bytes < state_bytes) {
+                                    o1_qsa_stream_snapshot =
+                                        std::make_unique<DeviceBuffer>(state_bytes);
+                                }
+                                stream_runtime->copy_replay_snapshot_to(
+                                    o1_qsa_stream_snapshot->p, device.stream);
+                            }
+                        }
+                    }
                     static const bool o1_ple_state = [] {
                         const char* value = std::getenv("NINFER_O1_PLE_STATE");
                         return value == nullptr || *value == '\0' ||
@@ -801,7 +818,13 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             {
                 auto* stream_runtime = decoder->text_kv.qsa_stream_runtime();
                 if (stream_runtime != nullptr && stream_runtime->enabled()) {
-                    stream_runtime->reset_replay_state(device.stream);
+                    if (std::getenv("NINFER_O1_QSA_FULL_STATE") != nullptr &&
+                        o1_qsa_stream_snapshot) {
+                        stream_runtime->copy_replay_snapshot_from(o1_qsa_stream_snapshot->p,
+                                                                  device.stream);
+                    } else {
+                        stream_runtime->reset_replay_state(device.stream);
+                    }
                 }
             }
             device.synchronize();

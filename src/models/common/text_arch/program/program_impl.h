@@ -623,6 +623,8 @@ public:
     // single-lane step (outside capture); small (all indexed layers x slots), so a whole copy per
     // step is cheap next to the StateImage copy.
     std::unique_ptr<DeviceBuffer> o1_qsa_tail_snapshot;
+    // Debug arm (NINFER_O1_QSA_FULL_STATE): whole streamed-QSA device state incl. slot payloads.
+    std::unique_ptr<DeviceBuffer> o1_qsa_stream_snapshot;
     // O1 replay: PLE's per-lane state outside StateImage - the nine-column convolution history
     // (device) plus the Host two-token hash tail and started flag. Taken with the stage's closed
     // window at the step's snapshot point, put back before the eager replay.
