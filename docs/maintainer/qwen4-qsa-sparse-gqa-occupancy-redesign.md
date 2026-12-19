@@ -3753,3 +3753,111 @@ Measured, 40000 chars / 11,965 prompt / 64 new, `--cuda-graph`, all envs:
 
 `NINFER_PREFILL_HOST_FULL` + seat preserve works because plan filtering keeps the pool set exact.
 Default path unchanged (all envs required).
+
+## 150. 00:40 QSA indexer_refine: 单 CTA → split CTAs; 40k decode 150.4 tok/s (gpu_span 7.7→6.5 ms)
+
+### (1) profiling: 40k host_leg graph 的最大单项是 qsa::indexer_refine_kernel
+
+NINFER_STAGE_TIMING 只给整个 gpu_span (7.4-8.0 ms)；为拆开它用 Nsight Systems
+`profile --trace=cuda,nvtx --cuda-graph-trace=node` 抓了 40k 稳态 replay：每 token 902 个
+graph-node kernel，busy 7.54-7.87 ms（kernel span ~7.8 ms）。round3 (11965 prompt tokens) 的
+kernel-family 合计（ms）：
+
+| family | ms | n | 备注 |
+|---|---:|---:|---|
+| moe_cuda::groupwise_int (gate_up+down) | 1.319 | 80 | gate_up 12-13µs, down 8.4µs；轮间波动 0.92-1.73 |
+| **qsa::indexer_refine_kernel** | **1.305** | 10 | 131 µs/QSA layer |
+| q8_a16_gemv (GDN proj + QSA seg) | 1.222 | 40 | |
+| q5_rowsplit_gemm_simt | 0.627 | 31 | |
+| hc::mix::up_mma_mix | 0.558 | 81 | |
+| bf16_a16_gemv | 0.493 | 81 | |
+| q8_a16_simt | 0.372 | 120 | |
+| moe routing (router+select) | 0.268 | 80 | |
+| qsa::sparse_gqa_mma | 0.231 | 10 | 长上下文只 +0.12ms |
+| qsa::prepare / indexer_score_mma / indexer_partition / indexer_finish | 0.112/0.052/0.071/0.016 | 10 each | |
+| 其余 (qsa resolve/upload/merge/tail, gdn, silu, norm, ...) | <0.12 各自 | | |
+
+长上下文增量：同一 nsys run 的 round0 (~2k context) refine 0.011 ms → 40k 1.305 ms（×10 QSA
+层）；同一轮 round0→round3 的 busy 6.45→7.54 ms 里 refine 单独 +1.294 ms，其他小项互有抵消。
+这不是 nsys 的 node-trace 产物：eager（unset NINFER_HOST_LEG_GRAPH）+ NINFER_QSA_OP_TIMING
+在同一 40k 场景打印 `[qsa-t] gpu: prep=0.02 idx=0.15 gqa=0.04 tail=0.00` per QSA layer，与
+nsys 的 5.2(score_mma)+7.4(partition)+1.6(finish)+131(refine)=145 µs 一致。
+临时 diag (`NINFER_QSA_REFINE_DIAG`, 未提交)：no_select 时 idx 仍 0.15 ms（top-k ~15µs 不是
+瓶颈）；no_score（scores=0，仍跑 top-k）idx=0.03 ms → **scoring loop 就是全部 ~120µs**。
+
+single-CTA scoring 的形态：1 个 256-thread CTA (8 warp) = 只占 1 个 SM；每 warp 串行 256 个
+candidate（最多 2048 = 512 coarse×4 leaves），每 candidate 1 次 128B key load + 4 head × 128
+dot（20 次 shfl）。eager 40k context 时可见 leaf_visible≈2991，coarse 仍选 512/748 superblock
+→ 2048 个 leaf rescore。
+
+### (2) 试过但无效（已全部撤回，只留证据）
+
+- `NINFER_QSA_REFINE_HOIST`（lane 的 16 个 q 值进 reg 一次）：nsys refine 1.305→1.206 ms
+  (−7.6%)，但端到端 gpu_span 在 ±0.3 ms 噪声里看不出；同 build 的 prefill 3.93k vs baseline
+  5.61k（另两次 baseline 也出现 3.95k，说明 prefill 有较大 run-to-run 抖动）。不采用。
+- `NINFER_QSA_REFINE_PREFETCH=4`（每 warp iteration 4 candidate，先发 4 组 key/scale load）：
+  nsys refine 1.351/1.353 ms（更慢 ~4%），不采用。
+- `NINFER_QSA_REFINE_ILP`（4 个 head 的 shuffle reduction 交错）：eager idx 0.15→0.14 ms
+  (−7%)，不采用。
+→ 单 CTA 内已无可挖的并行度；需要多 CTA。
+
+### (3) 实现：`NINFER_QSA_REFINE_SPLIT=2|4|8|16`（新 env，默认 unset/0 关闭）
+
+- `indexer_refine.cuh`: 新增 `indexer_refine_split_score_kernel<256>`（grid=columns×split，每个
+  CTA 负责不重叠的 candidate 区间，按与单 CTA 完全相同的 scalar 序列算 score → 写 FP32
+  global buffer）和 `indexer_refine_split_select_kernel<256>`（grid=columns；candidate 构造、
+  score_id_order_key 与 `indexer_select_topk` 与单 CTA 版逐行相同，只是 score 从 global 读）。
+- `indexer_launch.cu`: `launch_indexer_refine_split(...)`。
+- `indexer.cpp` qsa_indexer_streamed 的 hierarchical 分支（coarse 递归返回后）：
+  `static const int refine_split` 读 env；>=2 时在 `workspace.scope()` 里 `workspace.alloc(
+  FP32, {4*selected, tokens*rows})` 当 score buffer，**先检查 arena 余量**（capacity-used >=
+  need，否则回退原单 CTA refine），再调 split launcher。该 buffer 形状与 flat indexer 自己的
+  workspace plan 同阶（decode 8 KiB；prefill 8 MiB），由已有 plan 预算覆盖。
+- 默认路径未动：unset 时仍调用原来的 `launch_indexer_refine`/`indexer_refine_kernel<256>`
+  （diff 只有新增代码 + `#include <cstdlib>`）。
+- bit-exact 论证：同一 candidate 的 accumulation 顺序/shfl 顺序/bf16-rounded dequant 全部相同，
+  top-k 输入相同 → 相同 selection。
+
+### (4) 实测（§149 recipe：40000 chars / 11965 prompt / 64 new / lane 1 / chunk 1024；STAGE_TIMING=1）
+
+| run | gpu_span (ms) | decode tok/s | 64-token reasoning sha |
+|---|---:|---:|---|
+| baseline (no env) | 7.4-8.0 | 119.8-132.7 | 753bf15e… / 4d2668724870 |
+| SPLIT=8 | 6.6-6.9 | 135.2 | 753bf15e… |
+| **SPLIT=16** | **6.3-6.6** | **150.4-153.9** | 753bf15e… / 4d2668724870 |
+
+- `4d2668724870` 在 baseline 的两次 run 里也出现过（recheck_base_40k / final_base）；split 的
+  两个 hash 都落在 baseline 已有分布里。eager QSA_OP_TIMING: idx 0.15→0.05 ms (SPLIT=8)。
+- 4000 chars (1255 prompt) SPLIT=16: decode 145.7-158.8 vs baseline 150.2-156.3（该 context
+  leaf_visible≤selected → refine 走 dense 分支，score 根本不参与选择；有一个 split16 run 出
+  839c71ae，但同理不可能是 split 改了 selection，是既有 greedy 非确定性；另外的 split16 run
+  是 4bc1b213 == baseline）。
+- prefill: split16 runs 3.95k/5.49k，baseline runs 5.47k/5.61k（两者都有 3.95k 的 run）→
+  未观察到新增的 prefill 成本。
+- split=8 的 idx=0.05ms；split=16 的 gpu_span 再低 ~0.2ms。所有开关默认关闭。
+
+## 151. C=8 / 262k 现状 profiling（lead 更新 scope）：默认串行，不是多 lane 并行
+
+测法：`--max-concurrency 8 --max-context 262144`，8 个并发请求（每个 40000 chars ≈ 12k prompt
+tokens）。日志（.temp/decode-gpu/c8_*.err）：
+
+- 默认 recipe（§149 env）: `[ctl] engine active concurrency: 4 of 8 (memory-tight scene)`
+  和 `[admit] capacity short: state_slots=1 ... held state 1/1 kv 20/8778`，`batch 1.00`,
+  `running 1`。`[kv-plan] lanes=8 ... state_image_bytes=64405504 state_images=64405504
+  logical_slots=16` → 设备 state-image slots=1（family default 对 c>=4 且 max_context>=262144
+  设 `NINFER_STATE_IMAGE_DEVICE_SLOTS=1`）→ 只能 admit 1 lane，其余排队。
+  8×32 new: wall 23.12s；每请求 decode 107–126 tok/s，prefill 4.56–5.66k；queue 3.0–20.3 s；
+  即单请求性能，aggregate≈单请求（~120 tok/s decode / ~4.7k prefill）。
+- 强制并行：`NINFER_STATE_IMAGE_DEVICE_SLOTS=8 NINFER_CONTROLLER_ACTIVE_CONCURRENCY=8`
+  → state_images=515,244,032 (491 MiB), `[qsa-stream] streamed_device_mib=950.5 free_after_mib=491.5`
+  (default 1108.0)；KV 仍 8778 pages = 561,792 tokens（不变）。8 个请求被同时 admit，
+  `batch 3.08-3.91`，但 batch>1 没有 captured graph（`ordinary_batch_limit=1`）→ eager：
+  `[stage] gpu_span 9.9–22.9 ms, host_submit 6.7–21.8 ms` per decode round，per-lane decode
+  46–72 tok/s，aggregate decode 36.8 tok/s (throughput 5s 窗口)，prefill per-lane 2.4–2.8k；
+  8 lanes × 24 new wall 4.75s（含 prefill）。
+- 结论：C=8 目前两条路都离 150–180：默认=被 state_slots=1 串行（=单 lane 40k host_leg graph
+  的 120–150 tok/s，但 aggregate 只有 1 个 lane）；放开 state slots=8=8-lane eager batch
+  （host_submit 15-22ms/round 是主项，aggregate 37 tok/s）。要 C=8 达标需要多 lane 的 captured
+  graph（host_leg graph 现在只捕 batch=1）和多 state-image 的显存/KV 预算取舍（8 张 state
+  image 491 MiB，free_after 只剩 491.5 MiB，KV 561,792 tokens 只够 2 条满 262k lane，短
+  context lane 共享 arena）。

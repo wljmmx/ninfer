@@ -2,6 +2,8 @@
 #include "ops/softmax_attention/qsa/indexer_plan.h"
 #include "ops/softmax_attention/qsa/validation.h"
 
+#include <cstdlib>
+
 namespace ninfer::ops {
 namespace detail::qsa {
 void launch_indexer_streamed(const Tensor& query, const QsaIndexerStreamCache& cache,
@@ -11,6 +13,9 @@ void launch_indexer_streamed(const Tensor& query, const QsaIndexerStreamCache& c
 void launch_indexer_refine(const Tensor& query, const QsaIndexerStreamCache& cache,
                            const QsaBatchView& batch, int selected, QsaBlockSelection& out,
                            DeviceExecutionView execution);
+void launch_indexer_refine_split(const Tensor& query, const QsaIndexerStreamCache& cache,
+                                 const QsaBatchView& batch, int selected, QsaBlockSelection& out,
+                                 float* scores, int split, DeviceExecutionView execution);
 }
 namespace {
 constexpr detail::qsa::ViewValidation v{"qsa_indexer"};
@@ -132,6 +137,29 @@ void qsa_indexer_streamed(const Tensor& query, const QsaIndexerStreamCache& cach
             static_cast<std::uint32_t>(envelope.max_visible_tokens / 4),
             envelope.selected_blocks};
         qsa_indexer_streamed(query, coarse, batch, coarse_envelope, workspace, out, execution);
+        // NINFER_QSA_REFINE_SPLIT: score the refine candidates from `split` CTAs per column
+        // instead of one (the single CTA is the whole decode cost at long context). The score
+        // buffer is the flat indexer's own workspace shape, allocated only for this call and
+        // only when the arena has room; otherwise the single-CTA form runs as before.
+        static const int refine_split = [] {
+            const char* value = std::getenv("NINFER_QSA_REFINE_SPLIT");
+            if (value == nullptr) { return 0; }
+            const int parsed = std::atoi(value);
+            return parsed == 2 || parsed == 4 || parsed == 8 || parsed == 16 ? parsed : 0;
+        }();
+        if (refine_split >= 2) {
+            const int columns = tokens * rows;
+            const std::size_t need = std::size_t(4 * selected) * columns * sizeof(float) + 256;
+            if (workspace.capacity() >= workspace.used() &&
+                workspace.capacity() - workspace.used() >= need) {
+                auto scope = workspace.scope();
+                const Tensor scores = workspace.alloc(DType::FP32, {4 * selected, columns}, 256);
+                detail::qsa::launch_indexer_refine_split(
+                    query, cache, batch, selected, out, static_cast<float*>(scores.data),
+                    refine_split, execution);
+                return;
+            }
+        }
         detail::qsa::launch_indexer_refine(query, cache, batch, selected, out, execution);
         return;
     }

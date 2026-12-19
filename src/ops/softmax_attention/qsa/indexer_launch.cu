@@ -172,4 +172,30 @@ void launch_indexer_refine(const Tensor& query, const QsaIndexerStreamCache& cac
     indexer_refine_kernel<256><<<columns, 256, 0, execution.stream>>>(a);
     CUDA_CHECK(cudaGetLastError());
 }
+
+void launch_indexer_refine_split(const Tensor& query, const QsaIndexerStreamCache& cache,
+                                 const QsaBatchView& batch, int selected, QsaBlockSelection& out,
+                                 float* scores, int split, DeviceExecutionView execution) {
+    const auto i32 = [](const Tensor& t) { return static_cast<const std::int32_t*>(t.data); };
+    IndexerRefineArguments a{};
+    a.query          = static_cast<const __nv_bfloat16*>(query.data);
+    a.keys           = cache.keys;
+    a.key_scales     = cache.key_scales;
+    a.positions      = i32(batch.positions);
+    a.valid          = i32(batch.valid_columns);
+    a.table_rows     = i32(batch.table_rows);
+    a.coarse_ids     = static_cast<const std::int32_t*>(out.block_ids.data);
+    a.out_ids        = static_cast<std::int32_t*>(out.block_ids.data);
+    a.counts         = static_cast<std::int32_t*>(out.block_counts.data);
+    a.tokens         = query.ne[2];
+    a.batch          = query.ne[3];
+    a.selected       = selected;
+    a.blocks_per_row = cache.blocks_per_row;
+    const int columns = a.tokens * a.batch;
+    indexer_refine_split_score_kernel<256>
+        <<<dim3(columns, static_cast<unsigned>(split)), 256, 0, execution.stream>>>(a, scores);
+    indexer_refine_split_select_kernel<256>
+        <<<columns, 256, 0, execution.stream>>>(a, scores);
+    CUDA_CHECK(cudaGetLastError());
+}
 } // namespace ninfer::ops::detail::qsa

@@ -100,4 +100,97 @@ __global__ __launch_bounds__(256) void indexer_refine_kernel(
     indexer_select_topk<kRefineItems>(keys, count, a.selected, radix, IndexerStoreIds{out});
     if (tid == 0) a.counts[column] = min(leaf_visible, a.selected);
 }
+
+// NINFER_QSA_REFINE_SPLIT: the single-CTA form leaves one block scoring all candidates on one
+// SM. `Split` blocks per query column score disjoint candidate ranges into a global score buffer
+// and a second 256-thread block per column runs the exact same top-k over them. The per-candidate
+// arithmetic is the original scalar sequence (the same score bits the single-CTA kernel writes),
+// only which CTA computes them changes.
+template <int Threads>
+__global__ __launch_bounds__(256) void indexer_refine_split_score_kernel(
+    const __grid_constant__ IndexerRefineArguments a, float* __restrict__ scores_out) {
+    constexpr int Warps = Threads / 32;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int column = blockIdx.x;
+    const int b = column / a.tokens, t = column % a.tokens;
+    const int leaf_visible = t < a.valid[b] ? (a.positions[column] + 1) / 4 : 0;
+    const int coarse_count = a.counts[column];
+    const int count = coarse_count * 4;
+    float* out = scores_out + std::int64_t(column) * (4 * a.selected);
+    __shared__ int candidates[kRefineMaxCandidates];
+    const auto* coarse = a.coarse_ids + std::int64_t(column) * a.selected;
+    for (int i = tid; i < count; i += Threads) {
+        const int leaf = coarse[i >> 2] * 4 + (i & 3);
+        candidates[i] = leaf < leaf_visible ? leaf : INT_MAX;
+    }
+    __syncthreads();
+    const int per = (count + gridDim.y - 1) / gridDim.y;
+    const int begin = blockIdx.y * per;
+    const int end = min(count, begin + per);
+    const __nv_bfloat16* q = a.query + std::int64_t(column) * 512;
+    for (int index = begin + warp; index < end; index += Warps) {
+        const int leaf = candidates[index];
+        float score = 0.0F;
+        if (leaf != INT_MAX) {
+            const std::int64_t block =
+                std::int64_t(a.table_rows[b]) * a.blocks_per_row + leaf;
+            const float scale = a.key_scales[block];
+            const std::int8_t* key =
+                reinterpret_cast<const std::int8_t*>(a.keys) + block * 128;
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                float dot = 0.0F;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int d = lane * 4 + j;
+                    const float kv = __bfloat162float(
+                        __float2bfloat16_rn(static_cast<float>(key[d]) * scale));
+                    dot += __bfloat162float(q[h * 128 + d]) * kv;
+                }
+                dot += __shfl_xor_sync(0xffffffffu, dot, 16);
+                dot += __shfl_xor_sync(0xffffffffu, dot, 8);
+                dot += __shfl_xor_sync(0xffffffffu, dot, 4);
+                dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+                dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+                score += fmaxf(dot, 0.0F);
+            }
+        }
+        if (lane == 0) out[index] = score;
+    }
+}
+
+template <int Threads>
+__global__ __launch_bounds__(256) void indexer_refine_split_select_kernel(
+    const __grid_constant__ IndexerRefineArguments a, const float* __restrict__ scores_in) {
+    const int tid = threadIdx.x;
+    const int column = blockIdx.x;
+    const int b = column / a.tokens, t = column % a.tokens;
+    auto* out = a.out_ids + std::int64_t(column) * a.selected;
+    const int leaf_visible = t < a.valid[b] ? (a.positions[column] + 1) / 4 : 0;
+    const int coarse_count = a.counts[column];
+    __syncthreads();
+    if (leaf_visible <= a.selected) {
+        for (int i = tid; i < leaf_visible; i += Threads) out[i] = i;
+        if (tid == 0) a.counts[column] = leaf_visible;
+        return;
+    }
+    __shared__ int candidates[kRefineMaxCandidates];
+    __shared__ IndexerRadixStorage radix;
+    const auto* coarse = a.coarse_ids + std::int64_t(column) * a.selected;
+    const int count = coarse_count * 4;
+    for (int i = tid; i < count; i += Threads) {
+        const int leaf = coarse[i >> 2] * 4 + (i & 3);
+        candidates[i] = leaf < leaf_visible ? leaf : INT_MAX;
+    }
+    __syncthreads();
+    const float* scores = scores_in + std::int64_t(column) * (4 * a.selected);
+    std::uint64_t keys[kRefineItems];
+#pragma unroll
+    for (int j = 0; j < kRefineItems; ++j) {
+        const int i = j * 256 + tid;
+        keys[j] = i < count ? score_id_order_key(scores[i], candidates[i]) : 0;
+    }
+    indexer_select_topk<kRefineItems>(keys, count, a.selected, radix, IndexerStoreIds{out});
+    if (tid == 0) a.counts[column] = min(leaf_visible, a.selected);
+}
 } // namespace ninfer::ops::detail::qsa
