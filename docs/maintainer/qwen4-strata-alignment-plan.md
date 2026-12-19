@@ -5,6 +5,23 @@ Strata reference checkout: `H:/TeleAgentWorks/.temp/strata-official` at `4f07a6b
 (2026-12-16, 0.2.33, 2781 commits after the previous 0.1.71 snapshot). The detailed audit is in
 the maintainer session and `docs/maintainer/qwen4-qsa-sparse-gqa-occupancy-redesign.md` §59-144.
 
+## Scope update 2026-12-19 23:56 (user)
+
+- KV context target: **262k**, stretch **1M** context.
+- Evaluation concurrency: **C=8** (`--max-concurrency 8`), not only single lane.
+- Report per-lane and aggregate decode / prefill throughput, KV memory reservation and correctness.
+- Targets remain prefill >=7k tok/s and decode 150-180 tok/s **in the C=8 scenario**.
+- Current host-leg full-token graph is captured for batch 1 only (`ordinary_batch_limit=1`);
+  C=8 currently falls back to eager and must be measured / addressed (multi-lane graph or a
+  throughput-oriented fallback). KV capacity for 8 x 262k (and 1M) must be re-checked against the
+  24 GB budget before claiming production readiness.
+
+Milestone 23:56:
+- seat-preserve / static placement / FULL_PIN / host_leg graph: 4k-char + 64 new decode 146-158 tok/s,
+  40k-char prompt decode 132.7, prefill 5.60k.
+- The earlier 101.5 arm did NOT use host_leg (no FULL_PIN mapped alias); it was the split
+  planned_tier fixed-set path.
+
 ## Baselines (do not regress)
 
 - canonical short-context benchmark: prefill 11,939.84, decode 182.10 tok/s.
