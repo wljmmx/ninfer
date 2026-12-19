@@ -1604,3 +1604,23 @@ From STAGE_TIMING forced CPU: host_submit150–158ms/token vs compute~13ms. Door
   thread and copies/joins per layer. A doorbell prototype would move its work to the existing
   stage thread/worker and park the compute stream on a mapped generation word until the host
   writes result+flag. This is the next concrete code change.
+
+## 97. 09:36 doorbell seam identified in split_host_routed_ffn
+
+- The CPU half currently (ffn.cpp ~1459–1770):
+  - fills host tier, runs ops::routed_swiglu CPU into local vector<float> host_out (tokens*hidden)
+  - if host_term_device != nullptr: core::copy_bytes(H2D host_out -> host_term_device, on stream) then
+    ops::moe_merge_host_term(host_term_device, gpu_term, residual, ...)
+  - else: D2H gpu_term + cudaStreamSynchronize + host merge + H2D residual
+- For a doorbell prototype:
+  1. allocate a **mapped-pinned** host_out plane per in-flight layer (hidden*columns FP32, small),
+     obtain its device pointer and use that directly as `host_term_device` (no H2D copy);
+  2. move the CPU compute (ensure + ops::swiglu) to a worker thread, with its own long-lived
+     CPU execution view; worker writes to the mapped host_out and stores a doorbell generation word
+     (mapped-pinned, host store);
+  3. main thread enqueues only the flag wait on the compute stream
+     (`cuStreamWaitValue32(stream, flag_ptr, gen, CU_STREAM_WAIT_VALUE_GEQ)`), then the existing
+     moe_merge_host_term, then returns and keeps enqueueing subsequent layers;
+  4. the host service loop polls cudaEventQuery / services worker completions before sampling.
+- This is the concrete code seam; need careful lifetime (move fetch host vectors into the job, one
+  host_out slot per outstanding layer, release after merge+wait). No code changed this round.
