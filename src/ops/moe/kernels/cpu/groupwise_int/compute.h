@@ -586,12 +586,52 @@ inline void gate_up(Work& work, const Group& group, int first, int channel, int 
         }
     }
     for (int i = channel; i < channel + work.block; i += rows / 2) {
+        float values[rows][Columns];
+        if (work.split_gate_up) {
+            // q4native / e2 keep gate and up in separate banks. Compute each half with the same
+            // optimized dot (int8/int16 when available) and interleave the two results exactly as
+            // the fused 2I-row bank would have produced them.
+            constexpr int half = rows / 2;
+            int gate_indices[half];
+            int up_indices[half];
+            for (int r = 0; r < half; ++r) {
+                gate_indices[r] = i + r;
+                up_indices[r]   = i + r;
+            }
+            float gate_values[half][Columns];
+            float up_values[half][Columns];
+            const auto split_dot = [&](const Matrix& matrix, const int (&idx)[half],
+                                       float (&out)[half][Columns]) {
+                if constexpr (GateBits == 4) {
+                    if constexpr (std::is_base_of_v<common::cpu::avx2::F32, Simd>) {
+                        if (work.int8_path) {
+                            dot_q4_q8<Simd, hidden, half, Columns>(
+                                work, matrix, idx, group.tokens + first, out);
+                            return;
+                        }
+                        if (work.int16_path) {
+                            dot_q4_q16<Simd, hidden, half, Columns>(
+                                work, matrix, idx, group.tokens + first, out);
+                            return;
+                        }
+                    }
+                }
+                dot<Simd, GateBits, hidden>(matrix, idx, input, out);
+            };
+            split_dot(group.gate, gate_indices, gate_values);
+            split_dot(group.up, up_indices, up_values);
+            for (int r = 0; r < half; ++r) {
+                for (int c = 0; c < Columns; ++c) {
+                    values[2 * r][c]     = gate_values[r][c];
+                    values[2 * r + 1][c] = up_values[r][c];
+                }
+            }
+        } else {
         int indices[rows];
         for (int r = 0; r < rows / 2; ++r) {
             indices[2 * r]     = i + r;
             indices[2 * r + 1] = intermediate + i + r;
         }
-        float values[rows][Columns];
         // The bf16 gate path only covers whole columns, so it is tried first and everything else
         // falls through to the bit-selected dot product.
         const auto run_default = [&]() noexcept {
@@ -621,6 +661,7 @@ inline void gate_up(Work& work, const Group& group, int first, int channel, int 
             }
         } else {
             run_default();
+        }
         }
         for (int r = 0; r < rows / 2; ++r) {
             for (int c = 0; c < Columns; ++c) {

@@ -1456,3 +1456,19 @@ layer.hpp:413-453 (THE DOORBELL), graph.hpp:9-25, docs/DETAILS.md.
   fused-layout CPU kernel with a synthesized combined view (not contiguous today). This is the
   concrete stage2 optimization.
 - No code change this round; goal active.
+
+## 86. 09:20 implemented + verified optimized split-bank CPU path for q4native (env-gated)
+
+- New env `NINFER_CPU_SPLIT_FAST=1` in routed_swiglu/cpu/entry.cpp: for the Q4_G64 gate/up +
+  Q5_G64 down RowSplit h2048_i512_e256_k8 shape, build the `groupwise_int` Invocation and call
+  the optimized kernel instead of the slow split.cpp row_dot.
+- `groupwise_int::Work/Group` now carry separate gate/up matrices when split_gate_up; `gate_up()`
+  computes gate and up halves independently with the same optimized dot (int8/int16 when
+  available), interleaves them, and preserves the same SwiGLU math. Workspace capacity is reported
+  from groupwise_int when the fast path is selected (fixes first bad_alloc).
+- Forced test (`NINFER_CPU_PATH_FORCE=8` + CPU policy on, no-spec 12k+4, auto/expert cache17000):
+  - old split row_dot: decode4.9, compute215–244us/expert, span676–869us
+  - new optimized split path: decode **10.3**, compute117–139us/expert, span30.5us; prefill1.06k
+  - generated text identical to old kernel for the 4-token request (sha a130e8bf0f0b467b46d0)
+- Still ~2.5–3x above the fused optimized anchor 48.4us/expert; next optimize the split loop
+  (avoid two activation quantizations, fuse gate/up row blocks) and then rerun full gates/doorbell.

@@ -76,6 +76,9 @@ struct MatrixBank {
 
 struct Group {
     Matrix gate_up;
+    // q4native / e2 split banks: gate and up are separate matrices instead of one 2I-row fused bank.
+    Matrix gate;
+    Matrix up;
     Matrix down;
     int count;
     int tokens[max_token_block];
@@ -116,6 +119,8 @@ struct Work {
     Invocation args;
     Plan plan;
     MatrixBank gate_up;
+    MatrixBank gate;
+    MatrixBank up;
     MatrixBank down;
     Scratch scratch;
     int group_count       = 0;
@@ -142,6 +147,7 @@ struct Work {
     // port (sm_89): mirror of the device plane regime: the grouped path stores the activation
     // and value planes as BF16 from grouped_first tokens up, the token path stores FP32.
     bool plane_round      = false;
+    bool split_gate_up    = false;
 };
 
 void prepare_chunk(Work&, int token_begin, int columns) noexcept;

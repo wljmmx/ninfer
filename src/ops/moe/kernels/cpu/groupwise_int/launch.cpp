@@ -71,11 +71,23 @@ std::size_t capacity(int tokens, int token_block) {
 
 void launch(const Invocation& args, const Plan& plan, MemoryArena& arena,
             CpuExecutionView execution) {
+    const bool split_gate_up =
+        args.experts.gate.parent != nullptr || args.experts.up.parent != nullptr;
+    MatrixBank gate_up_bank{}, gate_bank{}, up_bank{};
+    if (split_gate_up) {
+        gate_bank = matrix_bank(args.experts.gate);
+        up_bank   = matrix_bank(args.experts.up);
+    } else {
+        gate_up_bank = matrix_bank(args.experts.gate_up);
+    }
     Work work{.args    = args,
               .plan    = plan,
-              .gate_up = matrix_bank(args.experts.gate_up),
+              .gate_up = gate_up_bank,
+              .gate    = gate_bank,
+              .up      = up_bank,
               .down    = matrix_bank(args.experts.down),
               .scratch = allocate(arena, args.tokens, plan.token_block)};
+    work.split_gate_up = split_gate_up;
     work.workers = static_cast<int>(execution.worker_count());
     // port (sm_89): the int16 row path is the default now. It keeps the int8 kernel's shape but
     // decodes the whole 64-value group in one pass (bias-flip + interleaved nibble planes +
@@ -127,8 +139,13 @@ void prepare_chunk(Work& work, int token_begin, int columns) noexcept {
             if (index < 0) {
                 index         = work.group_count++;
                 auto& group   = work.scratch.groups[index];
-                group.gate_up = work.gate_up.matrix(expert);
-                group.down    = work.down.matrix(expert);
+        if (work.split_gate_up) {
+            group.gate = work.gate.matrix(expert);
+            group.up   = work.up.matrix(expert);
+        } else {
+            group.gate_up = work.gate_up.matrix(expert);
+        }
+        group.down    = work.down.matrix(expert);
                 group.count   = 0;
             }
             auto& group                = work.scratch.groups[index];

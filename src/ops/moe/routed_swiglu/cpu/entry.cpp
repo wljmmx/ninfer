@@ -2,6 +2,7 @@
 
 #include "core/ggml_types.h"
 #include "ops/common/host/operands.h"
+#include "ops/moe/kernels/cpu/groupwise_int/work.h"
 #include "ops/moe/routed_swiglu/cpu/dispatch.h"
 #include "ops/moe/routed_swiglu/cpu/split.h"
 #include "ops/moe/workspace.h"
@@ -183,6 +184,14 @@ std::size_t split_routed_swiglu_workspace_capacity_bytes(const RoutedSwiGLUProfi
     if (profile.ffn.hidden <= 0 || profile.ffn.intermediate <= 0) {
         throw std::invalid_argument("routed_swiglu CPU: empty split profile");
     }
+    if (std::getenv("NINFER_CPU_SPLIT_FAST") != nullptr &&
+        profile.ffn.gate_up_type == QType::Q4_G64_FP16 &&
+        profile.ffn.down_type == QType::Q5_G64_FP16 && profile.ffn.hidden == 2048 &&
+        profile.ffn.intermediate == 512 && profile.experts == 256 && profile.top_k == 8 &&
+        profile.ffn.gate_up_layout == QuantLayout::RowSplit &&
+        profile.ffn.down_layout == QuantLayout::RowSplit) {
+        return detail::moe_cpu::groupwise_int::capacity(last, 8);
+    }
     return impl::split_capacity(profile.ffn.hidden, profile.ffn.intermediate, last);
 }
 
@@ -195,9 +204,19 @@ void routed_swiglu(const Tensor& x, const RoutedSwiGLUProfile& profile,
     const bool split_form = experts.gate.parent != nullptr || experts.up.parent != nullptr;
     const int tokens      = x.ne[1];
     impl::validate_capacity(subset.kind, tokens, tokens);
+    const bool fast_split_capacity =
+        subset.kind != ExpertSubsetKind::None &&
+        std::getenv("NINFER_CPU_SPLIT_FAST") != nullptr &&
+        profile.ffn.gate_up_type == QType::Q4_G64_FP16 &&
+        profile.ffn.down_type == QType::Q5_G64_FP16 && profile.ffn.hidden == 2048 &&
+        profile.ffn.intermediate == 512 && profile.experts == 256 && profile.top_k == 8 &&
+        profile.ffn.gate_up_layout == QuantLayout::RowSplit &&
+        profile.ffn.down_layout == QuantLayout::RowSplit;
     const auto capacity =
         subset.kind == ExpertSubsetKind::None
             ? std::size_t{0}
+            : fast_split_capacity
+                  ? detail::moe_cpu::groupwise_int::capacity(tokens, 8)
             : split_form ? impl::split_capacity(profile.ffn.hidden, profile.ffn.intermediate, tokens)
                          : impl::shape_dispatch(profile).capacity(tokens);
     // port (sm_89): the split half's scratch is the one number in this op that has been wrong for a
@@ -306,9 +325,47 @@ void routed_swiglu(const Tensor& x, const RoutedSwiGLUProfile& profile,
         operands.bank(experts.down, profile.ffn.down_type, profile.ffn.down_layout,
                       profile.ffn.hidden, profile.ffn.intermediate, profile.experts, selected);
         auto scope = scratch.scope();
-        impl::split_launch(x, experts, routes, subset, destination, scratch, execution,
-                           profile.ffn.hidden, profile.ffn.intermediate, profile.experts,
-                           profile.top_k, allows_a8(profile.ffn.gate_up_policy));
+        const bool fast_split =
+            std::getenv("NINFER_CPU_SPLIT_FAST") != nullptr &&
+            profile.ffn.gate_up_type == QType::Q4_G64_FP16 &&
+            profile.ffn.down_type == QType::Q5_G64_FP16 && profile.ffn.hidden == 2048 &&
+            profile.ffn.intermediate == 512 && profile.experts == 256 && profile.top_k == 8 &&
+            profile.ffn.gate_up_layout == QuantLayout::RowSplit &&
+            profile.ffn.down_layout == QuantLayout::RowSplit;
+        if (fast_split) {
+            detail::moe_cpu::groupwise_int::Plan plan{};
+            plan.token_block = 8;
+            plan.down_bits    = 5;
+            plan.gate_bits    = 4;
+            switch (impl::select_isa(execution.features())) {
+            case impl::Isa::Avx512Bf16:
+                plan.kernel      = &detail::moe_cpu::groupwise_int::avx512_bf16;
+                plan.max_columns = 4;
+                break;
+            case impl::Isa::Avx512:
+                plan.kernel      = &detail::moe_cpu::groupwise_int::avx512;
+                plan.max_columns = 4;
+                break;
+            case impl::Isa::Avx2:
+                plan.kernel      = &detail::moe_cpu::groupwise_int::avx2;
+                plan.max_columns = 2;
+                break;
+            }
+            detail::moe_cpu::Invocation args{
+                .input        = static_cast<const std::uint16_t*>(x.data),
+                .ids          = ids,
+                .coefficients = coefficients,
+                .experts      = experts,
+                .subset       = subset.kind,
+                .mask         = mask,
+                .output       = static_cast<float*>(destination.data),
+                .tokens       = tokens};
+            detail::moe_cpu::groupwise_int::launch(args, plan, scratch, execution);
+        } else {
+            impl::split_launch(x, experts, routes, subset, destination, scratch, execution,
+                               profile.ffn.hidden, profile.ffn.intermediate, profile.experts,
+                               profile.top_k, allows_a8(profile.ffn.gate_up_policy));
+        }
         if (timing) {
             const auto launch_ms = std::chrono::duration<double, std::milli>(
                                        std::chrono::steady_clock::now() - started).count();
@@ -383,4 +440,3 @@ void routed_swiglu(const Tensor& x, const RoutedSwiGLUProfile& profile,
 }
 
 } // namespace ninfer::ops
-
