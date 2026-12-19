@@ -5927,6 +5927,13 @@ void ExpertCache::restore_seat_state(std::uint32_t bank, std::span<const std::in
     auto& row = impl_->slot_of[bank];
     for (std::size_t expert = 0; expert < slots.size() && expert < row.size(); ++expert) {
         row[expert] = slots[expert] < 0 ? kAbsentSlot : static_cast<std::uint32_t>(slots[expert]);
+        // The uploader copies to entries[].offset (set by set_resident when it assigns a slot);
+        // a restored device slot must update it too, or prepare() writes the right bytes into the
+        // old slot's offset (the bad slotverify).
+        auto& entry = impl_->entries[impl_->first[bank] + expert];
+        entry.offset = slots[expert] < 0 ? kAbsent
+                                         : impl_->slot_address(static_cast<std::uint32_t>(slots[expert]));
+        entry.ready = false;
     }
     if (impl_->per_bank_layout) {
         if (bank < impl_->bank_free.size()) {

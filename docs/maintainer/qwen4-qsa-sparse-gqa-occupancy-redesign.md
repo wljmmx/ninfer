@@ -3421,3 +3421,17 @@ Run (graph-doorbell, 4 new, POOL_ADMIT/SEAT/UPLOAD/VERIFY=1, all layers):
 Next: for the first bad key print bank/expert/slot + first differing byte + whether prepare
 counted it (last_uploaded/ready/queued); likely the upload scheduling/ready bookkeeping needs to
 be updated for the device-driven changed set; then retest k repeats and the state dump items.
+
+## 142. 00:25 restore_seat_state now also updates entries[].offset (and clears ready); slotverify still bad (ok=736 bad=2431) -> the offset was not the (only) cause
+
+Fix attempted in ExpertCache::restore_seat_state: for each expert set
+`entries[first[bank]+expert].offset = slots[e]<0 ? kAbsent : slot_address(slot)` and ready=false
+(the uploader copies to entries[].offset, which set_resident used to update when it assigned a
+slot; our device-seat shadow restore had left it stale). Rerun (4 new, all layers,
+POOL_ADMIT/SEAT/UPLOAD/VERIFY=1): `[slotverify] totals ok=736 bad=2431` (was 753/2573) - still
+bad, so stale offset was not the (only) cause. Step2 token 682 this run (variability remains).
+
+Next diagnostic (not yet done): print the first bad key's bank/expert/slot + first differing byte +
+whether prepare counted it (hits/last_uploaded), and compare host slot_of vs device mirror slots;
+maybe uploads are landing on a different slot or the validate reference is wrong (e.g. the
+artifact image includes a header not present in the slot, or slot_offset/index mismatch).
