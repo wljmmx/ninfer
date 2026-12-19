@@ -2518,3 +2518,57 @@ chunks (per QSA layer, GPU ms):
   shape/geometry change inside the gqa kernel that keeps the merge order, not NINFER_QSA_* splits.
 - Open items unchanged: 12k needs ~90 ms (fixed spill-layer cost in chunk0, above); 95k needs a
   faster sparse-GQA gqa with the same arithmetic. No release, defaults untouched.
+
+## 119. 17:20 prefill round 4: the first-chunk cost is per layer, not per spill layer; prediction prefetch is neutral
+
+Round-4 attacked the section-118 claim "the 8 spill layers of chunk 0 pay a fixed cost". That
+claim is **wrong**. Per-layer `NINFER_GAP_SPLIT=1` (`ffn.route` = GPU wait, `ffn.ensure`) plus
+`NINFER_SPLIT_LAYER_TRACE=1` (`[ensure-layer] distinct/host`) and `NINFER_PREFILL_GPU=1`, on the
+best recipe (leafdev): 12k prompt, 40 layers per chunk.
+
+### Per-layer numbers, chunk 0 vs the rest
+
+- chunk 0: sum `ffn.route` over 40 layers = **334.6 ms** (avg 8.36), sum `ffn.ensure` 73.0 ms.
+  The 8 layers with `[ensure-layer] host>0` (wanted 189-214) average route **8.9 ms**; the 32
+  non-spill layers average **8.2 ms**. Top route layers include non-spill banks: bank 21 (distinct
+  174, host 0) 11.9 ms, bank 33 (distinct 126) 11.4 ms, bank 93 (distinct 190) 16.5 ms.
+- chunk 1+ are ~4.4 ms route on every layer. So **every** layer of the first request chunk pays
+  +~4 ms; it is not the spill subset. The spill-specific hypothesis and its "per-layer host-plane
+  cost" are retracted.
+- What changes on all layers at the first chunk is the device resident set: after the warmup
+  decode it is the profile core (188/bank); the prompt chunk's wanted set overlaps it by ~134
+  experts/bank only, so `set_resident_experts` replaces ~46 experts/bank (measured `[split]
+  upload` earlier: uploaded=180, bytes=119 MB, wait=1.06 ms vs 12-21 keys / 7-12 MB / 0.2 ms
+  steady). 40 layers x ~91 MB of "new" expert images / 22 GB/s is the ~165-200 ms.
+
+### Implemented and measured: previous-chunk prediction prefetch (`NINFER_PREFILL_PREFETCH=1`)
+
+- Code (reverted - no win): every stream stores its `wanted` set when `tokens > 8` in a new
+  `prefill_pred_` member (decode calls do not overwrite it). At the end of layer L's
+  `ensure_split`, the next layer's stream (found in `pivot_streams()` by `bank_ + 3`) calls
+  `set_resident_experts(prefill_pred_)` only when the prediction fits the bank's current window
+  (`seat_count(bank)`; avoids `place_window` growing and evicting a neighbour whose GEMM is in
+  flight) and then `cache_->prefetch(keys, upload_stream())` to pump its copies on the upload
+  stream.
+- A first run returned early because it tested the *target* stream's `decode_step_`, which is
+  still true from the warmup decode until that layer's first prefill chunk; removed that test.
+- Result: chunk0 ffn **316.8 ms** vs 315-317 control, TTFT 1.9 s vs 1.8; `[split] upload` chunk0
+  line unchanged (`uploaded=180 bytes=119167488 wait=1.069 ms`). No gain because the only
+  available prediction at chunk 0 is the last warmup prefill set (~110 experts/bank), which
+  overlaps the prompt's wanted set *less* than the decode core does (134); seating it first just
+  re-seats a different set and the exact install still uploads the difference. The previous-chunk
+  prediction for chunks 1-5 is nearly the exact wanted set, but those already upload 12-21 keys.
+  Reverted.
+
+### Where this leaves the 90 ms
+
+- The first chunk must upload the ~46 experts/bank by which its route union differs from the
+  decode-installed core; no placement-preserving switch avoided those bytes (pool growth removes
+  them but changes the greedy text - 17200, 18000; 19000 hits WDDM slow state). Overlap needs a
+  prediction of the *prompt's* first chunk, which does not exist before its router runs - unless
+  the first chunk is restricted to a set that the decode core already covers (a smaller first
+  pass was tried: NINFER_PREFILL_FIRST_CHUNK=1024 gave chunk0 ffn 276 ms and TTFT 1.9 s,
+  because the remaining 1024-token union still misses the decode core).
+- No QSA change this round; section 118 stands (gqa linear with context, splits=4 faster but
+  changes the 64-token greedy text). Best numbers stay 12k 1.8 s / 6.6k and 95k 33-36 s /
+  2.7-2.9k. No release, defaults untouched; this round is docs only (experiment code reverted).
