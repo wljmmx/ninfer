@@ -1377,3 +1377,30 @@ than global top-N of decayed scores.
 - Same dirty token count as 1-step and 2-step (31/64); unioning past routes doesn't improve
   prediction coverage in this workload. Prediction misses are effectively per-token routing noise;
   a larger physical hot set or a learned predictor is needed.
+
+## 81. Strata upstream design (reference inspected 2026-12-19)
+
+Source: H:\TeleAgentWorks\.temp\strata-official\engine\include\strata\core\expert_cache.hpp,
+layer.hpp:413-453 (THE DOORBELL), graph.hpp:9-25, docs/DETAILS.md.
+
+- Strata's expert cache is **profile-filled, no-eviction**: a routing-frequency profile ranks
+  (layer, expert) slots; the GPU computes resident hits. It does NOT try to make the cache cover
+  every route (their own h_layer = 0.0456, only4.6% of layer/token pairs have all10 experts
+  resident). Misses are computed by the **CPU expert pool**, not uploaded per layer. `--pcie-frac`
+  copies a share of missing experts to GPU instead of CPU.
+- To let a **partial-cache CUDA graph** run, they use a **mapped-pinned doorbell**:
+  - GPU kernel writes x_f, miss ids, weights and `seq` to mapped pinned buffers *inside the graph*
+  - host polls `cudaEventQuery` (not a blocking cudaStreamSynchronize; memory-only spins never
+    flush the Windows driver) and services CPU expert doorbells while the graph is still running
+  - CPU writes results and ring `flag`; device `doorbell_wait` spins until flag == expected
+  - writes are capturable (a kernel node); cudaEventRecord inside capture is silently dropped
+- **Conclusion:** Strata does not solve partial-residency with route prediction/replay. It solves
+  it by (a) CPU expert compute for misses and (b) a mapped doorbell handoff that is capture-safe.
+  Our O1 step-level replay (dirty31/64, whole-token eager replay) is structurally slower; to
+  reach 262k 150-180 we should follow Strata:
+  1. implement q4native host-side A8 gate/up/down kernels (stage 2, prerequisite for CPU misses),
+  2. add mapped doorbell handoff + `doorbell_wait`-like device wait to the q4native split path,
+  3. capture GPU-resident hits in CUDA graph while CPU misses overlap through the doorbell,
+  4. keep a stable profile/no-eviction hot set (Strata's profile-filled cache).
+- This revises the plan order: stage 2 (host A8 kernels) + doorbell is the proven path; the
+  prediction/replay experiment proved the mechanism but not a route to target performance.
