@@ -1366,3 +1366,14 @@ than global top-N of decayed scores.
   - wall13.06s, prefill1.03k, decode44.1 — no improvement.
 - So previous-token route history doesn't predict the next token's misses here; dirty rate stays
   ~31/64 tokens. Prediction needs a better model or bigger hot set, not just union.
+
+## 80. 08:22 4-token union prediction: still dirty31/64
+
+- Added NINFER_DEVROUTE_UNION_N (history union of last N token route lists; actual miss
+  kernel still verifies this step's real routes).
+- No-spec 12k+64, O1_SKIP/DEVICE + DEVROUTE + 5 state slots, UNION_N=4:
+  `[o1t] steps=64 dirty=31 routes=423 skipped=32`
+  wall12.87s, prefill1.05k, decode43.5.
+- Same dirty token count as 1-step and 2-step (31/64); unioning past routes doesn't improve
+  prediction coverage in this workload. Prediction misses are effectively per-token routing noise;
+  a larger physical hot set or a learned predictor is needed.

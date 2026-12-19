@@ -857,6 +857,7 @@ private:
     bool devroute_predicted_ = false;
     std::vector<std::int32_t> devroute_prediction_;
     std::vector<std::int32_t> devroute_previous_;
+    std::vector<std::vector<std::int32_t>> devroute_history_;
     std::unique_ptr<PinnedHostBuffer> devroute_miss_word_;
     std::uint32_t* devroute_miss_word_host_ = nullptr;
     std::uint32_t* devroute_miss_word_device_ = nullptr;
@@ -1501,5 +1502,4 @@ bool pivot_experts_for_decode(cudaStream_t stream);
 void note_expert_request_begin();
 
 } // namespace ninfer::models::text_arch::execution
-
 

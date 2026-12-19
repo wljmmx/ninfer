@@ -6357,8 +6357,22 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             // route list too. The actual miss kernel still verifies only this step's real routes;
             // the extra candidates just spend seats from the same bank pool and raise coverage.
             std::vector<std::int32_t> prediction(route_ids, route_ids + values);
-            if (std::getenv("NINFER_DEVROUTE_UNION") != nullptr &&
-                !devroute_previous_.empty()) {
+            const char* union_n_env = std::getenv("NINFER_DEVROUTE_UNION_N");
+            if (union_n_env != nullptr && *union_n_env != '\0') {
+                const int union_n = std::max(1, std::atoi(union_n_env));
+                devroute_history_.emplace_back(route_ids, route_ids + values);
+                while (static_cast<int>(devroute_history_.size()) > union_n) {
+                    devroute_history_.erase(devroute_history_.begin());
+                }
+                for (const auto& old : devroute_history_) {
+                    if (&old == &devroute_history_.back()) { continue; }
+                    prediction.insert(prediction.end(), old.begin(), old.end());
+                }
+                std::sort(prediction.begin(), prediction.end());
+                prediction.erase(std::unique(prediction.begin(), prediction.end()),
+                                 prediction.end());
+            } else if (std::getenv("NINFER_DEVROUTE_UNION") != nullptr &&
+                       !devroute_previous_.empty()) {
                 prediction.insert(prediction.end(), devroute_previous_.begin(),
                                   devroute_previous_.end());
                 std::sort(prediction.begin(), prediction.end());
@@ -9042,7 +9056,6 @@ std::span<const std::int32_t> ExpertStream::devroute_miss_keys() const noexcept 
 }
 
 } // namespace ninfer::models::text_arch::execution
-
 
 
 
