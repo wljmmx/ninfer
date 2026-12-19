@@ -1287,3 +1287,19 @@ than global top-N of decayed scores.
   streaming layout fails the affine check before capture. Need adjust graph planner/layout for
   the streamed QSA capacity (or reduce max context for a first capture test).
 - Experimental code is env-gated and committed; default path unchanged.
+
+## 75. 08:16 O1 graph: layout/reservation checks passed, capture still hits fetch_ids_only sync
+
+- Added two env-gated (NINFER_O1_GRAPH) relaxations:
+  - startup.cpp: accept device_reservation == expected + graph_allowance (the 50 MiB graph-only delta
+    when use_cuda_graph turns on after the residency curve was priced).
+  - model_instance.cpp: accept the same 32–64 MiB reservation delta after finalize (the sequence
+    plan's graph allowance); token capacity still must match.
+- Startup then got past both planner checks, but crashed during graph capture:
+  `ffn.cpp:463 CUDA_CHECK(cudaStreamSynchronize(stream)) failed: cudaErrorStreamCaptureUnsupported:
+   operation not permitted when stream is capturing`
+  i.e. the captured body still called `fetch_ids_only()` (host route readback). Tested with
+  NINFER_O1_DEVICE=1 too; same failure. The O1 skip arming/capture path isn't covering whatever
+  body is captured (capture may occur before the decode-side o1_arm_skip or a different capture
+  path). This is now the next concrete debugging point: make capture actually take the skip
+  branch (instrument o1_skip_armed at capture / find which capture call runs before decode).

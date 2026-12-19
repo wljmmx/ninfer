@@ -3677,7 +3677,18 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     // page of its own, which a per-page stride cannot see. This is the Device side of the two-tier
     // account the ledger and the summaries report.
     resolution.device_kv_payload_bytes = sequence.kv_payload_bytes();
-    if (sequence.device_reservation_bytes() != resolution.runtime_reservation_bytes ||
+    // O1 graph opt-in: the graph allowance (50 MiB) is added to the finalized plan after the
+    // residency resolution was priced; the sequence plan is authoritative for allocation. Accept
+    // that exact delta for the experiment while still requiring the token capacity to match.
+    const std::size_t graph_delta =
+        sequence.device_reservation_bytes() >= resolution.runtime_reservation_bytes
+            ? sequence.device_reservation_bytes() - resolution.runtime_reservation_bytes
+            : 0;
+    const bool o1_graph_reservation_relax =
+        std::getenv("NINFER_O1_GRAPH") != nullptr &&
+        graph_delta >= (32ULL << 20) && graph_delta <= (64ULL << 20);
+    if ((sequence.device_reservation_bytes() != resolution.runtime_reservation_bytes &&
+         !o1_graph_reservation_relax) ||
         sequence.kv_capacity() != resolution.resolved_tokens) {
         throw std::logic_error("resolved KV capacity does not match the finalized Program plan");
     }

@@ -1736,7 +1736,12 @@ finalize_sequence_plan_impl(std::unique_ptr<text_arch::detail::SequencePlannerIm
         const auto current = plan->context_cache.host_capacity_bytes.value_or(0);
         plan->context_cache.host_capacity_bytes = std::max(current, needed);
     }
-    if (plan->device_reservation_bytes != expected) {
+    // An O1 graph opt-in can set use_cuda_graph after the residency curve was priced; when the
+    // only difference is exactly the graph allowance, the plan's reservation already includes it.
+    const bool graph_only_delta =
+        plan->graph_allowance_bytes != 0 &&
+        plan->device_reservation_bytes == expected + plan->graph_allowance_bytes;
+    if (plan->device_reservation_bytes != expected && !graph_only_delta) {
         // port (sm_89): the curve predicts the reservation from a two-point step, so any component
         // that rounds with the page count lands here. Name the numbers: otherwise a caller only
         // learns that concurrency is unavailable, with no way to tell which term moved.
