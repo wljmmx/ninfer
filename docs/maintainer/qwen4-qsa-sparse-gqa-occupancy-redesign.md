@@ -4393,3 +4393,170 @@ new；本轮 2 轮 + seed3 3 次重复）。所有 arm 8/8。
 5. `NINFER_QSA_TIER_DIRECT_GUARD` 只路由 `width>1`；`width==1` decode 若 slots < batch×513（例如
    vision c8 默认 4096）仍会在 direct 分支 overflow，需 +`SAFE_HOST_FALLBACK=1`（或 8192 slots）才正确。
    若要默认安全，应把该 guard/fallback 收编进默认路径（本轮按要求只 env-gated）。
+
+
+## 155. 262k prefill profile：dominant = QSA demand-paging upload（4.88 GB/chunk）；slot/group env 让 C=1 262k 2.53k→4.36k，C=8 262k 2.80k→4.69k
+
+结论：262k prefill 的主项**不是** sparse GQA kernel，而是 8192-slot 设备 slot 池太小：`tier_window_direct`
+的 selected-union 溢出后落到 demand 分组循环，组被 halving 到 32 queries 才放得进 8192 slots，于是每
+2048-token chunk 要 **upload 4.88 GB**（pinned host window → device slots，~369 ms）并把每层 2048
+query 的 sparse GQA 拆成 64 个 32-query 小 launch（160 ms）。FFN 是第二项（212 ms/chunk），indexer
+32 ms、prepare 5 ms、PLE apply 69 ms、dense mixer 30 ms。把 `NINFER_QSA_STREAM_SLOTS` 提到 65536
+（+ `NINFER_EXPERT_CACHE_MB=16000` 补 device 预算；leaf/coarse index 留 device）后，262k 时 guard 的
+union 上界 == slots → 回到 `tier_window_direct`（每层每 chunk 一次 resolve/upload/GQA），C=1 262k
+TTFT **1m43.4s → 59.7s**（aggregate prefill **2.53k → 4.36k**），QSA10/chunk **637 → 113 ms**；
+此时 chunk 已由与 context 无关的固定成本主导（FFN 241 + PLE 66 + ~90 ms 其它 ≈ 400 ms/chunk，
+即即使 QSA=0 的 ceiling ≈ 5.1k）。**7k 未达**；剩余 gap 在 FFN/PLE 固定成本，不在 QSA。另：快
+prefill 暴露出 `engine_core.h` 的 queue-drain 估计还按 1200 tok/s 定价 → C=8 同发 8 条 261k 会被
+submit 拒绝 6..8（HTTP 429）；加 `NINFER_QUEUE_PREFILL_RATE`（默认仍 1200）后 8/8。
+
+### (1) 方法 / 新增诊断（全部 env-gated，默认关）
+
+同 §154 recipe 的 C=1 臂先行（`--chars 870000` → prompt 260,038 tokens；`--prefill-chunk 1024
+--max-context 262144 --max-concurrency 8 --spec none`；`NINFER_QSA_HOST_TIER_WINDOW=524288
+NINFER_QSA_TIER_DIRECT_GUARD=1 NINFER_QSA_SAFE_HOST_FALLBACK=1`）。为逐层归因跑 eager
+（`--no-cuda-graph`；QSA_OP_TIMING 的 cudaEvent/cudaEventSynchronize 与 graph capture 不相容——
+capture 启动即 `cudaErrorStreamCaptureInvalidated`）。同配方 eager + OP_TIMING 的墙钟 103.69 s vs
+§154 graph 103.39 s → 事件/sync 诊断对 262k 的墙钟无偏（<0.5%）。
+
+- `NINFER_QSA_OP_TIMING=1`（已有）：每个 QSA layer 的 gpu `prep/idx/gqa/tail/total`。
+- `NINFER_QSA_HOST_TIER_STATS=1`（已有）：每组 `[qsa-host-batch] misses=… batches=…`。
+- **`NINFER_QSA_TIER_SPLIT=1`（本 commit 新增，qsa_layer.cpp 的 demand overflow 分组循环）**：每个
+  accepted 组前后各一对 cudaEvent，逐层累计 `gpu resolve / upload_span / gqa / between`（ms）和 host
+  墙钟（`host resolve/overflow_wait/upload/gqa`）。`upload_span` = resolve 结束 → upload kernel
+  结束（含 host `pin_blocks`+同步+launch）；`host upload` 是那段 host 墙钟。输出
+  `[qsa-tier-split] layer=… groups=… attempts=… overflows=… gpu … | host …`。
+- **`NINFER_QSA_TIER_GROUP0=N`（本 commit 新增，默认 256）**：分组循环的起始 query 组大小
+  （原硬编码 256，只会 halve、不会 grow）。
+
+### (2) 262k prefill 逐段数据（基线 recipe，C=1 eager + OP_TIMING）
+
+`[qsa-host-prepare]` 的 vis 分桶，每桶 ~2048-token chunk 的均值（ms；`QSA10` = 10 个 QSA layer 的 gpu
+total 之和；`chunk`/`mixer`/`ffn` = 第 8 节 `[layer]`/`[mixer]`/`[ffn]` 的 8-layer 窗合计 ×5）：
+
+| vis tokens | chunk | QSA10 | qsa layer prep / idx / gqa / total | demand groups/layer | misses/chunk | upload/chunk |
+|---|---:|---:|---|---:|---:|---:|
+| 16k–64k | 479 | 267 | 0.47 / 2.04 / 24.21 / 26.72 | 23.7 | 330,747 | 56 |
+| 64k–131k | 763 | 446 | 0.47 / 2.60 / 41.51 / 44.58 | 51.3 | 1,188,510 | 195 |
+| 131k–196k | 880 | 558 | 0.47 / 2.93 / 52.37 / 55.77 | 59.8 | 1,810,386 | 298 |
+| **196k–262k** | **1019** | **637** | **0.48 / 3.18 / 60.00 / 63.67** | **68.8** | **2,241,645** | **369** |
+
+deep chunk 的组成：`[mixer]` 736（= QSA 637 + dense/GDN ~30 + PLE apply 69）+ `[ffn]` 212
+（5.3 ms/layer；FFN 的 host 分项 route 2.6–6.7 / ensure 1.8–4.5）+ 未归 ~70。
+
+`NINFER_QSA_TIER_SPLIT=1` 的 deep 分项（全部为每 QSA layer 均值；10 层 = ×10）：
+
+| ms/layer | resolve | upload_span | gqa | between |
+|---|---:|---:|---:|---:|
+| GPU 事件 | **4.70** | **36.92** | **15.97** | 0.11 |
+
+host 墙钟（同 run）：`resolve 0.22 | overflow_wait 53.7 | upload(pin/sync/launch) 1.95 | gqa 0.93`
+ms/layer。每组统计：**68.8 accepted 组/layer，attempts 71.9，overflows 3.1** → 组大小 ~32
+（256→128→64→32 才放得进 8192 slots）。**misses 2,241,645 blocks/chunk × 2176 B = 4.88 GB/chunk**；
+upload_span − host upload ≈ 35 ms/layer → **~13.9 GB/s = PCIe 上限**（host window 524288 已覆盖全部
+block，`pin_blocks` 基本只是 slot 查表：host upload 仅 1.95 ms/layer）。4.88 GB = 当前可见集
+65,536 blocks×2176 B=142 MB 的 **34×** → 8192 slots 只能装 ~1.6 个 32-query 组的 union，组间重复上传。
+
+⇒ **dominant = QSA host-tier demand-paging 的 pinned-window→device-slot upload**（369 ms/chunk
+gpu，host 同步后整段 gqa span ~600 ms）；其次 sparse GQA 160 ms（其中大半是 32-query 小 launch 的
+占用损失，见 (4)：同样 2048 query 一次 launch 只要 57 ms/chunk）、FFN 212 ms、indexer 32 ms、
+PLE 69 ms、dense mixer 30 ms。**不是** FFN/host-leg expert upload，也不是 indexer refine。
+
+### (3) 改动（env-gated；默认路径逐字节不变）
+
+- `qsa_layer.cpp`：`NINFER_QSA_TIER_SPLIT`（诊断）+ `NINFER_QSA_TIER_GROUP0`（起始组大小，默认
+  256）。都在 `tier_window_direct` 失败后的 demand overflow 分支内；默认 env unset 时行为不变
+  （只多一个 static env 读取）。未动 `expert_stream.h` / `host_expert_residency.h` / 默认值。
+- `engine_core.h`：`NINFER_QUEUE_PREFILL_RATE`（默认/空 = 1200，原常量）——只替换 queue-drain
+  ceiling 与 pending-deadline extension 的 prefill 速率估计；不改 admission/deadline 的其他判定。
+  原因：8 × 261k / 1200 = 1744 s > 900 s ceiling → 同时提交 8 条时 6..8 全被 HTTP 429 拒；但
+  5 条 accepted 的实测 aggregate prefills 4.57k → 真实 drain ~5 min。设 4000 后 8/8。
+- 没有新增 slot 自动扩容：`NINFER_QSA_STREAM_SLOTS` 本来就是旋钮，本次只是量出最优组合。
+
+### (4) 已有 slot/EC 旋钮 A/B（C=1 262k，eager + OP_TIMING，prompt 260,038，max_new 8）
+
+| arm | slots | EC MiB | TTFT | QSA10@deep | deep QSA layer prep/idx/gqa | misses/chunk | chunk@deep | free_after MiB |
+|---|---:|---:|---:|---:|---|---:|---:|---:|
+| 基线 | 8192 | 17000 | 1m43.4 | 637 | 0.48 / 3.18 / 60.00 | 2.24M | 1019 | 454.4 |
+| slot16k | 16384 | 17000 | 1m22.3 | 470 | 0.51 / 3.19 / 43.33 | 1.33M | 795 | 238.9 |
+| slot32k+ec | 32768 | 16000 | 1m05.9 | 230 | 0.50 / 3.19 / 19.28 | 0.47M | 623 | 937.3 |
+| **slot64k+ec+group** | **65536** | **16000** | **59.7** | **113** | 2.79 / 3.22 / 5.73 | direct | **464** | 255.6 |
+| 对照 leaf/coarse host | 32768 | 17000 | 1m47.3 | — | idx **47.0** / layer | 0.47M | 1018 | 742.5 |
+
+- `NINFER_QSA_INDEX_LEAF_HOST=1`（+ coarse host）腾 ~780 MiB 但把 indexer refine 的 leaf 读改走
+  PCIe → idx 3.2→**47 ms/layer**（+440 ms/chunk）→ 比省的 upload 还多（wall 106–107 s），**不要用**。
+  slots 16384 及以下 leaf 留 device 就放得下；32768/65536 用 `NINFER_EXPERT_CACHE_MB=16000`
+  （17000→16000，约 +1 GiB device）来补。
+- slots 65536 时 262k 内 `union_bound = batch * min(visible_blocks, width*513) = visible_blocks ≤
+  65536 = n_slots` → GUARD 不再强制 demand → 回到 **`tier_window_direct`**：每层每 chunk 一次
+  resolve + upload_missed_window + 一次 2048-query GQA。所以 gqa 5.73 ms/layer（60→5.7），而
+  `prep` 0.48→2.79 ms/layer：direct 分支对整个 `total_rows×visible_blocks`（8×65536）做 `pin_blocks`
+  epoch 标记（host ~2.3 ms/layer，~25 ms/chunk）。
+- 再加 **`NINFER_QSA_NO_TIER_WINDOW_DIRECT=1`** 强制走 demand（`NINFER_QSA_TIER_GROUP0=2048` 让整 chunk 一组，
+  slots 65536 放得下 union ≤ visible_blocks）；C=1 262k **TTFT 56.9 s**（wall 57.07），QSA10 deep
+  **90 ms/chunk**（prep 0.45 / idx 3.10 / gqa 5.45 ms/layer），miss 仅 **~5k blocks/chunk**（上一 chunk 的
+  union 还留在 slots 里），并省掉 direct 的 total_rows×visible_blocks=8×65536 `pin_blocks`。
+  ⇒ 最优 C=1 组合 = `slots=65536 ec=16000 group0=2048 NO_TIER_WINDOW_DIRECT=1`：**4.57k**。C=8 的 8/8
+  446.76 s 结果**未带**这个 env（走 direct 分支），带它预计再省 ~20 ms/chunk（未重跑 C=8）。
+- `NINFER_EXPERT_CACHE_MB=16000` 的 prefill 影响：FFN 在 `PREFILL_HOST_FULL` 下走 host arena，
+  `[ffn]` deep 从 212→241 ms（[layer] host 归因把 QSA 变快后露出的其它等待移进 ffn.route；不是
+  FFN 变慢的证据）；slot64k 后 chunk = mixer 156 + ffn 241 + ~67 其它。固定成本 ≈ 400 ms/chunk →
+  ceiling ≈ 5.1k，**7k 还差 ~1.6×**，要动 FFN/PLE（下一步）。
+
+### (5) C=8 × 262k 真测（新 recipe，graph）
+
+新 recipe = §154 recipe + `NINFER_QSA_STREAM_SLOTS=65536 NINFER_EXPERT_CACHE_MB=16000 NINFER_QSA_TIER_GROUP0=2048 NINFER_QUEUE_PREFILL_RATE=4000`（C=8 `-Chars 875000 -MaxNew 16 --cuda-graph --max-context 262144 --max-concurrency 8 --prefill-chunk 1024`；每 lane prompt 261,440–261,946，sum 2,093,674）。
+
+| arm | wall | TTFT | per-request prefill | aggregate prefill | ok |
+|---|---:|---|---:|---:|---:|
+| §154 baseline（slots8192 / ec17000） | 748.34 s | 12m20.6–12m28.1 | 2.77–2.84k | 2,798 | 8/8 |
+| **新 recipe** | **446.76 s** | **7m21.2–7m26.5** | **4.56–4.72k** | **4,686** | **8/8** |
+
+- 墙钟 −40%，aggregate 2.80k→4.69k（+68%），TTFT −40%。8/8、server alive；无 `unable to reserve pin batch slots`、`cudaErrorIllegalAddress`、`CUDA_CHECK`、`[hl-graph] host-tier window` fallback；`n_slots=65536 slots_total_mib=1360.0`，`free_after_mib=262.4`，`[graph] capture measured +79.9 MiB`（allowance 96）→ graph 后 ~182.5 MiB；`req#… done` 的 `prefill 4.56k–4.72k tok/s` 与 TTFT 一致。
+- 同 env 但**没有** `NINFER_QUEUE_PREFILL_RATE` 的第一次 run：5/8 成功，3 条在 submit 时 HTTP 429 `inference request queue is full`（`engine_core.h` 的 queue-drain ceiling：8×261k/1200=1744 s > 900 s；5 条 accepted 实测 aggregate=1,308,614/286.43=**4.57k**、TTFT 4m43.7–4m46.1 → 真 drain ~7.6 min）。加 `NINFER_QUEUE_PREFILL_RATE=4000`（env-gated，默认 1200 不变）后 8/8。
+- C=8 4k chars / 24 new graph（同 new env）：8/8，wall 5.43 s；reasoning sha 前 8 = `83349930 fa7111e2 95327eb9 8cc31ed0 2bed1a55 1f6d7d83 47bdc748 83349930`，全部落在 §154 的 11-outcome 合法池（§154 graph1 同排），无新 outcome、无 NaN/截断。
+- decode 未评测：16 new 太短（与 §154 一致）；稳态 C=8 decode 与 `NINFER_EXPERT_CACHE_MB=16000` 对 decode 的影响未测。
+
+### (6) 正确性
+
+- 24-id canonical（no env、单独 `ninfer.exe`、gate prompt 前 400 字符、fp8、max-context 1024）：
+  `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`
+  = §154 golden（`pref262_gate_24id.log`）。
+- PPL canonical（no env）：`overall 1441 0.161607 1.175399` = §154 golden（`pref262_gate_ppl.log`）。
+- greedy 4k chars / 64 new · C=1 · graph · 同 recipe A/B（`pref262_g64_base/new.wave`）：base
+  reasoning_sha256 `4bc1b213d8d8…`，new env 同 hash **逐字节一致**；两者都是 §148 的 canonical
+  4k/64 outcome（7471bf37 / 4bc1b213）；prompt_tokens 1255，finish=length。
+- C=8 4k/24 outcome 池见 (5)。24-id/PPL 走 no-env 普通路径（不被新 env 覆盖），本轮证明 no-env
+  golden 未动 + 4k/64 C=1 在 new env 下 == base；C=8 streamed 的数值门禁仍是 §154 的 outcome 池级。
+
+### (7) 复现 / 文件
+
+- 脚本（.temp/qsa_stream，未跟踪）：`pref262_run.ps1`（§152/153/154 c8 配方 + `-ExtraEnv`）、
+  `pref262_hash.ps1`、`pref262_analyze.py`、`pref262_split_analyze.py`、`pref262_gates.py`、
+  `pref262_build.bat`。
+- 日志：`pref262_c1_timing_eager.err`（基线逐层 OP_TIMING）、`pref262_c1_tiersplit.err`
+  （TIER_SPLIT）、`pref262_c1_slots16k.err`、`pref262_c1_slots32k_ec16.err`、
+  `pref262_c1_slots64k_g2048.err`、`pref262_c1_slots32k.err`（leaf/coarse host 对照）、
+  `pref262_c1_slots32k_op.err`、`pref262_c8_4k_slots64.*`、`pref262_c8_262k_slots64.*`（5/8，429）、
+  `pref262_c8_262k_slots64_r8.*`（8/8）、gate 日志。
+- 复现（C=1）：`powershell -File .temp\qsa_stream\pref262_run.ps1 -Name <n> -Lanes 1 -Chars 870000
+  -MaxNew 8 -Ready 400 -Timeout 2400 -NoGraph -ExtraEnv
+  'NINFER_QSA_STREAM_SLOTS=65536;NINFER_EXPERT_CACHE_MB=16000;NINFER_QSA_TIER_GROUP0=2048'`。
+- C=8 262k：同脚本 `-Lanes 8 -Chars 875000 -MaxNew 16`（graph 开）+ 同一 ExtraEnv +
+  `NINFER_QUEUE_PREFILL_RATE=4000`。
+- 本 commit 改动：`qsa_layer.cpp`（TIER_SPLIT / TIER_GROUP0）、`engine_core.h`
+  （NINFER_QUEUE_PREFILL_RATE）+ 本文档。
+
+### (8) 未过 / 后续
+
+1. **7k 未达**：C=1 4.36k、C=8 见 (5)。chunk 剩余固定成本 FFN 241 + PLE 66 + ~90 ms；不降 FFN/PLE
+   无法到 7k。
+2. `NINFER_EXPERT_CACHE_MB=16000` 对 **decode** 的影响未测（17000→16000 只影响 device expert
+   pool；host-leg 静态 seat 走 mapped host，但 device core 少 1 GiB）。需 A/B 64-new decode 再决定。
+3. slots 65536 的 C=8 262k 已测（见 5）；1M（>262k）时 `visible_blocks>65536` → GUARD 重新触发
+   demand → 此时 `NINFER_QSA_TIER_GROUP0=2048` 让整 chunk 作为一组（union ≤ visible_blocks ≤
+   slots 只到 262k；1M 需 group halving 回 128/…）。1M 未测。
+4. `tier_window_direct` 的 `pin_blocks` 全 visible-prefix 标记在「window==n_blocks」下可省：
+   prep 2.79→~0.5 ms/layer（~25 ms/chunk）。本轮用 `NINFER_QSA_NO_TIER_WINDOW_DIRECT=1` +
+   `NINFER_QSA_TIER_GROUP0=2048` 的 demand 分支绕开了它（C=1 57.07 vs 59.95 s，见 4）；默认 direct
+   分支本身没改。

@@ -298,10 +298,10 @@ public:
             // of waiting, then 503 while the engine was healthy). Refuse it now as Overloaded.
             {
                 double queued_seconds =
-                    static_cast<double>(prompt_summary.prompt_tokens) / kPrefillTokensPerSecond;
+                    static_cast<double>(prompt_summary.prompt_tokens) / prefill_tokens_per_second();
                 for (const auto& queued : pending_) {
                     queued_seconds += static_cast<double>(queued->prompt_summary.prompt_tokens) /
-                                      kPrefillTokensPerSecond;
+                                      prefill_tokens_per_second();
                 }
                 if (queued_seconds > kQueueDrainCeilingSeconds) {
                     throw RequestError(RequestErrorKind::Overloaded,
@@ -1470,6 +1470,22 @@ private:
     // towards). The ceiling matches the 15-minute bound the deadline logic already enforces.
     static constexpr double kPrefillTokensPerSecond   = 1200.0;
     static constexpr double kQueueDrainCeilingSeconds = 900.0;
+    // NINFER_QUEUE_PREFILL_RATE: the queue-drain ceiling and the pending-deadline extension price
+    // long prefills at 1200 tok/s (the measured 95k rate, conservative). After the QSA host-tier
+    // slot fix the measured 262k C=8 aggregate prefill is ~4.4k-5k tok/s, so 8 simultaneous
+    // 261k-token submissions price at 8*261k/1200 = 1744 s > the 900 s ceiling and requests 6..8
+    // are rejected at submit with HTTP 429 although the queue drains in ~5 min. The opt-in env
+    // raises only this estimate (default/empty keeps 1200 exactly); it does not change admission,
+    // deadlines, or any scheduling decision other than the overload refusal.
+    static double prefill_tokens_per_second() {
+        static const double rate = [] {
+            const char* value = std::getenv("NINFER_QUEUE_PREFILL_RATE");
+            if (value == nullptr || *value == '\0') return 1200.0;
+            const double parsed = std::strtod(value, nullptr);
+            return parsed > 0.0 ? parsed : 1200.0;
+        }();
+        return rate;
+    }
 
     // How recently a request must have finished for the queue to count as "moving". Five seconds is
     // several service windows on this box (a 400-token request at 4 lanes finishes in ~2 s), so a
@@ -1496,7 +1512,7 @@ private:
             const auto& other = slots_[lane];
             if (!other || !other->sequence) { continue; }
             const std::uint32_t left = instance_.program->prefill_remaining(lane);
-            lane_ahead += left != 0 ? static_cast<double>(left) / kPrefillTokensPerSecond
+            lane_ahead += left != 0 ? static_cast<double>(left) / prefill_tokens_per_second()
                                     : kDecodingLaneSeconds;
         }
         if (lane_ahead < 1.0 && pending_.empty()) { return; }
@@ -1523,7 +1539,7 @@ private:
         for (auto& request : pending_) {
             const double ahead = lane_ahead + queued_ahead;
             queued_ahead += static_cast<double>(request->prompt_summary.prompt_tokens) /
-                            kPrefillTokensPerSecond;
+                            prefill_tokens_per_second();
             if (request->queue_extensions >= kMaxQueueExtensions) { continue; }
             if (ahead < 1.0) { continue; }
             // 1.5x the remaining work, with a 30 s floor: a request that is about to be admitted

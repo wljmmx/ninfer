@@ -734,7 +734,49 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                             // whenever the resolver still overflows. Each accepted group is
                             // uploaded and consumed by sparse GQA immediately, so the next group
                             // may evict its slots.
-                            std::int32_t group = 256;
+                            // NINFER_QSA_TIER_SPLIT=1 (diagnostic, default off): attribute the
+                            // group-halving demand loop to its four pieces. Two GPU event pairs
+                            // per accepted group give the device span of resolve, upload and
+                            // sparse GQA separately; the host clock around each call says how
+                            // much of that span is host pin/sync work (the stream is drained at
+                            // every resolver check, so host time is not hidden inside a launch).
+                            static const bool tier_split_timing = [] {
+                                const char* v = std::getenv("NINFER_QSA_TIER_SPLIT");
+                                return v != nullptr && *v != '\0' &&
+                                       std::strtol(v, nullptr, 10) != 0;
+                            }();
+                            struct TierSplitPair {
+                                int kind;  // 0=resolve, 1=upload span, 2=gqa
+                                int a, b;  // indices into split_ev
+                            };
+                            std::vector<cudaEvent_t> split_ev;
+                            std::vector<TierSplitPair> split_pairs;
+                            double split_h[4] = {0.0, 0.0, 0.0, 0.0};  // host resolve/overflow/upload/gqa
+                            int split_attempts = 0, split_overflows = 0, split_groups = 0;
+                            const auto split_host_now = [] { return std::chrono::steady_clock::now(); };
+                            const auto split_host_ms = [](auto a, auto b) {
+                                return std::chrono::duration<double, std::milli>(b - a).count();
+                            };
+                            const auto split_record = [&]() {
+                                cudaEvent_t e = nullptr;
+                                (void)cudaEventCreate(&e);
+                                split_ev.push_back(e);
+                                (void)cudaEventRecord(e, s);
+                                return static_cast<int>(split_ev.size()) - 1;
+                            };
+                            // NINFER_QSA_TIER_GROUP0 (env-gated, default 256 = the historical start):
+                            // the overflow loop starts at this query-group size and halves on a
+                            // resolver overflow. A larger device slot pool (NINFER_QSA_STREAM_SLOTS)
+                            // can hold a whole larger group's selection union; starting at 256 then
+                            // never grows back up, so a bigger start is the only way to exploit it.
+                            static const std::int32_t tier_group0 = [] {
+                                const char* v = std::getenv("NINFER_QSA_TIER_GROUP0");
+                                if (v == nullptr || *v == '\0') return std::int32_t(256);
+                                const long parsed = std::strtol(v, nullptr, 10);
+                                if (parsed <= 0) return std::int32_t(256);
+                                return static_cast<std::int32_t>(std::min<long>(parsed, 1L << 20));
+                            }();
+                            std::int32_t group = tier_group0;
                             for (int sb = 0; sb < batch; ++sb) {
                                 for (std::int32_t t0 = 0; t0 < width;) {
                                     const std::int32_t len = std::min(group, width - t0);
@@ -755,6 +797,9 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                                                             .slice(0, t0, len);
                                     ops::QsaBatchView sub_batch{pos_sub, valid_sub, rows_sub};
                                     ops::QsaBlockSelection sub_selected{ids_sub, counts_sub};
+                                    const int ev_r0 =
+                                        tier_split_timing ? (++split_attempts, split_record()) : -1;
+                                    const auto h_r0 = split_host_now();
                                     ops::detail::qsa::kv_stream_resolve_qsa_serial(
                                         stream_layer->state->map(),
                                         static_cast<const std::int32_t*>(ids_sub.data),
@@ -763,8 +808,15 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                                         static_cast<const std::int32_t*>(valid_sub.data),
                                         static_cast<const std::int32_t*>(rows_sub.data), len, 1,
                                         stream_runtime->blocks_per_row(), selection_blocks, s);
-                                    if (ops::detail::qsa::kv_stream_resolver_overflow(
-                                            *stream_layer->state, s)) {
+                                    split_h[0] += split_host_ms(h_r0, split_host_now());
+                                    if (tier_split_timing)
+                                        split_pairs.push_back({0, ev_r0, split_record()});
+                                    const auto h_o0 = split_host_now();
+                                    const bool split_overflow = ops::detail::qsa::kv_stream_resolver_overflow(
+                                        *stream_layer->state, s);
+                                    split_h[1] += split_host_ms(h_o0, split_host_now());
+                                    if (split_overflow) {
+                                        if (tier_split_timing) ++split_overflows;
                                         // The previous floor of 64 queries still overflowed off
                                         // the 8192-slot pool at a 133,938-token console context
                                         // (prefill columns=1947, layers/19 -> HTTP 500). A
@@ -781,13 +833,54 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                                         group = std::max<std::int32_t>(1, len / 2);
                                         continue;
                                     }
+                                    const int ev_u0 = tier_split_timing ? split_record() : -1;
+                                    const auto h_u0 = split_host_now();
                                     ops::detail::qsa::kv_stream_upload_missed_batch(
                                         *stream_layer->state, *stream_layer->host_tier, s);
+                                    split_h[2] += split_host_ms(h_u0, split_host_now());
+                                    if (tier_split_timing)
+                                        split_pairs.push_back(
+                                            {1, ev_u0, split_record()});
+                                    const int ev_g0 = tier_split_timing ? split_record() : -1;
+                                    const auto h_g0 = split_host_now();
                                     ops::qsa_sparse_gqa_streamed(
                                         q_sub, gate_sub, stream_gqa, sub_batch, sub_selected,
                                         gqa_envelope, work_, out_sub, execution);
+                                    split_h[3] += split_host_ms(h_g0, split_host_now());
+                                    if (tier_split_timing) {
+                                        ++split_groups;
+                                        split_pairs.push_back({2, ev_g0, split_record()});
+                                    }
                                     t0 += len;
                                 }
+                            }
+                            if (tier_split_timing && !split_pairs.empty()) {
+                                (void)cudaStreamSynchronize(s);
+                                double split_gpu[4] = {0.0, 0.0, 0.0, 0.0};
+                                int prev_gqa_end = -1;
+                                for (const auto& pair : split_pairs) {
+                                    float ms = 0.0f;
+                                    if (cudaEventElapsedTime(&ms, split_ev[pair.a],
+                                                             split_ev[pair.b]) == cudaSuccess)
+                                        split_gpu[pair.kind] += static_cast<double>(ms);
+                                    if (pair.kind == 0 && prev_gqa_end >= 0) {
+                                        float gap = 0.0f;
+                                        if (cudaEventElapsedTime(&gap, split_ev[prev_gqa_end],
+                                                                 split_ev[pair.a]) == cudaSuccess)
+                                            split_gpu[3] += static_cast<double>(gap);
+                                    }
+                                    if (pair.kind == 2) prev_gqa_end = pair.b;
+                                }
+                                std::fprintf(
+                                    stderr,
+                                    "[qsa-tier-split] layer=%d groups=%d attempts=%d overflows=%d "
+                                    "gpu resolve=%.2f upload_span=%.2f gqa=%.2f between=%.2f ms | "
+                                    "host resolve=%.2f overflow_wait=%.2f upload=%.2f gqa=%.2f ms\n",
+                                    fidx, split_groups, split_attempts, split_overflows,
+                                    split_gpu[0], split_gpu[1], split_gpu[2], split_gpu[3],
+                                    split_h[0], split_h[1], split_h[2], split_h[3]);
+                                std::fflush(stderr);
+                                for (auto e : split_ev) (void)cudaEventDestroy(e);
                             }
                             gqa_done = true;
                         }
