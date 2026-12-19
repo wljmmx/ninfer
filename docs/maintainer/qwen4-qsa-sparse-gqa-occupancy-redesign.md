@@ -1545,3 +1545,15 @@ layer.hpp:413-453 (THE DOORBELL), graph.hpp:9-25, docs/DETAILS.md.
   unless a Strata-style doorbell overlaps it.
 - Next: implement doorbell buffers/kernels and a partial-cache graph; CPU kernel compute is no
   longer the main issue.
+
+## 93. 09:32 forced-8 CPU path STAGE_TIMING: host_submit 150–158ms, compute only ~13ms/token
+
+- NINFER_STAGE_TIMING=1, FORCE=8, SPLIT_FAST=1, 12k+16:
+  - `[stage] round: host_submit=150–158ms gpu_span=150–158ms wait=0.3–0.6ms`
+  - decode7.3, TTFT11.5
+- CPU kernel compute ~41us/expert => 8×40×41us≈13ms/token; the remaining ~140ms/token is CPU
+  path dispatch / per-layer worker barriers / quantisation / copies in host_submit. GPU waits on
+  the host because there is no doorbell overlap.
+- Confirms doorbell is essential: without it, even an ideal 41us/expert CPU kernel is buried by
+  host-side per-layer dispatch; a doorbell must publish x_f/ids mid-graph and let host serve CPU
+  misses while GPU waits on a mapped flag.
