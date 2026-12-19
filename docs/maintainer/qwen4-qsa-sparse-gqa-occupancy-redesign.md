@@ -3303,3 +3303,28 @@ Run (graph-doorbell, 12 new, no-policy): no hang, `[poolupload] gen=1..3 uploade
 Next: (a) add the byte-equality probe (slot address from cache slot_offset + compare with the
 artifact entry image), (b) extend the mirror/upload to all 40 layers x 3 runs (ring of mirrors or
 one mirror per layer; service loop handles all), then re-check state/token.
+
+## 137. 22:55 all-layer seat+upload (40 layers x 3 runs): runs in 2.24 s but warmup step 2 now differs (4777 vs 1066) -> the extended path is not yet equivalent to eager; next = per-layer bisect
+
+Changes: seat mirror/services generalized from layer0/gate to all 40 layers x 3 runs.
+- `seat_mirror_` is now 120 regions (kSeatMirrorCount = 40*3) of kSeatMirrorWords = 4+2*256+2048
+  words (mapped host/device); each (layer_slot, run) has its own gen/done_gen/set_size/free_count
+  + set + slots + free list.
+- `seat_upload_streams_[40]` (registered in admit_seed for every layer: gate bank / 3) and
+  `seat_upload_previous_[120]` (per layer_slot*3+run). seat_upload_loop scans all 120 gen words,
+  runs split_seat_host_upload for each changed region (role = Gate/Up/Down by run index), raises
+  done_gen. admit_launch now publishes all 3 mirrors and waits on all 3 done_gens for every MoE
+  layer.
+- `[poolupload] idx=.. gen=.. uploaded=N` lines (~256 per request); the host side did real
+  uploads for many layers at gen=1 (first graph step after the rearm seed).
+
+Result (graph-doorbell, 12 new, no-policy, NINFER_POOL_ADMIT=1 POOL_SEAT=1 POOL_UPLOAD=1):
+- run wall 2.24 s (no hang);
+- **warmup step 2 token changed: 4777 (was 1066, baseline 1066)**; step3 1018, steps 4-8 match
+  baseline again, step9 279 as before; hash still ff8d... (48 chars).
+So enabling seat+upload for ALL layers changed the step-2 result -> the generalized path is not
+yet equivalent to eager ensure_split (with only layer0/gate enabled step2 used to stay 1066).
+Next: per-layer bisect (enable seat/upload for layers [0..k) via an env slice) to find the first
+layer that flips token 2, then inspect its seat/upload state (shadow vs host rule, ready bits,
+uploaded key set) the same way as before. Also still to do: explicit "slot bytes == artifact"
+probe.

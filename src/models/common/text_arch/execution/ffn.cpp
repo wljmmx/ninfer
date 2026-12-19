@@ -1843,9 +1843,10 @@ public:
                 }
                 shadow.slots[r] = host_slots;
                 shadow.free_slots[r] = host_free;
-                if (layer == 0 && r == 0) {
-                    seat_upload_stream_ = &stream;
-                    seat_upload_previous_ = host_slots;
+                const std::size_t layer_slot = static_cast<std::size_t>(layer) / 3;
+                if (layer_slot < 40) {
+                    seat_upload_streams_[layer_slot] = &stream;
+                    seat_upload_previous_[layer_slot * 3 + static_cast<std::size_t>(r)] = host_slots;
                 }
             }
             core::copy_bytes(entry->runs[r].set, staging.data(), run_bytes,
@@ -1919,15 +1920,27 @@ public:
                 ops::moe_pool_seat(state, stream);
                 expert_stream.expand_split_from_device(kRoles[r], entry->runs[r].placement, stream);
             }
-            if (seat_upload_active_ && layer == 0 && std::getenv("NINFER_POOL_UPLOAD") != nullptr) {
-                auto* const mirror_dev = static_cast<std::uint32_t*>(seat_mirror_.dev);
-                ops::moe_pool_seat_publish_mirror(entry->runs[0].set, entry->runs[0].size,
-                                                  entry->runs[0].slots, entry->runs[0].free_slots,
-                                                  entry->runs[0].free_count, mirror_dev,
-                                                  entry->count, entry->runs[0].free_capacity,
-                                                  stream);
-                ops::moe_doorbell_graph_wait(reinterpret_cast<const void*>(mirror_dev),
-                                             reinterpret_cast<const void*>(mirror_dev + 1), stream);
+            if (seat_upload_active_ && std::getenv("NINFER_POOL_UPLOAD") != nullptr) {
+                const std::size_t layer_slot = static_cast<std::size_t>(layer) / 3;
+                if (layer_slot < 40) {
+                    auto* const mirrors = static_cast<std::uint32_t*>(seat_mirror_.dev);
+                    for (int r = 0; r < 3; ++r) {
+                        auto* const m =
+                            mirrors + (layer_slot * 3 + static_cast<std::size_t>(r)) *
+                                          kSeatMirrorWords;
+                        ops::moe_pool_seat_publish_mirror(
+                            entry->runs[r].set, entry->runs[r].size, entry->runs[r].slots,
+                            entry->runs[r].free_slots, entry->runs[r].free_count, m, entry->count,
+                            entry->runs[r].free_capacity, stream);
+                    }
+                    for (int r = 0; r < 3; ++r) {
+                        auto* const m =
+                            mirrors + (layer_slot * 3 + static_cast<std::size_t>(r)) *
+                                          kSeatMirrorWords;
+                        ops::moe_doorbell_graph_wait(reinterpret_cast<const void*>(m),
+                                                     reinterpret_cast<const void*>(m + 1), stream);
+                    }
+                }
             }
         }
     }
@@ -2253,42 +2266,50 @@ private:
     // uploads the changed experts' bytes on a side stream and raises done_gen, which the captured
     // wait kernel (moe_doorbell_graph_wait) spins on before the routed GEMM reads the slot.
     void seat_upload_loop() {
-        auto* mirror = static_cast<std::uint32_t*>(seat_mirror_.host);
-        auto* gen_word = reinterpret_cast<volatile std::uint32_t*>(mirror);
-        std::uint32_t last_gen = 0;
+        auto* const mirrors = static_cast<std::uint32_t*>(seat_mirror_.host);
+        std::vector<std::uint32_t> last_gen(kSeatMirrorCount, 0);
         std::uint64_t spins = 0;
         for (;;) {
-            const std::uint32_t gen = *gen_word;
-            if (gen == last_gen) {
+            bool worked = false;
+            for (std::size_t idx = 0; idx < kSeatMirrorCount; ++idx) {
+                auto* const m = mirrors + idx * kSeatMirrorWords;
+                auto* const gen_word = reinterpret_cast<volatile std::uint32_t*>(m);
+                const std::uint32_t gen = *gen_word;
+                if (gen == last_gen[idx]) { continue; }
+                std::atomic_thread_fence(std::memory_order_acquire);
+                last_gen[idx] = gen;
+                worked = true;
+                const std::size_t layer_slot = idx / 3;
+                const std::size_t run = idx % 3;
+                ExpertStream* const es = seat_upload_streams_[layer_slot];
+                if (es == nullptr) { m[1] = gen; continue; }
+                try {
+                    const auto* mslots = reinterpret_cast<const std::int32_t*>(m + 4 + 256);
+                    const auto* mfree = m + 4 + 2 * 256;
+                    const ExpertMatrixRole role =
+                        run == 0 ? ExpertMatrixRole::Gate
+                                 : (run == 1 ? ExpertMatrixRole::Up : ExpertMatrixRole::Down);
+                    const std::size_t uploaded = es->split_seat_host_upload(
+                        role, mslots, mfree, m[3], seat_upload_previous_[idx],
+                        seat_upload_side_stream_);
+                    if (std::getenv("NINFER_O1_DEBUG") != nullptr && uploaded != 0) {
+                        std::fprintf(stderr, "[poolupload] idx=%zu gen=%u uploaded=%zu\n", idx, gen,
+                                     uploaded);
+                        std::fflush(stderr);
+                    }
+                } catch (const std::exception& error) {
+                    record_failure((std::string("pool upload service: ") + error.what()).c_str());
+                } catch (...) {
+                    record_failure("pool upload service: unknown failure");
+                }
+                std::atomic_thread_fence(std::memory_order_release);
+                m[1] = gen; // done_gen
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+            }
+            if (!worked) {
                 _mm_pause();
                 if ((++spins & 0xffU) == 0U) { std::this_thread::yield(); }
-                continue;
             }
-            std::atomic_thread_fence(std::memory_order_acquire);
-            last_gen = gen;
-            ExpertStream* const es = seat_upload_stream_;
-            if (es == nullptr) { continue; }
-            try {
-                const std::uint32_t count = 256;
-                const std::uint32_t fcount = mirror[3];
-                const auto* mslots = reinterpret_cast<const std::int32_t*>(mirror + 4 + count);
-                const auto* mfree = reinterpret_cast<const std::uint32_t*>(mirror + 4 + 2 * count);
-                std::size_t uploaded = es->split_seat_host_upload(
-                    ExpertMatrixRole::Gate, mslots, mfree, fcount, seat_upload_previous_,
-                    seat_upload_side_stream_);
-                if (std::getenv("NINFER_O1_DEBUG") != nullptr) {
-                    std::fprintf(stderr, "[poolupload] gen=%u free=%u uploaded=%zu\n", gen, fcount,
-                                 uploaded);
-                    std::fflush(stderr);
-                }
-            } catch (const std::exception& error) {
-                record_failure((std::string("pool upload service: ") + error.what()).c_str());
-            } catch (...) {
-                record_failure("pool upload service: unknown failure");
-            }
-            std::atomic_thread_fence(std::memory_order_release);
-            mirror[1] = gen; // done_gen
-            std::atomic_thread_fence(std::memory_order_seq_cst);
         }
     }
 
@@ -2355,7 +2376,10 @@ private:
         seat_upload_active_ = graph_enabled_ && upload_env != nullptr && upload_env[0] != '\0' &&
                               upload_env[0] != '0';
         if (seat_upload_active_) {
-            seat_mirror_ = alloc_mapped((4 + 2 * 256 + 2048) * sizeof(std::uint32_t), "seat mirror");
+            seat_mirror_ = alloc_mapped(kSeatMirrorWords * kSeatMirrorCount * sizeof(std::uint32_t),
+                                        "seat mirrors");
+            seat_upload_streams_.assign(40, nullptr);
+            seat_upload_previous_.resize(kSeatMirrorCount);
             (void)cudaStreamCreateWithFlags(&seat_upload_side_stream_, cudaStreamNonBlocking);
             seat_upload_thread_ = std::thread([this] { seat_upload_loop(); });
         }
@@ -2528,13 +2552,17 @@ private:
     // graph-native pool admission prototype (NINFER_POOL_ADMIT)
     std::vector<std::unique_ptr<AdmitLayer>> admit_layers_;
     std::vector<AdmitShadow> admit_shadow_;
-    // NINFER_POOL_UPLOAD prototype: mapped seat mirror for (layer 0, gate run) + host upload thread.
+    // NINFER_POOL_UPLOAD prototype: mapped seat mirrors for all 40 layers x 3 runs + upload thread.
+    // Mirror words per (layer_slot, run): [0] gen (device), [1] done_gen (host), [2] set_size,
+    // [3] free_count, set[256], slots[256] (i32), free_slots[2048].
+    static constexpr std::size_t kSeatMirrorWords = 4 + 2 * 256 + 2048;
+    static constexpr std::size_t kSeatMirrorCount = 40 * 3;
     MappedBuffer seat_mirror_;
     std::thread seat_upload_thread_;
-    ExpertStream* seat_upload_stream_ = nullptr;
+    std::vector<ExpertStream*> seat_upload_streams_;                 // per layer_slot (gate/3)
+    std::vector<std::vector<std::int32_t>> seat_upload_previous_;    // per layer_slot*3 + run
     cudaStream_t seat_upload_side_stream_ = nullptr;
     bool seat_upload_active_ = false;
-    std::vector<std::int32_t> seat_upload_previous_;
 };
 
 // port (sm_89): the CPU half of a gate/up/down layer.
