@@ -1533,3 +1533,15 @@ layer.hpp:413-453 (THE DOORBELL), graph.hpp:9-25, docs/DETAILS.md.
   overhead dominates unless overlapped by a doorbell.
 - Next: the CPU kernel is now at/below the fused anchor (48.4us). The remaining work is the Strata
   mapped doorbell to overlap CPU misses with the GPU graph and avoid host-side per-layer waits.
+
+## 92. 09:31 after gate_dot_split the automatic CPU policy still stays cpu0
+
+- Reran NINFER_CPU_PATH_POLICY=on + SPLIT_FAST=1, no FORCE, 12k+64:
+  - `[cpu-path] ... cpu=0 (0%) est copy78–90us cpu117us span144.9us compute430.7us per exp`
+  - the rate is still the old calibration because no CPU route has run in this process; auto never
+    picks CPU to recalibrate. decode52.2 (no better than all-upload).
+- Forced2 with the new gate_dot_split kernel was29.7 (vs all-upload55.4), forced4 20.8 — still
+  worse. So even at 41us/expert compute, per-layer CPU dispatch/wait/copy overhead dominates
+  unless a Strata-style doorbell overlaps it.
+- Next: implement doorbell buffers/kernels and a partial-cache graph; CPU kernel compute is no
+  longer the main issue.
