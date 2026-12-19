@@ -1418,3 +1418,16 @@ layer.hpp:413-453 (THE DOORBELL), graph.hpp:9-25, docs/DETAILS.md.
 - Next: force CPU routes (find the override that sets cpu share=100%, e.g. pcie-frac=0 /
   CPU_PATH_POLICY force) to verify the Q4_G64/Q5_G64 host kernel numerically; then use it as
   Strata's CPU expert pool behind the doorbell. Stage2 may primarily be wiring, not a new kernel.
+
+## 83. 09:03 forced all q4native routes to the host CPU half: Q4_G64/Q5_G64 split kernel works
+
+- `NINFER_CPU_PATH_POLICY=on NINFER_CPU_PATH_FORCE=8` (no-spec, 12k+4, auto/expert cache17000):
+  - request completed successfully, no A8 error
+  - `[cpu-path] layer=41 routes=8 cpu=8 (100%) held=0/8 | ... why=forced`
+  - per-expert span ~676–869us, compute ~215–244us (26–29 GFLOPS)
+  - prefill996 tok/s, **decode4.9 tok/s** (expected: every route on CPU, ~200ms/token)
+- So stage2 does **not** need a new q4native A8 kernel: the split CPU half already supports
+  Q4_G64_FP16 gate/up + Q5_G64_FP16 down. The earlier "no A8 kernel" came from the GGML CPU
+  dispatcher path (probably a wrong CPU-half selection in the static-profile/seat route).
+- Next: use this working host CPU half as Strata's CPU expert pool behind a mapped doorbell for
+  the GPU-resident hit graph, and avoid the ggml-specific A8 dispatcher.
