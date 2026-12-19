@@ -3605,3 +3605,29 @@ No token-level gate has been run yet; 24-id/PPL later.
 `[pivot]` now runs once per decode window; `host_leg_decode` is true on decode, so there is no
 per-layer host route fetch/placement refresh. Default path unchanged (all new behavior requires
 `NINFER_STATIC_PLACEMENT=1` + `NINFER_SEAT_PRESERVE=1` + large host arena + profile).
+
+## 146. P0-1 follow-up (handoff, context limit): where the remaining host_submit ~9 ms can go
+
+New state (151c4f7af): seat-preserve + static_placement activates host_leg_decode:
+4000/64 decode 101.5 (host_submit ~9 ms), 40000/64 decode 83.3 (base 55.8), 64-token output
+exact == baseline aebe2cc6. Target >=150.
+
+Facts to start from:
+- host_submit ~9 ms / 64 tokens = ~0.14 ms per decode step = ~0.225 ms per MoE layer (40 layers)
+  plus attention etc. At 101.5 tok/s the whole token is 9.85 ms: host_submit is the biggest
+  non-GPU item; host_leg_decode(resident=true) should already skip per-layer ensure readback.
+- Per-layer candidates: the `routed_swiglu`/shared-expert launch setup (workspace alloc, view
+  building), the host_leg_decode branch's housekeeping (pivot/locks/static-set bookkeeping),
+  per-layer `[ffn-split]` split selection; and non-MoE layers' host launch cost.
+- A capture path: O1_GRAPH captured the split (dirty 42/64) body -> 73.2 tok/s (replay cost);
+  after seat-preserve the static partition may cover all decode routes (addressable ~7.8-8.0/8
+  before; [ctl] static cov60% no_miss68%) -> check the miss rate now; if 64/64 clean, a captured
+  zero-doorbell body (no ensure, no refresh, masked AddResidual) is the straight road to >=150.
+- Instrument first: decode.cpp stage timers (NINFER_STAGE_TIMING: host_submit/gpu_span/wait),
+  ffn-split per-layer clocks (NINFER_EXPERT_TIMING / split timing / probe_layer0), and
+  measured time of the host_leg_decode branch items (dispatch/per-layer).
+- Scope for the next owner: ffn.cpp (host_leg_decode branch launch cost, optional captured
+  body) and decode.cpp (stage); do NOT touch expert_stream.cpp / host_expert_residency.h.
+  all env-gated, default off.
+
+Status: no code landed this turn (context limit); this section records the analysis plan.
