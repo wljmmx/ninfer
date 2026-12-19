@@ -1404,3 +1404,17 @@ layer.hpp:413-453 (THE DOORBELL), graph.hpp:9-25, docs/DETAILS.md.
   4. keep a stable profile/no-eviction hot set (Strata's profile-filled cache).
 - This revises the plan order: stage 2 (host A8 kernels) + doorbell is the proven path; the
   prediction/replay experiment proved the mechanism but not a route to target performance.
+
+## 82. 09:02 stage2 may be closer: q4native host CPU kernels exist in split.cpp
+
+- The "no A8 kernel" error came from the **GGML** CPU dispatcher `routed_swiglu/cpu/ggml.cpp`.
+  But `routed_swiglu/cpu/split.cpp` already implements the gate/up/down CPU half for
+  `Q4_G64_FP16` / `Q5_G64_FP16` / `Q6_G64_FP16`; its comment explicitly names Qwen4 q4native/e2
+  (down Q5). `entry.cpp` sends non-GGML split forms to `impl::split_launch`.
+- Ran q4native with NINFER_CPU_PATH_POLICY=on (no-spec, 12k+4): request completed, no A8 error,
+  prefill1.05k, decode36.7; logs show `[cpu-path] ... cpu=0 (0%)` mostly because the cost model
+  chose copy cheaper, so the CPU kernel was not actually exercised in this run. It does show the
+  q4native path can reach the split CPU policy without the earlier ggml error.
+- Next: force CPU routes (find the override that sets cpu share=100%, e.g. pcie-frac=0 /
+  CPU_PATH_POLICY force) to verify the Q4_G64/Q5_G64 host kernel numerically; then use it as
+  Strata's CPU expert pool behind the doorbell. Stage2 may primarily be wiring, not a new kernel.
