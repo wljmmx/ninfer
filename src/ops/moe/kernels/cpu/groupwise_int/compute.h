@@ -618,12 +618,27 @@ inline void gate_up(Work& work, const Group& group, int first, int channel, int 
                 }
                 dot<Simd, GateBits, hidden>(matrix, idx, input, out);
             };
-            split_dot(group.gate, gate_indices, gate_values);
-            split_dot(group.up, up_indices, up_values);
-            for (int r = 0; r < half; ++r) {
+            bool split_done = false;
+            if constexpr (Simd::bf16_gate && GateBits == 4) {
+                unsigned mask = 0;
                 for (int c = 0; c < Columns; ++c) {
-                    values[2 * r][c]     = gate_values[r][c];
-                    values[2 * r + 1][c] = up_values[r][c];
+                    mask |= 1U << group.tokens[first + c];
+                }
+                if ((bf16_columns & mask) == mask) {
+                    int row_indices[half];
+                    for (int r = 0; r < half; ++r) { row_indices[r] = i + r; }
+                    Simd::gate_dot_split(group.gate, group.up, row_indices, input, values);
+                    split_done = true;
+                }
+            }
+            if (!split_done) {
+                split_dot(group.gate, gate_indices, gate_values);
+                split_dot(group.up, up_indices, up_values);
+                for (int r = 0; r < half; ++r) {
+                    for (int c = 0; c < Columns; ++c) {
+                        values[2 * r][c]     = gate_values[r][c];
+                        values[2 * r + 1][c] = up_values[r][c];
+                    }
                 }
             }
         } else {

@@ -1518,3 +1518,18 @@ layer.hpp:413-453 (THE DOORBELL), graph.hpp:9-25, docs/DETAILS.md.
   uploading to GPU for this workload. A useful hybrid would need CPU roughly 4x faster still,
   and/or the Strata doorbell overlap hiding it; without such overlap CPU route isn't competitive.
 - Next meaningful step remains doorbell/overlap or a much faster split CPU kernel.
+
+## 91. 09:28 true split-bank AVX512-BF16 gate_dot: compute drops to ~41us/expert, output identical
+
+- Added `Avx512Bf16::gate_dot_split`: a full-width (2*Pairs rows) BF16 dot that picks gate or up matrix
+  per row, indexed by the same local channel row. The split gate/up path now uses it in one call
+  (no two half-width gate_dot calls, no generic fallback).
+- FORCE=8, no-spec, 12k+64, SPLIT_FAST=1:
+  - compute **40.4–41.4us/expert** (152–156 GFLOPS) vs117–139us before (and fused anchor48.4)
+  - span30.4us, decode8.4 tok/s, wall19.14s
+  - 64-token generated text identical to the previous optimized split output (sha 40d21bbe…)
+- Still all-CPU decode unchanged ~8.4: the remaining wall is not compute (8*40*41us≈13ms/token vs
+  115ms actual). FORCE=2 decode29.7, FORCE=4 20.8 (still below all-upload55.4) — CPU dispatch/sync
+  overhead dominates unless overlapped by a doorbell.
+- Next: the CPU kernel is now at/below the fused anchor (48.4us). The remaining work is the Strata
+  mapped doorbell to overlap CPU misses with the GPU graph and avoid host-side per-layer waits.

@@ -66,6 +66,53 @@ struct Avx512Bf16 : Avx512 {
             for (int c = 0; c < Columns; ++c) { out[r][c] = sum(total[r][c]); }
         }
     }
+
+    // Split-bank form for q4native: gate and up are separate matrices. `idx` holds the local
+    // channel rows (length Pairs); rows 2r / 2r+1 are gate / up for the same channel row. The
+    // bf16 dot runs at the full Rows width, just like the fused gate_dot above.
+    template <int Pairs, int Columns>
+    static void gate_dot_split(const Matrix& gate, const Matrix& up,
+                               const int (&idx)[Pairs],
+                               const std::uint16_t* const (&input)[Columns],
+                               float (&out)[2 * Pairs][Columns]) noexcept {
+        constexpr int Rows = 2 * Pairs;
+        Float total[Rows][Columns];
+        for (int r = 0; r < Rows; ++r) {
+            for (int c = 0; c < Columns; ++c) { total[r][c] = zero(); }
+        }
+        for (int group = 0; group < hidden / 64; ++group) {
+            Float partial[Rows][Columns];
+            for (int r = 0; r < Rows; ++r) {
+                for (int c = 0; c < Columns; ++c) { partial[r][c] = zero(); }
+            }
+            for (int k = 0; k < 64; k += 32) {
+                __m512bh x[Columns];
+                for (int c = 0; c < Columns; ++c) {
+                    x[c] = (__m512bh)_mm512_loadu_si512(input[c] + group * 64 + k);
+                }
+                for (int r = 0; r < Rows; ++r) {
+                    const Matrix& matrix = (r & 1) ? up : gate;
+                    const int row        = idx[r >> 1];
+                    const auto* source =
+                        matrix.codes + row * (hidden / 2) + group * 32 + k / 2;
+                    const auto q = (__m512bh)common::cpu::avx512::decode_signed_q4_bf16(source);
+                    for (int c = 0; c < Columns; ++c) {
+                        partial[r][c] = _mm512_dpbf16_ps(partial[r][c], q, x[c]);
+                    }
+                }
+            }
+            for (int r = 0; r < Rows; ++r) {
+                const Matrix& matrix = (r & 1) ? up : gate;
+                const auto s = scale(matrix.scales[idx[r >> 1] * (hidden / 64) + group]);
+                for (int c = 0; c < Columns; ++c) {
+                    total[r][c] = fma(partial[r][c], s, total[r][c]);
+                }
+            }
+        }
+        for (int r = 0; r < Rows; ++r) {
+            for (int c = 0; c < Columns; ++c) { out[r][c] = sum(total[r][c]); }
+        }
+    }
 };
 } // namespace
 
