@@ -1718,3 +1718,12 @@ From STAGE_TIMING forced CPU: host_submit150–158ms/token vs compute~13ms. Door
   force many routes onto the slow (even optimized) CPU path; still far below all-upload55.
 - Useful clues: static-profile prefill NaN can be avoided with chunk512 for further debug; prefill
   path shows CPU+host seats prefill can reach1.6k.
+
+## 105. 10:18 static profile + NINFER_STATIC_PLACEMENT=1 + chunk512 fails CUDA launch
+
+- Combining static profile (profile-ranked pool core intended) with NINFER_STATIC_PLACEMENT=1 and
+  prefill-chunk512 crashes at startup: `core/device.cu:201 CUDA_CHECK(cudaStreamSynchronize(stream))
+  failed: cudaErrorLaunchFailure: unspecified launch failure`.
+- Without static_placement the chunk512 static-profile run passes but decode is only11.6 because
+  the static-host-seat decode branch falls back to the id-prefix pool set (static_placement would
+  have used profile core but crashes). So neither combination gives a fast decode.
