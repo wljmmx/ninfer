@@ -1557,3 +1557,26 @@ layer.hpp:413-453 (THE DOORBELL), graph.hpp:9-25, docs/DETAILS.md.
 - Confirms doorbell is essential: without it, even an ideal 41us/expert CPU kernel is buried by
   host-side per-layer dispatch; a doorbell must publish x_f/ids mid-graph and let host serve CPU
   misses while GPU waits on a mapped flag.
+
+## 94. 09:33 doorbell integration plan for q4native split path (next code)
+
+From STAGE_TIMING forced CPU: host_submit150–158ms/token vs compute~13ms. Doorbell must overlap:
+
+1. mapped-pinned Doorbell block (per layer? per model):
+   - h_x_f (FP32+BF16 input row), h_ids[top_k*tokens], h_weights[], h_seq, h_flag,
+     and the host output plane (BF16 activations or FP32 merged term)
+   - device views via cudaHostGetDevicePointer; allocated once; per-layer slot or one block reused
+     through graph ring (Strata uses per-layer ring).
+2. capture-safe publish kernel: after the router writes ids/weights, copy x_f/ids/weights to the
+   mapped block and atomicAdd h_seq (kernel node; cudaEventRecord inside capture is dropped).
+3. device wait kernel before the merge: spin until d_flag == expected_seq. This is a kernel node,
+   capture-safe, replaces the host cudaStreamSynchronize/CPU join.
+4. host service loop inside decode:
+   - polls cudaEventQuery (not blocking sync; Windows driver needs a driver call), reads h_seq
+   - runs the existing optimized q4native split CPU kernel
+     (NINFER_CPU_SPLIT_FAST path: gate_dot_split 41us/expert) on mapped x/ids for the missing routes
+   - writes its result plane and stores h_flag = seq
+5. GPU graph captures resident-hit graph + publish/wait nodes; CPU misses run concurrently.
+- Entry point: replace the synchronous `split_host_routed_ffn(...)` at ffn.cpp:2469 for the
+  CPU-route path with doorbell publish/wait; keep current synchronous path for FORCE tests.
+- After first working non-graph doorbell, validate 24-id/PPL, then enable graph capture.
