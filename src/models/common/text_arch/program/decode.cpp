@@ -874,6 +874,141 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                 release_ordinary_ple_window();
             }
         }
+        // Diagnostic (NINFER_STATE_DUMP): per-step hashes of the persistent state pieces that are
+        // NOT hidden state by arithmetic accident - StateImage slots, the QSA streamed tail, the
+        // PLE history, and the paged-KV page-score planes. Two runs that differ only in whether a
+        // step is eager or a graph replay can be compared line by line to find what the captured
+        // body computes differently.
+        if (std::getenv("NINFER_STATE_DUMP") != nullptr) {
+            static std::uint64_t dump_step = 0;
+            ++dump_step;
+            const auto fnv = [](const void* data, const std::size_t size) {
+                const auto* bytes = static_cast<const std::byte*>(data);
+                std::uint64_t hash = 1469598103934665603ULL;
+                for (std::size_t i = 0; i < size; ++i) {
+                    hash ^= static_cast<unsigned char>(bytes[i]);
+                    hash *= 1099511628211ULL;
+                }
+                return hash;
+            };
+            const auto dump_device = [&](const char* name, const void* data, std::size_t bytes) {
+                std::vector<std::byte> host(bytes);
+                core::copy_bytes(host.data(), data, bytes,
+                                 core::TransferDirection::DeviceToHost, device.stream);
+                (void)cudaStreamSynchronize(device.stream);
+                std::fprintf(stderr, "[sdump] step=%llu %s hash=%016llx bytes=%zu\n",
+                             static_cast<unsigned long long>(dump_step), name,
+                             static_cast<unsigned long long>(fnv(host.data(), host.size())),
+                             bytes);
+                std::fflush(stderr);
+            };
+            static const bool dump_layers = std::getenv("NINFER_STATE_DUMP_LAYERS") != nullptr;
+            for (std::int32_t slot = 0; slot < state_images->slot_count(); ++slot) {
+                const auto view = state_images->slot_view(slot);
+                const auto& linear = view.linear;
+                std::vector<std::byte> all;
+                all.reserve(static_cast<std::size_t>(linear.layers) *
+                                (linear.conv_layer_bytes + linear.recurrent_layer_bytes) +
+                            view.continuation_hidden.bytes());
+                for (std::uint32_t layer = 0; layer < linear.layers; ++layer) {
+                    std::vector<std::byte> part(linear.conv_layer_bytes);
+                    core::copy_bytes(part.data(),
+                                     static_cast<const std::byte*>(linear.conv_layer0.data) +
+                                         static_cast<std::ptrdiff_t>(layer) *
+                                             linear.conv_layer_pitch_bytes,
+                                     linear.conv_layer_bytes,
+                                     core::TransferDirection::DeviceToHost, device.stream);
+                    (void)cudaStreamSynchronize(device.stream);
+                    if (dump_layers) {
+                        std::fprintf(stderr,
+                                     "[sdump-layer] step=%llu slot=%d layer=%u conv=%016llx\n",
+                                     static_cast<unsigned long long>(dump_step), slot, layer,
+                                     static_cast<unsigned long long>(fnv(part.data(), part.size())));
+                    }
+                    all.insert(all.end(), part.begin(), part.end());
+                    part.resize(linear.recurrent_layer_bytes);
+                    core::copy_bytes(part.data(),
+                                     static_cast<const std::byte*>(linear.recurrent_layer0.data) +
+                                         static_cast<std::ptrdiff_t>(layer) *
+                                             linear.recurrent_layer_pitch_bytes,
+                                     linear.recurrent_layer_bytes,
+                                     core::TransferDirection::DeviceToHost, device.stream);
+                    (void)cudaStreamSynchronize(device.stream);
+                    if (dump_layers) {
+                        std::fprintf(stderr,
+                                     "[sdump-layer] step=%llu slot=%d layer=%u recurrent=%016llx\n",
+                                     static_cast<unsigned long long>(dump_step), slot, layer,
+                                     static_cast<unsigned long long>(fnv(part.data(), part.size())));
+                    }
+                    all.insert(all.end(), part.begin(), part.end());
+                }
+                const Tensor hidden = view.continuation_hidden;
+                {
+                    std::vector<std::byte> part(hidden.bytes());
+                    core::copy_bytes(part.data(), hidden.data, hidden.bytes(),
+                                     core::TransferDirection::DeviceToHost, device.stream);
+                    (void)cudaStreamSynchronize(device.stream);
+                    if (dump_layers) {
+                        std::fprintf(stderr,
+                                     "[sdump-layer] step=%llu slot=%d continuation_hidden=%016llx\n",
+                                     static_cast<unsigned long long>(dump_step), slot,
+                                     static_cast<unsigned long long>(fnv(part.data(), part.size())));
+                    }
+                    all.insert(all.end(), part.begin(), part.end());
+                }
+                const char* const file_step = std::getenv("NINFER_STATE_FILE_STEP");
+                const bool file_step_match =
+                    file_step == nullptr ||
+                    std::strtoull(file_step, nullptr, 10) == dump_step;
+                if (const char* const prefix = std::getenv("NINFER_STATE_FILE_PREFIX");
+                    prefix != nullptr && file_step_match) {
+                    char path[512];
+                    std::snprintf(path, sizeof(path), "%s.s%llu.slot%d.bin", prefix,
+                                  static_cast<unsigned long long>(dump_step), slot);
+                    if (FILE* file = std::fopen(path, "wb")) {
+                        (void)std::fwrite(all.data(), 1, all.size(), file);
+                        (void)std::fclose(file);
+                    }
+                }
+                char name[64];
+                std::snprintf(name, sizeof(name), "image_slot%d", slot);
+                std::fprintf(stderr, "[sdump] step=%llu %s hash=%016llx bytes=%zu\n",
+                             static_cast<unsigned long long>(dump_step), name,
+                             static_cast<unsigned long long>(fnv(all.data(), all.size())),
+                             all.size());
+                std::fflush(stderr);
+            }
+            const std::size_t tail_bytes = decoder->text_kv.qsa_tail_bytes();
+            if (tail_bytes != 0) {
+                static std::unique_ptr<DeviceBuffer> dump_tail;
+                if (!dump_tail || dump_tail->bytes < tail_bytes) {
+                    dump_tail = std::make_unique<DeviceBuffer>(tail_bytes);
+                }
+                decoder->text_kv.copy_qsa_tail_to(dump_tail->p, device.stream);
+                dump_device("qsa_tail", dump_tail->p, tail_bytes);
+            }
+            if (ple != nullptr && ple->present()) {
+                const auto snapshot = ple->stage().export_slot(
+                    static_cast<std::int32_t>(active_sequence(lanes[0]).lane),
+                    device.execution_view());
+                std::fprintf(stderr,
+                             "[sdump] step=%llu ple_history hash=%016llx bytes=%zu tail=%d started=%d\n",
+                             static_cast<unsigned long long>(dump_step),
+                             static_cast<unsigned long long>(
+                                 fnv(snapshot.history.data(), snapshot.history.size())),
+                             snapshot.history.size(), snapshot.tail, int(snapshot.started));
+                std::fflush(stderr);
+            }
+            {
+                auto& tables = decoder->text_kv.execution_tables();
+                const Tensor& score = tables.page_score_matrix();
+                const Tensor& peak = tables.page_score_peak_matrix();
+                const Tensor& recent = tables.page_score_recent_matrix();
+                dump_device("page_score", score.data, score.bytes());
+                dump_device("page_score_peak", peak.data, peak.bytes());
+                dump_device("page_score_recent", recent.data, recent.bytes());
+            }
+        }
         if (o1_replay) {
             if (std::getenv("NINFER_O1_DEBUG") != nullptr) {
                 static std::uint64_t replays = 0;

@@ -2895,3 +2895,55 @@ active path). Next: bisect the captured body by layer class (QSA / GDN / dense a
 compare a per-layer state checksum (state image, QSA tail) after one eager vs one graph step.
 
 Performance unchanged: 99.6 tok/s FORCE=8 / 107.9 no-policy (baseline 60.6 / 67.3).
+
+## 127. 21:05 graph-doorbell round 3: state-dump probe - state identical through step 6, first state difference at step 7 (pool layer 0 same, 1..29 + hidden differ); plus a new step-4 run-to-run A/B nondeterminism
+
+New env-gated diagnostics (default off, in decode.cpp):
+- `NINFER_STATE_DUMP=1`: after every decode step (after the staged-PLE release, before the O1
+  replay block) FNV-1a hashes of: every StateImage slot (conv/recurrent per layer + continuation
+  hidden), the QSA streamed tail (`copy_qsa_tail_to` via a device buffer), the PLE history
+  (`export_slot`: hash + tail/started), the three paged-KV page-score matrices.
+- `NINFER_STATE_DUMP_LAYERS=1`: per-linear-layer conv/recurrent hashes + continuation hidden;
+  `NINFER_STATE_FILE_PREFIX` / `NINFER_STATE_FILE_STEP`: binary dump of one slot at one step.
+- Erratum to #126: `NINFER_GD_EAGER_STEPS` numbers the graph-eligible *counter*, not the `[o1s]`
+  absolute step: step2->1, step3->2, step5->3, step6->4, step7->5, step8->6, ... So "=9" forced
+  step 11 (still 279), "5,6,7,8" forced steps 7-10 (trace = baseline), "5..9" forced 7-11,
+  "6..16" forced 8-18 (graph 5,6,7 then eager -> baseline 12-new). The corrected reading is in
+  this section; the probe itself works, just pass counter values (step-2 for steps>=5).
+
+### Results (4000 chars, --no-vision, no-policy, learned profile, graph-doorbell env, 12 new)
+
+| run | state hash steps 1..9 (image_slot0, prefix) |
+|---|---|
+| baseline (all eager, 3 runs) | 497ac87f, 775c45ad, f0619a15, c585a70e, 6cf79909, 5cf341a4, 935951e7, 88a9567c, b8a838f6 (identical 3/3) |
+| graph-doorbell run A (3 of 4) | 497ac87f, 848ec279, d1c5ee49, bd27565a, 780406df, 982700b7, a5a9ac46, 965d4e7f, 88456634 |
+| graph-doorbell run B (1 of 4) | 497ac87f, 848ec279, d1c5ee49, 92f8970c, 2ded7cfa, c5378775, 56aaf3eb, eb708dec, 24feafdc |
+
+- **Baseline state is deterministic** (3 runs, identical hashes every step). O1 env without
+  `--cuda-graph` (all eager) equals baseline exactly -> env neutral.
+- **Staged PLE window (eager control) state == baseline exactly** (all steps) -> the PLE staging
+  path is numerically identical, not only token-level.
+- **Graph at step 2 and 3 (warmup) differs from baseline eager step 2,3** (848ec... vs 775c...).
+- **Graph vs same-prefix eager (forced eager from counter 5 = step 7):** state identical through
+  step 6, **first state difference at step 7**. Per-layer dump at step 7: only pool layer 0
+  (model layer 0, linear_attention) conv+recurrent match; pool layers 1..29 and continuation
+  hidden all differ. Layer pattern: layer_types 3x linear_attention then 1x indexed_attention
+  (QSA at model layers 3,7,11,...,39).
+- **New run-to-run nondeterminism** in graph-doorbell mode: with identical state after step 3
+  (hash-equal across runs), the eager rearm step 4 yields two different states: A (`bd27565a`,
+  3/4 runs) or B (`92f8970c`, 1/4). Graph-only and eager-probe runs both show it; baseline and
+  staged-PLE controls do not. So some state not covered by the dump differs between runs (or there
+  is a race) - candidate: QSA stream runtime map/slot tables / host-tier slots / paging metadata.
+- Binary diff at step 7 (graph vs eager): 46.6M of 64.4M bytes differ (broad, consistent with a
+  small numeric divergence everywhere; not quantified as a magnitude).
+
+### Conclusion
+
+The graph/eager numeric divergence is real and (given the same prefix) deterministic: it is
+already present at warmup step 2 and again at step 7 after state-equal steps 5,6. At step 7 the
+first GDN layer's state is still identical (so layer 0's state write path is exact); the
+difference appears from the next state-bearing layer onward. A second, separate finding is the
+new step-4 A/B nondeterminism seen only with graph capture enabled.
+Next: compare layer-0's downstream outputs (the difference may be in layer 0's output path, not
+its state update), or bisect the captured body by layer class; also dump QSA stream map/host
+tier slot tables to explain the A/B.
