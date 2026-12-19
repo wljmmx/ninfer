@@ -2722,3 +2722,63 @@ Measurements (12k prompt, leafdev recipe + SEGMENTED + PREFILL_GPU):
   per-route summation order of the single GEMM; none of the three orderings tried does. The
   env-gated prototype stays default-off in the tree as the record of the attempt. Best numbers
   unchanged: 12k 1.8 s / 6.6k, 95k 33-36 s / 2.7-2.9k.
+
+## 124. 19:25 QSA round 9: where the 95k gqa time is, and the geometry variants tried
+
+The prefill sparse-GQA path for this artifact is the streamed rk4v4 fork (`[qmem] kv_dtype
+rk4v4`), so `Async` is false and `launch` takes the `Streamed && quantized && VectorCache &&
+!rotated-value` branch: by default (`NINFER_QSA_SINGLE_KV` unset -> 2) the small-chain
+single-KV kernel: `sparse_gqa_mma_kernel<Storage, 16, 1, VectorCache, InPlace, false, 1,
+Streamed, true>` - 16 keys/iteration, one warp per CTA, one 8.3 KB K/V buffer sharing K and V
+(`launch_bounds(32, 10)`), grid `queries * kv_heads` (x) x splits(=1) x 1. Plan for prefill
+`visible > 2051` and `queries >= 512`: `{key_rows 32, splits 1, Mma, partial false}`.
+
+### Measurements at 95k (leafdev recipe, default QSA env)
+
+- Artifact config: 16 query heads / **2 kv heads** (`rpk=8`), `head_dim=256`, 40 layers of which
+  **10 indexed**, `indexer_budget=2048`, `compress_ratio=4` -> `selection_blocks=512` blocks of
+  4 tokens = 2048 keys/query. `NINFER_QSA_SEL_STATS` shows decode always selects the full 512
+  (`counts_sum=512 max=512`); at 12k warm-up the budget is not full (max 290 of 1162 visible).
+- `NINFER_QSA_TIER_TIMING` (new run, 32.4 s TTFT): per QSA layer, max over the chunk of
+  `resolve+upload` is **2.2-2.5 ms** (sum 23.2 ms) against `gqa` **61.0-94.1 ms** (sum 879.5 ms
+  at the last chunk, layers 0-9). The streaming resolve/upload is ~2.6% of the QSA read; the
+  **kernel is the time**.
+- From the earlier `NINFER_QSA_TIME` run: gqa per QSA layer grows 61 -> 94 ms with context while
+  `idx` stays ~2-2.6 ms; the growth matches the selected support reaching the 512-block budget
+  (2048 keys/query). Per QSA layer at 95k the grid is 2048 queries x 2 kv heads = 4096 CTAs on
+  128 SMs at 10 CTAs/SM (~3.2 waves); the per-CTA chain is 2048/16 = 128 serial 16-key tile
+  iterations, so time tracks context linearly.
+
+### Existing env-gated schedule/shape variants tried at 95k
+
+| variant | what it changes | TTFT |
+|---|---|---|
+| default (SINGLE_KV=2, InPlace single-KV) | - | **32.3-32.4 s** |
+| `NINFER_QSA_SINGLE_KV=1` (Direct loader, same single-KV storage) | staging only | 38.9 s (worse) |
+| `NINFER_QSA_SINGLE_KV=3` (Staged loader) | staging only | 32.1 s (same) |
+| `NINFER_QSA_GEOM=4` (old 32-key / 2-warp geometry, also disables single-KV) | tile shape | 75.2 s (much worse) |
+| `NINFER_QSA_SLICES=2` (output columns split over z=2) | slice schedule | 50.1 s (much worse) |
+| `NINFER_QSA_PREFILL_SPLITS=4` (support split over 4 CTAs + merge) | splits | 31.9 s (faster) but **greedy text changed**, rejected in §118 |
+
+### Why no order-preserving shape variant won this round
+
+- Changing the key-tile size (16 -> 32 keys, 2 warps) or the support split count changes how the
+  online-softmax state is folded (the `Bf16KvSoftmaxRow` update per tile / the partial merge), so
+  the rounded result changes; the split arm was measured to change the greedy text. The old
+  32-key geometry is also 2.3x slower here.
+- The output-column slice (`Slices`, z=2) *is* bit-identical (maximum/sum are key-side, d does
+  not affect them; comment in kernel) but repeats the QK pass for half the d each and measured
+  50.1 s - not usable.
+- Occupancy is shared-memory limited: 8.32 KB/CTA -> 10 CTAs/SM, and the kernel already asks for
+  `launch_bounds(32, 10)` (<=204 registers) to reach it. More warps/SM needs a smaller K/V tile,
+  i.e. fewer than 16 keys per iteration, which violates the MMA QK shape (`NK >= 16`).
+- The 16-row QK MMA already wastes rows: `h = gid + j*8`, `if (h >= rpk) continue` with
+  `rpk=8` -> only the first 8 of 16 M rows are live. Packing the two kv heads' query groups into
+  the two half-rows would need two different K/V tiles on the two B operands of one MMA, which
+  the instruction does not allow (one shared B per mma); two QK passes per tile would give the
+  same instruction count as today. The per-query block selection is individual (`block_ids`
+  indexed by token), so two queries cannot share a staged tile either.
+- Conclusion: the current small-chain single-KV geometry is already the fastest of the template
+  knobs; a real gain needs a kernel redesign (warp-specialised pipelining across the single
+  K/V buffer, or a shared selection layout), not an env-gated shape. No code changed this
+  round. Best numbers unchanged: 12k 1.8 s / 6.6k, 95k 32-36 s / 2.7-2.9k.
