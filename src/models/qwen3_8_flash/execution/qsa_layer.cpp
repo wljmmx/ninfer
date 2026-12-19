@@ -353,7 +353,49 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                 const char* v = std::getenv("NINFER_QSA_NO_TIER_WINDOW_DIRECT");
                 return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
             }();
-            if (conservative && !no_tier_window_direct) {
+            // NINFER_QSA_TIER_DIRECT_GUARD=1 (env-gated, default unchanged): the direct branch has
+            // no resolver-overflow recovery. A multi-token prefill/verify pass can select more
+            // distinct blocks than the device slot pool holds; the resolver then records
+            // ctl[3]=1 and claims no misses, and every unresolved block falls back to a host read.
+            // The selected union of one pass is bounded by batch*min(visible_blocks,
+            // width*(selection_blocks+1)): each row's selected ids lie in its visible prefix and a
+            // query keeps at most selection_blocks ids plus its partial tail block. Only route the
+            // pass through the demand path when that bound exceeds the slot pool; the demand path
+            // already splits overflowing groups and uploads them. Decode (width==1) and graph
+            // capture keep the direct branch: 8 lanes x (512+1) <= 8192 slots.
+            static const bool tier_direct_guard = [] {
+                const char* v = std::getenv("NINFER_QSA_TIER_DIRECT_GUARD");
+                return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
+            }();
+            bool direct_allowed = conservative && !no_tier_window_direct;
+            if (direct_allowed && tier_direct_guard && width > 1) {
+                const std::uint64_t per_query_cap =
+                    static_cast<std::uint64_t>(config_.indexer->selection_blocks()) + 1;
+                const std::uint64_t union_bound =
+                    static_cast<std::uint64_t>(batch) *
+                    std::min<std::uint64_t>(
+                        visible_blocks,
+                        static_cast<std::uint64_t>(width) * per_query_cap);
+                const std::uint64_t slot_count =
+                    static_cast<std::uint64_t>(stream_layer->state->n_slots());
+                if (union_bound > slot_count) {
+                    direct_allowed = false;
+                    static bool told = false;
+                    if (!told) {
+                        told = true;
+                        std::fprintf(stderr,
+                                     "[qsa-tier] NINFER_QSA_TIER_DIRECT_GUARD: width=%d batch=%d "
+                                     "visible_blocks=%llu bound=%llu > n_slots=%llu; routing the "
+                                     "prefill/verify pass through the demand path\n",
+                                     width, batch,
+                                     static_cast<unsigned long long>(visible_blocks),
+                                     static_cast<unsigned long long>(union_bound),
+                                     static_cast<unsigned long long>(slot_count));
+                        std::fflush(stderr);
+                    }
+                }
+            }
+            if (direct_allowed) {
                 // Pin the whole visible prefix. pin_blocks() waits only when it must evict and then
                 // reserves free slots so a victim is never a block of the same incoming batch.
                 std::vector<std::uint64_t> pins;
@@ -631,7 +673,11 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
             static const bool stream_timing =
                 std::getenv("NINFER_QSA_STREAM_TIMING") != nullptr;
             cudaEvent_t resolve_begin = nullptr, resolve_mid = nullptr, resolve_end = nullptr;
-            const ops::QsaSparseGqaStreamCache stream_gqa{
+            static const bool safe_host_fallback = [] {
+                const char* v = std::getenv("NINFER_QSA_SAFE_HOST_FALLBACK");
+                return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
+            }();
+            ops::QsaSparseGqaStreamCache stream_gqa{
                 stream_runtime->storage(),
                 stream_runtime->kv_heads(),
                 stream_layer->state->n_slots(),
@@ -643,6 +689,13 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                           stream_layer->host_tier->window_device_base())
                     : static_cast<const std::uint8_t*>(stream_layer->host->device_view()),
             };
+            // NINFER_QSA_SAFE_HOST_FALLBACK=1 (env-gated, default unchanged): address the slot<0
+            // host fallback through the pinned-window slot table instead of using the logical block
+            // id as a window offset. A direct-branch resolver overflow (or any other unresolved
+            // miss) then reads the correct pinned window block, in bounds, instead of reading
+            // window[block] (out of range when window<n_blocks; a different block otherwise).
+            if (safe_host_fallback && stream_layer->tiered())
+                stream_gqa.host_slot_table = stream_layer->host_tier->device_slot_table();
             bool gqa_done = false;
             if (stream_layer->tiered()) {
                 if (qsa_tier_timing) (void)cudaEventRecord(qsa_tier_ev0, s);

@@ -4199,3 +4199,197 @@ window/total_rows 时强制 demand 或把 overflow 检测加回该分支——45
 2) 若不需要 graph，`--no-cuda-graph` + 上述 KV env 是更低 host pinned 的可用配置（18k eager 已
 8/8）；3) 真 262k/lane prefill 的单波时长预计 12–17 min，未跑；4) 逐 token 数值 gate（同 batch
 graph↔eager）仍未做。
+
+## 154. 真 262k（C=1 + C=8）+ `tier_window_direct` overflow 修补（DIRECT_GUARD / SAFE_HOST_FALLBACK，env-gated）
+
+结论：**C=8 × 262k（prompt 261,440–261,946 tokens/lane，max_context=262,144，max_new=16）8/8 完成
+prefill+decode**；window=524288、slots=8192、host-leg graph 全过：wall **748.34 s**，TTFT
+**12m20.6s–12m28.1s**，server per-request prefill **2.77–2.84k tok/s**、decode **34.6–83.9 tok/s**
+（口径见 (3)：这是 per-pass active rate，不是墙钟 aggregate）。`unable to reserve pin batch slots` 0、
+`cudaErrorIllegalAddress` 0、`CUDA_CHECK` 0；graph capture +61.0 MiB；window guard 没触发
+（8×65,487=523,896 ≤ 524,288）。**但 decode 离 150–180 目标很远，且 16 new 太短，C=8/262k 稳态 decode
+未测**。另落地 §153 residual risk 的两个 env-gated 修补，并做了强制溢出复现/恢复实测。
+
+### (1) 改动（全部 env-gated，默认路径不变）
+
+- **`NINFER_QSA_TIER_DIRECT_GUARD=1`**（`qsa_layer.cpp`，tiered direct 路由处）：`width > 1`（prefill/verify）
+  时算 selected-union 上界 `bound = batch * min(visible_blocks, width*(selection_blocks+1))`
+  （每 row 最多 visible 个 block，每 query ≤ selection_blocks 个 id + 1 个 partial tail）；`bound > n_slots`
+  则本 pass 不走 `tier_window_direct`，落到已有 demand 路径（resolver overflow 时已有 group-halving 重试
+  并逐组 pin/upload）。首触发打印一次 `[qsa-tier] NINFER_QSA_TIER_DIRECT_GUARD: width=2048 batch=1
+  visible_blocks=8704 bound=8704 > n_slots=8192; routing the prefill/verify pass through the demand path`。
+  `width==1` 的 decode / graph capture 不变（8 lane×(512+1)=4104≤8192）。
+- **`NINFER_QSA_SAFE_HOST_FALLBACK=1`**（`include/ninfer/ops/qsa.h` 的
+  `QsaSparseGqaStreamCache::host_slot_table` → `SparseGqaArguments::stream_host_slots`，
+  `sparse_gqa_tile.cuh`/`sparse_gqa_simt.cuh` 的 Streamed slot<0 host fallback）：fallback 地址从
+  `host_data + global*block_bytes` 改成 `host_data + host_slot_table[global]*block_bytes`
+  （`tier->device_slot_table()`，pinned window 的真实 slot；host_slot<0 钳到 slot 0，保证不越界）。
+  不设 env 时 `stream_host_slots==nullptr`，旧寻址不变。**旧 fallback 在 window<n_blocks 时越界、在
+  window==n_blocks 时 window slot 非恒等（rotate 分配）仍可能读错块**；这正是 direct 分支 resolver
+  overflow（ctl[3]=1、ctl[2]=0、不 claim）后每个 selected block 都会走到的路径。
+- 除此之外没有默认路径改动（`git show` 见本次提交）；未动 decode.cpp 的 window guard。
+
+### (2) 强制溢出复现 + guard 实测（同一 build）
+
+小复现：C=8、4k chars（prompt 1190–1255）、24 new、window=32768、`NINFER_QSA_STREAM_SLOTS=2048`
+（8 lane 的 decode selected union 远超 2048；其余 §152 recipe，`--cuda-graph`）：
+
+| arm | 结果 |
+|---|---|
+| 默认（无新 env） | **0/8**；约 4.6 s 时 8 个连接 reset，日志 `CUDA_CHECK(cudaStreamSynchronize(stream)) failed: cudaErrorIllegalAddress`（c8v_ovf2048_base.err） |
+| +`NINFER_QSA_SAFE_HOST_FALLBACK=1` | **8/8**，wall 4.22 s，无 error，server alive |
+| 8192 slots 参考 | 8/8，wall 3.94 s |
+
+- 40k chars / slots=2048 / window=32768 + GUARD + SAFE：guard 行
+  `width=2048 batch=1 visible_blocks=2560 bound=2560 > n_slots=2048`，8/8，wall 24.48 s。
+- 150k chars / window=524288 / slots=8192 + GUARD + SAFE（对照 §153 同配方无 env）：
+
+| arm | wall | TTFT | prefill（server） | decode（server） |
+|---|---:|---|---:|---:|
+| §153 无新 env（6038702ca） | 100.88 s | 93.5 s+ | 3.35–3.68k | 47.2–48.6 |
+| +GUARD+SAFE | **77.88 s** | 1m12.3–1m17.8s | 4.47–4.73k | 36.1–146.2 |
+
+  guard 在 visible_blocks=8704 触发一次；0 unable/illegal；free_after 434.4 MiB（与 §153 同 window）。
+  即 deep prefill 走 demand 不但避开 union overflow，还比 direct→host-fallback 快 ~23%（非时钟受控
+  A/B，但方向与 §10 的 95k c4 观察一致）。
+
+### (3) 真 262k 实测（新验收口径）
+
+recipe = §152/§153 c8 配方 + `NINFER_QSA_HOST_TIER_WINDOW=524288 NINFER_QSA_TIER_DIRECT_GUARD=1
+NINFER_QSA_SAFE_HOST_FALLBACK=1`；`--max-context 262144 --max-concurrency 8 --prefill-chunk 1024
+--vision --spec none --cuda-graph --no-wddm-budget`（run_wave.py）。`--prompt-chars` 不用，8 lane
+同用 `--chars`（seed 1..8 得到不同长度）。
+
+| arm | chars | prompt tokens/lane | max_new | wall | TTFT | prefill（server） | decode（server） |
+|---|---:|---|---:|---:|---|---:|---:|
+| C=1 | 870,000 | 260,038 | 8 | 103.39 s | 1m43.0s | 2.53k | 19.8 |
+| **C=8** | 875,000 | 261,440–261,946（mean 261,709，sum 2,093,674）| 16 | **748.34 s** | **12m20.6s–12m28.1s** | 2.77–2.84k | 34.6–83.9 |
+
+- C=1：total 1m43.4s；guard 一次（width=2048, visible_blocks=8704）；free_after 454.4 MiB；
+  capture +68.0 MiB；0 unable/illegal；decode 走 graph replay（window guard 未触发）。
+- C=8：per-request total 12m25.8s–12m28.3s；**墙钟 aggregate prefill = 2,093,674/748.34 =
+  2,798 tok/s（349.7 tok/s/lane）**。server 的 `prefill X tok/s` 是 `prompt_tokens/prefill_seconds`
+  （本例 93.7 s/lane，8 lane 合计≈墙钟），`decode X tok/s` 是 decode-pass active rate，都不是墙钟。
+  墙钟 decode：TTFT→done 每 lane 15 个 token 用 0.2–5.2 s（因为 8 lane 的 prefill 结束时刻错开
+  740.6→748.1 s）；尾段 5 s 窗口只有 `decode 6.0 tok/s (30 tok) | running 8 (prefill 4, decode-ready 4)
+  | batch 2.50`；从首个 TTFT 到最后一个 total 的 7.7 s 内共 120 个 decode token ≈ **15.6 tok/s
+  aggregate**。**16 new 太短，稳态 C=8/262k decode 未测**，不能据此对 150–180 下结论；C=1 262k 的
+  decode 也只有 19.8 tok/s（8 new）。
+- 显存/主机（C=8 run，10 s 采样 `.temp/qsa_stream/c8v_c8_262k_mem.csv`）：GPU used max
+  **23,238 MiB / 24,564**；`[qsa-stream] free_after_mib=434.4`（graph 前），`[graph] capture measured
+  +61.0 MiB`（allowance 96）；KV 37,450 pages（1,156 MiB，auto+=2,396,800 tokens）、state images
+  515,244,032 B、slots 8192=170 MiB、leaf index 660 MiB device（INDEX_LEAF_HOST=0）、coarse 165 MiB；
+  host：mapped expert arena 19,922,092,032 B，QSA host-tier window
+  524,288 blocks×2176 B×10 = **11,408,506,880 B = 10.625 GiB**（+slot table 20 MiB）；进程
+  PeakWorkingSet **49,749 MB（48.6 GiB）**、Private **60,967 MB（59.5 GiB）**、OS 可用物理最低
+  **673.5 MB**（采样尾端；未 OOM/未崩溃）。
+- `unable to reserve pin batch slots` 0、`cudaErrorIllegalAddress` 0、`CUDA_CHECK` 0；
+  `[hl-graph] host-tier window:` 0 次（65536×8−…=523,896 ≤ 524,288）；`hl-graph` batch family
+  1..8×8 profiles 正常 capture。证据：`.temp/qsa_stream/c8v_c8_262k_win512k_guard.{err,wave}`、
+  `c8v_c1_262k_win512k_guard.{err,wave}`。
+- 复现：`powershell -File .temp\qsa_stream\c8v_run.ps1 -Name <name> -Lanes 8 -Chars 875000
+  -MaxNew 16 -Timeout 2400 -Ready 300 -Env NINFER_QSA_HOST_TIER_WINDOW=524288,
+  NINFER_QSA_TIER_DIRECT_GUARD=1,NINFER_QSA_SAFE_HOST_FALLBACK=1`（脚本内就是 §152 recipe 的
+  `--env` 列表，等价于直接 `run_wave.py --cuda-graph --max-context 262144 --max-concurrency 8
+  --prefill-chunk 1024 --no-wddm-budget --arg=--spec --arg=none --arg=--draft-tokens --arg=0`）。
+
+### (4) 多 lane 数值/一致性门禁：greedy 文本 hash + token-id
+
+工具：`run_hash.py`（content/reasoning 全量 sha256）+ serve `--request-log-jsonl`（`request_done` 记录
+`generated_token_ids`）。C=8 recipe，4k chars、seed 1..8、24 new、window 默认 32768、slots 8192。
+C=1 基线 = §152 同款 `.temp/decode-gpu/run.py`（单 lane、max-concurrency 4、legacy recipe、4000 chars/24
+new；本轮 2 轮 + seed3 3 次重复）。所有 arm 8/8。
+
+| arm | seed1..8 的 reasoning sha256 前 8（prompt seeds 1→8） | 与 C=1 基线逐 seed 集一致 |
+|---|---|---:|
+| C=1 基线 | 83349930 fa7111e2 95327eb9* 8cc31ed0 2bed1a55 1f6d7d83 83349930 83349930 | — |
+| graph1 | 83349930 fa7111e2 95327eb9 8cc31ed0 2bed1a55 1f6d7d83 **f36cf073** 83349930 | 7/8 |
+| graph2 | **f6fa0ffd** fa7111e2 47bdc748 8cc31ed0 2bed1a55 1f6d7d83 83349930 83349930 | 7/8 |
+| graph3 | 83349930 fa7111e2 95327eb9 8cc31ed0 2bed1a55 1f6d7d83 **230d605c** 83349930 | 7/8 |
+| eager1 (`--no-cuda-graph`) | 83349930 fa7111e2 47bdc748 8cc31ed0 2bed1a55 1f6d7d83 **47bdc748** 83349930 | 7/8 |
+| eager2 | **f6fa0ffd** fa7111e2 47bdc748 8cc31ed0 2bed1a55 1f6d7d83 83349930 83349930 | 7/8 |
+| eager3 | 83349930 fa7111e2 47bdc748 8cc31ed0 **396d2a2c** 1f6d7d83 83349930 83349930 | 7/8 |
+| fb2048_1（slots2048+SAFE）| **f6fa0ffd** fa7111e2 **83349930** 8cc31ed0 2bed1a55 1f6d7d83 **47bdc748** 83349930 | 5/8 |
+| fb2048_2（slots2048+SAFE）| 83349930 fa7111e2 47bdc748 8cc31ed0 2bed1a55 1f6d7d83 83349930 83349930 | 8/8 |
+
+`*` C=1 seed3：5 次重复里 4×95327eb9 + 1×47bdc748（§152 记录的是 47bdc748，仍是合法 outcome）。
+
+- 补充：C=1 用**完全相同的 C=8 recipe**（lanes=1、seed 1..8、BATCH=8/state slots=8/active=8/
+  KV_AUTO_LANE_TOKENS、window 默认 32768、graph；`c8v_gate_c1c8_s1..8`）也得到同一组 hash：
+  83349930 fa7111e2 47bdc748 8cc31ed0 2bed1a55 1f6d7d83 83349930 83349930 —— 所以逐 seed 差异来自
+  **batching 本身**，不是 recipe/geometry。
+- 8 个 arm 的 64 个输出全部落在同一个 **11 个文本的 outcome 池** 里；graph 与 eager 各 3 次都是 7/8
+  与 C=1 逐 seed 一致，偏差率相同（偏差的 hash 要么是 C=1 的另一个 outcome，要么在另一个 arm 出现过：
+  f6fa0ffd 在 graph2/eager2/fb2048_1；396d2a2c 在 §152 eager8；230d605c 在 §152 graphB）。
+  **没有任何 arm 出现 garbage/截断；graph 没有比 eager 更差；safe fallback(2048) 的两种结果也全在
+  同一 outcome 池内**（fb2048_2 8/8 精确等于 C=1）。
+- token 级：`generated_token_ids`（每请求 24 个）的 sha256 前缀与文本 sha 一一对应（11 个文本↔11 个
+  token-id 串，跨 arm 无冲突），即 hash 对比是 token-level 的，不是只看截断文本。
+- 结论：**不能把“与 C=1 某一次 hash 相同”当 bit-exact gate**——batched greedy 本身不确定，C=1 也不是
+  完全确定；可做的是 outcome 集/分布门禁（本次 graph/eager/fallback 全部通过）。C=1 基线 24-id
+  (w=1) 与 C=8 每 lane 输出都在同一池，没有发现 graph 引入的新失败类型。
+- 局限：serve 拒绝 `logprobs=true`/`top_logprobs`（`openai_chat_request.cpp`，400），没有 top-k logits
+  margin；`ninfer-perplexity` 只跑单流 prefill、无法对 C=8 多 lane streamed 路径算 PPL。故本轮没有
+  概率级数值门禁，只有 greedy 文本+token-id 的离散 outcome 对比。
+
+### (5) 24-id / PPL 门禁（canonical no-env，可做，已过）
+
+- 24-id：`ninfer.exe R:\model\qwen4_35b_a3b_q4native\qwen4_35b_a3b_q4native.ninfer --prompt
+  <audit-doc 前 400 字符> --max-new 24 --greedy --kv-dtype fp8 --max-context 1024 --print-token-ids` →
+  `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`
+  = release-notes 的 q4native golden（8194 序列）。**注意 `.temp/qsa_stream/gate_prompt_400.txt` 实际
+  410 字符**：400 前缀后面还粘着 ` [argv:2]`（从日志复制来的后缀）；整文件当 prompt 会跑出 30506
+  序列（那是 precision 的 golden），要 `Substring(0,400)`。`canonical-benchmark.md` §5 的 q4native
+  24-id（9859 序列）/PPL 14.046418 是旧号，release-notes 的 "Corrected gates" 后未同步。
+- PPL：`ninfer-perplexity.exe q4native --text .temp\p48\ppl_text.txt --context 512 --stride 256
+  --kv-dtype fp8 --log-level warning` → `overall 1441 0.161607 1.175399` = 记录的 q4native 1.175399。
+- 两门禁都是 no-env 普通路径（CLI fp8、max_context 1024 / 512-256），**不覆盖 streamed QSA / tier /
+  host-leg graph / C=8**，所以不能据此宣称 262k 数值正确；这是本轮最大的 correctness gap。
+
+### (6) controller 三档 / loop（4k C=8 配方，max_context=262144）
+
+- 无 adapter：`GET /control/state` → loop.loaded=false/bypass=true/passes=1；POST `/control/mode`
+  performance→stable→auto 均 200，`mode_live=true, live=true`，sequence 1→2→3；之后 8-lane 4k/24 wave
+  8/8，**8 个 hash 与 C=1 基线完全一致**（seed1..8：83349930 fa7111e2 95327eb9 8cc31ed0 2bed1a55
+  1f6d7d83 83349930 83349930）；GPU used 23,216→23,220 MiB。`/control/loop {"bypass":true}` 200；
+  `{"passes":2}` 400 `loop: no adapter is loaded`（预期）；invalid mode 400。
+- 加载 adapter（`NINFER_LOOP_ADAPTER=...Qwen4-35B-A3B-Loop.safetensors` + `NINFER_LOOP_EXPERIMENT=1`）：
+  * 原 recipe（graph、INDEX_LEAF_HOST=0）：**启动失败** `FATAL ... QSA stream runtime: index-key
+    allocation failed`（T=2 把 QSA n_blocks 翻到 1,048,576、KV pages 74,900，leaf 无法放 device）。
+  * +`NINFER_QSA_INDEX_LEAF_HOST=1`：可 start（`n_blocks=1048576`，host_total 21,760 MiB，leaf host
+    1,320 MiB，`free_after_mib=94.8–125.2` 很低），但 graph capture 失败
+    `cudaErrorStreamCaptureInvalidated: operation failed due to a previous error during capture`
+    （loop T=2 + graph 组合未过）。
+  * +leaf host=1 + `--no-cuda-graph`：start 成功；state loop.loaded=true/passes=2/active_passes=2；
+    T=2 1-lane 4k/24 request 1/1（0.97 s，hash 17f231a1），POST passes=1 → bypass=true → request hash
+    83349930（=stock）；再 passes=2 → 200。GPU used 23,554→23,678 MiB（总余量 ~886 MiB）。
+  * 即 **loop T=2 与 C=8/262k 配方的 graph 还没过；显存余量极小（要 leaf host 且关 graph）**。本轮只
+    证明控制面和 T=2/T=1 切换在 no-graph+leaf-host 下能跑。
+
+### (7) 复现与文件
+
+- 新脚本（.temp/qsa_stream，未跟踪）：`c8v_run.ps1`（wave）、`c8v_hash.ps1`（hash+token 日志）、
+  `c8v_control.py`（controller/loop）、`c8v_monitor.ps1`（10 s 显存/WS 采样）。
+- wave 日志：`c8v_ovf2048_base/safe*`、`c8v_40k_guard_2048.*`、`c8v_c8_150k_guard_win512k.*`、
+  `c8v_c1_262k_win512k_guard.*`、`c8v_c8_262k_win512k_guard.*`、`c8v_c8_262k_mem.csv`；
+  gate：`c8v_gate_graph1..3.*`、`c8v_gate_eager1..3.*`、`c8v_gate_fb2048_1..2.*` 与它们的
+  `*.jsonl`（generated_token_ids）；C=1：`.temp/decode-gpu/c8v_gate_c1_s*.*`；
+  `c8v_gate_24id_400.log`、`c8v_gate_ppl.log`、`c8v_control_modes.out.txt`、
+  `c8v_control_loop_nograph.out.txt`、`c8v_control_loop_fail_leaf0.err`、`c8v_control_loop_fail_leaf1_graph.err`。
+- 本 commit 改动：`qsa_layer.cpp`（guard + safe fallback 接线）、`include/ninfer/ops/qsa.h`、
+  `sparse_gqa_arguments.cuh`、`sparse_gqa_launch.cu`、`sparse_gqa_tile.cuh`、`sparse_gqa_simt.cuh`、本文档。
+
+### (8) 仍未过 / 风险（本轮之后）
+
+1. **262k 性能远未达标**：C=8 262k prefill aggregate 2.80k tok/s（目标 7k），C=1 262k decode
+   19.8 tok/s，C=8 尾段 aggregate decode ~15.6 tok/s（目标 150–180）；C=8 稳态 decode 未测（16 new）。
+2. **没有 streamed/C=8 的数值门禁**：24-id/PPL 是 no-env 普通路径；logits margin/top-logprobs 接口
+   不存在；本轮只有 greedy 文本/token-id outcome 集对比，且 batched greedy 本身不确定。
+3. **loop T=2 + C=8 配方**：原 recipe 启动 OOM（index-key）；leaf host 时 free_after 94.8–125.2 MiB
+   且 graph capture 失败；只有 no-graph+leaf-host 能 T=1/T=2 切换（1 lane 4k）。C=8 并发 loop、
+   262k loop 未测。
+4. **1M tensor/prompt**：本轮没跑 1M（stretch），§153 的 C=8×1M "能 start 但只 demand" 仍未实测真实
+   1M prompt decode。
+5. `NINFER_QSA_TIER_DIRECT_GUARD` 只路由 `width>1`；`width==1` decode 若 slots < batch×513（例如
+   vision c8 默认 4096）仍会在 direct 分支 overflow，需 +`SAFE_HOST_FALLBACK=1`（或 8192 slots）才正确。
+   若要默认安全，应把该 guard/fallback 收编进默认路径（本轮按要求只 env-gated）。

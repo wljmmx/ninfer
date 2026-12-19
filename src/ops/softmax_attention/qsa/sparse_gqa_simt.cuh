@@ -38,6 +38,12 @@ __launch_bounds__(Warps * 32) __global__ void sparse_gqa_simt_kernel(SparseGqaAr
             const int slot = a.stream_slots[global];
             physical = slot >= 0 ? std::int64_t(slot) : global;
             if (slot < 0) {
+                // NINFER_QSA_SAFE_HOST_FALLBACK: use the pinned-window slot map instead of the
+                // logical block id as a window offset (see sparse_gqa_tile.cuh).
+                if (a.stream_host_slots != nullptr) {
+                    const int host_slot = a.stream_host_slots[global];
+                    physical = host_slot >= 0 ? static_cast<std::int64_t>(host_slot) : 0;
+                }
                 if (a.debug_fallback_reads != nullptr) {
                     atomicAdd(a.debug_fallback_reads, 1ULL);
                 }

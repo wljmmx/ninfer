@@ -91,18 +91,28 @@ sparse_gqa_addresses(const SparseGqaArguments& a,
                 if (a.debug_fallback_reads != nullptr) {
                     atomicAdd(a.debug_fallback_reads, 1ULL);
                 }
+                // NINFER_QSA_SAFE_HOST_FALLBACK: with a pinned-window slot table the host block is
+                // window[host_slot_table[global]], not window[global]. The latter is only valid
+                // when the window is the whole backing and slots were allocated in block order.
+                // An unpinned block (-1) is clamped to window slot 0 so this can never read past
+                // the window.
+                std::int64_t host_block = global;
+                if (a.stream_host_slots != nullptr) {
+                    const int host_slot = a.stream_host_slots[global];
+                    host_block = host_slot >= 0 ? static_cast<std::int64_t>(host_slot) : 0;
+                }
                 s.addresses.key[i] =
-                    a.host_key.data + global * a.host_key.page +
+                    a.host_key.data + host_block * a.host_key.page +
                     std::int64_t(head) * a.host_key.head;
                 s.addresses.value[i] =
-                    a.host_value.data + global * a.host_value.page +
+                    a.host_value.data + host_block * a.host_value.page +
                     std::int64_t(head) * a.host_value.head;
                 if constexpr (kSparseQuantized<Storage>) {
                     s.addresses.key_scale[i] =
-                        a.host_key_scale.data + global * a.host_key_scale.page +
+                        a.host_key_scale.data + host_block * a.host_key_scale.page +
                         std::int64_t(head) * a.host_key_scale.head;
                     s.addresses.value_scale[i] =
-                        a.host_value_scale.data + global * a.host_value_scale.page +
+                        a.host_value_scale.data + host_block * a.host_value_scale.page +
                         std::int64_t(head) * a.host_value_scale.head;
                 }
             }

@@ -531,6 +531,9 @@ void launch_sparse_gqa_streamed(const Tensor& query, const Tensor& gate,
                          host_plane(layout.value_scale_offset, value_scale,
                                     layout.value_scale_row, layout.value_scale_head,
                                     layout.value_scale_page)};
+    // Env-gated by the caller (QsaSparseGqaStreamCache::host_slot_table is only set when
+    // NINFER_QSA_SAFE_HOST_FALLBACK=1). Null keeps the previous fallback addressing.
+    a.stream_host_slots = cache.host_slot_table;
     // Diagnostic (NINFER_QSA_FALLBACK_PROBE): how many block addresses in a streamed GQA launch
     // take the slot < 0 host fallback (UVA reads, "slow by design"). A non-zero count in a slow
     // window would blame the residency map; zero keeps the suspicion on the kernel/machine state.

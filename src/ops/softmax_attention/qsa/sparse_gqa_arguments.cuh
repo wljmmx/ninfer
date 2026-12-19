@@ -39,6 +39,10 @@ struct SparseGqaArguments {
     // Diagnostic (NINFER_QSA_FALLBACK_PROBE): counts streamed-fork block addresses that took the
     // slot < 0 host fallback instead of a resident device slot. Null in normal runs.
     unsigned long long* debug_fallback_reads = nullptr;
+    // NINFER_QSA_SAFE_HOST_FALLBACK: pinned-window slot map for the slot<0 host fallback, indexed
+    // by the collision-free logical block id. Null keeps the legacy block-id-as-window-offset
+    // addressing. The mapped -1 entry (block not pinned) is clamped to window slot 0.
+    const int* stream_host_slots = nullptr;
 
     __device__ int heads_per_kv() const { return query_heads / kv_heads; }
 

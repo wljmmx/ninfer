@@ -341,6 +341,12 @@ struct QsaSparseGqaStreamCache {
     // resident (slot_table maps it to -1, e.g. after a resolver overflow), the streamed sparse
     // kernel reads that block directly from here instead of dereferencing an invalid slot.
     const std::uint8_t* host_data = nullptr;
+    // NINFER_QSA_SAFE_HOST_FALLBACK: optional pinned-window slot map indexed by the same
+    // collision-free logical block id as `slot_table` (-1 = block not in the pinned window). When
+    // set, the slot<0 fallback addresses `host_data + host_slot_table[block] * block_bytes`
+    // instead of the legacy `host_data + block * block_bytes`, which is only valid when the host
+    // window is the whole backing allocation and the window slots happen to match block ids.
+    const std::int32_t* host_slot_table = nullptr;
 };
 
 [[nodiscard]] std::uint64_t qsa_sparse_gqa_stream_block_bytes(KvCacheStorage storage,
