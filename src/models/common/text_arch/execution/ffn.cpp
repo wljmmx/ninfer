@@ -2791,6 +2791,34 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                         });
                 }
             }
+            // NINFER_PREFILL_SEGMENTED=1 (default off): two masked GEMMs instead of one. The
+            // first runs on the wanted experts every run already holds (mask A: no upload),
+            // launched BEFORE ensure() - so its GPU work overlaps the copies ensure submits for
+            // the remaining experts. The second (mask B) runs after ensure() once those copies
+            // have landed. Only taken when prefill_segment_masks() says the pool's window covers
+            // the wanted set (no place_window growth while mask A's GEMM is in flight) and the
+            // host alias keeps every wanted route addressable (missing == 0).
+            std::vector<std::int32_t> prefill_seg_a;
+            std::vector<std::int32_t> prefill_seg_b;
+            bool prefill_segmented = false;
+            void* prefill_seg_mask_dev = nullptr;
+            if (!expert_ring) {
+                prefill_segmented = moe.stream->prefill_segment_masks(
+                    fetch.ids.data(), top_k, columns, prefill_seg_a, prefill_seg_b);
+            }
+            if (prefill_segmented) {
+                const std::size_t mask_count = static_cast<std::size_t>(moe.stream->count());
+                const auto seg_mask_span = workspace.alloc_bytes(mask_count * sizeof(std::int32_t));
+                prefill_seg_mask_dev = seg_mask_span.data;
+                core::copy_bytes(prefill_seg_mask_dev, prefill_seg_a.data(),
+                                 mask_count * sizeof(std::int32_t),
+                                 core::TransferDirection::HostToDevice, stream);
+                Tensor seg_mask(prefill_seg_mask_dev, execution.device(), DType::I32,
+                                {static_cast<std::int32_t>(mask_count)});
+                ops::routed_swiglu(hidden, routed, experts, routes,
+                                   ops::ExpertSubset{ops::ExpertSubsetKind::MaskOnes, seg_mask},
+                                   ops::MoeEpilogue::AddResidual, residual, arena, execution);
+            }
             ninfer::detail::SpanClock clk_ensure("ensure");
             if (!moe.stream->ensure(ids.data, top_k, columns, stream, fetch.ids.data())) {
                 throw std::runtime_error(moe.split->parameter +
@@ -2874,6 +2902,18 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                 if (probe_layer0) { (void)cudaEventRecord(probe_begin, stream); }
                 if (ring_issued > 0 && ring_ws != nullptr) {
                     // P1-C: defer=false - each segment call already ran its own reduce.
+                } else if (prefill_segmented) {
+                    // Mask B: the experts that were not resident before this layer's install
+                    // (the ones ensure just uploaded / the host alias now addresses).
+                    const std::size_t mask_count = static_cast<std::size_t>(moe.stream->count());
+                    core::copy_bytes(prefill_seg_mask_dev, prefill_seg_b.data(),
+                                     mask_count * sizeof(std::int32_t),
+                                     core::TransferDirection::HostToDevice, stream);
+                    Tensor seg_mask(prefill_seg_mask_dev, execution.device(), DType::I32,
+                                    {static_cast<std::int32_t>(mask_count)});
+                    ops::routed_swiglu(hidden, routed, experts, routes,
+                                       ops::ExpertSubset{ops::ExpertSubsetKind::MaskOnes, seg_mask},
+                                       ops::MoeEpilogue::AddResidual, residual, arena, execution);
                 } else {
                     ops::routed_swiglu(hidden, routed, experts, routes, {},
                                        ops::MoeEpilogue::AddResidual, residual, arena, execution);
@@ -2894,6 +2934,12 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                     ++moe_probe_count;
                 }
             } else {
+                if (prefill_segmented) {
+                    throw std::runtime_error(
+                        moe.split->parameter +
+                        ": NINFER_PREFILL_SEGMENTED expected every wanted route addressable via "
+                        "the host alias (the first masked pass already ran)");
+                }
                 // The host half has work, so this is the layer that pays phase two. The copy is
                 // ordered before the masked device run below, which is the only thing that writes a
                 // term this layer's residual merge reads - and the residual it copies is still the

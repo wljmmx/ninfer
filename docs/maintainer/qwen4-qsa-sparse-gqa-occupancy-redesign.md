@@ -2651,3 +2651,39 @@ branch is even reached by the best (leafdev + host-alias) recipe:
 
 State unchanged: 12k 1.8 s / 6.6k, 95k 33-36 s / 2.7-2.9k; defaults untouched, no release, docs
 only.
+
+## 122. 17:35 prefill round 7: first two-segment masked-GEMM prototype (env-gated, default off) - no gain and greedy differs
+
+Per the round-6 plan, a first runnable prototype of the resident-first / upload-second split was
+written (`NINFER_PREFILL_SEGMENTED=1`, default off; needs the leafdev+HOST_ALIAS recipe):
+
+- `expert_stream.h/.cpp`: new `ExpertStream::prefill_segment_masks(host_ids, top_k, tokens,
+  mask_a, mask_b)`. It requires prefill (`tokens > 8`), `NINFER_PREFILL_HOST_ALIAS`,
+  `host_->arena_device_base() != nullptr`, and `distinct <= cache_->resident_capacity(bank)` for
+  every run (so `set_resident_experts` does not call `place_window` while mask A's GEMM runs;
+  `seat_count()` is 0 for this pool layout). `mask_a` = wanted experts for which all runs
+  already have `expert_slot()`, `mask_b` = the remaining wanted; returns false if either is
+  empty. No ExpertCache API change was needed for this prototype.
+- `ffn.cpp`: in the `missing == 0`-capable path, before `ensure()`: H2D `mask_a`, launch
+  `ops::routed_swiglu(..., ExpertSubset{MaskOnes, mask_a}, MoeEpilogue::AddResidual, residual)`.
+  Then the existing `ensure()` (installs the wanted set, uploads the rest). After the addressable
+  check (still `addressable=16384/16384` under alias), in the `missing == 0` branch H2D `mask_b`
+  and launch `ops::routed_swiglu(..., MaskOnes mask_b, AddResidual, residual)`. The `missing>0`
+  branch throws if reached with the segmentation on (it would double count mask A; under alias
+  it is not reached).
+
+Measured (leafdev recipe + `NINFER_PREFILL_SEGMENTED=1` + `NINFER_PREFILL_GPU=1`, 12k prompt):
+
+- chunk0 ffn **311.1 ms** vs 315-317 control (only ~4-6 ms saved); TTFT 1.8 s unchanged.
+  Debug counters showed the split firing (e.g. distinct=85 held=65 uploading=20; 59/41/18) and
+  28 calls skipped because distinct (e.g. 192) > resident_capacity=188.
+- Greedy 64-token (40k chars) with the prototype: `"The user gives a \"Record\" with a bunch of
+  steps..."` against baseline `"The user has given a \"Record\" with many steps..."` - **the
+  greedy text differs**, so the two-AddResidual form does not preserve the single-GEMM rounding.
+  (The masked routed GEMM is also not proportionally cheaper: cutting the work in two and adding
+  the residual twice ate most of the overlap.)
+- Conclusion: rejected for use; env-gated prototype kept (default off) only as the starting
+  point for a future attempt. To have any chance at equivalence the two terms would have to be
+  combined in FP32 before a single residual add (A `Write` to mixed_f32, B accumulated into the
+  same buffer, one merge), and even then the per-route summation order differs from the
+  baseline's one GEMM. Best numbers stay 12k 1.8 s / 6.6k, 95k 33-36 s / 2.7-2.9k.

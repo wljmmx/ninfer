@@ -204,6 +204,16 @@ public:
     [[nodiscard]] std::uint32_t runs() const noexcept {
         return static_cast<std::uint32_t>(split_.empty() ? 1 : split_.size());
     }
+    // NINFER_PREFILL_SEGMENTED=1 (default off): for a prefill layer whose wanted set is partly
+    // already resident in the pool, split the layer's single routed GEMM into two masked passes:
+    // mask_a = wanted experts every run already holds before this layer's install (no upload
+    // needed), mask_b = the rest (the uploads). The caller launches mask_a's masked GEMM before
+    // ensure() and mask_b's after it, so the upload overlaps the first GEMM. Returns false when
+    // the split cannot be made (no alias, first call, all or nothing resident, or the pool
+    // window would have to grow - then place_window could move a slot segment A is reading).
+    bool prefill_segment_masks(const void* host_ids, std::int32_t top_k, std::int32_t tokens,
+                               std::vector<std::int32_t>& mask_a,
+                               std::vector<std::int32_t>& mask_b);
     // The pool's geometry, forwarded from the cache the layer is attached to, so a caller sizing a
     // prediction region reads the model's actual numbers instead of a constant. Both are 0 when no
     // cache is attached (a resident-only path), which the sizing decision treats as "no region".
@@ -1502,4 +1512,3 @@ bool pivot_experts_for_decode(cudaStream_t stream);
 void note_expert_request_begin();
 
 } // namespace ninfer::models::text_arch::execution
-

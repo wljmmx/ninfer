@@ -4256,6 +4256,64 @@ void ExpertStream::pivot_reset() noexcept {
     pivot_owner() = nullptr;
 }
 
+bool ExpertStream::prefill_segment_masks(const void* host_ids, std::int32_t top_k,
+                                         std::int32_t tokens, std::vector<std::int32_t>& mask_a,
+                                         std::vector<std::int32_t>& mask_b) {
+    static const bool on = [] {
+        const char* value = std::getenv("NINFER_PREFILL_SEGMENTED");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    if (!on || cache_ == nullptr || split_.empty() || host_ids == nullptr ||
+        tokens <= kSplitSetUpdateTokens) {
+        return false;
+    }
+    // Only the host-alias prefill form guarantees every wanted expert stays addressable after
+    // ensure (the pool's complement is served by the mapped tier); without it the second masked
+    // pass would read an address the publication never offered.
+    if (std::getenv("NINFER_PREFILL_HOST_ALIAS") == nullptr || host_ == nullptr ||
+        host_->arena_device_base() == nullptr) {
+        return false;
+    }
+    const std::size_t values = static_cast<std::size_t>(top_k) * static_cast<std::size_t>(tokens);
+    const auto* ids = static_cast<const std::int32_t*>(host_ids);
+    std::vector<std::uint8_t> in(static_cast<std::size_t>(count_), 0);
+    for (std::size_t i = 0; i < values; ++i) {
+        const auto expert = ids[i];
+        if (expert >= 0 && expert < count_) { in[static_cast<std::size_t>(expert)] = 1; }
+    }
+    std::size_t distinct = 0;
+    for (const auto flag : in) { distinct += flag != 0 ? 1U : 0U; }
+    if (distinct == 0) { return false; }
+    // Only split when the bank's own capacity covers the wanted set; a smaller capacity would
+    // make set_resident_experts call place_window and possibly move a neighbour's slots while
+    // mask A's GEMM reads them. (seat_count() is 0 for this pool layout; resident_capacity(bank)
+    // is the 188 seats per bank the install really sees.)
+    for (std::size_t index = 0; index < split_.size(); ++index) {
+        if (distinct > cache_->resident_capacity(split_[index].bank)) { return false; }
+    }
+    mask_a.assign(static_cast<std::size_t>(count_), 0);
+    mask_b.assign(static_cast<std::size_t>(count_), 0);
+    std::size_t held = 0, uploading = 0;
+    for (std::uint32_t expert = 0; expert < count_; ++expert) {
+        if (in[expert] == 0) { continue; }
+        bool resident = true;
+        for (std::size_t index = 0; index < split_.size(); ++index) {
+            if (!cache_->expert_slot(split_[index].bank, expert).has_value()) {
+                resident = false;
+                break;
+            }
+        }
+        if (resident) {
+            mask_a[expert] = 1;
+            ++held;
+        } else {
+            mask_b[expert] = 1;
+            ++uploading;
+        }
+    }
+    return held != 0 && uploading != 0;
+}
+
 bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std::int32_t tokens,
                                 cudaStream_t stream, const std::int32_t* host_ids) {
     if (top_k <= 0 || tokens <= 0) {
