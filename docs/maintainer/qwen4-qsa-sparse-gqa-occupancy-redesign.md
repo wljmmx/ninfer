@@ -1624,3 +1624,19 @@ From STAGE_TIMING forced CPU: host_submit150–158ms/token vs compute~13ms. Door
   4. the host service loop polls cudaEventQuery / services worker completions before sampling.
 - This is the concrete code seam; need careful lifetime (move fetch host vectors into the job, one
   host_out slot per outstanding layer, release after merge+wait). No code changed this round.
+
+## 98. 09:37 doorbell needs more than a worker: the synchronous fetch must also go
+
+- `split_host_routed_ffn` is called only after `fetch_host_routed_rest` (ffn.cpp ~2434) has already
+  D2H-copied x/residual/ids/coefficients and synchronised the compute stream. That sync is before the
+  CPU half and would still block run-ahead even if the CPU worker is async.
+- Also CpuExecutionView::run is a synchronous collective and docs forbid concurrent runs; CPU jobs
+  must be serialized through one service thread/turn queue, not 40 parallel workers.
+- So the real Strata doorbell path is:
+  1. GPU publishes x_f/ids/coeffs/residual to mapped-pinned memory via a kernel (no
+     fetch_host_routed_rest sync);
+  2. device waits on mapped flag before merge;
+  3. one host service thread drains doorbell generations in order, calls the optimized CPU kernel,
+     writes mapped host_out, sets flag;
+  4. main enqueues wait+merge with mapped host_out for each layer and runs ahead.
+- This is the actual scope of the doorbell rewrite. No code changed yet; goal active.
