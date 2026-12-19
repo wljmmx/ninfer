@@ -1484,3 +1484,13 @@ layer.hpp:413-453 (THE DOORBELL), graph.hpp:9-25, docs/DETAILS.md.
 - Possible remaining optimizations: call a fused-width dot with a synthetic row map or specialize
   the split gate/up loop to avoid repeated group-scale loads/activation-scale setup; needs kernel
   redesign rather than config.
+
+## 88. 09:23 AVX2 split-CPU kernel: compute improves to ~95–104us/expert
+
+- Added env NINFER_CPU_SPLIT_AVX2 selecting the AVX2 groupwise-int kernel (its Simd supports the
+  optimized int16 q4 dot) for the split gate/up path.
+- FORCE=8 test (CPU policy on, 12k+4): compute **94.8–104.1us/expert** (vs default avx512_bf16
+  117–139us), span30.3us, decode8.8 tok/s (4-token sample; default was10.3 — not conclusive),
+  generated text identical to old split kernel (`We need to figure`, sha a130e8bf…).
+- Still ~2x slower than the fused optimized anchor 48.4us/expert. AVX2 path is a compute win;
+  decode needs a longer sample after full validation.

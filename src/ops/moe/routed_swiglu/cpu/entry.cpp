@@ -337,6 +337,10 @@ void routed_swiglu(const Tensor& x, const RoutedSwiGLUProfile& profile,
             plan.token_block = 8;
             plan.down_bits    = 5;
             plan.gate_bits    = 4;
+            if (std::getenv("NINFER_CPU_SPLIT_AVX2") != nullptr) {
+                plan.kernel      = &detail::moe_cpu::groupwise_int::avx2;
+                plan.max_columns = 2;
+            } else
             switch (impl::select_isa(execution.features())) {
             case impl::Isa::Avx512Bf16:
                 plan.kernel      = &detail::moe_cpu::groupwise_int::avx512_bf16;
