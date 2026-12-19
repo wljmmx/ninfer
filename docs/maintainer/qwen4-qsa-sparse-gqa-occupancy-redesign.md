@@ -4759,11 +4759,13 @@ req-keys 0.003 | upload-turn 0.15–0.22。
 
 `[prefill-gpu] tokens=2048 steps=40 total≈325–345 ms | ple=13.4 mixer=151.3 post=17.2 ffn=145.7 tail=4.4`。
 同配方 `NINFER_QSA_OP_TIMING=1`（opt13，wall 40.46 s，事件同步把 30 ms 从 route wait 移到 attn，总数不变）：
-QSA10 gpu = **58.7 ms/chunk**。⇒ mixer 151.3 = QSA 58.7 + **dense/GDN ~92.6 ms（30 层×~3.1 ms）**；
+QSA10 gpu = **58.7 ms/chunk**。GDN 的 GPU 分段（临时事件计时 `NINFER_GDN_GPU_TIMING`，见 (8)）：30 个 GDN 层
+合计 **~37 ms**（proj 30×0.69=20.7、out 30×0.23=6.9、rec 30×0.19=5.7、conv 2.3、norm 1.0、control 0.4；
+单层 1.24 ms），所以 mixer span 151.3 ≈ QSA 58.7 + GDN 37 + **~55 ms 的 host/idle 空档**（不是 GDN 算力）。
 `mixer.ple` 13.4 与 `[ple-t]` 一致。FFN span 145.7 里真 kernel 只有 99（gate_up 58.8、down 31.2、reduce 3.2、
 shared 5.8），其余是 route ids 的 D2H 同步等 GPU drain / ensure host。
-**下一个 −25 ms 的候选：dense/GDN 92.6 ms（最大单项，不在本轮 FFN/PLE 范围）；其次 FFN gate_up 47 TFLOPS
-有效算力（128 列实验失败）、post=17.2、route sync idle。**
+**剩下可动的：mixer 的 ~55 ms host/idle、FFN gate_up（47 TFLOPS 有效算力）、post=17.2、FFN span 的 ~46 ms
+idle / route sync。**
 
 ### (5) 本轮试过、无收益 / 已回退的 env（代码全部回退）
 
@@ -4785,6 +4787,39 @@ shared 5.8），其余是 route ids 的 D2H 同步等 GPU drain / ensure host。
   （gate_g64_base3）和 `839c71ae…`（gate_g64_base2）；新 env 的另一次是 `839c71ae…`（gate_g64_new）。
   即新 env 没有产生新的 outcome 类别，`4bc1b213` 可直接复现。
 
+### (8) GDN probe（`NINFER_GDN_GPU_TIMING` 临时事件计时，代码已回退）
+
+- `[gdn-gpu]` deep（128 个 30-call 均值）：control 0.012 | **proj 0.693** | conv 0.078 | rec 0.190 |
+  norm 0.035 | **out 0.232** | total **1.241 ms/layer**（30 层 ⇒ ~37 ms/chunk）。GDN 的 host 链很短
+  （`NINFER_GDN_OP_TIMING`：total 0.19 ms/layer）。proj/out 已是 ~150 TFLOPS 级（w4a8/w4a8_linear_add
+  路径），不是可简单再砍的算子。
+- **`NINFER_GDN_CHUNK=64`（已有 env，默认 32）**：C=1 262k wall **31.09 s / 8.44k tok/s**（−9 s），但数值变：
+  24-id `760 1156 369 30506 1092 7701 310 381 449 23513 5020 593 3274 4108 883 2548 286 2414 494 449 40352
+  15400 328 45`（非 golden）；PPL `overall 1441 0.173475 1.189431`（golden 1.175399，+1.2%）；4k/64 greedy
+  `157343a4…`。ledger 220 已记录 CH=64 自第 13 token 分岔（bf16 级差异）。**按"严格门禁、只换验收口径
+  不改正确性"的要求不采纳**，默认 CH=32 不动。`NINFER_GDN_TILE8=1` 中性（40.72 s），无收益。
+
+### (9) C=8 × 262k 验证（graph，max_new=64；`final_c8_262k_mn64`）
+
+配方 = §155 的 C=8 262k 配方（`--max-concurrency 8 --cuda-graph --max-context 262144 --prefill-chunk 1024`，
+`NINFER_QSA_STREAM_SLOTS=65536 NINFER_EXPERT_CACHE_MB=16000 NINFER_QSA_TIER_GROUP0=2048
+NINFER_QUEUE_PREFILL_RATE=4000`；**不带** `NO_TIER_WINDOW_DIRECT`，graph 配方不能带）+ 本轮
+`NINFER_PREFILL_FAST_SET_STATIC=1 NINFER_ENSURE_SKIP_RESID=1 NINFER_PLE_PREFETCH=0`；
+`-Lanes 8 -Chars 875000 -MaxNew 64`（每 lane prompt 261,440–261,946，sum 2,093,674）。
+
+| arm | wall | TTFT | per-request prefill | aggregate prefill | ok |
+|---|---:|---|---:|---:|---:|
+| §156 同配方 max_new=64 | 448.51 s | 7m21.1–7m26.3 | — | ~4.68k | 8/8 |
+| **本轮** | **368.87 s** | **6m2.8–6m6.9** | **5.54–5.86k** | **5,676** | **8/8** |
+
+- aggregate = 2,093,674 / 368.87 = 5,676 tok/s（−17.8% wall，+21% aggregate）；8/8 成功、server alive；
+  `unable to reserve` / `cudaErrorIllegalAddress` / `CUDA_CHECK` 0 条；`free_after_mib=289.2`，
+  `[graph] capture measured +74.8 MiB`（allowance 96.0），`n_slots=65536`。
+- C=8 的 per-request 5.54–5.86k < C=1 6.52k：graph 配方带 direct guard（每 QSA 层多 visible-blocks pin 标记），
+  不能用 `NO_TIER_WINDOW_DIRECT`；C=1 eager 的 6.52k 是 demand 路径。
+- 仍是 8 个 lane 并发共享 1 卡：aggregate 5.68k = 8 lane × ~710 tok/s 的有效 per-lane 速率；
+  7k 未达。`NINFER_GDN_CHUNK=64`（31.09 s C=1）没有带进这次 C=8。
+
 ### (7) 复现 / 文件
 
 - 最终 C=1 262k：`powershell -File .temp\qsa_stream\pref262_run.ps1 -Name final_c1_262k -Lanes 1
@@ -4795,5 +4830,7 @@ shared 5.8），其余是 route ids 的 D2H 同步等 GPU drain / ensure host。
 - 日志（.temp/qsa_stream）：`reconf_c1_262k.err`（改前）、`opt1/opt4/opt7_c1_262k.err`（A/B）、
   `opt8/opt9/opt10`（MOE/shared 计时）、`opt11_c1_262k.err`（columns=128）、`opt13`（QSA OP timing）、
   `opt14/opt15`（干净 arm）、`opt16`（PLE_Q4_FAST off）、`opt17`（PREFILL_GPU 时间线）、
-  `final_c1_262k.err`、`gate_g64_new*.wave`、`gate_g64_base2/base3.wave`、gate 日志。
+  `final_c1_262k.err`、`gate_g64_new*.wave`、`gate_g64_base2/base3.wave`、gate 日志、
+  `gdn1/gdn4_c1_262k.err`（GDN_OP/GPU timing）、`gdn2_c1_262k.err`（CHUNK=64）、`gdn3`（TILE8）、
+  `final_c8_262k_mn64.{err,wave}`（C=8 验证）。
 - 本 commit：`expert_stream.cpp`（两个默认关闭的 env）+ 本文档。`NINFER_PLE_PREFETCH=0` 是已有 env，只进 recipe。
