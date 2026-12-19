@@ -1727,3 +1727,15 @@ From STAGE_TIMING forced CPU: host_submit150–158ms/token vs compute~13ms. Door
 - Without static_placement the chunk512 static-profile run passes but decode is only11.6 because
   the static-host-seat decode branch falls back to the id-prefix pool set (static_placement would
   have used profile core but crashes). So neither combination gives a fast decode.
+
+## 106. 10:36 attempted profile-core decode fix: allowing static_set_ without static_placement_ crashes
+
+- Change tried: extend ensure_split's static-placement/profile-core branch condition from `static_placement_`
+  to `static_placement_ || planned_tier`, so a profile seat plan would use the hot profile core
+  instead of the id-prefix branch when static_placement_ is false.
+- Result: server startup/warmup crashed with
+  `core/device.cu:201 CUDA_CHECK(cudaStreamSynchronize(stream)) failed: cudaErrorLaunchFailure`.
+  So the profile core publish path requires the full static-placement state; using it for profile
+  seat plans without static placement is not safe. Patch reverted.
+- Thus static-profile decode remains at idle-prefix fallback (11.6 tok/s with chunk512); static
+  placement variants crash. Need a deeper static-seat implementation or doorbell, not this patch.
