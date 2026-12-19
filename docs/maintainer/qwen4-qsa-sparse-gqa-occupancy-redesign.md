@@ -2687,3 +2687,38 @@ Measured (leafdev recipe + `NINFER_PREFILL_SEGMENTED=1` + `NINFER_PREFILL_GPU=1`
   combined in FP32 before a single residual add (A `Write` to mixed_f32, B accumulated into the
   same buffer, one merge), and even then the per-route summation order differs from the
   baseline's one GEMM. Best numbers stay 12k 1.8 s / 6.6k, 95k 33-36 s / 2.7-2.9k.
+
+## 123. 19:10 prefill round 8: single-residual-merge segmented prototype - still not greedy-equivalent, chunk0 unchanged
+
+Round-7's two `AddResidual` passes were changed to the form the lead asked for: both segments
+produce FP32 terms and **one** kernel merges them with the residual.
+
+- `ffn.cpp` (still behind `NINFER_PREFILL_SEGMENTED=1`, default off): segment A (before
+  `ensure()`) now runs `routed_swiglu(MaskOnes mask_a, MoeEpilogue::Write)` into a new FP32
+  `seg_a` tensor; segment B (after `ensure()`) runs `routed_swiglu(MaskOnes mask_b,
+  MoeEpilogue::Write)` into `seg_b`; the final merge is
+  `ops::moe_merge_host_term(seg_a.data, seg_b.data, residual.data, hidden*columns, stream)`,
+  the same kernel the missing>0 path uses: `RNE_bf16(residual + host + gpu)` = residual + A + B
+  with a single residual read/round. (The routed_swiglu validator only allows FP32 output with
+  `Write`, so `AddResidual` into an FP32 accumulator is not a legal call - hence the two FP32
+  terms.)
+- The opposite merge order (`residual + B + A`, swapping the host/gpu arguments) was also built
+  and tested; it differs as well.
+
+Measurements (12k prompt, leafdev recipe + SEGMENTED + PREFILL_GPU):
+
+- 4-token: TTFT 1.8 s (unchanged); chunk0 ffn **316.4 ms** (control 315-317, no gain). Chunks 1-4
+  ffn 112/99/97/103 and the last 1724 92 ms - slightly under the 108-115 / 100 control, because
+  the masked Write + FP32 merge path is a little cheaper than the single AddResidual GEMM there.
+- Greedy 64-token (40k chars) with residual + A + B: `"The user has given a long list of records
+  with steps and word lists..."`; with residual + B + A: `"We need to figure out what the user
+  wants..."`; baseline: `"The user has given a \"Record\" with many steps, each with a list of
+  words..."`. **Both fail the greedy gate** even with a single residual merge - the per-route
+  accumulation was split into two FP32 sums (A then B), which is not the single-GEMM summation
+  order. The chunk0 overlap also did not materialise (mask A's masked GEMM does not run
+  concurrently through the whole upload window; the upload is submitted after ensure's host
+  bookkeeping and the second pass still waits for it).
+- Conclusion: this kernel path cannot pass `greedy == baseline` without reproducing the exact
+  per-route summation order of the single GEMM; none of the three orderings tried does. The
+  env-gated prototype stays default-off in the tree as the record of the attempt. Best numbers
+  unchanged: 12k 1.8 s / 6.6k, 95k 33-36 s / 2.7-2.9k.

@@ -2802,6 +2802,7 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             std::vector<std::int32_t> prefill_seg_b;
             bool prefill_segmented = false;
             void* prefill_seg_mask_dev = nullptr;
+            void* prefill_seg_a_f32 = nullptr;
             if (!expert_ring) {
                 prefill_segmented = moe.stream->prefill_segment_masks(
                     fetch.ids.data(), top_k, columns, prefill_seg_a, prefill_seg_b);
@@ -2815,9 +2816,11 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                                  core::TransferDirection::HostToDevice, stream);
                 Tensor seg_mask(prefill_seg_mask_dev, execution.device(), DType::I32,
                                 {static_cast<std::int32_t>(mask_count)});
+                Tensor seg_a = workspace.alloc(DType::FP32, {hidden.ne[0], columns});
+                prefill_seg_a_f32 = seg_a.data;
                 ops::routed_swiglu(hidden, routed, experts, routes,
                                    ops::ExpertSubset{ops::ExpertSubsetKind::MaskOnes, seg_mask},
-                                   ops::MoeEpilogue::AddResidual, residual, arena, execution);
+                                   ops::MoeEpilogue::Write, seg_a, arena, execution);
             }
             ninfer::detail::SpanClock clk_ensure("ensure");
             if (!moe.stream->ensure(ids.data, top_k, columns, stream, fetch.ids.data())) {
@@ -2904,16 +2907,22 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                     // P1-C: defer=false - each segment call already ran its own reduce.
                 } else if (prefill_segmented) {
                     // Mask B: the experts that were not resident before this layer's install
-                    // (the ones ensure just uploaded / the host alias now addresses).
+                    // (the ones ensure just uploaded / the host alias now addresses). It writes
+                    // its own FP32 term; ONE merge folds residual + A + B in the same order the
+                    // missing>0 path uses (moe_merge_host_term: RNE_bf16(residual + host + gpu)),
+                    // so the residual is read and rounded exactly once, like the single-GEMM form.
                     const std::size_t mask_count = static_cast<std::size_t>(moe.stream->count());
                     core::copy_bytes(prefill_seg_mask_dev, prefill_seg_b.data(),
                                      mask_count * sizeof(std::int32_t),
                                      core::TransferDirection::HostToDevice, stream);
                     Tensor seg_mask(prefill_seg_mask_dev, execution.device(), DType::I32,
                                     {static_cast<std::int32_t>(mask_count)});
+                    Tensor seg_b = workspace.alloc(DType::FP32, {hidden.ne[0], columns});
                     ops::routed_swiglu(hidden, routed, experts, routes,
                                        ops::ExpertSubset{ops::ExpertSubsetKind::MaskOnes, seg_mask},
-                                       ops::MoeEpilogue::AddResidual, residual, arena, execution);
+                                       ops::MoeEpilogue::Write, seg_b, arena, execution);
+                    ops::moe_merge_host_term(seg_b.data, prefill_seg_a_f32, residual.data,
+                                             static_cast<int>(hidden.ne[0]) * columns, stream);
                 } else {
                     ops::routed_swiglu(hidden, routed, experts, routes, {},
                                        ops::MoeEpilogue::AddResidual, residual, arena, execution);
