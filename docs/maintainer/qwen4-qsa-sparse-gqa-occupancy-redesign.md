@@ -1494,3 +1494,14 @@ layer.hpp:413-453 (THE DOORBELL), graph.hpp:9-25, docs/DETAILS.md.
   generated text identical to old split kernel (`We need to figure`, sha a130e8bf…).
 - Still ~2x slower than the fused optimized anchor 48.4us/expert. AVX2 path is a compute win;
   decode needs a longer sample after full validation.
+
+## 89. 09:25 longer forced-CPU samples: default split fast (avx512_bf16) has better decode than AVX2
+
+- 12k+64, FORCE=8, CPU policy on, SPLIT_FAST=1:
+  - default (avx512_bf16 split path): wall18.92s, prefill1.06k, **decode8.3 tok/s**, decodehost7.6s
+  - AVX2 split path: wall19.59s, prefill1.04k, **decode7.8 tok/s**, decodehost8.0s
+- The AVX2 path had lower reported compute (95–104us vs117–139us) but worse wall decode; likely
+  AVX512-BF16's gate/up throughput and width (max_columns4) win overall. Reverted the AVX2 option;
+  default NINFER_CPU_SPLIT_FAST path remains best.
+- Still ~8.3 tok/s with 100% CPU route, far from target; need major further CPU kernel work or
+  different hot-set/cache strategy.
