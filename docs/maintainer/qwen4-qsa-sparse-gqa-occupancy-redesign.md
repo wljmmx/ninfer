@@ -4675,3 +4675,125 @@ recipe = §155 的 C=8 262k 配方（`slots=65536 ec=16000 group0=2048 QUEUE_PRE
   -Ready 400 -Timeout 2400 -NoGraph -ExtraEnv 'NINFER_QSA_STREAM_SLOTS=65536;NINFER_EXPERT_CACHE_MB=16000;
   NINFER_QSA_TIER_GROUP0=2048;NINFER_QSA_NO_TIER_WINDOW_DIRECT=1;NINFER_GAP_SPLIT=1'` 等（换诊断 env）。
 - 本 commit 仅 doc §156。
+
+
+## 157. 262k prefill fixed cost II：STATIC_PLACEMENT 下启用 prefill fast set + PLE_PREFETCH=0 → C=1 262k 57.2→40.0s（6.52k）
+
+结论：在 §156 配方（C=1 262k eager：slots65536 / ec16000 / group0=2048 +
+`NINFER_QSA_NO_TIER_WINDOW_DIRECT=1`）上，先把 `ffn.ensure` 的 host 固定成本 **77.7→18.4 ms/chunk**：
+`NINFER_PREFILL_FAST_SET_STATIC=1`（配合已有 `NINFER_PREFILL_FAST_SET=1`）让 "一条 route-union 直接生成
+wanted / required_" 的快速路径也能在 `NINFER_STATIC_PLACEMENT=1` 下用（只对 prefill；按 generic 路径的
+`hot_cap`=177 截断、顺序与集合逐项相同），`required_` 从 49,152 个 route key 的 push+sort+unique 变成 744 个
+distinct key；`NINFER_ENSURE_SKIP_RESID=1` 跳过只为 `[host]` 报告服务的 16384×3 residency 统计循环
+（resid 0.42 ms/layer；placement_mode 下 `covered` 本就是 false，不影响任何决策）。再把已有 PLE 映射预取关掉
+（**`NINFER_PLE_PREFETCH=0`**，无需新代码）：deep window 的 `seal+wait` 71–81→13–15 ms、`mixer.ple`
+66.4→12.3 ms。C=1 262k：wall **57.22→40.0 s**（TTFT 39.9 s，prefill **4.55k→6.52k**），deep chunk
+~448→~318 ms。
+
+`NINFER_PREFILL_GPU`（已有诊断）给出本轮的 GPU 时间线（deep chunk）：`total≈332 ms | ple=13.4 mixer=151.3
+post=17.2 ffn=145.7 tail=4.4`；其中 QSA10 gpu 58.7 ms（`NINFER_QSA_OP_TIMING`）→ **dense/GDN ≈ 92 ms
+（30 层 ×~3.1 ms）是当前最大单项**，FFN 真 kernel 99 ms（gate_up 58.8 + down 31.2 + reduce 3.2 + shared 5.8）。
+7k（293 ms）还差 ~25 ms。本轮两个 FFN 尝试（columns=128、PLE fast decode 等）都无收益并已回退，见 (5)。
+
+### (1) 复测 §156（改前，`reconf_c1_262k.err`）
+
+配方 = §156 的 C=1 eager 配方（`--chars 870000 --max-new 8 --prefill-chunk 1024`，prompt 260,038，
+`NINFER_QSA_STREAM_SLOTS=65536 NINFER_EXPERT_CACHE_MB=16000 NINFER_QSA_TIER_GROUP0=2048
+NINFER_QSA_NO_TIER_WINDOW_DIRECT=1`），诊断 `NINFER_GAP_SPLIT=1 NINFER_ENSURE_SPLIT=1 NINFER_ROUTE_SPLIT=1
+NINFER_PLE_TIMING=1`，wall 57.22 s（4.55k）。deep chunk 均值（ms/chunk，40 层合计）：
+
+| 项 | ms/chunk | 子项 |
+|---|---:|---|
+| post.ffn | **271.8** | route 183.5（wait；GPU drain）/ ensure 77.7 / shared 7.8 / mask 1.8 |
+| mixer.attn | 98.0 | QSA + dense |
+| mixer.ple | 70.0 | |
+| chunk.embed 5.2 / mixer.combine 1.1 / post.combine 0.7 / 其余 ~1.4 | | |
+
+- `[spl]` deep：total 1.79–2.17 ms/layer | resid 0.41–0.47 | fill 0.93–1.00 | install 0.07–0.12 | tail 0.13–0.18
+  | upload-turn 0.11–0.45 | set 0.07 | head 0.011 | note 0.006 | dump 0.004。⇒ fill 的 0.95 ms 是
+  `required_` 的 49,152-key 排序（`prefill_fast_set` 被 `!static_placement_` 排除，走的是 generic 循环）。
+- `[ple-t]` deep：rows 32768，hits ~17.3k，shared ~14.4k/0，pages 0–1049，mapped 943–1049，jobs 0–64，
+  cold=1，`seal+wait` 71.4–81.3 ms，worker `hash+wait+decode` 合计 <0.5 ms。临时插桩（已回退）：`request()`
+  32768 次共 **8.6–9.2 ms**（fresh 2.5–2.7 / 解码 2.4–2.6 / row_index.find 1.2–1.5），所以 §156 的
+  "90 ms 花在 RowReader::request()" 不成立；大头在 `pump()`，且 `prefetch_cold` 之后消费者仍用映射逐个
+  page-fault（~65 µs/page × 943），`pages`(ReadQueue 读) = 0。
+- `[split] columns=64 gate_up 1.47 ms / down 0.78 ms / epilogue(reduce) 0.08 ms`（`NINFER_MOE_SPLIT_TIMING`，
+  临时加了 reduce 事件）；shared 段 0.145 ms（`NINFER_SHARED_TIMING`，临时）。本 artifact 的 FFN 不是
+  GGML token kernel：profile = Q4_G64_FP16 split gate/up + Q5_G64_FP16 down（h2048_i512_e256_k8，256 experts，
+  top_k 8），2048 tokens 走 `ExpertImplementation::GroupwiseInt` 的 grouped 路径（plan.columns=64）。
+  `grouped_prefill_supported()` / `NINFER_GGML_GROUPED` 对它不生效；`NINFER_MOE_INT8_MMA` 在 split gate/up
+  的 `if constexpr (GateUp::kSplit)` 分支被跳过。§156 的 "GGML MoE token-kernel" 说法作废。
+
+### (2) 改动（全部 env-gated；默认 unset 时逐字节不变；本 commit 只动 `expert_stream.cpp`）
+
+- `NINFER_PREFILL_FAST_SET_STATIC=1`（默认 off，需 `NINFER_PREFILL_FAST_SET=1` + `NINFER_STATIC_PLACEMENT=1`）：
+  仅当 `seat_window && !devroute_pred && !frozen_ && prefill_cpu_mask_empty && prefill_ring_empty &&
+  tokens > 8 && distinct.size() <= count_` 且**每个 run 的 distinct 都填满 hot_cap** 时，让 fast set 在 static
+  placement 的 prefill 生效。`set = prefill_ordered`（route 首次出现序）截断到 `hot_cap[index]`，与 generic
+  循环的 "前 hot_cap 个 distinct" 同序同集合；`split_prev_`、`chosen`、`inside_gate` 的记账照 generic 写；
+  `required_` 走已有的 `prefill_fast_set` 分支（distinct×runs，744 key）。decode / 不满足条件的 prefill
+  仍走原 generic 路径。
+- `NINFER_ENSURE_SKIP_RESID=1`（默认 off）：跳过 `ensure_split` 里对 16384 routes×3 runs 的
+  `expert_slot+offset` residency 统计循环（只加 `residency_routes_/inside_`，只被 `[host]` 报告读取）。
+- 未改代码：**`NINFER_PLE_PREFETCH=0`**（已有旋钮）是 PLE 的大头。把 deep window 943 个新页从
+  "prefetch 映射冷页 → 消费者 66 µs/page 串行 fault" 改成 ReadQueue（buffered, depth 128）读：
+  `[ple-t]` `pages=943 bytes=3.86MB, mapped=0 planned=0 jobs=0, cold=0`，`seal+wait` 13–15 ms。
+
+### (3) 262k C=1 A/B（eager；除注明外都带 §157(1) 的 4 个诊断）
+
+| arm | 额外 env | wall | 结果 |
+|---|---|---:|---|
+| reconf 基线 | — | 57.22 s | deep 448 ms；ensure 77.7，ple 70.0 |
+| opt1 | FAST_SET_STATIC + SKIP_RESID + PLE_Q4_FAST | 49.65 s | 3 个 env 同开；ensure →18.7 |
+| opt4 | 同上，诊断换 GAP+ENSURE+PLE_TIMING | 50.23 s | `[spl]` total 0.44–0.56 ms/layer |
+| **opt7** | **+ PLE_PREFETCH=0** | **40.38 s** | mixer.ple 66.4→12.3；deep ~318 ms |
+| **final** | 干净 recipe（无 GAP/diag）：FAST_SET_STATIC+SKIP_RESID+PLE_PREFETCH=0 | **40.0 s** | TTFT 39.9 s，**prefill 6.52k** |
+
+opt7 deep chunk 均值（ms/chunk）：post.ffn **204.5**（route 175.9 / ensure **18.4** / shared 7.8 / mask 1.5）、
+mixer.attn 92.7、mixer.ple **12.3**、chunk.embed 5.0、chunk.ple_open 1.6、mixer.combine 1.1、
+post.combine 0.6、其余 ~1.6。`[spl]` deep：total 0.44–0.56 ms/layer | head 0.011 | note 0.006 | dump 0.004 |
+resid **0** | set 0.020–0.024 | fill **0.026–0.037** | install 0.081–0.119 | required 0.002 | tail 0.138–0.156 |
+req-keys 0.003 | upload-turn 0.15–0.22。
+
+### (4) GPU 时间线（`NINFER_PREFILL_GPU=1`，opt17，wall 40.50 s）
+
+`[prefill-gpu] tokens=2048 steps=40 total≈325–345 ms | ple=13.4 mixer=151.3 post=17.2 ffn=145.7 tail=4.4`。
+同配方 `NINFER_QSA_OP_TIMING=1`（opt13，wall 40.46 s，事件同步把 30 ms 从 route wait 移到 attn，总数不变）：
+QSA10 gpu = **58.7 ms/chunk**。⇒ mixer 151.3 = QSA 58.7 + **dense/GDN ~92.6 ms（30 层×~3.1 ms）**；
+`mixer.ple` 13.4 与 `[ple-t]` 一致。FFN span 145.7 里真 kernel 只有 99（gate_up 58.8、down 31.2、reduce 3.2、
+shared 5.8），其余是 route ids 的 D2H 同步等 GPU drain / ensure host。
+**下一个 −25 ms 的候选：dense/GDN 92.6 ms（最大单项，不在本轮 FFN/PLE 范围）；其次 FFN gate_up 47 TFLOPS
+有效算力（128 列实验失败）、post=17.2、route sync idle。**
+
+### (5) 本轮试过、无收益 / 已回退的 env（代码全部回退）
+
+| 试法 | 结果 |
+|---|---|
+| `NINFER_MOE_GROUP_COLUMNS=128`：q4 gate/up `grouped_q4_gate_up<...,8,128,2,Any>`（256 thr，16 col/warp；48 KiB 静态 smem 正好顶格，h2560 超限故 `if constexpr(S::hidden==2048)` 才实例化）+ down `grouped_integer_down<...,16,128>`（512 thr，launch_bounds 改 2） | **变慢**：wall 42.95 vs 40.71（同带 MOE_SPLIT 诊断）；`[split] columns=128 gate_up 1.890 / down 0.787`（128 列下 gate_up 1.47→1.89）。假设（64 列时 jobs=Σceil(n_e/64)≈1.47×256 造成 ~1.47× 权重读）不成立 ⇒ FFN 是算力/占用率受限，不是带宽受限。已回退。 |
+| `NINFER_PLE_Q4_FAST=1`（q4_g64 host 行解码：组 scale 提升 + 16 项 bf16 LUT，逐位等价） | 中性：解码 2.53 vs 2.59 ms/window，wall 40.4 vs 40.57 s（fast off）；编译器已把这 160-lane 标量环跑得够快（~79 ns/row）。已回退。 |
+| `NINFER_PLE_QUEUE_LOOKAHEAD=32`、`NINFER_PLE_POLL_FAST=1`（USER-MODE `HasOverlappedIoCompleted`） | 无收益（seal+wait 不变；`pump` 的 qpoll 0.32→0.05 ms 但总量不变）。已回退。 |
+| `NINFER_MOE_SPLIT_TIMING` 增加 reduce 事件、`NINFER_SHARED_TIMING`、PLE request/pump/tick 临时计时、`NINFER_PLE_PUMP_DEBUG` | 仅诊断；已回退（数字见 (1)(4)）。 |
+
+### (6) 正确性（本轮 build，env 只有 (2)(3) 的最终三件）
+
+- 24-id canonical（no env，`ninfer.exe`）：`760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874
+  883 2548 286 2414 3376 48 16451 19 12 18` = golden（`pref262_gate_24id.log`）。
+- PPL canonical（no env）：`overall 1441 0.161607 1.175399` = golden（`pref262_gate_ppl.log`）。
+- 4k chars / 64 new · C=1 · graph · recipe（slots65536/ec16000/group0=2048）+ 新 env
+  （`gate_g64_new2.wave`）：`reasoning_sha256 4bc1b213d8d8…` = §155 golden，prompt 1255，finish=length。
+  **注意 4k/64 greedy 本身 run-to-run 有多个 outcome**：同一 base recipe（无新 env）两次得到 `4bc1b213…`
+  （gate_g64_base3）和 `839c71ae…`（gate_g64_base2）；新 env 的另一次是 `839c71ae…`（gate_g64_new）。
+  即新 env 没有产生新的 outcome 类别，`4bc1b213` 可直接复现。
+
+### (7) 复现 / 文件
+
+- 最终 C=1 262k：`powershell -File .temp\qsa_stream\pref262_run.ps1 -Name final_c1_262k -Lanes 1
+  -Chars 870000 -MaxNew 8 -Ready 400 -Timeout 2400 -NoGraph -ExtraEnv
+  'NINFER_QSA_STREAM_SLOTS=65536;NINFER_EXPERT_CACHE_MB=16000;NINFER_QSA_TIER_GROUP0=2048;
+  NINFER_QSA_NO_TIER_WINDOW_DIRECT=1;NINFER_PREFILL_FAST_SET_STATIC=1;NINFER_ENSURE_SKIP_RESID=1;
+  NINFER_PLE_PREFETCH=0'` → `final_c1_262k.{err,wave}`：wall 40.0 s，TTFT 39.9 s，prefill 6.52k。
+- 日志（.temp/qsa_stream）：`reconf_c1_262k.err`（改前）、`opt1/opt4/opt7_c1_262k.err`（A/B）、
+  `opt8/opt9/opt10`（MOE/shared 计时）、`opt11_c1_262k.err`（columns=128）、`opt13`（QSA OP timing）、
+  `opt14/opt15`（干净 arm）、`opt16`（PLE_Q4_FAST off）、`opt17`（PREFILL_GPU 时间线）、
+  `final_c1_262k.err`、`gate_g64_new*.wave`、`gate_g64_base2/base3.wave`、gate 日志。
+- 本 commit：`expert_stream.cpp`（两个默认关闭的 env）+ 本文档。`NINFER_PLE_PREFETCH=0` 是已有 env，只进 recipe。

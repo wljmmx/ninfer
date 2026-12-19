@@ -4992,7 +4992,16 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // Count residency over EVERY route against EVERY run before the shortcut above can return: the
     // loop below breaks at the first route that is not held, which is what the shortcut needs but not
     // what a rate needs.
-    if (!split_.empty()) {
+    // NINFER_ENSURE_SKIP_RESID (opt-in, default off): with a live placement (`placement_mode`) the
+    // verdict above is already "not covered": `covered` starts false and the per-route check below
+    // is only the reporting rate of the `[host]` line. On the 262k prefill recipe it costs 0.41-0.47
+    // ms a layer (16384 routes x 3 banks x expert_slot+offset), all of it host time on the serial
+    // ensure path. Skipping the measurement changes no placement, no table and no route decision.
+    static const bool skip_resid_stats = [] {
+        const char* value = std::getenv("NINFER_ENSURE_SKIP_RESID");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    if (!split_.empty() && !skip_resid_stats) {
         std::uint32_t held_routes = 0;
         probe.ti = std::chrono::steady_clock::now();
         for (std::size_t i = 0; i < values; ++i) {
@@ -5103,6 +5112,18 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // it degenerates to "not a member", and the layer is bit for bit the pre-P3 layer.
     static const bool prefill_fast_set_env = [] {
         const char* value = std::getenv("NINFER_PREFILL_FAST_SET");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    // NINFER_PREFILL_FAST_SET_STATIC (opt-in, default off, needs NINFER_PREFILL_FAST_SET=1): let the
+    // fast prefill set run on a startup-fixed (NINFER_STATIC_PLACEMENT) recipe too. A prefill chunk
+    // does not take the decode static_set_ branch, so its per-run set is the same first-occurrence
+    // distinct list the fast path builds - the only difference is the `hot_cap` bound the generic
+    // path applies (177 of 256 seats per bank on the 262k recipe). The branch below clamps
+    // `prefill_ordered` to that cap, which is exactly the generic loop's "first hot_cap distinct",
+    // and only takes the fast path when every run's distinct set actually fills the cap (otherwise
+    // the generic path's split_prev_/ranked top-up still applies).
+    static const bool prefill_fast_set_static = [] {
+        const char* value = std::getenv("NINFER_PREFILL_FAST_SET_STATIC");
         return value != nullptr && value[0] != '\0' && value[0] != '0';
     }();
     // NINFER_PREFILL_FAST_SET: one 16k-value scan with a count_-sized presence map builds the
@@ -5481,8 +5502,13 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     for (const auto slot : ring_slots) {
         if (slot != 0) { prefill_ring_empty = false; break; }
     }
+    bool fast_set_static_ok = prefill_fast_set_static && static_placement_ && seat_window;
+    for (std::size_t index = 0; index < split_.size() && fast_set_static_ok; ++index) {
+        if (distinct.size() < hot_cap[index]) { fast_set_static_ok = false; }
+    }
     const bool prefill_fast_set = prefill_fast_set_env && seat_window && !devroute_pred && !frozen_ &&
-                                  !static_placement_ && prefill_cpu_mask_empty && prefill_ring_empty &&
+                                  (!static_placement_ || fast_set_static_ok) &&
+                                  prefill_cpu_mask_empty && prefill_ring_empty &&
                                   tokens > kSplitSetUpdateTokens && distinct.size() <= count_;
 
     std::array<std::vector<std::uint32_t>, 3> wanted;
@@ -5513,8 +5539,22 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         set.reserve(capacity[index]);
         if (prefill_fast_set) {
             set = prefill_ordered;
-            split_prev_[index] = set;
-            if (index == 0) { inside_gate = static_cast<std::uint32_t>(values); }
+            if (static_placement_) {
+                // The static recipe keeps the generic path's cap: first `hot_cap` distinct in route
+                // order. Same vector, same order, same size as the loop the generic path would run.
+                if (set.size() > hot_cap[index]) { set.resize(hot_cap[index]); }
+                split_prev_[index] = set;
+                std::fill(chosen.begin(), chosen.end(), false);
+                for (const auto expert : set) { chosen[expert] = true; }
+                if (index == 0) {
+                    for (std::size_t i = 0; i < values; ++i) {
+                        if (chosen[static_cast<std::size_t>(route_ids[i])]) { ++inside_gate; }
+                    }
+                }
+            } else {
+                split_prev_[index] = set;
+                if (index == 0) { inside_gate = static_cast<std::uint32_t>(values); }
+            }
             continue;
         }
         // P4.1b: startup-fixed pool placement. A fixed set only pays if it stays exact, because the
