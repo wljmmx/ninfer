@@ -127,6 +127,14 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
       use_cuda_graph(plan.use_cuda_graph &&
                      ((std::getenv("NINFER_O1_GRAPH") != nullptr &&
                        std::getenv("NINFER_O1_SKIP") != nullptr) ||
+                      // P4.2c: the seat-preserve host-leg recipe. A permanent seat partition gives
+                      // every expert a Device-known address (VRAM seat or mapped arena seat), so a
+                      // captured decode needs no host fetch; the whole-step graph is still gated by
+                      // the planner and by model_instance's structural allowance. Default off.
+                      (std::getenv("NINFER_HOST_LEG_GRAPH") != nullptr &&
+                       std::getenv("NINFER_STATIC_PLACEMENT") != nullptr &&
+                       std::getenv("NINFER_HOST_STATIC_SEATS") != nullptr &&
+                       std::getenv("NINFER_HOST_FULL_PIN") != nullptr) ||
                       ((std::getenv("NINFER_HOST_FREEZE") == nullptr ||
                         std::getenv("NINFER_FREEZE_GRAPH") != nullptr) &&
                        std::getenv("NINFER_HOST_STATIC_SEATS") == nullptr &&

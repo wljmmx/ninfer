@@ -2696,7 +2696,8 @@ void apply_family_decode_defaults(EngineOptions& options,
     // text/layers/1 verify columns=2: cudaMalloc failed). Eager decode keeps c=8 workable for
     // both artifacts; single-request keeps the graph. NINFER_DECODE_GPU_GRAPH overrides.
     if (options.max_concurrency > 1 && !ggml_expert_banks &&
-        std::getenv("NINFER_DECODE_GPU_GRAPH") == nullptr) {
+        std::getenv("NINFER_DECODE_GPU_GRAPH") == nullptr &&
+        std::getenv("NINFER_HOST_LEG_GRAPH") == nullptr) {
         options.use_cuda_graph = false;
     }
     // 4096 is the measured optimum for both artifact encodings (bench pp4096: precision chunk 2048
@@ -2945,7 +2946,6 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         std::fflush(stderr);
         options.use_cuda_graph = false;
     }
-    const bool graph_requested = options.use_cuda_graph;
     const auto start = Clock::now();
     if (std::getenv("NINFER_DEVICE_PROBE") != nullptr) {
         std::size_t probe_free0 = 0, probe_total0 = 0;
@@ -2994,6 +2994,13 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     if (per_expert_objects) set_env_default("NINFER_QSA_STREAMED", "0");
     apply_family_decode_defaults(options, plan.config().text, options.artifact_path,
                                  ggml_expert_banks, per_expert_objects);
+    // The user's graph intent is read AFTER the family defaults: those defaults turn the whole-step
+    // graph off for a multi-lane streamed plan (line 2700), and reading the flag before that made
+    // the later graph_ok decision resurrect the graph while the capacity curve had already been
+    // priced without its allowance (measured: plan reservation 625,560,577 vs resolved 575,228,929,
+    // exactly the 48 MiB graph term). NINFER_DECODE_GPU_GRAPH / NINFER_HOST_LEG_GRAPH keep the
+    // intent alive inside apply_family_decode_defaults.
+    const bool graph_requested = options.use_cuda_graph;
     // port (sm_89): a resident MoE plan that cannot fit the card is a decision, not a crash. This
     // artifact is 115 GiB with 72.4 GiB of Device-resident weights against a 24 GiB card, and the
     // old default (no pool, experts resident) died in cudaMalloc while "loading weights". Re-plan
@@ -3541,12 +3548,30 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         // original guard stands.
         const bool o1_graph = std::getenv("NINFER_O1_GRAPH") != nullptr &&
                               std::getenv("NINFER_O1_SKIP") != nullptr;
-        if (graph_ok && !every_layer && !window_graph_host_leg && !o1_graph) {
+        // NINFER_HOST_LEG_GRAPH: the seat-preserve host-leg recipe. The permanent partition gives
+        // every expert a Device-known address (VRAM pool seat or mapped host arena seat), so a
+        // captured single-lane decode needs no host fetch. This is the same structural allowance
+        // as window_graph_host_leg, named explicitly for the host-leg form and gated on the alias
+        // actually being available (NINFER_HOST_FULL_PIN publishes arena_device_base(); without
+        // it host_leg_decode() is false and the capture would record the split path's sync).
+        const bool host_leg_graph =
+            std::getenv("NINFER_HOST_LEG_GRAPH") != nullptr &&
+            std::getenv("NINFER_STATIC_PLACEMENT") != nullptr &&
+            std::getenv("NINFER_HOST_STATIC_SEATS") != nullptr &&
+            std::getenv("NINFER_HOST_FULL_PIN") != nullptr &&
+            std::getenv("NINFER_EXPERT_PROFILE") != nullptr;
+        if (graph_ok && !every_layer && !window_graph_host_leg && !o1_graph && !host_leg_graph) {
             std::fprintf(stderr,
                          "[graph] skipped: layer needs host fetch (pool cannot hold every layer; "
                          "the split path's stream sync is illegal inside a capture)\n");
             std::fflush(stderr);
             graph_ok = false;
+        }
+        if (graph_ok && !every_layer && host_leg_graph && !o1_graph) {
+            std::fprintf(stderr,
+                         "[graph] host-leg allowance: capture single-lane resident host-leg decode "
+                         "only (permanent seat partition, no host fetch); wider batches stay eager\n");
+            std::fflush(stderr);
         }
         if (graph_ok && !every_layer && o1_graph) {
             std::fprintf(stderr,
@@ -3716,7 +3741,15 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
     if ((sequence.device_reservation_bytes() != resolution.runtime_reservation_bytes &&
          !o1_graph_reservation_relax) ||
         sequence.kv_capacity() != resolution.resolved_tokens) {
-        throw std::logic_error("resolved KV capacity does not match the finalized Program plan");
+        throw std::logic_error(
+            "resolved KV capacity does not match the finalized Program plan (plan reservation " +
+            std::to_string(sequence.device_reservation_bytes()) + " vs resolved " +
+            std::to_string(resolution.runtime_reservation_bytes) + ", delta " +
+            std::to_string(graph_delta) + ", plan tokens " +
+            std::to_string(sequence.kv_capacity()) + " vs resolved tokens " +
+            std::to_string(resolution.resolved_tokens) + ", graph_requested " +
+            std::to_string(static_cast<int>(graph_requested)) + ", use_cuda_graph " +
+            std::to_string(static_cast<int>(options.use_cuda_graph)) + ")");
     }
     options.context_cache.host_capacity_bytes = sequence.host_capacity_bytes();
     // appendix IK: decide the eviction contract here - the only place where the resolved arena,

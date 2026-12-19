@@ -3631,3 +3631,93 @@ Facts to start from:
   all env-gated, default off.
 
 Status: no code landed this turn (context limit); this section records the analysis plan.
+
+## 148. host_leg_decode(resident) 真正激活 + 全 token CUDA graph：decode 146-158 tok/s @4000/64new
+
+目标（§146-147）：把 `host_leg_decode(resident)` 路径纳入 CUDA graph 捕获，移除 ~9 ms
+host_submit，冲 decode >= 150。结论：**先要 `NINFER_HOST_FULL_PIN=1` 才能让
+`host_leg_decode()` 为真**；之后用新 env `NINFER_HOST_LEG_GRAPH=1` 捕获整个 resident token
+body，64-new decode 146-158（best **158.3**），host_submit 从 9 ms -> **0.3-0.5 ms**，64-token
+全文 sha 只落在 eager 本身出现过的两个 greedy 结果（7471bf37 / 4bc1b213）里。
+
+### (1) 先纠正一个测量事实：101.5 的配方并没有跑 host_leg_decode
+
+§146 的 seat-preserve 配方（CPU_SPLIT_FAST + profile + STATIC_PLACEMENT + SEAT_PRESERVE +
+HOST_ARENA_MB=19000）日志里 host arena 是 `kind=pinned-prefix ... device_alias=none-by-design`
+（`[host] pinned prefix ... alias=not published`），`HostExpertResidency::arena_device_base()`
+为 null，因此 ffn split_moe_ffn 的 `resident = ... || host_leg_decode(columns)` 为 false：
+临时探针打到 `resident=0 host_leg=0`。实际 decode 走的是 split 路径的 `planned_tier` fixed-set
++ id readback/missing==0 分支（101.5 的来源），不是 `host_leg_decode` 分支。
+要激活 `host_leg_decode` 需要 mapped alias：`NINFER_HOST_FULL_PIN=1` 走
+`allocate_host_arena()`（cudaHostAllocMapped）-> `[host] arena mapped bytes=19922092032 ...
+device_accessible=1` -> `arena_device_base()` 发布 -> `resident=1 host_leg=1`。
+（FULL_PIN 的 19000 MiB cudaHostAllocMapped 在这台 48G 机器成功；不需要 NINFER_TIER_ALIAS。）
+
+### (2) 普通 `--cuda-graph` 的 "resolved KV capacity does not match" 根因
+
+`graph_requested = options.use_cuda_graph` 原来在 model_instance 2948 行，**在
+apply_family_decode_defaults 之前**。family defaults 对 `max_concurrency>1 &&
+!ggml_expert_banks` 会把 options.use_cuda_graph 置 false（line 2700；q4native 的
+ggml_expert_banks=false，所以这条生效）。于是 planner 在无 graph 情况下定价：minimum
+569,235,969 / resolved 575,228,929。后面 graph_ok 却用旧的 graph_requested=1（再加上
+`window_graph_host_leg` 因 profile 设了 HOST_STATIC_SEATS 且 WINDOW_GRAPH=1 而为 true）把它
+重新打开，planner.set_use_cuda_graph(true) 只改 flag，finalize 的 basis 因而加回 48 MiB：
+plan 625,560,577 = resolved + 50,331,648，于是 startup abort（O1 仅被它自己的 32-64 MiB
+relax 掩盖）。修法：graph_requested 移到 apply_family_decode_defaults 之后读取（并给异常消息
+打印 plan/resolved/delta/tokens/graph_requested）；默认 `--cuda-graph` 现在能启动（c=4 时按
+family 规则不捕获，单 lane 才可能）。新 env 在 family defaults 中保留 graph intent。
+
+### (3) 新 env（全部默认关闭）与改动
+
+- `NINFER_HOST_FULL_PIN=1`：既有开关，必须与下面 recipe 同用；否则 host_leg_decode=false，
+  capture 会录到 split sync。
+- `NINFER_HOST_LEG_LAYER_GRAPH=1`：ffn.cpp 的 resident 分支（host_leg_decode 命中处）把
+  `ops::routed_swiglu(... ExpertSubset All, AddResidual ...)` 包进已有 LayerGraphs
+  （key 混 hidden/residual/routes.ids/coeff/scratch block/hc flag 及 gate,up,bank.gate_up,
+  bank.down 的 device+host 视图指针；只在 `host_leg_decode(columns) && columns==1 &&
+  !window_capture()` 时）。`NINFER_LAYER_GRAPH_REPORT=1` 观察到 `captures=0 replays=40`。
+  FULL_PIN eager 16-new 107.6 tok/s（无此 env 的旧 101.5 是同一 split 路径、不同长度）。
+- `NINFER_HOST_LEG_GRAPH=1`：整个 resident decode token body 的 CUDA graph。
+  * model_instance.cpp: 新增 host_leg_graph allowance（要求 STATIC_PLACEMENT +
+    HOST_STATIC_SEATS + HOST_FULL_PIN + EXPERT_PROFILE），打印 `[graph] host-leg allowance:
+    capture single-lane resident host-leg decode only...`；family defaults 的 c>1 关图不覆盖它。
+  * program_impl.cpp: use_cuda_graph 条件新增同一 host_leg_graph 分支。
+  * graphs.cpp: ordinary_batch_limit=1（只捕单 lane；宽 batch 走 eager 回落）。
+  * decode.cpp: graph launch 前的 host 工作（都在图外）：(a) streamed-QSA 的
+    host_tier->pin_blocks 现在也对 host_leg graph 执行（原来只 O1_GRAPH；不加时输出每次
+    都变 c5da/1708 等非 baseline 结果）；(b) ffn 在 columns>1 的 prefill 调
+    `o1_mark_prefill_rearm()`（graph doorbell 本来也这么做），第一个 graph decode step 取
+    marker，对每个 host-leg stream 调用
+    `ensure(nullptr, routed.top_k, 1, device.stream)`：ensure_split 在 host_leg 分支不读 ids，
+    只设 decode_step_、arm seat partition、pivot（若被 prefill reset）、rebase views；
+    之后的 decode step 不再循环 40 个 stream。首 step rearm 打印
+    `[hl-graph] resident host-leg decode launch: lanes=1 rearmed=1 streams=40 rearm=0.44 ms`。
+  * ffn.cpp: capture 时打一次 `[hl-graph] captured resident host-leg routed_swiglu: bank=0
+    columns=1 (ExpertSubset All, AddResidual, no host fetch)`；`[graph] capture measured
+    +1..15 MiB (allowance 48.0 MiB)`。
+- 未改 expert_stream.cpp/h（lead 保留）；未改默认路径（所有新行为要新 env + FULL_PIN）。
+
+### (4) 测量（4000 chars / 64 new / lanes 1 / spec none / chunk 1024 / max-concurrency 4）
+
+| run | decode tok/s | host_submit | gpu_span | sha256 prefix / len |
+|---|---:|---:|---:|---|
+| seat-preserve 旧配方（无 FULL_PIN，split planned_tier 路径） | 101.5 | ~8.8-9.3 ms | 8.9-10.4 ms | aebe2cc6…（§146） |
+| + FULL_PIN eager (host_leg resident) | 123.9 / 128.5 / 121.6 | 6.8-7.5 ms | 7.6-9.0 ms | 7471bf37…(262) x2, 4bc1b213…(265) x2 |
+| FULL_PIN + HOST_LEG_GRAPH（QSA pin 后，rearm 前） | 146.1 / 139.3 / 145.7 / 153.0 | ~0.7-0.9 ms | 6.3-7.4 ms | c 7471bf37…, d/e/f 4bc1b213… |
+| FULL_PIN + HOST_LEG_GRAPH（rearm 优化后） | **158.3** / 149.8 / 121.7 | **0.3-0.5 ms** | 5.9-6.7 ms | g 7471bf37…, h/final 4bc1b213… |
+
+- 121.7 的 final run 是外来抖动（前 40 步 host_submit 1.5-2.4 ms、gpu_span 8-10 ms）；
+  安静窗口 `[stage] host_submit=0.3-0.5 ms gpu_span=5.9-6.5 ms` -> 稳态 150-160 tok/s。
+- 40k chars / 64 new（同 env + HOST_LEG_GRAPH，run_wave）：decode **117.4 tok/s**（§146 同
+  配方无 FULL_PIN/graph 为 83.3，§146 基线 55.8），prefill 2.38k，host_submit 0.4-0.6 ms，
+  gpu_span 8.3-8.7 ms（比 4k 的 6.0-6.7 ms 多的是长上下文 attention）。
+- 正确性：eager 本机 4 次出 7471bf37 x2 + 4bc1b213 x2（greedy 不稳定，§144 已记录两者都是
+  合法 baseline outcome）；graph 6 次出 7471bf37 x2 + 4bc1b213 x4，**未出现第三个 hash**。
+  QSA pin 之前 graph 出过 c5da8618(275)/170854ad(240)，两者 eager 从未出现，是缺 pin 的 bug。
+- 标准 `--cuda-graph`（不带新 env，FULL_PIN 也没有）现在能启动：不再 FATAL；c=4 按
+  family defaults 不捕获（M125 无 `[graph]` 行），`req#1 done` OK。
+- repro env：`NINFER_CPU_SPLIT_FAST=1 NINFER_EXPERT_PROFILE=...q4_expert_profile.bin
+  NINFER_STATIC_PLACEMENT=1 NINFER_SEAT_PRESERVE=1 NINFER_EXPERT_HOST_ARENA_MB=19000
+  NINFER_HOST_FULL_PIN=1 NINFER_HOST_LEG_GRAPH=1 NINFER_STAGE_TIMING=1` + run_hash.py
+  `--cuda-graph ... --arg=--spec --arg=none --arg=--draft-tokens --arg=0`。
+  （只做逐层图：去掉 HOST_LEG_GRAPH，改加 HOST_LEG_LAYER_GRAPH=1，不带 --cuda-graph。）

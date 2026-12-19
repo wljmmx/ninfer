@@ -3037,6 +3037,15 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
     const bool force_resident = resident_switch != nullptr && resident_switch[0] != '0';
     const bool resident = force_resident || !streaming || moe.stream->fully_resident() ||
                           moe.stream->host_leg_decode(columns);
+    // P4.2c: the permanent-partition resident form (host_leg_decode) is the form the seat-preserve
+    // recipe runs on decode. Its routed_swiglu call is a fixed device sequence for a fixed set of
+    // buffer addresses, so it can ride the same per-bank LayerGraphs cache the split/fused forms
+    // use, skipping routed_swiglu's whole host-side construction on a replay. Off by default:
+    // NINFER_HOST_LEG_LAYER_GRAPH=1 opts in, and only the single-column host-leg form is wrapped.
+    static const bool host_leg_layer_graph = [] {
+        const char* value = std::getenv("NINFER_HOST_LEG_LAYER_GRAPH");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
     // NINFER_HC_PRODUCT_WRITE (decode only): the layer loop skips its zero fill for this shape, so
     // the routed pass writes the product instead of adding into it. The shared expert still adds
     // afterwards, exactly as it did, so the summation order and every rounding are unchanged.
@@ -3073,9 +3082,10 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
         const char* const value = std::getenv("NINFER_CPU_DOORBELL_GRAPH");
         return value != nullptr && value[0] != '\0' && value[0] != '0';
     }();
-    if (graph_doorbell_on && columns > 1) {
-        // A prefill chunk republished the split masks for its own window set; the next decode step
-        // must run eagerly so ensure_split() rebuilds the static decode partition.
+    if (columns > 1 && (graph_doorbell_on || std::getenv("NINFER_HOST_LEG_GRAPH") != nullptr)) {
+        // A prefill chunk reset the pivot and republished the split masks for its own window set;
+        // the next decode step must re-arm the permanent partition (graph-doorbell runs that step
+        // eagerly, the host-leg graph re-arms it outside the launch in decode.cpp).
         execution::o1_mark_prefill_rearm();
     }
     static double miss_fraction         = 0.0;
@@ -3263,10 +3273,67 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                                          ": the expert pool refused this layer's placement "
                                          "(gate/up/down form)");
             }
-            ops::routed_swiglu(hidden, routed, experts, routes, ops::ExpertSubset{},
-                               hc_route_write ? ops::MoeEpilogue::Write
-                                              : ops::MoeEpilogue::AddResidual,
-                               residual, arena, execution);
+            const auto resident_run = [&] {
+                ops::routed_swiglu(hidden, routed, experts, routes, ops::ExpertSubset{},
+                                   hc_route_write ? ops::MoeEpilogue::Write
+                                                  : ops::MoeEpilogue::AddResidual,
+                                   residual, arena, execution);
+            };
+            auto& graphs = LayerGraphs::instance();
+            const bool host_leg_form = streaming && moe.stream->host_leg_decode(columns);
+            // Evidence for the whole-token capture: this layer is being recorded as the resident
+            // host-leg form (the LayerGraphs cache is bypassed while window_capture() is set).
+            if (host_leg_form && columns == 1 && window_capture()) {
+                static bool capture_announced = false;
+                if (!capture_announced) {
+                    capture_announced = true;
+                    std::fprintf(stderr,
+                                 "[hl-graph] captured resident host-leg routed_swiglu: bank=%u "
+                                 "columns=1 (ExpertSubset All, AddResidual, no host fetch)\n",
+                                 moe.stream->bank_index());
+                    std::fflush(stderr);
+                }
+            }
+            if (host_leg_layer_graph && host_leg_form && columns == 1 && graphs.enabled() &&
+                !window_capture()) {
+                // The captured sequence bakes every buffer address routed_swiglu reads or writes:
+                // the operands, the three expert views (device and mapped-host legs), the scratch
+                // block and the epilogue variant. The mask is not part of this form (ExpertSubset
+                // All), so only the views' addresses need mixing; a republished partition changes
+                // them and therefore rebuilds the entry.
+                std::uint64_t key = 1469598103934665603ULL;
+                const auto mix    = [&key](std::uint64_t value) {
+                    key ^= value;
+                    key *= 1099511628211ULL;
+                };
+                const auto mix_ptr = [&mix](const void* pointer) {
+                    mix(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(pointer)));
+                };
+                mix_ptr(hidden.data);
+                mix_ptr(residual.data);
+                mix_ptr(routes.ids.data);
+                mix_ptr(routes.coefficients.data);
+                mix_ptr(block.data);
+                mix(static_cast<std::uint64_t>(hc_route_write ? 1U : 0U));
+                const auto mix_view = [&mix_ptr](const ExpertMatrixDeviceView& view) {
+                    mix_ptr(view.codes);
+                    mix_ptr(view.offsets);
+                    mix_ptr(view.host_codes);
+                    mix_ptr(view.host_offsets);
+                    mix_ptr(view.host_flags);
+                };
+                mix_view(experts.gate);
+                mix_view(experts.up);
+                mix_view(experts.bank.gate_up);
+                mix_view(experts.bank.down);
+                graphs.run(moe.stream->bank_index(), key, execution.stream, resident_run);
+                if (std::getenv("NINFER_LAYER_GRAPH_REPORT") != nullptr) {
+                    static std::uint64_t calls = 0;
+                    if (++calls % 40 == 0) { graphs.report(); }
+                }
+            } else {
+                resident_run();
+            }
         } else {
             // Split layer. The tier's routes are the ones the pool cannot hold: fetch what the CPU
             // half needs first (it syncs), hand the ids to ensure() so the placement costs no second

@@ -400,6 +400,13 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         DecodeGraphExecutable* executable = nullptr;
         const bool o1_graph = std::getenv("NINFER_O1_GRAPH") != nullptr &&
                               std::getenv("NINFER_O1_SKIP") != nullptr;
+        // P4.2c: NINFER_HOST_LEG_GRAPH whole-token capture of the resident host-leg decode body.
+        // The captured body still needs the host work a replay cannot do: the QSA block pinning
+        // below and the permanent partition re-arm before the launch. Both stay outside the graph.
+        static const bool host_leg_graph_launch = [] {
+            const char* value = std::getenv("NINFER_HOST_LEG_GRAPH");
+            return value != nullptr && value[0] != '\0' && value[0] != '0';
+        }();
         // Captured-doorbell mode: the graph body itself serves route misses through the mapped
         // doorbell (see split_moe_ffn), so the whole-token replay machinery of O1 is not used.
         const bool graph_doorbell_on = [] {
@@ -731,7 +738,10 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         // window block. Pin the active row's visible prefix on the host here, before the launch;
         // the captured kernel reads the shared slot table / window at replay. One lane only (same
         // gate as the O1 capture); eager rounds still pin their own blocks inside qsa_layer.
-        if (executable != nullptr && o1_graph && lanes.size() == 1) {
+        // P4.2c: the host-leg graph replays a captured resident body on the QSA streamed runtime
+        // too, so it needs the same pinning (without it the shared window slot table has no
+        // mapping for the block a replayed step writes: the output varies run to run).
+        if (executable != nullptr && (o1_graph || host_leg_graph_launch) && lanes.size() == 1) {
             auto* stream_runtime = decoder->text_kv.qsa_stream_runtime();
             if (stream_runtime != nullptr && stream_runtime->enabled()) {
                 const int position = ordinary_host_ingress->cache_positions[0];
@@ -816,6 +826,48 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                 std::fprintf(stderr,
                              "[doorbell-graph] refresh_split_placement: %zu MoE streams / step\n",
                              refreshed);
+                std::fflush(stderr);
+            }
+        }
+        // P4.2c: NINFER_HOST_LEG_GRAPH whole-token capture. A replayed graph never runs the host
+        // ensure_split() an eager step uses, and a prefill chunk's dynamic ensure_split() re-arms
+        // the pivot (pivot_reset()) and republishes the occupied sets. Put the permanent partition
+        // back here, outside the graph, before the launch. The eager step reaches that state by
+        // calling ensure() inside the layer; the exact same call is made here for every host-leg
+        // stream with the route pointer left null, because ensure_split() returns from its
+        // host_leg_decode branch before it ever reads the ids: it sets decode_step_, arms the seat
+        // partition, runs the one-off pivot if needed, rebases the views and returns.
+        // ffn marks a prefill chunk (columns > 1), so this loop runs on the first graph decode step
+        // after a prefill and the other steps pay only the launch. Host work only; no capture-time
+        // path reaches it.
+        if (host_leg_graph_launch && executable != nullptr) {
+            const auto partition_begin = Clock::now();
+            const bool rearm_needed = execution::o1_take_prefill_rearm();
+            std::size_t rearmed     = 0;
+            if (rearm_needed) {
+                // A prefill chunk republished the tables and reset the pivot; this is the first
+                // graph decode step after it. Re-arm once, then the partition stays live and the
+                // remaining graph steps only pay the launch.
+                for (const auto& layer : parameters.text.layers) {
+                    const auto* moe = std::get_if<execution::RoutedMoeParameters>(&layer.ffn);
+                    if (moe == nullptr || moe->stream == nullptr) { continue; }
+                    if (!moe->stream->host_leg_decode(1)) { continue; }
+                    if (!moe->stream->ensure(nullptr, moe->profile.routed.top_k, 1, device.stream)) {
+                        throw std::runtime_error(
+                            "host-leg graph: the expert pool refused its permanent placement");
+                    }
+                    ++rearmed;
+                }
+            }
+            static std::uint64_t launches = 0;
+            if (launches++ == 0) {
+                std::fprintf(stderr,
+                             "[hl-graph] resident host-leg decode launch: lanes=%zu rearmed=%d "
+                             "streams=%zu rearm=%.2f ms (first graph launch; prefill+prologue "
+                             "excluded)\n",
+                             lanes.size(), int(rearm_needed), rearmed,
+                             std::chrono::duration<double, std::milli>(Clock::now() - partition_begin)
+                                 .count());
                 std::fflush(stderr);
             }
         }

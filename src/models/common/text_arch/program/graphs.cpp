@@ -352,8 +352,17 @@ void ProgramImpl::prepare_graphs() {
         // through the ordinary path (decode.cpp checks the family's coverage before selecting).
         const bool o1_graph_capture = std::getenv("NINFER_O1_GRAPH") != nullptr &&
                                       std::getenv("NINFER_O1_SKIP") != nullptr;
+        // NINFER_HOST_LEG_GRAPH: the resident host-leg form is single-column only (host_leg_decode
+        // is false for wider column counts unless NINFER_HOST_LEG_PREFILL is set, and a captured
+        // split body would contain the host fetch's stream sync). Capture the single-lane family
+        // only; wider ordinary batches run eagerly (decode.cpp checks coverage before selecting).
+        const bool host_leg_graph_capture =
+            std::getenv("NINFER_HOST_LEG_GRAPH") != nullptr &&
+            std::getenv("NINFER_STATIC_PLACEMENT") != nullptr &&
+            std::getenv("NINFER_HOST_STATIC_SEATS") != nullptr &&
+            std::getenv("NINFER_HOST_FULL_PIN") != nullptr;
         const std::uint32_t ordinary_batch_limit =
-            o1_graph_capture ? 1U : std::min(max_concurrency, conv_slots);
+            (o1_graph_capture || host_leg_graph_capture) ? 1U : std::min(max_concurrency, conv_slots);
         execution::OrdinaryBatchContext ordinary_state{
             execution_core(),      decoder->text_kv,
             *io.ordinary,          *ordinary_host_ingress,
