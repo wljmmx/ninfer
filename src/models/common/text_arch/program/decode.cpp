@@ -423,6 +423,24 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         if (graph_executable && graph_doorbell_on && execution::o1_take_prefill_rearm()) {
             graph_executable = false;
         }
+        // Diagnostic: force the eager body on selected decode step numbers (1-based, the numbering
+        // of [o1s]): NINFER_GD_EAGER_STEPS=5,6,7,8. Tells "the graph step itself computes a
+        // different value" from "state drifted on earlier graph steps".
+        static const char* const gd_eager_steps = std::getenv("NINFER_GD_EAGER_STEPS");
+        static std::uint64_t gd_step_number = 0;
+        if (graph_executable && graph_doorbell_on && gd_eager_steps != nullptr) {
+            ++gd_step_number;
+            bool listed = false;
+            for (const char* p = gd_eager_steps; *p != '\0';) {
+                char* end = nullptr;
+                const long value = std::strtol(p, &end, 10);
+                if (end == p) { break; }
+                if (value == static_cast<long>(gd_step_number)) { listed = true; }
+                p = end;
+                while (*p == ',' || *p == ' ') { ++p; }
+            }
+            if (listed) { graph_executable = false; }
+        }
         if (graph_executable) {
             // Q30: whether whole-layer capture is actually in force, as opposed to a planner flag
             // that a memory curve quietly turned off. One line, once - the alternative is inferring
@@ -689,7 +707,12 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             phase_last_return == Clock::time_point{}
                 ? 0.0
                 : std::chrono::duration<double, std::milli>(ph_entry - phase_last_return).count();
-        const bool staged_ple = executable != nullptr && ple != nullptr && ple->present();
+        // Diagnostic: NINFER_STAGE_PLE_EAGER runs the *eager* body under the staged PLE window path
+        // (the same host staging a graph replay uses). Tests whether that path is numerically the
+        // same as the body opening/closing its own window.
+        static const bool stage_ple_eager = std::getenv("NINFER_STAGE_PLE_EAGER") != nullptr;
+        const bool staged_ple =
+            (executable != nullptr || stage_ple_eager) && ple != nullptr && ple->present();
         if (staged_ple) {
             set_ple_window_preset(true);
             // The captured graph reads the fixed capture embedding address: stage this token's E

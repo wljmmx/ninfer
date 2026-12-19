@@ -1833,6 +1833,13 @@ private:
                 job.out_flag  = graph_slots_[slot].out_flag_host;
                 job.in_flag   = graph_slots_[slot].in_flag_host;
                 process_ready(job, 0.0);
+                if (std::getenv("NINFER_DOORBELL_GRAPH_TRACE") != nullptr) {
+                    static std::uint64_t graph_calls = 0;
+                    std::fprintf(stderr, "[dgsvc] call=%llu layer=%u slot=%u gen=%u wanted=%d\n",
+                                 static_cast<unsigned long long>(++graph_calls), layer, slot, gen,
+                                 graph_last_wanted_);
+                    std::fflush(stderr);
+                }
             } catch (const std::exception& error) {
                 record_failure(error.what());
             } catch (...) {
@@ -1983,6 +1990,7 @@ private:
                 wanted.push_back(expert);
             }
         }
+        graph_last_wanted_ = static_cast<int>(wanted.size());
         using models::text_arch::execution::ExpertMatrixRole;
         const auto ensure_begin = std::chrono::steady_clock::now();
         for (const auto role : {ExpertMatrixRole::Gate, ExpertMatrixRole::Up,
@@ -2067,6 +2075,7 @@ private:
     MappedBuffer graph_ring_;
     std::vector<std::array<std::unique_ptr<Job>, kSlots>> graph_jobs_;
     std::thread graph_service_;
+    int graph_last_wanted_ = 0;
 };
 
 // port (sm_89): the CPU half of a gate/up/down layer.

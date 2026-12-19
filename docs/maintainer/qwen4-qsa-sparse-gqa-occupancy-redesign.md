@@ -2847,3 +2847,51 @@ Prefill unchanged (~620-690 tok/s). ~1.6x decode; no O1 whole-token replay is ev
   state the replay used to repair, or another captured-body state not modelled yet. This is the
   first thing to chase next.
 - Diagnostics used to reach this were removed; only the env-gated prototype remains.
+
+## 126. 20:55 graph-doorbell round 2: first flip is NOT the CPU fallback or the staged PLE window - a graph step itself drifts the state (tiny per step, accumulates)
+
+All runs: 4000 chars, --no-vision, no-policy (unless stated), learned profile, --cuda-graph,
+`NINFER_O1_GRAPH=1 NINFER_O1_SKIP=1 NINFER_CPU_SPLIT_FAST=1 NINFER_CPU_DOORBELL=1
+NINFER_CPU_DOORBELL_GRAPH=1`, 12 new, O1_DEBUG trace.
+
+### New evidence (each env-gated diagnostic was added and is kept)
+
+1. **The diverging step uses no CPU fallback at all.** `[dgsvc]` trace
+   (`NINFER_DOORBELL_GRAPH_TRACE=1`) prints call/layer/slot/gen/wanted for every graph-service
+   entry. Grouping 40 layers per replay: warm launch=77 wanted, then steps 2..14 wanted totals
+   2,4,7,1,5,1,**0**,3,0,0,2,0. The first differing token is step 9, whose replay had
+   **wanted=0 in all 40 layers** (pure GPU masked pass + wait + merge-with-zero). So neither the
+   CPU computation nor the host tier can explain the first flip; merges-with-zero were already
+   proven equal to the eager path.
+2. **The graph step itself is fine given correct state; the state after earlier graph steps is
+   what differs.** New `NINFER_GD_EAGER_STEPS=<1-based step list>` forces the eager body on the
+   listed decode steps (same numbering as `[o1s]`):
+   - graph 5-8, eager 9 (`=9`): token 9 **279** (still wrong) - state entering step 9 is off.
+   - eager 5-8, graph 9 (`=5,6,7,8`): token 9 **579** (baseline) and the whole trace matches
+     baseline -> the step-9 graph computation is correct when the state is right.
+   - eager 5-9: baseline tokens.
+   - graph at step 5 ONLY, eager after (`=6,7,8,9,10,...`): full 12-new trace equals baseline ->
+     one graph step's drift is tiny; it takes several graph steps to flip.
+3. **The staged PLE window path is numerically equal to the eager window.** New
+   `NINFER_STAGE_PLE_EAGER=1` makes the *eager* decode step use the host-staged PLE window
+   (`stage_ordinary_ple_window` + window_preset, body skips begin/close, host
+   release_ordinary_ple_window) exactly like a graph replay does. Baseline tokens unchanged
+   (1156,1066,1018,1144,310,6851,680,1092,579,1602,4439,13,561,1156). PLE history/tail advance
+   is therefore not the drift source.
+4. Earlier round-8 exclusions stand: host addressable mask == device and3 mask (188/188 all
+   layers), MaskOnes+Write+merge == AddResidual (baseline arm), wide envelope {513,2048} == exact
+   envelope, 3 repeats identical.
+
+### Conclusion so far
+
+The drift lives in the shared **captured body** (not in the doorbell, not in PLE, not in the
+MoE mask/merge). A captured step computes slightly different numbers than the eager step; over
+4 graph steps the difference is enough to flip the argmax at request token 6. It is the same
+drift that made the O1 clean-step path diverge after ~2 clean graph steps. Candidates left: the
+QSA streamed-attention path's capture-frozen host decisions / kernel args, or a floating-point
+reduction whose order depends on scheduling (the eager baseline itself is bimodal run-to-run:
+{839c71ae, 7471bf37}, ~50/50, which points to an order-dependent FP reduction somewhere in the
+active path). Next: bisect the captured body by layer class (QSA / GDN / dense attention) or
+compare a per-layer state checksum (state image, QSA tail) after one eager vs one graph step.
+
+Performance unchanged: 99.6 tok/s FORCE=8 / 107.9 no-policy (baseline 60.6 / 67.3).
