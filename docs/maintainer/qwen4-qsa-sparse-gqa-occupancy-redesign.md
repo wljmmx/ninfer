@@ -3435,3 +3435,25 @@ Next diagnostic (not yet done): print the first bad key's bank/expert/slot + fir
 whether prepare counted it (hits/last_uploaded), and compare host slot_of vs device mirror slots;
 maybe uploads are landing on a different slot or the validate reference is wrong (e.g. the
 artifact image includes a header not present in the slot, or slot_offset/index mismatch).
+
+## 143. 00:30 HANDOFF (context limit): exact probe locations for the bad-slotverify hunt
+
+- Diagnose in `ExpertStream::split_seat_host_upload` (expert_stream.cpp ~line 973): the
+  `NINFER_POOL_VERIFY` block builds `keys` (changed experts after restore_seat_state), calls
+  prepare/wait_for_progress/sync on `side_stream`, then loops keys -> cache_->expert_slot(...) ->
+  cache_->validate_slot_bytes(bank, expert, slot). To print the first bad key: in that loop also
+  print bank/expert/slot, entry offset (needs an accessor), first differing byte (compare got vs
+  ref inside validate_slot_bytes), and prepare's counters (ExpertCache::last_uploaded(), hits()).
+- Blind fix already attempted: ExpertCache::restore_seat_state (expert_cache.cpp ~line 6590)
+  sets slot_of + entries[].offset/ready (offset was not the cause: verify still 736/2431).
+- `ExpertCache::validate_slot_bytes` (expert_cache.cpp ~line 6520): reference =
+  file_reader->read_entry_cached(files[bank].experts[expert]); device = pool().data +
+  slot_offset(slot) with image_bytes from the entry. If "bad" is a reference-layout issue,
+  compare a known-good slot (the ok=4 cases at the start) to confirm the reference/offset
+  semantics; then check whether prepare actually wrote to entries[].offset == slot_address(slot)
+  after restore (last_uploaded, ready/queued flags), or whether the uploader used an older
+  offset (impl_->required/queued bookkeeping).
+- Setup to reproduce: env NINFER_O1_GRAPH=1 NINFER_O1_SKIP=1 NINFER_CPU_SPLIT_FAST=1
+  NINFER_CPU_DOORBELL=1 NINFER_CPU_DOORBELL_GRAPH=1 NINFER_POOL_ADMIT=1 NINFER_POOL_SEAT=1
+  NINFER_POOL_UPLOAD=1 NINFER_POOL_VERIFY=1 NINFER_O1_DEBUG=1, --cuda-graph, 4000 chars, 4 new,
+  no-policy, profile.
