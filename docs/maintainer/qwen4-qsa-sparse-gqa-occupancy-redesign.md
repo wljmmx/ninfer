@@ -4560,3 +4560,118 @@ PLE 69 ms、dense mixer 30 ms。**不是** FFN/host-leg expert upload，也不�
    prep 2.79→~0.5 ms/layer（~25 ms/chunk）。本轮用 `NINFER_QSA_NO_TIER_WINDOW_DIRECT=1` +
    `NINFER_QSA_TIER_GROUP0=2048` 的 demand 分支绕开了它（C=1 57.07 vs 59.95 s，见 4）；默认 direct
    分支本身没改。
+
+
+## 156. 262k prefill 固定成本剖析：FFN GPU 198 ms + ensure 82 ms host + PLE gather ~90 ms；C=8 262k max_new=64 稳态 decode
+
+结论：§155 之后 C=1 262k（slots65536/ec16000/group0=2048 + eager，TTFT 56.9 s = 4.57k）的 deep chunk
+仍 ~440–460 ms。用 `NINFER_GAP_SPLIT` / `NINFER_ENSURE_SPLIT` / `NINFER_PLE_TIMING` /
+`NINFER_ROUTE_SPLIT` 逐层拆开：**FFN 284.5 ms（62%）= route 197.7（纯 GPU drain wait）+ ensure 81.8
+（host 杂项）+ shared 2.4 + mask 1.9**；**mixer.attn 102.4**（QSA ~90 + dense ~10）；**PLE apply 67.3**
+（`[ple-t]` seal+wait 中位 87.6 ms 的 gather 等待，和层计算重叠 ~4–5 ms 后落在关键路径上的是 ~67 ms）。
+FFN 的 197.7 ms 无法再看成 host 开销：route split 里 `wait` 占 4.878–6.928 ms/layer，ids/mask/pre/table
+加起来 <0.14 ms ⇒ 它是上一层 `routed_swiglu`（gate/up/down 的 token-kernel GGML MoE，本 artifact
+没有可用的 grouped/MMA16 路径）在 GPU 上的执行时间。`ensure` 的 2 ms/layer 全是 host：resid 0.43（16384
+route ×3 bank 的 residency 统计循环）+ fill 0.94–1.01（host-tier target 选择）+ upload-turn 0.2 + tail 0.15。
+**本轮没有找到可用 env 开关带来增益（5 个候选全部 A/B 无收益，见 3；无新 env 代码落地）**；要把
+chunk 压到 7k 所需的 ~293 ms 还需 ~ −150 ms，属于 FFN 内核 / PLE gather 并行化 / ensure 主机路径的
+结构性改动。C=8 262k max_new=64 稳态 decode 见 (4)。
+
+### (1) 本轮 recipe / 诊断
+
+在 §155 的 C=1 eager 配方上（`NINFER_QSA_STREAM_SLOTS=65536 NINFER_EXPERT_CACHE_MB=16000
+NINFER_QSA_TIER_GROUP0=2048 NINFER_QSA_NO_TIER_WINDOW_DIRECT=1`，prompt 260,038，max_new 8）加已有诊断：
+
+- `NINFER_GAP_SPLIT=1`：text.cpp/ffn.cpp 的 `[gap] <stamp> us=<delta>`，每层每个 phase 一条（`us` 是
+  距上一条的增量）；`post.ffn` = 整层 FFN 的 host 时间。−> deep pass 130 的分桶（ms/chunk，40 层合计）：
+  | phase | ms/chunk |
+  |---|---:|
+  | post.ffn（整层 FFN） | **284.5** |
+  | ├ ffn.route | **197.7** |
+  | ├ ffn.ensure | **81.8** |
+  | ├ ffn.shared | 2.4 |
+  | ├ ffn.mask | 1.9 |
+  | mixer.attn | **102.4** |
+  | mixer.ple（8 个 PLE block） | **67.3** |
+  | chunk.embed 4.5 / mixer.combine 0.9 / post.combine 0.5 / post.memset 0.3 / 其它 | ~6.5 |
+
+- `NINFER_ROUTE_SPLIT=1`（deep 两个 8-layer 窗）：`[ffn] route split 4.923 ms/layer (ids 0.009 |
+  mask 0.008 | wait 4.878 | pre 0.029 | table 0.092)` 和 `6.978 ms/layer (... wait 6.928 ...)` ⇒
+  route = 等 GPU。40 层合计 ≈ 197.7 ms ⇒ FFN GPU（routed_swiglu 40 层 + shared 投影）≈ 198 ms，
+  **4.95 ms/layer**。本 artifact（q4native）的 `grouped_prefill_supported()` 为 false（gate/down type
+  不匹配 0/1、1/2），`NINFER_GGML_GROUPED=1 + NINFER_GGML_GROUPED_MMA16=1 + _RT=1` 无 `[moe-time]`/
+  `[grp]` 输出、墙钟不变（57 s 级），grouped/MMA16 路线不可用。
+
+- `NINFER_ENSURE_SPLIT=1`（deep 最后 8 层均值；ensure 共 40 次/chunk）：`[spl] total=1.947–2.002
+  ms/layer | head=0.011 note=0.006 dump=0.005 resid=0.432 flags=0 set=0.069–0.074 fill=0.944–1.014
+  install=0.084–0.109 required=0.002 upload=0.000 tail=0.134–0.178 | req-keys=0.002 upload-turn=0.190–0.242`
+  ⇒ **resid 0.43 + fill 0.94–1.01** 占 70%；`[spl-iter] resid per-layer n=16385 mean=0.026 us`（就是
+  16384 routes×3 bank 的循环）。ensure 的 82 ms 是 host 串行时间（保证层间被等待）。
+
+- `NINFER_PLE_TIMING=1`：deep `[ple-t] window tokens=2048 batch=1: prepare=0.004 ms **seal+wait=
+  87–130 ms** upload=0.045 ms deferred=4.2–5.5 ms | rows=32768 pages=290–725 bytes=1.2–3.0 MB
+  hits≈17k shared≈14.4k/0 | hash=0.066 wait≤0.8 decode=0.25–0.35 ms | mapped=1024 planned≈1024`。
+  全 run 143 个 window：seal+wait 中位 **87.6 ms**（>10 ms 的 119 个均值 94.7，max 250.7；有 24 个
+  小值 ~0.004 = 窗口免等待/缓存命中）。**worker 自己的 hash/wait/decode 统计合计 <1 ms** ⇒ 90 ms 花在
+  `RowReader::request()` 的逐行记账/解码（32768 行 × ~2.7 µs）。PLE 的 67.3 ms = 这次 wait 扣除与
+  layer 并行（deferred ~4.3 ms 起步）后的关键路径部分 + 8 层 apply（linear 2560→12800 / ple_gate /
+  ple_conv_add_norm 的 host 部分）。
+
+### (2) 固定成本小结（C=1 262k deep chunk ~455 ms）
+
+| 项 | ms/chunk | 性质 / 下一步 |
+|---|---:|---|
+| FFN route（GPU drain） | 197.7 | routed_swiglu + shared 的 GPU 计算；无 grouped 内核可用 → 要新内核/改进 token-kernel |
+| FFN ensure（host） | 81.8 | fill 1.0 + resid 0.43 ms/layer；stats/placement 表构建，可 env 门控精简（本轮未落） |
+| mixer.attn | 102.4 | QSA demand ~90（group0=2048，一组）+ dense GDN ~10 |
+| PLE apply/gather | 67.3 | `[ple-t]` seal+wait 90 ms（row gather 逐行 CPU）；可并行/提前 |
+| 其它 | ~6 | |
+
+要 7k（293 ms/chunk）还差 ~150 ms：不是调参能拿到的；候选结构性工作 = FFN 的 2048-col grouped
+kernel（按 artifact type 实现/适配）、PLE `request()` 的逐行 decode 多线程或延长 lookahead、ensure
+的 `resid`/`fill` host 路径瘦身。
+
+### (3) 本轮试过、A/B 无收益的 env（都未保留代码）
+
+| 试法 | 结果 |
+|---|---|
+| 临时 `NINFER_PLE_TICK_BUDGET=512`（改 prepare.cpp tick 批大小；已回退） | planned 1024→1491，seal+wait 89–91 ms 不变；wall 57.35 s vs 基线 57.07 s → 无收益，回退 |
+| `NINFER_SKIP_HOST_FILL=1`（已有） | `[spl]` total 1.87 vs 2.00 ms/layer，wall 57.11 vs 57.07 → 无收益（fill 仍 1.0 ms，说明该段耗时在 skip 块之外：begin_step/required 列表/锁竞争） |
+| `NINFER_PLE_KEEPALIVE_MS=50`（已有） | seal+wait ~90 ms 不变，wall 57.22 → 不是 SSD 休眠 |
+| `NINFER_HOST_LEG_PREFILL=1`（已有） | 不带 `NINFER_HOST_LEG_NO_FREEZE=1` 启动 FATAL：pin ask 39880 MiB > allowance 34582；带 NO_FREEZE 可启动但慢 ~3×（pass19 `[layer] 37.91 ms/layer` = chunk ~1.5 s，pass43 35.76），已杀。固定分区 188 device seats + 68 host alias/bank 让 ~26% expert 走 PCIe，不可取 |
+| `NINFER_GGML_GROUPED=1 + MMA16 + RT`（已有） | 无效果：`grouped_prefill_supported` false（无 `[moe-time]`/`[grp]` 行），wall 未变；已杀 |
+| `NINFER_QSA_NO_TIER_WINDOW_DIRECT=1` + C=8 `--cuda-graph` | 启动时 decode verify capture 走 demand → `kv_stream_resolver_overflow: synchronize failed` + `cudaStreamEndCapture(discard): cudaErrorStreamCaptureInvalidated` → **graph 配方不能带它**（C=1 eager 才可用） |
+
+### (4) C=8 × 262k 稳态 decode（max_new=64，graph）
+
+recipe = §155 的 C=8 262k 配方（`slots=65536 ec=16000 group0=2048 QUEUE_PREFILL_RATE=4000`，graph）**不带** `NO_TIER_WINDOW_DIRECT`（graph capture 会失败，见 (3)）；`-Lanes 8 -Chars 875000 -MaxNew 64`。
+
+| arm | wall | TTFT | total（per-req） | per-request decode（server active） |
+|---|---:|---|---|---|
+| §155 max_new=16（r8） | 446.76 s | 7m21.2–7m26.5 | 7m24.8–7m26.7 | 31.5–82.9 tok/s |
+| **max_new=64** | **448.51 s** | **7m21.1–7m26.3** | **7m27.9–7m28.4** | **26.4–31.5 tok/s** |
+
+- 8/8 成功、server alive；`unable`/`illegal`/`CUDA_CHECK` 0；TTFT 与 16-new 相同（prefill 未受 64 new 影响；wall +1.75 s 全是 decode）。
+- **per-lane**：server 的 decode active rate 26.4–31.5 tok/s（63 token 的 pass-active 口径）；按墙钟算
+  63/(total−TTFT) = 9.3–30.0 tok/s——早完成 prefill 的 lane 在其余 lane 仍 prefill 时被 decode-turn 限速。
+- **aggregate**：首个 TTFT → 最后一个 done = 7.3 s 内产出 504 个 decode token → **~69 tok/s**（含 2 lane 还在
+  prefill 的混合期）。服务器的 5s 窗口在混合期只报 `decode 10.2 tok/s (51 tok) | running 8 (prefill 2,
+  decode-ready 6) | batch 3.19`。最后 2.1 s（末 TTFT 7m26.3 → 末 done 7m28.4）8 lane 全在 decode，末位
+  lane 63 token / 2.1 s = 30 tok/s/lane ⇒ **稳态 aggregate ≈ 8×30 ≈ 240 tok/s（推算值**；64 new 太短，
+  没有全 decode 的 5s 窗口样本，未跑 128 new）。
+- 与 §154 baseline（`slots=8192 ec=17000`，max_new=16，decode 34.6–83.9 tok/s）对比：新配方 16-new 的
+  31.5–82.9 同量级 → **ec16000/slots65536 没有明显拖累 decode**；但这不是同长度 A/B（未跑 baseline
+  64-new）。
+
+### (5) 正确性 / 复现
+
+- 本轮**无源码改动**（临时 PLE tick 实验已 git checkout 回退；default 路径逐字节不变），§155 的 24-id
+  golden、PPL 1.175399、4k/64 greedy A/B（`4bc1b213…` base==new）、C=8 4k/24 outcome 池仍成立。
+- 日志：`.temp/qsa_stream/pref262_c1_ffnprof.err`（GAP+ROUTE_SPLIT）、`pref262_c1_ensprof.err`
+  （ENSURE_SPLIT）、`pref262_c1_pleprof.err`（PLE_TIMING+GAP）、`pref262_c1_skipfill.err`、
+  `pref262_c1_keepalive.err`、`pref262_c1_pleb512.err`、`pref262_c1_hlprefill{,2}.err`、
+  `pref262_c1_grouped.err`、`pref262_c8_262k_mn64.{err,wave}`、`pref262_c8_262k_mn64_nog*` 等。
+- 复现：`powershell -File .temp\qsa_stream\pref262_run.ps1 -Name <n> -Lanes 1 -Chars 870000 -MaxNew 8
+  -Ready 400 -Timeout 2400 -NoGraph -ExtraEnv 'NINFER_QSA_STREAM_SLOTS=65536;NINFER_EXPERT_CACHE_MB=16000;
+  NINFER_QSA_TIER_GROUP0=2048;NINFER_QSA_NO_TIER_WINDOW_DIRECT=1;NINFER_GAP_SPLIT=1'` 等（换诊断 env）。
+- 本 commit 仅 doc §156。
