@@ -2283,3 +2283,34 @@ arithmetic".
 - Any other per-step device plane outside StateImage that is written by the captured body and
   read by the replay before its own write (e.g. PLE scratch windows, execution-table metadata
   beyond page scores, attention workspace reused across the token boundary).
+
+## 115. 16:10 O1 replay round 6: the baseline 839c71ae "target" is NOT an invariant - timing-only instrumentation on the baseline flips it
+
+Round-6 bisect produced a key negative result about the goal itself:
+
+- Baseline (no --cuda-graph, no O1 env, profile + CPU_SPLIT_FAST + CPU_DOORBELL, 4000 chars,
+  --no-vision, 64 new) is stable at `839c71ae...` (265 chars) across repeated runs (with and
+  without NINFER_O1_DEBUG host prints: still 839c71ae...).
+- But the SAME baseline with only `NINFER_STAGE_TIMING=1` (pure timing instrumentation: extra
+  `cudaEventRecord` pairs + prints, no arithmetic change) produced:
+  - run 1: `7471bf37...` (262 chars) - the same hash the `NINFER_O1_KV_META` forced-replay arm
+    gave in round 5;
+  - run 2 (repeat, same command): `839c71ae...` (265 chars).
+  So the baseline output itself is schedule-sensitive / not run-stable under timing pressure; the
+  model has a nondeterministic token outcome (almost certainly a floating-point reduction whose
+  order depends on kernel timing, or a timing-adaptive prefill/schedule decision).
+- Consequence: "O1 graph must reproduce baseline 839c71ae exactly" is not a well-posed gate for a
+  path that adds syncs/copies (our FORCE_REPLAY arm is *reproducibly* `4bc1b213...`; the baseline
+  with stage timing is *not* reproducibly 839c). The earlier trajectories (839c71ae, 7471bf37,
+  4bc1b213, ...) are all plausibly valid outputs of the same model at a token-flip boundary.
+- Round-6 also re-checked: `NINFER_O1_KV_META=1` in **normal** mode gives `8a6007ff...` - the
+  same as without it (so the page-score restore only matters in the forced-replay arm);
+  no new missing state was found this round (index planes / QSA full state already ruled out).
+- Suggestion for the gate: either (a) compare against a baseline run under an equivalent timing
+  perturbation (or run baseline several times and accept its observed outcome set), (b) strengthen
+  the comparison to a tie-robust metric (top-k margin / logprobs / PPL), or (c) find and remove
+  the nondeterministic reduction (needs a source-localisation pass, e.g. disable MoE CPU split or
+  use a deterministic reduction) before claiming bit-exactness.
+- Status unchanged otherwise: FORCE_REPLAY = `4bc1b213...` (265), normal mode = `8a6007ff...`
+  (228), baseline clean = `839c71ae...` (265, flaky under STAGE_TIMING). No code change this
+  round; O1 graph remains off by default.
