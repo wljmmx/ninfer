@@ -4716,7 +4716,19 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // layer must re-derive its placement every time (it must: the tier churns under a still pool).
     // P4.2: the host leg is a decode FORM, not a property of the run - prefill publishes the
     // pool-only table exactly as today (Slice A: the alias form costs prefill 35%).
-    const bool placement_mode = decode_step_ && host_ != nullptr &&
+    // NINFER_PREFILL_HOST_ALIAS (default off): on a host tier that is fully resident and carries
+    // a Device alias (NINFER_PREFILL_HOST_FULL + NINFER_HOST_FULL_PIN=1), let a prefill chunk also
+    // publish host placements for the few experts the pool could not seat. The device pool stays
+    // the route union (install is kept on below); only the overflow - a 2048-column chunk's
+    // distinct set can be ~194 against a 188-slot bank - is addressed out of the mapped tier
+    // instead of going to the CPU half, where one spilled expert over 2048 columns costs 5-40 ms.
+    static const bool prefill_alias_env = [] {
+        const char* value = std::getenv("NINFER_PREFILL_HOST_ALIAS");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    const bool prefill_alias =
+        prefill_alias_env && !decode_step_ && tokens > kSplitSetUpdateTokens;
+    const bool placement_mode = (decode_step_ || prefill_alias) && host_ != nullptr &&
                                 host_->arena_device_base() != nullptr &&
                                 std::getenv("NINFER_SKIP_PLACEMENT") == nullptr;
 
@@ -4823,7 +4835,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // unconditional, which is why the tiered form keeps the old rule.
     const bool install =
         refresh || tokens <= kSplitSetUpdateTokens ||
-        (device_only_step && !placement_mode);
+        (device_only_step && (!placement_mode || prefill_alias));
 
     // ---- P3: the layer's CPU share, decided here and acted on in exactly two places ------------
     //
@@ -5183,6 +5195,30 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         cpu_routes_this_layer = static_cast<int>(counted);
     }
     split_cpu_routes_ = static_cast<std::uint32_t>(cpu_routes_this_layer);
+
+    // NINFER_PREFILL_FAST_SET (default off): a wide prefill chunk's set is its own route union, and
+    // that union is already materialised in `distinct`. The general path rebuilds the upload key
+    // list from the raw 49k route values and sorts it down to the ~540 unique (bank, expert)
+    // pairs - measured ~1 ms of the layer's host `ensure` span. `distinct` x runs is exactly that
+    // set (order after the sort is identical), so the fast path pushes those 540 keys directly.
+    // The set itself (the placement order in `wanted`) is deliberately left to the general path:
+    // a first experiment that also replaced it with a sorted distinct changed which routes were
+    // addressable once a chunk's distinct set exceeded a bank's capacity and altered routing.
+    static const bool prefill_fast_set_env = [] {
+        const char* value = std::getenv("NINFER_PREFILL_FAST_SET");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    bool prefill_cpu_mask_empty = true;
+    for (const auto& mask : split_cpu_only_) {
+        if (!mask.empty()) { prefill_cpu_mask_empty = false; break; }
+    }
+    bool prefill_ring_empty = true;
+    for (const auto slot : ring_slots) {
+        if (slot != 0) { prefill_ring_empty = false; break; }
+    }
+    const bool prefill_fast_set = prefill_fast_set_env && seat_window && !devroute_pred && !frozen_ &&
+                                  !static_placement_ && prefill_cpu_mask_empty && prefill_ring_empty &&
+                                  tokens > kSplitSetUpdateTokens && distinct.size() <= count_;
 
     std::array<std::vector<std::uint32_t>, 3> wanted;
     std::vector<std::uint32_t> ranked; // built once: the ranking is per expert, not per run
@@ -5808,7 +5844,14 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // so the list has to exist first. Nothing between here and its old position read it.
     required_.clear();
     required_.reserve(values * split_.size());
-    for (std::size_t index = 0; index < split_.size(); ++index) {
+    if (prefill_fast_set) {
+        required_.reserve(distinct.size() * split_.size());
+        for (const auto& run : split_) {
+            for (const auto expert : distinct) {
+                required_.push_back(ExpertCacheKey{run.bank, static_cast<std::uint32_t>(expert)});
+            }
+        }
+    } else for (std::size_t index = 0; index < split_.size(); ++index) {
         const auto& run = split_[index];
         if (devroute_pred) {
             // port (sm_89): a prediction has to be uploaded, not just seated. A seat whose image has
@@ -9146,5 +9189,3 @@ std::span<const std::int32_t> ExpertStream::devroute_miss_keys() const noexcept 
 }
 
 } // namespace ninfer::models::text_arch::execution
-
-

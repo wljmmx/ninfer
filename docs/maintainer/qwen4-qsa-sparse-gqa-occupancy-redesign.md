@@ -1894,3 +1894,116 @@ From STAGE_TIMING forced CPU: host_submit150–158ms/token vs compute~13ms. Door
   bookkeeping); (b) avoid duplicate publish when the single-shot `fetch_host_routed` already
   produced host x/residual/coefs; (c) graph capture design; (d) combine with the learned
   static-seat profile (#107) to keep CPU routes near zero.
+
+## 109. 13:20 prefill stage profile; env-gated full host residency, fast upload-key set, host-alias overflow
+
+Harness for every number below (unless stated): `run_wave.py --lanes 1 --chars 40000 --max-new 4
+--max-context 262144 --max-concurrency 4 --prefill-chunk 1024 --no-wddm-budget --arg=--spec
+--arg=none --arg=--draft-tokens --arg=0`, `NINFER_CPU_SPLIT_FAST=1` and the learned
+`q4_expert_profile.bin`. `--prefill-chunk 1024` becomes the 2048-column pass (model_instance
+default). Single lane, one request per fresh server, GPU idle between runs (shared box: the
+doorbell-graph lane ran in other windows).
+
+### Profile of the 1.04k baseline (no new envs)
+
+- `NINFER_STAGE_TIMING=1` (`prefprof_base_stage`): TTFT 11.6 s, prompt 11,965, prefill 1.04k.
+  2048-column layer = **48.8 ms/layer** (mixer 0.67 + ffn 48.1); ffn = route 5.7 | ensure 34.7 |
+  mask 0.64 | cpu (CPU half) 6.9 | shared 0.14. `ensure` is **72%** of the layer; the CPU half is
+  14% and the route wait 12%.
+- `NINFER_SPLIT_TIMING=1` (`prefprof_base_split`): inside ensure, `front` (host fill barrier +
+  upload) is **26-29 ms/layer**; upload prepare 0.03 ms, wait 2.1 ms; the rest is set/fill/publish
+  (set 0.65-0.77, fill ~0.9-1.0 of which the `required_` sort is ~0.9, publish ~0.1).
+- `NINFER_HOST_FILL_TRACE=1` (`prefprof_base_fill`): the run reads **113.8 GB** in 12.5 s
+  (8.8-8.9 GB/s): spec=0 36.8 GB/4.09 s, spec=1 (fill-ahead) 77.1 GB/8.46 s. Segment table:
+  preheat 4.7 GB, warmup 6.0 + 14.4 GB, then the request's 2048-column chunks read
+  15.7/14.8/14.7/28.8(two chunks)/14.7 GB - **~15 GB and 1.6-1.75 s for every chunk**. The
+  4.9 GB host tier cannot hold a chunk's ~180-expert union across the 40-layer walk, so every
+  chunk re-reads it at 8.8 GB/s; that read is the whole `ensure` (34.7 ms/layer). With the arena
+  at 20 GB (`prefprof_arena20_split`) the same table becomes 15.7 GB for chunk 1 and
+  0.34/0.13/0.17/0.06 GB for chunks 2-5 - one read per process instead of one per chunk.
+- `[split-form] addressable=16381.82-16383.20 of 16384` on steady chunks (a few tenths of a
+  route value per layer go to the CPU half; a single 2048-column CPU route costs 5-40 ms).
+- Baseline chunk averages of 2048-column passes: **48.8 ms/layer in all 5** (ensure is the fill).
+- `NINFER_PREFILL_FAST_SET=1` first experiment (not kept in that form): replacing the placement
+  order in `wanted` with sorted `distinct` changed which routes are addressable once a chunk's
+  distinct set exceeded a bank's 188 slots (distinct 180 -> 194, CPU-half spikes 10-130 ms/layer).
+  That is why the kept fast path only replaces the upload-key-construction and leaves the
+  placement order to the general path; its routing sequence equals baseline exactly
+  (46, 8, 8, 101, 8, 180, 173, 179, 178, 174, 178, 8, 8).
+
+### What was changed (all default off; only these two files)
+
+- `host_expert_residency.h`:
+  - `NINFER_PREFILL_HOST_FULL=1`: after the profile seat plan is installed (load time, before
+    "engine ready") fill **all** experts of all banks through the existing `ensure()` (not just
+    the 8160-expert pool complement). With `NINFER_EXPERT_HOST_ARENA_MB=19000` the arena has
+    31447 slots for 30720 experts (class capacities 20963/10486 vs 20480/10240 needed). Log:
+    `[prefill-full] 30720 experts (all banks) filled at load in 2.34-2.46 s (8.1-8.5 GB/s)`.
+  - the same env makes `set_seat_partition()` only flip the predicate: it neither clears
+    `used_dynamic_` nor drops the non-seat dynamic mappings when a decode step arms the
+    partition. Every expert is already mapped, so no `claim()` runs in either mode and the
+    exact split (complement in plan seats, core in D) is unchanged. Without this the first decode
+    step of the warmup drops the core pages and the next chunk re-reads the artifact (measured:
+    preheat-all alone still 8.0 s TTFT).
+- `expert_stream.cpp`:
+  - `NINFER_PREFILL_FAST_SET=1`: on a seat-window prefill with an empty CPU mask and no ring,
+    build `required_` directly as `distinct x split_` (about 540 keys) instead of scanning the
+    raw 49k route values and sorting them down; the result after sort is the same set. Saves
+    ~1 ms/layer (ensure 2.3 -> 1.2-1.4 ms). Placement (`wanted`) is untouched.
+  - `NINFER_PREFILL_HOST_ALIAS=1`: allow the prefill `publish_split_run` to use host placements
+    too (the decode-only `placement_mode` gate). `install` for the device pool is kept on when
+    the prefill alias is active (the generic rule would turn it off). Requires the mapped
+    pinned arena: **`NINFER_HOST_FULL_PIN=1`** makes the 19 GB tier a `cudaHostAllocMapped`
+    block (`device_alias=pending`); the default pinned-prefix block has no Device alias.
+    The pool still seats the route union; only the experts that do not fit (a 2048-column
+    chunk's distinct set reaches ~194 against 188 slots/bank) go to the mapped host tier
+    instead of the CPU half.
+
+Command used for the best result:
+
+```
+run_wave.py --name ... --lanes 1 --chars 40000 --max-new 4 --max-context 262144
+  --max-concurrency 4 --prefill-chunk 1024 --timeout 240 --ready-timeout 180 --no-wddm-budget
+  --arg=--spec --arg=none --arg=--draft-tokens --arg=0
+  --env NINFER_CPU_SPLIT_FAST=1
+  --env NINFER_EXPERT_PROFILE=...\q4_expert_profile.bin
+  --env NINFER_EXPERT_HOST_ARENA_MB=19000 --env NINFER_PREFILL_HOST_FULL=1
+  --env NINFER_PREFILL_FAST_SET=1 --env NINFER_HOST_FULL_PIN=1
+  --env NINFER_PREFILL_HOST_ALIAS=1
+```
+
+### Measured (40k chars, 11,965 prompt, max-new 4; chunk averages are 2048-column passes)
+
+| arm | extra env | TTFT | prefill | 2048-chunk layer ms (5 chunks) | ffn steady (route/ensure) |
+|---|---|---|---|---|---|
+| baseline | - | 11.6 s | 1.04k | 48.8 all | 5.7 / 34.7 (cpu 6.9) |
+| arena 20 GB (existing env only) | `NINFER_EXPERT_HOST_ARENA_MB=20000` | 4.4 s | 2.70k | 45.8, 13.3, 9.1, 9.0, 21.3 | 4.4 / 2.2 |
+| + full preheat | + `NINFER_PREFILL_HOST_FULL=1` (arena 19000) | 4.0 s | 3.0k | 13.5, 8.8, 8.1, 8.1, 20.4 | 4.4 / 2.2 |
+| + fast key set | + `NINFER_PREFILL_FAST_SET=1` | 2.9 s | 4.1k | 12.9, 7.9, 6.8, 15.5, 13.0 | 4.5 / 1.2 |
+| + host alias | + `NINFER_HOST_FULL_PIN=1 NINFER_PREFILL_HOST_ALIAS=1` | **2.2 s** | **5.44k** | 10.5, 6.0, 6.0, 6.0, 10.0 | 4.3 / 1.2 |
+
+- Fast key set routing equality: the `[split] distinct` sequence is baseline's
+  (46, 8, 8, 101, 8, 180, 173, 179, 178, 174, 178, 8, 8) and `[split-form] addressable`
+  matches baseline (16381.92 ... 13750.77 of 13752 ...). The earlier placement-order change was
+  removed for exactly this reason.
+- With the alias the CPU-half field is 0.0 on every 2048-column print; the residual route bump
+  (8.2-8.8 ms on chunks 1 and 5 vs 4.3-5.1 steady) is the mapped-host read of the experts that
+  do not fit in 188 VRAM slots.
+- Greedy 64-token A/B (40k chars, max-new 64): baseline `total 12.75 s / TTFT 11.6 s`, optimized
+  `total 3.20 s / TTFT 2.2 s`; the harness stores the first 200 chars of the reasoning and they
+  are **identical** ("The user has given a \"Record\" with many steps, each with a list of words.
+  There's no explicit question. This looks like a puzzle ... Let me look carefu").
+- `--prefill-chunk 1536` and `1792` with the alias arm gave 2.3 s (no gain over 2048). A 320k
+  chars prompt (95,594 tokens) took 47-50 s TTFT (2.0-2.1k tok/s): ffn grew from 6.0 ms/layer
+  at chunk 10 to 36 ms/layer at chunk 50 while mixer stayed 0.7-1.1 ms/layer, i.e. at long
+  context the per-chunk expert union saturates the 188-slot/bank pool and the spill (host alias
+  over PCIe, or CPU half without it) is the remaining bottleneck - not attention/QSA.
+
+### Status / next
+
+- Best 40k-char prefill is 5.44k (3.5-5x over the 1.04k baseline), with 64-token greedy text
+  prefix identical. The 7k target is not reached at 12k prompt; at 95k prompt it falls to ~2k.
+- Next: the long-context union needs a different answer than per-expert spill - e.g. shrink the
+  chunk so the union stays below 188/bank (512/1024), or make the prefill loop layer-major so
+  each layer's experts are loaded once per prompt instead of once per chunk; both are structural,
+  not a knob. Defaults are untouched (no env -> old path bit for bit), no release.

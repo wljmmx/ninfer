@@ -3139,6 +3139,16 @@ public:
     void set_seat_partition(bool active) {
         std::lock_guard<std::mutex> guard(mutex_);
         if (!static_seats_ || seat_partition_active_ == active) { return; }
+        if (prefill_full_resident_) {
+            // NINFER_PREFILL_HOST_FULL: the load-time fill left every expert of every bank mapped
+            // (the complement in its plan seat, the core in the dynamic range). Keep both the
+            // mappings and the bump pointer: the decode arm's old drop would throw the core
+            // pages away and the next request's first prefill chunk would re-read the artifact.
+            // Every route is already resident, so no claim() runs in either mode and the
+            // disjoint seat/core split stays valid.
+            seat_partition_active_ = active;
+            return;
+        }
         seat_partition_active_ = active;
         if (!active) {
             for (std::uint32_t c = 0; c < class_count_; ++c) { used_dynamic_[c] = 0; }
@@ -3199,6 +3209,51 @@ public:
         }
         seat_plan_  = std::move(plan);
         seat_index_ = std::move(index);
+        // NINFER_PREFILL_HOST_FULL=1 (default off): with the seat plan installed and the arena
+        // sized to hold the whole expert set (NINFER_EXPERT_HOST_ARENA_MB), fill EVERY expert of
+        // every bank at load time instead of only the pool complement. The prefill chunks route a
+        // ~180-256-expert union per bank and their `wanted` set is released by the decode seat
+        // partition at the first decode step, so without this the next request's first chunk
+        // re-reads ~15.7 GB from the artifact per 2048 columns (measured: 45-52 ms/layer ensure
+        // against 2.3 ms warm). The fill happens before the engine is ready, so its one-time read
+        // is outside TTFT; the default `NINFER_HOST_PRELOAD` complement preheat still runs after
+        // this and finds its targets already resident (hits, no bytes).
+        const char* prefill_full = std::getenv("NINFER_PREFILL_HOST_FULL");
+        if (prefill_full != nullptr && prefill_full[0] != '\0' && prefill_full[0] != '0') {
+            std::uint64_t needed = 0;
+            for (const auto& bank : banks_) { needed += bank.entry.count; }
+            if (needed > static_cast<std::uint64_t>(slot_capacity_)) {
+                std::fprintf(stderr,
+                             "[prefill-full] host arena holds %u slots, all banks need %llu: raise "
+                             "NINFER_EXPERT_HOST_ARENA_MB (nothing filled)\n",
+                             slot_capacity_, static_cast<unsigned long long>(needed));
+                std::fflush(stderr);
+            } else {
+                const auto began = std::chrono::steady_clock::now();
+                std::vector<std::int32_t> all;
+                std::uint64_t filled = 0;
+                for (std::uint32_t b = 0; b < static_cast<std::uint32_t>(banks_.size()); ++b) {
+                    const auto count = banks_[b].entry.count;
+                    all.resize(count);
+                    for (std::uint32_t e = 0; e < count; ++e) {
+                        all[static_cast<std::size_t>(e)] = static_cast<std::int32_t>(e);
+                    }
+                    ensure(ExpertBankId{b}, std::span<const std::int32_t>(all), nullptr);
+                    filled += count;
+                }
+                uploads_settled();
+                prefill_full_resident_ = true;
+                const double seconds =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+                std::fprintf(stderr,
+                             "[prefill-full] %llu experts (all banks) filled at load in %.2f s "
+                             "(%.2f GB/s)\n",
+                             static_cast<unsigned long long>(filled), seconds,
+                             seconds > 0.0 ? static_cast<double>(arena_bytes_) / 1e9 / seconds
+                                           : 0.0);
+                std::fflush(stderr);
+            }
+        }
         return true;
     }
     // P4.2: whether an explicit seat plan was installed (see plan_static_seat_lists). The default
@@ -3460,6 +3515,11 @@ private:
     bool static_seats_ = false;
     // P4.6b: the partition is armed only for decode (see set_seat_partition).
     bool seat_partition_active_ = true;
+    // NINFER_PREFILL_HOST_FULL: the load-time fill placed every expert of every bank in the
+    // arena. When set, set_seat_partition() only flips the predicate: the mappings and the
+    // bump pointer stay where the fill left them, so the decode arm cannot drop the prefill's
+    // core-expert pages (which would make the next request read the artifact again).
+    bool prefill_full_resident_ = false;
     std::array<std::uint32_t, kMaxClasses> seat_class_total_{};
     std::vector<std::uint32_t> seat_base_;
     std::vector<std::uint32_t> seat_count_;
@@ -3586,5 +3646,3 @@ private:
 };
 
 } // namespace ninfer::models::text_arch::execution
-
-
