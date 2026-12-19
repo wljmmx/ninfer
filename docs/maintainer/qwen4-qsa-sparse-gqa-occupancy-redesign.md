@@ -3572,3 +3572,36 @@ the decode window, or (b) accept the replay when uncovered and measure its real 
 Status: no code landed this turn (context limit). Next owner: implement steps 1-4 with the env
 default off, run 64-new baseline vs zero-doorbell (compare full text hash + state dump step 2),
 report decode/host_submit and the uncovered-route replay rate.
+
+## 146. 23:14 seat-preserve + static placement: first zero-readback host_leg_decode decode path works
+
+Two small changes activate the existing permanent-partition path for a profile seat plan:
+
+- `host_expert_residency.h` `set_seat_partition(false)` with `NINFER_SEAT_PRESERVE=1` starts the
+  prefill dynamic bump pointer at `seat_class_total_` instead of 0, so prefill uses the tail of a
+  large pinned arena (19000 MiB tested) and does not overwrite the host complement pages reserved
+  by the decode seat plan. On the first decode step the seat partition arms and the exact
+  complement remains mapped for `pivot_install()`.
+- `expert_stream.cpp`: the seat-partition toggle now also runs when `static_placement_` is set, and
+  the `planned_tier` fixed-set branch no longer excludes `static_placement_`; the pool set is the
+  exact complement of the installed seat plan (the old static-placement branch ranked the core
+  independently and could pick an expert the tier already held).
+
+Measured (learned profile + CPU_SPLIT_FAST, no doorbell/prototype envs):
+
+| run | prefill | decode | note |
+|---|---:|---:|---|
+| 4000 chars/64 new, baseline 1-request | 658.6 | 67.5 | host_submit 11-12 ms/token |
+| 4000 chars/64 new + `NINFER_STATIC_PLACEMENT=1 NINFER_SEAT_PRESERVE=1 NINFER_EXPERT_HOST_ARENA_MB=19000` | 833.4 | **101.5** | host_submit ~9 ms; pivot uploads=4793 (3594.8 MB), materialise 216.8 ms |
+| 40000 chars/64 new, baseline 1-request | 1.04k | 55.8 | prefill 11.5 s |
+| 40000 chars/64 new + above | 2.40k | **83.3** | prefill 5.3 s; pivot uploads=5543 (4157.2 MB), materialise 265 ms |
+
+Correctness: 4000-char/64-new full reasoning string is identical to the baseline run (sha256
+`aebe2cc647b99bab…`). At 40k the 64-token reasoning differs between baseline runs as well
+(`p0_base40k` 00444069…, old `seat_final_real1` f281d22e…, seat-preserve 1677711e…); this is the
+same timing-sensitive greedy instability seen at 4000 chars (baseline itself has multiple outputs).
+No token-level gate has been run yet; 24-id/PPL later.
+
+`[pivot]` now runs once per decode window; `host_leg_decode` is true on decode, so there is no
+per-layer host route fetch/placement refresh. Default path unchanged (all new behavior requires
+`NINFER_STATIC_PLACEMENT=1` + `NINFER_SEAT_PRESERVE=1` + large host arena + profile).

@@ -4474,8 +4474,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // back to the bump pointer for the chunk and restored, with only still-valid seat mappings, at
     // the first decode step. This is what keeps prefill's own spill set (which is not the profile
     // complement) from going to the CPU half with no page to read.
-    if (!static_placement_ && host_ != nullptr && static_host_seats_ &&
-        host_->seat_plan_installed()) {
+    if (host_ != nullptr && static_host_seats_ && host_->seat_plan_installed()) {
         host_->set_seat_partition(decode_step_);
     }
     // P4.2a: a prefill keeps the dynamic path and re-arms the pivot. The fixup is cheap and correct
@@ -5503,7 +5502,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         // router wants it again. The core is built once per layer and held for the whole run.
         // Prefill is deliberately not on this branch: the seat partition is decode-only (its tier is
         // switched to the plain window cache for a prefill chunk), so a chunk keeps its own set.
-        if (!static_placement_ && planned_tier && !frozen_ && tokens <= kSplitSetUpdateTokens &&
+        if (planned_tier && !frozen_ && tokens <= kSplitSetUpdateTokens &&
             ring_slots[index] == 0 && !devroute_pred) {
             auto& fixed = static_set_[index];
             if (fixed.empty()) {

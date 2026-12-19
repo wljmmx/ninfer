@@ -3151,7 +3151,15 @@ public:
         }
         seat_partition_active_ = active;
         if (!active) {
-            for (std::uint32_t c = 0; c < class_count_; ++c) { used_dynamic_[c] = 0; }
+            // NINFER_SEAT_PRESERVE (A/B): a prefill chunk must not reuse the pages reserved for
+            // the decode seat plan. Give the dynamic window a larger pinned arena and start its
+            // bump pointer after the reserved seats, so the complement mappings survive prefill
+            // and the first decode pivot still sees an exact host complement.
+            const bool preserve = std::getenv("NINFER_SEAT_PRESERVE") != nullptr &&
+                                  std::getenv("NINFER_SEAT_PRESERVE")[0] != '0';
+            for (std::uint32_t c = 0; c < class_count_; ++c) {
+                used_dynamic_[c] = preserve ? seat_class_total_[c] : 0;
+            }
             return;
         }
         for (std::uint32_t c = 0; c < class_count_; ++c) { used_dynamic_[c] = seat_class_total_[c]; }
