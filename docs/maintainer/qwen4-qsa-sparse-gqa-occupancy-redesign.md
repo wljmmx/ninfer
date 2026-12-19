@@ -1705,3 +1705,16 @@ From STAGE_TIMING forced CPU: host_submit150–158ms/token vs compute~13ms. Door
 - So the static-placement-only route is not viable as a way to align the device set with the
   preheated host complement. The profile/static-seat prefill NaN remains the only seat path to
   debug; disabling static seats still works.
+
+## 104. 10:16 static-profile NaN is chunk-size dependent: prefill-chunk 512 passes
+
+- Static profile q4_expert_profile.bin + NINFER_CPU_SPLIT_FAST=1:
+  - prefill-chunk 2048: NaN at token154 (fail)
+  - prefill-chunk 512: **passes**, 12k+64: TTFT7.4s, prefill **1.61k**, decode11.6
+  - prefill-chunk 256: passes but slower, prefill929 tok/s
+  - chunk64 rejected by CLI; 512 is the sweet spot found.
+- The NaN is therefore tied to the batch/chunk size of the static-seat CPU prefill path; chunk512
+  avoids it (and improves prefill vs default ~1.06k). But decode is only11.6 because static seats
+  force many routes onto the slow (even optimized) CPU path; still far below all-upload55.
+- Useful clues: static-profile prefill NaN can be avoided with chunk512 for further debug; prefill
+  path shows CPU+host seats prefill can reach1.6k.
