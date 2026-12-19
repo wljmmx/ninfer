@@ -2572,3 +2572,42 @@ best recipe (leafdev): 12k prompt, 40 layers per chunk.
 - No QSA change this round; section 118 stands (gqa linear with context, splits=4 faster but
   changes the 64-token greedy text). Best numbers stay 12k 1.8 s / 6.6k and 95k 33-36 s /
   2.7-2.9k. No release, defaults untouched; this round is docs only (experiment code reverted).
+
+## 120. 17:25 prefill round 5: segmented-GEMM ring is unavailable on this artifact; QSA geometry audit
+
+Round-5 tried the two remaining kernel-level doors from section 119.
+
+### QSA geometry is already the fast one; the remaining overrides regress
+
+- `sparse_gqa_launch.cu` picks, for prefill-sized grids (queries >= 256), the **small-chain**
+  geometry (16-key / one-warp CTA, `NINFER_QSA_GEOM=3`) and, with it, the single-slice schedule;
+  the comments record the measurements: small chain +11.5% at 4K, single slice +2.9% over the
+  split, PPL identical at 22.264098. So the merge-order-preserving geometry is already the
+  default - there is no faster shape left behind an env.
+- 95k prompt, leafdev recipe + `NINFER_QSA_SLICES=2` (the A/B split schedule): TTFT **50.1 s**,
+  i.e. much worse than 33-36 s. (Section 118's `NINFER_QSA_PREFILL_SPLITS=4` was 31.9 s but
+  changes the 64-token greedy text, rejected.) No merge-order-preserving QSA win in this round.
+
+### Segmented GEMM / ring: existing P1-C path cannot be armed on this artifact
+
+- `NINFER_RING2=1 NINFER_EXPERT_RING=1` on the leafdev recipe: startup prints
+  `[ring2] no geometry: 0 contiguous runs for 120 banks - ring off`. The artifact's banks are not
+  one contiguous run each, so `ExpertCache::setup_ring()` returns before allocating; `ring_ready()`
+  is false, `ring_view_on_` and `ring_layer_active_` stay false, and `NINFER_EXPERT_RING=1` is
+  inert (chunk0 ffn 313.9-317 vs 315-317 control, TTFT 1.8-1.9). The segmented "upload leg publishes one
+  bit per expert and the hook issues that segment's GEMM" path that ffn.cpp already has therefore
+  never fires here.
+- Building a new segmented GEMM would have to grow from `ffn.cpp`'s `missing > 0` branch, which
+  today sends the not-addressable routes to the CPU half (the section-109/117 CPU-half path),
+  not from the ring: resident routes would run under a mask, the uploaded remainder would run a
+  second masked GEMM and merge into the residual. That is a new kernel path (masked subset +
+  merge ordering), not a switch; not attempted in this round.
+- The remaining option for chunk0 stays what section 119 measured: every first-chunk layer pays
+  ~4 ms because the decode-installed profile core (188/bank) overlaps the prompt's wanted union
+  by ~134 experts/bank only; the ~46 experts/bank difference must be uploaded (or read from the
+  host alias, which is 10x slower, or served by the CPU half, which cost 183 ms for chunk0 but
+  ~20-90 ms per steady chunk - net worse). Warmup-set prediction prefetch did not reduce the
+  chunk0 uploads.
+
+Best numbers unchanged: 12k 1.8 s / 6.6k, 95k 33-36 s / 2.7-2.9k. Defaults untouched, no
+release; docs only (no retained code change).
