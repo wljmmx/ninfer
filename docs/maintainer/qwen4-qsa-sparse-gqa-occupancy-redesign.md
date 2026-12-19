@@ -3235,3 +3235,43 @@ Results (graph-doorbell, 12 new, no-policy, 4000 chars):
 Next: wire the upload step (host async; wanted list from device or device-driven keys), and
 re-verify against the baseline state/token; also re-check whether mask/placement equality to the
 eager path holds after seat (compare device mask readback to the baseline ensure mask 208/206).
+
+## 135. 22:20 upload wiring assessment (NINFER_POOL_SEAT): the upload phase is a bigger host-side pipeline than seat - what it needs and the minimal next step
+
+What eager ensure_split does AFTER set_resident_experts (the bytes half the device flow does not run):
+- `required_` (list of ExpertCacheKey {bank, expert} for this layer's routed keys) is rebuilt (around
+  expert_stream.cpp 5990-6288), then `cache_->prepare(required_, upload_stream())` stages the
+  not-ready keys (host: artifact read -> pinned slab -> H2D copy on upload_stream) and
+  `cache_->wait_for_progress(stream)` orders the compute stream behind the upload; after that
+  `rebase_split()` refreshes views / ready bits and publish picks up the ready rows
+  (`publish_split_run` / `readiness`).
+- ExpertCache::prepare filters keys by host `slot_of[bank][expert]` (must hold a slot) and
+  `entries[...].ready`; it also has an explicit capture branch (`capture_active` - "while the
+  caller's stream is being captured nothing may be submitted off it and no wait may name an
+  event recorded outside the capture").
+- So the upload phase needs BOTH: host-side slot state that matches the device seat state, and
+  a stream ordering that survives a replay (host-enqueued cudaStreamWaitEvent/copies land after
+  the whole graph; the capture branch already refuses to submit off-stream work).
+
+Why the straightforward "host async pump" is not a small patch:
+1. host `slot_of`/free-list did not change (the device seat kernel changed the device shadow only);
+   prepare would filter out the newly admitted experts; also `entries[].ready` bits are host state.
+2. service thread gets ids/state only via mapped memory: the seat kernel would have to write the
+   newly admitted (expert, slot) delta to a mapped ring (we already have the doorbell ring infra),
+   then the service must rebuild `required_`-equivalent keys, sync its host slot shadow, stage
+   artifact bytes and issue the H2D copies.
+3. the copies need a completion gate the captured graph can wait on: the only capture-safe
+   mechanism we have is the mapped-flag spin kernel (doorbell wait). The copies themselves would
+   run on a side stream and the service would raise a mapped "uploaded gen" word; the graph waits
+   on it before the masked GEMM reads the slot. That ordering is implementable but requires
+   touching the capture body again (wait node after seat/expand), a delta ring, and host slot
+   shadow sync.
+4. after that `rebase_split()`/`publish` state (generations, offsets) must also be kept coherent.
+
+Conclusion: the remaining gap is a full host upload phase in graph-compatible form; it is not
+wired this round. Concrete next step: extend the seat kernel to append a `{expert, slot}` delta
+per run into a mapped ring (the doorbell ring pattern), have the CPU service thread copy the
+expert bytes into a pinned staging slab and issue the H2D on a side stream, signal a mapped
+completion flag, and add a captured wait kernel before the routed GEMM (like the doorbell wait).
+First milestone: delta ring + service-side staging for one layer, then verify the admitted
+expert's bytes (slot bytes == artifact bytes) and re-check the state/token trace.
