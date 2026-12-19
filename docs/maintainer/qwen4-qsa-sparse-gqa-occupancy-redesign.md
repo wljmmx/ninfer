@@ -1695,3 +1695,13 @@ From STAGE_TIMING forced CPU: host_submit150–158ms/token vs compute~13ms. Door
   scheduling. Disabling static seats (NINFER_HOST_STATIC_SEATS=0) is the only pass so far.
 - Next needed: make static seats decode-only, or trace where the prefill fetch writes NaN for
   t154 in the static-seat setup. No code change this round.
+
+## 103. 10:13 static placement without profile is not an alternative (host arena in-flight failure)
+
+- Tried NINFER_STATIC_PLACEMENT=1 (device id-prefix set, no profile) + CPU_SPLIT_FAST + CPU
+  policy/force2: server warmup failed:
+  `text/layers/0 prefill columns=22: host expert arena: every slot is in flight`
+  (static-placement banks show seats=188/188/188, publishes=3).
+- So the static-placement-only route is not viable as a way to align the device set with the
+  preheated host complement. The profile/static-seat prefill NaN remains the only seat path to
+  debug; disabling static seats still works.
