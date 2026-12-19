@@ -2314,3 +2314,64 @@ Round-6 bisect produced a key negative result about the goal itself:
 - Status unchanged otherwise: FORCE_REPLAY = `4bc1b213...` (265), normal mode = `8a6007ff...`
   (228), baseline clean = `839c71ae...` (265, flaky under STAGE_TIMING). No code change this
   round; O1 graph remains off by default.
+
+## 116. 15:35 O1 graph round 7: baseline outcome distribution is bimodal; robust gate says O1-skip graph is still NOT admissible (and has no perf value)
+
+Per #115 the gate was changed from "hash == 839c71ae" to a distribution-level check. Setup
+unchanged: 4000 chars, `--no-vision`, 64 new, learned profile, CPU_SPLIT_FAST + DOORBELL.
+
+### Baseline outcome set (plain baseline, no --cuda-graph / no O1 env; 19 consecutive runs)
+
+| hash (sha256 prefix) | len | count |
+|---|---|---|
+| `839c71ae593b54ad...` | 265 | 9 |
+| `7471bf374a87c7a5...` | 262 | 10 |
+
+- Baseline itself is **bimodal ~50/50 run-to-run** with no env change. Earlier rounds only ever
+  saw 839c; `7471bf37...` is a fully legitimate baseline outcome (first char diff between the
+  two texts is at char 232).
+- With `NINFER_STAGE_TIMING=1` (timing-only instrumentation) 5 runs: 839c x3 / 7471 x2 - same set.
+- Host-only prints (`NINFER_O1_DEBUG`) do not change the outcome (839c, earlier round).
+
+### O1 graph outcome sets (same request, --cuda-graph + O1 envs + STATE_IMAGE_DEVICE_SLOTS=2)
+
+| arm | runs | outcomes |
+|---|---|---|
+| `NINFER_O1_FORCE_REPLAY=1` (all fixes, no KV_META) | 5 | `4bc1b213...` x4, `7471bf37...` x1 |
+| `NINFER_O1_FORCE_REPLAY=1` + `NINFER_O1_KV_META=1` | 3 | `7471bf37...` x2, `4bc1b213...` x1 |
+| normal mode (no FORCE_REPLAY) | 6 | `8a6007ff...` x4, `5173d6ef...` x1, `81c714f6...` x1 (3 novel outcomes) |
+
+- FORCE_REPLAY: its outcome set {4bc1b2, 7471} overlaps the baseline set (7471, 1 of 4 runs) but
+  still produces `4bc1b213...` (265 chars), which 19 baseline runs never produced. Its first
+  char divergence from baseline is at 201 (vs baseline's own 839c-vs-7471 divergence at 232).
+  KV_META does not change the set (same {7471, 4bc1b2}), so restoring the page-score planes is
+  not the missing tooth either.
+- Normal mode is clearly **outside** baseline variability: 3 outcomes in 6 runs, none equal to
+  either baseline outcome, and it diverges from baseline at char 66. That is the clean-graph-step
+  path using the captured body's result (profile-wide attention envelope / masked arithmetic)
+  instead of the eager result, i.e. a real numerical difference, not just a tie flip.
+- No further missing state was isolated this round; the FORCE_REPLAY branch is close to baseline
+  (2/3 outcomes seen in baseline) but adds one non-baseline outcome.
+
+### Gate conclusion (robust criterion)
+
+- Hard hash gate `== 839c71ae` is invalid (baseline is 9/10, flips 50/50 between two outputs).
+- A distribution-level admissibility test: a candidate must produce **only outcomes observed in
+  a baseline ensemble** (>= ~20 runs; observed set here = {839c, 7471}) and/or stay within the
+  baseline token-flip envelope (no earlier divergence than baseline's own 232-char flip).
+  Under that test: normal mode FAILS outright (novel outcomes, char-66 flip); FORCE_REPLAY FAILS
+  narrowly (novel `4bc1b2`, char-201 flip). Neither is admissible.
+- PPL (`ninfer-perplexity.exe`) exists but evaluates prefill passes, not the decode graph, so it
+  cannot gate this path; token logprobs are not exposed by the server (logprobs_not_supported).
+  A future gate could add top-k margin logging at the sampled step, but the distribution test
+  above is already enough to reject this design.
+
+### Performance value
+
+- dirty 47-48 of 64 steps -> decode 47-49 tok/s vs baseline ~60; prefill unchanged (~0.66-1.0k
+  at this prompt), decodehost 1.1 s -> 30-40 ms but the replay rounds cost more. **No performance
+  value; do not adopt.** O1 graph stays off by default.
+
+Reproduce: `run_hash.py` with the env sets above; waves in `.temp/qsa_stream/dbg_gate_base*.wave`
+(19), `dbg_gate_force*.wave` (4), `dbg_gate_kvmeta*.wave` (3), `dbg_gate_norm*.wave` (4) plus
+`dbg_plesnap_force64.wave`, `dbg_plesnap_4k_64.wave`.
