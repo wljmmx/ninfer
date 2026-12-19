@@ -2251,3 +2251,35 @@ arithmetic".
   `839c71ae...`. Remaining candidates after ruling out QSA stream state: leaf/coarse `index_keys`
   planes at block boundaries, paged-KV page metadata (`page_score*` planes - updated by attention,
   not restored), or another non-StateImage device buffer. Continue with FORCE_REPLAY.
+
+## 114. 15:40 O1 replay round 5: QSA index planes snapshot has no effect; paged-KV page_score snapshot changes the trajectory (7471bf37...) but does not reach baseline
+
+- Added two debug arms on top of #113 (FORCE_REPLAY=1, 4000 chars, --no-vision, 64 new, profile,
+  state slots=2):
+  - `NINFER_O1_INDEX_STATE=1`: snapshot/restore the streamed-QSA **index planes** in
+    `QsaStreamRuntime` (`index_snapshot_bytes / copy_index_snapshot_to / from`): leaf index keys +
+    scales (mapped pinned host memory, 330 MiB) and coarse-index superblock keys + scales
+    (82.5 MiB device); copies use `cudaMemcpyDefault`. Result sha **`4bc1b213...`** (265 chars) =
+    identical to the arm without it. The index planes are therefore already restored by the
+    replay's own block-boundary writes; they are not the residual leak.
+  - `NINFER_O1_KV_META=1`: snapshot/restore the paged-KV `page_score / page_score_peak /
+    page_score_recent` planes (`PagedKVCache::execution_tables()` matrices, I32
+    [logical_pages, table_rows], ~309 KiB). These are updated by the attention kernels every
+    step and are not in StateImage. Result sha **`7471bf37...`** (262 chars) - it changes the
+    trajectory (previously `4bc1b213...`) but is still not the baseline `839c71ae...`. So the
+    page-score planes do matter to the replay trajectory (likely through the KV eviction /
+    residency selector feeding back into which pages get paged), but restoring them is not the
+    whole answer either.
+- Also re-verified: whole QSA stream state snapshot arm (#113) equals the cold-map reset arm
+  (`4bc1b213...`), so QSA stream map + payloads are ruled out.
+- Gate still NOT met: best FORCE_REPLAY result is `4bc1b213...`/`7471bf37...`, baseline is
+  `839c71ae...`. Both new arms are env-gated debug arms (default off), no default path change.
+
+### Remaining candidates
+
+- Something in the paged-KV page/residency path that the page-score planes feed (with
+  `NINFER_KV_EVICT_WINDOW`/host tiering on, eviction decisions may change which page contents
+  survive a replay; the page-score restore moving the trajectory suggests this is real).
+- Any other per-step device plane outside StateImage that is written by the captured body and
+  read by the replay before its own write (e.g. PLE scratch windows, execution-table metadata
+  beyond page scores, attention workspace reused across the token boundary).

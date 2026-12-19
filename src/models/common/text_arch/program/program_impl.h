@@ -625,6 +625,11 @@ public:
     std::unique_ptr<DeviceBuffer> o1_qsa_tail_snapshot;
     // Debug arm (NINFER_O1_QSA_FULL_STATE): whole streamed-QSA device state incl. slot payloads.
     std::unique_ptr<DeviceBuffer> o1_qsa_stream_snapshot;
+    // Debug arm (NINFER_O1_KV_META): paged-KV page_score / peak / recent planes (updated by the
+    // attention kernels every step, not part of StateImage).
+    std::unique_ptr<DeviceBuffer> o1_kv_meta_snapshot;
+    // Debug arm (NINFER_O1_INDEX_STATE): QSA leaf/coarse index key planes + scales.
+    std::unique_ptr<DeviceBuffer> o1_index_snapshot;
     // O1 replay: PLE's per-lane state outside StateImage - the nine-column convolution history
     // (device) plus the Host two-token hash tail and started flag. Taken with the stage's closed
     // window at the step's snapshot point, put back before the eager replay.

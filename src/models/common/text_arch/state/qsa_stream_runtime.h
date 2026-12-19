@@ -90,6 +90,12 @@ public:
     [[nodiscard]] std::size_t replay_snapshot_bytes() const noexcept;
     void copy_replay_snapshot_to(void* destination, cudaStream_t stream) const;
     void copy_replay_snapshot_from(const void* source, cudaStream_t stream);
+    // Debug arm (NINFER_O1_INDEX_STATE): the QSA index planes - leaf index keys + scales (mapped
+    // host memory when host_leaf) and the coarse-index superblock keys + scales (device) - which
+    // the prepare kernel writes at 4-token / 16-token block boundaries.
+    [[nodiscard]] std::size_t index_snapshot_bytes() const noexcept;
+    void copy_index_snapshot_to(void* destination, cudaStream_t stream) const;
+    void copy_index_snapshot_from(const void* source, cudaStream_t stream);
 
 private:
     std::vector<std::unique_ptr<QsaStreamLayerRuntime>> layers_;

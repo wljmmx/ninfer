@@ -431,6 +431,71 @@ void QsaStreamRuntime::copy_replay_snapshot_from(const void* source, cudaStream_
 }
 
 
+namespace {
+struct IndexPlane {
+    void* pointer;
+    std::size_t bytes;
+};
+template <class Fn>
+void visit_index_planes(const QsaStreamRuntime& runtime, Fn&& visit) {
+    const auto blocks = static_cast<std::size_t>(runtime.n_blocks());
+    for (std::uint32_t index = 0; index < runtime.layers(); ++index) {
+        const auto& layer = runtime.layer(index);
+        const int bits = layer.index_key_bits;
+        if (layer.index_keys != nullptr) {
+            const std::size_t per_block = bits == 0 ? 256U : (bits == 4 ? 64U : 128U);
+            visit(IndexPlane{layer.index_keys, blocks * per_block});
+        }
+        if (layer.index_key_scales != nullptr) {
+            const std::size_t scale_count = blocks * (bits == 4 ? 4U : 1U);
+            visit(IndexPlane{layer.index_key_scales, scale_count * sizeof(float)});
+        }
+        if (layer.index_coarse_keys != nullptr) {
+            visit(IndexPlane{layer.index_coarse_keys, (blocks / 4U) * 128U});
+        }
+        if (layer.index_coarse_scales != nullptr) {
+            visit(IndexPlane{layer.index_coarse_scales, (blocks / 4U) * sizeof(float)});
+        }
+    }
+}
+std::size_t index_snap_aligned(std::size_t value) noexcept {
+    return (value + 15U) & ~std::size_t{15};
+}
+void index_snap_copy(void* destination, const void* source, std::size_t bytes,
+                     cudaStream_t stream) {
+    if (bytes == 0 || destination == nullptr || source == nullptr) { return; }
+    if (cudaMemcpyAsync(destination, source, bytes, cudaMemcpyDefault, stream) != cudaSuccess) {
+        throw std::runtime_error("QSA index snapshot copy failed");
+    }
+}
+} // namespace
+
+std::size_t QsaStreamRuntime::index_snapshot_bytes() const noexcept {
+    std::size_t total = 0;
+    visit_index_planes(*this, [&](const IndexPlane& plane) {
+        total = index_snap_aligned(total + plane.bytes);
+    });
+    return total;
+}
+
+void QsaStreamRuntime::copy_index_snapshot_to(void* destination, cudaStream_t stream) const {
+    auto* out = static_cast<std::byte*>(destination);
+    std::size_t offset = 0;
+    visit_index_planes(*this, [&](const IndexPlane& plane) {
+        index_snap_copy(out + offset, plane.pointer, plane.bytes, stream);
+        offset = index_snap_aligned(offset + plane.bytes);
+    });
+}
+
+void QsaStreamRuntime::copy_index_snapshot_from(const void* source, cudaStream_t stream) {
+    const auto* in = static_cast<const std::byte*>(source);
+    std::size_t offset = 0;
+    visit_index_planes(*this, [&](const IndexPlane& plane) {
+        index_snap_copy(plane.pointer, in + offset, plane.bytes, stream);
+        offset = index_snap_aligned(offset + plane.bytes);
+    });
+}
+
 QsaStreamLayerRuntime& QsaStreamRuntime::layer(std::uint32_t index) {
     if (index >= layers_.size()) throw std::out_of_range("QSA stream runtime: layer index");
     return *layers_[index];

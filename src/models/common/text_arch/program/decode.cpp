@@ -543,6 +543,20 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                     // PLE history/tail/started are per-lane state outside StateImage; the skipped
                     // body's PLE blocks advance the device convolution history, so snapshot the
                     // lane here (window closed) and import it back before the eager replay.
+                    if (std::getenv("NINFER_O1_INDEX_STATE") != nullptr) {
+                        auto* stream_runtime = decoder->text_kv.qsa_stream_runtime();
+                        if (stream_runtime != nullptr && stream_runtime->enabled()) {
+                            const std::size_t index_bytes = stream_runtime->index_snapshot_bytes();
+                            if (index_bytes != 0) {
+                                if (!o1_index_snapshot ||
+                                    o1_index_snapshot->bytes < index_bytes) {
+                                    o1_index_snapshot = std::make_unique<DeviceBuffer>(index_bytes);
+                                }
+                                stream_runtime->copy_index_snapshot_to(o1_index_snapshot->p,
+                                                                       device.stream);
+                            }
+                        }
+                    }
                     static const bool o1_qsa_full_state =
                         std::getenv("NINFER_O1_QSA_FULL_STATE") != nullptr;
                     if (o1_qsa_full_state) {
@@ -558,6 +572,29 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                                 stream_runtime->copy_replay_snapshot_to(
                                     o1_qsa_stream_snapshot->p, device.stream);
                             }
+                        }
+                    }
+                    // Debug arm: paged-KV page score / peak / recent planes. The attention kernels
+                    // update them every step and they are not in StateImage; snapshot here and put
+                    // them back before the eager replay.
+                    if (std::getenv("NINFER_O1_KV_META") != nullptr) {
+                        auto& tables = decoder->text_kv.execution_tables();
+                        const Tensor& score = tables.page_score_matrix();
+                        const Tensor& peak  = tables.page_score_peak_matrix();
+                        const Tensor& recent = tables.page_score_recent_matrix();
+                        const std::size_t total = score.bytes() + peak.bytes() + recent.bytes();
+                        if (total != 0) {
+                            if (!o1_kv_meta_snapshot || o1_kv_meta_snapshot->bytes < total) {
+                                o1_kv_meta_snapshot = std::make_unique<DeviceBuffer>(total);
+                            }
+                            auto* out = static_cast<std::byte*>(o1_kv_meta_snapshot->p);
+                            core::copy_bytes(out, score.data, score.bytes(),
+                                             core::TransferDirection::DeviceToDevice, device.stream);
+                            core::copy_bytes(out + score.bytes(), peak.data, peak.bytes(),
+                                             core::TransferDirection::DeviceToDevice, device.stream);
+                            core::copy_bytes(out + score.bytes() + peak.bytes(), recent.data,
+                                             recent.bytes(), core::TransferDirection::DeviceToDevice,
+                                             device.stream);
                         }
                     }
                     static const bool o1_ple_state = [] {
@@ -809,6 +846,25 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                                     device.stream);
             if (o1_qsa_tail_snapshot) {
                 decoder->text_kv.copy_qsa_tail_from(o1_qsa_tail_snapshot->p, device.stream);
+            }
+            if (std::getenv("NINFER_O1_INDEX_STATE") != nullptr && o1_index_snapshot) {
+                auto* stream_runtime = decoder->text_kv.qsa_stream_runtime();
+                if (stream_runtime != nullptr && stream_runtime->enabled()) {
+                    stream_runtime->copy_index_snapshot_from(o1_index_snapshot->p, device.stream);
+                }
+            }
+            if (std::getenv("NINFER_O1_KV_META") != nullptr && o1_kv_meta_snapshot) {
+                auto& tables = decoder->text_kv.execution_tables();
+                const Tensor& score = tables.page_score_matrix();
+                const Tensor& peak  = tables.page_score_peak_matrix();
+                const Tensor& recent = tables.page_score_recent_matrix();
+                const auto* in = static_cast<const std::byte*>(o1_kv_meta_snapshot->p);
+                core::copy_bytes(score.data, in, score.bytes(),
+                                 core::TransferDirection::DeviceToDevice, device.stream);
+                core::copy_bytes(peak.data, in + score.bytes(), peak.bytes(),
+                                 core::TransferDirection::DeviceToDevice, device.stream);
+                core::copy_bytes(recent.data, in + score.bytes() + peak.bytes(), recent.bytes(),
+                                 core::TransferDirection::DeviceToDevice, device.stream);
             }
             // The streamed-QSA residency map evolved with the skipped body's resolver calls and is
             // not in StateImage. Restoring a snapshot of it is not enough (a slot it names may
