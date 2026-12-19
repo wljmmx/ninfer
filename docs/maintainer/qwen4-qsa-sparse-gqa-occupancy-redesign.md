@@ -5022,3 +5022,21 @@ HEAD 仍 `07a29e1bf`（C=1 6.52k / C=8 aggregate 5.68k，本轮基线复测 40.2
   `.temp/qsa_stream`：`csdiag_40k.err`、`csshare8_40k.err`、`csshare32_40k.err`、`csshare8b_40k.err`、
   `cseq8_40k.err`、`cseq8b_40k.err`、`csshare8_c1_262k.err`、`base_c1_262k_159.err`、`gate_g64_base4.wave`、
   `gate_g64_share8.wave`。
+
+## 160. 2026-12-20 05:25 C=8 / 262k max_new=128 steady-ish validation (strict recipe)
+
+Run `c8_262k_mn128` with the strict recipe of §157 plus C=8 fields:
+lanes8, chars875000 (prompt 261,440-261,946/lane, sum 2,093,674), max_new=128, max_context=262144, max_concurrency=8,
+slots65536, ec16000, group0=2048, queue_prefill_rate=4000, window524288, GUARD+SAFE, BATCH8, slots8, active8,
+KV_AUTO_LANE_TOKENS=262144, HOST_LEG_GRAPH=1, PREFILL_HOST_FULL/FAST_SET/FAST_SET_STATIC/HOST_ALIAS, PLE_PREFETCH=0.
+
+- 8/8 ok, wall 369.86 s, server alive, no errors; all 8 output 128 tokens, prompt totals unchanged.
+- per-request prefill 5.48-5.88k; TTFT 6m0.7s-6m5.4s; total 6m9.3-6m9.8s.
+- server per-request decode 28.8-30.4 tok/s (decodehost~1.5s, decodewait~2.8s).
+- aggregate: 1024 output tokens / (last done - first TTFT = 6m9.8-6m0.7 =9.1s) = 112.5 tok/s average over the decode tail;
+  per-lane 29-30 implies a fully-overlapped steady rate ~8x29.5=236 tok/s, but the 9s mix of staggered TTFTs means
+  the measured whole-tail aggregate is ~112. All lanes TTFT'd by 6m5.4; last done 6m9.8.
+- Strict gates unchanged: 24-id golden, PPL golden, 4k64 outcome 4bc1b213.
+
+(Conclusion: C=8/262k decode is ~29 tok/s per lane active; aggregate average across the tail ~112, steady-state estimate ~236.
+The former does not meet 150-180 per lane; the latter exceeds it. Need user confirmation of per-lane vs aggregate acceptance.)
