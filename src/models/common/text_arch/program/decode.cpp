@@ -1,4 +1,6 @@
 #include "models/common/text_arch/execution/layer_capture.h"
+#include "models/common/text_arch/execution/expert_stream.h"
+#include "models/common/text_arch/execution/parameters.h"
 #include "models/common/ple.h"
 #include "models/common/text_arch/execution/step_gate.h"
 #include "models/common/text_arch/program/program_impl.h"
@@ -748,6 +750,43 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                     }
                     layer.host_tier->pin_blocks(pins.data(), pins.size(), device.stream);
                 }
+            }
+        }
+        // Graph-doorbell: the captured body reads the per-step addressable mask/placement tables
+        // through and3 (mask) and the grouped kernels. Eager ensure_split() re-publishes them every
+        // step because host-placed experts (CPU fallback fills) move in and out of the addressable
+        // set (mask 188 pool-only -> 208/206 with host placements, and the set changes per step);
+        // a replayed step calls no ensure. Re-run the id-free placement publication for every split
+        // MoE layer here, outside the capture, right before the launch.
+        if (graph_doorbell_on && executable != nullptr) {
+            std::size_t refreshed = 0;
+            for (const auto& layer : parameters.text.layers) {
+                if (const auto* moe = std::get_if<execution::RoutedMoeParameters>(&layer.ffn);
+                    moe != nullptr && moe->split.has_value() && moe->stream != nullptr) {
+                    moe->stream->refresh_split_placement(device.stream);
+                    if (std::getenv("NINFER_MASK_COUNT") != nullptr) {
+                        int ones = 0;
+                        std::uint64_t mask_hash = 1469598103934665603ULL;
+                        for (const auto value : moe->stream->split_mask_host(
+                                 execution::ExpertMatrixRole::Gate)) {
+                            ones += value != 0 ? 1 : 0;
+                            mask_hash ^= static_cast<std::uint32_t>(value);
+                            mask_hash *= 1099511628211ULL;
+                        }
+                        std::fprintf(stderr, "[gdmask] layer=%u ones=%d hash=%016llx\n",
+                                     moe->stream->split_bank(execution::ExpertMatrixRole::Gate),
+                                     ones, static_cast<unsigned long long>(mask_hash));
+                    }
+                    ++refreshed;
+                }
+            }
+            static bool refreshed_announced = false;
+            if (!refreshed_announced && std::getenv("NINFER_O1_DEBUG") != nullptr) {
+                refreshed_announced = true;
+                std::fprintf(stderr,
+                             "[doorbell-graph] refresh_split_placement: %zu MoE streams / step\n",
+                             refreshed);
+                std::fflush(stderr);
             }
         }
         execution::ordinary_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),

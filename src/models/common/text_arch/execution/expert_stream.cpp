@@ -3669,6 +3669,18 @@ private:
 };
 } // namespace
 
+void ExpertStream::refresh_split_placement(cudaStream_t stream) {
+    if (!split_banks_ || host_ == nullptr) { return; }
+    if (host_->arena_device_base() == nullptr) { return; }
+    if (std::getenv("NINFER_SKIP_PLACEMENT") != nullptr) { return; }
+    // Same gate ensure_split() uses for the per-step publication (decode-only here; an eager
+    // prefill chunk keeps the ordinary dynamic path).
+    if (!decode_step_) { return; }
+    for (std::size_t index = 0; index < split_.size(); ++index) {
+        publish_split_run(index, stream, /*placement_mode=*/true);
+    }
+}
+
 // port (sm_89): one run's tables, from one placement word.
 //
 // `placement_mode` says the pinned tier can be addressed by the Device. It is re-derived on EVERY

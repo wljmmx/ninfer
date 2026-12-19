@@ -126,6 +126,14 @@ public:
                 cudaStream_t stream, const std::int32_t* host_ids = nullptr,
                 bool assume_covered = false);
 
+    // Graph-doorbell: re-run the split-form publication (the placement_mode block of ensure_split,
+    // per run) from the current host-tier snapshot and pool WITHOUT route ids. The captured body
+    // reads the device `mask`/`offsets` tables through and3/grouped kernels; eager ensure_split()
+    // rebuilds them every step because host-placed experts (CPU fallback fills) move in and out of
+    // the addressable set. A replay must therefore re-publish them outside the capture right before
+    // the launch, or it computes a different GPU/CPU partition than the eager step.
+    void refresh_split_placement(cudaStream_t stream);
+
     // port (sm_89): stage 1 of device-side routing (NINFER_DEVROUTE). The split layer is placed from a
     // PREDICTION - this bank's ids from the previous decode step - instead of this step's ids, so the
     // placement needs no read-back and ensure_split() takes no synchronise. The caller then asks the

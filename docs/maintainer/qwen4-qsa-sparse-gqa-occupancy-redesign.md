@@ -2985,3 +2985,44 @@ The captured body must use the same per-step addressable set as eager would. Opt
 2. Or compute the mask on device from the placement table (absent-vs-present) inside the graph.
 3. Or make the mask pool-only in both modes (would change baseline behaviour; not allowed).
 Until then the graph-doorbell prototype must stay off by default.
+
+## 129. 21:00 mask-refresh fix attempt: `ExpertStream::refresh_split_placement()` before every graph launch - mask moves (188 -> 232) but does NOT match baseline (208/206) and does NOT fix the drift
+
+Implemented (env-gated, only when `NINFER_CPU_DOORBELL_GRAPH` is on and a graph executable is used):
+- `ExpertStream::refresh_split_placement(cudaStream_t)`: calls the existing per-run publisher
+  `publish_split_run(index, stream, /*placement_mode=*/true)` for the 3 split runs, from the
+  current pool + host-tier snapshot, without route ids. Same gate as ensure_split's decode
+  publication (`decode_step_`, host tier device base, not NINFER_SKIP_PLACEMENT).
+- decode.cpp: before `ordinary_decode_batch(... executable)`, when the graph executable is used,
+  loop `parameters.text.layers`, get the `RoutedMoeParameters` (split + stream) and call
+  `refresh_split_placement(device.stream)` (40 MoE streams / step). `NINFER_MASK_COUNT=1` also
+  prints `[gdmask] layer=.. ones=.. hash=..` after the refresh.
+- `NINFER_O1_DEBUG` prints `[doorbell-graph] refresh_split_placement: 40 MoE streams / step`.
+
+Result:
+- the refresh does run and changes the mask: after it ones = 232 for the host-placement
+  layers (was 188 pool-only frozen); 18 layers change between step3 and step5, then stable.
+- **but the mask is still not the baseline's**: baseline after ensure_split has 208 (bank 0) /
+  206 (bank 3) / 188 (rest), changing set every step; the refreshed graph path is 232 (pool 188
+  + 44 host placements) and nearly static.
+- **the token trace is unchanged**: 12-new still diverges at step 9 (279 vs 579), hash
+  `ff8dcaeceb...` 48 chars; state dump after the fix is identical to variant B: step2 848ec279,
+  step3 d1c5ee49, step4 92f8970c, ... step7 56aaf3eb != baseline's 935951e7 at step7
+  (step1 497ac87f = baseline; baseline step2 775c45ad). So the refresh only moves the mask to
+  another wrong value and the drift remains.
+- Interpretation: the **host-tier contents themselves differ** between the graph-doorbell flow
+  and eager ensure_split (which host experts are placed: baseline 18/20 host placements, graph
+  flow 44 after refresh). The doorbell service calls `host->ensure(bank, wanted)` per layer
+  for its wanted set, but eager ensure_split's host-side phase (wanted set computed from the
+  layer's routes/policy, seat partition, hold/begin_layer bookkeeping) is not reproduced by
+  `publish_split_run` alone. So replicating just the publication is not enough; the host-tier
+  state evolution must match too (or the mask must be computed from something both modes agree
+  on).
+- Unchanged: default off; perf 99.6/107.9 tok/s (refresh adds 40 calls/step, decode time
+  2.17s/12new ~ same as before); 64-token/no-policy not re-run (12-new still wrong).
+
+Next candidates: (a) compare host-tier slot snapshots baseline vs graph at the same step and
+find which host-fill calls differ; (b) call the id-free parts of ensure_split's host phase as
+well (split_host_targets_/host_->ensure are id-driven though); (c) reconsider whether the
+host-placement addressable mask is the real cause at all - the refreshed mask (232) didn't change
+step 2 state at all, so the mask difference may be a symptom rather than the cause.
