@@ -4005,3 +4005,197 @@ visible-prefix pin 可行性检查（超过 window 的 step 回落 eager，而�
 要求真 262k tokens/lane + C=8，需要 captured demand paging 或更大的 host window，当前 32768
 blocks 只覆盖 ~16k tokens/lane；4) 逐 token 数值 gate（同 batch 的 graph↔eager 对照）比
 greedy hash 更严格，本次未做。
+
+## 153. C=8 × 262k（stretch 1M）容量/预算：8778 pages 是策略上限；真墙是 QSA host-tier window
+
+结论先说：**`--kv-capacity auto` 的 8778 pages 不是显存上限，是 startup 的“首 lane 262k + 其余
+lane 各 32k + 1/7 reserve”策略上限**。显式 `--kv-capacity 2097152`（或新 env
+`NINFER_KV_AUTO_LANE_TOKENS=262144` 让 auto 给出 2,396,800 tokens）时 C=8 的 32,768 pages
+全部 device-resident，KV payload 只有 80 MiB（auto 37,450 pages → 91.4 MiB），免费显存仍有
+~430-530 MiB（graph 前）/ ~360-460 MiB（graph 后）。**C=8 × 262k 的 KV 容量本身完全放得下。**
+真正的硬墙是 QSA host-tier 的 pinned window：auto 32768 blocks/layer，8 rows ⇒ 每 lane 只有
+4096 blocks = 16,384 tokens。超过就 `unable to reserve pin batch slots`（HTTP 500）；
+`NINFER_QSA_HOST_TIER_WINDOW=524288`（=n_blocks，完整 window）实测 8/8 可用，代价
+10.6 GiB pinned host（进程 WS +10.0 GB / private +10.25 GB）。本次加了 window 不足时该步回落
+eager demand 的 guard（默认路径不变），deep context 不再 500；并发和 1M 数字见下。
+
+### (1) 8778 pages 的决定代码
+
+- `startup.cpp`（automatic ceiling）：`kAutomaticLaneAgentTokens = 32768`；
+  `per_lane_extra = min(max_context, 32768)`；
+  `base_tokens = max_context + (max_concurrency-1)*per_lane_extra`；
+  `automatic_base_pages = min(c*ceil(max_context/64), ceil(base_tokens/64))`；
+  `automatic_ceiling = ceil(automatic_base_pages/7)`；`maximum = base + ceiling`。
+  c=8/max_context=262144: base=(262144+7×32768)=491520 tokens → 7680 pages；ceiling=ceil(7680/7)=1098
+  → **maximum=8778 pages = 561,792 tokens**（实测 `[kv-plan] ... maximum=8778 mode=auto`）。
+  该 8/7 是 prefix-cache 保留（原注释：need+need/8 ≤ capacity）。
+- 显存价格：`[kv-tier] ... payload_stride=2560 ledger_stride=0 ledger=0`。即 64-token page 在
+  streamed-QSA 场景下全是 **dummy main-KV**（`payload 2560 B/page = 40 B/token`），
+  ledger 为 0（logical 页不加 device 账）。`minimum_payload=10485760`（4096 pages 的 anchor
+  payload）已在 `minimum=1127199489` 里。
+- `--kv-capacity 2097152` → `[kv-plan] maximum=32768 mode=explicit`，
+  `[kv-tier] declared=32768 logical=32768 resident=32768 ... payload_stride=2560 ledger_stride=0
+  ledger=0 ... device=1200599809 host_payload=0`，`[budget] kv: 32768 pages, 1145 MiB reserved`，
+  `free_after_mib=464.4`，capacity `KV 2,097,152 tokens, ... explicit | pages 32,768/32,768
+  | runtime 1.12 GiB | free 19.5 GiB`。32768×2560=80 MiB payload（auto 的 8778 是 22.5 MiB）。
+- host KV tier 在这个场景**没有用到**：`host_payload=0`，`[host-kv] extents=0 pinned=0 MiB
+  budget=24757 MiB lazy=on`。所以 `NINFER_KV_HOST_MB` / `NINFER_KV_SPILL_MB` / `NINFER_KV_SPILL_DIR`
+  / `NINFER_KV_TIER_DIR` 对 C=8×262k 的容量没有收益；KV host tier 不是限制。
+  `NINFER_KV_RESIDENCY_SLACK_MB` 也不在此路径的瓶颈上（tiered 时可用 device 预算仍远大于 80 MiB）。
+  真正“host tier”是 QSA stream 的 `KvStreamHostTier`，与 paged KV 是两套东西。
+- `NINFER_STATE_IMAGE_DEVICE_SLOTS`：family default 在 c>=4 且 max_context>=262144 时设 1
+  （`model_instance.cpp`，§151）；`NINFER_STATE_IMAGE_DEVICE_SLOTS=8` 显式赢。8 张
+  `state_image_bytes=64405504` → `state_images=515244032`（491.4 MiB）。vision+c>4 还会默认
+  `NINFER_CONTROLLER_ACTIVE_CONCURRENCY=4`；要 8 lane 必须显式 8（实测 `active concurrency:
+  8 of 8`）。`device_state_image_slots()` = `min(requested, logical_slots)`（logical_slots=16）。
+- 结论：**“C=8 262k 且不静默串行”需要且只需要**
+  `NINFER_STATE_IMAGE_DEVICE_SLOTS=8 NINFER_CONTROLLER_ACTIVE_CONCURRENCY=8
+   NINFER_QSA_STREAM_SLOTS=8192 NINFER_KV_AUTO_LANE_TOKENS=262144`（或 `--kv-capacity 2097152`），
+  再加 §152 的 host-leg-graph/slots 配方。**默认值未改**：unset 时仍 maximum=8778，
+  `[kv-plan]` 没有新日志行（实测 `c8kv_after_default` 4k/8 成功）。
+
+### (2) 两个 env-gated 改动（默认路径不变）
+
+1. **`NINFER_KV_AUTO_LANE_TOKENS`（startup.cpp）**：替换 auto ceiling 里的 32k heuristic。
+   unset → 原值 32768，路径逐字节不变；`0`/`max`/`full` 或 ≥max_context 的值 → 每个额外 lane
+   也给 `max_context`，并 clamp 到 max_context。日志：
+   `[kv-plan] automatic lane budget: NINFER_KV_AUTO_LANE_TOKENS=262144 -> 262144 tokens beyond
+   the first lane (default 32768)`。c8/262k 实测 `maximum=37450`（32768 base + ceil(32768/7)=4682
+   reserve）= **2,396,800 tokens**；`[kv-tier] declared=37450 logical=37450 resident=37450 ...
+   device=1212585729 host_payload=0`；`[budget] kv: 37450 pages, 1156 MiB reserved`；
+   `free_after_mib=427.6`；capacity `KV 2,396,800 tokens, unknown, auto | pages 37,450/37,450 |
+   runtime 1.13 GiB`。4k×8 24new 8/8 wall 4.09s；128new 8/8 wall 6.75s，5s 窗口
+   `decode 80.2 tok/s (batch 6.09)`，无 `[admit] capacity short` / KV residency wait。
+   8×262,144=2,097,152 ≤ capacity 2,396,800，且 1/7 余量刚好覆盖“8 条都到 max_context”的
+   prefix reserve（8×262,144×8/7=2,396,800）。这就是 --kv-capacity auto 能覆盖 8 条满 262k 的
+   原因。若用 explicit 2097152，`kv_residency_share_fits` 也算过：第 8 条 live 7×262144=
+   1,835,008 ≤ capacity−request=1,835,008（streamed_qsa 实际不走该 gate，但数学等价）。
+2. **host-leg graph replay 的 window guard（decode.cpp）**：在 graph_executable 选定后、QSA
+   预 pin 前，按预 pin 同一规则算 `Σ_rows ceil((frontier+1)/4)`，若超过任一层 tier 的
+   `host_tier->window_blocks()`，本步 `graph_executable=false`（eager，qsa_layer 走 demand
+   paging），只打印一次：
+   `[hl-graph] host-tier window: 35920 visible blocks across 8 row(s) exceed the pinned window
+   32768; this decode step runs eagerly (demand paging) instead of replaying the captured
+   tier-window branch`。窗口够的步仍走 graph；window≥n_blocks（如 full window）时不触发。
+   作用：把 §152 后续建议 #2 落地，`unable to reserve pin batch slots` 不再成为 HTTP 500。
+   它不做 window 自动扩容（默认 pinned 成本不变）。
+
+### (3) deep-context 实测（C=8，60k chars ≈ 17.9k prompt tokens/lane，max_new=300）
+
+| arm (60k chars, 8 lane) | 结果 | wall | per-request decode | aggregate decode (batch=8 window) |
+|---|---:|---:|---:|---:|
+| 修复前 graph，window auto 32768 | **0/8，HTTP 500 `unable to reserve pin batch slots`**（8 lane 同 25.04s 报错） | 25.04s | — | — |
+| 修复前 eager（`--no-cuda-graph`），32768 | 8/8 | 35.53s | 25.9–26.4 tok/s | 209.2 tok/s (5s) |
+| 修复前 graph，window=524288 | 8/8 | 36.63s | 47.3–47.6 tok/s | 334.5 tok/s (5s) |
+| **修复后** graph，32768（fallback 生效）| 8/8，日志 `35920 visible blocks ... > 32768` | 34.19s | 31.2–34.1 tok/s | 274.9 tok/s (5s) |
+| **修复后** graph，window=524288（不 fallback）| 8/8 | 37.06s | 47.2–48.6 tok/s | 314.8 tok/s (5s) |
+
+- 为什么是 16384 tokens/lane：`qsa_layer.cpp` 的 conservative 条件
+  `total_rows<=window && visible_blocks<=window/total_rows`；auto 32768/8=4096 blocks=16384
+  tokens。graph replay 走 captured `tier_window_direct`（整可见前缀一次 pin + 无 overflow 检查）；
+  eager 在 conservative 假时走 demand（只 pin 本步 target blocks，resolver miss 逐层 upload+
+  group-halving）。`decode.cpp` 预 pin 是 `rows` 个 lane 的 `Σ ceil((frontier+1)/4)`；
+  超过 window 时 pin_blocks 找不到可驱逐的“本批之外”的 slot → 抛错（修复前）。
+- 更长的预填：150k chars ≈ 44.8–45.0k tokens/lane、window=524288（=n_blocks）、slots8192
+  仍 8/8、wall 100.88s、TTFT 93.5s+、请求日志 prefill 3.35–3.68k tok/s（18k 时为 5.3–6.1k；
+  同段 5s 吞吐行 prefill 2.0–2.5k tok/s）。这比 18k 时 5.3–6.1k 退化明显；262k/lane 的预填按此退化外推约
+  **12–17 分钟/波**，未真跑（用 262k 真 prompt 跑既不必要也太慢）。prefill 到 45k 尚未触发
+  `tier_window_direct` 在 slots8192 下的 union overflow；262k 时 per-query 固定 512 blocks
+  的 union 是否会 >8192 **未验证**，这是剩余风险（若发生，`ctl[3]=1` 不被该分支检查，
+  slot=-1 会走 host fallback 的 window 全局偏移读，可能越界）。已有缓解手段是
+  `NINFER_QSA_NO_TIER_WINDOW_DIRECT=1`（全走 demand，已知会改变长文输出/慢）或把 prefill
+  逐 group 走 demand（未做，属 §153 后续）。
+- window=524288 的 pin 账：`524288 blocks × 2176 B × 10 layers = 11,408,506,880 B = 10.625 GiB`
+  （另有 mapped slot table 524288×4×10=20 MiB）。进程/OS 实测（4k run，keep-alive 期内采样）：
+
+  | window blocks | ready | WorkingSet64 | PrivateMemorySize64 | OS 可用物理 |
+  |---:|---:|---:|---:|---:|
+  | 32768 | 8.6s | 28.57 GB (26.6 GiB) | 52.78 GB | 22.46 GB |
+  | 524288 | 11.1s | 38.57 GB (35.9 GiB) | 63.03 GB | 12.22 GB |
+
+  即全 window 让进程 WS +10.0 GB、private +10.25 GB、整机可用物理 −10.2 GB；`free_after_mib`
+  不变（464.4/427.6；window 是 host pinned，不占 device）。19 GiB expert host arena 仍在；
+  没有 OOM/慢窗（4k 8/8 与 60k 8/8 都过）。host 上再省：`NINFER_EXPERT_HOST_ARENA_MB` 19000→
+  更小可给 window 腾 pinned 预算（未测；46000 级 host 空闲下不必要）。
+- 其它相关 env：`NINFER_QSA_STREAM_SLOTS`（8192=8192×2176×10=170 MiB device/slots plane）：
+  c8 decode 8×513=4104>4096 所以 4096 不够（§152 的 40k 证据），8192 够；16384=340 MiB device
+  （+170 MiB）此处不需要、且会吃 free。`NINFER_QSA_HOST_TIER_WINDOW` 已有，就是本次用的旋钮
+  （524288 覆盖 262k×8=524288 blocks，刚好等号）；`NINFER_QSA_HOST_TIER_DEMAND` 默认 1；
+  `NINFER_QSA_HOST_TIER_BATCH_BLOCKS` 是 demand pager 的 batch（默认 8192），与 window 无关。
+  `NINFER_QSA_VISIBLE_TOKENS`：max_context>262144 时 auto 自动设为 min(max_context,1048576)，
+  上限 1M（超过抛）。`NINFER_QSA_INDEX_LEAF_HOST`：auto c>=4 时设 1（leaf 660 MiB 从 device
+  挪到 pinned host）；§152 的 recipe 显式 0，所以 free_after 427.6 vs auto(leaf host) 1049.4。
+  `NINFER_QSA_INDEX_COARSE_HOST`：仅 max_context>262144 时 auto=1（1M 时 coarse 660 MiB 去
+  host；262k 时 coarse 仍 device 165 MiB）。
+
+### (4) C × context 容量矩阵（本机 RTX 4090 24GB / 63.7 GiB RAM）
+
+device 预算（c8/262k，leaf-host=0 recipe 实测）：weights 后 `available=19,363,004,416`；
+expert pool 16920 MiB；`anchor_fixed=1,116,713,729`（含 state image/workspace/graph）；KV page
+payload 2560 B/page；qsa-streamed device 1035.9 MiB（slots 170 + leaf index 660 + rest）；
+graph 68 MiB；剩 free_after ≈ 427.6（leaf-host=0）或 1049.4（leaf-host auto，device leaf plane 去
+host）→ graph 后 ~360/~980 MiB。KV payload 的边际成本只有 40 B/token（auto 再 ×8/7）：
+
+| ctx/lane | 最小 pages (C×ctx/64) | auto pages (lane=ctx) | KV payload | host QSA backing（file-mapped）| leaf host（auto c>=4）| 实测/推断 |
+|---:|---:|---:|---:|---:|---:|---|
+| 4,096 | 512 | 586 | 1.25/1.43 MiB | 170 MiB | 10.3 MiB | 实测 8/8 |
+| 32,768 | 4,096 | 4,682 | 10/11.4 MiB | 1.36 GiB | 82.5 MiB | 推算 |
+| 131,072 | 16,384 | 18,725 | 40/45.7 MiB | 5.44 GiB | 330 MiB | 推算 |
+| **262,144** | **32,768** | **37,450** | **80/91.4 MiB** | **10.88 GiB** | **660 MiB** | **实测：starts、8/8、8 of 8** |
+| 524,288 | 65,536 | 74,899 | 160/183 MiB | 21.25 GiB | 1.32 GiB | 推算（coarse 330 MiB host）|
+| **1,048,576** | **131,072** | **149,797** | **320/366 MiB** | **42.5 GiB** | **2.64 GiB** | **实测：starts、4k 8/8；free_after 851.6→787 after graph** |
+
+（host backing = 10 layers×n_blocks×2176 B；leaf = 10×n_blocks×132 B；coarse 同理 /4。1M 时
+`host_total_mib=43520.0`, `index_total_mib=2640.0`, `leaf_index_host=1`，coarse host 660 MiB，
+slots 170 MiB；实测 `maximum=149797`、`[budget] kv: 149797 pages, 1432 MiB reserved`、
+`free_after_mib=851.6`、`[graph] capture measured +64.8 MiB`。）
+
+**max C×context（是否可行）**：
+- **C=8 × 262k：可行（本次验收配置）**：KV 容量 37450 pages 全 device-resident，8 lane 同时
+  admitted；graph 在 window=524288 下全程可 replay（18k/45k 实测），window=32768 下 deep step
+  自动 eager demand（也 8/8）。
+- **C=2 × 1M：full-window graph 可行**（实测 starts+4k 2/2：`window=524288=n_blocks`，
+  `capacity KV 2,396,800`，ready 10.6s，free_after 990.4）。
+- **C=4 × 1M：full-window graph 不可行**（实测 `NINFER_QSA_HOST_TIER_WINDOW=1048576` starts 失败：
+  `kv stream host tier: cudaHostAllocMapped failed`，要 10×1048576×2176=22.8 GB pinned）。
+  **C=8 × 1M：full-window graph 不可能**（45.6 GB pinned，63.7 GiB 机器上还有 19 GiB expert
+  arena + leaf/coarse host 3.3 GiB）。C=8×1M 可以 start（实测，auto leaf host；`window` 仍 32768），
+  但超过 16,384 tokens/lane 的 decode 步全部 fallback eager demand；**真 1M/lane 仅“能开始/
+  可服务但慢”，不是 full graph 目标**。若坚持 full-window graph，1M 的实际天花板是 C=2
+  （C=4 已实测 alloc 失败）。
+- device 侧的 KV 从来不是上限：8×262k 只有 80–91 MiB、8×1M 只有 320–366 MiB。削减 expert pool
+  （`NINFER_EXPERT_CACHE_MB` 17000→16000 约 +1 GiB device free；→15000 约 +2 GiB）或
+  `NINFER_BUDGET_EXPERT_MB` host arena（19000→更小）**对 262k 不是必需**；它们的用途是给
+  leaf index 回 device（660 MiB）、slots 16384（+170 MiB）或 8×1M 的 leaf/coarse 回 device
+  腾地方。host 侧的 full window 则可用 `NINFER_EXPERT_HOST_ARENA_MB` 下调配额。
+- 更高上限：`NINFER_QSA_VISIBLE_TOKENS` 最大 1M（代码硬上限）；main KV uint32 page 上限下
+  4M×8 也可算但 QSA host backing 会到 170 GiB（文件映射，磁盘/带宽），没有意义。
+
+### (5) 复现（在 §152 recipe 上仅改下列项）
+
+```
+--max-context 262144 --max-concurrency 8 --prefill-chunk 1024 --cuda-graph --no-wddm-budget
+ENV: NINFER_KV_AUTO_LANE_TOKENS=262144 NINFER_STATE_IMAGE_DEVICE_SLOTS=8
+     NINFER_CONTROLLER_ACTIVE_CONCURRENCY=8 NINFER_QSA_STREAM_SLOTS=8192
+     (替代 --kv-capacity 2097152：pages 32768 / free_after 464.4)
+deep 两臂：
+  default window: 仅上面的 env → 刚过 16k/lane 的步走 eager demand（日志 `[hl-graph] host-tier window:`）
+  full window:   + NINFER_QSA_HOST_TIER_WINDOW=524288（10.6 GiB pinned；18k/45k 全程 graph）
+1M：+ NINFER_KV_AUTO_LANE_TOKENS=1048576 （不要设 NINFER_QSA_INDEX_LEAF_HOST=0，否则
+    660 MiB/2.64 GiB device leaf index 会 cudaMalloc 失败：实测 `QSA stream runtime:
+    index-key allocation failed`）；C=2 1M full-window 用 window=524288；
+    C=4 1M full-window 用 window=1048576 会 cudaHostAllocMapped failed。
+```
+
+证据日志（`.temp/qsa_stream/`）：`c8kv_4k_cap2m*`（explicit 2,097,152）/`c8kv_auto2m_4k*`
+（auto+env）/`c8kv_after_default*`（unset，8778 不变）/`c8kv_60k_300new*`（修复前 500）、
+`c8kv_fb_60k_300new*`（修复后 fallback 8/8）、`c8kv_win512k_60k_300new*`（full window 8/8）、
+`c8kv_150k_win512k*`（45k/lane 8/8）、`c8kv_1m_full_4k_b*`（1M c8 starts 8/8）、
+`c8kv_c2_1m_win512k*`（1M c2 full window）、`c8kv_c4_1m_win1m*`（1M c4 full window alloc 失败）、
+`c8kv_auto2m_leafhost_4k*`（leaf-host auto free 1049.4）。
+
+后续：1) `tier_window_direct` 的 resolver overflow 仍无检查（建议 prefill 深度超过
+window/total_rows 时强制 demand 或把 overflow 检测加回该分支——45k 未触发，262k 未验证）；
+2) 若不需要 graph，`--no-cuda-graph` + 上述 KV env 是更低 host pinned 的可用配置（18k eager 已
+8/8）；3) 真 262k/lane prefill 的单波时长预计 12–17 min，未跑；4) 逐 token 数值 gate（同 batch
+graph↔eager）仍未做。

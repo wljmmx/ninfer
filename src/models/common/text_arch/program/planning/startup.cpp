@@ -30,6 +30,7 @@
 #include <initializer_list>
 #include <limits>
 #include <cstdlib>
+#include <cstring>
 #include <cstdio>
 #include <optional>
 #include <stdexcept>
@@ -1602,10 +1603,39 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
     // Requests whose aggregate live context would exceed this ceiling wait for pages; they are
     // never dropped, and one lane can always grow to the full max_context.
     constexpr std::uint64_t kAutomaticLaneAgentTokens = 32768;
+    // Operator override for the per-extra-lane budget above. The 32k heuristic was measured on the
+    // dense (non-streamed) KV scene, where c x max_context really did cost ~8.5 GiB at c=4/262k.
+    // With streamed QSA the main KV arena is a 64-token page plane of dummy planes (2560 B/page at
+    // rk4v4) and 8 x 262k is only 80 MiB, so the operator needs a way to let the automatic ceiling
+    // cover every lane's whole max_context without switching to a fixed --kv-capacity. Unset keeps
+    // 32768 exactly as before; 0/"max"/"full" (or any value >= max_context) means max_context.
+    std::uint64_t automatic_lane_agent_tokens = kAutomaticLaneAgentTokens;
+    if (const char* value = std::getenv("NINFER_KV_AUTO_LANE_TOKENS");
+        value != nullptr && *value != '\0') {
+        const bool full = std::strcmp(value, "max") == 0 || std::strcmp(value, "full") == 0;
+        char* end = nullptr;
+        const unsigned long long parsed = full ? 0ULL : std::strtoull(value, &end, 10);
+        if (full || (end != value && *end == '\0')) {
+            automatic_lane_agent_tokens =
+                parsed == 0 ? std::uint64_t{options.max_context}
+                            : std::min<std::uint64_t>(parsed, options.max_context);
+            std::fprintf(stderr,
+                         "[kv-plan] automatic lane budget: NINFER_KV_AUTO_LANE_TOKENS=%s -> %llu "
+                         "tokens beyond the first lane (default 32768)\n",
+                         value, static_cast<unsigned long long>(automatic_lane_agent_tokens));
+            std::fflush(stderr);
+        } else {
+            std::fprintf(stderr,
+                         "[kv-plan] NINFER_KV_AUTO_LANE_TOKENS='%s' is not a non-negative integer "
+                         "or max/full; keeping %llu\n",
+                         value, static_cast<unsigned long long>(automatic_lane_agent_tokens));
+            std::fflush(stderr);
+        }
+    }
     std::uint64_t automatic_base_pages = maximum_pages64;
     if (options.kv_capacity.mode == KvCapacityMode::Automatic && options.max_concurrency > 1) {
         const std::uint64_t per_lane_extra =
-            std::min<std::uint64_t>(options.max_context, kAutomaticLaneAgentTokens);
+            std::min<std::uint64_t>(options.max_context, automatic_lane_agent_tokens);
         const std::uint64_t base_tokens =
             static_cast<std::uint64_t>(options.max_context) +
             static_cast<std::uint64_t>(options.max_concurrency - 1) * per_lane_extra;

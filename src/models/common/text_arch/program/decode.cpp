@@ -460,6 +460,51 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             }
             if (listed) { graph_executable = false; }
         }
+        // QSA host-tier captured-step guard: a replayed host-leg step runs the captured
+        // "whole visible prefix pinned" (tier_window_direct) branch, so every row's visible prefix
+        // has to fit the mapped window at once. pin_blocks() can only evict slots that are not part
+        // of the incoming batch; when the batch's total exceeds the window it throws ("unable to
+        // reserve pin batch slots") or, worse, the captured kernel reads unmapped blocks. Measure
+        // the same set the pre-pin below builds (ceil((position+1)/4) blocks per live row) and run
+        // this one step eagerly when it does not fit: qsa_layer then takes the demand branch (pin
+        // only the blocks this step writes, upload the resolver's misses). The graph resumes on
+        // the next step whose prefix fits. The default window is 32768 blocks/layer (~16k
+        // tokens/lane for 8 rows); this is what keeps a deep C=8 batch servable without the
+        // ~11.4 GiB pinned full window.
+        if (graph_executable && host_leg_graph_launch) {
+            auto* stream_runtime = decoder->text_kv.qsa_stream_runtime();
+            if (stream_runtime != nullptr && stream_runtime->enabled()) {
+                std::uint64_t visible_blocks = 0;
+                for (std::size_t row = 0; row < lanes.size(); ++row) {
+                    const std::uint32_t frontier = active_sequence(lanes[row]).execution_frontier;
+                    visible_blocks += (static_cast<std::uint64_t>(frontier) + 4ULL) / 4ULL;
+                }
+                std::uint64_t window_blocks = 0;
+                for (std::uint32_t index = 0; index < stream_runtime->layers(); ++index) {
+                    auto& layer = stream_runtime->layer(index);
+                    if (!layer.tiered()) { continue; }
+                    window_blocks =
+                        window_blocks == 0
+                            ? layer.host_tier->window_blocks()
+                            : std::min(window_blocks, layer.host_tier->window_blocks());
+                }
+                if (window_blocks != 0 && visible_blocks > window_blocks) {
+                    graph_executable = false;
+                    static bool reported = false;
+                    if (!reported) {
+                        reported = true;
+                        std::fprintf(stderr,
+                                     "[hl-graph] host-tier window: %llu visible blocks across %zu "
+                                     "row(s) exceed the pinned window %llu; this decode step runs "
+                                     "eagerly (demand paging) instead of replaying the captured "
+                                     "tier-window branch\n",
+                                     static_cast<unsigned long long>(visible_blocks), lanes.size(),
+                                     static_cast<unsigned long long>(window_blocks));
+                        std::fflush(stderr);
+                    }
+                }
+            }
+        }
         if (graph_executable) {
             // Q30: whether whole-layer capture is actually in force, as opposed to a planner flag
             // that a memory curve quietly turned off. One line, once - the alternative is inferring
