@@ -1431,3 +1431,16 @@ layer.hpp:413-453 (THE DOORBELL), graph.hpp:9-25, docs/DETAILS.md.
   dispatcher path (probably a wrong CPU-half selection in the static-profile/seat route).
 - Next: use this working host CPU half as Strata's CPU expert pool behind a mapped doorbell for
   the GPU-resident hit graph, and avoid the ggml-specific A8 dispatcher.
+
+## 84. 09:04 CPU host kernel works but is 4–5x too slow for the Strata doorbell path
+
+- Forced q4native CPU path (FORCE=8, 12k+4): decode4.9 tok/s ≈204ms/token; `[cpu-path]`
+  span 676–869us/expert, compute 215–244us/expert (26–29 GFLOPS).
+- The engine's own anchor in cpu_path_policy.h: kCpuMoeExpertInt8Ms = **0.0484ms (48.4us)/expert**
+  for the optimized groupwise-int CPU half (vs our q4native split row_dot 215–244us = 4.4–5x slower).
+- All-CPU 8 routes/layer costs ~5.4ms/layer ×40 ≈216ms/token; with 65% GPU hit still ~75ms/token
+  (13 tok/s) — nowhere near 150–180. Doorbell alone cannot fix this.
+- Next stage2 work must optimize the q4native host kernel: route the gate/up Q4_G64 + down Q5_G64
+  split form through `ops/moe/kernels/cpu/groupwise_int/compute.h` (the optimized 32-wide decoder
+  / int8 path measured 48.4us/expert) instead of split.cpp per-row row_dot. Then re-test FORCE=8
+  and only then wire doorbell.
