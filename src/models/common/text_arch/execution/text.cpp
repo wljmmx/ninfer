@@ -3164,6 +3164,10 @@ void prefill_gpu_begin(cudaStream_t stream) {
         state.created = true;
     }
     state.reported = false;
+    // One report per prefill chunk: the chunk's own layer loop runs 40 steps, and the 64-slot event
+    // ring was previously consumed by the first chunk of the process only (warmup), so every later
+    // chunk's [prefill-gpu] line was silently skipped. Reset the cursor with the report flag.
+    state.steps = 0;
 }
 void prefill_gpu_step_begin(cudaStream_t stream) {
     auto& state = prefill_gpu_events();
@@ -3906,8 +3910,23 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
         throw std::logic_error("MTP proposal extent exceeds the configured draft window");
     }
     int t0 = 0;
+    // NINFER_PREFILL_FIRST_CHUNK=<n> (default off): make only the first pass of a prompt shorter.
+    // The first 2048-column pass after a decode carries the coldest device-pool state: its route
+    // union (~194-214 experts/bank) spills the overflow to the mapped host tier, which measured
+    // 315 ms of FFN GPU time against 105-115 ms for the steady passes. A smaller first pass keeps
+    // its union inside the 188-slot pool; the remaining passes keep the full chunk, so the extra
+    // host ensure turns are paid once rather than doubling them across the prompt (an all-1024
+    // run measured 2.1 s against 1.8 s at 2048).
+    int first_chunk = chunk;
+    if (const char* value = std::getenv("NINFER_PREFILL_FIRST_CHUNK");
+        value != nullptr && *value != '\0') {
+        const int parsed = std::atoi(value);
+        if (parsed > 0) { first_chunk = std::min(chunk, parsed); }
+    }
     for (; t0 < T;) {
-        int len = std::min(chunk, T - t0);
+        // base == 0 is the first pass of a fresh prompt (the engine calls prefill once per
+        // chunk, so t0 alone cannot tell the first chunk from the rest).
+        int len = std::min((t0 == 0 && base == 0) ? first_chunk : chunk, T - t0);
         if (split_rel > 0 && t0 < split_rel && t0 + len > split_rel) { len = split_rel - t0; }
         // port (sm_89): one line per pass. The layer wall below reported columns=2 for a 55-token
         // prompt, which cannot be true of a 1024-column chunk unless something upstream hands this

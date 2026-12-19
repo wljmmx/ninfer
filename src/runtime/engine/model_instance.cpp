@@ -2703,7 +2703,12 @@ void apply_family_decode_defaults(EngineOptions& options,
     // -> 5.19k, 4096 -> 6.32k; groupwise-int8 chunk 2048 -> 11.41k, 4096 -> 12.09k; 8192 collapses
     // on both), so it is the family default when the caller did not name a chunk and the context can
     // hold it. An explicit --prefill-chunk still wins.
+    // NINFER_PREFILL_CHUNK_KEEP=1 (default off): keep an explicitly named 1024-column chunk instead
+    // of promoting it to the 2048 concurrency default. Used by the prefill-union experiments: the
+    // smaller chunk keeps each layer's route union under the 188-slot/bank pool (no host spill) and
+    // halves the per-layer GPU work in exchange for twice the number of host ensure turns.
     if (options.prefill_chunk == 1024 && options.max_context >= 4096 &&
+        std::getenv("NINFER_PREFILL_CHUNK_KEEP") == nullptr &&
         options.purpose == EnginePurpose::Generation) {
         // Concurrency profile: 8 lanes measured 11.5-12.1k prefill at chunk 2048 and collapsed to
         // 185-515 tok/s at chunk 4096 (the 831 MiB workspace sits on the edge of the 24 GB card, so

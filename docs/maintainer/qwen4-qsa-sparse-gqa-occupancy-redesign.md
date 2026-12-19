@@ -2375,3 +2375,86 @@ unchanged: 4000 chars, `--no-vision`, 64 new, learned profile, CPU_SPLIT_FAST + 
 Reproduce: `run_hash.py` with the env sets above; waves in `.temp/qsa_stream/dbg_gate_base*.wave`
 (19), `dbg_gate_force*.wave` (4), `dbg_gate_kvmeta*.wave` (3), `dbg_gate_norm*.wave` (4) plus
 `dbg_plesnap_force64.wave`, `dbg_plesnap_4k_64.wave`.
+
+## 117. 16:10 prefill round 2: QSA leaf index on the host is the 8k-context cliff; 12k 5.44k -> 6.6k, 95k 2.0k -> 2.7k
+
+All numbers: single lane, fresh server, 40k chars = 11,965 prompt tokens (or 320k chars = 95,594),
+chunk 2048 (the family default for `--prefill-chunk 1024`), `--spec none --draft-tokens 0`,
+`NINFER_CPU_SPLIT_FAST=1` + learned profile, on top of the section 109 recipe
+(`NINFER_EXPERT_HOST_ARENA_MB=19000 NINFER_PREFILL_HOST_FULL=1 NINFER_PREFILL_FAST_SET=1
+NINFER_HOST_FULL_PIN=1 NINFER_PREFILL_HOST_ALIAS=1`, TTFT 2.2 s / 5.44k at 12k).
+
+### Per-chunk GPU phase timing (`NINFER_PREFILL_GPU=1`) found the split
+
+The diagnostic only reported the first chunk of the process because its 64-slot event ring was
+never reset. `text.cpp` now resets `steps` in `prefill_gpu_begin()` (per chunk). Each chunk's
+`[prefill-gpu] tokens=... total=... | ple= mixer= post= ffn= tail=` is GPU event time summed over
+the 40 layers. 12k prompt, baseline-after-109 (before the leaf change):
+
+| chunk (context) | total | ple | **mixer** | post | ffn | tail |
+|---|---|---|---|---|---|---|
+| 2048 (0-2k) | 483 | 44.8 | 100.6 | 17.0 | **316.7** | 3.8 |
+| 2048 (2-4k) | 292.7 | 28.3 | 122.1 | 16.6 | 121.8 | 3.8 |
+| 2048 (4-6k) | 275.1 | 20.4 | 124.0 | 17.0 | 109.9 | 3.8 |
+| 2048 (6-8k) | 272.0 | 15.7 | 125.5 | 17.3 | 109.7 | 3.8 |
+| 2048 (8-10k) | 419.5 | 11.1 | **277.3** | 18.0 | 109.3 | 3.8 |
+| 1724 (10-12k) | 371.4 | 12.8 | **240.2** | 14.9 | 100.0 | 3.6 |
+
+- `NINFER_QSA_OP_TIMING=1` split the mixer: the QSA layers' GPU **idx** (index selection) goes
+  0.54 / 1.00 / 1.19 / 1.40 ms per QSA layer across chunks 0-3, then **16.66 ms** in chunk 4 and
+  14.29 ms in the last; gqa stays ~5.1 ms and prep ~0.37 ms. The 8k-context cliff is the QSA
+  indexer, not attention and not the expert stream.
+- `NINFER_QSA_INDEX_LEAF_HOST=0` (existing env; the family default sets it to 1 for c>=4:
+  "the full-resolution leaf keys live in mapped host memory") moves the leaf-key plane back to
+  the device. It touches no arithmetic: the 64-token greedy continuation is **identical** to the
+  baseline through the harness' stored 200 chars ("The user has given a \"Record\" ... Let me
+  look carefu"). After it chunk 4's mixer is 135 ms and the last chunk 116 ms.
+- At 12k the remaining outlier is chunk 0's **ffn 315 ms vs 108-115 steady**. `[split] upload`
+  shows the first request chunk re-uploads the device pool: `uploaded=180` keys, `bytes=119 MB`
+  per layer, `wait=1.06 ms` against 12-21 keys / 7-12 MB / 0.2 ms for the steady chunks - about
+  4.8 GB over 40 layers, i.e. ~0.2 s at the 22 GB/s link. That is not host spill (the host-alias
+  route count is 37 of 16,384 on average, and `[ensure-layer] host=0 addr=16384/16384` on most
+  layers).
+
+### Measured after this round (12k prompt unless noted)
+
+| arm (all include the section-109 recipe) | TTFT | prefill | notes |
+|---|---|---|---|
+| before this round | 2.2 s | 5.44k | section 109 |
+| + fast-set single scan + ordered wanted (code, env `NINFER_PREFILL_FAST_SET=1`) | 2.2 s | 5.6k | set 0.68 -> 0.45 ms/layer, ensure 1.4 -> 1.0 |
+| **+ `NINFER_QSA_INDEX_LEAF_HOST=0`** | **1.8 s** | **6.6k** | 64-tok text unchanged; chunk mixer 280 -> 135, 240 -> 116 |
+| + `NINFER_QSA_PREFILL_SPLITS=2` | 1.9 s | 6.3k | no gain |
+| + `NINFER_QSA_STREAM_SLOTS=16384` | 2.2 s | 5.4k | no effect |
+| all-1024 (`NINFER_PREFILL_CHUNK_KEEP=1`) | 2.1 s | 5.7k | GPU/chunk halves but 12 chunks of host ensure + overhead |
+| `--prefill-chunk 1536` | 1.9 s | 6.4k | union stays under 188/bank, still 8 chunks |
+| first chunk 1024 then 2048 (`NINFER_PREFILL_FIRST_CHUNK=1024`) | 1.9 s | 6.4k | first 1024 still ffn 277 (upload churn), rest 2048 |
+| `NINFER_QSA_INDEX_COARSE=0` | 1.9 s | 6.3k | **rejected**: greedy text differs after "Hmm" |
+| `NINFER_EXPERT_CACHE_MB=18000` (199 slots/bank) | 1.8 s | 6.5k | **rejected**: greedy text differs; pool 19000 (207/bank) gives the WDDM slow state (mixer 14 s/chunk) |
+| **95,594 token prompt (320k chars)** | **33-36 s** | **2.7-2.9k** | was 47-50 s / 2.0-2.1k without leaf-device |
+
+- The 95k run after the leaf change: ffn is flat (~104 ms/chunk), ple/post flat, and the remaining
+  cost is **mixer growing linearly with context**: 100 ms/chunk at 2k, 430 at ~40k, 785 at ~60k,
+  940-970 at ~90k (sum 25.2 s of 33.6 s GPU time) - QSA sparse-GQA work itself now dominates.
+- Two code changes kept from the experiments (both behind `NINFER_PREFILL_FAST_SET=1`):
+  (a) the first-occurrence wanted order is built once from one 16k-value scan with a count_-sized
+  presence map and `distinct` is that vector sorted (instead of sorting all 16k values);
+  (b) the generic three-run route scan is replaced by handing the same ordered vector to all runs.
+  With the env on, the `[split] distinct` sequence equals the control's on the same binary
+  (`46,8,8,8,8,186,8,194,184,186,183,187,183,25,8,8,8,8`), so placement and routing are unchanged.
+- Diagnostics/controls added, all default off: `NINFER_PREFILL_CHUNK_KEEP` (keeps an explicit
+  1024 chunk), `NINFER_PREFILL_FIRST_CHUNK=<n>` (caps only the base==0 pass), the per-chunk
+  `prefill_gpu_begin()` reset. They are observations/chunk ablations only.
+
+### Status vs the 7k target
+
+- 12k: **1.8 s / 6.6k** with `NINFER_QSA_INDEX_LEAF_HOST=0` on the section-109 recipe. 7k needs
+  <=1.71 s, i.e. ~90 ms more. The remaining identified cost is exactly chunk 0's ~200 ms device
+  upload churn (4.8 GB): the decode pool is the profile core (188/bank) and the prompt's first
+  union needs ~60 experts/bank it does not hold. Changing pool size fixes it but changes the
+  greedy output (above), so the next step is a placement-preserving prefetch/overlap (upload the
+  next layer's set under the previous layer's GEMM, or layer-major prefill).
+- 95k: **33-36 s / 2.7-2.9k** (was 47-50 s). The remaining cost is the QSA sparse-GQA mixer
+  growing with context (25 s of 33 s); the expert stream is flat at ~104 ms/chunk. Next:
+  sparse-GQA prefill geometry/split/shape tuning or a bigger visible window policy - not the
+  expert tier.
+- Defaults untouched (every new switch is env-gated); no release.

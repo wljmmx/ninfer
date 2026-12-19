@@ -4858,11 +4858,36 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     //
     // With the switch off nothing here runs, `split_cpu_only_` stays empty, every branch that reads
     // it degenerates to "not a member", and the layer is bit for bit the pre-P3 layer.
+    static const bool prefill_fast_set_env = [] {
+        const char* value = std::getenv("NINFER_PREFILL_FAST_SET");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    // NINFER_PREFILL_FAST_SET: one 16k-value scan with a count_-sized presence map builds the
+    // first-occurrence order the generic three-run route loop would produce; `distinct` is that
+    // vector sorted (<= count_ entries) instead of sorting all 16k raw values. Default path keeps
+    // the original assign+sort+unique.
+    std::vector<std::uint32_t> route_first_order;
+    if (prefill_fast_set_env && count_ <= 4096) {
+        std::vector<std::uint8_t> seen(count_, 0);
+        route_first_order.reserve(std::min<std::size_t>(values, count_));
+        for (std::size_t i = 0; i < values; ++i) {
+            const auto expert = static_cast<std::uint32_t>(route_ids[i]);
+            if (expert >= seen.size() || seen[expert]) { continue; }
+            seen[expert] = 1;
+            route_first_order.push_back(expert);
+        }
+    }
     std::vector<std::int32_t> distinct; // this layer's routes, deduplicated and sorted
     if (host_ != nullptr || cpu_path_switch() == CpuPathSwitch::On) {
-        distinct.assign(route_ids, route_ids + values);
-        std::sort(distinct.begin(), distinct.end());
-        distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
+        if (!route_first_order.empty()) {
+            distinct.assign(route_first_order.begin(), route_first_order.end());
+            std::sort(distinct.begin(), distinct.end());
+            distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
+        } else {
+            distinct.assign(route_ids, route_ids + values);
+            std::sort(distinct.begin(), distinct.end());
+            distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
+        }
     }
     // Ledger 111: on a prefill step the seats to ask for are this step's own routes. The static share
     // (and `count_`) is a decode hint - top-k plus the history the score keeps - and on a prefill it
@@ -5201,13 +5226,10 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // list from the raw 49k route values and sorts it down to the ~540 unique (bank, expert)
     // pairs - measured ~1 ms of the layer's host `ensure` span. `distinct` x runs is exactly that
     // set (order after the sort is identical), so the fast path pushes those 540 keys directly.
-    // The set itself (the placement order in `wanted`) is deliberately left to the general path:
-    // a first experiment that also replaced it with a sorted distinct changed which routes were
-    // addressable once a chunk's distinct set exceeded a bank's capacity and altered routing.
-    static const bool prefill_fast_set_env = [] {
-        const char* value = std::getenv("NINFER_PREFILL_FAST_SET");
-        return value != nullptr && value[0] != '\0' && value[0] != '0';
-    }();
+    // The placement order in `wanted` is the generic first-occurrence order (built once from the
+    // same route scan); a first experiment that replaced it with a *sorted* distinct changed which
+    // routes were addressable once a chunk's distinct set exceeded a bank's capacity and altered
+    // routing - the ordered vector below is checked against the generic distinct sequence.
     bool prefill_cpu_mask_empty = true;
     for (const auto& mask : split_cpu_only_) {
         if (!mask.empty()) { prefill_cpu_mask_empty = false; break; }
@@ -5224,9 +5246,34 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     std::vector<std::uint32_t> ranked; // built once: the ranking is per expert, not per run
     std::vector<bool> chosen(count_, false);
     std::uint32_t inside_gate = 0;
+    // When prefill_fast_set holds, every run's generic set is exactly "distinct in order of first
+    // occurrence" (hot_cap == distinct.size(), CPU mask empty): the route scan fills the whole set
+    // and the split_prev_/ranked top-ups never run. Build that order once here instead of running
+    // the same 16k-value scan three times, and hand the same vector to all runs.
+    std::vector<std::uint32_t> prefill_ordered;
+    if (prefill_fast_set) {
+        if (!route_first_order.empty()) {
+            prefill_ordered = route_first_order;
+        } else {
+            prefill_ordered.reserve(distinct.size());
+            std::fill(chosen.begin(), chosen.end(), false);
+            for (std::size_t i = 0; i < values; ++i) {
+                const auto expert = static_cast<std::uint32_t>(route_ids[i]);
+                if (expert >= chosen.size() || chosen[expert]) { continue; }
+                chosen[expert] = true;
+                prefill_ordered.push_back(expert);
+            }
+        }
+    }
     for (std::size_t index = 0; index < split_.size(); ++index) {
         auto& set = wanted[index];
         set.reserve(capacity[index]);
+        if (prefill_fast_set) {
+            set = prefill_ordered;
+            split_prev_[index] = set;
+            if (index == 0) { inside_gate = static_cast<std::uint32_t>(values); }
+            continue;
+        }
         // P4.1b: startup-fixed pool placement. A fixed set only pays if it stays exact, because the
         // placement table is published once and nothing may move it afterwards; handing a route to
         // the CPU half would change the merge form's rounding (f88fcf054) and is what makes the
