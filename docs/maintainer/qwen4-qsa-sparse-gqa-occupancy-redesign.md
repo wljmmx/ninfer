@@ -1321,3 +1321,20 @@ than global top-N of decayed scores.
 - So the actual "device-side miss verdict + state recovery" implementation exists for split path,
   but is per-layer synchronous. To reach target it needs an asynchronous/deferred verdict checked
   only at the step boundary (so no per-layer host wait), plus CUDA graph capture compatibility.
+
+## 77. 08:19 trying to defer NINFER_DEVROUTE verdict: structurally per-layer
+
+- Inspected `devroute_launch_miss` / `devroute_wait_verdict`: verdict is a mapped word + cudaEvent
+  recorded after the miss kernel; wait is `cudaEventSynchronize(devroute_verdict_event_)`.
+- A miss must be replayed immediately: ffn launches the predicted GEMM, then restores residual from
+  the snapshot and redoes that layer before the next layer reads residual. Deferring verdict to
+  step end would leave every subsequent layer computed on corrupted residual; a step-level O1
+  replay repeats the whole token (which is what the O1 path does) but the split path has no
+  step-level replay wired for O1.
+- NINFER_DEVROUTE already overlaps the verdict wait with the predicted GEMM launch, but 25% of
+  layers miss → those layers run twice and wait per layer; decode was52.0. Deferring verdict cannot
+  avoid the per-layer dependency without device-side conditional replay (not present).
+- Therefore to make split-path prediction useful for the 150–180 target, either:
+  (a) implement step-level O1 replay for split_moe_ffn (snapshot full state, one dirty check at end,
+      eager re-run whole token), or (b) drastically raise coverage to reduce missed layers.
+  Both are real new implementations, not knob changes.
