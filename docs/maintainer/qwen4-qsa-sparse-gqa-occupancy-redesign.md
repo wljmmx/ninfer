@@ -1505,3 +1505,16 @@ layer.hpp:413-453 (THE DOORBELL), graph.hpp:9-25, docs/DETAILS.md.
   default NINFER_CPU_SPLIT_FAST path remains best.
 - Still ~8.3 tok/s with 100% CPU route, far from target; need major further CPU kernel work or
   different hot-set/cache strategy.
+
+## 90. 09:27 CPU share scan with optimized split kernel: all-upload still fastest
+
+- 12k+64, no-spec, CPU_PATH_POLICY=on, CPU_SPLIT_FAST=1:
+  - FORCE=0 / auto (cost model picks cpu0): decode **55.4 tok/s** (all-upload baseline)
+  - FORCE=2 of 8: decode28.8
+  - FORCE=4: decode22.8
+  - FORCE=8: decode8.3
+- Cost model still picks cpu0 (`est copy≈78–124us vs est cpu=115us`, `cpu already cheaper`).
+  Even though the split CPU kernel is now ~2x faster, CPU compute is still much slower than
+  uploading to GPU for this workload. A useful hybrid would need CPU roughly 4x faster still,
+  and/or the Strata doorbell overlap hiding it; without such overlap CPU route isn't competitive.
+- Next meaningful step remains doorbell/overlap or a much faster split CPU kernel.
