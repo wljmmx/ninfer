@@ -1444,3 +1444,15 @@ layer.hpp:413-453 (THE DOORBELL), graph.hpp:9-25, docs/DETAILS.md.
   split form through `ops/moe/kernels/cpu/groupwise_int/compute.h` (the optimized 32-wide decoder
   / int8 path measured 48.4us/expert) instead of split.cpp per-row row_dot. Then re-test FORCE=8
   and only then wire doorbell.
+
+## 85. 09:05 optimized groupwise-int CPU kernel needs a fused gate_up bank, q4native has separate gate/up
+
+- `ops/moe/kernels/cpu/groupwise_int` (48.4us/expert) takes `Invocation.experts.gate_up` as one
+  fused matrix (gate_up rows=2I=1024) + down; its `MatrixBank` handles per-plane offsets but not
+  two separate gate/up banks. q4native stores gate and up as separate banks (RowSplit), so the
+  slow `routed_swiglu/cpu/split.cpp` row_dot is the only path.
+- To get Strata-level CPU speed for q4native, add a split-bank gate/up variant of the optimized
+  groupwise-int kernel (compute gate rows from bank A and up rows from bank B), or use the
+  fused-layout CPU kernel with a synthesized combined view (not contiguous today). This is the
+  concrete stage2 optimization.
+- No code change this round; goal active.
