@@ -4896,3 +4896,129 @@ ffn=158.36 tail=4.40`（该 run wall 40.32 s，GAP 打印开销含在 total 内�
 - 本轮临时诊断的日志（.temp/qsa_stream）：`ht1_c1_262k.err`（QSA host-only）、`gqasplit2_c1_262k.err`
   （QSA GQA host 四段）、`gdn4_c1_262k.err`（GDN GPU 逐段）、`step1_c1_262k.err`（逐层
   prefill-gpu + GAP）、`qsa32_c1_262k.err`（REFINE_SPLIT=32）。诊断代码已全部 `git checkout` 回退。
+
+## 159. 262k prefill：Strata-like prefill CPU share 原型（env-gated）——结构性亏损 + 非 bit-exact，不采纳（仍 6.52k）
+
+结论：先确认本仓库 prefill **没有** CPU share 路径（262k 最终配方下 `missing==0`，全部路由走 GPU；
+`NINFER_PREFILL_CPU_HALF` 只是恢复"按 pool 缺址"的旧策略，不是负载均衡）。随后按 Strata 的
+`STRATA_PREFILL_CPU_SHARE_NT=32 / _MAX=6144` 形态做了 env-gated 原型（`NINFER_PREFILL_CPU_SHARE=<行数阈值>`）：
+对 2048-token chunk 里 n_e<=阈值 的专家把 `addressable` 清 0（整专家分流），复用现有 split 层的
+Device MaskOnes 与 CPU half MaskZeros 并发 + 一次 merge。**结果两头都不成立**：
+
+1. **慢**：C=1 262k wall **40.23s → 243.01s**（6.04×，prefill 6.46k → **1.07k**）；40k 2.28s → 11.31s（阈值 8）
+   / 21.32s（阈值 32）。每层 CPU half 实测 24ms（<=8，~57 experts/186 rows）到 ~55ms（<=32，~93 experts/837 rows），
+   而它替掉的 GPU 工作只有 ~0.35ms（<=8）/ ~0.57ms（<=32）一层 —— CPU 比 GPU 贵 40–70×。
+   即使把 CPU 换成其最好的 decode 数（41µs/expert，§91）也只顶得住 0.57ms 的 1/7，**任何阈值都不可能回本**。
+2. **非 bit-exact**：CPU grouped kernel 与 Device grouped kernel 在**同一 subset**上的 FP32 项实测不相等
+   （`[cpu-share-eq]`：2,379,776 个 float 中 53,132 个不同，maxabs 4.63e-3）；PPL（recipe 强制 split）从
+   golden 1.175399 变为 **1.176553**。因此"CPU 把 per-slot down 写回 GPU values plane、GPU 按原 j 升序
+   reduce"的 bit-exact 变体也失去前提（数值本身就不同），未继续实现。
+
+代码全部 env-gated、默认 unset 时逐字节走原路径（canonical 24-id/PPL 重跑仍 golden）；**不进 recipe、不采纳**。
+HEAD 仍 `07a29e1bf`（C=1 6.52k / C=8 aggregate 5.68k，本轮基线复测 40.23s）。
+
+### (1) 现状：prefill 没有 CPU share
+
+- `ffn.cpp split_moe_ffn`：非 resident 的 prefill 走 split 分支。262k 最终配方有 `NINFER_PREFILL_HOST_ALIAS=1`
+  + `PREFILL_HOST_FULL` + `FAST_SET`，pool 放不下的专家也由 mapped host tier 给出 Device 地址，所以
+  `missing==0` → `ops::routed_swiglu(hidden, ..., ExpertSubset{}, AddResidual, residual, ...)`，**全 GPU、
+  一段式累加**。`final_c1_262k.err` 的 1260 条 columns=2048 `[ffn]` 行 device/cpu 都是 0.0，没有一次 host_routes。
+- 唯一现成的 CPU half 是 `split_host_routed_ffn`，只在 `missing>0`（专家三 bank 都没地址）时被调用。
+  `NINFER_PREFILL_CPU_HALF=1` 只在 expert_stream 里恢复"按缺址/策略"分 CPU，host alias 下仍 missing=0，不触发。
+- split 的 `missing>0` 分支本身就是并发结构：先发 GPU `MaskOnes(addressable)`→`mixed_f32`（FP32 Write），
+  再在主机线程 `split_host_routed_ffn` 做 CPU `MaskZeros(addressable)`→`host_out`，最后
+  `core::copy_bytes(host_term_device, host_out)` + `moe_merge_host_term`（RNE `bf16(residual+host+gpu)`）。
+
+### (2) 原型（只改 `ffn.cpp`，全部默认关）
+
+- `int prefill_cpu_share_threshold()` 读 `NINFER_PREFILL_CPU_SHARE`（未设/0=off；正整数=行数阈值）；
+  `prefill_cpu_share_diag()` 读 `NINFER_PREFILL_CPU_SHARE_DIAG`。
+- 在 `split_moe_ffn` 的 split 分支、`addressable`/`missing` 算完之后（`columns > 8`）：
+  统计每专家 `n_e`（`fetch.ids` 已在 host）；对 `0 < n_e <= 阈值` 且原来有地址的专家把 `addressable[e]=0`
+  （注意只整专家清，不切 row；`miss_fraction` 用清之前的**真实** missing 更新，人工分流不扰动 ids_first 投票）。
+  `prefill_segmented` 在 share 打开时跳过（它的 A/B mask 断言要求所有 wanted 可寻址）。
+  之后 `missing>0` 分支原样复用（`fetch_host_routed_rest` D2H x/residual/coef → CPU half → H2D host_out → merge）。
+- 诊断：`NINFER_PREFILL_CPU_SHARE_DIAG` 每层打 `[cpu-share-diag]` 一条（distinct/device/jobs、
+  <=8/16/32/64/128 的 experts/rows、hist 桶）；`NINFER_PREFILL_CPU_SHARE_EQ`（一次性，在第一个
+  `columns>=768` 的层）把 CPU 的 FP32 项与 GPU 在**同一 CPU-subset mask**上的 FP32 项逐 float 比较，打
+  `[cpu-share-eq]`；为拿到 CPU 项给 `split_host_routed_ffn` 加了一个默认 nullptr 的 `debug_host_out` 出参。
+
+### (3) n_e 分布（`csdiag_40k.err`，40k prompt=11965 tokens；200 层 columns=2048 的均值）
+
+| 指标 | 均值 | 范围 |
+|---|---:|---|
+| distinct experts/layer | 159.7 | 98–214 |
+| GPU jobs = Σceil(n_e/64) | 367.7 | 324–411 |
+| n_e<=8：experts / routes | 56.8 / 186.5 | — |
+| n_e<=16 | 74.6 / 402.6 | — |
+| n_e<=32 | 92.9 / 836.5（5.1% routes） | — |
+| n_e<=64 | 109.9 / 1632.6 | — |
+
+→ <=32 覆盖 **25.3% 的 GPU jobs**（这些专家每个恰好 1 个 job），上限只值 (58.8+31.2ms)*25.3% ≈ **22.8ms/chunk**；
+历史桶均值（1-8/9-16/17-32/33-64/65-128/>128）≈ 56.8, 17.8, 18.4, 17.0, 17.4, 32.4 experts。
+
+### (4) 时间（同窗口，C=1 eager，配方 = §157 最终七件）
+
+| arm | prompt | wall | prefill |
+|---|---:|---:|---:|
+| base（40k，只开 DIAG） | 11965 | 2.28 s | ~5.25k |
+| +SHARE=8 | 11965 | 10.86–11.31 s（3 次） | ~1.06k |
+| +SHARE=32 | 11965 | 21.32 s | ~0.56k |
+| base（262k 复测，`base_c1_262k_159`） | 260038 | **40.23 s** | **6.46k** |
+| +SHARE=8（`csshare8_c1_262k`） | 260038 | **243.01 s** | **1.07k** |
+
+- 40k `[ffn]` columns=2048 每层：base 3.9–7.9ms（均 4.9，cpu=0）；SHARE=8 均 41.0（29.2–93.5，cpu 桶均 28.6）；
+  SHARE=32 均 86.6（61.0–162.2，cpu 桶均 62.2）。`mask` 桶（含 `fetch_host_routed_rest` 的 16.9MB D2H）从
+  ~0.1 涨到 5–13ms；`cpu` 桶是 `split_host_routed_ffn` 全程（CPU half 计算 + host_out 16.8MB H2D + merge 提交）。
+- `[cpu] split form`（SHARE=8）**12.9–31.1ms/layer**；`[gap] cpu_half.compute`（tokens=2048，200 个观测）
+  均 17.7 / 中位 11.0 / 最小 5.2 / 最大 415.9ms（尾长，CPU 团队被调度拖）。`[gap] cpu_half.fill` 只有 µs 级
+  （static seats 已 pin）。
+- 262k SHARE=8 `[cpu-share]`：每 40 层 ~58–64 experts/layer、~196–208 rows/layer；与 40k 分布一致。
+- **成本对照**：§157(4) GPU FFN 真 kernel gate_up 58.8 + down 31.2 = 90ms/chunk、40 层 → 2.25ms/layer /
+  ~368 jobs → **~6.1µs/job**。<=8 的 57 个 expert 只省 ~0.35ms/layer，而 CPU half 实测 24ms/layer（0.42ms/expert，
+  比其 decode 单列最好的 41µs/expert 还差 ~10×）；<=32 省 ~0.57ms/layer 而 CPU ~55ms/layer。
+  即使 **41µs/expert 的 decode 最优值** 也远大于 6.1µs/job —— CPU 光算力就比它替掉的 GPU job 贵 ~7×，
+  所以不是数据搬运、阈值或调度问题，也没有"只搬 row"之类的空间。
+- 读法：SHARE=8 同时受 `mask`(D2H)+`cpu`(CPU+H2D) 支配；它的 CPU 算力只有 GPU 的 ~1/300（46 TFLOPS vs
+  ~0.15 TFLOPS 级），所以 Strata 的"CPU 拿小专家"在 4090+em16GB cache 的 q4native 上不成立。
+
+### (5) 正确性
+
+- 默认路径（env unset）：重编译后 canonical gates 重跑 — 24-id =
+  `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`
+  （golden）；PPL `overall 1441 0.161607 1.175399`（golden）。**但这两个 gate 是 19.8GiB 全 Device resident
+  → 走 `resident` 分支，不经过 share 代码**，不能用来证明 share 的数值。
+- 能走到 share 的数值门（recipe 强制 split，`NINFER_EXPERT_CACHE_MB=16000` + 其余 recipe）：
+  PPL base（`ppl_ec16_base.log`）**1.175399**；+SHARE=8（`ppl_ec16_share8.log`）**1.176553**（`0.162589`；
+  Δ +0.001154），**非 golden**；`[cpu-share]` 证实 share 生效（tokens=511，79.8 experts / 283.9 rows per layer）。
+- 4k64 greedy（recipe，graph）：同窗口 base `gate_g64_base4` sha `aebe2cc6…`（**本轮 base 又出现新的 outcome**，
+  §157 的两个 golden 是 4bc1b213 / 839c71ae）；+SHARE=8 `gate_g64_share8` sha `73d941ce…`，均不在已知 golden 集。
+  greedy 本身 run-to-run 多 outcome，不能据此单独定论，但显然没有复现 golden。
+- 40k/8new：base `ccdb5b0b…`（"The user has given a \"Record\""）vs SHARE=8 `d4730eb7…`
+  （"The user has given a \"Record "）vs SHARE=32 `7cb5b507…`（"We need to analyze this record. The"）→ 8 token 就分岔。
+  262k/8new：base 与 SHARE=8 都给出 `c3a13bd6…`（"The user has given a huge list of"）—— 8-token 样本巧合相同，不作为数值证据。
+- **EQ（决定性）**：`NINFER_PREFILL_CPU_SHARE_EQ=1`，第一个 `columns>=768` 的层（tokens=1162，layer 0）：
+  `[cpu-share-eq] layer=0 tokens=1162 values=2379776 nonzero=67584 bit_equal=2326644 maxabs=0.00463169813`；
+  tokens=22 的小块先行版：`values=45056 nonzero=45056 bit_equal=87 maxabs=7.39097595e-06`。
+  即 **CPU grouped kernel 与 Device grouped kernel 对同一 subset 的 FP32 项不 bit-identical**（78.6% 的非零
+  元素不同）。所以"CPU 把 per-slot down 写回 GPU 的 `values` plane、由 GPU `reduce_assignments` 在原始
+  j 序里合并"也无法 bit-exact：只是把不同数值放回同一累加序。该变体未再实现（性能也已先判负）。
+  （`compute.h` 只保证按 j 升序/与 grouped 的 BF16 plane 同形；`tests/.../test_expert_stream_split_layers.cpp`
+  的 CPU-vs-Device 也只比 rel_l2。）
+
+### (6) 复现 / 文件
+
+- 40k 分布：`powershell -File .temp\qsa_stream\pref262_run.ps1 -Name csdiag_40k -Lanes 1 -Chars 40000 -MaxNew 8
+  -Ready 400 -Timeout 1200 -NoGraph -ExtraEnv '…七件…;NINFER_PREFILL_CPU_SHARE_DIAG=1'`。
+- 40k share：同上 `-Name csshare8_40k`/`csshare32_40k`，ExtraEnv 追加 `NINFER_PREFILL_CPU_SHARE=8|32`
+  （加 `NINFER_GAP_SPLIT=1` 看 `[gap] cpu_half.*`；加 `NINFER_CPU_TIMING=1` 看 `[cpu] split form`）。
+- 262k share：`-Name csshare8_c1_262k -Lanes 1 -Chars 870000 -MaxNew 8 -Ready 400 -Timeout 2400 -NoGraph
+  -ExtraEnv '…七件…;NINFER_PREFILL_CPU_SHARE=8'`；基线 `base_c1_262k_159`。
+- EQ：`-Name cseq8b_40k … -Chars 40000 … -ExtraEnv '…七件…;NINFER_PREFILL_CPU_SHARE=8;NINFER_PREFILL_CPU_SHARE_EQ=1'`。
+- PPL：`ninfer-perplexity.exe MODEL --text .temp\p48\ppl_text.txt --context 512 --stride 256 --kv-dtype fp8
+  --log-level warning`，env = recipe 全量 + `NINFER_EXPERT_CACHE_MB=16000`（base / +SHARE=8）；日志
+  `ppl_ec16_base.log` / `ppl_ec16_share8.log`。
+- 本 commit：`ffn.cpp`（env-gated 原型 + DIAG + EQ 诊断）；文档本文。默认路径无变化；worktree 的临时日志同在
+  `.temp/qsa_stream`：`csdiag_40k.err`、`csshare8_40k.err`、`csshare32_40k.err`、`csshare8b_40k.err`、
+  `cseq8_40k.err`、`cseq8b_40k.err`、`csshare8_c1_262k.err`、`base_c1_262k_159.err`、`gate_g64_base4.wave`、
+  `gate_g64_share8.wave`。

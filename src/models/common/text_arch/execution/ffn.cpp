@@ -2616,7 +2616,8 @@ private:
 // must produce the value the Device half would have produced for it.
 void split_host_routed_ffn(const HostRoutedFetch& fetch, const RoutedMoeParameters& moe,
                            const ops::ExpertSubset& subset, const Tensor& gpu_term,
-                           Tensor& residual, DeviceExecutionView execution, void* host_term_device) {
+                           Tensor& residual, DeviceExecutionView execution, void* host_term_device,
+                           std::vector<float>* debug_host_out = nullptr) {
     auto* host = moe.stream->host();
     if (host == nullptr) { throw std::runtime_error("split host routed ffn: no host tier"); }
     const auto cols   = residual.ne[0];
@@ -2795,6 +2796,9 @@ void split_host_routed_ffn(const HostRoutedFetch& fetch, const RoutedMoeParamete
         }
     }
     (void)ensure_ms;
+    // NINFER_PREFILL_CPU_SHARE_EQ diagnostic: hand the CPU half's own FP32 term back to the caller
+    // so it can be compared with the Device kernels on exactly the same route subset.
+    if (debug_host_out != nullptr) { *debug_host_out = host_out; }
     if (host_term_device != nullptr) {
         const auto write_begin = std::chrono::steady_clock::now();
         core::copy_bytes(host_term_device, host_out.data(), host_out.size() * sizeof(float),
@@ -2906,6 +2910,32 @@ bool moe_fusion_default_on(const char* name) {
     const char* value = std::getenv(name);
     if (value == nullptr || value[0] == '\0') { return true; }
     return value[0] != '0';
+}
+
+// NINFER_PREFILL_CPU_SHARE (default unset / 0 = off): Strata-like prefill CPU share. A prefill
+// layer's routed experts are sized by how many of the chunk's tokens route to them. The ones with at
+// most this many routed rows are kept OFF the Device mask: the existing split-layer form then runs
+// the Device half over the remaining experts and hands exactly these experts to the CPU half, both
+// concurrently, and the one merge folds residual + host term + Device term. Unset keeps every route
+// on the Device - the byte-for-byte pre-existing path.
+//
+// This is a prototype switch, not a winning lever yet: the CPU half is only a win if the GPU time
+// its experts no longer cost exceeds the extra work the split form pays for them (the x / residual
+// D2H, the CPU kernels, the host-term H2D and the merge). NINFER_PREFILL_CPU_SHARE_DIAG prints the
+// per-layer n_e histogram the threshold is chosen from.
+int prefill_cpu_share_threshold() {
+    static const int value = [] {
+        const char* v = std::getenv("NINFER_PREFILL_CPU_SHARE");
+        if (v == nullptr || *v == '\0') { return 0; }
+        const long parsed = std::strtol(v, nullptr, 10);
+        return parsed > 0 ? static_cast<int>(parsed) : 0;
+    }();
+    return value;
+}
+
+bool prefill_cpu_share_diag() {
+    static const bool value = std::getenv("NINFER_PREFILL_CPU_SHARE_DIAG") != nullptr;
+    return value;
 }
 
 // port (sm_89): one layer of the Qwen4Exp form.
@@ -3689,7 +3719,12 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             bool prefill_segmented = false;
             void* prefill_seg_mask_dev = nullptr;
             void* prefill_seg_a_f32 = nullptr;
-            if (!expert_ring) {
+            // NINFER_PREFILL_CPU_SHARE: a share makes some wanted experts deliberately not
+            // addressable, which is incompatible with the segmented pass's "every wanted route is
+            // addressable" assertion (and with its A mask covering only the untouched experts).
+            const int prefill_share_rows =
+                columns > 8 ? prefill_cpu_share_threshold() : 0;
+            if (!expert_ring && prefill_share_rows == 0) {
                 prefill_segmented = moe.stream->prefill_segment_masks(
                     fetch.ids.data(), top_k, columns, prefill_seg_a, prefill_seg_b);
             }
@@ -3792,6 +3827,101 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                 const double fraction = static_cast<double>(missing) /
                                         static_cast<double>(fetch.ids.size());
                 miss_fraction += (fraction - miss_fraction) / 8.0;
+            }
+            // NINFER_PREFILL_CPU_SHARE: the load-balancing mask, decided from the routes the host
+            // already holds. The Genuine miss count above is the pool's; the share below is a
+            // deliberate re-classification of experts that DO have an address, so the miss vote is
+            // not disturbed by it. Empty when the switch is unset -> the pre-existing path unchanged.
+            std::vector<std::int32_t> cpu_share_mask; // 1 = expert handed to the CPU (diagnostic mask)
+            if (columns > 8 && (prefill_share_rows > 0 || prefill_cpu_share_diag())) {
+                std::vector<int> expert_rows(static_cast<std::size_t>(routed.experts), 0);
+                for (const auto id : fetch.ids) {
+                    if (id >= 0 && id < routed.experts) {
+                        ++expert_rows[static_cast<std::size_t>(id)];
+                    }
+                }
+                if (prefill_cpu_share_diag()) {
+                    std::uint64_t distinct = 0, device_distinct = 0, device_jobs = 0;
+                    std::uint64_t small_experts[5] = {0, 0, 0, 0, 0};
+                    std::uint64_t small_rows[5]    = {0, 0, 0, 0, 0};
+                    const int cuts[5]              = {8, 16, 32, 64, 128};
+                    int buckets[6]                 = {0, 0, 0, 0, 0, 0};
+                    for (int e = 0; e < routed.experts; ++e) {
+                        const int n = expert_rows[static_cast<std::size_t>(e)];
+                        if (n == 0) { continue; }
+                        ++distinct;
+                        if (addressable[static_cast<std::size_t>(e)] != 0) {
+                            ++device_distinct;
+                            device_jobs += static_cast<std::uint64_t>((n + 63) / 64);
+                        }
+                        for (int k = 0; k < 5; ++k) {
+                            if (n <= cuts[k]) {
+                                ++small_experts[k];
+                                small_rows[k] += static_cast<std::uint64_t>(n);
+                            }
+                        }
+                        const int bucket = n <= 8 ? 0 : n <= 16 ? 1 : n <= 32 ? 2
+                                           : n <= 64 ? 3 : n <= 128 ? 4 : 5;
+                        ++buckets[bucket];
+                    }
+                    std::fprintf(stderr,
+                                 "[cpu-share-diag] layer=%u tokens=%d distinct=%llu device=%llu "
+                                 "jobs=%llu | <=8 %llu/%llu <=16 %llu/%llu <=32 %llu/%llu "
+                                 "<=64 %llu/%llu <=128 %llu/%llu | hist %d,%d,%d,%d,%d,%d\n",
+                                 moe.stream->bank_index(), columns,
+                                 static_cast<unsigned long long>(distinct),
+                                 static_cast<unsigned long long>(device_distinct),
+                                 static_cast<unsigned long long>(device_jobs),
+                                 static_cast<unsigned long long>(small_experts[0]),
+                                 static_cast<unsigned long long>(small_rows[0]),
+                                 static_cast<unsigned long long>(small_experts[1]),
+                                 static_cast<unsigned long long>(small_rows[1]),
+                                 static_cast<unsigned long long>(small_experts[2]),
+                                 static_cast<unsigned long long>(small_rows[2]),
+                                 static_cast<unsigned long long>(small_experts[3]),
+                                 static_cast<unsigned long long>(small_rows[3]),
+                                 static_cast<unsigned long long>(small_experts[4]),
+                                 static_cast<unsigned long long>(small_rows[4]), buckets[0], buckets[1],
+                                 buckets[2], buckets[3], buckets[4], buckets[5]);
+                    std::fflush(stderr);
+                }
+                if (prefill_share_rows > 0) {
+                    std::uint64_t shared_experts = 0, shared_rows = 0;
+                    cpu_share_mask.assign(addressable.size(), 0);
+                    for (int e = 0; e < routed.experts &&
+                                    static_cast<std::size_t>(e) < addressable.size();
+                         ++e) {
+                        const int n = expert_rows[static_cast<std::size_t>(e)];
+                        if (n > 0 && n <= prefill_share_rows &&
+                            addressable[static_cast<std::size_t>(e)] != 0) {
+                            addressable[static_cast<std::size_t>(e)] = 0;
+                            cpu_share_mask[static_cast<std::size_t>(e)] = 1;
+                            ++shared_experts;
+                            shared_rows += static_cast<std::uint64_t>(n);
+                        }
+                    }
+                    missing = 0;
+                    for (const auto id : fetch.ids) {
+                        if (id >= 0 && static_cast<std::size_t>(id) < addressable.size() &&
+                            addressable[static_cast<std::size_t>(id)] == 0) {
+                            ++missing;
+                        }
+                    }
+                    static std::uint64_t share_layers = 0, share_experts = 0, share_rows_total = 0;
+                    ++share_layers;
+                    share_experts += shared_experts;
+                    share_rows_total += shared_rows;
+                    if (share_layers % 40 == 0) {
+                        std::fprintf(stderr,
+                                     "[cpu-share] layers=%llu threshold=%d experts/layer=%.1f "
+                                     "rows/layer=%.1f\n",
+                                     static_cast<unsigned long long>(share_layers), prefill_share_rows,
+                                     static_cast<double>(share_experts) / 40.0,
+                                     static_cast<double>(share_rows_total) / 40.0);
+                        share_experts = 0;
+                        share_rows_total = 0;
+                    }
+                }
             }
             // ledger 105: pure host work, closed here. The addressable-mask H2D below is not in it.
             route_mask_ms =
@@ -3937,10 +4067,58 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                         doorbell_ticket, mixed_f32.data, residual.data,
                         static_cast<int>(mixed_f32.ne[0]) * columns, stream);
                 } else {
+                    // NINFER_PREFILL_CPU_SHARE_EQ (diagnostic, default off, one layer per process):
+                    // after the share's own layer arithmetic has been queued, run the Device kernels
+                    // over exactly the CPU half's route subset and compare the two FP32 terms bit
+                    // for bit. This is the arithmetic-parity question the "CPU writes the per-slot
+                    // down values, Device reduces in the original j order" variant stands on.
+                    static const bool share_eq = std::getenv("NINFER_PREFILL_CPU_SHARE_EQ") != nullptr;
+                    static bool share_eq_done  = false;
+                    const bool run_eq = share_eq && !share_eq_done && !cpu_share_mask.empty() &&
+                                        columns >= 768; // the grouped regime the 262k recipe runs
+                    std::vector<float> eq_host_out;
                     split_host_routed_ffn(
                         fetch, moe,
                         ops::ExpertSubset{ops::ExpertSubsetKind::MaskZeros, host_mask}, mixed_f32,
-                        residual, execution, host_term_device);
+                        residual, execution, host_term_device, run_eq ? &eq_host_out : nullptr);
+                    if (run_eq && host_term_device != nullptr) {
+                        share_eq_done = true;
+                        const std::size_t eq_values = eq_host_out.size();
+                        auto eq_mask_span =
+                            workspace.alloc_bytes(cpu_share_mask.size() * sizeof(std::int32_t));
+                        core::copy_bytes(eq_mask_span.data, cpu_share_mask.data(),
+                                         cpu_share_mask.size() * sizeof(std::int32_t),
+                                         core::TransferDirection::HostToDevice, stream);
+                        Tensor eq_mask(eq_mask_span.data, execution.device(), DType::I32,
+                                       {static_cast<std::int32_t>(cpu_share_mask.size())});
+                        auto eq_gpu = workspace.alloc(DType::FP32, {hidden.ne[0], columns});
+                        ops::routed_swiglu(
+                            hidden, routed, experts, routes,
+                            ops::ExpertSubset{ops::ExpertSubsetKind::MaskOnes, eq_mask},
+                            ops::MoeEpilogue::Write, eq_gpu, arena, execution);
+                        std::vector<float> eq_gpu_host(eq_values);
+                        core::copy_bytes(eq_gpu_host.data(), eq_gpu.data, eq_values * sizeof(float),
+                                         core::TransferDirection::DeviceToHost, stream);
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        std::size_t eq_same = 0, eq_nonzero = 0;
+                        double eq_max = 0.0;
+                        for (std::size_t i = 0; i < eq_values; ++i) {
+                            if (eq_host_out[i] != 0.0f || eq_gpu_host[i] != 0.0f) { ++eq_nonzero; }
+                            if (std::memcmp(&eq_host_out[i], &eq_gpu_host[i], sizeof(float)) == 0) {
+                                ++eq_same;
+                            } else {
+                                const double d = static_cast<double>(eq_host_out[i]) -
+                                                 static_cast<double>(eq_gpu_host[i]);
+                                eq_max = std::max(eq_max, std::abs(d));
+                            }
+                        }
+                        std::fprintf(stderr,
+                                     "[cpu-share-eq] layer=%u tokens=%d values=%zu nonzero=%zu "
+                                     "bit_equal=%zu maxabs=%.9g\n",
+                                     moe.stream->bank_index(), columns, eq_values, eq_nonzero, eq_same,
+                                     eq_max);
+                        std::fflush(stderr);
+                    }
                 }
                 ffn_t_gemm = std::chrono::steady_clock::now();
             }
