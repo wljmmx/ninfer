@@ -1658,3 +1658,13 @@ From STAGE_TIMING forced CPU: host_submit150–158ms/token vs compute~13ms. Door
   path needs debugging (maybe static seats should only be used for decode, or prefill ids need
   the normal CPU/split route). Doorbell alone would overlap CPU dot but not 100ms+ of host tier
   fill unless the host tier is preloaded for the hot set.
+
+## 100. 10:06 static-profile prefill failure is a NaN coefficient upstream, not the fast CPU kernel
+
+- q4_profile_fastcpu error line: `[cpu-route] t=154 j=0 id=31 experts=256 coef=nan finite=0 tokens=2048`
+  at `text/layers/31 prefill columns=2048`.
+- The route id is valid (31); coefficient is NaN and finite=0, i.e. the static-profile/host-seat
+  prefill path already has a corrupted NaN coefficient before the CPU kernel. So the fast CPU
+  kernel is not the cause.
+- Next debug would be the static-profile prefill fetch/route path (or restrict static seats to
+  decode, where columns=1 and the earlier prefills/decodes worked). No code change this round.
