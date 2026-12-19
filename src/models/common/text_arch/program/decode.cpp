@@ -13,6 +13,8 @@
 #include "ninfer/ops/prepare_ragged_prefix.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/scatter.h"
+#include "models/common/text_arch/state/qsa_stream_runtime.h"
+#include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
 
 #include <algorithm>
 #include <array>
@@ -520,6 +522,24 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                     const StateImageSelectors selectors = state_selectors(active_sequence(lanes[0]));
                     state_images->copy_slot(selectors.source,
                                             state_store->physical_slot(*o1_step_image), device.stream);
+                    // The QSA tail lives outside StateImage: snapshot it too, or the eager replay
+                    // would pool its index keys / first-RoPE from a tail the skipped body wrote.
+                    // NINFER_O1_QSA_TAIL=0 is the A/B arm (the pre-fix behaviour).
+                    static const bool o1_qsa_tail = [] {
+                        const char* value = std::getenv("NINFER_O1_QSA_TAIL");
+                        return value == nullptr || *value == '\0' || std::strtol(value, nullptr, 10) != 0;
+                    }();
+                    const std::size_t qsa_tail_bytes =
+                        o1_qsa_tail ? decoder->text_kv.qsa_tail_bytes() : 0;
+                    if (qsa_tail_bytes != 0) {
+                        if (!o1_qsa_tail_snapshot ||
+                            o1_qsa_tail_snapshot->bytes < qsa_tail_bytes) {
+                            o1_qsa_tail_snapshot =
+                                std::make_unique<DeviceBuffer>(qsa_tail_bytes);
+                        }
+                        decoder->text_kv.copy_qsa_tail_to(o1_qsa_tail_snapshot->p,
+                                                         device.stream);
+                    }
                     o1_armed = o1_last_clean;
                 }
             }
@@ -594,13 +614,46 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             stage_ordinary_ple_window(lanes);
         }
         const auto ph_after_ple = Clock::now();
+        // O1 graph + streamed QSA: the captured body cannot run the host-tier pin_blocks() that
+        // qsa_layer does before its eager kernels. Without it the shared window slot table has no
+        // mapping for the block a replayed step is about to write (a fresh 4-token block every
+        // fourth position), so the masked QSA prepare writes through a stale entry and corrupts a
+        // window block. Pin the active row's visible prefix on the host here, before the launch;
+        // the captured kernel reads the shared slot table / window at replay. One lane only (same
+        // gate as the O1 capture); eager rounds still pin their own blocks inside qsa_layer.
+        if (executable != nullptr && o1_graph && lanes.size() == 1) {
+            auto* stream_runtime = decoder->text_kv.qsa_stream_runtime();
+            if (stream_runtime != nullptr && stream_runtime->enabled()) {
+                const int position = ordinary_host_ingress->cache_positions[0];
+                const int table_row = ordinary_host_ingress->text_kv_table_rows[0];
+                const std::uint64_t visible_blocks =
+                    position < 0 ? 0 : (static_cast<std::uint64_t>(position) + 1 + 3) / 4;
+                const std::int64_t per_row = stream_runtime->blocks_per_row();
+                for (std::uint32_t index = 0; index < stream_runtime->layers(); ++index) {
+                    auto& layer = stream_runtime->layer(index);
+                    if (!layer.tiered()) { continue; }
+                    std::vector<std::uint64_t> pins;
+                    pins.reserve(visible_blocks);
+                    for (std::uint64_t block = 0; block < visible_blocks; ++block) {
+                        pins.push_back(static_cast<std::uint64_t>(table_row) *
+                                           static_cast<std::uint64_t>(per_row) +
+                                       block);
+                    }
+                    layer.host_tier->pin_blocks(pins.data(), pins.size(), device.stream);
+                }
+            }
+        }
         execution::ordinary_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
                                          envelope, executable);
         const auto ph_after_launch = Clock::now();
         if (staged_ple) {
             set_ple_window_preset(false);
-            release_ordinary_ple_window();
             ple->stage().set_capture_embedding(false);
+            // The staged PLE window is closed after the verdict below, not here. close_window()
+            // advances the Host hash tail by this round's columns; on a dirty step the eager
+            // replay opens its own window and would advance the tail a second time for the same
+            // token, corrupting the n-gram history the next steps read. On a clean step the
+            // deferred close is the same single advance the eager pass would have made.
         }
         latch_check("after batch");
         if (stage_timing) { CUDA_CHECK(cudaEventRecord(stage_end, device.stream)); }
@@ -688,7 +741,22 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         // a session in which every single step replayed, which is exactly the kind of number that
         // makes a losing design look free.
         const std::uint32_t step_verdict = execution::step_miss_read();
-        if (o1_armed && step_verdict != 0) {
+        // Debug A/B: treat every armed step as dirty so the captured body's own result never feeds
+        // the next step. If the token stream then matches baseline, the replay is exact and any
+        // remaining difference is in the captured (masked) body's arithmetic.
+        const bool o1_force_replay =
+            std::getenv("NINFER_O1_FORCE_REPLAY") != nullptr && o1_armed;
+        const bool o1_replay = o1_armed && (step_verdict != 0 || o1_force_replay);
+        if (staged_ple) {
+            if (o1_replay) {
+                // Abandon the captured body's staged window WITHOUT moving the Host hash tail:
+                // the eager replay below opens its own window from the pre-step history.
+                ple->abort_window(device.execution_view());
+            } else {
+                release_ordinary_ple_window();
+            }
+        }
+        if (o1_replay) {
             if (std::getenv("NINFER_O1_DEBUG") != nullptr) {
                 static std::uint64_t replays = 0;
                 std::fprintf(stderr, "[o1k] replay %llu: armed step was dirty on %u routes\n",
@@ -698,6 +766,20 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             const StateImageSelectors selectors = state_selectors(active_sequence(lanes[0]));
             state_images->copy_slot(state_store->physical_slot(*o1_step_image), selectors.source,
                                     device.stream);
+            if (o1_qsa_tail_snapshot) {
+                decoder->text_kv.copy_qsa_tail_from(o1_qsa_tail_snapshot->p, device.stream);
+            }
+            // The streamed-QSA residency map evolved with the skipped body's resolver calls and is
+            // not in StateImage. Restoring a snapshot of it is not enough (a slot it names may
+            // hold bytes the skipped body uploaded for another block), so put the map back to the
+            // cold state: the replay's resolver then uploads its read set again from the host-tier
+            // window, which is authoritative for those blocks.
+            {
+                auto* stream_runtime = decoder->text_kv.qsa_stream_runtime();
+                if (stream_runtime != nullptr && stream_runtime->enabled()) {
+                    stream_runtime->reset_replay_state(device.stream);
+                }
+            }
             device.synchronize();
             execution::o1_arm_skip(false);
             execution::step_miss_reset();

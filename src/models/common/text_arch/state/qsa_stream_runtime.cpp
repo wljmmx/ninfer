@@ -11,6 +11,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace ninfer::models::text_arch {
 namespace {
@@ -337,6 +338,15 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
 }
 
 QsaStreamRuntime::~QsaStreamRuntime() = default;
+
+
+
+void QsaStreamRuntime::reset_replay_state(cudaStream_t stream) {
+    for (const auto& layer : layers_) {
+        if (layer != nullptr && layer->state != nullptr) { layer->state->reset(stream); }
+    }
+}
+
 
 QsaStreamLayerRuntime& QsaStreamRuntime::layer(std::uint32_t index) {
     if (index >= layers_.size()) throw std::out_of_range("QSA stream runtime: layer index");

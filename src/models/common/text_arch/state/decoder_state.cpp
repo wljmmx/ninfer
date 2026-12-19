@@ -2,9 +2,14 @@
 #include "models/common/text_arch/state/qsa_stream_runtime.h"
 #include "core/controller_mode.h"
 
+#include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace ninfer::models::text_arch {
@@ -268,6 +273,56 @@ Tensor PagedKVCache::qsa_index_layer(std::uint32_t layer) const {
 QsaStateSlot PagedKVCache::qsa_tail_layer(std::uint32_t layer) const {
     require_indexed_layer(qsa_, layer, qsa_tail_keys_);
     return {qsa_tail_keys_[layer], qsa_tail_rope_[layer]};
+}
+
+namespace {
+constexpr std::size_t qsa_tail_aligned(std::size_t value) noexcept {
+    return (value + 15U) & ~std::size_t{15};
+}
+} // namespace
+
+std::size_t PagedKVCache::qsa_tail_bytes() const noexcept {
+    std::size_t total = 0;
+    const std::size_t layers = std::min(qsa_tail_keys_.size(), qsa_tail_rope_.size());
+    for (std::size_t layer = 0; layer < layers; ++layer) {
+        total = qsa_tail_aligned(total + qsa_tail_keys_[layer].bytes());
+        total = qsa_tail_aligned(total + qsa_tail_rope_[layer].bytes());
+    }
+    return total;
+}
+
+void PagedKVCache::copy_qsa_tail_to(void* destination, cudaStream_t stream) const {
+    auto* out = static_cast<std::byte*>(destination);
+    std::size_t offset = 0;
+    const std::size_t layers = std::min(qsa_tail_keys_.size(), qsa_tail_rope_.size());
+    for (std::size_t layer = 0; layer < layers; ++layer) {
+        for (const Tensor* tensor : {&qsa_tail_keys_[layer], &qsa_tail_rope_[layer]}) {
+            const cudaError_t status = cudaMemcpyAsync(out + offset, tensor->data, tensor->bytes(),
+                                                       cudaMemcpyDeviceToDevice, stream);
+            if (status != cudaSuccess) {
+                throw std::runtime_error(std::string("QSA tail snapshot copy failed: ") +
+                                         cudaGetErrorString(status));
+            }
+            offset = qsa_tail_aligned(offset + tensor->bytes());
+        }
+    }
+}
+
+void PagedKVCache::copy_qsa_tail_from(const void* source, cudaStream_t stream) {
+    const auto* in = static_cast<const std::byte*>(source);
+    std::size_t offset = 0;
+    const std::size_t layers = std::min(qsa_tail_keys_.size(), qsa_tail_rope_.size());
+    for (std::size_t layer = 0; layer < layers; ++layer) {
+        for (const Tensor* tensor : {&qsa_tail_keys_[layer], &qsa_tail_rope_[layer]}) {
+            const cudaError_t status = cudaMemcpyAsync(tensor->data, in + offset, tensor->bytes(),
+                                                       cudaMemcpyDeviceToDevice, stream);
+            if (status != cudaSuccess) {
+                throw std::runtime_error(std::string("QSA tail restore copy failed: ") +
+                                         cudaGetErrorString(status));
+            }
+            offset = qsa_tail_aligned(offset + tensor->bytes());
+        }
+    }
 }
 
 Tensor PagedKVCache::qsa_decode_columns(std::int32_t batch) const {

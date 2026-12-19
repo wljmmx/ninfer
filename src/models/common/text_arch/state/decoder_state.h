@@ -138,6 +138,13 @@ public:
     [[nodiscard]] bool has_qsa() const noexcept { return qsa_.has_value(); }
     [[nodiscard]] Tensor qsa_index_layer(std::uint32_t layer) const;
     [[nodiscard]] QsaStateSlot qsa_tail_layer(std::uint32_t layer) const;
+    // O1 step replay: the QSA per-state-slot tail (raw index records + first RoPE) lives in the
+    // persistent KV layout, not in StateImage, so a replay has to put it back explicitly. These
+    // pack/unpack every indexed layer's tail tensors into one contiguous device buffer, 16-byte
+    // aligned per tensor (the layout is the same order in all three calls).
+    [[nodiscard]] std::size_t qsa_tail_bytes() const noexcept;
+    void copy_qsa_tail_to(void* destination, cudaStream_t stream) const;
+    void copy_qsa_tail_from(const void* source, cudaStream_t stream);
     // I32 [batch] of ones, the width-1 traversal's live-column count.
     [[nodiscard]] Tensor qsa_decode_columns(std::int32_t batch) const;
     // The physical page count the index plane and the main cache share.

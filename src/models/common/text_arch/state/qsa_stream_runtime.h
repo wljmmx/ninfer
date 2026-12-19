@@ -2,6 +2,8 @@
 
 #include "core/paged_kv_storage.h"
 
+#include <cuda_runtime.h>
+
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -75,6 +77,13 @@ public:
 
     [[nodiscard]] QsaStreamLayerRuntime& layer(std::uint32_t index);
     [[nodiscard]] const QsaStreamLayerRuntime& layer(std::uint32_t index) const;
+
+    // Put every layer's streamed-QSA residency map back to the cold state. The map evolves on the
+    // Device with every resolver call and is not part of StateImage; a restored map snapshot would
+    // still be unsafe because the skipped body may have overwritten a slot it names. A cold map
+    // makes the replay's resolver upload the read set again from the host-tier window, whose
+    // bytes are authoritative.
+    void reset_replay_state(cudaStream_t stream);
 
 private:
     std::vector<std::unique_ptr<QsaStreamLayerRuntime>> layers_;

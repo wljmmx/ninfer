@@ -2105,3 +2105,80 @@ non-graph); the captured body has no host hand-off.
    for the doorbell to hide - whereas whole-token replay costs the full eager round.
 3. Until then: O1 graph capture is an experiment only; keep `NINFER_O1_GRAPH`/`NINFER_O1_SKIP`
    off. The default and doorbell non-graph paths are unchanged by this commit.
+
+## 111. 14:12 O1 replay state-exactness, round 2: PLE Host hash tail double-advance fixed; QSA tail / stream map / host-tier pre-pin handled; 64-token still not bit-exact
+
+Progress on #110's blocker: the replay is much closer but the lead's 64-token gate is **not** met yet.
+All changes below are O1-env-gated; default path untouched.
+
+### Root causes found and fixes
+
+1. **PLE Host hash tail was advanced twice on every dirty step** (the main bug; `decode.cpp`).
+   `release_ordinary_ple_window()` was called right after the graph launch and before the verdict;
+   `PleProgramState::close_window` calls `stage_->advance_tail({})`, which moves the per-lane Host
+   n-gram tail by this round's token. The dirty eager replay then runs its own `PlePassWindow`,
+   calls `begin()` and `close_window()` again for the same token, so the tail advanced twice.
+   Fix: the staged window is closed **after** the verdict - clean: `release_ordinary_ple_window()`
+   as before; dirty: `ple->abort_window(device.execution_view())` (`stage_->end` + `window_closed`
+   WITHOUT `advance_tail`), then the eager replay opens and closes its own window once.
+   Evidence (4000 chars, `--no-vision`, 12 new, O1 graph, profile, state slots=2): before the fix
+   the request tokens matched baseline through `1144,310,6851,680,1092` and then step 9 gave
+   `279` instead of `579`; after the fix the whole trace is
+   `1156,1066,1018,1144,310,6851,680,1092,579,1602,4439,13,561,1156` = baseline (`[o1s]` trace).
+
+2. **QSA per-state-slot tail is outside StateImage** (`decoder_state.cpp/.h`, `decode.cpp`).
+   `PagedKVCache::qsa_tail_keys_ / qsa_tail_rope_` are bound in the persistent arena, not the
+   StateImage: 128 x tail_columns x state_slots BF16 + tail_columns x state_slots I32 per indexed
+   layer (measured 15,680 B total for 10 layers x 2 slots). Added
+   `qsa_tail_bytes() / copy_qsa_tail_to() / copy_qsa_tail_from()` (16-byte aligned, same order).
+   `ProgramImpl::o1_qsa_tail_snapshot` is a `DeviceBuffer` allocated on the first armed single-lane
+   step, copied in at the step's snapshot point and restored before the eager replay.
+   `NINFER_O1_QSA_TAIL=0` is the A/B arm (skip it).
+
+3. **Streamed-QSA residency map is Device state outside StateImage** (`qsa_stream_runtime.cpp/.h`,
+   `decode.cpp`). `KvStreamDeviceState` (page_table / slot_* / seen_stamp / ctl / miss_*) evolves
+   with every resolver call. A map snapshot was tried first and gave the same result as a cold
+   reset, so the chosen fix is `QsaStreamRuntime::reset_replay_state(stream)` (all layers
+   `KvStreamDeviceState::reset`, cold map with epoch 0) immediately before the eager replay: the
+   replay's resolver re-uploads its read set from the host-tier window, which is authoritative for
+   the KV-stream blocks. A restored map alone would be unsafe if the skipped body had overwritten a
+   slot (n_slots=8192 >> the selected blocks, so evictions are rare but possible).
+   Moving from "no map handling" to this changed the 64-token trace's first divergence from overall
+   step 19 to step 59 (request decode token 56).
+
+4. **Captured body cannot run qsa_layer's Host `pin_blocks`** (`decode.cpp`). The streamed QSA
+   direct path pins the visible 4-token blocks on the Host (window slot table + window copy); the
+   captured body only has kernels, so on replay the shared `host_slot_table` has no mapping for the
+   fresh block at every 4th position. Under O1 graph + single lane, decode now pins the active
+   row's visible prefix (all tiered stream layers, `pin_blocks(..., device.stream)`) before the
+   launch. (The captured kernel reads the mapped table/window at replay time, so later pins are
+   visible to it.)
+
+Debug switch: `NINFER_O1_FORCE_REPLAY=1` treats every armed step as dirty (so the captured body's
+own result never feeds the next step); useful to separate "replay is exact" from "captured body
+arithmetic".
+
+### Where it stands (4000 chars, --no-vision, 64 new, profile, O1 graph, state slots=2, no policy)
+
+- Baseline: `reasoning_sha256=839c71ae...` (265 chars), decode 60.6 tok/s (FORCE=8; no-policy same).
+- O1 graph after #111 fixes: `reasoning_sha256=7471bf37...` (262 chars), decode 48.2 tok/s.
+  Trace comparison: first request-decode-token divergence is at overall step 59 (request decode
+  index 55/63): baseline token 7359, graph 3296; everything before matches. After the PLE fix
+  alone divergence was at overall step 19; after the QSA map reset it moved to 59.
+- Forced replay every step (`NINFER_O1_FORCE_REPLAY=1`): sha `551723f7...` (281 chars), still not
+  baseline - so even when the captured result never feeds state, some non-StateImage state the
+  skipped body touches is still not restored, or the two paths differ somewhere else.
+- Dirty remains high (48/64) so there is still no perf win: 48.2 tok/s vs baseline ~60.
+
+### Remaining suspects / next
+
+- Still outside the snapshot: the streamed-QSA **slot payloads** (we cold-reset the map, which
+  forces re-upload, but slots are not snapshotted); `index_keys` / coarse index planes at block
+  boundaries; PLE per-layer device state; KV paged page metadata.
+- Observation to check: with streamed QSA + decode width 1, `prepare_kernel.cuh`'s coarse-index
+  path (`block & 3 == 3`) pools `a.tail.at(0, token - (base - base % 4), coarse_slot)` over 16
+  tokens although `tail_columns == 3` (`a.tail.column == tail_columns`), i.e. c goes to -12..-15
+  for width 1 - an out-of-bounds read that exists in the baseline too. Whatever memory it lands on
+  may be coupled to state our replay restores differently; this needs a separate look.
+- 64-token bit-exact and dirty-replay correctness are still NOT verified; keep O1 graph off for
+  correctness-sensitive runs.

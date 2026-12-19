@@ -618,6 +618,11 @@ public:
     // the first decode step that asks for it; when the pool has no spare slot the reservation fails
     // and the skip stays off - a property of the pool, not a size written into the code.
     std::optional<StateImageHandle> o1_step_image;
+    // O1 replay also keeps the QSA per-state-slot tail (raw index records + first RoPE), which
+    // lives in the persistent KV layout rather than in StateImage. Allocated on the first armed
+    // single-lane step (outside capture); small (all indexed layers x slots), so a whole copy per
+    // step is cheap next to the StateImage copy.
+    std::unique_ptr<DeviceBuffer> o1_qsa_tail_snapshot;
     std::optional<GdnReplayRecords> replay_records;
     std::optional<ops::GdnReplayFoldPlan> replay_fold;
     std::optional<DFlashPersistentState> dflash;
