@@ -1,5 +1,6 @@
 #include "models/common/text_arch/execution/layer_capture.h"
 #include "models/common/text_arch/execution/expert_stream.h"
+#include "models/common/text_arch/execution/ffn.h"
 #include "models/common/text_arch/execution/parameters.h"
 #include "models/common/ple.h"
 #include "models/common/text_arch/execution/step_gate.h"
@@ -840,6 +841,11 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             device.synchronize();
         }
         latch_check("after sync");
+        // Graph-native pool admission prototype validation: after a graph step, replay the host
+        // admission rule over the shadow set from the device state + the ids the kernel saved.
+        if (executable != nullptr && std::getenv("NINFER_POOL_ADMIT") != nullptr) {
+            execution::graph_pool_admit_check(device.stream);
+        }
 
         const auto ph_after_sync = Clock::now();
         if (stage_timing) {

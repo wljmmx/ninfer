@@ -11,6 +11,7 @@
 #include "ops/moe/ggml/ggml_experts.h"
 #include "ops/linear/ggml/ggml_linear.h"
 #include "ops/moe/kernels/cuda/groupwise_int/launch.h"
+#include "ninfer/ops/moe_pool_admit.h"
 #include "core/cpu/executor.h"
 #include "core/cpu/system.h"
 #include "core/expert_stage_stats.h"
@@ -1710,6 +1711,206 @@ public:
         return ticket;
     }
 
+    // ---- graph-native pool admission prototype (NINFER_POOL_ADMIT) -----------------------
+    // Per (layer, run) device admission state: the host seeds it from the fixed/admitted set
+    // static_set_ after an eager ensure_split() (so after every rearm/eager decode step), then
+    // the captured body advances it each step with ops::moe_pool_admit (router ids -> admit /
+    // evict coldest non-routed tail member). This is the first half of the graph-native install:
+    // it produces the route-driven wanted set on device; the seat/slot assignment that consumes
+    // it is not done yet.
+    struct AdmitRun {
+        std::uint32_t* set = nullptr;
+        std::uint32_t* size = nullptr;
+        std::uint8_t* chosen = nullptr;
+        std::int32_t* ids = nullptr;
+        std::uint32_t capacity = 0;
+    };
+    struct AdmitLayer {
+        std::unique_ptr<DeviceBuffer> buffer;
+        AdmitRun runs[3];
+        std::uint32_t count = 0;
+        std::uint32_t max_ids = 32;
+        std::uint32_t last_values = 0;
+        bool valid = false;
+    };
+    struct AdmitShadow {
+        std::array<std::vector<std::uint32_t>, 3> set;
+        std::array<std::vector<std::uint8_t>, 3> chosen;
+        std::array<std::vector<std::uint32_t>, 3> capacity;
+    };
+
+    // Host, outside capture. Called from the eager split branch after ensure_split has installed
+    // the host static_set_; copies the per-run set + chosen membership into the device state.
+    void admit_seed(std::uint32_t layer, ExpertStream& stream) {
+        if (!graph_enabled_) { return; }
+        throw_if_failed();
+        static const ExpertMatrixRole kRoles[3] = {ExpertMatrixRole::Gate, ExpertMatrixRole::Up,
+                                                   ExpertMatrixRole::Down};
+        const int count = static_cast<int>(stream.count());
+        const std::uint32_t max_ids = 32;
+        if (count <= 0) { return; }
+        if (admit_layers_.size() <= layer) {
+            admit_layers_.resize(layer + 1);
+            admit_shadow_.resize(layer + 1);
+        }
+        const std::size_t set_bytes = static_cast<std::size_t>(count) * sizeof(std::uint32_t);
+        const std::size_t size_off = set_bytes;
+        const std::size_t chosen_off = size_off + 16;
+        const std::size_t ids_off = (chosen_off + count + 15) & ~std::size_t{15};
+        const std::size_t run_bytes = (ids_off + max_ids * 4 + 15) & ~std::size_t{15};
+        const std::size_t total = run_bytes * 3;
+        auto& entry = admit_layers_[layer];
+        if (!entry || entry->buffer == nullptr || entry->buffer->bytes < total ||
+            entry->count != static_cast<std::uint32_t>(count)) {
+            entry = std::make_unique<AdmitLayer>();
+            entry->buffer = std::make_unique<DeviceBuffer>(total);
+            entry->count = static_cast<std::uint32_t>(count);
+            entry->max_ids = max_ids;
+            auto* base = static_cast<std::uint8_t*>(entry->buffer->p);
+            for (int r = 0; r < 3; ++r) {
+                auto* run = base + static_cast<std::size_t>(r) * run_bytes;
+                entry->runs[r].set = reinterpret_cast<std::uint32_t*>(run);
+                entry->runs[r].size = reinterpret_cast<std::uint32_t*>(run + size_off);
+                entry->runs[r].chosen = run + chosen_off;
+                entry->runs[r].ids = reinterpret_cast<std::int32_t*>(run + ids_off);
+            }
+        }
+        bool valid = true;
+        std::vector<std::uint8_t> staging(run_bytes, 0);
+        for (int r = 0; r < 3; ++r) {
+            const auto host_set = stream.split_set_host(kRoles[r]);
+            const std::uint32_t capacity = stream.split_resident_capacity(kRoles[r]);
+            entry->runs[r].capacity = capacity;
+            if (host_set.empty() || capacity == 0) { valid = false; }
+            std::fill(staging.begin(), staging.end(), std::uint8_t{0});
+            const std::size_t size = std::min<std::size_t>(host_set.size(), std::size_t(count));
+            std::memcpy(staging.data(), host_set.data(), size * sizeof(std::uint32_t));
+            const auto size32 = static_cast<std::uint32_t>(size);
+            std::memcpy(staging.data() + size_off, &size32, sizeof(size32));
+            auto& shadow = admit_shadow_[layer];
+            shadow.set[r].assign(host_set.begin(), host_set.begin() + static_cast<std::ptrdiff_t>(size));
+            shadow.chosen[r].assign(static_cast<std::size_t>(count), std::uint8_t{0});
+            for (std::size_t i = 0; i < size; ++i) {
+                if (host_set[i] < static_cast<std::uint32_t>(count)) {
+                    staging[chosen_off + host_set[i]] = 1;
+                    shadow.chosen[r][host_set[i]] = 1;
+                }
+            }
+            shadow.capacity[r] = {capacity};
+            core::copy_bytes(entry->runs[r].set, staging.data(), run_bytes,
+                             core::TransferDirection::HostToDevice, nullptr);
+        }
+        entry->valid = valid;
+        (void)cudaStreamSynchronize(nullptr);
+    }
+
+    // Called from the captured body: advance the per-run admission state with this step's route
+    // ids. No host work, plain kernel node (capture-safe).
+    void admit_launch(std::uint32_t layer, const std::int32_t* ids, int values,
+                      cudaStream_t stream) {
+        if (layer >= admit_layers_.size()) { return; }
+        auto& entry = admit_layers_[layer];
+        if (!entry || !entry->valid || entry->buffer == nullptr) { return; }
+        entry->last_values = static_cast<std::uint32_t>(values);
+        for (int r = 0; r < 3; ++r) {
+            const ops::MoePoolAdmitState state{entry->runs[r].set, entry->runs[r].size,
+                                               entry->runs[r].chosen, entry->runs[r].ids};
+            ops::moe_pool_admit(state, ids, values, static_cast<int>(entry->count),
+                                static_cast<int>(entry->runs[r].capacity),
+                                static_cast<int>(entry->max_ids), stream);
+        }
+    }
+
+    // Optional validation (NINFER_POOL_ADMIT_CHECK): after a graph step, read the device state
+    // back, replay the host admission rule over the shadow set with the ids the kernel saved, and
+    // report every disagreement. Updates the shadow to the device result.
+    void admit_check(cudaStream_t stream) {
+        for (std::size_t layer = 0; layer < admit_layers_.size(); ++layer) {
+            auto& entry = admit_layers_[layer];
+            if (!entry || !entry->valid || entry->buffer == nullptr) { continue; }
+            auto& shadow = admit_shadow_[layer];
+            const std::size_t count = entry->count;
+            for (int r = 0; r < 3; ++r) {
+                std::vector<std::uint32_t> host_set(count, 0);
+                std::vector<std::uint8_t> host_chosen(count, 0);
+                std::vector<std::int32_t> host_ids(entry->max_ids, 0);
+                std::uint32_t host_size = 0;
+                core::copy_bytes(host_set.data(), entry->runs[r].set, count * 4,
+                                 core::TransferDirection::DeviceToHost, stream);
+                core::copy_bytes(&host_size, entry->runs[r].size, 4,
+                                 core::TransferDirection::DeviceToHost, stream);
+                core::copy_bytes(host_chosen.data(), entry->runs[r].chosen, count,
+                                 core::TransferDirection::DeviceToHost, stream);
+                core::copy_bytes(host_ids.data(), entry->runs[r].ids, entry->max_ids * 4,
+                                 core::TransferDirection::DeviceToHost, stream);
+                (void)cudaStreamSynchronize(stream);
+                // Host replay of the admission rule from the shadow.
+                auto sim_set = shadow.set[r];
+                auto sim_chosen = shadow.chosen[r];
+                const int values = static_cast<int>(entry->last_values);
+                const std::uint32_t capacity = shadow.capacity[r][0];
+                for (int i = 0; i < values; ++i) {
+                    const std::int32_t raw = host_ids[static_cast<std::size_t>(i)];
+                    if (raw < 0 || raw >= static_cast<int>(count)) { continue; }
+                    const auto expert = static_cast<std::uint32_t>(raw);
+                    if (sim_chosen[expert] != 0) { continue; }
+                    if (sim_set.size() < capacity) {
+                        sim_set.push_back(expert);
+                        sim_chosen[expert] = 1;
+                        continue;
+                    }
+                    int victim = -1;
+                    for (int k = static_cast<int>(sim_set.size()) - 1; k >= 0; --k) {
+                        const auto candidate = sim_set[static_cast<std::size_t>(k)];
+                        bool routed = false;
+                        for (int j = 0; j < values; ++j) {
+                            if (host_ids[static_cast<std::size_t>(j)] >= 0 &&
+                                static_cast<std::uint32_t>(host_ids[static_cast<std::size_t>(j)]) ==
+                                    candidate) {
+                                routed = true;
+                                break;
+                            }
+                        }
+                        if (!routed) { victim = k; break; }
+                    }
+                    if (victim < 0) { continue; }
+                    sim_chosen[sim_set[static_cast<std::size_t>(victim)]] = 0;
+                    sim_set[static_cast<std::size_t>(victim)] = expert;
+                    sim_chosen[expert] = 1;
+                }
+                bool ok = host_size == sim_set.size();
+                std::size_t bad = 0;
+                if (ok) {
+                    for (std::size_t i = 0; i < host_size; ++i) {
+                        if (host_set[i] != sim_set[i]) { ++bad; }
+                    }
+                    for (std::size_t i = 0; i < count; ++i) {
+                        if (host_chosen[i] != sim_chosen[i]) { ++bad; }
+                    }
+                    ok = bad == 0;
+                }
+                static std::uint64_t checked = 0, failed = 0;
+                ++checked;
+                if (!ok && failed < 20) {
+                    ++failed;
+                    std::fprintf(stderr,
+                                 "[pooladmit-check] mismatch layer=%zu run=%d dev_size=%u "
+                                 "sim_size=%zu bad=%zu\n",
+                                 layer, r, host_size, sim_set.size(), bad);
+                    std::fflush(stderr);
+                }
+                if (checked % 40 == 0) {
+                    std::fprintf(stderr, "[pooladmit-check] checked=%llu failed=%llu\n",
+                                 static_cast<unsigned long long>(checked),
+                                 static_cast<unsigned long long>(failed));
+                    std::fflush(stderr);
+                }
+                shadow.set[r] = std::move(sim_set);
+                shadow.chosen[r] = std::move(sim_chosen);
+            }
+        }
+    }
+
 private:
     static constexpr int kSlots = 4;
     static constexpr std::size_t kSmallExperts = 4;
@@ -2076,6 +2277,9 @@ private:
     std::vector<std::array<std::unique_ptr<Job>, kSlots>> graph_jobs_;
     std::thread graph_service_;
     int graph_last_wanted_ = 0;
+    // graph-native pool admission prototype (NINFER_POOL_ADMIT)
+    std::vector<std::unique_ptr<AdmitLayer>> admit_layers_;
+    std::vector<AdmitShadow> admit_shadow_;
 };
 
 // port (sm_89): the CPU half of a gate/up/down layer.
@@ -2660,6 +2864,11 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                     moe.stream->split_bank(models::text_arch::execution::ExpertMatrixRole::Gate),
                     moe.stream->split_bank(models::text_arch::execution::ExpertMatrixRole::Up),
                     moe.stream->split_bank(models::text_arch::execution::ExpertMatrixRole::Down)};
+                if (std::getenv("NINFER_POOL_ADMIT") != nullptr) {
+                    CpuDoorbellRuntime::instance().admit_launch(
+                        banks[0], static_cast<const std::int32_t*>(routes.ids.data), top_k * columns,
+                        stream);
+                }
                 auto ticket = CpuDoorbellRuntime::instance().begin_graph(
                     banks[0], hidden, residual, routes, routed, moe.stream->host(), banks, addressable);
                 auto mixed_f32 = workspace.alloc(DType::FP32, {hidden.ne[0], columns});
@@ -3098,6 +3307,13 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                                          "(gate/up/down form)");
             }
             ffn_t_ensure = std::chrono::steady_clock::now();
+            if (graph_doorbell_on && columns == 1 && std::getenv("NINFER_POOL_ADMIT") != nullptr) {
+                // Eager ensure_split() has just rebuilt the host admission set: seed the device
+                // admission state from it (also the only seed after prefill/rearm eager steps).
+                CpuDoorbellRuntime::instance().admit_seed(
+                    moe.stream->split_bank(models::text_arch::execution::ExpertMatrixRole::Gate),
+                    *moe.stream);
+            }
             if (std::getenv("NINFER_MASK_COUNT") != nullptr && columns == 1) {
                 int ones = 0;
                 std::uint64_t mask_hash = 1469598103934665603ULL;
@@ -4551,6 +4767,14 @@ void streamed_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor& 
 // after a successful ExpertCache::resize. Deliberately OUTSIDE the anonymous namespaces above:
 // inside one it would have internal linkage and the engine would not link (found the hard way).
 void discard_layer_graph_captures() noexcept { LayerGraphs::instance().discard_all(); }
+
+void graph_pool_admit_check(cudaStream_t stream) {
+    if (std::getenv("NINFER_POOL_ADMIT") == nullptr ||
+        std::getenv("NINFER_POOL_ADMIT_CHECK") == nullptr) {
+        return;
+    }
+    CpuDoorbellRuntime::instance().admit_check(stream);
+}
 
 std::size_t ffn_workspace_bytes(const FfnParameters& parameters, std::int32_t first,
                                 std::int32_t last, bool mtp) {

@@ -368,6 +368,12 @@ public:
     [[nodiscard]] std::span<const std::uint32_t> host_slot_snapshot(ExpertMatrixRole role) const {
         return split_[split_index(role)].host_slots;
     }
+    // Graph-native pool-admission prototype: the host's current fixed/admitted pool set of one run
+    // (static_set_, maintained by ensure_split's static_placement admission loop). Read-only view
+    // used to seed the device-side admission state after an eager ensure.
+    [[nodiscard]] std::span<const std::uint32_t> split_set_host(ExpertMatrixRole role) const {
+        return static_set_[split_index(role)];
+    }
     [[nodiscard]] const void* split_offsets_device(ExpertMatrixRole role) const {
         const auto& bank = split_[split_index(role)];
         return bank.offsets_device ? bank.offsets_device->p : nullptr;

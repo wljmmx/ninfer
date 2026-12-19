@@ -37,4 +37,8 @@ void router_probe_save(const Tensor& residual);
 // first time. Safe when no graph was captured at all (it is then a no-op).
 void discard_layer_graph_captures() noexcept;
 
+// Graph-native pool-admission prototype check (NINFER_POOL_ADMIT_CHECK): replay the host admission
+// rule over the shadow set from the device state + saved ids and report disagreements.
+void graph_pool_admit_check(cudaStream_t stream);
+
 } // namespace ninfer::models::text_arch::execution

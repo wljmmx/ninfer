@@ -3111,3 +3111,39 @@ it is host bookkeeping plus pool moves/uploads today.
 This is a new device-side expert-cache allocator (256 entries x 120 runs, ~8 route ids/layer);
 next concrete step would be (1) alone (device admission -> `wanted` list in device memory) +
 (2) minimal slot permutation for the static placement form. No prototype yet.
+
+## 132. 21:25 graph-native pool-admission prototype: device admission kernel (per-bank 256-state + fixed set on device, reads the router ids, admit / evict coldest non-routed tail) - matches the host rule 0 mismatches
+
+New prototype, env-gated (`NINFER_POOL_ADMIT=1`, still requires NINFER_CPU_DOORBELL_GRAPH=1
+etc.; default off):
+- `include/ninfer/ops/moe_pool_admit.h` + `src/ops/moe/kernels/cuda/pool_admit.cu`
+  (`moe_pool_admit`): one-thread kernel per (layer, run), capture-safe plain kernel node.
+  State = `set[count]` (coldest last), `set_size`, `chosen[count]`, last ids scratch.
+  Rule is verbatim the host admission loop (expert_stream.cpp 5418-5505): skip chosen; skip
+  cpu_only; append while size < capacity; else replace the last set member that this step does
+  not route (scan from the tail; if all routed, skip). Writes the new set/size/chosen.
+- `ExpertStream::split_set_host(role)` accessor (expert_stream.h) exposes the host's current
+  static_set_ for seeding. `split_resident_capacity(role)` (existing) is the capacity.
+- ffn.cpp: `admit_seed(layer, stream)` (host, outside capture) is called right after the eager
+  `ensure_split()` in split_moe_ffn (i.e. after every rearm/eager decode step and during the
+  pre-capture warm decode): copies set/size/chosen into a per-layer device buffer (3 runs,
+  DeviceBuffer, allocated once). In the captured graph-doorbell split body, after the banks are
+  known, `admit_launch(layer, routes.ids.data, top_k*columns, stream)` runs the kernel (plain
+  kernel node). Three launches per MoE layer per token (single-thread kernels).
+  `NINFER_POOL_ADMIT_CHECK=1`: after each graph step, decode.cpp calls
+  `execution::graph_pool_admit_check(stream)` (declared ffn.h) -> host replay of the admission
+  rule over the shadow set using the ids the kernel saved, compare set+chosen, print
+  `[pooladmit-check] checked=.. failed=..` (also D2H readback of the state).
+
+Run: graph-doorbell 12-new, no-policy, NINFER_POOL_ADMIT=1 NINFER_POOL_ADMIT_CHECK=1:
+`checked=40..` every 40 run checks, **failed=0** through all graph steps (step2,3,5..14; 120
+checks per step) -> the device admission reproduces the host rule bit-exactly on all 120 runs.
+Token trace unchanged (still step9 279; hash ff8d..., 48 chars) - expected, because the
+admission output is NOT consumed yet: the seat/slot assignment (`set_resident_experts`) and the
+per-step placement publication after it are still host-side.
+
+Next: evaluate device slot assignment. With the static_placement admission form the set order is
+the seat order the host installs (capacity = cache resident capacity, e.g. 208/206/188); the
+missing step is turning the device `wanted` set into pool slots -> placement words ->
+`moe_expand_expert_placements` (already device-side) -> and3 mask/offsets. That is the next
+piece; this round delivers the admission half and its exactness evidence.
