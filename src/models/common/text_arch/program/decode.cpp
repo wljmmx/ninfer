@@ -688,16 +688,18 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         // nonzero count means some layer of this step dropped routes - exactly the case a predicted
         // skip cannot resolve without replaying the token.
         {
-            static std::uint64_t steps = 0, dirty = 0, routes = 0;
+            static std::uint64_t steps = 0, dirty = 0, routes = 0, skipped = 0;
+            if (o1_armed) { ++skipped; }
             if (step_verdict != 0) {
                 ++dirty;
                 routes += step_verdict;
             }
             if (++steps % 64 == 0) {
-                std::fprintf(stderr, "[o1t] steps=%llu dirty=%llu routes=%llu\n",
+                std::fprintf(stderr, "[o1t] steps=%llu dirty=%llu routes=%llu skipped=%llu\n",
                              static_cast<unsigned long long>(steps),
                              static_cast<unsigned long long>(dirty),
-                             static_cast<unsigned long long>(routes));
+                             static_cast<unsigned long long>(routes),
+                             static_cast<unsigned long long>(skipped));
                 std::fflush(stderr);
             }
         }

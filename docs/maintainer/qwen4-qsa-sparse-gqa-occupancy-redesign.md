@@ -1260,3 +1260,16 @@ than global top-N of decayed scores.
   decode33.7 (16-token likely noisy), 11.3s.
 - So chunk size is not the prefill lever at262k; streaming host upload path limits prefill to
   ~1.1k regardless. 7k still needs host upload/bandwidth redesign (or host compute).
+
+## 73. 08:13 O1 skip was never armed with default 4 state-image slots; with 5 slots skipped=63/64 but decode still54.3
+
+- Added skipped counter to the `[o1t]` decode report (decode.cpp), rebuilt:
+  - default auto state-image slots=4, no-spec + NINFER_O1_SKIP=1: `steps=64 dirty=0 routes=0 skipped=0`
+    → **O1 skip never armed** (no spare StateImage for replay backup), so previous "O1 skip no gain" tests were actually baseline.
+  - with NINFER_STATE_IMAGE_DEVICE_SLOTS=5: `steps=64 dirty=0 routes=0 skipped=63`
+    → skip armed 63/64 steps, dirty0; but decode only54.3, wall13.39s, TTFT12.2s, prefill980.
+- So even a real O1 skip (63/64 armed, no dirty) gives no decode speedup at current settings and costs memory
+  (extra64MB+ state image reduces headroom, prefill falls). The ~14ms/token model/host cost remains.
+- `--max-concurrency 1` server fails warmup in host-fill lane queue (strict) on this setup; not usable for this test.
+- Next intermediate target: allow CUDA graph capture when O1 device verdict is active (currently graph skip
+  is unconditional every_layer check) + make replay disable graph; and reduce the ~13ms model/host cost.
