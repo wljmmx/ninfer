@@ -4834,3 +4834,65 @@ NINFER_QUEUE_PREFILL_RATE=4000`；**不带** `NO_TIER_WINDOW_DIRECT`，graph 配
   `gdn1/gdn4_c1_262k.err`（GDN_OP/GPU timing）、`gdn2_c1_262k.err`（CHUNK=64）、`gdn3`（TILE8）、
   `final_c8_262k_mn64.{err,wave}`（C=8 验证）。
 - 本 commit：`expert_stream.cpp`（两个默认关闭的 env）+ 本文档。`NINFER_PLE_PREFETCH=0` 是已有 env，只进 recipe。
+
+
+## 158. 262k prefill：QSA host/GQA 拆分、GDN 逐段 GPU、逐层 prefill-gpu 时间线——无 bit-exact 可采纳杠杆（仍 6.52k）
+
+结论：按"严格门禁、bit-exact"路线继续找 §157 剩下的 ~25 ms/chunk。用临时诊断把 §157(4) 的混合
+`mixer 151.3 / ffn 145.7` 拆到 host 与逐层之后，**没有找到可以 env-gated 且不改数值的杠杆**：
+QSA 的 8.66 ms/layer host 里 7.84 ms 是 `kv_stream_resolver_overflow` 的 stream sync（在等 GPU 的
+resolve 内核，host 无空转）；GDN 的 GPU 逐段只有 1.24 ms/layer（proj 0.69 / out 0.23 / rec 0.19）；
+FFN span 的"多出来"部分是排在 QSA 之后的队列等待（逐层从 1.8 涨到 12 ms），不是新的 host 热点。
+所有临时诊断已回退；默认路径、前两 commit 的 40.0 s / 6.52k 不变。CH=64 仍按 §157(8) 不采纳。
+
+### (1) QSA host-only 计时（临时 `NINFER_QSA_HOST_TIMING`，已回退）
+
+深上下文 chunk 的 10 个 QSA 层合计（ms/chunk）：prep **4.48**、idx **2.56**、gqa **79.53**、tail 0.04、
+total **86.61**（8.66 ms/layer；单层约 7.8–9.3，后段 ~9）。
+
+### (2) QSA demand GQA 的 host 四段（临时 `NINFER_QSA_GQA_SPLIT`，已回退）
+
+每 QSA 层均值（ms，`kv_stream_resolve_qsa_serial` → `kv_stream_resolver_overflow` →
+`kv_stream_upload_missed_batch` → `qsa_sparse_gqa_streamed` 的 host 钟）：
+resolve 发射 0.002 | **overflow_sync 7.841** | upload 0.022 | gqa 发射 0.011 | total **7.882**。
+⇒ 7.84 ms 全部是 `cudaStreamSynchronize` 等 GPU（resolve 内核 + 之前 queued 的 GQA/FFN），
+upload（pin + kernel 发射）与 GQA 发射合计 0.03 ms。**QSA 是 GPU-bound，不是 host/idle 热点**；
+没有可删的 host 工作。QSA gpu 的 `[qsa-t]`（`NINFER_QSA_OP_TIMING`，opt13）：g_prep 4.31 / g_idx 26.52 /
+g_gqa 53.95 ms/chunk（后段 chunk 单层 total 8.76–9.24，合计 90.8）。`NINFER_QSA_REFINE_SPLIT=32`
+（原 16）wall 39.94 s vs 40.0 s，噪声，不采纳。
+
+### (3) GDN GPU 逐段（临时 `NINFER_GDN_GPU_TIMING`，已回退；gdn4）
+
+`[gdn-gpu]` deep 均值（ms/layer）：control 0.012 | **proj 0.693** | conv 0.078 | rec 0.190 |
+norm 0.035 | **out 0.232** | total **1.241**（30 层 ⇒ 37.2 ms/chunk）。proj/out 已是 ~150 TFLOPS 级
+（w4a8 / w4a8_linear_add），没有可以简单换的更好 kernel；`NINFER_GDN_TILE8=1` 中性（40.72 s），
+`NINFER_GDN_CHUNK=64` 非 bit-exact（§157(8)，31.09 s / 8.44k，不采纳）。`NINFER_W4A8*` 的默认
+已是较快臂（narrow / separate-dequant / per-group A8），本轮未动。
+
+### (4) 逐层 prefill-gpu（临时 `NINFER_PREFILL_GPU_STEPS`，已回退；step1，带 GAP_SPLIT）
+
+deep chunk `[prefill-gpu] tokens=2048 steps=40 total=340.87 | ple=9.16 mixer=152.02 post=16.94
+ffn=158.36 tail=4.40`（该 run wall 40.32 s，GAP 打印开销含在 total 内）。逐层（ms/step）：
+
+- mixer：QSA 层（3,7,11,…,39）**10.24–10.89**；30 个 GDN 层均值 **1.55**（= GPU 1.24 + ~0.3 空隙）。
+  → mixer 152 ≈ QSA ~105（其中 gpu ~91）+ GDN 46.5。
+- post **0.42**（每层恒定，共 16.9）。
+- ffn span：前段 **1.8–2.0**，随层号涨到 **2.4→6.2→12.4**（step 25–34 的 9–12 ms），合计 **158.4**；
+  即 FFN 实际 kernel（早段 ~1.9×40≈76）之外 ~82 ms 是排在 QSA 之后的队列等待/同步（`ffn.route`
+  的 stream sync 在等 GPU），不是 FFN 新增计算；host `ensure` 仅 18.4 ms/chunk（§157）。
+- ple：只有 step1 计 **9.10**（PLE apply 在第一个 PLE block）；tail 0.11×40≈4.4。
+- 逐层 `[gap]` host 对照（e.g. layer 30 GDN：`mixer.attn` 0.08，`ffn.route` 7.94 → 等 GPU；
+  layer 31 QSA：`mixer.attn` 18.84（overflow_sync）、`ffn.route` 4.08）。没有可单独归因的 host 空档。
+
+### (5) 小结 / 仍可做的方向
+
+- 现在的 wall ≈ GPU work（QSA ~91 + GDN 37 + FFN kernels ~76–99 + ple 9 + post 17 + tail 4 ≈ 234–256ms）
+  + 同步点后的暴露 host（ensure 18.4、mask/shared launch、route sync 的排队）≈ 60–80ms；
+  "mixer 55ms idle" 实为 QSA/GDN 队列深度与 sync 位置的产物，没有一个 env 能安全删掉。
+- 要再拿到 25 ms 需要真正的 kernel 改动（bit-exact 等价）：QSA indexer/GQA（~80 ms）、FFN gate_up
+  （47 TFLOPS 有效，columns=128 失败）、GDN proj/out 的更快 bit-exact kernel，或把 route ids
+  同步/ensure 与上一层重叠（结构性、本轮未做）。本轮没有提交新代码；worktree 干净，HEAD
+  `61435852a/21abb4c3b`（C=1 6.52k，C=8 aggregate 5.68k）。
+- 本轮临时诊断的日志（.temp/qsa_stream）：`ht1_c1_262k.err`（QSA host-only）、`gqasplit2_c1_262k.err`
+  （QSA GQA host 四段）、`gdn4_c1_262k.err`（GDN GPU 逐段）、`step1_c1_262k.err`（逐层
+  prefill-gpu + GAP）、`qsa32_c1_262k.err`（REFINE_SPLIT=32）。诊断代码已全部 `git checkout` 回退。
