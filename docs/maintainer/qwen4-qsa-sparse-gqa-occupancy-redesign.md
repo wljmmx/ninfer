@@ -3063,3 +3063,51 @@ What this means for the fix:
   chasing bit-exactness: the prototype's 12-new/64-token outputs are outside the baseline outcome
   set, so the distribution-level gate also rejects it as-is. No performance claim changes
   (99.6/107.9 tok/s); keep env-gated, default off.
+
+## 131. 21:20 graph-native pool-install feasibility: decode ensure_split is the static_placement ADMISSION path (route-driven swaps); a service-side same-source install is stream-ordering blocked
+
+The lead approved investigating native in-graph pool install. This round = feasibility evidence
+(no behaviour change; default off).
+
+### Which ensure_split branch decode actually takes
+
+`expert_stream.cpp` 5418-5505 (`static_placement_ && !frozen_ && (!static_host_seats_ ||
+planned_tier) && ring_slots[index]==0 && !devroute_pred && tokens<=kSplitSetUpdateTokens`):
+- `set = static_set_[index]` (seeded from the ranking, capacity = cache resident capacity),
+  then **for every route id of this step**: if not in `set`: admit it - swap out the coldest
+  non-routed tail member (or push if under capacity); `static_admits_`, `static_changed_`.
+  `wanted = set` is therefore **route-id driven every step** (and why the mask set moved).
+- then `split_prev_[index] = set`; host `cache_->set_resident_experts(bank, wanted, size)`
+  (expert_cache.cpp 5586 -> Impl::set_resident, host slot bookkeeping / pool moves) and
+  `publish_split_run(...)` -> placement_device H2D, `ops::moe_expand_expert_placements` (device
+  kernel) -> offsets / mask / host_flags tables.
+- Tried `NINFER_STATIC_PLACEMENT=0` (eager baseline): mask dynamics unchanged
+  (208/206/188; 15/6/0/35/35/... layer changes), tokens unchanged -> the admission branch is
+  still what runs (ring_slots / seat state keep it), so it is not avoidable by that env.
+
+### Why the service-same-source route is blocked
+
+`publish_split_run` (and the install) enqueues its device work on the compute stream:
+`core::try_copy_bytes(run.placement_device->p, ..., stream)` (H2D), `cudaMemcpyBatchAsync(...,
+stream)`, `ops::moe_expand_expert_placements(..., stream)`. During a **graph replay** the host
+enqueue of any new work on that stream is ordered after the graph's nodes - i.e. after the
+masks/offsets the waiting layer will read. A captured wait kernel waiting for the service while
+the service blocks on (or issues) stream work would deadlock, and even async copies would land
+after the graph. Making the service work would require the placement/mask tables to be host
+mapped (no stream ops at all) and `set_resident_experts` to have no stream/upload side effects -
+it is host bookkeeping plus pool moves/uploads today.
+
+### What a graph-native install would need (bounded but real)
+
+1. Device admission kernel per bank: per-bank state (256-entry `chosen`/fixed-set arrays +
+   hot/cold order) in device memory; read this layer's 8 route ids (already produced by the
+   router in the captured body), do the "admit route, swap coldest non-routed tail" loop for
+   each run, write the new wanted set + placement word.
+2. Device-side seat/slot assignment (equivalent of `set_resident_experts`): needed because slot
+   numbers/offsets follow the set; currently host `ExpertCache::Impl::set_resident`.
+3. `moe_expand_expert_placements` already exists and is device-side -> offsets/mask/host_flags.
+   The captured and3/grouped kernels would then read the fresh mask/offsets.
+
+This is a new device-side expert-cache allocator (256 entries x 120 runs, ~8 route ids/layer);
+next concrete step would be (1) alone (device admission -> `wanted` list in device memory) +
+(2) minimal slot permutation for the static placement form. No prototype yet.
