@@ -1472,3 +1472,15 @@ layer.hpp:413-453 (THE DOORBELL), graph.hpp:9-25, docs/DETAILS.md.
   - generated text identical to old kernel for the 4-token request (sha a130e8bf0f0b467b46d0)
 - Still ~2.5–3x above the fused optimized anchor 48.4us/expert; next optimize the split loop
   (avoid two activation quantizations, fuse gate/up row blocks) and then rerun full gates/doorbell.
+
+## 87. 09:22 split-CPU micro-tuning negatives: half-row bf16 gate_dot / forcing AVX512 are slower
+
+- Tried the AVX512-BF16 `Simd::gate_dot` for each split half (Rows=half=8): compute rose to
+  364–412us/expert (decode4.4) — that kernel wants the full row block.
+- Forced the non-BF16 AVX512 kernel (int16 path): compute354–400us/expert, decode8.4 — also worse
+  than the current split path (117–139us, decode10.3).
+- Reverted both; best split path remains NINFER_CPU_SPLIT_FAST default (avx512_bf16 generic dot
+  for each half). Still ~2.5x slower than fused optimized 48.4us.
+- Possible remaining optimizations: call a fused-width dot with a synthetic row map or specialize
+  the split gate/up loop to avoid repeated group-scale loads/activation-scale setup; needs kernel
+  redesign rather than config.
