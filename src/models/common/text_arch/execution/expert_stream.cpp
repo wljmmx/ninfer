@@ -4188,6 +4188,28 @@ void ExpertStream::freeze_split(cudaStream_t stream) {
 // rest of the run, so each run publishes one table and the decode never ranks, installs, uploads,
 // republishes or reads the route ids back. Prefill keeps today's dynamic path (tier_alias and
 // placement_mode are decode-only) and a later prefill re-arms the pivot in ensure_split().
+namespace {
+// NINFER_HOST_LEG_GRAPH_BATCH: the largest decode batch (columns) the permanent host-leg partition
+// serves. The measured form is one token per step, so the default stays 1 and the whole change is
+// opt-in. The limit is clamped to kSplitSetUpdateTokens (8) because a wider step is a prefill chunk
+// and must keep the upload-turn path (and reset the pivot). It only takes effect with the
+// NINFER_HOST_LEG_GRAPH switch on, the same gate the whole-token capture uses.
+std::int32_t host_leg_decode_batch_limit() noexcept {
+    static const std::int32_t limit = [] {
+        const char* graph = std::getenv("NINFER_HOST_LEG_GRAPH");
+        if (graph == nullptr || graph[0] == '\0' || graph[0] == '0') { return std::int32_t{1}; }
+        const char* value = std::getenv("NINFER_HOST_LEG_GRAPH_BATCH");
+        if (value == nullptr || value[0] == '\0') { return std::int32_t{1}; }
+        char* end = nullptr;
+        const long parsed = std::strtol(value, &end, 10);
+        if (end == value || parsed <= 0) { return std::int32_t{1}; }
+        return static_cast<std::int32_t>(
+            parsed < kSplitSetUpdateTokens ? parsed : kSplitSetUpdateTokens);
+    }();
+    return limit;
+}
+} // namespace
+
 bool ExpertStream::host_leg_decode(int columns) const noexcept {
     // One token per decode step is the shape this form is measured for. A prefill chunk (or a wider
     // decode step) keeps the upload-turn path, which is also the pivot seam: the pivot happens on the
@@ -4198,7 +4220,11 @@ bool ExpertStream::host_leg_decode(int columns) const noexcept {
     // Host alias) instead of re-streaming the expert bytes through the upload ring. The caller skips
     // ensure() in that mode, so the partition is never re-armed.
     if (columns != 1) {
-        if (!(std::getenv("NINFER_HOST_LEG_PREFILL") != nullptr && columns > 1 && host_leg_built_)) {
+        const bool prefill_alias =
+            std::getenv("NINFER_HOST_LEG_PREFILL") != nullptr && columns > 1 && host_leg_built_;
+        const bool graph_batch =
+            columns > 1 && columns <= host_leg_decode_batch_limit();
+        if (!prefill_alias && !graph_batch) {
             return false;
         }
     }

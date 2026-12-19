@@ -3568,9 +3568,11 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
             graph_ok = false;
         }
         if (graph_ok && !every_layer && host_leg_graph && !o1_graph) {
+            const char* const batch = std::getenv("NINFER_HOST_LEG_GRAPH_BATCH");
             std::fprintf(stderr,
-                         "[graph] host-leg allowance: capture single-lane resident host-leg decode "
-                         "only (permanent seat partition, no host fetch); wider batches stay eager\n");
+                         "[graph] host-leg allowance: capture resident host-leg decode, batch cap "
+                         "%s (permanent seat partition, no host fetch; wider batches stay eager)\n",
+                         batch != nullptr ? batch : "1");
             std::fflush(stderr);
         }
         if (graph_ok && !every_layer && o1_graph) {

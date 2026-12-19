@@ -3861,3 +3861,147 @@ tokens）。日志（.temp/decode-gpu/c8_*.err）：
   graph（host_leg graph 现在只捕 batch=1）和多 state-image 的显存/KV 预算取舍（8 张 state
   image 491 MiB，free_after 只剩 491.5 MiB，KV 561,792 tokens 只够 2 条满 262k lane，短
   context lane 共享 arena）。
+
+## 152. C=8 multi-lane host-leg graph：NINFER_HOST_LEG_GRAPH_BATCH（1..8）+ 必需配套修复
+
+目标：让 batch 2..8 的 ordinary decode 也走 resident host-leg（`host_leg_decode(columns)`）并
+被 whole-token CUDA graph 覆盖；默认关闭（`NINFER_HOST_LEG_GRAPH_BATCH` unset ⇒ cap 1），
+单 lane / 默认路径不变。结论：**C=8 多 lane host-leg graph 能捕、能跑；但 40k-char
+（≈12k prompt tokens）/lane 需 `NINFER_QSA_STREAM_SLOTS=8192`（vision+c8 默认 4096 会间歇
+illegal address，eager 也复现）；真·262k tokens/lane 的 C=8 仍受 QSA host-tier window 限制**。
+
+### (1) 实现（全部默认关闭，需 `NINFER_HOST_LEG_GRAPH=1` + recipe）
+
+- `expert_stream.cpp`：新增 `host_leg_decode_batch_limit()`，读 `NINFER_HOST_LEG_GRAPH_BATCH`
+  （必须同时 `NINFER_HOST_LEG_GRAPH` 非空且非 0；clamp 1..8 = `kSplitSetUpdateTokens`）。
+  `host_leg_decode(columns)` 对 `2..limit` 的 columns 返回 true（prefill >8 仍 false，
+  原 `NINFER_HOST_LEG_PREFILL` 分支保留）。**只改了这一个判断/新增 helper**，未动放置/seat 逻辑。
+- `graphs.cpp`：`host_leg_graph_capture` 下 `ordinary_batch_limit = min(max_concurrency,
+  conv_slots, NINFER_HOST_LEG_GRAPH_BATCH)`（其余路径仍 `min(max_concurrency, conv_slots)`；
+  o1 仍 1）。每个 batch 1..limit 捕获全部 frontier profiles：8 batch × 8 profile = 64 个
+  definition、8 个 topology class（`topology_class = planned.topology_class*limit + (batch-1)`）。
+  捕获前对每个 batch>1 先做一轮 eager `ordinary_decode_batch`（`prepare_representative` +
+  warm + sync），打印 `[hl-graph] host-leg graph batch family: batches 1..N x P frontier
+  profiles (N*P definitions, N topology classes)`。
+- `decode.cpp`：QSA host-tier 预 pin 块原来 `lanes.size()==1` 且只 pin row 0 的 visible prefix；
+  现在 host-leg graph 下对 **batch 每一 row** 的 visible prefix（`ceil((position+1)/4)`）求并集，
+  每个 QSA layer 一次 `pin_blocks`。缺 row 会让 captured conservative（tier_window_direct）
+  分支读到 slot=-1 → 输出错/illegal address。单 lane（o1）仍走原单 row 逻辑。
+  另外包住 `capture_ordinary_decode_batch` 的异常，打印
+  `[hl-graph] ordinary capture batch=N failed: …`（原报错会被 capture cleanup 的 CUDA 错淹没）。
+- `ffn.cpp`：prefill rearm marker 由 `columns > 1 && (graph_doorbell || HOST_LEG_GRAPH)` 改为
+  “宽步未走 host_leg_decode(columns) 才 mark”。否则 2..8 lane decode 每步都 rearm 40 streams；
+  prefill（>8）仍 mark，与 `ensure_split` 的 `decode_step_` 条件一致。
+- `ple_layer.{h,cpp}`（**正确性必需**）：`ensure_step(tokens,batch)` 原来每次形状变化
+  `step_.reset()` 再 `cudaMalloc`。a) batch 2..8 的首次 capture 会在 capture 中 cudaFree
+  → `cudaErrorStreamCaptureUnsupported`；b) 即使先 warm，graph 烘焙了 decode 形状
+  scratch 的地址，后续 eager prefill 换形状会把它们 free，graph replay 读/写已释放地址。
+  现在 tokens==1 的形状按 batch 缓存（`step_cache_`，每个约 0.5 MB×8≈4 MB 以内 + 每层），
+  永不释放（capture 后地址稳定）；非 decode（prefill）形状仍单槽替换。
+- `arena.cu`：`DeviceBuffer` cudaMalloc 失败时多打印请求 bytes/剩余显存（诊断）。
+- `model_instance.cpp`：allowance 日志改为 `[graph] host-leg allowance: capture resident
+  host-leg decode, batch cap %s ...`。
+
+### (2) 硬阻塞 / 必需 env（已复现，graph 无关）
+
+**`NINFER_QSA_STREAM_SLOTS=8192`（或 `--no-vision`）**：vision + c>=8 的 auto 默认是 4096
+（`vision_large_team`）。40k-char C=8 batch=8 decode 的 `tier_window_direct` 分支把 batch 的
+selected blocks 并集整批塞进 `n_slots`；8×~513 可超 4096 → resolver overflow，而
+tier_window_direct 路径不检查 ctl[3]，`kv_stream_upload_missed_window` 越界 →
+`CUDA_CHECK(cudaStreamSynchronize) failed: cudaErrorIllegalAddress`。
+证据：slots 默认 4096 的 40k/24new：graph 第 2 次运行 & **eager8（--no-cuda-graph）第 2 次
+运行**都 illegal address（各 1 次，另几次成功 → 间歇）；改 8192 后（`[qsa-stream] ...
+n_slots=8192`）graph 3/3 + eager 1/1 成功。失败点在 decode round 内（graph 那次在首个
+batch=8 graph 步之后的 sync），不是捕获本身。**这是 C=8@40k 的硬前置**。
+
+**QSA host-tier window = 32768 blocks/layer（auto, n_blocks=524288）**：host-leg graph 捕获的
+是 `tier_window_direct` 保守分支，replay 前需要把 batch 全部 row 的 visible prefix 都 pin 住。
+40k-char ≈ 12000 tokens → 8×3001 ≈ 24k blocks，能塞 32768；单 lane 也按 8 rows 计
+（`window_blocks()/total_rows()` = 4096 blocks ≈ 16k tokens）。**每 lane 更深（8 lane 平均
+>~16k tokens，或真 262k/lane）会 pin 不下（pin_blocks 抛 "unable to reserve pin batch slots"）**；
+需要更大的 `NINFER_QSA_HOST_TIER_WINDOW`（host pinned memory 线性涨，8×262k 不现实）或后续
+把 demand-paging 路径做成可捕获。本次实测均只用 ~12k prompt tokens/lane（max-context 262144
+配置，不是 262k 真实上下文）。
+
+### (3) 正确性证据（非 bit-exact gate；greedy 本身不确定）
+
+- C=1 基线（run.py --lanes 1，seed 1..8，重复 2-5 次）**每 seed 稳定**：
+  seed1 83349930, seed2 fa7111e2, seed3 47bdc748, seed4 8cc31ed0, seed5 2bed1a55,
+  seed6 1f6d7d83, seed7 83349930, seed8 83349930（reasoning_sha256 前 12）。
+- 8-lane graph（slots8192 无关的 4k，BATCH=8, state slots=8, active=8）两次：
+  A: 6a2d58d4, fa7111e2, 47bdc748, 8cc31ed0, 2bed1a55, 0a5b4563, 66d29e5b, 83349930
+  B: 6a2d58d4, fa7111e2, 47bdc748, 8cc31ed0, 2bed1a55, 1f6d7d83, 230d605c, 83349930
+  即 5/8、6/8 与 C=1 完全一致；不同的 lane 输出也都是连贯合理的英文（不是垃圾/截断）。
+- 同样的 C=8 **eager8**（BATCH=8, `--no-cuda-graph`）与 BATCH=1 基线也出现 C=1 没有的 hash
+  （e.g. eager8 lane4 396d2a2c；base1 lane5 f7046fec），因此“与 C=1 hash 不同”不是 graph
+  引入的；batching 本身就会改 greedy 轨迹。未做逐 token 确定性 gate（已知历史 baseline 也
+  多 outcome）。所有 graph 运行 8/8 请求成功、无 NaN/异常输出；C=1 baseline 仍出旧 hash。
+- 运行次数：4k/24new graph ×（run_wave 1 + run.py 2）全部 8/8；4k/128new graph ×3 全部 8/8；
+  40k/24new graph（slots8192）×3 全部 8/8；eager8 40k slots8192 1/1。
+
+### (4) 吞吐（同一 build 的本机 A/B；报告方差，非 benchmark-grade 安静窗口）
+
+4k chars（≈1200 prompt tokens），C=8，24 new（run.py，各 8/8）：
+
+| arm | wall | per-request decode tok/s（8 lane） | prefill | host_submit/round |
+|---|---:|---|---:|---:|
+| BATCH=1（旧行为：batch>1 eager split，只有 batch1 graph） | 4.11s | 45.2–55.1（先完的 7 lane），127.4（末 lane） | 2.7–2.9k | —（eager split 无 stage timing env） |
+| BATCH=8 eager（no graph，新 host-leg multi-lane） | 4.17s | 72.3–83.1 (+98.6 末 lane) | 2.7–2.8k | — |
+| BATCH=8 graph | 4.10 / 4.07s | 55–62+95–127（runA，异常排程？）/ 83.7–94.5+90.4（runB） | 2.7–2.8k | — |
+
+4k / **128 new**（run_wave，3 次同配置）：graph wall 6.58 / 7.34 / 6.33s；5s-window
+`decode 110.3 / 124.5 / 121.3 tok/s`（batch 6.50–6.91），per-lane 43.6–55.5。base1 wall 7.31s、
+window decode 79.4、per-lane 37.3–44.4。eager8 wall 6.51 / 6.68 / 8.12s、window decode
+92.1 / 146.9 / 112.0、per-lane 37.5–67.6。→ host_submit：graph 0.67–1.9 ms/round vs eager8
+6.5–8.8 ms；但 batch 6–8 时 gpu_span 15–32 ms 成为主项，所以 graph 对 eager8 的端到端增益
+**边际/在方差内**；对旧 BATCH=1（batch>1 走 split 读回）优势明显（墙钟 -11%，window decode
+~+50%）。**真正的 C=8 收益主要来自让 batch>1 走 host-leg resident（eager 也受益）**，
+graph 只在小 batch/早期阶段（host_submit 主导）明显（24new 的 runB: 85–95 vs eager8 72–83）。
+
+40k chars（≈12k prompt tokens，max-context 262144），C=8，24 new，**slots=8192**（全部 8/8）：
+
+| arm | wall | TTFT | prefill/lane | per-request decode | host_submit/gpu_span avg |
+|---|---:|---|---:|---|---|
+| graph | 16.67 / 16.52 s | 12.6–16.4 s | 5.63–6.13k | 69.6–93.5 | 0.82–0.88 / 11.2–11.5 ms |
+| eager8 (no graph) | 16.15 s | 13.5–15.8 s | 5.98–6.71k | 59.3–77.4 | 8.34 / 13.48 ms |
+
+40k 是 prefill 主导（8 条 prefill 串行/混合占 ~13–16s）；graph 让 per-lane decode +~15–20%、
+host_submit −90%，wall 基本被 prefill 吃掉。
+
+### (5) 显存 / KV 预算（实测，8 state slots + graph）
+
+- `[kv-plan] lanes=8 extra_slots=8 anchor_slots=8 state_image_bytes=64405504
+  state_images=515244032 logical_slots=16`（8 张 device state image = 491.4 MiB；默认 1 张
+  仅 61.4 MiB 时只 admit 1 lane）。KV = 8778 page groups = **561,792 tokens 不变** →
+  只够 2 条满 262,144 lane，8 lane 共享 arena、短 context 并行。
+- graph capture（8 batch × 8 profile）：4k slots8192 典型 **+68.0 MiB**，40k 观察到
+  +61.2–94.8 MiB（allowance 96 MiB；`[graph] capture measured …`，未超 allowance）。
+  8 state slot + 8192 QSA slots + graph 后 `free once …` = **414–421 MiB**（40k）；
+  4k 约 494 MiB。不加 slots8192 时更多 headroom 但会间歇 illegal address。
+- QSA host tier（10 layer，block_bytes=2176）：`n_slots=8192` 时 slots_total 170 MiB
+  （4096 时 85 MiB）；`streamed_device_mib=1035.9`（`QSA_STREAM_SLOTS=8192`）vs 950.5
+  （4096）。host-tier window 由 `large_cap=32768`（auto，n_blocks=524288）决定，见 (2)。
+- 注意 `NINFER_STATE_IMAGE_DEVICE_SLOTS=8` 与 `NINFER_CONTROLLER_ACTIVE_CONCURRENCY=8`
+  仍是显式 env；family default 在 c>=4 & max_context>=262144 仍设 1（不改默认）。
+
+### (6) 复现命令 / 后续
+
+```
+env: NINFER_CPU_SPLIT_FAST=1 NINFER_EXPERT_PROFILE=…q4_expert_profile.bin
+     NINFER_STATIC_PLACEMENT=1 NINFER_SEAT_PRESERVE=1 NINFER_EXPERT_HOST_ARENA_MB=19000
+     NINFER_HOST_FULL_PIN=1 NINFER_HOST_LEG_GRAPH=1 NINFER_HOST_LEG_GRAPH_BATCH=8
+     NINFER_PREFILL_HOST_FULL=1 NINFER_PREFILL_FAST_SET=1 NINFER_PREFILL_HOST_ALIAS=1
+     NINFER_QSA_INDEX_LEAF_HOST=0 NINFER_QSA_REFINE_SPLIT=16
+     NINFER_STATE_IMAGE_DEVICE_SLOTS=8 NINFER_CONTROLLER_ACTIVE_CONCURRENCY=8
+     NINFER_QSA_STREAM_SLOTS=8192 NINFER_STAGE_TIMING=1
+cmd: python .temp\qsa_stream\run_wave.py --name … --cuda-graph --lanes 8 --chars 4000
+     (或 40000) --max-new 24 --max-context 262144 --max-concurrency 8 --prefill-chunk 1024
+     --no-wddm-budget --arg=--spec --arg=none --arg=--draft-tokens --arg=0 (+ 上面 --env)
+```
+
+后续建议：1) 把 40k 的 QSA `n_slots` 溢出变成显式检查/默认 8192（vision+c>=8），或给
+`tier_window_direct` 溢出时回落 demand path；2) 给 captured host-leg graph 加
+visible-prefix pin 可行性检查（超过 window 的 step 回落 eager，而不是抛异常）；3) 若验收
+要求真 262k tokens/lane + C=8，需要 captured demand paging 或更大的 host window，当前 32768
+blocks 只覆盖 ~16k tokens/lane；4) 逐 token 数值 gate（同 batch 的 graph↔eager 对照）比
+greedy hash 更严格，本次未做。

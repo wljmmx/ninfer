@@ -12,6 +12,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -361,8 +362,30 @@ void ProgramImpl::prepare_graphs() {
             std::getenv("NINFER_STATIC_PLACEMENT") != nullptr &&
             std::getenv("NINFER_HOST_STATIC_SEATS") != nullptr &&
             std::getenv("NINFER_HOST_FULL_PIN") != nullptr;
+        // NINFER_HOST_LEG_GRAPH_BATCH: the host-leg whole-token capture can cover wider ordinary
+        // batches as well. Every ordinary batching profile is captured for batch 1..limit (one
+        // topology class per exact batch); the default stays the measured single-lane family.
+        const auto host_leg_graph_batch = [] {
+            const char* value = std::getenv("NINFER_HOST_LEG_GRAPH_BATCH");
+            if (value == nullptr || value[0] == '\0') { return 1U; }
+            const long parsed = std::strtol(value, nullptr, 10);
+            if (parsed <= 1) { return 1U; }
+            return static_cast<std::uint32_t>(parsed > 8 ? 8 : parsed);
+        }();
         const std::uint32_t ordinary_batch_limit =
-            (o1_graph_capture || host_leg_graph_capture) ? 1U : std::min(max_concurrency, conv_slots);
+            o1_graph_capture
+                ? 1U
+                : (host_leg_graph_capture
+                       ? std::min({max_concurrency, conv_slots, host_leg_graph_batch})
+                       : std::min(max_concurrency, conv_slots));
+        if (host_leg_graph_capture && ordinary_batch_limit > 1) {
+            std::fprintf(stderr,
+                         "[hl-graph] host-leg graph batch family: batches 1..%u x %zu frontier "
+                         "profiles (%zu definitions, %u topology classes)\n",
+                         ordinary_batch_limit, ordinary_profiles.size(),
+                         ordinary_profiles.size() * ordinary_batch_limit, ordinary_batch_limit);
+            std::fflush(stderr);
+        }
         execution::OrdinaryBatchContext ordinary_state{
             execution_core(),      decoder->text_kv,
             *io.ordinary,          *ordinary_host_ingress,
@@ -432,6 +455,20 @@ void ProgramImpl::prepare_graphs() {
             execution::o1_arm_skip(true);
         }
         for (std::uint32_t batch_size = 1; batch_size <= ordinary_batch_limit; ++batch_size) {
+            if (batch_size > 1) {
+                // A wider batch shape can own lazily allocated, shape-sized scratch outside the
+                // workspace plan (the PLE layer's step arena is the one that does: its apply()
+                // reallocates that DeviceArena on the first call at a new (tokens, batch)). Run one
+                // eager representative round at this width first, outside any capture, so those
+                // allocations happen on the Host side of the graph boundary instead of inside the
+                // recorded body (cudaFree/cudaMalloc are not capture operations).
+                prepare_representative(code_warm.min, batch_size);
+                device.synchronize();
+                execution::ordinary_decode_batch(
+                    ordinary_state, static_cast<std::int32_t>(batch_size),
+                    {code_warm.min + 1, code_warm.max + 1}, nullptr);
+                device.synchronize();
+            }
             for (const GraphExecutionProfile planned : ordinary_profiles) {
                 ordinary_graphs.profiles.emplace_back();
                 DecodeGraphProfile& profile    = ordinary_graphs.profiles.back();

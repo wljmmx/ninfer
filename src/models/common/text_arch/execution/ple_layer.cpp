@@ -134,19 +134,46 @@ PleLayerRuntime::~PleLayerRuntime() = default;
 void PleLayerRuntime::ensure_step(std::uint32_t tokens, std::uint32_t batch) {
     require(tokens <= max_tokens_, "token count exceeds the constructor's capacity");
     require(batch <= max_batch_, "batch exceeds the constructor's capacity");
-    if (step_ && tokens == tokens_ && batch == batch_) return;
+    if (step_ != nullptr && tokens == tokens_ && batch == batch_) return;
     // The gate and convolution insist on a contiguous [H,C,T,B] block, so the step scratch is
-    // allocated at the step's own shape rather than as a slice of the capacity shape. Releasing it
-    // is safe: the history pool is separate and no earlier step keeps a view into this arena.
-    step_.reset();
-    step_ = std::make_unique<DeviceArena>(step_bytes(tokens, batch));
-    const std::int32_t columns = std::int32_t(std::size_t(tokens) * batch);
-    projection_ = step_->alloc(DType::BF16,
+    // allocated at the step's own shape rather than as a slice of the capacity shape. A decode
+    // shape (tokens == 1) can be named by a captured whole-token graph, so its arena is kept for
+    // the rest of the run; a prefill shape is still released when the next one arrives.
+    StepScratch* next = nullptr;
+    if (tokens == 1) {
+        for (auto& scratch : step_cache_) {
+            if (scratch->batch == batch) { next = scratch.get(); break; }
+        }
+        if (next == nullptr) {
+            step_cache_.push_back(std::make_unique<StepScratch>());
+            next = step_cache_.back().get();
+        }
+    } else {
+        if (prefill_step_ == nullptr || prefill_step_->tokens != tokens ||
+            prefill_step_->batch != batch) {
+            prefill_step_ = std::make_unique<StepScratch>();
+        }
+        next = prefill_step_.get();
+    }
+    if (next->arena == nullptr) {
+        next->tokens = tokens;
+        next->batch = batch;
+        next->arena = std::make_unique<DeviceArena>(step_bytes(tokens, batch));
+        const std::int32_t columns = std::int32_t(std::size_t(tokens) * batch);
+        next->projection =
+            next->arena->alloc(DType::BF16,
                                {std::int32_t(ple_shape().projection_rows), columns});
-    gated_      = step_->alloc(DType::BF16, {std::int32_t(ple_shape().width), std::int32_t(kPleStreams),
-                                             std::int32_t(tokens), std::int32_t(batch)});
-    records_    = step_->alloc(DType::BF16, {std::int32_t(ple_shape().channels), std::int32_t(tokens),
-                                             std::int32_t(batch)});
+        next->gated = next->arena->alloc(
+            DType::BF16, {std::int32_t(ple_shape().width), std::int32_t(kPleStreams),
+                          std::int32_t(tokens), std::int32_t(batch)});
+        next->records = next->arena->alloc(
+            DType::BF16,
+            {std::int32_t(ple_shape().channels), std::int32_t(tokens), std::int32_t(batch)});
+    }
+    step_       = next;
+    projection_ = next->projection;
+    gated_      = next->gated;
+    records_    = next->records;
     tokens_     = tokens;
     batch_      = batch;
 }
@@ -248,7 +275,7 @@ void PleLayerRuntime::commit(const Tensor& accepted_columns, const Tensor& valid
     i32_batch(slots, "slots must be a contiguous I32 [B]");
     require(accepted_columns.ne[0] == valid_columns.ne[0] && slots.ne[0] == valid_columns.ne[0],
             "commit needs one row per batch entry");
-    require(!step_.get() || std::uint32_t(valid_columns.ne[0]) == batch_,
+    require(step_ == nullptr || std::uint32_t(valid_columns.ne[0]) == batch_,
             "commit must follow the apply of the same batch");
     ops::ple_state_extract({history_, slots}, {records_, valid_columns}, accepted_columns,
                            {history_, slots}, execution);
@@ -314,8 +341,13 @@ void PleLayerRuntime::reset_slot(std::int32_t slot, CudaExecutionView execution)
 
 
 std::size_t PleLayerRuntime::device_bytes() const noexcept {
-    return (state_ ? state_->capacity() : 0) + (step_ ? step_->capacity() : 0) +
-           (workspace_ ? workspace_->capacity() : 0);
+    std::size_t bytes =
+        (state_ ? state_->capacity() : 0) + (workspace_ ? workspace_->capacity() : 0);
+    for (const auto& scratch : step_cache_) {
+        if (scratch->arena) { bytes += scratch->arena->capacity(); }
+    }
+    if (prefill_step_ && prefill_step_->arena) { bytes += prefill_step_->arena->capacity(); }
+    return bytes;
 }
 
 

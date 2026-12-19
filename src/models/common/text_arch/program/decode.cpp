@@ -130,7 +130,16 @@ void capture_ordinary_decode_batch(OrdinaryBatchContext& state, std::int32_t bat
                                    ops::CausalAttentionExecutionEnvelope envelope,
                                    DecodeGraphDefinition& definition) {
     auto body = ordinary_batch_body(state, batch_size, envelope);
-    capture_graph(state, definition, body);
+    try {
+        capture_graph(state, definition, body);
+    } catch (const std::exception& error) {
+        // Keep the first failure visible: the capture's own cleanup only reports the CUDA error
+        // state, which an illegal host-side allocation during recording overwrites.
+        std::fprintf(stderr, "[hl-graph] ordinary capture batch=%d failed: %s\n", batch_size,
+                     error.what());
+        std::fflush(stderr);
+        throw;
+    }
 }
 
 void ordinary_decode_batch(OrdinaryBatchContext& state, std::int32_t batch_size,
@@ -740,26 +749,36 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         // gate as the O1 capture); eager rounds still pin their own blocks inside qsa_layer.
         // P4.2c: the host-leg graph replays a captured resident body on the QSA streamed runtime
         // too, so it needs the same pinning (without it the shared window slot table has no
-        // mapping for the block a replayed step writes: the output varies run to run).
-        if (executable != nullptr && (o1_graph || host_leg_graph_launch) && lanes.size() == 1) {
+        // mapping for the block a replayed step writes: the output varies run to run). A multi-lane
+        // host-leg batch graph replays the same captured conservative branch for every row, so the
+        // pin set is the union of the batch rows' visible prefixes (row-major block ids).
+        const bool qsa_pin_single_lane = o1_graph && lanes.size() == 1;
+        const bool qsa_pin_host_leg = host_leg_graph_launch && !lanes.empty();
+        if (executable != nullptr && (qsa_pin_single_lane || qsa_pin_host_leg)) {
             auto* stream_runtime = decoder->text_kv.qsa_stream_runtime();
             if (stream_runtime != nullptr && stream_runtime->enabled()) {
-                const int position = ordinary_host_ingress->cache_positions[0];
-                const int table_row = ordinary_host_ingress->text_kv_table_rows[0];
-                const std::uint64_t visible_blocks =
-                    position < 0 ? 0 : (static_cast<std::uint64_t>(position) + 1 + 3) / 4;
+                const std::size_t rows = qsa_pin_host_leg ? lanes.size() : std::size_t{1};
                 const std::int64_t per_row = stream_runtime->blocks_per_row();
+                std::vector<std::uint64_t> pins;
                 for (std::uint32_t index = 0; index < stream_runtime->layers(); ++index) {
                     auto& layer = stream_runtime->layer(index);
                     if (!layer.tiered()) { continue; }
-                    std::vector<std::uint64_t> pins;
-                    pins.reserve(visible_blocks);
-                    for (std::uint64_t block = 0; block < visible_blocks; ++block) {
-                        pins.push_back(static_cast<std::uint64_t>(table_row) *
-                                           static_cast<std::uint64_t>(per_row) +
-                                       block);
+                    pins.clear();
+                    for (std::size_t row = 0; row < rows; ++row) {
+                        const int position = ordinary_host_ingress->cache_positions[row];
+                        const int table_row = ordinary_host_ingress->text_kv_table_rows[row];
+                        if (position < 0 || table_row < 0) { continue; }
+                        const std::uint64_t visible_blocks =
+                            (static_cast<std::uint64_t>(position) + 1 + 3) / 4;
+                        for (std::uint64_t block = 0; block < visible_blocks; ++block) {
+                            pins.push_back(static_cast<std::uint64_t>(table_row) *
+                                               static_cast<std::uint64_t>(per_row) +
+                                           block);
+                        }
                     }
-                    layer.host_tier->pin_blocks(pins.data(), pins.size(), device.stream);
+                    if (!pins.empty()) {
+                        layer.host_tier->pin_blocks(pins.data(), pins.size(), device.stream);
+                    }
                 }
             }
         }

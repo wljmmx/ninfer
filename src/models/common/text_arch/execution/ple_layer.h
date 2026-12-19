@@ -108,8 +108,21 @@ private:
     std::size_t workspace_bytes_ = 0;
     // Persistent: the nine-column history pool and the records offsets. Never reallocated.
     std::unique_ptr<DeviceArena> state_;
-    // Step-shaped scratch: reallocated when a step asks for a wider shape.
-    std::unique_ptr<DeviceArena> step_;
+    // One step-shaped arena per (tokens, batch). A decode shape (tokens == 1) is retained for the
+    // rest of the run: a captured whole-token graph bakes the addresses of these buffers, so a
+    // later eager prefill step must not free the arena the graph names. A wider (prefill) shape
+    // keeps one slot and is still replaced shape by shape.
+    struct StepScratch {
+        std::uint32_t tokens = 0;
+        std::uint32_t batch = 0;
+        std::unique_ptr<DeviceArena> arena;
+        Tensor projection;
+        Tensor gated;
+        Tensor records;
+    };
+    std::vector<std::unique_ptr<StepScratch>> step_cache_;
+    std::unique_ptr<StepScratch> prefill_step_;
+    StepScratch* step_ = nullptr;
     std::unique_ptr<DeviceArena> workspace_;
     Tensor projection_; // BF16 [H*C+H, tokens*batch]
     Tensor gated_;      // BF16 [H,C,tokens,batch]

@@ -88,6 +88,14 @@ DeviceBuffer::DeviceBuffer(std::size_t size_bytes) : bytes(size_bytes) {
     void* ptr             = nullptr;
     const cudaError_t err = cudaMalloc(&ptr, bytes);
     if (err != cudaSuccess) {
+        // Diagnostic: the size names which buffer could not be placed when the card is full.
+        std::size_t free_bytes = 0, total_bytes = 0;
+        (void)cudaMemGetInfo(&free_bytes, &total_bytes);
+        std::fprintf(stderr,
+                     "[device-buffer] cudaMalloc(%zu bytes) failed: %s: %s (free=%zu total=%zu)\n",
+                     bytes, cudaGetErrorName(err), cudaGetErrorString(err), free_bytes,
+                     total_bytes);
+        std::fflush(stderr);
         // A named error lets startup tell an exhausted Device apart from a broken request; the
         // message keeps the CUDA diagnosis for the abort-free callers.
         throw DeviceAllocationError("cudaMalloc failed", bytes);
