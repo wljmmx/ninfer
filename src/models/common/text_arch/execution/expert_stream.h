@@ -135,7 +135,7 @@ public:
     // because the prediction and the verdict are two halves of the same claim; both are no-ops on the
     // fused form and on a layer without a prediction.
     [[nodiscard]] bool devroute_prediction_ready(std::int32_t values) const noexcept {
-        return devroute_ready_ && static_cast<std::int32_t>(devroute_prediction_.size()) == values;
+        return devroute_ready_ && static_cast<std::int32_t>(devroute_prediction_.size()) >= values;
     }
     bool ensure_predicted(const void* device_ids, std::int32_t top_k, std::int32_t tokens,
                           cudaStream_t stream);
@@ -856,6 +856,7 @@ private:
     bool devroute_ready_ = false;
     bool devroute_predicted_ = false;
     std::vector<std::int32_t> devroute_prediction_;
+    std::vector<std::int32_t> devroute_previous_;
     std::unique_ptr<PinnedHostBuffer> devroute_miss_word_;
     std::uint32_t* devroute_miss_word_host_ = nullptr;
     std::uint32_t* devroute_miss_word_device_ = nullptr;
@@ -1500,6 +1501,5 @@ bool pivot_experts_for_decode(cudaStream_t stream);
 void note_expert_request_begin();
 
 } // namespace ninfer::models::text_arch::execution
-
 
 

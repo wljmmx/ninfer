@@ -1355,3 +1355,14 @@ than global top-N of decayed scores.
     full-token eager replay). Correctness not yet gated with24-id/PPL.
 - Mechanism step-level O1 replay for split_moe_ffn now exists. Performance needs the prediction
   miss rate cut (currently ~50% of tokens) or a cheaper replay.
+
+## 79. 08:21 2-step devroute union prediction: no reduction in dirty tokens
+
+- Added optional NINFER_DEVROUTE_UNION: devroute prediction = union of current and previous token's
+  route lists (16 candidates per bank instead of8), env-gated; actual miss kernel still checks only
+  this step's8 real routes.
+- Run same as §78 (no-spec, 12k+64, O1_SKIP/DEVICE + DEVROUTE, 5 state slots) with UNION=1:
+  - `[o1t] steps=64 dirty=31 routes=421 skipped=32` (vs §78 dirty31 routes431)
+  - wall13.06s, prefill1.03k, decode44.1 — no improvement.
+- So previous-token route history doesn't predict the next token's misses here; dirty rate stays
+  ~31/64 tokens. Prediction needs a better model or bigger hot set, not just union.

@@ -4338,7 +4338,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             sb[0] = sb[1] = sb[2] = sb[3] = sb[4] = 0;
         }
     } probe;
-    const auto values = static_cast<std::size_t>(top_k) * static_cast<std::size_t>(tokens);
+    auto values = static_cast<std::size_t>(top_k) * static_cast<std::size_t>(tokens);
     const bool timing = std::getenv("NINFER_SPLIT_TIMING") != nullptr;
     // The model's routing width, for the prefetch port (see prefetch_plan): recorded here because this
     // is the one place that is told it, and the port runs outside the layer.
@@ -4491,6 +4491,7 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     const bool devroute_pred = route_ids == nullptr && devroute_predicted_;
     if (devroute_pred) {
         route_ids = devroute_prediction_.data();
+        values = devroute_prediction_.size();
         ++devroute_layers_;
     } else if (route_ids == nullptr) {
         const auto bytes = values * sizeof(std::int32_t);
@@ -6352,7 +6353,20 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         // same grid as the next one. A predicted call keeps the list it was given (it is the same
         // list), so nothing here depends on the verdict.
         if (!devroute_pred) {
-            devroute_prediction_.assign(route_ids, route_ids + values);
+            // Optional history union: predict this step's placement from the previous token's
+            // route list too. The actual miss kernel still verifies only this step's real routes;
+            // the extra candidates just spend seats from the same bank pool and raise coverage.
+            std::vector<std::int32_t> prediction(route_ids, route_ids + values);
+            if (std::getenv("NINFER_DEVROUTE_UNION") != nullptr &&
+                !devroute_previous_.empty()) {
+                prediction.insert(prediction.end(), devroute_previous_.begin(),
+                                  devroute_previous_.end());
+                std::sort(prediction.begin(), prediction.end());
+                prediction.erase(std::unique(prediction.begin(), prediction.end()),
+                                 prediction.end());
+            }
+            devroute_previous_.assign(route_ids, route_ids + values);
+            devroute_prediction_ = std::move(prediction);
             devroute_ready_ = true;
         }
     }
@@ -9028,8 +9042,6 @@ std::span<const std::int32_t> ExpertStream::devroute_miss_keys() const noexcept 
 }
 
 } // namespace ninfer::models::text_arch::execution
-
-
 
 
 
