@@ -939,6 +939,12 @@ std::uint32_t ExpertStream::split_resident_capacity(ExpertMatrixRole role) const
     return cache_->resident_capacity(split_[split_index(role)].bank);
 }
 
+std::optional<std::uint32_t> ExpertStream::split_expert_slot(ExpertMatrixRole role,
+                                                             std::uint32_t expert) const {
+    if (!split_banks_ || cache_ == nullptr) { return std::nullopt; }
+    return cache_->expert_slot(split_[split_index(role)].bank, expert);
+}
+
 std::uint32_t ExpertStream::spill_slots(std::uint32_t capacity) const noexcept {
     // Still a fixed eight, and the measurement below says why: on the 35B at a 12 GiB pool the
     // measured p99 of a decode step's churn against the previous set is exactly eight - one token's

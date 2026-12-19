@@ -1802,6 +1802,40 @@ public:
         }
         entry->valid = valid;
         (void)cudaStreamSynchronize(nullptr);
+        if (std::getenv("NINFER_POOL_SEAT_PROBE") != nullptr) {
+            // Evaluation: is the static_placement seat assignment a fixed mapping expert->slot?
+            // (identity / base+expert), or does it inherit released seats from the free list?
+            static int probed = 0;
+            if (layer == 0 && probed < 8) {
+                ++probed;
+                const int cap = static_cast<int>(entry->runs[0].capacity);
+                int have = 0, identity = 0, linear = 0;
+                long base = -1;
+                for (std::uint32_t e = 0; e < static_cast<std::uint32_t>(count); ++e) {
+                    const auto slot = stream.split_expert_slot(kRoles[0], e);
+                    if (!slot) { continue; }
+                    ++have;
+                    if (*slot == e) { ++identity; }
+                    const long d = static_cast<long>(*slot) - static_cast<long>(e);
+                    if (base < 0) { base = d; }
+                    if (d == base) { ++linear; }
+                }
+                std::fprintf(stderr,
+                             "[seat-probe] layer=0 run=0 capacity=%d seat_count=%d identity=%d "
+                             "linear=%d base=%ld\n",
+                             cap, have, identity, linear, base);
+                // a few (expert -> slot) pairs of the current set
+                int shown = 0;
+                for (std::uint32_t e = 0; e < static_cast<std::uint32_t>(count) && shown < 8; ++e) {
+                    const auto slot = stream.split_expert_slot(kRoles[0], e);
+                    if (slot) {
+                        std::fprintf(stderr, "[seat-probe] e=%u slot=%u\n", e, *slot);
+                        ++shown;
+                    }
+                }
+                std::fflush(stderr);
+            }
+        }
     }
 
     // Called from the captured body: advance the per-run admission state with this step's route

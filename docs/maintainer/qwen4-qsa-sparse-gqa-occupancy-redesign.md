@@ -3147,3 +3147,52 @@ the seat order the host installs (capacity = cache resident capacity, e.g. 208/2
 missing step is turning the device `wanted` set into pool slots -> placement words ->
 `moe_expand_expert_placements` (already device-side) -> and3 mask/offsets. That is the next
 piece; this round delivers the admission half and its exactness evidence.
+
+## 133. 21:35 seat evaluation: static_placement slot assignment is NOT a fixed function of the set order (seat inherits the evicted expert's slot) -> device slot/free-list kernel design; probe committed
+
+New diagnostic: `ExpertStream::split_expert_slot(role, expert)` (optional pool slot of an expert) +
+`NINFER_POOL_SEAT_PROBE=1` in admit_seed: prints layer 0 / gate run: capacity, #experts with a
+slot, #slot==expert (identity), #slot-expert==const (linear/base), and 8 (expert -> slot) pairs.
+
+Observed (graph-doorbell + NINFER_POOL_ADMIT, 4 new, no-policy):
+- after warm decode (first seed): capacity=188, seat_count=232, identity=188, linear=188, base=0
+  -> the 188 core experts sit at slot==expert (fresh bank identity mapping), plus 44 seats
+  inherited from earlier prefill/history.
+- after the rearm eager step: capacity=188, seat_count=232, identity=176, linear=1, base=71;
+  e=0->71, e=1->70, e=2->2, e=3->3, e=4->68 ... -> the mapping is scrambled: an admitted expert
+  takes the **slot of the expert it evicted** (set_resident: release drops experts not in `keep`
+  onto the per-bank free list, then `slots[expert] = free_list.back()`), and eviction order is
+  the ascending-expert scan for the default `kResidencyHot` (NINFER_EXPERT_RESIDENCY default
+  "hot" -> set_resident evict branch at expert_cache.cpp ~2865). So slot is **not** a function of
+  the wanted set / set order: it is stateful (per-bank `slot_of[256]` + LIFO free list + LRU/hot
+  eviction order + generations).
+
+### Device slot/free-list kernel design (next; not implemented this round)
+
+Device state per (layer, run), added beside the admission state:
+  slots[count] int32 (slot id or -1), free_slots[count] uint32, free_count uint32,
+  placement[count] uint32 (the output the expansion kernel reads).
+Kernel (single thread per run, after moe_pool_admit has produced the new set/chosen):
+  1. missing = #{e in wanted (chosen=1) : slots[e] < 0}
+  2. while free_count < missing: scan experts ascending (hot mode); for e with slot>=0 and
+     chosen[e]==0: push slots[e] to free list, slots[e] = -1 (skip prefetch/ring slots - none in
+     this config); (LRU mode would need last_use[] - not modelled yet)
+  3. held = #{e in wanted : slots[e] >= 0}; taken=0
+  4. for e in set order (admission `set` array): if held+taken >= set_size: break;
+     if slots[e] >= 0: continue; if free_count == 0: break;
+     slots[e] = free_slots[--free_count]; ++taken
+  5. placement[e] = slots[e] >= 0 ? slots[e] : kExpertPlacementAbsent
+  then `ops::moe_expand_expert_placements` (device kernel, exists) -> offsets/mask/host_flags;
+  the and3/masked GEMM reads the fresh mask/offsets as today.
+Requirements to wire it (why this is not yet a 20-line change):
+  - seed/snapshot the per-bank free list: ExpertCache has no public free-list API (only
+    expert_slot(bank, expert) via split_expert_slot); needs free_slots_snapshot(bank)/restore.
+  - host bookkeeping must stay coherent: layout_generation/bank_generation/step_gen/hot_gen bumps,
+    `required`/upload queue for newly seated experts (bytes still uploaded host-async: the newly
+    admitted expert's slot is not ready until its bytes arrive - host would need to fetch the
+    wanted list from device or be told the slots), run.placement_published/offsets_device writes.
+  - `set_resident`'s changed/hot_changed shortcut and place_window/decode_pinned branches must be
+    mirrored (they decide whether anything moves at all).
+Next step: implement (a) free-list snapshot accessors, (b) the kernel + shadow check against a
+host replay (same approach as the admission check), then (c) switch placement/expand to the
+device result and re-test 12-new/64-token state & tokens.

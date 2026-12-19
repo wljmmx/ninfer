@@ -374,6 +374,10 @@ public:
     [[nodiscard]] std::span<const std::uint32_t> split_set_host(ExpertMatrixRole role) const {
         return static_set_[split_index(role)];
     }
+    // Diagnostic: current pool slot of an expert (nullopt when absent). Used to evaluate whether
+    // the static_placement seat assignment is a fixed function of the set order.
+    [[nodiscard]] std::optional<std::uint32_t> split_expert_slot(ExpertMatrixRole role,
+                                                                 std::uint32_t expert) const;
     [[nodiscard]] const void* split_offsets_device(ExpertMatrixRole role) const {
         const auto& bank = split_[split_index(role)];
         return bank.offsets_device ? bank.offsets_device->p : nullptr;
