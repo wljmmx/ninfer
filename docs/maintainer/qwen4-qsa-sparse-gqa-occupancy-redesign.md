@@ -1580,3 +1580,11 @@ From STAGE_TIMING forced CPU: host_submit150–158ms/token vs compute~13ms. Door
 - Entry point: replace the synchronous `split_host_routed_ffn(...)` at ffn.cpp:2469 for the
   CPU-route path with doorbell publish/wait; keep current synchronous path for FORCE tests.
 - After first working non-graph doorbell, validate 24-id/PPL, then enable graph capture.
+
+## 95. 09:34 NINFER_CPU_TEAM_ACTIVE=1 does not remove the CPU-path host overhead
+
+- With optimized gate_dot_split split CPU, FORCE=2/8 and CPU team kept active:
+  - FORCE=2: decode29.1 (vs29.7 without) — no gain
+  - FORCE=8: decode7.4 (vs8.4) — no gain
+- So the ~140ms host_submit is not simply per-layer worker wake latency; it is the CPU half's
+  full per-layer machinery/copies/joins. Strata's doorbell overlap remains the required path.
