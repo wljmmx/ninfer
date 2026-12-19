@@ -378,6 +378,14 @@ public:
     // the static_placement seat assignment is a fixed function of the set order.
     [[nodiscard]] std::optional<std::uint32_t> split_expert_slot(ExpertMatrixRole role,
                                                                  std::uint32_t expert) const;
+    // Graph-native pool-seat prototype (NINFER_POOL_SEAT): one run's seat state for seeding a
+    // device shadow: expert -> slot (-1 absent, count_ entries) and the per-bank free list (LIFO).
+    bool split_seat_snapshot(ExpertMatrixRole role, std::vector<std::int32_t>& slots,
+                             std::vector<std::uint32_t>& free_list) const;
+    // After a device seat kernel wrote this run's placement word, regenerate its offsets/mask
+    // tables on the device (same call publish_split_run's changed branch makes).
+    void expand_split_from_device(ExpertMatrixRole role, const std::uint32_t* placement_device,
+                                  cudaStream_t stream);
     [[nodiscard]] const void* split_offsets_device(ExpertMatrixRole role) const {
         const auto& bank = split_[split_index(role)];
         return bank.offsets_device ? bank.offsets_device->p : nullptr;

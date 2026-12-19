@@ -945,6 +945,28 @@ std::optional<std::uint32_t> ExpertStream::split_expert_slot(ExpertMatrixRole ro
     return cache_->expert_slot(split_[split_index(role)].bank, expert);
 }
 
+bool ExpertStream::split_seat_snapshot(ExpertMatrixRole role, std::vector<std::int32_t>& slots,
+                                       std::vector<std::uint32_t>& free_list) const {
+    if (!split_banks_ || cache_ == nullptr) { return false; }
+    slots.assign(static_cast<std::size_t>(count_), -1);
+    cache_->snapshot_seat_state(split_[split_index(role)].bank, slots, free_list);
+    return true;
+}
+
+void ExpertStream::expand_split_from_device(ExpertMatrixRole role,
+                                            const std::uint32_t* placement_device,
+                                            cudaStream_t stream) {
+    auto& run = split_[split_index(role)];
+    ops::moe_expand_expert_placements(
+        placement_device, static_cast<int>(count_), cache_->slot_stride(run.bank),
+        cache_->slot_bias(run.bank), run.host_leg ? host_->stride_of_bank(run.bank) : 0,
+        run.host_leg ? host_slot_offset_table() : nullptr,
+        static_cast<std::uint64_t*>(run.offsets_device->p),
+        static_cast<std::int32_t*>(run.mask_device->p),
+        run.host_leg ? static_cast<std::uint64_t*>(run.host_offsets_device->p) : nullptr,
+        run.host_leg ? static_cast<std::int32_t*>(run.host_flags_device->p) : nullptr, stream);
+}
+
 std::uint32_t ExpertStream::spill_slots(std::uint32_t capacity) const noexcept {
     // Still a fixed eight, and the measurement below says why: on the 35B at a 12 GiB pool the
     // measured p99 of a decode step's churn against the previous set is exactly eight - one token's

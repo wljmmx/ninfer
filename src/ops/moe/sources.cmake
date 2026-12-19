@@ -8,6 +8,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/kernels/cuda/routing/route.cu"
   "${CMAKE_CURRENT_LIST_DIR}/kernels/cuda/host_handoff.cu"
   "${CMAKE_CURRENT_LIST_DIR}/kernels/cuda/pool_admit.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/kernels/cuda/pool_seat.cu"
   "${CMAKE_CURRENT_LIST_DIR}/kernels/cuda/expert_table.cu"
   "${CMAKE_CURRENT_LIST_DIR}/kernels/cuda/route_slots.cu"
   "${CMAKE_CURRENT_LIST_DIR}/kernels/cuda/prefetch_select.cu"
@@ -43,4 +44,5 @@ target_sources(ninfer_nvfp4_non_rdc PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/kernels/cuda/block_scaled/nvfp4/launch.cu"
   "${CMAKE_CURRENT_LIST_DIR}/kernels/cuda/block_scaled/fp8/launch.cu"
 )
+
 

@@ -436,6 +436,15 @@ void prepare(std::span<const ExpertCacheKey> required, cudaStream_t stream = nul
     [[nodiscard]] std::optional<std::uint32_t> expert_slot(std::uint32_t bank,
                                                            std::uint32_t expert) const noexcept;
 
+    // Graph-native pool-seat prototype (NINFER_POOL_SEAT): snapshot / restore one bank's seat
+    // state for a device-side shadow: expert -> slot (-1 absent) and the per-bank free list in
+    // its LIFO order (back() is popped first by set_resident_experts). Read-only host helpers;
+    // the restore is for re-seeding a shadow, not for production.
+    void snapshot_seat_state(std::uint32_t bank, std::span<std::int32_t> slots,
+                             std::vector<std::uint32_t>& free_list) const;
+    void restore_seat_state(std::uint32_t bank, std::span<const std::int32_t> slots,
+                            std::span<const std::uint32_t> free_list);
+
     // port (sm_89): true when the pool can hold every bank's whole layer at the same time, so no
     // layer ever evicts another and the resident set is fixed for the pool's lifetime. That is the
     // only configuration a captured decode graph can use: replay does not run the host code that

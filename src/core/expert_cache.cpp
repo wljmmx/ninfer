@@ -5877,6 +5877,38 @@ std::optional<std::uint32_t> ExpertCache::expert_slot(std::uint32_t bank,
     return slot;
 }
 
+void ExpertCache::snapshot_seat_state(std::uint32_t bank, std::span<std::int32_t> slots,
+                                      std::vector<std::uint32_t>& free_list) const {
+    std::fill(slots.begin(), slots.end(), std::int32_t{-1});
+    free_list.clear();
+    if (impl_ == nullptr || bank >= impl_->slot_of.size()) { return; }
+    const auto& row = impl_->slot_of[bank];
+    for (std::size_t expert = 0; expert < slots.size() && expert < row.size(); ++expert) {
+        if (row[expert] != kAbsentSlot) { slots[expert] = static_cast<std::int32_t>(row[expert]); }
+    }
+    if (impl_->per_bank_layout) {
+        if (bank < impl_->bank_free.size()) { free_list = impl_->bank_free[bank]; }
+    } else {
+        free_list = impl_->free_slots;
+    }
+}
+
+void ExpertCache::restore_seat_state(std::uint32_t bank, std::span<const std::int32_t> slots,
+                                     std::span<const std::uint32_t> free_list) {
+    if (impl_ == nullptr || bank >= impl_->slot_of.size()) { return; }
+    auto& row = impl_->slot_of[bank];
+    for (std::size_t expert = 0; expert < slots.size() && expert < row.size(); ++expert) {
+        row[expert] = slots[expert] < 0 ? kAbsentSlot : static_cast<std::uint32_t>(slots[expert]);
+    }
+    if (impl_->per_bank_layout) {
+        if (bank < impl_->bank_free.size()) {
+            impl_->bank_free[bank].assign(free_list.begin(), free_list.end());
+        }
+    } else {
+        impl_->free_slots.assign(free_list.begin(), free_list.end());
+    }
+}
+
 ExpertCacheProgress ExpertCache::progress(cudaStream_t stream) {
     if (stream == nullptr) { stream = impl_->upload_stream; }
     const auto timing_begin = std::chrono::steady_clock::now();

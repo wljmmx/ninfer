@@ -27,4 +27,24 @@ struct MoePoolAdmitState {
 void moe_pool_admit(const MoePoolAdmitState& state, const std::int32_t* route_ids, int values,
                     int count, int capacity, int max_ids, cudaStream_t stream);
 
+// Graph-native pool-seat prototype (NINFER_POOL_SEAT): device-side version of the slot assignment
+// half of ExpertCache::Impl::set_resident for the static_placement admission form (default
+// kResidencyHot: evict by ascending expert, per-bank LIFO free list). The admission kernel has
+// already produced the route-driven set (set/set_size/chosen); this kernel turns that set into
+// pool slots and the placement word the expansion kernel reads.
+struct MoePoolSeatState {
+    const std::uint32_t* set;      // [count] wanted set in set order
+    const std::uint8_t* chosen;    // [count] membership
+    const std::uint32_t* set_size; // [1]
+    std::int32_t* slots;           // [count] expert -> slot, -1 absent (in/out)
+    std::uint32_t* free_slots;     // [free_capacity] per-bank LIFO free list (in/out)
+    std::uint32_t* free_count;     // [1] (in/out)
+    std::uint32_t* placement;      // [count] out: slot id or kPoolAdmitAbsentSlot
+    std::uint32_t count;
+    std::uint32_t free_capacity;
+};
+inline constexpr std::uint32_t kPoolAdmitAbsentSlot = 0xffffffffu;
+
+void moe_pool_seat(const MoePoolSeatState& state, cudaStream_t stream);
+
 } // namespace ninfer::ops

@@ -3196,3 +3196,42 @@ Requirements to wire it (why this is not yet a 20-line change):
 Next step: implement (a) free-list snapshot accessors, (b) the kernel + shadow check against a
 host replay (same approach as the admission check), then (c) switch placement/expand to the
 device result and re-test 12-new/64-token state & tokens.
+
+## 134. 22:05 device seat/free-list kernel (NINFER_POOL_SEAT): snapshot/restore accessors, kernel + shadow replay 0 mismatch; with device mask the token trace is still unchanged -> mask was not the (only) cause, upload is the next gap
+
+Implemented (env-gated `NINFER_POOL_SEAT=1` on top of NINFER_POOL_ADMIT=1 + graph-doorbell):
+- ExpertCache: `snapshot_seat_state(bank, slots, free_list)` / `restore_seat_state(...)` (expert->slot,
+  per-bank LIFO free list). ExpertStream: `split_seat_snapshot(role, slots, free_list)`,
+  `expand_split_from_device(role, placement_device, stream)` (same
+  ops::moe_expand_expert_placements call publish_split_run makes).
+- `include/ninfer/ops/moe_pool_admit.h` + `src/ops/moe/kernels/cuda/pool_seat.cu`
+  (`moe_pool_seat`): one thread per run mirrors the kResidencyHot path of
+  ExpertCache::Impl::set_resident: missing = wanted without slot; if free list short -> evict
+  experts not in `chosen` in ascending expert order pushing slots to the free list; held/taken;
+  walk the wanted `set` in order popping free_list.back(); write placement[e] = slot / absent.
+- ffn.cpp: the AdmitLayer device buffer now also holds per-run slots[count], placement[count],
+  free_slots[2048], free_count; admit_seed snapshots slots+free list (host) into device and into
+  the shadow; admit_launch (after the admission kernel) runs moe_pool_seat + expand per run when
+  NINFER_POOL_SEAT is set. admit_check adds a host replay of the seat rule over the shadow
+  (`[poolseat-check] checked/failed`, plus per-field mismatch print).
+- decode.cpp `NINFER_POOL_SEAT_ALLGPU=1` experiment: fill the captured CPU-service addressable
+  mask to all ones so the service computes nothing (the service mask is the capture-time host
+  mask and cannot see device seat state); the device mask (from the device placement) decides.
+
+Results (graph-doorbell, 12 new, no-policy, 4000 chars):
+- `[pooladmit-check] failed=0`, `[poolseat-check] failed=0` through all graph steps
+  (checked 40, 80, ... per 40 run-checks, 120 per step) -> device seat matches the host shadow
+  replay bit-exactly (slots, free list, placement).
+- Token trace is **still the old one**: step9 = 279 (baseline 579), hash `ff8dcaeceb...` 48 chars,
+  both with NINFER_POOL_SEAT and with NINFER_POOL_SEAT_ALLGPU (service empty). Same state hash
+  sequence as before (step2 848ec279 ...).
+- Interpretation: with the device mask/placement freshly generated from the device seat state
+  the trace does not move -> the dynamic addressable mask was NOT the (only) cause of the
+  graph-vs-eager drift. Remaining suspect #1: **upload** - set_resident only assigns slots; the
+  newly admitted expert's bytes are put there by the host upload pump (`required`/pump_uploads),
+  which the graph path never runs; the GPU would read the evicted expert's bytes in that slot.
+  (Cost note: 3 admission + 3 seat + 3 expand single-thread kernel launches per layer in the
+  captured body - decode 2.2-2.4 s per 12 new vs 2.2 before, ~neutral.)
+Next: wire the upload step (host async; wanted list from device or device-driven keys), and
+re-verify against the baseline state/token; also re-check whether mask/placement equality to the
+eager path holds after seat (compare device mask readback to the baseline ensure mask 208/206).

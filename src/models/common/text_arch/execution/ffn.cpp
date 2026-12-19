@@ -1723,7 +1723,13 @@ public:
         std::uint32_t* size = nullptr;
         std::uint8_t* chosen = nullptr;
         std::int32_t* ids = nullptr;
+        // Graph-native pool-seat prototype (NINFER_POOL_SEAT): seat state beside the admission state.
+        std::int32_t* slots = nullptr;       // [count] expert -> slot, -1 absent
+        std::uint32_t* placement = nullptr;  // [count] output of moe_pool_seat
+        std::uint32_t* free_slots = nullptr; // [free_capacity] per-bank LIFO free list
+        std::uint32_t* free_count = nullptr; // [1]
         std::uint32_t capacity = 0;
+        std::uint32_t free_capacity = 0;
     };
     struct AdmitLayer {
         std::unique_ptr<DeviceBuffer> buffer;
@@ -1732,11 +1738,14 @@ public:
         std::uint32_t max_ids = 32;
         std::uint32_t last_values = 0;
         bool valid = false;
+        bool seat_valid = false;
     };
     struct AdmitShadow {
         std::array<std::vector<std::uint32_t>, 3> set;
         std::array<std::vector<std::uint8_t>, 3> chosen;
         std::array<std::vector<std::uint32_t>, 3> capacity;
+        std::array<std::vector<std::int32_t>, 3> slots;
+        std::array<std::vector<std::uint32_t>, 3> free_slots;
     };
 
     // Host, outside capture. Called from the eager split branch after ensure_split has installed
@@ -1753,11 +1762,17 @@ public:
             admit_layers_.resize(layer + 1);
             admit_shadow_.resize(layer + 1);
         }
+        const std::uint32_t kFreeCap = 2048;
         const std::size_t set_bytes = static_cast<std::size_t>(count) * sizeof(std::uint32_t);
         const std::size_t size_off = set_bytes;
         const std::size_t chosen_off = size_off + 16;
         const std::size_t ids_off = (chosen_off + count + 15) & ~std::size_t{15};
-        const std::size_t run_bytes = (ids_off + max_ids * 4 + 15) & ~std::size_t{15};
+        const std::size_t slots_off = (ids_off + max_ids * 4 + 15) & ~std::size_t{15};
+        const std::size_t placement_off = (slots_off + count * 4 + 15) & ~std::size_t{15};
+        const std::size_t free_count_off = (placement_off + count * 4 + 15) & ~std::size_t{15};
+        const std::size_t free_slots_off = (free_count_off + 16 + 15) & ~std::size_t{15};
+        const std::size_t run_bytes =
+            (free_slots_off + static_cast<std::size_t>(kFreeCap) * 4 + 15) & ~std::size_t{15};
         const std::size_t total = run_bytes * 3;
         auto& entry = admit_layers_[layer];
         if (!entry || entry->buffer == nullptr || entry->buffer->bytes < total ||
@@ -1773,9 +1788,17 @@ public:
                 entry->runs[r].size = reinterpret_cast<std::uint32_t*>(run + size_off);
                 entry->runs[r].chosen = run + chosen_off;
                 entry->runs[r].ids = reinterpret_cast<std::int32_t*>(run + ids_off);
+                entry->runs[r].slots = reinterpret_cast<std::int32_t*>(run + slots_off);
+                entry->runs[r].placement = reinterpret_cast<std::uint32_t*>(run + placement_off);
+                entry->runs[r].free_slots =
+                    reinterpret_cast<std::uint32_t*>(run + free_slots_off);
+                entry->runs[r].free_count =
+                    reinterpret_cast<std::uint32_t*>(run + free_count_off);
+                entry->runs[r].free_capacity = kFreeCap;
             }
         }
         bool valid = true;
+        bool seat_valid = true;
         std::vector<std::uint8_t> staging(run_bytes, 0);
         for (int r = 0; r < 3; ++r) {
             const auto host_set = stream.split_set_host(kRoles[r]);
@@ -1797,10 +1820,35 @@ public:
                 }
             }
             shadow.capacity[r] = {capacity};
+            // Seat state (NINFER_POOL_SEAT): expert->slot + the per-bank LIFO free list.
+            std::vector<std::int32_t> host_slots;
+            std::vector<std::uint32_t> host_free;
+            if (!stream.split_seat_snapshot(kRoles[r], host_slots, host_free) ||
+                host_free.size() > kFreeCap) {
+                seat_valid = false;
+            } else {
+                std::memcpy(staging.data() + slots_off, host_slots.data(),
+                            std::size_t(count) * sizeof(std::int32_t));
+                for (std::uint32_t e = 0; e < static_cast<std::uint32_t>(count); ++e) {
+                    const std::uint32_t value =
+                        host_slots[e] >= 0 ? static_cast<std::uint32_t>(host_slots[e])
+                                           : ops::kPoolAdmitAbsentSlot;
+                    std::memcpy(staging.data() + placement_off + e * 4, &value, 4);
+                }
+                const auto free_count32 = static_cast<std::uint32_t>(host_free.size());
+                std::memcpy(staging.data() + free_count_off, &free_count32, 4);
+                if (!host_free.empty()) {
+                    std::memcpy(staging.data() + free_slots_off, host_free.data(),
+                                host_free.size() * 4);
+                }
+                shadow.slots[r] = host_slots;
+                shadow.free_slots[r] = host_free;
+            }
             core::copy_bytes(entry->runs[r].set, staging.data(), run_bytes,
                              core::TransferDirection::HostToDevice, nullptr);
         }
         entry->valid = valid;
+        entry->seat_valid = seat_valid && valid;
         (void)cudaStreamSynchronize(nullptr);
         if (std::getenv("NINFER_POOL_SEAT_PROBE") != nullptr) {
             // Evaluation: is the static_placement seat assignment a fixed mapping expert->slot?
@@ -1840,8 +1888,10 @@ public:
 
     // Called from the captured body: advance the per-run admission state with this step's route
     // ids. No host work, plain kernel node (capture-safe).
-    void admit_launch(std::uint32_t layer, const std::int32_t* ids, int values,
-                      cudaStream_t stream) {
+    void admit_launch(std::uint32_t layer, ExpertStream& expert_stream, const std::int32_t* ids,
+                      int values, cudaStream_t stream) {
+        static const ExpertMatrixRole kRoles[3] = {ExpertMatrixRole::Gate, ExpertMatrixRole::Up,
+                                                   ExpertMatrixRole::Down};
         if (layer >= admit_layers_.size()) { return; }
         auto& entry = admit_layers_[layer];
         if (!entry || !entry->valid || entry->buffer == nullptr) { return; }
@@ -1852,6 +1902,19 @@ public:
             ops::moe_pool_admit(state, ids, values, static_cast<int>(entry->count),
                                 static_cast<int>(entry->runs[r].capacity),
                                 static_cast<int>(entry->max_ids), stream);
+        }
+        if (std::getenv("NINFER_POOL_SEAT") != nullptr && entry->seat_valid) {
+            // Slot/free-list half: turn the new wanted set into pool slots, then regenerate the
+            // run's offsets/mask tables on the device (same expansion kernel publish_split_run
+            // calls). The masked GEMM/and3 read the fresh device mask after these nodes.
+            for (int r = 0; r < 3; ++r) {
+                const ops::MoePoolSeatState state{
+                    entry->runs[r].set,      entry->runs[r].chosen,     entry->runs[r].size,
+                    entry->runs[r].slots,    entry->runs[r].free_slots, entry->runs[r].free_count,
+                    entry->runs[r].placement, entry->count,              entry->runs[r].free_capacity};
+                ops::moe_pool_seat(state, stream);
+                expert_stream.expand_split_from_device(kRoles[r], entry->runs[r].placement, stream);
+            }
         }
     }
 
@@ -1941,6 +2004,91 @@ public:
                 }
                 shadow.set[r] = std::move(sim_set);
                 shadow.chosen[r] = std::move(sim_chosen);
+
+                if (entry->seat_valid && std::getenv("NINFER_POOL_SEAT") != nullptr) {
+                    std::vector<std::int32_t> host_slots(count, -1);
+                    std::vector<std::uint32_t> host_placement(count, 0);
+                    std::vector<std::uint32_t> host_free(entry->runs[r].free_capacity, 0);
+                    std::uint32_t host_free_count = 0;
+                    core::copy_bytes(host_slots.data(), entry->runs[r].slots, count * 4,
+                                     core::TransferDirection::DeviceToHost, stream);
+                    core::copy_bytes(host_placement.data(), entry->runs[r].placement, count * 4,
+                                     core::TransferDirection::DeviceToHost, stream);
+                    core::copy_bytes(host_free.data(), entry->runs[r].free_slots,
+                                     entry->runs[r].free_capacity * 4,
+                                     core::TransferDirection::DeviceToHost, stream);
+                    core::copy_bytes(&host_free_count, entry->runs[r].free_count, 4,
+                                     core::TransferDirection::DeviceToHost, stream);
+                    (void)cudaStreamSynchronize(stream);
+                    auto sim_slots = shadow.slots[r];
+                    auto sim_free = shadow.free_slots[r];
+                    const auto& final_set = shadow.set[r];
+                    const auto& final_chosen = shadow.chosen[r];
+                    std::uint32_t missing = 0;
+                    for (std::size_t i = 0; i < final_set.size(); ++i) {
+                        const auto e = final_set[i];
+                        if (e < count && sim_slots[e] < 0) { ++missing; }
+                    }
+                    if (sim_free.size() < missing) {
+                        std::uint32_t need = missing - static_cast<std::uint32_t>(sim_free.size());
+                        for (std::uint32_t e = 0; e < count && need > 0; ++e) {
+                            if (sim_slots[e] < 0 || final_chosen[e] != 0) { continue; }
+                            if (sim_free.size() >= entry->runs[r].free_capacity) { break; }
+                            sim_free.push_back(static_cast<std::uint32_t>(sim_slots[e]));
+                            sim_slots[e] = -1;
+                            --need;
+                        }
+                    }
+                    std::uint32_t held = 0;
+                    for (std::size_t i = 0; i < final_set.size(); ++i) {
+                        const auto e = final_set[i];
+                        if (e < count && sim_slots[e] >= 0) { ++held; }
+                    }
+                    std::uint32_t taken = 0;
+                    for (std::size_t i = 0; i < final_set.size(); ++i) {
+                        if (held + taken >= final_set.size()) { break; }
+                        const auto e = final_set[i];
+                        if (e >= count) { continue; }
+                        if (sim_slots[e] >= 0) { continue; }
+                        if (sim_free.empty()) { break; }
+                        sim_slots[e] = static_cast<std::int32_t>(sim_free.back());
+                        sim_free.pop_back();
+                        ++taken;
+                    }
+                    std::size_t seat_bad = 0;
+                    for (std::size_t e = 0; e < count; ++e) {
+                        if (host_slots[e] != sim_slots[e]) { ++seat_bad; }
+                        const std::uint32_t expected =
+                            sim_slots[e] >= 0 ? static_cast<std::uint32_t>(sim_slots[e])
+                                              : ops::kPoolAdmitAbsentSlot;
+                        if (host_placement[e] != expected) { ++seat_bad; }
+                    }
+                    if (host_free_count != sim_free.size()) {
+                        ++seat_bad;
+                    } else {
+                        for (std::size_t i = 0; i < host_free_count; ++i) {
+                            if (host_free[i] != sim_free[i]) { ++seat_bad; }
+                        }
+                    }
+                    static std::uint64_t seat_checked = 0, seat_failed = 0;
+                    ++seat_checked;
+                    if (seat_bad != 0 && seat_failed < 20) {
+                        ++seat_failed;
+                        std::fprintf(stderr,
+                                     "[poolseat-check] mismatch layer=%zu run=%d bad=%zu "
+                                     "dev_free=%u sim_free=%zu\n",
+                                     layer, r, seat_bad, host_free_count, sim_free.size());
+                        std::fflush(stderr);
+                    }
+                    if (seat_checked % 40 == 0) {
+                        std::fprintf(stderr, "[poolseat-check] checked=%llu failed=%llu\n",
+                                     static_cast<unsigned long long>(seat_checked),
+                                     static_cast<unsigned long long>(seat_failed));
+                        std::fflush(stderr);
+                    }
+                    shadow.slots[r] = std::move(sim_slots);
+                    shadow.free_slots[r] = std::move(sim_free);
+                }
             }
         }
     }
@@ -2898,10 +3046,17 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                     moe.stream->split_bank(models::text_arch::execution::ExpertMatrixRole::Gate),
                     moe.stream->split_bank(models::text_arch::execution::ExpertMatrixRole::Up),
                     moe.stream->split_bank(models::text_arch::execution::ExpertMatrixRole::Down)};
+                if (std::getenv("NINFER_POOL_SEAT_ALLGPU") != nullptr) {
+                    // Experiment: the captured CPU-service mask cannot see the device seat state
+                    // (job.mask is the capture-time addressable vector). Leave the CPU half empty
+                    // and let the device mask (regenerated from the device placement) decide what
+                    // the GPU computes.
+                    std::fill(addressable.begin(), addressable.end(), 1);
+                }
                 if (std::getenv("NINFER_POOL_ADMIT") != nullptr) {
                     CpuDoorbellRuntime::instance().admit_launch(
-                        banks[0], static_cast<const std::int32_t*>(routes.ids.data), top_k * columns,
-                        stream);
+                        banks[0], *moe.stream,
+                        static_cast<const std::int32_t*>(routes.ids.data), top_k * columns, stream);
                 }
                 auto ticket = CpuDoorbellRuntime::instance().begin_graph(
                     banks[0], hidden, residual, routes, routed, moe.stream->host(), banks, addressable);
