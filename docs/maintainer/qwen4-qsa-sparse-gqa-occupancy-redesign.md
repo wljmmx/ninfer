@@ -3356,3 +3356,24 @@ trace is still deterministic there.
 
 Still not done: slot-bytes == artifact probe (needs ExpertCache pool()+slot_offset()+stride
 address and an artifact-entry read via file_reader; not implemented).
+
+## 139. 23:35 race fixed: done_gen moved to its own cacheline; seat/upload now deterministic per k; bisect points at layer 3 (k=3 ok 1066, k=4 -> 369)
+
+Fix: the service wrote `mirror[1] = gen` (done_gen) into the SAME 64-byte line the device
+writes (`mirror[0]` gen + data): the host's dirty line writeback can clobber the device's gen
+update -> wait kernel can see an old gen/done pairing -> flaky step-2 tokens. `kSeatMirrorWords`
+is now 2608 with `kSeatMirrorDoneWord = 2576` (own cacheline); the wait kernel waits on
+`m + kSeatMirrorDoneWord`; the service writes done_gen there. (The doorbell flags already used
+the +64-byte split; the mirror did not.)
+
+After the fix, repeated runs of the same k are identical (k=5: 369 x2; k=10: 1066 x2; k=40:
+4777 x2; before: k=5 1066/369, k=10 4777/682, k=40 1066/4777) -> deterministic again.
+
+Deterministic bisect (4 new, step2 token; baseline 1066):
+k: 3->1066, 4->369, 5->369, 6->1066, 7->1066, 8->1066, 9->369, 10->1066, 40->4777.
+Non-monotonic token values (coincidental re-convergence), but the first flip is k=3 -> k=4:
+- layers 0..2 fine, adding layer 3 (0-based MoE layer index 3, gate bank 9, first QSA layer)
+  flips step2 to 369 -> **layer 3 is the first suspect**.
+Next: compare state hash after step2 for k=3 vs k=4 (state dump) to confirm layer 3;
+inspect its device seat/upload state (shadow vs host rule; uploaded keys; slot bytes);
+implement the slot-bytes == artifact probe (pool()+slot_offset()+stride, file_reader).

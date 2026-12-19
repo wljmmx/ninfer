@@ -1949,8 +1949,9 @@ public:
                         auto* const m =
                             mirrors + (layer_slot * 3 + static_cast<std::size_t>(r)) *
                                           kSeatMirrorWords;
-                        ops::moe_doorbell_graph_wait(reinterpret_cast<const void*>(m),
-                                                     reinterpret_cast<const void*>(m + 1), stream);
+                        ops::moe_doorbell_graph_wait(
+                            reinterpret_cast<const void*>(m),
+                            reinterpret_cast<const void*>(m + kSeatMirrorDoneWord), stream);
                     }
                 }
             }
@@ -2294,7 +2295,7 @@ private:
                 const std::size_t layer_slot = idx / 3;
                 const std::size_t run = idx % 3;
                 ExpertStream* const es = seat_upload_streams_[layer_slot];
-                if (es == nullptr) { m[1] = gen; continue; }
+                if (es == nullptr) { m[kSeatMirrorDoneWord] = gen; continue; }
                 try {
                     const auto* mslots = reinterpret_cast<const std::int32_t*>(m + 4 + 256);
                     const auto* mfree = m + 4 + 2 * 256;
@@ -2315,7 +2316,7 @@ private:
                     record_failure("pool upload service: unknown failure");
                 }
                 std::atomic_thread_fence(std::memory_order_release);
-                m[1] = gen; // done_gen
+                m[kSeatMirrorDoneWord] = gen; // done_gen, own cacheline
                 std::atomic_thread_fence(std::memory_order_seq_cst);
             }
             if (!worked) {
@@ -2567,7 +2568,12 @@ private:
     // NINFER_POOL_UPLOAD prototype: mapped seat mirrors for all 40 layers x 3 runs + upload thread.
     // Mirror words per (layer_slot, run): [0] gen (device), [1] done_gen (host), [2] set_size,
     // [3] free_count, set[256], slots[256] (i32), free_slots[2048].
-    static constexpr std::size_t kSeatMirrorWords = 4 + 2 * 256 + 2048;
+    // Layout: [0] gen (device), [2] set_size, [3] free_count, [4..) set/slots/free list;
+    // done_gen lives on its own cacheline at word 2576 - the host writes done_gen while the
+    // device writes gen/data in the first lines, and sharing a line let the host's writeback
+    // clobber the device's gen update (the nondeterministic step-2 flips).
+    static constexpr std::size_t kSeatMirrorWords = 2608;
+    static constexpr std::size_t kSeatMirrorDoneWord = 2576;
     static constexpr std::size_t kSeatMirrorCount = 40 * 3;
     MappedBuffer seat_mirror_;
     std::thread seat_upload_thread_;
