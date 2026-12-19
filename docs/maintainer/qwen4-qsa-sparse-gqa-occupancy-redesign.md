@@ -3026,3 +3026,40 @@ find which host-fill calls differ; (b) call the id-free parts of ensure_split's 
 well (split_host_targets_/host_->ensure are id-driven though); (c) reconsider whether the
 host-placement addressable mask is the real cause at all - the refreshed mask (232) didn't change
 step 2 state at all, so the mask difference may be a symptom rather than the cause.
+
+## 130. 21:10 host-tier slot snapshot probe: host_slots are ALL ABSENT (placed=0) in baseline AND graph - erratum to #128; the mask's extra ones are POOL residency, which ensure_split re-installs per step
+
+New diagnostics:
+- `ExpertStream::host_slot_snapshot(role)` (expert_stream.h) exposes `SplitRun::host_slots`.
+- decode.cpp before launch: `NINFER_HOST_SLOTS_DUMP=1` prints `[hostslots] placed=<n> hash=<fnv>` summed
+  over all 40 MoE streams' Gate runs (count of slots != 0xffffffff).
+- `[gdmask]` (after refresh, NINFER_MASK_COUNT=1) now also prints host_snapshot size/placed.
+
+Results (4000 chars, --no-vision, no-policy, 12 new; baseline all-eager vs graph-doorbell+refresh):
+- `[hostslots] placed=0 hash=2ff05d9b...` at EVERY step (14/14) in BOTH runs - the host tier
+  holds no seated expert for these banks during decode (host_slots all kAbsentSlot).
+- After refresh: `[gdmask] layer=0 ones=232 ... host_snapshot=256 host_placed=0`; other layers 188.
+  host_placed=0 => the 232 mask ones are NOT host placements.
+
+Erratum to #128: the baseline mask counts 208 (bank 0) / 206 (bank 3) / 188 (rest) are **pool
+residency** counts, not 188+host placements. The mask is `run.placement[expert] != absent`, and
+`run.placement` is built from `run.pool_slot = cache_->expert_slot(bank, expert)` (+ host slots
+when present). So the per-step mask dynamics come from the **pool's resident set changing**
+(baseline's ensure_split installs a per-step pool set via `cache_->set_resident_experts(wanted)`
+and the seat/window bookkeeping), not from host-tier fills.
+
+What this means for the fix:
+- `refresh_split_placement` only re-reads `cache_->expert_slot` (the pool as installed by the last
+  eager ensure) and the host snapshot; it cannot reproduce baseline's per-step pool installation,
+  which is the missing step. That is why refresh gave 232 (pool at that moment: 188 fixed? +44)
+  instead of baseline's 208/206 and changed nothing.
+- So the captured body needs, per step, the same **pool resident set / seat plan install** that
+  ensure_split does from the routes - not only a re-publication. Without ids the only per-step
+  input the graph has is the router's device ids (inside the captured body); the install decision
+  is currently host code in ensure_split (wanted[index], seat window, set_resident_experts), so
+  moving it into the service alone is insufficient (it also mutates the pool, not just the tier).
+- Recommendation: either (a) put the pool-install = f(routes) into the captured body as device
+  work (a bigger change: cache set_resident_experts + rebase + publish in-device), or (b) stop
+  chasing bit-exactness: the prototype's 12-new/64-token outputs are outside the baseline outcome
+  set, so the distribution-level gate also rejects it as-is. No performance claim changes
+  (99.6/107.9 tok/s); keep env-gated, default off.

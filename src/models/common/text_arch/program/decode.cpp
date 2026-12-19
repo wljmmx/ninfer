@@ -758,6 +758,24 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         // set (mask 188 pool-only -> 208/206 with host placements, and the set changes per step);
         // a replayed step calls no ensure. Re-run the id-free placement publication for every split
         // MoE layer here, outside the capture, right before the launch.
+        if (std::getenv("NINFER_HOST_SLOTS_DUMP") != nullptr) {
+            std::size_t placed = 0;
+            std::uint64_t slot_hash = 1469598103934665603ULL;
+            for (const auto& layer : parameters.text.layers) {
+                if (const auto* moe = std::get_if<execution::RoutedMoeParameters>(&layer.ffn);
+                    moe != nullptr && moe->split.has_value() && moe->stream != nullptr) {
+                    for (const auto slot : moe->stream->host_slot_snapshot(
+                             execution::ExpertMatrixRole::Gate)) {
+                        if (slot != 0xffffffffU) { ++placed; }
+                        slot_hash ^= static_cast<std::uint32_t>(slot);
+                        slot_hash *= 1099511628211ULL;
+                    }
+                }
+            }
+            std::fprintf(stderr, "[hostslots] placed=%zu hash=%016llx\n", placed,
+                         static_cast<unsigned long long>(slot_hash));
+            std::fflush(stderr);
+        }
         if (graph_doorbell_on && executable != nullptr) {
             std::size_t refreshed = 0;
             for (const auto& layer : parameters.text.layers) {
@@ -773,9 +791,18 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                             mask_hash ^= static_cast<std::uint32_t>(value);
                             mask_hash *= 1099511628211ULL;
                         }
-                        std::fprintf(stderr, "[gdmask] layer=%u ones=%d hash=%016llx\n",
+                        const auto host_slot_snapshot =
+                            moe->stream->host_slot_snapshot(execution::ExpertMatrixRole::Gate);
+                        std::size_t host_placed = 0;
+                        for (const auto slot : host_slot_snapshot) {
+                            if (slot != 0xffffffffU) { ++host_placed; }
+                        }
+                        std::fprintf(stderr,
+                                     "[gdmask] layer=%u ones=%d hash=%016llx host_snapshot=%zu "
+                                     "host_placed=%zu\n",
                                      moe->stream->split_bank(execution::ExpertMatrixRole::Gate),
-                                     ones, static_cast<unsigned long long>(mask_hash));
+                                     ones, static_cast<unsigned long long>(mask_hash),
+                                     host_slot_snapshot.size(), host_placed);
                     }
                     ++refreshed;
                 }

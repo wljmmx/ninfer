@@ -363,6 +363,11 @@ public:
     [[nodiscard]] std::span<const std::int32_t> split_mask_host(ExpertMatrixRole role) const {
         return split_[split_index(role)].mask;
     }
+    // Diagnostic: the host-tier slot snapshot of one run as of the last publish_split_run().
+    // kAbsentSlot (0xffffffff) = the tier does not hold that expert.
+    [[nodiscard]] std::span<const std::uint32_t> host_slot_snapshot(ExpertMatrixRole role) const {
+        return split_[split_index(role)].host_slots;
+    }
     [[nodiscard]] const void* split_offsets_device(ExpertMatrixRole role) const {
         const auto& bank = split_[split_index(role)];
         return bank.offsets_device ? bank.offsets_device->p : nullptr;
