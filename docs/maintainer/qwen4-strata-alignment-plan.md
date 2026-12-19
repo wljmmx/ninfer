@@ -1,0 +1,117 @@
+# Qwen4 q4native Strata 4f07a6b18 alignment plan (2026-12-19)
+
+This is the active implementation plan for the 24 GB RTX 4090 Qwen4-35B-A3B q4native work.
+Strata reference checkout: `H:/TeleAgentWorks/.temp/strata-official` at `4f07a6b18`
+(2026-12-16, 0.2.33, 2781 commits after the previous 0.1.71 snapshot). The detailed audit is in
+the maintainer session and `docs/maintainer/qwen4-qsa-sparse-gqa-occupancy-redesign.md` §59-144.
+
+## Baselines (do not regress)
+
+- canonical short-context benchmark: prefill 11,939.84, decode 182.10 tok/s.
+- best long-context prefill: 12k prompt 6.6k (1.8s), 95k prompt 2.7-2.9k (33-36s).
+  Recipe: profile seat fix (18f4df635), `NINFER_CPU_SPLIT_FAST=1`, `NINFER_EXPERT_PROFILE=...`,
+  `NINFER_EXPERT_HOST_ARENA_MB=19000`, `NINFER_PREFILL_HOST_FULL=1`,
+  `NINFER_PREFILL_FAST_SET=1`, `NINFER_HOST_FULL_PIN=1`, `NINFER_PREFILL_HOST_ALIAS=1`,
+  `NINFER_QSA_INDEX_LEAF_HOST=0`.
+- best decode: static learned profile + CPU_SPLIT_FAST ≈58 tok/s.
+- graph-doorbell prototype: token-exact after bd8abf131 but 54.7 vs 61.5 baseline, no gain.
+- release is not updated.
+
+## Root cause of the gap (Strata source facts)
+
+- Strata now represents a Q4S expert as **one blob** (`q4s_header.hpp:13-32`) and pins the full
+  header+body in one mapped pinned tier (`expert_source.cpp:7835-7894`).
+- Strata's tier is **built at load** (budget = MemAvailable - max(3GiB, RAM/10),
+  `generate.cpp:11682-11782`), profile-prioritized. CPU and GPU read the same bytes.
+- Strata profile is an initial ranking; default adaptive runs at **window boundaries**
+  (`generate.cpp:1290,1319,18035-18118`; gain1.5/swaps96), not per-layer host admission.
+- Strata decode dispatch publishes a GPU plan first (VRAM hit + PCIe sources/targets), lets the
+  GPU work, then starts CPU rows (`expert_source.cpp:5650-5869`).
+- Strata graph modes: all-resident zero-doorbell (`verify.cpp:1692-1727,4307-4340`), partial
+  device plan/hits (`1739-1753`), and host doorbell with independent flags for plan / PCIe DMA /
+  CPU rows plus shared-expert fork (`4372-4458`, `4192-4195`).
+- Strata 4090 default kernel stack is in `nv_defaults.cpp:140-174` (includes PREFILL CPU share
+  NT=32, MAX=6144); 83de's QSA INT8 p2/p2t optimizations are opt-in and cannot be dropped in
+  for our rk4v4 kernel.
+
+## What our implementation still does differently
+
+1. Per-token, graph-external `refresh_split_placement` + host scans 40x3x256 masks
+   (`ffn.cpp:3147-3220`, `decode.cpp:780-821`, `expert_stream.cpp:3838-4060`). Strata all-resident
+   has no such work.
+2. Captured body still runs admission/seat/free-list/upload/mirror per layer
+   (`ffn.cpp:1714-1962`, `2280-2346`); Strata changes residency only at window boundaries, never
+   inside the graph.
+3. Three banks (gate/up/down) have separate slots/masks; a half-resident expert falls back to
+   CPU, wasting the other banks' slots (`ffn.cpp:3692-3695`).
+4. Pinned host tier is not the default GPU path (`expert_stream.cpp:6874-6880`); doorbell does
+   synchronous host->ensure inside the service thread (`ffn.cpp:2500-2506`).
+5. Doorbell wait blocks the shared expert: signal -> wait -> merge -> shared
+   (`ffn.cpp:3218-3219`, `3888-3930`); no shared fork, no wait+copy fusion, no hit-in-combine.
+6. Service thread per-layer copies `Job`, rebuilds masks with vector<bool>, allocates scratch
+   (`ffn.cpp:2256,2485-2497,2519`).
+7. Static seat partition + per-layer `moe_pool_admit` fight each other; Strata uses calibrated
+   ranking plus window-level adaptive.
+8. Prefill chooses host-full vs GPU, not Strata's per-expert/token CPU share (NT32/6144).
+
+## Implementation order (each step: env-gated, default unchanged, correctness first, measure,
+## commit, append a section to qwen4-qsa-sparse-gqa-occupancy-redesign.md)
+
+### P0-0 Diagnostics (this turn)
+- Run baseline with all prototype envs off; measure `[stage]`, coverage, `refresh_split_placement`,
+  all-resident coverage and host_submit. Save logs and record numbers.
+
+### P0-1 Zero-doorbell all-resident captured body
+- If the decode resident set covers all routed experts for the window (static learned profile
+  decode path), capture a body with **no host placement refresh, no signal/wait, no mapped
+  merge**, just `routed_swiglu(MaskOnes, AddResidual, residual)` like the existing missing==0
+  branch. Keep the graph-doorbell prototype behind its env.
+- Acceptance: 64-token greedy identical; decode >= baseline (target >100 if ring overhead gone);
+  graph captured with no per-layer wait.
+
+### P0-2 Whole-expert / single-slot residency
+- Make gate/up/down seat decisions one transaction per (layer,expert), keys `(layer,expert)`.
+- Minimum: no half-resident expert; common variable-size allocator or same-transaction upload.
+- Acceptance: same VRAM covers more routed experts; no fallback due to partial bank.
+
+### P0-3 Pinned host tier default + PCIe lane
+- Build tier at load from calibrated profile (budget rule above); GPU may read mapped tier or
+  DMA staging; CPU reads the same bytes. Auto pcie share (0.5-1.0 sweep), not forced 1.
+- Acceptance: >90% tier-resident misses usable by GPU; CPU only remainder; A/B decode gain.
+
+### P1-1 Multi-stage concurrency
+- Fork shared expert to another stream after publishing doorbell; PLE gather overlap; fuse
+  wait+copy and hit add into combine; independent PCIe flag.
+
+### P1-2 Service zero-alloc / prefetch / pool parallelism
+- Preallocated immutable per-(layer,slot) jobs, generation-based seen stamps, persistent small
+  decode scratch; asynchronous source prefetch; expert×token jobs for whole CPU pool.
+
+### P1-3 Profile/adaptive
+- Use calibrated STRP profile; window-boundary adaptive (gain1.5/swaps96, decay); static seat
+  partition only as A/B.
+
+### P1-4 Prefill CPU share
+- Per-expert/token share (NT32/MAX6144) with init-time pinned staging and measured CPU vs GPU
+  costs; A/B TTFT. Keep host-full path available.
+
+### P2 QSA/KV
+- Verify host-tier window covers long context; evaluate INT8 p2/p2t or rewrite split2/cp.async/
+  coalesced QKPV for rk4v4. Do not directly apply INT8 kernels.
+
+### Final
+- 24-id/PPL gates, controller auto/performance/stable/loop unchanged, VRAM safety, release.
+
+## Immediate measurement recipe (baseline, prototype envs OFF)
+
+```
+python .temp/qsa_stream/run_wave.py --name p0base --lanes 1 --chars 40000 --max-new 64 \
+  --max-context 262144 --max-concurrency 4 --prefill-chunk 1024 --timeout 180 \
+  --ready-timeout 120 --no-wddm-budget --arg=--spec --arg=none --arg=--draft-tokens --arg=0 \
+  --env NINFER_CPU_SPLIT_FAST=1 \
+  --env NINFER_EXPERT_PROFILE=H:/TeleAgentWorks/ninfer-4090-port/ninfer/.temp/qsa_stream/q4_expert_profile.bin
+```
+
+Optional timing envs: `NINFER_STAGE_TIMING=1 NINFER_SPLIT_TIMING=1 NINFER_FFN_SPLIT=1`
+(and for graph work `NINFER_O1_DEBUG=1`). All `*_DOORBELL_GRAPH`, `POOL_ADMIT`, `POOL_SEAT`,
+`POOL_UPLOAD` must be OFF for the real baseline.
