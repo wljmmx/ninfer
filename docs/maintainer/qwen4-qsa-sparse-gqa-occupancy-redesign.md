@@ -2458,3 +2458,63 @@ the 40 layers. 12k prompt, baseline-after-109 (before the leaf change):
   sparse-GQA prefill geometry/split/shape tuning or a bigger visible window policy - not the
   expert tier.
 - Defaults untouched (every new switch is env-gated); no release.
+
+## 118. 16:40 prefill round 3: first-chunk spill cost is not host-route mass; 95k mixer is QSA gqa
+
+Round-3 goal was the last ~90 ms at 12k (chunk 0 `ffn` 315 ms vs 108-115 steady) and the 95k QSA
+mixer. **No new performance win was landed**; the round produced the controls below. The best
+recipe stays section 117 (`NINFER_QSA_INDEX_LEAF_HOST=0` on the section-109 set): 12k 1.8 s /
+6.6k, 95k 33-36 s / 2.7-2.9k. All experiments are `run_wave.py` (40k or 320k chars, max-new 4)
+with that recipe; code changes were reverted (docs only commit).
+
+### 12k chunk-0: what was tried, what it did
+
+| arm | chunk0 ffn | TTFT | outcome |
+|---|---|---|---|
+| leafdev recipe (control) | 315 ms | 1.8 s | baseline of this round |
+| `NINFER_EXPERT_RING=1` (existing streaming ring) | 313.9 | 1.8 s | no effect; the ring is not armed by this env alone |
+| frequency-ordered seating (new, reverted) | 315.8 | 1.8 s | `[split] host_routes` 37.0 -> **13.0** of 16384, ffn unchanged |
+| `NINFER_PREFILL_SKIP_INSTALL=1` (keep decode core, alias the complement) | 1208 | 7.5 s | host alias for ~60 experts/layer is ~10x slower than upload |
+| alias off on the first chunk only (new, reverted) | 425.8 | 2.0 s | CPU half for the spill is worse than the alias |
+| expert pool 17200 MiB (22800 slots = 190/bank) | - | 1.8 s | **rejected**: greedy text flips ("The user gives..." vs baseline) |
+| no alias anywhere | 183.3 | 2.4 s | steady chunks pay CPU half (129-204 ms ffn) |
+
+- The key negative: cutting the spilled *route mass* 37 -> 13 with a frequency order did not move
+  chunk0's ffn (315.8 vs 315.2). So the ~205 ms excess is not proportional to host-routed values;
+  the eight layers whose wanted set exceeds 188/bank pay a per-layer fixed cost (consistent with
+  the host-plane table path / install of a spill layer), while pool 18000 removes the spill and
+  drops chunk0 ffn to 109 ms (but changes the greedy output - section 117). `NINFER_UPLOAD_TIMING`
+  reports `collect=0.014 ms/call`, `mb=3.3 per uploading call`, `prepare` 0.01 ms and `wait`
+  1.06 ms per layer; that does not reconcile cleanly with `[split] upload`'s `uploaded=180,
+  bytes=119 MB` (which is computed from the required keys without a ready offset), so whether
+  the 4.8 GB is real copy volume or a would-be count needs its own counter. Upload overlap is
+  therefore not proven to be the missing 90 ms either.
+- Every pool-size change tried (17200/18000/19000) either flips the 64-token greedy text or hits
+  the WDDM slow state; a placement-preserving fix for the spill layers has to be inside that
+  path (e.g. avoid the host-plane expansion for a handful of experts), not a capacity knob.
+
+### 95k mixer after leafdev: QSA **gqa** grows, idx is flat
+
+`NINFER_QSA_OP_TIMING=1` on the 320k-char prompt (95,594 tokens), grouped by 10-QSA-layer
+chunks (per QSA layer, GPU ms):
+
+| group (~context) | prep | idx | **gqa** | total |
+|---|---|---|---|---|
+| 0 (2k) | 0.36 | 0.54 | 3.27 | 4.19 |
+| 4 (~10k) | 0.38 | 2.09 | 5.09 | 7.57 |
+| 15 (~32k) | 0.51 | 2.12 | 5.14 | 7.78 |
+| 17 (~36k) | 0.35 | 2.04 | 22.37 | 24.77 |
+| 25 (~52k) | 0.35 | 1.96 | 63.77 | 66.09 |
+| 35 (~73k) | 0.36 | 2.62 | 80.84 | 83.82 |
+| 45 (~94k) | 0.38 | 2.59 | 89.87 | 92.84 |
+
+- After leaf-device, idx is flat (~2.0-2.6 ms/QSA layer, a step at ~10k then constant) and the
+  whole remaining growth is **gqa** (3.3 -> 90 ms/QSA layer, linear in context). The mixer is
+  the QSA sparse-GQA kernel walking the growing selected support.
+- `NINFER_QSA_PREFILL_SPLITS=4` at 95k: TTFT **31.9 s** vs 33.4-36.0 s (about 8-12% faster) - but
+  the 64-token greedy text changes ("We need to figure out..." against baseline "The user has
+  given..."), so it is a numeric-contract break and is rejected. splits=2 at 12k was neutral
+  (1.9 s). No correctness-preserving sparse-GQA knob was found in this round; next would be a
+  shape/geometry change inside the gqa kernel that keeps the merge order, not NINFER_QSA_* splits.
+- Open items unchanged: 12k needs ~90 ms (fixed spill-layer cost in chunk0, above); 95k needs a
+  faster sparse-GQA gqa with the same arithmetic. No release, defaults untouched.
