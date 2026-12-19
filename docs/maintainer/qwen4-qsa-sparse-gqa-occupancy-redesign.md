@@ -1684,3 +1684,14 @@ From STAGE_TIMING forced CPU: host_submit150–158ms/token vs compute~13ms. Door
   tier/upload path; need ensure host tier addressing consistent), or fix the prefill CPU mask /
   fetch when seats installed. The decode-only option is simpler and matches the code comment that
   static sets only pay on decode.
+
+## 102. 10:10 static-seat prefill NaN persists with CPU policy off and merged prefill
+
+- NINFER_HOST_STATIC_SEATS default + profile:
+  - NINFER_CPU_PATH_POLICY=off: still fails layer31 prefill columns2048
+    `routed_swiglu CPU: invalid route ID or coefficient`
+  - `--force-merged` (PREFILL_BATCH_EXEC/ADMIT_FIRST): same `[cpu-route] t=154 j=0 id=31 coef=nan`
+- So static seats force the CPU path and the bad coefficient regardless of CPU policy/prefill
+  scheduling. Disabling static seats (NINFER_HOST_STATIC_SEATS=0) is the only pass so far.
+- Next needed: make static seats decode-only, or trace where the prefill fetch writes NaN for
+  t154 in the static-seat setup. No code change this round.
