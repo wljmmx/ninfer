@@ -3457,3 +3457,66 @@ artifact image includes a header not present in the slot, or slot_offset/index m
   NINFER_CPU_DOORBELL=1 NINFER_CPU_DOORBELL_GRAPH=1 NINFER_POOL_ADMIT=1 NINFER_POOL_SEAT=1
   NINFER_POOL_UPLOAD=1 NINFER_POOL_VERIFY=1 NINFER_O1_DEBUG=1, --cuda-graph, 4000 chars, 4 new,
   no-policy, profile.
+
+## 144. 01:05 bad-slotverify root cause: validation compared 1280 B of padding; the real upload gap was routed keys whose slot did not move - 12/64-new token traces now == baseline (decode 54.7 vs 61.5)
+
+### (1) "slotverify bad=2431" was a probe artifact
+
+- `validate_slot_bytes` memcmp'd the whole `entry_bytes` (`image_bytes`). An entry image is
+  chunks + 256-byte alignment gaps; for bank 3 gate `image_bytes=558336`, chunks cover 557056,
+  and the trailing 1280 B gap is padding. `read_entry_cached` writes chunks only, so the
+  zero-initialised reference has 0 there while the slot holds stale staging bytes. Probe print:
+  `[slotverify-detail] bank=3 expert=2 image_bytes=558336 chunks=2 covered_bytes=557056
+  first_diff=557056 in_chunk=0 next_chunk_at=558336`.
+- Fix: compare only the chunk ranges (the plan data); first_diff/got/ref still printed for real
+  mismatches. Rerun: `[slotverify] totals ok=3164 bad=0`. The earlier 736/2431 was NOT wrong
+  uploads. After chunk-only validation the 12-new trace still diverged (step9 279 vs 579), so
+  the hunt continued.
+
+### (2) Real bug: upload keys came only from the seat delta
+
+- After the eager rearm a seat whose slot did NOT move can still hold stale bytes: the eager
+  `set_resident` reassigns seats without uploading every one, and baseline `ensure_split`'s
+  `prepare(required_)` uploads this step's ROUTED keys every step. Probe (temporary env
+  `NINFER_POOL_VERIFY_UNCHANGED`, removed after use): `[slotverify-unchanged] bank=3
+  checked=184 bad=183` - most "unchanged" seats did not hold their expert's image.
+- Fix: the seat mirror now also carries the route ids the admit kernel saved (values count at
+  mirror word 2592, ids at 2624..2655; `kSeatMirrorWords` 2608 -> 2688; same fixed offsets for
+  all 120 regions). `seat_upload_loop` passes them to `split_seat_host_upload(...,
+  routed_ids, routed_values)`; the key list is changed-seat experts + routed ids; `prepare()`
+  counts ready ones as hits and uploads the rest. `restore_seat_state` now only touches entries
+  whose slot changed (same seat keeps its ready bit; previously every expert was cleared to
+  ready=false, which with the delta-only list skipped exactly the stale-but-unchanged routed
+  seats).
+- Addressable mask: with POOL_SEAT the device admission+seat places every routed expert, so
+  the frozen capture-time CPU mask would double-compute some routes (wanted>0, sum 91 over
+  200 calls observed) while the device mask computes all -> `addressable` is now all ones
+  whenever POOL_SEAT (same as the old NINFER_POOL_SEAT_ALLGPU experiment; that switch stays).
+  The CPU service is idle and the device mask is the only partition.
+- Completion: `seat_upload_loop` no longer `cudaStreamSynchronize`s per mirror in the normal
+  path: after `wait_for_progress` orders side_stream behind the turn events,
+  `ops::moe_doorbell_signal(done_device, gen, side_stream)` raises done_gen from the device
+  after the copies land (the verify path keeps the host sync). Everything remains env-gated
+  (POOL_UPLOAD / POOL_SEAT + the existing graph-doorbell envs); default path untouched.
+
+### Results (4000 chars, --no-vision, no-policy, profile, --cuda-graph)
+
+- slotverify on, 12-new: `[slotverify] totals ok=14328 bad=0` (all keys, including routed).
+- 12-new token trace == baseline exactly: 1156,1066,1018,1144,310,6851,680,1092,579,1602,4439,
+  13,561,1156 (step9 is 579 now, not 279).
+- 64-new: all 66 `[o1s]` steps (3 warmup + 63) identical to the eager baseline (token-by-token,
+  0 diff); wave reasoning string == baseline. decode **54.7 tok/s** vs baseline 61.5; prefill
+  650 vs 643 tok/s. (The old ~100 tok/s came from the broken delta-only uploads; with the
+  required routed-key uploads the graph is upload-bandwidth bound: ~250 MB/token at ~13 GB/s,
+  baseline ~233 MB/token at ~14 GB/s. Recovering the gap needs upload look-ahead; the graph
+  waits per layer because the mirror only advances when that layer's seat kernel runs.)
+- State dump: steps 1-3 now match the baseline exactly (497ac87f, 775c45ad, f0619a15); step 4
+  (first request step after prefill) still differs (92f8970c vs c585a70e) and later steps too,
+  although every token is identical. The pool/host state entering the prefill differs: host
+  `static_set_` only advances on eager `ensure_split()`, while capture warm-replays and graph
+  steps advance the device admission set; prefill's generic branch then starts from a different
+  slot table (e.g. layer 0 has 232 pool slots in graph vs 208 in baseline at step1). Tried
+  syncing host `static_set_` from the device set after capture warm replays and every graph
+  step (temporary NINFER_POOL_SYNC_SET): prefill aborts with "host static seats: routed expert
+  N has no seat in bank B" (the device set breaks the host static seat-plan complement), so
+  that path was removed. State-level exactness is still open; token-level correctness is fixed.

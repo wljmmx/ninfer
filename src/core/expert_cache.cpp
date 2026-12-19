@@ -5900,7 +5900,8 @@ void ExpertCache::invalidate_ready(std::uint32_t bank, std::uint32_t expert) noe
 }
 
 bool ExpertCache::validate_slot_bytes(std::uint32_t bank, std::uint32_t expert,
-                                      std::uint32_t slot) const {
+                                      std::uint32_t slot, std::size_t* first_diff,
+                                      std::uint8_t* got_byte, std::uint8_t* ref_byte) const {
     if (impl_ == nullptr || impl_->file_reader == nullptr || bank >= impl_->files.size()) {
         return false;
     }
@@ -5918,7 +5919,54 @@ bool ExpertCache::validate_slot_bytes(std::uint32_t bank, std::uint32_t expert,
         return false;
     }
     impl_->file_reader->read_entry_cached(entry, {reference.data(), reference.size()});
-    return std::memcmp(got.data(), reference.data(), bytes) == 0;
+    // The entry image is padded to 256 bytes between (and after) planes: read_entry_cached writes
+    // ONLY the chunk ranges (the gaps keep whatever the destination/staging buffer held), and the
+    // GEMMs address the planes by offset, never the padding. Comparing the whole image therefore
+    // reports every trailing 1280-byte alignment gap as a mismatch (all-zero reference vs stale
+    // staging bytes). Compare exactly the chunks the artifact and the uploader both define.
+    bool same = true;
+    std::size_t at = 0;
+    if (entry.chunks.empty()) {
+        same = std::memcmp(got.data(), reference.data(), bytes) == 0;
+        if (!same) {
+            while (at < bytes && got[at] == reference[at]) { ++at; }
+        }
+    } else {
+        for (const auto& chunk : entry.chunks) {
+            if (chunk.image_offset > bytes || chunk.bytes > bytes - chunk.image_offset) {
+                same = false;
+                at = 0;
+                break;
+            }
+            if (std::memcmp(got.data() + chunk.image_offset, reference.data() + chunk.image_offset,
+                            static_cast<std::size_t>(chunk.bytes)) != 0) {
+                same = false;
+                at = static_cast<std::size_t>(chunk.image_offset);
+                const std::size_t end = at + static_cast<std::size_t>(chunk.bytes);
+                while (at < end && got[at] == reference[at]) { ++at; }
+                break;
+            }
+        }
+    }
+    if (!same && (first_diff != nullptr || got_byte != nullptr || ref_byte != nullptr)) {
+        if (first_diff != nullptr) { *first_diff = at; }
+        if (got_byte != nullptr) { *got_byte = at < bytes ? std::to_integer<std::uint8_t>(got[at]) : 0; }
+        if (ref_byte != nullptr) { *ref_byte = at < bytes ? std::to_integer<std::uint8_t>(reference[at]) : 0; }
+    }
+    return same;
+}
+
+bool ExpertCache::entry_state(std::uint32_t bank, std::uint32_t expert,
+                              std::uint64_t& offset, bool& ready, bool& queued) const noexcept {
+    if (impl_ == nullptr || bank >= impl_->first.size() || bank >= impl_->slot_of.size() ||
+        expert >= impl_->slot_of[bank].size()) {
+        return false;
+    }
+    const auto& entry = impl_->entries[impl_->first[bank] + expert];
+    offset = entry.offset;
+    ready = entry.ready;
+    queued = entry.queued;
+    return true;
 }
 
 void ExpertCache::restore_seat_state(std::uint32_t bank, std::span<const std::int32_t> slots,
@@ -5926,13 +5974,20 @@ void ExpertCache::restore_seat_state(std::uint32_t bank, std::span<const std::in
     if (impl_ == nullptr || bank >= impl_->slot_of.size()) { return; }
     auto& row = impl_->slot_of[bank];
     for (std::size_t expert = 0; expert < slots.size() && expert < row.size(); ++expert) {
-        row[expert] = slots[expert] < 0 ? kAbsentSlot : static_cast<std::uint32_t>(slots[expert]);
+        const std::uint32_t next =
+            slots[expert] < 0 ? kAbsentSlot : static_cast<std::uint32_t>(slots[expert]);
+        if (row[expert] == next) {
+            // Same seat: keep the ready bit. The eager uploader leaves not-ready experts in place
+            // on purpose (they are uploaded when routed); clearing it for every expert here would
+            // either force a full re-upload or, with a delta-only key list, leave stale bytes.
+            continue;
+        }
+        row[expert] = next;
         // The uploader copies to entries[].offset (set by set_resident when it assigns a slot);
         // a restored device slot must update it too, or prepare() writes the right bytes into the
         // old slot's offset (the bad slotverify).
         auto& entry = impl_->entries[impl_->first[bank] + expert];
-        entry.offset = slots[expert] < 0 ? kAbsent
-                                         : impl_->slot_address(static_cast<std::uint32_t>(slots[expert]));
+        entry.offset = next == kAbsentSlot ? kAbsent : impl_->slot_address(next);
         entry.ready = false;
     }
     if (impl_->per_bank_layout) {

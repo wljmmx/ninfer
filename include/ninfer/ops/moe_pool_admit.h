@@ -52,9 +52,14 @@ void moe_pool_seat(const MoePoolSeatState& state, cudaStream_t stream);
 // (raised by the host upload service), [2]=set_size, [3]=free_count, then set[count] (u32),
 // slots[count] (i32), free_slots[free_capacity] (u32). Layout offsets: 4, 4+count,
 // 4+2*count.
+// NINFER_POOL_UPLOAD: beside the seat state the mirror also carries this step's routed ids and
+// their count, at fixed words 2624.. and 2592 in the caller's per-(layer,run) region, so the host
+// upload service can upload the routed keys that are not ready even when their slot did not move.
 void moe_pool_seat_publish_mirror(const std::uint32_t* set, const std::uint32_t* set_size,
                                   const std::int32_t* slots, const std::uint32_t* free_slots,
-                                  const std::uint32_t* free_count, std::uint32_t* mirror,
+                                  const std::uint32_t* free_count, const std::int32_t* ids,
+                                  int values, int max_ids, std::int32_t* mirror_ids,
+                                  std::uint32_t* mirror_values, std::uint32_t* mirror,
                                   std::uint32_t count, std::uint32_t free_capacity,
                                   cudaStream_t stream);
 

@@ -800,10 +800,12 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                         }
                         std::fprintf(stderr,
                                      "[gdmask] layer=%u ones=%d hash=%016llx host_snapshot=%zu "
-                                     "host_placed=%zu\n",
+                                     "host_placed=%zu pool_resident=%u\n",
                                      moe->stream->split_bank(execution::ExpertMatrixRole::Gate),
                                      ones, static_cast<unsigned long long>(mask_hash),
-                                     host_slot_snapshot.size(), host_placed);
+                                     host_slot_snapshot.size(), host_placed,
+                                     moe->stream->split_resident(
+                                         execution::ExpertMatrixRole::Gate));
                     }
                     ++refreshed;
                 }
@@ -845,6 +847,30 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         // admission rule over the shadow set from the device state + the ids the kernel saved.
         if (executable != nullptr && std::getenv("NINFER_POOL_ADMIT") != nullptr) {
             execution::graph_pool_admit_check(device.stream);
+        }
+        if (executable != nullptr && std::getenv("NINFER_POOL_MASK_READBACK") != nullptr) {
+            for (const auto& layer : parameters.text.layers) {
+                if (const auto* moe = std::get_if<execution::RoutedMoeParameters>(&layer.ffn);
+                    moe != nullptr && moe->split.has_value() && moe->stream != nullptr) {
+                    const void* mask_dev = moe->stream->split_mask_device(
+                        execution::ExpertMatrixRole::Gate);
+                    if (mask_dev == nullptr) { continue; }
+                    std::vector<std::int32_t> host(static_cast<std::size_t>(moe->stream->count()), 0);
+                    (void)cudaMemcpy(host.data(), mask_dev, host.size() * sizeof(std::int32_t),
+                                     cudaMemcpyDeviceToHost);
+                    int ones = 0;
+                    std::uint64_t mask_hash = 1469598103934665603ULL;
+                    for (const auto value : host) {
+                        ones += value != 0 ? 1 : 0;
+                        mask_hash ^= static_cast<std::uint32_t>(value);
+                        mask_hash *= 1099511628211ULL;
+                    }
+                    std::fprintf(stderr, "[gdmaskdev] layer=%u ones=%d hash=%016llx\n",
+                                 moe->stream->split_bank(execution::ExpertMatrixRole::Gate), ones,
+                                 static_cast<unsigned long long>(mask_hash));
+                }
+            }
+            std::fflush(stderr);
         }
 
         const auto ph_after_sync = Clock::now();

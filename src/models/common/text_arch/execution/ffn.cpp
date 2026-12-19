@@ -1942,7 +1942,11 @@ public:
                                           kSeatMirrorWords;
                         ops::moe_pool_seat_publish_mirror(
                             entry->runs[r].set, entry->runs[r].size, entry->runs[r].slots,
-                            entry->runs[r].free_slots, entry->runs[r].free_count, m, entry->count,
+                            entry->runs[r].free_slots, entry->runs[r].free_count,
+                            entry->runs[r].ids, static_cast<int>(entry->last_values),
+                            static_cast<int>(entry->max_ids),
+                            reinterpret_cast<std::int32_t*>(m + kSeatMirrorIdWord),
+                            m + kSeatMirrorValuesWord, m, entry->count,
                             entry->runs[r].free_capacity, stream);
                     }
                     for (int r = 0; r < 3; ++r) {
@@ -2044,7 +2048,6 @@ public:
                 }
                 shadow.set[r] = std::move(sim_set);
                 shadow.chosen[r] = std::move(sim_chosen);
-
                 if (entry->seat_valid && std::getenv("NINFER_POOL_SEAT") != nullptr) {
                     std::vector<std::int32_t> host_slots(count, -1);
                     std::vector<std::uint32_t> host_placement(count, 0);
@@ -2296,15 +2299,29 @@ private:
                 const std::size_t run = idx % 3;
                 ExpertStream* const es = seat_upload_streams_[layer_slot];
                 if (es == nullptr) { m[kSeatMirrorDoneWord] = gen; continue; }
+                bool async_done = false;
                 try {
                     const auto* mslots = reinterpret_cast<const std::int32_t*>(m + 4 + 256);
                     const auto* mfree = m + 4 + 2 * 256;
                     const ExpertMatrixRole role =
                         run == 0 ? ExpertMatrixRole::Gate
                                  : (run == 1 ? ExpertMatrixRole::Up : ExpertMatrixRole::Down);
+                    const auto* mids =
+                        reinterpret_cast<const std::int32_t*>(m + kSeatMirrorIdWord);
+                    const int mvalues =
+                        static_cast<int>(m[kSeatMirrorValuesWord] & 0x3fffffffU);
+                    void* done_device = nullptr;
+                    if (std::getenv("NINFER_POOL_VERIFY") == nullptr) {
+                        // The completion kernel on the side stream raises done_gen after the copies
+                        // land; the service thread does not block on them (no host sync per mirror).
+                        done_device = static_cast<std::uint8_t*>(seat_mirror_.dev) +
+                                      (idx * kSeatMirrorWords + kSeatMirrorDoneWord) *
+                                          sizeof(std::uint32_t);
+                    }
                     const std::size_t uploaded = es->split_seat_host_upload(
                         role, mslots, mfree, m[3], seat_upload_previous_[idx],
-                        seat_upload_side_stream_);
+                        seat_upload_side_stream_, mids, mvalues, done_device, gen);
+                    async_done = done_device != nullptr;
                     if (std::getenv("NINFER_O1_DEBUG") != nullptr && uploaded != 0) {
                         std::fprintf(stderr, "[poolupload] idx=%zu gen=%u uploaded=%zu\n", idx, gen,
                                      uploaded);
@@ -2315,9 +2332,11 @@ private:
                 } catch (...) {
                     record_failure("pool upload service: unknown failure");
                 }
-                std::atomic_thread_fence(std::memory_order_release);
-                m[kSeatMirrorDoneWord] = gen; // done_gen, own cacheline
-                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (!async_done) {
+                    std::atomic_thread_fence(std::memory_order_release);
+                    m[kSeatMirrorDoneWord] = gen; // done_gen, own cacheline
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                }
             }
             if (!worked) {
                 _mm_pause();
@@ -2572,8 +2591,12 @@ private:
     // done_gen lives on its own cacheline at word 2576 - the host writes done_gen while the
     // device writes gen/data in the first lines, and sharing a line let the host's writeback
     // clobber the device's gen update (the nondeterministic step-2 flips).
-    static constexpr std::size_t kSeatMirrorWords = 2608;
+    static constexpr std::size_t kSeatMirrorWords = 2688;
     static constexpr std::size_t kSeatMirrorDoneWord = 2576;
+    // routed ids for the upload service (same mirror region, lines of their own, away from the
+    // host-written done_gen word): values count at 2592, ids at 2624..2655.
+    static constexpr std::size_t kSeatMirrorValuesWord = 2592;
+    static constexpr std::size_t kSeatMirrorIdWord = 2624;
     static constexpr std::size_t kSeatMirrorCount = 40 * 3;
     MappedBuffer seat_mirror_;
     std::thread seat_upload_thread_;
@@ -3165,11 +3188,13 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                     moe.stream->split_bank(models::text_arch::execution::ExpertMatrixRole::Gate),
                     moe.stream->split_bank(models::text_arch::execution::ExpertMatrixRole::Up),
                     moe.stream->split_bank(models::text_arch::execution::ExpertMatrixRole::Down)};
-                if (std::getenv("NINFER_POOL_SEAT_ALLGPU") != nullptr) {
-                    // Experiment: the captured CPU-service mask cannot see the device seat state
-                    // (job.mask is the capture-time addressable vector). Leave the CPU half empty
-                    // and let the device mask (regenerated from the device placement) decide what
-                    // the GPU computes.
+                if (std::getenv("NINFER_POOL_SEAT") != nullptr ||
+                    std::getenv("NINFER_POOL_SEAT_ALLGPU") != nullptr) {
+                    // The captured CPU-service mask cannot see the device seat state (job.mask is
+                    // the capture-time addressable vector). With the device seat kernel every
+                    // routed expert is admitted and placed before the masked GEMM, so the device
+                    // mask is the only partition; a stale CPU mask would compute some routes a
+                    // second time (double count) or let them go missing. Leave the CPU half empty.
                     std::fill(addressable.begin(), addressable.end(), 1);
                 }
                 if (std::getenv("NINFER_POOL_ADMIT") != nullptr) {
@@ -3631,10 +3656,20 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                     mask_hash ^= static_cast<std::uint32_t>(value);
                     mask_hash *= 1099511628211ULL;
                 }
-                std::fprintf(stderr, "[maskcount] layer=%u ones=%d hash=%016llx\n",
+                const auto host_snap = moe.stream->host_slot_snapshot(
+                    models::text_arch::execution::ExpertMatrixRole::Gate);
+                std::size_t host_placed = 0;
+                for (const auto slot : host_snap) {
+                    if (slot != 0xffffffffU) { ++host_placed; }
+                }
+                std::fprintf(stderr,
+                             "[maskcount] layer=%u ones=%d hash=%016llx host_placed=%zu "
+                             "pool_resident=%u\n",
                              moe.stream->split_bank(
                                  models::text_arch::execution::ExpertMatrixRole::Gate),
-                             ones, static_cast<unsigned long long>(mask_hash));
+                             ones, static_cast<unsigned long long>(mask_hash), host_placed,
+                             moe.stream->split_resident(
+                                 models::text_arch::execution::ExpertMatrixRole::Gate));
             }
             // The hook's lambda references this layer's locals, so it must not survive the call -
             // the next layer's ensure would invoke a dangling closure. Its work is done here.

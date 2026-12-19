@@ -449,8 +449,14 @@ void prepare(std::span<const ExpertCacheKey> required, cudaStream_t stream = nul
     void invalidate_ready(std::uint32_t bank, std::uint32_t expert) noexcept;
     // Prototype proof (NINFER_POOL_VERIFY): compare a pool slot's device bytes with the artifact
     // entry image of `expert` (file_reader->read_entry_cached). True when byte-identical.
+    // Optional diagnostics name the first differing byte and both sides' values.
     [[nodiscard]] bool validate_slot_bytes(std::uint32_t bank, std::uint32_t expert,
-                                            std::uint32_t slot) const;
+                                            std::uint32_t slot, std::size_t* first_diff = nullptr,
+                                            std::uint8_t* got_byte = nullptr,
+                                            std::uint8_t* ref_byte = nullptr) const;
+    // Debug accessor for the slotverify probe: the host upload entry's offset/ready/queued flags.
+    [[nodiscard]] bool entry_state(std::uint32_t bank, std::uint32_t expert,
+                                   std::uint64_t& offset, bool& ready, bool& queued) const noexcept;
 
     // port (sm_89): true when the pool can hold every bank's whole layer at the same time, so no
     // layer ever evicts another and the resident set is fixed for the pool's lifetime. That is the

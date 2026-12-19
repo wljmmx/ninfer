@@ -63,6 +63,9 @@ __global__ void moe_pool_seat_mirror_kernel(const std::uint32_t* set, const std:
                                            const std::int32_t* slots,
                                            const std::uint32_t* free_slots,
                                            const std::uint32_t* free_count,
+                                           const std::int32_t* ids, int values, int max_ids,
+                                           std::int32_t* mirror_ids,
+                                           std::uint32_t* mirror_values,
                                            std::uint32_t* mirror, std::uint32_t count,
                                            std::uint32_t free_capacity) {
     const std::uint32_t size = *set_size;
@@ -75,6 +78,8 @@ __global__ void moe_pool_seat_mirror_kernel(const std::uint32_t* set, const std:
     for (std::uint32_t i = 0; i < size && i < count; ++i) { mset[i] = set[i]; }
     for (std::uint32_t e = 0; e < count; ++e) { mslots[e] = slots[e]; }
     for (std::uint32_t i = 0; i < fcount && i < free_capacity; ++i) { mfree[i] = free_slots[i]; }
+    *mirror_values = static_cast<std::uint32_t>(values > 0 ? values : 0);
+    for (int i = 0; i < values && i < max_ids && i < 32; ++i) { mirror_ids[i] = ids[i]; }
     __threadfence_system();
     mirror[0] = mirror[0] + 1;
     __threadfence_system();
@@ -82,11 +87,14 @@ __global__ void moe_pool_seat_mirror_kernel(const std::uint32_t* set, const std:
 
 void moe_pool_seat_publish_mirror(const std::uint32_t* set, const std::uint32_t* set_size,
                                   const std::int32_t* slots, const std::uint32_t* free_slots,
-                                  const std::uint32_t* free_count, std::uint32_t* mirror,
+                                  const std::uint32_t* free_count, const std::int32_t* ids,
+                                  int values, int max_ids, std::int32_t* mirror_ids,
+                                  std::uint32_t* mirror_values, std::uint32_t* mirror,
                                   std::uint32_t count, std::uint32_t free_capacity,
                                   cudaStream_t stream) {
-    moe_pool_seat_mirror_kernel<<<1, 1, 0, stream>>>(set, set_size, slots, free_slots, free_count,
-                                                     mirror, count, free_capacity);
+    moe_pool_seat_mirror_kernel<<<1, 1, 0, stream>>>(
+        set, set_size, slots, free_slots, free_count, ids, values, max_ids, mirror_ids,
+        mirror_values, mirror, count, free_capacity);
 }
 
 void moe_pool_seat(const MoePoolSeatState& state, cudaStream_t stream) {
