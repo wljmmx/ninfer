@@ -146,6 +146,18 @@ struct DecodeGraphFamily {
     std::vector<DecodeGraphTopology> topologies;
     DecodeGraphProfile& select(std::uint32_t batch_size, std::uint32_t frontier);
     DecodeGraphExecutable& install(DecodeGraphProfile& profile);
+    // Whether a captured profile covers this (batch, frontier). O1 captures batch 1 only, so a
+    // wider decode step must take the eager body instead of select() throwing on missing coverage.
+    [[nodiscard]] bool covers(std::uint32_t batch_size, std::uint32_t frontier) const noexcept {
+        for (const auto& profile : profiles) {
+            if (profile.batch_size == batch_size &&
+                profile.min_execution_frontier <= frontier &&
+                frontier <= profile.max_execution_frontier) {
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 // A Forward stage publishes these IDs before target execution finishes. Program owns the

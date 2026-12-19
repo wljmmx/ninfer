@@ -2396,7 +2396,46 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             columns));
         MemoryArena arena(MemorySpan{block.data, block.bytes, execution.device()});
         const auto& experts = streaming ? moe.stream->experts() : moe.routed;
-        if (resident) {
+        if (!resident && streaming && moe.stream->split_banks() && o1_skip_armed()) {
+            // O1 graph capture / replay on the split (gate/up/down) form. A captured body must not
+            // read a route id back - the stream's cudaStreamSynchronize is illegal inside a capture -
+            // so nothing here fetches, ensures or hands work to the CPU. The masks published by the
+            // last eager ensure() already name every expert with an address; the masked routed pass
+            // runs over exactly that combined set, and the routes it excludes are counted into the
+            // shared step gate. decode.cpp reads the gate where it already synchronises the step and
+            // re-runs a dirty token eagerly through the ordinary fetch/ensure path (and the doorbell
+            // when NINFER_CPU_DOORBELL=1). A clean step therefore does device work only.
+            const int count = static_cast<int>(moe.stream->count());
+            const auto mask_span =
+                workspace.alloc_bytes(static_cast<std::size_t>(count) * sizeof(std::int32_t));
+            const auto* const mask_gate =
+                static_cast<const std::int32_t*>(moe.stream->split_mask_device(
+                    models::text_arch::execution::ExpertMatrixRole::Gate));
+            const auto* const mask_up =
+                static_cast<const std::int32_t*>(moe.stream->split_mask_device(
+                    models::text_arch::execution::ExpertMatrixRole::Up));
+            const auto* const mask_down =
+                static_cast<const std::int32_t*>(moe.stream->split_mask_device(
+                    models::text_arch::execution::ExpertMatrixRole::Down));
+            ops::moe_split_mask_and3(mask_gate, mask_up, mask_down, count, mask_span.data, stream);
+            Tensor mask_device(mask_span.data, execution.device(), DType::I32, {count});
+            ops::moe_route_miss_keys(static_cast<const std::int32_t*>(ids.data), top_k * columns,
+                                     mask_gate, mask_up, mask_down, count, step_miss_device(),
+                                     nullptr, 0, stream);
+            ops::routed_swiglu(hidden, routed, experts, routes,
+                               ops::ExpertSubset{ops::ExpertSubsetKind::MaskOnes, mask_device},
+                               ops::MoeEpilogue::AddResidual, residual, arena, execution);
+            ffn_t_mask = ffn_t_dev = ffn_t_gemm = std::chrono::steady_clock::now();
+            static bool announced = false;
+            if (!announced) {
+                announced = true;
+                std::fprintf(stderr,
+                             "[o1skip] split layer captured read-back-free: mask=and3(gate,up,down) "
+                             "masked routed_swiglu AddResidual + route miss gate (tokens=%d)\n",
+                             columns);
+                std::fflush(stderr);
+            }
+        } else if (resident) {
             // Today's path, unchanged: every route is addressable, so the pass reads the whole layer
             // and adds it into the residual. A pool that holds the layer is bit-identical to the
             // behaviour before the layering existed.

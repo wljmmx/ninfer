@@ -3543,6 +3543,12 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
             std::fflush(stderr);
             graph_ok = false;
         }
+        if (graph_ok && !every_layer && o1_graph) {
+            std::fprintf(stderr,
+                         "[graph] O1 allowance: decode single-lane capture only; readback-free "
+                         "split body, dirty steps replay eagerly (step gate)\n");
+            std::fflush(stderr);
+        }
         // Only a captured graph freezes the offsets, so only then is the pool off-limits to resize.
         instance->expert_pool_pinned = graph_ok;
         options.use_cuda_graph = graph_ok;

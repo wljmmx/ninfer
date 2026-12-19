@@ -78,6 +78,16 @@ __global__ void doorbell_signal_kernel(std::uint32_t* flag, std::uint32_t genera
     *reinterpret_cast<volatile std::uint32_t*>(flag) = generation;
 }
 
+// O1 skip on the split form: one 0/1 word per expert that is true only when all three runs have an
+// address (the same rule the host-side addressable vector uses). 0/1 exactly: the grouped kernels
+// test `mask[expert] == member` with member == 1, not a truthiness test.
+__global__ void split_mask_and3_kernel(const std::int32_t* gate, const std::int32_t* up,
+                                       const std::int32_t* down, int count, std::int32_t* out) {
+    const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + threadIdx.x;
+    if (i >= count) { return; }
+    out[i] = (gate[i] != 0 && up[i] != 0 && down[i] != 0) ? 1 : 0;
+}
+
 } // namespace
 
 std::size_t moe_pack_host_fetch_bytes(std::size_t x_bytes, std::size_t residual_bytes,
@@ -119,6 +129,16 @@ void moe_merge_host_term(const void* host_term, const void* gpu_term, void* resi
 void moe_doorbell_signal(void* flag_device, std::uint32_t generation, cudaStream_t stream) {
     doorbell_signal_kernel<<<1, 1, 0, stream>>>(static_cast<std::uint32_t*>(flag_device),
                                                 generation);
+}
+
+void moe_split_mask_and3(const void* mask_gate, const void* mask_up, const void* mask_down,
+                         int count, void* combined, cudaStream_t stream) {
+    if (count <= 0) { return; }
+    const int block = 256;
+    const int grid  = (count + block - 1) / block;
+    split_mask_and3_kernel<<<grid, block, 0, stream>>>(
+        static_cast<const std::int32_t*>(mask_gate), static_cast<const std::int32_t*>(mask_up),
+        static_cast<const std::int32_t*>(mask_down), count, static_cast<std::int32_t*>(combined));
 }
 
 } // namespace ninfer::ops

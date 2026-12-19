@@ -346,7 +346,14 @@ void ProgramImpl::prepare_graphs() {
         // The runtime cannot form such a batch either (every lane holds a state slot), so capping
         // the family here drops only profiles that could never be selected.
         const auto conv_slots = static_cast<std::uint32_t>(state_images->linear().spec().slot_count);
-        const std::uint32_t ordinary_batch_limit = std::min(max_concurrency, conv_slots);
+        // O1 graph skip (NINFER_O1_GRAPH + NINFER_O1_SKIP): the captured body is read-back-free and
+        // the step gate decides whether the token is replayed eagerly. Only the single-lane decode
+        // path arms that verdict, so only batch 1 is captured under O1; wider batches run eagerly
+        // through the ordinary path (decode.cpp checks the family's coverage before selecting).
+        const bool o1_graph_capture = std::getenv("NINFER_O1_GRAPH") != nullptr &&
+                                      std::getenv("NINFER_O1_SKIP") != nullptr;
+        const std::uint32_t ordinary_batch_limit =
+            o1_graph_capture ? 1U : std::min(max_concurrency, conv_slots);
         execution::OrdinaryBatchContext ordinary_state{
             execution_core(),      decoder->text_kv,
             *io.ordinary,          *ordinary_host_ingress,
@@ -408,9 +415,13 @@ void ProgramImpl::prepare_graphs() {
         }
 
         ordinary_graphs.profiles.reserve(ordinary_profiles.size() * ordinary_batch_limit);
-        const bool o1_graph_capture = std::getenv("NINFER_O1_GRAPH") != nullptr &&
-                                      std::getenv("NINFER_O1_SKIP") != nullptr;
-        if (o1_graph_capture) { execution::o1_arm_skip(true); }
+        if (o1_graph_capture) {
+            // The step gate's mapped word is allocated lazily on first use; the split O1 skip path
+            // asks for it inside the captured body, and cudaHostAlloc is not a capture operation.
+            // Create it here, before any stream is capturing.
+            (void)execution::step_miss_device();
+            execution::o1_arm_skip(true);
+        }
         for (std::uint32_t batch_size = 1; batch_size <= ordinary_batch_limit; ++batch_size) {
             for (const GraphExecutionProfile planned : ordinary_profiles) {
                 ordinary_graphs.profiles.emplace_back();

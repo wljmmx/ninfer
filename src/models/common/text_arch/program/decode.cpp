@@ -395,8 +395,19 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         DecodeGraphExecutable* executable = nullptr;
         const bool o1_graph = std::getenv("NINFER_O1_GRAPH") != nullptr &&
                               std::getenv("NINFER_O1_SKIP") != nullptr;
-        ops::CausalAttentionExecutionEnvelope envelope{maximum_frontier + 1, maximum_frontier + 1};
-        if (use_cuda_graph) {
+        // The exact frontier for this step. A captured graph replays under the profile's whole
+        // frontier range (envelope below), but a dirty replay is an ordinary eager round and must
+        // use the same exact envelope the baseline eager round uses: the sparse-GQA kernel family is
+        // selected from the envelope, so the wider profile range would compute a different round.
+        const ops::CausalAttentionExecutionEnvelope exact_envelope{maximum_frontier + 1,
+                                                                   maximum_frontier + 1};
+        ops::CausalAttentionExecutionEnvelope envelope = exact_envelope;
+        // O1 captures only the single-lane family; a wider batch has no captured profile and runs
+        // the eager body. select() would throw on missing coverage, so ask first.
+        const bool graph_executable =
+            use_cuda_graph &&
+            ordinary_graphs.covers(static_cast<std::uint32_t>(lanes.size()), maximum_frontier);
+        if (graph_executable) {
             // Q30: whether whole-layer capture is actually in force, as opposed to a planner flag
             // that a memory curve quietly turned off. One line, once - the alternative is inferring
             // it from a throughput number, which is exactly how "the graph is on" survived several
@@ -518,6 +529,16 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                 o1_armed = true;
             }
             execution::o1_arm_skip(o1_armed);
+            if (std::getenv("NINFER_O1_DEBUG") != nullptr && !o1_armed) {
+                static int unarmed_shown = 0;
+                if (unarmed_shown++ < 6) {
+                    std::fprintf(stderr,
+                                 "[o1a] step unarmed: executable=%d image=%d lanes=%zu frontier=%u\n",
+                                 int(executable != nullptr), int(o1_step_image.has_value()),
+                                 lanes.size(), maximum_frontier);
+                    std::fflush(stderr);
+                }
+            }
         }
         // port (sm_89): where a token's time goes, and whether host and Device overlap at all. The
         // expert tier's own panel says its host side is 5.0 ms of an 8.8 ms token and its Device side
@@ -680,9 +701,10 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             device.synchronize();
             execution::o1_arm_skip(false);
             execution::step_miss_reset();
-            // The captured body took the skip path; a replay must execute the eager fetch path.
+            // The captured body took the skip path; a replay must execute the eager fetch path
+            // with the exact round envelope (not the graph profile's wider resource envelope).
             execution::ordinary_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
-                                             envelope, o1_graph ? nullptr : executable);
+                                             exact_envelope, nullptr);
             device.synchronize();
             if (execution::step_miss_read() != 0) {
                 throw std::logic_error("O1 replay ran dirty on the normal path");
@@ -701,6 +723,12 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         // skip cannot resolve without replaying the token.
         {
             static std::uint64_t steps = 0, dirty = 0, routes = 0, skipped = 0;
+            if (std::getenv("NINFER_O1_DEBUG") != nullptr) {
+                std::fprintf(stderr, "[o1s] step=%llu verdict=%u armed=%d token=%d\n",
+                             static_cast<unsigned long long>(steps + 1), step_verdict,
+                             int(o1_armed), int(ordinary_host_egress->sampled_tokens[0]));
+                std::fflush(stderr);
+            }
             if (o1_armed) { ++skipped; }
             if (step_verdict != 0) {
                 ++dirty;

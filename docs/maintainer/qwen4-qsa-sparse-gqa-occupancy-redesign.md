@@ -2007,3 +2007,101 @@ run_wave.py --name ... --lanes 1 --chars 40000 --max-new 4 --max-context 262144
   chunk so the union stays below 188/bank (512/1024), or make the prefill loop layer-major so
   each layer's experts are loaded once per prompt instead of once per chunk; both are structural,
   not a knob. Defaults are untouched (no env -> old path bit for bit), no release.
+
+## 110. 13:25 O1-skip CUDA graph capture for split_moe_ffn (`NINFER_O1_GRAPH=1 NINFER_O1_SKIP=1`): captured, replay diverges, no speedup
+
+### What was added (all env-gated; default path untouched)
+
+- `ffn.cpp` (`split_moe_ffn`): with `o1_skip_armed()` (armed only by the existing O1 graph gates:
+  capture loop in `graphs.cpp`, single-lane decode step in `decode.cpp`) the split block takes a
+  read-back-free body: no `fetch_*`, no `ensure()`. It runs a new kernel
+  `moe_split_mask_and3(gate,up,down -> 1/0 mask)` into a workspace slice, counts excluded routes
+  into the shared step gate with `ops::moe_route_miss_keys(..., step_miss_device())`, then runs
+  `ops::routed_swiglu(hidden, routed, experts, routes, {MaskOnes, mask}, AddResidual, residual,
+  arena)` straight into the residual (same nodes as the normal `missing == 0` branch). First
+  capture prints `[o1skip] split layer captured read-back-free: mask=and3(...) ...`.
+- `host_handoff.cu` + `include/ninfer/ops/moe.h`: `moe_split_mask_and3` (256-thread kernel,
+  output is exactly 0/1 - the grouped kernels test `mask[expert] == 1`, not truthiness).
+- `graphs.cpp`: O1 capture (both envs) captures **batch 1 only**; `o1_graph_capture` computed
+  before `ordinary_batch_limit`; `step_miss_device()` is touched once before capture because the
+  step gate's mapped word is lazily created in `step_gate()` and `cudaHostAlloc` is illegal in a
+  capture (first retry failed on exactly that: `text/layers/0 verify columns=1: cudaHostAlloc
+  failed: cudaErrorStreamCaptureUnsupported (0 MiB requested)`).
+- `program_impl.h` + `decode.cpp`: `DecodeGraphFamily::covers(batch, frontier)`; the decode step
+  only uses the graph when a profile exists (wider batches run eager instead of `select()`
+  throwing). The dirty-step eager replay uses a saved **exact** envelope
+  `{maximum_frontier+1, maximum_frontier+1}` (the graph profile's wider resource envelope is only
+  for the captured body). `NINFER_O1_DEBUG` prints `[o1a]` unarmed-step diagnostics and `[o1s]`
+  per-step `verdict/armed/token`.
+- `program_impl.cpp`: under both O1 envs the `use_cuda_graph` initialisation also bypasses the
+  `NINFER_HOST_STATIC_SEATS == nullptr` / PLE `NINFER_WINDOW_GRAPH` exclusions (learned-profile
+  seat plans set `NINFER_HOST_STATIC_SEATS=1`; without this override ProgramImpl silently kept
+  `use_cuda_graph=false` even after `model_instance` allowed it - the earlier O1 runs printed
+  `[graph] O1 allowance` but every decode step showed `[o1a] ... executable=0`).
+- `model_instance.cpp`: log line `[graph] O1 allowance: decode single-lane capture only; ...`
+  when the O1 gate allows a non-`every_layer` pool.
+
+How to run the experiment (learned profile is not discovered from the repo dir; it must be named):
+`--cuda-graph`, `NINFER_EXPERT_PROFILE=<repo>/.temp/qsa_stream/q4_expert_profile.bin`,
+`NINFER_O1_GRAPH=1 NINFER_O1_SKIP=1 NINFER_STATE_IMAGE_DEVICE_SLOTS=2` (the O1 snapshot needs a
+second physical StateImage; auto anchor is 1 so `reserve_destination()` fails without this - see
+`[o1a] ... image=1 executable=...`), plus the usual `NINFER_CPU_SPLIT_FAST=1
+NINFER_CPU_DOORBELL=1`. The doorbell prototype is only used by the eager path (dirty replay or
+non-graph); the captured body has no host hand-off.
+
+### What works (real capture, single lane)
+
+- With profile + O1 envs + `--cuda-graph` the server starts, prints
+  `[o1skip] split layer captured ...`, `CUDA graphs ready | 224 ms`, `[graph] capture measured +9.2 MiB`.
+- `[o1t] steps=64 dirty=50 routes=551 skipped=64` (FORCE=8, 4000 chars) and
+  `steps=64 dirty=51 routes=275 skipped=64` (40k no-policy) - with `NINFER_STATE_IMAGE_DEVICE_SLOTS=2`
+  every step is armed and `executable != nullptr` (contrast the pre-override runs where all steps
+  logged `executable=0` and only the eager O1-armed body ran).
+- Baseline note: with the learned seat plan installed, `NINFER_CPU_PATH_FORCE=8` gives the same
+  greedy text/hash as policy-off (the policy mask is restricted to host-seat experts; `held=0/8`
+  in `[cpu-path]`), so the FORCE/no-policy baselines are interchangeable at this profile.
+
+### Correctness: NOT bit-exact. First divergence is in a dirty-replay step
+
+- 64-token, `--no-vision`, 4000 chars, profile + FORCE=8:
+  baseline `reasoning_sha256=839c71ae...` (265 chars); O1-graph `03b0a910...` (211 chars) - differs.
+  No-policy: baseline also `839c71ae...`; graph `7e2768e2...` - same divergence pattern.
+- 40k chars, `--no-vision`, no-policy: baseline `86d6a0ac...` decode 55.7; graph `e45a5a12...`
+  decode 40.9 - text differs.
+- Per-step token trace (`NINFER_O1_DEBUG=1`, 4000 chars, 12 new) shows steps 2-8 are all dirty and
+  replayed and their tokens match the baseline exactly (1156,1066,1018,1144,310,6851,680,1092);
+  the first differing token is step 9, which is also a dirty replay (verdict=3): baseline 579 vs
+  graph 279. So the dirty positive control is: clean steps have not yet been isolated, and the
+  O1 step replay itself is not state-exact on q4native. The snapshot restored is the StateImage
+  (`copy_slot` of `state_store->reserve_destination()`); the q4native QSA stream/index state
+  (`qsa_stream_runtime.cpp`, `KvStreamDeviceState`) is not part of that copy, which is the prime
+  suspect (the earlier O1 work in #78 never correctness-gated replay on this artifact).
+  **Do not enable this graph path for correctness-sensitive runs until that is fixed.**
+
+### Performance: no win yet, target 150-180 not reached
+
+- 4000 chars, 64 new: baseline ~60.6 tok/s (FORCE=8; prefill 1.8s, decodehost 997 ms); O1 graph
+  46.4-50.6 tok/s (prefill ~1.8-2.1s, decodehost 22-36 ms, decodewait 1.2-1.4 s, devwait 1.4-1.6 s).
+- 40k chars, 64 new, no-policy: baseline decode 55.7 tok/s / prefill 1.04k / decodehost 1.1 s;
+  graph decode 40.9 / prefill 1.06k / decodehost 38.9 ms / decodewait 1.5 s.
+- The graph capture does what it promises on the host side (decodehost 1.1 s -> 39 ms) but ~80% of
+  steps are dirty (routes outside the frozen GPU seat mask; 40-51 of 64) and each dirty token pays
+  a second eager round (devwait + decodewait). `NINFER_TIER_ALIAS=1` did not remove the misses in
+  this config (12-step trace still dirty every step), so alias is not a clean-step escape hatch.
+- Therefore the O1-skip/replay design cannot reach the 150-180 target at this miss rate even once
+  replay is made exact. The route-miss rate is the same reason the earlier devroute experiments
+  plateaued at ~43-52 tok/s (#78-#80).
+
+### Blockers / next
+
+1. Make dirty replay state-exact: restore the QSA stream/index state together with the StateImage
+   (or prove which state copy is missing) before any correctness claim for this path.
+2. The captured body needs **route-level CPU fallback inside the graph**, like Strata (#81): a
+   capture-safe `doorbell_wait` device kernel spinning on the mapped result flag (replacing
+   `cuStreamWaitValue32`, which is illegal in a capture), a device-written work ring / generation
+   so the one service thread can serve an arbitrary number of replays (the current host FIFO is
+   enqueued by host code that does not run on replay), and the mask handshake must let the service
+   choose the CPU set per replay. With ~4 misses/token, that is ~0.03 routes/layer - small enough
+   for the doorbell to hide - whereas whole-token replay costs the full eager round.
+3. Until then: O1 graph capture is an experiment only; keep `NINFER_O1_GRAPH`/`NINFER_O1_SKIP`
+   off. The default and doorbell non-graph paths are unchanged by this commit.

@@ -262,6 +262,12 @@ void moe_merge_host_term(const void* host_term, const void* gpu_term, void* resi
 // kernel so the publish kernel before it has completed, not merely a stream memory operation.
 void moe_doorbell_signal(void* flag_device, std::uint32_t generation, cudaStream_t stream);
 
+// O1 skip on the split (gate/up/down) form: the three per-run resident masks combined into the one
+// 0/1 "every run has an address" mask the masked routed pass takes. Run inside the captured body so
+// the mask follows whatever the last eager publication left in place without a host copy.
+void moe_split_mask_and3(const void* mask_gate, const void* mask_up, const void* mask_down, int count,
+                         void* combined, cudaStream_t stream);
+
 // port (sm_89): GH3 - the Device writes the expert tables (kernels/cuda/expert_table.cu).
 //
 // The publisher used to keep three parallel per-expert tables and merge them on the host: a pool
