@@ -2947,3 +2947,41 @@ new step-4 A/B nondeterminism seen only with graph capture enabled.
 Next: compare layer-0's downstream outputs (the difference may be in layer 0's output path, not
 its state update), or bisect the captured body by layer class; also dump QSA stream map/host
 tier slot tables to explain the A/B.
+
+## 128. 21:20 root cause found: the split `addressable` mask is DYNAMIC per step (host-placement); the captured graph replays a frozen mask
+
+New diagnostic `NINFER_MASK_COUNT=1` (in split_moe_ffn's eager path, right after `ensure()`,
+columns==1): prints per layer `[maskcount] layer=<gate bank> ones=<n> hash=<fnv of gate mask>`.
+
+Baseline (all eager, no graph), 12 new, no-policy:
+- mask is NOT the static 188 set. ones = 208 (bank 0), 206 (bank 3), 188 (the other 38 layers).
+- the SET is dynamic step to step: FNV hash changes for 15 layers group1->2, 6 ->3, 0 ->4,
+  35 ->5, 35 ->6, 4 ->7, 1 ->8, 6 ->9, 4 ->10, ... same counts, different experts.
+- Source: `ensure_split`'s placement_mode recomputes `mask_host_[expert] = absent ? 0 : 1`
+  from `placement`, and an expert not in the pool is addressable when the **host tier** holds it
+  (`kExpertPlacementHost | slot`). The CPU-fallback fills change the host tier every step, so the
+  GPU/CPU partition changes every step: the mask is the complement of the current host residency.
+
+Why this explains the graph drift:
+- a captured replay cannot run `ensure()`; the and3 kernel reads the *device mask last published*
+  by the previous eager ensure (step 1 at warmup; step 4 for the request). Baseline re-publishes
+  every step and the set moves. So graph steps 2,3 use mask M1 (baseline step2 ensure publishes
+  M2 != M1) -> state differs at step 2 (observed). The comparison at steps 5,6 was graph-vs-graph
+  (both same mask M4) -> states equal; at step 7 the forced-eager side republishes M7 != M4 ->
+  states differ from the very next state-bearing layer (only pool layer 0 stays equal, first layer
+  reading the same pre-ensure residual). This also explains why the O1 clean-step path drifted
+  after ~2 clean steps, and (with the host tier being changed by CPU fallbacks) why the drift is
+  small but systematic: GPU vs CPU arithmetic order per expert differs, plus missing routes.
+- Also explains the A/B nondeterminism at step 4: the mask set depends on the host tier's slot
+  snapshot, which the async CPU doorbell fills can change nondeterministically between runs.
+
+### Implication for a fix
+
+The captured body must use the same per-step addressable set as eager would. Options:
+1. Before each graph launch (host, outside capture) call a cheap "republish placement/mask from
+   the current host tier snapshot" routine (the placement_mode loop of ensure_split; no ids
+   needed, 3 roles x 256 experts x 40 layers) and copy the masks H2D - then and3 reads the fresh
+   mask. Needs the same publication as ensure without the id-driven `wanted` fill.
+2. Or compute the mask on device from the placement table (absent-vs-present) inside the graph.
+3. Or make the mask pool-only in both modes (would change baseline behaviour; not allowed).
+Until then the graph-doorbell prototype must stay off by default.

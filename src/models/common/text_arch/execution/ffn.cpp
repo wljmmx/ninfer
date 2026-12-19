@@ -3098,6 +3098,20 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                                          "(gate/up/down form)");
             }
             ffn_t_ensure = std::chrono::steady_clock::now();
+            if (std::getenv("NINFER_MASK_COUNT") != nullptr && columns == 1) {
+                int ones = 0;
+                std::uint64_t mask_hash = 1469598103934665603ULL;
+                for (const auto value : moe.stream->split_mask_host(
+                         models::text_arch::execution::ExpertMatrixRole::Gate)) {
+                    ones += value != 0 ? 1 : 0;
+                    mask_hash ^= static_cast<std::uint32_t>(value);
+                    mask_hash *= 1099511628211ULL;
+                }
+                std::fprintf(stderr, "[maskcount] layer=%u ones=%d hash=%016llx\n",
+                             moe.stream->split_bank(
+                                 models::text_arch::execution::ExpertMatrixRole::Gate),
+                             ones, static_cast<unsigned long long>(mask_hash));
+            }
             // The hook's lambda references this layer's locals, so it must not survive the call -
             // the next layer's ensure would invoke a dangling closure. Its work is done here.
             moe.stream->set_issue_hook({});
