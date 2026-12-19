@@ -4225,12 +4225,26 @@ bool ExpertStream::pivot_install(std::vector<std::uint32_t>& hold_slots_out) {
         const auto seats = std::min<std::size_t>(cache_->resident_capacity(bank),
                                                  static_cast<std::size_t>(count_));
         host_->snapshot_slots(bank, host_slot);
+        // NINFER_PREFILL_HOST_FULL fills every expert of every bank into the pinned arena, so
+        // snapshot_slots() names the pool core as well as the plan complement. Only the installed
+        // seat plan's complement belongs to the host leg: the core must stay in the pool, otherwise
+        // pivot_install() sees all 256 host-held experts and refuses ("tier holds 0 ...").
+        std::vector<std::uint8_t> plan_seat;
+        if (host_->seat_plan_installed()) {
+            plan_seat.assign(static_cast<std::size_t>(count_), 0);
+            for (const auto expert : host_->static_seat_experts(bank)) {
+                if (expert < plan_seat.size()) { plan_seat[expert] = 1; }
+            }
+        }
         auto& set = static_set_[index];
         set.clear();
         set.reserve(seats);
         std::uint32_t held = 0;
         for (std::uint32_t expert = 0; expert < static_cast<std::uint32_t>(count_); ++expert) {
-            if (host_slot[expert] == HostExpertResidency::kAbsentSlot) {
+            const bool on_host = host_slot[expert] != HostExpertResidency::kAbsentSlot &&
+                                 (plan_seat.empty() ||
+                                  (expert < plan_seat.size() && plan_seat[expert] != 0));
+            if (!on_host) {
                 set.push_back(expert);
             } else {
                 ++held;

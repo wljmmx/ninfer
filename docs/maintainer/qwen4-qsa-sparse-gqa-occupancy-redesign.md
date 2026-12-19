@@ -3721,3 +3721,35 @@ family 规则不捕获，单 lane 才可能）。新 env 在 family defaults 中
   NINFER_HOST_FULL_PIN=1 NINFER_HOST_LEG_GRAPH=1 NINFER_STAGE_TIMING=1` + run_hash.py
   `--cuda-graph ... --arg=--spec --arg=none --arg=--draft-tokens --arg=0`。
   （只做逐层图：去掉 HOST_LEG_GRAPH，改加 HOST_LEG_LAYER_GRAPH=1，不带 --cuda-graph。）
+
+## 149. 23:48 PREFILL_HOST_FULL now compatible with the host-leg pivot: prefill 5.60k + decode 132.7 @40k prompt
+
+Correction to §146/commit message 151c4f7af: without `NINFER_HOST_FULL_PIN` the host arena has no
+mapped device alias (`arena_device_base()==nullptr`), so `host_leg_decode(1)` was false; the 101.5
+tok/s arm used the split `planned_tier` fixed-set path with route readback (not resident host-leg).
+Adding FULL_PIN (mapped 19000 MiB host arena) makes host_leg_decode true (see §148).
+
+The §117 prefill recipe uses `NINFER_PREFILL_HOST_FULL=1`, which maps all 256 experts per bank in
+the host arena. `pivot_install()` then saw all 256 as host-held and refused ("tier holds 0 experts
+but the pool has 188 seats") because only the 68 complement experts belong to the host leg.
+Fix in `pivot_install`: when a seat plan is installed, only the plan's `static_seat_experts(bank)`
+count as host-held; the other experts stay in the device pool core (188 seats). Extra host copies
+of the core are simply not referenced/held by the host-leg table.
+
+Measured, 40000 chars / 11,965 prompt / 64 new, `--cuda-graph`, all envs:
+`CPU_SPLIT_FAST=1`, `EXPERT_PROFILE=…/q4_expert_profile.bin`, `STATIC_PLACEMENT=1`,
+`SEAT_PRESERVE=1`, `EXPERT_HOST_ARENA_MB=19000`, `HOST_FULL_PIN=1`, `HOST_LEG_GRAPH=1`,
+`PREFILL_HOST_FULL=1`, `PREFILL_FAST_SET=1`, `PREFILL_HOST_ALIAS=1`,
+`QSA_INDEX_LEAF_HOST=0`.
+
+- `[prefill-full] 30720 experts filled at load in 1.97s (10.12GB/s)`
+- `[pivot] uploads=22560 … materialise=567.2ms` (startup), later request pivots ~4/58/113ms
+- prefill **5.60k** (TTFT 2.2s; previous host-leg graph without prefill_full: 3.85k; baseline 1.04k)
+- decode **132.7** tok/s (previous without PREFILL_FULL 125.5; old seat-preserve 83.3; baseline 55.8)
+- 64-token reasoning sha `f281d22e…` (same as seat_final_real1 / one baseline trajectory)
+- `[hl-graph] captured resident host-leg routed_swiglu`; `[graph] capture measured +14.8MiB`;
+  `[hl-graph] resident host-leg decode launch: lanes=1 rearmed=1 streams=40 rearm=0.43ms`;
+  `[o1t] steps=64 dirty=0 routes=0 skipped=0`.
+
+`NINFER_PREFILL_HOST_FULL` + seat preserve works because plan filtering keeps the pool set exact.
+Default path unchanged (all envs required).
