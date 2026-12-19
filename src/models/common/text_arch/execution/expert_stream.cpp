@@ -982,6 +982,25 @@ std::size_t ExpertStream::split_seat_host_upload(ExpertMatrixRole role,
     cache_->prepare(keys, side_stream);
     cache_->wait_for_progress(side_stream);
     (void)cudaStreamSynchronize(side_stream);
+    if (std::getenv("NINFER_POOL_VERIFY") != nullptr) {
+        std::size_t good = 0, bad = 0;
+        for (const auto& key : keys) {
+            const auto slot = cache_->expert_slot(key.bank, key.expert);
+            if (slot && cache_->validate_slot_bytes(key.bank, key.expert, *slot)) {
+                ++good;
+            } else {
+                ++bad;
+            }
+        }
+        static std::uint64_t total_good = 0, total_bad = 0;
+        total_good += good;
+        total_bad += bad;
+        std::fprintf(stderr, "[slotverify] checked=%zu ok=%zu bad=%zu totals ok=%llu bad=%llu\n",
+                     keys.size(), good, bad,
+                     static_cast<unsigned long long>(total_good),
+                     static_cast<unsigned long long>(total_bad));
+        std::fflush(stderr);
+    }
     return keys.size();
 }
 

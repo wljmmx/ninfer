@@ -5899,6 +5899,28 @@ void ExpertCache::invalidate_ready(std::uint32_t bank, std::uint32_t expert) noe
     impl_->entries[impl_->first[bank] + expert].ready = false;
 }
 
+bool ExpertCache::validate_slot_bytes(std::uint32_t bank, std::uint32_t expert,
+                                      std::uint32_t slot) const {
+    if (impl_ == nullptr || impl_->file_reader == nullptr || bank >= impl_->files.size()) {
+        return false;
+    }
+    const auto& file = impl_->files[bank];
+    if (expert >= file.experts.size()) { return false; }
+    const auto& entry = file.experts[expert];
+    const std::size_t bytes = static_cast<std::size_t>(entry.image_bytes);
+    if (bytes == 0) { return false; }
+    const auto span = pool();
+    const std::uint64_t offset = slot_offset(slot);
+    if (offset + bytes > span.bytes) { return false; }
+    std::vector<std::byte> got(bytes), reference(bytes);
+    if (cudaMemcpy(got.data(), static_cast<const std::byte*>(span.data) + offset, bytes,
+                   cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return false;
+    }
+    impl_->file_reader->read_entry_cached(entry, {reference.data(), reference.size()});
+    return std::memcmp(got.data(), reference.data(), bytes) == 0;
+}
+
 void ExpertCache::restore_seat_state(std::uint32_t bank, std::span<const std::int32_t> slots,
                                      std::span<const std::uint32_t> free_list) {
     if (impl_ == nullptr || bank >= impl_->slot_of.size()) { return; }

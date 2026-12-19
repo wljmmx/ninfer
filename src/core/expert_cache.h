@@ -447,6 +447,10 @@ void prepare(std::span<const ExpertCacheKey> required, cudaStream_t stream = nul
     // Prototype helper for the graph-native pool upload: clear the host ready bit of one seat so
     // the next prepare() re-uploads that expert's bytes.
     void invalidate_ready(std::uint32_t bank, std::uint32_t expert) noexcept;
+    // Prototype proof (NINFER_POOL_VERIFY): compare a pool slot's device bytes with the artifact
+    // entry image of `expert` (file_reader->read_entry_cached). True when byte-identical.
+    [[nodiscard]] bool validate_slot_bytes(std::uint32_t bank, std::uint32_t expert,
+                                            std::uint32_t slot) const;
 
     // port (sm_89): true when the pool can hold every bank's whole layer at the same time, so no
     // layer ever evicts another and the resident set is fixed for the pool's lifetime. That is the

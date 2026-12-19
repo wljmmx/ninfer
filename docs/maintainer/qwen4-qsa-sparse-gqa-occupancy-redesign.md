@@ -3397,3 +3397,27 @@ Next: compare more state pieces (QSA tail / PLE history / dumps include those - 
 was printed above), repeat runs to sample the token variability, and compare device seat/upload
 state of the suspect layers against the host rule; the slot-bytes==artifact probe is still
 outstanding.
+
+## 141. 00:10 slot-bytes==artifact probe: implemented and first result - early uploads match, but most changed keys' slot bytes are NOT the artifact image (totals ok=753 bad=2573); verify run also shows step2=1066 (variability)
+
+Implemented:
+- `ExpertCache::validate_slot_bytes(bank, expert, slot)`: reads `pool().data + slot_offset(slot)`
+  (image_bytes from files[bank].experts[expert].image_bytes) D2H and compares with
+  `file_reader->read_entry_cached(entry, ...)` reference.
+- ExpertStream::split_seat_host_upload: `NINFER_POOL_VERIFY=1` validates every key it just
+  "uploaded" (host slot_of after restore) and prints `[slotverify] checked=.. ok=.. bad=.. totals`.
+
+Run (graph-doorbell, 4 new, POOL_ADMIT/SEAT/UPLOAD/VERIFY=1, all layers):
+- first checks: checked=4 ok=4; 4 ok=4; 4 ok=4; 2 ok=2; 2 ok=2 ... -> early uploads correct;
+- totals at the end: **ok=753 bad=2573** -> the majority of "uploaded" keys do not have the
+  artifact image in the slot afterwards. So the upload path (prepare + wait_for_progress +
+  sync on the side stream, after our restore_seat_state/invalidate_ready) is not actually
+  landing the right bytes for most changed keys (candidates: prepare filtered keys by stale
+  ready/queued bits, wait_for_progress not waiting for these turns, host slot_of mismatch,
+  owner/entry indexing).
+- also this run printed step2 = 1066 (baseline) where the same k without VERIFY gave 4777 ->
+  the cudaMemcpy/validation itself perturbs timing; variability is not fully gone.
+
+Next: for the first bad key print bank/expert/slot + first differing byte + whether prepare
+counted it (last_uploaded/ready/queued); likely the upload scheduling/ready bookkeeping needs to
+be updated for the device-driven changed set; then retest k repeats and the state dump items.
