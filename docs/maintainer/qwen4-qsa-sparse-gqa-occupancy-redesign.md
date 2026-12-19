@@ -1668,3 +1668,19 @@ From STAGE_TIMING forced CPU: host_submit150–158ms/token vs compute~13ms. Door
   kernel is not the cause.
 - Next debug would be the static-profile prefill fetch/route path (or restrict static seats to
   decode, where columns=1 and the earlier prefills/decodes worked). No code change this round.
+
+## 101. 10:09 static seats are the cause of the profile prefill NaN: disabling them makes the request pass
+
+- Ran NINFER_EXPERT_PROFILE=q4_expert_profile.bin + NINFER_CPU_SPLIT_FAST=1 with
+  NINFER_HOST_STATIC_SEATS=0:
+  - request OK, wall11.73s, prefill1.06k, decode8.5 (still 16-token sample)
+  - no static seat plan, no NaN, no CPU prefill error.
+- With static seats enabled (default for profile), same setup failed at prefill columns2048 with
+  `[cpu-route] t=154 ... coef=nan`.
+- Hence static host seats (or the seat-plan prefill address/mask path) are the NaN source, not the
+  CPU kernel. Static-seat code is decode-gated in ensure_split, but the prefill still sees
+  split_cpu_only_ / seat state leading to bad coefficients/KV.
+- Next: either make the seat plan strictly decode-only (prefill uses the normal dynamic host
+  tier/upload path; need ensure host tier addressing consistent), or fix the prefill CPU mask /
+  fetch when seats installed. The decode-only option is simpler and matches the code comment that
+  static sets only pay on decode.
