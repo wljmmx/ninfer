@@ -393,6 +393,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         submit_range.emplace(nvtx::Name::DecodeOrdinarySubmit, nvtx::Category::Decode,
                              static_cast<std::uint64_t>(lanes.size()));
         DecodeGraphExecutable* executable = nullptr;
+        const bool o1_graph = std::getenv("NINFER_O1_GRAPH") != nullptr &&
+                              std::getenv("NINFER_O1_SKIP") != nullptr;
         ops::CausalAttentionExecutionEnvelope envelope{maximum_frontier + 1, maximum_frontier + 1};
         if (use_cuda_graph) {
             // Q30: whether whole-layer capture is actually in force, as opposed to a planner flag
@@ -411,6 +413,10 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             }
             DecodeGraphProfile& profile =
                 ordinary_graphs.select(static_cast<std::uint32_t>(lanes.size()), maximum_frontier);
+            // Capture the O1 skip path: the host fetch and its cudaStreamSynchronize must not be
+            // inside the captured body. At runtime a dirty verdict restores the saved state and
+            // replays through the eager path below.
+            if (o1_graph && lanes.size() == 1) { execution::o1_arm_skip(true); }
             executable = &ordinary_graphs.install(profile);
             envelope   = {profile.min_execution_frontier + 1, profile.max_execution_frontier + 1};
         }
@@ -505,6 +511,11 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                                             state_store->physical_slot(*o1_step_image), device.stream);
                     o1_armed = o1_last_clean;
                 }
+            }
+            if (executable != nullptr && o1_graph && o1_step_image && lanes.size() == 1) {
+                // A captured body always takes the skip path; the device verdict decides whether
+                // the token is kept or replayed.
+                o1_armed = true;
             }
             execution::o1_arm_skip(o1_armed);
         }
@@ -669,8 +680,9 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             device.synchronize();
             execution::o1_arm_skip(false);
             execution::step_miss_reset();
+            // The captured body took the skip path; a replay must execute the eager fetch path.
             execution::ordinary_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
-                                             envelope, executable);
+                                             envelope, o1_graph ? nullptr : executable);
             device.synchronize();
             if (execution::step_miss_read() != 0) {
                 throw std::logic_error("O1 replay ran dirty on the normal path");

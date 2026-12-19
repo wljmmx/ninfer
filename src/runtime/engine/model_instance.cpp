@@ -3515,7 +3515,13 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         // the one tier that can actually capture (full residency). every_layer is the
         // construction-time form of "no layer needs a host fetch": with one window per bank
         // and the whole set preloaded, no route can miss.
-        if (graph_ok && !every_layer && !window_graph_host_leg) {
+        // Experimental O1 graph path: with NINFER_O1_GRAPH the decode step is captured while
+        // o1_arm_skip(true) is in force; the device-side verdict is read after every replay and a
+        // dirty step falls back to the eager fetch path (see decode.cpp). Without the opt-in the
+        // original guard stands.
+        const bool o1_graph = std::getenv("NINFER_O1_GRAPH") != nullptr &&
+                              std::getenv("NINFER_O1_SKIP") != nullptr;
+        if (graph_ok && !every_layer && !window_graph_host_leg && !o1_graph) {
             std::fprintf(stderr,
                          "[graph] skipped: layer needs host fetch (pool cannot hold every layer; "
                          "the split path's stream sync is illegal inside a capture)\n");

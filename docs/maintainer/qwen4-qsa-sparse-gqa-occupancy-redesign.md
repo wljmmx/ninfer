@@ -1273,3 +1273,17 @@ than global top-N of decayed scores.
 - `--max-concurrency 1` server fails warmup in host-fill lane queue (strict) on this setup; not usable for this test.
 - Next intermediate target: allow CUDA graph capture when O1 device verdict is active (currently graph skip
   is unconditional every_layer check) + make replay disable graph; and reduce the ~13ms model/host cost.
+
+## 74. 08:14 first O1 graph capture attempt: blocked by Qwen3.5 physical layout affine check
+
+- Implemented env-gated NINFER_O1_GRAPH (plus NINFER_O1_SKIP, 5 state-image slots) allowing the
+  graph guard to proceed with a non-every_layer pool; capture body arms o1_arm_skip(true); a dirty
+  verdict replays via eager (nullptr executable). Built.
+- Run no-spec + --cuda-graph + O1_SKIP/O1_GRAPH + STATE_IMAGE_DEVICE_SLOTS=5 failed at startup:
+  `FATAL server failed during startup | Qwen3.5 physical sequence layout is not affine in Main KV
+  page capacity: groups=6437 resident=6437 min_groups=4096 actual=883213313 expected=832881665
+  stride=2560 ... graph=50331648 ...`
+  So allowing graph at 262k changes the planner graph allowance / physical layout, and the QSA
+  streaming layout fails the affine check before capture. Need adjust graph planner/layout for
+  the streamed QSA capacity (or reduce max context for a first capture test).
+- Experimental code is env-gated and committed; default path unchanged.
