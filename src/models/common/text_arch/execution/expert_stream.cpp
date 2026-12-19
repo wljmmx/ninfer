@@ -4264,6 +4264,16 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // P4.1b: the A/B counters split prefill from decode without touching either path's behavior. The
     // warm-up prefill chunk is the only ensure() with tokens above the update threshold.
     decode_step_ = tokens <= kSplitSetUpdateTokens;
+    // P4.6b: a profile seat plan is an exact partition, and it only pays (and only stays
+    // addressable) on the decode shape it was ranked for. A prefill chunk routes ~8x the ids per
+    // token, so it keeps the ordinary dynamic window cache: the tier's reserved pages are handed
+    // back to the bump pointer for the chunk and restored, with only still-valid seat mappings, at
+    // the first decode step. This is what keeps prefill's own spill set (which is not the profile
+    // complement) from going to the CPU half with no page to read.
+    if (!static_placement_ && host_ != nullptr && static_host_seats_ &&
+        host_->seat_plan_installed()) {
+        host_->set_seat_partition(decode_step_);
+    }
     // P4.2a: a prefill keeps the dynamic path and re-arms the pivot. The fixup is cheap and correct
     // for a second request: the next decode step re-installs the fixed sets in front of the tables it
     // publishes, so a prefill that moved the pool cannot leave a stale permanent partition behind.
@@ -5148,6 +5158,30 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
             }
         }
     }
+    // P4.6b: a profile seat plan is an exact partition (pool = profile core, tier = complement in
+    // permanent seats), so the CPU half may only take a route the tier actually seats. Handing it
+    // a core expert makes host->ensure() decline the page (claim returns no slot) and the CPU reads
+    // offset 0. Restrict the mask to the plan's complement. A no-op when the policy is off.
+    if (decode_step_ && !static_placement_ && static_host_seats_ && host_ != nullptr &&
+        host_->seat_plan_installed()) {
+        std::vector<std::uint8_t> hosted(static_cast<std::size_t>(count_), 0);
+        for (std::size_t index = 0; index < split_.size(); ++index) {
+            auto& mask = split_cpu_only_[index];
+            if (mask.empty()) { continue; }
+            std::fill(hosted.begin(), hosted.end(), std::uint8_t{0});
+            for (const auto expert : host_->static_seat_experts(split_[index].bank)) {
+                if (expert < hosted.size()) { hosted[expert] = 1; }
+            }
+            for (std::size_t e = 0; e < mask.size(); ++e) {
+                if (mask[e] != 0 && hosted[e] == 0) { mask[e] = 0; }
+            }
+        }
+        std::size_t counted = 0;
+        if (!split_cpu_only_.empty()) {
+            for (const auto bit : split_cpu_only_[0]) { counted += bit != 0 ? 1U : 0U; }
+        }
+        cpu_routes_this_layer = static_cast<int>(counted);
+    }
     split_cpu_routes_ = static_cast<std::uint32_t>(cpu_routes_this_layer);
 
     std::array<std::vector<std::uint32_t>, 3> wanted;
@@ -5172,6 +5206,62 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         // profile core and the tier's profile complement are then disjoint and together cover every
         // expert id, which is what keeps every route off the CPU half.
         const bool planned_tier = static_host_seats_ && host_ != nullptr && host_->seat_plan_installed();
+        // P4.6b: decode on a profile seat plan. The tier's permanent pages are the profile complement,
+        // so the pool's set must be the disjoint profile core - the id-prefix set this mode used to
+        // install for decode is not the plan's complement, so any route outside the prefix had no
+        // seat in EITHER half: host->ensure() declined it (claim returns no slot) and the CPU half
+        // then read the gate/up/down view at offset 0, i.e. another expert's bytes. That is the
+        // NaN bug. No admissions here: a seat plan is an EXACT partition, and swapping the coldest
+        // core member for a route would make the swapped-out expert unaddressable the moment the
+        // router wants it again. The core is built once per layer and held for the whole run.
+        // Prefill is deliberately not on this branch: the seat partition is decode-only (its tier is
+        // switched to the plain window cache for a prefill chunk), so a chunk keeps its own set.
+        if (!static_placement_ && planned_tier && !frozen_ && tokens <= kSplitSetUpdateTokens &&
+            ring_slots[index] == 0 && !devroute_pred) {
+            auto& fixed = static_set_[index];
+            if (fixed.empty()) {
+                if (ranked.empty()) {
+                    ranked.resize(count_);
+                    std::iota(ranked.begin(), ranked.end(), 0U);
+                    std::stable_sort(ranked.begin(), ranked.end(),
+                                     [&](std::uint32_t a, std::uint32_t b) {
+                                         return precedes(a, b, hot_score_, cold_rank_);
+                                     });
+                }
+                const std::size_t seats = std::min<std::size_t>(
+                    cache_->resident_capacity(split_[index].bank),
+                    static_cast<std::size_t>(count_));
+                // The core is the complement of the INSTALLED seat plan, not a second ranking:
+                // two rankings over equal scores (many profile rows are zero) can break a tie
+                // differently, and an expert in neither half is the offset-0 bug again. Excluding
+                // the plan's experts makes the partition exact by construction.
+                std::vector<std::uint8_t> on_host(static_cast<std::size_t>(count_), 0);
+                for (const auto expert : host_->static_seat_experts(split_[index].bank)) {
+                    if (expert < on_host.size()) { on_host[expert] = 1; }
+                }
+                fixed.reserve(seats);
+                for (const auto expert : ranked) {
+                    if (fixed.size() >= seats) { break; }
+                    if (on_host[expert] != 0) { continue; }
+                    if (!split_cpu_only_[index].empty() &&
+                        split_cpu_only_[index][static_cast<std::size_t>(expert)] != 0) {
+                        continue;
+                    }
+                    fixed.push_back(expert);
+                }
+                ++static_builds_;
+            }
+            set = fixed;
+            std::fill(chosen.begin(), chosen.end(), false);
+            for (const auto expert : set) { chosen[expert] = true; }
+            split_prev_[index] = set;
+            if (index == 0) {
+                for (std::size_t i = 0; i < values; ++i) {
+                    if (chosen[static_cast<std::size_t>(route_ids[i])]) { ++inside_gate; }
+                }
+            }
+            continue;
+        }
         if (static_placement_ && !frozen_ && (!static_host_seats_ || planned_tier) &&
             ring_slots[index] == 0 && !devroute_pred && tokens <= kSplitSetUpdateTokens) {
             auto& fixed = static_set_[index];
@@ -9056,6 +9146,5 @@ std::span<const std::int32_t> ExpertStream::devroute_miss_keys() const noexcept 
 }
 
 } // namespace ninfer::models::text_arch::execution
-
 
 

@@ -1739,3 +1739,76 @@ From STAGE_TIMING forced CPU: host_submit150–158ms/token vs compute~13ms. Door
   seat plans without static placement is not safe. Patch reverted.
 - Thus static-profile decode remains at idle-prefix fallback (11.6 tok/s with chunk512); static
   placement variants crash. Need a deeper static-seat implementation or doorbell, not this patch.
+
+## 107. 11:37 ROOT CAUSE: supplied profile was all zeros + static seats were not an exact partition
+
+- The supplied `q4_expert_profile.bin` is **all zeros** (125952 B = 123 rows x 256, zero non-zero
+  floats). The gate/up/down form only accumulates route scores with `NINFER_SPLIT_HOT_SCORE=1`; the
+  old dump was written without it, so there was no ranking at all. Every "profile core" was just
+  the stable id order 0..187 and the "profile complement" the id suffix: the seat plan never ranked
+  anything, which is why decode stayed at the id-prefix 11.6 tok/s.
+- With a seat plan installed, prefill chunk2048 is an exact-partition bug: prefill builds the pool
+  set from the chunk's own routes (`seat_window`: capacity=256) and spills the rest to the CPU
+  half. Static seats leave only 68 host pages per bank, pinned to the profile complement. A spill
+  expert outside the complement makes `claim()` return no slot (0xffffffff); `fill_locked` does
+  `continue`, leaving `state_[bank].slot_of[expert]=none` and `gate_up_offsets/down_offsets[expert]`
+  at their initial **0**. The CPU half then computes that expert from slot 0's bytes (another
+  expert's gate/up/down weights). The hidden state diverges and the router produces the NaN
+  coefficient at layer31 token154 (`[cpu-route] ... coef=nan`). Explains all earlier evidence:
+  seats off passes; chunk512 passes (smaller/covered spill); chunk2048 fails; CPU policy/merged
+  prefill irrelevant. The old decode branch (`static_host_seats_ && decode_step_`) had the same
+  hole: it forced the pool to id prefix 0..187 even though the plan's complement was the profile
+  coldest 68 - routes in 188..255 outside that complement had no page in either half.
+
+### Fix (P4.6b; default path untouched: no static plan -> no behaviour change)
+
+- `host_expert_residency.h`: new `set_seat_partition(bool)` makes static seats **decode-only**. A
+  prefill chunk returns the reserved pages to the ordinary dynamic window cache
+  (`used_dynamic_=0`, seat claim and reserved-page victim protection switched off); the first
+  decode step restores `used_dynamic_=class seat totals` and rebuilds the dynamic range keeping
+  only plan-owned mappings, dropping everything the chunk put there. A routed fill that gets no
+  seat while the partition is armed now **throws** ("host static seats: routed expert ... has no
+  seat") instead of `continue` (the old silent offset-0).
+- `expert_stream.cpp` `ensure_split`: toggle the partition per step only when a profile seat plan
+  is installed (the id-prefix default is untouched). On decode the pool's fixed set is the exact
+  complement of the installed seat plan - derived from `static_seat_experts(bank)`, not a second
+  ranking, so equal/zero scores cannot split an expert out of both halves - and has **no
+  admissions** (swapping a member out would make it unaddressable when routed again). Prefill keeps
+  its dynamic route-driven set so there is no CPU-half spill into unseated pages. With
+  `NINFER_CPU_PATH_POLICY=on` the CPU mask is restricted to host-seat experts (default policy off).
+- `model_instance.cpp`: an all-zero profile now warns
+  (`... is all zeros (no ranking; was it dumped without NINFER_SPLIT_HOT_SCORE=1?)`).
+- Real profile generated: `NINFER_HOST_STATIC_SEATS=0 NINFER_SPLIT_HOT_SCORE=1
+  NINFER_EXPERT_PROFILE_DUMP=...q4_expert_profile_learn.bin`, 40k prompt / max-new 160 (120 banks
+  x 256 floats, 30720 floats; only 92-166 distinct experts per layer were ever routed; the top188
+  covers 100% of observed routes). Copied over `.temp/qsa_stream/q4_expert_profile.bin`; the
+  all-zero original is `.temp/qsa_stream/q4_expert_profile.zero.bin`.
+
+### Measured (single lane, 40k chars / 11,965 prompt, chunk1024, NINFER_CPU_SPLIT_FAST=1)
+
+| run | profile | outcome | prefill | decode |
+|---|---|---|---|---|
+| seat_base1 before | zero | HTTP 500 layer31 token154 NaN | - | - |
+| seat_final1 after | zero | OK, no NaN | 1.06k | 11.9 |
+| seat_learned_static1 after | learned | OK | 1.04k | **58.7** |
+| seat_final_real1 after | learned | OK | 1.02k | **52.6** |
+| seat_final_smoke1 (16 new) | learned | OK | 973 | 41.5 |
+
+- Decode with a real profile is 52.6-58.7 tok/s vs 11.6-11.9 before (about 4.5-5x); decodehost
+  1.0-1.2 s per 64 tokens (was 5.3-5.4 s). After the fix a prefill chunk is back at the no-seat
+  default 1.06k (the 189 tok/s profile-core-prefill experiment is reverted).
+- Trace evidence (seat_learned_diag1, 16 new): `ensure-layer ... wanted=188/188/188
+  seats=188/188/188 addr=7.90-7.95/8` addressable routes per layer (zero profile: 5.78-5.83/8);
+  CPU half now sees ~0.1 route/layer at 0.07ms compute. Decodehost 348ms/16; per-layer gaps are
+  route readback 60-290us, ensure 10-20us, mask 13us, cpu 0, shared 23-60us - the remaining cost
+  is host submit/route readback, not the CPU half.
+- Validation: 4000-char warmup then 40k main req#2 = prefill 1.04k / decode 43.8 (seat partition
+  disarm/re-arm across requests works); `NINFER_CPU_PATH_POLICY=on` 36.6 OK; policy on +
+  `NINFER_CPU_FORCE_ROUTES=4` 41.8 OK (mask guard exercised, no no-seat throw); no-profile default
+  1.06k / 42.7 OK; zero-profile file warns and still passes (1.09k / 11.0).
+- `NINFER_TIER_ALIAS=1` observation: zero profile 30.7 tok/s (vs 11.6 without alias); learned
+  profile 51.7 tok/s (vs 52.6 without) - not used by default, and it does not beat the CPU half.
+- Still blocked: prefill ~1.0k (not 7k) - seats only hold the complement; decode 52-59 (not
+  150-180) - decodehost is still route/mask/ensure + a few CPU-half experts per layer, plus
+  occasional ms-scale CPU-compute outliers; doorbell overlap/host accounting is the next step
+  (other lane). `NINFER_STATIC_PLACEMENT=1` + profile (#105/#106) untouched.

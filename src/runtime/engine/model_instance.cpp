@@ -1494,6 +1494,21 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                 std::fclose(profile);
                 const std::size_t profile_banks = experts != 0 ? rows.size() / experts : 0;
                 if (profile_banks >= descs.size()) {
+                    // A profile dumped without NINFER_SPLIT_HOT_SCORE=1 is all zeros: the split form
+                    // never scored its routes, so the "ranking" is just id order. Say so - the seat
+                    // plan would otherwise look profile-ranked while being the id prefix again.
+                    bool ranked = false;
+                    for (const float score : rows) {
+                        if (score != 0.0F) { ranked = true; break; }
+                    }
+                    if (!ranked) {
+                        std::fprintf(stderr,
+                                     "[host] static seat plan: profile %s is all zeros (no ranking; "
+                                     "was it dumped without NINFER_SPLIT_HOT_SCORE=1?) - the plan "
+                                     "falls back to id order\n",
+                                     profile_path);
+                        std::fflush(stderr);
+                    }
                     std::vector<std::vector<std::uint32_t>> plan(descs.size());
                     std::vector<std::uint32_t> order(experts);
                     bool ok = true;

@@ -1341,7 +1341,18 @@ public:
                     } else {
                         slot = claim(index, expert, /*prefetch=*/false, nullptr, /*static_fill=*/false);
                     }
-                    if (slot == kNone) { continue; }
+                    if (slot == kNone) {
+                        // P4.6b: an armed seat partition is exact. A routed fill without a seat
+                        // would leave the CPU half reading slot 0's bytes under another expert's
+                        // name, which is the silent corruption the profile path died of. Fail
+                        // loudly instead.
+                        if (static_seats_ && seat_partition_active_ && !speculative) {
+                            throw std::runtime_error(
+                                "host static seats: routed expert " + std::to_string(expert) +
+                                " has no seat in bank " + std::to_string(index));
+                        }
+                        continue;
+                    }
                     commit(slot);
                     prefetched_[slot] = 0;
                 } else {
@@ -1700,6 +1711,11 @@ public:
                     // A speculative fill or a backfill that found no evictable slot: the expert
                     // simply is not there this time. A routed fill never returns kNone (claim throws
                     // instead), so the CPU half cannot read a stale offset.
+                    if (static_seats_ && seat_partition_active_ && !prefetch) {
+                        throw std::runtime_error(
+                            "host static seats: routed expert " + std::to_string(expert) +
+                            " has no seat in bank " + std::to_string(bank.index));
+                    }
                     continue;
                 }
                 load(bank.index, expert, slot);
@@ -2768,6 +2784,7 @@ private:
                 std::fflush(stderr);
                 return;
             }
+            seat_class_total_[c] = static_cast<std::uint32_t>(class_seats[c]);
         }
         seat_base_.assign(bank_count, 0);
         seat_count_.assign(bank_count, 0);
@@ -2838,7 +2855,7 @@ private:
         // expert the pool does hold are not part of the static partition; they fall through to the
         // dynamic range below, and when that range is exactly the seats (the gate budget) there is
         // nothing to hand out - the fill gets "no slot" and the upload reads the artifact instead.
-        if (static_seats_ && !prefetch && bank < seat_base_.size()) {
+        if (static_seats_ && seat_partition_active_ && !prefetch && bank < seat_base_.size()) {
             // P4.2: a bank with an explicit seat plan (profile complement, see
             // plan_static_seat_lists) takes the expert's reserved page from that plan. The id-prefix
             // default stays for callers that never installed one.
@@ -2937,7 +2954,9 @@ private:
             // P4.1: a static seat is never a victim, whatever its age. Its page and its placement
             // are permanent in this mode; evicting one would be exactly the every-step churn the
             // mode exists to remove.
-            if (s < seat_reserved_.size() && seat_reserved_[s] != 0) { continue; }
+            if (seat_partition_active_ && s < seat_reserved_.size() && seat_reserved_[s] != 0) {
+                continue;
+            }
             if (slot_last_use_[s] < coldest) {
                 coldest = slot_last_use_[s];
                 victim  = s;
@@ -2957,7 +2976,7 @@ private:
             // expert outside the complement has no churn space to take. Declining it sends the
             // upload to the artifact (expert_cache.cpp already supports a null arena image), which
             // is correct and leaves every seat where it was.
-            if (static_seats_ && !stripe_static) { return kNone; }
+            if (static_seats_ && seat_partition_active_ && !stripe_static) { return kNone; }
             throw std::runtime_error(victim == kNone
                                          ? "host expert arena: every slot is in flight"
                                          : "host expert arena: nothing to evict");
@@ -3110,6 +3129,54 @@ public:
     // that home run instead of a heat ranking. The plan is made in the constructor, before any
     // stream attaches, so the flag is read without the lock.
     [[nodiscard]] bool static_seats() const noexcept { return static_seats_; }
+    // P4.6b: arm / disarm the static-seat partition. It is decode-only: a prefill chunk releases the
+    // reserved pages back to the ordinary dynamic window cache (used_dynamic_ = 0, no reserved-page
+    // protection), and the first decode step arms it again. Arming keeps a mapping only when it is
+    // the plan's own expert in the expert's own seat; every mapping a prefill chunk put into the
+    // dynamic range is dropped, because those pages are reserved again. Without this a chunk's
+    // spill routes (not the profile complement) had no seat - host->ensure() declined them and the
+    // CPU half read gate/up/down at offset 0.
+    void set_seat_partition(bool active) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (!static_seats_ || seat_partition_active_ == active) { return; }
+        seat_partition_active_ = active;
+        if (!active) {
+            for (std::uint32_t c = 0; c < class_count_; ++c) { used_dynamic_[c] = 0; }
+            return;
+        }
+        for (std::uint32_t c = 0; c < class_count_; ++c) { used_dynamic_[c] = seat_class_total_[c]; }
+        const auto dyn_lo = dynamic_base_;
+        const auto dyn_hi = routed_capacity_;
+        for (std::size_t b = 0; b < state_.size(); ++b) {
+            auto& table = state_[b].slot_of;
+            for (std::uint32_t e = 0; e < table.size(); ++e) {
+                const auto slot = table[e];
+                if (slot < dyn_lo || slot >= dyn_hi) { continue; }
+                const bool own_seat =
+                    b < seat_index_.size() && e < seat_index_[b].size() &&
+                    seat_index_[b][e] != kAbsentSlot && b < seat_base_.size() &&
+                    slot == seat_base_[b] + seat_index_[b][e] && slot_bank_[slot] == b &&
+                    slot_expert_[slot] == e;
+                if (!own_seat) { table[e] = kNone; }
+            }
+        }
+        for (std::uint32_t slot = dyn_lo; slot < dyn_hi; ++slot) {
+            slot_bank_[slot]   = kNone;
+            slot_expert_[slot] = kNone;
+        }
+        for (std::size_t b = 0; b < state_.size(); ++b) {
+            const auto& table = state_[b].slot_of;
+            for (std::uint32_t e = 0; e < table.size(); ++e) {
+                const auto slot = table[e];
+                if (slot >= dyn_lo && slot < dyn_hi) {
+                    slot_bank_[slot]   = static_cast<std::uint32_t>(b);
+                    slot_expert_[slot] = e;
+                }
+            }
+        }
+        ++slot_generation_;
+        for (auto& generation : bank_generation_) { ++generation; }
+    }
     // P4.2: replace the id-prefix default with an explicit per-bank seat plan (typically the profile
     // complement: the experts the Device pool does not keep). Must be called after construction and
     // before the first fill. The bank set sizes cannot change - the seats themselves are already
@@ -3391,6 +3458,9 @@ private:
     // for the complement, and the victim scan never picks a reserved page. Off by default, in
     // which case all four members are empty or false and the tier behaves exactly as before.
     bool static_seats_ = false;
+    // P4.6b: the partition is armed only for decode (see set_seat_partition).
+    bool seat_partition_active_ = true;
+    std::array<std::uint32_t, kMaxClasses> seat_class_total_{};
     std::vector<std::uint32_t> seat_base_;
     std::vector<std::uint32_t> seat_count_;
     std::vector<std::uint8_t> seat_reserved_;
@@ -3516,6 +3586,5 @@ private:
 };
 
 } // namespace ninfer::models::text_arch::execution
-
 
 
