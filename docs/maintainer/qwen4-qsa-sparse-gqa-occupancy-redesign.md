@@ -1640,3 +1640,21 @@ From STAGE_TIMING forced CPU: host_submit150–158ms/token vs compute~13ms. Door
      writes mapped host_out, sets flag;
   4. main enqueues wait+merge with mapped host_out for each layer and runs ahead.
 - This is the actual scope of the doorbell rewrite. No code changed yet; goal active.
+
+## 99. 10:05 host_submit breakdown: host-tier fill dominates; static profile + fast CPU now passes A8 but fails prefill ids
+
+- FORCE=8 with NINFER_SPLIT_TIMING/CPU_TIMING:
+  - `[cpu-half] experts=8 tokens=1 fill=0.66–3.33ms compute=0.235–0.258ms per expert`
+  - fill per expert 83–417us (host tier ensure), compute per expert ~30us in this sample
+  - `[host] cpu=21.86ms write=0.96ms (device merge) per token` for 16 tokens
+  - So the 150ms host_submit is mostly **host-tier fill** (83–417us/expert ×8 ×40), not CPU dot
+    (now 30–41us/expert).
+- Retried the static-profile host-seat path (NINFER_EXPERT_PROFILE=q4_expert_profile.bin) with
+  NINFER_CPU_SPLIT_FAST=1: it got past the previous GGML "no A8" error (the fast kernel is used),
+  but failed at prefill:
+  `text/layers/31 prefill columns=2048: routed_swiglu CPU: invalid route ID or coefficient`
+  → static-seat CPU-half prefill route ids/coefficients are invalid for this fast path.
+- Implication: to remove the fill cost we need the static/profile host tier; its prefill route
+  path needs debugging (maybe static seats should only be used for decode, or prefill ids need
+  the normal CPU/split route). Doorbell alone would overlap CPU dot but not 100ms+ of host tier
+  fill unless the host tier is preloaded for the hot set.
