@@ -3520,3 +3520,55 @@ artifact image includes a header not present in the slot, or slot_offset/index m
   step (temporary NINFER_POOL_SYNC_SET): prefill aborts with "host static seats: routed expert
   N has no seat in bank B" (the device set breaks the host static seat-plan complement), so
   that path was removed. State-level exactness is still open; token-level correctness is fixed.
+
+## 145. P0-1 zero-doorbell all-resident captured body: design + scope (no code landed this turn; context handoff)
+
+Goal (from qwen4-strata-alignment-plan.md P0-1): for the static learned-profile decode step,
+capture a body with NO host placement refresh, NO doorbell signal/wait and NO mapped merge -
+just the fixed partition's `routed_swiglu(MaskOnes(device mask), AddResidual, residual)` like the
+existing missing==0 branch - when the decode resident set covers every routed expert of the
+window. Acceptance: 64-token greedy identical to baseline and decode >= baseline (67.5 at
+4000 chars / 64 new, stage host_submit ~11-12 ms).
+
+Current ingredients already exist and should be reused, not rebuilt:
+- `o1_skip_armed()` branch in ffn.cpp (~3147): masked `routed_swiglu(MaskOnes(mask_device),
+  AddResidual, residual)` + `moe_route_miss_keys` step gate; decode's `o1_armed` flow
+  (decode.cpp ~510-640, ~830-930) is exactly "if all routes covered use the captured result,
+  else eager replay of the token".
+- `NINFER_DEVROUTE` (expert_stream devroute_prediction/miss arm) and the fixed device mask
+  (and3 of the three split masks) already exist.
+- The graph-doorbell prototype (NINFER_CPU_DOORBELL_GRAPH + POOL_ADMIT/SEAT/UPLOAD) is now
+  token-exact (bd8abf131: 12/64-new == baseline) but slower (54.7 vs 61.5) - it must stay behind
+  its env and NOT be in the P0-1 body.
+
+Minimal P0-1 route (proposed):
+1. New env `NINFER_ZERO_DOORBELL=1` (only with --cuda-graph + O1 skip/arm gates + learned profile
+   with static seat plan): in capture, skip `refresh_split_placement` (decode.cpp ~780-821) and
+   skip the doorbell branch; body is the existing masked-AddResidual form (reuse o1_skip_armed
+   branch). The device mask = and3 of the frozen split masks = static 188-seat partition.
+2. Validity gate on device: after the router, `moe_route_miss_keys` counts routes outside the
+   mask (already exists). Step verdict 0 -> keep captured token; verdict > 0 -> eager replay
+   (existing O1 path). No doorbell.
+3. Expected gains: removes per token: refresh_split_placement loop (40 streams x publish), and
+   the per-layer signal/wait/merge of the doorbell. host_submit ~11-12 ms -> the O1 numbers seen
+   earlier (~decodehost 30-40 ms/64 tokens, host_submit small); decode target: at least baseline
+   67.5, likely 100+ if the capture is clean.
+4. Files to touch: ffn.cpp (skip branch selection + guard), decode.cpp (arming/env, skip
+   refresh), expert_stream.h/.cpp only if the frozen mask / miss gate needs a new accessor.
+   Default path unchanged (all behind the new env).
+
+Caveat from prior work (must be re-measured, not assumed): the O1 captured body with fixed
+masks was NOT token-exact in earlier rounds - when the decode eager path re-published the
+addressable mask per step (host placements / admission) the captured body's frozen mask
+differed from eager, giving a state difference at step 2. This is why P0-1 needs the "only when
+the device mask covers all routes" gate AND a comparison of the captured-body state vs eager
+(e.g. NINFER_STATE_DUMP at step 2 and before the first token flip). If the static learned
+profile's mask covers all routes at every step (audit says [split-form] addressable ~7.8-8.0/8,
+host_routes 0, [ctl] static cov60% no_miss68% - i.e. ~1-2 routes per 8 are NOT covered at
+decode), the gate will fire often and the fallback (eager replay) would eat the gain; so P0-1
+must also either (a) widen the static partition / use DEVROUTE fixed mask so coverage is 8/8 for
+the decode window, or (b) accept the replay when uncovered and measure its real rate.
+
+Status: no code landed this turn (context limit). Next owner: implement steps 1-4 with the env
+default off, run 64-new baseline vs zero-doorbell (compare full text hash + state dump step 2),
+report decode/host_submit and the uncovered-route replay rate.
