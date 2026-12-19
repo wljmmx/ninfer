@@ -22,9 +22,16 @@
 #include "core/transfer.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/act_quant_a8.h"
+#include <cuda.h>
 #include <cstdio>
 #include <cuda_bf16.h>
+#include <immintrin.h>
+#include <array>
+#include <atomic>
 #include <algorithm>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <vector>
 #include "ninfer/ops/w4a8.h"
 #include "ninfer/ops/linear_add.h"
@@ -1461,6 +1468,419 @@ void predict_next_layer(const Tensor& residual, const RoutedMoeParameters& next,
     return layout.peak_bytes(256);
 }
 
+// Strata-style mapped-pinned doorbell for the split layer's CPU half (NINFER_CPU_DOORBELL=1).
+//
+// The default split path is synchronous on the host twice: fetch_host_routed_rest waits for the
+// D2H of x/residual/ids/coefficients, and split_host_routed_ffn fills the host tier, runs the CPU
+// kernel, then enqueues the H2D and the merge. This block replaces both waits with one
+// stream-ordered hand-off:
+//
+//   stream: pack_kernel -> doorbell_signal_kernel(in_flag, gen) -> ...Device half...
+//           -> cuStreamWaitValue32(out_flag, gen) -> moe_merge_host_term(mapped host_out, ...)
+//   host:   one service thread waits for in_flag, fills the host tier, runs the CPU kernel into
+//           the mapped host_out plane and stores out_flag.
+//
+// Slots are allocated once per shape (grown when a larger layer arrives; old blocks are kept
+// because the service thread may still be reading them). Nothing is entered unless the switch is
+// on, so the default path is untouched.
+class CpuDoorbellRuntime {
+public:
+    struct Ticket {
+        int slot = -1;
+        std::uint32_t gen = 0;
+        CUdeviceptr out_dev = 0;
+        CUdeviceptr out_flag_dev = 0;
+        double issue_us = 0.0;
+    };
+
+    static CpuDoorbellRuntime& instance() {
+        // Process-lifetime daemons: leaking the runtime keeps its service thread and the CpuExecutor
+        // teams out of static-destruction order against the CUDA context at exit.
+        static CpuDoorbellRuntime* runtime = new CpuDoorbellRuntime();
+        return *runtime;
+    }
+
+    [[nodiscard]] Ticket begin(const Tensor& hidden, const Tensor& residual,
+                               const ops::ExpertRoutes& routes,
+                               const ops::RoutedSwiGLUProfile& profile, HostExpertResidency* host,
+                               const std::array<std::uint32_t, 3>& banks,
+                               const std::vector<std::int32_t>& addressable,
+                               cudaStream_t stream) {
+        throw_if_failed();
+        const int cols    = hidden.ne[0];
+        const int tokens  = hidden.ne[1];
+        const int top_k   = routes.ids.ne[0];
+        const auto align16 = [](std::size_t value) { return (value + 15U) & ~std::size_t{15}; };
+        const std::size_t x_bytes    = static_cast<std::size_t>(cols) * tokens * 2U;
+        const std::size_t ids_bytes  = static_cast<std::size_t>(top_k) * tokens * 4U;
+        const std::size_t input_need = ops::moe_pack_host_fetch_bytes(x_bytes, x_bytes, ids_bytes,
+                                                                      ids_bytes);
+        const std::size_t out_bytes = static_cast<std::size_t>(cols) * tokens * sizeof(float);
+        const int slot_index = next_slot_++ % kSlots;
+        Slot& slot = slots_[slot_index];
+        ensure_slot(slot, input_need, out_bytes);
+        gen_ = gen_ == 0xffffffffU ? 1U : gen_ + 1U;
+        const std::uint32_t gen = gen_;
+        const CUdeviceptr in_flag_dev  = slot.in_flag_dev;
+        const CUdeviceptr out_flag_dev = slot.out_flag_dev;
+        auto* const input_host = static_cast<std::uint8_t*>(slot.input.host);
+        const std::size_t off_res  = align16(x_bytes);
+        const std::size_t off_ids  = align16(off_res + x_bytes);
+        const std::size_t off_coef = align16(off_ids + ids_bytes);
+        Job job;
+        job.gen          = gen;
+        job.cols         = cols;
+        job.tokens       = tokens;
+        job.top_k        = top_k;
+        job.experts      = profile.experts;
+        job.profile      = profile;
+        job.host         = host;
+        job.banks        = banks;
+        job.mask         = addressable;
+        job.x            = reinterpret_cast<const std::uint16_t*>(input_host);
+        job.residual     = reinterpret_cast<const std::uint16_t*>(input_host + off_res);
+        job.ids          = reinterpret_cast<const std::int32_t*>(input_host + off_ids);
+        job.coefficients = reinterpret_cast<const float*>(input_host + off_coef);
+        job.out          = static_cast<float*>(slot.out.host);
+        job.out_bytes    = out_bytes;
+        job.in_flag      = slot.in_flag_host;
+        job.out_flag     = slot.out_flag_host;
+        const auto issue_begin = std::chrono::steady_clock::now();
+        ops::moe_pack_host_fetch(hidden.data, residual.data, routes.ids.data,
+                                 routes.coefficients.data, static_cast<int>(x_bytes / 2U),
+                                 static_cast<int>(ids_bytes / 4U), slot.input.dev, stream);
+        // A tiny system-scope signal kernel, not cuStreamWriteValue32: the latter orders the flag
+        // against the publish kernel only at stream scope, and the host could sample the generation
+        // before every mapped-pinned byte had landed (observed as a rare differing 64-token text).
+        ops::moe_doorbell_signal(reinterpret_cast<void*>(static_cast<std::uintptr_t>(in_flag_dev)),
+                                 gen, stream);
+        {
+            std::lock_guard<std::mutex> guard(queue_mutex_);
+            queue_.push_back(std::move(job));
+        }
+        queue_cv_.notify_one();
+        Ticket ticket;
+        ticket.slot          = slot_index;
+        ticket.gen           = gen;
+        ticket.out_dev       = reinterpret_cast<CUdeviceptr>(slot.out.dev);
+        ticket.out_flag_dev  = out_flag_dev;
+        ticket.issue_us      = std::chrono::duration<double, std::micro>(
+                                   std::chrono::steady_clock::now() - issue_begin)
+                                   .count();
+        return ticket;
+    }
+
+    void finish(const Ticket& ticket, const void* gpu_term, void* residual, int count,
+                cudaStream_t stream) {
+        throw_if_failed();
+        const auto wait_begin = std::chrono::steady_clock::now();
+        const CUresult wait   = cuStreamWaitValue32(reinterpret_cast<CUstream>(stream),
+                                                  ticket.out_flag_dev,
+                                                  static_cast<cuuint32_t>(ticket.gen),
+                                                  CU_STREAM_WAIT_VALUE_GEQ);
+        if (wait != CUDA_SUCCESS) {
+            throw std::runtime_error("cpu doorbell: the result gate wait was refused (" +
+                                     std::to_string(static_cast<int>(wait)) + ")");
+        }
+        const double gate_us = std::chrono::duration<double, std::micro>(
+                                   std::chrono::steady_clock::now() - wait_begin)
+                                   .count();
+        const auto merge_begin = std::chrono::steady_clock::now();
+        ops::moe_merge_host_term(reinterpret_cast<const void*>(ticket.out_dev), gpu_term, residual,
+                                 count, stream);
+        const double merge_us = std::chrono::duration<double, std::micro>(
+                                    std::chrono::steady_clock::now() - merge_begin)
+                                    .count();
+        if (trace_) {
+            static double acc_issue = 0.0, acc_gate = 0.0, acc_merge = 0.0;
+            static std::uint64_t calls = 0;
+            acc_issue += ticket.issue_us;
+            acc_gate += gate_us;
+            acc_merge += merge_us;
+            if (++calls % 40 == 0) {
+                std::fprintf(stderr,
+                             "[doorbell] pack+write=%.1fus gate=%.1fus merge=%.1fus per layer "
+                             "(host enqueue)\n",
+                             acc_issue / 40.0, acc_gate / 40.0, acc_merge / 40.0);
+                std::fflush(stderr);
+                acc_issue = acc_gate = acc_merge = 0.0;
+            }
+        }
+    }
+
+private:
+    static constexpr int kSlots = 4;
+    static constexpr std::size_t kSmallExperts = 4;
+
+    struct MappedBuffer {
+        void* host = nullptr;
+        void* dev  = nullptr;
+        std::size_t bytes = 0;
+    };
+    struct Slot {
+        MappedBuffer input;
+        MappedBuffer out;
+        std::uint32_t* in_flag_host  = nullptr;
+        std::uint32_t* out_flag_host = nullptr;
+        CUdeviceptr in_flag_dev      = 0;
+        CUdeviceptr out_flag_dev     = 0;
+    };
+    struct Job {
+        std::uint32_t gen = 0;
+        int cols = 0, tokens = 0, top_k = 0, experts = 0;
+        ops::RoutedSwiGLUProfile profile;
+        HostExpertResidency* host = nullptr;
+        std::array<std::uint32_t, 3> banks{};
+        std::vector<std::int32_t> mask; // addressable mask; the CPU subset is MaskZeros
+        const std::uint16_t* x = nullptr;
+        const std::uint16_t* residual = nullptr;
+        const std::int32_t* ids = nullptr;
+        const float* coefficients = nullptr;
+        float* out = nullptr;
+        std::size_t out_bytes = 0;
+        std::uint32_t* in_flag = nullptr;
+        std::uint32_t* out_flag = nullptr;
+    };
+
+    static MappedBuffer alloc_mapped(std::size_t bytes, const char* what) {
+        MappedBuffer out;
+        out.bytes = std::max<std::size_t>(bytes, 1U);
+        cudaError_t error = cudaHostAlloc(&out.host, out.bytes, cudaHostAllocMapped);
+        if (error != cudaSuccess) {
+            throw std::runtime_error(std::string("cpu doorbell: cudaHostAlloc(") + what +
+                                     ") failed: " + cudaGetErrorString(error));
+        }
+        error = cudaHostGetDevicePointer(&out.dev, out.host, 0);
+        if (error != cudaSuccess) {
+            (void)cudaFreeHost(out.host);
+            out.host = nullptr;
+            throw std::runtime_error(std::string("cpu doorbell: cudaHostGetDevicePointer(") + what +
+                                     ") failed: " + cudaGetErrorString(error));
+        }
+        std::memset(out.host, 0, out.bytes);
+        return out;
+    }
+
+    static bool flag_reached(const std::uint32_t* flag, std::uint32_t gen) noexcept {
+        const auto value = *reinterpret_cast<const volatile std::uint32_t*>(flag);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return value >= gen;
+    }
+
+    static void store_flag(std::uint32_t* flag, std::uint32_t gen) noexcept {
+        std::atomic_thread_fence(std::memory_order_release);
+        *reinterpret_cast<volatile std::uint32_t*>(flag) = gen;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+
+    void ensure_slot(Slot& slot, std::size_t input_bytes, std::size_t out_bytes) {
+        if (slot.input.host == nullptr || slot.input.bytes < input_bytes) {
+            if (slot.input.host != nullptr) { retired_.push_back(slot.input); }
+            slot.input = alloc_mapped(input_bytes, "input");
+        }
+        if (slot.out.host == nullptr || slot.out.bytes < out_bytes) {
+            if (slot.out.host != nullptr) { retired_.push_back(slot.out); }
+            slot.out = alloc_mapped(out_bytes, "host_out");
+        }
+    }
+
+    CpuDoorbellRuntime() {
+        const auto selectable = cpu_worker_order(topology_.info(), false).size();
+        const char* team_value = std::getenv("NINFER_CPU_TEAM_SIZE");
+        std::size_t team = std::max<std::size_t>(1, selectable);
+        if (team_value != nullptr && *team_value != '\0') {
+            team = std::max<std::size_t>(
+                1, std::min(static_cast<std::size_t>(std::strtoul(team_value, nullptr, 10)),
+                            selectable));
+        }
+        wide_ = std::make_unique<CpuExecutor>(
+            topology_, plan_cpu_team(topology_.info(), static_cast<std::uint32_t>(team)));
+        std::size_t small_team = 4;
+        const char* small_value = std::getenv("NINFER_CPU_SMALL_TEAM");
+        if (small_value != nullptr && *small_value != '\0') {
+            small_team = std::max<std::size_t>(1, static_cast<std::size_t>(
+                                                      std::strtoul(small_value, nullptr, 10)));
+        }
+        small_team = std::min(small_team, team);
+        small_ = std::make_unique<CpuExecutor>(
+            topology_, plan_cpu_team(topology_.info(), static_cast<std::uint32_t>(small_team)));
+        if (std::getenv("NINFER_CPU_TEAM_ACTIVE") != nullptr) {
+            active_wide_.emplace(wide_->execution_view().keep_active());
+        }
+        for (auto& slot : slots_) {
+            // One mapped block per slot: input flag at byte 0, result flag at byte 64. The GPU
+            // writes the input flag via the stream and waits for the host-written result flag.
+            const auto flags = alloc_mapped(128, "flags");
+            retired_.push_back(flags);
+            slot.in_flag_host = static_cast<std::uint32_t*>(flags.host);
+            slot.in_flag_dev  = reinterpret_cast<CUdeviceptr>(flags.dev);
+            slot.out_flag_host = reinterpret_cast<std::uint32_t*>(
+                static_cast<std::uint8_t*>(flags.host) + 64);
+            slot.out_flag_dev  = reinterpret_cast<CUdeviceptr>(
+                static_cast<std::uint8_t*>(flags.dev) + 64);
+        }
+        trace_ = std::getenv("NINFER_SPLIT_TIMING") != nullptr ||
+                 std::getenv("NINFER_CPU_DOORBELL_TRACE") != nullptr;
+        if (trace_) {
+            std::fprintf(stderr,
+                         "[doorbell] enabled: slots=%d cpu_team=%zu small_team=%zu mapped-pinned "
+                         "hand-off\n",
+                         kSlots, team, small_team);
+            std::fflush(stderr);
+        }
+        service_ = std::thread([this] { service_loop(); });
+    }
+
+    void record_failure(const char* message) {
+        std::lock_guard<std::mutex> guard(failure_mutex_);
+        if (failure_.empty()) { failure_ = message; }
+    }
+    void throw_if_failed() {
+        std::string message;
+        {
+            std::lock_guard<std::mutex> guard(failure_mutex_);
+            message = failure_;
+        }
+        if (!message.empty()) {
+            throw std::runtime_error("cpu doorbell service failed: " + message);
+        }
+    }
+
+    void service_loop() {
+        for (;;) {
+            Job job;
+            {
+                std::unique_lock<std::mutex> lock(queue_mutex_);
+                queue_cv_.wait(lock, [this] { return stop_ || !queue_.empty(); });
+                if (stop_ && queue_.empty()) { return; }
+                job = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            try {
+                process(job);
+            } catch (const std::exception& error) {
+                record_failure(error.what());
+            } catch (...) {
+                record_failure("unknown failure in the CPU doorbell service");
+            }
+            // Release the GPU wait even on failure, or a stream parked on this generation would
+            // never make progress and the exception could never reach the layer thread.
+            store_flag(job.out_flag, job.gen);
+        }
+    }
+
+    void process(const Job& job) {
+        const auto wait_begin = std::chrono::steady_clock::now();
+        std::uint32_t spins = 0;
+        while (!flag_reached(job.in_flag, job.gen)) {
+            _mm_pause();
+            if ((++spins & 0xfffU) == 0) { std::this_thread::yield(); }
+        }
+        const double wait_ms = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - wait_begin)
+                                   .count();
+        const int cols = job.cols, tokens = job.tokens, top_k = job.top_k;
+        const int count = job.experts;
+        Tensor x_cpu(const_cast<std::uint16_t*>(job.x), Device::cpu(), DType::BF16, {cols, tokens});
+        Tensor out_cpu(job.out, Device::cpu(), DType::FP32, {cols, tokens});
+        Tensor ids_cpu(const_cast<std::int32_t*>(job.ids), Device::cpu(), DType::I32, {top_k, tokens});
+        Tensor coef_cpu(const_cast<float*>(job.coefficients), Device::cpu(), DType::FP32,
+                        {top_k, tokens});
+        Tensor mask_cpu(const_cast<std::int32_t*>(job.mask.data()), Device::cpu(), DType::I32,
+                        {count});
+        ops::ExpertRoutes routes_cpu{ids_cpu, coef_cpu};
+        std::vector<std::int32_t> wanted;
+        {
+            std::vector<bool> seen(static_cast<std::size_t>(count), false);
+            const std::size_t values = static_cast<std::size_t>(top_k) * tokens;
+            for (std::size_t i = 0; i < values; ++i) {
+                const auto expert = job.ids[i];
+                if (expert < 0 || expert >= count) { continue; }
+                if (job.mask[static_cast<std::size_t>(expert)] != 0) { continue; }
+                if (seen[static_cast<std::size_t>(expert)]) { continue; }
+                seen[static_cast<std::size_t>(expert)] = true;
+                wanted.push_back(expert);
+            }
+        }
+        using models::text_arch::execution::ExpertMatrixRole;
+        const auto ensure_begin = std::chrono::steady_clock::now();
+        for (const auto role : {ExpertMatrixRole::Gate, ExpertMatrixRole::Up,
+                                ExpertMatrixRole::Down}) {
+            const auto index =
+                role == ExpertMatrixRole::Gate ? 0 : (role == ExpertMatrixRole::Up ? 1 : 2);
+            job.host->ensure(ExpertBankId{job.banks[static_cast<std::size_t>(index)]}, wanted,
+                             nullptr);
+        }
+        const double ensure_ms = std::chrono::duration<double, std::milli>(
+                                     std::chrono::steady_clock::now() - ensure_begin)
+                                     .count();
+        double cpu_ms = 0.0;
+        // The synchronous path gives the CPU op a zero-initialised vector every layer, and the op is
+        // allowed to leave a token untouched; the mapped plane is reused, so it must be cleared here
+        // for the two paths to agree for every subset/shape, not only for the current fast kernel.
+        std::memset(job.out, 0, job.out_bytes);
+        if (!wanted.empty()) {
+            const auto bytes = ops::split_routed_swiglu_workspace_capacity_bytes(
+                job.profile, ops::ExpertSubsetKind::MaskZeros, tokens, tokens);
+            std::vector<std::byte> scratch(bytes + 256);
+            const auto base    = reinterpret_cast<std::uintptr_t>(scratch.data());
+            const auto aligned = (256 - (base & 255)) & 255;
+            MemoryArena arena(MemorySpan{scratch.data() + aligned, bytes, Device::cpu()});
+            ops::CpuSwiGLUExperts views;
+            views.gate = job.host->experts(ExpertBankId{job.banks[0]}).gate_up;
+            views.up   = job.host->experts(ExpertBankId{job.banks[1]}).gate_up;
+            views.down = job.host->experts(ExpertBankId{job.banks[2]}).gate_up;
+            const auto& cpu_view =
+                wanted.size() <= kSmallExperts ? small_->execution_view() : wide_->execution_view();
+            const auto cpu_begin = std::chrono::steady_clock::now();
+            ops::routed_swiglu(x_cpu, job.profile, views, routes_cpu,
+                               ops::ExpertSubset{ops::ExpertSubsetKind::MaskZeros, mask_cpu}, out_cpu,
+                               arena, cpu_view);
+            cpu_ms = std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - cpu_begin)
+                         .count();
+        }
+        if (trace_) {
+            // Decode and prefill have different service profiles; keep their averages apart so a
+            // mixed window cannot attribute a prefill chunk's arithmetic to a decode layer.
+            static double acc_wait[2] = {}, acc_fill[2] = {}, acc_cpu[2] = {}, acc_experts[2] = {};
+            static std::uint64_t calls[2] = {};
+            const int kind = tokens <= 2 ? 0 : 1;
+            acc_wait[kind] += wait_ms;
+            acc_fill[kind] += ensure_ms;
+            acc_cpu[kind] += cpu_ms;
+            acc_experts[kind] += static_cast<double>(wanted.size());
+            if (++calls[kind] % 40 == 0) {
+                std::fprintf(stderr,
+                             "[doorbell-svc] %s input_wait=%.3fms fill=%.3fms compute=%.3fms "
+                             "experts=%.2f per layer (%d tokens)\n",
+                             kind == 0 ? "decode" : "prefill", acc_wait[kind] / 40.0,
+                             acc_fill[kind] / 40.0, acc_cpu[kind] / 40.0, acc_experts[kind] / 40.0,
+                             tokens);
+                std::fflush(stderr);
+                acc_wait[kind] = acc_fill[kind] = acc_cpu[kind] = acc_experts[kind] = 0.0;
+            }
+        }
+    }
+
+    CpuTopology topology_;
+    std::unique_ptr<CpuExecutor> wide_;
+    std::unique_ptr<CpuExecutor> small_;
+    std::optional<CpuExecutionView::ActiveScope> active_wide_;
+    Slot slots_[kSlots];
+    std::vector<MappedBuffer> retired_;
+    int next_slot_ = 0;
+    std::uint32_t gen_ = 0;
+    bool trace_ = false;
+    std::mutex queue_mutex_;
+    std::condition_variable queue_cv_;
+    std::deque<Job> queue_;
+    bool stop_ = false;
+    std::thread service_;
+    std::mutex failure_mutex_;
+    std::string failure_;
+};
+
 // port (sm_89): the CPU half of a gate/up/down layer.
 //
 // The fused form's host half (host_routed_ffn) reads one bank: the pool run it complements, its
@@ -1911,8 +2331,17 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
 
     static const char* const ids_switch = std::getenv("NINFER_FETCH_IDS");
     const bool ids_requested            = ids_switch == nullptr || ids_switch[0] != '0';
+    // NINFER_CPU_DOORBELL: the doorbell itself does not force ids_first. Forcing it on a high-miss
+    // layer changed the pool/host partition and therefore the numerics (baseline with
+    // NINFER_FETCH_IDS=0 reproduced the forced-ids doorbell text exactly), so the placement vote
+    // stays the baseline's. In the single-shot form the read-back has already run by the time the
+    // doorbell starts; the service thread still takes the CPU half off the layer thread.
+    static const bool cpu_doorbell_on = [] {
+        const char* const value = std::getenv("NINFER_CPU_DOORBELL");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
     static double miss_fraction         = 0.0;
-    const bool ids_first                = ids_requested && !(miss_fraction >= 0.50);
+    const bool ids_first = ids_requested && !(miss_fraction >= 0.50);
     // The fill drain (P2.2) and the prediction ring (P1) read pinned bytes that only the blocking
     // read-back's stream synchronise lands, so a layer that has either keeps the old form.
     const bool ids_pipeline =
@@ -2431,7 +2860,31 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                 // term this layer's residual merge reads - and the residual it copies is still the
                 // one the layer arrived with, which is the constraint that keeps this call above the
                 // kernels rather than below them.
-                if (fetch.ids_only) {
+                bool doorbell = cpu_doorbell_on && host_term_device != nullptr && streaming &&
+                                moe.stream->host() != nullptr;
+                if (doorbell) {
+                    // The prototype is non-graph: a stream memory wait cannot be captured, so a
+                    // captured stream falls back to the synchronous read-back / CPU half.
+                    cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
+                    if (cudaStreamIsCapturing(stream, &capturing) != cudaSuccess ||
+                        capturing != cudaStreamCaptureStatusNone) {
+                        doorbell = false;
+                    }
+                }
+                CpuDoorbellRuntime::Ticket doorbell_ticket;
+                if (doorbell) {
+                    // Publish x/residual/ids/coefficients to mapped-pinned slots and park the
+                    // service thread on the input generation. The stream-ordered input gate is
+                    // queued here, before the Device half writes residual/mixed_f32, so the CPU
+                    // reads exactly the layer's arrival state.
+                    const std::array<std::uint32_t, 3> banks{
+                        moe.stream->split_bank(models::text_arch::execution::ExpertMatrixRole::Gate),
+                        moe.stream->split_bank(models::text_arch::execution::ExpertMatrixRole::Up),
+                        moe.stream->split_bank(models::text_arch::execution::ExpertMatrixRole::Down)};
+                    doorbell_ticket = CpuDoorbellRuntime::instance().begin(
+                        hidden, residual, routes, routed, moe.stream->host(), banks, addressable,
+                        stream);
+                } else if (fetch.ids_only) {
                     fetch_host_routed_rest(fetch, hidden, residual, routes, stream,
                                            pack_read_back ? pack_span.data : nullptr);
                 }
@@ -2466,9 +2919,18 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                                  {static_cast<std::int32_t>(addressable.size())});
                 ffn_t_dev = std::chrono::steady_clock::now();
                 ninfer::detail::SpanClock clk_host("host_routed");
-                split_host_routed_ffn(fetch, moe,
-                                      ops::ExpertSubset{ops::ExpertSubsetKind::MaskZeros, host_mask},
-                                      mixed_f32, residual, execution, host_term_device);
+                if (doorbell) {
+                    // No H2D and no host wait: the existing merge kernel runs directly over the
+                    // mapped-pinned host_out plane once the service thread has raised its flag.
+                    CpuDoorbellRuntime::instance().finish(
+                        doorbell_ticket, mixed_f32.data, residual.data,
+                        static_cast<int>(mixed_f32.ne[0]) * columns, stream);
+                } else {
+                    split_host_routed_ffn(
+                        fetch, moe,
+                        ops::ExpertSubset{ops::ExpertSubsetKind::MaskZeros, host_mask}, mixed_f32,
+                        residual, execution, host_term_device);
+                }
                 ffn_t_gemm = std::chrono::steady_clock::now();
             }
             if (std::getenv("NINFER_SPLIT_TIMING") != nullptr) {

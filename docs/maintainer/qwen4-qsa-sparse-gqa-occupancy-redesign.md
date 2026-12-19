@@ -1812,3 +1812,85 @@ From STAGE_TIMING forced CPU: host_submit150–158ms/token vs compute~13ms. Door
   150-180) - decodehost is still route/mask/ensure + a few CPU-half experts per layer, plus
   occasional ms-scale CPU-compute outliers; doorbell overlap/host accounting is the next step
   (other lane). `NINFER_STATIC_PLACEMENT=1` + profile (#105/#106) untouched.
+
+## 108. 12:05 mapped-pinned CPU doorbell prototype (env-gated `NINFER_CPU_DOORBELL=1`)
+
+### What was added (default path untouched; code only runs when the env switch is on)
+
+- `src/models/common/text_arch/execution/ffn.cpp`: `CpuDoorbellRuntime` and the split-layer hook.
+  - Main thread `begin()`: `ops::moe_pack_host_fetch` publishes x/residual/ids/coefficients into a
+    4-slot ring of mapped-pinned (`cudaHostAllocMapped`) input blocks, then a one-thread
+    `moe_doorbell_signal` kernel stores the 32-bit generation into a mapped-pinned word. The job
+    (geometry, profile, host tier pointer + three bank ids, copied addressable mask, data pointers)
+    is pushed to a FIFO for one long-lived host service thread. `fetch_host_routed_rest` is skipped
+    when `fetch.ids_only`; the baseline `ids_first`/`miss_fraction` vote is deliberately unchanged
+    (forcing ids-only changed placements/numerics, see below).
+  - Service thread: waits for the mapped input generation, recomputes the CPU `wanted` set from the
+    published ids + addressable mask (same `MaskZeros` rule as `split_host_routed_ffn`), calls
+    `HostExpertResidency::ensure` for gate/up/down, runs the existing optimized CPU path
+    (`ops::routed_swiglu` with its own wide/small `CpuExecutor` teams into a mapped-pinned FP32
+    output plane), then stores the result generation word with release ordering. Jobs are strictly
+    serialised (CpuExecutionView is a synchronous collective, never concurrent).
+  - Main thread `finish()`: enqueues `cuStreamWaitValue32(stream, out_flag, gen,
+    CU_STREAM_WAIT_VALUE_GEQ)` then the existing `ops::moe_merge_host_term` directly over the mapped
+    `host_out` device alias. No H2D copy and no host wait; the layer runs ahead.
+  - Slots are resized on demand by retiring old blocks (never freed while the service may read
+    them); the runtime is deliberately leaked (process-lifetime daemon + CUDA exit ordering).
+  - Non-graph only: if `cudaStreamIsCapturing(stream)` is non-none, the hook falls back to the
+    synchronous read-back/CPU half. `NINFER_SPLIT_TIMING` (or `NINFER_CPU_DOORBELL_TRACE`) prints
+    `[doorbell]` main enqueue and `[doorbell-svc]` decode/prefill service averages.
+- `src/ops/moe/kernels/cuda/host_handoff.cu` + `include/ninfer/ops/moe.h`: `moe_doorbell_signal`
+  (`__threadfence_system()` then volatile store, 1x1 kernel). `cuStreamWriteValue32` was tried first
+  and left a rare nondeterministic 64-token text (host observed the generation before all mapped
+  publish bytes); the signal kernel is stream-ordered after the publish kernel and made runs
+  reproducible. The mapped FP32 plane is also explicitly zeroed per job, matching the synchronous
+  path's zero-initialised `std::vector<float> host_out` (the op is allowed to leave a token
+  untouched if a subset/shape does not write it).
+
+### Validation (single lane, 40k chars = 11,965 prompt tokens, chunk 1024, no-spec, FORCE=8,
+`NINFER_CPU_PATH_POLICY=on`, `NINFER_CPU_SPLIT_FAST=1`)
+
+- 4 tokens: baseline text `We need to figure` = sha256 prefix
+  `a130e8bf0f0b467b46d0`; doorbell 4-token final run is exactly the same text/hash
+  (wall 12.14 s, prefill 1.01k, decode 10.6 on the 4-token sample).
+- 64 tokens with `--no-vision`: baseline and doorbell produce **identical full text**
+  (hash `32453d5198bec47a22e71b1f`); an env-gated per-layer debug hash of `(addressable mask,
+  fetch.ids)` was equal for all 3120 layers (not kept in the final diff), so the doorbell path
+  preserves the same placement and numerics.
+- 64 tokens with the default `--vision`: doorbell text differs from the default-vision baseline
+  only because the faster host moves the dynamic prefill chunk boundary (debug: 480 identical
+  layers, then baseline last chunk 1724 vs doorbell 1719 + 5). `NINFER_FETCH_IDS=0` baseline
+  reproduces the doorbell 64-token text; this is chunk-schedule sensitivity, not an arithmetic
+  difference. The `--no-vision` run above is the controlled equality gate.
+- `NINFER_CPU_PATH_FORCE=8`, 64 tokens, `--no-vision`, three A/B pairs (wall, decode):
+  baseline 18.74 s/9.3, 19.93 s/7.2, 21.44 s/6.3 (median 19.93 s/7.2);
+  doorbell 22.91 s/6.6, 18.01 s/9.5, 18.15 s/9.9 (median 18.15 s/9.5). Prefill is flat
+  (~1.02-1.06k). The spread overlaps heavily; best/median suggest a ~8-10% decode improvement
+  but this is not a robust win. (Default-vision pair before the final cleanup: baseline
+  19.7/22.3 s and 7.7/5.8 tok/s vs doorbell 18.3/20.0 s and 9.3/7.6 tok/s.)
+- `NINFER_CPU_PATH_FORCE=2` (the harness command), 64 tokens, default vision one pair:
+  baseline 13.29 s, prefill 1.07k, decode 30.3; doorbell 13.19 s, prefill 1.07k, decode 30.9
+  (no meaningful change).
+- Trace: decode service averages (per layer) input_wait ~0.02-0.04 ms, host-tier `ensure` fill
+  ~0.2-0.8 ms, CPU compute ~0.5-2 ms with occasional 4.5-6.4 ms outliers; main thread enqueue is
+  now pack+signal ~15-16 us, wait enqueue ~7-8 us, merge enqueue ~3.7 us (baseline host submit was
+  ms-scale). So the ms-scale synchronous host wait is gone, but the single service thread becomes
+  the critical path: its fill + CPU work is still ~the same total CPU cost as the synchronous
+  path, and the doorbell only hides the Device half (small when FORCE=8 puts all routes on CPU).
+  This is why FORCE=8 decode stays ~8-10 tok/s rather than approaching the target.
+
+### Status against goals / remaining work
+
+- Graph: not implemented; the prototype is explicitly non-graph and guarded to fall back under
+  capture. `cuStreamWaitValue32` cannot be captured; a future graph version needs a captured
+  device-side poll/branch or a graph gate that waits outside the graph.
+- Performance target (262k prefill >=7k, decode 150-180) **not reached** by this patch. With
+  FORCE=8 decode 6.6-9.9 tok/s; FORCE=2 ~30.9 vs ~30.3 baseline; prefill ~1.0-1.07k. The doorbell
+  removes host submission overhead but cannot remove the host-tier fill + CPU arithmetic itself;
+  reaching the target needs the CPU half to be mostly disabled (real profile/static seats, policy
+  choosing ~0 CPU routes) or a much faster/cheaper host tier, not this overlap alone.
+- Next: (a) let the policy see the async service's completion/span so auto mode can choose CPU
+  shares again (the prototype skips `cpu_path_ledger().note_layer_cpu` and prefetch-signal
+  bookkeeping); (b) avoid duplicate publish when the single-shot `fetch_host_routed` already
+  produced host x/residual/coefs; (c) graph capture design; (d) combine with the learned
+  static-seat profile (#107) to keep CPU routes near zero.

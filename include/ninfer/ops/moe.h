@@ -258,6 +258,9 @@ void moe_pack_host_fetch(const void* x, const void* residual, const void* ids,
                          cudaStream_t stream);
 void moe_merge_host_term(const void* host_term, const void* gpu_term, void* residual, int count,
                          cudaStream_t stream);
+// Stream-ordered system-scope signal for the mapped-pinned CPU doorbell. Launched as a tiny
+// kernel so the publish kernel before it has completed, not merely a stream memory operation.
+void moe_doorbell_signal(void* flag_device, std::uint32_t generation, cudaStream_t stream);
 
 // port (sm_89): GH3 - the Device writes the expert tables (kernels/cuda/expert_table.cu).
 //

@@ -68,6 +68,16 @@ __global__ void merge_kernel(const float* host_term, const float* gpu_term,
     residual[i] = static_cast<std::uint16_t>(bits >> 16);
 }
 
+// The doorbell's input gate. The publish kernel runs before this one on the same stream, so its
+// writes to the mapped-pinned planes are complete when this single thread stores the generation.
+// The system-scope fence closes the gap a stream memory write (cuStreamWriteValue32) leaves
+// between the publish kernel's writes and the flag a host thread polls: without it the host can
+// observe the generation while some x/residual/ids bytes are still in flight to system memory.
+__global__ void doorbell_signal_kernel(std::uint32_t* flag, std::uint32_t generation) {
+    __threadfence_system();
+    *reinterpret_cast<volatile std::uint32_t*>(flag) = generation;
+}
+
 } // namespace
 
 std::size_t moe_pack_host_fetch_bytes(std::size_t x_bytes, std::size_t residual_bytes,
@@ -104,6 +114,11 @@ void moe_merge_host_term(const void* host_term, const void* gpu_term, void* resi
     merge_kernel<<<grid, block, 0, stream>>>(static_cast<const float*>(host_term),
                                              static_cast<const float*>(gpu_term),
                                              static_cast<std::uint16_t*>(residual), count);
+}
+
+void moe_doorbell_signal(void* flag_device, std::uint32_t generation, cudaStream_t stream) {
+    doorbell_signal_kernel<<<1, 1, 0, stream>>>(static_cast<std::uint32_t*>(flag_device),
+                                                generation);
 }
 
 } // namespace ninfer::ops
