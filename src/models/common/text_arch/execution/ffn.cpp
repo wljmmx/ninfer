@@ -457,6 +457,19 @@ HostRoutedFetch fetch_ids_only(const ops::ExpertRoutes& routes, cudaStream_t str
     // ledger 105: the two halves are stamped so the caller can say how much of `route` is the copy
     // and how much is the drain behind it. Nothing here waits that did not wait before.
     const auto fetch_begin = std::chrono::steady_clock::now();
+    if (std::getenv("NINFER_O1_GRAPH") != nullptr) {
+        cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+        (void)cudaStreamIsCapturing(stream, &capture_status);
+        if (capture_status != cudaStreamCaptureStatusNone) {
+            static int shown = 0;
+            if (shown++ < 4) {
+                std::fprintf(stderr,
+                             "[o1cap] fetch_ids_only while capturing: o1_armed=%d top_k=%d tokens=%d\n",
+                             int(o1_skip_armed()), int(top_k), int(tokens));
+                std::fflush(stderr);
+            }
+        }
+    }
     core::copy_bytes(fetch.ids.data(), routes.ids.data, fetch.ids.size() * sizeof(std::int32_t),
                      core::TransferDirection::DeviceToHost, stream);
     const auto fetch_issued = std::chrono::steady_clock::now();
@@ -3897,5 +3910,3 @@ const Tensor* router_probe_input(Device device) {
 }
 
 } // namespace ninfer::models::text_arch::execution
-
-

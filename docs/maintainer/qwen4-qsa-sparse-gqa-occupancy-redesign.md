@@ -1303,3 +1303,21 @@ than global top-N of decayed scores.
   body is captured (capture may occur before the decode-side o1_arm_skip or a different capture
   path). This is now the next concrete debugging point: make capture actually take the skip
   branch (instrument o1_skip_armed at capture / find which capture call runs before decode).
+
+## 76. 08:18 found the real split-path device verdict: NINFER_DEVROUTE; O1 graph capture was arming the fused path that q4native does not use
+
+- Added startup capture arming in graphs.cpp (`prepare_graphs`: o1_arm_skip(true) across ordinary
+  graph captures under NINFER_O1_GRAPH) and diagnostic `[o1cap]` in fetch_ids_only.
+  Capture showed: `[o1cap] fetch_ids_only while capturing: o1_armed=1 top_k=8 tokens=1` —
+  so the skip flag WAS armed, but q4native still fetched: **q4native uses split_moe_ffn, and the
+  O1 skip branch is only in streamed_ffn (fused path)**. O1 skip was bypassing nothing on q4native.
+  This also explains why skipped=63 gave no decode gain: skip only affected code not used.
+- `split_moe_ffn` already has its own device-side prediction/verdict/replay: NINFER_DEVROUTE.
+  First run (no-spec, 12k+64, auto/expert cache17000, NINFER_DEVROUTE=1 NINFER_DEVROUTE_DEBUG=1):
+  - `[devroute] layer=2640 missed_layers=669 misses=919 still=0 keys=8`
+  - i.e. ~25% layers had a prediction miss and were replayed from residual snapshot; 0 still-missing
+  - result: wall12.49s, prefill1.07k, **decode52.0** — no speedup because
+    `devroute_wait_verdict()` waits on a device event per layer (synchronous verdict).
+- So the actual "device-side miss verdict + state recovery" implementation exists for split path,
+  but is per-layer synchronous. To reach target it needs an asynchronous/deferred verdict checked
+  only at the step boundary (so no per-layer host wait), plus CUDA graph capture compatibility.

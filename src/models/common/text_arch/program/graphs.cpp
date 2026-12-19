@@ -1,4 +1,5 @@
 #include "models/common/text_arch/execution/layer_capture.h"
+#include "models/common/text_arch/execution/step_gate.h"
 #include "models/common/ple.h"
 #include "models/common/text_arch/program/program_impl.h"
 #include "models/common/text_arch/program/context_work.h"
@@ -407,6 +408,9 @@ void ProgramImpl::prepare_graphs() {
         }
 
         ordinary_graphs.profiles.reserve(ordinary_profiles.size() * ordinary_batch_limit);
+        const bool o1_graph_capture = std::getenv("NINFER_O1_GRAPH") != nullptr &&
+                                      std::getenv("NINFER_O1_SKIP") != nullptr;
+        if (o1_graph_capture) { execution::o1_arm_skip(true); }
         for (std::uint32_t batch_size = 1; batch_size <= ordinary_batch_limit; ++batch_size) {
             for (const GraphExecutionProfile planned : ordinary_profiles) {
                 ordinary_graphs.profiles.emplace_back();
@@ -425,6 +429,7 @@ void ProgramImpl::prepare_graphs() {
                 release_capture_ple_window();
             }
         }
+        if (o1_graph_capture) { execution::o1_arm_skip(false); }
     }
 
     if (!ordinary_graphs.profiles.empty()) {
