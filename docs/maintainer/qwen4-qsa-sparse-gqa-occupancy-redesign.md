@@ -1588,3 +1588,19 @@ From STAGE_TIMING forced CPU: host_submit150–158ms/token vs compute~13ms. Door
   - FORCE=8: decode7.4 (vs8.4) — no gain
 - So the ~140ms host_submit is not simply per-layer worker wake latency; it is the CPU half's
   full per-layer machinery/copies/joins. Strata's doorbell overlap remains the required path.
+
+## 96. 09:35 existing mapped gate + cuStreamWaitValue32 in our own ExpertCache upload path
+
+- `expert_cache.cpp` (around 690–760, 6270–6320) already implements a doorbell-like async path:
+  - mapped-pinned async_flags per slab (`async_flags_host`, `CUdeviceptr async_flags_device`)
+  - a preparer `stage_thread` fills a slab, then stores a generation word (host)
+  - the copy stream is parked with `cuStreamWaitValue32(..., gate_gen, GE_STREAM_WAIT_VALUE_GEQ)`
+  - the host does not sync; the device waits for the mapped word
+  - enabled by NINFER_UPLOAD_ASYNC; per-turn gate_index/gate_gen in StageTurn
+- This is the same primitive Strata uses for the doorbell: pinned mapped word + host stores +
+  cuStreamWaitValue32 on the device. We can reuse the pattern (possibly factor a helper) for the
+  CPU-expert doorbell; no need to invent a new wait kernel primitive.
+- Remaining difference: the CPU-half `split_host_routed_ffn` still runs synchronously on the main
+  thread and copies/joins per layer. A doorbell prototype would move its work to the existing
+  stage thread/worker and park the compute stream on a mapped generation word until the host
+  writes result+flag. This is the next concrete code change.
