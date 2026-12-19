@@ -3328,3 +3328,31 @@ Next: per-layer bisect (enable seat/upload for layers [0..k) via an env slice) t
 layer that flips token 2, then inspect its seat/upload state (shadow vs host rule, ready bits,
 uploaded key set) the same way as before. Also still to do: explicit "slot bytes == artifact"
 probe.
+
+## 138. 23:15 per-layer switch + bisect: the step-2 flip is NOT deterministic per layer (it is a race in the upload path); k=0 control is stable at 1066
+
+Added `NINFER_POOL_SEAT_LAYERS=k`: seat kernel + mirror/upload only for layer_slot (gate bank/3) < k
+(default 40). Applied in admit_launch (seat block + upload mirror block).
+
+Bisect (12-new, 4 new per run, graph-doorbell + POOL_ADMIT/SEAT/UPLOAD):
+- k=20: 1066; k=10: 1066; k=5: 4777; k=2: 1066; k=1: 1066  (non-monotonic)
+- repeats of the same k vary: k=5 -> 1066 or 369; k=10 -> 4777 or 682; k=40 -> 1066 or 4777;
+  k=0 (no seat/upload layer) -> 1066 twice (stable).
+So the warmup-step2 flip is not a fixed layer's semantic error: enabling seat+upload for any
+non-empty slice introduces run-to-run nondeterminism -> a race / ordering gap in the new
+upload protocol (or in the device mask+upload combination). It cannot be bisected by layer.
+
+Hypotheses for the race (next):
+- visibility: service thread cudaStreamSynchronize(side_stream) then release-store done_gen; the
+  captured `moe_doorbell_graph_wait` spin does volatile read + __threadfence_system then the
+  next kernel reads the slot bytes. If the device-memory writes of the side-stream copies are
+  not yet visible to the compute stream's next kernel, the GEMM can read old bytes (flaky).
+  Could need a stronger fence/device-side confirmation (e.g. a tiny readback kernel or a
+  cudaStreamWaitEvent-free ordering proof), or the done flag must be set only after a
+  device-wide confirmation.
+- or the gen/done protocol races with the service thread's last_gen bookkeeping across steps.
+k=0 control: 1066 twice with the same binary/env (no seat/upload) -> the baseline graph-doorbell
+trace is still deterministic there.
+
+Still not done: slot-bytes == artifact probe (needs ExpertCache pool()+slot_offset()+stride
+address and an artifact-entry read via file_reader; not implemented).

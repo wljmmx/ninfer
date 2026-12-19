@@ -1901,6 +1901,16 @@ public:
         auto& entry = admit_layers_[layer];
         if (!entry || !entry->valid || entry->buffer == nullptr) { return; }
         entry->last_values = static_cast<std::uint32_t>(values);
+        // Per-layer bisect switch (NINFER_POOL_SEAT_LAYERS=k): enable seat/upload only for
+        // layer slots < k (0-based MoE layer index). Default all 40.
+        const std::size_t layer_slot = static_cast<std::size_t>(layer) / 3;
+        static const std::size_t seat_layer_limit = [] {
+            const char* v = std::getenv("NINFER_POOL_SEAT_LAYERS");
+            if (v == nullptr || *v == '\0') { return std::size_t{40}; }
+            const long n = std::strtol(v, nullptr, 10);
+            return n <= 0 ? std::size_t{0} : std::size_t(n);
+        }();
+        const bool seat_this_layer = layer_slot < seat_layer_limit;
         for (int r = 0; r < 3; ++r) {
             const ops::MoePoolAdmitState state{entry->runs[r].set, entry->runs[r].size,
                                                entry->runs[r].chosen, entry->runs[r].ids};
@@ -1908,7 +1918,8 @@ public:
                                 static_cast<int>(entry->runs[r].capacity),
                                 static_cast<int>(entry->max_ids), stream);
         }
-        if (std::getenv("NINFER_POOL_SEAT") != nullptr && entry->seat_valid) {
+        if (seat_this_layer && std::getenv("NINFER_POOL_SEAT") != nullptr &&
+            entry->seat_valid) {
             // Slot/free-list half: turn the new wanted set into pool slots, then regenerate the
             // run's offsets/mask tables on the device (same expansion kernel publish_split_run
             // calls). The masked GEMM/and3 read the fresh device mask after these nodes.
@@ -1920,7 +1931,8 @@ public:
                 ops::moe_pool_seat(state, stream);
                 expert_stream.expand_split_from_device(kRoles[r], entry->runs[r].placement, stream);
             }
-            if (seat_upload_active_ && std::getenv("NINFER_POOL_UPLOAD") != nullptr) {
+            if (seat_this_layer && seat_upload_active_ &&
+                std::getenv("NINFER_POOL_UPLOAD") != nullptr) {
                 const std::size_t layer_slot = static_cast<std::size_t>(layer) / 3;
                 if (layer_slot < 40) {
                     auto* const mirrors = static_cast<std::uint32_t*>(seat_mirror_.dev);
