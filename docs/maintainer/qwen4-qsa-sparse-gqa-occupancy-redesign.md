@@ -2611,3 +2611,43 @@ Round-5 tried the two remaining kernel-level doors from section 119.
 
 Best numbers unchanged: 12k 1.8 s / 6.6k, 95k 33-36 s / 2.7-2.9k. Defaults untouched, no
 release; docs only (no retained code change).
+
+## 121. 17:25 prefill round 6: `missing>0` is dead in the best recipe; the two-segment GEMM would live in `missing==0`
+
+Before writing `NINFER_PREFILL_SEGMENTED=1` into ffn.cpp's `missing>0` branch, checked whether that
+branch is even reached by the best (leafdev + host-alias) recipe:
+
+- With `NINFER_PREFILL_HOST_ALIAS=1`, `[split-form] addressable=16384.00 of 16384.00 routes/layer`
+  on **every** request chunk (host_routes=37 on chunk0, 0 later). `missing` - the count of route
+  values whose expert is absent from the union of the gate/up/down addressable masks - is 0, so
+  ffn.cpp takes the `missing == 0` branch (single `routed_swiglu` `AddResidual` GEMM, line ~2878)
+  on every prefill layer. The `missing > 0` branch (masked `Write` into mixed_f32 + CPU half
+  `split_host_routed_ffn` + merge, ~2896-2973) is not executed at all in this configuration.
+  A `NINFER_PREFILL_SEGMENTED` switch placed there would change nothing on the target config.
+- The chunk0 cost lives in `ensure_split`'s install: `set_resident_experts(wanted)` replaces the
+  decode core (188/bank) by the wanted set (188 of ~194), then
+  `prepare`/`wait_for_progress` submits the copies. In the `missing == 0` branch the GPU's single
+  GEMM waits for all of those copies (the ~46 experts/bank = 119 MB/layer) before it starts.
+
+### Why the two-segment design was not landed in this round
+
+- It cannot use the existing `missing>0` masked-`Write` + merge code as-is: that path computes the
+  device term into FP32 `mixed_f32` and then the CPU half merges; the target config needs two
+  **device** terms. Running segment A with `Write` into `mixed_f32`, then segment B with
+  `AddResidual`, then a residual merge is a different accumulation order from the single
+  `AddResidual` GEMM (residual is added once at layer end today), so greedy equality is not
+  guaranteed and must be re-validated over 64 tokens (and the 24-id gate).
+- The pool only has 188 slots/bank. Segment A can only use the ~134 experts of `wanted` that are
+  already resident (overlap with the decode core); uploading the remaining ~60 into the 54
+  free slots (after evicting core-not-wanted) works, but installing the full wanted set evicts 6
+  of the segment-A experts - so segment A has to finish (event wait) before the final install,
+  which removes the overlap for that part. `set_resident_experts` is all-or-nothing and
+  `place_window` may grow a window; a partial "seat A, then seat B while A's GEMM runs" needs
+  new cache APIs and a new masked-two-term merge kernel. Estimated multiple hours + numeric
+  validation; not attempted here rather than landing a half path behind an env.
+- No change to the QSA gqa shape: section 120's geometry audit stands (default small-chain +
+  single-slice is the measured fast geometry; splits=4 is faster at 95k but changes the greedy
+  text, slices=2 is 50 s against 33-36 s).
+
+State unchanged: 12k 1.8 s / 6.6k, 95k 33-36 s / 2.7-2.9k; defaults untouched, no release, docs
+only.
