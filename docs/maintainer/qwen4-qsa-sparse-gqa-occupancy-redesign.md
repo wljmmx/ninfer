@@ -2782,3 +2782,68 @@ Streamed, true>` - 16 keys/iteration, one warp per CTA, one 8.3 KB K/V buffer sh
   knobs; a real gain needs a kernel redesign (warp-specialised pipelining across the single
   K/V buffer, or a shared selection layout), not an env-gated shape. No code changed this
   round. Best numbers unchanged: 12k 1.8 s / 6.6k, 95k 32-36 s / 2.7-2.9k.
+
+## 125. 20:30 graph-doorbell prototype: capture-safe wait kernel + mapped work ring (NINFER_CPU_DOORBELL_GRAPH=1) - 1.6x decode but token divergence at request token 6
+
+Per the user's decision: decode-graph route-level CPU fallback instead of whole-token replay. Env-gated
+prototype committed; default path untouched; O1 whole-step graph logic stays off.
+
+### What was built (default off)
+
+- `NINFER_CPU_DOORBELL_GRAPH=1` (with `NINFER_CPU_DOORBELL=1`), plus the O1 graph gates
+  (`NINFER_O1_GRAPH=1 NINFER_O1_SKIP=1 --cuda-graph`, single lane, no spec). The captured
+  `split_moe_ffn` body now does: `moe_pack_host_fetch` into a dedicated mapped graph slot ->
+  `moe_doorbell_graph_signal` (device-side generation + append `{layer, slot, gen}` to a mapped
+  1024-entry work ring, system-scope fences) -> masked `routed_swiglu(...MaskOnes(and3 masks)...,
+  Write, mixed_f32)` for the GPU-resident routes -> `moe_doorbell_graph_wait` (spinning kernel on
+  the mapped out_flag; replaces the illegal-in-capture `cuStreamWaitValue32`) ->
+  `moe_merge_host_term` (same host+gpu merge arithmetic as the eager split form).
+- Host side: `CpuDoorbellRuntime` gained four dedicated graph slots (prepared in the eager decode
+  before capture via `prepare_graph_slots`, because `cudaHostAlloc` is illegal inside a capture),
+  per-(layer, slot) fixed job templates, a mapped ring (tail word + entries, UVA), and a
+  `graph_service_` thread that polls the ring and runs the existing `process_ready`.
+- `decode.cpp`: while the mode is on, the O1 whole-step snapshot/replay machinery is bypassed
+  (no state image / tail / PLE snapshot, `o1_armed` stays false, verdict stays 0). After ANY
+  prefill chunk the split masks were republished for the prefill's dynamic window set, so the
+  first decode step after a prefill is forced eager via `o1_mark_prefill_rearm` /
+  `o1_take_prefill_rearm` (ensure_split rebuilds the static decode partition), then captured
+  graphs replay. Files: ffn.cpp, decode.cpp, expert_stream.cpp, step_gate.h, moe.h,
+  host_handoff.cu (two new kernels + launchers).
+
+### Performance (4000 chars, --no-vision, 64 new, learned profile, --cuda-graph)
+
+| config | decode tok/s | decodehost | sha / len |
+|---|---|---|---|
+| baseline FORCE=8 (eager) | 60.6 | 997 ms | 839c71ae / 265 |
+| graph-doorbell FORCE=8 | **99.6** | 48.7 ms | 09b5afb8... / 245 |
+| baseline no-policy (eager) | 67.3 | 902 ms | 839c71ae / 265 |
+| graph-doorbell no-policy | **107.9** | 71.8 ms | 97f16f13... / 246 |
+
+Prefill unchanged (~620-690 tok/s). ~1.6x decode; no O1 whole-token replay is ever triggered
+(verdict is never written: `[o1t] steps=64 dirty=0 routes=0 skipped=0`).
+
+### Correctness: NOT there yet
+
+- Trace (12 new, O1_DEBUG): warmup steps 1-3 match; request token 1 is the forced-eager rearm step
+  (correct, 1144); graph replays give tokens 2-5 identical to baseline (310, 6851, 680, 1092);
+  **request token 6 (step 9, position 1260) diverges: 279 vs baseline 579**. Reproducible x3,
+  same with and without the CPU policy (FORCE=8), 64-token hashes above are outside the baseline
+  outcome set {839c,7471} and differ from all old O1 outcomes.
+- Ruled out this round (each verified directly):
+  - the mask sets are identical: host `split_mask_host` addressable == device and3 mask,
+    188/188 for all 120 layers, 0 mismatches (temporary diagnostic, removed);
+  - the Write+merge association equals AddResidual: a baseline variant forcing MaskOnes +
+    Write(FP32) + merge(host term 0) on every no-miss layer produced the exact baseline tokens
+    (1156...1092,579,1602,4439,13,561,1156) - so the split-form arithmetic is not the cause;
+  - the wide graph-profile envelope is not the cause: eager baseline with envelope {513,2048}
+    (frontier range {512,2047}) also gave the exact baseline tokens;
+  - not a race: 3 repeats same trace.
+- Ablation (temporary `NINFER_CPU_DOORBELL_GRAPH=2`: same gating/rearm but the old masked
+  AddResidual body, no doorbell, no miss gate) ALSO diverged at the same token (279) and then
+  followed the old O1 pre-PLE-fix token trace (...1156,6587,13,561,9640). So the divergence is
+  NOT caused by our doorbell handshake/merge - it appears when the captured body runs for every
+  step after the prefill-rearm without the old per-step replay. Candidates remaining: the staged
+  PLE window path (the old pre-PLE-fix trace is an exact match), a piece of per-step ensure/host
+  state the replay used to repair, or another captured-body state not modelled yet. This is the
+  first thing to chase next.
+- Diagnostics used to reach this were removed; only the env-gated prototype remains.

@@ -32,4 +32,11 @@ void o1_force_fetch(bool force);
 // rather than being a separate thing a caller can forget to set.
 bool o1_skip_requested();
 
+// Graph-doorbell mode (NINFER_CPU_DOORBELL_GRAPH): a prefill chunk republishes the split MoE
+// masks from its own dynamic window set. The first decode step after a prefill must therefore run
+// eagerly so ensure_split() rebuilds the static decode partition before a captured graph replays
+// against it. split_moe_ffn marks on columns > 1; decode.cpp takes (and clears) it for one step.
+void o1_mark_prefill_rearm();
+bool o1_take_prefill_rearm();
+
 } // namespace ninfer::models::text_arch::execution

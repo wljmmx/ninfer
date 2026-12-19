@@ -1608,6 +1608,108 @@ public:
         }
     }
 
+    // ---- captured-graph mode (NINFER_CPU_DOORBELL_GRAPH) --------------------------------
+    // A captured body cannot run the host-side begin()/finish() pair: it has no host FIFO and a
+    // stream memory wait is illegal in a capture. Instead the captured kernels write into mapped
+    // per-slot planes, the signal kernel appends {layer, slot, generation} to the mapped work ring
+    // and the wait kernel spins on the mapped result flag. A dedicated service thread polls the
+    // ring, runs the CPU half of the same slot and raises the flag - no host code runs at replay.
+    struct GraphTicket {
+        std::uint32_t layer = 0;
+        std::uint32_t slot = 0;
+        void* input_dev = nullptr;
+        void* out_dev = nullptr;
+        void* in_gen_dev = nullptr;
+        void* out_flag_dev = nullptr;
+        void* ring_tail_dev = nullptr;
+        void* ring_entries_dev = nullptr;
+    };
+
+    [[nodiscard]] bool graph_enabled() const noexcept { return graph_enabled_; }
+
+    // Host-only, never inside a capture: makes sure all four dedicated graph slots can hold this
+    // decode shape (mapped buffers + flags). Called by the eager decode step before the graphs are
+    // captured, and by every eager decode step.
+    void prepare_graph_slots(const Tensor& hidden, const Tensor& residual,
+                             const ops::ExpertRoutes& routes,
+                             const ops::RoutedSwiGLUProfile& profile) {
+        if (!graph_enabled_) { return; }
+        throw_if_failed();
+        const int cols   = hidden.ne[0];
+        const int tokens = hidden.ne[1];
+        const int top_k  = routes.ids.ne[0];
+        const std::size_t x_bytes    = static_cast<std::size_t>(cols) * tokens * 2U;
+        const std::size_t ids_bytes  = static_cast<std::size_t>(top_k) * tokens * 4U;
+        const std::size_t input_need = ops::moe_pack_host_fetch_bytes(x_bytes, x_bytes, ids_bytes,
+                                                                      ids_bytes);
+        const std::size_t out_bytes = static_cast<std::size_t>(cols) * tokens * sizeof(float);
+        for (auto& slot : graph_slots_) {
+            ensure_slot(slot, input_need, out_bytes);
+            ensure_graph_flags(slot);
+        }
+    }
+
+    // Called by the captured body at capture time: picks the next dedicated graph slot and stores
+    // the fixed per-(layer, slot) job metadata. Must not allocate (a capture forbids cudaHostAlloc);
+    // the capacity was prepared by the eager decode before capture.
+    GraphTicket begin_graph(std::uint32_t layer, const Tensor& hidden, const Tensor& residual,
+                            const ops::ExpertRoutes& routes,
+                            const ops::RoutedSwiGLUProfile& profile, HostExpertResidency* host,
+                            const std::array<std::uint32_t, 3>& banks,
+                            const std::vector<std::int32_t>& addressable) {
+        throw_if_failed();
+        const int cols   = hidden.ne[0];
+        const int tokens = hidden.ne[1];
+        const int top_k  = routes.ids.ne[0];
+        const auto align16 = [](std::size_t value) { return (value + 15U) & ~std::size_t{15}; };
+        const std::size_t x_bytes    = static_cast<std::size_t>(cols) * tokens * 2U;
+        const std::size_t ids_bytes  = static_cast<std::size_t>(top_k) * tokens * 4U;
+        const std::size_t input_need = ops::moe_pack_host_fetch_bytes(x_bytes, x_bytes, ids_bytes,
+                                                                      ids_bytes);
+        const std::size_t out_bytes = static_cast<std::size_t>(cols) * tokens * sizeof(float);
+        const int slot_index = next_graph_slot_++ % kSlots;
+        Slot& slot = graph_slots_[slot_index];
+        if (slot.input.host == nullptr || slot.input.bytes < input_need ||
+            slot.out.host == nullptr || slot.out.bytes < out_bytes ||
+            slot.in_flag_host == nullptr) {
+            throw std::runtime_error(
+                "cpu doorbell graph: a graph slot was not prepared before capture");
+        }
+        auto* const input_host = static_cast<std::uint8_t*>(slot.input.host);
+        const std::size_t off_res  = align16(x_bytes);
+        const std::size_t off_ids  = align16(off_res + x_bytes);
+        const std::size_t off_coef = align16(off_ids + ids_bytes);
+        Job job;
+        job.cols         = cols;
+        job.tokens       = tokens;
+        job.top_k        = top_k;
+        job.experts      = profile.experts;
+        job.profile      = profile;
+        job.host         = host;
+        job.banks        = banks;
+        job.mask         = addressable;
+        job.x            = reinterpret_cast<const std::uint16_t*>(input_host);
+        job.residual     = reinterpret_cast<const std::uint16_t*>(input_host + off_res);
+        job.ids          = reinterpret_cast<const std::int32_t*>(input_host + off_ids);
+        job.coefficients = reinterpret_cast<const float*>(input_host + off_coef);
+        job.out          = static_cast<float*>(slot.out.host);
+        job.out_bytes    = out_bytes;
+        job.in_flag      = slot.in_flag_host;
+        job.out_flag     = slot.out_flag_host;
+        if (graph_jobs_.size() <= layer) { graph_jobs_.resize(layer + 1); }
+        graph_jobs_[layer][slot_index] = std::make_unique<Job>(std::move(job));
+        GraphTicket ticket;
+        ticket.layer            = layer;
+        ticket.slot             = static_cast<std::uint32_t>(slot_index);
+        ticket.input_dev        = slot.input.dev;
+        ticket.out_dev          = slot.out.dev;
+        ticket.in_gen_dev       = reinterpret_cast<void*>(slot.in_flag_dev);
+        ticket.out_flag_dev     = reinterpret_cast<void*>(slot.out_flag_dev);
+        ticket.ring_tail_dev    = graph_ring_.dev;
+        ticket.ring_entries_dev = static_cast<std::uint8_t*>(graph_ring_.dev) + 64;
+        return ticket;
+    }
+
 private:
     static constexpr int kSlots = 4;
     static constexpr std::size_t kSmallExperts = 4;
@@ -1684,6 +1786,64 @@ private:
         }
     }
 
+    void ensure_graph_flags(Slot& slot) {
+        if (slot.in_flag_host != nullptr) { return; }
+        const auto flags = alloc_mapped(128, "graph flags");
+        retired_.push_back(flags);
+        slot.in_flag_host  = static_cast<std::uint32_t*>(flags.host);
+        slot.in_flag_dev   = reinterpret_cast<CUdeviceptr>(flags.dev);
+        slot.out_flag_host = reinterpret_cast<std::uint32_t*>(
+            static_cast<std::uint8_t*>(flags.host) + 64);
+        slot.out_flag_dev = reinterpret_cast<CUdeviceptr>(
+            static_cast<std::uint8_t*>(flags.dev) + 64);
+    }
+
+    // The work-ring poller. The GPU appends {layer, slot, generation} to the mapped ring and
+    // raises tail (system-scope fence before it); this thread runs the same CPU half as the
+    // host-FIFO path for the named (layer, slot) and answers with the mapped result flag.
+    void graph_service_loop() {
+        auto* const base = static_cast<std::uint8_t*>(graph_ring_.host);
+        auto* const tail_word = reinterpret_cast<volatile std::uint32_t*>(base);
+        auto* const entries = reinterpret_cast<const std::uint32_t*>(base + 64);
+        std::uint32_t head = 0;
+        std::uint64_t spins = 0;
+        for (;;) {
+            const std::uint32_t tail = *tail_word;
+            if (tail == head) {
+                _mm_pause();
+                if ((++spins & 0xffU) == 0U) { std::this_thread::yield(); }
+                continue;
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const std::uint32_t* entry =
+                entries + static_cast<std::size_t>(head & (ops::kMoeDoorbellGraphRingEntries - 1U)) * 4U;
+            const std::uint32_t layer = entry[0];
+            const std::uint32_t slot  = entry[1];
+            const std::uint32_t gen   = entry[2];
+            ++head;
+            try {
+                if (layer >= graph_jobs_.size() || slot >= kSlots ||
+                    !graph_jobs_[layer][slot]) {
+                    throw std::runtime_error(
+                        "graph doorbell ring names an unregistered layer/slot");
+                }
+                Job job = *graph_jobs_[layer][slot];
+                job.gen       = gen;
+                job.out       = static_cast<float*>(graph_slots_[slot].out.host);
+                job.out_flag  = graph_slots_[slot].out_flag_host;
+                job.in_flag   = graph_slots_[slot].in_flag_host;
+                process_ready(job, 0.0);
+            } catch (const std::exception& error) {
+                record_failure(error.what());
+            } catch (...) {
+                record_failure("unknown failure in the graph CPU doorbell service");
+            }
+            if (slot < kSlots && graph_slots_[slot].out_flag_host != nullptr) {
+                store_flag(graph_slots_[slot].out_flag_host, gen);
+            }
+        }
+    }
+
     CpuDoorbellRuntime() {
         const auto selectable = cpu_worker_order(topology_.info(), false).size();
         const char* team_value = std::getenv("NINFER_CPU_TEAM_SIZE");
@@ -1729,6 +1889,20 @@ private:
             std::fflush(stderr);
         }
         service_ = std::thread([this] { service_loop(); });
+        const char* const graph_value = std::getenv("NINFER_CPU_DOORBELL_GRAPH");
+        graph_enabled_ = graph_value != nullptr && *graph_value != '\0' && graph_value[0] != '0';
+        if (graph_enabled_) {
+            graph_ring_ = alloc_mapped(
+                64 + ops::kMoeDoorbellGraphRingEntries * 4U * sizeof(std::uint32_t), "graph ring");
+            if (trace_) {
+                std::fprintf(stderr,
+                             "[doorbell-graph] enabled: captured-body hand-off, ring=%u entries, "
+                             "slot planes=%d\n",
+                             ops::kMoeDoorbellGraphRingEntries, kSlots);
+                std::fflush(stderr);
+            }
+            graph_service_ = std::thread([this] { graph_service_loop(); });
+        }
     }
 
     void record_failure(const char* message) {
@@ -1779,6 +1953,13 @@ private:
         const double wait_ms = std::chrono::duration<double, std::milli>(
                                    std::chrono::steady_clock::now() - wait_begin)
                                    .count();
+        process_ready(job, wait_ms);
+    }
+
+    // The CPU half once the input is known to be published (the host-FIFO path waits on the slot
+    // flag first; the captured-graph path reaches it from the work ring, which already carries the
+    // system-scope fence of the signal kernel).
+    void process_ready(const Job& job, double wait_ms) {
         const int cols = job.cols, tokens = job.tokens, top_k = job.top_k;
         const int count = job.experts;
         Tensor x_cpu(const_cast<std::uint16_t*>(job.x), Device::cpu(), DType::BF16, {cols, tokens});
@@ -1879,6 +2060,13 @@ private:
     std::thread service_;
     std::mutex failure_mutex_;
     std::string failure_;
+    // captured-graph mode
+    bool graph_enabled_ = false;
+    Slot graph_slots_[kSlots];
+    int next_graph_slot_ = 0;
+    MappedBuffer graph_ring_;
+    std::vector<std::array<std::unique_ptr<Job>, kSlots>> graph_jobs_;
+    std::thread graph_service_;
 };
 
 // port (sm_89): the CPU half of a gate/up/down layer.
@@ -2340,6 +2528,19 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
         const char* const value = std::getenv("NINFER_CPU_DOORBELL");
         return value != nullptr && value[0] != '\0' && value[0] != '0';
     }();
+    // NINFER_CPU_DOORBELL_GRAPH: the captured split body uses the capture-safe doorbell handshake
+    // (signal + mapped work ring + mapped-flag wait kernel) so misses go to the CPU service thread
+    // inside the graph instead of triggering a whole-token replay.
+    static const bool graph_doorbell_on = [] {
+        if (!cpu_doorbell_on) { return false; }
+        const char* const value = std::getenv("NINFER_CPU_DOORBELL_GRAPH");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    if (graph_doorbell_on && columns > 1) {
+        // A prefill chunk republished the split masks for its own window set; the next decode step
+        // must run eagerly so ensure_split() rebuilds the static decode partition.
+        execution::o1_mark_prefill_rearm();
+    }
     static double miss_fraction         = 0.0;
     const bool ids_first = ids_requested && !(miss_fraction >= 0.50);
     // The fill drain (P2.2) and the prediction ring (P1) read pinned bytes that only the blocking
@@ -2396,15 +2597,28 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             columns));
         MemoryArena arena(MemorySpan{block.data, block.bytes, execution.device()});
         const auto& experts = streaming ? moe.stream->experts() : moe.routed;
+        // Graph-doorbell mode: the eager decode steps (not capturing) prepare the four dedicated
+        // mapped graph slots for this decode shape before the stream is captured.
+        if (graph_doorbell_on && !resident && streaming && moe.stream->split_banks() &&
+            columns == 1) {
+            cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+            (void)cudaStreamIsCapturing(stream, &capture_status);
+            if (capture_status == cudaStreamCaptureStatusNone) {
+                CpuDoorbellRuntime::instance().prepare_graph_slots(hidden, residual, routes, routed);
+            }
+        }
         if (!resident && streaming && moe.stream->split_banks() && o1_skip_armed()) {
             // O1 graph capture / replay on the split (gate/up/down) form. A captured body must not
             // read a route id back - the stream's cudaStreamSynchronize is illegal inside a capture -
-            // so nothing here fetches, ensures or hands work to the CPU. The masks published by the
-            // last eager ensure() already name every expert with an address; the masked routed pass
-            // runs over exactly that combined set, and the routes it excludes are counted into the
-            // shared step gate. decode.cpp reads the gate where it already synchronises the step and
-            // re-runs a dirty token eagerly through the ordinary fetch/ensure path (and the doorbell
-            // when NINFER_CPU_DOORBELL=1). A clean step therefore does device work only.
+            // so nothing here fetches or ensures. The masks published by the last eager ensure()
+            // already name every expert with an address; the masked routed pass runs over exactly
+            // that combined set.
+            //
+            // Without NINFER_CPU_DOORBELL_GRAPH the excluded routes are counted into the shared
+            // step gate and decode.cpp replays a dirty token eagerly. With it, the captured body
+            // instead hands the excluded routes to the CPU service thread through the mapped work
+            // ring and waits on the mapped result flag with a device kernel, then merges the host
+            // term into the residual - no whole-token replay and no stream memory wait.
             const int count = static_cast<int>(moe.stream->count());
             const auto mask_span =
                 workspace.alloc_bytes(static_cast<std::size_t>(count) * sizeof(std::int32_t));
@@ -2419,21 +2633,67 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                     models::text_arch::execution::ExpertMatrixRole::Down));
             ops::moe_split_mask_and3(mask_gate, mask_up, mask_down, count, mask_span.data, stream);
             Tensor mask_device(mask_span.data, execution.device(), DType::I32, {count});
-            ops::moe_route_miss_keys(static_cast<const std::int32_t*>(ids.data), top_k * columns,
-                                     mask_gate, mask_up, mask_down, count, step_miss_device(),
-                                     nullptr, 0, stream);
-            ops::routed_swiglu(hidden, routed, experts, routes,
-                               ops::ExpertSubset{ops::ExpertSubsetKind::MaskOnes, mask_device},
-                               ops::MoeEpilogue::AddResidual, residual, arena, execution);
-            ffn_t_mask = ffn_t_dev = ffn_t_gemm = std::chrono::steady_clock::now();
-            static bool announced = false;
-            if (!announced) {
-                announced = true;
-                std::fprintf(stderr,
-                             "[o1skip] split layer captured read-back-free: mask=and3(gate,up,down) "
-                             "masked routed_swiglu AddResidual + route miss gate (tokens=%d)\n",
-                             columns);
-                std::fflush(stderr);
+            if (graph_doorbell_on) {
+                // Capture-safe CPU doorbell: GPU-resident routes run on the masked device pass, the
+                // excluded routes go through the mapped work ring to the CPU service thread, a
+                // device wait kernel parks on the mapped result flag, and the merge kernel folds
+                // the host FP32 term into the residual (same arithmetic as the eager split form).
+                std::vector<std::int32_t> addressable(static_cast<std::size_t>(count), 1);
+                for (const auto role : {models::text_arch::execution::ExpertMatrixRole::Gate,
+                                        models::text_arch::execution::ExpertMatrixRole::Up,
+                                        models::text_arch::execution::ExpertMatrixRole::Down}) {
+                    const auto mask = moe.stream->split_mask_host(role);
+                    for (std::size_t e = 0; e < addressable.size() && e < mask.size(); ++e) {
+                        if (mask[e] == 0) { addressable[e] = 0; }
+                    }
+                }
+                const std::array<std::uint32_t, 3> banks{
+                    moe.stream->split_bank(models::text_arch::execution::ExpertMatrixRole::Gate),
+                    moe.stream->split_bank(models::text_arch::execution::ExpertMatrixRole::Up),
+                    moe.stream->split_bank(models::text_arch::execution::ExpertMatrixRole::Down)};
+                auto ticket = CpuDoorbellRuntime::instance().begin_graph(
+                    banks[0], hidden, residual, routes, routed, moe.stream->host(), banks, addressable);
+                auto mixed_f32 = workspace.alloc(DType::FP32, {hidden.ne[0], columns});
+                ops::moe_pack_host_fetch(hidden.data, residual.data, routes.ids.data,
+                                         routes.coefficients.data,
+                                         static_cast<int>(hidden.ne[0]) * columns, top_k * columns,
+                                         ticket.input_dev, stream);
+                ops::moe_doorbell_graph_signal(ticket.in_gen_dev, ticket.ring_tail_dev,
+                                               ticket.ring_entries_dev, ticket.layer, ticket.slot,
+                                               stream);
+                ops::routed_swiglu(hidden, routed, experts, routes,
+                                   ops::ExpertSubset{ops::ExpertSubsetKind::MaskOnes, mask_device},
+                                   ops::MoeEpilogue::Write, mixed_f32, arena, execution);
+                ops::moe_doorbell_graph_wait(ticket.in_gen_dev, ticket.out_flag_dev, stream);
+                ops::moe_merge_host_term(ticket.out_dev, mixed_f32.data, residual.data,
+                                         static_cast<int>(hidden.ne[0]) * columns, stream);
+                ffn_t_mask = ffn_t_dev = ffn_t_gemm = std::chrono::steady_clock::now();
+                static bool graph_announced = false;
+                if (!graph_announced) {
+                    graph_announced = true;
+                    std::fprintf(stderr,
+                                 "[doorbell-graph] split layer captured: pack->signal(ring)->masked "
+                                 "Write->wait->merge, layer=%u slot=%u (tokens=%d)\n",
+                                 ticket.layer, ticket.slot, columns);
+                    std::fflush(stderr);
+                }
+            } else {
+                ops::moe_route_miss_keys(static_cast<const std::int32_t*>(ids.data),
+                                         top_k * columns, mask_gate, mask_up, mask_down, count,
+                                         step_miss_device(), nullptr, 0, stream);
+                ops::routed_swiglu(hidden, routed, experts, routes,
+                                   ops::ExpertSubset{ops::ExpertSubsetKind::MaskOnes, mask_device},
+                                   ops::MoeEpilogue::AddResidual, residual, arena, execution);
+                ffn_t_mask = ffn_t_dev = ffn_t_gemm = std::chrono::steady_clock::now();
+                static bool announced = false;
+                if (!announced) {
+                    announced = true;
+                    std::fprintf(stderr,
+                                 "[o1skip] split layer captured read-back-free: mask=and3(gate,up,down) "
+                                 "masked routed_swiglu AddResidual + route miss gate (tokens=%d)\n",
+                                 columns);
+                    std::fflush(stderr);
+                }
             }
         } else if (resident) {
             // Today's path, unchanged: every route is addressable, so the pass reads the whole layer

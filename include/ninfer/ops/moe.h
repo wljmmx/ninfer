@@ -262,6 +262,18 @@ void moe_merge_host_term(const void* host_term, const void* gpu_term, void* resi
 // kernel so the publish kernel before it has completed, not merely a stream memory operation.
 void moe_doorbell_signal(void* flag_device, std::uint32_t generation, cudaStream_t stream);
 
+// Captured CPU doorbell. The signal kernel advances the per-slot generation stored in mapped
+// memory, appends {layer, slot, generation, 0} to the mapped work ring and publishes the ring
+// tail (system-scope fences around the mapped writes); the wait kernel spins on the mapped host
+// result flag until it reaches the slot's current generation. Both are plain kernel nodes, so
+// they are legal inside a stream capture - unlike a stream memory wait (cuStreamWaitValue32).
+inline constexpr std::uint32_t kMoeDoorbellGraphRingEntries = 1024;
+void moe_doorbell_graph_signal(void* in_gen_device, void* ring_tail_device,
+                               void* ring_entries_device, std::uint32_t layer,
+                               std::uint32_t slot, cudaStream_t stream);
+void moe_doorbell_graph_wait(const void* in_gen_device, const void* out_flag_device,
+                             cudaStream_t stream);
+
 // O1 skip on the split (gate/up/down) form: the three per-run resident masks combined into the one
 // 0/1 "every run has an address" mask the masked routed pass takes. Run inside the captured body so
 // the mask follows whatever the last eager publication left in place without a host copy.

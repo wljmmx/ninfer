@@ -9204,6 +9204,19 @@ bool o1_skip_requested() {
     return requested;
 }
 
+namespace {
+std::atomic<bool>& prefill_rearm() {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
+} // namespace
+
+void o1_mark_prefill_rearm() { prefill_rearm().store(true, std::memory_order_relaxed); }
+
+bool o1_take_prefill_rearm() {
+    return prefill_rearm().exchange(false, std::memory_order_relaxed);
+}
+
 // port (sm_89): stage 1 of device-side routing (NINFER_DEVROUTE). Two calls, one arm: the first
 // places the layer from the prediction and takes no synchronise, the second answers whether the
 // prediction covered every route the router actually produced. The verdict is a mapped word, so the

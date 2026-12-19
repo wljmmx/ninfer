@@ -78,6 +78,41 @@ __global__ void doorbell_signal_kernel(std::uint32_t* flag, std::uint32_t genera
     *reinterpret_cast<volatile std::uint32_t*>(flag) = generation;
 }
 
+// Captured CPU doorbell: single-thread signal and wait nodes. The signal first advances the
+// slot's mapped generation, then appends {layer, slot, gen, 0} to the mapped ring and finally
+// publishes the ring tail after a system-scope fence. One GPU stream writes these words in order
+// (the host never writes them), so plain volatile stores are enough. The wait spins on the mapped
+// host result flag; a system-scope fence after the observation orders the merge kernel's reads of
+// the host-written term behind the flag.
+__global__ void doorbell_graph_signal_kernel(std::uint32_t* in_gen, std::uint32_t* ring_tail,
+                                             std::uint32_t* ring_entries, std::uint32_t layer,
+                                             std::uint32_t slot) {
+    __threadfence_system();
+    std::uint32_t gen = *reinterpret_cast<volatile std::uint32_t*>(in_gen) + 1U;
+    if (gen == 0U) { gen = 1U; }
+    *reinterpret_cast<volatile std::uint32_t*>(in_gen) = gen;
+    const std::uint32_t position = *reinterpret_cast<volatile std::uint32_t*>(ring_tail);
+    std::uint32_t* entry =
+        ring_entries + (position & (kMoeDoorbellGraphRingEntries - 1U)) * 4U;
+    entry[0] = layer;
+    entry[1] = slot;
+    entry[2] = gen;
+    entry[3] = 0U;
+    __threadfence_system();
+    *reinterpret_cast<volatile std::uint32_t*>(ring_tail) = position + 1U;
+}
+
+__global__ void doorbell_graph_wait_kernel(const std::uint32_t* in_gen,
+                                           const std::uint32_t* out_flag) {
+    const std::uint32_t gen = *reinterpret_cast<const volatile std::uint32_t*>(in_gen);
+    while (*reinterpret_cast<const volatile std::uint32_t*>(out_flag) < gen) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        __nanosleep(64);
+#endif
+    }
+    __threadfence_system();
+}
+
 // O1 skip on the split form: one 0/1 word per expert that is true only when all three runs have an
 // address (the same rule the host-side addressable vector uses). 0/1 exactly: the grouped kernels
 // test `mask[expert] == member` with member == 1, not a truthiness test.
@@ -129,6 +164,21 @@ void moe_merge_host_term(const void* host_term, const void* gpu_term, void* resi
 void moe_doorbell_signal(void* flag_device, std::uint32_t generation, cudaStream_t stream) {
     doorbell_signal_kernel<<<1, 1, 0, stream>>>(static_cast<std::uint32_t*>(flag_device),
                                                 generation);
+}
+
+void moe_doorbell_graph_signal(void* in_gen_device, void* ring_tail_device,
+                               void* ring_entries_device, std::uint32_t layer,
+                               std::uint32_t slot, cudaStream_t stream) {
+    doorbell_graph_signal_kernel<<<1, 1, 0, stream>>>(
+        static_cast<std::uint32_t*>(in_gen_device), static_cast<std::uint32_t*>(ring_tail_device),
+        static_cast<std::uint32_t*>(ring_entries_device), layer, slot);
+}
+
+void moe_doorbell_graph_wait(const void* in_gen_device, const void* out_flag_device,
+                             cudaStream_t stream) {
+    doorbell_graph_wait_kernel<<<1, 1, 0, stream>>>(
+        static_cast<const std::uint32_t*>(in_gen_device),
+        static_cast<const std::uint32_t*>(out_flag_device));
 }
 
 void moe_split_mask_and3(const void* mask_gate, const void* mask_up, const void* mask_down,

@@ -397,6 +397,14 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         DecodeGraphExecutable* executable = nullptr;
         const bool o1_graph = std::getenv("NINFER_O1_GRAPH") != nullptr &&
                               std::getenv("NINFER_O1_SKIP") != nullptr;
+        // Captured-doorbell mode: the graph body itself serves route misses through the mapped
+        // doorbell (see split_moe_ffn), so the whole-token replay machinery of O1 is not used.
+        const bool graph_doorbell_on = [] {
+            const char* const a = std::getenv("NINFER_CPU_DOORBELL");
+            const char* const b = std::getenv("NINFER_CPU_DOORBELL_GRAPH");
+            return a != nullptr && a[0] != '\0' && a[0] != '0' && b != nullptr && b[0] != '\0' &&
+                   b[0] != '0';
+        }();
         // The exact frontier for this step. A captured graph replays under the profile's whole
         // frontier range (envelope below), but a dirty replay is an ordinary eager round and must
         // use the same exact envelope the baseline eager round uses: the sparse-GQA kernel family is
@@ -406,9 +414,15 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         ops::CausalAttentionExecutionEnvelope envelope = exact_envelope;
         // O1 captures only the single-lane family; a wider batch has no captured profile and runs
         // the eager body. select() would throw on missing coverage, so ask first.
-        const bool graph_executable =
+        bool graph_executable =
             use_cuda_graph &&
             ordinary_graphs.covers(static_cast<std::uint32_t>(lanes.size()), maximum_frontier);
+        // A prefill chunk republished the split masks for its dynamic window set. The first decode
+        // step after it runs the eager body once: ensure_split() rebuilds the static decode
+        // partition that the captured graph's mask reads.
+        if (graph_executable && graph_doorbell_on && execution::o1_take_prefill_rearm()) {
+            graph_executable = false;
+        }
         if (graph_executable) {
             // Q30: whether whole-layer capture is actually in force, as opposed to a planner flag
             // that a memory curve quietly turned off. One line, once - the alternative is inferring
@@ -429,7 +443,9 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             // Capture the O1 skip path: the host fetch and its cudaStreamSynchronize must not be
             // inside the captured body. At runtime a dirty verdict restores the saved state and
             // replays through the eager path below.
-            if (o1_graph && lanes.size() == 1) { execution::o1_arm_skip(true); }
+            if (o1_graph && lanes.size() == 1 && !graph_doorbell_on) {
+                execution::o1_arm_skip(true);
+            }
             executable = &ordinary_graphs.install(profile);
             envelope   = {profile.min_execution_frontier + 1, profile.max_execution_frontier + 1};
         }
@@ -516,7 +532,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         bool o1_armed              = false;
         static bool o1_last_clean  = false;
         {
-            if (execution::o1_skip_requested() && lanes.size() == 1) {
+            if (execution::o1_skip_requested() && lanes.size() == 1 && !graph_doorbell_on) {
                 if (!o1_step_image) { o1_step_image = state_store->reserve_destination(); }
                 if (o1_step_image) {
                     const StateImageSelectors selectors = state_selectors(active_sequence(lanes[0]));
@@ -610,7 +626,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                     o1_armed = o1_last_clean;
                 }
             }
-            if (executable != nullptr && o1_graph && o1_step_image && lanes.size() == 1) {
+            if (executable != nullptr && o1_graph && o1_step_image && lanes.size() == 1 &&
+                !graph_doorbell_on) {
                 // A captured body always takes the skip path; the device verdict decides whether
                 // the token is kept or replayed.
                 o1_armed = true;
