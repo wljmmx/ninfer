@@ -953,6 +953,38 @@ bool ExpertStream::split_seat_snapshot(ExpertMatrixRole role, std::vector<std::i
     return true;
 }
 
+std::size_t ExpertStream::split_seat_host_upload(ExpertMatrixRole role,
+                                                 const std::int32_t* new_slots,
+                                                 const std::uint32_t* new_free_slots,
+                                                 std::size_t new_free_count,
+                                                 std::vector<std::int32_t>& previous_slots,
+                                                 cudaStream_t side_stream) {
+    if (!split_banks_ || cache_ == nullptr) { return 0; }
+    auto& run = split_[split_index(role)];
+    const std::size_t count = static_cast<std::size_t>(count_);
+    cache_->restore_seat_state(run.bank, std::span<const std::int32_t>(new_slots, count),
+                               std::span<const std::uint32_t>(new_free_slots, new_free_count));
+    std::vector<ExpertCacheKey> keys;
+    for (std::size_t e = 0; e < count; ++e) {
+        if (new_slots[e] < 0) {
+            cache_->invalidate_ready(run.bank, static_cast<std::uint32_t>(e));
+            continue;
+        }
+        if (e < previous_slots.size() && previous_slots[e] == new_slots[e]) { continue; }
+        cache_->invalidate_ready(run.bank, static_cast<std::uint32_t>(e));
+        keys.push_back(ExpertCacheKey{run.bank, static_cast<std::uint32_t>(e)});
+    }
+    previous_slots.assign(new_slots, new_slots + count);
+    if (keys.empty()) { return 0; }
+    std::sort(keys.begin(), keys.end(), [](const ExpertCacheKey& a, const ExpertCacheKey& b) {
+        return a.bank != b.bank ? a.bank < b.bank : a.expert < b.expert;
+    });
+    cache_->prepare(keys, side_stream);
+    cache_->wait_for_progress(side_stream);
+    (void)cudaStreamSynchronize(side_stream);
+    return keys.size();
+}
+
 void ExpertStream::expand_split_from_device(ExpertMatrixRole role,
                                             const std::uint32_t* placement_device,
                                             cudaStream_t stream) {

@@ -47,4 +47,15 @@ inline constexpr std::uint32_t kPoolAdmitAbsentSlot = 0xffffffffu;
 
 void moe_pool_seat(const MoePoolSeatState& state, cudaStream_t stream);
 
+// NINFER_POOL_UPLOAD prototype: publish the seat state of one run into a mapped host-visible
+// mirror: words [0]=gen (device-incremented at the end, after a system fence), [1]=done_gen
+// (raised by the host upload service), [2]=set_size, [3]=free_count, then set[count] (u32),
+// slots[count] (i32), free_slots[free_capacity] (u32). Layout offsets: 4, 4+count,
+// 4+2*count.
+void moe_pool_seat_publish_mirror(const std::uint32_t* set, const std::uint32_t* set_size,
+                                  const std::int32_t* slots, const std::uint32_t* free_slots,
+                                  const std::uint32_t* free_count, std::uint32_t* mirror,
+                                  std::uint32_t count, std::uint32_t free_capacity,
+                                  cudaStream_t stream);
+
 } // namespace ninfer::ops

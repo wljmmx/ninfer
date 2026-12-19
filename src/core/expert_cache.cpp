@@ -5893,6 +5893,12 @@ void ExpertCache::snapshot_seat_state(std::uint32_t bank, std::span<std::int32_t
     }
 }
 
+void ExpertCache::invalidate_ready(std::uint32_t bank, std::uint32_t expert) noexcept {
+    if (impl_ == nullptr || bank >= impl_->slot_of.size()) { return; }
+    if (expert >= impl_->slot_of[bank].size()) { return; }
+    impl_->entries[impl_->first[bank] + expert].ready = false;
+}
+
 void ExpertCache::restore_seat_state(std::uint32_t bank, std::span<const std::int32_t> slots,
                                      std::span<const std::uint32_t> free_list) {
     if (impl_ == nullptr || bank >= impl_->slot_of.size()) { return; }

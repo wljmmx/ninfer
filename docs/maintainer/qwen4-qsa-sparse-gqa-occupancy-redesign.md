@@ -3275,3 +3275,31 @@ expert bytes into a pinned staging slab and issue the H2D on a side stream, sign
 completion flag, and add a captured wait kernel before the routed GEMM (like the doorbell wait).
 First milestone: delta ring + service-side staging for one layer, then verify the admitted
 expert's bytes (slot bytes == artifact bytes) and re-check the state/token trace.
+
+## 136. 22:40 upload milestone (layer 0 / gate run): mapped seat mirror + seat-upload service thread + side-stream H2D + captured wait - runs cleanly, uploads 13 experts at step 5, token trace still unchanged
+
+Implemented (env-gated `NINFER_POOL_UPLOAD=1` on top of POOL_ADMIT + POOL_SEAT + graph-doorbell):
+- `moe_pool_seat_publish_mirror` kernel (pool_seat.cu): copies one run's set/size/slots/free-list
+  into a mapped host-visible mirror (words: [0] gen device-incremented after threadfence_system,
+  [1] done_gen host-raised, [2] set_size, [3] free_count, set[256], slots[256], free_slots[2048]).
+- CpuDoorbellRuntime: mapped `seat_mirror_` (10 KB) allocated in the ctor when the env is set;
+  `seat_upload_loop()` thread polls gen, calls
+  `ExpertStream::split_seat_host_upload(Gate, ...)` -> `ExpertCache::restore_seat_state` + new
+  `ExpertCache::invalidate_ready(bank, expert)` for changed experts + `cache_->prepare(keys,
+  side_stream)` + `wait_for_progress(side_stream)` + cudaStreamSynchronize(side_stream) ->
+  sets mirror done_gen. `seat_upload_stream_`/`seat_upload_previous_` are set in admit_seed for
+  layer 0 / run 0 (gate); non-streaming side stream created with cudaStreamNonBlocking.
+- captured body (`admit_launch`, after seat+expand): mirror kernel for run 0 then
+  `moe_doorbell_graph_wait(mirror_gen, mirror_done)` -> the routed GEMM reads the slot only after
+  the upload service raised done_gen (capture-safe spin wait, same node style as the doorbell).
+
+Run (graph-doorbell, 12 new, no-policy): no hang, `[poolupload] gen=1..3 uploaded=0` (warm),
+`gen=4 uploaded=13` (step 5, after the rearm eager seed), then 0. Log: .temp/qsa_stream/dbg_upload12.err.
+- token trace is still the old one: step9 = 279 (baseline 579), hash `ff8dcaeceb...` (48 chars),
+  same with NINFER_POOL_SEAT_ALLGPU.
+- Not yet: the explicit "slot bytes == artifact image" check (would need an ExpertCache-side
+  snapshot of a slot's bytes/offset); the milestone covered only layer 0 gate run; other layers
+  still run without device admission/seat/upload (so their masks/bytes are the old frozen state).
+Next: (a) add the byte-equality probe (slot address from cache slot_offset + compare with the
+artifact entry image), (b) extend the mirror/upload to all 40 layers x 3 runs (ring of mirrors or
+one mirror per layer; service loop handles all), then re-check state/token.

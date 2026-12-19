@@ -386,6 +386,15 @@ public:
     // tables on the device (same call publish_split_run's changed branch makes).
     void expand_split_from_device(ExpertMatrixRole role, const std::uint32_t* placement_device,
                                   cudaStream_t stream);
+    // Prototype (NINFER_POOL_UPLOAD): apply a device seat state to the host shadow, invalidate the
+    // ready bits of changed experts and upload their bytes on a side stream (prepare + wait +
+    // stream sync). Returns the number of experts re-uploaded; previous_slots is updated to the
+    // new state and is the diff basis for the next call.
+    std::size_t split_seat_host_upload(ExpertMatrixRole role, const std::int32_t* new_slots,
+                                       const std::uint32_t* new_free_slots,
+                                       std::size_t new_free_count,
+                                       std::vector<std::int32_t>& previous_slots,
+                                       cudaStream_t side_stream);
     [[nodiscard]] const void* split_offsets_device(ExpertMatrixRole role) const {
         const auto& bank = split_[split_index(role)];
         return bank.offsets_device ? bank.offsets_device->p : nullptr;

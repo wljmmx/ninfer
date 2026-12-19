@@ -59,6 +59,36 @@ __global__ void moe_pool_seat_kernel(const std::uint32_t* set, const std::uint8_
 
 } // namespace
 
+__global__ void moe_pool_seat_mirror_kernel(const std::uint32_t* set, const std::uint32_t* set_size,
+                                           const std::int32_t* slots,
+                                           const std::uint32_t* free_slots,
+                                           const std::uint32_t* free_count,
+                                           std::uint32_t* mirror, std::uint32_t count,
+                                           std::uint32_t free_capacity) {
+    const std::uint32_t size = *set_size;
+    const std::uint32_t fcount = *free_count;
+    mirror[2] = size;
+    mirror[3] = fcount;
+    std::uint32_t* mset = mirror + 4;
+    std::int32_t* mslots = reinterpret_cast<std::int32_t*>(mset + count);
+    std::uint32_t* mfree = reinterpret_cast<std::uint32_t*>(mslots + count);
+    for (std::uint32_t i = 0; i < size && i < count; ++i) { mset[i] = set[i]; }
+    for (std::uint32_t e = 0; e < count; ++e) { mslots[e] = slots[e]; }
+    for (std::uint32_t i = 0; i < fcount && i < free_capacity; ++i) { mfree[i] = free_slots[i]; }
+    __threadfence_system();
+    mirror[0] = mirror[0] + 1;
+    __threadfence_system();
+}
+
+void moe_pool_seat_publish_mirror(const std::uint32_t* set, const std::uint32_t* set_size,
+                                  const std::int32_t* slots, const std::uint32_t* free_slots,
+                                  const std::uint32_t* free_count, std::uint32_t* mirror,
+                                  std::uint32_t count, std::uint32_t free_capacity,
+                                  cudaStream_t stream) {
+    moe_pool_seat_mirror_kernel<<<1, 1, 0, stream>>>(set, set_size, slots, free_slots, free_count,
+                                                     mirror, count, free_capacity);
+}
+
 void moe_pool_seat(const MoePoolSeatState& state, cudaStream_t stream) {
     moe_pool_seat_kernel<<<1, 1, 0, stream>>>(state.set, state.chosen, state.set_size, state.slots,
                                               state.free_slots, state.free_count, state.placement,
