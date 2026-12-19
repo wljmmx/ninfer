@@ -8990,18 +8990,28 @@ void ExpertStream::devroute_launch_miss(const void* device_ids, std::int32_t val
     if (devroute_verdict_event_ == nullptr) {
         (void)cudaEventCreateWithFlags(&devroute_verdict_event_, cudaEventDisableTiming);
     }
-    (void)cudaMemsetAsync(devroute_miss_word_device_, 0, sizeof(std::uint32_t), stream);
+    // O1 step-level replay: when the step sits behind an armed skip, accumulate misses into the
+    // shared step gate instead of the per-layer word; decode.cpp reads it at the step boundary and
+    // replays the whole token when it is non-zero. The gate is reset at the round start, so do not
+    // clear it here (that would hide earlier layers' misses).
+    const bool step_level = o1_skip_armed();
+    std::uint32_t* miss_word = step_level ? step_miss_device() : devroute_miss_word_device_;
+    if (!step_level) { (void)cudaMemsetAsync(devroute_miss_word_device_, 0, sizeof(std::uint32_t), stream); }
     ops::moe_route_miss_keys(
         static_cast<const std::int32_t*>(device_ids), static_cast<int>(values),
         static_cast<const std::int32_t*>(split_mask_device(ExpertMatrixRole::Gate)),
         static_cast<const std::int32_t*>(split_mask_device(ExpertMatrixRole::Up)),
         static_cast<const std::int32_t*>(split_mask_device(ExpertMatrixRole::Down)),
-        static_cast<int>(count_), devroute_miss_word_device_, devroute_miss_keys_device_,
-        devroute_miss_capacity_, stream);
-    (void)cudaEventRecord(devroute_verdict_event_, stream);
+        static_cast<int>(count_), miss_word, devroute_miss_keys_device_, devroute_miss_capacity_,
+        stream);
+    if (!step_level) { (void)cudaEventRecord(devroute_verdict_event_, stream); }
 }
 
 std::uint32_t ExpertStream::devroute_wait_verdict() {
+    // With O1 step-level replay the verdict is not read per layer; the shared gate is read once at
+    // the end of the step and a dirty step is replayed eagerly by decode.cpp. Return clean here so
+    // this layer finishes its predicted GEMM without synchronising or replaying locally.
+    if (o1_skip_armed()) { return 0; }
     if (devroute_verdict_event_ == nullptr || devroute_miss_word_host_ == nullptr) { return 0; }
     const cudaError_t err = cudaEventSynchronize(devroute_verdict_event_);
     if (err != cudaSuccess) {
@@ -9018,7 +9028,6 @@ std::span<const std::int32_t> ExpertStream::devroute_miss_keys() const noexcept 
 }
 
 } // namespace ninfer::models::text_arch::execution
-
 
 
 

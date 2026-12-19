@@ -1338,3 +1338,20 @@ than global top-N of decayed scores.
   (a) implement step-level O1 replay for split_moe_ffn (snapshot full state, one dirty check at end,
       eager re-run whole token), or (b) drastically raise coverage to reduce missed layers.
   Both are real new implementations, not knob changes.
+
+## 78. 08:20 implemented split-path step-level O1 replay (device verdict -> shared gate -> eager full-token replay)
+
+- In expert_stream.cpp `devroute_launch_miss`: when `o1_skip_armed()`, the miss kernel's atomic miss
+  count goes into the shared O1 step gate (original per-layer word is not cleared); no per-layer
+  event is recorded. `devroute_wait_verdict()` returns 0 while the O1 skip is armed so the
+  q4native split path finishes its predicted GEMM without a per-layer wait/replay.
+- The existing decode.cpp O1 step gate then reads the accumulated verdict at the step boundary,
+  restores the whole StateImage on dirty and eager-replays the token (set `o1_arm_skip(false)`).
+- Test: no-spec, 12k+64, auto/expert cache17000, NINFER_DEVROUTE=1 NINFER_O1_SKIP=1
+  NINFER_O1_DEVICE=1 NINFER_STATE_IMAGE_DEVICE_SLOTS=5, NINFER_O1_DEBUG=1:
+  - `[o1t] steps=64 dirty=31 routes=431 skipped=32` — step-level verdict/replay is working!
+  - `[o1k] replay ... dirty on 2–5 routes` repeatedly
+  - wall12.97s, prefill1.04k, decode43.3 (slower than baseline because ~50% of tokens dirty →
+    full-token eager replay). Correctness not yet gated with24-id/PPL.
+- Mechanism step-level O1 replay for split_moe_ffn now exists. Performance needs the prediction
+  miss rate cut (currently ~50% of tokens) or a cheaper replay.
