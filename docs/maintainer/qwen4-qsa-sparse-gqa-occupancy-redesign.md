@@ -2182,3 +2182,44 @@ arithmetic".
   may be coupled to state our replay restores differently; this needs a separate look.
 - 64-token bit-exact and dirty-replay correctness are still NOT verified; keep O1 graph off for
   correctness-sensitive runs.
+
+## 112. 14:52 O1 replay round 3: PLE per-lane history/ tail snapshot added (a real missing state) - 64-token still not bit-exact, gate not met
+
+### What was found / added
+
+- **PLE per-lane state outside StateImage** (`program_impl.h`, `decode.cpp`): the PLE stage keeps,
+  per lane slot, a device nine-column convolution history (`PleLayerRuntime::history_`,
+  `[channels, kPleHistory, slots]` BF16) plus the Host two-token hash tail / started flag. The
+  skipped body's PLE blocks call `apply`+`commit` (`ple_state_extract`) and advance that device
+  history; our round-2 fix only stopped the Host tail being advanced twice. Now, at the O1 step
+  snapshot point (stage window closed) decode calls `ple->stage().export_slot(lane)` and on a
+  dirty replay, after `abort_window`, `import_slot(lane, snapshot)` - restoring device history +
+  Host tail + started before the eager replay opens its own window.
+  `NINFER_O1_PLE_STATE=0` is the A/B arm.
+- Same test setup as #111 (4000 chars, `--no-vision`, 64 new, profile, state slots=2, O1 graph):
+  - `NINFER_O1_FORCE_REPLAY=1`: before this snapshot sha `551723f7...` (281 chars); now sha
+    `4bc1b213...` (265 chars = the baseline length), first request-token divergence at overall
+    step 51 (request idx 47/63; baseline token 22846 vs graph 1423). Still != baseline
+    `839c71ae...` (265 chars): the text matches 201/265 chars and then flips, so the replay is
+    close but not exact yet.
+  - Normal mode (no force replay): sha `8a6007ff...` (228 chars), first divergence at overall
+    step 19 (baseline token 1 vs graph 220); with `NINFER_O1_PLE_STATE=0` sha `f7c951df...`
+    (235 chars, the #111-after-PLE-tail-only value). Both reproducible across a second run
+    (8a6007ff twice). Adding the PLE history snapshot therefore changes forced-replay (longer
+    match) but does not fix normal mode - the normal-mode trajectory still flips at step 19.
+  - Baseline was 839c71ae... in every baseline run (dbg_nv_base_f8, dbg_nv_base_nopol,
+    dbg_hash_base_4k_64), so the comparison target is stable.
+- Perf unchanged/no win (48-49 tok/s, dirty 48/64); 64-token gate / 24-id not run to green.
+
+### Status / remaining
+
+- The gate is **still NOT met**: 64-token greedy is not bit-exact with baseline in either forced
+  replay or normal mode. Keep `NINFER_O1_GRAPH`/`NINFER_O1_SKIP` off.
+- Remaining suspects from #111 still stand: QSA stream slot payloads (cold map reset forces
+  re-upload, but slot bytes themselves are not snapshotted), leaf/coarse index planes at block
+  boundaries, paged-KV page metadata, the coarse-index width-1 out-of-bounds tail read in
+  `prepare_kernel.cuh`. Also the forced-replay and normal-mode trajectories now disagree on where
+  they diverge (idx47 vs step19), so there is likely more than one leak.
+- Round-3 experiments also showed warmup tokens vary between runs in this mode (the internal
+  warmup samples), and some hash changes track the A/B switches one-for-one (reproducible), so the
+  A/B deltas above are real, not run-to-run noise.

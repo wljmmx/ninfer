@@ -540,6 +540,19 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                         decoder->text_kv.copy_qsa_tail_to(o1_qsa_tail_snapshot->p,
                                                          device.stream);
                     }
+                    // PLE history/tail/started are per-lane state outside StateImage; the skipped
+                    // body's PLE blocks advance the device convolution history, so snapshot the
+                    // lane here (window closed) and import it back before the eager replay.
+                    static const bool o1_ple_state = [] {
+                        const char* value = std::getenv("NINFER_O1_PLE_STATE");
+                        return value == nullptr || *value == '\0' ||
+                               std::strtol(value, nullptr, 10) != 0;
+                    }();
+                    if (o1_ple_state && ple != nullptr && ple->present()) {
+                        o1_ple_snapshot.emplace(ple->stage().export_slot(
+                            static_cast<std::int32_t>(active_sequence(lanes[0]).lane),
+                            device.execution_view()));
+                    }
                     o1_armed = o1_last_clean;
                 }
             }
@@ -748,10 +761,21 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             std::getenv("NINFER_O1_FORCE_REPLAY") != nullptr && o1_armed;
         const bool o1_replay = o1_armed && (step_verdict != 0 || o1_force_replay);
         if (staged_ple) {
+            static const bool o1_ple_state_import = [] {
+                const char* value = std::getenv("NINFER_O1_PLE_STATE");
+                return value == nullptr || *value == '\0' || std::strtol(value, nullptr, 10) != 0;
+            }();
             if (o1_replay) {
-                // Abandon the captured body's staged window WITHOUT moving the Host hash tail:
-                // the eager replay below opens its own window from the pre-step history.
+                // Abandon the captured body's staged window WITHOUT moving the Host hash tail,
+                // then put the lane's PLE state back (device nine-column history + Host tail +
+                // started flag): the skipped body's PLE blocks already advanced the history, so
+                // the eager replay must start from the pre-step snapshot, not from that state.
                 ple->abort_window(device.execution_view());
+                if (o1_ple_snapshot.has_value() && o1_ple_state_import) {
+                    ple->stage().import_slot(
+                        static_cast<std::int32_t>(active_sequence(lanes[0]).lane),
+                        *o1_ple_snapshot, device.execution_view());
+                }
             } else {
                 release_ordinary_ple_window();
             }
