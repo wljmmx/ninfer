@@ -3377,3 +3377,23 @@ Non-monotonic token values (coincidental re-convergence), but the first flip is 
 Next: compare state hash after step2 for k=3 vs k=4 (state dump) to confirm layer 3;
 inspect its device seat/upload state (shadow vs host rule; uploaded keys; slot bytes);
 implement the slot-bytes == artifact probe (pool()+slot_offset()+stride, file_reader).
+
+## 140. 23:55 state-dump check of the k=3/k=4 bisect: step2 image hash identical (848ec279) for k=0/3/4; token readout still varies (k=0 gave 682 now, 1066 two runs before) -> token-level bisect not a reliable layer signal; no layer identified yet
+
+Runs with NINFER_STATE_DUMP=1, 4 new, POOL_ADMIT/SEAT/UPLOAD=1, POOL_SEAT_LAYERS=k:
+- k=0: step2 token 682, image_slot0 hash 848ec2793eeb66c7
+- k=3: step2 token 1066, image_slot0 hash 848ec2793eeb66c7
+- k=4: step2 token 1066, image_slot0 hash 848ec2793eeb66c7
+So the state image after step2 is IDENTICAL across k=0/3/4 (and equals the graph-doorbell state
+from before, 848ec279), yet the [o1s] step2 token differed between runs (k=0 gave 682 this time,
+1066 twice earlier with the same k). -> there is still some run-to-run variability in the token
+readout path (or in the token itself) that is not visible in the StateImage hash; the
+token-level bisect (k=3 vs 4) is therefore not a trustworthy layer signal.
+What is certain: the cacheline fix (done_gen own line) removed the large k-dependent
+nondeterminism (same k repeated -> same token in the earlier 6-run check), but a smaller
+variability remains and the state-dump shows no layer-specific state difference at step2.
+
+Next: compare more state pieces (QSA tail / PLE history / dumps include those - only image hash
+was printed above), repeat runs to sample the token variability, and compare device seat/upload
+state of the suspect layers against the host rule; the slot-bytes==artifact probe is still
+outstanding.
