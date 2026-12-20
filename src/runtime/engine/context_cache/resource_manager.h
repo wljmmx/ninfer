@@ -284,7 +284,7 @@ public:
             }
             return std::nullopt;
         }
-        auto cached = checkpoint_cache_->fetch(tokens);
+        auto cached = checkpoint_cache_->fetch(tokens, base.loop_key());
         if (!cached || cached->page_bytes == 0) { return std::nullopt; }
         // A streamed record carries no byte vector by design; its producer fills the extent instead.
         if (!cached->fill && cached->kv_bytes.empty()) { return std::nullopt; }
@@ -479,6 +479,7 @@ public:
             return;
         }
         const auto tokens = base.prompt_tokens();
+        const std::uint64_t loop_key = base.loop_key();
         if (tokens.empty()) {
             if (probe) { std::fprintf(stderr, "[publish] sink: no tokens\n"); }
             return;
@@ -593,8 +594,10 @@ public:
         const bool queued = publish_worker_ != nullptr &&
                             publish_worker_->enqueue_item(
                                 [captured_backend = backend, captured_tokens = kept,
+                                 captured_loop_key = loop_key,
                                  captured_payload = payload]() {
-                                    captured_backend->store(captured_tokens, *captured_payload);
+                                    captured_backend->store(captured_tokens, *captured_payload,
+                                                            captured_loop_key);
                                     return true;
                                 },
                                 bytes, /*due=*/1, /*now=*/0);
@@ -641,7 +644,7 @@ public:
                          bytes);
             std::fflush(stderr);
         }
-        backend->store(kept, *payload);
+        backend->store(kept, *payload, loop_key);
         claim_frontier();
     }
 

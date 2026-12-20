@@ -232,15 +232,17 @@ public:
     CheckpointCacheBackend(const CheckpointCacheBackend&)            = delete;
     CheckpointCacheBackend& operator=(const CheckpointCacheBackend&) = delete;
 
+    // loop_key is the request's Strata loop_cache_key: the cache identity must include it, exactly
+    // as the in-process checkpoints and the third-tier blocks do. 0 keeps the historical key.
     [[nodiscard]] virtual std::optional<CachedCheckpoint>
-    fetch(std::span<const TokenId> prompt_tokens) = 0;
+    fetch(std::span<const TokenId> prompt_tokens, std::uint64_t loop_key = 0) = 0;
 
     // Optional. Called when a checkpoint is worth keeping; the default keeps nothing, so a
     // restore-only backend stays valid. Takes the same struct fetch returns, because the two are the
     // same shape and a backend that stores what it can serve is the only kind that stays consistent
     // with itself.
     virtual void store(std::span<const TokenId> /*prompt_tokens*/,
-                       const CachedCheckpoint& /*checkpoint*/) {}
+                       const CachedCheckpoint& /*checkpoint*/, std::uint64_t /*loop_key*/ = 0) {}
 
     // Q64: an explicit shutdown, separate from destruction. A backend that owns a worker has to be
     // able to stop it and say so - "writer stopped" was only reachable from the destructor, so the

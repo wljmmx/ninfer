@@ -59,7 +59,8 @@ public:
     // Persists the job and returns its path (empty when the log is off or the write failed). A
     // failed write is reported and the job still runs: the in-memory queue is the primary path.
     std::filesystem::path append(std::span<const TokenId> tokens,
-                                 const CachedCheckpoint& checkpoint) {
+                                 const CachedCheckpoint& checkpoint,
+                                 std::uint64_t loop_key = 0) {
         if (!enabled() || tokens.empty() || checkpoint.kv_bytes.empty() ||
             checkpoint.state_shards.empty()) {
             return {};
@@ -80,7 +81,7 @@ public:
             out.write(static_cast<const char*>(data), static_cast<std::streamsize>(bytes));
         };
         constexpr std::uint32_t kMagic   = 0x4C41574EU; // "NWAL"
-        constexpr std::uint32_t kVersion = 1;
+        constexpr std::uint32_t kVersion = 2;
         const std::uint32_t token_count  = static_cast<std::uint32_t>(tokens.size());
         const std::uint64_t kv_bytes     = checkpoint.kv_bytes.size();
         const std::uint32_t shards       = static_cast<std::uint32_t>(checkpoint.state_shards.size());
@@ -90,6 +91,9 @@ public:
         write(&checkpoint.valid_tokens, sizeof(checkpoint.valid_tokens));
         const std::uint64_t page_bytes = checkpoint.page_bytes;
         write(&page_bytes, sizeof(page_bytes));
+        // v2: the request's loop execution mode. Replay must publish under the same cache key; a
+        // v1 record carries no loop adapter and replays with loop_key 0.
+        write(&loop_key, sizeof(loop_key));
         write(&token_count, sizeof(token_count));
         write(&kv_bytes, sizeof(kv_bytes));
         write(&shards, sizeof(shards));
@@ -121,6 +125,7 @@ public:
         std::filesystem::path path;
         std::vector<TokenId> tokens;
         CachedCheckpoint checkpoint;
+        std::uint64_t loop_key = 0;
     };
 
     // Every confirmed-looking record on disk, oldest name first. The caller publishes and then
@@ -165,15 +170,23 @@ public:
             return static_cast<std::size_t>(in.gcount()) == bytes;
         };
         constexpr std::uint32_t kMagic   = 0x4C41574EU;
-        constexpr std::uint32_t kVersion = 1;
+        constexpr std::uint32_t kVersion = 2;
         std::uint32_t magic = 0, version = 0, token_count = 0, shards = 0;
         LoadedRecord record;
         std::uint64_t kv_bytes = 0, page_bytes = 0;
         if (!load(&magic, sizeof(magic)) || magic != kMagic) { return std::nullopt; }
-        if (!load(&version, sizeof(version)) || version != kVersion) { return std::nullopt; }
+        if (!load(&version, sizeof(version)) || (version != 1U && version != kVersion)) {
+            return std::nullopt;
+        }
         if (!load(&record.checkpoint.frontier, sizeof(record.checkpoint.frontier)) ||
             !load(&record.checkpoint.valid_tokens, sizeof(record.checkpoint.valid_tokens)) ||
-            !load(&page_bytes, sizeof(page_bytes)) || !load(&token_count, sizeof(token_count)) ||
+            !load(&page_bytes, sizeof(page_bytes))) {
+            return std::nullopt;
+        }
+        if (version >= 2U && !load(&record.loop_key, sizeof(record.loop_key))) {
+            return std::nullopt;
+        }
+        if (!load(&token_count, sizeof(token_count)) ||
             !load(&kv_bytes, sizeof(kv_bytes)) || !load(&shards, sizeof(shards))) {
             return std::nullopt;
         }

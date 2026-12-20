@@ -157,6 +157,7 @@ public:
                             std::to_string(geometry.state_image_bytes) + ":k" +
                             std::to_string(geometry.kv_dtype_tag) + "p" +
                             std::to_string(geometry.kv_planes) + ":l7b1";
+        cache_salt_ = config.cache_salt;
         page_bytes_    = geometry.page_bytes;
         page_tokens_   = static_cast<std::size_t>(geometry.page_tokens);
         image_bytes_   = geometry.state_image_bytes;
@@ -217,7 +218,11 @@ public:
             const auto pending = wal_.pending();
             std::size_t replayed = 0;
             for (const auto& record : pending) {
-                if (!publish_job(record.tokens, record.checkpoint)) { continue; }
+                if (!publish_job(record.tokens, record.checkpoint, 0,
+                                 std::numeric_limits<std::size_t>::max(), true, 0,
+                                 std::string(), record.loop_key)) {
+                    continue;
+                }
                 wal_.complete(record.path);
                 ++replayed;
             }
@@ -232,8 +237,18 @@ public:
     [[nodiscard]] const std::string& error() const { return error_; }
     [[nodiscard]] std::size_t chunk_tokens() const { return chunk_tokens_; }
 
+    // LMCache's CacheKey carries cache_salt; the loop execution mode is part of the KV identity
+    // (Strata loop_cache_key). loop_key 0 keeps the historical salt byte-for-byte.
+    [[nodiscard]] std::string cache_salt_for(uint64_t loop_key) const {
+        if (loop_key == 0) { return cache_salt_; }
+        char suffix[32];
+        std::snprintf(suffix, sizeof(suffix), ":loop%016llx",
+                      static_cast<unsigned long long>(loop_key));
+        return cache_salt_ + suffix;
+    }
+
     [[nodiscard]] std::optional<ninfer::CachedCheckpoint>
-    fetch(std::span<const TokenId> prompt_tokens) override {
+    fetch(std::span<const TokenId> prompt_tokens, uint64_t loop_key) override {
         if (!ready_.load() || bridge_ == nullptr || prompt_tokens.empty()) { return std::nullopt; }
         // Fewer tokens than one chunk means no complete chunk to look up. The server replies to such
         // a lookup with nothing at all, so asking costs a full receive timeout.
@@ -271,7 +286,7 @@ public:
                              prompt_tokens.size());
                 std::fflush(stderr);
             }
-            if (auto restored = restore_prefix(attempt)) {
+            if (auto restored = restore_prefix(attempt, loop_key)) {
                 // The run that came from the cache is not captured: record its coverage so the next
                 // request in this process can find it without another round trip.
                 const std::vector<std::int64_t> prefix(attempt.begin(), attempt.end());
@@ -288,9 +303,10 @@ public:
     // One lookup at one frontier. Split out of fetch() because Q54 makes a hit consist of several
     // candidate lengths; everything below is the single-prompt behaviour that was measured.
     [[nodiscard]] std::optional<ninfer::CachedCheckpoint>
-    restore_prefix(std::span<const TokenId> prompt_tokens) {
+    restore_prefix(std::span<const TokenId> prompt_tokens, uint64_t loop_key) {
         ninfer::core::lmcache::BridgeKey key;
         key.tokens.assign(prompt_tokens.begin(), prompt_tokens.end());
+        key.cache_salt = cache_salt_for(loop_key);
         // The server keys its token session by request_id and does not reset the rolling hash when
         // the token buffer is replaced, so this has to be unique per call, not per process.
         key.request_id = "svc-" + std::to_string(instance_tag_) + "-" + std::to_string(++sequence_);
@@ -456,7 +472,7 @@ public:
     //
     // Switch off (the default) is the old call, on the old thread, byte for byte.
     void store(std::span<const TokenId> prompt_tokens,
-               const ninfer::CachedCheckpoint& checkpoint) override {
+               const ninfer::CachedCheckpoint& checkpoint, uint64_t loop_key) override {
         const bool trace = std::getenv("NINFER_PUBLISH_PROBE") != nullptr;
         if (trace) {
             std::fprintf(stderr,
@@ -534,9 +550,15 @@ public:
         // A stale entry costs a miss, never wrong KV: the store names absolute chunk indices, and a
         // retrieve still has to find every chunk of its key.
         std::size_t first_chunk = 0;
-        if (const auto known = registry_.longest_prefix(prompt_tokens)) {
+        // The local registry is token-only, so an incremental tail publish would silently omit
+        // leading chunks that were stored under another loop mode's cache_salt. With an adapter
+        // active always publish the whole run (loop_key==0 keeps the historical optimization).
+        if (loop_key == 0) {
+            const auto known = registry_.longest_prefix(prompt_tokens);
+            if (known) {
             const auto chunk_tokens = static_cast<std::size_t>(chunk_tokens_);
             if (chunk_tokens != 0) { first_chunk = *known / chunk_tokens; }
+            }
         }
         const auto total_chunks =
             chunk_bytes_ == 0 ? 0 : checkpoint.kv_bytes.size() / chunk_bytes_;
@@ -558,7 +580,7 @@ public:
             return;
         }
         if (!async_write_) {
-            const auto wal_path = wal_.append(prompt_tokens, checkpoint);
+            const auto wal_path = wal_.append(prompt_tokens, checkpoint, loop_key);
             const auto started  = std::chrono::steady_clock::now();
             // One message carrying 2.5 GB is not answered by the server: measured on a 163k prefix,
             // the bytes went out at 213 MiB/s and the reply never arrived. A part therefore carries
@@ -578,7 +600,7 @@ public:
                 const std::size_t end  = std::min(total_chunks, begin + part_bytes);
                 const bool last        = end == total_chunks;
                 if (!publish_job(prompt_tokens, checkpoint, begin, end, last, part,
-                                 store_request_id)) {
+                                 store_request_id, loop_key)) {
                     written = false;
                     break;
                 }
@@ -656,8 +678,9 @@ public:
             // "recoverable" are the same instant. A crash between here and the publish leaves a
             // file that the next start replays.
             writes_.push_back(Job{std::vector<TokenId>(prompt_tokens.begin(), prompt_tokens.end()),
-                                  checkpoint, wal_.append(prompt_tokens, checkpoint), first_chunk,
-                                  store_bytes});
+                                  checkpoint, wal_.append(prompt_tokens, checkpoint, loop_key),
+                                  first_chunk,
+                                  store_bytes, loop_key});
         }
         write_cv_.notify_one();
     }
@@ -706,6 +729,7 @@ public:
         std::filesystem::path wal_path;
         std::size_t first_chunk = 0;
         std::size_t bytes       = 0; // what this payload costs while it waits / transfers
+        std::uint64_t loop_key  = 0;
     };
 
     void write_loop() {
@@ -731,7 +755,8 @@ public:
             // has already completed.
             bool written = false;
             try {
-                written = publish_parts(job.tokens, job.checkpoint, job.first_chunk);
+                written =
+                    publish_parts(job.tokens, job.checkpoint, job.first_chunk, job.loop_key);
             } catch (const std::bad_alloc&) {
                 std::fprintf(stderr,
                              "[lmcache] store skipped: host allocation failed (%zu token(s), "
@@ -799,7 +824,8 @@ public:
     // it is the reason a queued 2.5 GiB publish must be split exactly like a synchronous one: the
     // part size is the range the server answers quickly (0.42-1.24 s per 64 MiB part).
     bool publish_parts(std::span<const TokenId> prompt_tokens,
-                       const ninfer::CachedCheckpoint& checkpoint, std::size_t first_chunk) {
+                       const ninfer::CachedCheckpoint& checkpoint, std::size_t first_chunk,
+                       std::uint64_t loop_key) {
         const std::size_t total_chunks =
             chunk_bytes_ == 0 ? 0 : checkpoint.kv_bytes.size() / chunk_bytes_;
         const std::size_t part_chunks =
@@ -811,7 +837,8 @@ public:
              begin += part_chunks, ++part) {
             const std::size_t end  = std::min(total_chunks, begin + part_chunks);
             const bool last        = end == total_chunks;
-            if (!publish_job(prompt_tokens, checkpoint, begin, end, last, part, store_request_id)) {
+            if (!publish_job(prompt_tokens, checkpoint, begin, end, last, part, store_request_id,
+                             loop_key)) {
                 return false;
             }
         }
@@ -863,7 +890,8 @@ public:
                      const ninfer::CachedCheckpoint& checkpoint, std::size_t first_chunk = 0,
                      std::size_t chunk_end = std::numeric_limits<std::size_t>::max(),
                      bool with_state = true, std::size_t part = 0,
-                     const std::string& store_request_id = std::string()) {
+                     const std::string& store_request_id = std::string(),
+                     std::uint64_t loop_key = 0) {
         // Every early return below drops a checkpoint silently, and a dropped store is invisible from
         // the engine side: the request already answered and the next lookup simply misses. The probe
         // names which guard fired, because "the cache never has it" has been three different bugs.
@@ -928,6 +956,7 @@ public:
 
         ninfer::core::lmcache::BridgeKey key;
         key.tokens.assign(prompt_tokens.begin(), prompt_tokens.end());
+        key.cache_salt = cache_salt_for(loop_key);
         // All parts of one store share a request id. The server builds chunk hashes on a per-request
         // chain (measured earlier: the rolling hash is not reset when the token buffer is replaced),
         // so parts written under different ids could name different objects for the same tokens - the
@@ -1062,6 +1091,7 @@ private:
     std::size_t chunk_tokens_ = 0;
     std::int64_t instance_tag_ =
         static_cast<std::int64_t>(std::chrono::system_clock::now().time_since_epoch().count());
+    std::string cache_salt_;
     std::string error_;
 };
 

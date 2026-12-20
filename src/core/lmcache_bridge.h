@@ -111,6 +111,9 @@ struct BridgeConfig {
 struct BridgeKey {
     std::vector<std::int64_t> tokens;
     std::string request_id;
+    // Per-call cache_salt. Empty keeps config_.cache_salt (historical key); the serving layer puts
+    // the request's loop execution mode here so T=1 and looped KV/state never share an entry.
+    std::string cache_salt;
 };
 
 class Bridge {
@@ -770,7 +773,7 @@ private:
         out.start       = 0;
         out.end         = static_cast<std::int64_t>(complete);
         out.request_id  = key.request_id;
-        out.cache_salt  = config_.cache_salt;
+        out.cache_salt  = key.cache_salt.empty() ? config_.cache_salt : key.cache_salt;
         return out;
     }
 
