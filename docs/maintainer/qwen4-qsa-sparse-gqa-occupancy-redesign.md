@@ -8187,6 +8187,97 @@ paged KV / StateImage / QSA tail 里，tier 之前没有 → 这次作为**可�
 未做/缺口：真实 LMCache `CachedCheckpoint` PLE/QSA 字段（下一节）；1m streamed tier 未测；
 非对齐 frontier 未测；更长的 greedy hash 未跑。
 
+## 193. 2026-12-21 00:50 LMCache `CachedCheckpoint` 的 PLE/QSA sidecar：state object 固定 capacity 扩展（`NINFER_TIER_PLE`，default off）—— **真 WSL LMCache 6555 C1 262k store→fresh restore 通；C2 262k 仍坏（capture/publish 竞态），不宣称可用**
+
+接 §192 / lead 的 release blocker：`!ple_history` 的 LMCache 路径不能只给 `CachedCheckpoint` 加字段——LMCache
+的 `state` group 在注册时是**固定 exact shape** 的单对象（`[valid][image][tail chunk]`），KV group 也是
+固定 chunk 形状，没有变量长 sidecar 的位置。本轮采用 **state object 尾部固定 sidecar capacity**
+（比第三 group 改动小、无需改 server / bridge / wire）：env `NINFER_TIER_PLE=1` 时
+`state_object_bytes = 8 + image_bytes + chunk_bytes + sidecar_capacity`，
+布局 `[u32 valid_tokens][u32 sidecar_length][image][tail chunk][sidecar 零填充到 capacity]`；
+capacity 默认 = `state_image_bytes`（本机 64,405,504 B），`NINFER_LMCACHE_SIDECAR_MB` 可覆盖；
+salt 追加 `:q54s<capacity>`（只有 env on 才变）；**sidecar 放不下 → `publish_job` refuse**
+（`PLE/QSA sidecar does not fit ... raise NINFER_LMCACHE_SIDECAR_MB`）。**capacity=0（env off）时
+L7-b 对象布局和 salt 逐字节不变**，默认路径不变（publish/restore 都不构 sidecar、gate 仍原样）。
+sidecar 内容是新头文件 `src/core/lmcache_sidecar.h`（`NQS1` magic + version 1，80 B 头 + 5 段）：
+PLE history/tail/flags、QSA per-slot tail、QSA page-major index(+pages)、streamed QSA 的
+host KV blocks + index planes(+blocks/source_row)，全部 16B 对齐、按长度闭合校验；非法/截断/带尾字节 → miss。
+
+### 已改（commit `72f336b63`，基于 loop-parity 的 `136c0fd5e` loop_key 版本）
+
+- `src/core/lmcache_state_payload.h`：`state_object_bytes(..., sidecar_capacity=0)`、
+  `encode_state_object(..., sidecar, capacity)`、`decode_state_object(..., capacity)`；
+  `StateObjectView::sidecar`。capacity>0 的新头 8B，capacity=0 旧布局完全保留。
+- `include/ninfer/types.h`：`CachedCheckpoint.sidecar`（`vector<byte>`，空=无）。
+- `src/serve/generation_service.cpp`：`configure` 按 env 设 `sidecar_capacity_`（默认
+  `state_image_bytes`，`NINFER_LMCACHE_SIDECAR_MB` 覆盖）、注册 state shape 用它、salt 追加
+  `:q54s<cap>`；`restore_prefix` 以 capacity 解码并把 `object->sidecar` 放进 `out.sidecar`；
+  `publish_job` 检查 sidecar ≤ capacity 并 encode 进 state object（其余参数/loop_key 不动）。
+- `src/runtime/engine/context_cache/resource_manager.h`：`publish_to_cache` 在 env on 时由
+  `kv`/`state` 导出填 `CheckpointSidecar`（ple/qsa_tail/qsa_index/qsa_stream，env off 不填）；
+  `candidates()` 的 `!ple_history` gate 改为 `(!ple_history || external_sidecars)`（外部 gate 与
+  tier 共用 `NINFER_TIER_PLE`，default off 时完全旧行为）；`restore_from_cache` 解码
+  `cached->sidecar` → 填 `kv.qsa_*` 与 `CheckpointStateExport{ple,qsa_tail}`，把 model 需要的
+  sidecar 缺失/坏掉作为的 miss（`has_checkpoint_sidecars()`：PLE 或 QSA tail）。
+- `checkpoint_import.cpp` / `program.{h,cpp}` / `program_impl.{h,cpp}` / `runtime_types.h`：
+  `import_checkpoint_current_layout(..., const CheckpointStateExport* sidecar)` 新末尾参数
+  (default nullptr 保持旧调用兼容)。导入后按 live geometry 校验并把 `source->ple/qsa_tail`、
+  `qsa_index`（按新 logical page → physical page 写 `copy_qsa_index_pages_from`，同 §192）、
+  `qsa_stream_*` 填进 `TierSource`；`adopt_checkpoint_source` 把它们搬到新的
+  `CheckpointState` 字段（`qsa_tail/qsa_stream_kv/qsa_stream_index/qsa_stream_blocks/
+  qsa_stream_source_row`）。`Program::has_checkpoint_sidecars()` 公开查询。
+- `transactions/binding.cpp`：`prepare_binding` 的 host-state 分支里 QSA tail 来源从仅
+  `tx.tier` 扩为 `tx.tier` 或 `checkpoint(*tx.source)`（写 `pending_physical_slot`，同
+  transfer_stream）；`complete_binding` 开头在 `retire_source` 之前拷出 source 的
+  `qsa_stream_*`，`commit_activation` 之后按 `bound_row(tx.binding_history->text)` 写 host
+  KV 块 + index 到导入 row（与 §192 的 tier 分支同逻辑）。
+- 找到并修掉两个 bug：
+  1. **`Program::export_checkpoint` wrapper 手写拷贝旧字段**（frontier/page_count/page_bytes/
+     epochs/kv_bytes），把 impl 层新增的 `qsa_index/qsa_stream_*` 全丢了 → LMCache store
+     的 sidecar stream=0（tier 路径走 impl_ 所以 §192 正常）。改为直接透传。
+  2. **finish-time export 的 streamed checkpoint `bound_row=-1`**（请求 KV address 已释放）
+     → sidecar 没 stream blocks，但 capture-time publish 的同一 key 记录先存好 6016 记录
+     （补 6016 时用同 key）把它覆盖成无 stream 的 state → restore 永远校验失败。加保护：
+     env on、`program.kv_streamed_qsa()` 且 `sc.qsa_stream_blocks==0` → 本次 `publish_to_cache`
+     **skip 并打印**，保留 capture 的 6008 好记录。代价：streamed 的 finish frontier（6016）
+     不发布（只到 capture 的 6008）。测试前需清 LMCache server L1（我们 `start_lmcache stop/start`），
+     因为 6008 已存在的旧 state 不会被新 store 覆盖（LMCache 只补缺）。
+- 测试/格式：`tests/runtime/lmcache_state_payload_test.cpp` 增 capacity>
+  0 state object roundtrip/越界/错容量拒绝，及 `NQS1` sidecar 全字段 roundtrip/magic/version/
+  flags/截断/尾字节拒绝；独立 cl 编译跑 → ALL OK。
+
+### 实测（真 WSL LMCache server 6555，`tools/console/start_lmcache.cmd start`，chunk 128）
+
+脚本：`.temp/stability_ttft/tier_ple_test.py --lmcache ...`（env `NINFER_LMCACHE_RESTORE=1`,
+`NINFER_LMCACHE_ENDPOINT=tcp://127.0.0.1:6555`, `NINFER_TIER_PLE=1`,
+`NINFER_PREFILL_KEEP_TAIL_CAPTURE=1`, `NINFER_KVT_DEBUG=1`, `NINFER_PUBLISH_PROBE=1`；每 phase 换
+port；无 `NINFER_KV_TIER_DIR`）。
+
+- **C1 262k：通**（q4native, prompt 6015, frontier 6008, max_tokens 8, temperature 0）：
+  store 进程冷答 `OK`（cached 0）→ 全新 restore 进程 `[lmcache] header: state 128,816,136 B in
+  1.966 s`（=8+64,405,504 image+5,120 tail+64,405,504 capacity）；`[kvt-debug] restore ...
+  valid=6008 ... streamed=1`；`cache 6,008 (99.9%, checkpoint)`，content `OK`（2 tok, stop），
+  `restore req2` 也 `OK` cache 6008；`restored content equal: True`。env off 进程 `cache 0` 冷
+  `OK`。TTFT 这次 4.2 s（queue 4.0 s + LMCache fetch ~2 s/header），不是性能测量；engine-wall
+  205 ms。日志 `lmc262_c1_tier_{store,restore,off}.err`，`lmc262_c1.json`。
+- **C2 262k：还不通**（同脚本 `--max-concurrency 2 --concurrent`）：store 进程的 capture groups
+  有 `f=6008 roles=0,2 (InputReplay,SharedPrefix)` 但 **没有任何 `[publish] finish ... frontier=6008`**
+  （只有 finish 6016，被 skip）→ LMCache 没有 6008 记录 → restore 进程 fetch miss、`cached 0`；
+  并发两请求有时 `cache 6008` 但输出 `['OK.', 'OK']`（3 tok vs cold 的 2 tok `OK`）不一致。
+  两次运行一次 restore req2 命中过 local checkpoint（cache 6008，非 LMCache），另一次没命中
+  ——capture/publish 时序不稳定。**结论：C2 的 LMCache restore 目前不可用；不要把
+  `NINFER_TIER_PLE` 打开，也不要把本次改动当 C2 release gate 通过。**
+- 默认 noenv 门禁（最终 build）：24-id golden
+  `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`，
+  PPL `1441 0.161607 1.175399`（`.temp/stability_ttft/k3_gates_lmcache_sidecar.txt`）。
+- 已知缺口：WAL v2 不持久化 sidecar（WAL replay 的 store 会带空 sidecar → 后续 restore 按
+  miss 拒绝，不会错）；`NINFER_LMCACHE_SIDECAR_MB` 容量需 ≥ sidecar（C1 实测 35.3MB，默认
+  state_image 64MB 够；更大 frontier 可能 refuse store）；C2 capture/publish 竞态未解
+  （可能和 §183 fold / C2 capture group roles 0,2 的发布路径有关，需继续查）。
+- 复现证据：`.temp/stability_ttft/lmc262_c1{.run.txt,.json}`、`lmc262_c1_tier_*.err`
+  （含 `[tier-stream-export]`、`[publish] sidecar:`、`[lmcache] header:` 等诊断行）；
+  build 日志 `build_lmcache_sidecar{2..7}.log`。
+
 ## 194. 2026-12-21 00:25 loop-parity：逐请求 `loop_passes`（1/N）与 `loop_key` 全链路缓存隔离落地；实测暴露 **T2 checkpoint 只带 pass0** 与 **extra-pass state 未按请求清零** 两个 release blocker；T≥2 prefix reuse 加 fail-safe
 
 ### 做了什么
