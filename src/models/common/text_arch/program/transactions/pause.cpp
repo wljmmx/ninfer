@@ -82,6 +82,44 @@ std::optional<CheckpointHandle> ProgramImpl::detach_checkpoint(SequenceState& st
             }
         }
     }
+    std::shared_ptr<const LocalLoopStateSidecar> local_loop_state;
+    const auto& loop_now = ninfer::loop::loop_adapter();
+    if (loop_now.loaded() && loop_now.num_passes >= 2 && decoder != nullptr &&
+        !state.kv->loop_passes.empty() && state_store->device_resident(state.state.read)) {
+        const std::size_t passes = 1U + state.kv->loop_passes.size();
+        const std::size_t total_slots = static_cast<std::size_t>(state_images->slot_count());
+        if (passes == static_cast<std::size_t>(loop_now.num_passes) && total_slots != 0 &&
+            total_slots % passes == 0) {
+            const std::size_t base_slots = total_slots / passes;
+            const std::size_t base =
+                static_cast<std::size_t>(state_store->physical_slot(state.state.read));
+            if (base < base_slots) {
+                auto sidecar = std::make_shared<LocalLoopStateSidecar>();
+                sidecar->base_slots = base_slots;
+                sidecar->passes.resize(passes - 1U);
+                sidecar->qsa_tails.resize(passes - 1U);
+                const auto& layout = state_images->host_layout();
+                const std::size_t qsa_bytes = decoder->text_kv.qsa_tail_slot_bytes();
+                for (std::size_t pass = 1; pass < passes; ++pass) {
+                    const std::int32_t slot =
+                        static_cast<std::int32_t>(base + pass * base_slots);
+                    sidecar->passes[pass - 1U].resize(layout.image_bytes);
+                    state_images->copy_to_host(
+                        slot,
+                        text_arch::HostStateImageView{sidecar->passes[pass - 1U].data(), &layout},
+                        device.transfer_stream);
+                    if (qsa_bytes != 0) {
+                        sidecar->qsa_tails[pass - 1U].resize(qsa_bytes);
+                        decoder->text_kv.copy_qsa_tail_slot_to(
+                            slot, sidecar->qsa_tails[pass - 1U].data(), device.transfer_stream);
+                    }
+                }
+                if (cudaStreamSynchronize(device.transfer_stream) == cudaSuccess) {
+                    local_loop_state = std::move(sidecar);
+                }
+            }
+        }
+    }
     text_kv_addresses->release_growth(state.kv->text);
     text_kv_addresses->set_checkpoint_requirement(state.kv->text, frontier);
     text_kv_addresses->deactivate(state.kv->text);
@@ -130,6 +168,7 @@ std::optional<CheckpointHandle> ProgramImpl::detach_checkpoint(SequenceState& st
         }
     }
     checkpoints[handle->index].value->local_qsa_stream = local_qsa_stream;
+    checkpoints[handle->index].value->local_loop_state = local_loop_state;
     checkpoints[handle->index].reserved = false;
     state.kv.reset();
     state.state       = {};

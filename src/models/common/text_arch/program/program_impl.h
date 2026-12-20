@@ -257,6 +257,16 @@ struct LocalQsaStreamSidecar {
     std::vector<std::vector<std::byte>> index;
 };
 
+// Loop A: pass>=1 StateImage slots (GDN conv/recurrent state, continuation hidden, optional
+// dflash-local) live outside the state store's base range. They must travel with a local
+// checkpoint just like pass0's StateImage, otherwise a T2 hit reuses stale extra slots written by
+// the previous T2 request. Index = pass - 1; qsa_tails are the matching per-slot QSA tails.
+struct LocalLoopStateSidecar {
+    std::size_t base_slots = 0;
+    std::vector<std::vector<std::byte>> passes;
+    std::vector<std::vector<std::byte>> qsa_tails;
+};
+
 struct CheckpointState {
     std::shared_ptr<KVHistory> kv;
     runtime::CheckpointRole role = runtime::CheckpointRole::Continuation;
@@ -279,6 +289,7 @@ struct CheckpointState {
     std::uint32_t qsa_stream_blocks     = 0;
     std::uint32_t qsa_stream_source_row = 0;
     std::shared_ptr<const LocalQsaStreamSidecar> local_qsa_stream;
+    std::shared_ptr<const LocalLoopStateSidecar> local_loop_state;
 };
 
 // What a checkpoint export hands back: the Host bytes of its KV prefix, page by page, with the
@@ -848,6 +859,7 @@ public:
     void install_binding(ContextTransaction&);
     void prepare_binding(ContextTransaction&);
     void complete_binding(ContextTransaction&, ContextProgress&);
+    void restore_local_loop_state(ContextTransaction&, std::int32_t base_slot, cudaStream_t stream);
     void publish_capture(ContextTransaction&);
     [[nodiscard]] bool reserve_capture_destination(std::uint32_t lane, std::uint32_t frontier);
     void prepare_capture_boundary(std::uint32_t lane);

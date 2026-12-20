@@ -8715,3 +8715,74 @@ pass 0，T>=2 **安全 miss**（`tier_open` 对 loop_key>=2 直接拒绝；`rest
   不同 prompt 再 T2 hit 旧 prompt** 可能读到 extra slot 的旧状态；没有做该交叉序列的确定性 gate）。
   shared-prefix capture 的 `local_qsa_stream` 只在 capture 时对当前 active rows 取样；没有测
   max-concurrency>1 / 262k 本地 loop T2 / 跨 lane 并发。T2 的外部 LMCache/三层 cache 仍不完整。
+
+## 200. 2026-12-21 01:58 loop-parity：A 收尾 — pass>=1 **StateImage** 也进本地 checkpoint（extra GDN/hidden + QSA tail），capture representative 清零 extra；T2 hit 不再依赖 extra slot 残留；C1/C2/C4/C8 + long-C2 T2 复验
+
+§199 的 residual（pass>=1 StateImage 未快照，T2 hit 依赖 extra slot 没被别的 T2 cold 覆盖）已修。
+**先复现**：`diag_t2_cross_baseline`（lanes1，T2 max_new8）P1 T2 cold `c189d55a`，hit1 `efe5032c`，
+hit2 `946b4b36`，P3 T2 cold→hit 后 P1 hit 仍 `946b4b36`：同一个 checkpoint（probe ckpt=2）的
+extra pass state 被上一次 hit 的 decode 改写，第二次 hit 就已经错；只靠 extra-slot 残留的模型不成立。
+修后 `diag_t2_cross_final`：P1 cold/hit1/hit2 全 `c189d55a`；P3 cold `55f55d40`、hit `5bdefff7`
+（T2 多 outcome 仍按已接受口径）；P3 跑过之后 P1 T2 hit 仍 `c189d55a`。同 prompt 反复 hit 不再漂移。
+
+**实现（本段 commit；`LocalLoopStateSidecar`）。**
+- `CheckpointState::local_loop_state`：capture（`publish_capture`）与 pause(`detach_checkpoint`) 时，
+  对每个 active pass p=1..T-1，`StateImageDevicePool::copy_to_host(base + p*base_slots)` 保存整张
+  StateImage（GDN conv/recurrent、continuation hidden、可选 dflash-local；本模型 4k 时
+  `image_bytes=64,405,504`），同时 `copy_qsa_tail_slot_to` 保存该 extra slot 的 per-slot QSA tail。
+  仅 `state.kv->loop_passes` 非空且 base state device-resident 时采集；P1 的 T1 checkpoint 不采。
+  capture 点共享同一 sidecar；64MB/pass 的 host 内存开销见限制。
+- bind：`restore_local_loop_state(tx, base_slot, stream)` 把每个 pass 的 raw StateImage 经
+  `copy_from_host` 写回 `base_slot + p*base_slots`，并写回对应 QSA tail。调用点：
+  - host_state 分支（`start_binding`）：目标 pending base slot；
+  - device-resident source 分支（`prepare_binding`）：目标 pending base slot **以及** fork 前
+    checkpoint 的 source base slot 的 extra slots（fork-pending prefill 会从 source base 的
+    `base_src + p*base_slots` 读 pass state）；base qsa_tail 也同时写 source+dest slot；
+  - split_state 分支（`complete_binding`）：split 后目标 slot，随后同步。
+  C2/C4 的 T2 hit走 host_state 路径；C8 的 T2 hit 走 device fork（source state_device=1），两条都走。
+- **lanes8 的 ordering**：device fork 且全部 KV/state device-resident 时 `tx.transfers` 为空
+  (`tx.submitted=false`)，`prepare_binding` 末尾通常记录的 `context_completion_` 事件不会记录；
+  qsa_tail / extra StateImage 的 `transfer_stream` H2D 可能和 compute stream 竞争。现在 device-source
+  恢复后 `cudaStreamSynchronize(device.transfer_stream)`，再开始 suffix prefill（lanes8 实测必须）。
+- **graphs.cpp `prepare_representative`**：除了 base `capture_state_slot(row)`，还 zero
+  `base + pass*base_slots` 的 extra StateImage slots，并 zero base+extra 的 QSA tail（host zero 向量，
+  sync 后结束）；这是“capture representative pass1 reset / QSA per-slot tail clear”。冷路径原有
+  `loop_reset_extra_pass_state` 不变（只 zero extra StateImage；QSA tail 由 prefill 首块覆盖）。
+- 验证探针（env 门控，默认无输出）：`NINFER_LOOP_PROBE` 的 source 行新增 ckpt/frontier/loop_key/
+  use/state_slot/borrow_text；`NINFER_LOOP_STATE_HASH` 对 source StateImage 与 extra sidecar/读回做
+  FNV。lanes8 实测 source base state hash 在 hit1/hit2 均 `e0463793807a0f09`，extra state sidecar
+  与 readback（slot12）均 `b53c0459169ea87b`，即 base/extra 均已真恢复，不是“没恢复”。
+
+**实测（全部在 fail-safe 已删除的默认路径，无 NINFER_LOOP_UNSAFE_PREFIX_REUSE；adapter T=2）。**
+- C1 lanes1（4k chars，max-new 24/8/160）：graph **A9 43/43** (`loop_parity_c1_graph_4k_A9_loopstate.json`)；
+  eager **A20 43/43** (`loop_parity_c1_eager_4k_A20_final.json`)。T1 outcome 全部 stock 子集
+  (P1 4a66、P3 c189、P4 4c49、P6 71d0)，T1 warm-after-T2 4a66；T2 同 depth hit、双向 miss、
+  LoopCD key/hit/miss、控制面 T1/T2、mixed 全过。
+- C2 lanes2：graph **A10 43/43** (`loop_parity_l2_graph_4k_A10_loopstate.json`)；C4 lanes4：
+  graph **A11 43/43** (`..._l4_graph_4k_A11_loopstate.json`)；C8 lanes8：**A19 43/43**
+  (`..._l8_graph_4k_A19_loopstate.json`，需 `NINFER_PREFILL_KEEP_TAIL_CAPTURE=1`，见下)。
+- **lanes8 不用 keep-tail 时 A12/A13 只有 35/43**：不是 A 回归；request_plan 既有的 prefill-merge
+  尾折叠（`NINFER_PREFILL_BATCH`/`prefill_merge.enabled`）把离 prompt 尾 6 token 的 capture group
+  erase（`[capture-groups] ... merging=1 ... after-fold groups=0`），8 lane 的自动 controller 早开
+  merge；T1/T2 同 prompt 只剩 finish 的 `frontier=prompt+7` checkpoint（`frontier > prompt_tokens`
+  不可复用）→ cached=0。设 `NINFER_PREFILL_KEEP_TAIL_CAPTURE=1` 后 A19 43/43（T1/T2 复用与 C1 一样）。
+  这是既有 operator env，不是 A 的默认改动；默认 lanes8 短 prompt 无 cache 的既有行为需 release
+  记录/单独决策。
+- **long C2（max_context 262144，lanes2，chars 20000 → prompt 6084/6091 tokens）**：`diag_t2_long_c2`
+  P1 T2 cold cached0 → hit1/hit2 cached6078（P1 hits `c5bae3b5` / `fe4a0ae9`，多 outcome）；
+  P3 T2 cold/hit 6085（`efe5032c` 相同）；P3 后 P1 T2 cached6078 `28511896`；
+  P1 T1 cold/hit cached6078 均为 `946b4b36`（T1 精确）。即 262k 配置下 C2 本地 T2
+  prefix reuse 已越过 6k cached 且跨 prompt 不串；不是 full-262k-token prompt。
+- lanes8 单 T2 hit1=`248b2d61`（等于 cold），hit2=`c32a6b5b`（eager 同）；extra/base state 读回
+  一致且 source state hash 不变，剩余差异按已接受的 T2 多 outcome 验收，不再用“hit==cold”做门禁。
+
+**仍未做/限制（release 要带）。**
+- 外部 LMCache / 第三层 T>=2 restore 仍永久安全 miss（§199）；未做真实外部 T2 roundtrip。
+- 只实测 T=2 (loaded depth 2)；未测 loop depth 4/8 的本地 T2 checkpoint（extra sidecar 按
+  `loop_passes.size()` 通用实现，但内存随 T-1 线性增长：本模型 64MB/pass/checkpoint，T8 每份 ~448MB）。
+- long 测试是 6084-token prompt + max_context 262144 配置，不是 262k token prompt；未测
+  max_concurrency>1 真正并发 T2 同 prompt 争用同一 checkpoint（A10/A11/A19 的 mixed 两请求是
+  T1/T2 混合顺序，C1 为主）。
+- `reset_replay_state` 是全局 cold map（所有 lane）；正确性依赖 host blocks 权威，性能影响未测。
+- 诊断 env（`NINFER_LOOP_PROBE`/`NINFER_LOOP_KV_HASH`/`NINFER_LOOP_STATE_HASH`）留在代码里，
+  默认路径无输出/无额外 64MB hash copy。

@@ -49,6 +49,79 @@ void loop_reset_extra_pass_state(StateImageStore& store, text_arch::StateImageDe
 
 } // namespace
 
+void ProgramImpl::restore_local_loop_state(ContextTransaction& tx, std::int32_t base_slot,
+                                           cudaStream_t stream) {
+    if (!tx.source || tx.tier || decoder == nullptr) { return; }
+    const auto sidecar = checkpoint(*tx.source).local_loop_state;
+    if (!sidecar || sidecar->passes.empty()) { return; }
+    const std::size_t passes = 1U + sidecar->passes.size();
+    const auto& adapter = ninfer::loop::loop_adapter();
+    if (!adapter.loaded() || static_cast<std::size_t>(adapter.num_passes) != passes) {
+        throw std::logic_error("checkpoint loop StateImage pass count does not match the adapter");
+    }
+    const std::size_t total_slots = static_cast<std::size_t>(state_images->slot_count());
+    if (total_slots == 0 || total_slots % passes != 0) {
+        throw std::logic_error("loop: state image slots are not divisible by the pass count");
+    }
+    const std::size_t base_slots = total_slots / passes;
+    if (base_slot < 0 || static_cast<std::size_t>(base_slot) >= base_slots) {
+        throw std::logic_error("loop: destination state image slot is outside the base range");
+    }
+    if (sidecar->qsa_tails.size() != sidecar->passes.size()) {
+        throw std::logic_error("checkpoint loop StateImage sidecar is malformed");
+    }
+    const auto& layout = state_images->host_layout();
+    const std::size_t qsa_bytes = decoder->text_kv.qsa_tail_slot_bytes();
+    for (std::size_t pass = 1; pass < passes; ++pass) {
+        const std::int32_t slot =
+            static_cast<std::int32_t>(static_cast<std::size_t>(base_slot) + pass * base_slots);
+        const auto& bytes = sidecar->passes[pass - 1U];
+        if (bytes.size() != layout.image_bytes) {
+            throw std::logic_error("checkpoint loop StateImage sidecar size mismatch");
+        }
+        state_images->copy_from_host(
+            text_arch::HostStateImageConstView{bytes.data(), &layout}, slot, stream);
+        const auto& tail = sidecar->qsa_tails[pass - 1U];
+        if (!tail.empty()) {
+            if (tail.size() != qsa_bytes) {
+                throw std::logic_error("checkpoint loop QSA tail sidecar size mismatch");
+            }
+            decoder->text_kv.copy_qsa_tail_slot_from(slot, tail.data(), stream);
+        }
+        if (std::getenv("NINFER_LOOP_STATE_HASH") != nullptr) {
+            const auto hash_bytes = [](const std::vector<std::byte>& data) {
+                std::uint64_t hash = 1469598103934665603ULL;
+                for (const auto byte : data) {
+                    hash ^= static_cast<unsigned char>(byte);
+                    hash *= 1099511628211ULL;
+                }
+                return hash;
+            };
+            if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                throw std::runtime_error("loop StateImage hash readback sync failed");
+            }
+            std::vector<std::byte> readback(layout.image_bytes);
+            state_images->copy_to_host(
+                slot, text_arch::HostStateImageView{readback.data(), &layout}, stream);
+            if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                throw std::runtime_error("loop StateImage hash readback failed");
+            }
+            std::fprintf(stderr,
+                         "[loop-tail] extra state hash sidecar=%016llx readback=%016llx slot=%d\n",
+                         static_cast<unsigned long long>(hash_bytes(bytes)),
+                         static_cast<unsigned long long>(hash_bytes(readback)), int(slot));
+            std::fflush(stderr);
+        }
+    }
+    if (std::getenv("NINFER_LOOP_PROBE") != nullptr) {
+        std::fprintf(stderr,
+                     "[loop-tail] restore extra loop state lane=%u base_slot=%d base_slots=%zu "
+                     "passes=%zu qsa_bytes=%zu\n",
+                     unsigned(tx.lane), int(base_slot), base_slots, passes, qsa_bytes);
+        std::fflush(stderr);
+    }
+}
+
 void ProgramImpl::initialize_captures(std::uint32_t lane, std::uint32_t from,
                                       std::uint32_t through) {
     auto& request = requests[lane];
@@ -520,14 +593,41 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
                                           : false;
         if (std::getenv("NINFER_LOOP_PROBE") != nullptr && source) {
             std::fprintf(stderr,
-                         "[loop-tail] source lane=%u state_device=%d state_host=%d borrow_state=%d "
+                         "[loop-tail] source lane=%u ckpt=%u frontier=%u loop_key=%llu use=%ld "
+                         "state_slot=%d state_device=%d state_host=%d borrow_text=%d borrow_state=%d "
                          "split_state=%d host_state=%d qsa_bytes=%zu\n",
                          unsigned(tx.lane),
+                         unsigned(source->index), checkpoint(*source).frontier,
+                         static_cast<unsigned long long>(checkpoint(*source).key.loop_key),
+                         static_cast<long>(checkpoint(*source).kv.use_count()),
+                         tx.borrow_text ? 1 : 0,
+                         state_store->device_resident(checkpoint(*source).state)
+                             ? state_store->physical_slot(checkpoint(*source).state) : -1,
                          state_store->device_resident(checkpoint(*source).state) ? 1 : 0,
                          state_store->host_resident(checkpoint(*source).state) ? 1 : 0,
                          tx.borrow_state ? 1 : 0, tx.split_state ? 1 : 0, host_state ? 1 : 0,
                          checkpoint(*source).qsa_tail.size());
             std::fflush(stderr);
+            if (std::getenv("NINFER_LOOP_STATE_HASH") != nullptr &&
+                state_store->device_resident(checkpoint(*source).state) && state_images) {
+                const auto& layout = state_images->host_layout();
+                std::vector<std::byte> bytes(layout.image_bytes);
+                state_images->copy_to_host(
+                    state_store->physical_slot(checkpoint(*source).state),
+                    text_arch::HostStateImageView{bytes.data(), &layout},
+                    device.transfer_stream);
+                if (cudaStreamSynchronize(device.transfer_stream) == cudaSuccess) {
+                    std::uint64_t state_hash = 1469598103934665603ULL;
+                    for (const auto byte : bytes) {
+                        state_hash ^= static_cast<unsigned char>(byte);
+                        state_hash *= 1099511628211ULL;
+                    }
+                    std::fprintf(stderr, "[loop-tail] source state hash=%016llx slot=%d\n",
+                                 static_cast<unsigned long long>(state_hash),
+                                 state_store->physical_slot(checkpoint(*source).state));
+                    std::fflush(stderr);
+                }
+            }
             if (host_kv_extents) {
                 const auto& history = checkpoint(*source).kv;
                 const std::uint32_t pages = kv_pages_for_frontier(
@@ -729,6 +829,9 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
                     std::fflush(stderr);
                 }
             }
+            restore_local_loop_state(
+                tx, state_store->pending_physical_slot(*tx.reserved_state),
+                device.transfer_stream);
             stop_context_transfer_timer(runtime::ContextResourceClass::State);
             ++tx.operations.state_restores;
         }
@@ -910,20 +1013,46 @@ void ProgramImpl::prepare_binding(ContextTransaction& tx) {
     // imported/tier records use the same field, so this also covers them when they land here.
     if (decoder != nullptr && tx.source && !tx.split_state &&
         state_store->device_resident(checkpoint(*tx.source).state)) {
+        const std::int32_t source_state_slot =
+            state_store->physical_slot(checkpoint(*tx.source).state);
+        const std::int32_t destination_slot =
+            state_store->pending_physical_slot(*tx.reserved_state);
         const auto& qsa_tail = checkpoint(*tx.source).qsa_tail;
         const std::size_t expected = decoder->text_kv.qsa_tail_slot_bytes();
         if (!qsa_tail.empty()) {
             if (qsa_tail.size() != expected) {
                 throw std::logic_error("checkpoint QSA tail size does not match this model");
             }
-            const std::int32_t slot = state_store->pending_physical_slot(*tx.reserved_state);
-            decoder->text_kv.copy_qsa_tail_slot_from(slot, qsa_tail.data(),
+            decoder->text_kv.copy_qsa_tail_slot_from(destination_slot, qsa_tail.data(),
                                                      device.transfer_stream);
+            if (source_state_slot != destination_slot) {
+                decoder->text_kv.copy_qsa_tail_slot_from(source_state_slot, qsa_tail.data(),
+                                                         device.transfer_stream);
+            }
             if (std::getenv("NINFER_LOOP_PROBE") != nullptr) {
-                std::fprintf(stderr, "[loop-tail] restore local lane=%u slot=%d bytes=%zu\n",
-                             unsigned(tx.lane), int(slot), qsa_tail.size());
+                std::fprintf(stderr,
+                             "[loop-tail] restore local lane=%u slot=%d source_slot=%d bytes=%zu\n",
+                             unsigned(tx.lane), int(destination_slot), int(source_state_slot),
+                             qsa_tail.size());
                 std::fflush(stderr);
             }
+        }
+        restore_local_loop_state(tx, destination_slot, device.transfer_stream);
+        // A device-resident checkpoint's fork-pending prefill reads pass>=1 state from the
+        // *source* base slot's extra slots (base_src + pass*base_slots) and writes the destination
+        // ones. Those source extras are outside the state store and are not moved when the
+        // checkpoint state changes slot; restore them from the same sidecar too. Measured at
+        // lanes8: destination-only restore left hit1=cold, hit2=c32a6b5b.
+        if (source_state_slot != destination_slot) {
+            restore_local_loop_state(tx, source_state_slot, device.transfer_stream);
+        }
+        // A device-resident source may have no host KV/state transfer at all (tx.transfers empty,
+        // tx.submitted false), so the completion event that normally orders transfer_stream before
+        // the compute stream is not recorded. The QSA-tail and extra-pass StateImage copies above
+        // run on transfer_stream; make them complete here before the suffix prefill can read them
+        // (observed at lanes8: hit1=cold, hit2 drifted to c32a6b5b with the copies unordered).
+        if (cudaStreamSynchronize(device.transfer_stream) != cudaSuccess) {
+            throw std::runtime_error("loop local checkpoint tail/StateImage restore failed");
         }
     }
     tx.submitted = !tx.source || !tx.transfers.empty();
@@ -1052,6 +1181,11 @@ void ProgramImpl::complete_binding(ContextTransaction& tx, ContextProgress& out)
                              unsigned(tx.lane), int(slot), qsa_tail.size());
                 std::fflush(stderr);
             }
+        }
+        restore_local_loop_state(tx, state_store->pending_physical_slot(*tx.reserved_state),
+                                 device.transfer_stream);
+        if (cudaStreamSynchronize(device.transfer_stream) != cudaSuccess) {
+            throw std::runtime_error("loop split StateImage sidecar restore failed");
         }
     }
     // Source metadata has been copied; after this point a failure terminates the adopted

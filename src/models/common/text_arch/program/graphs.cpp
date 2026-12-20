@@ -235,13 +235,51 @@ void ProgramImpl::prepare_graphs() {
             zero_capture_pages(*dflash->full, *backend_kv_addresses, dflash_capture_allocations,
                                batch_size);
         }
+        const auto& loop_rep = ninfer::loop::loop_adapter();
+        const std::size_t rep_passes =
+            loop_rep.loaded() && loop_rep.num_passes >= 2
+                ? static_cast<std::size_t>(loop_rep.num_passes)
+                : 1U;
+        const std::size_t rep_total_slots =
+            static_cast<std::size_t>(state_images->slot_count());
+        const std::size_t rep_base_slots =
+            rep_passes > 1U && rep_total_slots != 0 && rep_total_slots % rep_passes == 0
+                ? rep_total_slots / rep_passes
+                : 0U;
+        const std::size_t rep_qsa_bytes = decoder != nullptr
+                                              ? decoder->text_kv.qsa_tail_slot_bytes()
+                                              : 0U;
+        std::vector<std::byte> rep_qsa_zeros(rep_qsa_bytes, std::byte{0});
+        bool rep_zeroed_qsa = false;
         for (std::uint32_t row = 0; row < batch_size; ++row) {
-            state_images->zero_slot(capture_state_slot(row), device.stream);
+            const std::int32_t base_slot = capture_state_slot(row);
+            state_images->zero_slot(base_slot, device.stream);
+            if (rep_qsa_bytes != 0) {
+                decoder->text_kv.copy_qsa_tail_slot_from(base_slot, rep_qsa_zeros.data(),
+                                                         device.stream);
+                rep_zeroed_qsa = true;
+            }
+            if (rep_base_slots != 0 && base_slot >= 0 &&
+                static_cast<std::size_t>(base_slot) < rep_base_slots) {
+                for (std::size_t pass = 1; pass < rep_passes; ++pass) {
+                    const std::int32_t extra_slot = static_cast<std::int32_t>(
+                        static_cast<std::size_t>(base_slot) + pass * rep_base_slots);
+                    state_images->zero_slot(extra_slot, device.stream);
+                    if (rep_qsa_bytes != 0) {
+                        decoder->text_kv.copy_qsa_tail_slot_from(extra_slot,
+                                                                 rep_qsa_zeros.data(),
+                                                                 device.stream);
+                    }
+                }
+            }
             if (dflash) {
                 const Tensor pending =
                     dflash->pending_features.slice(2, static_cast<std::int32_t>(row), 1);
                 CUDA_CHECK(cudaMemsetAsync(pending.data, 0, pending.bytes(), device.stream));
             }
+        }
+        if (rep_zeroed_qsa && cudaStreamSynchronize(device.stream) != cudaSuccess) {
+            throw std::runtime_error("graph representative QSA tail zero failed");
         }
         set_device_i32(io.pos, checked_i32(frontier, "graph representative position"));
         set_device_i32(io.rope_pos, checked_i32(frontier, "graph representative rope position"));
