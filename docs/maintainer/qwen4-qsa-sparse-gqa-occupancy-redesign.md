@@ -8277,6 +8277,21 @@ NINFER_LOOP_EXPERIMENT=1 NINFER_QSA_INDEX_LEAF_HOST=1 NINFER_QSA_STREAM_SLOTS=81
    `71d0e9e0→3b0a5b0b`（graph）/`e07a2fe1`（eager）。需 loop-c8 在每请求 prefill/decode 前
    对 extra-pass GDN/QSA state（及 lane pass rows）做完整 reset/绑定，且不能写坏 T1
    checkpoint/state image。graph-only 放大，但不是纯 graph 问题。
+   - **只读诊断（2026-12-21 00:40，未改 loop-c8 文件）**：`max_new=1` 的两次相同显式 T2
+     首 token hash 相同（`b344d80e…`；prefill 采样不含 graph decode）→ 发散在 **decode 步**；
+     `NINFER_HL_PIN_INCREMENTAL=0` 下 graph 整组 hash 与默认逐项相同 → 非 incremental pin；
+     `NINFER_HOST_LEG_GRAPH=0` 仍非确定（P3/P6 hash 仍变）→ 非 host-leg 独有。候选（按优先级
+     给 loop-c8）：(a) `graphs.cpp::prepare_representative` 只 `zero_slot(base)`，capture
+     body 第一次跑 pass>=1 的 `base+pass*base_slots` 时状态是 capture image 的旧值，且
+     capture 会固化 host 侧 QSA 分支选择；(b) QSA per-slot tail 不在 StateImage，
+     `loop_reset_extra_pass_state` 不清 pass>=1 tail（startup 已按 T*base 规划；正常长
+     prefill 首块 `qsa_tail_extract` 会重写，但 capture 代表/短 prompt/resume 会漏）；
+     (c) graph replay 跳过 body → `loop_pass_host_rows_/src/dst_slots_` 冻结在 capture；
+     `decode.cpp` pre-pin 只在 `qsa_pin_host_leg` 加 loop pass rows，O1/single-lane 分支没加；
+     (d) 多处 state fork/copy 只复制 base（仅 Begin-fork 一处手动复制 pass extra），host
+     fork/O1 replay/pause resume 可能丢 pass>=1 图。验证法：reset 后/capture 后/prefill 后
+     比 pass1 slot 与 QSA tail hash（两个同输入 T2 请求），先确认 capture-stale 还是
+     decode binding。
 
 ### 结论/剩余
 
