@@ -6056,3 +6056,13 @@ traces（不可比），4k R/T 也没有一致收益。严格说这一轮是 **p
   shared-weight kernel；(c) 为什么共享权重不换时间（x 改 global？2-warp 占用？无预取？）；
   (d) down 的 x 重读 134 MB/layer 需要继续压（Rows=4 未见实测收益）、down+reduce 已融合（无独立
   reduce launch）、gate+down 两次 launch 不能合（依赖整层中间结果）。
+
+### (6) 262k C8 max_new=128 的 FAST+SHARE 复测（frozen5，INCR，slots49152，8/8 ok）
+
+run val262_share：同 §165 的 val262_fast8 配方 + NINFER_MOE_TOKEN_SHARE=1。结果 **per-request decode
+35.7-37.9 tok/s**（37.9/37.1/36.4/36.0/35.7/35.9/36.2/36.7），round med **29.18 ms**（mean 28.33），
+gpu_span mean 25.68，wall 387.63 s。对比 FAST(P8)（48.5-51.6，round med 20.32，span 19.22）→ **SHARE
+在 262k 上明显更慢（-25%），与 pinD 的 37.3-38.6 同量级**（即它把 FAST/Paths=8 的收益吃掉了：share 分支
+用自己的 gate kernel，不带 FAST 的 prefetch/unroll 也没有 Paths=8 的 block 结构）。4k nsys 只差 4%、
+4k A/B 噪声看不出，但 262k 是决定性的：**NINFER_MOE_TOKEN_SHARE 不采用**。可能的原因：share kernel 的
+x 直读 global 在 262k 的 L2/KV 占用下 miss 更贵 + 2-warp block + 无 prefetch。8/8 ok、无错。
