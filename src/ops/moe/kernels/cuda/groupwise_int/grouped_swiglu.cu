@@ -154,14 +154,11 @@ void grouped_swiglu_shape(const Tensor& x, const RoutedSwiGLUProfile& profile,
                                                       group.info, gate_up, activation);
             }
         };
-        if constexpr (GateUp::kSplit) {
-            // A split bank is q4-only by construction (validate_expert_profile). Its gate and up
-            // images answer through gate_up_row, which the q4 tile understands; the int8 and q8
-            // tiles read one image per expert and are refused rather than instantiated.
-            q4_gate_up();
-            CUDA_CHECK(cudaGetLastError());
-        } else if (int8_mma && plan.columns <= 64 &&
-                   profile.ffn.gate_up_type == QType::Q4_G64_FP16) {
+        // A split bank is q4-only by construction (validate_expert_profile). Its gate and up images
+        // answer through gate_up_row, which the q4 tile and (since the grouped-int8 P0) the int8
+        // tile both understand; the q8 tile reads one image per expert and is not instantiated.
+        if (int8_mma && plan.columns <= 64 &&
+            profile.ffn.gate_up_type == QType::Q4_G64_FP16) {
             launch_quantize_a8(input, storage.activation_i8, storage.activation_scale, S::hidden,
                                x.ne[1], stream);
             CUDA_CHECK(cudaGetLastError());
@@ -200,6 +197,9 @@ void grouped_swiglu_shape(const Tensor& x, const RoutedSwiGLUProfile& profile,
                                                    group.info, S::intermediate, activation);
                 }
             }
+            CUDA_CHECK(cudaGetLastError());
+        } else if constexpr (GateUp::kSplit) {
+            q4_gate_up();
             CUDA_CHECK(cudaGetLastError());
         } else if (profile.ffn.gate_up_type == QType::Q4_G64_FP16) {
             q4_gate_up();

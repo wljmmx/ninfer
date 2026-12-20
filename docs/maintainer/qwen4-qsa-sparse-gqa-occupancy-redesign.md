@@ -7064,3 +7064,101 @@ host_expert_residency 的代码**（只加了 `NINFER_MOE_ROUTE_HIST` 这个 env
   `.temp/moekern/`：`q4_expert_profile_route.bin`、`q4_expert_profile_blend.bin`、`hist_2.err`、
   `route_dump_1.txt`、`parse_moehist.py`、`analyze_blend.py`、`build_blend_profile.py`、`hp_*.err/.wave`、
   `frozen11`。没有改 expert_stream/host_expert_residency/scheduler/qsa_layer。
+
+
+## 178. NCX grouped INT8 prefill experts P0：split gate/up 支持打通（env-gated，默认不变）——现有 int8 tile 仍比 Q4 bf16 慢 15–45%，且 24-id/PPL/4k64 都变 ⇒ 不采纳
+
+结论：按新审计（Strata 1503ce9f3 NCX）的 P0，先测现有 `NINFER_MOE_INT8_MMA=1`：**它对本 artifact 原本完全无效**（
+`if constexpr (GateUp::kSplit)` 分支先走 Q4 bf16，int8 分支被编译期跳过；C1 262k wall 35.61 vs
+基线 35.60 s，逐字相同）。随后给两个 int8 gate_up tile（naive 与 LDM）加上
+`SplitExpertPlanes`（`gate_up_row`）支持、并把 int8 分支放到 split 判断之前，使
+`NINFER_MOE_INT8_MMA=1` 在本 35B split 银行上真正生效：**能跑、无异常、24-id/PPL/4k64 数值都变；
+耗时反而更慢（LDM 1.806 vs Q4 bf16 1.256 ms/call，262k wall 38.17 vs 35.6 s；naive 5.88 ms）**。
+按严格门禁不采纳、不改默认、不进入 recipe；没有跑 C8 262k。本轮提交只是 env-gated 的 split 支持
+（默认 off 逐字节不变）+ 本节。
+
+### (1) 现有 `NINFER_MOE_INT8_MMA=1` 测试（未改代码前）
+
+当前最好 recipe = `k3_run.py` BASE（§157 的 C1 262k eager 配方含 PREFILL_FAST_SET_STATIC /
+ENSURE_SKIP_RESID / PLE_PREFETCH=0）+ §163 env（`NINFER_QSA_RESOLVE_PARALLEL=1
+NINFER_QSA_INDEX_WINDOW=256 NINFER_QSA_REFINE_FAST=1 NINFER_STATE_IMAGE_DEVICE_SLOTS=1`）。
+
+| arm | wall | prefill | `[split] gate_up / down` (ms/call) |
+|---|---:|---:|---|
+| `p0_base_c1` | **35.60 s** | **7.34k** | —（未开 split timing） |
+| `p0_int8_c1`（+`MOE_INT8_MMA=1 MOE_SPLIT_TIMING=1`） | 35.61 s | 7.33k | **1.256 / 0.563** |
+
+两者 wall 相同（35.61 vs 35.60）⇒ int8 分支未生效。原因：`grouped_swiglu.cu` 里
+`if constexpr (GateUp::kSplit) { q4_gate_up(); } else if (int8_mma && ...) {...}` —— 本 artifact
+profile = Q4_G64_FP16 split gate/up + Q5_G64_FP16 down，`GateUp::kSplit` 恒真，int8 分支不可达。
+`NINFER_MOE_INT8_LDM=1` 同样无效果。
+
+### (2) 改动（env-gated；默认关时与原路径逐字节相同）
+
+- `grouped_gate_up_i8_tile.cuh`（naive 与 `_ldm` 两个 kernel）：不再直接取 `matrix.codes/scales/row`
+  （那是 fused `ExpertPlanes` 的布局，gate 在行 [0,I)、up 在行 [I,2I)），改为经
+  `gate_up_row(matrix, row)` 取每一行的行平面 —— fused 与 `SplitExpertPlanes` 都成立：
+  gate 行 `r0+r`/`r0+r+8`，up 行 `kGateRows+r0+r`/…；scale 指针按 `planes.scales +
+  planes.row*kG` 取（顺带修了 packed fused 旧代码 scale 缺 expert 行偏移的隐患）。
+- `grouped_swiglu.cu`：把 `int8_mma && plan.columns<=64 && Q4_G64_FP16` 分支提到
+  `GateUp::kSplit` 判断之前，split 的 Q4 银行在开了 `NINFER_MOE_INT8_MMA` 时也走现有 int8
+  tile（默认关，行为不变）。仍保留 `GateUp::kSplit` → `q4_gate_up()` 作为默认。
+- 未改 Q5 down（仍是 `grouped_integer_down<Q5DownMma>`）；未改 GroupedInfo/offsets/顺序；
+  未照搬 NCX 的 H/I/topk/relu2。
+
+### (3) C1 262k（同 recipe）实测
+
+| arm（`NINFER_MOE_INT8_MMA=1`） | wall | TTFT | prefill | gate_up / down ms |
+|---|---:|---:|---:|---|
+| Q4 bf16 基线（上表） | 35.60 s | 35.5 | 7.34k | q4 gate_up 1.256 / 0.563（同 split timing 基准） |
+| int8 naive tile（不开 LDM） | 58.68 s | 58.5 | 4.45k | **5.878** / 0.563 |
+| int8 LDM tile（`NINFER_MOE_INT8_LDM=1`，RowTiles=4） | 38.17 s | 38.0 | 6.85k | **1.806** / 0.548 |
+
+`[split] columns=64 gate_up` 每层/次：Q4 bf16 ~1.26 ms → int8 LDM ~1.81 ms（+44%），naive 5.88 ms
+（+366%）。C1 262k 的墙钟也与 gate_up 增量一致（35.60→38.17 s）。
+
+短 prompt（`--chars 40000`，11,965 tokens，同 recipe）快速迭代：
+`p0_short_q4` gate_up 1.183–1.221 ms。int8 变体：
+
+| 变体 | gate_up ms/call |
+|---|---:|
+| LDM RowTiles=4（默认） | 1.410 |
+| LDM RowTiles=2 | 1.356 |
+| LDM RowTiles=1 | 1.511 |
+| LDM RowTiles=2 + `__launch_bounds__(256,3)` | 1.306 |
+| LDM RowTiles=4 + launch_bounds(256,3) | 1.637（spill） |
+| LDM RowTiles=4 + launch_bounds(256,2) | 1.389 |
+| LDM RowTiles=2 + launch_bounds(256,2) | 1.371 |
+| 把 sg*a 预乘 + fmaf 折叠 | 1.379 (RT2) / 1.438 (RT4)（噪声内，无收益） |
+
+资源占用（`cuobjdump --dump-resource-usage`，h2048 split indexed 实例）：Q4 bf16
+`grouped_q4_gate_up<…,8,64,2,Any>` **REG 80**（可 3 blocks/SM）；int8 LDM RowTiles=4 **REG 176**
+（1 block/SM）、RowTiles=2 REG 106（2 blocks/SM）。int8 m16n8k32 的指令数减少被
+寄存器/warp 占用率、两套 scale 的浮点折叠（Q4 bf16 每输出每组 1 fma，int8 需先乘 w/a scale）
+与双 A 片段 ldmatrix 吃掉，现有 int8 tile 结构下拿不到收益。以上 RowTiles / launch_bounds /
+fma 折叠都是临时 A/B，已回退（未进提交）。
+
+### (4) 严格门禁（开 `NINFER_MOE_INT8_MMA=1 NINFER_MOE_INT8_LDM=1`；默认无 env 时三项仍 golden）
+
+- 24-id：`760 1156 369 30506 1092 7701 310 381 449 23513 5020 593 3274 3874 883 2548 286 2414 3376
+  48 16451 19 12 18` ≠ golden（golden：760 1156 **682 8194** …）。分岔在第三个 token。
+- PPL：`overall 1441 0.162017 **1.175880**` vs golden `1.175399`（+0.04%）。
+- 4k/64 greedy（recipe+int8，`p0_gate_g64_int8.wave`）：`reasoning_sha256
+  43cbfa952fce…`（prompt 1255，finish=length）≠ golden `4bc1b213…`。
+- ⇒ 单平面/per-64 激活量化的数值变化虽小（PPL +0.04%），但 24-id 与 greedy 都越出门禁。
+  按"env-gated 默认不变，严格门禁"不采纳；没有改默认、没有跑 C8 262k。
+
+### (5) 结论 / 后续（如还要走 NCX 路线）
+
+NCX grouped_i8 的提速核心不是把 mma 换 s8，而是 **weights-in-registers（每 warp 自己的 16 个权重行，
+多 n-tile 复用一次解码）+ 更少 A-ldmatrix / 低寄存器**；它的两平面 hi/lo + per-128 scale 是精度
+模式（mma 数翻倍）。本 repo 现有 `grouped_gate_up_i8_tile_ldm` 是"shared As + ldmatrix"结构且
+寄存器占用过高，照 NCX 重写成"warp 持有权重寄存器、NT 列 tile 复用"才有机会把 gate_up 1.26→
+<0.65 ms；再用两平面 x 评估数值门禁。本轮没有做该重写；P0 的事实是：**现有 int8 路径打通后
+并没有加速，且数值不满足严格门禁。**
+
+复现文件（.temp/qsa_stream）：`p0_base_c1.err`、`p0_int8_c1.err`、`p0_int8split_c1.err`（naive）、
+`p0_int8split_ldm_c1.err`（LDM）、`p0_short_q4.err`、`p0_short_int8_rt*.err` / `_lb*_rt*.err` /
+`_fma_rt*.err`、`p0_gate_24id_int8.log`、`p0_gate_g64_int8.wave`、`p0_gate_ppl` 结果（stdout）。
+exe：`build-win/apps/ninfer-serve.exe`（本 commit 的 split 支持版本）。
+本 commit：`grouped_gate_up_i8_tile.cuh` + `grouped_swiglu.cu` 的 split 支持 + 本文档。

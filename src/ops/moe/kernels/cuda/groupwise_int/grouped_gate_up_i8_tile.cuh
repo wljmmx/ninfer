@@ -101,17 +101,28 @@ __global__ __launch_bounds__(Cols * 4) void grouped_gate_up_i8_tile(
     const int r0 = blockIdx.x * 16;        // gate row tile
     if (r0 >= kGateRows) { return; }
 
-    const auto matrix  = weights.template resolve<Rows>(expert);
-    const auto* codes  = matrix.codes;
-    const auto* wsc    = reinterpret_cast<const __half*>(matrix.scales);
-    const int rb       = matrix.row;
+    const auto matrix = weights.template resolve<Rows>(expert);
+    // Row planes through the shared row map: a fused bank keeps gate rows [0, I) and up rows
+    // [I, 2I) of one image, a split bank keeps the two images apart (`SplitExpertPlanes`).
+    const auto g_lo_p = gate_up_row(matrix, r0 + r);
+    const auto g_hi_p = gate_up_row(matrix, r0 + r + 8);
+    const auto u_lo_p = gate_up_row(matrix, kGateRows + r0 + r);
+    const auto u_hi_p = gate_up_row(matrix, kGateRows + r0 + r + 8);
 
     // Rows are clamped onto a live column and then masked at the store, so the fragments never read
     // past the job's slot range.
-    const auto* g_lo = codes + (std::int64_t)(rb + r0 + r) * (K / 2);
-    const auto* g_hi = codes + (std::int64_t)(rb + r0 + r + 8) * (K / 2);
-    const auto* u_lo = codes + (std::int64_t)(rb + kGateRows + r0 + r) * (K / 2);
-    const auto* u_hi = codes + (std::int64_t)(rb + kGateRows + r0 + r + 8) * (K / 2);
+    const auto* g_lo = g_lo_p.codes + (std::int64_t)g_lo_p.row * (K / 2);
+    const auto* g_hi = g_hi_p.codes + (std::int64_t)g_hi_p.row * (K / 2);
+    const auto* u_lo = u_lo_p.codes + (std::int64_t)u_lo_p.row * (K / 2);
+    const auto* u_hi = u_hi_p.codes + (std::int64_t)u_hi_p.row * (K / 2);
+    const auto* sg_lo_p = reinterpret_cast<const __half*>(g_lo_p.scales) +
+                          (std::int64_t)g_lo_p.row * kG;
+    const auto* sg_hi_p = reinterpret_cast<const __half*>(g_hi_p.scales) +
+                          (std::int64_t)g_hi_p.row * kG;
+    const auto* su_lo_p = reinterpret_cast<const __half*>(u_lo_p.scales) +
+                          (std::int64_t)u_lo_p.row * kG;
+    const auto* su_hi_p = reinterpret_cast<const __half*>(u_hi_p.scales) +
+                          (std::int64_t)u_hi_p.row * kG;
 
     const int slot_b = begin + column_base + (bc < cols ? bc : 0);
     const auto* a_b  = act_i8 + (std::int64_t)order[slot_b] * K;
@@ -146,10 +157,10 @@ __global__ __launch_bounds__(Cols * 4) void grouped_gate_up_i8_tile(
         // c0/c1 are row r at the two column-pair positions; c2/c3 are row r + 8. Each column carries
         // its own activation scale because each column is its own token. gate and up rows have
         // different weight scales because they are different rows of the bank.
-        const float sg_lo = __half2float(wsc[(std::int64_t)(r0 + r) * kG + g]);
-        const float sg_hi = __half2float(wsc[(std::int64_t)(r0 + r + 8) * kG + g]);
-        const float su_lo = __half2float(wsc[(std::int64_t)(kGateRows + r0 + r) * kG + g]);
-        const float su_hi = __half2float(wsc[(std::int64_t)(kGateRows + r0 + r + 8) * kG + g]);
+        const float sg_lo = __half2float(sg_lo_p[g]);
+        const float sg_hi = __half2float(sg_hi_p[g]);
+        const float su_lo = __half2float(su_lo_p[g]);
+        const float su_hi = __half2float(su_hi_p[g]);
         const float a0 = asc0[g], a1 = asc1[g];
 
         gate[0] += (float)acc_g[0] * sg_lo * a0;
@@ -258,9 +269,6 @@ __global__ __launch_bounds__(Cols * 4) void grouped_gate_up_i8_tile_ldm(
     if (r0 >= kGateRows) { return; }
 
     const auto matrix = weights.template resolve<Rows>(expert);
-    const auto* codes = matrix.codes;
-    const auto* wsc   = reinterpret_cast<const __half*>(matrix.scales);
-    const int rb      = matrix.row;
 
     const int tok0   = order[begin + column_base + (c0 < cols ? c0 : 0)];
     const int tok1   = order[begin + column_base + (c1 < cols ? c1 : 0)];
@@ -277,7 +285,9 @@ __global__ __launch_bounds__(Cols * 4) void grouped_gate_up_i8_tile_ldm(
             const int row   = e >> 1;
             const int half  = e & 1;
             const int grow  = row < kGateSpan ? (r0 + row) : (kGateRows + r0 + row - kGateSpan);
-            const auto* src = codes + std::int64_t(rb + grow) * (K / 2) + g * 32 + half * 16;
+            const auto planes = gate_up_row(matrix, grow);
+            const auto* src = planes.codes + std::int64_t(planes.row) * (K / 2) + g * 32 +
+                              half * 16;
             cp_async_16(&Cr[buf][row][half * 16], src);
         }
         {
@@ -359,10 +369,18 @@ __global__ __launch_bounds__(Cols * 4) void grouped_gate_up_i8_tile_ldm(
                 mma_s8(acc_u[0], acc_u[1], acc_u[2], acc_u[3], ua0, ua1, ua2, ua3, bb0, bb1);
             }
             const int gr = r0 + t4 * kHalf + r;
-            const float sg_lo = __half2float(wsc[(std::int64_t)gr * kG + g]);
-            const float sg_hi = __half2float(wsc[(std::int64_t)(gr + 8) * kG + g]);
-            const float su_lo = __half2float(wsc[(std::int64_t)(kGateRows + gr) * kG + g]);
-            const float su_hi = __half2float(wsc[(std::int64_t)(kGateRows + gr + 8) * kG + g]);
+            const auto gs_lo = gate_up_row(matrix, gr);
+            const auto gs_hi = gate_up_row(matrix, gr + 8);
+            const auto us_lo = gate_up_row(matrix, kGateRows + gr);
+            const auto us_hi = gate_up_row(matrix, kGateRows + gr + 8);
+            const float sg_lo = __half2float(
+                reinterpret_cast<const __half*>(gs_lo.scales)[std::int64_t(gs_lo.row) * kG + g]);
+            const float sg_hi = __half2float(
+                reinterpret_cast<const __half*>(gs_hi.scales)[std::int64_t(gs_hi.row) * kG + g]);
+            const float su_lo = __half2float(
+                reinterpret_cast<const __half*>(us_lo.scales)[std::int64_t(us_lo.row) * kG + g]);
+            const float su_hi = __half2float(
+                reinterpret_cast<const __half*>(us_hi.scales)[std::int64_t(us_hi.row) * kG + g]);
             const float a0 = asc0[g], a1 = asc1[g];
             gate[t4][0] += (float)acc_g[0] * sg_lo * a0;
             gate[t4][1] += (float)acc_g[1] * sg_lo * a1;
