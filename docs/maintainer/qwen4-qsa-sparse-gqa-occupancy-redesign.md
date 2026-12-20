@@ -7805,3 +7805,30 @@ server 仍 alive（ready 12.09 s）。比 §164 的“1/8（错开到达时单�
   `src/serve/generation_service.cpp`、`tests/cmake/CoreTests.cmake`、`tools/console/lmcache_console.py`。
   原始证据（ignored）：`.temp/controller_recipe/{modes_c1_4k_v2,modes_c2_4k_v2,startup_c4_auto_4k,
   startup_c4_performance_4k,startup_c4_stable_4k,loop_c1_graph_4k_v2,loop_c1_eager_4k_v2,loop_c8_refuse_4k}.{err,json}`。
+
+## 187. 2026-12-20 22:45 c1-decode（Addendum 2）：C8 chunk4096 用 `EC=15300` 救活 —— free 844.2、wall 324.4 s（−6.9 %），C8 主选可改为 chunk4096
+
+§184 里 C8 chunk4096 在 state8/slots49152/EC15700 下 free 318.9–339.8 → WDDM slow（~820 tok/s）。按 §184
+建议把 expert cache 降到 **15300**（`[ctl] expert pool dial attached at 15136 MiB`，比 EC15700 的 15641 少
+505 MiB）重测：**free_after 844.2、8/8 ok、wall 324.4 s、prefill 6625（6450–6770）、TTFT 278.7–323.1、
+decode mean 31.4（18.6–52.9，Σ251.1，64/63 norm 31.9）、round 40.20 ms、host_submit 23.48 ms、
+0 `host 0.0%` / 0 cudaError / 0 illegal**，1 条 C8 demand guard 行；吞吐桶开头 5.72–8.20k、尾段 3.27–4.09k
+（无塌缩）。build HEAD `09216d532`，exe sha `EF3F124F…1715`（22:32:19；§186 的 4k C4 auto free 732.9 与本轮
+§184 的 734.4 互证 build/window 差很小）。max_new64、875000 chars、graph、Q=8、chunk4096 +
+`NINFER_ALLOW_BIG_PREFILL_CHUNK=1`。
+
+| C8 262k（state8/slots49152/Q8） | build | free_after | prefill | TTFT s | wall s | decode mean |
+|---|---:|---:|---:|---:|---:|---:|
+| chunk2048, EC15700（§184 基线） | 78B74379 | 745.2 | 6176 | 312.0–347.6 | 348.64 | 31.2 (Σ249.4) |
+| chunk4096, EC15700 | 78B74379 | 339.8 / 318.9 | WDDM slow ~819–821 | — | — | — |
+| **chunk4096, EC15300** | EF3F124F | **844.2** | **6625** | **278.7–323.1** | **324.4（−6.9 %）** | **31.4 (Σ251.1)** |
+
+内存账：expert dial −505 MiB − chunk4096 workspace ~+426 MiB ⇒ free 净 +99 MiB（745.2→844.2）。**EC15300 是
+enabler**：C8 chunk4096 在 EC15700 必 WDDM slow。Caveat：单次 clean run，2048 基线来自前一 build；7 条 lane 的
+admission queue ~0.95–1.0 s（基线 0.54–0.59 s，Q=8 调度；8/8 全完成）；decode/lane spread 仍大。
+
+**建议**：C8 primary = chunk4096 + `NINFER_ALLOW_BIG_PREFILL_CHUNK=1` + `NINFER_EXPERT_CACHE_MB=15300`
+（state8/slots49152/Q8）→ free 844.2、wall 324.4；fallback = chunk2048 + EC15700（745.2 / 348.64）。
+§186 的 controller C8 auto/performance profile 仍是 EC15700/chunk2048（安全但不吃这 −6.9 %）；若采纳，
+把 C8 profile 换到 EC15300 + chunk4096 + ALLOW_BIG 即可（controller-wire 的 profile 改动，不在本节）。
+数据：`.temp/c1-decode/REPORT.md` Addendum 2、`summary.json`、`c8d_ec15300_ch4096_0.{err,wave}`。
