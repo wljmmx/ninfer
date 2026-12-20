@@ -216,6 +216,12 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
     if (width <= 0 || width * batch != T) {
         throw std::logic_error("QSA sequence batch binding does not match aggregate columns");
     }
+    // The prefill/decode host metadata mirrors are not bound for a verify rectangle
+    // (target_verify_batch binds only the device tensors). The tier-event diagnostics must not
+    // dereference an empty host span on that pass.
+    const int tier_event_row = batch == 1 && active_qsa_table_rows_host_.size() >= 1
+                                   ? active_qsa_table_rows_host_[0]
+                                   : -1;
 
     const auto head_dim  = dimension(config_.attention->head_dim);
     const auto query_hd  = dimension(config_.attention->num_attention_heads);
@@ -749,12 +755,12 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                                 *stream_layer->state, *stream_layer->host_tier, s);
                             qsa_tier_event(
                                 stream_layer, fidx,
-                                batch == 1 ? active_qsa_table_rows_host_[0] : -1,
+                                tier_event_row,
                                 width * batch, width * batch, 0);
                         } else {
                             qsa_tier_event(
                                 stream_layer, fidx,
-                                batch == 1 ? active_qsa_table_rows_host_[0] : -1,
+                                tier_event_row,
                                 width * batch, width * batch, 1);
                             // One pass's selected-block union can exceed the device slot pool at
                             // long context. Retry in single-row token groups and halve the group
@@ -845,7 +851,7 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                                     if (split_overflow) {
                                         qsa_tier_event(
                                             stream_layer, fidx,
-                                            batch == 1 ? active_qsa_table_rows_host_[0] : -1,
+                                            tier_event_row,
                                             len, len, 1);
                                         if (tier_split_timing) ++split_overflows;
                                         // The previous floor of 64 queries still overflowed off
@@ -870,7 +876,7 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                                         *stream_layer->state, *stream_layer->host_tier, s);
                                     qsa_tier_event(
                                         stream_layer, fidx,
-                                        batch == 1 ? active_qsa_table_rows_host_[0] : -1,
+                                        tier_event_row,
                                         len, len, 0);
                                     split_h[2] += split_host_ms(h_u0, split_host_now());
                                     if (tier_split_timing)

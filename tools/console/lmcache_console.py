@@ -834,6 +834,30 @@ _Q4NATIVE_C4_TUNED_ENV = (
 )
 
 
+def gpu_free_mib() -> float | None:
+    """NVML free device memory, for the launch-time recipe safety check (None if unavailable)."""
+    try:
+        nvml = ctypes.CDLL("nvml.dll")
+        init = getattr(nvml, "nvmlInit_v2", None)
+        if init is None or init() != 0:
+            return None
+        get_handle = nvml.nvmlDeviceGetHandleByIndex
+        get_handle.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+        get_handle.restype = ctypes.c_uint
+        get_memory = nvml.nvmlDeviceGetMemoryInfo
+        get_memory.argtypes = [ctypes.c_void_p, ctypes.POINTER(NvmlMemory)]
+        get_memory.restype = ctypes.c_uint
+        handle = ctypes.c_void_p()
+        if get_handle(0, ctypes.byref(handle)) != 0:
+            return None
+        memory = NvmlMemory()
+        if get_memory(handle, ctypes.byref(memory)) != 0:
+            return None
+        return memory.free / (1024.0 * 1024.0)
+    except Exception:  # noqa: BLE001 - telemetry absence must not break a launch
+        return None
+
+
 def q4native_console_tuned_env(model: str, max_context: int, max_concurrency: int) -> dict:
     """Env defaults for the measured q4native 262k C4 console scene (empty otherwise)."""
     if os.environ.get("NINFER_CONSOLE_TUNED", "1") == "0":
@@ -849,6 +873,16 @@ def q4native_console_tuned_env(model: str, max_context: int, max_concurrency: in
     env = {"NINFER_EXPERT_PROFILE": str(profile)}
     env.update(dict(_Q4NATIVE_C4_TUNED_ENV))
     env["NINFER_TUNED_CONSOLE_PRESET"] = "q4native-262k-c4"
+    # Auto-safe mirror of the controller recipe: with less free VRAM than the measured baseline
+    # (free_after was 698 MiB at a healthy ~22.8-22.95 GiB free), fall back to the conservative
+    # memory geometry instead of starting in the WDDM slow window. Only env defaults: values the
+    # caller already set in the environment are still skipped by the launcher.
+    free_mib = gpu_free_mib()
+    if free_mib is not None and free_mib < 22750.0:
+        env["NINFER_EXPERT_CACHE_MB"] = "14000"
+        env["NINFER_QSA_STREAM_SLOTS"] = "32768"
+        env["NINFER_STATE_IMAGE_DEVICE_SLOTS"] = "1"
+        env["NINFER_CONSOLE_AUTO_SAFE"] = "1"
     return env
 
 

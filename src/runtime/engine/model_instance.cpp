@@ -2337,7 +2337,7 @@ void apply_controller_recipe_defaults(EngineOptions& options) {
         if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
     }
     const auto mode = ninfer::controller_mode();
-    const auto profile =
+    auto profile =
         ninfer::controller_recipe_profile(mode, options.max_concurrency);
     const bool eligible =
         options.purpose == EnginePurpose::Generation && options.max_context == 262144U &&
@@ -2356,6 +2356,57 @@ void apply_controller_recipe_defaults(EngineOptions& options) {
         return;
     }
 
+    // NINFER_RECIPE_AUTO_SAFE (default on with the gate): select a lower-memory profile when the
+    // device starts with less free VRAM than the measured recipe expects. Healthy baseline on the
+    // 24 GB card is free_now ~22.7-22.95 GiB (measured free_after 698-922 MiB for auto C1-C8).
+    // Two steps: chunk 2048 saves ~400-430 MiB of prefill workspace; the stable memory geometry
+    // (EC14000 / slots32768 / state1 / chunk2048) saves >2 GiB. The thresholds keep ~100 MiB above
+    // the measured floor. Env-overridable for A/B; NINFER_RECIPE_AUTO_SAFE=0 restores the pure
+    // measured profile.
+    bool auto_safe = true;
+    if (const char* value = std::getenv("NINFER_RECIPE_AUTO_SAFE");
+        value != nullptr && *value != '\0' && std::strcmp(value, "0") == 0) {
+        auto_safe = false;
+    }
+    if (auto_safe) {
+        const auto mib_env = [](const char* name, double fallback) {
+            const char* text = std::getenv(name);
+            if (text == nullptr || *text == '\0') return fallback;
+            const double parsed = std::atof(text);
+            return parsed > 0.0 ? parsed : fallback;
+        };
+        const double chunk_below = mib_env("NINFER_RECIPE_AUTO_SAFE_CHUNK_BELOW_MIB", 22750.0);
+        const double geometry_below =
+            mib_env("NINFER_RECIPE_AUTO_SAFE_GEOMETRY_BELOW_MIB", 22500.0);
+        std::size_t free_bytes = 0, total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess && total_bytes != 0) {
+            const double free_mib = static_cast<double>(free_bytes) / 1048576.0;
+            const char* action = "none";
+            if (free_mib < geometry_below && mode != ninfer::ControllerMode::Stable) {
+                profile.expert_cache_mb = 14000;
+                profile.qsa_stream_slots = 32768;
+                profile.state_image_slots = 1;
+                profile.prefill_chunk = 2048;
+                profile.allow_big_prefill_chunk = false;
+                profile.auto_safe = true;
+                action = "memory-geometry(EC14000,slots32768,state1,chunk2048)";
+            } else if (free_mib < chunk_below && profile.prefill_chunk > 2048) {
+                profile.prefill_chunk = 2048;
+                profile.allow_big_prefill_chunk = false;
+                profile.auto_safe = true;
+                action = "chunk2048";
+            }
+            std::fprintf(stderr,
+                         "[recipe] auto-safe: free_gpu_mib=%.1f thresholds chunk<%.0f geometry<%.0f "
+                         "-> %s\n",
+                         free_mib, chunk_below, geometry_below, action);
+            std::fflush(stderr);
+        } else {
+            std::fprintf(stderr, "[recipe] auto-safe: cudaMemGetInfo failed; profile unchanged\n");
+            std::fflush(stderr);
+        }
+    }
+
     const auto env_defaults = ninfer::controller_recipe_env_defaults(profile);
     for (const auto& [name, value] : env_defaults) {
         set_env_default(name.c_str(), value.c_str());
@@ -2364,7 +2415,8 @@ void apply_controller_recipe_defaults(EngineOptions& options) {
     // profile owns prefill_chunk for this eligible scene (use another launch without the gate to
     // A/B a different chunk). This also bypasses the family clamp for the measured 4096 arms.
     options.prefill_chunk = profile.prefill_chunk;
-    ninfer::controller_recipe_mark_applied(mode, options.max_concurrency, options.max_context);
+    ninfer::controller_recipe_mark_applied(mode, options.max_concurrency, options.max_context,
+                                           &profile);
 
     std::fprintf(stderr,
                  "[recipe] mode=%s C=%u context=%u profile=%s: %zu env defaults (explicit env wins) "

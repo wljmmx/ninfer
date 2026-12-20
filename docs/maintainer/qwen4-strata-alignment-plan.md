@@ -30,9 +30,19 @@
   88.3; C4 7170 / wall 150.06 / free 734.4; C8 6625 / wall 324.4 / free 844.2 / decode-lane
   31–32 (post-reboot no-FAST; pre-reboot FAST 48–51). Real Strata no-spec reference (C1/C2/C4/C8)
   and full tables are in the 2026-12-20 release notes.
+- **Release-blocker work (2026-12-21 00:25, §195)**: (A) DFlash2+streamed-QSA 262k verify crash
+  root-caused (`qsa_tier_event` read an empty `active_qsa_table_rows_host_` span in `qsa_mix`) and
+  fixed with a `tier_event_row` guard; console-mode vision+dflash2 262k C4 starts (15.1 s ready)
+  and answers `OK` on a 139-token prompt (2.2 s). (B) recipe startup auto-safe: free_gpu <22750 MiB
+  → chunk2048; <22500 → EC14000/slots32768/state1/chunk2048; `NINFER_RECIPE_AUTO_SAFE=0` disables,
+  thresholds env-overridable; console tuned preset gets the NVML free check; `/control/state.recipe`
+  adds `auto_safe` + `prefill_chunk`. Fresh auto: C4 free 922.0, C8 1042.8 MiB at free_gpu 23036
+  (thresholds not triggered); forced-branch runs validate both downgrade actions. (C) controller
+  recipe owns C1 chunk=4096 (CLI `--prefill-chunk 8192` logged chunk=4096); C8 chunk4096+EC15300
+  confirmed; no code fix for >4096 route/GPU-wait growth (not WDDM).
 - **Known limits / remaining**: C8 loop T2 unsupported; streamed 262k QSA tier restore unsupported
   (`NINFER_TIER_PLE` default off, non-streamed C2/32768 restore OK, LMCache `CachedCheckpoint` PLE
-  fields missing); DFlash2 console crash; WDDM free <500 slow (guard 600 warn, prefer 600–700);
+  fields missing); WDDM free <500 slow (guard 600 warn; recipe/console auto-safe free check added);
   C1 chunk>4096 degrades; C8 chunk4096 requires EC15300. Not done: gate-level long 262k throughput
   re-measure, stable long-sequence benchmark, C4 performance independent 262k A/B, C8 loop T2.
 

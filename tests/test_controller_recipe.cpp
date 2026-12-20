@@ -175,6 +175,33 @@ int main() {
     set_env_value("NINFER_CONTROLLER_RECIPE", "0");
     check(controller_recipe_prefill_lane_quantum() == 0, "live quantum is off without the gate");
 
+    // The startup record describes the profile that was actually applied, including the auto-safe
+    // free-memory downgrade; /control/state.recipe reads it back instead of the pure profile.
+    auto safe = controller_recipe_profile(ControllerMode::Auto, 4);
+    safe.prefill_chunk = 2048;
+    safe.expert_cache_mb = 14000;
+    safe.qsa_stream_slots = 32768;
+    safe.state_image_slots = 1;
+    safe.allow_big_prefill_chunk = false;
+    safe.auto_safe = true;
+    controller_recipe_mark_applied(ControllerMode::Auto, 4, 262144, &safe);
+    const auto recorded = controller_recipe_startup();
+    check(recorded.auto_safe && recorded.prefill_chunk == 2048 &&
+              recorded.expert_cache_mb == 14000 && recorded.qsa_stream_slots == 32768 &&
+              recorded.state_image_slots == 1 && !recorded.allow_big_prefill_chunk,
+          "startup record keeps the auto-safe adjusted values");
+    const auto applied = controller_recipe_startup_profile(recorded);
+    check(applied.prefill_chunk == 2048 && applied.expert_cache_mb == 14000 &&
+              applied.qsa_stream_slots == 32768 && applied.state_image_slots == 1 &&
+              !applied.allow_big_prefill_chunk && applied.auto_safe,
+          "startup profile reflects the auto-safe downgrade");
+    const auto applied_env = controller_recipe_env_defaults(applied);
+    check(env_value(applied_env, "NINFER_ALLOW_BIG_PREFILL_CHUNK") == nullptr,
+          "auto-safe profile drops the big-chunk default");
+    check_env(applied_env, "NINFER_EXPERT_CACHE_MB", "14000");
+    check_env(applied_env, "NINFER_QSA_STREAM_SLOTS", "32768");
+    check_env(applied_env, "NINFER_STATE_IMAGE_DEVICE_SLOTS", "1");
+
     if (failures == 0) {
         std::printf("controller recipe: ok\n");
         return 0;

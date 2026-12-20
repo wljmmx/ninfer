@@ -8288,3 +8288,99 @@ NINFER_LOOP_EXPERIMENT=1 NINFER_QSA_INDEX_LEAF_HOST=1 NINFER_QSA_STREAM_SLOTS=81
   checkpoint 内容），再移除/收紧 fail-safe；LMCache 真 server roundtrip 由 stability-ttft
   验证；C8 T2/per-lane 由 loop-c8 验证。未做：`loop_direct_t1`；non-identity coda gate 的
   per-token `loop_cd_omega/thinking` 数值生效；262k 长上下文 loop parity 复测。
+
+## 195. 2026-12-21 00:30 release blockers A/B/C：DFlash2+streamed-QSA 262k verify crash 根因 + recipe auto-safe free-memory 降配 + C1 chunk cap 验证
+
+（`docs/maintainer/qwen4-strata-alignment-plan.md` 顶部 status 已同步；release 仍是 blocked/unpublished。）
+
+### A) DFlash2 console crash：根因与修复
+
+复现（HEAD 04ab94aa5 的 build）：q4native 262k C4 + `--vision --spec dflash2 --draft-tokens 12` 的
+console 命令在 warmup 期间 rc 3221225477 (0xC0000005)；去掉 spec 正常；无 vision 也崩；`--no-cuda-graph`
+也崩；`--max-context 32768/65536`（非 streamed）DC 正常、`131072`/`262144`（auto streamed QSA）崩；
+`NINFER_QSA_STREAMED=0` 时 262k 正常；`--draft-tokens 1` 也崩 ⇒ 触发条件 = **streamed QSA + DFlash2
+verify**，不是 vision/graph/memory。诊断：`NINFER_QSA_HOST_TIER_STATS=1` 时最后一行是 layer 0 verify
+(13 tokens) `qsa-host-prepare ... blocks=2`；`NINFER_DFLASH2_PACK_PROBE=1` 显示 `head+select ok real=12`
+之后崩。轻量调试器（`.temp/release_final/catch_crash.py`，延迟 3 s attach，dump + StackWalk64）
+抓到 fault offset `0x3f8244` = `TextContext::qsa_mix + 0x3f94`（map_2358.map）；反汇编为
+`mov rcx,[rbp-0x38]; mov rax,[rcx+0x4e8]; mov eax,[rax]`，紧接着调用 `qsa_tier_event(...)` ⇒
+**`qsa_tier_event` 的实参在 batch==1 时读 `active_qsa_table_rows_host_[0]`，而 verify 矩形
+（`target_verify_batch_impl`）只绑 device tensor、不绑 host metadata 镜像 span，空 vector 的 data
+是 null ⇒ access violation**。tier-event 只在 tiered streamed 分支调用，这解释了只有 131k+ streamed
+触发。诊断函数本身默认关闭（`NINFER_QSA_TIER_EVENTS`），但实参无条件求值。
+
+修复（`src/models/qwen3_8_flash/execution/qsa_layer.cpp`）：在 `qsa_mix` 计算
+`tier_event_row = batch==1 && active_qsa_table_rows_host_.size()>=1 ? active_qsa_table_rows_host_[0] : -1`，
+四个 `qsa_tier_event` 调用点全部换用它（overflow/非 overflow/分组长组等）。不改变数值路径、默认
+`NINFER_QSA_TIER_EVENTS` off 时零行为变化。
+
+验证（本 build 00:14:46 之后）：`serve_probe --spec dflash2 --max-context 262144 --max-concurrency 4
+--no-vision` → READY 10.7 s，warmup complete 6.5 s；原 console 命令（`console_probe --mode console`，
+含 `--vision --wddm-evictable-budget --default-max-tokens 32768`）→ ready 15.1 s，短请求（prompt 139）
+wall 2.20 s、TTFT 1.66 s、`OK`、stop token 2 tokens，无 crash（`.temp/stability_ttft/fix_console_dflash.*`）。
+DFlash2 仍是 opt-in（`--spec dflash2`），默认不改。
+
+### B) WDDM free guard：recipe/console 的 startup auto-safe
+
+`src/runtime/engine/model_instance.cpp::apply_controller_recipe_defaults`（gated 场景内）：
+- `cudaMemGetInfo` 读 `free_gpu`（实测健康基线 `free_gpu_mib≈23036`，cudaMemGetInfo；注意它比
+  nvidia-smi 的值略大/可能忽略其他 WDDM 进程预留）；`NINFER_RECIPE_AUTO_SAFE` 默认 on
+  （`=0` 关闭；仅 `NINFER_CONTROLLER_RECIPE=1` eligible 场景生效，显式 env 仍优先）。
+- 阈值：`free_gpu < 22750 MiB` → `prefill_chunk 4096→2048`、`allow_big=false`（省 ~0.4 GiB workspace）；
+  `free_gpu < 22500 MiB`（且 mode!=stable）→ 保守内存几何 `EC=14000 / QSA_STREAM_SLOTS=32768 /
+  STATE_IMAGE_DEVICE_SLOTS=1 / chunk=2048 / allow_big=0`（比 primary 多腾 ~2 GiB）。阈值默认见
+  `NINFER_RECIPE_AUTO_SAFE_CHUNK_BELOW_MIB` / `..._GEOMETRY_BELOW_MIB`（可覆盖）。
+- 启动日志 `[recipe] auto-safe: free_gpu_mib=... thresholds ... -> none|chunk2048|memory-geometry(...)`；
+  `[recipe] mode=...` 行照旧显示生效后的 chunk/EC/slots/state/allow_big。
+- 记录实际应用 profile：`controller_recipe_mark_applied(..., &profile)` 写入 prefill_chunk /
+  expert_cache_mb / qsa_stream_slots / state_image_slots / allow_big / auto_safe；新增
+  `controller_recipe_startup_profile(startup)`，`/control/state.recipe` 的 `startup_env_defaults`
+  与 `restart_required` 现在基于实际应用 profile，并新增 `auto_safe`（bool）和 `prefill_chunk` 字段。
+- console：`tools/console/lmcache_console.py` 的 `q4native_console_tuned_env()` 增加
+  `gpu_free_mib()`（NVML）；free<22750 MiB 时把 tuned env 的 EC 改 14000、slots 32768、state1
+  （调用者已有 env 仍优先），记 `NINFER_CONSOLE_AUTO_SAFE=1`；正常情况 env 列表不变。
+
+实测（本 build，GPU 基本空闲）：`autosafe_c4_auto_4k` free_gpu=23036 → 日志 `none`，free_after
+**922.0** MiB、4/4、hash 池（4c49c3a1 c189d55a 5bdefff7 4c49c3a1）；`autosafe_c8_auto_4k` free_gpu=23036
+→ `none`，free_after **1042.8** MiB、8/8（1/8 状态 auto_safe=false、prefill_chunk=4096、restart=[]；
+C4 新字段同验，/control/state.recipe 见 `.temp/controller_recipe/final_after_ab_c4.json`）。
+强制分支验证（`serve_probe` 传阈值 env）：`CHUNK_BELOW_MIB=99999` → `auto-safe ... -> chunk2048`，
+`[recipe] mode=auto C=4 ... chunk=2048 EC=16000MiB slots=49152 state_images=4 allow_big=0 ...`（35 defaults）；
+`GEOMETRY_BELOW_MIB=99999` → `memory-geometry(EC14000,slots32768,state1,chunk2048)`，`chunk=2048
+EC=14000MiB slots=32768 state_images=1 allow_big=0`（35 defaults）。真实 low-free 测试受其他 agent 同时
+占 GPU 干扰（holder 350MB + 别人 22GB job 的窗口里 free_after=244.8，auto-safe 依据启动时 cudaMemGetInfo
+23036 未触发）——说明 **启动时探到 free 的降配只能防“启动前就低”**；运行中其他进程再占显存仍可能
+落入 <500 区间，warn/strict guard 保留。待无人占卡的 quiet 窗口可复测真 hold 场景。
+
+### C) C1 chunk>4096：recipe cap 已硬生效；退化根因证据
+
+- 代码：`apply_controller_recipe_defaults` 末尾 `options.prefill_chunk = profile.prefill_chunk`
+  （profile 拥有 chunk，CLI 不能改）。实测 `serve_probe --prefill-chunk 8192` + gate + profile
+  （C=1 auto）启动日志：config `prefill_chunk 8192 [argv:10]` 但
+  `[recipe] mode=auto C=1 ... chunk=4096 EC=16000MiB slots=65536 state_images=1 allow_big=1 keep_tail=1 live_quantum=1`，
+  ready 9.7 s。C8 auto 在前后两次 recipe smoke 的 startup_env_defaults 均为 chunk=4096/EC15300/
+  ALLOW_BIG=1（§189 采纳值，实测 free 816.8–1042.8 MiB）。
+- 退化根因（仅日志证据，未改 kernel）：`c1d_best_ch4096/ch6144/ch8192_*.err` 的 `[ffn]` 行显示
+  `route`（= `ffn_t0→ffn_t_fetch`，即 route-id D2H 等 GPU 完成的等待）每层均值 11.79→19.18→60.25 ms，
+  而 `ensure` 0.5–0.8 ms、`mask` 0.1 ms 基本不变；4096 每层 FFN 10–18 ms、8192 为 36–110 ms
+  （逐层波动大，mixer 仅 ~0.4 ms），free_after 646 MiB、无 `host 0.0%`/409 tok/s/WDDM 标志。
+  因此不是 WDDM/free/ensure，而是 **GPU FFN 在 columns>4096 时的分组专家计算变慢（负载/分块效应）**；
+  具体 kernel 级原因未定位（不在本轮预算内），保守修复就是 controller recipe 固定 C1 chunk=4096 /
+  C2–C4 4096 / C8 4096+EC15300，本题按 recipe 规则关闭。
+
+### 修改文件 / 测试
+
+- 源码：`src/models/qwen3_8_flash/execution/qsa_layer.cpp`（tier_event_row guard）、
+  `src/core/controller_recipe.h`（startup 实际 profile 记录 + auto_safe 字段 + startup_profile 读取）、
+  `src/runtime/engine/model_instance.cpp`（auto-safe 阈值与降配）、`src/serve/control.cpp`
+  （recipe JSON 的 auto_safe/prefill_chunk + 实际 profile）、`tools/console/lmcache_console.py`
+  （NVML free 检查）、`tests/test_controller_recipe.cpp`（auto-safe 实际 profile 断言）。
+- `build-win\tests\ninfer_controller_recipe_test.exe` → `controller recipe: ok`（新增断言后重编/重跑）；
+  `ninfer_kv_checkpoint_test` 仍由前轮 build 过. 之前 24-id/PPL/canonical bench/严格 4k hash 门禁的
+  证据仍在 `.temp/release_final/`（§191）；本轮没有重跑 clean-env 全门禁（工作树含多个 agent 的
+  committed WIP，最终以干净提交后重编为准）。
+- 证据：`.temp/release_final/{crashcatch_cur2358.dmp, map_2358.map, catch_crash_cur2358.out,
+  fix_dflash_probe.*, fix_console_dflash.*, fix_autosafe_forced1/2.*, fix_c1_chunk8192_override.*,
+  autosafe_c4_auto_4k.*, autosafe_c8_auto_4k.*, final_after_ab_c4.*, final_after_ab_c1_modes.*}`；
+  `.temp/controller_recipe/autosafe_*`、`final_after_ab_*`。候选 release 仍为
+  `R:\infer-a3b-release-20261220-UNPUBLISHED-TEST`（未发布，等全 blockers 清理后按 lead/user 指示）。

@@ -52,6 +52,7 @@ struct ControllerRecipeProfile {
     bool allow_big_prefill_chunk = false;
     bool keep_tail_capture = true;
     bool token_fast = false; // MOE_TOKEN_FAST / Q5_C8 / DEC_Q8_SHARED for batch recipes
+    bool auto_safe = false;  // startup auto-safe free-memory downgrade was applied
 };
 
 [[nodiscard]] inline const char* controller_recipe_name(std::uint32_t concurrency) noexcept {
@@ -190,6 +191,14 @@ struct ControllerRecipeStartup {
     ControllerMode mode = ControllerMode::Auto;
     std::uint32_t concurrency = 0;
     std::uint32_t max_context = 0;
+    // The profile actually applied at startup after the auto-safe free-memory downgrade (if any).
+    // Zero prefill_chunk means "no recorded override" (the pure profile applies).
+    bool auto_safe = false;
+    std::uint32_t prefill_chunk = 0;
+    std::uint32_t expert_cache_mb = 0;
+    std::uint32_t qsa_stream_slots = 0;
+    std::uint32_t state_image_slots = 0;
+    bool allow_big_prefill_chunk = false;
 };
 
 namespace controller_recipe_detail {
@@ -210,16 +219,53 @@ inline std::atomic<std::uint32_t>& context_cell() {
     static std::atomic<std::uint32_t> value{0};
     return value;
 }
+inline std::atomic<std::uint32_t>& prefill_chunk_cell() {
+    static std::atomic<std::uint32_t> value{0};
+    return value;
+}
+inline std::atomic<std::uint32_t>& expert_cache_cell() {
+    static std::atomic<std::uint32_t> value{0};
+    return value;
+}
+inline std::atomic<std::uint32_t>& stream_slots_cell() {
+    static std::atomic<std::uint32_t> value{0};
+    return value;
+}
+inline std::atomic<std::uint32_t>& state_images_cell() {
+    static std::atomic<std::uint32_t> value{0};
+    return value;
+}
+inline std::atomic<bool>& allow_big_cell() {
+    static std::atomic<bool> value{false};
+    return value;
+}
+inline std::atomic<bool>& auto_safe_cell() {
+    static std::atomic<bool> value{false};
+    return value;
+}
 
 } // namespace controller_recipe_detail
 
 // Recorded once by normalize_engine_options for a supported scene. The atomics let the HTTP
 // control plane read the startup half without racing the engine's construction thread.
 inline void controller_recipe_mark_applied(ControllerMode mode, std::uint32_t concurrency,
-                                           std::uint32_t max_context) noexcept {
+                                           std::uint32_t max_context,
+                                           const ControllerRecipeProfile* applied = nullptr) noexcept {
     controller_recipe_detail::mode_cell().store(static_cast<int>(mode), std::memory_order_relaxed);
     controller_recipe_detail::concurrency_cell().store(concurrency, std::memory_order_relaxed);
     controller_recipe_detail::context_cell().store(max_context, std::memory_order_relaxed);
+    controller_recipe_detail::prefill_chunk_cell().store(
+        applied != nullptr ? applied->prefill_chunk : 0, std::memory_order_relaxed);
+    controller_recipe_detail::expert_cache_cell().store(
+        applied != nullptr ? applied->expert_cache_mb : 0, std::memory_order_relaxed);
+    controller_recipe_detail::stream_slots_cell().store(
+        applied != nullptr ? applied->qsa_stream_slots : 0, std::memory_order_relaxed);
+    controller_recipe_detail::state_images_cell().store(
+        applied != nullptr ? applied->state_image_slots : 0, std::memory_order_relaxed);
+    controller_recipe_detail::allow_big_cell().store(
+        applied != nullptr && applied->allow_big_prefill_chunk, std::memory_order_relaxed);
+    controller_recipe_detail::auto_safe_cell().store(
+        applied != nullptr && applied->auto_safe, std::memory_order_relaxed);
     controller_recipe_detail::applied_cell().store(true, std::memory_order_release);
 }
 
@@ -231,7 +277,34 @@ inline void controller_recipe_mark_applied(ControllerMode mode, std::uint32_t co
         controller_recipe_detail::mode_cell().load(std::memory_order_relaxed));
     out.concurrency = controller_recipe_detail::concurrency_cell().load(std::memory_order_relaxed);
     out.max_context = controller_recipe_detail::context_cell().load(std::memory_order_relaxed);
+    out.prefill_chunk = controller_recipe_detail::prefill_chunk_cell().load(std::memory_order_relaxed);
+    out.expert_cache_mb =
+        controller_recipe_detail::expert_cache_cell().load(std::memory_order_relaxed);
+    out.qsa_stream_slots =
+        controller_recipe_detail::stream_slots_cell().load(std::memory_order_relaxed);
+    out.state_image_slots =
+        controller_recipe_detail::state_images_cell().load(std::memory_order_relaxed);
+    out.allow_big_prefill_chunk =
+        controller_recipe_detail::allow_big_cell().load(std::memory_order_relaxed);
+    out.auto_safe = controller_recipe_detail::auto_safe_cell().load(std::memory_order_relaxed);
     return out;
+}
+
+// The actual startup profile: the pure profile from (mode, concurrency), with the auto-safe
+// free-memory adjustments that were applied at startup (recorded above) laid over it. Used by
+// /control/state.recipe so startup_env_defaults/restart_required describe what really ran.
+[[nodiscard]] inline ControllerRecipeProfile
+controller_recipe_startup_profile(const ControllerRecipeStartup& startup) noexcept {
+    ControllerRecipeProfile profile = controller_recipe_profile(startup.mode, startup.concurrency);
+    if (startup.prefill_chunk != 0) {
+        profile.prefill_chunk = startup.prefill_chunk;
+        profile.expert_cache_mb = startup.expert_cache_mb;
+        profile.qsa_stream_slots = startup.qsa_stream_slots;
+        profile.state_image_slots = startup.state_image_slots;
+        profile.allow_big_prefill_chunk = startup.allow_big_prefill_chunk;
+    }
+    profile.auto_safe = startup.auto_safe;
+    return profile;
 }
 
 // Live answer for scheduler.h: 0 means "not a gated, applied scene; stock default 1". It reads

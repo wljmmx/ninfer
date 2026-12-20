@@ -49,7 +49,7 @@ Json recipe_control_json(const Engine::ControllerControlState& control) {
     }
 
     const ControllerMode active = controller_mode();
-    const auto startup_profile = controller_recipe_profile(startup.mode, startup.concurrency);
+    const auto startup_profile = controller_recipe_startup_profile(startup);
     const auto active_profile = controller_recipe_profile(active, startup.concurrency);
     const auto residency = controller_residency_policy(active);
     std::uint32_t live_quantum = active_profile.lane_quantum;
@@ -62,6 +62,8 @@ Json recipe_control_json(const Engine::ControllerControlState& control) {
     }
 
     out["profile"] = startup_profile.name;
+    out["auto_safe"] = startup.auto_safe;
+    out["prefill_chunk"] = startup_profile.prefill_chunk;
     out["concurrency"] = startup.concurrency;
     out["max_context"] = startup.max_context;
     out["startup_mode"] = controller_mode_name(startup.mode);
