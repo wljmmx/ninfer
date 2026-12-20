@@ -6941,6 +6941,9 @@ wall **352.25 s，aggregate 5,944，8/8**（比 baseline diag 342.83 s / 6,107 �
 - `k3_c8_262k_q8_clean`（仅 recipe + Q=8、无 diag env）那次启动 `free_after_mib=461.7` →
   WDDM slow state，wall 400.56 s / 5,227（基线桶也塌），**不作性能证据**；同 exe 的
   `k3_c8_262k_q8_fix_ev`（free_after 510.5）323.39 s 与 k3_qsa11 的 323.26 s 才是有效数据。
+  之后重跑 `k3_c8_262k_q8_clean2`（free_after_mib=567.3，健康）在用户要求暂停/重启电脑时被
+  中断（~313 s，只有 lane 2/3 先完成，无 wave），没有 clean wall；**Q=8 的最终性能数字是上面
+  带 diag env 的 323.39 s / 6,474 tok/s**，clean 复测留重启后。
   strict state8/slots65536 仍留内存恢复后复测（本轮未跑）。
 
 ### (5) 正确性 / 门禁（k3_qsa12，默认 env）
