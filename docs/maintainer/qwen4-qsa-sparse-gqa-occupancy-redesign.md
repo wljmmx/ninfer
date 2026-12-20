@@ -5040,3 +5040,143 @@ KV_AUTO_LANE_TOKENS=262144, HOST_LEG_GRAPH=1, PREFILL_HOST_FULL/FAST_SET/FAST_SE
 
 (Conclusion: C=8/262k decode is ~29 tok/s per lane active; aggregate average across the tail ~112, steady-state estimate ~236.
 The former does not meet 150-180 per lane; the latter exceeds it. Need user confirmation of per-lane vs aggregate acceptance.)
+
+## 161. 2026-12-20 09:35 C=8/262k decode 稳态 profile：33 ms = ~12 ms host（QSA 全可见前缀重 pin）+ ~21 ms GPU（MoE groupwise_int 主导）；env-gated 增量 pin 把 host_submit 12.7→0.5-1.0 ms，per-lane 28.8-30.4→37.3-38.6 tok/s
+
+结论：33 ms/token 不是 QSA/attention 热点，也不是 kernel launch idle。`[tphase]` 显示 cudaGraph replay 前
+host 花了 11.6-14.7 ms，**全部是 decode.cpp 里 QSA host-tier `pin_blocks` 的全可见前缀 union 重建**
+（10 层 × 8 行 × 65,536 blocks = 5.24 M 个 id，每 token 重做一遍；旧路径每轮调 `pin_blocks(rows*visible)`）。
+GPU 侧 21-26 ms，其中 **`moe_cuda::groupwise_int::token_gate_up/down` 占 kernel busy 的 ~73%**（nsys
+trace 均值 20.45 ms；42 ms 的 nsys 膨胀 span 里 27.96 ms busy），QSA 全家桶只占 ~2.7 ms（~9.6%），
+q8/q5/bf16 线性 ~3.8 ms，GDN recurrent+control ~0.84 ms，其余 <0.2 ms；kernel 间最大 gap 中位 0.95 ms。
+新 env `NINFER_HL_PIN_INCREMENTAL=1` 记住每 (layer, table_row) 已 pin 的最长可见前缀、只 pin 新尾巴；
+default off 不变。C=8/262k max_new=128：`[tphase]` launch **11.6-14.7→0.03-0.07 ms**，host_submit
+**12.3-15.6→0.4-1.0 ms**，round 33→~26 ms；server per-request decode **28.8-30.4→37.3-38.6 tok/s**
+（decodehost 1.5 s→103-310 ms）。24-id/PPL golden、C=1/C=8 4k greedy outcome pool 全过。
+离 150/lane 仍差 ~4×：现在 GPU（尤其 MoE 权重流）是 95% 的时间，下面给出 gap 与下一步。
+
+### (1) profile 方法 / 数据
+
+`prof2_c8_262k_mn128`：§160 严格 recipe（lanes8, chars875000, max_new128, max_context262144,
+max_concurrency8, prefill-chunk1024, slots65536/ec16000/group0=2048/queue4000/window524288/GUARD+SAFE/
+BATCH8/state8/active8/KV_AUTO_LANE_TOKENS=262144/PREFILL_HOST_FULL/FAST_SET/FAST_SET_STATIC/ENSURE_SKIP_RESID/
+PLE_PREFETCH=0/QSA_REFINE_SPLIT=16/...，无 `--wddm-evictable-budget`）+ 诊断 `NINFER_STAGE_TIMING=1
+NINFER_TOKEN_PHASE=1 NINFER_HOST_ROUTE_PROBE=1`，仅把 `NINFER_QSA_STREAM_SLOTS` 65536→**49152**。
+后者是 nsys 的 CUDA context 多占 ~170 MiB device memory 的代价：slots65536 时本次 nsys 试跑
+`free_after_mib=112.7`、`WARN 1.93 MiB free`，prefill 在 pass 41 后从 ~5k 掉到 **409 tok/s**（WDDM
+压力，不是 kernel 变慢）；49152 时 `free_after_mib=448.5`，prefill 全程 5.5-7 k。slots 对 decode 路径
+（8×(512+1)=4104≪49152）无影响，只让 deep prefill（visible_blocks>49152）走 demand。
+nsys：`nsys profile --start-later=true --session-new=… --trace=cuda,nvtx --cuda-graph-trace=node`
+（`.temp/decode262/wave_nsys.py`）；看到第一条 `[stage]` 后 5.5 s 执行 `nsys start`，3.5 s 后
+`nsys stop`，只抓 decode 尾巴（app 正常跑完：wall 389.07 s，8/8）。
+trace：89 个 `decode.ordinary_round` NVTX（payload=lanes.size()）= 68 个 batch-8 稳态轮 + 7..1 的尾部收尾；
+steady=这 68 轮。
+
+| nsys trace（68 轮 batch8，均值 ms/round） | ms | 次数 | 备注 |
+|---|---:|---:|---|
+| `moe_cuda::groupwise_int::token_gate_up/down` | **20.451** | 80 | 73% busy；单次 52 µs-810 µs，逐层差 10× |
+| q8_a16_sliced_k_mma | 1.826 | 170 | GDN proj / QSA seg 等 |
+| q5_rowsplit_gemm_simt | 1.210 | 31 | |
+| qsa::（未归类的 3/层） | 0.971 | 30 | indexer_blocked/其它 |
+| qsa::sparse_gqa_mma | 0.892 | 10 | 262k 只比 4k 的 0.54 多一点 |
+| gated_delta_net::recurrent_batch_update | 0.734 | 30 | |
+| hc::mix::up_mma_mix / bf16_a16_mma | 0.555 / 0.541 | 81 / 81 | |
+| moe_cuda::routing | 0.311 | 80 | |
+| qsa::indexer_score_mma | 0.257 | 10 | |
+| qsa::indexer_finish/partition/prepare/refine_score/refine_select/merge | 0.119/0.115/0.105/0.104/0.076/0.030 | 10 each | 3 层 refine 的 split16 |
+| gdn_control::mma / hc::norm / bf16_sliced / bf16_split_k_reduce | 0.102/0.177/0.112/0.087 | | |
+| silu_and_mul / scaled_add / rmsnorm / sampling / ple | 0.049/0.046/0.041/<0.02 | | |
+
+汇总（68 轮）：round span 中位 **42.26 ms**（p10 33.64 / p90 51.73）；kernel busy 中位 **27.96 ms**
+（p10 19.28 / p90 39.23）；first→last kernel 中位 29.01 ms；单轮最大 kernel 间 gap 中位 0.95 ms。
+busy/span 的差基本就是 host_submit（见下）。nsys 对 kernel 有 ~1.3-1.4× 膨胀（比 §160 干净 33 ms），
+所以引用占比，不把这些绝对值当作干净时间。
+
+[stage]/[tphase] 同一次 run 的稳态窗口（8 轮均）：
+`host_submit=12.3-15.6 ms, gpu_span=41.0-51.7 ms, wait=19.0-38.7 ms`，
+`[tphase] outside≈0.2 | ple=0.3-1.1 | **launch=11.6-14.7** | sync=19-38.7 | book=0.04 | round=32.9-51.9`。
+§160 干净基线 per-request decode 28.8-30.4 tok/s = `decodehost 1.5 s + decodewait 2.7-2.9 s` / 128 ≈ 33 ms，
+⇒ **~12 ms host + ~21 ms GPU**。`launch` 就是 decode.cpp 第 802 行那段 QSA 预 pin：
+`rows × visible_blocks × layers` = 8 × 65,536 × 10 = **5.24 M** 条目/token（每层 `pins.clear()` 重建
+一遍 row-major union，再 `pin_blocks` 两遍扫描）；它们早已在上一 token 被 pin 过，纯重复记账。
+
+`NINFER_HOST_ROUTE_PROBE` 这次 `host=0 total=0`：probe 在 ggml 的 grouped/CPU-half kernel 里，captured
+resident host-leg 走的是 `token_gate_up/down`（`IndexedExpertMatrix::resolve`，有 host_flags 分支）而
+没有插 probe，所以本轮**没有**直接测到 host alias 的 route 占比。能说的：`token_gate_up` 单次
+52-810 µs、逐层 10× 差异（4k batch7 也一样：16.57 ms），**不是 262k 特有**、不是 QSA。有 host alias
+(79/256 experts/bank 在 host 侧) 这个已知机制 + `expert_base` 走 host 指针，但 device 权重的读取量本身
+（64 routes × 1.75 MB/layer）也已经是 ~4.4 GB/round → 200-300 GB/s 的有效带宽。要分开这两者下一步用
+ncu 的 `lts__t_sectors_aperture_sysmem_op_read`（§1 的用法）在 token_gate_up 上量一次；本轮没做。
+`qsa::sparse_gqa_mma` 0.892 ms 说明 "262k attention 变慢" 不是当前主因（262k vs 4k 只 +0.35 ms）。
+
+### (2) 优化：`NINFER_HL_PIN_INCREMENTAL=1`（decode.cpp，default unset 逐字节不变）
+
+- 只改 decode.cpp 的 QSA pre-pin 块（`qsa_pin_host_leg || qsa_pin_single_lane`，且 `executable != nullptr`）；
+  **没动 expert_stream.cpp / host_expert_residency.h**；QSA/prefill 内核未改；默认路径不变。
+- 条件（不满足自动走旧路径）：每个 tiered layer 的 `host_tier->window_blocks() >= n_blocks()`
+  （本 recipe window=524288==n_blocks，全 block table 都在窗口里）、`blocks_per_row>0`、
+  `table_rows>0`、当前 row 的 `table_row<table_rows`、`visible_blocks<=blocks_per_row`。
+- 静态状态：`(QsaStreamRuntime*, per-layer host_tier*)` + `prefix[layer][table_row]`（已 pin 的最长可见
+  前缀，uint64）；owner/tier 变就重建。每步：每个 row 若 `visible_blocks > prefix[tr]`，只把
+  `[prefix[tr], visible_blocks)` 的 `tr*blocks_per_row+block` 压进 pins，并推进 prefix；`pin_blocks(delta)`。
+- bit-exact 论证：window>=n_blocks ⇒ 任何时刻 `pinned_count+new_needed<=n_blocks=window` ⇒ `pin_blocks`
+  的驱逐分支（`new_needed>free_slots`）不可达 ⇒ 已 pin 的 block 永不失效。旧路径这一轮把整个 union
+  重新 pin 一遍，slot table 结果与新路径（按 delta 追加）相同：同一 (row,block) 分到同一个 slot，
+  窗口内容（含 prefill 写过的 block）不变，kernel 参数/读取地址/累加顺序全同。唯一差别是旧路径会把
+  `slot_guard_` epoch 刷新到所有可见 slot，而 epoch 只在驱逐分支被读，该分支由上不可达。
+  fallback 条件不满足时原样走旧 union 路径（window<n_blocks 的默认 32768 配置即此）。
+- 首步/新 lane：prefix 从 0 起，第一次为某 lane pin 其 65k prefix（~全量一次，和旧路径首轮一样），后续
+  只 pin 每个 token 新增的 ~0-2 blocks/row。
+
+### (3) 实测
+
+`pinD_c8_262k_mn128`：严格 recipe + STAGE_TIMING+TOKEN_PHASE + `NINFER_HL_PIN_INCREMENTAL=1`
++ `NINFER_QSA_STREAM_SLOTS=49152`（与 profile 同一个内存调整；slots49152 使 deep prefill 走 demand，
+prefill 5.31-5.67 k 比严格 5.48-5.88 k 慢 ~5%，wall 382.85 s）。8/8 ok；TTFT 6m14.5-6m19.3。
+
+| 指标 | §160 基线（严格 recipe，干净） | pinD（+INCREMENTAL，slots49152） |
+|---|---:|---:|
+| server per-request decode | 28.8-30.4 tok/s | **37.3-38.6 tok/s**（+29%） |
+| decodehost / req / 128 | 1.5 s | **103-310 ms**（首 req 310 ms = 首 pin ramp） |
+| decodewait / req | 2.7-2.9 s | 3.1-3.3 s |
+| [stage] host_submit（稳态 8 轮均） | 12.3-12.7 ms（mn64） | **0.4-1.0 ms** |
+| [tphase] launch（稳态 8 轮均） | 11.6-14.7 ms（prof2） | **0.03-0.07 ms** |
+| [tphase] round（稳态） | 33 ms（干净等价） | 19.8-24.8 ms（窗口均值 ~26 ms） |
+
+- 前两个 8 轮窗口仍是 host_submit 14.4/11.5 ms：那是 8 个 lane 陆续 TTFT 时的首 pin（每 lane 一次 65k
+  前缀）+ prefill/decode 交错（`outside` 46978 ms 的第一窗口），之后降到 0.4-1.0 ms。
+- 结论：host 这 12 ms 在稳态被打掉；**剩余 ~25 ms 几乎全是 GPU**（decodewait 3.1-3.3 s/128≈24-26 ms），
+  按 nsys 占比：MoE groupwise ~15 ms、QSA ~2 ms、q8/q5/bf16 线性 ~3 ms、GDN ~0.8 ms、其它/间隙 ~2 ms。
+  per-lane 150（6.7 ms/token）需要 GPU 再除以 ~4：首先得解 MoE token kernel 的权重流（host alias? /
+  重复 route 读 / 有效带宽 200-300 GB/s）——留给下一轮（ncu sysmem counter 定位 + 候选：batch8 下
+  启用按 expert 分组的 token 遍历/去重 route，注意必须保 merge 顺序；或把 host 侧权重访问改成更大
+  粒度；不能动 placement）。
+- 4k 对照：`prof_4k_mn128`（nsys，4k chars，batch7 91 轮）round span 25.22 ms / busy 23.06 /
+  groupwise 16.57 ms，与 262k 的 MoE 同量级 ⇒ MoE 的 batch≥7 成本不是长上下文带来的；
+  QSA 的 262k 增量只有 ~1.6 ms（sparse_gqa 0.543→0.892 + indexer/prepare 等）。
+- 本轮 4k/128 的 A/B 单独看会被环境噪声淹没（两次顺序相反：base 8.76 s vs incr 6.46 s，再
+  incr 8.80 s vs base 7.82 s）；**不要**拿 4k wall 的数字说事，稳态看 [stage] host_submit 与 262k。
+
+### (4) 正确性门禁（本轮 build）
+
+- 24-id（no env，ninfer.exe）：`760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18` = golden（`gate_24id.log`）。
+- PPL（no env，ninfer-perplexity.exe）：`overall 1441 0.161607 1.175399` = golden（`gate_ppl.log`）。
+- C=1 4k/64 · 严格 recipe（graph）· `gate_c1_4k64_base` sha `4bc1b213d8d8…`、`gate_c1_4k64_incr`（env on）sha `839c71ae593b…`；两者都在 §157 记录的同一 base recipe 的两个既有 outcome（4bc1b213/839c71ae）里（greedy 的 run-to-run 多 outcome 依旧，不是新 env 引入）。
+- C=8 4k/24 · seed1..8 · 严格 recipe · graph：base `83349930 fa7111e2 e553f35f 8cc31ed0 2bed1a55 0a5b4563 83349930 83349930`；incr `83349930 fa7111e2 95327eb9 8cc31ed0 2bed1a55 1f6d7d83 83349930 83349930`；8/8 两臂都过，均落在 §154 的 C=8 outcome 池内（95327eb9/1f6d7d83 是 C=1 baseline 的既有 outcome；e553f35f 是 base 臂本轮的新 hash，文内已记录）。多 lane 没有 garbage/失败。
+- 注：C=1 4k/64 也不是严格确定（同一 base recipe 历史上出 4bc1b213 和 839c71ae 两者），所以门禁口径沿用
+  文内的 outcome pool；增量 pin 的 bit-exact 依据是 (2) 的窗口/驱逐论证 + 本组 outcome 无新类别。
+
+### (5) 复现 / 文件
+
+- profile：`python .temp\decode262\wave_nsys.py --name prof2_c8_262k_mn128 --port 14323 --lanes 8
+  --chars 875000 --max-new 128 --nsys --post-start-delay 5.5 --capture-seconds 3.5
+  --env NINFER_STAGE_TIMING=1 --env NINFER_TOKEN_PHASE=1 --env NINFER_HOST_ROUTE_PROBE=1
+  --env NINFER_QSA_STREAM_SLOTS=49152` → `.nsys-rep` / `.sqlite`（`analyze.py` 看 family）。
+- 验证：同上 `--name pinD_c8_262k_mn128 --port 14342 --env NINFER_HL_PIN_INCREMENTAL=1
+  --env NINFER_QSA_STREAM_SLOTS=49152`（没有 `--nsys`）→ wall 382.85 s，decode 37.3-38.6。
+- gates：`python .temp\decode262\gates.py 24|ppl`；4k gate 用 wave_nsys（无 nsys）。
+- 本轮 commit 只含 `decode.cpp` 的 `NINFER_HL_PIN_INCREMENTAL` 与本文档 §161。临时脚本/日志在
+  `.temp/decode262/`（未跟踪）。
+- 遗留：GUI/环境 device memory 基线从 ~958→1080 MiB（WDDM），strict recipe 的 slots65536 现在
+  `free_after≈179 MiB` → 262k prefill 会被 WDDM 拖到 1.6k（已实测），所以本轮验证用 slots49152；
+  要约 150/lane 需解 MoE（ncu 分 host/device + 候选 kernel 优化），与 QSA/attention 无关。

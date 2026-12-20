@@ -804,25 +804,132 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             if (stream_runtime != nullptr && stream_runtime->enabled()) {
                 const std::size_t rows = qsa_pin_host_leg ? lanes.size() : std::size_t{1};
                 const std::int64_t per_row = stream_runtime->blocks_per_row();
-                std::vector<std::uint64_t> pins;
-                for (std::uint32_t index = 0; index < stream_runtime->layers(); ++index) {
-                    auto& layer = stream_runtime->layer(index);
-                    if (!layer.tiered()) { continue; }
-                    pins.clear();
-                    for (std::size_t row = 0; row < rows; ++row) {
+                // NINFER_HL_PIN_INCREMENTAL=1 (default off): the captured host-leg step re-pinned
+                // every visible block of every row on every token. When the pinned window holds the
+                // whole block table (window_blocks >= n_blocks) pin_blocks() can never evict a
+                // pinned block, so a row's pinned visible prefix only grows: remember that prefix per
+                // layer/table row and pin only its new tail. This removes the O(rows*visible) union
+                // build + two scan passes per layer that at 8x262k costs ~12 ms of a 33 ms token and
+                // adds no slots (the full prefix was already pinned on the previous step).
+                static const bool pin_incremental = [] {
+                    const char* value = std::getenv("NINFER_HL_PIN_INCREMENTAL");
+                    if (value == nullptr || value[0] == '\0') { return false; }
+                    char* end = nullptr;
+                    const long parsed = std::strtol(value, &end, 10);
+                    return end != value && parsed != 0;
+                }();
+                const std::uint64_t table_rows = stream_runtime->table_rows();
+                bool incremental = pin_incremental && per_row > 0 && table_rows > 0;
+                if (incremental) {
+                    for (std::uint32_t index = 0; index < stream_runtime->layers(); ++index) {
+                        auto& layer = stream_runtime->layer(index);
+                        if (!layer.tiered()) { continue; }
+                        if (layer.host_tier->window_blocks() <
+                            static_cast<std::uint64_t>(stream_runtime->n_blocks())) {
+                            incremental = false;
+                            break;
+                        }
+                    }
+                }
+                if (incremental) {
+                    for (std::size_t row = 0; row < rows && incremental; ++row) {
                         const int position = ordinary_host_ingress->cache_positions[row];
                         const int table_row = ordinary_host_ingress->text_kv_table_rows[row];
                         if (position < 0 || table_row < 0) { continue; }
+                        if (static_cast<std::uint64_t>(table_row) >= table_rows) {
+                            incremental = false;
+                            break;
+                        }
                         const std::uint64_t visible_blocks =
                             (static_cast<std::uint64_t>(position) + 1 + 3) / 4;
-                        for (std::uint64_t block = 0; block < visible_blocks; ++block) {
-                            pins.push_back(static_cast<std::uint64_t>(table_row) *
-                                               static_cast<std::uint64_t>(per_row) +
-                                           block);
+                        if (visible_blocks > static_cast<std::uint64_t>(per_row)) {
+                            incremental = false;
                         }
                     }
-                    if (!pins.empty()) {
-                        layer.host_tier->pin_blocks(pins.data(), pins.size(), device.stream);
+                }
+                if (incremental) {
+                    struct PinPrefixState {
+                        const void* owner = nullptr;
+                        std::vector<const void*> tiers;
+                        std::vector<std::vector<std::uint64_t>> prefix;
+                    };
+                    static PinPrefixState pin_prefix_state;
+                    const std::uint32_t layers = stream_runtime->layers();
+                    bool shape_ok =
+                        pin_prefix_state.owner == stream_runtime &&
+                        pin_prefix_state.tiers.size() == static_cast<std::size_t>(layers);
+                    if (shape_ok) {
+                        for (std::uint32_t index = 0; index < layers; ++index) {
+                            auto& layer = stream_runtime->layer(index);
+                            if (layer.tiered() &&
+                                pin_prefix_state.tiers[index] != layer.host_tier.get()) {
+                                shape_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!shape_ok) {
+                        pin_prefix_state.owner = stream_runtime;
+                        pin_prefix_state.tiers.assign(layers, nullptr);
+                        pin_prefix_state.prefix.assign(layers, {});
+                        for (std::uint32_t index = 0; index < layers; ++index) {
+                            auto& layer = stream_runtime->layer(index);
+                            if (layer.tiered()) {
+                                pin_prefix_state.tiers[index] = layer.host_tier.get();
+                                pin_prefix_state.prefix[index].assign(table_rows, 0);
+                            }
+                        }
+                    }
+                    std::vector<std::uint64_t> pins;
+                    for (std::uint32_t index = 0; index < layers; ++index) {
+                        auto& layer = stream_runtime->layer(index);
+                        if (!layer.tiered()) { continue; }
+                        auto& prefix = pin_prefix_state.prefix[index];
+                        pins.clear();
+                        for (std::size_t row = 0; row < rows; ++row) {
+                            const int position = ordinary_host_ingress->cache_positions[row];
+                            const int table_row =
+                                ordinary_host_ingress->text_kv_table_rows[row];
+                            if (position < 0 || table_row < 0) { continue; }
+                            const std::uint64_t visible_blocks =
+                                (static_cast<std::uint64_t>(position) + 1 + 3) / 4;
+                            const auto tr = static_cast<std::size_t>(table_row);
+                            if (visible_blocks > prefix[tr]) {
+                                for (std::uint64_t block = prefix[tr]; block < visible_blocks;
+                                     ++block) {
+                                    pins.push_back(static_cast<std::uint64_t>(table_row) *
+                                                       static_cast<std::uint64_t>(per_row) +
+                                                   block);
+                                }
+                                prefix[tr] = visible_blocks;
+                            }
+                        }
+                        if (!pins.empty()) {
+                            layer.host_tier->pin_blocks(pins.data(), pins.size(), device.stream);
+                        }
+                    }
+                } else {
+                    std::vector<std::uint64_t> pins;
+                    for (std::uint32_t index = 0; index < stream_runtime->layers(); ++index) {
+                        auto& layer = stream_runtime->layer(index);
+                        if (!layer.tiered()) { continue; }
+                        pins.clear();
+                        for (std::size_t row = 0; row < rows; ++row) {
+                            const int position = ordinary_host_ingress->cache_positions[row];
+                            const int table_row =
+                                ordinary_host_ingress->text_kv_table_rows[row];
+                            if (position < 0 || table_row < 0) { continue; }
+                            const std::uint64_t visible_blocks =
+                                (static_cast<std::uint64_t>(position) + 1 + 3) / 4;
+                            for (std::uint64_t block = 0; block < visible_blocks; ++block) {
+                                pins.push_back(static_cast<std::uint64_t>(table_row) *
+                                                   static_cast<std::uint64_t>(per_row) +
+                                               block);
+                            }
+                        }
+                        if (!pins.empty()) {
+                            layer.host_tier->pin_blocks(pins.data(), pins.size(), device.stream);
+                        }
                     }
                 }
             }
