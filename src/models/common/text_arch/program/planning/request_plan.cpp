@@ -127,16 +127,11 @@ RequestBasePlan ProgramImpl::plan_request(PreparedPromptData&& prompt,
             adapter.loaded(), active_passes, adapter.cd_omega, adapter.cd_thinking,
             adapter.think_start_id, adapter.think_end_id);
     }
-    // FAIL-SAFE (temporary until loop pass >= 1 KV/state are captured and restored by checkpoints):
-    // a looped T>=2 checkpoint carries only pass 0's KV and state, so resuming it produced wrong
-    // T=2 output (measured: cold T2=efe5 / cached-hit T2=c189=cached T1 for the same prompt).
-    // Until loop-c8 lands the per-pass checkpoint content, T>=2 requests neither publish nor reuse
-    // any prefix cache: cold prefill is deterministic and matches the control-plane path. The
-    // opt-in env exists only to verify the eventual fix; it is not a supported configuration.
-    const bool loop_prefix_cache_safe =
-        base->loop_key < 2 || std::getenv("NINFER_LOOP_UNSAFE_PREFIX_REUSE") != nullptr;
-    base->allow_prefix_reuse = options.allow_prefix_reuse && prompt.identity.reusable &&
-                               loop_prefix_cache_safe;
+    // Loop A: local checkpoints carry pass>=1 KV (KVHistory-owned addresses) plus the streamed-QSA
+    // rows of every active pass, and bind restores them with a cold residency map. T>=2 prefix
+    // reuse is therefore the default, keyed by the Strata loop key so T1/T2 never share a record.
+    // External LMCache/third-tier payloads still carry pass 0 only and refuse T>=2 (cold miss).
+    base->allow_prefix_reuse = options.allow_prefix_reuse && prompt.identity.reusable;
     base->summary.publish_continuation =
         base->allow_prefix_reuse && context_cache.enabled;
     if (std::getenv("NINFER_PUBLISH_PROBE") != nullptr) {

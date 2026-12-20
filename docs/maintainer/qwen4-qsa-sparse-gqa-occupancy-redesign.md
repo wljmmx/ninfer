@@ -8656,3 +8656,62 @@ SharedPrefix）被丢掉 → engine 从不 publish 6008 → LMCache 只有 finis
 - 未做：graph/eager 分别复测（本轮均默认 graph 设置）、更长 greedy hash、WAL sidecar 持久化
   （WAL v2 仍不写 sidecar；replay 后 restore 按 miss 拒绝，不会错）。`NINFER_TIER_PLE` 默认仍 off，
   仅在显式 env 下才用这套 sidecar/降级；默认路径 24-id/PPL 不变。
+
+## 199. 2026-12-21 01:35 loop-parity：A 完成 — loop pass>=1 KV 归 KVHistory/本地 checkpoint + streamed-QSA 本地 sidecar；T2 同 depth hit 默认启用，graph/eager 无 env 均 43/43
+
+**范围/结论。** 先落路线 (i)：pass>=1 KV 地址不再 engine/lane-owned，而是像 pass 0 一样属于
+`KVHistory`/checkpoint；同时补上 streamed-QSA row 的本地 sidecar 与 QSA per-slot tail。临时
+`NINFER_LOOP_UNSAFE_PREFIX_REUSE` fail-safe **已删除**（src 里 grep 为 0）。本地 checkpoint 的 T>=2
+prefix reuse 默认开启（`allow_prefix_reuse` 只看 options/identity）；外部 LMCache/第三层 payload 仍只有
+pass 0，T>=2 **安全 miss**（`tier_open` 对 loop_key>=2 直接拒绝；`restore_from_cache` 对 loop_key>=2
+无条件不 fetch；两者均不报错成 500）。
+
+**实现（commit `0a3a2b594` WIP + `eaeef973a` sidecar；本段移除 fail-safe 的改动见后续 commit）。**
+- `KVHistory::loop_passes` 现在是唯一 owner。`SequenceKVBundle`/`ContextTransaction` 增加 loop 向量；
+  `start_binding` 分配/借用（borrow 沿用源 history 的 pass handles）并把 `loop_passes` 放进
+  `reserved_kv`/`binding_history`；`prepare_binding` 对每个 pass 做 activation / prefix-fork /
+  active-prefix-view（row = lane + pass*max_concurrency）；`complete_binding` 逐 pass commit
+  view/fork/activation，borrow 时逐 pass `prepare_writable`；`abort_context` 逐 pass unwind。
+  预算/缺页统计按 (1+pass数) 计；`source.kv->loop_passes` 缺失时 `checkpoint_matches` 当作 miss。
+- `request_plan` 的 reserve/settle、`sequence` 的 `ensure_mapped_to_tokens`、release 时的
+  deactivation、`pause::detach_checkpoint`/`prepare_backup`、`refresh_history_requirements`、
+  `checkpoint_releasable`、三个 `kv_address_named_*`（sequence/checkpoint/transaction）全部按
+  `history->loop_passes` 镜像；`KVHistory` 析构已有 end_address。共享前缀 capture 为每个 pass 建
+  新地址 + `prepare_active_prefix_view` + tail copy，publish 时 commit views。
+- 本地 QSA tail：capture（publish_capture 与 pause detach）保存 source slot 的 `qsa_tail` 到
+  `CheckpointState::qsa_tail`；bind 的 host transfer 分支、device-resident 分支、split_state 分支
+  都写回目标/pending slot。
+- **T1-after-T2 根因（关键）**：不是 StateImage/KV 页/qsa tail 被 T2 改坏（probe: host state hash
+  `83d842001f1f09c7`、KV page hash、qsa_hash `3b2ccecb66f2d1ba` 在 T2 前后完全相同），而是
+  **streamed-QSA 的 row0 host blocks + index planes 不在本地 checkpoint 里**：T2 的 looped coda
+  覆写 row0 后，T1 cache hit 仍从 row0 读到 T2 值（4a66→83349930）。现 `CheckpointState` 新增
+  `local_qsa_stream`（`LocalQsaStreamSidecar`，blocks = ceil(frontier/4)，每 active pass 一行
+  host K/V blocks + index planes；capture/shared-prefix/pause 都保存）；bind 在 pass 行已绑定后
+  逐 row `copy_checkpoint_row_kv_from`/`copy_checkpoint_row_index_from`，并调用
+  `QsaStreamRuntime::reset_replay_state` 把 device residency map 冷掉，让 suffix prefill 从恢复的
+  host blocks 重传（否则 map 仍指向 T2 写的 slot，输出仍是 83349930）。仅 loop adapter loaded 时
+  新增这条本地 sidecar，stock 路径不变。
+- 仍保留 `loop_reset_extra_pass_state` 冷 reset；状态镜像的并行限制见下。
+
+**实测（C1，4000 chars，max-new 24/8/160，graph+eager，完整 harness `run_loop_parity.py --t2-cache`）。**
+- A5 graph + `NINFER_LOOP_UNSAFE_PREFIX_REUSE=1`（修好 sidecar 后、仍 fail-safe）：**43/43 PASS**，
+  `loop_parity_c1_graph_4k_A5.json`。A6 eager 同 env：**43/43 PASS**，`..._eager_4k_A6.json`。
+- 移除 fail-safe 后 **无任何诊断 env**：A7 graph **43/43 PASS**，`..._graph_4k_A7_noenv.json`；
+  A8 eager **43/43 PASS**，`..._eager_4k_A8_noenv.json`。两轮均无 `NINFER_LOOP_UNSAFE_PREFIX_REUSE`。
+- T1 是 stock outcome 子集（按同 prompt/max_new 的 stock 冷+至少 5 次 warm 取样）：P1/max24
+  loop={4a66773da0} stock={4a66773da0}；P3={c189d55a6f}；P4={4c49c3a11a}；P6={71d0e9e0fd}。
+  **T1 warm-after-T2 已回到 4a66773da0（83349930 不再出现）**；diag `diag_t1_after_t2_f`:
+  before/after T2 的 3 次 T1 hit 全 4a66。
+- T2 同 depth cache：cold cached=0 → hit cached=1250/1245/1224/1237/1267 均 HTTP 200；
+  双向 miss（T1→T2 / T2→T1 首次均 cached=0）；LoopCD 默认 key/原 key hit、改 omega/thinking miss；
+  控制面 T1/T2 切换与 mixed 并发默认/explicit T1/T2 均通过。T2 hit 仍按已接受的多 outcome
+  验收（例如 `cache_t2_first`: cold 82189b9b9c / hit dcb2f3e2a9；`cache_t1_first` T2 cold
+  55f55d4008 / hit 946b4b361f；`cache_loopcd` cold efe5032c17 / hit 8092391e7f）。
+- 已做但不在本次 harness 的实测范围：LMCache/第三层 T2 restore 只验证了代码路径的拒绝 guard，
+  未做真实外部 cache roundtrip；外部是否仍 store T2 记录未改（key 带 loop_key，不会被 T1 命中）。
+- **未完成/已知限制（release 需诚实带上）**：pass>=1 的 **StateImage**（GDN linear state /
+  continuation hidden / 等）仍不在本地 checkpoint 里；T2 hit 依赖 base slot 之外的 extra-pass
+  state slot 未被别的 T2 cold 覆写（我们的顺序里 cold 后立即同 prompt hit 可行，但**先 T2 cold 一个
+  不同 prompt 再 T2 hit 旧 prompt** 可能读到 extra slot 的旧状态；没有做该交叉序列的确定性 gate）。
+  shared-prefix capture 的 `local_qsa_stream` 只在 capture 时对当前 active rows 取样；没有测
+  max-concurrency>1 / 262k 本地 loop T2 / 跨 lane 并发。T2 的外部 LMCache/三层 cache 仍不完整。

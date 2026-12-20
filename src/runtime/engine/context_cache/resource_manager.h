@@ -278,11 +278,10 @@ public:
     // the local pool has nothing; a miss, a malformed payload or an import that the layout refuses
     // all mean the same thing to the caller -- prefill as before.
     [[nodiscard]] std::optional<SourceChoice> restore_from_cache(Program& program, const Base& base) {
-        // FAIL-SAFE (temporary until checkpoint content carries loop pass >= 1 KV/state): a
-        // looped checkpoint's bytes cover pass 0 only. T>=2 requests therefore never restore an
-        // external (LMCache) checkpoint; cold prefill is the correct answer. Same opt-in env as
-        // request_plan.cpp, only for verifying loop-c8's eventual per-pass payload.
-        if (base.loop_key() >= 2 && std::getenv("NINFER_LOOP_UNSAFE_PREFIX_REUSE") == nullptr) {
+        // Loop A: local checkpoints carry per-pass KV/streamed-QSA rows; external LMCache byte
+        // records still carry pass 0 only. A T>=2 request therefore never restores an external
+        // checkpoint (safe miss, cold prefill); its local checkpoints remain reusable.
+        if (base.loop_key() >= 2) {
             return std::nullopt;
         }
         const auto tokens = base.prompt_tokens();
