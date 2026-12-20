@@ -5374,6 +5374,153 @@ run：`bench_mutex.py python .temp/moekern/wave_plain.py --name val262_fast --la
   Paths 4→8；单独 Paths=8 1 次 run 偏慢）；(c) 4k 稳态 batch 要等 graph 覆盖/更好的固定 batch 配方
   才能稳定测；(d) strict slots65536 final。
 
+## 163. 2026-12-20 12:00 262k prefill：QSA resolver 单 CTA→并行 mark/claim + indexer window 64→256（env-gated，默认不变）→ C1 262k eager 40.0→36.94 s，prefill 6.52k→7.07k
+
+结论：§157/§158 剩下的 QSA GPU 里最大项不是 GQA kernel，而是 **QSA demand resolver 的单 CTA 串行**。
+`NINFER_QSA_RESOLVE_PARALLEL=1` 把 1M selected ids 的 mark pass 摊到多 CTA、用 1 个 claim CTA
+保持 CLOCK/排序语义后，C1 262k eager 在 slots49152 配方上 41.45→38.53 s（−2.92 s）；再开
+`NINFER_QSA_INDEX_WINDOW=256`（indexer window 64→256，launch 96→24/layer）→37.77 s；用 C=1 本来就
+只需要 1 张的 `NINFER_STATE_IMAGE_DEVICE_SLOTS=1`（省 ~430 MiB device，恢复 slots65536 单组 +
+free_after≈705 MiB，避开当前环境的 WDDM slow state）并把 strict 配方其余项保持原样，最终
+**36.94 s / TTFT 36.8 s / prefill 7.07k tok/s**（`k3_final_c1_262k`，build `k3_qsa5.exe`）。
+默认 env 全关时路径/数值不变；门禁 24-id、PPL、4k/64 greedy、C8 4k/24 outcome pool 全过。
+
+### (1) 本轮诊断：resolver 才是大项，GQA kernel 带宽已近上限
+
+§158 的 `[qsa-t]` deep chunk（slots65536、单组、旧单 CTA resolver）：prep 4.3 + idx 32.2 +
+gga 56.4 = **93.1 ms/chunk**（10 QSA layers）。本轮加 tier 事件（已有 `NINFER_QSA_TIER_TIMING`）与
+新 `NINFER_QSA_INDEX_TIMING`（诊断只读，env on 才多 sync）后的 deep 均值：
+
+| deep chunk 项 | 旧（§158 opt13） | 新（st1 配方，window256，refine_fast） |
+|---|---:|---:|
+| prep（10 层） | 4.3 | 4.3 |
+| indexer（10 层） | 32.2 | **33.1**（见下） |
+| resolve+upload（tier ru） | —（含在 gga 56.4 里） | **1.2** |
+| GQA kernel（tier gqa） | —（gga − resolve ≈34） | **34.0** |
+| QSA 合计 | 93.1 | **≈72.5** |
+
+- `kv_stream_resolve_qsa_serial` 的 QSA resolver 是 `<1 CTA, 256 threads>`，对 2048 queries ×
+  512 selected ids = 1,048,576 个 id 做 `atomicExch(seen_stamp, stamp)` + hit/miss 分类；单 SM
+  串行 ~2.2 ms/layer（旧 gga 56.4 − GQA≈34）。slots49152 时 group0=2048 先 overflow 一次再拆
+  1024+1024，同一 resolver 要扫约 2×ids，tier ru 高达 ~117 ms/chunk。
+- GQA kernel：2048 queries × 512 blocks × 2176 B ≈ **2.28 GB/layer**（rk4v4 streamed R0 单 KV
+  InPlace，16-key/1-warp/CTA），34 ms/chunk = 3.4 ms/layer ⇒ ~670 GB/s，已经接近显存有效带宽；
+  不是可简单再剪的项。
+- indexer deep（`NINFER_QSA_INDEX_TIMING`，每层均值，含事件 sync 开销）：window64：
+  coarse score 1.67 / partition 0.61 / finish 0.50；refine(split16) score 1.19 / select 0.06；
+  合计 4.03 ms/layer。window256：1.51 / 0.45 / 0.21；1.19 / 0.06；合计 **3.41 ms/layer**
+  （−0.62 ms/layer = −6.2 ms/chunk）。`NINFER_QSA_REFINE_FAST=1` 把 refine score 里每个候选
+  key row 的 int8 解码提到 4 个 query head 外面复用，refine score 1.19→**1.096** ms/layer
+  （−0.94 ms/chunk，小但 bit-exact）。
+- 旧 env 几何 A/B（slots49152，其余同 base，旧 exe 快照，墙钟仅相对）：`REFINE_SPLIT=1`（单 CTA
+  refine，prefill 2048 columns 本就占满）43.48 s vs base 43.12 s；`SINGLE_KV=0`（两 buffer Direct）
+  43.76 s；`GEOM=4`（32-key/2-warp）50.92 s；`SLICES=2`（Direct 两 slice）46.97 s——全部不如默认
+  streamed rk4v4 单 KV InPlace。新加 `NINFER_QSA_DOUBLE_KV=1`（两 buffer InPlace）39.36 s vs 37.2 s
+  baseline，同样回退（未进本 commit）。
+- `NINFER_EXPERT_CACHE_MB=15000` 空出内存的尝试：free_after 1318 MiB、可跑单组，但 ffn 从 ~5.2
+  →~6.0 ms/layer（丢 device experts），墙钟 42.0 s；不采用（也不动 EC 默认）。
+
+### (2) 改动（全部 env-gated，默认 off 逐字节同旧路径）
+
+- `qsa/kv_stream.h/.cu`：`NINFER_QSA_RESOLVE_PARALLEL=1`（默认关）时
+  `kv_stream_resolve_qsa_serial` 发两个 kernel：
+  1) `kv_stream_resolve_qsa_mark_kernel<<<grid,256>>>`：`grid=min(264, ceil(total_ids/2048))`
+     （`NINFER_QSA_RESOLVE_GRID` 可覆盖），grid-stride 覆盖全部 id + partial tail；仍然
+     `atomicExch(seen_stamp,id,stamp)` 只让 first-seen 线程记 hit/miss、`slot_stamp/ref`、
+     `miss_block`（global `atomicAdd` 记 absent），最后每 block 一次 `atomicAdd` 汇总 hits。
+  2) `kv_stream_resolve_qsa_claim_kernel<<<1,256>>>`：与旧单 CTA kernel 后半段同一 CLOCK victim
+     顺序/claim 逻辑（`ctl[0..4]`、`miss_slot`、`page_table/slot_block` 写回）。
+  `KvStreamDeviceMap` 末尾新增 `work[4]`（device 内存，absend/hits 计数器；由
+  `KvStreamDeviceState` 分配、reset 清零，claim 每条退出路径写回 0；老的位置初始化 aggregate
+  不受影响）。`NINFER_QSA_RESOLVE_PARALLEL` 未设/`work==nullptr` 时仍走原单 CTA kernel。
+  mark 只改“哪个线程先看到 id”；miss_block 次序可变只影响 slot 分配地址，不改变任何
+  block 内容/注意力算术，下一 step 的 page_table 语义（hit/miss/CLOCK）仍一致。
+- `qsa/indexer_plan.h/arguments.cuh/select.cuh/score.cuh/launch.cu`：`kIndexerWindowQueries` 64→256
+  （编译期上界；`NINFER_QSA_INDEX_WINDOW=N` 取 1..256，默认 64）+ `IndexerJobsT<MaxQueries>` 的
+  scan 按 `(MaxQueries+31)/32` 扩展。score kernel 改用很小的 `IndexerScoreJobs`（只存 per-tile job
+  prefix[33]，visible 直接读 L1 常驻 positions），保持 48 KB score kernel 的 2 CTA/SM smoke
+  占位；partition kernel 仍用 IndexerJobsT<256>。窗口只切“独立 query 行的 batch 调度”：每 query
+  的 score key 集/top-k 数学和窗口无关，2048-token chunk 的 window 仍按 32-token 对齐 ⇒ bit-exact；
+  同时 workspace 随 window 变大（window256 时 scores 16 MB + candidates 4 MB，从
+  `qsa_indexer_workspace_capacity_bytes` 容量查询自动纳入）。
+- `qsa/indexer_refine.cuh/launch.cu`：`NINFER_QSA_REFINE_FAST=1`（默认关）用
+  `indexer_refine_split_score_kernel<256,true>`：每候选先把本 lane 的 4 个 int8 key × scale →
+  float → bf16 → float 解出来（`kv[4]`），4 个 head 复用；每 head 的 4 项 float 累加顺序、
+  5 个 `__shfl_xor` 归约顺序、`fmaxf(dot,0)` 累加顺序全部与旧 kernel 相同，只是把同一 pure
+  解码从 4 次变 1 次 ⇒ bit-exact。默认仍发旧 kernel。
+- `launch_indexer_streamed` / `launch_indexer_refine_split` 增 `NINFER_QSA_INDEX_TIMING=1`
+  诊断（默认关；一次 call 末尾同步并打印 `[qsa-idx-t]`/`[qsa-refine-t]` 的 stage ms）。
+- **没有改**：`qsa_layer.cpp` 的语义/路径、`qsa_stream_runtime.cpp`、`sparse_gqa*.{cuh,cu}`
+  （尝试的 DOUBLE_KV 已回退）、`ffn.cpp`/moe/expert_stream/host_expert_residency 一行未动。
+
+### (3) C1 262k eager A/B（prompt 260,038，max_new 8，slots65536/ec16000/group0=2048/FAST_SET_STATIC/
+SKIP_RESID/PLE_PREFETCH=0/NO_TIER_WINDOW_DIRECT=1，除注明外 state slots=8、slots49152 仅为避开
+当前 WDDM slow state）
+
+| arm（同一 exe 快照对比） | 额外 env | wall | prefill | 备注 |
+|---|---|---:|---:|---|
+| base（旧 exe） | slots49152，group0 2048 | 43.12 s | 6.06k | 当前环境 state8+slots65536=free 358 MiB 会 WDDM 819 tok/s（`k3_base1` 329 s，废弃） |
+| + group0=1024 | slots49152 | 41.45 s | 6.30k | 去掉必然 overflow 的 2048 组重试 |
+| + RESOLVE_PARALLEL | slots49152，group0=1024 | 38.53 s | 6.79k | −2.92 s |
+| + INDEX_WINDOW=256 | 同上 | 37.77 s | 6.93k | −0.76 s；diag 37.89 s / 6.90k |
+| 换 state slots=1 + slots65536 单组 | RESOLVE_PARALLEL, INDEX_WINDOW=256 | 37.15 s | 7.05k | free 704.2 MiB；group0=2048 无 overflow、resolver 只扫一份 1M ids |
+| **+ REFINE_FAST（最终，build5）** | 同上 + `NINFER_QSA_REFINE_FAST=1` | **36.94 s** | **7.07k** | TTFT 36.8 s，decode 113.2 tok/s，free 705.1 MiB（`k3_final_c1_262k`） |
+
+- C1 建议 env（在不改 EC 的前提下）：`NINFER_QSA_STREAM_SLOTS=65536
+  NINFER_QSA_TIER_GROUP0=2048 NINFER_QSA_RESOLVE_PARALLEL=1 NINFER_QSA_INDEX_WINDOW=256
+  NINFER_QSA_REFINE_FAST=1 NINFER_STATE_IMAGE_DEVICE_SLOTS=1`（C1 只占 1 个 state slot；8 张
+  state image 491.4 MiB 中的 7 张对 C1 是浪费，也是当前 strict 配方进入 WDDM slow state 的原因）。
+- 旧 env-only arm（同一旧 exe 快照）：REFINE_SPLIT=1 43.48 s / SINGLE_KV=0 43.76 s /
+  GEOM=4 50.92 s / SLICES=2 46.97 s / DOUBLE_KV=1（新 exe）39.36 s——均不采纳。
+- `NINFER_QSA_INDEX_WINDOW=512` 也实现了（kIndexerWindowQueries 临时 512 + partition jobs 512 版
+  模板）并修了 width*batch>256 时 `visible[]` 只填前 256 线程的 bug，但实测 w512+rf 37.26 s vs
+  w256+rf 37.27 s（无收益），最终回退到上界 256，不保留 512 分支。
+
+### (4) 门禁 / 验证（同一 build5 快照）
+
+- 24-id canonical（`k3_gate_24id.log`，无 env，`k3_qsa5_cli.exe`）：
+  `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48
+  16451 19 12 18` = golden。
+- PPL canonical（`k3_gate_ppl.log`，`k3_qsa5_ppl.exe`，无 env）：`overall 1441 0.161607 1.175399`
+  = golden。
+- 4k chars / 64 new · C=1 · graph · 同 base + 新 env（`k3_gate64_env.wave`）：
+  `reasoning_sha256 839c71ae593b…`，prompt 1255，finish=length；在已有 outcome pool
+  （`4bc1b213…` / `839c71ae…`，run-to-run 两种）内。graph 配方要带
+  `NINFER_QSA_NO_TIER_WINDOW_DIRECT=0`（否则 capture 失败，§156 已记）。
+- C8 4k chars / 24 new · graph · 8 lanes · 同 base + 新 env（`k3_gate_c8_4k24.wave`）：8/8 ok，
+  wall 5.03 s，hash 依次 `83349930 fa7111e2 83349930 8cc31ed0 2bed1a55 1f6d7d83 f36cf073 83349930`，
+  全部在 §154 graph1 outcome 池内（f36cf073 是池中已有 outcome）。
+- C8 262k（graph，state8/slots65536/ec16000）在当前环境启动后 `free_after_mib=263.2` → WDDM slow
+  state（throughput 819 tok/s、8 lane 全 prefill），已中止（`k3_final_c8_262k_mn8.err`）；这是
+  环境内存基线问题（与 §161 的 strict slots65536 slow state 同源），不是本轮 QSA 回归。C8 262k
+  需在 free_after 足够（或减少 state image/EC 之外的占用）时重测；本轮 kernel 改动对 C8 的
+  `resolve_qsa_serial`/indexer 同样适用。
+
+### (5) 复现 / 文件
+
+- C1 262k：`python .temp\qsa_stream\bench_mutex.py python .temp\qsa_stream\k3_run.py --name
+  k3_final_c1_262k --exe build-win\apps\k3_qsa5.exe --extra
+  "NINFER_QSA_STREAM_SLOTS=65536;NINFER_QSA_TIER_GROUP0=2048;NINFER_QSA_RESOLVE_PARALLEL=1;
+  NINFER_QSA_INDEX_WINDOW=256;NINFER_QSA_REFINE_FAST=1;NINFER_STATE_IMAGE_DEVICE_SLOTS=1"`。
+- 门禁：`python .temp\qsa_stream\bench_mutex.py python .temp\qsa_stream\k3_gates.py all
+  build-win\apps\k3_qsa5_cli.exe build-win\apps\k3_qsa5_ppl.exe`；4k64/C8 4k24 用
+  `k3_run.py --hash --cuda-graph ... --extra
+  "NINFER_QSA_NO_TIER_WINDOW_DIRECT=0;NINFER_QSA_RESOLVE_PARALLEL=1;NINFER_QSA_INDEX_WINDOW=256;
+  NINFER_QSA_REFINE_FAST=1"`。
+- 日志：`.temp/qsa_stream/k3_base_s49152*.{err,wave}`、`k3_respar_s49152_g1024.*`、
+  `k3_respar_iw256.*`、`k3_diag_iw64/iwh256.*`、`k3_b4_diag_rf.err`、`k3_b4_w256_rf.err`、
+  `k3_s65536_st1_par.*`、`k3_final_c1_262k.*`、`k3_gate64_env.wave`、`k3_gate_c8_4k24.wave`、
+  `k3_gate_24id.log`、`k3_gate_ppl.log`、`k3_final_c8_262k_mn8.err`（slow，中止）。
+- exe 快照：`build-win/apps/k3_qsa5.exe`（最终）、`k3_qsa5_cli.exe`（24-id）、
+  `k3_qsa5_ppl.exe`；旧基线 `k3_base516.exe`。
+- 本 commit 仅：`src/ops/softmax_attention/qsa/{indexer_arguments.cuh,indexer_launch.cu,
+  indexer_plan.h,indexer_refine.cuh,indexer_score.cuh,indexer_select.cuh,kv_stream.cu,kv_stream.h}`
+  + 本文档 §163。（moe/text/decode/graphs 等属其他 agent 已提交/未提交改动，不在本 commit。）
+- 遗留：QSA deep 现在 ≈ prep 4.3 + idx 33.1 + (resolve+upload 1.2 + GQA 34.0) ms/chunk；再往
+  7.5k+ 需要 indexer score kernel 结构改动（粗 score 1.49ms/layer 的 int8→bf16 dequant、跨 query
+  tile 复用 K）或 GQA 读流量共享（受 670 GB/s 显存带宽约束），以及 C8 262k 在足够 free_after 下
+  的重测。
+
 ## 164. 2026-12-20 11:15 loop T=2：graph capture 根因（capture 内 cudaMalloc）修复 → 1 lane 4k/262k graph 可跑；C=8 loop 仍单行不支持；1M C8 stretch 容量矩阵 + release 启动评估
 
 结论：

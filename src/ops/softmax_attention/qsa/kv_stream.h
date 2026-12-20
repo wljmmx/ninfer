@@ -22,6 +22,9 @@ struct KvStreamDeviceMap {
     std::int32_t* miss_slot  = nullptr; // [n_slots] upload destination slots (out)
     std::int32_t n_blocks = 0;
     std::int32_t n_slots  = 0;
+    // Internal resolver scratch (device memory, not read by the host): [0]=absent, [1]=hits.
+    // Allocated by KvStreamDeviceState and reset to zero before/after every resolver step.
+    std::int32_t* work    = nullptr; // [4]
 };
 
 // ids: [cap][n_q] token-major? The callers in qsa_layer use block_ids [selection_blocks, tokens]:

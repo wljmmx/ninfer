@@ -106,7 +106,7 @@ __global__ __launch_bounds__(256) void indexer_refine_kernel(
 // and a second 256-thread block per column runs the exact same top-k over them. The per-candidate
 // arithmetic is the original scalar sequence (the same score bits the single-CTA kernel writes),
 // only which CTA computes them changes.
-template <int Threads>
+template <int Threads, bool HoistKey = false>
 __global__ __launch_bounds__(256) void indexer_refine_split_score_kernel(
     const __grid_constant__ IndexerRefineArguments a, float* __restrict__ scores_out) {
     constexpr int Warps = Threads / 32;
@@ -137,6 +137,33 @@ __global__ __launch_bounds__(256) void indexer_refine_split_score_kernel(
             const float scale = a.key_scales[block];
             const std::int8_t* key =
                 reinterpret_cast<const std::int8_t*>(a.keys) + block * 128;
+            if constexpr (HoistKey) {
+                // The decoded key row is shared by all four query heads. Decoding it once keeps
+                // the exact same float sequence for every head (int8 * scale, round to bf16,
+                // multiply by the bf16 query, accumulate in lane order).
+                float kv[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int d = lane * 4 + j;
+                    kv[j] = __bfloat162float(
+                        __float2bfloat16_rn(static_cast<float>(key[d]) * scale));
+                }
+#pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    float dot = 0.0F;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int d = lane * 4 + j;
+                        dot += __bfloat162float(q[h * 128 + d]) * kv[j];
+                    }
+                    dot += __shfl_xor_sync(0xffffffffu, dot, 16);
+                    dot += __shfl_xor_sync(0xffffffffu, dot, 8);
+                    dot += __shfl_xor_sync(0xffffffffu, dot, 4);
+                    dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+                    dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+                    score += fmaxf(dot, 0.0F);
+                }
+            } else {
 #pragma unroll
             for (int h = 0; h < 4; ++h) {
                 float dot = 0.0F;
@@ -153,6 +180,7 @@ __global__ __launch_bounds__(256) void indexer_refine_split_score_kernel(
                 dot += __shfl_xor_sync(0xffffffffu, dot, 2);
                 dot += __shfl_xor_sync(0xffffffffu, dot, 1);
                 score += fmaxf(dot, 0.0F);
+            }
             }
         }
         if (lane == 0) out[index] = score;

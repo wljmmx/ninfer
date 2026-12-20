@@ -122,7 +122,7 @@ __device__ void indexer_select_topk(std::uint64_t (&keys)[Items], int count, int
 template <int Partition>
 __global__
 __launch_bounds__(256) void indexer_partition_kernel(const __grid_constant__ IndexerArguments a) {
-    __shared__ IndexerJobs jobs;
+    __shared__ IndexerJobsT<kIndexerWindowQueries> jobs;
     __shared__ IndexerRadixStorage radix;
     if (!jobs.build<1, Partition>(a)) return;
     for (int job = blockIdx.x; job < jobs.prefix[jobs.groups]; job += gridDim.x) {

@@ -60,9 +60,10 @@ struct IndexerArguments {
     }
 };
 
-struct IndexerJobs {
-    int visible[kIndexerWindowQueries];
-    int prefix[kIndexerWindowQueries + 1];
+template <int MaxQueries>
+struct IndexerJobsT {
+    int visible[MaxQueries];
+    int prefix[MaxQueries + 1];
     int groups;
 
     __device__ int tile_visible(const IndexerArguments& a, int b, int first, int tile) const {
@@ -77,15 +78,21 @@ struct IndexerJobs {
     template <int QueryTile, int KeyTile>
     __device__ bool build(const IndexerArguments& a) {
         const int tid    = threadIdx.x;
-        const int length = tid < a.width * a.batch ? a.visible(tid) : 0;
-        if (tid < a.width * a.batch) visible[tid] = length;
-        if (!__syncthreads_or(length > a.selected)) return false;
+        // More query rows than threads is possible for a wide window, so both the fill and the
+        // early-out scan stride over the whole window.
+        bool any = false;
+        for (int i = tid; i < a.width * a.batch; i += blockDim.x) {
+            const int length = a.visible(i);
+            visible[i] = length;
+            any = any || length > a.selected;
+        }
+        if (!__syncthreads_or(any)) return false;
         if (tid < 32) {
             const int per_row = (a.width + QueryTile - 1) / QueryTile;
             const int count   = per_row * a.batch;
             int carry         = 0;
 #pragma unroll
-            for (int half = 0; half < 2; ++half) {
+            for (int half = 0; half < (MaxQueries + 31) / 32; ++half) {
                 const int g = tid + half * 32;
                 const int n =
                     g < count ? tile_visible(a, g / per_row, (g % per_row) * QueryTile, QueryTile)
@@ -99,6 +106,63 @@ struct IndexerJobs {
                 prefix[g + 1] = carry + sum;
                 carry += __shfl_sync(0xffffffffu, sum, 31);
             }
+            if (tid == 0) {
+                groups    = count;
+                prefix[0] = 0;
+            }
+        }
+        __syncthreads();
+        return true;
+    }
+
+    __device__ int group_for(int job) const {
+        int lo = 0, hi = groups;
+        while (lo + 1 < hi) {
+            const int mid = (lo + hi) / 2;
+            if (prefix[mid] <= job)
+                lo = mid;
+            else
+                hi = mid;
+        }
+        return lo;
+    }
+};
+
+// Score kernel's job map: only the per-tile job prefix is needed, and the per-query visibility is
+// read from the (tiny, L1-resident) positions vector instead of being cached in shared memory.
+// Keeping this struct small preserves the 2-CTA/SM shared-memory residency of the 48 KB score
+// kernel when the window grows past 64 query rows (a group is one QueryTile x batch slice; with
+// the window capped at kIndexerWindowQueries this count stays <= 14 for batch <= 8).
+struct IndexerScoreJobs {
+    static constexpr int kMaxGroups = 32;
+    int prefix[kMaxGroups + 1];
+    int groups;
+
+    __device__ int tile_visible(const IndexerArguments& a, int b, int first, int tile) const {
+        const int end = min(min(a.width, a.valid[b] - a.begin), first + tile);
+        return end > first ? a.visible(b * a.width + end - 1) : 0;
+    }
+
+    template <int QueryTile, int KeyTile>
+    __device__ bool build(const IndexerArguments& a) {
+        const int tid    = threadIdx.x;
+        bool any = false;
+        for (int i = tid; i < a.width * a.batch; i += blockDim.x)
+            any = any || a.visible(i) > a.selected;
+        if (!__syncthreads_or(any)) return false;
+        if (tid < 32) {
+            const int per_row = (a.width + QueryTile - 1) / QueryTile;
+            const int count   = per_row * a.batch;
+            const int n =
+                tid < count ? tile_visible(a, tid / per_row, (tid % per_row) * QueryTile, QueryTile)
+                            : 0;
+            int sum = n > a.selected ? (n + KeyTile - 1) / KeyTile : 0;
+#pragma unroll
+            for (int offset = 1; offset < 32; offset *= 2) {
+                const int previous = __shfl_up_sync(0xffffffffu, sum, offset);
+                if (tid >= offset) sum += previous;
+            }
+            prefix[tid + 1] = sum;
             if (tid == 0) {
                 groups    = count;
                 prefix[0] = 0;

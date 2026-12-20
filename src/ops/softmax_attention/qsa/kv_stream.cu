@@ -2,6 +2,7 @@
 #include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cuda_runtime.h>
 #include <stdexcept>
 #include <string>
@@ -267,6 +268,130 @@ __global__ __launch_bounds__(256) void kv_stream_resolve_qsa_parallel_kernel(
     }
 }
 
+// Multi-block QSA resolver (NINFER_QSA_RESOLVE_PARALLEL=1). The old single 256-thread CTA spent
+// ~5 ms per layer at 2048 queries x 512 ids because one SM had to issue ~1M global atomics in
+// series. The mark pass is independent per selected id, so spread it over many CTAs; one claim
+// CTA afterwards builds the same CLOCK victim order and writes the same map fields. The two
+// device counters in map.work are zeroed at the end of every claim (and at state reset), so a
+// captured graph replay starts from the same zero state. Hits/misses/victim order semantics are
+// those of the single-CTA kernel: only first-seen duplicated ids are counted, and only the first
+// `absent` candidates are claimed.
+__global__ __launch_bounds__(256) void kv_stream_resolve_qsa_mark_kernel(
+    KvStreamDeviceMap map, const std::int32_t* ids, const std::int32_t* counts,
+    const std::int32_t* positions, const std::int32_t* valid, const std::int32_t* table_rows,
+    std::int32_t tokens, std::int32_t batch, std::int64_t blocks_per_row, std::int32_t cap) {
+    __shared__ int s_stamp, s_hits;
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        s_stamp = map.ctl[0] + 1;
+        s_hits = 0;
+    }
+    __syncthreads();
+    const int stamp = s_stamp;
+    const int n_blocks = map.n_blocks, n_slots = map.n_slots;
+    const int n_q = tokens * batch;
+    const int stride = gridDim.x * 256;
+    const auto visit_global = [&](std::int64_t id) {
+        if (id < 0 || id >= n_blocks) return;
+        if (atomicExch(map.seen_stamp + id, stamp) == stamp) return;
+        const std::int32_t slot = map.page_table[id];
+        if (slot >= 0) {
+            map.slot_stamp[slot] = stamp;
+            map.slot_ref[slot] = 1;
+            atomicAdd(&s_hits, 1);
+        } else {
+            const int index = atomicAdd(&map.work[0], 1);
+            if (index < n_slots) map.miss_block[index] = static_cast<std::int32_t>(id);
+        }
+    };
+    const int total_ids = n_q * cap;
+    for (int item = blockIdx.x * 256 + tid; item < total_ids; item += stride) {
+        const int q = item / cap, i = item % cap;
+        if (i >= counts[q]) continue;
+        const int b = q / tokens, t = q % tokens;
+        if (t >= valid[b]) continue;
+        const std::int64_t base = std::int64_t(table_rows[b]) * blocks_per_row;
+        const std::int64_t logical = ids[item];
+        if (logical >= 0 && logical < blocks_per_row) visit_global(base + logical);
+    }
+    for (int q = blockIdx.x * 256 + tid; q < n_q; q += stride) {
+        const int b = q / tokens, t = q % tokens;
+        if (t >= valid[b]) continue;
+        const int p = positions[q];
+        if (((p + 1) & 3) == 0) continue;
+        const std::int64_t logical = p >> 2;
+        if (logical < 0 || logical >= blocks_per_row) continue;
+        visit_global(std::int64_t(table_rows[b]) * blocks_per_row + logical);
+    }
+    __syncthreads();
+    if (tid == 0 && s_hits != 0) atomicAdd(&map.work[1], s_hits);
+}
+
+__global__ __launch_bounds__(256) void kv_stream_resolve_qsa_claim_kernel(KvStreamDeviceMap map) {
+    __shared__ int s_stamp, s_hand, s_candidates;
+    const int tid = threadIdx.x;
+    const int n_slots = map.n_slots;
+    if (tid == 0) {
+        s_stamp = map.ctl[0] + 1;
+        map.ctl[0] = s_stamp;
+        s_hand = map.ctl[1];
+        s_candidates = 0;
+    }
+    __syncthreads();
+    const int stamp = s_stamp;
+    const int absent = map.work[0], hits = map.work[1];
+    if (absent > n_slots) {
+        if (tid == 0) {
+            map.ctl[2] = 0;
+            map.ctl[3] = 1;
+            map.ctl[4] = hits;
+            map.work[0] = 0;
+            map.work[1] = 0;
+        }
+        return;
+    }
+    const int hand = s_hand;
+    for (int scanned = tid; scanned < n_slots; scanned += 256) {
+        if (s_candidates >= absent) break;
+        const int s = (hand + scanned) % n_slots;
+        if (map.slot_stamp[s] == stamp) continue;
+        const int index = atomicAdd(&s_candidates, 1);
+        if (index < n_slots) map.miss_slot[index] = s;
+    }
+    __syncthreads();
+    const int candidates = s_candidates;
+    if (candidates < absent) {
+        if (tid == 0) {
+            map.ctl[1] = s_hand;
+            map.ctl[2] = 0;
+            map.ctl[3] = 1;
+            map.ctl[4] = hits;
+            map.work[0] = 0;
+            map.work[1] = 0;
+        }
+        return;
+    }
+    for (int k = tid; k < absent; k += 256) {
+        const int victim = map.miss_slot[k];
+        const int block = map.miss_block[k];
+        const int old = map.slot_block[victim];
+        if (old >= 0) map.page_table[old] = -1;
+        map.slot_block[victim] = block;
+        map.page_table[block] = victim;
+        map.slot_ref[victim] = 1;
+        map.slot_stamp[victim] = stamp;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        map.ctl[1] = absent > 0 ? (map.miss_slot[absent - 1] + 1) % n_slots : s_hand;
+        map.ctl[2] = absent;
+        map.ctl[3] = 0;
+        map.ctl[4] = hits;
+        map.work[0] = 0;
+        map.work[1] = 0;
+    }
+}
+
 __global__ void kv_stream_resolve_layers_kernel(KvStreamLayerGroup group) {
     const int l = static_cast<int>(blockIdx.x);
     if (threadIdx.x != 0 || l >= group.n_layers) { return; }
@@ -292,8 +417,28 @@ void kv_stream_resolve_qsa_serial(const KvStreamDeviceMap& map, const std::int32
     if (tokens <= 0 || batch <= 0 || blocks_per_row <= 0 || cap <= 0) {
         throw std::invalid_argument("kv stream QSA resolve: invalid geometry");
     }
-    kv_stream_resolve_qsa_parallel_kernel<<<1, 256, 0, stream>>>(
-        map, ids, counts, positions, valid, table_rows, tokens, batch, blocks_per_row, cap);
+    static const bool multi_block = [] {
+        const char* value = std::getenv("NINFER_QSA_RESOLVE_PARALLEL");
+        return value != nullptr && *value != '\0' && std::strtol(value, nullptr, 10) != 0;
+    }();
+    static const std::int32_t grid_override = [] {
+        const char* value = std::getenv("NINFER_QSA_RESOLVE_GRID");
+        if (value == nullptr || *value == '\0') return std::int32_t(0);
+        const long parsed = std::strtol(value, nullptr, 10);
+        return parsed > 0 ? static_cast<std::int32_t>(std::min<long>(parsed, 4096)) : 0;
+    }();
+    if (multi_block && map.work != nullptr) {
+        const std::int64_t total = std::int64_t(tokens) * batch * cap;
+        const int heuristic = static_cast<int>(
+            std::min<std::int64_t>(264, std::max<std::int64_t>(1, (total + 2047) / 2048)));
+        const int blocks = grid_override > 0 ? grid_override : heuristic;
+        kv_stream_resolve_qsa_mark_kernel<<<blocks, 256, 0, stream>>>(
+            map, ids, counts, positions, valid, table_rows, tokens, batch, blocks_per_row, cap);
+        kv_stream_resolve_qsa_claim_kernel<<<1, 256, 0, stream>>>(map);
+    } else {
+        kv_stream_resolve_qsa_parallel_kernel<<<1, 256, 0, stream>>>(
+            map, ids, counts, positions, valid, table_rows, tokens, batch, blocks_per_row, cap);
+    }
 }
 
 void kv_stream_resolve_layers(const KvStreamLayerGroup& group, cudaStream_t stream) {
@@ -622,6 +767,7 @@ KvStreamDeviceState::KvStreamDeviceState(std::int32_t n_blocks, std::int32_t n_s
     alloc_mapped(&map_.ctl, &ctl_host_, 8);
     alloc_mapped(&map_.miss_block, &miss_block_host_, ns);
     alloc_mapped(&map_.miss_slot, &miss_slot_host_, ns);
+    alloc(&map_.work, 4);
     if (cudaMalloc(reinterpret_cast<void**>(&slots_), std::size_t(n_slots) * block_bytes) != cudaSuccess) {
         throw std::runtime_error("kv stream device state: cudaMalloc slots failed");
     }
@@ -631,7 +777,7 @@ KvStreamDeviceState::KvStreamDeviceState(std::int32_t n_blocks, std::int32_t n_s
 KvStreamDeviceState::~KvStreamDeviceState() {
     auto free_one = [](void* p) { if (p != nullptr) { (void)cudaFree(p); } };
     free_one(map_.page_table); free_one(map_.slot_block); free_one(map_.slot_ref);
-    free_one(map_.slot_stamp); free_one(map_.seen_stamp); free_one(slots_);
+    free_one(map_.slot_stamp); free_one(map_.seen_stamp); free_one(map_.work); free_one(slots_);
     if (ctl_host_ != nullptr) (void)cudaFreeHost(ctl_host_);
     if (miss_block_host_ != nullptr) (void)cudaFreeHost(miss_block_host_);
     if (miss_slot_host_ != nullptr) (void)cudaFreeHost(miss_slot_host_);
@@ -665,6 +811,7 @@ void KvStreamDeviceState::reset(cudaStream_t stream) {
     (void)cudaMemsetAsync(map_.slot_stamp, 0, std::size_t(n_slots) * 4, stream);
     (void)cudaMemsetAsync(map_.seen_stamp, 0, std::size_t(n_blocks) * 4, stream);
     (void)cudaMemsetAsync(map_.ctl, 0, 8 * 4, stream);
+    (void)cudaMemsetAsync(map_.work, 0, 4 * 4, stream);
 }
 
 } // namespace ninfer::ops::detail::qsa
