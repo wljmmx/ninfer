@@ -1,11 +1,15 @@
 # Qwen4 q4native Strata 4f07a6b18 alignment plan (2026-12-19)
 
-## Status — 2026-12-20 23:40 final release
+## Status — 2026-12-20 23:45 candidate built/gated, RELEASE BLOCKED (unpublished test)
 
-- **Released**: `R:\infer-a3b-release-20261220` packaged from commit `ffb7b45e4` (clean tree;
-  `ninja` re-check `no work to do`); programs `ninfer.exe` / `ninfer-serve.exe` / `ninfer_bench.exe`
-  + runtime DLLs, `console/`, `docs/`, `profiles\q4_expert_profile.bin`, `manifest.json`,
-  `SHA256SUMS.txt`. Old `R:\infer-a3b-release-20261217` retained. Gate-only binary
+- **Release BLOCKED / unpublished candidate only**: user instructed that no release may be
+  generated until newly identified unresolved limitations are fixed. A candidate folder from
+  commit `ffb7b45e4` was generated before that instruction and was renamed to
+  `R:\infer-a3b-release-20261220-UNPUBLISHED-TEST` with `UNPUBLISHED-TEST.txt`; it has **no
+  `SHA256SUMS.txt`** and its manifest is not finalized. Do not distribute or treat it as a
+  release. The previous `R:\infer-a3b-release-20261217` is untouched and remains the last release.
+  The candidate contains `ninfer.exe` / `ninfer-serve.exe` / `ninfer_bench.exe` + runtime DLLs,
+  `console/`, `docs/`, `profiles\q4_expert_profile.bin`, `manifest.json`. Gate-only binary
   `build-win\apps\ninfer-perplexity.exe` is from the same build/commit.
 - **Gates (clean env)**: 24-id golden
   `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`;
@@ -64,8 +68,9 @@ Milestone 23:56:
   `NINFER_QSA_INDEX_LEAF_HOST=0`.
 - best decode: static learned profile + CPU_SPLIT_FAST ≈58 tok/s.
 - graph-doorbell prototype: token-exact after bd8abf131 but 54.7 vs 61.5 baseline, no gain.
-- release updated 2026-12-20 (`R:\infer-a3b-release-20261220`, commit `ffb7b45e4`); previous
-  `R:\infer-a3b-release-20261217` retained.
+- release NOT updated on 2026-12-20: packaging was stopped/unpublished per user instruction
+  (`R:\infer-a3b-release-20261220-UNPUBLISHED-TEST`, not a release); `R:\infer-a3b-release-20261217`
+  remains the last release.
 
 ## Root cause of the gap (Strata source facts)
 
@@ -150,8 +155,10 @@ Milestone 23:56:
   coalesced QKPV for rk4v4. Do not directly apply INT8 kernels.
 
 ### Final
-- Done 2026-12-20: 24-id/PPL gates, controller auto/performance/stable/loop unchanged, VRAM safety,
-  release `R:\infer-a3b-release-20261220` (see the status block at the top; open limits remain).
+- Gates done 2026-12-20 (24-id/PPL, controller auto/performance/stable/loop unchanged, VRAM
+  safety checks), but **release is blocked** by user instruction until newly identified unresolved
+  limitations are fixed; only the unpublished candidate folder exists (see the status block at
+  the top).
 
 ## Immediate measurement recipe (baseline, prototype envs OFF)
 

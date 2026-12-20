@@ -8049,7 +8049,7 @@ DiskKvTier（`NINFER_KV_TIER_DIR`）双进程 store→restore 测试。得三件
   / `tier_tier_off.err`（TAG 前缀由 `--tag` 定）；hash probe 与 qsa readback 行见上。
   附带：`NINFER_TIER_HASH_PROBE` 同时覆盖 store 与 load 的 KV/StateImage/QSA tail/QSA index/PLE。
 
-## 191. 2026-12-20 23:40 release-final：clean 构建校验 + 全部门禁 + recipe gate 4k smoke + `R:\infer-a3b-release-20261220`
+## 191. 2026-12-20 23:40 release-final：clean 构建校验 + 全部门禁 + recipe gate 4k smoke（用户叫停：未发布；候选目录已改名 UNPUBLISHED-TEST）
 
 构建（`ffb7b45e4`，worktree clean）：`cmake --build build-win --target ninfer ninfer-serve
 ninfer-perplexity ninfer_bench ninfer_controller_recipe_test ninfer_kv_checkpoint_test`（vcvars64）
@@ -8080,9 +8080,12 @@ turns 3→8→1→3，order mixed-batch→mixed-batch-aggressive→serial-decode
 4→0→4→4，restart_required `[]` → `[KEEP_TAIL_CAPTURE]` → `[EC, STREAM_SLOTS, HOST_TIER_WINDOW,
 ALLOW_BIG, PREFILL_CHUNK(option)]` → `[]`。后三波 cache hit（cached 1249），wall 不作吞吐比较。
 
-Release：`R:\infer-a3b-release-20261220`（三程序 + 运行时 DLL + console/ + docs/（release notes /
-canonical-benchmark）+ `profiles\q4_expert_profile.bin`（122,880 B，sha256 d50b58d5…6146）+
-`manifest.json` + `SHA256SUMS.txt`）；旧 `R:\infer-a3b-release-20261217` 保留未动。
+Release（**未发布，用户叫停**）：打包脚本已跑完才收到“不得生成 release”的指示；未生成
+`SHA256SUMS.txt`、未定稿 manifest，候选目录已改名
+`R:\infer-a3b-release-20261220-UNPUBLISHED-TEST` 并写入 `UNPUBLISHED-TEST.txt`，不得分发；
+旧 `R:\infer-a3b-release-20261217` 保留未动。包内为三程序 + 运行时 DLL + console/ + docs/
+（release notes / canonical-benchmark）+ `profiles\q4_expert_profile.bin`（122,880 B，sha256
+d50b58d5…6146）+ 未定稿 `manifest.json`。释放门（release）在新限制修复前保持 blocked。
 262k 数字仍引用 §184/§187 的 env-injection 测量（未在 gate 下于本 final build 重跑）：C1 133.6–137.2
 decode / 7550 prefill vs Strata no-spec 123.8；C2 7455；C4 7170 / wall 150.06 / free 734.4；
 C8 6625 / wall 324.4 / free 844.2；C8 per-lane decode 31–32（post-reboot 无 FAST；pre-reboot FAST 48–51）。

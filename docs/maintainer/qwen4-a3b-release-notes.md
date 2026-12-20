@@ -1,14 +1,23 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
-## 2026-12-20 — controller-owned 262k recipe gate + final 262k release
+## 2026-12-20 — controller-owned 262k recipe gate + 262k candidate build/gate evidence (RELEASE BLOCKED — NOT RELEASED)
+
+> **Unpublished test artifact — do not use or distribute as a release.** After packaging, the user
+> instructed that no release may be generated until newly identified unresolved limitations are
+> fixed. Packaging was stopped before finalization: no `SHA256SUMS.txt` was produced and the
+> manifest was not finalized. The generated candidate folder was renamed to
+> **`R:\infer-a3b-release-20261220-UNPUBLISHED-TEST`** and marked `UNPUBLISHED-TEST.txt`; it is
+> **not** a release. The previous `R:\infer-a3b-release-20261217` is kept unchanged and remains the
+> last release. Build/gate/smoke evidence below is real and remains valid; the release step is
+> blocked pending the limiting fixes.
 
 Build: commit `ffb7b45e4` (worktree clean; `ninja` re-check reports no work to do). Programs were
-built from those sources on 2026-12-20 at 23:21–23:26 (+08:00). New release folder:
-**`R:\infer-a3b-release-20261220`**; the older `R:\infer-a3b-release-20261217` is kept unchanged.
-The folder keeps the usual three programs plus the runtime DLLs, `console/`, `docs/` (this file and
-`canonical-benchmark.md`), the learned expert profile `profiles\q4_expert_profile.bin`
-(122,880 B, sha256 `d50b58d5e3c870ca42d476bb18c934b1256147cae568a07236aae308b1166146`),
-`manifest.json` and `SHA256SUMS.txt`.
+built from those sources on 2026-12-20 at 23:21–23:26 (+08:00). No release folder was produced.
+The unpublished candidate folder (renamed as above) contains the three programs plus the runtime
+DLLs, `console/`, `docs/` (this file and `canonical-benchmark.md`), the learned expert profile
+`profiles\q4_expert_profile.bin` (122,880 B, sha256
+`d50b58d5e3c870ca42d476bb18c934b1256147cae568a07236aae308b1166146`), and an unfinalized
+`manifest.json` — **no `SHA256SUMS.txt`**.
 
 | program | SHA-256 |
 |---|---|
