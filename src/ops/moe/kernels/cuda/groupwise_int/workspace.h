@@ -44,7 +44,7 @@ ExpertStorage allocate_token(Arena& arena, int tokens, bool shared, bool routed 
             .data);
     // Expert-dedup schedule workspace (decode-batch token path only; default off so the layout is
     // unchanged when the experiment is not requested).
-    if (token_dedup_enabled()) {
+    if (token_dedup_enabled() || token_share_enabled()) {
         out.route_perm = static_cast<int*>(
             arena.alloc(DType::I32, {S::top_k * tokens}).data);
     }

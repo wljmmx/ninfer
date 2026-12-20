@@ -18,6 +18,18 @@ inline bool token_dedup_enabled() {
     return enabled;
 }
 
+// Decode-batch expert weight sharing: opt-in experiment, default off. Sorted by expert, a block
+// takes one (row, expert) group, stages that expert's gate/up row in shared memory once and then
+// lets each route of the group compute its own dot against the same staged weights. Every route
+// still runs the same per-lane dot (same fmaf order / warp reduction): bit-identical.
+inline bool token_share_enabled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("NINFER_MOE_TOKEN_SHARE");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    return enabled;
+}
+
 struct GroupedInfo {
     int jobs;
     int direct;

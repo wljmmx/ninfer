@@ -5919,3 +5919,140 @@ moe 的 262k 测试；如需要可在内存允许时再测 C8 53248 的 aggregat
   NINFER_QSA_INDEX_WINDOW=256;NINFER_QSA_REFINE_FAST=1"` → `k3_c1_s53248_g1024.{err,wave}`。
 - 本轮无源码改动（仅文档 §166）；exe 仍为 `build-win/apps/k3_qsa5.exe`（549efb1b9 + 当时共享树
   上其他 agent 已提交的 env-gated 默认关改动）。
+
+## 167. 2026-12-20 12:45 C8 decode（FAST P8 之后）4k batch8 拆解：gate_up 5.88 / down 3.72 / routing 0.30 ms；Paths=8 只动 gate_up；shared-weight group-gate（NINFER_MOE_TOKEN_SHARE）与 down Rows=4（NINFER_MOE_DOWN_ROWS=4）env-gated 试验——4k 无可靠收益
+
+结论：FAST(P8) 后 4k C8 的 52 个 batch8 round 上，**token_gate_up 5.88 ms + token_down 3.72 ms**（mean；
+med 5.37/3.30）仍占 busy 16.28 的 59%；routing 0.30；其余 MoE 小项 0.16；6.4 ms 是 q8/q5 线性、QSA、
+GDN、hc、bf16 等。**Paths=8 只作用于 token_gate_up**（TokenPlan::paths_per_block 只有 gate_codec 用）；
+down 没有 Paths 维度，它本来就是 token-major（block=(H/Rows, token)、8 warp=8 route、CTA 内按
+p=0..7 求和、Rows=2）。本轮实现两个 bit-exact、env-gated 试验：
+(a) 按 expert 分组、gate/up 权重行 staging 到 shared 后同 expert 的多 route 共用一次 load
+（`NINFER_MOE_TOKEN_SHARE=1`，Q4 only）；
+(b) down Rows=2→4（`NINFER_MOE_DOWN_ROWS=4`：block 数/x 重读减半）。
+4k A/B 的 wall 噪声大（FAST 6.94-7.90 s；SHARE 6.58-7.22；DOWN4 6.69-7.43；n 小）**没有可靠收益**；
+更有决定性的 nsys batch8 均值：SHARE 的 token_gate_up **6.12 ms 不比 5.88 低**（per-call 0.141 vs
+0.127 ms，反慢 ~11%）→ 按 expert 共享权重 **没有换到时间**。down Rows=4 的 nsys 落在 batch7 的
+traces（不可比），4k R/T 也没有一致收益。严格说这一轮是 **profile + 两个负结果（env-gated 代码保留）**；
+262k 没有跑新 env，只补了 default 门禁（24-id/PPL golden）。
+
+### (1) FAST(P8) 的 4k C8 nsys 拆解（frozen4，`prof_fast8_4k`）
+
+`bench_mutex.py python .temp/moekern/wave_nsys_moe.py --name prof_fast8_4k --port 14381 --lanes 8
+--chars 4000 --max-new 128 --nsys --post-start-delay 0.5 --capture-seconds 3.0
+--env NINFER_QSA_STREAM_SLOTS=49152 --env NINFER_MOE_TOKEN_FAST=1 --env NINFER_STAGE_TIMING=1`
+（`MOE_EXE` 指向 `.temp/moekern/frozen4/ninfer-serve.exe`；nsys 2026.5.2，`--cuda-graph-trace=node`）。
+64 个 `decode.ordinary_round`：**52 个 batch8**，3×4/5/6/7 收尾。nsys 有 ~1.3× 膨胀，看占比/相对。
+
+- 全 64 round：span med 16.31 ms（p10 12.06 / p90 24.54），busy med 14.61，gapmax med 0.93。
+- **batch8（52 round）均值**：busy 16.28 ms，span 18.17 ms。
+
+| family | ms/round (batch8 mean) |
+|---|---:|
+| token_gate_up | **5.881**（med 5.370；p10 3.06；p90 9.97） |
+| token_down | **3.722**（med 3.304；p10 2.18；p90 6.23） |
+| moe_cuda::routing | 0.297 |
+| silu_and_mul / scaled_add / rmsnorm | 0.048 / 0.045 / 0.039 |
+| q8_a16_sliced_k_mma | 1.778 |
+| q5_rowsplit_gemm_simt | 1.157 |
+| qsa:: 全家桶 | 0.993 |
+| gated_delta_net::recurrent_batch_update | 0.701 |
+| hc::mix::up_mma_mix / hc::norm | 0.635 / 0.169 |
+| bf16_a16_mma(+sliced+split_k_reduce) | 0.628 |
+| gdn_control::mma | 0.098 |
+| misc（sampling/ple/ggml/scatter） | 0.026 |
+| **sum** | **16.28** |
+
+- **Paths=8 只作用 token_gate_up**：dispatch 的 `TokenPlan::paths_per_block` 只被 gate 的
+  `Paths = Contributions = 8` 使用（grid (I=512, tokens=8)、block 256、x 每 block 只 load 一次到
+  shared；见 §162/§165）。`token_down` 不看 paths_per_block：grid `(H/Rows=1024, tokens=8)`、block
+  `Contributions*32=256`（8 warp = 8 route）、Rows=2（tokens 3-17），CTA 内 `values[8][2]` 再对
+  p=0..7 求和 → 它已经是 **token-major 全 route**，**没有 Paths 可加**；可动的是 Rows/融合。
+- 粗算有效带宽（只看权重字节）：gate_up 每 layer 64×1.114 MB=71.3 MB，×40/5.88 ms ≈ **485 GB/s**；
+  down 64×0.688 MB=44 MB，×40/3.72 ms ≈ **473 GB/s**（比 §162 的 ~225 GB/s 翻倍，仍不到 1 TB/s）。
+  down 还有 **134 MB/layer 的 FP32 activation 重读**（1024×8 block ×8 warp ×2 KB；权重仅 44 MB）→
+  逻辑流量 178 MB/layer，比 gate_up 的 71+16 MB 还大，这是 down 比 gate_up "重"的原因。
+
+### (2) 真权重复用：按 expert 分组的 shared-weight gate（`NINFER_MOE_TOKEN_SHARE=1`，默认关）
+
+- `launch.h` 增 `token_share_enabled()`；`workspace.h::allocate_token` 的 `route_perm` 在 dedup **或**
+  share 开时分配（仍只 env 开时分配，默认布局不变）。复用 §165 的 `token_route_sort`（按
+  (expert, route) 排序，`perm`）。
+- 新 kernel `token_gate_up_shared<Shape,GateUp>`（Q4 only；`Codec != Q4Codec` 落回原 `token_gate_up`）：
+  - grid `(I, routes)`、block **64 线程（2 warp）**。`blockIdx.y` 是 sorted `perm` 的 **group 起始
+    rank g0**：`g0>0 && ids[perm[g0-1]]==e0` 的 block 直接 return；group 长度 m = 从 g0 起连续相同
+    expert 的 rank 数。`ids[perm[..]]` 的读取是 cached 的（group 元数据没另存，不在 workspace 里加东西）。
+  - **权重行 staging 到 shared**：gate/up 两行的 Q4 packed words `s_codes[2][H/8]`（H=2048→2×256
+    uint32=2 KB）和 FP16 scales `s_scales[2][H/64]`（2×32 uint16=128 B）；64 线程协作 load
+    （行内偏移 `g.row*(H/8)` / `u.row*(H/8)`；`g.row=u.row=row`，由
+    `gate_up_row(resolve<2I>(e0), row)` / `(I+row)` 得到），`__syncthreads()`。一行 2176 B。
+  - warp w 负责 group 的 route `r=g0+w, g0+w+2, ...`：`route=perm[r]`、`token=route/K`、
+    `path=route%K`；**x 直接从 global** `input+token*H` 读；dot 的 per-lane 归属
+    （lane_group=lane>>3、lane_in_group=lane&7）、`decode_eight(packed,scale,w)`、8×`fmaf` 的 item
+    顺序、`warp_reduce_sum` 与 `dot_two_rows` 完全一致（只是 packed/scales 来自 shared）；写
+    `activation[(token*K+path)*I+row] = silu(gate)*up`，表达式同原 kernel ⇒ **bit-exact**。
+  - 权重流量：512 rows × U≈40 groups × 2176 B = **44.6 MB/layer**（P8 基线 71.3 MB，**-37%**）；
+    代价：x 从"每 block 4 KB 到 shared、8 warp 共用"变成"每 route 每 row 直读 4 KB global"
+    → 134 MB/layer 的 L1 读（x 总 32 KB，应命中 L1；**这次没量 L1 hit**）。
+- 4k A/B（frozen5 = 12:04 build，全 +FAST(P8)+slots49152；n=2-4/arm，wall 噪声 ±0.5-0.8 s）：
+  | arm | wall s（好 batch 的 run） | [tphase] round med ms | gpu_span mean ms |
+  |---|---|---:|---:|
+  | FAST only | 7.76 / 7.41 / 6.94（mean 7.37；另一 31-window run 7.90 不计） | 23.92 / 20.88 / 21.60 | 25.23 / 21.95 / 20.55 |
+  | FAST+SHARE | 6.58 / 7.22（mean 6.90） | 16.94 / 22.62 | 18.14 / 22.64 |
+  | FAST+DOWN_ROWS4 | 6.69 / 7.43 / 7.35（mean 7.16；另 33-window run 8.14 不计） | 19.50 / 22.67 / 25.28 | 19.22 / 24.74 / 22.89 |
+  | FAST+SHARE+DOWN_ROWS4 | 7.21 | 22.74 | 21.82 |
+- **nsys 决定性对比**：`prof_share_4k`（frozen5，FAST+SHARE，无 unroll；54 个 batch8）：
+  **token_gate_up 6.124 ms/round（med 5.607）** vs 基线 5.881（5.370）；per-call 0.141 vs 0.127 ms
+  （n=2654 `token_gate_up_shared` + 160 次老 `token_gate_up`）；down 3.882 vs 3.722（未动）；span 18.61
+  vs 18.17；busy 16.71 vs 16.28。⇒ **shared 权重没有换到时间（还略慢 11%）**。可能的原因（未分清）：
+  (i) x 改直读 global 的 L1 请求/延迟（134 MB/layer），(ii) 2-warp block 的占用/调度不如 8-warp，
+  (iii) shared dot 没有 FAST 的预取/unroll。
+- 追加试了给 shared dot 的 group 循环加 `#pragma unroll`（frozen6）：那次 trace 落进了 33-window 的
+  小 batch 调度（0 个 batch8 round），无法比较；**unroll 已回退**（保持与上面测过的 frozen5 一致）。
+- 结论：**负结果**。下一步若要继续：ncu 量 L1 hit/DRAM 流量；可试把 x 也 staged（m×4KB shared
+  → 占用）；或跨 token 的 group GEMM（同一 expert 多 token 共用权重寄存器/mma）。
+
+### (3) down Rows=4（`NINFER_MOE_DOWN_ROWS=4`，默认关）
+
+- down `codec` lambda：`plan.output_rows==2 && token_down_rows_override()==4` →
+  `finish<Codec,4,false>`（复用已实例化 Rows=4 kernel；FAST 的 prefetch 只实例化 Rows=2，这里
+  Fast=false）。grid `(H/4=512, tokens=8)`（原 1024×8），block 仍 256（8 route warp）；同一
+  `load_vec<float4> x0/x1` 在 `for row<Rows` 内被 4 行共用 → **FP32 activation 重读 134→67 MB/layer**，
+  权重不变；`values[Contributions][4]` 后 `sum += values[p][lane]` 的 p=0..7 顺序不变；acc[4] 寄存器
+  更多、block 数减半 ⇒ **bit-exact**。
+- 4k A/B：见 (2) 表（6.69 / 7.43 / 7.35，mean 7.16 vs FAST 7.37——在噪声内，没有可靠收益）。
+- nsys `prof_down4_4k`（frozen5，FAST+DOWN4）：round 是 **payload 7（94 个）+6+5**，没有 batch8，
+  per-token 归一化后 gate_up/down 都比 `prof_fast8_4k` 慢（整个 trace 处于较慢状态）→ **不可比**，
+  判断以 4k 清洁 A/B 与门禁为准。
+
+### (4) 门禁（frozen5/final 12:34 build）
+
+- 默认（无 env）24-id：`760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548
+  286 2414 3376 48 16451 19 12 18` = golden；PPL `overall 1441 0.161607 1.175399` = golden
+  （`gates.py 24|ppl`，12:34 build 的 ninfer.exe/ninfer-perplexity.exe）。
+- C8 4k24（frozen5，+INCR+FAST(P8)）：
+  - SHARE：`83349930 fa7111e2 47bdc748 8cc31ed0 396d2a2c 1f6d7d83 83349930 83349930`
+  - DOWN4：`83349930 fa7111e2 83349930 8cc31ed0 2bed1a55 1f6d7d83 47bdc748 83349930`
+  - 参考（§165 final FAST P8）：`83349930 71b94add 83349930 8cc31ed0 2bed1a55 1f6d7d83 47bdc748 83349930`
+  - 所有 hash 都在之前观测到的 outcome 集合内（47bdc748/396d2a2c 均出现过）；8/8 ok、无 garbage。
+- **262k C8 未跑 SHARE/DOWN4**（时间；本轮结束前的 262k 是 prefill 组的 task-7；我这一轮没有自己
+  的 262k）；strict slots65536 仍未做。
+
+### (5) 复现 / 文件
+
+- 4k A/B：`wave_plain.py --name ab5_<arm>_<n> --port 14371 --lanes 8 --chars 4000 --max-new 128
+  --exe .temp/moekern/frozen5/ninfer-serve.exe --env NINFER_QSA_STREAM_SLOTS=49152
+  --env NINFER_TOKEN_PHASE=1 --env NINFER_STAGE_TIMING=1 --env NINFER_MOE_TOKEN_FAST=1
+  [--env NINFER_MOE_TOKEN_SHARE=1] [--env NINFER_MOE_DOWN_ROWS=4]`；`ab5_*`（frozen5）、
+  `ab4_fast8_1`（frozen4）、`prof_fast8_4k`/`prof_share_4k`/`prof_share2_4k`/`prof_down4_4k`
+  （nsys）+ `.sqlite`。分析：`moe_breakdown8.py`（batch8）、`moe_breakdown.py`、`q7.py`。
+- 门禁：`gate_share_c8_4k24` / `gate_down4_c8_4k24`；`gates.py 24|ppl`。
+- binary 拷贝：frozen4=12:04?（=§165 final）→ frozen5=12:04 build（share+down4）；frozen6=share+unroll
+  （已回退，未用）；12:34 build = 回退后 = frozen5 等价。
+- 本轮 commit：`groupwise_int/launch.h`（+token_share_enabled）、`workspace.h`（route_perm 条件）、
+  `token_swiglu.cu`（+token_down_rows_override、`token_gate_up_shared`、share/down-rows dispatch）、
+  本文档 §167。**未包含** prefill-kernel3 的 qsa 未提交改动（他们另有 commit）。
+- 遗留：(a) 262k 验证 SHARE/DOWN4（若有），strict slots65536；(b) ncu L1 hit / DRAM 流量对照
+  shared-weight kernel；(c) 为什么共享权重不换时间（x 改 global？2-warp 占用？无预取？）；
+  (d) down 的 x 重读 134 MB/layer 需要继续压（Rows=4 未见实测收益）、down+reduce 已融合（无独立
+  reduce launch）、gate+down 两次 launch 不能合（依赖整层中间结果）。

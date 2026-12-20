@@ -28,6 +28,13 @@ inline int token_paths_override() {
     }();
     return value;
 }
+inline int token_down_rows_override() {
+    static const int value = [] {
+        const char* text = std::getenv("NINFER_MOE_DOWN_ROWS");
+        return text != nullptr ? std::atoi(text) : 0;
+    }();
+    return value;
+}
 
 template <class Shape, class Codec, class GateUp, bool Routed, bool Shared, bool Masked, int Paths,
           TokenTraversal Traversal, bool Fast>
@@ -162,6 +169,80 @@ __global__ void token_gate_up_sorted(const __nv_bfloat16* __restrict__ input,
     }
 }
 
+// Expert weight sharing over the sorted route list (NINFER_MOE_TOKEN_SHARE=1, default off). One
+// block per (row, expert group): the expert's gate/up Q4 row (2*(H/2) code bytes + 2*(H/64)*2
+// scale bytes) is staged in shared memory once, and every route of that expert runs the same
+// per-lane dot against the staged words. A group is a run of equal experts in the sorted `perm`
+// array; blocks at non-start ranks (and past the last group) exit after two cached loads. Per-lane
+// ownership, decode_eight, the 8-fmaf order and warp_reduce_sum are the token kernel's own.
+template <class Shape, class GateUp>
+__global__ void token_gate_up_shared(const __nv_bfloat16* __restrict__ input,
+                                     const int* __restrict__ ids, const int* __restrict__ perm,
+                                     GateUp weights, float* __restrict__ activation, int routes) {
+    constexpr int H = Shape::hidden, I = Shape::intermediate, K = Shape::top_k;
+    constexpr int Groups = H / 64;
+    const int g0 = int(blockIdx.y);
+    const int e0 = ids[perm[g0]];
+    if (g0 > 0 && ids[perm[g0 - 1]] == e0) { return; }
+    int m = 0;
+    for (int r = g0; r < routes && ids[perm[r]] == e0; ++r) { ++m; }
+    __shared__ __align__(16) std::uint32_t s_codes[2][H / 8];
+    __shared__ std::uint16_t s_scales[2][H / 64];
+    const int row = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const auto g = gate_up_row(weights.template resolve<2 * I>(e0), row);
+    const auto u = gate_up_row(weights.template resolve<2 * I>(e0), I + row);
+    const auto* c0  = reinterpret_cast<const std::uint32_t*>(g.codes);
+    const auto* c1  = reinterpret_cast<const std::uint32_t*>(u.codes);
+    const auto* sc0 = reinterpret_cast<const std::uint16_t*>(g.scales);
+    const auto* sc1 = reinterpret_cast<const std::uint16_t*>(u.scales);
+    for (int i = tid; i < H / 8; i += int(blockDim.x)) {
+        s_codes[0][i] = c0[g.row * (H / 8) + i];
+        s_codes[1][i] = c1[u.row * (H / 8) + i];
+    }
+    for (int i = tid; i < Groups; i += int(blockDim.x)) {
+        s_scales[0][i] = sc0[g.row * Groups + i];
+        s_scales[1][i] = sc1[u.row * Groups + i];
+    }
+    __syncthreads();
+    const int warp = tid >> 5, lane = tid & 31;
+    const int lane_group = lane >> 3, lane_in_group = lane & 7;
+    for (int r = g0 + warp; r < g0 + m; r += int(blockDim.x) >> 5) {
+        const int route = perm[r];
+        const int token = route / K;
+        const int path  = route - token * K;
+        float acc0 = 0.0f, acc1 = 0.0f;
+        for (int group_base = 0; group_base < Groups; group_base += 4) {
+            const int group = group_base + lane_group;
+            const std::uint32_t packed0 = s_codes[0][group * 8 + lane_in_group];
+            const std::uint32_t packed1 = s_codes[1][group * 8 + lane_in_group];
+            const std::uint16_t scale0 = s_scales[0][group];
+            const std::uint16_t scale1 = s_scales[1][group];
+            float w0[8], w1[8];
+            common::Q4SimtDecodeAtom::decode_eight(packed0, scale0, w0);
+            common::Q4SimtDecodeAtom::decode_eight(packed1, scale1, w1);
+            const uint4 in = load_vec<uint4>(input + static_cast<std::int64_t>(token) * H +
+                                             group * 64 + lane_in_group * 8);
+            const float2 x0 = bf16x2_bits_to_float2(in.x);
+            const float2 x1 = bf16x2_bits_to_float2(in.y);
+            const float2 x2 = bf16x2_bits_to_float2(in.z);
+            const float2 x3 = bf16x2_bits_to_float2(in.w);
+            const float values[8] = {x0.x, x0.y, x1.x, x1.y, x2.x, x2.y, x3.x, x3.y};
+#pragma unroll
+            for (int item = 0; item < 8; ++item) {
+                acc0 = fmaf(w0[item], values[item], acc0);
+                acc1 = fmaf(w1[item], values[item], acc1);
+            }
+        }
+        const float gate = warp_reduce_sum(acc0);
+        const float up   = warp_reduce_sum(acc1);
+        if (lane == 0) {
+            activation[(static_cast<std::int64_t>(token) * K + path) * I + row] =
+                common::silu(gate) * up;
+        }
+    }
+}
+
 template <class Shape, class Codec, class Down, class Output, bool Routed, bool Shared,
           bool Masked, int Rows, TokenTraversal Traversal, bool Fast>
 __global__ void token_down(const int* __restrict__ ids, const float* __restrict__ coefficients,
@@ -278,8 +359,13 @@ void token_launch(const Tensor& x, const RoutedSwiGLUProfile& profile, GateUp ga
     const bool dedup_gate = token_dedup_enabled() && Routed && !Shared && !Masked && !adaptive &&
                             !single && !plan.programmatic_input && x.ne[1] <= 17 &&
                             storage.route_perm != nullptr;
+    // Expert weight-sharing gate/up (default off): same preconditions as dedup_gate; the sorted
+    // route list lets one block stage an expert's gate/up row once for all its routes.
+    const bool share_gate = token_share_enabled() && Routed && !Shared && !Masked && !adaptive &&
+                            !single && !plan.programmatic_input && x.ne[1] <= 17 &&
+                            storage.route_perm != nullptr;
     if constexpr (Routed && !Shared && !Masked) {
-        if (dedup_gate) {
+        if (dedup_gate || share_gate) {
             const int routes = x.ne[1] * S::top_k;
             token_route_sort<<<1, 128, routes * sizeof(int), stream>>>(ids, storage.route_perm,
                                                                         routes);
@@ -318,6 +404,18 @@ void token_launch(const Tensor& x, const RoutedSwiGLUProfile& profile, GateUp ga
             gate.template operator()<Codec, Contributions, false>();
         } else if constexpr (adaptive) {
             gate.template operator()<Codec, Shared ? 3 : 4, false>();
+        } else if (share_gate) {
+            if constexpr (std::is_same_v<Codec, Q4Codec>) {
+                const int routes = x.ne[1] * S::top_k;
+                token_gate_up_shared<S, GateUp>
+                    <<<dim3(S::intermediate, routes), 64, 0, stream>>>(
+                        input, ids, storage.route_perm, gate_up, storage.token_activation, routes);
+                CUDA_CHECK(cudaGetLastError());
+            } else if (token_fast_enabled()) {
+                gate.template operator()<Codec, Contributions, true>();
+            } else {
+                gate.template operator()<Codec, Contributions, false>();
+            }
         } else if (dedup_gate) {
             if (token_fast_enabled()) {
                 gate_sorted.template operator()<Codec, 4, true>();
@@ -387,6 +485,10 @@ void token_launch(const Tensor& x, const RoutedSwiGLUProfile& profile, GateUp ga
             if constexpr (single) {
                 finish.template operator()<Codec, 1, false>();
             } else if constexpr (adaptive) {
+                finish.template operator()<Codec, 4, false>();
+            } else if (plan.output_rows == 2 && token_down_rows_override() == 4) {
+                // Experiment: 4 output rows per block (same 8 route warps): halves the block count
+                // and the FP32 activation re-reads; same per-row dot / reduce order.
                 finish.template operator()<Codec, 4, false>();
             } else if (token_fast_enabled() && plan.output_rows == 2) {
                 finish.template operator()<Codec, 2, true>();
