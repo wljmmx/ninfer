@@ -1013,7 +1013,7 @@ void ProgramImpl::ensure_sequence_kv_mapped(SequenceState& state, std::uint32_t 
     {
         const auto& adapter = ninfer::loop::loop_adapter();
         const std::size_t pass_count =
-            adapter.loaded() && adapter.num_passes >= 2
+            adapter.loaded() && adapter.num_passes >= 2 && !ninfer::loop::loop_adapter_bypass()
                 ? static_cast<std::size_t>(adapter.num_passes - 1) : 0U;
         const auto& pool = loop_kv_pass_addresses();
         for (std::size_t pass_index = 0; pass_index < pass_count; ++pass_index) {

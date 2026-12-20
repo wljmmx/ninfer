@@ -8399,3 +8399,97 @@ EC=14000MiB slots=32768 state_images=1 allow_big=0`（35 defaults）。真实 lo
   autosafe_c4_auto_4k.*, autosafe_c8_auto_4k.*, final_after_ab_c4.*, final_after_ab_c1_modes.*}`；
   `.temp/controller_recipe/autosafe_*`、`final_after_ab_*`。候选 release 仍为
   `R:\infer-a3b-release-20261220-UNPUBLISHED-TEST`（未发布，等全 blockers 清理后按 lead/user 指示）。
+
+## 196. 2026-12-21 00:50 loop T=2 C8：per-lane pass binding + extra-pass state 清零 + LoRA scratch graph-safe → C8 4k T2 graph 8/8；T1 bypass=stock、T2→T1→T2 与 controller 模式切换 8/8；**prefix-hit 的 pass≥1 checkpoint 仍未接**
+
+### (1) 结论
+
+- **C=8 loop T=2 + 4k + CUDA graph 现在能跑 8/8。** 全量 ordinary graph family（64 definitions /
+  8 topology classes，batches 1..8）经 `NINFER_GRAPH_INSTANTIATE_TRACE` 逐类 instantiate 成功，
+  ready 13.6 s，wave 5.97 s，8/8 ok（`t2_c8_4k_full1`）。`BATCH=2`（`t2_c8_4k_b2b`，ready 13.1 s）
+  与 `BATCH=1`（`t2_c8_4k_b1`，8/8；batch>1 走 eager）也过。
+- **修掉的 3 个 loop 生命周期/graph 问题**：
+  1. **`cudaGraphInstantiate` → cudaErrorInvalidValue（T=2 且 batch family >1）**：根因不是 K8/PLE
+     形状，而是 `loop_adapter.cu` 的 bf16 LoRA scratch `ensure_float()` 在 batch 增大时
+     `cudaFree(旧)+cudaMalloc(新)`。loop T=2 的 LoRA 钩子只在 pass≥1 调；batch1 已被 graph 捕获后
+     batch2 warm 把其记录过的 scratch 指针 free 掉 → family 多于一个 batch 时 instantiate 失败、
+     且即便 instantiate 过 replay 也读已释放内存。改成 **旧块放进 `Bf16Scratch::retired` 永不
+     free**（每次增长 cudaMalloc 新块）→ BATCH=2、全量 BATCH=8 均过。
+  2. **extra-pass state per-request 清零**：per-lane 绑定把 pass p 的 GDN/QSA 状态写到
+     `base + p*base_slots`（base=state store 物理槽 0..7，base_slots=8），但 cold binding 的
+     `activate_reset` 只零 base 槽。`binding.cpp loop_reset_extra_pass_state()` 在 cold 请求
+     (`!tx.source && !tx.tier`) 的 `activate_reset` 后对 `base + pass*base_slots` 逐个
+     `StateImageDevicePool::zero_slot`（同 transfer_stream）。`NINFER_LOOP_STATE_TRACE=1` 实测 8 个
+     并发 cold T2 请求：base 7..0 → 逐请求清 15..8（日志 `[loop-state] fresh reset base=…`）。
+     **同时把 `StateImageStore` 的可分配 device 容量限制为 base image 数**（`ProgramImpl` 通过
+     `slot_count()/T` 传给 store）：否则 T=2 时 store 能看到 16 个槽，会把 extra pass 槽当普通
+     lane/checkpoint image 发出去（之前 diag 里 device slots capacity=16）；现在容量=8、lane 槽恒在
+     0..7，pass 槽 = base+8 不冲突。
+  3. **T2→T1→T2 切换后 `KV coverage exceeds reserved unit growth: tokens=1224 required_pages=20
+     mapped_pages=19 reserved_pages=0`（8/8 HTTP500）**：T=1 bypass 请求也去 activate/增长 per-pass
+     KV 地址并 mirror reserve/settle，但 `!bypass` 时 loop pass 不读它们，账面在切换后错位。现在
+     T=1 bypass 完全不碰 pass KV：`complete_binding` 的 loop 激活块加 `!loop_adapter_bypass()` 门；
+     `request_plan` 4 处 loop mirror、`sequence.cpp` 的 ensure_mapped loop 行同样 gate。T2→T1→T2
+     三个 wave 全 8/8。
+- **T=1 bypass exact stock**：`c8b_seq_t2_t1_t2b` 的 w1（T=1 bypass，紧随 T=2 wave）8 lane hashes
+  = `c189d55a c189d55a 5bdefff7 4c49c3a1 5bdefff7 4c49c3a1 c189d55a c189d55a` = 单独 stock
+  T1 wave（`c8b_t1_stock_c8_4k8`，无 adapter）逐位相同；T1-only 5 连发 5/5 = c189d55a。
+- **controller 模式切换兼容**：`c8b_ctrlmodes_t2`（C8 T2 graph；POST /control/mode auto →
+  performance → stable → auto 各一次后各发 8 lane 4k/8 wave）四档全 8/8、wall 5.5–6.35 s、无错。
+- **门禁**：本轮 rebuild 后 `gates.py all`：24-id = golden（`760 1156 682 8194 … 19 12 18`）；
+  PPL `overall 1441 0.161607 1.175399` = golden。默认（无 adapter / T=1）路径不变
+  （`c8b_gate_t1_c1_4k64`=4bc1b213、`c8b_gate_t1_c8_4k24` 8/8）。
+- **T=2 的 greedy 多 outcome 仍在**（lead 口径：可接受，只要无泄漏/合法 outcome）：T2 graph
+  单 lane 5 连发 = {5bdefff7×3, a423748b×2}；T2 eager 5 连发 = {c189d55a×3, a423748b, 5bdefff7}
+  （c189 是 stock hash：short max_new=8 时前若干 token 与 T1 相同，loop-parity 测到 max_new=1
+  两 T2 首 token 相同、发散只在 decode）；C8 各 wave 都是这些合法 outcome 的组合（如
+  `5bdefff7 4c49c3a1 c189d55a … efe5032c … 55f55d40 7e928230`）。T1 bypass 重复 5/5 完全一致。
+- **未完成（仍 blocker）**：**T=2 同 depth prefix hit 的 checkpoint 恢复**（lead 选 A）。当前
+  checkpoint 只带 pass0：`KVHistory::loop_passes` 是空壳，per-pass KV 是 engine-owned
+  `loop_kv_pass_rows_`（不进 history/checkpoint），StateImage 也只共享 base 槽；extra pass state
+  仅 cold binding 清零，`tx.source`/tier 恢复不会还原 pass≥1 的 KV/state/tail。因此 fail-safe
+  （loop-parity `request_plan.cpp`：loop_key≥2 禁 prefix reuse/capture，`NINFER_LOOP_UNSAFE_PREFIX_REUSE`
+  仅验证用）必须保留。另：extra pass 的 **QSA per-slot tail** 未随 `zero_slot` 清零（
+  `StateImageDevicePool::zero_slot` 不含 PagedKVCache tail）；capture representative 也只零 base
+  image（loop-parity 建议的 1/2 两项）——本轮未做，列为后续。
+
+### (2) 改动（本 commit；env-gated / loop loaded+T≥2，默认不变）
+
+- `src/ops/loop/loop_adapter.cu`：`Bf16Scratch::retired` + `ensure_float` 不再 cudaFree 旧块。
+- `src/models/common/text_arch/program/graphs.cpp`：`NINFER_GRAPH_INSTANTIATE_TRACE` 诊断输出
+  （instantiate 哪一 (profile,batch,class)、capture 后 pending error）；无行为变化。
+- `src/models/common/text_arch/program/transactions/binding.cpp`：T=1 bypass 不激活/增长 pass KV
+  地址（`!loop_adapter_bypass()` 门）；`NINFER_LOOP_STATE_TRACE` 打印 cold reset 的 base/slots。
+  （`loop_reset_extra_pass_state` 本体已在 5dc0d9ddb。）
+- `src/models/common/text_arch/program/planning/request_plan.cpp`：4 处 per-pass KV mirror 加
+  `!loop_adapter_bypass()`。
+- `src/models/common/text_arch/program/storage/sequence.cpp`：advance 的 per-pass `ensure_mapped`
+  行加 `!loop_adapter_bypass()`。
+- 已在 `5dc0d9ddb` 落库（被 loop-parity 的 commit sweep 带入，此处备案）：per-lane pass binding
+  `text.cpp`（`loop_prepare_pass_bindings`：state slot=base+pass×base_slots、KV row=lane row+
+  pass×max_concurrency，device 上用 `ops::set_i32_scalar`+`ops::offset_i32_positions` 从 active
+  ingress 算，单行 prefill 走 scalar base；host 侧 `active_qsa_table_rows_host_` 按 lane 覆盖）、
+  `text.h` 成员、`decode.cpp` pre-pin per-lane pass rows、`graphs.cpp` 恢复 full batch family、
+  `state_store.h` device capacity 参数、`program_impl.cpp` StateImageStore 容量=slot_count/T、
+  `binding.cpp` cold reset 清零 extra pass slots + Begin-fork 复制 extra slots。
+
+### (3) 复现 / 证据（`.temp/loopc8/`；均经 bench_mutex）
+
+- 严格 4k T2 配方：§160 STRICT + `NINFER_LOOP_ADAPTER=…Qwen4-35B-A3B-Loop.safetensors
+  NINFER_LOOP_EXPERIMENT=1 NINFER_QSA_INDEX_LEAF_HOST=1 NINFER_QSA_STREAM_SLOTS=65536
+  NINFER_EXPERT_CACHE_MB=15000`；runner `python .temp/loopc8/wave_loop.py --name X --port P
+  --chars 4000 --max-new 8 [--sequence 2x8,1x8,2x8] [--modes auto,performance,stable,auto]
+  --env …`（`--sequence` 每项先 POST /control/loop；`--no-graph`；`--exe`）。
+- `t2_c8_4k_full1`（全 BATCH=8 graph）、`t2_c8_4k_b2b`（BATCH=2）、`t2_c8_4k_b1`（BATCH=1）、
+  `c8b_seq_t2_t1_t2b`（2x8,1x8,2x8,2x8）、`c8b_ctrlmodes_t2`、`c8b_t1_stock_c8_4k8`、
+  `c8b_t1_repeat1`、`c8b_t2_repeat1/2`、`c8b_t2_eager_rep1`、`c8b_gate_t1_c1_4k64`、
+  `c8b_gate_t1_c8_4k24`；日志同名 `.err/.w*.json`。gates：`.temp/decode262/gates.py all`。
+- build：`.temp/loopc8/build_c8_{3..6}.log`（23:57、0:22、0:35、0:41；0:41:23 exe 含本 commit 的
+  bypass-gating + LoRA scratch 修复）。
+- 本 commit 只含：`loop_adapter.cu`、`binding.cpp` 的 bypass gate + trace、`request_plan.cpp`、
+  `sequence.cpp`、`graphs.cpp` trace、本文档 §196（用 `git apply --cached` 只选我的 hunks；
+  stability-ttft 的 LMCache binding 改动未 stage）。其余 loop/loop_key/capture 由 loop-parity 提交。
+- 下一步（release blocker 剩余）：A) checkpoint 携带/恢复 pass≥1 KV + extra state + QSA tail
+  （local + tier）；B) capture representative / cold reset 也清 extra pass QSA tail，capture 的
+  pass1 状态清零；C) 之后由 loop-parity 以 `--t2-cache --set NINFER_LOOP_UNSAFE_PREFIX_REUSE=1`
+  复跑命中一致再撤 fail-safe。

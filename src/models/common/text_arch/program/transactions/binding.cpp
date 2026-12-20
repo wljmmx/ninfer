@@ -32,6 +32,16 @@ void loop_reset_extra_pass_state(StateImageStore& store, text_arch::StateImageDe
     if (base >= base_slots) {
         throw std::logic_error("loop: state image slot is outside the base range");
     }
+    if (std::getenv("NINFER_LOOP_STATE_TRACE") != nullptr) {
+        std::fprintf(stderr,
+                     "[loop-state] fresh reset base=%llu base_slots=%llu passes=%llu -> zero %llu..%llu\n",
+                     static_cast<unsigned long long>(base),
+                     static_cast<unsigned long long>(base_slots),
+                     static_cast<unsigned long long>(passes),
+                     static_cast<unsigned long long>(base + base_slots),
+                     static_cast<unsigned long long>(base_slots * passes - 1));
+        std::fflush(stderr);
+    }
     for (std::uint64_t pass = 1; pass < passes; ++pass) {
         images.zero_slot(static_cast<std::int32_t>(base + pass * base_slots), stream);
     }
@@ -873,8 +883,11 @@ void ProgramImpl::complete_binding(ContextTransaction& tx, ContextProgress& out)
     }
     // Loop: activate this request's per-pass KV addresses with their fixed execution rows. The rows
     // are planned T x in startup (row = lane + pass * max_concurrency); the addresses belong to the
-    // engine, so a retried binding cannot leak a lease.
-    {
+    // engine, so a retried binding cannot leak a lease. A T=1 bypass request never reads a pass row,
+    // so it must not activate/grow them either: doing so left the pass addresses' reserved-growth
+    // bookkeeping out of step and the next T=2 binding failed with "KV coverage exceeds reserved
+    // unit growth" (measured after a T2 -> T1 -> T2 control-plane switch).
+    if (!ninfer::loop::loop_adapter_bypass()) {
         ensure_loop_kv_pass_addresses();
         const std::int32_t lanes = static_cast<std::int32_t>(max_concurrency);
         for (int pass = 1; pass < ninfer::loop::loop_adapter().num_passes; ++pass) {

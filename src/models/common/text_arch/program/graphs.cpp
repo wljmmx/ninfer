@@ -59,6 +59,11 @@ void instantiate_graph_family(DecodeGraphFamily& family, const char* label, Devi
         family.topologies.emplace_back();
         DecodeGraphTopology& topology = family.topologies.back();
         topology.topology_class       = profile.topology_class;
+        if (std::getenv("NINFER_GRAPH_INSTANTIATE_TRACE") != nullptr) {
+            std::fprintf(stderr, "[graph-instantiate] %s profile=%zu batch=%u topology_class=%u\n",
+                         label, i, profile.batch_size, profile.topology_class);
+            std::fflush(stderr);
+        }
         topology.executable.instantiate(profile.definition);
         topology.installed_profile = i;
     }
@@ -510,12 +515,27 @@ void ProgramImpl::prepare_graphs() {
                                                          static_cast<std::int32_t>(batch_size),
                                                          envelope, profile.definition);
                 release_capture_ple_window();
+                if (std::getenv("NINFER_GRAPH_INSTANTIATE_TRACE") != nullptr) {
+                    const cudaError_t pending = cudaGetLastError();
+                    std::fprintf(stderr,
+                                 "[graph-capture] ordinary batch=%u profile_min=%u class=%u "
+                                 "captured pending=%s\n",
+                                 batch_size, profile.min_execution_frontier,
+                                 profile.topology_class, cudaGetErrorName(pending));
+                    std::fflush(stderr);
+                }
             }
         }
         if (o1_graph_capture) { execution::o1_arm_skip(false); }
     }
 
     if (!ordinary_graphs.profiles.empty()) {
+        if (std::getenv("NINFER_GRAPH_INSTANTIATE_TRACE") != nullptr) {
+            const cudaError_t pending = cudaGetLastError();
+            std::fprintf(stderr, "[graph-instantiate] before ordinary: pending=%s profiles=%zu\n",
+                         cudaGetErrorName(pending), ordinary_graphs.profiles.size());
+            std::fflush(stderr);
+        }
         instantiate_graph_family(ordinary_graphs, "ordinary", device);
         for (auto& topology : ordinary_graphs.topologies) {
             const auto& profile = ordinary_graphs.profiles[*topology.installed_profile];

@@ -1886,6 +1886,10 @@ struct Bf16Scratch {
     float* x  = nullptr;
     float* dy = nullptr;
     long long x_cap = 0, dy_cap = 0;
+    // Previous blocks, kept alive: a CUDA graph family captures every batch size, and growing the
+    // scratch for batch N must not cudaFree pointers a batch<N graph already recorded (that is what
+    // made the T=2 multi-batch capture fail at cudaGraphInstantiate / replay stale memory).
+    std::vector<float*> retired;
 };
 Bf16Scratch& bf16_scratch() {
     static Bf16Scratch scratch;
@@ -1894,13 +1898,14 @@ Bf16Scratch& bf16_scratch() {
 
 bool ensure_float(float** ptr, long long* cap, long long want) {
     if (*cap >= want) { return true; }
-    if (*ptr != nullptr) { (void)cudaFree(*ptr); *ptr = nullptr; *cap = 0; }
-    if (cudaMalloc(reinterpret_cast<void**>(ptr), static_cast<std::size_t>(want) * sizeof(float)) !=
-        cudaSuccess) {
+    float* fresh = nullptr;
+    if (cudaMalloc(reinterpret_cast<void**>(&fresh),
+                   static_cast<std::size_t>(want) * sizeof(float)) != cudaSuccess) {
         (void)cudaGetLastError();
-        *ptr = nullptr;
         return false;
     }
+    if (*ptr != nullptr) { bf16_scratch().retired.push_back(*ptr); }
+    *ptr = fresh;
     *cap = want;
     return true;
 }

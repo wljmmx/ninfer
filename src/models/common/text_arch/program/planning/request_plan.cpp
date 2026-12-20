@@ -464,7 +464,10 @@ runtime::ResourceReservation ProgramImpl::reserve_units(std::span<const Executio
             {
                 const auto& adapter = ninfer::loop::loop_adapter();
                 const int loop_passes =
-                    adapter.loaded() && adapter.num_passes >= 2 ? adapter.num_passes - 1 : 0;
+                    adapter.loaded() && adapter.num_passes >= 2 &&
+                            !ninfer::loop::loop_adapter_bypass()
+                        ? adapter.num_passes - 1
+                        : 0;
                 for (int pass = 1; pass <= loop_passes; ++pass) {
                     const KVAddressSpaceHandle pass_handle = loop_kv_pass_address(lane, pass);
                     if (!text_kv_addresses->valid(pass_handle)) { continue; }
@@ -475,7 +478,10 @@ runtime::ResourceReservation ProgramImpl::reserve_units(std::span<const Executio
             {
                 const auto& adapter = ninfer::loop::loop_adapter();
                 const int loop_passes =
-                    adapter.loaded() && adapter.num_passes >= 2 ? adapter.num_passes - 1 : 0;
+                    adapter.loaded() && adapter.num_passes >= 2 &&
+                            !ninfer::loop::loop_adapter_bypass()
+                        ? adapter.num_passes - 1
+                        : 0;
                 for (int pass = 1; pass <= loop_passes; ++pass) {
                     const KVAddressSpaceHandle pass_handle = loop_kv_pass_address(lane, pass);
                     if (!text_kv_addresses->valid(pass_handle)) { continue; }
@@ -499,7 +505,10 @@ runtime::ResourceReservation ProgramImpl::reserve_units(std::span<const Executio
             {
                 const auto& adapter = ninfer::loop::loop_adapter();
                 const int loop_passes =
-                    adapter.loaded() && adapter.num_passes >= 2 ? adapter.num_passes - 1 : 0;
+                    adapter.loaded() && adapter.num_passes >= 2 &&
+                            !ninfer::loop::loop_adapter_bypass()
+                        ? adapter.num_passes - 1
+                        : 0;
                 for (int pass = 1, pass_index = 0; pass <= loop_passes; ++pass, ++pass_index) {
                     const KVAddressSpaceHandle pass_handle = loop_kv_pass_address(lane, pass);
                     if (!text_kv_addresses->valid(pass_handle)) { continue; }
@@ -554,7 +563,10 @@ void ProgramImpl::settle_unit(std::uint32_t lane) noexcept {
             {
                 const auto& adapter = ninfer::loop::loop_adapter();
                 const int loop_passes =
-                    adapter.loaded() && adapter.num_passes >= 2 ? adapter.num_passes - 1 : 0;
+                    adapter.loaded() && adapter.num_passes >= 2 &&
+                            !ninfer::loop::loop_adapter_bypass()
+                        ? adapter.num_passes - 1
+                        : 0;
                 for (int pass = 1; pass <= loop_passes; ++pass) {
                     const KVAddressSpaceHandle pass_handle = loop_kv_pass_address(lane, pass);
                     if (!text_kv_addresses->valid(pass_handle)) { continue; }
