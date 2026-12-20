@@ -6477,9 +6477,14 @@ wave_plain 的 wall/dt/decode tok/s 波动极大；排查发现 **admission 偶�
 只用 ~0.82 s（142 tok/s），而其它 7 条整段是 **7-lane batch**（n1/n2 的 q5c8 trace 都是
 batch7 75/69 rounds，0 batch8；base trace batch8 34/45，n1 all batch8 46/61）。manifest：
 `t1` q5c8 queued=1；`t2` q5c8b/gdn8/hcup8 各 queued=1（base/base2/q5c8/q8sh/all 没有）。
-在 nsys_batch 每次 arm 之后 sleep 10s 让 WDDM 释放前任 server 的 VRAM 后，下一次又恢复
-batch8（n2 gdn8 74 batch8，n1 all 46）——说明 7-lane 来自前一个 server 内存未完全释放时
-controller auto 把 active concurrency 降到 7，**与所开 env 无关**。因此：
+**更正（见 §173 addendum）**：原文写“sleep 10s 后下一次恢复 batch8”是误读——10/12s 都不够：
+`nsys_batch` sleep10 的 n1/n2、`ctrl_ab` sleep12 的 c1 都是 **按位置交替 8/7/8/7**（base 在偶数
+arm 都 clean、best 在奇数 arm 全 7-lane）；只 sleep 10s 的 n2 gdn8=8 / n1 all=8 恰好是“7-lane
+之后的下一次”。诊断 `seq_diag`（连续两次 base，gap=25s）两次都 clean（`running 8
+(decode-ready 8)`，queued=0）→ 7-lane 来自前任 8-lane server 的 WDDM/VRAM 释放延迟（**12s
+不够、25s 干净**），controller 在内存紧时把 active concurrency 临时降到 7，**与所开 env 无关**。
+判定 clean 的口径：`[throughput] ... running 8 (decode-ready 8)` 且没有 `waiting 1`、request
+summary 没有 `queue Ns`。因此：
 - 4k wave wall/dt A/B 不可用于判断这几个 env（t1/t2 的 q5c8 慢就是撞上 7-lane：t1 queued；
   t2 q5c8 无 queue 但仍有更多 7-lane 尾段；后者的 decode tok/s 42 vs base 59、all 43 全被污染）；
 - 判断以 **nsys batch8 family/逐 kernel 时间** 为准（上节）；4k wave 仅用于 8/8、无错、
@@ -6599,3 +6604,95 @@ include += `<cstdio>/<cstdlib>/<cstring>`；env 生效时打印一行 `[kv-l2]`�
 - 遗留：L2 set-aside 假设否掉之后，485 GB/s 的 cap 仍未解（要 ncu 的 DRAM%/stall 计数器，§170 的
   LaunchFailed 还在）；也可考虑 "cudaGridDependencySynchronize"/stream priority/其它 L2 hint。
   另外 262k 的 KV 实际很大，set-aside 对 QSA 的作用本轮没测（4k 无收益所以没进 262k）。
+
+## 173. 2026-12-20 14:20 485GB/s cap 诊断（standalone microbench + ncu 成功）：单 kernel 能到 92% DRAM peak；**一个 host-alias 路由读一次 ≈ +52 µs**（≈ 全 64 路由 device 读的 80%）
+
+结论：485 GB/s 不是 kernel 的地址模式问题，也不是 TLB/L2 capacity 问题。把 token_gate_up（Q4、
+Paths=8、Fast=1、同 block/同 dot）做成 **standalone microbench**（`.temp/moekern/moebw.cu`，只有权重池
++ x + ids，~2 GB 设备内存）后：**distinct-random 64 routes 的 71.3 MB 读出 = 66 µs（~1.07 TB/s）；
+ncu 同一次 launch：79 µs、dram__bytes_read 71.36 MB、gpu__dram_throughput 92.3% of peak、L1 hit 24.6%、
+L2 hit 8.6%、warps_active 71.5%、long_scoreboard 81.7%、44 regs** → kernel 本身能跑满 DRAM。
+把 expert 基址随机散到 1 GB（gap8）无变化（66.5-73 µs）→ **TLB 不是原因**。
+真正的 smoking gun：**把 1 个 expert（1.114 MB gate+up）放在 host-mapped（cudaHostAllocMapped）内存**：
+onehost-flagoff 67.9 µs → **onehost-1host 119.5 µs（+51.6 µs）**；25% 路由 host → 1370 µs；
+全 host → 6327 µs（11.3 GB/s）；同一 host expert 被 64 路由重复读 → 552 µs（129 GB/s，L2 复用）。
+⇒ §162 ncu 采样到「40 calls 里 ~15 个各带 1 个 host expert、1 个带 2 个」（tokens=5；tokens=8 约 ×1.6 ≈
+0.6 host routes/call）→ 光 gate_up 就 ~+30-35 µs/call ≈ +1.2-1.4 ms/round（GU 5.88 ms 的 ~20-25%），
+down 同理还有一份；这是 "485 GB/s 平均" 的主要稀释之一（而且解释了 nsys 的 per-call 长尾：
+gate_up median 97 µs / p90 284 / max 787，fast ~66 µs 的众数 + 慢尾）。
+**没有做生产代码改动**（只 .temp microbench）：要真正受益需要动 placement/host-tier 策略
+（如把最热的 host expert 换进 device pool / 对 host 路由预取或 staging），这不在 ops/moe scope，
+交 lead 决策；本轮只提交此诊断 + 文档 §173。
+
+### (1) 怎么绕过 ncu 的 kernel-replay 失败
+
+- 之前（§170）ncu 对大 app 报 `LaunchFailed` / `cuda_context_state>> Allocation failed!` → kernel replay
+  要保存/恢复 20 GB runtime 的 context state，起不来。
+- 办法：**standalone microbench**：自己分配 128 MiB×2 codes + 8 MiB×2 scales（省 1 GiB×2 给 gap8 测试）
+  + 32 KB x + 256 个 int 的 ids；`bench_gate_up` 复制真实 `token_gate_up<Q4, Paths=8, Fast=1>` 的
+  block/grid（(512, tokens=8)、256 线程、x 进 shared、同 decode_eight/同 8×fmaf/同 warp_reduce）。
+  编译：vcvars + `nvcc -O3 -arch=sm_89 -std=c++17`（`.temp/moekern/build_bw.ps1`）。
+  ncu 跑法：`ncu.exe --kernel-name regex:bench_gate_up --launch-skip 140 --launch-count 1 --csv --page raw
+  --metrics ... .temp/moekern/moebw.exe`（用 `...\Nsight Compute 2026.4.0\target\windows-desktop-win7-x64\ncu.exe`；
+  PowerShell 里的 `ncu.bat` 不能直接给 subprocess）。**这次 ncu 成功**（不再 LaunchFailed）。
+  → 以后要做 MoE 计数器，先在这个 microbench 里做，再往 app 推。
+- microbench 的测量口径：12 组轮换 ids（同一 pattern 每次 launch 用不同 id set，union 数据 ≫ L2，
+  防跨 launch 复用）；每个 pattern warm 8 + 计时 60；cudaEvent。
+
+### (2) microbench 模式对比（60 次均值；route-weight bytes=64×1.114 MB=71.3 MB 当作分母）
+
+| pattern | µs/launch | “route-weight” GB/s |
+|---|---:|---:|
+| same-expert（64 routes 同一 expert，轮换 expert） | 27.0 | 2638 |
+| contiguous（每 set 连续 64 个 expert，set 间重叠 → L2 偏乐观，不作数） | 43.7 | 1632 |
+| **distinct-rand（64 个随机不同 expert）** | **66.4** | **1073** |
+| distinct-gap8（expert 基址随机散到 1 GB，gap=8） | 73.0 | 976 |
+| onehost-flagoff（ids 同 onehost，但全走 device） | 67.9 | 1051 |
+| **onehost-1host（64 routes 中恰好 1 个 host expert）** | **119.5** | 597 |
+| distinct-device（同 distinct 集合，host flag 全 0） | 66.4 | 1073 |
+| distinct-host25（25% 路由 host） | 1370 | 52 |
+| distinct-hostall（全 host） | 6327 | 11.3 |
+| same-hostall（同一 host expert×64 routes） | 552 | 129 |
+| random-repl（64 随机有放回） | 58.2 | 1225 |
+| range40（40 个 expert 内随机） | 43.1 | 1654 |
+| stream-read 2282 MB（linear uint4） | 2396 | 952 |
+
+- ncu（skip140 = distinct-rand 的一次 launch）：`gpu__time_duration 79.07 µs`、`dram__bytes_read.sum
+  71,355,776`、`gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed 92.27`、`l1tex__t_sector_hit_rate
+  24.59%`、`lts__t_sector_hit_rate 8.57%`、`sm__throughput 29.65%`、`sm__warps_active 71.54%`、
+  `smsp__warp_issue_stalled_long_scoreboard 81.72%`（short 1.54）、`launch__registers_per_thread 44`。
+  → **92% DRAM peak**，完全不是 SM 受限；ncu 的 79 µs 比 cudaEvent 的 66 µs 略慢（ncu 扰动）。
+- **host 读的成本**：1.114 MB 的 gate+up 行（一个 expert）从 host-mapped 读 → +51.6 µs，
+  折 ~21 GB/s（PCIe 带宽级）；比它按字节占比应有的 ~1/64 大得多。全 host 11.3 GB/s ≈ PCIe 上限。
+- 这个 microbench 的 66 µs 与 §162 的单 launch ncu 结果一致：当时 skip1600 的 P4（tokens=5、40 routes、
+  44.6 MB）干净值是 **47.0 µs ≈ 950 GB/s**（“单个 launch 能到峰值”），只是 nsys 平均（127 µs/call）
+  被慢 call 拉低。
+
+### (3) 与真实 app 的对照 / 还差的部分
+
+- 真实 FAST(P8) 4k nsys 的 per-call 分布（`prof_fast8_4k` 的 2736 次 token_gate_up）：**median 97.2 µs，
+  mean 127.4，p10 30.3，p90 284.4，max 786.9**；bucket（µs）: <25:198, 25-50:643, 50-75:280, 75-100:345,
+  100-150:422, 150-200:343, 200-300:291, 300-500:191, >500:214。down（2735 次）：median 60.4, mean 80.8,
+  p90 175, max 637。→ **双峰/长尾**：快 call ≈ 66-70 µs（microbench 的速度），慢 call 是 2-10×。
+- 用 §162 的 ncu host 采样：tokens=5 时平均 0.425 host-route/call（15×1 + 1×2 out of 40）；
+  tokens=8 估 0.6-0.7 → +31-36 µs/call → gate_up +1.2-1.4 ms/round；down 同 ids 的 host 路由也读
+  它的 down 图（0.688 MB，约 +30 µs/route？）→ 再来 ~0.5-1 ms/round。合计 ~2 ms/round ≈ 10% 的
+  round time。**可解释一部分 485 GB/s：fast 部分 ~900 GB/s，慢尾（host）把它拉低**。
+- 仍未闭合：fast-mode 66 µs 对应 1073 GB/s，但真实 median 97 µs（~730 GB/s）——快 call 也比 microbench
+  慢 ~45%；可能是 app 里 host 读的 PCIe 抖动、KV host-tier 传输争 PCIe、其它 kernel 的 L2/TLB 污染等。
+  要再往下拆，可在这个 microbench 上加"host 占比 0/1/2"的分布 + 在 app 里统计 host hits per call
+  （需 device 计数，或从 ncu 序列）。
+
+### (4) 复现 / 文件
+
+- `.temp/moekern/moebw.cu`（standalone gate_up microbench；host pool 用 cudaHostAlloc Mapped +
+  cudaHostGetDevicePointer，host_flag[256]、g_base/u_base 表）、`build_bw.ps1`、`patch_bw*.py`；
+  run：`python .temp/qsa_stream/bench_mutex.py .temp/moekern/moebw.exe`。
+- ncu: `.temp/moekern/ncu_moebw.out`；分析 `ncu_summ.py`；histogram: `gu_hist.py` on
+  `.temp/moekern/prof_fast8_4k.sqlite`。
+- 本轮无生产代码改动（无 4k/262k A/B，无需门禁）；文档仅此 §173。
+- 建议下一步（要 lead 决定，超出 ops/moe）：(a) 把最常被选中的 host-resident expert 换进 device pool
+  或提高 device expert cache（placement/占用策略）；(b) 或在 decode 时把 host 路由的图预取到 device
+  scratch（需要 workspace + 搬运；单次 1.1MB 的 PCIe 拷贝 ~50 µs 与直接读差不多，要能 overlap 才有收益）；
+  (c) 或减少 host 命中（placement 静态划分本身是 "冷 expert 放 host" 的策略——可以用 route 统计重新
+  选 hot set）。
