@@ -5855,3 +5855,67 @@ batch4、max_new=32 到 batch7；**max_new=64 到 batch8**：tok 分布 1:760 / 
   DRAM 流量不是主瓶颈？）；(c) 4k 的 batch 调度抖动是该口径的固有问题，4k A/B 仅供参考，以 262k 为准；
   (d) 给 graph batch8 做真正的 device probe（host-mapped 或 device printf sampling），本轮用 eager
   batch8 代替。
+
+## 166. 2026-12-20 12:12 C8 262k graph 验证 §163 的最终 QSA env（state8/slots49152）：8/8，wall 344.74 s，aggregate 6,073 tok/s；C1 state8 的 slots53248 边界 → 7.01k
+
+结论：§163 的最终 QSA env 在 **C=8 262k（8 lanes, chars875000, max_new64, graph）**、state8 +
+slots49152（避开当前环境 slots65536 的 WDDM slow state）下：**8/8 ok，wall 344.74 s**（§157
+slots65536 基线 368.87 s，−24.13 s / −6.54%），**aggregate 2,093,674 / 344.74 = 6,073 tok/s**
+（基线 5,676，+7.0%）；server per-request prefill **5.91–6.28k**（基线 5.54–5.86k）；TTFT
+5m38.6–5m42.7 s（基线 6m2.8–6m6.9）；decode 29.6–33.5 tok/s（max_new64）。prompt 合计 2,093,674
+不变（各 lane 261,440–261,946），无 `unable to reserve` / `cudaError` / `CUDA_CHECK` / `illegal`。
+`free_after_mib=603.2`（`[qsa-stream] streamed_device_mib=1890.6`）。
+
+### (1) 运行配方 / 实际路径
+
+- 命令（`k3_run.py --hash --cuda-graph --lanes 8 --chars 875000 --max-new 64`）：
+  base = §157 C8 配方（slots65536/ec16000/group0=2048/state8/controller8/REFINE_SPLIT=16/
+  DIRECT_GUARD/SAFE_HOST_FALLBACK/PLE_PREFETCH=0/…），extra =
+  `NINFER_QSA_NO_TIER_WINDOW_DIRECT=0;NINFER_QSA_STREAM_SLOTS=49152;NINFER_QSA_TIER_GROUP0=2048;
+  NINFER_QSA_RESOLVE_PARALLEL=1;NINFER_QSA_INDEX_WINDOW=256;NINFER_QSA_REFINE_FAST=1;
+  NINFER_QUEUE_PREFILL_RATE=4000`。exe 快照 `build-win/apps/k3_qsa5.exe`（commit 549efb1b9）。
+- 启动日志明确走 demand：`[qsa-tier] NINFER_QSA_TIER_DIRECT_GUARD: width=2048 batch=1
+  visible_blocks=49664 bound=49664 > n_slots=49152; routing the prefill/verify pass through the
+  demand path`（仅首条打印，static told）。即 8 lane 的每个 prefill pass 与 C1 slots49152 同一
+  demand 路径，§163 的 parallel resolver / index window / refine_fast 生效；graph 的 decode
+  仍走 direct（8×513≤49152）。
+- 之前试过 C8 262k graph state8/slots65536：`free_after_mib=263.2` → WDDM slow state（819 tok/s，
+  8 lane 全 prefill），已中止（§163 的 `k3_final_c8_262k_mn8.err`）；本轮不重复。
+
+### (2) 正确性口径
+
+- 8/8，finish 全 `length`，各 64 tokens，content 空、reasoning 正常；prompt tokens 逐 lane 不变。
+  `run_hash` 的 reasoning_sha256 依次为
+  `6a3fa5d8b922 7b8482a1d8a2 fbe7282b410b ba74144307f8 86ec898d071f 010ffcc833f0
+  e494228de863 6a3b9e8cb8cc`；**不能拿上一轮 slots65536 的 8 个 hash 当 golden**：C8 多 lane
+  greedy 本身就是 run-to-run 多 outcome（§154 的 4k outcome pool 已记录；本轮 8 个 hash 与
+  `final_c8_262k_mn64` 的 8 个都不同属同一现象）。
+- QSA env 的 bit-exact 正确性由 §163 同 exe 的 24-id golden / PPL golden / 4k64
+  (`839c71ae…`，pool 内) / C8 4k24（8/8、全部落在 §154 graph1 pool）承担；本轮 262k 只验证
+  8 lane 规模下 8/8、无异常、token/prompt 正常。
+
+### (3) C1 state8 的 slots 边界（补 §163 的 6.93k → ≥7k）
+
+`k3_c1_s53248_g1024`：C1 262k eager、state8（沿用 base 的 8 张 state image，不用 §163 的 state1）、
+`NINFER_QSA_STREAM_SLOTS=53248 NINFER_QSA_TIER_GROUP0=1024 NINFER_QSA_RESOLVE_PARALLEL=1
+NINFER_QSA_INDEX_WINDOW=256 NINFER_QSA_REFINE_FAST=1`（其余同 base，`NO_TIER_WINDOW_DIRECT=1`）：
+**wall 37.34 s，TTFT 37.2 s，prefill 7.01k tok/s，decode 109.8 tok/s，free_after_mib=510.0**。
+对比同 state8/slots49152 的 37.77 s / 6.93k：−0.43 s，达 7k 门槛；slots 增加 4096×2176 B×10 层
+= +85 MiB device，free 仍够（510 MiB），未触发 slow state。state8/slots65536 仍因当前环境
+free_after 过低（~200–350 MiB）在 slow state，留待内存恢复；slots53248 下 C8 的 direct guard
+会在早段（visible_blocks≤53248）转 direct、尾段仍 demand，是混合路径，本轮未跑（把锁让给
+moe 的 262k 测试；如需要可在内存允许时再测 C8 53248 的 aggregate）。
+
+### (4) 复现 / 文件
+
+- C8 262k：`python .temp\qsa_stream\bench_mutex.py python .temp\qsa_stream\k3_run.py --name
+  k3_c8_262k_mn64_s49152 --exe build-win\apps\k3_qsa5.exe --hash --cuda-graph --lanes 8
+  --chars 875000 --max-new 64 --ready-timeout 500 --timeout 2400 --extra
+  "NINFER_QSA_NO_TIER_WINDOW_DIRECT=0;NINFER_QSA_STREAM_SLOTS=49152;NINFER_QSA_TIER_GROUP0=2048;
+  NINFER_QSA_RESOLVE_PARALLEL=1;NINFER_QSA_INDEX_WINDOW=256;NINFER_QSA_REFINE_FAST=1;
+  NINFER_QUEUE_PREFILL_RATE=4000"` → `k3_c8_262k_mn64_s49152.{err,wave}`。
+- C1 边界：`k3_run.py --name k3_c1_s53248_g1024 --exe build-win\apps\k3_qsa5.exe --extra
+  "NINFER_QSA_STREAM_SLOTS=53248;NINFER_QSA_TIER_GROUP0=1024;NINFER_QSA_RESOLVE_PARALLEL=1;
+  NINFER_QSA_INDEX_WINDOW=256;NINFER_QSA_REFINE_FAST=1"` → `k3_c1_s53248_g1024.{err,wave}`。
+- 本轮无源码改动（仅文档 §166）；exe 仍为 `build-win/apps/k3_qsa5.exe`（549efb1b9 + 当时共享树
+  上其他 agent 已提交的 env-gated 默认关改动）。
