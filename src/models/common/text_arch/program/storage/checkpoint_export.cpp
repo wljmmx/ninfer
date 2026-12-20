@@ -137,6 +137,13 @@ std::optional<CheckpointExport> ProgramImpl::export_checkpoint(CheckpointHandle 
         if (stream != nullptr && stream->enabled() && out.frontier != 0) {
             const std::int32_t row = text_kv_addresses->bound_row(address);
             const std::uint32_t blocks = (out.frontier + 3U) / 4U;
+            if (std::getenv("NINFER_KVT_DEBUG") != nullptr) {
+                std::fprintf(stderr,
+                             "[tier-stream-export] frontier=%u row=%d blocks=%u blocks_per_row=%lld\n",
+                             out.frontier, row, blocks,
+                             static_cast<long long>(stream->blocks_per_row()));
+                std::fflush(stderr);
+            }
             if (row >= 0 && blocks <= static_cast<std::uint32_t>(stream->blocks_per_row())) {
                 const std::size_t kv_bytes = stream->checkpoint_row_kv_bytes(blocks);
                 const std::size_t index_bytes = stream->checkpoint_row_index_bytes(blocks);

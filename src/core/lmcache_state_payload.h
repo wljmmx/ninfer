@@ -22,17 +22,27 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 namespace ninfer::core::lmcache {
 
 // The prefix every state object starts with.
 inline constexpr std::size_t kStateLengthBytes = 4;
+// Q54: when a sidecar capacity is registered the state object carries its length right after
+// valid_tokens, and the sidecar bytes are the last region of the object (zero padded to the
+// capacity). Capacity 0 keeps the L7-b layout byte for byte (a non-PLE model shares no salt with a
+// PLE one, so old entries stay valid for it).
+inline constexpr std::size_t kStateSidecarLengthBytes = 4;
+// The fixed header of a sidecar-carrying state object: valid_tokens + sidecar_length.
+inline constexpr std::size_t kStateSidecarHeaderBytes = 8;
 
 // What the state group registers, and what the bridge checks a payload against.
 [[nodiscard]] inline std::size_t state_object_bytes(std::size_t image_bytes,
-                                                    std::size_t chunk_bytes) {
-    return kStateLengthBytes + image_bytes + chunk_bytes;
+                                                    std::size_t chunk_bytes,
+                                                    std::size_t sidecar_capacity = 0) {
+    if (sidecar_capacity == 0) { return kStateLengthBytes + image_bytes + chunk_bytes; }
+    return kStateSidecarHeaderBytes + image_bytes + chunk_bytes + sidecar_capacity;
 }
 
 struct StateObjectView {
@@ -41,6 +51,9 @@ struct StateObjectView {
     // The whole tail region, in page order, zero past what was carried. The reader cuts the pages
     // it needs out of it; the padding is what makes a blind cut safe.
     std::span<const std::byte> tail;
+    // Q54 PLE/QSA sidecar blob (lmcache_sidecar.h): the bytes actually carried, i.e. the prefix of
+    // the zero-padded capacity. Empty when the object has no sidecar region.
+    std::span<const std::byte> sidecar;
 };
 
 namespace detail {
@@ -63,18 +76,44 @@ inline void put_u32_le(std::byte* out, std::uint32_t value) {
 
 // `tail` may be shorter than chunk_bytes -- at the end of an export it is whatever pages the capture
 // actually held -- and the remainder stays zero.
-[[nodiscard]] inline std::vector<std::byte> encode_state_object(std::span<const std::byte> image,
-                                                                std::uint32_t valid_tokens,
-                                                                std::span<const std::byte> tail,
-                                                                std::size_t chunk_bytes) {
-    std::vector<std::byte> out(state_object_bytes(image.size(), chunk_bytes), std::byte{0});
+[[nodiscard]] inline std::vector<std::byte> encode_state_object(
+    std::span<const std::byte> image, std::uint32_t valid_tokens,
+    std::span<const std::byte> tail, std::size_t chunk_bytes,
+    std::span<const std::byte> sidecar = {}, std::size_t sidecar_capacity = 0) {
+    if (sidecar_capacity == 0) {
+        if (!sidecar.empty()) {
+            throw std::invalid_argument("a sidecar needs a registered sidecar capacity");
+        }
+        std::vector<std::byte> out(state_object_bytes(image.size(), chunk_bytes), std::byte{0});
+        detail::put_u32_le(out.data(), valid_tokens);
+        if (!image.empty()) {
+            std::copy(image.begin(), image.end(), out.begin() + kStateLengthBytes);
+        }
+        if (!tail.empty()) {
+            const std::size_t carried = std::min(tail.size(), chunk_bytes);
+            std::copy_n(tail.begin(), carried, out.begin() + kStateLengthBytes + image.size());
+        }
+        return out;
+    }
+    if (sidecar.size() > sidecar_capacity) {
+        throw std::invalid_argument("sidecar does not fit the registered sidecar capacity");
+    }
+    std::vector<std::byte> out(state_object_bytes(image.size(), chunk_bytes, sidecar_capacity),
+                               std::byte{0});
     detail::put_u32_le(out.data(), valid_tokens);
+    detail::put_u32_le(out.data() + kStateLengthBytes,
+                       static_cast<std::uint32_t>(sidecar.size()));
     if (!image.empty()) {
-        std::copy(image.begin(), image.end(), out.begin() + kStateLengthBytes);
+        std::copy(image.begin(), image.end(), out.begin() + kStateSidecarHeaderBytes);
     }
     if (!tail.empty()) {
         const std::size_t carried = std::min(tail.size(), chunk_bytes);
-        std::copy_n(tail.begin(), carried, out.begin() + kStateLengthBytes + image.size());
+        std::copy_n(tail.begin(), carried,
+                    out.begin() + kStateSidecarHeaderBytes + image.size());
+    }
+    if (!sidecar.empty()) {
+        std::copy(sidecar.begin(), sidecar.end(),
+                  out.begin() + kStateSidecarHeaderBytes + image.size() + chunk_bytes);
     }
     return out;
 }
@@ -84,13 +123,24 @@ inline void put_u32_le(std::byte* out, std::uint32_t value) {
 // take image bytes for tail bytes (wrong data, no error), so it is a miss.
 [[nodiscard]] inline std::optional<StateObjectView>
 decode_state_object(std::span<const std::byte> object, std::size_t image_bytes,
-                    std::size_t chunk_bytes) {
+                    std::size_t chunk_bytes, std::size_t sidecar_capacity = 0) {
     if (image_bytes == 0 || chunk_bytes == 0) { return std::nullopt; }
-    if (object.size() != state_object_bytes(image_bytes, chunk_bytes)) { return std::nullopt; }
+    if (object.size() != state_object_bytes(image_bytes, chunk_bytes, sidecar_capacity)) {
+        return std::nullopt;
+    }
     StateObjectView view;
     view.valid_tokens = detail::get_u32_le(object.data());
-    view.image        = object.subspan(kStateLengthBytes, image_bytes);
-    view.tail         = object.subspan(kStateLengthBytes + image_bytes, chunk_bytes);
+    if (sidecar_capacity == 0) {
+        view.image = object.subspan(kStateLengthBytes, image_bytes);
+        view.tail  = object.subspan(kStateLengthBytes + image_bytes, chunk_bytes);
+        return view;
+    }
+    const std::size_t sidecar_length = detail::get_u32_le(object.data() + kStateLengthBytes);
+    if (sidecar_length > sidecar_capacity) { return std::nullopt; }
+    view.image = object.subspan(kStateSidecarHeaderBytes, image_bytes);
+    view.tail  = object.subspan(kStateSidecarHeaderBytes + image_bytes, chunk_bytes);
+    view.sidecar = object.subspan(kStateSidecarHeaderBytes + image_bytes + chunk_bytes,
+                                  sidecar_length);
     return view;
 }
 

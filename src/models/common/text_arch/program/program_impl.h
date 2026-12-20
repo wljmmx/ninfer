@@ -257,6 +257,14 @@ struct CheckpointState {
     // PLE n-gram history + hash tail of the captured lane at `frontier`. Qwen4Exp keeps these
     // outside the StateImage; carrying the 144 KiB sidecar lets a local prefix reuse be exact.
     std::shared_ptr<const ::ninfer::models::ple::PleSlotSnapshot> ple;
+    // Q54 LMCache sidecars: an externally imported record gets a brand-new state image slot/page
+    // run, so the QSA per-slot tail and (streamed) the 4-token host blocks have to travel with the
+    // record. Local captures leave these empty: the lane's slot and row remain valid for reuse.
+    std::vector<std::byte> qsa_tail;
+    std::vector<std::byte> qsa_stream_kv;
+    std::vector<std::byte> qsa_stream_index;
+    std::uint32_t qsa_stream_blocks     = 0;
+    std::uint32_t qsa_stream_source_row = 0;
 };
 
 // What a checkpoint export hands back: the Host bytes of its KV prefix, page by page, with the
@@ -311,6 +319,8 @@ public:
     // a refusal; `error` carries the reason a refusal gives, because "the tier had it but the import
     // declined" must not look like a miss.
     [[nodiscard]] std::optional<TierSource> tier_open(const RequestBasePlan& base, std::string* error);
+    // PLE n-gram history or QSA per-slot tail: state a checkpoint needs outside StateImage/KV.
+    [[nodiscard]] bool has_checkpoint_sidecars() const noexcept;
     [[nodiscard]] PrefixShortlistKey checkpoint_key(CheckpointHandle, std::uint32_t frontier) const;
     [[nodiscard]] runtime::ContextResourceUsage
         checkpoint_footprint(std::span<const CheckpointHandle>) const;
@@ -370,7 +380,7 @@ public:
         const CheckpointExport& kv, const std::vector<std::string>& state_shards,
         std::shared_ptr<const PreparedCaptureBacking> identity = nullptr,
         const PrefixShortlistKey* key = nullptr, std::string* error = nullptr,
-        bool pin_pages = true);
+        bool pin_pages = true, const CheckpointStateExport* sidecar = nullptr);
     // The same fingerprinting and shard-splitting, stopping at the source. The third tier has bytes
     // and no identity, which is exactly the case this stops for.
     [[nodiscard]] std::optional<TierSource> import_checkpoint_source_current_layout(

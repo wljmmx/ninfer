@@ -23,6 +23,8 @@
 #include <string>
 #include <vector>
 
+#include "models/common/text_arch/state/qsa_stream_runtime.h"
+
 namespace ninfer::models::text_arch::detail {
 namespace {
 
@@ -66,7 +68,7 @@ std::optional<TierSource> ProgramImpl::import_checkpoint_source_current_layout(
 std::optional<CheckpointHandle> ProgramImpl::import_checkpoint_current_layout(
     const CheckpointExport& kv, const std::vector<std::string>& state_shards,
     std::shared_ptr<const PreparedCaptureBacking> identity, const PrefixShortlistKey* key,
-    std::string* error, bool pin_pages) {
+    std::string* error, bool pin_pages, const CheckpointStateExport* sidecar) {
     // Same rule the disk tier states for itself in `tier_open`: a record that arrived as bytes
     // carries the main KV run and the state image, never the draft/backend KV. Restoring it under a
     // speculative backend is allowed by default because that backend only proposes -- the target
@@ -89,7 +91,104 @@ std::optional<CheckpointHandle> ProgramImpl::import_checkpoint_current_layout(
         if (error != nullptr) { *error = std::move(why); }
         return std::nullopt;
     }
-    return adopt_checkpoint_source(std::move(*source), std::move(identity), key, why);
+    // Q54 LMCache sidecars: the image and pages are brand new here, so PLE/QSA state that was
+    // outside StateImage/KV has to travel with the record (a local reuse keeps its lane slot and
+    // needs none of this). A model that needs a sidecar refuses a record without it instead of
+    // binding with stale PLE/QSA state.
+    const bool need_ple = ple != nullptr && ple->present();
+    if (need_ple && (sidecar == nullptr || !sidecar->ple || !sidecar->ple->valid)) {
+        discard_tier_source(*source);
+        if (error != nullptr) { *error = "a PLE model's cache record carries no PLE sidecar"; }
+        return std::nullopt;
+    }
+    if (sidecar != nullptr) {
+        if (sidecar->ple) { source->ple = sidecar->ple; }
+        source->qsa_tail = sidecar->qsa_tail;
+    }
+    const std::size_t qsa_tail_bytes = decoder->text_kv.qsa_tail_slot_bytes();
+    if (qsa_tail_bytes != 0 && source->qsa_tail.size() != qsa_tail_bytes) {
+        discard_tier_source(*source);
+        if (error != nullptr) {
+            *error = "cache record QSA tail size does not match this model's state slot";
+        }
+        return std::nullopt;
+    }
+    if (qsa_tail_bytes == 0 && !source->qsa_tail.empty()) {
+        discard_tier_source(*source);
+        if (error != nullptr) { *error = "cache record carries a QSA tail for a model without one"; }
+        return std::nullopt;
+    }
+    const std::size_t qsa_index_page_bytes = decoder->text_kv.qsa_index_page_bytes();
+    if (qsa_index_page_bytes != 0) {
+        if (kv.qsa_index_pages != kv.page_count ||
+            kv.qsa_index.size() != qsa_index_page_bytes * static_cast<std::size_t>(kv.page_count)) {
+            discard_tier_source(*source);
+            if (error != nullptr) {
+                *error = "cache record QSA index planes do not match its page run";
+            }
+            return std::nullopt;
+        }
+        // The imported pages are new physical pages: the page-major index planes travel in logical
+        // page order and have to be written to the physical page each logical page landed on.
+        std::vector<std::int32_t> physical;
+        physical.reserve(kv.page_count);
+        for (std::uint32_t index = 0; index < kv.page_count; ++index) {
+            const auto logical = text_kv_addresses->logical_page(*source->text, index);
+            physical.push_back(text_kv_pages->physical_pool().page_index(
+                text_kv_pages->physical(logical)));
+        }
+        decoder->text_kv.copy_qsa_index_pages_from(physical, kv.qsa_index.data(),
+                                                  device.transfer_stream);
+        if (cudaStreamSynchronize(device.transfer_stream) != cudaSuccess) {
+            discard_tier_source(*source);
+            if (error != nullptr) { *error = "QSA index restore copy failed"; }
+            return std::nullopt;
+        }
+    } else if (!kv.qsa_index.empty() || kv.qsa_index_pages != 0) {
+        discard_tier_source(*source);
+        if (error != nullptr) { *error = "cache record carries QSA index for a model without it"; }
+        return std::nullopt;
+    }
+    auto* qsa_stream = decoder->text_kv.qsa_stream_runtime();
+    const bool stream_model = qsa_stream != nullptr && qsa_stream->enabled();
+    if (stream_model) {
+        const std::uint32_t blocks = (kv.frontier + 3U) / 4U;
+        if (kv.qsa_stream_blocks != blocks ||
+            kv.qsa_stream_kv.size() != qsa_stream->checkpoint_row_kv_bytes(blocks) ||
+            kv.qsa_stream_index.size() != qsa_stream->checkpoint_row_index_bytes(blocks) ||
+            kv.qsa_stream_source_row >= qsa_stream->table_rows()) {
+            discard_tier_source(*source);
+            if (error != nullptr) {
+                char detail[320];
+                std::snprintf(detail, sizeof detail,
+                              "cache record streamed-QSA blocks do not match its frontier "
+                              "(frontier=%u blocks=%u want=%u kv=%zu want=%zu index=%zu want=%zu "
+                              "row=%u rows=%llu)",
+                              kv.frontier, kv.qsa_stream_blocks, blocks, kv.qsa_stream_kv.size(),
+                              qsa_stream->checkpoint_row_kv_bytes(blocks),
+                              kv.qsa_stream_index.size(),
+                              qsa_stream->checkpoint_row_index_bytes(blocks),
+                              kv.qsa_stream_source_row,
+                              static_cast<unsigned long long>(qsa_stream->table_rows()));
+                *error = detail;
+            }
+            return std::nullopt;
+        }
+        source->qsa_stream_kv = kv.qsa_stream_kv;
+        source->qsa_stream_index = kv.qsa_stream_index;
+        source->qsa_stream_blocks = kv.qsa_stream_blocks;
+        source->qsa_stream_source_row = kv.qsa_stream_source_row;
+    } else if (kv.qsa_stream_blocks != 0 || !kv.qsa_stream_kv.empty() ||
+               !kv.qsa_stream_index.empty()) {
+        discard_tier_source(*source);
+        if (error != nullptr) {
+            *error = "cache record carries streamed-QSA blocks for a non-streamed cache";
+        }
+        return std::nullopt;
+    }
+    auto adopted = adopt_checkpoint_source(std::move(*source), std::move(identity), key, why);
+    if (!adopted && error != nullptr) { *error = std::move(why); }
+    return adopted;
 }
 
 std::optional<TierSource> ProgramImpl::import_checkpoint_source(
@@ -435,7 +534,12 @@ std::optional<CheckpointHandle> ProgramImpl::adopt_checkpoint_source(
                         .identity = std::move(identity),
                         .key      = key != nullptr ? *key : PrefixShortlistKey{},
                         .frontier = source.frontier,
-                        .ple      = source.ple};
+                        .ple      = source.ple,
+                        .qsa_tail = std::move(source.qsa_tail),
+                        .qsa_stream_kv = std::move(source.qsa_stream_kv),
+                        .qsa_stream_index = std::move(source.qsa_stream_index),
+                        .qsa_stream_blocks = source.qsa_stream_blocks,
+                        .qsa_stream_source_row = source.qsa_stream_source_row};
     checkpoints[handle->index].reserved = false;
     source.text.reset();
     source.state.reset();

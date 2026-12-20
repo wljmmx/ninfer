@@ -30,6 +30,7 @@ struct RuntimeTypes {
     // Namespace-level, not nested in Program, so the runtime layer needs it named here to build the
     // payload an external cache hands back.
     using CheckpointExport  = text_arch::CheckpointExport;
+    using CheckpointStateExport = text_arch::CheckpointStateExport;
     using CacheSessionKey   = text_arch::PreparedSessionKey;
 };
 } // namespace ninfer::models::text_arch

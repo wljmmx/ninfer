@@ -599,7 +599,11 @@ public:
         const CheckpointExport& kv, const std::vector<std::string>& state_shards,
         std::shared_ptr<const detail::PreparedCaptureBacking> identity = nullptr,
         const PrefixShortlistKey* key = nullptr, std::string* error = nullptr,
-        bool pin_pages = true);
+        bool pin_pages = true, const CheckpointStateExport* sidecar = nullptr);
+    // True when a checkpoint of this model has state outside the StateImage/KV page payload: the
+    // PLE n-gram history or the QSA per-slot tail / index. An external cache record for such a
+    // model must carry a sidecar; one without it is a miss, never a half-restored prefix.
+    [[nodiscard]] bool has_checkpoint_sidecars() const;
     [[nodiscard]] CheckpointMetadata checkpoint_metadata(CheckpointHandle checkpoint) const;
     // Every live checkpoint on the same KV history, `checkpoint` included. A release quote can only
     // reach the suffix above another checkpoint's frontier, so a caller that wants a history's pages

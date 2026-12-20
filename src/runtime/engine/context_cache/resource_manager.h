@@ -1,6 +1,8 @@
 #pragma once
 
+#include "core/lmcache_sidecar.h"
 #include "core/prefetch.h"
+#include "models/common/ple.h"
 #include "runtime/contract/resources.h"
 #include "runtime/engine/context_cache/context_cost.h"
 #include "runtime/engine/context_cache/joint_planning.h"
@@ -162,11 +164,20 @@ public:
         // so a resumed prefix would continue a convolution whose past it does not have. Refuse
         // every reuse candidate and let the request prefill cold - correct, just not cached.
         const bool ple_history = program.has_ple_history();
+        // Q54: the external LMCache path carries the PLE + QSA sidecars in the state object once
+        // NINFER_TIER_PLE is on (same gate as the DiskKvTier side; default off). Off keeps the
+        // historical refusal: a record without a sidecar would resume with stale side state.
+        static const bool external_sidecars = [] {
+            const char* value = std::getenv("NINFER_TIER_PLE");
+            return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+        }();
         if (ple_history && !ple_history_told_) {
             ple_history_told_ = true;
             std::fprintf(stderr,
                          "[prefix] PLE history sidecar enabled: local checkpoints carry the "
-                         "nine-column n-gram state and hash tail; external tier restore stays off\n");
+                         "nine-column n-gram state and hash tail; external %s\n",
+                         external_sidecars ? "tier/LMCache restore carries it (NINFER_TIER_PLE=1)"
+                                           : "tier restore stays off");
             std::fflush(stderr);
         }
         if (enabled_) {
@@ -211,7 +222,7 @@ public:
         // Only when the local pool has nothing reusable. candidates() always appends an empty source
         // (the prefill choice) just above, so "no candidates" is never the question -- the question
         // is whether any candidate actually carries a checkpoint.
-        if (!ple_history && enabled_ && checkpoint_cache_ != nullptr &&
+        if ((!ple_history || external_sidecars) && enabled_ && checkpoint_cache_ != nullptr &&
             std::none_of(result.begin(), result.end(),
                          [](const SourceChoice& c) { return c.source.checkpoint.has_value(); })) {
             if (auto restored = restore_from_cache(program, base)) {
@@ -295,6 +306,25 @@ public:
         if (!cached || cached->page_bytes == 0) { return std::nullopt; }
         // A streamed record carries no byte vector by design; its producer fills the extent instead.
         if (!cached->fill && cached->kv_bytes.empty()) { return std::nullopt; }
+        // Q54: PLE n-gram history + QSA tail/index/streamed blocks, outside StateImage/KV. A model
+        // that has that state refuses a record without the sidecar; a malformed blob is a miss.
+        std::optional<ninfer::core::lmcache::CheckpointSidecar> sidecar;
+        if (!cached->sidecar.empty()) {
+            sidecar = ninfer::core::lmcache::decode_sidecar(cached->sidecar);
+            if (!sidecar) {
+                std::fprintf(stderr,
+                             "[lmcache] restore declined: malformed PLE/QSA sidecar (%zu B)\n",
+                             cached->sidecar.size());
+                std::fflush(stderr);
+                return std::nullopt;
+            }
+        }
+        if (program.has_checkpoint_sidecars() && !sidecar) {
+            std::fprintf(stderr,
+                         "[lmcache] restore declined: record carries no PLE/QSA sidecar\n");
+            std::fflush(stderr);
+            return std::nullopt;
+        }
 
         typename Model::CheckpointExport kv;
         kv.page_bytes = cached->page_bytes;
@@ -359,6 +389,27 @@ public:
             return std::nullopt;
         }
 
+        // Q54: hand the sidecar back to the exporter-shaped state; the importer validates its
+        // geometry against the live model and refuses a record that does not fit.
+        typename Model::CheckpointStateExport state_side;
+        if (sidecar) {
+            kv.qsa_index              = sidecar->qsa_index;
+            kv.qsa_index_pages        = sidecar->qsa_index_pages;
+            kv.qsa_stream_kv          = sidecar->qsa_stream_kv;
+            kv.qsa_stream_index       = sidecar->qsa_stream_index;
+            kv.qsa_stream_blocks      = sidecar->qsa_stream_blocks;
+            kv.qsa_stream_source_row  = sidecar->qsa_stream_source_row;
+            state_side.qsa_tail       = sidecar->qsa_tail;
+            if (sidecar->ple_valid) {
+                auto ple = std::make_shared<::ninfer::models::ple::PleSlotSnapshot>();
+                ple->history = sidecar->ple_history;
+                ple->tail = {sidecar->ple_tail[0], sidecar->ple_tail[1]};
+                ple->started = sidecar->ple_started;
+                ple->valid   = true;
+                state_side.ple = std::move(ple);
+            }
+        }
+
         std::string error;
         // Without this key the record is readable and never matchable: checkpoint_matches compares
         // identity_tag and digests against it, and an empty key fails both. That failure is silent --
@@ -374,7 +425,7 @@ public:
         // prune() from reclaiming it. The authoritative bytes are on the cache server anyway.
         const auto handle = program.import_checkpoint_current_layout(
             kv, cached->state_shards, base.capture_backing(),
-            shortlist ? &*shortlist : nullptr, &error, /*pin_pages=*/false);
+            shortlist ? &*shortlist : nullptr, &error, /*pin_pages=*/false, &state_side);
         if (!handle) {
             std::fprintf(stderr, "[lmcache] restore failed: %s\n", error.c_str());
             return std::nullopt;
@@ -587,6 +638,54 @@ public:
         // One element: the image travels whole (v6 1n).
         out.state_shards.emplace_back(reinterpret_cast<const char*>(state->bytes.data()),
                                       state->bytes.size());
+        // Q54: PLE/QSA sidecars for the external cache. Empty on models without them; the LMCache
+        // state object carries this blob in its registered sidecar region (or refuses the store
+        // when it does not fit). The DiskKvTier path builds its own optional spans from the same
+        // export fields. Env off leaves CachedCheckpoint.sidecar empty and the wire object unchanged.
+        static const bool sidecars_enabled = [] {
+            const char* value = std::getenv("NINFER_TIER_PLE");
+            return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+        }();
+        if (sidecars_enabled) {
+            ninfer::core::lmcache::CheckpointSidecar sc;
+            if (state->ple) {
+                sc.ple_history = state->ple->history;
+                sc.ple_tail[0] = state->ple->tail[0];
+                sc.ple_tail[1] = state->ple->tail[1];
+                sc.ple_started = state->ple->started;
+                sc.ple_valid   = state->ple->valid;
+            }
+            sc.qsa_tail               = state->qsa_tail;
+            sc.qsa_index              = kv->qsa_index;
+            sc.qsa_index_pages        = kv->qsa_index_pages;
+            sc.qsa_stream_kv          = kv->qsa_stream_kv;
+            sc.qsa_stream_index       = kv->qsa_stream_index;
+            sc.qsa_stream_blocks      = kv->qsa_stream_blocks;
+            sc.qsa_stream_source_row  = kv->qsa_stream_source_row;
+            // A finish-time export of a streamed-QSA checkpoint has no row bound any more (the
+            // request's KV address was released), so its stream blocks cannot be exported. Storing
+            // that record would overwrite the capture record at the same key with a sidecar-less
+            // state and every restore would be a miss. Skip it; the capture record stays.
+            if (program.kv_streamed_qsa() && sc.qsa_stream_blocks == 0) {
+                std::fprintf(stderr,
+                             "[publish] skipped: streamed-QSA checkpoint frontier %u has no "
+                             "row-bound stream state\n",
+                             kv->frontier);
+                std::fflush(stderr);
+                return;
+            }
+            if (!sc.empty()) { out.sidecar = ninfer::core::lmcache::encode_sidecar(sc); }
+            if (std::getenv("NINFER_KVT_DEBUG") != nullptr) {
+                std::fprintf(stderr,
+                             "[publish] sidecar: ple=%zu qsa_tail=%zu qsa_index=%zu/%u "
+                             "stream_kv=%zu stream_index=%zu blocks=%u row=%u\n",
+                             sc.ple_history.size(), sc.qsa_tail.size(), sc.qsa_index.size(),
+                             sc.qsa_index_pages, sc.qsa_stream_kv.size(),
+                             sc.qsa_stream_index.size(), sc.qsa_stream_blocks,
+                             sc.qsa_stream_source_row);
+                std::fflush(stderr);
+            }
+        }
 
         // Exporting above touches Program and has to stay on this thread. The transfer does not, and
         // it is the expensive part (~1.5 s for 640 tokens), so it goes to the worker. The queue is

@@ -159,6 +159,44 @@ int main() {
                "a zero length is carried verbatim (the caller decides it is a miss)");
     }
 
+    // Q54 state object with a sidecar capacity: [valid][sidecar_len][image][tail][sidecar pad].
+    {
+        using ninfer::core::lmcache::StateObjectView;
+        const std::size_t cap   = 32;
+        const std::vector<std::byte> img = bytes_of(4, 0x11);
+        const std::vector<std::byte> tl  = bytes_of(8, 0x22);
+        const std::vector<std::byte> sc  = bytes_of(3, 0x33);
+        const auto object = encode_state_object(img, 7, tl, 8, sc, cap);
+        expect(object.size() == state_object_bytes(4, 8, cap),
+               "a sidecar state object has the registered capacity size");
+        const auto view = decode_state_object(object, 4, 8, cap);
+        expect(view.has_value() && view->valid_tokens == 7, "sidecar object keeps valid_tokens");
+        if (view) {
+            expect(std::equal(view->image.begin(), view->image.end(), img.begin()) &&
+                       std::equal(view->tail.begin(), view->tail.end(), tl.begin()),
+                   "sidecar object keeps image and tail at their new offsets");
+            expect(view->sidecar.size() == 3 &&
+                       std::equal(view->sidecar.begin(), view->sidecar.end(), sc.begin()),
+                   "sidecar object returns exactly the carried sidecar bytes");
+        }
+        const auto padded = encode_state_object(img, 7, tl, 8, {}, cap);
+        const auto padded_view = decode_state_object(padded, 4, 8, cap);
+        expect(padded_view.has_value() && padded_view->sidecar.empty(),
+               "an empty sidecar is carried as length zero inside the capacity");
+        expect(!decode_state_object(object, 4, 8, 0).has_value(),
+               "a sidecar object is refused by a reader with no sidecar capacity");
+        expect(!decode_state_object(object, 4, 8, cap + 1).has_value(),
+               "a sidecar object with another capacity is refused");
+        bool threw = false;
+        try { (void)encode_state_object(img, 7, tl, 8, bytes_of(cap + 1, 1), cap); }
+        catch (const std::invalid_argument&) { threw = true; }
+        expect(threw, "a sidecar larger than the capacity is refused at encode");
+        auto bad_len = object;
+        bad_len[4] = static_cast<std::byte>(cap + 1);
+        expect(!decode_state_object(bad_len, 4, 8, cap).has_value(),
+               "a sidecar length past the capacity is refused");
+    }
+
     // Q54 sidecar blob: PLE snapshot + QSA tail/index/streamed blocks, magic + version. The
     // transport that would carry it through LMCache is not wired yet (the inline state group has
     // one exact registered shape); this is the versioned format + the checks a reader must do.

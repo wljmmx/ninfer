@@ -221,6 +221,10 @@ struct CachedCheckpoint {
     // One entry for a whole state image. The sharded layout exists for transport sizing, not for
     // import, so a cache that sends the image whole passes a single element.
     std::vector<std::string> state_shards;
+    // Q54: PLE n-gram history + QSA tail / page-major index / streamed-QSA blocks, in the versioned
+    // `core/lmcache_sidecar.h` format. The state image and KV page payload do not carry these.
+    // Empty on a non-PLE/non-QSA model. A PLE/QSA model treats an empty sidecar as a miss.
+    std::vector<std::byte> sidecar;
 };
 
 // A checkpoint cache the engine does not own. Deliberately narrow: a lookup either yields an

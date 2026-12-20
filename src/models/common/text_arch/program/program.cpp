@@ -246,15 +246,11 @@ CheckpointSummary Program::checkpoint_summary(CheckpointHandle h) const {
 }
 
 std::optional<CheckpointExport> Program::export_checkpoint(CheckpointHandle h) {
-    const auto raw = impl_->export_checkpoint(h);
-    if (!raw) { return std::nullopt; }
-    CheckpointExport out;
-    out.frontier   = raw->frontier;
-    out.page_count = raw->page_count;
-    out.page_bytes = raw->page_bytes;
-    out.epochs     = raw->epochs;
-    out.kv_bytes   = raw->kv_bytes;
-    return out;
+    // Pass the whole export through. This wrapper used to copy a hand-written list of fields, and
+    // that list silently dropped every field added later (the QSA index planes, the streamed-QSA
+    // blocks) -- the third tier used the impl_ export directly and saw them, while the LMCache
+    // publish path through here saw zero-sized sidecars. One type, one value, no field list.
+    return impl_->export_checkpoint(h);
 }
 
 // Unlike CheckpointExport there is only one CheckpointStateExport, so this forwards instead of
@@ -286,13 +282,17 @@ bool Program::has_ple_history() const {
 std::optional<CheckpointHandle> Program::import_checkpoint_current_layout(
     const CheckpointExport& kv, const std::vector<std::string>& state_shards,
     std::shared_ptr<const detail::PreparedCaptureBacking> identity, const PrefixShortlistKey* key,
-    std::string* error, bool pin_pages) {
+    std::string* error, bool pin_pages, const CheckpointStateExport* sidecar) {
     // One type now, so it passes straight through. This used to rebuild a detail::CheckpointExport
     // field by field because the two were separate types -- and that hand-written list is exactly
     // what dropped `fill`: a streamed record arrived at the importer with its payload source empty,
     // so the engine rejected a record the cache had already downloaded.
     return impl_->import_checkpoint_current_layout(kv, state_shards, std::move(identity), key,
-                                                   error, pin_pages);
+                                                   error, pin_pages, sidecar);
+}
+
+bool Program::has_checkpoint_sidecars() const {
+    return impl_->has_checkpoint_sidecars();
 }
 
 CheckpointMetadata Program::checkpoint_metadata(CheckpointHandle h) const {

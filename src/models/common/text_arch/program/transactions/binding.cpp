@@ -542,21 +542,28 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
             if (!tx.state_transfer) {
                 throw std::logic_error("binding could not reserve its Host state fork");
             }
+            // QSA's per-state-slot tail is not in the StateImage. It comes from the third tier
+            // (tx.tier) or from an LMCache-imported checkpoint record (tx.source). The imported
+            // image is being copied into its (pending) physical slot on transfer_stream right now;
+            // write the captured tail into THAT slot on the same stream, so it is complete when
+            // the context's completion event (recorded after this binding) fires.
+            const std::vector<std::byte>* qsa_tail = nullptr;
             if (tx.tier && !tx.tier->qsa_tail.empty()) {
-                // QSA's per-state-slot tail is not in the StateImage. The imported image is being
-                // copied into its (pending) physical slot on transfer_stream right now; write the
-                // captured tail into THAT slot on the same stream, so it is complete when the
-                // context's completion event (recorded after this binding) fires.
+                qsa_tail = &tx.tier->qsa_tail;
+            } else if (tx.source && !checkpoint(*tx.source).qsa_tail.empty()) {
+                qsa_tail = &checkpoint(*tx.source).qsa_tail;
+            }
+            if (qsa_tail != nullptr) {
                 const std::int32_t slot =
                     state_store->pending_physical_slot(*tx.reserved_state);
                 const std::size_t expected = decoder->text_kv.qsa_tail_slot_bytes();
-                if (tx.tier->qsa_tail.size() != expected) {
-                    throw std::logic_error("tier QSA tail size does not match this model's slot");
+                if (qsa_tail->size() != expected) {
+                    throw std::logic_error("tier/imported QSA tail size does not match this model");
                 }
-                decoder->text_kv.copy_qsa_tail_slot_from(slot, tx.tier->qsa_tail.data(),
+                decoder->text_kv.copy_qsa_tail_slot_from(slot, qsa_tail->data(),
                                                          device.transfer_stream);
                 if (std::getenv("NINFER_TIER_PLE_PROBE") != nullptr) {
-                    std::vector<std::byte> readback(tx.tier->qsa_tail.size());
+                    std::vector<std::byte> readback(qsa_tail->size());
                     decoder->text_kv.copy_qsa_tail_slot_to(slot, readback.data(),
                                                            device.transfer_stream);
                     if (cudaStreamSynchronize(device.transfer_stream) != cudaSuccess) {
@@ -565,8 +572,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
                     std::fprintf(stderr,
                                  "[tier-qsa] restore lane=%u state_slot=%d bytes=%zu "
                                  "readback_equal=%d\n",
-                                 lane, slot, readback.size(),
-                                 readback == tx.tier->qsa_tail ? 1 : 0);
+                                 lane, slot, readback.size(), readback == *qsa_tail ? 1 : 0);
                     std::fflush(stderr);
                 }
             }
@@ -796,6 +802,19 @@ void ProgramImpl::complete_binding(ContextTransaction& tx, ContextProgress& out)
     // All allocating request installation happens before the irreversible ownership handoff.
     sequences[tx.lane].kv = tx.binding_history;
     install_binding(tx);
+    // Q54: an imported (LMCache) checkpoint record carries the streamed-QSA sidecar; retire_source
+    // may free the record, so copy it out before the ownership handoff below.
+    std::vector<std::byte> source_qsa_stream_kv;
+    std::vector<std::byte> source_qsa_stream_index;
+    std::uint32_t source_qsa_stream_blocks = 0;
+    if (tx.source && !tx.tier) {
+        const auto& record = checkpoint(*tx.source);
+        if (record.qsa_stream_blocks != 0) {
+            source_qsa_stream_kv     = record.qsa_stream_kv;
+            source_qsa_stream_index  = record.qsa_stream_index;
+            source_qsa_stream_blocks = record.qsa_stream_blocks;
+        }
+    }
     const auto retire_source = [&] {
         if (!tx.consume_source) { return; }
         const auto old = *tx.source;
@@ -911,7 +930,19 @@ void ProgramImpl::complete_binding(ContextTransaction& tx, ContextProgress& out)
     // resolver sees misses for these blocks and uploads them from the host authority, which is the
     // same cold-map behaviour the O1 replay experiments verified. Nothing is written before the
     // row is bound, because a new request may land on a different lane than the exporter's.
+    const std::vector<std::byte>* stream_kv    = nullptr;
+    const std::vector<std::byte>* stream_index = nullptr;
+    std::uint32_t stream_blocks                = 0;
     if (tx.tier && tx.tier->qsa_stream_blocks != 0) {
+        stream_kv    = &tx.tier->qsa_stream_kv;
+        stream_index = &tx.tier->qsa_stream_index;
+        stream_blocks = tx.tier->qsa_stream_blocks;
+    } else if (source_qsa_stream_blocks != 0) {
+        stream_kv    = &source_qsa_stream_kv;
+        stream_index = &source_qsa_stream_index;
+        stream_blocks = source_qsa_stream_blocks;
+    }
+    if (stream_blocks != 0) {
         auto* stream = decoder->text_kv.qsa_stream_runtime();
         if (stream == nullptr || !stream->enabled()) {
             throw std::logic_error("tier streamed-QSA state on a non-streamed cache");
@@ -920,24 +951,22 @@ void ProgramImpl::complete_binding(ContextTransaction& tx, ContextProgress& out)
         if (row < 0) {
             throw std::logic_error("tier streamed-QSA state: imported address has no row");
         }
-        const std::uint32_t blocks = tx.tier->qsa_stream_blocks;
-        if (tx.tier->qsa_stream_kv.size() != stream->checkpoint_row_kv_bytes(blocks) ||
-            tx.tier->qsa_stream_index.size() != stream->checkpoint_row_index_bytes(blocks)) {
+        const std::uint32_t blocks = stream_blocks;
+        if (stream_kv->size() != stream->checkpoint_row_kv_bytes(blocks) ||
+            stream_index->size() != stream->checkpoint_row_index_bytes(blocks)) {
             throw std::logic_error("tier streamed-QSA state size does not match this model");
         }
         stream->copy_checkpoint_row_kv_from(static_cast<std::uint32_t>(row), blocks,
-                                            tx.tier->qsa_stream_kv.data());
+                                            stream_kv->data());
         stream->copy_checkpoint_row_index_from(static_cast<std::uint32_t>(row), blocks,
-                                               tx.tier->qsa_stream_index.data(),
-                                               device.transfer_stream);
+                                               stream_index->data(), device.transfer_stream);
         if (cudaStreamSynchronize(device.transfer_stream) != cudaSuccess) {
             throw std::runtime_error("tier streamed-QSA index restore copy failed");
         }
         if (std::getenv("NINFER_TIER_PLE_PROBE") != nullptr) {
             std::fprintf(stderr,
                          "[tier-stream] restore lane=%u row=%d blocks=%u kv=%zu index=%zu\n",
-                         tx.lane, row, blocks, tx.tier->qsa_stream_kv.size(),
-                         tx.tier->qsa_stream_index.size());
+                         tx.lane, row, blocks, stream_kv->size(), stream_index->size());
             std::fflush(stderr);
         }
     }

@@ -1038,6 +1038,11 @@ bool ProgramImpl::tier_selftest() {
     return ok;
 }
 
+bool ProgramImpl::has_checkpoint_sidecars() const noexcept {
+    if (ple != nullptr && ple->present()) { return true; }
+    return decoder != nullptr && decoder->text_kv.qsa_tail_slot_bytes() != 0;
+}
+
 std::optional<TierSource> ProgramImpl::tier_open(const RequestBasePlan& base, std::string* error) {
     if (kv_tier == nullptr || !base.impl_) { return std::nullopt; }
     // Qwen4Exp keeps its PLE n-gram history outside the StateImage. The tier payload now carries it

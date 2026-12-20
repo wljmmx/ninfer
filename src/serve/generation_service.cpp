@@ -136,9 +136,26 @@ public:
         // the registered shape, which is also what publish() checks the payload against.
         const std::size_t chunk_bytes =
             static_cast<std::size_t>(config.pages_per_chunk) * geometry.page_bytes;
+        // Q54: with NINFER_TIER_PLE=1 the state object grows a fixed sidecar region for the PLE /
+        // QSA state outside StateImage/KV. Capacity defaults to the state image size and can be
+        // raised with NINFER_LMCACHE_SIDECAR_MB; a sidecar that does not fit refuses the store.
+        // Capacity 0 (env off) keeps the historical L7-b object and salt.
+        sidecar_capacity_ = 0;
+        if (const char* env = std::getenv("NINFER_TIER_PLE");
+            env != nullptr && *env != '\0' && std::strcmp(env, "0") != 0) {
+            sidecar_capacity_ = geometry.state_image_bytes;
+            if (const char* mb = std::getenv("NINFER_LMCACHE_SIDECAR_MB");
+                mb != nullptr && *mb != '\0') {
+                const long long parsed = std::strtoll(mb, nullptr, 10);
+                if (parsed > 0) {
+                    sidecar_capacity_ = static_cast<std::size_t>(parsed) * 1024ULL * 1024ULL;
+                }
+            }
+        }
         config.state = ninfer::core::lmcache::GroupSpec::exact(
             "uint8",
-            ninfer::core::lmcache::state_object_bytes(geometry.state_image_bytes, chunk_bytes));
+            ninfer::core::lmcache::state_object_bytes(geometry.state_image_bytes, chunk_bytes,
+                                                       sidecar_capacity_));
         config.state.window_chunks = 1;
         config.state.recurrent     = true;
         // The key is the model and the tokens; the geometry is what changes when the format or the
@@ -157,6 +174,11 @@ public:
                             std::to_string(geometry.state_image_bytes) + ":k" +
                             std::to_string(geometry.kv_dtype_tag) + "p" +
                             std::to_string(geometry.kv_planes) + ":l7b1";
+        // Q54: the sidecar-carrying state object has a different layout; its capacity is part of
+        // the shape, so it is part of the key. Capacity 0 keeps the old salt byte for byte.
+        if (sidecar_capacity_ != 0) {
+            config.cache_salt += ":q54s" + std::to_string(sidecar_capacity_);
+        }
         cache_salt_ = config.cache_salt;
         page_bytes_    = geometry.page_bytes;
         page_tokens_   = static_cast<std::size_t>(geometry.page_tokens);
@@ -376,8 +398,8 @@ public:
         // L7-b: [u32 valid_tokens][state image][tail chunk]. The size is exact, so an object that
         // does not have it is not one this client wrote (or one written before the salt version
         // changed) -- a miss, not a guess at where the image starts.
-        const auto object =
-            ninfer::core::lmcache::decode_state_object(state, image_bytes_, chunk_bytes_total);
+        const auto object = ninfer::core::lmcache::decode_state_object(
+            state, image_bytes_, chunk_bytes_total, sidecar_capacity_);
         if (!object) { return std::nullopt; }
         const std::uint32_t valid_tokens = object->valid_tokens;
         // Zero is "no length recorded", and a length longer than the prompt describes a prefix this
@@ -458,6 +480,9 @@ public:
         log_process_memory("restore-ready");
         out.state_shards.emplace_back(reinterpret_cast<const char*>(object->image.data()),
                                       object->image.size());
+        if (!object->sidecar.empty()) {
+            out.sidecar.assign(object->sidecar.begin(), object->sidecar.end());
+        }
         return out;
     }
 
@@ -909,6 +934,10 @@ public:
         if (checkpoint.page_bytes == 0 || checkpoint.kv_bytes.empty()) {
             return refuse("checkpoint has no pages or no bytes");
         }
+        if (checkpoint.sidecar.size() > sidecar_capacity_) {
+            return refuse("PLE/QSA sidecar does not fit the registered LMCache state capacity "
+                          "(raise NINFER_LMCACHE_SIDECAR_MB or store a shorter prefix)");
+        }
 
         // Only whole chunks can be addressed, so the key and the KV group stay chunk-aligned. The
         // partial trailing chunk is not thrown away any more: it rides in the state object (L7-b).
@@ -990,7 +1019,9 @@ public:
             payload = ninfer::core::lmcache::encode_state_object(
                 std::span<const std::byte>(reinterpret_cast<const std::byte*>(state.data()),
                                            state.size()),
-                valid_tokens, tail, chunk_bytes_total);
+                valid_tokens, tail, chunk_bytes_total,
+                std::span<const std::byte>(checkpoint.sidecar.data(), checkpoint.sidecar.size()),
+                sidecar_capacity_);
         }
 
         // No backend-wide lock: publish_parts runs on the writer thread and Bridge::publish leases
@@ -1089,6 +1120,8 @@ private:
     std::size_t image_bytes_ = 0;
     std::size_t chunk_bytes_ = 0;
     std::size_t chunk_tokens_ = 0;
+    // Q54: fixed sidecar region inside the state object (0 = historical L7-b object, env off).
+    std::size_t sidecar_capacity_ = 0;
     std::int64_t instance_tag_ =
         static_cast<std::int64_t>(std::chrono::system_clock::now().time_since_epoch().count());
     std::string cache_salt_;
