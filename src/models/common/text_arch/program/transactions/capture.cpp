@@ -2,6 +2,8 @@
 #include "models/common/text_arch/program/context_work.h"
 #include "models/common/text_arch/program/storage/checkpoint_tier_adapter.h"
 #include "core/device.h"
+#include "ops/loop/loop_adapter.hpp"
+#include "models/common/text_arch/state/qsa_stream_runtime.h"
 
 #include <algorithm>
 #include <span>
@@ -549,6 +551,34 @@ void ProgramImpl::publish_capture(ContextTransaction& tx) {
                      state_store->device_resident(source_state) ? 1 : 0, local_qsa_tail.size());
         std::fflush(stderr);
     }
+    const auto capture_local_stream =
+        [&](std::uint32_t frontier,
+            const std::shared_ptr<KVHistory>& history) -> std::shared_ptr<const LocalQsaStreamSidecar> {
+        if (!ninfer::loop::loop_adapter().loaded() || decoder == nullptr || !history) {
+            return nullptr;
+        }
+        auto* stream = decoder->text_kv.qsa_stream_runtime();
+        if (stream == nullptr || !stream->enabled() || frontier == 0) { return nullptr; }
+        const std::uint32_t blocks = (frontier + 3U) / 4U;
+        if (blocks > static_cast<std::uint32_t>(stream->blocks_per_row())) { return nullptr; }
+        const std::size_t passes = 1U + history->loop_passes.size();
+        auto sidecar = std::make_shared<LocalQsaStreamSidecar>();
+        sidecar->blocks = blocks;
+        sidecar->kv.resize(passes);
+        sidecar->index.resize(passes);
+        for (std::size_t pass = 0; pass < passes; ++pass) {
+            const std::uint32_t row =
+                static_cast<std::uint32_t>(tx.lane) +
+                static_cast<std::uint32_t>(pass * max_concurrency);
+            sidecar->kv[pass].resize(stream->checkpoint_row_kv_bytes(blocks));
+            stream->copy_checkpoint_row_kv_to(row, blocks, sidecar->kv[pass].data());
+            sidecar->index[pass].resize(stream->checkpoint_row_index_bytes(blocks));
+            stream->copy_checkpoint_row_index_to(row, blocks, sidecar->index[pass].data(),
+                                                  device.transfer_stream);
+        }
+        if (cudaStreamSynchronize(device.transfer_stream) != cudaSuccess) { return nullptr; }
+        return sidecar;
+    };
     for (const auto& [handle, role] : tx.capture_points) {
         state_store->retain_checkpoint_reference(source_state);
         checkpoints[handle.index].value = CheckpointState{
@@ -563,6 +593,9 @@ void ProgramImpl::publish_capture(ContextTransaction& tx) {
             .tail_hidden_valid = true,
             .ple               = ple_snapshot};
         checkpoints[handle.index].value->qsa_tail = local_qsa_tail;
+        checkpoints[handle.index].value->local_qsa_stream =
+            capture_local_stream(checkpoints[handle.index].value->frontier,
+                                 checkpoints[handle.index].value->kv);
         checkpoints[handle.index].reserved = false;
     }
     // port (sm_89): Q54. This is the moment the content is in place - the loop above gave every

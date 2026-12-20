@@ -518,6 +518,80 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
         const bool host_state = source   ? !state_store->device_resident(checkpoint(*source).state)
                                 : tx.tier ? !state_store->device_resident(*tx.tier->state)
                                           : false;
+        if (std::getenv("NINFER_LOOP_PROBE") != nullptr && source) {
+            std::fprintf(stderr,
+                         "[loop-tail] source lane=%u state_device=%d state_host=%d borrow_state=%d "
+                         "split_state=%d host_state=%d qsa_bytes=%zu\n",
+                         unsigned(tx.lane),
+                         state_store->device_resident(checkpoint(*source).state) ? 1 : 0,
+                         state_store->host_resident(checkpoint(*source).state) ? 1 : 0,
+                         tx.borrow_state ? 1 : 0, tx.split_state ? 1 : 0, host_state ? 1 : 0,
+                         checkpoint(*source).qsa_tail.size());
+            std::fflush(stderr);
+            if (host_kv_extents) {
+                const auto& history = checkpoint(*source).kv;
+                const std::uint32_t pages = kv_pages_for_frontier(
+                    std::min(checkpoint(*source).frontier, tx.reuse_frontier));
+                std::uint64_t kv_hash = 1469598103934665603ULL;
+                std::uint32_t host_pages = 0, device_pages = 0, spilled_pages = 0;
+                for (std::uint32_t i = 0; i < pages; ++i) {
+                    const auto page = text_kv_addresses->logical_page(history->text, i);
+                    if (text_kv_pages->host_resident(page)) {
+                        ++host_pages;
+                        const auto view = host_kv_extents->page_view(*text_kv_pages, page);
+                        if (view) {
+                            for (std::size_t b = 0; b < text_host_kv_page_stride; ++b) {
+                                kv_hash ^= static_cast<unsigned char>(view->data()[b]);
+                                kv_hash *= 1099511628211ULL;
+                            }
+                        }
+                    } else if (text_kv_pages->device_resident(page)) {
+                        ++device_pages;
+                    } else if (text_kv_pages->spilled(page)) {
+                        ++spilled_pages;
+                    }
+                }
+                std::fprintf(stderr,
+                             "[loop-tail] kv pages=%u host=%u device=%u spilled=%u hash=%016llx\n",
+                             pages, host_pages, device_pages, spilled_pages,
+                             static_cast<unsigned long long>(kv_hash));
+                if (device_pages != 0 && std::getenv("NINFER_LOOP_KV_HASH") != nullptr) {
+                    std::vector<LogicalKVPageHandle> logicals;
+                    std::vector<DeviceKVPageHandle> devices;
+                    logicals.reserve(device_pages);
+                    devices.reserve(device_pages);
+                    for (std::uint32_t i = 0; i < pages; ++i) {
+                        const auto page = text_kv_addresses->logical_page(history->text, i);
+                        if (text_kv_pages->device_resident(page)) {
+                            logicals.push_back(page);
+                            devices.push_back(text_kv_pages->physical(page));
+                        }
+                    }
+                    auto reservation = host_kv_extents->prepare(*text_kv_pages, logicals);
+                    if (reservation) {
+                        const auto view = host_kv_extents->writable_view(*reservation);
+                        (void)text_kv_pages->physical_pool().copy_to_host(
+                            std::span<const DeviceKVPageHandle>(devices), view,
+                            device.transfer_stream);
+                        if (cudaStreamSynchronize(device.transfer_stream) == cudaSuccess) {
+                            std::uint64_t dev_hash = 1469598103934665603ULL;
+                            const std::size_t bytes =
+                                static_cast<std::size_t>(devices.size()) * text_host_kv_page_stride;
+                            for (std::size_t b = 0; b < bytes; ++b) {
+                                dev_hash ^= static_cast<unsigned char>(view.data()[b]);
+                                dev_hash *= 1099511628211ULL;
+                            }
+                            std::fprintf(stderr,
+                                         "[loop-tail] kv device hash=%016llx bytes=%zu\n",
+                                         static_cast<unsigned long long>(dev_hash), bytes);
+                            std::fflush(stderr);
+                        }
+                        host_kv_extents->abort(*reservation);
+                    }
+                }
+                std::fflush(stderr);
+            }
+        }
         // Qwen4Exp's n-gram history is not part of a StateImage: the nine normalized columns and
         // the two-token hash tail live in the Program's PLE pool, keyed by lane. Local checkpoints
         // carry a PLE slot snapshot, and a third-tier source carries the optional PleState span
@@ -579,6 +653,28 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
             enqueue_state_backup(tx);
         }
         if (host_state) {
+            if (std::getenv("NINFER_LOOP_PROBE") != nullptr && source && host_state_images) {
+                const auto slot   = state_store->host_slot(checkpoint(*source).state);
+                const auto view   = host_state_images->view(slot);
+                std::uint64_t hash = 1469598103934665603ULL;
+                if (view.data != nullptr) {
+                    for (std::size_t i = 0; i < view.layout->image_bytes; ++i) {
+                        hash ^= static_cast<unsigned char>(view.data[i]);
+                        hash *= 1099511628211ULL;
+                    }
+                }
+                std::uint64_t tail_hash = 1469598103934665603ULL;
+                for (const auto byte : checkpoint(*source).qsa_tail) {
+                    tail_hash ^= static_cast<unsigned char>(byte);
+                    tail_hash *= 1099511628211ULL;
+                }
+                std::fprintf(stderr,
+                             "[loop-tail] host state hash=%016llx bytes=%zu qsa_hash=%016llx\n",
+                             static_cast<unsigned long long>(hash),
+                             view.layout ? view.layout->image_bytes : 0,
+                             static_cast<unsigned long long>(tail_hash));
+                std::fflush(stderr);
+            }
             tx.transfers.push_back(state_transfer_requirement(
                 state_images->host_layout(), runtime::ContextTransferDirection::HostToDevice));
             start_context_transfer_timer(runtime::ContextResourceClass::State);
@@ -613,6 +709,12 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
                 }
                 decoder->text_kv.copy_qsa_tail_slot_from(slot, qsa_tail->data(),
                                                          device.transfer_stream);
+                if (std::getenv("NINFER_LOOP_PROBE") != nullptr) {
+                    std::fprintf(stderr,
+                                 "[loop-tail] restore host path lane=%u slot=%d bytes=%zu\n",
+                                 unsigned(tx.lane), int(slot), qsa_tail->size());
+                    std::fflush(stderr);
+                }
                 if (std::getenv("NINFER_TIER_PLE_PROBE") != nullptr) {
                     std::vector<std::byte> readback(qsa_tail->size());
                     decoder->text_kv.copy_qsa_tail_slot_to(slot, readback.data(),
@@ -897,6 +999,7 @@ void ProgramImpl::complete_binding(ContextTransaction& tx, ContextProgress& out)
     std::vector<std::byte> source_qsa_stream_kv;
     std::vector<std::byte> source_qsa_stream_index;
     std::uint32_t source_qsa_stream_blocks = 0;
+    std::shared_ptr<const LocalQsaStreamSidecar> local_qsa_stream;
     if (tx.source && !tx.tier) {
         const auto& record = checkpoint(*tx.source);
         if (record.qsa_stream_blocks != 0) {
@@ -904,6 +1007,7 @@ void ProgramImpl::complete_binding(ContextTransaction& tx, ContextProgress& out)
             source_qsa_stream_index  = record.qsa_stream_index;
             source_qsa_stream_blocks = record.qsa_stream_blocks;
         }
+        local_qsa_stream = record.local_qsa_stream;
     }
     const auto retire_source = [&] {
         if (!tx.consume_source) { return; }
@@ -934,6 +1038,21 @@ void ProgramImpl::complete_binding(ContextTransaction& tx, ContextProgress& out)
                                                    *tx.reserved_state);
         sequences[tx.lane].state = {.read = *tx.reserved_state, .write = *tx.reserved_state};
         ++tx.operations.state_moves;
+        if (decoder != nullptr && !checkpoint(*tx.source).qsa_tail.empty()) {
+            const auto& qsa_tail       = checkpoint(*tx.source).qsa_tail;
+            const std::size_t expected = decoder->text_kv.qsa_tail_slot_bytes();
+            if (qsa_tail.size() != expected) {
+                throw std::logic_error("checkpoint QSA tail size does not match this model");
+            }
+            const std::int32_t slot = state_store->pending_physical_slot(*tx.reserved_state);
+            decoder->text_kv.copy_qsa_tail_slot_from(slot, qsa_tail.data(),
+                                                     device.transfer_stream);
+            if (std::getenv("NINFER_LOOP_PROBE") != nullptr) {
+                std::fprintf(stderr, "[loop-tail] restore split lane=%u slot=%d bytes=%zu\n",
+                             unsigned(tx.lane), int(slot), qsa_tail.size());
+                std::fflush(stderr);
+            }
+        }
     }
     // Source metadata has been copied; after this point a failure terminates the adopted
     // request.
@@ -1062,6 +1181,56 @@ void ProgramImpl::complete_binding(ContextTransaction& tx, ContextProgress& out)
             std::fprintf(stderr,
                          "[tier-stream] restore lane=%u row=%d blocks=%u kv=%zu index=%zu\n",
                          tx.lane, row, blocks, stream_kv->size(), stream_index->size());
+            std::fflush(stderr);
+        }
+    }
+    // Loop A: a local checkpoint carries the streamed-QSA rows (K/V host blocks + index planes)
+    // of every active pass. Restore them into the freshly bound rows before the suffix prefill;
+    // tier/import records keep using the single-row block above. This is what keeps a T1 hit
+    // exact after a T2 request overwrote row 0 with loop-modified coda values.
+    if (local_qsa_stream && !local_qsa_stream->kv.empty()) {
+        auto* stream = decoder->text_kv.qsa_stream_runtime();
+        if (stream == nullptr || !stream->enabled()) {
+            throw std::logic_error("local loop checkpoint streamed-QSA state on a non-streamed cache");
+        }
+        const std::uint32_t blocks = local_qsa_stream->blocks;
+        const std::size_t passes = local_qsa_stream->kv.size();
+        if (passes != 1U + tx.binding_history->loop_passes.size() ||
+            local_qsa_stream->index.size() != passes) {
+            throw std::logic_error("local loop checkpoint streamed-QSA pass count mismatch");
+        }
+        for (std::size_t pass = 0; pass < passes; ++pass) {
+            const KVAddressSpaceHandle address = pass == 0
+                                                     ? tx.binding_history->text
+                                                     : tx.binding_history->loop_passes[pass - 1];
+            const std::int32_t row = text_kv_addresses->bound_row(address);
+            if (row < 0) {
+                throw std::logic_error("local loop checkpoint streamed-QSA row is not bound");
+            }
+            if (local_qsa_stream->kv[pass].size() !=
+                    stream->checkpoint_row_kv_bytes(blocks) ||
+                local_qsa_stream->index[pass].size() !=
+                    stream->checkpoint_row_index_bytes(blocks)) {
+                throw std::logic_error("local loop checkpoint streamed-QSA size mismatch");
+            }
+            stream->copy_checkpoint_row_kv_from(static_cast<std::uint32_t>(row), blocks,
+                                                local_qsa_stream->kv[pass].data());
+            stream->copy_checkpoint_row_index_from(static_cast<std::uint32_t>(row), blocks,
+                                                   local_qsa_stream->index[pass].data(),
+                                                   device.transfer_stream);
+        }
+        // The device residency map still names slots filled by whichever request last used these
+        // rows (a T2 loop request overwrites row 0's coda values). The restored host blocks are
+        // authoritative, so make the map cold and let the resolver upload them again; otherwise
+        // the suffix prefill reads the stale T2 slot payloads and T1-after-T2 changed 4a66->8334.
+        stream->reset_replay_state(device.transfer_stream);
+        if (cudaStreamSynchronize(device.transfer_stream) != cudaSuccess) {
+            throw std::runtime_error("local loop checkpoint streamed-QSA restore failed");
+        }
+        if (std::getenv("NINFER_LOOP_PROBE") != nullptr) {
+            std::fprintf(stderr,
+                         "[loop-tail] restore local qsa stream lane=%u rows=%zu blocks=%u\n",
+                         unsigned(tx.lane), passes, blocks);
             std::fflush(stderr);
         }
     }

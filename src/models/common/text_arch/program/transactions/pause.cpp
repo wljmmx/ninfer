@@ -1,6 +1,8 @@
 #include "models/common/text_arch/program/program_impl.h"
 #include "models/common/text_arch/program/context_work.h"
 #include "core/device.h"
+#include "ops/loop/loop_adapter.hpp"
+#include "models/common/text_arch/state/qsa_stream_runtime.h"
 
 #include <array>
 #include <stdexcept>
@@ -52,6 +54,34 @@ std::optional<CheckpointHandle> ProgramImpl::detach_checkpoint(SequenceState& st
         }
         state.state = {.read = source, .write = source};
     }
+    std::shared_ptr<const LocalQsaStreamSidecar> local_qsa_stream;
+    if (ninfer::loop::loop_adapter().loaded() && decoder != nullptr) {
+        auto* stream = decoder->text_kv.qsa_stream_runtime();
+        if (stream != nullptr && stream->enabled() && frontier != 0) {
+            const std::uint32_t blocks = (frontier + 3U) / 4U;
+            if (blocks <= static_cast<std::uint32_t>(stream->blocks_per_row())) {
+                const std::size_t passes = 1U + state.kv->loop_passes.size();
+                auto sidecar = std::make_shared<LocalQsaStreamSidecar>();
+                sidecar->blocks = blocks;
+                sidecar->kv.resize(passes);
+                sidecar->index.resize(passes);
+                for (std::size_t pass = 0; pass < passes; ++pass) {
+                    const std::uint32_t row =
+                        static_cast<std::uint32_t>(state.lane) +
+                        static_cast<std::uint32_t>(pass * max_concurrency);
+                    sidecar->kv[pass].resize(stream->checkpoint_row_kv_bytes(blocks));
+                    stream->copy_checkpoint_row_kv_to(row, blocks, sidecar->kv[pass].data());
+                    sidecar->index[pass].resize(stream->checkpoint_row_index_bytes(blocks));
+                    stream->copy_checkpoint_row_index_to(row, blocks,
+                                                          sidecar->index[pass].data(),
+                                                          device.transfer_stream);
+                }
+                if (cudaStreamSynchronize(device.transfer_stream) == cudaSuccess) {
+                    local_qsa_stream = std::move(sidecar);
+                }
+            }
+        }
+    }
     text_kv_addresses->release_growth(state.kv->text);
     text_kv_addresses->set_checkpoint_requirement(state.kv->text, frontier);
     text_kv_addresses->deactivate(state.kv->text);
@@ -99,6 +129,7 @@ std::optional<CheckpointHandle> ProgramImpl::detach_checkpoint(SequenceState& st
             }
         }
     }
+    checkpoints[handle->index].value->local_qsa_stream = local_qsa_stream;
     checkpoints[handle->index].reserved = false;
     state.kv.reset();
     state.state       = {};

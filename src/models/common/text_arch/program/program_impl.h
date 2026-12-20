@@ -247,6 +247,16 @@ struct RequestControl {
     std::optional<Prefill> replay;
 };
 
+// Loop A: the streamed-QSA K/V blocks and index planes live outside StateImage and the
+// page-major KV addresses, keyed by the execution table row. A loop pass>=1 request overwrites
+// the pass-0 row with its loop-modified coda values, so a local checkpoint must carry the rows
+// it was captured with. Index = pass (0..T-1); rows are lane + pass * max_concurrency.
+struct LocalQsaStreamSidecar {
+    std::uint32_t blocks = 0;
+    std::vector<std::vector<std::byte>> kv;
+    std::vector<std::vector<std::byte>> index;
+};
+
 struct CheckpointState {
     std::shared_ptr<KVHistory> kv;
     runtime::CheckpointRole role = runtime::CheckpointRole::Continuation;
@@ -268,6 +278,7 @@ struct CheckpointState {
     std::vector<std::byte> qsa_stream_index;
     std::uint32_t qsa_stream_blocks     = 0;
     std::uint32_t qsa_stream_source_row = 0;
+    std::shared_ptr<const LocalQsaStreamSidecar> local_qsa_stream;
 };
 
 // What a checkpoint export hands back: the Host bytes of its KV prefix, page by page, with the
