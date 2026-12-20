@@ -18,6 +18,7 @@
 #include "ninfer/ops/scatter.h"
 #include "models/common/text_arch/state/qsa_stream_runtime.h"
 #include "ops/softmax_attention/qsa/kv_stream_host_tier.h"
+#include "ops/loop/loop_adapter.hpp"
 
 #include <algorithm>
 #include <array>
@@ -28,6 +29,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 // P4.4g route-residency probe (defined in ops/moe/ggml/ggml_experts.cu): counts per MoE call how many
@@ -39,6 +41,19 @@ extern "C" void moe_host_route_probe_take(unsigned long long*, unsigned long lon
 
 namespace ninfer::models::text_arch::execution {
 namespace {
+
+// Loop adapter (opt-in, T>=2 mechanics experiment): number of extra recurrent passes that run
+// inside the SAME whole-token step. Each one writes its own KV table row (text.cpp's
+// loop_kv_row_for_pass: pass p -> row p, single active row), so the host-leg graph pre-pin and the
+// host-tier window guard below have to count those rows as well; they used to look at the pass-0
+// ingress rows only, which left the extra pass reading unpinned blocks on replay. Unloaded adapter,
+// runtime bypass (T=1 control-plane switch) or no NINFER_LOOP_EXPERIMENT -> 0, stock path unchanged.
+std::uint32_t loop_extra_pass_rows() {
+    if (std::getenv("NINFER_LOOP_EXPERIMENT") == nullptr) { return 0; }
+    const auto& adapter = ninfer::loop::loop_adapter();
+    if (!adapter.loaded() || ninfer::loop::loop_adapter_bypass()) { return 0; }
+    return adapter.num_passes > 1 ? static_cast<std::uint32_t>(adapter.num_passes - 1) : 0U;
+}
 
 auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
                          ops::CausalAttentionExecutionEnvelope envelope) {
@@ -436,6 +451,14 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         bool graph_executable =
             use_cuda_graph &&
             ordinary_graphs.covers(static_cast<std::uint32_t>(lanes.size()), maximum_frontier);
+        // Loop adapter runtime depth switch: a captured ordinary family bakes the pass schedule it
+        // was recorded with. graphs.cpp only captures it while the T>=2 mechanics path is active;
+        // the T=1 bypass (control plane passes=1) has no captured schedule and must stay eager, so
+        // a replay can never answer a bypassed request with the looped body (or the reverse).
+        if (graph_executable && ninfer::loop::loop_adapter().loaded() &&
+            ninfer::loop::loop_adapter_bypass()) {
+            graph_executable = false;
+        }
         // A prefill chunk republished the split masks for its dynamic window set. The first decode
         // step after it runs the eager body once: ensure_split() rebuilds the static decode
         // partition that the captured graph's mask reads.
@@ -474,11 +497,18 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         if (graph_executable && host_leg_graph_launch) {
             auto* stream_runtime = decoder->text_kv.qsa_stream_runtime();
             if (stream_runtime != nullptr && stream_runtime->enabled()) {
+                // Loop adapter (T>=2): a lane's step owns T KV table rows (pass 0 plus one per extra
+                // recurrent pass), each with the same visible prefix. The captured tier-window
+                // branch reads all T rows, so the guard prices them as T rows per active lane and
+                // the pre-pin below pins them. Without the adapter loaded these are exactly the
+                // old rows.
+                const std::uint32_t loop_passes = 1U + execution::loop_extra_pass_rows();
                 std::uint64_t visible_blocks = 0;
                 for (std::size_t row = 0; row < lanes.size(); ++row) {
                     const std::uint32_t frontier = active_sequence(lanes[row]).execution_frontier;
                     visible_blocks += (static_cast<std::uint64_t>(frontier) + 4ULL) / 4ULL;
                 }
+                visible_blocks *= loop_passes;
                 std::uint64_t window_blocks = 0;
                 for (std::uint32_t index = 0; index < stream_runtime->layers(); ++index) {
                     auto& layer = stream_runtime->layer(index);
@@ -498,7 +528,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                                      "row(s) exceed the pinned window %llu; this decode step runs "
                                      "eagerly (demand paging) instead of replaying the captured "
                                      "tier-window branch\n",
-                                     static_cast<unsigned long long>(visible_blocks), lanes.size(),
+                                     static_cast<unsigned long long>(visible_blocks),
+                                     lanes.size() * loop_passes,
                                      static_cast<unsigned long long>(window_blocks));
                         std::fflush(stderr);
                     }
@@ -804,6 +835,40 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             if (stream_runtime != nullptr && stream_runtime->enabled()) {
                 const std::size_t rows = qsa_pin_host_leg ? lanes.size() : std::size_t{1};
                 const std::int64_t per_row = stream_runtime->blocks_per_row();
+                // Loop adapter (opt-in, T>=2): each active lane's step also owns its recurrent
+                // passes' KV table rows (text.cpp loop_kv_row_for_pass: pass p -> row p, single
+                // active row). They hold the same visible prefix as the lane's pass-0 row, and the
+                // captured tier-window branch reads all of them; a block missing from the window
+                // slot table is read through slot -1. Add those rows to the pin plan below.
+                //
+                // The plan is the union of (table row, visible blocks) over the active ingress rows
+                // and the loop pass rows, merged by row: pin_blocks() charges every missing entry
+                // (duplicates included), so a row is listed once with its widest prefix.
+                std::vector<std::pair<std::int32_t, std::uint64_t>> pin_plan;
+                auto add_pin_row = [&pin_plan](std::int32_t table_row, std::uint64_t visible) {
+                    for (auto& entry : pin_plan) {
+                        if (entry.first == table_row) {
+                            entry.second = std::max(entry.second, visible);
+                            return;
+                        }
+                    }
+                    pin_plan.emplace_back(table_row, visible);
+                };
+                std::uint64_t active_visible = 0;
+                for (std::size_t row = 0; row < rows; ++row) {
+                    const int position = ordinary_host_ingress->cache_positions[row];
+                    const int table_row = ordinary_host_ingress->text_kv_table_rows[row];
+                    if (position < 0 || table_row < 0) { continue; }
+                    const std::uint64_t visible_blocks =
+                        (static_cast<std::uint64_t>(position) + 1 + 3) / 4;
+                    active_visible = std::max(active_visible, visible_blocks);
+                    add_pin_row(table_row, visible_blocks);
+                }
+                if (qsa_pin_host_leg) {
+                    for (std::uint32_t pass = 1; pass <= execution::loop_extra_pass_rows(); ++pass) {
+                        add_pin_row(static_cast<std::int32_t>(pass), active_visible);
+                    }
+                }
                 // NINFER_HL_PIN_INCREMENTAL=1 (default off): the captured host-leg step re-pinned
                 // every visible block of every row on every token. When the pinned window holds the
                 // whole block table (window_blocks >= n_blocks) pin_blocks() can never evict a
@@ -832,18 +897,12 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                     }
                 }
                 if (incremental) {
-                    for (std::size_t row = 0; row < rows && incremental; ++row) {
-                        const int position = ordinary_host_ingress->cache_positions[row];
-                        const int table_row = ordinary_host_ingress->text_kv_table_rows[row];
-                        if (position < 0 || table_row < 0) { continue; }
-                        if (static_cast<std::uint64_t>(table_row) >= table_rows) {
+                    for (const auto& entry : pin_plan) {
+                        if (entry.first < 0 ||
+                            static_cast<std::uint64_t>(entry.first) >= table_rows ||
+                            entry.second > static_cast<std::uint64_t>(per_row)) {
                             incremental = false;
                             break;
-                        }
-                        const std::uint64_t visible_blocks =
-                            (static_cast<std::uint64_t>(position) + 1 + 3) / 4;
-                        if (visible_blocks > static_cast<std::uint64_t>(per_row)) {
-                            incremental = false;
                         }
                     }
                 }
@@ -886,18 +945,13 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                         if (!layer.tiered()) { continue; }
                         auto& prefix = pin_prefix_state.prefix[index];
                         pins.clear();
-                        for (std::size_t row = 0; row < rows; ++row) {
-                            const int position = ordinary_host_ingress->cache_positions[row];
-                            const int table_row =
-                                ordinary_host_ingress->text_kv_table_rows[row];
-                            if (position < 0 || table_row < 0) { continue; }
-                            const std::uint64_t visible_blocks =
-                                (static_cast<std::uint64_t>(position) + 1 + 3) / 4;
-                            const auto tr = static_cast<std::size_t>(table_row);
+                        for (const auto& entry : pin_plan) {
+                            const std::uint64_t visible_blocks = entry.second;
+                            const auto tr = static_cast<std::size_t>(entry.first);
                             if (visible_blocks > prefix[tr]) {
                                 for (std::uint64_t block = prefix[tr]; block < visible_blocks;
                                      ++block) {
-                                    pins.push_back(static_cast<std::uint64_t>(table_row) *
+                                    pins.push_back(static_cast<std::uint64_t>(entry.first) *
                                                        static_cast<std::uint64_t>(per_row) +
                                                    block);
                                 }
@@ -914,15 +968,9 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                         auto& layer = stream_runtime->layer(index);
                         if (!layer.tiered()) { continue; }
                         pins.clear();
-                        for (std::size_t row = 0; row < rows; ++row) {
-                            const int position = ordinary_host_ingress->cache_positions[row];
-                            const int table_row =
-                                ordinary_host_ingress->text_kv_table_rows[row];
-                            if (position < 0 || table_row < 0) { continue; }
-                            const std::uint64_t visible_blocks =
-                                (static_cast<std::uint64_t>(position) + 1 + 3) / 4;
-                            for (std::uint64_t block = 0; block < visible_blocks; ++block) {
-                                pins.push_back(static_cast<std::uint64_t>(table_row) *
+                        for (const auto& entry : pin_plan) {
+                            for (std::uint64_t block = 0; block < entry.second; ++block) {
+                                pins.push_back(static_cast<std::uint64_t>(entry.first) *
                                                    static_cast<std::uint64_t>(per_row) +
                                                block);
                             }

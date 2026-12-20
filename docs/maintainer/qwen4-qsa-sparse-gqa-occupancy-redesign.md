@@ -5373,3 +5373,188 @@ run：`bench_mutex.py python .temp/moekern/wave_plain.py --name val262_fast --la
   分组、per-route dot 顺序不变）；(b) 把 FAST 的 prefetch 与 Paths 变化拆开 A/B（现在 FAST 同时
   Paths 4→8；单独 Paths=8 1 次 run 偏慢）；(c) 4k 稳态 batch 要等 graph 覆盖/更好的固定 batch 配方
   才能稳定测；(d) strict slots65536 final。
+
+## 164. 2026-12-20 11:15 loop T=2：graph capture 根因（capture 内 cudaMalloc）修复 → 1 lane 4k/262k graph 可跑；C=8 loop 仍单行不支持；1M C8 stretch 容量矩阵 + release 启动评估
+
+结论：
+
+- **loop T=2 的 graph capture 失败不是（只是）OOM**：`text.cpp` 的 recurrent-pass 路径在 capture 内
+  首次 `cudaMalloc`（`loop_scratch_resize` / `loop_state_slots_for_pass` / `loop_kv_row_for_pass`），
+  这些缓冲挂在每次调用新建的 `TextContext` 上（capture 是新对象，warm 的指针拿不到；旧 alloc 还泄漏），
+  到第一个 pass=1 的层（core_start=12）就 `cudaErrorStreamCaptureInvalidated`。`cuda_check` 直接
+  abort，所以日志里看不到 capture 的 catch 行。它们还用栈变量 `cudaMemcpyAsync`，capture 也不允许。
+  **已修**（持久化 / capture-safe）：**1 lane 4k T=2 + CUDA graph 能跑**，4/4 fresh（没先 POST
+  /control/loop）hash **17f231a1** = §154 记录的 no-graph T=2 baseline；T=1 bypass 仍 exact
+  **83349930**（stock）。`[tphase]` 证实是 graph replay：launch 0.34-0.50 ms，host_submit 0.5-0.9 ms，
+  gpu_span 10.2-11.2 ms/round。
+- **T=2 第二处错（本轮发现并修）**：prefill 超过 direct 分支上限（window/total_rows=524288/16=32768
+  blocks → 131072 tokens）后 `qsa_layer` 走 demand 分支，它从 `active_qsa_table_rows_host_` 取
+  pin/upload 的 KV 行；loop pass 原来只绑 device `kv_table_rows`（pass p→row p），host 仍是 pass-0 行
+  → pass-1 的 demand 页算成 pass-0 行（装错行/未 pin）。`text.cpp` 的 loop pass 现在把 host 行也覆写
+  成同一个 pass 行：1 lane 262k T=2 的 hash **47cbb7c9→d2e45b4d**（两臂输出都连贯；旧 hash 是错行
+  路径的产物）。修后 **1 lane 262k T=2 graph**：prompt 260,038 / 16 new，TTFT 1m53.9s，wall
+  **115.54 s**，prefill 2.28k tok/s，decode 9.7 tok/s，无 window-guard fallback、无 CUDA error。
+  该深度 prefill 是 demand（conservative 条件用 total_rows=16→阈值 131072 tokens），不是
+  tier_window_direct；证据 `qsa-tier`/safety 0 次触发（无日志）、`free_after=983.6`。
+- **T=2 显存**：n_blocks=1,048,576（×2），leaf device 需 1320 MiB → 必须
+  `NINFER_QSA_INDEX_LEAF_HOST=1`；严格 recipe 的 slots=65536 配 ec16000 不够，降配后才够：
+  4k 用 `LEAF_HOST=1 + STREAM_SLOTS=8192 + ec16000` → **free_after 995.4 MiB**，capture
+  **+11.2 MiB**；262k 用 `LEAF_HOST=1 + SLOTS=65536 + EC=15000` → **free_after 983.6 MiB**，
+  capture +18.0 MiB。即修后 **不是 OOM 墙**（warm 后 graph 的 capture 增量很小）。
+- **C=8 loop T=2 仍不可用，且不是 env 能解**：recurrent-pass 的 state-slot / KV-row 绑定是单行
+  实验（pass p 用 state slot p、KV table row p），batch≥2 现在显式拒绝：
+  `loop: the recurrent-pass state-slot binding is a single-row experiment ... batch of 2 rows is not
+  supported`。C=8 并发请求 1/8 成功、7 个 HTTP 500（server alive）；强行
+  `NINFER_CONTROLLER_ACTIVE_CONCURRENCY=1` 也 1/8（拿到 lane≥1 的请求 pass-1 行 row=1 撞 lane1 的
+  pass-0 行 → `KV coverage exceeds reserved unit growth ...`）。C=8 loop 要 (a) per-lane 绑定
+  (state slot=base+pass×state_image_slots、KV row=lane+pass×max_concurrency，且从 ingress 动态算) +
+  (b) extra state 的 request 生命周期（现在 extra state 槽不按 request 清零）。本轮不做。
+- loop T=2 本身是 `NINFER_LOOP_EXPERIMENT` 的 mechanics-only 路径（日志明说 LoRA/coda 未接，不是
+  训练后模型），且 extra pass state 不按 request 清零 → 同一进程后续 T=2 请求结果变化
+  （`t2_4k_gseq3`: 07f89a1e→f5a53aec→12bdde73；`t2_4k_eseq3`(eager): c32a6b5b→248b2d61→248b2d61）；
+  eager fresh 也出 396d2a2c/c32a6b5b。**T=2 不是 bit-exact gate 对象**（与 T=1 greedy 多 outcome 的
+  已知事实一致）；门禁口径=新路径与已记录的 T=2 baseline 一致 + T=1 bypass 回 stock + 输出连贯。
+- **1M C8 stretch**：当前 build（stock T=1）`--max-context 1048576 --max-concurrency 8` +
+  `KV_AUTO_LANE_TOKENS=1048576 NINFER_STATE_IMAGE_DEVICE_SLOTS=8
+  NINFER_CONTROLLER_ACTIVE_CONCURRENCY=8 NINFER_QSA_STREAM_SLOTS=8192` 可起（10.1 s）+ 4k 8/8
+  （4.02 s），auto window=32768 时 >16384 tokens/lane 的 decode 仍会走 eager demand（window
+  guard）。**已发 release binary（R:\infer-a3b-release-20261217，12-18 build）也能起（8.1 s）+4k
+  8/8，但它没有 `NINFER_KV_AUTO_LANE_TOKENS`，只 plan 出 `maximum=22821` pages = 1,460,544
+  tokens，不够 8×1M（需 149,797 pages）** → 现 release 不能覆盖 1M C8 容量；建议 release 不纳入
+  loop T=2（experiment），要 1M C8 需要新 build。
+
+### (1) 改动（全部仅 loop adapter loaded + T≥2 生效；默认路径不变；未动 moe/QSA kernel）
+
+- `src/models/common/text_arch/execution/text.cpp`
+  - 新增持久 `LoopPersistentScratch`（按 `(DeviceContext*, LinearAttentionStatePool*)` 索引，
+    进程生命周期）。`loop_scratch_resize(tokens)`：1) 已有 rows≥tokens 复用；2) 需要增长时新分配
+    `max(tokens,64)×hd×3` 个 float，**旧 plane 放进 `retired` 永不 free**（已捕获的 graph 可能仍
+    指向它）；3) 不再在 capture 内 `cudaMalloc`。warm 轮（capture 前）首次分配。
+  - `loop_state_slots_for_pass(p)` / `loop_kv_row_for_pass(p)`：不再每次 cudaMalloc + 栈变量
+    `cudaMemcpyAsync`；改为持久 int32 [64] 缓冲，值 = p，只在首次（eager warm）写一次
+    （cudaMemcpyAsync + stream sync）；返回 `Tensor{1}` 视图。`active_sequence_batch_ > 1` 时
+    `require_loop_single_row` 抛明确 logic_error。
+  - loop pass 的 `run_one_layer` 额外用 `ScopedValue` 把 `active_qsa_table_rows_host_` 覆写为
+    `{step.pass}`（与 device `loop_kv_row_for_pass` 的 row=pass 一致）→ 修 deep prefill / eager
+    decode demand 分支的错行。
+- `src/models/common/text_arch/program/decode.cpp`
+  - `loop_extra_pass_rows()`（仅 `NINFER_LOOP_EXPERIMENT` + adapter loaded + !bypass 时 = T−1）。
+  - host-leg graph 的 host-tier window guard：`visible_blocks *= (1+extra)`（每 lane 有 T 行同
+    visible prefix），消息里的行数 `lanes.size()×(1+extra)`。
+  - pre-pin：把原来的逐 active 行 union 重构为 `pin_plan`（(table row, visible blocks)，按 row 合并
+    取 max，去重避免 `pin_blocks` 对重复项重复计 `new_needed`）；loop 的 pass 行（pass p→row p，
+    visible=active 最大值）加入 plan；incremental 与 full-union 两个分支共用。
+  - loop adapter loaded 且 bypass=true 时强制 `graph_executable=false`（见 graphs.cpp 的
+    capture-depth 规则）。
+- `src/models/common/text_arch/program/graphs.cpp`
+  - loop adapter loaded 时：`NINFER_LOOP_EXPERIMENT` 且 !bypass → ordinary graph family
+    `ordinary_batch_limit=1`（只捕 batch 1；>1 lane 走 eager 并在 text.cpp 被显式拒绝）；
+    bypass=true（T=1 运行时档）→ `ordinary_batch_limit=0`（**不捕 ordinary graph**：captured body
+    烘死 capture 时的 schedule，runtime bypass 之后不能用旧 graph 回放；T=1 控制面切换因此是
+    eager）。打印 `[loop] graph family: ... capped to N`。adapter 未加载时完全走原逻辑。
+
+### (2) 实测（本 build；`wave_loop.py` = 新 runner，strict §160 配方 + 追加 env）
+
+4k chars / max_new 24 / lanes 1 / max_context 262144（除注明外都 `NINFER_LOOP_ADAPTER=…-Loop.safetensors`
+`NINFER_LOOP_EXPERIMENT=1 NINFER_QSA_INDEX_LEAF_HOST=1 NINFER_QSA_STREAM_SLOTS=8192`，其余 = 严格
+recipe）：
+
+| run | 结果 | hash | 说明 |
+|---|---|---:|---|
+| `t2_4k_g1`（修前 build） | ok1/1 0.88 s，ready 14.1 s | 17f231a1 | free_after 995.4，capture +11.2 MiB，图捕获成功 |
+| `t2_4k_diag`（+O1_SLOTS +LOOP_KV_TRACE） | ok1/1 0.89 s | 17f231a1 | 普通步 `read=7 write=7`（state 7）；`[loop-kv] activate lane=0 pass=1 row=8 growth=1`；device slots occupied=1/16 |
+| `t2_4k_g2`（修后 build） | ok1/1 0.86 s，ready 11.1 s | 17f231a1 | 4/4 fresh 一致 |
+| `t2_4k_phase`（+STAGE_TIMING +TOKEN_PHASE） | ok1/1 0.87 s | 17f231a1 | `[tphase] launch=0.34-0.50 | sync=9.5-10.7 | round=10.3-11.3 ms`；`[stage] host_submit 0.5-0.9 | gpu_span 10.2-11.2 ms` → graph replay |
+| `t2_4k_eager1`（`--no-cuda-graph`） | ok1/1 0.99 s | 396d2a2c | eager T=2 fresh outcome |
+| `t2_4k_seq1`（POST passes 序列 2→1→2） | 0.91/0.26/0.32 s，3/3 | 07f89a1e → **83349930** → ae32f329 | T=1 bypass = stock；回 T=2 又跑（新 outcome，stray pass state） |
+| `t2_4k_gseq3`（先 POST passes=2，再 3×T2） | 3/3 | 07f89a1e, f5a53aec, 12bdde73 | 同进程重复 T=2 变（extra state 不清零） |
+| `t2_4k_eseq3`（eager，先 POST passes=2，3×T2） | 3/3 | c32a6b5b, 248b2d61, 248b2d61 | eager 也变 → T=2 本身 nondet |
+| `t1_bypass_start`（adapter + `NINFER_LOOP_BYPASS=1`） | ok1/1 0.76 s，ready 20.1 s | **83349930** | graph family capped 0，capture +0.0 MiB（eager T=1） |
+
+1 lane 262k T=2（strict + loop + `LEAF_HOST=1 SLOTS=65536 EC=15000`，`--chars 870000 --max-new 16`）：
+
+| run | prompt/new | wall | TTFT | prefill | decode | hash |
+|---|---|---:|---|---:|---:|---:|
+| `t2_c1_262k_g1`（修 row 前） | 260,038 / 16 | 111.07 s | 1m49.4s | 2.38k | 9.6 | 47cbb7c9（错行路径）|
+| `t2_c1_262k_g2`（修后） | 260,038 / 16 | **115.54 s** | 1m53.9s | 2.28k | 9.7 | **d2e45b4d** |
+
+- 两臂：free_after 983.6 MiB，capture +18.0 MiB，0 window-guard/0 unable/0 cudaError；`decodehost 1.4 s
+  / 16 new`（T=2 无 incremental 可用：window<n_blocks → 每 token 重建 2 行×65k×10 的 union；
+  `decodewait 172 ms`）。`--max-new 16` 太短，steady decode 未测。
+- C=8 loop：`t2_c8_4k_refuse`（lanes 8，chars 4000，max_new 8）→ 1/8 成功（5bdefff7），7 个 HTTP 500
+  (`... batch of 2 rows is not supported`)；`t2_c8_4k_si1`（+`NINFER_CONTROLLER_ACTIVE_CONCURRENCY=1`）
+  → 1/8（946b4b36），7 个 `KV coverage exceeds reserved unit growth: tokens=1224 required_pages=20
+  mapped_pages=19 reserved_pages=0`。server 均 alive。
+
+### (3) 1M（1048576）C8 stretch 容量矩阵
+
+`--max-context 1048576` 时 `QSA_VISIBLE_TOKENS` 自动=1,048,576（代码硬上限），`blocks_per_row=262144`，
+`n_blocks = C × 262144 × T`；auto window：`n_blocks<=262144` 用 `window_cap=131072`，否则
+`large_cap=32768`（performance 模式 large_cap=131072）；pinned 成本 = window_blocks×2176×10 B。
+`host_total_mib` 只是全表等价打印，不是实际 pinned（实际=window）。auto 下 leaf host：C≥4 才 1，
+coarse host：max_context>262144 即 1。
+
+| C (T=1) | n_blocks | leaf index（host→/device） | coarse index | auto window | auto 下 direct graph 最深（tokens/lane）| full-window pinned | 状态 |
+|---:|---:|---|---|---:|---:|---:|---|
+| 1 | 262,144 | 330 MiB device | 82.5 MiB host | 131,072 | 524,288（window/total_rows=131072 blocks）| 5.3 GiB | 公式 |
+| 2 | 524,288 | 660 MiB device | 165 MiB host | 32,768 | 65,536 | 10.6 GiB | §153 实测 start+4k 2/2（window=524288=n_blocks）|
+| 4 | 1,048,576 | 1,320 MiB host | 330 MiB host | 32,768 | 32,768 | 21.25 GiB | §153 full-window(1048576) 实测 cudaHostAllocMapped failed |
+| **8** | **2,097,152** | **2,640 MiB host** | **660 MiB host** | **32,768** | **16,384** | **42.5 GiB（不可能）** | **实测 start+4k 8/8；window=524288 亦 start（见下）** |
+
+- C=8 1M：`KV_AUTO_LANE_TOKENS=1048576` → `maximum=149797` pages（9.59M tokens，覆盖 8×1,048,576
+  + 1/7 reserve）；`[budget] kv: 149797 pages, 1432 MiB reserved`；KV payload 2560 B/page=366 MiB。
+  slots 8192=170 MiB；state images 8×=491.4 MiB；streamed_device=990.9 MiB；**free_after=906.0
+  MiB**（实测，4k run）；capture +61.2 MiB；max C=8 admitted、4k 8/8。
+- attempt `NINFER_QSA_HOST_TIER_WINDOW=524288`（+10.6 GiB pinned host）：ready 12.1 s，8/8 wall
+  4.57 s，free_after 823.7 MiB，capture +17.8 MiB → direct graph 覆盖到 **262,144 tokens/lane**
+  （8×65536 blocks ≤ window 524288）；再深仍 guard→eager demand。window=1048576（21.25 GiB）/
+  2097152 未试（前者 §153 C=4 已 alloc fail；后者 42.5 GiB 不可行）。
+- 最小可行配置（本机实测）：
+  - hard-min（能起+4k 8/8）：`--max-context 1048576 --max-concurrency 8 --prefill-chunk 1024 --vision`
+    + `NINFER_KV_AUTO_LANE_TOKENS=1048576 NINFER_STATE_IMAGE_DEVICE_SLOTS=8
+    NINFER_CONTROLLER_ACTIVE_CONCURRENCY=8 NINFER_QSA_STREAM_SLOTS=8192`（`m1m_c8_min`：ready 7.6 s、
+    8/8、wall 16.71 s、free_after 942.8；但 family `profile not found` → dynamic placement，prefill
+    只有 607.6 tok/s）。
+  - 推荐（§153 配方 + guard/safe）：上 4 个 + `NINFER_EXPERT_PROFILE=…q4_expert_profile.bin
+    NINFER_STATIC_PLACEMENT=1 NINFER_SEAT_PRESERVE=1 NINFER_HOST_FULL_PIN=1
+    NINFER_HOST_LEG_GRAPH=1 NINFER_HOST_LEG_GRAPH_BATCH=8 NINFER_PREFILL_HOST_FULL=1
+    NINFER_PREFILL_FAST_SET=1 NINFER_PREFILL_HOST_ALIAS=1 NINFER_QSA_REFINE_SPLIT=16
+    NINFER_VISION_MAX_MERGED_TOKENS=4096 NINFER_QSA_TIER_DIRECT_GUARD=1
+    NINFER_QSA_SAFE_HOST_FALLBACK=1`（`m1m_c8_stock_a`：ready 10.1 s，8/8 wall 4.02 s，free_after 906.0，
+    hashes 全在既有 outcome 池）。可再 +`NINFER_QSA_HOST_TIER_WINDOW=524288`（`m1m_c8_win512k`：
+    ready 12.1 s，8/8 4.57 s，free_after 823.7）。
+- 1M C8 的 1M tokens/lane 仍只能 eager demand（direct graph 上限 16384 tokens/lane @ auto，或
+  262144 @ window 512k）。本轮未跑 1M 真实 prompt（§154 的 C=1 262k 需 ~100 s 级；1M×8 更久）。
+
+### (4) 门禁 / 回归（本 build；loop 未加载的默认路径）
+
+- `gate_t1_c1_4k64_post`（严格 recipe，graph）sha **4bc1b213** = §157/§161 的 golden outcome；
+  1/1、1.21 s。
+- `gate_t1_c8_4k24_post`（严格 recipe，graph）8/8 ok、4.95 s；hashes `83349930 fa7111e2 9df58480
+  8cc31ed0 396d2a2c 1f6d7d83 47bdc748 83349930`；除 9df58480 外都在 §154/§161 outcome 池内
+  （9df58480 是新的 greedy outcome，输出连贯；greedy 多 outcome 仍存在，不是本改动的失败类别）。
+- 本轮未重跑 24-id/PPL（没重建 ninfer.exe/ninfer-perplexity.exe；改的是 runtime text/decode/graphs，
+  no-env CLI 路径不经过 loop 分支）；改用上面 C=1/C=8 strict graph gate 验证 pre-pin 重构。
+- T=1 bypass 切换 exact stock：`t2_4k_seq1` 的 w1=83349930，`t1_bypass_start`=83349930。
+
+### (5) 复现 / 文件
+
+- runner：`.temp/loopc8/wave_loop.py`（strict §160 recipe 常量；`--env` 追加；`--sequence 2x1,1x1,2x1`
+  先 POST /control/loop 再发 wave；`--no-graph`；`--exe`）。所有 GPU run 都经
+  `python .temp/qsa_stream/bench_mutex.py python .temp/loopc8/wave_loop.py …`。
+- 4k T=2 graph：`--name t2_4k_g2 --lanes 1 --chars 4000 --max-new 24 --env
+  NINFER_LOOP_ADAPTER=R:\model\qwen4_35b_a3b\looped\Qwen4-35B-A3B-Loop.safetensors --env
+  NINFER_LOOP_EXPERIMENT=1 --env NINFER_QSA_INDEX_LEAF_HOST=1 --env NINFER_QSA_STREAM_SLOTS=8192`。
+- 262k T=2：同上 + `--chars 870000 --max-new 16 --env NINFER_QSA_STREAM_SLOTS=65536 --env
+  NINFER_EXPERT_CACHE_MB=15000`（L≈LEAF_HOST=1）。
+- 1M C8：`--no-base --max-context 1048576 --lanes 8 --chars 4000 --max-new 8` + (3) 的 env 列表；
+  release 臂 `--exe R:\infer-a3b-release-20261217\ninfer-serve.exe` + 4 个 hard-min env
+  （`rel1218_1m_c8_min`：ready 8.1 s，8/8 16.7 s，`maximum=22821`、free_after 1213.0，prefill 649.4）。
+- 日志：`.temp/loopc8/*.{err,wave,w0.json,.run.log}`；build 日志 `.temp/loopc8/build{2,3}.log`
+  （10:31 / 10:56 两次成功 build；10:56 exe 含本改动 + 同时其它 agent 未提交的 moe/QSA 对象）。
+- 本 commit 只含：`text.cpp`、`decode.cpp`、`graphs.cpp` 与本文档 §164。默认路径不变（loop 未
+  loaded 时 `loop_extra_pass_rows()==0`，graphs/预 pin 的 loop 分支都不进）。未动 moe/QSA kernel。
+- 遗留：(a) C=8 loop T=2 需 per-lane pass 绑定 + extra state request 生命周期（本轮只拒绝）；
+  (b) T=2 262k decode 的 host pre-pin 无 incremental（window<n_blocks）→ decodehost 1.4 s/16；
+  (c) 1M C8 实 prompt / steady decode 未测；(d) release 需重建才能含 1M C8 容量特性，
+  loop T=2 仍 experiment 不建议 release。

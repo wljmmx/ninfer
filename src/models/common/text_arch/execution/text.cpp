@@ -692,67 +692,164 @@ void TextContext::set_linear_state_slots(std::int32_t source_slot, std::int32_t 
     linear_state_destination_slot_ = destination_slot;
 }
 
+namespace {
+
+// Loop adapter (opt-in, T>=2): recurrent-pass scratch and per-pass binding storage.
+//
+// TextContext is constructed for every call (and again for every captured body), so buffers that
+// a TextContext owns do not survive the call that allocated them: a captured graph would name an
+// address the next step frees/re-allocates, and the first cudaMalloc inside a capture is not a
+// capture operation (cudaErrorStreamCaptureInvalidated at the first pass>=1 layer). Keep one
+// persistent set per (DeviceContext, LinearAttentionStatePool) for the process lifetime: the loop
+// experiment is a startup-time opt-in, the warm round before capture fills it, and later captures
+// only name what is already there. `retired` keeps any smaller scratch set alive after a larger
+// prefill grows it, because a captured graph may still name the old planes.
+struct LoopPersistentScratch {
+    const void* device     = nullptr;
+    const void* state_pool = nullptr;
+    float* anchor          = nullptr;
+    float* mprev           = nullptr;
+    float* work            = nullptr;
+    std::int32_t rows      = 0;
+    std::int32_t hd        = 0;
+    std::vector<std::array<float*, 3>> retired;
+    struct PassBinding {
+        void* slots = nullptr;
+        void* row   = nullptr;
+    };
+    std::vector<PassBinding> bindings;  // index = pass - 1 (single-row experiment only)
+};
+
+std::vector<LoopPersistentScratch>& loop_persistent_table() {
+    static std::vector<LoopPersistentScratch> table;
+    return table;
+}
+
+LoopPersistentScratch& loop_persistent(DeviceContext& device, LinearAttentionStatePool& state) {
+    auto& table = loop_persistent_table();
+    for (auto& entry : table) {
+        if (entry.device == &device && entry.state_pool == &state) { return entry; }
+    }
+    table.emplace_back();
+    LoopPersistentScratch& entry = table.back();
+    entry.device                 = &device;
+    entry.state_pool             = &state;
+    return entry;
+}
+
+// One constant int32 device value for a recurrent pass: the state slot and the KV table row the
+// mechanics-only schedule names for pass p are both p (one active row per pass; the C=8 batch form
+// is not wired - see the active_sequence_batch_ guard in the two accessors below). The value is
+// written once, on the eager warm round before any capture: a cudaMemcpyAsync inside a capture
+// would record a node reading a dead Host stack slot.
+void* loop_pass_constant(DeviceContext& device, std::int32_t value) {
+    void* buffer = nullptr;
+    if (cudaMalloc(&buffer, sizeof(std::int32_t) * 64) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    std::array<std::int32_t, 64> host{};
+    host.fill(value);
+    const cudaError_t err =
+        cudaMemcpyAsync(buffer, host.data(), sizeof(host), cudaMemcpyHostToDevice, device.stream);
+    if (err != cudaSuccess || cudaStreamSynchronize(device.stream) != cudaSuccess) {
+        (void)cudaGetLastError();
+        (void)cudaFree(buffer);
+        return nullptr;
+    }
+    return buffer;
+}
+
+// The mechanics-only schedule (run_one_layer's loop_pass) binds the pass's state slot / KV table row
+// over the whole batch, but the value is one scalar. That is correct only for a single active row.
+// Refuse wider batches explicitly instead of letting the QSA/GDN shape checks fail with a cryptic
+// message (or, worse, sharing one pass slot across lanes).
+void require_loop_single_row(std::int32_t rows, const char* what) {
+    if (rows <= 1) { return; }
+    throw std::logic_error(
+        std::string("loop: the recurrent-pass ") + what +
+        " binding is a single-row experiment (pass p uses state slot p / KV table row p); a batch "
+        "of " + std::to_string(rows) + " rows is not supported");
+}
+
+} // namespace
+
 bool TextContext::loop_scratch_resize(std::int32_t tokens) {
     if (tokens <= 0 || !hc_enabled()) { return false; }
     const std::int32_t hd = static_cast<std::int32_t>(hc_.residual.ne[0]);
     if (hd <= 0) { return false; }
-    if (loop_scratch_rows_ >= tokens && loop_scratch_hd_ == hd) { return true; }
-    for (float** slot : {&loop_anchor_, &loop_mprev_, &loop_work_}) {
-        if (*slot != nullptr) { (void)cudaFree(*slot); *slot = nullptr; }
+    LoopPersistentScratch& persistent = loop_persistent(ctx_, state_);
+    if (persistent.rows >= tokens && persistent.hd == hd && persistent.anchor != nullptr) {
+        loop_anchor_        = persistent.anchor;
+        loop_mprev_         = persistent.mprev;
+        loop_work_          = persistent.work;
+        loop_scratch_rows_  = persistent.rows;
+        loop_scratch_hd_    = hd;
+        return true;
     }
-    const std::size_t bytes = std::size_t(tokens) * std::size_t(hd) * sizeof(float);
-    for (float** slot : {&loop_anchor_, &loop_mprev_, &loop_work_}) {
-        if (cudaMalloc(reinterpret_cast<void**>(slot), bytes) != cudaSuccess) {
+    // A fresh triple sized for the request; the previous one stays allocated because a captured
+    // graph may still name it. Reached from an eager call only (startup warm, or a prefill chunk
+    // larger than anything seen before); an allocation here would not be a capture operation.
+    const std::int32_t capacity = std::max<std::int32_t>(tokens, 64);
+    const std::size_t bytes = std::size_t(capacity) * std::size_t(hd) * sizeof(float);
+    std::array<float*, 3> fresh{nullptr, nullptr, nullptr};
+    for (float*& slot : fresh) {
+        if (cudaMalloc(reinterpret_cast<void**>(&slot), bytes) != cudaSuccess) {
             (void)cudaGetLastError();
-            for (float** undo : {&loop_anchor_, &loop_mprev_, &loop_work_}) {
-                if (*undo != nullptr) { (void)cudaFree(*undo); *undo = nullptr; }
+            for (float*& undo : fresh) {
+                if (undo != nullptr) { (void)cudaFree(undo); undo = nullptr; }
             }
-            loop_scratch_rows_ = 0;
-            loop_scratch_hd_   = 0;
             return false;
         }
     }
-    loop_scratch_rows_ = tokens;
+    if (persistent.anchor != nullptr) {
+        persistent.retired.push_back({persistent.anchor, persistent.mprev, persistent.work});
+    }
+    persistent.anchor = fresh[0];
+    persistent.mprev  = fresh[1];
+    persistent.work   = fresh[2];
+    persistent.rows   = capacity;
+    persistent.hd     = hd;
+    loop_anchor_      = persistent.anchor;
+    loop_mprev_       = persistent.mprev;
+    loop_work_        = persistent.work;
+    loop_scratch_rows_ = capacity;
     loop_scratch_hd_   = hd;
     return true;
 }
 
 const Tensor* TextContext::loop_state_slots_for_pass(int pass) {
     if (pass <= 0) { return nullptr; }
-    if (loop_state_slots_dev_ == nullptr) {
-        if (cudaMalloc(&loop_state_slots_dev_, sizeof(std::int32_t) * 64) != cudaSuccess) {
-            (void)cudaGetLastError();
-            loop_state_slots_dev_ = nullptr;
-            return nullptr;
-        }
+    require_loop_single_row(active_sequence_batch_, "state-slot");
+    auto& persistent = loop_persistent(ctx_, state_);
+    if (persistent.bindings.size() < static_cast<std::size_t>(pass)) {
+        persistent.bindings.resize(static_cast<std::size_t>(pass));
     }
-    const std::int32_t slot = pass;
-    for (int i = 0; i < 64; ++i) {
-        if (cudaMemcpyAsync(static_cast<std::int32_t*>(loop_state_slots_dev_) + i, &slot,
-                            sizeof(slot), cudaMemcpyHostToDevice, ctx_.stream) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return nullptr;
-        }
+    LoopPersistentScratch::PassBinding& binding =
+        persistent.bindings[static_cast<std::size_t>(pass - 1)];
+    if (binding.slots == nullptr) {
+        binding.slots = loop_pass_constant(ctx_, pass);
+        if (binding.slots == nullptr) { return nullptr; }
     }
+    loop_state_slots_dev_    = binding.slots;
     loop_state_slots_tensor_ = Tensor(loop_state_slots_dev_, DType::I32, {1});
     return &loop_state_slots_tensor_;
 }
 
 const Tensor* TextContext::loop_kv_row_for_pass(int pass) {
     if (pass <= 0) { return nullptr; }
-    if (loop_kv_row_dev_ == nullptr) {
-        if (cudaMalloc(&loop_kv_row_dev_, sizeof(std::int32_t) * 64) != cudaSuccess) {
-            (void)cudaGetLastError();
-            loop_kv_row_dev_ = nullptr;
-            return nullptr;
-        }
+    require_loop_single_row(active_sequence_batch_, "KV-table-row");
+    auto& persistent = loop_persistent(ctx_, state_);
+    if (persistent.bindings.size() < static_cast<std::size_t>(pass)) {
+        persistent.bindings.resize(static_cast<std::size_t>(pass));
     }
-    const std::int32_t row = pass;
-    if (cudaMemcpyAsync(loop_kv_row_dev_, &row, sizeof(row), cudaMemcpyHostToDevice,
-                        ctx_.stream) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return nullptr;
+    LoopPersistentScratch::PassBinding& binding =
+        persistent.bindings[static_cast<std::size_t>(pass - 1)];
+    if (binding.row == nullptr) {
+        binding.row = loop_pass_constant(ctx_, pass);
+        if (binding.row == nullptr) { return nullptr; }
     }
+    loop_kv_row_dev_    = binding.row;
     loop_kv_row_tensor_ = Tensor(loop_kv_row_dev_, DType::I32, {1});
     return &loop_kv_row_tensor_;
 }
@@ -3375,6 +3472,20 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
         const Tensor* loop_pass_kv_row = loop_pass ? loop_kv_row_for_pass(step.pass) : nullptr;
         std::optional<ScopedValue<const Tensor*>> loop_row_binding;
         if (loop_pass) { loop_row_binding.emplace(active_kv_table_rows_, loop_pass_kv_row); }
+        // qsa_layer's host-driven demand branch picks the blocks to pin from
+        // active_qsa_table_rows_host_, not from the device kv_table_rows tensor the pass bound
+        // above. For a recurrent pass the row is the pass's own (text.cpp loop_kv_row_for_pass:
+        // pass p -> row p); leaving the caller's pass-0 host row there made a deep T=2 prefill pin
+        // and upload the pass-0 row while the pass-1 prepare wrote the pass-1 row (a wrong-row
+        // demand page beyond the direct branch's window/total_rows bound). Bind the same row on
+        // the host side for the pass's layers. Single-row experiment: the span holds one row.
+        const std::int32_t loop_pass_host_row = loop_pass ? step.pass : 0;
+        std::optional<ScopedValue<std::span<const std::int32_t>>> loop_row_host_binding;
+        if (loop_pass) {
+            loop_row_host_binding.emplace(
+                active_qsa_table_rows_host_,
+                std::span<const std::int32_t>(&loop_pass_host_row, 1));
+        }
         // port (sm_89): the layer's whole wall, host sections included. A 242-token prefill was
         // measured at 21.8 s with 36.8 ms of kernels, 1 s of tier fill and 0.8 s of upload - the rest
         // is host time that no other counter owns, so it gets one here, next to the loop it belongs
