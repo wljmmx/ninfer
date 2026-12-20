@@ -15,6 +15,7 @@ bool ProgramImpl::checkpoint_matches(CheckpointHandle handle, const RequestBaseP
     const auto& record = checkpoint(handle);
     if (record.frontier > base.summary().prompt_tokens ||
         record.key.identity_tag != base.impl_->prefix_identity_tag || !record.identity ||
+        record.key.loop_key != base.impl_->loop_key ||
         base.impl_->prefix_digests.at(record.frontier) != record.key.digests) {
         return false;
     }

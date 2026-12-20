@@ -836,10 +836,11 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                 const std::size_t rows = qsa_pin_host_leg ? lanes.size() : std::size_t{1};
                 const std::int64_t per_row = stream_runtime->blocks_per_row();
                 // Loop adapter (opt-in, T>=2): each active lane's step also owns its recurrent
-                // passes' KV table rows (text.cpp loop_kv_row_for_pass: pass p -> row p, single
-                // active row). They hold the same visible prefix as the lane's pass-0 row, and the
-                // captured tier-window branch reads all of them; a block missing from the window
-                // slot table is read through slot -1. Add those rows to the pin plan below.
+                // passes' KV table rows: row = lane row + pass * max_concurrency (the planned table
+                // has T * max_concurrency rows). They hold the same visible prefix as the lane's
+                // pass-0 row, and the captured tier-window branch reads all of them; a block
+                // missing from the window slot table is read through slot -1. Add those rows to the
+                // pin plan below.
                 //
                 // The plan is the union of (table row, visible blocks) over the active ingress rows
                 // and the loop pass rows, merged by row: pin_blocks() charges every missing entry
@@ -854,19 +855,33 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                     }
                     pin_plan.emplace_back(table_row, visible);
                 };
-                std::uint64_t active_visible = 0;
+                std::vector<std::pair<std::int32_t, std::uint64_t>> active_row_plan;
                 for (std::size_t row = 0; row < rows; ++row) {
                     const int position = ordinary_host_ingress->cache_positions[row];
                     const int table_row = ordinary_host_ingress->text_kv_table_rows[row];
                     if (position < 0 || table_row < 0) { continue; }
                     const std::uint64_t visible_blocks =
                         (static_cast<std::uint64_t>(position) + 1 + 3) / 4;
-                    active_visible = std::max(active_visible, visible_blocks);
+                    active_row_plan.emplace_back(table_row, visible_blocks);
                     add_pin_row(table_row, visible_blocks);
                 }
-                if (qsa_pin_host_leg) {
-                    for (std::uint32_t pass = 1; pass <= execution::loop_extra_pass_rows(); ++pass) {
-                        add_pin_row(static_cast<std::int32_t>(pass), active_visible);
+                const std::uint32_t loop_extra =
+                    qsa_pin_host_leg ? execution::loop_extra_pass_rows() : 0U;
+                if (loop_extra > 0) {
+                    const std::uint64_t loop_table_rows = stream_runtime->table_rows();
+                    const std::uint64_t loop_passes = static_cast<std::uint64_t>(loop_extra) + 1U;
+                    if (loop_table_rows == 0 || loop_table_rows % loop_passes != 0) {
+                        throw std::logic_error(
+                            "loop: QSA table row count is not a multiple of the pass count");
+                    }
+                    const auto max_concurrency =
+                        static_cast<std::int32_t>(loop_table_rows / loop_passes);
+                    for (const auto& entry : active_row_plan) {
+                        for (std::uint32_t pass = 1; pass <= loop_extra; ++pass) {
+                            add_pin_row(
+                                entry.first + static_cast<std::int32_t>(pass) * max_concurrency,
+                                entry.second);
+                        }
                     }
                 }
                 // NINFER_HL_PIN_INCREMENTAL=1 (default off): the captured host-leg step re-pinned
@@ -2114,6 +2129,22 @@ runtime::ExecutionTiming ProgramImpl::resolve_non_speculative_pending(
         const StateImageSelectors selectors = state_selectors(sequence);
         timing.resume_submit();
         state_images->copy_slot(selectors.source, selectors.destination, device.stream);
+        // Loop adapter (T>=2): the recurrent-pass state slots sit after the base range; closing the
+        // exact-hit Begin fork by copying the base image must copy each pass's slot set as well.
+        if (const auto& loop_adapter_now = ninfer::loop::loop_adapter();
+            loop_adapter_now.loaded() && loop_adapter_now.num_passes >= 2) {
+            const auto passes = static_cast<std::uint64_t>(loop_adapter_now.num_passes);
+            const auto total_slots = static_cast<std::uint64_t>(state_images->slot_count());
+            if (total_slots % passes != 0) {
+                throw std::logic_error("loop: state image slots are not divisible by passes");
+            }
+            const auto base_slots = total_slots / passes;
+            for (std::uint64_t pass = 1; pass < passes; ++pass) {
+                const auto offset = static_cast<std::int32_t>(pass * base_slots);
+                state_images->copy_slot(selectors.source + offset,
+                                        selectors.destination + offset, device.stream);
+            }
+        }
         timing.begin_wait();
         device.synchronize();
         timing.end_wait();

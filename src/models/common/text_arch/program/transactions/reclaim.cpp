@@ -36,6 +36,7 @@ bool checkpoint_prefix(const CheckpointState& earlier, const CheckpointState& la
     const auto frontier = earlier.frontier;
     if (frontier > later.frontier || !earlier.identity || !later.identity ||
         earlier.key.identity_tag != later.key.identity_tag ||
+        earlier.key.loop_key != later.key.loop_key ||
         earlier.identity->digests.at(frontier) != later.identity->digests.at(frontier)) {
         return false;
     }
@@ -641,6 +642,7 @@ struct ReclaimPlan {
         const auto& b = owner->checkpoint(later);
         if (a.frontier > b.frontier || !a.identity || !b.identity ||
             a.key.identity_tag != b.key.identity_tag ||
+            a.key.loop_key != b.key.loop_key ||
             a.identity->digests.at(a.frontier) != b.identity->digests.at(a.frontier)) {
             return false;
         }

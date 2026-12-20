@@ -1102,6 +1102,37 @@ int test_input_tokens_uses_shared_state_path() {
     return failures;
 }
 
+int test_loop_controls() {
+    int failures = 0;
+    Json body{{"model", "qwen"}, {"input", "hello"}};
+    const auto plain = parse_openai_responses_create_request(body, limits()).prompt.generation;
+    failures += check(!plain.loop.passes && !plain.loop.cd_omega && !plain.loop.cd_thinking,
+                      "Responses loop controls are absent by default");
+    body["loop_passes"]      = 2;
+    body["loop_cd_omega"]    = 0.25;
+    body["loop_cd_thinking"] = true;
+    const auto looped =
+        parse_openai_responses_create_request(body, limits()).prompt.generation.loop;
+    failures += check(looped.passes == 2 && looped.cd_omega == 0.25 && looped.cd_thinking &&
+                          *looped.cd_thinking,
+                      "Responses top-level loop controls reach the generation request");
+    for (const Json& bad : {Json("2"), Json(0), Json(9)}) {
+        Json request           = body;
+        request["loop_passes"] = bad;
+        failures += check(api_code([&] {
+                              (void)parse_openai_responses_create_request(request, limits());
+                          }) == "invalid_loop_passes",
+                          "Responses invalid loop_passes is a typed 400");
+    }
+    Json bad_omega           = body;
+    bad_omega["loop_cd_omega"] = "0.5";
+    failures += check(api_code([&] {
+                          (void)parse_openai_responses_create_request(bad_omega, limits());
+                      }) == "invalid_loop_cd_omega",
+                      "Responses non-numeric loop_cd_omega is a 400");
+    return failures;
+}
+
 int test_constrained_decoding() {
     int failures = 0;
     Json body{{"model", "qwen"},
@@ -1181,6 +1212,7 @@ int main() {
     failures += test_response_object();
     failures += test_sse_sequence_and_failures();
     failures += test_input_tokens_uses_shared_state_path();
+    failures += test_loop_controls();
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

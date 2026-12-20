@@ -55,6 +55,10 @@ struct PrefixShortlistKey {
     std::array<std::uint64_t, 2> digests{};
     std::uint32_t frontier                                                  = 0;
     std::uint32_t identity_tag                                              = 0;
+    // Strata loop_cache_key of the request that produced this checkpoint: 0 = no adapter,
+    // 1 = loaded adapter in its stock T=1 bypass, >= 2 = looped mode hash. Unlike identity_tag
+    // this is the full 64-bit key, so no two loop modes share a checkpoint/prefix entry.
+    std::uint64_t loop_key                                                  = 0;
     friend bool operator==(PrefixShortlistKey, PrefixShortlistKey) noexcept = default;
 };
 
@@ -153,6 +157,8 @@ public:
     [[nodiscard]] std::vector<std::uint32_t> capture_frontiers() const;
     [[nodiscard]] std::optional<PrefixShortlistKey>
     prefix_shortlist_key(std::uint32_t frontier) const noexcept;
+    // The full loop execution-mode identity used by cache/checkpoint keys for this request.
+    [[nodiscard]] std::uint64_t loop_key() const noexcept;
 
 private:
     explicit RequestBasePlan(std::shared_ptr<detail::RequestBasePlanImpl> impl) noexcept;
@@ -245,6 +251,15 @@ struct CheckpointExport {
     // `qsa_index_pages` is the page count these bytes describe (0 = absent / non-QSA model).
     std::vector<std::byte> qsa_index;
     std::uint32_t qsa_index_pages = 0;
+    // Streamed-QSA checkpoint sidecar: one table row's host-authoritative 4-token K/V blocks and
+    // QSA index planes for ceil(frontier/4) blocks. The paged KV above is only the dummy plane
+    // inventory on a streamed cache; these two vectors are the real prefix KV. Empty for a
+    // non-streamed cache. The device residency map/slots are rebuilt by the resolver from these
+    // host blocks on restore (not carried).
+    std::vector<std::byte> qsa_stream_kv;
+    std::vector<std::byte> qsa_stream_index;
+    std::uint32_t qsa_stream_blocks = 0;
+    std::uint32_t qsa_stream_source_row = 0;
     // Payload written on demand by an external producer (a cache restore). When set, the importer
     // hands it the destination extent and never reads kv_bytes, so a 2.5 GB prefix is written once.
     // The export direction -- capture for a store -- leaves it empty.

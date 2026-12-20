@@ -5,6 +5,8 @@
 #include "runtime/engine/model_instance.h"
 #include "core/controller_recipe.h"
 #include "serve/translate.h"
+#include "serve/request_validation.h"
+#include "ops/loop/loop_adapter.hpp"
 
 #if NINFER_HAVE_LMCACHE
 #include "core/controller_mode.h"
@@ -18,6 +20,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
@@ -1461,6 +1464,161 @@ private:
 
 } // namespace
 
+// Loop-adapter request gate. An adapter's depth is a process-wide forward-path switch (bypass), so
+// the serving layer can only make per-request `loop_passes` correct by draining every other
+// request before it flips the switch. Requests without explicit loop_passes share the current
+// control-plane mode and run concurrently as before; a request with an explicit loop_passes takes
+// the gate exclusively from before its prompt is submitted until its PreparedRequest is destroyed.
+// Arriving shared requests wait behind a queued exclusive owner, so an override cannot starve.
+struct LoopControlLease {
+    LoopRequestGate* gate = nullptr;
+    bool exclusive        = false;
+    bool restore_bypass   = false;
+    bool saved_bypass     = false;
+
+    ~LoopControlLease();
+};
+
+struct LoopRequestGate {
+    std::mutex mutex;
+    std::condition_variable cv;
+    int active            = 0;
+    int exclusive_waiters = 0;
+    bool exclusive        = false;
+
+    std::shared_ptr<LoopControlLease> acquire_shared() {
+        std::unique_lock lock(mutex);
+        const bool waited = exclusive || exclusive_waiters != 0;
+        cv.wait(lock, [this] { return !exclusive && exclusive_waiters == 0; });
+        ++active;
+        auto lease  = std::make_shared<LoopControlLease>();
+        lease->gate = this;
+        lock.unlock();
+        if (waited && std::getenv("NINFER_LOOP_PROBE") != nullptr) {
+            std::fprintf(stderr, "[loop] request waited for exclusive loop mode to finish\n");
+            std::fflush(stderr);
+        }
+        return lease;
+    }
+
+    // override_bypass: the request's `loop_passes` names a depth to apply for the whole request;
+    // the previous (control-plane) bypass is restored when the lease is destroyed. Without it the
+    // caller is the control plane and what it applies stays.
+    std::shared_ptr<LoopControlLease> acquire_exclusive(bool override_bypass, bool target_bypass) {
+        std::unique_lock lock(mutex);
+        ++exclusive_waiters;
+        cv.wait(lock, [this] { return !exclusive && active == 0; });
+        --exclusive_waiters;
+        exclusive        = true;
+        auto lease       = std::make_shared<LoopControlLease>();
+        lease->gate      = this;
+        lease->exclusive = true;
+        if (override_bypass) {
+            lease->restore_bypass = true;
+            lease->saved_bypass   = ninfer::loop::loop_adapter_bypass();
+            ninfer::loop::loop_set_bypass(target_bypass);
+        }
+        lock.unlock();
+        if (std::getenv("NINFER_LOOP_PROBE") != nullptr) {
+            std::fprintf(stderr, "[loop] exclusive request lease acquired (target bypass=%d)\n",
+                         override_bypass && target_bypass ? 1 : 0);
+            std::fflush(stderr);
+        }
+        cv.notify_all();
+        return lease;
+    }
+
+    void release(LoopControlLease& lease) noexcept {
+        {
+            std::lock_guard lock(mutex);
+            if (!lease.exclusive) {
+                --active;
+            } else {
+                if (lease.restore_bypass) {
+                    ninfer::loop::loop_set_bypass(lease.saved_bypass);
+                }
+                exclusive = false;
+            }
+        }
+        cv.notify_all();
+    }
+};
+
+LoopControlLease::~LoopControlLease() {
+    if (gate != nullptr) { gate->release(*this); }
+}
+
+struct EffectiveLoopRequest {
+    std::shared_ptr<LoopControlLease> lease;
+    std::uint64_t loop_key = 0;
+};
+
+// Validates the per-request loop controls and turns them into the execution identity used by the
+// prompt/cache keys. A request that explicitly names loop_passes owns the adapter's global bypass
+// exclusively until its PreparedRequest is destroyed, so the depth cannot change under another
+// in-flight or mixed batch; requests without it share the control plane's current mode.
+EffectiveLoopRequest make_effective_loop_request(const GenerationRequest& request,
+                                                 LoopRequestGate& gate) {
+    const auto& adapter = ninfer::loop::loop_adapter();
+    const bool loaded   = adapter.loaded();
+    const auto float_or_reject = [&](double requested) {
+        const double as_float = static_cast<double>(static_cast<float>(requested));
+        if (!std::isfinite(static_cast<float>(requested))) {
+            bad_request("loop_cd_omega must be a finite number", "loop_cd_omega",
+                        "invalid_loop_cd_omega");
+        }
+        return static_cast<float>(as_float);
+    };
+    const float requested_omega =
+        request.loop.cd_omega ? float_or_reject(*request.loop.cd_omega) : 0.0F;
+
+    if (request.loop.passes) {
+        const int passes = *request.loop.passes;
+        if (!loaded) {
+            if (passes != 1) {
+                bad_request("loop_passes: engine was started without a loop adapter (only 1 is "
+                            "valid, got " + std::to_string(passes) + ")",
+                            "loop_passes", "invalid_loop_passes");
+            }
+        } else if (passes != 1 && passes != adapter.num_passes) {
+            bad_request("loop_passes: expected 1 (stock single-pass) or " +
+                            std::to_string(adapter.num_passes) + " (loaded --loop-passes), got " +
+                            std::to_string(passes),
+                        "loop_passes", "invalid_loop_passes");
+        }
+    }
+
+    EffectiveLoopRequest out;
+    if (!loaded) { return out; }
+    const bool explicit_passes = request.loop.passes.has_value();
+    if (explicit_passes) {
+        out.lease = gate.acquire_exclusive(true, *request.loop.passes == 1);
+    } else {
+        out.lease = gate.acquire_shared();
+    }
+    const int active_passes =
+        explicit_passes ? *request.loop.passes
+                        : (ninfer::loop::loop_adapter_bypass() ? 1 : adapter.num_passes);
+    const float cd_omega =
+        request.loop.cd_omega ? requested_omega : static_cast<float>(adapter.cd_omega);
+    const bool cd_thinking = request.loop.cd_thinking.value_or(adapter.cd_thinking);
+    // Strata: LoopCD settings are ignored for the stock single-pass request (omega zeroed before
+    // the key), and all T=1 requests share the key 1.
+    const float effective_omega = active_passes > 1 ? cd_omega : 0.0F;
+    out.loop_key = ninfer::loop::loop_cache_key_for(
+        loaded, active_passes, effective_omega, cd_thinking, adapter.think_start_id,
+        adapter.think_end_id);
+    if (std::getenv("NINFER_LOOP_PROBE") != nullptr) {
+        std::fprintf(stderr,
+                     "[loop] request mode passes=%d cd_omega=%g cd_thinking=%d loop_key=%016llx "
+                     "explicit=%d\n",
+                     active_passes, static_cast<double>(effective_omega), cd_thinking ? 1 : 0,
+                     static_cast<unsigned long long>(out.loop_key), explicit_passes ? 1 : 0);
+        std::fflush(stderr);
+    }
+    return out;
+}
+
 GenerationService::GenerationService(ServeOptions options, StartupObserver startup_observer)
     : options_(std::move(options)) {
     const bool expert_env_was_set = std::getenv("NINFER_EXPERT_CACHE_MB") != nullptr;
@@ -1517,6 +1675,23 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     engine_           = std::make_unique<ninfer::Engine>(std::move(engine_options));
     request_capacity_ = std::make_shared<RequestCapacity>(
         static_cast<std::size_t>(options_.launch.engine.max_concurrency) + options_.launch.engine.max_pending_requests);
+    loop_gate_ = std::make_shared<LoopRequestGate>();
+}
+
+Engine::LoopControlState GenerationService::loop_control_state() const {
+    return engine_->loop_control_state();
+}
+
+Engine::LoopControlState GenerationService::set_loop_bypass(bool bypass) {
+    // The control plane is an exclusive owner too: an active request must finish under the mode it
+    // started with, and no request may observe a half-applied switch.
+    auto lease = loop_gate_ == nullptr ? nullptr : loop_gate_->acquire_exclusive(false, false);
+    return engine_->set_loop_bypass(bypass);
+}
+
+Engine::LoopControlState GenerationService::set_loop_passes(int passes) {
+    auto lease = loop_gate_ == nullptr ? nullptr : loop_gate_->acquire_exclusive(false, false);
+    return engine_->set_loop_passes(passes);
 }
 
 std::shared_ptr<RequestLifetime>
@@ -1578,9 +1753,12 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
     PreparedRequest prepared;
     prepared.constraint_param               = request.constraint_param;
     for (const auto& tool : request.tools) prepared.tool_schema_params.push_back(tool.schema_param);
+    EffectiveLoopRequest loop_effective     = make_effective_loop_request(request, *loop_gate_);
+    prepared.loop_lease                     = std::move(loop_effective.lease);
     const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request, options_);
     ninfer::RequestOptions request_options  = to_request_options(
         request, options_, semantics, cache_participation == CacheParticipation::ReadWrite);
+    request_options.execution.loop_key = loop_effective.loop_key;
     // One number per request across both halves of the log: the engine prints this one in its own
     // lines, so "req#4 started" (serve) and "[admit] req#4 waits" (engine) are the same request.
     request_options.client_request_id = client_request_id;

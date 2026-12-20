@@ -122,6 +122,16 @@ struct SamplingParams {
     std::optional<std::uint64_t> seed;
 };
 
+// Strata Looped-adapter per-request controls (top-level JSON fields on every serving protocol).
+// Whether the requested values are executable depends on the loaded adapter; the protocol parsers
+// only normalize the wire types, and GenerationService applies the effective depth around the
+// request. `loop_passes` is 1 (stock single-pass bypass) or the adapter's loaded depth.
+struct LoopRequestControls {
+    std::optional<int> passes;
+    std::optional<double> cd_omega;
+    std::optional<bool> cd_thinking;
+};
+
 // Protocol-level effort vocabulary. Each wire adapter accepts the values from
 // its external contract; translation passes explicit values to the selected template.
 enum class RequestedReasoningEffort : std::uint8_t {
@@ -185,6 +195,7 @@ struct GenerationRequest {
     ninfer::PromptContinuationMode continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
     bool allow_engine_automatic_shared_prefixes = true;
     SamplingParams sampling;
+    LoopRequestControls loop;
 
     [[nodiscard]] bool uses_tools() const noexcept {
         return !tools.empty() && tool_choice.mode != ToolChoiceMode::None &&

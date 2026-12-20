@@ -416,6 +416,11 @@ struct ExecutionOptions {
     std::uint32_t requested_output_tokens = 0;
     bool allow_prefix_reuse               = true;
     ThinkingControlOptions thinking;
+    // Loop-adapter cache identity for this request: 0 = no adapter, 1 = loaded adapter running its
+    // stock single-pass bypass, >= 2 = Strata-compatible loop_cache_key hash of the active depth
+    // and LoopCD settings. Unset lets the program derive it from the loaded adapter and the global
+    // bypass; serving sets it explicitly so per-request loop_passes/LoopCD overrides are isolated.
+    std::optional<std::uint64_t> loop_key;
 };
 
 struct OutputOptions {

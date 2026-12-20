@@ -1011,6 +1011,7 @@ void parse_common_prompt(const Json& body, GenerationRequest& request, ParsePurp
     parse_messages(body, request);
     parse_thinking(body, request, purpose, effective_max_tokens);
     parse_effort(body, request, purpose);
+    parse_loop_controls(body, request);
     apply_anthropic_prompt_cache_policy(body, request);
     if (body.contains("container") && !body.at("container").is_null()) {
         bad_request("container requires an external execution environment that NInfer does not "

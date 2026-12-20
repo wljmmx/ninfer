@@ -53,6 +53,22 @@ struct KvBlockKey {
     return hash;
 }
 
+// Loop-adapter identity is part of the third-tier block key: the same prompt evaluated at T=1 and
+// T=2 (or with different LoopCD settings) has different KV/state bytes, so the key must differ.
+// loop_key is Strata's loop_cache_key: 0 without an adapter, which leaves every existing key
+// byte-identical; 1 for the loaded adapter's stock T=1 bypass; >= 2 for a looped mode hash.
+[[nodiscard]] inline std::uint64_t kv_hash_tokens_loop(std::span<const TokenId> tokens,
+                                                       std::uint64_t loop_key) noexcept {
+    const std::uint64_t base = kv_hash_tokens(tokens);
+    if (loop_key == 0) { return base; }
+    std::uint64_t hash = base;
+    for (int byte = 0; byte < 8; ++byte) {
+        hash ^= (loop_key >> (8 * byte)) & 0xffULL;
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
 [[nodiscard]] inline KvBlockKey kv_block_key(std::span<const TokenId> prefix) noexcept {
     return KvBlockKey{kv_hash_tokens(prefix), static_cast<std::uint32_t>(prefix.size())};
 }
@@ -84,6 +100,9 @@ struct KvTierPrefixNote {
     std::uint64_t digest_a     = 0;
     std::uint64_t digest_b     = 0;
     std::uint32_t identity_tag = 0;
+    // The loop execution mode the block was captured under (0 = no adapter, 1 = T=1 bypass,
+    // >= 2 = loop_cache_key). A prefix from another mode is never a candidate.
+    std::uint64_t loop_key     = 0;
     static constexpr std::size_t kFingerprintBytes = fingerprint::kEncodedBytes;
     std::array<std::uint8_t, kFingerprintBytes> fingerprint{};
 };
@@ -221,10 +240,12 @@ public:
 private:
     static constexpr std::string_view kPrefixName = "pfx-";
     static constexpr std::uint32_t kNoteMagic   = 0x5844494EU;  // "NIDX"
-    static constexpr std::uint32_t kNoteVersion = 1U;
+    static constexpr std::uint32_t kNoteVersion = 2U;
+    static constexpr std::size_t kNoteBytesV1 =
+        4 + 4 + 8 + 4 + 4 + 8 + 8 + 4 + KvTierPrefixNote::kFingerprintBytes + 8;
     // magic, version, block_hash, block_tokens, frontier, digest_a, digest_b, identity_tag,
-    // fingerprint[74], checksum. Fixed width so a torn file is a short read, not a guess.
-    static constexpr std::size_t kNoteBytes = 4 + 4 + 8 + 4 + 4 + 8 + 8 + 4 +
+    // loop_key (v2), fingerprint[74], checksum. Fixed width so a torn file is a short read.
+    static constexpr std::size_t kNoteBytes = 4 + 4 + 8 + 4 + 4 + 8 + 8 + 4 + 8 +
                                               KvTierPrefixNote::kFingerprintBytes + 8;
 
     static void put_u32(std::span<std::uint8_t> out, std::size_t& offset, std::uint32_t value) {
@@ -265,7 +286,7 @@ private:
 
     static std::uint64_t note_checksum(std::span<const std::uint8_t> bytes) {
         std::uint64_t hash = 0xcbf29ce484222325ULL;
-        for (const auto byte : bytes.subspan(0, kNoteBytes - 8)) {
+        for (const auto byte : bytes.subspan(0, bytes.size() - 8)) {
             hash ^= byte;
             hash *= 0x100000001b3ULL;
         }
@@ -284,6 +305,7 @@ private:
         put_u64(view, offset, note.digest_a);
         put_u64(view, offset, note.digest_b);
         put_u32(view, offset, note.identity_tag);
+        put_u64(view, offset, note.loop_key);
         std::copy(note.fingerprint.begin(), note.fingerprint.end(), view.begin() + offset);
         offset += KvTierPrefixNote::kFingerprintBytes;
         put_u64(view, offset, note_checksum(view));
@@ -293,18 +315,36 @@ private:
     static bool parse_note(const std::filesystem::path& path, KvTierPrefixNote& note) {
         std::FILE* file = std::fopen(path.string().c_str(), "rb");
         if (file == nullptr) { return false; }
-        std::array<std::uint8_t, kNoteBytes> buffer{};
+        std::array<std::uint8_t, 8> header{};
+        if (std::fread(header.data(), 1, header.size(), file) != header.size()) {
+            std::fclose(file);
+            return false;
+        }
+        std::uint32_t magic = 0, version = 0;
+        std::size_t header_offset = 0;
+        if (!take_u32(std::span<const std::uint8_t>(header.data(), header.size()), header_offset,
+                      magic) ||
+            !take_u32(std::span<const std::uint8_t>(header.data(), header.size()), header_offset,
+                      version) ||
+            magic != kNoteMagic || (version != 1U && version != kNoteVersion)) {
+            std::fclose(file);
+            return false;
+        }
+        const std::size_t bytes = version == 1U ? kNoteBytesV1 : kNoteBytes;
+        std::vector<std::uint8_t> buffer(bytes);
+        std::rewind(file);
         const auto read = std::fread(buffer.data(), 1, buffer.size(), file);
         std::fclose(file);
         if (read != buffer.size()) { return false; }
         const std::span<const std::uint8_t> view(buffer.data(), buffer.size());
         std::size_t offset = 0;
-        std::uint32_t magic = 0, version = 0;
         if (!take_u32(view, offset, magic) || magic != kNoteMagic) { return false; }
-        if (!take_u32(view, offset, version) || version != kNoteVersion) { return false; }
+        if (!take_u32(view, offset, version) || version != (bytes == kNoteBytesV1 ? 1U : kNoteVersion)) {
+            return false;
+        }
         std::uint64_t stored_checksum = 0, computed_checksum = 0;
         computed_checksum = note_checksum(view);
-        offset = kNoteBytes - 8;
+        offset = view.size() - 8;
         if (!take_u64(view, offset, stored_checksum) || stored_checksum != computed_checksum) {
             return false;
         }
@@ -315,6 +355,8 @@ private:
         if (!take_u64(view, offset, note.digest_a)) { return false; }
         if (!take_u64(view, offset, note.digest_b)) { return false; }
         if (!take_u32(view, offset, note.identity_tag)) { return false; }
+        note.loop_key = 0;
+        if (version == kNoteVersion && !take_u64(view, offset, note.loop_key)) { return false; }
         std::copy(view.begin() + offset, view.begin() + offset + KvTierPrefixNote::kFingerprintBytes,
                   note.fingerprint.begin());
         return note.frontier != 0 && note.block_tokens != 0;
@@ -334,4 +376,3 @@ private:
 };
 
 } // namespace ninfer::core
-

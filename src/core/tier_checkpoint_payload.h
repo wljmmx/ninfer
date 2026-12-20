@@ -58,6 +58,17 @@ struct TierQsaIndexPayload {
     std::vector<std::byte> bytes;
 };
 
+// Streamed-QSA checkpoint state: one table row's host-authoritative 4-token K/V blocks and QSA
+// index planes for ceil(frontier/4) blocks (see QsaStreamRuntime::checkpoint_row_*). The device
+// residency map is not carried: the resolver rebuilds it from these host blocks for the imported
+// row after binding.
+struct TierQsaStreamPayload {
+    std::uint32_t blocks     = 0;
+    std::uint32_t source_row = 0;
+    std::vector<std::byte> kv;
+    std::vector<std::byte> index;
+};
+
 // One checkpoint as the tier stores it: the KV run plus the recurrent state it was captured with.
 // Field names mirror CheckpointExport / CheckpointStateExport so the adapter is a copy, not a
 // translation, and a field added on either side shows up as a compile error rather than as a zero.
@@ -89,6 +100,9 @@ struct TierCheckpointPayload {
     // Optional fifth span. 16-byte header [u32 pages][u32 page_bytes][u32 0][u32 0] + index plane
     // blocks in the KV run's logical page order.
     std::optional<TierQsaIndexPayload> qsa_index;
+    // Optional sixth span (streamed QSA only). 32-byte header:
+    // [u32 blocks][u32 source_row][u32 0][u32 0][u64 kv_bytes][u64 index_bytes] + kv + index.
+    std::optional<TierQsaStreamPayload> qsa_stream;
 };
 
 // 8 (image_bytes) + 8 * 4 (layers, five shape ints, the dflash flag, valid_tokens).
@@ -166,7 +180,22 @@ encode_tier_checkpoint(const TierCheckpointPayload& payload) {
         qsa_index.insert(qsa_index.end(), index.bytes.begin(), index.bytes.end());
     }
 
-    const CheckpointSpan spans[5] = {
+    std::vector<std::byte> qsa_stream;
+    if (payload.qsa_stream) {
+        const auto& stream = *payload.qsa_stream;
+        if (stream.blocks == 0 || stream.kv.empty()) { return {}; }
+        qsa_stream.reserve(32 + stream.kv.size() + stream.index.size());
+        detail::put_u32(qsa_stream, stream.blocks);
+        detail::put_u32(qsa_stream, stream.source_row);
+        detail::put_u32(qsa_stream, 0U);
+        detail::put_u32(qsa_stream, 0U);
+        detail::put_u64(qsa_stream, static_cast<std::uint64_t>(stream.kv.size()));
+        detail::put_u64(qsa_stream, static_cast<std::uint64_t>(stream.index.size()));
+        qsa_stream.insert(qsa_stream.end(), stream.kv.begin(), stream.kv.end());
+        qsa_stream.insert(qsa_stream.end(), stream.index.begin(), stream.index.end());
+    }
+
+    const CheckpointSpan spans[6] = {
         CheckpointSpan{CheckpointSpanTag::KvPages,
                        std::span<const std::byte>(payload.kv.data(), payload.kv.size()),
                        static_cast<std::uint32_t>(payload.page_bytes), payload.page_count},
@@ -178,13 +207,17 @@ encode_tier_checkpoint(const TierCheckpointPayload& payload) {
                        std::span<const std::byte>(qsa.data(), qsa.size()), 0, 0},
         CheckpointSpan{CheckpointSpanTag::QsaIndex,
                        std::span<const std::byte>(qsa_index.data(), qsa_index.size()), 0, 0},
+        CheckpointSpan{CheckpointSpanTag::QsaStream,
+                       std::span<const std::byte>(qsa_stream.data(), qsa_stream.size()), 0, 0},
     };
     // Keep the fixed order and close the gap when one optional span is absent.
-    std::array<CheckpointSpan, 5> ordered{spans[0], spans[1], spans[2], spans[3], spans[4]};
+    std::array<CheckpointSpan, 6> ordered{spans[0], spans[1], spans[2], spans[3], spans[4],
+                                          spans[5]};
     std::size_t count = 2;
     if (payload.ple) { ordered[count++] = spans[2]; }
     if (payload.qsa_tail) { ordered[count++] = spans[3]; }
     if (payload.qsa_index) { ordered[count++] = spans[4]; }
+    if (payload.qsa_stream) { ordered[count++] = spans[5]; }
     return encode_checkpoint(payload.frontier,
                              std::span<const CheckpointSpan>(ordered.data(), count));
 }
@@ -192,12 +225,13 @@ encode_tier_checkpoint(const TierCheckpointPayload& payload) {
 [[nodiscard]] inline std::optional<TierCheckpointPayload>
 decode_tier_checkpoint(std::span<const std::byte> blob) {
     const auto view = decode_checkpoint(blob);
-    if (!view || view->spans.size() < 2 || view->spans.size() > 5) { return std::nullopt; }
-    const CheckpointSpan* kv        = nullptr;
-    const CheckpointSpan* state     = nullptr;
-    const CheckpointSpan* ple       = nullptr;
-    const CheckpointSpan* qsa       = nullptr;
-    const CheckpointSpan* qsa_index = nullptr;
+    if (!view || view->spans.size() < 2 || view->spans.size() > 6) { return std::nullopt; }
+    const CheckpointSpan* kv         = nullptr;
+    const CheckpointSpan* state      = nullptr;
+    const CheckpointSpan* ple        = nullptr;
+    const CheckpointSpan* qsa        = nullptr;
+    const CheckpointSpan* qsa_index  = nullptr;
+    const CheckpointSpan* qsa_stream = nullptr;
     for (const auto& span : view->spans) {
         if (span.tag == CheckpointSpanTag::KvPages) {
             if (kv != nullptr) { return std::nullopt; }
@@ -214,6 +248,9 @@ decode_tier_checkpoint(std::span<const std::byte> blob) {
         } else if (span.tag == CheckpointSpanTag::QsaIndex) {
             if (qsa_index != nullptr) { return std::nullopt; }
             qsa_index = &span;
+        } else if (span.tag == CheckpointSpanTag::QsaStream) {
+            if (qsa_stream != nullptr) { return std::nullopt; }
+            qsa_stream = &span;
         } else {
             // An unknown span is not something a reader can safely ignore: it is part of the
             // content digest and its bytes are already validated, but its meaning is not.
@@ -306,6 +343,31 @@ decode_tier_checkpoint(std::span<const std::byte> blob) {
         }
         index.bytes.assign(qsa_index->bytes.begin() + 16, qsa_index->bytes.end());
         out.qsa_index = std::move(index);
+    }
+    if (qsa_stream != nullptr) {
+        // [u32 blocks][u32 source_row][u32 0][u32 0][u64 kv_bytes][u64 index_bytes] + kv + index.
+        if (qsa_stream->bytes.size() < 32) { return std::nullopt; }
+        const auto* sh = qsa_stream->bytes.data();
+        TierQsaStreamPayload stream;
+        stream.blocks     = detail::get_u32(sh);
+        stream.source_row = detail::get_u32(sh + 4);
+        if (detail::get_u32(sh + 8) != 0U || detail::get_u32(sh + 12) != 0U) {
+            return std::nullopt;
+        }
+        const auto kv_bytes    = detail::get_u64(sh + 16);
+        const auto index_bytes = detail::get_u64(sh + 24);
+        const std::size_t body = qsa_stream->bytes.size() - 32;
+        if (stream.blocks == 0 || kv_bytes == 0 ||
+            kv_bytes > body || index_bytes > body - kv_bytes ||
+            kv_bytes + index_bytes != body) {
+            return std::nullopt;
+        }
+        stream.kv.assign(qsa_stream->bytes.begin() + 32,
+                         qsa_stream->bytes.begin() + 32 + static_cast<std::ptrdiff_t>(kv_bytes));
+        stream.index.assign(qsa_stream->bytes.begin() + 32 +
+                                static_cast<std::ptrdiff_t>(kv_bytes),
+                            qsa_stream->bytes.end());
+        out.qsa_stream = std::move(stream);
     }
     return out;
 }

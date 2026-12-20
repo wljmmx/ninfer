@@ -176,6 +176,43 @@ void parse_structured_outputs(const RequestJson& body, GenerationRequest& reques
         bad_request("constrained tools require model EOS and cannot use custom stops", "stop");
 }
 
+void parse_loop_controls(const RequestJson& body, GenerationRequest& request) {
+    if (body.contains("loop_passes") && !body.at("loop_passes").is_null()) {
+        const auto& value = body.at("loop_passes");
+        if (!value.is_number_integer()) {
+            bad_request("loop_passes must be an integer: 1 (stock single pass) or the loaded depth",
+                        "loop_passes", "invalid_loop_passes");
+        }
+        const long long passes = value.get<long long>();
+        if (passes < 1 || passes > 8) {
+            bad_request("loop_passes must be 1 (stock single pass) or the loaded depth (2..8)",
+                        "loop_passes", "invalid_loop_passes");
+        }
+        request.loop.passes = static_cast<int>(passes);
+    }
+    if (body.contains("loop_cd_omega") && !body.at("loop_cd_omega").is_null()) {
+        const auto& value = body.at("loop_cd_omega");
+        if (!value.is_number()) {
+            bad_request("loop_cd_omega must be a finite number", "loop_cd_omega",
+                        "invalid_loop_cd_omega");
+        }
+        const double omega = value.get<double>();
+        if (!std::isfinite(omega)) {
+            bad_request("loop_cd_omega must be a finite number", "loop_cd_omega",
+                        "invalid_loop_cd_omega");
+        }
+        request.loop.cd_omega = omega;
+    }
+    if (body.contains("loop_cd_thinking") && !body.at("loop_cd_thinking").is_null()) {
+        const auto& value = body.at("loop_cd_thinking");
+        if (!value.is_boolean()) {
+            bad_request("loop_cd_thinking must be a boolean", "loop_cd_thinking",
+                        "invalid_loop_cd_thinking");
+        }
+        request.loop.cd_thinking = value.get<bool>();
+    }
+}
+
 [[noreturn]] void bad_request(std::string message, std::string param, std::string code) {
     ApiError error;
     error.status  = 400;

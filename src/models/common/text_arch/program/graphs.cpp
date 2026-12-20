@@ -375,23 +375,21 @@ void ProgramImpl::prepare_graphs() {
         }();
         const std::uint32_t ordinary_batch_limit =
             [&] {
-                // Loop adapter (opt-in, T>=2 mechanics path): the recurrent-pass state-slot / KV-row
-                // binding is a single-row experiment (pass p names slot p and table row p), so a
-                // captured batch family above one row would either fail its own startup warm or
-                // share one pass slot across lanes. Capture the single-lane family only; wider
-                // batches run eagerly and hit the explicit single-row refusal in text.cpp. Default
-                // (no adapter) is untouched.
                 // The loop adapter's runtime depth switch (control plane passes=1 -> bypass) flips
                 // the schedule between T=num_passes and the stock single pass without a recapture,
                 // but a captured body bakes the schedule it was recorded with. Capture the family
-                // only for the T>=2 mechanics path (batch 1: single-row pass bindings); while the
-                // runtime bypass is on there is no graph at all, so the switch always runs the
+                // only for the T>=2 mechanics path (all ordinary batch sizes, like stock); while
+                // the runtime bypass is on there is no graph at all, so the switch always runs the
                 // schedule it asked for (eager). Stock, adapter-unloaded runs are untouched.
                 if (ninfer::loop::loop_adapter().loaded()) {
-                    return !ninfer::loop::loop_adapter_bypass() &&
-                                   std::getenv("NINFER_LOOP_EXPERIMENT") != nullptr
+                    if (ninfer::loop::loop_adapter_bypass()) { return 0U; }
+                    if (std::getenv("NINFER_LOOP_EXPERIMENT") == nullptr) { return 0U; }
+                    return o1_graph_capture
                                ? 1U
-                               : 0U;
+                               : (host_leg_graph_capture
+                                      ? std::min({max_concurrency, conv_slots,
+                                                  host_leg_graph_batch})
+                                      : std::min(max_concurrency, conv_slots));
                 }
                 return o1_graph_capture
                            ? 1U
@@ -401,9 +399,8 @@ void ProgramImpl::prepare_graphs() {
             }();
         if (ninfer::loop::loop_adapter().loaded() && max_concurrency > 1) {
             std::fprintf(stderr,
-                         "[loop] graph family: recurrent-pass bindings are a single-row experiment "
-                         "and the T=1 bypass has no captured schedule -> ordinary batch family "
-                         "capped to %u\n",
+                         "[loop] graph family: T>=2 active -> ordinary batch family capped to %u; "
+                         "T=1 bypass has no captured schedule (0)\n",
                          ordinary_batch_limit);
             std::fflush(stderr);
         }

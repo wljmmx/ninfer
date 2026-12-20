@@ -59,7 +59,7 @@ CaptureGroup RequestBasePlanImpl::capture_group(std::uint32_t frontier) const {
         throw std::logic_error("capture identity requires a legal prompt frontier");
     }
     return {.identity = capture_backing,
-            .key      = {prefix_digests.at(frontier), frontier, prefix_identity_tag},
+            .key      = {prefix_digests.at(frontier), frontier, prefix_identity_tag, loop_key},
             .frontier = frontier};
 }
 
@@ -161,6 +161,18 @@ RequestBasePlan ProgramImpl::plan_request(PreparedPromptData&& prompt,
     base->prefix_identity_tag = static_cast<std::uint32_t>(speculative_backend) |
                                 (static_cast<std::uint32_t>(proposal_head) << 8U) |
                                 (static_cast<std::uint32_t>(kv_storage) << 16U);
+    if (options.loop_key) {
+        base->loop_key = *options.loop_key;
+    } else {
+        // Requests that do not come through the serving loop gate (CLI, tests) derive the same
+        // Strata-compatible identity from the adapter and the runtime bypass.
+        const auto& adapter = ninfer::loop::loop_adapter();
+        const int active_passes =
+            adapter.loaded() && !ninfer::loop::loop_adapter_bypass() ? adapter.num_passes : 1;
+        base->loop_key = ninfer::loop::loop_cache_key_for(
+            adapter.loaded(), active_passes, adapter.cd_omega, adapter.cd_thinking,
+            adapter.think_start_id, adapter.think_end_id);
+    }
     std::uint32_t previous = 0;
     for (const auto frontier : prompt.identity.rewrite_execution_frontiers) {
         if (frontier <= previous || frontier > base->summary.prompt_tokens) {

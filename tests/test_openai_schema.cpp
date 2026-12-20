@@ -972,6 +972,38 @@ int test_common_objects() {
     return failures;
 }
 
+int test_loop_controls() {
+    int failures = 0;
+    Json body    = base_request();
+    const auto plain = parse(body).generation;
+    failures += check(!plain.loop.passes && !plain.loop.cd_omega && !plain.loop.cd_thinking,
+                      "loop controls are absent by default");
+    body["loop_passes"]      = 2;
+    body["loop_cd_omega"]    = 0.5;
+    body["loop_cd_thinking"] = true;
+    const auto looped        = parse(body).generation.loop;
+    failures += check(looped.passes == 2 && looped.cd_omega == 0.5 &&
+                          looped.cd_thinking && *looped.cd_thinking,
+                      "Chat top-level loop controls reach the generation request");
+    for (const Json& bad : {Json("2"), Json(0), Json(9), Json(2.5), Json(true)}) {
+        Json request           = base_request();
+        request["loop_passes"] = bad;
+        const ApiError error   = api_error([&] { (void)parse(request); });
+        failures += check(error.status == 400 && error.param == "loop_passes" &&
+                              error.code == "invalid_loop_passes",
+                          "invalid loop_passes is a typed 400");
+    }
+    Json bad_omega           = base_request();
+    bad_omega["loop_cd_omega"] = "0.5";
+    failures += check(api_error([&] { (void)parse(bad_omega); }).param == "loop_cd_omega",
+                      "non-numeric loop_cd_omega is a 400");
+    Json bad_thinking           = base_request();
+    bad_thinking["loop_cd_thinking"] = 1;
+    failures += check(api_error([&] { (void)parse(bad_thinking); }).param == "loop_cd_thinking",
+                      "non-boolean loop_cd_thinking is a 400");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -988,6 +1020,7 @@ int main() {
     failures += test_stream_response();
     failures += test_stream_observations();
     failures += test_common_objects();
+    failures += test_loop_controls();
     if (failures == 0) { std::cout << "OpenAI Chat protocol tests passed\n"; }
     return failures == 0 ? 0 : 1;
 }

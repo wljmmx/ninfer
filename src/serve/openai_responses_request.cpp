@@ -1043,6 +1043,7 @@ ParsedPromptFields parse_prompt_fields(const Json& body, const RequestLimits& li
     parse_text(body, out.prompt.generation);
     parse_truncation(body);
     parse_preserve_thinking(body, out.prompt);
+    parse_loop_controls(body, out.prompt.generation);
     out.prompt.generation.max_tokens = limits.default_max_tokens;
     return out;
 }
@@ -1097,6 +1098,9 @@ void validate_common_top_level(const Json& body, bool create) {
                                                                   "conversation",
                                                                   "include",
                                                                   "input",
+                                                                  "loop_cd_omega",
+                                                                  "loop_cd_thinking",
+                                                                  "loop_passes",
                                                                   "instructions",
                                                                   "max_output_tokens",
                                                                   "max_tool_calls",
@@ -1127,6 +1131,9 @@ void validate_common_top_level(const Json& body, bool create) {
     static const std::unordered_set<std::string> count_fields  = {"chat_template_kwargs",
                                                                   "conversation",
                                                                   "input",
+                                                                  "loop_cd_omega",
+                                                                  "loop_cd_thinking",
+                                                                  "loop_passes",
                                                                   "instructions",
                                                                   "model",
                                                                   "parallel_tool_calls",

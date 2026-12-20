@@ -94,17 +94,25 @@ private:
 // Host replicas; published raw Tensor views are reconstructed only from an active Device binding.
 class StateImageStore {
 public:
+    // device_capacity: how many of the device pool's slots this store may allocate (0 = all). The
+    // loop adapter (opt-in, T>=2) appends (T-1) extra pass-slot sets after the base range in the
+    // same StateImageDevicePool; those extra slots belong to the recurrent passes, not to the
+    // state store, so the store is given only the base image count and can never hand out (or
+    // overwrite) a pass slot as a lane/checkpoint image.
     StateImageStore(text_arch::StateImageDevicePool& device, text_arch::HostStatePool* host,
-                    std::uint32_t logical_capacity)
+                    std::uint32_t logical_capacity, std::uint32_t device_capacity = 0)
         : device_(&device), host_(host), objects_(logical_capacity),
           free_objects_(logical_capacity),
-          free_device_slots_(static_cast<std::size_t>(device.slot_count())),
+          free_device_slots_(static_cast<std::size_t>(
+              device_capacity == 0 ? device.slot_count() : device_capacity)),
           free_object_count_(logical_capacity),
-          free_device_count_(static_cast<std::uint32_t>(device.slot_count())) {
-        if (logical_capacity == 0 || device.slot_count() <= 0 ||
-            logical_capacity < static_cast<std::uint32_t>(device.slot_count()) ||
-            (host != nullptr && logical_capacity < static_cast<std::uint32_t>(device.slot_count()) +
-                                                       host->capacity())) {
+          free_device_count_(static_cast<std::uint32_t>(free_device_slots_.size())) {
+        if (logical_capacity == 0 || free_device_slots_.empty() ||
+            free_device_slots_.size() > static_cast<std::size_t>(device.slot_count()) ||
+            logical_capacity < static_cast<std::uint32_t>(free_device_slots_.size()) ||
+            (host != nullptr &&
+             logical_capacity < static_cast<std::uint32_t>(free_device_slots_.size()) +
+                                    host->capacity())) {
             throw std::invalid_argument("StateImageStore capacity is inconsistent");
         }
         for (std::uint32_t index = 0; index < logical_capacity; ++index) {

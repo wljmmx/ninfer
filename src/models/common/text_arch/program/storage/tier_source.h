@@ -63,6 +63,14 @@ struct TierSource {
     // occupy (pending_device_slot), on the same transfer stream as the image copy.
     std::vector<std::byte> qsa_tail;
 
+    // Streamed QSA: the checkpoint row's host K/V blocks (layer-major, `qsa_stream_blocks` blocks
+    // per layer) and the matching index-plane slices. Binding writes them into the table row the
+    // imported address is bound to, then the resolver repopulates the device map on demand.
+    std::vector<std::byte> qsa_stream_kv;
+    std::vector<std::byte> qsa_stream_index;
+    std::uint32_t qsa_stream_blocks     = 0;
+    std::uint32_t qsa_stream_source_row = 0;
+
     // Who must give this back if the request is never admitted. Kept explicit rather than implied by
     // a handle, because there is no record to look it up from - that is the whole point.
     bool materialised_host_copy = false;

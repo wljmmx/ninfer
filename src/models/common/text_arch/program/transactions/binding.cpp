@@ -1,4 +1,5 @@
 #include "models/common/text_arch/program/program_impl.h"
+#include "models/common/text_arch/state/qsa_stream_runtime.h"
 #include "ops/loop/loop_adapter.hpp"
 #include "models/common/text_arch/program/context_work.h"
 #include "core/device.h"
@@ -9,6 +10,34 @@
 #include <stdexcept>
 
 namespace ninfer::models::text_arch::detail {
+
+namespace {
+
+// Loop adapter (opt-in, T>=2): a fresh request owns one base state image slot; its recurrent passes
+// read/write the extra slots appended after the base range (base + pass * base_slots), which the
+// state store does not own or allocate. A cold request therefore has to clear those extra slots
+// itself, or pass p would start from whatever an earlier request on this base slot left behind
+// (the observed same-process T=2 hash drift).
+void loop_reset_extra_pass_state(StateImageStore& store, text_arch::StateImageDevicePool& images,
+                                 StateImageHandle state, cudaStream_t stream) {
+    const auto& adapter = ninfer::loop::loop_adapter();
+    if (!adapter.loaded() || adapter.num_passes < 2) { return; }
+    const auto passes = static_cast<std::uint64_t>(adapter.num_passes);
+    const auto total_slots = static_cast<std::uint64_t>(images.slot_count());
+    if (total_slots == 0 || total_slots % passes != 0) {
+        throw std::logic_error("loop: state image slots are not divisible by the pass count");
+    }
+    const auto base_slots = total_slots / passes;
+    const auto base = static_cast<std::uint64_t>(store.physical_slot(state));
+    if (base >= base_slots) {
+        throw std::logic_error("loop: state image slot is outside the base range");
+    }
+    for (std::uint64_t pass = 1; pass < passes; ++pass) {
+        images.zero_slot(static_cast<std::int32_t>(base + pass * base_slots), stream);
+    }
+}
+
+} // namespace
 
 void ProgramImpl::initialize_captures(std::uint32_t lane, std::uint32_t from,
                                       std::uint32_t through) {
@@ -678,6 +707,8 @@ void ProgramImpl::prepare_binding(ContextTransaction& tx) {
         }
     } else if (!tx.source && !tx.tier) {
         state_store->activate_reset(*tx.reserved_state, device.transfer_stream);
+        loop_reset_extra_pass_state(*state_store, *state_images, *tx.reserved_state,
+                                    device.transfer_stream);
     } else if (tx.tier) {
         // The image arrived as a checkpoint (adopt_host_replica makes every restored image one) and
         // this request is about to own it. That is the transition a borrowed state makes in
@@ -859,6 +890,42 @@ void ProgramImpl::complete_binding(ContextTransaction& tx, ContextProgress& out)
                 std::fflush(stderr);
             }
             text_kv_addresses->activate(pass_handle, growth, row, device.stream);
+        }
+    }
+    // Streamed-QSA tier restore: the imported address now has its execution row (commit_activation
+    // above bound it; row = lane). Put the checkpoint's host K/V blocks and page-major index
+    // slices into THAT row. The device residency map is left as it is - the suffix prefill's
+    // resolver sees misses for these blocks and uploads them from the host authority, which is the
+    // same cold-map behaviour the O1 replay experiments verified. Nothing is written before the
+    // row is bound, because a new request may land on a different lane than the exporter's.
+    if (tx.tier && tx.tier->qsa_stream_blocks != 0) {
+        auto* stream = decoder->text_kv.qsa_stream_runtime();
+        if (stream == nullptr || !stream->enabled()) {
+            throw std::logic_error("tier streamed-QSA state on a non-streamed cache");
+        }
+        const std::int32_t row = text_kv_addresses->bound_row(tx.binding_history->text);
+        if (row < 0) {
+            throw std::logic_error("tier streamed-QSA state: imported address has no row");
+        }
+        const std::uint32_t blocks = tx.tier->qsa_stream_blocks;
+        if (tx.tier->qsa_stream_kv.size() != stream->checkpoint_row_kv_bytes(blocks) ||
+            tx.tier->qsa_stream_index.size() != stream->checkpoint_row_index_bytes(blocks)) {
+            throw std::logic_error("tier streamed-QSA state size does not match this model");
+        }
+        stream->copy_checkpoint_row_kv_from(static_cast<std::uint32_t>(row), blocks,
+                                            tx.tier->qsa_stream_kv.data());
+        stream->copy_checkpoint_row_index_from(static_cast<std::uint32_t>(row), blocks,
+                                               tx.tier->qsa_stream_index.data(),
+                                               device.transfer_stream);
+        if (cudaStreamSynchronize(device.transfer_stream) != cudaSuccess) {
+            throw std::runtime_error("tier streamed-QSA index restore copy failed");
+        }
+        if (std::getenv("NINFER_TIER_PLE_PROBE") != nullptr) {
+            std::fprintf(stderr,
+                         "[tier-stream] restore lane=%u row=%d blocks=%u kv=%zu index=%zu\n",
+                         tx.lane, row, blocks, tx.tier->qsa_stream_kv.size(),
+                         tx.tier->qsa_stream_index.size());
+            std::fflush(stderr);
         }
     }
     tx.binding_history->owner = this;

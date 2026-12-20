@@ -137,7 +137,12 @@ RequestBasePlan::prefix_shortlist_key(std::uint32_t frontier) const noexcept {
         .digests      = impl_->prefix_digests.at(frontier),
         .frontier     = frontier,
         .identity_tag = impl_->prefix_identity_tag,
+        .loop_key     = impl_->loop_key,
     };
+}
+
+std::uint64_t RequestBasePlan::loop_key() const noexcept {
+    return impl_ == nullptr ? 0 : impl_->loop_key;
 }
 
 ResumeState::ResumeState(std::unique_ptr<detail::ResumeStateImpl> impl) noexcept

@@ -522,6 +522,202 @@ void QsaStreamRuntime::copy_index_snapshot_from(const void* source, cudaStream_t
     });
 }
 
+namespace {
+// One layer's slice of the per-row checkpoint index plane. Mirrors visit_index_planes' order and
+// 16-byte alignment, but only for `blocks` blocks of one table row.
+std::size_t checkpoint_index_layer_bytes(const QsaStreamLayerRuntime& layer,
+                                         std::uint32_t blocks) noexcept {
+    const int bits = layer.index_key_bits;
+    const std::size_t per_block = bits == 0 ? 256U : (bits == 4 ? 64U : 128U);
+    const std::size_t scales_per_block = bits == 4 ? 4U : 1U;
+    const std::size_t coarse = (static_cast<std::size_t>(blocks) + 3U) / 4U;
+    std::size_t total = 0;
+    if (layer.index_keys != nullptr) {
+        total = index_snap_aligned(total + static_cast<std::size_t>(blocks) * per_block);
+    }
+    if (layer.index_key_scales != nullptr) {
+        total = index_snap_aligned(total + static_cast<std::size_t>(blocks) *
+                                                   scales_per_block * sizeof(float));
+    }
+    if (layer.index_coarse_keys != nullptr) {
+        total = index_snap_aligned(total + coarse * 128U);
+    }
+    if (layer.index_coarse_scales != nullptr) {
+        total = index_snap_aligned(total + coarse * sizeof(float));
+    }
+    return total;
+}
+
+void checkpoint_index_copy(void* destination, const void* source, std::size_t bytes,
+                           cudaStream_t stream) {
+    if (bytes == 0) { return; }
+    if (cudaMemcpyAsync(destination, source, bytes, cudaMemcpyDefault, stream) != cudaSuccess) {
+        throw std::runtime_error("QSA checkpoint row index copy failed");
+    }
+}
+} // namespace
+
+std::size_t QsaStreamRuntime::checkpoint_row_kv_bytes(std::uint32_t blocks) const noexcept {
+    return static_cast<std::size_t>(layers_.size()) * static_cast<std::size_t>(blocks) *
+           static_cast<std::size_t>(block_bytes_);
+}
+
+std::size_t QsaStreamRuntime::checkpoint_row_index_bytes(std::uint32_t blocks) const noexcept {
+    std::size_t total = 0;
+    for (const auto& layer : layers_) {
+        if (layer == nullptr) { continue; }
+        total += checkpoint_index_layer_bytes(*layer, blocks);
+    }
+    return total;
+}
+
+void QsaStreamRuntime::copy_checkpoint_row_kv_to(std::uint32_t row, std::uint32_t blocks,
+                                                 void* destination) {
+    if (!enabled() || blocks > static_cast<std::uint32_t>(blocks_per_row_) ||
+        static_cast<std::uint64_t>(row) >= table_rows()) {
+        throw std::out_of_range("QSA checkpoint row: block count or row is out of range");
+    }
+    auto* out = static_cast<std::byte*>(destination);
+    const std::size_t base =
+        static_cast<std::size_t>(row) * static_cast<std::size_t>(blocks_per_row_);
+    for (const auto& layer : layers_) {
+        for (std::uint32_t g = 0; g < blocks; ++g) {
+            const std::uint64_t global = base + g;
+            const std::byte* source = nullptr;
+            if (layer->host_tier) {
+                // The pinned window may hold the only up-to-date copy of this block.
+                layer->host_tier->flush_block(global);
+                source = reinterpret_cast<const std::byte*>(layer->host_tier->backing_block(global));
+            } else if (layer->host) {
+                source = reinterpret_cast<const std::byte*>(layer->host->block(global));
+            } else {
+                throw std::logic_error("QSA checkpoint row: layer has no host authority");
+            }
+            std::memcpy(out, source, static_cast<std::size_t>(block_bytes_));
+            out += block_bytes_;
+        }
+    }
+}
+
+void QsaStreamRuntime::copy_checkpoint_row_kv_from(std::uint32_t row, std::uint32_t blocks,
+                                                   const void* source) {
+    if (!enabled() || blocks > static_cast<std::uint32_t>(blocks_per_row_) ||
+        static_cast<std::uint64_t>(row) >= table_rows()) {
+        throw std::out_of_range("QSA checkpoint row: block count or row is out of range");
+    }
+    const auto* in = static_cast<const std::byte*>(source);
+    const std::size_t base =
+        static_cast<std::size_t>(row) * static_cast<std::size_t>(blocks_per_row_);
+    for (const auto& layer : layers_) {
+        for (std::uint32_t g = 0; g < blocks; ++g) {
+            const std::uint64_t global = base + g;
+            if (layer->host_tier) {
+                // Backing is the authority; write_backing_block also refreshes the pinned window
+                // when this global is currently mapped.
+                layer->host_tier->write_backing_block(
+                    global, reinterpret_cast<const std::uint8_t*>(in));
+            } else if (layer->host) {
+                std::memcpy(layer->host->block(global), in,
+                            static_cast<std::size_t>(block_bytes_));
+            } else {
+                throw std::logic_error("QSA checkpoint row: layer has no host authority");
+            }
+            in += block_bytes_;
+        }
+    }
+}
+
+void QsaStreamRuntime::copy_checkpoint_row_index_to(std::uint32_t row, std::uint32_t blocks,
+                                                    void* destination,
+                                                    cudaStream_t stream) const {
+    if (!enabled() || blocks > static_cast<std::uint32_t>(blocks_per_row_) ||
+        static_cast<std::uint64_t>(row) >= table_rows()) {
+        throw std::out_of_range("QSA checkpoint row: block count or row is out of range");
+    }
+    auto* out = static_cast<std::byte*>(destination);
+    const std::size_t base =
+        static_cast<std::size_t>(row) * static_cast<std::size_t>(blocks_per_row_);
+    if ((base & 3U) != 0U) {
+        throw std::logic_error("QSA checkpoint row: coarse index base is not 4-block aligned");
+    }
+    const std::size_t coarse_base = base / 4U;
+    const std::size_t coarse_count = (static_cast<std::size_t>(blocks) + 3U) / 4U;
+    std::size_t offset = 0;
+    for (const auto& layer : layers_) {
+        const int bits = layer->index_key_bits;
+        const std::size_t per_block = bits == 0 ? 256U : (bits == 4 ? 64U : 128U);
+        const std::size_t scales_per_block = bits == 4 ? 4U : 1U;
+        const std::size_t leaf_bytes = static_cast<std::size_t>(blocks) * per_block;
+        const std::size_t scale_bytes =
+            static_cast<std::size_t>(blocks) * scales_per_block * sizeof(float);
+        if (layer->index_keys != nullptr) {
+            checkpoint_index_copy(out + offset, layer->index_keys + base * per_block, leaf_bytes,
+                                  stream);
+            offset = index_snap_aligned(offset + leaf_bytes);
+        }
+        if (layer->index_key_scales != nullptr) {
+            checkpoint_index_copy(out + offset, layer->index_key_scales + base * scales_per_block,
+                                  scale_bytes, stream);
+            offset = index_snap_aligned(offset + scale_bytes);
+        }
+        if (layer->index_coarse_keys != nullptr) {
+            checkpoint_index_copy(out + offset, layer->index_coarse_keys + coarse_base * 128U,
+                                  coarse_count * 128U, stream);
+            offset = index_snap_aligned(offset + coarse_count * 128U);
+        }
+        if (layer->index_coarse_scales != nullptr) {
+            checkpoint_index_copy(out + offset, layer->index_coarse_scales + coarse_base,
+                                  coarse_count * sizeof(float), stream);
+            offset = index_snap_aligned(offset + coarse_count * sizeof(float));
+        }
+    }
+}
+
+void QsaStreamRuntime::copy_checkpoint_row_index_from(std::uint32_t row, std::uint32_t blocks,
+                                                      const void* source, cudaStream_t stream) {
+    if (!enabled() || blocks > static_cast<std::uint32_t>(blocks_per_row_) ||
+        static_cast<std::uint64_t>(row) >= table_rows()) {
+        throw std::out_of_range("QSA checkpoint row: block count or row is out of range");
+    }
+    const auto* in = static_cast<const std::byte*>(source);
+    const std::size_t base =
+        static_cast<std::size_t>(row) * static_cast<std::size_t>(blocks_per_row_);
+    if ((base & 3U) != 0U) {
+        throw std::logic_error("QSA checkpoint row: coarse index base is not 4-block aligned");
+    }
+    const std::size_t coarse_base = base / 4U;
+    const std::size_t coarse_count = (static_cast<std::size_t>(blocks) + 3U) / 4U;
+    std::size_t offset = 0;
+    for (const auto& layer : layers_) {
+        const int bits = layer->index_key_bits;
+        const std::size_t per_block = bits == 0 ? 256U : (bits == 4 ? 64U : 128U);
+        const std::size_t scales_per_block = bits == 4 ? 4U : 1U;
+        const std::size_t leaf_bytes = static_cast<std::size_t>(blocks) * per_block;
+        const std::size_t scale_bytes =
+            static_cast<std::size_t>(blocks) * scales_per_block * sizeof(float);
+        if (layer->index_keys != nullptr) {
+            checkpoint_index_copy(layer->index_keys + base * per_block, in + offset, leaf_bytes,
+                                  stream);
+            offset = index_snap_aligned(offset + leaf_bytes);
+        }
+        if (layer->index_key_scales != nullptr) {
+            checkpoint_index_copy(layer->index_key_scales + base * scales_per_block,
+                                  in + offset, scale_bytes, stream);
+            offset = index_snap_aligned(offset + scale_bytes);
+        }
+        if (layer->index_coarse_keys != nullptr) {
+            checkpoint_index_copy(layer->index_coarse_keys + coarse_base * 128U, in + offset,
+                                  coarse_count * 128U, stream);
+            offset = index_snap_aligned(offset + coarse_count * 128U);
+        }
+        if (layer->index_coarse_scales != nullptr) {
+            checkpoint_index_copy(layer->index_coarse_scales + coarse_base, in + offset,
+                                  coarse_count * sizeof(float), stream);
+            offset = index_snap_aligned(offset + coarse_count * sizeof(float));
+        }
+    }
+}
+
 QsaStreamLayerRuntime& QsaStreamRuntime::layer(std::uint32_t index) {
     if (index >= layers_.size()) throw std::out_of_range("QSA stream runtime: layer index");
     return *layers_[index];

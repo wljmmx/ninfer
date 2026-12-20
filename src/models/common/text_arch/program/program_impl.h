@@ -70,6 +70,7 @@ struct RequestBasePlanImpl {
     std::shared_ptr<const PreparedCaptureBacking> capture_backing;
     PrefixShortlistDigests prefix_digests;
     std::uint32_t prefix_identity_tag = 0;
+    std::uint64_t loop_key            = 0;
     bool allow_prefix_reuse           = false;
 
     [[nodiscard]] bool accepts_capture(std::uint32_t frontier) const noexcept;

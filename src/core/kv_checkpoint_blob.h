@@ -52,6 +52,9 @@ enum class CheckpointSpanTag : std::uint32_t {
     // Optional QSA page-major index planes (one block per KV page, all indexed layers). Additive
     // like the other side spans; a non-streamed QSA model refuses a payload without it.
     QsaIndex   = 5,
+    // Optional streamed-QSA checkpoint state: one table row's 4-token host K/V blocks + index
+    // planes for ceil(frontier/4) blocks. Additive; only streamed caches write/require it.
+    QsaStream  = 6,
 };
 
 struct CheckpointSpan {

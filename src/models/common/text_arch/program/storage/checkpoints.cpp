@@ -516,7 +516,8 @@ PrefixShortlistKey ProgramImpl::checkpoint_key(CheckpointHandle handle,
     if (!frontier || frontier > record.frontier) {
         throw std::logic_error("checkpoint key is outside coverage");
     }
-    return {record.identity->digests.at(frontier), frontier, record.key.identity_tag};
+    return {record.identity->digests.at(frontier), frontier, record.key.identity_tag,
+            record.key.loop_key};
 }
 
 runtime::ContextResourceUsage

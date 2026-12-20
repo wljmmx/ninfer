@@ -847,6 +847,32 @@ int test_constrained_decoding() {
     return failures;
 }
 
+int test_loop_controls() {
+    int failures     = 0;
+    Json body        = base_request();
+    const auto plain = parse(body).generation;
+    failures += check(!plain.loop.passes && !plain.loop.cd_omega && !plain.loop.cd_thinking,
+                      "Anthropic loop controls are absent by default");
+    body["loop_passes"]      = 2;
+    body["loop_cd_omega"]    = 1.0;
+    body["loop_cd_thinking"] = false;
+    const auto looped        = parse(body).generation.loop;
+    failures += check(looped.passes == 2 && looped.cd_omega == 1.0 && looped.cd_thinking &&
+                          !*looped.cd_thinking,
+                      "Anthropic top-level loop controls reach the generation request");
+    for (const Json& bad : {Json("2"), Json(0), Json(9)}) {
+        Json request           = base_request();
+        request["loop_passes"] = bad;
+        failures += check(api_code([&] { (void)parse(request); }) == "invalid_loop_passes",
+                          "Anthropic invalid loop_passes is a typed 400");
+    }
+    Json bad_thinking                = base_request();
+    bad_thinking["loop_cd_thinking"] = "yes";
+    failures += check(api_code([&] { (void)parse(bad_thinking); }) == "invalid_loop_cd_thinking",
+                      "Anthropic non-boolean loop_cd_thinking is a 400");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -864,6 +890,7 @@ int main() {
     failures += test_aggregate_and_errors();
     failures += test_tool_call_presentation();
     failures += test_stream();
+    failures += test_loop_controls();
     if (failures != 0) {
         std::cerr << failures << " Anthropic adapter checks failed\n";
         return 1;

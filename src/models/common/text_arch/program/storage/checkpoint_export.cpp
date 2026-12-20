@@ -1,4 +1,5 @@
 #include "models/common/text_arch/program/program_impl.h"
+#include "models/common/text_arch/state/qsa_stream_runtime.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -124,6 +125,38 @@ std::optional<CheckpointExport> ProgramImpl::export_checkpoint(CheckpointHandle 
                 return std::nullopt;
             }
             out.qsa_index_pages = pages;
+        }
+    }
+    // Streamed QSA: the paged run above is only the dummy plane inventory. The real prefix KV
+    // lives in the stream runtime's 4-token-block host authority, keyed by the table row this
+    // checkpoint's KV address is bound to. Export that row's blocks for ceil(frontier/4) blocks
+    // (the host tier is flushed block by block) and the matching index-plane slices. A missing
+    // row / oversized block count leaves the vectors empty and the tier reader will decline.
+    if (tier_ple_payload_enabled() && decoder->text_kv.qsa_stream_enabled()) {
+        auto* stream = decoder->text_kv.qsa_stream_runtime();
+        if (stream != nullptr && stream->enabled() && out.frontier != 0) {
+            const std::int32_t row = text_kv_addresses->bound_row(address);
+            const std::uint32_t blocks = (out.frontier + 3U) / 4U;
+            if (row >= 0 && blocks <= static_cast<std::uint32_t>(stream->blocks_per_row())) {
+                const std::size_t kv_bytes = stream->checkpoint_row_kv_bytes(blocks);
+                const std::size_t index_bytes = stream->checkpoint_row_index_bytes(blocks);
+                if (kv_bytes != 0) {
+                    out.qsa_stream_kv.resize(kv_bytes);
+                    stream->copy_checkpoint_row_kv_to(static_cast<std::uint32_t>(row), blocks,
+                                                      out.qsa_stream_kv.data());
+                    out.qsa_stream_index.resize(index_bytes);
+                    stream->copy_checkpoint_row_index_to(static_cast<std::uint32_t>(row), blocks,
+                                                         out.qsa_stream_index.data(),
+                                                         device.transfer_stream);
+                    if (cudaStreamSynchronize(device.transfer_stream) != cudaSuccess) {
+                        out.qsa_stream_kv.clear();
+                        out.qsa_stream_index.clear();
+                        return std::nullopt;
+                    }
+                    out.qsa_stream_blocks = blocks;
+                    out.qsa_stream_source_row = static_cast<std::uint32_t>(row);
+                }
+            }
         }
     }
     return out;

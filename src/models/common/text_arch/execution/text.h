@@ -305,16 +305,24 @@ private:
     float* loop_mprev_  = nullptr;
     float* loop_work_   = nullptr;
     std::int32_t loop_scratch_rows_ = 0;
-    // Single-lane experiment: the QSA execution row a recurrent pass writes. Row = p (the planned
-    // table width is max_concurrency x T and this prototype only runs max_concurrency == 1).
-    const Tensor* loop_kv_row_for_pass(int pass);
-    // The per-pass GDN/QSA state slot set: one int32 tensor naming the pass's state image, bound over
-    // the round's slot tensors so both the linear-attention and the QSA mixer read the pass's state.
-    const Tensor* loop_state_slots_for_pass(int pass);
-    void* loop_state_slots_dev_    = nullptr;
-    Tensor loop_state_slots_tensor_{};
-    void* loop_kv_row_dev_    = nullptr;
-    Tensor loop_kv_row_tensor_{};
+    // Loop adapter (opt-in, T>=2): per-lane recurrent-pass bindings, derived from the pass's own
+    // active ingress (never a constant): state slot = base + pass * (state pool slots / T) and KV
+    // table row = lane row + pass * max_concurrency, both computed on Device by the position
+    // offset op so a captured step replays the values of the batch it actually holds. The host
+    // row/slot mirrors feed qsa_layer's host-driven demand branch.
+    bool loop_prepare_pass_bindings(int pass);
+    Tensor loop_pass_src_slots_{};
+    Tensor loop_pass_dst_slots_{};
+    Tensor loop_pass_kv_rows_{};
+    std::int32_t loop_pass_bindings_pass_ = 0;
+    std::int32_t loop_pass_scalar_src_    = 0;
+    std::int32_t loop_pass_scalar_dst_    = 0;
+    std::int32_t loop_base_source_slot_   = 0;
+    std::int32_t loop_base_destination_slot_ = 0;
+    std::array<std::int32_t, kMaximumConcurrency> loop_pass_host_rows_{};
+    std::array<std::int32_t, kMaximumConcurrency> loop_pass_host_src_slots_{};
+    std::array<std::int32_t, kMaximumConcurrency> loop_pass_host_dst_slots_{};
+    std::int32_t loop_pass_host_count_ = 0;
     std::int32_t loop_scratch_hd_   = 0;
     // The last hidden the head reads: the final correction's fold, or the plain final norm.
     void final_hidden(Tensor& x, Tensor& out, std::int32_t tokens);

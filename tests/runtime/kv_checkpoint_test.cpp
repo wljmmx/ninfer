@@ -313,6 +313,33 @@ using ninfer::core::decode_tier_checkpoint;
         bad_index.qsa_index->page_bytes = 7;
         expect(encode_tier_checkpoint(bad_index).empty(),
                "a QSA index block whose bytes do not close is not encoded");
+
+        // Streamed-QSA checkpoint span: host K/V blocks + index planes for one row.
+        auto with_stream = with_index;
+        with_stream.qsa_stream = ninfer::core::TierQsaStreamPayload{};
+        with_stream.qsa_stream->blocks     = 3;
+        with_stream.qsa_stream->source_row = 1;
+        with_stream.qsa_stream->kv.assign(48, std::byte{0x55});
+        with_stream.qsa_stream->index.assign(16, std::byte{0x66});
+        const auto stream_blob = encode_tier_checkpoint(with_stream);
+        expect(!stream_blob.empty(), "a streamed-QSA tier payload encodes");
+        const auto stream_back = decode_tier_checkpoint(stream_blob);
+        expect(stream_back.has_value() && stream_back->qsa_stream.has_value(),
+               "a streamed-QSA tier payload decodes its sixth span");
+        if (stream_back && stream_back->qsa_stream) {
+            expect(stream_back->qsa_stream->blocks == 3 &&
+                       stream_back->qsa_stream->source_row == 1,
+                   "the streamed-QSA block count and source row survive");
+            expect(stream_back->qsa_stream->kv == with_stream.qsa_stream->kv &&
+                       stream_back->qsa_stream->index == with_stream.qsa_stream->index,
+                   "the streamed-QSA K/V blocks and index planes survive");
+            expect(stream_back->qsa_tail.has_value() && stream_back->qsa_index.has_value(),
+                   "QSA tail/index can travel with the streamed-QSA span");
+        }
+        auto bad_stream = with_stream;
+        bad_stream.qsa_stream->blocks = 0;
+        expect(encode_tier_checkpoint(bad_stream).empty(),
+               "a streamed-QSA span without blocks is not encoded");
     }
 
     // Q54: the third tier's own round trip, on the backend that needs no service. This is the

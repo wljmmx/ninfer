@@ -65,6 +65,7 @@ int main() {
             note.digest_a     = 0x1111111111111111ULL;
             note.digest_b     = 0x2222222222222222ULL;
             note.identity_tag = 0x00020000U;
+            note.loop_key     = 0x0123456789abcdefULL;
             for (std::size_t i = 0; i < note.fingerprint.size(); ++i) {
                 note.fingerprint[i] = static_cast<std::uint8_t>(i & 0xff);
             }
@@ -76,6 +77,7 @@ int main() {
             expect(notes[0].block_hash == note.block_hash && notes[0].frontier == note.frontier &&
                        notes[0].digest_a == note.digest_a && notes[0].digest_b == note.digest_b &&
                        notes[0].identity_tag == note.identity_tag &&
+                       notes[0].loop_key == note.loop_key &&
                        notes[0].fingerprint == note.fingerprint,
                    "the live note round-trips every field");
             ninfer::core::KvTierPrefixNote longer = note;

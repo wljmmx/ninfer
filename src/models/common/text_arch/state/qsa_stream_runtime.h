@@ -97,6 +97,27 @@ public:
     void copy_index_snapshot_to(void* destination, cudaStream_t stream) const;
     void copy_index_snapshot_from(const void* source, cudaStream_t stream);
 
+    // Tier checkpoint sidecar (Q54 streamed): ONE table row's streamed state for the first
+    // `blocks` 4-token blocks (blocks = ceil(frontier / 4)) - the host-authoritative K/V blocks and
+    // the QSA index planes (leaf keys/scales, coarse keys/scales) of that row. The device residency
+    // map and slot payloads are NOT included: a checkpoint restore lands in a fresh address/row and
+    // the resolver rebuilds them from these host blocks (the O1 replay experiments showed a cold
+    // map plus correct host/index state reproduces the eager result). Index bytes: per layer, leaf
+    // keys -> leaf scales -> coarse keys -> coarse scales, 16-byte aligned per piece. K/V bytes:
+    // per layer, `blocks` blocks in global-block order (block g of the row is global
+    // row * blocks_per_row + g). Blocks beyond the frontier are not included.
+    [[nodiscard]] std::size_t checkpoint_row_kv_bytes(std::uint32_t blocks) const noexcept;
+    [[nodiscard]] std::size_t checkpoint_row_index_bytes(std::uint32_t blocks) const noexcept;
+    // K/V: destination/source is plain host memory. The host tier is flushed block by block first
+    // (the pinned window may be the only up-to-date copy); restore writes the backing block and
+    // the pinned window when mapped.
+    void copy_checkpoint_row_kv_to(std::uint32_t row, std::uint32_t blocks, void* destination);
+    void copy_checkpoint_row_kv_from(std::uint32_t row, std::uint32_t blocks, const void* source);
+    void copy_checkpoint_row_index_to(std::uint32_t row, std::uint32_t blocks, void* destination,
+                                      cudaStream_t stream) const;
+    void copy_checkpoint_row_index_from(std::uint32_t row, std::uint32_t blocks,
+                                        const void* source, cudaStream_t stream);
+
 private:
     std::vector<std::unique_ptr<QsaStreamLayerRuntime>> layers_;
     std::int64_t blocks_per_row_ = 0;

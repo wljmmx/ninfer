@@ -1,7 +1,9 @@
 #include "models/common/text_arch/program/program_impl.h"
 #include "models/common/text_arch/program/storage/checkpoint_tier_adapter.h"
+#include "models/common/text_arch/state/qsa_stream_runtime.h"
 #include "models/common/text_arch/program/context_work.h"
 #include "models/common/text_arch/program/storage/ple_state.h"
+#include "ops/loop/loop_adapter.hpp"
 // The factory hands back an owning stage, so this translation unit has to see the complete type to
 // destroy the argument the move leaves behind.
 #include "models/common/ple.h"
@@ -303,8 +305,19 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     // separately on purpose - the layout's slot count is the Device side, this is the logical side -
     // and a logical identity beyond the Device images lives as a Host replica until the engine pages
     // it back (StateImageStore::begin_host_to_device).
+    // Loop adapter (opt-in, T>=2): the state pool carries (T-1) complete extra pass-slot sets after
+    // the base range (startup planner: slot_count = base * T). Only the base range is owned and
+    // allocatable by the state store; a recurrent pass p addresses slot base + p * base_slots.
+    // The store must not hand out an extra pass slot as a lane/checkpoint image.
+    const auto& loop_adapter_now = ninfer::loop::loop_adapter();
+    const std::uint64_t loop_passes =
+        loop_adapter_now.loaded() ? static_cast<std::uint64_t>(loop_adapter_now.num_passes) : 1ULL;
+    if (state_images->slot_count() <= 0 ||
+        static_cast<std::uint64_t>(state_images->slot_count()) % loop_passes != 0) {
+        throw std::logic_error("state image pool slot count is not a multiple of the loop passes");
+    }
     const std::uint64_t physical_state_images =
-        static_cast<std::uint64_t>(state_images->slot_count());
+        static_cast<std::uint64_t>(state_images->slot_count()) / loop_passes;
     const std::uint64_t host_state_image_slots =
         static_cast<std::uint64_t>(host_bytes / state_images->host_layout().image_bytes);
     if (static_cast<std::uint64_t>(plan.max_concurrency) >
@@ -445,7 +458,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         std::fflush(stderr);
     }
     state_store =
-        std::make_unique<StateImageStore>(*state_images, host_state_images.get(), logical_states);
+        std::make_unique<StateImageStore>(*state_images, host_state_images.get(), logical_states,
+                                          static_cast<std::uint32_t>(physical_state_images));
     // appendix FD (P3c): the descriptor table must hold one entry per LOGICAL page - the number the
     // execution tables and the block table are sized by - not the (possibly much smaller) Device pool
     // capacity. Tying it to the pool is what made a capped arena die with
@@ -1038,17 +1052,14 @@ std::optional<TierSource> ProgramImpl::tier_open(const RequestBasePlan& base, st
     const bool qsa_model = qsa_sidecars && qsa_tail_slot_bytes != 0;
     const std::size_t qsa_index_page_bytes = decoder->text_kv.qsa_index_page_bytes();
     const bool qsa_index_model = qsa_sidecars && qsa_index_page_bytes != 0;
-    // Streamed QSA (max_context >= 128k in auto) keeps no page-major index planes; its index lives
-    // in the host-tier window with a per-step residency map and slot payloads that this payload
-    // does not carry. A restored streamed context would hit the wrong indexer state, so refuse it
-    // here instead of claiming a hit. The non-streamed path (page-major index planes above) is the
-    // only one the tier can currently restore correctly.
-    if (qsa_sidecars && qsa_tail_slot_bytes != 0 && qsa_index_page_bytes == 0) {
-        if (error != nullptr) {
-            *error = "streamed QSA has no page-major index planes; tier restore is not supported";
-        }
-        return std::nullopt;
-    }
+    // Streamed QSA (max_context >= 128k in auto) keeps no page-major index planes: the real
+    // prefix KV is the stream runtime's 4-token-block host authority plus its QSA index planes,
+    // both keyed by the table row. The tier payload carries that row's blocks in the QsaStream
+    // span; binding writes them into the imported address's row and the resolver rebuilds the
+    // device residency map from them.
+    auto* qsa_stream = decoder->text_kv.qsa_stream_runtime();
+    const bool qsa_stream_runtime_active = qsa_stream != nullptr && qsa_stream->enabled();
+    const bool qsa_stream_model = qsa_sidecars && qsa_stream_runtime_active;
     if (ple_model && !ple_payloads) {
         if (error != nullptr) {
             *error = "PLE history is not part of the third-tier payload (NINFER_TIER_PLE=1 enables it)";
@@ -1142,6 +1153,34 @@ std::optional<TierSource> ProgramImpl::tier_open(const RequestBasePlan& base, st
             std::fflush(stderr);
             return std::nullopt;
         }
+        if (qsa_stream_model) {
+            const std::uint32_t want_blocks = (kv.frontier + 3U) / 4U;
+            const std::size_t want_kv = qsa_stream->checkpoint_row_kv_bytes(want_blocks);
+            const std::size_t want_index = qsa_stream->checkpoint_row_index_bytes(want_blocks);
+            if (kv.qsa_stream_blocks != want_blocks || kv.qsa_stream_kv.size() != want_kv ||
+                kv.qsa_stream_index.size() != want_index ||
+                kv.qsa_stream_source_row >= qsa_stream->table_rows()) {
+                std::fprintf(stderr,
+                             "[kvt] declined: payload has no usable streamed-QSA KV/index "
+                             "(frontier=%u want blocks=%u have=%u kv %zu/%zu index %zu/%zu) - "
+                             "prefill cold\n",
+                             kv.frontier, want_blocks, kv.qsa_stream_blocks,
+                             kv.qsa_stream_kv.size(), want_kv, kv.qsa_stream_index.size(),
+                             want_index);
+                std::fflush(stderr);
+                return std::nullopt;
+            }
+        }
+        if (qsa_sidecars && !qsa_stream_runtime_active &&
+            (kv.qsa_stream_blocks != 0 || !kv.qsa_stream_kv.empty() ||
+             !kv.qsa_stream_index.empty())) {
+            std::fprintf(stderr,
+                         "[kvt] declined: payload carries streamed-QSA blocks for a non-streamed "
+                         "cache (frontier=%u)\n",
+                         kv.frontier);
+            std::fflush(stderr);
+            return std::nullopt;
+        }
         if (std::getenv("NINFER_TIER_HASH_PROBE") != nullptr) {
             const auto hash_of = [](const std::vector<std::byte>& bytes) {
                 return core::tier_hash_bytes(
@@ -1151,11 +1190,14 @@ std::optional<TierSource> ProgramImpl::tier_open(const RequestBasePlan& base, st
                 state.ple ? hash_of(state.ple->history) : 0ULL;
             std::fprintf(stderr,
                          "[tier-hash] load frontier=%u kv=%016llx state=%016llx "
-                         "qsa=%016llx/%zu qsa_index=%016llx/%zu ple=%016llx/%zu\n",
+                         "qsa=%016llx/%zu qsa_index=%016llx/%zu ple=%016llx/%zu "
+                         "stream_kv=%016llx/%zu stream_index=%016llx/%zu\n",
                          kv.frontier, hash_of(kv.kv_bytes), hash_of(state.bytes),
                          hash_of(state.qsa_tail), state.qsa_tail.size(),
                          hash_of(kv.qsa_index), kv.qsa_index.size(), ple_hash,
-                         state.ple ? state.ple->history.size() : 0U);
+                         state.ple ? state.ple->history.size() : 0U,
+                         hash_of(kv.qsa_stream_kv), kv.qsa_stream_kv.size(),
+                         hash_of(kv.qsa_stream_index), kv.qsa_stream_index.size());
             std::fflush(stderr);
         }
         if (expected_frontier != 0 && kv.frontier != expected_frontier) {
@@ -1252,15 +1294,22 @@ std::optional<TierSource> ProgramImpl::tier_open(const RequestBasePlan& base, st
                 throw std::runtime_error("tier QSA index restore copy failed");
             }
         }
+        if (qsa_stream_model) {
+            source->qsa_stream_kv = std::move(kv.qsa_stream_kv);
+            source->qsa_stream_index = std::move(kv.qsa_stream_index);
+            source->qsa_stream_blocks = kv.qsa_stream_blocks;
+            source->qsa_stream_source_row = kv.qsa_stream_source_row;
+        }
         std::fprintf(stderr,
-                     "[kvt] reopened key=%016llx/%u frontier=%u pages=%u bytes=%zu%s%s%s\n",
+                     "[kvt] reopened key=%016llx/%u frontier=%u pages=%u bytes=%zu%s%s%s%s\n",
                      static_cast<unsigned long long>(key.hash), key.tokens, kv.frontier,
                      kv.page_count, kv.kv_bytes.size(), ple_model ? " ple=1" : "",
-                     qsa_model ? " qsa_tail=1" : "", qsa_index_model ? " qsa_index=1" : "");
+                     qsa_model ? " qsa_tail=1" : "", qsa_index_model ? " qsa_index=1" : "",
+                     qsa_stream_model ? " qsa_stream=1" : "");
         std::fflush(stderr);
         return source;
     };
-    const auto key = core::KvBlockKey{core::kv_hash_tokens(prompt_ids),
+    const auto key = core::KvBlockKey{core::kv_hash_tokens_loop(prompt_ids, plan.loop_key),
                                       static_cast<std::uint32_t>(prompt_ids.size())};
     // Printed before the lookup, not after: a key that does not match the one a store named is a
     // different problem from a directory that has nothing, and only this line tells them apart.
@@ -1300,6 +1349,7 @@ std::optional<TierSource> ProgramImpl::tier_open(const RequestBasePlan& base, st
         // The identity tag is what checkpoint_matches compares in-process; the tier entry gets
         // the same gate so a note from another engine configuration never costs a payload read.
         if (note.identity_tag != plan.prefix_identity_tag) { continue; }
+        if (note.loop_key != plan.loop_key) { continue; }
         if (note.frontier == 0 || note.frontier > prompt_ids.size()) { continue; }
         const PrefixCandidate candidate{note.frontier, note.block_tokens, note.block_hash,
                                         note.digest_a, note.digest_b};

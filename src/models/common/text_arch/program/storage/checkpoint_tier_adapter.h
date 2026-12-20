@@ -59,6 +59,14 @@ inline core::TierCheckpointPayload to_payload(const CheckpointExport& kv,
         index.bytes = kv.qsa_index;
         out.qsa_index = std::move(index);
     }
+    if (!kv.qsa_stream_kv.empty() && kv.qsa_stream_blocks != 0) {
+        core::TierQsaStreamPayload stream;
+        stream.blocks     = kv.qsa_stream_blocks;
+        stream.source_row = kv.qsa_stream_source_row;
+        stream.kv         = kv.qsa_stream_kv;
+        stream.index      = kv.qsa_stream_index;
+        out.qsa_stream    = std::move(stream);
+    }
     return out;
 }
 
@@ -100,6 +108,12 @@ inline void from_payload(const core::TierCheckpointPayload& payload, CheckpointE
     if (payload.qsa_index) {
         kv.qsa_index       = payload.qsa_index->bytes;
         kv.qsa_index_pages = payload.qsa_index->pages;
+    }
+    if (payload.qsa_stream) {
+        kv.qsa_stream_kv         = payload.qsa_stream->kv;
+        kv.qsa_stream_index      = payload.qsa_stream->index;
+        kv.qsa_stream_blocks     = payload.qsa_stream->blocks;
+        kv.qsa_stream_source_row = payload.qsa_stream->source_row;
     }
 }
 
@@ -149,12 +163,16 @@ inline void from_payload(const core::TierCheckpointPayload& payload, CheckpointE
                           state.qsa_tail_slots == back_state.qsa_tail_slots;
     const bool qsa_index_same = kv.qsa_index == back.qsa_index &&
                                 kv.qsa_index_pages == back.qsa_index_pages;
+    const bool qsa_stream_same = kv.qsa_stream_kv == back.qsa_stream_kv &&
+                                 kv.qsa_stream_index == back.qsa_stream_index &&
+                                 kv.qsa_stream_blocks == back.qsa_stream_blocks &&
+                                 kv.qsa_stream_source_row == back.qsa_stream_source_row;
     return back.frontier == kv.frontier && back.page_count == kv.page_count &&
            back.page_bytes == kv.page_bytes && back.kv_bytes == kv.kv_bytes &&
            back_state.image_bytes == state.image_bytes &&
            back_state.valid_tokens == state.valid_tokens && back_state.layers == state.layers &&
            back_state.hidden == state.hidden && back_state.bytes == state.bytes && ple_same &&
-           qsa_same && qsa_index_same;
+           qsa_same && qsa_index_same && qsa_stream_same;
 }
 
 } // namespace ninfer::models::text_arch::detail

@@ -50,6 +50,7 @@
 #include "ninfer/ops/softmax_attention.h"
 #include "ops/softmax_attention/dense/causal_cache/int8/plan_probe.h"
 #include "models/common/text_arch/execution/span_clock.h"
+#include "models/common/text_arch/state/qsa_stream_runtime.h"
 
 #include <cuda_runtime.h>
 
@@ -714,10 +715,14 @@ struct LoopPersistentScratch {
     std::int32_t hd        = 0;
     std::vector<std::array<float*, 3>> retired;
     struct PassBinding {
-        void* slots = nullptr;
-        void* row   = nullptr;
+        // Persistent per-pass device vectors of kMaximumConcurrency int32: the pass's state source
+        // slots, state destination slots, KV table rows, then two scalar deltas (state / row).
+        std::int32_t* src_slots = nullptr;
+        std::int32_t* dst_slots = nullptr;
+        std::int32_t* kv_rows   = nullptr;
+        std::int32_t* deltas    = nullptr;
     };
-    std::vector<PassBinding> bindings;  // index = pass - 1 (single-row experiment only)
+    std::vector<PassBinding> bindings;  // index = pass - 1
 };
 
 std::vector<LoopPersistentScratch>& loop_persistent_table() {
@@ -737,39 +742,23 @@ LoopPersistentScratch& loop_persistent(DeviceContext& device, LinearAttentionSta
     return entry;
 }
 
-// One constant int32 device value for a recurrent pass: the state slot and the KV table row the
-// mechanics-only schedule names for pass p are both p (one active row per pass; the C=8 batch form
-// is not wired - see the active_sequence_batch_ guard in the two accessors below). The value is
-// written once, on the eager warm round before any capture: a cudaMemcpyAsync inside a capture
-// would record a node reading a dead Host stack slot.
-void* loop_pass_constant(DeviceContext& device, std::int32_t value) {
-    void* buffer = nullptr;
-    if (cudaMalloc(&buffer, sizeof(std::int32_t) * 64) != cudaSuccess) {
+// Allocate the persistent per-pass binding vectors once. The first call is the eager warm round
+// before any capture; a cudaMalloc inside a capture would invalidate it. One block holds the three
+// int32 vectors and the two scalar deltas.
+bool loop_pass_binding_alloc(DeviceContext& device, LoopPersistentScratch::PassBinding& binding) {
+    if (binding.src_slots != nullptr) { return true; }
+    constexpr std::size_t kLanes = static_cast<std::size_t>(kMaximumConcurrency);
+    std::int32_t* block = nullptr;
+    if (cudaMalloc(reinterpret_cast<void**>(&block), (3U * kLanes + 2U) * sizeof(std::int32_t)) !=
+        cudaSuccess) {
         (void)cudaGetLastError();
-        return nullptr;
+        return false;
     }
-    std::array<std::int32_t, 64> host{};
-    host.fill(value);
-    const cudaError_t err =
-        cudaMemcpyAsync(buffer, host.data(), sizeof(host), cudaMemcpyHostToDevice, device.stream);
-    if (err != cudaSuccess || cudaStreamSynchronize(device.stream) != cudaSuccess) {
-        (void)cudaGetLastError();
-        (void)cudaFree(buffer);
-        return nullptr;
-    }
-    return buffer;
-}
-
-// The mechanics-only schedule (run_one_layer's loop_pass) binds the pass's state slot / KV table row
-// over the whole batch, but the value is one scalar. That is correct only for a single active row.
-// Refuse wider batches explicitly instead of letting the QSA/GDN shape checks fail with a cryptic
-// message (or, worse, sharing one pass slot across lanes).
-void require_loop_single_row(std::int32_t rows, const char* what) {
-    if (rows <= 1) { return; }
-    throw std::logic_error(
-        std::string("loop: the recurrent-pass ") + what +
-        " binding is a single-row experiment (pass p uses state slot p / KV table row p); a batch "
-        "of " + std::to_string(rows) + " rows is not supported");
+    binding.src_slots = block;
+    binding.dst_slots = block + kLanes;
+    binding.kv_rows   = block + 2U * kLanes;
+    binding.deltas    = block + 3U * kLanes;
+    return true;
 }
 
 } // namespace
@@ -818,40 +807,116 @@ bool TextContext::loop_scratch_resize(std::int32_t tokens) {
     return true;
 }
 
-const Tensor* TextContext::loop_state_slots_for_pass(int pass) {
-    if (pass <= 0) { return nullptr; }
-    require_loop_single_row(active_sequence_batch_, "state-slot");
-    auto& persistent = loop_persistent(ctx_, state_);
-    if (persistent.bindings.size() < static_cast<std::size_t>(pass)) {
-        persistent.bindings.resize(static_cast<std::size_t>(pass));
-    }
-    LoopPersistentScratch::PassBinding& binding =
-        persistent.bindings[static_cast<std::size_t>(pass - 1)];
-    if (binding.slots == nullptr) {
-        binding.slots = loop_pass_constant(ctx_, pass);
-        if (binding.slots == nullptr) { return nullptr; }
-    }
-    loop_state_slots_dev_    = binding.slots;
-    loop_state_slots_tensor_ = Tensor(loop_state_slots_dev_, DType::I32, {1});
-    return &loop_state_slots_tensor_;
-}
+bool TextContext::loop_prepare_pass_bindings(int pass) {
+    const auto& adapter = ninfer::loop::loop_adapter();
+    const int passes = adapter.num_passes;
+    if (pass <= 0 || passes < 2 || pass >= passes) { return false; }
+    if (loop_pass_bindings_pass_ == pass && loop_pass_src_slots_.data != nullptr) { return true; }
 
-const Tensor* TextContext::loop_kv_row_for_pass(int pass) {
-    if (pass <= 0) { return nullptr; }
-    require_loop_single_row(active_sequence_batch_, "KV-table-row");
+    // State slot = base + pass * base_slots. The startup planner appends (T-1) complete sets after
+    // the base range, so the linear state pool's slot count is base_slots * T.
+    const std::int32_t state_slots = state_.slot_count();
+    if (state_slots <= 0 || state_slots % passes != 0) {
+        throw std::logic_error("loop: state image slots are not divisible by the pass count");
+    }
+    const std::int32_t base_state_slots = state_slots / passes;
+    // KV table row = lane row + pass * max_concurrency. The planned table has T x max_concurrency
+    // rows, so the QSA runtime's table row count is max_concurrency * T.
+    std::uint64_t table_rows = 0;
+    if (batch_text_kv_ != nullptr) {
+        const auto* runtime = batch_text_kv_->qsa_stream_runtime();
+        if (runtime != nullptr && runtime->enabled()) { table_rows = runtime->table_rows(); }
+    }
+    if (table_rows == 0 || table_rows % static_cast<std::uint64_t>(passes) != 0) {
+        throw std::logic_error("loop: the QSA table row count is not divisible by the pass count");
+    }
+    const std::int64_t max_concurrency64 = static_cast<std::int64_t>(table_rows) / passes;
+    if (max_concurrency64 <= 0 || max_concurrency64 > kMaximumConcurrency) {
+        throw std::logic_error("loop: max_concurrency is outside the supported table width");
+    }
+    const std::int32_t max_concurrency = static_cast<std::int32_t>(max_concurrency64);
+    const std::int32_t state_offset = pass * base_state_slots;
+    const std::int32_t row_offset   = pass * max_concurrency;
+
     auto& persistent = loop_persistent(ctx_, state_);
     if (persistent.bindings.size() < static_cast<std::size_t>(pass)) {
         persistent.bindings.resize(static_cast<std::size_t>(pass));
     }
     LoopPersistentScratch::PassBinding& binding =
         persistent.bindings[static_cast<std::size_t>(pass - 1)];
-    if (binding.row == nullptr) {
-        binding.row = loop_pass_constant(ctx_, pass);
-        if (binding.row == nullptr) { return nullptr; }
+    if (!loop_pass_binding_alloc(ctx_, binding)) { return false; }
+
+    const std::int32_t batch = active_sequence_batch_;
+    cudaStream_t s = ctx_.stream;
+    if (batch > 0) {
+        if (active_linear_state_source_slots_ == nullptr ||
+            active_linear_state_destination_slots_ == nullptr ||
+            active_kv_table_rows_ == nullptr) {
+            throw std::logic_error("loop: a batched recurrent pass is missing active bindings");
+        }
+        const Tensor& base_src  = *active_linear_state_source_slots_;
+        const Tensor& base_dst  = *active_linear_state_destination_slots_;
+        const Tensor& base_rows = *active_kv_table_rows_;
+        if (base_src.ne[0] != batch || base_dst.ne[0] != batch || base_rows.ne[0] != batch) {
+            throw std::logic_error("loop: active binding shape does not match the pass batch");
+        }
+        loop_pass_src_slots_ = Tensor(binding.src_slots, DType::I32, {batch});
+        loop_pass_dst_slots_ = Tensor(binding.dst_slots, DType::I32, {batch});
+        loop_pass_kv_rows_   = Tensor(binding.kv_rows, DType::I32, {batch});
+        Tensor delta_state(binding.deltas, DType::I32, {1});
+        Tensor delta_row(binding.deltas + 1, DType::I32, {1});
+        ops::set_i32_scalar(delta_state, state_offset, s);
+        ops::offset_i32_positions(base_src, delta_state, loop_pass_src_slots_, s);
+        ops::offset_i32_positions(base_dst, delta_state, loop_pass_dst_slots_, s);
+        ops::set_i32_scalar(delta_row, row_offset, s);
+        ops::offset_i32_positions(base_rows, delta_row, loop_pass_kv_rows_, s);
+
+        const std::span<const std::int32_t> base_host_rows = active_qsa_table_rows_host_;
+        if (base_host_rows.size() < static_cast<std::size_t>(batch)) {
+            throw std::logic_error("loop: host KV row span is shorter than the pass batch");
+        }
+        loop_pass_host_count_ = batch;
+        for (std::int32_t row = 0; row < batch; ++row) {
+            loop_pass_host_rows_[static_cast<std::size_t>(row)] =
+                base_host_rows[static_cast<std::size_t>(row)] + row_offset;
+        }
+        if (!active_linear_state_source_slots_host_.empty() ||
+            !active_linear_state_destination_slots_host_.empty()) {
+            if (active_linear_state_source_slots_host_.size() < static_cast<std::size_t>(batch) ||
+                active_linear_state_destination_slots_host_.size() <
+                    static_cast<std::size_t>(batch)) {
+                throw std::logic_error(
+                    "loop: host state slot spans are shorter than the pass batch");
+            }
+            for (std::int32_t row = 0; row < batch; ++row) {
+                const auto i = static_cast<std::size_t>(row);
+                loop_pass_host_src_slots_[i] =
+                    active_linear_state_source_slots_host_[i] + state_offset;
+                loop_pass_host_dst_slots_[i] =
+                    active_linear_state_destination_slots_host_[i] + state_offset;
+            }
+        }
+    } else {
+        // Single-row chunked prefill: the base slots are the caller's scalar slots (captured at
+        // run_layers entry) and the base KV row is the chunk's host row.
+        loop_pass_scalar_src_ = loop_base_source_slot_ + state_offset;
+        loop_pass_scalar_dst_ = loop_base_destination_slot_ + state_offset;
+        if (loop_pass_scalar_src_ < 0 || loop_pass_scalar_src_ >= state_slots ||
+            loop_pass_scalar_dst_ < 0 || loop_pass_scalar_dst_ >= state_slots) {
+            throw std::logic_error(
+                "loop: single-row pass state slot is outside the state image pool");
+        }
+        loop_pass_src_slots_ = Tensor(binding.src_slots, DType::I32, {1});
+        loop_pass_dst_slots_ = Tensor(binding.dst_slots, DType::I32, {1});
+        loop_pass_kv_rows_   = Tensor(binding.kv_rows, DType::I32, {1});
+        ops::set_i32_scalar(loop_pass_src_slots_, loop_pass_scalar_src_, s);
+        ops::set_i32_scalar(loop_pass_dst_slots_, loop_pass_scalar_dst_, s);
+        loop_pass_host_count_ = 1;
+        loop_pass_host_rows_[0] = qsa_table_row_host_ + row_offset;
+        ops::set_i32_scalar(loop_pass_kv_rows_, loop_pass_host_rows_[0], s);
     }
-    loop_kv_row_dev_    = binding.row;
-    loop_kv_row_tensor_ = Tensor(loop_kv_row_dev_, DType::I32, {1});
-    return &loop_kv_row_tensor_;
+    loop_pass_bindings_pass_ = pass;
+    return true;
 }
 
 void TextContext::loop_capture_residual(float* dst, std::int32_t tokens) {
@@ -3390,6 +3455,11 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
     // Qwen4Exp: the embedding becomes four residual streams once, and every block reads a folded
     // single-stream view of them. The tensors are roots of the call, so they are allocated here and
     // live to its end; the plan reserves them from the same recipe in the same order.
+    // Loop adapter: remember the pass-0 scalar state slots before any recurrent pass rebinds them
+    // (the single-row chunked prefill path reads them; set by the caller).
+    loop_base_source_slot_      = linear_state_source_slot_;
+    loop_base_destination_slot_ = linear_state_destination_slot_;
+    loop_pass_bindings_pass_    = 0;
     if (hc_enabled()) hc_stem(x, x.ne[1]);
     {
         auto& gpu = layer_gpu_events();
@@ -3451,40 +3521,55 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
             if (step.run_workspace_entry || step.run_cross_pass_mixer) {
                 loop_apply_residual(loop_work_, loop_tokens);
             }
-            set_linear_state_slots(step.pass, step.pass);
+        }
+        // Per-lane recurrent-pass bindings (state slot = base + pass * base_slots, KV row = lane row
+        // + pass * max_concurrency), derived from the pass's active ingress. Prepared once per
+        // pass per call and reused by every layer of the pass.
+        const bool loop_bound = loop_pass && loop_prepare_pass_bindings(step.pass);
+        if (loop_bound && active_sequence_batch_ == 0) {
+            // Single-row chunked prefill: the GDN conv/recurrent paths read the scalar slots.
+            set_linear_state_slots(loop_pass_scalar_src_, loop_pass_scalar_dst_);
         }
         // Only a recurrent pass rebinds the slot tensors: the stock path must leave the frame's own
         // bindings untouched (an unconditional ScopedValue nulled them and crashed every run).
-        const Tensor* loop_pass_slots = loop_pass ? loop_state_slots_for_pass(step.pass) : nullptr;
         std::optional<ScopedValue<const Tensor*>> loop_lin_src;
         std::optional<ScopedValue<const Tensor*>> loop_lin_dst;
         std::optional<ScopedValue<const Tensor*>> loop_qsa_src;
         std::optional<ScopedValue<const Tensor*>> loop_qsa_dst;
-        if (loop_pass_slots != nullptr) {
-            loop_lin_src.emplace(active_linear_state_source_slots_, loop_pass_slots);
-            loop_lin_dst.emplace(active_linear_state_destination_slots_, loop_pass_slots);
-            loop_qsa_src.emplace(active_qsa_source_slots_, loop_pass_slots);
-            loop_qsa_dst.emplace(active_qsa_destination_slots_, loop_pass_slots);
+        if (loop_bound) {
+            loop_lin_src.emplace(active_linear_state_source_slots_, &loop_pass_src_slots_);
+            loop_lin_dst.emplace(active_linear_state_destination_slots_, &loop_pass_dst_slots_);
+            loop_qsa_src.emplace(active_qsa_source_slots_, &loop_pass_src_slots_);
+            loop_qsa_dst.emplace(active_qsa_destination_slots_, &loop_pass_dst_slots_);
         }
         // Only a recurrent pass rebinds the KV row: the stock path must leave the frame's own
         // binding in place. An unconditional null here cleared the batched decode's row table and
         // failed the QSA metadata check on every c=8 request.
-        const Tensor* loop_pass_kv_row = loop_pass ? loop_kv_row_for_pass(step.pass) : nullptr;
         std::optional<ScopedValue<const Tensor*>> loop_row_binding;
-        if (loop_pass) { loop_row_binding.emplace(active_kv_table_rows_, loop_pass_kv_row); }
+        if (loop_bound) { loop_row_binding.emplace(active_kv_table_rows_, &loop_pass_kv_rows_); }
         // qsa_layer's host-driven demand branch picks the blocks to pin from
         // active_qsa_table_rows_host_, not from the device kv_table_rows tensor the pass bound
-        // above. For a recurrent pass the row is the pass's own (text.cpp loop_kv_row_for_pass:
-        // pass p -> row p); leaving the caller's pass-0 host row there made a deep T=2 prefill pin
-        // and upload the pass-0 row while the pass-1 prepare wrote the pass-1 row (a wrong-row
-        // demand page beyond the direct branch's window/total_rows bound). Bind the same row on
-        // the host side for the pass's layers. Single-row experiment: the span holds one row.
-        const std::int32_t loop_pass_host_row = loop_pass ? step.pass : 0;
+        // above; leaving the caller's pass-0 host row there makes a deep prefill pin and upload the
+        // pass-0 row while the pass's prepare writes the pass's row. Bind the per-lane pass rows
+        // (and, for a merged prefill rectangle, the per-lane pass state slots) on the host side too.
         std::optional<ScopedValue<std::span<const std::int32_t>>> loop_row_host_binding;
-        if (loop_pass) {
+        std::optional<ScopedValue<std::span<const std::int32_t>>> loop_src_host_binding;
+        std::optional<ScopedValue<std::span<const std::int32_t>>> loop_dst_host_binding;
+        if (loop_bound) {
             loop_row_host_binding.emplace(
                 active_qsa_table_rows_host_,
-                std::span<const std::int32_t>(&loop_pass_host_row, 1));
+                std::span<const std::int32_t>(loop_pass_host_rows_.data(), loop_pass_host_count_));
+            if (!active_linear_state_source_slots_host_.empty() ||
+                !active_linear_state_destination_slots_host_.empty()) {
+                loop_src_host_binding.emplace(
+                    active_linear_state_source_slots_host_,
+                    std::span<const std::int32_t>(loop_pass_host_src_slots_.data(),
+                                                  loop_pass_host_count_));
+                loop_dst_host_binding.emplace(
+                    active_linear_state_destination_slots_host_,
+                    std::span<const std::int32_t>(loop_pass_host_dst_slots_.data(),
+                                                  loop_pass_host_count_));
+            }
         }
         // port (sm_89): the layer's whole wall, host sections included. A 242-token prefill was
         // measured at 21.8 s with 36.8 ms of kernels, 1 s of tier fill and 0.8 s of upload - the rest

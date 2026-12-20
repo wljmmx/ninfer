@@ -25,6 +25,8 @@ using product::ServeOptions;
 
 struct RequestLifetime;
 struct RequestCapacity;
+struct LoopRequestGate;
+struct LoopControlLease;
 
 struct GenerationMetrics {
     std::uint64_t engine_request_id       = 0;
@@ -117,6 +119,9 @@ struct PreparedRequest {
     std::optional<ninfer::ReasoningEffort> reasoning_effort;
     std::optional<bool> preserve_thinking;
     std::shared_ptr<RequestLifetime> lifetime;
+    // Keeps the request's effective loop mode (and, for an explicit loop_passes request, exclusive
+    // ownership of the adapter's global bypass) until the prepared request is destroyed.
+    std::shared_ptr<LoopControlLease> loop_lease;
 };
 
 class GenerationService {
@@ -172,15 +177,9 @@ public:
 
     // Loop adapter runtime switch (Engine::set_loop_bypass): the control plane forwards it,
     // so the forward path's bypass can be changed while the server is running.
-    [[nodiscard]] ninfer::Engine::LoopControlState loop_control_state() const {
-        return engine_->loop_control_state();
-    }
-    [[nodiscard]] ninfer::Engine::LoopControlState set_loop_bypass(bool bypass) {
-        return engine_->set_loop_bypass(bypass);
-    }
-    [[nodiscard]] ninfer::Engine::LoopControlState set_loop_passes(int passes) {
-        return engine_->set_loop_passes(passes);
-    }
+    [[nodiscard]] ninfer::Engine::LoopControlState loop_control_state() const;
+    [[nodiscard]] ninfer::Engine::LoopControlState set_loop_bypass(bool bypass);
+    [[nodiscard]] ninfer::Engine::LoopControlState set_loop_passes(int passes);
 
     [[nodiscard]] ninfer::ModelSamplingDefaults sampling_defaults() const {
         return engine_->sampling_defaults();
@@ -254,6 +253,9 @@ private:
     // class layout does not depend on a compile definition that other translation units may not see.
     struct CheckpointCache;
     std::unique_ptr<CheckpointCache> checkpoint_cache_;
+    // Serializes explicit per-request loop_passes overrides with every other generation request
+    // when a loop adapter is loaded. Unused (and zero overhead) without an adapter.
+    std::shared_ptr<LoopRequestGate> loop_gate_;
 };
 
 } // namespace ninfer::serve

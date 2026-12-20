@@ -26,6 +26,10 @@ void parse_json_output_format(const RequestJson& format, GenerationRequest& requ
 
 void parse_structured_outputs(const RequestJson& body, GenerationRequest& request);
 
+// Normalizes the Looped-adapter per-request controls shared by Chat Completions, Responses and
+// Messages: loop_passes (integer), loop_cd_omega (finite number), loop_cd_thinking (boolean).
+void parse_loop_controls(const RequestJson& body, GenerationRequest& request);
+
 [[nodiscard]] bool valid_tool_name(std::string_view name, std::size_t maximum_length) noexcept;
 
 } // namespace ninfer::serve

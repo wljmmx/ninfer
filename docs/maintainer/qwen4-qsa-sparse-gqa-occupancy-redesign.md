@@ -8092,3 +8092,97 @@ C8 6625 / wall 324.4 / free 844.2；C8 per-lane decode 31–32（post-reboot 无
 真实 Strata no-spec 对照（C1–C8）与全部限制见 `docs/maintainer/qwen4-a3b-release-notes.md` 2026-12-20 节。
 证据（ignored）：`.temp/release_final/{build_final*.log,build_freshness.log,gate_*.log,
 bench_canonical_run*.log,recipe_*}`，`.temp/controller_recipe/final_*`。
+
+## 192. 2026-12-20 23:57 streamed-QSA tier restore（262k）通了：新增 `QsaStream` span（按 table row 的 4-token host KV blocks + index planes），C1/C2 262k 跨进程 restore 输出回到 cold `OK`，C2 并发两 lane 都过；`NINFER_TIER_PLE` 仍默认 off
+
+§190 的 streamed guard 撤掉并真正补齐。streamed 262k（auto: streamed from 128k）的 paged KV 只是
+**dummy 2560 B/page** 的 plane inventory（94 pages = 240640 B）；真正的 prefix KV 在
+`QsaStreamRuntime` 的 **4-token-block host authority**（row-major block id =
+`row * blocks_per_row + token/4`，block_bytes=2176 rk4v4）以及 QSA index planes 里。它们都不在
+paged KV / StateImage / QSA tail 里，tier 之前没有 → 这次作为**可选第 6 个 span `QsaStream=6`** 进
+`TierCheckpointPayload`，按“导出时的 table row → 导入后 address 绑定的 row”搬运。
+
+### 实测（q4native，auto 262k，prompt 6015，frontier 6008，greedy temperature 0 seed 123，max_tokens 8；`NINFER_TIER_PLE=1 + NINFER_KV_TIER_DIR`）
+
+- geometry（C1）：`[qsa-stream] layers=10 blocks_per_row=65536 n_blocks=65536 n_slots=32768
+  block_bytes=2176 host_tiered=1 host_total_mib=1360.0 slots_total_mib=680.0 index_total_mib=82.5`
+  `coarse_index_total_mib=20.6`，streamed_device 791.9 MiB。
+- store（C1，冷 prefill 4.8 s）：`[kvt] stored key=debdfc3eb5695e15/6015 frontier=6008 pages=94
+  bytes=240640`（paged dummy）。新增 stream span size：**stream_kv 32,683,520 B** =
+  10×1502×2176（blocks=ceil(6008/4)=1502）；**stream_index 2,479,040 B** =
+  10×(leaf 1502×128 + leaf scale 1502×4 + coarse 376×128 + coarse scale 376×4，逐段 16B 对齐)
+  （auto streamed 默认 Q8 index + coarse；C2 同）。
+- 新进程 restore（C1）：`[kvt] reopened ... frontier=6008 pages=94 bytes=240640 ple=1 qsa_tail=1
+  qsa_stream=1`；`[tier-stream] restore lane=0 row=0 blocks=1502 kv=32683520 index=2479040`；
+  答 `OK`（2 tok, `stop token`），**cache 6008 (99.9%, checkpoint)，TTFT 303 / 343 ms**（cold 4.8 s）；
+  req1/req2 都从 tier 恢复、都 `OK`。不设 env：`[kvt] declined: PLE history is not part ...` →
+  cache 0、冷 prefill、`OK`。
+- 五+2 项 hash（store vs load，逐项相等；`NINFER_TIER_HASH_PROBE=1`，同一次 tier 文件）：
+  `kv=9e38ee8c28751383 state=89d51eb9704baebe qsa=73e2886439be7303/7840
+  qsa_index=14650fb0739d0383/0 ple=0a6979521d01aa23/147456
+  stream_kv=dc1a670f6fa77e80/32683520 stream_index=7819c48e0e172f1b/2479040`
+  （C1 run；C2 run 同一对 store/load 各自相等）。C1 的 `qsa_index` 0 B 是 streamed 没有
+  page-major index plane 的正确形态。
+- C2 262k（`--max-concurrency 2`）：store/restore1/restore2 全 `OK`、cache 6008，
+  TTFT 594 / 378 ms；并发两请求同时 restore：`[tier-stream] restore lane=0 row=0 ...` 和
+  `lane=1 row=1 ...` 各一，两答都 `OK`、cache 6008（319 / 684 ms）→ **按导入后绑定的
+  lane/row 写，不是假定 row 0**。不设 env 全 `OK` 但 cache 0 冷 prefill（6.3 s）。
+  结果：`.temp/stability_ttft/tier262_c1.json`、`tier262_c2.json`、`tier262_c2conc.json`
+  （`store/restore/restore2/concurrent/off` 的 content 全为 `OK`，`restored content equal: True`）。
+- 说明：greedy 验证用的是 `OK` 2-token stop 输出一致（温度 0、seed 123，store/restore/off 相同），
+  不是 24-id/long hash；更长 greedy 序列未跑。非 4 对齐 frontier、1m/流式 index 变体未测；
+  本轮 streamed 默认路径是 Q8+coarse（auto streamed 的默认）。
+
+### 实现
+
+- `state/qsa_stream_runtime.h/.cpp`：新增 per-row checkpoint API
+  `checkpoint_row_kv_bytes(blocks)` / `checkpoint_row_index_bytes(blocks)` /
+  `copy_checkpoint_row_kv_to(row, blocks, dst)`（对 host tier 逐块 `flush_block` 后从
+  `backing_block` 拷，pinned window 可能是唯一最新副本）/
+  `copy_checkpoint_row_kv_from(row, blocks, src)`（host tier `write_backing_block`，会同时刷新
+  已 pin 的 window；非 tier `KvStreamHostPool::block`）/
+  `copy_checkpoint_row_index_to/from(row, blocks, dst, stream)`（按 row 的 leaf keys/scales、
+  coarse keys/scales 切片，`cudaMemcpyDefault`，兼容 leaf 在 mapped host 或 device）。
+  **不搬 device residency map / slot payloads**：`QsaStreamRuntime::replay_snapshot*`（§113）已
+  证全量 map+slots 快照 ≡ cold-map reset；restore 进入新 address 后 map 是冷的，resolver 会用
+  host blocks 自己把它们填回（C1/C2 实测）。index planes 必须搬（prefix 的 indexer 读它们）。
+- `program.h`：`CheckpointExport` 加 `qsa_stream_kv` / `qsa_stream_index` /
+  `qsa_stream_blocks` / `qsa_stream_source_row`。
+- `program/storage/checkpoint_export.cpp`：`tier_ple_payload_enabled() && qsa_stream_enabled()`
+  且 `bound_row(record.kv->text) >= 0` 时，`blocks=ceil(frontier/4)`，导出该 row 的 kv（逐块
+  flush host tier）与 index slices；frontier 0 / row 未绑 / block 越界则留空（reader 会 decline）。
+- `core/kv_checkpoint_blob.h`：`QsaStream=6`；`core/tier_checkpoint_payload.h`：
+  `TierQsaStreamPayload{blocks,source_row,kv,index}`，span 头 32 B
+  `[u32 blocks][u32 source_row][u32 0][u32 0][u64 kv_bytes][u64 index_bytes] + kv + index`；
+  decode 校验长度闭合、blocks>0、kv>0；2–6 span 均可解（旧块兼容），缺/多余的 stream span 在
+  streamed 模型上按 miss。
+- `checkpoint_tier_adapter.h`：搬运/roundtrip 比较 4 个新字段；`tier_source.h` 加
+  `qsa_stream_kv/index/blocks/source_row`。
+- `program_impl.cpp`（`tier_open`）：撤掉 §190 的 `streamed QSA ... not supported` guard；
+  `qsa_stream_model = qsa_sidecars && runtime && runtime->enabled()`。命中后校验
+  `kv.qsa_stream_blocks == ceil(frontier/4)`、`size(kv)==checkpoint_row_kv_bytes`、
+  `size(index)==checkpoint_row_index_bytes`、`source_row < table_rows`，否则
+  `[kvt] declined: payload has no usable streamed-QSA KV/index ...`；非 streamed 模型却带
+  stream 字段也 decline；通过后字段搬进 `TierSource`（`reopened ... qsa_stream=1`）。
+- `transactions/binding.cpp`（`complete_binding`）：在 `commit_activation` 之后（address 的
+  execution row 已绑定，row=lane）按 `bound_row(tx.binding_history->text)` 取 row：校验
+  size → `copy_checkpoint_row_kv_from(row, blocks, ...)` 写 host 权威 → `copy_checkpoint_row_index_from(
+  row, blocks, ..., device.transfer_stream)` → `cudaStreamSynchronize(transfer_stream)`；
+  `NINFER_TIER_PLE_PROBE` 下打 `[tier-stream] restore lane=... row=... blocks=... kv=... index=...`。
+  此步在 `tx.reserved_kv.reset()` 前、`tx.tier` 还在；导入的 paged KV/StateImage/PLE/QSA tail
+  走原路径（`state_slot` 仍写 pending slot）。
+- gate：所有 stream export / tier_open 检查都在 `NINFER_TIER_PLE`（`qsa_sidecars`）内；默认
+  noenv 不变。`NINFER_TIER_HASH_PROBE` 的 store/load 行加 `stream_kv` / `stream_index`。
+- 单测 `tests/runtime/kv_checkpoint_test.cpp`：新增 QsaStream span encode/decode（blocks/
+  source_row/kv/index roundtrip、与 tail/index 同存、blocks=0 encode 拒绝）。
+
+### 复现
+
+`python .temp/qsa_stream/bench_mutex.py python .temp/stability_ttft/tier_ple_test.py --tag tier262_c1
+--tier <...\tier_ple_262_c1> --chars 20000 --max-context 262144 --max-concurrency 1 --port 14200`
+（C2 把 concurrency 改 2；并发加 `--concurrent`）。脚本现在每 phase 换 port（store/restore/off）
+避开 TIME_WAIT；`tier_*_tier_store.err` / `..._tier_restore.err` / `..._tier_off.err` 中
+`[tier-hash]`/`[tier-stream]`/`[kvt] reopened` 为证据。构建记录
+`.temp/stability_ttft/build_stream_tier.log`。
+未做/缺口：真实 LMCache `CachedCheckpoint` PLE/QSA 字段（下一节）；1m streamed tier 未测；
+非对齐 frontier 未测；更长的 greedy hash 未跑。

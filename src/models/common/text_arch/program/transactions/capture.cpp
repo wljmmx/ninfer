@@ -484,7 +484,8 @@ void ProgramImpl::publish_capture(ContextTransaction& tx) {
         // frontier still travels inside the payload, where it says how much of that prompt the KV
         // run actually covers.
         const auto& prompt_ids = request.base->prompt->token_ids;
-        const auto key         = core::KvBlockKey{core::kv_hash_tokens(prompt_ids),
+        const auto key         = core::KvBlockKey{core::kv_hash_tokens_loop(
+                                                       prompt_ids, request.base->loop_key),
                                           static_cast<std::uint32_t>(prompt_ids.size())};
         if (const auto kv = export_checkpoint(handle)) {
             if (const auto state_export = export_state(handle)) {
@@ -507,11 +508,14 @@ void ProgramImpl::publish_capture(ContextTransaction& tx) {
                         state_export->ple ? hash_of(state_export->ple->history) : 0ULL;
                     std::fprintf(stderr,
                                  "[tier-hash] store frontier=%u kv=%016llx state=%016llx "
-                                 "qsa=%016llx/%zu qsa_index=%016llx/%zu ple=%016llx/%zu\n",
+                                 "qsa=%016llx/%zu qsa_index=%016llx/%zu ple=%016llx/%zu "
+                                 "stream_kv=%016llx/%zu stream_index=%016llx/%zu\n",
                                  kv->frontier, hash_of(kv->kv_bytes), hash_of(state_export->bytes),
                                  hash_of(state_export->qsa_tail), state_export->qsa_tail.size(),
                                  hash_of(kv->qsa_index), kv->qsa_index.size(), ple_hash,
-                                 state_export->ple ? state_export->ple->history.size() : 0U);
+                                 state_export->ple ? state_export->ple->history.size() : 0U,
+                                 hash_of(kv->qsa_stream_kv), kv->qsa_stream_kv.size(),
+                                 hash_of(kv->qsa_stream_index), kv->qsa_stream_index.size());
                     std::fflush(stderr);
                 }
                 if (tier_store_export(*kv_tier, key, *kv, *state_export)) {
@@ -534,6 +538,7 @@ void ProgramImpl::publish_capture(ContextTransaction& tx) {
                         note.block_tokens  = key.tokens;
                         note.frontier      = kv->frontier;
                         note.identity_tag  = request.base->prefix_identity_tag;
+                        note.loop_key      = request.base->loop_key;
                         const auto digest  = request.base->prefix_digests.at(kv->frontier);
                         note.digest_a      = digest[0];
                         note.digest_b      = digest[1];
