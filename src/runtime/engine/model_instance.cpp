@@ -2407,6 +2407,21 @@ void apply_controller_recipe_defaults(EngineOptions& options) {
         }
     }
 
+    // Loop runtime (T>=2 mechanics) on C8 needs the capture point kept: the strict C8 throughput
+    // recipe deliberately folds the near-tail capture group (KEEP_TAIL_CAPTURE=0), which leaves a
+    // repeated loop prompt with cached=0 (docs 200: 35/43 vs 43/43 with keep-tail). This is a
+    // startup-only profile choice; non-loop C8 stays 0 and set_env_default below still lets an
+    // explicit operator NINFER_PREFILL_KEEP_TAIL_CAPTURE win. C1-C4/stable already keep the tail.
+    profile = ninfer::controller_recipe_with_loop_capture(
+        profile, ninfer::controller_recipe_loop_runtime_requested());
+    if (profile.loop_capture_override) {
+        std::fprintf(stderr,
+                     "[recipe] loop runtime requested on C8 %s: KEEP_TAIL_CAPTURE=1 default "
+                     "(startup-scoped; explicit env wins)\n",
+                     ninfer::controller_mode_name(mode));
+        std::fflush(stderr);
+    }
+
     const auto env_defaults = ninfer::controller_recipe_env_defaults(profile);
     for (const auto& [name, value] : env_defaults) {
         set_env_default(name.c_str(), value.c_str());

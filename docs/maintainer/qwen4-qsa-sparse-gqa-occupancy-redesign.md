@@ -8786,3 +8786,79 @@ extra pass state 被上一次 hit 的 decode 改写，第二次 hit 就已经错
 - `reset_replay_state` 是全局 cold map（所有 lane）；正确性依赖 host blocks 权威，性能影响未测。
 - 诊断 env（`NINFER_LOOP_PROBE`/`NINFER_LOOP_KV_HASH`/`NINFER_LOOP_STATE_HASH`）留在代码里，
   默认路径无输出/无额外 64MB hash copy。
+
+## 201. 2026-12-21 02:05 controller-wire：loop runtime 请求时 C8 auto/performance 默认 `KEEP_TAIL_CAPTURE=1`（仅启动时 profile 选择，显式 env 优先；非 loop C8 T1 默认不变）
+
+§200 的 C8 43/43 是在 **显式 `NINFER_PREFILL_KEEP_TAIL_CAPTURE=1`** 下得到的；不设时
+A12/A13 只有 35/43（T1/T2 同 prompt 只剩 finish checkpoint，cached=0）。原因是 C8 auto/performance
+的严格吞吐 profile 原本 `KEEP_TAIL_CAPTURE=0`（保留 merge 尾折叠），而 loop parity 的 C8 8-lane
+场景 auto controller 早开 merge，尾折叠把 capture group erase。本次只加这个启动 profile 选择，
+不改 merge 算法/默认非 loop 行为。
+
+### 条件与语义
+
+- `controller_recipe_loop_runtime_requested()`：只有 **`NINFER_LOOP_ADAPTER` 非空且
+  `NINFER_LOOP_EXPERIMENT` 存在** 才为 true（和 `loop_extra_pass_rows()`/`run_layers()` 读取的
+  loop runtime 门一致；仅加载 adapter 而无 experiment 不能跑 T>=2，不触发）。
+- `controller_recipe_with_loop_capture(profile, true)`：仅对 **C8 的 auto/performance** 将
+  `keep_tail_capture=true`（`loop_capture_override` 记录此次覆盖）；C1–C4 本来就 keep-tail=1，
+  stable 的 C8 也本来就 1，所以它们无额外变化。C8 的 EC15300/slots49152/state8/chunk4096/
+  ALLOW_BIG=1 内存与吞吐配置不变；auto-safe 的 free-memory 降配逻辑保持先于 loop 覆盖执行。
+- 这是 **startup-scoped profile 选择**，不是 `/control/loop` 的实时开关：只要进程启动时请求
+  loop runtime（adapter+experiment），该进程 C8 auto/performance 就使用 keep-tail，包括其 T1
+  bypass 请求（§200 的 T1 同 depth hit 同样依赖 capture）。非 loop 进程（无 adapter/experiment）
+  仍为 keep-tail=0，不改变 C8 T1 吞吐默认。只跑 T1 但带了这两个 env 的 loop-capable 进程也会
+  得到 keep-tail（这是 loop 捕获复用所需）；要保留 T1 吞吐默认可显式设
+  `NINFER_PREFILL_KEEP_TAIL_CAPTURE=0`（env 显式优先，代价是 loop T≥2/T1 prefix hit 回退）。
+- `set_env_default` 仍保证显式 `NINFER_PREFILL_KEEP_TAIL_CAPTURE`（0 或 1）不被 profile 覆盖；
+  `NINFER_RECIPE_AUTO_SAFE` 与 geometry 逻辑不变。
+- `/control/state.recipe` 增加 `loop_runtime_requested`、`loop_capture_override`；启动记录保存
+  loop flag，`startup_env_defaults.NINFER_PREFILL_KEEP_TAIL_CAPTURE` 对 loop C8 auto/perf 为 `1`，
+  `active_profile` 在 auto/performance↔stable 切换时也带同样 loop 规则，因此同 mode 不产生伪造的
+  `restart_required`（切 stable 的 EC/slots/state/chunk 差异仍如实列出）。`restart_required`
+  不包含 KEEP_TAIL_CAPTURE（auto↔performance loop 均为1）。
+
+### 实测（HEAD 15b9aecbc；快照 sha256）
+`8322320149073C9C88AD164155DFE44BCD18FE4DE507577A25D49D0925582A7F`（01:56:38 build；
+含当时工作树；`ninfer-serve.exe` 465,149,440 bytes）：
+
+- 单测更新并重跑 `build-win/tests/ninfer_controller_recipe_test.exe` → **`controller recipe: ok`**：
+  覆盖 auto/performance/stable C8 loop helper、C4 无额外 override、adapter-alone 不触发、
+  adapter+experiment 触发、startup record/startup_profile keep-tail=1。
+- **非 loop C8 4k 门控 smoke**（`run_modes.py --lanes 8 --initial-mode auto`，仅 gate+profile path；
+  快照 `loopfix_nonloop_c8_4k`）：ready 13.08 s、free **1036.0 MiB**、8/8 ok；日志
+  `[recipe] mode=auto C=8 ... chunk=4096 EC=15300MiB slots=49152 state_images=8 allow_big=1
+  keep_tail=0`，`/control/state.recipe`：`loop_runtime_requested=false, loop_capture_override=false,
+  NINFER_PREFILL_KEEP_TAIL_CAPTURE=0, restart_required=[]`。**默认非 loop 未变**。
+- **C8 loop 4k 默认路径（不传 keep-tail env）**经 `.temp/loop_parity/run_loop_parity.py`
+  的 snapshot wrapper 跑 `--lanes 8 --t2-cache`（只额外给 harness 既有的
+  `NINFER_QSA_INDEX_LEAF_HOST=1`、`NINFER_QSA_STREAM_SLOTS=8192` 与 loop env）：
+  `loop_parity_c8_looptail_default` 启动日志 `[recipe] loop runtime requested on C8 auto:
+  KEEP_TAIL_CAPTURE=1 default`、`keep_tail=1`；`startup_state.recipe.loop_capture_override=true`，
+  `loop_runtime_requested=true`，`startup_env_defaults[KEEP_TAIL]=1`，`restart_required=[]`；
+  ready 14.12 s、free 1513.2 MiB。**所有 cache/T2 命中检查 PASS**：
+  control-plane T2 hit `cached=[1250,1250]`；T1-first T2 same-depth hit cached=1245；T2-first
+  same-depth hit 1224；LoopCD T2 hit cached=1237；mixed T2 cold→warm cached=0→1267；
+  T1-after-T2 rebuilds/hits 1224。请求全为 HTTP200；无 cudaError/illegal/WDDM。
+  这次 41/43：仅两个 `loop T1 outcomes are legal stock outcomes [4:8]` 与 `[6:160]` 失败
+  （loop=4c49c3a1/236d4e08，而 stock 样本=c189d55a/d5542f62）。原因不是数值回归：harness 的
+  stock 控制 server 没有 loop env，故它用非 loop keep_tail=0；§200 A19 的 stock server 是在
+  `--set NINFER_PREFILL_KEEP_TAIL_CAPTURE=1` 下采样，得到的合法 T1 outcome 正是
+  4c49c3a1/236d4e08（见 A19 JSON）。在 loop server 默认 keep-tail=1 的本次 stock 采样里只出现
+  另一组合法 greedy 多 outcome；提高 `--stock-samples 8` 重跑仍同类（40/43，仅这些 stock T1
+  抽样检查，cache 全 PASS）。这属于 harness 跨不同 T1 recipe 采样 greedy outcome 的假阴性，
+  不能证明 loop 输出非法；没有 cache/T2 失败。
+- **对照回归**：同一快照、两 server 均显式 `--set NINFER_PREFILL_KEEP_TAIL_CAPTURE=1` 跑，
+  `loop_parity_c8_looptail_explicit1` → **43/43**（`loop_parity_c8_looptail_explicit1.json`），
+  cache/T2 命中与上面一致。说明本次只把“显式设置”变成 loop runtime 默认，且 43/43 recipe 行为未坏。
+- 证据（ignored）：非 loop 的 `.temp/controller_recipe/loopfix_nonloop_c8_4k.{err,json}`；
+  loop parity 在 `.temp/controller_recipe/loop_parity/loop_parity_c8_looptail_{default,
+  default_r2,default_r3,explicit1}.{err,json}`（server stderr 的 `.stock.err`/loop `.err` 同目录）。
+
+### 未做 / 限制
+- 只验证 4k C8 graph loop parity（harness 既有配置），未测 262k loop T2、eager/C1–C4（它们本来就
+  keep-tail=1，无变化）。非 loop C8 T1 262k 吞吐数字未在本轮重测（本改动不改变非 loop profile）。
+- 这是启动时 env/loop-capable 判定，不是对“当前是否活跃 loop 请求”的动态判定；运行中
+  `/control/loop` 开关不会改变已应用的 keep-tail，需重启切换（显式 env=0 作为 opt-out）。
+- 无 loop env 但显式 keep-tail=1/0 的旧路径语义不变；无 `NINFER_CONTROLLER_RECIPE` 时本改动
+  完全不生效。

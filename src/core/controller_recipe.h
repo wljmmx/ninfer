@@ -53,6 +53,10 @@ struct ControllerRecipeProfile {
     bool keep_tail_capture = true;
     bool token_fast = false; // MOE_TOKEN_FAST / Q5_C8 / DEC_Q8_SHARED for batch recipes
     bool auto_safe = false;  // startup auto-safe free-memory downgrade was applied
+    // The loop runtime was requested at startup (adapter + experiment), so a C8 auto/performance
+    // profile selected keep-tail capture for its prefill cache reuse (docs section 200/201).
+    bool loop_runtime_requested = false;
+    bool loop_capture_override = false;
 };
 
 [[nodiscard]] inline const char* controller_recipe_name(std::uint32_t concurrency) noexcept {
@@ -121,6 +125,33 @@ controller_recipe_profile(ControllerMode mode, std::uint32_t concurrency) {
         // what makes its chunk4096 fit (docs 187); EC15700 + chunk4096 is the WDDM-slow fallback.
         profile.keep_tail_capture = concurrency <= 4;
         break;
+    }
+    return profile;
+}
+
+// Loop T>=2 runtime is requested only with the same pair the forward path reads: a non-empty
+// NINFER_LOOP_ADAPTER and a present NINFER_LOOP_EXPERIMENT. A bare adapter without the experiment
+// gate cannot run the loop schedule, so its stock/T1 defaults stay unchanged.
+[[nodiscard]] inline bool controller_recipe_loop_runtime_requested() noexcept {
+    const char* adapter = std::getenv("NINFER_LOOP_ADAPTER");
+    const char* experiment = std::getenv("NINFER_LOOP_EXPERIMENT");
+    return adapter != nullptr && *adapter != '\0' && experiment != nullptr;
+}
+
+// C8 auto/performance normally use KEEP_TAIL_CAPTURE=0 (strict throughput recipe: keep the merge
+// fold). The loop runtime needs the capture kept so a repeated T>=2 prompt can reuse its per-pass
+// checkpoint; without it docs 200's C8 parity gate is 35/43 instead of 43/43. This is a startup
+// profile choice only: non-loop C8 stays 0, and an explicit operator env still wins in
+// set_env_default. C1-C4 and stable already keep the tail, so only C8 auto/performance change.
+[[nodiscard]] inline ControllerRecipeProfile
+controller_recipe_with_loop_capture(ControllerRecipeProfile profile,
+                                     bool loop_runtime_requested) noexcept {
+    if (!profile.supported) return profile;
+    profile.loop_runtime_requested = loop_runtime_requested;
+    if (loop_runtime_requested && profile.concurrency == 8 &&
+        profile.mode != ControllerMode::Stable) {
+        profile.keep_tail_capture = true;
+        profile.loop_capture_override = true;
     }
     return profile;
 }
@@ -194,6 +225,7 @@ struct ControllerRecipeStartup {
     // The profile actually applied at startup after the auto-safe free-memory downgrade (if any).
     // Zero prefill_chunk means "no recorded override" (the pure profile applies).
     bool auto_safe = false;
+    bool loop_runtime_requested = false;
     std::uint32_t prefill_chunk = 0;
     std::uint32_t expert_cache_mb = 0;
     std::uint32_t qsa_stream_slots = 0;
@@ -243,6 +275,10 @@ inline std::atomic<bool>& auto_safe_cell() {
     static std::atomic<bool> value{false};
     return value;
 }
+inline std::atomic<bool>& loop_runtime_cell() {
+    static std::atomic<bool> value{false};
+    return value;
+}
 
 } // namespace controller_recipe_detail
 
@@ -266,6 +302,8 @@ inline void controller_recipe_mark_applied(ControllerMode mode, std::uint32_t co
         applied != nullptr && applied->allow_big_prefill_chunk, std::memory_order_relaxed);
     controller_recipe_detail::auto_safe_cell().store(
         applied != nullptr && applied->auto_safe, std::memory_order_relaxed);
+    controller_recipe_detail::loop_runtime_cell().store(
+        applied != nullptr && applied->loop_runtime_requested, std::memory_order_relaxed);
     controller_recipe_detail::applied_cell().store(true, std::memory_order_release);
 }
 
@@ -287,6 +325,8 @@ inline void controller_recipe_mark_applied(ControllerMode mode, std::uint32_t co
     out.allow_big_prefill_chunk =
         controller_recipe_detail::allow_big_cell().load(std::memory_order_relaxed);
     out.auto_safe = controller_recipe_detail::auto_safe_cell().load(std::memory_order_relaxed);
+    out.loop_runtime_requested =
+        controller_recipe_detail::loop_runtime_cell().load(std::memory_order_relaxed);
     return out;
 }
 
@@ -303,6 +343,7 @@ controller_recipe_startup_profile(const ControllerRecipeStartup& startup) noexce
         profile.state_image_slots = startup.state_image_slots;
         profile.allow_big_prefill_chunk = startup.allow_big_prefill_chunk;
     }
+    profile = controller_recipe_with_loop_capture(profile, startup.loop_runtime_requested);
     profile.auto_safe = startup.auto_safe;
     return profile;
 }

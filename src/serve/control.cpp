@@ -50,7 +50,9 @@ Json recipe_control_json(const Engine::ControllerControlState& control) {
 
     const ControllerMode active = controller_mode();
     const auto startup_profile = controller_recipe_startup_profile(startup);
-    const auto active_profile = controller_recipe_profile(active, startup.concurrency);
+    auto active_profile = controller_recipe_profile(active, startup.concurrency);
+    active_profile =
+        controller_recipe_with_loop_capture(active_profile, startup.loop_runtime_requested);
     const auto residency = controller_residency_policy(active);
     std::uint32_t live_quantum = active_profile.lane_quantum;
     if (const char* text = std::getenv("NINFER_PREFILL_LANE_QUANTUM");
@@ -63,6 +65,8 @@ Json recipe_control_json(const Engine::ControllerControlState& control) {
 
     out["profile"] = startup_profile.name;
     out["auto_safe"] = startup.auto_safe;
+    out["loop_runtime_requested"] = startup.loop_runtime_requested;
+    out["loop_capture_override"] = startup_profile.loop_capture_override;
     out["prefill_chunk"] = startup_profile.prefill_chunk;
     out["concurrency"] = startup.concurrency;
     out["max_context"] = startup.max_context;

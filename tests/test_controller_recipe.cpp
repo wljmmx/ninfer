@@ -146,6 +146,44 @@ int main() {
               p8.state_image_slots == 8 && p8.qsa_stream_slots == 49152,
           "performance C8 uses the measured trimmed primary");
 
+    // Loop runtime (adapter + experiment) keeps the capture point on C8 auto/performance only;
+    // the pure non-loop C8 profile above remains KEEP_TAIL_CAPTURE=0. Explicit env still wins in
+    // the integration path via set_env_default; this pure helper only chooses the default.
+    const auto c8_loop = controller_recipe_with_loop_capture(c8, true);
+    check(c8_loop.keep_tail_capture && c8_loop.loop_runtime_requested &&
+              c8_loop.loop_capture_override,
+          "C8 auto loop runtime keeps the prefix capture");
+    check_env(controller_recipe_env_defaults(c8_loop), "NINFER_PREFILL_KEEP_TAIL_CAPTURE", "1");
+    const auto p8_loop = controller_recipe_with_loop_capture(p8, true);
+    check(p8_loop.keep_tail_capture && p8_loop.loop_runtime_requested &&
+              p8_loop.loop_capture_override,
+          "C8 performance loop runtime keeps the prefix capture");
+    const auto s8_loop = controller_recipe_with_loop_capture(
+        controller_recipe_profile(ControllerMode::Stable, 8), true);
+    check(s8_loop.keep_tail_capture && s8_loop.loop_runtime_requested &&
+              !s8_loop.loop_capture_override,
+          "stable C8 already kept the tail; loop flag adds no extra override");
+    const auto c4_loop = controller_recipe_with_loop_capture(c4, true);
+    check(c4_loop.keep_tail_capture && c4_loop.loop_runtime_requested &&
+              !c4_loop.loop_capture_override,
+          "C4 already keeps the tail; loop flag does not alter its geometry");
+
+    // The startup env check is the same pair the loop forward path reads: adapter path plus
+    // experiment gate. A bare adapter cannot run T>=2 and must not change the stock T1 recipe.
+    set_env_value("NINFER_LOOP_ADAPTER", nullptr);
+    set_env_value("NINFER_LOOP_EXPERIMENT", nullptr);
+    check(!controller_recipe_loop_runtime_requested(), "no loop env means no loop override");
+    set_env_value("NINFER_LOOP_ADAPTER", "dummy.safetensors");
+    check(!controller_recipe_loop_runtime_requested(),
+          "adapter without NINFER_LOOP_EXPERIMENT is not a requested loop runtime");
+    set_env_value("NINFER_LOOP_EXPERIMENT", "1");
+    check(controller_recipe_loop_runtime_requested(),
+          "adapter + NINFER_LOOP_EXPERIMENT requests the loop runtime");
+    set_env_value("NINFER_LOOP_ADAPTER", nullptr);
+    check(!controller_recipe_loop_runtime_requested(),
+          "experiment without an adapter is not a loaded loop runtime");
+    set_env_value("NINFER_LOOP_EXPERIMENT", nullptr);
+
     // stable: memory headroom first, no big chunk, one StateImage, Q=1, no enlarged host window.
     const auto s4 = controller_recipe_profile(ControllerMode::Stable, 4);
     check(s4.supported && s4.qsa_stream_slots == 32768 && s4.expert_cache_mb == 14000 &&
@@ -201,6 +239,18 @@ int main() {
     check_env(applied_env, "NINFER_EXPERT_CACHE_MB", "14000");
     check_env(applied_env, "NINFER_QSA_STREAM_SLOTS", "32768");
     check_env(applied_env, "NINFER_STATE_IMAGE_DEVICE_SLOTS", "1");
+
+    // The startup record must carry the loop-runtime flag so /control/state reports keep-tail=1
+    // and same-mode restart_required stays empty for a C8 loop launch.
+    controller_recipe_mark_applied(ControllerMode::Auto, 8, 262144, &c8_loop);
+    const auto loop_startup = controller_recipe_startup();
+    check(loop_startup.loop_runtime_requested, "startup record keeps loop runtime requested");
+    const auto loop_applied = controller_recipe_startup_profile(loop_startup);
+    check(loop_applied.keep_tail_capture && loop_applied.loop_capture_override &&
+              loop_applied.loop_runtime_requested,
+          "startup profile shows C8 loop keep-tail override");
+    check_env(controller_recipe_env_defaults(loop_applied),
+              "NINFER_PREFILL_KEEP_TAIL_CAPTURE", "1");
 
     if (failures == 0) {
         std::printf("controller recipe: ok\n");
