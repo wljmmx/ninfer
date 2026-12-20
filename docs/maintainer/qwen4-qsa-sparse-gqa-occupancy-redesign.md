@@ -8493,3 +8493,25 @@ EC=14000MiB slots=32768 state_images=1 allow_big=0`（35 defaults）。真实 lo
   （local + tier）；B) capture representative / cold reset 也清 extra pass QSA tail，capture 的
   pass1 状态清零；C) 之后由 loop-parity 以 `--t2-cache --set NINFER_LOOP_UNSAFE_PREFIX_REUSE=1`
   复跑命中一致再撤 fail-safe。
+
+### 197. 2026-12-21 00:48（Addendum）T=2 prefix-hit 的只读诊断（unsafe reuse 强制开）——A 尚未实现，fail-safe 保持
+
+- 命令：`wave_loop.py --name c8b_t2hit_diag1 --lanes 1 --chars 4000 --max-new 8 --sequence
+  2x1,2x1,2x1` + T2 loop 配方 + `NINFER_LOOP_UNSAFE_PREFIX_REUSE=1 NINFER_BIND_PROBE=1
+  NINFER_LOOP_KV_TRACE=1`。结果：cold w0 = c189d55a；w1（cached=1249）= **5bdefff7**；w2（cached=1249）
+  = **c189d55a** → T2 hit 不一致且不等于 cold 的合法 outcome（cold c189 恰好 T1 也 c189）。
+- `[bind]` 显示 hit 走 **branch=activation(borrowed)**（`prefix=1249 target=1255 growth=0 source=1`，
+  `borrow_text=true` → `binding_history = checkpoint(*source).kv`，同一 KVHistory）；
+  而 `[loop-kv] activate` 只在 cold w0 出现（prefix 0→23、23→1163、1163→1255 三次），
+  w1/w2 一条都没有 → hit 时 per-pass KV 地址 `active(pass_handle)` 仍为 true（engine-owned
+  `loop_kv_pass_rows_` 未随 checkpoint 走 borrowed/prefix-view/prefix-fork 语义；地址的 active、
+  page、reserved_growth 属于 lane，不属于 checkpoint/history）。`KVHistory::loop_passes` 仍为空，
+  `request_plan`/`sequence` 的 mirror 仍按 lane handle 做，不是 checkpoint 的 pass 内容。
+- 结论：A 需要把 per-pass KV 变成 checkpoint 可见：**(i)** 把 per-pass 地址纳入 `KVHistory`（与
+  pass0 同生命周期），并在 `prepare_binding` 的 borrowed / active-prefix-view / prefix-fork 三个
+  分支、commit、request_plan reserve/settle、sequence ensure_mapped、capture 的 freeze/prefix
+  view、checkpoint release、tier export/import 全部镜像；或 **(ii)** checkpoint sidecar 携带 per-pass
+  streamed QSA blocks + page-major KV 并在 hit 时恢复（类似 qsa_stream_kv/index 的 tier 路径）。
+  另需 extra StateImage 槽的 fork/host-tier 复制（目前只有 cold reset 清零 + Begin-fork 一处复制）
+  与 extra pass QSA tail 清零（capture representative 与 cold reset）。时间用尽未实施；
+  `NINFER_LOOP_UNSAFE_PREFIX_REUSE` 仅诊断用，T≥2 prefix reuse 继续禁用以防错输出。
