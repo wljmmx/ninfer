@@ -18,6 +18,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -41,6 +44,37 @@ namespace {
 // stream keeps the remainder of the L2 set-aside for normal traffic; the
 // window is a performance hint, never a correctness dependency.
 void configure_kv_l2_residency(DeviceContext& device, const DecoderState& decoder) {
+    // Experimental L2-policy controls, default: historic behavior. The stock code sets aside
+    // min(pool, max_persisting)=51.9 MiB of the 4090's 72 MiB L2 for the KV window; normal
+    // (expert-weight) traffic can only use the remainder. All three knobs are read once.
+    //   NINFER_KV_L2_POLICY_MODE=off  -> no access-policy window, persisting limit 0
+    //   NINFER_L2_SET_ASIDE_MB=N      -> override cudaLimitPersistingL2CacheSize (0 allowed)
+    //   NINFER_KV_L2_HIT_RATIO=x      -> override the window hitRatio (default 0.5)
+    static const bool policy_off = [] {
+        const char* mode = std::getenv("NINFER_KV_L2_POLICY_MODE");
+        return mode != nullptr && std::strcmp(mode, "off") == 0;
+    }();
+    static const int set_aside_mb = [] {
+        const char* text = std::getenv("NINFER_L2_SET_ASIDE_MB");
+        return text != nullptr ? std::atoi(text) : -1;
+    }();
+    static const float hit_ratio = [] {
+        const char* text = std::getenv("NINFER_KV_L2_HIT_RATIO");
+        if (text == nullptr) { return 0.5f; }
+        const float value = static_cast<float>(std::atof(text));
+        return value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
+    }();
+    if (policy_off) {
+        (void)cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0);
+        std::fprintf(stderr, "[kv-l2] policy=off (persisting limit 0, no access window)\n");
+        std::fflush(stderr);
+        return;
+    }
+    if (set_aside_mb >= 0 || std::getenv("NINFER_KV_L2_HIT_RATIO") != nullptr) {
+        std::fprintf(stderr, "[kv-l2] set_aside_mb=%d hit_ratio=%.2f (env override)\n",
+                     set_aside_mb, static_cast<double>(hit_ratio));
+        std::fflush(stderr);
+    }
     const auto apply_pool = [&](const PagedKVCache& cache) {
         const auto& pool = cache.page_pool();
         const std::size_t planes = pool.plane_count();
@@ -77,8 +111,13 @@ void configure_kv_l2_residency(DeviceContext& device, const DecoderState& decode
         // Reserve an L2 set-aside sized to the window (bounded by the
         // device's persisting maximum) so the policy has space to hold.
         if (max_persisting > 0) {
-            const std::size_t set_aside =
+            std::size_t set_aside =
                 std::min(bytes, static_cast<std::size_t>(max_persisting));
+            if (set_aside_mb >= 0) {
+                set_aside = std::min<std::size_t>(
+                    static_cast<std::size_t>(set_aside_mb) * 1024ULL * 1024ULL,
+                    static_cast<std::size_t>(max_persisting));
+            }
             (void)cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, set_aside);
         }
 
@@ -88,7 +127,7 @@ void configure_kv_l2_residency(DeviceContext& device, const DecoderState& decode
         cudaStreamAttrValue window{};
         window.accessPolicyWindow.base_ptr  = const_cast<void*>(base);
         window.accessPolicyWindow.num_bytes = bytes;
-        window.accessPolicyWindow.hitRatio = 0.5f;
+        window.accessPolicyWindow.hitRatio = hit_ratio;
         window.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
         window.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
         (void)cudaStreamSetAttribute(device.stream, cudaStreamAttributeAccessPolicyWindow,

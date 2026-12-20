@@ -6393,3 +6393,65 @@ finish 0.21 + refine 1.10 + select 0.06）+ GQA 34.0 + resolver/upload 1.2 ≈ *
 （C1 state8/slots49152 demand）、`k3_final_c1_262k.err`（C1 state1/slots65536）、
 `k3_c8_262k_mn64_s49152_ktile.{err,wave}`（KTILE 345.56s）、`k3_c1_ktile_diag.err`（coarse
 1.229）。本轮提交只含本文档 §172；源码 HEAD fbc47d283（KTILE env，默认 off）。
+
+## 171. 2026-12-20 13:40 追 L2 persisting set-aside 假设：env-gated KV L2 policy（off / setasides / hitRatio）→ 4k C8 全 batch 无 effect，假设不成立
+
+结论：§167 的 "weight 有效带宽只 ~485 GB/s（peak ~1 TB/s）" 曾怀疑是 `program_impl.cpp` 里
+`configure_kv_l2_residency` 把 **KV page pool 的 access-policy window** 设成
+`cudaLimitPersistingL2CacheSize = min(pool, max_persisting) = 51.9 MB`（4090 L2 72 MB）→ 正常权重流量
+只能用 ~20 MB。本轮给这个函数加 env-gated 控制（**只改 `program_impl.cpp`**；默认行为不变）：
+- `NINFER_KV_L2_POLICY_MODE=off`：不设 window，`cudaLimitPersistingL2CacheSize=0`，并打
+  `[kv-l2] policy=off (persisting limit 0, no access window)`；
+- `NINFER_L2_SET_ASIDE_MB=N`：覆盖 set-aside 大小（clamp 到 `[0, max_persisting]`；0 允许）；
+- `NINFER_KV_L2_HIT_RATIO=x`：覆盖 window `hitRatio`（clamp 0..1，默认 0.5）；
+- env 未设 = 原行为（set-aside=min(bytes,max_persisting)，hitRatio 0.5，persisting/streaming 属性不变）。
+  env 生效时打 `[kv-l2] set_aside_mb=N hit_ratio=R (env override)` / `[kv-l2] policy=off ...`。
+
+4k C8 A/B（frozen9=13:26:52 build；严格 recipe，slots49152，`NINFER_MOE_TOKEN_FAST=1`；clean
+`wave_plain`，看 wall / `[tphase]` 窗口 / `[stage]` gpu_span mean）：
+
+**先说测量：4k clean run 有双峰 batch 调度**——`[tphase]` 窗口 15-17 个（=每 round 都 batch8，
+wall 6.2-7.2 s） vs **31 个窗口**（一半的 batch，wall 7.7-8.8 s，`gpu_span` 看起来更"低"但总时间更长）。
+同一 env 两种都会出现，是运行时刻的调度/状态，不是 L2 policy。所以按 **full-batch（≤20 窗口）** 分组比。
+
+| arm | full-batch runs (wall s) | wall mean | gpu_span mean (ms) | small-batch runs |
+|---|---|---:|---:|---:|
+| old（默认） | 7.13 / 6.51 / 6.61 / 6.94 / 6.50 | **6.738** (n=5) | **19.21** | 3 次：7.73 / 7.94 / 8.77 |
+| `MODE=off` | 6.64 / 6.89 / 6.58 / 7.15 / 6.74 / 7.24 / 6.27 / 6.82 / 6.73 | **6.784** (n=9) | **18.98** | 0 次 |
+| `SET_ASIDE_MB=16` | 6.25 / 7.28 / 6.43 | 6.653 (n=3) | 18.19 | 2 次：8.24 / 8.14 |
+| `SET_ASIDE_MB=32` | 6.53 | — (n=1) | 17.91 | 1 次：7.74 |
+
+- **full-batch 下 old vs off vs sa16 的 wall/span 全在噪声里**（6.74/6.78/6.65 s；19.2/19.0/18.2 ms）：
+  把 51.9 MB set-aside 整个去掉（off → 72 MB 全给普通流量）也没有让 round 变快 → **权重流量不是被
+  KV L2 set-aside 饿死的**，485 GB/s 的 cap 不是 L2 capacity。**假设不成立**。
+- off 组 9/9 都是 full-batch、old 组 3/8 是 small-batch，看着像相关，但 small-batch 的 run 全集中在
+  时间轴前半段（old_2/old_4/old_6/sa16_1/sa32_1/sa16_2），后半段所有 arm 都 full-batch → 是时间
+  漂移而不是 env 效果，不能当收益。
+- `[kv-l2]` 日志确认 env 生效（off: `policy=off`；sa16: `set_aside_mb=16 hit_ratio=0.50`）。
+- hitRatio 只影响 51.9 MB set-aside 里 KV 的占比，set-aside 仍被保留；既然连 off 都无 effect，
+  hitRatio 只做了一次 sanity（NINFER_KV_L2_HIT_RATIO=0.25：log 打印 hit_ratio=0.25，1 run wall 7.19 s /
+  span 21.44，无改善、符合预期）。**没有跑 262k**（按 lead：4k 不明显就不跑）。
+- 默认门禁：build-win 13:36 之后的 exe（含本改动）24-id golden、PPL golden 通过（见 (2)）。
+
+### (1) 改动（仅 `src/models/common/text_arch/program/program_impl.cpp`）
+
+`configure_kv_l2_residency` 顶部读三个 static env（只读一次）：`policy_off`、`set_aside_mb`（-1=未设）、
+`hit_ratio`（默认 0.5）。`policy_off` → `cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0)` 后
+直接 return（不设 window）。`set_aside_mb>=0` 时把 `set_aside` 换成
+`min(mb*1MiB, max_persisting)`。window 的 `hitRatio` 用 `hit_ratio`。原本的
+`min(bytes,max_persisting)` 与 window 属性（Persisting/Streaming、两个 stream）完全保留。
+include += `<cstdio>/<cstdlib>/<cstring>`；env 生效时打印一行 `[kv-l2]`。
+**没有动** MoE/QSA kernel、decode/ffn 或其它文件。
+
+### (2) 门禁 / 复现
+
+- 默认 24-id golden / PPL golden（build-win 13:36 之后的 exe；见下）。
+- A/B：`wave_plain.py --name ab9_<arm>_<n> --lanes 8 --chars 4000 --max-new 128 --exe
+  .temp/moekern/frozen9/ninfer-serve.exe --env NINFER_QSA_STREAM_SLOTS=49152 --env
+  NINFER_TOKEN_PHASE=1 --env NINFER_STAGE_TIMING=1 --env NINFER_MOE_TOKEN_FAST=1
+  [--env NINFER_KV_L2_POLICY_MODE=off | --env NINFER_L2_SET_ASIDE_MB=16|32]`；
+  汇总 `python .temp/moekern/ab9_summary.py`（按 full-batch/small-batch 分组）。
+- 日志：`.temp/moekern/ab9_*.err|.wave`（约 24 个 run）；frozen9 exe；build_l2.log。
+- 遗留：L2 set-aside 假设否掉之后，485 GB/s 的 cap 仍未解（要 ncu 的 DRAM%/stall 计数器，§170 的
+  LaunchFailed 还在）；也可考虑 "cudaGridDependencySynchronize"/stream priority/其它 L2 hint。
+  另外 262k 的 KV 实际很大，set-aside 对 QSA 的作用本轮没测（4k 无收益所以没进 262k）。
