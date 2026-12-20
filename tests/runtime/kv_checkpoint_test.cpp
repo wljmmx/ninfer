@@ -262,6 +262,57 @@ using ninfer::core::decode_tier_checkpoint;
                                                 std::span<const CheckpointSpan>(bad_spans, 3));
         expect(!decode_tier_checkpoint(bad_blob).has_value(),
                "a PLE history length that disagrees with its bytes is refused");
+
+        // QSA per-state-slot tail: optional fourth span, same two-span compatibility rule.
+        auto with_tail = payload;
+        with_tail.qsa_tail = ninfer::core::TierQsaTailPayload{};
+        with_tail.qsa_tail->state_slot  = 1;
+        with_tail.qsa_tail->state_slots = 4;
+        with_tail.qsa_tail->bytes.assign(56, std::byte{0x33});
+        const auto tail_blob = encode_tier_checkpoint(with_tail);
+        expect(!tail_blob.empty(), "a QSA-tail tier payload encodes");
+        const auto tail_back = decode_tier_checkpoint(tail_blob);
+        expect(tail_back.has_value() && tail_back->qsa_tail.has_value(),
+               "a QSA-tail tier payload decodes its fourth span");
+        if (tail_back && tail_back->qsa_tail) {
+            expect(tail_back->qsa_tail->state_slot == 1 &&
+                       tail_back->qsa_tail->state_slots == 4,
+                   "the QSA tail slot metadata survives");
+            expect(tail_back->qsa_tail->bytes == with_tail.qsa_tail->bytes,
+                   "the QSA per-slot tail bytes survive");
+            expect(tail_back->ple.has_value(), "PLE and QSA tail can travel together");
+        }
+        expect(back.has_value() && !back->qsa_tail.has_value(),
+               "a payload without the QSA tail span still decodes (no tail)");
+        auto bad_tail = with_tail;
+        bad_tail.qsa_tail->state_slot = bad_tail.qsa_tail->state_slots;
+        expect(encode_tier_checkpoint(bad_tail).empty(),
+               "a QSA tail slot outside its slot count is not encoded");
+
+        // QSA page-major index planes: optional fifth span.
+        auto with_index = with_tail;
+        with_index.qsa_index = ninfer::core::TierQsaIndexPayload{};
+        with_index.qsa_index->pages      = 2;
+        with_index.qsa_index->page_bytes = 8;
+        with_index.qsa_index->bytes.assign(16, std::byte{0x44});
+        const auto index_blob = encode_tier_checkpoint(with_index);
+        expect(!index_blob.empty(), "a QSA-index tier payload encodes");
+        const auto index_back = decode_tier_checkpoint(index_blob);
+        expect(index_back.has_value() && index_back->qsa_index.has_value(),
+               "a QSA-index tier payload decodes its fifth span");
+        if (index_back && index_back->qsa_index) {
+            expect(index_back->qsa_index->pages == 2 &&
+                       index_back->qsa_index->page_bytes == 8,
+                   "the QSA index page geometry survives");
+            expect(index_back->qsa_index->bytes == with_index.qsa_index->bytes,
+                   "the QSA page-major index bytes survive");
+            expect(index_back->qsa_tail.has_value() && index_back->ple.has_value(),
+                   "PLE, QSA tail and QSA index can travel together");
+        }
+        auto bad_index = with_index;
+        bad_index.qsa_index->page_bytes = 7;
+        expect(encode_tier_checkpoint(bad_index).empty(),
+               "a QSA index block whose bytes do not close is not encoded");
     }
 
     // Q54: the third tier's own round trip, on the backend that needs no service. This is the

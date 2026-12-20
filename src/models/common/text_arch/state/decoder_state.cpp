@@ -325,6 +325,137 @@ void PagedKVCache::copy_qsa_tail_from(const void* source, cudaStream_t stream) {
     }
 }
 
+std::size_t PagedKVCache::qsa_tail_slot_bytes() const noexcept {
+    if (!qsa_) { return 0; }
+    const std::size_t slots = qsa_->spec.state_slots;
+    if (slots == 0) { return 0; }
+    std::size_t total = 0;
+    const std::size_t layers = std::min(qsa_tail_keys_.size(), qsa_tail_rope_.size());
+    for (std::size_t layer = 0; layer < layers; ++layer) {
+        for (const Tensor* tensor : {&qsa_tail_keys_[layer], &qsa_tail_rope_[layer]}) {
+            total = qsa_tail_aligned(total + tensor->bytes() / slots);
+        }
+    }
+    return total;
+}
+
+void PagedKVCache::copy_qsa_tail_slot_to(std::int32_t slot, void* destination,
+                                         cudaStream_t stream) const {
+    if (!qsa_ || slot < 0 || static_cast<std::uint32_t>(slot) >= qsa_->spec.state_slots) {
+        throw std::out_of_range("QSA tail slot is outside the state-slot range");
+    }
+    const std::size_t slots = qsa_->spec.state_slots;
+    auto* out = static_cast<std::byte*>(destination);
+    std::size_t offset = 0;
+    const std::size_t layers = std::min(qsa_tail_keys_.size(), qsa_tail_rope_.size());
+    for (std::size_t layer = 0; layer < layers; ++layer) {
+        for (const Tensor* tensor : {&qsa_tail_keys_[layer], &qsa_tail_rope_[layer]}) {
+            const std::size_t piece  = tensor->bytes() / slots;
+            const auto* source_slice = static_cast<const std::byte*>(tensor->data) +
+                                       static_cast<std::size_t>(slot) * piece;
+            const cudaError_t status = cudaMemcpyAsync(out + offset, source_slice, piece,
+                                                       cudaMemcpyDeviceToHost, stream);
+            if (status != cudaSuccess) {
+                throw std::runtime_error(std::string("QSA tail slot snapshot copy failed: ") +
+                                         cudaGetErrorString(status));
+            }
+            offset = qsa_tail_aligned(offset + piece);
+        }
+    }
+}
+
+void PagedKVCache::copy_qsa_tail_slot_from(std::int32_t slot, const void* source,
+                                           cudaStream_t stream) {
+    if (!qsa_ || slot < 0 || static_cast<std::uint32_t>(slot) >= qsa_->spec.state_slots) {
+        throw std::out_of_range("QSA tail slot is outside the state-slot range");
+    }
+    const std::size_t slots = qsa_->spec.state_slots;
+    const auto* in = static_cast<const std::byte*>(source);
+    std::size_t offset = 0;
+    const std::size_t layers = std::min(qsa_tail_keys_.size(), qsa_tail_rope_.size());
+    for (std::size_t layer = 0; layer < layers; ++layer) {
+        for (const Tensor* tensor : {&qsa_tail_keys_[layer], &qsa_tail_rope_[layer]}) {
+            const std::size_t piece = tensor->bytes() / slots;
+            auto* destination_slice = static_cast<std::byte*>(tensor->data) +
+                                      static_cast<std::size_t>(slot) * piece;
+            const cudaError_t status = cudaMemcpyAsync(destination_slice, in + offset, piece,
+                                                       cudaMemcpyHostToDevice, stream);
+            if (status != cudaSuccess) {
+                throw std::runtime_error(std::string("QSA tail slot restore copy failed: ") +
+                                         cudaGetErrorString(status));
+            }
+            offset = qsa_tail_aligned(offset + piece);
+        }
+    }
+}
+
+std::size_t PagedKVCache::qsa_index_page_bytes() const noexcept {
+    std::size_t total = 0;
+    for (const Tensor& tensor : qsa_index_) {
+        if (tensor.ne[3] <= 0) { return 0; }
+        total += tensor.bytes() / static_cast<std::size_t>(tensor.ne[3]);
+    }
+    return total;
+}
+
+void PagedKVCache::copy_qsa_index_pages_to(std::span<const std::int32_t> pages, void* destination,
+                                           cudaStream_t stream) const {
+    if (qsa_index_.empty()) {
+        throw std::logic_error("QSA index-page export needs page-major index planes");
+    }
+    auto* out = static_cast<std::byte*>(destination);
+    const std::size_t per_page = qsa_index_page_bytes();
+    for (std::size_t index = 0; index < pages.size(); ++index) {
+        std::size_t offset = 0;
+        for (const Tensor& tensor : qsa_index_) {
+            const std::size_t page_bytes = tensor.bytes() / static_cast<std::size_t>(tensor.ne[3]);
+            const std::int32_t page = pages[index];
+            if (page < 0 || page >= tensor.ne[3]) {
+                throw std::out_of_range("QSA index page is outside the physical page pool");
+            }
+            const auto* source = static_cast<const std::byte*>(tensor.data) +
+                                 static_cast<std::size_t>(page) * page_bytes;
+            const cudaError_t status =
+                cudaMemcpyAsync(out + index * per_page + offset, source, page_bytes,
+                                cudaMemcpyDeviceToHost, stream);
+            if (status != cudaSuccess) {
+                throw std::runtime_error(std::string("QSA index page snapshot copy failed: ") +
+                                         cudaGetErrorString(status));
+            }
+            offset += page_bytes;
+        }
+    }
+}
+
+void PagedKVCache::copy_qsa_index_pages_from(std::span<const std::int32_t> pages,
+                                             const void* source, cudaStream_t stream) {
+    if (qsa_index_.empty()) {
+        throw std::logic_error("QSA index-page import needs page-major index planes");
+    }
+    const auto* in = static_cast<const std::byte*>(source);
+    const std::size_t per_page = qsa_index_page_bytes();
+    for (std::size_t index = 0; index < pages.size(); ++index) {
+        std::size_t offset = 0;
+        for (const Tensor& tensor : qsa_index_) {
+            const std::size_t page_bytes = tensor.bytes() / static_cast<std::size_t>(tensor.ne[3]);
+            const std::int32_t page = pages[index];
+            if (page < 0 || page >= tensor.ne[3]) {
+                throw std::out_of_range("QSA index page is outside the physical page pool");
+            }
+            auto* destination = static_cast<std::byte*>(tensor.data) +
+                                static_cast<std::size_t>(page) * page_bytes;
+            const cudaError_t status =
+                cudaMemcpyAsync(destination, in + index * per_page + offset, page_bytes,
+                                cudaMemcpyHostToDevice, stream);
+            if (status != cudaSuccess) {
+                throw std::runtime_error(std::string("QSA index page restore copy failed: ") +
+                                         cudaGetErrorString(status));
+            }
+            offset += page_bytes;
+        }
+    }
+}
+
 Tensor PagedKVCache::qsa_decode_columns(std::int32_t batch) const {
     if (!qsa_ || batch <= 0 || batch > qsa_decode_columns_.ne[0]) {
         throw std::out_of_range("QSA decode columns slice is outside the pool");

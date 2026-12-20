@@ -1033,6 +1033,22 @@ std::optional<TierSource> ProgramImpl::tier_open(const RequestBasePlan& base, st
     // written before this option) is a miss, never a half-restored prefix.
     const bool ple_model    = ple != nullptr && ple->present();
     const bool ple_payloads = tier_ple_payload_enabled();
+    const bool qsa_sidecars = tier_ple_payload_enabled();
+    const std::size_t qsa_tail_slot_bytes = decoder->text_kv.qsa_tail_slot_bytes();
+    const bool qsa_model = qsa_sidecars && qsa_tail_slot_bytes != 0;
+    const std::size_t qsa_index_page_bytes = decoder->text_kv.qsa_index_page_bytes();
+    const bool qsa_index_model = qsa_sidecars && qsa_index_page_bytes != 0;
+    // Streamed QSA (max_context >= 128k in auto) keeps no page-major index planes; its index lives
+    // in the host-tier window with a per-step residency map and slot payloads that this payload
+    // does not carry. A restored streamed context would hit the wrong indexer state, so refuse it
+    // here instead of claiming a hit. The non-streamed path (page-major index planes above) is the
+    // only one the tier can currently restore correctly.
+    if (qsa_sidecars && qsa_tail_slot_bytes != 0 && qsa_index_page_bytes == 0) {
+        if (error != nullptr) {
+            *error = "streamed QSA has no page-major index planes; tier restore is not supported";
+        }
+        return std::nullopt;
+    }
     if (ple_model && !ple_payloads) {
         if (error != nullptr) {
             *error = "PLE history is not part of the third-tier payload (NINFER_TIER_PLE=1 enables it)";
@@ -1084,6 +1100,63 @@ std::optional<TierSource> ProgramImpl::tier_open(const RequestBasePlan& base, st
                          kv.frontier);
             std::fflush(stderr);
             return std::nullopt;
+        }
+        if (qsa_model && state.qsa_tail.size() != qsa_tail_slot_bytes) {
+            // QSA tail is outside StateImage and is keyed by the physical state slot; a payload
+            // without it (pre-QsaTail entry) would restore KV/state/PLE with a stale indexer tail.
+            std::fprintf(stderr,
+                         "[kvt] declined: payload carries no QSA per-slot tail (frontier=%u, "
+                         "need %zu B, have %zu B) - prefill cold\n",
+                         kv.frontier, qsa_tail_slot_bytes, state.qsa_tail.size());
+            std::fflush(stderr);
+            return std::nullopt;
+        }
+        if (qsa_sidecars && !qsa_model && !state.qsa_tail.empty()) {
+            std::fprintf(stderr,
+                         "[kvt] declined: payload carries a QSA tail for a model without QSA "
+                         "(frontier=%u)\n",
+                         kv.frontier);
+            std::fflush(stderr);
+            return std::nullopt;
+        }
+        if (qsa_index_model &&
+            (kv.qsa_index_pages != kv.page_count || kv.qsa_index.size() !=
+                 qsa_index_page_bytes * static_cast<std::size_t>(kv.page_count))) {
+            // Non-streamed QSA's page-major index planes are their own tensors, not part of the
+            // page payload. A pre-QsaIndex payload has the KV pages but none of those planes;
+            // restoring it would skip prefill with an empty indexer.
+            std::fprintf(stderr,
+                         "[kvt] declined: payload carries no QSA index planes (frontier=%u, "
+                         "%u page(s), have %zu B, need %zu B) - prefill cold\n",
+                         kv.frontier, kv.page_count, kv.qsa_index.size(),
+                         qsa_index_page_bytes * static_cast<std::size_t>(kv.page_count));
+            std::fflush(stderr);
+            return std::nullopt;
+        }
+        if (qsa_sidecars && !qsa_index_model &&
+            (!kv.qsa_index.empty() || kv.qsa_index_pages != 0)) {
+            std::fprintf(stderr,
+                         "[kvt] declined: payload carries QSA index planes for a model without "
+                         "page-major QSA index (frontier=%u)\n",
+                         kv.frontier);
+            std::fflush(stderr);
+            return std::nullopt;
+        }
+        if (std::getenv("NINFER_TIER_HASH_PROBE") != nullptr) {
+            const auto hash_of = [](const std::vector<std::byte>& bytes) {
+                return core::tier_hash_bytes(
+                    std::span<const std::byte>(bytes.data(), bytes.size()));
+            };
+            const std::uint64_t ple_hash =
+                state.ple ? hash_of(state.ple->history) : 0ULL;
+            std::fprintf(stderr,
+                         "[tier-hash] load frontier=%u kv=%016llx state=%016llx "
+                         "qsa=%016llx/%zu qsa_index=%016llx/%zu ple=%016llx/%zu\n",
+                         kv.frontier, hash_of(kv.kv_bytes), hash_of(state.bytes),
+                         hash_of(state.qsa_tail), state.qsa_tail.size(),
+                         hash_of(kv.qsa_index), kv.qsa_index.size(), ple_hash,
+                         state.ple ? state.ple->history.size() : 0U);
+            std::fflush(stderr);
         }
         if (expected_frontier != 0 && kv.frontier != expected_frontier) {
             // The index entry and the block it names disagree: the note is stale (the block was
@@ -1159,9 +1232,31 @@ std::optional<TierSource> ProgramImpl::tier_open(const RequestBasePlan& base, st
             // the destination lane's PLE slot before the first forward pass.
             source->ple = state.ple;
         }
-        std::fprintf(stderr, "[kvt] reopened key=%016llx/%u frontier=%u pages=%u bytes=%zu%s\n",
+        if (qsa_model) {
+            source->qsa_tail = std::move(state.qsa_tail);
+        }
+        if (qsa_index_model) {
+            // The imported KV pages are brand-new physical pages: the page-major QSA index planes
+            // travel in the payload in logical page order, so map each logical page to the
+            // physical page the import gave it and write the plane there.
+            std::vector<std::int32_t> physical;
+            physical.reserve(kv.page_count);
+            for (std::uint32_t index = 0; index < kv.page_count; ++index) {
+                const auto logical = text_kv_addresses->logical_page(*source->text, index);
+                physical.push_back(text_kv_pages->physical_pool().page_index(
+                    text_kv_pages->physical(logical)));
+            }
+            decoder->text_kv.copy_qsa_index_pages_from(physical, kv.qsa_index.data(),
+                                                      device.transfer_stream);
+            if (cudaStreamSynchronize(device.transfer_stream) != cudaSuccess) {
+                throw std::runtime_error("tier QSA index restore copy failed");
+            }
+        }
+        std::fprintf(stderr,
+                     "[kvt] reopened key=%016llx/%u frontier=%u pages=%u bytes=%zu%s%s%s\n",
                      static_cast<unsigned long long>(key.hash), key.tokens, kv.frontier,
-                     kv.page_count, kv.kv_bytes.size(), ple_model ? " ple=1" : "");
+                     kv.page_count, kv.kv_bytes.size(), ple_model ? " ple=1" : "",
+                     qsa_model ? " qsa_tail=1" : "", qsa_index_model ? " qsa_index=1" : "");
         std::fflush(stderr);
         return source;
     };

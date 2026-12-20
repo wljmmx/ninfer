@@ -7954,3 +7954,97 @@ DiskKvTier（`NINFER_KV_TIER_DIR`）双进程 store→restore 测试。得三件
 - 辅助：`kv_reuse_test.py`（本地 checkpoint 复用 + `NINFER_TIER_PLE_PROBE=1` 对照，
   `kv_20k_ch2048_pleprobe.err`：local import `from_tier=0 ... tail=1132,13 ... readback_equal=1`）。
 - 24-id/PPL 门禁输出：`.temp/stability_ttft/k3_gates_tier_ple.txt`。
+
+## 190. 2026-12-20 23:22 Qwen4 tier restore 修好：缺的不是 QSA tail，而是 **QSA page-major index planes**（+QSA per-slot tail）；`NINFER_TIER_PLE` 下 C2/32768 restore 输出回到 cold `OK`，默认仍 off
+
+§188 的 blocker（tier restore 输出 `Recorded 1-251…` 尾错）在 `90415a8e2` 上逐项加状态定位。顺序是：
+加 QSA tail（按 state slot）→ 仍错；再加 **QSA page-major index planes** → **对**。
+所以这次的关键缺失是 index plane（tail 也补上了，属于 QSA 的第二个外部状态）。
+
+### 根因与验证（q4native，C2/32768/chunk2048，prompt 6015，frontier 6008，94 pages）
+
+- 只加 PLE（§188）：restore `Recorded 1-251`（8 tok），store/off `OK`。
+- + QSA tail slot（7840 B = 10 indexed layers × (128×3×2 keys + 3×4 rope)）→ 仍 `Recorded 1-251`。
+- + QSA index planes（3,850,240 B = 94 pages × 40,960 B/page，10 layers × 128×16×2）→ restore `OK`
+  （2 tok, `stop token`），连续两次请求都 `OK`，与 store/off 完全一致。
+- 证据（`NINFER_TIER_HASH_PROBE=1`，同一次 tier file 的 store vs load，逐项一致）：
+  ```
+  [tier-hash] store frontier=6008 kv=63ce03cfe562e47f state=3869c4aec994c777 qsa=73e2886439be7303/7840 qsa_index=afc699425689ea42/3850240 ple=0a6979521d01aa23/147456
+  [tier-hash] load  frontier=6008 kv=63ce03cfe562e47f state=3869c4aec994c777 qsa=73e2886439be7303/7840 qsa_index=afc699425689ea42/3850240 ple=0a6979521d01aa23/147456
+  ```
+  `[kvt] reopened ... frontier=6008 pages=94 ... ple=1 qsa_tail=1 qsa_index=1`；
+  `[tier-qsa] restore lane=0 state_slot=0 bytes=7840 readback_equal=1`（第二个请求
+  `state_slot=1`、同样 equal —— 写入的是导入 image 临时拿到的 pending slot，不是导出时的 0）。
+  TTFT **320 / 329 ms**（cache 6008, 99.9%, checkpoint；cold 2.5 s）；不设 env 仍
+  `[kvt] declined: PLE history is not part ...` → cache 0、冷 prefill、`OK`。
+- 为何 local reuse 之前就好：同进程 checkpoint 复用沿用原 physical state slot，QSA tail 仍在，
+  且 KV 页的 index plane 还是那些物理页；跨进程 tier import 拿到新物理 page/slot，两个平面都
+  没被 payload 搬，所以 KV+StateImage+PLE 全对仍错。**非 PLE 对照** qwen3_8_27b_v3 之前已 OK。
+
+### 实现（都随 `NINFER_TIER_PLE`，默认 off）
+
+- `decoder_state.h/.cpp`（`PagedKVCache`）：
+  - `qsa_tail_slot_bytes()` + `copy_qsa_tail_slot_to/from(slot, dst, stream)`：单 state slot 的
+    QSA tail，逐 layer keys→rope、16 B 对齐（与 all-slot 相同顺序），只碰每个
+    `[..,state_slots]` tensor 的该 slot 切片；`qsa_state_slots()`；
+  - `qsa_index_page_bytes()` + `copy_qsa_index_pages_to/from(pages, dst, stream)`：page-major
+    index plane 按物理 page list 搬运（每 page = 所有 indexed layer 的 block），D2H/H2D；
+    streamed QSA 没有 page-major index tensors → bytes 0。
+- `program.h`：`CheckpointExport` 加 `qsa_index` / `qsa_index_pages`；`CheckpointStateExport`
+  加 `qsa_tail` / `qsa_tail_slot` / `qsa_tail_slots`（§188 的 PLE 字段之后）。
+  `checkpoint_export.cpp`：`export_checkpoint` 末尾在 gate on 且该 checkpoint 所有页仍有 Device
+  replica 时，把 `text_kv_addresses` 逻辑页序的 physical page index 列表交给
+  `copy_qsa_index_pages_to`；任一页无 Device 副本则 `qsa_index` 空（tier reader 会 decline）。
+  `checkpoint_state_export.cpp`：`export_state` 在 gate on 且 `state_store->device_resident`
+  时按 `physical_slot(record.state)` 导出该 slot 的 `qsa_tail`（host-only state 不猜）。
+- `core/kv_checkpoint_blob.h`：`QsaTail=4`、`QsaIndex=5` 两个可选 span，**version 仍 3**；
+  `core/tier_checkpoint_payload.h`：`TierQsaTailPayload{state_slot,state_slots,bytes}`、
+  `TierQsaIndexPayload{pages,page_bytes,bytes}`；blob span 头：
+  tail 16 B `[u32 slot][u32 slots][u32 bytes][u32 0]`；index 16 B
+  `[u32 pages][u32 page_bytes][u32 0][u32 0]`；2–5 span 均可解（2-span 旧块照旧；
+  缺 sidecar 的旧块在 QSA/PLE 模型上按 miss；非法的 slot/page 几何或截断拒绝 encode/decode）。
+- `checkpoint_tier_adapter.h`：搬运/回读比较两对新字段；`tier_source.h`：`TierSource::qsa_tail`。
+- `program_impl.cpp`（`tier_open`）：
+  - `qsa_sidecars = tier_ple_payload_enabled()`；`qsa_model = qsa_sidecars && qsa_tail_slot_bytes!=0`；
+    `qsa_index_model = qsa_sidecars && qsa_index_page_bytes!=0`。**env 关时这些检查不生效**（默认
+    路径不变；非 PLE QSA 模型旧行为也不动）。
+  - 命中后：`qsa_model` 要求 `state.qsa_tail.size()==qsa_tail_slot_bytes`，`qsa_index_model`
+    要求 `kv.qsa_index_pages==page_count && kv.qsa_index.size()==page_bytes*page_count`，缺则
+    `declined: payload carries no QSA ...`；反向（模型没有但 payload 带了）也 decline。
+  - 导入成功后：按导入后 `text_kv_addresses->logical_page` → `text_kv_pages->physical` →
+    `physical_pool().page_index` 的**新物理 page** 列表，`copy_qsa_index_pages_from` 写
+    page-major index（H2D 到 transfer_stream 后同步）；tail 留在 `source->qsa_tail`。
+  - **streamed QSA guard**：`qsa_sidecars && qsa_tail_slot_bytes!=0 && qsa_index_page_bytes==0`
+    → 设 error `streamed QSA has no page-major index planes; tier restore is not supported` 并
+    return nullopt。262k/auto 的 streamed QSA 还带 stream map/slot payloads，本轮 payload 没有，
+    所以明确拒绝，不假装命中。C2/32768 非 streamed 才是本次验证通过的范围。
+- `transactions/binding.cpp`：`host_state` 分支里 `begin_host_to_device` 之后（同一
+  `device.transfer_stream`、随后 `context_completion_.record(transfer_stream)` 覆盖到）若
+  `tx.tier->qsa_tail` 非空：`state_store->pending_physical_slot(*tx.reserved_state)` 取正在
+  H2D 的目标 slot（`device_slot` 尚未 publish），校验 size 后 `copy_qsa_tail_slot_from(slot,
+  data, transfer_stream)`，立即完成（copy 在事件前入队；host 缓冲在 `tx.tier` 里活到事务结束）。
+  `state_store.h` 新 `pending_physical_slot(handle)`（有 device_slot 用它，否则 pending，否则抛）。
+  `core/paged_kv_cache.h` 新公有 `DeviceKVPagePool::page_index(handle)`（原 `physical_index` 是
+  private；QSA index tensor 按这个 physical index 寻址）。`NINFER_TIER_PLE_PROBE` 下还
+  `copy_qsa_tail_slot_to` 回读打印 `[tier-qsa] ... readback_equal=1`。
+- `transactions/capture.cpp`：store 侧 `[tier-hash] store` 加 `qsa_index=.../...` 与 qsa/ple
+  五项 hash（`core::tier_hash_bytes` FNV-1a）。
+- 单测 `tests/runtime/kv_checkpoint_test.cpp`：新增 QSA tail 与 QSA index 的 span roundtrip、
+  slot/page 几何、与 PLE 同存、2-span 旧块无 tail 可解、非法几何 encode 拒绝。build/run →
+  全部 `ok`，`ALL OK`。
+
+### 门禁 / 状态
+
+- 最终 build 后（`build_qsaindex4.log`）默认 noenv `k3_gates.py all`：24-id golden
+  `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`；
+  PPL golden `1441 0.161607 1.175399`（`.temp/stability_ttft/k3_gates_qsa_tier_final.txt`）。
+  未跑 4k64/C8 4k24 hash gates。
+- **`NINFER_TIER_PLE` 仍默认 off**；QSA 的 export 与 tier_open 检查全在该 gate 内，不设 env 时
+  payload/默认数值路径不变（最终门禁即此 build）。按 lead 指示，默认值/console 是否启用留待
+  lead 评审，本轮不翻。真实 LMCache `CachedCheckpoint` 仍未接 PLE/QSA 字段（后续评估）。
+- 复现：`python .temp/qsa_stream/bench_mutex.py python .temp/stability_ttft/tier_ple_test.py
+  --tag tier --tier <...\tier_ple_dir>`；结果 `tier.json`
+  `[('store','OK'),('restore','OK'),('restore2','OK'),('off','OK')]`，
+  `[tierple] restored content equal: True`。日志 `tier_tier_store.err` / `tier_tier_restore.err`
+  / `tier_tier_off.err`（TAG 前缀由 `--tag` 定）；hash probe 与 qsa readback 行见上。
+  附带：`NINFER_TIER_HASH_PROBE` 同时覆盖 store 与 load 的 KV/StateImage/QSA tail/QSA index/PLE。

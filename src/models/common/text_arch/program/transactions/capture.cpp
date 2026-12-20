@@ -498,6 +498,22 @@ void ProgramImpl::publish_capture(ContextTransaction& tx) {
                                  request.base->prompt->token_ids.size());
                     std::fflush(stderr);
                 }
+                if (std::getenv("NINFER_TIER_HASH_PROBE") != nullptr) {
+                    const auto hash_of = [](const std::vector<std::byte>& bytes) {
+                        return core::tier_hash_bytes(
+                            std::span<const std::byte>(bytes.data(), bytes.size()));
+                    };
+                    const std::uint64_t ple_hash =
+                        state_export->ple ? hash_of(state_export->ple->history) : 0ULL;
+                    std::fprintf(stderr,
+                                 "[tier-hash] store frontier=%u kv=%016llx state=%016llx "
+                                 "qsa=%016llx/%zu qsa_index=%016llx/%zu ple=%016llx/%zu\n",
+                                 kv->frontier, hash_of(kv->kv_bytes), hash_of(state_export->bytes),
+                                 hash_of(state_export->qsa_tail), state_export->qsa_tail.size(),
+                                 hash_of(kv->qsa_index), kv->qsa_index.size(), ple_hash,
+                                 state_export->ple ? state_export->ple->history.size() : 0U);
+                    std::fflush(stderr);
+                }
                 if (tier_store_export(*kv_tier, key, *kv, *state_export)) {
                     std::fprintf(stderr,
                                  "[kvt] stored key=%016llx/%u frontier=%u pages=%u bytes=%zu\n",

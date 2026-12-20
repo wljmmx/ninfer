@@ -21,6 +21,7 @@
 
 #include "core/kv_checkpoint_blob.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -37,6 +38,24 @@ struct TierPlePayload {
     std::int32_t tail[2] = {0, 0};
     bool started         = false;
     bool valid           = false;
+};
+
+// QSA keeps a per-state-slot tail (raw indexer keys + first RoPE) outside StateImage. One
+// checkpoint carries the tail of the slot its state image occupied when captured; on restore the
+// bytes are written to whichever physical slot the imported image lands in. `state_slot` /
+// `state_slots` are informational (source slot and source pool width, used for validation).
+struct TierQsaTailPayload {
+    std::uint32_t state_slot  = 0;
+    std::uint32_t state_slots = 0;
+    std::vector<std::byte> bytes;
+};
+
+// QSA page-major index planes: one block of all indexed layers per logical KV page, in the page
+// order of `kv`. `pages` is the page count the bytes describe and `page_bytes` the bytes per page.
+struct TierQsaIndexPayload {
+    std::uint32_t pages      = 0;
+    std::uint32_t page_bytes = 0;
+    std::vector<std::byte> bytes;
 };
 
 // One checkpoint as the tier stores it: the KV run plus the recurrent state it was captured with.
@@ -64,10 +83,27 @@ struct TierCheckpointPayload {
     // encoder writes the span only when this is set. 16-byte little-endian header:
     // [u32 history_bytes][i32 tail0][i32 tail1][u32 flags: 1=started, 2=valid] then the history.
     std::optional<TierPlePayload> ple;
+    // Optional fourth span. 16-byte header [u32 state_slot][u32 state_slots][u32 bytes][u32 0] +
+    // the per-slot tail bytes (PagedKVCache::qsa_tail_slot_bytes()).
+    std::optional<TierQsaTailPayload> qsa_tail;
+    // Optional fifth span. 16-byte header [u32 pages][u32 page_bytes][u32 0][u32 0] + index plane
+    // blocks in the KV run's logical page order.
+    std::optional<TierQsaIndexPayload> qsa_index;
 };
 
 // 8 (image_bytes) + 8 * 4 (layers, five shape ints, the dflash flag, valid_tokens).
 inline constexpr std::size_t kStateHeaderBytes = 8 + 4 * 8;
+
+// Diagnostic (NINFER_TIER_HASH_PROBE): the same 64-bit FNV-1a the state dumps use, so a stored
+// payload and the reopened one can be compared piece by piece (KV, StateImage, QSA tail, PLE).
+[[nodiscard]] inline std::uint64_t tier_hash_bytes(std::span<const std::byte> bytes) noexcept {
+    std::uint64_t hash = 1469598103934665603ULL;
+    for (const auto value : bytes) {
+        hash ^= static_cast<std::uint64_t>(static_cast<unsigned char>(value));
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
 
 [[nodiscard]] inline std::vector<std::byte>
 encode_tier_checkpoint(const TierCheckpointPayload& payload) {
@@ -100,7 +136,37 @@ encode_tier_checkpoint(const TierCheckpointPayload& payload) {
         ple.insert(ple.end(), payload.ple->history.begin(), payload.ple->history.end());
     }
 
-    const CheckpointSpan spans[3] = {
+    std::vector<std::byte> qsa;
+    if (payload.qsa_tail) {
+        const auto& tail = *payload.qsa_tail;
+        if (tail.bytes.empty() || tail.bytes.size() > 0xFFFFFFFFu || tail.state_slots == 0 ||
+            tail.state_slot >= tail.state_slots) {
+            return {};
+        }
+        qsa.reserve(16 + tail.bytes.size());
+        detail::put_u32(qsa, tail.state_slot);
+        detail::put_u32(qsa, tail.state_slots);
+        detail::put_u32(qsa, static_cast<std::uint32_t>(tail.bytes.size()));
+        detail::put_u32(qsa, 0U);
+        qsa.insert(qsa.end(), tail.bytes.begin(), tail.bytes.end());
+    }
+
+    std::vector<std::byte> qsa_index;
+    if (payload.qsa_index) {
+        const auto& index = *payload.qsa_index;
+        if (index.pages == 0 || index.page_bytes == 0 ||
+            static_cast<std::size_t>(index.pages) * index.page_bytes != index.bytes.size()) {
+            return {};
+        }
+        qsa_index.reserve(16 + index.bytes.size());
+        detail::put_u32(qsa_index, index.pages);
+        detail::put_u32(qsa_index, index.page_bytes);
+        detail::put_u32(qsa_index, 0U);
+        detail::put_u32(qsa_index, 0U);
+        qsa_index.insert(qsa_index.end(), index.bytes.begin(), index.bytes.end());
+    }
+
+    const CheckpointSpan spans[5] = {
         CheckpointSpan{CheckpointSpanTag::KvPages,
                        std::span<const std::byte>(payload.kv.data(), payload.kv.size()),
                        static_cast<std::uint32_t>(payload.page_bytes), payload.page_count},
@@ -108,18 +174,30 @@ encode_tier_checkpoint(const TierCheckpointPayload& payload) {
                        std::span<const std::byte>(state.data(), state.size()), 0, 0},
         CheckpointSpan{CheckpointSpanTag::PleState,
                        std::span<const std::byte>(ple.data(), ple.size()), 0, 0},
+        CheckpointSpan{CheckpointSpanTag::QsaTail,
+                       std::span<const std::byte>(qsa.data(), qsa.size()), 0, 0},
+        CheckpointSpan{CheckpointSpanTag::QsaIndex,
+                       std::span<const std::byte>(qsa_index.data(), qsa_index.size()), 0, 0},
     };
+    // Keep the fixed order and close the gap when one optional span is absent.
+    std::array<CheckpointSpan, 5> ordered{spans[0], spans[1], spans[2], spans[3], spans[4]};
+    std::size_t count = 2;
+    if (payload.ple) { ordered[count++] = spans[2]; }
+    if (payload.qsa_tail) { ordered[count++] = spans[3]; }
+    if (payload.qsa_index) { ordered[count++] = spans[4]; }
     return encode_checkpoint(payload.frontier,
-                             std::span<const CheckpointSpan>(spans, payload.ple ? 3 : 2));
+                             std::span<const CheckpointSpan>(ordered.data(), count));
 }
 
 [[nodiscard]] inline std::optional<TierCheckpointPayload>
 decode_tier_checkpoint(std::span<const std::byte> blob) {
     const auto view = decode_checkpoint(blob);
-    if (!view || view->spans.size() < 2 || view->spans.size() > 3) { return std::nullopt; }
-    const CheckpointSpan* kv    = nullptr;
-    const CheckpointSpan* state = nullptr;
-    const CheckpointSpan* ple   = nullptr;
+    if (!view || view->spans.size() < 2 || view->spans.size() > 5) { return std::nullopt; }
+    const CheckpointSpan* kv        = nullptr;
+    const CheckpointSpan* state     = nullptr;
+    const CheckpointSpan* ple       = nullptr;
+    const CheckpointSpan* qsa       = nullptr;
+    const CheckpointSpan* qsa_index = nullptr;
     for (const auto& span : view->spans) {
         if (span.tag == CheckpointSpanTag::KvPages) {
             if (kv != nullptr) { return std::nullopt; }
@@ -130,6 +208,12 @@ decode_tier_checkpoint(std::span<const std::byte> blob) {
         } else if (span.tag == CheckpointSpanTag::PleState) {
             if (ple != nullptr) { return std::nullopt; }
             ple = &span;
+        } else if (span.tag == CheckpointSpanTag::QsaTail) {
+            if (qsa != nullptr) { return std::nullopt; }
+            qsa = &span;
+        } else if (span.tag == CheckpointSpanTag::QsaIndex) {
+            if (qsa_index != nullptr) { return std::nullopt; }
+            qsa_index = &span;
         } else {
             // An unknown span is not something a reader can safely ignore: it is part of the
             // content digest and its bytes are already validated, but its meaning is not.
@@ -188,6 +272,40 @@ decode_tier_checkpoint(std::span<const std::byte> blob) {
         // than to throw from the PLE stage during binding.
         if (!snapshot.valid) { return std::nullopt; }
         out.ple = std::move(snapshot);
+    }
+    if (qsa != nullptr) {
+        // [u32 state_slot][u32 state_slots][u32 bytes][u32 0] + the per-slot tail bytes.
+        if (qsa->bytes.size() < 16) { return std::nullopt; }
+        const auto* qh = qsa->bytes.data();
+        TierQsaTailPayload tail;
+        tail.state_slot  = detail::get_u32(qh);
+        tail.state_slots = detail::get_u32(qh + 4);
+        const auto bytes = detail::get_u32(qh + 8);
+        if (detail::get_u32(qh + 12) != 0U) { return std::nullopt; }
+        if (static_cast<std::size_t>(bytes) != qsa->bytes.size() - 16) { return std::nullopt; }
+        if (bytes == 0 || tail.state_slots == 0 || tail.state_slot >= tail.state_slots) {
+            return std::nullopt;
+        }
+        tail.bytes.assign(qsa->bytes.begin() + 16, qsa->bytes.end());
+        out.qsa_tail = std::move(tail);
+    }
+    if (qsa_index != nullptr) {
+        // [u32 pages][u32 page_bytes][u32 0][u32 0] + the page-major index plane blocks.
+        if (qsa_index->bytes.size() < 16) { return std::nullopt; }
+        const auto* qh = qsa_index->bytes.data();
+        TierQsaIndexPayload index;
+        index.pages      = detail::get_u32(qh);
+        index.page_bytes = detail::get_u32(qh + 4);
+        if (detail::get_u32(qh + 8) != 0U || detail::get_u32(qh + 12) != 0U) {
+            return std::nullopt;
+        }
+        if (index.pages == 0 || index.page_bytes == 0 ||
+            static_cast<std::size_t>(index.pages) * index.page_bytes !=
+                qsa_index->bytes.size() - 16) {
+            return std::nullopt;
+        }
+        index.bytes.assign(qsa_index->bytes.begin() + 16, qsa_index->bytes.end());
+        out.qsa_index = std::move(index);
     }
     return out;
 }

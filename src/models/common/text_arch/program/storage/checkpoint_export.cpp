@@ -97,6 +97,35 @@ std::optional<CheckpointExport> ProgramImpl::export_checkpoint(CheckpointHandle 
         if (!copied) { return std::nullopt; }  // no replica at all: refuse rather than emit a hole
         out.epochs.push_back(text_kv_pages->content_epoch(page));
     }
+    // QSA's page-major index planes live in their own tensors (not in the page payload). Export
+    // them in the same logical page order when every page still has a Device replica to read from.
+    // A page without one leaves the qsa_index empty: the tier reader then declines the payload.
+    const std::size_t qsa_page_bytes =
+        tier_ple_payload_enabled() ? decoder->text_kv.qsa_index_page_bytes() : 0;
+    if (qsa_page_bytes != 0) {
+        std::vector<std::int32_t> physical;
+        physical.reserve(pages);
+        bool all_resident = true;
+        for (std::uint32_t index = 0; index < pages; ++index) {
+            const LogicalKVPageHandle page = text_kv_addresses->logical_page(address, index);
+            if (!text_kv_pages->device_resident(page)) {
+                all_resident = false;
+                break;
+            }
+            physical.push_back(text_kv_pages->physical_pool().page_index(
+                text_kv_pages->physical(page)));
+        }
+        if (all_resident) {
+            out.qsa_index.resize(qsa_page_bytes * static_cast<std::size_t>(pages));
+            decoder->text_kv.copy_qsa_index_pages_to(physical, out.qsa_index.data(),
+                                                     device.transfer_stream);
+            if (cudaStreamSynchronize(device.transfer_stream) != cudaSuccess) {
+                out.qsa_index.clear();
+                return std::nullopt;
+            }
+            out.qsa_index_pages = pages;
+        }
+    }
     return out;
 }
 

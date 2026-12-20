@@ -145,6 +145,24 @@ public:
     [[nodiscard]] std::size_t qsa_tail_bytes() const noexcept;
     void copy_qsa_tail_to(void* destination, cudaStream_t stream) const;
     void copy_qsa_tail_from(const void* source, cudaStream_t stream);
+    // Q54: the third tier carries ONE state slot's QSA tail with a checkpoint, because a restored
+    // state image may land in a different physical slot than the one it was captured from. Same
+    // per-layer keys-then-rope order as the all-slots buffer, 16-byte aligned per piece; only the
+    // slot's slice of every [.., state_slots] tensor is touched. Bytes: qsa_tail_slot_bytes().
+    [[nodiscard]] std::size_t qsa_tail_slot_bytes() const noexcept;
+    [[nodiscard]] std::uint32_t qsa_state_slots() const noexcept {
+        return qsa_ ? static_cast<std::uint32_t>(qsa_->spec.state_slots) : 0U;
+    }
+    void copy_qsa_tail_slot_to(std::int32_t slot, void* destination, cudaStream_t stream) const;
+    void copy_qsa_tail_slot_from(std::int32_t slot, const void* source, cudaStream_t stream);
+    // QSA page-major index planes: exported per physical page (all indexed layers, page order) so a
+    // tier import can write each imported page's plane. Page index is the DeviceKVPagePool physical
+    // index. Zero for streamed QSA (no page-major index planes) / non-QSA models.
+    [[nodiscard]] std::size_t qsa_index_page_bytes() const noexcept;
+    void copy_qsa_index_pages_to(std::span<const std::int32_t> pages, void* destination,
+                                 cudaStream_t stream) const;
+    void copy_qsa_index_pages_from(std::span<const std::int32_t> pages, const void* source,
+                                   cudaStream_t stream);
     // I32 [batch] of ones, the width-1 traversal's live-column count.
     [[nodiscard]] Tensor qsa_decode_columns(std::int32_t batch) const;
     // The physical page count the index plane and the main cache share.

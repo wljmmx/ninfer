@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <vector>
 
 namespace ninfer::models::ple {
 struct PleSlotSnapshot;
@@ -56,6 +57,11 @@ struct TierSource {
     // carries it; binding imports it into the destination lane before any forward runs. Null for
     // models without PLE and for two-span payloads (which tier_open refuses for a PLE model).
     std::shared_ptr<const ::ninfer::models::ple::PleSlotSnapshot> ple;
+
+    // QSA per-state-slot tail of the state slot this checkpoint's image was captured in. Not part
+    // of the StateImage: binding restores it into whichever physical slot the imported image will
+    // occupy (pending_device_slot), on the same transfer stream as the image copy.
+    std::vector<std::byte> qsa_tail;
 
     // Who must give this back if the request is never admitted. Kept explicit rather than implied by
     // a handle, because there is no record to look it up from - that is the whole point.

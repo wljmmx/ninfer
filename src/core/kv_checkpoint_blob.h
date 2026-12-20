@@ -45,6 +45,13 @@ enum class CheckpointSpanTag : std::uint32_t {
     // the version stays 3, and an older reader that only expected two spans sees a miss rather than
     // a mis-read state image. A PLE model refuses a payload without this span (see tier_open).
     PleState   = 3,
+    // Optional QSA per-state-slot tail (raw indexer keys + first RoPE). Also additive: a blob
+    // without it (non-QSA model, or one written before this span existed) still decodes; a QSA
+    // model refuses a payload that lacks it. Version stays 3 for the same reason as PleState.
+    QsaTail    = 4,
+    // Optional QSA page-major index planes (one block per KV page, all indexed layers). Additive
+    // like the other side spans; a non-streamed QSA model refuses a payload without it.
+    QsaIndex   = 5,
 };
 
 struct CheckpointSpan {

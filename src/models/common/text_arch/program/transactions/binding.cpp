@@ -503,6 +503,34 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
             if (!tx.state_transfer) {
                 throw std::logic_error("binding could not reserve its Host state fork");
             }
+            if (tx.tier && !tx.tier->qsa_tail.empty()) {
+                // QSA's per-state-slot tail is not in the StateImage. The imported image is being
+                // copied into its (pending) physical slot on transfer_stream right now; write the
+                // captured tail into THAT slot on the same stream, so it is complete when the
+                // context's completion event (recorded after this binding) fires.
+                const std::int32_t slot =
+                    state_store->pending_physical_slot(*tx.reserved_state);
+                const std::size_t expected = decoder->text_kv.qsa_tail_slot_bytes();
+                if (tx.tier->qsa_tail.size() != expected) {
+                    throw std::logic_error("tier QSA tail size does not match this model's slot");
+                }
+                decoder->text_kv.copy_qsa_tail_slot_from(slot, tx.tier->qsa_tail.data(),
+                                                         device.transfer_stream);
+                if (std::getenv("NINFER_TIER_PLE_PROBE") != nullptr) {
+                    std::vector<std::byte> readback(tx.tier->qsa_tail.size());
+                    decoder->text_kv.copy_qsa_tail_slot_to(slot, readback.data(),
+                                                           device.transfer_stream);
+                    if (cudaStreamSynchronize(device.transfer_stream) != cudaSuccess) {
+                        throw std::runtime_error("[tier-qsa] readback sync failed");
+                    }
+                    std::fprintf(stderr,
+                                 "[tier-qsa] restore lane=%u state_slot=%d bytes=%zu "
+                                 "readback_equal=%d\n",
+                                 lane, slot, readback.size(),
+                                 readback == tx.tier->qsa_tail ? 1 : 0);
+                    std::fflush(stderr);
+                }
+            }
             stop_context_transfer_timer(runtime::ContextResourceClass::State);
             ++tx.operations.state_restores;
         }

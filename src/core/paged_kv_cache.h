@@ -289,6 +289,13 @@ public:
                                 std::span<const DeviceKVPageHandle> destination,
                                 cudaStream_t stream = nullptr) const;
 
+    // Read-only public form of the pool's physical page number. Page-major planes that live beside
+    // the KV payload (the QSA index tensors) are addressed by this index, so a checkpoint export
+    // has to name the page it copied without being a friend of the pool.
+    [[nodiscard]] std::int32_t page_index(DeviceKVPageHandle handle) const {
+        return physical_index(handle);
+    }
+
 private:
     friend class DeviceKVPageLease;
     friend class DeviceKVPageReservation;

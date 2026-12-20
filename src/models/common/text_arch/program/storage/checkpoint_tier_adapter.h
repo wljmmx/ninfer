@@ -44,6 +44,21 @@ inline core::TierCheckpointPayload to_payload(const CheckpointExport& kv,
         ple.valid   = state.ple->valid;
         out.ple     = std::move(ple);
     }
+    if (!state.qsa_tail.empty()) {
+        core::TierQsaTailPayload tail;
+        tail.state_slot  = state.qsa_tail_slot;
+        tail.state_slots = state.qsa_tail_slots;
+        tail.bytes       = state.qsa_tail;
+        out.qsa_tail     = std::move(tail);
+    }
+    if (!kv.qsa_index.empty() && kv.qsa_index_pages != 0) {
+        core::TierQsaIndexPayload index;
+        index.pages = kv.qsa_index_pages;
+        index.page_bytes =
+            static_cast<std::uint32_t>(kv.qsa_index.size() / kv.qsa_index_pages);
+        index.bytes = kv.qsa_index;
+        out.qsa_index = std::move(index);
+    }
     return out;
 }
 
@@ -76,6 +91,15 @@ inline void from_payload(const core::TierCheckpointPayload& payload, CheckpointE
         ple->started = payload.ple->started;
         ple->valid   = payload.ple->valid;
         state.ple    = std::move(ple);
+    }
+    if (payload.qsa_tail) {
+        state.qsa_tail       = payload.qsa_tail->bytes;
+        state.qsa_tail_slot  = payload.qsa_tail->state_slot;
+        state.qsa_tail_slots = payload.qsa_tail->state_slots;
+    }
+    if (payload.qsa_index) {
+        kv.qsa_index       = payload.qsa_index->bytes;
+        kv.qsa_index_pages = payload.qsa_index->pages;
     }
 }
 
@@ -120,11 +144,17 @@ inline void from_payload(const core::TierCheckpointPayload& payload, CheckpointE
         (state.ple && back_state.ple && state.ple->history == back_state.ple->history &&
          state.ple->tail == back_state.ple->tail && state.ple->started == back_state.ple->started &&
          state.ple->valid == back_state.ple->valid);
+    const bool qsa_same = state.qsa_tail == back_state.qsa_tail &&
+                          state.qsa_tail_slot == back_state.qsa_tail_slot &&
+                          state.qsa_tail_slots == back_state.qsa_tail_slots;
+    const bool qsa_index_same = kv.qsa_index == back.qsa_index &&
+                                kv.qsa_index_pages == back.qsa_index_pages;
     return back.frontier == kv.frontier && back.page_count == kv.page_count &&
            back.page_bytes == kv.page_bytes && back.kv_bytes == kv.kv_bytes &&
            back_state.image_bytes == state.image_bytes &&
            back_state.valid_tokens == state.valid_tokens && back_state.layers == state.layers &&
-           back_state.hidden == state.hidden && back_state.bytes == state.bytes && ple_same;
+           back_state.hidden == state.hidden && back_state.bytes == state.bytes && ple_same &&
+           qsa_same && qsa_index_same;
 }
 
 } // namespace ninfer::models::text_arch::detail

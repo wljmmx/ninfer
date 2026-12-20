@@ -269,6 +269,17 @@ public:
         return *object.device_slot;
     }
 
+    // The slot an in-flight Host->Device restore is copying INTO. `device_slot` is only published
+    // when the transfer commits; a side state keyed by the state slot (the QSA per-slot tail) has
+    // to target the pending slot while the state transfer is still in flight. Returns the
+    // published slot when there is one, otherwise the pending one; throws when neither exists.
+    [[nodiscard]] std::int32_t pending_physical_slot(StateImageHandle handle) const {
+        const Object& object = require(handle);
+        if (object.device_slot) { return *object.device_slot; }
+        if (object.pending_device_slot) { return *object.pending_device_slot; }
+        throw std::logic_error("StateImage has no published or pending Device replica");
+    }
+
     // The Host-side mirror of physical_slot: it names the Host replica so a caller outside this
     // class can reach the bytes. Everything needed to export a state image already existed --
     // HostStatePool::view() has been there all along -- but nothing could hand out the slot, which

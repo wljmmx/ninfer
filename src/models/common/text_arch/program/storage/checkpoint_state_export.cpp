@@ -79,6 +79,24 @@ std::optional<CheckpointStateExport> ProgramImpl::export_state(CheckpointHandle 
     // the n-gram history would make binding refuse the request (or worse, resume with an empty
     // convolution history). The snapshot is immutable and shared; the export only borrows it.
     out.ple = record.ple;
+    // QSA per-state-slot tail is outside StateImage (decoder_state.h). It is keyed by the physical
+    // state slot, so export exactly the slot this checkpoint's image currently occupies. A state
+    // with no published Device replica has no slot to read; leave the tail empty and let the tier
+    // reader refuse the payload rather than guess. Non-QSA models have no tail (zero bytes).
+    if (tier_ple_payload_enabled() && state_store->device_resident(record.state)) {
+        const std::size_t qsa_bytes = decoder->text_kv.qsa_tail_slot_bytes();
+        if (qsa_bytes != 0) {
+            out.qsa_tail.resize(qsa_bytes);
+            decoder->text_kv.copy_qsa_tail_slot_to(state_store->physical_slot(record.state),
+                                                   out.qsa_tail.data(), device.transfer_stream);
+            if (cudaStreamSynchronize(device.transfer_stream) != cudaSuccess) {
+                out.qsa_tail.clear();
+                return std::nullopt;
+            }
+            out.qsa_tail_slot  = static_cast<std::uint32_t>(state_store->physical_slot(record.state));
+            out.qsa_tail_slots = decoder->text_kv.qsa_state_slots();
+        }
+    }
     return out;
 }
 

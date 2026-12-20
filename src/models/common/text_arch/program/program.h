@@ -224,6 +224,14 @@ struct CheckpointStateExport {
     // CheckpointState::ple; the third-tier payload now also carries it (optional span), so this is
     // the export's handle on the same snapshot. Null for models without PLE and for old payloads.
     std::shared_ptr<const ::ninfer::models::ple::PleSlotSnapshot> ple;
+    // QSA per-state-slot tail (raw indexer keys + first RoPE), not part of StateImage. It is keyed
+    // by the physical state slot, so a cross-process restore has to put it back into whatever slot
+    // the imported state image gets. Empty on models without QSA / when the state is not device
+    // resident at export time. `qsa_tail_slot` is the exporting slot (informational; the restore
+    // targets the destination slot), `qsa_tail_slots` the exporting pool's slot count.
+    std::vector<std::byte> qsa_tail;
+    std::uint32_t qsa_tail_slot  = 0;
+    std::uint32_t qsa_tail_slots = 0;
 };
 struct CheckpointExport {
     std::uint32_t frontier   = 0;
@@ -231,6 +239,12 @@ struct CheckpointExport {
     std::size_t page_bytes   = 0;
     std::vector<std::uint32_t> epochs;
     std::vector<std::byte> kv_bytes;
+    // QSA page-major index planes, one block per logical page in the same order as the KV run
+    // (qsa_index_page_bytes() per page, all indexed layers). Not part of the paged KV payload; a
+    // non-streamed QSA cache keeps them in their own tensors, so the tier carries them here.
+    // `qsa_index_pages` is the page count these bytes describe (0 = absent / non-QSA model).
+    std::vector<std::byte> qsa_index;
+    std::uint32_t qsa_index_pages = 0;
     // Payload written on demand by an external producer (a cache restore). When set, the importer
     // hands it the destination extent and never reads kv_bytes, so a 2.5 GB prefix is written once.
     // The export direction -- capture for a store -- leaves it empty.
