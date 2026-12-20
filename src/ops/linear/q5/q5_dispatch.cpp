@@ -18,6 +18,26 @@ constexpr std::array kShapes{
     ShapeEntry{1152, 4304, select_q5_n1152_k4304},
 };
 
+// Opt-in (NINFER_Q5_C8): the small-T SIMT route's 8-column tile for the vocabulary head only.
+// With T=5..8 the historical C4 selection launches two CTAs per row (blockIdx.y = 0,1) and
+// streams each row's Q5 payload twice; C8 covers all eight columns in one CTA so every row is
+// loaded once. Per-column dot and K order are unchanged, so the output stays bit-exact.
+// nsys (4k C8) measured the head at 0.747 -> 0.496 ms/round (-34%). The other Qwen4 Q5 decode
+// projection, [2048,4096], has only 512 C4 CTAs vs 256 C8 CTAs; there C8 drops occupancy from
+// 32 to 24 warps/SM and measured slower (0.402 -> 0.599 ms/round), so it stays on C4. Default off.
+bool q5_simt_c8_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("NINFER_Q5_C8");
+        return value != nullptr && *value != '\0' && value[0] != '0';
+    }();
+    return enabled;
+}
+
+Q5Launch q5_simt_small_t(std::int32_t t) {
+    if (t > 4 && t <= 8 && q5_simt_c8_enabled()) return launch_q5_simt_r8_c8;
+    return launch_q5_simt_r8_c4;
+}
+
 // v2 RTX 4090 (sm_89) tuned dispatch for large-T prefill. The v3 shape
 // table was tuned on RTX 5090 and its q5_a16_mma ran 13% slower per
 // launch. For T > 128 (prefill chunk), route to the v2 rowsplit GEMM
@@ -97,7 +117,7 @@ Q5Launch select_q5_v2_prefill(std::int32_t n, std::int32_t k, std::int32_t t) {
     // uses. No new kernel instance is involved.
     case 2048:
         if (n == 248320) {
-            if (t <= 8) return launch_q5_simt_r8_c4;
+            if (t <= 8) return q5_simt_small_t(t);
             return launch_q5_mma_r64_c128;
         }
         break;
@@ -131,7 +151,7 @@ Q5Launch select_q5_v2_prefill(std::int32_t n, std::int32_t k, std::int32_t t) {
         // the small-T end and the row-tiled MMA the rest, exactly as for the sibling K = 2560
         // projections above.
         if (n == 248320) {
-            if (t <= 8) return launch_q5_simt_r8_c4;
+            if (t <= 8) return q5_simt_small_t(t);
             return launch_q5_mma_r64_c128;
         }
         // Qwen4Exp PLE: the n-gram projection is one [12800,2560] parent whose first 10240 rows
@@ -206,4 +226,3 @@ void q5_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolic
     select_q5_launch(weight.n, weight.k, x.ne[1], policy)(x, weight, out, stream);
 }
 } // namespace ninfer::ops::detail
-

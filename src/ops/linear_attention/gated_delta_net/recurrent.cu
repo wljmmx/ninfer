@@ -6,6 +6,7 @@
 #include <cuda_bf16.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <type_traits>
 
@@ -67,7 +68,19 @@ void launch_recurrent_batch_update_fixed(const Tensor& q, const Tensor& k, const
         state_slot_stride,
         scale,
     };
-    recurrent_batch_update_kernel<NormalizeInputs><<<grid, block, 0, stream>>>(access);
+    // Opt-in (NINFER_DEC_GDN_REC_OCC=6|8): the default build uses 96 registers (5 CTAs/SM,
+    // 20 warps). Capping registers for a higher occupancy target only changes scheduling, never
+    // the per-token state arithmetic order, so the result stays bit-exact.
+    static const int occupancy_mode = [] {
+        const char* value = std::getenv("NINFER_DEC_GDN_REC_OCC");
+        return value == nullptr ? 0 : std::atoi(value);
+    }();
+    if (occupancy_mode == 6)
+        recurrent_batch_update_kernel<NormalizeInputs, 6><<<grid, block, 0, stream>>>(access);
+    else if (occupancy_mode == 8)
+        recurrent_batch_update_kernel<NormalizeInputs, 8><<<grid, block, 0, stream>>>(access);
+    else
+        recurrent_batch_update_kernel<NormalizeInputs><<<grid, block, 0, stream>>>(access);
     CUDA_CHECK(cudaGetLastError());
 }
 

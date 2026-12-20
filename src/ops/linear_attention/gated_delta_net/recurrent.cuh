@@ -678,8 +678,8 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     store_state_tile(state, access.state_write_base(coord), coord);
 }
 
-template <bool NormalizeInputs>
-__global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
+template <bool NormalizeInputs, int MinBlocksPerSm = 2>
+__global__ void __launch_bounds__(kWarpSize* kNumWarps, MinBlocksPerSm)
     recurrent_batch_update_kernel(BatchUpdateAccess access) {
     const RecurrentCoordinates coord = access.coordinates();
     // The batched entry routes each row to the same kernel its single-lane counterpart runs: rows

@@ -177,6 +177,9 @@ void launch(Kind kind, Operands o, Plan p, Scratch scratch, DeviceExecutionView 
     case Up::Folded16x16:
         folded_up<16, 16>(o, scratch, execution.stream);
         break;
+    case Up::Folded16x8:
+        folded_up<16, 8>(o, scratch, execution.stream);
+        break;
     case Up::Folded32x32:
         folded_up<32, 32>(o, scratch, execution.stream);
         break;
@@ -202,6 +205,9 @@ void launch_up_only(Kind kind, Operands o, Plan p, Scratch scratch,
     switch (p.up) {
     case Up::Folded16x16:
         folded_up<16, 16>(o, scratch, execution.stream);
+        break;
+    case Up::Folded16x8:
+        folded_up<16, 8>(o, scratch, execution.stream);
         break;
     case Up::Folded32x32:
         folded_up<32, 32>(o, scratch, execution.stream);

@@ -26,4 +26,28 @@ void launch_q8_a16_sliced_r16_t32_w4_s2(const Tensor& x, const Weight& w, Tensor
         LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), out.ne[0]},
         LinearIdentityEpilogue{}, stream);
 }
+
+void launch_q8_a16_shared_t8_k2048(const Tensor& x, const Weight& w, Tensor& out,
+                                   cudaStream_t stream) {
+    launch_q8_a16_sliced_k_mma<q8_instances::SharedDecodeT8K2048>(
+        q8_linear_operands(x, w),
+        LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), out.ne[0]},
+        LinearIdentityEpilogue{}, stream);
+}
+
+void launch_q8_a16_shared_t8_k2048_w16(const Tensor& x, const Weight& w, Tensor& out,
+                                       cudaStream_t stream) {
+    launch_q8_a16_sliced_k_mma<q8_instances::SharedDecodeT8K2048W16>(
+        q8_linear_operands(x, w),
+        LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), out.ne[0]},
+        LinearIdentityEpilogue{}, stream);
+}
+
+void launch_q8_a16_shared_t8_k512(const Tensor& x, const Weight& w, Tensor& out,
+                                  cudaStream_t stream) {
+    launch_q8_a16_sliced_k_mma<q8_instances::SharedDecodeT8K512>(
+        q8_linear_operands(x, w),
+        LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), out.ne[0]},
+        LinearIdentityEpilogue{}, stream);
+}
 } // namespace ninfer::ops::detail

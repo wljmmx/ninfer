@@ -16,6 +16,7 @@ enum class Down {
 };
 enum class Up {
     Folded16x16,
+    Folded16x8,
     Folded32x32,
     TmaFolded16x64,
     TmaFolded32x64,

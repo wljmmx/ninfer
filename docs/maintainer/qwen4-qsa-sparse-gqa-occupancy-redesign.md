@@ -6394,6 +6394,150 @@ finish 0.21 + refine 1.10 + select 0.06）+ GQA 34.0 + resolver/upload 1.2 ≈ *
 `k3_c8_262k_mn64_s49152_ktile.{err,wave}`（KTILE 345.56s）、`k3_c1_ktile_diag.err`（coarse
 1.229）。本轮提交只含本文档 §172；源码 HEAD fbc47d283（KTILE env，默认 off）。
 
+## 173. 2026-12-20 13:50 C8 decode 非 MoE kernel：nsys 归因 + env-gated Q5 vocab-head C8（lm_head -34%）/ Q8 shared-expert T8 exact schedule；HC Up T8 / GDN 占用率 / GDN-output C8 为负结果；4k wave A/B 的 admission 队列陷阱
+
+范围：非 MoE、非 QSA（`src/ops/moe`、`src/ops/softmax_attention/qsa` 未动）。全部 env-gated、
+默认 off。4k C8 A/B 用 `bench_mutex.py`；A/B 二进制 `.temp/nonmoe/bin1..2` 是在
+§170/§171 的未提交 WIP（MoE token_swiglu、KV policy、QSA indexer）在场时从 build-win 快照的，
+所以绝对值≠§167（MoE 更快），但同一 trace/binary 内非 MoE family 与 §167 一致（±2%）。
+**采纳**：`NINFER_Q5_C8=1`（仅 vocab head）+ `NINFER_DEC_Q8_SHARED=1`（shared expert T=8）。
+**保留 env 但不建议**：`NINFER_DEC_HC_UP8=1`（neutral）、`NINFER_DEC_GDN_REC_OCC=6|8`
+（8 慢 26%）、`NINFER_DEC_Q8_SHARED=2`（KWarps16 备用，未获干净测量）。
+
+### (1) profile：§167 nsys（batch8）逐 kernel 映射（n1 base，34 batch8 rounds）
+
+| kernel / 调用 | ms/round | calls/round | µs/call | grid × block，regs/smem | 流量→有效带宽 |
+|---|---:|---:|---:|---|---|
+| q5 lm_head [248320,2048] C4 | **0.747** | 1.0 | 769.4 | (31040,2)×256，64r/10.5KB | 668MB（y=2 双流）→ 868 GB/s |
+| q5 GDN out [2048,4096] C4 | **0.402** | 29.1 | 13.8 | (256,2)×256，64r | 11MB（y=2）→ 798 GB/s |
+| q8 GDN in-proj [12288,2048] | **0.960** | 29.1 | 33.0 | (768,1)×256，48r/16.9KB | 26.7MB → 810 GB/s |
+| q8 QSA in-proj [9216,2048]（task-2 域，未动） | 0.239 | 9.7 | 24.6 | (576,1)×256，48r | 20.1MB → 815 GB/s |
+| q8 shared gate+up [512,2048] | **0.353** | 77.6 | 4.5 | (32,1)×256，151r/50.2KB，1 CTA/SM | 1.08MB/次 → 240 GB/s（欠占用） |
+| q8 shared down [2048,512] | **0.119** | 38.8 | 3.1 | (128,1)×256，151r/50.2KB | 1.08MB/次 → 349 GB/s |
+| q8 QSA out [2048,4096]（task-2 域，未动） | 0.111 | 9.7 | 11.5 | (128,1)×512，79r | 8.9MB → 775 GB/s |
+| gdn_recurrent | **0.689** | 29.1 | 23.7 | (32,8,8)×(32,4)，96r | state 16MB r+16MB w/层 → 1.42 TB/s（L2） |
+| hc up_mma_mix <16,16,0> | **0.536** | 78.6 | 6.8 | (128,1)×256，76r/30.7KB dyn | up w 4.19MB → 617 GB/s |
+| hc down bf16 split8x16 | **0.515** | 77.6 | 6.6 | (17,1,8)×64，47r/24.6KB | 4.26MB → 645 GB/s（2 warps/SM） |
+| hc split_k_reduce<8> | 0.083 | 77.6 | 1.1 | (9,1)×256，38r | 读 8 份 partial |
+| hc norm_kernel<CombineNorm,256> | 0.166 | 77.6 | 2.1 | (32,1)×256，64r | 0.66MB → 312 GB/s |
+| gdn_control mma / gdn_projected_conv | 0.097 / 0.058 | 29.1 | 3.3 / 2.0 | (1,2,16)×256 / (32,8)×256 | — |
+| silu_and_mul / scaled_add / rmsnorm | 0.047 / 0.046 / 0.039 | 38.8 / 38.8 / 29.1 | 1.2 / 1.2 / 1.3 | — | — |
+| routing + select_routes + bf16 slice（MoE/其他） | 0.293 / 0.082 | — | — | — | — |
+
+非 MoE 非 QSA 合计 **~5.00 ms/round**（q8_a16 1.781 里含 QSA in-proj 0.239 + QSA out
+0.111，扣掉后为非 QSA 1.431）。结论：**多数 kernel 已贴 DRAM 上限**（q8 in-proj、
+q8 out、q5 C4 都 780–870 GB/s；hc up/down 617/645 GB/s），gdn_recurrent 是 L2 带宽
+（1.42 TB/s）。真正有结构浪费的只有：q5 C4 的 y=2 权重双流（lm_head 334MB 被读 2 遍）、
+shared expert 的 32-CTA 欠占用、hc up 只有 1 CTA/SM（8 warps）。
+
+**ncu**：在 strict 4k C8 配方下 q5 `rowsplit`（`--set basic`，skip 155/count 2）报
+`LaunchFailed`：ncu log `Allocation failed! / Failed to optimize backing store`，启动 ledger
+`free_after_mib=193.5`（`streamed_device_mib=2232.5`）→ kernel replay 无余量。降 slots=8192 的
+重试又被并发 build 锁住 exe（WinError 32）未跑；本轮用 nsys 的 grid/block/regs 计算 occupancy
+与 DRAM/L2 有效带宽（上表）。
+
+### (2) 改了什么（全部 env-gated 默认 off，只动 ops）
+
+1. **`NINFER_Q5_C8=1`**（`src/ops/linear/q5/q5_dispatch.cpp`）：复用已存在但未接线的
+   `launch_q5_simt_r8_c8`（`Q5RowSplitSimtSchedule, kTt=8`，1 CTA = 8 列），只接
+   **vocab head [248320,2048]（及 Qwen4Exp [248320,2560]）** 的 T=5..8。每列/每 K 的 FMA 与
+   warp reduce 顺序和 C4 完全相同（只是不再把 8 列拆成两个 CTA 的 y=0/1 两遍流权重）
+   ⇒ bit-exact；C4 64r（4 CTA/SM=32 warps）→ C8 80r（3 CTA/SM=24 warps），但 DRAM 334MB vs
+   668MB。nsys（n1 all-on，46 batch8）：**lm_head 0.747→0.496 ms/round（769→508 µs/call，
+   −34%；658 GB/s）**。
+   - 负结果/重要修正：最初对所有 T<=8 的 Q5 shape 开 C8 时，**GDN output [2048,4096] 反而从
+     0.402→0.599 ms/round（13.8→20.4 µs/call，+49%）**：该 shape 只有 512 个 C4 CTA →
+     256 个 C8 CTA（2 CTA/SM=16 warps），有效带宽 798→270 GB/s，丢掉并行度。因此 C8 只用于
+     vocab head；`[2048,4096]` 保持 C4。n1 all-on trace 的 q5 family 合计 1.095（0.496+0.599）
+     正是这个混合；修正后为 0.496+0.402=**0.898（−0.251 ms/round，−22%）**。
+2. **`NINFER_DEC_Q8_SHARED=1`**（`q8_instances.cuh`, `q8_launch.h`, `q8_sliced_k_mma.cu`,
+   `q8/shapes/n512_k2048.cpp`, `n2048_k512.cpp`）：shared expert 的 T==8 用新 schedule
+   `Q8A16SlicedKMmaSchedule<8,8,1,5,Shared,ca,cg,ActiveOnly,StaticK,8,Exact=true>`
+   （gate/up StaticK=2048，down StaticK=512）。K group/warp K-slice（8×64）/mma_bf16/scale
+   fmaf/cross-warp 求和都与旧 `SlicedR16T16W8S2` 相同，只把 token tile 从 16 裁到 8 个活列并
+   固定 K（151→45–48 regs，50.2→16.9KB smem，1→5 blocks/SM）。nsys（n1 all-on）：
+   **gate+up 0.353→0.330（4.5→4.2 µs/call）**，**down 0.119→0.106（3.1→2.7 µs/call）**，
+   合计 −0.036 ms/round。收益小是因为 grid 仍只有 32/128 CTA（shared gate/up 的 1.08MB 权重
+   在 32 SM 上≈257 GB/s）。`=2` 是 KWarps=16（512 线程）备用 schedule（未实测）。
+3. **`NINFER_DEC_HC_UP8=1`**（`gated_residual/mix/{plan.h,plan.cpp,launch.cu}`）：新增
+   `Up::Folded16x8`，T=5..8 用 `folded_up<16,8>`（Tokens=8，128 线程，27.6KB smem；K 顺序、
+   每 warp 行 tile 与 mma/fmaf 顺序和 Tokens=16 相同，仅去掉全零的后 8 列）⇒ bit-exact。
+   nsys（n1 all-on）：**0.537 vs base 0.536 ms/round（6.8 µs/call 完全相同）→ neutral**：
+   hc up 是权重带宽（617 GB/s）而非 MMA/token tile 限制，线程减半抵消了活列减半。默认 off。
+4. **`NINFER_DEC_GDN_REC_OCC=6|8`**（`linear_attention/gated_delta_net/recurrent.{cu,cuh}`）：
+   给 `recurrent_batch_update_kernel` 加模板 `MinBlocksPerSm` 并用
+   `__launch_bounds__(128,6|8)` 压寄存器（96r→≤85/64r）。`=8` 的 nsys（n2_gdn8，74 batch8）：
+   **gdn_recurrent 0.671→0.848 ms/round（+26%）→ 负结果**（spill/重算 > 占用率收益）；
+   `=6` 未测。默认 off，不采用。
+
+### (3) 4k C8 wave A/B 的陷阱：admission 队列 → 7-lane batch（不是 env 变慢）
+
+wave_plain 的 wall/dt/decode tok/s 波动极大；排查发现 **admission 偶尔把一个 lane 排队**
+（`request summary` 的 `queue 6.2-6.8s`），该 lane 在其它 7 条完成后单独 decode 128 token
+只用 ~0.82 s（142 tok/s），而其它 7 条整段是 **7-lane batch**（n1/n2 的 q5c8 trace 都是
+batch7 75/69 rounds，0 batch8；base trace batch8 34/45，n1 all batch8 46/61）。manifest：
+`t1` q5c8 queued=1；`t2` q5c8b/gdn8/hcup8 各 queued=1（base/base2/q5c8/q8sh/all 没有）。
+在 nsys_batch 每次 arm 之后 sleep 10s 让 WDDM 释放前任 server 的 VRAM 后，下一次又恢复
+batch8（n2 gdn8 74 batch8，n1 all 46）——说明 7-lane 来自前一个 server 内存未完全释放时
+controller auto 把 active concurrency 降到 7，**与所开 env 无关**。因此：
+- 4k wave wall/dt A/B 不可用于判断这几个 env（t1/t2 的 q5c8 慢就是撞上 7-lane：t1 queued；
+  t2 q5c8 无 queue 但仍有更多 7-lane 尾段；后者的 decode tok/s 42 vs base 59、all 43 全被污染）；
+- 判断以 **nsys batch8 family/逐 kernel 时间** 为准（上节）；4k wave 仅用于 8/8、无错、
+  outcome 记录。
+
+另外，**同一 binary 重复跑 4k C8 short-prompt/4k waves 的 reasoning_sha256 就不同**
+（`sh_s1_base` vs `base2` 8 个 hash 全不同；历史 ab5_fast_1 vs ab5_fast_2 也不同）。
+greedy 输出受 prefill 批组成/admission 顺序影响，所以 token-hash 或 "outcome pool" 只能当
+回归 smoke，不能当 bit-exact 证明。本轮 bit-exact 依据是操作级等价（上节逐 kernel 的
+同 K 顺序/同 FMA/同归约顺序）+ golden 门禁。
+
+### (4) 门禁 / 验证
+
+- 默认（全部 env 未开，build-win 13:36 build = HEAD + 本轮 ops + 并发 WIP）：
+  `gates_on.py default all`：24-id = `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593
+  3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`（golden）；PPL
+  `overall 1441 0.161607 1.175399`（golden）。24-id 5.7s / PPL 6.3s。
+- env-on 24-id（`NINFER_Q5_C8=1 NINFER_DEC_Q8_SHARED=1 NINFER_DEC_HC_UP8=1
+  NINFER_DEC_GDN_REC_OCC=8`；T=1 只有 GDN occ 真正生效，验证其 bit-exact）：
+  **same golden ids**（`760 ... 18`，rc=0，5.8s）→ GDN occ=8 的 T=1 结果 bit-exact。
+- 4k C8（`bin2`，+Q5_C8+Q8_SHARED+FAST，slots49152；无 queued lane）：max_new=128 → 8/8 ok，
+  wall 7.27s，dt 6.91–7.27s，reasoning_sha `a5d7da08 1491cb97 925178dc 8523e51c 4a923e8a
+  726198cc eb4b9753 f375058a`，[tphase] round med 21.38 / mean 25.37（16 窗口）；max_new=64
+  （outcome 池 smoke）→ 8/8 ok，wall 5.03s，dt 4.67–5.03s，reasoning_sha `9561ef91 e52e5845
+  65fed8cd 5a0c7667 40753edf a9fefac4 49e94e8f 0a4b9406`，[tphase] round med 14.53 / mean
+  15.20，gpu_span mean 13.03。hash 与历史 pool 不一致/一致都不作数（见 (3)）；只记 8/8 无错。
+- 262k C8 max_new=128（slots49152 + `NINFER_HL_PIN_INCREMENTAL=1` + FAST + 两 env，bin2）：
+  **8/8 ok**，wall 376.92s（dt 376.55–376.78），prompt 261,440–261,946，output 128，
+  reasoning_sha `bf327e14 fcbfce5d 83c94401 cdd5f5d8 eed71bf5 0257a727 14ad133e 19758ce1`，
+  content_sha 全 e3b0c442（空 content），无错；TTFT 6m9.1–13.9s，prefill 5.43–5.74k；
+  **per-request decode 44.5–45.7 tok/s**（decodewait 2.7–2.8s，decodehost 95.8–115ms）；
+  [tphase] round med 23.84 / mean 22.59 ms，gpu_span mean 20.81 / med 21.65 ms，
+  host_submit mean 0.82。与 §167 FAST(P8) 的 48.5–51.6 tok/s / round med 20.32 **并非
+  同条件 A/B**（本轮两 env 全开、另含 §170/§171 已提交改动 + 当时未提交 WIP 与机器状态漂移；
+  本轮 wall 更短来自 prefill/TTFT 更快 6m9 vs 6m15，decode 段反慢 ~3.5ms/round 不能归因于
+  这 0.29ms 的 kernel 改动）。strict slots65536 未复测（内存基线漂移照 §165 说明）。
+
+### (5) 复现 / 文件
+
+- nsys 4k C8：`bench_mutex.py python .temp/nonmoe/nsys_batch.py n1 base q5c8 all`
+  （`NM_EXE=.temp/nonmoe/bin1/ninfer-serve.exe`；每 arm 是
+  `wave_nsys_nm.py --nsys --post-start-delay 0.5 --capture-seconds 3.0 --env
+  NINFER_QSA_STREAM_SLOTS=49152 --env NINFER_MOE_TOKEN_FAST=1 --env NINFER_TOKEN_PHASE=1
+  --env NINFER_STAGE_TIMING=1`）；分析 `python .temp/nonmoe/analyze_ns.py <trace>.sqlite`
+  与 `detail_ns.py`。n2（bin2）：`nsys_batch.py n2 base q5c8 gdn8 q8sh2`（q5c8/q8sh2 撞上
+  7-lane 不可比）。注意 trace 要在 `nsys export --type sqlite` 之后才可分析。
+- 4k wave：`python .temp/nonmoe/ab_batch.py t1|t2 <arms...>`（wrapper 里调 `.temp/nonmoe/
+  wave_plain.py --exe .temp/nonmoe/binN/...`）；`abstats.py` 看 `[tphase]`（8-round 平均）
+  /`[stage]`（8-round 平均）。
+- 数据：`.temp/nonmoe/ns_n1_{base,q5c8,all}.txt`、`detail_{base,all}.txt`、
+  `ns_n2_{base,gdn8}.{sqlite,txt}`、`nm_t1_*/nm_t2_*`、`ab_s1_console.log`、
+  `gates_default.console.log`、`final_batch.console.log`。
+- 源文件：`src/ops/linear/q5/q5_dispatch.cpp`、`src/ops/linear/q8/{q8_instances.cuh,
+  q8_launch.h,q8_sliced_k_mma.cu,shapes/n512_k2048.cpp,shapes/n2048_k512.cpp}`、
+  `src/ops/gated_residual/mix/{plan.h,plan.cpp,launch.cu}`、
+  `src/ops/linear_attention/gated_delta_net/recurrent.{cu,cuh}`、本文档 §173。
+  未包含并发 WIP（qsa_layer.cpp / program_impl.cpp）。
+
 ## 171. 2026-12-20 13:40 追 L2 persisting set-aside 假设：env-gated KV L2 policy（off / setasides / hitRatio）→ 4k C8 全 batch 无 effect，假设不成立
 
 结论：§167 的 "weight 有效带宽只 ~485 GB/s（peak ~1 TB/s）" 曾怀疑是 `program_impl.cpp` 里

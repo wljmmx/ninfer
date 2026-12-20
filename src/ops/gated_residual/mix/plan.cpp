@@ -2,6 +2,7 @@
 #include "ops/gated_residual/mix/workspace.h"
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <limits>
 #include <span>
 
@@ -85,6 +86,8 @@ constexpr Plan sm89_route(Plan p) {
         break;
     }
     switch (p.up) {
+    case Up::Folded16x8:
+        break;
     case Up::TmaFolded16x64:
         p.up = Up::Folded16x16;
         break;
@@ -109,8 +112,20 @@ constexpr Plan resolve(Plan p) {
 
 Plan plan(Kind kind, std::int32_t columns) {
     validate_interval(columns, columns);
-    for (const auto& route : routes(kind))
-        if (columns >= route.first && columns <= route.last) return resolve(route.plan);
+    // Opt-in (NINFER_DEC_HC_UP8): at decode widths of 5..8 columns the folded Up's 16-token tile
+    // is half padded. The 8-token variant walks the same K groups with the same mma/fmaf order
+    // and only drops the empty token half, so its output is bit-exact.
+    static const bool up_t8 = [] {
+        const char* value = std::getenv("NINFER_DEC_HC_UP8");
+        return value != nullptr && *value != '\0' && value[0] != '0';
+    }();
+    for (const auto& route : routes(kind)) {
+        if (columns < route.first || columns > route.last) continue;
+        Plan p = resolve(route.plan);
+        if (up_t8 && columns >= 5 && columns <= 8 && p.up == Up::Folded16x16)
+            p.up = Up::Folded16x8;
+        return p;
+    }
     throw std::logic_error("hc_mix: missing production route");
 }
 

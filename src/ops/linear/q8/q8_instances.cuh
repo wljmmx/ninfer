@@ -34,5 +34,20 @@ using SlicedR16T16W8S2 = Q8A16SlicedKMmaSchedule<16, 8, 2, 1, Q8ScaleAccess::Sha
 using SlicedR16T16W4S2 = Q8A16SlicedKMmaSchedule<16, 4, 2, 1, Q8ScaleAccess::Shared, Cache::ca,
                                                  Cache::cg, Q8ActivationStage::PaddedZero>;
 using SlicedR16T32W4S2 = Q8A16SlicedKMmaSchedule<32, 4, 2, 1, Q8ScaleAccess::Shared>;
+// Opt-in (NINFER_DEC_Q8_SHARED): exact 8-column decode schedule for the shared expert's Q8
+// [512,2048] gate/up and [2048,512] down projections. It keeps the SlicedR16T16W8S2 K order
+// (8 warps x 64 = 512-wide groups, same mma_bf16 and scale fmaf sequence) and the same cross-warp
+// partial reduction, but trims the token tile from 16 to the 8 live columns and pins the K extent
+// (single activation stage, 5 blocks/SM). Only the launch geometry changes; results are bit-exact.
+using SharedDecodeT8K2048 = Q8A16SlicedKMmaSchedule<8, 8, 1, 5, Q8ScaleAccess::Shared, Cache::ca,
+                                                      Cache::cg, Q8ActivationStage::ActiveOnly,
+                                                      2048, 8, true>;
+using SharedDecodeT8K512 = Q8A16SlicedKMmaSchedule<8, 8, 1, 5, Q8ScaleAccess::Shared, Cache::ca,
+                                                     Cache::cg, Q8ActivationStage::ActiveOnly, 512,
+                                                     8, true>;
+using SharedDecodeT8K2048W16 = Q8A16SlicedKMmaSchedule<8, 16, 1, 1, Q8ScaleAccess::Shared,
+                                                         Cache::ca, Cache::cg,
+                                                         Q8ActivationStage::ActiveOnly, 2048, 8,
+                                                         true>;
 } // namespace q8_instances
 } // namespace ninfer::ops::detail
