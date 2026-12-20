@@ -7546,3 +7546,90 @@ NINFER_QUEUE_PREFILL_RATE=4000;NINFER_EXPERT_CACHE_MB=15700;NINFER_PREFILL_LANE_
   `prefill.cpp`（capture-trace）、`transactions/capture.cpp`（skip probes）、
   `state/qsa_stream_runtime.cpp`（guard）、`runtime/engine/engine_core.h`（skip probe）、
   `tools/console/lmcache_console.py`（console 预设）。
+
+## 184. 2026-12-20 22:30 c1-decode：C1 decode 用 `NINFER_HL_PIN_INCREMENTAL=1` 反超 Strata no-draft；C1 无更大 chunk；chunk4096 对 C2/C4 有效、C4 内存取舍、C8 chunk4096 WDDM slow；最终 262k env 清单
+
+只 CLI/env，无源码改动；详细表/复现见 `.temp/c1-decode/REPORT.md` 与其 addendum（`RECOMMENDED_ENVS.md/.json` 是本节的机器可读版）。20:56–21:16 的 arm 用 HEAD `8c585e16c` / exe `DE142…2942`；22:13 之后的 arm 用 HEAD **`b785e264c`**（含 §183）/
+exe sha256 `78B74379…C0B94F`（21:57:53 build）。§183 的 24-id/PPL golden 已过。GPU 全程过 `bench_mutex`。
+
+### (1) Strata C1 “no-spec” 的准确口径
+
+`--spec 0` 被 native IQ pack 拒（`generate.cpp:6648`: `needs --native SHARD1, --spec T (T >= 2) and --prefill CHUNK`，exit 2；
+config `c1_262k_spec0.json`，无结果 JSON）。该 pack 可达的**最近 no-draft 口径** =
+`--spec 2 --suffix-draft 0 --lookup-max-t 0`：JSON `draft_n=0, draft_n_accepted=0`（引擎仍 capture 2-token verify
+window；`c1_262k_nospec.json`）。同窗（20:56）C1 262k chunk4096：prompt_n 261554，**prefill 6954.0**（37612.2 ms），
+**decode 123.8 tok/s**（predicted_ms 517.0），first 37.731，wall 38.241。旧默认 `--spec 2` lookup（7/37 accepted）：
+prefill 6687.7 / decode 129.6 / wall 39.735（旧窗口）；chunk6144 lookup 8577.4 / 137.7 / 31.075（旧窗口）。
+
+### (2) C1 decode：`NINFER_HL_PIN_INCREMENTAL=1` 一条 env 就够了（state1/slots65536/EC16000/graph/chunk4096, max_new64）
+
+| arm | prefill | TTFT | wall | decode raw（64/63 norm） | decodehost | round | host_submit | free |
+|---|---:|---:|---:|---|---:|---:|---:|---:|
+| matrix 同款基线 | 7430 | 35.40 | 36.06 | 115.4 (117.2) | 103 ms | 8.56 ms | 1.56 ms | 1032.7 |
+| + best 5 envs | 7550 | 34.70 | 35.24 | **133.6 (135.7)** | 25 ms | 7.44 ms | 0.39 ms | 1001.6 |
+| best repeat | 7500 | 34.90 | 35.43 | 132.9 (135.0) | 31 ms | 7.46 ms | 0.49 ms | 1013.3 |
+| best max_new=128 | 7510 | 34.90 | 35.88 | **137.2 (138.3)** | 66 ms | 7.26 ms | 0.51 ms | 1026.7 |
+| **仅 INCR=1** | 7500 | 34.90 | 35.45 | **135.5 (137.7)** | 23 ms | 7.34 ms | 0.38 ms | 1017.9 |
+
+* 基线 115.4 vs Strata no-draft 123.8 = **−6.8 % raw / −5.3 % norm**；best 后 **+7.9 % raw / +9.6 % norm**；max_new128
+  +10.8 % / +11.7 %；对旧 lookup 129.6 = +4.7 % norm。prefill 7550 vs 6954 = +8.6 %。prompt 261553（Strata 261554，差 1 token）。
+* **只有 INCR 是 C1 的有效杠杆**：INCR-only 已到 135.5。`NINFER_MOE_TOKEN_FAST=1` 在 C1 T=1 single-token 路径不生效；
+  `Q5_C8` 仅 T=5..8；`DEC_Q8_SHARED` 仅 T==8；**`NINFER_MOE_TOKEN_PATHS=8` 冗余**（`token_swiglu.cu:441-447`：FAST=1
+  已默认 `fast_paths=Contributions=8`）。C≥2 仍要保留 batch envs；`FAST=2` 慢（§170）。
+* round 剩 ~7.4 ms 中 gpu_span ≈7.36 ms（全 GPU）→ 再要 C1 decode 需 GPU 侧工作。所有 C1 arm 1/1 ok、0 WDDM/错误、free≥1001。
+
+### (3) C1 chunk 6144/8192 是负收益（同窗；best envs + `NINFER_ALLOW_BIG_PREFILL_CHUNK=1`）
+
+| chunk | prefill | wall | free | host0 |
+|---:|---:|---:|---:|---:|
+| **4096** | **7550 / 7500** | **35.24 / 35.43** | 1001.6 / 1013.3 | 0 |
+| 6144 | 7020 / 7100（−6~7 %） | 37.93 / 37.44 | 836.9 / 829.9 | 0 |
+| 8192 | 3220（−58 %） | 82.10 | 646.4 | 0 |
+
+free 都 ≥646、无 `host 0.0%`/409 tok/s、无 `[qsa-tier]` guard 行 ⇒ **不是 WDDM/内存**：`[ffn] route` 每层
+**11.79 → 19.18 → 60.25 ms**（2.88 → 3.12 → 7.35 µs/token）随 columns 超线性增长。**C1 保持 4096；6144/8192 不采纳。**
+
+### (4) C≥2：chunk 2048 → **4096**（`--prefill-chunk 4096` + `NINFER_ALLOW_BIG_PREFILL_CHUNK=1`；其余同 matrix recipe）
+
+* **C2**（state2/slots65536/EC16000/Q8）：2048 → prefill 6790、wall 78.34、free 1267.2、decode/lane 75.3（64.1–86.6）。
+  **4096 → prefill 7455（+9.8 %）、wall 71.12（−9.2 %）、free 822.2、decode/lane 88.3（88.2–88.4）**；2/2 ok，0 WDDM。
+* **C4**（state4/Q8）：2048 → prefill 6605、TTFT 156.7、wall 162.31、free 874.7、4/4。
+  4096 + EC16000/slots65536 → prefill 7332、TTFT 138.1、wall 146.71、**free 474.2（<500）**。
+  **内存调整（22:13–22:25，new build）——两条都 free≥600 且保住 chunk 收益：**
+  - **slots49152 / EC16000：free 734.4，prefill 7170（7060–7290），TTFT 140.9（130.8–148.8），wall 150.06**，4/4 ok，
+    0 WDDM/错误；日志有 1 条 guard 行 `visible_blocks=50176 > n_slots=49152` → deep prefill 走 demand path，但仍比
+    chunk2048 快 8.6 % prefill / −7.5 % wall（对比 474-free 的 EC16000/slots65536 只慢 2.2 %）。**推荐这一条。**
+  - EC15700 / slots65536：free **724.8**，prefill 7002.5（6940–7080），TTFT 144.5，wall 153.44，4/4 ok，0 WDDM，无 guard。
+    比 474-free 慢 4.5 % prefill / +4.6 % wall（expert pool 15641 MiB）。备选。
+  - 新旧 build 的 C4 2048 对照是 21:10 的旧 build 臂（§183 默认 off，不应影响；窗口漂移另计）。
+* **C8**（state8/slots49152/EC15700/Q8，new build）：
+  - chunk2048 同窗基线：**free 745.2、prefill 6176（6020–6320）、TTFT 312.0–347.6、wall 348.64、decode mean 31.2
+    （17.0–70.2，Σ249.4，64/63 norm 31.7）、8/8 ok、0 WDDM**。（matrix 旧窗 341.33/6300/857.7。）
+  - **chunk4096 + ALLOW_BIG：free 339.8（probe）/ 318.9（attempt）<500；放行后第一桶就只有 ~819–821 tok/s，54 s 出现
+    `host 0.0%` → WDDM slow state，已由 runner 中止（无 wave 数字）。C8 chunk4096 在当前 recipe 不可用。** 要 viable 需再
+    腾 ≥~300 MiB（EC≈15300–15400 / slots36864 / state 更少，本轮未测）。**C8 用 chunk 2048（或 §182 的 3072：342.57 s/6111.7）。**
+
+### (5) 最终建议 env 清单（262k q4native，graph，spec none；详见 `.temp/c1-decode/RECOMMENDED_ENVS.{md,json}`）
+
+* **CLI**：`--prefill-chunk 4096`；max_concurrency>1 时加 `NINFER_ALLOW_BIG_PREFILL_CHUNK=1`；`--cuda-graph --spec none
+  --draft-tokens 0 --max-context 262144 --kv-dtype rk4v4`。
+* **base 262k env**（= k3_run BASE + §163/§176/matrix overrides）：`NINFER_CPU_SPLIT_FAST=1`，
+  `NINFER_EXPERT_PROFILE=<…>/q4_expert_profile.bin`，`NINFER_STATIC_PLACEMENT=1`，`NINFER_SEAT_PRESERVE=1`，
+  `NINFER_EXPERT_HOST_ARENA_MB=19000`，`NINFER_HOST_FULL_PIN=1`，`NINFER_HOST_LEG_GRAPH=1`，
+  `NINFER_HOST_LEG_GRAPH_BATCH=C`，`NINFER_PREFILL_HOST_FULL=1`，`NINFER_PREFILL_FAST_SET=1`，
+  `NINFER_PREFILL_HOST_ALIAS=1`，`NINFER_QSA_INDEX_LEAF_HOST=0`，`NINFER_QSA_REFINE_SPLIT=16`，
+  `NINFER_STATE_IMAGE_DEVICE_SLOTS=C`，`NINFER_CONTROLLER_ACTIVE_CONCURRENCY=C`，`NINFER_QSA_STREAM_SLOTS`（C1/C2 65536；
+  C4 49152；C8 49152），`NINFER_KV_AUTO_LANE_TOKENS=262144`，`NINFER_QSA_HOST_TIER_WINDOW=524288`，
+  `NINFER_QSA_TIER_DIRECT_GUARD=1`，`NINFER_QSA_SAFE_HOST_FALLBACK=1`，`NINFER_EXPERT_CACHE_MB`（C1/C2/C4 16000；C8 15700），
+  `NINFER_QSA_TIER_GROUP0=2048`，**`NINFER_QSA_NO_TIER_WINDOW_DIRECT=0`**，`NINFER_PREFILL_FAST_SET_STATIC=1`，
+  `NINFER_ENSURE_SKIP_RESID=1`，`NINFER_PLE_PREFETCH=0`，`NINFER_QSA_RESOLVE_PARALLEL=1`，`NINFER_QSA_INDEX_WINDOW=256`，
+  `NINFER_QSA_REFINE_FAST=1`，`NINFER_QUEUE_PREFILL_RATE=4000`，`NINFER_PREFILL_LANE_QUANTUM=8`（仅 C≥2），
+  `NINFER_ALLOW_BIG_PREFILL_CHUNK=1`（仅 C≥2），`NINFER_STAGE_TIMING=1`（仅诊断；release 可省）。
+* **新 decode env**（全 env-gated）：**`NINFER_HL_PIN_INCREMENTAL=1`**（C1 关键；C≥2 也要），**`NINFER_MOE_TOKEN_FAST=1`**，
+  **`NINFER_Q5_C8=1`**，**`NINFER_DEC_Q8_SHARED=1`**。**不要设 `NINFER_MOE_TOKEN_PATHS`（冗余）或 `FAST=2`。**
+* **per-C**：C1 chunk4096/slots65536/EC16000/state1 → free 1002–1033；C2 chunk4096/slots65536/EC16000/state2/Q8 → 822.2；
+  C4 **chunk4096/slots49152/EC16000/state4/Q8 → 734.4**（备选 EC15700/slots65536 → 724.8）；C8 chunk2048/slots49152/EC15700/state8/Q8 → 745.2。
+* **controller/release 附加（§183）**：`NINFER_MIN_FREE_AFTER_MIB=600`（warn；`_STRICT=1` 可选早退；600–700 仅经验 margin）；
+  `NINFER_PREFILL_KEEP_TAIL_CAPTURE=1` 用于 chat 前缀复用/TTFT（**不要**进 strict C8 吞吐 recipe）；`NINFER_STAGE_TIMING=1`
+  产品可省。q4native console 预设 `_Q4NATIVE_C4_TUNED_ENV`（state1/slots49152/EC15700）尚未含新 decode envs / ALLOW_BIG /
+  chunk4096，controller-wire 正在接线；该 state1 console 场景与本表 state4 C4 不同，接完需复测。
