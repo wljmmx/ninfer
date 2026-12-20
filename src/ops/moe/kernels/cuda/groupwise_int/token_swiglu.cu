@@ -40,10 +40,20 @@ inline int token_down_rows_override() {
     }();
     return value;
 }
+// Occupancy experiment: cap gate_up's registers so 6 blocks (48 warps) fit per SM instead of the
+// 5 blocks (40 warps) the default 44-register allocation allows at 256 threads.
+inline bool token_tight_enabled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("NINFER_MOE_TOKEN_TIGHT");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    return enabled;
+}
 
 template <class Shape, class Codec, class GateUp, bool Routed, bool Shared, bool Masked, int Paths,
-          TokenTraversal Traversal, int Fast>
-__global__ void token_gate_up(const __nv_bfloat16* __restrict__ input, const int* __restrict__ ids,
+          TokenTraversal Traversal, int Fast, int MinBlocks = 1>
+__global__ void __launch_bounds__(Paths * 32, MinBlocks)
+token_gate_up(const __nv_bfloat16* __restrict__ input, const int* __restrict__ ids,
                               GateUp weights, PackedExpertMatrix shared,
                               const int* __restrict__ mask, int member,
                               float* __restrict__ activation, int tokens,
@@ -377,12 +387,13 @@ void token_launch(const Tensor& x, const RoutedSwiGLUProfile& profile, GateUp ga
             CUDA_CHECK(cudaGetLastError());
         }
     }
-    const auto gate   = [&]<class Codec, int Paths, int Fast>() {
+    const auto gate   = [&]<class Codec, int Paths, int Fast, int MinBlocks>() {
         const dim3 grid =
             adaptive ? dim3(5 * S::intermediate)
                        : dim3(S::intermediate, x.ne[1] * ((Contributions + Paths - 1) / Paths));
         const auto kernel =
-            token_gate_up<S, Codec, GateUp, Routed, Shared, Masked, Paths, Traversal, Fast>;
+            token_gate_up<S, Codec, GateUp, Routed, Shared, Masked, Paths, Traversal, Fast,
+                          MinBlocks>;
         if (plan.programmatic_input) {
             CUDA_CHECK(pdl::launch_dependent({grid, dim3(Paths * 32), 0, stream}, kernel, input,
                                                ids, gate_up, shared_gu, mask, member,
@@ -404,11 +415,11 @@ void token_launch(const Tensor& x, const RoutedSwiGLUProfile& profile, GateUp ga
     };
     const auto gate_codec = [&]<class Codec>() {
         if constexpr (!Routed) {
-            gate.template operator()<Codec, 1, false>();
+            gate.template operator()<Codec, 1, false, 1>();
         } else if constexpr (single) {
-            gate.template operator()<Codec, Contributions, false>();
+            gate.template operator()<Codec, Contributions, false, 1>();
         } else if constexpr (adaptive) {
-            gate.template operator()<Codec, Shared ? 3 : 4, false>();
+            gate.template operator()<Codec, Shared ? 3 : 4, false, 1>();
         } else if (share_gate) {
             if constexpr (std::is_same_v<Codec, Q4Codec>) {
                 const int routes = x.ne[1] * S::top_k;
@@ -417,9 +428,9 @@ void token_launch(const Tensor& x, const RoutedSwiGLUProfile& profile, GateUp ga
                         input, ids, storage.route_perm, gate_up, storage.token_activation, routes);
                 CUDA_CHECK(cudaGetLastError());
             } else if (token_fast_enabled()) {
-                gate.template operator()<Codec, Contributions, true>();
+                gate.template operator()<Codec, Contributions, true, 1>();
             } else {
-                gate.template operator()<Codec, Contributions, false>();
+                gate.template operator()<Codec, Contributions, false, 1>();
             }
         } else if (dedup_gate) {
             if (token_fast_enabled()) {
@@ -435,28 +446,31 @@ void token_launch(const Tensor& x, const RoutedSwiGLUProfile& profile, GateUp ga
             const int fast_paths = token_paths_override() > 0 ? token_paths_override()
                                                                : Contributions;
             if (fast_paths == 4 && Contributions != 4) {
-                gate.template operator()<Codec, 4, true>();
+                gate.template operator()<Codec, 4, true, 1>();
+            } else if (token_tight_enabled()) {
+                // NINFER_MOE_TOKEN_TIGHT=1: __launch_bounds__(Paths*32, 6) -> 48 warps/SM.
+                gate.template operator()<Codec, Contributions, true, 6>();
             } else if (token_fast_level() >= 2) {
                 // NINFER_MOE_TOKEN_FAST=2: depth-2 software pipeline (two quads in flight).
-                gate.template operator()<Codec, Contributions, 2>();
+                gate.template operator()<Codec, Contributions, 2, 1>();
             } else {
-                gate.template operator()<Codec, Contributions, true>();
+                gate.template operator()<Codec, Contributions, true, 1>();
             }
         } else {
             const int paths = token_paths_override() > 0 ? token_paths_override()
                                                          : plan.paths_per_block;
             switch (paths) {
             case 1:
-                gate.template operator()<Codec, 1, false>();
+                gate.template operator()<Codec, 1, false, 1>();
                 break;
             case 3:
-                gate.template operator()<Codec, 3, false>();
+                gate.template operator()<Codec, 3, false, 1>();
                 break;
             case 4:
-                gate.template operator()<Codec, 4, false>();
+                gate.template operator()<Codec, 4, false, 1>();
                 break;
             default:
-                gate.template operator()<Codec, Contributions, false>();
+                gate.template operator()<Codec, Contributions, false, 1>();
                 break;
             }
         }

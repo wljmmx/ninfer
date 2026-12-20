@@ -6203,3 +6203,21 @@ token kernels。把 FAST 的 software pipeline 从 depth-1 加深到 **depth-2**
 - 下一步建议：先恢复 ncu（或换别的计数器路径）量 FAST(P8) 的 DRAM% / L2 hit / stall，再决定是否值得
   做 x staging / group GEMM；在此之前不盲改 down。另一个可试的方向是 L2 策略（KV 的 51.9MB set-aside
   在 decode 时对权重只剩 ~20MB）——但这属于 stream 级属性（不是 ops/moe），需与 lead 协调。
+
+### (6) 追加：occupancy 实验 `NINFER_MOE_TOKEN_TIGHT=1`（`__launch_bounds__(Paths*32, 6)`）——也没有收益
+
+- 动机：FAST(P8) 的 `token_gate_up` 用 44 regs/thread（alloc 48）→ 256-thread block 只能 5 个/SM=40 warps
+  （62.5%）；若把寄存器压到 ≤42 则可 6 blocks=48 warps（75%）。实现：`token_gate_up` 加模板参数
+  `int MinBlocks = 1` 并标 `__launch_bounds__(Paths * 32, MinBlocks)`；gate lambda 透传；env
+  `NINFER_MOE_TOKEN_TIGHT=1` 时选 `<Codec, Contributions, 1, 6>`（只在 FAST 分支；默认仍 MinBlocks=1，
+  其它 path 全不变）。
+- 4k nsys `prof_tight_4k`（frozen8=13:14 build，FAST=1+TIGHT=1）：**这次落进了 batch7 的慢调度**
+  （88 round：82×payload7 + 3×5 + 3×6，**0 个 batch8**）。per-token 归一化后 gate_up
+  0.227 ms/call ÷7 = 0.0324 ms/token vs 之前的 batch7 trace（`prof_down4_4k`，FAST 基线）
+  0.187÷7=0.0267 → 这次慢 ~21%；但两次 run 的"状态"不一定可比（见 §167 的 ±6-9% 漂移）。
+- 4k clean A/B（frozen8，FAST=1）：FAST 7.22 s / 31 窗口（小 batch）/ round med 13.99 / span 13.57；
+  TIGHT 6.95 s / 16 窗口（batch8）/ round med 21.57 / span 20.35 —— **两次 batch 调度不同，不可比**。
+- 结论：没有证据表明 tight occupancy 有收益 → 不采用（保留 `NINFER_MOE_TOKEN_TIGHT` env；默认不变）。
+  45→48 warps 的 occupancy 可能不是主瓶颈；也可能是 cap 后寄存器溢出/local spill 抵消。
+- 本轮该 build 的默认门禁（24-id/PPL）已在 §170(4) 对 13:07 build 验过；13:14 build 只多了
+  `MinBlocks` 模板默认=1（同代码）+ env 分支，未再重跑门禁（没跑新 env）。
