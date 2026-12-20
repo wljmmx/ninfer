@@ -115,9 +115,30 @@ RequestBasePlan ProgramImpl::plan_request(PreparedPromptData&& prompt,
                                                ? FinishReason::OutputLimit
                                                : FinishReason::ContextCapacity;
     base->sampling                       = translate_sampling(options.sampling);
-    base->allow_prefix_reuse             = options.allow_prefix_reuse && prompt.identity.reusable;
+    if (options.loop_key) {
+        base->loop_key = *options.loop_key;
+    } else {
+        // Requests that do not come through the serving loop gate (CLI, tests) derive the same
+        // Strata-compatible identity from the adapter and the runtime bypass.
+        const auto& adapter = ninfer::loop::loop_adapter();
+        const int active_passes =
+            adapter.loaded() && !ninfer::loop::loop_adapter_bypass() ? adapter.num_passes : 1;
+        base->loop_key = ninfer::loop::loop_cache_key_for(
+            adapter.loaded(), active_passes, adapter.cd_omega, adapter.cd_thinking,
+            adapter.think_start_id, adapter.think_end_id);
+    }
+    // FAIL-SAFE (temporary until loop pass >= 1 KV/state are captured and restored by checkpoints):
+    // a looped T>=2 checkpoint carries only pass 0's KV and state, so resuming it produced wrong
+    // T=2 output (measured: cold T2=efe5 / cached-hit T2=c189=cached T1 for the same prompt).
+    // Until loop-c8 lands the per-pass checkpoint content, T>=2 requests neither publish nor reuse
+    // any prefix cache: cold prefill is deterministic and matches the control-plane path. The
+    // opt-in env exists only to verify the eventual fix; it is not a supported configuration.
+    const bool loop_prefix_cache_safe =
+        base->loop_key < 2 || std::getenv("NINFER_LOOP_UNSAFE_PREFIX_REUSE") != nullptr;
+    base->allow_prefix_reuse = options.allow_prefix_reuse && prompt.identity.reusable &&
+                               loop_prefix_cache_safe;
     base->summary.publish_continuation =
-        options.allow_prefix_reuse && prompt.identity.reusable && context_cache.enabled;
+        base->allow_prefix_reuse && context_cache.enabled;
     if (std::getenv("NINFER_PUBLISH_PROBE") != nullptr) {
         // Which of the three inputs decided the finish-time checkpoint. Without this, "the cache has
         // nothing to store" and "the request never produced a checkpoint" look the same from outside.
@@ -161,18 +182,6 @@ RequestBasePlan ProgramImpl::plan_request(PreparedPromptData&& prompt,
     base->prefix_identity_tag = static_cast<std::uint32_t>(speculative_backend) |
                                 (static_cast<std::uint32_t>(proposal_head) << 8U) |
                                 (static_cast<std::uint32_t>(kv_storage) << 16U);
-    if (options.loop_key) {
-        base->loop_key = *options.loop_key;
-    } else {
-        // Requests that do not come through the serving loop gate (CLI, tests) derive the same
-        // Strata-compatible identity from the adapter and the runtime bypass.
-        const auto& adapter = ninfer::loop::loop_adapter();
-        const int active_passes =
-            adapter.loaded() && !ninfer::loop::loop_adapter_bypass() ? adapter.num_passes : 1;
-        base->loop_key = ninfer::loop::loop_cache_key_for(
-            adapter.loaded(), active_passes, adapter.cd_omega, adapter.cd_thinking,
-            adapter.think_start_id, adapter.think_end_id);
-    }
     std::uint32_t previous = 0;
     for (const auto frontier : prompt.identity.rewrite_execution_frontiers) {
         if (frontier <= previous || frontier > base->summary.prompt_tokens) {
