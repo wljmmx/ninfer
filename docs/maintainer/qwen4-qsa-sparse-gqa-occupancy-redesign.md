@@ -8606,3 +8606,53 @@ EC=14000MiB slots=32768 state_images=1 allow_big=0`（35 defaults）。真实 lo
   另需 extra StateImage 槽的 fork/host-tier 复制（目前只有 cold reset 清零 + Begin-fork 一处复制）
   与 extra pass QSA tail 清零（capture representative 与 cold reset）。时间用尽未实施；
   `NINFER_LOOP_UNSAFE_PREFIX_REUSE` 仅诊断用，T≥2 prefix reuse 继续禁用以防错输出。
+
+## 198. 2026-12-21 01:10 C2 262k LMCache 修好：根因是 C2 auto eviction demote 掉 prefix pages → SharedPrefix fork 不可 fork → capture skip；env on 时降级为 InputReplay-only capture。C1/C2 真 WSL 6555 roundtrip 全通（默认 off）
+
+接 §193 的 C2 缺口。加 `NINFER_CAPTURE_SKIP_PROBE=1` 后 C2 store 日志直接给出：
+`[capture-skip] start_capture not forkable | lane=0 frontier=6008 text=0 backend=1
+text_committed=6008 text_active=1 text_valid=6008`；逐页诊断（capture.cpp 新增，只在该 probe 下打印）
+`page 1..93: device=0 committed=64 want=64 pin_source=0 pin_active=0 retain=1`。即
+**C2 auto eviction contract on**（`lanes<max_concurrency` 等 reasons 全满足；window 4 sink 1、host demotion
+by default）把 6008 时 prefix 的 1..93 页 demote 到 Host，只剩最新 window 在 Device；
+`active_prefix_view_forkable(state.kv->text, 6008)` 逐页要求 device_resident/committed/pin → false，
+`start_capture` 按 appendix FO 直接 `skip_capture`，整个 capture group（roles `0,2` = InputReplay +
+SharedPrefix）被丢掉 → engine 从不 publish 6008 → LMCache 只有 finish 6016（被 §193 的
+`bound_row=-1` 保护 skip）→ restore miss。**不是 LMCache 专属**：WSL LMCache 运行时 host_kv_budget
+从 22.4GB 降到 19.7GB，现在重跑 C2 **DiskKvTier** 也复现同一 `device=0`（23:50 那次 C2 tier 能中
+是因为当时 WSL server 未起、host budget 充裕）；C1 不受影响（C1 eviction auto = off）。
+（side note：`NINFER_CAPTURE_SKIP_PROBE` 的逐页诊断代码留在 capture.cpp，只在 env 下打印。）
+
+### 修复（capture.cpp `start_capture`，只 `NINFER_TIER_PLE=1` 生效；默认 noenv 保持旧的 skip）
+
+在 `shared_prefix && (!text_forkable || !backend_forkable)` 的拒绝分支里，当
+`tier_ple_payload_enabled()` 时不再丢弃整个 capture：把 reservation 里的 **SharedPrefix point 移除**
+（清 `reserved`、清 main/backend tail 预留，沿用既有 `reserve_checkpoint`/tail 失败时 drop SharedPrefix
+的降级写法），保留剩下的 private **InputReplay** point 并继续；之后 `shared=false` 分支不需要 fork，
+`publish_capture` 用 `state.kv` 直接建 checkpoint（role=InputReplay），`export_checkpoint` 此时
+`bound_row=0` 所以 QSA stream/GLE sidecar 正常导出、`publish`/`publish_to_cache` 走通。
+`tier_ple_payload_enabled()` 为 false（默认）时仍 `skip_capture`，默认路径不变。
+日志：`[capture-skip] SharedPrefix dropped (not forkable) | lane=0 frontier=6008 remaining_points=1`。
+权衡：这种（C2 + eviction）场景下 6008 的 SharedPrefix 角色没有 local 跨请求 shared-prefix 索引条目，
+只剩 InputReplay 记录（可发布 LMCache / 供本 request）；输入一致性不靠它。
+
+### 最终实测（最终 build `build_c2_capture_fallback4.log`；每次先 `start_lmcache stop/start` 清 L1）
+
+- **C2 262k LMCache（`--max-concurrency 2 --concurrent`，q4native prompt 6015）**：store 冷答 `OK`
+  (`cached 0`)；store 日志：`SharedPrefix dropped (not forkable) ... remaining_points=1` →
+  `[publish] finish: valid=1 ... frontier=6008` → `[publish] sidecar: ple=147456 qsa_tail=7840
+  qsa_index=0/0 stream_kv=32683520 stream_index=2479040 blocks=1502 row=0` →
+  `[lmcache] store(async) ... ok=1`；finish 6016 仍 skip（不再覆盖）。
+  全新 restore 进程：`[lmcache] header: state 128,816,136 B in ~2 s`；`restore` cache 6008 `OK`、
+  `restore2` cache 6008 `OK`、**并发两请求** `concurrent` = `['OK','OK']` 且均 cache 6008；
+  `restored content equal: True`。**两 lane 并发两答都与 cold `OK`（2 token, stop）一致**（此前
+  C2 曾出现 `OK.` 3-token）。
+- **C1 262k LMCache**：同 §193（cache 6008 OK，两答 OK，off cache0 OK）。本轮重验 C2 前未重跑 C1。
+- **默认 noenv 门禁（最终 build）**：24-id golden `760 1156 682 8194 … 16451 19 12 18`；PPL
+  `1441 0.161607 1.175399`（`.temp/stability_ttft/k3_gates_lmcache_c2fix.txt`）。
+- C1/C2 结果文件：`lmc262_c1.json`、`lmc262_c2.json`、`lmc262_c2.run.txt`。`lmc262_c2.json`
+  最终值：store OK(cached 0)、restore OK(cached 6008)、restore2 OK(cached 6008)、
+  concurrent ['OK','OK'](both cached 6008)、off OK(cached 0)。
+- 未做：graph/eager 分别复测（本轮均默认 graph 设置）、更长 greedy hash、WAL sidecar 持久化
+  （WAL v2 仍不写 sidecar；replay 后 restore 按 miss 拒绝，不会错）。`NINFER_TIER_PLE` 默认仍 off，
+  仅在显式 env 下才用这套 sidecar/降级；默认路径 24-id/PPL 不变。

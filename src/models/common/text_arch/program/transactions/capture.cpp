@@ -349,10 +349,15 @@ bool ProgramImpl::start_capture(SequenceHandle handle) {
         }
         // C2 262k (auto eviction on): the eviction contract has demoted the prefix pages outside
         // its 4-page window to Host, so the SharedPrefix fork (which needs every page Device
-        // resident) is refused. Degrade the group to its private InputReplay point instead of
-        // dropping the whole capture: that point reuses the request's own KV address (no fork),
-        // and the external cache can still be published from it. This mirrors the existing
-        // degradations above (reserve_checkpoint / tail reserve failures).
+        // resident) is refused. With the external tier sidecars enabled (NINFER_TIER_PLE=1)
+        // degrade the group to its private InputReplay point instead of dropping the whole
+        // capture: that point reuses the request's own KV address (no fork), and the external
+        // cache can still be published from it. This mirrors the existing degradations above
+        // (reserve_checkpoint / tail reserve failures). Env off keeps the historical skip.
+        if (!tier_ple_payload_enabled()) {
+            skip_capture(handle);
+            return false;
+        }
         auto& reservation = *request.capture_reservation;
         const auto shared_point =
             std::find_if(reservation.points.begin(), reservation.points.end(), [](const auto& p) {
