@@ -6697,6 +6697,95 @@ gate_up median 97 µs / p90 284 / max 787，fast ~66 µs 的众数 + 慢尾）�
   (c) 或减少 host 命中（placement 静态划分本身是 "冷 expert 放 host" 的策略——可以用 route 统计重新
   选 hot set）。
 
+## 173 addendum（decode-nonmoe，2026-12-20 14:32）：受控 batch8 A/B、25s 释放窗口与 0.29 ms/round 的 nsys 确认
+
+本节是对上一条 decode-nonmoe §173 的补充/更正（源码仍是 `df93db860`，默认 off 未变）。核心：
+**4k wave（哪怕 admission clean）仍无法分辨 0.29ms/round；真正的确认来自同协议 clean nsys 的逐 kernel 时间：
+非 MoE 非 QSA 5.408→5.122 ms/round（−0.286，≈0.29），门禁 golden。**
+
+### (A) controlled clean 协议：12s 不够；25s 改善但仍有随机 → 重试到 clean
+
+- `ctrl_ab.py c1`（4k C8 max128，每 arm 新 server，arm 间 sleep 12s）：base 在 arm 0/2/4 **全部 clean**
+  （`[throughput] ... running 8 (decode-ready 8)`，无 waiting/queue）；best 在 arm 1/3 **全部 7-lane**
+  （`running 7 (decode-ready 7) | waiting 1`，request summary `queue 5.9s`，[tphase] 末尾回到 ~6ms
+  单 lane）→ 之前“sleep 10s 后下一次恢复”是误读：实际是**按位置交替 8/7/8/7**，12s 不够 WDDM 释放。
+- `seq_ab.py diag base,base 25`（连续两个 base，gap=25s）：两次都 clean（queued=0、running 8）。
+  `free_after_mib` 不是判定量（`seq_diag_0_base` free_after=483.1 也 clean；`seq_c2_3_best`
+  free_after=612.3 却 7-lane）。
+- `seq_ab.py c2 base,best,base,best 25`：arm0 base clean / arm1 best clean / arm2 base clean / **arm3 best
+  仍 7-lane**（queue 5.9s）→ 25s 提高成功率但不保证。最终用 `retry_ab.py c3 best,base 1`：**每次跑完解析
+  err，不是 clean 就重试**，得到 `ret_c3_best_1`（clean）与 `ret_c3_base_1`（clean）。
+- **clean 口径**：`[throughput] ... running 8 (decode-ready 8)` 且行内无 `waiting`；且所有 request
+  summary 无 `queue Ns`。`[tphase]`/`[stage]` 行本身没有 batch 字段（每 8 round 一个平均值）；
+  batch8 占比最终用 nsys NVTX `decode.ordinary_round` 的 uint64Value 直方图确认。
+
+### (B) 4k C8 clean wave A/B（4k max128，bin2，FAST vs FAST+Q5_C8+Q8_SHARED）
+
+| clean arm | wall s | mean dt s | [tphase] med / mean ms | gpu_span mean ms |
+|---|---:|---:|---:|---:|
+| `seq_c2_0_base` | 7.49 | 7.18 | 20.56 / 23.01 | 22.96 |
+| `seq_c2_2_base` | 7.22 | 7.05 | 18.01 / 22.42 | 22.37 |
+| `ret_c3_base_1` | 6.72 | 6.55 | 16.20 / 17.74 | 17.71 |
+| `seq_c2_1_best` | 7.04 | 6.89 | 17.19 / 21.17 | 21.14 |
+| `ret_c3_best_1` | 6.69 | 6.42 | 16.33 / 18.93 | 18.90 |
+
+base clean 3 次 mean wall 7.14s / tphase med≈18.0ms；best clean 2 次 mean wall 6.87s / med≈16.8ms；
+但**成对差不可靠**：pair1（c2_0 base→c2_1 best）wall −0.45s、tphase −3.4ms；pair2（c3 best→base）
+wall −0.03s、tphase +0.13ms；同一 base 三次自身 6.72–7.49s（±6%）、tphase med 16.2–20.6ms（±12%）。
+→ 4k wave 噪声 ≫ 0.29ms/round（~1.9%），**不能据它宣称增益**；只用于 8/8、无错与 clean 检查。
+
+### (C) 受控 clean nsys（`nsys_retry.py c4 base,best 1`，重试到 admission clean）
+
+- `nsr_c4_base_1`：rounds 71，batch8 **62**（batch5×3,6×3,7×3,8×62），无 queued lane；
+  `nsr_c4_best_1`：rounds 69，batch8 **57**（batch5×3,6×3,7×6,8×57）。两条 trace 的 batch8 都是
+  稳态绝对主体（~85%），**无 7-lane 平台**（对比 n1/n2 的 q5c8 7-lane trace 是 batch7 75/69、0 batch8）。
+- batch8 逐 kernel/逐 family（ms/round）：
+
+| kernel/family | base | best | Δ |
+|---|---:|---:|---:|
+| q5_rowsplit 合计 | 1.169 | **0.915** | **−0.254** |
+| ├ lm_head [248320,2048] | 0.762（grid31040×2，64r，774µs/call） | **0.503**（grid31040×1，80r，512µs/call） | **−0.259（−34%）** |
+| └ GDN output [2048,4096] | 0.407（C4） | 0.412（仍 C4，未换 C8） | +0.005（噪声，确认未回归） |
+| q8_a16_sliced 合计 | 1.795 | **1.747** | **−0.048** |
+| ├ shared gate/up | 0.354（4.5µs/call，151r/50KB） | **0.335**（4.3µs，48r/16.9KB） | −0.019 |
+| ├ shared down | 0.120（3.0µs，151r/50KB） | **0.110**（2.8µs，45r/16.9KB） | −0.010 |
+| └ GDN in-proj / QSA in-proj / QSA out（未动） | ~1.32 | ~1.30 | 噪声 |
+| qsa_all（task-2 域） | 0.980 | 0.988 | +0.008（噪声） |
+| gdn_recurrent（未开 occ env） | 0.707 | 0.711 | +0.004（噪声） |
+| bf16_mma（hc down+reduce，未动） | 0.634 | 0.634 | 0 |
+| hc_mix（up+reduce，未开 HC_UP8） | 0.628 | 0.631 | +0.003（噪声） |
+| hc_norm | 0.170 | 0.174 | +0.004（噪声） |
+| **非 MoE 非 QSA 合计** | **5.408** | **5.122** | **−0.286（≈0.29ms/round，−5.3%）** |
+
+- 其余非 MoE 小项（gdn_control 0.098/0.102、gdn projected_conv 0.058/0.059、silu 0.048、
+  scaled_add 0.045、rmsnorm 0.039 等）不变。MoE token_gate_up/token_down 两条 trace 差
+  (+0.72/+0.40ms) 是 host-fetch 状态噪声（与本 env 无关），故总 round 差不能用来否定/夸大本改动。
+  （上一条 §173 说 n1 base “q5 1.149→0.898” 是由 n1 all-on trace 的 c8/c4 混合推导；本节的
+  0.915 是 bin2 最终 dispatch 在 clean batch8 trace 的直接测量，包含 shared 的 −0.048 与名义噪声。）
+
+### (D) 门禁（clean A/B 期间/之后重跑，未改 default）
+
+- 默认（无 env；`build-win` 13:36 build = `df93db860` 的源码）：24-id =
+  `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`
+  （golden）；PPL `overall 1441 0.161607 1.175399`（golden）。
+- env-on 24-id（`NINFER_Q5_C8=1 NINFER_DEC_Q8_SHARED=1 NINFER_DEC_HC_UP8=1 NINFER_DEC_GDN_REC_OCC=8`）：
+  同一 golden ids ✓（T=1 只激活 GDN occ=8，验证其 bit-exact）。
+- clean nsys 的 base/best trace 本身是 4k C8 max128 + `NINFER_STAGE_TIMING/TOKEN_PHASE=1`、
+  `NINFER_QSA_STREAM_SLOTS=49152`、`NINFER_MOE_TOKEN_FAST=1`；best 另加
+  `NINFER_Q5_C8=1 NINFER_DEC_Q8_SHARED=1`。
+
+### (E) 复现 / 文件（.temp/nonmoe/）
+
+- clean wave：`bench_mutex.py python .temp/nonmoe/seq_ab.py c2 base,best,base,best 25`；
+  `bench_mutex.py python .temp/nonmoe/retry_ab.py c3 best,base 1`；clean 判定见 `retry_ab.py::clean_check`。
+  `ctrl_ab.py c1`（12s gap）与 `seq_diag` 是 admission 对照。
+- clean nsys：`bench_mutex.py python .temp/nonmoe/nsys_retry.py c4 base,best 1` → `nsr_c4_base_1.*`、
+  `nsr_c4_best_1.*`（.sqlite 导出）；分析 `analyze_ns.py` + `detail_ns.py`。
+  直方图：base `(5,3)(6,3)(7,3)(8,62)`；best `(5,3)(6,3)(7,6)(8,57)`。
+- §173 上一条 (3) 中 “sleep10s 后下一次恢复 batch8” 已在该节改写成 “12s 不够、25s 干净”；本条
+  为同一结论的受控复核与 0.29ms nsys 证据。**默认不变**；未做 shared gate+up 融合（ffn.cpp 改动，
+  估计仅再 ~0.15ms；本轮时间留给受控验证）。262k clean A/B（FAST-only vs FAST+两 env）仍待办。
+
 ## 175. 2026-12-20 14:35 追 host-alias 读（task-9 的 +52 µs/route）：`NINFER_EXPERT_CACHE_MB` 17000/18000/19000 A/B —— **17000 在 slots49152 下把 free_after 吃成 0 → WDDM 抖动（11.4 s）；降到 slots16384 才放得下但无稳定收益** → EC 路线不采用
 
 结论：把 device expert cache 从 16000 往上加，确实把 host expert 数从 79/stream 降到 68/stream
