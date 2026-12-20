@@ -1,235 +1,193 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
-## 2026-12-20 — controller-owned 262k recipe gate + 262k candidate build/gate evidence (RELEASE BLOCKED — NOT RELEASED)
+## 2026-12-21 — final 262k release: loop T=2, streamed tier / LMCache sidecar, DFlash2 fix, WDDM auto-safe
 
-> **Unpublished test artifact — do not use or distribute as a release.** After packaging, the user
-> instructed that no release may be generated until newly identified unresolved limitations are
-> fixed. Packaging was stopped before finalization: no `SHA256SUMS.txt` was produced and the
-> manifest was not finalized. The generated candidate folder was renamed to
-> **`R:\infer-a3b-release-20261220-UNPUBLISHED-TEST`** and marked `UNPUBLISHED-TEST.txt`; it is
-> **not** a release. The previous `R:\infer-a3b-release-20261217` is kept unchanged and remains the
-> last release. Build/gate/smoke evidence below is real and remains valid; the release step is
-> blocked pending the limiting fixes.
-
-Build: commit `ffb7b45e4` (worktree clean; `ninja` re-check reports no work to do). Programs were
-built from those sources on 2026-12-20 at 23:21–23:26 (+08:00). No release folder was produced.
-The unpublished candidate folder (renamed as above) contains the three programs plus the runtime
-DLLs, `console/`, `docs/` (this file and `canonical-benchmark.md`), the learned expert profile
-`profiles\q4_expert_profile.bin` (122,880 B, sha256
-`d50b58d5e3c870ca42d476bb18c934b1256147cae568a07236aae308b1166146`), and an unfinalized
-`manifest.json` — **no `SHA256SUMS.txt`**.
+Build: commit **`6fcc0b89f`** (worktree clean; final rebuild verified `ninja: no work to do`). Release folder:
+**`R:\infer-a3b-release-20261221`** (new; the older `R:\infer-a3b-release-20261217` is kept unchanged;
+the never-released `R:\infer-a3b-release-20261220-UNPUBLISHED-TEST` folder was not touched and is not
+part of this delivery). The folder contains four programs (`ninfer.exe`, `ninfer-serve.exe`,
+`ninfer-perplexity.exe`, `ninfer_bench.exe`), the runtime DLLs, `console/`, `docs/` (this file and
+`canonical-benchmark.md`), the learned expert profile `profiles\q4_expert_profile.bin`, `manifest.json`
+and `SHA256SUMS.txt`.
 
 | program | SHA-256 |
 |---|---|
-| `ninfer.exe` | `cb087ce2c025d5353d44ac266a3ff03f37cd61b9ebc9d1d08694625fd0128973` |
-| `ninfer-serve.exe` | `a05b6424d014c10945b482ff71edaa1b10f3d343476b35318f187562aa38141b` |
-| `ninfer_bench.exe` | `bfff009b444a8b2631be4cb5a7b2a9d5484f2f880dac6fcf6492ca1eecf24eaf` |
+| `ninfer.exe` | `2e545a14d0043c763cfbd0893e998cae6f3a81eb52559583e4b5fd7a78161ec5` |
+| `ninfer-serve.exe` | `8322320149073c9c88ad164155dfe44bcd18fe4de507577a25d49d0925582a7f` |
+| `ninfer-perplexity.exe` | `d45376a3ce0df6e2d440952fbafa290f31fc8a82b9015cb4b6881952bc83f390` |
+| `ninfer_bench.exe` | `6ef4385734127435f080e87253ae7bf379e129d2aea4288d6fb6fdf2f7896b65` |
 
-Gate-only binary built from the same commit (not one of the three shipped programs):
-`build-win\apps\ninfer-perplexity.exe`, sha256
-`5841777e7b55f736f5ec20e083a974323fc3500f9b2f761e1e51f22e78ac6c44`.
+### Release-blocker fixes in this build
 
-### Controller-owned recipe gate: `NINFER_CONTROLLER_RECIPE=1`
+- **DFlash2 + streamed-QSA 262k crash fixed.** Root cause: the tier-event diagnostic argument in
+  `qsa_mix` read `active_qsa_table_rows_host_[0]` on a verify rectangle, whose host metadata span is
+  empty (`target_verify_batch` binds only device tensors). Guarded `tier_event_row` at all four
+  `qsa_tier_event` sites. Console-mode q4native 262k C4 (`--vision --spec dflash2 --draft-tokens 12`)
+  now starts (ready 11.1 s final build) and a 139-token short request answers `OK` (2 tokens, stop,
+  2.10 s). DFlash2 remains opt-in.
+- **WDDM free-memory auto-safe in the controller recipe.** With the gate enabled, the recipe reads
+  `cudaMemGetInfo` at startup: `free_gpu < 22750 MiB` → chunk 2048 (allow_big=0); `< 22500 MiB` →
+  conservative geometry EC14000 / slots32768 / state1 / chunk2048. `NINFER_RECIPE_AUTO_SAFE=0` turns
+  it off; thresholds are env-overridable. `/control/state.recipe` reports the actually applied
+  profile (`auto_safe`, `prefill_chunk`, loop flags; startup_env_defaults/restart_required use it).
+  The console tuned preset gets the matching NVML free check. The 600 MiB warn guard remains; a
+  startup probe cannot cover another process taking GPU memory later.
+- **C1 chunk cap is a recipe rule.** `apply_controller_recipe_defaults` owns `prefill_chunk` (C1
+  auto/performance 4096, stable 2048). Measured on this build: CLI `--prefill-chunk 8192` logs
+  `prefill_chunk 8192 [argv:10]` but `[recipe] mode=auto C=1 ... chunk=4096`. C8 primary remains
+  chunk4096 + EC15300 (log: `chunk=4096 EC=15300MiB ... keep_tail=0` for non-loop). The C1 >4096
+  degradation is GPU FFN wait (`[ffn] route` 11.79→19.18→60.25 ms/layer at 4096/6144/8192; ensure flat
+  0.5–0.8 ms; no WDDM signature), not a memory-pool problem; the recipe cap is the mitigation.
 
-New opt-in gate (unset / `0` keeps the old behaviour and writes no env): with
-`NINFER_CONTROLLER_RECIPE=1` the controller owns the measured q4native 262k recipe. It applies only to
-a q4native artifact at `--max-context 262144`, `--max-concurrency` 1/2/4/8 and Generation; other
-scenes print `[recipe] ... ignored` and change nothing. The gate chooses the startup profile from the
-initial `--controller-mode` and the lane count; afterwards **`POST /control/mode`** switches
-`auto` / `performance` / `stable` at runtime. Explicit operator `NINFER_*` variables always win (the
-recipe only fills unset defaults via `set_env_default`; disagreements log `(operator env wins)`), so
-the only explicit variable needed is the data path:
+### Loop T=2 (local prefix reuse) — gates and limits
+
+Loop pass>=1 KV and StateImage (GDN/hidden + QSA tail) now live in local checkpoints; a T2
+same-depth hit restores source+dest extra state and representative extras are zeroed. Local T2
+prefix reuse is enabled by default (the temporary fail-safe is removed, commit `db3a651ed`).
+- **Full A gates (no NINFER_LOOP_UNSAFE_PREFIX_REUSE): C1 graph 43/43, C1 eager 43/43, C2 lanes2
+  43/43, C4 lanes4 43/43, C8 lanes8 43/43.** T1 outcomes are stock subsets; T1-after-T2 is exact
+  (`4a66`).
+- **C8 loop needs keep-tail capture.** `6fcc0b89f`: when `NINFER_LOOP_ADAPTER` is non-empty and
+  `NINFER_LOOP_EXPERIMENT` is set, the controller recipe selects `KEEP_TAIL_CAPTURE=1` for C8
+  auto/performance (explicit env wins; non-loop C8 stays 0). Final-build check with
+  `.temp/loop_parity/run_loop_parity.py --lanes 8 --t2-cache` (harness loop env + its existing
+  leaf-host/slots8192 overrides, no explicit keep-tail env) gave **43/43**: startup state
+  `loop_runtime_requested=true`, `loop_capture_override=true`,
+  `startup_env_defaults.NINFER_PREFILL_KEEP_TAIL_CAPTURE=1`, `restart_required=[]`; ready 13.59 s;
+  T2 cache hits e.g. cached=[1250,1250], 1245/1224/1237/1267 all PASS. Non-loop C8 auto still logs
+  `keep_tail=0`.
+- **Limits (must be read with the above):** only T=2 was tested (T>2 untested); external LMCache /
+  third-tier T>=2 restore is a safe miss (refused); T2 multi-outcome is accepted (greedy
+  non-determinism; gate is cache/T2 hit + T1 subset, not hit==cold); local loop sidecar is
+  **64 MB per pass per checkpoint** (≈448 MB at T8); the long T2 test used a 6084/6091-token prompt
+  at max_context 262144 (cached 6078, C2), **not** a full 262k-token prompt; pass>=1 StateImage was
+  the last fixed residual (§200); local checkpoint only (no external T2 roundtrip).
+- `NINFER_LOOP_ADAPTER` + `NINFER_LOOP_EXPERIMENT=1` request loop runtime; the loop flag is
+  startup-scoped (no live `/control/loop` change to keep-tail after startup). C8 loop keeps EC15300/
+  slots49152/state8/chunk4096 memory placement.
+
+### Tier / LMCache (`NINFER_TIER_PLE`, default off)
+
+- `NINFER_TIER_PLE=1` enables the PLE + QSA sidecar state-object path: PLE history/tail, QSA
+  per-state-slot tail, QSA page-major index planes, and streamed-QSA blocks. **Streamed 262k QSA
+  tier restore is fixed** (C1/C2 262k DiskKvTier and real WSL LMCache 6555 roundtrip OK):
+  C1/C2 262k LMCache: store cold `OK` (cached 0), fresh-process restore `OK` with **cached 6008**,
+  repeat restore OK, C2 two-lane concurrent restore `['OK','OK']` both cached 6008, no-env off path
+  cold `OK` (cached 0). C2 also fixed the capture/publish race by dropping the non-forkable
+  SharedPrefix point and keeping the private InputReplay capture when the env is on (§198).
+- Default remains **off**; no-env path unchanged (24-id/PPL gates). WAL v2 does not persist the
+  sidecar: replay followed by restore is a safe miss. Real LMCache tier test = WSL server 6555
+  (C1/C2 262k); T>=2 external restore remains safely refused.
+
+### Controller-owned recipe gate (`NINFER_CONTROLLER_RECIPE=1`)
+
+Unset/0 keeps old behaviour. With the gate set, eligible q4native 262k Generation scenes
+(C 1/2/4/8) use the measured profile for the startup `--controller-mode` and lane count; `/control/mode`
+switches auto/performance/stable at runtime for the live parts. Explicit operator `NINFER_*` env
+always wins; only `NINFER_EXPERT_PROFILE=<profile bin>` is needed beyond the gate.
 
 ```
 set NINFER_CONTROLLER_RECIPE=1
-set NINFER_EXPERT_PROFILE=R:\infer-a3b-release-20261220\profiles\q4_expert_profile.bin
+set NINFER_EXPERT_PROFILE=R:\infer-a3b-release-20261221\profiles\q4_expert_profile.bin
 ninfer-serve.exe R:\model\qwen4_35b_a3b_q4native\qwen4_35b_a3b_q4native.ninfer ^
   --host 127.0.0.1 --port 11438 --max-context 262144 --max-concurrency 4 ^
   --kv-dtype rk4v4 --controller-mode auto --spec none --draft-tokens 0
 ```
 
-`--prefill-chunk` is profile-owned for the supported profiles (passing 1024 does not override it;
-the table below is what runs). `NINFER_PREFILL_LANE_QUANTUM` is deliberately **not** written into the
-env defaults, so the live mode keeps control: auto/performance use 8 for C>=2 (1 for C1), stable
-uses 1; an explicit env pins it.
-
-`GET /control/state.recipe` reports `enabled`, `applied`, `profile`
-(`q4native-262k-c1` / `-c2` / `-c4` / `-c8`), `concurrency`, `max_context`, `startup_mode`,
-`startup_env_defaults` (the full applied default list), `live` (`prefill_lane_quantum`,
-`decode_turns_per_prefill`, `prefill_decode_order`, `freeze_after`) and `restart_required`
-(startup-scoped defaults of the current mode that differ from the startup snapshot).
-
 | mode | C | EC MiB | QSA slots | state images | chunk | ALLOW_BIG | KEEP_TAIL | live Q | host tier window |
 |---|---:|---:|---:|---:|---:|---|---|---:|---:|
-| auto | 1 | 16000 | 65536 | 1 | 4096 | 1 | 1 | 1 | 524288 |
-| auto | 2 | 16000 | 65536 | 2 | 4096 | 1 | 1 | 8 | 524288 |
+| auto | 1/2 | 16000 | 65536 | C | 4096 | 1 | 1 | C1=1, C2=8 | 524288 |
 | auto | 4 | 16000 | 49152 | 4 | 4096 | 1 | 1 | 8 | 524288 |
-| auto | 8 | **15300** | 49152 | 8 | **4096** | **1** | 0 | 8 | 524288 |
-| performance | 1/2/4 | same as auto | same | C | 4096 | 1 | **0** | C1=1, C>=2=8 | 524288 |
-| performance | 8 | same as auto C8 | same | 8 | 4096 | 1 | 0 | 8 | 524288 |
+| auto | 8 | 15300 | 49152 | 8 | 4096 | 1 | 0 (loop 1) | 8 | 524288 |
+| performance | 1/2/4 | same as auto | same | C | 4096 | 1 | 0 | C1=1, C≥2=8 | 524288 |
+| performance | 8 | same as auto C8 | same | 8 | 4096 | 1 | 0 (loop 1) | 8 | 524288 |
 | stable | 1/2/4/8 | 14000 | 32768 | 1 | 2048 | 0 | 1 | 1 | unset (stable qsa policy) |
 
-* **auto** = the measured primary recipe of §184/§187/§189 (C4 primary is
-  slots49152/EC16000/state4; C8 primary is EC15300/chunk4096/ALLOW_BIG, adopted from §187/§189).
-* **performance** = same memory placement as auto (not an independently faster memory profile);
-  difference is scheduling: `decode_turns_per_prefill` 8 (auto 3),
-  `prefill_decode_order=mixed-batch-aggressive` (auto `mixed-batch`), freeze disabled (auto 4),
-  KEEP_TAIL_CAPTURE=0 to favour merged-prefill throughput.
-* **stable** = memory-first conservative profile (not an independently benchmarked long-context
-  recipe): EC14000, slots32768, 1 StateImage, chunk2048, no ALLOW_BIG, Q=1, turns=1,
-  `serial-decode-first`. C4 4k startup measured free 3609.0 MiB in §186; no long-sequence
-  throughput promise.
+`performance` has the same measured memory placement as auto (not an independent faster memory
+recipe); it differs in scheduling (`decode_turns_per_prefill` 8 vs 3, mixed-batch-aggressive, freeze
+off, KEEP_TAIL_CAPTURE=0). `stable` is a conservative memory profile, not a long-context benchmarked
+throughput recipe. Live on POST `/control/mode`: controller/policy mode, freeze policy/after,
+decode turns per prefill, prefill/decode order, live `prefill_lane_quantum` (auto/perf 8 for C≥2,
+stable 1; explicit env pins it). Restart-required: EC, QSA_STREAM_SLOTS, STATE_IMAGE_DEVICE_SLOTS,
+QSA_HOST_TIER_WINDOW, ALLOW_BIG/chunk, KEEP_TAIL_CAPTURE, HL_PIN_INCREMENTAL, placement/host flags,
+QSA kernel switches, token-fast and loop flags; `restart_required` lists them (on C1 auto→perf:
+`NINFER_PREFILL_KEEP_TAIL_CAPTURE`; stable: EC, STREAM_SLOTS, HOST_TIER_WINDOW, ALLOW_BIG,
+PREFILL_CHUNK(option)). `/control/state.recipe` reports profile, startup_env_defaults, live,
+restart_required, `auto_safe`, `prefill_chunk`, `loop_runtime_requested`, `loop_capture_override`.
 
-**Live vs restart-required.** Live on `POST /control/mode`: controller/policy mode, freeze
-policy/after, `decode_turns_per_prefill`, `prefill_decode_order`, and the live
-`prefill_lane_quantum` read by the scheduler (unless pinned by an explicit env). Restart-required
-(startup snapshot): EC/`NINFER_EXPERT_CACHE_MB`, `NINFER_QSA_STREAM_SLOTS`,
-`NINFER_STATE_IMAGE_DEVICE_SLOTS`, `NINFER_QSA_HOST_TIER_WINDOW`, `ALLOW_BIG_PREFILL_CHUNK`,
-`NINFER_PREFILL_CHUNK` (option), `KEEP_TAIL_CAPTURE`, `HL_PIN_INCREMENTAL`,
-STATIC_PLACEMENT/SEAT_PRESERVE/HOST_* and QSA kernel split/window/parallel guards or token-fast
-switches. No runtime ENV rewrite / pool resize is claimed. `/control/state.recipe.restart_required`
-lists exactly the differences for the current mode (our C1 test: auto -> `[]`;
-performance -> `[NINFER_PREFILL_KEEP_TAIL_CAPTURE]`; stable -> `[NINFER_EXPERT_CACHE_MB,
-NINFER_QSA_STREAM_SLOTS, NINFER_QSA_HOST_TIER_WINDOW, NINFER_ALLOW_BIG_PREFILL_CHUNK,
-NINFER_PREFILL_CHUNK (option)]`; back to auto -> `[]`).
+### Gates on this final build (2026-12-21, clean `NINFER_*` env unless stated)
 
-**Free-memory guard.** The recipe defaults include `NINFER_MIN_FREE_AFTER_MIB=600` (warn only;
-`NINFER_MIN_FREE_AFTER_MIB_STRICT=1` makes a below-threshold value fail startup). It prints
-`[wddm-guard] ...` after `[qsa-stream] ... free_after_mib`. The threshold is an empirical margin,
-not a guarantee: WDDM can enter a slow window below ~500 MiB free (observed ~409 tok/s prefill
-windows); prefer free >=600–700 MiB. This build's 4k auto smokes measured free_after 921.8 (C1),
-741.6 (C2), 697.9 (C4), 816.8 (C8) MiB.
+- **24-id q4native** (`ninfer.exe`, fp8, max-context 1024, greedy): `760 1156 682 8194 1092 7701 310
+  381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18` = **golden**.
+- **PPL** (`ninfer-perplexity.exe`): `overall 1441 0.161607 1.175399` = **golden**.
+- **Canonical short bench** (clean env, q4native,
+  `ninfer_bench.exe --weights <q4native> -p 4096 -n 128 --kv-dtype fp8 --max-ctx 8192 -r 3 --warmup 1`):
+  run1 pp4096 **12368.81 ± 25.94**, tg128 **185.32 ± 0.33**; run2 (reported) pp4096 **12352.75 ± 5.26**,
+  tg128 **184.80 ± 0.52** tok/s. (Reference 11,939.84 / 182.10; recorded as measured.)
+- **Strict-recipe graph outcomes** (`k3_run.py --hash --cuda-graph`, §163 recipe + decode envs +
+  `STATE_IMAGE_DEVICE_SLOTS=1`): C1 4k chars/64 new **1/1**, 64 tokens, prompt 1255, wall 0.98 s,
+  sha **`4bc1b213…`** (one of the two known C1 outcomes); C8 4k/24 new 8 lanes **8/8**, wall 5.41 s,
+  hashes `83349930 fa7111e2 95327eb9 8cc31ed0 396d2a2c 1f6d7d83 83349930 83349930` — all in the
+  recorded §154/§161/§163 outcome pool.
+- **Unit tests**: `ninfer_controller_recipe_test.exe` → `controller recipe: ok` (gate, profiles,
+  env-default precedence, auto-safe startup profile, loop keep-tail helper/record);
+  `ninfer_kv_checkpoint_test.exe` → `ALL OK`.
+- **Recipe gate smokes** (gate + `NINFER_EXPERT_PROFILE` only, fresh server per C): C1 (three-mode
+  roundtrip below) free_after **1116.0 MiB**; C2 auto free 935.2 MiB, 2/2 8 tokens, wall 1.225 s;
+  C4 auto free 895.2 MiB, 4/4, wall 2.362 s; C8 auto free 1016.0 MiB, 8/8, wall 3.717 s. All
+  `auto_safe=false`, `prefill_chunk=4096`, `loop_runtime_requested=false`, `restart_required=[]`;
+  `[recipe] auto-safe: free_gpu_mib=23036.0 ... -> none` (thresholds not triggered). C2/C4/C8
+  startup_env_defaults as in the table (C8 = EC15300/slots49152/state8/chunk4096/ALLOW_BIG=1/
+  keep_tail=0 non-loop). C1 three-mode `auto→performance→stable→auto`: all POST 200, waves 1/1
+  24 tokens hash **83349930**, live Q=1, turns 3→8→1→3, order mixed-batch→…→serial-decode-first→…,
+  freeze 4→0→4→4; restart_required `[]` → `[NINFER_PREFILL_KEEP_TAIL_CAPTURE]` →
+  `[EC, STREAM_SLOTS, HOST_TIER_WINDOW, ALLOW_BIG, PREFILL_CHUNK (option)]` → `[]`.
+- **C8 loop default keep-tail** (see loop section): 43/43, state loop flags and KEEP_TAIL=1.
+- **DFlash2 console smoke**: ready 11.1 s, 139-token short request `OK` (stop, 2 tokens, 2.10 s).
+- **Prior loop A gates** (§199/§200) on their builds: C1 A9/A20, C2 A10, C4 A11, C8 A19 all 43/43;
+  final-build default C8 loop check above 43/43.
 
-### Gates on this build
-
-All GPU runs were serialized through `.temp/qsa_stream/bench_mutex.py`; no other agent/GPU job was
-running. Clean gate = all `NINFER_*` removed from the environment.
-
-* **24-id q4native** (clean env, `ninfer.exe`, fp8, max-context 1024, greedy, `--print-token-ids`):
-  `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`
-  = **golden** (rc 0, 24 tokens, finish output-limit).
-* **PPL** (clean env, `ninfer-perplexity.exe`): `overall 1441 0.161607 1.175399` = **golden** (rc 0).
-* **Canonical short bench** (clean env, q4native,
-  `ninfer_bench.exe --weights <q4native> -p 4096 -n 128 --kv-dtype fp8 --max-ctx 8192 -r 3 --warmup 1`),
-  two back-to-back runs: run1 pp4096 **12173.41 ± 38.62** tok/s, tg128 **181.85 ± 0.37**; run2
-  (reported, clock-window protocol) pp4096 **12120.58 ± 74.80**, tg128 **181.93 ± 0.63** tok/s.
-  Prefill clears the 11,939.84 reference; decode is within noise of the historical 182.10
-  reference (recorded as measured, not forced).
-* **Strict-recipe graph hash outcomes** (`k3_run.py --hash --cuda-graph`; §163 recipe +
-  the new decode envs + `NINFER_STATE_IMAGE_DEVICE_SLOTS=1`, C=1 4k64 / C=8 4k24):
-  * C1 4k chars / 64 new: **1/1**, 64 tokens, prompt 1255, finish length, wall 1.02 s,
-    reasoning_sha256 **`839c71ae593b…`** = one of the two historical outcomes
-    (`4bc1b213…` / `839c71ae…`).
-  * C8 4k chars / 24 new, 8 lanes: **8/8**, wall 5.46 s, hashes in lane order
-    `83349930 fa7111e2 47bdc748 8cc31ed0 396d2a2c 1f6d7d83 83349930 83349930` — all in the
-    recorded §154/§161/§163 outcome pool.
-* **Unit tests**: `ninfer_controller_recipe_test.exe` -> `controller recipe: ok` (gate on/off,
-  three profiles × C1/2/4/8, env defaults, explicit-env precedence, live quantum 8<->1);
-  `ninfer_kv_checkpoint_test.exe` -> `ALL OK` (includes PLE/QSA tail/QSA index span round-trips).
-
-**Recipe gate smokes** — one fresh `ninfer-serve` per row, environment contains only
-`NINFER_CONTROLLER_RECIPE=1` and `NINFER_EXPERT_PROFILE=<profile>`:
-
-| C, mode | profile | ready s | free MiB | live Q/turns/order/freeze | restart_required | wave |
-|---|---|---:|---:|---|---|---|
-| 1, auto | `q4native-262k-c1` | 9.08 | 921.8 | 1/3/mixed-batch/4 | `[]` | 1/1, 24 tok, 0.716 s, sha 83349930 |
-| 2, auto | `q4native-262k-c2` | 8.59 | 741.6 | 8/3/mixed-batch/4 | `[]` | 2/2, 8 tok, 1.290 s, sha c189d55a ×2 |
-| 4, auto | `q4native-262k-c4` | 9.59 | 697.9 | 8/3/mixed-batch/4 | `[]` | 4/4, 8 tok, 2.336 s |
-| 8, auto | `q4native-262k-c8` | 12.10 | 816.8 | 8/3/mixed-batch/4 | `[]` | 8/8, 8 tok, 3.563 s |
-
-`/control/state.recipe.startup_env_defaults` confirmed the table above (33 defaults for C1,
-36 for C2/C4/C8); in particular C8 auto = `NINFER_EXPERT_CACHE_MB=15300`,
-`NINFER_QSA_STREAM_SLOTS=49152`, `NINFER_STATE_IMAGE_DEVICE_SLOTS=8`,
-`NINFER_ALLOW_BIG_PREFILL_CHUNK=1`, `NINFER_PREFILL_KEEP_TAIL_CAPTURE=0` and the
-`[recipe] mode=auto C=8 ... chunk=4096 EC=15300MiB slots=49152 state_images=8 allow_big=1 keep_tail=0
-live_quantum=8` log line; C1/C2/C4 auto matched the §186/§189 values. All waves were
-`finish=length`, no HTTP errors, server alive after the wave.
-
-**C1 short three-mode round-trip** (same process, 4k / 24 new; `auto → performance → stable → auto`,
-all POSTs **200**): live quantum 1 always; turns 3 → 8 → 1 → 3; order mixed-batch →
-mixed-batch-aggressive → serial-decode-first → mixed-batch; freeze 4 → 0 → 4 → 4;
-restart_required `[]` → `[KEEP_TAIL_CAPTURE]` → `[EC, STREAM_SLOTS, HOST_TIER_WINDOW, ALLOW_BIG,
-PREFILL_CHUNK(option)]` → `[]`. Every wave was 1/1, 24 tokens, hash **83349930**; walls were
-0.716 / 0.233 / 0.229 / 0.235 s. The latter three are cache-hit waves (cached 1249), so the walls
-are not a throughput A/B — they prove the switch and numeric service.
-
-Prior evidence still applies: §186 measured the three-mode live switch on C2/C4/C8 and loop C1
-T1<->T2 in graph and eager, with C8 loop T2 refused (0/8, HTTP 500); §189 confirms that C8
-refusal with the EC15300 profile. Long 262k throughput was not re-run under the gate on this final
-build (the 262k numbers below are the §184/§187 env-injected measurements).
-
-### 262k q4native performance snapshot (reference; not re-run on this exact HEAD)
+### 262k q4native performance snapshot (reference; §184/§187 env-injected, not re-run on this build)
 
 | C | ninfer prefill tok/s | ninfer per-lane decode tok/s | wall s | free MiB |
 |---:|---:|---|---:|---:|
 | 1 | 7550 | 133.6–137.2 (max_new 64/128) | 35.24–35.88 | 1001.6–1026.7 |
 | 2 | 7455 | 88.3 | 71.12 | 822.2 |
 | 4 | 7170 | 38.75 mean (23.4–58.8) | 150.06 | 734.4 |
-| 8 | 6625 | 31.4 mean (18.6–52.9), 31.9 normalized | 324.4 | 844.2 |
+| 8 | 6625 | 31.4 mean (18.6–52.9), norm 31.9 | 324.4 | 844.2 |
 
-Recipes: C1 state1/slots65536/EC16000/chunk4096 (prefill 7550, decode 133.6–137.2);
-C2 state2/slots65536/EC16000/chunk4096 (7455, wall 71.12, free 822.2);
-C4 state4/slots49152/EC16000/chunk4096 (prefill 7170, wall 150.06, free 734.4, 4/4, 0 WDDM);
-C8 state8/slots49152/EC15300/chunk4096/ALLOW_BIG (prefill 6625, wall 324.4, free 844.2, 8/8,
-0 WDDM). C8 per-lane decode is **31–32 tok/s in the current post-reboot environment without FAST**;
-pre-reboot FAST runs measured 48–51 tok/s. The C8 number is a mean with a wide lane spread
-(18.6–52.9); it is not a 150–180 tok/s per-lane claim.
+C1 (state1/slots65536/EC16000/chunk4096) vs Strata 0.1.85 UD-Q4_K_XL no-spec (`--spec 2
+--suffix-draft 0 --lookup-max-t 0`, C8 `--ple-io direct`, same prompts/seeds, 262k, max_new64,
+greedy): Strata C1 prefill 6954.0 / decode 123.8; C2 6441.6–7772.5 (quiet 7721.5–7730.1) / per-lane
+73.5 (quiet 78.4); C4 7495.5–7584.3 / 37.2 (quiet 48.2); C8 5813.9–6327.6 / 28.5 (quiet 29.4).
+C8 per-lane decode is **31–32 tok/s in the current post-reboot environment without FAST**
+(pre-reboot FAST runs 48–51). The 262k throughput numbers were measured on earlier intermediate
+builds with env injection; only the 4k recipe smokes and clean-env gates above were re-run on this
+final build.
 
-Strata 0.1.85 (UD-Q4_K_XL, same 875k-char text/seeds, 262k, max_new 64, greedy, no-spec;
-C8 `--ple-io direct`) measured on the same machine in separate runs (§9 of the strata-bench
-report) — reference only:
+### Known limitations / operational notes
 
-| C | Strata prefill tok/s (per-lane range / sum) | Strata steady decode per-lane / aggregate | wall s |
-|---:|---|---|---:|
-| 1 | 6954.0 | 123.8 / 123.8 | 38.241 |
-| 2 | 6441.6–7772.5 / 7044.5 (quiet 7721.5–7730.1) | 73.5 / 140.4 (quiet 78.4 / 149.7) | 111.877 |
-| 4 | 7495.5–7584.3 / 7539.8 (quiet 7493.0–7594.5) | 37.2 / 141.5 (quiet 48.2 / 179.9) | 182.658 |
-| 8 | 5813.9–6327.6 / 6226.3 (quiet 6254.5–6362.6) | 28.5 / 201.2 (quiet 29.4 / 208.0) | 393.961 |
-
-So against the real Strata no-spec baseline, ninfer C1 prefill is 7550 vs 6954 (+8.6%) and decode
-133.6–137.2 vs 123.8 (+7.9–10.8%); C2/C4 cache-hit lanes and windows differ, do not compare
-uncontrolled wall times. C2/C4 prefill (7455 / 7170) is below Strata's quiet runs
-(~7725 / ~7540); C8 prefill 6625 is above Strata's 6226 sum-rate. C2/C4/C8 decode per-lane
-(88.3 / 38.75 / 31.4) is above Strata's slow-sample 73.5 / 37.2 / 28.5 and roughly mixed against
-the quiet 78.4 / 48.2 / 29.4. These comparisons are indicative, not same-window A/B.
-
-### Known limitations and operational notes
-
-* **C8 loop T=2 is unsupported**: with the loop env and batch-8 requests, POST `/control/loop
-  passes=2` then 8 concurrent 4k requests gives 0/8 HTTP 500
-  (`loop: ... a batch of 2 rows is not supported`); server stays alive. Needs per-lane
-  pass/state-slot/KV-row binding and extra-state request lifecycle — not a recipe env fix. C1
-  loop T1<->T2 was measured OK (§186); T2 is not bit-exact (T1 bypass is the stock exact output).
-* **Streamed 262k QSA tier restore is not supported**: `NINFER_TIER_PLE` is **default off**. With
-  it enabled, DiskKvTier restore now works only for non-streamed QSA (C2/32768 restore output
-  back to cold `OK`, five part hashes equal); streamed QSA has no page-major index planes in the
-  payload and is explicitly refused. Do not enable `NINFER_TIER_PLE` in production/console/evals.
-* **LMCache `CachedCheckpoint` PLE fields are not implemented**: only the shared
-  `TierCheckpointPayload` / DiskKvTier (`NINFER_KV_TIER_DIR`) path carries the PLE + QSA
-  sidecars; the real LMCache server path still has no PLE (or QSA) fields.
-* **DFlash2 console crash**: C4/262k console launches with `--vision --spec dflash2 --draft-tokens 12`
-  crash during warmup (rc 3221225477, `0xC0000005`); without dflash2 they run. DFlash2 remains
-  opt-in/non-default; not fixed here.
-* **WDDM / free memory**: free_after < ~500 MiB can fall into a slow window (~409 tok/s prefill,
-  low power); thresholds are empirical. Use `NINFER_MIN_FREE_AFTER_MIB=600` (warning) and prefer
-  >=600–700 MiB; memory baselines vary ±100 MiB between sessions. C4 auto 4k smoke was 697.9 MiB
-  this time (still >600).
-* **C1 chunk > 4096 degrades**: chunk6144 prefill 7020–7100 tok/s, chunk8192 drops to 3220; keep
-  chunk4096 for C1.
-* **C8 chunk4096 requires `NINFER_EXPERT_CACHE_MB=15300`**: with EC15700 chunk4096 leaves only
-  ~320–340 MiB and hits WDDM slow (~819 tok/s); the old safe fallback is chunk2048 + EC15700
-  (free 745.2, wall 348.64). The gate's C8 profile now pins EC15300; to fall back, turn the gate
-  off and use the §184 env list.
-* **C4 4k startup free 697.9 MiB** is close to the 600 MiB warning line (previous measurements
-  732.9–734.4); device baseline variance can trip the warning. The guard warns (or fails with
-  `_STRICT=1`), it does not auto-recover.
-* **Stable is not a long-context benchmarked recipe**; performance differs from auto in
-  scheduling and capture policy, not in memory placement/size. C1 performance/stable short waves
-  are cache-hit smoke only; no throughput claim is made for the other modes/C's.
-* The 262k throughput numbers above were measured on earlier intermediate builds with explicitly
-  injected env (§184/§187) and are not re-measured under `NINFER_CONTROLLER_RECIPE=1` on this
-  final build. Gate/loop/smoke results on this build are 4k-scale plus the clean-env gates.
-* The older `R:\infer-a3b-release-20261217` folder is retained for rollback/reference.
+- **Loop**: only T=2 tested; T>2 untested; external LMCache/third-tier T>=2 restore is a safe miss;
+  T2 is multi-outcome (accepted, not bit-exact); local loop sidecar 64 MB/pass/checkpoint;
+  T2 long test was ~6k-token prompt at 262144 max context, not a full 262k-token prompt; C8 loop
+  relies on the startup controller keep-tail rule (explicit `NINFER_PREFILL_KEEP_TAIL_CAPTURE=0`
+  opts out at the cost of loop prefix reuse).
+- **Tier/LMCache**: `NINFER_TIER_PLE` default off; with it on, C1/C2 262k real WSL 6555 roundtrip
+  passes; WAL v2 does not carry the sidecar (safe miss); T>=2 external restore refused; no real
+  external T2 roundtrip.
+- **Memory**: WDDM slow windows can occur below ~500 MiB free (observed ~409 tok/s); 600 MiB is a
+  warning not a guarantee; auto-safe uses startup free memory only (a later process can still take
+  VRAM); prefer free >=600–700 MiB. C4/C8 recipe smokes measured 895.2/1016.0 MiB at free_gpu 23036.
+- **C1 chunk>4096 degrades** (GPU FFN route/wait; recipe pins 4096; no kernel fix). **C8 chunk4096
+  requires EC15300** (EC15700 + chunk4096 hits WDDM slow); non-loop C8 uses keep_tail=0.
+- **DFlash2 is opt-in** and 262k C4 console path now works; not default. MTP path not covered by
+  this release note.
+- **Loop C8 non-loop short prompts** still use the strict keep_tail=0 merge-fold profile; with loop
+  runtime requested the controller selects keep-tail=1 (startup-scoped).
+- Strata comparisons are same-machine separate-run references (their own windows), not controlled
+  A/B; C2/C4 quiet/slow ranges overlap ninfer's own variance.
+- Older `R:\infer-a3b-release-20261217` is retained; the unpublished 2026-12-20 candidate is
+  ignored. Model artifacts are unchanged; see manifest for paths/sizes/SHA256.
 
 ## 2026-12-17 — QSA 1M slow-window + merged-prefill fix release
 

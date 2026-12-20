@@ -8862,3 +8862,42 @@ A12/A13 只有 35/43（T1/T2 同 prompt 只剩 finish checkpoint，cached=0）�
   `/control/loop` 开关不会改变已应用的 keep-tail，需重启切换（显式 env=0 作为 opt-out）。
 - 无 loop env 但显式 keep-tail=1/0 的旧路径语义不变；无 `NINFER_CONTROLLER_RECIPE` 时本改动
   完全不生效。
+
+## 2026-12-21 02:10 FINAL RELEASE：`R:\infer-a3b-release-20261221`（HEAD 6fcc0b89f，clean rebuild + 全门禁通过）
+
+- **Build**：HEAD `6fcc0b89fd9eaa46b14f159faffc8837506dc047`（clean）。`cmake --build build-win ...` 以
+  vcvars64 构建 `ninfer / ninfer-serve / ninfer-perplexity / ninfer_bench` + `controller_recipe_test` +
+  `kv_checkpoint_test` 后复跑 → `ninja: no work to do`；exe 时间：serve 01:56:38、其它 02:05。sha256：
+  `ninfer.exe` 2e545a14…78161ec5，`ninfer-serve.exe` 83223201…25582a7f，`ninfer-perplexity.exe`
+  d45376a3…2bc83f390，`ninfer_bench.exe` 6ef43857…7896b65。
+- **Release**（新目录，未覆盖旧目录）：4 程序 + 运行时 DLL + `console/` + `docs/` +
+  `profiles\q4_expert_profile.bin` + `manifest.json` + `SHA256SUMS.txt`。旧 `...20261217` 保留；
+  `...20261220-UNPUBLISHED-TEST` 未动且不在交付中。
+- **门禁（final build，clean env）**：24-id golden
+  `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`；
+  PPL `overall 1441 0.161607 1.175399`；canonical short bench run1 12368.81±25.94 / 185.32±0.33，
+  run2 (report) **12352.75±5.26 / 184.80±0.52**（参考 11,939.84 / 182.10）；strict-recipe 4k graph：
+  C1 4k64 `4bc1b213…`（pool，1/1，wall 0.98 s），C8 4k24 8/8 wall 5.41 s，hashes
+  `83349930 fa7111e2 95327eb9 8cc31ed0 396d2a2c 1f6d7d83 83349930 83349930`（全在已知 pool）；
+  unit `controller recipe: ok` / `kv_checkpoint ALL OK`。
+- **Recipe gate**（gate + 数据路径）：auto C1（三档 run）free_after **1116.0**、C2 **935.2** (2/2)、
+  C4 **895.2** (4/4)、C8 **1016.0 MiB** (8/8)，free_gpu=23036 → auto-safe `none`；`auto_safe=false`、
+  `prefill_chunk=4096`、`loop_runtime_requested=false`、`restart_required=[]`。C1 三档往返 POST 200、
+  hash 83349930、restart 列表与 §186 一致；`--prefill-chunk 8192` 仍被 recipe 记 chunk=4096；非 loop
+  C8 日志 `keep_tail=0`。
+- **C8 loop default keep-tail**（`run_loop_parity.py --lanes 8 --t2-cache`，harness loop env，
+  不显式 set keep-tail）：**43/43**（`.temp/loop_parity/final5_loop_c8_default.json`）；ready 13.59 s；
+  `loop_runtime_requested=true`、`loop_capture_override=true`、
+  `startup_env_defaults.NINFER_PREFILL_KEEP_TAIL_CAPTURE=1`、`restart_required=[]`；日志
+  `[recipe] loop runtime requested on C8 auto: KEEP_TAIL_CAPTURE=1 default`、`keep_tail=1`。
+  完整 A 门 C1 graph/eager、C2/C4/C8 43/43 见 §199/§200。
+- **DFlash2 console smoke**：`console_probe --mode console` ready 11.1 s；139-token prompt → `OK`
+  （2 tokens, stop, 2.10 s）。WDDM auto-safe、C1 chunk cap 如 §195。
+- **限制**：loop 只测 T=2（T>2 未测）；external LMCache/tier T>=2 safe miss；T2 multi-outcome 接受；
+  local loop state sidecar 64 MB/pass/ckpt；T2 长测是 6084/6091-token prompt@262144（cached 6078），
+  不是 full-262k prompt；`NINFER_TIER_PLE` 默认 off（=1 时 C1/C2 262k WSL 6555 roundtrip，cached 6008；
+  WAL v2 不带 sidecar）；C1 chunk>4096 退化（recipe 固定 4096）；C8 chunk4096 需 EC15300；
+  WDDM auto-safe 仅看启动时 free。262k 性能数字仍引用 §184/§187（env 注入、旧中间 build），
+  最终 build 只重跑了 4k recipe smoke 与 clean-env 门禁。
+- **证据**：`.temp/release_final/final*`（gates、bench、recipe smoke、chunk override、dflash smoke）、
+  `.temp/loop_parity/final5_loop_c8_default.json`、`.temp/controller_recipe/final4_*`。

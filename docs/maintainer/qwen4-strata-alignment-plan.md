@@ -1,50 +1,38 @@
 # Qwen4 q4native Strata 4f07a6b18 alignment plan (2026-12-19)
 
-## Status — 2026-12-20 23:45 candidate built/gated, RELEASE BLOCKED (unpublished test)
+## Status — 2026-12-21 02:10 FINAL RELEASE (`R:\infer-a3b-release-20261221`)
 
-- **Release BLOCKED / unpublished candidate only**: user instructed that no release may be
-  generated until newly identified unresolved limitations are fixed. A candidate folder from
-  commit `ffb7b45e4` was generated before that instruction and was renamed to
-  `R:\infer-a3b-release-20261220-UNPUBLISHED-TEST` with `UNPUBLISHED-TEST.txt`; it has **no
-  `SHA256SUMS.txt`** and its manifest is not finalized. Do not distribute or treat it as a
-  release. The previous `R:\infer-a3b-release-20261217` is untouched and remains the last release.
-  The candidate contains `ninfer.exe` / `ninfer-serve.exe` / `ninfer_bench.exe` + runtime DLLs,
-  `console/`, `docs/`, `profiles\q4_expert_profile.bin`, `manifest.json`. Gate-only binary
-  `build-win\apps\ninfer-perplexity.exe` is from the same build/commit.
-- **Gates (clean env)**: 24-id golden
+- **Released**: `R:\infer-a3b-release-20261221` from commit **`6fcc0b89f`** (clean tree; final rebuild
+  `ninja: no work to do`). Folder = 4 programs (`ninfer.exe`, `ninfer-serve.exe`, `ninfer-perplexity.exe`,
+  `ninfer_bench.exe`) + runtime DLLs + `console/` + `docs/` + `profiles\q4_expert_profile.bin` +
+  `manifest.json` + `SHA256SUMS.txt`. `R:\infer-a3b-release-20261217` retained; the unpublished
+  2026-12-20 candidate (`...-UNPUBLISHED-TEST`) is not a release and was not touched.
+- **Gates (final build, clean env)**: 24-id golden
   `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`;
-  PPL `overall 1441 0.161607 1.175399`; canonical short bench (run2)
-  pp4096 **12120.58 ± 74.80**, tg128 **181.93 ± 0.63** (run1 12173.41 / 181.85; reference
-  11,939.84 / 182.10). Strict-recipe 4k gates: C1 4k64 `839c71ae` (pool), C8 4k24 8/8 with
-  hashes all in the §154/§161/§163 outcome pool. Unit `controller recipe: ok`, `kv_checkpoint ALL OK`.
-- **Recipe gate** (`NINFER_CONTROLLER_RECIPE=1` + `NINFER_EXPERT_PROFILE` only): auto C1/C2/C4/C8
-  4k smokes 1/1, 2/2, 4/4, 8/8 (`finish=length`); `/control/state.recipe` showed
-  `q4native-262k-c1/c2/c4/c8`, the expected `startup_env_defaults` (C8 = EC15300/slots49152/state8/
-  chunk4096/ALLOW_BIG/keep_tail=0), live Q 1/8/8/8 and `restart_required=[]` at startup.
-  C1 three-mode round-trip auto→performance→stable→auto: all POST 200, hashes all `83349930`;
-  restart_required `[]` → `[KEEP_TAIL_CAPTURE]` → `[EC, STREAM_SLOTS, HOST_TIER_WINDOW, ALLOW_BIG,
-  PREFILL_CHUNK(option)]` → `[]`; live Q 1, turns 3→8→1→3. Free after: 921.8 / 741.6 / 697.9 /
-  816.8 MiB (C1/C2/C4/C8 auto).
-- **262k performance snapshot** (reference, §184/§187 env-injected; not re-run under the gate on
-  final HEAD): C1 prefill 7550, decode 133.6–137.2 vs Strata no-spec 123.8; C2 7455 / decode-lane
-  88.3; C4 7170 / wall 150.06 / free 734.4; C8 6625 / wall 324.4 / free 844.2 / decode-lane
-  31–32 (post-reboot no-FAST; pre-reboot FAST 48–51). Real Strata no-spec reference (C1/C2/C4/C8)
-  and full tables are in the 2026-12-20 release notes.
-- **Release-blocker work (2026-12-21 00:25, §195)**: (A) DFlash2+streamed-QSA 262k verify crash
-  root-caused (`qsa_tier_event` read an empty `active_qsa_table_rows_host_` span in `qsa_mix`) and
-  fixed with a `tier_event_row` guard; console-mode vision+dflash2 262k C4 starts (15.1 s ready)
-  and answers `OK` on a 139-token prompt (2.2 s). (B) recipe startup auto-safe: free_gpu <22750 MiB
-  → chunk2048; <22500 → EC14000/slots32768/state1/chunk2048; `NINFER_RECIPE_AUTO_SAFE=0` disables,
-  thresholds env-overridable; console tuned preset gets the NVML free check; `/control/state.recipe`
-  adds `auto_safe` + `prefill_chunk`. Fresh auto: C4 free 922.0, C8 1042.8 MiB at free_gpu 23036
-  (thresholds not triggered); forced-branch runs validate both downgrade actions. (C) controller
-  recipe owns C1 chunk=4096 (CLI `--prefill-chunk 8192` logged chunk=4096); C8 chunk4096+EC15300
-  confirmed; no code fix for >4096 route/GPU-wait growth (not WDDM).
-- **Known limits / remaining**: C8 loop T2 unsupported; streamed 262k QSA tier restore unsupported
-  (`NINFER_TIER_PLE` default off, non-streamed C2/32768 restore OK, LMCache `CachedCheckpoint` PLE
-  fields missing); WDDM free <500 slow (guard 600 warn; recipe/console auto-safe free check added);
-  C1 chunk>4096 degrades; C8 chunk4096 requires EC15300. Not done: gate-level long 262k throughput
-  re-measure, stable long-sequence benchmark, C4 performance independent 262k A/B, C8 loop T2.
+  PPL `overall 1441 0.161607 1.175399`; canonical short bench run2 pp4096 **12352.75 ± 5.26**, tg128
+  **184.80 ± 0.52** (run1 12368.81 / 185.32; reference 11,939.84 / 182.10). Strict-recipe graph:
+  C1 4k64 `4bc1b213` (pool), C8 4k24 8/8 all hashes in §154/§161/§163 pool. Unit `controller recipe: ok`,
+  `kv_checkpoint ALL OK`.
+- **Recipe gate** (gate + `NINFER_EXPERT_PROFILE` only): auto C1 free 1116.0 (three-mode), C2 935.2 (2/2),
+  C4 895.2 (4/4), C8 1016.0 MiB (8/8), `auto_safe=false`, `prefill_chunk=4096`, loop flags false,
+  `restart_required=[]`; free_gpu 23036 → auto-safe none. C1 auto→perf→stable→auto POST 200 all,
+  hash 83349930, restart lists unchanged. C1 `--prefill-chunk 8192` still logs recipe chunk=4096.
+- **Loop T=2** (local prefix reuse default; docs §196–201): full A gates C1 graph/eager, C2 lanes2,
+  C4 lanes4, C8 lanes8 = 43/43. Final-build C8 loop default (harness, controller auto, no explicit
+  keep-tail env) = **43/43**: `loop_runtime_requested=true`, `loop_capture_override=true`,
+  `KEEP_TAIL_CAPTURE=1`, `restart_required=[]`, ready 13.59 s; non-loop C8 auto logs `keep_tail=0`.
+  Limits: only T=2 tested; T>2 untested; external LMCache/tier T>=2 safe miss; T2 multi-outcome
+  accepted; local loop sidecar 64 MB/pass/ckpt; long T2 test = 6084/6091-token prompt at 262144 max
+  context (cached 6078), not a full 262k-token prompt.
+- **Tier/LMCache** (NINFER_TIER_PLE default off): with `=1`, streamed 262k QSA tier restore +
+  C1/C2 262k real WSL 6555 roundtrip OK (cached 6008, C2 two-lane concurrent OK; §192/§193/§198).
+  WAL v2 no sidecar (safe miss); T>=2 external restore refused.
+- **Blockers**: DFlash2+streamed-QSA crash fixed (§195; final console smoke ready 11.1 s, 139-token
+  prompt OK 2 tokens 2.10 s); WDDM recipe/console auto-safe (§195); C1 chunk>4096 recipe cap; C8
+  chunk4096+EC15300. 262k performance snapshot unchanged (§184/§187 env-injected reference): C1 7550 /
+  133.6–137.2, C2 7455 / 88.3, C4 7170 / wall 150.06, C8 6625 / wall 324.4 / free 844.2 / 31–32.
+- **Known limits**: as in the 2026-12-21 release notes. Not done: gate-level long 262k throughput
+  re-measure, stable long-sequence benchmark, T>2 loop, full-262k T2 prompt.
 
 This is the active implementation plan for the 24 GB RTX 4090 Qwen4-35B-A3B q4native work.
 Strata reference checkout: `H:/TeleAgentWorks/.temp/strata-official` at `4f07a6b18`
