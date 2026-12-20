@@ -7522,9 +7522,14 @@ NINFER_QUEUE_PREFILL_RATE=4000;NINFER_EXPERT_CACHE_MB=15700;NINFER_PREFILL_LANE_
    相对 GB 级 KV 可忽略；还要考虑 tier 命中时 binding 的 `if (!ple_snapshot) throw` 与
    `import_slot(slot, *snapshot)` 的 lane 槽位。涉及 5 个文件、一个二进制格式版本，属中等改动，
    必须有 24-id/PPL + 重启进程 restore 精确性门禁后才可默认；本轮只做评估，不改。
-8. **未跑**：本轮没有跑 24-id/PPL gate（只改 capture 的 env 分支、console 预设和 guard，默认模型
-   路径/数值不变）；建议 push 前按惯例跑 `k3_gates.py all`。默认路径下新增 printf only when
-   `NINFER_CAPTURE_SKIP_PROBE` set。
+8. **门禁（补跑，当前 build）**：`python .temp/qsa_stream/bench_mutex.py python
+   .temp/qsa_stream/k3_gates.py all`（默认 exe = `build-win/apps/ninfer.exe` /
+   `ninfer-perplexity.exe`，clean `NINFER_*` env，22:02 跑完）：
+   - 24-id rc=0，**golden**：`760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874
+     883 2548 286 2414 3376 48 16451 19 12 18`（log `.temp/qsa_stream/k3_gate_24id.log`）
+   - PPL rc=0，**golden**：`overall 1441 0.161607 1.175399`（log `k3_gate_ppl.log`）
+   - `k3_gates.py all` 只含 24-id/PPL；4k64 / C8 4k24 hash outcome 门禁不在其中，**未补跑**。
+   默认路径下新增 printf only when `NINFER_CAPTURE_SKIP_PROBE` set。
 
 ### 复现 / 文件
 
