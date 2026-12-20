@@ -6221,3 +6221,72 @@ token kernels。把 FAST 的 software pipeline 从 depth-1 加深到 **depth-2**
   45→48 warps 的 occupancy 可能不是主瓶颈；也可能是 cap 后寄存器溢出/local spill 抵消。
 - 本轮该 build 的默认门禁（24-id/PPL）已在 §170(4) 对 13:07 build 验过；13:14 build 只多了
   `MinBlocks` 模板默认=1（同代码）+ env 分支，未再重跑门禁（没跑新 env）。
+
+## 171. 2026-12-20 13:30 task-8：indexer score **key-tile-major** 原型（K 跨 query-tile 复用 8×，env `NINFER_QSA_SCORE_KTILE=1`）— bit-exact、coarse score 1.515→1.229 ms/layer（−19%），但 C8 262k aggregate 仍 6.06k（345.56 s），未达 7k；给出“仅 indexer 不可能到 7k”的阻塞算术
+
+结论：按 lead 指示做了 **indexer score 跨 query-tile 复用 K** 的 env-gated 原型（默认 off 走旧 kernel）。
+新 kernel `indexer_score_ktile_int8_kernel`（仅 Streamed、Quantized int8、VectorCache、batch==1、width>16）
+以 **(query-tile group, key tile) 的 key-tile-major** 调度：一个 CTA 负责 **2 个 64-key tile**（共享内存
+`Q 32 KB + 2×K 16 KB = 64 KB`；256 threads；138 regs，**0 spill**），先把两个 K tile 反量化到 shared
+一次，再循环处理一个 group span 的 query-tile（每 group 载入一次 Q，供两个 K tile 复用）；grid =
+`pairs × group_chunks`，group_span 由 host 在 {8,4,2,1} 里按 `pairs*ceil(groups/gs) >= sms*3/4`
+选，最大程度 K 复用（deep：pairs=128, groups=8 → gs=8 → 128 CTA 一波；K 每 tile 只反量化 1 次而非 8 次，
+Q 载入 2× 复用）。每个 query 的 MMA 步序/ReLU/`__shfl_xor 4,8`/score 写条件与原 kernel 完全相同；K 超出
+某 group 自身 visible 的行可能被多载，但写 score 仍按 `visible(slot)` 门控，写入的每个 score bit 不变。
+小几何（pairs*ceil(groups/1) < sms*3/4）返回 false 回退旧 kernel。
+
+### (1) 实测
+
+| 项 | 旧 kernel | KTILE=1 | 说明 |
+|---|---:|---:|---|
+| C1 262k diag deep coarse score | 1.515 ms/layer | **1.229 ms/layer** | −0.286 ms/layer（−19%）；partition 0.452→0.453、finish 0.220→0.213、refine 1.099→1.106、select 0.058→0.057 都不变；idx 合计 3.34→3.06 ms/layer（−2.9 ms/chunk） |
+| C1 262k 输出 hash（max_new8） | `ccdb5b0b23a6…` | **`ccdb5b0b23a6…` 完全相同** | clean `k3_c1_ktile_clean` 与 diag `k3_c1_ktile_diag` 均同 hash（bit-exact 证据） |
+| C1 262k state1/slots65536 wall | 36.94 s（k3_final） | 37.79 s clean / 37.49 s diag | 无端到端收益（单 lane 噪声/主机侧限制） |
+| **C8 262k graph state8/slots49152 max_new64** | **344.74 s，8/8，6,073 tok/s**（§166） | **345.56 s，8/8，6,059 tok/s** | **无 aggregate 收益**（+0.8 s，噪声内）；`k3_c8_262k_mn64_s49152_ktile` |
+
+### (2) 为什么 indexer-score 优化不可能把 C8 推到 7k（详尽阻塞数据）
+
+- C8 262k 每 2048-token 等效 chunk：`344.74 s / (2,093,674/2048) = 337.2 ms`；7k 需要
+  `2048/7000 = 292.6 ms`，即 **−44.6 ms/chunk（−13.2%）**。
+- deep QSA 下 indexer 合计仅 **33.1 ms/chunk**（coarse 1.49 + partition 0.45 + finish 0.21 +
+  refine 1.096 + select 0.058，×10 层）；本轮 KTILE 只把 coarse 1.515→1.229（−2.9 ms/chunk）。
+  **即使把整个 indexer 变成 0，C8 也只能到 337.2−33.1=304.1 ms → 2048/0.3041 = 6.73k**，仍 <7k。
+- GQA kernel 34.0 ms/chunk（2.28 GB/layer @ ~670 GB/s 近显存带宽，单靠读流量共享才能降；即便清零也只到
+  6.76k）；resolver+upload 1.2 ms/chunk（parallel 后）；prep 4.3 ms/chunk。QSA deep 全部约
+  72.5 ms/chunk（C1 级）。
+- 8 lane 时端到端另有 host/调度争用：C8 baseline 2048-equiv 337.2 ms vs C1 state1 291 ms（+46 ms）；
+  本轮 3 个 host/kernel 小改动（§168 AR/PFD/scorefast）均未减少这 46 ms；C8 throughput 采样
+  host 约 100-104%，direct/demand/AR 三配置时间序列几乎重合 → 触发点不在 QSA demand/upload
+  或 direct pin 的 host 记账。要 ≥7k 需要同时改 **GQA 读流量共享** 以及 host/FFN 级固定成本，
+  单靠 indexer score（即使完全消除 K 冗余）不够；这是本轮无法达到 7k 的量化阻塞。
+- indexer KTILE 原型本身是正的 kernel 级收益（coarse −19%，bit-exact），但 deep C8 的 bottleneck
+  不在这个 kernel；保留 env-gated 原型（默认 off）供后续与 GQA/其他合并使用。
+
+### (3) 正确性 / 门禁（exe `build-win/apps/k3_qsa9.exe`，含 KTILE 代码，默认 off）
+
+- 24-id canonical（`k3_qsa9_cli.exe`，无 env）：`760 1156 682 8194 1092 7701 310 381 449 23513 4108
+  593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18` = golden（`k3_gate_24id.log`）。
+- PPL：`overall 1441 0.161607 1.175399` = golden（`k3_gate_ppl.log`，13:14 `ninfer-perplexity.exe`）。
+- 4k chars /64 new C1 graph + §166 env + `NINFER_QSA_SCORE_KTILE=1`：`839c71ae593b…`（pool
+  `4bc1b213/839c71ae`），prompt1255 finish=length（`k3_gate64_ktile.wave`）。
+- C8 4k24 graph + 同 env：ktile-on 两次 8/8：run1 `83349930 fa7111e2 47bdc748 a8ec9ac9 2bed1a55
+  1f6d7d83 230d605c 83349930`（`a8ec9ac9` 为未见过的 C8 noise outcome），run2 `83349930 fa7111e2
+  47bdc748 8cc31ed0 396d2a2c 1f6d7d83 83349930 83349930` 全在历史 pool；同 exe ktile-off 对照
+  `83349930 fa7111e2 47bdc748 8cc31ed0 2bed1a55 1f6d7d83 83349930 83349930` 全 pool。4k prompt 的
+  indexer columns≤384、pairs≤3，KTILE 的 CTAs 门槛不足 → **实际走旧 kernel**，hash 差异来自 C8
+  多 lane greedy run-to-run；`a8ec9ac9` 未复现。
+- C8 262k 8/8（`k3_c8_262k_mn64_s49152_ktile`），无求值错误；C1 262k hash 同 §163。
+
+### (4) 复现 / 代码
+
+- C1 diag：`k3_run.py --name k3_c1_ktile_diag --exe build-win\apps\k3_qsa9.exe --hash --extra
+  "NINFER_QSA_STREAM_SLOTS=65536;NINFER_QSA_TIER_GROUP0=2048;NINFER_QSA_RESOLVE_PARALLEL=1;
+  NINFER_QSA_INDEX_WINDOW=256;NINFER_QSA_REFINE_FAST=1;NINFER_QSA_SCORE_KTILE=1;
+  NINFER_STATE_IMAGE_DEVICE_SLOTS=1;NINFER_QSA_INDEX_TIMING=1"`（37.49 s，hash 同 baseline）。
+- C8 262k：同 §166 命令 + `NINFER_QSA_SCORE_KTILE=1`，exe `k3_qsa9.exe` → `k3_c8_262k_mn64_s49152_ktile.{err,wave}`
+  （345.56 s，8/8）。
+- 本 commit 仅：`src/ops/softmax_attention/qsa/{indexer_score.cuh,indexer_launch.cu}`（新增
+  `indexer_score_ktile_int8_kernel` + `launch_score_ktile` + env `NINFER_QSA_SCORE_KTILE`，默认
+  off 旧路径不变）+ 文档 §171。strict state8/slots65536 仍因当前 free_after 低处 WDDM slow
+  state（819 tok/s），留最终内存恢复复测；C1 7.07k（state1/slots65536）与 7.01k（state8/slots53248）
+  仍成立；C8 最佳仍 6.073k（§166）。

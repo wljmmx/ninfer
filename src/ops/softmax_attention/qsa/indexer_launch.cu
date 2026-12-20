@@ -57,6 +57,34 @@ void launch_score(IndexerArguments a, DeviceExecutionView execution) {
         launch_score_tile<32, VectorCache, Streamed, Quantized, Quantized4, QuantizedFp8>(
             a, execution);
 }
+
+// NINFER_QSA_SCORE_KTILE=1: key-tile-major indexer score (see indexer_score_ktile_int8_kernel).
+// Returns false when the geometry does not fit this prototype so the caller keeps the old kernel.
+inline bool launch_score_ktile(IndexerArguments a, DeviceExecutionView execution) {
+    if (a.batch != 1 || a.width <= 16) return false;
+    const int groups   = (a.width + 31) / 32;
+    const int keytiles = a.columns / kIndexerKeyTile;
+    const int pairs    = (keytiles + 1) / 2;
+    const int sms      = execution.multiprocessor_count;
+    int group_span = 0;
+    for (int cand = 8; cand >= 1; cand /= 2) {
+        if (cand > groups) continue;
+        const int ctas = pairs * ((groups + cand - 1) / cand);
+        if (ctas >= (sms * 3) / 4) { group_span = cand; break; }
+    }
+    if (group_span == 0) return false;
+    const int gchunks = (groups + group_span - 1) / group_span;
+    const auto kernel = indexer_score_ktile_int8_kernel;
+    static bool attr_set = false;
+    if (!attr_set) {
+        const auto status =
+            cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+        CUDA_CHECK(status);
+        attr_set = true;
+    }
+    kernel<<<pairs * gchunks, 256, 65536, execution.stream>>>(a, gchunks, group_span);
+    return true;
+}
 } // namespace
 
 void launch_indexer(const Tensor& query, const QsaIndexCacheView& cache, const QsaBatchView& batch,
@@ -154,10 +182,16 @@ void launch_indexer_streamed(const Tensor& query, const QsaIndexerStreamCache& c
         const int select_workers = std::max(
             1, std::min(waves * execution.multiprocessor_count, a.width * a.batch * a.partitions));
         if (index_timing) (void)cudaEventRecord(tev[window_index * 4 + 0], execution.stream);
+        static const bool score_ktile = [] {
+            const char* value = std::getenv("NINFER_QSA_SCORE_KTILE");
+            return value != nullptr && *value != '\0' && std::strtol(value, nullptr, 10) != 0;
+        }();
         if (quantized && cache.key_bits == 4)
             launch_score<true, true, true, true, false>(a, execution);
         else if (quantized && cache.key_bits == 1)
             launch_score<true, true, false, false, true>(a, execution);
+        else if (quantized && score_ktile && launch_score_ktile(a, execution))
+            ; // new key-tile-major prototype launched
         else if (quantized)
             launch_score<true, true, true, false, false>(a, execution);
         else
