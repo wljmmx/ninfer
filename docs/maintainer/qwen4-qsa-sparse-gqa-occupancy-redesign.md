@@ -7374,3 +7374,75 @@ INDEX_WINDOW=256/REFINE_FAST=1/QUEUE_PREFILL_RATE=4000）+ `NINFER_EXPERT_CACHE_
   `k3_c8_262k_q1_ec15700_r2_0.err`（free 586.2 但 slow state，invalid）。
 - 本轮无 source change（默认 Q=1 不变；源码 HEAD fbaee1042）；文档本节为 §179 addendum。
   未做：strict slots65536（free 不够）、EC16000 的 clean Q=8/Q=1（free_after <500）。
+
+
+## 182. 大 prefill chunk 测试：C1 3072 同窗 A/B 快 ~4.2%（6.84→7.15k），4096 free_after=0 崩；C8 3072 仍 6.11k <7k
+
+结论：`--prefill-chunk 1024` 在 `max_concurrency>1` 下会被提升为 **2048**（模型默认逻辑），
+所以"当前 C1 基线"实际是 2048。用 `--prefill-chunk 3072` + `NINFER_ALLOW_BIG_PREFILL_CHUNK=1`
+（>2048 的显式 chunk 会被并发 clamp 回 2048，必须给这个 env）得到：**C1 262k 同窗 A/B 2048
+38.1–38.3 s / 6.83–6.84k → 3072 36.5–36.7 s / 7.11–7.15k（−1.6 s / −4.2%）**，free_after
+545.6→321.7 MiB。**4096 在 C1 262k 下 free_after_mib=0.0 → WDDM slow state（818 tok/s），
+不可用**。C8 262k adjusted 配方（EC15700/slots49152/state8/Q=8）用 3072 跑出 **342.57 s /
+6,111.7 aggregate / 8/8 / TTFT 5m10.4–5m41.3 / free_after 596.8**，仍 **<7k**（需要 299.1 s）。
+不改变默认、无源码改动；默认 chunk 仍 2048（1024 被提升），3072 只是 CLI/env 选项。
+
+### (1) 为什么基线是 2048 / 怎么开 3072、4096
+
+- `model_instance.cpp`：`prefill_chunk == 1024 && max_context >= 4096 && Generation` 时 → 并发
+  (`max_concurrency > 1`) 取 **2048**（否则 4096）；并且 `max_concurrency > 1` 时
+  `prefill_chunk > 2048` 被 clamp 回 2048，**除非 `NINFER_ALLOW_BIG_PREFILL_CHUNK=1`**。
+  所以 §157 起 C=1 跑一直是 `[pass] ... chunk=2048`。本轮的 3072/4096 都用了这个 env（仅 A/B）。
+- 配方 = §163 recipe（C1 262k eager：state1/slots65536/group0=2048/RESOLVE_PARALLEL=1/
+  INDEX_WINDOW=256/REFINE_FAST=1）+ `--prefill-chunk 3072|4096` + ALLOW_BIG。只 env/CLI。
+
+### (2) C1 262k A/B（eager，prompt 260,038，max_new 8，`k3_run.py`；同窗口连续跑）
+
+| arm | chunk | wall | TTFT | prefill | free_after MiB |
+|---|---:|---:|---:|---:|---:|
+| `p0_base_c1`（17:26，早先窗口） | 2048 | 35.60 s | 35.5 s | 7.34k | — |
+| `p182_c1_ch2048` | 2048 | 38.3 s | 38.2 s | 6.83k | 545.6 |
+| `p182_c1_ch3072` | 3072 | **36.7 s** | 36.7 s | **7.11k** | 321.7 |
+| `p182_c1_ch2048_b` | 2048 | 38.1 s | 38.1 s | 6.84k | — |
+| `p182_c1_ch3072_b` | 3072 | **36.5 s** | 36.5 s | **7.15k** | — |
+| `p182_c1_ch4096` | 4096 | 818 tok/s（slow state，520 s 后杀） | — | — | **0.0** |
+
+- 同窗 2048 vs 3072：38.2 → 36.6 s（−1.6 s / −4.2%）；两次重复一致。注意本轮窗口的 2048 基线
+  比 17:26 的 35.60 s 慢约 7%（机器状态漂移）；**同窗口配对是可信的**，3072 的 7.11–7.15k
+  略高于 §163 记录的 7.06k 但低于早先窗口的 7.34k。
+- 4096：启动 `[qsa-stream] streamed_device_mib=2232.5 free_after_mib=0.0`，`[layer] ...
+  ffn 353 ms/layer`，`throughput prefill 818 tok/s` → 显存被 workspace 吃满进入 WDDM slow
+  state；不可采用。3072 的 free_after 321.7 MiB 虽可跑两轮，但比 2048 少了 224 MiB，
+  属"可以 A/B，不贸然进默认"的余量。
+
+### (3) C8 262k（adjusted：EC15700/slots49152/state8/Q=8，graph，8 lane，max_new 64）
+
+extra = `NINFER_QSA_NO_TIER_WINDOW_DIRECT=0;NINFER_QSA_STREAM_SLOTS=49152;NINFER_QSA_TIER_GROUP0=2048;
+NINFER_QSA_RESOLVE_PARALLEL=1;NINFER_QSA_INDEX_WINDOW=256;NINFER_QSA_REFINE_FAST=1;
+NINFER_QUEUE_PREFILL_RATE=4000;NINFER_EXPERT_CACHE_MB=15700;NINFER_PREFILL_LANE_QUANTUM=8`
+（3072 arm 再 + `NINFER_ALLOW_BIG_PREFILL_CHUNK=1`，`--prefill-chunk 3072`）。
+
+| arm | chunk | wall s | aggregate tok/s | TTFT s | free_after | 8/8 |
+|---|---:|---:|---:|---|---:|---:|
+| §179 `k3_c8_262k_q8_ec15700_r2_0`（早先窗口） | 2048 | 347.55 | 6,024 | 312.4–346.6 | 588.2 | 8 |
+| `p182_c8_262k_ch3072_q8` | 3072 | **342.57** | **6,111.7** | **310.4–341.3** | 596.8 | 8 |
+| `p182_c8_262k_ch2048_q8`（之后的窗口） | 2048 | 382.87 | 5,468.4 | 346.0–381.5 | 696.2 | 8 |
+
+- 3072 arm 的 342.57 s / 6,111.7：早先 §179 的 2048 arm（347.55 / 6,024）只快 1.4%；**同一窗口的
+  2048 对照这次只跑到 5,468 tok/s**（throughput 全程比 3072 arm 低：首桶 4.91 vs 6.13k，稳态
+  6.96–7.37 vs 7.38–8.01k；free_after 还更高 696.2），说明该窗口的机器状态显著漂移，不是干净的
+  chunk A/B。因此 C8 的 3072 收益**没有** C1 那样被同窗配对确认；**无论哪个窗口都 <7k**
+  （7k 需 2,093,674/7000 = 299.1 s；3072 最好 342.57 s）。无 `unable to reserve` /
+  `cudaError` / `CUDA_CHECK` / `illegal`（0 条）。
+
+### (4) 文件 / 复现
+
+- C1：`python .temp/qsa_stream/bench_mutex.py python .temp/qsa_stream/k3_run.py --name X
+  --extra "NINFER_QSA_RESOLVE_PARALLEL=1;NINFER_QSA_INDEX_WINDOW=256;NINFER_QSA_REFINE_FAST=1;
+  NINFER_STATE_IMAGE_DEVICE_SLOTS=1"`（2048；1024 自动提升）/ 再加
+  `--prefill-chunk 3072 --extra ...;NINFER_ALLOW_BIG_PREFILL_CHUNK=1`；
+  日志 `p182_c1_ch2048*.err`、`p182_c1_ch3072*.err`、`p182_c1_ch4096.err`。
+- C8：`k3_run.py --cuda-graph --lanes 8 --chars 875000 --max-new 64 --prefill-chunk 3072
+  --extra "<上面 extra>;NINFER_ALLOW_BIG_PREFILL_CHUNK=1"` → `p182_c8_262k_ch3072_q8.{err,wave}`，
+  对照 `p182_c8_262k_ch2048_q8.{err,wave}`。
+- 本轮无 source change（默认 2048 不变；3072 只 CLI/env）。`git` 只多本 §182。
