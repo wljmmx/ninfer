@@ -7,6 +7,7 @@
 // offsets -- an entry from another geometry must be a miss, never silently wrong KV.
 
 #include "core/lmcache_state_payload.h"
+#include "core/lmcache_sidecar.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -156,6 +157,64 @@ int main() {
         const auto view   = decode_state_object(object, kImageBytes, kChunkBytes);
         expect(view.has_value() && view->valid_tokens == 0,
                "a zero length is carried verbatim (the caller decides it is a miss)");
+    }
+
+    // Q54 sidecar blob: PLE snapshot + QSA tail/index/streamed blocks, magic + version. The
+    // transport that would carry it through LMCache is not wired yet (the inline state group has
+    // one exact registered shape); this is the versioned format + the checks a reader must do.
+    {
+        using ninfer::core::lmcache::CheckpointSidecar;
+        using ninfer::core::lmcache::decode_sidecar;
+        using ninfer::core::lmcache::encode_sidecar;
+        using ninfer::core::lmcache::kSidecarHeaderBytes;
+        const auto empty_blob = encode_sidecar(CheckpointSidecar{});
+        expect(empty_blob.size() == kSidecarHeaderBytes, "an empty sidecar is a bare header");
+        const auto empty_back = decode_sidecar(empty_blob);
+        expect(empty_back.has_value() && empty_back->empty(),
+               "an empty sidecar decodes (no PLE/QSA on a non-PLE model)");
+
+        CheckpointSidecar in;
+        in.ple_history.assign(12, std::byte{0x21});
+        in.ple_tail[0] = -5;
+        in.ple_tail[1] = 7;
+        in.ple_started = true;
+        in.qsa_tail.assign(8, std::byte{0x22});
+        in.qsa_index.assign(16, std::byte{0x23});
+        in.qsa_index_pages = 2;
+        in.qsa_stream_kv.assign(6, std::byte{0x24});
+        in.qsa_stream_index.assign(4, std::byte{0x25});
+        in.qsa_stream_blocks = 3;
+        in.qsa_stream_source_row = 1;
+        const auto blob = encode_sidecar(in);
+        expect(blob.size() == kSidecarHeaderBytes + 46, "a full sidecar carries every section");
+        const auto out = decode_sidecar(blob);
+        expect(out.has_value(), "a full sidecar decodes");
+        if (out) {
+            expect(out->ple_history == in.ple_history && out->ple_tail[0] == -5 &&
+                       out->ple_tail[1] == 7 && out->ple_started && !out->ple_valid,
+                   "the PLE history/tail/flags survive");
+            expect(out->qsa_tail == in.qsa_tail && out->qsa_index == in.qsa_index &&
+                       out->qsa_index_pages == 2,
+                   "the QSA tail and page-major index survive");
+            expect(out->qsa_stream_kv == in.qsa_stream_kv &&
+                       out->qsa_stream_index == in.qsa_stream_index &&
+                       out->qsa_stream_blocks == 3 && out->qsa_stream_source_row == 1,
+                   "the streamed-QSA blocks/source row survive");
+        }
+        auto bad_magic = blob;
+        bad_magic[0] = std::byte{0};
+        expect(!decode_sidecar(bad_magic).has_value(), "a wrong sidecar magic is refused");
+        auto bad_version = blob;
+        bad_version[4] = std::byte{2};
+        expect(!decode_sidecar(bad_version).has_value(), "a wrong sidecar version is refused");
+        auto bad_flags = blob;
+        bad_flags[24] = std::byte{4};
+        expect(!decode_sidecar(bad_flags).has_value(), "unknown PLE flags are refused");
+        expect(!decode_sidecar(std::span<const std::byte>(blob).first(blob.size() - 1)).has_value(),
+               "a truncated sidecar is refused");
+        std::vector<std::byte> longer(blob);
+        longer.push_back(std::byte{0});
+        expect(!decode_sidecar(longer).has_value(), "a sidecar with trailing bytes is refused");
     }
 
     std::printf("%s\n", failures == 0 ? "ALL OK" : "FAILURES");
