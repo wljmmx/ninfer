@@ -129,6 +129,14 @@ void execute(const Tensor& x, const RoutedSwiGLUProfile& profile, const CudaSwiG
                          duplicates, maxfreq, order[0], freq[order[0]], order[1], freq[order[1]],
                          order[2], freq[order[2]], order[3], freq[order[3]], order[4],
                          freq[order[4]]);
+            // Full per-expert histogram of the step (env-gated, default off): the input for
+            // re-ranking the static placement's hot set by real routing frequencies.
+            if (std::getenv("NINFER_MOE_ROUTE_HIST") != nullptr) {
+                std::fprintf(stderr, "[moehist] layer=%llu tok=%d", 
+                             static_cast<unsigned long long>(seq % 40), tokens);
+                for (const int f : freq) { std::fprintf(stderr, " %d", f); }
+                std::fputc('\n', stderr);
+            }
             std::fflush(stderr);
             ++seq;
         } else {
