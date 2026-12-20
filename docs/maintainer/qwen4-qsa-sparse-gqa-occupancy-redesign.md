@@ -6290,3 +6290,106 @@ Q 载入 2× 复用）。每个 query 的 MMA 步序/ReLU/`__shfl_xor 4,8`/score
   off 旧路径不变）+ 文档 §171。strict state8/slots65536 仍因当前 free_after 低处 WDDM slow
   state（819 tok/s），留最终内存恢复复测；C1 7.07k（state1/slots65536）与 7.01k（state8/slots53248）
   仍成立；C8 最佳仍 6.073k（§166）。
+
+## 172. 2026-12-20 13:45 task-9：GQA 读流量共享的 bit-exact 不可行性 + C8 vs C1 +46ms 的量化归因（GPU 饱和/同步等待，非 host 算术）；QSA scope 内无法把 C8 推到 7k（不再改源码）
+
+结论：task-9 按 lead 指示评估了 **GQA 读流量/共享** 与 “C8 相对 C1 的 +46ms 到底来自哪里”。
+1) GQA 跨 query 共享 K/V tile 在“每 query 算术与 merge 顺序 bit-exact”下**不可行**（见 (1)），
+   只做量化，没有可提交的 env-gated 原型；
+2) +46ms 归因：**不是 host 算术/FFN ensure**（C8 ensure 0.52 == C1 0.52，mask/ple 基本同），而是
+   8 lane 的 **GPU 饱和后在 `ffn.route` / `mixer.attn` 的 stream-sync 等待**（每层各 +1.0ms 左右）；
+3) 量化证明：C8 2048-token 等效 337.2ms，7k 需 292.6ms（**−44.6ms/chunk**）；QSA scope 内
+   所有 bit-exact 可动项上限（KTILE −2.9 + GQA 理想带宽 −11.2 + resolver 已 −→ 0 + prep 小）
+   **约 ≤19ms/chunk**，远小于 44.6；即使把整个 indexer 或 GQA 归零也只到 6.73k/6.76k。
+   单靠 QSA scope 不可能达 C8 7k；需 GDN/FFN 等其它 GPU work 或调度级改动。
+本轮无源码改动（仅文档），继续用 `build-win/apps/k3_qsa9.exe`（fbc47d283，KTILE 默认 off）。
+
+### (1) 为什么 GQA 读流量共享不能 bit-exact
+
+- GQA kernel（Streamed rk4v4，singleKV InPlace，16-key/1-warp/CTA）每 CTA 负责 `(query, kv_head)`，
+  一个 CTA 内已经复用 rpk=12 个 query head 的同一 K/V tile；两个 kv_head 的 planes 互不相交（head
+  offset 不同），跨 kv_head 没有可共享字节。跨 query 共享只剩一种：同一块 K/V tile 给多个 query 用。
+- 但每个 query 的 selected block id 顺序 = indexer top-k 的 **rank 顺序**（不是位置顺序），online
+  softmax 按这个顺序分块累计（QK→softmax→PV，rank 分块之间 alpha rescale 的顺序决定 round）。两个
+  query 的 top-512（从 16384 superblocks 里选）列表/顺序几乎必然不同（同集合不同 rank 顺序也很常见）；
+  用一个公共 block 顺序为多个 query 服务会把至少一个 query 的累计/重缩放顺序改掉 → 非 bit-exact。
+  按“完全相同 id 序列”分组能共享的 query 数实测趋近 1（2048 query 的 top-512 大多互异），没有收益。
+- 因此 GQA 只能做 **更快的等价读取**：路径是提高有效带宽/隐藏延迟，而不是减少总 bytes；2.28 GB/layer
+  （2048q×512 blocks×2176 B）@ 34ms/chunk = 670 GB/s；假设完美到 4090 峰值 ~1 TB/s，最多
+  ~22.8ms/chunk → 省 **~11.2ms/chunk**（aggregate 仅 ~+0.2k），且这还需重写 load/occupancy 才可能。
+- 可行的 GQA 微优化仍是“不改变 tile 内 MMA/softmax 顺序”的：降低单KV staging barrier/寄存器溢出
+  （当前 singleKV InPlace 168 regs 但 ptxas 报 ~1KB spill/frame）、把 Q 预处理/地址复用再做；收益上限
+  受 670 GB/s 限制，不能单靠它达 7k。
+
+### (2) C8 vs C1 的 +46ms：数字归因
+
+- 每 2048-token 等效：C8 baseline 344.74 s / (2,093,674/2048=1022.3 chunks) = **337.2ms**；
+  C1 state1/slots65536 36.94 s / 126.99 chunks = **291.0ms**；差 **+46.2ms（+15.9%）**。7k 需
+  292.6ms ⇒ 要消掉 44.6ms（几乎全部差距）。
+- 逐层 host 分段（同 STAGE_TIMING 日志、同 columns=2048 deep 窗口）：
+
+| deep 每层均值 | C8 slots49152（k3_c8_262k…s49152） | C1 demand state8（k3_respar_iw256） | 差 |
+|---|---:|---:|---:|
+| `[ffn]` 总（=route+ensure+mask） | 6.27 ms | 5.26 ms | **+1.01** |
+| `├ ffn.route`（stream sync 等 GPU） | 5.66 ms | 4.65 ms | **+1.01** |
+| `├ ffn.ensure`（host 记账） | 0.52 ms | 0.52 ms | 0 |
+| `[mixer] attn`（QSA host+等 GPU） | 3.09 ms | 2.11 ms | **+0.98** |
+| `[mixer] ple_apply` | 0.14 ms | 0.21 ms | −0.07 |
+
+  ⇒ 多出来的不是 QSA/FFN 的 host 算术或 ensure/PLE：ensure 完全相同、mask≈0、PLE 更小；增量全部在
+  **`ffn.route` 的 stream sync 等待**和 **`mixer.attn` 的 QSA 同步等待**，即 8 lane 抢同一张 GPU
+  后 host 线程在 sync 点排队的时间。C8 的 `host%` 采样 ~100-104% 不能说明 CPU 忙在有效算术；
+  8 lane 时间片下 sync 等待与其它 lane 的 host 工作重叠。
+- 吞吐时间序列支持“GPU 饱和”而非 host 变慢：C8 baseline 每 50s 桶
+  `[7.70, 6.88, 6.31, 5.90, 5.57, 5.32, 4.19]k tok/s`——早期 8 lane 的 GPU 有余量时比 C1 的 ~7k
+  还快（QSA shallow 的 FullPrefix 便宜），随 context 增长 QSA GPU work（indexer columns ∝visible、
+  GQA 固定 34ms/chunk）不断叠加，8 份 lane 把 GPU 填满后 aggregate 单调下降到 4.2k；C1 state1
+  单 lane 全程 ~7k 平（GPU 有余量，host-bound）。C8 的 3 个 host/kernel 实验（§168 AR/PFD/scorefast）
+  对这个 46ms 全部无效，也佐证不是 host 记账而是 GPU work。
+- 为什么槽位/内存救不了：C8 在 slots49152 的 demand 阶段（visible_blocks>49152，尾段）会因 8 lane
+  不同 table_row 共用 49152 slots 而互相驱逐已选块，上传/回收成本随 context 增大；C1 demand 单 lane
+  没有这种驱逐（所以 C1 slots49152 仍 6.93k）。但即便把 slots 提到 65536 让 C8 全程 direct，direct
+  阶段本身也随 context 从 7.7k 掉到 5.3k（QSA indexer/GQA GPU 增长），按桶外推 aggregate 约
+  6.1-6.3k，仍不可能到 7k；且当前环境 state8/slots65536 free_after 过低（~263–360 MiB）直接
+  触发 WDDM slow state（819 tok/s），strict 先留内存恢复。slots53248 C8 实测中途吞吐塌到 1.64k
+  并中止（§168）。
+
+### (3) QSA scope 内可达上限 vs 7k 需要的 44.6ms（阻塞算术）
+
+deep chunk QSA GPU 组成（10 层，C1 级）：prep 4.3 + indexer 33.1（coarse 1.49 + part 0.45 +
+finish 0.21 + refine 1.10 + select 0.06）+ GQA 34.0 + resolver/upload 1.2 ≈ **72.5 ms/chunk**
+（其余 ~264.7ms/chunk 为 GDN 37 + FFN kernels ~99 + PLE/post/tail 等，非本 scope）。
+
+| QSA scope 内可能的 bit-exact 节省 | 上限 ms/chunk | aggregate 上限（从 337.2ms 减） |
+|---|---:|---:|
+| KTILE（已实现，实测） | 2.9 | 6.12k（实测 6.059k，噪声内） |
+| GQA 有效带宽 670→1000 GB/s（理想重写） | 11.2 | 6.27k |
+| resolver+upload 1.2 → 0 | 1.2 | 6.09k |
+| prep 4.3 全部免掉（不现实） | 4.3 | 6.14k |
+| **合计（乐观）** | **≈19.6** | **≈6.45k** |
+| 整个 indexer 归零（不可能，需去掉 top-k） | 33.1 | 6.73k |
+| 整个 GQA 归零 | 34.0 | 6.76k |
+| 整个 QSA 归零（理论上限） | 72.5 | 7.68k |
+
+⇒ 要达到 292.6ms 必须总 GPU work 减 44.6ms；QSA scope 内所有可想象的 bit-exact 优化加起来
+（~19.6ms）也只有需求的一半不到。**单靠 QSA scope 不可能达 C8 7k**。
+剩余大块都在别处：GDN proj/out/recurrent ~37ms/chunk、FFN kernels ~99ms/chunk、post 17、PLE 12、
+以及 8 lane GPU 调度/排队开销（本 scope 之外）。
+
+### (4) 剩余瓶颈建议（按收益排序）
+
+1. **GDN GPU 段**（30 层 ~37 ms/chunk；proj 0.69/out 0.23/rec 0.19 ms/layer）与 **FFN kernels**
+   （gate_up 58.8/down 31.2 ms 级）——需要对应 owner（decode-nonmoe/其他）做 bit-exact kernel；
+   这是唯一能凑出 44.6ms 的地方。
+2. **C8 prefill 调度**：让同一 lane 的连续 chunk 连续执行（或每个 lane 的 demand working set
+   轮转粒度增大），避免 8 lane 共用 49152 slots 的 demand 驱逐；预期把 C8 尾段从 4.2k 拉回
+   C1 demand 的 ~6.9k（≈ −24s wall → ~6.5k aggregate），仍 <7k，但可与 QSA/GDN 优化叠加。
+3. **GQA kernel 本身**：singleKV InPlace 高 spill（~1KB stack frame）与 ldmatrix/barrier 链，
+   争取 670→850 GB/s（省 ~7ms/chunk）；以及 indexer KTILE 已留作 env（−2.9ms/chunk）。
+4. 内存恢复后 strict state8/slots65536 可复测 C8（消除 demand 驱逐 + direct 全程），但按 direct
+   时间序列估计最多 ~6.1-6.3k；仍必须叠加 1-3 才可能到 7k。
+
+复现/数据文件：`k3_c8_262k_mn64_s49152.err`（C8 baseline，344.74s）、`k3_respar_iw256.err`
+（C1 state8/slots49152 demand）、`k3_final_c1_262k.err`（C1 state1/slots65536）、
+`k3_c8_262k_mn64_s49152_ktile.{err,wave}`（KTILE 345.56s）、`k3_c1_ktile_diag.err`（coarse
+1.229）。本轮提交只含本文档 §172；源码 HEAD fbc47d283（KTILE env，默认 off）。
