@@ -2,7 +2,21 @@
 
 #include "ops/moe/kernels/cuda/launch.h"
 
+#include <cstdlib>
+
 namespace ninfer::ops::detail::moe_cuda::groupwise_int {
+
+// Decode-batch expert-dedup schedule: opt-in experiment, default off. Sorts the batch's routes by
+// expert and runs the gate/up pass over that permutation so routes sharing one expert are adjacent
+// in the launch (same expert image hit in L1/L2 instead of re-reading it from DRAM). The per-route
+// dot (per-lane ownership, fmaf order, warp reduction) is exactly the token kernel's.
+inline bool token_dedup_enabled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("NINFER_MOE_TOKEN_DEDUP");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    return enabled;
+}
 
 struct GroupedInfo {
     int jobs;
@@ -54,6 +68,7 @@ struct Plan {
 
 struct ExpertStorage {
     float* token_activation  = nullptr;
+    int* route_perm          = nullptr;
     void* grouped_activation = nullptr;
     void* grouped_io         = nullptr;
     void* shared_activation  = nullptr;

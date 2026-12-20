@@ -5558,3 +5558,153 @@ coarse host：max_context>262144 即 1。
   (b) T=2 262k decode 的 host pre-pin 无 incremental（window<n_blocks）→ decodehost 1.4 s/16；
   (c) 1M C8 实 prompt / steady decode 未测；(d) release 需重建才能含 1M C8 容量特性，
   loop T=2 仍 experiment 不建议 release。
+
+## 165. 2026-12-20 11:40 C8 decode MoE：FAST 拆分 → **Paths=8（一个 token 的 8 route 全在一个 256-thread block）是主杠杆**，prefetch/unroll 单用不够；batch8×top8 distinct=39/64（39% 重复）；env-gated expert-dedup gate_up 调度（NINFER_MOE_TOKEN_DEDUP）4k 微增、叠 FAST 无益
+
+结论：§162 的 `NINFER_MOE_TOKEN_FAST` 同时做了两件事（Q4/Q5 的 software prefetch + unroll，和 gate_up
+Paths4→8）。拆开后（同一 frozen3 binary 262k）：**FAST + Paths=4（只有 prefetch/unroll）给 36.1-39.1
+tok/s，和 pinD 的 37.3-38.6 持平；FAST + Paths=8 给 48.5-51.6** → 收益几乎全部来自 Paths=8（一个
+block 覆盖一个 token 的 8 个 route，x 只 load 一次、blockDim 256、grid 512×tokens，48 warps 占用不变）。
+因此把 FAST 的默认 tile 改回 Contributions(=8)（=§162 语义，可显式 `NINFER_MOE_TOKEN_PATHS=4` 选
+prefetch-only tile）。另用 eager、`--no-cuda-graph`、max_new=64 拿到 batch8 route 统计：64 routes 平均
+distinct **39.0**（median 39，22-58），maxfreq 5.5 → 39% 的 route 是重复 expert。实现了
+`NINFER_MOE_TOKEN_DEDUP=1`（按 expert 排序后做 gate_up；per-route dot 顺序不变），4k C8 从 7.28→6.90 s，
+但在 FAST(Paths4) 之上 6.39→6.51 s 没有增益，也没做 262k；只留作 env-gated 实验。strict slots65536 仍未
+复测（同 §162 caveat）。
+
+### (1) FAST 拆分：实现与 A/B
+
+`token_swiglu.cu` 的 gate FAST 分支改为：`fast_paths = NINFER_MOE_TOKEN_PATHS （>0 时）否则 Contributions`，
+`fast_paths==4` → `gate<Codec,4,true>`，其它 → `gate<Codec,Contributions,true>`。即：
+`NINFER_MOE_TOKEN_FAST=1`（单独）= §162 的配置（Paths=8 + prefetch/unroll）；
+`NINFER_MOE_TOKEN_FAST=1 NINFER_MOE_TOKEN_PATHS=4` = 只有 prefetch/unroll（tile 4）；
+`NINFER_MOE_TOKEN_PATHS=8`（无 FAST）= 只有 tile 8。默认（无 env）不变。
+
+4k C8 max_new=128（严格 recipe + slots49152 + TOKEN_PHASE/STAGE_TIMING；同一 binary 内比；frozen2=10:56
+exe、frozen3=11:15 exe（含 loop-c8 §164 与 prefill WIP，均 env-gated）、frozen4=11:30 final）：
+
+| binary/arm | wall s | [tphase] round med ms | gpu_span mean ms | 备注 |
+|---|---:|---:|---:|---|
+| frozen2 base | 7.22 / 7.54 | 14.97 / 23.14 | 13.55 / 24.83 | 2 runs；batch 调度本身抖动（33/16 窗口） |
+| frozen2 FAST(P4) | 6.97 / 7.29 | 19.31 / 22.13 | 21.09 / 21.37 | 2 runs |
+| frozen3 base | 7.28 | 26.44 | 25.02 | 1 run |
+| frozen3 FAST(P4) | **6.39** | 16.58 | 16.84 | |
+| frozen3 DEDUP | 6.90 | 18.82 | 19.40 | 见 (3) |
+| frozen3 DEDUP+FAST(P4) | 6.51 | 16.88 | 17.70 | |
+| frozen4 FAST(默认=P8) | 7.37 | 22.57 | 22.38 | final exe |
+| frozen1 FAST(P8)（§162） | 7.18 / 6.93 | 21.53 / 21.00 | 21.66 / 20.28 | 旧 exe |
+| frozen1 base（§162） | 8.27 / 7.56 / 7.55 | 24.03 / 23.62 / 22.88 | 29.37 / 24.39 / 24.49 | |
+
+- 4k 的 wall/round 抖动很大（同一 binary 的 base 2 次能从 7.22→7.54、round med 14.97→23.14；batch
+  调度随到达时刻变），**4k 上 FAST(P4) 与 FAST(P8) 的差异落在噪声里**（frozen4 FAST(P8) 7.37 vs
+  frozen3 FAST(P4) 6.39 也不是同 binary 对比）。
+- 262k（决定性的同 binary A/B，见 (5)）：**FAST(P4) 36.1-39.1 tok/s；FAST(P8) 48.5-51.6 tok/s**
+  （两者都 frozen3、都 +INCR、slots49152）。故 Paths=8 是主杠杆，prefetch/unroll 单独不够；
+  FAST 默认回到 Contributions(=8)。
+
+### (2) batch8×top8 route distinct（eager max_new=64 直接测到 batch8）
+
+`NINFER_MOE_ROUTE_STATS=1`+`--no-cuda-graph`（§162 的只读 `[moestat]`）：4k、C8、max_new=8 只能到
+batch4、max_new=32 到 batch7；**max_new=64 到 batch8**：tok 分布 1:760 / 2-7:240 each / **8:1680** /
+22:40（每 call 打一条，tok=8 的 1680 条 = 42 个 batch8 step ×40 层）。统计：
+
+| tok | calls | routes | distinct mean (med) | range | maxfreq mean | dup% |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 760 | 8 | 8.0 (8) | 8 | 1.0 | 0 |
+| 2 | 240 | 16 | 13.6 (14) | 9-16 | 1.9 | 15% |
+| 3 | 240 | 24 | 17.6 (18) | 12-24 | 2.7 | 27% |
+| 4 | 240 | 32 | 21.9 (22) | 13-31 | 3.4 | 32% |
+| 5 | 240 | 40 | 27.0 (27) | 16-36 | 3.9 | 33% |
+| 6 | 240 | 48 | 31.7 (32) | 20-43 | 4.3 | 34% |
+| 7 | 240 | 56 | 33.3 (32) | 19-50 | 5.2 | 40% |
+| **8** | **1680** | **64** | **39.0 (39.0)** | **22-58** | **5.5** | **39%** |
+| 22（prefill chunk） | 40 | 176 | 52.0 (50.5) | 36-85 | 18.7 | 70% |
+| 32（prefill chunk） | 40 | 256 | 36.3 (35.5) | 25-49 | 22.8 | 86% |
+
+- 说明：这是 `--no-cuda-graph` eager 的 batch8 step（同 prompt、同 greedy）；图模式的 batch8 没单独
+  插 device probe（没有改 decode.cpp 的探针；routing 只依赖 token 的 hidden，本口径可用）。上一轮
+  §162 的 max_new=32 只到 batch7（distinct 37.0/56=34% 重复），这次把 batch8 补齐。
+- 含义：batch8 下 25/64 routes 是重复 expert；去重理论上可少读 ~39% 的 gate_up 权重（但见 (3) 的实测：
+  未必变成时间）。
+
+### (3) env-gated expert-dedup gate_up 调度（`NINFER_MOE_TOKEN_DEDUP=1`，默认关）
+
+改动（都在 ops/moe，未动 decode.cpp / expert_stream / placement）：
+- `groupwise_int/launch.h`：`ExpertStorage.route_perm`（int*，默认 nullptr）+ `token_dedup_enabled()`
+  （读 env，缓存 static bool）；`workspace.h::allocate_token` 只在 env 开时 `arena.alloc(I32,
+  {top_k*tokens})` 出 `route_perm`（默认 workspace 布局逐字节不变）。
+- `token_swiglu.cu` 新增 2 个 kernel：
+  - `token_route_sort(ids, perm, routes)`：1 block 128 线程、动态 smem=routes×4B；O(routes²) rank
+    （按 (expert, 原 route 序号) 全序）写 `perm[rank]=route`。routes≤17×16。
+  - `token_gate_up_sorted<Shape,Codec,GateUp,Paths,Fast>`：grid `(I, ceil(routes/Paths))`，blockDim
+    `Paths*32`，每个 warp 一条 sorted route：`r=blockIdx.y*Paths+warp; route=perm[r];
+    token=route/K; path=route%K; expert=ids[route]`；x **直接从 global** `input + token*H` 读（不再
+    shared x；8 个 token 的 x 只有 32KB，留 L1）；`dot_two_rows<Codec,H,Fast>` 原函数、原参数；写
+    `activation[(token*K+path)*I+row]=silu(gate)*up`（token-major 写出位置逐字节同原来）。
+  - 调度条件：`Routed && !Shared && !Masked && !adaptive && !single && !programmatic_input &&
+    x.ne[1] <= 17 && route_perm != nullptr`（C8 decode 的 host-leg resident 形态）。Shared/Masked/
+    single/adaptive/大 token 全回原 `token_gate_up`。down 未做 dedup（它的 per-token reduce 跨
+    Contributions 个 warp，去重调度要重组 reduce，本轮没做）。
+- **bit-exact 依据**：去重只改“哪条 route 在算、在哪读 x”；每条 route 的 dot 仍是 `dot_two_rows` 的
+  同一份代码（同一 (group,lane_in_group) 归属、同一 8×fmaf 的依赖链顺序、同一 warp_reduce_sum）。
+  x 从 shared 改到 global 只改存储位置不改位；output 写入地址与表达式完全相同。
+- 4k C8 max128 实测（frozen3，同 binary）：dedup 单独 **6.90 s**（base 7.28，-5%）；dedup+FAST(P4)
+  6.51 vs FAST(P4) 6.39（**叠 FAST 后没有增益**，n=1）。合理读法：FAST(P8) 已经把每 token 的 x 复用
+  和 in-flight 提上去了，gate_up 的 dedup 少读的权重没有换成时间（也许我们的排序没让相邻 warp 真正
+  共享 L1，或节省的权重流量本就不是当前主瓶颈）。**没做 262k dedup 验证**，不建议默认开。
+
+### (4) 门禁（frozen3/frozen4 build）
+
+- 24-id（默认 env，`gates.py 24`，final 11:30 build）：`760 1156 682 8194 1092 7701 310 381 449 23513
+  4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18` = golden。
+- PPL（默认 env，`gates.py ppl`，final build）：`overall 1441 0.161607 1.175399` = golden。
+- C1 4k64：未再跑（single_token 路径，dedup/FAST 都不生效）；§162 的 `839c71ae` 仍在池。
+- C8 4k24（+INCR，frozen3/frozen4）：
+  - base f3 run a：`6a2d58d4 71b94add 83349930 8cc31ed0 2bed1a55 1f6d7d83 83349930 83349930`
+  - base f3 run b：`83349930 fa7111e2 95327eb9 8cc31ed0 2bed1a55 1f6d7d83 83349930 83349930`
+  - dedup run a：`6a2d58d4 fa7111e2 47bdc748 8cc31ed0 2bed1a55 1f6d7d83 230d605c 83349930`
+  - dedup run b：`83349930 fa7111e2 83349930 8cc31ed0 2bed1a55 1f6d7d83 47bdc748 83349930`
+  - dedup+FAST(P4)：`83349930 fa7111e2 95327eb9 8cc31ed0 2bed1a55 1f6d7d83 47bdc748 83349930`
+  - final FAST(P8)：`83349930 71b94add 83349930 8cc31ed0 2bed1a55 1f6d7d83 47bdc748 83349930`
+  - 读法：**base 也出了历史池外的新 hash**（6a2d58d4/71b94add）；47bdc748 在 dedup 和 final FAST
+    都出现，230d605c 只在 dedup run a。全部 8/8 ok、无 garbage；和 §161/§162 记录的 greedy
+    run-to-run 多 outcome 一致。**outcome 池不能单独证明 bit-exact**，靠 (3) 的顺序论证。
+
+### (5) 262k C8 max_new=128（frozen3，INCR，slots49152，8/8 ok）
+
+| arm | per-req decode tok/s | round med / mean ms | gpu_span mean ms | wall s |
+|---|---:|---:|---:|---:|
+| §162 FAST(P8)（frozen1） | 44.3-48.2 | 21.93 / 22.74 | 20.82 | 383.07 |
+| **FAST(P4)**（frozen3） | **36.1-39.1** | 27.84 / 28.17 | 25.47 | 379.74 |
+| **FAST(P8)**（frozen3，final 语义） | **48.5-51.6**（51.6/50.0/49.1/48.5/48.5/48.5/48.8/49.3） | **20.32 / 20.80** | **19.22** | 381.65 |
+| pinD（无 FAST，§161） | 37.3-38.6 | 25.15 / 26.43 | 25.35 | 382.85 |
+
+- 同 binary（frozen3）的 FAST(P4)→FAST(P8)：**+27-32%** tok/s，round med -27%。这确认 Paths=8 是
+  §162 收益的来源。prefill 5.34-5.65k 不变；8/8 ok；TTFT 6m15.2-6m20.0（各臂相近）。
+- `NINFER_MOE_TOKEN_FAST=1` 现在的默认就是 P8（=final 语义），与 §162 相同。
+- strict slots65536 仍未做（caveat 同 §162：基线漂移，free~179MiB 时 prefill 掉到 1.6k）。
+
+### (6) 复现 / 文件
+
+- 4k run：`bench_mutex.py python .temp/moekern/wave_plain.py --name ab3_fast_1 --port 14371 --lanes 8
+  --chars 4000 --max-new 128 --exe .temp/moekern/frozen3/ninfer-serve.exe
+  --env NINFER_QSA_STREAM_SLOTS=49152 --env NINFER_TOKEN_PHASE=1 --env NINFER_STAGE_TIMING=1
+  --env NINFER_MOE_TOKEN_FAST=1`（各 arm 见 (1) 表名：ab2_*、ab3_*、ab4_*）。
+- 262k：`... --name val262_fast8 --lanes 8 --chars 875000 --max-new 128 --timeout 1800
+  --exe .temp/moekern/frozen3/ninfer-serve.exe --env NINFER_QSA_STREAM_SLOTS=49152
+  --env NINFER_HL_PIN_INCREMENTAL=1 --env NINFER_MOE_TOKEN_FAST=1 --env NINFER_MOE_TOKEN_PATHS=8
+  --env NINFER_STAGE_TIMING=1 --env NINFER_TOKEN_PHASE=1`（FAST(P4): 同上但
+  `NINFER_MOE_TOKEN_PATHS=4` → `val262_fast4`；FAST(P8) 用 `--env ...TOKEN_PATHS=8` 或 final exe 只开 FAST）。
+- route stats：`... --name rstat_4k64 --lanes 8 --chars 4000 --max-new 64 --no-graph
+  --exe .temp/moekern/frozen1/ninfer-serve.exe --env NINFER_MOE_ROUTE_STATS=1
+  --env NINFER_QSA_STREAM_SLOTS=49152`（还有 rstat_4k32 / rstat_4k8）；`[moestat]` 在 `.err`。
+- gates：`gates.py 24|ppl`（frozen4 之后的 build-win ninfer.exe/ninfer-perplexity.exe）；
+  C8 4k24 / C1 4k64 用 wave_plain（表名见 (4)）。
+- binary 拷贝：`.temp/moekern/frozen{1,2,3,4}/`（1=e515、2=10:56、3=11:15 dedup、4=11:30 final）。
+- 本轮 commit：`groupwise_int/token_swiglu.cu`（FAST tile 拆分 + sort/sorted gate kernels）、
+  `groupwise_int/launch.h`（route_perm/token_dedup_enabled）、`groupwise_int/workspace.h`（route_perm
+  条件分配）、本文档 §165。**未包含** prefill-kernel3 的 qsa/* 未提交改动。
+- 遗留：(a) strict slots65536 final；(b) dedup 的 down 侧 + 262k 验证 + 为什么叠 FAST 无益（L1 共享？
+  DRAM 流量不是主瓶颈？）；(c) 4k 的 batch 调度抖动是该口径的固有问题，4k A/B 仅供参考，以 262k 为准；
+  (d) 给 graph batch8 做真正的 device probe（host-mapped 或 device printf sampling），本轮用 eager
+  batch8 代替。

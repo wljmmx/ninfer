@@ -42,6 +42,12 @@ ExpertStorage allocate_token(Arena& arena, int tokens, bool shared, bool routed 
     out.token_activation = static_cast<float*>(
         arena.alloc(DType::FP32, {S::intermediate, (int(routed) * S::top_k + int(shared)) * tokens})
             .data);
+    // Expert-dedup schedule workspace (decode-batch token path only; default off so the layout is
+    // unchanged when the experiment is not requested).
+    if (token_dedup_enabled()) {
+        out.route_perm = static_cast<int*>(
+            arena.alloc(DType::I32, {S::top_k * tokens}).data);
+    }
     return out;
 }
 

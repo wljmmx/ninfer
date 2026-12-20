@@ -112,6 +112,56 @@ __global__ void token_gate_up(const __nv_bfloat16* __restrict__ input, const int
     }
 }
 
+
+// --- decode-batch expert-dedup schedule (NINFER_MOE_TOKEN_DEDUP=1, default off) ---------------
+// Sort the batch's (token, path) routes by expert in one tiny block (routes = tokens*K <= 17*16 for
+// the batches this is enabled for; the O(routes^2) rank loop is a few thousand shared reads). The
+// permutation is only a work schedule: every route still runs the same dot on the same lanes with
+// the same fmaf order, it just reads its expert image while the images of the same expert are hot.
+__global__ void token_route_sort(const int* __restrict__ ids, int* __restrict__ perm, int routes) {
+    extern __shared__ int experts[];
+    const int tid = int(threadIdx.x);
+    for (int i = tid; i < routes; i += int(blockDim.x)) { experts[i] = ids[i]; }
+    __syncthreads();
+    for (int i = tid; i < routes; i += int(blockDim.x)) {
+        const int e = experts[i];
+        int rank = 0;
+        for (int j = 0; j < routes; ++j) {
+            const int ej = experts[j];
+            if (ej < e || (ej == e && j < i)) { ++rank; }
+        }
+        perm[rank] = i;
+    }
+}
+
+// gate/up over the sorted route list. Grid = (intermediate rows, ceil(routes / Paths)); each warp
+// owns one sorted route and reads its token's x straight from global (the batch's x is a few tens
+// of KiB, so it stays in L1). No shared x: adjacent warps are usually the same expert, so their
+// gate/up row reads hit the same lines.
+template <class Shape, class Codec, class GateUp, int Paths, bool Fast>
+__global__ void token_gate_up_sorted(const __nv_bfloat16* __restrict__ input,
+                                     const int* __restrict__ ids, const int* __restrict__ perm,
+                                     GateUp weights, float* __restrict__ activation, int routes) {
+    constexpr int H = Shape::hidden, I = Shape::intermediate, K = Shape::top_k;
+    const int row = int(blockIdx.x);
+    const int r   = int(blockIdx.y) * Paths + int(threadIdx.x >> 5);
+    if (r >= routes) { return; }
+    const int route  = perm[r];
+    const int token  = route / K;
+    const int path   = route - token * K;
+    const int expert = ids[route];
+    float gate = 0.0f, up = 0.0f;
+    const auto g = gate_up_row(weights.template resolve<2 * I>(expert), row);
+    const auto u = gate_up_row(weights.template resolve<2 * I>(expert), I + row);
+    dot_two_rows<Codec, H, Fast>(g.codes, g.high, g.scales, g.row, u.codes, u.high, u.scales,
+                                 u.row, input + static_cast<std::int64_t>(token) * H, 0, H, gate,
+                                 up);
+    if ((threadIdx.x & 31) == 0) {
+        activation[(static_cast<std::int64_t>(token) * K + path) * I + row] =
+            common::silu(gate) * up;
+    }
+}
+
 template <class Shape, class Codec, class Down, class Output, bool Routed, bool Shared,
           bool Masked, int Rows, TokenTraversal Traversal, bool Fast>
 __global__ void token_down(const int* __restrict__ ids, const float* __restrict__ coefficients,
@@ -222,6 +272,20 @@ void token_launch(const Tensor& x, const RoutedSwiGLUProfile& profile, GateUp ga
     const auto* beta  = Shared ? static_cast<const float*>(shared->coefficients.data) : nullptr;
     const auto* info  = adaptive ? storage.groups.info : nullptr;
     const auto stream = execution.stream;
+    // Expert-dedup gate/up schedule for the decode batch (default off): routed-only, no shared
+    // expert, unmasked subset (the resident host-leg decode form), and only for small token counts
+    // where the one-block sort is cheap. Sorts routes by expert before the gate kernel.
+    const bool dedup_gate = token_dedup_enabled() && Routed && !Shared && !Masked && !adaptive &&
+                            !single && !plan.programmatic_input && x.ne[1] <= 17 &&
+                            storage.route_perm != nullptr;
+    if constexpr (Routed && !Shared && !Masked) {
+        if (dedup_gate) {
+            const int routes = x.ne[1] * S::top_k;
+            token_route_sort<<<1, 128, routes * sizeof(int), stream>>>(ids, storage.route_perm,
+                                                                        routes);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    }
     const auto gate   = [&]<class Codec, int Paths, bool Fast>() {
         const dim3 grid =
             adaptive ? dim3(5 * S::intermediate)
@@ -240,6 +304,13 @@ void token_launch(const Tensor& x, const RoutedSwiGLUProfile& profile, GateUp ga
             CUDA_CHECK(cudaGetLastError());
         }
     };
+    const auto gate_sorted = [&]<class Codec, int Paths, bool Fast>() {
+        const int routes = x.ne[1] * S::top_k;
+        const dim3 grid(S::intermediate, (routes + Paths - 1) / Paths);
+        token_gate_up_sorted<S, Codec, GateUp, Paths, Fast><<<grid, Paths * 32, 0, stream>>>(
+            input, ids, storage.route_perm, gate_up, storage.token_activation, routes);
+        CUDA_CHECK(cudaGetLastError());
+    };
     const auto gate_codec = [&]<class Codec>() {
         if constexpr (!Routed) {
             gate.template operator()<Codec, 1, false>();
@@ -247,9 +318,24 @@ void token_launch(const Tensor& x, const RoutedSwiGLUProfile& profile, GateUp ga
             gate.template operator()<Codec, Contributions, false>();
         } else if constexpr (adaptive) {
             gate.template operator()<Codec, Shared ? 3 : 4, false>();
+        } else if (dedup_gate) {
+            if (token_fast_enabled()) {
+                gate_sorted.template operator()<Codec, 4, true>();
+            } else {
+                gate_sorted.template operator()<Codec, 4, false>();
+            }
         } else if (token_fast_enabled()) {
-            // FAST packs one token's whole route set into one block (Paths = Contributions).
-            gate.template operator()<Codec, Contributions, true>();
+            // FAST defaults to Paths = Contributions (the whole route set of a token per block, as
+            // in §162: 262k C8 measured 44-48 tok/s, while Paths=4 with the same prefetch body
+            // only gave 36-39). NINFER_MOE_TOKEN_PATHS may still select another tiling (4 is the
+            // only other instantiated one); everything else falls back to Contributions.
+            const int fast_paths = token_paths_override() > 0 ? token_paths_override()
+                                                               : Contributions;
+            if (fast_paths == 4 && Contributions != 4) {
+                gate.template operator()<Codec, 4, true>();
+            } else {
+                gate.template operator()<Codec, Contributions, true>();
+            }
         } else {
             const int paths = token_paths_override() > 0 ? token_paths_override()
                                                          : plan.paths_per_block;
