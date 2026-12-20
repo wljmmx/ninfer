@@ -471,7 +471,11 @@ void ProgramImpl::publish_capture(ContextTransaction& tx) {
     // never be written, or a later process reopens it and refuses the request. The store is the only
     // writer, so skipping it here keeps a shared tier directory clean for the models that can use it.
     const bool ple_history = ple != nullptr && ple->present();
-    if (kv_tier != nullptr && !ple_history && !tx.capture_points.empty() && tx.reuse_frontier > 0 &&
+    // NINFER_TIER_PLE=1: the payload now carries the PLE n-gram history (optional third span), so
+    // the third tier may store a Qwen4Exp checkpoint. Default off keeps the measured behaviour:
+    // a PLE model does not write a block a reader would have to refuse.
+    const bool tier_ple_ok = !ple_history || tier_ple_payload_enabled();
+    if (kv_tier != nullptr && tier_ple_ok && !tx.capture_points.empty() && tx.reuse_frontier > 0 &&
         request.base && request.base->prompt && !request.base->prompt->token_ids.empty()) {
         const auto handle = tx.capture_points.front().first;
         // port (sm_89): keyed by the whole prompt, not by the frontier. A reader only has a prompt,

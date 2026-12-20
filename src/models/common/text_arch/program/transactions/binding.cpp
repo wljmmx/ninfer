@@ -430,19 +430,40 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
                                           : false;
         // Qwen4Exp's n-gram history is not part of a StateImage: the nine normalized columns and
         // the two-token hash tail live in the Program's PLE pool, keyed by lane. Local checkpoints
-        // now carry a PLE slot snapshot; a third-tier/tier image still does not, so refuse only
-        // that case. The snapshot is imported into the destination lane before any forward runs.
+        // carry a PLE slot snapshot, and a third-tier source carries the optional PleState span
+        // (tier_open only admits it under NINFER_TIER_PLE with a valid snapshot). Import it into
+        // the destination lane before any forward runs; a missing snapshot is still refused.
         std::shared_ptr<const ::ninfer::models::ple::PleSlotSnapshot> ple_snapshot;
         if (ple != nullptr && ple->present() &&
             (source.has_value() || tx.borrow_state || tx.tier)) {
             if (source.has_value()) { ple_snapshot = checkpoint(*source).ple; }
+            else if (tx.tier) { ple_snapshot = tx.tier->ple; }
             if (!ple_snapshot) {
                 throw std::invalid_argument(
                     "text: PLE cannot resume this restored context; the checkpoint carries no PLE "
-                    "n-gram history snapshot (third-tier/tier images do not carry it yet)");
+                    "n-gram history snapshot");
             }
             ple->stage().import_slot(static_cast<std::int32_t>(lane), *ple_snapshot,
                                      device.execution_view());
+            if (std::getenv("NINFER_TIER_PLE_PROBE") != nullptr) {
+                // Read the lane's PLE slot back after the import: the only way to tell "the
+                // snapshot was imported" from "binding skipped the import and the model reused a
+                // stale slot". Diagnostic only; synchronises the transfer stream.
+                const auto readback = ple->stage().export_slot(static_cast<std::int32_t>(lane),
+                                                               device.execution_view());
+                const bool equal = readback.history == ple_snapshot->history &&
+                                   readback.tail == ple_snapshot->tail &&
+                                   readback.started == ple_snapshot->started &&
+                                   readback.valid == ple_snapshot->valid;
+                std::fprintf(stderr,
+                             "[tier-ple] import lane=%u from_tier=%d bytes=%zu tail=%d,%d "
+                             "started=%d valid=%d readback_equal=%d\n",
+                             lane, tx.tier ? 1 : 0, ple_snapshot->history.size(),
+                             ple_snapshot->tail[0], ple_snapshot->tail[1],
+                             ple_snapshot->started ? 1 : 0, ple_snapshot->valid ? 1 : 0,
+                             equal ? 1 : 0);
+                std::fflush(stderr);
+            }
         }
         tx.reserved_state     = tx.borrow_state ? std::optional(checkpoint(*source).state)
                                 // The import's own image is the destination. It is already published

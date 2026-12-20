@@ -75,6 +75,10 @@ std::optional<CheckpointStateExport> ProgramImpl::export_state(CheckpointHandle 
     }
 
     out.bytes.assign(view.data, view.data + layout.image_bytes);
+    // The PLE sidecar travels with the state: a restored checkpoint's KV + recurrent state without
+    // the n-gram history would make binding refuse the request (or worse, resume with an empty
+    // convolution history). The snapshot is immutable and shared; the export only borrows it.
+    out.ple = record.ple;
     return out;
 }
 

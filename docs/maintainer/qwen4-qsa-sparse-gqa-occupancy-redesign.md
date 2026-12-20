@@ -7832,3 +7832,89 @@ admission queue ~0.95–1.0 s（基线 0.54–0.59 s，Q=8 调度；8/8 全完�
 §186 的 controller C8 auto/performance profile 仍是 EC15700/chunk2048（安全但不吃这 −6.9 %）；若采纳，
 把 C8 profile 换到 EC15300 + chunk4096 + ALLOW_BIG 即可（controller-wire 的 profile 改动，不在本节）。
 数据：`.temp/c1-decode/REPORT.md` Addendum 2、`summary.json`、`c8d_ec15300_ch4096_0.{err,wave}`。
+
+## 188. 2026-12-20 23:00 PLE n-gram history 进第三层 payload（env-gated `NINFER_TIER_PLE`）：序列化/roundtrip/真实 tier restore 命中已验证 —— 但 Qwen4 端到端输出仍不对，**默认安全，enabled 仅实验，勿开**
+
+起点 `e52c9de78`（§183 之后）。本轮按 §183 设计实现了 PLE 的第三层载荷，并跑了本地
+DiskKvTier（`NINFER_KV_TIER_DIR`）双进程 store→restore 测试。得三件事：
+
+1. **PLE payload 本身可以来回**（unit test + 真 blob）：`PleSlotSnapshot`（history bytes +
+   tail[2] + started/valid）作为 **可选第三个 span（`CheckpointSpanTag::PleState=3`）** 进
+   `TierCheckpointPayload`；`CheckpointStateExport.ple` 从 `export_state()` 的 `record.ple` 借出
+   （shared_ptr，不拷贝）；`checkpoint_tier_adapter` 的 `to_payload/from_payload` 搬运
+   `TierPlePayload`；`tier_open()` 命中后把 `state.ple` 放进 `TierSource.ple`，binding 在
+   `ple->stage().import_slot(lane, snapshot)` 用同一路径导入（local checkpoint 仍用原路）。
+   真实文件（`debdfc3eb5695e15.6015`）第三 span 147472 B = 16 B 头 + 147456 B history，
+   tail=1132,13，flags=3（started+valid）；`NINFER_TIER_PLE_PROBE` 在 binding import 后
+   `export_slot` 回读得到 `readback_equal=1`（bytes/tail/started/valid 全同）。
+2. **进程间 tier restore 真的命中**：过程 1（NINFER_KV_TIER_DIR + NINFER_TIER_PLE=1 +
+   NINFER_PREFILL_KEEP_TAIL_CAPTURE=1，q4native C2/32768/chunk2048）冷 prefill 后
+   `[kvt] stored key=debdfc3eb5695e15/6015 frontier=6008 pages=94 bytes=32727040`。全新进程 2：
+   `[kvt] reopened key=... ple=1` → `[kvt] open frontier=6008 for 6015 token(s)` →
+   `cache 6,008 (99.9%, checkpoint)`，TTFT **238–240 ms**（冷 1.3–2.5 s），与本地 checkpoint
+   命中同一量级。**不设 NINFER_TIER_PLE**：`[kvt] declined: PLE history is not part of the
+   third-tier payload (NINFER_TIER_PLE=1 enables it)`，cache 0、冷 prefill，默认不变。
+3. **但 Qwen4 q4native 的恢复输出是错的（blocker）**：同一 prompt 同一 generator：
+   - store 进程冷答 `OK`（2 token, stop）；tier restore 进程答 `Recorded 1-251…`（8 token,
+     output limit），**重复两次都一样**；同进程 local checkpoint 复用答 `OK`（正确），
+     no-env 冷答 `OK`。PLE import readback 相等，故不是 PLE 字节序列化/导入。
+   - 非 PLE 对照 `qwen3_8_27b_v3.ninfer` 同一脚本同 tier：store `OK` → 新进程 tier restore
+     `OK`（cache 5,995/6,004，TTFT 569 ms）；说明 DiskKvTier 的 KV+StateImage 导入对
+     non-PLE 是好的。
+   - 因此 Qwen4 tier restore 还缺 StateImage/KV 之外的 Qwen4 专属状态。最可疑是 §111 记录的
+     **QSA per-state-slot tail**（`PagedKVCache::qsa_tail_keys_/qsa_tail_rope_`，在 persistent
+     KV layout、不在 StateImage，`copy_qsa_tail_to/from` 已有），以及（若以后用 streamed
+     QSA）stream map。本地复用能成是因为它接管的 checkpoint 保留原 slot 的 tail；跨进程
+     tier import 得到的是新 slot，tail 没被 import。我们这次 frontier 6008 恰是 4 的倍数，
+     tail 的未完成块可见数可能为 0，所以还不能把 tail 当唯一根因 —— 先按「已知 missing
+     Qwen4 state，tail 嫌疑最大」记，须用 `NINFER_STATE_DUMP` 的 state/qsa_tail/PLE hash
+     或 payload 里加入 QSA tail 后复测。**这一轮不把它宣称成可用。**
+   结论：`NINFER_TIER_PLE` 的默认值保持 off；**不要在生产/console/评测里打开**。它现在是一个
+   能命中的实验路径，但 Qwen4 的输出不对。若要继续：把 QSA tail（per state slot）也放
+   payload（或在 tier import 时把 tail 绑定到导入的 state slot 并恢复），逐项验证 state image、
+   KV、QSA index/tail、PLE 四个 hash，再谈开 env。
+
+### 改动 / 兼容性
+
+- `core/kv_checkpoint_blob.h`：新 tag `CheckpointSpanTag::PleState=3`，**version 仍 3**；
+  blob 的 span table 自描述，2 span 旧 blob 照旧可解，3 span 旧读者按 `spans.size()!=2` 拒绝
+  为 miss（不会半读）——版本兼容按「旧块可读、新块旧程序当 miss」处理，没有 bump version 让
+  旧 tier 目录全失效。
+- `core/tier_checkpoint_payload.h`：`TierPlePayload{history,tail[2],started,valid}`、
+  `TierCheckpointPayload::ple optional`；span 体 16 B 头 `[u32 history_bytes][i32 tail0]
+  [i32 tail1][u32 flags 1=started,2=valid]` + history；`valid=false` 的 sidecar 拒绝 encode
+  / decode；未知 tag / 重复 tag / 长度不符返回 nullopt；history size 上限 u32。
+- `program.h`（`CheckpointStateExport::ple`，前向声明 `PleSlotSnapshot`）、
+  `checkpoint_state_export.cpp`（`out.ple=record.ple`）、
+  `storage/tier_source.h`（`TierSource::ple` + `tier_ple_payload_enabled()` env）、
+  `storage/checkpoint_tier_adapter.h`（搬运 + `tier_round_trip_ok` 比 PLE）、
+  `program_impl.cpp`（`tier_open` env gate + 缺 PLE/多余 PLE 拒绝 + `source->ple=state.ple`）、
+  `transactions/binding.cpp`（tier 也用 `tx.tier->ple`；新增 env `NINFER_TIER_PLE_PROBE` 的
+  import 回读诊断）、`transactions/capture.cpp`（`NINFER_TIER_PLE=1` 时允许 PLE store）、
+  `storage/checkpoint_import.cpp`（`adopt_checkpoint_source` 保留 `.ple`）。
+  `checkpoint_tier_adapter.cpp` 不在 build source list 里（只有头内 inline 被用），未改。
+- 默认：不设 env → `tier_open` 仍是原来的 PLE decline、store 仍跳过 PLE；无 env 时行为/数值
+  不变。`NINFER_TIER_PLE` 非空且≠0 = 开（实验中，见上）。
+- 测试：`tests/runtime/kv_checkpoint_test.cpp` 增 PLE roundtrip（history 字节、signed tail、
+  flags）、2-span 旧块可解、invalid sidecar 拒绝、第三个 span 是 PleState、history 长度不符
+  拒绝；`build-win/tests/ninfer_kv_checkpoint_test.exe` → 全部 `ok`、`ALL OK`。
+- 门禁（默认 noenv，build 后）：`k3_gates.py all` → 24-id **golden**
+  `760 1156 682 8194 ... 16451 19 12 18`；PPL **golden** `1441 0.161607 1.175399`
+  （`.temp/stability_ttft/k3_gates_tier_ple.txt`、`.temp/qsa_stream/k3_gate_*.log`）。
+  没有跑 4k64/C8 4k24 hash gates（同 §183）。
+- 仍未做：**真实 LMCache**（`NINFER_LMCACHE_RESTORE=1` 的 `CheckpointCacheBackend` 路径，
+  state object 是另一格式 `[valid_tokens][image][tail chunk]`，`CachedCheckpoint` 还没有
+  PLE 字段，`resource_manager.h` 的 `!ple_history` gate 也还在 —— 本轮只通了共享
+  `TierCheckpointPayload` 的 DiskKvTier/`NINFER_KV_TIER_DIR` 路径，WSL LMCache server 未启动）；
+  也不改 `tier_open` 对于 PLE + speculative backend 的既有拒绝。
+
+### 复现 / 文件
+
+- `.temp/stability_ttft/tier_ple_test.py`：三进程（store / restore / no-env）DiskKvTier 测试，
+  `--model` 可换 non-PLE 控制；`.temp/stability_ttft/tier_*.err`（`tier_store`, `tier_restore`,
+  `tier_off`），`tier.json`、`tier_nonple.json`、`tier_nonple_test.run.txt`。
+- 真实 tier blob 在 `.temp/stability_ttft/tier_ple_dir/`（可丢，非交付）；上面三 span/
+  history/tail 值即用 Python 解析该 blob 得到。
+- 辅助：`kv_reuse_test.py`（本地 checkpoint 复用 + `NINFER_TIER_PLE_PROBE=1` 对照，
+  `kv_20k_ch2048_pleprobe.err`：local import `from_tier=0 ... tail=1132,13 ... readback_equal=1`）。
+- 24-id/PPL 门禁输出：`.temp/stability_ttft/k3_gates_tier_ple.txt`。

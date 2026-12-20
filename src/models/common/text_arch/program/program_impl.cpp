@@ -1026,13 +1026,17 @@ bool ProgramImpl::tier_selftest() {
 
 std::optional<TierSource> ProgramImpl::tier_open(const RequestBasePlan& base, std::string* error) {
     if (kv_tier == nullptr || !base.impl_) { return std::nullopt; }
-    // Qwen4Exp keeps its PLE n-gram history outside the StateImage, so a tier block can restore the
-    // KV half only to have binding refuse it with "PLE cannot resume a restored context". That turns
-    // a cache miss into an HTTP 500 (measured 2026-12-14: store succeeded, a fresh process reopened
-    // the block, then the request failed). Decline the tier here instead - the request prefills cold,
-    // which is exactly what the checkpoint cache already does for these models.
-    if (ple != nullptr && ple->present()) {
-        if (error != nullptr) { *error = "PLE history is not part of the third-tier payload"; }
+    // Qwen4Exp keeps its PLE n-gram history outside the StateImage. The tier payload now carries it
+    // as an optional third span (NINFER_TIER_PLE=1), but the default stays off: with it off the
+    // behaviour is the measured one - decline the tier and prefill cold rather than restore a
+    // context that binding would refuse. With it on, a payload that has no PLE sidecar (an entry
+    // written before this option) is a miss, never a half-restored prefix.
+    const bool ple_model    = ple != nullptr && ple->present();
+    const bool ple_payloads = tier_ple_payload_enabled();
+    if (ple_model && !ple_payloads) {
+        if (error != nullptr) {
+            *error = "PLE history is not part of the third-tier payload (NINFER_TIER_PLE=1 enables it)";
+        }
         return std::nullopt;
     }
     const auto& plan = *base.impl_;
@@ -1062,6 +1066,25 @@ std::optional<TierSource> ProgramImpl::tier_open(const RequestBasePlan& base, st
         CheckpointExport kv;
         CheckpointStateExport state;
         if (!tier_load_export(*kv_tier, key, kv, state)) { return std::nullopt; }
+        if (ple_model && (!state.ple || !state.ple->valid)) {
+            // A block stored before NINFER_TIER_PLE (2 spans) or with an unusable sidecar. It is a
+            // miss for this request, not a refusal: another block or prefix candidate may still
+            // carry the history, and a cold prefill reproduces the right answer.
+            std::fprintf(stderr,
+                         "[kvt] declined: payload has no PLE n-gram history "
+                         "(frontier=%u; NINFER_TIER_PLE entry missing) - prefill cold\n",
+                         kv.frontier);
+            std::fflush(stderr);
+            return std::nullopt;
+        }
+        if (!ple_model && state.ple) {
+            std::fprintf(stderr,
+                         "[kvt] declined: payload carries PLE history for a model without PLE "
+                         "(frontier=%u)\n",
+                         kv.frontier);
+            std::fflush(stderr);
+            return std::nullopt;
+        }
         if (expected_frontier != 0 && kv.frontier != expected_frontier) {
             // The index entry and the block it names disagree: the note is stale (the block was
             // rewritten by a later capture of the same prompt). The digest evidence names a
@@ -1131,9 +1154,14 @@ std::optional<TierSource> ProgramImpl::tier_open(const RequestBasePlan& base, st
             if (error != nullptr) { *error = std::move(why); }
             return std::nullopt;
         }
-        std::fprintf(stderr, "[kvt] reopened key=%016llx/%u frontier=%u pages=%u bytes=%zu\n",
+        if (ple_model) {
+            // Carried by value (shared_ptr) from the decoded payload; binding imports this into
+            // the destination lane's PLE slot before the first forward pass.
+            source->ple = state.ple;
+        }
+        std::fprintf(stderr, "[kvt] reopened key=%016llx/%u frontier=%u pages=%u bytes=%zu%s\n",
                      static_cast<unsigned long long>(key.hash), key.tokens, kv.frontier,
-                     kv.page_count, kv.kv_bytes.size());
+                     kv.page_count, kv.kv_bytes.size(), ple_model ? " ple=1" : "");
         std::fflush(stderr);
         return source;
     };

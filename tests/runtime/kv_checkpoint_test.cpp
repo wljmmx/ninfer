@@ -194,6 +194,76 @@ using ninfer::core::decode_tier_checkpoint;
         }
     }
 
+    // Qwen4Exp PLE sidecar (optional third span): the n-gram history and hash tail must survive the
+    // tier payload round trip, a two-span payload (old entry / non-PLE model) must still decode,
+    // and an unusable sidecar is refused rather than restored as an empty history.
+    {
+        TierCheckpointPayload payload;
+        payload.frontier    = 803;
+        payload.page_count  = 2;
+        payload.page_bytes  = 64;
+        payload.kv.assign(128, std::byte{0x11});
+        payload.image_bytes = 96;
+        payload.valid_tokens = 803;
+        payload.layers = 12;
+        payload.conv_channels = 4;
+        payload.value_heads = 8;
+        payload.value_head_dim = 128;
+        payload.key_head_dim = 128;
+        payload.hidden = 2048;
+        payload.state.assign(96, std::byte{0x22});
+        payload.ple = ninfer::core::TierPlePayload{};
+        payload.ple->history.assign(36, std::byte{0x7e});
+        payload.ple->tail[0] = -12345;
+        payload.ple->tail[1] = 67890;
+        payload.ple->started = true;
+        payload.ple->valid = true;
+        const auto blob = encode_tier_checkpoint(payload);
+        expect(!blob.empty(), "a PLE tier payload encodes");
+        const auto back = decode_tier_checkpoint(blob);
+        expect(back.has_value() && back->ple.has_value(), "a PLE tier payload decodes its sidecar");
+        if (back && back->ple) {
+            expect(back->ple->history == payload.ple->history, "PLE history bytes survive");
+            expect(back->ple->tail[0] == -12345 && back->ple->tail[1] == 67890,
+                   "the two-token PLE hash tail survives (signed values included)");
+            expect(back->ple->started && back->ple->valid, "PLE started/valid flags survive");
+            expect(back->state == payload.state, "the state image survives beside the PLE span");
+        }
+        // A blob encoded from a payload without PLE is still a valid two-span payload.
+        auto old = payload;
+        old.ple.reset();
+        const auto old_blob = encode_tier_checkpoint(old);
+        const auto old_back = decode_tier_checkpoint(old_blob);
+        expect(old_back.has_value() && !old_back->ple.has_value(),
+               "a two-span (pre-PLE) payload still decodes with no sidecar");
+        // A sidecar that says it is not valid cannot be imported; refuse it at the encoder.
+        auto invalid = payload;
+        invalid.ple->valid = false;
+        expect(encode_tier_checkpoint(invalid).empty(), "an invalid PLE sidecar is not encoded");
+        // A third span must be a PLE span with the exact history length declared in its header.
+        const auto view = decode_checkpoint(blob);
+        expect(view.has_value() && view->spans.size() == 3 &&
+                   view->spans[2].tag == CheckpointSpanTag::PleState,
+               "the PLE sidecar travels as the optional third span");
+        // Declared history size that disagrees with the span's bytes is refused.
+        std::vector<std::byte> short_ple;
+        short_ple.reserve(20);
+        ninfer::core::detail::put_u32(short_ple, 36);  // header says 36 history bytes
+        ninfer::core::detail::put_u32(short_ple, 0);
+        ninfer::core::detail::put_u32(short_ple, 0);
+        ninfer::core::detail::put_u32(short_ple, 2);   // valid, not started
+        short_ple.insert(short_ple.end(), 4, std::byte{0});
+        const CheckpointSpan bad_spans[] = {
+            {CheckpointSpanTag::KvPages, std::span<const std::byte>(payload.kv), 64, 2},
+            {CheckpointSpanTag::StateSlots, view->spans[1].bytes, 0, 0},
+            {CheckpointSpanTag::PleState, short_ple, 0, 0},
+        };
+        const auto bad_blob = encode_checkpoint(view->frontier,
+                                                std::span<const CheckpointSpan>(bad_spans, 3));
+        expect(!decode_tier_checkpoint(bad_blob).has_value(),
+               "a PLE history length that disagrees with its bytes is refused");
+    }
+
     // Q54: the third tier's own round trip, on the backend that needs no service. This is the
     // storage half the prefill consumer will sit on; if a block cannot come back byte for byte here,
     // the import path has nothing to import.

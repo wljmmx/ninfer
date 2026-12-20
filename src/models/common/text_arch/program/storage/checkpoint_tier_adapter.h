@@ -12,6 +12,7 @@
 
 #include "core/kv_tier.h"
 #include "core/tier_checkpoint_payload.h"
+#include "models/common/ple.h"
 #include "models/common/text_arch/program/program.h"
 
 namespace ninfer::models::text_arch::detail {
@@ -34,6 +35,15 @@ inline core::TierCheckpointPayload to_payload(const CheckpointExport& kv,
     out.hidden           = state.hidden;
     out.has_dflash_local = state.has_dflash_local;
     out.state            = state.bytes;
+    if (state.ple) {
+        core::TierPlePayload ple;
+        ple.history = state.ple->history;
+        ple.tail[0] = state.ple->tail[0];
+        ple.tail[1] = state.ple->tail[1];
+        ple.started = state.ple->started;
+        ple.valid   = state.ple->valid;
+        out.ple     = std::move(ple);
+    }
     return out;
 }
 
@@ -59,6 +69,14 @@ inline void from_payload(const core::TierCheckpointPayload& payload, CheckpointE
     // A blob is always a materialised image; the flag only ever described the exporting process.
     state.materialised_host_copy = true;
     state.bytes                  = payload.state;
+    if (payload.ple) {
+        auto ple = std::make_shared<ninfer::models::ple::PleSlotSnapshot>();
+        ple->history = payload.ple->history;
+        ple->tail = {payload.ple->tail[0], payload.ple->tail[1]};
+        ple->started = payload.ple->started;
+        ple->valid   = payload.ple->valid;
+        state.ple    = std::move(ple);
+    }
 }
 
 } // namespace tier_adapter_detail
@@ -97,11 +115,16 @@ inline void from_payload(const core::TierCheckpointPayload& payload, CheckpointE
     CheckpointExport back;
     CheckpointStateExport back_state;
     if (!tier_load_export(tier, key, back, back_state)) { return false; }
+    const bool ple_same =
+        (!state.ple && !back_state.ple) ||
+        (state.ple && back_state.ple && state.ple->history == back_state.ple->history &&
+         state.ple->tail == back_state.ple->tail && state.ple->started == back_state.ple->started &&
+         state.ple->valid == back_state.ple->valid);
     return back.frontier == kv.frontier && back.page_count == kv.page_count &&
            back.page_bytes == kv.page_bytes && back.kv_bytes == kv.kv_bytes &&
            back_state.image_bytes == state.image_bytes &&
            back_state.valid_tokens == state.valid_tokens && back_state.layers == state.layers &&
-           back_state.hidden == state.hidden && back_state.bytes == state.bytes;
+           back_state.hidden == state.hidden && back_state.bytes == state.bytes && ple_same;
 }
 
 } // namespace ninfer::models::text_arch::detail

@@ -18,6 +18,10 @@ namespace ninfer {
 struct DeviceContext;
 }
 
+namespace ninfer::models::ple {
+struct PleSlotSnapshot;
+}
+
 namespace ninfer::models::text_arch {
 namespace execution {
 class Parameters;
@@ -216,6 +220,10 @@ struct CheckpointStateExport {
     bool has_dflash_local        = false;  // speculative draft regions present
     bool materialised_host_copy  = false;  // false = a Host replica already existed
     std::vector<std::byte> bytes;
+    // Qwen4Exp's PLE n-gram history is outside the StateImage. A local checkpoint carries it in
+    // CheckpointState::ple; the third-tier payload now also carries it (optional span), so this is
+    // the export's handle on the same snapshot. Null for models without PLE and for old payloads.
+    std::shared_ptr<const ::ninfer::models::ple::PleSlotSnapshot> ple;
 };
 struct CheckpointExport {
     std::uint32_t frontier   = 0;

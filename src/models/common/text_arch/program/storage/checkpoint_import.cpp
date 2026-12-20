@@ -434,10 +434,12 @@ std::optional<CheckpointHandle> ProgramImpl::adopt_checkpoint_source(
                         .state    = *source.state,
                         .identity = std::move(identity),
                         .key      = key != nullptr ? *key : PrefixShortlistKey{},
-                        .frontier = source.frontier};
+                        .frontier = source.frontier,
+                        .ple      = source.ple};
     checkpoints[handle->index].reserved = false;
     source.text.reset();
     source.state.reset();
+    source.ple.reset();
     source.materialised_host_copy = false;
     return handle;
 }

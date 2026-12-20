@@ -40,6 +40,11 @@ inline constexpr std::size_t kCheckpointSpanBytes     = 4 + 4 + 8 + 4 + 4;
 enum class CheckpointSpanTag : std::uint32_t {
     KvPages    = 1,
     StateSlots = 2,
+    // Optional Qwen4Exp PLE n-gram history sidecar (history bytes + 2-token hash tail + flags).
+    // It is an ADDITIVE third span: a two-span blob is still valid (an old entry carried no PLE),
+    // the version stays 3, and an older reader that only expected two spans sees a miss rather than
+    // a mis-read state image. A PLE model refuses a payload without this span (see tier_open).
+    PleState   = 3,
 };
 
 struct CheckpointSpan {
