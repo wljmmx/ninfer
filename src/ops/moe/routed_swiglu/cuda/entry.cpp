@@ -7,7 +7,11 @@
 #include "ops/moe/kernels/cuda/groupwise_int/workspace.h"
 #include "ops/moe/kernels/cuda/block_scaled/workspace.h"
 
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
+#include <vector>
 
 namespace ninfer::ops {
 namespace {
@@ -89,6 +93,48 @@ void execute(const Tensor& x, const RoutedSwiGLUProfile& profile, const CudaSwiG
     const auto& shape = impl::shape_dispatch(profile);
     detail::MoeOperands operands("routed_swiglu", execution);
     const int tokens = operands.input(x, profile.ffn.hidden);
+    // Read-only route statistics (default off): how many distinct experts does a decode batch touch?
+    // Only takes the path where the caller is not inside a graph capture (it reads ids back to the
+    // host); run with --no-cuda-graph when enabling it.
+    if (std::getenv("NINFER_MOE_ROUTE_STATS") != nullptr &&
+        subset.kind != ExpertSubsetKind::None && tokens > 0) {
+        const int k = profile.top_k;
+        const std::size_t count = static_cast<std::size_t>(tokens) * k;
+        std::vector<std::int32_t> host_ids(count);
+        if (cudaMemcpyAsync(host_ids.data(), routes.ids.data, count * sizeof(std::int32_t),
+                            cudaMemcpyDeviceToHost, execution.stream) == cudaSuccess &&
+            cudaStreamSynchronize(execution.stream) == cudaSuccess) {
+            std::vector<int> freq(static_cast<std::size_t>(profile.experts), 0);
+            for (const auto id : host_ids) {
+                if (id >= 0 && id < profile.experts) { ++freq[static_cast<std::size_t>(id)]; }
+            }
+            int distinct = 0, maxfreq = 0, duplicates = 0;
+            for (const int f : freq) {
+                if (f > 0) {
+                    ++distinct;
+                    maxfreq = std::max(maxfreq, f);
+                    if (f > 1) { duplicates += f - 1; }
+                }
+            }
+            std::vector<int> order(static_cast<std::size_t>(profile.experts));
+            for (int i = 0; i < profile.experts; ++i) { order[i] = i; }
+            std::partial_sort(order.begin(), order.begin() + std::min(5, profile.experts), order.end(),
+                              [&](int a, int b) { return freq[a] > freq[b]; });
+            static std::uint64_t seq = 0;
+            std::fprintf(stderr,
+                         "[moestat] seq=%llu layer=%llu tok=%d k=%d routes=%zu distinct=%d "
+                         "duplicates=%d maxfreq=%d top5=%d:%d,%d:%d,%d:%d,%d:%d,%d:%d\n",
+                         static_cast<unsigned long long>(seq),
+                         static_cast<unsigned long long>(seq % 40), tokens, k, count, distinct,
+                         duplicates, maxfreq, order[0], freq[order[0]], order[1], freq[order[1]],
+                         order[2], freq[order[2]], order[3], freq[order[3]], order[4],
+                         freq[order[4]]);
+            std::fflush(stderr);
+            ++seq;
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
     operands.output(destination, profile.ffn.hidden, tokens, mode);
     operands.subset(subset, profile.experts);
     if (subset.kind != ExpertSubsetKind::None) {

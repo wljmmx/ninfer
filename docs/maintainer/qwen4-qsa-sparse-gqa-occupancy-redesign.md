@@ -5180,3 +5180,196 @@ prefill 5.31-5.67 k 比严格 5.48-5.88 k 慢 ~5%，wall 382.85 s）。8/8 ok；
 - 遗留：GUI/环境 device memory 基线从 ~958→1080 MiB（WDDM），strict recipe 的 slots65536 现在
   `free_after≈179 MiB` → 262k prefill 会被 WDDM 拖到 1.6k（已实测），所以本轮验证用 slots49152；
   要约 150/lane 需解 MoE（ncu 分 host/device + 候选 kernel 优化），与 QSA/attention 无关。
+
+## 162. 2026-12-20 10:50 C8 decode MoE token_gate_up/down：ncu host/device 归因 + env-gated bit-exact 软件流水/展开（NINFER_MOE_TOKEN_FAST=1）→ 262k per-lane 44.3-48.2 tok/s
+
+结论：token_gate_up/down 的瓶颈不是 host alias。ncu 计数器在 40 个连续 gate_up launch 上测到
+`lts__t_sectors_aperture_sysmem_op_read` 只占 `lts__t_sectors_op_read` 的 **1.3%**（40 个里约 15 个带
+1 个 host expert ≈34.8k sectors、1 个带 2 个）。内核在单 launch 干净采样下能跑 ~830 GB/s DRAM
+（47.0 µs / 39.0 MB）。剩余问题是 memory-latency/带宽的 in-flight 量：加了逐 group 预取 + 循环
+`#pragma unroll`（`NINFER_MOE_TOKEN_FAST=1`，per-lane 分组/FMA 顺序/warp reduce 全不动）后，
+4k C8 round 中位 23.5→21.3 ms、gpu_span 均值 26.1→21.0 ms；262k C8 max_new=128（slots49152，
++INCREMENTAL+FAST）8/8 ok、per-request decode **44.3-48.2 tok/s**（§161 pinD 37.3-38.6；§160 基线
+28.8-30.4），round 中位 25.15→21.93 ms。另加只读 `NINFER_MOE_ROUTE_STATS=1`（默认关）：decode 的
+batch 里 expert 重复很重（prefill 22-token chunk 176 routes→distinct 52，32-token 256→36.3），
+route 去重是下一步主要候选。
+
+### (1) ncu：内核配置 / host 占比 / 带宽（4k C8 严格 recipe，slots49152）
+
+工具：`.temp/moekern/wave_ncu.py`（ncu 2026.4 `--target-processes all`，python wrapper 起 server，
+`--kernel-name-base demangled --kernel-name regex:token_gate_up --launch-skip N --launch-count K
+--csv --page raw --kill yes`；单 pass、`--cache-control none --clock-control none`）。
+nsys/低扰动复核：`.temp/decode262/wave_nsys.py` 的严格 recipe、`.temp/moekern/wave_plain.py`（无 nsys/ncu）；
+所有 run 用 `.temp/qsa_stream/bench_mutex.py` 串行。
+
+- 落点判读：`--launch-skip 1600` 拿到的是 `token_gate_up<SwiGLUShape<2048,512,256,8>, Q4Codec,
+  SplitExpertMatrix<IndexedExpertMatrix>, Routed=1, Shared=0, Masked=0, Paths=4, Traversal=Token>`，
+  grid `(512,10,1)`、block `(128,1,1)` ⇒ batch **tokens=5**（10=2×tokens，Paths=4/PathBlocks=2），
+  40 routes。skip=800 拿到的是 `Paths=8, Traversal=Single`（tokens=1，grid 512×1、block 256）。
+- launch 资源（tokens=5 的 kernel）：regs 39/thread（alloc 40），shared 5120 B/block（static 4096+driver
+  1024），occupancy limit 12 blocks/SM（registers=12、shared=12、warps=12、blocks=24）⇒ 48 warps=75%；
+  ncu `sm__warps_active.avg.pct_of_peak_sustained_active` 82.0-84.1%。
+  `smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct` 81.4-98.1%（中位 ~96.8%）→
+  纯 memory latency/带宽受限，不是 occupancy 或计算。
+  tokens=1 的 Single kernel（对照）：regs 44（alloc 48）→ occupancy limit registers 5 blocks=40 warps
+  (62.5%)，实测 warps_active 62.7%，long_scoreboard 95.4%。
+- **host alias 占比（40 个连续 launch，skip 1600..1639）**：每 launch
+  `lts__t_sectors_op_read` 1.49-1.53 M sectors（≈48 MB；40 routes×1.114 MB=44.6 MB 权重 + x，吻合）；
+  `lts__t_sectors_aperture_sysmem_op_read` 仅 198-71,805 sectors/launch（0.06-2.3 MB）：15 个 launch
+  带 ≈34.8k sectors（正好 1 个 host expert 的 gate_up 镜像）、1 个 71.8k（2 个）、其余 0.2-4.4k；
+  40 个合计 0.79 M sectors = **1.3%** 的 L2 read。sysmem 与 duration 也不相关（见下）。
+  `dram__bytes_read` 20.1-37.9 MB/launch（L2 命中 20-50%）。
+  ⇒ 79/256 host expert 是冷的（static placement 选了热的 177 进 pool）；ncu 的 host 读只占 1.3%，
+  **不是 $20.45 ms/round 的来源**。`host=9480/streams` 等 placement 未动。
+- 带宽：单 launch（skip1600 count1）：**47.0 µs**、lts 1.524 M sectors（48.8 MB）、sysmem 220 sectors、
+  dram 39.0 MB ⇒ ≈830 GB/s DRAM（4090 peak ~1 TB/s）。另一个 40-launch run 的第 0 个 40.3 µs/32.3 MB。
+  对比 nsys 里 batch8 round 的 GU 单 call 42-634 µs、68 round GU+DN 7.07-39.61 ms（mean 20.45）：
+  **是 per-launch/per-round 的有效带宽差 10×**，不是固定慢。
+- ncu duration 不可信：同一 40-launch run 里第 1 个 40 µs，之后 39 个全 0.78-3.37 ms（ncu 逐 kernel
+  pause/replay 扰动）；所以引用比例/计数器，不引用 ncu 时长。plain run 采样 `nvidia-smi`：decode 时
+  SM 2865 MHz / mem 10251 MHz / 170 W（温度 33-41℃），没有降频。
+- 4k plain run 的 `[batch]`：batch 从 1 逐轮长到 7/8 再回落（`--no-graph` 时 decode 只 batch 1-4）；
+  ncu 落点/`Paths` 必须看 grid.y=2×tokens 或 template 参数，不能假设 skip 一定在稳态 batch8。
+
+### (2) 只读 route 统计（`NINFER_MOE_ROUTE_STATS=1`，默认关）
+
+`routed_swiglu/cuda/entry.cpp`：env 打开且 `subset.kind != None` 时把 `routes.ids` `cudaMemcpyAsync`
+回 host + sync，统计 distinct/duplicates/maxfreq/top5，打 `[moestat] seq=.. layer=.. tok=.. k=8
+routes=.. distinct=.. duplicates=.. maxfreq=.. top5=id:cnt,...`。只读、不写任何结果；因为要 D2H，
+**必须在 `--no-cuda-graph` 下开**（graph 会捕获到非法拷贝）。
+
+run：`wave_plain.py --name rstat_4k8 --lanes 8 --chars 4000 --max-new 8 --no-graph
+--env NINFER_MOE_ROUTE_STATS=1 --env NINFER_QSA_STREAM_SLOTS=49152` → 2040 条 `[moestat]`。
+
+| tok（每 call 的 token 数） | 调用数 | routes | distinct 均值(中位) | duplicates 均值 | maxfreq 均值 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 920 | 8 | 8.0 | 0 | 1.0 |
+| 2 | 320 | 16 | 13.6 (14) | 2.4 | 1.9 |
+| 3 | 320 | 24 | 19.4 (20) | 4.6 | 2.4 |
+| 4 | 40 | 32 | 23.6 (24) | 8.4 | 3.1 |
+| 22 | 40 | 176 | 52.0 (50.5, 36-85) | 124.0 | 18.7 |
+| 32 | 40 | 256 | **36.3 (35.5, 25-49)** | 219.7 | 22.8 |
+| 1162-1251（prefill chunk） | 40 each | 9296-10008 | 157.9-173.1 (256) | ~9.1-9.8k | 677-776 |
+
+- 说明：无 graph 时 decode 只 batch 到 1-4（tok=1 有 23 轮，tok=2/3 各 8 轮，tok=4 一轮；8 lane×8 new=64
+  token 全对上）；**batch8×top8 的 distinct 还没直接量到**（要在 graph 里加 device 侧探针，本轮没做）。
+  只能从 22/32-token 的 prefill chunk 看：expert 非常集中（22 token→52 个 distinct，32 token→36.3 个），
+  如果 decode batch8 类似，64 routes 的 distinct 可能 ~30（去重可省 ~½ 权重读）。
+- 因此 route 去重是下一轮的主要候选（不是本轮改动，未实现）：device 分组 kernel 的代价/顺序见 (5)。
+
+### (3) 改动（全部 env-gated，默认逐字节不变）
+
+- `ops/moe/kernels/cuda/groupwise_int/token_swiglu.cu`：
+  - `token_fast_enabled()` 读 `NINFER_MOE_TOKEN_FAST`（非空且非'0'）；`token_paths_override()` 读
+    `NINFER_MOE_TOKEN_PATHS`（int，0=off）。
+  - `token_gate_up`/`token_down` 各加模板参数 `bool Fast`。非 single/非 adaptive 的 Token traversal：
+    FAST 时 gate 用 `<Codec, Contributions, true>`（**Paths=8，block 256，一个 block 覆盖该 token 的
+    8 个 route**，x 只 load 一次）；否则照旧走 `plan.paths_per_block`（可被 `NINFER_MOE_TOKEN_PATHS`
+    覆盖）。down 只在 `plan.output_rows == 2`（tokens 3-17，C8 decode 的 Rows=2）且 FAST 时用
+    `finish<Codec,2,true>`。single/adaptive/其它 Rows 一律 false。
+  - `NINFER_MOE_TOKEN_PATHS=8` 单独也可以切 Paths（不选 Fast）。
+- `ops/moe/kernels/cuda/groupwise_int/simt.cuh`：
+  - `dot_two_rows<Codec,K,Fast=false>`：在 Q4 `kGateUpPackedWord8` 分支把原 loop body 提成 `consume`
+    lambda（decode_eight + 8×fmaf×2 完全同序）；Fast=true 时 software pipeline：`load_quad(next)` 先发
+    下一组 4 groups 的 packed0/packed1/scales（`group_base+4 < last_group` 才预取），当前组再
+    `consume`；整个 `group_base` 循环 `#pragma unroll`（H=2048→8 次、2560→10 次）。
+  - `dot_fp32_rows<Codec,Rows,K,Fast=false>`：同样把 body 提成 lambda，Fast 时 `group_base` 循环
+    `#pragma unroll`（Q5 down 的 K=512 → 2 次）。
+  - **bit-exact 依据**：每个 lane 的 (group, lane_in_group) 归属不变；`decode_eight` 的位运算不变；
+    每个累加器 `acc0`/`acc1` 的 8 个 `fmaf` 依赖链顺序不变（`item=0..7`）；`warp_reduce_sum` 的
+    输入和顺序不变。只改了 load 的发起时机/循环展开/block 分区（Paths 4→8 只是把同一
+    (token,path,row) dot 换到另一个 warp/block，per-warp 计算同一份代码）。
+- `ops/moe/routed_swiglu/cuda/entry.cpp`：上面的 `[moestat]` 只读统计（含 `<algorithm>/<cstdio>/
+  <cstdlib>/<vector>`）。**未改** expert_stream / host_expert_residency / placement / dispatch plan 默认值。
+- 说明：FAST 同时把 gate_up 的 Paths 从 4 改成 Contributions(=8)；单独 `NINFER_MOE_TOKEN_PATHS=8`
+  的 1 次 run 是 8.71 s（比 base 慢，n=1，噪声大），所以**收益不能归因于 tile 变化**，更像是
+  prefetch/unroll 增加了 in-flight load；本轮没有再把两者拆开。
+
+### (4) A/B（4k C8 max_new=128，严格 recipe + slots49152 + TOKEN_PHASE/STAGE_TIMING；frozen1 exe）
+
+`frozen1` = 改完后、loop-c8/prefill 重建前复制的 `ninfer-serve.exe`+DLL（`.temp/moekern/frozen1/`），
+A/B 与 262k 都用它（避免别的 agent 重建 binary 影响对比）。每行 1 run；round=每个 `[tphase]` 8-round
+窗口的均值（`outside<100` 的窗口，15-16 个），gpu_span=`[stage]` 8-round 窗口均值。
+
+| arm | wall s | round med ms | round mean ms | gpu_span mean ms | host_submit mean ms |
+|---|---:|---:|---:|---:|---:|
+| base (ab_base_1/2/3) | 8.27 / 7.56 / 7.55 | 24.03 / 23.62 / 22.88 | 33.44 / 27.48 / 27.59 | 29.37 / 24.39 / 24.49 | 0.76 / 0.82 / 0.91 |
+| **FAST** (`NINFER_MOE_TOKEN_FAST=1`, ab_fast_1/2) | **7.18 / 6.93** | **21.53 / 21.00** | 24.13 / 22.35 | **21.66 / 20.28** | 0.86 / 1.55 |
+| PATHS=8 only (ab_paths_1) | 8.71 | 28.37 | 35.99 | 31.69 | 1.40 |
+
+- FAST vs base：round 中位 ~23.5→21.3 ms（-9%），round mean ~29.5→23.2（-21%），gpu_span mean
+  ~26.1→21.0（-20%），wall ~7.79→7.06 s（-9%）。n 小（base 3、FAST 2），噪声大，但方向一致；
+  host_submit 仍 0.8-1.6 ms，不随 FAST 变。
+- 4k 的 gpu_span 窗口 6.9→65 ms 随 batch 长大/回落（无 graph 的 `[moestat]` 证明 eager decode 只有
+  batch1-4；graph 的 C8 稳态 batch8 窗口在 48-65 ms）；因此 4k 的 round 绝对值和 262k 不可直接比，
+  只看同一 4k 配方下 arm 间对比。262k 的稳态数值见 (5)。
+
+### (5) 正确性门禁（本轮 build；除 262k 外都用 frozen1 或本轮 ninfer.exe）
+
+- 24-id（no env，`gates.py 24`，ninfer.exe 10:21 build）：`760 1156 682 8194 1092 7701 310 381 449
+  23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18` = golden。
+- PPL（no env，`gates.py ppl`）：`overall 1441 0.161607 1.175399` = golden。
+- C=1 4k/64（frozen1，`--lanes 1 --chars 4000 --max-new 64`+INCR+FAST）：`839c71ae`（池
+  4bc1b213/839c71ae 内；C1 是 single_token 路径，FAST 不生效）。
+- C=8 4k/24（frozen1，+INCR）：
+  - base：`83349930 fa7111e2 83349930 8cc31ed0 2bed1a55 1f6d7d83 83349930 83349930`（池内）。
+  - FAST run A：`83349930 fa7111e2 9df58480 8cc31ed0 396d2a2c 1f6d7d83 83349930 83349930` —— 2 个
+    **不在**历史 outcome 池（9df58480、396d2a2c）；
+  - FAST run B：`83349930 fa7111e2 83349930 8cc31ed0 2bed1a55 1f6d7d83 83349930 83349930`（=base，全池）。
+  - 读法：greedy 本身 run-to-run 多 outcome（§161 记过 base 新出 e553f35f）；FAST run B 回到池且与
+    base 同 outcome，run A 的 2 个新 hash 不能归因于 FAST（没有重复出现/没有 garbage/失败，8/8 ok）。
+    但严格说：**outcome 池门禁只能证明"没有新类别/不崩"，不能单独证明 bit-exact**；bit-exact 依赖
+    (3) 的顺序论证（无原子、无重排、无精度变化）。
+- 262k（frozen1）outcome：见 (5') 的 8/8、content_sha256 全 e3b0c442（空 content 的口径同前）、无错。
+
+### (5') 262k C8 max_new=128 验证（FAST + INCREMENTAL，slots49152）
+
+run：`bench_mutex.py python .temp/moekern/wave_plain.py --name val262_fast --lanes 8 --chars 875000
+--max-new 128 --timeout 1800 --exe .temp/moekern/frozen1/ninfer-serve.exe
+--env NINFER_QSA_STREAM_SLOTS=49152 --env NINFER_HL_PIN_INCREMENTAL=1 --env NINFER_MOE_TOKEN_FAST=1
+--env NINFER_STAGE_TIMING=1 --env NINFER_TOKEN_PHASE=1`；prompt 261,440-261,946（同 §160），8/8 ok。
+
+| 指标 | §161 pinD（INCR，slots49152） | 本轮 val262_fast（INCR+FAST，slots49152） |
+|---|---:|---:|
+| wall | 382.85 s | 383.07 s |
+| per-request decode | 37.3-38.6 tok/s | **44.3-48.2 tok/s**（48.2/47.1/46.2/45.5/44.9/44.4/44.3/44.5） |
+| decodewait / req | 3.1-3.3 s | 2.5-2.8 s |
+| decodehost / req | 103-310 ms | 100-118 ms |
+| [tphase] round med (mean) | 25.15 (26.43) ms | **21.93 (22.74) ms** |
+| gpu_span mean (med) | 25.35 (24.80) ms | **20.82 (21.65) ms** |
+| host_submit mean | 2.08 ms（首窗口 14.4/11.5 抬高） | 0.82 ms |
+| prefill | 5.31-5.67 k | 5.34-5.65 k |
+| TTFT | 6m14.5-6m19.3 | 6m15.2-6m20.0 |
+| total | | 6m22.5-6m23.0 |
+
+- 每 lane 从 38.6 → 48.2 tok/s（+25%）；round 中位 -12.8%，gpu_span -18%。离 150-180 仍 ~3×。
+- **slots65536 未做最终复测**：本轮内存基线漂移（空载 GPU used ~1.2 GiB），§161 已测 strict 65536 时
+  free≈179 MiB → 262k prefill 被 WDDM 拖到 1.6k（~4x 慢，~20 分钟），所以本轮仍用 slots49152（与
+  §161 pinD 同口径）；65536 的最终门禁留给环境基线恢复后由 lead 跑（只需把 val262_fast 的
+  `NINFER_QSA_STREAM_SLOTS` 去掉即可）。
+- 附：262k 下 `[tphase]` 15 个窗口：med 21.93 mean 22.74 p10 17.32 p90 27.73（pinD: med 25.15 mean
+  26.43 p10 19.82 p90 34.84）。
+
+### (6) 复现 / 文件
+
+- ncu：`python .temp/moekern/wave_ncu.py --name ncu_gu40 --port 14361 --lanes 8 --chars 4000
+  --max-new 128 --ncu-kernel token_gate_up --ncu-skip 1600 --ncu-count 40 --env
+  NINFER_QSA_STREAM_SLOTS=49152 --ncu-metrics "gpu__time_duration.sum,lts__t_sectors_op_read.sum,
+  lts__t_sectors_aperture_sysmem_op_read.sum,dram__bytes_read.sum,
+  sm__warps_active.avg.pct_of_peak_sustained_active,
+  smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct"`
+  （单 launch: `--ncu-skip 1600 --ncu-count 1`；tokens=1: `--ncu-skip 800`；解析 `.temp/moekern/ncu_rows.py`）。
+  输出：`ncu_gu1600`(单 launch 47µs)、`ncu_gu40`(40 launch 表)、`smoke_gu`(tokens=1)、
+  `ncu_gu1600.ncu.out` 等；`wave_ncu.py` 的 ncu duration 只作参考。
+- route stats：上面的 `rstat_4k8`；日志 `.temp/moekern/rstat_4k8.err`（`[moestat]`）。
+- A/B：`ab_base_{1,2,3}`、`ab_fast_{1,2}`、`ab_paths_1`、`gate_{base,fast}_c8_4k24*`、`gate_c1_4k64_fast`；
+  汇总 `python .temp/moekern/abstats.py .temp/moekern/<name>`。
+- 262k：`val262_fast`（`.err/.wave/.run.log`）。
+- gates：`.temp/decode262/gates.py 24|ppl`（本轮重写了 decode262 的 gate_24id/gate_ppl；先前版本备份在
+  `.temp/moekern/gate_24id_prev.log` / `gate_ppl_prev.log`）。
+- 本轮 commit 只含：`simt.cuh`、`token_swiglu.cu`、`routed_swiglu/cuda/entry.cpp`、本文档 §162。
+  别的 agent 的 uncommitted 改动（text.cpp/decode.cpp/graphs.cpp、qsa/*）不在本 commit。
+- 遗留/下一步：(a) batch8×top8 distinct 的 device 侧探针（graph 内）+ 真正 route 去重（按 expert
+  分组、per-route dot 顺序不变）；(b) 把 FAST 的 prefetch 与 Paths 变化拆开 A/B（现在 FAST 同时
+  Paths 4→8；单独 Paths=8 1 次 run 偏慢）；(c) 4k 稳态 batch 要等 graph 覆盖/更好的固定 batch 配方
+  才能稳定测；(d) strict slots65536 final。

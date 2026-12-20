@@ -2,14 +2,35 @@
 #include "ops/moe/kernels/cuda/groupwise_int/simt.cuh"
 
 #include <algorithm>
+#include <cstdlib>
 #include <type_traits>
 
 namespace ninfer::ops::detail::moe_cuda::groupwise_int {
 namespace {
 enum class TokenTraversal { Single, Token, Adaptive };
 
+// Decode-batch token kernels: opt-in experiments, default off. `NINFER_MOE_TOKEN_FAST` selects the
+// software-pipelined/unrolled dot body (same per-lane ownership, same fmaf order, same warp
+// reduction: bit-identical). `NINFER_MOE_TOKEN_PATHS` overrides the paths-per-block split for the
+// Token traversal (e.g. 8 puts one token's whole route set in one 256-thread block so the shared x
+// is loaded once instead of twice).
+inline bool token_fast_enabled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("NINFER_MOE_TOKEN_FAST");
+        return text != nullptr && text[0] != '\0' && text[0] != '0';
+    }();
+    return enabled;
+}
+inline int token_paths_override() {
+    static const int value = [] {
+        const char* text = std::getenv("NINFER_MOE_TOKEN_PATHS");
+        return text != nullptr ? std::atoi(text) : 0;
+    }();
+    return value;
+}
+
 template <class Shape, class Codec, class GateUp, bool Routed, bool Shared, bool Masked, int Paths,
-          TokenTraversal Traversal>
+          TokenTraversal Traversal, bool Fast>
 __global__ void token_gate_up(const __nv_bfloat16* __restrict__ input, const int* __restrict__ ids,
                               GateUp weights, PackedExpertMatrix shared,
                               const int* __restrict__ mask, int member,
@@ -51,8 +72,9 @@ __global__ void token_gate_up(const __nv_bfloat16* __restrict__ input, const int
             const auto accumulate = [&]<class Matrix>(const Matrix& matrix, auto codec) {
                 const auto g = gate_up_row(matrix, row);
                 const auto u = gate_up_row(matrix, I + row);
-                dot_two_rows<decltype(codec), H>(g.codes, g.high, g.scales, g.row, u.codes, u.high,
-                                                 u.scales, u.row, x, 0, H, gate, up);
+                dot_two_rows<decltype(codec), H, Fast>(g.codes, g.high, g.scales, g.row, u.codes,
+                                                       u.high, u.scales, u.row, x, 0, H, gate,
+                                                       up);
             };
             if constexpr (Routed) {
                 if (path < K) {
@@ -91,7 +113,7 @@ __global__ void token_gate_up(const __nv_bfloat16* __restrict__ input, const int
 }
 
 template <class Shape, class Codec, class Down, class Output, bool Routed, bool Shared,
-          bool Masked, int Rows, TokenTraversal Traversal>
+          bool Masked, int Rows, TokenTraversal Traversal, bool Fast>
 __global__ void token_down(const int* __restrict__ ids, const float* __restrict__ coefficients,
                            Down weights, PackedExpertMatrix shared, const int* __restrict__ mask,
                            int member, const float* __restrict__ beta,
@@ -133,9 +155,9 @@ __global__ void token_down(const int* __restrict__ ids, const float* __restrict_
                 coefficient = beta[token];
             }
             if (selected) {
-                dot_fp32_rows<Q8Codec, Rows, I>(matrix.codes, matrix.high, matrix.scales,
-                                                matrix.row + row, act, 0, I / Q8Codec::kGroupK,
-                                                dot);
+                dot_fp32_rows<Q8Codec, Rows, I, Fast>(matrix.codes, matrix.high, matrix.scales,
+                                                      matrix.row + row, act, 0, I / Q8Codec::kGroupK,
+                                                      dot);
             }
         } else {
             if (warp < K) {
@@ -144,14 +166,14 @@ __global__ void token_down(const int* __restrict__ ids, const float* __restrict_
                 if constexpr (Masked) { selected = mask[expert] == member; }
                 if (selected) {
                     const auto matrix = weights.template resolve<H>(expert);
-                    dot_fp32_rows<Codec, Rows, I>(matrix.codes, matrix.high, matrix.scales,
-                                                  matrix.row + row, act, 0, I / Codec::kGroupK,
-                                                  dot);
+                    dot_fp32_rows<Codec, Rows, I, Fast>(matrix.codes, matrix.high, matrix.scales,
+                                                        matrix.row + row, act, 0, I / Codec::kGroupK,
+                                                        dot);
                     coefficient = coefficients[token * K + warp];
                 }
             } else if constexpr (Shared) {
-                dot_fp32_rows<Q8Codec, Rows, I>(shared.codes, nullptr, shared.scales, row, act, 0,
-                                                I / Q8Codec::kGroupK, dot);
+                dot_fp32_rows<Q8Codec, Rows, I, Fast>(shared.codes, nullptr, shared.scales, row, act,
+                                                      0, I / Q8Codec::kGroupK, dot);
                 coefficient = beta[token];
             }
         }
@@ -200,12 +222,12 @@ void token_launch(const Tensor& x, const RoutedSwiGLUProfile& profile, GateUp ga
     const auto* beta  = Shared ? static_cast<const float*>(shared->coefficients.data) : nullptr;
     const auto* info  = adaptive ? storage.groups.info : nullptr;
     const auto stream = execution.stream;
-    const auto gate   = [&]<class Codec, int Paths>() {
+    const auto gate   = [&]<class Codec, int Paths, bool Fast>() {
         const dim3 grid =
             adaptive ? dim3(5 * S::intermediate)
                        : dim3(S::intermediate, x.ne[1] * ((Contributions + Paths - 1) / Paths));
         const auto kernel =
-            token_gate_up<S, Codec, GateUp, Routed, Shared, Masked, Paths, Traversal>;
+            token_gate_up<S, Codec, GateUp, Routed, Shared, Masked, Paths, Traversal, Fast>;
         if (plan.programmatic_input) {
             CUDA_CHECK(pdl::launch_dependent({grid, dim3(Paths * 32), 0, stream}, kernel, input,
                                                ids, gate_up, shared_gu, mask, member,
@@ -220,24 +242,29 @@ void token_launch(const Tensor& x, const RoutedSwiGLUProfile& profile, GateUp ga
     };
     const auto gate_codec = [&]<class Codec>() {
         if constexpr (!Routed) {
-            gate.template operator()<Codec, 1>();
+            gate.template operator()<Codec, 1, false>();
         } else if constexpr (single) {
-            gate.template operator()<Codec, Contributions>();
+            gate.template operator()<Codec, Contributions, false>();
         } else if constexpr (adaptive) {
-            gate.template operator()<Codec, Shared ? 3 : 4>();
+            gate.template operator()<Codec, Shared ? 3 : 4, false>();
+        } else if (token_fast_enabled()) {
+            // FAST packs one token's whole route set into one block (Paths = Contributions).
+            gate.template operator()<Codec, Contributions, true>();
         } else {
-            switch (plan.paths_per_block) {
+            const int paths = token_paths_override() > 0 ? token_paths_override()
+                                                         : plan.paths_per_block;
+            switch (paths) {
             case 1:
-                gate.template operator()<Codec, 1>();
+                gate.template operator()<Codec, 1, false>();
                 break;
             case 3:
-                gate.template operator()<Codec, 3>();
+                gate.template operator()<Codec, 3, false>();
                 break;
             case 4:
-                gate.template operator()<Codec, 4>();
+                gate.template operator()<Codec, 4, false>();
                 break;
             default:
-                gate.template operator()<Codec, Contributions>();
+                gate.template operator()<Codec, Contributions, false>();
                 break;
             }
         }
@@ -253,11 +280,11 @@ void token_launch(const Tensor& x, const RoutedSwiGLUProfile& profile, GateUp ga
     }
 
     with_output(destination, epilogue, [&](auto output) {
-        const auto finish = [&]<class Codec, int Rows>() {
+        const auto finish = [&]<class Codec, int Rows, bool Fast>() {
             const dim3 grid =
                 adaptive ? dim3(5 * (S::hidden / 4)) : dim3(S::hidden / Rows, x.ne[1]);
             const auto kernel = token_down<S, Codec, Down, decltype(output), Routed, Shared,
-                                           Masked, Rows, Traversal>;
+                                           Masked, Rows, Traversal, Fast>;
             if constexpr (single) {
                 CUDA_CHECK(pdl::launch_dependent({grid, dim3(Contributions * 32), 0, stream},
                                                  kernel, ids, alpha, down, shared_down, mask,
@@ -272,15 +299,17 @@ void token_launch(const Tensor& x, const RoutedSwiGLUProfile& profile, GateUp ga
         };
         const auto codec = [&]<class Codec>() {
             if constexpr (single) {
-                finish.template operator()<Codec, 1>();
+                finish.template operator()<Codec, 1, false>();
             } else if constexpr (adaptive) {
-                finish.template operator()<Codec, 4>();
+                finish.template operator()<Codec, 4, false>();
+            } else if (token_fast_enabled() && plan.output_rows == 2) {
+                finish.template operator()<Codec, 2, true>();
             } else if (plan.output_rows == 1) {
-                finish.template operator()<Codec, 1>();
+                finish.template operator()<Codec, 1, false>();
             } else if (plan.output_rows == 2) {
-                finish.template operator()<Codec, 2>();
+                finish.template operator()<Codec, 2, false>();
             } else {
-                finish.template operator()<Codec, 4>();
+                finish.template operator()<Codec, 4, false>();
             }
         };
         if constexpr (!Routed) {
