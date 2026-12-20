@@ -7833,6 +7833,42 @@ admission queue ~0.95–1.0 s（基线 0.54–0.59 s，Q=8 调度；8/8 全完�
 把 C8 profile 换到 EC15300 + chunk4096 + ALLOW_BIG 即可（controller-wire 的 profile 改动，不在本节）。
 数据：`.temp/c1-decode/REPORT.md` Addendum 2、`summary.json`、`c8d_ec15300_ch4096_0.{err,wave}`。
 
+## 189. 2026-12-20 22:50 controller-wire（§186 Addendum）：C8 auto/performance profile 采纳 §187 —— EC15300 + chunk4096 + ALLOW_BIG=1
+
+§186 的 C8 auto/performance profile（EC15700/chunk2048）被第 187 节的新实测取代。本次只更新 C8 分支：
+**state8 / slots49152 / Q8 / EC15300 / chunk4096 / ALLOW_BIG=1**；C1/C2/C4 与 stable 不变。
+§187 的 262k 实测（HEAD 09216d532/exe EF3F124F…1715，env 注入）：free **844.2**、8/8、wall
+**324.4 s**（−6.9% vs chunk2048 348.64）、prefill **6625**、0 WDDM；这是单次 clean run，2048 基线来自
+前一 build（caveat 见 §187）。回退到旧安全点需按 §184 的 env 清单且不加 gate（gate 的 C8 profile 现在固定
+primary，不提供自动 fallback 开关）；C8 chunk4096+EC15700 的 WDDM slow 反例仍成立，不能用显式 EC15700
+配 gate 的 chunk4096。
+
+实现：`controller_recipe_profile` 的 auto/performance C8 改为 `expert_cache_mb=15300`、
+`prefill_chunk=4096`、`allow_big_prefill_chunk=true`（C1–C4 的 chunk/big 行为本来如此）；env defaults 相应
+输出 `NINFER_EXPERT_CACHE_MB=15300`、`ALLOW_BIG_PREFILL_CHUNK=1`，chunk 日志为 4096。console 预设只有
+§186 已同步的 C4 场景，C8 改动不涉及它。单测更新并重跑 `ninfer_controller_recipe_test` → `controller recipe: ok`。
+
+**门控新 build 实测**（快照 sha256 `EFBD17A2F732EC8DE6532A4FC4FFE5B016A99E851C32362D517E3731718BC004`，
+22:47:23，含 controller-wire 已提交的 09216d532 + 本节 C8 profile 改动；工作树另含 stability-ttft
+的 LMCache PLE 改动（它随后以 90415a8e2 单独提交），不属本 commit）：
+
+- **C8 4k 启动/真实请求 smoke**：`NINFER_CONTROLLER_RECIPE=1` + 数据路径 `NINFER_EXPERT_PROFILE`，
+  `--max-concurrency 8 --max-context 262144 --max-new 8`，auto 启动。ready **14.12 s**，
+  `recipe.mode=auto,C=8,profile=q4native-262k-c8`，`startup_env_defaults` 确认
+  `EC=15300/QSA_STREAM_SLOTS=49152/STATE_IMAGE_DEVICE_SLOTS=8/ALLOW_BIG=1`；日志
+  `[recipe] mode=auto C=8 ... chunk=4096 EC=15300MiB slots=49152 state_images=8 allow_big=1 keep_tail=0
+  live_quantum=8`，`free_after_mib=809.4 MiB`（262k §187 同配置 844.2；4k smoke 窗口略低），8/8 ok、
+  各 8 tokens、无 WDDM/错误；live `{q8,turns3,mixed-batch,freeze4}`、`restart_required=[]`。
+- **C8 loop T2 限制复确认**：更新后的 C8 profile + loop env + 已知 override
+  （leaf host1/slots8192；chunk4096/ALLOW_BIG/EC15300 来自 profile）启动 free 1363.4 MiB；POST passes=2
+  后 8 路并发仍 **0/8**、8×HTTP500 single-row binding (`batch of 2 rows is not supported`)，server alive。
+  §186 的结论不变：C8 T2 需 per-lane state/KV-row 绑定与 extra-state 生命周期，不是 EC/chunk 配方或
+  controller mode 能修。
+- C1/C2/C4 与 loop C1 graph/eager 的 §186 测试仅在旧快照 EF3F… 上跑过；本节只改 C8 分支，未重跑它们。
+  §187 的 262k 数字仍是 env 注入实测，**未**在 gate 下重跑 262k C8；后续 release packaging/长测留待下一步。
+- 证据（ignored）：`.temp/controller_recipe/{startup_c8_auto_ec15300_4k,loop_c8_refuse_4k_ec15300}.{err,json}`；
+  同时 `controller_recipe.h` 顶部 profile 注释同步为 §187 primary。
+
 ## 188. 2026-12-20 23:00 PLE n-gram history 进第三层 payload（env-gated `NINFER_TIER_PLE`）：序列化/roundtrip/真实 tier restore 命中已验证 —— 但 Qwen4 端到端输出仍不对，**默认安全，enabled 仅实验，勿开**
 
 起点 `e52c9de78`（§183 之后）。本轮按 §183 设计实现了 PLE 的第三层载荷，并跑了本地

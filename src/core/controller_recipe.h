@@ -64,10 +64,11 @@ struct ControllerRecipeProfile {
     }
 }
 
-// Profiles (measured evidence: docs section 163/166/176/182/183/184 and .temp/c1-decode/REPORT.md):
+// Profiles (measured evidence: docs section 163/166/176/182/183/184/187 and .temp/c1-decode/REPORT.md):
 //   auto        the current tuned recipe for the lane count. C1/C2: slots65536 / EC16000 / state1|2;
 //               C4: slots49152 / EC16000 / state4 (free 734.4 MiB, prefill 7170 in section 184);
-//               C8: state8 / slots49152 / EC15700 (the known fit at 262k, not 65536; chunk2048).
+//               C8: state8 / slots49152 / EC15300 / chunk4096 + ALLOW_BIG (section 187: free 844.2,
+//               324.4 s, -6.9% wall; chunk4096 at EC15700 collapses into WDDM slow state).
 //               C1/C2/C4 keep the capture point for chat prefix reuse; C8 uses the merge fold.
 //   performance same measured memory placement as auto (no unmeasured pool growth) but gives up
 //               prefix reuse for merged-prefill throughput (KEEP_TAIL_CAPTURE=0) and uses the
@@ -99,23 +100,24 @@ controller_recipe_profile(ControllerMode mode, std::uint32_t concurrency) {
     case ControllerMode::Performance:
         profile.qsa_stream_slots =
             (concurrency == 4 || concurrency == 8) ? 49152 : 65536;
-        profile.expert_cache_mb = concurrency == 8 ? 15700 : 16000;
+        profile.expert_cache_mb = concurrency == 8 ? 15300 : 16000;
         profile.state_image_slots = concurrency;
-        profile.prefill_chunk = concurrency <= 4 ? 4096 : 2048;
+        profile.prefill_chunk = 4096;
         profile.lane_quantum = concurrency >= 2 ? 8 : 1;
-        profile.allow_big_prefill_chunk = concurrency <= 4;
+        profile.allow_big_prefill_chunk = true;
         profile.keep_tail_capture = false;
         break;
     case ControllerMode::Auto:
         profile.qsa_stream_slots =
             (concurrency == 4 || concurrency == 8) ? 49152 : 65536;
-        profile.expert_cache_mb = concurrency == 8 ? 15700 : 16000;
+        profile.expert_cache_mb = concurrency == 8 ? 15300 : 16000;
         profile.state_image_slots = concurrency;
-        profile.prefill_chunk = concurrency <= 4 ? 4096 : 2048;
+        profile.prefill_chunk = 4096;
         profile.lane_quantum = concurrency >= 2 ? 8 : 1;
-        profile.allow_big_prefill_chunk = concurrency <= 4;
+        profile.allow_big_prefill_chunk = true;
         // The strict C8 recipe deliberately keeps the merge fold (docs 183); C1/C2/C4 keep the
-        // capture point so a repeated chat prompt hits the cached prefix.
+        // capture point so a repeated chat prompt hits the cached prefix. C8's EC15300 budget is
+        // what makes its chunk4096 fit (docs 187); EC15700 + chunk4096 is the WDDM-slow fallback.
         profile.keep_tail_capture = concurrency <= 4;
         break;
     }

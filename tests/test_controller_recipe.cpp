@@ -121,12 +121,12 @@ int main() {
 
     const auto c8 = controller_recipe_profile(ControllerMode::Auto, 8);
     check(c8.state_image_slots == 8 && c8.qsa_stream_slots == 49152 &&
-              c8.expert_cache_mb == 15700 && c8.prefill_chunk == 2048 &&
-              c8.allow_big_prefill_chunk == false && !c8.keep_tail_capture && c8.lane_quantum == 8,
-          "auto C8 avoids the known slots65536 WDDM edge and keeps the merge fold");
+              c8.expert_cache_mb == 15300 && c8.prefill_chunk == 4096 &&
+              c8.allow_big_prefill_chunk && !c8.keep_tail_capture && c8.lane_quantum == 8,
+          "auto C8 uses the measured EC15300/chunk4096 primary and keeps the merge fold");
     const auto c8_env = controller_recipe_env_defaults(c8);
-    check(env_value(c8_env, "NINFER_ALLOW_BIG_PREFILL_CHUNK") == nullptr,
-          "C8 auto does not enable big prefill chunks");
+    check_env(c8_env, "NINFER_ALLOW_BIG_PREFILL_CHUNK", "1");
+    check_env(c8_env, "NINFER_EXPERT_CACHE_MB", "15300");
     check_env(c8_env, "NINFER_PREFILL_KEEP_TAIL_CAPTURE", "0");
 
     // performance: same measured memory placement as auto, gives up capture reuse for merged
@@ -140,6 +140,11 @@ int main() {
     check(!p2.keep_tail_capture && p2.prefill_chunk == 4096 && p2.lane_quantum == 8,
           "performance C2 keeps throughput scheduling and drops capture keep-tail");
     check_env(controller_recipe_env_defaults(p4), "NINFER_PREFILL_KEEP_TAIL_CAPTURE", "0");
+    const auto p8 = controller_recipe_profile(ControllerMode::Performance, 8);
+    check(p8.expert_cache_mb == 15300 && p8.prefill_chunk == 4096 &&
+              p8.allow_big_prefill_chunk && !p8.keep_tail_capture &&
+              p8.state_image_slots == 8 && p8.qsa_stream_slots == 49152,
+          "performance C8 uses the measured trimmed primary");
 
     // stable: memory headroom first, no big chunk, one StateImage, Q=1, no enlarged host window.
     const auto s4 = controller_recipe_profile(ControllerMode::Stable, 4);
