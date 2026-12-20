@@ -6848,3 +6848,132 @@ scratch 拷贝，超出 ops/moe scope，交 lead。
 2. 或把 host 路由图在 decode 前拷进 device scratch（1.1MB PCIe copy ~50 µs，与直读同量级，要 overlap
    到别的工作上才有收益）。
 3. 或给 host 路由做更深预取/加大 host 读 MLP（ops/moe 内可试，先 microbench 量 52 µs 能不能降）。
+
+## 176. 2026-12-20 15:25 task-10：C8 262k demand 跨 lane 驱逐诊断 + env-gated `NINFER_PREFILL_LANE_QUANTUM`（默认 1 不变；Q=8 最优 342.83→323.39 s / aggregate 6107→6474 tok/s，+6.0%，8/8；Q=16/32/256 的 makespan/公平代价记录）
+
+结论：按 §172 的建议，本轮先在 qsa_layer 的 demand 路径加默认关的诊断
+`NINFER_QSA_TIER_EVENTS=1`，证明了 8 lane 共用每层 49152 device slots 时**每个 layer-call 的
+首个 demand group hits 恒为 0**（2560/2560 个 layer-call，跨 lane 全量驱逐）；单 lane C1
+同样 slots49152 的 first-group 复用为 91.4%。随后实现 env-gated
+`NINFER_PREFILL_LANE_QUANTUM`（`src/runtime/engine/scheduler.h`，默认 1=原单 pass round-robin），
+让同一 lane 连续拿最多 N 个 prefill pass：**Q=8 C8 262k graph state8/slots49152：wall 323.39 s
+（baseline diag 342.83 s，−19.4 s / −5.7%），aggregate 6,474 tok/s（+6.0%），8/8 ok；demand
+总 misses 123.54M→34.89M blocks（268.8→75.9 GB），first-group 命中 78.5%，尾段 throughput
+从 5.3–4.9k 拉回 6.1–6.6k**。Q=4 略差（325.31 s/6436），Q=16/32/256 反而更慢（378.47/332.65/
+331.19 s；TTFT skew 从 4.7 s 扩到 70–215 s），所以吞吐/延迟折中取 **Q=8**。默认仍 Q=1（不启用），
+`NINFER_QSA_TIER_EVENTS` 也只是默认关的诊断，未改任何 kernel、num 或 state 语义。
+
+### (1) 诊断：C8 vs C1 demand 的 hits/misses/overflow
+
+- `qsa_layer.cpp` 新增 `qsa_tier_event()`：仅当 env `NINFER_QSA_TIER_EVENTS=1` 时，在 demand
+  resolver 的每个 attempt（accepted 与 overflow）后读 `state->host_ctl()` 打印
+  `[qsa-tier-ev] layer=%d row=%d len=%d group=%d hits=%d misses=%d overflow=%d`
+  （hits=ctl[4]，misses=ctl[2]，overflow=ctl[3]；`row` 是 table row，即 lane）。accepted 行在
+  `kv_stream_upload_missed_batch` 之后打印；overflow 行在 `kv_stream_resolver_overflow` 之后。
+  默认无 env 不打印、不读 ctl。
+- C8 baseline diag（`k3_c8_262k_diag_ev`，k3_qsa10，§166 recipe + TIER_EVENTS=1 +
+  NINFER_QSA_HOST_TIER_STATS=1）：wall 342.83 s，8/8，aggregate 6,107；1036 个 prefill pass 中
+  demand 从第 773 个开始（264 个 demand pass，末 25%）。事件按 pass 严格串行、row 顺序 1…7,0。
+  **每个 layer-call 的首个 accepted group hits 都是 0（2560/2560）**。4640 个 accepted group 共
+  misses 123.54M blocks = 268.8 GB；另有 2925 次 overflow attempt（7565 个事件），平均每 pass
+  17.6 accepted + 11.1 overflow ≈ 28.7 个 sync 点。accepted group 尺寸 1024:1609 / 512:1550 /
+  2048:1288（其余碎片，最小到 1）；2048-query union 在 layer 3–6 等常 >49152 → 减半重试后
+  每 pass 10–50 个 events。每层每 lane 的 2048-query union（首个 accepted group 的 misses：
+  layer 0 26.1k、layer1 45.2k、layer2 41.1k、layer3 45.0k、layer4 44.4k、layer5 45.5k、
+  layer6 44.7k、layer7 45.7k、layer8 44.7k、layer9 44.7k；全 layer max 48,894 blocks）≈
+  **0.45–1.0×49152**。demand 尾段 ~103 s。
+- C1 对照 diag（`k3_c1_262k_diag_ev`，同 exe 同 env，lanes=1，state8/slots49152，eager+graph）：
+  wall 41.0 s，1/1；**first-group 复用 91.4%**（first hits 12.52M / first misses 1.18M，32/32
+  layer-call 非零），全部 accepted misses 2.46M blocks = 5.35 GB（320 个 layer-call，7.7k
+  blocks/call；C8 是 48.3k blocks/call，6.3×）。C1 的每层每 call groups 1.0–2.9（2048 组多数
+  直接接受）；C8 的 cold first group 几乎全 miss。
+- 结论：**跨 lane 全量驱逐成立**（lane A 的 pass 把其它 lane 的驻留块全部换掉，A 下一次 chunk
+  回来时 first group 0 hit）。host pinned window 不是问题：`NINFER_QSA_HOST_TIER_WINDOW=524288
+  == n_blocks(8×65536)`，host window 永不驱逐（`host_total_mib=10880`）；thrash 全在 device slots。
+- EVICT_LANE（按当前 lane 优先保留）不做：每 lane union 实测 22.3k–48.9k blocks，严格 8 分区
+  6144 slots 连一个 group 都放不下（会逼 group 再拆碎）；Q>1 暖 pass 的 first hits 已 ~35k/call，
+  剩余问题不是“选错 victim”而是“同时最多只容得下一个 lane 的工作集”。
+
+### (2) env-only 负结果：`GROUP0=1024` + `HOST_TIER_BATCH_BLOCKS=49152`
+
+同 k3_qsa10 + §166 之外追加 `NINFER_QSA_TIER_GROUP0=1024;NINFER_QSA_HOST_TIER_BATCH_BLOCKS=49152`：
+wall **352.25 s，aggregate 5,944，8/8**（比 baseline diag 342.83 s / 6,107 慢 9.4 s）→ **不采用**。
+原因：原本能单组 2048 接收的 layer（0/2/8 etc）被强制拆 2 组，sync 翻倍；上传 batch 调大没有
+换回时间。§166 recipe 的 `GROUP0=2048` 保留。
+
+### (3) `NINFER_PREFILL_LANE_QUANTUM` 实现（默认 off）
+
+- `src/runtime/engine/scheduler.h`：`prefill_executed(lane, concurrency)` 读一次 env
+  `NINFER_PREFILL_LANE_QUANTUM`（正 int，钳到 1<<20；空/0/负 → 1）。`quantum<=1` 与原实现逐行
+  等价（`prefill_cursor_=(lane+1)%concurrency`）。Q>1 时：cursor 指向的 lane 若仍有
+  prefill/replay 工作，`next_prefill` 会继续返回它；`prefill_executed` 在 `prefill_streak_+1<Q`
+  时保持 cursor 不变，满 Q 个 pass 后才 `cursor=(lane+1)%concurrency`。
+- 修过的坑：`next_prefill` 会跳过已结束的 lane 返回另一个 lane；初版把 `lane != cursor` 误当
+  “新 turn” 重置 streak=1，导致 lane 结束后余下的 lane 每轮只拿 1 个 pass（Q=256 的 row 序列
+  后段变 1,3,5,7 交替、misses 反升 71.84M）。修复为：`cursor != lane` 时 `cursor=lane,
+  streak=1` 继续计数；修复后 Q=256 misses 20.17M、wall 337.34→331.19 s。Q=8 修复前后
+  323.26/323.39 s 无差（它几乎不触发 skip）。
+- 语义：只改**单 lane prefill/replay pass 的先后顺序**；merged prefill 分支不经过
+  `prefill_executed`（不变）；resident-unit reservation 仍用 `next_prefill` 选优先级
+  lane；不改任何 kernel/state 算术。**公平性**：Q>1 是吞吐 A/B 旋钮，可能推迟其它 lane 的下一次
+  prefill turn（TTFT skew 见下表）；默认 Q=1 保持历史 round-robin。
+
+### (4) C8 262k graph state8/slots49152 曲线（同 exe/env-off-arm 对照；都 8/8）
+
+| arm | Q | wall s | aggregate tok/s | TTFT min–max s | demand misses | first-group hit |
+|---|---:|---:|---:|---|---:|---:|
+| C8 baseline diag（k3_qsa10） | 1 | 342.83 | 6,107 | 336.0–340.7 | 123.54M blk / 268.8 GB | 0.0%（0/2560） |
+| Q=4（k3_qsa11） | 4 | 325.31 | 6,436 | 306.9–324.0 | 48.00M / 104.4 GB | 66.8% |
+| Q=8（k3_qsa11） | 8 | 323.26 | 6,477 | 290.1–322.1 | 34.89M / 75.9 GB | 78.5% |
+| **Q=8（k3_qsa12 修复版）** | 8 | **323.39** | **6,474** | 290.2–322.4 | 34.89M / 75.9 GB | 78.5% |
+| Q=16（k3_qsa12） | 16 | 378.47 | 5,532 | 307.3–376.8 | 28.1M / 61.2 GB | 84.5% |
+| Q=32（k3_qsa11） | 32 | 332.65 | 6,294 | 234.5–331.9 | 24.96M / 54.3 GB | 87.2% |
+| Q=256（k3_qsa11，bug） | 256 | 337.34 | 6,206 | 78.6–335.8 | 71.84M / 156.3 GB | 45.6% |
+| Q=256（k3_qsa12 修复版） | 256 | 331.19 | 6,322 | 115.9–330.5 | 20.17M / 43.9 GB | 91.3% |
+
+- 读法：misses 随 Q 单调降（Q=256 修复后 20.17M blocks / 43.9 GB，最低），但 wall 不是：
+  Q=8 的 323.4 s 是最好（Q=4 325.3，Q=32 332.7，Q=256 331.2，Q=16 378.5 是那次 lane 完成
+  后 prefill 被 decode turns 限量/收尾 convoy 所致）。Q=8 时暖 pass 已基本回到 C1 的 shape
+  （2048 单组；尾段桶 6.14–6.56k vs baseline 5.3→4.9k），再增大 Q 只省 misses 而拉大
+  makespan。Q=8 的 TTFT 290–322 s 仍**全部快于 baseline 的 336–341 s**。
+- 公平性代价（skew）：Q=1 4.7 s、Q=4 17.1 s、Q=8 32.2 s、Q=16 69.5 s、Q=32 97.4 s、
+  Q=256 214.6 s。推荐 **Q=8** 作为吞吐 recipe 的折中；Q=16/32/256 的不采用。
+- `k3_c8_262k_q8_clean`（仅 recipe + Q=8、无 diag env）那次启动 `free_after_mib=461.7` →
+  WDDM slow state，wall 400.56 s / 5,227（基线桶也塌），**不作性能证据**；同 exe 的
+  `k3_c8_262k_q8_fix_ev`（free_after 510.5）323.39 s 与 k3_qsa11 的 323.26 s 才是有效数据。
+  strict state8/slots65536 仍留内存恢复后复测（本轮未跑）。
+
+### (5) 正确性 / 门禁（k3_qsa12，默认 env）
+
+- 24-id canonical（`k3_qsa12_cli.exe`，无 env）：`760 1156 682 8194 1092 7701 310 381 449 23513
+  4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18` = golden。
+- PPL（`k3_qsa12_ppl.exe`，无 env）：`overall 1441 0.161607 1.175399` = golden。
+- C8 4k24 graph（k3_qsa12）默认：`83349930 fa7111e2 9df58480 8cc31ed0 2bed1a55 1f6d7d83
+  83349930 83349930`（8/8；全在历史 outcome 池，9df58480 见 §168）；+Q=8：
+  `83349930 fa7111e2 95327eb9 8cc31ed0 2bed1a55 0a5b4563 230d605c 83349930`（8/8，全部在
+  §152/§154 历史池）。4k wave 的 wall 受 admission-queue 影响（§173 addendum），只当正确性门禁。
+- C1 262k hash（k3_qsa12，state1/slots65536/group2048/resolve_parallel/index_window256/
+  refine_fast）：`c3a13bd6b286…`（"The user has given a huge list of"）——该题 262k/max8 是
+  已知 multi-outcome（§167 的 base/SHARE 都出过 c3a13bd6；§163 的 ccdb5b0b 是另一 outcome，
+  §171 的 ktile_clean/diag 同 ccdb），不作单 hash 门禁，只记录在池内。
+- 本轮 C8 262k 各臂（Q=4/8/16/32/256、baseline、Q8 修复、Q8 clean）全 8/8 ok，无异常。
+
+### (6) 复现 / 文件 / 结论
+
+- 本轮源码：`src/models/qwen3_8_flash/execution/qsa_layer.cpp`（+ `qsa_tier_event` 诊断，默认关）、
+  `src/runtime/engine/scheduler.h`（+ `NINFER_PREFILL_LANE_QUANTUM`，默认 1=旧行为）；无 kernel /
+  moe / expert_stream / qsa_stream_runtime 改动。exe `k3_qsa10`（diagnostic 版）、`k3_qsa11`
+  （Q 曲线初版）、`k3_qsa12`（streak 修复 + 门禁）。
+- C8 262k diag：`python .temp/qsa_stream/bench_mutex.py python .temp/qsa_stream/k3_run.py --name
+  k3_c8_262k_diag_ev --exe build-win\apps\k3_qsa10.exe --hash --cuda-graph --lanes 8 --chars
+  875000 --max-new 64 --ready-timeout 500 --timeout 2400 --extra
+  "NINFER_QSA_NO_TIER_WINDOW_DIRECT=0;NINFER_QSA_STREAM_SLOTS=49152;NINFER_QSA_TIER_GROUP0=2048;
+  NINFER_QSA_RESOLVE_PARALLEL=1;NINFER_QSA_INDEX_WINDOW=256;NINFER_QSA_REFINE_FAST=1;
+  NINFER_QUEUE_PREFILL_RATE=4000;NINFER_QSA_TIER_EVENTS=1;NINFER_QSA_HOST_TIER_STATS=1"`。
+  Q 曲线同命令换 `--exe k3_qsa11/k3_qsa12` 与尾部 `NINFER_PREFILL_LANE_QUANTUM=4/8/16/32/256`；
+  `k3_c8_262k_q8_fix_ev` / `k3_c8_262k_q256_fix_ev` / `k3_c8_262k_q16_fix_ev` 是 k3_qsa12；
+  `k3_c1_262k_diag_ev` 是 lanes=1 的 C1 对照（同 exe/env）。
+- **推荐 recipe（仅吞吐 A/B，默认不启用）**：§166 C8 recipe +
+  `NINFER_PREFILL_LANE_QUANTUM=8`；`NINFER_QSA_TIER_EVENTS` 不进入生产 recipe。
+  **最终结论：C8 262k 由 baseline diag 342.83 s / 6,107 tok/s → 323.39 s / 6,474 tok/s（+6.0%，
+  8/8）；仍 <7k，需要 §172 列的 GDN/FFN/kernel 级改动继续叠加；strict 65536 继续留后。**

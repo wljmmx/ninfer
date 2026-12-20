@@ -108,6 +108,25 @@ QsaOpTimer& qsa_op_timer() {
     return timer;
 }
 
+// NINFER_QSA_TIER_EVENTS=1 (diagnostic, default off): one line per demand resolver attempt with
+// the lane's table row, the attempt's hit/miss counts and the overflow flag. Slots are shared by
+// every table row in a layer, so a cross-lane eviction shows up as a large miss count on a lane's
+// next pass even though its own working set is unchanged.
+void qsa_tier_event(const text_arch::QsaStreamLayerRuntime* layer, int fidx, int row, int len,
+                    int group_len, int overflow) {
+    static const bool on = [] {
+        const char* v = std::getenv("NINFER_QSA_TIER_EVENTS");
+        return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
+    }();
+    if (!on || layer == nullptr || layer->state == nullptr) return;
+    const std::int32_t* ctl = layer->state->host_ctl();
+    std::fprintf(stderr,
+                 "[qsa-tier-ev] layer=%d row=%d len=%d group=%d hits=%d misses=%d overflow=%d\n",
+                 fidx, row, len, group_len, static_cast<int>(ctl[4]), static_cast<int>(ctl[2]),
+                 overflow);
+    std::fflush(stderr);
+}
+
 // NINFER_QSA_META: read the pass's device metadata back once per layer call. This is the one place
 // the wiring reads device state, and it exists only to attribute a fault to a bad selector.
 void qsa_meta_probe(const char* stage, int layer, const Tensor& positions, const Tensor& columns,
@@ -725,10 +744,18 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                             static_cast<const std::int32_t*>(batch_view.table_rows.data), width,
                             batch, stream_runtime->blocks_per_row(), selection_blocks, s);
                         if (!ops::detail::qsa::kv_stream_resolver_overflow(*stream_layer->state,
-                                                                           s)) {
+                                                                            s)) {
                             ops::detail::qsa::kv_stream_upload_missed_batch(
                                 *stream_layer->state, *stream_layer->host_tier, s);
+                            qsa_tier_event(
+                                stream_layer, fidx,
+                                batch == 1 ? active_qsa_table_rows_host_[0] : -1,
+                                width * batch, width * batch, 0);
                         } else {
+                            qsa_tier_event(
+                                stream_layer, fidx,
+                                batch == 1 ? active_qsa_table_rows_host_[0] : -1,
+                                width * batch, width * batch, 1);
                             // One pass's selected-block union can exceed the device slot pool at
                             // long context. Retry in single-row token groups and halve the group
                             // whenever the resolver still overflows. Each accepted group is
@@ -816,6 +843,10 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                                         *stream_layer->state, s);
                                     split_h[1] += split_host_ms(h_o0, split_host_now());
                                     if (split_overflow) {
+                                        qsa_tier_event(
+                                            stream_layer, fidx,
+                                            batch == 1 ? active_qsa_table_rows_host_[0] : -1,
+                                            len, len, 1);
                                         if (tier_split_timing) ++split_overflows;
                                         // The previous floor of 64 queries still overflowed off
                                         // the 8192-slot pool at a 133,938-token console context
@@ -837,6 +868,10 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
                                     const auto h_u0 = split_host_now();
                                     ops::detail::qsa::kv_stream_upload_missed_batch(
                                         *stream_layer->state, *stream_layer->host_tier, s);
+                                    qsa_tier_event(
+                                        stream_layer, fidx,
+                                        batch == 1 ? active_qsa_table_rows_host_[0] : -1,
+                                        len, len, 0);
                                     split_h[2] += split_host_ms(h_u0, split_host_now());
                                     if (tier_split_timing)
                                         split_pairs.push_back(

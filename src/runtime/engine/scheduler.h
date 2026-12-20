@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <memory>
 #include <optional>
@@ -138,7 +139,36 @@ public:
         return std::nullopt;
     }
 
+    // NINFER_PREFILL_LANE_QUANTUM=N (env-gated, default 1 = the historical one-pass round robin):
+    // a lane that still has prefill/replay work may take up to N consecutive single-lane prefill
+    // passes before the cursor moves to the next lane. With N>1 a lane's streamed-QSA demand
+    // working set has a chance to survive into its next chunk (the indexed layers share one device
+    // slot pool across all lanes), at the cost of delaying the other lanes' next turn. This is a
+    // throughput A/B knob only; the default keeps the existing fairness and first-token latency.
     void prefill_executed(std::uint32_t lane, std::uint32_t concurrency) noexcept {
+        static const std::uint32_t quantum = [] {
+            const char* value = std::getenv("NINFER_PREFILL_LANE_QUANTUM");
+            if (value == nullptr || *value == '\0') return std::uint32_t(1);
+            const long parsed = std::strtol(value, nullptr, 10);
+            if (parsed <= 0) return std::uint32_t(1);
+            return static_cast<std::uint32_t>(std::min<long>(parsed, 1L << 20));
+        }();
+        if (quantum <= 1) {
+            prefill_cursor_ = (lane + 1U) % concurrency;
+            prefill_streak_ = 0;
+            return;
+        }
+        if (prefill_cursor_ != lane) {
+            // next_prefill() skipped lanes that are no longer prefilling; start the streak on
+            // the lane it actually returned instead of treating that lane as a fresh turn.
+            prefill_cursor_ = lane;
+            prefill_streak_ = 1;
+            if (prefill_streak_ < quantum) return;
+        } else if (prefill_streak_ + 1 < quantum) {
+            ++prefill_streak_;
+            return;
+        }
+        prefill_streak_ = 0;
         prefill_cursor_ = (lane + 1U) % concurrency;
     }
 
@@ -301,6 +331,7 @@ public:
 
 private:
     std::uint32_t prefill_cursor_      = 0;
+    std::uint32_t prefill_streak_      = 0;
     std::uint64_t scan_after_          = 0;
     std::uint64_t admission_scan_head_ = 0;
     std::vector<std::uint64_t> admission_scan_remaining_;
