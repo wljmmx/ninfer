@@ -6980,3 +6980,87 @@ wall **352.25 s，aggregate 5,944，8/8**（比 baseline diag 342.83 s / 6,107 �
   `NINFER_PREFILL_LANE_QUANTUM=8`；`NINFER_QSA_TIER_EVENTS` 不进入生产 recipe。
   **最终结论：C8 262k 由 baseline diag 342.83 s / 6,107 tok/s → 323.39 s / 6,474 tok/s（+6.0%，
   8/8）；仍 <7k，需要 §172 列的 GDN/FFN/kernel 级改动继续叠加；strict 65536 继续留后。**
+
+## 177. 2026-12-20 15:35 task-11：route 统计重选 hot set（decode 直方图 profile）→ **4k C8 decode wall 7.2→4.8 s / round 20-25→11.7 ms（-40%）且 gates golden**，但 **262k prefill 崩（819→410 tok/s、ffn route sync 216-312 ms/layer）→ 暂不可采纳**；blend 也崩；同 build 262k 基线未跑（被 shutdown 打断）
+
+背景：§173 microbench 证明 host-alias 路由一次读 +52 µs；§175 EC 加不上去。本轮用**真实 decode 路由直方图
+重排 profile**（seat plan 的 profile complement 决定 host 那个 79/expert 集合）——**没有改 expert_stream/
+host_expert_residency 的代码**（只加了 `NINFER_MOE_ROUTE_HIST` 这个 env-gated 统计打印，见 commit
+**8cbf3165b**），整个实验 = 用 `NINFER_EXPERT_PROFILE=<newfile>` 换一个 profile 数据文件。
+（lead 授权的 hot↔device 对调不需要新代码：seat plan 本来就是 profile top-`resident` 对 device v. host 的
+精确补集划分；换 profile 即换 partition，`[pivot] pool=21240 host=9480` 不变、partition exact。）
+
+### (1) 采集与覆盖
+
+- `NINFER_MOE_ROUTE_HIST=1`（新 env，entry.cpp 里 `[moestat]` 块内，默认 off）：每 layer 每次 routed_swiglu
+  打一行 `[moehist] layer=L tok=N c0 c1 ... c255`。
+- 跑 `hist_2`（frozen11，4k C8，`--no-cuda-graph`，`NINFER_MOE_ROUTE_STATS=1 NINFER_MOE_ROUTE_HIST=1`，
+  严格 recipe + slots49152）：decode 行 = tok<=8，每层 ~8272 个 route 样本（1034 token 的 top-8）。
+  产出 profile `q4_expert_profile_route.bin`（120 行 = 40 层×3 form，每层 3 行同直方图；与原 profile
+  同样的 float32 30720）。
+- 4k 的 prefill 路由直方图用已有 `NINFER_EXPERT_ROUTE_DUMP=route_dump_1.txt`（注意：decode 走 host-leg
+  时不调 ensure → 该 dump 只有 prefill；4k prefill 每层 ~88k route 样本）。
+- 覆盖（top-177 命中率，即 device 集覆盖的 route 比例；1-即 host 占比）：
+
+| profile | decode cov | 4k-prefill cov |
+|---|---:|---:|
+| old（`q4_expert_profile.bin`） | 96.18% | 72.46% |
+| new = decode 直方图 | **99.86%** | 93.62% |
+| blend w=0.5（decode 归一 + prefill 归一） | 99.49% | 99.16% |
+
+→ 旧 profile host 命中 ~3.8% route（batch8 一次 call 64 route → ~2.4 host route/call），新 profile ~0.14%
+（~0.09 host route/call）。
+
+### (2) 4k C8 FAST(P8) 严格 A/B（frozen11；slots49152；`NINFER_MOE_TOKEN_FAST=1`；clean wave_plain）
+
+| run | profile | wall s | [tphase]窗口 | round med | gpu_span mean |
+|---|---|---:|---:|---:|---:|
+| hp_old_1 | old | 7.23 | 16 | 24.65 | 22.06 |
+| hp_old_2 | old | 6.83 | 16 | 18.96 | 20.59 |
+| hp_new_1 | **decode-hist** | **4.88** | 17 | **11.71** | **11.72** |
+| hp_new_2 | **decode-hist** | **4.80** | 16 | **11.75** | **11.22** |
+| hp_blend_1 | blend w=.5 | **137.46** | 14 | 44.6(mean 264) | 312.5 |
+
+- 新 profile：wall **-33%**、round/gpu_span 约 **-42%**（20-24→11.7 ms）→ 每个 call 省 ~50-90 µs，与
+  “host route 一次 +52 µs、~2.4→0.09 host route/call” 的模型一致。
+- `[pivot] pool=21240 host=9480` 不变；`[host] static seat plan: profile complement ... from
+  q4_expert_profile_route.bin` 日志确认生效；无 refuse。
+- **blend（decode+prefill 直方图各半）在 4k 反而崩**（wall 137 s、TTFT 12-37 s、prefill 250 tok/s）→
+  说明 profile 对 prefill 的影响不是覆盖率高低的简单函数（blend prefill cov 99.16% 比 old 的 72.46% 还高）。
+
+### (3) 门禁（新 profile env 下）
+
+- `gates.py 24`：**golden ✓**（760 1156 682 8194 … 19 12 18）；`gates.py ppl`：**golden ✓**（1441 0.161607 1.175399）。
+- 4k64 C1：reasoning_sha 839c71ae（= 既有 outcome 池）。
+- C8 4k24：83349930 fa7111e2 47bdc748 8cc31ed0 2bed1a55 1f6d7d83 f36cf073 83349930（多数在池；f36cf073
+  是未见过的 greedy noise，输出正常；greedy 多 outcome 已知）。→ placement 改变没破坏 golden/输出。
+
+### (4) **262k 出问题：prefill 崩**
+
+`wave_plain --name hp_val262_1 --lanes 8 --chars 875000 --max-new 128 --timeout 1800 --exe frozen11
+--env slots49152 --env HL_PIN_INCREMENTAL=1 --env MOE_TOKEN_FAST=1 --env MOE_TOKEN_PATHS=8
+--env STAGE_TIMING=1 --env TOKEN_PHASE=1 --env NINFER_EXPERT_PROFILE=<decode-hist>`：
+
+- 前 2.5 分钟：throughput **prefill 819 → 410 tok/s**（旧 profile 的 `val262_fast8` 同时段 5.3-7.8k tok/s）；
+  `[ffn] 216-312 ms/layer columns=2048 (route 214.9 ...)`，其中 **route（=route ids 读回 + stream sync，
+  等前面的 kernel）=19→216-312 ms/layer**；`[pf-mirror] placement(entries=983040 uploads=3840 ...)` 反复出现
+  （旧 run 一直是 entries=30720）→ 像是每层都在全量重写 placement / 上传。
+- 中止（wave timeout 1800 会到 30 min；不想等），没有拿到 262k decode tok/s。
+- **归因要小心**：`val262_fast8` 是上午 frozen3 build 的；现在 frozen11 还带着别的 agent 未提交的
+  qsa_layer.cpp / scheduler.h 改动（c8-sched）→ 262k prefill 变慢 **不一定是 profile 的锅**。
+  我排了同 build（frozen11）old-profile 的 262k 基线 `hp_val262_old`，但 GPU 锁被 k3_qsa12 占着，
+  等了 ~4 分钟没启动，然后 shutdown 暂停 → **未跑**。这是本轮最大的未完成项（第一步就要补）。
+
+### (5) 结论 / 状态
+
+- 4k C8 decode 的 host-alias 收益是真的、很大（-40%），gates golden；但 **262k prefill 崩**（或同 build 的
+  c8-sched 有关，未判定）→ **不采纳、默认 profile 不变**（新 profile 仅 `.temp/moekern/q4_expert_profile_route.bin`
+  这个文件，env 可切）。
+- 下一步：(a) 跑同 build old-profile 262k 基线（立刻可判断 262k 崩是否 profile 所致）；若 old 也慢 → 是
+  别人的 c8-sched 回归；(b) 若确系 profile：搞清 prefill 为何对 profile 这么敏感（[pf-mirror] churn /
+  seat_window 的 all-256 set 与 profile ranking 的交互），再找 hybrid（比如只在 decode 用新 hot set，
+  prefill 走 old ranking）、或做 hot↔cold 交换的代码路径。
+- 本轮 commit：`8cbf3165b`（entry.cpp `NINFER_MOE_ROUTE_HIST`），docs §177（本文）。工具/数据在
+  `.temp/moekern/`：`q4_expert_profile_route.bin`、`q4_expert_profile_blend.bin`、`hist_2.err`、
+  `route_dump_1.txt`、`parse_moehist.py`、`analyze_blend.py`、`build_blend_profile.py`、`hp_*.err/.wave`、
+  `frozen11`。没有改 expert_stream/host_expert_residency/scheduler/qsa_layer。
