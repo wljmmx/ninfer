@@ -1077,6 +1077,14 @@ std::optional<TierSource> ProgramImpl::tier_open(const RequestBasePlan& base, st
     if (!plan.allow_prefix_reuse || !plan.prompt || plan.prompt->token_ids.empty()) {
         return std::nullopt;
     }
+    // A is local-checkpoint only for now: the third-tier payload carries pass 0's KV/state only,
+    // so a looped T>=2 request must prefill cold instead of restoring an incomplete prefix.
+    if (plan.loop_key >= 2) {
+        if (error != nullptr) {
+            *error = "the third tier carries no loop pass>=1 KV/state; T>=2 stays cold";
+        }
+        return std::nullopt;
+    }
     // The payload is one main KV run and its state image. A request that also runs a draft/backend
     // cache (MTP, DFlash) would restore the half that validates and then claim coverage for the half
     // that does not exist -- the payload carries no backend KV and the export never produced one, so

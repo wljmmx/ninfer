@@ -269,6 +269,12 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
         transaction.reservation_demand = coverage;
     }
     const auto& coverage      = transaction.reservation_demand;
+    const auto& loop_adapter_now = ninfer::loop::loop_adapter();
+    const std::size_t loop_extra_count =
+        loop_adapter_now.loaded() && loop_adapter_now.num_passes >= 2 &&
+                !ninfer::loop::loop_adapter_bypass()
+            ? static_cast<std::size_t>(loop_adapter_now.num_passes - 1)
+            : 0U;
     const auto main_prefix    = kv_pages_for_frontier(transaction.reuse_frontier);
     const auto backend_prefix = kv_pages_for_frontier(transaction.backend_frontier);
     const auto main_growth    = kv_pages_for_frontier(coverage.main_frontier) > main_prefix
@@ -304,6 +310,20 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
             backend_missing = backend.logical.size();
             transaction.kv_transfers.push_back(std::move(backend));
         }
+        // Loop: the pass>=1 KV runs are part of the checkpoint history (A). A prefix restored from
+        // a record without them would silently resume pass0 only, so such a record is not reusable.
+        if (loop_extra_count > 0) {
+            if (record.kv->loop_passes.size() < loop_extra_count) {
+                return {.source_valid = false};
+            }
+            for (std::size_t pass = 0; pass < loop_extra_count; ++pass) {
+                auto extra = collect(*text_kv_addresses, *text_kv_pages,
+                                     record.kv->loop_passes[pass], main_prefix,
+                                     runtime::ContextResourceClass::MainKV);
+                main_missing += static_cast<std::uint32_t>(extra.logical.size());
+                transaction.kv_transfers.push_back(std::move(extra));
+            }
+        }
     }
     const auto main_tail =
         source && !transaction.borrow_text && transaction.reuse_frontier % kPagedKVPageSize ? 1U
@@ -326,7 +346,12 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
     const auto difference = [](std::uint32_t required, std::uint32_t available) {
         return required > available ? required - available : 0U;
     };
-    shortage.main_kv_pages = difference(main_missing + main_growth + main_tail,
+    // Every active pass owns a full KV address with the same prefix/growth/residency shape as
+    // pass 0 (they were forked/borrowed from the checkpoint's pass address). Account all of them.
+    const std::uint64_t loop_mult = 1ULL + loop_extra_count;
+    const auto main_need = static_cast<std::uint64_t>(main_missing + main_growth + main_tail) * loop_mult;
+    shortage.main_kv_pages = difference(static_cast<std::uint32_t>(
+                                            std::min<std::uint64_t>(main_need, UINT32_MAX)),
                                         text_kv_pages->physical_pool().available_pages());
     if (backend_kv_pages) {
         shortage.backend_kv_pages = difference(backend_missing + backend_growth + backend_tail,
@@ -342,7 +367,8 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
     }
     if (shortage.state_slots || shortage.main_kv_pages || shortage.backend_kv_pages) {
         const bool capacity_possible =
-            main_prefix + main_growth + main_tail <= usage.capacity.main_kv_pages &&
+            static_cast<std::uint64_t>(main_prefix + main_growth + main_tail) * loop_mult <=
+                usage.capacity.main_kv_pages &&
             (!backend_kv_pages ||
              backend_prefix + backend_growth + backend_tail <= usage.capacity.backend_kv_pages);
         if (tier) {
@@ -445,6 +471,32 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
             if (!backend) { throw std::logic_error("binding exhausted backend descriptors"); }
             tx.reserved_kv->backend = *backend;
         }
+        if (loop_extra_count > 0) {
+            // A is local-checkpoint only for now: the third-tier/LMCache payloads do not carry
+            // pass>=1 KV (the tier_open / restore_from_cache guards refuse T>=2 before this).
+            if (tx.tier) {
+                throw std::logic_error(
+                    "loop: T>=2 third-tier restore has no per-pass KV payload");
+            }
+            if (tx.borrow_text) {
+                const auto& source_passes = checkpoint(*source).kv->loop_passes;
+                if (source_passes.size() < loop_extra_count) {
+                    throw std::logic_error(
+                        "loop: prefix checkpoint carries no per-pass KV (cannot resume T>=2)");
+                }
+                tx.reserved_kv->loop_passes.assign(
+                    source_passes.begin(),
+                    source_passes.begin() + static_cast<std::ptrdiff_t>(loop_extra_count));
+            } else {
+                for (std::size_t pass = 0; pass < loop_extra_count; ++pass) {
+                    auto extra = text_kv_addresses->create_inactive();
+                    if (!extra) {
+                        throw std::logic_error("binding exhausted bounded KV descriptors");
+                    }
+                    tx.reserved_kv->loop_passes.push_back(*extra);
+                }
+            }
+        }
         if (tx.borrow_text) {
             tx.binding_history = checkpoint(*source).kv;
             // A restored (imported) checkpoint carries text KV only - the backend half is not in the
@@ -459,10 +511,9 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
             }
         } else {
             tx.binding_history          = std::make_shared<KVHistory>();
-            // Loop adapter: the per-pass KV addresses are engine-owned (ensure_loop_kv_pass_addresses);
-            // a request only activates/deactivates them, so no history owns a pass row.
             tx.binding_history->text    = tx.reserved_kv->text;
             tx.binding_history->backend = tx.reserved_kv->backend;
+            tx.binding_history->loop_passes = tx.reserved_kv->loop_passes;
         }
         const bool host_state = source   ? !state_store->device_resident(checkpoint(*source).state)
                                 : tx.tier ? !state_store->device_resident(*tx.tier->state)
@@ -647,7 +698,7 @@ void ProgramImpl::prepare_binding(ContextTransaction& tx) {
     const auto prepare = [&](KVAddressSpaceStore& addresses, LogicalKVPageStore& pages,
                              KVAddressSpaceHandle destination,
                              std::optional<KVAddressSpaceHandle> source, std::uint32_t prefix,
-                             std::uint32_t target, bool borrowed,
+                             std::uint32_t target, bool borrowed, std::int32_t row,
                              std::optional<DeviceKVPageReservation>& hold,
                              std::optional<KVPrefixForkReservation>& fork,
                              std::optional<KVActivationReservation>& activation,
@@ -656,7 +707,7 @@ void ProgramImpl::prepare_binding(ContextTransaction& tx) {
         const auto growth = count > prior ? count - prior : 0U;
         hold.reset();
         if (borrowed) {
-            activation.emplace(addresses.prepare_activation(destination, growth, tx.lane, prefix));
+            activation.emplace(addresses.prepare_activation(destination, growth, row, prefix));
         } else if (source && prefix && addresses.active(*source)) {
             hold = pages.physical_pool().reserve(growth);
             if (growth && !hold) { throw std::logic_error("active prefix lost reserved growth"); }
@@ -670,7 +721,7 @@ void ProgramImpl::prepare_binding(ContextTransaction& tx) {
             }
         } else if (source && prefix) {
             fork.emplace(
-                addresses.prepare_prefix_fork(*source, destination, prefix, growth, tx.lane));
+                addresses.prepare_prefix_fork(*source, destination, prefix, growth, row));
             if (prefix % kPagedKVPageSize) {
                 copy_context_tail(tx, pages, addresses.prefix_fork_tail_source(*fork),
                                   addresses.prefix_fork_tail_destination(*fork),
@@ -679,7 +730,7 @@ void ProgramImpl::prepare_binding(ContextTransaction& tx) {
                                       : runtime::ContextResourceClass::BackendKV);
             }
         } else {
-            activation.emplace(addresses.prepare_activation(destination, growth, tx.lane));
+            activation.emplace(addresses.prepare_activation(destination, growth, row));
         }
         if (std::getenv("NINFER_BIND_PROBE") != nullptr) {
             // Which door the prefix came through, and what the destination address holds afterwards.
@@ -689,21 +740,38 @@ void ProgramImpl::prepare_binding(ContextTransaction& tx) {
                                  : (source && prefix) ? "prefix-fork" : "cold";
             std::fprintf(stderr,
                          "[bind] lane=%d prefix=%u target=%u growth=%u branch=%s dest_pages=%u "
-                         "source=%d\n",
+                         "source=%d row=%d\n",
                          tx.lane, prefix, target, growth, branch, addresses.page_count(destination),
-                         source ? 1 : 0);
+                         source ? 1 : 0, row);
             std::fflush(stderr);
         }
     };
     prepare(*text_kv_addresses, *text_kv_pages, tx.reserved_kv->text,
             tx.source ? std::optional(checkpoint(*tx.source).kv->text) : std::nullopt,
-            tx.reuse_frontier, tx.reservation_demand.main_frontier, tx.borrow_text, tx.main_growth,
+            tx.reuse_frontier, tx.reservation_demand.main_frontier, tx.borrow_text, tx.lane,
+            tx.main_growth,
             tx.text_fork, tx.text_activation, tx.text_view);
     if (tx.reserved_kv->backend) {
         prepare(*backend_kv_addresses, *backend_kv_pages, *tx.reserved_kv->backend,
                 tx.source ? checkpoint(*tx.source).kv->backend : std::nullopt, tx.backend_frontier,
-                tx.reservation_demand.backend_frontier, tx.borrow_backend, tx.backend_growth,
+                tx.reservation_demand.backend_frontier, tx.borrow_backend, tx.lane, tx.backend_growth,
                 tx.backend_fork, tx.backend_activation, tx.backend_view);
+    }
+    const std::size_t loop_passes = tx.reserved_kv->loop_passes.size();
+    tx.loop_growths.resize(loop_passes);
+    tx.loop_forks.resize(loop_passes);
+    tx.loop_activations.resize(loop_passes);
+    tx.loop_views.resize(loop_passes);
+    for (std::size_t pass = 0; pass < loop_passes; ++pass) {
+        const auto& source_pass =
+            tx.source && checkpoint(*tx.source).kv->loop_passes.size() > pass
+                ? std::optional(checkpoint(*tx.source).kv->loop_passes[pass])
+                : std::nullopt;
+        prepare(*text_kv_addresses, *text_kv_pages, tx.reserved_kv->loop_passes[pass], source_pass,
+                tx.source ? tx.reuse_frontier : 0U, tx.reservation_demand.main_frontier,
+                tx.borrow_text, tx.lane + static_cast<std::int32_t>((pass + 1) * max_concurrency),
+                tx.loop_growths[pass], tx.loop_forks[pass], tx.loop_activations[pass],
+                tx.loop_views[pass]);
     }
     auto& state = sequences[tx.lane];
     state.state = {.read  = tx.split_state ? checkpoint(*tx.source).state : *tx.reserved_state,
@@ -733,6 +801,28 @@ void ProgramImpl::prepare_binding(ContextTransaction& tx) {
             throw std::logic_error("third-tier state was not promoted before binding");
         }
         state_store->move_checkpoint_to_active(*tx.reserved_state);
+    }
+    // Local checkpoint QSA tail restore: the per-slot tail lives outside StateImage (and outside
+    // the state-store fork copy). For a device-resident source the destination/pending slot is
+    // already known here; host-resident sources were handled with the host transfer above. The
+    // imported/tier records use the same field, so this also covers them when they land here.
+    if (decoder != nullptr && tx.source && !tx.split_state &&
+        state_store->device_resident(checkpoint(*tx.source).state)) {
+        const auto& qsa_tail = checkpoint(*tx.source).qsa_tail;
+        const std::size_t expected = decoder->text_kv.qsa_tail_slot_bytes();
+        if (!qsa_tail.empty()) {
+            if (qsa_tail.size() != expected) {
+                throw std::logic_error("checkpoint QSA tail size does not match this model");
+            }
+            const std::int32_t slot = state_store->pending_physical_slot(*tx.reserved_state);
+            decoder->text_kv.copy_qsa_tail_slot_from(slot, qsa_tail.data(),
+                                                     device.transfer_stream);
+            if (std::getenv("NINFER_LOOP_PROBE") != nullptr) {
+                std::fprintf(stderr, "[loop-tail] restore local lane=%u slot=%d bytes=%zu\n",
+                             unsigned(tx.lane), int(slot), qsa_tail.size());
+                std::fflush(stderr);
+            }
+        }
     }
     tx.submitted = !tx.source || !tx.transfers.empty();
     if (tx.submitted) { context_completion_.record(device.transfer_stream); }
@@ -866,6 +956,12 @@ void ProgramImpl::complete_binding(ContextTransaction& tx, ContextProgress& out)
     if (tx.borrow_text) {
         prepare_writable(*text_kv_addresses, *text_kv_pages, tx.binding_history->text,
                          tx.reuse_frontier);
+        for (const auto pass_handle : tx.binding_history->loop_passes) {
+            if (text_kv_addresses->valid(pass_handle)) {
+                prepare_writable(*text_kv_addresses, *text_kv_pages, pass_handle,
+                                 tx.reuse_frontier);
+            }
+        }
     }
     if (tx.borrow_backend) {
         prepare_writable(*backend_kv_addresses, *backend_kv_pages, *tx.binding_history->backend,
@@ -875,20 +971,22 @@ void ProgramImpl::complete_binding(ContextTransaction& tx, ContextProgress& out)
                                    std::optional<KVActivePrefixViewReservation>& view,
                                    KVAddressSpaceHandle destination, std::uint32_t target,
                                    std::optional<DeviceKVPageReservation>& hold,
-                                   std::optional<KVActivationReservation>& activation) {
+                                   std::optional<KVActivationReservation>& activation,
+                                   std::int32_t row) {
         if (!view) { return; }
         addresses.commit_active_prefix_view(std::move(*view));
         view.reset();
         const auto growth = addresses.growth_pages_for_tokens(destination, target);
         hold.reset();
-        activation.emplace(addresses.prepare_activation(destination, growth, tx.lane));
+        activation.emplace(addresses.prepare_activation(destination, growth, row));
     };
     activate_view(*text_kv_addresses, tx.text_view, tx.binding_history->text,
-                  tx.reservation_demand.main_frontier, tx.main_growth, tx.text_activation);
+                  tx.reservation_demand.main_frontier, tx.main_growth, tx.text_activation,
+                  tx.lane);
     if (tx.binding_history->backend) {
         activate_view(*backend_kv_addresses, tx.backend_view, *tx.binding_history->backend,
                       tx.reservation_demand.backend_frontier, tx.backend_growth,
-                      tx.backend_activation);
+                      tx.backend_activation, tx.lane);
     }
     if (tx.text_fork) {
         text_kv_addresses->commit_prefix_fork(std::move(*tx.text_fork), device.stream);
@@ -900,28 +998,25 @@ void ProgramImpl::complete_binding(ContextTransaction& tx, ContextProgress& out)
     } else if (tx.backend_activation) {
         backend_kv_addresses->commit_activation(std::move(*tx.backend_activation), device.stream);
     }
-    // Loop: activate this request's per-pass KV addresses with their fixed execution rows. The rows
-    // are planned T x in startup (row = lane + pass * max_concurrency); the addresses belong to the
-    // engine, so a retried binding cannot leak a lease. A T=1 bypass request never reads a pass row,
-    // so it must not activate/grow them either: doing so left the pass addresses' reserved-growth
-    // bookkeeping out of step and the next T=2 binding failed with "KV coverage exceeds reserved
-    // unit growth" (measured after a T2 -> T1 -> T2 control-plane switch).
-    if (!ninfer::loop::loop_adapter_bypass()) {
-        ensure_loop_kv_pass_addresses();
-        const std::int32_t lanes = static_cast<std::int32_t>(max_concurrency);
-        for (int pass = 1; pass < ninfer::loop::loop_adapter().num_passes; ++pass) {
-            const KVAddressSpaceHandle pass_handle = loop_kv_pass_address(tx.lane, pass);
-            if (!text_kv_addresses->valid(pass_handle)) { continue; }
-            if (text_kv_addresses->active(pass_handle)) { continue; }
-            const auto growth = text_kv_addresses->growth_pages_for_tokens(
-                pass_handle, tx.reservation_demand.main_frontier);
-            const std::int32_t row = tx.lane + pass * lanes;
-            if (std::getenv("NINFER_LOOP_KV_TRACE") != nullptr) {
-                std::fprintf(stderr, "[loop-kv] activate lane=%d pass=%d row=%d growth=%u\n",
-                             int(tx.lane), pass, row, growth);
-                std::fflush(stderr);
-            }
-            text_kv_addresses->activate(pass_handle, growth, row, device.stream);
+    // Loop: the pass>=1 KV addresses are owned by the request's KVHistory (A). Commit their
+    // prefix-view / fork / activation exactly like the main address, each bound to its fixed
+    // execution row (lane + pass * max_concurrency). T=1 bypass requests have none.
+    for (std::size_t pass = 0; pass < tx.reserved_kv->loop_passes.size(); ++pass) {
+        const std::int32_t row = tx.lane + static_cast<std::int32_t>((pass + 1) * max_concurrency);
+        activate_view(*text_kv_addresses, tx.loop_views[pass], tx.reserved_kv->loop_passes[pass],
+                      tx.reservation_demand.main_frontier, tx.loop_growths[pass],
+                      tx.loop_activations[pass], row);
+        if (tx.loop_forks[pass]) {
+            text_kv_addresses->commit_prefix_fork(std::move(*tx.loop_forks[pass]), device.stream);
+        } else {
+            text_kv_addresses->commit_activation(std::move(*tx.loop_activations[pass]),
+                                                 device.stream);
+        }
+        if (std::getenv("NINFER_LOOP_KV_TRACE") != nullptr) {
+            std::fprintf(stderr, "[loop-kv] activate lane=%d pass=%zu row=%d handle_gen=%u\n",
+                         int(tx.lane), pass + 1, row,
+                         tx.reserved_kv->loop_passes[pass].generation());
+            std::fflush(stderr);
         }
     }
     // Streamed-QSA tier restore: the imported address now has its execution row (commit_activation

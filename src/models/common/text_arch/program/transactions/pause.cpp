@@ -55,6 +55,14 @@ std::optional<CheckpointHandle> ProgramImpl::detach_checkpoint(SequenceState& st
     text_kv_addresses->release_growth(state.kv->text);
     text_kv_addresses->set_checkpoint_requirement(state.kv->text, frontier);
     text_kv_addresses->deactivate(state.kv->text);
+    for (const auto pass_handle : state.kv->loop_passes) {
+        if (!text_kv_addresses->valid(pass_handle)) { continue; }
+        text_kv_addresses->release_growth(pass_handle);
+        text_kv_addresses->set_checkpoint_requirement(pass_handle, frontier);
+        if (text_kv_addresses->active(pass_handle)) {
+            text_kv_addresses->deactivate(pass_handle);
+        }
+    }
     if (state.kv->backend) {
         backend_kv_addresses->release_growth(*state.kv->backend);
         backend_kv_addresses->set_checkpoint_requirement(*state.kv->backend,
@@ -79,6 +87,18 @@ std::optional<CheckpointHandle> ProgramImpl::detach_checkpoint(SequenceState& st
                         .rope_delta        = state.rope_delta,
                         .tail_hidden_valid = state.tail_hidden_valid,
                         .ple               = ple_snapshot};
+    if (decoder != nullptr && state_store->device_resident(checkpoints[handle->index].value->state)) {
+        const std::size_t qsa_bytes = decoder->text_kv.qsa_tail_slot_bytes();
+        if (qsa_bytes != 0) {
+            checkpoints[handle->index].value->qsa_tail.resize(qsa_bytes);
+            decoder->text_kv.copy_qsa_tail_slot_to(
+                state_store->physical_slot(checkpoints[handle->index].value->state),
+                checkpoints[handle->index].value->qsa_tail.data(), device.transfer_stream);
+            if (cudaStreamSynchronize(device.transfer_stream) != cudaSuccess) {
+                checkpoints[handle->index].value->qsa_tail.clear();
+            }
+        }
+    }
     checkpoints[handle->index].reserved = false;
     state.kv.reset();
     state.state       = {};
@@ -128,6 +148,13 @@ bool ProgramImpl::prepare_backup(ContextTransaction& tx, CheckpointState& record
     if (!collect(*text_kv_addresses, *text_kv_pages, record.kv->text,
                  runtime::ContextResourceClass::MainKV)) {
         return false;
+    }
+    for (const auto pass_handle : record.kv->loop_passes) {
+        if (!text_kv_addresses->valid(pass_handle)) { continue; }
+        if (!collect(*text_kv_addresses, *text_kv_pages, pass_handle,
+                     runtime::ContextResourceClass::MainKV)) {
+            return false;
+        }
     }
     return !record.kv->backend ||
            collect(*backend_kv_addresses, *backend_kv_pages, *record.kv->backend,

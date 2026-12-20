@@ -1,5 +1,6 @@
 #include "models/common/text_arch/program/program_impl.h"
 #include "models/common/text_arch/program/context_work.h"
+#include "ops/loop/loop_adapter.hpp"
 #include "core/device.h"
 
 #include <algorithm>
@@ -18,6 +19,15 @@ bool ProgramImpl::checkpoint_matches(CheckpointHandle handle, const RequestBaseP
         record.key.loop_key != base.impl_->loop_key ||
         base.impl_->prefix_digests.at(record.frontier) != record.key.digests) {
         return false;
+    }
+    if (base.impl_->loop_key >= 2) {
+        // A T>=2 checkpoint without per-pass KV addresses cannot resume the recurrent passes;
+        // refuse it as a miss rather than silently restoring pass 0 only (A).
+        const auto& adapter       = ninfer::loop::loop_adapter();
+        const std::size_t needed  = adapter.loaded() && adapter.num_passes >= 2
+                                        ? static_cast<std::size_t>(adapter.num_passes - 1)
+                                        : 0U;
+        if (!record.kv || record.kv->loop_passes.size() < needed) { return false; }
     }
     return prefix_matches(*base.impl_->prompt, record.identity->ledger,
                           record.identity->prefix_identity, record.frontier);

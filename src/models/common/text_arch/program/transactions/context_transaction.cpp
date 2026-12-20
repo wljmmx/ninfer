@@ -395,6 +395,14 @@ void ProgramImpl::abort_context() noexcept {
         tx.backend_activation.reset();
         tx.text_view.reset();
         tx.backend_view.reset();
+        for (auto& view : tx.loop_views) { view.reset(); }
+        for (auto& fork : tx.loop_forks) { fork.reset(); }
+        for (auto& activation : tx.loop_activations) { activation.reset(); }
+        for (auto& growth : tx.loop_growths) { growth.reset(); }
+        tx.loop_views.clear();
+        tx.loop_forks.clear();
+        tx.loop_activations.clear();
+        tx.loop_growths.clear();
         if (tx.kind == ContextOperationKind::Bind && tx.adopted) {
             release_sequence_state(sequences[tx.lane]);
             release_sequence_kv(sequences[tx.lane]);
@@ -417,12 +425,11 @@ void ProgramImpl::abort_context() noexcept {
             }
             unwind_address(*text_kv_addresses, tx.reserved_kv->text, tx.borrow_text,
                            tx.reuse_frontier);
+            for (const auto pass_handle : tx.reserved_kv->loop_passes) {
+                unwind_address(*text_kv_addresses, pass_handle, tx.borrow_text,
+                               tx.reuse_frontier);
+            }
             tx.reserved_kv.reset();
-        // The engine-owned per-pass KV addresses end their activation with the aborted request; the
-        // descriptors stay for the next one.
-        if (tx.kind == ContextOperationKind::Bind) {
-            deactivate_loop_kv_pass_addresses(tx.lane);
-        }
         }
         if (tx.tier) {
             // Whatever the import still holds. Most of it was handed to reserved_kv / reserved_state
@@ -476,7 +483,6 @@ void ProgramImpl::abort_context() noexcept {
 }
 
 } // namespace ninfer::models::text_arch::detail
-
 
 
 

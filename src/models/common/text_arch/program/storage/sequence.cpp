@@ -575,10 +575,18 @@ void ProgramImpl::release_sequence_kv(SequenceState& sequence) noexcept {
     const std::int32_t backend_row = sequence.kv->backend
                                          ? backend_kv_addresses->bound_row(*sequence.kv->backend)
                                          : -1;
-    // The per-pass KV addresses belong to the engine and are reused by the next request: only their
-    // activation ends here. Releasing them would free the descriptor, not just the row.
-    deactivate_loop_kv_pass_addresses(sequence.lane);
-    sequence.kv->loop_passes.clear();
+    std::vector<std::int32_t> pass_rows;
+    pass_rows.reserve(sequence.kv->loop_passes.size());
+    for (const auto pass_handle : sequence.kv->loop_passes) {
+        pass_rows.push_back(text_kv_addresses->bound_row(pass_handle));
+    }
+    // Loop: the pass>=1 addresses are owned by this KVHistory (A), like text/backend. Only end
+    // their activation; the history's ownership/release path frees them with the checkpoint.
+    for (const auto pass_handle : sequence.kv->loop_passes) {
+        if (text_kv_addresses->valid(pass_handle) && text_kv_addresses->active(pass_handle)) {
+            text_kv_addresses->deactivate(pass_handle);
+        }
+    }
     if (sequence.kv->backend && backend_kv_addresses->active(*sequence.kv->backend)) {
         backend_kv_addresses->deactivate(*sequence.kv->backend);
     }
@@ -587,6 +595,7 @@ void ProgramImpl::release_sequence_kv(SequenceState& sequence) noexcept {
     }
     release_live_host_extents(text_row);
     release_live_host_extents(backend_row);
+    for (const auto row : pass_rows) { release_live_host_extents(row); }
     refresh_history_requirements(sequence.kv, true);
     sequence.kv.reset();
 }
@@ -1010,19 +1019,9 @@ void ProgramImpl::ensure_sequence_kv_mapped(SequenceState& state, std::uint32_t 
     text_kv_addresses->ensure_mapped_to_tokens(state.kv->text, main, device.stream);
     // Loop: every recurrent pass keeps its own KV row for the same tokens, so the mirrored rows must
     // be mapped before the rows are read or the next append targets a page they do not have.
-    {
-        const auto& adapter = ninfer::loop::loop_adapter();
-        const std::size_t pass_count =
-            adapter.loaded() && adapter.num_passes >= 2 && !ninfer::loop::loop_adapter_bypass()
-                ? static_cast<std::size_t>(adapter.num_passes - 1) : 0U;
-        const auto& pool = loop_kv_pass_addresses();
-        for (std::size_t pass_index = 0; pass_index < pass_count; ++pass_index) {
-            const std::size_t index =
-                static_cast<std::size_t>(state.lane) * pass_count + pass_index;
-            if (index >= pool.size()) { break; }
-            if (!text_kv_addresses->valid(pool[index])) { continue; }
-            text_kv_addresses->ensure_mapped_to_tokens(pool[index], main, device.stream);
-        }
+    for (const auto pass_handle : state.kv->loop_passes) {
+        if (!text_kv_addresses->valid(pass_handle)) { continue; }
+        text_kv_addresses->ensure_mapped_to_tokens(pass_handle, main, device.stream);
     }
     if (state.kv->backend) {
         backend_kv_addresses->ensure_mapped_to_tokens(*state.kv->backend, backend, device.stream);

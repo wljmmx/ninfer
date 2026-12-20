@@ -21,9 +21,20 @@ bool checkpoint_releasable(const ProgramImpl& program, CheckpointHandle handle) 
     }
     const auto& record      = program.checkpoint(handle);
     const bool last_history = record.kv.use_count() == 1;
-    return (!last_history || (program.text_kv_addresses->can_release(record.kv->text) &&
-                              (!record.kv->backend ||
-                               program.backend_kv_addresses->can_release(*record.kv->backend)))) &&
+    bool kv_releasable = !last_history ||
+                         (program.text_kv_addresses->can_release(record.kv->text) &&
+                          (!record.kv->backend ||
+                           program.backend_kv_addresses->can_release(*record.kv->backend)));
+    if (kv_releasable && last_history) {
+        for (const auto pass_handle : record.kv->loop_passes) {
+            if (!program.text_kv_addresses->valid(pass_handle) ||
+                !program.text_kv_addresses->can_release(pass_handle)) {
+                kv_releasable = false;
+                break;
+            }
+        }
+    }
+    return kv_releasable &&
            program.state_store->can_release_checkpoint_owner(record.state);
 }
 
@@ -92,6 +103,15 @@ void ProgramImpl::refresh_history_requirements(const std::shared_ptr<KVHistory>&
     if (trim_unused && main && !text_kv_addresses->active(history->text) &&
         main < text_kv_addresses->committed_frontier(history->text)) {
         text_kv_addresses->truncate_inactive_prefix(history->text, main);
+    }
+    for (const auto pass_handle : history->loop_passes) {
+        if (!text_kv_addresses->valid(pass_handle)) { continue; }
+        text_kv_addresses->set_checkpoint_requirement(pass_handle, main);
+        if (trim_unused && main &&
+            !text_kv_addresses->active(pass_handle) &&
+            main < text_kv_addresses->committed_frontier(pass_handle)) {
+            text_kv_addresses->truncate_inactive_prefix(pass_handle, main);
+        }
     }
     if (history->backend) {
         backend_kv_addresses->set_checkpoint_requirement(*history->backend, backend);
@@ -353,6 +373,9 @@ bool ProgramImpl::kv_address_named_by_sequence(const KVAddressSpaceHandle& handl
         if (!sequence.kv) { continue; }
         if (sequence.kv->text == handle) { return true; }
         if (sequence.kv->backend.has_value() && *sequence.kv->backend == handle) { return true; }
+        for (const auto pass_handle : sequence.kv->loop_passes) {
+            if (pass_handle == handle) { return true; }
+        }
     }
     return false;
 }
@@ -363,6 +386,9 @@ bool ProgramImpl::kv_address_named_by_checkpoint(const KVAddressSpaceHandle& han
         if (!slot.value || !slot.value->kv) { continue; }
         if (slot.value->kv->text == handle) { return true; }
         if (slot.value->kv->backend.has_value() && *slot.value->kv->backend == handle) { return true; }
+        for (const auto pass_handle : slot.value->kv->loop_passes) {
+            if (pass_handle == handle) { return true; }
+        }
     }
     return false;
 }
@@ -373,11 +399,17 @@ bool ProgramImpl::kv_address_named_by_transaction(const KVAddressSpaceHandle& ha
     const auto names = [&handle](const std::shared_ptr<KVHistory>& history) {
         if (!history) { return false; }
         if (history->text == handle) { return true; }
-        return history->backend.has_value() && *history->backend == handle;
+        if (history->backend.has_value() && *history->backend == handle) { return true; }
+        return std::find(history->loop_passes.begin(), history->loop_passes.end(), handle) !=
+               history->loop_passes.end();
     };
     if (tx.reserved_kv) {
         if (tx.reserved_kv->text == handle) { return true; }
         if (tx.reserved_kv->backend && *tx.reserved_kv->backend == handle) { return true; }
+        if (std::find(tx.reserved_kv->loop_passes.begin(), tx.reserved_kv->loop_passes.end(),
+                      handle) != tx.reserved_kv->loop_passes.end()) {
+            return true;
+        }
     }
     if (tx.tier && tx.tier->text && *tx.tier->text == handle) { return true; }
     if (tx.tier && tx.tier->backend && *tx.tier->backend == handle) { return true; }

@@ -319,12 +319,66 @@ bool ProgramImpl::start_capture(SequenceHandle handle) {
         if (capture_skip_probe_on()) {
             std::fprintf(stderr,
                          "[capture-skip] start_capture not forkable | lane=%u frontier=%u "
-                         "text=%d backend=%d\n",
-                         lane, frontier, text_forkable ? 1 : 0, backend_forkable ? 1 : 0);
+                         "text=%d backend=%d text_committed=%u text_active=%d text_valid=%u\n",
+                         lane, frontier, text_forkable ? 1 : 0, backend_forkable ? 1 : 0,
+                         text_kv_addresses->committed_frontier(state.kv->text),
+                         text_kv_addresses->active(state.kv->text) ? 1 : 0, state.text_kv_valid);
+            if (!text_forkable) {
+                const std::uint32_t pages =
+                    static_cast<std::uint32_t>((frontier + kPagedKVPageSize - 1) / kPagedKVPageSize);
+                for (std::uint32_t i = 0; i < pages; ++i) {
+                    const auto page = text_kv_addresses->logical_page(state.kv->text, i);
+                    const std::uint32_t required =
+                        i < frontier / kPagedKVPageSize ? kPagedKVPageSize
+                                                         : frontier % kPagedKVPageSize;
+                    const bool dev      = text_kv_pages->device_resident(page);
+                    const auto columns  = text_kv_pages->committed_columns(page);
+                    const bool pin      = text_kv_pages->can_pin_source(page);
+                    const bool act      = text_kv_pages->can_pin_active_source(page);
+                    const bool retain   = text_kv_pages->can_retain_reference(page, false);
+                    if (!dev || columns < required || (!pin && !act) || (required == kPagedKVPageSize && !retain)) {
+                        std::fprintf(stderr,
+                                     "[capture-skip]   page %u: device=%d committed=%u want=%u "
+                                     "pin_source=%d pin_active=%d retain=%d\n",
+                                     i, dev ? 1 : 0, columns, required, pin ? 1 : 0,
+                                     act ? 1 : 0, retain ? 1 : 0);
+                    }
+                }
+            }
             std::fflush(stderr);
         }
-        skip_capture(handle);
-        return false;
+        // C2 262k (auto eviction on): the eviction contract has demoted the prefix pages outside
+        // its 4-page window to Host, so the SharedPrefix fork (which needs every page Device
+        // resident) is refused. Degrade the group to its private InputReplay point instead of
+        // dropping the whole capture: that point reuses the request's own KV address (no fork),
+        // and the external cache can still be published from it. This mirrors the existing
+        // degradations above (reserve_checkpoint / tail reserve failures).
+        auto& reservation = *request.capture_reservation;
+        const auto shared_point =
+            std::find_if(reservation.points.begin(), reservation.points.end(), [](const auto& p) {
+                return p.second == runtime::CheckpointRole::SharedPrefix;
+            });
+        if (shared_point != reservation.points.end()) {
+            checkpoints[shared_point->first.index].reserved = false;
+            reservation.points.erase(shared_point);
+            reservation.main_tail.reset();
+            reservation.backend_tail.reset();
+            if (capture_skip_probe_on()) {
+                std::fprintf(stderr,
+                             "[capture-skip] SharedPrefix dropped (not forkable) | lane=%u "
+                             "frontier=%u remaining_points=%zu\n",
+                             lane, frontier, reservation.points.size());
+            }
+            if (reservation.points.empty()) {
+                skip_capture(handle);
+                return false;
+            }
+            // Continue below without the shared role: its capture path is selected from the
+            // points actually carried, not from the plan's role list.
+        } else {
+            skip_capture(handle);
+            return false;
+        }
     }
     if (!reserve_capture_destination(lane, frontier)) {
         if (capture_skip_probe_on()) {
@@ -381,6 +435,23 @@ bool ProgramImpl::start_capture(SequenceHandle handle) {
             ticket->main_tail.reset();
             operation.text_view.emplace(
                 text_kv_addresses->prepare_active_prefix_view(state.kv->text, *main, frontier));
+            // Loop: the shared-prefix checkpoint owns its own pass>=1 KV runs, fed by the same
+            // active-prefix-view machinery as pass 0. Without them a shorter T>=2 request could
+            // never see the recurrent-pass KV of its cached prefix.
+            operation.loop_views.resize(state.kv->loop_passes.size());
+            operation.binding_history->loop_passes.reserve(state.kv->loop_passes.size());
+            for (std::size_t pass = 0; pass < state.kv->loop_passes.size(); ++pass) {
+                auto extra = text_kv_addresses->create_inactive();
+                if (!extra) {
+                    abort_context();
+                    return false;
+                }
+                operation.binding_history->loop_passes.push_back(*extra);
+                text_kv_addresses->set_checkpoint_requirement(state.kv->loop_passes[pass],
+                                                              frontier);
+                operation.loop_views[pass].emplace(text_kv_addresses->prepare_active_prefix_view(
+                    state.kv->loop_passes[pass], *extra, frontier));
+            }
             if (state.kv->backend && operation.backend_frontier) {
                 backend_kv_addresses->set_checkpoint_requirement(*state.kv->backend,
                                                                  operation.backend_frontier);
@@ -414,6 +485,10 @@ bool ProgramImpl::start_capture(SequenceHandle handle) {
         };
         copy(*text_kv_addresses, *text_kv_pages, operation.text_view,
              runtime::ContextResourceClass::MainKV);
+        for (std::size_t pass = 0; pass < operation.loop_views.size(); ++pass) {
+            copy(*text_kv_addresses, *text_kv_pages, operation.loop_views[pass],
+                 runtime::ContextResourceClass::MainKV);
+        }
         if (backend_kv_pages) {
             copy(*backend_kv_addresses, *backend_kv_pages, operation.backend_view,
                  runtime::ContextResourceClass::BackendKV);
@@ -433,6 +508,9 @@ void ProgramImpl::publish_capture(ContextTransaction& tx) {
     const auto source_state = state.state.read;
     if (tx.text_view) {
         text_kv_addresses->commit_active_prefix_view(std::move(*tx.text_view));
+        for (auto& view : tx.loop_views) {
+            if (view) { text_kv_addresses->commit_active_prefix_view(std::move(*view)); }
+        }
         if (tx.backend_view) {
             backend_kv_addresses->commit_active_prefix_view(std::move(*tx.backend_view));
         }
@@ -443,6 +521,28 @@ void ProgramImpl::publish_capture(ContextTransaction& tx) {
     if (ple != nullptr && ple->present()) {
         ple_snapshot = std::make_shared<::ninfer::models::ple::PleSlotSnapshot>(
             ple->stage().export_slot(static_cast<std::int32_t>(tx.lane), device.execution_view()));
+    }
+    // Local checkpoints also carry the QSA per-slot tail (outside StateImage). Without it a T1
+    // cache hit whose base slot was reused by an intervening T2 request resumed a stale tail and
+    // produced 83349930 instead of the stock 4a66... hit output.
+    std::vector<std::byte> local_qsa_tail;
+    if (decoder != nullptr && state_store->device_resident(source_state)) {
+        const std::size_t bytes = decoder->text_kv.qsa_tail_slot_bytes();
+        if (bytes != 0) {
+            local_qsa_tail.resize(bytes);
+            decoder->text_kv.copy_qsa_tail_slot_to(state_store->physical_slot(source_state),
+                                                   local_qsa_tail.data(), device.transfer_stream);
+            if (cudaStreamSynchronize(device.transfer_stream) != cudaSuccess) {
+                local_qsa_tail.clear();
+            }
+        }
+    }
+    if (std::getenv("NINFER_LOOP_PROBE") != nullptr) {
+        std::fprintf(stderr,
+                     "[loop-tail] capture lane=%u frontier=%u state_device=%d qsa_bytes=%zu\n",
+                     unsigned(tx.lane), tx.reuse_frontier,
+                     state_store->device_resident(source_state) ? 1 : 0, local_qsa_tail.size());
+        std::fflush(stderr);
     }
     for (const auto& [handle, role] : tx.capture_points) {
         state_store->retain_checkpoint_reference(source_state);
@@ -457,6 +557,7 @@ void ProgramImpl::publish_capture(ContextTransaction& tx) {
             .rope_delta        = state.rope_delta,
             .tail_hidden_valid = true,
             .ple               = ple_snapshot};
+        checkpoints[handle.index].value->qsa_tail = local_qsa_tail;
         checkpoints[handle.index].reserved = false;
     }
     // port (sm_89): Q54. This is the moment the content is in place - the loop above gave every

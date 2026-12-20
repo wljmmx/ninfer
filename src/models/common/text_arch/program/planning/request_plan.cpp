@@ -461,34 +461,16 @@ runtime::ResourceReservation ProgramImpl::reserve_units(std::span<const Executio
                                               text_kv_addresses->growth_pages_for_tokens(
                                                   state.kv->text, coverage[lane].main_frontier));
             std::vector<std::uint32_t> pass_old;
-            {
-                const auto& adapter = ninfer::loop::loop_adapter();
-                const int loop_passes =
-                    adapter.loaded() && adapter.num_passes >= 2 &&
-                            !ninfer::loop::loop_adapter_bypass()
-                        ? adapter.num_passes - 1
-                        : 0;
-                for (int pass = 1; pass <= loop_passes; ++pass) {
-                    const KVAddressSpaceHandle pass_handle = loop_kv_pass_address(lane, pass);
-                    if (!text_kv_addresses->valid(pass_handle)) { continue; }
-                    pass_old.push_back(text_kv_addresses->reserved_growth_pages(pass_handle));
-                }
+            for (const auto pass_handle : state.kv->loop_passes) {
+                if (!text_kv_addresses->valid(pass_handle)) { continue; }
+                pass_old.push_back(text_kv_addresses->reserved_growth_pages(pass_handle));
             }
             old_pass_growth[lane] = std::move(pass_old);
-            {
-                const auto& adapter = ninfer::loop::loop_adapter();
-                const int loop_passes =
-                    adapter.loaded() && adapter.num_passes >= 2 &&
-                            !ninfer::loop::loop_adapter_bypass()
-                        ? adapter.num_passes - 1
-                        : 0;
-                for (int pass = 1; pass <= loop_passes; ++pass) {
-                    const KVAddressSpaceHandle pass_handle = loop_kv_pass_address(lane, pass);
-                    if (!text_kv_addresses->valid(pass_handle)) { continue; }
-                    text_kv_addresses->reserve_growth(
-                        pass_handle, text_kv_addresses->growth_pages_for_tokens(
-                                         pass_handle, coverage[lane].main_frontier));
-                }
+            for (const auto pass_handle : state.kv->loop_passes) {
+                if (!text_kv_addresses->valid(pass_handle)) { continue; }
+                text_kv_addresses->reserve_growth(
+                    pass_handle, text_kv_addresses->growth_pages_for_tokens(
+                                     pass_handle, coverage[lane].main_frontier));
             }
             if (state.kv->backend) {
                 backend_kv_addresses->reserve_growth(
@@ -502,22 +484,14 @@ runtime::ResourceReservation ProgramImpl::reserve_units(std::span<const Executio
             if (!added[lane]) { continue; }
             auto& state = active_sequence(lane);
             text_kv_addresses->reserve_growth(state.kv->text, old_main[lane]);
-            {
-                const auto& adapter = ninfer::loop::loop_adapter();
-                const int loop_passes =
-                    adapter.loaded() && adapter.num_passes >= 2 &&
-                            !ninfer::loop::loop_adapter_bypass()
-                        ? adapter.num_passes - 1
-                        : 0;
-                for (int pass = 1, pass_index = 0; pass <= loop_passes; ++pass, ++pass_index) {
-                    const KVAddressSpaceHandle pass_handle = loop_kv_pass_address(lane, pass);
-                    if (!text_kv_addresses->valid(pass_handle)) { continue; }
-                    const auto restore =
-                        static_cast<std::size_t>(pass_index) < old_pass_growth[lane].size()
-                            ? old_pass_growth[lane][static_cast<std::size_t>(pass_index)]
-                            : 0U;
-                    text_kv_addresses->reserve_growth(pass_handle, restore);
-                }
+            std::size_t pass_index = 0;
+            for (const auto pass_handle : state.kv->loop_passes) {
+                if (!text_kv_addresses->valid(pass_handle)) { continue; }
+                const auto restore = pass_index < old_pass_growth[lane].size()
+                                         ? old_pass_growth[lane][pass_index]
+                                         : 0U;
+                text_kv_addresses->reserve_growth(pass_handle, restore);
+                ++pass_index;
             }
             if (state.kv->backend) {
                 backend_kv_addresses->reserve_growth(*state.kv->backend, old_backend[lane]);
@@ -560,20 +534,11 @@ void ProgramImpl::settle_unit(std::uint32_t lane) noexcept {
             text_kv_addresses->settle_growth(
                 state.kv->text, state.text_kv_valid,
                 request.recovery ? request.recovery->coverage.main_frontier : 0);
-            {
-                const auto& adapter = ninfer::loop::loop_adapter();
-                const int loop_passes =
-                    adapter.loaded() && adapter.num_passes >= 2 &&
-                            !ninfer::loop::loop_adapter_bypass()
-                        ? adapter.num_passes - 1
-                        : 0;
-                for (int pass = 1; pass <= loop_passes; ++pass) {
-                    const KVAddressSpaceHandle pass_handle = loop_kv_pass_address(lane, pass);
-                    if (!text_kv_addresses->valid(pass_handle)) { continue; }
-                    text_kv_addresses->settle_growth(
-                        pass_handle, state.text_kv_valid,
-                        request.recovery ? request.recovery->coverage.main_frontier : 0);
-                }
+            for (const auto pass_handle : state.kv->loop_passes) {
+                if (!text_kv_addresses->valid(pass_handle)) { continue; }
+                text_kv_addresses->settle_growth(
+                    pass_handle, state.text_kv_valid,
+                    request.recovery ? request.recovery->coverage.main_frontier : 0);
             }
             if (state.kv->backend) {
                 backend_kv_addresses->settle_growth(

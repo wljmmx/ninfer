@@ -114,6 +114,9 @@ struct RecoveryPermit {
 struct SequenceKVBundle {
     KVAddressSpaceHandle text;
     std::optional<KVAddressSpaceHandle> backend;
+    // Loop adapter: one KV address per recurrent pass beyond pass 0. Owned by the binding's
+    // KVHistory, never lane-owned; the binding reserves/activates/frees them like `text`.
+    std::vector<KVAddressSpaceHandle> loop_passes;
 };
 
 // One mutable KV directory shared by the internal recovery points of a private history.
@@ -752,6 +755,12 @@ public:
         std::optional<KVActivationReservation> backend_activation;
         std::optional<KVActivePrefixViewReservation> text_view;
         std::optional<KVActivePrefixViewReservation> backend_view;
+        // Loop adapter: per-pass mirrors of the fork/activation/view reservations above. Index =
+        // pass - 1; all empty without an active T>=2 loop request.
+        std::vector<std::optional<KVActivePrefixViewReservation>> loop_views;
+        std::vector<std::optional<KVPrefixForkReservation>> loop_forks;
+        std::vector<std::optional<KVActivationReservation>> loop_activations;
+        std::vector<std::optional<DeviceKVPageReservation>> loop_growths;
         std::optional<StateImageHandle> reserved_state;
         std::optional<DeviceKVPageReservation> main_growth;
         std::optional<DeviceKVPageReservation> backend_growth;
