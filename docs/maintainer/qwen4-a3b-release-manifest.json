@@ -1,10 +1,11 @@
 {
   "product": "ninfer (Strata port, Qwen4-35B-A3B)",
   "target": "Windows x86_64, CUDA sm_89 (RTX 4090 24 GB)",
-  "builtUtc": "2026-12-18T13:44:09.6772572Z",
+  "builtUtc": "2026-12-20T18:05:12.5175288Z",
   "programs": [
     "ninfer.exe",
     "ninfer-serve.exe",
+    "ninfer-perplexity.exe",
     "ninfer_bench.exe"
   ],
   "runtimeDlls": [
@@ -83,8 +84,18 @@
     "README.md"
   ],
   "notes": [
-    "no environment variables are needed for the default paths",
-    "loop: the adapter is opt-in at startup (NINFER_LOOP_ADAPTER); runtime depth switches through POST /control/loop",
-    "the canonical benchmark snapshot in docs/ states which goals are met; numbers are warm-bench medians"
-  ]
+    "no environment variables are needed for the default paths; the controller recipe is opt-in",
+    "NINFER_CONTROLLER_RECIPE=1 selects the measured q4native 262k recipe per mode (auto/performance/stable) and lane count; explicit NINFER_* env wins; set NINFER_EXPERT_PROFILE=profiles\\q4_expert_profile.bin; live mode switch via POST /control/mode; /control/state.recipe reports the applied profile, auto_safe, prefill_chunk and restart_required",
+    "loop T=2 local prefix reuse is supported and gated 43/43 for C1/C2/C4/C8; C8 loop uses KEEP_TAIL_CAPTURE=1 automatically when the loop runtime is requested; only T=2 tested, T>2 untested, external LMCache/tier T>=2 restore is a safe miss",
+    "NINFER_TIER_PLE=1 enables the PLE/QSA sidecar tier/LMCache restore path (C1/C2 262k roundtrip); default off",
+    "WDDM free-memory auto-safe is active in the recipe (startup free_gpu thresholds); 600 MiB warn guard remains",
+    "known limits, gates and measured numbers: docs\\release-notes.md; previous release R:\\infer-a3b-release-20261217 kept"
+  ],
+  "commit": "6fcc0b89fd9eaa46b14f159faffc8837506dc047",
+  "release": "2026-12-21",
+  "expertProfile": {
+    "path": "profiles\\q4_expert_profile.bin",
+    "bytes": 122880,
+    "sha256": "d50b58d5e3c870ca42d476bb18c934b1256147cae568a07236aae308b1166146"
+  }
 }
