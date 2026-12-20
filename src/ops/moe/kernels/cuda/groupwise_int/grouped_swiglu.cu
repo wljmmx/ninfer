@@ -1,5 +1,6 @@
 #include "ops/moe/kernels/cuda/groupwise_int/grouped_gate_up.cuh"
 #include "ops/moe/kernels/cuda/groupwise_int/grouped_gate_up_i8_tile.cuh"
+#include "ops/moe/kernels/cuda/groupwise_int/grouped_gate_up_i8_ncx.cuh"
 #include "ops/moe/kernels/cuda/groupwise_int/quantize_a8.cuh"
 #include "ops/moe/kernels/cuda/groupwise_int/grouped_down.cuh"
 
@@ -168,7 +169,19 @@ void grouped_swiglu_shape(const Tensor& x, const RoutedSwiGLUProfile& profile,
                 const char* v = std::getenv("NINFER_MOE_INT8_LDM");
                 return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
             }();
-            if (plan.columns == 64) {
+            // NINFER_MOE_INT8_NCX=1: the NCX-style rewrite (weights in registers per warp, NT
+            // column tiles share the decode). Experiment, default off; only the 64-column tile.
+            static const bool int8_ncx = [] {
+                const char* v = std::getenv("NINFER_MOE_INT8_NCX");
+                return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
+            }();
+            if (int8_ncx && plan.columns == 64) {
+                grouped_gate_up_i8_ncx<S::hidden, 2 * S::intermediate, 64, GateUp>
+                    <<<dim3(S::intermediate / 128, jobs), 256, 0, stream>>>(
+                        storage.activation_i8, storage.activation_scale, gate_up, group.offsets,
+                        group.tokens, group.job_experts, group.job_columns, group.info,
+                        S::intermediate, activation);
+            } else if (plan.columns == 64) {
                 if (int8_ldm) {
                     grouped_gate_up_i8_tile_ldm<S::hidden, 2 * S::intermediate, 64, 4, GateUp>
                         <<<grid4, 256, 0, stream>>>(storage.activation_i8, storage.activation_scale,

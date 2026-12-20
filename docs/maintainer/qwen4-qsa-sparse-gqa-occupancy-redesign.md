@@ -7164,6 +7164,151 @@ NCX grouped_i8 的提速核心不是把 mma 换 s8，而是 **weights-in-registe
 exe：`build-win/apps/ninfer-serve.exe`（本 commit 的 split 支持版本）。
 本 commit：`grouped_gate_up_i8_tile.cuh` + `grouped_swiglu.cu` 的 split 支持 + 本文档。
 
+
+## 180. NCX-style grouped INT8 prefill gate_up 重写：设计 / 依赖 / 预计（本轮只到设计，未改代码）
+
+背景：§178 的结论是"现有 `grouped_gate_up_i8_tile_ldm`（shared As + ldmatrix + 每 warp 8 列）
+打通 split 后 1.806 ms/call（q4 bf16 1.256），数值还不过门禁"。对照 Strata 4f07a6b18→1503ce9f3
+NCX `ncx_expert_grouped_i8.inc` 的 `i8_sb`，要拿到收益必须换数据流：
+**每个 warp 持有自己的 16 个权重行（寄存器里解码），用 NT 个 n-tile 复用同一份 A 寄存器**，
+激活从 shared 直接按 mma B 布局读（不用 ldmatrix），hi/lo 两平面 int8 + 自己的 per-64 激活 scale
+（不是 NCX 的 per-128）。下面是把该结构落到我们 Q4_G64_FP16 / Q5_G64 几何的具体设计、依赖与工作量。
+**没有改源码（只写本节）；没有跑 GPU（c8-sched 在验证）。**
+
+### (1) 几何 / 现状数字（决定设计的关键量）
+
+- Qwen4-35B-A3B q4native：K=hidden=2048，I=512，E=256，top_k=8；2048-token chunk 下
+  routes=16384，均值 64/expert；`GroupedPlan.columns=64`，`jobs=Σceil(n_e/64)≈376`，
+  `GroupedInfo`/`offsets`/`order`/`job_*` 全部沿用（不引入 NCX 的 H/I/topk/relu2）。
+- 权重：gate 512×2048、up 512×2048，Q4_G64_FP16（每组 64 权重：32B nibble code + fp16 scale），
+  `SplitExpertPlanes` 的 gate/up 两个 image（§178 已用 `gate_up_row` 打通 split）。
+- 现基线：`[split] columns=64 gate_up` q4 bf16 1.256 ms/call（262k）/ 1.18–1.22（40k chars 短 prompt，
+  可当单层 kbench）；int8 LDM 1.806/1.41。**门槛：新 kernel 在短 prompt `[split] gate_up` < ~0.9 ms
+  （≤ q4 的 ~72%）才接整路径；先单平面测速，再加两平面。**
+- 寄存器证据（cuobjdump）：q4 gate_up 8/64/2 REG 80（3 blocks/SM）；int8 LDM RT4 REG 176（1 block）、
+  RT2 REG 106（2 blocks）。现有 LDM 的 A 是 shared As + ldmatrix，每个 warp 每 k-group 16 次 x4 +
+  8 次 x2 ldmatrix、16 次 mma（m16n8k32）；NCX 路线把这些 A-ldmatrix 全部去掉。
+
+### (2) 目标 kernel 结构（`grouped_gate_up_i8_ncx`，草稿）
+
+1. **block / grid**：256 线程 = 8 warp；每个 warp 拥有 **16 个逻辑输出行**（同索引的 16 个 gate 行
+   + 对应的 16 个 up 行），block 覆盖 128 逻辑行 ⇒ `grid.x = I/(16·8) = 4`，`grid.y = jobs`（≈376），
+   共 ~1504 blocks（现 LDM 8×jobs≈3008 且块内 128 物理行）。`kGateRows=512` 时 blockIdx.x·128+
+   warp·16 为 gate 行号，up 行同号。
+2. **A（权重）在寄存器里**：
+   - m16n8k32 `.s8` 的 A 布局用仓内 `tests/ops/test_moe_int8_mma.cu` 的已验布局：
+     lane = 4·g+t（g=lane>>2, t=lane&3）：a0 = row g, k=4t..4t+3；a1 = row g+8, 同 k；
+     a2 = row g, k=4t+16..19；a3 = row g+8, 同 k。
+   - 每 group（64 k，2 个 k32 sub）每 lane 从 Q4_G64 的 nibble 解码：gate 行 g 与 g+8、up 行 g 与
+     g+8；每 (row, sub) 需 4 个 k 的 2 字节 nibble → `nibble n → ((n^8)-8)`（可沿用现有
+     `__vsubss4/__byte_perm` 解码，或 256 项 LUT 放 shared）；4 个寄存器 a0..a3（16 B/row×…）。
+   - 每 lane 每 group 需读的 code 字节 = gate 2 行×16k×4bit + up 2 行×16k = 32 B（与现 LDM 每线程
+     每 g 32 nibble 同量），但**不做 As 共享写读、不做 A-ldmatrix**；warp 内 32 lane 合起来 1 KiB/g。
+   - 每 lane 每 group 的权重 scale：gate 行 g、g+8，up 行 g、g+8 共 4 个 half load（现 LDM 每线程
+     16 个）。
+3. **B（激活）两平面 hi/lo，per-64 scale，自算**：
+   - 新 quantizer `quantize_a8_x2_kernel`（同 `quantize_a8_kernel` 的 grid=tokens、block 每 token 的
+     k/64 线程）：每 token、每 64 值一组：`m=max|x|`；`s = m/32767`（或 32512，避免 round 到 128）；
+     `v = clamp(round(x/s), -32768, 32767)`；`hi = round(v/256) ∈ [-128,127]`；`lo = v - 256*hi ∈
+     [-128,127]`（clamp 边界）；`x ≈ (256·hi + lo)·s`。输出布局同现有：hi、lo 各一个
+     `[tokens][K] int8`，scale 一个 `[tokens][K/64] fp32`（=现有 activation_scale 语义）。
+   - 需要的新 workspace：`groupwise_int::allocate_grouped` 里加 `activation_lo_i8`（K·tokens 字节；
+     hi 复用现有 `activation_i8`）；`ExpertStorage` 加字段；容量与 workspace 定价同步（约 +4 MiB at
+     tokens=2048，相对现有 scratch 可忽略）。
+   - 每个 group 把本 job ≤64 列的 `hi/lo [cols][64]` 与 `scale[cols]`（per-token per-64）cp.async 进
+     shared（8 KiB hi+lo + 256 B scale；双缓冲 16 KiB）。B 不用 ldmatrix：按测试的 B 布局
+     （b0 = B[k=4t..4t+3, col=g]，b1 = B[k=4t+16..+19, col=g]）直接从 shared 做两次 4-byte load
+     （或 32-bit×2），token row = n·8+g。
+4. **主循环**（NT 模板，先 4 再试 8；NT·8 列为一块的列宽；job 列宽到 64 ⇒ NT=4 要 2 个列半块
+   (`grid.z=2`)，NT=8 一块到底）：
+   - 每 g：stage 下一 group（cp.async）→ 解码本 group 的 16 个 A 寄存器（gate 2 sub×4、up 2 sub×4）；
+     `for n<NT`：`for sub<2`：读 B hi/lo → 4 次 mma（gate hi/lo、up hi/lo）→ `ch/cl` int[4]；
+     每 (n, sub) 后（或 group 尾）按行做 `acc += (float)(ch·256+cl) · (s_w(row) · s_a(token,g))`；
+   - `gate_acc[NT][4]` + `up_acc[NT][4]`（NT=4 → 32 float，NT=8 → 64 float）；写完 `silu(gate)·up → bf16`
+     到 `[slot][row]`（同现 LDM 的 store）。
+   - **两平面把 mma 数翻倍**（每 (row,k32) 从 1 次变 2 次）。若单平面速度都过不了 0.9 ms，两平面
+     只会更慢——所以**先做单平面 `NP=1` 的 NCX 原型测速**，过门槛后再加 hi/lo（精度模式）。
+5. **寄存器预算（估）**：NT=4：acc 32 + A 16 + ch/cl 16 + B 8 + 地址/scale ~20 → ~100–130；
+   NT=8：acc 64 → ~150+（256 线程下 1 block/SM）。先 NT=4，按 [split] 实测调 NT / RowTiles /
+   launch_bounds。若 NT=4 时每 block 只 4 个列 tile，每 warp 的 A 复用 4×（现 LDM 每 warp 只 1 列
+   tile 且 A 走 ldmatrix）。
+
+### (3) 依赖 / 改动清单 / 顺序（每步可单独 A/B，全部 env-gated）
+
+1. `grouped_gate_up_i8_ncx.cuh`（新）：单平面 NCX 原型 kernel（上面 1–4 的 NP=1）；dispatch 在
+   `grouped_swiglu.cu` 的 int8 分支加 `NINFER_MOE_INT8_NCX=1`（默认 off；imply
+   `NINFER_MOE_INT8_MMA`）。**kbench** = 短 prompt `k3_run.py --chars 40000 --extra ...;NINFER_MOE_SPLIT_TIMING=1`
+   的 `[split] gate_up`（每 40 次打印的均值），门槛 <0.9 ms。
+2. 单平面过门槛 → `quantize_a8.cuh` 加 x2 quantizer + `workspace.h`/`expert.cuh` 的
+   `activation_lo_i8` + NCX kernel 的 NP=2 分支（hi/lo mma 与 `ch*256+cl` 折叠）。再测 `[split]`。
+3. 精度门禁：24-id / PPL / 4k64 greedy（env on）。two-plane 仍不过就记录"不可采纳"（如 §178）。
+4. 过门禁且速度收益 → C1 262k（当前 35.60s/7.34k 基线）A/B → C8 262k（§176 recipe，6.47k 基线）。
+5. 单测：扩 `tests/ops/test_moe_int8_mma.cu`（现成 m16n8k32 布局 + 参考链）加 NCX kernel（群组/
+   scale/两平面/边界 cols<64）；`act x2` quantizer 的 double reference。
+
+### (4) 工作量 / 风险（如实）
+
+- 预估：新 kernel ~300–450 行（A 寄存器解码布局 + B 直读 + NT 循环 + scale 折叠 + store）+ x2
+  quantizer ~60 行 + workspace/plumbing ~30 行 + 单测/调试。**约 1–2 个工作时段（1 天内）**；
+  风险在寄存器压力（NT=8 可能 spill）、B 直读的 shared 布局（对齐/合并）与两平面 mma 翻倍后
+  是否仍 <0.9 ms。
+- 若两项都不达标：记录 NCX 路线的否定结论，回退；默认路径完全不动。
+
+**请确认是否按上面顺序开工（先 NP=1 原型 + 短 prompt kbench）。**
+
+
+## 181. NCX-style grouped INT8 gate_up 单平面原型：与 q4 bf16 打平（1.18–1.23 ms）但没到 <0.9 → 不接整路径
+
+按 §180 设计实现并实测了 `grouped_gate_up_i8_ncx`（`grouped_gate_up_i8_ncx.cuh`；env
+`NINFER_MOE_INT8_NCX=1`，需 `NINFER_MOE_INT8_MMA=1`，默认 off）。**短 prompt 单层 kbench：
+q4 bf16 gate_up 1.18–1.22 ms vs NCX 单平面 1.18–1.24 ms（打平，没到 <0.9 门槛）**，且数值仍是
+per-64 单平面 int8 的契约（24-id = int8 LDM 的 369…、PPL 1.175880，非 golden）。按事先约定：
+**不接默认、不改 recipe、不做两平面**（两平面 = mma 数翻倍，只会更慢）。
+
+### (1) 实现（`grouped_gate_up_i8_ncx.cuh` + `grouped_swiglu.cu` dispatch；env-gated）
+
+- block 256 线程 = 8 warp × 16 逻辑行（16 个 gate 行 + 同号 16 个 up 行），grid
+  `(I/128 = 4, jobs)`；`NT=Cols/8=8` 个 n-tile（8 列）覆盖一个 job 的 64 列。
+- **权重在寄存器**：lane = 4g+t；按 `tests/ops/test_moe_int8_mma.cu` 验证的 m16n8k32 A 布局
+  （a0=row g k4t..+3, a1=row g+8 同 k, a2=row g k4t+16.., a3=row g+8）直接从 Q4_G64 nibble 解码：
+  每组 16 个 uint16 load + shared `nib_lut[256]`（byte→两个 signed int8）——没有 shared As、没有 A ldmatrix。
+- **激活从 shared 按 B 布局直读**：每组 `Bs[64][80]` int8（双缓冲、80B stride 16B 对齐且
+  无 bank conflict）；每个 (n,sub) 两次 4-byte load（b0 k4t..+3 / b1 k4t+16..），没有 B ldmatrix。
+  per-token per-64 `s_ascale[2][64]` 也在 stage 时取。仍然是现有 `quantize_a8`（单平面。
+- 每 g：2 sub × 2（gate/up）mma per n-tile；scale 折叠 `fmaf((float)cg, w*s_a, acc)`（w*s_a 预乘）；
+  `ntl=(cols+7)>>3` 跳过填零的 n-tile（job 平均 43.6/64 列）。REG 158–161（1 block/SM @256 thr）。
+- 试过 `__launch_bounds__(256,2)` → spills，1.62–1.70 ms（更慢，已回退）；其它试的 A/B 见下。
+
+### (2) 短 prompt kbench（`--chars 40000`，同 §163 配方 env）
+
+| arm（`NINFER_MOE_INT8_MMA=1`） | gate_up ms/call |
+|---|---:|
+| q4 bf16 基线（`p0_short_q4`） | 1.183–1.221（另一窗口 1.31） |
+| int8 LDM（§178） | 1.41 |
+| **NCX 单平面，初版** | **1.195–1.235** |
+| + scale 预乘 fmaf | 1.180–1.232 |
+| + ntl 跳空 n-tile | 1.214–1.270（噪声内） |
+| + launch_bounds(256,2) | 1.617–1.695（spill，已回退） |
+
+⇒ NCX 结构确实把 int8 从 1.8（LDM）拉到与 q4 bf16 打平，但 **未达到 <0.9 ms（−25%）的接线门槛**；
+瓶颈在 decode/mma/scale 之外的固定 issue 或 1 block/SM 占用。两平面（hi/lo，mma 翻倍）只会更慢。
+
+### (3) 数值（NCX 单平面，env on）
+
+- 24-id：与 int8 LDM 完全相同 `760 1156 369 30506 1092 7701 310 381 449 23513 5020 593 3274 3874 883
+  2548 286 2414 3376 48 16451 19 12 18`（≠ golden）。
+- PPL：`overall 1441 0.162017 1.175880`（同 int8 LDM；golden 1.175399）。
+- 4k64 greedy 与 int8 LDM 同契约（未重测），之前是 43cbfa… ≠ 4bc1b213。严格门禁仍不过。
+- C1 262k 带 NCX env 的一次（`p0_int8_ncx_c1`）：38.3 s / 6.79k，但同窗口 down 从 0.56→0.81
+  （slow-state 窗口），不可比；干净的短 prompt A/B 上面已给。
+
+### (4) 结论 / 文件
+
+不采纳、不接整路径、不改默认（`NINFER_MOE_INT8_NCX` 默认 off），文档 §180 设计 + 本节结论。
+提交：新 `grouped_gate_up_i8_ncx.cuh` + `grouped_swiglu.cu` 的 include/dispatch（env
+`NINFER_MOE_INT8_NCX`）+ 本节。日志：`p0_short_int8_ncx*.err`、`p0_gate_24id_int8_ncx.log`、
+`p0_int8_ncx_c1.err`。
+
 ## 179 addendum（c8-sched，2026-12-20 17:52）：重启后 device baseline 门槛 + adjusted recipe 的 C8 262k clean Q=8 vs Q=1 A/B
 
 结论：重启后 **§166 recipe（state8/slots49152/EC16000）在 `free_after_mib` 只有 252–264 MiB
