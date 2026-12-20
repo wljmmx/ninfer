@@ -38,7 +38,7 @@ struct Q8Codec : Q8ScalarDecodeAtom {
 // port (sm_89): the gate row and the up row may live in two different expert images. Every form
 // below therefore takes one plane triple and one row per half; a fused bank passes the same triple
 // twice, which the compiler folds back into the single-image loop it had before.
-template <class Codec, int K, bool Fast = false>
+template <class Codec, int K, int Fast = 0>
 __device__ __forceinline__ void dot_two_rows(const std::uint8_t* codes0, const std::uint8_t* high0,
                                              const std::uint8_t* scales0, int row0,
                                              const std::uint8_t* codes1, const std::uint8_t* high1,
@@ -77,7 +77,38 @@ __device__ __forceinline__ void dot_two_rows(const std::uint8_t* codes0, const s
                 acc1 = fmaf(weights1[item], values[item], acc1);
             }
         };
-        if constexpr (Fast) {
+        if constexpr (Fast >= 2) {
+            // Depth-2 software pipeline: two quads are in flight when one is consumed. Same lane
+            // ownership / decode / fmaf order / warp reduction (bit-identical); only the load
+            // issue order changes. Requires kGroups to be a multiple of 8 (H multiple of 512:
+            // both 2048 and 2560 are).
+            const auto load_quad = [&](int base, std::uint32_t& p0, std::uint32_t& p1,
+                                       std::uint16_t& s0, std::uint16_t& s1) {
+                const int group           = base + lane_group;
+                const std::int64_t index0 = static_cast<std::int64_t>(row0) * kGroups + group;
+                const std::int64_t index1 = static_cast<std::int64_t>(row1) * kGroups + group;
+                p0 = *reinterpret_cast<const std::uint32_t*>(codes0 + index0 * 32 +
+                                                              lane_in_group * 4);
+                p1 = *reinterpret_cast<const std::uint32_t*>(codes1 + index1 * 32 +
+                                                              lane_in_group * 4);
+                s0 = *reinterpret_cast<const std::uint16_t*>(scales0 + index0 * 2);
+                s1 = *reinterpret_cast<const std::uint16_t*>(scales1 + index1 * 2);
+            };
+            std::uint32_t a0 = 0, a1 = 0, b0 = 0, b1 = 0;
+            std::uint16_t as0 = 0, as1 = 0, bs0 = 0, bs1 = 0;
+            int gb = first_group;
+            if (gb < last_group) load_quad(gb, a0, a1, as0, as1);
+            if (gb + 4 < last_group) load_quad(gb + 4, b0, b1, bs0, bs1);
+#pragma unroll
+            for (; gb < last_group; gb += 8) {
+                consume(gb, a0, a1, as0, as1);
+                if (gb + 8 < last_group) load_quad(gb + 8, a0, a1, as0, as1);
+                if (gb + 4 < last_group) {
+                    consume(gb + 4, b0, b1, bs0, bs1);
+                    if (gb + 12 < last_group) load_quad(gb + 12, b0, b1, bs0, bs1);
+                }
+            }
+        } else if constexpr (Fast == 1) {
             // Software-pipelined copy: issue the next quad's packed words and scales before the
             // current quad's decode/FMA. Lane ownership, decode, the eight fmaf per accumulator
             // and the warp reduction are unchanged, so the result is bit-identical.
@@ -153,7 +184,7 @@ __device__ __forceinline__ void dot_two_rows(const std::uint8_t* codes0, const s
     result1 = warp_reduce_sum(acc1);
 }
 
-template <class Codec, int Rows, int K, bool Fast = false>
+template <class Codec, int Rows, int K, int Fast = 0>
 __device__ __forceinline__ void dot_fp32_rows(const std::uint8_t* codes, const std::uint8_t* high,
                                               const std::uint8_t* scales, int row_base,
                                               const float* x, int first_group, int last_group,

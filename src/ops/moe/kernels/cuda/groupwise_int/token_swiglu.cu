@@ -14,12 +14,17 @@ enum class TokenTraversal { Single, Token, Adaptive };
 // reduction: bit-identical). `NINFER_MOE_TOKEN_PATHS` overrides the paths-per-block split for the
 // Token traversal (e.g. 8 puts one token's whole route set in one 256-thread block so the shared x
 // is loaded once instead of twice).
-inline bool token_fast_enabled() {
-    static const bool enabled = [] {
+inline int token_fast_level() {
+    static const int level = [] {
         const char* text = std::getenv("NINFER_MOE_TOKEN_FAST");
-        return text != nullptr && text[0] != '\0' && text[0] != '0';
+        if (text == nullptr || text[0] == '\0' || text[0] == '0') { return 0; }
+        const int v = std::atoi(text);
+        return v >= 2 ? 2 : 1; // "true"/other non-numeric values fall back to level 1
     }();
-    return enabled;
+    return level;
+}
+inline bool token_fast_enabled() {
+    return token_fast_level() != 0;
 }
 inline int token_paths_override() {
     static const int value = [] {
@@ -37,7 +42,7 @@ inline int token_down_rows_override() {
 }
 
 template <class Shape, class Codec, class GateUp, bool Routed, bool Shared, bool Masked, int Paths,
-          TokenTraversal Traversal, bool Fast>
+          TokenTraversal Traversal, int Fast>
 __global__ void token_gate_up(const __nv_bfloat16* __restrict__ input, const int* __restrict__ ids,
                               GateUp weights, PackedExpertMatrix shared,
                               const int* __restrict__ mask, int member,
@@ -145,7 +150,7 @@ __global__ void token_route_sort(const int* __restrict__ ids, int* __restrict__ 
 // owns one sorted route and reads its token's x straight from global (the batch's x is a few tens
 // of KiB, so it stays in L1). No shared x: adjacent warps are usually the same expert, so their
 // gate/up row reads hit the same lines.
-template <class Shape, class Codec, class GateUp, int Paths, bool Fast>
+template <class Shape, class Codec, class GateUp, int Paths, int Fast>
 __global__ void token_gate_up_sorted(const __nv_bfloat16* __restrict__ input,
                                      const int* __restrict__ ids, const int* __restrict__ perm,
                                      GateUp weights, float* __restrict__ activation, int routes) {
@@ -244,7 +249,7 @@ __global__ void token_gate_up_shared(const __nv_bfloat16* __restrict__ input,
 }
 
 template <class Shape, class Codec, class Down, class Output, bool Routed, bool Shared,
-          bool Masked, int Rows, TokenTraversal Traversal, bool Fast>
+          bool Masked, int Rows, TokenTraversal Traversal, int Fast>
 __global__ void token_down(const int* __restrict__ ids, const float* __restrict__ coefficients,
                            Down weights, PackedExpertMatrix shared, const int* __restrict__ mask,
                            int member, const float* __restrict__ beta,
@@ -372,7 +377,7 @@ void token_launch(const Tensor& x, const RoutedSwiGLUProfile& profile, GateUp ga
             CUDA_CHECK(cudaGetLastError());
         }
     }
-    const auto gate   = [&]<class Codec, int Paths, bool Fast>() {
+    const auto gate   = [&]<class Codec, int Paths, int Fast>() {
         const dim3 grid =
             adaptive ? dim3(5 * S::intermediate)
                        : dim3(S::intermediate, x.ne[1] * ((Contributions + Paths - 1) / Paths));
@@ -390,7 +395,7 @@ void token_launch(const Tensor& x, const RoutedSwiGLUProfile& profile, GateUp ga
             CUDA_CHECK(cudaGetLastError());
         }
     };
-    const auto gate_sorted = [&]<class Codec, int Paths, bool Fast>() {
+    const auto gate_sorted = [&]<class Codec, int Paths, int Fast>() {
         const int routes = x.ne[1] * S::top_k;
         const dim3 grid(S::intermediate, (routes + Paths - 1) / Paths);
         token_gate_up_sorted<S, Codec, GateUp, Paths, Fast><<<grid, Paths * 32, 0, stream>>>(
@@ -431,6 +436,9 @@ void token_launch(const Tensor& x, const RoutedSwiGLUProfile& profile, GateUp ga
                                                                : Contributions;
             if (fast_paths == 4 && Contributions != 4) {
                 gate.template operator()<Codec, 4, true>();
+            } else if (token_fast_level() >= 2) {
+                // NINFER_MOE_TOKEN_FAST=2: depth-2 software pipeline (two quads in flight).
+                gate.template operator()<Codec, Contributions, 2>();
             } else {
                 gate.template operator()<Codec, Contributions, true>();
             }
@@ -464,7 +472,7 @@ void token_launch(const Tensor& x, const RoutedSwiGLUProfile& profile, GateUp ga
     }
 
     with_output(destination, epilogue, [&](auto output) {
-        const auto finish = [&]<class Codec, int Rows, bool Fast>() {
+        const auto finish = [&]<class Codec, int Rows, int Fast>() {
             const dim3 grid =
                 adaptive ? dim3(5 * (S::hidden / 4)) : dim3(S::hidden / Rows, x.ne[1]);
             const auto kernel = token_down<S, Codec, Down, decltype(output), Routed, Shared,

@@ -6124,3 +6124,82 @@ resolver+upload 1.2 ms/chunk（parallel 后）。要 C8 aggregate≥7k 需把 20
   `83349930 fa7111e2 9df58480 8cc31ed0 396d2a2c 1f6d7d83 83349930 83349930`，与 §165 FAST run A 一致）。
 - 本轮提交只含本文档 §168；`git diff 549efb1b9 -- src/ops/softmax_attention/qsa qsa_layer.cpp` 为空。
   exe 快照：最终仍 `build-win/apps/k3_qsa5.exe`（549efb1b9）；k3_qsa6/7/8 为已回退实验。
+
+## 170. 2026-12-20 13:10 FAST(P8) 后 MoE 续：gate_up depth-2 预取（NINFER_MOE_TOKEN_FAST=2）变慢；ncu 复测 LaunchFailed（拿不到 L1/L2 计数器）
+
+结论（本轮是 **负结果 + 工具阻塞**）：按 §167 的拆解（4k batch8：gate_up 5.88 / down 3.72 ms）继续压
+token kernels。把 FAST 的 software pipeline 从 depth-1 加深到 **depth-2**（`NINFER_MOE_TOKEN_FAST=2`，
+两个 quad 同时在飞），4k nsys：batch8 的 gate_up **6.951 ms（med 6.252）vs 基线 5.881（5.370）**，
+整个 run 同时段也偏慢（down 3.954 vs 3.722，span 19.82 vs 18.17，busy 17.62 vs 16.28 ≈ +6-9% 的
+设备/状态漂移）——扣掉漂移 gate_up 仍慢 ~10-12% → **depth-2 不采用**（FAST=1 默认与所有旧 env 不变）。
+本轮还想用 ncu 量 FAST(P8) 的 L1/L2/DRAM 和 SHARE kernel 的 L1 hit（诊断 §167 的 SHARE 失败 /
+485GB/s 的 headroom），但 ncu 两次都在 kernel replay 的 context-state 保存阶段 `LaunchFailed`
+（`cuda_context_state>> Allocation failed!` → `Failed to optimize backing store`），`slots=49152`
+与 `slots=8192` 都一样；所以本轮没有 L1 hit/DRAM% 数据。down 的 x staging / cross-token group GEMM
+没有实现（只做了推理，见 (3)）。
+
+### (1) depth-2 预取（`NINFER_MOE_TOKEN_FAST=2`）
+
+- `simt.cuh`：`dot_two_rows<Codec,K,Fast>` 的 `Fast` 从 bool 改成 int level（`0`=原 loop，`1`=§162 的
+  depth-1 预取，`2`=depth-2）；`dot_fp32_rows` 同签名（Fast!=0 仍走原 unroll；down 只用 Fast=1）。
+  `token_swiglu.cu`：`token_fast_level()` 解析 env（`"2"`→2，其它非零→1），`token_gate_up`/`token_down`/
+  dispatch lambda 的 `Fast` 模板参数都改为 int。`token_fast_enabled()` 仍= level!=0。
+- depth-2 分支：先发 `load_quad(first_group)`、`load_quad(+4)` 到 `a`/`b` 两组寄存器；`#pragma unroll`
+  的 `for (; gb < last_group; gb += 8)` 里 `consume(gb, a…)` → 预取 `gb+8` 进 `a` →（若 `gb+4<last`）
+  `consume(gb+4, b…)` → 预取 `gb+12` 进 `b`。要求 kGroups 为 8 的倍数（H=2048→32、H=2560→40 都满足）。
+  算术与 depth-1/原 loop 完全一致（同一个 `consume`，同样的 group 顺序、decode_eight、8×fmaf、
+  warp_reduce_sum）⇒ bit-exact；只改 load 的发起时机。
+- 4k C8 nsys（frozen7=13:07 build，`prof_fast2_4k`，FAST=2，52 个 batch8 round，nsys 口径）：
+  | | 基线 FAST=1（`prof_fast8_4k`，frozen4） | FAST=2（`prof_fast2_4k`，frozen7） |
+  |---|---:|---:|
+  | token_gate_up mean (med) | 5.881 (5.370) | **6.951 (6.252)** |
+  | token_down | 3.722 | 3.954 |
+  | span mean | 18.17 | 19.82 |
+  | busy mean | 16.28 | 17.62 |
+  整机漂移约 +6-9%（down 没改也 +6%），gate_up 相对再慢 ~10-12% → depth-2 不采用。可能原因：两套
+  packed/scales 寄存器 + `#pragma unroll` 让寄存器上升、occupancy 下降（未用 ncu 证实）。
+- `NINFER_MOE_TOKEN_FAST=2` 保留为可选 env；默认（unset）仍是 FAST=1 的行为。所以 **48.5-51.6 的
+  best 不变**。
+
+### (2) ncu 诊断失败
+
+- `wave_ncu.py` 已加 `MOE_EXE` 覆盖；对 frozen5（FAST P8）跑 `--ncu-kernel token_gate_up --ncu-skip 800
+  --ncu-count 1`，metrics = 16 个（gpu__time_duration、gpu__dram_throughput、sm__throughput、
+  l1tex/lts hit_rate、dram__bytes_read、lts__t_sectors_op_read、warps_active、6 个 stall 比例、
+  registers）。两次（slots 49152、8192）都: `==ERROR== LaunchFailed`，ncu 日志
+  `cuda_context_state>> Allocation failed!` / `Failed to optimize backing store` /
+  `Failed launching for LOP Counters::0`。日志文件 `C:\Users\...\Temp\nsight-compute-*.log`。
+  之前（§162，9:45）同一 recipe 能跑；之后设备/内存状态变了以后 kernel-replay 的 save/restore 起不来
+  （不是 host RAM 不足：空闲 47.6GB；也不是 slots：8192 同样失败）。
+- 因此 §167 的两个悬案（SHARE 的 x 直读 global 是否 L1 miss 变贵 / 485GB/s 与 1TB/s 的 2× 差在哪里）
+  仍然**没有计数器证据**。
+
+### (3) down 的 x 重读 / x staging（只推理，未实现）
+
+- down 当前 grid=(H/Rows=1024, tokens=8)、block 256（8 warp=8 route）：每个 block 读该 token 的 8
+  route 的 FP32 activation 各 2 KB =16 KB（`act = activation + (token*Contrib+warp)*I`），1024 个
+  row-block 重复 → 134 MB/layer。**但是** blockIdx.x 最快 → 同一 SM 上的 ~5-6 个 block 大概率是同一
+  token（同一份 16 KB），L1=128 KB，所以这些 x 读很可能 L1 hit；若如此，把 x staging 到 shared
+  不会省多少（反而 16 KB shared 会压 occupancy：100KB/16KB=6 block，与当前大致持平）。
+- 另一个观察：**down 权重有效带宽 ~473 GB/s ≈ gate_up 485 GB/s**（都按纯权重字节除时间），两者
+  都远低于 1 TB/s；若 x 重读真的是大头，down 的"权重有效带宽"不会和 gate_up 这么接近。这更像是一个
+  共同的 cap（DRAM 访问模式/占用/L2 set-aside：KV 的 51.9 MB persisting L2 只给权重剩 ~20 MB），
+  而不是 x 重读。需要 ncu 才能定论 -> (2) 被阻塞。
+- 未实现：down x staging + row-tile loop、cross-token group GEMM。
+
+### (4) 门禁（13:07 build，默认 env）
+
+- 24-id golden ✓（760 1156 682 8194 … 19 12 18）；PPL `overall 1441 0.161607 1.175399` ✓。
+- 本轮只加了 `NINFER_MOE_TOKEN_FAST=2`（默认不生效）；FAST=1 路径代码未改（模板参数 bool→int，值同）。
+  未跑 C8 4k24 outcome（无路径变更）；未跑 262k（没有新候选）。
+- strict slots65536 仍留最终。
+
+### (5) 复现 / 文件
+
+- `prof_fast2_4k`（nsys + sqlite）、`frozen7`（13:07 build）；分析 `moe_breakdown8.py`。
+- ncu: `wave_ncu.py`（MOE_EXE）、`ncu_fast_gu`、`ncu_fast_gu2`（均为 LaunchFailed，nan）。
+- 本轮 commit：`simt.cuh`（Fast→int level + depth-2 分支）、`token_swiglu.cu`（token_fast_level + int Fast
+  模板 + level2 dispatch）、本文档 §170。
+- 下一步建议：先恢复 ncu（或换别的计数器路径）量 FAST(P8) 的 DRAM% / L2 hit / stall，再决定是否值得
+  做 x staging / group GEMM；在此之前不盲改 down。另一个可试的方向是 L2 策略（KV 的 51.9MB set-aside
+  在 decode 时对权重只剩 ~20MB）——但这属于 stream 级属性（不是 ops/moe），需与 lead 协调。
