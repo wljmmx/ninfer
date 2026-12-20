@@ -6066,3 +6066,61 @@ gpu_span mean 25.68，wall 387.63 s。对比 FAST(P8)（48.5-51.6，round med 20
 用自己的 gate kernel，不带 FAST 的 prefetch/unroll 也没有 Paths=8 的 block 结构）。4k nsys 只差 4%、
 4k A/B 噪声看不出，但 262k 是决定性的：**NINFER_MOE_TOKEN_SHARE 不采用**。可能的原因：share kernel 的
 x 直读 global 在 262k 的 L2/KV 占用下 miss 更贵 + 2-warp block + 无 prefetch。8/8 ok、无错。
+
+## 168. 2026-12-20 13:10 task-7：C8 262k slots53248 边界失败（吞吐塌到 1.64k，中止）+ 三个 bit-exact QSA 尝试（active-rows / prefill-demand / indexer bf16x2 dequant）均无 aggregate 收益；C8 最佳仍 6,073 tok/s（state8/slots49152），不保留源码改动
+
+结论：本轮按 lead 指示先试 **C8 262k graph state8/slots53248/group0=1024 + §163 QSA env**，未得到
+可用结果（跑 ~3 分钟后吞吐从 8.2k 一路掉到 1.64k，最终 10m59s 时取消；无 wave，不能报 aggregate）。
+随后三个 bit-exact QSA 尝试全部 env-gated 实验后**回退**：
+1) `NINFER_QSA_DIRECT_ACTIVE_ROWS=1`（direct 分支只 pin 本 pass 的 active table rows，而不是
+   total_rows 全部 8 行；C8 4k24 的 qsa-host-prepare 首 pass 2.04→0.66 ms/layer、C1 direct 路径
+   39.59→38.31 s，确实有效且 bit-exact）——但 **C8 262k 349.51 s vs 344.74 s baseline，无 aggregate
+   收益**（host pin 不在 8 lane 的关键路径）；
+2) `NINFER_QSA_PREFILL_DEMAND=1`（width>1 prefill 强制 demand、decode width=1 留 direct 以保
+   graph capture 安全）——C8 262k **348.00 s vs 344.74 s**，无收益；
+3) `NINFER_QSA_INDEX_SCORE_FAST=1`（indexer int8→bf16 dequant 用 `__floats2bfloat162_rn` 成对写，
+   bit-exact）——C1 diag coarse score **1.515 ms/layer vs 1.49–1.51 旧值**，编译器的 dequant 已经
+   等价，无收益。
+因此 **C8 262k aggregate 最佳仍 6,073 tok/s（344.74 s，8/8，§166）**，C1 262k 最佳 7.07k（state1/
+slots65536，§163）与 7.01k（state8/slots53248/group1024，§166）；目标 C8 aggregate≥7k **未达**，
+本轮不保留任何新源码（源码回到 549efb1b9，仅文档 §168；实验 exe `k3_qsa6/7/8.exe` 已弃）。
+
+### (1) C8 slots53248 边界失败记录（`k3_c8_262k_mn64_s53248_g1024.err`）
+
+- 命令同 §166，只是 `NINFER_QSA_STREAM_SLOTS=53248;NINFER_QSA_TIER_GROUP0=1024`（exe k3_qsa5）。
+  启动 `free_after_mib=503.2`（state8 + graph capture 之前）。
+- 前期仍 8.2k；约 12:16:50（累计 ~125k tokens/lane）后吞吐掉到 1.64k 并保持；后来日志才出现
+  `DIRECT_GUARD: visible_blocks=53760 > n_slots=53248 → demand`（尾段才转 demand）。吞吐塌的时间点
+  **早于** demand 转换，且 active-rows 实验（下面）在 C8 262k 无收益，所以不能归因于 direct pin 循环；
+  更像该内存余量（503 MiB，graph capture 后更低）下 WDDM slow state / 系统内存压力。它在 10m59s 被
+  取消（`cancelled`, output 0），无完整 8/8 结果，故**不采用 C8 slots53248**；C8 在 slots49152 仍稳定
+  603 MiB fast。strict state8/slots65536（free ~263–358 MiB）依旧因同一内存门槛处于 WDDM slow state
+  （819 tok/s），**留待内存恢复后复测**；本轮没有绕过它（也不降低 kv sizing headroom / EC / 关 vision）。
+
+### (2) 三个 bit-exact QSA 尝试（均已回退，env-gated 默认不变）
+
+| 尝试 | 改动位置 | 实测 | 结论 |
+|---|---|---|---|
+| `NINFER_QSA_DIRECT_ACTIVE_ROWS=1` | qsa_layer direct 分支 pin 循环 | C8 4k24 qsa-host-prepare 首 pass 2.04→0.66 ms/layer；C1 262k direct（state8/slots53248/NO_TIER=0/group1024）39.59→38.31 s；C8 262k graph 349.51 s (8/8) vs 344.74 | 有效但 C8 无 aggregate 收益；回退 |
+| `NINFER_QSA_PREFILL_DEMAND=1` | qsa_layer：width>1 时 direct_allowed=false，decode 仍 direct | C8 262k graph 348.00 s (8/8) vs 344.74；C1 eager 因 decode 走 direct 而 41.38 s（对照组 NO_TIER=1 demand-all 37.77） | 无收益；回退 |
+| `NINFER_QSA_INDEX_SCORE_FAST=1` | indexer_score int8 Quantized 分支 bf16x2 成对写 | C1 diag deep coarse score 1.515 / partition 0.452 / finish 0.220 vs 旧 1.49-1.51 / 0.45 / 0.21；refine 1.099 | 编译器已等价，无收益；回退 |
+
+补充诊断（§163 后）deep 组成：粗 score 1.49 + partition 0.45 + finish 0.21 + refine 1.096 + select
+0.058 = **33.1 ms/chunk**（10 层）；GQA kernel **34.0 ms/chunk**（2.28 GB/layer @ ~670 GB/s）；
+resolver+upload 1.2 ms/chunk（parallel 后）。要 C8 aggregate≥7k 需把 2048-token 等效耗时从 337 ms
+降到 ≤293 ms（−13%）；单靠 indexer dequant（不降）或 1-2 ms 的 host 改动不够，需 indexer score
+跨 query-tile 复用 K（8× 冗余 K dequant/load）或 GQA 读流量共享级别的结构改动，本轮时间不够实施；
+这也解释了为何 C8 262k 停在 6.07k：deep QSA(≈72.5 ms/chunk C1 级) + 8 lane 间 host/GPU 争用。
+
+### (3) 复现 / 文件
+
+- C1 direct active-rows A/B：`k3_run.py --name k3_c1_direct_ar --exe build-win\apps\k3_qsa6.exe --extra
+  "NINFER_QSA_STREAM_SLOTS=53248;NINFER_QSA_TIER_GROUP0=1024;NINFER_QSA_NO_TIER_WINDOW_DIRECT=0;
+  NINFER_QSA_RESOLVE_PARALLEL=1;NINFER_QSA_INDEX_WINDOW=256;NINFER_QSA_REFINE_FAST=1;
+  NINFER_QSA_DIRECT_ACTIVE_ROWS=1"`（38.31 s）与去掉最后 env 的 `k3_c1_direct_noar`（39.59 s）。
+- C8 pfd：`k3_c8_262k_mn64_s49152_pfd`（348.00 s，8/8）；C8 ar：`k3_c8_262k_mn64_s49152_ar`
+  （349.51 s，8/8）；C8 s53248（中止）：`k3_c8_262k_mn64_s53248_g1024.err`；C1 scorefast diag：
+  `k3_c1_scorefast_diag.err`；C8 4k24 AR gate：`k3_gate_c8_4k24_ar.wave`（8/8，hash
+  `83349930 fa7111e2 9df58480 8cc31ed0 396d2a2c 1f6d7d83 83349930 83349930`，与 §165 FAST run A 一致）。
+- 本轮提交只含本文档 §168；`git diff 549efb1b9 -- src/ops/softmax_attention/qsa qsa_layer.cpp` 为空。
+  exe 快照：最终仍 `build-win/apps/k3_qsa5.exe`（549efb1b9）；k3_qsa6/7/8 为已回退实验。
