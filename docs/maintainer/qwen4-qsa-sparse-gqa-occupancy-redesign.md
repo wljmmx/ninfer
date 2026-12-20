@@ -7446,3 +7446,98 @@ NINFER_QUEUE_PREFILL_RATE=4000;NINFER_EXPERT_CACHE_MB=15700;NINFER_PREFILL_LANE_
   --extra "<上面 extra>;NINFER_ALLOW_BIG_PREFILL_CHUNK=1"` → `p182_c8_262k_ch3072_q8.{err,wave}`，
   对照 `p182_c8_262k_ch2048_q8.{err,wave}`。
 - 本轮无 source change（默认 2048 不变；3072 只 CLI/env）。`git` 只多本 §182。
+
+## 183. 2026-12-20 稳定性 / 间断 / TTFT 续：定位并 env-gated 修复 merge 折叠吃掉 InputReplay checkpoint 的复用 miss；console q4native 262k 调优预设（冷 5.5→1.5 s，重发 5.7→0.14 s）；WDDM free guard
+
+先看结论（工作树原 HEAD `8c585e16c`；本轮改了 6 个源文件，全部 env-gated 或只作用于 console 预设；
+详细首轮测量在 `docs/maintainer/qwen4-stability-ttft-2026-12-20.md`，日志 `.temp/stability_ttft/`）：
+
+1. **“C4/262k 同 prompt 前缀复用 miss（SharedPrefix/InputReplay 6008 不 publish）”根因找到了**：
+   不是 capture reservation / lane 调度 / PLE / vision。`request_plan.cpp` 在 **prefill merge on**
+   时的 near-tail fold（`kMergeTailFoldTokens=32`）把**唯一**的 capture group 删掉了：该 group 的
+   frontier 是 chat template 的 rewrite `recovery_frontier = prompt-7 = 6008`，role 是
+   **InputReplay(0)**，并非注释里设想的“另一个 prompt-frontier group 仍然在”。fold 之后
+   `[capture-groups] after-fold prompt=6015 merging=1 groups=0`，只剩 finish continuation
+   checkpoint `6016`，对同长度 prompt 6015 不可用 → `cache 0`、重跑冷 prefill。
+   加 `NINFER_CAPTURE_SKIP_PROBE` 诊断（本轮新增，默认不打印）后逐行证实
+   `before-fold prompt=6015 merging=1 groups=1 | f=6008 r=0,` → `after-fold ... groups=0`。
+   **重要更正**：首轮报告里 “C2/32768 能命中、C1 262k 能命中” 是因为那时合并尚未在 plan 时启用；
+   merge 一旦在 plan 时是 on，**C2 32768 也同样 miss**（21:58 `kv_20k_ch2048_regress_probe`：
+   prime 2.25 s→same 2.31 s, cached 0；before-fold/after-fold 同上面）。所以这是 merge 开启后的
+   普遍行为，不是 C4 独有。
+2. **修复 = 新 env `NINFER_PREFILL_KEEP_TAIL_CAPTURE=1`**（默认**不变**，仍 fold）：
+   request_plan 的 near-tail fold 在该 env 下跳过。实测：
+   - C4/262k console 配置（无 vision、无 spec）：prime 5.776 s → 同 prompt **0.312 s / cached 6008**
+     （`console_nospec_20k_keeptail`；对照 miss 5.85 s / cached 0）。publish 出现
+     `[capture-plan] reserved frontier=6008` + `[publish] finish frontier=6008`。
+   - C2/32768 chunk2048：prime 2.40 s → same **0.053 s / cached 6008**，grow 0.379 s / 0.091 s
+     （`kv_20k_ch2048_regress_keeptail`；同期默认 miss 2.31 s / cached 0）。
+   - 默认 fold 保留是因为它的收益是 merged-prefill 吞吐（§旧 commit 0ae54ed96 测过 4 路并发
+     -24~39%）；保留 near-tail 会让跨 capture 的 chunk 走 single-lane（`mid_capture` reject）。
+     所以：**TTFT/复用优先的 launch 开这个 env；C8 吞吐优先的 strict recipe 不要开**。C1 因为
+     merge 不开，默认不受影响。`NINFER_CAPTURE_SKIP_PROBE=1` 可随时复验（打印 capture group、
+     reserve 失败原因、start_capture 各 bail 理由、engine progress owner skip）。
+3. **`NINFER_CAPTURE_PROMPT_FRONTIER=0` 在本场景无效果**：console C4（keep-tail on）long1
+   5.776→5.762 s、repeat 0.312→0.331 s（噪声）。因为 chat template 的 InputReplay 在 6008
+   而不是 prompt_tokens，没有“prompt-frontier capture”可省。这个 env 继续当长上下文（163k，
+   注释称 TTFT 1.9 s→0.6 s）的可选开关，console 聊天场景缺省开它没必要。
+4. **console q4native 262k 冷 prefill 0.93k→~4.0k tok/s 的调优预设落地**：`tools/console/
+   lmcache_console.py` 新增 `q4native_console_tuned_env()`，仅当 artifact 名含
+   `qwen4_35b_a3b_q4native`、`max_context>=131072`、`max_concurrency==4`、
+   `.temp/qsa_stream/q4_expert_profile.bin` 存在时，用 **setdefault** 方式带上 §163/§176/k3_run
+   BASE 的 32 个 env（含 learned profile、`NINFER_PREFILL_KEEP_TAIL_CAPTURE=1`、state1、
+   STREAM_SLOTS=49152、EC15700、HOST_TIER_WINDOW=524288、RESOLVE_PARALLEL/INDEX_WINDOW/REFINE_FAST/
+   LANE_QUANTUM=8 等）；`NINFER_CONSOLE_TUNED=0` 可关，调用者已有 env 不覆盖。实测（C4/262k 无
+   vision 无 spec，chunk 4096→2048 clamp）：
+   - 调优前：short 139 TTFT 1.79 s；long 6015 **5.52–5.86 s**（0.93–1.09k tok/s）；repeat 5.74 s cache 0
+   - 调优预设 + keep-tail：short **0.345 s**；long **1.496 s**（~4.0k tok/s，1.51 s wall）；
+     repeat **0.139 s / cached 6008**；`free_after_mib` 仍是 1766 MiB（> 600）
+   - 单独 profile 没收益（long 5.87 s）；只加 QSA_RESOLVE/INDEX/REFINE 等小 env 也没收益
+     （7.02 s，free 1792 MiB）；必须整组预置。**`NINFER_QSA_NO_TIER_WINDOW_DIRECT` 必须=0**
+     （graph 配方；=1 会在 C4 startup `verify columns=1 ... synchronize failed`，§163 已记）。
+   - 该预设目前只覆盖 console 默认的 C4/262k 场景（profile 路径来自仓库 .temp，没有 profile 时
+     不套预设，保持原样）；未做其他 C 的自动选择和 `--vision`+预设的 A/B（本轮预算不足）。
+5. **WDDM free guard（env，新增）**：`src/models/common/text_arch/state/qsa_stream_runtime.cpp`
+   在现有 `[qsa-stream] ... free_after_mib` 之后读取 `NINFER_MIN_FREE_AFTER_MIB`（默认未设=关）。
+   free_after < 阈值时打印 `[wddm-guard] ...` 并给出收紧建议；再设
+   `NINFER_MIN_FREE_AFTER_MIB_STRICT=1` 则 startup 抛错退出。实测 C4：`NINFER_MIN_FREE_AFTER_MIB=
+   100000` -> 打印 warning（free 1628.5）且照常 ready；+STRICT -> ready=False，
+   `FATAL server failed during startup | WDDM free-memory guard: free_after_mib below ...`。
+   **阈值证据（含反例）**：free 155.0 → `prefill 409.5 tok/s`（本 build C1 262k，TTFT 53.7 s）；
+   §179 free 586.2 → 409 tok/s/hang；§182 free 0 → 819 tok/s；§182 C1 chunk2048 free 545.6 却是
+   6.83k（好）；本轮 C1 EC15700 free 1800 但没带完整 BASE env 只有 819 tok/s（那是 recipe 慢，
+   不是 WDDM）。**所以 600–700 只是经验 margin，不是充分/必要条件；guard 只是提醒/早停，不假装
+   能预测。** 请求前“自动收紧”未做（pools 已建不能回退；要做只能 reduce-and-restart）；
+   建议直接按 guard 提示改 env/重启。
+6. **dflash2**：本轮仍不默认开；recorded console 命令（vision+dflash2 12，C4/262k）在 warmup
+   阶段 `rc=3221225477`，去掉 dflash2 正常（详见首轮报告 §4）。只记录。
+7. **LMCache PLE 接入评估（未做代码）**：可行性中等，路径明确——`PleSlotSnapshot` 只有
+   `vector<byte> history` + `tail[2]` + `started/valid`；需要在
+   `core/tier_checkpoint_payload.h` 的 `TierCheckpointPayload` 增加一段可选 PLE sidecar
+   （建议放在 state 后，带长度/版本，旧 payload 无该字段仍可解码），`checkpoint_tier_adapter`
+   的 `to_payload/from_payload` 搬运，`CheckpointStateExport` 增加 `std::shared_ptr<const
+   PleSlotSnapshot> ple`，`export_state`/`import_state` 从 `CheckpointState::ple` 序列化/恢复，
+   `tier_open()` 对 `ple` 不再 `return nullopt`。约束：PLE snapshot 必须与导出的 state image
+   同一 checkpoint 一致；`PleSlotSnapshot.history` 是 BF16 9 列（Qwen4 约 144 KiB/slot+8B tail），
+   相对 GB 级 KV 可忽略；还要考虑 tier 命中时 binding 的 `if (!ple_snapshot) throw` 与
+   `import_slot(slot, *snapshot)` 的 lane 槽位。涉及 5 个文件、一个二进制格式版本，属中等改动，
+   必须有 24-id/PPL + 重启进程 restore 精确性门禁后才可默认；本轮只做评估，不改。
+8. **未跑**：本轮没有跑 24-id/PPL gate（只改 capture 的 env 分支、console 预设和 guard，默认模型
+   路径/数值不变）；建议 push 前按惯例跑 `k3_gates.py all`。默认路径下新增 printf only when
+   `NINFER_CAPTURE_SKIP_PROBE` set。
+
+### 复现 / 文件
+
+- 诊断：`NINFER_CAPTURE_SKIP_PROBE=1` 跑 console 或 `kv_reuse_test.py` → 看
+  `[capture-groups]` / `[capture-skip]` / `[capture-plan]` / `[capture-trace]`。
+  `console_nospec_20k_capprobe2.err`、`kv_20k_ch2048_regress_probe.err`。
+- 修复 A/B：`console_nospec_20k_keeptail`（5.78→0.312 s）、`console_nospec_20k`（miss 5.675 s）、
+  `kv_20k_ch2048_regress_keeptail`（0.053 s）、`kv_20k_ch2048_regress_probe`（默认 miss 2.31 s）。
+- console 预设：`console_nospec_20k_tunedfull2`（long 1.45 s，short 0.325 s）、
+  `console_nospec_20k_tunedfull2_keeptail`（long 1.496 s, repeat 0.139 s）；失败的 graph 配方
+  `console_nospec_20k_tunedfull`（NO_TIER_WINDOW_DIRECT=1）。
+- guard：`guard_warn.err`、`guard_strict.err`。`build_*` 日志在 `.temp/stability_ttft/`。
+- 源码：`src/models/common/text_arch/program/planning/request_plan.cpp`（env + probes）、
+  `prefill.cpp`（capture-trace）、`transactions/capture.cpp`（skip probes）、
+  `state/qsa_stream_runtime.cpp`（guard）、`runtime/engine/engine_core.h`（skip probe）、
+  `tools/console/lmcache_console.py`（console 预设）。

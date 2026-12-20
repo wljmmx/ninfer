@@ -1944,12 +1944,24 @@ private:
         request->post_capture_state = next;
         if (instance_.program->has_context_transaction()) { return; }
         if (scheduler_.progress_owner()) {
+            if (std::getenv("NINFER_CAPTURE_SKIP_PROBE") != nullptr) {
+                std::fprintf(stderr,
+                             "[capture-skip] engine: scheduler progress owner | req=%llu\n",
+                             static_cast<unsigned long long>(request->log_id()));
+                std::fflush(stderr);
+            }
             instance_.program->skip_capture(*request->sequence);
             request->capture_pending = false;
             return;
         }
         bool started = instance_.program->start_capture(*request->sequence);
         if (!started) {
+            if (std::getenv("NINFER_CAPTURE_SKIP_PROBE") != nullptr) {
+                std::fprintf(stderr,
+                             "[capture-skip] engine: start_capture returned false | req=%llu\n",
+                             static_cast<unsigned long long>(request->log_id()));
+                std::fflush(stderr);
+            }
             instance_.program->skip_capture(*request->sequence);
             request->capture_pending = false;
             return;

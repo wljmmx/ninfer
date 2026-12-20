@@ -329,6 +329,32 @@ QsaStreamRuntime::QsaStreamRuntime(std::uint32_t indexed_layers, std::uint32_t m
                          static_cast<double>(streamed_bytes) / 1048576.0,
                          static_cast<double>(free_device) / 1048576.0);
             std::fflush(stderr);
+            // NINFER_MIN_FREE_AFTER_MIB: the measured WDDM slow state (prefill ~409 tok/s with
+            // host 0.0% windows, 10-minute TTFT for a 262k batch) appears at a few hundred MiB of
+            // free VRAM; a run at 586 MiB still fell into it, and one at 155 MiB did so on the
+            // current build. 600-700 is the campaign's working margin, not a guarantee. The engine
+            // cannot give device memory back after the pools are built, so this is a guard: warn,
+            // and with NINFER_MIN_FREE_AFTER_MIB_STRICT=1 fail startup before a request stalls.
+            const char* min_free_text = std::getenv("NINFER_MIN_FREE_AFTER_MIB");
+            if (min_free_text != nullptr && *min_free_text != '\0') {
+                const double min_free = std::atof(min_free_text);
+                const double free_mib = static_cast<double>(free_device) / 1048576.0;
+                if (min_free > 0.0 && free_mib < min_free) {
+                    std::fprintf(stderr,
+                                 "[wddm-guard] free_after_mib=%.1f < NINFER_MIN_FREE_AFTER_MIB=%.1f"
+                                 " | measured slow-state range: prefill ~409 tok/s, common 0.0%% "
+                                 "host windows, many-second hang lines. Tighten the scene: "
+                                 "NINFER_EXPERT_CACHE_MB=15700, NINFER_QSA_STREAM_SLOTS=49152, "
+                                 "NINFER_STATE_IMAGE_DEVICE_SLOTS=1, or keep another CUDA process "
+                                 "off the card. NINFER_MIN_FREE_AFTER_MIB_STRICT=1 fails startup.\n",
+                                 free_mib, min_free);
+                    std::fflush(stderr);
+                    if (std::getenv("NINFER_MIN_FREE_AFTER_MIB_STRICT") != nullptr) {
+                        throw std::runtime_error(
+                            "WDDM free-memory guard: free_after_mib below NINFER_MIN_FREE_AFTER_MIB");
+                    }
+                }
+            }
         }
     }
     // KvStreamDeviceState's constructor resets its map on the default stream. Do not let graph

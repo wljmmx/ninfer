@@ -777,6 +777,75 @@ def artifact_has_proposal(path: Path) -> bool:
         return False
 
 
+# The tuned q4native 262k / C4 console scene (measured 2026-12-20).
+#
+# The console's recorded 2026-12-14 launch (q4native, max_context 262144, max_concurrency 4) prefills
+# a 6015-token prompt in 5.5-6.5 s (0.9-1.1k tok/s) with the untuned auto defaults. The same prompt
+# with the campaign's learned expert profile + tuned host/leg/prefill env set, and the C4 memory
+# geometry (1 state image, 49152 stream slots, 15700 MiB expert cache), is 1.50 s cold (4.0k tok/s)
+# and 0.14 s with cached 6008 on a repeat after the tail-capture fix; free_after_mib stayed 1.77 GiB.
+# The env list mirrors k3_run.py's BASE recipe (the 262k prefill benchmark) with the three geometry
+# values above. Only the exact artifact/context/concurrency triple is touched, only env names the
+# caller did not set, only when the learned profile exists, and NINFER_CONSOLE_TUNED=0 turns it off.
+_Q4NATIVE_C4_TUNED_ENV = (
+    ("NINFER_CPU_SPLIT_FAST", "1"),
+    ("NINFER_STATIC_PLACEMENT", "1"),
+    ("NINFER_SEAT_PRESERVE", "1"),
+    ("NINFER_EXPERT_HOST_ARENA_MB", "19000"),
+    ("NINFER_HOST_FULL_PIN", "1"),
+    ("NINFER_HOST_LEG_GRAPH", "1"),
+    ("NINFER_HOST_LEG_GRAPH_BATCH", "8"),
+    ("NINFER_PREFILL_HOST_FULL", "1"),
+    ("NINFER_PREFILL_FAST_SET", "1"),
+    ("NINFER_PREFILL_HOST_ALIAS", "1"),
+    ("NINFER_QSA_INDEX_LEAF_HOST", "0"),
+    ("NINFER_QSA_REFINE_SPLIT", "16"),
+    ("NINFER_STATE_IMAGE_DEVICE_SLOTS", "1"),
+    ("NINFER_CONTROLLER_ACTIVE_CONCURRENCY", "4"),
+    ("NINFER_QSA_STREAM_SLOTS", "49152"),
+    ("NINFER_KV_AUTO_LANE_TOKENS", "262144"),
+    ("NINFER_QSA_HOST_TIER_WINDOW", "524288"),
+    ("NINFER_QSA_TIER_DIRECT_GUARD", "1"),
+    ("NINFER_QSA_SAFE_HOST_FALLBACK", "1"),
+    ("NINFER_EXPERT_CACHE_MB", "15700"),
+    ("NINFER_QSA_TIER_GROUP0", "2048"),
+    # Graph recipes need the tier window direct off (measured startup failure otherwise); the
+    # console launch keeps CUDA graphs on for this scene.
+    ("NINFER_QSA_NO_TIER_WINDOW_DIRECT", "0"),
+    ("NINFER_PREFILL_FAST_SET_STATIC", "1"),
+    ("NINFER_ENSURE_SKIP_RESID", "1"),
+    ("NINFER_PLE_PREFETCH", "0"),
+    ("NINFER_QSA_RESOLVE_PARALLEL", "1"),
+    ("NINFER_QSA_INDEX_WINDOW", "256"),
+    ("NINFER_QSA_REFINE_FAST", "1"),
+    ("NINFER_QUEUE_PREFILL_RATE", "4000"),
+    ("NINFER_PREFILL_LANE_QUANTUM", "8"),
+    # Measured on this scene: with prefill merge on, the near-tail capture group was folded away
+    # (SharedPrefix 6008 never published) and an identical prompt re-ran the cold prefill. Keeping
+    # it turns the repeat TTFT 5.7 s -> 0.14 s (cached 6008). The cost is that the chunk crossing
+    # the capture runs single-lane instead of merged.
+    ("NINFER_PREFILL_KEEP_TAIL_CAPTURE", "1"),
+)
+
+
+def q4native_console_tuned_env(model: str, max_context: int, max_concurrency: int) -> dict:
+    """Env defaults for the measured q4native 262k C4 console scene (empty otherwise)."""
+    if os.environ.get("NINFER_CONSOLE_TUNED", "1") == "0":
+        return {}
+    if "qwen4_35b_a3b_q4native" not in Path(model).name.lower():
+        return {}
+    if max_context < 131072 or max_concurrency != 4:
+        return {}
+    profile = (Path(__file__).resolve().parents[2] / ".temp" / "qsa_stream" /
+               "q4_expert_profile.bin")
+    if not profile.is_file():
+        return {}
+    env = {"NINFER_EXPERT_PROFILE": str(profile)}
+    env.update(dict(_Q4NATIVE_C4_TUNED_ENV))
+    env["NINFER_TUNED_CONSOLE_PRESET"] = "q4native-262k-c4"
+    return env
+
+
 class Launcher:
     """Starts one ninfer-serve for the console, and only one.
 
@@ -1201,6 +1270,15 @@ class Launcher:
                         "NINFER_LMCACHE_RESTORE", "NINFER_LMCACHE_ENDPOINT",
                         "NINFER_LMCACHE_CHUNK_TOKENS"):
                 env.pop(key, None)
+            tuned = q4native_console_tuned_env(model.name, max_context, concurrency)
+            applied_tuned = [key for key in tuned if key not in env]
+            for key in applied_tuned:
+                env[key] = tuned[key]
+            if applied_tuned:
+                notes.append(
+                    "console: q4native 262k/C4 tuned preset applied ("
+                    + tuned.get("NINFER_TUNED_CONSOLE_PRESET", "tuned")
+                    + f", {len(applied_tuned)} env var(s); NINFER_CONSOLE_TUNED=0 disables)")
             if payload.get("lmcache"):
                 # Attach only when the server answers: an endpoint pointing at a dead port turns
                 # every lookup into a timeout instead of saying what is missing.

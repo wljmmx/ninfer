@@ -6,6 +6,7 @@
 #include "models/common/text_arch/execution/expert_stream.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iterator>
 #include <limits>
 #include <stdexcept>
@@ -219,12 +220,41 @@ RequestBasePlan ProgramImpl::plan_request(PreparedPromptData&& prompt,
         }
         std::sort(base->capture_groups.begin(), base->capture_groups.end(),
                   [](const auto& a, const auto& b) { return a.frontier < b.frontier; });
+        auto capture_group_probe = [&](const char* when) {
+            if (std::getenv("NINFER_CAPTURE_SKIP_PROBE") == nullptr) { return; }
+            std::fprintf(stderr, "[capture-groups] %s prompt=%u merging=%d groups=%zu", when,
+                         base->summary.prompt_tokens, merging ? 1 : 0,
+                         base->capture_groups.size());
+            for (const auto& group : base->capture_groups) {
+                std::fprintf(stderr, " | f=%u r=", group.frontier);
+                for (const auto role : group.roles) { std::fprintf(stderr, "%d,", int(role)); }
+            }
+            std::fprintf(stderr, "\n");
+            std::fflush(stderr);
+        };
+        capture_group_probe("before-fold");
+
         // Whatever produced it - a cache opportunity, a rewrite recovery frontier, a semantic
         // boundary - a capture that stops within a handful of tokens of the prompt end costs a whole
         // pass and blocks every merged pass (prefill.cpp refuses a mid-prompt stop). Fold it into the
         // prompt-frontier capture the plan already has, but only when merging is enabled: without the
         // merge the point is an ordinary cache opportunity and dropping it would only cost coverage.
-        if (merging) {
+        // The fold is what lets a merged pass carry a request that also wants a checkpoint near the
+        // prompt end; a mid-prompt capture refuses the merged pass for that chunk. Measured
+        // 2026-12-20 on the C4/262k console launch: once the controller has prefill merge on, the
+        // ONLY capture group is the InputReplay one at the template's recovery frontier (7 tokens
+        // before the prompt end, added above as rewrite->recovery_frontier), and this erase_if
+        // removes it too - the prompt is never checkpointed and an identical prompt re-runs the
+        // whole cold prefill (TTFT 5.9 s -> 5.7 s, 0 cached). The same happens on C2/32768 once
+        // merging is on at plan time (2.3 s -> 2.3 s, 0 cached; the earlier hit predates that).
+        // The default keeps the fold (merged-prefill throughput is the measured recipe); setting
+        // NINFER_PREFILL_KEEP_TAIL_CAPTURE=1 keeps the mid-prompt capture and accepts that the
+        // chunk crossing it runs single-lane. C1 (merge not enabled) is unaffected.
+        const bool keep_tail_capture = [] {
+            const char* value = std::getenv("NINFER_PREFILL_KEEP_TAIL_CAPTURE");
+            return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+        }();
+        if (merging && !keep_tail_capture) {
             const auto before = base->capture_groups.size();
             std::erase_if(base->capture_groups, [&](const auto& group) {
                 return group.frontier < base->summary.prompt_tokens &&
@@ -235,11 +265,12 @@ RequestBasePlan ProgramImpl::plan_request(PreparedPromptData&& prompt,
                              base->summary.prompt_tokens, before, base->capture_groups.size());
                 std::fflush(stderr);
             }
-        } else if (std::getenv("NINFER_PREFILL_BATCH") != nullptr) {
+        } else if (!keep_tail_capture && std::getenv("NINFER_PREFILL_BATCH") != nullptr) {
             std::fprintf(stderr, "[capture-fold] merging OFF for prompt=%u\n",
                          base->summary.prompt_tokens);
             std::fflush(stderr);
         }
+        capture_group_probe("after-fold");
     }
     // The model's request boundary: one accepted request is about to generate. This is the event the
     // freeze policy may act on (thaw_on_request, controller-owned); the call carries no decision, so

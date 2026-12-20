@@ -265,6 +265,21 @@ ProgramImpl::advance_prefill_raw(std::uint32_t lane, runtime::ExecutionTiming* f
     const bool trace  = std::getenv("NINFER_PREFILL_BATCH") != nullptr &&
                         std::getenv("NINFER_PREFILL_BATCH")[0] == 'a';
     const std::uint32_t before = trace ? prefill_remaining(lane) : 0;
+    if (std::getenv("NINFER_CAPTURE_SKIP_PROBE") != nullptr) {
+        const auto& rq = requests[lane];
+        const std::uint32_t cursor = rq.prefill ? rq.prefill->cursor : 0U;
+        const std::uint32_t prompt = rq.prefill ? rq.prefill->prompt_tokens : 0U;
+        const std::uint32_t next   = rq.next_capture < rq.capture_groups.size()
+                                         ? rq.capture_groups[rq.next_capture].frontier
+                                         : 0U;
+        std::fprintf(stderr,
+                     "[capture-trace] prefill lane=%u cursor=%u prompt=%u next=%zu/%zu "
+                     "next_frontier=%u pending=%d permit=%u\n",
+                     lane, cursor, prompt, rq.next_capture, rq.capture_groups.size(), next,
+                     rq.capture_pending ? 1 : 0,
+                     rq.permit ? rq.permit->main_frontier : 0U);
+        std::fflush(stderr);
+    }
     auto result                = advance_prefill(active_sequence(lane), requests[lane], failed_timing);
     if (trace) {
         std::fprintf(stderr, "[prefill-call] lane=%u before=%u processed=%u after=%u complete=%d\n",

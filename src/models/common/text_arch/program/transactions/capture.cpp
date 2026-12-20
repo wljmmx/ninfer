@@ -12,6 +12,13 @@ namespace {
 bool has_role(const CaptureGroup& group, runtime::CheckpointRole role) {
     return std::find(group.roles.begin(), group.roles.end(), role) != group.roles.end();
 }
+// NINFER_CAPTURE_SKIP_PROBE: say why an optional capture was NOT made. Every skip below is silent
+// unless this is set (the default path is unchanged and prints nothing); a missing checkpoint is
+// otherwise indistinguishable from a request that never asked for one.
+bool capture_skip_probe_on() noexcept {
+    static const bool on = std::getenv("NINFER_CAPTURE_SKIP_PROBE") != nullptr;
+    return on;
+}
 } // namespace
 
 CaptureReservation::~CaptureReservation() {
@@ -52,6 +59,13 @@ bool ProgramImpl::reserve_capture_destination(std::uint32_t lane, std::uint32_t 
     for (const auto role : group.roles) {
         const auto point = reserve_checkpoint();
         if (!point) {
+            if (capture_skip_probe_on()) {
+                std::fprintf(stderr,
+                             "[capture-skip] reserve_checkpoint failed | lane=%u frontier=%u "
+                             "role=%d points=%zu\n",
+                             lane, frontier, static_cast<int>(role), ticket->points.size());
+                std::fflush(stderr);
+            }
             if (role == runtime::CheckpointRole::SharedPrefix && !ticket->points.empty()) {
                 continue;
             }
@@ -64,7 +78,18 @@ bool ProgramImpl::reserve_capture_destination(std::uint32_t lane, std::uint32_t 
         ticket->host = host_context_arena->allocate(state_images->host_layout().image_bytes);
         if (ticket->host) { destination = state_store->reserve_logical_destination(); }
     }
-    if (!destination) { return false; }
+    if (!destination) {
+        if (capture_skip_probe_on()) {
+            std::fprintf(stderr,
+                         "[capture-skip] no state destination | lane=%u frontier=%u device=%u/%u "
+                         "logical=%u host_arena=%d\n",
+                         lane, frontier, state_store->device_occupied(),
+                         state_store->device_capacity(), state_store->capacity(),
+                         host_context_arena ? 1 : 0);
+            std::fflush(stderr);
+        }
+        return false;
+    }
     ticket->state = *destination;
     const auto shared =
         std::find_if(ticket->points.begin(), ticket->points.end(), [](const auto& point) {
@@ -84,6 +109,14 @@ bool ProgramImpl::reserve_capture_destination(std::uint32_t lane, std::uint32_t 
         }
         if ((main_tail_pages && !ticket->main_tail) ||
             (backend_tail_pages && !ticket->backend_tail)) {
+            if (capture_skip_probe_on()) {
+                std::fprintf(stderr,
+                             "[capture-skip] shard tail reserve failed, SharedPrefix dropped | "
+                             "lane=%u frontier=%u main_tail=%d backend_tail=%d\n",
+                             lane, frontier, ticket->main_tail ? 1 : 0,
+                             ticket->backend_tail ? 1 : 0);
+                std::fflush(stderr);
+            }
             // The private recovery point has no independent KV snapshot requirement.
             checkpoints[shared->first.index].reserved = false;
             ticket->points.erase(shared);
@@ -91,6 +124,14 @@ bool ProgramImpl::reserve_capture_destination(std::uint32_t lane, std::uint32_t 
             ticket->backend_tail.reset();
             if (ticket->points.empty()) { return false; }
         }
+    }
+    if (capture_skip_probe_on()) {
+        std::fprintf(stderr,
+                     "[capture-plan] reserved | lane=%u frontier=%u points=%zu host_state=%d "
+                     "device=%u/%u\n",
+                     lane, frontier, ticket->points.size(), ticket->host.has_value() ? 1 : 0,
+                     state_store->device_occupied(), state_store->device_capacity());
+        std::fflush(stderr);
     }
     request.capture_reservation = std::move(ticket);
     return true;
@@ -129,6 +170,14 @@ std::optional<CapturePreparation> ProgramImpl::prepare_capture(SequenceHandle ha
             return CapturePreparation{.frontier = frontier, .reserved = true};
         }
         CapturePreparation result{.frontier = frontier};
+        if (capture_skip_probe_on()) {
+            std::fprintf(stderr,
+                         "[capture-skip] prepare_capture could not reserve | lane=%u cursor=%u "
+                         "frontier=%u permit_frontier=%u device=%u/%u\n",
+                         lane, cursor, frontier, request.permit->main_frontier,
+                         state_store->device_occupied(), state_store->device_capacity());
+            std::fflush(stderr);
+        }
         if (state_store->device_occupied() == state_store->device_capacity()) {
             result.shortage.state_slots = 1;
             result.host_bytes           = state_images->host_layout().image_bytes;
@@ -160,6 +209,16 @@ std::optional<CapturePreparation> ProgramImpl::prepare_capture(SequenceHandle ha
 void ProgramImpl::prepare_capture_boundary(std::uint32_t lane) {
     while (const auto prepared = prepare_capture(sequence_handle(lane))) {
         if (prepared->reserved) { return; }
+        if (capture_skip_probe_on()) {
+            auto& request = requests[lane];
+            std::fprintf(stderr,
+                         "[capture-skip] boundary skipped frontier=%u | lane=%u cursor=%zu "
+                         "next=%zu groups=%zu\n",
+                         prepared->frontier, lane,
+                         request.prefill ? request.prefill->cursor : std::size_t{0},
+                         request.next_capture, request.capture_groups.size());
+            std::fflush(stderr);
+        }
         // Direct Native callers can omit optional saving; Engine handles admission before
         // advancing. Unavailable optional splits never change required identity boundaries.
         skip_capture(sequence_handle(lane));
@@ -193,17 +252,50 @@ bool ProgramImpl::capture_is_input(SequenceHandle handle) const {
 }
 
 bool ProgramImpl::start_capture(SequenceHandle handle) {
-    if (context_transaction_ || pending_transaction_) { return false; }
+    if (context_transaction_ || pending_transaction_) {
+        if (capture_skip_probe_on()) {
+            std::fprintf(stderr, "[capture-skip] start_capture busy transaction\n");
+            std::fflush(stderr);
+        }
+        return false;
+    }
     if (!valid_sequence(handle)) { throw std::logic_error("capture has a stale lane"); }
     const auto lane = ContractAccess::lane(handle).value;
     auto& request   = requests[lane];
     auto& state     = sequences[lane];
     if (!request.capture_pending || request.next_capture >= request.capture_groups.size()) {
+        if (capture_skip_probe_on()) {
+            std::fprintf(stderr,
+                         "[capture-skip] start_capture not pending | lane=%u pending=%d "
+                         "next=%zu groups=%zu\n",
+                         lane, request.capture_pending ? 1 : 0, request.next_capture,
+                         request.capture_groups.size());
+            std::fflush(stderr);
+        }
         return false;
     }
-    if (state.state.fork_pending || state.state.read != state.state.write) { return false; }
+    if (state.state.fork_pending || state.state.read != state.state.write) {
+        if (capture_skip_probe_on()) {
+            std::fprintf(stderr,
+                         "[capture-skip] start_capture state busy/aliased | lane=%u fork_pending=%d "
+                         "read_eq_write=%d\n",
+                         lane, state.state.fork_pending ? 1 : 0,
+                         state.state.read == state.state.write ? 1 : 0);
+            std::fflush(stderr);
+        }
+        return false;
+    }
     const auto frontier = request.capture_groups[request.next_capture].frontier;
-    if (frontier != state.text_kv_valid || !state.tail_hidden_valid) { return false; }
+    if (frontier != state.text_kv_valid || !state.tail_hidden_valid) {
+        if (capture_skip_probe_on()) {
+            std::fprintf(stderr,
+                         "[capture-skip] start_capture frontier mismatch | lane=%u frontier=%u "
+                         "text_kv_valid=%u tail_hidden_valid=%d\n",
+                         lane, frontier, state.text_kv_valid, state.tail_hidden_valid ? 1 : 0);
+            std::fflush(stderr);
+        }
+        return false;
+    }
     // appendix FO: a SharedPrefix checkpoint is made by forking the WHOLE prompt into a fresh
     // address, so it needs every prefix page resident. On a long prompt the eviction contract has
     // already given those pages back, so the capture cannot be made at all: decline it through the
@@ -224,10 +316,26 @@ bool ProgramImpl::start_capture(SequenceHandle handle) {
         backend_kv_addresses->active_prefix_view_forkable(*state.kv->backend,
                                                           backend_kv_valid(state));
     if (shared_prefix && (!text_forkable || !backend_forkable)) {
+        if (capture_skip_probe_on()) {
+            std::fprintf(stderr,
+                         "[capture-skip] start_capture not forkable | lane=%u frontier=%u "
+                         "text=%d backend=%d\n",
+                         lane, frontier, text_forkable ? 1 : 0, backend_forkable ? 1 : 0);
+            std::fflush(stderr);
+        }
         skip_capture(handle);
         return false;
     }
-    if (!reserve_capture_destination(lane, frontier)) { return false; }
+    if (!reserve_capture_destination(lane, frontier)) {
+        if (capture_skip_probe_on()) {
+            std::fprintf(stderr,
+                         "[capture-skip] start_capture destination reserve failed | lane=%u "
+                         "frontier=%u\n",
+                         lane, frontier);
+            std::fflush(stderr);
+        }
+        return false;
+    }
     auto ticket = std::move(request.capture_reservation);
     ContextTransaction tx;
     tx.kind           = ContextOperationKind::Capture;
