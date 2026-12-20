@@ -1,5 +1,37 @@
 # Qwen4 q4native Strata 4f07a6b18 alignment plan (2026-12-19)
 
+## Status — 2026-12-20 23:40 final release
+
+- **Released**: `R:\infer-a3b-release-20261220` packaged from commit `ffb7b45e4` (clean tree;
+  `ninja` re-check `no work to do`); programs `ninfer.exe` / `ninfer-serve.exe` / `ninfer_bench.exe`
+  + runtime DLLs, `console/`, `docs/`, `profiles\q4_expert_profile.bin`, `manifest.json`,
+  `SHA256SUMS.txt`. Old `R:\infer-a3b-release-20261217` retained. Gate-only binary
+  `build-win\apps\ninfer-perplexity.exe` is from the same build/commit.
+- **Gates (clean env)**: 24-id golden
+  `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`;
+  PPL `overall 1441 0.161607 1.175399`; canonical short bench (run2)
+  pp4096 **12120.58 ± 74.80**, tg128 **181.93 ± 0.63** (run1 12173.41 / 181.85; reference
+  11,939.84 / 182.10). Strict-recipe 4k gates: C1 4k64 `839c71ae` (pool), C8 4k24 8/8 with
+  hashes all in the §154/§161/§163 outcome pool. Unit `controller recipe: ok`, `kv_checkpoint ALL OK`.
+- **Recipe gate** (`NINFER_CONTROLLER_RECIPE=1` + `NINFER_EXPERT_PROFILE` only): auto C1/C2/C4/C8
+  4k smokes 1/1, 2/2, 4/4, 8/8 (`finish=length`); `/control/state.recipe` showed
+  `q4native-262k-c1/c2/c4/c8`, the expected `startup_env_defaults` (C8 = EC15300/slots49152/state8/
+  chunk4096/ALLOW_BIG/keep_tail=0), live Q 1/8/8/8 and `restart_required=[]` at startup.
+  C1 three-mode round-trip auto→performance→stable→auto: all POST 200, hashes all `83349930`;
+  restart_required `[]` → `[KEEP_TAIL_CAPTURE]` → `[EC, STREAM_SLOTS, HOST_TIER_WINDOW, ALLOW_BIG,
+  PREFILL_CHUNK(option)]` → `[]`; live Q 1, turns 3→8→1→3. Free after: 921.8 / 741.6 / 697.9 /
+  816.8 MiB (C1/C2/C4/C8 auto).
+- **262k performance snapshot** (reference, §184/§187 env-injected; not re-run under the gate on
+  final HEAD): C1 prefill 7550, decode 133.6–137.2 vs Strata no-spec 123.8; C2 7455 / decode-lane
+  88.3; C4 7170 / wall 150.06 / free 734.4; C8 6625 / wall 324.4 / free 844.2 / decode-lane
+  31–32 (post-reboot no-FAST; pre-reboot FAST 48–51). Real Strata no-spec reference (C1/C2/C4/C8)
+  and full tables are in the 2026-12-20 release notes.
+- **Known limits / remaining**: C8 loop T2 unsupported; streamed 262k QSA tier restore unsupported
+  (`NINFER_TIER_PLE` default off, non-streamed C2/32768 restore OK, LMCache `CachedCheckpoint` PLE
+  fields missing); DFlash2 console crash; WDDM free <500 slow (guard 600 warn, prefer 600–700);
+  C1 chunk>4096 degrades; C8 chunk4096 requires EC15300. Not done: gate-level long 262k throughput
+  re-measure, stable long-sequence benchmark, C4 performance independent 262k A/B, C8 loop T2.
+
 This is the active implementation plan for the 24 GB RTX 4090 Qwen4-35B-A3B q4native work.
 Strata reference checkout: `H:/TeleAgentWorks/.temp/strata-official` at `4f07a6b18`
 (2026-12-16, 0.2.33, 2781 commits after the previous 0.1.71 snapshot). The detailed audit is in
@@ -32,7 +64,8 @@ Milestone 23:56:
   `NINFER_QSA_INDEX_LEAF_HOST=0`.
 - best decode: static learned profile + CPU_SPLIT_FAST ≈58 tok/s.
 - graph-doorbell prototype: token-exact after bd8abf131 but 54.7 vs 61.5 baseline, no gain.
-- release is not updated.
+- release updated 2026-12-20 (`R:\infer-a3b-release-20261220`, commit `ffb7b45e4`); previous
+  `R:\infer-a3b-release-20261217` retained.
 
 ## Root cause of the gap (Strata source facts)
 
@@ -117,7 +150,8 @@ Milestone 23:56:
   coalesced QKPV for rk4v4. Do not directly apply INT8 kernels.
 
 ### Final
-- 24-id/PPL gates, controller auto/performance/stable/loop unchanged, VRAM safety, release.
+- Done 2026-12-20: 24-id/PPL gates, controller auto/performance/stable/loop unchanged, VRAM safety,
+  release `R:\infer-a3b-release-20261220` (see the status block at the top; open limits remain).
 
 ## Immediate measurement recipe (baseline, prototype envs OFF)
 

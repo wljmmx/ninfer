@@ -8048,3 +8048,44 @@ DiskKvTier（`NINFER_KV_TIER_DIR`）双进程 store→restore 测试。得三件
   `[tierple] restored content equal: True`。日志 `tier_tier_store.err` / `tier_tier_restore.err`
   / `tier_tier_off.err`（TAG 前缀由 `--tag` 定）；hash probe 与 qsa readback 行见上。
   附带：`NINFER_TIER_HASH_PROBE` 同时覆盖 store 与 load 的 KV/StateImage/QSA tail/QSA index/PLE。
+
+## 191. 2026-12-20 23:40 release-final：clean 构建校验 + 全部门禁 + recipe gate 4k smoke + `R:\infer-a3b-release-20261220`
+
+构建（`ffb7b45e4`，worktree clean）：`cmake --build build-win --target ninfer ninfer-serve
+ninfer-perplexity ninfer_bench ninfer_controller_recipe_test ninfer_kv_checkpoint_test`（vcvars64）
+只重链了 `bench\ninfer_bench.exe`（旧 exe 为 12/18，已过期；重链后 462,736,896 B）；再跑
+`ninja: no work to do`；最新源文件 15:21:04Z < `ninfer.exe` 15:21:26Z。sha256：
+`ninfer.exe` cb087ce2…0128973，`ninfer-serve.exe` a05b6424…aa38141b，`ninfer_bench.exe`
+bfff009b…ecf24eaf，gate-only `ninfer-perplexity.exe` 5841777e…78ac6c44。
+
+门禁（全部过 `bench_mutex`，clean `NINFER_*` env）：
+- 24-id golden `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`
+  （`.temp/release_final/gate_cleanenv_24id.log`）；PPL `overall 1441 0.161607 1.175399`。
+- canonical short bench（`ninfer_bench --weights q4native -p 4096 -n 128 --kv-dtype fp8 --max-ctx 8192 -r 3 --warmup 1`）：
+  run1 pp4096 12173.41 ± 38.62 / tg128 181.85 ± 0.37；**run2 报告值 12120.58 ± 74.80 / 181.93 ± 0.63**
+  （参考基线 11,939.84 / 182.10；实测记录，不强行旧值）。
+- strict recipe graph outcomes（k3_run BASE + §163 extra + 新 decode envs + `STATE_IMAGE_DEVICE_SLOTS=1`）：
+  C1 4k64 1/1，hash **839c71ae**（历史 4bc1b213/839c71ae 池），wall 1.02 s，free 569.3；
+  C8 4k24 8/8，hash `83349930 fa7111e2 47bdc748 8cc31ed0 396d2a2c 1f6d7d83 83349930 83349930`，
+  wall 5.46 s，free 535.2（全部在 §154/§161/§163 pool）。
+- 单测：`ninfer_controller_recipe_test` → `controller recipe: ok`；`ninfer_kv_checkpoint_test` → `ALL OK`。
+
+Recipe gate（仅 `NINFER_CONTROLLER_RECIPE=1` + `NINFER_EXPERT_PROFILE` 数据路径；`.temp/controller_recipe/final_*`）：
+auto 4k smoke C1 1/1 24tok hash 83349930，C2 2/2，C4 4/4，C8 8/8（后三者 8 tok，finish=length）；
+ready 9.08/8.59/9.59/12.10 s，free_after 921.8/741.6/697.9/816.8 MiB；startup profile
+`q4native-262k-c1/c2/c4/c8`、`startup_env_defaults` 33/36/36/36 项（C8 = EC15300/slots49152/state8/
+chunk4096/ALLOW_BIG=1/keep_tail=0）、live Q 1/8/8/8，`restart_required=[]`，all POST 200。
+C1 三档往返 auto→performance→stable→auto：POST 全 200，wave 全 1/1 24tok hash 83349930；live Q 1，
+turns 3→8→1→3，order mixed-batch→mixed-batch-aggressive→serial-decode-first→mixed-batch，freeze
+4→0→4→4，restart_required `[]` → `[KEEP_TAIL_CAPTURE]` → `[EC, STREAM_SLOTS, HOST_TIER_WINDOW,
+ALLOW_BIG, PREFILL_CHUNK(option)]` → `[]`。后三波 cache hit（cached 1249），wall 不作吞吐比较。
+
+Release：`R:\infer-a3b-release-20261220`（三程序 + 运行时 DLL + console/ + docs/（release notes /
+canonical-benchmark）+ `profiles\q4_expert_profile.bin`（122,880 B，sha256 d50b58d5…6146）+
+`manifest.json` + `SHA256SUMS.txt`）；旧 `R:\infer-a3b-release-20261217` 保留未动。
+262k 数字仍引用 §184/§187 的 env-injection 测量（未在 gate 下于本 final build 重跑）：C1 133.6–137.2
+decode / 7550 prefill vs Strata no-spec 123.8；C2 7455；C4 7170 / wall 150.06 / free 734.4；
+C8 6625 / wall 324.4 / free 844.2；C8 per-lane decode 31–32（post-reboot 无 FAST；pre-reboot FAST 48–51）。
+真实 Strata no-spec 对照（C1–C8）与全部限制见 `docs/maintainer/qwen4-a3b-release-notes.md` 2026-12-20 节。
+证据（ignored）：`.temp/release_final/{build_final*.log,build_freshness.log,gate_*.log,
+bench_canonical_run*.log,recipe_*}`，`.temp/controller_recipe/final_*`。
