@@ -7163,3 +7163,69 @@ NCX grouped_i8 的提速核心不是把 mma 换 s8，而是 **weights-in-registe
 `_fma_rt*.err`、`p0_gate_24id_int8.log`、`p0_gate_g64_int8.wave`、`p0_gate_ppl` 结果（stdout）。
 exe：`build-win/apps/ninfer-serve.exe`（本 commit 的 split 支持版本）。
 本 commit：`grouped_gate_up_i8_tile.cuh` + `grouped_swiglu.cu` 的 split 支持 + 本文档。
+
+## 179 addendum（c8-sched，2026-12-20 17:52）：重启后 device baseline 门槛 + adjusted recipe 的 C8 262k clean Q=8 vs Q=1 A/B
+
+结论：重启后 **§166 recipe（state8/slots49152/EC16000）在 `free_after_mib` 只有 252–264 MiB
+（连试 5 次）→ WDDM slow state（409–411 tok/s，`host 0.0%` 卡顿），无法得到 clean 数字**；
+`NINFER_QSA_STREAM_SLOTS=49152` + `NINFER_EXPERT_CACHE_MB=15700`（其余 §166/env 完全不变）
+把 free_after 抬到 588.2 (Q=8) / 773.8 (Q=1) 且两者均无 `host 0.0%` / 409 tok/s 行（clean）：
+**Q=8 347.55 s / 6,024 tok/s，8/8，TTFT 312.4–346.6 s；同 recipe Q=1 371.62 s / 5,634 tok/s，
+8/8，TTFT 365.8–369.4 s → Q=8 相对 Q=1：wall −24.07 s（−6.48%），aggregate +390（+6.9%）**。
+该绝对数不能直接跟 §166 的 6,073 比（EC 改了、重启后 device baseline 也漂移）；相对增益与
+重启前 342.83→323.39（−5.7% / +6.0%）一致。**默认 Q=1 不变，源码未改，本轮只写文档。**
+
+### (1) 重启后的 device 内存门槛（为何不能直接跑 §166 recipe）
+
+- `build-win/apps/ninfer-serve.exe` 17:15:23 build（HEAD fbaee1042，含 a8e3288b5），快照
+  `build-win/apps/k3_qsa13.exe`（sha256 `E3499FEB…77533`）。§166 recipe + Q=8、state8/slots49152/
+  EC16000：`[qsa-stream] streamed_device_mib=1890.6 free_after_mib=252.2 / 264.1 / 263.7 / 258.2 /
+  260.8`（5 次探测，`k3_c8_262k_q8_r2_*.err`）；首个完整启动即 409–411 tok/s、`host 0.0%` 的
+  WDDM slow state，已中止。后来一次同 recipe 探到 free=459.4（`…ec16000_r2c_0.err`），仍 <500。
+- 同期其他 agent 的 4k/C1 跑都改用了 `NINFER_STATE_IMAGE_DEVICE_SLOTS=1`（`anchor_slots=1`，
+  `state_images=64 MiB`，`free_after=530–646`）；我们是 state8 → `state_images=515.2 MiB`
+  （+451 MiB）。`[kv-plan]` 的 `device cap=17901 MiB / expert_pool=15977 / kv_pages=1156` 与重启前
+  fast run 相同、`streamed_device_mib=1890.6` 也相同 → **不是新 build 多分配**，是重启后 device
+  baseline 比 14:xx 高约 250–300 MiB（当时 state8 free_after 510–603）。`state1` 的 C1 基线
+  35.60 s/7.34k 是 8 lane 不静默串行的另一 recipe，不能拿来替代 state8。
+- 内存调节探测：`slots36864/EC16000` → free_after 424.9 / 463.4（<500，拒绝）；`slots49152/
+  EC15700` → 588.2 / 773.8（健康，采用）。strict `slots65536` 在当前 EC16000/slots49152 已只有
+  459.4 的基础上还要再少 ~340 MiB（10×16384 slots×2176 B）→ 更低，**未跑**（strict 仍留后）。
+- 注意：free_after≥500 不是 WDDM slow state 的充分条件：一次 Q=1 EC15700 free_after=586.2
+  仍以 409 tok/s/`host 0.0%` 跑了 619.65 s（`k3_c8_262k_q1_ec15700_r2_0`，**invalid**）；
+  用只检查日志无 `host 0.0%`、无 `prefill 409 tok/s (2,048 tok)` 且 free_after≥500 的 retry
+  包装（`.temp/c8sched/run_clean_retry2.py`，20 s gap）重试得到 clean 371.62 s。
+
+### (2) adjusted recipe 的 clean A/B（同 exe、同 env 除 quantum）
+
+Recipe = §166 C8 262k graph recipe（state8/slots49152/group0=2048/RESOLVE_PARALLEL=1/
+INDEX_WINDOW=256/REFINE_FAST=1/QUEUE_PREFILL_RATE=4000）+ `NINFER_EXPERT_CACHE_MB=15700`
+（`[ctl] expert pool dial attached at 15641 MiB`，比 15977 少 336 MiB）+（Q=8 arm）
+`NINFER_PREFILL_LANE_QUANTUM=8`。Q=1 arm 不加 quantum。
+
+| arm | Q | wall s | aggregate tok/s | TTFT min–max s | free_after MiB | 8/8 |
+|---|---:|---:|---:|---:|---:|---|
+| `k3_c8_262k_q8_ec15700_r2_0` | 8 | 347.55 | 6,024 | 312.4–346.6 | 588.2 | 8 |
+| `k3_c8_262k_q1_ec15700_r2b_0` | 1 | 371.62 | 5,634 | 365.8–369.4 | 773.8 | 8 |
+| 相对 | — | **−24.07 (−6.48%)** | **+390 (+6.9%)** | — | — | — |
+
+- 两条日志均无 `host 0.0%`/409 tok/s 行、无 error/CUDA 报错；token 数 2,093,674 一致。
+  Q=8 arm 的 throughput 桶从 ~7.3k 随 context 缓降到尾段 5.3–5.7k；Q=1 arm 尾段 4.5–4.9k。
+- 对比：重启前（EC16000/free 510–603）同 Q 对比是 342.83→323.39 s（−5.7% / +6.0%）；本轮
+  EC15700 的绝对 tok/s 比 §166 的 6,073 低约 0.8%（6024），但 **Q=8 相对 Q=1 的增益仍在
+  +6.9%（aggregate）**，说明 quantum 收益不依赖 EC=16000。仍未达 7k（需 §172 的 GDN/FFN 级
+  改动继续叠加）。
+
+### (3) 复现 / 文件
+
+- clean A/B（bench_mutex 串行，exe `build-win/apps/k3_qsa13.exe`）：
+  `python .temp/c8sched/run_clean_retry2.py k3_c8_262k_q8_ec15700_r2 build-win/apps/k3_qsa13.exe
+  "NINFER_QSA_NO_TIER_WINDOW_DIRECT=0;NINFER_QSA_STREAM_SLOTS=49152;NINFER_QSA_TIER_GROUP0=2048;
+  NINFER_QSA_RESOLVE_PARALLEL=1;NINFER_QSA_INDEX_WINDOW=256;NINFER_QSA_REFINE_FAST=1;
+  NINFER_QUEUE_PREFILL_RATE=4000;NINFER_EXPERT_CACHE_MB=15700;NINFER_PREFILL_LANE_QUANTUM=8" 500 3`
+  （Q=1 arm 去掉最后一项）。日志 `k3_c8_262k_q8_ec15700_r2_0.{err,wave}`、
+  `k3_c8_262k_q1_ec15700_r2b_0.{err,wave}`；失效/探测：`k3_c8_262k_q8_r2_*.err`（free 252–264）、
+  `k3_c8_262k_q8_ec16000_r2c_0.err`（free 459.4）、`k3_c8_262k_q8_s36864_r2_{0,1}.err`（424.9/463.4）、
+  `k3_c8_262k_q1_ec15700_r2_0.err`（free 586.2 但 slow state，invalid）。
+- 本轮无 source change（默认 Q=1 不变；源码 HEAD fbaee1042）；文档本节为 §179 addendum。
+  未做：strict slots65536（free 不够）、EC16000 的 clean Q=8/Q=1（free_after <500）。
