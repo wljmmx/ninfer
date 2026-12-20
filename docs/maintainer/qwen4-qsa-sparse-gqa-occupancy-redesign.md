@@ -7130,6 +7130,7 @@ profile = Q4_G64_FP16 split gate/up + Q5_G64_FP16 down，`GateUp::kSplit` 恒真
 | LDM RowTiles=4 + launch_bounds(256,2) | 1.389 |
 | LDM RowTiles=2 + launch_bounds(256,2) | 1.371 |
 | 把 sg*a 预乘 + fmaf 折叠 | 1.379 (RT2) / 1.438 (RT4)（噪声内，无收益） |
+| 把激活 B 的 ldmatrix 提到 `t4` 循环外（每 g 2 次 x2，原 8 次；REG 176→161） | 1.478–1.519（同窗口 q4 1.31；仍慢 ~13%，无实质收益；已回退） |
 
 资源占用（`cuobjdump --dump-resource-usage`，h2048 split indexed 实例）：Q4 bf16
 `grouped_q4_gate_up<…,8,64,2,Any>` **REG 80**（可 3 blocks/SM）；int8 LDM RowTiles=4 **REG 176**
