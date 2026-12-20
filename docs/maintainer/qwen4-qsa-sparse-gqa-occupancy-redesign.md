@@ -6696,3 +6696,66 @@ gate_up median 97 µs / p90 284 / max 787，fast ~66 µs 的众数 + 慢尾）�
   scratch（需要 workspace + 搬运；单次 1.1MB 的 PCIe 拷贝 ~50 µs 与直接读差不多，要能 overlap 才有收益）；
   (c) 或减少 host 命中（placement 静态划分本身是 "冷 expert 放 host" 的策略——可以用 route 统计重新
   选 hot set）。
+
+## 175. 2026-12-20 14:35 追 host-alias 读（task-9 的 +52 µs/route）：`NINFER_EXPERT_CACHE_MB` 17000/18000/19000 A/B —— **17000 在 slots49152 下把 free_after 吃成 0 → WDDM 抖动（11.4 s）；降到 slots16384 才放得下但无稳定收益** → EC 路线不采用
+
+结论：把 device expert cache 从 16000 往上加，确实把 host expert 数从 79/stream 降到 68/stream
+（-14%，host slots 9480→8160），但 **17000 在 slots49152 下 `free_after_mib=0.0` → 直接 WDDM
+抖动，wall 7.13→11.42 s**；把 QSA slots 从 49152 降到 16384 腾出内存后才放得下（free 316 MB），
+3 次 full-batch run = 5.59/6.22/6.68 s vs 同 slots 基线（16000）6.48/6.26 s → **均值差在噪声内，
+gpu_span 反而 17.4 vs 17.0 ms**。18000/19000 在 s16384 下必然为负 free（每 +1000MB 吃 ~1015MB），
+没跑。**EC 路线不采用**（无生产代码改动）。要吃这 2 ms 需要改 placement/hot-set（见 (4)）或 host→device
+scratch 拷贝，超出 ops/moe scope，交 lead。
+
+### (1) 4k C8 FAST(P8) A/B（frozen10=14:07 exe；FULL_PIN/STATIC_PLACEMENT/SEAT_PRESERVE 等严格 recipe 都在）
+
+| run | EC MB | slots | wall s | [tphase]窗口 | round med | gpu_span mean | free_after MiB | pool / host slots | 备注 |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---|
+| ec_16000_1 | 16000 | 49152 | 6.82 | 16 | 20.47 | 18.87 | 639.1 | 21240 / 9480 | 基线 |
+| ec_16500_1 | 16500 | 49152 | 7.16 | **31**（小batch） | 12.24 | 13.93 | 135.1 | 21960 / 8760 | 小 batch，不可比 |
+| ec_17000_1 | 17000 | 49152 | **11.42** | 15 | 36.82 | 33.23 | **0.0** | 22560 / 8160 | **放不下 → WDDM 抖动** |
+| ec_16000_s16k_1 | 16000 | 16384 | 6.48 | 15 | 17.51 | 17.56 | 1331.0 | 21240 / 9480 | |
+| ec_17000_s16k_1 | 17000 | 16384 | **5.59** | 16 | 13.40 | 13.88 | 316.2 | 22560 / 8160 | 好 run |
+| ec_16000_s16k_2 | 16000 | 16384 | 7.42 | **31**（小batch） | 14.91 | 14.45 | — | | 小 batch |
+| ec_17000_s16k_2 | 17000 | 16384 | 6.22 | 16 | 20.45 | 18.15 | | | |
+| ec_16000_s16k_3 | 16000 | 16384 | 6.26 | 16 | 16.12 | 16.41 | | | |
+| ec_17000_s16k_3 | 17000 | 16384 | 6.68 | 16 | 18.77 | 20.27 | | | |
+
+- full-batch（≤20 窗口）对比：基线 EC16000 s16k：6.48/6.26（mean 6.37，span 16.99）；
+  EC17000 s16k：5.59/6.22/6.68（mean 6.16，span 17.43）→ **无一致收益**（5.59 是幸运 run；后续两次比
+  基线慢）。host 数只降 14% → 按 §173 的 2 ms/round host 成本估只省 ~0.3 ms，本来就在噪声内。
+- `free_after_mib` 来自 `[qsa-stream] streamed_device_mib=... free_after_mib=...`；`pool/host slots` 来自
+  `[pivot] streams=40 pool=... host=...`（120 streams → EC16000 177 device+79 host/stream；
+  EC17000 188+68）。`[ctl] ... pool=16986MiB` 随之变。
+- `NINFER_EXPERT_CACHE_MB=18000/19000`（s16384）按 +1000MB→−1015MB free 推算会 < 0，未跑（跑了也只
+  是 WDDM 抖动，像 ec_17000_1）。
+- 结论：**加 EC 不可行**（要 fit 必须压 slots 到 16384；即使 fit 收益也在噪声内）。
+- 无生产改动 → 没跑 24-id/PPL/4k64/C8 outcome 门禁；strict slots65536 未动（若 EC17000+slots65536
+  更放不下）。
+
+### (2) 为什么会这样（对照 §173）
+
+- 17000 时 host expert 只有 -14%（79→68/stream）——假设 host 命中率随 host 池大小线性变，省下的 host
+  读成本只有 0.14×~2 ms ≈ 0.3 ms/round，跟实测（噪声 ±1 ms）一致。
+- host expert 是由 static placement 按 profile 选的"冷" expert；要大幅削减 host 命中需要 **换 hot set**
+  （按实际 decode 路由统计重选谁能进 device pool）或 **把 host 路由的图拷到 device scratch**——都动
+  expert_stream / host_expert_residency，本轮没改（要 lead 协调）。
+- 另一个已量到的方向（§173）：单 host route 的成本在其被读时 ~52 µs；如果能提高 host 读的 MLP
+  （现在 Fast depth1；可以只在 host route 上用更深预取）或许能把 21 GB/s 再拉高，但没做。
+
+### (3) 复现 / 文件
+
+- `wave_plain.py --name ec_<EC>_s16k_<n> ... --exe .temp/moekern/frozen10/ninfer-serve.exe --env
+  NINFER_QSA_STREAM_SLOTS=16384 --env NINFER_TOKEN_PHASE=1 --env NINFER_STAGE_TIMING=1 --env
+  NINFER_MOE_TOKEN_FAST=1 [--env NINFER_EXPERT_CACHE_MB=17000]`；logs `.temp/moekern/ec_*`。
+- placement/内存日志：`.err` 里 `[pivot]` / `[qsa-stream] free_after_mib` / `[ctl] host tier`。
+- 无 source change / 无 commit 源文件；本文档 §175。
+
+### (4) 建议下一步（需 lead 协调，动 expert_stream / host_expert_residency）
+
+1. route 统计重选 hot set：用 NINFER_ROUTE_STATS（或 decode 路由直方图）拿每层 expert 命中频率 → 把最热
+   的 host expert 与最冷的 device expert 交换（static placement 的 hot set 重排）；预期能把 host 命中
+   压到接近 0，省 ~2 ms/round（10%）。
+2. 或把 host 路由图在 decode 前拷进 device scratch（1.1MB PCIe copy ~50 µs，与直读同量级，要 overlap
+   到别的工作上才有收益）。
+3. 或给 host 路由做更深预取/加大 host 读 MLP（ops/moe 内可试，先 microbench 量 52 µs 能不能降）。
