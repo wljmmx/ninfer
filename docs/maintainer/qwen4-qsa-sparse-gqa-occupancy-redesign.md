@@ -8186,3 +8186,105 @@ paged KV / StateImage / QSA tail 里，tier 之前没有 → 这次作为**可�
 `.temp/stability_ttft/build_stream_tier.log`。
 未做/缺口：真实 LMCache `CachedCheckpoint` PLE/QSA 字段（下一节）；1m streamed tier 未测；
 非对齐 frontier 未测；更长的 greedy hash 未跑。
+
+## 194. 2026-12-21 00:25 loop-parity：逐请求 `loop_passes`（1/N）与 `loop_key` 全链路缓存隔离落地；实测暴露 **T2 checkpoint 只带 pass0** 与 **extra-pass state 未按请求清零** 两个 release blocker；T≥2 prefix reuse 加 fail-safe
+
+### 做了什么
+
+- **逐请求 loop 控制（serve）**：`/v1/chat/completions`、`/v1/responses`、`/v1/messages` 均解析
+  top-level `loop_passes`（整数 1=stock bypass，N=loaded depth）、`loop_cd_omega`（有限浮点）、
+  `loop_cd_thinking`（bool）；SDK 的 `extra_body` 由客户端 SDK 展平为 top-level，本实现不接受
+  嵌套 `extra_body`。非法类型/范围 → 400（`invalid_loop_passes` / `invalid_loop_cd_omega` /
+  `invalid_loop_cd_thinking`）；无 adapter 时仅 `loop_passes=1` 合法，`2` → 400；adapter loaded
+  但值既非 1 也非 loaded depth → 400。parser 在 `request_validation.cpp::parse_loop_controls`，
+  字段在 `GenerationRequest::loop`，三个 protocol parser 各调用一次。
+- **串行/独占 gate（GenerationService）**：adapter loaded 后，每个请求持共享 lease；显式
+  `loop_passes` 的请求先等 active==0，再独占 `loop_set_bypass(target)`，从 `engine_->prepare`
+  之前一直持有到 `PreparedRequest` 销毁（请求结束/失败），然后恢复控制面默认 bypass；期间新
+  请求排队（不返回 429、不混合 batch）。无显式字段的请求仍并发共享控制面当前模式（C1/C8
+  `loop_adapter_bypass()` 语义不变）。`/control/loop` 仍可用：`set_loop_passes/bypass`
+  现在也拿独占 lease（等在途请求 drain 后生效，不会半切换）。无 adapter 时不取 lease、不改
+  任何行为。`NINFER_LOOP_PROBE=1` 打 `[loop] request mode ... loop_key=...` 与 gate 日志。
+- **loop_key 对齐 Strata**：用已移植的 `loop::loop_cache_key_for(loaded, active_passes,
+  cd_omega, cd_thinking, think_start_id, think_end_id)`（T=1→1，T≥2→FNV hash ≥2，unloaded→0）。
+  serve 在 lease 内按请求有效值算 key，经 `ExecutionOptions/ResolvedExecutionOptions::loop_key`
+  传到 `RequestBasePlanImpl::loop_key`（非 serve 调用从全局 adapter/bypass 推导同值）。
+- **全链路缓存 key 隔离**：`PrefixShortlistKey` 增 64-bit `loop_key`（不再只靠 8-bit
+  identity_tag 拼位）；全部构造/比较/回收点更新（request_plan capture_group、
+  program.cpp prefix_shortlist_key、checkpoint_key、checkpoints.cpp、source.cpp
+  checkpoint_matches、capture/pause/reclaim、tier prefix note v2 向后读 v1）。
+  `kv_tier.h` 增 `kv_hash_tokens_loop`（loop_key=0 与原 hash 逐字节相同），DiskKvTier 的
+  whole-prompt key 与 prefix note 均带 loop_key；tier note 升 v2（加 u64 loop_key，v1 仍可读）。
+  `KVHistory::loop_passes` 仍只有声明/析构，未在本次接通（见 blocker）。
+- **external LMCache（136c0fd5e）**：`CheckpointCacheBackend::fetch/store` 加 `loop_key`
+  参数；`ResourceManager` 传 `base.loop_key()`；`BridgeKey.cache_salt` 支持 per-call
+  override（loop_key=0 原 salt 不变；非 0 追加 `:loop<16hex>`）；LMCache WAL 升 v2 携带
+  loop_key（v1 读回 0）；`LmcacheBackend::store` 在 loop_key≠0 时禁用 token-only registry
+  的 tail-only 优化（强制整段发布，避免新 salt 下缺前缀 chunk）。该路径只做了 MSVC 编译检查
+  （真实 WSL LMCache roundtrip 由 stability-ttft 的 §193 接）。
+- **LoopCD 语义（如实报告）**：字段接受/校验并进入 loop_key；当前加载的 `strata_dual_coda`
+  adapter 的 coda gate 是 identity（cd_omega=1.0；`qwen4-35b-strata-port-audit.md` 与 release notes 已记，
+  `loop_coda_gating_active()==false`），因此 **per-request `loop_cd_omega/loop_cd_thinking`
+  没有数值效果**，只做缓存隔离。若未来换成非 identity 的 coda gate，必须另接 per-token
+  flag 才可用；`loop_direct_t1` 自动 bypass 未实现（lead 标 optional）。
+- **临时 fail-safe（cebe64fab）**：`request_plan.cpp` 与 `resource_manager.h` 对
+  `loop_key>=2` 默认 `allow_prefix_reuse=false` / `publish_continuation=false` / 外部
+  checkpoint restore 直接 miss；`NINFER_LOOP_UNSAFE_PREFIX_REUSE=1` 仅用于 loop-c8 修好后
+  验证，不是支持配置。此 gate 只防“错误的 T2 cache hit”，并不修 T2 冷算本身。
+
+### 真实 GPU gate（C1, 4k, 4090；graph 与 eager；bench_mutex）
+
+脚本 `.temp/loop_parity/run_loop_parity.py`（一次起 looped server + stock server 对照；
+`--t2-cache` 留给 loop-c8 A 修好后）。证据：
+`.temp/loop_parity/loop_parity_c1_graph_4k.json/.err`（fail-safe 前）、
+`loop_parity_c1_graph_4k_failsafe.json`、`loop_parity_c1_eager_4k_failsafe.json`。
+共同环境：`NINFER_CONTROLLER_RECIPE=1 NINFER_EXPERT_PROFILE=... NINFER_LOOP_ADAPTER=...
+NINFER_LOOP_EXPERIMENT=1 NINFER_QSA_INDEX_LEAF_HOST=1 NINFER_QSA_STREAM_SLOTS=8192`、
+`--max-concurrency 1 --max-context 262144 --kv-dtype rk4v4 --prefill-chunk 1024 --spec none`。
+
+**已验证通过（确认不依赖 blocker）**：
+
+- 同 server 同 prompt：显式 `loop_passes` 1→2→1 全 200；T1 冷输出 == stock 冷
+  （`4a66773d…`；`explicit 1/2/1 all 200`、`T1 bypass hash == stock hash`）；T2 与 T1 不同；
+  每次请求后 `/control/state.loop.active_passes` 回到控制面默认 2。
+- 控制面 `POST /control/loop {"passes":1|2}` 仍工作：T1 控制面（cache 命中）== 显式 T1
+  （`83349930…`）；T2 控制面冷 == 显式 T2 冷（`248b2d61…`，fail-safe 生效后，
+  ctrl_request_2 == explicit_2_after）；`passes` 非法仍 400。
+- loop_key 隔离：T1 建 cache → T2 冷 miss（cached=0）；T1 同 depth hit（1245/1250 命中）；
+  T2 建 cache → T1 miss 在 fail-safe 前实测过（P4：T2 hit 1224、随后 T1 cached=0）；
+  fail-safe 后 T2 不再 capture，T2 二次请求 cached=0；同一 T1 cache 连续命中输出一致。
+- 混合并发：默认 T2 在途 + 0.15s 后显式 T1，两者均 200，显式 T1 完成时间晚于默认 T2
+  （`done_gap≈1.7s`，`[loop] request waited...` 日志），显式 T2 + 后到默认同样串行；无混合
+  batch、无 500；`/control/state` 仍 active_passes=2。
+- 校验与协议：0/3/字符串/2.0/bool 的 loop_passes、字符串 omega/thinking 全 400；
+  `/v1/responses` 与 `/v1/messages` 的 loop_passes 1/2→200、3→400；无 adapter server
+  `loop_passes=2`→400、`loop_passes=1`（和 CD 字段）→200 且 hash 不变；T1 CD 字段被接受。
+- fail-safe 后 T1 同 depth cache hit 仍工作（1245/1224/1267）；T2 的 cached 全 0。
+
+**失败 / release blocker（未解决前不得称 LOOP 完整、不得生成 release）**：
+
+1. **T2 checkpoint 只带 pass 0 的 KV/state**：`KVHistory::loop_passes` 未填；捕获/导入只覆盖
+   `record.kv->text`（pass0），pass≥1 的 lane-owned KV 行在 resume 时只 grow/map 后重算
+   suffix。fail-safe 前实测同 prompt：T1 冷/命中=c189，T2 冷=efe5，**T2 cache 命中=c189（等于
+   T1 命中）**；另一 prompt T2 冷=36cb、T2 命中=d84b，连续 T2 命中还会变。lead 选 A：由
+   loop-c8 把 per-pass KV/state 纳入 checkpoint capture/restore；本 commit 的 key 层已就绪。
+2. **extra-pass state 跨请求未清零/恢复**：fail-safe 生效后 T2 全为冷 prefill（cached=0），
+   但 C1 graph 下同 prompt 连续两个显式 T2 的 hash 仍不同：
+   `efe5032c→55f55d40`（P3）、`4d1e4024→ade954e7`（P4）、`55d80217→398f90eb`（P6）；
+   eager 下连续 T2 可一致（`efe5032c` 两次、`4d1e4024` 两次），但跨 T1 后仍不稳定
+   （P6 `5a7a6110→2dba1c5c`）。**T1 也被污染**：loop server T1 冷==stock，但 T1
+   warm-after-T2=`83349930…` != stock warm=`4a66773d…`；mixed 中 T1 cache hit 也出现
+   `71d0e9e0→3b0a5b0b`（graph）/`e07a2fe1`（eager）。需 loop-c8 在每请求 prefill/decode 前
+   对 extra-pass GDN/QSA state（及 lane pass rows）做完整 reset/绑定，且不能写坏 T1
+   checkpoint/state image。graph-only 放大，但不是纯 graph 问题。
+
+### 结论/剩余
+
+- 本轮的 **serve 层逐请求控制、gate、loop_key 失效隔离、tier/v2、LMCache key/WAL 参数**已
+  落地并可编译；T1 bypass、控制面切换、400 校验、协议字段、并发排队实测通过。
+- **RELEASE 仍 BLOCKED**：T2 数值正确性（以上 1、2）未达 Strata parity；fail-safe 只是防
+  错误 cache hit。不是“LOOP 完整”。loop-c8 A 修好后需跑
+  `run_loop_parity.py --t2-cache`（可先 `NINFER_LOOP_UNSAFE_PREFIX_REUSE=1` 验证 T2
+  checkpoint 内容），再移除/收紧 fail-safe；LMCache 真 server roundtrip 由 stability-ttft
+  验证；C8 T2/per-lane 由 loop-c8 验证。未做：`loop_direct_t1`；non-identity coda gate 的
+  per-token `loop_cd_omega/thinking` 数值生效；262k 长上下文 loop parity 复测。
