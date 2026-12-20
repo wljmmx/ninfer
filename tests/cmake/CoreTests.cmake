@@ -33,6 +33,11 @@ ninfer_add_test(ninfer_decode_graph_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../t
 
 ninfer_add_test(ninfer_shape_class_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_shape_class.cpp")
 
+# Opt-in controller-owned q4native 262k recipe (docs section 186): pure host mapping and the live
+# scheduler policy, no device or model needed.
+ninfer_add_test(ninfer_controller_recipe_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_controller_recipe.cpp")
+
 # The GGML block decoders against gguf-py: the fixture carries real blocks from the packed Qwen4Exp
 # artifact plus an independent implementation's values (tools/qwen4exp/emit_ggml_dequant_fixture.py).
 ninfer_add_test(ninfer_ggml_dequant_test

@@ -1,0 +1,246 @@
+#pragma once
+
+// Opt-in controller-owned recipe profile for the tuned q4native 262k scene.
+//
+// The 2026-12-20 campaigns found the best-known env block by hand (docs section 186). Asking an
+// operator to reproduce ~35 NINFER_* flags per launch is not a controller contract: the mode
+// (auto / performance / stable) should own the deployment recipe. This header is the pure half:
+// the gate, the three profiles and the env defaults derived from them. Nothing here allocates or
+// touches CUDA, so the mapping is testable without a GPU.
+//
+// Gate: NINFER_CONTROLLER_RECIPE must be set and not "0". Without it this header is never
+// consulted and every existing default stays byte-for-byte on its old path.
+//
+// Ownership split:
+//   * Startup defaults (model layout, pools, buffers) are applied once, before
+//     normalize_engine_options reads them, with set_env_default: an explicitly named operator env
+//     still wins. A runtime /control/mode that asks for a different startup-only value does NOT
+//     resize pools: it is reported as restart_required in GET /control/state.
+//   * prefill_lane_quantum is a scheduling order only (scheduler.h). It is intentionally NOT in
+//     the env list below so controller_mode() can change it between rounds without a restart.
+//   * decode_turns_per_prefill / prefill_decode_order / freeze policy / concurrency limits keep
+//     flowing through controller_residency_policy(controller_mode()) and the existing worker
+//     control point; they are the existing live half of the mode.
+
+#include "core/controller_mode.h"
+
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace ninfer {
+
+[[nodiscard]] inline bool controller_recipe_enabled() noexcept {
+    const char* value = std::getenv("NINFER_CONTROLLER_RECIPE");
+    return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+}
+
+struct ControllerRecipeProfile {
+    bool supported = false;
+    const char* name = "q4native-262k-unsupported";
+    ControllerMode mode = ControllerMode::Auto;
+    std::uint32_t concurrency = 0;
+    std::uint32_t qsa_stream_slots = 0;
+    std::uint32_t expert_cache_mb = 0;
+    std::uint32_t state_image_slots = 0;
+    std::uint32_t prefill_chunk = 0;
+    std::uint32_t lane_quantum = 1; // live scheduler policy (see above)
+    bool allow_big_prefill_chunk = false;
+    bool keep_tail_capture = true;
+    bool token_fast = false; // MOE_TOKEN_FAST / Q5_C8 / DEC_Q8_SHARED for batch recipes
+};
+
+[[nodiscard]] inline const char* controller_recipe_name(std::uint32_t concurrency) noexcept {
+    switch (concurrency) {
+    case 1: return "q4native-262k-c1";
+    case 2: return "q4native-262k-c2";
+    case 4: return "q4native-262k-c4";
+    case 8: return "q4native-262k-c8";
+    default: return "q4native-262k-unsupported";
+    }
+}
+
+// Profiles (measured evidence: docs section 163/166/176/182/183/184 and .temp/c1-decode/REPORT.md):
+//   auto        the current tuned recipe for the lane count. C1/C2: slots65536 / EC16000 / state1|2;
+//               C4: slots49152 / EC16000 / state4 (free 734.4 MiB, prefill 7170 in section 184);
+//               C8: state8 / slots49152 / EC15700 (the known fit at 262k, not 65536; chunk2048).
+//               C1/C2/C4 keep the capture point for chat prefix reuse; C8 uses the merge fold.
+//   performance same measured memory placement as auto (no unmeasured pool growth) but gives up
+//               prefix reuse for merged-prefill throughput (KEEP_TAIL_CAPTURE=0) and uses the
+//               existing aggressive scheduling/freeze/concurrency mode bundle.
+//   stable      memory headroom first: EC14000, slots32768, one StateImage, chunk2048 (no
+//               ALLOW_BIG), bounded host-tier window via the stable qsa_host_tier policy, and
+//               Q=1 fairness. These values are conservative, not a separately benchmarked recipe.
+[[nodiscard]] inline ControllerRecipeProfile
+controller_recipe_profile(ControllerMode mode, std::uint32_t concurrency) {
+    ControllerRecipeProfile profile;
+    profile.mode = mode;
+    profile.concurrency = concurrency;
+    profile.name = controller_recipe_name(concurrency);
+    if (concurrency != 1 && concurrency != 2 && concurrency != 4 && concurrency != 8) {
+        return profile;
+    }
+    profile.supported = true;
+    profile.token_fast = concurrency >= 2;
+    switch (mode) {
+    case ControllerMode::Stable:
+        profile.qsa_stream_slots = 32768;
+        profile.expert_cache_mb = 14000;
+        profile.state_image_slots = 1;
+        profile.prefill_chunk = 2048;
+        profile.lane_quantum = 1;
+        profile.allow_big_prefill_chunk = false;
+        profile.keep_tail_capture = true;
+        break;
+    case ControllerMode::Performance:
+        profile.qsa_stream_slots =
+            (concurrency == 4 || concurrency == 8) ? 49152 : 65536;
+        profile.expert_cache_mb = concurrency == 8 ? 15700 : 16000;
+        profile.state_image_slots = concurrency;
+        profile.prefill_chunk = concurrency <= 4 ? 4096 : 2048;
+        profile.lane_quantum = concurrency >= 2 ? 8 : 1;
+        profile.allow_big_prefill_chunk = concurrency <= 4;
+        profile.keep_tail_capture = false;
+        break;
+    case ControllerMode::Auto:
+        profile.qsa_stream_slots =
+            (concurrency == 4 || concurrency == 8) ? 49152 : 65536;
+        profile.expert_cache_mb = concurrency == 8 ? 15700 : 16000;
+        profile.state_image_slots = concurrency;
+        profile.prefill_chunk = concurrency <= 4 ? 4096 : 2048;
+        profile.lane_quantum = concurrency >= 2 ? 8 : 1;
+        profile.allow_big_prefill_chunk = concurrency <= 4;
+        // The strict C8 recipe deliberately keeps the merge fold (docs 183); C1/C2/C4 keep the
+        // capture point so a repeated chat prompt hits the cached prefix.
+        profile.keep_tail_capture = concurrency <= 4;
+        break;
+    }
+    return profile;
+}
+
+// The env defaults a profile wants at startup. NINFER_PREFILL_LANE_QUANTUM is absent on purpose:
+// it is answered live by controller_recipe_prefill_lane_quantum(), so the env remaining unset is
+// what lets a runtime mode change move the scheduler. The caller uses set_env_default, keeping
+// any operator-named env value.
+[[nodiscard]] inline std::vector<std::pair<std::string, std::string>>
+controller_recipe_env_defaults(const ControllerRecipeProfile& profile) {
+    std::vector<std::pair<std::string, std::string>> out;
+    if (!profile.supported) return out;
+    const std::string c = std::to_string(profile.concurrency);
+    const auto add = [&out](const char* name, const std::string& value) {
+        out.emplace_back(name, value);
+    };
+
+    // Memory / layout choices (startup-scoped).
+    add("NINFER_EXPERT_CACHE_MB", std::to_string(profile.expert_cache_mb));
+    add("NINFER_QSA_STREAM_SLOTS", std::to_string(profile.qsa_stream_slots));
+    add("NINFER_STATE_IMAGE_DEVICE_SLOTS", std::to_string(profile.state_image_slots));
+    add("NINFER_CONTROLLER_ACTIVE_CONCURRENCY", c);
+    add("NINFER_KV_AUTO_LANE_TOKENS", "262144");
+    if (profile.mode != ControllerMode::Stable) {
+        add("NINFER_QSA_HOST_TIER_WINDOW", "524288");
+    }
+    if (profile.allow_big_prefill_chunk) add("NINFER_ALLOW_BIG_PREFILL_CHUNK", "1");
+
+    // Measured runtime flags. These are read after planning at startup; QSA kernel choices are
+    // baked into graphs, not promised as live switches.
+    add("NINFER_HL_PIN_INCREMENTAL", "1");
+    add("NINFER_STATIC_PLACEMENT", "1");
+    add("NINFER_SEAT_PRESERVE", "1");
+    add("NINFER_EXPERT_HOST_ARENA_MB", "19000");
+    add("NINFER_HOST_FULL_PIN", "1");
+    add("NINFER_HOST_LEG_GRAPH", "1");
+    add("NINFER_HOST_LEG_GRAPH_BATCH", c);
+    add("NINFER_PREFILL_HOST_FULL", "1");
+    add("NINFER_PREFILL_FAST_SET", "1");
+    add("NINFER_PREFILL_FAST_SET_STATIC", "1");
+    add("NINFER_ENSURE_SKIP_RESID", "1");
+    add("NINFER_PREFILL_HOST_ALIAS", "1");
+    add("NINFER_PLE_PREFETCH", "0");
+    add("NINFER_CPU_SPLIT_FAST", "1");
+    add("NINFER_QSA_INDEX_LEAF_HOST", "0");
+    add("NINFER_QSA_REFINE_SPLIT", "16");
+    add("NINFER_QSA_TIER_GROUP0", "2048");
+    add("NINFER_QSA_RESOLVE_PARALLEL", "1");
+    add("NINFER_QSA_INDEX_WINDOW", "256");
+    add("NINFER_QSA_REFINE_FAST", "1");
+    add("NINFER_QSA_NO_TIER_WINDOW_DIRECT", "0");
+    add("NINFER_QSA_TIER_DIRECT_GUARD", "1");
+    add("NINFER_QSA_SAFE_HOST_FALLBACK", "1");
+    add("NINFER_QUEUE_PREFILL_RATE", "4000");
+    add("NINFER_MIN_FREE_AFTER_MIB", "600");
+    add("NINFER_PREFILL_KEEP_TAIL_CAPTURE",
+        profile.keep_tail_capture ? "1" : "0");
+    if (profile.token_fast) {
+        add("NINFER_MOE_TOKEN_FAST", "1");
+        add("NINFER_Q5_C8", "1");
+        add("NINFER_DEC_Q8_SHARED", "1");
+    }
+    return out;
+}
+
+struct ControllerRecipeStartup {
+    bool applied = false;
+    ControllerMode mode = ControllerMode::Auto;
+    std::uint32_t concurrency = 0;
+    std::uint32_t max_context = 0;
+};
+
+namespace controller_recipe_detail {
+
+inline std::atomic<bool>& applied_cell() {
+    static std::atomic<bool> value{false};
+    return value;
+}
+inline std::atomic<int>& mode_cell() {
+    static std::atomic<int> value{static_cast<int>(ControllerMode::Auto)};
+    return value;
+}
+inline std::atomic<std::uint32_t>& concurrency_cell() {
+    static std::atomic<std::uint32_t> value{0};
+    return value;
+}
+inline std::atomic<std::uint32_t>& context_cell() {
+    static std::atomic<std::uint32_t> value{0};
+    return value;
+}
+
+} // namespace controller_recipe_detail
+
+// Recorded once by normalize_engine_options for a supported scene. The atomics let the HTTP
+// control plane read the startup half without racing the engine's construction thread.
+inline void controller_recipe_mark_applied(ControllerMode mode, std::uint32_t concurrency,
+                                           std::uint32_t max_context) noexcept {
+    controller_recipe_detail::mode_cell().store(static_cast<int>(mode), std::memory_order_relaxed);
+    controller_recipe_detail::concurrency_cell().store(concurrency, std::memory_order_relaxed);
+    controller_recipe_detail::context_cell().store(max_context, std::memory_order_relaxed);
+    controller_recipe_detail::applied_cell().store(true, std::memory_order_release);
+}
+
+[[nodiscard]] inline ControllerRecipeStartup controller_recipe_startup() noexcept {
+    ControllerRecipeStartup out;
+    out.applied = controller_recipe_detail::applied_cell().load(std::memory_order_acquire);
+    if (!out.applied) return out;
+    out.mode = static_cast<ControllerMode>(
+        controller_recipe_detail::mode_cell().load(std::memory_order_relaxed));
+    out.concurrency = controller_recipe_detail::concurrency_cell().load(std::memory_order_relaxed);
+    out.max_context = controller_recipe_detail::context_cell().load(std::memory_order_relaxed);
+    return out;
+}
+
+// Live answer for scheduler.h: 0 means "not a gated, applied scene; stock default 1". It reads
+// controller_mode() on every call, so /control/mode auto -> performance -> stable -> auto moves
+// Q between rounds without forcing a restart.
+[[nodiscard]] inline std::uint32_t controller_recipe_prefill_lane_quantum() noexcept {
+    if (!controller_recipe_enabled()) return 0;
+    const auto startup = controller_recipe_startup();
+    if (!startup.applied) return 0;
+    const auto profile = controller_recipe_profile(controller_mode(), startup.concurrency);
+    return profile.supported ? profile.lane_quantum : 0;
+}
+
+} // namespace ninfer

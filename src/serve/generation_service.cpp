@@ -2,6 +2,8 @@
 #include "serve/generation_service.h"
 
 #include "product/media_acquire/acquire.h"
+#include "runtime/engine/model_instance.h"
+#include "core/controller_recipe.h"
 #include "serve/translate.h"
 
 #if NINFER_HAVE_LMCACHE
@@ -1461,6 +1463,7 @@ private:
 
 GenerationService::GenerationService(ServeOptions options, StartupObserver startup_observer)
     : options_(std::move(options)) {
+    const bool expert_env_was_set = std::getenv("NINFER_EXPERT_CACHE_MB") != nullptr;
     // The unified startup configuration already built the engine options; serving only adds the
     // pieces it owns (the startup observer, and the optional external checkpoint cache below).
     ninfer::EngineOptions engine_options = options_.launch.engine;
@@ -1498,6 +1501,18 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
         // artifact the family defaults set NINFER_CONTROLLER_MODE=performance under concurrency, and
         // skipping "auto" silently ran performance instead of the mode the operator asked for.
         (void)ninfer::set_controller_mode_initial(options_.launch.controller_mode);
+    }
+    // The opt-in controller recipe must land before the request-deadline copy below is used.
+    // Engine normalization is too late for this serve-side copy (it would still scale the
+    // engine's own copy); apply here, once, and mirror the scaled deadline. The Engine's
+    // normalize call is a no-op after this.
+    if (ninfer::controller_recipe_enabled()) {
+        ninfer::runtime::apply_controller_recipe_defaults(options_.launch.engine);
+        if (!expert_env_was_set && std::getenv("NINFER_EXPERT_CACHE_MB") != nullptr &&
+            options_.launch.engine.max_concurrency > 1) {
+            options_.launch.engine.pending_timeout_ms *= options_.launch.engine.max_concurrency;
+        }
+        engine_options.prefill_chunk = options_.launch.engine.prefill_chunk;
     }
     engine_           = std::make_unique<ninfer::Engine>(std::move(engine_options));
     request_capacity_ = std::make_shared<RequestCapacity>(
@@ -1840,4 +1855,3 @@ void GenerationService::warmup() {
 }
 
 } // namespace ninfer::serve
-

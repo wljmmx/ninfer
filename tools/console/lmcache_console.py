@@ -777,37 +777,41 @@ def artifact_has_proposal(path: Path) -> bool:
         return False
 
 
-# The tuned q4native 262k / C4 console scene (measured 2026-12-20).
+# The tuned q4native 262k / C4 console scene (measured 2026-12-20, docs section 184).
 #
 # The console's recorded 2026-12-14 launch (q4native, max_context 262144, max_concurrency 4) prefills
 # a 6015-token prompt in 5.5-6.5 s (0.9-1.1k tok/s) with the untuned auto defaults. The same prompt
-# with the campaign's learned expert profile + tuned host/leg/prefill env set, and the C4 memory
-# geometry (1 state image, 49152 stream slots, 15700 MiB expert cache), is 1.50 s cold (4.0k tok/s)
-# and 0.14 s with cached 6008 on a repeat after the tail-capture fix; free_after_mib stayed 1.77 GiB.
-# The env list mirrors k3_run.py's BASE recipe (the 262k prefill benchmark) with the three geometry
-# values above. Only the exact artifact/context/concurrency triple is touched, only env names the
-# caller did not set, only when the learned profile exists, and NINFER_CONSOLE_TUNED=0 turns it off.
+# with the campaign's learned expert profile + tuned host/leg/prefill env set is 1.50 s cold
+# (4.0k tok/s) and 0.14 s with cached 6008 on a repeat after the tail-capture fix. The C4 recipe
+# now uses the measured 262k primary geometry (4 StateImages, 49152 stream slots, 16000 MiB expert
+# cache, chunk4096; free 734.4 MiB, prefill 7170, docs 184) plus the c1-decode INCR/batch envs.
+# Only the exact artifact/context/concurrency triple is touched, only env names the caller did not
+# set, only when the learned profile exists, and NINFER_CONSOLE_TUNED=0 turns it off.
 _Q4NATIVE_C4_TUNED_ENV = (
     ("NINFER_CPU_SPLIT_FAST", "1"),
+    ("NINFER_HL_PIN_INCREMENTAL", "1"),
+    ("NINFER_MOE_TOKEN_FAST", "1"),
+    ("NINFER_Q5_C8", "1"),
+    ("NINFER_DEC_Q8_SHARED", "1"),
     ("NINFER_STATIC_PLACEMENT", "1"),
     ("NINFER_SEAT_PRESERVE", "1"),
     ("NINFER_EXPERT_HOST_ARENA_MB", "19000"),
     ("NINFER_HOST_FULL_PIN", "1"),
     ("NINFER_HOST_LEG_GRAPH", "1"),
-    ("NINFER_HOST_LEG_GRAPH_BATCH", "8"),
+    ("NINFER_HOST_LEG_GRAPH_BATCH", "4"),
     ("NINFER_PREFILL_HOST_FULL", "1"),
     ("NINFER_PREFILL_FAST_SET", "1"),
     ("NINFER_PREFILL_HOST_ALIAS", "1"),
     ("NINFER_QSA_INDEX_LEAF_HOST", "0"),
     ("NINFER_QSA_REFINE_SPLIT", "16"),
-    ("NINFER_STATE_IMAGE_DEVICE_SLOTS", "1"),
+    ("NINFER_STATE_IMAGE_DEVICE_SLOTS", "4"),
     ("NINFER_CONTROLLER_ACTIVE_CONCURRENCY", "4"),
     ("NINFER_QSA_STREAM_SLOTS", "49152"),
     ("NINFER_KV_AUTO_LANE_TOKENS", "262144"),
     ("NINFER_QSA_HOST_TIER_WINDOW", "524288"),
     ("NINFER_QSA_TIER_DIRECT_GUARD", "1"),
     ("NINFER_QSA_SAFE_HOST_FALLBACK", "1"),
-    ("NINFER_EXPERT_CACHE_MB", "15700"),
+    ("NINFER_EXPERT_CACHE_MB", "16000"),
     ("NINFER_QSA_TIER_GROUP0", "2048"),
     # Graph recipes need the tier window direct off (measured startup failure otherwise); the
     # console launch keeps CUDA graphs on for this scene.
@@ -819,7 +823,9 @@ _Q4NATIVE_C4_TUNED_ENV = (
     ("NINFER_QSA_INDEX_WINDOW", "256"),
     ("NINFER_QSA_REFINE_FAST", "1"),
     ("NINFER_QUEUE_PREFILL_RATE", "4000"),
+    ("NINFER_MIN_FREE_AFTER_MIB", "600"),
     ("NINFER_PREFILL_LANE_QUANTUM", "8"),
+    ("NINFER_ALLOW_BIG_PREFILL_CHUNK", "1"),
     # Measured on this scene: with prefill merge on, the near-tail capture group was folded away
     # (SharedPrefix 6008 never published) and an identical prompt re-ran the cold prefill. Keeping
     # it turns the repeat TTFT 5.7 s -> 0.14 s (cached 6008). The cost is that the chunk crossing
@@ -1244,6 +1250,12 @@ class Launcher:
             # A selected option wins over the value the page also fills in: passing the same flag
             # twice would leave the engine's parser to decide which copy counts.
             overridden = {token for token in extra if token.startswith("--")}
+            tuned = q4native_console_tuned_env(model.name, max_context, concurrency)
+            # The tuned C4 recipe's measured cold-prefill win needs chunk 4096 (the console payload
+            # default is 1024); an explicitly named --prefill-chunk or a non-default page value
+            # still wins.
+            if tuned and "--prefill-chunk" not in overridden and prefill_chunk == 1024:
+                prefill_chunk = 4096
             base = [("--host", self.engine_host), ("--port", str(port)),
                     ("--max-context", str(max_context)),
                     ("--max-concurrency", str(concurrency)),
@@ -1270,7 +1282,6 @@ class Launcher:
                         "NINFER_LMCACHE_RESTORE", "NINFER_LMCACHE_ENDPOINT",
                         "NINFER_LMCACHE_CHUNK_TOKENS"):
                 env.pop(key, None)
-            tuned = q4native_console_tuned_env(model.name, max_context, concurrency)
             applied_tuned = [key for key in tuned if key not in env]
             for key in applied_tuned:
                 env[key] = tuned[key]

@@ -5,6 +5,7 @@
 #include "artifact/formats.h"
 #include "core/capacity_bet.h"
 #include "core/controller_mode.h"
+#include "core/controller_recipe.h"
 #include "core/expert_cache.h"
 #include "core/expert_stage_stats.h"
 #include "core/memory_budget.h"
@@ -2317,7 +2318,75 @@ std::size_t current_free_device_bytes(bool wddm_evictable_budget = false,
 
 } // namespace
 
+namespace {
+void set_env_default(const char* name, const char* value);
+} // namespace
+
+// Opt-in controller recipe (docs section 186): choose the tested env block from the deployment
+// mode and the lane count once, before normalize_engine_options reads NINFER_EXPERT_CACHE_MB and
+// before the family defaults price the chunk. Only the q4native 262k generation scene the
+// campaign measured is eligible; every explicit NINFER_* env still wins through set_env_default.
+// The runtime half of the mode is the existing /control/mode path; startup-only differences are
+// reported as restart_required by GET /control/state rather than silently ignored.
+void apply_controller_recipe_defaults(EngineOptions& options) {
+    if (!ninfer::controller_recipe_enabled()) return;
+    if (ninfer::controller_recipe_startup().applied) return;
+
+    std::string artifact_name = options.artifact_path.filename().string();
+    for (char& ch : artifact_name) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    const auto mode = ninfer::controller_mode();
+    const auto profile =
+        ninfer::controller_recipe_profile(mode, options.max_concurrency);
+    const bool eligible =
+        options.purpose == EnginePurpose::Generation && options.max_context == 262144U &&
+        profile.supported && artifact_name.find("q4native") != std::string::npos &&
+        (std::getenv("NINFER_FAMILY_DEFAULTS") == nullptr ||
+         std::strcmp(std::getenv("NINFER_FAMILY_DEFAULTS"), "0") != 0);
+    if (!eligible) {
+        std::fprintf(stderr,
+                     "[recipe] NINFER_CONTROLLER_RECIPE=1 ignored for mode=%s C=%u context=%u "
+                     "purpose=%d artifact=%s (requires q4native 262k generation, C in 1/2/4/8, "
+                     "NINFER_FAMILY_DEFAULTS!=0)\n",
+                     ninfer::controller_mode_name(mode), options.max_concurrency,
+                     options.max_context, static_cast<int>(options.purpose),
+                     artifact_name.c_str());
+        std::fflush(stderr);
+        return;
+    }
+
+    const auto env_defaults = ninfer::controller_recipe_env_defaults(profile);
+    for (const auto& [name, value] : env_defaults) {
+        set_env_default(name.c_str(), value.c_str());
+    }
+    // The tuned chunk is part of the profile, not an operator env. The gate is explicit, so the
+    // profile owns prefill_chunk for this eligible scene (use another launch without the gate to
+    // A/B a different chunk). This also bypasses the family clamp for the measured 4096 arms.
+    options.prefill_chunk = profile.prefill_chunk;
+    ninfer::controller_recipe_mark_applied(mode, options.max_concurrency, options.max_context);
+
+    std::fprintf(stderr,
+                 "[recipe] mode=%s C=%u context=%u profile=%s: %zu env defaults (explicit env wins) "
+                 "chunk=%u EC=%uMiB slots=%u state_images=%u allow_big=%d keep_tail=%d "
+                 "live_quantum=%u\n",
+                 ninfer::controller_mode_name(mode), options.max_concurrency, options.max_context,
+                 profile.name, env_defaults.size(), options.prefill_chunk,
+                 profile.expert_cache_mb, profile.qsa_stream_slots, profile.state_image_slots,
+                 profile.allow_big_prefill_chunk ? 1 : 0, profile.keep_tail_capture ? 1 : 0,
+                 profile.lane_quantum);
+    for (const auto& [name, wanted] : env_defaults) {
+        const char* actual = std::getenv(name.c_str());
+        const bool overridden = actual != nullptr && std::strcmp(actual, wanted.c_str()) != 0;
+        std::fprintf(stderr, "[recipe] %s=%s%s\n", name.c_str(),
+                     actual != nullptr ? actual : wanted.c_str(),
+                     overridden ? " (operator env wins)" : "");
+    }
+    std::fflush(stderr);
+}
+
 EngineOptions normalize_engine_options(EngineOptions options) {
+    apply_controller_recipe_defaults(options);
     // port (sm_89): a streamed expert bank uploads and synchronizes inside each layer, which a
     // captured graph cannot contain. The environment names the pool for command-line tools.
     if (const char* host = std::getenv("NINFER_EXPERT_HOST"); host != nullptr && *host && *host != 0x30) {

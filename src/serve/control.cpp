@@ -1,12 +1,17 @@
 #include "serve/http_server.h"
 
 #include "serve/control.h"
+#include "core/controller_recipe.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <exception>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace ninfer::serve {
 namespace {
@@ -21,6 +26,85 @@ Json identity(const ServiceObservations& observations) {
 
 Json control_payload(const Engine::ControllerControlState& state) {
     return Json{{"ok", true}, {"controller", controller_control_json(state)}};
+}
+
+// The controller-owned recipe's live/startup split, visible next to /control/mode. "live" is what
+// the worker actually follows now (the scheduler quantum, prefill/decode quota and freeze policy);
+// "restart_required" names profile defaults that differ for the current mode but were read into
+// startup layout/buffers and therefore have not changed. An operator-set env still wins over the
+// profile, so these are profile defaults, not a claim about every env in the process.
+Json recipe_control_json(const Engine::ControllerControlState& control) {
+    using namespace ninfer;
+    Json out = Json::object();
+    const bool enabled = controller_recipe_enabled();
+    out["enabled"] = enabled;
+    if (!enabled) { return out; }
+
+    const auto startup = controller_recipe_startup();
+    out["applied"] = startup.applied;
+    if (!startup.applied) {
+        out["detail"] =
+            "gate set but no eligible q4native 262k C1/2/4/8 generation engine was constructed";
+        return out;
+    }
+
+    const ControllerMode active = controller_mode();
+    const auto startup_profile = controller_recipe_profile(startup.mode, startup.concurrency);
+    const auto active_profile = controller_recipe_profile(active, startup.concurrency);
+    const auto residency = controller_residency_policy(active);
+    std::uint32_t live_quantum = active_profile.lane_quantum;
+    if (const char* text = std::getenv("NINFER_PREFILL_LANE_QUANTUM");
+        text != nullptr && *text != '\0') {
+        // Same parse the scheduler uses for the explicit operator override.
+        const long parsed = std::strtol(text, nullptr, 10);
+        live_quantum = parsed > 0 ? static_cast<std::uint32_t>(std::min<long>(parsed, 1L << 20))
+                                  : 1U;
+    }
+
+    out["profile"] = startup_profile.name;
+    out["concurrency"] = startup.concurrency;
+    out["max_context"] = startup.max_context;
+    out["startup_mode"] = controller_mode_name(startup.mode);
+    out["active_mode"] = controller_mode_name(active);
+    out["live"] = Json{
+        {"prefill_lane_quantum", live_quantum},
+        {"decode_turns_per_prefill", residency.decode_turns_per_prefill},
+        {"prefill_decode_order", prefill_decode_order_name(residency.prefill_decode_order)},
+        {"freeze_after", control.freeze_after},
+        {"freeze_armed", control.freeze_armed}};
+
+    const auto startup_env = controller_recipe_env_defaults(startup_profile);
+    const auto active_env = controller_recipe_env_defaults(active_profile);
+    Json startup_json = Json::object();
+    for (const auto& [name, value] : startup_env) { startup_json[name] = value; }
+    out["startup_env_defaults"] = std::move(startup_json);
+
+    std::vector<std::string> restart_required;
+    const auto active_value = [&active_env](const std::string& name) -> const std::string* {
+        for (const auto& [key, value] : active_env) {
+            if (key == name) return &value;
+        }
+        return nullptr;
+    };
+    for (const auto& [name, value] : startup_env) {
+        const std::string* next = active_value(name);
+        if (next == nullptr || *next != value) restart_required.push_back(name);
+    }
+    for (const auto& [name, value] : active_env) {
+        (void)value;
+        const bool in_startup = std::any_of(
+            startup_env.begin(), startup_env.end(),
+            [&name](const auto& item) { return item.first == name; });
+        if (!in_startup) restart_required.push_back(name);
+    }
+    if (startup_profile.prefill_chunk != active_profile.prefill_chunk) {
+        restart_required.emplace_back("NINFER_PREFILL_CHUNK (option)");
+    }
+    out["restart_required"] = restart_required;
+    out["note"] =
+        "live follows the worker mode; restart_required lists startup-scoped profile defaults "
+        "for the active mode; explicit operator NINFER_* env values always win";
+    return out;
 }
 
 void write_control_error(httplib::Response& res, int status, std::string_view error,
@@ -64,7 +148,9 @@ void HttpServer::register_control_routes() {
         try {
             auto out          = identity(observations_);
             out["ok"]         = true;
-            out["controller"] = controller_control_json(service_->controller_control_state());
+            const auto control = service_->controller_control_state();
+            out["controller"] = controller_control_json(control);
+            out["recipe"]     = recipe_control_json(control);
             const auto loop_state = service_->loop_control_state();
             out["loop"] = Json{{"loaded", loop_state.loaded},
                                 {"bypass", loop_state.bypass},

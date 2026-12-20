@@ -7633,3 +7633,175 @@ free 都 ≥646、无 `host 0.0%`/409 tok/s、无 `[qsa-tier]` guard 行 ⇒ **�
   `NINFER_PREFILL_KEEP_TAIL_CAPTURE=1` 用于 chat 前缀复用/TTFT（**不要**进 strict C8 吞吐 recipe）；`NINFER_STAGE_TIMING=1`
   产品可省。q4native console 预设 `_Q4NATIVE_C4_TUNED_ENV`（state1/slots49152/EC15700）尚未含新 decode envs / ALLOW_BIG /
   chunk4096，controller-wire 正在接线；该 state1 console 场景与本表 state4 C4 不同，接完需复测。
+
+## 186. 2026-12-20 22:37 controller-wire：env-gated controller-owned recipe profile（auto/performance/stable）+ live quantum；C1/C2 三档往返与 loop T1↔T2 实测
+
+结论：新增 **`NINFER_CONTROLLER_RECIPE=1`** 门（默认未设/0 完全不生效）。门开后，控制器按当前
+mode 和 lane 数在启动时应用实测 262k q4native recipe（§184 的 primary，替换两处尚未实测的初版
+假设：C4 用 state4/EC16000/slots49152；C8 用 EC15700），用户显式设置的任何 `NINFER_*` 仍优先。
+`/control/mode` 的现有 worker 控制点仍是唯一 owner：运行时切换会改 `controller_mode`、
+`policy_controller().mode`、freeze policy、现有并发/decode-prefill 配额；本次另把
+`NINFER_PREFILL_LANE_QUANTUM` 的“未显式设 env”路径改为按 live mode 回答（C≥2: auto/perf Q8,
+stable Q1；C1 全为 1）。启动期已分配的 pool/slot/state image/chunk/kernel 参数不会被假装 live，
+`GET /control/state.recipe.restart_required` 明确列出当前 mode 请求但尚未（需重启）生效的 profile
+defaults；`recipe.live` 是 worker 现在实际遵循的值。
+
+### (1) Gate 与归属
+
+- Gate：`NINFER_CONTROLLER_RECIPE=1`（非空且非 `0`）。仅当 `NINFER_FAMILY_DEFAULTS != 0`、artifact 文件名含
+  `q4native`、`--max-context 262144`、`--max-concurrency ∈ {1,2,4,8}` 且 `EnginePurpose::Generation` 时
+  `apply_controller_recipe_defaults` 才应用；其它场景打印 `[recipe] ... ignored ...` 且不改任何 env。
+- 应用点：serve 在 `GenerationService` 设完 initial mode 后、使用 pending deadline 副本前调用（并镜像
+  超时缩放）；CLI/其它入口在 `normalize_engine_options` 最前面调用。两处幂等，只有首个受支持场景写入。
+  `--prefill-chunk` 对受支持 profile 由 profile 拥有（auto/perf C1–C4=4096；stable 与 C8=2048）。
+- 显式 env 优先：仍用 `set_env_default`（只补未设项）；日志对不一致项打印 `(operator env wins)`。
+  `NINFER_EXPERT_PROFILE` 是本地数据资产路径，不由 profile 编造；测试里只额外显式给这一个数据路径。
+  `NINFER_PREFILL_LANE_QUANTUM` 故意**不**写进 env defaults，否则 live mode 会被固定 env 锁死。
+- 公共 env（三档、受支持 C）：`HL_PIN_INCREMENTAL=1`、`STATIC_PLACEMENT=1`、`SEAT_PRESERVE=1`、
+  `EXPERT_HOST_ARENA_MB=19000`、`HOST_FULL_PIN=1`、`HOST_LEG_GRAPH=1`、`HOST_LEG_GRAPH_BATCH=C`、
+  `PREFILL_HOST_FULL=1`、`PREFILL_FAST_SET=1`、`PREFILL_FAST_SET_STATIC=1`、`ENSURE_SKIP_RESID=1`、
+  `PREFILL_HOST_ALIAS=1`、`PLE_PREFETCH=0`、`CPU_SPLIT_FAST=1`、`QSA_INDEX_LEAF_HOST=0`、
+  `QSA_REFINE_SPLIT=16`、`QSA_TIER_GROUP0=2048`、`QSA_RESOLVE_PARALLEL=1`、`QSA_INDEX_WINDOW=256`、
+  `QSA_REFINE_FAST=1`、`QSA_NO_TIER_WINDOW_DIRECT=0`、`QSA_TIER_DIRECT_GUARD=1`、
+  `QSA_SAFE_HOST_FALLBACK=1`、`QUEUE_PREFILL_RATE=4000`、`KV_AUTO_LANE_TOKENS=262144`、
+  `MIN_FREE_AFTER_MIB=600`（warn-only）；C≥2 另 `MOE_TOKEN_FAST=1`、`Q5_C8=1`、`DEC_Q8_SHARED=1`
+  （不设冗余的 `MOE_TOKEN_PATHS`，不设慢的 `FAST=2`）。
+
+### (2) 三档 profile（启动时 snapshot；逐项见 `/control/state.recipe.startup_env_defaults`）
+
+| mode | C | EC MiB | QSA slots | state images | chunk | ALLOW_BIG | KEEP_TAIL | live Q | host tier window |
+|---|---:|---:|---:|---:|---:|---|---|---:|---:|
+| auto | 1 | 16000 | 65536 | 1 | 4096 | 1 | 1 | 1 | 524288 |
+| auto | 2 | 16000 | 65536 | 2 | 4096 | 1 | 1 | 8 | 524288 |
+| auto | 4 | 16000 | 49152 | 4 | 4096 | 1 | 1 | 8 | 524288 |
+| auto | 8 | 15700 | 49152 | 8 | 2048 | 0 | 0 | 8 | 524288 |
+| performance | 1/2 | 16000 | 65536 | C | 4096 | 1 | 0 | C≥2→8 | 524288 |
+| performance | 4 | 16000 | 49152 | 4 | 4096 | 1 | 0 | 8 | 524288 |
+| performance | 8 | 15700 | 49152 | 8 | 2048 | 0 | 0 | 8 | 524288 |
+| stable | 1/2/4/8 | 14000 | 32768 | 1 | 2048 | 0 | 1 | 1 | 未设，走 stable qsa policy |
+
+- `auto`：§184 primary。C1/C2 用记录中的 65536/EC16000/state C；C4 用实测 primary
+  **slots49152/EC16000/state4**（§184: free 734.4、prefill 7170、4/4、0 WDDM；初版 state1 假设已撤）；
+  C8 **EC15700**/slots49152/state8/chunk2048（§184: free 745.2、348.64 s、8/8；chunk4096 会 WDDM slow）。
+- `performance`：不编造未测的更大 EC/slots；启动 memory placement 与 auto 相同（同样实测健康），区别是
+  **KEEP_TAIL_CAPTURE=0** 换 merged-prefill 吞吐（§183 的代价说明），加上现有 aggressive mode bundle：
+  decode_turns_per_prefill=8（auto 3）、mixed-batch-aggressive、3%→5% revert 允许、freeze disabled。
+  即“更激进”主要体现在调度/冻结策略与 capture 取舍，不宣称独立更快的内存参数。
+- `stable`：内存优先的保守档（非独立 benchmarked recipe）：EC14000、slots32768、1 StateImage、
+  chunk2048（不 ALLOW_BIG）、stable host-tier 策略（未设 524288 override）、Q=1。C4 4k 启动实测
+  **free 3609.0 MiB**、4/4 ok；达到 ≥700 目标。长序列吞吐未测，不把保守值当成性能承诺。
+
+### (3) Live vs restart-required
+
+- **Live（同进程 `/control/mode` 生效）**：mode/policy_controller mode；`prefill_lane_quantum`
+  （scheduler 每次 prefill_executed 读 live profile，显式 env 时读 env 固定）；`decode_turns_per_prefill` /
+  `prefill_decode_order`（`controller_residency_policy(controller_mode())`）；freeze_after/freeze policy
+  （原有 worker apply，performance→0，auto/stable 恢复初始）；既有 ParamBus 并发/`prefill_merge` 等 actuator
+  不变。control JSON 的 `recipe.live` = worker 现在持有的这些值。
+- **Restart-required（启动时读入布局/池/图）**：EC/`EXPERT_CACHE_MB`、QSA slots、state images、host tier window、
+  ALLOW_BIG/chunk、KEEP_TAIL_CAPTURE、HL_PIN_INCREMENTAL、STATIC_PLACEMENT/SEAT_PRESERVE/HOST_*、qsa
+  kernel split/window/parallel/guard/group0、token fast 等。`/control/state` 的 `restart_required` 是同一
+  启动 snapshot 与当前 mode profile 的差异列表；`NINFER_PREFILL_CHUNK (option)` 表示 chunk 也需重启。
+  本次**没有**运行时改 OS env，也没有声称 EC/slots 被 `/control/mode` 实时 resize。
+
+### (4) 实测（final snapshot）
+
+快照：`build-win/apps/ninfer-serve.exe` 22:32:19 build，sha256
+`EF3F124F1EEBC89A06CDE9880B2FCA3F4B5D86A3AB626B5E0C4117ABBFCC1715`；复制到
+`.temp/controller_recipe/snapshot/`（带运行时 DLL）做全部门禁，避免与其它 agent 后续重编互扰。
+当时树含 stability-ttft 尚未提交的 LMCache PLE 改动；本 commit 只提交 controller-wire 自己文件，见下。
+单测 `build-win/tests/ninfer_controller_recipe_test.exe` → `controller recipe: ok`（gate on/off、三档×C1/2/4/8
+profile 值、env defaults、explicit-env 不覆盖、live quantum 8↔1）。GPU 全部经
+`.temp/qsa_stream/bench_mutex.py` 串行。
+
+**4k C1 三档往返**（`run_modes.py --lanes 1 --chars 4000 --max-new 24 --modes auto,performance,stable,auto`，
+仅 gate + `NINFER_EXPERT_PROFILE` 数据路径）：ready 9.57 s；free_after 961.4 MiB；auto startup：
+`profile=q4native-262k-c1`、`live={q1,turns3,mixed-batch,freeze4}`、`restart_required=[]`。切换：
+
+| POST mode | live quantum | turns/prefill | order | freeze_after | restart_required |
+|---|---:|---:|---|---:|---|
+| auto | 1 | 3 | mixed-batch | 4 | [] |
+| performance | 1 | 8 | mixed-batch-aggressive | 0 | `NINFER_PREFILL_KEEP_TAIL_CAPTURE` |
+| stable | 1 | 1 | serial-decode-first | 4 | EC, QSA_STREAM_SLOTS, QSA_HOST_TIER_WINDOW, ALLOW_BIG, `NINFER_PREFILL_CHUNK (option)` |
+| auto | 1 | 3 | mixed-batch | 4 | [] |
+
+4 个 wave 各 1/1、24 tokens、finish=length、hash 全 **83349930**（stock T1 golden）；wall
+0.709 / 0.232 / 0.246 / 0.245 s。首波 cold（cached 0），后三波均 cached 1249 → 后三者的 0.23–0.25 s
+不能当作三档吞吐差；本测只证明 switch 后真实请求仍数值/服务正常且 live 参数确实变。
+
+**4k C2 三档往返**（同脚本 `--lanes 2`）：ready 9.09 s；free_after **758.2 MiB**；auto startup
+`profile=q4native-262k-c2`、`live={q8,turns3,mixed-batch,freeze4}`、restart=[]。每波 2 并发、各 24 tokens、2/2 ok：
+
+| POST mode | live quantum | turns | freeze | restart_required | wall s | hashes |
+|---|---:|---:|---:|---|---:|---|
+| auto | 8 | 3 | 4 | [] | 1.378 | 83349930 fa7111e2 |
+| performance | 8 | 8 | 0 | KEEP_TAIL_CAPTURE | 0.808 | 765c47bc fa7111e2 |
+| stable | **1** | 1 | 4 | EC, QSA_STREAM_SLOTS, STATE_IMAGE_DEVICE_SLOTS, HOST_TIER_WINDOW, ALLOW_BIG, chunk(option) | 0.309 | dae7fab1 8d0a7135 |
+| auto | **8** | 3 | 4 | [] | 0.307 | dae7fab1 8d0a7135 |
+
+live quantum 8→8→1→8 是实际变化；hash 有变属 greedy 多 outcome（§154/§164 已记），均完整 24 token、ok。
+首波两 lane cold/cached 不对称、后续 cache hit，因此 wall 不是受控吞吐 A/B；无 crash/HTTP500/CUDA error。
+
+**C4 4k 启动内存 smoke**（`--lanes 4 --max-new 8`，分别 `--controller-mode auto/performance/stable` 各自
+独立进程；均 4/4 ok、各 8 tokens、无错误）：
+
+| startup mode | free_after MiB | live quantum/turns/order | wave 4/4 |
+|---|---:|---|---|
+| auto | **732.9** | 8/3/mixed-batch | 2.242 s |
+| performance | 655.8 | 8/8/mixed-batch-aggressive | 2.160 s |
+| stable | **3609.0** | 1/1/serial-decode-first | 3.013 s |
+
+auto 的 732.9 与 §184 的 734.4 互证（新 build 含其它 agent 工作树改动，device baseline ±100 MiB）；
+performance 仍在 warn guard 600 之上（同内存 placement，本次 baseline 波动下 655.8），stable 远高于 700。
+这些是 4k 启动/真实请求 smoke，**不是** 262k 长请求 throughput 复核；262k 数字来自 §184 的独立实测。
+
+**Loop C1 graph：T1↔T2 与三档 live switch 交错**（gate + loop adapter/`NINFER_LOOP_EXPERIMENT=1` +
+已知 T2 内存 override `NINFER_QSA_INDEX_LEAF_HOST=1`、`NINFER_QSA_STREAM_SLOTS=8192`；其余由 recipe 给；
+`run_loop_recipe.py --actions auto:1,auto:2,performance:2,stable:1,stable:2,auto:1,auto:2`）：
+ready 10.08 s、free 1910.8 MiB；全部 1/1、24 tokens；每步 `/control/mode` 与 `/control/loop passes`
+均 200，server alive。结果：
+
+| action(mode:passes) | live q | turns | wave s | hash |
+|---|---:|---:|---:|---|
+| auto:1 | 1 | 3 | 0.800 | **83349930** (stock T1) |
+| auto:2 | 1 | 3 | 0.348 | 539c9c27 |
+| performance:2 | 1 | 8 | 0.334 | f923cc1f |
+| stable:1 | 1 | 1 | 0.274 | **83349930** (stock T1) |
+| stable:2 | 1 | 1 | 0.357 | 539c9c27 |
+| auto:1 | 1 | 3 | 0.263 | **83349930** (stock T1) |
+| auto:2 | 1 | 3 | 0.329 | 539c9c27 |
+
+T2 graph 在三档均可跑、T1 bypass 每次回 stock exact；T2 非 bit-exact golden（§164 已记），本次 auto/stable
+T2 回 539c9c27、performance 回 f923cc1f；hash 不作数值门禁，只记录。T1/T2 切换与 mode switch 交错后
+无 capture/replay 失败、无 HTTP500。`recipe.live.restart_required` 在 performance/stable 时分别列出
+`KEEP_TAIL_CAPTURE` / 启动 memory 项，行为如实不承诺实时 resize。
+
+**Loop C1 eager**（`--no-graph --actions stable:2,auto:1,performance:2,auto:1`；同 gate/loop env/内存 override）：
+ready 9.57 s、free 1904.0 MiB，全部 1/1、24 tokens：
+stable:2 **c32a6b5b** (0.961 s) → auto:1 **83349930** (0.269) → performance:2 **17f231a1** (0.467) →
+auto:1 **83349930** (0.266)。eager T2 可跑且 T1 bypass exact；同样表明 loop 与 controller mode 可运行时切换。
+
+**C8 loop T2 limitation（实测）**：gate recipe auto C8 + loop env + operator override leaf host/slots8192
+（startup free 1242.9 MiB），POST passes=2 后 8 路并发 4k 请求 **0/8**，8 个 HTTP500，detail 全为
+`loop: the recurrent-pass state-slot binding is a single-row experiment ... a batch of 2 rows is not supported`；
+server 仍 alive（ready 12.09 s）。比 §164 的“1/8（错开到达时单个成功）”更严格地复现了限制；**C8 T2
+不是 recipe env 能修**，需 per-lane pass 的 state-slot/KV-row 绑定和 extra-state request 生命周期。release
+不应宣称 C8 loop T2 可用；recipe gate/C8 T1 不受影响。
+
+### (5) Console preset 与未完成项
+
+- 同步 `tools/console/lmcache_console.py::_Q4NATIVE_C4_TUNED_ENV` 到 §184 primary：state4、EC16000、
+  slots49152、HOST_LEG_GRAPH_BATCH=4，并补 `HL_PIN_INCREMENTAL`/`MOE_TOKEN_FAST`/`Q5_C8`/`DEC_Q8_SHARED`、
+  `ALLOW_BIG_PREFILL_CHUNK=1`、`MIN_FREE_AFTER_MIB=600`；当 tuned preset 生效且页面 `prefill_chunk`
+  仍是默认 1024（且无显式 `--prefill-chunk` override）时，console 自动传 **4096**。Python syntax 与
+  `q4native_console_tuned_env()` 直接调用已验（39 env 含 profile/tuned 标记）；**未走完整 console UI 重跑**
+  6k chat/vision 场景，也未把旧 §183 state1/EC15700 数字当新 preset 的实测吞吐。
+- 未做：release packaging/固化（下一步）；262k C1–C8 长请求在 **gate 下** 的完整吞吐/内存复测（本轮的 262k
+  数字来自 §184 独立 env 实测）；full 24-id/PPL golden 在 gate 下的重跑；C4 performance 独立 262k A/B；
+  stable 长序列性能；loop T2 262k 的 gate 下复测；C8 loop T2 支持。失败/边界均已在上面列明，不宣称已解决。
+- 源码：新增 `src/core/controller_recipe.h`、`tests/test_controller_recipe.cpp`；改
+  `src/runtime/engine/model_instance.{h,cpp}`、`src/runtime/engine/scheduler.h`、
+  `src/runtime/engine/engine_core.h`（mode 日志+include）、`src/serve/control.cpp`、
+  `src/serve/generation_service.cpp`、`tests/cmake/CoreTests.cmake`、`tools/console/lmcache_console.py`。
+  原始证据（ignored）：`.temp/controller_recipe/{modes_c1_4k_v2,modes_c2_4k_v2,startup_c4_auto_4k,
+  startup_c4_performance_4k,startup_c4_stable_4k,loop_c1_graph_4k_v2,loop_c1_eager_4k_v2,loop_c8_refuse_4k}.{err,json}`。

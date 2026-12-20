@@ -5,6 +5,7 @@
 #include "core/device.h"
 #include "core/expert_file.h"
 #include "core/nvtx.h"
+#include "core/controller_recipe.h"
 #include "ninfer/types.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/resources.h"
@@ -2447,6 +2448,19 @@ public:
             mode_from_control_ = true;
             std::fprintf(stderr, "[ctl] mode: %s (control plane)\n",
                          ninfer::controller_mode_name(mode));
+            if (ninfer::controller_recipe_enabled() &&
+                ninfer::controller_recipe_startup().applied) {
+                const auto recipe = ninfer::controller_recipe_profile(
+                    mode, ninfer::controller_recipe_startup().concurrency);
+                const auto residency = ninfer::controller_residency_policy(mode);
+                std::fprintf(stderr,
+                             "[recipe] live mode -> %s: prefill_lane_quantum=%u "
+                             "decode_turns_per_prefill=%u order=%s; startup env/pools unchanged "
+                             "(GET /control/state.recipe.restart_required)\n",
+                             ninfer::controller_mode_name(mode), recipe.lane_quantum,
+                             residency.decode_turns_per_prefill,
+                             ninfer::prefill_decode_order_name(residency.prefill_decode_order));
+            }
             std::fflush(stderr);
         }
         if (request.freeze_valid) {

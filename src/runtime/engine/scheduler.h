@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/controller_recipe.h"
 #include "ninfer/types.h"
 #include "runtime/contract/execution.h"
 
@@ -146,13 +147,20 @@ public:
     // slot pool across all lanes), at the cost of delaying the other lanes' next turn. This is a
     // throughput A/B knob only; the default keeps the existing fairness and first-token latency.
     void prefill_executed(std::uint32_t lane, std::uint32_t concurrency) noexcept {
-        static const std::uint32_t quantum = [] {
-            const char* value = std::getenv("NINFER_PREFILL_LANE_QUANTUM");
-            if (value == nullptr || *value == '\0') return std::uint32_t(1);
+        // The explicit env is the operator override and wins. Otherwise a gated controller recipe
+        // answers from the live mode (stable Q=1, auto/performance Q=8 for C>=2); this branch is the
+        // one scheduling-order knob /control/mode can move without a restart or graph recapture.
+        std::uint32_t quantum = 1;
+        const char* value = std::getenv("NINFER_PREFILL_LANE_QUANTUM");
+        if (value != nullptr && *value != '\0') {
             const long parsed = std::strtol(value, nullptr, 10);
-            if (parsed <= 0) return std::uint32_t(1);
-            return static_cast<std::uint32_t>(std::min<long>(parsed, 1L << 20));
-        }();
+            if (parsed > 0) {
+                quantum = static_cast<std::uint32_t>(std::min<long>(parsed, 1L << 20));
+            }
+        } else if (const std::uint32_t recipe = ninfer::controller_recipe_prefill_lane_quantum();
+                   recipe > 1) {
+            quantum = recipe;
+        }
         if (quantum <= 1) {
             prefill_cursor_ = (lane + 1U) % concurrency;
             prefill_streak_ = 0;

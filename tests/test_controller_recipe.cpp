@@ -1,0 +1,179 @@
+// Pure checks for the opt-in controller-owned q4native 262k recipe (docs section 186).
+// No device, model, worker or GPU is needed: the mapping and the live scheduler policy are host
+// logic, and the startup env writer lives in model_instance.cpp's integration path.
+
+#include "core/controller_recipe.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+int failures = 0;
+
+void check(bool condition, const char* what) {
+    if (condition) return;
+    std::fprintf(stderr, "FAIL: %s\n", what);
+    ++failures;
+}
+
+void set_env_value(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value == nullptr ? "" : value);
+#else
+    if (value == nullptr) {
+        unsetenv(name);
+    } else {
+        setenv(name, value, 1);
+    }
+#endif
+}
+
+const char* env_value(const std::vector<std::pair<std::string, std::string>>& env,
+                      const char* name) {
+    for (const auto& [key, value] : env) {
+        if (key == name) return value.c_str();
+    }
+    return nullptr;
+}
+
+void check_env(const std::vector<std::pair<std::string, std::string>>& env, const char* name,
+               const char* expected) {
+    const char* actual = env_value(env, name);
+    if (actual == nullptr) {
+        std::fprintf(stderr, "FAIL: env %s missing, want %s\n", name, expected);
+        ++failures;
+        return;
+    }
+    if (std::strcmp(actual, expected) != 0) {
+        std::fprintf(stderr, "FAIL: env %s=%s, want %s\n", name, actual, expected);
+        ++failures;
+    }
+}
+
+} // namespace
+
+int main() {
+    using ninfer::ControllerMode;
+    using namespace ninfer;
+
+    // Gate: default off, only an explicit non-"0" enables it.
+    set_env_value("NINFER_CONTROLLER_RECIPE", nullptr);
+    check(!controller_recipe_enabled(), "recipe gate is off when unset");
+    set_env_value("NINFER_CONTROLLER_RECIPE", "0");
+    check(!controller_recipe_enabled(), "NINFER_CONTROLLER_RECIPE=0 is off");
+    set_env_value("NINFER_CONTROLLER_RECIPE", "1");
+    check(controller_recipe_enabled(), "NINFER_CONTROLLER_RECIPE=1 enables the recipe");
+
+    // Every supported lane count has a profile; arbitrary lane counts are refused.
+    for (const std::uint32_t c : {1U, 2U, 4U, 8U}) {
+        check(controller_recipe_profile(ControllerMode::Auto, c).supported,
+              "supported lane count has an auto profile");
+    }
+    check(!controller_recipe_profile(ControllerMode::Auto, 3).supported,
+          "C=3 is not a tuned recipe lane count");
+    check(controller_recipe_env_defaults(controller_recipe_profile(ControllerMode::Auto, 3)).empty(),
+          "unsupported profile emits no env defaults");
+
+    // auto = the measured 262k recipe: C1 gains incremental pin; C2/C4 get chunk4096+ALLOW_BIG;
+    // C4 uses the console-tuned memory split; C8 uses the known-safe state8/slots49152 pair.
+    const auto c1 = controller_recipe_profile(ControllerMode::Auto, 1);
+    check(c1.keep_tail_capture && c1.prefill_chunk == 4096 && c1.lane_quantum == 1 &&
+              c1.state_image_slots == 1 && c1.qsa_stream_slots == 65536 &&
+              c1.expert_cache_mb == 16000,
+          "auto C1 tuned recipe fields");
+    const auto c1_env = controller_recipe_env_defaults(c1);
+    check_env(c1_env, "NINFER_HL_PIN_INCREMENTAL", "1");
+    check_env(c1_env, "NINFER_ALLOW_BIG_PREFILL_CHUNK", "1");
+    check_env(c1_env, "NINFER_PREFILL_KEEP_TAIL_CAPTURE", "1");
+    check(env_value(c1_env, "NINFER_PREFILL_LANE_QUANTUM") == nullptr,
+          "lane quantum is live-owned, not an env default");
+    check(env_value(c1_env, "NINFER_MOE_TOKEN_FAST") == nullptr,
+          "C1 has no batch token-fast flags");
+
+    const auto c2 = controller_recipe_profile(ControllerMode::Auto, 2);
+    check(c2.state_image_slots == 2 && c2.prefill_chunk == 4096 && c2.allow_big_prefill_chunk &&
+              c2.lane_quantum == 8 && c2.expert_cache_mb == 16000,
+          "auto C2 tuned recipe fields");
+    const auto c2_env = controller_recipe_env_defaults(c2);
+    check_env(c2_env, "NINFER_ALLOW_BIG_PREFILL_CHUNK", "1");
+    check_env(c2_env, "NINFER_MOE_TOKEN_FAST", "1");
+    check_env(c2_env, "NINFER_Q5_C8", "1");
+    check_env(c2_env, "NINFER_DEC_Q8_SHARED", "1");
+    check_env(c2_env, "NINFER_STATE_IMAGE_DEVICE_SLOTS", "2");
+    check_env(c2_env, "NINFER_CONTROLLER_ACTIVE_CONCURRENCY", "2");
+    check_env(c2_env, "NINFER_HOST_LEG_GRAPH_BATCH", "2");
+
+    const auto c4 = controller_recipe_profile(ControllerMode::Auto, 4);
+    check(c4.qsa_stream_slots == 49152 && c4.expert_cache_mb == 16000 &&
+              c4.state_image_slots == 4 && c4.prefill_chunk == 4096 && c4.keep_tail_capture,
+          "auto C4 measured primary recipe (free 734.4 MiB)");
+    const auto c4_env = controller_recipe_env_defaults(c4);
+    check_env(c4_env, "NINFER_EXPERT_CACHE_MB", "16000");
+    check_env(c4_env, "NINFER_QSA_STREAM_SLOTS", "49152");
+    check_env(c4_env, "NINFER_STATE_IMAGE_DEVICE_SLOTS", "4");
+    check_env(c4_env, "NINFER_ALLOW_BIG_PREFILL_CHUNK", "1");
+    check_env(c4_env, "NINFER_QSA_HOST_TIER_WINDOW", "524288");
+    check_env(c4_env, "NINFER_MIN_FREE_AFTER_MIB", "600");
+
+    const auto c8 = controller_recipe_profile(ControllerMode::Auto, 8);
+    check(c8.state_image_slots == 8 && c8.qsa_stream_slots == 49152 &&
+              c8.expert_cache_mb == 15700 && c8.prefill_chunk == 2048 &&
+              c8.allow_big_prefill_chunk == false && !c8.keep_tail_capture && c8.lane_quantum == 8,
+          "auto C8 avoids the known slots65536 WDDM edge and keeps the merge fold");
+    const auto c8_env = controller_recipe_env_defaults(c8);
+    check(env_value(c8_env, "NINFER_ALLOW_BIG_PREFILL_CHUNK") == nullptr,
+          "C8 auto does not enable big prefill chunks");
+    check_env(c8_env, "NINFER_PREFILL_KEEP_TAIL_CAPTURE", "0");
+
+    // performance: same measured memory placement as auto, gives up capture reuse for merged
+    // prefill throughput, and is otherwise distinguished by the live controller bundle.
+    const auto p4 = controller_recipe_profile(ControllerMode::Performance, 4);
+    check(p4.supported && p4.qsa_stream_slots == 49152 && p4.expert_cache_mb == 16000 &&
+              p4.keep_tail_capture == false && p4.lane_quantum == 8 &&
+              p4.state_image_slots == 4 && p4.prefill_chunk == 4096,
+          "performance C4 keeps the measured memory placement, drops capture keep-tail");
+    const auto p2 = controller_recipe_profile(ControllerMode::Performance, 2);
+    check(!p2.keep_tail_capture && p2.prefill_chunk == 4096 && p2.lane_quantum == 8,
+          "performance C2 keeps throughput scheduling and drops capture keep-tail");
+    check_env(controller_recipe_env_defaults(p4), "NINFER_PREFILL_KEEP_TAIL_CAPTURE", "0");
+
+    // stable: memory headroom first, no big chunk, one StateImage, Q=1, no enlarged host window.
+    const auto s4 = controller_recipe_profile(ControllerMode::Stable, 4);
+    check(s4.supported && s4.qsa_stream_slots == 32768 && s4.expert_cache_mb == 14000 &&
+              s4.state_image_slots == 1 && s4.prefill_chunk == 2048 &&
+              !s4.allow_big_prefill_chunk && s4.lane_quantum == 1 && s4.keep_tail_capture,
+          "stable C4 memory-first recipe");
+    const auto s4_env = controller_recipe_env_defaults(s4);
+    check(env_value(s4_env, "NINFER_ALLOW_BIG_PREFILL_CHUNK") == nullptr,
+          "stable does not allow big prefill chunks");
+    check(env_value(s4_env, "NINFER_QSA_HOST_TIER_WINDOW") == nullptr,
+          "stable lets qsa_host_tier_policy keep the bounded host window");
+    check_env(s4_env, "NINFER_HL_PIN_INCREMENTAL", "1");
+    check_env(s4_env, "NINFER_PREFILL_KEEP_TAIL_CAPTURE", "1");
+    check_env(s4_env, "NINFER_QSA_STREAM_SLOTS", "32768");
+    check_env(s4_env, "NINFER_EXPERT_CACHE_MB", "14000");
+
+    // The live scheduler answer follows controller_mode() without touching any env. It is zero
+    // without an applied gated startup scene, Q=8 in auto/performance for C>=2 and Q=1 in stable.
+    set_controller_mode_runtime(ControllerMode::Auto);
+    controller_recipe_mark_applied(ControllerMode::Auto, 4, 262144);
+    check(controller_recipe_prefill_lane_quantum() == 8, "auto C4 live quantum is 8");
+    set_controller_mode_runtime(ControllerMode::Performance);
+    check(controller_recipe_prefill_lane_quantum() == 8, "performance C4 live quantum is 8");
+    set_controller_mode_runtime(ControllerMode::Stable);
+    check(controller_recipe_prefill_lane_quantum() == 1, "stable C4 live quantum is 1");
+    set_controller_mode_runtime(ControllerMode::Auto);
+    set_env_value("NINFER_CONTROLLER_RECIPE", "0");
+    check(controller_recipe_prefill_lane_quantum() == 0, "live quantum is off without the gate");
+
+    if (failures == 0) {
+        std::printf("controller recipe: ok\n");
+        return 0;
+    }
+    std::fprintf(stderr, "controller recipe: %d failure(s)\n", failures);
+    return 1;
+}

@@ -27,6 +27,9 @@ class HostExpertResidency;
 namespace ninfer::runtime {
 
 [[nodiscard]] EngineOptions normalize_engine_options(EngineOptions options);
+// Opt-in controller recipe: set the gated profile's startup env defaults/options exactly once.
+// Idempotent after the first supported scene. See core/controller_recipe.h and docs section 186.
+void apply_controller_recipe_defaults(EngineOptions& options);
 
 struct ModelInstance {
     using ModelContract = models::text_arch::RuntimeTypes;
