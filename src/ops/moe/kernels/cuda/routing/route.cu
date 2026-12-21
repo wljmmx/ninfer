@@ -290,4 +290,64 @@ void launch_route(const Tensor& x, const Weight& control, const ExpertRoutes& ro
                                                   execution);
     }
 }
+
+namespace {
+
+template <class S>
+void launch_router_projection_shape(const Tensor& x, const Weight& control, float* scores,
+                                    const RouterPlan& plan, CudaExecutionView execution) {
+    const auto* input   = static_cast<const __nv_bfloat16*>(x.data);
+    const auto* weights = static_cast<const __nv_bfloat16*>(control.qdata);
+    const auto stream   = execution.stream;
+    const int tokens    = x.ne[1];
+    if (plan.algorithm == RouterAlgorithm::Vector) {
+        router_vector<S><<<S::control_rows, 256, 0, stream>>>(input, weights, scores,
+                                                               MoeExecutionHints{});
+    } else if (plan.algorithm == RouterAlgorithm::Mma) {
+        router_mma_kernel<S>
+            <<<dim3((S::control_rows + 15) / 16, (tokens + 63) / 64), 256, 0, stream>>>(
+                input, weights, scores, tokens);
+    } else {
+        throw std::logic_error("router logits: the token-tile router layout has no two-phase form");
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <class S>
+void launch_select_from_scores_shape(const float* scores, const ExpertRoutes& routes,
+                                     const Tensor& shared, const RouterPlan& plan, int tokens,
+                                     CudaExecutionView execution) {
+    if (plan.algorithm == RouterAlgorithm::TokenTile || plan.count_assignments) {
+        throw std::logic_error("route select: a token-tile or count-assignment plan needs the fused route");
+    }
+    auto* ids   = static_cast<int*>(routes.ids.data);
+    auto* alpha = static_cast<float*>(routes.coefficients.data);
+    auto* beta  = static_cast<float*>(shared.data);
+    select_routes<S, false><<<tokens, 32, 0, execution.stream>>>(scores, ids, alpha, beta,
+                                                                plan.programmatic);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+} // namespace
+
+void launch_router_logits(const Tensor& x, const Weight& control, float* scores,
+                          const RouterPlan& plan, CudaExecutionView execution) {
+    if (control.k == 2560) {
+        launch_router_projection_shape<SwiGLUH2560I640E512K10>(x, control, scores, plan, execution);
+    } else {
+        launch_router_projection_shape<SwiGLUH2048I512E256K8>(x, control, scores, plan, execution);
+    }
+}
+
+void launch_route_select_from_scores(const float* scores, int experts, const ExpertRoutes& routes,
+                                     const Tensor& shared, const RouterPlan& plan, int tokens,
+                                     CudaExecutionView execution) {
+    if (experts == 512) {
+        launch_select_from_scores_shape<SwiGLUH2560I640E512K10>(scores, routes, shared, plan, tokens,
+                                                               execution);
+    } else {
+        launch_select_from_scores_shape<SwiGLUH2048I512E256K8>(scores, routes, shared, plan, tokens,
+                                                              execution);
+    }
+}
 } // namespace ninfer::ops::detail::moe_cuda::routing

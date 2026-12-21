@@ -70,6 +70,9 @@ struct LoopAdapter {
     int core_end = 32;             ///< exclusive
     int coda_lora_layers = 8;      ///< layers [core_end, core_end + coda_lora_layers)
     int t_max = 3;                 ///< checkpoint trained T_max (for slot clamping)
+    int max_passes = 0;            ///< sidecar max_passes (v3 nested loop_config; 0 = not stated)
+    int version = 0;               ///< sidecar version (0 = flat v2 sidecar without one)
+    std::string arch;              ///< sidecar arch ("qwen4_exp" for v3; empty for v2)
     float lora_alpha = 32.0f;
     float cd_omega = 0.0f;
     bool cd_thinking = false;      ///< --loop-cd-thinking: gate LoopCD-Hidden to active <think>...</think> spans
@@ -299,6 +302,20 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
 void loop_lora_add_bf16(const void* x_bf16, int x_ld, void* y_bf16, int y_ld, int pass,
                         int64_t layer, LoopTarget target, int n_tok, void* stream);
 
+/// Same as loop_lora_add_bf16, but adds only the output rows [row_begin, row_begin + rows) of the
+/// LoRA's [out_dim, rank] B matrix. The Qwen4Exp fused q_proj writes query and gate into two
+/// separately allocated buffers; its adapter row order is [query; gate], so each half is added
+/// through this range form.
+void loop_lora_add_bf16_rows(const void* x_bf16, int x_ld, void* y_bf16, int y_ld, int pass,
+                             int64_t layer, LoopTarget target, int n_tok, int row_begin, int rows,
+                             void* stream);
+
+/// BF16 activation in, FP32 output accumulator: y[t * y_ld + i] += delta (no bf16 rounding of y).
+/// Used where the hooked projection produces FP32 values (the GDN control alpha/beta accumulators,
+/// the MoE router logits).
+void loop_lora_add_bf16_f32(const void* x_bf16, int x_ld, float* y, int y_ld, int pass,
+                            int64_t layer, LoopTarget target, int n_tok, void* stream);
+
 /// The bf16 twin of `loop_lora_add_gated`: same conversion path as `loop_lora_add_bf16`, but the coda
 /// layers scale their delta rows by `cd_omega` for the tokens whose `flag` entry is >0.5. A caller that
 /// passes `flag == nullptr` or a non-coda layer gets the ungated result, so this is safe to call on
@@ -318,6 +335,12 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
 ///   beta_out[t, h] = sigmoid(beta[t, h])
 void loop_gdn_ab_epilogue(const float* alpha, const float* beta, const float* dt, const float* ssm_a,
                           float* gate_out, float* beta_out, int hv, int n_tok, void* stream);
+
+/// The GDN control epilogue applied in place to raw accumulators after the kGdnA/kGdnB LoRA deltas
+/// were added: alpha_out = -exp(a_log[h]) * softplus(alpha_raw + dt_bias[h]);
+/// beta_out = sigmoid(beta_raw). Matches ops::gdn_control bit for bit.
+void loop_gdn_control_epilogue(float* alpha_raw, float* beta_raw, const float* a_log,
+                               const float* dt_bias, int hv, int n_tok, void* stream);
 
 /// Optional ratio-preserving LoopCD-Hidden on `[n_tok, hc_dim]` when `omega != 0.0f`.
 void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float omega, int n_tok, void* stream);

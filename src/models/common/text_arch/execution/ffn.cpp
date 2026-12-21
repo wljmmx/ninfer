@@ -8,6 +8,7 @@
 #include "models/common/text_arch/execution/layer_capture.h"
 #include "models/common/text_arch/execution/step_gate.h"
 #include "models/common/text_arch/execution/verify_probe.h"
+#include "ops/loop/loop_adapter.hpp"
 #include "ops/moe/ggml/ggml_experts.h"
 #include "ops/linear/ggml/ggml_linear.h"
 #include "ops/moe/kernels/cuda/groupwise_int/launch.h"
@@ -2964,7 +2965,8 @@ bool prefill_cpu_share_diag() {
 // route computed on the CPU and one computed on the Device still land in the same layer arithmetic.
 void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor& residual,
                    WorkspaceArena& workspace, DeviceExecutionView execution,
-                   const RoutedMoeParameters* predict_next) {
+                   const RoutedMoeParameters* predict_next, int loop_pass = -1,
+                   int loop_layer = -1) {
     // port (sm_89): where a prefill FFN layer's 70-100 ms goes. The layer wall already proved it is
     // all FFN, the fill and the upload legs account for 17 ms of it and the kernels for 0.8 ms, so
     // the remaining sections are separated here: route read-back (which is the layer's one
@@ -3135,11 +3137,31 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
         !(streaming && moe.stream->pred_ring_armed()) &&
         route_ids_pipeline().enabled;
     {
-        const auto block = workspace.alloc_bytes(ops::topk_softmax_route_workspace_capacity_bytes(
-            route_profile, columns, columns));
-        MemoryArena arena(MemorySpan{block.data, block.bytes, execution.device()});
-        ops::topk_softmax_route(hidden, route_profile, moe.control, routes, shared_coeff, arena,
-                                execution);
+        const auto& loop_la = ninfer::loop::loop_adapter();
+        const bool loop_armed = loop_pass >= 0 && loop_layer >= 0 && loop_la.loaded() &&
+                                !loop_la.dual_coda && !ninfer::loop::loop_adapter_bypass();
+        const bool loop_gate =
+            loop_armed && loop_la.has_lora(loop_pass, loop_layer, ninfer::loop::LoopTarget::kMoeGate);
+        if (loop_gate) {
+            // v3 gated_workspace kMoeGate: expose the FP32 router logits, add the LoRA delta to the
+            // E expert rows (the shared-score row E is untouched), then select from the result.
+            const int score_rows = (routed.experts + 4) / 4 * 4;
+            Tensor logits = workspace.alloc(DType::FP32, {score_rows, columns});
+            ops::moe_router_logits(hidden, route_profile, moe.control, logits, execution);
+            ninfer::loop::loop_lora_add_bf16_f32(hidden.data, hidden.ne[0],
+                                                 static_cast<float*>(logits.data), score_rows,
+                                                 loop_pass, loop_layer,
+                                                 ninfer::loop::LoopTarget::kMoeGate, columns,
+                                                 stream);
+            ops::moe_route_select_from_logits(logits, route_profile, routes, shared_coeff,
+                                              execution);
+        } else {
+            const auto block = workspace.alloc_bytes(ops::topk_softmax_route_workspace_capacity_bytes(
+                route_profile, columns, columns));
+            MemoryArena arena(MemorySpan{block.data, block.bytes, execution.device()});
+            ops::topk_softmax_route(hidden, route_profile, moe.control, routes, shared_coeff, arena,
+                                    execution);
+        }
     }
     // ledger 123: the issue. It costs a submission and returns; the wait is the consumer's, and it
     // is the consumer's own event rather than a drain of the compute stream.
@@ -4145,6 +4167,14 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
     const auto& shared_down = moe.split->shared_down;
     Tensor act  = workspace.alloc(DType::BF16, {intermediate, columns});
     Tensor term = workspace.alloc(DType::BF16, {hidden_rows, columns});
+    // v3 gated_workspace shared-expert hooks (kShGate/kShUp/kShDown): the fused ggml tails stage
+    // the gate/up projections and the down epilogue inside one kernel, which leaves nowhere for a
+    // LoRA delta to land. A hooked layer therefore takes the unfused five-launch form below and
+    // adds its deltas at each projection's output; every other layer keeps the fused tails.
+    const auto& loop_la = ninfer::loop::loop_adapter();
+    const bool loop_armed = loop_pass >= 0 && loop_layer >= 0 && loop_la.loaded() &&
+                            !loop_la.dual_coda && !ninfer::loop::loop_adapter_bypass();
+    const bool loop_sh = loop_armed && loop_la.has_sh_lora(loop_pass, loop_layer);
     // NINFER_FUSED_MOE_TAIL takes the same tail as one cooperative launch: gate/up/SiLU, a grid-wide
     // barrier, then the down projection with the sigmoid-scaled residual fold. Same arithmetic and
     // roundings as the pair below, one submission instead of two. Default ON (see
@@ -4152,7 +4182,7 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
     // GGML block-decoder cannot express or a grid the device cannot hold co-resident, which falls
     // back to the pair and then to the five launches.
     const bool fused_tail =
-        moe_fusion_default_on("NINFER_FUSED_MOE_TAIL") && columns == 1 &&
+        !loop_sh && moe_fusion_default_on("NINFER_FUSED_MOE_TAIL") && columns == 1 &&
         ops::detail::ggml::launch_swiglu_pair_tail(hidden, shared_gate.weight, shared_up.weight,
                                                    shared_down.weight, shared_coeff, act, residual,
                                                    stream);
@@ -4162,7 +4192,7 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
     // declines (returns false) for any geometry the GGML block-decoder cannot express, which falls
     // back to the five launches unchanged.
     const bool fused_shared =
-        !fused_tail && moe_fusion_default_on("NINFER_FUSED_MOE_OUT") && columns == 1 &&
+        !loop_sh && !fused_tail && moe_fusion_default_on("NINFER_FUSED_MOE_OUT") && columns == 1 &&
         ops::detail::ggml::launch_swiglu_pair(hidden, shared_gate.weight, shared_up.weight, act,
                                               stream);
     if (fused_tail) {
@@ -4177,9 +4207,24 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
         Tensor gate = workspace.alloc(DType::BF16, {intermediate, columns});
         Tensor up   = workspace.alloc(DType::BF16, {intermediate, columns});
         ops::linear(hidden, shared_gate.weight, gate, stream);
+        if (loop_sh) {
+            ninfer::loop::loop_lora_add_bf16(hidden.data, hidden_rows, gate.data, intermediate,
+                                             loop_pass, loop_layer,
+                                             ninfer::loop::LoopTarget::kShGate, columns, stream);
+        }
         ops::linear(hidden, shared_up.weight, up, stream);
+        if (loop_sh) {
+            ninfer::loop::loop_lora_add_bf16(hidden.data, hidden_rows, up.data, intermediate,
+                                             loop_pass, loop_layer,
+                                             ninfer::loop::LoopTarget::kShUp, columns, stream);
+        }
         ops::silu_mul(gate, up, act, stream);
         ops::linear(act, shared_down.weight, term, stream);
+        if (loop_sh) {
+            ninfer::loop::loop_lora_add_bf16(act.data, intermediate, term.data, hidden_rows,
+                                             loop_pass, loop_layer,
+                                             ninfer::loop::LoopTarget::kShDown, columns, stream);
+        }
         ops::scaled_add(term, shared_coeff, residual, stream);
     }
     verify_dump("shared-coeff", shared_coeff, static_cast<std::int32_t>(columns),
@@ -5449,7 +5494,8 @@ std::size_t ffn_workspace_bytes(const FfnParameters& parameters, std::int32_t fi
 
 void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual,
          const ops::SparseMoeHints& hints, WorkspaceArena& workspace, DeviceExecutionView execution,
-         bool mtp, const Tensor* predictor_input, const RoutedMoeParameters* predict_next) {
+         bool mtp, const Tensor* predictor_input, const RoutedMoeParameters* predict_next,
+         int loop_pass, int loop_layer) {
     const auto stream  = execution.stream;
     auto scope         = workspace.scope();
     const auto columns = hidden.ne[1];
@@ -5469,7 +5515,8 @@ void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual
         // resident, but its layer is not the fused one streamed_ffn() runs: three pool runs, a
         // separate routing call and the shared expert as its own projection pair.
         if (moe->split) {
-            split_moe_ffn(hidden, *moe, residual, workspace, execution, predict_next);
+            split_moe_ffn(hidden, *moe, residual, workspace, execution, predict_next, loop_pass,
+                          loop_layer);
             return;
         }
         if (moe->stream) {

@@ -65,7 +65,7 @@ bool launch_mma(const Inputs& in, GdnControlOutputs out, Scratch scratch,
                     static_cast<const float*>(in.a_log.data),
                     static_cast<const float*>(in.dt_bias.data),
                     static_cast<float*>(scratch.partial.data), static_cast<float*>(result.g.data),
-                    static_cast<float*>(result.beta.data), columns));
+                    static_cast<float*>(result.beta.data), columns, result.raw));
             } else {
                 mma_kernel<Geometry, Split, Full, Warps, Normalize, Capacity>
                     <<<grid, Warps * 32, shared, execution.stream>>>(
@@ -77,7 +77,7 @@ bool launch_mma(const Inputs& in, GdnControlOutputs out, Scratch scratch,
                         static_cast<const float*>(in.dt_bias.data),
                         static_cast<float*>(scratch.partial.data),
                         static_cast<float*>(result.g.data), static_cast<float*>(result.beta.data),
-                        columns);
+                        columns, result.raw);
             }
         };
         if constexpr (Normalize)

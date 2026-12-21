@@ -19,7 +19,10 @@ void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual
          // of this layer its router is scored against the residual just produced, and the answer is
          // handed to that layer's stream. Null on the last layer, and a no-op unless
          // NINFER_PREFETCH_PREDICT is set.
-         const RoutedMoeParameters* predict_next = nullptr);
+         const RoutedMoeParameters* predict_next = nullptr,
+         // gated_workspace loop adapter hooks (v3): the step run_layers is executing, or -1 when
+         // no loop hook applies to this FFN call.
+         int loop_pass = -1, int loop_layer = -1);
 
 // Probe-only plumbing (NINFER_LAYER_PROBE=2, decode only): the layer loop records the residual
 // stream after each layer and hands it back as the next layer's predictor input. Both are no-ops

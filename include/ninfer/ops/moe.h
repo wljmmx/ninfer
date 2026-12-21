@@ -146,6 +146,16 @@ void topk_softmax_route(const Tensor& x, const RouteProfile& profile, const Weig
                         ExpertRoutes& routes, Tensor& shared_coefficients, MemoryArena& workspace,
                         CudaExecutionView execution);
 
+// Two-phase routing (loop adapter kMoeGate hook): the logits plane is exposed so a LoRA delta can be
+// added to its first E rows before top-k. logits is a contiguous FP32 [roundup(E,4), T] plane,
+// token t at logits[t * roundup(E,4) + e]. Vector and Mma router plans only (the Qwen4Exp h2560
+// shape); no workspace is needed. Same math as topk_softmax_route when no delta is added.
+void moe_router_logits(const Tensor& x, const RouteProfile& profile, const Weight& control,
+                       Tensor& logits, CudaExecutionView execution);
+void moe_route_select_from_logits(const Tensor& logits, const RouteProfile& profile,
+                                  ExpertRoutes& routes, Tensor& shared_coefficients,
+                                  CudaExecutionView execution);
+
 // F_e(x)=down_e*(SiLU(gate_e*x)*(up_e*x)). Sum coefficient[j,t]*F_ids[j,t](x[:,t]) over subset.
 // The shared overload adds coefficients[t]*F_shared(x[:,t]) exactly once, including for None.
 // x is contiguous BF16 [H,T], destination is contiguous FP32 or BF16 [H,T], T>0. Both,

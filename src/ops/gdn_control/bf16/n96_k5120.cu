@@ -12,7 +12,7 @@ void launch_n96_k5120(const Inputs& in, GdnControlOutputs out, Plan plan, Scratc
             static_cast<const __nv_bfloat16*>(in.x.data), static_cast<const __nv_bfloat16*>(in.a),
             static_cast<const __nv_bfloat16*>(in.b), static_cast<const float*>(in.a_log.data),
             static_cast<const float*>(in.dt_bias.data), static_cast<float*>(out.g.data),
-            static_cast<float*>(out.beta.data));
+            static_cast<float*>(out.beta.data), out.raw);
         CUDA_CHECK(cudaGetLastError());
         return;
     }

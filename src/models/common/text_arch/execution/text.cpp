@@ -28,6 +28,7 @@
 #include "ninfer/ops/rmsnorm.h"
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ninfer/ops/gdn_control.h"
+#include "ops/gdn_input_proj/gdn_projected_conv.h"
 #include "ninfer/ops/gated_residual.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/w4a8.h"
@@ -2760,6 +2761,21 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
     Tensor k_flat    = k.view({dimension(config_.attention->key_width()), T});
     Tensor v_flat    = v.view({dimension(config_.attention->key_width()), T});
     attention_projection(h, p, q_flat, gate_flat, k_flat, v_flat, work_, s);
+    if (loop_hook_active_ && loop_hook_layer_ == fidx) {
+        // gated_workspace QSA hooks on the dense attention arm (same sites as qsa_mix).
+        const int loop_N  = static_cast<int>(dimension(config_.hidden_size));
+        const int loop_QW = static_cast<int>(dimension(config_.attention->query_width()));
+        const int loop_KW = static_cast<int>(dimension(config_.attention->key_width()));
+        ninfer::loop::loop_lora_add_bf16_rows(h.data, loop_N, q_flat.data, loop_QW, loop_hook_pass_,
+                                              fidx, ninfer::loop::LoopTarget::kQsaQ, T, 0, loop_QW, s);
+        ninfer::loop::loop_lora_add_bf16_rows(h.data, loop_N, gate_flat.data, loop_QW, loop_hook_pass_,
+                                              fidx, ninfer::loop::LoopTarget::kQsaQ, T, loop_QW,
+                                              loop_QW, s);
+        ninfer::loop::loop_lora_add_bf16(h.data, loop_N, k_flat.data, loop_KW, loop_hook_pass_, fidx,
+                                         ninfer::loop::LoopTarget::kQsaK, T, s);
+        ninfer::loop::loop_lora_add_bf16(h.data, loop_N, v_flat.data, loop_KW, loop_hook_pass_, fidx,
+                                         ninfer::loop::LoopTarget::kQsaV, T, s);
+    }
     nan_probe_tensor("attn-proj-q", q_flat, 100 + std::size_t(fidx), s);
     nan_probe_tensor("attn-proj-k", k_flat, 100 + std::size_t(fidx), s);
     nan_probe_tensor("attn-proj-v", v_flat, 100 + std::size_t(fidx), s);
@@ -2870,6 +2886,12 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
         } else {
             ops::linear_add(attn_out, p.output.weight, x, p.output.policy, work_, s);
         }
+        if (loop_hook_active_ && loop_hook_layer_ == fidx) {
+            const int loop_N  = static_cast<int>(dimension(config_.hidden_size));
+            const int loop_QW = static_cast<int>(dimension(config_.attention->query_width()));
+            ninfer::loop::loop_lora_add_bf16(attn_out.data, loop_QW, x.data, loop_N, loop_hook_pass_,
+                                             fidx, ninfer::loop::LoopTarget::kQsaO, T, s);
+        }
     }
 }
 
@@ -2878,6 +2900,18 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     const auto& p  = std::get<GdnParameters>(w.mixer);
     cudaStream_t s = ctx_.stream;
     const int T    = x.ne[1];
+    // gated_workspace per-target LoRA hooks (v3 loop adapter): the step run_layers is running.
+    const bool loop_hook = loop_hook_active_ && loop_hook_layer_ == gidx;
+    const int loop_N  = static_cast<int>(dimension(config_.hidden_size));
+    const int loop_hv = static_cast<int>(dimension(config_.gdn->linear_num_value_heads));
+    const int loop_ZV = static_cast<int>(dimension(config_.gdn->value_width()));
+    const int loop_C  = 2 * static_cast<int>(dimension(config_.gdn->key_width())) + loop_ZV;
+    const auto loop_hook_add = [&](const Tensor& in, int in_ld, Tensor& out, int out_ld,
+                                   ninfer::loop::LoopTarget target) {
+        if (!loop_hook) { return; }
+        ninfer::loop::loop_lora_add_bf16(in.data, in_ld, out.data, out_ld, loop_hook_pass_,
+                                         gidx, target, T, s);
+    };
     // NINFER_GDN_SKIP_* (diagnostic, single-token only): leave one stage of the GDN mixer out of the
     // step so its share of the per-token GPU time is read from the decode rate. Numbers are
     // meaningless with any of these set.
@@ -2901,10 +2935,32 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     Tensor beta        = control.beta;
     if (normalized != nullptr) {
         // The four-stream correction already produced the grouped norm, so only the two control
-        // projections remain.
+        // projections remain. A gated_workspace adapter's kGdnA/kGdnB LoRAs are added to the raw
+        // (pre-epilogue) alpha/beta accumulators: run the projection in raw mode, add both deltas,
+        // then apply the same -exp(a_log) * softplus(alpha + dt_bias) / sigmoid epilogue.
         if (!(gdn_skip_ctrl && T == 1)) {
-            ops::gdn_control_proj(h, p.control, p.a_log, p.dt_bias, {g, beta}, work_,
-                                  ctx_.execution_view());
+            const auto& la = ninfer::loop::loop_adapter();
+            const bool loop_ab = loop_hook &&
+                                 (la.has_lora(loop_hook_pass_, gidx, ninfer::loop::LoopTarget::kGdnA) ||
+                                  la.has_lora(loop_hook_pass_, gidx, ninfer::loop::LoopTarget::kGdnB));
+            if (loop_ab) {
+                ops::gdn_control_proj(h, p.control, p.a_log, p.dt_bias, {g, beta, true}, work_,
+                                      ctx_.execution_view());
+                ninfer::loop::loop_lora_add_bf16_f32(h.data, loop_N, static_cast<float*>(g.data),
+                                                    loop_hv, loop_hook_pass_, gidx,
+                                                    ninfer::loop::LoopTarget::kGdnA, T, s);
+                ninfer::loop::loop_lora_add_bf16_f32(h.data, loop_N, static_cast<float*>(beta.data),
+                                                    loop_hv, loop_hook_pass_, gidx,
+                                                    ninfer::loop::LoopTarget::kGdnB, T, s);
+                ninfer::loop::loop_gdn_control_epilogue(static_cast<float*>(g.data),
+                                                        static_cast<float*>(beta.data),
+                                                        static_cast<const float*>(p.a_log.data),
+                                                        static_cast<const float*>(p.dt_bias.data),
+                                                        loop_hv, T, s);
+            } else {
+                ops::gdn_control_proj(h, p.control, p.a_log, p.dt_bias, {g, beta}, work_,
+                                      ctx_.execution_view());
+            }
         }
     } else {
         if (!(gdn_skip_ctrl && T == 1)) {
@@ -2952,7 +3008,38 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
             z.view({dimension(config_.gdn->value_width()), width, active_sequence_batch_});
         Tensor conv_states = state_.layer_view(static_cast<std::uint32_t>(gidx)).conv;
         const Tensor valid = active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
-        if (gdn_state_action_ == GdnStateAction::RecordForReplay) {
+        if (loop_hook) {
+            // v3 gated_workspace hooks: the fused projection+convolution paths below hide the
+            // pre-conv projection output the kGdnQkv/kGdnZ LoRAs have to land on. Run the same
+            // composition the prefill path uses instead: project, add the two deltas, convolve
+            // against the bound state slots. Everything here is device-only and graph safe.
+            Tensor z_flat_hook = z.view({dimension(config_.gdn->value_width()), T});
+            if (gdn_state_action_ == GdnStateAction::RecordForReplay) {
+                if (replay_records_ == nullptr) {
+                    throw std::logic_error("Replay-record GDN has no record storage");
+                }
+                GdnReplayRecordLayer records = replay_records_->layer(gidx, active_sequence_batch_);
+                Tensor record_flat(records.conv.data, records.conv.dtype, {loop_C, T});
+                gdn_projection(h, p, record_flat, z_flat_hook, work_, s);
+                loop_hook_add(h, loop_N, record_flat, loop_C, ninfer::loop::LoopTarget::kGdnQkv);
+                loop_hook_add(h, loop_N, z_flat_hook, loop_ZV, ninfer::loop::LoopTarget::kGdnZ);
+                // The record plane is the packed [channels, width, rows] projection; the record
+                // launch reads it and leaves the history alone.
+                ops::detail::gdn_projected_conv_record_launch(
+                    records.conv, p.convolution, conv_states, valid,
+                    *active_linear_state_source_slots_, query_output, key_output, value_output, s);
+            } else {
+                Tensor qkv = workspace::gdn_prefill_conv(work_, config_, T);
+                gdn_projection(h, p, qkv, z_flat_hook, work_, s);
+                loop_hook_add(h, loop_N, qkv, loop_C, ninfer::loop::LoopTarget::kGdnQkv);
+                loop_hook_add(h, loop_N, z_flat_hook, loop_ZV, ninfer::loop::LoopTarget::kGdnZ);
+                Tensor projected = qkv.view({loop_C, width, active_sequence_batch_});
+                ops::detail::gdn_projected_conv_snapshot_launch(
+                    projected, p.convolution, conv_states, valid,
+                    *active_linear_state_source_slots_, *active_linear_state_destination_slots_,
+                    query_output, key_output, value_output, s);
+            }
+        } else if (gdn_state_action_ == GdnStateAction::RecordForReplay) {
             if (replay_records_ == nullptr) {
                 throw std::logic_error("Replay-record GDN has no record storage");
             }
@@ -2978,6 +3065,8 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
             Tensor qkv = workspace::gdn_prefill_conv(work_, config_, T);
             Tensor z_flat = z.view({dimension(config_.gdn->value_width()), T});
             gdn_projection(h, p, qkv, z_flat, work_, s);
+            loop_hook_add(h, loop_N, qkv, loop_C, ninfer::loop::LoopTarget::kGdnQkv);
+            loop_hook_add(h, loop_N, z_flat, loop_ZV, ninfer::loop::LoopTarget::kGdnZ);
             // Column-window helper: the split op takes writable Tensor& operands and Tensor::slice
             // returns a temporary, so each row's window is built explicitly from the base pointer.
             const auto row_window = [](Tensor& source, std::int32_t first, std::int32_t columns) {
@@ -3019,6 +3108,8 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
             CUDA_CHECK(cudaMemsetAsync(qkv.data, 0x80, qkv.bytes(), s));
         }
         gdn_projection(h, p, qkv, z_flat, work_, s);
+        loop_hook_add(h, loop_N, qkv, loop_C, ninfer::loop::LoopTarget::kGdnQkv);
+        loop_hook_add(h, loop_N, z_flat, loop_ZV, ninfer::loop::LoopTarget::kGdnZ);
     if (gdn_op_timing) { gdn_stamp[2] = std::chrono::steady_clock::now(); }
         if (dump_gdn) {
             gdn_dump_plane("qkv", qkv,
@@ -3192,6 +3283,9 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                 ops::linear_add(gdn_out, p.output.weight, x, p.output.policy, work_, s);
             }
         }
+        // kGdnOut: the adapter's out_proj LoRA reads the gated/normalized recurrent output and adds
+        // to the projection result already in x (the block product).
+        loop_hook_add(gdn_out, loop_ZV, x, loop_N, ninfer::loop::LoopTarget::kGdnOut);
     }
     if (gdn_op_timing) {
         gdn_stamp[6] = std::chrono::steady_clock::now();
@@ -3263,7 +3357,9 @@ void TextContext::mlp_tail(const BlockParameters& weights, Tensor& x, Phase phas
         // Q68b probe: score this layer's router against the residual stream the previous layer left
         // behind, then record this layer's own for the next one. Both calls are no-ops unless
         // NINFER_LAYER_PROBE=2.
-        router_probe_input(ctx_.execution_view().device()), predict_next);
+        router_probe_input(ctx_.execution_view().device()), predict_next,
+        loop_hook_active_ ? loop_hook_pass_ : -1,
+        loop_hook_active_ ? static_cast<int>(loop_hook_layer_) : -1);
     router_probe_save(x);
     // Q30/P6: the prediction is handed to the next layer's region right here, between the layers, so
     // the copy is in flight before that layer's kernels are queued. Doing it in the next layer's
@@ -3415,18 +3511,6 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
             "set NINFER_LOOP_BYPASS=1 (or unset NINFER_LOOP_ADAPTER) for stock single-pass output, or "
             "NINFER_LOOP_EXPERIMENT=1 for the mechanics-only forward path (no LoRA/coda hooks yet)");
     }
-    if (loop_experiment && ninfer::loop::loop_adapter().loaded() &&
-        !ninfer::loop::loop_adapter_bypass()) {
-        static bool told = false;
-        if (!told) {
-            told = true;
-            std::fprintf(stderr,
-                         "[loop] EXPERIMENT: workspace/cross-pass mixers + per-pass GDN slots only; the "
-                         "LoRA and coda hooks are not applied yet, so the output is not the trained "
-                         "looped model\n");
-            std::fflush(stderr);
-        }
-    }
     const bool prefill = ph == Phase::Prefill;
     const auto nan_probe = [&](const char* tag, const Tensor& value, std::size_t layer) {
         if (probe_env("NINFER_NAN_PROBE") == nullptr || value.data == nullptr) { return; }
@@ -3505,6 +3589,13 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
         const auto& loop_adapter_now = ninfer::loop::loop_adapter();
         const bool loop_pass = loop_experiment && loop_adapter_now.loaded() &&
                                !ninfer::loop::loop_adapter_bypass() && step.pass >= 1;
+        // gated_workspace LoRA hooks: the per-target projections (GDN/QSA/MoE) read this (pass,
+        // layer) from the context while this step runs. Only the v3 gated_workspace format has
+        // those targets; the dual-coda format keeps its own kAttn/kMlp block-output path below.
+        loop_hook_active_ = loop_experiment && loop_adapter_now.loaded() &&
+                            !loop_adapter_now.dual_coda && !ninfer::loop::loop_adapter_bypass();
+        loop_hook_pass_   = step.pass;
+        loop_hook_layer_  = step.layer;
         const std::int32_t loop_tokens = x.ne[1];
         if (loop_pass) {
             if (!loop_scratch_resize(loop_tokens)) {
@@ -3918,6 +4009,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                    step.pass == 0 && step.layer + 1 == loop_adapter_now.core_start) {
             if (loop_scratch_resize(loop_tokens)) { loop_capture_residual(loop_anchor_, loop_tokens); }
         }
+        loop_hook_active_ = false;
     };
     // Execute the layer stack through the loop schedule. With no adapter loaded, or with the
     // runtime bypass on, build_loop_schedule returns the stock [0, n_layers) range with pass 0,

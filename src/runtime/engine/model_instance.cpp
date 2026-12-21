@@ -2917,6 +2917,17 @@ void apply_family_decode_defaults(EngineOptions& options,
     //   multi-concurrency (>=4 lanes) where the device index plane does not fit; the existing
     //   4-image auto default plus 8192 slots at 8 lanes leave room for prefix reuse.
     //   Any explicit NINFER_QSA_* value still wins.
+    // Loop adapter (T>=2): every extra pass rebinds its own QSA table row (pass * max_concurrency),
+    // which the legacy paged layout has no table for (load exits with "QSA table row count is not
+    // divisible by the pass count"). A configured loop adapter therefore turns the streamed-QSA
+    // scene on below the usual context thresholds, so a small-context loop run works without a
+    // second env switch. Only NINFER_LOOP_ADAPTER arms this; stock scenes are untouched, and an
+    // explicit NINFER_QSA_STREAMED=0/1 still wins.
+    if (const char* loop_adapter_env = std::getenv("NINFER_LOOP_ADAPTER");
+        loop_adapter_env != nullptr && *loop_adapter_env != '\0' &&
+        qsa_streamed_env_override() < 0) {
+        set_env_default("NINFER_QSA_STREAMED", "1");
+    }
     const bool qsa_stream_profile =
         qsa_streamed_enabled(controller_mode(), options.max_context);
     if (qsa_stream_profile) {

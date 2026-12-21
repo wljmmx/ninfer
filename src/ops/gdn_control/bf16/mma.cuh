@@ -39,7 +39,7 @@ __global__ __launch_bounds__(Warps * 32, 1) void mma_kernel(
     __nv_bfloat16* __restrict__ normalized_x, float norm_eps,
     const __nv_bfloat16* __restrict__ a_weight, const __nv_bfloat16* __restrict__ b_weight,
     const float* __restrict__ A_log, const float* __restrict__ dt_bias, float* __restrict__ partial,
-    float* __restrict__ g, float* __restrict__ beta, std::int32_t t) {
+    float* __restrict__ g, float* __restrict__ beta, std::int32_t t, bool raw) {
     constexpr bool Paired      = Geometry::kPaired;
     constexpr int kHeads       = Geometry::kHeads;
     constexpr int kHidden      = Geometry::kHidden;
@@ -297,13 +297,18 @@ __global__ __launch_bounds__(Warps * 32, 1) void mma_kernel(
                     const std::int64_t out_i =
                         static_cast<std::int64_t>(token) * kHeads + (Paired ? row : row % kHeads);
                     if constexpr (Paired) {
-                        g[out_i]    = -expf(A_log[row]) * softplus(av + dt_bias[row]);
-                        beta[out_i] = sigmoid(bv);
+                        if (raw) {
+                            g[out_i]    = av;
+                            beta[out_i] = bv;
+                        } else {
+                            g[out_i]    = -expf(A_log[row]) * softplus(av + dt_bias[row]);
+                            beta[out_i] = sigmoid(bv);
+                        }
                     } else {
                         if (row >= kHeads)
-                            beta[out_i] = sigmoid(av);
+                            beta[out_i] = raw ? av : sigmoid(av);
                         else
-                            g[out_i] = -expf(A_log[row]) * softplus(av + dt_bias[row]);
+                            g[out_i] = raw ? av : -expf(A_log[row]) * softplus(av + dt_bias[row]);
                     }
                 } else {
                     const std::int64_t base =
@@ -380,8 +385,13 @@ __global__ __launch_bounds__(Warps * 32, 1) void mma_kernel(
                 av *= inv;
                 bv *= inv;
             }
-            g[i]    = -expf(A_log[row]) * softplus(av + dt_bias[row]);
-            beta[i] = sigmoid(bv);
+            if (raw) {
+                g[i]    = av;
+                beta[i] = bv;
+            } else {
+                g[i]    = -expf(A_log[row]) * softplus(av + dt_bias[row]);
+                beta[i] = sigmoid(bv);
+            }
         }
     }
 }

@@ -17,6 +17,7 @@
 #include "models/common/text_arch/execution/diagnostics.h"
 #include "models/common/text_arch/execution/verify_probe.h"
 #include "models/common/text_arch/execution/workspace.h"
+#include "ops/loop/loop_adapter.hpp"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/qsa.h"
@@ -208,6 +209,14 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
     const auto& indexer = *p.indexer;
     cudaStream_t s      = ctx_.stream;
     const int T         = x.ne[1];
+    // gated_workspace per-target LoRA hooks (v3 loop adapter): Q/K/V land on the projection
+    // outputs before their norms/rotations, O on the attention output before the output projection
+    // product. The Q projection is fused as [query; gate] in the adapter row order and the two
+    // halves are separate buffers here, so each half is added through the row-range form.
+    const bool loop_hook = loop_hook_active_ && loop_hook_layer_ == fidx;
+    const int loop_N  = static_cast<int>(dimension(config_.hidden_size));
+    const int loop_QW = static_cast<int>(dimension(config_.attention->query_width()));
+    const int loop_KW = static_cast<int>(dimension(config_.attention->key_width()));
     // The same row/width/slot model every other mixer uses: a merged pass is one rectangle of
     // `width x batch` columns, a decode is that rectangle at width one, a single-lane chunk is
     // width T by one row.
@@ -274,6 +283,17 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
     Tensor k_flat    = projection.key.view({key_w, T});
     Tensor v_flat    = projection.value.view({key_w, T});
     attention_projection(h, p, q_flat, gate_flat, k_flat, v_flat, work_, s);
+    if (loop_hook) {
+        ninfer::loop::loop_lora_add_bf16_rows(h.data, loop_N, q_flat.data, loop_QW, loop_hook_pass_,
+                                              fidx, ninfer::loop::LoopTarget::kQsaQ, T, 0, loop_QW, s);
+        ninfer::loop::loop_lora_add_bf16_rows(h.data, loop_N, gate_flat.data, loop_QW, loop_hook_pass_,
+                                              fidx, ninfer::loop::LoopTarget::kQsaQ, T, loop_QW,
+                                              loop_QW, s);
+        ninfer::loop::loop_lora_add_bf16(h.data, loop_N, k_flat.data, loop_KW, loop_hook_pass_, fidx,
+                                         ninfer::loop::LoopTarget::kQsaK, T, s);
+        ninfer::loop::loop_lora_add_bf16(h.data, loop_N, v_flat.data, loop_KW, loop_hook_pass_, fidx,
+                                         ninfer::loop::LoopTarget::kQsaV, T, s);
+    }
     // The artifact keeps the indexer's two matrices in their own parents, so each is one Linear
     // segment instead of a merged parent no Op overload could take.
     project(h, indexer.query, qsa.index_query, work_, s);
@@ -1049,6 +1069,10 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
             ops::w4a8_linear_add(attn_out, p.output.weight, x, work_, s);
         } else {
             ops::linear_add(attn_out, p.output.weight, x, p.output.policy, work_, s);
+        }
+        if (loop_hook) {
+            ninfer::loop::loop_lora_add_bf16(attn_out.data, loop_QW, x.data, loop_N, loop_hook_pass_,
+                                             fidx, ninfer::loop::LoopTarget::kQsaO, T, s);
         }
     }
 }

@@ -14,6 +14,11 @@ namespace ninfer::ops {
 
 struct GdnControlOutputs {
     Tensor g, beta;
+    /// Raw mode (loop adapter kGdnA/kGdnB hook only): g/beta receive the pre-epilogue projection
+    /// accumulators (alpha, beta) instead of -exp(a_log)*softplus(alpha+dt_bias) / sigmoid(beta),
+    /// so a LoRA delta can be added before the epilogue. The caller then applies
+    /// loop_gdn_control_epilogue. Default false keeps every other caller bit-identical.
+    bool raw = false;
 };
 
 struct GdnNormControlOutputs {

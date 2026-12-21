@@ -298,6 +298,13 @@ private:
     // Loop forward scratch (only allocated when a loop adapter is loaded and the runtime bypass is
     // off). R is the four-stream residual as fp32 [tokens, hc*width]; it is the same element order
     // the HC residual already has, so capture/apply are plain dtype conversions.
+    // gated_workspace per-target LoRA hooks: the (pass, layer) of the step run_layers is currently
+    // executing. The mixer helpers (gdn_mix / qsa_mix / attn_mix / ffn) apply the adapter's
+    // per-target LoRAs at their projection sites while this is armed; a dual-coda adapter never
+    // arms it (its format has only the block-output kAttn/kMlp hooks, applied in run_layers).
+    bool loop_hook_active_ = false;
+    std::int32_t loop_hook_pass_ = 0;
+    std::int64_t loop_hook_layer_ = -1;
     bool loop_scratch_resize(std::int32_t tokens);
     void loop_capture_residual(float* dst, std::int32_t tokens);
     void loop_apply_residual(const float* src, std::int32_t tokens);

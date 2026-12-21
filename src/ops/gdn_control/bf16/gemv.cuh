@@ -10,7 +10,7 @@ namespace ninfer::ops::detail::gdn_control {
 template <int Heads, int Hidden>
 __launch_bounds__(256) __global__ void gemv_kernel(const __nv_bfloat16* x, const __nv_bfloat16* a_weight,
                             const __nv_bfloat16* b_weight, const float* A_log, const float* dt_bias,
-                            float* g, float* beta) {
+                            float* g, float* beta, bool raw) {
     constexpr int kHeads = Heads, kHidden = Hidden, kThreads = 256;
     const int global_row = static_cast<int>(blockIdx.x);
     const bool is_b      = global_row >= kHeads;
@@ -34,10 +34,10 @@ __launch_bounds__(256) __global__ void gemv_kernel(const __nv_bfloat16* x, const
     acc = block_reduce_sum<kThreads>(acc, warp_sums);
     if (threadIdx.x == 0) {
         if (is_b) {
-            beta[row] = sigmoid(acc);
+            beta[row] = raw ? acc : sigmoid(acc);
         } else {
             const float sp = softplus(acc + dt_bias[row]);
-            g[row]         = -expf(A_log[row]) * sp;
+            g[row]         = raw ? acc : -expf(A_log[row]) * sp;
         }
     }
 }
@@ -47,7 +47,7 @@ __launch_bounds__(Threads) __global__ void
 tiled_gemv_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ a_weight,
                   const __nv_bfloat16* __restrict__ b_weight, const float* __restrict__ A_log,
                   const float* __restrict__ dt_bias, float* __restrict__ g,
-                  float* __restrict__ beta, int t) {
+                  float* __restrict__ beta, int t, bool raw) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int logical_row = blockIdx.x, row = logical_row % 48;
     const bool is_b  = logical_row >= 48;
@@ -87,9 +87,9 @@ tiled_gemv_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __re
                 if (lane == 0) {
                     const std::int64_t out = std::int64_t(token0 + c) * 48 + row;
                     if (is_b)
-                        beta[out] = sigmoid(sum);
+                        beta[out] = raw ? sum : sigmoid(sum);
                     else
-                        g[out] = -expf(A_log[row]) * softplus(sum + dt_bias[row]);
+                        g[out] = raw ? sum : -expf(A_log[row]) * softplus(sum + dt_bias[row]);
                 }
             }
         }

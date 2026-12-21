@@ -1153,6 +1153,10 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
     bool per_pass_cond = true;
 
     // Try sidecar JSON (<stem>.json) for core_start, core_end, coda_lora_layers, lora_alpha, t_max, mode.
+    // v3 (Qwen3.8-Flash-Next) checkpoints nest those under "loop_config" next to
+    // {"version":3,"arch":"qwen4_exp"}; older (v2) sidecars are flat. Read the nested object when
+    // present and the root otherwise. version/arch are kept so a v3 file can be refused on a
+    // foreign family and so T>t_max is rejected instead of silently clamping the pass tables.
     {
         std::string jpath = safetensors_path;
         const size_t dot = jpath.rfind(".safetensors");
@@ -1162,22 +1166,36 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
             std::string jtxt((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
             JsonVal jroot;
             if (parse_json(jtxt, jroot) && jroot.type == JsonVal::kObj) {
+                const JsonVal* cfgv = &jroot;
+                if (auto lc = jroot.obj.find("loop_config");
+                    lc != jroot.obj.end() && lc->second.type == JsonVal::kObj) {
+                    cfgv = &lc->second;
+                }
                 auto get_int = [&](const char* k, int& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kNum) dst = (int) it->second.num;
+                    auto it = cfgv->obj.find(k);
+                    if (it != cfgv->obj.end() && it->second.type == JsonVal::kNum) dst = (int) it->second.num;
                 };
                 auto get_flt = [&](const char* k, float& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kNum) dst = (float) it->second.num;
+                    auto it = cfgv->obj.find(k);
+                    if (it != cfgv->obj.end() && it->second.type == JsonVal::kNum) dst = (float) it->second.num;
                 };
                 auto get_bool = [&](const char* k, bool& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kBool) dst = it->second.b;
+                    auto it = cfgv->obj.find(k);
+                    if (it != cfgv->obj.end() && it->second.type == JsonVal::kBool) dst = it->second.b;
                 };
                 auto get_str = [&](const char* k, std::string& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kStr) dst = it->second.str;
+                    auto it = cfgv->obj.find(k);
+                    if (it != cfgv->obj.end() && it->second.type == JsonVal::kStr) dst = it->second.str;
                 };
+                // version/arch live at the root of the v3 document, next to loop_config.
+                if (auto it = jroot.obj.find("version");
+                    it != jroot.obj.end() && it->second.type == JsonVal::kNum) {
+                    cfg.version = (int) it->second.num;
+                }
+                if (auto it = jroot.obj.find("arch");
+                    it != jroot.obj.end() && it->second.type == JsonVal::kStr) {
+                    cfg.arch = it->second.str;
+                }
                 get_int("core_start", cfg.core_start);
                 get_int("core_end", cfg.core_end);
                 get_int("coda_lora_layers", cfg.coda_lora_layers);
@@ -1190,9 +1208,10 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
                 // absent/null use max_passes; an explicit numeric t_max still wins.
                 int max_passes_cfg = 0;
                 get_int("max_passes", max_passes_cfg);
-                const auto tmax_it = jroot.obj.find("t_max");
+                cfg.max_passes = max_passes_cfg >= 2 ? max_passes_cfg : 0;
+                const auto tmax_it = cfgv->obj.find("t_max");
                 const bool has_tmax =
-                    tmax_it != jroot.obj.end() && tmax_it->second.type == JsonVal::kNum;
+                    tmax_it != cfgv->obj.end() && tmax_it->second.type == JsonVal::kNum;
                 if (has_tmax) {
                     cfg.t_max = static_cast<int>(tmax_it->second.num);
                 } else if (max_passes_cfg >= 2) {
@@ -1249,6 +1268,30 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
               std::to_string(cfg.core_end) + ") for n_layers=" + std::to_string(n_layers);
         return false;
     }
+    if (!cfg.dual_coda) {
+        // v3 sidecars name the family they were trained on. The gated_workspace tensors are laid
+        // out for the four-stream qwen4_exp geometry (Flash-Next here); refuse a foreign family
+        // or a version this loader does not know instead of loading silently mismatched hooks.
+        if (cfg.version > 3) {
+            err = "loop_adapter: unsupported v3 loop adapter version " + std::to_string(cfg.version);
+            return false;
+        }
+        if (cfg.version >= 3 && cfg.arch != "qwen4_exp") {
+            err = "loop_adapter: v3 loop adapter arch '" + cfg.arch +
+                  "' is not supported (only 'qwen4_exp')";
+            return false;
+        }
+        if (cfg.arch == "qwen4_exp" && hc != 4) {
+            err = "loop_adapter: arch 'qwen4_exp' needs the four-stream residual (hc=4), model has hc=" +
+                  std::to_string((long long) hc);
+            return false;
+        }
+        if (cfg.max_passes >= 2 && num_passes > cfg.max_passes) {
+            err = "loop_adapter: --loop-passes " + std::to_string(num_passes) +
+                  " exceeds the adapter max_passes=" + std::to_string(cfg.max_passes);
+            return false;
+        }
+    }
     if (cfg.mode != "gated_workspace" && !cfg.dual_coda) {
         err = "loop_adapter: only mode='gated_workspace' is currently implemented (got '" + cfg.mode + "')";
         return false;
@@ -1261,15 +1304,15 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
     g_pub = cfg;
     g_per_pass_cond = per_pass_cond;
 
-    char buf[320];
+    char buf[384];
     if (cfg.cd_thinking) {
-        std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s cd_omega=%.3f cd_thinking=1(%d,%d)",
+        std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s t_max=%d cd_omega=%.3f cd_thinking=1(%d,%d)",
                       cfg.num_passes, cfg.core_start, cfg.core_end, cfg.coda_lora_layers, cfg.total_lora_hooks,
-                      cfg.mode.c_str(), cfg.cd_omega, (int) cfg.think_start_id, (int) cfg.think_end_id);
+                      cfg.mode.c_str(), cfg.t_max, cfg.cd_omega, (int) cfg.think_start_id, (int) cfg.think_end_id);
     } else {
-        std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s cd_omega=%.3f", cfg.num_passes,
+        std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s t_max=%d cd_omega=%.3f", cfg.num_passes,
                       cfg.core_start, cfg.core_end, cfg.coda_lora_layers, cfg.total_lora_hooks, cfg.mode.c_str(),
-                      cfg.cd_omega);
+                      cfg.t_max, cfg.cd_omega);
     }
     summary = buf;
     return true;
@@ -1900,6 +1943,18 @@ __global__ void k_add_f32_to_bf16_strided(const float* src, __nv_bfloat16* dst, 
     at = __float2bfloat16(__bfloat162float(at) + src[idx]);
 }
 
+__global__ void k_add_f32_range_to_bf16_strided(const float* src, int src_ld, __nv_bfloat16* dst,
+                                                int dst_ld, int row_begin, int rows_out, int n_tok) {
+    const long long total = static_cast<long long>(rows_out) * n_tok;
+    const long long idx   = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) { return; }
+    const int r = static_cast<int>(idx / n_tok);
+    const int t = static_cast<int>(idx % n_tok);
+    const int row = row_begin + r;
+    __nv_bfloat16& at = dst[static_cast<long long>(t) * dst_ld + row];
+    at = __float2bfloat16(__bfloat162float(at) + src[static_cast<long long>(t) * src_ld + row]);
+}
+
 // Scratch for the conversion: one f32 activation buffer and one f32 delta buffer, grown on demand.
 struct Bf16Scratch {
     float* x  = nullptr;
@@ -1945,9 +2000,14 @@ void loop_lora_add_bf16(const void* x_bf16, int x_ld, void* y_bf16, int y_ld, in
         n_tok <= 0) {
         return;
     }
-    {   // diagnostic: NINFER_LOOP_TRACE counts hook invocations per target (first 64 lines only)
+    {   // diagnostic: NINFER_LOOP_TRACE counts hook invocations per target (first N lines; default 64)
         static int traced = 0;
-        if (std::getenv("NINFER_LOOP_TRACE") != nullptr && traced < 64) {
+        static const int trace_limit = [] {
+            const char* v = std::getenv("NINFER_LOOP_TRACE");
+            const int n = (v != nullptr && *v != '\0') ? std::atoi(v) : 64;
+            return n > 0 ? n : 64;
+        }();
+        if (std::getenv("NINFER_LOOP_TRACE") != nullptr && traced < trace_limit) {
             ++traced;
             std::fprintf(stderr,
                          "[loop-lora] pass=%d layer=%lld target=%d rank=%d in=%d out=%d n=%d\n",
@@ -1977,6 +2037,81 @@ void loop_lora_add_bf16(const void* x_bf16, int x_ld, void* y_bf16, int y_ld, in
     k_add_f32_to_bf16_strided<<<static_cast<int>((out_total + threads - 1) / threads), threads, 0,
                                 cuda_stream>>>(scratch.dy, static_cast<__nv_bfloat16*>(y_bf16), y_ld,
                                                n_tok, pair->out_dim);
+}
+
+void loop_lora_add_bf16_rows(const void* x_bf16, int x_ld, void* y_bf16, int y_ld, int pass,
+                             int64_t layer, LoopTarget target, int n_tok, int row_begin, int rows,
+                             void* stream) {
+    const LoopLoraPair* pair = nullptr;
+    if (!lora_bf16_pair("", pass, layer, target, pair) || x_bf16 == nullptr || y_bf16 == nullptr ||
+        n_tok <= 0 || rows <= 0 || row_begin < 0 || row_begin + rows > pair->out_dim) {
+        return;
+    }
+    auto* cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    auto& scratch     = bf16_scratch();
+    if (!ensure_float(&scratch.x, &scratch.x_cap,
+                      static_cast<long long>(n_tok) * pair->in_dim) ||
+        !ensure_float(&scratch.dy, &scratch.dy_cap,
+                      static_cast<long long>(n_tok) * pair->out_dim)) {
+        return;
+    }
+    const int threads = 256;
+    const long long in_total  = static_cast<long long>(n_tok) * pair->in_dim;
+    const long long out_total = static_cast<long long>(n_tok) * pair->out_dim;
+    k_bf16_to_f32_strided<<<static_cast<int>((in_total + threads - 1) / threads), threads, 0,
+                            cuda_stream>>>(
+        static_cast<const __nv_bfloat16*>(x_bf16), x_ld, scratch.x, n_tok, pair->in_dim);
+    (void)cudaMemsetAsync(scratch.dy, 0, static_cast<std::size_t>(out_total) * sizeof(float),
+                          cuda_stream);
+    loop_lora_add(scratch.x, pair->in_dim, scratch.dy, pair->out_dim, pass, layer, target, n_tok,
+                  stream);
+    const long long range_total = static_cast<long long>(rows) * n_tok;
+    k_add_f32_range_to_bf16_strided<<<static_cast<int>((range_total + threads - 1) / threads),
+                                     threads, 0, cuda_stream>>>(
+        scratch.dy, pair->out_dim, static_cast<__nv_bfloat16*>(y_bf16), y_ld, row_begin, rows,
+        n_tok);
+}
+
+void loop_lora_add_bf16_f32(const void* x_bf16, int x_ld, float* y, int y_ld, int pass,
+                            int64_t layer, LoopTarget target, int n_tok, void* stream) {
+    const LoopLoraPair* pair = nullptr;
+    if (!lora_bf16_pair("", pass, layer, target, pair) || x_bf16 == nullptr || y == nullptr ||
+        n_tok <= 0) {
+        return;
+    }
+    auto* cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    auto& scratch     = bf16_scratch();
+    if (!ensure_float(&scratch.x, &scratch.x_cap,
+                      static_cast<long long>(n_tok) * pair->in_dim)) {
+        return;
+    }
+    const int threads = 256;
+    const long long in_total = static_cast<long long>(n_tok) * pair->in_dim;
+    k_bf16_to_f32_strided<<<static_cast<int>((in_total + threads - 1) / threads), threads, 0,
+                            cuda_stream>>>(
+        static_cast<const __nv_bfloat16*>(x_bf16), x_ld, scratch.x, n_tok, pair->in_dim);
+    loop_lora_add(scratch.x, pair->in_dim, y, y_ld, pass, layer, target, n_tok, stream);
+}
+
+// Gated-workspace kGdnA/kGdnB: the control projection ran in raw mode (g/beta hold the raw
+// pre-activation accumulators), the LoRA deltas were added to them, and this restores the exact
+// control epilogue of ops::gdn_control on the result (in place).
+__global__ void k_gdn_control_epilogue(float* alpha, float* beta, const float* a_log,
+                                       const float* dt_bias, int hv) {
+    const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int h = i % hv;
+    const float v = alpha[i] + dt_bias[h];
+    const float sp = (v > 20.0f) ? v : log1pf(expf(v));
+    alpha[i] = -expf(a_log[h]) * sp;
+    beta[i] = 1.0f / (1.0f + expf(-beta[i]));
+}
+
+void loop_gdn_control_epilogue(float* alpha_raw, float* beta_raw, const float* a_log,
+                               const float* dt_bias, int hv, int n_tok, void* stream) {
+    if (alpha_raw == nullptr || beta_raw == nullptr || hv <= 0 || n_tok <= 0) return;
+    const int n = n_tok * hv;
+    k_gdn_control_epilogue<<<(n + 127) / 128, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        alpha_raw, beta_raw, a_log, dt_bias, hv);
 }
 
 // The bf16 twin of loop_lora_add_gated: the same conversion path as loop_lora_add_bf16, with the coda
