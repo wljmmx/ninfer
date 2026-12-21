@@ -51,8 +51,13 @@ void loop_reset_extra_pass_state(StateImageStore& store, text_arch::StateImageDe
 
 void ProgramImpl::restore_local_loop_state(ContextTransaction& tx, std::int32_t base_slot,
                                            cudaStream_t stream) {
-    if (!tx.source || tx.tier || decoder == nullptr) { return; }
-    const auto sidecar = checkpoint(*tx.source).local_loop_state;
+    if (decoder == nullptr) { return; }
+    std::shared_ptr<const LocalLoopStateSidecar> sidecar;
+    if (tx.tier) {
+        sidecar = tx.tier->loop_state;
+    } else if (tx.source) {
+        sidecar = checkpoint(*tx.source).local_loop_state;
+    }
     if (!sidecar || sidecar->passes.empty()) { return; }
     const std::size_t passes = 1U + sidecar->passes.size();
     const auto& adapter = ninfer::loop::loop_adapter();
@@ -545,13 +550,18 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
             tx.reserved_kv->backend = *backend;
         }
         if (loop_extra_count > 0) {
-            // A is local-checkpoint only for now: the third-tier/LMCache payloads do not carry
-            // pass>=1 KV (the tier_open / restore_from_cache guards refuse T>=2 before this).
             if (tx.tier) {
-                throw std::logic_error(
-                    "loop: T>=2 third-tier restore has no per-pass KV payload");
+                // Imported pass>=1 KV runs arrive in the same order as KVHistory::loop_passes.
+                // Ownership moves from TierSource to reserved_kv here; discard_tier_source must
+                // only see what was not consumed.
+                if (tx.tier->loop_passes.size() != loop_extra_count) {
+                    throw std::logic_error(
+                        "loop: T>=2 third-tier source has an incomplete per-pass KV payload");
+                }
+                tx.reserved_kv->loop_passes = tx.tier->loop_passes;
+                tx.tier->loop_passes.clear();
             }
-            if (tx.borrow_text) {
+            else if (tx.borrow_text) {
                 const auto& source_passes = checkpoint(*source).kv->loop_passes;
                 if (source_passes.size() < loop_extra_count) {
                     throw std::logic_error(
@@ -973,7 +983,8 @@ void ProgramImpl::prepare_binding(ContextTransaction& tx) {
                 ? std::optional(checkpoint(*tx.source).kv->loop_passes[pass])
                 : std::nullopt;
         prepare(*text_kv_addresses, *text_kv_pages, tx.reserved_kv->loop_passes[pass], source_pass,
-                tx.source ? tx.reuse_frontier : 0U, tx.reservation_demand.main_frontier,
+                (tx.source || tx.tier) ? tx.reuse_frontier : 0U,
+                tx.reservation_demand.main_frontier,
                 tx.borrow_text, tx.lane + static_cast<std::int32_t>((pass + 1) * max_concurrency),
                 tx.loop_growths[pass], tx.loop_forks[pass], tx.loop_activations[pass],
                 tx.loop_views[pass]);
@@ -1364,6 +1375,53 @@ void ProgramImpl::complete_binding(ContextTransaction& tx, ContextProgress& out)
         if (std::getenv("NINFER_LOOP_PROBE") != nullptr) {
             std::fprintf(stderr,
                          "[loop-tail] restore local qsa stream lane=%u rows=%zu blocks=%u\n",
+                         unsigned(tx.lane), passes, blocks);
+            std::fflush(stderr);
+        }
+    }
+    // Imported tier/LMCache loop records carry the same all-pass streamed-QSA rows. Restore
+    // pass 0 plus every extra pass row into the rows the newly bound KV addresses own, and reset
+    // the device residency map cold exactly like the local path (rows may have been used by a
+    // previous request before import).
+    const LoopQsaStreamSidecar* tier_qsa_stream =
+        (tx.tier && tx.tier->qsa_stream_rows) ? tx.tier->qsa_stream_rows.get() : nullptr;
+    if (tier_qsa_stream && !tier_qsa_stream->kv.empty()) {
+        auto* stream = decoder->text_kv.qsa_stream_runtime();
+        if (stream == nullptr || !stream->enabled()) {
+            throw std::logic_error("tier loop streamed-QSA state on a non-streamed cache");
+        }
+        const std::uint32_t blocks = tier_qsa_stream->blocks;
+        const std::size_t passes = tier_qsa_stream->kv.size();
+        if (passes != 1U + tx.binding_history->loop_passes.size() ||
+            tier_qsa_stream->index.size() != passes) {
+            throw std::logic_error("tier loop streamed-QSA pass count mismatch");
+        }
+        for (std::size_t pass = 0; pass < passes; ++pass) {
+            const KVAddressSpaceHandle address = pass == 0
+                                                     ? tx.binding_history->text
+                                                     : tx.binding_history->loop_passes[pass - 1];
+            const std::int32_t row = text_kv_addresses->bound_row(address);
+            if (row < 0) {
+                throw std::logic_error("tier loop streamed-QSA row is not bound");
+            }
+            if (tier_qsa_stream->kv[pass].size() != stream->checkpoint_row_kv_bytes(blocks) ||
+                tier_qsa_stream->index[pass].size() !=
+                    stream->checkpoint_row_index_bytes(blocks)) {
+                throw std::logic_error("tier loop streamed-QSA size mismatch");
+            }
+            stream->copy_checkpoint_row_kv_from(static_cast<std::uint32_t>(row), blocks,
+                                                tier_qsa_stream->kv[pass].data());
+            stream->copy_checkpoint_row_index_from(static_cast<std::uint32_t>(row), blocks,
+                                                   tier_qsa_stream->index[pass].data(),
+                                                   device.transfer_stream);
+        }
+        stream->reset_replay_state(device.transfer_stream);
+        if (cudaStreamSynchronize(device.transfer_stream) != cudaSuccess) {
+            throw std::runtime_error("tier loop streamed-QSA restore failed");
+        }
+        if (std::getenv("NINFER_LOOP_PROBE") != nullptr) {
+            std::fprintf(stderr,
+                         "[loop-tail] restore tier qsa stream lane=%u rows=%zu blocks=%u\n",
                          unsigned(tx.lane), passes, blocks);
             std::fflush(stderr);
         }
