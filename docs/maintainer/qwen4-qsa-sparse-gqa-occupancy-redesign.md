@@ -9937,3 +9937,29 @@ kv_capacity.automatic_headroom_bytes`，且要求 `planner.capacity_curve().mini
 - §223 的 Qwen4 C1 旧 harness 39/43 是旧期望：controller-wire runtime T 档让 Qwen4 dual-coda `max_passes=3, available_passes=[2,3]`，旧测试仍把 `loop_passes=3` 当 invalid（期望400）。
 - 已更新（ignored `.temp/loop_parity/run_loop_parity.py`，不提交）：server ready 后从 `/control/state` 读 `loop.available_passes`/`max_passes`，计算 `bad_depth = max(depth, max_passes, available_passes)+1`；invalid/control-plane/Responses/Messages 的“应400”探针都用该 `bad_depth`（Qwen4 这次是4，消息 `expected 1 ... or 2..3 (loaded capacity), got 4`）；不再硬编码3。
 - **重跑 Qwen4 35B C1 graph 4k harness：43/43 PASS**（`loop_parity_c1_graph_4k_regress_multilane_defaults2.json`）。T1/T2 cache、mixed、控制面、T1 stock outcomes 全过；log 实际生效 `available_passes=[2,3]`、invalid passes_4 →400。证明 §223 的两个默认修复未破坏 Qwen4 C1；27B C1 T2 回归见 §223（95d94684/cached1278/T1 stock24daac）。
+
+## 226. 2026-12-21 13:22 loop-parity/C4 release blocker 修复确认：WDDM runtime governor 在 loop server 上误触发（auto→stable、C4→1、shrink、drop cache），非 multi-T/容量/T1数值回归
+（修复提交 **`11ca2bfc2`**，controller-wire；本说明由 loop-parity 写；§227 留给 controller-wire。）
+
+### 现象（HEAD e46877113 clean build，release-final）
+- C4 default harness **42/43**（两次）：唯一失败 `loop T1 outcomes legal stock [6:160] loop=236d4e085c stock=71d0e9e0fd`；loop T1 cold/warm/mixed all `236d4e08`，stock 12 samples all `71d0e9e0`。C1/C2/C8 pass。
+- C4 matched (`--set NINFER_PREFILL_KEEP_TAIL_CAPTURE=1`) **41/43**：同一 T1 失败 + `control-plane T2 hits explicit T2 cache cached=[0,1250]`（留一个 lane 冷）。
+- A11（01:34）C4 曾 43/43（T1=71d0），故像回归。
+
+### 根因：WDDM runtime governor 触发（非 loop 数值）
+final7 C4 日志有：
+`[wddm-governor] enter free=512.0<700 for 3 samples: effective mode auto->stable, concurrency 4->1; pool shrink 15977->14952; retained context/prefix cache released; released whole-step decode graphs`
+（matched 亦同）。即 loop server 比 stock 多占显存，free 跌破阈值后 governor 把模式切 stable、active concurrency4→1、缩池并 **清掉 prefix cache/release graphs**：
+- T1 p6 在 stable/缩池后的 greedy outcome 为 `236d4e08`（与 C8 stable 同 outcome），不是 loop 值错；
+- stock C4 没有 loop 额外显存、不触发 governor → `71d0e9e0`；
+- matched 的 control-plane T2 一 lane cached0 正是 governor 的 drop context/prefix cache 导致（时序相关）。
+- auto-fit cff9c8342 在 C4 未降 capacity（err 无 `[loop] auto capacity`）；C1/C2/C8 没触发 governor；A11 早于 governor commit `0d0d`，故不是 multi-T/capacity3 回归。
+
+### 修复与验证
+- `11ca2bfc2`：`engine_core.h init_wddm_governor()` — **loaded loop adapter 默认禁用 WDDM governor**；显式 `NINFER_WDDM_GOVERNOR=1` 才 opt-in；非 loop 不变。
+- 旧 exe 对照：`--set NINFER_WDDM_GOVERNOR=0` C4 default harness **43/43**（`diag_c4_t1_nogov.json`；T1 [6:160] loop=stock=71d0e9e0；control-plane T2 cached [1250,1250]）。
+- 干净 exe（含 11ca2bfc2），**不加任何 env**：
+  - C4 default `diag_c4_t1_wddmfix_default.json` **43/43**
+  - C4 matched `--set NINFER_PREFILL_KEEP_TAIL_CAPTURE=1` `diag_c4_t1_wddmfix_matched.json` **43/43**
+  - 两次 T1 [6:160] loop=stock=`71d0e9e0`，control-plane T2 cached=[1250,1250]，所有 T2/cache/mixed/stock/协议项 PASS。
+- 结论：C4 42/43/41/43 是 WDDM governor 在 loop 显存占用下误触发，不是 T1 bypass/zero-scratch/state-slot/merge 回归；loop runtime 默认关闭 governor 后 default+matched 均 43/43。`11ca2bfc2` 仅改 engine_core.h；本说明提交 docs。
