@@ -10495,3 +10495,24 @@ A/B 验证、opt-out。**新 profile 默认仍是 route4k（artifact 根 `expert
 - A/B：`p0_old_4k_{1,2,3}`、`p0_new_4k_{1,2}`、`p0_val262_{old,new}`、`p0_32k_{p4k,p32k}`、
   `p0_val262_p262k`；`p0_default_4k`（artifact 根 expert-profile.bin=p4k 默认 discovery 验证，5.22 s）。
 - 本轮无生产代码改动（我的）；controller-wire 的 selection/adaptive 代码在其 WIP（未在本节 commit）。
+
+### (7) 变体 precision（附）：它自己的 `expert-profile.bin` 是**全 0** → seat plan 退化成 id 序；用它自己的 hist 重排 → 4k C8 23.29→12.70 s
+
+- 文件：`R:\model\qwen4_35b_a3b\expert-profile.bin` = 30720 个 0.0（全零）→ 启动日志 `static seat plan: profile ... is all zeros ... falls back to id order`。
+  precision 的 pivot：`streams=40 pool=25171 host=5549` → 每 stream device ≈210（host ≈46）。
+- precision 也走同一个 `routed_swiglu` 统计块 → `NINFER_MOE_ROUTE_STATS=1 NINFER_MOE_ROUTE_HIST=1` 能拿到它的
+  decode hist：`hist_prec_4k.err`（eager 4k C8，max_new=64，bare family defaults `WAVE_BARE=1`；每层 4176 样本，
+  distinct 159.5）。
+- coverage（cap=210，precision 的真实 resident 数）：**全 0 → id 序 = 80.62%（12.4 host routes/64-batch）；
+  precision-hist profile = 100%（0）**（cap=177 时是 68.43% / 99.90%；q4native 的 p4k 在 precision hist 上
+  top-177 也有 99.25% —— 但按“不混模型”用 precision 自己的 hist）。
+- **A/B（precision 4k C8 graph，frozen12，8 lanes/128 new，bare 默认 env，8/8 ok）**：
+  - 现状（全 0 → id 序 seat plan）：wall **23.29 s**
+  - `NINFER_EXPERT_PROFILE=<precision hist>`：wall **12.70 s**（1.83×）
+- profile 文件已放 `R:\model\qwen4_35b_a3b\profiles\expert-profile-4k-rk4v4.bin`（sha256 前16 `6DDF649842EDDC45`，
+  源 `.temp/moekern/q4_expert_profile_route_prec_4k.bin`）。**尚未激活**：controller-wire 的 policy 对
+  `variant != q4native` 走 `not-applicable → discover_expert_profile`（会读 artifact 根的 all-zero 文件）。
+  激活方式（待 lead 定）：把 `R:\model\qwen4_35b_a3b\expert-profile.bin` 换成这个 hist profile（原全零文件可留作
+  `expert-profile-legacy.bin` 回退），或让 policy 对 precision 也走 profiles dir。**precision 的 24-id/PPL gates
+  没在本轮改后重跑**（seat plan 只换地址、不改算术；但没验）。
+- e2：family 无 static-seat/host-leg（§230）→ profile 不适用，未测。
