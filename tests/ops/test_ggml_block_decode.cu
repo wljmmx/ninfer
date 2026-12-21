@@ -14,6 +14,7 @@
 #include "core/ggml_dequant.h"
 #include "core/ggml_dequant_fixture.h"
 #include "ops/linear/ggml/ggml_block_decode.cuh"
+#include "ops/moe/ggml/ggml_iq_int8.cuh"
 #include "ops/moe/ggml/ggml_iq_span.cuh"
 
 #include <cmath>
@@ -110,6 +111,46 @@ __global__ void decode_iq_spans(const std::uint8_t* blocks, int block_bytes, int
 constexpr double kRelativeTolerance = 2e-6;
 constexpr double kAbsoluteFloor     = 1e-7;
 
+// Audit 233/234 (P0): Strata-style int8 decode of an IQ/Q2 block - the 32-value sub-blocks' int8
+// codes and their float scale(s); scale * int8 must equal the host decode output bit for bit.
+template <int T>
+__device__ void iq8_one(const std::uint8_t* blk, std::uint32_t* codes, float* scales) {
+    using namespace ninfer::ops::detail::ggml::iq8;
+    constexpr int nsub = (T == kQ2_0) ? 2 : (T == kIQ4_NL) ? 1 : 8;
+    std::uint32_t kv[4] = {};
+    if constexpr (T == kIQ4_NL) { iq4nl_kv(kv); }
+    for (int sb = 0; sb < nsub; ++sb) {
+        std::uint32_t w[kRawWords];
+        std::uint32_t q[8];
+        float s0 = 0.0f, s1 = 0.0f;
+        load_unit_words<T>(blk, T == kIQ4_NL ? 0 : sb, w);
+        convert_subblock<T>(w, grid_src<T>(), kv, q, s0, s1);
+        for (int k = 0; k < 8; ++k) codes[sb * 8 + k] = q[k];
+        scales[sb * 2] = s0;
+        scales[sb * 2 + 1] = s1;
+    }
+}
+
+__global__ void decode_iq8_blocks(const std::uint8_t* blocks, int block_bytes, int count, int type,
+                                  std::uint32_t* codes, float* scales) {
+    using namespace ninfer::ops::detail::ggml::iq8;
+    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= count) { return; }
+    const std::uint8_t* blk = blocks + std::size_t(b) * block_bytes;
+    std::uint32_t* c = codes + std::size_t(b) * 64;
+    float* s = scales + std::size_t(b) * 16;
+    switch (type) {
+    case kIQ2_XXS: iq8_one<kIQ2_XXS>(blk, c, s); break;
+    case kIQ2_XS: iq8_one<kIQ2_XS>(blk, c, s); break;
+    case kIQ2_S: iq8_one<kIQ2_S>(blk, c, s); break;
+    case kIQ3_XXS: iq8_one<kIQ3_XXS>(blk, c, s); break;
+    case kIQ3_S: iq8_one<kIQ3_S>(blk, c, s); break;
+    case kIQ4_NL: iq8_one<kIQ4_NL>(blk, c, s); break;
+    case kQ2_0: iq8_one<kQ2_0>(blk, c, s); break;
+    default: break;
+    }
+}
+
 } // namespace
 
 int main() {
@@ -204,6 +245,54 @@ int main() {
             if (span_mismatches == 0) {
                 std::printf("%-8s span decode bit-identical (%zu values)\n", fixture.encoding,
                             spans.size());
+            }
+        }
+
+        if (decoder->type == 3 || decoder->type == 4 ||
+            (decoder->type >= 6 && decoder->type <= 10)) {
+            ninfer::DeviceBuffer iq8_codes(blocks * 64 * sizeof(std::uint32_t));
+            ninfer::DeviceBuffer iq8_scales(blocks * 16 * sizeof(float));
+            decode_iq8_blocks<<<int((blocks + 63) / 64), 64, 0, stream>>>(
+                static_cast<const std::uint8_t*>(blocks_on_device.p), int(fixture.type_bytes),
+                int(blocks), decoder->type, static_cast<std::uint32_t*>(iq8_codes.p),
+                static_cast<float*>(iq8_scales.p));
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<std::uint32_t> codes(blocks * 64, 0);
+            std::vector<float> scales(blocks * 16, 0.0f);
+            iq8_codes.copy_to_host(codes.data(), codes.size() * sizeof(std::uint32_t));
+            iq8_scales.copy_to_host(scales.data(), scales.size() * sizeof(float));
+            context.synchronize();
+
+            const int nsub = decoder->type == 3 ? 2 : decoder->type == 4 ? 1 : 8;
+            const bool per16 = decoder->type == 7 || decoder->type == 8;
+            std::size_t iq8_mismatches = 0;
+            for (std::size_t b = 0; b < blocks; ++b) {
+                for (int i = 0; i < int(fixture.block); ++i) {
+                    const int sb = i / 32, k = i % 32;
+                    const std::uint32_t word = codes[b * 64 + sb * 8 + k / 4];
+                    const std::uint8_t byte = std::uint8_t((word >> (8 * (k & 3))) & 0xffu);
+                    const float sc = scales[b * 16 + sb * 2 + ((per16 && k >= 16) ? 1 : 0)];
+                    const float got = sc * float(std::int8_t(byte));
+                    const float want = expected[b * std::size_t(fixture.block) + i];
+                    std::uint32_t ga, wa;
+                    std::memcpy(&ga, &got, 4);
+                    std::memcpy(&wa, &want, 4);
+                    if (ga != wa) {
+                        if (iq8_mismatches < 4) {
+                            std::fprintf(stderr, "      iq8 element %d: %.9g vs host %.9g\n", i,
+                                         got, want);
+                        }
+                        ++iq8_mismatches;
+                    }
+                }
+            }
+            (void) nsub;
+            check(iq8_mismatches == 0, fixture.encoding,
+                  "Strata-style int8 decode (scale*code) disagrees bitwise with the Host decode");
+            if (iq8_mismatches == 0) {
+                std::printf("%-8s iq8 decode bit-identical (%zu values)\n", fixture.encoding,
+                            fixture.elements);
             }
         }
     }

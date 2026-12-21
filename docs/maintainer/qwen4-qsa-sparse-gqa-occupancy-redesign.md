@@ -10262,3 +10262,28 @@ decode/kernel 工作。长上下文与本轮无关（262k smoke 在 `.temp/flash
 - **P1（1 节）**：新 CUDA 文件：tables scan、bf16 quantizer、`native_kernel<WT,GU,ww=2,THREADS=512,F16=false>` 精简到 5 IQ gate/up + 2 down（无 staging/KQ/F16/NVFP4/TQ/HIP）、我们的 ExpertBank 寻址、sliced-down + 现有 reduce、env gate；跑 4K PPL/贪心 ids/events 对比 baseline 6.35 ms/layer。
 - **P2（0.5–1 节）**：若 P1 有胜势，再补 weight staging（IQ3_XXS/IQ3_S/IQ4_NL）+ A/B + docs/commit。
 - **风险**：512 线程/≈70 KB smem → 1 CTA/SM on 4090；必须跑赢我们已调过的 6.35 ms/layer；Strata 的 2–16% 是对 MMQ 的，不保证复制。**本轮未动源码/未跑 GPU；等 lead/user 决定是否开 P0/P1。**
+
+## 234. 2026-12-21 16:0x iq3-grouped-prefill：P0 — Strata-style int8 IQ 权重解码器 + 逐位单测 + Strata 几何 int8-mma 微基准（GO 信号：3.22 vs 6.35 ms/layer）
+
+按 lead 指示只做 **P0**（未做完整 P1 移植）。新增 `src/ops/moe/ggml/ggml_iq_int8.cuh`：Strata `convert<WT>`/`load_unit<WT>` 的精简移植（IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S + down Q2_0/IQ4_NL），外加 AB=80 量化、`mma.sync.m16n8k32`/`m16n8k16`、MAGIC bias、`perm32`、shared codebook 大小。默认路径未改，env 未接。
+
+### 234.1 解码器与逐位单测
+- 接口（namespace `ninfer::ops::detail::ggml::iq8`）：`load_unit_words<T>(bp, ib, w[5])` → `convert_subblock<T>(w, grid, kv, q[8], s0, s1)`；`q`=32 个 int8（natural order，`q[k]`=value 4k..4k+3），`s0`=values 0..15、`s1`=16..31 的 scale（IQ2_XS/IQ2_S 两个不同；其余 `s0==s1`）。`grid_src<T>()` 指向我们的码本（IQ2_S 8 KB / IQ2_XS 4 KB / IQ2_XXS,IQ3_S 2 KB / IQ3_XXS 1 KB）；IQ4_NL 用 `iq4nl_kv()` 16-entry 表。
+- 数值：`s*float(int8 code)` 与 host `decode_ggml_iq*` **逐位相同**（scale 表达式取 llama.cpp 的 d(2s+1)/8、d(2s+1)/4、d(1+2s)、d；signed8/unpack_ksigns/table16 为 Strata 原样）。
+- 测试（全过）：独立程序 `.temp/iq3_grouped/test_iq8_decode.exe` — 每类型 64 random blocks（IQ2_XXS 16384 values … Q2_0 4096、IQ4_NL 2048）全 **BIT-IDENTICAL**；7 个真实 fixture（2 blocks）全 BIT-IDENTICAL；AB=80 量化 64 groups（含 amax=0）通过；MAGIC bias（20 万随机 int，`0x4B400000+z` → float 减 1.5·2^23 == float(z)）通过；perm32 为 0..31 双射。
+- 仓库测试 `tests/ops/test_ggml_block_decode.cu` 亦新增 `decode_iq8_blocks` + 对 fixture 的逐位比较（`ninfer_ggml_block_decode_test.exe` 输出 7 个 encoding 的 `iq8 decode bit-identical`，PASS）。**这是长期回归门**。
+- 口径：与 §232 的 f16 路线不同，这是 default token path 同类的 int8 算术（激活 int8 per32、权重 int8 code × scale、int32 mma），数值契约应与 default 更接近（但 AB80 的 `act_pos=perm32` 布局/量化顺序不同，最终仍需 PPL 门；未在本轮测整模）。
+
+### 234.2 Strata 几何 int8-mma 微基准（估计能否跑赢 6.35 ms/layer）
+`.temp/iq3_grouped/strata_iq8_bench.cu`（合成数据、仅计时，无 epilogue）：**512 threads / 16 warps、ww=2、item=128 routed rows × 128 weight rows、每 64-value K stage、2 个 weight buffer（WLD=80 B）、4 级 cp.async 激活环（AB=80/64 values）、双缓冲解码（前 256 线程）、`mma.sync.m16n8k32` + MAGIC + scale FMA**；合成权重/激活 668.5 MB/layer（gate/up IQ2_XXS 640 rows×660 B ×2 + down Q2_0 2560×180 B，512 experts ×79 uniform rows）。persistent grid=128（1 CTA/SM，smem≈66 KB），best of 5：
+
+| 段 | 时间 |
+|---|---:|
+| gate/up IQ2_XXS（40 stages，5120 items） | **2.226 ms** |
+| down Q2_0（10 stages，10240 items） | **0.997 ms** |
+| 合计（估算 layer） | **3.224 ms** |
+| 当前默认（§232 `[moe-block]` 48 层均） | 6.351 ms |
+
+- **GO 信号**：同几何的 int8 fused 类 kernel 即使含 decode+cp.async+barrier，估到 ~3.2 ms/layer，约 **2× headroom**。
+- 未计入：GU 的 SwiGLU + H int8 epilogue、down 写回（全量 415 MB 或 sliced 83 MB）/reduce、`quantize x`→AB80（13 MB）、混合 7 类型（IQ2_XS/IQ2_S 是 per-16 → 两次 mma16；IQ4_NL down 18/48 层）、weight staging（Strata 默认对 IQ3_XXS/IQ3_S/IQ4_NL 用；本 bench unstaged）、真实路由非均匀（>128 rows 的 expert 多 tile）、group table。估 P1 实际落点 4–5 ms/layer 仍可能 < 6.35。
+- 建议：**开 P1**（精简 native_kernel：5 IQ gate/up + 2 down、无 staging/KQ/F16/TQ/NVFP4/HIP、ExpertBank 寻址、sliced-down + 现有 `down_reduce_kernel`、新 env `NINFER_GGML_GROUPED_IQINT8=1` 默认关）；用 4K PPL/贪心 ids/24-id + `[moe-time]` 做门；若整模不赢 6.35 则停。未见阻塞：P0 已验证最难的数值原语。
