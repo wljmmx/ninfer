@@ -10996,10 +10996,22 @@ c1-decode 在状态机 recipe 测试发现：runtime static enable 后 recipe4k/
   `loop_passes` API-only 文档断言。CPU 已过：`node test_console_loop.mjs` → `console loop dropdown: ok`；
   `node test_console_control_state.mjs` → `console recipe/hot_set state: ok`；`python test_console_env.py` →
   `console startup env: ok`；inline script syntax ok (2 scripts)。
+- **live HTTP 验证（2026-12-22 00:35 静默窗口；snapshot = final `ninfer-serve.exe` sha
+  `c692256382cae0e912941bec4fc4f64f6b97d37cae2ef020749215bb1c1b9e5b`, mtime 00:20:46Z,
+  HEAD 7e03fbb1e）**：console server (`:18099`, engine `:18098`) 启动。默认 `/api/launch`（console_env 空；
+  console 进程 env `NINFER_CONTROLLER_RECIPE=1` 传给子进程）→ console `/api/control/state` 返回
+  recipe q4native / profile q4native-262k-c4 / family_policy / startup_env_defaults / restart_required、
+  hot_set policy=dynamic phase=bootstrap adaptive=true、WDDM enabled=true active=false free≈909 MiB /
+  pool_shrinks=0、controller requested_mode=auto / mode=auto（两字段都在）、loop 全部字段。第二次
+  `/api/launch` 带 console_env `{ADAPTIVE:0, POLICY:auto, BUCKET:4k, WDDM_GOVERNOR:0}` → hot_set
+  policy=auto bucket=4k adaptive=false profile=…4k…、`controller.wddm_governor.enabled=false`、
+  `/api/launch/status.json.console_env` 回显该 map、console 启动 log 含 `console startup env: ...`。
+  早先失败是快照只拷 exe、缺 DLL 导致 engine 无输出（非 engine 问题）；补 DLL 后两段通过。证据
+  `.temp/release_final/console_live_run6.out`、`console_live_results.json`。加载后 worker 仍做 startup
+  placement 时 POST /control/mode 返回 202 queued 是合法状态，已从静默窗口测试移除该非必要写。
 - **限制**：hot-set 的 adaptive/policy/profile 没有运行时 API（只启动 env，必须重启；文档/UI 已标）；
   loop auto-fit 没有单独 state 字段，只能由 `max_passes/available_passes` 观察；per-request loop_passes 仍由
-  API 客户端发送，本 console 不发送 generation 请求。live HTTP 验证与 final3 完整 release 待 c1-decode/
-  controller-wire 最终门禁结束后的空闲窗口（本次审计期间 ninfer-serve 一直在跑，未触碰 GPU）。
+  API 客户端发送，本 console 不发送 generation 请求。final3 完整 release（按 final exe 重打包）仍待 lead。
 
 ## 253. 2026-12-22 00:1x–00:3x controller-wire：clean4k/e2 慢根因 = victim() 热循环里的 std::getenv；hoist 成构造期缓存的 seat_preserve_，clean/recipe 全恢复 healthy；canonical 数字更正
 c1-decode bisect：`7cdb6b541` 的 `host_expert_residency.h` 在 **per-slot victim 扫描 for 循环内**调用 `std::getenv("NINFER_SEAT_PRESERVE")`；clean 未设该env也每个候选槽 getenv一次 → clean大context warmup 3s→2m56s、listening+176s、TTFT2m14、`[hang] no scheduling pass`（e2 PPL 同因慢到10min无overall）。claim() 内也每claim getenv一次。之前误判为 compact/reservoir/victim guard；bisect 证明 model7cdb+host7cdb 只去victim getenv即healthy。最终修复（保留7cdb seat-preserve语义）：
