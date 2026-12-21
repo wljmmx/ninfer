@@ -10,6 +10,7 @@
 #include "models/common/text_arch/execution/verify_probe.h"
 #include "ops/loop/loop_adapter.hpp"
 #include "ops/moe/ggml/ggml_experts.h"
+#include "core/expert_route_adaptive.h"
 #include "ops/linear/ggml/ggml_linear.h"
 #include "ops/moe/kernels/cuda/groupwise_int/launch.h"
 #include "ninfer/ops/moe_pool_admit.h"
@@ -3627,10 +3628,22 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
         }
     } else if (ids_first) {
         fetch = fetch_ids_only(routes, stream);
-    } else {
-        fetch = fetch_host_routed(hidden, routes, residual, stream,
+            } else {
+                fetch = fetch_host_routed(hidden, routes, residual, stream,
                                  pack_read_back ? pack_span.data : nullptr);
-    }
+            }
+            // Task-11 lightweight route counts on the GGML host-leg/gate-up-down decode path.
+            // The ids were already copied to host by the fetch/consume above, so this adds no
+            // synchronisation or GPU readback. Prefill (columns > 8) is not sampled.
+            if (columns <= 8 && ninfer::expert_route_adaptive_enabled()) {
+                const std::uint32_t layer = moe.stream->adaptive_layer_index();
+                for (const auto expert : fetch.ids) {
+                    if (expert >= 0 && expert < routed.experts) {
+                        ninfer::expert_route_adaptive_note(layer,
+                                                           static_cast<std::uint32_t>(expert));
+                    }
+                }
+            }
             ffn_t_fetch = std::chrono::steady_clock::now();
             // ledger 105: the read-back's own two halves, taken inside the fetch. `wait` is this
             // layer's synchronise and the whole of the 485-1665 ms at chunk 4096 unless the numbers
@@ -4828,6 +4841,17 @@ void streamed_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor& 
         // layer rounds exactly like a resident or a fully hosted one.
         auto fetch           = early ? std::move(*early) : HostRoutedFetch{};
         const auto mask_host = moe.stream->resident_mask_host();
+        // Task-11 lightweight counts for the streamed fused/GGML host-leg decode path. The route
+        // ids are already in fetch.ids (no extra readback); decode only, prefill chunks excluded.
+        if (columns <= 8 && ninfer::expert_route_adaptive_enabled()) {
+            const std::uint32_t layer = moe.stream->adaptive_layer_index();
+            for (const auto expert : fetch.ids) {
+                if (expert >= 0 && expert < routed.experts) {
+                    ninfer::expert_route_adaptive_note(layer,
+                                                       static_cast<std::uint32_t>(expert));
+                }
+            }
+        }
         // A layer that only brought the ids down has to fetch the rest now: the host half needs x,
         // the residual before the layer, and the coefficients. This is the case the two-phase shape
         // was betting against, so it is the one place that pays a second transfer - and it is also

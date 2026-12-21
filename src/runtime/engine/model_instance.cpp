@@ -3306,6 +3306,12 @@ void apply_family_decode_defaults(EngineOptions& options,
             controller_recipe_variant_from_artifact(artifact.filename().string()));
         selection.kv_dtype = expert_profile_kv_name(options.kv_cache);
         selection.mode = controller_mode_name(controller_mode());
+        if (std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE") == nullptr &&
+            std::getenv("NINFER_EXPERT_PROFILE") == nullptr &&
+            selection.variant == "q4native" && controller_recipe_enabled() &&
+            controller_recipe_startup().applied) {
+            set_env_default("NINFER_EXPERT_PROFILE_ADAPTIVE", "1");
+        }
         selection.adaptive = std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE") != nullptr &&
                              std::strcmp(std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE"), "0") != 0;
         const char* policy_env = std::getenv("NINFER_EXPERT_PROFILE_POLICY");

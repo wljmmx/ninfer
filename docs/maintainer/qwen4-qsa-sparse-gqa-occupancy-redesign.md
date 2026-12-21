@@ -10652,3 +10652,24 @@ A/B 验证、opt-out。**新 profile 默认仍是 route4k（artifact 根 `expert
 - 端到端 prefill（4K，交错，quiet）：一次 5-pair（剔除一对外部抖动 1330/1170）：old 2090/2070/2120/2120（med 2105） vs IQINT8 1990/2130/2240/2230（med **2185**）→ **+2–4%**（pair 比值 0.95/1.03/1.06/1.05）。更早的 3-pair：old med 2020 vs iq8 med 2000（≈equal）。**整模只有小胜/噪声内**：kernel 事件 −26% 只换来约 +2–4% wall，因为 ffn 的 30 ms 里其余（ensure/upload/mixer/等）占大头（route wait 14.9 仍含非 GEMM 部分）。
 - 结论：**P1 在 kernel 事件口径明确胜**（3.91/5.14 vs 6.12/6.35），端到端 **小幅正收益（约 +2–4%，受噪声限制）**；比 §234 microbench 的 2× 缩水很多。**env 默认关**；是否默认化由 lead/user 决定（还需要 24-id→N-id 更多证据）。如要求 ≥20% 整模 prefill：这条路不够，建议停在此处。
 - 证据：`.temp/iq3_grouped/{s10..s19.json, logs/p1_*, logs/cmp_*}`；build `ninfer`/`ninfer-perplexity` exit 0；verify 输出在 `logs/p1_4k_verify.log`。
+
+## 242. 2026-12-21 18:3x controller-wire：task-11 收尾 —— precision route-count 点数处尝试、q4native recipe 默认开启自适应（explicit profile opt-out）、C4 43/43 与 precision 24-id/PPL 回归
+接 a2aaa3a8c/§240；本提交只补：默认开启、precision GGML host-route计数点尝试、context bucket 实际来源确认、回归。release未动。
+
+### (1) precision online adaptive 计数点
+- 在已有 host route ids 位置追加轻量计数：`ExpertStream` `ensure_split`/fused ensure、`ffn.cpp` `split_moe_ffn` 的 host fetch ids（phase-one/pipeline/fused）与 `streamed_ffn` split fetch ids；均只 `adaptive && columns(inferred decode)<=8` 时 relaxed atomic +1，无新增 GPU readback/sync。前一轮已有 `ensure_split`+fused ensure；本轮补两者。`ExpertStream::adaptive_layer_index()` 统一层行（split runs共享layer）。
+- **验证结果：precision 仍 route_samples=0/switches=0**。precision C1 262k smoke（旧zero legacy profile、`adaptive=1`、`NINFER_WDDM_GOVERNOR=0`、`--no-cuda-graph`，再试 `NINFER_LAYER_GRAPH=0`）HTTP200 无 crash，但无 `[hot-set]` 重选日志/state仍 generation1；即 precision 当前 GGML host-leg decode 路径没有落到这些 host fetch/ensure 计数点（或未以decode步进入）。**precision startup policy 选 hist profile 已验证有效；precision online adaptive 仍是安全的 no-op，未实现/未验证自动切换**；下一轮需在 precision 实际 GGML MoE decode token 路径（可能是 grouped token/GGML host-leg layer）定位 route ids 并接入 `expert_route_adaptive_note`，或接受只按启动bucket选profile。q4native online adaptive 已验证（见240）。
+
+### (2) context bucket 使用实际请求长度，不仅 max_context
+- `EngineCore` 在 request binding 记录 `adaptive_prompt_tokens_ = control.summary.prompt_tokens`（当前请求实际 prompt tokens）；idle自适应用 `expert_profile_bucket_name(tokens)` 计算 bucket（<=8192/<=32768/>32768）。state hot_set bucket/last_switch 反映该值。
+- 启动时无法预知未来prompt：启动bucket由 `NINFER_EXPERT_PROFILE_BUCKET` 或 `max_context` 上限初选（<=8k→4k、<=32k→32k、262k ceiling→4k generic p4k），之后由实际请求长度驱动的 adaptive 切/重选。q4native adaptive smoke prompt25 tokens→post bucket=`4k`（虽然 max_context=262144），log `prompt_tokens=25` 证明不是max_context；precision启动policy仍按ceiling初始选（auto默认4k）；无online counts前precision不会按runtime bucket切换（限制见1）。
+
+### (3) default-on adaptive（controller recipe）
+- q4native：在 `apply_family_decode_defaults` 选择profile时，若 `NINFER_EXPERT_PROFILE_ADAPTIVE`未设、`NINFER_EXPERT_PROFILE`未显式指定、variant=q4native、controller recipe已apply（262k Generation），set_env_default(`NINFER_EXPERT_PROFILE_ADAPTIVE=1`)；**默认开启**，实测默认q4native C1 262k state `adaptive:true policy:auto profile:...expert-profile-4k-rk4v4.bin`。显式 `NINFER_EXPERT_PROFILE_ADAPTIVE=0` opt-out；显式 `NINFER_EXPERT_PROFILE=...`（如legacy/old或loop harness）默认不开启自适应（固定operator profile；可用adaptive=1显式覆盖）。因此C4 loop harness（显式legacy profile）不受默认adaptive改变。
+- precision：**不默认开启**（online count no-op见1，默认开启会只轮询无效果且可能误导）；显式 `adaptive=1` 安全no-op。等precision count点补齐再默认化。
+
+### (4) 回归
+- **q4native C4 43/43 PASS**（`diag_c4_task11_final.json`: ok=true/fails=0；loop available[2]/max2、gov enabled active=false free882.9、pool_shrinks0；LP_HOST_CONTEXT_MIB=8192仅host RAM；harness显式legacy profile→adaptive off；无回归）。
+- **precision 24-id/PPL golden**（重建 CLI/perplexity 后，policy auto选prec hist4k，recipe off/on均同）：24-id `760 1156 369 30506 ... 19 12 18 20 33`；PPL overall `1441 0.163670 1.177825`；见 `variant_gates.json` precision项 + `precision_gates_task11_final.log`。
+- q4native startup policy auto：选 `q4native/profiles/expert-profile-4k-rk4v4.bin` HTTP200；之前bucket override262k选p262k、kv fp8选4k-fp8均200；precision startup policy选 `qwen4_35b_a3b/profiles/expert-profile-4k-rk4v4.bin` HTTP200（root zero未改）。
+- q4native adaptive final（显式legacy + adaptive低阈值，C1 262k no-graph）：1600 samples，log `overlap=0.985 coverage=0.9062->1.0000 (gain 0.0938)`，state switches1/generation2/route_samples1600/bucket4k/profile adaptive://route-counts；pivot成功、HTTP200、无illegal/crash。C4 default-on adaptive（policy p4k起点）本轮未做长harness；默认adaptive off? 实际默认on（见3）在C4 harness显式legacy下off；后续建议在真默认policy p4k下跑一次C4确认adaptive不误切。
