@@ -10118,3 +10118,44 @@ decode/kernel 工作。长上下文与本轮无关（262k smoke 在 `.temp/flash
     - matched keep_tail=1 `diag_c4_runtime_shrink_matchedstock_keeptail.json` **43/43**；同上。
   - 吞吐对照：shrink+eager 后 long T2 160new **3.434s (46.6tok/s)** vs 同 pool(14952) governor-off graph-on **2.39–2.43s (66–67tok/s)**；long T1 2.073s(77) vs1.548s(103)；短 T2 hit .59s vs .40–.69s。**无 WDDM paging collapse（free1540+）；约26–45% long-decode 变慢来自 graph one-way release→eager + 小pool**，是真实 relief 的已知代价，若要求零slow需另议 recapture/保留graph（pool move 会使当前 whole-step graph 地址失效）。
 - 结论：默认启动预防把 C4 cap3→2（free~930，governor enabled inactive，T1/T2原hash，T3不可用）；若仍进入压力（cap3/更紧内存），runtime shrink 真实释放~1GB+并使free回到high以上/释放active，loop 输出与同shrunk-pool stock 完全一致，cache 过期后 cold→hit 正确。
+
+## 230. 2026-12-21 15:2x controller-wire：Qwen4-35B-A3B 三个 artifact 变体（q4native / precision / native e2）各自的 controller recipe；不再把 q4native 的 262k 内存/QSA 调参套到 precision/e2
+提交 **`15cd460ba`**（controllers/recipe header + model_instance 接线 + control state + pure unit）。q4native profile **数值完全不变**；旧门只认文件名含 `q4native`，precision/e2 整条 recipe 被 ignored。
+
+### 变体识别、profile 与 family 默认边界
+- `controller_recipe_variant_from_artifact(filename)`（lowercase）：含 `qwen4_35b_a3b`；`q4native`→Q4Native，`_e2`→NativeE2，否则 Precision；其他模型→Unknown/unsupported。profile 名与 family policy：
+
+| 变体 | profile（C1） | family_policy | 显式 recipe env（相对 q4native 的差异） | 保留的 family 默认 |
+|---|---|---|---|---|
+| q4native | `q4native-262k-c1` | `q4native-resident-262k` | 原样：EC16000 / QSA stream slots / state images / host-tier window / allow-big / pin-incremental… + `CONTROLLER_ACTIVE_CONCURRENCY`、`PREFILL_KEEP_TAIL_CAPTURE` | 旧行为 |
+| precision | `qwen4-precision-262k-c1` | `precision-kquant-ggml-host-leg` | **仅** `NINFER_CONTROLLER_ACTIVE_CONCURRENCY` + `NINFER_PREFILL_KEEP_TAIL_CAPTURE` | static placement + mapped host tier + window graph + 19000MiB expert budget + GGML host-leg prefill/seat 等 family 默认；**不写** EC/QSA slots/state images/host arena/pin/token-fast |
+| native e2 | `qwen4-e2-262k-c1` | `native-e2-per-expert-streamed` | 同上（仅 2 个通用 env） | e2 per-expert QSA streamed=0/legacy paged QSA、无 static-seat/host-leg；family 显式跳过 resident profile；**不写** q4native 池/流/state 数 |
+
+- 共同 controller-owned profile：Auto/Perf chunk **4096**，Stable precision **2048**（e2 全模式 **4096**，按实测最佳）；Auto/Perf C>=2 lane quantum 8、C1 1、Stable 1；Auto/Stable keep-tail capture=1、Perf=0。precision/e2 `expert_cache_mb=0, qsa_stream_slots=0, state_image_slots=0` 表示交给 family/planner；`auto_safe` 只对 q4native 启用（threshold 是 q4native 的）。q4native 的 262k 专属 env 不在 precision/e2 的 env 列表（pure unit 逐项断言）。
+- eligibility：Generation 且 `max_context==262144` 且 C=1/2/4/8 且 `NINFER_FAMILY_DEFAULTS!=0`；短上下文**不应用** recipe（不污染），但 `[recipe] ignored ... variant=...` 日志及 `/control/state.recipe` 的 `recognized/variant` 仍暴露（`applied=false`, profile null）。WDDM governor 也只在 recipe actually applied 时启用（`init_wddm_governor`），short recipe-ignored precision/e2 smoke 不触发 pool shrink。
+- `/control/state.recipe` 新增 `variant`, `family_policy`, `recognized`；q4native profile 输出保持原字段。live mode 的 quantum 读取 startup variant 的 profile；engine_core live recipe 日志同。
+
+### 已跑证据（当前 15:2x 树；release 未动）
+- pure unit：`build-win/tests/ninfer_controller_recipe_test.exe` → `controller recipe: ok`。覆盖三文件名识别/foreign Unknown、precision/e2 profile 值、precision stable chunk2048/e2 全模式4096、Performance capture/quantum、env 无 q4native key、startup variant 暴露、live quantum variant-aware。
+- short C1 context8192 serve smoke（`NINFER_CONTROLLER_RECIPE=1`；recipe recognized but ignored）：
+  - precision `variant_precision_short.json`: ready 12.2s, HTTP200, `applied=false recognized=true variant=precision`，completion 8 tokens，recipe profile null。
+  - e2 `variant_e2_short.json`: ready 35.7s, HTTP200, `applied=false recognized=true variant=e2`，8 tokens。
+  - q4native short：两次 `host fill: lane queue could not read this slice ... NINFER_HOST_FILL_STRICT` warmup fail（R: 盘读/内存压力，非 recipe eligibility；q4native recipe 数值未变）。q4native 262k recipe 已有大量既有证据（§229及前）；本轮未把该环境失败计为通过。
+- precision 262k C1 recipe smoke：日志正确 `[recipe] variant=precision family_policy=precision-kquant-ggml-host-leg ... profile=qwen4-precision-262k-c1: 2 env defaults chunk=4096 ...`；本次 warmup fail `host expert arena: every slot is in flight`，因主机 RAM 被其他 requant/任务占用、host tier 被从 19000 trim 到 13724MiB（同环境限制，非把 q4native 配置误套）；record `variant_precision_262k.json`。e2 262k C1 未在本轮完成。**precision/e2 的 24-id/PPL 与完整 262k/loop 门仍待跑（不宣称通过）**；已有出处在 release notes/e2 validation 文档。
+- 未触其他 agent WIP；controller_recipe.h/control.cpp/tests 为本轮新增，family defaults 保持各自独立（precision 仍 GGML host-leg；e2 仍 per-expert streamed QSA）。下一轮需补：三变体 24-id/PPL（recipe off/on short 应逐位同）、e2 262k C1、precision 262k 在足够 host RAM 下重试、loop 可选。
+
+## 231. 2026-12-21 15:2x controller-wire：WDDM shrink/auto-fit 后自动重捕 decode graphs（先 repivot static seats），恢复 graph 吞吐
+提交 **`671f871bd`**（program.h/cpp、expert_stream.h/cpp、engine_core.h、model_instance.cpp；clean build `15:19:06`）。`15cd460ba` 的 margin/relief 已使 C4 default 启动 cap3→2（free~930）；本提交补齐 runtime shrink 的 graph 生命周期：不再 one-way release→eager，**idle resize 成功后自动捕获新 pool plan 的 whole-step graphs**。
+
+### 实现
+- `Program::recapture_decode_graphs_for_memory()`：同步→清空旧 ordinary/speculative forward/finish/round families（executable/definition 全销毁）→`decode_graphs_released=false`→若 loop loaded、active_passes>=2 且 idle 正在 explicit T=1 lease（bypass=true），capture 期间临时 `loop_set_bypass(false)` 建 T2 ordinary families，完成后恢复 bypass=true（T1 仍跳过 graph；之后 T2 用新 graph）。→`prepare_graphs()` 捕获；失败清空并回 `decode_graphs_released=true` eager，日志原因。成功日志 `[wddm-governor] decode graphs recaptured ... ordinary graph families=32`。
+- crash 根因修复：`prepare_graphs` 前调用新 `execution::repivot_experts_for_decode(stream)`（`pivot_reset()` + `pivot_partition`），在新缩小的 pool 上重建/物化 static seat 与 host-leg tables；否则 BF16 template capture 用旧 pool offset → `cudaErrorIllegalAddress`（见 `.temp/loop_parity/diag_c4_recapture_runtime_matchedstock2.err`）。
+- `ModelInstance::resize_expert_pool(target, allow_graph_release=true)`：旧 graphs 因 pool offset 先 release；`expert_cache->resize` 成功后在仍持有 execution/queue idle contract 内 recapture；成功 `expert_pool_pinned=true`，下次 shrink 可再次 release/recapture；失败保持 false/eager。启动 auto-fit capacity 在 Program 创建前决定，首次 `prepare_graphs()` 已按新 plan capture（无需 runtime recapture）。
+- 非 loop WDDM shrink 同走 release→resize→recapture；未启用 graph 的实例 no-op；无需改 release 语义为永久。
+
+### 验证（C4 loop；同 shrunk-pool stock 14952；reduced host env 适配外部 RAM）
+- `diag_c4_recapture_runtime_matchedstock3/4.err`：idle shrink 后日志顺序 `released whole-step ... recapturing ...` → `[pivot] ...` → `[graph] capture measured ...` → `recaptured ... ordinary graph families=32` → 无 crash；req#34 的 400 是 harness 合法 negative `loop_passes=4` validation，不是 T3/lease 回归（loop state `max=3, activeT2`）。
+- `diag_c4_recapture_runtime_matchedstock4.json`：**43/43**（harness 修正 pressure cold→hit 判定：c2 `cached=0` 是正确的 pressure drop 后冷算、c2b 已 hit1250；pool_shrinks 0→1 时接受 cold recapture）。T1[6] loop=stock=**236d4e085c**；T2 cold/hit hash 一致；control-plane T2 cold→hit 已按压力重算验证。
+- 吞吐恢复：recapture 后 req#33 decode **65.8 tok/s**（同 `matchedstock4` req#33 **68.4**）；对比 recapture 前 eager 46.6 tok/s、同pool14952 governor-off graph-on baseline66–67 → **恢复 graph-on 水平**；free 仍保持 shrink 后~1550>high，governor release/inactive，无 WDDM paging collapse。
+- auto-fit 默认 cap2（15:08/15:13 exe，不触发 shrink）：启动新 plan 已 capture；`diag_c4_margin4_default/matched` 43/43、T1=71d0=stock、governor inactive、free930。loop-parity 正在补 recapture matched keep_tail / hold probe / default cap2（以最终 exe为准）。
+- 仍待：recapture 的 matched keep_tail 结果、默认 cap2 在 15:19 exe 的复跑（应不变）、非 loop 场景是否需独立 recapture 测试；release 冻结未动。
