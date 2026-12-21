@@ -11000,3 +11000,12 @@ c1-decode 在状态机 recipe 测试发现：runtime static enable 后 recipe4k/
   loop auto-fit 没有单独 state 字段，只能由 `max_passes/available_passes` 观察；per-request loop_passes 仍由
   API 客户端发送，本 console 不发送 generation 请求。live HTTP 验证与 final3 完整 release 待 c1-decode/
   controller-wire 最终门禁结束后的空闲窗口（本次审计期间 ninfer-serve 一直在跑，未触碰 GPU）。
+
+## 253. 2026-12-22 00:1x–00:3x controller-wire：clean4k/e2 慢根因 = victim() 热循环里的 std::getenv；hoist 成构造期缓存的 seat_preserve_，clean/recipe 全恢复 healthy；canonical 数字更正
+c1-decode bisect：`7cdb6b541` 的 `host_expert_residency.h` 在 **per-slot victim 扫描 for 循环内**调用 `std::getenv("NINFER_SEAT_PRESERVE")`；clean 未设该env也每个候选槽 getenv一次 → clean大context warmup 3s→2m56s、listening+176s、TTFT2m14、`[hang] no scheduling pass`（e2 PPL 同因慢到10min无overall）。claim() 内也每claim getenv一次。之前误判为 compact/reservoir/victim guard；bisect 证明 model7cdb+host7cdb 只去victim getenv即healthy。最终修复（保留7cdb seat-preserve语义）：
+- 构造时一次读取：`seat_preserve_ = NINFER_SEAT_PRESERVE truthy`（构造体、plan_static_seats前）；victim() 用成员 `(seat_partition_active_ || seat_preserve_)` 保护 reserved seat；claim() 跳过reserved前缀用 `static_seats_ && seat_preserve_`；set_seat_partition(true) 恢复own-seat仅 `seat_preserve_`。热路径零 getenv。
+- **clean4k continuous（hoist exe 00:20:46，无recipe/无profile）**：ready6.9s、warmup3.0s；r1 wall**29.12s** dec**76.5** cov.99935 samples661760 → r2 wall**26.78s** dec**86.6**（switches1/gen2/profiled），无 hang/pivot refusal。恢复 §250 c1 clean 结果。
+- **recipe4k hoist**（GOV off）：r1 **8.25s** dec27.2 → r2 **5.46s** dec68.3 cov.99785 samples653440；runtime static seats dynamic_slots31447，login→profiled，无post-enable pivot refusal。
+- **recipe32k hoist**（GOV off）：r1 **18.79s** dec28.6 → r2 **14.97s** dec46.7 cov.99933 samples330880；无post-enable refusal/crash。
+- **canonical clean hoist**：pp4096 **12159.45±5.04** / tg128 **181.98±0.28**（dynamic placement）。更正 §251 的184.9/12269是旧build误记；c1-decode 在7cdb最终build实测 canonical **177.33±0.13 / 177.55±0.29，pp11720/11667**，两者都≥177，非回归。
+- 四 exe 重建 00:20:37–00:20:51（serve/ninfer/perplexity/bench）。c1-decode 继续重跑 C4 43/43、precision/e2 24-id/PPL、clean4k 最终confirm；release未动。先前§251/250中“clean4k未复跑/clean可能坏”的表述由本节更正：根因getenv已修。

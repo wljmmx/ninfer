@@ -460,6 +460,10 @@ public:
         // P4.1: opt-in static host seats. Runs after the final layout is known, because a seat is a
         // fixed page inside D: each bank's per-class complement is reserved for it here, once, and
         // claim() hands that page back for the rest of the process.
+        {
+            const char* preserve = std::getenv("NINFER_SEAT_PRESERVE");
+            seat_preserve_ = preserve != nullptr && *preserve != '\0' && preserve[0] != '0';
+        }
         plan_static_seats();
 
         state_.resize(banks_.size());
@@ -2929,10 +2933,7 @@ private:
             // While a prefill partition is disarmed the dynamic window shares the routed class
             // range with the permanent seats. Never hand out a reserved seat as a churn slot,
             // even when the caller did not set NINFER_SEAT_PRESERVE.
-            const char* preserve_env = std::getenv("NINFER_SEAT_PRESERVE");
-            const bool preserve_seats = preserve_env != nullptr && *preserve_env != '\0' &&
-                                        preserve_env[0] != '0';
-            if (static_seats_ && preserve_seats && !stripe_static && base == d_base_[cls]) {
+            if (static_seats_ && seat_preserve_ && !stripe_static && base == d_base_[cls]) {
                 while (used < slots_per_bank && used < seat_reserved_.size() - base &&
                        seat_reserved_[base + used] != 0) {
                     ++used;
@@ -2988,10 +2989,7 @@ private:
             // Seats are permanent even while a prefill chunk has disarmed the partition. Letting
             // a prefill window evict them made a runtime-enabled profile lose part of its
             // complement before the next decode pivot (the 4k/32k recipe regression, docs 250).
-            const char* preserve_env = std::getenv("NINFER_SEAT_PRESERVE");
-            const bool preserve_seats = preserve_env != nullptr && *preserve_env != '\0' &&
-                                        preserve_env[0] != '0';
-            if (static_seats_ && preserve_seats && s < seat_reserved_.size() &&
+            if ((seat_partition_active_ || seat_preserve_) && s < seat_reserved_.size() &&
                 seat_reserved_[s] != 0) {
                 continue;
             }
@@ -3206,8 +3204,7 @@ public:
         // A disarmed prefill window may have pointed an expert's table entry at its dynamic copy
         // while its permanent seat still holds the same bytes. Re-own every intact seat first;
         // the dynamic range is about to be cleared.
-        if (const char* preserve_env = std::getenv("NINFER_SEAT_PRESERVE");
-            preserve_env != nullptr && *preserve_env != '\0' && preserve_env[0] != '0') {
+        if (seat_preserve_) {
             for (std::size_t b = 0; b < state_.size() && b < seat_index_.size(); ++b) {
                 auto& table = state_[b].slot_of;
                 for (std::uint32_t e = 0; e < table.size() && e < seat_index_[b].size(); ++e) {
@@ -3801,6 +3798,7 @@ private:
     // bump pointer stay where the fill left them, so the decode arm cannot drop the prefill's
     // core-expert pages (which would make the next request read the artifact again).
     bool prefill_full_resident_ = false;
+    bool seat_preserve_ = false;
     std::array<std::uint32_t, kMaxClasses> seat_class_total_{};
     std::vector<std::uint32_t> seat_base_;
     std::vector<std::uint32_t> seat_count_;
