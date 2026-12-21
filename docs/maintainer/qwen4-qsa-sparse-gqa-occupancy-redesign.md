@@ -9608,3 +9608,11 @@ output 8、rk4v4；未设 `NINFER_QSA_STREAMED`（auto streamed）、未设 `NIN
 - **same-exe stock T1 outcome set**：`stock_final_a`（OOB-fixed）、`stock_final_b`（OOB-fixed fresh）、`stock_final_c`（coda-fixed exe fresh）各 7 个 T1 请求（cold/warm/warm3/.../after）全部 `0ac950a17df820c1`；即同 exe stock T1 合法 outcome 在当前序列/模型下仅 `0ac9`，T1 after T4/T8 回到该集合。OOB-fixed 上 T2/T4 smoke 的 T1 before/after 也均 stock；teammates 的 trace 证明 13 targets/210 hooks 全触发。
 - 注：旧 T2/T4 的 `e7db`、T8 的 `d19d/b340` 是被 coda slot0 污染的 hash，不能作为 golden/旧结果；修复后 T2/T4 output hash 可能相同（8 token 退化输出），以 sequence 行为为准。T4/T8 是 7-request 同 exe 序列 gate（不是 43/43 的 loop-parity harness；C1 Flash-Next max-context8192）。未测 T8 C2/C4/C8、>8 passes（loader 拒绝 T9）。
 - 仍保留：C4/C8 mixed 并发 T2 多 outcome（§214）；T3 C2/C4/C8 未测；NO_CUBLAS opt-in。flashnext-loop 将清理/提交其 `NINFER_LOOP_PROBE` 下 state_store/decode/binding/text.cpp 的只读诊断 probe。
+
+## 219. 2026-12-21 11:47 loop-parity 补记：coda 修复后 T8 跨序列稳定 ab1fe0d0；T4 在同 exe 不同前置序列仍有 4406→5baa 的 multi-outcome（cold=hit 各自稳定、T1-after 均 stock）
+（接 §218；§217 留给 flashnext-loop 收尾 docs。）
+
+- flashnext-loop 最终 T4 序列（**仅 t1_cold** → T4 cold/hit1/hit2 → t1_after/t1_after2，OOB-fixed/cleanup 后 exe）：
+  T1 cold `0ac950a1`；**T4 cold=hit1=hit2=`5baae799b6f93b4f`**；T1 after/after2=`0ac950a1`。
+- 我 §218 的 T4 序列（**t1_cold,warm,warm3** → T4...）：T4 cold=hit1=hit2=`4406b72b18cfcf0f`；T1 after=`0ac9`。
+- 即 **T4 输出仍依赖请求前的 T1 warm/ hit 次数（multi-outcome）**；但每个序列内部 cold=hit 稳定、T1 after stock。**T8** 在两种前置序列（我 warm→T8；flashnext 仅 cold→T8）均为 cold=hit1=hit2=`ab1fe0d04b1afbf8`、T1 after=`0ac9` → T8 跨序列稳定。T4 的 4406/5baa 均是修复后有效（旧 e7db 污染值作废）；若要求 T4 单 outcome 还需查前置 T1 hit 留下的 loop/QSA 状态（低优先级，当前 multi-outcome 已记录）。所有结论 C1 Flash-Next 4k max8192；T8 C2/C4/C8、T3 C2/C4/C8、full 262k 未测。
