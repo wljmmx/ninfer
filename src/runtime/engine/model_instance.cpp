@@ -3308,7 +3308,8 @@ void apply_family_decode_defaults(EngineOptions& options,
         selection.mode = controller_mode_name(controller_mode());
         if (std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE") == nullptr &&
             std::getenv("NINFER_EXPERT_PROFILE") == nullptr &&
-            selection.variant == "q4native" && controller_recipe_enabled() &&
+            (selection.variant == "q4native" || selection.variant == "precision") &&
+            controller_recipe_enabled() &&
             controller_recipe_startup().applied) {
             set_env_default("NINFER_EXPERT_PROFILE_ADAPTIVE", "1");
         }

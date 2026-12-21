@@ -10728,3 +10728,17 @@ WAVE_BARE=1/WAVE_MODEL=precision），env：`NINFER_EXPERT_PROFILE_ADAPTIVE=1`�
   exe frozen13（18:37:05）。
 - 后续（controller-wire）：precision adaptive 可考虑默认开启（同 q4native）；他们的 §240/242 里 precision
   adaptive no-op 的说法由本节更新。
+
+## 244. 2026-12-21 18:4x controller-wire：task-11 收尾确认 —— precision adaptive 已可用并默认开启（同 q4native）；§242 的 precision “no-op” 说法被 §243/本节取代；C4 43/43 + precision gates 最终回归
+接 §243（moe `da93ad29b`）。根因确认：precision HOST_LEG_PREFILL=1 + host_leg_decode → `split_moe_ffn` `else if (resident)` 的 `static_partition=true` 短路 ensure_split；moe 的 resident 分支已走到的 routes.ids 做一次 tiny D2H+sync（仅 adaptive && columns<=8）并调用 `expert_route_adaptive_note`。本轮 controller-wire 仅改默认开启条件（model_instance.cpp）并回归。
+
+- **默认开启**：`NINFER_EXPERT_PROFILE_ADAPTIVE` 未设、`NINFER_EXPERT_PROFILE` 未显式指定、controller recipe applied（262k Generation）时，**q4native 与 precision 都默认 `ADAPTIVE=1`**；显式 `ADAPTIVE=0` 或显式 `NINFER_EXPERT_PROFILE=...` 仍 opt-out/fixed（C4 harness显式legacy→adaptive off；显式 precision legacy 测试需显式 `ADAPTIVE=1`）。实测 default precision C1 262k（WDDM off/--no-cuda-graph）：hot_set `policy=auto, adaptive=true, profile=...qwen4_35b_a3b\profiles\expert-profile-4k-rk4v4.bin`，HTTP200；默认阈值4s内无切换（route_samples未达min；安全）。
+- **precision adaptive switch 实测（本轮，最终 18:42:23 exe，bench_mutex）**：显式旧 zero profile + `NINFER_EXPERT_PROFILE_ADAPTIVE=1`（min1024/perlayer16/cooldown0/hysteresis0.99 仅测试加速）+ WDDM off + `--no-cuda-graph`，C1 262k HTTP200：
+  - log `[hot-set] adaptive re-seat from 1600 route samples: bucket=4k layers=40 banks=120 overlap=0.988 coverage=0.8723->1.0000 (gain 0.1277)` → `[pivot] ... uploads=328 (218.4MB)` → `[hot-set] idle re-seat applied ... graphs=eager`；
+  - 第二次（该smoke同时含 warmup/请求导致的后续窗口）`4160 samples overlap=0.987 coverage=0.9464->1.0000 (gain 0.0536)` → `[pivot] ... uploads=370 (251.1MB)` → idle applied；state post `adaptive=true, bucket=4k, generation=3, switches=2, route_samples=4160, profile=adaptive://route-counts, key=precision/4k/rk4v4/auto/adaptive://route-counts`；无illegal/crash。
+  - 说明：pivot 的 uploads 只有数百 MB（preserve未变 seat index，仅新complement），证明确实是增量 reseat而非全量重启；cooldown/hysteresis 测试中调低/放宽，默认仍为131072 samples/2048 per-layer/60000ms/0.90+0.005 gain。
+- **最终回归**：
+  - **q4native C4 43/43 PASS**：`diag_c4_task11_final2.json`（18:42 exe，ok=true/fails=0；loop available[2]/max2；gov enabled active=false free876.1MiB/pool_shrinks0；C4 harness 显式 legacy profile→adaptive off，未改变数值；LP_HOST_CONTEXT_MIB=8192仅host RAM）。
+  - **precision 24-id/PPL golden**（18:42 exe，policy auto→prec hist4k，recipe off/on）：24-id `760 1156 369 30506 ... 19 12 18 20 33` 两者同；PPL `1441 0.163670 1.177825` 两者同；`precision_gates_task11_final2.log`。
+  - q4native startup policy/default adaptive true 已在 §242/本轮验证；precision policy/adaptive 本轮已验证。release 冻结未动。
+- 仍为已知限制：adaptive 的 online counts 只在 host-visible decode route 路径计数（precision resident host-leg 分支新增一次小 D2H+sync）；真实长 prompt 跨 bucket 的完整运行时轨迹未单独长跑（bucket key 已由当前请求 prompt_tokens 决定；moe coverage/A-B 证明 hist 分桶收益）；q4native/precision 同时 WDDM shrink 后 precision static geometry 会安全跳过 adaptive（回到动态 fallback）；后续如需可恢复。release 未动。
