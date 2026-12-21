@@ -1950,9 +1950,11 @@ __global__ void k_add_f32_range_to_bf16_strided(const float* src, int src_ld, __
     if (idx >= total) { return; }
     const int r = static_cast<int>(idx / n_tok);
     const int t = static_cast<int>(idx % n_tok);
-    const int row = row_begin + r;
-    __nv_bfloat16& at = dst[static_cast<long long>(t) * dst_ld + row];
-    at = __float2bfloat16(__bfloat162float(at) + src[static_cast<long long>(t) * src_ld + row]);
+    // row_begin selects the source rows of the [out_dim, rank] B matrix (the query half is rows
+    // [0,QW), the gate half rows [QW,2QW)); the destination is the half's own [rows_out, T] buffer.
+    __nv_bfloat16& at = dst[static_cast<long long>(t) * dst_ld + r];
+    at = __float2bfloat16(__bfloat162float(at) +
+                          src[static_cast<long long>(t) * src_ld + row_begin + r]);
 }
 
 // Scratch for the conversion: one f32 activation buffer and one f32 delta buffer, grown on demand.
