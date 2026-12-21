@@ -9441,3 +9441,96 @@ prompt**；scratch capacity 按 prefill chunk（C1/C2 recipe chunk4096），所�
   - **opt-out `=0` 确认**：`diag_p3_zero_optout`（`--cublas`，NO_CUBLAS 不设）P3 pre diag T2 cold=`55f55d40`，hit1=`5bdefff781`，hit2=`55f55d40`（旧 stale-scratch drift 复现）；说明 `=0` 确实关闭清零且清零是修复必需。
 - 已知边界：C4/C8 mixed 并发 T2 多 outcome 仍存在（§214；非 cache cold/hit，harness 接受，未见 golden）；T3 C2/C4/C8 未测（T3 只 C1 本地 gate 43/43 + T3 DiskKvTier C1 restore 通过）；NO_CUBLAS 仍 opt-in；full 262k 未压测（已过 262k 配置 C2 6084-token）。默认-on 的 memset cost 见 §211/§214，接受后再做更多 perf。
 - 未测 T4/T8 默认路径（Flash-Next 等 flashnext-loop 的完整 hooks + §216；随后同 exe stock T1 outcome 集）。
+
+## 216. 2026-12-21 10:45 flashnext-loop：Qwen3.8-Flash-Next v3 gated_workspace 的 13 类 per-target LoRA hooks 落地（T2/T4/T8 全 200，T1 cold 仍 stock 0ac9）
+
+**TL;DR**：`bd2aa5ee4` + `4fcf1c63e` 把 v3 `ckpt_final`（qwen4_exp, core16..32, coda8, max_passes=8）的
+13 类 per-target LoRA 全部接到 qwen4_exp/Flash-Next forward：GDN qkv/z/a/b/out、QSA q/k/v/o、MoE router
+gate、shared gate/up/down；coda 层（32..39, pass 0）同一套 runner。**T2/T4/T8 请求 200；T1 cold 仍与同
+exe stock 逐位相同（0ac950a1）；trace 证明每 forward 210 个逻辑 hook 全触发**（旧 WIP 只触发 4 类）。
+仍未做：Flash-Next T>=2 没有 golden（只做 hook 计数/尺寸/无 NaN/T1 stock 检查）；T1-after-loop 不是
+stock（loop-parity 的 state/restore 问题）；DFlash bridges 按指示忽略。Qwen4-35B dual-coda 的
+kAttn/kMlp 路径不变（`loop_hook_active_` 的 `!dual_coda` gate；双 coda gate 由 loop-parity 单独跑）。
+
+### 216.1 Loader：v3 嵌套 `loop_config` + version/arch/max_passes
+
+- sidecar JSON 现在优先读 `loop_config` 对象（v3：`version`, `arch` 在根；core/mode/alpha/coda/
+  per_pass_conditioning/max_passes/t_max 在 `loop_config`），没有则回退旧扁平 v2 结构。
+  `version`/`arch`/`max_passes` 存进 `LoopAdapter`；summary 追加 `t_max=`。
+- 校验（仅非 dual-coda）：`version>3` 拒绝；`version>=3` 时 `arch` 必须是 `qwen4_exp` 且 `hc==4`；
+  `max_passes>=2` 时请求 T 不得超过它（`--loop-passes N exceeds the adapter max_passes=M`）；
+  `t_max` 显式数字优先，null/缺省用 `max_passes`（保留 loop-parity 原修复）。dual-coda metadata
+  分支完全未改（`format=strata_dual_coda_loop_v1` 仍走原 core/coda/t_max=3）。
+- 实测：`[loop] T=2 core=[16,32) coda=8 hooks=210 mode=gated_workspace t_max=8 ...`；T=9 在 3.0 s
+  后 FATAL `--loop-passes > 8 is not supported`；T=4/8 正常加载。
+
+### 216.2 13 类 hooks 的落点（对照 Strata prefill/verify）
+
+| target（枚举值） | ninfer 落点 | 说明 / Strata 行 |
+|---|---|---|
+| kGdnQkv (0) | `gdn_mix`：`gdn_projection` 之后、conv 之前，qkv [10240,T] | prefill 与 verify 都接。verify 的 fused `gdn_projection_snapshot`/`gdn_projection_record` 看不到 pre-conv 投影，hook 层改为组合：`gdn_projection` → hook → `ops::detail::gdn_projected_conv_snapshot_launch` / `..._record_launch`（graph-safe，只用 device slot 张量）。Strata 6249 / verify 2651 |
+| kGdnZ (1) | 同上 z_flat [6144,T] | Strata 6256 / 2776 |
+| kGdnA (2) / kGdnB (3) | `gdn_mix` 顶部 `gdn_control_proj`：raw 模式出 pre-epilogue alpha/beta [48,T] → `loop_lora_add_bf16_f32` 加 delta → `loop_gdn_control_epilogue`（与 control kernel 同式 `-exp(a_log)*softplus(a+dt_bias)` / sigmoid） | `GdnControlOutputs.raw`（默认 false）：mma.cuh 的 store/SplitK 汇总、gemv、tiled_gemv 支持 raw；skew 切片保留 raw；仅 (H,K)=(48,2560) 几何允许 raw（其它几何 throw），仅 `normalized!=nullptr` 的 HC 路径。Strata 6274/6279、2761-62 |
+| kGdnOut (4) | 输出投影之后：on [6144,T] → x [2560,T] | Strata 6315 / 2902 |
+| kQsaQ (5) | `qsa_mix`/`attn_mix`：`attention_projection` 之后。adapter 的 q_proj out=12288 = [query 6144; gate 6144]，ninfer 是两个 buffer：用新 `loop_lora_add_bf16_rows` 分别加 row0..6143 与 6144..12287 | Strata 6372 / 3360/3580 |
+| kQsaK (6) / kQsaV (7) | 同上，k_flat/v_flat [512,T] | Strata 6362/6366 |
+| kQsaO (8) | attention 输出（gate 后）[6144,T] → x [2560,T] | Strata 6756 / 3846 |
+| kMoeGate (9) | `split_moe_ffn` 路由：新公开 op `ops::moe_router_logits` 写 FP32 logits [score_rows=516,T] → `loop_lora_add_bf16_f32` 加前 E=512 行（shared score 行不动）→ `ops::moe_route_select_from_logits` | 两阶段 route（Vector/Mma，h2560）；原来 `topk_softmax_route` 的 fused 路径不变；workspace 用 `workspace.alloc(FP32,{516,T})`。Strata 6802/4014 |
+| kShGate (10)/kShUp(11)/kShDown(12) | `split_moe_ffn` shared expert 块：gate/up 线性之后、down 之后 | 有 sh LoRA 的层强制 `!loop_sh`：跳过 fused ggml `launch_swiglu_pair_tail` / `launch_swiglu_pair`，走 unfused 5-launch 路径加 delta；其它层 fused 不变。Strata 6901/6905/6915 |
+
+- 触发条件：`loop_hook_active_` = `NINFER_LOOP_EXPERIMENT` + adapter loaded + `!bypass` + `!dual_coda`
+  在当前 step 置位（`loop_hook_pass_`, 物理 `loop_hook_layer_`）；`LoopAdapter::lora()` 已按
+  pass>=1 core / pass==0 coda 查表，所以 pass0 的 core/prelude 不挂、coda 层 pass0 挂（coda LoRA）。
+- **compact-index 坑（关键）**：`gdn_mix`/`qsa_mix` 收到的 `gidx/fidx` 是
+  `config_.compact_layer_indices[layer]`（按 GDN/QSA 种类各自的序号），不是物理层号；第一版拿它和
+  物理 layer 比较，GDN/QSA 的 hook 从未触发（trace 只有 target 9-12 的 168 条）。现在
+  `loop_hook_compact_`（run_one_layer 里设）用于比较，LoRA 查表与所有调用用物理 `loop_hook_layer_`
+  （`4fcf1c63e`）。
+- 其它：`loop_lora_add_bf16_f32`（bf16 x → 不 rounding 的 f32 y）供 GDN A/B 与 MoE logits；
+  `loop_lora_add_bf16_rows` 供 Q 的 query/gate 两半；`loop_adapter.cu` 的 `NINFER_LOOP_TRACE` 现覆盖
+  bf16 / bf16_rows / bf16_f32，条数可用 NINFER_LOOP_TRACE 数值设上限（默认 64）。
+- streamed QSA 自动开：`model_instance.cpp` 在 `qsa_stream_profile` 计算前，若 `NINFER_LOOP_ADAPTER`
+  已设且 `NINFER_QSA_STREAMED` 未设，则 `set_env_default(NINFER_QSA_STREAMED, 1)`（后续 auto
+  profile 的 host tier / Q8 / coarse 默认随之生效）；显式 `=0/=1` 仍覆盖；非 loop 场景 untouched。
+  smoke 未设 `NINFER_QSA_STREAMED` 仍出现 `[qsa-stream] layers=12 ... n_blocks=4096 n_slots=4096 ...
+  host_tiered=1` 并正常 ready。
+- `NINFER_LOOP_EXPERIMENT=1` 仍为必需（错误文案已更新、旧 `[loop] EXPERIMENT ... hooks not applied`
+  警告已删）。
+
+### 216.3 实测（同 exe = `4fcf1c63e` 构建；max-context 8192, C1, prompt 1285, output 8, rk4v4；未设
+NINFER_QSA_STREAMED、未设 NINFER_LOOP_ZERO_SCRATCH；bench_mutex 串行）
+
+| run | T1 cold | loop cold | hit1 | hit2 | T1 after |
+|---|---:|---|---|---|---|
+| stock（同 exe，无 adapter，paged QSA） | 0ac950a1（warm/warm2 同） | – | – | – | – |
+| T=2 | 0ac950a1 | d19dde7c | d19dde7c | 857305d8 | fcbc7c6b |
+| T=4 | 0ac950a1 | e7dbebef | d19dde7c | e7dbebef | ab1fe0d0 |
+| T=8 | 0ac950a1 | e7dbebef | 0534fd07 | e7dbebef | f0bf0c3e |
+
+（reasoning_sha256 前 16；全部 HTTP 200，err 无 ERROR/NaN/CUDA error。未开 ZERO_SCRATCH 所以 hit1/hit2
+仍有 loop-parity §211 的 stale-scratch multi-outcome；默认-on 见其后续 docs。T1-after 仍非 stock
+（已知 loop state/restore 问题，非本 hooks 改动）。）
+
+**hook 计数**（`NINFER_LOOP_TRACE=6000`，short run T2 cold+hit）：每次 forward 216 条 trace =
+**210 逻辑 hook**：pass1 16 个 core 层 = 12 GDN×9 + 4 QSA×8 = 140；pass0 coda 8 层 = 6 GDN×9 +
+2 QSA×8 = 70；合计 210。trace 多 6 条是因为 QSA 的 kQsaQ 被 query/gate 两半各调一次（4 core + 2
+coda QSA 层各 +1）。13 个 target 0..12 全部出现，维度与 adapter 一致：GDN qkv 10240 / z 6144 /
+a,b 48 / out 6144→2560；QSA q 12288（两半各 6144）/ k,v 512 / o 6144→2560；MoE gate 2560→512；
+shared 2560→640、640→2560。合法 n：prefill chunk 1278/1190/51、suffix 5/2、decode 1。
+T2 cold→hit 路径都走 hooks（hit 的 suffix 5/2 + 7 次 decode 的 trace 都齐）。
+
+证据（ignored）：`.temp/flashnext_loop/`：`run_smoke.py`（新脚本：自动 streamed 不显式设 env；
+env 用 Flash-Next 可用配方）、`flashhooks_t2_trace3.err/.json`、`flashhooks_t2_full.*`、
+`flashhooks_t4_full.*`、`flashhooks_t8_full.*`、`stock_sameexe.*`、`flashhooks_t9_reject.*`；
+build 日志 `.temp/loop_parity/build_flashhooks_*.log`。
+
+### 216.4 限制 / 未做
+- 仅 `qwen4_exp`（hc=4）gated_workspace v3；dense 27B（hc=1）仍不支持（loop scratch 需 hc）。
+- kGdnA/B raw epilogue 仅 (48,2560) 几何、仅 `normalized!=nullptr`（HC）路径；非 HC 的
+  `gdn_norm_control` 路径未接。
+- DFlash bridges（`dflash_bridges.layer_{25,35,45}`）未加载，按指示忽略。
+- `split_moe_ffn` 的 shared hooks 在 fused tails 关闭后走 unfused 路径；`streamed_ffn`（无 split
+  的 MoE 路径）未接 hooks；其它 router 算法（TokenTile/count_assignments）不支持两阶段 route。
+- Flash-Next T>=2 无 golden 数值参照；本轮的"可用"证据 = 13 类 hooks 全部按正确形状/数量触发、
+  输出改变（cold 与旧 partial 不同）、T1 cold 与同 exe stock 同、无 NaN/error、T2/T4/T8 200。
+- T=1 after loop 仍非 stock（见 §206/loop-parity 后续）；T4/T8 的 hit 多 outcome 未开 scratch-zero。
