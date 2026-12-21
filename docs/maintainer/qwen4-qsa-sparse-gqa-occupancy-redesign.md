@@ -9276,3 +9276,36 @@ restore carries it (NINFER_TIER_PLE=1)`；opt-out 日志 `external tier restore 
   在 trial10/11 都出现，说明 Flash-Next 输出还不是训练过的 looped model。
 - 本轮最终状态：T=3 Qwen4-35B 双 coda graph/eager 43/43 是可靠新成果；T4/T8 仅到 adapter/调度/状态槽
   可加载和 200 请求，未形成可验收 gate。tier binding + T2 确定性开关已提交；后续见 lead/flashnext-loop。
+
+## 209. 2026-12-21 10:05 loop-parity：NO_CUBLAS P3 residual 隔离（只在前面跑过 T2 loop 后出现；T1-only pre 不复现）+ 性能粗测 + T3 external 未测
+（接 §206/§208；未改 flashnext-loop 正在进行的 v3 hooks 文件。）
+
+### P3 residual 复现条件（C1 4k，`NINFER_LOOP_NO_CUBLAS=1`，Qwen4-35B dual-coda，max_new8）
+- `diag_p3_default`（seq: P3 T1 cold/warm → P3 T2 cold → hit1 → hit2，无前面别的 prompt）：
+  T1 cold/warm `c189d55a`；T2 cold=`efe5032c`，hit1=`efe5032c`，hit2=`efe5032c`。**无 residual**。
+- `diag_p3_pret1`（前面仅 P1 T1 cold/warm，后面同 P3 seq）：P1 T1 `4a66773d`；P3 T1 `c189d55a`；
+  P3 T2 cold=`efe5032c`，hit1=`efe5032c`，hit2=`efe5032c`。**无 residual**。
+- `diag_p3_pre`（前面 P1 T2 cold=`248b2d61`、P1 T2 hits=`248b2d61`、P1 T1 hit=`4a66773d`，之后同 P3）：
+  P3 T1 cold/warm=`c189d55a`；**P3 T2 cold=`efe5032c`；hit1=`c189d55a`（T1 outcome，异常）；hit2=`efe5032c`（正确）**。
+  probe 显示 P3 hit1 与 hit2 是**同一个 source checkpoint** ckpt=9/frontier1245/loop_key T2、
+  同样 `host_state` path（`restore host path slot0 bytes7840` + `restore extra loop state base_slot0
+  base_slots1 passes2 qsa_bytes7840` + `restore local qsa stream rows2 blocks312`）。所以不是 checkpoint
+  内容/不同 source；是 **前一个 T2 loop 请求留下的、未随 checkpoint 保存/恢复的全局或 per-pool loop 状态**，
+  该状态被 P3 T2 cold prefill 没有完全覆盖，hit1 用了它，hit1 结束后才变成 P3 值，hit2 正确。
+- 候选（未定位到具体一条）：`loop_persistent` 的 anchor/mprev/R scratch（按 state pool 持久，非
+  checkpoint；cold prefill 后似乎仍有 P1 T2 残留）、loop adapter 的 per-token cd/think flag buffer、
+  或 QSA stream 的 index/aux device state（`reset_replay_state` 只 reset K/V residency map，index 平面
+  的 auxiliary/direct-index 状态不在 local_qsa_stream 里）。**不是 cuBLAS/custom 的残余**（NO_CUBLAS
+  已开，且无 prior T2 时完全一致）；也不是 local_loop_state 未恢复（extra state hash/readback 一致）。
+- 结论：NO_CUBLAS 消除了 P1/P4/P5 的 GEMM path split；P3 在完整 gate 中暴露的是**跨请求 loop 状态
+  未清零/未捕获**的第二根因，需在 restore 入口清 loop scratch / index aux 或把相应状态纳入 checkpoint。
+  未修。
+
+### 性能粗测（同 4k 4K harness，无系统 benchmark）
+- 默认 cuBLAS gate A9：explicit a2 T2 cold `dt=0.9 s`；NO_CUBLAS gate：`dt=1.2 s`（+0.3 s，含噪声）；
+  小 diag P3 T2 cold 0.88–0.89 s。NO_CUBLAS 使所有 loop matmul 走 custom per-token kernel，prefill
+  会变慢但本次 4k 量级 <0.3 s/请求；未测 C2/C4/C8、长上下文或吞吐。**建议**：先保持 opt-in
+  `NINFER_LOOP_NO_CUBLAS=1`（诊断/确定性模式），不建议在 P3 根因修复前设 controller 默认；
+  若 lead 接受 loop prefill 的这部分代价，可把 loop runtime 的默认切到 custom 并重跑 T2/T3 gate。
+- T3 external tier/LMCache restore 未测（stability 只跑 T2；payload/import 是通用 T-1 loops，但
+  dual-coda T3 ckpt 的 `loop_kv/loop_state/qsa_stream_rows` byte 对应与重启窗口还需实测）；本轮先记录为待办。
