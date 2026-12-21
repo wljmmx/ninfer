@@ -11132,3 +11132,36 @@ user/assistant/user 多轮）→ grow_turn3 → new_suffix(P+"Name one color.") 
 - **precision 32k single**：ready21.1s，**TTFT22.88 / wall23.23s**，host_zero0。
 - **precision 262k single**：ready21.1s，**TTFT210.52 / wall210.88s**，host_zero0/hang0/error0；state1 profiled/auto-seed/gen2/switches1；gov active=true shrinks1 free228.5。
 - exe SHA 与 §257 一致（serve93F6D851…、ninfer13F0129C…、perplexity958F217F…、bench6E945F06…）；日志 `.temp/bench-regress/ad35_gates.log`。release-final 可拿窗口。**task-11 controller/精调 stability 门禁关闭。**
+
+## 248 addendum. 2026-12-22 02:52–03:02 ad35a24eb precision 重测（替换 §248/完整报告中的旧 7e03 precision 行）
+
+§248 与报告的 precision 行原为 **7e03 build**（4k new_suffix 218.94s/42 host0、32k single hang、262k
+未完成）。lead 的 final candidate **`ad35a24eb`** 只改 precision selection（controller-managed startup
+seed prior + governor shrink floor / idle geometry reconcile，§255–258），其它变体不变。按 lead 要求，用
+同一 `variant_matrix.py`、`bench_mutex` 在 **ad35 serve exe
+`93F6D85138A4AACFC1080E0AE97EB6EE8E97816788BB0F0A29EA50F2CB122378`** 重跑 precision 三行（4k/32k
+完整 C1 六请求序列，262k single；所有 JSON `exe_sha256=93f6d851…22378`、`git_head=a75f9db5a…`）：
+
+| ad35 precision | ready s | cold TTFT s | prefill tok/s | decode tok/s | warm s (cached) | grow2/grow3 s | new_suffix s | again s (cached) | host0 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4k C1 | 20.6 | 6.720 | 1030 | 94.6 | 0.175 (4027) | 0.171 / 0.134 | **0.786** | 0.082 (4027) | 1 |
+| 32k C1 | 21.1 | 12.646 | 3200 | 89.6 | 0.069 (31031) | 0.217 / 0.159 | **4.968** | 0.104 (31031) | 0 |
+| 262k single | 19.1 | 206.880 | 1280 | 80.1 | — | — | — | — | 0 |
+
+- **修复确认**：4k new_suffix 218.94s→0.786s、grow2 4.704→0.171s；32k 从 single hang(113 host0/
+  hang3，>10min)→**完整 C1 全过**（new_suffix 4.968s、host0=0）；262k single 从 >10min 未完成→
+  **206.88s 完成**（§258 c1 gate 记 210.52s；同量级）。6 请求 HTTP200/32-token 或 single
+  out32；无 cudaError/hang。wddm active=true/pool_shrinks=1、free_after=0.0、wddm_free0 234.4
+  (4k/32k)/227.6(262k)、host free 12.6GB；状态 `phase=profiled policy=auto-seed`（§257/258）。
+- **Provenance**：报告主表非 precision 13 个 arm + C8 + LMCache 仍为 **7e03** exe
+  `C692256382CAE0E912941BEC4FC4F64F6B97D37CAE2EF020749215BB1C1B9E5B`；**只有 precision 3 行是
+  ad35**，ad35 仅 precision selection changed，其它行没有在 ad35 上重跑（lead 的 scope 证明；若需
+  严格同-exe 全表需重跑 5 变体+C8+LMCache 约 10–15 min）。旧 7e03 precision 归档
+  `.temp/stability_ttft/mx/old_7e03_precision/`；ad35 precision JSON 在 `mx/mx_qwen4_precision_*`
+  （exe_sha256=93f6…）。完整报告已按此替换：`docs/maintainer/qwen4-variant-stability-matrix-2026-12-21.md`
+  §1.8。
+- **最终结论**：ad35 后 4k、32k C1 **六变体全部完成**；262k 为 q4native 全序列 + q4 e2 / precision
+  single（warm/grow 未测）；Flash-Next 262k 未跑；C8 仅 q4native 4k（wave2 cached=0）；LMCache 仅
+  q4native T1（旧 7e03 build，未重跑）。限制：单次 run、窗口 WDDM clock 波动；precision 262k
+  single 206.9s 仍不是完整 262k 多轮门；ad35 wddm free 只有 ~228–248 MiB（性能正常但余量小）。
+  ad35 的 golden gates 由 §258 已全部 PASS。完整报告 §1.8 有逐值/证据路径。
