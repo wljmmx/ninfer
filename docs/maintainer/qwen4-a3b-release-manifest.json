@@ -1,7 +1,7 @@
 {
   "product": "ninfer (Strata port, Qwen4-35B-A3B)",
   "target": "Windows x86_64, CUDA sm_89 (RTX 4090 24 GB)",
-  "builtUtc": "2026-12-21T10:47:59.9291637Z",
+  "builtUtc": "2026-12-21T18:31:09Z",
   "programs": [
     "ninfer.exe",
     "ninfer-serve.exe",
@@ -84,16 +84,18 @@
     "README.md"
   ],
   "notes": [
-    "no environment variables are needed for the default paths; the controller recipe is opt-in",
-    "NINFER_CONTROLLER_RECIPE=1 selects the variant-aware measured Qwen4 recipe per mode (auto/performance/stable) and lane count; explicit NINFER_* env wins; live mode switch via POST /control/mode; /control/state.recipe reports applied profile, hot_set, auto_safe, prefill_chunk, loop flags and restart_required",
-    "task-11 adaptive hot-set is default for q4native+precision when the recipe applies and no explicit NINFER_EXPERT_PROFILE is set; set NINFER_EXPERT_PROFILE / NINFER_EXPERT_PROFILE_ADAPTIVE=0 / NINFER_EXPERT_PROFILE_POLICY=off to opt out; per-variant context-bucket + KV-dtype profiles live in each artifact profiles/ directory; precision adaptive adds only a tiny D2H+sync per decode layer while enabled",
-    "WDDM runtime governor is enabled by default under the recipe (NINFER_WDDM_GOVERNOR=0 opts out) for all variants including loaded loop runtime; loop pressure keeps effective mode/concurrency and uses loop-safe cache invalidation/cold recompute; pool shrink is one-way until restart; startup auto-safe remains",
-    "loop: runtime multi-T console/auto (off/auto/t2..t8; T>8 rejected); Qwen4 dual-coda T2/T3 only; Qwen3.8-27B dense non-HC loop T2/T4/T8 C1-C4 (C8 untested); Flash-Next qwen4_exp hc4 T2/T4/T8 C1 max-context 8192; no golden for 27B/FlashNext; multi-outcome accepted; external tier/LMCache T2 C1/C2 + T3 C1; NINFER_TIER_PLE default-on in recipe only",
-    "Flash-Next IQ3 full artifact (text+vision+mtp+dflash2) verified; native Path A full artifact complete but perf-negative (host capacity); Path B NINFER_GGML_GROUPED_IQINT8=1 opt-in default off (+2-4% end-to-end only, not bit-exact)",
-    "known limits, final gates and measured numbers: docs\\release-notes.md; prior releases R:\\infer-a3b-release-20261221 and ...-20261217 kept"
+    "Final gates on the ad35a24eb gate binaries: 24-id + PPL pass for q4native, precision and e2; q4native C4 loop parity 43/43; canonical clean tg128 185.19 +/- 0.10 / 0.23 (pp4096 12380.05 / 12366.29, dynamic placement); clean4k bootstrap->profiled 29.01 -> 26.58 -> 25.77 s. See docs\\release-notes.md and maintainer docs sections 248/252-259.",
+    "No environment variables are needed for the default adaptive hot-set: q4native starts dynamic bootstrap and learns route counts; precision is controller auto-seeded (policy=auto-seed) from R:\\model\\qwen4_35b_a3b\\profiles\\expert-profile-4k-rk4v4.bin without an env gate. e2 has no static host seats (adaptive hot-set not applicable).",
+    "Hot-set controller: q4native policy=dynamic phase=bootstrap -> learning -> profiled / fallback_dynamic; precision policy=auto-seed phase=profiled -> adaptive monitor/rebuild/fallback; idle geometry reconcile after WDDM shrink reports adaptive://route-counts. Explicit NINFER_EXPERT_PROFILE / NINFER_EXPERT_PROFILE_POLICY=off / NINFER_EXPERT_PROFILE_ADAPTIVE=0 override; explicit NINFER_EXPERT_PROFILE_POLICY=auto selects static bucket/KV files.",
+    "NINFER_CONTROLLER_RECIPE=1 selects variant recipes and gates the WDDM governor; under an applied recipe the governor is enabled for all variants (NINFER_WDDM_GOVERNOR=0 opts out). Precision adaptive shrink is floored at 17807 MiB: request 18280 -> 17802, applied 18280 -> 17807 (adaptive seat-geometry floor); WDDM stays enabled/active with pool_shrinks=1. Pool shrink is one-way until restart.",
+    "Packaged profiles\\q4_expert_profile.bin is the legacy fixed base only. Per-variant bucket/KV profiles live separately in model-side directories: R:\\model\\qwen4_35b_a3b\\profiles (including expert-profile-4k-rk4v4.bin, the precision seed prior) and R:\\model\\qwen4_35b_a3b_q4native\\profiles. Do not flatten them into this package. Flash-Next IQ3 full uses its sibling expert-profile.bin.",
+    "Loop support retained from final2: runtime multi-T console/auto; Qwen4 dual-coda T2/T3 only; Qwen3.8-27B dense non-HC T2/T4/T8 C1-C4 (C8 untested); Flash-Next qwen4_exp hc4 T2/T4/T8 C1 max-context 8192; no golden for 27B/Flash-Next; multi-outcome accepted; external tier/LMCache T2 C1/C2 + T3 C1; NINFER_TIER_PLE default-on in the eligible recipe only.",
+    "Console: state card shows recipe / hot-set / WDDM / requested->effective / loop; adaptive, policy, profile and WDDM are startup-only env controls (restart required; no runtime hot-set API). Old q4native tuned preset is opt-in only (NINFER_CONSOLE_TUNED=1). The operator-selected model artifact is kept at max_context>=20480: the old precision->q4native auto-line is removed.",
+    "Qwen4Exp 4K prefill is ~+25% through defaults 4fdd1808c and e98d64fcd (PPL bit-identical). Flash-Next IQ3 full artifact is complete (text+vision+mtp+dflash2). Native Path A full artifact is complete but performance-negative on this host. Path B NINFER_GGML_GROUPED_IQINT8=1 is opt-in, default off, only +2-4% end-to-end, not bit-exact.",
+    "Known limits: precision 262k is single-cold only (206.88 s matrix / 210.52 s gate) with tight 228-248 MiB WDDM headroom; 32k full C1 now passes; Flash-Next 262k not run; C8 only q4native 4k (no wave2 prefix reuse); stability matrix has two-build provenance (precision=ad35a24eb; other five variants/C8/LMCache=7e03fbb1e) and is single-run; Qwen4Exp e2 v5 has tight host memory; LMCache is q4native T1 only. Full numbers/limits: docs\\release-notes.md; older release directories final2/20261221/20261217/UNPUBLISHED-TEST are kept."
   ],
-  "commit": "2d5e62586aba3f2477bb48c95d70df8a6fa0abc2",
-  "release": "2026-12-21-final2",
+  "commit": "ad35a24eb1b5e930fa94aeae80c8ebb2087a6097",
+  "release": "2026-12-22-final3",
   "expertProfile": {
     "path": "profiles\\q4_expert_profile.bin",
     "bytes": 122880,
