@@ -9542,6 +9542,54 @@ build 日志 `.temp/loop_parity/build_flashhooks_*.log`。
   输出改变（cold 与旧 partial 不同）、T1 cold 与同 exe stock 同、无 NaN/error、T2/T4/T8 200。
 - T=1 after loop 仍非 stock（见 §206/loop-parity 后续）；T4/T8 的 hit 多 outcome 未开 scratch-zero。
 
+## 217. 2026-12-21 11:45 flashnext-loop：v3 gated_workspace hooks 最终 gate（coda slot 修复后）— T2/T4/T8 cold=hit 稳定、T1-after=0ac9 stock；诊断证据 + 限制
+
+接 §216（13 类 per-target LoRA hooks / 210 hooks）与 §218（coda pass0 base-slot 修复 `542061546`）。本节为
+coda 修复后的 clean exe 最终数字 + 我这一轮的只读诊断结论（probes 已全部 revert，工作树未留诊断）。
+
+### 217.1 最终 gate（clean exe = `542061546` 之上；`bench_mutex`；C1、max-context 8192、prompt 1285、
+output 8、rk4v4；未设 `NINFER_QSA_STREAMED`（auto streamed）、未设 `NINFER_LOOP_ZERO_SCRATCH`（默认 on））
+
+| depth | T1 cold | loop cold | hit1 | hit2 | T1 after |
+|---|---|---|---|---|---|
+| 2 | 0ac950a1 | 32e46d0c29a2020a | 同 cold | 同 cold | **0ac950a1（stock）** |
+| 4 | 0ac950a1 | 5baae799b6f93b4f | 同 cold | 同 cold | **0ac950a1（stock）** |
+| 8 | 0ac950a1 | ab1fe0d04b1afbf8 | 同 cold | 同 cold | **0ac950a1（stock）** |
+
+- 全部 HTTP 200，err 无 ERROR/NaN/CUDA error（`flashhooks_final_t2/t4/t8.*`）。T1 cold 与同 exe stock
+  （无 adapter）`0ac9` 相同；T1-after-T2/T4/T8 均回到 stock `0ac9`。
+- T8 `ab1fe0d0` 与 loop-parity §218 一致；T4 我这轮 `5baae799` vs 其 `4406b72b` → **T4 输出跨 run 仍有
+  multi-outcome**（各自 cold=hit1=hit2 稳定；T1-after 都 stock），T2 我这轮 `32e46d0c`。旧 §216.3 的
+  `e7dbebef`/`d19dde7c`/`b3406a23` 及 T1-after `ab1f/f0bf` 是 coda 写 slot0 的污染值（§218），已作废。
+- hook gate recap：13 个 target 0..12 全部触发；每 forward 216 条 trace = 210 逻辑 hook（Q 的 query/gate
+  两半各一条，pass1 16 层 140 + coda 8 层 70）；维度全部匹配（§216.3）。T1 cold 仍 stock、T1-only 序列
+  全 stock（loop-parity）。
+
+### 217.2 诊断证据（read-only；probes 未提交、已 revert）
+
+- `NINFER_LOOP_PROBE` 临时 probe：text.cpp `[loop-slots]`/`[loop-pass-slots]`（scalar 与 device 槽读回）、
+  state_store.h `[state-alloc/take/release/split/host-fork]`、decode.cpp `[loop-decode-slots]`（ingress
+  selectors）、capture.cpp `state_slot`（loop-parity）、binding.cpp `[loop-tail] source state regions`
+  分区 hash（conv/recurrent/continuation_hidden）。
+- 结论链：T1 warm 时 ckpt0 slot0 state hash `dab3ce6c`；T4 之后 T1 after source slot0 变（每 run 不同：
+  `0d5907e4` 等）。分区 hash：before `conv=437a0890 rec=103efaea hidden=04af8f93` → after
+  `conv=49f12240 rec=d383aa72 hidden=04af8f93` → **只有 GDN conv+recurrent 被改，continuation_hidden
+  不变**（GDN 状态写，不是 scatter）。`[loop-pass-slots]` 证明 T4 cold prefill/decode 的 pass 槽是
+  base 1→3,5,7（正确）；state_store alloc/split/release 未见 slot0 回收；decode selectors 在 t1_after 为
+  0 是 split_state 把 source slot0 移给 destination 后的合法 active slot。→ 指向 scalar slots 在最后一个
+  extra pass 后被 `set_linear_state_slots(0,0)` 复位，pass0 coda（32..39）以 slot0 跑 GDN。
+  loop-parity 据此改 `set_linear_state_slots(loop_base_source_slot_, loop_base_destination_slot_)`
+  （`542061546`，见 §218）。证据：`.temp/flashnext_loop/flashhooks_t4_slots{,2,3}.*`、
+  `flashhooks_t4_regions.*`（含 region hash 日志）。
+
+### 217.3 限制 / 未做（重申）
+- 仅 `qwen4_exp`（hc=4）gated_workspace v3；**27B dense（hc=1）仍不支持**（loop scratch 需 hc）。
+- **T>8 被 loader 拒绝**（T9 启动 3.0 s FATAL `--loop-passes > 8 is not supported`；sidecar `max_passes=8`
+  为上限，请求 T 超 max_passes 拒绝）。
+- DFlash bridges 按指示未做；`streamed_ffn`、非 HC `gdn_norm_control` 路径、TokenTile router 两阶段未接。
+- Flash-Next T≥2 无 golden；"可用"证据 = hooks 全触发/维度对、T2/T4/T8 cold==hit、T1-before/after 与
+  同 exe stock 一致、无 NaN/error。
+
 ## 218. 2026-12-21 11:36 loop-parity：T4/T8 与 T1-after 根因修复 — pass-major schedule 的 coda pass0 在 `set_linear_state_slots(0,0)` 后用 slot0（T1 ckpt 的 base slot）；修后 T4/T8 cold=hit1=hit2、T1-after=0ac9 stock
 （commit **`542061546`**；接 §211/§215；§217 留给 flashnext-loop 的 hooks/T8 收尾 docs。）
 
