@@ -9963,3 +9963,32 @@ final7 C4 日志有：
   - C4 matched `--set NINFER_PREFILL_KEEP_TAIL_CAPTURE=1` `diag_c4_t1_wddmfix_matched.json` **43/43**
   - 两次 T1 [6:160] loop=stock=`71d0e9e0`，control-plane T2 cached=[1250,1250]，所有 T2/cache/mixed/stock/协议项 PASS。
 - 结论：C4 42/43/41/43 是 WDDM governor 在 loop 显存占用下误触发，不是 T1 bypass/zero-scratch/state-slot/merge 回归；loop runtime 默认关闭 governor 后 default+matched 均 43/43。`11ca2bfc2` 仅改 engine_core.h；本说明提交 docs。
+
+## 227. 2026-12-21 14:31 loop-parity/controller-wire：按用户纠正，WDDM governor 对 loop **保持默认开启**；低内存时失效 retained loop 缓存/StateImage/sidecar → 冷重算，而不是关闭 governor；C4 clean default+matched 43/43
+（修复 **`7a01a11a6`** controller-wire，包含撤回 §226 的 `11ca2bfc2` loop default-off；§226 的 "governor 默认关闭" 结论已被用户纠正并废弃。worktree 的 flashnext WIP 两文件不是本修复部分。）
+
+### 纠正与更精确根因
+- 用户要求：**WDDM governor 必须对 loop 默认 active**；低内存时放弃 restored/prefix images 并 cold 重算 loop，而不是 disable governor。
+- §226 把 T1=236d 简化成 governor mode auto→stable 不对：final7 C4 日志显示 enter 在 warmup 后、首请求前；`[wddm-governor] release ... mode restored->auto, concurrency restored->4` 在 req3 后就发生，而 p6 T1=236d 在其后，所以不是 enter 期间 stable mode。
+- 精确对照（当前 exe，governor off）：
+  - `NINFER_DECODE_GPU_GRAPH=0`（eager）loop+stock p6 T1 都=`71d0e9e0` → **graph release/eager 不是 cause**。
+  - `NINFER_EXPERT_CACHE_MB=14952`（等价 governor shrink 后的 pool 15977→14952），graph on：**loop p6=236d4e08，stock p6=236d4e08** → **pool shrink 本身把 stock C4 p6 greedy 从71d0变236d**（loop/stock 同 outcome，只是与默认 pool 下的 stock 参考不同）。
+  - 所以 governor 的持续副作用中 **expert pool shrink** 是 T1=236d 根因；mode/concurrency 只是一时，graph/eager 非必需。低内存正确动作是丢弃非 live 的 loop retained caches 并重算，而不是改 weight/workspace 布局或关掉 governor。
+
+### 修复（`7a01a11a6`，仅 engine_core.h）
+- **恢复 WDDM loop 默认 on**：删除 `11ca2bfc2` 的 loaded-loop default-off；仅显式 `NINFER_WDDM_GOVERNOR=0` opt-out。
+- **loop runtime pressure transition**（`wddm_governor_enter` + idle contract）：
+  - 不改 controller effective mode（保持 auto）、不改 admission concurrency（保持4）、**不 request/apply expert pool shrink**、**不 release whole-step decode graphs**（避免 stock T1 numeric path 变化）。
+  - enter 时 `wddm_force_cache_drop_=true`；新增 `release_retained_context_checked()`：在 resize_mutex/execution_mutex/queue_mutex 下确认完全 idle（pending/resident/paused/outstanding/无 context transaction），`device_.synchronize()` 后再次确认 idle，再 `resources_.release_all(*program)`；失效 **所有 retained local context prefix/checkpoint（含 loop 多 pass KV rows、extra-pass StateImage replicas、QSA/PLE sidecar/tail）**。in-flight 请求不打断；未 idle 则下个 idle window 重试。后续请求不能 restore 旧图，只能 cold 重算并重新 capture。
+  - 非 loop 行为不变：旧 governor 仍 mode→stable、concurrency→1、pool shrink、drop caches、release whole-step graphs。
+- 失败/并发安全：锁内 idle 检查 + device sync + 复查；已 idle 的 engine 仍保留原控制面锁纪律。
+
+### 验证（clean baseline：flashnext WIP 3文件已 revert，重建 ninfer-serve 14:26，只有 7a01a11a6；无 host env override）
+| case | 结果 | governor evidence | T1 [6:160] | control-plane T2 |
+|---|---|---|---|---|
+| C4 default，无 env | **43/43** `diag_c4_t1_pressure_clean_default.json` | `init enabled=1`；**enter free=500.7<700 for3 samples**：`loop runtime keeps effective mode auto ... concurrency4 ... no shrink/graph`；`pressure transition: retained loop/context prefix+checkpoint+StateImage/sidecar caches invalidated at idle`；**全程未 release（hold trigger）**，无 expert_pool shrink（15977/15977） | loop=stock=`71d0e9e0`；[1]4a66 [3]c189 [4]4c49 也全=stock | cached=[1250,1250]（warmup/retained cache 先 drop→后续 cold 重算并重新 capture→hit） |
+| C4 matched `--set NINFER_PREFILL_KEEP_TAIL_CAPTURE=1`，无 host env | **43/43** `diag_c4_t1_pressure_clean_matched.json` | enter free=480.6<700 for3；同样 mode auto/concurrency4/无shrink/无release graphs + pressure invalidation；全程 hold | loop=stock=`71d0e9e0` | cached=[1250,1250] |
+
+- 两次所有 cache/T2/mixed/stock/protocol checks PASS；T2 mixed cold/warm 同 outcome valid；`available_passes=[2,3]`、invalid passes_4→400。证明：pressure 失效后 T1 仍走 stock 71d0（不是 stable/缩池 236d），T2/T1 前缀可 cold 重算且之后重新命中。
+- 早先（其他 agent flashnext-perf 未提交 WIP 占 worktree 时）用 reduced-host env 的 C4 default+matched 都43/43但 T1=6c3a（stock 也6c3a）；那是 flashnext WIP 改变 Qwen4 host defaults 造成，flashnext-perf 已保存 `.temp/flashnext_perf/fix2.patch` 并 revert；clean 后复现71d0。**不要把6c3a当 C4 clean baseline**。final7 C4 曾用 host plan19000 env（prefetch/secondchance 0）；clean验证在 flashnext-perf 释放GPU/RAM 后用完整默认 host plan成功，无任何host override。
+- 注：`NINFER_WDDM_GOVERNOR=0` 仍可将 governor 整个关闭（旧 43/43 对照，仅诊断/opt-out，不是默认）。`11ca2bfc2` 已被 `7a01a11a6` 撤回；§226 中 "loop 默认关闭 governor" 行为不再存在。
