@@ -9261,3 +9261,18 @@ restore carries it (NINFER_TIER_PLE=1)`；opt-out 日志 `external tier restore 
   `NINFER_TIER_PLE=0` 覆盖 recipe 默认。WAL v2 仍不持久化 sidecar（replay 后 miss 拒绝，不会错）。
 - 未跑 graph/eager 单独 A/B、未跑更长 greedy hash、未跑 24-id/PPL with loop adapter/with
   NINFER_TIER_PLE=1（默认门禁是不带这些 env 的 stock 路径）。
+
+## 208. 2026-12-21 09:58 loop-parity 补记：tier loop binding 已 commit `ddb299b7e`；Flash-Next T4 的第二轮复测说明 T1 本身先不稳定
+- §206 的 binding 部分已单独 commit：**`ddb299b7e`**（tier loop_passes 消费、tier loop_state restore、
+  qsa_stream_rows 逐 pass + cold map）；依赖的 payload/import/export 在 stability 的 `50c3291d2`。
+  共享头/ v3 t_max / NO_CUBLAS 开关在 `5ce02fe4d`。至此 tier T2 外部 restore 的 binding 侧与 payload 对齐。
+- Flash-Next T4 第二次同序列（在随后 exe 上，且当时工作树已有 flashnext-loop 的 text/loop_adapter WIP）：
+  `t1_cold=2b99e952`，`t1_warm=9d4fd71a`，`t1_warm3=9d4fd71a`，之后 T4 cold/hit1/hit2=
+  `deb909d1/3f2bdb25/947b9b7b`，`t1_after=32e46d0c`。**T1 cold 与 T1 hit 已经不同**（warm/warm3
+  相同），因此 trial10 的 `0ac9→f0bf` 不能单独归因于 T4 loop；Flash-Next 的 T1 greedy 在当前
+  host/partial-hooks 配置下自身有 cold→hit 差异，不能拿来当 T1 stock 的 bitwise 参照。T4/T8 gate 仍未成立；
+  以后应先用 stock（同 exe）建立 Flash-Next T1 的 outcome 集再评估 T4/T1-after；或等 flashnext-loop 的
+  per-target LoRA/coda hooks 完整后重跑。`[loop] EXPERIMENT ... LoRA and coda hooks are not applied yet`
+  在 trial10/11 都出现，说明 Flash-Next 输出还不是训练过的 looped model。
+- 本轮最终状态：T=3 Qwen4-35B 双 coda graph/eager 43/43 是可靠新成果；T4/T8 仅到 adapter/调度/状态槽
+  可加载和 200 请求，未形成可验收 gate。tier binding + T2 确定性开关已提交；后续见 lead/flashnext-loop。
