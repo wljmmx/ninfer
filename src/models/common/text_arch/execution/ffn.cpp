@@ -5575,7 +5575,7 @@ void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual
         ninfer::loop::loop_lora_add_bf16_rows_into(
             hidden.data, static_cast<int>(hidden.ne[0]), gate_up.data, static_cast<int>(gu.n),
             loop_pass, loop_layer, ninfer::loop::LoopTarget::kMlpUp, columns,
-            static_cast<int>(gu.n / 2), static_cast<int>(gu.n / 2), static_cast<int>(gu.n / 2),
+            0, static_cast<int>(gu.n / 2), static_cast<int>(gu.n / 2),
             stream);
         ops::silu_mul(gate_up.slice(0, 0, gu.n / 2), gate_up.slice(0, gu.n / 2, gu.n / 2),
                       activation, stream);

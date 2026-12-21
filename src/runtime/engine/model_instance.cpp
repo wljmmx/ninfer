@@ -3337,7 +3337,7 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
             const std::int64_t loop_core_len =
                 loop_adapter_now.core_end - loop_adapter_now.core_start;
             const std::int64_t loop_expected =
-                loop_layers + (loop_adapter_now.num_passes - 1) * loop_core_len;
+                loop_layers + (loop_adapter_now.active_passes - 1) * loop_core_len;
             const auto loop_extra_gdn = ninfer::loop::loop_extra_gdn_slots(
                 0, loop_layers, loop_qsa_interval);
             const auto loop_extra_qsa = ninfer::loop::loop_extra_qsa_slots(
