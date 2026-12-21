@@ -9891,3 +9891,42 @@ prompt 已知 T≥2 multi-outcome；同一进程内 perf 复用 T8 的 hash 一�
 - 回归：**27B C1 T2 `smoke27_c1_t2_final_regress`**：T1 24daac、T2 cold/hit1/hit2=95d94684、cached1278、T1 after stock；C1 未变。另对 Qwen4 35B C1 graph harness（旧期望）结果为 39/43：未过的 4 项全是 `invalid passes_3/control-plane invalid/Responses/Messages` 期望“T3应400”，而 controller-wire 的 runtime T 档改动使 Qwen4 dual-coda available_passes=[2,3]（T3 现在合法）；其余功能项全 PASS，不是本修复回归。需 controller-wire/lead 更新该旧 harness 期望。
 - 说明：C2/C4 的 cached1278 现在真正命中；以前“cached全0”不是既有不可修复行为，而是 capture 被 merge 折叠所致。bad_alloc 不是内存泄漏，而是无 checkpoint → 连续 cold 时 pass KV/state 反复占用耗尽；保留 checkpoint 后消失。显式 `NINFER_PREFILL_KEEP_TAIL_CAPTURE=0` 仍可选择旧的 fold 行为（loop runtime 下将退回多次 cold，不推荐）。
 - C8 27B 未测（预计 state slots=1 后可尝试）；27B T3/T9 等不在此次范围；T>8 loader 仍拒绝。`0ff8ee6be` 只改 request_plan.cpp/model_instance.cpp；controller-wire 后续会叠 capacity-fit。
+
+## 224. 2026-12-21 12:55 controller-wire：runtime loop capacity 的显存安全网（不满足预算时自动降容量并过滤可用 T）
+
+### 语义
+
+§223 的默认（27B dense-loop 多 lane `STATE_IMAGE_DEVICE_SLOTS=1`、loop keep-tail capture、原 adapter
+capacity=8）已解决本机 27B C2/C4 的启动/命中问题；**本机 27B C2/C4 不降 capacity**。§224 是在
+`model_instance.cpp` planner 创建之后、任何 Device allocation 之前叠加的安全网，面向其它机型/上下文/
+更小卡：若 metadata max（或显式 `NINFER_LOOP_MAX_PASSES`）的容量在给定 lanes/context/free 下放不下，
+自动把 capacity 降到能放下的最大 T（不低于 2），并随之把启动默认 active 夹到 capacity，重新 load
+adapter + 重建 planner；`/control/state.loop.available_passes` 因此只列实际 capacity 内的 T，用户不能
+选不可用档。显式 env 仍是上限；若其上仍需收缩，本安全网会进一步收缩并把有效的
+`NINFER_LOOP_MAX_PASSES`/`NINFER_LOOP_PASSES` 写回（state max/default/active 可见）。
+
+价格计算与 KV 规划同源：`loop_budget = current_free_device_bytes(wddm_evictable_budget, weights) -
+kv_capacity.automatic_headroom_bytes`，且要求 `planner.capacity_curve().minimum_device_reservation_bytes
++ 128 MiB <= loop_budget`；否则按 `state_image_bytes × logical base physical state slots` 每 pass 的
+真实 planner 费用估计要降几档，`loop_adapter_load` 重新 fold 后重建 `make_sequence_planner` 再验，
+直到 capacity=2 或通过。它只在 `loop_adapter.loaded() && num_passes>2` 时执行；C1（capacity可能大）
+也会按实际空闲显存判断，若本机放得下则完全不动。
+
+### 验证
+
+- 用 §222 snapshot + 本安全网新链接的 `EBC82EEA…`（12:51:37）跑 27B **C4 T8**、prompt1200、
+  max_new8、默认无 env：ready 7.04s；log `T=8 ... capacity=8 default=8`、`state slots +7 ... of 1
+  base slot(s)`；**没有 `[loop] auto capacity` 降容量日志**；请求序列 `T1=24daac67`、
+  `T2/T4/T8=95d94684`（8-token 27B 退化同串）、`T1 after=24daac67`，cached 422（prompt1200），
+  全部 200；说明在 loop-parity 默认修复 + slots=1 下安全网不误降 27B C4 的 T8。
+- 该安全网的“确实需要降 capacity”分支（更小预算）尚未在实际内存压力下观察到/测试；只做了编译
+  与 C4 T8 无降级验证。若后续小卡失败，仍可按 §221 用 `NINFER_LOOP_MAX_PASSES`/slots 手调并看
+  `[loop] auto capacity`。
+- 27B C2/C4 多档默认通过证据见 §223（loop-parity：原 adapter capacity8，C2/C4 T2/T4/T8
+  cold=hit，T1 stock；本安全网不改变该本机路径）。Qwen4 C1 旧 harness 的 passes=3 期望 400 已按
+  §223 备注由循环方更新；§222 dual-coda capacity=3 / available [2,3] 仍是新语义。
+- 限制：本机只验证 C4 T8 启动/请求无降 capacity；未测真正触发降档的边界卡/更小显存；reload 会
+  重读 adapter，启动多花约读文件+fold 时间；降 capacity 后 `default_passes` 也随之夹低，重启才能
+  恢复 metadata max（显式 env 可启动时指定）。release 仍 frozen。
+- 本 commit 仅 `src/runtime/engine/model_instance.cpp` 的 planner 后 capacity-fit hunk + 本节；
+  不包含 loop-parity §223 的 request_plan/model_instance hunk（已在其 commit `0ff8ee6be`）。

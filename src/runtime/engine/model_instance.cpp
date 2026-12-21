@@ -3378,6 +3378,83 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         std::fflush(stderr);
     }
     auto planner    = models::text_arch::make_sequence_planner(instance->parameters, device, options);
+    // Runtime loop capacity is an upper bound (metadata max_passes, optionally capped by
+    // NINFER_LOOP_MAX_PASSES). A large capacity multiplies the physical StateImage slots; on a
+    // tight card the metadata maximum may not fit at the requested lane count/context even though a
+    // smaller T would. Before any Device allocation, price the planner's actual StateImage geometry
+    // against the same conservative free-device budget the KV solve below will use, and lower the
+    // capacity until the minimum startup reservation fits. This automatically filters
+    // `/control/state.loop.available_passes` and never lets an unavailable T be selected.
+    if (ninfer::loop::loop_adapter().loaded() && ninfer::loop::loop_adapter().num_passes > 2) {
+        const auto& fit_text = instance->parameters.text;
+        const std::int64_t fit_layers = static_cast<std::int64_t>(fit_text.layers.size());
+        const std::int64_t fit_hc = fit_text.final_hc ? 4 : 1;
+        const std::int64_t fit_norm_width =
+            fit_layers > 0 ? static_cast<std::int64_t>(fit_text.layers.front().input_norm.ne[0])
+                           : 0;
+        const std::int64_t fit_embd = fit_hc > 0 ? fit_norm_width / fit_hc : fit_norm_width;
+        const std::size_t loop_weights_bytes =
+            instance->model->storage_stats().device_capacity_bytes;
+        const std::size_t loop_free_bytes =
+            current_free_device_bytes(options.wddm_evictable_budget, loop_weights_bytes);
+        const std::size_t loop_auto_headroom = options.kv_capacity.automatic_headroom_bytes;
+        const std::size_t loop_budget =
+            loop_free_bytes > loop_auto_headroom ? loop_free_bytes - loop_auto_headroom : 0;
+        constexpr std::size_t kLoopCapacitySlack = 128ULL << 20;
+        const std::uint32_t loop_logical_slots = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(
+                static_cast<std::uint64_t>(options.max_concurrency) +
+                    options.context_cache.device_state_slots.value_or(options.max_concurrency),
+                std::numeric_limits<std::uint32_t>::max()));
+        const std::uint32_t loop_base_slots =
+            models::text_arch::detail::device_state_image_slots(loop_logical_slots);
+        const std::size_t loop_image_bytes = planner.state_image_bytes();
+        for (;;) {
+            const auto& loop_now = ninfer::loop::loop_adapter();
+            const int cap = loop_now.num_passes;
+            if (cap <= 2) { break; }
+            const std::size_t minimum =
+                planner.capacity_curve().minimum_device_reservation_bytes;
+            if (loop_budget != 0 && minimum + kLoopCapacitySlack <= loop_budget) { break; }
+            const std::size_t per_pass =
+                loop_image_bytes * static_cast<std::size_t>(loop_base_slots);
+            int next = cap;
+            if (per_pass != 0 && loop_budget != 0) {
+                const std::size_t over =
+                    minimum + kLoopCapacitySlack > loop_budget
+                        ? minimum + kLoopCapacitySlack - loop_budget
+                        : 0;
+                const std::size_t drop = (over + per_pass - 1) / per_pass;
+                next = std::max(2, cap - static_cast<int>(std::min<std::size_t>(drop, 64)));
+            }
+            if (next >= cap) { next = cap - 1; }
+            const int startup_default = std::min(loop_now.default_passes, next);
+            const std::string cap_text = std::to_string(next);
+            const std::string passes_text = std::to_string(startup_default);
+#if defined(_WIN32)
+            _putenv_s("NINFER_LOOP_MAX_PASSES", cap_text.c_str());
+            _putenv_s("NINFER_LOOP_PASSES", passes_text.c_str());
+#else
+            setenv("NINFER_LOOP_MAX_PASSES", cap_text.c_str(), 1);
+            setenv("NINFER_LOOP_PASSES", passes_text.c_str(), 1);
+#endif
+            std::string auto_summary, auto_err;
+            if (!ninfer::loop::loop_runtime_from_env(fit_layers, fit_embd, fit_hc,
+                                                     auto_summary, auto_err)) {
+                throw std::runtime_error(
+                    auto_err.empty() ? "loop: auto capacity reload failed" : auto_err);
+            }
+            std::fprintf(stderr,
+                         "[loop] auto capacity: lanes=%u base_state_slots=%u image_bytes=%zu "
+                         "available=%zu headroom=%zu min_at_T%d=%zu -> T=%d (default=%d)\n",
+                         options.max_concurrency, loop_base_slots, loop_image_bytes,
+                         loop_free_bytes, loop_auto_headroom, cap, minimum, next,
+                         startup_default);
+            std::fflush(stderr);
+            planner = models::text_arch::make_sequence_planner(instance->parameters, device,
+                                                               options);
+        }
+    }
     trace_step("capacity_curve");
     auto capacity_curve = planner.capacity_curve();
     trace_step("free_device_bytes");
