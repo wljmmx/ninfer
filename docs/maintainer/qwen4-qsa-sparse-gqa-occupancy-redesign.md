@@ -10218,3 +10218,47 @@ decode/kernel 工作。长上下文与本轮无关（262k smoke 在 `.temp/flash
 - KERNEL_PLAN Path B 的假设（“grouped 是 Flash-Next 缺的赢点”）**证伪**：默认 token 路径对 IQ 已经走 expert-grouped 的 int8-MMA item kernels（`gate_up_mma`/`down_mma`，ledger 114/224/230；激活 int8 量化、权重 int8 code 的 mma），而同形状下 f16 mma16 grouped 仅一半吞吐（4090 int8 2× fp16）且激活 f16 更贵。**不默认开启**，release 冻结未动。
 - 可选项（未做，需 lead/user 决定）：(a) 写 int8-MMA grouped 新核（复用 `decode_group_int8` / 量化 x 的算术，拼 route-inner 折叠）——工作量/不确定都大；(b) 保持现状；(c) Path A（flashnext-perf，另路）不受影响。
 - 证据：`.temp/iq3_grouped/`（`REPORT.md`, `s1..s9.json`, `logs/w*.log`, `logs/w3_old_blockdebug.log`, `logs/w3_iqrt_extime.log`, `logs/w5_iqrt_skipdecode.log`, `ppl_*`, `census_summary.txt`, `test_iq_span.cu`）；构建 `ninfer`,`ninfer-perplexity`,`ninfer_ggml_block_decode_test` exit 0；改的 4 文件 + 本文档。
+
+## 233. 2026-12-21 15:5x iq3-grouped-prefill：Strata fused int8-IQ prompt-expert 审计 + 依赖清单 + 移植计划（尚无移植代码/未跑 GPU）
+
+§232 的 f16 grouped 原型负结果后，lead 指出 Strata 路线是 **fused int8-IQ**（codebook→int8 weight codes on the fly、激活 int8 per32、`mma.sync` s8、fused SwiGLU/down），要求审计/移植。本轮只读审计（`H:\TeleAgentWorks\.temp\strata-official\engine`，MIT），未改源码、未跑 GPU。详版：`.temp/iq3_grouped/STRATA_FUSED_IQ_AUDIT.md`。
+
+### 233.1 Strata 在 4090 的 IQ 路径到底是什么
+- **默认开启**：`fused_tile_rule.hpp:139-168` — sm_86-class（8.0/8.6/8.9）与 sm_120 且 ≥80 SM 的卡，`STRATA_PF_FUSED` 未设就取 fused；gate/up 覆盖 IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ4_XS，down 为 Q2_0/IQ4_NL（`moe_fused_iq.cu:4156`）。RTX 4090 = sm_89 / 128 SM → 默认命中；DETAILS.md:1228,1530。
+- **4K 密度下取 ww=2（128-row tile）**：`pick` 对 sm_86-class `56<avg<=112` 返回 2；4K→40500 rows/512 experts=79 → `tile_rows(2,512)=128`、`weight_rows(2)=128`、`THREADS=512`（16 warps）。work item = 128 routed rows × 128 weight rows。
+- **weight staging**（`sw_on` 235-246）：gate/up IQ3_XXS/IQ3_S（及 IQ4_XS）与 down IQ4_NL 走 staged 实例（cp.async 把原始 block 搬 shared 环）；IQ2_XXS/IQ2_XS/IQ2_S gate/up 与 Q2_0 down 为 unstaged。两者输出位相同（Strata 注释）。
+- **Strata 的加速数字是对它自己的 MMQ**：DETAILS.md:1674 +16–22%（RTX 5070 v0.1.36）、:1762 R9700 +15.7%…+19–20%；代码注释 RTX A6000 fused/MMQ 0.874–0.976（约 +2.5–14%）。**我们的默认 token 路径已是 expert-grouped int8-MMA**（ledger 114/224/230），不是 llama.cpp MMQ → 相对我们的增量未知、大概率小于那些数字。
+
+### 233.2 内核解剖（`moe_fused_iq.cu` 4964 行 + `moe_fused_iq_body.inc` 802 行）
+- 激活 int8 per32：`x=d_x*a`，`a=round(127/amax·x)`；AB=80 B/64 values（64 code 按 `act_pos=perm32` 排 + `{d0,-(MAGIC+s0),d1,-(MAGIC+s1)}` float；`quant_act_kernel` moe_fused.cu:106-136，API `quantize_act_native` moe_fused_iq.cu:4236）。
+- 权重 decode→**int8 code + scale(s)**：`convert<WT>` 772–1013。IQ2_XXS/IQ3_XXS/IQ3_S/IQ4_NL/Q2_0 每 32 一个 scale（IQ2_XXS d(2s+1)/8、IQ3_XXS /4、IQ3_S d(1+2s)、IQ4_NL/Q2_0 d）；**IQ2_XS/IQ2_S 每 16 一个**（两个 scale）→ 两次 `mma.m16n8k16`，其余一次 `mma.m16n8k32`。int32 点积用 MAGIC 0x4B400000 精确转 float 再乘 `scale_w·scale_x`。
+- gate/up：gate 与 up 行在 m16 tile 里成对（row0-7 gate, 8-15 up）→ 寄存器内 **SwiGLU** → 同核内把 H 按 32 features warp-amax 量化为 int8 写入 `ha`（H_ROW_BYTES=800 B/row @n_ff=640，body 688–768）。
+- down：**另一个 kernel**（K=640→NS=10、N=2560→NFB=20），读 H int8，直接写 **FP32 `dm`（route 行）**（body 770–800；`down_epilogue_coalesced` 1186–1242）。
+- 流水：2 个 weight buffer（128×(80+16) B×2）+ 4 级 cp.async 激活环；每 K stage 一 barrier；stage s+1 的权重 decode 由前 2·WR=256 个线程与 stage s 的 mma 重叠；codebook 放 shared（IQ2_S 8 KB、IQ2_XS 4 KB、IQ2_XXS/IQ3_S 2 KB、IQ3_XXS 1 KB）。unstaged ww=2 smem = 2·128·96+4·128·80+512+grid ≈ 68–74 KB → **1 CTA/SM、512 线程**。
+- 分组：`Tables{cnt,off,fill,ts,tiles}`（270-280；count/scan/place 在 moe_fused.cu:78-175）；tiles={expert,first row} 每 64 行；`src[row]=assignment/k`（gate/up 的 token 行）。
+
+### 233.3 依赖清单（CUDA-only/IQ-only/先 unstaged）
+| 文件 | 行数 | 需要 |
+|---|---:|---|
+| `src/prefill/moe_fused_iq.cu` | 4964 | 120–270 几何常量/`tile_rows`/`weight_rows`/`block_bytes`/`raw_words`/`grid_bytes`/`smem_bytes`/`sw_on`；270–283 Tables；380–470 cp.async/`mma32`(m16n8k32)/`mma16`(m16n8k16)/`ldsm4`/`dotf`；488–600 signed8/unpack_ksigns/table16；564–705 `load_unit<WT>`；772–1013 `convert<WT>`；1015–1024 grid_src；1186–1253 down epilogue + `native_kernel`；3703–3850 `launch<>`/`pick_ww`/`launch_ww`；4156 `native_supported`；4236–4260 quantize；4409+ `experts_native`。**不需要**：1041–1180 kq、1264–2900 WS/F16/NT256/HIP/kqp/NVFP4/TQ、其余 dev_info。 |
+| `src/prefill/moe_fused_iq_body.inc` | 802 | 内核体（inline include）；可保留 if constexpr 分支，仅实例化 IQ 路径。 |
+| `src/prefill/moe_fused.cu` | 764 | Tables/count/scan/place；quant_act_kernel；cp/mma_s8；act_pos/perm32。 |
+| `include/strata/prefill/{moe_fused_iq.hpp,moe_fused.hpp,fused_tile_rule.hpp}` | 77/90/227 | API、Batch/NativeGeom、card 规则（env-gated 移植可不抄规则）。 |
+| `moe_mmq.hpp`/`pf_fused_override.hpp`、`quant/types.hpp`、`ggml-common.h`、`tq_lut_i8.cuh`、`strata/core/*` | — | 多为 KQ/TQ/HIP/sm120 或类型定义；我们把类型/码本换成 `core/ggml_types.h`+`ggml_codebook.inc`。 |
+
+最小 CUDA/IQ 移植 ≈ **1500–2000 行**（copy+adapt：convert/load_unit/mma/body + 量化 + tables + launch + 我们 glue），7 个实例（5 gate/up × GU + 2 down；含 staging 再 ×2）。
+
+### 233.4 与我们代码的适配点
+1. **权重寻址**：Strata 每 expert 一个 `blob`（gate@0, up@up_off, down@down_off）；我们是三个 `ExpertBank` 数组 + 每 expert offset + host_flags。改成我们的 `expert_row(bank,e,row)`（4K prefill 的 `[grp]` 日志显示 host_offsets/host_flags 为 null → 全 device；unstaged 用 generic load 也能读 mapped host）。
+2. **分组表**：我们的 `group_routes_kernel` 已有 offsets+order；`order[]` 就是 Strata 的扁平 assignment（ids 是 token-major `[K,T]`，a=t*K+r），`src[row]=order[row]/top_k` 与 Strata `place` 一致；再补一个每 64 行 tile 的 `ts/tiles` 小 scan 即可。
+3. **激活量化**：我们 x 是 bf16 `[hidden,tokens]`（stride `x_col_elems`）；Strata 的 `quantize_act_native` 是 FP32 row-major。写一个 bf16 输入小核，产出 `act_pos` 排列的 AB=80/64 values（4K: 4050×3200=13 MB）。
+4. **H buffer**：Strata H int8 800 B/row（40500×800=32 MB）；我们现有 gated bf16 52 MB，可复用/新配 `ha`。
+5. **down 输出/reduce**：Strata 写全量 `dm[n][2560]` FP32 = **415 MB@4K**；我们现有 sliced `contrib[assignments][512]`=83 MB + `down_reduce_kernel`。两条路：(a) 加 ~330 MB workspace（1.07 GiB 峰值已贴顶，风险大）；(b) 给 down 核加 column-range（512 宽 slice，fb 4 个一轮），写回现有 contrib，复用 `down_reduce_kernel`（改动小但要注意 epilogue 下标/NFB）。推荐 (b)。
+6. **env gate**：新 `NINFER_GGML_GROUPED_IQINT8=1`（或复用 IQ 开关，仍需 `NINFER_GGML_GROUPED=1`）；默认关；K-quant grouped 与 token 路径不动；Qwen4-35B 不动。
+7. **许可**：Strata MIT；移植需附 attribution/MIT notice。
+
+### 233.5 计划与结论
+- **P0（0.5 节，CPU）**：7 类型的 int8 code+scale(s) decoder（移植 `convert<WT>`/`load_unit<WT>`，用我们的码本）+ 单测（随机块 + 真实 fixture：`scale·code` 逐位 = `decode_ggml_iq*`；IQ2_XS/IQ2_S 双 scale）。
+- **P1（1 节）**：新 CUDA 文件：tables scan、bf16 quantizer、`native_kernel<WT,GU,ww=2,THREADS=512,F16=false>` 精简到 5 IQ gate/up + 2 down（无 staging/KQ/F16/NVFP4/TQ/HIP）、我们的 ExpertBank 寻址、sliced-down + 现有 reduce、env gate；跑 4K PPL/贪心 ids/events 对比 baseline 6.35 ms/layer。
+- **P2（0.5–1 节）**：若 P1 有胜势，再补 weight staging（IQ3_XXS/IQ3_S/IQ4_NL）+ A/B + docs/commit。
+- **风险**：512 线程/≈70 KB smem → 1 CTA/SM on 4090；必须跑赢我们已调过的 6.35 ms/layer；Strata 的 2–16% 是对 MMQ 的，不保证复制。**本轮未动源码/未跑 GPU；等 lead/user 决定是否开 P0/P1。**
