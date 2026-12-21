@@ -788,7 +788,13 @@ bool finish_store(LoopAdapterStore& st, LoopAdapter& cfg, int total_hooks, int m
         st.reset();
         return false;
     }
-    if (cublasCreate(&st.blas) != CUBLAS_STATUS_SUCCESS) {
+    // Determinism knob: the cuBLAS and custom paths are selected by token count
+    // (`kCublasMinTok`), and the two do different floating-point reductions. A cache hit's short
+    // suffix therefore took the custom kernels while the cold prefill had already computed those
+    // same tokens inside a cuBLAS tile. Forcing the custom per-token kernels for every call removes
+    // that path split (slower prefill, but the same arithmetic for cold, hit and decode).
+    if (std::getenv("NINFER_LOOP_NO_CUBLAS") == nullptr &&
+        cublasCreate(&st.blas) != CUBLAS_STATUS_SUCCESS) {
         st.blas = nullptr;  // graceful fallback to custom kernels
     }
     cfg.total_lora_hooks = total_hooks;
@@ -1175,10 +1181,23 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
                 get_int("core_start", cfg.core_start);
                 get_int("core_end", cfg.core_end);
                 get_int("coda_lora_layers", cfg.coda_lora_layers);
-                get_int("t_max", cfg.t_max);
                 get_flt("lora_alpha", cfg.lora_alpha);
                 get_bool("per_pass_conditioning", per_pass_cond);
                 get_str("mode", cfg.mode);
+                // v3 (gated_workspace) checkpoints carry pass_delta/rem_delta tables sized by
+                // max_passes (e.g. ckpt_final.json: max_passes=8, t_max=null, shape [7, rank]).
+                // The old default t_max=3 clamped every pass >= 4 onto slot 1. When t_max is
+                // absent/null use max_passes; an explicit numeric t_max still wins.
+                int max_passes_cfg = 0;
+                get_int("max_passes", max_passes_cfg);
+                const auto tmax_it = jroot.obj.find("t_max");
+                const bool has_tmax =
+                    tmax_it != jroot.obj.end() && tmax_it->second.type == JsonVal::kNum;
+                if (has_tmax) {
+                    cfg.t_max = static_cast<int>(tmax_it->second.num);
+                } else if (max_passes_cfg >= 2) {
+                    cfg.t_max = max_passes_cfg;
+                }
             }
         }
     }

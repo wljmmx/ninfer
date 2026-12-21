@@ -15,6 +15,7 @@
 #include "models/common/text_arch/program/storage/draft_context.h"
 #include "models/common/text_arch/program/storage/host_kv_store.h"
 #include "models/common/text_arch/program/storage/kv_address_space.h"
+#include "models/common/text_arch/program/storage/loop_checkpoint_sidecar.h"
 #include "models/common/text_arch/program/storage/state_store.h"
 #include "models/common/text_arch/program/storage/ple_state.h"
 #include "models/common/text_arch/program/storage/tier_source.h"
@@ -247,25 +248,8 @@ struct RequestControl {
     std::optional<Prefill> replay;
 };
 
-// Loop A: the streamed-QSA K/V blocks and index planes live outside StateImage and the
-// page-major KV addresses, keyed by the execution table row. A loop pass>=1 request overwrites
-// the pass-0 row with its loop-modified coda values, so a local checkpoint must carry the rows
-// it was captured with. Index = pass (0..T-1); rows are lane + pass * max_concurrency.
-struct LocalQsaStreamSidecar {
-    std::uint32_t blocks = 0;
-    std::vector<std::vector<std::byte>> kv;
-    std::vector<std::vector<std::byte>> index;
-};
-
-// Loop A: pass>=1 StateImage slots (GDN conv/recurrent state, continuation hidden, optional
-// dflash-local) live outside the state store's base range. They must travel with a local
-// checkpoint just like pass0's StateImage, otherwise a T2 hit reuses stale extra slots written by
-// the previous T2 request. Index = pass - 1; qsa_tails are the matching per-slot QSA tails.
-struct LocalLoopStateSidecar {
-    std::size_t base_slots = 0;
-    std::vector<std::vector<std::byte>> passes;
-    std::vector<std::vector<std::byte>> qsa_tails;
-};
+using LocalQsaStreamSidecar = LoopQsaStreamSidecar;
+using LocalLoopStateSidecar = LoopStateSidecar;
 
 struct CheckpointState {
     std::shared_ptr<KVHistory> kv;
