@@ -1154,6 +1154,65 @@ def load_resources(path: str) -> dict:
     return out
 
 
+def load_reference_components(path: str, wanted: str = "") -> tuple:
+    """Copy whole non-text components (objects/bindings/config) from another v3 artifact.
+
+    The draft/vision components are independent of the text encoding. v5_e2's `vision`, `mtp`
+    and `dflash2` were built from the same Flash-Next assets by the quantising converter; carrying
+    their exact payloads avoids re-deriving the Flash-Next MTP mapping in this GGUF-preserving
+    converter (which only has the Qwen4-35B blk.40 MTP sidecar mapper). Resource objects are not
+    copied here: `--resources-from <same artifact>` adds them for every component declared here.
+    """
+    with open(path, "rb") as f:
+        if f.read(8) != ENTRY_MAGIC:
+            raise ValueError(f"{path} is not a v3 entry")
+        (json_bytes,) = struct.unpack("<Q", f.read(8))
+        f.read(16)
+        directory = json.loads(f.read(json_bytes).decode())
+    payload_start = align_up(HEADER + json_bytes, ENTRY_ALIGN)
+    bases = [0]
+    for fdesc in directory["files"][:-1]:
+        bases.append(bases[-1] + fdesc["payload_bytes"])
+    names = [c for c in directory["components"] if c != "text"]
+    if wanted:
+        wanted_set = {x.strip() for x in wanted.split(",") if x.strip()}
+        names = [c for c in names if c in wanted_set]
+        missing = wanted_set - set(names)
+        if missing:
+            raise ValueError(f"{path}: no such non-text components {sorted(missing)}")
+    components = {}
+    bindings = {}
+    wanted_ids = set()
+    for comp in names:
+        components[comp] = json.loads(json.dumps(directory["components"][comp]))
+        for key, value in directory["bindings"].items():
+            if key.split("/", 1)[0] != comp:
+                continue
+            bindings[key] = json.loads(json.dumps(value))
+            if "object" in value:
+                wanted_ids.add(value["object"])
+            for part in value.get("parts", ()):
+                wanted_ids.add(part["object"])
+    by_id = {o["id"]: o for o in directory["objects"]}
+    objs = []
+    for oid in sorted(wanted_ids):
+        o = by_id.get(oid)
+        if o is None or o.get("kind") != "tensor":
+            raise ValueError(f"{path}: referenced tensor object {oid!r} is missing")
+        vol = len(bases) - 1
+        for i, b in enumerate(bases):
+            if b <= o["offset"] < b + directory["files"][i]["payload_bytes"]:
+                vol = i
+                break
+        start = payload_start if vol == 0 else ENTRY_ALIGN
+        volume_path = path if vol == 0 else os.path.join(
+            os.path.dirname(os.path.abspath(path)), directory["files"][vol]["path"])
+        objs.append(Obj(id=oid, kind="tensor", shape=list(o["shape"]), fmt=o["format"],
+                        layout=o["layout"], src=Source(volume_path, None),
+                        src_offset=start + (o["offset"] - bases[vol]), bytes=o["bytes"]))
+    return components, bindings, objs
+
+
 # Layer-level GGUF suffix -> logical parameter suffix. Verified against text/layers/0 (GDN) and
 # text/layers/3 (indexed attention) of the same-model artifact.
 COMMON_LAYER = {
@@ -1812,7 +1871,7 @@ def quantize_q8_row_split(values) -> bytes:
                             "q8_g32_fp16", (rows, width))
 
 
-def reencode_text_head(objs: list) -> tuple:
+def reencode_text_head(objs: list, keep_values: bool = True) -> tuple:
     """Encode the LM head as `q5_g64_fp16` / `row_split_k128_v1` and return its dequantised values.
 
     `ops::linear_topk` - the top-k head path the speculative decoder uses - implements four head
@@ -1824,18 +1883,48 @@ def reencode_text_head(objs: list) -> tuple:
     """
     import gguf
     head_values = None
+    # When no proposal head is requested the float32 [vocab, hidden] matrix (~2.5 GiB) is never
+    # needed: dequantise+quantise in row chunks and keep only the q5 payload. This avoids the
+    # 8-10 GiB peak of the whole-matrix path on a RAM-tight host.
+    chunk_rows = 8192
     for obj in objs:
         if obj.id != "text.output.weight":
             continue
         rows, cols = obj.shape
-        with open(obj.src.path, "rb", buffering=0) as f:
-            f.seek(obj.src_offset)
-            raw = f.read(obj.bytes)
         qtype = gguf.GGMLQuantizationType[obj.src_type]
-        values = gguf.quants.dequantize(np.frombuffer(raw, dtype=np.uint8), qtype)
-        values = np.asarray(values, dtype=np.float32).reshape(rows, cols)
-        head_values = values
-        payload = quantize_q5_row_split(values)
+        if keep_values:
+            with open(obj.src.path, "rb", buffering=0) as f:
+                f.seek(obj.src_offset)
+                raw = f.read(obj.bytes)
+            values = gguf.quants.dequantize(np.frombuffer(raw, dtype=np.uint8), qtype)
+            values = np.asarray(values, dtype=np.float32).reshape(rows, cols)
+            head_values = values
+            payload = quantize_q5_row_split(values)
+        else:
+            total = _row_split_planes("q5_g64_fp16", rows, cols)
+            payload_buf = bytearray(total["payload"])
+            row_bytes = obj.bytes // rows
+            with open(obj.src.path, "rb", buffering=0) as f:
+                for start in range(0, rows, chunk_rows):
+                    n = min(chunk_rows, rows - start)
+                    f.seek(obj.src_offset + start * row_bytes)
+                    raw = f.read(n * row_bytes)
+                    if len(raw) != n * row_bytes:
+                        raise IOError(f"short read for {obj.id} at row {start}")
+                    values = gguf.quants.dequantize(np.frombuffer(raw, dtype=np.uint8), qtype)
+                    values = np.asarray(values, dtype=np.float32).reshape(n, cols)
+                    part = quantize_q5_row_split(values)
+                    cp = _row_split_planes("q5_g64_fp16", n, cols)
+                    payload_buf[start * cp["base_row"]:(start + n) * cp["base_row"]] = \
+                        part[:cp["base_bytes"]]
+                    if cp["high_bytes"]:
+                        payload_buf[total["high_off"] + start * cp["high_row"]:
+                                     total["high_off"] + (start + n) * cp["high_row"]] = \
+                            part[cp["high_off"]:cp["high_off"] + cp["high_bytes"]]
+                    payload_buf[total["scale_off"] + start * cp["scale_row"]:
+                                 total["scale_off"] + (start + n) * cp["scale_row"]] = \
+                        part[cp["scale_off"]:cp["scale_off"] + cp["scale_bytes"]]
+            payload = bytes(payload_buf)
         obj.blob = payload
         obj.bytes = len(payload)
         obj.fmt = "q5_g64_fp16"
@@ -2180,7 +2269,16 @@ def expand_text(objs: list, layer_types: list, ple_layer_id: int = 1) -> tuple:
     return out, bindings
 
 
-_EXPERT_BLOCKS = {"Q4_K": (144, 256), "Q5_K": (176, 256), "Q6_K": (210, 256)}
+# GGUF block layout (encoded bytes, values per block) for the routed-expert encodings the
+# Qwen4Exp v6 artifact mixes. The original table only had Q4_K/Q5_K/Q6_K, which made
+# `--native-experts` fail on v6 (gate/up/down use seven different IQ/Q types). Values are the
+# same `gguf.quants.GGML_QUANT_SIZES` pairs (elements, type_bytes) swapped to this table's order.
+_EXPERT_BLOCKS = {
+    "Q4_K": (144, 256), "Q5_K": (176, 256), "Q6_K": (210, 256),
+    "Q2_0": (18, 64), "IQ4_NL": (18, 32),
+    "IQ2_XXS": (66, 256), "IQ2_XS": (74, 256), "IQ2_S": (82, 256),
+    "IQ3_XXS": (98, 256), "IQ3_S": (110, 256),
+}
 
 
 def _row_split_planes(fmt: str, rows: int, cols: int) -> dict:
@@ -2296,6 +2394,7 @@ def requant_native_experts(objs: list, out_path: str) -> tuple:
     import gguf  # noqa: F401  (dequant_matrix owns the block layouts)
 
     import tempfile
+    import concurrent.futures
 
     out = []
     counts = {}
@@ -2312,6 +2411,15 @@ def requant_native_experts(objs: list, out_path: str) -> tuple:
                 manifest = json.load(f)
         except (OSError, ValueError):
             manifest = {}
+    # The v6 IQ bank reencode is ~30 s per gate/up bank in one child. `NINFER_NATIVE_EXPERTS_JOBS`
+    # runs independent banks through a thread pool of child processes (default 1: sequential).
+    # Each child owns its output payload, so only the manifest/append below stays on this thread.
+    try:
+        jobs = max(1, int(os.environ.get("NINFER_NATIVE_EXPERTS_JOBS", "1")))
+    except ValueError:
+        jobs = 1
+    out = [None] * len(objs)
+    tasks = []
     for index, obj in enumerate(objs):
         oid = obj.id
         if oid.endswith((".ffn_gate_exps.weight", ".ffn_up_exps.weight")):
@@ -2322,7 +2430,7 @@ def requant_native_experts(objs: list, out_path: str) -> tuple:
             # slower); q6 stays available through the encoder table below for experiments.
             target, encoder = "q5_g64_fp16", quantize_q5_row_split
         else:
-            out.append(obj)
+            out[index] = obj
             continue
         print(f"requant {oid}: {obj.shape} {obj.src_type} -> {target}", flush=True)
         path = os.path.join(temp_dir, f"{index:05d}.bin")
@@ -2331,10 +2439,15 @@ def requant_native_experts(objs: list, out_path: str) -> tuple:
         if (cached and cached.get("target") == target and cached.get("bytes") == expected
                 and os.path.exists(path) and os.path.getsize(path) == expected):
             counts[target] = counts.get(target, 0) + 1
-            out.append(Obj(id=obj.id, kind="tensor", shape=list(obj.shape), fmt=target,
-                           layout="row_split_k128_v1", src=Source(path, None), src_offset=0,
-                           bytes=expected))
+            out[index] = Obj(id=obj.id, kind="tensor", shape=list(obj.shape), fmt=target,
+                             layout="row_split_k128_v1", src=Source(path, None), src_offset=0,
+                             bytes=expected)
             continue
+        tasks.append((index, obj, target, path, expected))
+
+    def run_task(task):
+        index, obj, target, path, expected = task
+        oid = obj.id
         last = None
         for attempt in range(1, 7):
             cmd = [sys.executable, os.path.abspath(__file__), "--requant-one", oid,
@@ -2349,16 +2462,25 @@ def requant_native_experts(objs: list, out_path: str) -> tuple:
             print(f"requant {oid}: child attempt {attempt} failed {last}, retrying", flush=True)
             if os.path.exists(path):
                 os.remove(path)
-        if last is not None:
-            raise RuntimeError(f"requant {oid}: no child succeeded (last {last})")
-        print(f"requant {oid}: {expected} bytes -> {os.path.basename(path)}", flush=True)
-        manifest[oid] = {"target": target, "bytes": expected}
-        with open(manifest_path, "w", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=1, sort_keys=True)
-        counts[target] = counts.get(target, 0) + 1
-        out.append(Obj(id=obj.id, kind="tensor", shape=list(obj.shape), fmt=target,
-                       layout="row_split_k128_v1", src=Source(path, None), src_offset=0,
-                       bytes=expected))
+        return task, last
+
+    if tasks:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+            futures = [pool.submit(run_task, task) for task in tasks]
+            for future in concurrent.futures.as_completed(futures):
+                task, last = future.result()
+                index, obj, target, path, expected = task
+                oid = obj.id
+                if last is not None:
+                    raise RuntimeError(f"requant {oid}: no child succeeded (last {last})")
+                print(f"requant {oid}: {expected} bytes -> {os.path.basename(path)}", flush=True)
+                manifest[oid] = {"target": target, "bytes": expected}
+                with open(manifest_path, "w", encoding="utf-8") as f:
+                    json.dump(manifest, f, indent=1, sort_keys=True)
+                counts[target] = counts.get(target, 0) + 1
+                out[index] = Obj(id=obj.id, kind="tensor", shape=list(obj.shape), fmt=target,
+                                 layout="row_split_k128_v1", src=Source(path, None),
+                                 src_offset=0, bytes=expected)
     print(f"native expert payloads: {sum(counts.values())} files in {temp_dir}", flush=True)
     return out, counts
 
@@ -2910,6 +3032,11 @@ def main() -> int:
                     help="artifact to copy component resources (tokenizer/templates/PLE) from")
     ap.add_argument("--uses-from", default="",
                     help="artifact to copy the uses table from (same model)")
+    ap.add_argument("--copy-components-from", default="",
+                    help="reference artifact whose non-text components (vision/mtp/dflash2) are "
+                         "carried by exact payload copy; pair with --resources-from <same artifact>")
+    ap.add_argument("--copy-components", default="",
+                    help="comma-separated non-text components to copy (default: all in the reference)")
     ap.add_argument("--verify", action="store_true")
     ap.add_argument("--shared-from", default="",
                     help="replace the shared expert with another artifact's higher-precision copy")
@@ -3000,7 +3127,16 @@ def main() -> int:
     text_objs, bindings = merge_stacked_pairs(text_objs, bindings)
     # The head has to be the row-split q5 profile `linear_topk` implements (see reencode_text_head).
     # The dequantised head values are kept for the optional Q4 proposal head built below.
-    text_objs, head_values = reencode_text_head(text_objs)
+    keep_head_values = (not args.no_proposal and
+                        bool(args.mtp or args.dflash2 or args.mtp_sidecar or args.dflash2_pack))
+    text_objs, head_values = reencode_text_head(text_objs, keep_values=keep_head_values)
+    # The dequantised head is a float32 [vocab, hidden] array (~2.5 GiB for Qwen4Exp). It is only
+    # read again to build the optional Q4 proposal head when a draft component is present. Release
+    # it before the long expert requant/copy when this conversion has no draft, so the main process
+    # does not keep a multi-GiB array pinned while the host is RAM-tight.
+    if not (not args.no_proposal and
+            (args.mtp or args.dflash2 or args.mtp_sidecar or args.dflash2_pack)):
+        head_values = None
     # After the merge, so the a|b control parent is permuted as one 96-row object rather than as two
     # halves that the merge would then copy verbatim.
     apply_gdn_tiling(text_objs, text_cfg, text_cfg.get("layer_types", []))
@@ -3025,6 +3161,19 @@ def main() -> int:
     components = {"text": {"config": text_cfg}}
     if args.mtp_sidecar:
         components["mtp"] = {"config": mtp_config, "target": "text"}
+    copied_uses_needed = False
+    if args.copy_components_from:
+        copied_components, copied_bindings, copied_objects = load_reference_components(
+            args.copy_components_from, args.copy_components)
+        overlap = sorted(set(copied_components) & set(components))
+        if overlap:
+            raise ValueError(f"--copy-components-from duplicates components {overlap}")
+        components.update(copied_components)
+        bindings.update(copied_bindings)
+        objs += copied_objects
+        copied_uses_needed = True
+        print(f"copied components from reference: {', '.join(sorted(copied_components))} "
+              f"({len(copied_objects)} objects, {len(copied_bindings)} bindings)")
     vision_uses = []
     if args.vision_mmproj:
         import gguf as _gguf
@@ -3127,18 +3276,23 @@ def main() -> int:
         volumes.append((base, shard, end - base))
 
     artifact_id = uuid.uuid4().bytes
+    reference_uses = load_uses(args.uses_from) if args.uses_from else []
+    if not copied_uses_needed:
+        # A text-only artifact must not claim the reference's optional draft/vision uses.
+        reference_uses = [u for u in reference_uses
+                          if u["parameter"].split("/")[0] == "text"
+                          and u["input"].split("/")[0] == "text"]
     directory = {
         "components": components,
         "objects": [describe(o) for o in objs],
         "bindings": bindings,
         "uses": complete_uses(
             filter_uses(
-                ([u for u in load_uses(args.uses_from)
-                  if u["parameter"].split("/")[0] == "text" and u["input"].split("/")[0] == "text"]
-                 if args.uses_from else []) + mtp_uses + vision_uses + proposal_uses,
+                reference_uses + mtp_uses + vision_uses + proposal_uses,
                 components, set(bindings)),
             bindings)
-        if (args.uses_from or args.mtp_sidecar or args.vision_mmproj or proposal_uses) else [],
+        if (args.uses_from or args.mtp_sidecar or args.vision_mmproj or proposal_uses
+            or copied_uses_needed) else [],
         "files": files,
         "metadata": {"name": str(read_metadata(source(args.text[0])).get("general.name", "Qwen3.8-Flash-Next")),
                      "source": "gguf", "payload_bytes": payload_bytes},
@@ -3251,7 +3405,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
-
-
-
