@@ -10983,7 +10983,7 @@ c1-decode 在状态机 recipe 测试发现：runtime static enable 后 recipe4k/
   `NINFER_EXPERT_PROFILE_POLICY`（默认=dynamic 状态机 / auto=按 bucket-KV 选文件的静态 policy / off=旧 discovery）、
   `NINFER_EXPERT_PROFILE_BUCKET`（仅 policy=auto）、`NINFER_EXPERT_PROFILE` 显式路径、`NINFER_WDDM_GOVERNOR`（0/1/默认）、
   旧 tuned preset opt-in checkbox（`NINFER_CONSOLE_TUNED=1`）。页面 localStorage 记忆表单。
-  `Launcher.console_env()` 用白名单+取值校验（policy/adaptive/bucket/WDDM 枚举；profile 必须存在文件）；
+  `Launcher.parse_console_env()` 用白名单+取值校验（policy/adaptive/bucket/WDDM 枚举；profile 必须存在文件）；
   `apply_console_startup_env()` 保证页面显式 console_env 覆盖 preset；`/api/launch/status.json` 与启动返回带
   `console_env`，启动日志写 `console startup env: ...`。
 - **旧 q4native 262k/C4 tuned preset 改为 opt-in**：`q4native_console_tuned_env(enable=None)` 仅在

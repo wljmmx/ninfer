@@ -973,7 +973,7 @@ class Launcher:
     }
 
     @classmethod
-    def console_env(cls, payload: dict) -> dict[str, str]:
+    def parse_console_env(cls, payload: dict) -> dict[str, str]:
         """Validate the page's optional startup env map against STARTUP_ENV_SPECS."""
         raw = payload.get("console_env")
         if raw in (None, "", {}):
@@ -1189,7 +1189,7 @@ class Launcher:
                 if kv_dtype not in self.KV_DTYPES:
                     return {"ok": False, "error": f"kv_dtype must be one of {list(self.KV_DTYPES)}"}
                 extra = self.extra_args(payload)
-                console_env = self.console_env(payload)
+                console_env = self.parse_console_env(payload)
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
 

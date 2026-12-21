@@ -10,8 +10,8 @@ mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 Launcher = mod.Launcher
 
-assert Launcher.console_env({}) == {}
-assert Launcher.console_env({"console_env": None}) == {}
+assert Launcher.parse_console_env({}) == {}
+assert Launcher.parse_console_env({"console_env": None}) == {}
 with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as fh:
     profile = fh.name
 try:
@@ -23,7 +23,7 @@ try:
         "NINFER_WDDM_GOVERNOR": "0",
         "NINFER_CONSOLE_TUNED": "1",
     }
-    assert Launcher.console_env({"console_env": good}) == good
+    assert Launcher.parse_console_env({"console_env": good}) == good
     for bad in [
         {"NINFER_EXPERT_PROFILE_POLICY": "off2"},
         {"NINFER_EXPERT_PROFILE_ADAPTIVE": "yes"},
@@ -34,7 +34,7 @@ try:
         {"NINFER_EXPERT_PROFILE": "x" * 5000},
     ]:
         try:
-            Launcher.console_env({"console_env": bad})
+            Launcher.parse_console_env({"console_env": bad})
         except ValueError:
             pass
         else:
