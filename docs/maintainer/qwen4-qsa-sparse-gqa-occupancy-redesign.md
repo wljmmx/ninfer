@@ -9634,3 +9634,76 @@ keep_tail=1, tier_ple=1, restart=[]`). So the loop T1 outcomes are legal stock o
 same C8 recipe flags; the earlier 40/43 was the non-matched stock arm (harness sampling), not a
 loop regression. Evidence: `.temp/loop_parity/final6_loop_c8_default.json`,
 `final6_loop_c8_matched_stock.json` (+ `.err`/`.stock.err`).
+
+## 220. 2026-12-21 12:25 flashnext-loop：Qwen3.8-27B dense（qwen3_5，hc=1）v2 gated_workspace loop 支持落地 — T2/T3/T4/T8 cold=hit、T1/after stock 24daac、168 hooks
+
+**TL;DR**：`fb78d7c1f` + `bdbd751d3` 让 27B 的 v2 嵌套 `loop_config` adapter（core 24..40, coda 12,
+max_passes 8, 168 hooks）在 qwen3_5 dense **非 HC**（64×5120, hc=1, dense MLP 17408, 16 full-attn + 48
+GDN）上真正跑起来。C1、max-context 4096、kv fp8、prompt 1285、8 new：T1 cold=**24daac676d891c64**
+（=同 exe stock），T2=95d94684，T3/T4/T8=36497879（8-token 退化为同一串；24 new 时 T2=9b84de90 vs
+T4=71a1eca8 可区分）；各 depth **cold=hit1=hit2**；**T1 after=24daac stock**。`NINFER_LOOP_TRACE` 证明
+GDN/attn/MLP up/down hooks 全触发、T8 pass 0..7 全在。
+
+### 220.1 改动
+
+- **Loader**：v3 的嵌套 `loop_config` 解析（上一轮 Flash-Next 已做）同样吃下 27B 的 version=2（无 arch
+  字段）侧车：`core_start=24 core_end=40 coda_lora_layers=12 lora_alpha=32 max_passes=8`；summary
+  `T=2 core=[24,40) coda=12 hooks=168 mode=gated_workspace t_max=8`。
+  新增 `LoopTarget::kMlpUp=15` / `kMlpDown=16`（`kCount=17`），`target_suffix` 加
+  `mlp.up_proj` / `mlp.down_proj`；loader 的 `kCount` 循环自动收它们。27B 的 target 集：GDN 层
+  `in_proj_qkv/a/b/out + mlp.up_proj/down_proj`（6），full-attn 层 `self_attn.q/k/v/o +
+  up/down`（6）；**无 in_proj_z / gate_proj**（adapter 本来没有 → 查表 null，hook 不执行）。
+  168 = 16 core-step ×6（pass≥1）+ 12 coda ×6（pass 0）。
+- **非 HC loop scratch**：`loop_scratch_resize` 不再要求 `hc_enabled()`；非 HC 的单路 bf16 residual
+  `x` 由 `loop_plain_residual_`（run_layers 入口记 x.data）在 `loop_capture_residual/apply_residual`
+  里作为转换源/目标（hd = hidden_size=5120）；hc=1 的 workspace_entry / cross_pass_mixer 内核本来就是
+  运行时 hc 参数，直接可用。anchor（core_start-1 后）/ mprev（core_end-1）/ 默认 zero-scratch /
+  per-pass state slot 全部照旧。
+- **GDN kGdnA/kGdnB 非 HC 路径**：hook 生效的层改走 `ops::rmsnorm(x, input_norm, eps, true, h)` →
+  `ops::gdn_control_proj(h, ..., {g,beta,raw=true})` → f32 raw 加 LoRA → `loop_gdn_control_epilogue`；
+  非 hook 层仍 `gdn_norm_control`。为此 raw-epilogue 支持 (48,5120) 几何：n96_k5120 的 Gemv/Mma
+  （mma.cuh 的 raw 通用）与 **SmallSplit**（`small_reduce_kernel` 加 raw 参数，n96_k5120 调用传
+  `out.raw`）；`execute_projection` raw guard 允许 5120。
+- **dense MLP hooks**（ffn.cpp dense 非 mtp 分支）：`kMlpUp` — hook 层绕过 fused `linear_swiglu`，
+  先 `ops::linear(hidden, gu, gate_up[2I])`，用新 API `loop_lora_add_bf16_rows_into(src_row 0..I →
+  dst_row I..2I)` 把 up LoRA 加进 **up 半**（前一次写错偏移导致 target15 未触发的 bug 已修），再
+  `silu_mul(gate, up)`；`kMlpDown` — `ops::linear → delta`、`loop_lora_add_bf16(activation→delta)`、
+  `residual_add`。非 hook 层走原 fused/`linear_add` 不变。`ffn_workspace_bytes` 仅在"loaded 且
+  非 dual-coda 的 loop adapter"时额外计入 `gate_up[gu.n,last]` 与 `delta[down.n,last]`。
+- **无 QSA 的 KV row 推导**：`loop_prepare_pass_bindings` 的 table_rows 在 streamed-QSA runtime
+  不存在时回退到 `batch_text_kv_->execution_tables().row_count()`（planner 已对所有 looped 模型配
+  `max_concurrency*T` 行）；27B 即使 full-attn 也用 per-pass KV row。
+- **model_instance schedule 校验**：controller-wire 的 multi-T 容量改动（num_passes=capacity、
+  active_passes=当前 T）后 `loop_expected` 仍用 `num_passes` → 27B 启动 FATAL
+  `schedule steps=80 (expected 176)`；改为 `active_passes`（`bdbd751d3`）。
+- 27B 无 QSA/indexer/PLE；loop 自动设 `NINFER_QSA_STREAMED` 对它无事（qsa_stream_profile 仅影响
+  有 indexer 的模型）。
+
+### 220.2 实测（C1、max-context 4096、kv fp8、prompt 1285、8 new；未设 ZERO_SCRATCH（默认 on）；
+未设 QSA_STREAMED；`run_smoke_27b.py`，bench_mutex；exe = `bdbd751d3` 之上含 controller-wire WIP）
+
+| depth | T1 cold | loop cold | hit1 | hit2 | T1 after |
+|---|---|---|---|---|---|
+| 2 | 24daac67 | 95d94684ae78b989 | 同 cold | 同 cold | 24daac67 stock |
+| 3 | 24daac67 | 36497879e967e156 | 同 cold | 同 cold | 24daac67 stock |
+| 4 | 24daac67 | 36497879e967e156 | 同 cold | 同 cold | 24daac67 stock |
+| 8 | 24daac67 | 36497879e967e156 | 同 cold | 同 cold | 24daac67 stock |
+
+- 全部 HTTP 200、err 无 ERROR/NaN；同 exe stock（`--no-loop`）cold/warm/warm2 全 `24daac676d891c64`。
+- 8-token 输出 T3/T4/T8 退化同串；**24 new tokens**：T1=3ea18cbb、T2=9b84de909b85606e、
+  T4=71a1eca8402fe563（T1 after 回 3ea18cbb）→ depth 确实改变 logits。
+- **trace（NINFER_LOOP_TRACE）**：出现 target 0,2,3,4,5,6,7,8,15,16（kMlpUp 修后 target15 有 640 条
+  in T2 run）；`1/9-12` 本来就无此 adapter target。T8 run 中 pass 0..7 全出现（pass1..7 各 500 条
+  直到 trace 上限 4000）。每 forward 逻辑 hook = **168**（pass≥1 16 层×6=96 + coda 12 层×6=72）；
+  trace 行 175/forward（Q 的 query/gate 两半各一条：4 core + 3 coda full-attn 层各 +1）。
+- 证据（ignored）：`.temp/flashnext_loop/smoke27_{t2c,t3,t4,t8,stock,t2_n24,t4_n24}.{err,out,json}`、
+  `run_smoke_27b.py`。build 日志 `.temp/loop_parity/build_27b_{1,2,3}.log`。
+
+### 220.3 限制 / 未做
+- 27B 只测 C1（C2/C4 待测）；完整 `max_passes=8` 可到 T=8；T>8 依旧 loader 拒绝。
+- 27B 的 dense MLP `gate_proj` 本 adapter 无 LoRA（未加 target）；非 HC `gdn_norm_control` 的
+  融合 norm 路径在 hook 层被 rmsnorm+raw projection 组合替代（数值微小差异只在 hook 层）。
+- ffn workspace 在 loaded loop adapter 时对所有 dense 模型（含 bypass T1）多留 gate_up/delta 缓冲。
+- 27B 的 LMCache/DiskKvTier external T≥2 restore、C2/C4/C8、长 context 未测。
+- Qwen4 dual-coda 的 `kMlp/kAttn` 路径与 Flash-Next gates 未变（loop_hook 的 `!dual_coda` gate；dual-coda
+  adapter 无 dense targets）。DFlash bridges 仍未做。
