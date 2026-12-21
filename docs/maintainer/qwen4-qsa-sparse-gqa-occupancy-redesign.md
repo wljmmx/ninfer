@@ -9930,3 +9930,10 @@ kv_capacity.automatic_headroom_bytes`，且要求 `planner.capacity_curve().mini
   恢复 metadata max（显式 env 可启动时指定）。release 仍 frozen。
 - 本 commit 仅 `src/runtime/engine/model_instance.cpp` 的 planner 后 capacity-fit hunk + 本节；
   不包含 loop-parity §223 的 request_plan/model_instance hunk（已在其 commit `0ff8ee6be`）。
+
+## 225. 2026-12-21 12:58 loop-parity 补记：Qwen4 C1 harness 容量感知 invalid-T 更新后 **43/43**（不是功能回归）
+（接 §223；§224 是 controller-wire auto-fit。worktree clean at `cff9c8342`。）
+
+- §223 的 Qwen4 C1 旧 harness 39/43 是旧期望：controller-wire runtime T 档让 Qwen4 dual-coda `max_passes=3, available_passes=[2,3]`，旧测试仍把 `loop_passes=3` 当 invalid（期望400）。
+- 已更新（ignored `.temp/loop_parity/run_loop_parity.py`，不提交）：server ready 后从 `/control/state` 读 `loop.available_passes`/`max_passes`，计算 `bad_depth = max(depth, max_passes, available_passes)+1`；invalid/control-plane/Responses/Messages 的“应400”探针都用该 `bad_depth`（Qwen4 这次是4，消息 `expected 1 ... or 2..3 (loaded capacity), got 4`）；不再硬编码3。
+- **重跑 Qwen4 35B C1 graph 4k harness：43/43 PASS**（`loop_parity_c1_graph_4k_regress_multilane_defaults2.json`）。T1/T2 cache、mixed、控制面、T1 stock outcomes 全过；log 实际生效 `available_passes=[2,3]`、invalid passes_4 →400。证明 §223 的两个默认修复未破坏 Qwen4 C1；27B C1 T2 回归见 §223（95d94684/cached1278/T1 stock24daac）。
