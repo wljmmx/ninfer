@@ -1391,6 +1391,7 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                                        [](const StreamRuns& entry) { return entry.split; });
     if (host_tier_wanted) {
         std::vector<models::text_arch::execution::HostExpertBankDesc> descs;
+        instance.host_bank_cache_indices_.clear();
         descs.reserve(streams.size() * 3);
         // port (sm_89): the host arena describes a whole bank, but a per-expert artifact gives
         // the weight a parent of exactly one expert's rows. Scale that geometry back up to
@@ -1408,6 +1409,8 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                         static_cast<models::text_arch::execution::ExpertMatrixRole>(role);
                     const auto geometry = bank_geometry(
                         streams[i]->split_expert_geometry(matrix_role), streams[i]->count());
+                    instance.host_bank_cache_indices_.push_back(
+                        static_cast<std::uint32_t>(runs[i].first + role));
                     descs.push_back(
                         {requirements.banks[runs[i].first + role],
                          streams[i]->split_layout(matrix_role), streams[i]->split_layout(matrix_role),
@@ -1417,6 +1420,8 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
                 }
                 continue;
             }
+            instance.host_bank_cache_indices_.push_back(
+                static_cast<std::uint32_t>(runs[i].first));
             descs.push_back({requirements.banks[runs[i].first], streams[i]->gate_up_layout(),
                              streams[i]->down_layout(),
                              bank_geometry(streams[i]->gate_up_expert_geometry(),
@@ -1439,6 +1444,33 @@ ExpertPlacement attach_expert_cache(ModelInstance& instance, const EngineOptions
             host_block);
         for (std::size_t i = 0; i < streams.size(); ++i) {
             streams[i]->attach_host(residency);
+        }
+        // Dynamic bootstrap on the prefill-full recipe keeps the compact host geometry, but the
+        // static startup path only fills the whole expert reservoir when a seat plan is installed.
+        // Fill the same reservoir at load time for the dynamic phase too; otherwise the first
+        // prefill chunk (before the learned profile can be installed) re-reads the artifact and
+        // loses the startup-static prefill speed (32k recipe regression, docs 250 follow-up).
+        if (const char* prefill_full_env = std::getenv("NINFER_PREFILL_HOST_FULL");
+            prefill_full_env != nullptr && *prefill_full_env != '\0' &&
+            prefill_full_env[0] != '0' &&
+            std::getenv("NINFER_HOST_STATIC_SEATS") == nullptr) {
+            std::uint64_t fitted = 0;
+            const auto began = std::chrono::steady_clock::now();
+            for (std::uint32_t b = 0; b < residency->bank_count(); ++b) {
+                std::vector<std::int32_t> all;
+                const auto count = residency->static_profile_expert_count(b);
+                all.resize(count);
+                std::iota(all.begin(), all.end(), 0);
+                if (!all.empty()) residency->ensure(ExpertBankId{b}, all, nullptr);
+                fitted += count;
+            }
+            const auto seconds = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - began).count();
+            std::fprintf(stderr,
+                         "[host] dynamic prefill-full reservoir: %llu experts in %.2fs "
+                         "(static seats still off)\n",
+                         static_cast<unsigned long long>(fitted), seconds);
+            std::fflush(stderr);
         }
         // port (sm_89): the read-ahead tracks this residency from here on, so the worker exists
         // exactly as long as the tier does. Only when the switch is on: a run that never prefetches
@@ -2892,7 +2924,10 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
     std::vector<std::uint32_t> held_by_bank(banks, 0);
     for (std::uint32_t b = 0; b < banks; ++b) {
         const auto count = host.static_profile_expert_count(b);
-        held_by_bank[b] = std::min<std::uint32_t>(count, expert_cache->resident_capacity(b));
+        const auto cache_bank =
+            b < host_bank_cache_indices_.size() ? host_bank_cache_indices_[b] : b;
+        held_by_bank[b] =
+            std::min<std::uint32_t>(count, expert_cache->resident_capacity(cache_bank));
     }
     const auto coverage_of = [&](const std::vector<float>& rows) {
         double covered = 0.0;
@@ -2951,6 +2986,14 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
                 candidate_coverage, 0.0, candidate_coverage, 0,
                 "candidate coverage below bootstrap gate: " +
                     std::to_string(candidate_coverage));
+            ninfer::expert_route_adaptive_reset();
+            return false;
+        }
+        if (!host.static_seats() && !host.runtime_static_seats_supported()) {
+            ninfer::note_expert_profile_metrics(
+                "fallback_dynamic", candidate_coverage, 0.0, candidate_coverage, 0,
+                "runtime static enable refused: prefill host-full reservoir cannot match "
+                "startup-static geometry; staying dynamic");
             ninfer::expert_route_adaptive_reset();
             return false;
         }
@@ -3608,6 +3651,15 @@ void apply_family_decode_defaults(EngineOptions& options,
             // static-seat path can rely on its planted seats; a dynamic tier cannot). The env is
             // only a default: an operator NINFER_HOST_FILL_STRICT=1 still wins.
             set_env_default("NINFER_HOST_FILL_STRICT", "0");
+            // Keep the compact 32 KiB slot packing that a startup-static profile uses, so a
+            // later runtime seat plan (and prefill-full reservoir) fits the same host tier.
+            // Geometry only: static seats remain off until the learned profile is applied.
+            const char* prefill_full_env = std::getenv("NINFER_PREFILL_HOST_FULL");
+            if (prefill_full_env != nullptr && *prefill_full_env != '\0' &&
+                prefill_full_env[0] != '0' && controller_recipe_enabled() &&
+                controller_recipe_startup().applied) {
+                set_env_default("NINFER_HOST_STATIC_GEOMETRY", "1");
+            }
         } else {
             selection.policy =
                 policy_env != nullptr && *policy_env != '\0' ? policy_env : "auto";

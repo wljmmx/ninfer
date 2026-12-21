@@ -67,6 +67,9 @@ struct ModelInstance {
     bool expert_prefetch_retained = false;
     // Last adaptive route-count profile rows (bank x expert) for hysteresis on the next rebuild.
     std::vector<float> adaptive_profile_rows_;
+    // HostExpertResidency bank order -> ExpertCache bank index (descs are built in stream/role
+    // order; runtime seat planning must use the same bank's resident capacity).
+    std::vector<std::uint32_t> host_bank_cache_indices_;
     // T131: every routed bank this instance streams, in layer order (the same list
     // attach_expert_cache built to size the pool). The control plane's freeze policy has to reach
     // ALL of them - a policy applied to bank 0 only would leave the other 39 banks on their

@@ -849,7 +849,9 @@ public:
     // engine alignment is involved on the mapped-read path.
     static std::uint64_t slot_bytes_for(std::uint64_t entry_bytes) {
         static const std::uint64_t kBlock = [] {
-            std::uint64_t kb = std::getenv("NINFER_HOST_STATIC_SEATS") != nullptr ? 32u : 128u;
+            const bool static_geometry = std::getenv("NINFER_HOST_STATIC_SEATS") != nullptr ||
+                                         std::getenv("NINFER_HOST_STATIC_GEOMETRY") != nullptr;
+            std::uint64_t kb = static_geometry ? 32u : 128u;
             if (const char* value = std::getenv("NINFER_HOST_SLOT_ALIGN_KB");
                 value != nullptr && *value != '\0') {
                 kb = std::strtoull(value, nullptr, 10);
@@ -2924,6 +2926,20 @@ private:
         std::uint32_t& used = prefetch ? used_prefetch_[bank]
                                        : (stripe_static ? static_used_[bank] : used_dynamic_[cls]);
         if (used < slots_per_bank) {
+            // While a prefill partition is disarmed the dynamic window shares the routed class
+            // range with the permanent seats. Never hand out a reserved seat as a churn slot,
+            // even when the caller did not set NINFER_SEAT_PRESERVE.
+            const char* preserve_env = std::getenv("NINFER_SEAT_PRESERVE");
+            const bool preserve_seats = preserve_env != nullptr && *preserve_env != '\0' &&
+                                        preserve_env[0] != '0';
+            if (static_seats_ && preserve_seats && !stripe_static && base == d_base_[cls]) {
+                while (used < slots_per_bank && used < seat_reserved_.size() - base &&
+                       seat_reserved_[base + used] != 0) {
+                    ++used;
+                }
+            }
+            if (used >= slots_per_bank) { /* fall through to the dynamic eviction path */ }
+            else {
             const auto slot    = base + used++;
             // A rewrite of the static stripe starts from its base again, so the slot may still name
             // the expert it held before the freeze. Clear that mapping first: one slot names one
@@ -2939,6 +2955,7 @@ private:
             bump_bank_generation(bank);
             ++slot_generation_;
             return slot;
+            }
         }
         std::uint32_t victim  = kNone;
         std::uint64_t coldest = ~std::uint64_t{0};
@@ -2968,7 +2985,14 @@ private:
             // P4.1: a static seat is never a victim, whatever its age. Its page and its placement
             // are permanent in this mode; evicting one would be exactly the every-step churn the
             // mode exists to remove.
-            if (seat_partition_active_ && s < seat_reserved_.size() && seat_reserved_[s] != 0) {
+            // Seats are permanent even while a prefill chunk has disarmed the partition. Letting
+            // a prefill window evict them made a runtime-enabled profile lose part of its
+            // complement before the next decode pivot (the 4k/32k recipe regression, docs 250).
+            const char* preserve_env = std::getenv("NINFER_SEAT_PRESERVE");
+            const bool preserve_seats = preserve_env != nullptr && *preserve_env != '\0' &&
+                                        preserve_env[0] != '0';
+            if (static_seats_ && preserve_seats && s < seat_reserved_.size() &&
+                seat_reserved_[s] != 0) {
                 continue;
             }
             if (slot_last_use_[s] < coldest) {
@@ -2990,7 +3014,7 @@ private:
             // expert outside the complement has no churn space to take. Declining it sends the
             // upload to the artifact (expert_cache.cpp already supports a null arena image), which
             // is correct and leaves every seat where it was.
-            if (static_seats_ && seat_partition_active_ && !stripe_static) { return kNone; }
+            if (static_seats_ && !stripe_static) { return kNone; }
             throw std::runtime_error(victim == kNone
                                          ? "host expert arena: every slot is in flight"
                                          : "host expert arena: nothing to evict");
@@ -3179,6 +3203,23 @@ public:
         for (std::uint32_t c = 0; c < class_count_; ++c) { used_dynamic_[c] = seat_class_total_[c]; }
         const auto dyn_lo = dynamic_base_;
         const auto dyn_hi = routed_capacity_;
+        // A disarmed prefill window may have pointed an expert's table entry at its dynamic copy
+        // while its permanent seat still holds the same bytes. Re-own every intact seat first;
+        // the dynamic range is about to be cleared.
+        if (const char* preserve_env = std::getenv("NINFER_SEAT_PRESERVE");
+            preserve_env != nullptr && *preserve_env != '\0' && preserve_env[0] != '0') {
+            for (std::size_t b = 0; b < state_.size() && b < seat_index_.size(); ++b) {
+                auto& table = state_[b].slot_of;
+                for (std::uint32_t e = 0; e < table.size() && e < seat_index_[b].size(); ++e) {
+                    if (seat_index_[b][e] == kAbsentSlot) { continue; }
+                    const auto seat = seat_base_[b] + seat_index_[b][e];
+                    if (seat < slot_bank_.size() && slot_bank_[seat] == b &&
+                        slot_expert_[seat] == e) {
+                        table[e] = seat;
+                    }
+                }
+            }
+        }
         for (std::size_t b = 0; b < state_.size(); ++b) {
             auto& table = state_[b].slot_of;
             for (std::uint32_t e = 0; e < table.size(); ++e) {
@@ -3284,6 +3325,18 @@ public:
     [[nodiscard]] std::uint32_t static_profile_bank_count() const noexcept {
         return static_cast<std::uint32_t>(banks_.size());
     }
+    // Whether the current host tier can be converted to a runtime static-seat plan without
+    // losing the startup-static prefill reservoir. Recipe prefill-full needs every bank's whole
+    // expert set in the pinned arena; when that fill was unavailable (or owns the mappings), the
+    // state machine must stay on the dynamic bootstrap path instead of partially seating.
+    [[nodiscard]] bool runtime_static_seats_supported() const noexcept {
+        const char* full = std::getenv("NINFER_PREFILL_HOST_FULL");
+        if (full == nullptr || full[0] == '\0' || full[0] == '0') { return true; }
+        if (prefill_full_resident_) { return false; }
+        std::uint64_t needed = 0;
+        for (const auto& bank : banks_) { needed += bank.entry.count; }
+        return needed <= static_cast<std::uint64_t>(slot_capacity_);
+    }
     [[nodiscard]] std::uint32_t static_profile_expert_count(std::uint32_t bank) const noexcept {
         return bank < banks_.size() ? banks_[bank].entry.count : 0;
     }
@@ -3353,7 +3406,7 @@ public:
     // engine idle contract, then preloads/fills the new complement and repivots.
     bool enable_static_seats_from_scores(const std::vector<float>& rows, std::uint32_t experts,
                                          const std::vector<std::uint32_t>& held_by_bank) {
-        std::lock_guard<std::mutex> guard(mutex_);
+        std::unique_lock<std::mutex> guard(mutex_);
         if (static_seats_ || rows.size() / std::max(1U, experts) < banks_.size() ||
             held_by_bank.size() != banks_.size()) {
             return false;
@@ -3418,7 +3471,16 @@ public:
         }
         static_seats_ = true;
         seat_partition_active_ = true;
-        if (!plan_static_seat_lists_from_scores(rows, experts)) {
+        // A startup prefill-full fill owns a full all-expert mapping that no longer matches the
+        // learned seat plan; we just dropped all slot owners, so leave that special mode. The
+        // dynamic tail still serves pool-core experts.
+        prefill_full_resident_ = false;
+        // plan_static_seat_lists_from_scores may perform the configured prefill-full fill, which
+        // calls ensure() and takes mutex_: release it first or the idle worker deadlocks.
+        guard.unlock();
+        const bool planned = plan_static_seat_lists_from_scores(rows, experts);
+        guard.lock();
+        if (!planned) {
             static_seats_ = false;
             seat_partition_active_ = false;
             seat_reserved_.clear();
@@ -3469,6 +3531,7 @@ public:
         seat_class_total_.fill(0);
         static_seats_ = false;
         seat_partition_active_ = false;
+        prefill_full_resident_ = false;
         static_per_bank_ = 0;
         ++slot_generation_;
         ++layout_generation_;
