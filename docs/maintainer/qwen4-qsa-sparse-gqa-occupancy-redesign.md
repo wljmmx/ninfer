@@ -9385,3 +9385,43 @@ P3 T1 cold/warm=c189；P3 T2 cold=`efe5032c`，hit1=`efe5032c`（正确），**h
   `[tier-loop-hash] load frontier=1250 passes=2 kv=... state=... tails=... skv=... sidx=...`（loop extra passes = T-1=2）。
 - off：因为 stability 的 recipe 默认 `NINFER_TIER_PLE=1`，首次 `--phase off` 也命中了（cached1250）；加 `--extra-env NINFER_TIER_PLE=0` 重跑 off 才正确安全 miss：cached **0**，输出 `2c4e7b1a`，`t3_tier_off0`。**off 测试要显式关 recipe 默认**。
 - 结论：T3 外部 DiskKvTier restore 的 loop_passes/qsa_stream_rows/loop_state binding 在 scratch-zero 修复下通过；未单独跑 LMCache T3（stability T2 LMCache 与 DiskKvTier 结果一致，payload 同路径）。未测 T3 C2/C4/C8 或 262k。
+
+## 214. 2026-12-21 10:44 loop-parity：scratch-zero（仅 env，默认 cuBLAS）下 C2/C4/C8 graph 全 43/43 + 262k 配置长上下文 C2 cold=hit/T1 stock
+（接 §211；T=2 Qwen4-35B dual-coda；**没设 NO_CUBLAS**，只用当前 exe `NINFER_LOOP_ZERO_SCRATCH=1`。）
+
+### C2/C4/C8 graph gate（chars4000，max24）
+- **C1 graph 43/43**（§211，zero-only），C2 graph **43/43**（`loop_parity_c2_graph_4k_t2_zero_only.json`），
+  C4 graph **43/43**（`loop_parity_c4_graph_4k_t2_zero_only.json`）。
+- **C8 graph 首次 39/43**：不是 loop 错，是 harness 对照 stock server 的 recipe 差异——loop runtime 在 C8 auto
+  自动设 `NINFER_PREFILL_KEEP_TAIL_CAPTURE=1`，而 stock server 仍 keep_tail=0，stock T1 被旧 prefill-merge
+  tail fold 影响；T1 loop=4a66/c189/4c49/236d vs stock=248b/5bde/c189/d554。加
+  **`--set NINFER_PREFILL_KEEP_TAIL_CAPTURE=1`** 给两个 server 后重跑 **C8 43/43**
+  （`loop_parity_c8_graph_4k_t2_zero_only_keeptail.json`）。以后 C8 对照必须匹配 keep-tail（或用同 profile）。
+- **T2 cache cold==hit（zero-only）**：
+  - C2：cache_t1_first T2 `5bdefff781` 冷/hit；cache_t2_first `8f5c089bfc` 冷/hit（两个 prompt），
+    cache_loopcd `efe5032c17` 冷/hit；mixed `69f3c88723` 两个顺序一致。
+  - C4：cache 同 C2（`5bde` / `8f5c` / `4c49` / `efe5` 冷/hit 全等）。**mixed 并发**：
+    `default_T2_then_explicit_T1` 的 T2 `eff1a35aa4`；`explicit_T2_then_default` 的显式 T2 先
+    `f390b01325`，随后 default `eff1a35aa4` → C4 mixed 仍有 T2 outcome 差异（不是 cold/hit；并发 batch
+    组合/数值路径，harness 按 multi-outcome 接受，无 golden）。
+  - C8（keep-tail）：cache T2 冷/hit 全等（`5bde`/`8f5c`/`4c49`/`efe5`）；mixed 两个顺序分别
+    `717d315c5a` / `79b10643ad`（同样 mixed 多 outcome）。
+  → **C2/C4/C8 标准 cache 路径的 cold/hit 已完全一致**；mixed 并发仍非单一 outcome（已记录，不当作 gate 失败）。
+
+### 长上下文（262144 配置，C2，chars20000 → prompt 6084/6091 tokens，max16/8；zero-only）
+`diag_t2_long.py diag_t2_long_zero ... NINFER_LOOP_ZERO_SCRATCH=1`：
+- p1 T2 cold prompt6084 dt **2.14 s**，reasoning `fe4a0ae9...`；hit1 cached6078 dt **0.36 s** 同 hash；
+  hit2 0.34 s 同 hash。
+- p3 T2 cold prompt6091 dt1.86 s `efe5032c...`；hit cached6085 dt0.32 s 同 hash。
+- p1 再次 hit after p3 cached6078 dt0.35 s `fe4a0ae9` 同 hash。
+- T1 cold prompt6084 dt1.28 s `946b4b36...`，T1 hit cached6078 dt0.21 s 同 hash。
+→ 6084-token 长提示下 cold/hit 也全一致，T1 stock 不受污染；T2 hit dt 0.32-0.36 s（含 16/8 token decode）
+说明 scratch-zero 的 memset 开销在该量级可接受。**注意这是 262144 配置 + 6084-token prompt，不是 262k 全长度
+prompt**；scratch capacity 按 prefill chunk（C1/C2 recipe chunk4096），所以长上下文不会按 262k 行 memset。
+未测 full 262k、C8 6084、eager C2/C4/C8。
+
+### 结论/边界
+- scratch-zero 在 C1/C2/C4/C8 graph 4k 全 43/43，标准 T2 cache cold/hit 一致；long C2（262k 配置）也 cold/hit
+  一致且 T1 stock。`NINFER_LOOP_ZERO_SCRATCH` 目前仍为 opt-in（env）；是否默认化由 lead 决定（scratch zero 的
+  每 call 全 capacity memset 在 chunk4096 下约 0.3-0.5 GB/call，4k/6084 实测可接受；未做吞吐/并发 full 262k
+  压测）。C4/C8 mixed 并发仍多 outcome，和非 mixed cache 不是同一条件；不是本次修复回归。
