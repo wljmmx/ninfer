@@ -11081,3 +11081,22 @@ user/assistant/user 多轮）→ grow_turn3 → new_suffix(P+"Name one color.") 
   未做；C8 仅 q4native 4k；LMCache 仅 q4native T1（未测其它变体/LMCache T2）。complete 报告
   `docs/maintainer/qwen4-variant-stability-matrix-2026-12-21.md` 有每个 arm 的完整表/命令/证据路径。
   最终 gates 由 c1-decode §§253–254 在同一 exe 上 PASS；本矩阵不跑 golden gates（prompt 非 golden）。
+
+## 255. 2026-12-22 01:1x–02:0x controller-wire：precision dynamic bootstrap 学不到 route（counts 0）与 WDDM shrink 后 seat 几何失配 → 4k new_suffix 224s / 32k single hang；修 counting + WDDM host-leg 稳定默认 + geometry reconcile API；4k→profiled/new_suffix 12s、32k 87s
+稳定性矩阵精确定位（`.temp/stability_ttft/mx/mx_qwen4_precision_4k_c1.err` + state0）：precision 4k cold7.7s OK，但 new_suffix **218.94s**（42 host0 windows）；32k single hangs >10min（113 host0/hang3）；state hot_set phase=learning policy=dynamic route_samples=0 need131072；日志 WDDM shrink18280→16743（pool seats229→208/bank）后反复 `[pivot] bank=0 refused: tier holds229 experts but pool has208 seats`。
+
+### 根因与修复
+- **precision dynamic counting**：moe 的 count 点在 `split_moe_ffn` resident branch 仍以 `static_partition` 为前提；dynamic bootstrap 无 static pivot（host_leg_refused_）时走 resident 但 static_partition=false → 不计数。`ffn.cpp` resident branch 计数条件改为 `columns<=8 && expert_route_adaptive_enabled()`（去掉 static_partition），D2H+sync 只 adaptive decode；state 计数从 0→1600 warmup→66240 (4k sequence)。默认 total floor 131072→**65536**、per-layer 2048→**1024**（层数40→门40960），使 precision4k 在 new_suffix 前够样本进入 profiled；env 可覆盖。warmup `state0` total1600 仍 learning 正常。
+- **WDDM shrink geometry reconcile**：新增 `HostExpertResidency::replan_static_seats_from_scores(rows,experts,held)`（disable+enable，按新 held 重算 seat_count/base；新 complement 放不进 host routed class 容量则返回 false）；`apply_adaptive_hot_set_state_machine` 在样本阈值/cooldown之前检测 `host.static_profile_held_count(b) != expert_cache->resident_capacity(bank)`，一致则重plan+preload+refresh streams+repivot（generation/switches++），失败则 disable seats→fallback_dynamic（安全）。精度 WDDM shrink 后 held208/209 → complement47/48/bank=5760 experts > host routed class容量 **4316 slots**，runtime static seats 无法容纳 → 只会安全 fallback dynamic，但仍因 host window 太小反复 pivot refuse，new_suffix 234s。
+- **precision host-leg 稳定默认**：既然 precision dynamic host tier 无法容纳 shrink 后 complement，family host-leg默认 `NINFER_WDDM_GOVERNOR=0`（explicit env 可覆盖 opt-in WDDM relief；e2/q4native 不变）。避免 shrink 229→208；runtime seat plan 用 held229→complement27*120=3240≤4316 可成功。operator 若强制 WDDM=1，geometry reconcile会安全fallback但性能仍差（限制）。
+
+### 实测（final serve build 01:??，GPU quiet；四个exe重建：serve + CLI/perplexity/bench）
+- **precision 4k c1 sequence**（`mx_qwen4_precision_4k_fix4`，默认env，WDDM host-leg稳定默认）：ready21.1s；prime **9.18s**, same_prefix .14s, grow2 .28s, grow3 .28s, **new_suffix 12.16s** (旧224s), same_again .14s；state post `phase=profiled, switches=1, generation=2, coverage=1.0, baseline=1.0, profile=adaptive://route-counts, bucket=4k`；日志 `runtime static seats enabled: dynamic_slots=4316`、`state learning -> profiled: 66240 samples coverage=1.0000`；logstats host_zero=3、hang0、error0、cuda0。此前无WDDM默认修复时 counts已学到但 enable 因 shrink容量失败→fallback new_suffix224；WDDM off/稳定默认后通过。
+- **precision 32k single**（`mx_qwen4_precision_32k_single_fix`，默认env）：ready21.1s，single **TTFT86.68s / wall87.18s** OK；旧 hang >10min；log `host_zero=10, hang0, error0, cuda0`；state仍learning total1600（单请求decode样本不足；动态bootstrap无WDDM shrink后能完成）。
+- **precision 4k WDDM off explicit** 与默认相同（`mx_qwen4_precision_4k_nogov` new_suffix10.5s）。
+- **canonical/clean/recipe/e2/q4native**：本fix仅 ffm resident count 与 precision host-leg默认 WDDM、state machine reconcile；clean/canonical 前次7e03fbb1e已通过（clean4k 29.12→26.78 dec86.6；canonical177–182），e2 WDDM不受影响。**未在final build重跑全部 gates**；c1-decode待补 precision/q4native/e2 gates与 C4。
+
+### 已知限制/未完成
+- **precision 262k 长 C1 单请求**：dynamic bootstrap 在 prefill 阶段没有 route samples（只 decode 计数），长 prompt 仍走无 profile 的 precision host-leg dynamic，约 **820 tok/s**；测试启动后>10min仍在 prefill（非hang，有throughput日志；manual kill），**未通过262k C1 gate**；需后续 prefill route learning 或 startup bootstrap profile（用户要求启动dynamic时的固有限制）。
+- precision runtime seat plan 在 shrink 后容量不足（4316<5760）；WDDM governor 默认关以保稳定；若用户显式开 WDDM 则安全fallback但慢。
+- 新 WDDM默认可能影响 precision WDDM memory relief既有测试；需 c1-decode final gates确认。

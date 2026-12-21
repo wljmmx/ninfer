@@ -3537,6 +3537,15 @@ public:
                      "[host] runtime static seats disabled -> dynamic placement fallback\n");
         std::fflush(stderr);
     }
+    // WDDM pool shrink changed per-bank resident capacities while a profile was active. Rebuild
+    // the seat count/base from the new held vector in the same arena (no bytes move); if the
+    // new complement does not fit the host tier the caller needs false and falls back dynamic.
+    bool replan_static_seats_from_scores(const std::vector<float>& rows, std::uint32_t experts,
+                                         const std::vector<std::uint32_t>& held_by_bank) {
+        if (!static_seats_) return enable_static_seats_from_scores(rows, experts, held_by_bank);
+        disable_static_seats_runtime();
+        return enable_static_seats_from_scores(rows, experts, held_by_bank);
+    }
     // The experts the plan keeps in this bank's seats, in seat order (empty for the default prefix).
     [[nodiscard]] std::span<const std::uint32_t> static_seat_experts(std::uint32_t bank) const {
         if (bank >= seat_plan_.size()) { return {}; }

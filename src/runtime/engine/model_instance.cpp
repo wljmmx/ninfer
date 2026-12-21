@@ -2866,6 +2866,67 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
     if (banks == 0) return false;
     const std::uint32_t experts = host.static_profile_expert_count(0);
     if (experts == 0 || experts > 256) return false;
+    std::vector<std::uint32_t> held_by_bank(banks, 0);
+    for (std::uint32_t b = 0; b < banks; ++b) {
+        const auto count = host.static_profile_expert_count(b);
+        const auto cache_bank =
+            b < host_bank_cache_indices_.size() ? host_bank_cache_indices_[b] : b;
+        held_by_bank[b] =
+            std::min<std::uint32_t>(count, expert_cache->resident_capacity(cache_bank));
+    }
+    // WDDM shrink can change per-bank resident capacities while a profile is active. Reconcile
+    // the host seat geometry before any sampling threshold/cooldown gate: otherwise every
+    // decode pivot sees the old complement count and refuses on every request (precision dynamic
+    // bootstrap, docs 255).
+    if (selection.phase == "profiled" && host.static_seats() &&
+        adaptive_profile_rows_.size() == static_cast<std::size_t>(banks) * experts) {
+        bool geometry_changed = false;
+        for (std::uint32_t b = 0; b < banks; ++b) {
+            if (host.static_profile_held_count(b) != held_by_bank[b]) {
+                geometry_changed = true;
+                break;
+            }
+        }
+        if (geometry_changed) {
+            const bool ok =
+                host.replan_static_seats_from_scores(adaptive_profile_rows_, experts, held_by_bank);
+            if (ok) {
+                for (auto* stream : expert_streams) {
+                    if (stream != nullptr) stream->refresh_host_static_mode();
+                }
+                host.set_seat_partition(true);
+                for (std::uint32_t b = 0; b < banks; ++b) {
+                    std::vector<std::int32_t> complement;
+                    for (const auto expert : host.static_seat_experts(b)) {
+                        complement.push_back(static_cast<std::int32_t>(expert));
+                    }
+                    if (!complement.empty()) host.ensure(ExpertBankId{b}, complement, nullptr);
+                }
+                ninfer::note_expert_profile_runtime_seat(
+                    "adaptive://route-counts", 0, now_ms, bucket, "profiled",
+                    selection.coverage, selection.baseline_coverage, selection.confidence);
+                std::fprintf(stderr,
+                             "[hot-set] WDDM geometry reconciled: %u banks held %u -> %u, "
+                             "seats replanned and complement preloaded\n",
+                             banks, host.static_profile_held_count(0), held_by_bank[0]);
+                std::fflush(stderr);
+                return true;
+            }
+            if (host.static_seats()) host.disable_static_seats_runtime();
+            for (auto* stream : expert_streams) {
+                if (stream != nullptr) stream->refresh_host_static_mode();
+            }
+            adaptive_profile_rows_.clear();
+            ninfer::expert_route_adaptive_reset();
+            ninfer::note_expert_profile_runtime_seat(
+                "dynamic://fallback", 0, now_ms, bucket, "fallback_dynamic",
+                selection.coverage, 0.0, 0.0);
+            std::fprintf(stderr,
+                         "[hot-set] WDDM geometry reconcile failed: staying on dynamic fallback\n");
+            std::fflush(stderr);
+            return true;
+        }
+    }
     auto snapshot = ninfer::expert_route_adaptive_snapshot();
     std::uint32_t layers = 0;
     for (std::uint32_t layer = 0; layer < snapshot.layers; ++layer) {
@@ -2893,9 +2954,9 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
         return text != nullptr && *text != '\0' ? std::atof(text) : fallback;
     };
     const std::uint64_t min_samples =
-        env_u64("NINFER_EXPERT_PROFILE_ADAPTIVE_MIN_SAMPLES", std::uint64_t{131072});
+        env_u64("NINFER_EXPERT_PROFILE_ADAPTIVE_MIN_SAMPLES", std::uint64_t{65536});
     const std::uint64_t min_per_layer =
-        env_u64("NINFER_EXPERT_PROFILE_ADAPTIVE_MIN_PER_LAYER", std::uint64_t{2048});
+        env_u64("NINFER_EXPERT_PROFILE_ADAPTIVE_MIN_PER_LAYER", std::uint64_t{1024});
     if (total < min_samples || total < min_per_layer * layers) {
         if (selection.phase == "bootstrap" || selection.phase == "learning") {
             ninfer::note_expert_profile_metrics(
@@ -2920,14 +2981,6 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
             next[static_cast<std::size_t>(b) * experts + expert] = static_cast<float>(
                 snapshot.counts[static_cast<std::size_t>(layer) * snapshot.experts + expert]);
         }
-    }
-    std::vector<std::uint32_t> held_by_bank(banks, 0);
-    for (std::uint32_t b = 0; b < banks; ++b) {
-        const auto count = host.static_profile_expert_count(b);
-        const auto cache_bank =
-            b < host_bank_cache_indices_.size() ? host_bank_cache_indices_[b] : b;
-        held_by_bank[b] =
-            std::min<std::uint32_t>(count, expert_cache->resident_capacity(cache_bank));
     }
     const auto coverage_of = [&](const std::vector<float>& rows) {
         double covered = 0.0;
@@ -3361,6 +3414,12 @@ void apply_family_decode_defaults(EngineOptions& options,
         // block below then sets the rest of its configuration from this one switch, so an operator
         // no longer has to know the env name to get the documented 4K prefill.
         set_env_default("NINFER_HOST_LEG_PREFILL", "1");
+        // Precision dynamic bootstrap: a WDDM pool shrink (18280->16743, seats 229->208/bank)
+        // increases the host complement beyond the host tier's routed class capacity (4316
+        // slots < 5760); the runtime seat plan cannot fit and every pivot then refuses, turning
+        // new-suffix prefill into minutes. Keep the host-leg pool stable unless the operator
+        // explicitly opts into WDDM relief (tests previously used WDDM off for this reason).
+        set_env_default("NINFER_WDDM_GOVERNOR", "0");
     }
     if (std::getenv("NINFER_HOST_LEG_PREFILL") != nullptr) {
         if (std::getenv("NINFER_HOST_LEG_NO_FREEZE") == nullptr) {

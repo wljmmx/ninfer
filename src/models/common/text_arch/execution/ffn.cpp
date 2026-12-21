@@ -3341,7 +3341,10 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             // adaptive policy only: one tiny device-to-host copy and synchronise per decode layer,
             // gated on columns <= 8 (prefill chunks are never sampled). q4native does not take this
             // branch (static_partition is false) and keeps counting in ensure_split.
-            if (static_partition && columns <= 8 && ninfer::expert_route_adaptive_enabled()) {
+            // Dynamic bootstrap precision (no static pivot yet, host_leg_refused_) takes this
+            // resident branch without static_partition; count there too so the state machine can
+            // learn its first hot set from route samples (docs 255).
+            if (columns <= 8 && ninfer::expert_route_adaptive_enabled()) {
                 static thread_local std::vector<std::int32_t> adaptive_route_ids;
                 const auto route_count = static_cast<std::size_t>(top_k) * columns;
                 adaptive_route_ids.resize(route_count);
