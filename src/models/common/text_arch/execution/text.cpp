@@ -4009,13 +4009,17 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
         } else if (loop_adapter_now.loaded() && !ninfer::loop::loop_adapter_bypass() &&
                    step.pass == 0 && step.layer + 1 == loop_adapter_now.core_start) {
             if (loop_scratch_resize(loop_tokens)) {
-                if (std::getenv("NINFER_LOOP_ZERO_SCRATCH") != nullptr && loop_anchor_ != nullptr &&
-                    loop_mprev_ != nullptr && loop_work_ != nullptr) {
-                    // Determinism diagnostic: the per-(device,state_pool) anchor/mprev/work planes
-                    // outlive requests and checkpoint restore; a short suffix prefill overwrites
-                    // only rows 0..tokens-1, leaving prior-request rows visible to pass>=1 stages.
-                    // Zero the complete persistent capacity once per pass-0 call, before this
-                    // call's anchor capture (mprev is captured at core_end after this point).
+                // Default-on for a loaded loop adapter (pass0, not bypassed): the per-(device,
+                // state_pool) anchor/mprev/work planes outlive requests and checkpoint restore; a
+                // short suffix prefill overwrites only rows 0..tokens-1, leaving prior-request rows
+                // visible to pass>=1 stages. Zero the complete persistent capacity once per pass-0
+                // call, before this call's anchor capture (mprev is captured at core_end after
+                // this point). NINFER_LOOP_ZERO_SCRATCH=0 opts out (diagnostic only).
+                const char* zero_scratch_env = std::getenv("NINFER_LOOP_ZERO_SCRATCH");
+                const bool zero_scratch = zero_scratch_env == nullptr ||
+                                          zero_scratch_env[0] != '0' || zero_scratch_env[1] != '\0';
+                if (zero_scratch && loop_anchor_ != nullptr && loop_mprev_ != nullptr &&
+                    loop_work_ != nullptr) {
                     const std::size_t bytes = static_cast<std::size_t>(loop_scratch_rows_) *
                                               static_cast<std::size_t>(loop_scratch_hd_) *
                                               sizeof(float);
