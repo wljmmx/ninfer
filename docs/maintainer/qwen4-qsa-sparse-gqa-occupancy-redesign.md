@@ -9497,19 +9497,25 @@ kAttn/kMlp 路径不变（`loop_hook_active_` 的 `!dual_coda` gate；双 coda g
 - `NINFER_LOOP_EXPERIMENT=1` 仍为必需（错误文案已更新、旧 `[loop] EXPERIMENT ... hooks not applied`
   警告已删）。
 
-### 216.3 实测（同 exe = `4fcf1c63e` 构建；max-context 8192, C1, prompt 1285, output 8, rk4v4；未设
-NINFER_QSA_STREAMED、未设 NINFER_LOOP_ZERO_SCRATCH；bench_mutex 串行）
+### 216.3 实测（同 exe = `451907a23` 构建（含 OOB fix + `cfb7e6c23` ZERO_SCRATCH 默认-on）；
+max-context 8192, C1, prompt 1285, output 8, rk4v4；未设 NINFER_QSA_STREAMED、未设
+NINFER_LOOP_ZERO_SCRATCH（默认 on）；bench_mutex 串行）
 
 | run | T1 cold | loop cold | hit1 | hit2 | T1 after |
 |---|---:|---|---|---|---|
-| stock（同 exe，无 adapter，paged QSA） | 0ac950a1（warm/warm2 同） | – | – | – | – |
-| T=2 | 0ac950a1 | d19dde7c | d19dde7c | 857305d8 | fcbc7c6b |
-| T=4 | 0ac950a1 | e7dbebef | d19dde7c | e7dbebef | ab1fe0d0 |
-| T=8 | 0ac950a1 | e7dbebef | 0534fd07 | e7dbebef | f0bf0c3e |
+| stock（同 exe，无 adapter，paged QSA） | 0ac950a1（warm/warm2 同；4fcf1c63e exe 亦然） | – | – | – | – |
+| T=2 | 0ac950a1 | e7dbebef | e7dbebef | e7dbebef | ab1fe0d0 |
+| T=4 | 0ac950a1 | e7dbebef | e7dbebef | e7dbebef | ab1fe0d0 |
+| T=8 | 0ac950a1 | d19dde7c | b3406a23 | d19dde7c | f0bf0c3e |
 
-（reasoning_sha256 前 16；全部 HTTP 200，err 无 ERROR/NaN/CUDA error。未开 ZERO_SCRATCH 所以 hit1/hit2
-仍有 loop-parity §211 的 stale-scratch multi-outcome；默认-on 见其后续 docs。T1-after 仍非 stock
-（已知 loop state/restore 问题，非本 hooks 改动）。）
+（reasoning_sha256 前 16；全部 HTTP 200，err 无 ERROR/NaN/CUDA error。ZERO_SCRATCH 默认-on 下
+T2/T4 cold==hit1==hit2；**T8 hit1 仍与 cold 不同（b3406a23）**，T8 的 state/恢复仍有
+non-determinism，记录待查。T2/T4 的 8-token 输出 hash 相同（该 prompt 输出退化为同一串；trace
+证明 pass 数不同：T2 schedule 64 steps / pass 0..1；T4 96 steps / pass 0..3，pass1-3 各有 140
+逻辑 hook）。T1-after 仍非 stock（f0bf/ab1f；loop state/restore 问题，非本 hooks 改动）。
+**4fcf1c63e 的首版 smoke 数字作废**：其 `loop_lora_add_bf16_rows` 把 row_begin 也加到 dst 索引，
+Q 的 gate 半越界写（污染 workspace）；`451907a23` 修正为 dst 半内 row r、src 用 row_begin+r；
+上表为修正后重测。）
 
 **hook 计数**（`NINFER_LOOP_TRACE=6000`，short run T2 cold+hit）：每次 forward 216 条 trace =
 **210 逻辑 hook**：pass1 16 个 core 层 = 12 GDN×9 + 4 QSA×8 = 140；pass0 coda 8 层 = 6 GDN×9 +
@@ -9520,8 +9526,9 @@ shared 2560→640、640→2560。合法 n：prefill chunk 1278/1190/51、suffix 
 T2 cold→hit 路径都走 hooks（hit 的 suffix 5/2 + 7 次 decode 的 trace 都齐）。
 
 证据（ignored）：`.temp/flashnext_loop/`：`run_smoke.py`（新脚本：自动 streamed 不显式设 env；
-env 用 Flash-Next 可用配方）、`flashhooks_t2_trace3.err/.json`、`flashhooks_t2_full.*`、
-`flashhooks_t4_full.*`、`flashhooks_t8_full.*`、`stock_sameexe.*`、`flashhooks_t9_reject.*`；
+env 用 Flash-Next 可用配方）、`flashhooks_t2_trace3.err/.json`（hook 计数/维度，OOB 前 exe 但
+调用序列相同）、`flashhooks_t2_fixed.*`、`flashhooks_t4_fixed.*`、`flashhooks_t8_fixed.*`
+（OOB fix + ZERO_SCRATCH 默认-on 的最终数字）、`stock_sameexe.*`、`flashhooks_t9_reject.*`；
 build 日志 `.temp/loop_parity/build_flashhooks_*.log`。
 
 ### 216.4 限制 / 未做
