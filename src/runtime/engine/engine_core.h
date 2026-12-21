@@ -16,6 +16,7 @@
 #include "runtime/engine/kv_capacity.h"
 #include "models/common/text_arch/execution/shape_class.h"
 #include "models/common/text_arch/program/program.h"
+#include "ops/loop/loop_adapter.hpp"
 #include "text/grammar.h"
 #include "models/common/text_arch/execution/expert_path_control.h"
 #include "models/common/text_arch/execution/ffn.h"
@@ -3965,6 +3966,26 @@ private:
         requested_mode_ = models::text_arch::execution::policy_controller().mode;
         wddm_governor_enabled_ = ninfer::controller_wddm_governor_enabled();
         if (!wddm_governor_enabled_) return;
+        // A loaded loop runtime already spends its Device budget on capacity StateImage/KV passes
+        // and expects it to be preserved across T switches. The WDDM governor's emergency path
+        // changes controller effective mode (stable), clamps concurrency, drops retained prefix
+        // caches and shrinks the pool; for looped serving that makes a T=1 bypass request produce a
+        // stable-mode greedy outcome different from stock C4 and clears the cache between T2
+        // requests (release C4 42/43/41/43 root cause, 2026-12-21). Keep it off for a loaded loop
+        // runtime by default; an explicit NINFER_WDDM_GOVERNOR=1 still opts in for experiments.
+        if (ninfer::loop::loop_adapter().loaded()) {
+            const char* force = std::getenv("NINFER_WDDM_GOVERNOR");
+            const bool explicitly_on =
+                force != nullptr && force[0] == '1' && force[1] == '\0';
+            if (!explicitly_on) {
+                wddm_governor_enabled_ = false;
+                std::fprintf(stderr,
+                             "[wddm-governor] disabled by default while a loop adapter is loaded "
+                             "(set NINFER_WDDM_GOVERNOR=1 to opt in)\n");
+                std::fflush(stderr);
+                return;
+            }
+        }
         wddm_low_mib_ = wddm_env_positive("NINFER_WDDM_GOVERNOR_LOW_MIB", 700.0);
         wddm_high_mib_ = wddm_env_positive("NINFER_WDDM_GOVERNOR_HIGH_MIB", 1000.0);
         if (wddm_high_mib_ <= wddm_low_mib_) wddm_high_mib_ = wddm_low_mib_ + 300.0;
