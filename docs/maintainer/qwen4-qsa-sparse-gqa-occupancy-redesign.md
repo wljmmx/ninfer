@@ -9425,3 +9425,19 @@ prompt**；scratch capacity 按 prefill chunk（C1/C2 recipe chunk4096），所�
   一致且 T1 stock。`NINFER_LOOP_ZERO_SCRATCH` 目前仍为 opt-in（env）；是否默认化由 lead 决定（scratch zero 的
   每 call 全 capacity memset 在 chunk4096 下约 0.3-0.5 GB/call，4k/6084 实测可接受；未做吞吐/并发 full 262k
   压测）。C4/C8 mixed 并发仍多 outcome，和非 mixed cache 不是同一条件；不是本次修复回归。
+
+## 215. 2026-12-21 10:46 loop-parity：scratch-zero 默认-on（loaded loop runtime；`NINFER_LOOP_ZERO_SCRATCH=0` opt-out）；C1/C2/C4/C8 无 env 默认 gate 全 43/43
+（commit **`cfb7e6c23`**；接 §211/§214；`§216` 留给 flashnext-loop 的 hooks/T4/T8 docs。）
+
+- `text.cpp` 的 pass0 core_start-1 分支逻辑改为：只要 **loop adapter loaded && 非 bypass && pass0**（即进入这个 branch 就是 active loop runtime），
+  `NINFER_LOOP_ZERO_SCRATCH` **未设或不是精确字符串 "0" → 清零 anchor/mprev/work 全 capacity**；精确 `=0` → 跳过清零（旧诊断路径）。
+  非 loop（adapter 未加载）不进入 branch；显式 T1 bypass 也不进入；因此 **non-loop/T1 行为不变**。`NINFER_LOOP_NO_CUBLAS` 仍 opt-in，未动。
+- 验证（**不设 NINFER_LOOP_ZERO_SCRATCH env**，默认 cuBLAS）：
+  - C1 graph **43/43**（`loop_parity_c1_graph_4k_t2_zero_default.json`）；
+  - C2 graph **43/43**（`..._c2_graph_4k_t2_zero_default.json`）；
+  - C4 graph **43/43**（`..._c4_graph_4k_t2_zero_default.json`）；
+  - C8 graph **43/43**（`..._c8_graph_4k_t2_zero_default_keeptail.json`，仅显式 `NINFER_PREFILL_KEEP_TAIL_CAPTURE=1` 给 loop+stock 两边，以对齐 stock C8 keep-tail 基线；不是 scratch env）。
+  - 与显式 `ZERO_SCRATCH=1` gate 对比：C1/C2/C4/C8 的 cache T1/T2/LoopCD 的 cached+hash **逐 request 完全相同**（例如 C1 T2 cache_t1_first `55f5`、cache_t2_first `8f5c`；C2-C8 `5bde`/`8f5c`/`4c49`/`efe5` 冷 hit 全等）。T1 stock outcomes 4a66/c189/4c49/71d0（C8 236d with keep-tail）全部相等。
+  - **opt-out `=0` 确认**：`diag_p3_zero_optout`（`--cublas`，NO_CUBLAS 不设）P3 pre diag T2 cold=`55f55d40`，hit1=`5bdefff781`，hit2=`55f55d40`（旧 stale-scratch drift 复现）；说明 `=0` 确实关闭清零且清零是修复必需。
+- 已知边界：C4/C8 mixed 并发 T2 多 outcome 仍存在（§214；非 cache cold/hit，harness 接受，未见 golden）；T3 C2/C4/C8 未测（T3 只 C1 本地 gate 43/43 + T3 DiskKvTier C1 restore 通过）；NO_CUBLAS 仍 opt-in；full 262k 未压测（已过 262k 配置 C2 6084-token）。默认-on 的 memset cost 见 §211/§214，接受后再做更多 perf。
+- 未测 T4/T8 默认路径（Flash-Next 等 flashnext-loop 的完整 hooks + §216；随后同 exe stock T1 outcome 集）。
