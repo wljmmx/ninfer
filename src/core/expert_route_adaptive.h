@@ -30,15 +30,19 @@ inline std::array<std::atomic<std::uint32_t>, kMaxLayers * kMaxExperts>& cells()
 }
 } // namespace expert_route_adaptive_detail
 
-[[nodiscard]] inline bool expert_route_adaptive_enabled() noexcept {
-    static const bool enabled = [] {
-        const char* adaptive = std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE");
-        const char* policy = std::getenv("NINFER_EXPERT_PROFILE_POLICY");
-        return adaptive != nullptr && adaptive[0] != '\0' &&
-               !(adaptive[0] == '0' && adaptive[1] == '\0') &&
-               !(policy != nullptr && std::strcmp(policy, "off") == 0);
-    }();
+inline std::atomic<bool>& expert_route_adaptive_flag() noexcept {
+    static std::atomic<bool> enabled{false};
     return enabled;
+}
+
+[[nodiscard]] inline bool expert_route_adaptive_enabled() noexcept {
+    return expert_route_adaptive_flag().load(std::memory_order_acquire);
+}
+
+// Runtime state-machine flag (set by the model loader from the profile policy state). It is not
+// tied to NINFER_CONTROLLER_RECIPE: bootstrap dynamic placement always collects when policy auto.
+inline void expert_route_adaptive_enable(bool enabled) noexcept {
+    expert_route_adaptive_flag().store(enabled, std::memory_order_release);
 }
 
 inline void expert_route_adaptive_note(std::uint32_t layer, std::uint32_t expert) noexcept {

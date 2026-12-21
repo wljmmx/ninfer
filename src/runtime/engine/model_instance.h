@@ -101,6 +101,10 @@ struct ModelInstance {
     // graphs and repivot/recapture. No GPU->host readback happens here.
     bool apply_adaptive_hot_set_from_counts(const std::string& bucket,
                                             std::uint64_t now_ms);
+    // Task-11 controller state machine (docs 247): independent of NINFER_CONTROLLER_RECIPE.
+    // bootstrap dynamic -> learning -> enable static seats -> profiled -> rebuild/fallback.
+    bool apply_adaptive_hot_set_state_machine(const std::string& bucket,
+                                              std::uint64_t now_ms);
     // Bytes of Device pool one decode step needs so that every expert a lane routes is resident when
     // its layer runs: per bank, the routed top-k times the lane count (capped by the bank's own
     // count), summed over banks and multiplied by the pool's slot. Zero for a dense artifact. A

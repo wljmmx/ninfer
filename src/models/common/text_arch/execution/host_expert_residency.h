@@ -3346,6 +3346,137 @@ public:
         }
         return plan_static_seat_lists(plan);
     }
+    // Runtime state-machine transition: turn the existing dynamic host tier into the static-seat
+    // layout without allocating or growing the pinned arena. The routed class slots that dynamic
+    // windows used become the banks' permanent complement pages (checked against dynamic_slots_);
+    // all old dynamic mappings are dropped and the learned profile is installed. Caller holds the
+    // engine idle contract, then preloads/fills the new complement and repivots.
+    bool enable_static_seats_from_scores(const std::vector<float>& rows, std::uint32_t experts,
+                                         const std::vector<std::uint32_t>& held_by_bank) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (static_seats_ || rows.size() / std::max(1U, experts) < banks_.size() ||
+            held_by_bank.size() != banks_.size()) {
+            return false;
+        }
+        std::array<std::uint32_t, kMaxClasses> class_seats{};
+        for (std::size_t b = 0; b < banks_.size(); ++b) {
+            const auto count = banks_[b].entry.count;
+            if (count > experts) { return false; }
+            const auto held = std::min(held_by_bank[b], count);
+            const auto missing = count - held;
+            if (class_seats[class_of_[b]] > dynamic_slots_[class_of_[b]] ||
+                missing > dynamic_slots_[class_of_[b]] - class_seats[class_of_[b]]) {
+                return false;
+            }
+            class_seats[class_of_[b]] += missing;
+        }
+        // Drop every dynamic mapping and slot owner; the seats are renumbered inside the same
+        // dynamic class ranges, so no arena bytes or addresses move outside the grant.
+        for (std::size_t b = 0; b < banks_.size(); ++b) {
+            const auto count = banks_[b].entry.count;
+            const auto held = std::min(held_by_bank[b], count);
+            banks_[b].resident = held;
+            state_[b].slot_of.assign(count, kNone);
+            state_[b].gate_up_offsets.assign(count, 0);
+            state_[b].down_offsets.assign(count, 0);
+        }
+        std::fill(slot_bank_.begin(), slot_bank_.end(), kNone);
+        std::fill(slot_expert_.begin(), slot_expert_.end(), kNone);
+        std::fill(slot_last_use_.begin(), slot_last_use_.end(), 0);
+        std::fill(prefetched_.begin(), prefetched_.end(), std::uint8_t{0});
+        std::fill(in_flight_.begin(), in_flight_.end(), 0);
+        std::fill(device_held_.begin(), device_held_.end(), 0);
+        std::fill(device_held_prev_.begin(), device_held_prev_.end(), 0);
+        std::fill(used_dynamic_.begin(), used_dynamic_.end(), 0);
+        std::fill(used_prefetch_.begin(), used_prefetch_.end(), 0);
+        static_used_.assign(banks_.size(), 0);
+        second_chance_used_.assign(banks_.size(), 0);
+        for (auto& list : second_chance_free_) { list.clear(); }
+        static_frozen_bank_.assign(banks_.size(), 0);
+        seat_reserved_.assign(slot_capacity_, 0);
+        seat_base_.assign(banks_.size(), 0);
+        seat_count_.assign(banks_.size(), 0);
+        seat_plan_.assign(banks_.size(), {});
+        seat_index_.assign(banks_.size(), {});
+        std::array<std::uint32_t, kMaxClasses> cursor{};
+        for (std::uint32_t c = 0; c < class_count_; ++c) { cursor[c] = d_base_[c]; }
+        for (std::size_t b = 0; b < banks_.size(); ++b) {
+            const auto count = banks_[b].entry.count;
+            const auto held = std::min(held_by_bank[b], count);
+            const auto missing = count - held;
+            const auto cls = class_of_[b];
+            seat_base_[b] = cursor[cls];
+            seat_count_[b] = missing;
+            for (std::uint32_t i = 0; i < missing; ++i) {
+                seat_reserved_[seat_base_[b] + i] = 1;
+            }
+            cursor[cls] += missing;
+        }
+        for (std::uint32_t c = 0; c < class_count_; ++c) {
+            seat_class_total_[c] = class_seats[c];
+            used_dynamic_[c] = class_seats[c];
+        }
+        static_seats_ = true;
+        seat_partition_active_ = true;
+        if (!plan_static_seat_lists_from_scores(rows, experts)) {
+            static_seats_ = false;
+            seat_partition_active_ = false;
+            seat_reserved_.clear();
+            seat_base_.clear();
+            seat_count_.clear();
+            seat_plan_.clear();
+            seat_index_.clear();
+            std::fill(used_dynamic_.begin(), used_dynamic_.end(), 0);
+            return false;
+        }
+        ++slot_generation_;
+        ++layout_generation_;
+        for (auto& generation : bank_generation_) { ++generation; }
+        std::fprintf(stderr,
+                     "[host] runtime static seats enabled from learned profile: %zu banks, "
+                     "dynamic_slots=%u\n",
+                     banks_.size(), dynamic_capacity_);
+        std::fflush(stderr);
+        return true;
+    }
+    // Runtime fallback: release the permanent seats and return to the pure dynamic window tier
+    // (the same shape as a clean no-profile startup). No arena bytes move; slot owners reset.
+    void disable_static_seats_runtime() {
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (!static_seats_) return;
+        for (std::size_t b = 0; b < banks_.size(); ++b) {
+            state_[b].slot_of.assign(banks_[b].entry.count, kNone);
+            state_[b].gate_up_offsets.assign(banks_[b].entry.count, 0);
+            state_[b].down_offsets.assign(banks_[b].entry.count, 0);
+        }
+        std::fill(slot_bank_.begin(), slot_bank_.end(), kNone);
+        std::fill(slot_expert_.begin(), slot_expert_.end(), kNone);
+        std::fill(slot_last_use_.begin(), slot_last_use_.end(), 0);
+        std::fill(prefetched_.begin(), prefetched_.end(), std::uint8_t{0});
+        std::fill(in_flight_.begin(), in_flight_.end(), 0);
+        std::fill(device_held_.begin(), device_held_.end(), 0);
+        std::fill(device_held_prev_.begin(), device_held_prev_.end(), 0);
+        std::fill(used_dynamic_.begin(), used_dynamic_.end(), 0);
+        std::fill(used_prefetch_.begin(), used_prefetch_.end(), 0);
+        static_used_.assign(banks_.size(), 0);
+        second_chance_used_.assign(banks_.size(), 0);
+        static_frozen_bank_.assign(banks_.size(), 0);
+        seat_reserved_.clear();
+        seat_base_.clear();
+        seat_count_.clear();
+        seat_plan_.clear();
+        seat_index_.clear();
+        seat_class_total_.fill(0);
+        static_seats_ = false;
+        seat_partition_active_ = false;
+        static_per_bank_ = 0;
+        ++slot_generation_;
+        ++layout_generation_;
+        for (auto& generation : bank_generation_) { ++generation; }
+        std::fprintf(stderr,
+                     "[host] runtime static seats disabled -> dynamic placement fallback\n");
+        std::fflush(stderr);
+    }
     // The experts the plan keeps in this bank's seats, in seat order (empty for the default prefix).
     [[nodiscard]] std::span<const std::uint32_t> static_seat_experts(std::uint32_t bank) const {
         if (bank >= seat_plan_.size()) { return {}; }

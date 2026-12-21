@@ -209,6 +209,10 @@ public:
     [[nodiscard]] std::uint32_t adaptive_layer_index() const noexcept {
         return split_.empty() ? bank_ : bank_ / static_cast<std::uint32_t>(split_.size());
     }
+    // Task-11 state machine: the host tier can enter/leave static-seat mode at runtime. Refresh
+    // the stream's cached predicate and drop the previous pivot/static sets; the next prefill/
+    // repivot rebuilds them under the new mode.
+    void refresh_host_static_mode() noexcept;
     // How many matrix runs this layer's split has: 3 for a gate/up/down artifact, 1 for a fused one.
     // Reported rather than assumed, because a prediction set has to be handed to every run the layer
     // actually has - a hard-coded 3 would feed a fused artifact two runs that do not exist, and a

@@ -2667,7 +2667,7 @@ public:
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch())
                 .count());
-        const bool changed = instance_.apply_adaptive_hot_set_from_counts(bucket, now_ms);
+        const bool changed = instance_.apply_adaptive_hot_set_state_machine(bucket, now_ms);
         if (!changed) return;
         resources_.release_all(*instance_.program);
         instance_.program->release_decode_graphs_for_memory();
@@ -2676,9 +2676,10 @@ public:
         const bool graphed = instance_.program->recapture_decode_graphs_for_memory();
         instance_.expert_pool_pinned = graphed;
         std::fprintf(stderr,
-                     "[hot-set] idle re-seat applied: prompt_tokens=%u bucket=%s profile=%s "
-                     "graphs=%s\n",
+                     "[hot-set] idle state transition applied: prompt_tokens=%u bucket=%s "
+                     "phase=%s profile=%s graphs=%s\n",
                      tokens, bucket.c_str(),
+                     ninfer::expert_profile_selection().phase.c_str(),
                      ninfer::expert_profile_selection().profile.c_str(),
                      graphed ? "recaptured" : "eager");
         std::fflush(stderr);

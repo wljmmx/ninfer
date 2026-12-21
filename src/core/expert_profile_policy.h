@@ -28,6 +28,11 @@ struct ExpertProfileSelection {
     std::string reason;      // e.g. profile bucket match, legacy fallback, explicit env
     bool fallback = false;   // selected legacy/default after a missing bucket profile
     bool adaptive = false;   // runtime route-count adaptive policy enabled
+    std::string phase;       // bootstrap | learning | profiled | fallback_dynamic | fixed | off
+    double coverage = 0.0;   // latest measured/predicted route coverage of the active seat set
+    double baseline_coverage = 0.0; // coverage when the current profile was installed
+    double confidence = 0.0; // last evaluation confidence (candidate coverage)
+    std::uint32_t low_windows = 0;
     std::uint64_t generation = 0; // bumped on every selection / runtime re-seat
     std::uint64_t switches = 0;
     std::uint64_t route_samples = 0;
@@ -62,7 +67,11 @@ inline ExpertProfileSelection expert_profile_selection() {
 inline void note_expert_profile_runtime_seat(const std::string& profile,
                                              std::uint64_t route_samples,
                                              std::uint64_t last_switch_ms,
-                                             const std::string& bucket = {}) {
+                                             const std::string& bucket = {},
+                                             const std::string& phase = {},
+                                             double coverage = -1.0,
+                                             double baseline_coverage = -1.0,
+                                             double confidence = -1.0) {
     std::lock_guard<std::mutex> guard(expert_profile_policy_detail::mutex());
     static_cast<void>(guard);
     auto& value = expert_profile_policy_detail::state();
@@ -70,10 +79,30 @@ inline void note_expert_profile_runtime_seat(const std::string& profile,
     value.profile = profile;
     value.route_samples = route_samples;
     value.last_switch_ms = last_switch_ms;
+    if (!phase.empty()) { value.phase = phase; }
+    if (coverage >= 0.0) { value.coverage = coverage; }
+    if (baseline_coverage >= 0.0) { value.baseline_coverage = baseline_coverage; }
+    if (confidence >= 0.0) { value.confidence = confidence; }
     ++value.generation;
     ++value.switches;
     value.key = value.variant + "/" + value.bucket + "/" + value.kv_dtype + "/" +
                 value.mode + "/" + profile;
+}
+
+// Observation-only state machine update (no layout change, no generation bump).
+inline void note_expert_profile_metrics(const std::string& phase, double coverage,
+                                        double baseline_coverage, double confidence,
+                                        std::uint32_t low_windows,
+                                        const std::string& reason) {
+    std::lock_guard<std::mutex> guard(expert_profile_policy_detail::mutex());
+    static_cast<void>(guard);
+    auto& value = expert_profile_policy_detail::state();
+    if (!phase.empty()) value.phase = phase;
+    value.coverage = coverage;
+    if (baseline_coverage >= 0.0) value.baseline_coverage = baseline_coverage;
+    value.confidence = confidence;
+    value.low_windows = low_windows;
+    if (!reason.empty()) value.reason = reason;
 }
 
 [[nodiscard]] inline std::string_view expert_profile_bucket_name(
