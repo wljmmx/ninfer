@@ -11122,3 +11122,13 @@ user/assistant/user 多轮）→ grow_turn3 → new_suffix(P+"Name one color.") 
 - **q4native canonical clean**（`canonical_clean_seed.log`，bench02:30:51）：`profile not found - dynamic placement`；pp4096 **12400.51±18.08** / tg128 **185.82±0.18**（≥177–182窗口；q4native仍dynamic bootstrap未改）。
 - **q4native 24-id/PPL**：845f上本机已复测 golden（760..18，PPL1.175399）；本seed提交不改q4native selection/count，c1 gates待最终build重跑。precision/e2 24-id/PPL、q4native C4、clean4k、canonical 最终由c1-decode在新commit上重跑。
 - **已知**：seed是4k连续上下文prior，32k/262k单请求prefill用4k seed（表现 OK：24.99s/210.84s）；后续多请求会按adaptive counts重建。WDDM shrink仅1次到17807且seed已reconcile；若手动强制更小pool floor仍可能unsafe（floor保护在governor上）。release未动。
+
+## 258. 2026-12-22 02:48 c1-decode 最终 gates（ad35a24eb，单一 bench_mutex 全部 PASS）
+- **24-id/PPL**：q4native golden + PPL `0.161607/1.175399`；precision golden + PPL `1.177825`；e2 golden + PPL `1.175366`。
+- **q4native C4 43/43 PASS**：`diag_c4_ad35a24eb.json` ok=true；gov enabled=true active=false free887.3 pool_shrinks0；avail[2]。
+- **clean4k**：r1 **29.01 / dec78.0** → profiled `switches1/gen2 coverage .99945 samples661760` → r2 **26.58 / 87.5** → r3 **25.77 / 92.3**。
+- **canonical clean 2×**：pp **12380.05 / 12366.29**，tg **185.19 / 185.19**（dynamic placement）。
+- **precision 4k c1 默认env**：ready22.6s；prime6.73/same.41/grow.47/.49/**new_suffix0.82s**/same_again.42；gov enabled=true active=true free202.5→221.7 **pool_shrinks=1**；state0 `phase=profiled policy=auto-seed profile=adaptive://route-counts gen2 switches1 cov0.0`（geometry reconcile后）；host_zero1/hang0/error0。
+- **precision 32k single**：ready21.1s，**TTFT22.88 / wall23.23s**，host_zero0。
+- **precision 262k single**：ready21.1s，**TTFT210.52 / wall210.88s**，host_zero0/hang0/error0；state1 profiled/auto-seed/gen2/switches1；gov active=true shrinks1 free228.5。
+- exe SHA 与 §257 一致（serve93F6D851…、ninfer13F0129C…、perplexity958F217F…、bench6E945F06…）；日志 `.temp/bench-regress/ad35_gates.log`。release-final 可拿窗口。**task-11 controller/精调 stability 门禁关闭。**
