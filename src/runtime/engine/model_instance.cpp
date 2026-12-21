@@ -2589,13 +2589,21 @@ ModelInstance::~ModelInstance() {
     }
 }
 
-std::uint64_t ModelInstance::resize_expert_pool(std::uint64_t target_bytes) {
+std::uint64_t ModelInstance::resize_expert_pool(std::uint64_t target_bytes,
+                                                bool allow_graph_release) {
     if (!expert_cache) { return 0; }
     if (expert_pool_pinned) {
-        // A captured graph froze the window offsets; unmapping a window it reads is a
-        // use-after-free. Dropping the graph is P12.4 work, so refuse instead of corrupting.
-        throw std::invalid_argument(
-            "expert pool cannot resize once a decode graph captured its offsets");
+        // A captured graph froze the window offsets; unmapping a window it reads would be a
+        // use-after-free. The WDDM governor may release the captured whole-step graphs first (the
+        // caller holds the idle contract and has synchronized): after that decode is eager for the
+        // rest of this process and the pool is free to resize. Ordinary callers still get the
+        // strict refusal.
+        if (!allow_graph_release || !program) {
+            throw std::invalid_argument(
+                "expert pool cannot resize once a decode graph captured its offsets");
+        }
+        program->release_decode_graphs_for_memory();
+        expert_pool_pinned = false;
     }
     const auto before = expert_cache->capacity_bytes();
     const auto after  = expert_cache->resize(target_bytes);

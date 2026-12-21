@@ -613,6 +613,10 @@ public:
     const float draft_conf;
     const bool vision_enabled;
     const bool use_cuda_graph;
+    // Runtime WDDM governor (docs section 205): whole-step decode graph definitions/executables
+    // were released to free Device memory; decode takes the eager path for the rest of the
+    // process. Set only under the idle contract, so no graph is destroyed under a live launch.
+    bool decode_graphs_released = false;
     const bool causal_scoring;
     const std::size_t kv_payload_bytes;
     // port (sm_89): the residency split this Program was built with. `kv_resident_page_groups` is the

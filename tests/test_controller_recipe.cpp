@@ -67,6 +67,15 @@ int main() {
     check(!controller_recipe_enabled(), "NINFER_CONTROLLER_RECIPE=0 is off");
     set_env_value("NINFER_CONTROLLER_RECIPE", "1");
     check(controller_recipe_enabled(), "NINFER_CONTROLLER_RECIPE=1 enables the recipe");
+    set_env_value("NINFER_WDDM_GOVERNOR", nullptr);
+    check(controller_wddm_governor_enabled(),
+          "runtime WDDM governor is on by default under the recipe gate");
+    set_env_value("NINFER_WDDM_GOVERNOR", "0");
+    check(!controller_wddm_governor_enabled(), "NINFER_WDDM_GOVERNOR=0 opts the governor out");
+    set_env_value("NINFER_WDDM_GOVERNOR", nullptr);
+    set_env_value("NINFER_CONTROLLER_RECIPE", "0");
+    check(!controller_wddm_governor_enabled(), "no recipe gate means no runtime governor");
+    set_env_value("NINFER_CONTROLLER_RECIPE", "1");
 
     // Every supported lane count has a profile; arbitrary lane counts are refused.
     for (const std::uint32_t c : {1U, 2U, 4U, 8U}) {

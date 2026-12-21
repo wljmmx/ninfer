@@ -25,6 +25,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstdio>
@@ -2244,7 +2245,10 @@ public:
         return verdict;
     }
 
-    [[nodiscard]] std::uint64_t resize_expert_pool_checked(std::uint64_t target_bytes) {        std::lock_guard serialize(resize_mutex_);
+    [[nodiscard]] std::uint64_t resize_expert_pool_checked(
+        std::uint64_t target_bytes, bool allow_graph_release = false,
+        bool drop_retained_context = false) {
+        std::lock_guard serialize(resize_mutex_);
         // A bounded grace, not an admit-anywhere window: a request that just finished leaves the
         // worker in its settle round for a few milliseconds, and refusing that tail would make an
         // "idle" engine look busy to the caller that waited for it. A multi-second prefill still
@@ -2282,7 +2286,19 @@ public:
             if (outstanding_.load(std::memory_order_acquire) != 0) {
                 resize_accepted_inflight_.fetch_add(1, std::memory_order_relaxed);
             }
-            return instance_.resize_expert_pool(target_bytes);
+            // WDDM governor emergency step: retained-prefix checkpoints/KV/StateImages are not
+            // live requests (the idle verdict above proved it) and dropping them frees cache
+            // residency before a risky graph release/pool shrink. A prefix captured under the old
+            // graph execution must not be resumed by the eager path after that transition; dropping
+            // it here also avoids a mixed graph/eager checkpoint outcome on the next request.
+            if (drop_retained_context && instance_.program) {
+                resources_.release_all(*instance_.program);
+                std::fprintf(stderr,
+                             "[wddm-governor] retained context/prefix cache released at idle "
+                             "before graph/pool transition\n");
+                std::fflush(stderr);
+            }
+            return instance_.resize_expert_pool(target_bytes, allow_graph_release);
         }
     }
 
@@ -2382,6 +2398,7 @@ public:
     };
     struct ControlState {
         int mode = 0;
+        int requested_mode = 0;
         std::uint32_t freeze_after = 0;
         std::uint32_t freeze_reselect = 0;
         bool freeze_thaw_on_request = false;
@@ -2392,6 +2409,13 @@ public:
         bool mode_live    = false; // ... and it included the mode
         std::uint64_t sequence = 0;
         std::string detail;
+        // Runtime WDDM governor view (docs section 205). Fields are worker-owned and copied here
+        // for GET /control/state; `mode` above is the effective mode (stable while active) while
+        // requested_mode is what /control/mode (or the startup flag) asked for.
+        bool wddm_governor_enabled = false;
+        bool wddm_governor_active = false;
+        double wddm_free_mib = -1.0;
+        std::uint32_t wddm_pool_shrinks = 0;
     };
 
     [[nodiscard]] std::uint64_t park_control(ControlRequest request) {
@@ -2440,24 +2464,36 @@ public:
         std::string detail = "applied";
         if (request.mode >= 0) {
             const auto mode = static_cast<ninfer::ControllerMode>(request.mode);
-            models::text_arch::execution::policy_controller().mode = mode;
+            requested_mode_ = mode;
+            // While the WDDM governor is active the effective mode stays stable; a user mode
+            // request is remembered and restored when the pressure clears. Outside that window
+            // this is exactly the old one-write control-plane path.
+            const auto effective =
+                wddm_governor_active_ ? ninfer::ControllerMode::Stable : mode;
+            models::text_arch::execution::policy_controller().mode = effective;
             // The same value in the process-wide cell: the [bus] panel and every other reader
             // print the mode in force, so a control-plane change must move the cell too or the
             // two panels would name different deployments in the same process.
-            ninfer::set_controller_mode_runtime(mode);
+            ninfer::set_controller_mode_runtime(effective);
             mode_from_control_ = true;
             std::fprintf(stderr, "[ctl] mode: %s (control plane)\n",
                          ninfer::controller_mode_name(mode));
+            if (wddm_governor_active_ && effective != mode) {
+                std::fprintf(stderr,
+                             "[wddm-governor] mode request %s remembered; effective mode stays "
+                             "stable until pressure releases\n",
+                             ninfer::controller_mode_name(mode));
+            }
             if (ninfer::controller_recipe_enabled() &&
                 ninfer::controller_recipe_startup().applied) {
                 const auto recipe = ninfer::controller_recipe_profile(
-                    mode, ninfer::controller_recipe_startup().concurrency);
-                const auto residency = ninfer::controller_residency_policy(mode);
+                    effective, ninfer::controller_recipe_startup().concurrency);
+                const auto residency = ninfer::controller_residency_policy(effective);
                 std::fprintf(stderr,
                              "[recipe] live mode -> %s: prefill_lane_quantum=%u "
                              "decode_turns_per_prefill=%u order=%s; startup env/pools unchanged "
                              "(GET /control/state.recipe.restart_required)\n",
-                             ninfer::controller_mode_name(mode), recipe.lane_quantum,
+                             ninfer::controller_mode_name(effective), recipe.lane_quantum,
                              residency.decode_turns_per_prefill,
                              ninfer::prefill_decode_order_name(residency.prefill_decode_order));
             }
@@ -2494,12 +2530,17 @@ public:
     void publish_control_state(const char* detail, std::uint64_t sequence) {
         ControlState next;
         next.mode                   = static_cast<int>(models::text_arch::execution::policy_controller().mode);
+        next.requested_mode         = static_cast<int>(requested_mode_);
         next.freeze_after           = freeze_after_;
         next.freeze_reselect        = freeze_reselect_;
         next.freeze_thaw_on_request = freeze_thaw_;
         next.freeze_armed           = instance_.expert_freeze_armed();
         next.frozen                 = instance_.expert_frozen();
         next.freeze_banks           = static_cast<std::uint32_t>(instance_.expert_bank_count());
+        next.wddm_governor_enabled  = wddm_governor_enabled_;
+        next.wddm_governor_active   = wddm_governor_active_;
+        next.wddm_free_mib          = wddm_free_mib_;
+        next.wddm_pool_shrinks      = wddm_pool_shrinks_;
         {
             std::lock_guard lock(control_mutex_);
             next.detail    = detail != nullptr ? detail : control_state_.detail;
@@ -2526,7 +2567,9 @@ public:
         const auto target    = static_cast<std::uint64_t>(mb) << 20;
         const double from_mb = static_cast<double>(instance_.expert_pool_capacity() >> 20);
         try {
-            const auto after      = resize_expert_pool_checked(target);
+            const auto after =
+                resize_expert_pool_checked(target, /*allow_graph_release=*/wddm_governor_active_,
+                                           /*drop_retained_context=*/wddm_governor_active_);
             const double after_mb = static_cast<double>(after >> 20);
             // A moved layout invalidates every captured layer graph - the baked offset-table
             // addresses are the exact illegal-address trap expert_cache.cpp's resize note
@@ -2536,12 +2579,32 @@ public:
             std::fprintf(stderr,
                          "[ctl] expert pool %.0f -> %.0f MiB (controller slow dial, idle window)\n",
                          from_mb, after_mb);
+            if (wddm_governor_active_) {
+                ++wddm_pool_shrinks_;
+                models::text_arch::execution::param_bus().note_value("graph_on", 0.0);
+                std::size_t free_bytes = 0, total_bytes = 0;
+                if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
+                    wddm_free_mib_ = static_cast<double>(free_bytes) / 1048576.0;
+                }
+                std::fprintf(stderr,
+                             "[wddm-governor] expert_pool shrink applied %.0f -> %.0f MiB "
+                             "(idle contract; free=%.1f MiB)\n",
+                             from_mb, after_mb, wddm_free_mib_);
+                publish_control_state(nullptr, 0);
+            }
             std::fflush(stderr);
         } catch (const std::exception& error) {
             models::text_arch::execution::param_bus().note_value("expert_pool_mb", from_mb);
             std::fprintf(stderr,
                          "[ctl] expert pool resize refused: %s (capacity stays %.0f MiB)\n",
                          error.what(), from_mb);
+            if (wddm_governor_active_) {
+                std::fprintf(stderr,
+                             "[wddm-governor] expert_pool shrink refused: %s (capacity stays "
+                             "%.0f MiB; busy requests are never interrupted)\n",
+                             error.what(), from_mb);
+                publish_control_state(nullptr, 0);
+            }
             std::fflush(stderr);
         }
     }
@@ -3868,6 +3931,196 @@ private:
         for (const auto& request : pending) { publish(request); }
     }
 
+    // ---------------------------------------------------------------------------------------
+    // Runtime WDDM governor (docs section 205; NINFER_CONTROLLER_RECIPE=1, opt-out
+    // NINFER_WDDM_GOVERNOR=0). The startup auto-safe can only inspect free VRAM once, before
+    // pools exist. This governor samples free VRAM at worker scheduling boundaries and applies
+    // only controls whose safety contracts already exist:
+    //   * effective scheduling mode auto/performance -> stable (saved requested mode restored);
+    //   * admission concurrency -> 1 while pressure is active (in-flight lanes drain normally);
+    //   * expert cache pool shrink through park_expert_pool_resize -> the idle contract. That is
+    //     the only pool here whose resize returns VMM segments to the driver. If a request is in
+    //     flight the target simply stays parked until outstanding==0; nothing is unmapped under a
+    //     live kernel.
+    // KV-page shrink only changes admission capacity (its driver reservation is never returned),
+    // StateImage backing and QSA-stream planes are construction-fixed, and whole-step decode
+    // graphs have no safe lazy re-instantiation path: the governor reports none of those as freed.
+    // ---------------------------------------------------------------------------------------
+    static double wddm_env_positive(const char* name, double fallback) noexcept {
+        const char* value = std::getenv(name);
+        if (value == nullptr || *value == '\0') return fallback;
+        char* end = nullptr;
+        const double parsed = std::strtod(value, &end);
+        return end != value && parsed > 0.0 ? parsed : fallback;
+    }
+
+    void init_wddm_governor() noexcept {
+        requested_mode_ = models::text_arch::execution::policy_controller().mode;
+        wddm_governor_enabled_ = ninfer::controller_wddm_governor_enabled();
+        if (!wddm_governor_enabled_) return;
+        wddm_low_mib_ = wddm_env_positive("NINFER_WDDM_GOVERNOR_LOW_MIB", 700.0);
+        wddm_high_mib_ = wddm_env_positive("NINFER_WDDM_GOVERNOR_HIGH_MIB", 1000.0);
+        if (wddm_high_mib_ <= wddm_low_mib_) wddm_high_mib_ = wddm_low_mib_ + 300.0;
+        wddm_sample_ms_ = static_cast<std::uint64_t>(
+            std::max(10.0, wddm_env_positive("NINFER_WDDM_GOVERNOR_SAMPLE_MS", 200.0)));
+        wddm_trigger_samples_ = static_cast<std::uint32_t>(
+            std::max(1.0, wddm_env_positive("NINFER_WDDM_GOVERNOR_TRIGGER_SAMPLES", 3.0)));
+        wddm_release_samples_ = static_cast<std::uint32_t>(
+            std::max(1.0, wddm_env_positive("NINFER_WDDM_GOVERNOR_RELEASE_SAMPLES", 10.0)));
+        wddm_step_mib_ =
+            std::max(64.0, wddm_env_positive("NINFER_WDDM_GOVERNOR_STEP_MIB", 512.0));
+        wddm_pool_floor_mib_ =
+            std::max(1024.0, wddm_env_positive("NINFER_WDDM_GOVERNOR_POOL_FLOOR_MIB", 1024.0));
+        std::fprintf(stderr,
+                     "[wddm-governor] init enabled=1 low=%.0fMiB high=%.0fMiB sample=%llums "
+                     "trigger=%u release=%u step=%.0fMiB pool_floor=%.0fMiB (recipe gate; "
+                     "NINFER_WDDM_GOVERNOR=0 opts out)\n",
+                     wddm_low_mib_, wddm_high_mib_,
+                     static_cast<unsigned long long>(wddm_sample_ms_), wddm_trigger_samples_,
+                     wddm_release_samples_, wddm_step_mib_, wddm_pool_floor_mib_);
+        std::fflush(stderr);
+    }
+
+    void wddm_governor_request_shrink(double free_mib, std::uint64_t now) {
+        if (pending_pool_resize_mb_.load(std::memory_order_acquire) > 0.0) return;
+        if (wddm_next_shrink_ms_ != 0 && now < wddm_next_shrink_ms_) return;
+        const double cap_mb = static_cast<double>(instance_.expert_pool_capacity() >> 20);
+        if (cap_mb <= wddm_pool_floor_mib_ + 0.5) {
+            std::fprintf(stderr,
+                         "[wddm-governor] expert_pool cannot shrink further: capacity=%.0fMiB "
+                         "floor=%.0fMiB free=%.1fMiB (other runtime-fixed pools are not claimed "
+                         "as freeable)\n",
+                         cap_mb, wddm_pool_floor_mib_, free_mib);
+            std::fflush(stderr);
+            wddm_next_shrink_ms_ = now + std::max<std::uint64_t>(10000, wddm_sample_ms_ * 20);
+            return;
+        }
+        // Aim above the release threshold, rounded up to at least one step, so one action can
+        // leave the pressure band without repeated micro-shrinks. Never grow here.
+        const double desired_free = wddm_high_mib_ + 128.0;
+        const double deficit = std::max(0.0, desired_free - free_mib);
+        double units = std::ceil(deficit / wddm_step_mib_);
+        if (units < 1.0) units = 1.0;
+        const double target =
+            std::floor(std::max(wddm_pool_floor_mib_, cap_mb - units * wddm_step_mib_));
+        if (target >= cap_mb - 0.5) return;
+        if (!park_expert_pool_resize(target)) {
+            std::fprintf(stderr, "[wddm-governor] expert_pool park refused target=%.0fMiB\n",
+                         target);
+            std::fflush(stderr);
+            wddm_next_shrink_ms_ = now + 2000;
+            return;
+        }
+        wddm_next_shrink_ms_ = now + std::max<std::uint64_t>(2000, wddm_sample_ms_ * 10);
+        std::fprintf(stderr,
+                     "[wddm-governor] expert_pool shrink requested %.0f -> %.0f MiB "
+                     "(free=%.1fMiB low=%.0f high=%.0f; applies only through the existing idle "
+                     "contract)\n",
+                     cap_mb, target, free_mib, wddm_low_mib_, wddm_high_mib_);
+        std::fflush(stderr);
+    }
+
+    void wddm_governor_enter(double free_mib, std::uint64_t now) {
+        wddm_governor_active_ = true;
+        wddm_low_count_ = 0;
+        wddm_high_count_ = 0;
+        wddm_saved_concurrency_ = active_concurrency_.load(std::memory_order_acquire);
+        auto& controller = models::text_arch::execution::policy_controller();
+        const auto previous_effective = controller.mode;
+        controller.mode = ninfer::ControllerMode::Stable;
+        ninfer::set_controller_mode_runtime(ninfer::ControllerMode::Stable);
+        if (wddm_saved_concurrency_ > 1) {
+            (void)apply_active_concurrency(1.0);
+            models::text_arch::execution::param_bus().note_value("concurrency", 1.0);
+        }
+        std::fprintf(stderr,
+                     "[wddm-governor] enter free=%.1fMiB < low=%.0fMiB for %u sample(s): "
+                     "effective mode %s->stable (requested=%s), concurrency %u->1; pool shrink "
+                     "requested pending idle contract\n",
+                     free_mib, wddm_low_mib_, wddm_trigger_samples_,
+                     ninfer::controller_mode_name(previous_effective),
+                     ninfer::controller_mode_name(requested_mode_), wddm_saved_concurrency_);
+        std::fflush(stderr);
+        wddm_governor_request_shrink(free_mib, now);
+    }
+
+    void wddm_governor_release(double free_mib, std::uint64_t now) {
+        (void)now;
+        // A pending shrink is cancelled if pressure vanished before the idle contract opened;
+        // otherwise it would unnecessarily shrink the pool after recovery.
+        if (pending_pool_resize_mb_.load(std::memory_order_acquire) > 0.0) {
+            pending_pool_resize_mb_.store(0.0, std::memory_order_release);
+            std::fprintf(stderr,
+                         "[wddm-governor] pending expert_pool shrink cancelled at release\n");
+        }
+        wddm_governor_active_ = false;
+        wddm_low_count_ = 0;
+        wddm_high_count_ = 0;
+        auto& controller = models::text_arch::execution::policy_controller();
+        controller.mode = requested_mode_;
+        ninfer::set_controller_mode_runtime(requested_mode_);
+        if (wddm_saved_concurrency_ >= 1 && wddm_saved_concurrency_ <= max_concurrency_ &&
+            active_concurrency_.load(std::memory_order_acquire) != wddm_saved_concurrency_) {
+            (void)apply_active_concurrency(static_cast<double>(wddm_saved_concurrency_));
+            models::text_arch::execution::param_bus().note_value(
+                "concurrency", static_cast<double>(wddm_saved_concurrency_));
+        }
+        std::fprintf(stderr,
+                     "[wddm-governor] release free=%.1fMiB >= high=%.0fMiB for %u sample(s): "
+                     "effective mode restored->%s, concurrency restored->%u (pool stays %.0fMiB; "
+                     "no automatic regrow)\n",
+                     free_mib, wddm_high_mib_, wddm_release_samples_,
+                     ninfer::controller_mode_name(requested_mode_), wddm_saved_concurrency_,
+                     static_cast<double>(instance_.expert_pool_capacity() >> 20));
+        std::fflush(stderr);
+    }
+
+    void wddm_governor_tick() noexcept {
+        if (!wddm_governor_enabled_) return;
+        const std::uint64_t now = monotonic_ms();
+        if (wddm_last_sample_ms_ != 0 && now - wddm_last_sample_ms_ < wddm_sample_ms_) return;
+        wddm_last_sample_ms_ = now;
+        std::size_t free_bytes = 0, total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+            if (!wddm_sample_error_logged_) {
+                wddm_sample_error_logged_ = true;
+                std::fprintf(stderr,
+                             "[wddm-governor] cudaMemGetInfo failed; sampling will retry without "
+                             "changing policy\n");
+                std::fflush(stderr);
+            }
+            return;
+        }
+        wddm_sample_error_logged_ = false;
+        const double free_mib = static_cast<double>(free_bytes) / 1048576.0;
+        wddm_free_mib_ = free_mib;
+        try {
+            if (!wddm_governor_active_) {
+                if (free_mib < wddm_low_mib_) {
+                    if (++wddm_low_count_ >= wddm_trigger_samples_) {
+                        wddm_governor_enter(free_mib, now);
+                    }
+                } else {
+                    wddm_low_count_ = 0;
+                }
+            } else if (free_mib < wddm_low_mib_) {
+                wddm_high_count_ = 0;
+                wddm_governor_request_shrink(free_mib, now);
+            } else if (free_mib >= wddm_high_mib_) {
+                if (++wddm_high_count_ >= wddm_release_samples_) {
+                    wddm_governor_release(free_mib, now);
+                }
+            } else {
+                wddm_high_count_ = 0;
+            }
+            // Refresh the public live view (free_mib / active / effective vs requested mode).
+            publish_control_state(nullptr, 0);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[wddm-governor] tick failed: %s\n", error.what());
+            std::fflush(stderr);
+        }
+    }
+
     void worker_loop() noexcept {
         // v8 9.3 + 12.2: register this engine's concurrency executor on the parameter bus. The bus
         // is thread-local, and this worker thread is the thread that both runs the model (whose
@@ -3922,6 +4175,7 @@ private:
         // froze its offsets against.
         models::text_arch::execution::param_bus().note_value(
             "graph_on", instance_.expert_pool_pinned ? 1.0 : 0.0);
+        init_wddm_governor();
         // T131: the control plane's starting view. initial_freeze_* is the policy this process
         // configured (the bus read the environment once, at construction); auto/stable's bundle
         // restores exactly this value. Publishing here also means a GET before any write answers
@@ -3940,6 +4194,7 @@ private:
             publish_control_state("startup", 0);
         }
         for (;;) {
+            wddm_governor_tick();
             // Heartbeat for the hang watchdog: stamped once per loop turn, so a turn that never
             // returns shows up as "no pass for N s" instead of an 85-minute silence.
             last_pass_ms_.store(monotonic_ms(), std::memory_order_relaxed);
@@ -3964,12 +4219,21 @@ private:
                 if (!stopping_ && pending_.empty() && resident_empty() && paused_.empty() &&
                     !instance_.program->has_context_transaction() && !pool_dial_pending &&
                     !kv_dial_pending && !control_pending_.load(std::memory_order_acquire)) {
-                    queue_cv_.wait(lock, [&] {
+                    const auto wake = [&] {
                         return stopping_ || !pending_.empty() ||
                                pending_pool_resize_mb_.load(std::memory_order_acquire) > 0.0 ||
                                pending_kv_pages_.load(std::memory_order_acquire) > 0.0 ||
                                control_pending_.load(std::memory_order_acquire);
-                    });
+                    };
+                    if (wddm_governor_enabled_) {
+                        // The idle engine still has to sample pressure and apply a parked shrink;
+                        // a timed wait is the cheap wake-up. Without the governor the original
+                        // untimed wait is unchanged.
+                        (void)queue_cv_.wait_for(
+                            lock, std::chrono::milliseconds(wddm_sample_ms_), wake);
+                    } else {
+                        queue_cv_.wait(lock, wake);
+                    }
                 }
                 if (stopping_) {
                     lock.unlock();
@@ -4619,6 +4883,29 @@ private:
     std::uint32_t freeze_reselect_ = 0;
     bool          freeze_thaw_     = false;
     bool          mode_from_control_ = false;
+    // User-requested deployment mode. Normally equal to policy_controller().mode; while the WDDM
+    // governor is active the effective mode is stable and this remembers what to restore.
+    ninfer::ControllerMode requested_mode_ = ninfer::ControllerMode::Auto;
+
+    // Runtime WDDM governor (docs section 205). Worker-thread owned; the control state publishes
+    // a copy for GET /control/state. Disabled by default outside the controller recipe gate.
+    bool wddm_governor_enabled_ = false;
+    bool wddm_governor_active_ = false;
+    double wddm_low_mib_ = 700.0;
+    double wddm_high_mib_ = 1000.0;
+    std::uint64_t wddm_sample_ms_ = 200;
+    std::uint32_t wddm_trigger_samples_ = 3;
+    std::uint32_t wddm_release_samples_ = 10;
+    double wddm_step_mib_ = 512.0;
+    double wddm_pool_floor_mib_ = 1024.0;
+    double wddm_free_mib_ = -1.0;
+    std::uint32_t wddm_low_count_ = 0;
+    std::uint32_t wddm_high_count_ = 0;
+    std::uint64_t wddm_last_sample_ms_ = 0;
+    std::uint64_t wddm_next_shrink_ms_ = 0;
+    std::uint32_t wddm_saved_concurrency_ = 1;
+    std::uint32_t wddm_pool_shrinks_ = 0;
+    bool wddm_sample_error_logged_ = false;
 
     // Timed so a caller that arrives during the settle round of a just-finished request can wait
     // a bounded 80 ms for it instead of being told the engine is busy (see the resize entries).

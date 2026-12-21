@@ -3,6 +3,7 @@
 #include "models/common/text_arch/frontend/prepared_prompt.h"
 #include "models/common/text_arch/program/planning/startup.h"
 #include "models/common/text_arch/program/program_impl.h"
+#include <cstdio>
 #include <stdexcept>
 #include <utility>
 
@@ -484,6 +485,27 @@ PhysicalUsageSnapshot Program::physical_usage() const noexcept { return impl_->p
 MemorySummary Program::memory_summary() const noexcept { return impl_->memory_summary(); }
 
 void Program::reset_memory_peaks() noexcept { impl_->reset_memory_peaks(); }
+
+void Program::release_decode_graphs_for_memory() noexcept {
+    if (!impl_ || !impl_->use_cuda_graph || impl_->decode_graphs_released) return;
+    // The caller (EngineCore's idle resize contract) already synchronized the Device and holds the
+    // execution/queue locks; this guard is belt-and-braces for the noexcept contract.
+    if (cudaDeviceSynchronize() != cudaSuccess) return;
+    const auto release_family = [&](detail::DecodeGraphFamily& family) {
+        family.topologies.clear(); // DecodeGraphExecutable destructors destroy the execs
+        for (auto& profile : family.profiles) { profile.definition.reset(); }
+        family.profiles.clear();
+    };
+    release_family(impl_->ordinary_graphs);
+    release_family(impl_->speculative_forward_graphs);
+    release_family(impl_->speculative_finish_graphs);
+    release_family(impl_->speculative_round_graphs);
+    impl_->decode_graphs_released = true;
+    std::fprintf(stderr,
+                 "[wddm-governor] released whole-step decode graphs (eager for the rest of this "
+                 "process; no recapture)\n");
+    std::fflush(stderr);
+}
 
 SequencePlanner make_sequence_planner(const execution::Parameters& parameters,
                                       DeviceContext& device, const EngineOptions& options) {

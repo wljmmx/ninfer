@@ -839,6 +839,8 @@ template <class CoreState>
     Engine::ControllerControlState out;
     out.mode = ninfer::controller_mode_name(
         static_cast<ninfer::ControllerMode>(state.mode));
+    out.requested_mode = ninfer::controller_mode_name(
+        static_cast<ninfer::ControllerMode>(state.requested_mode));
     out.live                   = state.live;
     out.mode_live              = state.mode_live;
     out.freeze_after           = state.freeze_after;
@@ -849,6 +851,10 @@ template <class CoreState>
     out.freeze_banks           = state.freeze_banks;
     out.sequence               = state.sequence;
     out.detail                 = state.detail;
+    out.wddm_governor_enabled  = state.wddm_governor_enabled;
+    out.wddm_governor_active   = state.wddm_governor_active;
+    out.wddm_free_mib          = state.wddm_free_mib;
+    out.wddm_pool_shrinks      = state.wddm_pool_shrinks;
     return out;
 }
 

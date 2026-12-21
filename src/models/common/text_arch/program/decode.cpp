@@ -449,7 +449,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         // O1 captures only the single-lane family; a wider batch has no captured profile and runs
         // the eager body. select() would throw on missing coverage, so ask first.
         bool graph_executable =
-            use_cuda_graph &&
+            use_cuda_graph && !decode_graphs_released &&
             ordinary_graphs.covers(static_cast<std::uint32_t>(lanes.size()), maximum_frontier);
         // Loop adapter runtime depth switch: a captured ordinary family bakes the pass schedule it
         // was recorded with. graphs.cpp only captures it while the T>=2 mechanics path is active;
@@ -1602,7 +1602,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
         DecodeGraphExecutable* round  = nullptr;
         execution::MtpCausalAttentionEnvelopes envelopes =
             mtp_causal_attention_envelopes(maximum_frontier, draft_window, capacity);
-        if (use_cuda_graph) {
+        if (use_cuda_graph && !decode_graphs_released) {
             const auto batch = static_cast<std::uint32_t>(lanes.size());
             auto& profile    = speculative_round_graphs.select(batch, maximum_frontier);
             round            = &speculative_round_graphs.install(profile);
@@ -1850,7 +1850,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
         DecodeGraphExecutable* finish        = nullptr;
         execution::DFlashEnvelopes envelopes = dflash_envelopes(maximum_frontier, draft_window);
         ops::CausalAttentionExecutionEnvelope target_envelope{1, maximum_target_tokens};
-        if (use_cuda_graph) {
+        if (use_cuda_graph && !decode_graphs_released) {
             const auto batch = static_cast<std::uint32_t>(lanes.size());
             auto& profile    = speculative_forward_graphs.select(batch, maximum_frontier);
             forward          = &speculative_forward_graphs.install(profile);

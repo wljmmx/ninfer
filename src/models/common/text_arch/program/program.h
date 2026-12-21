@@ -784,6 +784,11 @@ public:
     [[nodiscard]] PhysicalUsageSnapshot physical_usage() const noexcept;
     [[nodiscard]] MemorySummary memory_summary() const noexcept;
     void reset_memory_peaks() noexcept;
+    // Runtime WDDM governor escape hatch: release every captured whole-step decode graph
+    // (definitions + executables) and keep decoding eagerly for the rest of the process. Called
+    // only by the expert-pool idle contract, never during an execution round. One-way until
+    // restart; no allocation is hidden. See docs section 205.
+    void release_decode_graphs_for_memory() noexcept;
 private:
     explicit Program(std::unique_ptr<detail::ProgramImpl> impl) noexcept;
     std::unique_ptr<detail::ProgramImpl> impl_;

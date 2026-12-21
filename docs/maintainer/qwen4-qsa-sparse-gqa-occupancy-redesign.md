@@ -8901,3 +8901,125 @@ A12/A13 只有 35/43（T1/T2 同 prompt 只剩 finish checkpoint，cached=0）�
   最终 build 只重跑了 4k recipe smoke 与 clean-env 门禁。
 - **证据**：`.temp/release_final/final*`（gates、bench、recipe smoke、chunk override、dflash smoke）、
   `.temp/loop_parity/final5_loop_c8_default.json`、`.temp/controller_recipe/final4_*`。
+
+## 205. 2026-12-21 09:20 controller-wire：运行时 WDDM governor（负载触发、hysteresis、真实 idle shrink；recipe gate 下默认开启）
+
+### 1) 结论
+
+§195 的 auto-safe 只在**启动时**看一次 `cudaMemGetInfo`；启动后其它进程占用/临时分配把 free 压到
+WDDM slow 区时不再有任何动作。本轮加入 **runtime WDDM governor**（`[wddm-governor]`），在
+`NINFER_CONTROLLER_RECIPE=1` 下**默认开启**，显式 `NINFER_WDDM_GOVERNOR=0` 才关闭；未开 recipe
+gate 时完全不生效（原路径不变）。它不更改 profile 的启动 env，而是运行时：
+
+1. 每 ~200 ms（idle 用 timed wait；忙时在每个 worker scheduling pass）采样 `cudaMemGetInfo`；
+2. free 连续 3 次 `<700 MiB` → **effective mode 切 stable**（`policy_controller().mode` +
+   全局 `controller_mode()`，所以 live quantum/turns/freeze 调度按 stable），**active concurrency
+   降 1**（既有 lane admission 机制，在飞 lane 继续 drain；saved requested mode/concurrency 留下）；
+3. 经现有 idle contract **真实缩 expert cache pool**（VMM `resize` 把高段还给驱动）+ 释放
+   whole-step decode graph 与 retained context/prefix cache（仅 idle、无在飞/排队/暂停/事务时）；
+4. free 连续 10 次 `>=1000 MiB` → 恢复 requested mode 与 saved concurrency；
+   **pool 不自动 regrow、graphs 不自动 recapture**（one-way 到重启，避免 thrash；再次压力只继续缩）。
+
+**不是**“把 startup auto-safe 删掉”：启动 auto-safe 仍先决定 profile geometry；runtime governor 是
+其后按负载的独立控制。`/control/mode` 的用户请求在 governor active 期间记为 `requested_mode`，
+effective 仍 stable；释放后恢复 requested（auto/performance 可恢复）。`restart_required` /
+启动 profile env 不变，governor 的动作在 live control state/日志中，不伪装成 env 变更。
+
+### 2) 真正可释放/不可释放的显存（按代码核对）
+
+| object | runtime 可调？ | 本 governor 的做法 |
+|---|---|---|
+| expert cache pool（`ExpertCache` VMM windows） | **可**；但受 idle contract 与 `expert_pool_pinned` 限制。recipe 的 whole-step graph capture 会 pin 住 offset | **真实缩**：先在该 idle contract 内释放 whole-step graphs，再 `resize`；实测 15977→14952 / 15136→14112 MiB，free 回升 ~1 GiB |
+| whole-step decode graph definitions/executables | 可一键释放；原 API 无 lazy recapture | 新增 `Program::release_decode_graphs_for_memory()`（one-way），之后 `decode.cpp` 走 eager；只在 idle contract 内调用，不销毁在飞 launch |
+| retained context/prefix cache（KV/StateImage/QSA sidecar） | **可清**（idle 时） | `resources_.release_all()`；既释放缓存的 device 占用，也避免 graph 下 capture 的 prefix 被新的 eager 路径直接 resume（见 §4 的 hash 观察） |
+| layer FFN graph captures | 可丢（`discard_layer_graph_captures`；resize 路径已有） | pool resize 成功路径会丢弃；下一个 layer 重新 capture |
+| KV page pool 的 driver reservation | **不可退**；`DeviceKVPagePool::shrink_capacity` 只降 admission 边界，`paged_kv_cache` 明说 reservation 不返回 | 不使用它来骗 free 数字 |
+| StateImageDevicePool backing | 单个 `DeviceSpan` 启动时统一分配，无 shrink API | startup-fixed；不声称释放 |
+| QSA stream device slots/index planes | 构造时固定；槽映射/索引指针被 captured kernels 引用，无安全 resize API | startup-fixed；不声称释放 |
+| 大部分 prefill/workspace/临时 CUDA 缓冲 | plan/启动时定尺寸、随 graph/plan 生命周期固定 | 未发现可单独安全 free 的接口；不声称 |
+
+因此“实际释放”主路径是 **drop retained cache + graph release 解锁 expert pool shrink**；只降
+mode/concurrency（预防 WDDM slow 区继续恶化）与真正 free（pool resize）都记录且可用 state 观察。
+
+### 3) Env / 接口 / hysteresis
+
+- `NINFER_WDDM_GOVERNOR=0` 关闭（仅能关闭；gate 下默认 on）。默认值：
+  `NINFER_WDDM_GOVERNOR_LOW_MIB=700`、`_HIGH_MIB=1000`（若 high<=low 自动 high=low+300）、
+  `_SAMPLE_MS=200`（≥10）、`_TRIGGER_SAMPLES=3`、`_RELEASE_SAMPLES=10`、
+  `_STEP_MIB=512`（缩池粒度，≥64）、`_POOL_FLOOR_MIB=1024`（≥1024）。全部 `std::getenv` 启动读一次。
+- panic: entering 时不要立刻反复缩；shrink cooldown ≥2 s；target 按 `high+128-free` 向上取整到 step，
+  且不低于 pool floor，朝上不超过当前 cap；一次 shrink 后 free 通常跨过 high，由 release samples 阻尼。
+- `GET /control/state.controller` 新增：
+  `requested_mode`、`wddm_governor.{enabled,active,free_mib,pool_shrinks}`；`mode` 是 effective
+  （active 时 stable）。`/control/state.recipe.live` 因读取 effective 全局 mode 也显示 stable。
+- 日志标签：`[wddm-governor] init ...`、`enter free=... concurrency X->1 ...`、
+  `expert_pool shrink requested ...`、`retained context/prefix cache released at idle ...`、
+  `released whole-step decode graphs ...`、`expert_pool shrink applied ...`、`release ... restored->...`、
+  refusal/floor/cudaMemGetInfo-failed 分支。所有日志带具体数值。
+
+### 4) 实测（final snapshot）
+
+快照 `.temp/controller_recipe/snapshot/ninfer-serve.exe` sha256
+`91CA307C592D9F11AAC2FAE11FB8AFA564EC7FE9714F6EDAF272A9AB9D8264CC`（09:13:59；HEAD `f034f9e13`
++ governor，工作树含其它 agent 未提交 WIP，均不属本 commit）。单测
+`ninfer_controller_recipe_test` → `controller recipe: ok`（新增 gate/opt-out/env selector 断言）。
+真 GPU 由 `.temp/controller_recipe/run_wddm_governor_test.py` 经 `bench_mutex.py` 跑：外部
+`.temp/kv-anchor/hold_vram.exe <MiB> 120` 二次进程占卡；先发 baseline，再起一个在飞真实 wave，
+0.2 s 后起 holder；测试中显式只设 gate + profile path（没设 keep-tail/threshold env）。
+
+| recipe auto | lanes | baseline free / holder / enter free | 进入时 concurrency | pool before→after | shrink 后 free / release free | baseline→post hashes（4k, max_new 24） | waves ok |
+|---|---:|---|---|---|---|---|---|
+| C1 | 1 | 1072.5 / 552 / **211.2 MiB** | 1→1 | 15977→**14952 MiB** | 1223.8 / **2094.6 MiB** | `83349930→83349930`（post cold，cache 已 drop） | 1/1,1/1,1/1 |
+| C2 | 2 | 925.4 / 405 / **152.2 MiB** | 2→1 | 15977→**14952 MiB** | 1198.7 / **1923.8 MiB** | `83349930,fa7111e2 →` 同前 | 2/2,2/2,2/2 |
+| C4 | 4 | 829.9 / 310 / **186.0 MiB** | 4→1 | 15977→**14952 MiB** | 1216.7 / **1874.9 MiB** | `83349930,fa7111e2,57a0b12c,8cc31ed0 → 83349930,fa7111e2,83349930,8cc31ed0`（多 lane greedy 多 outcome） | 4/4,4/4,4/4 |
+| C8 | 8 | 702.3 / 182 / **192.6 MiB** | 8→1 | 15136→**14112 MiB** | 1321.3 / **1869.8 MiB** | 8 个中 6 个相同、lane5/6 为另一 greedy outcome | 8/8,8/8,8/8 |
+
+（free 单位 MiB；holder 在 baseline 之后启动，active wave 的 workspace 还会再吃掉 ~200-300 MiB。
+所有 run：ready 10.1–17.9 s；`pre_hold_enter=false`（无压力时 governor 不触发）；
+`entered/shrink_applied/released=true`；`wddm_governor.active` 在 active 时 true，effective `stable`、
+`requested_mode=auto`，释放后 `active=false,mode=auto,pool_shrinks=1`；无 HTTP500/cudaError/illegal，
+`wddm_slow_signature` 检查 `host 0.0%`/`prefill 409 tok/s` 均 false；server alive。）
+
+- **在飞请求保护**：holder 在真实 wave 进行中到来；进 governor 后并发降 1，已经 admitted 的
+  lanes 不被中断，四个配置分别 1/1、2/2、4/4、8/8 全完成；pool shrink 等 wave 完成、idle contract
+  （`outstanding=0`、无 pending/paused/transaction，execution+queue 锁）后才执行。日志
+  `[resize] expert pool accepted ... run=0 pref=0 ready=0 wait=0 pause=0 replay=0 mat=0 capt=0 term=0 outstanding=0`
+  随后才 `released whole-step ...` 和 `expert_pool shrink applied`。
+- **恢复**：holder 终止后 free 连续 10 samples ≥1000 → `release`；requested mode/concurrency 恢复，
+  logs 分别 `concurrency restored->1/2/4/8`、`mode restored->auto`；后续 4k wave 全部成功。
+  另一次 pre-cache-drop snapshot 的 initial performance 测试（`gov_c1_performance_4k`）显示
+  active 时 `mode=stable,requested_mode=performance`、release 后 `mode=performance`；该旧快照的
+  post warm hash 在加 retained-cache drop 前为另一 greedy outcome，cache-drop 之后 C1 auto v4
+  post 已回 `83349930`。
+- **opt-out**：`NINFER_WDDM_GOVERNOR=0`（`gov_c1_optout_4k`）state `enabled=false, free_mib=-1`,
+  同样 holder+wave 下 `governor_log=0`、under-hold 1/1、无错误；默认不触发也由无 holder 的
+  baseline / `pre_hold_enter=false` 覆盖。
+- **重要修正（实测中发现，已修）**：第一版只有 pool shrink；因 recipe graph pin 被
+  `expert pool cannot resize once a decode graph captured its offsets` 拒绝。加了 one-way graph
+  release 后 shrink 成功，但 graph 下 capture 的 prefix 随后由 eager 路径 resume 会产生确定性的
+  另一 C1 T1 hash（post warm `429eb8b7` vs cold `83349930`；fresh eager/EC14952 cold+warm 均为
+  `83349930`，说明不是单纯 eager/greedy 或容量变化）。因此在 idle transition 时同步
+  `resources_.release_all()` 丢弃 retained prefix/context cache；final v4 C1 post cold 回
+  `83349930`，C2 baseline/post hash 完全一致。这个 Cache drop 是数值兼容性修复的一部分，不只是省内存。
+
+### 5) 限制 / 未做
+
+- 仅验证 **4k 短 prompt、graph 初始、T1、每个配置单次触发**；未测 262k 长 press/hold、C8 loop、
+  T2、多轮压力/多次 shrink、完整 24-id/PPL golden under governor；release 仍 frozen，不把本构建
+  当发布候选。`golden` 只验证了 C1 4k 的 stock hash 与所有请求完成/无错误。
+- 触发阈值判断用 `cudaMemGetInfo`（无 NVML）；`free` 是进程可见口径，其它进程预留/WDDM
+  记账差异存在。采样点在 worker scheduling boundary：长 kernel 期间反应可延迟；无法在 mid-round
+  拆池或释放 graph（这是安全 invariant）。
+- graph release、pool shrink 与 cache drop 都是 **one-way until restart**；释放后 decode 走 eager，
+  吞吐会下降（未做专门性能测量，属于保命策略不是性能优化）；不自动 regrow、不重新 capture。
+  `NINFER_WDDM_GOVERNOR=0` 或取消 gate 需要重启才能回到原 graph/容量。
+- 不能释放的驱动 reservation/StateImage/QSA stream/规划 workspace 已在 §2 列明；不把它们算成
+  free。auto-safe 的启动阈值/原 env 仍保留并与 runtime governor 独立。
+- 证据（ignored）：`.temp/controller_recipe/{gov_c1_auto_4k_v4,gov_c2_auto_4k_v2,
+  gov_c4_auto_4k_v2,gov_c8_auto_4k_v2,gov_c1_optout_4k,gov_c1_performance_4k}.{err,json}`；
+  测试脚本 `.temp/controller_recipe/run_wddm_governor_test.py`。
+- 源码：`include/ninfer/engine.h`、`src/core/controller_recipe.h`、
+  `src/runtime/engine/engine_core.h`、`src/runtime/engine/engine.cpp`、
+  `src/runtime/engine/model_instance.{h,cpp}`、
+  `src/models/common/text_arch/program/{program.h,program.cpp,program_impl.h,decode.cpp}`、
+  `src/serve/control.cpp`、`tests/test_controller_recipe.cpp`；其它 agent WIP 未 stage/commit。

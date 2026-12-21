@@ -132,6 +132,7 @@ int status_for(const Engine::ControllerControlState& state) {
 
 Json controller_control_json(const Engine::ControllerControlState& state) {
     return Json{{"mode", state.mode},
+                {"requested_mode", state.requested_mode},
                 {"live", state.live},
                 {"mode_live", state.mode_live},
                 {"sequence", state.sequence},
@@ -142,7 +143,12 @@ Json controller_control_json(const Engine::ControllerControlState& state) {
                       {"thaw_on_request", state.freeze_thaw_on_request},
                       {"armed", state.freeze_armed},
                       {"frozen", state.frozen},
-                      {"banks", state.freeze_banks}}}};
+                      {"banks", state.freeze_banks}}},
+                {"wddm_governor",
+                 Json{{"enabled", state.wddm_governor_enabled},
+                      {"active", state.wddm_governor_active},
+                      {"free_mib", state.wddm_free_mib},
+                      {"pool_shrinks", state.wddm_pool_shrinks}}}};
 }
 
 void HttpServer::register_control_routes() {

@@ -87,7 +87,10 @@ struct ModelInstance {
     // port (sm_89): grows or shrinks the elastic expert pool while the model is loaded. The caller
     // must be at a step boundary; returns the capacity in effect afterwards, or zero when the model
     // has no expert pool. Experts of a dropped window stream in again on their next use.
-    std::uint64_t resize_expert_pool(std::uint64_t target_bytes);
+    // `allow_graph_release` is the WDDM governor's escape hatch: if a captured whole-step graph
+    // pins the pool offsets, release the decode graphs first (eager afterwards, one-way) and then
+    // resize. Ordinary callers keep the strict refusal. Caller must hold the engine idle contract.
+    std::uint64_t resize_expert_pool(std::uint64_t target_bytes, bool allow_graph_release = false);
     [[nodiscard]] std::uint64_t expert_pool_capacity() const noexcept;
     // Bytes of Device pool one decode step needs so that every expert a lane routes is resident when
     // its layer runs: per bank, the routed top-k times the lane count (capped by the bank's own

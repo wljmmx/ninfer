@@ -39,6 +39,15 @@ namespace ninfer {
     return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
 }
 
+// The runtime WDDM governor is part of the gated recipe (default on) and has its own explicit
+// opt-out so a recipe launch can keep the startup-only auto-safe behavior without runtime policy.
+// Without the recipe gate nothing changes: this is false even if the opt-out is unset.
+[[nodiscard]] inline bool controller_wddm_governor_enabled() noexcept {
+    if (!controller_recipe_enabled()) return false;
+    const char* value = std::getenv("NINFER_WDDM_GOVERNOR");
+    return !(value != nullptr && std::strcmp(value, "0") == 0);
+}
+
 struct ControllerRecipeProfile {
     bool supported = false;
     const char* name = "q4native-262k-unsupported";

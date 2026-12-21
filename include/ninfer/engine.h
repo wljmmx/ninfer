@@ -207,6 +207,7 @@ public:
     // 0..256).
     struct ControllerControlState {
         std::string mode  = "auto"; // in force
+        std::string requested_mode = "auto"; // last /control/mode (or startup); restored on release
         bool live         = false;  // a control-plane write has been applied by the worker
         bool mode_live    = false;  // ... and that write included the mode
         std::uint32_t freeze_after     = 0;
@@ -220,6 +221,12 @@ public:
         std::uint32_t freeze_banks = 0; // routed banks the policy reaches (0 = dense model)
         std::uint64_t sequence = 0; // 0 = no control-plane write has ever landed
         std::string detail;         // one line: "applied" / "queued (engine busy: ...)" / ...
+        // Runtime WDDM governor view (docs section 205). `mode` above is the effective mode
+        // (stable while the governor is active); requested_mode is restored after pressure clears.
+        bool wddm_governor_enabled = false;
+        bool wddm_governor_active = false;
+        double wddm_free_mib = -1.0;
+        std::uint32_t wddm_pool_shrinks = 0;
     };
     struct ExpertFreezePolicy {
         std::uint32_t freeze_after     = 4;
