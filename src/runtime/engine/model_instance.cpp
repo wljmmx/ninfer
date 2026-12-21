@@ -3306,11 +3306,12 @@ void apply_family_decode_defaults(EngineOptions& options,
             controller_recipe_variant_from_artifact(artifact.filename().string()));
         selection.kv_dtype = expert_profile_kv_name(options.kv_cache);
         selection.mode = controller_mode_name(controller_mode());
+        const bool recipe_applied = controller_recipe_enabled() &&
+                                    controller_recipe_startup().applied;
         if (std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE") == nullptr &&
             std::getenv("NINFER_EXPERT_PROFILE") == nullptr &&
             (selection.variant == "q4native" || selection.variant == "precision") &&
-            controller_recipe_enabled() &&
-            controller_recipe_startup().applied) {
+            recipe_applied) {
             set_env_default("NINFER_EXPERT_PROFILE_ADAPTIVE", "1");
         }
         selection.adaptive = std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE") != nullptr &&
@@ -3329,6 +3330,17 @@ void apply_family_decode_defaults(EngineOptions& options,
             profile = discover_expert_profile(artifact);
             selection.policy = "off";
             selection.reason = "NINFER_EXPERT_PROFILE_POLICY=off";
+        } else if ((policy_env == nullptr || *policy_env == '\0') && !recipe_applied) {
+            // Clean-env default without the applied controller recipe: keep the historical
+            // no-profile / dynamic-placement behaviour. The bucket route-profile policy is a
+            // controller-recipe default only: every static-seat profile (legacy, 4k-rk4v4,
+            // 4k-fp8) auto-selected here measured 138-141 tok/s on the canonical single-lane
+            // q4native bench, while profile-not-found dynamic placement measured 177 tok/s
+            // (docs section 246). An explicit NINFER_EXPERT_PROFILE_POLICY=auto still selects
+            // the profile, and the applied recipe keeps policy auto + adaptive with the
+            // task-11 hot sets (docs sections 238-244).
+            selection.policy = "dynamic";
+            selection.reason = "non-recipe default: dynamic placement (no auto profile)";
         } else {
             selection.policy =
                 policy_env != nullptr && *policy_env != '\0' ? policy_env : "auto";

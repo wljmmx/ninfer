@@ -10776,3 +10776,73 @@ WAVE_BARE=1/WAVE_MODEL=precision），env：`NINFER_EXPERT_PROFILE_ADAPTIVE=1`�
   active=false 已证实。release notes 按实际行为写。
 - **参考/未重跑**：Qwen4 T3、27B/Flash-Next smoke、precision C1 262k WDDM off/on 与 adaptive switch、三变体
   recipe 的完整长门禁引用 docs §217–219/§220/§223/§235/§243/§244 的既有日志；未做 full-262k loop 长测。
+
+## 246. 2026-12-21 20:2x–20:5x c1-decode：canonical bench decode 回归（old 184.8 → final2 145.3）根因 = clean-env 自动选中 static-seat route profile；fix：auto profile policy 只在 applied controller recipe 下生效 → canonical 恢复 177；gates golden、recipe 的 task-11 hist/adaptive 默认保留
+
+**结论**：final2 canonical short bench tg128 从 old release `184.80` 掉到 `145.29 / 144.47` 的根因不是 adaptive hot-set 默认、controller recipe、loop 或 WDDM，而是
+**q4native clean-env 启动时 `NINFER_EXPERT_PROFILE_POLICY=auto` 自动选中了 `profiles/` 的 static-seat route-hist profile**
+（final5 日志：`[defaults] ... profile R:\model\qwen4_35b_a3b_q4native\profiles\expert-profile-4k-fp8.bin`）。
+同一 post-reboot 窗口内：**任何 static-seat profile 的 canonical 单 lane decode 都只有 138–141 tok/s**（4k-fp8 138.2/141.4、legacy 141.2、4k-rk4v4 139.8、root 的 route-hist 139.1）；
+而 **profile not found → dynamic placement 是 177.0–177.3**（02:06 old release 184.8 时就是 `profile not found - dynamic placement`）。
+fix 只改 `src/runtime/engine/model_instance.cpp`（+14/−2，1 文件）：`NINFER_EXPERT_PROFILE_POLICY` 未显式设置**且 controller recipe 未 applied** 时，不再自动选 profile
+（`selection.policy="dynamic"`，profile 留空 → 不写 `NINFER_EXPERT_PROFILE` / `NINFER_HOST_STATIC_SEATS`，回到旧的 no-profile / dynamic placement）；
+显式 `NINFER_EXPERT_PROFILE`、显式 `NINFER_EXPERT_PROFILE_POLICY`、以及 `NINFER_CONTROLLER_RECIPE` applied 的路径（task-11 hist + adaptive）都不变。
+修复后 canonical clean = **176.75 ± 0.35 / 176.13 ± 1.01**（重复两次），24-id/PPL golden q4native+precision+e2 全过，recipe C8 hot_set 仍 `policy=auto, adaptive=true, profile=expert-profile-4k-rk4v4.bin, chunk=4096, EC=15300`；recipe+262k C8 8 lane 复测 wall 317.79 s、prefill 6725、decode mean 47.3 / Σ378.4（8/8）。
+
+### (1) 为什么是 profile 而不是 adaptive / recipe / loop
+
+- 时间线（`.temp/release_final/*_bench_*.log`，全部同一条 canonical 命令：
+  `ninfer_bench --weights <q4native> -p 4096 -n 128 --kv-dtype fp8 --max-ctx 8192 -r 3 --warmup 1`，clean env）：
+  - 02:06 old release：`profile not found - dynamic placement` → **185.32 / 184.80**（prefill 12.37k）；
+  - 11:49–13:27 final2/3/4：仍 `profile not found - dynamic placement`（profile 文件 17:09 才出现）→ **173.30–175.94**（prefill 11.3–11.8k，窗口略低）；
+  - 17:09 写入 `R:\model\qwen4_35b_a3b_q4native\expert-profile.bin`（= `q4_expert_profile_route.bin` = `profiles/expert-profile-4k-rk4v4.bin`, sha 40A63346…），17:17–17:28 写入 `profiles/*.bin`（4k-fp8 0B4BCDE7…、legacy = 旧 `.temp/qsa_stream/q4_expert_profile.bin` D50B58D5…）；
+  - 18:50 final5：`[defaults] ... profile ...profiles\expert-profile-4k-fp8.bin` → **131.55 / 145.29 / 144.47**（prefill 12.31–12.38k）。
+  时间与「自动选 profile」完全吻合；adaptive 只在 `NINFER_CONTROLLER_RECIPE=1 && applied` 才默认开（本 bench 不满足），controller recipe 在 262k Generation 以外不 apply，loop 也没加载。
+- post-reboot 受控（20:28 起，安静窗口，全部 bench_mutex，无其它 ninfer/nsys；`R:\infer-a3b-release-20261221` 的 old exe 当时仍在、之后被移走/删除）：
+  | arm | pp4096 | tg128 |
+  |---|---:|---:|
+  | old release exe clean（现选 root route-hist） | 11641.7 | 137.85 |
+  | final5 clean（4k-fp8） | 11491.3 | 138.22 / 141.39 |
+  | final5 POLICY=off（→ discover root route-hist） | 11699.8 | 139.06 |
+  | final5 显式 legacy | 11728.3 | 141.17 |
+  | final5 显式 4k-rk4v4 | 11607.8 | 139.82 |
+  | final5 FAMILY_DEFAULTS=0（连 family defaults 也关） | 8941.6 | 138.55 |
+  | **final5 --weights 指向无 profile 的同级硬链接目录**（`R:\_benchreg_tmp`，硬链接 .ninfer + .part-0001；日志 `profile not found - dynamic placement`） | 11698.5 / 11702.9 | **177.00 / 177.29** |
+  | 同上 + POLICY=off | 11705.0 | **177.22** |
+  ⇒ 恢复 177 的充要条件是 **family defaults 开 + 无 profile（dynamic placement）**；只要被自动选中任一 profile（即使 legacy）就掉到 138–141。
+  `FAMILY_DEFAULTS=0` 不是同一状态（它把 static placement/host tier 也关了，仍 138.55）。
+- 注：**重启后 old release exe 也没回到 184.8**（clean 137.85）；动态 placement 177.0 与 184.8 差 ~4 % 属窗口/构建漂移（post-reboot idle GPU 1731 MiB vs 之前 ~1 GiB），旧 exe 现已被移走无法再同窗复测。
+  修复前的 pre-reboot 窗口还有全局退化（old exe 94.5 等；`nvlddmkm` error 13/153 at 17:06）— 那是另一件事（已由重启清掉），不计入归因。
+
+### (2) 修复（`src/runtime/engine/model_instance.cpp`，`apply_family_decode_defaults`）
+
+```cpp
+const bool recipe_applied = controller_recipe_enabled() && controller_recipe_startup().applied;
+// adaptive 默认仍只在 recipe_applied 时 set_env_default("NINFER_EXPERT_PROFILE_ADAPTIVE","1")
+...
+} else if (policy_env != nullptr && std::strcmp(policy_env, "off") == 0) {
+    profile = discover_expert_profile(artifact);              // 显式 off 不变
+    selection.policy = "off";
+} else if ((policy_env == nullptr || *policy_env == '\0') && !recipe_applied) {
+    selection.policy = "dynamic";                             // 新：非 recipe 默认不选 profile
+    selection.reason = "non-recipe default: dynamic placement (no auto profile)";
+} else { /* 原 policy auto（profiles/ bucket-kv 选择）不变 */ }
+```
+- 显式 `NINFER_EXPERT_PROFILE=...` 最高优先（不变）；显式 `NINFER_EXPERT_PROFILE_POLICY=auto` 仍走原 profile 选择（修复后复测：选 4k-fp8 → tg128 139.23）；
+- `NINFER_EXPERT_PROFILE_POLICY=off` 仍走 `discover_expert_profile`（现在会找到 root route-hist 文件 → 139.06，显式 opt-out 语义不变）；
+- **applied recipe**（`NINFER_CONTROLLER_RECIPE=1` 且 q4native/precision 262k Generation）→ `recipe_applied=true` → 原 policy auto + adaptive 默认不变。
+- console 预设走显式 `NINFER_EXPERT_PROFILE=<repo>/.temp/qsa_stream/q4_expert_profile.bin`（legacy）不受影响。
+
+### (3) 修复后验证（20:34 build；HEAD 53a41705e + model_instance.cpp 未提交差）
+
+- exe sha256：`ninfer.exe` E38A1422…ED6DF13，`ninfer-serve.exe` 3B0D647F…B64FBB，`ninfer-perplexity.exe` 4BA761B0…C5D355，`ninfer_bench.exe` 4B8D9A1A…82C1D5。
+- **canonical clean（重复 2 次）**：pp4096 11707.7 / 11711.0；**tg128 176.75 ± 0.35 / 176.13 ± 1.01**；日志 `profile not found - dynamic placement`。耗时 9 s。
+- **gates（clean env）**：q4native 24-id `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`、PPL `overall 1441 0.161607 1.175399`；
+  precision 24-id `760 1156 369 30506 … 48 16451 19 12 18 20 33`、PPL `overall 1441 0.163670 1.177825`；e2 24-id `760 1156 369 30506 … 48 16451 19 12 18`、PPL `overall 1441 0.161579 1.175366` — 全部 = final2 golden。
+- **recipe 默认（C8，`NINFER_CONTROLLER_RECIPE=1` probe）**：`/control/state.recipe.hot_set` = `policy=auto, adaptive=true, bucket=4k, profile=R:\model\...\profiles\expert-profile-4k-rk4v4.bin, key=q4native/4k/rk4v4/auto/...`，`chunk=4096, EC=15300, slots=49152, state8, allow_big=1, keep_tail=0, quantum=8, auto_safe=false` → **task-11 hist/adaptive 默认保留**。
+- **recipe + 262k C8（8 lane，875000 chars，max_new 64，`--cuda-graph`，chunk 4096/EC15300/Q8）**：wall **317.79 s**，8/8 ok，prefill mean **6725**（6650–6790），TTFT 269.2–317.1 s，decode mean **47.30**（min 27.3 / max 113.4，Σ**378.4**，64/63 norm 48.05）；0 `host 0.0%`、0 cudaError/illegal/CUDA_CHECK、free_after 538.3。
+  对比：§184 env-injected legacy profile + chunk4096/EC15300 = 324.4 s / 6625 / 31.4（Σ251.1）；matrix chunk2048 = 341.33 s / 6300 / 32.1（Σ256.7）→ hist profile 的 decode 高值仍在并且总吞吐更好。
+  **Caveat**：post-reboot idle GPU 1731 MiB，recipe C8 startup `free_after_mib` 只有 538–709（< `NINFER_MIN_FREE_AFTER_MIB=600` warn），**WDDM governor 会自动 enter（concurrency 8→1）**；这根 262k C8 wave 因此显式加了 `NINFER_WDDM_GOVERNOR=0` 才拿到并发 decode。这是 post-reboot 空闲显存基线偏移的问题（final2 时 C8 auto free_after 1001），不是本 fix 引入；release 前建议复核 free 显存 / 或继续观察。
+- 未另跑：4k C8/C4 短程 wave；`NINFER_CONTROLLER_RECIPE=1` 的 canonical bench（bench 不满足 recipe 条件 → 仍 dynamic 177，未单测）；q4native adaptive 实测 switch（沿用 §243/§244）。
+  证据：`.temp/bench-regress/`（`post_*`、`fix_*`、`postfix_recipe_state_c8.{json,err}`、`postfix_c8_262k_recipe.*`、`fix_gate_*`、`STATE_PREREBOOT.md`）。
+- **限制/待办**：old release 目录 `R:\infer-a3b-release-20261221\infer_bench.exe` 已不存在（其它文件仍在；损坏/清理原因另报，未擅自恢复）。final2 release 保持 frozen 未改。
