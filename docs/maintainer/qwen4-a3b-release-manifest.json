@@ -1,7 +1,7 @@
 {
   "product": "ninfer (Strata port, Qwen4-35B-A3B)",
   "target": "Windows x86_64, CUDA sm_89 (RTX 4090 24 GB)",
-  "builtUtc": "2026-12-20T18:05:12.5175288Z",
+  "builtUtc": "2026-12-21T10:47:59.9291637Z",
   "programs": [
     "ninfer.exe",
     "ninfer-serve.exe",
@@ -85,14 +85,15 @@
   ],
   "notes": [
     "no environment variables are needed for the default paths; the controller recipe is opt-in",
-    "NINFER_CONTROLLER_RECIPE=1 selects the measured q4native 262k recipe per mode (auto/performance/stable) and lane count; explicit NINFER_* env wins; set NINFER_EXPERT_PROFILE=profiles\\q4_expert_profile.bin; live mode switch via POST /control/mode; /control/state.recipe reports the applied profile, auto_safe, prefill_chunk and restart_required",
-    "loop T=2 local prefix reuse is supported and gated 43/43 for C1/C2/C4/C8; C8 loop uses KEEP_TAIL_CAPTURE=1 automatically when the loop runtime is requested; only T=2 tested, T>2 untested, external LMCache/tier T>=2 restore is a safe miss",
-    "NINFER_TIER_PLE=1 enables the PLE/QSA sidecar tier/LMCache restore path (C1/C2 262k roundtrip); default off",
-    "WDDM free-memory auto-safe is active in the recipe (startup free_gpu thresholds); 600 MiB warn guard remains",
-    "known limits, gates and measured numbers: docs\\release-notes.md; previous release R:\\infer-a3b-release-20261217 kept"
+    "NINFER_CONTROLLER_RECIPE=1 selects the variant-aware measured Qwen4 recipe per mode (auto/performance/stable) and lane count; explicit NINFER_* env wins; live mode switch via POST /control/mode; /control/state.recipe reports applied profile, hot_set, auto_safe, prefill_chunk, loop flags and restart_required",
+    "task-11 adaptive hot-set is default for q4native+precision when the recipe applies and no explicit NINFER_EXPERT_PROFILE is set; set NINFER_EXPERT_PROFILE / NINFER_EXPERT_PROFILE_ADAPTIVE=0 / NINFER_EXPERT_PROFILE_POLICY=off to opt out; per-variant context-bucket + KV-dtype profiles live in each artifact profiles/ directory; precision adaptive adds only a tiny D2H+sync per decode layer while enabled",
+    "WDDM runtime governor is enabled by default under the recipe (NINFER_WDDM_GOVERNOR=0 opts out) for all variants including loaded loop runtime; loop pressure keeps effective mode/concurrency and uses loop-safe cache invalidation/cold recompute; pool shrink is one-way until restart; startup auto-safe remains",
+    "loop: runtime multi-T console/auto (off/auto/t2..t8; T>8 rejected); Qwen4 dual-coda T2/T3 only; Qwen3.8-27B dense non-HC loop T2/T4/T8 C1-C4 (C8 untested); Flash-Next qwen4_exp hc4 T2/T4/T8 C1 max-context 8192; no golden for 27B/FlashNext; multi-outcome accepted; external tier/LMCache T2 C1/C2 + T3 C1; NINFER_TIER_PLE default-on in recipe only",
+    "Flash-Next IQ3 full artifact (text+vision+mtp+dflash2) verified; native Path A full artifact complete but perf-negative (host capacity); Path B NINFER_GGML_GROUPED_IQINT8=1 opt-in default off (+2-4% end-to-end only, not bit-exact)",
+    "known limits, final gates and measured numbers: docs\\release-notes.md; prior releases R:\\infer-a3b-release-20261221 and ...-20261217 kept"
   ],
-  "commit": "6fcc0b89fd9eaa46b14f159faffc8837506dc047",
-  "release": "2026-12-21",
+  "commit": "2d5e62586aba3f2477bb48c95d70df8a6fa0abc2",
+  "release": "2026-12-21-final2",
   "expertProfile": {
     "path": "profiles\\q4_expert_profile.bin",
     "bytes": 122880,
