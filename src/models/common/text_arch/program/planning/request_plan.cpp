@@ -268,7 +268,16 @@ RequestBasePlan ProgramImpl::plan_request(PreparedPromptData&& prompt,
         // chunk crossing it runs single-lane. C1 (merge not enabled) is unaffected.
         const bool keep_tail_capture = [] {
             const char* value = std::getenv("NINFER_PREFILL_KEEP_TAIL_CAPTURE");
-            return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+            if (value != nullptr && *value != '\0') {
+                return std::strcmp(value, "0") != 0;
+            }
+            // A loaded loop runtime needs its prompt-frontier checkpoint to survive merged
+            // prefill: otherwise the near-tail capture that a multi-lane C2/C4 policy folds away
+            // leaves every repeat a cold prefill, and the repeated loop state/KV allocations can
+            // exhaust the runtime (27B C2 T4: "bad allocation" on the third T4 request).
+            const auto& adapter = ninfer::loop::loop_adapter();
+            return adapter.loaded() && !ninfer::loop::loop_adapter_bypass() &&
+                   adapter.active_passes >= 2;
         }();
         if (merging && !keep_tail_capture) {
             const auto before = base->capture_groups.size();

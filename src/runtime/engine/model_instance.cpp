@@ -2774,6 +2774,19 @@ void apply_family_decode_defaults(EngineOptions& options,
     if (const char* off = std::getenv("NINFER_FAMILY_DEFAULTS"); off != nullptr && off[0] == '0') {
         return;
     }
+    // A loaded loop runtime multiplies every Device StateImage by its planned pass capacity. For
+    // dense models without expert banks (Qwen3.8-27B: 153,954,304 B per image) the Auto default of
+    // four snapshot images made C4 T4 request 5.24 GB against 4.90 GB available and fail startup.
+    // One physical image keeps the active row resident and moves idle/checkpoint replicas through
+    // the Host arena; this runs before the Qwen4-only family defaults and any explicit env wins.
+    if (options.max_concurrency > 1 && !ggml_expert_banks &&
+        std::getenv("NINFER_STATE_IMAGE_DEVICE_SLOTS") == nullptr) {
+        const char* loop_path = std::getenv("NINFER_LOOP_ADAPTER");
+        if (loop_path != nullptr && *loop_path != '\0' &&
+            std::getenv("NINFER_LOOP_EXPERIMENT") != nullptr) {
+            set_env_default("NINFER_STATE_IMAGE_DEVICE_SLOTS", "1");
+        }
+    }
     const auto family = text.architecture;
     if (family != models::Architecture::Qwen4Exp && family != models::Architecture::Qwen4_35B) { return; }
     if (per_expert_objects) {
