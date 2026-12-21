@@ -2653,7 +2653,12 @@ public:
     // invalidated, the tier is repivoted and (q4native) recaptured. No live request is touched.
     void apply_adaptive_hot_set_at_idle() {
         if (!ninfer::expert_route_adaptive_enabled()) return;
-        if (adaptive_prompt_tokens_.load(std::memory_order_acquire) == 0) return;
+        const auto adaptive_selection = ninfer::expert_profile_selection();
+        const bool seeded_startup = adaptive_selection.phase == "profiled" &&
+                                    adaptive_selection.policy == "auto-seed";
+        if (adaptive_prompt_tokens_.load(std::memory_order_acquire) == 0 && !seeded_startup) {
+            return;
+        }
         std::lock_guard serialize(resize_mutex_);
         std::unique_lock execution(execution_mutex_, std::defer_lock);
         if (!execution.try_lock_for(std::chrono::milliseconds(80))) return;
@@ -2662,7 +2667,10 @@ public:
         if (!verdict.idle || !instance_.program) return;
         device_.synchronize();
         const auto tokens = adaptive_prompt_tokens_.load(std::memory_order_acquire);
-        const std::string bucket(expert_profile_bucket_name(tokens));
+        const std::string bucket =
+            tokens != 0 ? std::string(expert_profile_bucket_name(tokens))
+                        : adaptive_selection.bucket.empty() ? std::string("4k")
+                                                            : adaptive_selection.bucket;
         const auto now_ms = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch())

@@ -2879,6 +2879,24 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
     // decode pivot sees the old complement count and refuses on every request (precision dynamic
     // bootstrap, docs 255).
     if (selection.phase == "profiled" && host.static_seats() &&
+        adaptive_profile_rows_.size() != static_cast<std::size_t>(banks) * experts &&
+        selection.profile.size() > 4 &&
+        selection.profile.compare(selection.profile.size() - 4, 4, ".bin") == 0) {
+        // Seeded startup profile: materialize its scores so geometry reconciliation and later
+        // monitor/rebuild use the same adaptive state as a learned profile.
+        if (std::FILE* file = std::fopen(selection.profile.c_str(), "rb")) {
+            std::fseek(file, 0, SEEK_END);
+            const auto bytes = static_cast<std::size_t>(std::ftell(file));
+            std::fseek(file, 0, SEEK_SET);
+            std::vector<float> rows(bytes / sizeof(float));
+            if (!rows.empty() &&
+                std::fread(rows.data(), sizeof(float), rows.size(), file) == rows.size()) {
+                adaptive_profile_rows_ = std::move(rows);
+            }
+            std::fclose(file);
+        }
+    }
+    if (selection.phase == "profiled" && host.static_seats() &&
         adaptive_profile_rows_.size() == static_cast<std::size_t>(banks) * experts) {
         bool geometry_changed = false;
         for (std::uint32_t b = 0; b < banks; ++b) {
@@ -3163,6 +3181,7 @@ double ModelInstance::adaptive_pool_floor_mib() const noexcept {
     const auto selection = ninfer::expert_profile_selection();
     if (!selection.adaptive || selection.variant != "precision") return 0.0;
     const auto& host = *expert_host_residency;
+    const double current_mb = static_cast<double>(expert_pool_capacity() >> 20);
     const std::uint32_t banks = host.static_profile_bank_count();
     const std::uint32_t count = host.static_profile_expert_count(0);
     if (banks == 0 || count == 0) return 0.0;
@@ -3172,7 +3191,6 @@ double ModelInstance::adaptive_pool_floor_mib() const noexcept {
     // nominal window boundary, after which the next governor pass must not shrink any further.
     const std::uint32_t need_held = count - window_per_bank + 2;
     const std::uint32_t current_held = expert_cache->resident_capacity(0);
-    const double current_mb = static_cast<double>(expert_pool_capacity() >> 20);
     if (current_held <= need_held) return current_mb;
     return current_mb * static_cast<double>(need_held) /
            static_cast<double>(current_held);
@@ -3712,7 +3730,8 @@ void apply_family_decode_defaults(EngineOptions& options,
             selection.policy = "off";
             selection.phase = "fixed";
             selection.reason = "NINFER_EXPERT_PROFILE_POLICY=off";
-        } else if (policy_env == nullptr || *policy_env == '\0') {
+        } else if ((policy_env == nullptr || *policy_env == '\0') &&
+                   selection.variant != "precision") {
             // Default controller state machine: bootstrap in dynamic placement (no static-seat
             // profile file), learn from actual decode route counts, then enable static seats at an
             // idle boundary. This keeps canonical clean-env decode at dynamic ~177 tok/s and does
@@ -3791,6 +3810,26 @@ void apply_family_decode_defaults(EngineOptions& options,
                 }
             }
             selection.phase = profile.empty() ? "fallback_dynamic" : "profiled";
+            if (policy_env == nullptr || *policy_env == '\0') {
+                const bool precision_seed = selection.variant == "precision";
+                if (precision_seed) {
+                    // Only a real profiles/ candidate is a controller seed; don't use the zero
+                    // root fallback/discovery as a precision seed.
+                    const bool from_policy_dir =
+                        selection.reason.rfind("policy candidate", 0) == 0;
+                    if (from_policy_dir && !profile.empty()) {
+                        selection.policy = "auto-seed";
+                        selection.phase = "profiled";
+                        selection.reason = "controller precision seed: " + selection.reason;
+                    } else {
+                        profile.clear();
+                        selection.policy = "dynamic";
+                        selection.phase = "bootstrap";
+                        selection.reason = "precision seed unavailable; dynamic bootstrap placement";
+                        selection.fallback = false;
+                    }
+                }
+            }
         }
         selection.profile = profile;
         selection.key = selection.variant + "/" + selection.bucket + "/" +
