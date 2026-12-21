@@ -29,10 +29,49 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace ninfer {
+
+// The three Qwen4-35B-A3B encodings are different model contracts. The q4native 262k recipe was
+// measured on the fused resident-expert artifact and must not be copied onto precision
+// (K-quant/GGML host-leg) or native e2 (per-expert streamed host complement) artifacts.
+enum class ControllerRecipeVariant {
+    Unknown = 0,
+    Q4Native,
+    Precision,
+    NativeE2,
+};
+
+[[nodiscard]] inline const char* controller_recipe_variant_name(
+    ControllerRecipeVariant variant) noexcept {
+    switch (variant) {
+    case ControllerRecipeVariant::Q4Native: return "q4native";
+    case ControllerRecipeVariant::Precision: return "precision";
+    case ControllerRecipeVariant::NativeE2: return "e2";
+    default: return "unknown";
+    }
+}
+
+[[nodiscard]] inline ControllerRecipeVariant controller_recipe_variant_from_artifact(
+    std::string_view artifact_name) noexcept {
+    std::string lower(artifact_name);
+    for (char& ch : lower) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    if (lower.find("qwen4_35b_a3b") == std::string::npos) {
+        return ControllerRecipeVariant::Unknown;
+    }
+    if (lower.find("q4native") != std::string::npos) {
+        return ControllerRecipeVariant::Q4Native;
+    }
+    if (lower.find("_e2") != std::string::npos) {
+        return ControllerRecipeVariant::NativeE2;
+    }
+    return ControllerRecipeVariant::Precision;
+}
 
 [[nodiscard]] inline bool controller_recipe_enabled() noexcept {
     const char* value = std::getenv("NINFER_CONTROLLER_RECIPE");
@@ -51,6 +90,8 @@ namespace ninfer {
 struct ControllerRecipeProfile {
     bool supported = false;
     const char* name = "q4native-262k-unsupported";
+    ControllerRecipeVariant variant = ControllerRecipeVariant::Q4Native;
+    const char* family_policy = "q4native-resident-262k";
     ControllerMode mode = ControllerMode::Auto;
     std::uint32_t concurrency = 0;
     std::uint32_t qsa_stream_slots = 0;
@@ -78,6 +119,32 @@ struct ControllerRecipeProfile {
     }
 }
 
+[[nodiscard]] inline const char* controller_recipe_name_for(
+    ControllerRecipeVariant variant, std::uint32_t concurrency) noexcept {
+    if (variant == ControllerRecipeVariant::Q4Native) {
+        return controller_recipe_name(concurrency);
+    }
+    switch (concurrency) {
+    case 1:
+        return variant == ControllerRecipeVariant::Precision
+                   ? "qwen4-precision-262k-c1"
+                   : "qwen4-e2-262k-c1";
+    case 2:
+        return variant == ControllerRecipeVariant::Precision
+                   ? "qwen4-precision-262k-c2"
+                   : "qwen4-e2-262k-c2";
+    case 4:
+        return variant == ControllerRecipeVariant::Precision
+                   ? "qwen4-precision-262k-c4"
+                   : "qwen4-e2-262k-c4";
+    case 8:
+        return variant == ControllerRecipeVariant::Precision
+                   ? "qwen4-precision-262k-c8"
+                   : "qwen4-e2-262k-c8";
+    default: return "qwen4-unsupported";
+    }
+}
+
 // Profiles (measured evidence: docs section 163/166/176/182/183/184/187 and .temp/c1-decode/REPORT.md):
 //   auto        the current tuned recipe for the lane count. C1/C2: slots65536 / EC16000 / state1|2;
 //               C4: slots49152 / EC16000 / state4 (free 734.4 MiB, prefill 7170 in section 184);
@@ -91,12 +158,63 @@ struct ControllerRecipeProfile {
 //               ALLOW_BIG), bounded host-tier window via the stable qsa_host_tier policy, and
 //               Q=1 fairness. These values are conservative, not a separately benchmarked recipe.
 [[nodiscard]] inline ControllerRecipeProfile
+controller_recipe_profile_for(ControllerRecipeVariant variant, ControllerMode mode,
+                              std::uint32_t concurrency);
+
+[[nodiscard]] inline ControllerRecipeProfile
 controller_recipe_profile(ControllerMode mode, std::uint32_t concurrency) {
+    return controller_recipe_profile_for(ControllerRecipeVariant::Q4Native, mode, concurrency);
+}
+
+// Precision (K-quant experts, GGML host-leg prefill) and native e2 (per-expert streaming with a
+// host complement) keep the family defaults that were measured for those encodings: no
+// q4native-specific expert-cache/QSA-stream/host-arena/state-image values are written. The recipe
+// owns only the scheduling/capture/chunk choices common to the controller contract. Native e2 is
+// explicit long-context use (not the default long-context route); it keeps the measured chunk
+// 4096 for every mode.
+[[nodiscard]] inline ControllerRecipeProfile
+controller_recipe_profile_for(ControllerRecipeVariant variant, ControllerMode mode,
+                              std::uint32_t concurrency) {
     ControllerRecipeProfile profile;
+    profile.variant = variant;
     profile.mode = mode;
     profile.concurrency = concurrency;
-    profile.name = controller_recipe_name(concurrency);
+    profile.name = controller_recipe_name_for(variant, concurrency);
     if (concurrency != 1 && concurrency != 2 && concurrency != 4 && concurrency != 8) {
+        return profile;
+    }
+    if (variant == ControllerRecipeVariant::Unknown) {
+        return profile;
+    }
+    if (variant == ControllerRecipeVariant::Precision ||
+        variant == ControllerRecipeVariant::NativeE2) {
+        profile.supported = true;
+        profile.family_policy = variant == ControllerRecipeVariant::Precision
+                                    ? "precision-kquant-ggml-host-leg"
+                                    : "native-e2-per-expert-streamed";
+        profile.token_fast = false;
+        profile.allow_big_prefill_chunk = false;
+        profile.qsa_stream_slots = 0; // family default: precision host-leg / e2 legacy paged QSA
+        profile.expert_cache_mb = 0;   // family/planner default; never the q4native EC value
+        profile.state_image_slots = 0; // family/controller residency default
+        switch (mode) {
+        case ControllerMode::Stable:
+            profile.prefill_chunk =
+                variant == ControllerRecipeVariant::NativeE2 ? 4096U : 2048U;
+            profile.lane_quantum = 1;
+            profile.keep_tail_capture = true;
+            break;
+        case ControllerMode::Performance:
+            profile.prefill_chunk = 4096U;
+            profile.lane_quantum = concurrency >= 2 ? 8U : 1U;
+            profile.keep_tail_capture = false;
+            break;
+        case ControllerMode::Auto:
+            profile.prefill_chunk = 4096U;
+            profile.lane_quantum = concurrency >= 2 ? 8U : 1U;
+            profile.keep_tail_capture = true;
+            break;
+        }
         return profile;
     }
     profile.supported = true;
@@ -178,6 +296,16 @@ controller_recipe_env_defaults(const ControllerRecipeProfile& profile) {
         out.emplace_back(name, value);
     };
 
+    if (profile.variant == ControllerRecipeVariant::Precision ||
+        profile.variant == ControllerRecipeVariant::NativeE2) {
+        // Do NOT emit q4native tuning here: precision's GGML host-leg resident defaults and e2's
+        // per-expert streaming/legacy-paged-QSA family defaults own their own memory geometry.
+        // Only the controller-owned admission cap and capture policy travel with the recipe.
+        add("NINFER_CONTROLLER_ACTIVE_CONCURRENCY", c);
+        add("NINFER_PREFILL_KEEP_TAIL_CAPTURE", profile.keep_tail_capture ? "1" : "0");
+        return out;
+    }
+
     // Memory / layout choices (startup-scoped).
     add("NINFER_EXPERT_CACHE_MB", std::to_string(profile.expert_cache_mb));
     add("NINFER_QSA_STREAM_SLOTS", std::to_string(profile.qsa_stream_slots));
@@ -234,6 +362,8 @@ controller_recipe_env_defaults(const ControllerRecipeProfile& profile) {
 
 struct ControllerRecipeStartup {
     bool applied = false;
+    bool recognized = false;
+    ControllerRecipeVariant variant = ControllerRecipeVariant::Unknown;
     ControllerMode mode = ControllerMode::Auto;
     std::uint32_t concurrency = 0;
     std::uint32_t max_context = 0;
@@ -294,8 +424,26 @@ inline std::atomic<bool>& loop_runtime_cell() {
     static std::atomic<bool> value{false};
     return value;
 }
+inline std::atomic<int>& variant_cell() {
+    static std::atomic<int> value{static_cast<int>(ControllerRecipeVariant::Unknown)};
+    return value;
+}
+inline std::atomic<bool>& recognized_cell() {
+    static std::atomic<bool> value{false};
+    return value;
+}
 
 } // namespace controller_recipe_detail
+
+// Records the artifact variant even when the scene is not eligible for recipe defaults (e.g. a
+// short-context precision/e2 smoke). /control/state.recipe can then report "recognized variant
+// but not applied" instead of pretending the artifact is unknown.
+inline void controller_recipe_note_variant(ControllerRecipeVariant variant) noexcept {
+    controller_recipe_detail::variant_cell().store(static_cast<int>(variant),
+                                                   std::memory_order_relaxed);
+    controller_recipe_detail::recognized_cell().store(
+        variant != ControllerRecipeVariant::Unknown, std::memory_order_release);
+}
 
 // Recorded once by normalize_engine_options for a supported scene. The atomics let the HTTP
 // control plane read the startup half without racing the engine's construction thread.
@@ -319,12 +467,22 @@ inline void controller_recipe_mark_applied(ControllerMode mode, std::uint32_t co
         applied != nullptr && applied->auto_safe, std::memory_order_relaxed);
     controller_recipe_detail::loop_runtime_cell().store(
         applied != nullptr && applied->loop_runtime_requested, std::memory_order_relaxed);
+    const ControllerRecipeVariant variant =
+        applied != nullptr ? applied->variant : ControllerRecipeVariant::Q4Native;
+    controller_recipe_detail::variant_cell().store(static_cast<int>(variant),
+                                                   std::memory_order_relaxed);
+    controller_recipe_detail::recognized_cell().store(
+        variant != ControllerRecipeVariant::Unknown, std::memory_order_release);
     controller_recipe_detail::applied_cell().store(true, std::memory_order_release);
 }
 
 [[nodiscard]] inline ControllerRecipeStartup controller_recipe_startup() noexcept {
     ControllerRecipeStartup out;
     out.applied = controller_recipe_detail::applied_cell().load(std::memory_order_acquire);
+    out.variant = static_cast<ControllerRecipeVariant>(
+        controller_recipe_detail::variant_cell().load(std::memory_order_relaxed));
+    out.recognized =
+        controller_recipe_detail::recognized_cell().load(std::memory_order_acquire);
     if (!out.applied) return out;
     out.mode = static_cast<ControllerMode>(
         controller_recipe_detail::mode_cell().load(std::memory_order_relaxed));
@@ -350,7 +508,8 @@ inline void controller_recipe_mark_applied(ControllerMode mode, std::uint32_t co
 // /control/state.recipe so startup_env_defaults/restart_required describe what really ran.
 [[nodiscard]] inline ControllerRecipeProfile
 controller_recipe_startup_profile(const ControllerRecipeStartup& startup) noexcept {
-    ControllerRecipeProfile profile = controller_recipe_profile(startup.mode, startup.concurrency);
+    ControllerRecipeProfile profile =
+        controller_recipe_profile_for(startup.variant, startup.mode, startup.concurrency);
     if (startup.prefill_chunk != 0) {
         profile.prefill_chunk = startup.prefill_chunk;
         profile.expert_cache_mb = startup.expert_cache_mb;
@@ -370,7 +529,8 @@ controller_recipe_startup_profile(const ControllerRecipeStartup& startup) noexce
     if (!controller_recipe_enabled()) return 0;
     const auto startup = controller_recipe_startup();
     if (!startup.applied) return 0;
-    const auto profile = controller_recipe_profile(controller_mode(), startup.concurrency);
+    const auto profile =
+        controller_recipe_profile_for(startup.variant, controller_mode(), startup.concurrency);
     return profile.supported ? profile.lane_quantum : 0;
 }
 

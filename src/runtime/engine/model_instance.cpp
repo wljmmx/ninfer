@@ -2337,18 +2337,22 @@ void apply_controller_recipe_defaults(EngineOptions& options) {
         if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
     }
     const auto mode = ninfer::controller_mode();
+    const auto variant =
+        ninfer::controller_recipe_variant_from_artifact(artifact_name);
+    ninfer::controller_recipe_note_variant(variant);
     auto profile =
-        ninfer::controller_recipe_profile(mode, options.max_concurrency);
+        ninfer::controller_recipe_profile_for(variant, mode, options.max_concurrency);
     const bool eligible =
         options.purpose == EnginePurpose::Generation && options.max_context == 262144U &&
-        profile.supported && artifact_name.find("q4native") != std::string::npos &&
+        profile.supported && variant != ninfer::ControllerRecipeVariant::Unknown &&
         (std::getenv("NINFER_FAMILY_DEFAULTS") == nullptr ||
          std::strcmp(std::getenv("NINFER_FAMILY_DEFAULTS"), "0") != 0);
     if (!eligible) {
         std::fprintf(stderr,
-                     "[recipe] NINFER_CONTROLLER_RECIPE=1 ignored for mode=%s C=%u context=%u "
-                     "purpose=%d artifact=%s (requires q4native 262k generation, C in 1/2/4/8, "
-                     "NINFER_FAMILY_DEFAULTS!=0)\n",
+                     "[recipe] NINFER_CONTROLLER_RECIPE=1 ignored for variant=%s mode=%s C=%u "
+                     "context=%u purpose=%d artifact=%s (requires q4native/precision/e2 262k "
+                     "generation, C in 1/2/4/8, NINFER_FAMILY_DEFAULTS!=0)\n",
+                     ninfer::controller_recipe_variant_name(variant),
                      ninfer::controller_mode_name(mode), options.max_concurrency,
                      options.max_context, static_cast<int>(options.purpose),
                      artifact_name.c_str());
@@ -2368,7 +2372,7 @@ void apply_controller_recipe_defaults(EngineOptions& options) {
         value != nullptr && *value != '\0' && std::strcmp(value, "0") == 0) {
         auto_safe = false;
     }
-    if (auto_safe) {
+    if (auto_safe && variant == ninfer::ControllerRecipeVariant::Q4Native) {
         const auto mib_env = [](const char* name, double fallback) {
             const char* text = std::getenv(name);
             if (text == nullptr || *text == '\0') return fallback;
@@ -2434,9 +2438,10 @@ void apply_controller_recipe_defaults(EngineOptions& options) {
                                            &profile);
 
     std::fprintf(stderr,
-                 "[recipe] mode=%s C=%u context=%u profile=%s: %zu env defaults (explicit env wins) "
-                 "chunk=%u EC=%uMiB slots=%u state_images=%u allow_big=%d keep_tail=%d "
-                 "live_quantum=%u\n",
+                 "[recipe] variant=%s family_policy=%s mode=%s C=%u context=%u profile=%s: %zu "
+                 "env defaults (explicit env wins) chunk=%u EC=%uMiB slots=%u state_images=%u "
+                 "allow_big=%d keep_tail=%d live_quantum=%u\n",
+                 ninfer::controller_recipe_variant_name(variant), profile.family_policy,
                  ninfer::controller_mode_name(mode), options.max_concurrency, options.max_context,
                  profile.name, env_defaults.size(), options.prefill_chunk,
                  profile.expert_cache_mb, profile.qsa_stream_slots, profile.state_image_slots,
@@ -3428,6 +3433,46 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         const std::size_t loop_budget =
             loop_free_bytes > loop_auto_headroom ? loop_free_bytes - loop_auto_headroom : 0;
         constexpr std::size_t kLoopCapacitySlack = 128ULL << 20;
+        // Runtime WDDM control prioritises free-memory headroom. A capacity that only just fits
+        // startup (Qwen4 C4 cap3 leaves ~500 MiB vs WDDM low=700 MiB) would enter pressure and
+        // trigger a runtime pool shrink for a few hundred MiB; choosing the next lower capacity
+        // before load is cheaper and keeps T2/T3 semantics deterministic (observed cap3->2 frees
+        // ~400 MiB, C4 T1/T2 outputs unchanged). Require projected post-startup free >= low+64MiB;
+        // never reduce below 2. Explicit WDDM opt-out disables this margin.
+        double wddm_low_mib = 700.0;
+        const char* loop_margin_env = std::getenv("NINFER_LOOP_AUTOFIT_MARGIN");
+        const bool loop_wddm_on =
+            ninfer::controller_wddm_governor_enabled() &&
+            !(loop_margin_env != nullptr && loop_margin_env[0] == '0' &&
+              loop_margin_env[1] == '\0');
+        if (const char* low_text = std::getenv("NINFER_WDDM_GOVERNOR_LOW_MIB");
+            low_text != nullptr && *low_text != '\0') {
+            const double parsed = std::atof(low_text);
+            if (parsed > 0.0) wddm_low_mib = parsed;
+        }
+        const std::size_t loop_low_water =
+            loop_wddm_on
+                ? static_cast<std::size_t>((wddm_low_mib + 64.0) * 1048576.0)
+                : 0U;
+        // Startup measurement notes (C4 clean, 2026-12-21): before the pools the planner sees
+        // ~19 GiB free; the recipe already reserves a ~16 GiB expert pool and the KV/StateImage
+        // plan ~1.9 GiB, leaving ~1.1 GiB at startup and ~0.5 GiB after warmup (WDDM low=700).
+        // Predict the post-startup free by subtracting the explicit expert-pool reservation too,
+        // plus 512 MiB of warmup/scratch drain; without these the minimum-KV-only prediction was
+        // ~17 GiB and never reduced C4 cap3. options.expert_cache_bytes is in bytes (MiB<<20) and
+        // kExpertCacheAuto is a sentinel, excluded here.
+        // Measured on Qwen4 C4: free at this planning point 20.7 GiB -> post-startup 1.14 GiB
+        // (unaccounted runtime/QSA/PLE/state allocations ~0.87 GiB beyond the expert pool + KV
+        // reservation) -> post-warmup/request WDDM sample ~0.45 GiB (another ~0.68 GiB). The
+        // 1344 MiB total safety offset is that observed startup+warmup drain (total threshold
+        // low+64+1344); cap3 predicted 2.01 GiB fails, cap2 predicted ~2.38 GiB passes and sits
+        // at ~0.92 GiB observed free, above WDDM low=700.
+        constexpr std::size_t kLoopWarmupSlack = 1344ULL << 20;
+        const std::size_t loop_expert_pool_bytes =
+            options.expert_cache_bytes != 0 &&
+                    options.expert_cache_bytes != std::numeric_limits<std::size_t>::max()
+                ? options.expert_cache_bytes
+                : 0U;
         const std::uint32_t loop_logical_slots = static_cast<std::uint32_t>(
             std::min<std::uint64_t>(
                 static_cast<std::uint64_t>(options.max_concurrency) +
@@ -3442,11 +3487,38 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
             if (cap <= 2) { break; }
             const std::size_t minimum =
                 planner.capacity_curve().minimum_device_reservation_bytes;
-            if (loop_budget != 0 && minimum + kLoopCapacitySlack <= loop_budget) { break; }
+            const bool startup_fits =
+                loop_budget != 0 && minimum + kLoopCapacitySlack <= loop_budget;
+            // Predict free memory after the automatic KV solve, not the minimum startup bill:
+            // auto KV fills up to the budget, so post-plan free is free - min(max_kv_reservation,
+            // budget). This is what catches Qwen4 C4 cap3 (~500 MiB left vs WDDM low=700) before
+            // the runtime governor would have to shrink the pool. The reservation at maximum KV
+            // pages includes this capacity's loop KV/StateImage mirror multiplier.
+            const auto& kv_curve = planner.capacity_curve();
+            const std::size_t kv_max_reservation =
+                kv_curve.reservation_bytes(kv_curve.maximum_main_page_groups);
+            const std::size_t predicted_used =
+                loop_budget != 0 ? std::min(kv_max_reservation, loop_budget) : 0;
+            const std::size_t predicted_free =
+                loop_free_bytes > predicted_used + loop_expert_pool_bytes
+                    ? loop_free_bytes - predicted_used - loop_expert_pool_bytes
+                    : 0;
+            std::fprintf(stderr,
+                         "[loop] auto capacity check: cap=%d free=%zu budget=%zu headroom=%zu "
+                         "min=%zu kv_max_reservation=%zu expert_pool=%zu predicted_free=%zu "
+                         "low_water=%zu warmup_slack=%zu wddm_margin=%d\n",
+                         cap, loop_free_bytes, loop_budget, loop_auto_headroom, minimum,
+                         kv_max_reservation, loop_expert_pool_bytes, predicted_free,
+                         loop_low_water, kLoopWarmupSlack, loop_wddm_on ? 1 : 0);
+            std::fflush(stderr);
+            const bool low_water_ok =
+                loop_low_water == 0 ||
+                predicted_free >= loop_low_water + kLoopWarmupSlack;
+            if (startup_fits && low_water_ok) { break; }
             const std::size_t per_pass =
                 loop_image_bytes * static_cast<std::size_t>(loop_base_slots);
             int next = cap;
-            if (per_pass != 0 && loop_budget != 0) {
+            if (!startup_fits && per_pass != 0 && loop_budget != 0) {
                 const std::size_t over =
                     minimum + kLoopCapacitySlack > loop_budget
                         ? minimum + kLoopCapacitySlack - loop_budget
@@ -3472,11 +3544,13 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
                     auto_err.empty() ? "loop: auto capacity reload failed" : auto_err);
             }
             std::fprintf(stderr,
-                         "[loop] auto capacity: lanes=%u base_state_slots=%u image_bytes=%zu "
-                         "available=%zu headroom=%zu min_at_T%d=%zu -> T=%d (default=%d)\n",
-                         options.max_concurrency, loop_base_slots, loop_image_bytes,
-                         loop_free_bytes, loop_auto_headroom, cap, minimum, next,
-                         startup_default);
+                 "[loop] auto capacity: lanes=%u base_state_slots=%u image_bytes=%zu "
+                 "available=%zu headroom=%zu min_at_T%d=%zu projected_free=%zu low_water=%zu "
+                 "wddm_on=%d -> T=%d (default=%d)\n",
+                 options.max_concurrency, loop_base_slots, loop_image_bytes,
+                 loop_free_bytes, loop_auto_headroom, cap, minimum,
+                 predicted_free,
+                 loop_low_water, loop_wddm_on ? 1 : 0, next, startup_default);
             std::fflush(stderr);
             planner = models::text_arch::make_sequence_planner(instance->parameters, device,
                                                                options);

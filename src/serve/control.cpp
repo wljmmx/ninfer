@@ -42,15 +42,20 @@ Json recipe_control_json(const Engine::ControllerControlState& control) {
 
     const auto startup = controller_recipe_startup();
     out["applied"] = startup.applied;
+    out["recognized"] = startup.recognized;
+    out["variant"] = controller_recipe_variant_name(startup.variant);
     if (!startup.applied) {
         out["detail"] =
-            "gate set but no eligible q4native 262k C1/2/4/8 generation engine was constructed";
+            "gate set but no eligible q4native/precision/e2 262k C1/2/4/8 generation engine was "
+            "constructed (short contexts record variant recognition without applying profile "
+            "defaults)";
         return out;
     }
 
     const ControllerMode active = controller_mode();
     const auto startup_profile = controller_recipe_startup_profile(startup);
-    auto active_profile = controller_recipe_profile(active, startup.concurrency);
+    auto active_profile =
+        controller_recipe_profile_for(startup.variant, active, startup.concurrency);
     active_profile =
         controller_recipe_with_loop_capture(active_profile, startup.loop_runtime_requested);
     const auto residency = controller_residency_policy(active);
@@ -64,6 +69,7 @@ Json recipe_control_json(const Engine::ControllerControlState& control) {
     }
 
     out["profile"] = startup_profile.name;
+    out["family_policy"] = startup_profile.family_policy;
     out["auto_safe"] = startup.auto_safe;
     out["loop_runtime_requested"] = startup.loop_runtime_requested;
     out["loop_capture_override"] = startup_profile.loop_capture_override;

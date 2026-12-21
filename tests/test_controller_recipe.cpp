@@ -129,6 +129,84 @@ int main() {
     check_env(c4_env, "NINFER_QSA_HOST_TIER_WINDOW", "524288");
     check_env(c4_env, "NINFER_MIN_FREE_AFTER_MIB", "600");
 
+    // Artifact variant recognition and the two non-q4native profiles. Precision (K-quant/GGML
+    // host-leg) and native e2 (per-expert streamed) must not inherit q4native memory geometry or
+    // QSA/host tuning; the recipe owns only scheduling/capture/chunk and the admission cap.
+    check(controller_recipe_variant_from_artifact("qwen4_35b_a3b.ninfer") ==
+              ControllerRecipeVariant::Precision,
+          "precision artifact is recognized");
+    check(controller_recipe_variant_from_artifact("qwen4_35b_a3b_q4native.ninfer") ==
+              ControllerRecipeVariant::Q4Native,
+          "q4native artifact is recognized");
+    check(controller_recipe_variant_from_artifact("qwen4_35b_a3b_e2.ninfer") ==
+              ControllerRecipeVariant::NativeE2,
+          "native e2 artifact is recognized");
+    check(controller_recipe_variant_from_artifact("qwen3_8_27b_v3.ninfer") ==
+              ControllerRecipeVariant::Unknown,
+          "foreign artifact is not a Qwen4-35B variant");
+
+    const auto prec4 =
+        controller_recipe_profile_for(ControllerRecipeVariant::Precision,
+                                      ControllerMode::Auto, 4);
+    check(prec4.supported && prec4.variant == ControllerRecipeVariant::Precision &&
+              std::strcmp(prec4.name, "qwen4-precision-262k-c4") == 0 &&
+              prec4.prefill_chunk == 4096 && prec4.lane_quantum == 8 &&
+              prec4.keep_tail_capture && !prec4.allow_big_prefill_chunk &&
+              !prec4.token_fast && prec4.expert_cache_mb == 0 &&
+              prec4.qsa_stream_slots == 0 && prec4.state_image_slots == 0,
+          "precision C4 auto recipe is variant-specific and leaves memory geometry to family");
+    const auto prec4_env = controller_recipe_env_defaults(prec4);
+    check_env(prec4_env, "NINFER_CONTROLLER_ACTIVE_CONCURRENCY", "4");
+    check_env(prec4_env, "NINFER_PREFILL_KEEP_TAIL_CAPTURE", "1");
+    for (const char* forbidden : {"NINFER_EXPERT_CACHE_MB", "NINFER_QSA_STREAM_SLOTS",
+                                  "NINFER_STATE_IMAGE_DEVICE_SLOTS", "NINFER_QSA_HOST_TIER_WINDOW",
+                                  "NINFER_ALLOW_BIG_PREFILL_CHUNK", "NINFER_HOST_FULL_PIN",
+                                  "NINFER_EXPERT_HOST_ARENA_MB", "NINFER_TIER_PLE",
+                                  "NINFER_MOE_TOKEN_FAST"}) {
+        check(env_value(prec4_env, forbidden) == nullptr,
+              "precision recipe must not emit q4native-specific env");
+    }
+
+    const auto prec1_stable =
+        controller_recipe_profile_for(ControllerRecipeVariant::Precision,
+                                      ControllerMode::Stable, 1);
+    check(prec1_stable.supported && prec1_stable.prefill_chunk == 2048 &&
+              prec1_stable.lane_quantum == 1 && prec1_stable.keep_tail_capture,
+          "precision stable keeps memory-first chunk and scheduling");
+    const auto e2_c1 =
+        controller_recipe_profile_for(ControllerRecipeVariant::NativeE2,
+                                      ControllerMode::Auto, 1);
+    check(e2_c1.supported && std::strcmp(e2_c1.name, "qwen4-e2-262k-c1") == 0 &&
+              e2_c1.prefill_chunk == 4096 && e2_c1.keep_tail_capture &&
+              e2_c1.expert_cache_mb == 0 && e2_c1.qsa_stream_slots == 0 &&
+              e2_c1.state_image_slots == 0,
+          "native e2 explicit long-context recipe keeps chunk4096 and family streaming defaults");
+    const auto e2_stable =
+        controller_recipe_profile_for(ControllerRecipeVariant::NativeE2,
+                                      ControllerMode::Stable, 4);
+    check(e2_stable.supported && e2_stable.prefill_chunk == 4096 &&
+              e2_stable.lane_quantum == 1 && e2_stable.keep_tail_capture,
+          "native e2 stable retains its measured chunk4096");
+    const auto e2_perf =
+        controller_recipe_profile_for(ControllerRecipeVariant::NativeE2,
+                                      ControllerMode::Performance, 4);
+    check(e2_perf.supported && !e2_perf.keep_tail_capture && e2_perf.lane_quantum == 8,
+          "native e2 performance follows the shared throughput scheduling/capture contract");
+    check_env(controller_recipe_env_defaults(e2_c1),
+              "NINFER_CONTROLLER_ACTIVE_CONCURRENCY", "1");
+
+    set_controller_mode_runtime(ControllerMode::Auto);
+    controller_recipe_mark_applied(ControllerMode::Auto, 4, 262144, &prec4);
+    check(controller_recipe_startup().variant == ControllerRecipeVariant::Precision &&
+              controller_recipe_startup().recognized,
+          "startup record exposes the applied precision variant");
+    check(controller_recipe_prefill_lane_quantum() == 8,
+          "precision live quantum follows controller mode");
+    set_controller_mode_runtime(ControllerMode::Stable);
+    check(controller_recipe_prefill_lane_quantum() == 1,
+          "precision stable live quantum is 1");
+    set_controller_mode_runtime(ControllerMode::Auto);
+
     const auto c8 = controller_recipe_profile(ControllerMode::Auto, 8);
     check(c8.state_image_slots == 8 && c8.qsa_stream_slots == 49152 &&
               c8.expert_cache_mb == 15300 && c8.prefill_chunk == 4096 &&

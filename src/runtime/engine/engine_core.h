@@ -2559,8 +2559,9 @@ public:
             }
             if (ninfer::controller_recipe_enabled() &&
                 ninfer::controller_recipe_startup().applied) {
-                const auto recipe = ninfer::controller_recipe_profile(
-                    effective, ninfer::controller_recipe_startup().concurrency);
+                const auto startup_recipe = ninfer::controller_recipe_startup();
+                const auto recipe = ninfer::controller_recipe_profile_for(
+                    startup_recipe.variant, effective, startup_recipe.concurrency);
                 const auto residency = ninfer::controller_residency_policy(effective);
                 std::fprintf(stderr,
                              "[recipe] live mode -> %s: prefill_lane_quantum=%u "
@@ -4123,10 +4124,11 @@ private:
             std::fprintf(stderr,
                          "[wddm-governor] enter free=%.1fMiB < low=%.0fMiB for %u sample(s): "
                          "loop runtime keeps effective mode %s (requested=%s) and concurrency %u "
-                         "(stable/clamp/pool-shrink would change stock T1 numeric path); safety "
-                         "action: discard all retained loop prefix/checkpoint/StateImage/sidecar "
-                         "caches at the next idle contract so subsequent requests recompute cold "
-                         "(perf sacrifice). No graph release/pool shrink while loop is loaded.\n",
+                         "(mode/clamp unchanged); safety action: invalidate all retained loop "
+                         "prefix/checkpoint/StateImage/sidecar caches at the next idle contract "
+                         "(cold recompute) and request a real expert-pool shrink; graph release "
+                         "is one-way if the pool resize applies. Compare T1/T2 against stock at "
+                         "the same shrunk-pool capacity, not the old unshrunk baseline.\n",
                          free_mib, wddm_low_mib_, wddm_trigger_samples_,
                          ninfer::controller_mode_name(previous_effective),
                          ninfer::controller_mode_name(requested_mode_),
@@ -4142,7 +4144,7 @@ private:
         }
         std::fflush(stderr);
         wddm_force_cache_drop_.store(true, std::memory_order_release);
-        if (!loop_runtime) { wddm_governor_request_shrink(free_mib, now); }
+        wddm_governor_request_shrink(free_mib, now);
     }
 
     void wddm_governor_release(double free_mib, std::uint64_t now) {
@@ -4206,11 +4208,7 @@ private:
                 }
             } else if (free_mib < wddm_low_mib_) {
                 wddm_high_count_ = 0;
-                // Loop runtime: the enter-time cache invalidation is the safety action; do not
-                // enter the pool-shrink path whose persistent layout change alters stock T1.
-                if (!ninfer::loop::loop_adapter().loaded()) {
-                    wddm_governor_request_shrink(free_mib, now);
-                }
+                wddm_governor_request_shrink(free_mib, now);
             } else if (free_mib >= wddm_high_mib_) {
                 if (++wddm_high_count_ >= wddm_release_samples_) {
                     wddm_governor_release(free_mib, now);
