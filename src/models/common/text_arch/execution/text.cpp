@@ -4007,7 +4007,23 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
             set_linear_state_slots(0, 0);
         } else if (loop_adapter_now.loaded() && !ninfer::loop::loop_adapter_bypass() &&
                    step.pass == 0 && step.layer + 1 == loop_adapter_now.core_start) {
-            if (loop_scratch_resize(loop_tokens)) { loop_capture_residual(loop_anchor_, loop_tokens); }
+            if (loop_scratch_resize(loop_tokens)) {
+                if (std::getenv("NINFER_LOOP_ZERO_SCRATCH") != nullptr && loop_anchor_ != nullptr &&
+                    loop_mprev_ != nullptr && loop_work_ != nullptr) {
+                    // Determinism diagnostic: the per-(device,state_pool) anchor/mprev/work planes
+                    // outlive requests and checkpoint restore; a short suffix prefill overwrites
+                    // only rows 0..tokens-1, leaving prior-request rows visible to pass>=1 stages.
+                    // Zero the complete persistent capacity once per pass-0 call, before this
+                    // call's anchor capture (mprev is captured at core_end after this point).
+                    const std::size_t bytes = static_cast<std::size_t>(loop_scratch_rows_) *
+                                              static_cast<std::size_t>(loop_scratch_hd_) *
+                                              sizeof(float);
+                    CUDA_CHECK(cudaMemsetAsync(loop_anchor_, 0, bytes, ctx_.stream));
+                    CUDA_CHECK(cudaMemsetAsync(loop_mprev_, 0, bytes, ctx_.stream));
+                    CUDA_CHECK(cudaMemsetAsync(loop_work_, 0, bytes, ctx_.stream));
+                }
+                loop_capture_residual(loop_anchor_, loop_tokens);
+            }
         }
         loop_hook_active_ = false;
     };
