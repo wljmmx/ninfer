@@ -3025,6 +3025,21 @@ void apply_family_decode_defaults(EngineOptions& options,
         // for this family; Qwen4-35B/q4native defaults and outcomes stay identical.
         set_env_default("NINFER_HOST_FULL_PIN", "1");
         set_env_default("NINFER_QWEN4EXP_LEGACY_STATIC_SEATS", "1");
+        // Audit 247 (4K prefill, Flash-Next, final2 exe): the per-layer ensure_split host span is
+        // mostly work that does not change a decision.
+        //  - NINFER_ENSURE_SKIP_RESID: the 40500-route x 3-run residency STATISTICS loop (only the
+        //    [host]/[spl] report reads it; the covered check below it still scans every route) -
+        //    measured ~1.0 ms/layer of the `resid` bucket.
+        //  - NINFER_PREFILL_FAST_SET(_STATIC): build the upload key list from the already-deduped
+        //    distinct set (distinct x runs) instead of pushing 3 x 40500 route values, sorting 121k
+        //    keys and uniquing them. Same set and order (route first-occurrence, capped like the
+        //    generic loop); `set` 0.65 ms + the required_ build (inside `fill`) 2.49 ms -> ~0.04 ms.
+        // A/B on the frozen final2 exe, 4K prompt max-new1, interleaved: base 1980/2010/1920/2000,
+        // knobs 2100/2080/1980/2080 tok/s (4/4 pairs positive, mean +4.2%); [spl] set+fill
+        // ~3.2 ms -> ~0.1 ms/layer. Qwen4-35B is untouched (scoped to this family + ggml banks).
+        set_env_default("NINFER_ENSURE_SKIP_RESID", "1");
+        set_env_default("NINFER_PREFILL_FAST_SET", "1");
+        set_env_default("NINFER_PREFILL_FAST_SET_STATIC", "1");
     }
     set_env_default("NINFER_UPLOAD_TURNS", "8");
     set_env_default("NINFER_UPLOAD_STAGE", "1");

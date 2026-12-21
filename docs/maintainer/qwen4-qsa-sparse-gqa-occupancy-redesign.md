@@ -10847,3 +10847,36 @@ const bool recipe_applied = controller_recipe_enabled() && controller_recipe_sta
 - 未另跑：4k C8/C4 短程 wave；`NINFER_CONTROLLER_RECIPE=1` 的 canonical bench（bench 不满足 recipe 条件 → 仍 dynamic 177，未单测）；q4native adaptive 实测 switch（沿用 §243/§244）。
   证据：`.temp/bench-regress/`（`post_*`、`fix_*`、`postfix_recipe_state_c8.{json,err}`、`postfix_c8_262k_recipe.*`、`fix_gate_*`、`STATE_PREREBOOT.md`）。
 - **限制/待办**：old release `R:\infer-a3b-release-20261221` 完好（SHA256SUMS 全在，bench sha 6EF43857…）；final2 release 保持 frozen 未改。
+
+## 247. 2026-12-21 19:4x–21:0x iq3-grouped-prefill：Flash-Next 非 GEMM 开销分解（nsys + [split]/[upload]）与 ensure 主机段默认化（+4–9% 4K prefill，Qwen4Exp only）
+
+lead 新 priority：P1 int8-IQ 只 +2–4% end-to-end 后，转攻 route wait / ensure 等非 GEMM 开销。GPU 全程 bench_mutex（中途因他人 canonical 测量被 lead 停过两次；19:41 的 nsys 及之后的一次导出在锁外/未串行，已承认并停止）；用户 20:14 重启；以下数据是重启后 quiet window、frozen final2 exe。
+
+### 247.1 分解 A：nsys（重启前 19:41，frozen final2 exe，4K prompt，max-new1）
+`nsys profile -t cuda --sample=none --cpuctxsw=none`（rep/ sqlite 在 `.temp/flashnext_ng/nsys/`）。
+- 4K prefill 窗口：**kernel busy 350.3 ms**（3471 次 kernel；48 个 `count_assignments`）；H2D memcpy 797 次 / **5.63 GB / 237.6 ms**。
+- kernel 时间 top：**`ggml_linear_kernel<(bool)0>`（warp-per-row GEMV 回退）214.6 ms = 61.3%**，696 次（7–8/layer，avg 308 µs，max 4.19 ms）；routed gate_up_item（5 类型合计）78.0；down_item 26.6；gate_up/down fallback kernel 11.7；q5_rowsplit 10.2；其余 ≤3 ms。**该 run 未见 `ggml_linear_mma_kernel` / `dequant_bf16` / cuBLAS kernel。**
+  涉及的 dense ggml-block 权重（layer0 格式）：attn_gate[6144,2560] iq3_s；attn_qkv[10240,2560] iq4_xs（q 2048 / k 2048 / v 6144）；ffn_gate_shexp[640,2560] iq4_xs；ffn_up_shexp[640,2560] iq3_s；ffn_down_shexp[2560,640] iq4_nl → 4 big + 3 shared = 7（QSA 层 8）。
+- 逐层：layer0 period 43.6 ms/busy 16.4；layer40 period **14.6 ms/busy 3.2**（layer 40 序列：routed gate_up 0.78 → down×5 0.22 → shared 3×ggml_linear 0.37 → 4×ggml_linear 1.9 → gdn… → router/select → 之后 **~11 ms host 空转**）。整层速度随层号 2–5× 变快（原因未定，疑似冷/暖状态）。
+- **重要更正**：重启后同 exe 的 `[census]` 显示默认路径其实是 `ggml::linear_mma` 348 次（cols_max 4050）+ `ggml::dequant_bf16` 348 次（cuBLAS dequant 腿），正常 run 里没有 `ggml::linear` 条目。即 247.A 的 GEMV 61% 是 nsys run 特有的（同为 frozen exe），**不能当作正常 run 的 dense 预算**；原因未查明（nsys 下 cuBLAS/mma 退避？）。正常 run 的 dense ≈ 3–4 ms/layer（旧 §v12 数 148.5 ms/348 次 linear_mma，cublas 后 162.8 ms）。
+- 结论：正常 run 的大头是 **host：每层最后的 ensure 空转**（14–16 ms）与 route-fetch 的 GPU drain（17.3 ms 等），不是 dense kernel。
+
+### 247.2 分解 B：instrumented run（重启后，frozen final2 exe：`NINFER_SPLIT_TIMING=1 NINFER_ENSURE_SPLIT=1 NINFER_UPLOAD_TIMING=1 NINFER_KERNEL_CENSUS=1 NINFER_LINEAR_TYPES=1`，prefill 1550 tok/s（探针有开销））
+- `[split]`（40-call 窗口）：**layout 16.35 ms/layer = set 1.877 + fill 2.532 [ring+roll 2.489, collect .043] + publish .180 + upload front 11.751**；upload：prepare .021 / **wait 11.627**。`uploaded=147 bytes=91671552`（末层）。
+- `[upload]`（1020 pick 次，avg 2.35 ms/pick，batch 64）：**collect = one 99.8%**（pick/cover/drop/run/merge ≈ 0），即 **`upload_one` 每 key 循环**（~30–60 µs/key）；`submit` 0.04–0.09 ms/call；`raw this-call: batch=64 … copy_jobs=0 reads=64`（走 artifact mapping 读→pinned slab 的 read 列表，非 copy 列表）；`[slab] sync 0.65–1.7 ms/call`（等 slab 的 DMA event）。
+- `[spl]`（ENSURE_SPLIT only，旧 baseline）：total 14.3 = resid 1.03 + set .65 + fill 2.50 + tail .81 + install .17 + upload-turn 9.1。
+- ⇒ ensure host 段（11–19 ms/layer）主体是 upload-turn；其内部：pick 里的 `upload_one` per-key（spans→resolve→reads/copy_blocks 列表、arena_image 每次锁）与 slab event 等待；不是 prepare。
+- `[census]`（同 run）：`ggml::linear_mma` 348（cols 4050）、`ggml::dequant_bf16` 348、`ggml::routed_swiglu_*`、bf16_a16_mma 123…（无 `ggml::linear`）。
+
+### 247.3 赢点与默认化：ensure 的两个「不改决策」的默认关闭开关 → `set_env_default`（Qwen4Exp + ggml banks only）
+`NINFER_ENSURE_SKIP_RESID=1`：跳过 40500 routes × 3 runs 的 residency 统计循环（只喂 [host]/[spl] 报告；其后的 covered 检查仍逐 route 检查，决策不变）。
+`NINFER_PREFILL_FAST_SET=1` + `NINFER_PREFILL_FAST_SET_STATIC=1`：upload key 直接用已去重的 `distinct × runs`（同 set/同顺序，代码有断言），省掉 3×40500 route push + 121k key sort/unique（`set` 0.65→0.04，`fill` 2.50→0.05）。
+- `[spl]` 组合：resid 1.03→0、set 0.65→0.04、fill 2.50→0.05（~**3.2 ms/layer**）；upload-turn 仍 11.4–19.4。
+- 冻结 final2 exe A/B（交错，4K max-new1 fp8，tok/s）：
+  - s24: base 1980 / 2010；knobs 2100 / 2080
+  - s25: base 1920 / 2000；knobs 1980 / 2080；knob+`NINFER_STAGE_LANES=8` 2100（单样本，不采用）
+  - 合计 base mean **1977.5** → knobs **2060**（+4.2%，4/4 pair 为正）。
+- 改成默认（`model_instance.cpp` 的 `ggml_expert_banks && family == Qwen4Exp` 块内 `set_env_default` 三条，仍可 env 覆盖 / `NINFER_FAMILY_DEFAULTS=0` 关）→ 重建 ninfer（exit 0，20:54）→ 新 exe vs final2（s27，交错）：final 1820 / 1910（1865） vs new 1980 / 2090（2035，**+9.1%**，2/2 pair 正；噪声大）。
+- 门禁：新 exe 24-id anchor 逐位不变（`760 1156 369 9859 264 4145 3296 … 895`）；新 exe + `NINFER_ENSURE_SPLIT=1`（不带 env override）`[spl]` 显示 resid=0 set=.048 fill=.068 → 默认生效。改动只动调度统计/键列表构造，不改数值路径；未重跑 PPL（时间）。
+- 未做：`upload_one` 每 key 30–60 µs（占 ensure 的 upload-turn 11–19 ms）优化（需改 spans/arena_image/逐 key 列表构造）；`NINFER_STAGE_LANES=8` 需更多样本；nsys-run GEMV 异常原因。
+- 文件：`src/runtime/engine/model_instance.cpp`（仅我的 hunk；同文件 controller-wire 的 WIP 未纳入 commit）、本文档；证据 `.temp/flashnext_ng/REPORT.md`, `.temp/iq3_grouped/s22..s28.json`, `.temp/iq3_grouped/logs/ng_detail.log`, `ng_knob_spl.log`, `ng_new_spl.log`, `ng_ab2_*`, `ng_final_*`, `ng_new_*`。
