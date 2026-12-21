@@ -10089,3 +10089,32 @@ decode/kernel 工作。长上下文与本轮无关（262k smoke 在 `.temp/flash
 
 **状态**：修复与测试 exe 在 `build-win` 与 `.temp/flashnext_perf/`；release 未动；docs/源码待 commit
 （只 stage 上面 3 文件 + 本节）。证据：`.temp/flashnext_perf/{REPORT.md,logs/fix4_*.log,final}/`。
+
+## 229. 2026-12-21 15:02 loop-parity：按 lead 纠正落实两项 — ①启动期 auto-fit low-water margin（C4 cap3→2，free~930，避开压力，T1/T2/T3如实）；②运行时 loop pressure 恢复真实 relief（pool shrink，free530→1550>high，release；同 shrunk-pool stock 对照 43/43）
+（验证 exe 14:57:23（auto-fit margin offset1344）与 14:40（runtime shrink 恢复，engine_core 相同）；controller-wire WIP，commit hash 待补。flashnext narrowed fix 已 commit `1150b3cc0`，不影响 q4native C4。）
+
+### 背景：§228 的 cache-drop reclaim≈0 被 lead 判定不满足用户“WDDM memory control priority; free memory at runtime”
+必须同时做启动预防 + 运行时真实释放；不再为保旧71d而固定 pool。新 gate：**shrink 后 loop T1/T2 对比“同 shrunk-pool 配置的 stock”**（`NINFER_EXPERT_CACHE_MB=14952` → 合法236d，而非旧默认71d0）。
+
+### ① 启动期 auto-fit low-water margin（防患于未然）
+- `model_instance.cpp` auto-fit 候选公式（14:57 最终）：`predicted_free = free - kv_max_reservation - expert_cache_bytes`；要求 `predicted_free >= low_water(=low700+64) + kLoopWarmupSlack(1344MiB)`，否则降一档（>=2）；`NINFER_LOOP_AUTOFIT_MARGIN=0` 仅关闭此 margin（保留 startup-fit 检查），用于强制 cap3 复测 runtime。
+- 14:57 默认 C4 日志：
+  - `[loop] auto capacity check: cap=3 free=20717764608 budget=19644022784 headroom=1073741824 min=1818147841 kv_max_reservation=1930498561 expert_pool=16777216000 predicted_free=2010050047 low_water=801112064 warmup_slack=1409286144 wddm_margin=1`
+  - `[loop] auto capacity: ... avail=20717764608 ... -> T=2`
+  - startup `loop.available_passes=[2] max_passes=2`（T3 如实不可用）。
+- 14:57 默认无 env：`diag_c4_margin4_default.json` **43/43**；matched `--set keep_tail=1` `diag_c4_margin4_matched.json` **43/43**。
+  - gov `enabled=true, active=false`（未进入压力），free startup **929.8MiB**、mixed后 **951.4MiB**；`pool_shrinks=0`；无 enter/shrink/release。
+  - T1 [1]4a66/[3]c189/[4]4c49/**[6:160]=71d0e9e0=stock**；T2 冷/热、mixed、control-plane `[1250,1250]` 全 PASS；无 slow（graph 保持）。
+- 之前尝试：predicted 只看 `min(kv_reservation,budget)` 时 cap3 predicted1.87GiB仍高于旧阈值；加 expert_cache+warmup slack1344后才在 C4 触发（见 `diag_c4_margin2_default`/`margin3` 的 cap3→runtime shrink 42/43）。最终14:57 正确降 cap2。
+
+### ② 运行时 pressure 恢复真实 relief（pool shrink）与正确性
+- `engine_core.h`：loop pressure `wddm_governor_enter` 恢复 `wddm_governor_request_shrink`，active low tick 也请求 shrink；**保持 effective mode auto / concurrency4 不变**；仍 set pending cache drop → idle `release_retained_context_checked` invalidates retained loop prefix/checkpoint/StateImage/sidecar；`resize_expert_pool_checked(... drop_retained_context=true, allow_graph_release=wddm_governor_active_)` 在 idle 执行真实 shrink 并释放 whole-step decode graphs（pool 地址变动必须）；随后 free>high→release 恢复 mode/concurrency；pool 不自动 regrow。
+- cap3 运行（14:40 exe，14:57 engine_core 相同；默认会被①降cap2，故用 `NINFER_LOOP_AUTOFIT_MARGIN=0` 或 pre-margin exe）：
+  - `diag_c4_autofit_default`: enter free530.4 → `expert_pool shrink applied 15977 -> 14952 MiB, free=1556.3` → `release free=1567.7 >= high1000 for10 samples`；`pool_shrinks=1`；mode auto/C4 unchanged。
+  - **sustained hold probe** `diag_c4_wddm_hold_shrink`: 12×0.5s 无请求采样 **1537–1612MiB**（>high1000），t=2.0s 起 `active=false, enabled=true`，pool_shrinks1；空闲后 free1612→1585；无 WDDM paging collapse。
+  - cache dropped→T2 cold→hit：`t2_cold cached=0 hash18e263ab5c1f dt1.458s` → `t2_hit cached=1267 hash18e263ab5c1f dt.590s`；T1 long `cached1267 hash236d4e085c`（=shrunk stock）。harness 内 req#1/2 cache0→req#3/4 cache1250→mixed/control-plane `[1250,1250]`。
+  - **同 shrunk-pool stock 对照**（harness 新增 ignored `--stock-set NINFER_EXPERT_CACHE_MB=14952`，loop 默认 cap3/governor shrink，stock 池14952）：
+    - default `diag_c4_runtime_shrink_matchedstock.json` **43/43**；T1 [1]4a66/[3]c189/[4]4c49/**[6:160] loop=stock=236d4e08**；T2/cache/mixed全过；control-plane T2 `[1250,1250]`。
+    - matched keep_tail=1 `diag_c4_runtime_shrink_matchedstock_keeptail.json` **43/43**；同上。
+  - 吞吐对照：shrink+eager 后 long T2 160new **3.434s (46.6tok/s)** vs 同 pool(14952) governor-off graph-on **2.39–2.43s (66–67tok/s)**；long T1 2.073s(77) vs1.548s(103)；短 T2 hit .59s vs .40–.69s。**无 WDDM paging collapse（free1540+）；约26–45% long-decode 变慢来自 graph one-way release→eager + 小pool**，是真实 relief 的已知代价，若要求零slow需另议 recapture/保留graph（pool move 会使当前 whole-step graph 地址失效）。
+- 结论：默认启动预防把 C4 cap3→2（free~930，governor enabled inactive，T1/T2原hash，T3不可用）；若仍进入压力（cap3/更紧内存），runtime shrink 真实释放~1GB+并使free回到high以上/释放active，loop 输出与同shrunk-pool stock 完全一致，cache 过期后 cold→hit 正确。
