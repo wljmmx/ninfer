@@ -10742,3 +10742,37 @@ WAVE_BARE=1/WAVE_MODEL=precision），env：`NINFER_EXPERT_PROFILE_ADAPTIVE=1`�
   - **precision 24-id/PPL golden**（18:42 exe，policy auto→prec hist4k，recipe off/on）：24-id `760 1156 369 30506 ... 19 12 18 20 33` 两者同；PPL `1441 0.163670 1.177825` 两者同；`precision_gates_task11_final2.log`。
   - q4native startup policy/default adaptive true 已在 §242/本轮验证；precision policy/adaptive 本轮已验证。release 冻结未动。
 - 仍为已知限制：adaptive 的 online counts 只在 host-visible decode route 路径计数（precision resident host-leg 分支新增一次小 D2H+sync）；真实长 prompt 跨 bucket 的完整运行时轨迹未单独长跑（bucket key 已由当前请求 prompt_tokens 决定；moe coverage/A-B 证明 hist 分桶收益）；q4native/precision 同时 WDDM shrink 后 precision static geometry 会安全跳过 adaptive（回到动态 fallback）；后续如需可恢复。release 未动。
+
+## 245. 2026-12-21 19:05 FINAL2 RELEASE：`R:\infer-a3b-release-20261221-final2`（HEAD 2d5e62586 clean rebuild + key gates）
+
+- **Build**：HEAD `2d5e62586aba3f2477bb48c95d70df8a6fa0abc2`（clean）。vcvars64 构建四程序 + 两 test 后
+  复跑 `ninja: no work to do`；exe mtime 18:48。sha256：ninfer b70437cc…0aaa6a5，serve 8c33aa4e…8ffa3b5，
+  perplexity b496b566…3064fa，bench ec5ac5be…bb1b54b1。
+- **Release**：新目录 `R:\infer-a3b-release-20261221-final2`（4 程序 + DLL + console/ + docs/ +
+  profiles/q4_expert_profile.bin + manifest + SHA256SUMS）；旧 20261221 / 20261217 / UNPUBLISHED-TEST 未动。
+- **门禁（final2 build，clean env）**：24-id/PPL：q4native 24-id golden / PPL 0.161607 1.175399；precision
+  24-id `760 1156 369 30506 … 19 12 18 20 33` / PPL 0.163670 1.177825；e2 24-id `… 5020 593 3274 … 19 12 18`
+  / PPL 0.161579 1.175366。unit `controller recipe: ok`、`kv_checkpoint ALL OK`。canonical bench run1
+  12309.31±162.40/131.55±3.38，run2 **12378.37±5.43 / 145.29±4.19**，run3 12349.99±2.82/144.47±1.86
+  （decode 低于旧版 184.80，实际记录）。strict 4k：C1 4k64 839c71ae（1/1），C8 4k24 8/8 pool hashes。
+- **Recipe/smokes**：C1 三档全 200 / hash 83349930 / restart 列表正常；C2 2/2、C4 4/4、C8 8/8；
+  free_after 1134.9 / 922.3 / 887.3 / 1001.3 MiB；auto_safe=false chunk=4096 tier_ple=1 restart=[]；
+  非 loop governor enabled=true active=false。adaptive 默认 probe（无 profile）：hot_set policy=auto
+  adaptive=true bucket=4k kv=rk4v4 profile=`…q4native\profiles\expert-profile-4k-rk4v4.bin`。
+  C4 loop harness 43/43（governor enabled=true active=false free=876.1，pool_shrinks=0；harness 显式
+  legacy profile → hot_set fixed-env/adaptive=false）。console JS ok；DFlash console smoke ready 11.1 s /
+  139 prompt OK（2 tokens, 2.10 s）。
+- **Features（notes 覆盖）**：task-11 adaptive hot-set 默认 q4native+precision（显式 profile/ADAPTIVE=0/
+  POLICY=off opt-out；bucket+KV dtype；precision 仅 adaptive 时 decode 每层 tiny D2H+sync）；三变体独立
+  recipe；WDDM all-variant per-bank 修复；runtime multi-T console/auto（auto=default_passes；perf=capacity；
+  stable=1/off；T>8 reject）；Qwen4 T2/T3（T>3 不支持）；27B T2/T4/T8 C1-C4（C8 未测）；Flash-Next
+  T2/T4/T8 C1 max8192（T4 跨序列 multi-outcome，无 golden）；external tier T2 C1/C2 + T3 C1；Flash-Next
+  IQ3 full 已验，Path A native full perf 负结果（host 容量），Path B int8-IQ env-gated 默认 off 仅 +2–4%；
+  `NINFER_TIER_PLE` recipe 默认 on、gate 外默认 off；DFlash2 opt-in fixed；C1 chunk cap；C8 EC15300。
+- **WDDM 语义记录（与 lead 消息口径需纠正）**：当前 HEAD 代码/§227 为 **loop runtime 也默认开启 governor**
+  （§226 的 11ca2bfc2 loop default-off 已被 7a01a11a6 撤回）；loop 低内存保持 effective mode/concurrency
+  并做 loop-specific retained cache invalidation/cold recompute（后续 §228/229 的 auto-fit/pool relief），
+  非 loop 才 auto→stable/concurrency→1/shrink/graph release。C4 loop 43/43 的 state governor enabled=true
+  active=false 已证实。release notes 按实际行为写。
+- **参考/未重跑**：Qwen4 T3、27B/Flash-Next smoke、precision C1 262k WDDM off/on 与 adaptive switch、三变体
+  recipe 的完整长门禁引用 docs §217–219/§220/§223/§235/§243/§244 的既有日志；未做 full-262k loop 长测。

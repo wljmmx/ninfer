@@ -1,5 +1,29 @@
 # Qwen4 q4native Strata 4f07a6b18 alignment plan (2026-12-19)
 
+## Status — 2026-12-21 19:05 FINAL2 RELEASE (`R:\infer-a3b-release-20261221-final2`)
+
+- **Released (final2)**: `R:\infer-a3b-release-20261221-final2` from clean HEAD **`2d5e62586`**
+  (`ninja: no work to do`). 4 programs + DLLs + `console/` + `docs/` + `profiles\q4_expert_profile.bin`
+  + `manifest.json` + `SHA256SUMS.txt`. Prior `20261221` / `20261217` / `UNPUBLISHED-TEST` untouched.
+- **Key gates on this build**: 24-id/PPL golden for q4native (0.161607/1.175399), precision
+  (0.163670/1.177825) and e2 (0.161579/1.175366); units `controller recipe: ok` / `kv_checkpoint ALL OK`;
+  canonical bench run2 pp4096 12378.37±5.43 / tg128 **145.29±4.19** (run1 12309.31/131.55; decode lower
+  than old 184.80 — recorded actual); strict 4k C1 `839c71ae`, C8 8/8 pool; recipe smokes C1 three-mode /
+  C2 / C4 / C8 all pass with `NINFER_TIER_PLE=1`, non-loop governor enabled=true active=false, auto_safe
+  false chunk4096 restart=[] (free_after 1134.9 / 922.3 / 887.3 / 1001.3); adaptive default probe hot_set
+  policy=auto adaptive=true bucket=4k profile `...q4native\profiles\expert-profile-4k-rk4v4.bin`;
+  C4 loop 43/43 (governor enabled=true active=false); console JS `console loop dropdown: ok`; dflash
+  console smoke ready 11.1 s, 139-prompt OK 2 tokens 2.10 s.
+- **Features**: task-11 adaptive hot-set default q4native+precision (§240/242/243/244); per-variant recipes
+  and WDDM governor all variants with per-bank shrink (§230/231/235/227); runtime multi-T console/auto
+  (§222/224); Qwen4 T2/T3, 27B T2/T4/T8 C1-C4, Flash-Next T2/T4/T8 C1; external tier/LMCache T2 C1/C2 +
+  T3 C1; Flash-Next IQ3 full artifact, Path A native full negative (host capacity), Path B IQ int8 opt-in
+  +2–4% only.
+- **Limits**: T>8 rejected; no golden for 27B/FlashNext; 27B C8 untested; Qwen4 dual-coda T>3 unavailable;
+  T2/T4 multi-outcome accepted; full-262k loop long not measured; WDDM pool shrink one-way until restart
+  and loop-runtime governor is enabled by default (§227; the transient §226 default-off was reverted);
+  LMCache sidecar default recipe-only; Path B default off; adaptive long cross-bucket not long-run;
+  canonical bench decode drop recorded above.
 ## Status — 2026-12-21 02:10 FINAL RELEASE (`R:\infer-a3b-release-20261221`)
 
 - **Released**: `R:\infer-a3b-release-20261221` from commit **`6fcc0b89f`** (clean tree; final rebuild

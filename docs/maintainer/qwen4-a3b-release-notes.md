@@ -1,5 +1,182 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-21 — final2 release: adaptive hot-set default (q4native+precision), all-variant WDDM governor, multi-T console, 27B/Flash-Next loops, IQ3 full
+
+Build: commit **`2d5e62586`** (`2d5e62586aba3f2477bb48c95d70df8a6fa0abc2`, clean worktree; final rebuild
+verified `ninja: no work to do`). Release folder: **`R:\infer-a3b-release-20261221-final2`** (new; the
+older `...-20261221`, `...-20261217` and the never-released `...-UNPUBLISHED-TEST` are kept unchanged).
+Contents: four programs (`ninfer.exe`, `ninfer-serve.exe`, `ninfer-perplexity.exe`, `ninfer_bench.exe`),
+runtime DLLs, `console/` (HTML multi-T loop selector + proxy), `docs/`, `profiles\q4_expert_profile.bin`,
+`manifest.json`, `SHA256SUMS.txt`.
+
+| program | SHA-256 |
+|---|---|
+| `ninfer.exe` | `b70437cc0f8bee5eddadcbdc6648aceb707835607986d5bc04aaba9ba0aaa6a5` |
+| `ninfer-serve.exe` | `8c33aa4e75669862f71e2f25cbcdaa47c9164eb40fa22543e0456cdec8ffa3b5` |
+| `ninfer-perplexity.exe` | `b496b566720f14935bbc6442e3a197bc9253f7f31802fd7a67086977d23064fa` |
+| `ninfer_bench.exe` | `ec5ac5befd0c2bb4dcf8babe018cbba6f53d4c2bd5b6ae975f76bfa9bb1b54b1` |
+
+### Final gates on this build (clean env unless noted)
+
+- **24-id golden**: q4native `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`;
+  precision `760 1156 369 30506 1092 7701 310 381 449 23513 5020 883 2548 286 2414 2512 328 48 16451 19 12 18 20 33`;
+  native e2 `760 1156 369 30506 1092 7701 310 381 449 23513 5020 593 3274 4108 883 2548 286 2414 3376 48 16451 19 12 18`.
+- **PPL**: q4native `overall 1441 0.161607 1.175399`; precision `overall 1441 0.163670 1.177825`;
+  native e2 `overall 1441 0.161579 1.175366`.
+- **Unit**: `ninfer_controller_recipe_test.exe` → `controller recipe: ok`;
+  `ninfer_kv_checkpoint_test.exe` → `ALL OK`.
+- **Canonical short bench** (clean env, q4native,
+  `ninfer_bench.exe --weights <q4native> -p 4096 -n 128 --kv-dtype fp8 --max-ctx 8192 -r 3 --warmup 1`):
+  run1 `12309.31 ± 162.40 / 131.55 ± 3.38`; run2 `12378.37 ± 5.43 / 145.29 ± 4.19`; run3
+  `12349.99 ± 2.82 / 144.47 ± 1.86` (pp4096 / tg128). Prefill remains ~12.35k; **decode is lower than the
+  previous release (184.80 → 145.29)** with the new default route-profile policy (clean env now selects the
+  artifact `profiles/` hot set); recorded as measured, not forced to the old value.
+- **Strict-recipe graph hash**: C1 4k64 1/1 sha `839c71ae…` (known pool); C8 4k24 8/8 wall 5.47 s,
+  hashes `83349930 fa7111e2 95327eb9 8cc31ed0 396d2a2c 1f6d7d83 83349930 83349930` (all in the
+  known outcome pool).
+- **Recipe smokes** (`NINFER_CONTROLLER_RECIPE=1` + explicit legacy profile path as harness uses):
+  auto free_after C1 **1134.9**, C2 **922.3** (2/2), C4 **887.3** (4/4), C8 **1001.3 MiB** (8/8);
+  `auto_safe=false`, chunk=4096, startup `NINFER_TIER_PLE=1`, `restart_required=[]`, non-loop
+  `controller.wddm_governor enabled=true active=false` (`free` 1006/765/741/821 MiB). C1 three-mode
+  roundtrip: all POST 200, 24-token hash `83349930`, live Q=1, turns 3→8→1→3, order
+  mixed-batch→mixed-batch-aggressive→serial-decode-first→mixed-batch, freeze 4→0→4→4; restart_required
+  `[]` → `[NINFER_PREFILL_KEEP_TAIL_CAPTURE]` → `[EC, STREAM_SLOTS, HOST_TIER_WINDOW, ALLOW_BIG,
+  PREFILL_CHUNK (option)]` → `[]`.
+- **Adaptive policy default**: launching with `NINFER_CONTROLLER_RECIPE=1` and **no**
+  `NINFER_EXPERT_PROFILE` gives `/control/state.recipe.hot_set`: `policy=auto`, `adaptive=true`,
+  `bucket=4k`, `kv_dtype=rk4v4`, `profile=R:\model\qwen4_35b_a3b_q4native\profiles\expert-profile-4k-rk4v4.bin`,
+  key `q4native/4k/rk4v4/auto/...`, generation 1, switches 0; chunk=4096, auto_safe=false, governor
+  enabled=true active=false.
+- **q4native C4 loop gate** (final build, no explicit WDDM env): `run_loop_parity.py --lanes 4 --t2-cache`
+  → **43/43**; `controller.wddm_governor enabled=true active=false free=876.1 MiB`, pool_shrinks=0; hot_set
+  fixed-env/adaptive=false (the harness passes explicit legacy profile, so adaptive is intentionally off).
+- **Console JS**: `node tools/console/test_console_loop.mjs` → `console loop dropdown: ok`.
+- **DFlash2 console smoke**: ready 11.1 s; 139-token prompt → `OK` (2 tokens, stop, 2.10 s).
+- **Referenced gates (not re-run in full on this exact exe; docs/evidence)**: Qwen4 C1/C2/C4/C8 loop and
+  27B/Flash-Next smokes below; precision C1 262k WDDM off/on and adaptive switch via docs §235/§243/§244
+  (`diag_c4_task11_final2.json`, `precision_gates_task11_final*.log`); 27B C1/C2/C4 T2/T4/T8 and
+  Flash-Next T2/T4/T8 via `.temp/flashnext_loop/` logs and §220/§223/§217-219. The earlier-loop
+  T1 sampling caveat (40/43 vs matched-stock 43/43) is unchanged.
+
+### Task-11: adaptive expert hot-set (default for q4native + precision in the recipe)
+
+- **Policy auto** (`NINFER_EXPERT_PROFILE_POLICY=auto`, default): picks the per-variant, per-context-bucket,
+  per-KV-dtype file from `<artifact>/profiles/expert-profile-<bucket>-<kv>.bin` (bucket ≤8192→`4k`,
+  ≤32768→`32k`, else `262k`; KV dtype bf16/int8/fp8/rk4v4…). Startup bucket comes from the launch
+  ceiling (262k ceiling starts at 4k); runtime bucket uses the **actual request prompt_tokens** at the next
+  idle boundary. Root `expert-profile.bin` (precision all-zero) is untouched and remains the legacy fallback.
+  Candidate order: exact bucket-kv → bucket-kv-mode → bucket-mode → bucket → kv-mode → kv → mode →
+  `-4k-fallback` → `-legacy.bin` → `.bin`.
+- **Default-on adaptive** for q4native **and precision**: when `NINFER_CONTROLLER_RECIPE=1` is applied
+  (262k Generation q4native/precision) and `NINFER_EXPERT_PROFILE` is not explicitly set, the recipe sets
+  `NINFER_EXPERT_PROFILE_ADAPTIVE=1`. Explicit `NINFER_EXPERT_PROFILE=...` (fixed profile, e.g. the loop
+  harness legacy path) or `NINFER_EXPERT_PROFILE_ADAPTIVE=0` opts out; explicit profile can still re-enable
+  with `ADAPTIVE=1`. `NINFER_EXPERT_PROFILE_POLICY=off` restores old discovery. e2 has no static host seats
+  (not applicable).
+- **Collection / re-seat**: q4native counts route ids already host-visible in decode (no extra GPU→host
+  readback/sync); precision's GGML host-leg `split_moe_ffn` resident `static_partition` branch does one
+  **tiny D2H + stream sync per decode layer only when adaptive is enabled** and columns≤8. Counts feed a
+  128×256 sample table; at an idle boundary (`min_samples` default 131072 total / 2048 per layer, cooldown
+  60 s, hysteresis overlap<0.90 or gain≥0.005) the hot set is re-seated with stable seat indices (incremental
+  uploads), retained caches dropped, graphs recaptured when applicable; static geometry mismatch after a
+  WDDM shrink safely skips adaptive (dynamic fallback). `/control/state.recipe.hot_set` exposes
+  policy/variant/bucket/kv_dtype/mode/profile/key/reason/fallback/adaptive/generation/switches/
+  route_samples/last_switch_ms. Measured: q4native C1 1600 samples → generation 1→2, coverage
+  0.9062→1.0000; precision C1 legacy-zero → 1600 samples coverage 0.8723→1.0000 (second window 4160
+  samples → generation 3, switches 2; docs §243/§244). These adaptive switches were run with lowered
+  throttle thresholds; default thresholds are as listed. **Limits**: adaptive counts only decode paths;
+  no long full cross-bucket prompt run was recorded; WDDM shrink geometry fallback is dynamic; e2 not
+  applicable; explicit fixed profiles/legacy behavior is unchanged by default.
+
+### Variants and WDDM runtime governor
+
+- **Three artifact variants have their own recipes**: q4native (fused resident experts + QSA streaming),
+  precision (GGML host-leg), native e2 (per-expert streamed QSA). Precision/e2 no longer inherit the
+  q4native 262k memory/QSA tuning; e2 recipe profile `qwen4-e2-262k-c1` only carries the two common env
+  defaults. Recipe smokes for precision/e2 are covered by the variant gates above; q4native C1-C8 smokes are
+  those listed above.
+- **WDDM runtime governor covers all variants** (`ccb0c2ce3`: balanced per-bank expert-pool shrink).
+  Under the recipe gate it is enabled by default; `NINFER_WDDM_GOVERNOR=0` opts out. Non-loop scenes keep
+  the original pressure behavior: after sustained low free (`<700 MiB`), effective mode→stable,
+  concurrency→1 when >1, retained context/prefix caches dropped, idle expert-pool shrink requested (per-bank
+  balanced), whole-step decode graphs released and recaptured where supported; pool size itself remains
+  one-way until restart. **Loop runtimes are also covered by default** (docs §227; the transient §226
+  default-off was reverted): for loop-loaded scenes the governor keeps effective mode/concurrency and
+  handles pressure as loop-specific cache invalidation/cold recompute (plus the later auto-fit/pool-relief
+  work in §228/§229), rather than flipping T1 into the stable/shrunk-pool outcome. An explicit
+  `NINFER_WDDM_GOVERNOR=1` is not needed; `=0` is the diagnostic opt-out. Startup auto-safe (free_gpu
+  thresholds 22750/22500 MiB) still precedes the runtime governor. **Limits**: WDDM pressure behavior is
+  empirical; pool shrink is one-way in-process; pressure transitions can drop retained prefixes (cold
+  recompute) and shrink pool capacity; the loop C4 gate above was run with governor enabled and did not
+  trigger.
+- **WDDM all variants** was validated on q4native/precision/e2 (docs §235, §244); precision's adaptive
+  static-seat geometry safety-skip is noted above.
+
+### Loop support — runtime multi-T console, 27B and Flash-Next
+
+- **Runtime multi-T console/auto** (§222, §224): `/control/loop` accepts `{"mode":"auto"|"off"|"t2".."t8"}`
+  (and query form) plus legacy `{"passes":N}`/`{"bypass":...}`; `/control/state.loop` exposes `loaded,
+  bypass, passes, active_passes, default_passes, max_passes, mode, available_passes`. **auto semantics**:
+  requested controller mode `auto → default_passes` (startup default 2), `performance → capacity(max_passes)`,
+  `stable → 1/off`; explicit `tN` is independent of controller mode; WDDM effective-stable overlay does not
+  re-resolve auto T. A per-request `loop_passes: N` (1..capacity) is saved/restored around the request.
+  Changing T re-folds LoRA weights at the request gate without restart and releases the baked whole-step
+  decode graph (one-way; eager until restart). Startup capacity defaults to adapter `max_passes`
+  (Flash-Next/27B 8, dual-coda 3); `NINFER_LOOP_MAX_PASSES=2..8` can lower it; runtime auto-fit capacity to
+  free device budget (`cff9c8342`) filters `available_passes` and logs `[loop] auto capacity`. **T>8 is
+  rejected** by the loader (T9 error); HTML header has a Loop select
+  (`自动 / 关闭 / T=2..T=max`) driven by `available_passes` and restored from `mode`; JS test passes.
+- **Qwen4-35B dual-coda**: T=2/T=3 supported and tested; **T>3 unavailable** (dual-coda adapter contains only
+  pass_1/pass_2). C1 graph/eager T3 43/43, C2/C4/C8 T2 gates pass; external tier/LMCache T2 C1/C2 and T3 C1
+  pass; full-262k-token loop long prompt **not measured** (long C2 test was 6084/6091-token prompt @262144,
+  cached 6078). T2/T4? no: T4/T8 not available for Qwen4.
+- **Qwen3.8-27B dense non-HC (v2 gated_workspace)**: T2/T4/T8 C1/C2/C4 gates pass by default (no env;
+  cold=hit, T1/after stock `24daac` for C1); default loop keep-tail capture and dense-loop multi-lane
+  device StateImage=1 fixes; 168 hooks; **C8 27B untested**; no golden for the loop outputs; multi-outcome
+  accepted; T>8 rejected; 27B loop only on its dense non-HC path (not qwen4_exp/Flash-Next path).
+- **Flash-Next (qwen4_exp hc4, v3 gated_workspace)**: T2/T4/T8 tested at **C1, max-context 8192**;
+  T1-after = same-exe stock `0ac9…`; T4 is sequence-dependent multi-outcome (e.g. `4406…` with T1 warm
+  vs `5baa…` with T1 cold; cold=hit in each sequence), T8 stable `ab1fe0…`; **no Flash-Next golden**
+  (only hook/T1-stock/size/NaN/T1-after checks); T>8 rejected; 27B is a different adapter path
+  (not supported by the Flash-Next v3 hooks).
+- **External tier/LMCache**: `NINFER_TIER_PLE=1` is **default-on in the eligible recipe only** (outside
+  the gate default off; explicit `NINFER_TIER_PLE=0` opts out). LoopState payload/sidecar v2 covers
+  pass≥1 KV/StateImage/QSA tail/stream; T2 C1/C2 and T3 C1 external restore pass. WAL v2 does not carry
+  sidecars (safe miss); T≥2 external restore outside the tested C1/C2/T3 cases remains untested/refused;
+  only T=2/T=3 tested for loop; full-262k loop long prompt not measured. Streamed 262k QSA tier restore
+  and PLE/QSA sidecar paths are fixed (§192/§198/§207).
+- **Previous loop limits retained**: T2 multi-outcome accepted (greedy non-determinism; gate is cache/T2
+  hit + T1 stock subset); local loop state sidecar 64 MB/pass/checkpoint; C8 loop needs matched keep-tail
+  (controller sets KEEP_TAIL_CAPTURE=1 when loop runtime is requested; non-loop C8 keep_tail=0; explicit
+  env wins); no real external T3 C2/C4/C8; concurrency mixed T2 multi-outcome noted.
+
+### Flash-Next complete artifacts, Path A/B, and other new work
+
+- **Flash-Next IQ3 complete artifact** (`components text+vision+mtp+dflash2`, 73.09 GiB, 4 files) is built
+  and verified at `R:\model\qwen3_8_flash_next_iq3xxs_full\qwen3_8_flash_next_iq3xxs_full.ninfer` (with its
+  `expert-profile.bin` sibling). It keeps GGML IQ2/IQ3/IQ4 native experts. Complete converter
+  (`--copy-components-from` / uses/resources carry-over) is in `54da45ea1`.
+- **Native Path A full artifact** (q4native-style q4_g64_fp16 gate/up + q5_g64_fp16 down; 97.57 GiB, 5
+  files) is complete/loadable/runnable with spec at
+  `R:\model\qwen3_8_flash_next_iq3xxs_native_full\qwen3_8_flash_next_iq3xxs_native_full.ninfer`, but
+  **performance is negative on this 4090 24 GB / 64 GB machine**: 4K prefill −61%, decode −74% vs IQ3
+  full. Cause is host capacity: static seats disabled (20k slots for 36k complement experts; host grant
+  ~29.7 GiB can't pin the complement), not the kernel. It is an experimental artifact only, not a
+  replacement for the IQ3 full perf line (docs `qwen4exp-native-artifact-full.md` §236.5).
+- **Path B fused int8-IQ prompt experts** (`NINFER_GGML_GROUPED_IQINT8=1`, Flash-Next only): **opt-in,
+  default off**. Kernel event −36% median (−26% trimmed mean); end-to-end prefill only **+2–4%
+  (noise-limited)**; PPL −0.51% (58.44483→58.14662) but **not bit-exact** vs default (greedy diverges at
+  token 7; same tolerance class as int8-MMA, not default). Not adopted as default; requires hidden=2560/
+  inter=640/gate-up∈{6..10}/down∈{3,4}; Qwen4-35B paths unchanged. (docs §241)
+- **Other retained fixes**: DFlash2+streamed-QSA 262k crash fixed (opt-in), startup auto-safe thresholds,
+  C1 chunk>4096 recipe cap, C8 chunk4096+EC15300, C8 loop controller keep-tail, DFlash2 console smoke.
+- **Known untested/limits**: full-262k loop long prompt not measured; T3 C2/C4/C8 untested; >T8 rejected;
+  no golden for 27B/Flash-Next loop; T2/T4 multi-outcome accepted; adaptive long cross-bucket runtime not
+  long-run; precision adaptive uses a small per-decode-layer D2H+sync only when adaptive on; WDDM shrink
+  one-way until restart; WAL sidecar not persisted; Path B not default; Path A perf negative; LMCache
+  sidecar default is recipe-only; earlier 262k perf snapshot (§184/§187) is reference only (not re-measured
+  on this exe); canonical bench decode is 145.29 on this build (recorded above).
+
 ## 2026-12-21 — final 262k release: loop T=2, streamed tier / LMCache sidecar, DFlash2 fix, WDDM auto-safe
 
 Build: commit **`6fcc0b89f`** (worktree clean; final rebuild verified `ninja: no work to do`). Release folder:
