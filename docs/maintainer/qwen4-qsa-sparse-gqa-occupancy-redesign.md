@@ -10798,7 +10798,7 @@ fix 只改 `src/runtime/engine/model_instance.cpp`（+14/−2，1 文件）：`N
   - 17:09 写入 `R:\model\qwen4_35b_a3b_q4native\expert-profile.bin`（= `q4_expert_profile_route.bin` = `profiles/expert-profile-4k-rk4v4.bin`, sha 40A63346…），17:17–17:28 写入 `profiles/*.bin`（4k-fp8 0B4BCDE7…、legacy = 旧 `.temp/qsa_stream/q4_expert_profile.bin` D50B58D5…）；
   - 18:50 final5：`[defaults] ... profile ...profiles\expert-profile-4k-fp8.bin` → **131.55 / 145.29 / 144.47**（prefill 12.31–12.38k）。
   时间与「自动选 profile」完全吻合；adaptive 只在 `NINFER_CONTROLLER_RECIPE=1 && applied` 才默认开（本 bench 不满足），controller recipe 在 262k Generation 以外不 apply，loop 也没加载。
-- post-reboot 受控（20:28 起，安静窗口，全部 bench_mutex，无其它 ninfer/nsys；`R:\infer-a3b-release-20261221` 的 old exe 当时仍在、之后被移走/删除）：
+- post-reboot 受控（20:28 起，安静窗口，全部 bench_mutex，无其它 ninfer/nsys；old release exe 全程都在）：
   | arm | pp4096 | tg128 |
   |---|---:|---:|
   | old release exe clean（现选 root route-hist） | 11641.7 | 137.85 |
@@ -10809,9 +10809,10 @@ fix 只改 `src/runtime/engine/model_instance.cpp`（+14/−2，1 文件）：`N
   | final5 FAMILY_DEFAULTS=0（连 family defaults 也关） | 8941.6 | 138.55 |
   | **final5 --weights 指向无 profile 的同级硬链接目录**（`R:\_benchreg_tmp`，硬链接 .ninfer + .part-0001；日志 `profile not found - dynamic placement`） | 11698.5 / 11702.9 | **177.00 / 177.29** |
   | 同上 + POLICY=off | 11705.0 | **177.22** |
+  | **old release exe + 同一 no-profile 硬链接 artifact（dynamic placement）** | 11704.5 | **176.68** |
   ⇒ 恢复 177 的充要条件是 **family defaults 开 + 无 profile（dynamic placement）**；只要被自动选中任一 profile（即使 legacy）就掉到 138–141。
   `FAMILY_DEFAULTS=0` 不是同一状态（它把 static placement/host tier 也关了，仍 138.55）。
-- 注：**重启后 old release exe 也没回到 184.8**（clean 137.85）；动态 placement 177.0 与 184.8 差 ~4 % 属窗口/构建漂移（post-reboot idle GPU 1731 MiB vs 之前 ~1 GiB），旧 exe 现已被移走无法再同窗复测。
+- 注：**重启后 old release exe 也没回到 184.8**（clean 选 root route-hist 时 137.85；**old exe + no-profile 硬链接 artifact → dynamic placement = 176.68**，与修复后 176.75/176.13 一致）；177 与 184.8 差 ~4 % 属窗口漂移（post-reboot idle GPU 1731 MiB vs 之前 ~1 GiB）。old release 的 exe 从未缺失——之前一次 "missing" 是我检查时把 `ninfer_bench.exe` 错拼成 `infer_bench.exe` 的 typo；SHA256SUMS 全部存在，bench sha 6EF43857… 未变。
   修复前的 pre-reboot 窗口还有全局退化（old exe 94.5 等；`nvlddmkm` error 13/153 at 17:06）— 那是另一件事（已由重启清掉），不计入归因。
 
 ### (2) 修复（`src/runtime/engine/model_instance.cpp`，`apply_family_decode_defaults`）
@@ -10845,4 +10846,4 @@ const bool recipe_applied = controller_recipe_enabled() && controller_recipe_sta
   **Caveat**：post-reboot idle GPU 1731 MiB，recipe C8 startup `free_after_mib` 只有 538–709（< `NINFER_MIN_FREE_AFTER_MIB=600` warn），**WDDM governor 会自动 enter（concurrency 8→1）**；这根 262k C8 wave 因此显式加了 `NINFER_WDDM_GOVERNOR=0` 才拿到并发 decode。这是 post-reboot 空闲显存基线偏移的问题（final2 时 C8 auto free_after 1001），不是本 fix 引入；release 前建议复核 free 显存 / 或继续观察。
 - 未另跑：4k C8/C4 短程 wave；`NINFER_CONTROLLER_RECIPE=1` 的 canonical bench（bench 不满足 recipe 条件 → 仍 dynamic 177，未单测）；q4native adaptive 实测 switch（沿用 §243/§244）。
   证据：`.temp/bench-regress/`（`post_*`、`fix_*`、`postfix_recipe_state_c8.{json,err}`、`postfix_c8_262k_recipe.*`、`fix_gate_*`、`STATE_PREREBOOT.md`）。
-- **限制/待办**：old release 目录 `R:\infer-a3b-release-20261221\infer_bench.exe` 已不存在（其它文件仍在；损坏/清理原因另报，未擅自恢复）。final2 release 保持 frozen 未改。
+- **限制/待办**：old release `R:\infer-a3b-release-20261221` 完好（SHA256SUMS 全在，bench sha 6EF43857…）；final2 release 保持 frozen 未改。
