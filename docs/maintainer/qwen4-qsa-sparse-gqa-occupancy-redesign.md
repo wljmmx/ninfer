@@ -9707,3 +9707,54 @@ GDN/attn/MLP up/down hooks 全触发、T8 pass 0..7 全在。
 - 27B 的 LMCache/DiskKvTier external T≥2 restore、C2/C4/C8、长 context 未测。
 - Qwen4 dual-coda 的 `kMlp/kAttn` 路径与 Flash-Next gates 未变（loop_hook 的 `!dual_coda` gate；dual-coda
   adapter 无 dense targets）。DFlash bridges 仍未做。
+
+## 221. 2026-12-21 12:30 flashnext-loop：27B C2/C4 尝试 + T9 拒绝 — capacity=8 的 27B 内存在 C≥2 起不来；cap 适配器下 C2/C4 T2 仍 multi-outcome、C2 T4 hit2 bad_alloc（未过 gate，blocker）
+
+接 §220。C1 gate 通过后测 lead 要求的 C2/C4（同一 exe，含 controller-wire 的 multi-T WIP：`num_passes=
+capacity=max_passes=8`，`active_passes`=当前 T）。**结论：C2/C4 未过 cold=hit 一致性 gate**；T9 拒绝确认。
+所有 27B 运行：max-context 4096（除注明）、kv fp8、prompt 1285、8 new、bench_mutex、未设 ZERO_SCRATCH。
+
+### 221.1 T>8 拒绝（确认）
+`NINFER_LOOP_PASSES=9` → 3.5 s startup FATAL：`loop_adapter: --loop-passes > 8 is not supported`
+（`smoke27_t9_reject.err`）。与 Flash-Next 相同。
+
+### 221.2 capacity=8 时 27B C2 起不来（内存规划）
+`--max-concurrency 2` + 原 adapter（max_passes=8 → capacity=8）→ startup FATAL：
+`minimum Engine runtime reservation requires 5213905920 bytes for 147 logical pages, but only
+4906201771 bytes are available for runtime capacity`。日志：`state slots: +28 image slot(s) for T=8
+(7 extra pass(es) of 4 base slot(s))`；`state_image_bytes=153,954,304`；C2 base slots=4 → 4×8=32 槽 ≈
+4.93 GB，外加 KV 也按 ×8 passes 配（512→520 page groups ×8）。把 max-context 降到 2048 仍失败
+（`5213897728 for 74 pages`；state 槽不变）→ **瓶颈是 capacity×lanes 的 state image**。
+C1 能跑（base 2×8=16 槽≈2.46GB）；C2/C4 在 24GB 卡 + 20GB 27B 上按 capacity=8 规划**物理放不下**。
+这是 controller-wire multi-T 容量规划对 27B（state image 特别大）的后果，不是 loop 数值问题；需要给 27B
+设 capacity 上限 / 或按 lanes 限制可深度（controller 侧决定）。
+
+### 221.3 用 capacity-cap 的 adapter 副本绕过内存（机制测试）
+把 `ckpt_final.safetensors` 拷到 `.temp/flashnext_loop/adapter27b_cap{2,4}/`，JSON 里
+`loop_config.max_passes=2/4` 且显式 `"t_max": 8`（保持 fold 用的 pass 槽：upload 以 active_passes
+算 p_idx/rem_idx，t_max 仍 8 → 和原 adapter active=T 的 fold 相同）。结果：
+
+- **C2 T2（cap2, lanes=2）**：ready ✓；T1 cold `24daac67`；T2 序列（explicit `loop_passes`）：
+  run1 cold `95d94684` cached0 → hit1 `95d94684` → hit2 **`36497879`** → T1 after `24daac67`；
+  run2 cold `95d94684` → hit1 `36497879` → hit2 `36497879` → T1 after `24daac67`；
+  auto 模式（不传 loop_passes，4 个 T2 请求）全部 `36497879`。
+  **cached 全是 0**：同 exe stock 27B C2（`--no-loop`）3 个请求也全 cached 0 → max-concurrency=2 下
+  prompt checkpoint cache 本身没命中（非 loop 特有），所以这里 "hit" 就是重复 cold。
+  → T2 结果依赖请求历史：T1 之后首个 T2 = `95d9`，再来变 `3649`（与 C1 T4 的 multi-outcome §219 同类）。
+- **C2 T4（cap4, lanes=2）**：ready ✓；T1 `24daac67`；T4 cold `36497879` = hit1 `36497879`（cached0）；
+  **hit2 → HTTP 500 `bad allocation`**：日志 `NInfer worker failed: bad allocation | phase=reclaim
+  progress_owner=0 paused=0 ... request=6 lane=0 state=2`，之后 503 engine unavailable。→ blocker。
+- **C4 T2（cap2, lanes=4）**：ready ✓；T1 `24daac67`；T2 cold `95d94684` → hit1 `36497879` →
+  hit2 `95d94684` → T1 after `24daac67`。全部 200，但 outcome 交替（多 outcome）。
+- **C4 T4 / C8**：未跑。C4 cap4：8 base×4=32 槽≈4.9GB，与 C2 cap8 同样会启动内存 FATAL（预计）；
+  C8 base 16 → cap2 已 32 槽。**24GB 卡上 27B C≥2 的 T≥4/C8 目前需要更小的 state 槽规划**。
+
+### 221.4 定位/后续（给 loop-parity / controller-wire）
+- C1 时 base state slots=2（lanes 1），C2=4，C4=8：`loop_prepare_pass_bindings` 的 pass 槽偏移以
+  `base_slots*pass` 计，lane 各自的 base slot 与 pass 槽是否冲突未验证（C2/C4 多 outcome 疑似点）。
+- 与 C1 T4 的 sequence-dependent multi-outcome 是否同源（§219）待查。
+- cache 在 C≥2 不命中是既有行为（stock 也是），非本次 27B 改动；若要 "hit" 语义需先开 cache 或
+  以重复 cold 比较。
+- 证据：`.temp/flashnext_loop/smoke27_{c2_t2_cap2,c2_t2_cap2b,c2_auto_cap2,c2_t4_cap4,c4_t2_cap2,
+  c2_stock,c2_t2,c2_t2_2k,t9_reject}.{out,err,json}`、`adapter27b_cap{2,4}/`（副本，JSON 改了
+  max_passes/t_max；safetensors 同原）。
