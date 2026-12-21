@@ -11028,3 +11028,56 @@ c1-decode bisect：`7cdb6b541` 的 `host_expert_residency.h` 在 **per-slot vict
 - **golden gates**：q4native 24-id golden + PPL `0.161607 / 1.175399`；precision 24-id golden + PPL `0.163670 / 1.177825`；e2 24-id golden + PPL `0.161579 / 1.175366`（27s完成，getenv修复后恢复快速）。
 - **q4native C4 43/43 PASS**：`.temp/loop_parity/diag_c4_final3b.json` ok=true，loop avail[2]/max2，gov enabled active=false free844.8 pool_shrinks0。
 - exe SHA256：ninfer `9344915001E47D1B1B61D3A749250620A1B27C6297BF8BBFCAD2DE115C8A337B`；serve `C692256382CAE0E912941BEC4FC4F64F6B97D37CAE2EF020749215BB1C1B9E5B`；perplexity `A2C01F7A839C078E9D8E4D6FB4A82083198CA84A9BD203730A38C9B358D3C86B`；bench `CA06D1D2BD4A59FCDC7BB972BA71F4EDD5DBEA9587BF52F416274363940A2F56`。全部日志在 `.temp/bench-regress/`（final3b_*、fix_gate_*）与 `.temp/loop_parity/diag_c4_final3b.json`。task-11 controller state machine 门禁关闭。
+
+## 248. 2026-12-22 00:37–01:20 六 artifact 长流程稳定性+性能矩阵（final3 build 7e03fbb1e / serve C6922563…9E5B；完整报告另见 `qwen4-variant-stability-matrix-2026-12-21.md`）
+
+**范围**：Qwen4-35B q4native/precision/e2 + Qwen4Exp IQ3 full precision / e2 v5 / native full。
+全部经 `.temp/qsa_stream/bench_mutex.py`；**同一 exe sha**（每 JSON 记录 `exe_sha256` / `exe_mtime` /
+`git_head` / `cmd` / `extra_env` / `state0`）。不改源码/默认值。脚本 `.temp/stability_ttft/variant_matrix.py`；
+原始数据 `.temp/stability_ttft/mx/mx_*.json` (+ `.err` / `.state0.json`)；旧 final2、3B0D 数据在
+`mx/old_final2`、`mx/tmp_3B0D` 仅参考，不入最终表。
+
+**协议**：prompt 4k/32k/262k ≈ 4,034 / 31,038 / 261,554 tok（Qwen4 tokenizer；Flash-Next 约 4,022/31,026）；
+Qwen4 三变体统一 `NINFER_CONTROLLER_RECIPE=1` + `--max-context 262144`（recipe applied），Flash-Next 无
+recipe、`--max-context` 8192 / 33280 / 262144；共同 `--kv-dtype rk4v4 --max-pending-requests 16
+--controller-mode auto --kv-capacity auto --kv-residency-slack-mib auto --kv-evict auto
+--wddm-evictable-budget --preserve-thinking --default-max-tokens 32 --spec none --draft-tokens 0`，
+无 `--vision`、无 speculative。C1 fresh server 六请求：prime(P) → same_prefix → grow_turn2（真实
+user/assistant/user 多轮）→ grow_turn3 → new_suffix(P+"Name one color.") → same_prefix_again；
+`temperature=0, seed=123, enable_thinking=false, stream+usage`。C8=8：4k 两波每波 8 lane（seed 1..8）。
+指标：streaming TTFT、server prefill/decode tok/s、cached tokens、HTTP200、`host 0.0%` 窗口数、`[hang]`、
+`cudaError`、GPU used、`wddm_free`、host free。
+
+**结果摘要（C1 TTFT cold→warm；prefill tok/s；cached；更全表见报告文件）**：
+- 4k：q4native 1.011→0.109s / 4140 tok/s / cached 4027；precision 7.743→0.224 / 522 / 4027，但
+  **new_suffix 218.94s（42×host0）**；q4 e2 3.434→0.030 / 1190 / 4027；IQ3 2.933→0.166 / 1940 / 4013；
+  e2 v5 26.360→0.407 / 154 / 4013（host0 4）；native full 3.709→0.216 / 1110 / 4013。六者 4k 全 HTTP200/32tok。
+  多轮 grow2/grow3 命中（TTFT 0.16–1.2s 级；precision slow-state）。Qwen4 new_suffix cached0；
+  Flash-Next new_suffix cached4013；六个 same_prefix_again 都重新命中。
+- 32k：q4native 4.188→0.105 / 7450 / cached31031；q4 e2 17.166→0.051 / 1810 / 31031；
+  IQ3 10.639→0.195 / 3190 / 31017；e2 v5 144.575→0.734 / 215 / 31017（host0 20, hang 3）；
+  native 14.333→0.189 / 2170 / 31017。**precision 32k single 冷请求 >10min 无进展**
+  （`running 1 (prefill 1) | host 0.0%` 113 个窗口、hang 3、state0 free_after=0→governor shrink），
+  被外层 kill；记 `mx_qwen4_precision_32k_single_FAILED.json` + `.err`。
+- 262k：q4native 全序列 34.083→0.149s / 7690 / cached261547；grow2 0.328、grow3 0.234、new_suffix
+  33.592 (cached0)、same_prefix_again **0.193 (cached261547，命中恢复)**；q4 e2 只做 single 冷：
+  148.883s / 1760 / 32tok。precision、Flash-Next 262k 未跑（precision 32k 已 hang；Flash-Next 262k
+  已知 §flashnext perf 只余 ~96MiB free / ≥20min）；不是通过。
+- C8 只做 q4native 4k：ready 11.6s，两波 8/8 全 200/32tok，wave wall 9.57→8.56s，prefill
+  3610–5550（mean 4941）、decode 24.8–84.9（mean 42.4）tok/s，TTFT 1.2–8.6s；**wave2 8 lane cached
+  全 0**（未观察到 C8 prefix reuse）；无 error/hang。其他变体/其它 C8 未做。
+- 内存：GPU ready used 22.1–23.4 GiB / 24,564 MiB；q4native state free 1278–1312、free_after
+  1392–1431 MiB；precision state free 1291（**启动 free_after_mib=0.0，governor active、
+  pool_shrinks=1，18280→16743 MiB**）、host free 9.87GB；q4 e2 state free 935–957、host 38–45GB；
+  **Flash e2 host free 仅 1.56–2.20GB**（118GB artifact）；Flash IQ3/native host free 17.9–24.6GB；
+  native warmup 有 60/61 条 `[preheat] tier fill ... every slot is in flight`（非 fatal，全 200，
+  cudaError 0 条）。Flash-Next 无 recipe → WDDM governor 不启用（state `wddm_free=-1`）。
+- **LMCache（final build，q4native，262k config，T1）**：`tier_ple_test.py --lmcache` +
+  `NINFER_CONTROLLER_RECIPE=1/NINFER_TIER_PLE=1`：新进程 restore 两请求 `cached=6008`、content `OK`、
+  TTFT 4.38s / 4.35s（queue 4.1/4.0s，engine-wall 0.29/0.37s）；store 冷 1.47s。T2/DiskKvTier roundtrip
+  见 §207；本轮 `NINFER_TIER_PLE=0` off 臂启动因 host arena 19000>allowance 18942 拒起（不宣称完成）。
+- **限制**：单次 run，不是多 rep 均值；窗口内 WDDM 时钟有 600–1500 vs 2865MHz 波动（c1-decode 记录），
+  数字用于同 build 同窗口比较/边界判断。262k 只 q4native 全序列、q4 e2 仅 single；precision/Flash 262k
+  未做；C8 仅 q4native 4k；LMCache 仅 q4native T1（未测其它变体/LMCache T2）。complete 报告
+  `docs/maintainer/qwen4-variant-stability-matrix-2026-12-21.md` 有每个 arm 的完整表/命令/证据路径。
+  最终 gates 由 c1-decode §§253–254 在同一 exe 上 PASS；本矩阵不跑 golden gates（prompt 非 golden）。
