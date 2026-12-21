@@ -9868,3 +9868,26 @@ prompt 已知 T≥2 multi-outcome；同一进程内 perf 复用 T8 的 hash 一�
   `src/runtime/engine/{engine.cpp,engine_core.h}`、`src/serve/{control.cpp,generation_service.cpp,h}`、
   `src/models/common/text_arch/program/{decode.cpp,program_impl.cpp,planning/{request_plan,source}.cpp,
   storage/checkpoint_import.cpp,transactions/{binding,capture,pause}.cpp}`、console 三文件、本文。
+
+## 223. 2026-12-21 12:51 loop-parity：27B C2/C4 T2/T4/T8 修复 — loop runtime 默认保留 prompt-frontier capture + dense-loop 多 lane 默认 device StateImage=1
+（commit **`0ff8ee6be`**；接 §220/§221，§222 是 controller-wire runtime T 档 docs。）
+
+### 根因（两件事）
+1. **C2/C4 的 `merging=1` prefill merge policy 把 loop capture 组折叠掉**：`request_plan.cpp` 在 `merging && !keep_tail` 时删除所有 `prompt_tokens-frontier < 32` 的 capture group → C2/C4 的 27B loop 请求 `after-fold groups=0`，**不生成 checkpoint**；于是 T2/T4 每次都变 cold（cached0），T2 cold 结果在 95d94684↔36497879 间漂；C2 T4 连续 cold 请求反复分配 state/KV，第三个 T4 在 `phase=reclaim` 后 `bad allocation`（`[alloc]`/page pool 耗尽）并 503。C1 merging=0 所以正常。
+   - 现象是**时机/策略相关的非确定性**：同一个 exe，多次进程有时 `[capture-plan] reserved` + `checkpoint` hits=1278，有时整个请求 `capture-groups ... merging=1 after-fold groups=0` 全 cold。
+2. **C4 T4 默认 StateImage 内存超预算**：Auto 多 lane non-expert 默认 device_state_slots=lanes；C4 base=8 images × cap8（capacity8）=64 slots（8×base? 规划 `state_images=8` × 8 passes per slot: `state slots +56 of 8 base`）→ startup 需 5,242,131,968 B vs 可用 4,906,201,771 B FATAL。C2 T4 用默认4 slots 刚好能起；C4 T4 不能。
+
+### 修复（`0ff8ee6be`）
+- `src/models/common/text_arch/program/planning/request_plan.cpp`：`keep_tail_capture` 在未显式设 `NINFER_PREFILL_KEEP_TAIL_CAPTURE` 时，**loop adapter loaded && !bypass && active_passes>=2 默认 true**；显式 env 仍优先（=0 可关）。只影响 merge 策略实际启用时的 loop 请求；C1 merging=0 不变。
+- `src/runtime/engine/model_instance.cpp`：在 `apply_family_decode_defaults` **入口（Qwen4 family early-return 之前）**，对 `max_concurrency>1 && !ggml_expert_banks` 且 `NINFER_LOOP_ADAPTER`+`NINFER_LOOP_EXPERIMENT` 存在、显式 `NINFER_STATE_IMAGE_DEVICE_SLOTS` 未设的 dense-loop 场景默认该 env=1（其余保持原值4）。这样 27B C4 T4 的 StateImage 数从8变1（`state slots +7 of 1 base`×capacity8；state_image_bytes=153,954,304），KV runtime 仅3.21 GiB，启动通过；Qwen4 有 expert banks，此分支不触及；C1 concurrency1 不触及。
+
+### 默认无 env 验证（27B v3 adapter `R:\model\loop\qwen3_8_27b\ckpt_final.safetensors`，原 capacity=max_passes=8，no extra NINFER env，graph 默认，kv fp8，prompt1285，8 new；smoke27_*.json）
+| 配置 | T1 cold | T2 cold/hit1/hit2 | T4 cold/hit1/hit2 | T8 cold/hit1/hit2 | T1 after |
+|---|---|---|---|---|---|
+| C2 (lanes2) | 24daac67 | **95d94684** 全等 cached1278 | **36497879** 全等 cached1278 | **36497879** 全等 cached1278 | 24daac67 stock |
+| C4 (lanes4) | 24daac67 | **95d94684** 全等 cached1278 | **36497879** 全等 cached1278 | **36497879** 全等 cached1278 | 24daac67 stock |
+
+- 关键 logs：`smoke27_c2_t2_default_final`, `smoke27_c2_t4_default_final`, `smoke27_c2_t8_default`, `smoke27_c4_t2_default_final`, `smoke27_c4_t4_default_new3`, `smoke27_c4_t8_default`；全部 ready、无 bad allocation/500；cache 全部从首请求后 `1278 (99.5%, checkpoint)`；T1 after/after2 stock。C4 T4 default 由旧 FATAL 变 ready 5.03s；C4 T8 ready 6.04s。
+- 回归：**27B C1 T2 `smoke27_c1_t2_final_regress`**：T1 24daac、T2 cold/hit1/hit2=95d94684、cached1278、T1 after stock；C1 未变。另对 Qwen4 35B C1 graph harness（旧期望）结果为 39/43：未过的 4 项全是 `invalid passes_3/control-plane invalid/Responses/Messages` 期望“T3应400”，而 controller-wire 的 runtime T 档改动使 Qwen4 dual-coda available_passes=[2,3]（T3 现在合法）；其余功能项全 PASS，不是本修复回归。需 controller-wire/lead 更新该旧 harness 期望。
+- 说明：C2/C4 的 cached1278 现在真正命中；以前“cached全0”不是既有不可修复行为，而是 capture 被 merge 折叠所致。bad_alloc 不是内存泄漏，而是无 checkpoint → 连续 cold 时 pass KV/state 反复占用耗尽；保留 checkpoint 后消失。显式 `NINFER_PREFILL_KEEP_TAIL_CAPTURE=0` 仍可选择旧的 fold 行为（loop runtime 下将退回多次 cold，不推荐）。
+- C8 27B 未测（预计 state slots=1 后可尝试）；27B T3/T9 等不在此次范围；T>8 loader 仍拒绝。`0ff8ee6be` 只改 request_plan.cpp/model_instance.cpp；controller-wire 后续会叠 capacity-fit。
