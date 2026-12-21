@@ -9616,3 +9616,21 @@ output 8、rk4v4；未设 `NINFER_QSA_STREAMED`（auto streamed）、未设 `NIN
   T1 cold `0ac950a1`；**T4 cold=hit1=hit2=`5baae799b6f93b4f`**；T1 after/after2=`0ac950a1`。
 - 我 §218 的 T4 序列（**t1_cold,warm,warm3** → T4...）：T4 cold=hit1=hit2=`4406b72b18cfcf0f`；T1 after=`0ac9`。
 - 即 **T4 输出仍依赖请求前的 T1 warm/ hit 次数（multi-outcome）**；但每个序列内部 cold=hit 稳定、T1 after stock。**T8** 在两种前置序列（我 warm→T8；flashnext 仅 cold→T8）均为 cold=hit1=hit2=`ab1fe0d04b1afbf8`、T1 after=`0ac9` → T8 跨序列稳定。T4 的 4406/5baa 均是修复后有效（旧 e7db 污染值作废）；若要求 T4 单 outcome 还需查前置 T1 hit 留下的 loop/QSA 状态（低优先级，当前 multi-outcome 已记录）。所有结论 C1 Flash-Next 4k max8192；T8 C2/C4/C8、T3 C2/C4/C8、full 262k 未测。
+
+### Addendum 2026-12-21 (release-final verification, HEAD 9f69a2cf2 clean build): C8 loop 40/43 → **matched stock 43/43**
+
+On the 9f69a2cf2 clean build (serve sha 2abfcb53…), `final6_loop_c8_default` (no explicit keep-tail)
+was **40/43**: all 3 failures were the harness's `loop T1 outcomes are legal stock outcomes` check
+([3:8], [4:8], [6:160]); **zero cache/T2 failures**; loop state `loop_req=true, loop_override=true,
+KEEP_TAIL_CAPTURE=1, TIER_PLE=1, auto_safe=false, chunk=4096, restart=[]`. Cause: the harness's
+**stock arm runs the same recipe without the loop env**, so it gets non-loop C8 `keep_tail=0`;
+with loop `keep_tail=1` the T1 greedy outcomes differ (same class as §201).
+Matched-stock rerun: `run_loop_parity.py --name final6_loop_c8_matched_stock --lanes 8 --t2-cache
+--set NINFER_PREFILL_KEEP_TAIL_CAPTURE=1` (the `--set` env goes to **both** arms; loop arm logs
+`KEEP_TAIL_CAPTURE=1`, stock arm logs `NINFER_PREFILL_KEEP_TAIL_CAPTURE=1 (operator env wins)`,
+both `NINFER_TIER_PLE=1`) → **43/43**, 0 failures. Loop T1 outcomes `c189d55a` / `4c49c3a1` /
+`236d4e08` now exactly match the matched stock arm; state same (`loop_req=true, loop_override=true,
+keep_tail=1, tier_ple=1, restart=[]`). So the loop T1 outcomes are legal stock outcomes under the
+same C8 recipe flags; the earlier 40/43 was the non-matched stock arm (harness sampling), not a
+loop regression. Evidence: `.temp/loop_parity/final6_loop_c8_default.json`,
+`final6_loop_c8_matched_stock.json` (+ `.err`/`.stock.err`).
