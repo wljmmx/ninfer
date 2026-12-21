@@ -9541,3 +9541,22 @@ build 日志 `.temp/loop_parity/build_flashhooks_*.log`。
 - Flash-Next T>=2 无 golden 数值参照；本轮的"可用"证据 = 13 类 hooks 全部按正确形状/数量触发、
   输出改变（cold 与旧 partial 不同）、T1 cold 与同 exe stock 同、无 NaN/error、T2/T4/T8 200。
 - T=1 after loop 仍非 stock（见 §206/loop-parity 后续）；T4/T8 的 hit 多 outcome 未开 scratch-zero。
+
+## 218. 2026-12-21 11:36 loop-parity：T4/T8 与 T1-after 根因修复 — pass-major schedule 的 coda pass0 在 `set_linear_state_slots(0,0)` 后用 slot0（T1 ckpt 的 base slot）；修后 T4/T8 cold=hit1=hit2、T1-after=0ac9 stock
+（commit **`542061546`**；接 §211/§215；§217 留给 flashnext-loop 的 hooks/T8 收尾 docs。）
+
+### 根因
+`build_loop_schedule` 是 **pass-major**：pass0 prelude+core（Flash-Next: 0..31）→ extra passes core（1..T-1 over 16..31）→ **pass0 coda（32..47）**。`text.cpp` `run_one_layer` 在每个 `loop_pass`（pass≥1）层末尾执行
+`set_linear_state_slots(0, 0)`；在最后一个 extra pass core 层之后，下一层是 **coda pass0**（不是 loop_pass），它不会重新绑定 pass slots，于是 coda 的 GDN 层以 **scalar state slot 0** 运行。Flash-Next C1 的 T1 旧 checkpoint base StateImage 正好占 **slot0**；T4/T8 cold prefill 的 coda 写 slot0 → 污染 T1 checkpoint 的 conv+recurrent 区（continuation_hidden 不变，flashnext region hash 证实：T1 before `conv=437a0890 rec=103efaea hidden=04af8f93`，T4 后 `conv=49f12240 rec=d383aa72 hidden=04af8f93`）。T1 only 没有 extra pass，所以不触发；T4/T8（及 T2）带 extra passes 才触发。T4 旧输出 `e7db` / T8 旧 `d19d`/`b340` 都是这个 slot 混用的污染输出，不是有效 loop 结果。
+
+### 修复
+`set_linear_state_slots(loop_base_source_slot_, loop_base_destination_slot_);`（每个 extra pass 层结束后恢复 caller 的 pass0 base slots，而不是 0）。下一层 extra pass 会按 `loop_prepare_pass_bindings` 再设 pass slots；最后自动让 coda pass0 回到本请求的 active base slot（通常是1）。不影响 stock/T1 bypass。commit `542061546`（仅此 5 行）。
+
+### 验证（OOB-fixed + default scratch-zero exe，Qwen3.8-Flash-Next v3 ckpt_final C1 4k max8，`run_flash_loop.py`，未设 NO_CUBLAS/ZERO env）
+- **T4** `flash_loop_t4_codafix`（seq t1_cold/warm/warm3→T4 cold/hit1/hit2→t1_after）：
+  T1 before cold/warm/warm3 全 `0ac950a1`；**T4 cold=hit1=hit2=`4406b72b18cfcf0f`**；**T1 after cached1278=`0ac950a1`**（stock）。旧污染值 e7db 消失。
+- **T8** `flash_loop_t8_codafix`（同 seq，depth8）：T1 before 全 `0ac950a1`；**T8 cold=hit1=hit2=`ab1fe0d04b1afbf8`**；**T1 after=`0ac950a1`**。旧 T8 `hit1=b3406a23`/d19d 消失。
+- **T1-only control** `flash_t1_only_probe`（adapter loaded 但只发 T1 cold/warm/warm3/after）：全部 `0ac950a1`；source state hash 始终 `dab3ce6c...` slot0 → T1 自己不会污染。
+- **same-exe stock T1 outcome set**：`stock_final_a`（OOB-fixed）、`stock_final_b`（OOB-fixed fresh）、`stock_final_c`（coda-fixed exe fresh）各 7 个 T1 请求（cold/warm/warm3/.../after）全部 `0ac950a17df820c1`；即同 exe stock T1 合法 outcome 在当前序列/模型下仅 `0ac9`，T1 after T4/T8 回到该集合。OOB-fixed 上 T2/T4 smoke 的 T1 before/after 也均 stock；teammates 的 trace 证明 13 targets/210 hooks 全触发。
+- 注：旧 T2/T4 的 `e7db`、T8 的 `d19d/b340` 是被 coda slot0 污染的 hash，不能作为 golden/旧结果；修复后 T2/T4 output hash 可能相同（8 token 退化输出），以 sequence 行为为准。T4/T8 是 7-request 同 exe 序列 gate（不是 43/43 的 loop-parity harness；C1 Flash-Next max-context8192）。未测 T8 C2/C4/C8、>8 passes（loader 拒绝 T9）。
+- 仍保留：C4/C8 mixed 并发 T2 多 outcome（§214）；T3 C2/C4/C8 未测；NO_CUBLAS opt-in。flashnext-loop 将清理/提交其 `NINFER_LOOP_PROBE` 下 state_store/decode/binding/text.cpp 的只读诊断 probe。
