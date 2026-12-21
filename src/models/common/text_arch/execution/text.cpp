@@ -2761,19 +2761,19 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
     Tensor k_flat    = k.view({dimension(config_.attention->key_width()), T});
     Tensor v_flat    = v.view({dimension(config_.attention->key_width()), T});
     attention_projection(h, p, q_flat, gate_flat, k_flat, v_flat, work_, s);
-    if (loop_hook_active_ && loop_hook_layer_ == fidx) {
+    if (loop_hook_active_ && loop_hook_compact_ == fidx) {
         // gated_workspace QSA hooks on the dense attention arm (same sites as qsa_mix).
         const int loop_N  = static_cast<int>(dimension(config_.hidden_size));
         const int loop_QW = static_cast<int>(dimension(config_.attention->query_width()));
         const int loop_KW = static_cast<int>(dimension(config_.attention->key_width()));
         ninfer::loop::loop_lora_add_bf16_rows(h.data, loop_N, q_flat.data, loop_QW, loop_hook_pass_,
-                                              fidx, ninfer::loop::LoopTarget::kQsaQ, T, 0, loop_QW, s);
+                                              loop_hook_layer_, ninfer::loop::LoopTarget::kQsaQ, T, 0, loop_QW, s);
         ninfer::loop::loop_lora_add_bf16_rows(h.data, loop_N, gate_flat.data, loop_QW, loop_hook_pass_,
-                                              fidx, ninfer::loop::LoopTarget::kQsaQ, T, loop_QW,
+                                              loop_hook_layer_, ninfer::loop::LoopTarget::kQsaQ, T, loop_QW,
                                               loop_QW, s);
-        ninfer::loop::loop_lora_add_bf16(h.data, loop_N, k_flat.data, loop_KW, loop_hook_pass_, fidx,
+        ninfer::loop::loop_lora_add_bf16(h.data, loop_N, k_flat.data, loop_KW, loop_hook_pass_, loop_hook_layer_,
                                          ninfer::loop::LoopTarget::kQsaK, T, s);
-        ninfer::loop::loop_lora_add_bf16(h.data, loop_N, v_flat.data, loop_KW, loop_hook_pass_, fidx,
+        ninfer::loop::loop_lora_add_bf16(h.data, loop_N, v_flat.data, loop_KW, loop_hook_pass_, loop_hook_layer_,
                                          ninfer::loop::LoopTarget::kQsaV, T, s);
     }
     nan_probe_tensor("attn-proj-q", q_flat, 100 + std::size_t(fidx), s);
@@ -2886,11 +2886,11 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
         } else {
             ops::linear_add(attn_out, p.output.weight, x, p.output.policy, work_, s);
         }
-        if (loop_hook_active_ && loop_hook_layer_ == fidx) {
+        if (loop_hook_active_ && loop_hook_compact_ == fidx) {
             const int loop_N  = static_cast<int>(dimension(config_.hidden_size));
             const int loop_QW = static_cast<int>(dimension(config_.attention->query_width()));
             ninfer::loop::loop_lora_add_bf16(attn_out.data, loop_QW, x.data, loop_N, loop_hook_pass_,
-                                             fidx, ninfer::loop::LoopTarget::kQsaO, T, s);
+                                             loop_hook_layer_, ninfer::loop::LoopTarget::kQsaO, T, s);
         }
     }
 }
@@ -2901,7 +2901,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
     cudaStream_t s = ctx_.stream;
     const int T    = x.ne[1];
     // gated_workspace per-target LoRA hooks (v3 loop adapter): the step run_layers is running.
-    const bool loop_hook = loop_hook_active_ && loop_hook_layer_ == gidx;
+    const bool loop_hook = loop_hook_active_ && loop_hook_compact_ == gidx;
     const int loop_N  = static_cast<int>(dimension(config_.hidden_size));
     const int loop_hv = static_cast<int>(dimension(config_.gdn->linear_num_value_heads));
     const int loop_ZV = static_cast<int>(dimension(config_.gdn->value_width()));
@@ -2910,7 +2910,7 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                                    ninfer::loop::LoopTarget target) {
         if (!loop_hook) { return; }
         ninfer::loop::loop_lora_add_bf16(in.data, in_ld, out.data, out_ld, loop_hook_pass_,
-                                         gidx, target, T, s);
+                                         loop_hook_layer_, target, T, s);
     };
     // NINFER_GDN_SKIP_* (diagnostic, single-token only): leave one stage of the GDN mixer out of the
     // step so its share of the per-token GPU time is read from the decode rate. Numbers are
@@ -2941,16 +2941,16 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
         if (!(gdn_skip_ctrl && T == 1)) {
             const auto& la = ninfer::loop::loop_adapter();
             const bool loop_ab = loop_hook &&
-                                 (la.has_lora(loop_hook_pass_, gidx, ninfer::loop::LoopTarget::kGdnA) ||
-                                  la.has_lora(loop_hook_pass_, gidx, ninfer::loop::LoopTarget::kGdnB));
+                                 (la.has_lora(loop_hook_pass_, loop_hook_layer_, ninfer::loop::LoopTarget::kGdnA) ||
+                                  la.has_lora(loop_hook_pass_, loop_hook_layer_, ninfer::loop::LoopTarget::kGdnB));
             if (loop_ab) {
                 ops::gdn_control_proj(h, p.control, p.a_log, p.dt_bias, {g, beta, true}, work_,
                                       ctx_.execution_view());
                 ninfer::loop::loop_lora_add_bf16_f32(h.data, loop_N, static_cast<float*>(g.data),
-                                                    loop_hv, loop_hook_pass_, gidx,
+                                                    loop_hv, loop_hook_pass_, loop_hook_layer_,
                                                     ninfer::loop::LoopTarget::kGdnA, T, s);
                 ninfer::loop::loop_lora_add_bf16_f32(h.data, loop_N, static_cast<float*>(beta.data),
-                                                    loop_hv, loop_hook_pass_, gidx,
+                                                    loop_hv, loop_hook_pass_, loop_hook_layer_,
                                                     ninfer::loop::LoopTarget::kGdnB, T, s);
                 ninfer::loop::loop_gdn_control_epilogue(static_cast<float*>(g.data),
                                                         static_cast<float*>(beta.data),
@@ -3507,9 +3507,9 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
     if (ninfer::loop::loop_adapter().loaded() && !ninfer::loop::loop_adapter_bypass() &&
         !loop_experiment) {
         throw std::logic_error(
-            "loop: the adapter is loaded but this build does not drive the loop schedule yet; "
-            "set NINFER_LOOP_BYPASS=1 (or unset NINFER_LOOP_ADAPTER) for stock single-pass output, or "
-            "NINFER_LOOP_EXPERIMENT=1 for the mechanics-only forward path (no LoRA/coda hooks yet)");
+            "loop: the adapter is loaded; set NINFER_LOOP_BYPASS=1 (or unset NINFER_LOOP_ADAPTER) "
+            "for stock single-pass output, or NINFER_LOOP_EXPERIMENT=1 to run the looped schedule "
+            "(gated_workspace per-target LoRA hooks included; dual-coda kAttn/kMlp unchanged)");
     }
     const bool prefill = ph == Phase::Prefill;
     const auto nan_probe = [&](const char* tag, const Tensor& value, std::size_t layer) {
@@ -3685,6 +3685,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
         const bool full     = attention_mixer(kind);
         const bool indexed  = kind == MixerKind::IndexedAttention;
         const auto compact  = dimension(config_.compact_layer_indices[layer]);
+        loop_hook_compact_  = compact;
         const bool hc       = hc_enabled();
         const int tokens    = x.ne[1];
         // NINFER_SKIP_HC (diagnostic, decode only): leave the four-stream mixers out of the step so

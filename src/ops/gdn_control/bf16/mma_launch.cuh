@@ -102,7 +102,7 @@ bool launch_mma(const Inputs& in, GdnControlOutputs out, Scratch scratch,
                 const int count =
                     static_cast<int>(std::min<std::int64_t>(in.x.ne[1] - first, capacity));
                 submit(in.x.slice(1, first, count),
-                       {out.g.slice(1, first, count), out.beta.slice(1, first, count)},
+                       {out.g.slice(1, first, count), out.beta.slice(1, first, count), out.raw},
                        norm ? norm->normalized.slice(1, first, count) : Tensor{});
                 first += count;
             }

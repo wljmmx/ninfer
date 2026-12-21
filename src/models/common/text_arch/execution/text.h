@@ -305,6 +305,10 @@ private:
     bool loop_hook_active_ = false;
     std::int32_t loop_hook_pass_ = 0;
     std::int64_t loop_hook_layer_ = -1;
+    /// The per-mixer-kind compact index run_layers passes to gdn_mix/qsa_mix/attn_mix (their
+    /// `gidx`/`fidx` argument): the hook tests compare that argument against this, while the LoRA
+    /// lookup uses the physical layer in loop_hook_layer_.
+    std::int32_t loop_hook_compact_ = -1;
     bool loop_scratch_resize(std::int32_t tokens);
     void loop_capture_residual(float* dst, std::int32_t tokens);
     void loop_apply_residual(const float* src, std::int32_t tokens);

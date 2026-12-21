@@ -1991,6 +1991,24 @@ bool lora_bf16_pair(const char* tag, int pass, int64_t layer, LoopTarget target,
     return pair_out != nullptr && pair_out->valid();
 }
 
+// diagnostic: NINFER_LOOP_TRACE counts hook invocations per target (first N lines; default 64)
+void loop_trace_hook(int pass, int64_t layer, LoopTarget target, const LoopLoraPair* pair,
+                     int n_tok) {
+    static int traced = 0;
+    static const int trace_limit = [] {
+        const char* v = std::getenv("NINFER_LOOP_TRACE");
+        const int n = (v != nullptr && *v != '\0') ? std::atoi(v) : 64;
+        return n > 0 ? n : 64;
+    }();
+    if (std::getenv("NINFER_LOOP_TRACE") != nullptr && traced < trace_limit) {
+        ++traced;
+        std::fprintf(stderr, "[loop-lora] pass=%d layer=%lld target=%d rank=%d in=%d out=%d n=%d\n",
+                     pass, static_cast<long long>(layer), static_cast<int>(target), pair->rank,
+                     pair->in_dim, pair->out_dim, n_tok);
+        std::fflush(stderr);
+    }
+}
+
 }  // namespace
 
 void loop_lora_add_bf16(const void* x_bf16, int x_ld, void* y_bf16, int y_ld, int pass,
@@ -2000,22 +2018,7 @@ void loop_lora_add_bf16(const void* x_bf16, int x_ld, void* y_bf16, int y_ld, in
         n_tok <= 0) {
         return;
     }
-    {   // diagnostic: NINFER_LOOP_TRACE counts hook invocations per target (first N lines; default 64)
-        static int traced = 0;
-        static const int trace_limit = [] {
-            const char* v = std::getenv("NINFER_LOOP_TRACE");
-            const int n = (v != nullptr && *v != '\0') ? std::atoi(v) : 64;
-            return n > 0 ? n : 64;
-        }();
-        if (std::getenv("NINFER_LOOP_TRACE") != nullptr && traced < trace_limit) {
-            ++traced;
-            std::fprintf(stderr,
-                         "[loop-lora] pass=%d layer=%lld target=%d rank=%d in=%d out=%d n=%d\n",
-                         pass, static_cast<long long>(layer), static_cast<int>(target), pair->rank,
-                         pair->in_dim, pair->out_dim, n_tok);
-            std::fflush(stderr);
-        }
-    }
+    loop_trace_hook(pass, layer, target, pair, n_tok);
     auto* cuda_stream = reinterpret_cast<cudaStream_t>(stream);
     auto& scratch     = bf16_scratch();
     if (!ensure_float(&scratch.x, &scratch.x_cap,
@@ -2047,6 +2050,7 @@ void loop_lora_add_bf16_rows(const void* x_bf16, int x_ld, void* y_bf16, int y_l
         n_tok <= 0 || rows <= 0 || row_begin < 0 || row_begin + rows > pair->out_dim) {
         return;
     }
+    loop_trace_hook(pass, layer, target, pair, n_tok);
     auto* cuda_stream = reinterpret_cast<cudaStream_t>(stream);
     auto& scratch     = bf16_scratch();
     if (!ensure_float(&scratch.x, &scratch.x_cap,
@@ -2079,6 +2083,7 @@ void loop_lora_add_bf16_f32(const void* x_bf16, int x_ld, float* y, int y_ld, in
         n_tok <= 0) {
         return;
     }
+    loop_trace_hook(pass, layer, target, pair, n_tok);
     auto* cuda_stream = reinterpret_cast<cudaStream_t>(stream);
     auto& scratch     = bf16_scratch();
     if (!ensure_float(&scratch.x, &scratch.x_cap,
