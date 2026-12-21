@@ -3454,6 +3454,8 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         const char* loop_margin_env = std::getenv("NINFER_LOOP_AUTOFIT_MARGIN");
         const bool loop_wddm_on =
             ninfer::controller_wddm_governor_enabled() &&
+            ninfer::controller_recipe_startup().variant ==
+                ninfer::ControllerRecipeVariant::Q4Native &&
             !(loop_margin_env != nullptr && loop_margin_env[0] == '0' &&
               loop_margin_env[1] == '\0');
         if (const char* low_text = std::getenv("NINFER_WDDM_GOVERNOR_LOW_MIB");

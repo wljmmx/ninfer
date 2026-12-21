@@ -4053,6 +4053,23 @@ private:
             std::fflush(stderr);
             return;
         }
+        // Runtime pool shrink is validated for the q4native recipe only. Precision's static
+        // host-leg seat tables and native e2's per-expert host complement are family-managed and
+        // do not have a whole-step graph recapture contract yet; shrinking that pool invalidated
+        // the precision static partition (cudaErrorIllegalAddress after idle resize in the
+        // 15:29 precision 262k smoke). Keep WDDM governor/auto-fit margin q4native-only until
+        // precision/e2 have their own recapture tests; the recipe profile still applies.
+        if (ninfer::controller_recipe_startup().variant !=
+            ninfer::ControllerRecipeVariant::Q4Native) {
+            wddm_governor_enabled_ = false;
+            std::fprintf(stderr,
+                         "[wddm-governor] disabled: variant=%s uses family-managed memory "
+                         "geometry (q4native-only runtime shrink)\n",
+                         ninfer::controller_recipe_variant_name(
+                             ninfer::controller_recipe_startup().variant));
+            std::fflush(stderr);
+            return;
+        }
         wddm_low_mib_ = wddm_env_positive("NINFER_WDDM_GOVERNOR_LOW_MIB", 700.0);
         wddm_high_mib_ = wddm_env_positive("NINFER_WDDM_GOVERNOR_HIGH_MIB", 1000.0);
         if (wddm_high_mib_ <= wddm_low_mib_) wddm_high_mib_ = wddm_low_mib_ + 300.0;
