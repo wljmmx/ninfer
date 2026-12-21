@@ -58,8 +58,8 @@ __host__ __device__ constexpr int grid_bytes(int t) {
          : t == kIQ3_XXS ? 256 * 4 : t == kIQ3_S ? 512 * 4 : 0;
 }
 
-// Where value k of a 32-value half-block is stored in the AB=80 block (Strata's perm32): the
-// int8 mma fragments' lane order is this permutation of the natural order.
+// Strata's Q2_0-path permutation (unused by the native IQ layout below; kept because the Q2_0
+// quantizer in moe_fused.cu uses it). The native IQ path stores its codes in natural order.
 __host__ __device__ constexpr int perm32(int k) { return 8 * (k & 3) + 4 * (k >> 4) + ((k & 15) >> 2); }
 
 __device__ __forceinline__ std::uint32_t ld16(const std::uint8_t* p) {
@@ -257,35 +257,46 @@ __device__ __forceinline__ void mma16(int (&d)[4], std::uint32_t a0, std::uint32
         : "r"(a0), "r"(a1), "r"(b0), "r"(kMagic));
 }
 
-// One warp quantises 64 floats into one AB=80 block (Strata's quant_act_kernel / quantize_act_native):
-//   codes: out[act_pos(lane)] = q(values lane), out[32 + act_pos(lane)] = q(values 32+lane),
-//          q = round(x * 127 / amax) in int8, amax over the 32 values of each half;
-//   scales: float4 at out+64 = {d0, -(MAGICF + sum0), d1, -(MAGICF + sum1)}, d = amax/127.
-// The two negative (MAGIC+sum) floats are the int32 "code sum" terms for the formats with a
-// minimum (not our IQ types); they are written for layout compatibility with Strata's AB block.
-__device__ __forceinline__ void quantize_act_64_warp(const float* x64, std::uint8_t* out,
-                                                     int lane) {
-    const float v0 = x64[lane], v1 = x64[32 + lane];
+// One warp quantises 64 floats into one AB=80 block - Strata's native IQ quantizer
+// (quant_act_nat_kernel, used by quantize_act_native), NOT the Q2_0 path's permuted one:
+//   codes: out[lane] = q(values lane), out[32 + lane] = q(values 32+lane) in natural order,
+//          q = clamp(round(x * 127 / amax), -127, 127), amax over the 32 values of each half,
+//          non-finite inputs treated as 0;
+//   scales: float4 at out+64 = {d0, d1, sum0, sum1}, d = amax/127, sum = the int32 code sums
+//          (the code sums are read only by formats with a minimum - not the IQ types).
+// The kernel reads the scales as float2 at out+64: .x = d0 (first 32 values), .y = d1 (second 32).
+__device__ __forceinline__ void quantize_act_64_values(float v0, float v1, std::uint8_t* out,
+                                                      int lane) {
     float a0 = fabsf(v0), a1 = fabsf(v1);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
         a0 = fmaxf(a0, __shfl_xor_sync(0xffffffffu, a0, o));
         a1 = fmaxf(a1, __shfl_xor_sync(0xffffffffu, a1, o));
     }
-    const int q0 = a0 > 0.0f ? __float2int_rn(v0 * (127.0f / a0)) : 0;
-    const int q1 = a1 > 0.0f ? __float2int_rn(v1 * (127.0f / a1)) : 0;
+    const int q0 = (a0 > 0.0f && isfinite(a0))
+                       ? max(-127, min(127, __float2int_rn(v0 * (127.0f / a0))))
+                       : 0;
+    const int q1 = (a1 > 0.0f && isfinite(a1))
+                       ? max(-127, min(127, __float2int_rn(v1 * (127.0f / a1))))
+                       : 0;
     int s0 = q0, s1 = q1;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
         s0 += __shfl_xor_sync(0xffffffffu, s0, o);
         s1 += __shfl_xor_sync(0xffffffffu, s1, o);
     }
-    out[perm32(lane)]               = std::uint8_t(std::int8_t(q0));
-    out[32 + perm32(lane)]          = std::uint8_t(std::int8_t(q1));
+    out[lane]                       = std::uint8_t(std::int8_t(q0));
+    out[32 + lane]                  = std::uint8_t(std::int8_t(q1));
     if (lane == 0) {
         *reinterpret_cast<float4*>(out + 64) =
-            make_float4(a0 / 127.0f, -(kMagicF + float(s0)), a1 / 127.0f, -(kMagicF + float(s1)));
+            make_float4(isfinite(a0) ? a0 / 127.0f : 0.0f,
+                        isfinite(a1) ? a1 / 127.0f : 0.0f, float(s0), float(s1));
     }
+}
+
+__device__ __forceinline__ void quantize_act_64_warp(const float* x64, std::uint8_t* out,
+                                                     int lane) {
+    quantize_act_64_values(x64[lane], x64[32 + lane], out, lane);
 }
 
 } // namespace ninfer::ops::detail::ggml::iq8

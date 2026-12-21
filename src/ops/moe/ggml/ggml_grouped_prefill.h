@@ -36,4 +36,18 @@ void launch_grouped_prefill(const Tensor& x, const ExpertBanks& banks, int hidde
                             const Tensor& coefficients, Tensor& out, MemoryArena& workspace,
                             cudaStream_t stream);
 
+// Audit 235 (P1): Strata-style fused int8-IQ prompt-expert path for the Flash-Next geometry only
+// (H=2560, I=640, E=512, top_k=10): gate/up IQ2_XXS..IQ3_S (5 types) + down Q2_0 / IQ4_NL.
+// Enabled only by NINFER_GGML_GROUPED_IQINT8=1 (checked at the launch_routed_swiglu call site and
+// in routed_swiglu_workspace_bytes); default off.  Separate workspace shape from the grouped
+// prefill above (xa int8, H int8, sliced FP32 contributions).
+[[nodiscard]] bool grouped_iq_int8_supported(const ExpertBanks& banks, int hidden,
+                                             int intermediate, int experts, int top_k);
+[[nodiscard]] std::size_t grouped_iq_int8_workspace_bytes(int top_k, int intermediate, int hidden,
+                                                          int experts, int tokens);
+void launch_grouped_iq_int8(const Tensor& x, const ExpertBanks& banks, int hidden, int intermediate,
+                            int experts, int top_k, MoeEpilogue mode, const Tensor& ids,
+                            const Tensor& coefficients, Tensor& out, MemoryArena& workspace,
+                            cudaStream_t stream);
+
 } // namespace ninfer::ops::detail::ggml

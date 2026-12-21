@@ -4184,6 +4184,12 @@ std::size_t routed_swiglu_workspace_bytes(int top_k, int intermediate, int hidde
         std::getenv("NINFER_GGML_GROUPED") != nullptr
             ? grouped_prefill_workspace_bytes(top_k, intermediate, hidden, experts, tokens)
             : 0;
+    // Audit 235 (P1): the Strata-style int8-IQ path has its own scratch (xa int8, H int8, sliced
+    // FP32 contributions, route/tile tables); price it when its env switch is on.
+    const std::size_t grouped_iq_int8 =
+        std::getenv("NINFER_GGML_GROUPED_IQINT8") != nullptr
+            ? grouped_iq_int8_workspace_bytes(top_k, intermediate, hidden, experts, tokens)
+            : 0;
     const std::size_t products = products_bytes(top_k, intermediate, tokens);
     // The blocked form needs its grouping tables beside the products, and the down pass its per-route
     // contributions (ledger 106) and the int8 products the mma form reads (ledger 107); priced here for
@@ -4191,7 +4197,9 @@ std::size_t routed_swiglu_workspace_bytes(int top_k, int intermediate, int hidde
     // int8 activation the mma gate/up reads (ledger 114) is priced the same way, unconditionally: the
     // pricer cannot see the bank's encoding, and one formula for both sides is what keeps the arena
     // from being asked for two spans.
-    if (!row_block_applies(top_k, experts, tokens)) { return std::max(products, grouped_prefill); }
+    if (!row_block_applies(top_k, experts, tokens)) {
+        return std::max(std::max(products, grouped_prefill), grouped_iq_int8);
+    }
     const std::size_t tables = grouped_bytes(top_k, experts, tokens);
     const std::size_t aligned = (products + tables + (kDownContribAlign - 1)) / kDownContribAlign *
                                 kDownContribAlign;
@@ -4200,7 +4208,7 @@ std::size_t routed_swiglu_workspace_bytes(int top_k, int intermediate, int hidde
                              kDownContribAlign * kDownContribAlign;
     const std::size_t x_i8 = (routed_x_i8_bytes(hidden, tokens) + kDownContribAlign - 1) /
                              kDownContribAlign * kDownContribAlign;
-    return std::max(aligned + contrib + h_i8 + x_i8, grouped_prefill);
+    return std::max(std::max(aligned + contrib + h_i8 + x_i8, grouped_prefill), grouped_iq_int8);
 }
 
 // P1-C (ledger 141): the streaming workspace's own size - the same carve as the one-shot form, so
@@ -4246,6 +4254,22 @@ void launch_routed_swiglu(const Tensor& x, const ExpertBanks& banks, int hidden,
                           const Tensor& ids, const Tensor& coefficients, const SharedExpert* shared,
                           Tensor& out, MemoryArena& workspace, cudaStream_t stream,
                           MoeStreamWorkspace* ws, bool defer_reduce) {
+
+    // Audit 235 (P1): the Strata-style fused int8-IQ prompt-expert path.  Opt-in via
+    // NINFER_GGML_GROUPED_IQINT8=1; the Flash-Next geometry and the 5 IQ gate/up + 2 down types
+    // only.  Everything else (other families, other shapes, small token counts) falls through to
+    // the existing paths unchanged.
+    static const bool iq_int8_on = [] {
+        const char* v = std::getenv("NINFER_GGML_GROUPED_IQINT8");
+        return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
+    }();
+    if (iq_int8_on && shared == nullptr && subset.kind == ExpertSubsetKind::All && ws == nullptr &&
+        !defer_reduce && x.ne[1] >= 64 &&
+        grouped_iq_int8_supported(banks, hidden, intermediate, experts, top_k)) {
+        launch_grouped_iq_int8(x, banks, hidden, intermediate, experts, top_k, mode, ids,
+                               coefficients, out, workspace, stream);
+        return;
+    }
 
     // NINFER_GGML_GROUPED=1: the resident expert-major prefill. The token form runs one GEMV per
     // route, so an expert's rows are re-read by every route that names it (~32x at a 1024-token
@@ -5104,5 +5128,4 @@ void launch_routed_swiglu_reduce(int hidden, int experts, int tokens, int top_k,
 }
 
 } // namespace ninfer::ops::detail::ggml
-
 

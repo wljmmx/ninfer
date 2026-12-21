@@ -10614,3 +10614,41 @@ A/B 验证、opt-out。**新 profile 默认仍是 route4k（artifact 根 `expert
 - **precision adaptive**：开启 `adaptive=1` + 旧 zero profile + `--no-cuda-graph` + WDDM off 的 C1 262k smoke：HTTP200/no crash，但 post `route_samples=0, switches=0`（precision 的 GGML host-leg/decode 路径未走到现有 ensure_split/fused ensure host-route计数点；仅 prefill/启动 pivot 路径不计）。故 **precision 的 policy-selected hist profile 生效已验证；其在线 route-count 自适应重选目前是安全 no-op，未实现/未验证切换**（q4native 已实现并实测切换/repivot；precision repivot 接口共用但触发未验证）。若需 precision自适应，下一轮需在其 GGML MoE decode路径补轻量计数点或接受只用启动bucket选择。
 - **gates**：moe §237/239 用 strict profile env 验证 q4native 与 precision 24-id/PPL golden、4k/32k A/B；本轮策略只改变 profile 文件选择（q4native默认 p4k 与 root route4k 同 sha；precision root zero→hist4k 需以 moe gates 为准）；`ninfer_controller_recipe_test` 旧单测仍ok未改。未再跑完整 C4 43/43（WDDM/loop路径与本轮selection/adaptive互斥：adaptive 默认 off，显式 NINFER_EXPERT_PROFILE 时固定；建议后续回归）。
 - **未完成/限制**：Q4native/P4k/32k/262k A/B 数字见 §237–239（moe）；本轮未做真实长prompt runtime bucket切换全程（只证明1600样本低阈值自适应、以及启动bucket override）；precision online counts缺口如上；adaptive 默认关闭，不改变现发布默认数值；release 仍未动。
+
+## 241. 2026-12-21 17:05–18:2x iq3-grouped-prefill：P1 落地 — Strata 风格 int8-IQ fused prompt experts（env-gated）。kernel 事件 −26%（median 3.91 vs 6.12 ms/layer），整模 prefill 小胜 +2–4%（噪声内），PPL −0.51%
+
+在 §233/§234（审计 + P0 解码器/微基准 GO 信号）之后，按 lead GO 实现 P1（只 5 IQ gate/up + 2 down，无 staging/KQ/F16/TQ/NVFP4/HIP），env `NINFER_GGML_GROUPED_IQINT8=1`，默认关。
+
+### 241.1 实现（文件 / 接入）
+- 新 **`src/ops/moe/ggml/ggml_iq_fused.cu`**（~800 行；`sources.cmake` 加入）：
+  - `iq8_gate_up_kernel<WT>`（WT=6..10）：Strata native_kernel GU 的移植，512 threads / 16 warps、ww=2、item=128 routed rows × 128 weight rows（64 features：gate rows 0-7 / up rows 8-15 成对）、40 个 64-value K stage、4 级 cp.async 激活环（AB=80）、2 层 weight 缓冲（WLD=80）、双缓冲解码（前 256 线程，`iq8::load_unit_words`/`convert_subblock`）、`ldsm4` + `m16n8k32`（per-16 类型 IQ2_XS/IQ2_S 用两次 `m16n8k16`）、MAGIC bias + scale FMA、寄存器内 SwiGLU、H 按 32 features 量化为 int8（800 B/row）。
+  - `iq8_down_kernel<WT>`（Q2_0 / IQ4_NL）：K=640 → 10 stage，按 512-col slice（5 次）× fb 4 blocks；写 FP32 `contrib[assignment][512]`，复用同序 `down_reduce_kernel`。
+  - 附：`iq8_group_routes_kernel`（同 grouped 的 counting sort）、`iq8_tables_kernel`（128-row tile 表，`ts/tiles`）、`iq8_quant_x_kernel`（bf16 x → xa AB=80，natural order）、`iq8_down_reduce_kernel`。
+  - ExpertBank 寻址（`iq8_expert_row`，同 grouped 的 `expert_row`；4K prefill 时 host flags null → 全 device）。
+  - 调试（env）：`NINFER_IQ8_VERIFY=1` host 参考校核（见 241.3）。
+- `ggml_iq_int8.cuh`：**修正 AB=80 量化布局** —— P0 抄的是 Q2_0 path 的 `quant_act_kernel`（`perm32` + MAGIC-code-sum）；native IQ path 是 `quant_act_nat_kernel`：code **natural order**、`out[64..79]={d0,d1,sum0,sum1}`（kernel 读 float2 `.x/.y`）。`quantize_act_64_values` 已改为 native；独立 P0 test 相应更新并通过（AB=80 64 groups ok）。
+- `ggml_experts.cu`：`NINFER_GGML_GROUPED_IQINT8=1`（strtol，默认关）时 `launch_routed_swiglu` 最前分流（`shared==nullptr`、`subset=All`、`ws==nullptr`、`!defer_reduce`、`x.ne[1]>=64`、`grouped_iq_int8_supported`：hidden=2560/inter=640/gate=up∈6..10/down∈{3,4}）；`routed_swiglu_workspace_bytes` 计入其 workspace（4K≈128 MB：xa 13 MB + H 32 MB + contrib 83 MB + tables）。
+- `ggml_grouped_prefill.h` 声明 3 个入口。默认路径/Qwen4-35B 其余分支未动。
+
+### 241.2 修正的 3 个 bring-up bug（均 env-gated 新路径内）
+1. **tiles 对齐**：int2 tiles 紧跟 int 数组导致 4-byte 对齐 → `cudaErrorMisalignedAddress`。carve/bytes 在 tiles 前加 16-byte 对齐（4K 时 `p` 为 4-mod-8）。
+2. **AB=80 布局**：见 241.1（用错 Q2_0 quantizer）→ 逐 token 输出全错（PPL 46730）。
+3. **contrib 行号**：tile 里 `row0+r` 是 `order[]` 的**位置**，而 `down_reduce_kernel` 读的是 token-major **assignment index** (`t*top_k+r`)。down 的 epilogue 改为 `contrib[order[row0+r]*slice_cols + ...]`；H 的 row 仍按位置（GU 写 / down 读一致，`srow` 的 GU 侧用 `order[row0+tid]/top_k` 取 token）。
+
+### 241.3 正确性（同窗 bench_mutex）
+- `NINFER_IQ8_VERIFY=1` host 参考（同 ha/xa/解码）：**gate_up** 每层第一条 route 的 640 features 与 host 参考 **0 mismatch**（48/48 层，`row_code_bad=0`）；**down** slice0 512 cols 与该 H 的 host 参考 **bad=0，worst 7.5e-9**。
+- PPL（ctx4096/stride2048/fp8/BUDGET15000）：baseline 旧 exe **58.44483** → P1 **58.14662**（−0.51%）；f32 token 参考 57.38108（P0 时值）。tsv sha `9eced708…`。
+- 4K prompt greedy 24：前 6 token 相同（760 1156 369 9859 728 310），第 7 起分叉：P1 `… 1076 3404 11 1042 728 1066 1380 310 381 264 18717 11 18717 11 321 18717 13 271`（baseline 第7个 328）。**不是逐位**：与 default 同属 int8 激活量化+int8 mma，但量化/舍入与累加次序不同（Strata native path）；与 §232 的 f16 路径同类容忍度口径。
+- 24-id anchor（57 prompt tokens；`x.ne[1]>=64` 未触发 grouped）：`760 1156 369 9859 264 4145 3296 … 895`，与已知逐位一致（回归安全）。
+- 未跑 nsys；[moe-time]/[moe-block]/[ffn] 事件拆分代替。
+
+### 241.4 性能（4K prompt / max-new1 / fp8 ctx8192 / bench_mutex；fix 之后）
+| | gate_up ms | down ms | total ms/layer |
+|---|---:|---:|---:|
+| 默认（旧 exe `[moe-block]`，48层） median / mean | 4.109 / 4.150 | 2.009 / 2.201 | **6.12 / 6.35** |
+| P1 `NINFER_MOE_PREFILL_TIME`（48层） median / mean | 2.343 / 2.78 | 1.570 / 2.36 | **3.91 / 5.14** |
+
+- 事件口径：**median −36%，trimmed-mean −26%**（mean 被首层 8.2/22.0 等尖峰拉高）；`[ffn]` split（`STAGE_TIMING+ROUTE_SPLIT`）：route wait **14.9 ms**（baseline 17.3），ffn 28.1–34.0（baseline 32.0）→ 每层约 −1.5 ms。
+- 端到端 prefill（4K，交错，quiet）：一次 5-pair（剔除一对外部抖动 1330/1170）：old 2090/2070/2120/2120（med 2105） vs IQINT8 1990/2130/2240/2230（med **2185**）→ **+2–4%**（pair 比值 0.95/1.03/1.06/1.05）。更早的 3-pair：old med 2020 vs iq8 med 2000（≈equal）。**整模只有小胜/噪声内**：kernel 事件 −26% 只换来约 +2–4% wall，因为 ffn 的 30 ms 里其余（ensure/upload/mixer/等）占大头（route wait 14.9 仍含非 GEMM 部分）。
+- 结论：**P1 在 kernel 事件口径明确胜**（3.91/5.14 vs 6.12/6.35），端到端 **小幅正收益（约 +2–4%，受噪声限制）**；比 §234 microbench 的 2× 缩水很多。**env 默认关**；是否默认化由 lead/user 决定（还需要 24-id→N-id 更多证据）。如要求 ≥20% 整模 prefill：这条路不够，建议停在此处。
+- 证据：`.temp/iq3_grouped/{s10..s19.json, logs/p1_*, logs/cmp_*}`；build `ninfer`/`ninfer-perplexity` exit 0；verify 输出在 `logs/p1_4k_verify.log`。
