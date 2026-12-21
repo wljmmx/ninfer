@@ -190,8 +190,8 @@ std::optional<CheckpointHandle> ProgramImpl::import_checkpoint_current_layout(
     if (!kv.loop_kv_bytes.empty()) {
         const auto& loop = ninfer::loop::loop_adapter();
         const std::size_t passes = kv.loop_kv_bytes.size();
-        if (!loop.loaded() || loop.num_passes < 2 ||
-            static_cast<std::size_t>(loop.num_passes) != passes + 1U) {
+        if (!loop.loaded() || loop.active_passes < 2 ||
+            static_cast<std::size_t>(loop.active_passes) != passes + 1U) {
             discard_tier_source(*source);
             if (error != nullptr) {
                 *error = "cache record loop pass count does not match the loaded loop adapter";
@@ -312,8 +312,8 @@ std::optional<TierSource> ProgramImpl::import_checkpoint_source(
         const std::size_t loop_passes = kv.loop_kv_bytes.size();
         if (loop_passes != 0) {
             const auto& loop = ninfer::loop::loop_adapter();
-            if (!loop.loaded() || loop.num_passes < 2 ||
-                static_cast<std::size_t>(loop.num_passes) != loop_passes + 1U) {
+            if (!loop.loaded() || loop.active_passes < 2 ||
+                static_cast<std::size_t>(loop.active_passes) != loop_passes + 1U) {
                 error = "loop checkpoint carries a different pass count than the loaded loop adapter";
                 return std::nullopt;
             }

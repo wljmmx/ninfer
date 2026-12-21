@@ -122,7 +122,7 @@ RequestBasePlan ProgramImpl::plan_request(PreparedPromptData&& prompt,
         // Strata-compatible identity from the adapter and the runtime bypass.
         const auto& adapter = ninfer::loop::loop_adapter();
         const int active_passes =
-            adapter.loaded() && !ninfer::loop::loop_adapter_bypass() ? adapter.num_passes : 1;
+            adapter.loaded() && !ninfer::loop::loop_adapter_bypass() ? adapter.active_passes : 1;
         base->loop_key = ninfer::loop::loop_cache_key_for(
             adapter.loaded(), active_passes, adapter.cd_omega, adapter.cd_thinking,
             adapter.think_start_id, adapter.think_end_id);

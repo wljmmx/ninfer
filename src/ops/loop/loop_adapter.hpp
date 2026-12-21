@@ -67,7 +67,9 @@ struct LoopStep {
 
 struct LoopAdapter {
     bool is_loaded = false;
-    int num_passes = 1;            ///< T (1 = off, 2+ = looped)
+    int num_passes = 1;            ///< planned/startup capacity T (largest selectable depth)
+    int active_passes = 1;         ///< currently folded/executed T (2..num_passes)
+    int default_passes = 1;        ///< NINFER_LOOP_PASSES startup T (auto -> this)
     int core_start = 16;           ///< inclusive
     int core_end = 32;             ///< exclusive
     int coda_lora_layers = 8;      ///< layers [core_end, core_end + coda_lora_layers)
@@ -96,6 +98,7 @@ struct LoopAdapter {
     std::vector<float> coda_cd;    ///< meta.cd_omega, one per coda layer (host copy)
 
     bool loaded() const { return is_loaded && num_passes >= 2; }
+    /// Number of extra pass sets the startup planner allocated (capacity, not active T).
     int core_len() const { return core_end - core_start; }
     int extra_passes() const { return loaded() ? (num_passes - 1) : 0; }
 
@@ -127,6 +130,12 @@ const LoopAdapter& loop_adapter();
 bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
                        int64_t n_embd, int64_t hc, std::string& summary, std::string& err, bool cd_thinking = false,
                        int32_t think_start_id = 248068, int32_t think_end_id = 248069);
+
+/// Re-fold the already-loaded adapter for another active T in 2..num_passes and replace its
+/// device store. The planned capacity (num_passes / state slot layout) does not move. Caller must
+/// own an exclusive request gate and release captured decode graphs first; the load is synchronous
+/// and decodes eagerly afterwards. On failure the previous active weight set is restored.
+bool loop_adapter_set_active_passes(int active_passes, std::string& summary, std::string& err);
 
 /// strata_dual_coda_loop_v1 files only: which coda LoRA set to use ("universal" for Ultra / Balanced / GGUF quants,
 /// "compact" for the Compact tier). Call before loop_adapter_load. Default "universal".

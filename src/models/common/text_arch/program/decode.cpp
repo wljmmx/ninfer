@@ -52,7 +52,7 @@ std::uint32_t loop_extra_pass_rows() {
     if (std::getenv("NINFER_LOOP_EXPERIMENT") == nullptr) { return 0; }
     const auto& adapter = ninfer::loop::loop_adapter();
     if (!adapter.loaded() || ninfer::loop::loop_adapter_bypass()) { return 0; }
-    return adapter.num_passes > 1 ? static_cast<std::uint32_t>(adapter.num_passes - 1) : 0U;
+    return adapter.active_passes > 1 ? static_cast<std::uint32_t>(adapter.active_passes - 1) : 0U;
 }
 
 auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
@@ -869,7 +869,11 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                     qsa_pin_host_leg ? execution::loop_extra_pass_rows() : 0U;
                 if (loop_extra > 0) {
                     const std::uint64_t loop_table_rows = stream_runtime->table_rows();
-                    const std::uint64_t loop_passes = static_cast<std::uint64_t>(loop_extra) + 1U;
+                    // Rows are laid out for the startup capacity (max_concurrency * capacity);
+                    // active T is only a prefix of those pass rows.
+                    const auto& loop_now = ninfer::loop::loop_adapter();
+                    const std::uint64_t loop_passes =
+                        static_cast<std::uint64_t>(loop_now.num_passes);
                     if (loop_table_rows == 0 || loop_table_rows % loop_passes != 0) {
                         throw std::logic_error(
                             "loop: QSA table row count is not a multiple of the pass count");

@@ -167,9 +167,7 @@ public:
         return engine_->controller_control_state();
     }
     [[nodiscard]] ninfer::Engine::ControllerControlState
-    apply_controller_mode(std::string_view mode) {
-        return engine_->apply_controller_mode(mode);
-    }
+    apply_controller_mode(std::string_view mode);
     [[nodiscard]] ninfer::Engine::ControllerControlState
     apply_expert_freeze_policy(const ninfer::Engine::ExpertFreezePolicy& policy) {
         return engine_->apply_expert_freeze_policy(policy);
@@ -180,6 +178,7 @@ public:
     [[nodiscard]] ninfer::Engine::LoopControlState loop_control_state() const;
     [[nodiscard]] ninfer::Engine::LoopControlState set_loop_bypass(bool bypass);
     [[nodiscard]] ninfer::Engine::LoopControlState set_loop_passes(int passes);
+    [[nodiscard]] ninfer::Engine::LoopControlState set_loop_mode(std::string_view mode);
 
     [[nodiscard]] ninfer::ModelSamplingDefaults sampling_defaults() const {
         return engine_->sampling_defaults();

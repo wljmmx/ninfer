@@ -2302,6 +2302,13 @@ public:
         }
     }
 
+    // Runtime loop depth changes re-fold the adapter and change the pass schedule baked into any
+    // captured whole-step decode graph. Called from the control plane while its LoopRequestGate is
+    // exclusive (no request in flight), so the release is safe; decode is eager until restart.
+    void release_decode_graphs_for_loop_depth_switch() noexcept {
+        if (instance_.program) instance_.program->release_decode_graphs_for_memory();
+    }
+
     // 13.5-5 / open #1: the KV half, same acceptance, same lock discipline, same verdict log.
     [[nodiscard]] std::uint32_t resize_kv_pages_checked(std::uint32_t target_pages) {
         std::lock_guard serialize(resize_mutex_);

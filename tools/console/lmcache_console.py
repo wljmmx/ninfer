@@ -1856,9 +1856,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         body = self._read_body()
         try:
+            # /control/loop may re-fold the adapter weights (seconds on a slow disk) when the
+            # selected T changes; give it a longer proxy deadline than the cheap mode/freeze posts.
+            timeout = 60.0 if target == "/control/loop" else 10.0
             with urllib.request.urlopen(
-                    engine.request(target, data=body, method="POST", timeout=10.0),
-                    timeout=10.0) as response:
+                    engine.request(target, data=body, method="POST", timeout=timeout),
+                    timeout=timeout) as response:
                 payload = response.read()
                 status = response.status
         except urllib.error.HTTPError as exc:

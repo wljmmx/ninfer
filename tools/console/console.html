@@ -208,7 +208,11 @@ th.c,td.c{text-align:center}
   </div>
   <div class="modebox">
     <span class="mlbl">Loop</span>
-    <div class="seg"><div class="segbtn" id="ctlLoopBtn" onclick="toggleLoop()">循环开关</div></div>
+    <select id="ctlLoopSelect" onchange="setLoopDepth(this.value)"
+            style="background:#111;color:#ddd;border:1px solid #444;border-radius:6px;padding:4px 8px"
+            title="Loop 深度（auto 跟随控制器；tN 为循环 T 档）">
+      <option value="off">未加载</option>
+    </select>
     <span class="mlbl" id="ctlLoopState" style="opacity:.75">—</span>
   </div>
   <div class="grow"></div>
@@ -795,24 +799,52 @@ function modeKey(engineMode){
 function syncModeButtons(){
   document.querySelectorAll('.segbtn').forEach(el => el.classList.toggle('on', el.getAttribute('data-m') === ctlMode));
 }
-/* ---------- Loop 开关（引擎 /control/loop，经同源代理 /api/control/*） ----------
-   引擎启动时加载 adapter（NINFER_LOOP_ADAPTER）后 loop.loaded=true；页面只下发
-   passes=1（关闭，stock 单 pass）或 passes=loaded（开启），并回显引擎自报状态。 */
+/* ---------- Loop 深度档位（引擎 /control/loop，经同源代理 /api/control/*） ----------
+   引擎启动时加载 adapter（NINFER_LOOP_ADAPTER）后 loop.loaded=true；下拉给 auto / off /
+   t2..t<max_passes>。auto 由服务端按 controller requested mode 决定（auto→启动默认、
+   performance→容量最大、stable→T1）；tN 显式切换，回显服务端 mode/active_passes。 */
 function engLoop(){ return (ENGINE.info && ENGINE.info.loop) || ENGINE.loop || null; }
-function syncLoopButton(){
+function loopModeValue(L){
+  if (!L || !L.loaded) return 'off';
+  const m = L.mode;
+  if (m === 'auto' || m === 'off' || /^t\d+$/.test(m || '')) return m;
+  return (L.active_passes > 1) ? ('t' + L.active_passes) : 'off';
+}
+function loopStateText(L){
+  if (!L || !L.loaded) return '未加载（启动加 NINFER_LOOP_ADAPTER）';
+  const a = L.active_passes || 1;
+  if ((L.mode || '') === 'auto') return '自动 → T=' + a;
+  return a > 1 ? ('T=' + a) : '关闭 · T=1';
+}
+function syncLoopSelect(){
   const L = engLoop();
-  const btn = document.getElementById('ctlLoopBtn');
+  const sel = document.getElementById('ctlLoopSelect');
   const txt = document.getElementById('ctlLoopState');
-  if (!btn || !txt) return;
+  if (!sel || !txt) return;
   if (!L || !L.loaded){
-    btn.classList.remove('on'); btn.style.opacity = .5;
+    sel.disabled = true; sel.style.opacity = .5;
+    sel.innerHTML = '<option value="off">未加载</option>';
+    sel.value = 'off';
     txt.textContent = '未加载（启动加 NINFER_LOOP_ADAPTER）';
     return;
   }
-  btn.style.opacity = 1;
-  const on = L.active_passes > 1;
-  btn.classList.toggle('on', on);
-  txt.textContent = on ? ('开 · T=' + L.active_passes) : '关 · T=1';
+  sel.disabled = false; sel.style.opacity = 1;
+  let avail = Array.isArray(L.available_passes) ? L.available_passes.slice() : [];
+  if (!avail.length){
+    const mx = L.max_passes || L.passes || 1;
+    for (let t = 2; t <= mx; t++) avail.push(t);
+  }
+  const key = avail.join(',');
+  if (sel.dataset.avail !== key || sel.dataset.loaded !== '1'){
+    let html = '<option value="auto">自动（跟随控制器）</option>' +
+               '<option value="off">关闭（T=1）</option>';
+    for (const t of avail) html += '<option value="t' + t + '">T=' + t + '</option>';
+    sel.innerHTML = html;
+    sel.dataset.avail = key;
+    sel.dataset.loaded = '1';
+  }
+  sel.value = loopModeValue(L);
+  txt.textContent = loopStateText(L);
 }
 async function refreshLoopState(){
   try {
@@ -822,32 +854,39 @@ async function refreshLoopState(){
     if (j && j.loop){
       ENGINE.loop = j.loop;
       if (ENGINE.info) ENGINE.info.loop = j.loop;
-      syncLoopButton();
+      syncLoopSelect();
     }
   } catch (e) { /* the poll loop reports engine unreachability */ }
 }
-async function toggleLoop(){
+async function setLoopDepth(value){
   const L = engLoop();
   if (!L || !L.loaded){
     feedAdd('Loop 未加载：引擎启动时需要 NINFER_LOOP_ADAPTER（并可选 NINFER_LOOP_EXPERIMENT=1）', 'gap');
     return;
   }
-  const target = (L.active_passes > 1) ? 1 : L.passes;
+  const sel = document.getElementById('ctlLoopSelect');
+  let payload;
+  if (value === 'auto' || value === 'off') payload = {mode: value};
+  else if (/^t\d+$/.test(value || '')) payload = {passes: parseInt(value.slice(1), 10)};
+  else return;
+  if (sel) sel.disabled = true;
   try {
     const r = await fetch('/api/control/loop', {method:'POST',
-      headers:{'Content-Type':'application/json'}, body: JSON.stringify({passes: target})});
+      headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
     let j = null; try { j = await r.json(); } catch (e) { j = null; }
     if (!j || !j.ok){
-      feedAdd('Loop 切换被拒绝：' + ((j && (j.error || ('HTTP ' + r.status))) || ('HTTP ' + r.status)) +
+      feedAdd('Loop 档位切换被拒绝：' + ((j && (j.error || ('HTTP ' + r.status))) || ('HTTP ' + r.status)) +
               (j && j.detail ? ' — ' + j.detail : ''), 'gap');
+      await refreshLoopState();
       return;
     }
     if (j.loop){ ENGINE.loop = j.loop; if (ENGINE.info) ENGINE.info.loop = j.loop; }
-    syncLoopButton();
-    feedAdd('Loop ' + ((j.loop && j.loop.active_passes > 1) ?
-             ('已开启 · T=' + j.loop.active_passes) : '已关闭 · T=1'), 'mode');
+    syncLoopSelect();
+    feedAdd('Loop ' + loopStateText(j.loop), 'mode');
   } catch (e) {
     feedAdd('控制面不可达：' + e.message + '（需经 tools\\console.cmd 打开）', 'gap');
+  } finally {
+    if (sel) sel.disabled = false;
   }
 }
 function freezeText(c){

@@ -9758,3 +9758,113 @@ C1 能跑（base 2×8=16 槽≈2.46GB）；C2/C4 在 24GB 卡 + 20GB 27B 上按 
 - 证据：`.temp/flashnext_loop/smoke27_{c2_t2_cap2,c2_t2_cap2b,c2_auto_cap2,c2_t4_cap4,c4_t2_cap2,
   c2_stock,c2_t2,c2_t2_2k,t9_reject}.{out,err,json}`、`adapter27b_cap{2,4}/`（副本，JSON 改了
   max_passes/t_max；safetensors 同原）。
+
+## 222. 2026-12-21 12:35 controller-wire：运行时 Loop T 多档（off / auto / t2..t8）+ HTML 下拉 + 旧的 1/N 接口兼容
+
+### 1) 语义与接口
+
+`LoopAdapter.num_passes` 改为 **startup capacity**（启动时规划的最大 T），新增
+`active_passes`（当前 forward 实际跑的 T）与 `default_passes`（`NINFER_LOOP_PASSES` 启动默认）。
+v3 metadata `max_passes` 决定 capacity（Flash-Next/27B=8）；dual-coda 只有 pass_1/pass_2，
+capacity=3；旧 adapter 未写 max_passes 时 capacity=`NINFER_LOOP_PASSES`。另外支持
+`NINFER_LOOP_MAX_PASSES=2..8` 显式压低 capacity（不能低于 `NINFER_LOOP_PASSES`），为 24GB
+卡上的 27B C≥2 留内存选择；不设时仍是 metadata max。
+
+- `POST /control/loop`:
+  - 新：`{"mode":"auto"}`、`{"mode":"off"}`、`{"mode":"t2"}`…`{"mode":"t8"}`（也支持 query `?mode=auto`）；
+  - 旧：`{"passes":1..capacity}`（现在中间 T 也可以；1=stock），`{"bypass":true|false}`
+    （false=t{default_passes}，true=off）；`?passes=N` / `?bypass=1` 同样可用。
+  - `mode` 是持久选择；`passes`/`bypass` 是显式 T 的旧写法，`loop_control_state.mode` 返回
+    `"auto"`/`"off"`/`"tN"`（显式 T 不会伪装成 auto）。控制请求仍经 LoopRequestGate 独占：
+    在飞请求 drain 完整后才改权重。
+- `GET /control/state.loop` 新增并保留旧字段：
+  `loaded,bypass,passes(=default 启动深度,旧语义),active_passes,default_passes,max_passes,
+  mode,available_passes:[2..max_passes]`。
+- **auto 的明确定义**：按 **requested controller mode**（`/control/mode`）：
+  `auto → default_passes`（启动默认，默认 2），`performance → capacity(max_passes)`，
+  `stable → 1(off)`。`/control/mode` 走 GenerationService 时自动重算 auto 的 active T；
+  显式 `tN` 不受 controller mode 影响。注意 WDDM governor 的 transient effective stable 是内存
+  压力 overlay，**不会**自动重算 auto T（文档显式限制；WDDM 仍做 concurrency clamp/pool/graph relief）。
+- 每请求 `{"loop_passes":N}` 现在接受 1..capacity；该请求在新的 LoopControlLease 独占下保存
+  previous mode（auto/off/tN），设置 T，请求结束/失败时恢复。不写 loop_passes 的请求共享当前
+  control-plane mode。旧 1 与 N（capacity）行为保持，auto 初始默认仍跑 default_passes。
+
+### 2) 物理实现与不变量（没有重建 startup plan）
+
+- capacity 决定 startup StateImage slot 总数（base_slots × capacity）、KV text table rows
+  （max_concurrency × capacity）、KV address descriptor 数、sidecar/cache payload 形状；
+  active T 只决定 schedule、实际 weights fold、loop KV pass rows 的前 active-1 个、loop cache key。
+  `build_loop_schedule`/`build_loop_itinerary` 用 active；`text.cpp loop_prepare_pass_bindings`、
+  capture/pause/local checkpoint sidecar 的 `base_slots = total_slots / capacity` 与
+  `restore_local_loop_state` 已同步用 capacity，active pass 数只用于 sidecar.passes 数量。
+  `checkpoint_import`/`source.cpp`/request plan/capture/pause 的 loop pass count 用 active，
+  `ensure_loop_kv_pass_addresses` 与 `deactivate_loop_kv_pass_addresses` 仍按 capacity 管理地址，
+  `loop_extra_pass_rows()` 用 active；QSA pin 的 table-row stride 用 capacity（实际 active 前缀）。
+- 权重不是把所有 T 的 b_eff 预先都常驻（会额外 ~0.9GB/多套 LoRA）。新增
+  `loop_adapter_set_active_passes(T)`：在 exclusive request gate 内重新读 safetensors，按 active T
+  重新计算 rem_idx=`T-1-p`、pass_delta/rem_delta、workspace/mixer gate、b_eff，然后替换 device
+  store；失败时尝试恢复旧 active store。capacity/规划不变，**无需重启**。实测 Flash-Next v6 C1
+  1200-char：T3/T8 reload 0.3–0.5s（不含请求 prefill/decode）；启动 capacity=8 但只加载
+  active=2 的 pass 权重。`default_passes` 与 gate 表均来自原 checkpoint，未改权重值。
+- 改变 T 时先 `release_decode_graphs_for_memory()`：whole-step graph baked 了旧 schedule，
+  不能复用；首次 T 切换会丢弃 graphs（one-way），之后 decode eager 到重启，**不 recapture**。
+  不发生 T 变化（off/auto 解析到同 T）时保留原 graph/bypass。per-request T 改 T 同样释放。
+
+### 3) HTML 控制台
+
+`tools/console/console.html` header 的 Loop 开关按钮换成 `<select id="ctlLoopSelect">`：
+`自动（跟随控制器） / 关闭（T=1） / T=2..T=max`，由 `/control/state.loop.available_passes`
+动态生成；刷新时按 `mode` 保持选择（auto 不显示成 t2），展示 `自动 → T=x`/`T=x`/`关闭`；
+`setLoopDepth` 发送 `{mode:"auto"|"off"}` 或旧整数 `{passes:N}`，失败回显 server state 并恢复
+下拉。`lmcache_console.py` 对 `/control/loop` 代理 deadline 从 10s 调到 60s（re-fold 可能数秒）。
+`tools/console/test_console_loop.mjs`（Node，无浏览器）用 DOM/fetch stub 验证：未加载禁用、
+动态 available、auto→t2 保持 auto、off、t3 刷新保持、错误/重建；已跑 `console loop dropdown: ok`。
+
+### 4) 实测（Flash-Next v6，C1，单进程、无重启）
+
+Snapshot: `.temp/controller_recipe/snapshot/ninfer-serve.exe`
+sha256 `60DB803C62B66D0290E0490B64FEBA4DC93DC30DCDC3FD9BFB44003D8B78BA2B`（12:21:50；
+工作树 HEAD `c664000b4`+本 WIP）。启动 `NINFER_LOOP_PASSES=2`、metadata capacity=8；
+runner `.temp/controller_recipe/run_loop_levels.py`（经 `bench_mutex.py`，chars1200，max_new8）。
+证据 `.temp/controller_recipe/runtime_levels_v{2,3}.{err,json}`：
+
+| 步骤 | state mode | active T | cached / hash16 |
+|---|---|---:|---|
+| 初始 auto（default=2） | auto | 2 | cold `32e46d0c29a2020a`（与既有 T2 golden 一致） |
+| `/control/loop {"mode":"off"}` | off | 1 | cold `0ac950a17df820c1` = T1 stock |
+| `{"mode":"t2"}` | t2 | 2 | hit `32e46d0c29a2020a` |
+| `{"mode":"t3"}` | t3 | 3 | cold `32e46d0c29a2020a`（8-token 与 T2 同串，200；state active=3） |
+| `{"mode":"t8"}` | t8 | 8 | cold `c011bc332e910c3f`（≠T2/T1） |
+| `mode:"off"` | off | 1 | hit `0ac950a17df820c1` stock |
+| `{"mode":"auto"}` | **auto** | 2 | hit `32e46d0c29a2020a` |
+| `/control/mode performance` | auto | **8** | cached422 / `c011bc332e910c3f`（与上面 T8 同 hash） |
+| `/control/mode stable` | auto | **1** | cached422 / `0ac950a17df820c1` stock |
+| `/control/mode auto` | auto | 2 | `32e46d0c29a2020a` |
+| 请求体 `loop_passes:2` | auto | 2 | `32e46d0c29a2020a`，请求后 state 仍 auto/T2 |
+
+所有 HTTP 200、无 HTTP500/CUDA error；初始 `available_passes=[2,3,4,5,6,7,8]`，state 的
+`passes=2(default), max_passes=8`；T3/T8 reload 日志 `[loop] runtime depth switched on load: T=...`
+与 `[loop] control mode=... active T=...` 均在。另一次 4000-char v1 只确认 T1 `0ac950a1`
+stock、off/on 不重启；v1 的 auto 状态暂存 bug（把解析后的 target 2 写回 mode 而不是 auto）已在
+v2 前修复，所以以 v2/v3 为准。v2/v3 的 T8 冷输出跨进程有 `4cd2dbe0` vs `c011bc33` 差异（短
+prompt 已知 T≥2 multi-outcome；同一进程内 perf 复用 T8 的 hash 一致）；不把短 8-token hash
+当完整精度门禁。T3 与 T2 的 8-token 首串相同也仅说明首 8 token 恰好一致，活性由 state/log 证明。
+
+### 5) 限制 / 未做
+
+- **27B C≥2 capacity=8 物理内存不可行**（§221）：base state slots=lanes×2，×8 pass =
+  C2 32 槽（~4.9GB）；24GB 卡启动即 allocation 不足。本 WIP 提供 `NINFER_LOOP_MAX_PASSES=2/4`
+  压低 capacity；C2/C4 的 lane-pass slot 冲突/bad_alloc 仍由 loop-parity 正在查（binding/capture
+  归其；capacity planner 归本项）。`NINFER_LOOP_MAX_PASSES` 只在本轮加了 loader 路径，尚未由
+  本 runner 跑 27B C2/C4。
+- Qwen4 dual-coda 的 capacity=3/旧 adapter path 未在本轮 GPU 实测；逻辑按 metadata/dual
+  pass_1/pass_2 处理。Flash-Next v6 只测 C1、1200-char、T1/T2/T3/T8；未测 C2/C4/C8、4k 全门禁、
+  T4、T5/T6/T7、长期压力、KV/loop sidecar 的跨 T restore。startup graph 首次 T 改变后 eager，
+  吞吐下降未量化；T 变化 reload 是同步且会短暂阻塞控制面/请求 gate（实测 <0.5s 权重 reload）。
+- auto 只跟 requested controller mode；WDDM governor 的 effective stable overlay 不自动改 T；
+  没有把 loop auto 接入 worker 的 WDDM tick。`NINFER_LOOP_MAX_PASSES` 是新增 env，未写入 release
+  文档/未改变 release frozen 状态。
+- 源码：`include/ninfer/engine.h`、`src/ops/loop/loop_adapter.{hpp,cu}`、
+  `src/runtime/engine/{engine.cpp,engine_core.h}`、`src/serve/{control.cpp,generation_service.cpp,h}`、
+  `src/models/common/text_arch/program/{decode.cpp,program_impl.cpp,planning/{request_plan,source}.cpp,
+  storage/checkpoint_import.cpp,transactions/{binding,capture,pause}.cpp}`、console 三文件、本文。

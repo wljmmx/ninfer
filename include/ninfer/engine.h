@@ -238,21 +238,28 @@ public:
     [[nodiscard]] ControllerControlState apply_expert_freeze_policy(const ExpertFreezePolicy&);
     [[nodiscard]] ControllerControlState controller_control_state() const;
 
-    // Loop adapter runtime switch: flips the global bypass the forward path reads. Safe to call
-    // between requests; a request in flight either observed the old value or the new one, never a
-    // half-applied state. `loaded` says an adapter is in memory, `bypass` says the stock single pass
-    // is what requests run, `passes` is the loaded recurrent depth.
+    // Loop adapter runtime depth control. `passes` is the adapter's loaded capacity (the largest
+    // selectable T); active_passes is what requests execute now (1 = stock single pass). `mode`
+    // is the persistent selection: auto, off, or tN. Auto follows the requested controller mode
+    // (auto -> default_passes, performance -> capacity, stable -> stock T=1). The adapter is
+    // loaded with all metadata-available pass plans; changing T re-folds the adapter weights and
+    // releases captured decode graphs once, so subsequent decode is eager until restart.
     struct LoopControlState {
         bool loaded = false;
         bool bypass = true;
-        int  passes = 1;         // the depth the adapter was loaded with
+        int  passes = 1;         // loaded capacity (largest selectable depth)
         int  active_passes = 1;  // the depth requests currently run (1 = stock bypass)
+        int  default_passes = 1; // NINFER_LOOP_PASSES at startup (auto -> this)
+        int  max_passes = 1;     // alias of passes for the console
+        std::string mode = "off"; // auto | off | tN
+        std::vector<int> available_passes; // selectable T in 2..passes
     };
-    // Runtime depth switch: 1 selects the stock single pass (bypass); the loaded depth enables the
-    // recurrent passes. Any other value is refused - the adapter LoRAs were folded for the depth it
-    // was loaded with, so an arbitrary depth is a different model.
+    // Legacy 1/N entry points keep working: 1 is stock, N selects the loaded capacity. Any T in
+    // 2..capacity is now also accepted by set_loop_passes. set_loop_mode additionally accepts
+    // auto/off/tN and makes the selection persistent in loop_control_state().
     LoopControlState set_loop_passes(int passes);
     LoopControlState set_loop_bypass(bool bypass);
+    LoopControlState set_loop_mode(std::string_view mode);
     [[nodiscard]] LoopControlState loop_control_state() const;
 
     void reset_memory_peaks() noexcept;

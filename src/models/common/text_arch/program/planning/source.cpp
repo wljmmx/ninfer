@@ -24,8 +24,8 @@ bool ProgramImpl::checkpoint_matches(CheckpointHandle handle, const RequestBaseP
         // A T>=2 checkpoint without per-pass KV addresses cannot resume the recurrent passes;
         // refuse it as a miss rather than silently restoring pass 0 only (A).
         const auto& adapter       = ninfer::loop::loop_adapter();
-        const std::size_t needed  = adapter.loaded() && adapter.num_passes >= 2
-                                        ? static_cast<std::size_t>(adapter.num_passes - 1)
+        const std::size_t needed  = adapter.loaded() && adapter.active_passes >= 2
+                                        ? static_cast<std::size_t>(adapter.active_passes - 1)
                                         : 0U;
         if (!record.kv || record.kv->loop_passes.size() < needed) { return false; }
     }

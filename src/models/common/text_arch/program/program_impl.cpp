@@ -1207,8 +1207,8 @@ std::optional<TierSource> ProgramImpl::tier_open(const RequestBasePlan& base, st
             !kv.loop_kv_bytes.empty() || kv.loop_state != nullptr || kv.qsa_stream_rows != nullptr;
         if (plan.loop_key >= 2) {
             const std::size_t loop_extra =
-                loop.loaded() && loop.num_passes >= 2
-                    ? static_cast<std::size_t>(loop.num_passes - 1)
+                loop.loaded() && loop.active_passes >= 2
+                    ? static_cast<std::size_t>(loop.active_passes - 1)
                     : 0U;
             bool loop_ok = has_loop_payload && loop_extra != 0 &&
                            kv.loop_kv_bytes.size() == loop_extra && kv.loop_state != nullptr &&

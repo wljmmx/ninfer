@@ -128,6 +128,17 @@ void write_control_error(httplib::Response& res, int status, std::string_view er
 int status_for(const Engine::ControllerControlState& state) {
     return state.detail.rfind("queued", 0) == 0 ? 202 : 200;
 }
+
+Json loop_control_json(const Engine::LoopControlState& state) {
+    return Json{{"loaded", state.loaded},
+                {"bypass", state.bypass},
+                {"passes", state.passes},
+                {"active_passes", state.active_passes},
+                {"default_passes", state.default_passes},
+                {"max_passes", state.max_passes},
+                {"mode", state.mode},
+                {"available_passes", state.available_passes}};
+}
 } // namespace
 
 Json controller_control_json(const Engine::ControllerControlState& state) {
@@ -164,10 +175,7 @@ void HttpServer::register_control_routes() {
             out["controller"] = controller_control_json(control);
             out["recipe"]     = recipe_control_json(control);
             const auto loop_state = service_->loop_control_state();
-            out["loop"] = Json{{"loaded", loop_state.loaded},
-                                {"bypass", loop_state.bypass},
-                                {"passes", loop_state.passes},
-                                {"active_passes", loop_state.active_passes}};
+            out["loop"] = loop_control_json(loop_state);
             res.set_header("Cache-Control", "no-store");
             res.set_content(out.dump(), "application/json");
         } catch (const std::exception& error) {
@@ -287,75 +295,90 @@ void HttpServer::register_control_routes() {
             write_control_error(res, 500, "freeze policy change failed", error.what());
         }
     });
-    // POST /control/loop {"bypass": true|false}  (also ?bypass=1)
-    // The loop adapter's runtime switch: with an adapter loaded, bypass=true keeps every request
-    // on the stock single pass; bypass=false lets the looped path run (once the forward wiring
-    // lands, the schedule is what it executes). No restart and no weights move.
+    // POST /control/loop {"mode":"auto"|"off"|"t2".."t8"}  or legacy {"passes":1..capacity}
+    // or {"bypass": true|false}. `mode` is the persistent T selection (auto follows the requested
+    // controller mode: auto->startup default, performance->capacity, stable->T1). An explicit T
+    // re-folds the adapter weights and releases decode graphs once, without restarting.
     server_.Post("/control/loop", [this](const httplib::Request& req, httplib::Response& res) {
         if (service_ == nullptr) {
             write_control_error(res, 503, "engine is not attached yet");
             return;
         }
-        bool bypass  = false;
-        bool have    = false;
-        const std::string param = req.get_param_value("bypass");
-        if (!param.empty()) {
-            bypass = param == "1" || param == "true";
-            have   = true;
+        bool use_mode = false, use_passes = false, use_bypass = false;
+        std::string want_mode;
+        int want_passes = 1;
+        bool want_bypass = true;
+        const std::string qmode = req.get_param_value("mode");
+        const std::string qpasses = req.get_param_value("passes");
+        const std::string qbypass = req.get_param_value("bypass");
+        if (!qmode.empty()) {
+            use_mode = true;
+            want_mode = qmode;
+        } else if (!qpasses.empty()) {
+            use_passes = true;
+            char* end = nullptr;
+            const long value = std::strtol(qpasses.c_str(), &end, 10);
+            if (end == qpasses.c_str() || *end != '\0') {
+                write_control_error(res, 400, "\"passes\" must be an integer");
+                return;
+            }
+            want_passes = static_cast<int>(value);
+        } else if (!qbypass.empty()) {
+            use_bypass = true;
+            want_bypass = qbypass == "1" || qbypass == "true";
         } else if (!req.body.empty()) {
             try {
                 const Json body = Json::parse(req.body);
-                if (body.is_object() && body.contains("passes")) {
+                if (!body.is_object()) {
+                    write_control_error(res, 400, "body must be a JSON object");
+                    return;
+                }
+                if (body.contains("mode")) {
+                    if (!body["mode"].is_string()) {
+                        write_control_error(res, 400, "\"mode\" must be auto|off|t2..t8");
+                        return;
+                    }
+                    use_mode = true;
+                    want_mode = body["mode"].get<std::string>();
+                } else if (body.contains("passes")) {
                     if (!body["passes"].is_number_integer()) {
                         write_control_error(res, 400, "\"passes\" must be an integer");
                         return;
                     }
-                    try {
-                        const auto state = service_->set_loop_passes(body["passes"].get<int>());
-                        res.set_header("Cache-Control", "no-store");
-                        res.set_content(
-                            Json{{"ok", true},
-                                 {"loop",
-                                  Json{{"loaded", state.loaded},
-                                       {"bypass", state.bypass},
-                                       {"passes", state.passes},
-                                       {"active_passes", state.active_passes}}}}.dump(),
-                            "application/json");
-                    } catch (const std::invalid_argument& error) {
-                        write_control_error(res, 400, "invalid loop passes", error.what());
-                    } catch (const std::exception& error) {
-                        write_control_error(res, 500, "loop depth change failed", error.what());
+                    use_passes = true;
+                    want_passes = body["passes"].get<int>();
+                } else if (body.contains("bypass")) {
+                    if (!body["bypass"].is_boolean()) {
+                        write_control_error(res, 400, "\"bypass\" must be true|false");
+                        return;
                     }
+                    use_bypass = true;
+                    want_bypass = body["bypass"].get<bool>();
+                } else {
+                    write_control_error(res, 400,
+                                        "body must be {\"mode\":\"auto|off|tN\"} or "
+                                        "{\"passes\":N} or {\"bypass\":true|false}");
                     return;
                 }
-                if (!body.is_object() || !body.contains("bypass") ||
-                    !body["bypass"].is_boolean()) {
-                    write_control_error(res, 400, "body must be {\"bypass\": true|false}");
-                    return;
-                }
-                bypass = body["bypass"].get<bool>();
-                have   = true;
             } catch (const std::exception& error) {
                 write_control_error(res, 400, "invalid JSON body", error.what());
                 return;
             }
         }
-        if (!have) {
-            write_control_error(res, 400, "missing bypass (true|false)");
+        if (!use_mode && !use_passes && !use_bypass) {
+            write_control_error(res, 400, "missing mode, passes, or bypass");
             return;
         }
         try {
-            const auto state = service_->set_loop_bypass(bypass);
+            const auto state = use_mode
+                                   ? service_->set_loop_mode(want_mode)
+                                   : use_passes ? service_->set_loop_passes(want_passes)
+                                                : service_->set_loop_bypass(want_bypass);
             res.set_header("Cache-Control", "no-store");
-            res.set_content(
-                Json{{"ok", true},
-                     {"loop",
-                      Json{{"loaded", state.loaded},
-                           {"bypass", state.bypass},
-                           {"passes", state.passes},
-                           {"active_passes", state.active_passes}}}}
-                    .dump(),
-                "application/json");
+            res.set_content(Json{{"ok", true}, {"loop", loop_control_json(state)}}.dump(),
+                            "application/json");
+        } catch (const std::invalid_argument& error) {
+            write_control_error(res, 400, "invalid loop depth/mode", error.what());
         } catch (const std::exception& error) {
             write_control_error(res, 500, "loop switch failed", error.what());
         }

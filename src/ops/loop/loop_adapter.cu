@@ -811,7 +811,7 @@ bool upload_dual_parts(LoopAdapterStore& st, const std::map<std::string, HostTen
     constexpr float kLoraScale = 0.25f;
     const int hc_dim = (int) cfg.hc_dim;
     const int core_len = cfg.core_end - cfg.core_start;
-    const int extra_p = cfg.num_passes - 1;
+    const int extra_p = cfg.active_passes - 1;
     if (extra_p > 2) { err = "loop_adapter: the dual-coda file holds core_lora.pass_1 and pass_2 only (--loop-passes <= 3)"; return false; }
     auto get = [&](const std::string& n) -> const HostTensor* {
         auto it = T.find(n);
@@ -908,7 +908,9 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         return &it->second;
     };
 
-    const int num_passes = cfg.num_passes;
+    // Fold weights for the active T only. `cfg.num_passes` stays the startup capacity so state
+    // slots, KV table rows and sidecar geometry never shrink when T is switched at runtime.
+    const int num_passes = cfg.active_passes;
     const int extra_p = num_passes - 1;
     const int core_len = cfg.core_end - cfg.core_start;
     const int max_slot = (cfg.t_max >= 2) ? std::max(0, cfg.t_max - 2) : -1;
@@ -1100,7 +1102,7 @@ const LoopLoraPair* LoopAdapter::lora(int pass, int64_t layer, LoopTarget target
     if (!st.ready) return nullptr;
     const int ti = (int) target;
     if (ti < 0 || ti >= (int) LoopTarget::kCount) return nullptr;
-    if (pass >= 1 && pass < num_passes && layer >= core_start && layer < core_end) {
+    if (pass >= 1 && pass < active_passes && layer >= core_start && layer < core_end) {
         const size_t idx =
             ((size_t) (pass - 1) * (size_t) core_len() + (size_t) (layer - core_start)) * (size_t) LoopTarget::kCount +
             (size_t) ti;
@@ -1143,6 +1145,8 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
 
     LoopAdapter cfg;
     cfg.num_passes = num_passes;
+    cfg.active_passes = num_passes;
+    cfg.default_passes = num_passes;
     cfg.cd_omega = cd_omega;
     cfg.cd_thinking = cd_thinking;
     cfg.think_start_id = think_start_id;
@@ -1250,6 +1254,10 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
             err = "loop_adapter: the dual-coda file supports --loop-passes 2 or 3";
             return false;
         }
+        // The dual-coda checkpoint carries pass_1 and pass_2; capacity is always 3 so T=2/T=3
+        // are both available without restart (active T starts at --loop-passes).
+        cfg.num_passes = 3;
+        cfg.max_passes = 3;
         cfg.dual_coda = true;
         cfg.core_start = cs;
         cfg.core_end = ce;
@@ -1293,10 +1301,29 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
                   " exceeds the adapter max_passes=" + std::to_string(cfg.max_passes);
             return false;
         }
+        // v3 checkpoints state max_passes (e.g. 8 for Flash-Next/27B). Plan the full capacity so
+        // the runtime may choose any T in 2..capacity; active_passes remains the startup choice.
+        if (cfg.max_passes >= 2) { cfg.num_passes = std::max(cfg.max_passes, num_passes); }
     }
     if (cfg.mode != "gated_workspace" && !cfg.dual_coda) {
         err = "loop_adapter: only mode='gated_workspace' is currently implemented (got '" + cfg.mode + "')";
         return false;
+    }
+    // Optional operator cap on the planned/runtime-selectable capacity (default: metadata max).
+    // This only lowers memory for the startup slot layout; it can never go below --loop-passes.
+    if (const char* cap_env = std::getenv("NINFER_LOOP_MAX_PASSES");
+        cap_env != nullptr && *cap_env != '\0') {
+        char* end = nullptr;
+        const long cap = std::strtol(cap_env, &end, 10);
+        if (end == cap_env || *end != '\0' || cap < 2 || cap > 8) {
+            err = "loop_adapter: NINFER_LOOP_MAX_PASSES must be 2..8";
+            return false;
+        }
+        if (cap < num_passes) {
+            err = "loop_adapter: NINFER_LOOP_MAX_PASSES is below --loop-passes";
+            return false;
+        }
+        cfg.num_passes = std::min(cfg.num_passes, static_cast<int>(cap));
     }
 
     const int dev = current_dev();
@@ -1308,13 +1335,14 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
 
     char buf[384];
     if (cfg.cd_thinking) {
-        std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s t_max=%d cd_omega=%.3f cd_thinking=1(%d,%d)",
-                      cfg.num_passes, cfg.core_start, cfg.core_end, cfg.coda_lora_layers, cfg.total_lora_hooks,
-                      cfg.mode.c_str(), cfg.t_max, cfg.cd_omega, (int) cfg.think_start_id, (int) cfg.think_end_id);
+        std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s t_max=%d cd_omega=%.3f cd_thinking=1(%d,%d) capacity=%d default=%d",
+                      cfg.active_passes, cfg.core_start, cfg.core_end, cfg.coda_lora_layers, cfg.total_lora_hooks,
+                      cfg.mode.c_str(), cfg.t_max, cfg.cd_omega, (int) cfg.think_start_id, (int) cfg.think_end_id,
+                      cfg.num_passes, cfg.default_passes);
     } else {
-        std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s t_max=%d cd_omega=%.3f", cfg.num_passes,
-                      cfg.core_start, cfg.core_end, cfg.coda_lora_layers, cfg.total_lora_hooks, cfg.mode.c_str(),
-                      cfg.t_max, cfg.cd_omega);
+        std::snprintf(buf, sizeof buf, "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s t_max=%d cd_omega=%.3f capacity=%d default=%d",
+                      cfg.active_passes, cfg.core_start, cfg.core_end, cfg.coda_lora_layers, cfg.total_lora_hooks, cfg.mode.c_str(),
+                      cfg.t_max, cfg.cd_omega, cfg.num_passes, cfg.default_passes);
     }
     summary = buf;
     return true;
@@ -1328,6 +1356,67 @@ bool loop_adapter_replicate(std::string& err) {
     if (!load_safetensors_cpu(g_pub.ckpt_path, tensors, err)) return false;
     LoopAdapter cfg_copy = g_pub;   // (dual_coda, coda_sel, core range and cd table travel in the copy)
     return upload_to_store(g_stores[dev], dev, tensors, cfg_copy, g_per_pass_cond, err);
+}
+
+bool loop_adapter_set_active_passes(int active_passes, std::string& summary, std::string& err) {
+    if (!g_pub.loaded()) {
+        err = "loop_adapter: no loaded adapter to re-fold";
+        return false;
+    }
+    if (active_passes < 2 || active_passes > g_pub.num_passes) {
+        err = "loop_adapter: active T=" + std::to_string(active_passes) +
+              " is outside 2.." + std::to_string(g_pub.num_passes);
+        return false;
+    }
+    const int dev = current_dev();
+    if (g_pub.active_passes == active_passes && g_stores[dev].ready) {
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "T=%d capacity=%d (unchanged)", active_passes, g_pub.num_passes);
+        summary = buf;
+        return true;
+    }
+    const LoopAdapter old = g_pub;
+    std::map<std::string, HostTensor> tensors;
+    if (!load_safetensors_cpu(old.ckpt_path, tensors, err)) return false;
+
+    // Re-fold only the device stores that were already replicated. The capacity (num_passes), state
+    // slot layout, KV table width and sidecars stay untouched; only the per-pass gate folds and
+    // pass table for the new active T change.
+    bool any = false;
+    bool was_ready[kMaxDevices] = {};
+    for (int d = 0; d < kMaxDevices; ++d) was_ready[d] = g_stores[d].ready;
+    for (int d = 0; d < kMaxDevices; ++d) {
+        if (!g_stores[d].ready) continue;
+        LoopAdapter cfg = old;
+        cfg.active_passes = active_passes;
+        std::string upload_err;
+        if (!upload_to_store(g_stores[d], d, tensors, cfg, g_per_pass_cond, upload_err)) {
+            err = upload_err;
+            // Best effort: restore the previous active fold on devices changed so far.
+            for (int r = 0; r < kMaxDevices; ++r) {
+                if (!was_ready[r]) continue;
+                LoopAdapter restore = old;
+                std::string ignored;
+                (void) upload_to_store(g_stores[r], r, tensors, restore, g_per_pass_cond, ignored);
+            }
+            return false;
+        }
+        any = true;
+    }
+    if (!any) {
+        err = "loop_adapter: adapter has no ready device store";
+        return false;
+    }
+    g_pub = old;
+    g_pub.active_passes = active_passes;
+    char buf[192];
+    std::snprintf(buf, sizeof buf,
+                  "T=%d core=[%d,%d) coda=%d hooks=%d mode=%s t_max=%d cd_omega=%.3f capacity=%d default=%d",
+                  g_pub.active_passes, g_pub.core_start, g_pub.core_end, g_pub.coda_lora_layers,
+                  g_pub.total_lora_hooks, g_pub.mode.c_str(), g_pub.t_max, g_pub.cd_omega,
+                  g_pub.num_passes, g_pub.default_passes);
+    summary = buf;
+    return true;
 }
 
 int64_t loop_extra_gdn_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_interval) {
@@ -1400,7 +1489,7 @@ std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval
     }
     // Extra passes p = 1..T-1 over [core_start, core_end)
     if (layer_lo <= la.core_start && layer_hi >= la.core_end) {
-        for (int p = 1; p < la.num_passes; ++p) {
+        for (int p = 1; p < la.active_passes; ++p) {
             for (int i = 0; i < la.core_len(); ++i) {
                 const int64_t l = la.core_start + i;
                 LoopStep s;
@@ -1454,7 +1543,7 @@ std::vector<LoopVisit> build_loop_itinerary(int64_t n_layers, int64_t qsa_interv
     if (!la.loaded() || stage_begin.empty() || stage_begin[0] != 0) return visits;
     const int64_t I = std::max<int64_t>(qsa_interval, 1);
     const int64_t A = la.core_start, B = la.core_end;
-    const int P = la.num_passes;
+    const int P = la.active_passes;
     const int S = (int) stage_begin.size();
     auto is_q = [&](int64_t l) { return (l % I) == (I - 1); };
     auto owner_of = [&](int64_t l) {

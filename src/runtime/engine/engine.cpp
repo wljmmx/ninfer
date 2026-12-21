@@ -15,6 +15,7 @@
 #include "runtime/engine/slo_admission.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -323,6 +324,9 @@ public:
     EngineOptions options;
     DeviceContext device;
     std::unique_ptr<runtime::ModelInstance> active;
+    // Loop depth policy: 0=auto, 1=off (T=1), N=explicit tN. Written only while the serving
+    // LoopRequestGate is exclusive; read from /control/state.
+    std::atomic<int> loop_mode{0};
     LoadSummary load;
     ModelSamplingDefaults sampling_defaults;
     // 13.4: admission is the only place that can refuse before a queue entry exists. Off unless
@@ -858,6 +862,33 @@ template <class CoreState>
     return out;
 }
 
+std::string loop_mode_name(int value) {
+    if (value == 0) return "auto";
+    if (value <= 1) return "off";
+    return "t" + std::to_string(value);
+}
+
+Engine::LoopControlState make_loop_control_state(int mode) {
+    Engine::LoopControlState out;
+    const auto& adapter = ninfer::loop::loop_adapter();
+    out.loaded = adapter.loaded();
+    out.bypass = adapter.loaded() ? ninfer::loop::loop_adapter_bypass() : true;
+    if (out.loaded) {
+        out.default_passes = adapter.default_passes;
+        out.max_passes     = adapter.num_passes;
+        out.passes         = adapter.default_passes; // legacy: depth selected at startup
+        out.active_passes  = out.bypass ? 1 : adapter.active_passes;
+        for (int t = 2; t <= out.max_passes; ++t) out.available_passes.push_back(t);
+    } else {
+        out.default_passes = 1;
+        out.max_passes = 1;
+        out.passes = 1;
+        out.active_passes = 1;
+    }
+    out.mode = out.loaded ? loop_mode_name(mode) : (mode == 0 ? "off" : loop_mode_name(mode));
+    return out;
+}
+
 } // namespace
 
 Engine::LoopControlState Engine::set_loop_passes(int passes) {
@@ -866,41 +897,109 @@ Engine::LoopControlState Engine::set_loop_passes(int passes) {
     if (!adapter.loaded()) {
         throw std::invalid_argument("loop: no adapter is loaded; set NINFER_LOOP_ADAPTER at startup");
     }
-    if (passes == 1) {
-        ninfer::loop::loop_set_bypass(true);
-    } else if (passes == adapter.num_passes) {
-        ninfer::loop::loop_set_bypass(false);
-    } else {
-        throw std::invalid_argument("loop: passes must be 1 or the loaded depth");
+    if (passes < 1 || passes > adapter.num_passes) {
+        throw std::invalid_argument("loop: passes must be 1.." +
+                                    std::to_string(adapter.num_passes) +
+                                    " (loaded capacity)");
     }
-    Engine::LoopControlState out;
-    out.loaded        = adapter.loaded();
-    out.bypass        = ninfer::loop::loop_adapter_bypass();
-    out.passes        = adapter.num_passes;
-    out.active_passes = out.bypass ? 1 : adapter.num_passes;
-    return out;
+    return set_loop_mode(passes == 1 ? "off" : ("t" + std::to_string(passes)));
 }
 
 Engine::LoopControlState Engine::set_loop_bypass(bool bypass) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    ninfer::loop::loop_set_bypass(bypass);
-    LoopControlState out;
     const auto& adapter = ninfer::loop::loop_adapter();
-    out.loaded        = adapter.loaded();
-    out.bypass        = adapter.loaded() ? ninfer::loop::loop_adapter_bypass() : true;
-    out.passes        = adapter.loaded() ? adapter.num_passes : 1;
-    out.active_passes = out.bypass ? 1 : adapter.num_passes;
+    if (!adapter.loaded()) {
+        ninfer::loop::loop_set_bypass(bypass);
+        impl_->loop_mode.store(bypass ? 1 : 0, std::memory_order_release);
+        return make_loop_control_state(impl_->loop_mode.load(std::memory_order_acquire));
+    }
+    // Legacy bypass=false means the startup-loaded depth (NINFER_LOOP_PASSES), not necessarily the
+    // metadata maximum; new clients select T explicitly or use auto/performance.
+    return set_loop_mode(bypass ? "off" : ("t" + std::to_string(adapter.default_passes)));
+}
+
+Engine::LoopControlState Engine::set_loop_mode(std::string_view mode) {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    const std::string text(mode);
+    int target = 0;
+    if (text == "auto") {
+        target = 0;
+    } else if (text == "off") {
+        target = 1;
+    } else if (text.size() >= 2 && text[0] == 't') {
+        char* end = nullptr;
+        const long parsed = std::strtol(text.c_str() + 1, &end, 10);
+        if (end == text.c_str() + 1 || *end != '\0' || parsed < 1 || parsed > 8) {
+            throw std::invalid_argument("loop mode must be auto, off, or t2..t8");
+        }
+        target = static_cast<int>(parsed);
+    } else {
+        throw std::invalid_argument("loop mode must be auto, off, or t2..t8");
+    }
+    const int selected_mode = target; // 0=auto, 1=off, N=explicit tN
+    const auto& adapter = ninfer::loop::loop_adapter();
+    if (!adapter.loaded()) {
+        if (target <= 1) {
+            impl_->loop_mode.store(target == 0 ? 0 : 1, std::memory_order_release);
+            ninfer::loop::loop_set_bypass(true);
+            return make_loop_control_state(impl_->loop_mode.load(std::memory_order_acquire));
+        }
+        throw std::invalid_argument("loop: no adapter is loaded; set NINFER_LOOP_ADAPTER at startup");
+    }
+    if (target > adapter.num_passes) {
+        throw std::invalid_argument("loop: T=" + std::to_string(target) +
+                                    " exceeds loaded capacity " + std::to_string(adapter.num_passes));
+    }
+    if (target == 0) {
+        // Auto follows the requested controller mode (not a transient WDDM pressure overlay):
+        // auto -> the startup depth, performance -> adapter capacity, stable -> stock T=1.
+        const auto control = controller_control_state();
+        const std::string effective_request =
+            control.requested_mode.empty() ? control.mode : control.requested_mode;
+        if (effective_request == "performance") {
+            target = adapter.num_passes;
+        } else if (effective_request == "stable") {
+            target = 1;
+        } else {
+            target = adapter.default_passes;
+            if (target < 1 || target > adapter.num_passes) target = adapter.default_passes;
+        }
+    }
+    if (target >= 2) {
+        if (adapter.active_passes != target) {
+            // A captured whole-step graph baked the old T schedule. Release it before the adapter
+            // store is re-folded; decode then runs eager for the rest of this process.
+            std::visit(
+                [&](auto& core) {
+                    using CoreState = std::remove_cvref_t<decltype(core)>;
+                    if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>>) {
+                        core->release_decode_graphs_for_loop_depth_switch();
+                    }
+                },
+                impl_->core);
+            std::string summary, error;
+            if (!ninfer::loop::loop_adapter_set_active_passes(target, summary, error)) {
+                throw std::runtime_error("loop depth reload failed: " + error);
+            }
+            std::fprintf(stderr, "[loop] runtime depth switched on load: %s\n", summary.c_str());
+            std::fflush(stderr);
+        }
+        ninfer::loop::loop_set_bypass(false);
+    } else {
+        ninfer::loop::loop_set_bypass(true);
+    }
+    impl_->loop_mode.store(selected_mode, std::memory_order_release);
+    const auto out = make_loop_control_state(selected_mode);
+    std::fprintf(stderr, "[loop] control mode=%s active T=%d (default=%d capacity=%d)\n",
+                 loop_mode_name(selected_mode).c_str(), out.active_passes, out.default_passes,
+                 out.max_passes);
+    std::fflush(stderr);
     return out;
 }
 
 Engine::LoopControlState Engine::loop_control_state() const {
-    LoopControlState out;
-    const auto& adapter = ninfer::loop::loop_adapter();
-    out.loaded        = adapter.loaded();
-    out.bypass        = adapter.loaded() ? ninfer::loop::loop_adapter_bypass() : true;
-    out.passes        = adapter.loaded() ? adapter.num_passes : 1;
-    out.active_passes = out.bypass ? 1 : adapter.num_passes;
-    return out;
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return make_loop_control_state(impl_->loop_mode.load(std::memory_order_acquire));
 }
 
 Engine::ControllerControlState Engine::apply_controller_mode(std::string_view mode) {
@@ -909,7 +1008,7 @@ Engine::ControllerControlState Engine::apply_controller_mode(std::string_view mo
     if (!models::text_arch::execution::parse_mode_bundle(mode, bundle)) {
         throw std::invalid_argument("controller mode must be auto|stable|performance");
     }
-    return std::visit(
+    auto result = std::visit(
         [&](auto& core) -> ControllerControlState {
             using CoreState = std::remove_cvref_t<decltype(core)>;
             if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>>) {
@@ -932,6 +1031,18 @@ Engine::ControllerControlState Engine::apply_controller_mode(std::string_view mo
             }
         },
         impl_->core);
+    if (impl_->loop_mode.load(std::memory_order_acquire) == 0 &&
+        ninfer::loop::loop_adapter().loaded() &&
+        result.detail.rfind("queued", 0) != 0) {
+        try {
+            (void)set_loop_mode("auto");
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[loop] auto mode refresh failed after controller mode: %s\n",
+                         error.what());
+            std::fflush(stderr);
+        }
+    }
+    return result;
 }
 
 Engine::ControllerControlState

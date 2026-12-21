@@ -84,13 +84,14 @@ std::optional<CheckpointHandle> ProgramImpl::detach_checkpoint(SequenceState& st
     }
     std::shared_ptr<const LocalLoopStateSidecar> local_loop_state;
     const auto& loop_now = ninfer::loop::loop_adapter();
-    if (loop_now.loaded() && loop_now.num_passes >= 2 && decoder != nullptr &&
+    if (loop_now.loaded() && loop_now.active_passes >= 2 && decoder != nullptr &&
         !state.kv->loop_passes.empty() && state_store->device_resident(state.state.read)) {
         const std::size_t passes = 1U + state.kv->loop_passes.size();
         const std::size_t total_slots = static_cast<std::size_t>(state_images->slot_count());
-        if (passes == static_cast<std::size_t>(loop_now.num_passes) && total_slots != 0 &&
-            total_slots % passes == 0) {
-            const std::size_t base_slots = total_slots / passes;
+        const std::size_t layout_passes = static_cast<std::size_t>(loop_now.num_passes);
+        if (passes == static_cast<std::size_t>(loop_now.active_passes) && total_slots != 0 &&
+            layout_passes != 0 && total_slots % layout_passes == 0) {
+            const std::size_t base_slots = total_slots / layout_passes;
             const std::size_t base =
                 static_cast<std::size_t>(state_store->physical_slot(state.state.read));
             if (base < base_slots) {

@@ -61,14 +61,15 @@ void ProgramImpl::restore_local_loop_state(ContextTransaction& tx, std::int32_t 
     if (!sidecar || sidecar->passes.empty()) { return; }
     const std::size_t passes = 1U + sidecar->passes.size();
     const auto& adapter = ninfer::loop::loop_adapter();
-    if (!adapter.loaded() || static_cast<std::size_t>(adapter.num_passes) != passes) {
+    if (!adapter.loaded() || static_cast<std::size_t>(adapter.active_passes) != passes) {
         throw std::logic_error("checkpoint loop StateImage pass count does not match the adapter");
     }
     const std::size_t total_slots = static_cast<std::size_t>(state_images->slot_count());
-    if (total_slots == 0 || total_slots % passes != 0) {
+    const std::size_t layout_passes = static_cast<std::size_t>(adapter.num_passes);
+    if (total_slots == 0 || layout_passes == 0 || total_slots % layout_passes != 0) {
         throw std::logic_error("loop: state image slots are not divisible by the pass count");
     }
-    const std::size_t base_slots = total_slots / passes;
+    const std::size_t base_slots = total_slots / layout_passes;
     if (base_slot < 0 || static_cast<std::size_t>(base_slot) >= base_slots) {
         throw std::logic_error("loop: destination state image slot is outside the base range");
     }
@@ -349,9 +350,9 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
     const auto& coverage      = transaction.reservation_demand;
     const auto& loop_adapter_now = ninfer::loop::loop_adapter();
     const std::size_t loop_extra_count =
-        loop_adapter_now.loaded() && loop_adapter_now.num_passes >= 2 &&
+        loop_adapter_now.loaded() && loop_adapter_now.active_passes >= 2 &&
                 !ninfer::loop::loop_adapter_bypass()
-            ? static_cast<std::size_t>(loop_adapter_now.num_passes - 1)
+            ? static_cast<std::size_t>(loop_adapter_now.active_passes - 1)
             : 0U;
     const auto main_prefix    = kv_pages_for_frontier(transaction.reuse_frontier);
     const auto backend_prefix = kv_pages_for_frontier(transaction.backend_frontier);
