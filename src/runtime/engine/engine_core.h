@@ -2647,8 +2647,8 @@ public:
     void apply_pending_expert_pool_resize() {
         const double mb = pending_pool_resize_mb_.exchange(0.0, std::memory_order_acq_rel);
         if (mb <= 0.0) { return; }
-        const auto target    = static_cast<std::uint64_t>(mb) << 20;
         const double from_mb = static_cast<double>(instance_.expert_pool_capacity() >> 20);
+        const auto target    = static_cast<std::uint64_t>(mb) << 20;
         try {
             const auto after =
                 resize_expert_pool_checked(target, /*allow_graph_release=*/wddm_governor_active_,
@@ -2707,6 +2707,19 @@ public:
             std::fprintf(stderr,
                          "[ctl] kv pages %u -> %u (controller slow dial, idle window)\n", before,
                          after);
+            if (wddm_governor_active_) {
+                models::text_arch::execution::discard_layer_graph_captures();
+                std::size_t free_bytes = 0, total_bytes = 0;
+                if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
+                    wddm_free_mib_ = static_cast<double>(free_bytes) / 1048576.0;
+                }
+                std::fprintf(stderr,
+                             "[wddm-governor] kv_pages shrink applied %u -> %u (idle contract; "
+                             "free=%.1f MiB; expert pool stays %.0f MiB)\n",
+                             before, after, wddm_free_mib_,
+                             static_cast<double>(instance_.expert_pool_capacity() >> 20));
+                publish_control_state(nullptr, 0);
+            }
             std::fflush(stderr);
         } catch (const std::exception& error) {
             models::text_arch::execution::param_bus().note_value("kv_pages", before);
@@ -4053,23 +4066,6 @@ private:
             std::fflush(stderr);
             return;
         }
-        // Runtime pool shrink is validated for the q4native recipe only. Precision's static
-        // host-leg seat tables and native e2's per-expert host complement are family-managed and
-        // do not have a whole-step graph recapture contract yet; shrinking that pool invalidated
-        // the precision static partition (cudaErrorIllegalAddress after idle resize in the
-        // 15:29 precision 262k smoke). Keep WDDM governor/auto-fit margin q4native-only until
-        // precision/e2 have their own recapture tests; the recipe profile still applies.
-        if (ninfer::controller_recipe_startup().variant !=
-            ninfer::ControllerRecipeVariant::Q4Native) {
-            wddm_governor_enabled_ = false;
-            std::fprintf(stderr,
-                         "[wddm-governor] disabled: variant=%s uses family-managed memory "
-                         "geometry (q4native-only runtime shrink)\n",
-                         ninfer::controller_recipe_variant_name(
-                             ninfer::controller_recipe_startup().variant));
-            std::fflush(stderr);
-            return;
-        }
         wddm_low_mib_ = wddm_env_positive("NINFER_WDDM_GOVERNOR_LOW_MIB", 700.0);
         wddm_high_mib_ = wddm_env_positive("NINFER_WDDM_GOVERNOR_HIGH_MIB", 1000.0);
         if (wddm_high_mib_ <= wddm_low_mib_) wddm_high_mib_ = wddm_low_mib_ + 300.0;
@@ -4094,7 +4090,8 @@ private:
     }
 
     void wddm_governor_request_shrink(double free_mib, std::uint64_t now) {
-        if (pending_pool_resize_mb_.load(std::memory_order_acquire) > 0.0) return;
+        if (pending_pool_resize_mb_.load(std::memory_order_acquire) > 0.0 ||
+            pending_kv_pages_.load(std::memory_order_acquire) > 0.0) return;
         if (wddm_next_shrink_ms_ != 0 && now < wddm_next_shrink_ms_) return;
         const double cap_mb = static_cast<double>(instance_.expert_pool_capacity() >> 20);
         if (cap_mb <= wddm_pool_floor_mib_ + 0.5) {

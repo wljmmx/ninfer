@@ -3060,11 +3060,181 @@ std::vector<std::uint64_t> bank_generation;
         }
     }
 
+    // Per-bank heterogeneous pools have to shrink every bank, not just the tail of the id space.
+    // The original prefix shrink cut the last stride classes (and a boundary bank) to zero seats;
+    // precision's static host-leg pivot then saw banks with no seats and failed, and dynamic
+    // prefill refused the layer. Rebuild the same live-run/tail layout with a balanced seat count,
+    // clear resident mappings (the next layer reloads on demand) and keep the VmmPool mapped range
+    // equal to the new live bytes. Only WDDM idle callers shrink; all requests/contexts are idle.
+    std::uint64_t resize_per_bank_uniform(std::uint64_t target_bytes) {
+        if (!pool || !per_bank_layout) { return 0; }
+        for (const auto& ring : ring_slots) {
+            if (!ring.empty()) {
+                throw std::invalid_argument(
+                    "per-bank expert pool cannot shrink while fixed ring slots are armed");
+            }
+        }
+        std::vector<std::uint32_t> next_live = bank_slot_live;
+        const auto live_bytes_now = [&] {
+            std::uint64_t total = 0;
+            for (std::size_t b = 0; b < banks.size(); ++b) {
+                if (!banks[b].resident) {
+                    total += static_cast<std::uint64_t>(next_live[b]) * bank_stride[b];
+                }
+            }
+            return total;
+        };
+        const std::uint64_t target =
+            std::min<std::uint64_t>(pool->size(),
+                                    align_up(std::max<std::uint64_t>(target_bytes, 1),
+                                             kSegmentBytes));
+        std::uint64_t bytes = live_bytes_now();
+        while (bytes > target) {
+            std::size_t widest = banks.size();
+            std::uint32_t most = 1;
+            for (std::size_t b = 0; b < banks.size(); ++b) {
+                if (banks[b].resident) { continue; }
+                if (next_live[b] > most) {
+                    most = next_live[b];
+                    widest = b;
+                }
+            }
+            if (widest == banks.size()) { break; }
+            --next_live[widest];
+            bytes -= bank_stride[widest];
+        }
+        if (bytes > target) {
+            throw std::invalid_argument(
+                "per-bank expert pool cannot shrink below one seat per bank");
+        }
+        const std::size_t keep = static_cast<std::size_t>(
+            std::min<std::uint64_t>(pool->size(), align_up(bytes, kSegmentBytes)));
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            throw std::runtime_error("per-bank expert pool uniform resize synchronize failed");
+        }
+        std::vector<std::size_t> order;
+        for (std::size_t b = 0; b < banks.size(); ++b) {
+            if (!banks[b].resident) { order.push_back(b); }
+        }
+        if (layer_window) {
+            std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t c) {
+                return bank_stride[a] > bank_stride[c];
+            });
+        }
+        std::uint64_t total_max = 0;
+        for (const std::size_t b : order) { total_max += bank_slot_max[b]; }
+        if (total_max == 0) { throw std::logic_error("per-bank expert pool has no slots"); }
+        slot_offset.assign(static_cast<std::size_t>(total_max), 0);
+        slot_owner.assign(static_cast<std::size_t>(total_max), 0);
+        if (layer_window) {
+            class_stride.clear();
+            class_base.clear();
+            class_end.clear();
+            class_banks.clear();
+            win_class.assign(banks.size(), 0);
+            win_start.assign(banks.size(), 0);
+            win_count.assign(banks.size(), 0);
+        }
+        std::uint64_t base = 0, byte = 0, live_total = 0;
+        for (const std::size_t b : order) {
+            const auto stride = bank_stride[b];
+            if (layer_window) {
+                if (class_stride.empty() || class_stride.back() != stride) {
+                    class_stride.push_back(stride);
+                    class_base.push_back(static_cast<std::uint32_t>(base));
+                    class_end.push_back(static_cast<std::uint32_t>(base));
+                    class_banks.emplace_back();
+                }
+                win_class[b] = static_cast<std::uint32_t>(class_stride.size() - 1);
+                class_banks.back().push_back(static_cast<std::uint32_t>(b));
+            }
+            bank_slot_base[b] = static_cast<std::uint32_t>(base);
+            const auto count = next_live[b];
+            for (std::uint32_t i = 0; i < count; ++i, ++base) {
+                slot_offset[base] = byte;
+                slot_owner[base] = static_cast<std::uint32_t>(b);
+                byte += stride;
+            }
+            if (layer_window) {
+                class_end.back() = static_cast<std::uint32_t>(base);
+                win_start[b] = bank_slot_base[b];
+                win_count[b] = count;
+            }
+            live_total += count;
+        }
+        for (const std::size_t b : order) {
+            const auto stride = bank_stride[b];
+            for (std::uint32_t i = next_live[b]; i < bank_slot_max[b]; ++i, ++base) {
+                slot_offset[base] = byte;
+                slot_owner[base] = static_cast<std::uint32_t>(b);
+                byte += stride;
+            }
+        }
+        slots_live = live_total;
+        slots_max = total_max;
+        bank_slot_live = std::move(next_live);
+        slot_role.assign(static_cast<std::size_t>(total_max), kRoleNone);
+        // The resident mappings are stale under the rebuilt id/offset layout. Drop them;
+        // dynamic/ensure loads the experts again on the next fill. This is idle-only.
+        for (std::size_t b = 0; b < banks.size(); ++b) {
+            if (banks[b].resident) { continue; }
+            slot_of[b].assign(banks[b].count, kAbsentSlot);
+            resident_count[b] = 0;
+            auto& list = bank_free[b];
+            list.clear();
+            list.reserve(bank_slot_live[b]);
+            for (std::uint32_t i = bank_slot_live[b]; i > 0; --i) {
+                list.push_back(bank_slot_base[b] + i - 1);
+            }
+            for (std::uint32_t e = 0; e < banks[b].count; ++e) {
+                entries[first[b] + e].ready = false;
+                entries[first[b] + e].queued = false;
+            }
+        }
+        // A moved layout cannot preserve the old prediction/ring slot ids. WDDM shrink is idle,
+        // so drop the prediction region and let dynamic admission use the whole live run.
+        prefetch_per_bank = 0;
+        prefetch_slots.clear();
+        prefetch_owner.clear();
+        slot_cap = 0;
+        for (std::size_t b = 0; b < banks.size(); ++b) {
+            if (banks[b].resident) { continue; }
+            slot_cap = std::max<std::uint64_t>(slot_cap, bank_slot_live[b]);
+        }
+        const std::size_t mapped = pool->mapped();
+        if (keep < mapped) { pool->release(mapped - keep, keep); }
+        ++layout_generation;
+        {
+            const auto size = banks.size();
+            const auto grow = [size](std::vector<std::uint64_t>& generations) {
+                if (generations.size() < size) { generations.resize(size, 0); }
+                for (auto& generation : generations) { ++generation; }
+            };
+            grow(bank_generation);
+            grow(hot_gen);
+            grow(step_gen);
+            grow(prefetch_gen);
+        }
+        std::fprintf(stderr,
+                     "[expert-cache] per-bank uniform shrink: %llu live experts, %llu slots, "
+                     "mapped %.1f MiB (seat range %u..%u)\n",
+                     static_cast<unsigned long long>(live_total),
+                     static_cast<unsigned long long>(slots_live),
+                     static_cast<double>(pool->mapped()) / 1048576.0,
+                     [&] { std::uint32_t lo = ~0u, hi = 0; for (std::size_t b = 0; b < banks.size(); ++b) { if (!banks[b].resident) { lo = std::min(lo, bank_slot_live[b]); hi = std::max(hi, bank_slot_live[b]); } } return lo; }(),
+                     [&] { std::uint32_t hi = 0; for (std::size_t b = 0; b < banks.size(); ++b) { if (!banks[b].resident) { hi = std::max(hi, bank_slot_live[b]); } } return hi; }());
+        std::fflush(stderr);
+        return live_bytes();
+    }
+
     // Hands device memory back to (or takes it from) the driver. Slots above the new count are
     // dropped, so their experts stream again; the caller must be at a layer boundary because an
     // unmapped slot that a kernel still reads is a use-after-free.
     std::uint64_t resize(std::uint64_t target_bytes) {
         if (!pool) { return 0; }
+        if (per_bank_layout && target_bytes < live_bytes()) {
+            return resize_per_bank_uniform(target_bytes);
+        }
         std::uint64_t wanted = 0;
         std::size_t keep = 0;
         if (per_bank_layout) {
@@ -7037,8 +7207,6 @@ bool ExpertCache::window_resident(std::uint32_t bank) const noexcept {
 void ExpertCache::preload_all() { impl_->preload_every_layer(); }
 
 } // namespace ninfer
-
-
 
 
 

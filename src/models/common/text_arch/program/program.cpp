@@ -542,11 +542,6 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
         ninfer::loop::loop_adapter().active_passes >= 2;
     if (restore_bypass) ninfer::loop::loop_set_bypass(false);
     try {
-        // The expert pool was resized while idle: the static seat partition and host-leg tables
-        // still describe the pre-shrink pool offsets. Rebuild/materialise that partition under the
-        // new pool before the capture dry run; otherwise BF16/host-leg graph capture reads stale
-        // seat addresses (cudaErrorIllegalAddress observed on C4).
-        (void)execution::repivot_experts_for_decode(impl_->device.stream);
         impl_->prepare_graphs();
         if (cudaDeviceSynchronize() != cudaSuccess) {
             throw std::runtime_error("cudaDeviceSynchronize after graph recapture failed");
@@ -577,6 +572,11 @@ bool Program::recapture_decode_graphs_for_memory() noexcept {
         std::fflush(stderr);
         return false;
     }
+}
+
+void Program::repivot_experts_for_pool_resize() noexcept {
+    if (!impl_) return;
+    (void)execution::repivot_experts_for_decode(impl_->device.stream);
 }
 
 SequencePlanner make_sequence_planner(const execution::Parameters& parameters,

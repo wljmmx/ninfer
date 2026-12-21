@@ -2617,6 +2617,10 @@ std::uint64_t ModelInstance::resize_expert_pool(std::uint64_t target_bytes,
     // no outstanding requests) still holds, using the new pool layout. If recapture fails decode
     // remains eager; never leave stale executables around.
     if (allow_graph_release && program) {
+        // Precision has no whole-step graphs (use_cuda_graph=false) but its GGML host-leg static
+        // seats still bake the pool layout: repivot before the next request too. q4native's
+        // recapture path does the same repivot just before prepare_graphs.
+        program->repivot_experts_for_pool_resize();
         if (program->recapture_decode_graphs_for_memory()) {
             expert_pool_pinned = true;
         } else {
@@ -3454,8 +3458,6 @@ ConstructedModel construct_model_once(EngineOptions& options, DeviceContext& dev
         const char* loop_margin_env = std::getenv("NINFER_LOOP_AUTOFIT_MARGIN");
         const bool loop_wddm_on =
             ninfer::controller_wddm_governor_enabled() &&
-            ninfer::controller_recipe_startup().variant ==
-                ninfer::ControllerRecipeVariant::Q4Native &&
             !(loop_margin_env != nullptr && loop_margin_env[0] == '0' &&
               loop_margin_env[1] == '\0');
         if (const char* low_text = std::getenv("NINFER_WDDM_GOVERNOR_LOW_MIB");
