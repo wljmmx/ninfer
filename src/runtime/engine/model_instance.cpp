@@ -2752,6 +2752,10 @@ std::string discover_expert_profile(const std::filesystem::path& artifact) {
 // bench pp4096, audit 200/201). Until now that recipe required NINFER_HOST_LEG_PREFILL to be set by
 // hand; the artifacts whose experts are groupwise int8 already run resident at 11.3k and must keep
 // the default they have. The artifact's tensor formats answer which one this is.
+// NOTE: Qwen4Exp/Flash-Next also answers true here because it carries ggml_q4_k/q5_k/q6_k in its
+// shared expert and attention projections, although its routed experts are IQ2/IQ3/IQ4. That is
+// fine for the placement recipe (static placement + mapped tier alias are shared), but the
+// host-leg prefill recipe is gated to the Qwen4-35B family below.
 bool artifact_has_ggml_expert_banks(const artifact::Reader& reader,
                                    const models::text_arch::TextConfig& text) noexcept {
     const auto* moe = std::get_if<models::text_arch::MoeConfig>(&text.ffn);
@@ -2813,26 +2817,49 @@ void apply_family_decode_defaults(EngineOptions& options,
         set_env_default("NINFER_STATIC_PLACEMENT", "1");
         set_env_default("NINFER_TIER_ALIAS", "1");
     }
+    if (ggml_expert_banks && family == models::Architecture::Qwen4Exp) {
+        // The 12-09 Qwen4Exp recipe published the tier's Device alias (the host tier was a mapped
+        // pinned block) but kept the host-leg prefill form off. The pinned-prefix allocator now
+        // withholds the alias unless the full block is requested; without it the first decode's
+        // host-leg pivot cannot run and the static seat plan falls back to the slow dynamic path.
+        // NINFER_HOST_FULL_PIN restores the measured mapped arena without enabling the freeze /
+        // prefill recipe that only the Qwen4-35B host-leg form should use. The legacy marker is
+        // read by the seat partition and by the host tier's missing-seat fallback, both strictly
+        // for this family; Qwen4-35B/q4native defaults and outcomes stay identical.
+        set_env_default("NINFER_HOST_FULL_PIN", "1");
+        set_env_default("NINFER_QWEN4EXP_LEGACY_STATIC_SEATS", "1");
+    }
     set_env_default("NINFER_UPLOAD_TURNS", "8");
     set_env_default("NINFER_UPLOAD_STAGE", "1");
     set_env_default("NINFER_EXPERT_LAYER_WINDOW", "1");
     set_env_default("NINFER_MOE_ROW_BLOCK", "64");
-    // port (sm_89): the per-layer frozen expert placement. Verified numerically identical on this
-    // artifact (the 24-id gate is bit-identical and PPL stays 2.671788/14.465805 - freezing changes
-    // addressing, not arithmetic) and measured at +5% decode, +10% 4K prefill and +19% decode at a
-    // 4K context in the host-leg resident configuration. The freeze mode also implies the host tier
-    // and direct modes, so it is scoped to the configuration it was measured in; other streaming
-    // configurations keep their own defaults. NINFER_HOST_FREEZE=0 disables it.
-    // User decision (2026-12-11): the f16 tensor-core MoE is the default for this family. The
-    // grouped prefill path and its mma16 arm are the measured 4K-prefill recipe (+35%: 2.82k ->
-    // 3.82k tok/s); the cost is the f16 arithmetic contract, so the group's old bit-exact 24-id
-    // gate no longer applies to prefill and PPL moves from 14.465805 to 14.093349. Scoped to the
-    // host-leg resident configuration the campaign measured; NINFER_GGML_GROUPED_MMA16=0 keeps the
-    // f32 grouped kernel available for an A/B, and NINFER_GGML_GROUPED=0 leaves the token path.
-    if (ggml_expert_banks) {
-        // Auto-enable the measured host-leg prefill recipe for K-quant expert artifacts. The block
-        // below then sets the rest of its configuration from this one switch, so an operator no
-        // longer has to know the env name to get the documented 4K prefill.
+    // port (sm_89): the per-layer frozen expert placement. Verified numerically identical on the
+    // Qwen4-35B precision artifact (the 24-id gate is bit-identical and PPL stays
+    // 2.671788/14.465805 - freezing changes addressing, not arithmetic) and measured at +5% decode,
+    // +10% 4K prefill and +19% decode at a 4K context in the host-leg resident configuration. The
+    // freeze mode also implies the host tier and direct modes, so it is scoped to the configuration
+    // it was measured in; other streaming configurations keep their own defaults. NINFER_HOST_FREEZE
+    // =0 disables it.
+    // User decision (2026-12-11): the f16 tensor-core MoE is the default for Qwen4-35B. The grouped
+    // prefill path and its mma16 arm are the measured 4K-prefill recipe (+35%: 2.82k -> 3.82k
+    // tok/s); the cost is the f16 arithmetic contract, so the group's old bit-exact 24-id gate no
+    // longer applies to prefill and PPL moves from 14.465805 to 14.093349. Scoped to the host-leg
+    // resident configuration the campaign measured; NINFER_GGML_GROUPED_MMA16=0 keeps the f32
+    // grouped kernel available for an A/B, and NINFER_GGML_GROUPED=0 leaves the token path.
+    //
+    // Qwen4Exp (Qwen3.8-Flash-Next) keeps the 12-09 family recipe (static placement + mapped host
+    // tier + upload-turn prefill): its routed experts are IQ2/IQ3/IQ4 and the host-leg prefill
+    // recipe (grouped MMA16 + frozen host placement) was measured for the Qwen4-35B K-quant
+    // artifact only. Enabling it here turned Flash-Next 4K prefill from ~2.0k to ~0.39k tok/s
+    // and, with host freeze's read-ahead + second-chance defaults, starved the static host seats
+    // until the first verify failed ("no seat in bank"). Keep the family decision, not the format
+    // name. An explicit NINFER_HOST_LEG_PREFILL still opts this family into the host-leg block.
+    const bool host_leg_prefill_family =
+        ggml_expert_banks && family == models::Architecture::Qwen4_35B;
+    if (host_leg_prefill_family) {
+        // Auto-enable the measured host-leg prefill recipe for the Qwen4-35B K-quant artifact. The
+        // block below then sets the rest of its configuration from this one switch, so an operator
+        // no longer has to know the env name to get the documented 4K prefill.
         set_env_default("NINFER_HOST_LEG_PREFILL", "1");
     }
     if (std::getenv("NINFER_HOST_LEG_PREFILL") != nullptr) {

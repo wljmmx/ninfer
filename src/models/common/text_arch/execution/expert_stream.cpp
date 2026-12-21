@@ -4514,8 +4514,23 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // back to the bump pointer for the chunk and restored, with only still-valid seat mappings, at
     // the first decode step. This is what keeps prefill's own spill set (which is not the profile
     // complement) from going to the CPU half with no page to read.
+    //
+    // The legacy static-seat recipe (Qwen4Exp/Flash-Next: no host freeze, no host-leg prefill) has
+    // no later pivot that could re-install its core. Letting a prefill chunk displace the seat
+    // mappings leaves the host-leg pivot unable to find its complement at the first decode
+    // (measured: "the tier holds 502 experts but the pool has 202 seats"), so the run falls back to
+    // the dynamic path at ~12 tok/s. Keep those seats armed for the whole run, as the 12-09 recipe
+    // did; host-freeze/host-leg runs keep the decode-only partition their pivot expects.
+    // The family defaults set NINFER_QWEN4EXP_LEGACY_STATIC_SEATS only for Qwen4Exp: keying this on
+    // the mere absence of the freeze/host-leg envs also caught q4native C4 (its controller recipe
+    // has neither), changing its T1 outcome. Do not widen this to Qwen4-35B.
+    const char* legacy_seats_env = std::getenv("NINFER_QWEN4EXP_LEGACY_STATIC_SEATS");
+    const bool legacy_static_seats =
+        legacy_seats_env != nullptr && legacy_seats_env[0] != '\0' &&
+        legacy_seats_env[0] != '0' && !freeze_mode_ &&
+        std::getenv("NINFER_HOST_LEG_PREFILL") == nullptr;
     if (host_ != nullptr && static_host_seats_ && host_->seat_plan_installed()) {
-        host_->set_seat_partition(decode_step_);
+        host_->set_seat_partition(decode_step_ || legacy_static_seats);
     }
     // P4.2a: a prefill keeps the dynamic path and re-arms the pivot. The fixup is cheap and correct
     // for a second request: the next decode step re-installs the fixed sets in front of the tables it

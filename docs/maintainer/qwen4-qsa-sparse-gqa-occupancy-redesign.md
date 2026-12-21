@@ -10024,3 +10024,68 @@ final7 C4 日志有：
 - C4 harness `diag_c4_t1_cap2_default.json` **43/43**（available_passes=[2], max2；invalid passes_3→400；T1 [1]/[3]/[4]/[6] 全=stock，T1 [6]=71d0；control-plane T2 cached=[1250,1250]）。代价：**T3 不可用**（T2/T1 保留），适合内存紧的 C4/24GB 场景；不改变 mode/pool/T1 数值路径。
 - 推荐：controller-wire 的 `cff9c8342` auto-fit 在选到容量后计算 projected free；若 `< NINFER_WDDM_GOVERNOR_LOW_MIB`（默认700，建议再加安全余量），启动前再降一档（下限2），重载 adapter/rebuild planner。这样 C4 默认自动选2（free~930，不进入 hold），有 headroom 时仍可选3/更高；T3 可用性随容量如实反映。**仅 release graphs（~47MiB）不够且会失去 graph 性能，不建议作为唯一补充**。
 - 待办/协商：model_instance.cpp auto-fit 修改目前需与 flashnext-perf WIP（已收敛为 Qwen4Exp-only）错开；本 §228 写测量与推荐，若 lead 批准再由 controller/loop 实现并复测 C4 default+matched（期望仍43/43、T1=71d0、T2缓存命中）。
+
+## 229. 2026-12-21 14:5x flashnext-perf：修复 Qwen4Exp 默认配方回归（host-leg 仅 Qwen4-35B；Qwen4Exp 维持 12-09 legacy static seats）
+
+**结论**：无 env 的 Qwen4Exp/Flash-Next CLI 4K prefill 从 0.39k 恢复到 **2.03–2.06k tok/s**（旧记录 2.01k），
+短 ctx 单流 decode **78–82 tok/s**（旧记录 97.7–100.1；未恢复），4K-ctx decode 50.7；CLI/bench 都不再报
+`invalid route ID or coefficient` / `every slot is in flight`。24-id 逐位，PPL 与修复前 release+SC0 的
+同路径值逐位一致。Qwen4-35B/q4native 的默认路径没有改。
+
+### 根因（12-13 host-leg 默认被错误扩大到 Qwen4Exp）
+- `artifact_has_ggml_expert_banks` 只看“任何 tensor 是否 ggml_q4_k/q5_k/q6_k”。Qwen4Exp v6 的 routed
+  experts 是 ggml IQ2/IQ3/IQ4，但它的 shared expert / attention 带了 ggml_q4_k/q5_k/q6_k，于是 false-positive
+  为 true；`apply_family_decode_defaults` 再对 `ggml_expert_banks` 自动设 `NINFER_HOST_LEG_PREFILL=1 →
+  HOST_FREEZE=1 → NINFER_PREFETCH=1`。host freeze 默认的 read-ahead 128 slots/bank + second-chance
+  160 slots/bank（NINFER_WARM_SECOND_CHANCE_SLOTS）把 host plan 撑过 pin allowance，host tier 裁掉 routed
+  complement（`static seats: disabled, class 0 holds 12586/12527 slots for 15500 complement experts`），
+  CLI/bench 在首 verify/prefill 失败。`.temp/loop_parity/run_flash_loop.py` 里针对 Flash-Next 的
+  `NINFER_WARM_SECOND_CHANCE_SLOTS=0` 是之前的绕行。
+- 12-09 的 Qwen4Exp 配方没有 host-leg/freeze/grouped/MMA16，只有 static placement + mapped host tier +
+  static seats + upload-turn prefill。当前代码的后续改动让该旧路径有两个断点：pinned-prefix allocator
+  默认不再发布 Device alias（需要 HOST_FULL_PIN）；18f4df635 把 static seat partition 改成 decode-only
+  且缺 seat 时 throw，legacy 路径 prefill 后 pivot 时只剩 10 个 seat mapping（`the tier holds 502 experts
+  but the pool has 202 seats`），退化为 12 tok/s / 缺座错误。
+
+### 修复（仅 3 个源文件；只在 Qwen4Exp 设置专属标记）
+- `src/runtime/engine/model_instance.cpp`
+  - `host_leg_prefill_family = ggml_expert_banks && family == Qwen4_35B`，`NINFER_HOST_LEG_PREFILL` 自动默认
+    只给 Qwen4-35B；Qwen4Exp 保留 12-09 的 static placement/tier alias/upload-turn/grouped-off 配方。
+  - 仅在 `family == Qwen4Exp && ggml_expert_banks` 时设 `NINFER_HOST_FULL_PIN=1`（恢复 12-09 已发布
+    Device alias 的 mapped pinned host tier）和内部标记 `NINFER_QWEN4EXP_LEGACY_STATIC_SEATS=1`。
+  - `artifact_has_ggml_expert_banks` 的判定逻辑保持原语义（Qwen4Exp 仍为 true，供 static placement 使用）；
+    只加注释说明它并不表示 routed experts 是 K-quant。
+- `src/models/common/text_arch/execution/expert_stream.cpp`：标记 + `!freeze_mode_` +
+  `NINFER_HOST_LEG_PREFILL==nullptr` 时，把 static seat partition 保持 armed through prefill（12-09 legacy
+  static seats 语义）；Qwen4-35B host-freeze/host-leg 的 decode-only partition 不变。
+- `src/models/common/text_arch/execution/host_expert_residency.h`：同样的标记条件下，只对 legacy Qwen4Exp
+  不再 throw “no seat in bank”；Qwen4-35B/其它配置的严格失败不变。
+- **中途踩坑并已隔离**：第一版用“没有 HOST_FREEZE/HOST_LEG_PREFILL”作为 legacy 条件，意外命中了
+  q4native C4（其 controller recipe 没有这两个 env 但带 profile/static placement），loop-parity 测得
+  C4 stock T1 `71d0→6c3a`。现改为 Qwen4Exp-only 的 `NINFER_QWEN4EXP_LEGACY_STATIC_SEATS`；该标记对
+  Qwen4-35B/q4native/e2 永不设置，loop-parity 的 clean C4 已验证 T1 71d0/43/43。
+
+### 实测（.temp/flashnext_perf/，release 20261221 exe 复制；narrowed build 14:36，bench_mutex 串行，2850–2880MHz）
+| 臂 | 结果 |
+|---|---|
+| 修复前 release 无 env，CLI 4K/8192/fp8 | **exit1** `text/layers/1 verify columns=1: routed_swiglu CPU: invalid route ID or coefficient` |
+| 修复前 release 无 env，bench canonical | **exit1** `text/layers/0 prefill columns=4096: host expert arena: every slot is in flight` |
+| 修复前 release + SC0（旧工作绕行） | 4K prefill 0.39k / 4K-ctx decode 51.0 / 短 ctx 128new 84.2 tok/s |
+| **修复后 无 env CLI 4K** | prefill **2.06k**（max-new64；重复 2.03k/2.04k），decode 50.7；无错误 |
+| 修复后 无 env CLI anchor（57 prompt） | 128 new **81.8**（fix2）/ 512 new 生成 285 tokens **78.2**；24-id **79.2** |
+| 修复后 + `NINFER_HOST_LEG_GRAPH=1`（opt-in） | anchor512 decode **87.8**（≈+12%）；**不默认启用**，待 24-id/PPL 复验 |
+| 修复后 bench（默认 chunk 1024，r3/w1 与 r1/w1） | pp4096 **1411.9–1441.1**，tg128 **20.17–20.31**，与 12-10 D0.9 官方 bench 记录 `pp 1454.6±9.2 / tg 18.5–57.2` 吻合；**bench 数值一直不是 CLI 的 2.01k/100.5 口径** |
+| 修复后 无 env CLI 24-id | `760 1156 369 9859 264 4145 3296 883 264 328 895 938 5968 1 318 7949 4816 310 381 264 82170 364 328 895` **逐位 exact** |
+| gate env 24-id（BUDGET=15000 + upload 组） | 同上，逐位 exact |
+| PPL（ctx4096/stride2048/fp8，BUDGET=15000） | **58.4448**，dump sha 前缀 **5b5c10854d47c256**（3294 scored）。旧 gate 期望 58.1452/e54f9cb1；**修复前 release + SC0 在同一命令下也是 58.4448/5b5c1085**（逐位相同），故不是本修复引入；当前树对这个旧 gate 值会 FAIL，需 lead 决定 re-baseline 或另查 drift |
+| headroom 256（`NINFER_ALLOW_SMALL_HEADROOM=1` + `--startup-planning-headroom-mib 256`） | anchor decode 79.0（无增益），4K prefill **421**（崩）→ 保持默认 1024 |
+| 单测 | `ninfer_controller_recipe_test` → `controller recipe: ok`；`ninfer_kv_checkpoint_test` → `ALL OK` |
+
+**仍未恢复的 100.5**：旧 12-09 anchor 用 256 headroom 记录 decode 98.9 / 生成 212 tokens；当前 restored
+路径同一 anchor 为 79.0–78.2 / 生成 285 tokens、PPL 58.4448。seat 形状（当前 213/213/213 vs 旧
+250/250/125，slot_bytes 925696 vs 1048576）和 host-leg decode 实现均已变化，说明这 20% 不是本次
+family-default gating 能恢复的。实测最佳是 opt-in `HOST_LEG_GRAPH=1` 的 87.8；需要后续 Qwen4Exp-dedicated
+decode/kernel 工作。长上下文与本轮无关（262k smoke 在 `.temp/flashnext_perf/REPORT.md`）。
+
+**状态**：修复与测试 exe 在 `build-win` 与 `.temp/flashnext_perf/`；release 未动；docs/源码待 commit
+（只 stage 上面 3 文件 + 本节）。证据：`.temp/flashnext_perf/{REPORT.md,logs/fix4_*.log,final}/`。

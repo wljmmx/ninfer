@@ -38,6 +38,18 @@
 
 namespace ninfer::models::text_arch::execution {
 
+// The 12-09 static-seat recipe (Qwen4Exp/Flash-Next) keeps the seat partition armed through
+// prefill and had no hard failure for a fill whose expert was still served by the Device pool.
+// The family defaults set this marker ONLY for Qwen4Exp; Qwen4-35B/q4native never see it, so
+// their host-leg/freeze recipes keep the strict no-seat failure below and their defaults are
+// unchanged.
+inline bool host_legacy_static_seats_mode() noexcept {
+    const char* value = std::getenv("NINFER_QWEN4EXP_LEGACY_STATIC_SEATS");
+    return value != nullptr && value[0] != '\0' && value[0] != '0' &&
+           std::getenv("NINFER_HOST_FREEZE") == nullptr &&
+           std::getenv("NINFER_HOST_LEG_PREFILL") == nullptr;
+}
+
 // Everything the host tier needs to describe one expert bank: the slot image the loader fills, the
 // plane layout the CPU kernels address through, and the geometry those views belong to.
 struct HostExpertBankDesc {
@@ -1346,7 +1358,8 @@ public:
                         // would leave the CPU half reading slot 0's bytes under another expert's
                         // name, which is the silent corruption the profile path died of. Fail
                         // loudly instead.
-                        if (static_seats_ && seat_partition_active_ && !speculative) {
+                        if (static_seats_ && seat_partition_active_ && !speculative &&
+                            !host_legacy_static_seats_mode()) {
                             throw std::runtime_error(
                                 "host static seats: routed expert " + std::to_string(expert) +
                                 " has no seat in bank " + std::to_string(index));
@@ -1711,7 +1724,8 @@ public:
                     // A speculative fill or a backfill that found no evictable slot: the expert
                     // simply is not there this time. A routed fill never returns kNone (claim throws
                     // instead), so the CPU half cannot read a stale offset.
-                    if (static_seats_ && seat_partition_active_ && !prefetch) {
+                    if (static_seats_ && seat_partition_active_ && !prefetch &&
+                        !host_legacy_static_seats_mode()) {
                         throw std::runtime_error(
                             "host static seats: routed expert " + std::to_string(expert) +
                             " has no seat in bank " + std::to_string(bank.index));
