@@ -3040,6 +3040,10 @@ void apply_family_decode_defaults(EngineOptions& options,
         set_env_default("NINFER_ENSURE_SKIP_RESID", "1");
         set_env_default("NINFER_PREFILL_FAST_SET", "1");
         set_env_default("NINFER_PREFILL_FAST_SET_STATIC", "1");
+        // Audit 249: skip the wide prefill chunk's host-tier fill (it contends with the upload's
+        // arena_image() calls on the tier mutex; [op] 6.67 -> 1.26 us/key, 4K prefill
+        // 2070/2120 -> 2630/2610 tok/s, +25%). Prefill chunks only - decode steps unchanged.
+        set_env_default("NINFER_PREFILL_SKIP_HOST_FILL", "1");
     }
     set_env_default("NINFER_UPLOAD_TURNS", "8");
     set_env_default("NINFER_UPLOAD_STAGE", "1");

@@ -4441,6 +4441,13 @@ bool repivot_experts_for_decode(cudaStream_t stream) {
     ExpertStream::pivot_reset();
     return pivot_experts_for_decode(stream);
 }
+void ExpertStream::refresh_host_static_mode() noexcept {
+    static_host_seats_ = host_ != nullptr && host_->static_seats();
+    host_leg_refused_ = false;
+    for (auto& set : static_set_) { set.clear(); }
+    pivot_reset();
+}
+
 void ExpertStream::pivot_reset() noexcept {
     std::lock_guard<std::mutex> guard(g_pivot_mutex);
     pivot_state() = 0;
@@ -5872,7 +5879,25 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     // `NINFER_HOST_FILL_DECODE=1` restores the old always-on shape for an A/B on one binary.
     static const bool fill_decode = std::getenv("NINFER_HOST_FILL_DECODE") != nullptr;
     const bool fill_this_step = tokens > kSplitSetUpdateTokens || fill_decode;
-    if (host_ != nullptr && fill_this_step && std::getenv("NINFER_SKIP_HOST_FILL") == nullptr) {
+    // Audit 249 (Flash-Next 4K prefill, frozen final2 + [op] split): the wide prefill chunk's
+    // host-tier fill is a net loss. Its reads (artifact -> RAM tier) run on the producer thread
+    // while this step's upload_one loop asks arena_image() per key; both take the tier's mutex_,
+    // so the 64-key pick loop measured 6.67 us/key with the fill on against 1.26 us/key with
+    // `NINFER_SKIP_HOST_FILL=1` (same binary, same 58k ops), and prefill went 2070/2120 ->
+    // 2630/2610 tok/s (interleaved A/B, +25%). The tier is a cache: skipping the fill leaves the
+    // static seats as they are and the uploader falls back to its artifact-read path for the
+    // misses (it already did for ~95% of the bytes - `[upload-src] ssd=`), so the same bytes reach
+    // the same slots with the same set/order. `NINFER_SKIP_HOST_FILL=1` skips it globally;
+    // NINFER_PREFILL_SKIP_HOST_FILL (this gate) skips it for prefill chunks only, leaving every
+    // decode step exactly as before. Both stay opt-out-able; defaults live in the Qwen4Exp family
+    // block (model_instance.cpp).
+    static const bool prefill_skip_host_fill = [] {
+        const char* value = std::getenv("NINFER_PREFILL_SKIP_HOST_FILL");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    const bool skip_host_fill = std::getenv("NINFER_SKIP_HOST_FILL") != nullptr ||
+                                (prefill_skip_host_fill && tokens > kSplitSetUpdateTokens);
+    if (host_ != nullptr && fill_this_step && !skip_host_fill) {
         static thread_local std::vector<std::uint8_t> in_wanted;
         // Ledger 113: the targets are the union of this step's routes and the set the pool installs.
         // The pool's set can name experts the routes do not (the ranking and the previous set fill

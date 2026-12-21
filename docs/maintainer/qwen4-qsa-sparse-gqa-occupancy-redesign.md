@@ -10880,3 +10880,30 @@ lead 新 priority：P1 int8-IQ 只 +2–4% end-to-end 后，转攻 route wait / 
 - 门禁：新 exe 24-id anchor 逐位不变（`760 1156 369 9859 264 4145 3296 … 895`）；新 exe + `NINFER_ENSURE_SPLIT=1`（不带 env override）`[spl]` 显示 resid=0 set=.048 fill=.068 → 默认生效。改动只动调度统计/键列表构造，不改数值路径；未重跑 PPL（时间）。
 - 未做：`upload_one` 每 key 30–60 µs（占 ensure 的 upload-turn 11–19 ms）优化（需改 spans/arena_image/逐 key 列表构造）；`NINFER_STAGE_LANES=8` 需更多样本；nsys-run GEMV 异常原因。
 - 文件：`src/runtime/engine/model_instance.cpp`（仅我的 hunk；同文件 controller-wire 的 WIP 未纳入 commit）、本文档；证据 `.temp/flashnext_ng/REPORT.md`, `.temp/iq3_grouped/s22..s28.json`, `.temp/iq3_grouped/logs/ng_detail.log`, `ng_knob_spl.log`, `ng_new_spl.log`, `ng_ab2_*`, `ng_final_*`, `ng_new_*`。
+
+## 249. 2026-12-21 21:0x–21:2x iq3-grouped-prefill：upload_one「per-key 30–60µs」更正 = tier 互斥与 host fill 争用（[op] 6.67 → 1.26 µs/key）；prefill-only `NINFER_PREFILL_SKIP_HOST_FILL` 默认（Qwen4Exp）→ 4K prefill +25%，PPL 逐位 = baseline
+
+lead 给的下一相位：拆 upload_one 的 per-key 开销（~30–60µs/key × ~900 keys/layer → upload-turn 11–19 ms/layer）。结论：**那个数是把 slab event wait 算进去了；upload_one 自身 6.67 µs/key，其中大部分是 host-tier fill 生产者与 `arena_image()` 抢 tier `mutex_`。跳过宽 prefill chunk 的 host fill 后 [op] → 1.26 µs/key，4K prefill 2070/2120 → 2630/2610 tok/s（+25%）**。
+
+### 249.1 更正：`[upload] one` 段包含 slab 复用等待
+`pick_upload_turn` 里 `seg_cover` 在 cover_for 之后、`seg_one` 在 upload_one 循环之后，**中间夹着 slab 复用等待** `wait_for_event(staging_slab_event[slab])`（`expert_cache.cpp:6339-6349`；事件是 copy stream 上 DMA 完成记录）。`[slab] sync=0.7–1.7 ms/call` 正是它；`one` = 1.84 ms/call 里 slab 等待 ~1.2 ms + upload_one 64×~6.7µs≈0.43 ms。→ 「30–60 µs/key」不成立。
+- upload 走的是 `reads` 分支（`[upload] raw this-call: batch=64 … copy_jobs=0 reads=64`），**不经过 `spans()/resolve`**（那段在 reads 分支之后才走）；所以 spans/resolve/arena 查找/`make_shared<StageBlock>` 不是主因。
+- `[op]`（已有 `NINFER_OP_SPLIT=1` 的 OpTimer，包在 `upload_one` 上）：n=58600 时 **us/op=6.67（total 386 ms）**。
+- 实测找出争用：同 exe 加 `NINFER_SKIP_HOST_FILL=1` → **[op] us/op=1.26（total 73 ms）**，prefill **2550** tok/s（带 [op] 的 run）。= 宽 chunk 的 host-tier fill 生产者线程（`host_->submit_fill`/fill）持 tier `mutex_` 做 SSD→RAM 读，`arena_image()` 每 key 要拿同一把锁（`host_expert_residency.h` arena_image `lock_guard<std::mutex> guard(mutex_)`）。
+- `NINFER_SKIP_HOST_FILL=1` 交错 A/B（4K，fp8，max-new1）：base 2070/2120 → skip **2630/2610**（+25%）。
+
+### 249.2 实现（prefill-only，Qwen4Exp 默认）
+- `expert_stream.cpp` `ensure_split`（5880 附近）：新增 `NINFER_PREFILL_SKIP_HOST_FILL`（static，默认关）——`skip_host_fill = getenv("NINFER_SKIP_HOST_FILL") != nullptr || (prefill_skip && tokens > kSplitSetUpdateTokens)`；`if (host_ && fill_this_step && !skip_host_fill)`。decode 步（tokens≤8）不受影响（本来 `fill_this_step=false`）。`ensure()`（非 split 路径 8073 的另一个 fill 块）不改，只认原有 `NINFER_SKIP_HOST_FILL`。
+- `model_instance.cpp` Qwen4Exp + ggml banks 的 family block 里 `set_env_default("NINFER_PREFILL_SKIP_HOST_FILL", "1")`（env 仍可覆盖；`NINFER_FAMILY_DEFAULTS=0` 关；Qwen4-35B 不动）。
+- 语义：host tier 是 cache；跳过 fill 后 static seats 不动，upload 的 miss 走既有的 artifact→slab read 路径（本来 ~95% bytes 就是 `ssd`，`[upload-src] ssd=`），同 bytes、同 slot、同 set/order、无数值变化。
+
+### 249.3 验证（全新 build `ng_new2_ninfer.exe`，21:12）
+- 默认（不设 env）带 `NINFER_OP_SPLIT=1`：**us/op=1.30**，prefill **2590** tok/s。
+- 交错 A/B vs 上一版（只有 247 defaults、无 skip）：prev 2000/1980 → new **2500/2500**（+25.6%）；elapsed 2.0 → 1.6 s。
+- **PPL**（`run_ppl_iq.py`，ctx4096/stride2048/fp8/15000）：**58.44482751939437**，tsv sha **5b5c10854d47c256** = baseline 逐位相同（新 ninfer-perplexity 同 build）。
+- **24-id anchor**：`760 1156 369 9859 264 4145 3296 883 264 328 895 938 5968 1 318 7949 4816 310 381 264 82170 364 328 895` 逐位不变。
+- 注：`[op]`/A/B 都在 bench_mutex 内；controller-wire 的 WIP 文件未动（只改了 expert_stream.cpp 与 model_instance.cpp 我的 family hunk；后者 staging 用 git apply --cached 只取我的 hunk）。
+
+### 249.4 剩余
+- 跳过 fill 后 upload wait 仍 ~?（未重测 [spl]）；`[slab] sync`（copy engine DMA 背压，~0.7–1.7 ms/call）仍在 → upload-turn 的下一半是 H2D 带宽（4K pass 上传 ~23–32 GB；per-layer ~670 MB），不是 CPU per-key；这需要减少字节/重叠，超出本相位。
+- 证据：`.temp/iq3_grouped/{s29..s33.json, logs/ng_op_split.log, ng_op_nofill.log, ng_new2_op.log, ng_sf_*, ng_249_*}`，`.temp/flashnext_ng/{REPORT.md, build_249*.log}`。
