@@ -12,6 +12,10 @@ Launcher = mod.Launcher
 
 assert Launcher.parse_console_env({}) == {}
 assert Launcher.parse_console_env({"console_env": None}) == {}
+# Regression: the instance's `console_env` dict must not shadow the validator called by start().
+_instance = object.__new__(Launcher)
+_instance.console_env = {}
+assert _instance.parse_console_env({}) == {}
 with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as fh:
     profile = fh.name
 try:
