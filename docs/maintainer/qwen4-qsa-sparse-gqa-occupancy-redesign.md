@@ -10091,7 +10091,7 @@ decode/kernel 工作。长上下文与本轮无关（262k smoke 在 `.temp/flash
 （只 stage 上面 3 文件 + 本节）。证据：`.temp/flashnext_perf/{REPORT.md,logs/fix4_*.log,final}/`。
 
 ## 229. 2026-12-21 15:02 loop-parity：按 lead 纠正落实两项 — ①启动期 auto-fit low-water margin（C4 cap3→2，free~930，避开压力，T1/T2/T3如实）；②运行时 loop pressure 恢复真实 relief（pool shrink，free530→1550>high，release；同 shrunk-pool stock 对照 43/43）
-（验证 exe 14:57:23（auto-fit margin offset1344）与 14:40（runtime shrink 恢复，engine_core 相同）；controller-wire WIP，commit hash 待补。flashnext narrowed fix 已 commit `1150b3cc0`，不影响 q4native C4。）
+（验证 exe 14:57:23（auto-fit margin offset1344）与 14:40（runtime shrink 恢复，engine_core 相同）；controller-wire 已提交 **`15cd460ba`**（同 commit 还含 variant-aware Qwen4 recipe 与 §230；q4native 行为不变），clean 编译/单测通过。flashnext narrowed fix 已 commit `1150b3cc0`，不影响 q4native C4。）
 
 ### 背景：§228 的 cache-drop reclaim≈0 被 lead 判定不满足用户“WDDM memory control priority; free memory at runtime”
 必须同时做启动预防 + 运行时真实释放；不再为保旧71d而固定 pool。新 gate：**shrink 后 loop T1/T2 对比“同 shrunk-pool 配置的 stock”**（`NINFER_EXPERT_CACHE_MB=14952` → 合法236d，而非旧默认71d0）。
