@@ -765,8 +765,12 @@ bool loop_pass_binding_alloc(DeviceContext& device, LoopPersistentScratch::PassB
 } // namespace
 
 bool TextContext::loop_scratch_resize(std::int32_t tokens) {
-    if (tokens <= 0 || !hc_enabled()) { return false; }
-    const std::int32_t hd = static_cast<std::int32_t>(hc_.residual.ne[0]);
+    if (tokens <= 0) { return false; }
+    // HC models keep the residual as four bf16 streams in hc_.residual; dense qwen3_5 models have
+    // one bf16 stream in the run_layers argument x (loop_plain_residual_). Both are converted to
+    // the loop adapter's fp32 [tokens, hd] plane, so hd = hc * hidden_size in either case.
+    const std::int32_t hd = hc_enabled() ? static_cast<std::int32_t>(hc_.residual.ne[0])
+                                         : static_cast<std::int32_t>(dimension(config_.hidden_size));
     if (hd <= 0) { return false; }
     LoopPersistentScratch& persistent = loop_persistent(ctx_, state_);
     if (persistent.rows >= tokens && persistent.hd == hd && persistent.anchor != nullptr) {
@@ -827,6 +831,12 @@ bool TextContext::loop_prepare_pass_bindings(int pass) {
     if (batch_text_kv_ != nullptr) {
         const auto* runtime = batch_text_kv_->qsa_stream_runtime();
         if (runtime != nullptr && runtime->enabled()) { table_rows = runtime->table_rows(); }
+        // Dense qwen3_5 (27B) has no QSA/indexer and therefore no streamed-QSA runtime, but its
+        // full-attention layers still own one KV execution-table row per lane and pass: the
+        // planner sizes the table to max_concurrency * T for every looped model.
+        if (table_rows == 0) {
+            table_rows = static_cast<std::uint64_t>(batch_text_kv_->execution_tables().row_count());
+        }
     }
     if (table_rows == 0 || table_rows % static_cast<std::uint64_t>(passes) != 0) {
         throw std::logic_error("loop: the QSA table row count is not divisible by the pass count");
@@ -921,13 +931,15 @@ bool TextContext::loop_prepare_pass_bindings(int pass) {
 }
 
 void TextContext::loop_capture_residual(float* dst, std::int32_t tokens) {
-    if (dst == nullptr || tokens <= 0 || hc_.residual.data == nullptr) { return; }
-    ninfer::loop::loop_residual_to_f32(hc_.residual.data, dst, loop_scratch_hd_, tokens, ctx_.stream);
+    void* src = hc_enabled() ? hc_.residual.data : loop_plain_residual_;
+    if (dst == nullptr || tokens <= 0 || src == nullptr) { return; }
+    ninfer::loop::loop_residual_to_f32(src, dst, loop_scratch_hd_, tokens, ctx_.stream);
 }
 
 void TextContext::loop_apply_residual(const float* src, std::int32_t tokens) {
-    if (src == nullptr || tokens <= 0 || hc_.residual.data == nullptr) { return; }
-    ninfer::loop::loop_residual_from_f32(src, hc_.residual.data, loop_scratch_hd_, tokens,
+    void* dst = hc_enabled() ? hc_.residual.data : loop_plain_residual_;
+    if (src == nullptr || tokens <= 0 || dst == nullptr) { return; }
+    ninfer::loop::loop_residual_from_f32(src, dst, loop_scratch_hd_, tokens,
                                         ctx_.stream);
 }
 
@@ -2964,8 +2976,33 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
         }
     } else {
         if (!(gdn_skip_ctrl && T == 1)) {
-            gdn_norm_control(x, w.input_norm, config_.rms_norm_eps, p, h, g, beta, work_,
-                             ctx_.execution_view());
+            // Non-HC dense (qwen3_5 / Qwen3.8-27B): the residual is the single bf16 stream x. A
+            // gated_workspace adapter's kGdnA/kGdnB LoRAs still land on the raw alpha/beta
+            // accumulators, so normalize ourselves and run the raw projection + shared epilogue
+            // exactly like the HC branch.
+            const auto& la = ninfer::loop::loop_adapter();
+            const bool loop_ab = loop_hook &&
+                                 (la.has_lora(loop_hook_pass_, loop_hook_layer_, ninfer::loop::LoopTarget::kGdnA) ||
+                                  la.has_lora(loop_hook_pass_, loop_hook_layer_, ninfer::loop::LoopTarget::kGdnB));
+            if (loop_ab) {
+                ops::rmsnorm(x, w.input_norm, config_.rms_norm_eps, true, h, s);
+                ops::gdn_control_proj(h, p.control, p.a_log, p.dt_bias, {g, beta, true}, work_,
+                                      ctx_.execution_view());
+                ninfer::loop::loop_lora_add_bf16_f32(h.data, loop_N, static_cast<float*>(g.data),
+                                                    loop_hv, loop_hook_pass_, loop_hook_layer_,
+                                                    ninfer::loop::LoopTarget::kGdnA, T, s);
+                ninfer::loop::loop_lora_add_bf16_f32(h.data, loop_N, static_cast<float*>(beta.data),
+                                                    loop_hv, loop_hook_pass_, loop_hook_layer_,
+                                                    ninfer::loop::LoopTarget::kGdnB, T, s);
+                ninfer::loop::loop_gdn_control_epilogue(static_cast<float*>(g.data),
+                                                        static_cast<float*>(beta.data),
+                                                        static_cast<const float*>(p.a_log.data),
+                                                        static_cast<const float*>(p.dt_bias.data),
+                                                        loop_hv, T, s);
+            } else {
+                gdn_norm_control(x, w.input_norm, config_.rms_norm_eps, p, h, g, beta, work_,
+                                 ctx_.execution_view());
+            }
         }
     }
 
@@ -3544,6 +3581,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
     loop_base_source_slot_      = linear_state_source_slot_;
     loop_base_destination_slot_ = linear_state_destination_slot_;
     loop_pass_bindings_pass_    = 0;
+    loop_plain_residual_        = hc_enabled() ? nullptr : x.data;
     if (hc_enabled()) hc_stem(x, x.ne[1]);
     {
         auto& gpu = layer_gpu_events();

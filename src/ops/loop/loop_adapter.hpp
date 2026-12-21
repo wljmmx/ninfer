@@ -32,7 +32,9 @@ enum class LoopTarget : int {
     kShDown = 12,
     kAttn = 13,   ///< strata_dual_coda_loop_v1: hidden -> r -> hidden delta on the token-mixer block's output (input: the HC-mixed block input)
     kMlp = 14,    ///< same, on the MoE block's output (input: the HC-mixed MoE input)
-    kCount = 15,
+    kMlpUp = 15,  ///< dense (qwen3_5/Qwen3.8-27B) MLP up_proj: x -> up, added to the up half of the fused gate_up
+    kMlpDown = 16, ///< dense MLP down_proj: act -> down, added to the down projection output
+    kCount = 17,
 };
 
 /// think_start_id value that selects the "sticky close" gate of the dual-coda format: the per-token flag is 1 from the
@@ -309,6 +311,14 @@ void loop_lora_add_bf16(const void* x_bf16, int x_ld, void* y_bf16, int y_ld, in
 void loop_lora_add_bf16_rows(const void* x_bf16, int x_ld, void* y_bf16, int y_ld, int pass,
                              int64_t layer, LoopTarget target, int n_tok, int row_begin, int rows,
                              void* stream);
+
+/// Row-range form with independent source and destination row offsets: adds adapter rows
+/// [src_row_begin, src_row_begin + rows) to destination rows
+/// [dst_row_begin, dst_row_begin + rows) of each token's y_ld-wide column. Used by the dense MLP
+/// up_proj target, whose LoRA output lands in the up half of a fused [gate; up] buffer.
+void loop_lora_add_bf16_rows_into(const void* x_bf16, int x_ld, void* y_bf16, int y_ld, int pass,
+                                  int64_t layer, LoopTarget target, int n_tok, int src_row_begin,
+                                  int dst_row_begin, int rows, void* stream);
 
 /// BF16 activation in, FP32 output accumulator: y[t * y_ld + i] += delta (no bf16 rounding of y).
 /// Used where the hooked projection produces FP32 values (the GDN control alpha/beta accumulators,

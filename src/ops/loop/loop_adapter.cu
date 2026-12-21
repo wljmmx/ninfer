@@ -719,6 +719,8 @@ const char* target_suffix(LoopTarget t) {
         case LoopTarget::kShGate: return "mlp.shared_expert.gate_proj";
         case LoopTarget::kShUp: return "mlp.shared_expert.up_proj";
         case LoopTarget::kShDown: return "mlp.shared_expert.down_proj";
+        case LoopTarget::kMlpUp: return "mlp.up_proj";
+        case LoopTarget::kMlpDown: return "mlp.down_proj";
         default: return "";
     }
 }
@@ -1944,7 +1946,8 @@ __global__ void k_add_f32_to_bf16_strided(const float* src, __nv_bfloat16* dst, 
 }
 
 __global__ void k_add_f32_range_to_bf16_strided(const float* src, int src_ld, __nv_bfloat16* dst,
-                                                int dst_ld, int row_begin, int rows_out, int n_tok) {
+                                                int dst_ld, int row_begin, int dst_row_begin,
+                                                int rows_out, int n_tok) {
     const long long total = static_cast<long long>(rows_out) * n_tok;
     const long long idx   = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total) { return; }
@@ -1952,7 +1955,7 @@ __global__ void k_add_f32_range_to_bf16_strided(const float* src, int src_ld, __
     const int t = static_cast<int>(idx % n_tok);
     // row_begin selects the source rows of the [out_dim, rank] B matrix (the query half is rows
     // [0,QW), the gate half rows [QW,2QW)); the destination is the half's own [rows_out, T] buffer.
-    __nv_bfloat16& at = dst[static_cast<long long>(t) * dst_ld + r];
+    __nv_bfloat16& at = dst[static_cast<long long>(t) * dst_ld + dst_row_begin + r];
     at = __float2bfloat16(__bfloat162float(at) +
                           src[static_cast<long long>(t) * src_ld + row_begin + r]);
 }
@@ -2047,9 +2050,17 @@ void loop_lora_add_bf16(const void* x_bf16, int x_ld, void* y_bf16, int y_ld, in
 void loop_lora_add_bf16_rows(const void* x_bf16, int x_ld, void* y_bf16, int y_ld, int pass,
                              int64_t layer, LoopTarget target, int n_tok, int row_begin, int rows,
                              void* stream) {
+    loop_lora_add_bf16_rows_into(x_bf16, x_ld, y_bf16, y_ld, pass, layer, target, n_tok,
+                                 row_begin, 0, rows, stream);
+}
+
+void loop_lora_add_bf16_rows_into(const void* x_bf16, int x_ld, void* y_bf16, int y_ld, int pass,
+                                  int64_t layer, LoopTarget target, int n_tok, int src_row_begin,
+                                  int dst_row_begin, int rows, void* stream) {
     const LoopLoraPair* pair = nullptr;
     if (!lora_bf16_pair("", pass, layer, target, pair) || x_bf16 == nullptr || y_bf16 == nullptr ||
-        n_tok <= 0 || rows <= 0 || row_begin < 0 || row_begin + rows > pair->out_dim) {
+        n_tok <= 0 || rows <= 0 || src_row_begin < 0 || src_row_begin + rows > pair->out_dim ||
+        dst_row_begin < 0 || dst_row_begin + rows > y_ld) {
         return;
     }
     loop_trace_hook(pass, layer, target, pair, n_tok);
@@ -2074,8 +2085,8 @@ void loop_lora_add_bf16_rows(const void* x_bf16, int x_ld, void* y_bf16, int y_l
     const long long range_total = static_cast<long long>(rows) * n_tok;
     k_add_f32_range_to_bf16_strided<<<static_cast<int>((range_total + threads - 1) / threads),
                                      threads, 0, cuda_stream>>>(
-        scratch.dy, pair->out_dim, static_cast<__nv_bfloat16*>(y_bf16), y_ld, row_begin, rows,
-        n_tok);
+        scratch.dy, pair->out_dim, static_cast<__nv_bfloat16*>(y_bf16), y_ld, src_row_begin,
+        dst_row_begin, rows, n_tok);
 }
 
 void loop_lora_add_bf16_f32(const void* x_bf16, int x_ld, float* y, int y_ld, int pass,

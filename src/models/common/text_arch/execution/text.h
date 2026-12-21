@@ -312,6 +312,9 @@ private:
     bool loop_scratch_resize(std::int32_t tokens);
     void loop_capture_residual(float* dst, std::int32_t tokens);
     void loop_apply_residual(const float* src, std::int32_t tokens);
+    /// Non-HC (qwen3_5 dense) models have a single bf16 residual stream `x`; HC models use
+    /// hc_.residual. run_layers records x's data pointer for the scratch conversions.
+    void* loop_plain_residual_ = nullptr;
     float* loop_anchor_ = nullptr;
     float* loop_mprev_  = nullptr;
     float* loop_work_   = nullptr;

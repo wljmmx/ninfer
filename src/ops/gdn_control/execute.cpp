@@ -19,9 +19,10 @@ Inputs inputs(const Tensor& x, const Weights& weights, const Tensor& a_log, cons
 void execute_projection(const Tensor& x, const Weights& weights, const Tensor& a_log,
                         const Tensor& dt_bias, GdnControlOutputs out, Plan plan, Scratch scratch,
                         DeviceExecutionView execution) {
-    if (out.raw && weights.geometry.input_rows != 2560) {
+    if (out.raw && weights.geometry.input_rows != 2560 && weights.geometry.input_rows != 5120) {
         throw std::logic_error(
-            "gdn_control: raw-epilogue projection is only implemented for the (H,K)=(48,2560) geometry");
+            "gdn_control: raw-epilogue projection is only implemented for the (H,K)=(48,2560) and "
+            "(48,5120) geometries");
     }
     const auto in = inputs(x, weights, a_log, dt_bias);
     switch (weights.geometry.input_rows) {

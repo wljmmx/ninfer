@@ -5488,6 +5488,15 @@ std::size_t ffn_workspace_bytes(const FfnParameters& parameters, std::int32_t fi
                                ops::w4a8_linear_add_workspace_capacity_bytes(down.n, down.k, first,
                                                                             last)));
         }
+        // Dense qwen3_5 (Qwen3.8-27B) gated_workspace MLP hooks: a hooked layer materializes the
+        // unfused [gate; up] projection and the down-projection term so the up/down deltas can be
+        // added before their consumers. Only priced when such an adapter is loaded (dual-coda
+        // adapters have no dense MLP targets and leave the budget untouched).
+        const auto& loop_la = ninfer::loop::loop_adapter();
+        if (loop_la.loaded() && !loop_la.dual_coda) {
+            (void)layout.alloc(DType::BF16, {gu.n, last});
+            (void)layout.alloc(DType::BF16, {down.n, last});
+        }
     }
     return layout.peak_bytes(1);
 }
@@ -5550,7 +5559,27 @@ void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual
         return;
     }
     Tensor activation = workspace.alloc(DType::BF16, {gu.n / 2, columns});
-    {
+    // Dense MLP gated_workspace hooks (Qwen3.8-27B): kMlpUp reads `hidden` (the dense block's
+    // normalized input) and lands on the up half [I, 2I) of the fused gate_up projection;
+    // kMlpDown reads the SwiGLU activation and lands on the down-projection output.
+    const auto& loop_la = ninfer::loop::loop_adapter();
+    const bool loop_armed = loop_pass >= 0 && loop_layer >= 0 && loop_la.loaded() &&
+                            !loop_la.dual_coda && !ninfer::loop::loop_adapter_bypass();
+    const bool loop_up = loop_armed &&
+                         loop_la.has_lora(loop_pass, loop_layer, ninfer::loop::LoopTarget::kMlpUp);
+    const bool loop_down = loop_armed &&
+                           loop_la.has_lora(loop_pass, loop_layer, ninfer::loop::LoopTarget::kMlpDown);
+    if (loop_up) {
+        Tensor gate_up = workspace.alloc(DType::BF16, {gu.n, columns});
+        ops::linear(hidden, gu, gate_up, p.gate_up.policy, workspace, stream);
+        ninfer::loop::loop_lora_add_bf16_rows_into(
+            hidden.data, static_cast<int>(hidden.ne[0]), gate_up.data, static_cast<int>(gu.n),
+            loop_pass, loop_layer, ninfer::loop::LoopTarget::kMlpUp, columns,
+            static_cast<int>(gu.n / 2), static_cast<int>(gu.n / 2), static_cast<int>(gu.n / 2),
+            stream);
+        ops::silu_mul(gate_up.slice(0, 0, gu.n / 2), gate_up.slice(0, gu.n / 2, gu.n / 2),
+                      activation, stream);
+    } else {
         auto call = workspace.scope();
         if (ops::w4a8_swiglu_supported(gu, hidden.ne[1])) {
             ops::w4a8_swiglu(hidden, gu, activation, workspace, stream);
@@ -5561,6 +5590,15 @@ void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual
     // [P1 probe] A8 round-trip on the down-projection activation
     ops::act_quant_a8_roundtrip_bf16(activation.data, activation.ne[0], activation.ne[1], stream);
     // [P1] W4A8 route for the down projection when enabled (NINFER_W4A8)
+    if (loop_down) {
+        Tensor delta = workspace.alloc(DType::BF16, {down.n, columns});
+        ops::linear(activation, down, delta, p.down.policy, workspace, stream);
+        ninfer::loop::loop_lora_add_bf16(activation.data, static_cast<int>(gu.n / 2), delta.data,
+                                         static_cast<int>(down.n), loop_pass, loop_layer,
+                                         ninfer::loop::LoopTarget::kMlpDown, columns, stream);
+        ops::residual_add(delta, residual, stream);
+        return;
+    }
     if (ops::w4a8_supported(down, activation.ne[1])) {
         ops::w4a8_linear_add(activation, down, residual, workspace, stream);
         return;

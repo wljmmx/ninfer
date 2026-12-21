@@ -25,7 +25,8 @@ void launch_n96_k5120(const Inputs& in, GdnControlOutputs out, Plan plan, Scratc
         small_reduce_kernel<<<(48 * in.x.ne[1] + 127) / 128, 128, 0, e.stream>>>(
             static_cast<const float*>(scratch.partial.data),
             static_cast<const float*>(in.a_log.data), static_cast<const float*>(in.dt_bias.data),
-            static_cast<float*>(out.g.data), static_cast<float*>(out.beta.data), in.x.ne[1]);
+            static_cast<float*>(out.g.data), static_cast<float*>(out.beta.data), in.x.ne[1],
+            out.raw);
         CUDA_CHECK(cudaGetLastError());
         return;
     }

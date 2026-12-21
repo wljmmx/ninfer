@@ -96,7 +96,7 @@ __launch_bounds__(RowsPerBlock * 32) __global__ void small_partial_kernel(
 __launch_bounds__(128) __global__ void small_reduce_kernel(const float* __restrict__ partial,
                                     const float* __restrict__ A_log,
                                     const float* __restrict__ dt_bias, float* __restrict__ g,
-                                    float* __restrict__ beta, std::int32_t t) {
+                                    float* __restrict__ beta, std::int32_t t, bool raw) {
     const int i =
         static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
     const int elems = kHeads * t;
@@ -114,6 +114,11 @@ __launch_bounds__(128) __global__ void small_reduce_kernel(const float* __restri
     }
 
     const std::int64_t out_index = static_cast<std::int64_t>(token) * kHeads + row;
+    if (raw) {
+        g[out_index]    = acc_a;
+        beta[out_index] = acc_b;
+        return;
+    }
     const float sp               = softplus(acc_a + dt_bias[row]);
     g[out_index]                 = -expf(A_log[row]) * sp;
     beta[out_index]              = sigmoid(acc_b);
