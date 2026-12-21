@@ -99,6 +99,14 @@ The opt-in "启用旧 q4native 调优预设" checkbox (or `NINFER_CONSOLE_TUNED=
 envs and an explicit legacy profile, which makes the engine report `policy=fixed-env` and
 `adaptive=false` by default. It is labelled as a restart-to-apply choice.
 
+### Operator-selected model artifact
+
+At `max_context >= 20480` the console keeps the `.ninfer` artifact selected by the operator.
+Precision is a supported long-context choice again (controller-managed auto-seed prior, docs
+§257/§258); it is no longer rewritten to q4native by the old 2026-12-16 auto-line. A q4native
+launch still gets the informational "q4native kept" note. The precision path is what lets the
+state card show its `hot_set.policy=auto-seed` / `phase=profiled` and WDDM floor behavior.
+
 Tests (CPU-only):
 
 ```bat

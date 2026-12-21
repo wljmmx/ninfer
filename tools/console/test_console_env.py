@@ -74,4 +74,10 @@ if optin_profile.is_file():
     os.environ["NINFER_CONSOLE_TUNED"] = "0"
     assert mod.q4native_console_tuned_env(qmodel, 262144, 4) == {}
     os.environ.pop("NINFER_CONSOLE_TUNED", None)
+# Long context must not silently rewrite the chosen precision artifact back to q4native.
+precision_model = Path(r"R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer")
+got, notes = mod.console_long_context_model(precision_model, 262144)
+assert got == precision_model and notes == []
+got, notes = mod.console_long_context_model(Path(qmodel), 262144)
+assert got == Path(qmodel) and notes and "q4native kept" in notes[0]
 print("console startup env: ok")

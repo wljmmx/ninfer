@@ -911,6 +911,20 @@ def apply_console_startup_env(env: dict, tuned: dict, console_env: dict) -> list
     return applied
 
 
+def console_long_context_model(model: Path, max_context: int) -> tuple[Path, list[str]]:
+    """The operator's artifact is authoritative; long contexts never rewrite precision→q4native.
+
+    Precision is a first-class long-context line again (controller auto-seed prior, docs
+    257/258). Returns the model path unchanged plus informational notes for q4native only.
+    """
+    notes: list[str] = []
+    if max_context >= 20480 and model.name.lower().endswith("_q4native.ninfer"):
+        notes.append(
+            f"controller auto-line: q4native kept for max_context {max_context} "
+            "(streamed QSA default from 128k; validated 262k/1m path)")
+    return model, notes
+
+
 class Launcher:
     """Starts one ninfer-serve for the console, and only one.
 
@@ -1193,37 +1207,12 @@ class Launcher:
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
 
-            # Controller auto-line policy (2026-12-16 after streamed-QSA validation): q4native is
-            # the validated long-context artifact. Its streamed QSA runtime is controller-enabled
-            # from 128k upward, so the old redirect to the precision artifact is retired:
-            # precision's host-leg static placement asks for a ~13.3 GiB registered-mapped host
-            # tier, which cannot be pinned after its 22.8 GiB weights on this 64 GB box
-            # ("registered-mapped host tier (tier) cannot be pinned right now ... commit headroom
-            # 0 ... ask 13320 MiB"). q4native at 262k/c4 reaches ready + listening in ~6 s in
-            # this release. The console page may still carry the precision path from the old
-            # auto-line: if a precision artifact is named in the long regime and its sibling
-            # q4native exists, go back to q4native. Native e2 stays explicit/experimental.
-            auto_notes: list[str] = []
-            if max_context >= 20480:
-                lower_name = model.name.lower()
-                if lower_name.endswith("_q4native.ninfer"):
-                    auto_notes.append(
-                        f"controller auto-line: q4native kept for max_context {max_context} "
-                        "(streamed QSA default from 128k; validated 262k/1m path)")
-                elif "_e2" not in lower_name and lower_name.endswith(".ninfer"):
-                    q4_name = model.name[:-len(".ninfer")] + "_q4native.ninfer"
-                    candidates = [model.with_name(q4_name)]
-                    if not model.parent.name.lower().endswith("_q4native"):
-                        candidates.append(
-                            model.parent.with_name(model.parent.name + "_q4native") / q4_name)
-                    sibling = next((candidate for candidate in candidates
-                                    if candidate.is_file()), None)
-                    if sibling is not None:
-                        auto_notes.append(
-                            f"controller auto-line: precision host tier cannot be pinned on this "
-                            f"box after 22.8 GiB weights; max_context {max_context} -> "
-                            f"{sibling} (q4native + controller-enabled streamed QSA)")
-                        model = sibling
+            # The artifact chosen by the operator is kept. Precision is now a first-class
+            # long-context line again: the controller-managed seed prior makes 262k C1 finish
+            # (TTFT ~210 s, docs 257/258; final3 gates PASS). The old 2026-12-16 auto-line silently
+            # rewrote precision -> q4native for max_context >= 20480; that would now hide the
+            # precision hot_set auto-seed state in the console and launch a different artifact.
+            model, auto_notes = console_long_context_model(model, max_context)
             if "_e2" in model.name.lower():
                 # Native e2 streams the host complement; the resident q4native chunk clamp does not
                 # apply and 4096 was the measured best (p5k 3.36 s vs 4.48 s at 1024). Keep the
