@@ -10673,3 +10673,58 @@ A/B 验证、opt-out。**新 profile 默认仍是 route4k（artifact 根 `expert
 - **precision 24-id/PPL golden**（重建 CLI/perplexity 后，policy auto选prec hist4k，recipe off/on均同）：24-id `760 1156 369 30506 ... 19 12 18 20 33`；PPL overall `1441 0.163670 1.177825`；见 `variant_gates.json` precision项 + `precision_gates_task11_final.log`。
 - q4native startup policy auto：选 `q4native/profiles/expert-profile-4k-rk4v4.bin` HTTP200；之前bucket override262k选p262k、kv fp8选4k-fp8均200；precision startup policy选 `qwen4_35b_a3b/profiles/expert-profile-4k-rk4v4.bin` HTTP200（root zero未改）。
 - q4native adaptive final（显式legacy + adaptive低阈值，C1 262k no-graph）：1600 samples，log `overlap=0.985 coverage=0.9062->1.0000 (gain 0.0938)`，state switches1/generation2/route_samples1600/bucket4k/profile adaptive://route-counts；pivot成功、HTTP200、无illegal/crash。C4 default-on adaptive（policy p4k起点）本轮未做长harness；默认adaptive off? 实际默认on（见3）在C4 harness显式legacy下off；后续建议在真默认policy p4k下跑一次C4确认adaptive不误切。
+
+## 243. 2026-12-21 18:45 task-11 收尾：precision（GGML host-leg）decode 的 adaptive route counts 补上 —— `ffn.cpp` resident `static_partition` 分支一次 D2H+sync → precision adaptive 首次成功 switch（1600 samples，coverage 0.7756→1.0000，generation 1→2）
+
+**缺口定位**（controller-wire 的 4 个 hook 都不命中）：precision（ggml_expert_banks，Qwen4-35B）decode 走
+`ffn.cpp split_moe_ffn()` 的 `else if (resident)` 分支：
+```
+static_partition = getenv("NINFER_HOST_LEG_PREFILL") != nullptr && moe.stream->host_leg_decode(columns)
+if (streaming && !static_partition && !moe.stream->ensure(routes.ids.data, top_k, columns, stream)) ...
+```
+`NINFER_HOST_LEG_PREFILL` 是 precision 的 family default（=1）且 decode 时 host_leg_decode(columns) → **static_partition=true
+→ ensure() 被短路 → ensure_split 里的计数点（4819）不调用**；route ids 只在 device 上（该 form 无 host ids），
+所以 fetch.ids 的两处 hook（3642/4850）也不命中 → `route_samples=0`。q4native 没设 HOST_LEG_PREFILL →
+static_partition=false → ensure() 进 ensure_split → counts 正常。我们之前的 `[moehist]` 能出，是因为它在
+`ops::routed_swiglu::execute()` 里自带 D2H 读回（NINFER_MOE_ROUTE_STATS）。
+
+**补丁**（`src/models/common/text_arch/execution/ffn.cpp`，+26 行；只有 adaptive 开着才触发）：
+在 resident 分支的 ensure 检查之后加：
+```
+if (static_partition && columns <= 8 && ninfer::expert_route_adaptive_enabled()) {
+    static thread_local std::vector<std::int32_t> adaptive_route_ids;
+    route_count = top_k * columns; resize; 
+    cudaMemcpyAsync(adaptive_route_ids.data(), routes.ids.data, route_count*4, D2H, stream) == cudaSuccess &&
+    cudaStreamSynchronize(stream) == cudaSuccess
+    → layer = moe.stream->adaptive_layer_index();
+      for expert : adaptive_route_ids if 0<=expert<routed.experts:
+          ninfer::expert_route_adaptive_note(layer, expert);
+    else (void)cudaGetLastError();
+}
+```
+- 仅 `static_partition`（host-leg resident 形式）+ `columns<=8`（decode）+ `expert_route_adaptive_enabled()`
+  → 默认/关 adaptive 时 0 开销；q4native 不走这分支（static_partition false）。代价：adaptive 开时 precision
+  每 decode 层多一次 tiny D2H + stream sync（precision decode 本来就慢；可接受）。
+
+**测试（frozen13 = 18:37:05 build，含本补丁 + 239f1517e）**
+`wave_adaptive.py --name prec_adapt_1 --lanes 8 --chars 4000 --max-new 64 --no-graph`（bare family defaults，
+WAVE_BARE=1/WAVE_MODEL=precision），env：`NINFER_EXPERT_PROFILE_ADAPTIVE=1`、
+`NINFER_EXPERT_PROFILE=R:\model\qwen4_35b_a3b\expert-profile.bin`（**旧 all-zero**，legacy 起点）、
+`..._ADAPTIVE_MIN_SAMPLES=1024`、`..._MIN_PER_LAYER=16`、`..._COOLDOWN_MS=0`、`..._HYSTERESIS=0.99`、
+`NINFER_WDDM_GOVERNOR=0`；bench_mutex。
+- 8/8 ok，wall **13.5 s**（旧 zero 路径 23.29 s；直接用 prec4k 12.70 s）。
+- err 日志：`[hot-set] adaptive re-seat from 1600 route samples: bucket=4k layers=40 banks=120 overlap=0.978
+  coverage=0.7756->1.0000 (gain 0.2244)`；`[hot-set] idle re-seat applied: prompt_tokens=1163 bucket=4k
+  profile=adaptive://route-counts graphs=eager`。
+- `/control/state.recipe.hot_set`（`.hot_set.json`）：adaptive=true, bucket=4k, generation=2, switches=**1**,
+  route_samples=**1600**, profile=`adaptive://route-counts`, key=`precision/4k/rk4v4/auto/adaptive://route-counts`,
+  policy=fixed-env。
+→ **precision 的 online adaptive 现在能收集样本并在 idle 边界 repivot 切到新 hot set**（从 zero legacy 起点
+首次 switch 成功）。
+- 打补丁后快速复核 gate（同一 18:37:05 build）：q4native 24-id golden（`760 1156 682 … 19 12 18`）；
+  precision 24-id golden（`760 1156 369 30506 … 20 33`）。未重跑完整 4k64/PPL/C8 outcome。
+- 文件：`src/models/common/text_arch/execution/ffn.cpp` 本 commit；`wave_adaptive.py`（在 wave_variant 上加
+  `/control/state` 查询 → `<name>.hot_set.json`）；`.temp/moekern/prec_adapt_1.{err,hot_set.json}`；
+  exe frozen13（18:37:05）。
+- 后续（controller-wire）：precision adaptive 可考虑默认开启（同 q4native）；他们的 §240/242 里 precision
+  adaptive no-op 的说法由本节更新。

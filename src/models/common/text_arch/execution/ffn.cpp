@@ -3334,6 +3334,32 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
                                          ": the expert pool refused this layer's placement "
                                          "(gate/up/down form)");
             }
+            // Task-11 adaptive route counts for the resident host-leg decode form (the K-quant /
+            // GGML precision path): NINFER_HOST_LEG_PREFILL plus host_leg_decode makes
+            // static_partition true, so ensure() - and with it ensure_split's zero-readback counter
+            // - is skipped and the routed ids never reach the host. Count them here for the opt-in
+            // adaptive policy only: one tiny device-to-host copy and synchronise per decode layer,
+            // gated on columns <= 8 (prefill chunks are never sampled). q4native does not take this
+            // branch (static_partition is false) and keeps counting in ensure_split.
+            if (static_partition && columns <= 8 && ninfer::expert_route_adaptive_enabled()) {
+                static thread_local std::vector<std::int32_t> adaptive_route_ids;
+                const auto route_count = static_cast<std::size_t>(top_k) * columns;
+                adaptive_route_ids.resize(route_count);
+                if (cudaMemcpyAsync(adaptive_route_ids.data(), routes.ids.data,
+                                    route_count * sizeof(std::int32_t), cudaMemcpyDeviceToHost,
+                                    stream) == cudaSuccess &&
+                    cudaStreamSynchronize(stream) == cudaSuccess) {
+                    const std::uint32_t layer = moe.stream->adaptive_layer_index();
+                    for (const auto expert : adaptive_route_ids) {
+                        if (expert >= 0 && expert < routed.experts) {
+                            ninfer::expert_route_adaptive_note(layer,
+                                                               static_cast<std::uint32_t>(expert));
+                        }
+                    }
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
             const auto resident_run = [&] {
                 ops::routed_swiglu(hidden, routed, experts, routes, ops::ExpertSubset{},
                                    hc_route_write ? ops::MoeEpilogue::Write
