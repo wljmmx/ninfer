@@ -10516,3 +10516,78 @@ A/B 验证、opt-out。**新 profile 默认仍是 route4k（artifact 根 `expert
   `expert-profile-legacy.bin` 回退），或让 policy 对 precision 也走 profiles dir。**precision 的 24-id/PPL gates
   没在本轮改后重跑**（seat plan 只换地址、不改算术；但没验）。
 - e2：family 无 static-seat/host-leg（§230）→ profile 不适用，未测。
+
+## 239. 2026-12-21 18:15 precision 变体证据（task-11 续）：32k/262k + fp8/int8 hist、bucket profiles、A/B、gates；root zero profile **未动**（等 controller-wire policy 走 per-variant profiles dir）
+
+按 lead：**不覆盖** `R:\model\qwen4_35b_a3b\expert-profile.bin`（全 0，原样保留）；precision 也走
+`R:\model\qwen4_35b_a3b\profiles\` 的 per-variant 命名（等 controller-wire 把 policy 扩到 precision；
+目前 policy 对 `variant != q4native` 是 not-applicable→discover，会读根 all-zero 文件 → **还没生效**）。
+
+### (1) precision 分桶/KV hist（bare family defaults，eager decode，`[moehist]`）
+
+| hist | 采样 | 样本/层 | distinct |
+|---|---|---:|---:|
+| 4k rk4v4 (`hist_prec_4k`) | 8 lanes × 64 new，chars 4000 (prompt 1255) | 4176 | 159.5 |
+| 32k rk4v4 (`hist_prec_32k`) | 8 lanes × 64 new，chars 102000 (30435 tok) | 4136 | 149.8 |
+| 262k rk4v4 (`hist_prec_262k`) | **2 lanes** × 64 new，chars 875000 (261553 tok) | 1144 | 102.0 |
+| 4k fp8 (`hist_prec_4k_fp8`) | 8 lanes × 64，kv fp8 + QSA_STREAMED=0 | 4176 | 160.8 |
+| 4k int8 (`hist_prec_4k_int8`) | 8 lanes × 64，kv int8 + QSA_STREAMED=0 | 4072 | 161.3 |
+
+（262k 用 2 lanes 是因为 precision 的 admission 一次只跑 1 lane（`running 1 (prefill 1)`）：8 lanes
+的 262k hist 估 ~43 min，2 lanes 实测 417.7 s 完成；样本少 4 倍（1144/层）→ 覆盖数略噪。）
+
+### (2) 覆盖矩阵（cap=**210** = precision 的真实 resident：pivot pool=25171 / 120 banks → ≈210 device, host≈46）
+
+| bucket hist \ profile | zero/id | prec4k | prec32k | prec262k | prec4k_fp8 | prec4k_int8 | q4nat p4k | q4nat p262k |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4k | .8062 | **1.0000** | .9826 | .9478 | .9978 | .9980 | .9967 | .9933 |
+| 32k | .8072 | .9955 | **1.0000** | .9641 | .9960 | .9948 | .9972 | .9981 |
+| 262k | .7989 | .9924 | .9939 | **1.0000** | .9924 | .9915 | .9966 | .9968 |
+| 4k fp8 | .8059 | .9977 | .9879 | .9585 | **1.0000** | .9976 | .9976 | .9948 |
+| 4k int8 | .8064 | .9972 | .9746 | .9347 | .9969 | **1.0000** | .9960 | .9912 |
+
+- host routes/64-batch：zero/id 12.4-12.9（灾难：id 序 seat plan）；prec4k 0.00/0.29/0.48（4k/32k/262k）；
+  prec32k 1.11/0/0.39；prec262k 3.34/2.30/0；4k fp8 用 prec4k .15→prec4k_fp8 0；int8 .18→0。
+- **最大收益 = 把 all-zero 换成任何真 ranking**（82%→99+）——precision 现状 id 序 seat plan 是大浪费。
+- **context/KV 特定（precision）比 q4native 小**：prec4k 一个 profile 就够好（32k .9955 / 262k .9924），
+  bucket 特定只多 0.3-0.5 条 host route/batch；KV 特定也只 .15-.18 → 0。q4native 的 profile 在 precision
+  上也能到 .9966-.9972（但不混模型，还是用 precision 自己的）。→ 仍建议按 bucket+KV 选（有文件就用），
+  但主要收益在 4k 那份。
+
+### (3) A/B decode（frozen12，bare family defaults，8/8 ok）
+
+| 场景 | zero（现状） | hist | 备注 |
+|---|---:|---:|---|
+| precision 4k C8 graph（128 new，8 lanes） | wall 23.29 s | **12.70 s** | TTFT 18.3→8.6 s，engine-wall 658→526 ms；1.83× |
+| precision 32k C8 graph（64 new，8 lanes） | wall 122.4 s | **98.9 s** (prec32k) | 1.24×；precision 1 lane 串行→wall 大部分是 prefill |
+| precision 262k A/B | — | — | **未跑**：precision prefill ~1.25-1.6k tok/s 且 1 lane 串行 → 8-lane 262k 一次 ~30 min，2 次 ~1h，跳过（只有 coverage + hist 证据） |
+
+### (4) gates（precision，build-win CLI ninfer.exe / ninfer-perplexity.exe；zero vs prec4k）
+
+- **24-id**：zero 与 hist 都 = golden `760 1156 369 30506 1092 7701 310 381 449 23513 5020 883 2548 286 2414 2512 328 48 16451 19 12 18 20 33`。
+- **PPL**：zero 与 hist 都 `overall 1441 0.163670 1.177825`（= 既有 precision 值 1.177825）。
+- **4k64 C1**：zero 两次 → `30517913` 和 `3fc21652`（同一 arm 两次都变）；hist 三次 → `3fc21652`, `30517913`,
+  `30517913` → **两个 hash 在两边都会出现 = precision 的 greedy 本身 run-to-run 抖动**，不能当 profile 证据。
+- **C8 4k24 outcome**：zero → `9081bcbd eed20377 8f884843 7fd0a17d d4e5a917 da44663a a0e1e1d0 c17f2ae5`；
+  hist → `6ed55646 eed20377 8f884843 7fd0a17d d4e5a917 da44663a a0e1e1d0 c17f2ae5` → 只 lane0 不同，
+  其余 7 lanes 一致；同一类 greedy 抖动（4k64 已证明边界会翻），非 profile 改变算术（24-id/PPL 逐位同）。
+- 结论：seat plan 换 ranking 不改 24-id/PPL golden；outcome 存在固有 greedy 噪声需多跑。
+
+### (5) 文件（precision 的 `R:\model\qwen4_35b_a3b\profiles\`）
+
+| 文件 | sha256前16 | 来源 |
+|---|---|---|
+| expert-profile-4k-rk4v4.bin | 6DDF649842EDDC45 | prec4k（早先已放） |
+| expert-profile-32k-rk4v4.bin | FDE0721D120752E2 | prec32k |
+| expert-profile-262k-rk4v4.bin | 9AB306F8795DDC76 | prec262k |
+| expert-profile-4k-fp8.bin | CA7EC4BF8D8DC390 | prec4k_fp8 |
+| expert-profile-4k-int8.bin | 20DD4CCD7EED2EE2 | prec4k_int8 |
+| expert-profile-fp8.bin / -int8.bin | 同上 | 通用 KV 兜底 |
+
+- 根 `expert-profile.bin` **未动**（all-zero，sha 前16 `6D7BD1FA33EE71B2`）→ 现在的默认仍然是 id 序 seat plan；
+  **要等 controller-wire policy 对 precision 也走 profiles dir（选项 b）才生效**。
+- 生成：`.temp/moekern/precision_bucket_analysis.py`（读 hist_prec_* → q4_expert_profile_route_prec_*.bin），
+  `gate_prec.py`（24-id/PPL，env 清空或带 `NINFER_EXPERT_PROFILE`），`wave_variant.py --bare`（WAVE_BARE=1）。
+- 推荐（evidence-based）：**precision 也接 policy**：4k→prec4k、32k→prec32k、262k→prec262k（rk4v4）；
+  KV fp8/int8 用 prec4k_fp8 / prec4k_int8（（只测了 4k 的 KV；32k/262k 的 KV 特定没测））；fallback legacy=zero。
+  当前证据支持“把 zero 换成 hist”，但 **precision default 建议仍需 controller-wire 的 policy 改动 + 复跑 gates**。
