@@ -3,6 +3,8 @@
 #include "models/common/text_arch/frontend/prepared_prompt.h"
 #include "models/common/text_arch/program/planning/startup.h"
 #include "models/common/text_arch/program/program_impl.h"
+#include "models/common/text_arch/execution/expert_stream.h"
+#include "ops/loop/loop_adapter.hpp"
 #include <cstdio>
 #include <stdexcept>
 #include <utility>
@@ -502,9 +504,79 @@ void Program::release_decode_graphs_for_memory() noexcept {
     release_family(impl_->speculative_round_graphs);
     impl_->decode_graphs_released = true;
     std::fprintf(stderr,
-                 "[wddm-governor] released whole-step decode graphs (eager for the rest of this "
-                 "process; no recapture)\n");
+                 "[wddm-governor] released whole-step decode graphs for the idle pool resize "
+                 "(controller will recapture them under the new plan)\n");
     std::fflush(stderr);
+}
+
+bool Program::recapture_decode_graphs_for_memory() noexcept {
+    if (!impl_ || !impl_->use_cuda_graph) return false;
+    if (!impl_->decode_graphs_released && !impl_->ordinary_graphs.profiles.empty()) {
+        return true; // already captured for the current plan
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) return false;
+    const auto clear_family = [&](detail::DecodeGraphFamily& family) {
+        family.topologies.clear();
+        for (auto& profile : family.profiles) { profile.definition.reset(); }
+        family.profiles.clear();
+    };
+    const auto clear_all = [&] {
+        clear_family(impl_->ordinary_graphs);
+        clear_family(impl_->speculative_forward_graphs);
+        clear_family(impl_->speculative_finish_graphs);
+        clear_family(impl_->speculative_round_graphs);
+    };
+    clear_all();
+    impl_->decode_graphs_released = false;
+    std::fprintf(stderr,
+                 "[wddm-governor] recapturing whole-step decode graphs under the new reduced "
+                 "pool/capacity plan (idle contract)...\n");
+    std::fflush(stderr);
+    // The idle point can be inside an explicit T=1 request lease (bypass=true): graphs.cpp refuses
+    // to capture an ordinary family while bypass is on (the old captured schedule must not answer a
+    // stock request). Temporarily disable the bypass only for capture so the graph is built for the
+    // adapter's active T>=2; restore the user's bypass immediately afterwards. T=1 requests still
+    // skip graphs in decode, and the next T>=2 activation can use the recaptured family.
+    const bool restore_bypass =
+        ninfer::loop::loop_adapter().loaded() && ninfer::loop::loop_adapter_bypass() &&
+        ninfer::loop::loop_adapter().active_passes >= 2;
+    if (restore_bypass) ninfer::loop::loop_set_bypass(false);
+    try {
+        // The expert pool was resized while idle: the static seat partition and host-leg tables
+        // still describe the pre-shrink pool offsets. Rebuild/materialise that partition under the
+        // new pool before the capture dry run; otherwise BF16/host-leg graph capture reads stale
+        // seat addresses (cudaErrorIllegalAddress observed on C4).
+        (void)execution::repivot_experts_for_decode(impl_->device.stream);
+        impl_->prepare_graphs();
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            throw std::runtime_error("cudaDeviceSynchronize after graph recapture failed");
+        }
+        if (restore_bypass) ninfer::loop::loop_set_bypass(true);
+        std::fprintf(stderr,
+                     "[wddm-governor] decode graphs recaptured under the new pool/capacity plan "
+                     "(ordinary graph families=%zu)\n",
+                     impl_->ordinary_graphs.profiles.size());
+        std::fflush(stderr);
+        return true;
+    } catch (const std::exception& error) {
+        if (restore_bypass) ninfer::loop::loop_set_bypass(true);
+        clear_all();
+        impl_->decode_graphs_released = true;
+        std::fprintf(stderr,
+                     "[wddm-governor] decode graph recapture failed: %s (eager until restart)\n",
+                     error.what());
+        std::fflush(stderr);
+        return false;
+    } catch (...) {
+        if (restore_bypass) ninfer::loop::loop_set_bypass(true);
+        clear_all();
+        impl_->decode_graphs_released = true;
+        std::fprintf(stderr,
+                     "[wddm-governor] decode graph recapture failed (unknown exception; eager "
+                     "until restart)\n");
+        std::fflush(stderr);
+        return false;
+    }
 }
 
 SequencePlanner make_sequence_planner(const execution::Parameters& parameters,

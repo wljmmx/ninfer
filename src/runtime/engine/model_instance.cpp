@@ -2612,6 +2612,17 @@ std::uint64_t ModelInstance::resize_expert_pool(std::uint64_t target_bytes,
     }
     const auto before = expert_cache->capacity_bytes();
     const auto after  = expert_cache->resize(target_bytes);
+    // The WDDM governor released the old whole-step graphs before resizing because they baked the
+    // old expert-pool offsets. Rebuild them here while the idle contract (execution+queue locks,
+    // no outstanding requests) still holds, using the new pool layout. If recapture fails decode
+    // remains eager; never leave stale executables around.
+    if (allow_graph_release && program) {
+        if (program->recapture_decode_graphs_for_memory()) {
+            expert_pool_pinned = true;
+        } else {
+            expert_pool_pinned = false;
+        }
+    }
     if (const char* debug = std::getenv("NINFER_EXPERT_DEBUG"); debug != nullptr && *debug) {
         std::size_t free_bytes = 0, total_bytes = 0;
         (void)cudaMemGetInfo(&free_bytes, &total_bytes);

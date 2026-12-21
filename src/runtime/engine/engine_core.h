@@ -4042,6 +4042,17 @@ private:
         requested_mode_ = models::text_arch::execution::policy_controller().mode;
         wddm_governor_enabled_ = ninfer::controller_wddm_governor_enabled();
         if (!wddm_governor_enabled_) return;
+        // The gate only selects the recipe owner; WDDM memory policy belongs to an actually applied
+        // recipe scene. A short-context precision/e2/q4native launch records variant recognition
+        // but ignores recipe defaults, so it must not enter the governor's resize path either.
+        if (ninfer::controller_recipe_enabled() && !ninfer::controller_recipe_startup().applied) {
+            wddm_governor_enabled_ = false;
+            std::fprintf(stderr,
+                         "[wddm-governor] disabled: recipe gate is set but no recipe profile was "
+                         "applied for this scene\n");
+            std::fflush(stderr);
+            return;
+        }
         wddm_low_mib_ = wddm_env_positive("NINFER_WDDM_GOVERNOR_LOW_MIB", 700.0);
         wddm_high_mib_ = wddm_env_positive("NINFER_WDDM_GOVERNOR_HIGH_MIB", 1000.0);
         if (wddm_high_mib_ <= wddm_low_mib_) wddm_high_mib_ = wddm_low_mib_ + 300.0;

@@ -4436,6 +4436,10 @@ bool pivot_experts_for_decode(cudaStream_t stream) {
     if (streams.empty()) { return false; }
     return streams.front()->pivot_partition(stream);
 }
+bool repivot_experts_for_decode(cudaStream_t stream) {
+    ExpertStream::pivot_reset();
+    return pivot_experts_for_decode(stream);
+}
 void ExpertStream::pivot_reset() noexcept {
     std::lock_guard<std::mutex> guard(g_pivot_mutex);
     pivot_state() = 0;

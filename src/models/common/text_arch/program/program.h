@@ -800,6 +800,10 @@ public:
     // only by the expert-pool idle contract, never during an execution round. One-way until
     // restart; no allocation is hidden. See docs section 205.
     void release_decode_graphs_for_memory() noexcept;
+    // Rebuild the whole-step graph families after an idle expert-pool resize under the new pool
+    // offset plan. Returns true when graphs are installed again. On failure decode stays eager
+    // (one-way fallback logged) until restart.
+    [[nodiscard]] bool recapture_decode_graphs_for_memory() noexcept;
 private:
     explicit Program(std::unique_ptr<detail::ProgramImpl> impl) noexcept;
     std::unique_ptr<detail::ProgramImpl> impl_;
