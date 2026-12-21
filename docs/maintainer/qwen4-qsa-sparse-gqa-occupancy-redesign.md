@@ -11165,3 +11165,64 @@ seed prior + governor shrink floor / idle geometry reconcile，§255–258），
   q4native T1（旧 7e03 build，未重跑）。限制：单次 run、窗口 WDDM clock 波动；precision 262k
   single 206.9s 仍不是完整 262k 多轮门；ad35 wddm free 只有 ~228–248 MiB（性能正常但余量小）。
   ad35 的 golden gates 由 §258 已全部 PASS。完整报告 §1.8 有逐值/证据路径。
+
+## 259. 2026-12-22 03:5x–04:0x release-final/console：删除长上下文 precision→q4native 自动改写；选定 artifact 保持；console live final3b PASS
+
+- **旧行为与实际失败（保留证据）**：`tools/console/lmcache_console.py` 的 `Launcher` 旧 controller
+  auto-line 在 `max_context>=20480` 时，若选中的非 e2 `.ninfer` 存在 sibling
+  `*_q4native.ninfer`，就静默把 `model` 换成 sibling。`.temp/release_final/console_live_final3.out`
+  （02:59）的 precision 默认 launch 断言因此得到 `variant=q4native`、
+  `family_policy=q4native-resident-262k`、`hot_set=dynamic/bootstrap`，而预期 `variant=precision`，
+  于是断言失败。这个 auto-line（连同 2026-12-16 的 "precision host tier cannot be pinned"
+  旧理由注释）已删除；console 不再改写用户选择的 precision artifact。
+- **修复后的行为**：新增纯 helper
+  `console_long_context_model(model, max_context) -> (Path, list[str])`：始终原样返回传入的
+  `Path`；仅当选中的是 `*_q4native.ninfer` 且 `max_context>=20480` 时生成
+  `"controller auto-line: q4native kept ..."` 说明 note；precision/e2 返回空 notes。
+  `Launcher` 改用该 helper；`/control/state` 面板因此显示真实的 precision recipe 和
+  controller-managed seed hot-set（`policy=auto-seed`），不会被误当作 q4native。
+  README 新节 "Operator-selected model artifact" 同步说明。
+- **CPU 测试（final3 WIP 实际运行）**：`python tools\console\test_console_env.py` →
+  `console startup env: ok`（新增 262144 precision 保持原 Path 且 notes=[]、q4native 保持且
+  notes 含 "q4native kept"）；`node tools\console\test_console_loop.mjs` →
+  `console loop dropdown: ok`；`node tools\console\test_console_control_state.mjs` →
+  `console recipe/hot_set state: ok`；`python -m py_compile` 与两个 `node --check` 均通过。
+- **live final3b PASS**：`.temp/release_final/console_live_final3b.out`（03:01，修复后 WIP）输出
+  `default launch state ok: recipe=q4native/q4native-262k-c4 hot_set=dynamic/bootstrap adaptive=True ...`、
+  `requested/effective fields present: auto -> auto`、
+  `console_env pass-through ok: hot_set=auto bucket=4k adaptive=False wddm enabled=False`、
+  `precision auto-seed state ok: recipe=precision hot_set=auto-seed/profiled profile=adaptive://route-counts wddm active=True enabled=True ...`、
+  `console live integration: ok`。`console_live_results.json` `ok=true`；第 3 个 `/api/launch`
+  的 model 是 `R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer`，最终 state 为
+  `recipe.variant=precision, applied=true; hot_set.policy=auto-seed, phase=profiled,
+  adaptive=true, profile=adaptive://route-counts, switches=1, generation=2,
+  reason="controller precision seed: policy candidate expert-profile-4k-rk4v4.bin";
+  wddm active=true, enabled=true, pool_shrinks=1`。初始 seed prior 文件为
+  `R:\model\qwen4_35b_a3b\profiles\expert-profile-4k-rk4v4.bin`；idle geometry reconcile 后
+  profile 显示为 `adaptive://route-counts`。这是 controller provenance，不需要 env gate。
+- **live 用 exe 的说明**：final3b 的 serve 是 `.temp/release_final/console_live_ad35_rebuilt_serve.exe`
+  （02:58 同 source 重建，SHA256 `215656284B4A0B70DD41A1783AA81641178AC0A5C129E42F6616B27807E5AF9B`），
+  与门禁 serve `93F6D851…` **仅 PE timestamp（TimeDateStamp 及 debug copy）不同，无代码字节差异**；
+  发布前恢复原 link timestamp 后四个 exe 的 SHA-256 均与 §258 完全一致（§259.1）。
+- **提交/worktree**：console code/test/README commit
+  `86964a78f568a1683ff6076371952f6053848298`；该 commit 后 `git status --short` 为空；
+  随后只添加本节与 release notes（docs commit），未改 C++/runtime。
+
+### 259.1 final3 打包前构建哈希复核（PE link timestamp 归一）
+
+- `.temp/release_final/final3_build_recheck.log`（02:58）显示从 build-win 同 source 重新链接了
+  四程序；`final3_build_recheck2.log` 随后 `ninja: no work to do`，但当时 build-win 四 exe SHA
+  为 `21565628…`（serve）、`80E609C8…`（ninfer）、`98D369A5…`（perplexity）、
+  `6FCCC32E…`（bench），与 §258 gate hash 不一致。这是不能直接打包的状态。
+- 逐字节比较保存的门禁 serve `.temp/release_final/console_live_ad35_serve.exe`（SHA `93F6…`）
+  与 02:58 rebuild serve：尺寸相同（468787200），仅 4 个字节位置不同（PE TimeDateStamp offset
+  336=0x150 及其 debug copy offset 22570388），都是 link time 字段，代码段/资源完全一致。
+- 在报告窗口 02:30:47–02:31:09（+08）内对这两处 timestamp 字段尝试，并用 §258 的 gate SHA-256
+  匹配，恢复原 link 秒：serve 02:30:47、ninfer 02:30:59、perplexity 02:31:04、bench 02:31:09；
+  脚本 `.temp/release_final/recover_gate_timestamps.py` 与 `normalize_gate_timestamps.py`，
+  02:58 重建 exe 已归档在 `.temp/release_final/after_0258_rebuild/`。只恢复这 2 个 timestamp
+  字段后，四 exe SHA-256 均与 §258 完全相同；再跑 `build_final.cmd` 得 `ninja: no work to do`
+  （`.temp/release_final/final3_build_recheck_after_timestamp.log`）。
+- **结论**：最终打包的四个 exe 与门禁测过的二进制逐字节一致（SHA-256 完全相同）。02:58 的
+  rebuild 只是 MSVC PE link timestamp 的非确定性变化，没有代码改动；此归一仅改 timestamp
+  字段并已用给定 gate hash 验证。

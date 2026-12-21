@@ -1,5 +1,262 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-22 — final3 release: controller-owned adaptive hot-set, precision seed-prior recovery, all-variant WDDM floor, Qwen4Exp prefill, console state panel
+
+Runtime build: commit **`ad35a24eb`** (`ad35a24eb1b5e930fa94aeae80c8ebb2087a6097`). The final gate
+artifacts were linked 2026-12-22 02:30:47–02:31:09 +08:00 and their SHA-256 values are the gate
+hashes recorded in docs §258. Release folder: **`R:\infer-a3b-release-20261222-final3`** (new; the
+older `...-20261221-final2`, `...-20261221`, `...-20261217` and the never-released
+`...-UNPUBLISHED-TEST` are kept unchanged). Contents (28 files): four programs (`ninfer.exe`,
+`ninfer-serve.exe`, `ninfer-perplexity.exe`, `ninfer_bench.exe`), 13 runtime DLLs, `console/`
+(state panel + proxy), `docs/`, `profiles\q4_expert_profile.bin`, `manifest.json`,
+`SHA256SUMS.txt`. Console fix commit **`86964a78f`** is included; the release tree is clean.
+
+| program | SHA-256 |
+|---|---|
+| `ninfer.exe` | `13f0129cf07a7c428b330a9d1d1f33b52959da5cf6baf53ed8b01e6333f89536` |
+| `ninfer-serve.exe` | `93f6d85138a4aacfc1080e0ae97eb6ee8e97816788bb0f0a29ea50f2cb122378` |
+| `ninfer-perplexity.exe` | `958f217f391a4a0e8c384dc015b8d779420a7fd73a86fc715e5e871ad7772a93` |
+| `ninfer_bench.exe` | `6e945f06a9feab4936b3a96eb196101dc8afb65da1b435b801a8d06f5303cd01` |
+
+Build integrity: those four hashes are the exact gate binaries. A post-gate verification rebuild
+at 02:58 from unchanged sources re-linked the programs and changed only the PE link timestamp
+fields (TimeDateStamp and its debug copy), not executable code bytes. Restoring the original gate
+link seconds reproduced all four gate SHA-256 values byte-for-byte; the subsequent rebuild check
+reported `ninja: no work to do` (`.temp/release_final/final3_build_recheck_after_timestamp.log`).
+
+### What changed since final2
+
+- **Adaptive hot-set is a controller state machine, not an env-gated recipe feature.** For
+  q4native, the default is `policy=dynamic`, `phase=bootstrap`, `adaptive=true`; decode route
+  counts are collected and the controller moves to `phase=profiled`
+  (`profile=adaptive://route-counts`) at an idle boundary. Default sample floors are 65,536 total
+  and 1,024 per layer (env-overridable); coverage monitoring keeps the seat set, rebuilds on
+  drift, or falls back to dynamic placement. Explicit `NINFER_EXPERT_PROFILE`,
+  `NINFER_EXPERT_PROFILE_ADAPTIVE=0` and `NINFER_EXPERT_PROFILE_POLICY=off` still override; a
+  named `policy=auto` still selects static bucket/KV files.
+- **Precision is a first-class long-context line again.** Its default selection is
+  `policy=auto-seed`, `phase=profiled`, `adaptive=true`, seeded from the existing model profiles
+  directory **`R:\model\qwen4_35b_a3b\profiles\expert-profile-4k-rk4v4.bin`** by the controller
+  (bucket/KV policy candidate; **no env gate**). After the startup WDDM shrink, the idle geometry
+  reconcile re-plans seats; state then reports `profile=adaptive://route-counts`, switches 1,
+  generation 2 while policy remains `auto-seed`. The seed is a prior, not a fixed profile:
+  adaptive monitoring/rebuild/fallback stays enabled.
+- **e2 has no static host seats and remains outside the adaptive hot-set.** Its matrix state
+  shows `adaptive=false` and empty policy/phase/profile fields (not applicable); the streamed
+  per-expert path is unchanged. The q4native + precision state machine replaces the old
+  precision governor-disable workaround from the intermediate candidate.
+- **WDDM governor is enabled for all variants under an applied controller recipe.**
+  `NINFER_CONTROLLER_RECIPE=1` + an applied recipe is still the governor gate; all
+  q4native/precision/e2 matrix state snapshots show `wddm_governor.enabled=true`, and
+  `NINFER_WDDM_GOVERNOR=0` remains the diagnostic opt-out. For precision adaptive, shrink is
+  bounded by the adaptive seat-geometry floor: request `18280 -> 17802` MiB, applied
+  **`18280 -> 17807` MiB**, `active=true`, `pool_shrinks=1`; the governor remains enabled and
+  will not shrink below 17807. q4native/e2 stayed enabled/inactive in the matrix. Pool shrink is
+  in-process one-way until restart.
+- **Qwen4Exp 4K prefill is ~25% faster**: `4fdd1808c` defaults skip the residency scan and build
+  the upload key list from the district route union; `e98d64fcd` makes the prefill-only skip of
+  the host-tier fill the Qwen4Exp default, removing tier-mutex contention with `upload_one`.
+  A/B prefill 2,070/2,120 -> 2,630/2,610 tok/s (+25%); PPL
+  `58.44482751939437`, tsv sha `5b5c10854d47c256`, bit-identical to baseline; 24-id anchor
+  unchanged. Qwen4-35B paths are unaffected.
+- **Console state panel / startup controls** (docs §252 and below): the card shows recipe,
+  hot-set state-machine fields, WDDM governor, controller requested→effective mode, and loop
+  capacity; the operator-selected precision artifact is no longer redirected to q4native at
+  long context (docs §259).
+
+### Final gates on the ad35a24eb gate binaries (docs §258, single bench_mutex)
+
+- **24-id golden + PPL, all PASS**:
+  - q4native: `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`;
+    PPL `overall 1441 0.161607 1.175399`.
+  - precision: `760 1156 369 30506 1092 7701 310 381 449 23513 5020 883 2548 286 2414 2512 328 48 16451 19 12 18 20 33`;
+    PPL `overall 1441 0.163670 1.177825`.
+  - native e2: `760 1156 369 30506 1092 7701 310 381 449 23513 5020 593 3274 4108 883 2548 286 2414 3376 48 16451 19 12 18`;
+    PPL `overall 1441 0.161579 1.175366`.
+- **q4native loop C4 parity: 43/43 PASS**; WDDM enabled=true active=false, pool_shrinks=0,
+  `available_passes=[2]`.
+- **clean4k continuous (no recipe/profile env)**: bootstrap → round1 wall **29.01 s**, decode
+  **78.0 tok/s** → `phase=profiled, switches=1, generation=2, bucket=4k, coverage=.99945,
+  route_samples=661760` → round2 **26.58 s / 87.5**, round3 **25.77 s / 92.3**; no hang/pivot
+  refusal. The old pre-fix getenv loop was hoisted (`7e03fbb1e`).
+- **Canonical clean short bench** (`ninfer_bench.exe --weights <q4native> -p 4096 -n 128
+  --kv-dtype fp8 --max-ctx 8192 -r 3 --warmup 1`), dynamic placement:
+  run1 pp4096 **12380.05 ± 12.26**, tg128 **185.19 ± 0.10**;
+  run2 pp4096 **12366.29 ± 28.05**, tg128 **185.19 ± 0.23**. This is the clean-env decode
+  restored from the final2 145.29 regression: `038fdf95a` limits automatic static route-profile
+  selection to an applied controller recipe, so canonical clean again uses dynamic placement.
+  These are window-specific single runs, not a new long-term mean.
+
+### Precision recovery — final measurements (ad35a24eb, docs §248 addendum / §257–§258)
+
+On the prior `7e03fbb1e` candidate, precision 4k had `new_suffix` 218.94 s (42 host-0 windows),
+32k single hung >10 min, and 262k single did not finish. `ad35a24eb` fixes selection by adding
+the controller-managed startup seed prior, precision route counting during dynamic bootstrap,
+WDDM geometry reconciliation, and the adaptive shrink floor. Final matrix values (ad35 precision
+serve gate hash above):
+
+| precision arm (ad35) | ready s | cold TTFT s | prefill tok/s | decode tok/s | warm s | grow2/grow3 s | new_suffix s | again s | host0 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4k C1 | 20.6 | 6.720 | 1030 | 94.6 | 0.175 | 0.171 / 0.134 | **0.786** | 0.082 | 1 |
+| 32k C1 | 21.1 | **12.646** | 3200 | 89.6 | 0.069 | 0.217 / 0.159 | 4.968 | 0.104 | 0 |
+| 262k single | 19.1 | **206.880** | 1280 | 80.1 | — | — | — | — | 0 |
+
+All six 4k/32k requests returned HTTP 200 with a 32-token budget; both 32k full C1 and the 4k
+sequence now pass. The independent c1-decode final gate on the same binary recorded precision
+4k `new_suffix` 0.82 s (host0=1), 32k single TTFT/wall 22.88/23.23 s, and 262k single
+TTFT/wall 210.52/210.88 s, WDDM enabled+active, pool_shrinks=1, no cudaError/hang. The 262k
+single is deliberately a single cold request, not a multi-turn 262k precision gate.
+
+### Stability / performance matrix — Qwen4 and Flash-Next (docs §248 + report addendum)
+
+Protocol: fresh server per arm; temperature 0, seed 123, no thinking, no speculative; C1
+sequence = prime → same_prefix → grow_turn2 → grow_turn3 → new_suffix → same_prefix_again.
+All 4k rows below are complete 6-request C1 sequences; all 32k rows completed. `warm` is cached
+prefix-hit TTFT. Numbers are one window, not multi-rep means.
+
+**4k C1** (prompt ≈4,039 tok; warm cached 4,027 for Qwen4 / 4,013 for Flash-Next):
+
+| artifact | ready s | cold TTFT s | prefill tok/s | decode tok/s | warm s | new_suffix s | host0 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Qwen4 q4native | 8.6 | 1.011 | 4140 | 52.6 | 0.109 | 0.706 | 0 |
+| Qwen4 precision (ad35) | 20.6 | 6.720 | 1030 | 94.6 | 0.175 | 0.786 | 1 |
+| Qwen4 e2 | 33.2 | 3.434 | 1190 | 56.5 | 0.030 | 3.210 | 0 |
+| Qwen4Exp IQ3 full | 16.6 | 2.933 | 1940 | 28.8 | 0.166 | 0.394 | 0 |
+| Qwen4Exp e2 v5 | 87.3 | 26.360 | 154 | 9.7 | 0.407 | 0.873 | 4 |
+| Qwen4Exp native full | 17.2 | 3.709 | 1110 | 15.6 | 0.216 | 0.601 | 0 |
+
+**32k C1** (prompt ≈31,038 tok; warm cached 31,031 for Qwen4 / 31,017 for Flash-Next):
+
+| artifact | ready s | cold TTFT s | prefill tok/s | decode tok/s | warm s | new_suffix s | host0 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Qwen4 q4native | 8.1 | 4.188 | 7450 | 54.1 | 0.105 | 3.695 | 0 |
+| Qwen4 precision (ad35) | 21.1 | 12.646 | 3200 | 89.6 | 0.069 | 4.968 | 0 |
+| Qwen4 e2 | 36.2 | 17.166 | 1810 | 54.3 | 0.051 | 16.939 | 0 |
+| Qwen4Exp IQ3 full | 16.6 | 10.639 | 3190 | 23.2 | 0.195 | 0.399 | 0 |
+| Qwen4Exp e2 v5 | 60.1 | 144.575 | 215 | 4.7 | 0.734 | 0.921 | 20 (hang 3) |
+| Qwen4Exp native full | 16.6 | 14.333 | 2170 | 20.8 | 0.189 | 0.537 | 0 |
+
+**262k cold (≈261,554 tok)**: q4native full sequence cold **34.083 s** / 7690 tok/s prefill /
+52.1 decode; warm hit 0.149 s (261,547 cached), grow2/grow3 0.328/0.234 s, new_suffix 33.592 s
+(cached 0), same_prefix_again 0.193 s (261,547 cached). Qwen4 q4 e2 single cold **148.883 s** /
+1760 tok/s; ad35 precision single cold **206.880 s** / 1280 tok/s (see above). Warm/grow at
+262k were not run for e2 or precision. **Flash-Next 262k was not run** (already known ~96 MiB
+free and ≥20 min prefill; not counted as pass or fail).
+
+**C8 4k (q4native only)**: ready 11.6 s; two waves of 8 requests = **16/16 HTTP 200**,
+32-token budget; wall **9.57 s → 8.56 s**; prefill 3,610–5,550 (mean 4,941) tok/s, decode
+24.8–84.9 (mean 42.4) tok/s, TTFT 1.2–8.6 s; **wave 2 cached=0 on all 8 lanes (no C8 prefix
+reuse observed)**; no error/hang. No other variant's C8 was tested.
+
+**Memory / state**: Qwen4 q4native ready free 1,278–1,312 MiB; q4 e2 free 935–957 MiB, host
+free 38–45 GB. Precision ad35 `free_after_mib=0.0`, WDDM active, one shrink to the 17,807 MiB
+floor, free 227.6–248.5 MiB (tight but functional), host free ~12.6 GB. Qwen4Exp e2 v5 has
+only 1.56–2.20 GB host free and is the slow boundary config; IQ3 full leaves 17.9–24.6 GB;
+native full leaves 20.9–21.6 GB. Qwen4 recipe governor is enabled for all three; Flash-Next has
+no recipe, so its `wddm_free=-1` means not applicable. Native full warmup has 60/61 non-fatal
+`[preheat] tier fill … every slot is in flight` messages; zero cudaError, all requests 200.
+
+**Provenance — the matrix is two builds, not one.** The 13 successful non-precision arms
+(Qwen4 q4native/e2, three Flash-Next artifacts, C8) and the LMCache run use **7e03fbb1e** serve
+sha `C692256382CAE0E912941BEC4FC4F64F6B97D37CAE2EF020749215BB1C1B9E5B`; only the three precision
+rows were re-run on **ad35a24eb** serve sha `93F6D851…22378`. ad35 changes precision selection
+only; the other five artifacts/C8/LMCache were not re-run on ad35. Do not read the table as
+same-exe data for every row. Full per-arm commands/state JSON are under
+`.temp/stability_ttft/mx/` and the report `docs/maintainer/qwen4-variant-stability-matrix-2026-12-21.md`.
+
+**LMCache (7e03 build, q4native, 262k config, T1)**: new-process restore two requests both
+`cached=6008`, content OK, TTFT 4.38/4.35 s (queue 4.1/4.0 s; engine-wall 0.29/0.37 s); cold
+store 1.47 s. T2/DiskKvTier roundtrip was not repeated. The `NINFER_TIER_PLE=0` off arm failed
+to start with the host-arena allowance snapshot error; it is not claimed as complete.
+
+### Console — state panel, startup-only controls, precision artifact kept
+
+- The fleet card is driven by verbatim `/api/control/state`: recipe (enabled/applied/variant/
+  family policy/profile/startup→active mode/concurrency/chunk/auto-safe/restart_required/live
+  fields), hot-set state machine (phase/policy/adaptive/bucket/kv/mode/coverage/baseline/
+  confidence/low_windows/generation/switches/route_samples/last_switch_ms/profile/key/reason),
+  loop (mode/active_passes/bypass/max/default/available), WDDM governor (enabled/active/free/
+  pool_shrinks), and controller requested→effective/live/mode_live/sequence/detail. Header mode
+  buttons follow `requested_mode`; WDDM's effective-stable overlay no longer mislabels auto.
+- Hot-set adaptive/policy/profile controls are **startup-only** env choices (validated
+  `console_env` white-list): adaptive 0/1/default, policy default/auto/off, bucket 4k/32k/262k
+  (explicit auto only), explicit profile existing file, WDDM 0/1/default, legacy preset 1.
+  There is **no runtime hot-set API**; restart is required. Explicit page values override the
+  preset, and an explicit operator env wins over both. The old q4native 262k/C4 tuned preset is
+  opt-in only (`NINFER_CONSOLE_TUNED=1` or checkbox); default stays dynamic/adaptive.
+- The console no longer silently redirects a selected precision model to q4native when
+  `max_context >= 20480` (old 2026-12-16 auto-line removed; helper keeps the operator's Path and
+  only annotates q4native; README and `test_console_env.py` updated). Live verification
+  **`.temp/release_final/console_live_final3b.out` → `console live integration: ok`**:
+  default `recipe=q4native/q4native-262k-c4 hot_set=dynamic/bootstrap adaptive=True`,
+  WDDM enabled true/active false/pool_shrinks 0; explicit console_env =>
+  `hot_set=auto bucket=4k adaptive=False`, WDDM enabled false; precision default =>
+  `recipe=precision hot_set=auto-seed/profiled profile=adaptive://route-counts`,
+  WDDM enabled true/active true/pool_shrinks 1. `console_live_results.json` has `ok=true`
+  and records the precision launch model as `R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer`.
+  The earlier `.temp/release_final/console_live_final3.out` failed exactly on this assertion
+  because the old auto-line launched q4native; final3b is the fixed passing run.
+- CPU tests: `python tools\console\test_console_env.py` → `console startup env: ok`;
+  `node tools\console\test_console_loop.mjs` → `console loop dropdown: ok`;
+  `node tools\console\test_console_control_state.mjs` → `console recipe/hot_set state: ok`.
+  The console remains control-path only (no CUDA context).
+
+### Qwen4Exp and Flash-Next artifacts / performance work
+
+- **Qwen4Exp prefill defaults**: see the ~25% result above (`4fdd1808c`, `e98d64fcd`); earlier
+  ensure-scan/route-union default was +4–9% at 4K before the host-fill skip. This does not alter
+  numeric decisions (same reads/set/order; PPL bit-identical).
+- **Flash-Next IQ3 full artifact is complete**: GGML IQ2/IQ3/IQ4 experts with
+  `text+vision+mtp+dflash2` components, 73.09 GiB / 4 files, at
+  `R:\model\qwen3_8_flash_next_iq3xxs_full\qwen3_8_flash_next_iq3xxs_full.ninfer` (with its
+  `expert-profile.bin` sibling). Matrix: healthy at 4k/32k; no C8/262k run.
+- **Native Path A full artifact is complete/loadable but performance-negative on this host**:
+  q4native-style q4_g64_fp16 gate/up + q5_g64_fp16 down, 97.57 GiB / 5 files, at
+  `R:\model\qwen3_8_flash_next_iq3xxs_native_full\...\...native_full.ninfer`. On 4090 24 GB /
+  64 GB host it is ~−61% 4K prefill and ~−74% decode vs IQ3 full because static seats are
+  disabled (20k slots for a 36k complement; host grant ~29.7 GiB cannot pin the complement).
+  It is experimental, not a replacement for the IQ3 full performance line.
+- **Path B fused int8-IQ prompt experts is opt-in only**: `NINFER_GGML_GROUPED_IQINT8=1`
+  (Flash-Next only; default off). Kernel event −36% median / −26% trimmed mean, but
+  end-to-end prefill only **+2–4% (noise-limited)**; PPL −0.51% (58.44483→58.14662) and
+  **not bit-exact** (greedy diverges at token 7). Requires hidden=2560/inter=640/gate-up
+  in {6..10}/down in {3,4}; Qwen4-35B paths unchanged. Not a default.
+- Other retained work from final2 remains: all-variant separate recipes and earlier WDDM
+  per-bank shrink; runtime multi-T loop console/auto; Qwen4 dual-coda T2/T3 only (T>3
+  unsupported); Qwen3.8-27B dense loop T2/T4/T8 C1–C4 (C8 untested); Flash-Next qwen4_exp hc4
+  loop T2/T4/T8 C1 max-context 8192 (no golden, multi-outcome accepted); external
+  tier/LMCache T2 C1/C2 + T3 C1; `NINFER_TIER_PLE=1` default only under the eligible recipe.
+  See the final2 section below and docs §250–§258 for the state-machine/precision changes.
+
+### Known limits / not claimed
+
+- **Precision 262k is single-cold only (206.88 s matrix / 210.52 s gate), not a full multi-turn
+  262k precision gate.** 32k full C1 now passes and 4k full C1 passes; 262k warm/grow were not
+  run. Its WDDM margin is only ~228–248 MiB and `free_after=0` at startup; treat as tight.
+- **Flash-Next 262k not run** for any of the three artifacts; C8 only q4native 4k, where wave 2
+  had no prefix reuse (cached 0 on all 8 lanes). No other C8 variants.
+- **Matrix provenance is two builds**: only precision rows are ad35; the remaining five
+  variants, C8 and LMCache are 7e03. ad35's other-variant absence of changes is lead scope
+  evidence, not a fresh same-exe rerun. Matrix is single-run per arm with WDDM clock
+  variability; use for feasibility/boundaries, not high-precision benchmarking.
+- **LMCache** evidence is q4native T1/262k-config only (7e03); not rerun on ad35, T2/other
+  variants not retested, and the `NINFER_TIER_PLE=0` off arm did not start due to host arena.
+- **Qwen4Exp e2 v5 is a heavy boundary config**: 118 GB artifact, host free 1.56–2.20 GB,
+  32k cold 144.6 s with 20 host-0 windows and 3 hangs (all requests still 200); not a stable
+  production recommendation. Native full has 60/61 non-fatal preheat refusals and is
+  performance-negative; Path B stays opt-in and non-bit-exact.
+- **Hot-set is not applicable to e2** (no static host seats; matrix state `adaptive=false` with
+  empty policy/phase), and it is not part of the q4native/precision controller learning path.
+  Adaptive evidence is 4k/clean + C1 gate
+  sequences; precision 262k uses the 4k seed prior, and a full cross-bucket long-run
+  precision sequence was not recorded. WDDM governor only exists under an applied controller
+  recipe; without `NINFER_CONTROLLER_RECIPE=1` it is off even though adaptive hot-set operates.
+- Console hot-set/profile controls are **startup-only**; no runtime API exists. The console
+  only observes generation-related loop settings and does not submit requests; per-request
+  `loop_passes` is API-client only. Old tuned preset explicitly opt-in.
+- T3 C2/C4/C8, full-262k loop long prompt, 27B C8 and Flash-Next golden remain previous
+  limitations. `NINFER_TIER_PLE`/sidecar scope is unchanged.
+
 ## 2026-12-21 — final2 release: adaptive hot-set default (q4native+precision), all-variant WDDM governor, multi-T console, 27B/Flash-Next loops, IQ3 full
 
 Build: commit **`2d5e62586`** (`2d5e62586aba3f2477bb48c95d70df8a6fa0abc2`, clean worktree; final rebuild
