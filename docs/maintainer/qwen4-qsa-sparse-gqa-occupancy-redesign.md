@@ -9371,3 +9371,17 @@ P3 T1 cold/warm=c189；P3 T2 cold=`efe5032c`，hit1=`efe5032c`（正确），**h
 - 这说明此前 §194~§210 的 T2 multi-outcome 主因是 **LoopPersistentScratch 未清除**，不是恢复遗漏或 cuBLAS 单独导致；NO_CUBLAS 仅是一个诊断开关/可能收窄数值路径。
 - 建议 loop runtime（T>=2）**默认开启 scratch zero**（或把 env 语义反过来，`NINFER_LOOP_ZERO_SCRATCH=0` 可关）；当前为 opt-in，未默认化；并补 262k/6084-token、C2/C4/C8、T3 的 gate 与性能。`T3 external tier/LMCache` 未测。
 - 还需跑 T4/T8（flashnext-loop 的完整 v3 hooks 稳定后）；本次结果均为 Qwen4-35B dual-coda T2，T3 只此前的旧路径 43/43。
+
+## 213. 2026-12-21 10:28 loop-parity：T3 外部 DiskKvTier restore 首个通过（Qwen4-35B dual-coda，C1，chars4000，depth3，scratch-zero）
+（§212 留给 flashnext-loop 的 v3 hooks docs；§211 是 scratch-zero 修复。）
+
+工具：`.temp/stability_ttft/tier_loop_test.py --depth 3 --chars 4000 --backend tier --extra-env NINFER_LOOP_ZERO_SCRATCH=1`（Qwen4-35B dual-coda，新的 scratch-zero 修复上；没有 NO_CUBLAS）。结果 `t3_tier_test.json`：
+- baseline（无 tier）：T2 cold cached0 = `2c4e7b1a...`；T2 hit cached1250 = 同 `2c4e7b1a`；T1 cold `c189d55a...`。
+- store（fresh tier dir）：T2 store cold = `2c4e7b1a`；tier 写入 loop payload（T3: passes=3 包含 base+2 extra）。
+- restore（**fresh process**，同 tier dir）：T2 restore cached **1250** = `2c4e7b1a`（与 baseline cold/hit 同）；随后 local hit cached1250 同；T1 after cached0 = `c189d55a`（stock T1，不是 T2 答案）。
+  日志：`[kvt] reopened ... frontier=1250 ... ple=1 qsa_tail=1 qsa_stream=1`；
+  `[loop-tail] restore extra loop state lane=0 base_slot=0 base_slots=1 passes=3 qsa_bytes=7840`；
+  `[loop-tail] restore tier qsa stream lane=0 rows=3 blocks=313`；
+  `[tier-loop-hash] load frontier=1250 passes=2 kv=... state=... tails=... skv=... sidx=...`（loop extra passes = T-1=2）。
+- off：因为 stability 的 recipe 默认 `NINFER_TIER_PLE=1`，首次 `--phase off` 也命中了（cached1250）；加 `--extra-env NINFER_TIER_PLE=0` 重跑 off 才正确安全 miss：cached **0**，输出 `2c4e7b1a`，`t3_tier_off0`。**off 测试要显式关 recipe 默认**。
+- 结论：T3 外部 DiskKvTier restore 的 loop_passes/qsa_stream_rows/loop_state binding 在 scratch-zero 修复下通过；未单独跑 LMCache T3（stability T2 LMCache 与 DiskKvTier 结果一致，payload 同路径）。未测 T3 C2/C4/C8 或 262k。
