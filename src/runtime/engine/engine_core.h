@@ -6,6 +6,8 @@
 #include "core/expert_file.h"
 #include "core/nvtx.h"
 #include "core/controller_recipe.h"
+#include "core/expert_profile_policy.h"
+#include "core/expert_route_adaptive.h"
 #include "ninfer/types.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/resources.h"
@@ -2642,6 +2644,44 @@ public:
         }
         apply_pending_expert_pool_resize();
         apply_pending_kv_resize();
+        apply_adaptive_hot_set_at_idle();
+    }
+
+    // Task-11 adaptive hot set (docs section 238). Runs only from the worker's idle scheduling
+    // point, with the same execution+queue lock discipline as the WDDM resize. The host seat list
+    // changes first (same seat count), then retained contexts/prefixes and whole-step graphs are
+    // invalidated, the tier is repivoted and (q4native) recaptured. No live request is touched.
+    void apply_adaptive_hot_set_at_idle() {
+        if (!ninfer::expert_route_adaptive_enabled()) return;
+        if (adaptive_prompt_tokens_.load(std::memory_order_acquire) == 0) return;
+        std::lock_guard serialize(resize_mutex_);
+        std::unique_lock execution(execution_mutex_, std::defer_lock);
+        if (!execution.try_lock_for(std::chrono::milliseconds(80))) return;
+        std::unique_lock queue(queue_mutex_);
+        const IdleVerdict verdict = idle_state_held();
+        if (!verdict.idle || !instance_.program) return;
+        device_.synchronize();
+        const auto tokens = adaptive_prompt_tokens_.load(std::memory_order_acquire);
+        const std::string bucket(expert_profile_bucket_name(tokens));
+        const auto now_ms = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        const bool changed = instance_.apply_adaptive_hot_set_from_counts(bucket, now_ms);
+        if (!changed) return;
+        resources_.release_all(*instance_.program);
+        instance_.program->release_decode_graphs_for_memory();
+        models::text_arch::execution::discard_layer_graph_captures();
+        instance_.program->repivot_experts_for_pool_resize();
+        const bool graphed = instance_.program->recapture_decode_graphs_for_memory();
+        instance_.expert_pool_pinned = graphed;
+        std::fprintf(stderr,
+                     "[hot-set] idle re-seat applied: prompt_tokens=%u bucket=%s profile=%s "
+                     "graphs=%s\n",
+                     tokens, bucket.c_str(),
+                     ninfer::expert_profile_selection().profile.c_str(),
+                     graphed ? "recaptured" : "eager");
+        std::fflush(stderr);
     }
 
     void apply_pending_expert_pool_resize() {
@@ -2884,6 +2924,8 @@ private:
                 }
                 cumulative_stats_.reused_prompt_tokens += control.summary.reused_prompt_tokens;
                 cumulative_stats_.prompt_tokens += control.summary.prompt_tokens;
+                adaptive_prompt_tokens_.store(control.summary.prompt_tokens,
+                                              std::memory_order_release);
                 cumulative_stats_.last_selected_frontier_tokens =
                     control.summary.reused_prompt_tokens;
                 // Generation start was published when the first binding obtained its resources.
@@ -4357,7 +4399,7 @@ private:
                                wddm_force_cache_drop_.load(std::memory_order_acquire) ||
                                control_pending_.load(std::memory_order_acquire);
                     };
-                    if (wddm_governor_enabled_) {
+                    if (wddm_governor_enabled_ || ninfer::expert_route_adaptive_enabled()) {
                         // The idle engine still has to sample pressure and apply a parked shrink;
                         // a timed wait is the cheap wake-up. Without the governor the original
                         // untimed wait is unchanged.
@@ -4386,7 +4428,8 @@ private:
                     !instance_.program->has_context_transaction() &&
                     (pending_pool_resize_mb_.load(std::memory_order_acquire) > 0.0 ||
                      pending_kv_pages_.load(std::memory_order_acquire) > 0.0 ||
-                     wddm_force_cache_drop_.load(std::memory_order_acquire));
+                             wddm_force_cache_drop_.load(std::memory_order_acquire) ||
+                             ninfer::expert_route_adaptive_enabled());
             }
             if (idle_for_pool_dial) {
                 apply_pending_pool_resize();
@@ -5043,6 +5086,7 @@ private:
     // reached its floor/no resize is pending. Dropping retained loop prefix checkpoints/StateImage/
     // sidecar mirrors and the whole-step graphs forces subsequent loop requests to recompute cold.
     std::atomic<bool> wddm_force_cache_drop_{false};
+    std::atomic<std::uint32_t> adaptive_prompt_tokens_{0};
 
     // Timed so a caller that arrives during the settle round of a just-finished request can wait
     // a bounded 80 ms for it instead of being told the engine is busy (see the resize entries).

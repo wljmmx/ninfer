@@ -6,6 +6,7 @@
 #include "models/common/text_arch/execution/cpu_path_policy.h"
 #include "models/common/text_arch/execution/host_expert_residency.h"
 #include "core/expert_stage_stats.h"
+#include "core/expert_route_adaptive.h"
 #include "core/memory_budget.h"
 #include "core/transfer.h"
 #include "ninfer/ops/moe.h"
@@ -4805,10 +4806,17 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         // unapplied (a placement that arrives with a later layer's routes would read as a hit it never
         // earned).
     }
+    const bool adaptive_count =
+        decode_step_ && ninfer::expert_route_adaptive_enabled();
+    const std::uint32_t adaptive_layer = static_cast<std::uint32_t>(
+        split_.empty() ? bank_ : bank_ / static_cast<std::uint32_t>(split_.size()));
     for (std::size_t i = 0; i < values; ++i) {
         const auto expert = route_ids[i];
         if (expert < 0 || static_cast<std::uint32_t>(expert) >= count_) {
             throw std::out_of_range("expert stream received a route outside its bank");
+        }
+        if (adaptive_count) {
+            ninfer::expert_route_adaptive_note(adaptive_layer, static_cast<std::uint32_t>(expert));
         }
     }
     probe.mark(1);
@@ -7192,10 +7200,18 @@ bool ExpertStream::ensure(const void* device_ids, std::int32_t top_k, std::int32
 
     // Port (sm_89): every routed expert must be resident before the consumer runs, so the
     // required set is deduplicated and published in one batch.
+    const bool adaptive_fused =
+        decode_step_ && ninfer::expert_route_adaptive_enabled();
+    const std::uint32_t adaptive_fused_layer = static_cast<std::uint32_t>(
+        split_.empty() ? bank_ : bank_ / static_cast<std::uint32_t>(split_.size()));
     for (std::size_t i = 0; i < values; ++i) {
         const auto expert = route_ids[i];
         if (expert < 0 || static_cast<std::uint32_t>(expert) >= count_) {
             throw std::out_of_range("expert stream received a route outside its bank");
+        }
+        if (adaptive_fused) {
+            ninfer::expert_route_adaptive_note(adaptive_fused_layer,
+                                               static_cast<std::uint32_t>(expert));
         }
     }
     probe.mark(2);

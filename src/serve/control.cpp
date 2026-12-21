@@ -2,6 +2,7 @@
 
 #include "serve/control.h"
 #include "core/controller_recipe.h"
+#include "core/expert_profile_policy.h"
 
 #include <algorithm>
 #include <chrono>
@@ -36,6 +37,22 @@ Json control_payload(const Engine::ControllerControlState& state) {
 Json recipe_control_json(const Engine::ControllerControlState& control) {
     using namespace ninfer;
     Json out = Json::object();
+    const auto hot_set = expert_profile_selection();
+    out["hot_set"] = Json{
+        {"policy", hot_set.policy},
+        {"variant", hot_set.variant},
+        {"bucket", hot_set.bucket},
+        {"kv_dtype", hot_set.kv_dtype},
+        {"mode", hot_set.mode},
+        {"profile", hot_set.profile},
+        {"key", hot_set.key},
+        {"reason", hot_set.reason},
+        {"fallback", hot_set.fallback},
+        {"adaptive", hot_set.adaptive},
+        {"generation", hot_set.generation},
+        {"switches", hot_set.switches},
+        {"route_samples", hot_set.route_samples},
+        {"last_switch_ms", hot_set.last_switch_ms}};
     const bool enabled = controller_recipe_enabled();
     out["enabled"] = enabled;
     if (!enabled) { return out; }

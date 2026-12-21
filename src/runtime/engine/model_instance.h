@@ -65,6 +65,8 @@ struct ModelInstance {
     // the destructor body rather than in a static destructor keeps the join while the pinned arena
     // and the CUDA context are still alive.
     bool expert_prefetch_retained = false;
+    // Last adaptive route-count profile rows (bank x expert) for hysteresis on the next rebuild.
+    std::vector<float> adaptive_profile_rows_;
     // T131: every routed bank this instance streams, in layer order (the same list
     // attach_expert_cache built to size the pool). The control plane's freeze policy has to reach
     // ALL of them - a policy applied to bank 0 only would leave the other 39 banks on their
@@ -92,6 +94,13 @@ struct ModelInstance {
     // resize. Ordinary callers keep the strict refusal. Caller must hold the engine idle contract.
     std::uint64_t resize_expert_pool(std::uint64_t target_bytes, bool allow_graph_release = false);
     [[nodiscard]] std::uint64_t expert_pool_capacity() const noexcept;
+    // Task-11 adaptive hot set: the controller collected only host-visible decode route counts.
+    // At the caller's idle boundary rebuild the static seat lists from those counts (same fixed
+    // seat geometry), with minimum-sample gate, profile-top-set hysteresis and cooldown. Returns
+    // true when a new seating was installed; the caller must then invalidate retained contexts and
+    // graphs and repivot/recapture. No GPU->host readback happens here.
+    bool apply_adaptive_hot_set_from_counts(const std::string& bucket,
+                                            std::uint64_t now_ms);
     // Bytes of Device pool one decode step needs so that every expert a lane routes is resident when
     // its layer runs: per bank, the routed top-k times the lane count (capped by the bank's own
     // count), summed over banks and multiplied by the pool's slot. Zero for a dense artifact. A

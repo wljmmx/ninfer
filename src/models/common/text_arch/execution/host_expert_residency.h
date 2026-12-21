@@ -3281,6 +3281,71 @@ public:
     // P4.2: whether an explicit seat plan was installed (see plan_static_seat_lists). The default
     // id-prefix partition has no plan and answers false.
     [[nodiscard]] bool seat_plan_installed() const noexcept { return !seat_plan_.empty(); }
+    [[nodiscard]] std::uint32_t static_profile_bank_count() const noexcept {
+        return static_cast<std::uint32_t>(banks_.size());
+    }
+    [[nodiscard]] std::uint32_t static_profile_expert_count(std::uint32_t bank) const noexcept {
+        return bank < banks_.size() ? banks_[bank].entry.count : 0;
+    }
+    // Pool-held experts per bank = count - permanent host seats. A runtime hot-set switch keeps
+    // the seat count fixed and changes only which experts own the permanent pages.
+    [[nodiscard]] std::uint32_t static_profile_held_count(std::uint32_t bank) const noexcept {
+        if (bank >= banks_.size() || bank >= seat_count_.size()) { return 0; }
+        const auto count = banks_[bank].entry.count;
+        return seat_count_[bank] <= count ? count - seat_count_[bank] : 0;
+    }
+    // Runtime task-11 re-seat: rows are [bank][expert] scores (e.g. online route counts or a
+    // profile file). Only the permanent seat list changes; seat_count_/pool geometry stay fixed.
+    bool plan_static_seat_lists_from_scores(const std::vector<float>& rows,
+                                            std::uint32_t experts) {
+        if (!static_seats_ || experts == 0 || banks_.empty()) { return false; }
+        if (rows.size() / experts < banks_.size()) { return false; }
+        std::vector<std::vector<std::uint32_t>> plan(banks_.size());
+        std::vector<std::uint32_t> order(experts);
+        for (std::size_t b = 0; b < banks_.size(); ++b) {
+            const auto count = banks_[b].entry.count;
+            if (count > experts) { return false; }
+            const std::uint32_t held =
+                b < seat_count_.size() && seat_count_[b] <= count ? count - seat_count_[b] : 0;
+            std::iota(order.begin(), order.end(), 0U);
+            const float* row = rows.data() + b * static_cast<std::size_t>(experts);
+            std::stable_sort(order.begin(), order.end(), [row](std::uint32_t a, std::uint32_t c) {
+                return row[a] > row[c];
+            });
+            std::vector<std::uint32_t> desired(order.begin() + static_cast<std::ptrdiff_t>(held),
+                                                order.begin() + static_cast<std::ptrdiff_t>(count));
+            std::sort(desired.begin(), desired.end());
+            // Preserve the seat index of experts that remain in the complement: a hot-set change
+            // usually moves a handful of experts, and reordering the sorted list would reload
+            // every preserved expert's bytes into a different page. Only vacated seats load the
+            // newly selected complement.
+            plan[b].assign(seat_count_[b], kAbsentSlot);
+            bool preserved = false;
+            if (b < seat_plan_.size() && seat_plan_[b].size() == seat_count_[b]) {
+                std::vector<std::uint8_t> wanted(experts, 0);
+                for (const auto expert : desired) wanted[expert] = 1;
+                std::uint32_t next_free = 0;
+                for (std::uint32_t i = 0; i < seat_count_[b]; ++i) {
+                    const auto old = seat_plan_[b][i];
+                    if (old < wanted.size() && wanted[old] != 0) {
+                        plan[b][i] = old;
+                        wanted[old] = 0;
+                    }
+                }
+                for (const auto expert : desired) {
+                    if (wanted[expert] == 0) continue;
+                    while (next_free < plan[b].size() && plan[b][next_free] != kAbsentSlot) ++next_free;
+                    if (next_free >= plan[b].size()) { return false; }
+                    plan[b][next_free] = expert;
+                    wanted[expert] = 0;
+                }
+                preserved = true;
+                static_cast<void>(preserved);
+            }
+            if (!preserved) { plan[b] = desired; }
+        }
+        return plan_static_seat_lists(plan);
+    }
     // The experts the plan keeps in this bank's seats, in seat order (empty for the default prefix).
     [[nodiscard]] std::span<const std::uint32_t> static_seat_experts(std::uint32_t bank) const {
         if (bank >= seat_plan_.size()) { return {}; }

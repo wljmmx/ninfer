@@ -6,6 +6,8 @@
 #include "core/capacity_bet.h"
 #include "core/controller_mode.h"
 #include "core/controller_recipe.h"
+#include "core/expert_profile_policy.h"
+#include "core/expert_route_adaptive.h"
 #include "core/expert_cache.h"
 #include "core/expert_stage_stats.h"
 #include "core/memory_budget.h"
@@ -2640,6 +2642,181 @@ std::uint64_t ModelInstance::resize_expert_pool(std::uint64_t target_bytes,
     return after;
 }
 
+bool ModelInstance::apply_adaptive_hot_set_from_counts(const std::string& bucket,
+                                                       std::uint64_t now_ms) {
+    if (!expert_host_residency) return false;
+    const auto selection = ninfer::expert_profile_selection();
+    if (!selection.adaptive ||
+        (selection.variant != "q4native" && selection.variant != "precision")) {
+        return false;
+    }
+    auto& host = *expert_host_residency;
+    const std::uint32_t banks = host.static_profile_bank_count();
+    if (banks == 0) return false;
+    const std::uint32_t experts = host.static_profile_expert_count(0);
+    if (experts == 0 || experts > 256) return false;
+    // A WDDM pool shrink can leave the static seat count inconsistent with the family geometry;
+    // precision then runs the dynamic host-leg fallback. Do not attempt a hot-set re-seat until
+    // the geometry matches again (restart / explicit layout).
+    if (expert_cache != nullptr) {
+        for (std::uint32_t b = 0; b < banks; ++b) {
+            if (expert_cache->resident_capacity(b) != host.static_profile_held_count(b)) {
+                return false;
+            }
+        }
+    }
+    auto snapshot = ninfer::expert_route_adaptive_snapshot();
+    std::uint32_t layers = 0;
+    for (std::uint32_t layer = 0; layer < snapshot.layers; ++layer) {
+        for (std::uint32_t expert = 0; expert < experts; ++expert) {
+            if (snapshot.counts[static_cast<std::size_t>(layer) * snapshot.experts + expert] != 0) {
+                layers = layer + 1;
+                break;
+            }
+        }
+    }
+    if (layers == 0) return false;
+    std::uint64_t total = 0;
+    for (std::uint32_t layer = 0; layer < layers; ++layer) {
+        for (std::uint32_t expert = 0; expert < experts; ++expert) {
+            total += snapshot.counts[static_cast<std::size_t>(layer) * snapshot.experts + expert];
+        }
+    }
+    const auto env_u64 = [](const char* name, std::uint64_t fallback) {
+        const char* text = std::getenv(name);
+        if (text == nullptr || *text == '\0') return fallback;
+        return static_cast<std::uint64_t>(std::strtoull(text, nullptr, 10));
+    };
+    const std::uint64_t min_samples = env_u64("NINFER_EXPERT_PROFILE_ADAPTIVE_MIN_SAMPLES",
+                                              std::uint64_t{131072});
+    const std::uint64_t min_per_layer = env_u64("NINFER_EXPERT_PROFILE_ADAPTIVE_MIN_PER_LAYER",
+                                                std::uint64_t{2048});
+    if (total < min_samples || total < min_per_layer * layers) return false;
+    const std::uint64_t cooldown_ms =
+        env_u64("NINFER_EXPERT_PROFILE_ADAPTIVE_COOLDOWN_MS", std::uint64_t{60000});
+    if (selection.last_switch_ms != 0 && now_ms >= selection.last_switch_ms &&
+        now_ms - selection.last_switch_ms < cooldown_ms) {
+        return false;
+    }
+    std::vector<float> next(static_cast<std::size_t>(banks) * experts, 0.0F);
+    const std::uint32_t replica = banks % layers == 0 ? banks / layers : 1U;
+    for (std::uint32_t b = 0; b < banks; ++b) {
+        const std::uint32_t layer = replica ? b / replica : b % layers;
+        if (layer >= layers) continue;
+        for (std::uint32_t expert = 0; expert < experts; ++expert) {
+            next[static_cast<std::size_t>(b) * experts + expert] = static_cast<float>(
+                snapshot.counts[static_cast<std::size_t>(layer) * snapshot.experts + expert]);
+        }
+    }
+    std::vector<float> current = adaptive_profile_rows_;
+    if (current.size() != next.size() && !selection.profile.empty()) {
+        std::FILE* file = std::fopen(selection.profile.c_str(), "rb");
+        if (file != nullptr) {
+            std::fseek(file, 0, SEEK_END);
+            const auto bytes = static_cast<std::size_t>(std::ftell(file));
+            std::fseek(file, 0, SEEK_SET);
+            const std::size_t floats = bytes / sizeof(float);
+            current.resize(floats);
+            if (floats != 0 &&
+                std::fread(current.data(), sizeof(float), floats, file) != floats) {
+                current.clear();
+            }
+            std::fclose(file);
+        }
+    }
+    double overlap = 0.0;
+    double old_coverage = 0.0;
+    double new_coverage = 0.0;
+    if (current.size() == next.size()) {
+        double sum = 0.0;
+        std::uint64_t old_hits = 0, new_hits = 0, covered_total = 0;
+        std::uint32_t counted = 0;
+        std::vector<std::uint32_t> order;
+        for (std::uint32_t b = 0; b < banks; ++b) {
+            const std::uint32_t held = host.static_profile_held_count(b);
+            if (held == 0 || held > experts) continue;
+            order.resize(experts);
+            std::iota(order.begin(), order.end(), 0U);
+            const float* old_row = current.data() + static_cast<std::size_t>(b) * experts;
+            std::partial_sort(order.begin(), order.begin() + held, order.end(),
+                              [old_row](std::uint32_t a, std::uint32_t c) {
+                                  return old_row[a] > old_row[c];
+                              });
+            std::vector<std::uint8_t> old_top(experts, 0);
+            for (std::uint32_t i = 0; i < held; ++i) old_top[order[i]] = 1;
+            const float* new_row = next.data() + static_cast<std::size_t>(b) * experts;
+            std::partial_sort(order.begin(), order.begin() + held, order.end(),
+                              [new_row](std::uint32_t a, std::uint32_t c) {
+                                  return new_row[a] > new_row[c];
+                              });
+            std::uint32_t hit = 0;
+            for (std::uint32_t i = 0; i < held; ++i) hit += old_top[order[i]];
+            std::uint64_t bank_total = 0;
+            for (std::uint32_t e = 0; e < experts; ++e) {
+                const auto count = static_cast<std::uint64_t>(new_row[e]);
+                bank_total += count;
+                if (old_top[e] != 0) old_hits += count;
+                if (e < order.size() && [&] {
+                        for (std::uint32_t i = 0; i < held; ++i) {
+                            if (order[i] == e) return true;
+                        }
+                        return false;
+                    }()) {
+                    new_hits += count;
+                }
+            }
+            covered_total += bank_total;
+            sum += static_cast<double>(hit) / static_cast<double>(held);
+            ++counted;
+        }
+        if (counted != 0) overlap = sum / static_cast<double>(counted);
+        if (covered_total != 0) {
+            old_coverage = static_cast<double>(old_hits) / static_cast<double>(covered_total);
+            new_coverage = static_cast<double>(new_hits) / static_cast<double>(covered_total);
+        }
+    }
+    const char* hysteresis_text = std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE_HYSTERESIS");
+    const double hysteresis =
+        hysteresis_text != nullptr && *hysteresis_text != '\0' ? std::atof(hysteresis_text)
+                                                                : 0.90;
+    const char* gain_text = std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE_GAIN");
+    const double required_gain =
+        gain_text != nullptr && *gain_text != '\0' ? std::atof(gain_text) : 0.005;
+    const double coverage_gain = new_coverage - old_coverage;
+    if (current.size() == next.size() && overlap >= hysteresis &&
+        coverage_gain < required_gain) {
+        ninfer::expert_route_adaptive_reset();
+        return false;
+    }
+    if (!host.plan_static_seat_lists_from_scores(next, experts)) {
+        ninfer::expert_route_adaptive_reset();
+        return false;
+    }
+    // Install the new permanent pages before the pivot: pivot_install accepts only seats whose
+    // arena snapshot already names the planned expert. Fill only the new host complement (the
+    // profile generally keeps most of the previous set); this happens once at an idle boundary.
+    host.set_seat_partition(true);
+    for (std::uint32_t b = 0; b < banks; ++b) {
+        std::vector<std::int32_t> complement;
+        for (const auto expert : host.static_seat_experts(b)) {
+            complement.push_back(static_cast<std::int32_t>(expert));
+        }
+        if (!complement.empty()) {
+            host.ensure(ExpertBankId{b}, complement, nullptr);
+        }
+    }
+    adaptive_profile_rows_ = std::move(next);
+    ninfer::expert_route_adaptive_reset();
+    ninfer::note_expert_profile_runtime_seat("adaptive://route-counts", total, now_ms, bucket);
+    std::fprintf(stderr,
+                 "[hot-set] adaptive re-seat from %llu route samples: bucket=%s layers=%u "
+                 "banks=%u overlap=%.3f coverage=%.4f->%.4f (gain %.4f)\n",
+                 static_cast<unsigned long long>(total), bucket.c_str(), layers, banks, overlap,
+                 old_coverage, new_coverage, coverage_gain);
+    std::fflush(stderr);
+    return true;
+}
+
 std::uint64_t ModelInstance::expert_pool_capacity() const noexcept {
     return expert_cache ? expert_cache->capacity_bytes() : 0;
 }
@@ -3115,20 +3292,102 @@ void apply_family_decode_defaults(EngineOptions& options,
         options.startup_planning_headroom_bytes = kDefaultStartupPlanningHeadroomBytes;
     }
 
-    // Static seats need the ranking of the artifact's experts. The campaign shipped one next
-    // to the model; a run that names NINFER_EXPERT_PROFILE keeps its own file, and a model
-    // directory without one keeps the dynamic placement (never the profile-less static seat
-    // plan, which measured 9.6 tok/s).
+    // Task-11 route-profile policy (docs section 238): q4native hot sets are keyed by context
+    // bucket and KV dtype. The file is selected at startup from the launch context ceiling; once
+    // the controller observes an actual request frontier it can re-seat the tier at an idle
+    // boundary (ModelInstance::apply_hot_set_profile). Explicit NINFER_EXPERT_PROFILE still wins;
+    // NINFER_EXPERT_PROFILE_POLICY=off restores the old discovery path. Other variants keep their
+    // family's own profile (e2 has no static seats and returned above).
     std::string profile;
-    if (const char* named = std::getenv("NINFER_EXPERT_PROFILE"); named != nullptr) {
-        profile = named;
-        set_env_default("NINFER_HOST_STATIC_SEATS", "1");
-    } else {
-        profile = discover_expert_profile(artifact);
-        if (!profile.empty()) {
-            set_env_default("NINFER_EXPERT_PROFILE", profile.c_str());
-            set_env_default("NINFER_HOST_STATIC_SEATS", "1");
+    {
+        using namespace ninfer;
+        ExpertProfileSelection selection;
+        selection.variant = controller_recipe_variant_name(
+            controller_recipe_variant_from_artifact(artifact.filename().string()));
+        selection.kv_dtype = expert_profile_kv_name(options.kv_cache);
+        selection.mode = controller_mode_name(controller_mode());
+        selection.adaptive = std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE") != nullptr &&
+                             std::strcmp(std::getenv("NINFER_EXPERT_PROFILE_ADAPTIVE"), "0") != 0;
+        const char* policy_env = std::getenv("NINFER_EXPERT_PROFILE_POLICY");
+        const char* named = std::getenv("NINFER_EXPERT_PROFILE");
+        if (selection.variant != "q4native" && selection.variant != "precision") {
+            selection.policy = "not-applicable";
+            selection.reason = "variant uses its own family profile/geometry";
+            profile = discover_expert_profile(artifact);
+        } else if (named != nullptr && *named != '\0') {
+            profile = named;
+            selection.policy = "fixed-env";
+            selection.reason = "explicit NINFER_EXPERT_PROFILE wins";
+        } else if (policy_env != nullptr && std::strcmp(policy_env, "off") == 0) {
+            profile = discover_expert_profile(artifact);
+            selection.policy = "off";
+            selection.reason = "NINFER_EXPERT_PROFILE_POLICY=off";
+        } else {
+            selection.policy =
+                policy_env != nullptr && *policy_env != '\0' ? policy_env : "auto";
+            // Startup cannot know a future prompt length. A server whose ceiling is <=8k/<=32k
+            // has an unambiguous small bucket; a 262k-ceiling server starts with the measured
+            // general 4k route profile (good at 4k and 262k) and the runtime adaptive policy
+            // switches on the actual frontier bucket. NINFER_EXPERT_PROFILE_BUCKET seeds it.
+            std::string bucket;
+            if (const char* named_bucket = std::getenv("NINFER_EXPERT_PROFILE_BUCKET");
+                named_bucket != nullptr && *named_bucket != '\0') {
+                bucket = named_bucket;
+            } else if (options.max_context <= 8192U) {
+                bucket = "4k";
+            } else if (options.max_context <= 32768U) {
+                bucket = "32k";
+            } else {
+                bucket = "4k";
+            }
+            selection.bucket = bucket;
+            std::filesystem::path dir =
+                std::filesystem::path(artifact).parent_path() / "profiles";
+            if (const char* override_dir = std::getenv("NINFER_EXPERT_PROFILE_DIR");
+                override_dir != nullptr && *override_dir != '\0') {
+                dir = override_dir;
+            }
+            std::error_code ec;
+            for (const auto& name : expert_profile_candidates(bucket, selection.kv_dtype,
+                                                                selection.mode)) {
+                const auto candidate = dir / name;
+                if (std::filesystem::is_regular_file(candidate, ec) && !ec) {
+                    profile = candidate.string();
+                    selection.reason = "policy candidate " + name;
+                    selection.fallback = selection.bucket != "4k" &&
+                                         name.find("-4k-") != std::string::npos;
+                    break;
+                }
+                ec.clear();
+            }
+            if (profile.empty()) {
+                for (const char* legacy : {"expert-profile-legacy.bin", "expert-profile.bin"}) {
+                    const auto candidate = std::filesystem::path(artifact).parent_path() / legacy;
+                    if (std::filesystem::is_regular_file(candidate, ec) && !ec) {
+                        profile = candidate.string();
+                        selection.fallback = true;
+                        selection.reason = std::string("bucket profile missing; fallback ") + legacy;
+                        break;
+                    }
+                    ec.clear();
+                }
+            }
+            if (profile.empty()) {
+                profile = discover_expert_profile(artifact);
+                selection.fallback = !profile.empty();
+                if (!profile.empty()) {
+                    selection.reason = "policy directory miss; legacy discovery fallback";
+                }
+            }
         }
+        selection.profile = profile;
+        selection.key = selection.variant + "/" + selection.bucket + "/" +
+                        selection.kv_dtype + "/" + selection.mode + "/" + selection.profile;
+        note_expert_profile_selection(selection);
+    }
+    if (!profile.empty()) {
+        set_env_default("NINFER_EXPERT_PROFILE", profile.c_str());
+        set_env_default("NINFER_HOST_STATIC_SEATS", "1");
     }
     std::fprintf(stderr,
                  "[defaults] family=%s: static placement + mapped host tier + window graph + "
