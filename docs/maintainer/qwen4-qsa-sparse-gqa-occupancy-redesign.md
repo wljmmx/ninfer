@@ -10303,3 +10303,76 @@ decode/kernel 工作。长上下文与本轮无关（262k smoke 在 `.temp/flash
 - **最终 24-id/PPL regression（重建 CLI/perplexity 后，三变体 recipe off/on）**：与15:33结果完全一致，全部 off==on；q4native PPL **1.175399**，precision **1.177825**，e2 **1.175366**；24-id q4native `760 1156 682...18`、precision `760 1156 369 30506...20 33`、e2 `...5020 593 3274 4108...18`（与各自baseline同）。`variant_gates.json`/`variant_gates_1533.json`；三变体C1 262k recipe state/`profile`/`family_policy`/仅2 generic env（precision/e2）全部正确。
 - q4native：本次未改 flat layout/Gate 数值；权威 C4 default+recapture 结果仍 §231/§229（15:19/15:33 exe）；新 WIP 只增加 per_bank 分支，q4native `per_bank_layout=false` 不进入。`ggml_experts.cu`等是iq3/flashnext WIP，不是本节改动。
 - 未做/限制：precision/e2 的 loop 多lane/长文未重测（代码上 loop auto-fit margin 已取消variant gate，只有加载loop adapter的precision/e2才适用；非-loop没有loop capacity可fit，WDDM运行时shrink是实际控制器）；shrink后precision static pivot主动回退动态host-leg（每次pivot会refuse日志），未尝试重建/重装profile host-seat plan；e2强制阈值仅为触发压力验证，不代表默认自然压力（自然free971>low）。release冻结未动。
+
+## 237. 2026-12-21 17:10 task-11 P0：同 build 复测 —— 旧 profile 262k 基线与新 profile 的 prefill 都正常（**§177 的 collapse 不复现**）；route-hist profile 在 4k/262k 都是大赢：4k wall 7.1→5.2 s，262k decode round 26.88→16.05 ms（+67%），gates golden → **可采纳（env-gated 默认不变）**
+
+§177 的悬案（“route-hist profile 让 262k prefill 从 5.3k 崩到 819 tok/s，route sync 216-312 ms/layer”）用**同一个 build**
+重测后**不复现**：旧 profile 的 262k 基线在这台机器上就是正常的（wall 420.85 s，prefill ~5.0k tok/s），
+新 profile 也一样正常（wall 414.52 s，prefill ~5.1k tok/s，`[pf-mirror]` 计数与 old **一字不差**）。
+今天 4k 与 262k 的 A/B 都是同一个 exe（`.temp/moekern/frozen12/ninfer-serve.exe` = **15:56:53 构建**，
+当时 HEAD `2beb1c41a`）在 `bench_mutex` 下串行；`old` = `.temp/qsa_stream/q4_expert_profile.bin`，
+`new` = `.temp/moekern/q4_expert_profile_route.bin`（§177 用“eager 4k C8 decode 直方图”生成的那个）。
+
+### (1) 4k C8 FAST(P8)，同 build A/B（`wave_plain --lanes 8 --chars 4000 --max-new 128`，`slots49152`，`MOE_TOKEN_FAST=1`）
+
+| run | profile | wall s | [tphase] 窗口 | round med | gpu_span mean |
+|---|---|---:|---:|---:|---:|
+| p0_old_4k_1 | old | 6.68 | 15 | 18.85 | 20.29 |
+| p0_old_4k_2 | old | 7.55 | 15 | 23.01 | 23.13 |
+| p0_old_4k_3 | old | 10.04 | **31**（小 batch 调度，剔） | 18.45 | 23.91 |
+| p0_new_4k_1 | **new** | **5.15** | 16 | **12.44** | **12.22** |
+| p0_new_4k_2 | **new** | **5.19** | 16 | **12.20** | **11.28** |
+
+→ full-batch：old 6.68/7.55，new 5.15/5.19（**−25~30% wall**）；round med 18.9-23.0 → 12.2-12.4（**−35~45%**）。
+与 §177（4.88/4.80 vs 7.23/6.83）一致（今天整个 box 略慢几 %）。
+
+### (2) 262k C8（`--chars 875000 --max-new 128 --timeout 1800`，`slots49152` + `HL_PIN_INCREMENTAL=1` + `FAST=1` + `PATHS=8` + `STAGE_TIMING=1` + `TOKEN_PHASE=1`）
+
+| run | profile | wall s | prefill tok/s（throughput 样本 mean） | [tphase] 窗口 | round med (mean) | gpu_span mean |
+|---|---|---:|---:|---:|---:|---:|
+| p0_val262_old | old | 420.85 | **4.99k** (n=84) | 16 | **26.88** (28.59) | 26.26 |
+| p0_val262_new | **new** | **414.52** | **5.09k** (n=82) | 15 | **16.05** (15.62) | **14.89** |
+
+- **prefill 没有崩**：早期吞吐 6.57k/6.14k tok/s，全程 5.0-5.1k；`[ffn] … columns=2048` 的 route=6.0 ms/layer
+  （§177 崩时是 216-312 ms/layer、819→410 tok/s）。
+- `[pf-mirror]` 最后计数 old == new：`placement(entries=31518720 uploads=123120 dev_upload=3078 dev_bytes=3151872 fails=0)`
+  —— 两者一字不差（所以昨天把 `entries=983040` 的 churn 当“新 profile 的锅”是误判；那个 churn 在旧 build 的
+  旧 profile 上也早就有）。
+- **decode 大赢**：round med **26.88 → 16.05 ms**（每 lane 37.2 → 62.3 tok/s，+67%），gpu_span 26.26 → 14.89 ms（−43%）。
+  wall 只 −6.3 s（262k 的 wall 主要是 prefill ~400 s，两者 prefill 相同）。
+- 结论：**§177 的 262k prefill collapse 不复现**。昨天 hp_val262_1 的那次崩（frozen11，14:42 构建）是当时
+  未提交的 c8-sched WIP（qsa_layer.cpp / scheduler.h）的临时回归，不是 profile 的效应；今天这些改动已
+  commit/清理后，同 profile 的 prefill 完全正常。**profile 的 262k 风险解除。**
+
+### (3) 门禁（静态 recipe + profile：old vs new，CLI/perplexity 用 `build-win` 16:05 构建；serve 用 frozen12）
+
+- **24-id**：old 与 new 都是 `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`（golden）。
+  （日志确认 `[host] static seat plan: profile complement, 120 banks, 9480 experts seated from ...q4_expert_profile_route.bin` →
+  门禁确实走了新 seat plan）
+- **PPL**：old 与 new 都 `custom 1441 0.161607 1.175399` / `overall 1441 0.161607 1.175399`。
+  （注：昨天的 gates.py 会删掉所有 NINFER_* env → 其实没带着 profile；今天 `.temp/moekern/gate_prof.py` 保留
+  strict env + `NINFER_EXPERT_PROFILE`，才真正测到 seat plan 下的 golden。）
+- **4k64 C1**：old 与 new 都 `4bc1b213`（golden）。
+- **C8 4k24 outcome**：old `83349930 fa7111e2 95327eb9 8cc31ed0 2bed1a55 1f6d7d83 47bdc748 83349930`；
+  new `83349930 fa7111e2 95327eb9 8cc31ed0 396d2a2c 1f6d7d83 47bdc748 83349930` —— 只差 index4
+  (`2bed1a55` vs `396d2a2c`)，两者都在既有 outcome 池内（greedy 噪声），8/8 ok 无 garbage。
+- 结论：placement（seat plan）改变不影响 golden / outcome。
+
+### (4) 状态 / 复现
+
+- **今天没有改生产代码**（entry.cpp `NINFER_MOE_ROUTE_HIST` 是昨天 8cbf3165b 的）。新 profile 只是
+  `.temp/moekern/q4_expert_profile_route.bin` 一个数据文件，靠 env `NINFER_EXPERT_PROFILE=` 切换；**默认不变**。
+  若要采纳：在 q4native recipe/启动 env 里把 `NINFER_EXPERT_PROFILE` 指到它即可（默认 profile 文件仍在
+  `.temp/qsa_stream/q4_expert_profile.bin`，可回退）。
+- exe：frozen12 = 15:56:53 构建（HEAD 2beb1c41a）；build-win 之后 16:05:13 又重建过（4094faeb5 + WIP），
+  未参与 A/B；门禁用的 build-win ninfer.exe（16:05）。
+- 命令：4k `wave_plain --name p0_old_4k_2 ... --exe .temp/moekern/frozen12/ninfer-serve.exe --env
+  NINFER_QSA_STREAM_SLOTS=49152 --env NINFER_TOKEN_PHASE=1 --env NINFER_STAGE_TIMING=1 --env
+  NINFER_MOE_TOKEN_FAST=1 [--env NINFER_EXPERT_PROFILE=<new>]`；262k 同上 + `--chars 875000 --max-new 128
+  --timeout 1800 --env NINFER_HL_PIN_INCREMENTAL=1 --env NINFER_MOE_TOKEN_PATHS=8`；
+  门禁 `python .temp/moekern/gate_prof.py old|q4_expert_profile_route.bin 24|ppl`（在 bench_mutex 下）。
+- logs：`.temp/moekern/p0_*`（4k：old_4k_1/2/3，new_4k_1/2；262k：val262_old/new；gates：gate24_*/gateppl_*、
+  p0_gate_c1_4k64_*/p0_gate_c8_4k24_*）。
+- 变体（precision/e2）：precision family 仍是 static placement + host-leg + 它自己的 `expert-profile.bin`
+  （R:\model\qwen4_35b_a3b\expert-profile.bin，120×256 floats）→ 同一机制适用（但要用该模型自己的
+  路由直方图/文件）；e2 无 static-seat/host-leg → profile 不适用。下一步做 variant check（见 §238）。
