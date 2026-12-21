@@ -11009,3 +11009,10 @@ c1-decode bisect：`7cdb6b541` 的 `host_expert_residency.h` 在 **per-slot vict
 - **recipe32k hoist**（GOV off）：r1 **18.79s** dec28.6 → r2 **14.97s** dec46.7 cov.99933 samples330880；无post-enable refusal/crash。
 - **canonical clean hoist**：pp4096 **12159.45±5.04** / tg128 **181.98±0.28**（dynamic placement）。更正 §251 的184.9/12269是旧build误记；c1-decode 在7cdb最终build实测 canonical **177.33±0.13 / 177.55±0.29，pp11720/11667**，两者都≥177，非回归。
 - 四 exe 重建 00:20:37–00:20:51（serve/ninfer/perplexity/bench）。c1-decode 继续重跑 C4 43/43、precision/e2 24-id/PPL、clean4k 最终confirm；release未动。先前§251/250中“clean4k未复跑/clean可能坏”的表述由本节更正：根因getenv已修。
+
+## 254. 2026-12-22 00:30 c1-decode 最终门禁（7e03fbb1e，全部 PASS）
+- **canonical clean 2次**（dynamic placement）：pp **12114.3 / 12107.6**，tg **180.31±0.44 / 181.30±0.36**。
+- **clean4k continuous**：bootstrap → r1 **29.52s / dec76.3** → profiled `switches=1, generation=2, coverage=.99930, samples=661760` → r2 **26.74 / dec86.1** → r3 **25.92 / dec91.5**；无 hang、无 pivot refusal（`.temp/bench-regress/final3b_clean4k.json`）。
+- **golden gates**：q4native 24-id golden + PPL `0.161607 / 1.175399`；precision 24-id golden + PPL `0.163670 / 1.177825`；e2 24-id golden + PPL `0.161579 / 1.175366`（27s完成，getenv修复后恢复快速）。
+- **q4native C4 43/43 PASS**：`.temp/loop_parity/diag_c4_final3b.json` ok=true，loop avail[2]/max2，gov enabled active=false free844.8 pool_shrinks0。
+- exe SHA256：ninfer `9344915001E47D1B1B61D3A749250620A1B27C6297BF8BBFCAD2DE115C8A337B`；serve `C692256382CAE0E912941BEC4FC4F64F6B97D37CAE2EF020749215BB1C1B9E5B`；perplexity `A2C01F7A839C078E9D8E4D6FB4A82083198CA84A9BD203730A38C9B358D3C86B`；bench `CA06D1D2BD4A59FCDC7BB972BA71F4EDD5DBEA9587BF52F416274363940A2F56`。全部日志在 `.temp/bench-regress/`（final3b_*、fix_gate_*）与 `.temp/loop_parity/diag_c4_final3b.json`。task-11 controller state machine 门禁关闭。
