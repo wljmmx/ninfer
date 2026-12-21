@@ -9344,3 +9344,30 @@ P3 T1 cold/warm=c189；P3 T2 cold=`efe5032c`，hit1=`efe5032c`（正确），**h
 - 还没能改 `text.cpp` 加 `NINFER_LOOP_ZERO_SCRATCH`：flashnext-loop 正在同一文件写 v3 per-target hooks（WIP 未 commit，预计 20-40 min）；等其 commit 后我在新 commit 上做 env-gated `loop_scratch_resize` 后 memset anchor/mprev/work（和可选 QSA index aux reset），验证 hit1/hit2 是否回到 cold。**本轮未声称修复**。
 - 建议同时做：在 `restore_local_loop_state` 之后（或 `run_layers` 入口）清除 per-pool scratch 的所有 rows=capacity（只清将用 tokens 不够，因为不确定布局）；但注意这会给每请求增加最多 `capacity*hd*3*4` 字节 memset（4k: ~120 MB，量级 ~ms；262k 时可能很大），需只在 loop mode/或按 token 窗口清。
 - T3 external tier/LMCache 仍 TODO（未测；需在 stability 的 payload + 双 coda T3 上用新 exe 复跑）。
+
+## 211. 2026-12-21 10:22 loop-parity：T2 multi-outcome 根因落地修复 — `NINFER_LOOP_ZERO_SCRATCH` 清零 per-(device,state_pool) loop scratch（anchor/mprev/work）；14 长度 sweep cold=hit1=hit2 + C1 graph/eager 43/43
+（接 §209/§210；commit **`0ecb161f1`**（只 stage 了我的 text.cpp hunk；worktree 里仍有 flashnext-loop 自己的 WIP）。
+
+### 修复
+`src/models/common/text_arch/execution/text.cpp` 的 `run_one_layer`，在 **pass0 到达 `core_start` 的 `loop_scratch_resize(loop_tokens)` 之后、`loop_capture_residual(loop_anchor_, ...)` 之前**：
+当 env `NINFER_LOOP_ZERO_SCRATCH` 存在时，对当前 `loop_scratch_rows_ * loop_scratch_hd_ * sizeof(float)` **完整持久 capacity**
+做三次 `cudaMemsetAsync(loop_anchor_/loop_mprev_/loop_work_, 0, bytes, ctx_.stream)`。
+这是 per-`(DeviceContext, LinearAttentionStatePool)` 的 `LoopPersistentScratch`，不会随 checkpoint/tier 恢复，之前只有本 call 的 rows0..tokens-1 被重写；
+短 suffix hit 或 decode 会读到前一 T2 请求残留。清零放在 pass0 anchor capture 之前（mprev 在 pass0 core_end 才 capture），不破坏本次状态。
+- **必须每次 pass0 call 都清（含 decode）**：试过仅 `ph == Phase::Prefill` 清（decode 不清）→ 14 长度 sweep 又出现 cold≠hit1/hit2，已回退。全 call zero 才稳定。
+- 清零开销（4k C1，`hd=8192`，capacity≈1256）：3×1256×8192×4≈**123 MB/call**；本 gate 小样本 dt 与 baseline 接近：T2 hit dt ~0.28-0.34 s（baseline 0.24-0.32），prefill cold ~0.79-0.94 s 不变；未测 262k/long context。env 仍为 opt-in `NINFER_LOOP_ZERO_SCRATCH=1`，**要默认化需 lead 决定**（在 4k 代价小，但大 capacity decode 每 token memset 可能显著；可后续优化为只清实际可读 rows/在 request 边界清一次）。
+
+### 验证（Qwen4-35B dual-coda T2，C1 4k）
+1) `diag_p3_pre`（P1 T2 先跑，再 P3）：之前 cold=hit1=`efe5032c`、hit2=`efe5032c` 或 hit1=`c189` 波动；带 ZERO_SCRATCH（NO_CUBLAS）后 T2 cold=hit1=hit2=`55f55d4008`；T1 cold/warm=`c189d55a`。
+2) **14 个 prompt 长度 sweep（chars3988..4014，包含 cached 1227..1283）**，带 `NINFER_LOOP_ZERO_SCRATCH=1` + NO_CUBLAS：每个长度 **T2 cold == hit1 == hit2**；T1 cold==warm；无一处例外。
+   例：chars3988 cold/h1/h2=`a367a684`；3990=`8092391e`；3992=`c189d55a`；3994=`5bdefff7`；3996=`efe5032c`；3998=`a754cf21`；4000=`12e91688`；4002=`a423748b`；4004=`efe5032c`；4006=`5bdefff7`；4008=`55f55d40`；4010=`efe5032c`；4012=`5bdefff7`；4014=`5bdefff7`（hash 前缀；日志 `diag_p3_sweep_zero.err`）。
+3) **C1 graph gate 43/43**（NO_CUBLAS + ZERO_SCRATCH），JSON `loop_parity_c1_graph_4k_t2_zero_scratch.json`；T2 cold/hit 全等：
+   cache_t1_first T2 `55f55d4008` 冷/hit；cache_t2_first `82189b9b9c` 冷/hit；cache_loopcd `efe5032c17` 冷/hit；mixed explicit/default `651ce6ddb4`（T1 `71d0e9e0fd`）；T1 stock 子集全相等。
+4) **C1 eager (`--no-graph`) gate 43/43**（NO_CUBLAS + ZERO_SCRATCH），JSON `loop_parity_c1_eager_4k_t2_zero_scratch.json`；T2 hashes 与 graph 完全一致（55f5 / 8218 / 4c49 / efe5 / 651ce）。
+5) **ZERO_SCRATCH only（默认 cuBLAS，不设 NO_CUBLAS）**：P3 diag cold/hit1/hit2=`55f55d40`；C1 graph gate **43/43**，T2 cold/hit 也全等（cache_t1_first `55f5`、cache_t2_first `8f5c089bfc`、loopcd `efe5032c`、mixed `ad00f06777`），JSON `loop_parity_c1_graph_4k_t2_zero_only.json`。→ **NO_CUBLAS 不是修复必需**，可保持 opt-in；cuBLAS/custom 路径在本 gate 输出碰巧等价，scratch 是根因。eager 的 zero-only 未单独跑（eager combo 已 43/43）。
+6) T2 单层对照仍为：T1 stock 4a66/c189/4c49/71d0 完全相等；NO_CUBLAS 仅改变部分 T2 输出（如 P4 8218→8f5c/651c→ad00 由 scratch-zero 决定 cuBLAS 路径的数值），但两条路径都与自己的 cold/hit 一致。
+
+### 含义/建议
+- 这说明此前 §194~§210 的 T2 multi-outcome 主因是 **LoopPersistentScratch 未清除**，不是恢复遗漏或 cuBLAS 单独导致；NO_CUBLAS 仅是一个诊断开关/可能收窄数值路径。
+- 建议 loop runtime（T>=2）**默认开启 scratch zero**（或把 env 语义反过来，`NINFER_LOOP_ZERO_SCRATCH=0` 可关）；当前为 opt-in，未默认化；并补 262k/6084-token、C2/C4/C8、T3 的 gate 与性能。`T3 external tier/LMCache` 未测。
+- 还需跑 T4/T8（flashnext-loop 的完整 v3 hooks 稳定后）；本次结果均为 Qwen4-35B dual-coda T2，T3 只此前的旧路径 43/43。
