@@ -9992,3 +9992,35 @@ final7 C4 日志有：
 - 两次所有 cache/T2/mixed/stock/protocol checks PASS；T2 mixed cold/warm 同 outcome valid；`available_passes=[2,3]`、invalid passes_4→400。证明：pressure 失效后 T1 仍走 stock 71d0（不是 stable/缩池 236d），T2/T1 前缀可 cold 重算且之后重新命中。
 - 早先（其他 agent flashnext-perf 未提交 WIP 占 worktree 时）用 reduced-host env 的 C4 default+matched 都43/43但 T1=6c3a（stock 也6c3a）；那是 flashnext WIP 改变 Qwen4 host defaults 造成，flashnext-perf 已保存 `.temp/flashnext_perf/fix2.patch` 并 revert；clean 后复现71d0。**不要把6c3a当 C4 clean baseline**。final7 C4 曾用 host plan19000 env（prefetch/secondchance 0）；clean验证在 flashnext-perf 释放GPU/RAM 后用完整默认 host plan成功，无任何host override。
 - 注：`NINFER_WDDM_GOVERNOR=0` 仍可将 governor 整个关闭（旧 43/43 对照，仅诊断/opt-out，不是默认）。`11ca2bfc2` 已被 `7a01a11a6` 撤回；§226 中 "loop 默认关闭 governor" 行为不再存在。
+
+## 228. 2026-12-21 14:47 loop-parity：C4 WDDM hold 实测 — cache-drop 不返还 driver VRAM（free 仍在500），但吞吐不塌；安全补充方案=启动期 loop capacity 3→2（释放~400MiB、T1/T2 输出不变、T3 暂不可用）
+（验证 HEAD `7a01a11a6` + docs§227 后 clean exe；无 host env。此为测量/提案，代码改动见后续 commit。）
+
+### 1) free 实测（`diag_c4_wddm_hold_default.*`, `diag_c4_t1_pressure_clean_*.json`）
+- 专用 hold probe（C4 lanes4, T2, governor 默认 on）：enter 日志 `free=530.3MiB < low=700MiB for 3 samples`；**pressure drop 后 t=0 `/control/state`：free=530.289MiB（drop reclaim ≈0MiB）**。
+- 之后每0.5s采样12次（无请求）：free **480.2–554.0MiB**；`active=true, enabled=true, mode=auto, pool_shrinks=0` 全程；**无 `[wddm-governor] release` 日志**（sustained hold，从未达到 low700/high1000 恢复窗口）。
+- 请求期间/后仍 423–561MiB、active true（clean default harness：enter500.7，startup500.68，after explicit465.2/477.4，after mixed554.2；matched：enter480.6，startup480.64，explicit543.5/546.3，mixed423.5）；两 harness `pool_shrinks=0`、无 release。
+- **原因**：retained prefix/checkpoint/StateImage/QSA 都位于启动时已固定预留的 driver pool 中；`resources_.release_all` 失效了逻辑缓存（不可再 restore，后续 cold）但不向 driver 返还 VRAM。故不能靠 cache-drop 把 free 抬回 ≥700。
+
+### 2) 无 WDDM slow/throughput collapse（同 probe，governor on vs `NINFER_WDDM_GOVERNOR=0`）
+| 请求 | governor on (hold active) | governor off | Δ |
+|---|---|---|---|
+| T2 cold 24new | 1.071s | 1.038s | +3% |
+| T2 hit 24new | 0.404s | 0.401s | +0.7% |
+| T2 cold 160new | 1.935s | 1.926s | +0.5% |
+| T2 hit 160new | 1.903s | 1.896s | +0.4% |
+| T1 warm 24new | 0.324s | 0.324s | 0 |
+| T1 160new | 1.744s | 1.709s | +2% |
+- long generation ~84–92 tok/s（off 84–94 tok/s）；全部 HTTP200、hash 完全一致：T2 cold/hit `18e263ab5c1f`、T1 `152d88127ddc`、T2-long `ad00f0677752`、T1-long `71d0e9e0fd`。短时 hold 没有吞吐塌陷（WDDM 压力仍在，未 release）。
+
+### 3) 日志证明 caches dropped → T2 cold recompute → hit
+- `warmup complete`/`listening` → `[wddm-governor] enter ... loop runtime keeps effective mode auto ...` → `[wddm-governor] pressure transition: retained loop/context prefix+checkpoint+StateImage/sidecar caches invalidated at idle ...` → req #1。
+- hold probe：`t2_cold status200 cached0 hash18e263ab5c1f` → `t2_hit status200 cached1267 hash18e263ab5c1f`（同一输出，cold 重算后捕获再命中）；T1 cold/warm 亦 0→1267。
+- clean default harness：req#1/req#2 cache0 → req#3 cache1250；control-plane T2 `cached=[1250,1250]`；mixed T2 cold0→warm1267。matched 同样 `[1250,1250]`。
+
+### 4) 安全补充方案（已实测）：启动期 auto-fit 加 WDDM low-water headroom，capacity 3→2
+- `NINFER_LOOP_MAX_PASSES=2`（probe `diag_c4_wddm_hold_cap2.*`）：**free 由 ~530 → ~916–966MiB**（t0 922.9；最小916.6）；governor `enabled=true, active=false`（不触发压力），pool 不变。
+- **T1/T2 输出与 capacity3 完全一致**：T2 cold/hit `18e263ab5c1f`、T1 `152d88127ddc`、T2-long `ad00f0677752`、T1-long `71d0e9e0fd`；无 slow。
+- C4 harness `diag_c4_t1_cap2_default.json` **43/43**（available_passes=[2], max2；invalid passes_3→400；T1 [1]/[3]/[4]/[6] 全=stock，T1 [6]=71d0；control-plane T2 cached=[1250,1250]）。代价：**T3 不可用**（T2/T1 保留），适合内存紧的 C4/24GB 场景；不改变 mode/pool/T1 数值路径。
+- 推荐：controller-wire 的 `cff9c8342` auto-fit 在选到容量后计算 projected free；若 `< NINFER_WDDM_GOVERNOR_LOW_MIB`（默认700，建议再加安全余量），启动前再降一档（下限2），重载 adapter/rebuild planner。这样 C4 默认自动选2（free~930，不进入 hold），有 headroom 时仍可选3/更高；T3 可用性随容量如实反映。**仅 release graphs（~47MiB）不够且会失去 graph 性能，不建议作为唯一补充**。
+- 待办/协商：model_instance.cpp auto-fit 修改目前需与 flashnext-perf WIP（已收敛为 Qwen4Exp-only）错开；本 §228 写测量与推荐，若 lead 批准再由 controller/loop 实现并复测 C4 default+matched（期望仍43/43、T1=71d0、T2缓存命中）。
