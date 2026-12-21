@@ -1,0 +1,73 @@
+"""CPU-only tests for the console's startup hot-set/WDDM env pass-through."""
+import importlib.util
+import os
+from pathlib import Path
+import tempfile
+
+here = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("lmcache_console_for_test", here / "lmcache_console.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+Launcher = mod.Launcher
+
+assert Launcher.console_env({}) == {}
+assert Launcher.console_env({"console_env": None}) == {}
+with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as fh:
+    profile = fh.name
+try:
+    good = {
+        "NINFER_EXPERT_PROFILE_ADAPTIVE": "1",
+        "NINFER_EXPERT_PROFILE_POLICY": "auto",
+        "NINFER_EXPERT_PROFILE_BUCKET": "262k",
+        "NINFER_EXPERT_PROFILE": profile,
+        "NINFER_WDDM_GOVERNOR": "0",
+        "NINFER_CONSOLE_TUNED": "1",
+    }
+    assert Launcher.console_env({"console_env": good}) == good
+    for bad in [
+        {"NINFER_EXPERT_PROFILE_POLICY": "off2"},
+        {"NINFER_EXPERT_PROFILE_ADAPTIVE": "yes"},
+        {"NINFER_EXPERT_PROFILE_BUCKET": "8k"},
+        {"NINFER_WDDM_GOVERNOR": "true"},
+        {"NINFER_EXPERT_PROFILE": profile + ".missing"},
+        {"NINFER_SOMETHING_NEW": "1"},
+        {"NINFER_EXPERT_PROFILE": "x" * 5000},
+    ]:
+        try:
+            Launcher.console_env({"console_env": bad})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted invalid console_env: " + repr(bad))
+finally:
+    Path(profile).unlink(missing_ok=True)
+
+# An explicit page choice wins over the tuned preset; an operator env still wins over both.
+tuned = {"NINFER_EXPERT_PROFILE": "old.bin", "NINFER_QSA_STREAM_SLOTS": "49152",
+         "NINFER_EXPERT_CACHE_MB": "16000", "NINFER_CPU_SPLIT_FAST": "1"}
+env = {"NINFER_CPU_SPLIT_FAST": "0"}
+page = {"NINFER_EXPERT_PROFILE": "new.bin", "NINFER_EXPERT_PROFILE_ADAPTIVE": "1"}
+applied = mod.apply_console_startup_env(env, tuned, page)
+assert "NINFER_CPU_SPLIT_FAST" not in applied and env["NINFER_CPU_SPLIT_FAST"] == "0"
+assert env["NINFER_EXPERT_PROFILE"] == "new.bin"
+assert env["NINFER_EXPERT_PROFILE_ADAPTIVE"] == "1"
+assert env["NINFER_QSA_STREAM_SLOTS"] == "49152" and env["NINFER_EXPERT_CACHE_MB"] == "16000"
+assert "NINFER_EXPERT_PROFILE" not in applied
+
+# The legacy q4native preset is opt-in only: default off, enabled only by an explicit flag.
+qmodel = r"R:\model\qwen4_35b_a3b_q4native\qwen4_35b_a3b_q4native.ninfer"
+os.environ.pop("NINFER_CONSOLE_TUNED", None)
+assert mod.q4native_console_tuned_env(qmodel, 262144, 4) == {}
+assert mod.q4native_console_tuned_env(qmodel, 262144, 4, enable=False) == {}
+optin_profile = here.parents[1] / ".temp" / "qsa_stream" / "q4_expert_profile.bin"
+if optin_profile.is_file():
+    mod.gpu_free_mib = lambda: 23036.0
+    optin = mod.q4native_console_tuned_env(qmodel, 262144, 4, enable=True)
+    assert optin and optin["NINFER_EXPERT_PROFILE"].endswith("q4_expert_profile.bin")
+    assert optin["NINFER_TUNED_CONSOLE_PRESET"] == "q4native-262k-c4"
+    os.environ["NINFER_CONSOLE_TUNED"] = "1"
+    assert mod.q4native_console_tuned_env(qmodel, 262144, 4)
+    os.environ["NINFER_CONSOLE_TUNED"] = "0"
+    assert mod.q4native_console_tuned_env(qmodel, 262144, 4) == {}
+    os.environ.pop("NINFER_CONSOLE_TUNED", None)
+print("console startup env: ok")

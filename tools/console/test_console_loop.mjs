@@ -8,6 +8,9 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const html = fs.readFileSync(path.join(here, 'console.html'), 'utf8');
 assert.match(html, /<select id="ctlLoopSelect"[^>]*onchange="setLoopDepth\(this\.value\)"/);
 assert.doesNotMatch(html, /id="ctlLoopBtn"/);
+// The page documents the API-only per-request override; it must not pretend to send prompts.
+assert.match(html, /请求级 <code>loop_passes<\/code>/);
+assert.match(html, /\/v1\/chat\/completions/);
 const start = html.indexOf('function engLoop()');
 const end = html.indexOf('function freezeText(', start);
 assert.ok(start > 0 && end > start, 'loop control JS block must exist');

@@ -10948,3 +10948,55 @@ c1-decode 在状态机 recipe 测试发现：runtime static enable 后 recipe4k/
 - **canonical clean**：geometry gating applied recipe + dynamic reservoir不影响clean；`canonical_clean_state_machine5.log` pp12269.65 / tg184.90 (dynamic placement)。早期compact误用于clean时曾测pp3123/tg163，已通过applied recipe gate排除。
 - **clean4k continuous**：c1-decode 在早期状态机exe测得 round1 29.21→round2 25.95s decode76.3→89.3；本轮保护逻辑最后按 SEAT_PRESERVE gate（recipe=1才启用）以避免clean prefill受阻，但最终exe未再完整重跑clean4k（一次启动等待180s被手工终止，无代码崩溃证据）；需c1-decode/final3复跑确认。
 - 已知：`NINFER_SEAT_PRESERVE` recipe路径的seat保护是本次修复核心；无preserve的clean runtime enable仍需final3验证；q4native C4 43/43 / 24-id/PPL gates 在 ebfd8cdcb 已过，本次follow-up改host seat/fullfill后未重跑（最终需补q4native C4与precision/e2 gates）；release未动。
+
+## 252. 2026-12-21 23:xx release-final/controller-wire：HTML console 审计 — recipe / hot_set 状态机 / WDDM / loop 容量全接线；hot-set 启动 env 控件；旧 q4native C4 tuned preset 改为显式 opt-in
+
+本轮只改 console/client 侧（tools/console/）与测试/README；不改后端 API，无 C++ 编译。审计对象为 HEAD 7cdb6b541 的 `/control/state`（`controller` + `recipe` + `loop`）。
+
+### 发现的问题
+
+- `console.html` 每 1 s 取 `/api/control/state`，但只采用 `.loop`，忽略 `controller` / `recipe`；
+  `recipe.variant/family_policy/profile/startup_env_defaults/restart_required`、hot-set 状态机
+  `phase/coverage/baseline_coverage/confidence/low_windows/generation/switches/route_samples/last_switch_ms`、
+  WDDM `enabled/active/free_mib/pool_shrinks` 全部不可见。
+- 模式按钮跟随 **effective** `controller.mode`，WDDM 压力时 `requested_mode=auto` 会显示成 stable；
+  没有显示 requested→effective、`live/mode_live/sequence`，也没有展示 loop 的 max/default/available/active 容量。
+- 后端 **没有** hot-set 运行时控制端点（只有 /control/mode、/freeze、/loop）；adaptive / policy /
+  explicit profile 只在模型加载时读 env。页面没有任何入口。
+- `q4native_console_tuned_env()` 对 q4native 262k/C4 默认设置 `NINFER_EXPERT_PROFILE`（旧 legacy profile）
+  和一整套旧 static-placement env，使控制台默认变成 `policy=fixed-env, adaptive=false`，与新
+  task-11 默认（dynamic bootstrap→learning→profiled/fallback_dynamic）相反。
+- per-request `loop_passes` 是 API 请求体字段（1..max_passes，`GenerationService` 在独占 lease 下临时改 T
+  后恢复）；本控制台只观测、从不发送 generation 请求，所以没有假造 per-request 控件，只在 loop 说明中写明。
+
+### 修改
+
+- **新状态卡片** `#ctrlStateCard`（fleet 大屏）：recipe（enabled/applied、variant、family_policy、profile、
+  startup→active mode、C/context/chunk、auto_safe、loop_runtime_requested/capture_override、restart_required、
+  live quantum/turns/order/freeze）+ hot_set（全部状态机字段）+ loop（mode/active_passes/bypass、
+  max/passes/default、available_passes）+ WDDM governor（enabled/active/free_mib/pool_shrinks）+
+  controller requested→effective / live / mode_live / seq / detail + 可展开的 `startup_env_defaults`。
+  值全部来自 `/control/state`，缺失/未启用显示 `—`，HTTP 失败显示 `控制面不可用`（不沿用假 live）。
+- **模式按钮/feed 改用 `requested_mode`**：WDDM 的 effective-stable overlay 不再把自动选成稳定；
+  `c-mode` 显示“请求 X → 生效 Y”，新卡片再显示完整 requested/effective 字段。
+- **启动 env 控件**（launch form，重启生效标签）：`NINFER_EXPERT_PROFILE_ADAPTIVE`（1/0/默认）、
+  `NINFER_EXPERT_PROFILE_POLICY`（默认=dynamic 状态机 / auto=按 bucket-KV 选文件的静态 policy / off=旧 discovery）、
+  `NINFER_EXPERT_PROFILE_BUCKET`（仅 policy=auto）、`NINFER_EXPERT_PROFILE` 显式路径、`NINFER_WDDM_GOVERNOR`（0/1/默认）、
+  旧 tuned preset opt-in checkbox（`NINFER_CONSOLE_TUNED=1`）。页面 localStorage 记忆表单。
+  `Launcher.console_env()` 用白名单+取值校验（policy/adaptive/bucket/WDDM 枚举；profile 必须存在文件）；
+  `apply_console_startup_env()` 保证页面显式 console_env 覆盖 preset；`/api/launch/status.json` 与启动返回带
+  `console_env`，启动日志写 `console startup env: ...`。
+- **旧 q4native 262k/C4 tuned preset 改为 opt-in**：`q4native_console_tuned_env(enable=None)` 仅在
+  `NINFER_CONSOLE_TUNED=1` 或页面勾选时生效；默认 off → 不再设旧 legacy profile / 静态 env → 引擎走
+  dynamic bootstrap/adaptive。环境变量显式 1 仍可 opt-in，0 仍可 opt-out。
+- 文档：`tools/console/README.md` 增加状态卡片、启动 env 表、默认 opt-in 说明、CPU 测试命令。
+- 新测试：`tools/console/test_console_control_state.mjs`（DOM/JS：全字段采用、phase 文本、requested mode 采用、
+  recipe gate off/空状态、HTTP 失败路径）、`tools/console/test_console_env.py`（白名单拒绝、profile 存在性、
+  页面 env 覆盖、旧 preset 默认 off/opt-in/override）；`tools/console/test_console_loop.mjs` 增加 per-request
+  `loop_passes` API-only 文档断言。CPU 已过：`node test_console_loop.mjs` → `console loop dropdown: ok`；
+  `node test_console_control_state.mjs` → `console recipe/hot_set state: ok`；`python test_console_env.py` →
+  `console startup env: ok`；inline script syntax ok (2 scripts)。
+- **限制**：hot-set 的 adaptive/policy/profile 没有运行时 API（只启动 env，必须重启；文档/UI 已标）；
+  loop auto-fit 没有单独 state 字段，只能由 `max_passes/available_passes` 观察；per-request loop_passes 仍由
+  API 客户端发送，本 console 不发送 generation 请求。live HTTP 验证与 final3 完整 release 待 c1-decode/
+  controller-wire 最终门禁结束后的空闲窗口（本次审计期间 ninfer-serve 一直在跑，未触碰 GPU）。

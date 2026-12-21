@@ -47,6 +47,8 @@
   .row{display:flex;justify-content:space-between;align-items:center;padding:4px 0;border-bottom:1px dashed var(--line);font-size:12.5px;gap:8px}
   .row:last-child{border-bottom:none}
   .row b{font-family:var(--mono);font-weight:600;text-align:right;color:#cfe3ff}
+  #ctrlStateCard .row b{font-size:11px;max-width:68%;overflow-wrap:anywhere;white-space:normal}
+  #ctrlStateCard code{font-family:var(--mono);font-size:11px}
   .bar{height:6px;border-radius:4px;background:#1e2632;overflow:hidden;margin-top:6px;display:flex}
   .bar > i{height:100%;display:block}
 
@@ -338,6 +340,56 @@ th.c,td.c{text-align:center}
     </div>
   </div>
 
+  <div class="card" style="margin-top:12px" id="ctrlStateCard">
+    <h3>控制器 / 配方 / Hot-set / WDDM <span class="r" id="s-driven">等待 /control/state</span></h3>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:0 26px">
+      <div>
+        <div class="sub" style="margin:2px 0 3px">Recipe（/control/state.recipe）</div>
+        <div class="row"><span>enabled / applied</span><b id="s-recipe-state">—</b></div>
+        <div class="row"><span>variant</span><b id="s-variant">—</b></div>
+        <div class="row"><span>family_policy</span><b id="s-family">—</b></div>
+        <div class="row"><span>profile</span><b id="s-profile">—</b></div>
+        <div class="row"><span>startup → active mode</span><b id="s-r-modes">—</b></div>
+        <div class="row"><span>C / max_context / prefill_chunk</span><b id="s-geom">—</b></div>
+        <div class="row"><span>auto_safe</span><b id="s-autosafe">—</b></div>
+        <div class="row"><span>loop_runtime_requested / capture_override</span><b id="s-recipe-loop">—</b></div>
+        <div class="row"><span>restart_required</span><b id="s-restart">—</b></div>
+        <div class="row"><span>live quantum / turns / order / freeze</span><b id="s-r-live">—</b></div>
+      </div>
+      <div>
+        <div class="sub" style="margin:2px 0 3px">Hot-set 状态机（recipe.hot_set）</div>
+        <div class="row"><span>phase</span><b id="s-hs-phase">—</b></div>
+        <div class="row"><span>policy / adaptive / fallback</span><b id="s-hs-policy">—</b></div>
+        <div class="row"><span>variant / bucket / kv / mode</span><b id="s-hs-key">—</b></div>
+        <div class="row"><span>coverage / baseline / confidence</span><b id="s-hs-cov">—</b></div>
+        <div class="row"><span>low_windows</span><b id="s-hs-low">—</b></div>
+        <div class="row"><span>generation / switches / route_samples</span><b id="s-hs-gen">—</b></div>
+        <div class="row"><span>last_switch_ms</span><b id="s-hs-last">—</b></div>
+        <div class="row"><span>profile / dynamic</span><b id="s-hs-profile">—</b></div>
+        <div class="row"><span>key / reason</span><b id="s-hs-reason">—</b></div>
+      </div>
+      <div>
+        <div class="sub" style="margin:2px 0 3px">Loop / WDDM governor / 控制面</div>
+        <div class="row"><span>loop mode / active_passes</span><b id="s-loop-active">—</b></div>
+        <div class="row"><span>max / passes / default</span><b id="s-loop-cap">—</b></div>
+        <div class="row"><span>available_passes（auto-fit 后）</span><b id="s-loop-avail">—</b></div>
+        <div class="row"><span>WDDM enabled / active</span><b id="s-wddm">—</b></div>
+        <div class="row"><span>WDDM free_mib</span><b id="s-wddm-free">—</b></div>
+        <div class="row"><span>WDDM pool_shrinks</span><b id="s-wddm-shrink">—</b></div>
+        <div class="row"><span>requested → effective mode</span><b id="s-ctl-modes">—</b></div>
+        <div class="row"><span>controller sequence / detail</span><b id="s-ctl-detail">—</b></div>
+      </div>
+    </div>
+    <details style="margin-top:8px"><summary class="sub" id="s-env-sum">startup_env_defaults —</summary>
+      <pre id="s-startup-env" style="margin-top:4px;max-height:180px;overflow:auto;white-space:pre-wrap;word-break:break-all;font-size:11px;line-height:1.45">—</pre></details>
+    <div class="note">以上均直接取 <code>/control/state</code>（经同源代理 /api/control/state，1 Hz）。hot_set 的
+      bootstrap → learning → profiled / fallback_dynamic 是控制器状态机；phase / coverage / baseline_coverage / confidence /
+      low_windows / generation / switches / route_samples / last_switch_ms 为引擎自报。startup_env_defaults 是 profile 默认值，
+      显式 NINFER_* env 优先；restart_required 中的项需重启才生效。WDDM 字段来自 <code>controller.wddm_governor</code>；
+      auto-fit 的实际容量体现在 loop.max_passes / available_passes。请求级 <code>loop_passes</code>（1..max_passes）是
+      /v1/chat/completions 等请求体字段，只对该请求生效并在结束后恢复；本控制台只控制持久 mode（auto/off/tN）。</div>
+  </div>
+
   <div class="card" style="margin-top:12px">
     <h3>LMCache 运行时 <span class="r" id="lcStamp">未接入</span></h3>
     <div class="lrow" style="margin:0 0 8px"><button id="lcStartBtn">启动 LMCache</button><button id="lcStopBtn">停止</button><span class="sub" id="lcStateText">—</span></div>
@@ -407,6 +459,52 @@ th.c,td.c{text-align:center}
     <label>KV 类型<select id="lKv"><option>bf16</option><option>int8</option><option>fp8</option><option>nvfp4</option><option>k8v4</option><option>rk8v4</option><option>rk4v4</option><option>rk4v4-e8</option><option>rk2v4-e8</option><option>rk4v2-e8</option></select></label>
   </div>
   <details><summary class="sub">额外参数（可选）</summary><div class="opts" id="lOpts"></div></details>
+  <details id="lHotSetDetails"><summary class="sub">Hot-set 启动 env / 策略（重启生效；后端没有运行时热集 API）</summary>
+    <div class="lgrid">
+      <label>Adaptive hot-set
+        <select id="lHsAdaptive">
+          <option value="">默认（后端自动）</option>
+          <option value="1">on · NINFER_EXPERT_PROFILE_ADAPTIVE=1</option>
+          <option value="0">off · NINFER_EXPERT_PROFILE_ADAPTIVE=0</option>
+        </select>
+      </label>
+      <label>Profile policy
+        <select id="lHsPolicy">
+          <option value="">默认（dynamic 状态机）</option>
+          <option value="auto">auto · 按 bucket/KV 选 profile 文件（静态）</option>
+          <option value="off">off · 旧 discovery（无状态机）</option>
+        </select>
+      </label>
+      <label>Bucket（仅 policy=auto）
+        <select id="lHsBucket">
+          <option value="">不设（按 max_context / 实际 prompt）</option>
+          <option value="4k">4k</option>
+          <option value="32k">32k</option>
+          <option value="262k">262k</option>
+        </select>
+      </label>
+      <label>WDDM governor
+        <select id="lWddm">
+          <option value="">默认（开）</option>
+          <option value="0">off · NINFER_WDDM_GOVERNOR=0</option>
+          <option value="1">on · NINFER_WDDM_GOVERNOR=1</option>
+        </select>
+      </label>
+      <label style="grid-column:1/-1">显式 profile 路径（留空 = 不指定，走 dynamic bootstrap）
+        <input id="lHsProfile" type="text" placeholder="留空；或 .bin/.json profile 的绝对路径">
+      </label>
+      <label style="flex-direction:row;align-items:center;gap:6px;grid-column:1/-1;color:var(--ink);font-size:12.5px">
+        <input type="checkbox" id="lUseTuned"> 启用旧 q4native 262k/C4 调优预设（显式 opt-in；设旧静态 env + 显式旧 profile，覆盖 dynamic/adaptive 默认）
+      </label>
+    </div>
+    <div class="note">这些是<b>启动期</b> env（改后重启引擎才生效）：adaptive=0 opt-out 或 =1 强制开；policy=off 回退旧 discovery，
+      显式 policy=auto 走按 bucket/KV 选 profile 文件的静态 policy；<b>不设 policy（默认）才是 controller 的 dynamic 状态机</b>
+      （bootstrap → learning → profiled / fallback_dynamic，之后按实际 prompt 的 bucket）。bucket 环境变量只对显式 policy=auto 生效；
+      默认 dynamic 的 bucket 由控制器按请求长度填入。
+      显式 profile 永远最高优先并默认关闭 adaptive（除非另设 adaptive=1）。旧 q4native C4 调优预设<b>默认关闭</b>：
+      不勾选时控制台走 backend dynamic bootstrap → adaptive 状态机；勾选“启用旧调优预设”才会设置旧静态 env 和显式旧 profile
+      （fixed-env）。WDDM 默认开，=0 为诊断 opt-out。</div>
+  </details>
   <div class="lrow"><label style="flex-direction:row;align-items:center;gap:6px;color:var(--ink);font-size:12.5px"><input type="checkbox" id="lLmcache"> 接入 LMCache<span id="lLmcacheCost" style="color:#e0a030;font-size:11px"></span></label>
     <button id="lStart" class="primary">启动</button><button id="lStop">停止</button><span class="sub" id="lState">—</span></div>
   <pre id="lLog" style="max-height:110px;margin-top:6px;overflow:auto;white-space:pre-wrap;word-break:break-all;width:100%;box-sizing:border-box;font-size:11.5px;line-height:1.45">—</pre>
@@ -816,6 +914,90 @@ function loopStateText(L){
   if ((L.mode || '') === 'auto') return '自动 → T=' + a;
   return a > 1 ? ('T=' + a) : '关闭 · T=1';
 }
+function hotSetPhaseText(phase){
+  const labels = {
+    bootstrap: 'bootstrap · 动态引导',
+    learning: 'learning · 采样学习',
+    profiled: 'profiled · 静态 hot-set',
+    fallback_dynamic: 'fallback_dynamic · 回退动态',
+    fixed: 'fixed · 固定 profile',
+    off: 'off · 关闭'
+  };
+  return labels[phase] || phase || '—';
+}
+function controlBool(v){ return v ? 'on' : 'off'; }
+function controlPct(v){
+  return (typeof v === 'number' && isFinite(v)) ? (v * 100).toFixed(1) + '%' : '—';
+}
+function stateText(id, value){
+  const el = document.getElementById(id);
+  if (!el) return;
+  const s = (value === null || value === undefined || value === '') ? '—' : String(value);
+  el.textContent = s;
+}
+function stateNameList(a){
+  return (Array.isArray(a) && a.length) ? a.join('、') : '无';
+}
+/* Render the engine-reported recipe / hot-set state machine / WDDM fields. Every value comes from
+   GET /control/state; nothing here measures or estimates anything. Missing fields (recipe gate off,
+   short-context recognition without profile application, or no adapter) read as "—". */
+function renderControlState(){
+  const R = ENGINE.recipe || null;
+  const hs = R && R.hot_set ? R.hot_set : null;
+  const C = engControl();
+  const L = engLoop();
+  const at = ENGINE.controlStateAt ? new Date(ENGINE.controlStateAt).toLocaleTimeString() : '—';
+  stateText('s-driven', ENGINE.controlStateError ? ('控制面不可用：' + ENGINE.controlStateError) : ('控制面 ' + at));
+  if (!R){ stateText('s-recipe-state', '—'); }
+  else if (!R.enabled) stateText('s-recipe-state', 'disabled（NINFER_CONTROLLER_RECIPE 未启用）');
+  else if (!R.applied) stateText('s-recipe-state', 'recognized 但未应用' + (R.detail ? ' · ' + R.detail : ''));
+  else stateText('s-recipe-state', 'applied');
+  stateText('s-variant', R ? (R.variant || '—') : '—');
+  stateText('s-family', R ? (R.family_policy || '—') : '—');
+  stateText('s-profile', R ? (R.profile || '—') : '—');
+  const applied = !!(R && R.enabled && R.applied);
+  stateText('s-r-modes', applied ? ((R.startup_mode || '—') + ' → ' + (R.active_mode || '—')) : '—');
+  stateText('s-geom', applied ? ('C=' + (R.concurrency ?? '—') + ' · ctx=' + (R.max_context ?? '—') + ' · chunk=' + (R.prefill_chunk ?? '—')) : '—');
+  stateText('s-autosafe', applied ? (R.auto_safe ? 'on · 启动低显存已降档' : 'off') : '—');
+  stateText('s-recipe-loop', applied ? (controlBool(R.loop_runtime_requested) + ' / ' + controlBool(R.loop_capture_override)) : '—');
+  stateText('s-restart', applied ? stateNameList(R.restart_required) : '—');
+  if (applied && R.live){
+    stateText('s-r-live', 'quantum=' + R.live.prefill_lane_quantum + ' · turns=' + R.live.decode_turns_per_prefill + ' · ' + R.live.prefill_decode_order + ' · freeze=' + R.live.freeze_after + (R.live.freeze_armed ? ' (armed)' : ''));
+  } else stateText('s-r-live', '—');
+  if (hs){
+    stateText('s-hs-phase', hotSetPhaseText(hs.phase));
+    stateText('s-hs-policy', 'policy=' + (hs.policy || '—') + ' · adaptive=' + controlBool(hs.adaptive) + ' · fallback=' + controlBool(hs.fallback));
+    stateText('s-hs-key', [hs.variant || '—', hs.bucket || '—', hs.kv_dtype || '—', hs.mode || '—'].join(' / '));
+    stateText('s-hs-cov', 'cov ' + controlPct(hs.coverage) + ' · base ' + controlPct(hs.baseline_coverage) + ' · conf ' + controlPct(hs.confidence));
+    stateText('s-hs-low', hs.low_windows == null ? '—' : String(hs.low_windows));
+    stateText('s-hs-gen', 'gen ' + (hs.generation ?? '—') + ' · switches ' + (hs.switches ?? '—') + ' · route_samples ' + (hs.route_samples ?? '—'));
+    stateText('s-hs-last', hs.last_switch_ms == null ? '—' : String(hs.last_switch_ms) + ' ms');
+    stateText('s-hs-profile', hs.profile || '(dynamic / none)');
+    stateText('s-hs-reason', (hs.key || '—') + ' · ' + (hs.reason || '—'));
+  } else {
+    for (const id of ['s-hs-phase','s-hs-policy','s-hs-key','s-hs-cov','s-hs-low',
+                      's-hs-gen','s-hs-last','s-hs-profile','s-hs-reason']) stateText(id, '—');
+  }
+  if (L && L.loaded){
+    stateText('s-loop-active', 'mode=' + (L.mode || '—') + ' · active_passes=' + (L.active_passes ?? '—') + ' · bypass=' + controlBool(L.bypass));
+    stateText('s-loop-cap', 'max=' + (L.max_passes ?? '—') + ' · passes=' + (L.passes ?? '—') + ' · default=' + (L.default_passes ?? '—'));
+    stateText('s-loop-avail', Array.isArray(L.available_passes) ? ('[' + L.available_passes.join(', ') + ']') : '—');
+  } else {
+    stateText('s-loop-active', '未加载');
+    stateText('s-loop-cap', '—');
+    stateText('s-loop-avail', '—');
+  }
+  const g = (C && C.wddm_governor) ? C.wddm_governor : null;
+  stateText('s-wddm', g ? ('enabled=' + controlBool(g.enabled) + ' · active=' + controlBool(g.active)) : '—');
+  stateText('s-wddm-free', (g && typeof g.free_mib === 'number') ? g.free_mib.toFixed(1) + ' MiB' : '—');
+  stateText('s-wddm-shrink', g ? String(g.pool_shrinks ?? '—') : '—');
+  stateText('s-ctl-modes', C ? ('requested=' + (C.requested_mode || '—') + ' → effective=' + (C.mode || '—')) : '—');
+  stateText('s-ctl-detail', C ? ('seq=' + (C.sequence ?? 0) + ' · live=' + controlBool(C.live) + ' · mode_live=' + controlBool(C.mode_live) + ' · ' + (C.detail || '—')) : '—');
+  const env = (R && R.startup_env_defaults && typeof R.startup_env_defaults === 'object')
+    ? Object.entries(R.startup_env_defaults).sort((a, b) => a[0].localeCompare(b[0])) : [];
+  stateText('s-env-sum', 'startup_env_defaults · ' + env.length + ' 项（profile 默认；显式 env 优先）');
+  stateText('s-startup-env', env.length ? env.map(([k, v]) => (k + '=' + v)).join('\n') : '—');
+}
 function syncLoopSelect(){
   const L = engLoop();
   const sel = document.getElementById('ctlLoopSelect');
@@ -849,14 +1031,37 @@ function syncLoopSelect(){
 async function refreshLoopState(){
   try {
     const r = await fetch('/api/control/state', {cache:'no-store'});
-    if (!r.ok) return;
+    if (!r.ok){
+      ENGINE.controlStateError = 'HTTP ' + r.status;
+      renderControlState();
+      return;
+    }
     const j = await r.json();
+    if (!j || j.ok === false){
+      ENGINE.controlStateError = (j && (j.error || j.detail)) || 'bad state payload';
+      renderControlState();
+      return;
+    }
+    ENGINE.controlStateError = '';
+    ENGINE.controlState = j;
+    ENGINE.controlStateAt = Date.now();
+    if (j.controller){
+      ENGINE.control = j.controller;
+      if (ENGINE.info) ENGINE.info.controller = j.controller;
+      const k = modeKey(j.controller.requested_mode || j.controller.mode);
+      if (MODES[k] && k !== ctlMode){ ctlMode = k; syncModeButtons(); }
+    }
+    if (j.recipe) ENGINE.recipe = j.recipe;
     if (j && j.loop){
       ENGINE.loop = j.loop;
       if (ENGINE.info) ENGINE.info.loop = j.loop;
-      syncLoopSelect();
     }
-  } catch (e) { /* the poll loop reports engine unreachability */ }
+    syncLoopSelect();
+    renderControlState();
+  } catch (e) {
+    ENGINE.controlStateError = e.message || 'unreachable';
+    renderControlState();
+  }
 }
 async function setLoopDepth(value){
   const L = engLoop();
@@ -911,10 +1116,12 @@ async function postControl(path, body){
     if (j.controller){
       ENGINE.control = j.controller;
       if (ENGINE.info) ENGINE.info.controller = j.controller;
-      ctlMode = modeKey(j.controller.mode);
+      ctlMode = modeKey(j.controller.requested_mode || j.controller.mode);
       syncModeButtons();
     }
-    feedAdd('控制面下发 mode=' + (j.controller ? j.controller.mode : '?') +
+    feedAdd('控制面下发 mode=' + (j.controller ? (j.controller.requested_mode || j.controller.mode) : '?') +
+            (j.controller && j.controller.mode && j.controller.mode !== j.controller.requested_mode
+              ? ' → 生效 ' + j.controller.mode : '') +
             (j.controller && j.controller.sequence ? ' @seq ' + j.controller.sequence : '') +
             ' · ' + ((j.controller && j.controller.detail) || '已应用'), 'mode');
     if (viewName === 'fleet'){ renderFleet(); } else { renderInstance(); }
@@ -956,7 +1163,7 @@ async function postControl(path, body){
 const ENGINE = {
   ok:false, everOk:false, at:null, base:'', port:null, model:'', ready:false,
   info:null, snap:null, rate:null, counters:null, service:null, health:null,
-  control:null,
+  control:null, loop:null, recipe:null, controlState:null, controlStateAt:0, controlStateError:'',
   events:[], recentTtft:[], fail:0, down:false, reason:'端点未接入',
   gapFrom:0, gaps:0, instId:null
 };
@@ -1056,7 +1263,7 @@ async function pollEngine(){
   // instead of keeping a UI-side selection that the engine never heard about.
   ENGINE.control = (ENGINE.info && ENGINE.info.controller) || ENGINE.control || null;
   if (ENGINE.control && ENGINE.control.mode){
-    const k = modeKey(ENGINE.control.mode);
+    const k = modeKey(ENGINE.control.requested_mode || ENGINE.control.mode);
     if (k !== ctlMode && MODES[k]){ ctlMode = k; syncModeButtons(); }
   }
   if (first){
@@ -1619,9 +1826,13 @@ function renderFleetLive(){
     (ENGINE.ready ? 'ready' : '未就绪') + ' · ' + (ENGINE.port ? ':' + ENGINE.port : '');
 
   const ctl = engControl();
-  const ctlModeInfo = ctl && MODES[modeKey(ctl.mode)] ? MODES[modeKey(ctl.mode)] : null;
+  const ctlReqKey = ctl ? modeKey(ctl.requested_mode || ctl.mode) : null;
+  const ctlKey = ctl ? modeKey(ctl.mode) : null;
+  const ctlModeInfo = ctl && MODES[ctlReqKey] ? MODES[ctlReqKey] : null;
+  const ctlEffectInfo = ctl && MODES[ctlKey] ? MODES[ctlKey] : null;
   $('c-mode').innerHTML = ctl
-    ? '<span class="tag eng">引擎</span> ' + (ctlModeInfo ? ctlModeInfo.name : ctl.mode)
+    ? '<span class="tag eng">引擎</span> 请求 ' + (ctlModeInfo ? ctlModeInfo.name : (ctl.requested_mode || ctl.mode)) +
+      ' → 生效 ' + (ctlEffectInfo ? ctlEffectInfo.name : ctl.mode)
     : '<span class="tag eng">只读观测</span> <span class="tag na">控制面未接入</span>';
   $('c-bar').textContent = ctl
     ? ((ctlModeInfo ? ctlModeInfo.barTxt : ('引擎模式 ' + ctl.mode)) + ' · 控制面 seq ' + (ctl.sequence || 0))
@@ -2550,6 +2761,37 @@ $('clock').textContent = new Date().toLocaleTimeString();
 /* ===== 启动面板 + LMCache 控制（在定稿大屏上补充，不改原有渲染） ===== */
 (function(){
   const L = id => document.getElementById(id);
+  const HS_KEYS = [
+    ['lHsAdaptive', 'NINFER_EXPERT_PROFILE_ADAPTIVE'],
+    ['lHsPolicy', 'NINFER_EXPERT_PROFILE_POLICY'],
+    ['lHsBucket', 'NINFER_EXPERT_PROFILE_BUCKET'],
+    ['lHsProfile', 'NINFER_EXPERT_PROFILE'],
+    ['lWddm', 'NINFER_WDDM_GOVERNOR']
+  ];
+  function collectConsoleEnv(){
+    const env = {};
+    for (const [id, key] of HS_KEYS){
+      const el = L(id); if (!el) continue;
+      const v = String(el.value || '').trim();
+      if (v) env[key] = v;
+    }
+    if (L('lUseTuned') && L('lUseTuned').checked) env['NINFER_CONSOLE_TUNED'] = '1';
+    return env;
+  }
+  function saveHotSetForm(){
+    const o = {};
+    for (const [id] of HS_KEYS){ const el = L(id); if (el) o[id] = el.value; }
+    o.lUseTuned = !!(L('lUseTuned') && L('lUseTuned').checked);
+    try { localStorage.setItem('ninfer.hotset.launch', JSON.stringify(o)); } catch (e) {}
+  }
+  function restoreHotSetForm(){
+    try {
+      const o = JSON.parse(localStorage.getItem('ninfer.hotset.launch') || 'null');
+      if (!o) return;
+      for (const [id] of HS_KEYS){ const el = L(id); if (el && typeof o[id] === 'string') el.value = o[id]; }
+      if (L('lUseTuned')) L('lUseTuned').checked = !!o.lUseTuned;
+    } catch (e) {}
+  }
   const LOPTS = [
     {g:'推测解码', items:[['--spec','推测后端','enum',['none','mtp','dflash','dflash2'],'mtp'],['--draft-tokens','草稿窗口1..15（27B 稠密与 35B MoE 实测均 7 最优）','int',[1,15],7],['--proposal-head','提案头（full=全量/optimized=Q4 草稿头）','enum',['full','optimized'],'full']]},
     {g:'执行与排队', items:[['--no-cuda-graph','关闭图','flag'],['--max-pending-requests','排队容量','int',[1,64],16],['--controller-mode','控制器','enum',['auto','stable','performance'],'auto']]},
@@ -2643,11 +2885,12 @@ $('clock').textContent = new Date().toLocaleTimeString();
     if(launching) return;
     const body={model:model||L('lModel').value, port:Number(L('lPort').value), max_context:Number(L('lCtx').value),
       max_concurrency:Number(L('lConc').value), prefill_chunk:Number(L('lChunk').value), kv_dtype:L('lKv').value,
-      lmcache:L('lLmcache').checked, extra_args:collect()};
+      lmcache:L('lLmcache').checked, extra_args:collect(), console_env:collectConsoleEnv()};
     if(!body.model){ L('lMsg').textContent='先选一个 .ninfer'; return; }
     L('lStart').disabled=true; L('lMsg').textContent='启动中…';
     launching=true; L('lMsg').textContent='启动中…';
     try{
+      saveHotSetForm();
       const before=await (await fetch('/api/launch/status.json',{cache:'no-store'})).json();
       if(before.running){
         L('lMsg').textContent='先停止 pid '+before.pid+'…';
@@ -2708,7 +2951,10 @@ $('clock').textContent = new Date().toLocaleTimeString();
     L('lLmcache').addEventListener('change', showLmcacheCost);
     showLmcacheCost();
   }
-  buildOpts(); loadDir((()=>{try{return localStorage.getItem('ninfer.dir')||'';}catch(e){return '';}})()); tickLaunch(); tickLc();
+  buildOpts(); restoreHotSetForm();
+  for (const [id] of HS_KEYS){ const el = L(id); if (el) el.addEventListener('change', saveHotSetForm); }
+  if (L('lUseTuned')) L('lUseTuned').addEventListener('change', saveHotSetForm);
+  loadDir((()=>{try{return localStorage.getItem('ninfer.dir')||'';}catch(e){return '';}})()); tickLaunch(); tickLc();
   setInterval(tickLaunch, 1000); setInterval(tickLc, 2000);
 })();
 </script>

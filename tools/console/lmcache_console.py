@@ -786,7 +786,10 @@ def artifact_has_proposal(path: Path) -> bool:
 # now uses the measured 262k primary geometry (4 StateImages, 49152 stream slots, 16000 MiB expert
 # cache, chunk4096; free 734.4 MiB, prefill 7170, docs 184) plus the c1-decode INCR/batch envs.
 # Only the exact artifact/context/concurrency triple is touched, only env names the caller did not
-# set, only when the learned profile exists, and NINFER_CONSOLE_TUNED=0 turns it off.
+# set and only when the learned profile exists. As of the controller hot-set state machine
+# (docs 250/252) this legacy preset is **opt-in**: the default console path leaves the engine's
+# dynamic bootstrap -> learning -> profiled/fallback state machine in charge. Opt in with the
+# page checkbox or NINFER_CONSOLE_TUNED=1; NINFER_CONSOLE_TUNED=0 remains an explicit opt-out.
 _Q4NATIVE_C4_TUNED_ENV = (
     ("NINFER_CPU_SPLIT_FAST", "1"),
     ("NINFER_HL_PIN_INCREMENTAL", "1"),
@@ -858,9 +861,16 @@ def gpu_free_mib() -> float | None:
         return None
 
 
-def q4native_console_tuned_env(model: str, max_context: int, max_concurrency: int) -> dict:
-    """Env defaults for the measured q4native 262k C4 console scene (empty otherwise)."""
-    if os.environ.get("NINFER_CONSOLE_TUNED", "1") == "0":
+def q4native_console_tuned_env(model: str, max_context: int, max_concurrency: int,
+                                enable: bool | None = None) -> dict:
+    """Opt-in env defaults for the measured q4native 262k C4 console scene (empty otherwise).
+
+    ``enable=None`` reads the operator env (only ``NINFER_CONSOLE_TUNED=1`` opts in). The page
+    passes True only when its "enable old preset" box is checked, False when it is cleared.
+    """
+    if enable is None:
+        enable = os.environ.get("NINFER_CONSOLE_TUNED") == "1"
+    if not enable:
         return {}
     if "qwen4_35b_a3b_q4native" not in Path(model).name.lower():
         return {}
@@ -884,6 +894,21 @@ def q4native_console_tuned_env(model: str, max_context: int, max_concurrency: in
         env["NINFER_STATE_IMAGE_DEVICE_SLOTS"] = "1"
         env["NINFER_CONSOLE_AUTO_SAFE"] = "1"
     return env
+
+
+def apply_console_startup_env(env: dict, tuned: dict, console_env: dict) -> list[str]:
+    """Apply the legacy tuned preset then the page's validated startup env overrides.
+
+    Values already present in the console's own environment win over the *preset*; the page's
+    explicit ``console_env`` choice is the operator's latest input and wins over both. Returns the
+    preset names actually applied.
+    """
+    applied = [key for key in tuned if key not in env and key not in console_env]
+    for key in applied:
+        env[key] = tuned[key]
+    for key, value in console_env.items():
+        env[key] = value
+    return applied
 
 
 class Launcher:
@@ -934,6 +959,47 @@ class Launcher:
         "--vision": ("flag",),
     }
 
+    # Startup-only hot-set / governor knobs the page may set. Like OPTION_SPECS this is a
+    # whitelist: values are checked here, not forwarded as an unchecked environment blob. The
+    # engine has no runtime endpoint for these (they are read when the model loads), so the page
+    # labels them as "restart to apply".
+    STARTUP_ENV_SPECS: dict = {
+        "NINFER_EXPERT_PROFILE_ADAPTIVE": ("enum", ("0", "1")),
+        "NINFER_EXPERT_PROFILE_POLICY": ("enum", ("auto", "off")),
+        "NINFER_EXPERT_PROFILE_BUCKET": ("enum", ("4k", "32k", "262k")),
+        "NINFER_EXPERT_PROFILE": ("profile",),
+        "NINFER_WDDM_GOVERNOR": ("enum", ("0", "1")),
+        "NINFER_CONSOLE_TUNED": ("enum", ("0", "1")),
+    }
+
+    @classmethod
+    def console_env(cls, payload: dict) -> dict[str, str]:
+        """Validate the page's optional startup env map against STARTUP_ENV_SPECS."""
+        raw = payload.get("console_env")
+        if raw in (None, "", {}):
+            return {}
+        if not isinstance(raw, dict):
+            raise ValueError("console_env must be a JSON object")
+        if len(raw) > len(cls.STARTUP_ENV_SPECS) + 2:
+            raise ValueError("console_env has too many entries")
+        out: dict[str, str] = {}
+        for name, value in raw.items():
+            name = str(name).strip()
+            spec = cls.STARTUP_ENV_SPECS.get(name)
+            if spec is None:
+                raise ValueError(f"unknown startup env knob {name!r}")
+            text = str(value).strip()
+            if spec[0] == "enum":
+                if text not in spec[1]:
+                    raise ValueError(f"{name} must be one of {list(spec[1])}, got {text!r}")
+            elif spec[0] == "profile":
+                if not text or len(text) > 4096 or "\n" in text or "\r" in text:
+                    raise ValueError("NINFER_EXPERT_PROFILE must be one non-empty path line")
+                if not Path(text).is_file():
+                    raise ValueError("NINFER_EXPERT_PROFILE must name an existing profile file")
+            out[name] = text
+        return out
+
     def __init__(self, exe: Path, roots: list[Path], log_path: Path, attach,
                  lmcache_probe=None, engine_host: str = "127.0.0.1",
                  lmcache_endpoint: str = "tcp://127.0.0.1:6555",
@@ -959,6 +1025,7 @@ class Launcher:
         self.model = ""
         self.started_at = 0.0
         self.exit_code: int | None = None
+        self.console_env: dict[str, str] = {}
 
     # -- roots -----------------------------------------------------------
     def add_root(self, raw: str) -> Path | None:
@@ -1122,6 +1189,7 @@ class Launcher:
                 if kv_dtype not in self.KV_DTYPES:
                     return {"ok": False, "error": f"kv_dtype must be one of {list(self.KV_DTYPES)}"}
                 extra = self.extra_args(payload)
+                console_env = self.console_env(payload)
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
 
@@ -1284,7 +1352,10 @@ class Launcher:
             # A selected option wins over the value the page also fills in: passing the same flag
             # twice would leave the engine's parser to decide which copy counts.
             overridden = {token for token in extra if token.startswith("--")}
-            tuned = q4native_console_tuned_env(model.name, max_context, concurrency)
+            tuned_opt_in = console_env.get("NINFER_CONSOLE_TUNED")
+            tuned = q4native_console_tuned_env(
+                model.name, max_context, concurrency,
+                enable=(tuned_opt_in == "1") if tuned_opt_in is not None else None)
             # The tuned C4 recipe's measured cold-prefill win needs chunk 4096 (the console payload
             # default is 1024); an explicitly named --prefill-chunk or a non-default page value
             # still wins.
@@ -1316,14 +1387,15 @@ class Launcher:
                         "NINFER_LMCACHE_RESTORE", "NINFER_LMCACHE_ENDPOINT",
                         "NINFER_LMCACHE_CHUNK_TOKENS"):
                 env.pop(key, None)
-            applied_tuned = [key for key in tuned if key not in env]
-            for key in applied_tuned:
-                env[key] = tuned[key]
+            applied_tuned = apply_console_startup_env(env, tuned, console_env)
             if applied_tuned:
                 notes.append(
                     "console: q4native 262k/C4 tuned preset applied ("
                     + tuned.get("NINFER_TUNED_CONSOLE_PRESET", "tuned")
-                    + f", {len(applied_tuned)} env var(s); NINFER_CONSOLE_TUNED=0 disables)")
+                    + f", {len(applied_tuned)} env var(s); explicit opt-in via NINFER_CONSOLE_TUNED=1)")
+            if console_env:
+                notes.append("console startup env: " + ", ".join(
+                    f"{key}={value}" for key, value in sorted(console_env.items())))
             if payload.get("lmcache"):
                 # Attach only when the server answers: an endpoint pointing at a dead port turns
                 # every lookup into a timeout instead of saying what is missing.
@@ -1352,11 +1424,13 @@ class Launcher:
             self.args = argv
             self.port = port
             self.model = str(model)
+            self.console_env = dict(console_env)
             self.started_at = time.time()
             self.exit_code = None
             self.attach(f"http://127.0.0.1:{port}")
             result = {"ok": True, "pid": self.proc.pid, "port": port, "model": str(model),
-                      "command": subprocess.list2cmdline(argv)}
+                      "command": subprocess.list2cmdline(argv),
+                      "console_env": dict(console_env)}
             if notes:
                 result["notes"] = notes
             return result
@@ -1448,6 +1522,7 @@ class Launcher:
                 # reload (or a stop followed by a start) can refill the form instead of
                 # resetting it to the HTML defaults.
                 "argv": list(self.args) if self.args else [],
+                "console_env": dict(self.console_env),
                 "log": self.log_tail()}
 
 

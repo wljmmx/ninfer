@@ -1,0 +1,146 @@
+// DOM/JS contract test for the console's engine-reported recipe / hot-set / WDDM state.
+// It evaluates the same state-adoption functions the page runs, with a small DOM stub.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const html = fs.readFileSync(path.join(here, 'console.html'), 'utf8');
+
+// The new state panel and the startup-env controls must be part of the page, not a side document.
+for (const id of ['ctrlStateCard', 's-recipe-state', 's-variant', 's-family', 's-profile',
+  's-r-modes', 's-geom', 's-autosafe', 's-recipe-loop', 's-restart', 's-r-live',
+  's-hs-phase', 's-hs-policy', 's-hs-key', 's-hs-cov', 's-hs-low', 's-hs-gen', 's-hs-last',
+  's-hs-profile', 's-hs-reason', 's-loop-active', 's-loop-cap', 's-loop-avail',
+  's-wddm', 's-wddm-free', 's-wddm-shrink', 's-ctl-modes', 's-ctl-detail',
+  's-env-sum', 's-startup-env']) {
+  assert.match(html, new RegExp(`id="${id}"`), `missing state element ${id}`);
+}
+for (const id of ['lHsAdaptive', 'lHsPolicy', 'lHsBucket', 'lHsProfile', 'lWddm', 'lUseTuned'])
+  assert.match(html, new RegExp(`id="${id}"`), `missing startup env control ${id}`);
+assert.doesNotMatch(html, /id="lNoTuned"/, 'old disable-preset checkbox must be replaced by opt-in');
+assert.doesNotMatch(html, /id="lUseTuned"[^>]*checked/, 'legacy tuned preset must be opt-in, not checked by default');
+for (const knob of ['NINFER_EXPERT_PROFILE_ADAPTIVE', 'NINFER_EXPERT_PROFILE_POLICY',
+  'NINFER_EXPERT_PROFILE_BUCKET', 'NINFER_EXPERT_PROFILE', 'NINFER_WDDM_GOVERNOR', 'NINFER_CONSOLE_TUNED'])
+  assert.match(html, new RegExp(knob), `startup env knob ${knob} is not named in the page`);
+
+const start = html.indexOf('function engLoop()');
+const end = html.indexOf('function freezeText(', start);
+assert.ok(start > 0 && end > start, 'control-state JS block must exist');
+const block = html.slice(start, end);
+
+const els = new Map();
+function el(id) {
+  let e = els.get(id);
+  if (!e) {
+    e = { id, textContent: '', innerHTML: '', value: '', dataset: {}, style: {}, disabled: false };
+    els.set(id, e);
+  }
+  return e;
+}
+globalThis.document = { getElementById: id => el(id) };
+globalThis.MODES = { auto: { name: '自动' }, perf: { name: '性能优先' }, stable: { name: '稳定优先' } };
+globalThis.modeKey = m => (m === 'performance' ? 'perf' : (m === 'stable' ? 'stable' : 'auto'));
+globalThis.ctlMode = 'perf';
+globalThis.engControl = () => globalThis.ENGINE.control || null;
+let syncCalls = 0;
+globalThis.syncModeButtons = () => { syncCalls++; };
+globalThis.ENGINE = { info: {}, loop: null, recipe: null, controlStateAt: 0, controlStateError: '' };
+globalThis.feedAdd = () => {};
+
+const state = {
+  ok: true,
+  controller: {
+    mode: 'stable', requested_mode: 'auto', live: true, mode_live: true, sequence: 3, detail: 'applied',
+    freeze: { after: 4, reselect_after: 0, thaw_on_request: false, armed: true, frozen: false, banks: 120 },
+    wddm_governor: { enabled: true, active: true, free_mib: 645.5, pool_shrinks: 2 },
+  },
+  recipe: {
+    enabled: true, applied: true, recognized: true, variant: 'q4native',
+    profile: 'q4native-262k-c4', family_policy: 'q4native-resident-262k',
+    auto_safe: false, loop_runtime_requested: false, loop_capture_override: false,
+    prefill_chunk: 4096, concurrency: 4, max_context: 262144,
+    startup_mode: 'auto', active_mode: 'stable',
+    live: { prefill_lane_quantum: 8, decode_turns_per_prefill: 3, prefill_decode_order: 'mixed-batch',
+            freeze_after: 4, freeze_armed: true },
+    restart_required: ['NINFER_PREFILL_KEEP_TAIL_CAPTURE'],
+    startup_env_defaults: { NINFER_QSA_STREAM_SLOTS: '49152', NINFER_TIER_PLE: '1' },
+    hot_set: {
+      policy: 'dynamic', variant: 'q4native', bucket: '4k', kv_dtype: 'rk4v4', mode: 'auto',
+      profile: '', key: 'q4native/4k/rk4v4/auto/dynamic', reason: 'learning',
+      fallback: false, adaptive: true, phase: 'profiled', coverage: 0.9062,
+      baseline_coverage: 0.80, confidence: 0.9301, low_windows: 1, generation: 2,
+      switches: 1, route_samples: 1600, last_switch_ms: 1234,
+    },
+  },
+  loop: { loaded: true, bypass: false, passes: 2, active_passes: 2, default_passes: 2,
+          max_passes: 3, mode: 'auto', available_passes: [2, 3] },
+};
+
+globalThis.fetch = async (url) => {
+  assert.equal(url, '/api/control/state');
+  return { ok: true, status: 200, json: async () => state };
+};
+
+const { refreshLoopState, renderControlState, hotSetPhaseText, controlPct } =
+  new Function(block + '; return { refreshLoopState, renderControlState, hotSetPhaseText, controlPct };')();
+
+await refreshLoopState();
+assert.equal(globalThis.ctlMode, 'auto', 'mode button must follow requested_mode, not WDDM effective mode');
+assert.ok(syncCalls >= 1);
+assert.equal(el('s-recipe-state').textContent, 'applied');
+assert.equal(el('s-variant').textContent, 'q4native');
+assert.equal(el('s-family').textContent, 'q4native-resident-262k');
+assert.equal(el('s-profile').textContent, 'q4native-262k-c4');
+assert.equal(el('s-r-modes').textContent, 'auto → stable');
+assert.match(el('s-geom').textContent, /C=4.*ctx=262144.*chunk=4096/);
+assert.equal(el('s-autosafe').textContent, 'off');
+assert.equal(el('s-recipe-loop').textContent, 'off / off');
+assert.equal(el('s-restart').textContent, 'NINFER_PREFILL_KEEP_TAIL_CAPTURE');
+assert.match(el('s-r-live').textContent, /quantum=8.*turns=3.*mixed-batch.*freeze=4 \(armed\)/);
+assert.match(el('s-hs-phase').textContent, /profiled/);
+assert.match(el('s-hs-policy').textContent, /policy=dynamic.*adaptive=on.*fallback=off/);
+assert.equal(el('s-hs-key').textContent, 'q4native / 4k / rk4v4 / auto');
+assert.equal(el('s-hs-cov').textContent, 'cov 90.6% · base 80.0% · conf 93.0%');
+assert.equal(el('s-hs-low').textContent, '1');
+assert.equal(el('s-hs-gen').textContent, 'gen 2 · switches 1 · route_samples 1600');
+assert.equal(el('s-hs-last').textContent, '1234 ms');
+assert.equal(el('s-hs-profile').textContent, '(dynamic / none)');
+assert.match(el('s-hs-reason').textContent, /q4native\/4k\/rk4v4\/auto\/dynamic/);
+assert.equal(el('s-loop-active').textContent, 'mode=auto · active_passes=2 · bypass=off');
+assert.equal(el('s-loop-cap').textContent, 'max=3 · passes=2 · default=2');
+assert.equal(el('s-loop-avail').textContent, '[2, 3]');
+assert.equal(el('s-wddm').textContent, 'enabled=on · active=on');
+assert.equal(el('s-wddm-free').textContent, '645.5 MiB');
+assert.equal(el('s-wddm-shrink').textContent, '2');
+assert.equal(el('s-ctl-modes').textContent, 'requested=auto → effective=stable');
+assert.match(el('s-ctl-detail').textContent, /seq=3 · live=on · mode_live=on · applied/);
+assert.match(el('s-env-sum').textContent, /startup_env_defaults · 2 项/);
+assert.equal(el('s-startup-env').textContent, 'NINFER_QSA_STREAM_SLOTS=49152\nNINFER_TIER_PLE=1');
+assert.match(el('s-driven').textContent, /控制面/);
+
+// Phase values used by the state machine are labelled, not shown raw/blank.
+for (const [phase, re] of [['bootstrap', /bootstrap/], ['learning', /learning/],
+  ['profiled', /profiled/], ['fallback_dynamic', /fallback_dynamic/], ['fixed', /fixed/],
+  ['off', /off/]]) assert.match(hotSetPhaseText(phase), re);
+assert.equal(controlPct(null), '—');
+assert.equal(controlPct(0.91234), '91.2%');
+
+// Recipe gate disabled: do not claim the profile/hot-set state is applied.
+globalThis.ENGINE.recipe = { enabled: false, hot_set: { ...state.recipe.hot_set, phase: 'bootstrap',
+  policy: 'dynamic', adaptive: true, profile: '' } };
+globalThis.ENGINE.loop = null;
+globalThis.ENGINE.info.loop = null;
+renderControlState();
+assert.match(el('s-recipe-state').textContent, /disabled/);
+assert.equal(el('s-loop-active').textContent, '未加载');
+assert.equal(el('s-profile').textContent, '—');
+
+// Failure path: preserve a readable error instead of stale values pretending to be live.
+globalThis.fetch = async () => ({ ok: false, status: 503, json: async () => ({}) });
+await refreshLoopState();
+assert.match(globalThis.ENGINE.controlStateError, /HTTP 503/);
+assert.match(el('s-driven').textContent, /控制面不可用：HTTP 503/);
+
+console.log('console recipe/hot_set state: ok');

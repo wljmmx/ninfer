@@ -23,7 +23,7 @@ directory holding exactly one `.ninfer` selects that file straight away.
 |---|---|
 | `GET /api/models.json?dir=<abs path>` | one level of directories and `.ninfer` files under a root |
 | `POST /api/dialog/folder` | opens the host folder picker (`initial`), adds the result as a root |
-| `POST /api/launch` | `{model, port, max_context, max_concurrency, prefill_chunk, kv_dtype, extra}` |
+| `POST /api/launch` | `{model, port, max_context, max_concurrency, prefill_chunk, kv_dtype, extra, console_env}` |
 | `POST /api/launch/stop` | terminates the engine this server started |
 | `GET /api/launch/status.json` | pid, uptime, the exact command line, and the log tail |
 
@@ -51,6 +51,61 @@ the need for a CORS exception, and lets the same origin carry the rest:
 
 All of it is control-path only: it never touches a CUDA context, so it cannot move kernel timing,
 PPL or the hash gates.
+
+## Control state, recipe, hot-set and WDDM (the "控制器 / 配方 / Hot-set / WDDM" card)
+
+The card is rendered from `GET /api/control/state` (a verbatim proxy of the engine's
+`/control/state`, refreshed once per second). It shows what the engine self-reports:
+
+* **Recipe**: `enabled/applied`, `variant`, `family_policy`, `profile`, startup→active mode,
+  concurrency / max_context / prefill_chunk, `auto_safe`, loop runtime/capture flags,
+  `restart_required`, the live lane quantum / decode turns / order / freeze fields, and the
+  full `startup_env_defaults` map.
+* **Hot-set state machine** (`recipe.hot_set`): `phase` (bootstrap / learning / profiled /
+  fallback_dynamic / fixed / off), `policy`, `adaptive`, `fallback`, variant/bucket/KV/mode,
+  `coverage`, `baseline_coverage`, `confidence`, `low_windows`, `generation`, `switches`,
+  `route_samples`, `last_switch_ms`, `profile`, `key`, `reason`.
+* **Loop**: persistent `mode`, current `active_passes`, `bypass`, capacity `max_passes` /
+  `passes`, startup `default_passes` and the currently selectable `available_passes`. Startup
+  auto-fit is visible through a reduced `max_passes` / filtered `available_passes` (the
+  control endpoint has no separate auto-fit field). A per-request `loop_passes` (1..max_passes)
+  is an API request-body field handled by the serve layer for that one request and restored
+  afterwards; this console only sets the persistent mode (auto/off/tN) and never submits
+  generation requests itself.
+* **WDDM governor**: `enabled`, `active`, `free_mib`, `pool_shrinks`, plus the controller's
+  requested vs effective mode, `live` / `mode_live`, `sequence` and `detail`. When WDDM pressure
+  is active the effective mode can differ from the requested mode; the header buttons now follow
+  `requested_mode` and the card shows both.
+
+### Startup-only hot-set controls
+
+There is **no runtime endpoint** for adaptive / policy / profile: the engine reads them while
+loading the model. The launch form therefore offers them as startup environment variables
+(restart to apply) and passes a validated `console_env` object to `/api/launch`:
+
+| field | env | values |
+|---|---|---|
+| Adaptive | `NINFER_EXPERT_PROFILE_ADAPTIVE` | unset (backend default), `1` on, `0` off |
+| Profile policy | `NINFER_EXPERT_PROFILE_POLICY` | unset = dynamic controller state machine, `auto` = static bucket/KV file policy, `off` = legacy discovery |
+| Bucket seed | `NINFER_EXPERT_PROFILE_BUCKET` | `4k`, `32k`, `262k` (only with explicit `policy=auto`) |
+| Explicit profile | `NINFER_EXPERT_PROFILE` | existing file path; wins over policy and disables adaptive by default |
+| WDDM governor | `NINFER_WDDM_GOVERNOR` | unset = default on, `1` on, `0` opt-out |
+| Enable old preset | `NINFER_CONSOLE_TUNED` | unset/`0` = off (default), `1` = opt in to the legacy q4native 262k/C4 tuned preset |
+
+The console's default path no longer applies the legacy q4native 262k/C4 tuned preset. With no
+explicit profile or policy env the engine reports the controller's dynamic state machine
+(`policy=dynamic`, `phase=bootstrap → learning → profiled / fallback_dynamic`, `adaptive=true`).
+The opt-in "启用旧 q4native 调优预设" checkbox (or `NINFER_CONSOLE_TUNED=1`) sets the old static
+envs and an explicit legacy profile, which makes the engine report `policy=fixed-env` and
+`adaptive=false` by default. It is labelled as a restart-to-apply choice.
+
+Tests (CPU-only):
+
+```bat
+node tools\console\test_console_loop.mjs
+node tools\console\test_console_control_state.mjs
+python tools\console\test_console_env.py
+```
 
 ## Honesty rules the page follows
 
