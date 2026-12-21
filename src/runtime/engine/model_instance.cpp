@@ -3158,6 +3158,26 @@ std::uint64_t ModelInstance::expert_pool_capacity() const noexcept {
     return expert_cache ? expert_cache->capacity_bytes() : 0;
 }
 
+double ModelInstance::adaptive_pool_floor_mib() const noexcept {
+    if (!expert_cache || !expert_host_residency) return 0.0;
+    const auto selection = ninfer::expert_profile_selection();
+    if (!selection.adaptive || selection.variant != "precision") return 0.0;
+    const auto& host = *expert_host_residency;
+    const std::uint32_t banks = host.static_profile_bank_count();
+    const std::uint32_t count = host.static_profile_expert_count(0);
+    if (banks == 0 || count == 0) return 0.0;
+    const std::uint32_t window_per_bank = host.routed_capacity() / banks;
+    if (window_per_bank >= count) return 0.0;
+    // Two experts of margin: the MiB->per-bank rounding can land one held expert below the
+    // nominal window boundary, after which the next governor pass must not shrink any further.
+    const std::uint32_t need_held = count - window_per_bank + 2;
+    const std::uint32_t current_held = expert_cache->resident_capacity(0);
+    const double current_mb = static_cast<double>(expert_pool_capacity() >> 20);
+    if (current_held <= need_held) return current_mb;
+    return current_mb * static_cast<double>(need_held) /
+           static_cast<double>(current_held);
+}
+
 std::uint32_t ModelInstance::resize_kv_capacity(std::uint32_t target_pages) {
     if (!program) { return 0; }
     const auto after = program->resize_kv_capacity(target_pages);
@@ -3414,12 +3434,6 @@ void apply_family_decode_defaults(EngineOptions& options,
         // block below then sets the rest of its configuration from this one switch, so an operator
         // no longer has to know the env name to get the documented 4K prefill.
         set_env_default("NINFER_HOST_LEG_PREFILL", "1");
-        // Precision dynamic bootstrap: a WDDM pool shrink (18280->16743, seats 229->208/bank)
-        // increases the host complement beyond the host tier's routed class capacity (4316
-        // slots < 5760); the runtime seat plan cannot fit and every pivot then refuses, turning
-        // new-suffix prefill into minutes. Keep the host-leg pool stable unless the operator
-        // explicitly opts into WDDM relief (tests previously used WDDM off for this reason).
-        set_env_default("NINFER_WDDM_GOVERNOR", "0");
     }
     if (std::getenv("NINFER_HOST_LEG_PREFILL") != nullptr) {
         if (std::getenv("NINFER_HOST_LEG_NO_FREEZE") == nullptr) {

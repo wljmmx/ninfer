@@ -11,6 +11,7 @@
 #include "ops/loop/loop_adapter.hpp"
 #include "ops/moe/ggml/ggml_experts.h"
 #include "core/expert_route_adaptive.h"
+#include "core/expert_profile_policy.h"
 #include "ops/linear/ggml/ggml_linear.h"
 #include "ops/moe/kernels/cuda/groupwise_int/launch.h"
 #include "ninfer/ops/moe_pool_admit.h"
@@ -3344,7 +3345,10 @@ void split_moe_ffn(const Tensor& hidden, const RoutedMoeParameters& moe, Tensor&
             // Dynamic bootstrap precision (no static pivot yet, host_leg_refused_) takes this
             // resident branch without static_partition; count there too so the state machine can
             // learn its first hot set from route samples (docs 255).
-            if (columns <= 8 && ninfer::expert_route_adaptive_enabled()) {
+            const bool precision_variant =
+                ninfer::expert_profile_selection().variant == "precision";
+            if (columns <= 8 && ninfer::expert_route_adaptive_enabled() &&
+                (static_partition || precision_variant)) {
                 static thread_local std::vector<std::int32_t> adaptive_route_ids;
                 const auto route_count = static_cast<std::size_t>(top_k) * columns;
                 adaptive_route_ids.resize(route_count);

@@ -4137,12 +4137,17 @@ private:
             pending_kv_pages_.load(std::memory_order_acquire) > 0.0) return;
         if (wddm_next_shrink_ms_ != 0 && now < wddm_next_shrink_ms_) return;
         const double cap_mb = static_cast<double>(instance_.expert_pool_capacity() >> 20);
-        if (cap_mb <= wddm_pool_floor_mib_ + 0.5) {
+        double safe_floor_mib = wddm_pool_floor_mib_;
+        const double adaptive_floor_mib = instance_.adaptive_pool_floor_mib();
+        if (adaptive_floor_mib > safe_floor_mib) {
+            safe_floor_mib = std::ceil(adaptive_floor_mib);
+        }
+        if (cap_mb <= safe_floor_mib + 0.5) {
             std::fprintf(stderr,
                          "[wddm-governor] expert_pool cannot shrink further: capacity=%.0fMiB "
-                         "floor=%.0fMiB free=%.1fMiB (other runtime-fixed pools are not claimed "
-                         "as freeable)\n",
-                         cap_mb, wddm_pool_floor_mib_, free_mib);
+                         "floor=%.0fMiB (adaptive seat geometry floor=%.0fMiB) free=%.1fMiB "
+                         "(other runtime-fixed pools are not claimed as freeable)\n",
+                         cap_mb, safe_floor_mib, adaptive_floor_mib, free_mib);
             std::fflush(stderr);
             wddm_next_shrink_ms_ = now + std::max<std::uint64_t>(10000, wddm_sample_ms_ * 20);
             return;
@@ -4154,8 +4159,16 @@ private:
         double units = std::ceil(deficit / wddm_step_mib_);
         if (units < 1.0) units = 1.0;
         const double target =
-            std::floor(std::max(wddm_pool_floor_mib_, cap_mb - units * wddm_step_mib_));
+            std::floor(std::max(safe_floor_mib, cap_mb - units * wddm_step_mib_));
         if (target >= cap_mb - 0.5) return;
+        if (adaptive_floor_mib > 0.0 && target <= adaptive_floor_mib + 0.5 &&
+            target > wddm_pool_floor_mib_ + 0.5) {
+            std::fprintf(stderr,
+                         "[wddm-governor] expert_pool shrink limited to safe seat floor %.0fMiB "
+                         "(adaptive host window; free=%.1fMiB); cache relief/monitor continue\n",
+                         target, free_mib);
+            std::fflush(stderr);
+        }
         if (!park_expert_pool_resize(target)) {
             std::fprintf(stderr, "[wddm-governor] expert_pool park refused target=%.0fMiB\n",
                          target);

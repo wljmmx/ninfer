@@ -97,6 +97,9 @@ struct ModelInstance {
     // resize. Ordinary callers keep the strict refusal. Caller must hold the engine idle contract.
     std::uint64_t resize_expert_pool(std::uint64_t target_bytes, bool allow_graph_release = false);
     [[nodiscard]] std::uint64_t expert_pool_capacity() const noexcept;
+    // Minimum pool size that still leaves the precision host-leg dynamic window enough class
+    // capacity for the complement after a WDDM governor shrink (0 when no adaptive cap applies).
+    [[nodiscard]] double adaptive_pool_floor_mib() const noexcept;
     // Task-11 adaptive hot set: the controller collected only host-visible decode route counts.
     // At the caller's idle boundary rebuild the static seat lists from those counts (same fixed
     // seat geometry), with minimum-sample gate, profile-top-set hysteresis and cooldown. Returns
