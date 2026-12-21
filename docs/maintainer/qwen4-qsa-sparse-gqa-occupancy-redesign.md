@@ -10376,3 +10376,122 @@ decode/kernel 工作。长上下文与本轮无关（262k smoke 在 `.temp/flash
 - 变体（precision/e2）：precision family 仍是 static placement + host-leg + 它自己的 `expert-profile.bin`
   （R:\model\qwen4_35b_a3b\expert-profile.bin，120×256 floats）→ 同一机制适用（但要用该模型自己的
   路由直方图/文件）；e2 无 static-seat/host-leg → profile 不适用。下一步做 variant check（见 §238）。
+
+## 238. 2026-12-21 17:40 task-11 续（按用户纠正）：route hist 按 **context bucket / KV dtype** 分桶 + controller 管理选择/自适应 —— 262k 需要自己的 profile（p4k round 16.05→p262k 14.43 ms），fp8 需要自己的；profiles 已放 artifact `profiles/`，controller-wire 接 selection/adaptive
+
+用户纠正：**不能只 ship 一个固定 profile**，要按 context（4k/32k/262k）+ KV dtype + mode 选，且
+运行时自适应 rebuild。本节：分桶 hist 测量、覆盖矩阵、bucket profiles 放置、与 controller-wire 的接线/接口、
+A/B 验证、opt-out。**新 profile 默认仍是 route4k（artifact 根 `expert-profile.bin`）；分桶由
+`expert-profile-policy`/adaptive（controller-wire）选。**
+
+### (1) 分桶直方图怎么采的
+
+- 全部 `wave_plain`（frozen12=15:56:53 exe，HEAD `2beb1c41a`），`--no-cuda-graph`（`[moehist]` 需 host 读 ids），
+  `--lanes 8 --max-new 128`，env `NINFER_MOE_ROUTE_STATS=1 NINFER_MOE_ROUTE_HIST=1`（`NINFER_MOE_ROUTE_HIST`
+  是 §177 的 8cbf3165b env；每层每步打 `[moehist] layer tok c0..c255`）。
+- **同一 max_context=262144**，只变 prompt 长度（chars）：4k→`hist_2`（prompt **1255** tok）、32k→`hist_32k`
+  （chars 102000 → **30435** tok）、262k→`hist_262k`（chars 875000 → **261553** tok）。每层 decode route 样本
+  ~8.2-8.3k（tok<=8 的行）。
+  → **bucket key 必须是运行时 context 长度（frontier tokens），不是 EngineOptions.max_context**（都是 262144）。
+- KV：QSA stream 只支持 bf16/rk4v4 → fp8/int8 要 `NINFER_QSA_STREAMED=0`（`wave_variant.py --kv-dtype`）。
+  - `hist_4k_fp8`：4k + fp8（1255 tok，wall 72 s）
+  - `hist_4k_int8`：4k + int8（1255 tok）
+  - `hist_4k_nostream`：4k + rk4v4 + STREAMED=0（对照；wall 38 s）→ 把 KV 效应和 STREAMED 效应分开。
+
+### (2) 覆盖矩阵（top-177 对该 bucket hist 的命中率；括号=每 64-route batch 期望 host 路由）
+
+| bucket hist \ profile | old | p4k | p32k | p262k | pfp8 | pInt8 |
+|---|---:|---:|---:|---:|---:|---:|
+| 4k rk4v4 (1255) | .9618 | **.9986** (.09) | .9914 (.55) | .9907 (.59) | .9950 (.32) | — |
+| 32k rk4v4 (30435) | .9806 | .9960 (.26) | **.9995** (.03) | .9968 (.20) | .9957 | — |
+| 262k rk4v4 (261553) | .9588 | .9897 (.66) | .9904 (.61) | **.9988** (.08) | .9901 | — |
+| 4k fp8 (STREAMED=0) | .9485 | .9881 (.76) | .9831 | .9840 | **.9974** (.16) | — |
+| 4k rk4v4 STREAMED=0 | .9583 | .9972 (.18) | .9908 | .9896 | | |
+| 4k int8 (STREAMED=0) | .9780 | .9972 (.18) | .9950 | .9934 | | **.9990** (.06) |
+
+- 集合 Jaccard（top-177，own hist）：4k↔32k .831，4k↔262k .819，32k↔262k .827，4k↔fp8 .827，
+  4k↔nostream .908，4k↔int8 .870 → **bucket/KV 之间 hot set 确实换了 ~17-20%**。
+- **context 特定有差**：262k 用 p4k 会漏 **1.03%** route（.66 host/batch）→ p262k .12%（.08）；32k 差小
+  （.26→.03）；4k 用 p4k 最好。→ **没有单一 profile 全 bucket 最优**（p4k 在 4k 最好、在 262k 差 1 个点）。
+- **KV 特定有差且更敏感**：fp8 用 p4k .9881（.76）→ pfp8 .9974（.16）；int8 .9972→.9990。fp8 的差异
+  **不是** STREAMED 造成的：rk4v4+STREAMED=0 对照 .9972；是 fp8 KV 真的改了路由。
+
+### (3) profiles 已放 `R:\model\qwen4_35b_a3b_q4native\profiles\`（controller-wire 的 candidate 命名）
+
+| 文件 | sha256前16 | 内容 |
+|---|---|---|
+| expert-profile-4k-rk4v4.bin | 40A63346D20DB9BB | p4k（原 `.temp/moekern/q4_expert_profile_route.bin`） |
+| expert-profile-32k-rk4v4.bin | 28AA458992A18030 | p32k |
+| expert-profile-262k-rk4v4.bin | 61E80AC88A59CCCE | p262k |
+| expert-profile-4k-fp8.bin | 0B4BCDE7D316F64A | pfp8 |
+| expert-profile-4k-int8.bin | E721DA5D60220DC5 | pInt8 |
+| expert-profile-fp8.bin / -int8.bin | 同上 | 通用 KV 兜底（32k/262k 的 fp8/int8 未测，先用 4k-KV） |
+| expert-profile-legacy.bin | D50B58D5E3C870CA | 旧 `.temp/qsa_stream/q4_expert_profile.bin`（也放 artifact 根一份） |
+
+- artifact 根 `expert-profile.bin` = p4k（我之前按 old adoption 指示放的；`NINFER_EXPERT_PROFILE_POLICY=off`
+  的 discovery 与 legacy fallback 都还能到它/legacy）。
+- 生成脚本：`.temp/moekern/final_bucket_analysis.py`（读 `hist_*.err` → `q4_expert_profile_route_{32k,262k}.bin`）、
+  `build_int8_profile.py`、`parse_moehist.py`。
+- **mode（auto/perf/stable）用同一 bucket+KV profile**（routing 与 pool 大小无关；stable 的 resident 少→
+  同 ranking 取 top-resident 仍对）。controller-wire 已改为所有 mode 走 bucket+KV（不再 stable 先 legacy）。
+- 建议 bucket 阈值（与其 `expert_profile_bucket_name` 一致）：≤8192→4k，≤32768→32k，>32768→262k。
+- **未测**：fp8/int8 的 32k、262k hist（先以 4k-KV profile 兜底）；bf16 KV；precision/e2 变体的 hist
+  （precision 有自己的 `expert-profile.bin` + static seats → 机制适用但需该模型自己直方图；e2 无 static
+  seat → 不适用）。这些仍是待办。
+
+### (4) 分桶 A/B 验证（frozen12，bench_mutex 串行，8/8 ok）
+
+| 场景 | profile | wall s | round med | gpu_span mean |
+|---|---|---:|---:|---:|
+| 4k C8 | old | 6.68 / 7.55 | 18.85 / 23.01 | 20.29 / 23.13 |
+| 4k C8 | **p4k** | **5.15 / 5.19** | **12.44 / 12.20** | 12.22 / 11.28 |
+| 32k C8 | p4k | 39.83 | 15.07 | 14.03 |
+| 32k C8 | **p32k** | **39.47** | **14.34** | 13.71 |
+| 262k C8 | old | 420.85 | 26.88 | 26.26 |
+| 262k C8 | p4k | 414.52 | 16.05 | 14.89 |
+| 262k C8 | **p262k** | **411.12** | **14.43** | 13.95 |
+
+- 262k：p4k 已比 old −40% round；换 p262k 再 **−10%**（16.05→14.43），span −6.3%；与 coverage 预测
+  （.66→.08 host/batch ≈ −1 ms/round）一致。32k p32k 比 p4k −4.8% round（wall −0.9%，小）。
+- **gates**（今天 16:xx–17:xx 测的 q4native）：24-id golden / PPL 1441 0.161607 1.175399 / 4k64 4bc1b213 /
+  C8 4k24 pool（见 §237，用 p4k）——seat plan 只换地址不换算术，bucket profiles 是同族直方图。controller-wire
+  的 adaptive/policy 还会在最终 exe 上再跑 gates。
+- 262k p262k 首跑遇 `kv stream host tier: cudaHostAllocMapped failed` 一次（当时 free RAM 瞬时不足；
+  重试即过，wall 411.12 s）→ 环境瞬态，非代码。
+
+### (5) controller 接线（controller-wire 实现，本文件只记录接口；代码在其 WIP 提交）
+
+- 新 `src/core/expert_profile_policy.h`：`ExpertProfileSelection{policy,variant,bucket,kv_dtype,mode,profile,key,
+  reason,fallback,adaptive,generation,switches,route_samples,last_switch_ms}` + `expert_profile_bucket_name`
+  （<=8192 4k / <=32768 32k / else 262k）+ `expert_profile_kv_name`（bf16/int8/fp8/rk4v4/...）+ 
+  `expert_profile_candidates(bucket,kv,mode)` → 依次 `expert-profile-{bucket}-{kv}-{mode}.bin`,
+  `-{bucket}-{kv}`, `-{bucket}-{mode}`, `-{bucket}`, `-{kv}-{mode}`, `-{kv}`, `-{mode}`, `-legacy.bin`, `.bin`；
+  dir = `<artifact>/profiles`（`NINFER_EXPERT_PROFILE_DIR` 可覆盖）。
+- 启动选择（model_instance）：显式 `NINFER_EXPERT_PROFILE` 最高优先（fixed-env）；`NINFER_EXPERT_PROFILE_POLICY=off`
+  → 老 discovery；否则 policy（默认 auto）按 bucket=由 max_context 推（≤8k→4k，≤32k→32k，否则 **4k 起手**）
+  + 运行 kv_dtype 选文件；缺失→ legacy→ base fallback。startup 无法知道 prompt 长度 → 262k ceiling 起手 p4k，
+  之后 adaptive 按 frontier 切 p262k。显式 `NINFER_EXPERT_PROFILE_BUCKET` 可 seed。
+- 运行时自适应（`NINFER_EXPERT_PROFILE_ADAPTIVE=1`，opt-in）：`ExpertStream::ensure_split` 在已有 host
+  route_ids 上累计 per-bank uint32 counts（不读 GPU/不加同步）；到阈值→按新 bucket/候选 profile 计算 hot set，
+  idle contract（execution+queue 锁、outstanding 0）里 `plan_static_seat_lists_from_scores` → preload 新 host
+  complement → drop retained prefix/checkpoints → release whole-step graphs → `repivot_experts_for_decode` →
+  recapture；hysteresis（新 profile predicted coverage 提升阈值 / top-set overlap）/ cooldown / fallback legacy；
+  `/control/state.recipe.hot_set` 暴露 selected_profile/key/bucket/kv/samples/last_switch/cooldown/fallback。
+- adaptive 阈值建议（由本轮实测）：min_samples 每层 **2–4k route**（4k C8 128new 每层 ~8.3k route 样本；
+  32k/262k 同量级）；cooldown 60 s；hysteresis “新 bucket profile predicted coverage 比当前 ≥ +0.5 个百分点”
+  或 top-set Jaccard < 0.90（4k↔32k .831、4k↔262k .819、32k↔262k .827；同 bucket >0.95）。
+- **opt-out/回退**：显式 `NINFER_EXPERT_PROFILE=<old/legacy 文件>`（fixed-env 最高优先）；
+  `NINFER_EXPERT_PROFILE_POLICY=off` → 老 discovery（artifact 根 `expert-profile.bin`=p4k，或换成 legacy
+  即完全回旧）；`NINFER_EXPERT_PROFILE_ADAPTIVE` 不设=关（默认关）；`NINFER_EXPERT_PROFILE_DIR` 换目录；
+  删掉 profiles/ 下文件→candidate miss→legacy fallback。**不要** `NINFER_EXPERT_PROFILE=""`（会 static seats
+  无 profile 的坏状态）。
+- 待验（controller-wire 跑）：policy selection（4k/32k/262k、fp8/int8 fallback）、adaptive switch（legacy
+  起点+低阈值强制新 hist）、repivot/recapture、请求正确/gates。
+
+### (6) 复现 / 文件
+
+- hist logs：`.temp/moekern/hist_{2,32k,262k,4k_fp8,4k_nostream,4k_int8}.err`；`final_bucket_analysis.py`
+  出 coverage 矩阵/写 profile；`build_int8_profile.py`；`wave_variant.py`（--kv-dtype）。
+- A/B：`p0_old_4k_{1,2,3}`、`p0_new_4k_{1,2}`、`p0_val262_{old,new}`、`p0_32k_{p4k,p32k}`、
+  `p0_val262_p262k`；`p0_default_4k`（artifact 根 expert-profile.bin=p4k 默认 discovery 验证，5.22 s）。
+- 本轮无生产代码改动（我的）；controller-wire 的 selection/adaptive 代码在其 WIP（未在本节 commit）。
