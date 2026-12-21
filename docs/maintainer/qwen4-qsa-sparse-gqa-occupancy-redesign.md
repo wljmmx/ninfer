@@ -9309,3 +9309,38 @@ restore carries it (NINFER_TIER_PLE=1)`；opt-out 日志 `external tier restore 
   若 lead 接受 loop prefill 的这部分代价，可把 loop runtime 的默认切到 custom 并重跑 T2/T3 gate。
 - T3 external tier/LMCache restore 未测（stability 只跑 T2；payload/import 是通用 T-1 loops，但
   dual-coda T3 ckpt 的 `loop_kv/loop_state/qsa_stream_rows` byte 对应与重启窗口还需实测）；本轮先记录为待办。
+
+## 210. 2026-12-21 10:20 loop-parity：NO_CUBLAS residual 进一步 — 不是单一 4-block 对齐；eager(no graph) 也出现；同 checkpoint 的顺序会 hit1 对/hit2 错或反过来 → 残留是跨请求演化的未捕获 loop/QSA 状态
+（接 §209；仍为 opt-in NO_CUBLAS，不改默认；本轮没有改 flashnext-loop 的 text.cpp/loop_adapter WIP。）
+
+### 1) 14 个 prompt 长度 sweep（C1 4k，NO_CUBLAS，先跑 3 次 P1 T2 作为 prior T2 状态；每个 prompt 都 T1 cold/warm→T2 cold→hit1→hit2，max_new8）
+文件 `diag_p3_sweep`（stderr/json 在 `.temp/loop_parity/diag_p3_sweep.err`）。摘要（hash 前8位）：
+- chars3988 prompt1233 cached1227 blocks307: T2 cold `edeef2dc` / hit1 `e0460755` / hit2 `589f8e89`（都不同）
+- chars3990 prompt1251 cached1245 blocks312: cold=`888bb35d` hit1/hit2 都=`888bb35d`（此 run 正常）
+- chars3992 cached1257 blocks315: cold=c189 hit1/hit2=c189（正常）
+- chars3994 cached1238 blocks310: cold=hit=5bde
+- chars3996 cached1241 blocks311: cold=`5bdefff7` hit1/hit2=`efe5032c`
+- chars3998 cached1261 blocks316: cold=hit=c189
+- chars4000 cached1272 blocks318: cold=hit=5bde
+- chars4004 cached1234 blocks309: cold=946b hit1=946b **hit2=888bb35d**
+- chars4006 cached1251 blocks313: cold=5bde hit1=888b hit2=5bde
+- chars4008 cached1255 blocks314: cold=5bde hit1=hit2=c189
+- chars4012 cached1283 blocks321: cold=hit1=5bde **hit2=c189**
+- chars4014 cached1271 blocks318: cold=c189 hit1=hit2=5bde
+（其余 4002/4010 正常。）→ **不能只用 `ceil(frontier/4)%4==0` 解释**；同样 block 对齐/不同对齐都出现对/错；出错顺序 hit1/hit2 也可互换。`sweep` 是连续多 prompt 请求，T2 hit 的 prior 状态由前一个 T2 请求留下。
+
+### 2) eager 无 CUDA graph 也出现
+`diag_p3_pre_eager`（NO_CUBLAS + `--no-graph`）：
+P1 T1 cold/warm=4a66；P1 T2 cold/hit1/hit2 全=248b2d61（正常）；
+P3 T1 cold/warm=c189；P3 T2 cold=`efe5032c`，hit1=`efe5032c`（正确），**hit2=`5bdefff781`（错）**。
+→ **不是 CUDA graph capture/retired scratch pointer**；持久状态在 hit1 之后被更新，hit2 读到了不同值。仍同 source ckpt、host path、extra passes2/qsa rows2（与 §209 同 ckpt/同 path 一样）。
+
+### 3) 目前证据/候选
+- NO_CUBLAS 已排除 cuBLAS/custom path split 作为 P1/P4/P5 的根因；之后 residual 是**跨请求演化的未捕获状态**。
+- 同 checkpoint、同 restore 路径下 hit1 对/hit2 错或反之，说明至少一个 **cold prefill 不会完全覆盖、checkpoint 也不保存/恢复**的 per-(device,state_pool) 或 QSA 持久结构。候选：
+  1. `LoopPersistentScratch`（`text.cpp` 匿名命名空间 `loop_persistent_table`）的 anchor/mprev/work；虽然本次 suffix6 会写 rows0..5，但 decode/pass/多 prompt 的 scratch 行布局/异步顺序可能使某些 pass 读取未被本次 suffix 写到的旧行；
+  2. QSA stream 的 index auxiliary/direct-index 状态：local_qsa_stream 只保存 K/V host blocks + index planes，`QsaStreamRuntime::reset_replay_state` 只 reset K/V residency map；index 的其它 device 状态不在 checkpoint；
+  3. per-token cd/think flag 持久缓冲（当前 dual-coda text.cpp 路径中未找到显式 loop_cd_fill，但不能排除其它 loop/QSA per-token 状态）。
+- 还没能改 `text.cpp` 加 `NINFER_LOOP_ZERO_SCRATCH`：flashnext-loop 正在同一文件写 v3 per-target hooks（WIP 未 commit，预计 20-40 min）；等其 commit 后我在新 commit 上做 env-gated `loop_scratch_resize` 后 memset anchor/mprev/work（和可选 QSA index aux reset），验证 hit1/hit2 是否回到 cold。**本轮未声称修复**。
+- 建议同时做：在 `restore_local_loop_state` 之后（或 `run_layers` 入口）清除 per-pool scratch 的所有 rows=capacity（只清将用 tokens 不够，因为不确定布局）；但注意这会给每请求增加最多 `capacity*hd*3*4` 字节 memset（4k: ~120 MB，量级 ~ms；262k 时可能很大），需只在 loop mode/或按 token 窗口清。
+- T3 external tier/LMCache 仍 TODO（未测；需在 stability 的 payload + 双 coda T3 上用新 exe 复跑）。
