@@ -10169,3 +10169,52 @@ decode/kernel 工作。长上下文与本轮无关（262k smoke 在 `.temp/flash
 - **最终 15:33:09 exe（Q4Native-only WDDM gate）默认 q4native C4 再确认**：`diag_c4_final_1533_default.json` **43/43**，available[2]/max2（auto-fit cap2 保持），gov enabled=true/active=false、free~930MiB、无条件压力/shrink，T1[6:160]=71d0=stock、其他 T1全match，control-plane T2 `[1250,1250]`，T2 cold/warm/cache/mixed全PASS，无回归（reduced host env 两侧同，仅因外部 RAM）。
 - hold probe `diag_c4_wddm_hold_recapture`：t0 free517 → 1s free1558/shrink1 → active false by3s；之后持续 **1459–1584MiB > high1000**；T2 cold cached0→hit1267 同hash18e2；**long T2 2.905–2.927s =55.1 tok/s**（recapture前 eager 46.6，恢复约18%；同pool14952 gov-off graph-on基线66–67，仍差约18%）；T1 long76.8 vs gov-off103；短hit .485s。`matchedstock4` req#33 decode65.8/68.4 是短请求，long残余慢如实记录；无 WDDM paging/collapse。
 - 结论：runtime shrink 的 graph release 不再 one-way；repivot+recapture 后 graph 可继续服务 T2，长 decode 从46.6→55.1（恢复约18%，剩余 gap 来自更小pool/eager边界/短测波动，未宣称完全回到66–67）；startup auto-fit cap2 直接按新plan首次 capture，43/43。仍待非-loop q4native 场景/loop其它 T 的独立 recapture 测试；release 冻结未动。
+
+## 232. 2026-12-21 15:0x–15:4x iq3-grouped-prefill：Path B — Flash-Next IQ 专家 grouped prefill 专用核（env-gated 原型）实测 **负结果**；默认仍是更快的 token int8-MMA 路径
+
+**结论先行**：按 KERNEL_PLAN Path B 实现了 IQ2/IQ3 gate/up（mma16 f16 族）+ 新 K=640 down 核；正确性可用（权重解码逐位 = host；PPL −0.28%，非逐位），**但 4K prefill 比当前默认慢 ~9–15%**（median 1760 vs 1860 tok/s；同 exe no-env control 1930）。原因是 Flash-Next 的默认 token 路径本来就是 expert-grouped 的 int8-MMA（ledger 114/224/230，激活 int8 量化 + 权重 int8 codes），实测 gate_up 4.15 ms + down 2.20 ms / layer；新 f16 grouped 是 6.47 + 7.14 = 13.61 ms/layer（2.14×）。**保持默认关闭**（`NINFER_GGML_GROUPED_IQ` 未设 = 原路径，Qwen4-35B 未变）。
+
+### 232.0 输入：v6 artifact expert-bank 逐层 census（只读 header）
+- 48 层，`gate==up` format 恒成立；每层 3 个绑定格式（gate=up 一种 + down 一种），不是 7 种/层。
+- gate/up（48）：iq3_s 13、iq2_xs 10、iq2_s 10、iq2_xxs 9、iq3_xxs 6；down（48）：q2_0 30、iq4_nl 18。
+- 全 artifact 7 个 IQ/Q 格式：iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, q2_0, iq4_nl；10 种 (gate,down) 三元组。layer0=(iq2_xs,iq4_nl)、layer1=(iq2_xxs,q2_0)、layer2=(iq2_xs,iq4_nl)、layer3=(iq2_xxs,q2_0) …
+- 证据：`.temp/iq3_grouped/census_summary.txt`、`census_per_layer.json`（`census_summary.py`）。
+
+### 232.1 实现（仅 4 个源文件 + 本文档；新行为全部 env gate）
+- 新增 `src/ops/moe/ggml/ggml_iq_span.cuh`：`decode_span_iq<6..10>` + 5 个 type 的 32-value group 解码器；mma16 staging 的 span=64 values（2 groups）；表达式与 `decode_ggml_iq*` / `decode_iq*` 同序。
+- `ggml_grouped_prefill.cu`：`decode_block_span<TYPE>` 对 TYPE 6..10 走 `decode_span_iq`；`mma16_chain = mma16 || GT>=6` → IQ gate/up 固定 mma16 族（`MMA16_RT`/`RT64`/`RT32` 仍可切 schedule；`KQ_MMA` 明确排除 IQ）；新增 `down_mma16_iq_kernel<DT>`：K=640（不是 256 的倍数）改 64-value stage×10，DT=3（Q2_0，1 block/stage）或 4（IQ4_NL，2 blocks/stage），CTA=(expert,64 hidden cols/slice)，kRoutes=32/kMaxPass=8，f16 权重/激活 + f32 累加；`launch_typed` 的 down 用 `if constexpr (DT>=3)` 分支走新核；`grouped_prefill_supported` 仅当 `NINFER_GGML_GROUPED_IQ=1`（仍需外层 `NINFER_GGML_GROUPED=1`）才准入 IQ（gt 6..10、dt 3/4、intermediate%64==0）；`launch_grouped_prefill` 实例化 10 个 (GT,DT) 组合。Qwen4-35B 的 gt 0/1、dt 1/2 分支代码与 dispatch 未动。
+- `ggml_grouped_prefill.h` 注释更新；`tests/ops/test_ggml_block_decode.cu` 加 span 解码与 host 整 block 逐位比（真实 fixture 2 blocks × 5 types）。
+- 开关：`NINFER_GGML_GROUPED=1 NINFER_GGML_GROUPED_IQ=1`（性能臂另加 `NINFER_GGML_GROUPED_MMA16=1 NINFER_GGML_GROUPED_MMA16_RT=1`）；不设 `..._IQ` 时 `grouped_prefill_supported` 对 IQ 仍 false → 原 token fallback。
+
+### 232.2 正确性（同窗，bench_mutex；模型 v6，PPL ctx4096/stride2048/fp8/BUDGET15000）
+| arm | PPL overall | tsv sha |
+|---|---:|---|
+| baseline（旧 exe no env） | **58.444827519**（= 已知 58.4448，tsv 5b5c1085…） | 5b5c10854d47c256 |
+| IQ-RT（GROUPED+IQ+MMA16+RT） | **58.279575340**（−0.28%） | 60509d8b714c399e |
+| f32 token 参考（旧 exe，`NINFER_MOE_GATE_UP_MMA=0 NINFER_MOE_DOWN_MMA=0`） | **57.381077662** | 021795cb6b6ab9d0 |
+
+- 逐 token 的 token-logprob 差（3294 scored）：base↔IQ mean|Δ| 0.07983 / max 0.87594（>1e-2：2601）；IQ↔f32 0.08263 / 0.7373；base↔f32 0.08558 / 0.7553 → IQ 的 f16 口径与默认 int8 口径同一量级差、略靠近 f32 参考（PPL 也更低），**不是逐位相同**。
+- 4K prompt（4052 tok）greedy 24：baseline 与 IQ 前 10 个相同（760 1156 369 9859 728 310 328 316 11864 938），第 11 起分叉；baseline 尾部已退化成 938×5…，IQ 尾部 391 51308 78738 938 58071 78738 938 58071 938 938 938 938 1 471。→ 容忍度口径：结构/PPL 正常，token 不是逐位门。
+- 24-id anchor（“The capital of France is”, 57 prompt tokens）：`x.ne[1]>=64` 的门未到 → grouped 不触发；带 IQ env 仍与已知 24-id 完全一致（760 … 895）。该 anchor 不能验证 grouped。
+- 权重保真：span 解码器 vs host `decode_ggml_iq*` **逐位相同**——随机 256 blocks×5 types（各 65536 values）`test_iq_span.exe` 全 BIT-IDENTICAL；真实 fixture `ninfer_ggml_block_decode_test.exe` 5 types×512 values PASS（新增检查）。artifact 未改。
+- 口径解释：数值差来自 f16 权重/激活 + wmma f32 累加（与 Qwen4-35B MMA16 同一 f16 算术口径）；默认 token 路径是 int8 激活量化 + int8 MMA。权重未重打包，是 IQ 原始 bits 的解码后再 f16。
+
+### 232.3 性能（4K prompt，max-new 1，fp8 ctx8192，bench_mutex）
+| arm | 3 次 prefill tok/s | median |
+|---|---|---:|
+| 旧 exe no env（baseline） | 1810 / 1860 / 2060 | 1860 |
+| 新 exe no env（同树控制） | 2060 / 1700 / 1930 | 1930 |
+| 新 exe IQ-RT | 1780 / 1760 / 1670 | **1760** |
+
+单次 sweep（同一 exe）：IQ plain mma16 1600、RT 1750、RT32 1540、RT64 1010 → RT 最优但都 < baseline。**Path B 原型回退 ~9–15%（median；控制组同窗波动 ±10%）。**
+
+事件计时（同一 4K chunk，48 层平均，都是 cudaEvent）：
+- baseline 旧 exe + `NINFER_MOE_BLOCK_DEBUG=1` → `[moe-block]`：gate_up **4.150 ms**（min 2.716 / max 7.354），down **2.201 ms**（1.847 / 3.224），合计 **6.351 ms/layer**。
+- IQ-RT + `NINFER_MOE_PREFILL_TIME=1` → `[moe-time]`：gate_up **6.47 ms**（5.31/8.39），down **7.14 ms**（4.84/9.30），合计 **13.61 ms/layer**（2.14×）。
+- `NINFER_GGML_SKIP_DECODE=1`（诊断，输出 garbage）：gate_up 仍 5.75 ms → 解码只占 ~0.72 ms，**不是 decode-bound**；是 f16 wmma 调度/吞吐。
+- ffn split（旧 exe 同窗）：`[ffn] 32.0 ms/layer (route 17.3 | ensure 14.3 | mask 0.2 | shared 0.1)`，`route split wait 17.29 ms`。即专家 GEMM 6.35 ms 只占层 32 ms 的 ~20%；即使 GEMM 归零最多 ~20%。IQ-RT 带 `MOE_PREFILL_TIME` 的 `[ffn] 38.8 ms/layer (route 8.8 | ensure 14.2 | mask 15.6 | shared 0.2)` 含 probe 的每层同步，不可直接与 32.0 对比（仅用于核时拆分）。
+
+### 232.4 结论 / 下一步
+- KERNEL_PLAN Path B 的假设（“grouped 是 Flash-Next 缺的赢点”）**证伪**：默认 token 路径对 IQ 已经走 expert-grouped 的 int8-MMA item kernels（`gate_up_mma`/`down_mma`，ledger 114/224/230；激活 int8 量化、权重 int8 code 的 mma），而同形状下 f16 mma16 grouped 仅一半吞吐（4090 int8 2× fp16）且激活 f16 更贵。**不默认开启**，release 冻结未动。
+- 可选项（未做，需 lead/user 决定）：(a) 写 int8-MMA grouped 新核（复用 `decode_group_int8` / 量化 x 的算术，拼 route-inner 折叠）——工作量/不确定都大；(b) 保持现状；(c) Path A（flashnext-perf，另路）不受影响。
+- 证据：`.temp/iq3_grouped/`（`REPORT.md`, `s1..s9.json`, `logs/w*.log`, `logs/w3_old_blockdebug.log`, `logs/w3_iqrt_extime.log`, `logs/w5_iqrt_skipdecode.log`, `ppl_*`, `census_summary.txt`, `test_iq_span.cu`）；构建 `ninfer`,`ninfer-perplexity`,`ninfer_ggml_block_decode_test` exit 0；改的 4 文件 + 本文档。

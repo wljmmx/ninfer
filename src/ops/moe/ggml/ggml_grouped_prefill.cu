@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "core/ggml_dequant.h"
 #include "ops/linear/ggml/ggml_block_decode.cuh"
+#include "ops/moe/ggml/ggml_iq_span.cuh"
 #include "ops/common/cuda/memory.cuh"
 #include "ops/common/cuda/mma.cuh"
 #include "ops/common/cuda/pipeline.cuh"
@@ -182,6 +183,9 @@ __device__ __forceinline__ void decode_span_vec6k(const std::uint8_t* block, int
 // order as decode_block_f32, so the values are bit-identical; four threads share the row's work.
 template <int TYPE>
 __device__ __forceinline__ void decode_block_span(const std::uint8_t* block, int span, float* out) {
+    if constexpr (TYPE >= 6 && TYPE <= 10) {
+        decode_span_iq<TYPE>(block, span, out);
+    } else {
     if constexpr (TYPE == 0 || TYPE == 1) {
         if ((reinterpret_cast<std::uintptr_t>(block) & 15u) == 0) {
             if constexpr (TYPE == 0) {
@@ -263,6 +267,7 @@ __device__ __forceinline__ void decode_block_span(const std::uint8_t* block, int
                 out[l + 32] = d * float(std::int8_t(sc[is + 6])) * float(q4);
             }
         }
+    }
     }
 }
 
@@ -1566,6 +1571,134 @@ __global__ void down_mma16_kernel(const bf16* gated, ExpertBank bank_d, const st
 }
 
 // ------------------------------------------------------------------------------------------------
+// IQ down (audit 232): Flash-Next's down banks are Q2_0 (64-value blocks) or IQ4_NL (32-value blocks)
+// over the 640-value intermediate, a K that is not a multiple of the 256-value K-quant block the
+// generic down kernels step in (640 / 256 = 2.5). This kernel keeps the mma16 recipe but steps K in
+// 64-value stages (10 stages at I=640): one Q2_0 block, or two IQ4_NL blocks, per stage. CTA =
+// (expert, 64 hidden columns of one slice); eight warps = two route blocks x four column blocks and
+// up to kRtMaxPass passes of 32 route rows per weight decode, the down analogue of
+// gate_up_mma16_rt_kernel. The per-route K order is ascending stages, f32 accumulation, so the
+// numeric contract is the same f16 one the gate/up mma16 kernels use.
+template <int DT>
+__global__ void down_mma16_iq_kernel(const bf16* gated, ExpertBank bank_d,
+                                     const std::int32_t* order, const std::int32_t* offsets,
+                                     float* contrib, int intermediate, int top_k,
+                                     int slice_base, int slice_cols) {
+    using namespace nvcuda;
+    constexpr int kMaxPass = kRtMaxPass;
+    constexpr int kRoutes  = 2 * kMchunk;
+    constexpr int kCols    = 64;
+    constexpr int kStage   = 64;
+    constexpr int kStride  = kStage + 8;
+
+    extern __shared__ unsigned char smem[];
+    half* xs   = reinterpret_cast<half*>(smem);
+    half* wd16 = xs + kRoutes * kStride;
+    int* meta  = reinterpret_cast<int*>(wd16 + kCols * kStride);
+    int* rt    = meta;
+
+    const int expert  = blockIdx.x;
+    const int n0      = blockIdx.y * kCols;
+    const int begin   = offsets[expert];
+    const int end     = offsets[expert + 1];
+    const int warp    = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int rb      = warp >> 2;
+    const int cb      = warp & 3;
+    const int dn_bytes = bank_d.type_bytes;
+    const int stages  = intermediate / kStage;
+
+    for (int m0 = begin; m0 < end; m0 += kMaxPass * kRoutes) {
+        const int passes = min(kMaxPass, (end - m0 + kRoutes - 1) / kRoutes);
+        for (int i = threadIdx.x; i < kMaxPass * kRoutes; i += blockDim.x) {
+            const int p     = i / kRoutes;
+            const int r     = i - p * kRoutes;
+            const int index = m0 + p * kRoutes + r;
+            rt[i]           = index < end ? order[index] : 0;
+        }
+        __syncthreads();
+
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> c[kMaxPass];
+#pragma unroll
+        for (int p = 0; p < kMaxPass; ++p) { wmma::fill_fragment(c[p], 0.0f); }
+
+        for (int st = 0; st < stages; ++st) {
+            // One weight decode for every route pass of this super-pass: each thread takes one row
+            // of the 64-column tile and decodes its 64-value stage (DT==3: one Q2_0 block;
+            // DT==4: two IQ4_NL blocks, 36 B).
+            for (int idx = threadIdx.x; idx < kCols; idx += blockDim.x) {
+                const auto* src = expert_row(bank_d, expert, slice_base + n0 + idx) +
+                                  std::size_t(st) * std::size_t(dn_bytes) *
+                                      std::size_t(DT == 4 ? 2 : 1);
+                float v[kStage];
+                if constexpr (DT == 3) {
+                    decode_q2_0(src, v);
+                } else {
+                    decode_iq4_nl(src, v);
+                    decode_iq4_nl(src + 18, v + 32);
+                }
+                half* dst = wd16 + std::size_t(idx) * kStride;
+#pragma unroll
+                for (int i = 0; i < kStage; ++i) { dst[i] = __float2half(v[i]); }
+            }
+            __syncthreads();
+#pragma unroll
+            for (int p = 0; p < kMaxPass; ++p) {
+                if (p >= passes) { continue; }
+                const int base = m0 + p * kRoutes;
+                const int mc   = min(kRoutes, end - base);
+                {
+                    constexpr int kVec = kStage / 4;
+                    const int groups   = mc * kVec;
+                    for (int g = threadIdx.x; g < groups; g += blockDim.x) {
+                        const int r = g / kVec;
+                        const int q = g - r * kVec;
+                        const bf16* src =
+                            gated + std::size_t(rt[p * kRoutes + r]) * intermediate +
+                            std::size_t(st) * kStage + q * 4;
+                        const uint2 raw = *reinterpret_cast<const uint2*>(src);
+                        const std::uint32_t lo = common::bf16x2_bits_to_f16x2_bits(raw.x);
+                        const std::uint32_t hi = common::bf16x2_bits_to_f16x2_bits(raw.y);
+                        *reinterpret_cast<uint2*>(xs + std::size_t(r) * kStride + q * 4) =
+                            make_uint2(lo, hi);
+                    }
+                }
+                __syncthreads();
+
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> af;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> bf;
+                for (int kt = 0; kt < kStage / 16; ++kt) {
+                    wmma::load_matrix_sync(af, xs + std::size_t(rb) * 16 * kStride + kt * 16,
+                                           kStride);
+                    wmma::load_matrix_sync(bf, wd16 + std::size_t(cb) * 16 * kStride + kt * 16,
+                                           kStride);
+                    wmma::mma_sync(c[p], af, bf, c[p]);
+                }
+                __syncthreads();
+            }
+        }
+
+#pragma unroll
+        for (int p = 0; p < kMaxPass; ++p) {
+            if (p >= passes) { continue; }
+            const int base = m0 + p * kRoutes;
+            const int mc   = min(kRoutes, end - base);
+            float* tile    = reinterpret_cast<float*>(smem) + std::size_t(warp) * 256;
+            wmma::store_matrix_sync(tile, c[p], 16, wmma::mem_row_major);
+            __syncwarp();
+            for (int i = lane; i < 256; i += 32) {
+                const int r   = rb * 16 + i / 16;
+                const int col = cb * 16 + i % 16;
+                if (r >= mc) { continue; }
+                contrib[std::size_t(rt[p * kRoutes + r]) * slice_cols + n0 + col] = tile[i];
+            }
+            __syncthreads();
+        }
+    }
+    (void)top_k;
+}
+
+// ------------------------------------------------------------------------------------------------
 // Epilogue: sum the route contributions in route order and add (or write) into the residual.
 __global__ void down_reduce_kernel(const float* contrib, const float* coef, bf16* residual,
                                    int slice_cols, int top_k, int slice_base, int hidden,
@@ -1672,7 +1805,12 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
         const char* v = std::getenv("NINFER_GGML_GROUPED_MMA16_RT32");
         return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
     }();
-    const int gate_smem = mma16
+    // Audit 232: the IQ expert banks (GT 6..10) are admitted only by grouped_prefill_supported with
+    // NINFER_GGML_GROUPED_IQ=1; they always use the mma16 gate/up family (f16 weight/activation
+    // operands, f32 accumulation) so the schedule switch stays as it is for the K-quant families.
+    constexpr bool iq_gate = GT >= 6;
+    const bool mma16_chain = mma16 || iq_gate;
+    const int gate_smem = mma16_chain
                               ? (2 * kMchunk * (kBlock + 8) + 2 * 64 * (kBlock + 8)) *
                                         int(sizeof(half)) +
                                     (mma16_rt ? 2 * kRtMaxPass * kRtRoutes : 2 * kRtRoutes) *
@@ -1718,7 +1856,7 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
         gate_up_mma16_rt32_kernel<GT><<<grid, 128, kq_gate_up_rt32_smem_bytes<GT>(), stream>>>(
             xb, x_col_elems, banks.gate, banks.up, order, offsets, gated, hidden, intermediate,
             top_k);
-    } else if (kq_mma && intermediate % kKqCols == 0 && hidden % kBlock == 0) {
+    } else if (!iq_gate && kq_mma && intermediate % kKqCols == 0 && hidden % kBlock == 0) {
         static bool kq_attr = [] {
             (void)cudaFuncSetAttribute(
                 reinterpret_cast<const void*>(&gate_up_kq_mma_kernel<GT>),
@@ -1730,7 +1868,7 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
         gate_up_kq_mma_kernel<GT><<<grid, 256, kq_gate_up_smem_bytes<GT>(), stream>>>(
             xb, x_col_elems, banks.gate, banks.up, order, offsets, gated, hidden, intermediate,
             top_k);
-    } else if (mma16 && intermediate % 64 == 0 && hidden % kBlock == 0) {
+    } else if (mma16_chain && intermediate % 64 == 0 && hidden % kBlock == 0) {
         static bool mma16_attr = [] {
             (void)cudaFuncSetAttribute(
                 reinterpret_cast<const void*>(&gate_up_mma16_kernel<GT>),
@@ -1876,7 +2014,16 @@ void launch_typed(const Tensor& x, const ExpertBanks& banks, int hidden, int int
         const int slice_cols = std::min(kDownSlice, hidden - slice_base);
         const int tiles      = (slice_cols + kNtile - 1) / kNtile;
         (void)slice_tiles;
-        if (mma16 && slice_cols % 64 == 0) {
+        if constexpr (DT >= 3) {
+            // IQ down banks (audit 232): 64-value stages, one Q2_0 block or two IQ4_NL blocks.
+            const int mma_tiles = (slice_cols + 63) / 64;
+            const dim3 grid(experts, mma_tiles);
+            const int iq_smem = (2 * kMchunk + 64) * (64 + 8) * int(sizeof(half)) +
+                                kRtMaxPass * 2 * kMchunk * int(sizeof(int));
+            down_mma16_iq_kernel<DT><<<grid, 256, iq_smem, stream>>>(
+                gated, banks.down, order, offsets, contrib, intermediate, top_k, slice_base,
+                slice_cols);
+        } else if (mma16 && slice_cols % 64 == 0) {
             const int mma_tiles = slice_cols / 64;
             const dim3 grid(experts, mma_tiles);
             const int mma_smem = (2 * kMchunk * (kBlock + 8) + 64 * (kBlock + 8)) *
@@ -1944,9 +2091,21 @@ bool grouped_prefill_supported(const ExpertBanks& banks, int hidden, int interme
                                int top_k) {
     if (hidden % kBlock != 0 || intermediate % kNtile != 0) { return false; }
     const int gt = banks.gate.type;
-    if (gt != 0 && gt != 1) { return false; }
     if (banks.up.type != gt) { return false; }
     const int dt = banks.down.type;
+    // Audit 232: the Flash-Next IQ experts (gate/up IQ2_XXS..IQ3_S = 6..10, down Q2_0/IQ4_NL = 3/4)
+    // are a separate, env-gated admission: NINFER_GGML_GROUPED_IQ=1, still behind
+    // NINFER_GGML_GROUPED at the caller. Gate/up stage 256-value blocks (mma16 family) and the
+    // dedicated down kernel steps 64-value stages, so the geometry is checked here. The K-quant
+    // admission below is unchanged.
+    if (gt >= 6 && gt <= 10 && (dt == 3 || dt == 4)) {
+        static const bool iq_on = [] {
+            const char* v = std::getenv("NINFER_GGML_GROUPED_IQ");
+            return v != nullptr && *v != '\0' && std::strtol(v, nullptr, 10) != 0;
+        }();
+        return iq_on && intermediate % 64 == 0;
+    }
+    if (gt != 0 && gt != 1) { return false; }
     if (dt != 1 && dt != 2) { return false; }
     (void)experts;
     (void)top_k;
@@ -2145,6 +2304,32 @@ void prefill_stage_banks(ExpertBanks& banks, int experts, cudaStream_t stream) {
     }
     const int gt = banks.gate.type;
     const int dt = banks.down.type;
+    // Audit 232: Flash-Next IQ expert banks. Both down types pair with every gate type in the v6
+    // artifact, so the ten (gate, down) combinations are instantiated.
+#define NINFER_GROUPED_IQ_LAUNCH(G, D)                                                           \
+    launch_typed<G, D>(x, banks, hidden, intermediate, experts, top_k, mode, ids, coefficients, \
+                       out, workspace, stream)
+    if (gt >= 6 && gt <= 10 && (dt == 3 || dt == 4)) {
+        if (dt == 3) {
+            switch (gt) {
+            case 6: NINFER_GROUPED_IQ_LAUNCH(6, 3); break;
+            case 7: NINFER_GROUPED_IQ_LAUNCH(7, 3); break;
+            case 8: NINFER_GROUPED_IQ_LAUNCH(8, 3); break;
+            case 9: NINFER_GROUPED_IQ_LAUNCH(9, 3); break;
+            default: NINFER_GROUPED_IQ_LAUNCH(10, 3); break;
+            }
+        } else {
+            switch (gt) {
+            case 6: NINFER_GROUPED_IQ_LAUNCH(6, 4); break;
+            case 7: NINFER_GROUPED_IQ_LAUNCH(7, 4); break;
+            case 8: NINFER_GROUPED_IQ_LAUNCH(8, 4); break;
+            case 9: NINFER_GROUPED_IQ_LAUNCH(9, 4); break;
+            default: NINFER_GROUPED_IQ_LAUNCH(10, 4); break;
+            }
+        }
+        return;
+    }
+#undef NINFER_GROUPED_IQ_LAUNCH
     if (gt == 0 && dt == 1) {
         launch_typed<0, 1>(x, banks, hidden, intermediate, experts, top_k, mode, ids, coefficients,
                            out, workspace, stream);

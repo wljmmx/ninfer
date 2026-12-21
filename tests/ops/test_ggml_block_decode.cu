@@ -14,9 +14,11 @@
 #include "core/ggml_dequant.h"
 #include "core/ggml_dequant_fixture.h"
 #include "ops/linear/ggml/ggml_block_decode.cuh"
+#include "ops/moe/ggml/ggml_iq_span.cuh"
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -86,6 +88,25 @@ __global__ void decode_blocks(const std::uint8_t* blocks, int block_bytes, int b
     }
 }
 
+// Audit 232: the grouped-prefill mma16 staging decodes an IQ block as four 64-value spans
+// (decode_span_iq); concatenating them must reproduce the host whole-block decode bit for bit.
+__global__ void decode_iq_spans(const std::uint8_t* blocks, int block_bytes, int count, int type,
+                                float* out) {
+    const int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= count) { return; }
+    const std::uint8_t* src = blocks + std::size_t(index) * block_bytes;
+    float* dst              = out + std::size_t(index) * 256;
+    using namespace ninfer::ops::detail::ggml;
+    switch (type) {
+    case 6: for (int s = 0; s < 4; ++s) decode_span_iq<6>(src, s, dst + 64 * s); break;
+    case 7: for (int s = 0; s < 4; ++s) decode_span_iq<7>(src, s, dst + 64 * s); break;
+    case 8: for (int s = 0; s < 4; ++s) decode_span_iq<8>(src, s, dst + 64 * s); break;
+    case 9: for (int s = 0; s < 4; ++s) decode_span_iq<9>(src, s, dst + 64 * s); break;
+    case 10: for (int s = 0; s < 4; ++s) decode_span_iq<10>(src, s, dst + 64 * s); break;
+    default: break;
+    }
+}
+
 constexpr double kRelativeTolerance = 2e-6;
 constexpr double kAbsoluteFloor     = 1e-7;
 
@@ -151,6 +172,40 @@ int main() {
                          worst_relative);
         }
         std::printf("%-8s blocks=%zu elements=%zu\n", fixture.encoding, blocks, fixture.elements);
+
+        if (decoder->type >= 6 && decoder->type <= 10) {
+            values_on_device.fill(0);
+            const int span_threads = 32;
+            const int span_grid    = int((blocks + span_threads - 1) / span_threads);
+            decode_iq_spans<<<span_grid, span_threads, 0, stream>>>(
+                static_cast<const std::uint8_t*>(blocks_on_device.p), int(fixture.type_bytes),
+                int(blocks), decoder->type, static_cast<float*>(values_on_device.p));
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<float> spans(fixture.elements, 0.0f);
+            values_on_device.copy_to_host(spans.data(), spans.size() * sizeof(float));
+            context.synchronize();
+
+            std::size_t span_mismatches = 0;
+            for (std::size_t i = 0; i < spans.size(); ++i) {
+                std::uint32_t a, b;
+                std::memcpy(&a, &expected[i], 4);
+                std::memcpy(&b, &spans[i], 4);
+                if (a != b) {
+                    if (span_mismatches < 4) {
+                        std::fprintf(stderr, "      span element %zu: %.9g vs host %.9g\n", i,
+                                     spans[i], expected[i]);
+                    }
+                    ++span_mismatches;
+                }
+            }
+            check(span_mismatches == 0, fixture.encoding,
+                  "span decode disagrees bitwise with the Host block decode");
+            if (span_mismatches == 0) {
+                std::printf("%-8s span decode bit-identical (%zu values)\n", fixture.encoding,
+                            spans.size());
+            }
+        }
     }
 
     if (failures != 0) {

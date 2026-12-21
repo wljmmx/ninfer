@@ -24,6 +24,10 @@ namespace ninfer::ops::detail::ggml {
 
 // True when these banks carry encodings the grouped kernels implement (Q4_K/Q5_K gate and up,
 // Q5_K/Q6_K down) and every row width is a multiple of the 256-value block.
+// Audit 232: with NINFER_GGML_GROUPED_IQ=1 the Flash-Next IQ expert banks are admitted as well -
+// gate/up IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S (256-value blocks, mma16 family) and down Q2_0 /
+// IQ4_NL (64-value stages in down_mma16_iq_kernel, I=640 is not a multiple of the 256 block).
+// The gate is off by default, so the K-quant families' behaviour is unchanged.
 [[nodiscard]] bool grouped_prefill_supported(const ExpertBanks& banks, int hidden,
                                              int intermediate, int experts, int top_k);
 
