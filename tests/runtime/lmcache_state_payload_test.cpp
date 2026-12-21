@@ -243,8 +243,42 @@ int main() {
         bad_magic[0] = std::byte{0};
         expect(!decode_sidecar(bad_magic).has_value(), "a wrong sidecar magic is refused");
         auto bad_version = blob;
-        bad_version[4] = std::byte{2};
+        bad_version[4] = std::byte{3};
         expect(!decode_sidecar(bad_version).has_value(), "a wrong sidecar version is refused");
+        {
+            CheckpointSidecar loop = in;
+            loop.loop_passes = 1;
+            loop.loop_qsa_passes = 2;
+            loop.loop_base_slots = 2;
+            loop.loop_qsa_blocks = 3;
+            loop.loop_qsa_tail_one = 2;
+            loop.loop_kv.assign(4, std::byte{0x26});
+            loop.loop_state_images.assign(8, std::byte{0x27});
+            loop.loop_qsa_tails.assign(2, std::byte{0x28});
+            loop.loop_qsa_stream_kv.assign(10, std::byte{0x29});
+            loop.loop_qsa_stream_index.assign(4, std::byte{0x2a});
+            const auto loop_blob = encode_sidecar(loop);
+            const auto loop_out = decode_sidecar(loop_blob);
+            expect(loop_out.has_value() && loop_out->loop_passes == 1 &&
+                       loop_out->loop_qsa_passes == 2 && loop_out->loop_base_slots == 2 &&
+                       loop_out->loop_qsa_blocks == 3 && loop_out->loop_qsa_tail_one == 2 &&
+                       loop_out->loop_kv == loop.loop_kv &&
+                       loop_out->loop_state_images == loop.loop_state_images &&
+                       loop_out->loop_qsa_tails == loop.loop_qsa_tails &&
+                       loop_out->loop_qsa_stream_kv == loop.loop_qsa_stream_kv &&
+                       loop_out->loop_qsa_stream_index == loop.loop_qsa_stream_index,
+                   "loop sidecar fields survive version-2 roundtrip");
+        }
+        {
+            // A version-1 blob (80-byte header, no loop fields) still decodes; older records from
+            // the previous build must stay usable for T=1.
+            auto v1 = blob;
+            v1[4] = std::byte{1};
+            v1.erase(v1.begin() + 80, v1.begin() + static_cast<std::ptrdiff_t>(kSidecarHeaderBytes));
+            const auto old = decode_sidecar(v1);
+            expect(old.has_value() && old->loop_passes == 0 && old->ple_history == in.ple_history,
+                   "a version-1 sidecar decodes with no loop fields");
+        }
         auto bad_flags = blob;
         bad_flags[24] = std::byte{4};
         expect(!decode_sidecar(bad_flags).has_value(), "unknown PLE flags are refused");

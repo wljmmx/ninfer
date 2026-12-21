@@ -98,6 +98,116 @@ std::optional<CheckpointExport> ProgramImpl::export_checkpoint(CheckpointHandle 
         if (!copied) { return std::nullopt; }  // no replica at all: refuse rather than emit a hole
         out.epochs.push_back(text_kv_pages->content_epoch(page));
     }
+    // Loop adapter (T>=2): pass>=1 KV runs live in KVHistory::loop_passes. Export their pages with
+    // the same page geometry as the main run; the loop sidecars (all-pass streamed rows, pass>=1
+    // StateImages + extra QSA tails) travel as the same shared objects the local checkpoint holds.
+    if (record.kv && !record.kv->loop_passes.empty()) {
+        const auto export_run =
+            [&](KVAddressSpaceHandle run) -> std::optional<std::vector<std::byte>> {
+            if (!text_kv_addresses->valid(run) || text_kv_addresses->page_count(run) != pages) {
+                return std::nullopt;
+            }
+            std::vector<std::byte> bytes(stride * static_cast<std::size_t>(pages));
+            for (std::uint32_t index = 0; index < pages; ++index) {
+                const LogicalKVPageHandle page = text_kv_addresses->logical_page(run, index);
+                std::byte* slot = bytes.data() + static_cast<std::size_t>(index) * stride;
+                if (text_kv_pages->host_resident(page)) {
+                    const auto view = host_kv_extents->page_view(*text_kv_pages, page);
+                    if (!view || !view->valid() || view->page_count() != 1 ||
+                        view->layout().page_stride != stride) {
+                        return std::nullopt;
+                    }
+                    std::memcpy(slot, view->data(), stride);
+                } else if (text_kv_pages->device_resident(page)) {
+                    const std::array<LogicalKVPageHandle, 1> one{page};
+                    const std::array<DeviceKVPageHandle, 1> device_page{text_kv_pages->physical(page)};
+                    auto reservation = host_kv_extents->prepare(*text_kv_pages, one);
+                    if (!reservation) { return std::nullopt; }
+                    const auto host = host_kv_extents->writable_view(*reservation);
+                    (void)text_kv_pages->physical_pool().copy_to_host(
+                        std::span<const DeviceKVPageHandle>(device_page), host,
+                        device.transfer_stream);
+                    if (cudaStreamSynchronize(device.transfer_stream) != cudaSuccess) {
+                        host_kv_extents->abort(*reservation);
+                        return std::nullopt;
+                    }
+                    std::memcpy(slot, host.data(), stride);
+                    host_kv_extents->abort(*reservation);
+                } else if (text_kv_pages->spilled(page)) {
+                    const auto replica = text_kv_pages->host_replica(page);
+                    KVSpillFile* file  = host_kv_extents->spill_file();
+                    if (!file || !replica.spill_slot.has_value() ||
+                        file->extent_bytes() != stride) {
+                        return std::nullopt;
+                    }
+                    file->read(*replica.spill_slot, std::span<std::byte>(slot, stride));
+                } else {
+                    return std::nullopt;
+                }
+            }
+            return bytes;
+        };
+        out.loop_kv_bytes.reserve(record.kv->loop_passes.size());
+        for (const auto run : record.kv->loop_passes) {
+            auto bytes = export_run(run);
+            if (!bytes) {
+                out.loop_kv_bytes.clear();
+                return std::nullopt;
+            }
+            out.loop_kv_bytes.push_back(std::move(*bytes));
+        }
+        out.qsa_stream_rows = record.local_qsa_stream;
+        out.loop_state      = record.local_loop_state;
+        if (std::getenv("NINFER_TIER_HASH_PROBE") != nullptr) {
+            std::uint64_t kv_hash = 1469598103934665603ULL;
+            for (const auto& run : out.loop_kv_bytes) {
+                for (const auto byte : run) {
+                    kv_hash ^= static_cast<unsigned char>(byte);
+                    kv_hash *= 1099511628211ULL;
+                }
+            }
+            std::uint64_t state_hash = 1469598103934665603ULL, tail_hash = 1469598103934665603ULL;
+            std::uint64_t skv_hash = 1469598103934665603ULL, sidx_hash = 1469598103934665603ULL;
+            if (out.loop_state) {
+                for (const auto& image : out.loop_state->passes) {
+                    for (const auto byte : image) {
+                        state_hash ^= static_cast<unsigned char>(byte);
+                        state_hash *= 1099511628211ULL;
+                    }
+                }
+                for (const auto& tail : out.loop_state->qsa_tails) {
+                    for (const auto byte : tail) {
+                        tail_hash ^= static_cast<unsigned char>(byte);
+                        tail_hash *= 1099511628211ULL;
+                    }
+                }
+            }
+            if (out.qsa_stream_rows) {
+                for (const auto& row : out.qsa_stream_rows->kv) {
+                    for (const auto byte : row) {
+                        skv_hash ^= static_cast<unsigned char>(byte);
+                        skv_hash *= 1099511628211ULL;
+                    }
+                }
+                for (const auto& row : out.qsa_stream_rows->index) {
+                    for (const auto byte : row) {
+                        sidx_hash ^= static_cast<unsigned char>(byte);
+                        sidx_hash *= 1099511628211ULL;
+                    }
+                }
+            }
+            std::fprintf(stderr,
+                         "[tier-loop-hash] export frontier=%u passes=%zu kv=%016llx state=%016llx "
+                         "tails=%016llx skv=%016llx sidx=%016llx\n",
+                         record.frontier, out.loop_kv_bytes.size(),
+                         static_cast<unsigned long long>(kv_hash),
+                         static_cast<unsigned long long>(state_hash),
+                         static_cast<unsigned long long>(tail_hash),
+                         static_cast<unsigned long long>(skv_hash),
+                         static_cast<unsigned long long>(sidx_hash));
+            std::fflush(stderr);
+        }
+    }
     // QSA's page-major index planes live in their own tensors (not in the page payload). Export
     // them in the same logical page order when every page still has a Device replica to read from.
     // A page without one leaves the qsa_index empty: the tier reader then declines the payload.

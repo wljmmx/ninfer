@@ -3,6 +3,7 @@
 #include "core/lmcache_sidecar.h"
 #include "core/prefetch.h"
 #include "models/common/ple.h"
+#include "models/common/text_arch/program/storage/loop_checkpoint_sidecar.h"
 #include "runtime/contract/resources.h"
 #include "runtime/engine/context_cache/context_cost.h"
 #include "runtime/engine/context_cache/joint_planning.h"
@@ -278,11 +279,16 @@ public:
     // the local pool has nothing; a miss, a malformed payload or an import that the layout refuses
     // all mean the same thing to the caller -- prefill as before.
     [[nodiscard]] std::optional<SourceChoice> restore_from_cache(Program& program, const Base& base) {
-        // Loop A: local checkpoints carry per-pass KV/streamed-QSA rows; external LMCache byte
-        // records still carry pass 0 only. A T>=2 request therefore never restores an external
-        // checkpoint (safe miss, cold prefill); its local checkpoints remain reusable.
+        // Loop A: external LMCache byte records carry the loop pass>=1 sidecars (LoopState blob
+        // in the version-2 sidecar) only when NINFER_TIER_PLE=1 is on. Env off keeps the measured
+        // safe miss for T>=2 (cold prefill); its local checkpoints remain reusable.
         if (base.loop_key() >= 2) {
-            return std::nullopt;
+            // Same gate as tier_ple_payload_enabled() in the tier header; read here directly to
+            // avoid pulling tier_source.h (which uses StateImageHandle) into this header.
+            const char* tier_ple = std::getenv("NINFER_TIER_PLE");
+            if (tier_ple == nullptr || *tier_ple == '\0' || std::strcmp(tier_ple, "0") == 0) {
+                return std::nullopt;
+            }
         }
         const auto tokens = base.prompt_tokens();
         if (tokens.empty()) { return std::nullopt; }
@@ -407,6 +413,88 @@ public:
                 ple->valid   = true;
                 state_side.ple = std::move(ple);
             }
+        }
+        // Loop adapter (T>=2): the version-2 sidecar carries pass>=1 KV runs, extra StateImage
+        // bytes, extra QSA tails and the all-pass streamed-QSA rows. T=1 records must not carry
+        // them (a loop payload must never alias a T1 hit); T>=2 records must have them.
+        if (base.loop_key() >= 2) {
+            if (!sidecar || sidecar->loop_passes == 0) {
+                std::fprintf(stderr,
+                             "[lmcache] restore declined: loop T>=2 record carries no loop sidecar\n");
+                std::fflush(stderr);
+                return std::nullopt;
+            }
+            const std::size_t loop_passes = sidecar->loop_passes;
+            const std::size_t kv_stride =
+                static_cast<std::size_t>(kv.page_bytes) * kv.page_count;
+            if (kv_stride == 0 || sidecar->loop_kv.size() != loop_passes * kv_stride ||
+                sidecar->loop_state_images.size() % loop_passes != 0 ||
+                sidecar->loop_qsa_tails.size() != loop_passes * sidecar->loop_qsa_tail_one) {
+                std::fprintf(stderr,
+                             "[lmcache] restore declined: loop sidecar sizes do not match the "
+                             "record (passes=%zu kv=%zu state=%zu tails=%zu one=%u)\n",
+                             loop_passes, sidecar->loop_kv.size(),
+                             sidecar->loop_state_images.size(), sidecar->loop_qsa_tails.size(),
+                             sidecar->loop_qsa_tail_one);
+                std::fflush(stderr);
+                return std::nullopt;
+            }
+            kv.loop_kv_bytes.resize(loop_passes);
+            for (std::size_t pass = 0; pass < loop_passes; ++pass) {
+                const auto* begin = sidecar->loop_kv.data() + pass * kv_stride;
+                kv.loop_kv_bytes[pass].assign(begin, begin + kv_stride);
+            }
+            auto loop_state =
+                std::make_shared<ninfer::models::text_arch::detail::LoopStateSidecar>();
+            loop_state->base_slots = sidecar->loop_base_slots;
+            loop_state->passes.resize(loop_passes);
+            loop_state->qsa_tails.resize(loop_passes);
+            const std::size_t image_stride = sidecar->loop_state_images.size() / loop_passes;
+            for (std::size_t pass = 0; pass < loop_passes; ++pass) {
+                const auto* image = sidecar->loop_state_images.data() + pass * image_stride;
+                loop_state->passes[pass].assign(image, image + image_stride);
+                const auto* tail =
+                    sidecar->loop_qsa_tails.data() + pass * sidecar->loop_qsa_tail_one;
+                loop_state->qsa_tails[pass].assign(
+                    tail, tail + sidecar->loop_qsa_tail_one);
+            }
+            kv.loop_state = std::move(loop_state);
+            if (sidecar->loop_qsa_passes != 0) {
+                if (sidecar->loop_qsa_passes != loop_passes + 1U ||
+                    sidecar->loop_qsa_stream_kv.size() % sidecar->loop_qsa_passes != 0 ||
+                    sidecar->loop_qsa_stream_index.size() % sidecar->loop_qsa_passes != 0 ||
+                    sidecar->loop_qsa_blocks == 0) {
+                    std::fprintf(stderr,
+                                 "[lmcache] restore declined: loop streamed-QSA sidecar is "
+                                 "incomplete\n");
+                    std::fflush(stderr);
+                    return std::nullopt;
+                }
+                auto rows = std::make_shared<
+                    ninfer::models::text_arch::detail::LoopQsaStreamSidecar>();
+                rows->blocks = sidecar->loop_qsa_blocks;
+                rows->kv.resize(sidecar->loop_qsa_passes);
+                rows->index.resize(sidecar->loop_qsa_passes);
+                const std::size_t kv_each =
+                    sidecar->loop_qsa_stream_kv.size() / sidecar->loop_qsa_passes;
+                const std::size_t index_each =
+                    sidecar->loop_qsa_stream_index.size() / sidecar->loop_qsa_passes;
+                for (std::uint32_t pass = 0; pass < sidecar->loop_qsa_passes; ++pass) {
+                    const auto* kbegin = sidecar->loop_qsa_stream_kv.data() + pass * kv_each;
+                    rows->kv[pass].assign(kbegin, kbegin + kv_each);
+                    const auto* ibegin = sidecar->loop_qsa_stream_index.data() + pass * index_each;
+                    rows->index[pass].assign(ibegin, ibegin + index_each);
+                }
+                kv.qsa_stream_rows = std::move(rows);
+            }
+        } else if (sidecar && (sidecar->loop_passes != 0 || !sidecar->loop_kv.empty() ||
+                               sidecar->loop_state_images.size() != 0 ||
+                               sidecar->loop_qsa_tails.size() != 0 ||
+                               sidecar->loop_qsa_stream_kv.size() != 0)) {
+            std::fprintf(stderr,
+                         "[lmcache] restore declined: loop sidecar on a T=1 request\n");
+            std::fflush(stderr);
+            return std::nullopt;
         }
 
         std::string error;
@@ -661,6 +749,40 @@ public:
             sc.qsa_stream_index       = kv->qsa_stream_index;
             sc.qsa_stream_blocks      = kv->qsa_stream_blocks;
             sc.qsa_stream_source_row  = kv->qsa_stream_source_row;
+            // Loop adapter (T>=2): pass>=1 KV page runs, extra StateImage bytes + QSA tails, and
+            // the all-pass streamed-QSA rows. Same information the tier's LoopState span carries.
+            if (!kv->loop_kv_bytes.empty() && kv->loop_state) {
+                const std::size_t passes = kv->loop_kv_bytes.size();
+                sc.loop_passes     = static_cast<std::uint32_t>(passes);
+                sc.loop_base_slots = static_cast<std::uint32_t>(kv->loop_state->base_slots);
+                sc.loop_qsa_tail_one = kv->loop_state->qsa_tails.empty()
+                                           ? 0U
+                                           : static_cast<std::uint32_t>(
+                                                 kv->loop_state->qsa_tails.front().size());
+                for (const auto& run : kv->loop_kv_bytes) {
+                    sc.loop_kv.insert(sc.loop_kv.end(), run.begin(), run.end());
+                }
+                for (const auto& image : kv->loop_state->passes) {
+                    sc.loop_state_images.insert(sc.loop_state_images.end(), image.begin(),
+                                                image.end());
+                }
+                for (const auto& tail : kv->loop_state->qsa_tails) {
+                    sc.loop_qsa_tails.insert(sc.loop_qsa_tails.end(), tail.begin(), tail.end());
+                }
+                if (kv->qsa_stream_rows) {
+                    sc.loop_qsa_passes =
+                        static_cast<std::uint32_t>(kv->qsa_stream_rows->kv.size());
+                    sc.loop_qsa_blocks = kv->qsa_stream_rows->blocks;
+                    for (const auto& row : kv->qsa_stream_rows->kv) {
+                        sc.loop_qsa_stream_kv.insert(sc.loop_qsa_stream_kv.end(), row.begin(),
+                                                     row.end());
+                    }
+                    for (const auto& row : kv->qsa_stream_rows->index) {
+                        sc.loop_qsa_stream_index.insert(sc.loop_qsa_stream_index.end(), row.begin(),
+                                                       row.end());
+                    }
+                }
+            }
             // A finish-time export of a streamed-QSA checkpoint has no row bound any more (the
             // request's KV address was released), so its stream blocks cannot be exported. Storing
             // that record would overwrite the capture record at the same key with a sidecar-less

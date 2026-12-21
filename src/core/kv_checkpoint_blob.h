@@ -55,6 +55,9 @@ enum class CheckpointSpanTag : std::uint32_t {
     // Optional streamed-QSA checkpoint state: one table row's 4-token host K/V blocks + index
     // planes for ceil(frontier/4) blocks. Additive; only streamed caches write/require it.
     QsaStream  = 6,
+    // Optional loop-adapter state (T>=2): pass>=1 KV page runs, pass>=1 StateImages + extra QSA
+    // tails, and the all-pass streamed-QSA rows. Additive; only loop checkpoints write it.
+    LoopState  = 7,
 };
 
 struct CheckpointSpan {

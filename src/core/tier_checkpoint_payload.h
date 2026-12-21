@@ -69,6 +69,26 @@ struct TierQsaStreamPayload {
     std::vector<std::byte> index;
 };
 
+// Loop-adapter checkpoint state (T>=2). The main run carries pass 0 only; this optional payload
+// carries everything the loop capture keeps besides it, in `passes` = T-1 extra passes:
+//   * kv: pass>=1 KV page runs, pass-major, page_bytes*page_count per pass (same as the main run);
+//   * state_images: pass>=1 StateImage bytes (image_bytes per pass, index 0 = pass 1);
+//   * qsa_tails: pass>=1 per-slot QSA tails (qsa_tail_one bytes per pass);
+//   * qsa_stream_kv / qsa_stream_index: LoopQsaStreamSidecar rows for ALL qsa_passes (T) passes,
+//     pass-major (index 0 = pass 0), qsa_blocks blocks per pass.
+struct TierLoopPayload {
+    std::uint32_t passes      = 0; // T-1
+    std::uint32_t qsa_passes  = 0; // T when qsa_stream rows are present, else 0
+    std::uint32_t base_slots  = 0; // LoopStateSidecar.base_slots (validation)
+    std::uint32_t qsa_blocks  = 0;
+    std::uint32_t qsa_tail_one = 0; // bytes per pass tail (constant per model)
+    std::vector<std::byte> kv;
+    std::vector<std::byte> state_images;
+    std::vector<std::byte> qsa_tails;
+    std::vector<std::byte> qsa_stream_kv;
+    std::vector<std::byte> qsa_stream_index;
+};
+
 // One checkpoint as the tier stores it: the KV run plus the recurrent state it was captured with.
 // Field names mirror CheckpointExport / CheckpointStateExport so the adapter is a copy, not a
 // translation, and a field added on either side shows up as a compile error rather than as a zero.
@@ -103,6 +123,11 @@ struct TierCheckpointPayload {
     // Optional sixth span (streamed QSA only). 32-byte header:
     // [u32 blocks][u32 source_row][u32 0][u32 0][u64 kv_bytes][u64 index_bytes] + kv + index.
     std::optional<TierQsaStreamPayload> qsa_stream;
+    // Optional seventh span (loop adapter T>=2). 64-byte header:
+    // [u32 passes][u32 qsa_passes][u32 base_slots][u32 qsa_blocks][u32 qsa_tail_one][u32 0]
+    // [u64 kv_bytes][u64 state_bytes][u64 tail_bytes][u64 stream_kv_bytes][u64 stream_index_bytes]
+    // + kv + state images + qsa tails + stream kv + stream index.
+    std::optional<TierLoopPayload> loop_state;
 };
 
 // 8 (image_bytes) + 8 * 4 (layers, five shape ints, the dflash flag, valid_tokens).
@@ -195,7 +220,46 @@ encode_tier_checkpoint(const TierCheckpointPayload& payload) {
         qsa_stream.insert(qsa_stream.end(), stream.index.begin(), stream.index.end());
     }
 
-    const CheckpointSpan spans[6] = {
+    std::vector<std::byte> loop_span;
+    if (payload.loop_state) {
+        const auto& loop = *payload.loop_state;
+        const std::size_t pass_kv_bytes =
+            static_cast<std::size_t>(payload.page_bytes) * payload.page_count;
+        if (loop.passes == 0 || loop.kv.size() != loop.passes * pass_kv_bytes ||
+            loop.state_images.size() != loop.passes * payload.image_bytes ||
+            loop.qsa_tails.size() != loop.passes * loop.qsa_tail_one) {
+            return {};
+        }
+        if (loop.qsa_passes != 0) {
+            if (loop.qsa_passes != loop.passes + 1U ||
+                loop.qsa_stream_kv.size() % loop.qsa_passes != 0 ||
+                loop.qsa_stream_index.size() % loop.qsa_passes != 0) {
+                return {};
+            }
+        } else if (!loop.qsa_stream_kv.empty() || !loop.qsa_stream_index.empty()) {
+            return {};
+        }
+        loop_span.reserve(64 + loop.kv.size() + loop.state_images.size() + loop.qsa_tails.size() +
+                          loop.qsa_stream_kv.size() + loop.qsa_stream_index.size());
+        detail::put_u32(loop_span, loop.passes);
+        detail::put_u32(loop_span, loop.qsa_passes);
+        detail::put_u32(loop_span, loop.base_slots);
+        detail::put_u32(loop_span, loop.qsa_blocks);
+        detail::put_u32(loop_span, loop.qsa_tail_one);
+        detail::put_u32(loop_span, 0U);
+        detail::put_u64(loop_span, static_cast<std::uint64_t>(loop.kv.size()));
+        detail::put_u64(loop_span, static_cast<std::uint64_t>(loop.state_images.size()));
+        detail::put_u64(loop_span, static_cast<std::uint64_t>(loop.qsa_tails.size()));
+        detail::put_u64(loop_span, static_cast<std::uint64_t>(loop.qsa_stream_kv.size()));
+        detail::put_u64(loop_span, static_cast<std::uint64_t>(loop.qsa_stream_index.size()));
+        loop_span.insert(loop_span.end(), loop.kv.begin(), loop.kv.end());
+        loop_span.insert(loop_span.end(), loop.state_images.begin(), loop.state_images.end());
+        loop_span.insert(loop_span.end(), loop.qsa_tails.begin(), loop.qsa_tails.end());
+        loop_span.insert(loop_span.end(), loop.qsa_stream_kv.begin(), loop.qsa_stream_kv.end());
+        loop_span.insert(loop_span.end(), loop.qsa_stream_index.begin(), loop.qsa_stream_index.end());
+    }
+
+    const CheckpointSpan spans[7] = {
         CheckpointSpan{CheckpointSpanTag::KvPages,
                        std::span<const std::byte>(payload.kv.data(), payload.kv.size()),
                        static_cast<std::uint32_t>(payload.page_bytes), payload.page_count},
@@ -209,15 +273,18 @@ encode_tier_checkpoint(const TierCheckpointPayload& payload) {
                        std::span<const std::byte>(qsa_index.data(), qsa_index.size()), 0, 0},
         CheckpointSpan{CheckpointSpanTag::QsaStream,
                        std::span<const std::byte>(qsa_stream.data(), qsa_stream.size()), 0, 0},
+        CheckpointSpan{CheckpointSpanTag::LoopState,
+                       std::span<const std::byte>(loop_span.data(), loop_span.size()), 0, 0},
     };
     // Keep the fixed order and close the gap when one optional span is absent.
-    std::array<CheckpointSpan, 6> ordered{spans[0], spans[1], spans[2], spans[3], spans[4],
-                                          spans[5]};
+    std::array<CheckpointSpan, 7> ordered{spans[0], spans[1], spans[2], spans[3], spans[4],
+                                          spans[5], spans[6]};
     std::size_t count = 2;
     if (payload.ple) { ordered[count++] = spans[2]; }
     if (payload.qsa_tail) { ordered[count++] = spans[3]; }
     if (payload.qsa_index) { ordered[count++] = spans[4]; }
     if (payload.qsa_stream) { ordered[count++] = spans[5]; }
+    if (payload.loop_state) { ordered[count++] = spans[6]; }
     return encode_checkpoint(payload.frontier,
                              std::span<const CheckpointSpan>(ordered.data(), count));
 }
@@ -225,13 +292,14 @@ encode_tier_checkpoint(const TierCheckpointPayload& payload) {
 [[nodiscard]] inline std::optional<TierCheckpointPayload>
 decode_tier_checkpoint(std::span<const std::byte> blob) {
     const auto view = decode_checkpoint(blob);
-    if (!view || view->spans.size() < 2 || view->spans.size() > 6) { return std::nullopt; }
+    if (!view || view->spans.size() < 2 || view->spans.size() > 7) { return std::nullopt; }
     const CheckpointSpan* kv         = nullptr;
     const CheckpointSpan* state      = nullptr;
     const CheckpointSpan* ple        = nullptr;
     const CheckpointSpan* qsa        = nullptr;
     const CheckpointSpan* qsa_index  = nullptr;
     const CheckpointSpan* qsa_stream = nullptr;
+    const CheckpointSpan* loop       = nullptr;
     for (const auto& span : view->spans) {
         if (span.tag == CheckpointSpanTag::KvPages) {
             if (kv != nullptr) { return std::nullopt; }
@@ -251,6 +319,9 @@ decode_tier_checkpoint(std::span<const std::byte> blob) {
         } else if (span.tag == CheckpointSpanTag::QsaStream) {
             if (qsa_stream != nullptr) { return std::nullopt; }
             qsa_stream = &span;
+        } else if (span.tag == CheckpointSpanTag::LoopState) {
+            if (loop != nullptr) { return std::nullopt; }
+            loop = &span;
         } else {
             // An unknown span is not something a reader can safely ignore: it is part of the
             // content digest and its bytes are already validated, but its meaning is not.
@@ -368,6 +439,60 @@ decode_tier_checkpoint(std::span<const std::byte> blob) {
                                 static_cast<std::ptrdiff_t>(kv_bytes),
                             qsa_stream->bytes.end());
         out.qsa_stream = std::move(stream);
+    }
+    if (loop != nullptr) {
+        if (loop->bytes.size() < 64) { return std::nullopt; }
+        const auto* lh = loop->bytes.data();
+        TierLoopPayload lp;
+        lp.passes       = detail::get_u32(lh + 0);
+        lp.qsa_passes   = detail::get_u32(lh + 4);
+        lp.base_slots   = detail::get_u32(lh + 8);
+        lp.qsa_blocks   = detail::get_u32(lh + 12);
+        lp.qsa_tail_one = detail::get_u32(lh + 16);
+        if (detail::get_u32(lh + 20) != 0U) { return std::nullopt; }
+        const auto kv_bytes    = detail::get_u64(lh + 24);
+        const auto state_bytes = detail::get_u64(lh + 32);
+        const auto tail_bytes  = detail::get_u64(lh + 40);
+        const auto skv_bytes   = detail::get_u64(lh + 48);
+        const auto sidx_bytes  = detail::get_u64(lh + 56);
+        if (lp.passes == 0 || kv_bytes != static_cast<std::uint64_t>(lp.passes) * out.page_bytes *
+                                               out.page_count ||
+            state_bytes != static_cast<std::uint64_t>(lp.passes) * out.image_bytes ||
+            tail_bytes != static_cast<std::uint64_t>(lp.passes) * lp.qsa_tail_one) {
+            return std::nullopt;
+        }
+        if (lp.qsa_passes != 0 &&
+            (lp.qsa_passes != lp.passes + 1U || skv_bytes % lp.qsa_passes != 0 ||
+             sidx_bytes % lp.qsa_passes != 0)) {
+            return std::nullopt;
+        }
+        if (lp.qsa_passes == 0 && (skv_bytes != 0 || sidx_bytes != 0)) { return std::nullopt; }
+        if (lp.qsa_passes != 0 && lp.qsa_blocks == 0) { return std::nullopt; }
+        if (kv_bytes + state_bytes > loop->bytes.size() - 64 ||
+            tail_bytes > loop->bytes.size() - 64 - (kv_bytes + state_bytes) ||
+            skv_bytes > loop->bytes.size() - 64 - (kv_bytes + state_bytes + tail_bytes) ||
+            sidx_bytes > loop->bytes.size() - 64 - (kv_bytes + state_bytes + tail_bytes + skv_bytes) ||
+            kv_bytes + state_bytes + tail_bytes + skv_bytes + sidx_bytes !=
+                loop->bytes.size() - 64) {
+            return std::nullopt;
+        }
+        std::span<const std::byte> rest = loop->bytes.subspan(64);
+        const auto take = [&rest](std::uint64_t bytes) {
+            auto part = rest.first(static_cast<std::size_t>(bytes));
+            rest = rest.subspan(static_cast<std::size_t>(bytes));
+            return part;
+        };
+        const auto kv_view = take(kv_bytes);
+        const auto st_view = take(state_bytes);
+        const auto tl_view = take(tail_bytes);
+        const auto skv_view = take(skv_bytes);
+        const auto sidx_view = take(sidx_bytes);
+        lp.kv.assign(kv_view.begin(), kv_view.end());
+        lp.state_images.assign(st_view.begin(), st_view.end());
+        lp.qsa_tails.assign(tl_view.begin(), tl_view.end());
+        lp.qsa_stream_kv.assign(skv_view.begin(), skv_view.end());
+        lp.qsa_stream_index.assign(sidx_view.begin(), sidx_view.end());
+        out.loop_state = std::move(lp);
     }
     return out;
 }

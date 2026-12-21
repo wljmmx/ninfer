@@ -9023,3 +9023,241 @@ mode/concurrency（预防 WDDM slow 区继续恶化）与真正 free（pool resi
   `src/runtime/engine/model_instance.{h,cpp}`、
   `src/models/common/text_arch/program/{program.h,program.cpp,program_impl.h,decode.cpp}`、
   `src/serve/control.cpp`、`tests/test_controller_recipe.cpp`；其它 agent WIP 未 stage/commit。
+
+## 206. 2026-12-21 09:42 loop-parity：T>2 第一轮（Qwen4 T=3 双 coda 全过；Qwen3.8-Flash-Next v3 ckpt_final T=4 可加载但 T1-after-T4 未过）+ T2 multi-outcome 根因 = cuBLAS/custom 路径按 token 数分流 + tier payload binding
+
+**TL;DR**：T=3 在 Qwen4-35B 双 coda adapter 上 graph/eager 全部 43/43；T=4 在 Qwen3.8-Flash-Next
+（qwen4exp, 48x2560, hc4）用 v3 `ckpt_final` 已能加载并出 200/cached1278，但 **T=1 after T=4 不 stock**
+（0ac9→f0bf），因此 T4/T8 gate 暂不能称通过。T2 greedy multi-outcome 找到一个真实原因并给出可切换改进：
+`loop_adapter` 的 `use_blas = (n_tok >= 8)` 使 cold prefill 走 cuBLAS、cache-hit 6-token suffix 走 custom
+kernel；`NINFER_LOOP_NO_CUBLAS=1` 强制 custom 后 P1 cold/hit 精确一致、完整 C1 gate 43/43，但 P3 仍有一个
+residual（见下）。tier/LMCache loop payload 的 binding 侧接口也已落地（stability 的 payload/import 配套）。
+
+### 206.1 Adapter/t_max 修正（T>3 必需）
+- `ckpt_final.safetensors`（`R:\model\qwen4_35b_a3b\looped\`，268 MB，v3 `gated_workspace`）是
+  **Qwen3.8-Flash-Next**（qwen4exp IQ3_XXS v6：48 层、hidden 2560、hc=4）的 adapter；
+  它的 `pass_delta/rem_delta` 形状 `[7, rank]`（max_passes=8）。Qwen4-35B 的 `Qwen4-35B-A3B-Loop.safetensors`
+  是 dual-coda，只带 `core_lora.pass_1/pass_2`，loader 明确拒绝 `--loop-passes > 3`
+  （`the dual-coda file supports --loop-passes 2 or 3`）。所以 Qwen4-35B 目前只能 T=2/3。
+- `ckpt_final.json` 是 `max_passes: 8, t_max: null`；旧 loader 只在 `t_max` 为数字时读，null 保持默认
+  `t_max=3`，`max_slot=t_max-2=1`，会把 T=4/8 的 pass 2..6 全部 clamp 到 slot1。已修 `loop_adapter.cu`：
+  `t_max` 缺失/null 且 `max_passes>=2` 时用 `max_passes`（显式数字 t_max 仍优先）。实测加载：
+  `[loop] geometry layers=48 embd=2560 hc=4`
+  `[loop] schedule steps=96 (expected 96) core_len=16 qsa_interval=4 extra_gdn=36 extra_qsa=12`
+  `[loop] T=4 core=[16,32) coda=8 hooks=490 mode=gated_workspace cd_omega=0.000`
+  `[loop] state slots: +6 image slot(s) for T=4 (3 extra pass(es) of 2 base slot(s))`
+  `[loop] KV: 516 page group(s) (x4 passes), 4 table row(s)`。
+- **T=3（Qwen4-35B dual-coda）**：`NINFER_LOOP_PASSES=3` 加载 `T=3 core=[12,28)...`，C1 4k harness
+  graph **43/43**（`loop_parity_c1_t3_graph_4k.json`）、eager **43/43**
+  （`loop_parity_c1_t3_eager_4k.json`）。T1 outcomes 全 stock 子集（4a66/c189/4c49/71d0），T=3 同 depth
+  hit cached1245/1224/1237/1267 均 >0，双向 miss、LoopCD、控制面、mixed 全过。这证明 pass>=1 KV、
+  extra StateImage、local_qsa_stream 的 **T=3** 路径（3 passes）工作。
+- **T=4 Flash-Next 实测**：`run_flash_loop.py`（model `qwen3_8_flash_next_iq3xxs_v6.ninfer`，adapter
+  `ckpt_final`，max-context 8192，C1，`NINFER_QSA_STREAMED=1`（低于 auto 阈值必须显式开 streamed
+  table rows），QSA_STREAM_SLOTS 8192）：
+  - 不带 adapter 的 control：先经多次失败，最终可用 env = `NINFER_HOST_STATIC_SEATS=1`,
+    `NINFER_STATIC_PLACEMENT=1`, `NINFER_TIER_ALIAS=1`, `NINFER_EXPERT_HOST_MODE=pinned`,
+    `NINFER_HOST_FREEZE` **保持默认**（不能设 0；否则第二 chance 仍按 getenv-presence 取 160）、
+    `NINFER_WARM_SECOND_CHANCE_SLOTS=0`（关掉默认 freeze 的 160 slots/bank=13.3 GiB 第二 chance 带），
+    `NINFER_EXPERT_PROFILE=<model dir>/expert-profile.bin`（与旧 .temp/p37/profile_long.bin 同 sha），
+    `NINFER_BUDGET_EXPERT_MB=19000`。这样 host plan=25,776 MiB 在 pin allowance=29,728 MiB 内，
+    static seats 44,674 experts pinned 成功；no-loop server ready 177 s，T1 cached1278。
+  - 此前失败原因（供后续复用）：freeze/second-chance 全开时 host plan 39 GiB > pin allowance 31 GiB
+    → static seats disabled → `cudaErrorLaunchFailure`；`NINFER_EXPERT_HOST_MODE=pageable` 或
+    `NINFER_HOST_FREEZE=0` 也不等价（pageable+static 报 `routed expert 302 has no seat in bank 0`；
+    dynamic window 报 `[preheat] tier fill ... every slot is in flight`/cuda launch failure）。这些是
+    **Flash-Next 的 host expert memory/seat 配置问题，非 loop 逻辑**。
+  - T=4 loop server（同 env + `NINFER_LOOP_ADAPTER=...ckpt_final...`,
+    `NINFER_LOOP_EXPERIMENT=1`, `NINFER_LOOP_PASSES=4`）ready 31 s（权重已在 OS cache）；请求全 200：
+    t1_cold/warm cached 0/1278 hash **0ac950a1**；t4 cold cached0 hash **69b0dd87**；
+    t4 hit1/hit2 cached1278 hash **ed553675**/**39e14945**（T4 多 outcome）；
+    **t1_after cached1278 hash f0bf0c3e ≠ 0ac950a1**。`[loop-tail] source`:
+    t1_after `ckpt=0 frontier=1278 loop_key=1 use=2 state_device=0 state_host=1 borrow_text=0
+    borrow_state=0 split_state=1 host_state=0 qsa_bytes=9408`，随后 `restore split lane=0 slot=0 bytes=9408`；
+    t4 cold/hits `restore extra loop state base_slot=1 base_slots=2 passes=4 qsa_bytes=9408` +
+    `restore local qsa stream rows=4 blocks=320`（t4 cold 无 restore；日志见 `.temp/loop_parity/flash_loop_t4_trial10.err`）。
+    **结论：T4 侧车恢复路径能跑，但 T1-after-T4 在 split_state 路径下不 stock，T4/T8 gate 阻塞在此。**
+    T=8 因同一 blocker 未继续跑 gate；t_max 修正后 pass slot 表已可按 8 pass 使用（待 T4 修好后复测）。
+  - 额外注意：Qwen3.8-Flash-Next 上 QSA stream table_rows 必须 = max_concurrency*T（loop 使 KV table_rows/T）；
+    max-context 8192 时默认 `qsa_streamed_enabled` 为 off，loop pass binding 会报
+    `loop: the QSA table row count is not divisible by the pass count`（实际 table_rows=0），所以必设
+    `NINFER_QSA_STREAMED=1`（或 max-context 达自动阈值）。
+
+### 206.2 T2 greedy multi-outcome 根因/改进（Qwen4 35B）
+- **不是 run-to-run kernel race**；是 **token 数分流的两套 FP 实现**：`src/ops/loop/loop_adapter.cu`
+  `kChunkTok=256`, `kCublasMinTok=8`；`loop_workspace_entry`、`loop_cross_pass_mixer`、`loop_lora_add*`、
+  `loop_lora_add_gated` 都算 `use_blas = (n_tok >= kCublasMinTok && st.blas)`。cold prefill 的 loop 调用
+  n_tok 是整段/256 块（>=8）→ `cublasSgemm`；cache-hit 的 suffix 6 tokens（或 decode 1 token）→
+  `lora_proj_a_f32_kernel`/`lora_proj_b_add_kernel`/`workspace_proj_a_kernel` 等 custom per-token 归约。
+  两条路径 FP 加顺序不同；同一 prompt 在 cold prefill 与 checkpoint-hit suffix 之间必然可能不同 outcome
+  （T1 stock 没有 loop adapter hooks，故 T1 cold/hit 精确）。
+- **改进开关**：`NINFER_LOOP_NO_CUBLAS=1` 跳过 `cublasCreate`，所有 loop matmul 走 custom per-token
+  路径，使 cold/hit 使用同一计算。实测：
+  - diag P1（C1 4k，max24）：T2 cold = hit1 = hit2 = **248b2d61**（默认 cuBLAS 下 hit1/hit2 曾漂移）。
+  - 完整 C1 graph harness 带 `--set NINFER_LOOP_NO_CUBLAS=1`：**43/43 PASS**
+    （`loop_parity_c1_graph_4k_t2_nocublas.json`）；所有 T1 outcomes 仍 stock 子集；P4 T2 cold=hit=`4c49c3a1`；
+    P5 T2 cold=hit=`efe5032c`；显式 P1 T2 cold `248b2d61`（hits同）；T2 多 outcome 数量明显下降。
+  - **残留**：P3（prompt1251，cached1245，suffix6）no-cublas 下 T2 cold=`efe5032c`，hit=`c189d55a`
+    （c189 是 T1 outcome；默认 cuBLAS 下 cold55f5/hit5bde）。说明除了 loop-adapter GEMM 之外还有第二个
+    chunk/state 相关路径（候选：GDN/QSA 状态 prefill chunk 的算子形状、或 non-4-block-aligned frontier
+    的 QSA 部分块/restore）；未修。`NO_CUBLAS` 是 **opt-in**，未改默认；其 prefill 可能变慢（未系统 perf；
+    小样本 T2 cold dt 0.9→1.2 s），要默认化需 lead 决策/更大 gate。
+- 建议后续：先把 no-cublas 作为确定性诊断开关；若要默认确定性，候选是 loop adapter 永久走 custom
+  （或在 checkpoint frontier 对齐/重算规则上再查 P3）；不要把 T2 hash 相等当唯一 release gate，当前
+  剩余 P3 与 Qwen3.8/T4 仍需单独结论。
+
+### 206.3 Tier/LMCache loop payload binding 侧（与 stability 协作）
+- 共享头 `program/storage/loop_checkpoint_sidecar.h`（`LoopQsaStreamSidecar`, `LoopStateSidecar`）；
+  `program_impl.h` 的 `Local*` 为别名；`TierSource` 新增 `loop_passes` / `qsa_stream_rows` / `loop_state`。
+- 本段 binding 改动（stability 的 payload 配套）：`start_binding` 对 `tx.tier` 消费
+  `loop_passes`（size=T-1，清空 vector；缺则 throw，由 tier_open guard 先拒绝旧 payload）；
+  `prepare_binding` tier loop handles 用 `tx.reuse_frontier` 计算 activation growth；
+  `restore_local_loop_state` 读 `tier->loop_state`（host_state 目标 pending slot + extra StateImage/QSA
+  tails）；`complete_binding` 对 `tier->qsa_stream_rows` 按已绑定 text/pass rows 逐 pass 恢复 K/V+index 并
+  `reset_replay_state`。stability 报告（其测试，不是本轮独立复跑）：C1/C2 262k 外部 DiskKvTier/LMCache
+  T2 restore cached6078 成功，T1 after=946b；external restore 输出 hash ba42/f7a7 与 local hit
+  63c3/c34b 不同（均非 T1；按 T2 多 outcome 记录，不是 known-good set）。本地 C1 T3/C4 gate 之外未单独
+  复跑 tier T>2；这一接口的端到端验证以 stability 的测试为准。
+- 共享 build 修复：`checkpoint_import.cpp` 补 `ops/loop/loop_adapter.hpp` include；`tier_source.h`
+  补自包含 `state_store.h` include（engine.cpp 经 resource_manager 先 include tier_source 时
+  `StateImageHandle` 未定义）。
+
+### 206.4 未完成/下一步
+- **T=4/T=8 全 gate 未过**：T4 Qwen3.8 T1-after-T4= f0bf0c3e（应 stock 0ac950a1）；需定位 split_state
+  restore 与 T4 extra slots 交互（是否有 base state extra overlap / split 后 qsa tail/stream row 顺序）。
+  修后跑 T=4 请求 gate，再跑 T=8（需要更大 sidecar host RAM：每 checkpoint (T-1)*StateImage bytes；
+  Qwen3.8 单 StateImage 115,478,528 B，T8 ≈807 MB/ckpt）。
+- T=3 全过已验证；T=4/T8 仅 Flash-Next v3 adapter 可用，Qwen4-35B dual-coda 不支持 >3。
+- T2 multi-outcome 仅部分收窄（NO_CUBLAS opt-in）；P3 residual、真正的默认确定性、性能回归未完成。
+- 未测 T>2 的 C2/C4/C8 或 262k；Flash-Next 只测 C1 max-context8192（未测 262k/recipe）。
+
+## 207. 2026-12-21 09:45 外部 LMCache/DiskKvTier T≥2 restore 打通（LoopState payload/sidecar v2）+ `NINFER_TIER_PLE` 在 recipe 内默认开启；262k 配置 C1/C2 T2 实测
+
+### 207.1 结论
+
+§199/200 的本地 T2 checkpoint（pass>=1 KV / extra StateImage / QSA tail/stream）已由 loop-parity
+落地；第三层/LMCache 当时仍只有 pass0，`tier_open`/`restore_from_cache` 对 `loop_key>=2` 永久
+safe miss。本轮把 loop 本地 sidecar 纳入 DiskKvTier 第七 span 与 LMCache sidecar v2，import 建出
+pass>=1 KV 地址并填 `TierSource`；loop-parity 在 binding 消费这些字段。结果：
+
+- **DiskKvTier T≥2**：C1、C2（max-concurrency 1/2，max-context 262144，20000 chars → prompt 6084,
+  T=2）外部 restore 首次即 `cached=6078`、HTTP 200、16 tokens 完整；T1 保持 stock `946b4b36`，
+  `NINFER_TIER_PLE` 未设时 T2 仍 cached=0 冷 prefill。
+- **LMCache T≥2**：修掉 export_state 的 finish 时 qsa_tail 丢失后，C1、C2 同样 `cached=6078` 且
+  输出 hash 与 DiskKvTier 外部 restore 完全相同（C1 `ba42949f`，C2 `f7a78a60`）；
+  sidecar 版本 2（144 B header + loop 字节），旧 v1 仍可解码。
+- **默认开启**：`controller_recipe_env_defaults()` 在 recipe eligible q4native-262k 场景加
+  `NINFER_TIER_PLE=1`（`NINFER_CONTROLLER_RECIPE=1` + q4native + 262k + generation +
+  family-defaults!=0 才生效）；`set_env_default` 让显式 `NINFER_TIER_PLE=0` 仍 opt-out。C1
+  LMCache T2 在**不显式设 env** 下 store/restore OK，显式 0 时 T2 cached=0。
+
+### 207.2 实现（payload 层由本 agent，loop binding 由 loop-parity）
+
+- 共享类型：loop-parity `src/models/common/text_arch/program/storage/loop_checkpoint_sidecar.h`
+  (`LoopQsaStreamSidecar{blocks,kv[0..T-1],index[]}`、`LoopStateSidecar{base_slots,passes[],qsa_tails[]}`)、
+  `program_impl.h` 别名；binding tier 分支（`tx.tier->loop_passes` 移入 reserved_kv /
+  binding_history；loop prefix activation 用 `tx.reuse_frontier`；`restore_local_loop_state` 读
+  `tx.tier->loop_state`；`tx.tier->qsa_stream_rows` 逐 pass 复制 + `reset_replay_state`）。
+- `TierSource`（+`state_store.h` include）：`loop_passes`（pass>=1 导入 KV handle，size=T-1）、
+  `qsa_stream_rows`（所有 pass）、`loop_state`（pass>=1 StateImage+QSA tail）。
+- `CheckpointExport`：`loop_kv_bytes`（pass>=1 页运行，与主 run 同 page_count×page_bytes）、
+  `qsa_stream_rows`、`loop_state`。`export_checkpoint` 从 `record.kv->loop_passes` 逐页导出
+  （host/device/spill 同主 run；页数必须等于主 run）、并直接共享
+  `record.local_qsa_stream` / `record.local_loop_state`。
+- Tier payload：`CheckpointSpanTag::LoopState=7`，`TierLoopPayload{passes,qsa_passes,base_slots,
+  qsa_blocks,qsa_tail_one, kv, state_images, qsa_tails, qsa_stream_kv, qsa_stream_index}`；
+  encode/decode 允许 2..7 个 span，旧 2/6-span 记录照常解码；新增一致性检查（每 pass 的
+  KV/state/tail 字节必须恰好整除）。`checkpoint_tier_adapter` to/from_payload 平铺/还原成上述
+  shared_ptr 结构，`tier_round_trip_ok` 也比对 loop 字段。
+- import：`import_checkpoint_source` 校验 loop pass 数 == adapter.num_passes-1、各 run 字节数、
+  `loop_state` 完整性，然后**为每个 pass>=1 run 走与主 run 相同的设备页→Host extent→publish→
+  device copy→create_inactive→adopt_pages→commit_inactive_frontier→refs/writer** 流程，
+  结果进 `TierSource.loop_passes`；`adopt_checkpoint_source` 把 `loop_passes` 放入
+  `KVHistory::loop_passes`，`local_qsa_stream`/`local_loop_state` 从 `source.qsa_stream_rows/
+  loop_state` 移入 `CheckpointState`；`discard_tier_source` 释放并清空剩余 loop_passes。
+- `tier_open`：`loop_key>=2` 仅在 `NINFER_TIER_PLE=1` 时允许；要求 payload 有完整 LoopState
+  （pass 数、image_bytes、qsa_tail_slot_bytes、qsa_stream_rows 每 pass 的 kv/index 尺寸都验证），
+  否则照旧 decline→cold miss；T1 请求拒绝带 loop payload 的记录（防串 T1）。
+  `restore_from_cache` 同样 env gate，把 v2 sidecar 的 loop 字段拆回 `CheckpointExport.loop_*`，
+  尺寸不合法/缺 loop sidecar/T1 带 loop sidecar 均 decline。
+- LMCache `CheckpointSidecar` v2：header 80→144 B，新增 loop_passes/qsa_passes/base_slots/
+  qsa_blocks/qsa_tail_one + 5 个 loop 字节区（kv/state/tails/stream kv/stream index）；decoder 仍
+  支持 version 1（loop 字段为 0）。`publish_to_cache` 填 loop 字段，`restore_from_cache` 拆回；
+  `generation_service` sidecar capacity 在 loop adapter 加载时默认按
+  `state_image_bytes * (1 + 2*(T-1))`（T2=193,216,512 B；NINFER_LMCACHE_SIDECAR_MB 仍覆盖）。
+- **`export_state` 的 qsa_tail 修复（本轮关键 bug）**：T2 capture 的 record state 到 finish-time
+  publish 时已被 demote 到 Host，旧代码只在 `device_resident(record.state)` 时读 live slot →
+  `[publish] sidecar ... qsa_tail=0` → LMCache restore `[lmcache] restore failed: cache record QSA
+  tail size does not match this model's state slot`（C1 T2 实测）。现在 device 不在时 fallback
+  到 capture 时保存的 `record.qsa_tail`（同一 captured frontier 的 snapshot；size 不符才 nullopt）。
+  修复后 `[publish] sidecar: ple=147456 qsa_tail=7840 ...`，restore 通过。DiskKvTier 的 capture-time
+  store 本来 device 仍在，不受此 bug 影响（现共用 export_state）。
+
+### 207.3 实测（`tier_loop_test.py`，`bench_mutex.py`，loop depth=2，20000 chars→6084 prompt tokens，max_context 262144，controller recipe gate 默认开）
+
+`reason` = reasoning_sha256 前 16（loop 模型 T2 无 golden，多 outcome 按 §200 口径；这里同时比对
+两条独立外部路径与 T1）。
+
+| 配置/后端 | 请求 | cached | completion | reason16 |
+|---|---:|---:|---:|---|
+| tier C1（lanes1）baseline | t2_cold / t2_hit / t1_cold | 0 / 6078 / 0 | 16/16/8 | `c34b9781` / `63c3d6f4` / `946b4b36` |
+| tier C1 store | t2_store | 0 | 16 | `c34b9781` |
+| tier C1 restore(fresh) | t2_restore / t2_local_hit / t1_after | **6078** / 6078 / 0 | 16/16/8 | `ba42949f` / `63c3d6f4` / `946b4b36` |
+| tier C1 off（NINFER_TIER_PLE 未设） | t2_off | 0 | 16 | `c34b9781` |
+| tier C2（lanes2）baseline | t2_cold / t2_hit / t1_cold | 0 / 6078 / 0 | 16/16/8 | `8596a89e` / `c5bae3b5` / `946b4b36` |
+| tier C2 store | t2_store | 0 | 16 | `8596a89e` |
+| tier C2 restore(fresh) | t2_restore / t2_local_hit / t1_after | **6078** / 6078 / 0 | 16/16/8 | `f7a78a60` / `c34b9781` / `946b4b36` |
+| tier C2 off（NINFER_TIER_PLE 未设） | t2_off | 0 | 16 | `8596a89e` |
+| LMCache C1（explicit env）store→restore | t2_store → t2_restore / t2_local_hit / t1_after | 0 → **6078** / 6078 / 0 | 16/16/8 | `c34b9781` → `ba42949f` / `63c3d6f4` / `946b4b36` |
+| LMCache C1 off（explicit env 未设） | t2_off | 0 | 16 | `c34b9781` |
+| LMCache C2（explicit env）store→restore | t2_store → t2_restore / t2_local_hit / t1_after | 0 → **6078** / 6078 / 0 | 16/16/8 | `8596a89e` → `f7a78a60` / `c34b9781` / `946b4b36` |
+| **recipe 默认 on**（不显式设 NINFER_TIER_PLE）LMCache C1 | store→restore | 0 → **6078** | 16 | `c34b9781` → `ba42949f`；local hit `63c3d6f4`；t1_after `946b4b36` cached0 |
+| recipe 默认 on + 显式 `NINFER_TIER_PLE=0` | t2_off | 0 | 16 | `c34b9781` |
+
+**Bytes 对账（C1，NINFER_TIER_HASH_PROBE=1）**：`[tier-loop-hash] export frontier=6078 passes=1
+kv=0b559a81129f8b83 state=9d5a1fd461b36a0c tails=deb98cb760687758 skv=ae0d4bb54fd3d28f
+sidx=acc6db8a0aac8f4c`；同一 restore 进程 `load` 五值全同；`[tier-loop-hash] import passes=1
+kv=0b559a81129f8b83 read=1`（从导入后 Host extents 重新读回）；baseline 本地 hit 的
+`[loop-tail] extra state hash sidecar=9d5a1fd461b36a0c readback=9d5a1fd461b36a0c slot=1`、base
+`tier-hash state=adf5b375c74272e1`（=baseline host state hash）一致。C2 日志：
+`restore extra loop state lane=0 base_slot=1 base_slots=2 passes=2 qsa_bytes=7840` 与
+`restore tier qsa stream lane=0 rows=2 blocks=1520`（第二请求 base_slot=0）。C1 T2
+`[kvt] reopened ... ple=1 qsa_tail=1 qsa_stream=1`。
+LMCache：修复前 C1 `[lmcache] header: state 257627144 B ...` → `restore failed: cache record QSA
+tail size does not match this model's state slot`（`[publish] sidecar ... qsa_tail=0`）；修复后
+`[lmcache] header: state 257627144 B in 4.2 s` 正常导入（257,627,144 = 8 + 64,405,504
+state_image + 5,120 tail chunk + 193,216,512 sidecar capacity = T2 默认容量）。
+C1/C2 的 LMCache external restore hash 与 DiskKvTier external restore **逐位相同**
+（`ba42949f` / `f7a78a60`），且都不是 T1 的 `946b4b36`；第二次本地 hit 回 `63c3d6f4`（C1）/
+`c34b9781`（C2）——T2 多 outcome 的新外部 restore 首次 outcome，fresh process 可复现。T1
+请求在该 restore 进程 cached=0 且 hash 不变（未串）；冷 T1 outcome 与 baseline T1 相同。
+`NINFER_TIER_PLE` off（env 未设或显式 0）时 T2 仍 `cached=0` 冷 prefill。
+最终 build 后默认门禁：24-id golden `760 1156 682 8194 … 16451 19 12 18`；PPL
+`1441 0.161607 1.175399`（`.temp/stability_ttft/k3_gates_loop_tier.txt`）；
+`controller recipe: ok`（standalone test 加 `NINFER_TIER_PLE=1` 断言）。recipe 默认-on 证据：
+restore 日志（未显式 env）`[prefix] PLE history sidecar enabled: ... external tier/LMCache
+restore carries it (NINFER_TIER_PLE=1)`；opt-out 日志 `external tier restore stays off`。
+证据（ignored）：`.temp/stability_ttft/tierloop_c1*.json`、`tierloop_c2.json`、
+`tierloop_c1_h3_{store,restore}.err`（hash 对账）、`lmc_loop_c{1b,2}_*.err`、
+`lmc_default_c1.{store,restore,off}.json`、`.temp/loop_parity/lmc_loop_c1b_restore.err`、
+`lmc_default_c1_restore.err`。脚本：`.temp/stability_ttft/tier_loop_test.py`（`--backend tier|lmcache`、
+`--no-explicit-tier-ple`、`--extra-env`）。
+
+### 207.4 限制 / 未做
+
+- 只实测 **T=2** 外部 restore（loop-parity 本地 T=3 已过；T>2 外部未测，payload 按 pass 数通用但
+  qsa_stream_rows 校验/extra StateImage 尺寸只在本机 T2 跑过）。
+- C2 是 max-concurrency 2 的**顺序**请求，不是两个 T2 并发同时 restore；未测并发争用同一
+  checkpoint/外部 fetch。
+- 262k 是 `--max-context 262144` 的 6084-token prompt（与 §199/200 同口径），不是 262k token prompt。
+- T2 仍是**多 outcome**（无 golden）：本轮接受标准是 HTTP200/full budget、cached=6078、T1 不串
+  (`946b4b36`)、两后端 external restore hash 一致、loop KV/state/qsa bytes hash 与 export 一致；
+  external restore 首次 hash 不等于本地 cold/hit，不回退成 T1。loop-parity §206 的
+  `NINFER_LOOP_NO_CUBLAS=1` 使部分 T2 cold=hit，但本外部 restore 测试没带该 env（默认多 outcome）。
+- sidecar 内存随 T 增长（T2 capacity 193 MB；T8 约 966 MB）；LMCache state object 因同时带
+  单行 qsa_stream（向后兼容）与 all-pass rows 会有 base 行重复，未压缩。显式
+  `NINFER_LMCACHE_SIDECAR_MB` 可覆盖容量（容量变化会进 cache salt）。
+- 只在 NINFER_TIER_PLE=1 下启用；recipe gate 外默认仍 off（未显式 env 的旧路径不变）；显式
+  `NINFER_TIER_PLE=0` 覆盖 recipe 默认。WAL v2 仍不持久化 sidecar（replay 后 miss 拒绝，不会错）。
+- 未跑 graph/eager 单独 A/B、未跑更长 greedy hash、未跑 24-id/PPL with loop adapter/with
+  NINFER_TIER_PLE=1（默认门禁是不带这些 env 的 stock 路径）。

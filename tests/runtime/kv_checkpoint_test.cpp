@@ -340,6 +340,43 @@ using ninfer::core::decode_tier_checkpoint;
         bad_stream.qsa_stream->blocks = 0;
         expect(encode_tier_checkpoint(bad_stream).empty(),
                "a streamed-QSA span without blocks is not encoded");
+
+        // Loop adapter (T>=2) seventh span: pass>=1 KV runs, extra StateImage + QSA tails, and
+        // all-pass streamed-QSA rows. Index 0 of every per-pass array is pass 1.
+        auto with_loop = with_stream;
+        with_loop.loop_state = ninfer::core::TierLoopPayload{};
+        auto& loop = *with_loop.loop_state;
+        loop.passes = 1;
+        loop.qsa_passes = 2;
+        loop.base_slots = 2;
+        loop.qsa_blocks = 3;
+        loop.qsa_tail_one = 4;
+        loop.kv.assign(64 * 2, std::byte{0x51});
+        loop.state_images.assign(96, std::byte{0x52});
+        loop.qsa_tails.assign(4, std::byte{0x53});
+        loop.qsa_stream_kv.assign(48, std::byte{0x54});
+        loop.qsa_stream_index.assign(16, std::byte{0x55});
+        const auto loop_blob = encode_tier_checkpoint(with_loop);
+        expect(!loop_blob.empty(), "a loop tier payload encodes its seventh span");
+        const auto loop_back = decode_tier_checkpoint(loop_blob);
+        expect(loop_back.has_value() && loop_back->loop_state.has_value(),
+               "a loop tier payload decodes its seventh span");
+        if (loop_back && loop_back->loop_state) {
+            const auto& lb = *loop_back->loop_state;
+            expect(lb.passes == 1 && lb.qsa_passes == 2 && lb.base_slots == 2 &&
+                       lb.qsa_blocks == 3 && lb.qsa_tail_one == 4,
+                   "loop payload header fields survive");
+            expect(lb.kv == loop.kv && lb.state_images == loop.state_images &&
+                       lb.qsa_tails == loop.qsa_tails && lb.qsa_stream_kv == loop.qsa_stream_kv &&
+                       lb.qsa_stream_index == loop.qsa_stream_index,
+                   "loop payload byte sections survive");
+        }
+        auto bad_loop = with_loop;
+        bad_loop.loop_state->state_images.assign(95, std::byte{0x52});
+        expect(encode_tier_checkpoint(bad_loop).empty(),
+               "a loop payload whose extra StateImage bytes do not close is not encoded");
+        auto old_loop_back = loop_back;
+        expect(old_loop_back.has_value(), "loop payload decode result is usable");
     }
 
     // Q54: the third tier's own round trip, on the backend that needs no service. This is the

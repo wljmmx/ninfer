@@ -14,6 +14,7 @@
 #include "core/tier_checkpoint_payload.h"
 #include "models/common/ple.h"
 #include "models/common/text_arch/program/program.h"
+#include "models/common/text_arch/program/storage/loop_checkpoint_sidecar.h"
 
 namespace ninfer::models::text_arch::detail {
 namespace tier_adapter_detail {
@@ -67,6 +68,36 @@ inline core::TierCheckpointPayload to_payload(const CheckpointExport& kv,
         stream.index      = kv.qsa_stream_index;
         out.qsa_stream    = std::move(stream);
     }
+    if (!kv.loop_kv_bytes.empty() && kv.loop_state != nullptr &&
+        kv.loop_state->passes.size() == kv.loop_kv_bytes.size() &&
+        kv.loop_state->qsa_tails.size() == kv.loop_kv_bytes.size()) {
+        core::TierLoopPayload lp;
+        lp.passes       = static_cast<std::uint32_t>(kv.loop_kv_bytes.size());
+        lp.base_slots   = static_cast<std::uint32_t>(kv.loop_state->base_slots);
+        lp.qsa_tail_one = kv.loop_state->qsa_tails.empty()
+                              ? 0U
+                              : static_cast<std::uint32_t>(kv.loop_state->qsa_tails.front().size());
+        for (const auto& run : kv.loop_kv_bytes) {
+            lp.kv.insert(lp.kv.end(), run.begin(), run.end());
+        }
+        for (const auto& image : kv.loop_state->passes) {
+            lp.state_images.insert(lp.state_images.end(), image.begin(), image.end());
+        }
+        for (const auto& tail : kv.loop_state->qsa_tails) {
+            lp.qsa_tails.insert(lp.qsa_tails.end(), tail.begin(), tail.end());
+        }
+        if (kv.qsa_stream_rows != nullptr && !kv.qsa_stream_rows->kv.empty()) {
+            lp.qsa_passes = static_cast<std::uint32_t>(kv.qsa_stream_rows->kv.size());
+            lp.qsa_blocks = kv.qsa_stream_rows->blocks;
+            for (const auto& row : kv.qsa_stream_rows->kv) {
+                lp.qsa_stream_kv.insert(lp.qsa_stream_kv.end(), row.begin(), row.end());
+            }
+            for (const auto& row : kv.qsa_stream_rows->index) {
+                lp.qsa_stream_index.insert(lp.qsa_stream_index.end(), row.begin(), row.end());
+            }
+        }
+        out.loop_state = std::move(lp);
+    }
     return out;
 }
 
@@ -114,6 +145,43 @@ inline void from_payload(const core::TierCheckpointPayload& payload, CheckpointE
         kv.qsa_stream_index      = payload.qsa_stream->index;
         kv.qsa_stream_blocks     = payload.qsa_stream->blocks;
         kv.qsa_stream_source_row = payload.qsa_stream->source_row;
+    }
+    if (payload.loop_state) {
+        const auto& lp     = *payload.loop_state;
+        const std::size_t passes = lp.passes;
+        const std::size_t kv_stride =
+            static_cast<std::size_t>(payload.page_bytes) * payload.page_count;
+        kv.loop_kv_bytes.resize(passes);
+        for (std::size_t pass = 0; pass < passes; ++pass) {
+            const auto* begin = lp.kv.data() + pass * kv_stride;
+            kv.loop_kv_bytes[pass].assign(begin, begin + kv_stride);
+        }
+        auto loop_state = std::make_shared<LoopStateSidecar>();
+        loop_state->base_slots = lp.base_slots;
+        loop_state->passes.resize(passes);
+        loop_state->qsa_tails.resize(passes);
+        for (std::size_t pass = 0; pass < passes; ++pass) {
+            const auto* image = lp.state_images.data() + pass * state.image_bytes;
+            loop_state->passes[pass].assign(image, image + state.image_bytes);
+            const auto* tail = lp.qsa_tails.data() + pass * lp.qsa_tail_one;
+            loop_state->qsa_tails[pass].assign(tail, tail + lp.qsa_tail_one);
+        }
+        kv.loop_state = std::move(loop_state);
+        if (lp.qsa_passes != 0) {
+            auto rows = std::make_shared<LoopQsaStreamSidecar>();
+            rows->blocks = lp.qsa_blocks;
+            rows->kv.resize(lp.qsa_passes);
+            rows->index.resize(lp.qsa_passes);
+            const std::size_t kv_each    = lp.qsa_stream_kv.size() / lp.qsa_passes;
+            const std::size_t index_each = lp.qsa_stream_index.size() / lp.qsa_passes;
+            for (std::uint32_t pass = 0; pass < lp.qsa_passes; ++pass) {
+                const auto* kbegin = lp.qsa_stream_kv.data() + pass * kv_each;
+                rows->kv[pass].assign(kbegin, kbegin + kv_each);
+                const auto* ibegin = lp.qsa_stream_index.data() + pass * index_each;
+                rows->index[pass].assign(ibegin, ibegin + index_each);
+            }
+            kv.qsa_stream_rows = std::move(rows);
+        }
     }
 }
 
@@ -167,12 +235,26 @@ inline void from_payload(const core::TierCheckpointPayload& payload, CheckpointE
                                  kv.qsa_stream_index == back.qsa_stream_index &&
                                  kv.qsa_stream_blocks == back.qsa_stream_blocks &&
                                  kv.qsa_stream_source_row == back.qsa_stream_source_row;
+    bool loop_same = kv.loop_kv_bytes == back.loop_kv_bytes;
+    if (loop_same) {
+        if ((kv.loop_state == nullptr) != (back.loop_state == nullptr) ||
+            (kv.qsa_stream_rows == nullptr) != (back.qsa_stream_rows == nullptr)) {
+            loop_same = false;
+        } else if (kv.loop_state != nullptr) {
+            loop_same = kv.loop_state->base_slots == back.loop_state->base_slots &&
+                        kv.loop_state->passes == back.loop_state->passes &&
+                        kv.loop_state->qsa_tails == back.loop_state->qsa_tails &&
+                        kv.qsa_stream_rows->blocks == back.qsa_stream_rows->blocks &&
+                        kv.qsa_stream_rows->kv == back.qsa_stream_rows->kv &&
+                        kv.qsa_stream_rows->index == back.qsa_stream_rows->index;
+        }
+    }
     return back.frontier == kv.frontier && back.page_count == kv.page_count &&
            back.page_bytes == kv.page_bytes && back.kv_bytes == kv.kv_bytes &&
            back_state.image_bytes == state.image_bytes &&
            back_state.valid_tokens == state.valid_tokens && back_state.layers == state.layers &&
            back_state.hidden == state.hidden && back_state.bytes == state.bytes && ple_same &&
-           qsa_same && qsa_index_same && qsa_stream_same;
+           qsa_same && qsa_index_same && qsa_stream_same && loop_same;
 }
 
 } // namespace ninfer::models::text_arch::detail

@@ -143,7 +143,17 @@ public:
         sidecar_capacity_ = 0;
         if (const char* env = std::getenv("NINFER_TIER_PLE");
             env != nullptr && *env != '\0' && std::strcmp(env, "0") != 0) {
-            sidecar_capacity_ = geometry.state_image_bytes;
+            // Loop adapter (T>=2) adds pass>=1 StateImage bytes + all-pass streamed-QSA rows to
+            // the sidecar (LoopState blob, sidecar version 2). Size the default from T: one
+            // state image is enough for the T=1 PLE/QSA sidecar (measured ~35 MiB for q4native
+            // 262k); each extra pass adds an image plus its rows. A 2x-per-extra-pass allowance
+            // covers the measured T=2 (~163 MiB vs 184 MiB default) and larger T; an explicit
+            // NINFER_LMCACHE_SIDECAR_MB still wins.
+            const auto& loop_now = ninfer::loop::loop_adapter();
+            const int loop_t =
+                loop_now.loaded() && loop_now.num_passes >= 2 ? loop_now.num_passes : 1;
+            sidecar_capacity_ = geometry.state_image_bytes *
+                                static_cast<std::size_t>(1 + 2 * (loop_t - 1));
             if (const char* mb = std::getenv("NINFER_LMCACHE_SIDECAR_MB");
                 mb != nullptr && *mb != '\0') {
                 const long long parsed = std::strtoll(mb, nullptr, 10);

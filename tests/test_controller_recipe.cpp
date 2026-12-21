@@ -98,6 +98,7 @@ int main() {
     check_env(c1_env, "NINFER_HL_PIN_INCREMENTAL", "1");
     check_env(c1_env, "NINFER_ALLOW_BIG_PREFILL_CHUNK", "1");
     check_env(c1_env, "NINFER_PREFILL_KEEP_TAIL_CAPTURE", "1");
+    check_env(c1_env, "NINFER_TIER_PLE", "1");  // docs 206: PLE/QSA sidecars default-on in recipe
     check(env_value(c1_env, "NINFER_PREFILL_LANE_QUANTUM") == nullptr,
           "lane quantum is live-owned, not an env default");
     check(env_value(c1_env, "NINFER_MOE_TOKEN_FAST") == nullptr,

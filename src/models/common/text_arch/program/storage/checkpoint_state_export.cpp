@@ -83,18 +83,36 @@ std::optional<CheckpointStateExport> ProgramImpl::export_state(CheckpointHandle 
     // state slot, so export exactly the slot this checkpoint's image currently occupies. A state
     // with no published Device replica has no slot to read; leave the tail empty and let the tier
     // reader refuse the payload rather than guess. Non-QSA models have no tail (zero bytes).
-    if (tier_ple_payload_enabled() && state_store->device_resident(record.state)) {
+    if (tier_ple_payload_enabled()) {
         const std::size_t qsa_bytes = decoder->text_kv.qsa_tail_slot_bytes();
         if (qsa_bytes != 0) {
-            out.qsa_tail.resize(qsa_bytes);
-            decoder->text_kv.copy_qsa_tail_slot_to(state_store->physical_slot(record.state),
-                                                   out.qsa_tail.data(), device.transfer_stream);
-            if (cudaStreamSynchronize(device.transfer_stream) != cudaSuccess) {
-                out.qsa_tail.clear();
-                return std::nullopt;
+            if (state_store->device_resident(record.state)) {
+                out.qsa_tail.resize(qsa_bytes);
+                decoder->text_kv.copy_qsa_tail_slot_to(state_store->physical_slot(record.state),
+                                                       out.qsa_tail.data(),
+                                                       device.transfer_stream);
+                if (cudaStreamSynchronize(device.transfer_stream) != cudaSuccess) {
+                    out.qsa_tail.clear();
+                    return std::nullopt;
+                }
+                out.qsa_tail_slot =
+                    static_cast<std::uint32_t>(state_store->physical_slot(record.state));
+                out.qsa_tail_slots = decoder->text_kv.qsa_state_slots();
+            } else if (!record.qsa_tail.empty()) {
+                // Loop/T>=2 capture: by the time the finish-time publish exports the checkpoint,
+                // the state image has been demoted to Host, so there is no Device slot to read the
+                // tail from. The capture itself saved the same per-slot tail outside StateImage;
+                // use that snapshot (it belongs to the captured frontier, not to the later
+                // decode state). Without this a streamed-QSA T>=2 LMCache record lost qsa_tail
+                // and every restore was refused by the QSA tail size check.
+                if (record.qsa_tail.size() != qsa_bytes) {
+                    out.qsa_tail.clear();
+                    return std::nullopt;
+                }
+                out.qsa_tail       = record.qsa_tail;
+                out.qsa_tail_slot  = 0U;
+                out.qsa_tail_slots = decoder->text_kv.qsa_state_slots();
             }
-            out.qsa_tail_slot  = static_cast<std::uint32_t>(state_store->physical_slot(record.state));
-            out.qsa_tail_slots = decoder->text_kv.qsa_state_slots();
         }
     }
     return out;

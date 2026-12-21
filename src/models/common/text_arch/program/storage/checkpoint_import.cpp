@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "models/common/text_arch/state/qsa_stream_runtime.h"
+#include "ops/loop/loop_adapter.hpp"
 
 namespace ninfer::models::text_arch::detail {
 namespace {
@@ -186,6 +187,65 @@ std::optional<CheckpointHandle> ProgramImpl::import_checkpoint_current_layout(
         }
         return std::nullopt;
     }
+    if (!kv.loop_kv_bytes.empty()) {
+        const auto& loop = ninfer::loop::loop_adapter();
+        const std::size_t passes = kv.loop_kv_bytes.size();
+        if (!loop.loaded() || loop.num_passes < 2 ||
+            static_cast<std::size_t>(loop.num_passes) != passes + 1U) {
+            discard_tier_source(*source);
+            if (error != nullptr) {
+                *error = "cache record loop pass count does not match the loaded loop adapter";
+            }
+            return std::nullopt;
+        }
+        if (!kv.loop_state || kv.loop_state->passes.size() != passes ||
+            kv.loop_state->qsa_tails.size() != passes) {
+            discard_tier_source(*source);
+            if (error != nullptr) { *error = "cache record loop sidecar is incomplete"; }
+            return std::nullopt;
+        }
+        const std::size_t image_bytes = state_images->host_layout().image_bytes;
+        for (std::size_t pass = 0; pass < passes; ++pass) {
+            if (kv.loop_state->passes[pass].size() != image_bytes ||
+                kv.loop_state->qsa_tails[pass].size() != qsa_tail_bytes) {
+                discard_tier_source(*source);
+                if (error != nullptr) {
+                    *error = "cache record extra StateImage/QSA tail size does not match this model";
+                }
+                return std::nullopt;
+            }
+        }
+        if (stream_model) {
+            const std::uint32_t blocks = (kv.frontier + 3U) / 4U;
+            if (!kv.qsa_stream_rows || kv.qsa_stream_rows->blocks != blocks ||
+                kv.qsa_stream_rows->kv.size() != passes + 1U ||
+                kv.qsa_stream_rows->index.size() != passes + 1U) {
+                discard_tier_source(*source);
+                if (error != nullptr) { *error = "cache record loop streamed-QSA rows are missing"; }
+                return std::nullopt;
+            }
+            for (std::size_t pass = 0; pass < passes + 1U; ++pass) {
+                if (kv.qsa_stream_rows->kv[pass].size() !=
+                        qsa_stream->checkpoint_row_kv_bytes(blocks) ||
+                    kv.qsa_stream_rows->index[pass].size() !=
+                        qsa_stream->checkpoint_row_index_bytes(blocks)) {
+                    discard_tier_source(*source);
+                    if (error != nullptr) {
+                        *error = "cache record loop streamed-QSA row size does not match this model";
+                    }
+                    return std::nullopt;
+                }
+            }
+        } else if (kv.qsa_stream_rows) {
+            discard_tier_source(*source);
+            if (error != nullptr) {
+                *error = "cache record carries loop streamed-QSA rows for a non-streamed cache";
+            }
+            return std::nullopt;
+        }
+        source->qsa_stream_rows = kv.qsa_stream_rows;
+        source->loop_state      = kv.loop_state;
+    }
     auto adopted = adopt_checkpoint_source(std::move(*source), std::move(identity), key, why);
     if (!adopted && error != nullptr) { *error = std::move(why); }
     return adopted;
@@ -241,6 +301,35 @@ std::optional<TierSource> ProgramImpl::import_checkpoint_source(
                         std::to_string(needed) + " page(s) of " + std::to_string(page_tokens) +
                         " token(s); the payload holds " + std::to_string(kv.page_count);
             }
+            return std::nullopt;
+        }
+    }
+
+    // Loop adapter (T>=2) record: kv.loop_kv_bytes carries the pass>=1 KV runs (same page
+    // geometry as the main run) and kv.loop_state carries the extra StateImage bytes + QSA tails.
+    // Validate the shape against the loaded adapter before anything is allocated.
+    {
+        const std::size_t loop_passes = kv.loop_kv_bytes.size();
+        if (loop_passes != 0) {
+            const auto& loop = ninfer::loop::loop_adapter();
+            if (!loop.loaded() || loop.num_passes < 2 ||
+                static_cast<std::size_t>(loop.num_passes) != loop_passes + 1U) {
+                error = "loop checkpoint carries a different pass count than the loaded loop adapter";
+                return std::nullopt;
+            }
+            for (const auto& run : kv.loop_kv_bytes) {
+                if (run.size() != kv.page_bytes * static_cast<std::size_t>(kv.page_count)) {
+                    error = "loop pass KV bytes do not match page_count x page_bytes";
+                    return std::nullopt;
+                }
+            }
+            if (!kv.loop_state || kv.loop_state->passes.size() != loop_passes ||
+                kv.loop_state->qsa_tails.size() != loop_passes) {
+                error = "loop checkpoint has no matching extra StateImage/QSA sidecar";
+                return std::nullopt;
+            }
+        } else if (kv.loop_state || kv.qsa_stream_rows) {
+            error = "loop sidecar without per-pass KV runs";
             return std::nullopt;
         }
     }
@@ -493,10 +582,127 @@ std::optional<TierSource> ProgramImpl::import_checkpoint_source(
         std::fflush(stderr);
     }
 
+    // Loop adapter (T>=2): import the pass>=1 KV runs. Each is the same page geometry as the main
+    // run and comes from kv.loop_kv_bytes. The steps mirror the main run above: reserve Device
+    // pages -> Host extent -> publish -> Device copy -> inactive address -> adopt -> commit.
+    std::vector<KVAddressSpaceHandle> loop_addresses;
+    loop_addresses.reserve(kv.loop_kv_bytes.size());
+    const auto fail_after_main = [&](std::string message) -> std::optional<TierSource> {
+        TierSource partial;
+        partial.text                   = *address;
+        partial.state                  = *state;
+        partial.loop_passes            = loop_addresses;
+        partial.materialised_host_copy = true;
+        discard_tier_source(partial);
+        error = std::move(message);
+        return std::nullopt;
+    };
+    for (const auto& run_bytes : kv.loop_kv_bytes) {
+        auto device_run = text_kv_pages->physical_pool().reserve(kv.page_count);
+        if (!device_run) {
+            return fail_after_main("no free Device pages for a loop pass KV run");
+        }
+        std::vector<LogicalKVPageHandle> loop_pages(kv.page_count);
+        text_kv_pages->materialize(*device_run, std::span<LogicalKVPageHandle>(loop_pages));
+        const auto drop_extra_pages = [&]() {
+            for (const LogicalKVPageHandle page : loop_pages) {
+                (void)text_kv_pages->release(page);
+            }
+        };
+        std::optional<HostKVExtentCapability> extra_published;
+        {
+            auto reservation = host_kv_extents->prepare(*text_kv_pages, loop_pages);
+            if (!reservation) {
+                drop_extra_pages();
+                return fail_after_main("no Host extent for a loop pass KV run");
+            }
+            const auto view = host_kv_extents->writable_view(*reservation);
+            const std::size_t expected = run_bytes.size();
+            const std::size_t available =
+                static_cast<std::size_t>(view.page_count()) * view.layout().page_stride;
+            if (view.data() == nullptr || available < expected) {
+                host_kv_extents->abort(*reservation);
+                drop_extra_pages();
+                return fail_after_main("Host extent is smaller than a loop pass KV run");
+            }
+            std::memcpy(view.data(), run_bytes.data(), expected);
+            extra_published = host_kv_extents->publish(std::move(*reservation));
+            if (!extra_published) {
+                drop_extra_pages();
+                return fail_after_main("could not publish a loop pass Host extent");
+            }
+            bool failed = false;
+            for (const LogicalKVPageHandle page : loop_pages) {
+                const auto page_host = host_kv_extents->page_view(*text_kv_pages, page);
+                if (!page_host || !page_host->valid()) { failed = true; break; }
+                const std::array<DeviceKVPageHandle, 1> destination{text_kv_pages->physical(page)};
+                (void)text_kv_pages->physical_pool().copy_from_host(*page_host, destination,
+                                                                    device.transfer_stream);
+            }
+            if (!failed && cudaStreamSynchronize(device.transfer_stream) != cudaSuccess) {
+                failed = true;
+            }
+            if (failed) {
+                (void)host_kv_extents->release(*extra_published);
+                drop_extra_pages();
+                return fail_after_main("could not fill the Device copies of a loop pass KV run");
+            }
+        }
+        auto extra_address = text_kv_addresses->create_inactive();
+        if (!extra_address) {
+            (void)host_kv_extents->release(*extra_published);
+            drop_extra_pages();
+            return fail_after_main("no free KV address space for a loop pass");
+        }
+        if (!text_kv_addresses->adopt_pages(*extra_address, loop_pages)) {
+            (void)text_kv_addresses->release(*extra_address);
+            (void)host_kv_extents->release(*extra_published);
+            drop_extra_pages();
+            return fail_after_main("could not map a loop pass KV run");
+        }
+        text_kv_addresses->commit_inactive_frontier(*extra_address, kv.frontier);
+        if (pin_pages) {
+            text_kv_addresses->set_checkpoint_requirement(*extra_address, kv.frontier);
+        } else {
+            for (const LogicalKVPageHandle page : loop_pages) {
+                (void)text_kv_pages->release_reference(page, false);
+            }
+        }
+        for (const LogicalKVPageHandle page : loop_pages) {
+            if (text_kv_pages->writer_references(page) != 0) {
+                text_kv_pages->set_writer(page, false);
+            }
+        }
+        loop_addresses.push_back(*extra_address);
+    }
+
+    if (std::getenv("NINFER_TIER_HASH_PROBE") != nullptr && !loop_addresses.empty()) {
+        std::uint64_t hash = 1469598103934665603ULL;
+        bool read_ok = true;
+        for (const auto loop_address : loop_addresses) {
+            for (std::uint32_t index = 0; index < kv.page_count && read_ok; ++index) {
+                const auto page = text_kv_addresses->logical_page(loop_address, index);
+                const auto view = host_kv_extents->page_view(*text_kv_pages, page);
+                if (!view || !view->valid()) { read_ok = false; break; }
+                for (const auto byte : std::span<const std::byte>(view->data(), kv.page_bytes)) {
+                    hash ^= static_cast<unsigned char>(byte);
+                    hash *= 1099511628211ULL;
+                }
+            }
+        }
+        std::fprintf(stderr, "[tier-loop-hash] import passes=%zu kv=%016llx read=%d\n",
+                     loop_addresses.size(), static_cast<unsigned long long>(hash),
+                     read_ok ? 1 : 0);
+        std::fflush(stderr);
+    }
+
     // Both halves leave in one struct. Nothing is attached to a record, nothing is pinned, and no
     // handle is retained twice: the caller either adopts this into a record (which takes the
     // reference) or hands it to a request (which takes the ownership).
     TierSource source;
+    source.loop_passes            = std::move(loop_addresses);
+    source.qsa_stream_rows        = kv.qsa_stream_rows;
+    source.loop_state             = kv.loop_state;
     source.text                   = *address;
     source.frontier               = kv.frontier;
     source.state                  = *state;
@@ -524,6 +730,7 @@ std::optional<CheckpointHandle> ProgramImpl::adopt_checkpoint_source(
     // imported record releases its state image but leaves its address run allocated, which is a
     // slow leak that reads as "the page pool shrank for no reason".
     history->owner = this;
+    history->loop_passes = std::move(source.loop_passes);
     if (source.backend) { history->backend = *source.backend; }
     // Identity and key come from the request that is restoring this prefix. Without them the record
     // is readable but checkpoint_matches() will never accept it -- the comparison is on token
@@ -539,7 +746,9 @@ std::optional<CheckpointHandle> ProgramImpl::adopt_checkpoint_source(
                         .qsa_stream_kv = std::move(source.qsa_stream_kv),
                         .qsa_stream_index = std::move(source.qsa_stream_index),
                         .qsa_stream_blocks = source.qsa_stream_blocks,
-                        .qsa_stream_source_row = source.qsa_stream_source_row};
+                        .qsa_stream_source_row = source.qsa_stream_source_row,
+                        .local_qsa_stream = std::move(source.qsa_stream_rows),
+                        .local_loop_state = std::move(source.loop_state)};
     checkpoints[handle->index].reserved = false;
     source.text.reset();
     source.state.reset();
@@ -568,6 +777,16 @@ void ProgramImpl::discard_tier_source(TierSource& source) noexcept {
             }
             source.backend.reset();
         }
+        // Loop pass>=1 KV runs are owned exactly like the main text run: release every remaining
+        // one and clear the vector so a second discard is a no-op.
+        for (auto& handle : source.loop_passes) {
+            if (!text_kv_addresses->valid(handle)) { continue; }
+            text_kv_addresses->set_checkpoint_requirement(handle, 0);
+            if (!text_kv_addresses->release_after_deactivate(handle)) { std::terminate(); }
+        }
+        source.loop_passes.clear();
+        source.qsa_stream_rows.reset();
+        source.loop_state.reset();
         if (source.materialised_host_copy && host_kv_extents) {
             // The pages are unreferenced now, and a Host extent only goes back when every page in it
             // does. A source that never became a record has no history to run this on its way out.

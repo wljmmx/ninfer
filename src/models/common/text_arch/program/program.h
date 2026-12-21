@@ -40,6 +40,9 @@ class ProgramImpl;
 struct ContractAccess;
 // Only ever held by shared_ptr in this header (restore identity); defined in the implementation.
 struct PreparedCaptureBacking;
+// Loop local-state sidecars (program/storage/loop_checkpoint_sidecar.h), held by shared_ptr here.
+struct LoopQsaStreamSidecar;
+struct LoopStateSidecar;
 } // namespace detail
 class SequencePlanner;
 class Program;
@@ -260,6 +263,14 @@ struct CheckpointExport {
     std::vector<std::byte> qsa_stream_index;
     std::uint32_t qsa_stream_blocks = 0;
     std::uint32_t qsa_stream_source_row = 0;
+    // Loop adapter (T>=2): pass>=1 KV page runs in KVHistory::loop_passes order. Each run has the
+    // same page_count/page_bytes as the main run. Empty on T=1 / non-loop checkpoints.
+    std::vector<std::vector<std::byte>> loop_kv_bytes;
+    // Loop local-state sidecars captured by loop-parity: all-pass streamed-QSA rows
+    // (blocks, kv[pass 0..T-1], index[pass 0..T-1]) and pass>=1 StateImage bytes + matching extra
+    // per-slot QSA tails. Null on T=1 / old payloads.
+    std::shared_ptr<const detail::LoopQsaStreamSidecar> qsa_stream_rows;
+    std::shared_ptr<const detail::LoopStateSidecar> loop_state;
     // Payload written on demand by an external producer (a cache restore). When set, the importer
     // hands it the destination extent and never reads kv_bytes, so a 2.5 GB prefix is written once.
     // The export direction -- capture for a store -- leaves it empty.

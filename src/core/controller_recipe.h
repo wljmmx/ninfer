@@ -218,6 +218,12 @@ controller_recipe_env_defaults(const ControllerRecipeProfile& profile) {
     add("NINFER_MIN_FREE_AFTER_MIB", "600");
     add("NINFER_PREFILL_KEEP_TAIL_CAPTURE",
         profile.keep_tail_capture ? "1" : "0");
+    // Q54 PLE/QSA sidecars are now default-on for the gated q4native-262k recipe (docs 206):
+    // the third-tier/LMCache payload carries PLE history, QSA tail/index, streamed rows and the
+    // loop pass>=1 sidecars; measured C1/C2 262k LMCache restores OK with this on. This is only
+    // reachable when NINFER_CONTROLLER_RECIPE=1 and the scene is eligible; an operator's explicit
+    // NINFER_TIER_PLE=0 still wins through set_env_default and restores the safe-miss path.
+    add("NINFER_TIER_PLE", "1");
     if (profile.token_fast) {
         add("NINFER_MOE_TOKEN_FAST", "1");
         add("NINFER_Q5_C8", "1");

@@ -1077,13 +1077,22 @@ std::optional<TierSource> ProgramImpl::tier_open(const RequestBasePlan& base, st
     if (!plan.allow_prefix_reuse || !plan.prompt || plan.prompt->token_ids.empty()) {
         return std::nullopt;
     }
-    // A is local-checkpoint only for now: the third-tier payload carries pass 0's KV/state only,
-    // so a looped T>=2 request must prefill cold instead of restoring an incomplete prefix.
+    // A: the third-tier payload now carries the loop pass>=1 KV/state sidecars (LoopState span)
+    // when NINFER_TIER_PLE=1 is on. With the env off the measured behaviour is unchanged: a T>=2
+    // request prefill cold instead of restoring a payload we would not verify.
+    const auto& loop = ninfer::loop::loop_adapter();
     if (plan.loop_key >= 2) {
-        if (error != nullptr) {
-            *error = "the third tier carries no loop pass>=1 KV/state; T>=2 stays cold";
+        if (!tier_ple_payload_enabled()) {
+            if (error != nullptr) {
+                *error = "the third tier carries no loop pass>=1 KV/state without "
+                         "NINFER_TIER_PLE=1; T>=2 stays cold";
+            }
+            return std::nullopt;
         }
-        return std::nullopt;
+        if (!loop.loaded() || loop.num_passes < 2) {
+            if (error != nullptr) { *error = "looped request without a loaded loop adapter"; }
+            return std::nullopt;
+        }
     }
     // The payload is one main KV run and its state image. A request that also runs a draft/backend
     // cache (MTP, DFlash) would restore the half that validates and then claim coverage for the half
@@ -1194,6 +1203,59 @@ std::optional<TierSource> ProgramImpl::tier_open(const RequestBasePlan& base, st
             std::fflush(stderr);
             return std::nullopt;
         }
+        const bool has_loop_payload =
+            !kv.loop_kv_bytes.empty() || kv.loop_state != nullptr || kv.qsa_stream_rows != nullptr;
+        if (plan.loop_key >= 2) {
+            const std::size_t loop_extra =
+                loop.loaded() && loop.num_passes >= 2
+                    ? static_cast<std::size_t>(loop.num_passes - 1)
+                    : 0U;
+            bool loop_ok = has_loop_payload && loop_extra != 0 &&
+                           kv.loop_kv_bytes.size() == loop_extra && kv.loop_state != nullptr &&
+                           kv.loop_state->passes.size() == loop_extra &&
+                           kv.loop_state->qsa_tails.size() == loop_extra;
+            for (std::size_t pass = 0; loop_ok && pass < loop_extra; ++pass) {
+                if (kv.loop_state->passes[pass].size() != state.image_bytes ||
+                    kv.loop_state->qsa_tails[pass].size() != qsa_tail_slot_bytes) {
+                    loop_ok = false;
+                }
+            }
+            if (loop_ok && qsa_stream_model) {
+                const std::uint32_t want_blocks = (kv.frontier + 3U) / 4U;
+                loop_ok = kv.qsa_stream_rows != nullptr &&
+                          kv.qsa_stream_rows->blocks == want_blocks &&
+                          kv.qsa_stream_rows->kv.size() == loop_extra + 1U &&
+                          kv.qsa_stream_rows->index.size() == loop_extra + 1U;
+                for (std::size_t pass = 0; loop_ok && pass < loop_extra + 1U; ++pass) {
+                    if (kv.qsa_stream_rows->kv[pass].size() !=
+                            qsa_stream->checkpoint_row_kv_bytes(want_blocks) ||
+                        kv.qsa_stream_rows->index[pass].size() !=
+                            qsa_stream->checkpoint_row_index_bytes(want_blocks)) {
+                        loop_ok = false;
+                    }
+                }
+            } else if (loop_ok && kv.qsa_stream_rows != nullptr) {
+                loop_ok = false;
+            }
+            if (!loop_ok) {
+                std::fprintf(stderr,
+                             "[kvt] declined: payload has no complete loop pass>=1 sidecar "
+                             "(frontier=%u loop_key=%llu loop_passes=%zu payload_passes=%zu "
+                             "state=%d rows=%d)\n",
+                             kv.frontier, static_cast<unsigned long long>(plan.loop_key),
+                             loop_extra, kv.loop_kv_bytes.size(), kv.loop_state ? 1 : 0,
+                             kv.qsa_stream_rows ? 1 : 0);
+                std::fflush(stderr);
+                return std::nullopt;
+            }
+        } else if (has_loop_payload) {
+            std::fprintf(stderr,
+                         "[kvt] declined: loop payload offered to a T=1 request "
+                         "(frontier=%u loop_key=%llu)\n",
+                         kv.frontier, static_cast<unsigned long long>(plan.loop_key));
+            std::fflush(stderr);
+            return std::nullopt;
+        }
         if (std::getenv("NINFER_TIER_HASH_PROBE") != nullptr) {
             const auto hash_of = [](const std::vector<std::byte>& bytes) {
                 return core::tier_hash_bytes(
@@ -1212,6 +1274,45 @@ std::optional<TierSource> ProgramImpl::tier_open(const RequestBasePlan& base, st
                          hash_of(kv.qsa_stream_kv), kv.qsa_stream_kv.size(),
                          hash_of(kv.qsa_stream_index), kv.qsa_stream_index.size());
             std::fflush(stderr);
+            if (kv.loop_state) {
+                const auto fold = [](std::uint64_t hash, const std::vector<std::byte>& bytes) {
+                    for (const auto byte : bytes) {
+                        hash ^= static_cast<unsigned char>(byte);
+                        hash *= 1099511628211ULL;
+                    }
+                    return hash;
+                };
+                std::uint64_t kv_hash = 1469598103934665603ULL;
+                for (const auto& run : kv.loop_kv_bytes) { kv_hash = fold(kv_hash, run); }
+                std::uint64_t state_hash = 1469598103934665603ULL;
+                std::uint64_t tail_hash = 1469598103934665603ULL;
+                for (const auto& image : kv.loop_state->passes) {
+                    state_hash = fold(state_hash, image);
+                }
+                for (const auto& tail : kv.loop_state->qsa_tails) {
+                    tail_hash = fold(tail_hash, tail);
+                }
+                std::uint64_t skv_hash = 1469598103934665603ULL;
+                std::uint64_t sidx_hash = 1469598103934665603ULL;
+                if (kv.qsa_stream_rows) {
+                    for (const auto& row : kv.qsa_stream_rows->kv) {
+                        skv_hash = fold(skv_hash, row);
+                    }
+                    for (const auto& row : kv.qsa_stream_rows->index) {
+                        sidx_hash = fold(sidx_hash, row);
+                    }
+                }
+                std::fprintf(stderr,
+                             "[tier-loop-hash] load frontier=%u passes=%zu kv=%016llx "
+                             "state=%016llx tails=%016llx skv=%016llx sidx=%016llx\n",
+                             kv.frontier, kv.loop_kv_bytes.size(),
+                             static_cast<unsigned long long>(kv_hash),
+                             static_cast<unsigned long long>(state_hash),
+                             static_cast<unsigned long long>(tail_hash),
+                             static_cast<unsigned long long>(skv_hash),
+                             static_cast<unsigned long long>(sidx_hash));
+                std::fflush(stderr);
+            }
         }
         if (expected_frontier != 0 && kv.frontier != expected_frontier) {
             // The index entry and the block it names disagree: the note is stale (the block was
@@ -1312,6 +1413,11 @@ std::optional<TierSource> ProgramImpl::tier_open(const RequestBasePlan& base, st
             source->qsa_stream_index = std::move(kv.qsa_stream_index);
             source->qsa_stream_blocks = kv.qsa_stream_blocks;
             source->qsa_stream_source_row = kv.qsa_stream_source_row;
+        }
+        if (plan.loop_key >= 2) {
+            source->qsa_stream_rows = kv.qsa_stream_rows;
+            source->loop_state      = kv.loop_state;
+            // source->loop_passes was filled by import_checkpoint_source (pass>=1 KV runs).
         }
         std::fprintf(stderr,
                      "[kvt] reopened key=%016llx/%u frontier=%u pages=%u bytes=%zu%s%s%s%s\n",
