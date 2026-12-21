@@ -4005,7 +4005,11 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
             if (step.layer + 1 == loop_adapter_now.core_end) {
                 loop_capture_residual(loop_mprev_, loop_tokens);
             }
-            set_linear_state_slots(0, 0);
+            // Restore the caller's pass-0 base slots, not zero: after the last extra core pass
+            // the schedule runs the pass-0 coda layers (32..47 on Flash-Next), which are not
+            // loop_pass and would otherwise read/write scalar state slot 0 (a T1 checkpoint's
+            // base slot) instead of this request's active base slot.
+            set_linear_state_slots(loop_base_source_slot_, loop_base_destination_slot_);
         } else if (loop_adapter_now.loaded() && !ninfer::loop::loop_adapter_bypass() &&
                    step.pass == 0 && step.layer + 1 == loop_adapter_now.core_start) {
             if (loop_scratch_resize(loop_tokens)) {
