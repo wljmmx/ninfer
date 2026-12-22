@@ -11328,3 +11328,114 @@ applied（没有 queued 介入）：
 - **根因**：`ModelInstance::adaptive_pool_floor_mib()` 仅 precision 计算安全floor；Qwen4Exp IQ3 返回0，governor仅用wddm_pool_floor=1024MiB，允许把expert pool缩小到&始于startup preheat/static complement所需per-bank seats以下（202→182），pivot exact-partition失败；后续prefill host arena slots全in-flight。native/e2v5同类（ggml/static或preheated complement）也会受影响。
 - **修复（不改governor enable）**：`adaptive_pool_floor_mib()` 对所有 **non-precision** generation variants 直接返回 `current_mb`（当前expert pool大小）作为安全floor：governor仍 enabled、仍进入stable/cache drop/monitor/release，日志 `expert_pool cannot shrink further ... adaptive seat geometry floor=<current>` 并**跳过不安全pool shrink**；不改host/static补集，不产生pivot失配。precision保留既有 `need_held=count-window/banks+2` 限缩（18280→17807）+seed geometry reconcile。显式 `NINFER_WDDM_GOVERNOR=0` 仍可opt-out，但不再需要以禁用governor规避。覆盖 Q4 q4native/e2、Q4X IQ3/e2v5/native全部六件（任意有host tier/preheated complement）。
 - **待验证**：当前c8kv GPU test中、c1 exact build窗口归他们；本改动仅source，首次serve build尝试因 concurrent link LNK1104未完成（exe暂缺）；待GPU GRANT后需：IQ3 full 262k C1 default（预期 governor enabled active=true? free低但`cannot shrink further`，pool保持16208，host tier/pivot/HTTP200完成；guard min_free安全）；native/e2v5 262k/low-free同验证；q4native/precision既有floor/seed不回归、24-id/PPL。**未宣称IQ3通过**。
+
+## 266. 2026-12-22 10:3x–10:4x task-17：per-expert 默认 streamed-QSA host tier；Q4-35B e2 262k 的 control / page-in 统计 / 24-id / PPL / 31k prompt 实测
+
+**状态**：代码 `4a8965d4a`（仅 `src/runtime/engine/model_instance.cpp` 4 hunks，已在 HEAD）；本节是其验证。
+GPU 本轮 GRANT：bench_mutex 外层 + bench_guard 内层（min-free 12000 / start-min 16000），一次一个 server，
+全部 rc=0、killed=false、无 OOM/crash。gates 用 `ninfer.exe` 10:30:58（HEAD ff091a890）；31k prompt smoke
+用 controller-wire 修 IQ3 后重建的 serve 10:37:29（HEAD 24c725aea，task17 helper 相同）；其余 smoke 用
+10:30:44/10:31:02 build。Qwen4Exp 三件归 task-19（c1-decode）；IQ3 262k 的 HTTP 500 是 task-18 governor
+shrink 与 static-seat geometry 冲突（`adaptive_pool_floor_mib()` 仅 precision 有效），不是本 host tier；已由
+controller-wire `24c725aea` 修（§265），IQ3 Qwen4Exp 复测待其完成。
+
+### (1) 改动（4a8965d4a，默认只影响 per-expert 的长上下文场景）
+
+- 把原 `apply_family_decode_defaults` 的 streamed-QSA 自动 profile 整段抽成
+  `apply_qsa_streamed_profile_defaults(EngineOptions&)`：`NINFER_QSA_VISIBLE_TOKENS`(>262k)、
+  `NINFER_QSA_HOST_TIER=1`、Q8、COARSE、c>=4 LEAF_HOST、c>=4 SLOTS(8192；vision c8 4096)、
+  c>=4 且 ctx>=262144 STATE_IMAGE_DEVICE_SLOTS=1、vision merged-token/active-concurrency caps、
+  loop-adapter 自动 streamed（按 controller mode/max_context 阈值：auto>=128k）。
+- `per_expert_objects` early-return 前调用同一 helper；其它 resident-expert defaults（static placement、
+  alias、host-leg、GGML grouped 等）仍跳过。
+- 删除 `if (per_expert_objects) set_env_default("NINFER_QSA_STREAMED","0")`。
+- 非 per-expert 路径把原 block 换成同内容 helper 调用 → q4native/precision 语义不变。
+- **显式 env 仍赢**（`set_env_default` 只填空）：`NINFER_QSA_STREAMED=0` 实测回到 legacy paged KV。
+- 旧 e2 streamed 失败根因（历史日志 `.temp/qsa_stream/e2_console_with_profile.log.err`）：QSA streamed 其实已
+  初始化成功（`[qsa-stream] layers=10 ... n_slots=8192 host_tiered=1 host_total_mib=5440 ... free_after_mib=2036.4`），
+  之后在 `initializing runtime` 才 `bad allocation`；该 run `[ctl] host memory guard free phys=18745 MiB |
+  commit headroom=500 MiB | allowance=0`（主机被其它进程占到只剩 18.7GB），不是 QSA 本身不可用。
+
+### (2) Q4-35B e2 @ max_context=262144 C1，clean env（无任何 NINFER_*）
+
+日志 `.temp/kvqsa/kvqsa_e2_262k_c1_default.{err,json}`（09:05 build，含本 helper；4a8965d4a 之前数分钟 build，
+功能等价）：
+- `[qsa-stream] layers=10 blocks_per_row=65536 n_blocks=65536 n_slots=32768 block_bytes=2176 host_tiered=1
+  host_total_mib=1360.0 slots_total_mib=680.0 index_total_mib=82.5`；`coarse_index_total_mib=20.6`；
+  `streamed_device_mib=791.9 free_after_mib=2107.2`；`[qsa-policy] controller=auto window_cap=131072
+  large_cap=32768 demand=1 batch_blocks=8192`。
+- `[kv-plan] lanes=1 ... maximum=4682 mode=auto`；`[kv-tier] declared=4682 logical=4682 resident=4682 |
+  payload_stride=2560 ledger_stride=0 ... device=1094623488 host_payload=0`（修前 task-16：payload_stride=389120、
+  device=2904497408）。KV payload 4682×2560=12MB dummy main-KV；真 KV 在 QSA host tier。
+- `[ctl] host tier: mode=pinned ... payload=6320 MiB | pool=15977 MiB`；`host memory guard free phys=46372 MiB
+  | allowance=34084`；`host split free=39986 | kv-host=25118 | expert-arena=6320 | combined=31438`。
+- ready 36.2s；prompt 1264 / out 16：TTFT 1.9s、total 2.1s、prefill 681.7 tok/s、decode 51.7 tok/s，error null。
+
+### (3) 显式 `NINFER_QSA_STREAMED=0` control（显式 env 仍赢）
+
+日志 `.temp/kvqsa/kvqsa_e2_262k_c1_streamed0.{err,json}`：ready 34.1s，dt 2.82s，1264→16，error null。
+无 `[qsa-stream]` 行；`[kv-tier] declared=4682 logical=4682 resident=4682 | payload_stride=389120 ... |
+device=2904497408` = **legacy paged QSA 全 Device**（与修前一致）。即 per-expert 默认变更可被显式 env 完全撤回。
+
+### (4) 实际 host-tier page-in 计数（HOST_TIER_STATS + TIER_EVENTS；诊断性 demand 分支）
+
+日志 `.temp/kvqsa/kvqsa_e2_262k_c1_stats.err`（env：`NINFER_QSA_HOST_TIER_STATS=1
+NINFER_QSA_NO_TIER_WINDOW_DIRECT=1 NINFER_QSA_TIER_EVENTS=1`；e2 的 CUDA graph 本来因 host fetch 被跳过，
+所以 eager demand 路径可直接观测）。ready 34.2s，dt 3.65s，1264→16 OK：
+- `[qsa-stream] ... n_slots=32768 host_tiered=1 host_total_mib=1360.0 ... free_after_mib=2131.8`。
+- 每层每 pass：`[qsa-host-prepare] layer=N tokens=22 w=22 b=1 vis=22 blocks=6 window=65536 total=..
+  direct=hostpin new=6` → `[qsa-host-batch] misses=6 batches=1 batch_cap=8192 window=65536 bytes=13056` →
+  `[qsa-tier-ev] layer=N row=0 len=22 group=22 hits=0 misses=6 overflow=0`。即真实 **host→device page-in 计数：
+  6 blocks/layer/pass**（22-token prefill pass，10 layers），无 overflow；pin window 从 host 取新块 6/layer。
+  默认（非诊断）路径走 tier_window_direct（`direct=1`，整段 visible prefix 一次 pin），同样 host_tiered=1。
+- 这同时证明 host 是 KV 权威（device slots 为 cache），miss 时按 demand 从 host window 回读/上传。
+
+### (5) 24-id 与 PPL 门禁（`.temp/kvqsa/gates_task17.json`，日志 `gate24_e2_*.log` / `ppl_e2_*.log`）
+
+| gate | arm | rc | 结果 |
+|---|---|---:|---|
+| 24-id fp8@ctx1024 | default | 0 | **golden 匹配** `760 1156 369 30506 1092 7701 310 381 449 23513 5020 593 3274 4108 883 2548 286 2414 3376 48 16451 19 12 18` |
+| 24-id rk4v4@ctx262144 | **default（streamed，host_tiered=1）** | 0 | `760 1156 369 30506 1092 7701 310 381 264 11937 314 449 23513 2128 883 2548 286 2414 2512 328 48 16451 19 12` |
+| 24-id rk4v4@ctx262144 | `NINFER_QSA_STREAMED=0`（legacy） | 0 | **与上一行逐位相同** ✓ |
+| PPL fp8@512/256 | default | 0 | `overall 1441 0.161579 1.175366`（golden 匹配） |
+| PPL rk4v4@512/256 | default (streamed off) | 0 | `overall 1441 0.162690 1.176672` |
+| PPL rk4v4@512/256 | `NINFER_QSA_STREAMED=1`（`[qsa-stream] ... n_blocks=128 n_slots=128 host_tiered=1 host_total_mib=2.7`） | 0 | **同值** `overall 1441 0.162690 1.176672` ✓ |
+
+即 streamed QSA host-tier（含 Q8/coarse profile）与 legacy paged 在 24-id 与 PPL 上数值等价；短 ctx golden 不变。
+
+### (6) 长上下文 request：e2 @262144 C1，chars=104000（31,113 prompt tokens）
+
+日志 `.temp/kvqsa/kvqsa_e2_32k_default.{err,json}`（serve 24c725aea build；guard `.temp/kvqsa/guard_32k.json`
+min_free 34986.1 MiB, elapsed 52.0s, rc=0, killed=false）：
+- `[qsa-stream] layers=10 ... n_slots=32768 host_tiered=1 host_total_mib=1360.0 streamed_device_mib=791.9
+  free_after_mib=2167.9`；ready 32.2s。
+- prompt **31,113** → out 8：**TTFT 18.0s / total 18.2s**，prefill **1.73k tok/s**（5s 窗口 816.7 / 2.46k / 1.64k），
+  decode 41.7 tok/s；error null，alive after=true。guard 未 kill。
+- 同批 guard `.temp/kvqsa/guard_final.json`（streamed0+stats+6 gates）：initial free 51256.7 MiB →
+  min_free **34515.2 MiB**，elapsed 227.2s，rc=0。
+
+### (7) 六 artifact 矩阵（截至本轮）
+
+| artifact | per-expert | 262k default | host_tiered/host_total | 证据 |
+|---|---|---:|---|---|
+| Q4 q4native | 否 | streamed（既有；helper 重构等价） | 1 / 1360 MiB（C1，recipe slots65536） | task-16 `mx_qwen4_q4native_262k_c1.err` |
+| Q4 precision | 否 | streamed（既有） | 1 / 1360 MiB（C1，slots32768，free_after 0.0） | task-16 `mx_qwen4_precision_262k_single.err` |
+| Q4 e2 | **是** | **streamed（本次）** | 1 / 1360 MiB（C1，slots32768，free 2107.2） | 本节 (2)-(6) |
+| Q4X IQ3 full | 否 | streamed（同修前） | 1 / 1632 MiB（C1） | c1-decode T1：host tier 成功，**请求 500 是 task-18 governor shrink 冲突**（§265 已修 24c725aea，待重测）|
+| Q4X e2 v5 | 是 | **streamed（本次）** | 1 / 1632 MiB（C1，slots32768，free 0.0，pageable） | c1-decode：ready 132.9s，TTFT48.0s，prefill260tok/s，decode1.6tok/s，error null |
+| Q4X native full | 是 | **streamed（本次）** | [待测] | c1-decode task-19 |
+
+边界/待办：
+- **e2 C1 默认 `n_slots=32768` 对“真 262k prompt”未验**：q4native 的 262k recipe 用 slots=65536；C1
+  视 visible_blocks=65536>32768 时 `tier_window_direct` 的 resolver union 可能超 slots（该分支无 overflow
+  检查，§153/§154）。若要让 e2 也支持真 262k prompt：加 `NINFER_QSA_STREAM_SLOTS=65536`（+~680 MiB device；
+  e2 free 2107 MiB 可承受）或 `NINFER_QSA_TIER_DIRECT_GUARD=1 NINFER_QSA_SAFE_HOST_FALLBACK=1`（§154 已在
+  C1/C8 262k 证明）。本轮只验到 max_context=262144 + 31k token prompt（且 31k 时 union≤visible=7780<32768）。
+- Qwen4Exp e2v5 host tier 生效但 host pageable (56892 MiB) + free_after=0.0、prefill 260 tok/s 很慢；
+  IQ3/native 等 c1-decode T1/T2 与 governor 修复后的复测；不要把“host_tiered=1”写成“e2v5 生产可用”。
+- 本轮未重测 q4native/precision（helper 是语义等价重构；其 final3/task-16 证据保留）。
+
+工具/证据：`.temp/kvqsa/{smoke.py,gates_task17.py,batch_final.py}`、`gates_task17.json`、`guard_final.json`、
+`guard_32k.json`、`kvqsa_e2_262k_c1_{default,streamed0,stats}.{err,json}`、`kvqsa_e2_32k_default.{err,json}`、
+`gate24_e2_*.log`、`ppl_e2_*.log`。GPU 验证在 lead GRANT 下经 `bench_mutex.py` 外层 +
+`bench_guard.py --min-free-mb 12000 --start-min-free-mb 16000` 内层，一次一个 server。
