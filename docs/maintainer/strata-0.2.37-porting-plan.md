@@ -50,11 +50,11 @@
 |---|---:|---:|---:|
 | `host_total_mib` | 1632.0 | 1632.0 | 1632.0 |
 | `slots_total_mib` | 816.0 | 816.0 | 816.0 |
-| `index_total_mib`（含 coarse 24.8） | 99.0（coarse24.8） | 99.0 | 99.0 |
+| `index_total_mib`（leaf，不含 coarse；coarse 另 24.8） | 99.0（+coarse24.8） | 99.0 | 99.0 |
 | `streamed_device_mib` | **950.2** | **950.2** | **950.2** |
 | `free_after_mib` | floor run **58.0**（10:37）；cap_check run **50.3**（11:05） | **0.0** | **0.0** |
 | host tier 形态/专家载荷 | pinned 28395MiB；free 47094，reserve8192 | pageable dynamic，grant6055，payload56892；free48440，margin16384 | pageable dynamic，grant6072，payload54420；free48581，margin16384 |
-| host KV budget（legacy，非 pin ceiling） | 25,928,927,232 B | 26,725,675,008 B | 26,753,138,688 B |
+| host KV budget（legacy，非 pin ceiling；IQ3 floor/cap） | floor 25,928,927,232 / cap 26,660,435,968 B | 26,725,675,008 B | 26,753,138,688 B |
 
 1. **host pin ceiling（决定 auto-KV 的 host 侧是否够）**：
    - IQ3：floor run（10:37，`free=47094`，free_after58.0）`47094 − expert payload 28395 − reserve 8192 = 10507 MiB` 可供 KV/state；QSA host 1632 占用后余 **8875 MiB**。cap_check run（11:05，`free=48496`，free_after50.3）为 `48496−28395−8192=11909 MiB`，扣 1632 后余 **10277 MiB**。按 Strata `compute_host_kv_pin_ceiling` 的 OS-only 口径（host total 64GB >34GB，`os_reserve=6144`）：floor run `47094 − (28395+6144)=12555`，扣 1632 后余 10923MiB；cap run 约 `13957−1632=12325MiB`。→ **1632MiB QSA host 足够**。
