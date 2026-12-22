@@ -1,5 +1,11 @@
 # Qwen4 / Qwen4Exp — FINAL report (2026-12-22, final4)
 
+> **Historical final4 report — superseded by final5 (2026-12-23).** See
+> `final-report-2026-12-23.md` and the final5 section of `qwen4-a3b-release-notes.md`
+> (code HEAD `9fc7ef42f`, packaging docs HEAD `78a5c33d0`, release
+> `R:\infer-a3b-release-20261223-final5`). The final4 release directory was removed after
+> final5 passed; this file is kept for carried-forward features/no-go history only.
+
 - Repo: `H:/TeleAgentWorks/ninfer-4090-port/ninfer`, branch `qsa-host-tier-batch-pager`.
 - Final release build: HEAD **`b51bfc7f5`** (`b51bfc7f533129404590a79c63811f6adcff6491`), clean tree.
   `b51bfc7f5` changes only `tests/test_controller_recipe.cpp` (universal-governor expectation);

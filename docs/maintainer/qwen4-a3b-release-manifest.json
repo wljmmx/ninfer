@@ -1,7 +1,7 @@
 {
   "product": "ninfer (Strata port, Qwen4-35B-A3B)",
   "target": "Windows x86_64, CUDA sm_89 (RTX 4090 24 GB)",
-  "builtUtc": "2026-12-22T09:03:07.3567701Z",
+  "builtUtc": "2026-12-22T16:43:01.4621537Z",
   "programs": [
     "ninfer.exe",
     "ninfer-serve.exe",
@@ -84,18 +84,18 @@
     "README.md"
   ],
   "notes": [
-    "no environment variables are needed for the default paths; the generic adaptive-seat auto policy is the default for the runtime controller (NINFER_ADAPTIVE_SEAT_POLICY unset/empty=auto; explicit static|dynamic|cost|log override/opt-out)",
-    "task49 default: precision keeps existing static seats (auto 4K C1 10.91s, no 139s regression); v6 IQ3 and q4native no-static choose dynamic-resident (11.365s / 5.559s); v6 IQ3 32K auto dynamic 19.183s; 262K auto policy not separately tested; task44/45/46 limited historical arms and task35 limited; R4/R5/R6/R8/R9/R10/T4 no-go",
-    "NINFER_CONTROLLER_RECIPE=1 selects the variant-aware measured Qwen4 recipe (auto/performance/stable) across six artifacts; explicit NINFER_* env wins; live mode switch via POST /control/mode; /control/state.recipe reports variant/family_policy/profile, hot_set, auto_safe, prefill_chunk, loop flags and restart_required",
-    "runtime hot-set controls: GET /control/state.recipe.hot_set exposes pending/pending_action/applied/profiles/env_locked/env_lock_reason; POST /control/hot_set accepts adaptive, policy auto|off, action relearn|reprofile|fallback, profile (from profiles, empty clears); 200 applied / 202 queued / 400 invalid / 409 env locked; HTML console state card has real runtime controls; startup env controls remain advanced opt-out",
-    "WDDM runtime governor enabled by default for all six variants (NINFER_WDDM_GOVERNOR=0 opt-out), with safe shrink floors (precision adaptive geometry ~17807 MiB; non-precision safe); pool shrink one-way until restart; loop runtime enabled by default under recipe with loop-safe pressure handling",
-    "LMCache coverage T1 6/6 and T2 6/6 (e2v5 T2 pass via L1=4 arena8192 upload2 guard floor8000); auto/no-env T1 4/4 healthy-service pass (q4native recipe, Qwen4Exp e2v5/native/IQ3 L1=1); T2 no-env paired unverified (requires loop adapter env); fake/forced absent configure timeout ~30s; auto PLE after bounded TCP probe; task35 limited",
-    "loop: runtime multi-T console/auto (off/auto/t2..t8; T>8 rejected); Qwen4 dual-coda T2/T3 only; Qwen3.8-27B dense non-HC T2/T4/T8 C1-C4 (C8 untested); Flash-Next qwen4_exp hc4 T2/T4/T8 C1 max-context 8192; no golden for 27B/FlashNext; multi-outcome accepted; external tier/LMCache T2 C1/C2 + T3 C1; NINFER_TIER_PLE default-on in recipe only",
-    "PLE RowReader auto 8-way true LRU default (budget>=1152B; small-budget 4-way fallback); NINFER_PLE_ROW_LRU override/optout only; Qwen4Exp KV host tier universal across six artifacts; Q4X learning cache-preserve/dynamic-resident fixes; 24-id/PPL goldens q4native/precision/e2; canonical clean decode ~185.5; final3 features retained",
-    "Flash-Next IQ3 full artifact (text+vision+mtp+dflash2) verified; native Path A full artifact complete but perf-negative (host capacity); Path B NINFER_GGML_GROUPED_IQINT8=1 opt-in default off; known limits and final report: docs\\final-report-2026-12-22.md; release notes: docs\\release-notes.md"
+    "final5 built from clean code HEAD 9fc7ef42fed44f1b2d4351d560c40d2ae4cd73cf (task65 ae1f4ab81 + P0d 8b706780d + P2 sizing groundwork 9fc7ef42f); packaging docs/copy HEAD 78a5c33d0a6d93e6b1390cd588847858c01cb3f4 (task66). final4 directory was removed after final5 verification; final5 is the sole R release directory.",
+    "task57: P0/P0b/P0c/P0d MTP guard hardening; P0d drains in-flight upload turns and synchronizes before host-leg pivot rewrites. P2 is SIZING GROUNDWORK ONLY (1024 route ids / 41 layer slots; inert for columns==1). Full device-only verify is NOT implemented; speculative graph is NOT enabled — spec runs eager draft path, engine.cuda_graph=false; console never auto-adds --no-cuda-graph. P0d hardening is not proven root cause of a once-seen flake (not reproduced in 18 P0c + 10 P0d short runs).",
+    "vision weights are host-resident by default and promoted to device on first image request (singleflight; pure-text never promotes): 280664992 bytes (267.7 MiB) in 333 objects. task60 first-image reclaim guard logs [vision-reclaim] no-shrink or shrink expert pool in 512 MiB steps (floor 1024 MiB), replans static host seats and recaptures at idle before upload; insufficient room is a per-request HTTP 503 while worker stays alive; MTP 120->123 bank profile is loaded before extension.",
+    "task65 re-enables vision-span checkpoint reuse by default after snapshotting local streamed-QSA rows for non-loop checkpoints: first image White cache0; same image after text White cache96; different red image Red cache0; text after OK. Old task64 refusal is explicit opt-out NINFER_VISION_PREFIX_REUSE=0 (operator env inherited from console/engine environment, not in validated startup widget). Task66 updated console/README copy to this default.",
+    "throughput task62: throughput line/JSONL state service_interval_wall and idle_included; console rate keeps legacy 5 s plus rolling_15s/rolling_30s/cumulative and 5 s band (1 s min-max). task63 console audit: 30 s wall avg primary, 15 s/5 s/cumulative subline, separate 30 s vs 5 s chart series, last-completed active-work line (prefill=computed_prefill_tokens/prefill_seconds; decode=max(completion_tokens-1,0)/decode_seconds); stale copy fixed (TTFT p99, CUDA Graph from info, hot-set/draft-token/auto-spec labels, vision copy, near-tier/reclaim log hints).",
+    "final4 features retained: generic adaptive-seat auto default (NINFER_ADAPTIVE_SEAT_POLICY unset/empty=auto; precision keeps static, v6 IQ3/q4native dynamic, precision forced-dynamic 139s bug fixed); six-artifact controller state switching + runtime POST /control/hot_set API/console; WDDM governor default-on safe floors; LMCache T1 6/6 + T2 6/6 (e2v5 via L1=4, guard floor8000) and auto T1 4/4; Q4X learning fixes; PLE RowReader auto 8-way LRU; Qwen4Exp KV host tier; final3 gains.",
+    "final5 gates on clean-built same binaries: q4native/precision/e2 24-id/PPL exact (q4native 0.161607/1.175399; precision 0.163670/1.177825; e2 0.161579/1.175366); vision smoke same image cache96 / different red cache0 / text after OK; canonical clean bench pp4096 ~12337/12330, tg128 185.40/185.53; controller_recipe unit ok, kv_checkpoint ALL OK; console loop/state/env tests pass.",
+    "limits carried: LMCache T2 no-env paired unverified; 262K auto seat policy not separately retested; R4/R5/R6/R8/R9/R10/T4 and R1/R2 no-go records remain; full device-only verify/spec graph not implemented; P2 sizing only. Model/.temp/Unsloth untouched. Release notes: docs\\release-notes.md; final report: docs/maintainer/final-report-2026-12-23.md."
   ],
-  "commit": "b51bfc7f533129404590a79c63811f6adcff6491",
-  "release": "2026-12-22-final4",
+  "commit": "9fc7ef42fed44f1b2d4351d560c40d2ae4cd73cf",
+  "docsCommit": "78a5c33d0a6d93e6b1390cd588847858c01cb3f4",
+  "release": "2026-12-23-final5",
   "expertProfile": {
     "path": "profiles\\q4_expert_profile.bin",
     "bytes": 122880,

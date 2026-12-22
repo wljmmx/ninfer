@@ -1,5 +1,143 @@
 # ninfer Qwen4-35B-A3B (Strata port) — release notes
 
+## 2026-12-23 — final5 release: task57 P0/P0d MTP guards + P2 sizing groundwork, host-resident lazy vision + dynamic reclaim, task65 vision-span cache re-enabled, task62/63 throughput+console audit
+
+Runtime code: **`9fc7ef42fed44f1b2d4351d560c40d2ae4cd73cf`** (task65 `ae1f4ab81` + P0d `8b706780d` + P2 sizing groundwork `9fc7ef42f`); packaging docs/copy HEAD **`78a5c33d0a6d93e6b1390cd588847858c01cb3f4`** (task66 on top; only docs/copy after `9fc7ef42f`). Branch `qsa-host-tier-batch-pager`; worktree clean. Full **`--clean-first`** rebuild from this tree: all four programs linked 2026-12-23 00:43:01–00:43:13 +08:00 (13.7 min; 1168-step build log `.temp/release_final/build_final5.log`); both unit test exes were built at 00:37 and pass.
+
+Release folder: **`R:\infer-a3b-release-20261223-final5`** (28-file shape: 4 programs, 13 runtime DLLs, `console/`, `docs/`, `profiles\q4_expert_profile.bin`, `manifest.json`, `SHA256SUMS.txt`). **Final5 is the sole release directory in `R:\`**: the prior `R:\infer-a3b-release-20261222-final4` was verified and then removed per user cleanup after final5 passed; the other five old release dirs were already absent. `model/`, `.temp/`, `Unsloth` etc. were untouched.
+
+All four final5 executables were rebuilt from the clean object set; hashes below are the gate binaries. The bench is the newly built `ninfer_bench.exe` (not a carried-forward final4 binary).
+
+| program | bytes | SHA-256 |
+|---|---:|---|
+| `ninfer.exe` | 467,109,888 | `a5888cb6ba63058d12418aceb0933dc6e517ae6d51ae52cf20a53aa72f901529` |
+| `ninfer-serve.exe` | 468,885,504 | `a17aa8c33740f72273b56577929fc240092f298c277a1ce6beadc2737299110f` |
+| `ninfer-perplexity.exe` | 465,209,856 | `f03629e4b6dcd5e9566378b18de14fa4c0ff2b7d2dfd64b6e58d6a086a8f1a85` |
+| `ninfer_bench.exe` | 466,467,840 | `58deb842806e8b3ad409d3e8720a4db124af022a160749a0619cf538a01e9dac` |
+
+### What changed since final4
+
+- **MTP verify guard — P0/P0b/P0c + P0d (task57), graph remains disabled for spec.** `VerificationPassScope`
+  marks the target-verify rectangle; host-leg wide verify and MTP alignment block are refused;
+  the fused MTP draft block has its own `draft_block_` flag (excluded from the permanent
+  host-leg pivot / static-seat partition). The 120-bank MTP profile is extended to 123 banks at
+  startup and again at vision reclaim. **P0d (`8b706780d`)** drains in-flight upload turns and
+  synchronizes the stream before `pivot_install` rewrites pool sets. This is **hardening** for a
+  rare warmup crash seen once in a c1 run and **not reproduced in 18 P0c + 10 P0d short MTP
+  runs**; do not claim it is proven to be that race's cause. MTP eager is stable: 4000/32 k3 C1
+  10/10 after P0d; 13500/256 decode 52.1 tok/s / acceptance 54.5%; DFlash2 eager C1 13500/256
+  decode 77.2 / acceptance 16.8% (k12 columns13 stays split path).
+- **P2 is sizing groundwork only — full device-only verify and speculative graph are NOT
+  implemented.** `9fc7ef42f` raises fixed device admission/seat-mirror capacity to 1024 route ids
+  and 41 layer slots (mirror words `2624+kAdmitMaxIds`; mirror count `41*3`; default
+  `NINFER_POOL_SEAT_LAYERS`/`seat_upload_streams_`), including the MTP draft layer slot. It is
+  inert for the existing columns==1 prototype and is not an enabled verify path. The earlier
+  speculative-graph experiment `14c6193aa` was reverted (`702edd3f0`). **No speculative graph is
+  enabled or claimed**; the engine still logs `[graph] disabled: speculative decoding (mtp)
+  runs the draft path eagerly` and `/monitor/info.configuration.engine.cuda_graph=false` on
+  the MTP path. Console never auto-adds `--no-cuda-graph` (task51/63); only an explicit operator
+  flag is passed through.
+- **Host-resident vision weights with first-image lazy promotion (task58).** All 441 vision
+  bindings / 333 unique objects (280,664,992 B = 267.66 MiB) bind `Residency::Host`; the first
+  image request promotes them to device singleflight (`[vision] host-resident weights: ...
+  device upload deferred to first image request` → `[vision] promoted host-resident weights to
+  device: ... resident for reuse`). Pure-text requests never promote/upload; text path is untouched.
+- **Task60 dynamic MoE reclaim guard for the first vision upload.** Before allocating the
+  promotion arena, the engine runs a singleflight guard; with insufficient headroom it shrinks
+  the MoE expert pool in 512 MiB steps (floor 1024 MiB), replans static host seats and does the
+  graph recapture at a real idle boundary, then logs `[vision-reclaim] ... -> upload allowed`
+  and promotes. With enough free memory it logs `... -> no shrink`; if it still cannot make room
+  the request is refused at request level (HTTP 503), the worker stays alive, and text after
+  succeeds. MTP profiles load before the 123-bank extension; deferred recapture / drain fixes
+  are in this set. See `.temp/task58/REPORT.md` and `docs/maintainer/console-audit...`.
+- **Vision-span checkpoint cache re-enabled (task65, after task64).** Task64's wrong
+  second-image answer was not an image-digest collision: local streamed-QSA rows were snapshotted
+  only when the loop adapter was loaded, so the non-loop q4native T1 checkpoint had no
+  `local_qsa_stream` sidecar and depended on a lane row overwritten by intervening text.
+  `capture.cpp`/`pause.cpp` now snapshot local QSA stream rows for every enabled streamed-QSA
+  mode (passes=1 + loop passes) and restore resets the replay map. **Default now reuses the
+  validated media span**: first image `White` cache0; same image after an intervening text
+  request `White` **cache96**; a different red image `Red` **cache0** (no image collision);
+  24-id/PPL exact. The old task64 refusal is only the opt-out **`NINFER_VISION_PREFIX_REUSE=0`**
+  (text-only prefixes stay reusable); set it in the operator environment that starts the
+  console/engine (it is not in the validated startup-env widget whitelist). Task66 updated the
+  console/README/audit copy to this default; no “disabled” claim remains.
+- **Throughput observability task62 + full console audit task63.** Engine throughput line and JSONL
+  keep raw tokens but add `rate_basis="service_interval_wall"` / `idle_included=true`; the
+  `/api/engine.json` rate exposes legacy 5 s plus `rolling_15s`, `rolling_30s`, `cumulative` and
+  a 5 s band (1 s min–max). The console renders 30 s wall avg as primary, 15 s/5 s/cumulative in
+  the sub-line, separate 30 s vs 5 s chart series/labels, and a last-completed line using
+  active-work denominators (`computed_prefill_tokens/prefill_seconds`; `max(completion_tokens-1,0)/
+  decode_seconds`). The task63 audit fixed stale/misleading copy across cards/help/README:
+  removed old plan strip and hard-coded policy values, fixed the `TTFT p99` field to actually use
+  p99, replaced `CUDA Graph 未发布` with `/monitor/info.configuration.engine.cuda_graph`,
+  corrected hot-set/draft-token/auto-spec labels, added the task65 vision note and near-tier
+  / reclaim / log hints. Code helpers and contract tests are in `test_console_control_state.mjs`;
+  console/runtime semantics were not changed.
+- **Carried forward from final4 (see the final4 section below):** generic adaptive-seat auto default
+  (task44–49; precision keeps static, v6 IQ3/q4native dynamic, 139 s precision forced-dynamic bug
+  fixed), six-artifact controller state switching + runtime `/control/hot_set`, LMCache T1 6/6 +
+  T2 6/6 (e2v5 via L1=4, guard floor8000) and auto T1 4/4, Q4X learning fixes, PLE RowReader LRU,
+  Qwen4Exp KV host tier, and all final3 features. LMCache T2 no-env remains unverified; 262K
+  auto seat policy was not separately retested in this audit.
+
+### Final5 gates on the clean-built executables
+
+- **24-id / PPL — all PASS** (clean env; bench_mutex + guard floor8000; guard min_free 14241.4 MiB,
+  killed=false, 89.6 s; logs `.temp/release_final/final5_variant_gates.out`, `final5_gate_*`):
+  - q4native 24-id: `760 1156 682 8194 1092 7701 310 381 449 23513 4108 593 3274 3874 883 2548 286 2414 3376 48 16451 19 12 18`;
+    PPL `overall 1441 0.161607 1.175399`.
+  - precision 24-id: `760 1156 369 30506 1092 7701 310 381 449 23513 5020 883 2548 286 2414 2512 328 48 16451 19 12 18 20 33`;
+    PPL `overall 1441 0.163670 1.177825`.
+  - e2 24-id: `760 1156 369 30506 1092 7701 310 381 449 23513 5020 593 3274 4108 883 2548 286 2414 3376 48 16451 19 12 18`;
+    PPL `overall 1441 0.161579 1.175366`.
+- **Vision smoke on final5 (console launch, q4native max_context8192 C1 fp8, `--vision --spec mtp
+  --draft-tokens 2 --no-thinking`; guard min_free 21380.5, killed=false, 26.8 s):**
+  image1 white cache0 (prompt103) → text_between OK → **same image2 white cache96** (0.089 s) →
+  **different red image3 `Red` cache0** → text_after OK (cached21). Response
+  `usage.prompt_tokens_details.cached_tokens` used; launch argv has **no `--no-cuda-graph`**.
+  Logs: `[vision] host-resident ...`, `[vision-reclaim] free=815.6 ... shrink expert pool
+  17692.0 -> 17180.0 MiB`, `upload allowed (pool 17183.9)`, `[vision] promoted ... resident for
+  reuse`; `[prefix-match] vision-span checkpoint reuse enabled frontier=96 prompt=103`;
+  `[graph] disabled: speculative decoding (mtp) runs the draft path eagerly`. Evidence
+  `.temp/release_final/final5_vision/` + `final5_vision.out` + `final5_vision_guard.json`.
+- **Canonical clean benchmark** (newly built `ninfer_bench.exe`, q4native weights, -p4096 -n128
+  --kv-dtype fp8 --max-ctx8192 -r3 --warmup1, clean env): run1 pp4096 **12337.52 ± 139.50** /
+  tg128 **185.40 ± 0.35**; run2 **12330.04 ± 142.15** / **185.53 ± 0.35**.
+- **Console / throughput / no-auto-no-graph**:
+  `test_console_loop.mjs` → `console loop dropdown: ok`; `test_console_control_state.mjs` →
+  `console recipe/hot_set state: ok`; `test_console_env.py` → `console startup env: ok`; inline
+  scripts syntax ok: 2. These include task62 rate/helper assertions and the task63/66 copy +
+  no-auto-`--no-cuda-graph` / near-tier-guard assertions. Evidence
+  `.temp/release_final/final5_console_*.log`.
+- **Unit tests from the same clean build** (`final5_unit_recipe.log` / `final5_unit_kv.log`):
+  `controller recipe: ok` (exit 0), `ninfer_kv_checkpoint_test` → `ALL OK`. Both unit exes were
+  built in the same clean build; additional non-gating tests were not separately rebuilt.
+- **Packaged final5 re-verification PASS:** packaged `ninfer.exe` / `ninfer-perplexity.exe` 24-id/PPL
+  all exact (guard min_free14206.8, killed=false, 89.4 s); packaged `ninfer-serve.exe` vision
+  smoke same sequence exact (image1 cache0 → same image cache96 → red cache0 → text-after OK;
+  guard min_free21075.7, 26.0 s, launch argv no `--no-cuda-graph`); packaged `ninfer_bench.exe`
+  canonical clean run pp4096 **12380.88 ± 9.21** / tg128 **185.43 ± 0.17**; `SHA256SUMS.txt`
+  verifies all 27 checksummed files. Manifest SHA-256
+  **`cc3fd4b2ba3ad5e03f8d4a2bc91b11f8738c6b78e6930b74346b3a72396461b2`**; package bytes/count,
+  final SHA and cleanup evidence are in `docs/maintainer/final-report-2026-12-23.md` / the task61 report.
+
+### Limits / explicit non-claims
+
+- **No speculative graph / no full device-only verify path:** P0/P0b/P0c/P0d are security/guard
+  hardening; P2 `9fc7ef42f` is sizing groundwork only. Spec decode runs the eager draft path and
+  reports `engine.cuda_graph=false`; the graph must not be described as enabled for spec.
+- P0d's drain/sync hardening is not proven to be the cause of the once-seen warmup flake; the
+  flake was not reproduced in 18 P0c + 10 P0d short MTP runs. Do not claim a fixed root cause.
+- Vision-span reuse is same-media only (first image cache0; second same image cache96); a
+  different image stays cache0 and must not collide. `NINFER_VISION_PREFIX_REUSE=0` restores the
+  task64 refusal. This release uses task65 default; task64's refusal text is obsolete.
+- LMCache T2 no-env paired remains unverified, 262K auto seat policy was not separately retested
+  here, and all final4 no-go records (R4/R5/R6/R8/R9/R10/T4, R1/R2 etc.) remain. See final4
+  section for carried limits, evidence and no-go records.
+- `model/`, `.temp/`, `Unsloth` and R-root non-release directories were not modified; the only
+  removed path is the superseded final4 release directory after final5 verification.
+
 ## 2026-12-22 — final4 release: generic adaptive-seat auto default, six-artifact state switching, LMCache T1/T2 6/6 + auto T1, Q4X learning fixes, PLE LRU
 
 Runtime build: HEAD **`b51bfc7f5`** (`b51bfc7f533129404590a79c63811f6adcff6491`, branch

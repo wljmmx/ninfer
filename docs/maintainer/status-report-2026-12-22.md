@@ -1,5 +1,12 @@
 # Qwen4 / Qwen4Exp 状态与结果报告（截至 2026-12-22）
 
+> **FINAL5 UPDATE (2026-12-23):** this baseline snapshot is superseded by final5. The current
+> authoritative report is **`final-report-2026-12-23.md`** and the final5 section of
+> `qwen4-a3b-release-notes.md` (code HEAD `9fc7ef42f`; packaging docs HEAD `78a5c33d0`; release
+> `R:\infer-a3b-release-20261223-final5`; final4 removed after final5 verification). Includes
+> P0d/P2-groundwork limits, task58/60 lazy vision + reclaim, task65 vision-span cache re-enabled,
+> task62/63 throughput/console audit. The final4 addendum below is historical.
+
 > **FINAL ADDENDUM — final4 (2026-12-22):** this file is the baseline snapshot at
 > `acbc13eb7` (before tasks 29–49); its LMCache 5/6, “final3 still current / no final4”
 > and task-number statements below are stale. The authoritative final status and final4
