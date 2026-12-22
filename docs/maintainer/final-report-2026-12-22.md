@@ -146,3 +146,16 @@ startup env is the advanced opt-out. Live HTTP on the task12 build passed all co
   T4 `docs/maintainer/t4-w8a8-dense-prefill-feasibility.md`; task16 `docs/maintainer/runtime-spill-state-capability-2026-12-22.md`.
 - Gate/default evidence: `.temp/controller_recipe/variant_gates_task49_default.json`;
   `.temp/release_final/final4_*`.
+
+## 6. Final package facts
+
+- Release: `R:\infer-a3b-release-20261222-final4` — 28 files, **2,111,793,649 bytes**.
+- `manifest.json` SHA-256 **`de427d27a49bdfb0eafd3979c7619377558e5eb502015e46c21d0516a2f7d99c`**;
+  `SHA256SUMS.txt` SHA-256 **`5de43db29a75f8e999cae414aaa0a95430da9f23c09c0771be4454a22eb115c3`**
+  (27 checksummed files + itself; all 27 verified, 0 bad).
+- Packaged-exe re-verification: 24-id/PPL q4native/precision/e2 all exact (guard min_free 14603.4 MiB,
+  88.1 s); packaged `ninfer_bench.exe` canonical clean run pp4096 **12405.63 ± 17.88** /
+  tg128 **185.93 ± 0.14** (guard min_free 44878.8 MiB, 10.4 s).
+- Release docs snapshot: `.temp` gate evidence under `.temp/release_final/`; manifest snapshot in
+  `docs/maintainer/qwen4-a3b-release-manifest.json`; release-notes snapshot SHA equals repo
+  `docs/maintainer/qwen4-a3b-release-notes.md` (`6c8c0326d809732bc3e51ef637b457417f41ec2881dc57b97ce6fc8ef2b53ff8`).
