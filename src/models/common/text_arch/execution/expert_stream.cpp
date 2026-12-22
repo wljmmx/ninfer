@@ -4817,6 +4817,11 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
     }
     const bool adaptive_count =
         decode_step_ && ninfer::expert_route_adaptive_enabled();
+    // R1 prompt-warm: prefill route ids are already host-visible here (ensure_split's existing
+    // route loop). Count them in the separate prefill table only; no extra D2H and no decode
+    // route_samples inflation. This is the single authoritative prefill route loop.
+    const bool prefill_count =
+        !decode_step_ && ninfer::expert_route_adaptive_enabled();
     const std::uint32_t adaptive_layer = static_cast<std::uint32_t>(
         split_.empty() ? bank_ : bank_ / static_cast<std::uint32_t>(split_.size()));
     for (std::size_t i = 0; i < values; ++i) {
@@ -4826,6 +4831,9 @@ bool ExpertStream::ensure_split(const void* device_ids, std::int32_t top_k, std:
         }
         if (adaptive_count) {
             ninfer::expert_route_adaptive_note(adaptive_layer, static_cast<std::uint32_t>(expert));
+        } else if (prefill_count) {
+            ninfer::expert_route_prefill_note(adaptive_layer,
+                                              static_cast<std::uint32_t>(expert));
         }
     }
     probe.mark(1);

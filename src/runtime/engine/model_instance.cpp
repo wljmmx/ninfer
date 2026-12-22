@@ -3431,6 +3431,38 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
         return counted != 0 ? covered / static_cast<double>(counted) : 0.0;
     };
     const double candidate_coverage = coverage_of(next);
+    // R1 prompt-warm usage prior (Strata seed_usage_from_prefill semantics): normalized per-layer
+    // prefill usage, weight 0.5, add capped at 6. Decode counts/threshold/route_samples and
+    // coverage/fallback statistics above are decode-only; the prior only adjusts candidate ranking
+    // after those gates. R1-1 currently remains threshold-scoped (q4native no-seed needs an
+    // independent prompt-prior gate, planned as R1-1b before Turn-1 claims).
+    {
+        const auto prefill = ninfer::expert_route_prefill_snapshot();
+        if (prefill.total != 0) {
+            for (std::uint32_t b = 0; b < banks; ++b) {
+                const std::uint32_t layer = replica ? b / replica : b % layers;
+                if (layer >= layers) continue;
+                std::uint64_t layer_total = 0;
+                for (std::uint32_t expert = 0; expert < experts; ++expert) {
+                    layer_total +=
+                        prefill.counts[static_cast<std::size_t>(layer) * prefill.experts + expert];
+                }
+                if (layer_total == 0) continue;
+                float* row = next.data() + static_cast<std::size_t>(b) * experts;
+                for (std::uint32_t expert = 0; expert < experts; ++expert) {
+                    const double p =
+                        static_cast<double>(
+                            prefill.counts[static_cast<std::size_t>(layer) * prefill.experts +
+                                           expert]) /
+                        static_cast<double>(layer_total);
+                    const float prior = static_cast<float>(
+                        std::min(6.0, 0.5 * p * static_cast<double>(experts)));
+                    if (prior > 0.0F) row[expert] += prior;
+                }
+            }
+        }
+        ninfer::expert_route_prefill_reset();
+    }
     const double min_coverage = env_double("NINFER_EXPERT_PROFILE_MIN_COVERAGE", 0.80);
     const double fallback_floor =
         env_double("NINFER_EXPERT_PROFILE_FALLBACK_COVERAGE", 0.70);

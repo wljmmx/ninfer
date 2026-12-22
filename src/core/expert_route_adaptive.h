@@ -32,6 +32,10 @@ inline std::array<std::atomic<std::uint32_t>, kMaxLayers * kMaxExperts>& cells()
     static std::array<std::atomic<std::uint32_t>, kMaxLayers * kMaxExperts> value{};
     return value;
 }
+inline std::array<std::atomic<std::uint32_t>, kMaxLayers * kMaxExperts>& prefill_cells() {
+    static std::array<std::atomic<std::uint32_t>, kMaxLayers * kMaxExperts> value{};
+    return value;
+}
 } // namespace expert_route_adaptive_detail
 
 inline std::atomic<bool>& expert_route_adaptive_flag() noexcept {
@@ -60,6 +64,20 @@ inline void expert_route_adaptive_note(std::uint32_t layer, std::uint32_t expert
     cell.fetch_add(1U, std::memory_order_relaxed);
 }
 
+// R1 prompt-warm: prefill route counts are kept in a separate table from decode counts. They
+// are sampled only where the prefill route ids are already host-resident (no extra per-token
+// D2H); the idle controller turns them into a normalized per-layer usage prior.
+inline void expert_route_prefill_note(std::uint32_t layer, std::uint32_t expert) noexcept {
+    if (layer >= expert_route_adaptive_detail::kMaxLayers ||
+        expert >= expert_route_adaptive_detail::kMaxExperts) {
+        return;
+    }
+    auto& cell = expert_route_adaptive_detail::prefill_cells()
+                     [static_cast<std::size_t>(layer) * expert_route_adaptive_detail::kMaxExperts +
+                      expert];
+    cell.fetch_add(1U, std::memory_order_relaxed);
+}
+
 inline ExpertRouteAdaptiveSnapshot expert_route_adaptive_snapshot() {
     ExpertRouteAdaptiveSnapshot out;
     out.layers = expert_route_adaptive_detail::kMaxLayers;
@@ -80,6 +98,30 @@ inline ExpertRouteAdaptiveSnapshot expert_route_adaptive_snapshot() {
 
 inline void expert_route_adaptive_reset() noexcept {
     for (auto& cell : expert_route_adaptive_detail::cells()) {
+        cell.store(0U, std::memory_order_relaxed);
+    }
+}
+
+inline ExpertRouteAdaptiveSnapshot expert_route_prefill_snapshot() {
+    ExpertRouteAdaptiveSnapshot out;
+    out.layers = expert_route_adaptive_detail::kMaxLayers;
+    out.experts = expert_route_adaptive_detail::kMaxExperts;
+    out.counts.resize(static_cast<std::size_t>(out.layers) * out.experts, 0);
+    auto& cells = expert_route_adaptive_detail::prefill_cells();
+    for (std::uint32_t layer = 0; layer < out.layers; ++layer) {
+        for (std::uint32_t expert = 0; expert < out.experts; ++expert) {
+            const auto value =
+                cells[static_cast<std::size_t>(layer) * out.experts + expert].load(
+                    std::memory_order_relaxed);
+            out.counts[static_cast<std::size_t>(layer) * out.experts + expert] = value;
+            out.total += value;
+        }
+    }
+    return out;
+}
+
+inline void expert_route_prefill_reset() noexcept {
+    for (auto& cell : expert_route_adaptive_detail::prefill_cells()) {
         cell.store(0U, std::memory_order_relaxed);
     }
 }

@@ -2939,6 +2939,12 @@ private:
                 }
                 cumulative_stats_.reused_prompt_tokens += control.summary.reused_prompt_tokens;
                 cumulative_stats_.prompt_tokens += control.summary.prompt_tokens;
+                // R1 warmup exclusion: the startup 4096-token warmup prefill also runs
+                // ensure_split. Drop those counts when the first real request is admitted; after
+                // that the idle consumer resets prefill counts after each prompt-warm apply.
+                if (adaptive_prompt_tokens_.load(std::memory_order_acquire) == 0) {
+                    ninfer::expert_route_prefill_reset();
+                }
                 adaptive_prompt_tokens_.store(control.summary.prompt_tokens,
                                               std::memory_order_release);
                 cumulative_stats_.last_selected_frontier_tokens =
