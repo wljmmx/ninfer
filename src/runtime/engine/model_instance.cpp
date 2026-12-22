@@ -3378,7 +3378,20 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
     const bool legacy_dynamic_force =
         legacy_dynamic_env != nullptr && *legacy_dynamic_env != '\0' &&
         std::strcmp(legacy_dynamic_env, "0") != 0;
-    if (!policy_mode.empty()) {
+    // Do not apply a seat-policy decision before any prompt/route evidence exists. Seeded
+    // profiles (e.g. precision) have static seats installed at startup and warmup calls the
+    // state machine with zero route samples; flipping them to dynamic there loses the seeded
+    // static host-leg for the whole lifecycle. Gate on runtime route evidence (>0), not on a
+    // model name or context bucket. Legacy default is unaffected when gated.
+    const bool policy_ready = selection.route_samples > 0;
+    if (!policy_mode.empty() && !policy_ready) {
+        std::fprintf(stderr,
+                     "[adaptive-seat-policy] mode=%s deferred=pre_prompt samples=0 "
+                     "static_installed=%d static_available=%d\n",
+                     policy_mode.c_str(), static_installed ? 1 : 0, static_available ? 1 : 0);
+        std::fflush(stderr);
+    }
+    if (!policy_mode.empty() && policy_ready) {
         policy_active = true;
         if (policy_mode == "static") {
             policy_reason = "env:static";
@@ -3398,6 +3411,11 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
             } else if (!static_installed) {
                 auto_choice = true;
                 auto_reason = "no_static_seats_full_conversion_unproven_benefit";
+            } else if (!static_benefit_known) {
+                // Existing static seats are already installed. With no measured static-vs-dynamic
+                // benefit, switching away is not justified by a tiny transition-cost comparison
+                // (precision task46 dynamic regressed 139s vs 7.4s). Conservative keep static.
+                auto_reason = "existing_static_benefit_unknown_keep_static";
             } else if (!incremental_delta_known) {
                 auto_reason = "existing_static_delta_unknown_keep_static";
             } else if (incremental_delta_seats == 0) {
@@ -3416,7 +3434,7 @@ bool ModelInstance::apply_adaptive_hot_set_state_machine(const std::string& buck
         } else {
             policy_reason = "env:unknown_policy_static_fallback";
         }
-    } else if (legacy_dynamic_force) {
+    } else if (legacy_dynamic_force && policy_ready) {
         policy_active = true;
         policy_choice_dynamic = true;
         policy_model_choice_dynamic = true;
