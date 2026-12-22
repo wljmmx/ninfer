@@ -3481,9 +3481,18 @@ std::uint64_t ModelInstance::expert_pool_capacity() const noexcept {
 double ModelInstance::adaptive_pool_floor_mib() const noexcept {
     if (!expert_cache || !expert_host_residency) return 0.0;
     const auto selection = ninfer::expert_profile_selection();
-    if (!selection.adaptive || selection.variant != "precision") return 0.0;
     const auto& host = *expert_host_residency;
     const double current_mb = static_cast<double>(expert_pool_capacity() >> 20);
+    if (selection.variant != "precision") {
+        // All other generation variants (q4native, q4 e2, Qwen4Exp IQ3/e2/native) have a host
+        // tier whose preheated/static complement is sized from the startup pool seats. A WDDM
+        // shrink would change per-bank resident_capacity and invalidate the pivot complement
+        // (IQ3 262k: tier holds202 vs pool182 -> every slot in flight). Keep the pool at its
+        // current geometry; the governor still remains enabled for monitoring, cache relief,
+        // concurrency/mode control and reports this safe floor instead of shrinking.
+        return current_mb;
+    }
+    if (!selection.adaptive) return 0.0;
     const std::uint32_t banks = host.static_profile_bank_count();
     const std::uint32_t count = host.static_profile_expert_count(0);
     if (banks == 0 || count == 0) return 0.0;
