@@ -40,15 +40,3 @@ inline std::atomic<bool>& window_capture_flag() noexcept {
 }
 inline bool window_capture() noexcept { return window_capture_flag().load(); }
 inline void set_window_capture(bool on) noexcept { window_capture_flag().store(on); }
-
-// P4.2d: true while a speculative verify rectangle runs. A verify rectangle is wider than one
-// column (draft_window + 1), so host_leg_decode() would normally keep it on the streaming split
-// path; inside a captured verify (or its eager fallback) the permanent host-leg partition is the
-// only fixed-address form, so the flag lets the decoder admit that width when a seat partition and
-// the mapped host alias are installed. Scoped to the verify pass (target_verify_batch_impl).
-inline std::atomic<bool>& verification_pass_flag() noexcept {
-    static std::atomic<bool> flag{false};
-    return flag;
-}
-inline bool verification_pass() noexcept { return verification_pass_flag().load(); }
-inline void set_verification_pass(bool on) noexcept { verification_pass_flag().store(on); }

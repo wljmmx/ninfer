@@ -1,6 +1,5 @@
 #include "models/common/text_arch/program/internal.h"
 #include "models/common/text_arch/program/execution_context.h"
-#include "models/common/text_arch/execution/layer_capture.h"
 #include "ninfer/ops/scatter.h"
 #include "ninfer/ops/speculative_round.h"
 
@@ -30,16 +29,13 @@ void target_verify_forward(ExecutionCore& execution, TextContext& card, TargetVe
                                  frame.valid_columns, frame.kv_table_rows, frame.state_source_slots,
                                  frame.ple_slots, envelope, frame.target_hidden,
                                  frame.target_logits, frame.target_tokens, *frame.feature_sink,
-                                 frame.row_masks, frame.mask_positions,
-                                 frame.host_cache_positions, frame.host_valid_columns,
-                                 frame.host_table_rows);
+                                 frame.row_masks, frame.mask_positions);
     } else {
         card.target_verify_batch(frame.ids, frame.cache_positions, frame.rope_positions,
                                  frame.valid_columns, frame.kv_table_rows, frame.state_source_slots,
                                  frame.ple_slots, envelope, frame.target_hidden,
                                  frame.target_logits, frame.target_tokens, frame.row_masks,
-                                 frame.mask_positions, frame.host_cache_positions,
-                                 frame.host_valid_columns, frame.host_table_rows);
+                                 frame.mask_positions);
     }
 }
 
@@ -75,15 +71,9 @@ void target_accept(ExecutionCore& execution, Tensor& continuation_hidden_store,
     // history that either skipped the round or kept a rejected draft.
     if (execution.ple != nullptr && execution.ple->window_deferred()) {
         accept_trace("ple-window");
-        const bool committed =
-            window_capture()
-                ? execution.ple->commit_verify_capture(frame.licensed_counts,
-                                                        execution.parameters.text.layers.size(),
-                                                        execution.device.execution_view())
-                : execution.ple->commit_verify(frame.licensed_counts,
-                                               execution.parameters.text.layers.size(),
-                                               execution.device.execution_view());
-        if (!committed) {
+        if (!execution.ple->commit_verify(frame.licensed_counts,
+                                          execution.parameters.text.layers.size(),
+                                          execution.device.execution_view())) {
             throw std::logic_error("speculative target accept found no PLE window to commit");
         }
         accept_trace("ple-done");

@@ -17,7 +17,6 @@
 #include "models/common/text_arch/execution/diagnostics.h"
 #include "models/common/text_arch/execution/verify_probe.h"
 #include "models/common/text_arch/execution/workspace.h"
-#include "models/common/text_arch/execution/layer_capture.h"
 #include "ops/loop/loop_adapter.hpp"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"
@@ -381,26 +380,11 @@ void TextContext::qsa_mix(const BlockParameters& w, Tensor& x, int fidx, Phase, 
             const auto tier_t0 = std::chrono::steady_clock::now();
             auto* tier = stream_layer->host_tier.get();
             int pass_visible_host = active_qsa_visible_tokens_;
-            // P4.2d: the verify rectangle's callers supply Host mirrors of its positions/valid
-            // columns (see TargetVerifyFrameView). Derive the "whole visible prefix pinned" bound
-            // from them for width>1 too, so a captured verify records the direct branch instead of
-            // the D2H + stream-synchronise metadata fallback. The GQA `pass_visible` below still
-            // reads active_qsa_visible_tokens_ (0 here), keeping its capacity envelope unchanged.
-            if ((width == 1 || (active_qsa_visible_tokens_ <= 0 && window_capture())) &&
-                active_qsa_positions_host_.size() >=
-                    static_cast<std::size_t>(width) * batch &&
-                (width == 1 ||
-                 active_valid_columns_host_.size() >= static_cast<std::size_t>(batch))) {
+            if (width == 1 &&
+                active_qsa_positions_host_.size() >= static_cast<std::size_t>(batch)) {
                 for (int b = 0; b < batch; ++b) {
-                    const int live =
-                        width == 1
-                            ? 1
-                            : std::min(width, active_valid_columns_host_[static_cast<std::size_t>(b)]);
-                    for (int t = 0; t < live; ++t) {
-                        const int p = active_qsa_positions_host_[
-                            static_cast<std::size_t>(b) * width + t];
-                        if (p >= 0) pass_visible_host = std::max(pass_visible_host, p + 1);
-                    }
+                    const int p = active_qsa_positions_host_[static_cast<std::size_t>(b)];
+                    if (p >= 0) pass_visible_host = std::max(pass_visible_host, p + 1);
                 }
             }
             const std::uint64_t visible_blocks =

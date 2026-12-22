@@ -190,10 +190,7 @@ public:
                              ops::CausalAttentionExecutionEnvelope envelope, Tensor& hidden,
                              Tensor& logits, Tensor& target_tokens,
                              std::span<const ops::SamplingMask> row_masks,
-                             std::int32_t mask_positions,
-                             std::span<const std::int32_t> host_cache_positions = {},
-                             std::span<const std::int32_t> host_valid_columns   = {},
-                             std::span<const std::int32_t> host_table_rows      = {});
+                             std::int32_t mask_positions);
     void target_verify_batch(const Tensor& ids, const Tensor& cache_positions,
                              const Tensor& rope_positions, const Tensor& valid_columns,
                              const Tensor& kv_table_rows, const Tensor& linear_state_source_slots,
@@ -201,10 +198,7 @@ public:
                              ops::CausalAttentionExecutionEnvelope envelope, Tensor& hidden,
                              Tensor& logits, Tensor& target_tokens, DFlashFeatureSink& sink,
                              std::span<const ops::SamplingMask> row_masks,
-                             std::int32_t mask_positions,
-                             std::span<const std::int32_t> host_cache_positions = {},
-                             std::span<const std::int32_t> host_valid_columns   = {},
-                             std::span<const std::int32_t> host_table_rows      = {});
+                             std::int32_t mask_positions);
     // Qwen4Exp PLE after a verify rectangle: the window was opened over every candidate column and
     // the layer applied to all of them (the verifier needs each column's logits), but the nine-column
     // history may only advance by the prefix the verifier accepted. `accepted_columns` is the same
@@ -356,12 +350,9 @@ private:
                                   const Tensor& linear_state_source_slots,
                                   std::span<const std::int32_t> ple_slots,
                                   ops::CausalAttentionExecutionEnvelope envelope, Tensor& hidden,
-  Tensor& logits, Tensor& target_tokens, Tap& tap,
-  std::span<const ops::SamplingMask> row_masks,
-  std::int32_t mask_positions,
-  std::span<const std::int32_t> host_cache_positions = {},
-  std::span<const std::int32_t> host_valid_columns   = {},
-  std::span<const std::int32_t> host_table_rows      = {});
+                                  Tensor& logits, Tensor& target_tokens, Tap& tap,
+                                  std::span<const ops::SamplingMask> row_masks,
+                                  std::int32_t mask_positions);
 
     void mtp_forward_stem(const Tensor& ids, const Tensor& hidden, const Tensor* input_embeddings,
                           Tensor& x, Tensor& ah);    void mtp_forward_tail(Tensor& x, const Tensor& ah, const Tensor& positions,
