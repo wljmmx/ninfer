@@ -726,6 +726,9 @@ public:
             ExpertMatrixBankDesc{up_layout, up_parent.geometry, objects_of(&DenseWeights::up)},
             ExpertMatrixBankDesc{down_layout, down_parent.geometry,
                                  objects_of(&DenseWeights::down)});
+        // task-57: routed MoE built with no text-layer index is the fused MTP draft block. Mark it
+        // so the permanent host-leg pivot skips its extra banks; its FFN stays on the split path.
+        if (!layer) { out.stream->mark_draft_block(); }
         install_expert_priority(*out.stream, layer);
         return out;
     }

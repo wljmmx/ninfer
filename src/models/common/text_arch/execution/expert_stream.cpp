@@ -4213,6 +4213,7 @@ std::int32_t host_leg_decode_batch_limit() noexcept {
 } // namespace
 
 bool ExpertStream::host_leg_decode(int columns) const noexcept {
+  if (draft_block_) { return false; }
   // One token per decode step is the shape this form is measured for. A prefill chunk (or a wider
   // decode step) keeps the upload-turn path, which is also the pivot seam: the pivot happens on the
   // first columns==1 step, after the prefill's last chunk has been announced.
@@ -4334,7 +4335,15 @@ void ExpertStream::pivot_publish(cudaStream_t stream) {
 
 bool ExpertStream::pivot_partition(cudaStream_t stream) {
     std::lock_guard<std::mutex> guard(g_pivot_mutex);
-    auto& streams = pivot_streams();
+    auto& registered = pivot_streams();
+    // task-57: the fused MTP draft block keeps the split path (see draft_block()/
+    // mark_draft_block()); it is excluded from the permanent host-leg partition and its pivot
+    // publication (its extra banks 120-122 have no text-layer seat mapping).
+    std::vector<ExpertStream*> streams;
+    streams.reserve(registered.size());
+    for (auto* s : registered) {
+        if (!s->draft_block()) { streams.push_back(s); }
+    }
     if (streams.empty() || cache_ == nullptr || host_ == nullptr) { return false; }
     if (!host_->static_host_leg_feasible() || !host_->static_seats()) { return false; }
     const auto owner = static_cast<const void*>(cache_);
@@ -4342,7 +4351,7 @@ bool ExpertStream::pivot_partition(cudaStream_t stream) {
     pivot_state() = 0;
     pivot_owner() = owner;
     const auto began = std::chrono::steady_clock::now();
-    for (auto* s : streams) {
+    for (auto* s : registered) {
         s->host_leg_refused_ = false;
         s->host_leg_built_   = false;
     }

@@ -314,6 +314,11 @@ public:
     // residency decision or set update happens. Prefill (columns > kSplitSetUpdateTokens) is false by
     // form, which keeps the upload-turn prefill exactly on today's path.
     [[nodiscard]] bool host_leg_decode(int columns) const noexcept;
+    // task-57: the fused MTP draft block is a real routed MoE stream but not one of the text
+    // layers. It does not participate in the permanent host-leg partition/pivot; its FFN stays
+    // on the split path (see ffn.cpp's MtpDraftBlockScope) until device-only verify placement.
+    void mark_draft_block() noexcept { draft_block_ = true; }
+    [[nodiscard]] bool draft_block() const noexcept { return draft_block_; }
     [[nodiscard]] bool attached() const noexcept { return cache_ != nullptr; }
     // Host half of a split tier; null when the Device pool holds every expert.
     //
@@ -1485,6 +1490,7 @@ private:
     // ordinary split path rather than publish a constant table that names an address for an expert
     // nothing holds.
     bool host_leg_built_ = false;
+    bool draft_block_    = false;
     bool host_leg_refused_ = false;
     std::uint64_t host_leg_uploads_ = 0;  // experts uploaded into their fixed pool seat at that point
     std::uint64_t host_leg_pool_ = 0;     // experts named by pool seats, summed over the runs
