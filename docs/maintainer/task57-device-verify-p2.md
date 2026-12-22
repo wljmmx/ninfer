@@ -1,5 +1,12 @@
 # task-57 — P0 guard + P2 device-only verify placement (working notes)
 
+> **Status at final5 HEAD (`9fc7ef42f`, 2026-12-23):** P0/P0d guard fixes
+> (`07ad89498`, `0cfd84dbb`, `709c5cfcb`, `8b706780d`) and **only the P2 sizing
+> groundwork** (`9fc7ef42f`) are committed. The full P2 device-only verify integration
+> gates in this document are **not implemented and not claimed**; no speculative graph
+> is enabled. `task65` (`ae1f4ab81`, vision-span checkpoint reuse after QSA streamed-row
+> snapshot fix) is independent of this P2 work.
+
 ## P0 validated baseline (commit 709c5cfcb, P0d 8b706780d on top)
 
 - `VerificationPassScope` marks the target-verify rectangle and the MTP alignment block;

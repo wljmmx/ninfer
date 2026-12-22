@@ -12111,8 +12111,8 @@ active prefill=**607.2 tok/s**, active decode=**123.3 tok/s**（与 service wall
    不再把历史 demo 数值当实时；请求表 note 也改为只展示已上报字段。
 7. README 去掉“Flash-Next/e2 无 hot_set API / 返回 400”错误声明（`apply_hot_set_control` 服务 generation engine，
    400 是校验错误；是否 adaptive seats 由 `recipe.hot_set` 报告）；新增 graph/vision/MTP/reclaim/vision-span/near-tier 当前行为小节。
-8. task64 vision 限制加在 TTFT/KV 卡：`视觉前缀：image-span checkpoint 复用当前禁用（仅图像前文本前缀可复用）；图像/第二张图 cache0 冷预填`；
-   当前 console/README 无“full vision prefix cache”吹法。
+8. task63 当时按 task64 默认在 TTFT/KV 卡写“image-span checkpoint 复用禁用…cache0 冷预填”；**task65 已重新启用
+   media-span 复用，此条被 §314 取代**（当前卡文案见 §314）。当时 console/README 无“full vision prefix cache”吹法。
 9. `tickLaunch`：页面重载/外部启动时 lMsg 原来一直 `未启动`（只 lState 更新），现 running 时同步 `运行中 pid N`/`运行中（外部启动）`；
  直测 `lMsg=lState=运行中 pid 33416`。JS footer 重置旧 `带 = 采样 min–max` 改 `1s min–max · 30s wall avg 主口径`。
 10. console auto-spec 用户日志旧写 `q4native 128k+/native e2/precision`，实际 condition 排除 q4native → 改
@@ -12121,7 +12121,7 @@ active prefill=**607.2 tok/s**, active decode=**123.3 tok/s**（与 service wall
 ### live 验证（q4native maxctx8192 C1 fp8, `--vision --spec mtp --draft-tokens 2 --no-thinking`，bench_mutex+guard floor8000）
 
 - guard: `guard_launch min_free=21593.9 killed=False 22.0s`、`guard_screenshot4 min_free=21495.6 killed=False 47.6s`。
-- 请求：text `OK` 0.44s；image1 `white` 1.231s；image2 `white` 0.131s；image 两次 prompt1216、reused=0、computed_prefill1216（task64 cache0）。
+- 请求（task63 当时 build，task64 默认）：text `OK` 0.44s；image1 `white` 1.231s；image2 `white` 0.131s；image 两次 prompt1216、reused=0、computed_prefill1216（cache0）。task65 后同图第二次应 cache96，见 §314。
 - logs：`[vision] host-resident weights ... device upload deferred` → `[vision-reclaim] free=695.5 ... shrink 17692→16668` → `upload allowed (pool16672)` → `promoted host-resident weights ... 333 objects`；`[graph] disabled: speculative decoding (mtp) runs the draft path eagerly`；`[mtp]` 正常。
   no-shrink 分支为同 log 站点（task58/60 evidence）；这次 live 走了 shrink。
 - live DOM/screenshot：`.temp/task63/console_fleet.png` / `console_instance.png` + `console_*_live_dom.html`（Chrome headless，CDP `view('inst')`；
@@ -12136,3 +12136,38 @@ active prefill=**607.2 tok/s**, active decode=**123.3 tok/s**（与 service wall
 
 `docs/maintainer/console-audit-2026-12-22.md`（逐卡清单/17 类），`.temp/task63/{audit_results.json,live_audit.out,launch_interesting_lines.txt,engine_ready.json,control_state_after.json,launch_status_after.json,screenshot_*}`；
 代码改动 `tools/console/console.html`、`test_console_control_state.mjs`、`README.md`、`lmcache_console.py`（仅 auto-spec 文案）、`docs/maintainer/qwen4-qsa-sparse-gqa-occupancy-redesign.md`、`final4-console-hotfix` addendum、`console-audit` 新报告。
+
+## 314. 2026-12-23 00:xx release-final/console：task66 文案同步 task65 vision-span 复用重新启用（取代 §313/task64 disabled）
+
+`task65` commit `ae1f4ab81`：local streamed-QSA rows 对所有 enabled streamed-QSA 模式（non-loop T1 passes=1 也含）做
+checkpoint sidecar snapshot；text 请求不再覆盖 local_qsa_stream row；restore 重置 replay map。
+**默认重新允许 media-span checkpoint 复用**；task64 拒绝保留为显式 opt-out `NINFER_VISION_PREFIX_REUSE=0`（text-only
+prefix 仍可复用）。该 env 是 operator env（从 console/engine 启动环境继承），不在 console 的 validated startup-env widget whitelist。
+
+### 文案/文档更新（仅 copy/UI，无 runtime 语义改动）
+
+- `console.html` TTFT/KV note：`视觉前缀：media-span checkpoint 复用默认开启（task65）；同图第二次可命中（White cache96），不同图 cache0 不串图；NINFER_VISION_PREFIX_REUSE=0 回退旧拒绝。`
+  （删除旧的 `image-span ... 当前禁用 ... cache0 冷预填`）；launch log hint 同步 task65。
+- `README.md`：`Vision-span checkpoint reuse is re-enabled by default (task65)`，说明 root fix（QSA sidecar snapshot）、
+  opt-out、同图/异图证据；old `intentionally disabled (task64)` 删除；heading 改 task57/58/60/64/65。
+- `console-audit-2026-12-22.md`：§6 task65 update（记录 task63 audit 当时 cache0 是 task64 default 的历史值；当前默认已变）；
+  `final4-console-hotfix` addendum 更新；`task57-device-verify-p2.md` 顶部加 final5 HEAD 状态
+  （`9fc7ef42f` 仅 P0d `8b706780d` + P2 sizing groundwork，**未实施/未声称 full device verify gates 或 spec graph**）。
+- `test_console_control_state.mjs` static assertions 改 task65 copy + `NINFER_VISION_PREFIX_REUSE=0`，确认旧 README disabled 句不存在。
+
+### live 复验（current build，`9fc7ef42f` + task65；task66 新跑）
+
+- serve `.temp\task66\serve\infer-serve.exe` SHA-256 `ed4ed1b01a6d216b4ea3c5d2592bedf1d9eeef088fd2d8fc4c6ef482b9aa86e2`；
+  q4native maxctx8192 C1 fp8 `--vision --spec mtp --draft-tokens 2 --no-thinking`，bench_mutex+guard floor8000（min_free21065.2，killed=false，21.8s），`NINFER_PREFIX_MATCH_DEBUG=1` 仅诊断。
+- 顺序 image(white) → text → 同图 → 不同红图；**API `usage.prompt_tokens_details.cached_tokens`**：
+  image1 `white` cached0 prompt103 wall1.253s；text `OK` cached0 prompt28 0.526s；image2 同图 `white` **cached96** prompt103 0.089s；
+  image3 红图 content `' red'`（trim 后 Red）**cached0** prompt103 0.848s。日志：
+  `[prefix-match] vision-span checkpoint reuse enabled frontier=96 prompt=103` / digest e3746d49f57e1dc78558a4998bc38ab6 / item span 31+64 patches256；
+  different image 无命中（cache0），不串图。与 task65 proof（first White cache0 → after text second White cache96；red cache0；24-id/PPL exact）一致。
+- evidence `.temp/task66/{audit_results.json,launch_interesting_lines.txt,vision_live.out,guard_vision.json}`；
+  screenshots / DOM 在 `console-audit-2026-12-22.md` §6；task63 audit 当时 `.temp/task63` 的 cache0 是 task64 默认，历史保留。
+
+### limits
+
+- task66 不改 runtime；`NINFER_VISION_PREFIX_REUSE=0` 为安全回退（需在 console 启动环境设；页面 startup env widget 未列出）。
+- 同图复用已验证 default cache96/White；不同图 cache0/Red；跨图不允许共享 media-span checkpoint（media digest 保护）。task57 full P2 verify 仍未开启，最终 final5 发布文档须只称 P0d+P2 groundwork，不能称 spec graph enabled。

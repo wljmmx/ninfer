@@ -537,7 +537,7 @@ th.c,td.c{text-align:center}
   <div class="lrow"><label style="flex-direction:row;align-items:center;gap:6px;color:var(--ink);font-size:12.5px"><input type="checkbox" id="lLmcache"> 接入 LMCache<span id="lLmcacheCost" style="color:#e0a030;font-size:11px"></span></label>
     <button id="lStart" class="primary">启动</button><button id="lStop">停止</button><span class="sub" id="lState">—</span></div>
   <pre id="lLog" style="max-height:110px;margin-top:6px;overflow:auto;white-space:pre-wrap;word-break:break-all;width:100%;box-sizing:border-box;font-size:11.5px;line-height:1.45">—</pre>
-  <div class="note">日志提示：[vision] host-resident 是权重主机常驻；首图上传的 [vision-reclaim] … no shrink / shrink … upload allowed 是显存保护（非错误）；[graph] disabled: speculative decoding … 是 MTP/DFlash2 draft eager 的引擎决定——控制台从不自动加 --no-cuda-graph。task64 的 vision-span 复用禁用见实例页。</div>
+  <div class="note">日志提示：[vision] host-resident 是权重主机常驻；首图上传的 [vision-reclaim] … no shrink / shrink … upload allowed 是显存保护（非错误）；[graph] disabled: speculative decoding … 是 MTP/DFlash2 draft eager 的引擎决定——控制台从不自动加 --no-cuda-graph。task65 vision-span 复用已默认重新启用（NINFER_VISION_PREFIX_REUSE=0 可回退旧拒绝），见实例页。</div>
 </div>
 </section>
 
@@ -574,7 +574,7 @@ th.c,td.c{text-align:center}
     <div class="card"><h3>TTFT / KV</h3><div class="metric" id="i-ttft">—<small>ms</small></div>
       <div class="row"><span>p50 / p99</span><b id="i-ttft2">—</b></div>
       <div class="row"><span title="reused_prompt_tokens / prompt_tokens（引擎自报）">前缀命中</span><b id="i-kvh">—</b></div>
-      <div class="note">视觉前缀：image-span checkpoint 复用当前<b>禁用</b>（仅图像前文本前缀可复用）；图像/第二张图 cache0 冷预填。</div>
+      <div class="note">视觉前缀：media-span checkpoint 复用默认开启（task65）；同图第二次可命中（White cache96），不同图 cache0 不串图；NINFER_VISION_PREFIX_REUSE=0 回退旧拒绝。</div>
       <svg class="spark" id="sp-ittft"></svg></div>
   </div>
 

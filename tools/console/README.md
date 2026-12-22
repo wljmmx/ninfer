@@ -122,7 +122,7 @@ pretends success. The API is served by the generation engine; whether adaptive h
 for a particular artifact is what `recipe.hot_set` (`variant`, `policy`, `phase`, `profiles`)
 reports. A valid write can leave the state unchanged when that artifact has no adaptive seats.
 
-### Current graph, vision, MTP and memory-tier behavior (task57/58/60/64; audit task63)
+### Current graph, vision, MTP and memory-tier behavior (task57/58/60/64/65; audit task63)
 
 * **CUDA Graph is the engine's decision.** The console never auto-adds `--no-cuda-graph` for any
   context or concurrency; the checkbox is an explicit operator pass-through only. The state area
@@ -143,11 +143,18 @@ reports. A valid write can leave the state unchanged when that artifact has no a
 * **MTP + vision is supported.** Verified with MTP draft + vision: both image answers are
   `White`; the 120-bank reclaim profile is accepted before the MTP extension to 123 banks and
   static host seats are replanned after a shrink.
-* **Vision-span checkpoint reuse is intentionally disabled (task64).** Only a text prefix
-  before the first vision token can be reused. A prompt containing image tokens — including a
-  second, identical image request — re-prefills from cache0 and must still answer `White`; do not
-  describe the page as offering a full vision-prefix cache. The "前缀命中" value is just
-  `reused_prompt_tokens / prompt_tokens` from `/monitor` (0 for these image prompts).
+* **Vision-span checkpoint reuse is re-enabled by default (task65).** The task64 media-span
+  refusal is now an explicit opt-out: `NINFER_VISION_PREFIX_REUSE=0` refuses checkpoints whose
+  frontier includes vision tokens (text-only prefixes stay reusable). Set that operator env in
+  the environment that starts the console/engine (the validated startup-env widget does not list
+  this A/B knob). The root fix snapshots the
+  local streamed-QSA row blocks for non-loop T1 checkpoints as well as loop checkpoints, so an
+  intervening text request no longer leaves stale QSA rows for the next image. Verified default
+  (no env): first image `White` cache0; same image after an intervening text request
+  `White` **cache96**; a different red image `Red` **cache0** with no image collision; 24-id/PPL
+  goldens exact. The "前缀命中" value is still `reused_prompt_tokens / prompt_tokens` from
+  `/monitor` (0 on a first image; it rises on the repeated matching media span). Different
+  images remain separate by their media digest — never read a hit across different images.
 * **Memory tier (console tuned preset, opt-in):** with `--vision` or `--spec dflash2` and start
   free below 24300 MiB the measured safe near tier is EC14900/QSA slots49152/state1 (low tier
   EC14000/32768/state1 below 22000 MiB); full geometry is used only with real headroom and

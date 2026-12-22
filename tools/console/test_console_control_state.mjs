@@ -41,15 +41,20 @@ assert.match(html, /id="f-last-req"/);
 assert.match(html, /id="i-last-req"/);
 assert.match(html, /5 s band 1s min–max/);
 // Task-63 console audit: remove stale "no runtime hot-set API" / old plan strip / old footer text;
-// display CUDA Graph from /monitor info and state the task64 vision-prefix limit.
+// display CUDA Graph from /monitor info; task65 re-enabled vision-span reuse (no task64 limit copy).
 assert.doesNotMatch(html, /后端没有运行时热集 API/);
 assert.doesNotMatch(html, /当前阶段.*第 3 层/);
 assert.doesNotMatch(html, /4801 2\.052284/);
 assert.doesNotMatch(html, /带 = 采样 min–max/);
 assert.match(html, /带 = 1s min–max · 30s wall avg 主口径/);
 assert.match(html, /engine\.cuda_graph/);
-assert.match(html, /image-span checkpoint 复用当前/);
+assert.doesNotMatch(html, /image-span checkpoint 复用当前/);
+assert.match(html, /media-span checkpoint 复用默认开启/);
+assert.match(html, /NINFER_VISION_PREFIX_REUSE=0/);
 assert.match(html, /DFlash2 自动补 k12/);
+const readme = fs.readFileSync(path.join(here, 'README.md'), 'utf8');
+assert.match(readme, /Vision-span checkpoint reuse is re-enabled by default \(task65\)/);
+assert.doesNotMatch(readme, /Vision-span checkpoint reuse is intentionally disabled \(task64\)/);
 
 const start = html.indexOf('function engLoop()');
 const end = html.indexOf('function freezeText(', start);

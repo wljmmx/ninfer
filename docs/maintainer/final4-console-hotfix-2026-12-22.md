@@ -57,9 +57,11 @@
   shows `/monitor/info.configuration["engine.cuda_graph"]` as CUDA Graph (e.g. `关` when a
   speculative MTP/DFlash2 path runs its draft eagerly; launch argv has no auto-`--no-cuda-graph`).
 - Current graph / host-resident vision / task60 `[vision-reclaim]` shrink & no-shrink / MTP+vision /
-  task64 vision-span checkpoint limitation / near geometry copy is in `tools/console/README.md`
+  task65 vision-span checkpoint reuse / near geometry copy is in `tools/console/README.md`
   ("Current graph, vision, MTP and memory-tier behavior") and the task63 review
   `docs/maintainer/console-audit-2026-12-22.md`.
-- task64: only a text prefix before the first vision token is reusable; a same/different second
-  image re-prefills cache0 and still answers White. No current console/README copy claims a full
-  vision-prefix cache; the TTFT/KV card carries this limitation next to 前缀命中.
+- **Task65 supersedes the task64 vision-span refusal:** local streamed-QSA rows are now
+  snapshotted for non-loop T1 checkpoints too, so the media-span checkpoint can resume after an
+  intervening text request. Default reuses the same image (White, cache96); a different image is
+  cache0 (Red) with no collision. `NINFER_VISION_PREFIX_REUSE=0` is the explicit fallback that
+  restores the task64 refusal. The TTFT/KV note now states this re-enabled default, not "disabled".
