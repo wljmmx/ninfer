@@ -92,6 +92,42 @@ try:
         assert packaged["NINFER_EXPERT_PROFILE"] == str(profile_dir / "q4_expert_profile.bin")
 finally:
     mod.__file__ = _saved_file
+# Task51: auto-shared KV/default does not force the low-memory geometry at the live
+# free=22165 MiB, but the conservative credit must still downgrade genuine low-free starts.
+if optin_profile.is_file():
+    saved_kv = os.environ.pop("NINFER_KV_AUTO_LANE_TOKENS", None)
+    try:
+        mod.gpu_free_mib = lambda: 22165.0
+        live = mod.q4native_console_tuned_env(qmodel, 262144, 4, enable=True)
+        assert live["NINFER_EXPERT_CACHE_MB"] == "16000"
+        assert live["NINFER_QSA_STREAM_SLOTS"] == "49152"
+        assert live["NINFER_STATE_IMAGE_DEVICE_SLOTS"] == "4"
+        assert "NINFER_KV_AUTO_LANE_TOKENS" not in live
+        assert "NINFER_CONSOLE_AUTO_SAFE" not in live
+        mod.gpu_free_mib = lambda: 21000.0
+        low = mod.q4native_console_tuned_env(qmodel, 262144, 4, enable=True)
+        assert low["NINFER_EXPERT_CACHE_MB"] == "14000"
+        assert low["NINFER_QSA_STREAM_SLOTS"] == "32768"
+        assert low["NINFER_STATE_IMAGE_DEVICE_SLOTS"] == "1"
+        assert low.get("NINFER_CONSOLE_AUTO_SAFE") == "1"
+    finally:
+        mod.gpu_free_mib = lambda: 23036.0
+        if saved_kv is not None:
+            os.environ["NINFER_KV_AUTO_LANE_TOKENS"] = saved_kv
+# Task51: eager auto-graph only for q4native 1M/c8; 262k C4 keeps CUDA graph.
+assert mod.console_auto_no_cuda_graph(qmodel, 262144) is False
+assert mod.console_auto_no_cuda_graph(qmodel, 1048576) is True
+# Task51: DFlash2 draft cap for tuned long-context scene (k6), explicit <=6 preserved.
+tuned_flag = {"NINFER_TUNED_CONSOLE_PRESET": "q4native-262k-c4"}
+out, notes = mod.cap_console_draft_tokens(
+    ["--spec", "dflash2", "--draft-tokens", "12", "--vision"], tuned_flag)
+assert out[-3:] == ["--draft-tokens", "6", "--vision"] and notes
+out, notes = mod.cap_console_draft_tokens(["--spec", "dflash2"], tuned_flag)
+assert out == ["--spec", "dflash2", "--draft-tokens", "6"] and notes
+out, notes = mod.cap_console_draft_tokens(["--spec", "dflash2", "--draft-tokens", "4"], tuned_flag)
+assert out == ["--spec", "dflash2", "--draft-tokens", "4"] and not notes
+out, notes = mod.cap_console_draft_tokens(["--spec", "dflash2", "--draft-tokens", "12"], {})
+assert out == ["--spec", "dflash2", "--draft-tokens", "12"] and not notes
 # Long context must not silently rewrite the chosen precision artifact back to q4native.
 precision_model = Path(r"R:\model\qwen4_35b_a3b\qwen4_35b_a3b.ninfer")
 got, notes = mod.console_long_context_model(precision_model, 262144)

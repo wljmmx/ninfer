@@ -810,7 +810,6 @@ _Q4NATIVE_C4_TUNED_ENV = (
     ("NINFER_STATE_IMAGE_DEVICE_SLOTS", "4"),
     ("NINFER_CONTROLLER_ACTIVE_CONCURRENCY", "4"),
     ("NINFER_QSA_STREAM_SLOTS", "49152"),
-    ("NINFER_KV_AUTO_LANE_TOKENS", "262144"),
     ("NINFER_QSA_HOST_TIER_WINDOW", "524288"),
     ("NINFER_QSA_TIER_DIRECT_GUARD", "1"),
     ("NINFER_QSA_SAFE_HOST_FALLBACK", "1"),
@@ -835,6 +834,61 @@ _Q4NATIVE_C4_TUNED_ENV = (
     # the capture runs single-lane instead of merged.
     ("NINFER_PREFILL_KEEP_TAIL_CAPTURE", "1"),
 )
+
+# Task51 memory evidence (docs §51 / live auto-safe run): the full-lane KV setting
+# NINFER_KV_AUTO_LANE_TOKENS=262144 produced capacity 1,198,400 tokens / 18,725 pages /
+# kv_pages_mb≈1264; leaving KV on the automatic-shared default (first lane 262k, extra lanes
+# 32,768 tokens) yields ≈6,437 pages / ≈277 MiB, saving ≈987 MiB. Use a conservative 900 MiB
+# credit when comparing free VRAM to the auto-safe thresholds that were calibrated with the
+# full-lane KV recipe. The preset no longer requests the full-lane setting.
+_Q4NATIVE_KV_AUTO_SHARED_CREDIT_MIB = 900.0
+_Q4NATIVE_DFLASH2_LONG_DRAFT_CAP = 6
+
+
+def console_auto_no_cuda_graph(model: str, max_context: int) -> bool:
+    """Only the validated q4native 1M/c8 streamed-QSA case needs auto eager.
+
+    262k C4 keeps the tuned CUDA graph (docs §184); the earlier >=131072 rule was too broad.
+    """
+    return (max_context >= 1048576 and
+            Path(model).name.lower().endswith("_q4native.ninfer"))
+
+
+def cap_console_draft_tokens(extra: list[str], tuned: dict) -> tuple[list[str], list[str]]:
+    """Cap remembered DFlash2 draft length to k6 for the tuned q4native long-context scene.
+
+    Task50 documents k6 acceptance/decode far above k12 (62.8%/301 at4k, 33.3%/212 at78k vs
+    21.9% at k12). The launch form remembers --draft-tokens 12 across runs; cap only the
+    tuned q4native DFlash2 scene (draft lengths <=6 remain the operator's choice).
+    """
+    if not tuned:
+        return extra, []
+    spec = None
+    for i, token in enumerate(extra):
+        if token == "--spec" and i + 1 < len(extra):
+            spec = extra[i + 1]
+            break
+    if spec != "dflash2":
+        return extra, []
+    out = list(extra)
+    notes: list[str] = []
+    draft_index = next((i for i, token in enumerate(out) if token == "--draft-tokens"), None)
+    if draft_index is None:
+        out.extend(["--draft-tokens", str(_Q4NATIVE_DFLASH2_LONG_DRAFT_CAP)])
+        notes.append(
+            f"console tuned draft cap: DFlash2 q4native long-context draft length -> "
+            f"k{_Q4NATIVE_DFLASH2_LONG_DRAFT_CAP} (docs k6)")
+        return out, notes
+    try:
+        current = int(out[draft_index + 1])
+    except (IndexError, ValueError):
+        return out, notes
+    if current > _Q4NATIVE_DFLASH2_LONG_DRAFT_CAP:
+        out[draft_index + 1] = str(_Q4NATIVE_DFLASH2_LONG_DRAFT_CAP)
+        notes.append(
+            f"console tuned draft cap: DFlash2 q4native long-context draft length "
+            f"{current} -> k{_Q4NATIVE_DFLASH2_LONG_DRAFT_CAP} (docs k6)")
+    return out, notes
 
 
 def gpu_free_mib() -> float | None:
@@ -889,12 +943,16 @@ def q4native_console_tuned_env(model: str, max_context: int, max_concurrency: in
     env = {"NINFER_EXPERT_PROFILE": str(profile)}
     env.update(dict(_Q4NATIVE_C4_TUNED_ENV))
     env["NINFER_TUNED_CONSOLE_PRESET"] = "q4native-262k-c4"
-    # Auto-safe mirror of the controller recipe: with less free VRAM than the measured baseline
-    # (free_after was 698 MiB at a healthy ~22.8-22.95 GiB free), fall back to the conservative
-    # memory geometry instead of starting in the WDDM slow window. Only env defaults: values the
-    # caller already set in the environment are still skipped by the launcher.
+    # Auto-safe mirror of the controller recipe: thresholds were measured with the old full-lane
+    # KV setting. The preset now leaves KV on the automatic-shared default (see task51 evidence
+    # above), so credit the measured savings before deciding whether the geometry must shrink.
+    # Only env defaults: values the caller already set in the environment still win.
     free_mib = gpu_free_mib()
-    if free_mib is not None and free_mib < 22750.0:
+    kv_credit_mib = 0.0
+    if "NINFER_KV_AUTO_LANE_TOKENS" not in os.environ:
+        kv_credit_mib = _Q4NATIVE_KV_AUTO_SHARED_CREDIT_MIB
+    budget_mib = None if free_mib is None else free_mib + kv_credit_mib
+    if budget_mib is not None and budget_mib < 22500.0:
         env["NINFER_EXPERT_CACHE_MB"] = "14000"
         env["NINFER_QSA_STREAM_SLOTS"] = "32768"
         env["NINFER_STATE_IMAGE_DEVICE_SLOTS"] = "1"
@@ -1254,16 +1312,15 @@ class Launcher:
                         f"controller auto-spec: long-context streamed line (q4native 128k+/"
                         f"native e2/precision); dropped speculative flags --spec {spec_value} (verify batches "
                         "multiply host expert fills; no-spec gave the stable decode)")
-            if (max_context >= 131072 and
-                    model.name.lower().endswith("_q4native.ninfer") and
+            if (console_auto_no_cuda_graph(model.name, max_context) and
                     "--no-cuda-graph" not in extra):
-                # The long-context streamed-QSA c8/1m validation command runs eager; with CUDA
-                # graph enabled the same 8-lane 1m launch did not reach listening in 80 s (stalls
-                # in warmup after the PLE window), while --no-cuda-graph reaches listening in ~8 s.
+                # Only the long-context streamed-QSA c8/1m validation command was measured eager;
+                # with CUDA graph the 8-lane 1m launch did not reach listening in 80 s. The
+                # q4native 262k C4 scene keeps the tuned CUDA graph (docs §184).
                 extra.append("--no-cuda-graph")
                 auto_notes.append(
-                    "controller auto-graph: streamed QSA long-context (q4native >=128k) runs eager; "
-                    "added --no-cuda-graph (validated c8 1m command)")
+                    "controller auto-graph: q4native 1M/c8 streamed-QSA validation runs eager; "
+                    "added --no-cuda-graph (262k C4 keeps CUDA graph)")
             # The launch form remembers one option set across models, so switching from the
             # precision artifact to a text-only build used to hand it --spec dflash2 and fail in
             # the engine ("missing component dflash2"). Resolve the draft/vision flags against
@@ -1351,6 +1408,9 @@ class Launcher:
             tuned = q4native_console_tuned_env(
                 model.name, max_context, concurrency,
                 enable=(tuned_opt_in == "1") if tuned_opt_in is not None else None)
+            extra, draft_notes = cap_console_draft_tokens(extra, tuned)
+            if draft_notes:
+                notes.extend(draft_notes)
             # The tuned C4 recipe's measured cold-prefill win needs chunk 4096 (the console payload
             # default is 1024); an explicitly named --prefill-chunk or a non-default page value
             # still wins.
